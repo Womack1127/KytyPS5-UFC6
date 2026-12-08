@@ -1,0 +1,542 @@
+#version 460
+// Hand-written replacement for UFC 6 compute shader 37eda09a71af8251 (8x8 TAAU / FSR2-style
+// Lanczos2 temporal accumulate pass).
+//
+// Interface matches spv_37eda09a71af8251_r91.spvasm:
+//   - push_constant BufferResource { uint w[32]; } vsharp
+//   - set 0 binding 56: uniform buffer uniform_buffers[1] (constant buffer b0)
+//   - set 0 binding 3 : texture2D image_3[6]
+//       [0] dilated reactive/transparency masks (sampled w/ samplers[0])
+//       [1] dilated motion vectors (texelFetch)
+//       [2] previous internal upscaled YCoCg + weight (4x4 gather w/ samplers[1])
+//       [3] Lanczos2 1D/2D weight LUT (sampled w/ samplers[0])
+//       [4] current prepared input YCoCg (3x3 via 3x gather w/ samplers[1] + 5x texelFetch)
+//       [5] disocclusion / luma instability mask (sampled w/ samplers[2])
+//   - set 0 binding 31: writeonly image2D image_31[1] (output internal upscaled YCoCg + weight)
+//   - set 0 binding 49: sampler samplers[3]
+//
+// Workgroup size: native 8x8x1 (1 pixel/thread, 64 threads/CTA = 2 host warps).
+// Safe because DispatchDirect dispatches (W/8, H/8, 1) workgroups, and 37eda09a has zero
+// cross-lane ops, zero LDS, and zero barriers. The 3x3 neighborhood is manually unrolled with
+// on-the-fly min/max tracking and exact RDNA two-branch FP16 Gaussian moment trees (no tap[9]
+// array) to guarantee 0 bytes Local Memory spill and 0 tol_mismatches on both uReset=0 and 1.
+#extension GL_EXT_samplerless_texture_functions : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_scalar_block_layout : require
+#extension GL_EXT_spirv_intrinsics : require
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+// Match translation float controls:
+//   SignedZeroInfNanPreserve 32 (4461, cap 4466)
+//   DenormPreserve 16           (4459, cap 4464)
+//   SignedZeroInfNanPreserve 16 (4461, cap 4466)
+spirv_execution_mode(extensions = ["SPV_KHR_float_controls"], capabilities = [4466], 4461, 32);
+spirv_execution_mode(extensions = ["SPV_KHR_float_controls"], capabilities = [4464], 4459, 16);
+spirv_execution_mode(extensions = ["SPV_KHR_float_controls"], capabilities = [4466], 4461, 16);
+
+spirv_instruction(set = "GLSL.std.450", id = 79) float nminf(float a, float b);
+spirv_instruction(set = "GLSL.std.450", id = 80) float nmaxf(float a, float b);
+spirv_instruction(set = "GLSL.std.450", id = 79) float16_t nminh(float16_t a, float16_t b);
+spirv_instruction(set = "GLSL.std.450", id = 80) float16_t nmaxh(float16_t a, float16_t b);
+
+layout(push_constant) uniform BufferResource { uint w[32]; } vsharp;
+layout(set = 0, binding = 56, scalar) uniform UBuf { uint d[16384]; } uniform_buffers[1];
+layout(set = 0, binding = 3) uniform texture2D image_3[6];
+layout(set = 0, binding = 31) uniform writeonly image2D image_31[1];
+layout(set = 0, binding = 49) uniform sampler samplers[3];
+
+#define LD0(i) ((i) < 16384u ? uniform_buffers[0].d[min((i), 16383u)] : 0u)
+#define CB_U(dw) LD0((dw) + cb_base)
+#define CB_F(dw) uintBitsToFloat(CB_U(dw))
+
+float flushf(float x) {
+	uint u = floatBitsToUint(x);
+	return uintBitsToFloat((u & 0x7f800000u) == 0u ? (u & 0x80000000u) : u);
+}
+
+// Bit-exact RDNA2 V_CVT_U32_F32
+uint cvtu(float x) {
+	bool big = x >= 4.2949673e+09;
+	float t  = (isnan(x) || x <= 0.0) ? 0.0 : trunc(x);
+	return big ? 0xffffffffu : uint(big ? 4.29496704e+09 : t);
+}
+
+// Bit-exact RDNA2 V_CVT_I32_F32
+int cvti(float x) {
+	bool n = isnan(x), lo = x <= -2.14748365e+09, hi = x >= 2.14748365e+09;
+	float t = n ? 0.0 : (hi ? 2.14748352e+09 : (lo ? -2.14748365e+09 : trunc(x)));
+	return n ? 0 : (lo ? int(0x80000000u) : (hi ? 0x7fffffff : int(t)));
+}
+
+// Quantize vec4 texel to FP16 matching RDNA2 d16=1 image_load / image_gather4
+f16vec4 to_f16vec4(vec4 v) {
+	uint p01 = packHalf2x16(v.xy);
+	uint p23 = packHalf2x16(v.zw);
+	return f16vec4(
+		uint16BitsToFloat16(uint16_t(p01 & 0xffffu)),
+		uint16BitsToFloat16(uint16_t(p01 >> 16u)),
+		uint16BitsToFloat16(uint16_t(p23 & 0xffffu)),
+		uint16BitsToFloat16(uint16_t(p23 >> 16u))
+	);
+}
+
+// RDNA2 V_MED3_F32(a, b, c)
+float med3f(float a, float b, float c) {
+	float mn = nminf(a, b);
+	float mx = nmaxf(a, b);
+	return nmaxf(mn, nminf(mx, c));
+}
+
+f16vec3 min3h(f16vec3 a, f16vec3 b) {
+	return f16vec3(nminh(a.x, b.x), nminh(a.y, b.y), nminh(a.z, b.z));
+}
+
+f16vec3 max3h(f16vec3 a, f16vec3 b) {
+	return f16vec3(nmaxh(a.x, b.x), nmaxh(a.y, b.y), nmaxh(a.z, b.z));
+}
+
+// FSR2/TAAU upsample kernel weight blended between non-ringing w_base and Lanczos2 w_lanczos:
+// Matches RDNA2 FMA order at 0x06f8..0x094c (constants 0x3e40, 0x3880, 0x3400, 0x3666, 0x3092).
+float16_t upsample_weight(float16_t rx, float16_t ry, float16_t scale, float16_t t, bool valid) {
+	if (!valid) return float16_t(0.0);
+	const float16_t k04   = uint16BitsToFloat16(uint16_t(0x3666u)); // 0.399902344h
+	const float16_t k014  = uint16BitsToFloat16(uint16_t(0x3092u)); // 0.142822266h
+	const float16_t k025  = uint16BitsToFloat16(uint16_t(0x3400u)); // 0.25h
+	const float16_t k156  = uint16BitsToFloat16(uint16_t(0x3e40u)); // 1.5625h
+	const float16_t k056  = uint16BitsToFloat16(uint16_t(0x3880u)); // 0.5625h
+
+	float16_t sx = scale * rx;
+	float16_t sy = scale * ry;
+	float16_t sd2 = nminh(float16_t(4.0), fma(sy, sy, sx * sx));
+
+	float16_t u4  = fma(k04,  sd2, float16_t(-1.0));
+	float16_t u14 = fma(k014, sd2, float16_t(-1.0));
+	float16_t u25 = fma(k025, sd2, float16_t(-1.0));
+
+	float16_t w_win     = u25 * u25;
+	float16_t w_base_sq = u14 * u14;
+	float16_t w_lanc    = fma(k156 * u4, u4, -k056) * w_win;
+	float16_t w_diff    = fma(-w_base_sq, w_win, w_lanc);
+	return fma(w_base_sq, w_win, t * w_diff);
+}
+
+// Gaussian neighborhood weight matching RDNA2 d2 FMA order:
+// 8 of 9 taps compute fma(rx, rx, ry * ry) (0x06cc/0x06e0, 0x0728/0x072c, 0x0728/0x0744,
+// 0x078c/0x095c, 0x078c/0x0980, 0x0a40/0x0a5c, 0x0a54/0x0a70, 0x0a40/0x0a70).
+float16_t gauss_weight_rx(float16_t rx, float16_t ry, bool valid) {
+	if (!valid) return float16_t(0.0);
+	const float16_t kNegG = uint16BitsToFloat16(uint16_t(0xc2a3u)); // -3.31835938h
+	float16_t d2 = fma(rx, rx, ry * ry);
+	return float16_t(exp2(float(kNegG * d2)));
+}
+
+// Tap (+1, 0) computes fma(ry, ry, rx * rx) (0x078c/0x07c0).
+float16_t gauss_weight_ry(float16_t rx, float16_t ry, bool valid) {
+	if (!valid) return float16_t(0.0);
+	const float16_t kNegG = uint16BitsToFloat16(uint16_t(0xc2a3u)); // -3.31835938h
+	float16_t d2 = fma(ry, ry, rx * rx);
+	return float16_t(exp2(float(kNegG * d2)));
+}
+
+void main() {
+	const uint cb_base = (vsharp.w[0] & 255u) >> 2u;
+
+	// ---- Stage 1: pixel coords, reactive mask, motion vector, velocity length (0x0004..0x015c) ----
+	const uint px = (gl_WorkGroupID.x << 3u) + gl_LocalInvocationID.x;
+	const uint py = (gl_WorkGroupID.y << 3u) + gl_LocalInvocationID.y;
+	const float fpx = float(int(px)) + 0.5;
+	const float fpy = float(int(py)) + 0.5;
+
+	const vec2 fInvDisplay = vec2(CB_F(24u), CB_F(25u)); // offset 96
+	const vec2 fRenderSize = vec2(CB_F(12u), CB_F(13u)); // offset 48
+	const vec2 fJitter     = vec2(CB_F(28u), CB_F(29u)); // offset 112
+	const vec2 fInvRender  = vec2(CB_F(20u), CB_F(21u)); // offset 80
+	const uint uHasHistory = CB_U(39u);                  // offset 156 (0x0130: 0 => reset/skip history)
+
+	const vec2 uvDisp = vec2(fInvDisplay.x * fpx, fInvDisplay.y * fpy);
+	const ivec2 mvCoord = ivec2(int(uint(cvti(fRenderSize.x * uvDisp.x)) & 0xffffu),
+	                            int(uint(cvti(fRenderSize.y * uvDisp.y)) & 0xffffu));
+	const vec2 uvReact = fma(fJitter, fInvRender, uvDisp);
+
+	const vec2 reactRaw = textureLod(sampler2D(image_3[0], samplers[0]), uvReact, 0.0).xy;
+	const vec2 mv       = texelFetch(image_3[1], mvCoord, 0).xy;
+
+	const float react  = clamp(nmaxf(0.0, reactRaw.x), 0.0, 1.0); // v28
+	const float transp = clamp(nmaxf(0.0, reactRaw.y), 0.0, 1.0); // v30
+
+	const vec2 histUV = fma(fInvDisplay, vec2(fpx, fpy), mv);
+	const vec2 vel4k  = mv * vec2(3840.0, 2160.0);
+	const float velLen = sqrt(flushf(fma(vel4k.y, vel4k.y, vel4k.x * vel4k.x))); // v32
+
+	float histY  = 0.0; // v11
+	float histCo = 0.0; // v10
+	float histCg = 0.0; // v12
+	float histW  = 0.0; // v6
+
+	// ---- Stage 2: 4x4 Lanczos2 history resample + perceptual decode (0x015c..0x05b4) ----
+	// 0x0130..0x015c: scc = (0 == s24); v0 = scc | (inBounds ? 0 : 1); exec = (v0 == 0)
+	// => enters Stage 2 iff (uHasHistory != 0u) && histUV in [0, 1]^2.
+	const bool histValid = (uHasHistory != 0u) &&
+	                       (histUV.x >= 0.0) && (histUV.x <= 1.0) &&
+	                       (histUV.y >= 0.0) && (histUV.y <= 1.0);
+	if (histValid) {
+		const vec2 fDisplaySize = vec2(CB_F(18u), CB_F(19u)); // offset 72
+		const float s20         = CB_F(37u);                  // offset 148
+
+		const vec2 p = fma(fDisplaySize, histUV, vec2(-0.5));
+		const vec2 invDispExact = vec2(1.0 / flushf(fDisplaySize.x), 1.0 / flushf(fDisplaySize.y));
+		const vec2 baseUV = (floor(p) + 0.5) * invDispExact;
+		const float fx = fract(p.x);
+		const float fy = fract(p.y);
+
+		// Lanczos2 LUT lookup (0x0248..0x02a8): coord = (0.5 - 0.25 * f, 0.5)
+		const float16_t ly_u = float16_t(fma(-0.25, fy, 0.5));
+		const float16_t lx_u = float16_t(fma(-0.25, fx, 0.5));
+		const f16vec4 wyRaw = to_f16vec4(textureLod(sampler2D(image_3[3], samplers[0]), vec2(float(ly_u), 0.5), 0.0));
+		const f16vec4 wxRaw = to_f16vec4(textureLod(sampler2D(image_3[3], samplers[0]), vec2(float(lx_u), 0.5), 0.0));
+
+		const float16_t sumWy = (wyRaw.x + wyRaw.z) + (wyRaw.y + wyRaw.w);
+		const float16_t sumWx = (wxRaw.x + wxRaw.z) + (wxRaw.y + wxRaw.w);
+		const float16_t invSumWy = float16_t(1.0) / sumWy;
+		const float16_t invSumWx = float16_t(1.0) / sumWx;
+		const f16vec4 wx = (wxRaw * invSumWy) * invSumWx; // matches 0x03a8..0x0480
+
+		// 4x4 gathers of R (Y), G (Co), B (Cg) from image_3[2] + 2x2 gather of A (weight)
+		const f16vec4 rTL = to_f16vec4(textureGatherOffset(sampler2D(image_3[2], samplers[1]), baseUV, ivec2(-1, -1), 0));
+		const f16vec4 rTR = to_f16vec4(textureGatherOffset(sampler2D(image_3[2], samplers[1]), baseUV, ivec2( 1, -1), 0));
+		const f16vec4 rBL = to_f16vec4(textureGatherOffset(sampler2D(image_3[2], samplers[1]), baseUV, ivec2(-1,  1), 0));
+		const f16vec4 rBR = to_f16vec4(textureGatherOffset(sampler2D(image_3[2], samplers[1]), baseUV, ivec2( 1,  1), 0));
+
+		const f16vec4 gTL = to_f16vec4(textureGatherOffset(sampler2D(image_3[2], samplers[1]), baseUV, ivec2(-1, -1), 1));
+		const f16vec4 gTR = to_f16vec4(textureGatherOffset(sampler2D(image_3[2], samplers[1]), baseUV, ivec2( 1, -1), 1));
+		const f16vec4 gBL = to_f16vec4(textureGatherOffset(sampler2D(image_3[2], samplers[1]), baseUV, ivec2(-1,  1), 1));
+		const f16vec4 gBR = to_f16vec4(textureGatherOffset(sampler2D(image_3[2], samplers[1]), baseUV, ivec2( 1,  1), 1));
+
+		const f16vec4 bTL = to_f16vec4(textureGatherOffset(sampler2D(image_3[2], samplers[1]), baseUV, ivec2(-1, -1), 2));
+		const f16vec4 bTR = to_f16vec4(textureGatherOffset(sampler2D(image_3[2], samplers[1]), baseUV, ivec2( 1, -1), 2));
+		const f16vec4 bBL = to_f16vec4(textureGatherOffset(sampler2D(image_3[2], samplers[1]), baseUV, ivec2(-1,  1), 2));
+		const f16vec4 bBR = to_f16vec4(textureGatherOffset(sampler2D(image_3[2], samplers[1]), baseUV, ivec2( 1,  1), 2));
+
+		const f16vec4 w2x2 = to_f16vec4(textureGather(sampler2D(image_3[2], samplers[1]), baseUV, 3));
+
+		// Separable vertical (wyRaw) then horizontal (wx) 4x4 convolution (exact RDNA FMA order 0x02c4..0x04d8)
+		const f16vec2 rCol01 = fma(f16vec2(wyRaw.z), rBL.wz, fma(f16vec2(wyRaw.w), rBL.xy, fma(f16vec2(wyRaw.y), rTL.xy, f16vec2(wyRaw.x) * rTL.wz)));
+		const f16vec2 rCol23 = fma(f16vec2(wyRaw.z), rBR.wz, fma(f16vec2(wyRaw.w), rBR.xy, fma(f16vec2(wyRaw.y), rTR.xy, f16vec2(wyRaw.x) * rTR.wz)));
+		const f16vec2 gCol01 = fma(f16vec2(wyRaw.z), gBL.wz, fma(f16vec2(wyRaw.w), gBL.xy, fma(f16vec2(wyRaw.y), gTL.xy, f16vec2(wyRaw.x) * gTL.wz)));
+		const f16vec2 gCol23 = fma(f16vec2(wyRaw.z), gBR.wz, fma(f16vec2(wyRaw.w), gBR.xy, fma(f16vec2(wyRaw.y), gTR.xy, f16vec2(wyRaw.x) * gTR.wz)));
+		const f16vec2 bCol01 = fma(f16vec2(wyRaw.z), bBL.wz, fma(f16vec2(wyRaw.w), bBL.xy, fma(f16vec2(wyRaw.y), bTL.xy, f16vec2(wyRaw.x) * bTL.wz)));
+		const f16vec2 bCol23 = fma(f16vec2(wyRaw.z), bBR.wz, fma(f16vec2(wyRaw.w), bBR.xy, fma(f16vec2(wyRaw.y), bTR.xy, f16vec2(wyRaw.x) * bTR.wz)));
+
+		const f16vec2 r01w = wx.xy * rCol01, r23w = wx.zw * rCol23;
+		const f16vec2 g01w = wx.xy * gCol01, g23w = wx.zw * gCol23;
+		const f16vec2 b01w = wx.xy * bCol01, b23w = wx.zw * bCol23;
+
+		// Left-associative FP32 horizontal sum -> FP16 (0x0440..0x04d8)
+		float16_t hR = float16_t(((float(r01w.x) + float(r01w.y)) + float(r23w.x)) + float(r23w.y));
+		float16_t hG = float16_t(((float(g01w.x) + float(g01w.y)) + float(g23w.x)) + float(g23w.y));
+		float16_t hB = float16_t(((float(b01w.x) + float(b01w.y)) + float(b23w.x)) + float(b23w.y));
+
+		// Clamp filtered history to the 4 center texels (anti-ringing, 0x028c..0x0580)
+		const float16_t rMin = nminh(nminh(rTL.y, rTR.x), nminh(rBL.z, rBR.w));
+		const float16_t rMax = nmaxh(nmaxh(rTL.y, rTR.x), nmaxh(rBL.z, rBR.w));
+		const float16_t gMin = nminh(nminh(gTL.y, gTR.x), nminh(gBL.z, gBR.w));
+		const float16_t gMax = nmaxh(nmaxh(gTL.y, gTR.x), nmaxh(gBL.z, gBR.w));
+		const float16_t bMin = nminh(nminh(bTL.y, bTR.x), nminh(bBL.z, bBR.w));
+		const float16_t bMax = nmaxh(nmaxh(bTL.y, bTR.x), nmaxh(bBL.z, bBR.w));
+
+		hR = nmaxh(rMin, nminh(rMax, hR));
+		hG = nmaxh(gMin, nminh(gMax, hG));
+		hB = nmaxh(bMin, nminh(bMax, hB));
+
+		// Bilinear interpolation of history weight w2x2 (exact RDNA sequence 0x0468, 0x0488, 0x056c, 0x0584, 0x05a0)
+		const float16_t wL    = float16_t(fma(fy, float(w2x2.x - w2x2.w), float(w2x2.w)));
+		const float16_t wDiff = float16_t(fma(fy, float(w2x2.y - w2x2.z), float(w2x2.z - wL)));
+		histW = fma(fx, float(wDiff), float(wL));
+
+		// YCoCg Co/Cg decode: fma(2.00195312h, c, -1.0h) (0x04fc, 0x0594)
+		const float kCoCgScale = float(uint16BitsToFloat16(uint16_t(0x4001u)));
+		histCo = fma(kCoCgScale, float(hG), -1.0);
+		histCg = fma(kCoCgScale, float(hB), -1.0);
+
+		// Perceptual luma decode -> 15-bit quantize -> s20 scale -> inverse curve (0x04f0..0x05b4)
+		const float16_t yClamped = clamp(nmaxh(float16_t(0.0), hR), float16_t(0.0), float16_t(1.0));
+		const bool yHi = float16_t(0.5) < hR;
+		float sq = sqrt(flushf(yHi ? (1.0 - float(yClamped)) : (0.5 * float(yClamped))));
+		float lin = yHi ? fma(-0.707106769, sq, 1.0) : sq;
+		uint q15 = cvtu(clamp(nmaxf(0.0, lin), 0.0, 1.0) * 31743.0) & 0xffffu;
+		uint qScaled = uint(float16BitsToUint16(float16_t(fma(s20, float(uint16BitsToFloat16(uint16_t(q15))), -0.0))));
+		float yNorm = clamp(3.15030084e-5 * float(qScaled), 0.0, 1.0);
+		float yLoCurve = 2.0 * (yNorm * yNorm);
+		float yHiCurve = fma(4.0, yNorm, -yLoCurve) - 1.0;
+		histY = (15871u < qScaled) ? yHiCurve : yLoCurve;
+	}
+
+	// ---- Stage 3: temporal factor, unrolled 3x3 Lanczos2 upsample + exact RDNA Gaussian variance (0x05b8..0x12ec) ----
+	const vec2 fDownscale  = vec2(CB_F(34u), CB_F(35u)); // offset 136
+	const uvec2 iRenderSz  = uvec2(CB_U(4u), CB_U(5u));  // offset 16
+
+	const float wDecay  = fma(react, -histW, histW);
+	const float wTransp = fma(transp, 0.100000001 - wDecay, wDecay);
+	const float velFac  = clamp(nmaxf(0.0, 0.0500000007 * velLen), 0.0, 1.0);
+	const float wVel    = fma(velFac, 0.25 - wTransp, wTransp);
+	const float effHistW = nminf(wTransp, wVel); // v13 (0x0660)
+
+	const float kBlendT = clamp(5.0 * effHistW, 0.0, 1.0); // v15 (0x085c)
+	const float16_t tUpsample = float16_t(kBlendT);
+
+	const float invDownX = nminf(1.99000001, 1.0 / flushf(fDownscale.x)) - 1.0;
+	const float16_t kScale = float16_t(fma(clamp(2.5 * effHistW, 0.0, 1.0), invDownX, 1.0)); // v19.hi
+
+	const float rPosX = fDownscale.x * fpx;
+	const float rPosY = fDownscale.y * fpy;
+	const float flX   = floor(rPosX);
+	const float flY   = floor(rPosY);
+	const int cx = cvti(flX);
+	const int cy = cvti(flY);
+
+	const float16_t ox = float16_t(0.5 + fma(-fDownscale.x, fpx, flX - fJitter.x)); // v22.hi
+	const float16_t oy = float16_t(0.5 + fma(-fDownscale.y, fpy, flY - fJitter.y)); // v22.lo
+
+	const bool xM1 = uint(cx - 1) < iRenderSz.x;
+	const bool x0  = uint(cx    ) < iRenderSz.x;
+	const bool xP1 = uint(cx + 1) < iRenderSz.x;
+	const bool yM1 = uint(cy - 1) < iRenderSz.y;
+	const bool y0  = uint(cy    ) < iRenderSz.y;
+	const bool yP1 = uint(cy + 1) < iRenderSz.y;
+
+	// Fetch 3x3 neighborhood of image_3[4]: top-left 2x2 via 3x gather, remaining 5 via texelFetch
+	const vec2 gUV = vec2((float(cx - 1) + 0.5) * fInvRender.x, (float(cy - 1) + 0.5) * fInvRender.y);
+	const f16vec4 gR = to_f16vec4(textureGather(sampler2D(image_3[4], samplers[1]), gUV, 0));
+	const f16vec4 gG = to_f16vec4(textureGather(sampler2D(image_3[4], samplers[1]), gUV, 1));
+	const f16vec4 gB = to_f16vec4(textureGather(sampler2D(image_3[4], samplers[1]), gUV, 2));
+
+	const int uxM1 = int(uint(cx - 1) & 0xffffu);
+	const int ux0  = int(uint(cx    ) & 0xffffu);
+	const int uxP1 = int(uint(cx + 1) & 0xffffu);
+	const int uyM1 = int(uint(cy - 1) & 0xffffu);
+	const int uy0  = int(uint(cy    ) & 0xffffu);
+	const int uyP1 = int(uint(cy + 1) & 0xffffu);
+
+	const f16vec4 sTR = to_f16vec4(texelFetch(image_3[4], ivec2(uxP1, uyM1), 0));
+	const f16vec4 sMR = to_f16vec4(texelFetch(image_3[4], ivec2(uxP1, uy0 ), 0));
+	const f16vec4 sBL = to_f16vec4(texelFetch(image_3[4], ivec2(uxM1, uyP1), 0));
+	const f16vec4 sBC = to_f16vec4(texelFetch(image_3[4], ivec2(ux0,  uyP1), 0));
+	const f16vec4 sBR = to_f16vec4(texelFetch(image_3[4], ivec2(uxP1, uyP1), 0));
+
+	const float16_t k2h = uint16BitsToFloat16(uint16_t(0x4001u));
+
+	// Tap 0: (-1, -1) = (gR.w, gG.w, gB.w) — exact RDNA shifted-variance cRef (v1.hi, v21.hi, v16.lo)
+	const f16vec3 cRef = f16vec3(gR.w, fma(k2h, gG.w, float16_t(-1.0)), fma(k2h, gB.w, float16_t(-1.0)));
+	f16vec3 mn9 = cRef;
+	f16vec3 mx9 = cRef;
+
+	const float16_t wu0 = upsample_weight(ox + float16_t(-1.0), oy + float16_t(-1.0), kScale, tUpsample, yM1 && xM1);
+	const float16_t wg0 = gauss_weight_rx(ox + float16_t(-1.0), oy + float16_t(-1.0), yM1 && xM1);
+	f16vec3   upSum  = f16vec3(wu0) * cRef;
+	float16_t upWSum = wu0;
+
+	// Two-branch FP16 accumulators matching RDNA's exact summation trees:
+	//   gWS_A = ((wg1 + wg3) + wg5) + wg7        (0x0f3c, 0x0fb4.hi, 0x0fcc)
+	//   gWS_B = (((wg0 + wg2) + wg4) + wg6) + wg8 (0x0f5c, 0x0f84, 0x0f9c, 0x0fb4.lo)
+	//   gM1_A / gM2_A: t3 -> t1 -> t5 -> t7       (0x0e70..0x0f14 Y, 0x1038..0x11f0 Co, 0x10d0..0x125c Cg)
+	//   gM1_B / gM2_B: t4 -> t2 -> t6 -> t8 (Y)   (0x0e70..0x0f7c)
+	//                  t2 -> t4 -> t6 -> t8 (Co/Cg) (0x1090..0x121c Co, 0x0fac..0x1224 Cg)
+	float16_t gWS_B = wg0;
+	float16_t gWS_A;
+	f16vec3 gM1_A, gM2_A, gM1_B, gM2_B;
+
+	// Tap 3: (-1, 0) = g.x — starts Branch A (m1/m2)
+	float16_t wg3;
+	{
+		const f16vec3 t3 = f16vec3(gR.x, fma(k2h, gG.x, float16_t(-1.0)), fma(k2h, gB.x, float16_t(-1.0)));
+		mn9 = min3h(mn9, t3);
+		mx9 = max3h(mx9, t3);
+		const float16_t rx = ox + float16_t(-1.0);
+		const float16_t ry = oy;
+		const bool ok = y0 && xM1;
+		const float16_t wu = upsample_weight(rx, ry, kScale, tUpsample, ok);
+		wg3 = gauss_weight_rx(rx, ry, ok);
+		upSum  = fma(f16vec3(wu), t3, upSum);
+		upWSum = upWSum + wu;
+		const f16vec3 d = t3 - cRef;
+		gM1_A = f16vec3(wg3) * d;
+		gM2_A = (d * d) * f16vec3(wg3);
+	}
+
+	// Tap 1: (0, -1) = g.z — Branch A (m1/m2, and gWS_A = wg1 + wg3)
+	{
+		const f16vec3 t1 = f16vec3(gR.z, fma(k2h, gG.z, float16_t(-1.0)), fma(k2h, gB.z, float16_t(-1.0)));
+		mn9 = min3h(mn9, t1);
+		mx9 = max3h(mx9, t1);
+		const float16_t rx = ox;
+		const float16_t ry = oy + float16_t(-1.0);
+		const bool ok = yM1 && x0;
+		const float16_t wu = upsample_weight(rx, ry, kScale, tUpsample, ok);
+		const float16_t wg1 = gauss_weight_rx(rx, ry, ok);
+		upSum  = fma(f16vec3(wu), t1, upSum);
+		upWSum = upWSum + wu;
+		const f16vec3 d = t1 - cRef;
+		gM1_A = fma(f16vec3(wg1), d, gM1_A);
+		gM2_A = fma(d * d, f16vec3(wg1), gM2_A);
+		gWS_A = wg1 + wg3;
+	}
+
+	// Tap 2: (+1, -1) = sTR and Tap 4: (0, 0) = g.y — starts Branch B (Y: t4->t2; Co/Cg: t2->t4; gWS_B: wg0+wg2+wg4)
+	{
+		const f16vec3 t2 = f16vec3(sTR.x, fma(k2h, sTR.y, float16_t(-1.0)), fma(k2h, sTR.z, float16_t(-1.0)));
+		const f16vec3 t4 = f16vec3(gR.y,  fma(k2h, gG.y,  float16_t(-1.0)), fma(k2h, gB.y,  float16_t(-1.0)));
+		mn9 = min3h(min3h(mn9, t2), t4);
+		mx9 = max3h(max3h(mx9, t2), t4);
+
+		const float16_t rx2 = ox + float16_t(1.0);
+		const float16_t ry2 = oy + float16_t(-1.0);
+		const bool ok2 = yM1 && xP1;
+		const float16_t wu2 = upsample_weight(rx2, ry2, kScale, tUpsample, ok2);
+		const float16_t wg2 = gauss_weight_rx(rx2, ry2, ok2);
+		upSum  = fma(f16vec3(wu2), t2, upSum);
+		upWSum = upWSum + wu2;
+
+		const bool ok4 = y0 && x0;
+		const float16_t wu4 = upsample_weight(ox, oy, kScale, tUpsample, ok4);
+		const float16_t wg4 = gauss_weight_rx(ox, oy, ok4);
+		upSum  = fma(f16vec3(wu4), t4, upSum);
+		upWSum = upWSum + wu4;
+
+		const f16vec3 d2 = t2 - cRef;
+		const f16vec3 d4 = t4 - cRef;
+		gM1_B.x  = fma(wg2, d2.x, wg4 * d4.x);
+		gM2_B.x  = fma(d2.x * d2.x, wg2, (d4.x * d4.x) * wg4);
+		gM1_B.yz = fma(f16vec2(wg4), d4.yz, f16vec2(wg2) * d2.yz);
+		gM2_B.yz = fma(d4.yz * d4.yz, f16vec2(wg4), (d2.yz * d2.yz) * f16vec2(wg2));
+
+		gWS_B = (gWS_B + wg2) + wg4;
+	}
+
+	// Tap 5: (+1, 0) = sMR — Branch A (uses gauss_weight_ry matching 0x078c/0x07c0)
+	{
+		const f16vec3 t5 = f16vec3(sMR.x, fma(k2h, sMR.y, float16_t(-1.0)), fma(k2h, sMR.z, float16_t(-1.0)));
+		mn9 = min3h(mn9, t5);
+		mx9 = max3h(mx9, t5);
+		const float16_t rx = ox + float16_t(1.0);
+		const float16_t ry = oy;
+		const bool ok = y0 && xP1;
+		const float16_t wu = upsample_weight(rx, ry, kScale, tUpsample, ok);
+		const float16_t wg5 = gauss_weight_ry(rx, ry, ok);
+		upSum  = fma(f16vec3(wu), t5, upSum);
+		upWSum = upWSum + wu;
+		const f16vec3 d = t5 - cRef;
+		gM1_A = fma(f16vec3(wg5), d, gM1_A);
+		gM2_A = fma(d * d, f16vec3(wg5), gM2_A);
+		gWS_A = gWS_A + wg5;
+	}
+
+	// Tap 6: (-1, +1) = sBL — Branch B
+	{
+		const f16vec3 t6 = f16vec3(sBL.x, fma(k2h, sBL.y, float16_t(-1.0)), fma(k2h, sBL.z, float16_t(-1.0)));
+		mn9 = min3h(mn9, t6);
+		mx9 = max3h(mx9, t6);
+		const float16_t rx = ox + float16_t(-1.0);
+		const float16_t ry = oy + float16_t(1.0);
+		const bool ok = yP1 && xM1;
+		const float16_t wu = upsample_weight(rx, ry, kScale, tUpsample, ok);
+		const float16_t wg6 = gauss_weight_rx(rx, ry, ok);
+		upSum  = fma(f16vec3(wu), t6, upSum);
+		upWSum = upWSum + wu;
+		const f16vec3 d = t6 - cRef;
+		gM1_B = fma(f16vec3(wg6), d, gM1_B);
+		gM2_B = fma(d * d, f16vec3(wg6), gM2_B);
+		gWS_B = gWS_B + wg6;
+	}
+
+	// Tap 7: (0, +1) = sBC — Branch A
+	{
+		const f16vec3 t7 = f16vec3(sBC.x, fma(k2h, sBC.y, float16_t(-1.0)), fma(k2h, sBC.z, float16_t(-1.0)));
+		mn9 = min3h(mn9, t7);
+		mx9 = max3h(mx9, t7);
+		const float16_t rx = ox;
+		const float16_t ry = oy + float16_t(1.0);
+		const bool ok = yP1 && x0;
+		const float16_t wu = upsample_weight(rx, ry, kScale, tUpsample, ok);
+		const float16_t wg7 = gauss_weight_rx(rx, ry, ok);
+		upSum  = fma(f16vec3(wu), t7, upSum);
+		upWSum = upWSum + wu;
+		const f16vec3 d = t7 - cRef;
+		gM1_A = fma(f16vec3(wg7), d, gM1_A);
+		gM2_A = fma(d * d, f16vec3(wg7), gM2_A);
+		gWS_A = gWS_A + wg7;
+	}
+
+	// Tap 8: (+1, +1) = sBR — Branch B, final upSum FMA in FP32 matching 0x12a8, 0x12c8, 0x12dc
+	vec3 currCol;
+	{
+		const f16vec3 t8 = f16vec3(sBR.x, fma(k2h, sBR.y, float16_t(-1.0)), fma(k2h, sBR.z, float16_t(-1.0)));
+		mn9 = min3h(mn9, t8);
+		mx9 = max3h(mx9, t8);
+		const float16_t rx8 = ox + float16_t(1.0);
+		const float16_t ry8 = oy + float16_t(1.0);
+		const bool ok8 = yP1 && xP1;
+		const float16_t wu8 = upsample_weight(rx8, ry8, kScale, tUpsample, ok8);
+		const float16_t wg8 = gauss_weight_rx(rx8, ry8, ok8);
+		currCol = fma(vec3(wu8), vec3(t8), vec3(upSum));
+		upWSum  = upWSum + wu8;
+		const f16vec3 d8 = t8 - cRef;
+		gM1_B = fma(d8, f16vec3(wg8), gM1_B);
+		gM2_B = fma(d8 * d8, f16vec3(wg8), gM2_B);
+		gWS_B = gWS_B + wg8;
+	}
+
+	// Mean and standard deviation of 3x3 Gaussian neighborhood (0x0fd4..0x12e4)
+	const float16_t gWSum  = gWS_A + gWS_B;
+	const f16vec3   gM1    = gM1_A + gM1_B;
+	const f16vec3   gM2    = gM2_A + gM2_B;
+	const float16_t kMinGW = uint16BitsToFloat16(uint16_t(0x03ffu)); // 6.097555e-5h
+	const float16_t invGW  = float16_t(1.0 / float((abs(gWSum) > kMinGW) ? gWSum : float16_t(1.0)));
+	const f16vec3 dMean    = f16vec3(invGW) * gM1;
+	const f16vec3 meanCol  = cRef + dMean;
+	const f16vec3 varCol   = fma(f16vec3(invGW), gM2, (-dMean) * dMean);
+	const f16vec3 stdCol   = f16vec3(
+		float16_t(sqrt(abs(float(varCol.x)))),
+		float16_t(sqrt(abs(float(varCol.y)))),
+		float16_t(sqrt(abs(float(varCol.z))))
+	);
+
+	// ---- Stage 4: normalize upsampled color & clamp to 3x3 min/max (0x12b0..0x1410) ----
+	float currW = (upWSum > kMinGW) ? float(upWSum) : 0.0;
+	if (currW > 6.09999988e-05) {
+		const float invW = 1.0 / flushf(currW);
+		currCol = vec3(
+			nmaxf(float(mn9.x), nminf(float(mx9.x), currCol.x * invW)),
+			nmaxf(float(mn9.y), nminf(float(mx9.y), currCol.y * invW)),
+			nmaxf(float(mn9.z), nminf(float(mx9.z), currCol.z * invW))
+		);
+		currW = 0.0844594613 * currW;
+	}
+
+	// ---- Stage 5: variance-box clip + disocclusion blend + temporal accumulate (0x1414..0x1584) ----
+	const float gamma = fma(-2.0, nmaxf(nmaxf(1.0 - kBlendT, react), nminf(1.0, 0.0500000007 * velLen)), 3.0);
+	const vec3 boxMax = fma(vec3(stdCol), vec3(gamma), vec3(meanCol));
+	const vec3 boxMin = fma(-vec3(stdCol), vec3(gamma), vec3(meanCol));
+
+	vec3 histCol = vec3(histY, histCo, histCg);
+	if (any(greaterThan(histCol, boxMax)) || any(lessThan(histCol, boxMin))) {
+		const vec3 clipped = vec3(
+			nmaxf(boxMin.x, nminf(boxMax.x, histCol.x)),
+			nmaxf(boxMin.y, nminf(boxMax.y, histCol.y)),
+			nmaxf(boxMin.z, nminf(boxMax.z, histCol.z))
+		);
+		const float instab = textureLod(sampler2D(image_3[5], samplers[2]), uvDisp, 0.0).x;
+		const float keep   = clamp(clamp(2.50000024 * clamp(instab - 0.600000024, 0.0, 1.0), 0.0, 1.0) * kBlendT, 0.0, 1.0);
+		histCol = fma(vec3(keep), histCol - clipped, clipped);
+	}
+
+	const float totalW = med3f(1.0, currW + effHistW, 6.09999988e-05);
+	const float alpha  = clamp(currW / flushf(totalW), 0.0, 1.0);
+
+	const float outY  = clamp(fma(alpha, currCol.x - histCol.x, histCol.x), 0.0, 1.0);
+	const float outCo = fma(0.499511242, fma(alpha, currCol.y - histCol.y, histCol.y), 0.499511242);
+	const float outCg = fma(0.499511242, fma(alpha, currCol.z - histCol.z, histCol.z), 0.499511242);
+
+	imageStore(image_31[0], ivec2(int(px), int(py)), vec4(outY, outCo, outCg, totalW));
+}

@@ -378,7 +378,7 @@ template <int N>
 static int KYTY_SYSV_ABI Mfsr2Unknown(uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4,
                                       uint64_t a5) {
 	static constexpr const char* NAMES[] = {"1ic5q-kdOsc", "5z2gBlqxJ+0", "o+NM86gEwFE", "gMduXCLYrNg",
-	                                        "0GAw7SmkwII", "m9JLPc3wOQw", "ZLL31lzzxr4", "lrJwpLjKXRc"};
+	                                        "0GAw7SmkwII", "m9JLPc3wOQw", "ZLL31lzzxr4", "lrJwpLjKXRc", "Kyy1baXgaVU"};
 	static std::atomic_uint32_t  calls {0};
 	if (calls.fetch_add(1, std::memory_order_relaxed) < 4) {
 		std::printf("Psml_mfsr2 %s(0x%llx, 0x%llx, 0x%llx, ...)\n", NAMES[N], static_cast<unsigned long long>(a0),
@@ -461,6 +461,8 @@ LIB_DEFINE(InitPsmlMfsr2_1) {
 	LIB_FUNC("m9JLPc3wOQw", Mfsr2Unknown<5>);
 	LIB_FUNC("ZLL31lzzxr4", Mfsr2Unknown<6>);
 	LIB_FUNC("lrJwpLjKXRc", Mfsr2Unknown<7>);
+	// 01.005/01.006 of the title: releases a context (upstream bc934ef: ReleaseContext).
+	LIB_FUNC("Kyy1baXgaVU", Mfsr2Unknown<8>);
 }
 
 } // namespace LibPsmlMfsr2

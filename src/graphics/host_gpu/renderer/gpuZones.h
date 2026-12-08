@@ -51,6 +51,14 @@ struct Checkpoint {
 	std::array<uint64_t, 3> detail {};
 };
 inline thread_local std::array<uint64_t, 3> t_detail {};
+// KYTY_PIPELINE_COST_MAP=<csv>: optional per-call translation hash & replacement flag
+// (populated by callers outside renderer/pipeline/** when available; 0/false otherwise).
+inline thread_local uint64_t t_translation_xxh3 = 0;
+inline thread_local bool     t_replaced         = false;
+// Controlled by FrameReplay (true after warmup_frames) so warmup frames are excluded.
+inline std::atomic<bool>     g_cost_map_measuring {false};
+inline std::atomic<uint32_t> g_cost_map_frames {0};
+inline void (*g_cost_map_flush)() = nullptr;
 constexpr uint64_t                         CheckpointRing = uint64_t {1} << 16u;
 inline std::array<Checkpoint, CheckpointRing> g_checkpoints {};
 inline std::atomic<uint64_t>               g_checkpoint_next {1};

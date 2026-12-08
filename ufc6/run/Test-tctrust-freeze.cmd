@@ -1,0 +1,8 @@
+@echo off
+rem Test-tctrust-freeze (12-07): the exact setup that froze twice (tcbatch ALWAYS ON + the 53-shader set
+rem lab\study21\replace-night), now with KYTY_THREADCOUNT_BATCH_TRUST_CHAIN=1 (the 17x chains batched again).
+setlocal
+cd /d "%~dp0"
+set KYTY_THREADCOUNT_BATCH=1
+set "KYTY_SHADER_REPLACE=%~dp0..\lab\study21\replace-night"
+call Play-perf.cmd pro native1440 dlaa crowd fullshadows rt01 nozones tctrust

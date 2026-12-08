@@ -1,0 +1,1481 @@
+#version 460
+// Hand-written replacement for UFC 6 compute shader c93a1918c8745a34
+// (deferred PBR lighting resolve for material ID 6: dual-lobe specular + SSS/transmission + shadow PCF/PCSS + IBL + Sun + SSR).
+// Same interface as spv_c93a1918c8745a34_r582.spvasm / r600.spvasm (LocalSize 8x8x1, wave32 native, no dirty tracking).
+// Same math, op for op; structured control flow, hoisted uniform/vsharp loads, dead bent-normal repack removed.
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_ballot : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_KHR_shader_subgroup_vote : require
+#extension GL_EXT_samplerless_texture_functions : require
+#extension GL_EXT_scalar_block_layout : require
+#extension GL_EXT_spirv_intrinsics : require
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+// Match translation float mode: SignedZeroInfNanPreserve 32 (mode 4461, cap 4466).
+spirv_execution_mode(extensions = ["SPV_KHR_float_controls"], capabilities = [4466], 4461, 32);
+
+// GLSL.std.450 NMin (id 79) and NMax (id 80) for RDNA2 V_MIN_F32 / V_MAX_F32 NaN semantics.
+spirv_instruction(set = "GLSL.std.450", id = 79) float nmin(float a, float b);
+spirv_instruction(set = "GLSL.std.450", id = 80) float nmax(float a, float b);
+
+layout(push_constant) uniform BufferResource { uint w[32]; } vsharp;
+layout(set = 0, binding = 0, std430) readonly buffer Buf { uint d[]; } buffers[9];
+layout(set = 0, binding = 56, scalar) uniform UBuf { uint d[16384]; } uniform_buffers[1];
+layout(set = 0, binding = 3) uniform texture2D image_3[14];
+layout(set = 0, binding = 4) uniform texture2DArray image_4[4];
+layout(set = 0, binding = 10) uniform utexture2D image_10[2];
+layout(set = 0, binding = 24) uniform texture2D image_24[1];
+layout(set = 0, binding = 31) uniform writeonly image2D image_31[2];
+layout(set = 0, binding = 49) uniform sampler samplers[7];
+layout(set = 0, binding = 49) uniform samplerShadow samplers_shadow[7];
+
+const uint CAP  = 536870848u;    // hardware-bounds guard of dword loads
+const uint BCAP = 2147483392u;   // byte-address guard
+const float INV_255 = 0.00392156886; // 0x3b808081
+const float INV_PI  = 0.318309873;   // 0x3ea2f983
+
+#define LD(b, i) ((i) < CAP ? buffers[b].d[min((i), CAP)] : 0u)
+#define LDF(b, i) uintBitsToFloat(LD(b, i))
+#define BIDX(a, base) (min(((a) >= (base)) ? (a) : BCAP, BCAP) >> 2u)
+
+// Flush fp32 denorms to signed zero (matches RDNA2 fp32 denorm-flush before rcp/rsq/sqrt/log2).
+float flushf(float x) {
+	uint u = floatBitsToUint(x);
+	return uintBitsToFloat((u & 0x7f800000u) == 0u ? (u & 0x80000000u) : u);
+}
+
+// V_MAX_F32: +-0 pairs by bit AND (+0 wins), else NMax.
+float gmax(float a, float b) {
+	uint ua = floatBitsToUint(a), ub = floatBitsToUint(b);
+	return ((ua | ub) & 0x7fffffffu) == 0u ? uintBitsToFloat(ua & ub) : nmax(a, b);
+}
+
+// V_MIN_F32: +-0 pairs by bit OR (-0 wins), else NMin.
+float gmin(float a, float b) {
+	uint ua = floatBitsToUint(a), ub = floatBitsToUint(b);
+	return ((ua | ub) & 0x7fffffffu) == 0u ? uintBitsToFloat(ua | ub) : nmin(a, b);
+}
+
+// V_MIN3_F32 / V_MAX3_F32
+float gmin3(float a, float b, float c) { return gmin(gmin(a, b), c); }
+float gmax3(float a, float b, float c) { return gmax(gmax(a, b), c); }
+
+// V_MED3_F32(hi, x, 0.0) for hi > 0.0: NaN -> 0.0, -0.0 -> +0.0, else clamp(x, 0.0, hi).
+float gmed3_0(float hi, float x) {
+	return isnan(x) ? 0.0 : gmax(gmin(hi, x), 0.0);
+}
+
+// V_CVT_U32_F32 matching translator saturation/NaN handling.
+uint cvtu(float x) {
+	bool big = x >= 4.2949673e+09;
+	float t = (isnan(x) || x <= 0.0) ? 0.0 : trunc(x);
+	return big ? 0xffffffffu : uint(big ? 4.29496704e+09 : t);
+}
+
+// V_CVT_I32_F32 matching translator saturation/NaN handling.
+uint cvti(float x) {
+	bool n = isnan(x);
+	bool lo = x <= -2.14748365e+09;
+	bool hi = x >= 2.14748365e+09;
+	float t = n ? 0.0 : (hi ? 2.14748352e+09 : (lo ? -2.14748365e+09 : trunc(x)));
+	uint r = uint(int(t));
+	return n ? 0u : (lo ? 0x80000000u : (hi ? 0x7fffffffu : r));
+}
+
+// V_CVT_FLR_I32_F32: floor(x) then cvti.
+uint cvtflri(float x) {
+	return cvti(floor(x));
+}
+
+// V_FRACT_F32 clamped to <= 0.99999994.
+float gfract(float x) {
+	float f = fract(x);
+	return f > 0.99999994 ? 0.99999994 : f;
+}
+
+// Half-precision quantization matching d16=1 image_sample_lz (PackHalf2x16 -> UnpackHalf2x16).
+vec3 quantize_d16(vec4 s) {
+	vec2 rg = unpackHalf2x16(packHalf2x16(s.xy));
+	vec2 ba = unpackHalf2x16(packHalf2x16(s.zw));
+	return vec3(rg.x, rg.y, ba.x);
+}
+
+// RDNA2 V_CUBEID / V_CUBESC / V_CUBETC / V_CUBEMA + 8-per-cube to 6-per-cube layer remap.
+vec3 cube_coord(vec3 d, uint cube_idx) {
+	float ax = abs(d.x), ay = abs(d.y), az = abs(d.z);
+	bool z_dom = (az >= ax) && (az >= ay);
+	bool y_dom = (ay >= ax);
+	float face = z_dom ? (d.z < 0.0 ? 5.0 : 4.0)
+	           : (y_dom ? (d.y < 0.0 ? 3.0 : 2.0)
+	                    : (d.x < 0.0 ? 1.0 : 0.0));
+	float sc = z_dom ? (d.z < 0.0 ? -d.x : d.x)
+	         : (y_dom ? d.x
+	                  : (d.x < 0.0 ? d.z : -d.z));
+	float tc = z_dom ? -d.y
+	         : (y_dom ? (d.y < 0.0 ? -d.z : d.z)
+	                  : -d.y);
+	float ma = z_dom ? (d.z * 2.0) : (y_dom ? (d.y * 2.0) : (d.x * 2.0));
+	float rcp_ma = 1.0 / flushf(abs(ma));
+	float u = fma(sc, rcp_ma, 1.5) - 1.0;
+	float v = fma(tc, rcp_ma, 1.5) - 1.0;
+	uint slice_raw = uint(fma(float(cube_idx), 8.0, face));
+	float layer = float(slice_raw - ((slice_raw >> 3u) << 1u));
+	return vec3(u, v, layer);
+}
+
+// L2 Spherical Harmonics irradiance normalization (box probes, sphere probes, global cubemap).
+float eval_sh_norm(vec3 d, float sh0, float sh1, float sh2, float sh3, float sh4,
+                   float sh5, float sh6, float sh7, float sh8, float gi_luma, bool unclamped) {
+	float a = uintBitsToFloat(0x3f62dfcfu) * sh0;
+	a = fma(sh1 * d.y, uintBitsToFloat(0xbf82fc67u), a);
+	a = fma(sh3 * d.x, uintBitsToFloat(0xbf82fc67u), a);
+	a = fma((sh4 * d.x) * d.y, uintBitsToFloat(0x3f5bab79u), a);
+	float b = fma(sh6, uintBitsToFloat(0xbe7da73eu), a);
+	float x2my2 = fma(d.y, -d.y, d.x * d.x);
+	b = fma(sh8 * x2my2, uintBitsToFloat(0x3edbab79u), b);
+	float c = fma(d.z, uintBitsToFloat(0x3f3e3d6eu) * sh6, uintBitsToFloat(0x3f82fc67u) * sh2);
+	float xy_z = fma(sh7, d.x, sh5 * d.y);
+	c = fma(xy_z, uintBitsToFloat(0xbf5bab79u), c);
+	float sh_val = fma(c, d.z, b);
+	float ratio = (1.0 / flushf(gmax(uintBitsToFloat(0x33d6bf95u), sh_val))) * gi_luma;
+	return unclamped ? gmax(0.0, ratio) : gmed3_0(1.0, ratio);
+}
+
+// Interleaved gradient noise bit-dither (0x3850..0x3900 and 0x3998..0x3a44).
+void ign_dither(inout float r, inout float g, inout float b, float ign_base, uint dither_mode) {
+	float f0 = gfract(ign_base);
+	float f1 = gfract(uintBitsToFloat(0x3e80fe6cu) + ign_base);
+	float f2 = gfract(uintBitsToFloat(0x3e2ce805u) + ign_base);
+	float n0 = gfract(uintBitsToFloat(0x4253ee82u) * f0) - 0.5;
+	float n1 = gfract(uintBitsToFloat(0x4253ee82u) * f1) - 0.5;
+	float n2 = gfract(uintBitsToFloat(0x4253ee82u) * f2) - 0.5;
+	bool hi_prec = (dither_mode & 2u) == 2u;
+	float sc_rg = hi_prec ? uintBitsToFloat(0x48000000u) : uintBitsToFloat(0x46000000u);
+	float sc_b  = hi_prec ? uintBitsToFloat(0x48800000u) : uintBitsToFloat(0x46000000u);
+	int dg = int(cvti(sc_rg * n0));
+	int dr = int(cvti(sc_rg * n1));
+	int db = int(cvti(sc_b  * n2));
+	int ig = int(floatBitsToUint(g)) + dg;
+	int ir = int(floatBitsToUint(r)) + dr;
+	int ib = int(floatBitsToUint(b)) + db;
+	g = uintBitsToFloat(uint(max(-ig, ig)));
+	r = uintBitsToFloat(uint(max(-ir, ir)));
+	b = uintBitsToFloat(uint(max(-ib, ib)));
+}
+
+void main() {
+	// Hoist vsharp base offsets & strides once per invocation.
+	const uint vw0 = vsharp.w[0];
+	const uint vw1 = vsharp.w[1];
+	const uint vw2 = vsharp.w[2];
+	const uint b0_byte = vw0 & 255u;
+	const uint b0 = b0_byte >> 2u;
+	const uint b1 = ((vw0 >> 8u)  & 255u) >> 2u;
+	const uint b2 = ((vw0 >> 16u) & 255u) >> 2u;
+	const uint u0 = ((vw0 >> 24u) & 255u) >> 2u;
+	const uint b4 = (vw1 & 255u) >> 2u;
+	const uint b5 = ((vw1 >> 8u)  & 255u) >> 2u;
+	const uint b6 = ((vw1 >> 16u) & 255u) >> 2u;
+	const uint b7_byte = (vw1 >> 24u) & 255u;
+	const uint b7 = b7_byte >> 2u;
+	const uint b8 = (vw2 & 255u) >> 2u;
+	const uint s0_stride = vsharp.w[3] & 16383u;
+	const uint s7_stride = (vsharp.w[6] >> 16u) & 16383u;
+
+	#define CB(i)  LD(0, b0 + (i))
+	#define CBF(i) LDF(0, b0 + (i))
+
+	// ---- Section 1: Tile lookup & material-6 early exit (0x0000..0x00e8) ----
+	const uint wg_x = gl_WorkGroupID.x;
+	const uint tile_shift = CB(108u); // offset 432
+	const uint tile_base  = CB(136u); // offset 544
+	const uint sub_shift  = CB(110u); // offset 440
+	const uint sub_mask   = CB(111u); // offset 444
+	const uint tiles_x    = CB(33u);  // offset 132
+
+	const uint packed_tile = LD(1, b1 + tile_base + (wg_x >> (tile_shift & 31u)));
+	const uint tile_y = ((packed_tile & 0xffffu) << (sub_shift & 31u)) + (sub_mask & (wg_x >> (sub_shift & 31u)));
+	const uint tile_x = ((packed_tile >> 16u)    << (sub_shift & 31u)) + (sub_mask & wg_x);
+	const uint tile_mask = LD(2, b2 + tile_x + tiles_x * tile_y);
+	if ((tile_mask & (1u << 6u)) == 0u) return;
+
+	const uint px = (tile_x << 3u) + gl_LocalInvocationID.x;
+	const uint py = (tile_y << 3u) + gl_LocalInvocationID.y;
+
+	const vec4 gb0 = texelFetch(image_3[0], ivec2(px, py), 0); // v0..v3
+	const uint gb0_w_u = cvtu(fma(255.0, gb0.w, 0.5));         // v11
+	if ((gb0_w_u & 15u) != 6u) return;
+
+	// ---- Section 2: G-buffer fetches & material/geometry unpack (0x00ec..0x0650) ----
+	const uvec4 gb10_0 = texelFetch(image_10[0], ivec2(px, py), 0); // v3..v6
+	const float depth  = texelFetch(image_3[1], ivec2(px, py), 0).x; // v7
+
+	const uint cb35_u = CB(35u); // offset 140 (s20)
+	const float px_f = float(px); // v32
+	const float py_f = float(py); // v31
+	const float jitter_bit = float((cb35_u + py) & 1u) - 0.5; // v17
+
+	// Octahedral primary normal N (v55, v54, v53) from gb10_0.xy
+	const uint n_pack = (gb10_0.x << 16u) | gb10_0.y; // v9
+	const uint ny_u = gb10_0.y & 0xffffu;
+	const uint nx_u = n_pack >> 16u;
+	const float ny_oct = fma(uintBitsToFloat(0x38000080u), float(ny_u), -1.0); // v4
+	const float nx_oct = fma(uintBitsToFloat(0x38000080u), float(nx_u), -1.0); // v9
+	const float ny_abs_m1 = abs(ny_oct) - 1.0; // v10
+	const float nx_flip_base = 1.0 - abs(nx_oct); // v14
+	const float nx_flip = (ny_u > 32767u) ? nx_flip_base : -nx_flip_base;
+	const float ny_flip = (nx_u > 32767u) ? -ny_abs_m1 : ny_abs_m1;
+	const bool oct_fold = (-abs(nx_oct)) < ny_abs_m1;
+	const float n_x0 = oct_fold ? nx_flip : ny_oct; // v5
+	const float n_y0 = oct_fold ? ny_flip : nx_oct; // v4
+	const float n_z0 = (-abs(nx_oct)) - ny_abs_m1;  // v6
+	const float n_rsq = inversesqrt(flushf(fma(n_z0, n_z0, fma(n_y0, n_y0, n_x0 * n_x0))));
+	const vec3 N = vec3(n_rsq * n_x0, n_rsq * n_y0, n_rsq * n_z0); // v55, v54, v53
+
+	// Screen UV & world position W (v62, v63, v64) + view vector V (v59, v57, v56)
+	const float uv_x = CBF(20u) * (px_f + 0.5); // v29 (offset 80)
+	const float uv_y = CBF(21u) * (py_f + 0.5); // v30 (offset 84)
+	const float jitter_u = fma(uintBitsToFloat(cb35_u), jitter_bit, uv_x); // v13
+	const float ndc_y = fma(2.0, uv_y, -1.0);     // v8
+	const float ndc_x = fma(2.0, jitter_u, -1.0); // v14
+
+	float wp_w = fma(CBF(12u), ndc_x, fma(CBF(13u), -ndc_y, fma(depth, CBF(14u), CBF(15u))));
+	float wp_x = fma(CBF(0u),  ndc_x, fma(CBF(1u),  -ndc_y, fma(depth, CBF(2u),  CBF(3u))));
+	float wp_y = fma(CBF(4u),  ndc_x, fma(CBF(5u),  -ndc_y, fma(depth, CBF(6u),  CBF(7u))));
+	float wp_z = fma(CBF(8u),  ndc_x, fma(CBF(9u),  -ndc_y, fma(depth, CBF(10u), CBF(11u))));
+	const float rcp_w = 1.0 / flushf(wp_w);
+	const vec3 W = vec3(rcp_w * wp_x, rcp_w * wp_y, rcp_w * wp_z); // v62, v63, v64
+	const float v_rsq = inversesqrt(flushf(fma(W.z, W.z, fma(W.y, W.y, W.x * W.x))));
+	const vec3 V = vec3(v_rsq * (-W.x), v_rsq * (-W.y), v_rsq * (-W.z)); // v59, v57, v56
+
+	// Unpack coat/clearcoat params from gb10_0.zw (v3 = (gb10_0.z << 16) | gb10_0.w)
+	const uint mat_pack = (gb10_0.z << 16u) | gb10_0.w; // v3
+	const float coat_ior_u = float(gb10_0.w & 255u) * INV_255;
+	const float metal = float((mat_pack >> 24u) & 255u) * INV_255; // v61
+	float coat_f0 = uintBitsToFloat(0x3e23d70au) * (coat_ior_u * coat_ior_u);
+	coat_f0 = fma(metal, -coat_f0, coat_f0); // v36
+	const uint coat_weight_u = (mat_pack >> 8u) & 255u; // v9, v13
+	const bool has_coat = coat_weight_u > 0u; // s58
+	const float coat_rough = fma(uintBitsToFloat(0xbb808081u), float((mat_pack >> 16u) & 255u), 1.0); // v58
+	const float coat_weight = float(coat_weight_u) * INV_255; // v35
+
+	// Optional coat DFG lookup (0x0310..0x0360)
+	float coat_dfg_f = 0.0; // v33
+	float coat_ec    = 0.0; // v34
+	if (has_coat) {
+		float ndv_c = clamp(fma(N.z, V.z, fma(N.y, V.y, V.x * N.x)), 0.0, 1.0);
+		float r2_c = coat_rough * coat_rough;
+		vec2 dfg_c = textureLod(sampler2D(image_3[2], samplers[0]), vec2(ndv_c, r2_c), 0.0).xy;
+		coat_dfg_f = fma(coat_f0, dfg_c.x - dfg_c.y, dfg_c.y);
+		coat_ec    = (1.0 / flushf(dfg_c.x)) - 1.0;
+	}
+
+	// Fetch remaining G-buffers (0x0390..0x03a0)
+	const vec4 gb3    = texelFetch(image_3[3], ivec2(px, py), 0);  // v7..v10 (secondary normal + basis idx)
+	const vec4 gb4    = texelFetch(image_3[4], ivec2(px, py), 0);  // v3..v6  (albedo RGB + extra)
+	const uvec4 gb10_1 = texelFetch(image_10[1], ivec2(px, py), 0); // v16..v18 (bent normal + micro AO)
+
+	const uint tile_list_row = CB(32u); // offset 128
+	const uint tile_linear = (tile_list_row * (packed_tile & 0xffffu)) + (packed_tile >> 16u); // s11
+	const uint s56 = uniform_buffers[0].d[u0]; // global feature flags (s0+944)
+	const bool flag_no_direct_lights = (s56 & 0x1000u) != 0u; // s57
+	const uint cb172 = CB(172u); // offset 688
+	const uint tile_word_base = cb172 * tile_linear; // s48
+	const uint tile_hdr0 = LD(4, b4 + (tile_linear << 1u));      // s2 (punctual light range)
+	const uint tile_hdr1 = LD(4, b4 + (tile_linear << 1u) + 1u); // s3 (reflection probe range)
+
+	const uint sss_mask_a = CB(104u); // offset 416 (s8)
+	const uint sss_mask_b = CB(105u); // offset 420 (s9)
+
+	// Unpack secondary normal N2 (v20, v19, v18) via 6 tangent basis matrices in buffers[0]
+	const float tnx = fma(2.0, gb3.x, -1.0); // v66
+	const float tny = fma(2.0, gb3.y, -1.0); // v67
+	const float tnz = sqrt(flushf(clamp(1.0 - fma(tny, tny, tnx * tnx), 0.0, 1.0))); // v68
+	const uint basis_hi = cvtu(fma(3.0, gb3.w, 0.5));
+	const uint basis_id = min(5u, (basis_hi << 1u) + (gb3.z > 0.5 ? 1u : 0u)); // v14
+	const uint basis_row0 = 0xd8u + ((basis_id * 48u) >> 4u); // 0xd8 + 3*basis_id
+	const uint basis_off  = (basis_id * 48u) & 15u;           // 0
+
+	// Secondary roughness (v60, v45 = v60^2)
+	const float rough_lin = clamp(1.0 + fma(uintBitsToFloat(0xc0008081u), abs(gb3.z - 0.5), uintBitsToFloat(0x3b40f0feu)), 0.0, 1.0); // v60
+	const float rough2 = rough_lin * rough_lin; // v45
+
+	// Packed surface flags / SSS profile index (v65)
+	const uint gb0_r_u = cvtu(fma(255.0, clamp(gmax(0.0, gb0.x), 0.0, 1.0), 0.5));
+	const uint gb4_w_u = cvtu(fma(255.0, clamp(gmax(0.0, gb4.w), 0.0, 1.0), 0.5));
+	const uint surf_flags_hi = (gb0_w_u >> 4u) & 15u; // v73
+	const uint v13_pack = (gb0_r_u << 16u) | surf_flags_hi;
+	const uint v65 = ((gb0_w_u << 4u) & 0xf0u) | ((gb4_w_u << 8u) | v13_pack);
+
+	// Cavity / micro-occlusion (v51, v52)
+	const uint micro_u = cvtu(fma(255.0, clamp(INV_255 * float(gb10_1.z & 255u), 0.0, 1.0), 0.5)) & 255u; // v51
+	const float micro_ao = INV_255 * float(micro_u); // v52
+
+	// Base specular F0 (v41, v42, v44)
+	const float spec_ior2 = gb0.z * gb0.z; // v12
+	const float f0_dielec = uintBitsToFloat(0x3e23d70au) * spec_ior2;
+	const vec3 F0 = vec3(
+		fma(metal, fma(uintBitsToFloat(0x3e23d70au), -spec_ior2, gb4.x), f0_dielec),
+		fma(metal, fma(uintBitsToFloat(0x3e23d70au), -spec_ior2, gb4.y), f0_dielec),
+		fma(metal, fma(uintBitsToFloat(0x3e23d70au), -spec_ior2, gb4.z), f0_dielec)
+	); // v41, v42, v44
+
+	// SSS profile loads from buffers[0] using vsharp.w[3] stride (0x05b4..0x05f0)
+	const uint sss_prof_idx = (v65 >> 21u) & 7u; // v8
+	const uint sss_bit = 1u << sss_prof_idx;     // v43
+	const uint sss_en_a = sss_mask_a & sss_bit;  // v50
+	const uint sss_en_b = sss_mask_b & sss_bit;  // v48
+	const float sss_scale = uintBitsToFloat(0x3d042108u) * float((v65 >> 16u) & 31u); // v49
+
+	const uint ba0 = basis_row0 * s0_stride + basis_off + b0_byte;
+	const uint ba1 = (basis_row0 + 1u) * s0_stride + basis_off + b0_byte;
+	const uint ba2 = (basis_row0 + 2u) * s0_stride + basis_off + b0_byte;
+	const vec3 m0 = vec3(LDF(0, BIDX(ba0, b0_byte)), LDF(0, BIDX(ba0 + 4u, b0_byte)), LDF(0, BIDX(ba0 + 8u, b0_byte)));
+	const vec3 m1 = vec3(LDF(0, BIDX(ba1, b0_byte)), LDF(0, BIDX(ba1 + 4u, b0_byte)), LDF(0, BIDX(ba1 + 8u, b0_byte)));
+	const vec3 m2 = vec3(LDF(0, BIDX(ba2, b0_byte)), LDF(0, BIDX(ba2 + 4u, b0_byte)), LDF(0, BIDX(ba2 + 8u, b0_byte)));
+
+	const uint sa0 = (10u + sss_prof_idx) * s0_stride + b0_byte;
+	const uint sa1 = (18u + sss_prof_idx) * s0_stride + b0_byte;
+	const vec4 sss_p0 = vec4(
+		LDF(0, BIDX(sa0, b0_byte)), LDF(0, BIDX(sa0 + 4u, b0_byte)),
+		LDF(0, BIDX(sa0 + 8u, b0_byte)), LDF(0, BIDX(sa0 + 12u, b0_byte))
+	); // v6..v9
+	const vec4 sss_p1 = vec4(
+		LDF(0, BIDX(sa1, b0_byte)), LDF(0, BIDX(sa1 + 4u, b0_byte)),
+		LDF(0, BIDX(sa1 + 8u, b0_byte)), LDF(0, BIDX(sa1 + 12u, b0_byte))
+	); // v10..v13 (v10=thick_scale, v11=trans_strength, v12=depth_scale, v13=exp_bias)
+
+	const vec3 sss_rad = vec3(sss_p0.x * sss_scale, sss_p0.y * sss_scale, sss_p0.z * sss_scale); // v46, v47, v49
+	const float sss_blend = sss_p0.w; // v9
+
+	// World-space secondary normal N2 (v20, v19, v18) & N2dotV (v21)
+	const vec3 N2 = vec3(
+		fma(m0.x, tnx, fma(tny, m0.y, m0.z * tnz)),
+		fma(m1.x, tnx, fma(tny, m1.y, m1.z * tnz)),
+		fma(m2.x, tnx, fma(tny, m2.y, m2.z * tnz))
+	);
+	const float N2dotV = fma(N2.z, V.z, fma(V.y, N2.y, N2.x * V.x)); // v21
+
+	precise vec3 acc_diff = vec3(0.0); // v37, v2, v0
+	precise vec3 acc_spec = vec3(0.0); // v40, v39, v38
+
+	// ---- Section 3: Punctual light loop (0x0654..0x17e0) ----
+	if (!flag_no_direct_lights) {
+		const float eps = uintBitsToFloat(0x3727c5acu); // 1e-5
+		const float alpha_base = gmax(uintBitsToFloat(0x3b03126fu), rough2); // v6
+		const float a2_base = alpha_base * alpha_base; // v22
+		const float alpha_coat = gmax(uintBitsToFloat(0x3b03126fu), coat_rough * coat_rough);
+		const float a2_coat = alpha_coat * alpha_coat; // v24
+
+		const float N2dotV_eps = eps + abs(N2dotV); // v23
+		const float NdotV_raw = fma(N.z, V.z, fma(V.y, N.y, V.x * N.x));
+		const float NdotV_eps = eps + abs(NdotV_raw); // v25
+
+		const float vis_v_base = sqrt(flushf(fma(N2dotV_eps, fma(-N2dotV_eps, a2_base, N2dotV_eps), a2_base))); // v70
+		const float vis_v_coat = sqrt(flushf(fma(NdotV_eps,  fma(-NdotV_eps,  a2_coat, NdotV_eps),  a2_coat))); // v26
+
+		const float omV = 1.0 - N2dotV_eps;
+		const float omV2 = omV * omV;
+		const float fresnel_v = fma((-omV2) * omV, omV2, 1.0); // v69
+
+		const float gloss = clamp(uintBitsToFloat(0x3d638e39u) * log2(flushf(fma(2.0, 1.0 / flushf(a2_base), -1.0))), 0.0, 1.0);
+		const float fd_a = gloss * fma(uintBitsToFloat(0x420a0000u), gloss, uintBitsToFloat(0xc26c0000u)); // v66
+		const float fd_b = gmax(uintBitsToFloat(0x410e6666u), fma(uintBitsToFloat(0x42926666u), gloss, uintBitsToFloat(0xc1a9999au))); // v67
+		const float fd_k1 = clamp(fma(uintBitsToFloat(0x400ccccdu), gloss, -0.5), 0.0, 1.0); // v68
+
+		const bool micro_mid = (micro_u + 0xffffff01u) > 0xffffff01u; // !(0xffffff01 >= v38) -> micro_u in 1..254
+		const float micro_default = (micro_u == 0u) ? 0.0 : 1.0; // v72
+		const float micro_rsq = inversesqrt(flushf(1.0 - micro_ao)); // v74
+		const float micro_rcp = 1.0 / flushf(micro_ao);              // v85
+
+		const float sss_inv_r = 1.0 / flushf(gmax(eps, sss_rad.x) * 2.0); // v76
+		const float sss_inv_g = 1.0 / flushf(gmax(eps, sss_rad.y) * 2.0); // v77
+		const float sss_inv_b = 1.0 / flushf(gmax(eps, sss_rad.z) * 2.0); // v78
+		const float alb_log_r = log2(flushf(gmax(eps, gb4.x))); // v79
+		const float alb_log_g = log2(flushf(gmax(eps, gb4.y))); // v80
+		const float alb_log_b = log2(flushf(gmax(eps, gb4.z))); // v81
+		const float sss_thick_mask = clamp(fma(-4.0, gb0.y, 4.0), 0.0, 1.0); // v75
+
+		const float sh_texel_sz = CBF(24u); // offset 96 (s40)
+		const float sh_inv_tex  = CBF(26u); // offset 104 (s42)
+		const float sh_step2    = 2.0 * sh_inv_tex; // v82
+		const float sss_bias    = uintBitsToFloat(0xbe800000u) * sss_p1.w; // v83
+		const float sss_thick0  = sss_p1.x * gb0.y; // v84
+		const float rcp_sss_d   = 1.0 / flushf(sss_p1.z); // v86
+
+		const bool use_ies_trans = (s56 & 0x0100u) != 0u; // s8 -> s51
+		const bool sss_a_nz = sss_en_a != 0u; // s9
+		const bool sss_b_nz = sss_en_b != 0u; // vcc_hi
+		const bool sss_shadow_gather = sss_a_nz && (!flag_no_direct_lights) && sss_b_nz; // s70
+		const bool sss_any_trans = sss_a_nz && (!flag_no_direct_lights); // s49
+		const float micro_str = CBF(200u); // offset 800 (s50)
+		const uint flag_4000  = s56 & 0x4000u; // s52
+		const uint sh_bias_en = CB(702u);  // offset 2808 (s44)
+		const float sh_bias_v = CBF(703u); // offset 2812 (s45)
+
+		const uint l_start = tile_hdr0 & 0x3fffu;
+		const uint l_end   = l_start + ((tile_hdr0 >> 14u) & 0x3fffu);
+
+		for (uint lw = l_start; lw < l_end; lw++) {
+			uint mask = LD(5, b5 + lw + tile_word_base);
+			while (mask != 0u) {
+				uint bit = uint(findLSB(mask));
+				mask &= ~(1u << bit);
+				uint lidx = (lw << 5u) + bit;
+				uint lb = b6 + (lidx << 5u); // 128 bytes = 32 dwords per light
+
+				uint lflags = LD(6, lb + 8u); // offset 32 (s61)
+				if (((lflags >> 19u) & 7u) != 0u) continue;
+
+				vec3 lpos = vec3(LDF(6, lb + 0u), LDF(6, lb + 1u), LDF(6, lb + 2u));
+				float l_inv_r2 = LDF(6, lb + 3u); // s19
+				vec3 lcol = vec3(LDF(6, lb + 4u), LDF(6, lb + 5u), LDF(6, lb + 6u)); // s20..s22
+				float l_soft = LDF(6, lb + 7u); // s23
+				float l_spot_s = LDF(6, lb + 9u);  // s4 (offset 36)
+				float l_spot_o = LDF(6, lb + 10u); // s5 (offset 40)
+				vec3 ldir = vec3(LDF(6, lb + 12u), LDF(6, lb + 13u), LDF(6, lb + 14u)); // s8, s9, vcc_hi
+
+				vec3 toL = lpos - W;
+				float dist2 = fma(toL.z, toL.z, fma(toL.y, toL.y, toL.x * toL.x));
+				float inv_d = inversesqrt(flushf(dist2));
+				vec3 L = inv_d * toL; // v15, v13, v14
+
+				float r_ratio = l_inv_r2 * dist2;
+				float win = clamp(fma(-r_ratio, r_ratio, 1.0), 0.0, 1.0);
+				float inv_dist_att = 1.0 / flushf(gmax(uintBitsToFloat(0x38d1b717u), l_soft + dist2));
+				float l_cos = fma(ldir.z, L.z, fma(ldir.y, L.y, ldir.x * L.x)); // v8
+				float spot = clamp(fma(l_spot_s, l_cos, l_spot_o), 0.0, 1.0);
+				float att = (spot * win) * (spot * win) * inv_dist_att; // v88
+				float N2dotL_raw = fma(N2.z, L.z, fma(L.y, N2.y, N2.x * L.x)); // v89
+				float N2dotL = clamp(gmax(0.0, N2dotL_raw), 0.0, 1.0); // v87
+				float att_ndl = att * N2dotL; // v97
+
+				vec3 l_diff = vec3(0.0); // v93, v90, v91
+				vec3 l_spec = vec3(0.0); // v92, v94, v95
+
+				if (att_ndl > 0.0) {
+					vec3 H_raw = L + V;
+					float h_rsq = inversesqrt(flushf(fma(H_raw.z, H_raw.z, fma(H_raw.y, H_raw.y, H_raw.x * H_raw.x))));
+					vec3 H = h_rsq * H_raw;
+
+					float NdotL = clamp(fma(N.z, L.z, fma(L.y, N.y, L.x * N.x)), 0.0, 1.0); // v99
+					float LdotH = clamp(fma(H.z, L.z, fma(H.y, L.y, L.x * H.x)), 0.0, 1.0); // v98
+					float N2dotH_raw = fma(H.z, N2.z, fma(H.y, N2.y, N2.x * H.x));          // v104
+					float N2dotH = clamp(gmax(0.0, N2dotH_raw), 0.0, 1.0);                  // v101
+					float NdotH = clamp(fma(H.z, N.z, fma(N.y, H.y, N.x * H.x)), 0.0, 1.0); // v102
+
+					// Diffuse (Disney + Gotanda/Frostbite multi-scatter)
+					float omL = 1.0 - N2dotL;
+					float omL2 = omL * omL;
+					float omH = 1.0 - LdotH;
+					float omH2 = omH * omH;
+					float omH4 = omH2 * omH2;
+					float omH5 = omH4 * omH;
+					float fd = fma(omH4, omH, LdotH);
+					float fd_v94 = ((-omL2) * fresnel_v) * omL;
+					float fd_diff = fma(omL2, fd_v94, fresnel_v - fd);
+					float fd_e = exp2((-fd_b) * sqrt(flushf(eps + abs(N2dotH_raw)))) * LdotH;
+					float fd_final = gmax(0.0, fma(uintBitsToFloat(0x41c40000u) + fd_a, fd_e, fma(fd_k1, fd_diff, fd)));
+
+					// Base GGX specular (N2, a2_base)
+					float vis_l_b = sqrt(flushf(fma(N2dotL, fma(-N2dotL, a2_base, N2dotL), a2_base)));
+					float vis_b = fma(N2dotV_eps, vis_l_b, N2dotL * vis_v_base);
+					float d_b = fma(N2dotH, fma(a2_base, N2dotH, -N2dotH), 1.0);
+					float spec_b = (0.5 * a2_base) * (1.0 / flushf(vis_b * (d_b * d_b)));
+					spec_b = fma(spec_b, -coat_weight, spec_b); // * (1 - coat_weight)
+
+					// Coat GGX specular (N, a2_coat)
+					float vis_l_c = sqrt(flushf(fma(NdotL, fma(-NdotL, a2_coat, NdotL), a2_coat)));
+					float vis_c = fma(NdotV_eps, vis_l_c, NdotL * vis_v_coat);
+					float d_c = fma(NdotH, fma(a2_coat, NdotH, -NdotH), 1.0);
+					float F_coat = fma(omH5, -coat_f0, fma(omH4, omH, coat_f0));
+					float spec_c = (((coat_weight * a2_coat) * F_coat) * 0.5) * (1.0 / flushf(vis_c * (d_c * d_c)));
+
+					vec3 F_base = vec3(
+						fma(omH5, -F0.x, fma(omH4, omH, F0.x)),
+						fma(omH5, -F0.y, fma(omH4, omH, F0.y)),
+						fma(omH5, -F0.z, fma(omH4, omH, F0.z))
+					);
+
+					float diff_scale = ((lflags & (1u << 5u)) != 0u) ? att_ndl : 0.0;
+					float spec_scale = ((lflags & (1u << 6u)) != 0u) ? att_ndl : 0.0;
+					l_diff = (lcol * diff_scale) * fd_final;
+					l_spec = (lcol * spec_scale) * vec3(fma(F_base.x, spec_b, spec_c), fma(F_base.y, spec_b, spec_c), fma(F_base.z, spec_b, spec_c));
+				}
+
+				// Micro-occlusion modulation (0x0bb4..0x0bf4)
+				float micro_m = micro_default;
+				if (micro_mid) {
+					float t = clamp(exp2(micro_rcp * log2(flushf(micro_rsq * N2dotL))), 0.0, 1.0);
+					micro_m = t * t;
+				}
+				micro_m = gmin(1.0, fma(micro_str, micro_m - 1.0, 1.0)); // v96
+
+				// Shadow / IES / Cookie / SSS path (0x0bf8..0x17ac)
+				if (flag_4000 == 0u && att > 0.0 && (lflags & 0x0100u) != 0u) {
+					float vis_shadow = 1.0; // v97
+					uint sh_idx = LD(6, lb + 11u); // offset 44 (s63)
+					bool need_sh = (att_ndl > 0.0) || (use_ies_trans && sss_a_nz);
+
+					// IES profile (0x0c4c..0x0d98)
+					if ((lflags & 16u) != 0u && need_sh) {
+						vec3 ies_y = vec3(LDF(6, lb + 20u), LDF(6, lb + 21u), LDF(6, lb + 22u)); // off 80,84,88
+						vec3 ies_x = vec3(LDF(6, lb + 16u), LDF(6, lb + 17u), LDF(6, lb + 18u)); // off 64,68,72
+						float py_ies = fma(ies_y.z, L.z, fma(ies_y.y, L.y, ies_y.x * L.x));
+						float px_ies = fma(ies_x.z, L.z, fma(ies_x.y, L.y, ies_x.x * L.x));
+						float amax = gmax(abs(px_ies), abs(py_ies));
+						float amin = gmin(abs(px_ies), abs(py_ies));
+						float r = (1.0 / flushf(amax)) * amin;
+						float r2 = r * r;
+						float p = fma(uintBitsToFloat(0x3caaae29u), r2, uintBitsToFloat(0xbdae5a36u));
+						p = fma(p, r2, uintBitsToFloat(0x3e3876e2u));
+						p = fma(p, r2, uintBitsToFloat(0xbea91cf3u));
+						p = fma(p, r2, uintBitsToFloat(0x3f7ff738u));
+						float ang = (abs(py_ies) < abs(px_ies)) ? fma(-2.0, r * p, uintBitsToFloat(0x3fc90fdbu)) : 0.0;
+						float base_a = (uintBitsToFloat(0x80000000u) < py_ies) ? uintBitsToFloat(0xc0490fdbu) : 0.0;
+						float at = fma(p, r, ang + base_a);
+						float neg_min = gmin(-py_ies, -px_ies);
+						float neg_max = gmax(-py_ies, -px_ies);
+						if ((0.0 > neg_min) && (0.0 <= neg_max)) at = -at;
+						float ies_u = uintBitsToFloat(0x3e22f983u) * at; // 0.159155 (1/(2*pi))
+						float ies_v = fma(-0.5, l_cos, 0.5);
+						uint ies_slice = LD(7, b7 + (sh_idx * 52u) + 17u) & 0xffffu; // offset 68 = dword 17
+						vis_shadow = textureLod(sampler2DArray(image_4[0], samplers[1]), vec3(ies_u, ies_v, float(ies_slice)), 0.0).x;
+					}
+
+					// Shadow map matrix & projection (0x0da4..0x151c)
+					uint sh_type = (lflags >> 11u) & 3u; // s66
+					float sss_depth_val = uintBitsToFloat(0x447a0000u); // 1000.0 (v13)
+					uint shb = b7 + (sh_idx * 52u); // 208 bytes = 52 dwords
+
+					// Load 4x4 shadow/cookie matrix (s4..s19, offset 0..60)
+					vec4 sm0 = vec4(LDF(7, shb + 0u),  LDF(7, shb + 1u),  LDF(7, shb + 2u),  LDF(7, shb + 3u));
+					vec4 sm1 = vec4(LDF(7, shb + 4u),  LDF(7, shb + 5u),  LDF(7, shb + 6u),  LDF(7, shb + 7u));
+					vec4 sm2 = vec4(LDF(7, shb + 8u),  LDF(7, shb + 9u),  LDF(7, shb + 10u), LDF(7, shb + 11u));
+					vec4 sm3 = vec4(LDF(7, shb + 12u), LDF(7, shb + 13u), LDF(7, shb + 14u), LDF(7, shb + 15u));
+
+					if (sh_type != 0u && need_sh) {
+						float sh_fade_s = LDF(7, shb + 20u); // offset 80
+						float sh_fade_o = LDF(7, shb + 21u); // offset 84
+						float sh_fade = clamp(fma(sh_fade_s, l_cos, sh_fade_o), 0.0, 1.0);
+						sh_fade = sh_fade * sh_fade; // v8
+
+						if (sh_fade > 0.0) {
+							float sh_lin_a = LDF(7, shb + 22u); // offset 88 (s38)
+							float sh_lin_b = LDF(7, shb + 23u); // offset 92 (s39)
+							float sh_uv_sx = LDF(7, shb + 50u); // offset 200 (s36)
+							float sh_uv_sy = LDF(7, shb + 51u); // offset 204 (s37)
+							uint k_idx = (lflags >> 13u) & 1u;  // s65
+
+							float sh_u, sh_v, sh_z, sh_face_f;
+							bool in_frustum;
+							if (sh_type == 2u) {
+								// Point-light cubemap shadow (V_CUBE* on toL)
+								float ax = abs(toL.x), ay = abs(toL.y), az = abs(toL.z);
+								bool z_dom = (az >= ax) && (az >= ay);
+								bool y_dom = (ay >= ax);
+								sh_face_f = z_dom ? (toL.z < 0.0 ? 5.0 : 4.0)
+								          : (y_dom ? (toL.y < 0.0 ? 3.0 : 2.0)
+								                   : (toL.x < 0.0 ? 1.0 : 0.0));
+								float sc = z_dom ? (toL.z < 0.0 ? -toL.x : toL.x)
+								         : (y_dom ? toL.x
+								                  : (toL.x < 0.0 ? toL.z : -toL.z));
+								float tc = z_dom ? -toL.y
+								         : (y_dom ? (toL.y < 0.0 ? -toL.z : toL.z)
+								                  : -toL.y);
+								float ma = z_dom ? (toL.z * 2.0) : (y_dom ? (toL.y * 2.0) : (toL.x * 2.0));
+								float half_ma = 0.5 * abs(ma);
+								float inv_hma = 1.0 / flushf(half_ma);
+								sh_z = inv_hma * fma(-half_ma, sm2.z, sm2.w);
+								sh_u = (-sc) * inv_hma;
+								sh_v = (-tc) * inv_hma;
+								in_frustum = true;
+							} else {
+								// Spot-light projective shadow
+								float cw = fma(sm3.x, W.x, fma(sm3.y, W.y, fma(sm3.z, W.z, sm3.w)));
+								float cz = fma(sm2.x, W.x, fma(sm2.y, W.y, fma(sm2.z, W.z, sm2.w)));
+								float cy = fma(sm1.x, W.x, fma(sm1.y, W.y, fma(sm1.z, W.z, sm1.w)));
+								float cx = fma(sm0.x, W.x, fma(sm0.y, W.y, fma(sm0.z, W.z, sm0.w)));
+								float rcw = 1.0 / flushf(cw);
+								sh_u = rcw * cx;
+								sh_v = (-cy) * rcw;
+								sh_z = rcw * cz;
+								sh_face_f = 0.0;
+								in_frustum = (1.0 >= gmax3(fma(-rcw, cz, 1.0), abs(sh_u), abs(sh_v)));
+							}
+
+							if (sh_bias_en != 0u) {
+								float lin_z = 1.0 / flushf(sh_z - sh_lin_b);
+								sh_z = fma(sh_lin_a, 1.0 / flushf(fma(sh_lin_a, lin_z, -sh_bias_v)), sh_lin_b);
+							}
+
+							uint face_off = cvtu(sh_face_f) << 4u;
+							uint atlas_ba = sh_idx * s7_stride + face_off + 96u + b7_byte;
+							float atlas_ox = LDF(7, BIDX(atlas_ba,      b7_byte));
+							float atlas_oy = LDF(7, BIDX(atlas_ba + 4u, b7_byte));
+
+							uint k_sz     = CB(692u + (k_idx << 2u)); // offset 2768 + k_idx*16 (s46)
+							uint k_row0   = CB(693u + (k_idx << 2u)); // offset 2772 (s47)
+							uint k_stride = CB(694u + (k_idx << 2u)); // offset 2776
+							uint k_half   = (k_sz - 1u) >> 1u;
+
+							float su = fma(sh_u, sh_uv_sx, atlas_ox);
+							float sv = fma(sh_uv_sy, sh_v, atlas_oy);
+							float tu = fma(sh_texel_sz, su, -0.5);
+							float tv = fma(sh_texel_sz, sv, -0.5);
+							int iu = int(cvtflri(tu)) - int(k_half);
+							int iv = int(cvtflri(tv)) - int(k_half);
+							float fu = gfract(tu);
+							float fv = gfract(tv);
+							float om_fu = 1.0 - fu;
+							float om_fv = 1.0 - fv;
+							float w11 = fu * fv;       // v7
+							float w10 = fu * om_fv;    // v102 / v101
+							float w00 = om_fu * om_fv; // v103 / v102
+							float w01 = fv * om_fu;    // v105 / v103
+							float u_start = fma(sh_inv_tex, float(iu), sh_inv_tex);
+							float v_cur   = fma(sh_inv_tex, float(iv), sh_inv_tex);
+
+							float sh_res;
+							if (sss_shadow_gather) {
+								// Non-compare gather4 for shadow + SSS thickness (0x0f5c..0x11f0)
+								float sss_k = uintBitsToFloat(0x3eaaaaabu) * (sh_lin_a * rcp_sss_d); // v101
+								float rcp_z_ref = 1.0 / flushf(sh_lin_b - sh_z); // v100
+								float sum_trans = 0.0; // v119
+								float sum_sh    = 0.0; // v109
+								uint row_base = k_row0;
+								for (uint ky = 0u; ky < k_sz; ky += 2u) {
+									float u_cur = u_start;
+									for (uint kx = 0u; kx < k_sz; kx += 2u) {
+										vec4 g = textureGather(sampler2D(image_3[5], samplers[2]), vec2(u_cur, v_cur), 0);
+										u_cur += sh_step2;
+										uint k0 = 212u + ((row_base + kx) << 2u); // offset 848 + idx*16
+										uint k1 = 212u + ((row_base + kx + k_stride) << 2u);
+										float wt0 = fma(CBF(k0+3u), w00, fma(CBF(k0+2u), w10, fma(CBF(k0+1u), w01, CBF(k0+0u) * w11)));
+										float wt1 = fma(CBF(k0+7u), w00, fma(CBF(k0+6u), w10, fma(CBF(k0+5u), w01, CBF(k0+4u) * w11)));
+										float wt2 = fma(CBF(k1+3u), w00, fma(CBF(k1+2u), w10, fma(CBF(k1+1u), w01, CBF(k1+0u) * w11)));
+										float wt3 = fma(CBF(k1+7u), w00, fma(CBF(k1+6u), w10, fma(CBF(k1+5u), w01, CBF(k1+4u) * w11)));
+
+										float d3 = (1.0 / flushf(g.w - sh_lin_b)) + rcp_z_ref;
+										float d2 = rcp_z_ref + (1.0 / flushf(g.z - sh_lin_b));
+										float d0 = rcp_z_ref + (1.0 / flushf(g.x - sh_lin_b));
+										float d1 = rcp_z_ref + (1.0 / flushf(g.y - sh_lin_b));
+
+										float e3 = exp2(gmin(0.0, fma(sss_k, d3, sss_bias)));
+										float e2 = exp2(gmin(0.0, fma(sss_k, d2, sss_bias)));
+										float e0 = exp2(gmin(0.0, fma(sss_k, d0, sss_bias)));
+										float e1 = exp2(gmin(0.0, fma(sss_k, d1, sss_bias)));
+
+										sum_sh += (g.w <= sh_z) ? wt0 : 0.0;
+										sum_sh += (g.z <= sh_z) ? wt1 : 0.0;
+										sum_sh += (g.x <= sh_z) ? wt2 : 0.0;
+										sum_sh += (g.y <= sh_z) ? wt3 : 0.0;
+
+										sum_trans = fma(wt0, e3, sum_trans);
+										sum_trans = fma(wt1, e2, sum_trans);
+										sum_trans = fma(wt2, e0, sum_trans);
+										sum_trans = fma(wt3, e1, sum_trans);
+									}
+									v_cur += sh_step2;
+									row_base += (k_stride << 1u);
+								}
+								bool valid_s = in_frustum && (0.0 <= atlas_ox);
+								float clamped_tr = valid_s ? clamp(gmax(0.0, sum_trans), 0.0, 1.0) : 0.0;
+								sh_res = valid_s ? clamp(gmax(0.0, sum_sh), 0.0, 1.0) : 1.0;
+								sss_depth_val = -log2(flushf(gmax(eps, clamped_tr)));
+							} else {
+								// Hardware PCF compare gather4 on image_24[0] (0x1320..0x14dc)
+								float sum_sh = 0.0; // v100
+								uint row_base = k_row0;
+								for (uint ky = 0u; ky < k_sz; ky += 2u) {
+									float u_cur = u_start;
+									for (uint kx = 0u; kx < k_sz; kx += 2u) {
+										vec4 g = textureGather(sampler2DShadow(image_24[0], samplers_shadow[3]), vec2(u_cur, v_cur), sh_z);
+										u_cur += sh_step2;
+										uint k0 = 212u + ((row_base + kx) << 2u);
+										uint k1 = 212u + ((row_base + kx + k_stride) << 2u);
+										float wt0 = fma(CBF(k0+3u), w00, fma(CBF(k0+2u), w10, fma(CBF(k0+1u), w01, CBF(k0+0u) * w11)));
+										float wt1 = fma(CBF(k0+7u), w00, fma(CBF(k0+6u), w10, fma(CBF(k0+5u), w01, CBF(k0+4u) * w11)));
+										float wt2 = fma(CBF(k1+3u), w00, fma(CBF(k1+2u), w10, fma(CBF(k1+1u), w01, CBF(k1+0u) * w11)));
+										float wt3 = fma(CBF(k1+7u), w00, fma(CBF(k1+6u), w10, fma(CBF(k1+5u), w01, CBF(k1+4u) * w11)));
+										sum_sh = fma(wt0, g.w, sum_sh);
+										sum_sh = fma(wt1, g.z, sum_sh);
+										sum_sh = fma(wt2, g.x, sum_sh);
+										sum_sh = fma(wt3, g.y, sum_sh);
+									}
+									v_cur += sh_step2;
+									row_base += (k_stride << 1u);
+								}
+								bool valid_s = in_frustum && (0.0 <= atlas_ox);
+								sh_res = valid_s ? clamp(gmax(0.0, sum_sh), 0.0, 1.0) : 1.0;
+							}
+
+							float sh_str = LDF(7, shb + 19u); // offset 76
+							float sh_mod = fma(sh_str, sh_res - 1.0, 1.0) - 1.0;
+							vis_shadow = fma(sh_mod, vis_shadow * sh_fade, vis_shadow);
+						}
+					}
+
+					// Light projection cookie (0x1520..0x1628)
+					float proj_in = 1.0; // v12
+					vec3 cookie = vec3(1.0); // v6, v7, v8
+					if (((lflags >> 9u) & 3u) > 0u) {
+						float cz = fma(sm2.z, W.z, fma(sm2.y, W.y, fma(sm2.x, W.x, sm2.w)));
+						float cy = fma(sm1.z, W.z, fma(sm1.y, W.y, fma(sm1.x, W.x, sm1.w)));
+						float cx = fma(sm0.z, W.z, fma(sm0.y, W.y, fma(sm0.x, W.x, sm0.w)));
+						float cw = fma(sm3.z, W.z, fma(sm3.y, W.y, fma(sm3.x, W.x, sm3.w)));
+						proj_in = (gmax3(abs(cz), abs(cx), abs(cy)) > cw) ? 0.0 : 1.0;
+						if ((lflags & (1u << 7u)) != 0u) {
+							float rcw = 1.0 / flushf(cw);
+							vec4 cr = vec4(LDF(7, shb + 28u), LDF(7, shb + 29u), LDF(7, shb + 30u), LDF(7, shb + 31u)); // offset 112
+							float cu = fma(0.5, fma(cr.z * rcw, cx, cr.z), cr.x);
+							float cv = fma(cr.w, fma((-0.5) * rcw, cy, 0.5), cr.y);
+							cookie = textureLod(sampler2D(image_3[6], samplers[0]), vec2(cu, cv), 0.0).xyz;
+							l_spec *= cookie;
+							l_diff *= cookie;
+						}
+					}
+
+					// Subsurface transmission (0x162c..0x177c)
+					vec3 sss_contrib = vec3(0.0);
+					if (sss_any_trans) {
+						float thick = sss_b_nz ? (gb0.y + sss_depth_val) : sss_thick0; // v98
+						float wrap_t = clamp(fma(uintBitsToFloat(0xbfe8ba2eu), N2dotL_raw, uintBitsToFloat(0x3f68ba2eu)), 0.0, 1.0);
+						float wrap_s = (wrap_t * wrap_t) * fma(-2.0, wrap_t, 3.0) * fma(uintBitsToFloat(0xbe800000u), N2dotL, 0.25);
+						float back_s = vis_shadow * clamp(uintBitsToFloat(0x3dcccccdu) - N2dotL_raw, 0.0, 1.0);
+						float sss_ang = sss_b_nz ? wrap_s : back_s;
+						float diff_att = ((lflags & (1u << 5u)) != 0u) ? att : 0.0;
+						float neg_t2 = (-thick) * thick;
+						float t2_8 = 8.0 * (thick * thick);
+						vec3 tr_a = vec3(
+							exp2(uintBitsToFloat(0x3fb8aa3bu) * (sss_inv_r * neg_t2)),
+							exp2(uintBitsToFloat(0x3fb8aa3bu) * (sss_inv_g * neg_t2)),
+							exp2(uintBitsToFloat(0x3fb8aa3bu) * (sss_inv_b * neg_t2))
+						);
+						vec3 tr_b = vec3(exp2(alb_log_r * t2_8), exp2(alb_log_g * t2_8), exp2(alb_log_b * t2_8));
+						vec3 tr = vec3(
+							fma(tr_b.x - tr_a.x, sss_blend, tr_a.x),
+							fma(tr_b.y - tr_a.y, sss_blend, tr_a.y),
+							fma(tr_b.z - tr_a.z, sss_blend, tr_a.z)
+						);
+						float sss_w = sss_p1.y * sss_ang;
+						sss_contrib = vec3(
+							((lcol.x * diff_att) * sss_thick_mask) * (proj_in * cookie.x) * sss_w * tr.x,
+							((lcol.y * diff_att) * sss_thick_mask) * (proj_in * cookie.y) * sss_w * tr.y,
+							((lcol.z * diff_att) * sss_thick_mask) * (proj_in * cookie.z) * sss_w * tr.z
+						);
+					}
+
+					float full_vis = (proj_in * micro_m) * vis_shadow;
+					acc_diff = vec3(
+						sss_contrib.x + fma(full_vis, l_diff.x, acc_diff.x),
+						sss_contrib.y + fma(full_vis, l_diff.y, acc_diff.y),
+						sss_contrib.z + fma(full_vis, l_diff.z, acc_diff.z)
+					);
+					acc_spec = vec3(
+						fma(full_vis, l_spec.x, acc_spec.x),
+						fma(full_vis, l_spec.y, acc_spec.y),
+						fma(full_vis, l_spec.z, acc_spec.z)
+					);
+				} else {
+					acc_diff = vec3(
+						fma(micro_m, l_diff.x, acc_diff.x),
+						fma(micro_m, l_diff.y, acc_diff.y),
+						fma(micro_m, l_diff.z, acc_diff.z)
+					);
+					acc_spec = vec3(
+						fma(micro_m, l_spec.x, acc_spec.x),
+						fma(micro_m, l_spec.y, acc_spec.y),
+						fma(micro_m, l_spec.z, acc_spec.z)
+					);
+				}
+			}
+		}
+	}
+
+	// ---- Section 4: Conditional direct lighting modulation & IBL/AO setup (0x17e4..0x1aa0) ----
+	float sun_ratio_r = 0.0; // v74
+	const bool flag_4000_b = (s56 & 0x4000u) != 0u; // s60
+	if (flag_4000_b) {
+		sun_ratio_r = 1.0;
+		if (CB(179u) == 0u) { // offset 716
+			vec2 rt_uv = vec2(CBF(860u) * uv_x, CBF(861u) * uv_y); // offset 3440
+			vec3 s1 = quantize_d16(textureLod(sampler2D(image_3[7], samplers[4]), rt_uv, 0.0));
+			float s1_len2 = fma(s1.z, s1.z, fma(s1.y, s1.y, fma(s1.x, s1.x, -0.0)));
+			vec3 ratio = vec3(1.0);
+			if (!(s1_len2 < uintBitsToFloat(0x3a83126fu))) {
+				vec3 s2 = quantize_d16(textureLod(sampler2D(image_3[8], samplers[4]), rt_uv, 0.0));
+				ratio.x = clamp(fma(s2.x, 1.0 / flushf(s1.x), -0.0), 0.0, 1.0);
+				ratio.y = clamp(fma(s2.y, 1.0 / flushf(s1.y), -0.0), 0.0, 1.0);
+				ratio.z = clamp(fma(s2.z, 1.0 / flushf(s1.z), -0.0), 0.0, 1.0);
+			}
+			float co = fma(-0.5, ratio.z, 0.5 * ratio.x); // v6
+			float cg0 = fma(0.25, -ratio.z, 0.5 * ratio.y);
+			float cg = fma(ratio.x, -0.25, cg0); // v8
+			float y_val = fma(ratio.z, 0.25, fma(ratio.x, 0.25, 0.5 * ratio.y)); // v7
+			float y_adj = clamp(fma(CBF(700u), y_val, CBF(701u)), 0.0, 1.0); // offset 2800
+			float g_mod = gmax(0.0, cg + y_adj);
+			float t_sub = y_adj - cg;
+			float r_mod = gmax(0.0, co + t_sub);
+			float b_mod = gmax(0.0, t_sub - co);
+			sun_ratio_r = r_mod;
+			acc_diff = vec3(acc_diff.x * r_mod, acc_diff.y * g_mod, acc_diff.z * b_mod);
+			acc_spec = vec3(acc_spec.x * r_mod, acc_spec.y * g_mod, acc_spec.z * b_mod);
+		}
+	}
+
+	const float N2dotV_sat = clamp(gmax(0.0, N2dotV), 0.0, 1.0); // v76
+	const float ao_ssao = textureLod(sampler2D(image_3[9], samplers[0]), vec2(uv_x, uv_y), 0.0).x; // v75
+	const vec3 gi_raw   = texelFetch(image_3[10], ivec2(px, py), 0).xyz; // v12..v14
+	const vec3 dfg      = textureLod(sampler2D(image_3[2], samplers[0]), vec2(N2dotV_sat, rough2), 0.0).xyz; // v6, v7, v8
+
+	const float exp_ao = exp2(fma(-16.0, rough2, -1.0));
+	const float ao_pow_exp = fma(N2dotV_sat, -fma(-7.0, rough2, 8.0), N2dotV_sat + fma(-7.0, rough2, 8.0));
+	const float ao_spec_raw = exp2(log2(flushf(clamp(ao_ssao + exp2(exp_ao * log2(flushf(abs(ao_ssao + N2dotV_sat)))) - 1.0, 0.0, 1.0))) * ao_pow_exp);
+	const float gb_ao = INV_255 * float((v65 >> 8u) & 255u);
+	const float spec_ao = gmin3(ao_spec_raw, micro_ao, gb_ao); // v65
+
+	const float gi_scale  = CBF(17u); // offset 68 (s45)
+	const float hdr_scale = CBF(18u); // offset 72 (s46)
+	const float rtgi_str  = CBF(19u); // offset 76 (s47)
+	const vec3 gi_diff = gi_scale * gi_raw; // v22, v23, v24
+
+	const float dfg_diff = dfg.x - dfg.y;
+	const vec3 env_brdf = vec3(
+		fma(F0.x, dfg_diff, dfg.y),
+		fma(F0.y, dfg_diff, dfg.y),
+		fma(F0.z, dfg_diff, dfg.y)
+	); // v25, v26, v7
+
+	// Reflection vector R2 = -V - 2*N2dotV*(-N2) (v72, v71, v70)
+	const float neg2_ndv = -2.0 * N2dotV;
+	vec3 R2 = vec3(
+		fma(-N2.x, neg2_ndv, -V.x),
+		fma(-N2.y, neg2_ndv, -V.y),
+		fma(-N2.z, neg2_ndv, -V.z)
+	);
+
+	// ---- Section 5: Reflection probe loop (0x1aa4..0x2830) ----
+	float rem_w = 1.0; // v69
+	bool need_fallback = true; // v77
+	precise vec3 ibl_spec = vec3(0.0); // v68, v67, v66
+
+	if ((tile_hdr1 >> 28u) > 0u) {
+		const float r2_coat = coat_rough * coat_rough;
+		const float om_r2_c = fma(-coat_rough, coat_rough, 1.0);
+		const float om_r2_b = 1.0 - rough2;
+		const float NdotV_c = fma(V.z, N.z, fma(N.y, V.y, V.x * N.x));
+		const float NdotV_c_sat = clamp(gmax(0.0, NdotV_c), 0.0, 1.0);
+		const float neg2_ndv_c = -2.0 * NdotV_c;
+
+		const vec3 R_coat_raw = vec3(
+			fma(neg2_ndv_c, -N.x, (-V.x) + (-N.x)),
+			fma(neg2_ndv_c, -N.y, (-V.y) + (-N.y)),
+			fma(neg2_ndv_c, -N.z, (-V.z) + (-N.z))
+		);
+		const float dom_c = om_r2_c * fma(coat_rough, coat_rough, sqrt(flushf(clamp(gmax(0.0, om_r2_c), 0.0, 1.0))));
+		const vec3 R_coat_dom = vec3(fma(dom_c, R_coat_raw.x, N.x), fma(dom_c, R_coat_raw.y, N.y), fma(dom_c, R_coat_raw.z, N.z)); // v78, v79, v80
+
+		const float dom_b = om_r2_b * (sqrt(flushf(clamp(gmax(0.0, om_r2_b), 0.0, 1.0))) + rough2);
+		const vec3 R_base_dom = vec3(fma(dom_b, R2.x - N2.x, N2.x), fma(dom_b, R2.y - N2.y, N2.y), fma(dom_b, R2.z - N2.z, N2.z)); // v81, v82, v83
+
+		const float lod_fac_b = rough2 * fma(rough_lin, -clamp(2.0 * N2dotV_sat, 0.0, 1.0), rough_lin + clamp(2.0 * N2dotV_sat, 0.0, 1.0)); // v84
+		const float lod_fac_c = r2_coat * fma(coat_rough, -clamp(2.0 * NdotV_c_sat, 0.0, 1.0), coat_rough + clamp(2.0 * NdotV_c_sat, 0.0, 1.0)); // v73
+
+		const float rc_sat = clamp(gmax(0.0, r2_coat), 0.0, 1.0);
+		const float smooth_c = (rc_sat * rc_sat) * fma(-2.0, rc_sat, 3.0); // v85
+		const float rb_sat = clamp(gmax(0.0, rough2), 0.0, 1.0);
+		const float smooth_b = (rb_sat * rb_sat) * fma(-2.0, rb_sat, 3.0); // v87
+
+		const float gi_luma = fma(gi_diff.z, uintBitsToFloat(0x3e682fb4u),
+		                          fma(gi_diff.y, uintBitsToFloat(0x400fca36u), uintBitsToFloat(0x3f2b0aadu) * gi_diff.x)); // v86
+
+		const bool allow_probe = (surf_flags_hi & 8u) != 0u; // s62
+		const bool probe_ext   = (surf_flags_hi & 4u) != 0u; // s63
+		const float probe_thresh = CBF(207u); // offset 828 (s61)
+		const float probe_thresh_sat = clamp(gmax(0.0, probe_thresh), 0.0, 1.0); // v88
+		const float om_coat_w = 1.0 - coat_weight; // v89
+
+		const uint p_start = tile_hdr1 & 0x3fffu;
+		const uint p_end   = p_start + ((tile_hdr1 >> 14u) & 0x3fffu);
+		const uint p_word_off = CB(173u) + tile_word_base; // offset 692 + s48 (s66)
+		const float p_lod_scale = CBF(177u); // offset 708 (s2)
+		const float p_int_scale = CBF(178u); // offset 712 (s3)
+		const float p_mul_scale = CBF(202u); // offset 808 (s67)
+
+		for (uint pw = p_start; pw < p_end; pw++) {
+			uint pmask = LD(5, b5 + pw + p_word_off);
+			bool active_in_word = true;
+			while (active_in_word && pmask != 0u) {
+				uint pbit = uint(findLSB(pmask));
+				pmask &= ~(1u << pbit);
+				uint pidx = (pw << 5u) + pbit;
+				uint pb = b8 + pidx * 48u; // 192 bytes = 48 dwords
+
+				uint pflags = LD(8, pb + 3u); // offset 12 (s73)
+				if (((pflags >> 14u) & 3u) != 1u) {
+					// Check early-out even when skipped (0x2800..0x281c)
+					if ((probe_thresh >= 1.0) && (rem_w <= probe_thresh_sat)) {
+						need_fallback = false;
+						active_in_word = false;
+					}
+					continue;
+				}
+
+				bool skip_flag = (!probe_ext) && ((pflags & 2u) != 0u);
+				if (allow_probe && !skip_flag) {
+					// Load probe transform (offset 16..60 -> dwords 4..15) and params (offset 80..140 -> dwords 20..35)
+					vec4 pm0 = vec4(LDF(8, pb + 4u),  LDF(8, pb + 5u),  LDF(8, pb + 6u),  LDF(8, pb + 7u));  // s20..s23
+					vec4 pm1 = vec4(LDF(8, pb + 8u),  LDF(8, pb + 9u),  LDF(8, pb + 10u), LDF(8, pb + 11u)); // s24..s27
+					vec4 pm2 = vec4(LDF(8, pb + 12u), LDF(8, pb + 13u), LDF(8, pb + 14u), LDF(8, pb + 15u)); // s48..s51
+
+					vec4 pp0 = vec4(LDF(8, pb + 20u), LDF(8, pb + 21u), LDF(8, pb + 22u), LDF(8, pb + 23u)); // s4..s7
+					vec4 pp1 = vec4(LDF(8, pb + 24u), LDF(8, pb + 25u), LDF(8, pb + 26u), LDF(8, pb + 27u)); // s8..s11
+					vec4 pp2 = vec4(LDF(8, pb + 28u), LDF(8, pb + 29u), LDF(8, pb + 30u), LDF(8, pb + 31u)); // s12..s15
+					vec4 pp3 = vec4(LDF(8, pb + 32u), LDF(8, pb + 33u), LDF(8, pb + 34u), LDF(8, pb + 35u)); // s16..s19
+
+					uint cube_idx = (pflags >> 4u) & 255u;
+					bool parallax = (pflags & 1u) != 0u;
+					bool use_sh   = (pflags & 4u) != 0u;
+					bool sh_uncl  = (pflags & 8u) != 0u;
+
+					if (((pflags >> 16u) & 3u) != 0u) {
+						// ---- Box-projected reflection probe (0x1d40..0x22ec) ----
+						vec3 lp = vec3(
+							fma(pm0.x, W.x, fma(pm0.y, W.y, fma(pm0.z, W.z, pm0.w))),
+							fma(pm1.x, W.x, fma(pm1.y, W.y, fma(pm1.z, W.z, pm1.w))),
+							fma(pm2.x, W.x, fma(pm2.y, W.y, fma(pm2.z, W.z, pm2.w)))
+						); // v92, v90, v91
+						vec3 lr = vec3(
+							fma(pm0.x, R_base_dom.x, fma(pm0.y, R_base_dom.y, pm0.z * R_base_dom.z)),
+							fma(pm1.x, R_base_dom.x, fma(pm1.y, R_base_dom.y, pm1.z * R_base_dom.z)),
+							fma(pm2.x, R_base_dom.x, fma(pm2.y, R_base_dom.y, pm2.z * R_base_dom.z))
+						); // v13, v12, v15
+
+						float t_hit = 1.0;
+						bool hit_ok = true;
+						if (parallax) {
+							float tz = (1.0 / flushf(lr.z)) * (((lr.z > 0.0) ? pp2.z : -pp2.z) - lp.z);
+							float ty = (1.0 / flushf(lr.y)) * (((lr.y > 0.0) ? pp2.y : -pp2.y) - lp.y);
+							float tx = (1.0 / flushf(lr.x)) * (((lr.x > 0.0) ? pp2.x : -pp2.x) - lp.x);
+							t_hit = gmin3(tz, tx, ty);
+							hit_ok = (0.0 <= t_hit);
+						}
+
+						if (hit_ok) {
+							vec3 off_p = lp - pp0.xyz; // v111, v98, v112
+							vec3 hit_d = vec3(fma(t_hit, lr.x, off_p.x), fma(t_hit, lr.y, off_p.y), fma(t_hit, lr.z, off_p.z));
+							float blend_p = parallax ? smooth_b : 1.0;
+							float hit_rsq = inversesqrt(flushf(fma(hit_d.z, hit_d.z, fma(hit_d.y, hit_d.y, hit_d.x * hit_d.x))));
+							vec3 sample_d = vec3(
+								fma(lr.x - hit_d.x, blend_p, hit_d.x),
+								fma(lr.y - hit_d.y, blend_p, hit_d.y),
+								fma(lr.z - hit_d.z, blend_p, hit_d.z)
+							);
+							float dist_r = t_hit * hit_rsq; // v104
+							float lod_b = log2(flushf(fma(p_lod_scale, fma(fma(-dist_r, lod_fac_b, lod_fac_b), blend_p, dist_r * lod_fac_b), 1.0)));
+							vec3 cc = cube_coord(sample_d, cube_idx);
+							vec4 s_col = textureLod(sampler2DArray(image_4[1], samplers[5]), cc, lod_b);
+							float s_a  = textureLod(sampler2DArray(image_4[2], samplers[5]), cc, lod_b).x;
+
+							vec3 p_spec = (s_col.xyz * rem_w) * env_brdf;
+							float p_alpha = s_a * s_col.w;
+
+							if (has_coat) {
+								vec3 lrc = vec3(
+									fma(pm0.x, R_coat_dom.x, fma(pm0.y, R_coat_dom.y, pm0.z * R_coat_dom.z)),
+									fma(pm1.x, R_coat_dom.x, fma(pm1.y, R_coat_dom.y, pm1.z * R_coat_dom.z)),
+									fma(pm2.x, R_coat_dom.x, fma(pm2.y, R_coat_dom.y, pm2.z * R_coat_dom.z))
+								);
+								float blend_c = parallax ? smooth_c : 1.0;
+								float lod_c = log2(flushf(fma(p_lod_scale, fma(fma(-dist_r, lod_fac_c, lod_fac_c), blend_c, dist_r * lod_fac_c), 1.0)));
+								float tzc = (1.0 / flushf(lrc.z)) * (((lrc.z > 0.0) ? pp2.z : -pp2.z) - lp.z);
+								float tyc = (1.0 / flushf(lrc.y)) * (((lrc.y > 0.0) ? pp2.y : -pp2.y) - lp.y);
+								float txc = (1.0 / flushf(lrc.x)) * (((lrc.x > 0.0) ? pp2.x : -pp2.x) - lp.x);
+								float tc_hit = gmin3(tzc, txc, tyc);
+								vec3 h_c = vec3(fma(tc_hit, lrc.x, off_p.x), fma(tc_hit, lrc.y, off_p.y), fma(tc_hit, lrc.z, off_p.z));
+								vec3 sc_d = vec3(
+									fma(R_coat_dom.x - h_c.x, blend_c, h_c.x),
+									fma(R_coat_dom.y - h_c.y, blend_c, h_c.y),
+									fma(R_coat_dom.z - h_c.z, blend_c, h_c.z)
+								);
+								vec3 ccc = cube_coord(sc_d, cube_idx);
+								vec4 sc_col = textureLod(sampler2DArray(image_4[1], samplers[5]), ccc, lod_c);
+								float sc_a  = textureLod(sampler2DArray(image_4[2], samplers[5]), ccc, lod_c).x;
+								p_alpha = fma(om_coat_w, p_alpha, sc_a * sc_col.w);
+								p_spec = vec3(
+									fma(om_coat_w, p_spec.x, ((sc_col.x * rem_w) * coat_dfg_f) * coat_weight),
+									fma(om_coat_w, p_spec.y, ((rem_w * coat_dfg_f) * sc_col.y) * coat_weight),
+									fma(om_coat_w, p_spec.z, ((rem_w * coat_dfg_f) * sc_col.z) * coat_weight)
+								);
+							}
+
+							float p_gain = p_int_scale * p_mul_scale;
+							p_spec *= p_gain;
+							if (use_sh) {
+								float sh_rsq = inversesqrt(flushf(fma(sample_d.z, sample_d.z, fma(sample_d.y, sample_d.y, sample_d.x * sample_d.x))));
+								vec3 sh_d = sh_rsq * sample_d;
+								float sh_m = eval_sh_norm(
+									sh_d, pp3.x, pp3.y, pp3.z, pp3.w,
+									LDF(8, pb + 36u), LDF(8, pb + 37u), LDF(8, pb + 38u), LDF(8, pb + 39u), LDF(8, pb + 40u),
+									gi_luma, sh_uncl
+								);
+								p_spec *= sh_m;
+							}
+
+							// Box distance falloff (0x2204..0x22e8)
+							float d2 = 0.0;
+							if (lp.y < -pp1.y) { float t = (-pp1.y) - lp.y; d2 = t * t; }
+							if (lp.x < -pp1.x) { float t = (-pp1.x) - lp.x; d2 = fma(t, t, d2); }
+							if (lp.z < -pp1.z) { float t = (-pp1.z) - lp.z; d2 = fma(t, t, d2); }
+							if (pp1.x < lp.x)  { float t = lp.x - pp1.x;    d2 = fma(t, t, d2); }
+							if (pp1.y < lp.y)  { float t = lp.y - pp1.y;    d2 = fma(t, t, d2); }
+							if (pp1.z < lp.z)  { float t = lp.z - pp1.z;    d2 = fma(t, t, d2); }
+							float f = clamp(fma(-pp0.w, sqrt(flushf(d2)), 1.0), 0.0, 1.0);
+							float w = (pp1.w * (f * f)) * fma(-2.0, f, 3.0);
+							p_spec *= spec_ao;
+							ibl_spec += p_spec * w;
+							rem_w *= clamp(fma(-p_alpha, w, 1.0), 0.0, 1.0);
+						}
+					} else {
+						// ---- Sphere-projected reflection probe (0x22f4..0x27f8) ----
+						vec3 sp_ctr = vec3(LDF(8, pb + 0u), LDF(8, pb + 1u), LDF(8, pb + 2u)); // s44, s45, s17
+						vec4 sp_rad = vec4(LDF(8, pb + 16u), LDF(8, pb + 17u), LDF(8, pb + 18u), LDF(8, pb + 19u)); // s52..s55
+						float R_sph = sp_rad.z + sp_rad.x; // v90
+
+						float t_hit = 1.0;
+						if (parallax) {
+							vec3 dp = W - sp_ctr;
+							float b_dot = fma(dp.z, R_base_dom.z, fma(R_base_dom.y, dp.y, R_base_dom.x * dp.x));
+							float c_val = fma(R_sph, -R_sph, fma(dp.z, dp.z, fma(dp.y, dp.y, dp.x * dp.x)));
+							float b2 = 2.0 * b_dot;
+							float disc = gmax(0.0, fma(-4.0, c_val, b2 * b2));
+							t_hit = 0.5 * abs(fma(-2.0, b_dot, sqrt(flushf(disc))));
+						}
+
+						vec3 lp = vec3(
+							fma(pm0.x, W.x, fma(pm0.y, W.y, fma(pm0.z, W.z, pm0.w))),
+							fma(pm1.x, W.x, fma(pm1.y, W.y, fma(pm1.z, W.z, pm1.w))),
+							fma(pm2.x, W.x, fma(pm2.y, W.y, fma(pm2.z, W.z, pm2.w)))
+						); // v103, v96, v104
+						vec3 lr = vec3(
+							fma(pm0.x, R_base_dom.x, fma(pm0.y, R_base_dom.y, pm0.z * R_base_dom.z)),
+							fma(pm1.x, R_base_dom.x, fma(pm1.y, R_base_dom.y, pm1.z * R_base_dom.z)),
+							fma(pm2.x, R_base_dom.x, fma(pm2.y, R_base_dom.y, pm2.z * R_base_dom.z))
+						); // v14, v15, v97
+
+						vec3 off_p = lp - pp0.xyz; // v110, v111, v112
+						vec3 hit_d = vec3(fma(t_hit, lr.x, off_p.x), fma(t_hit, lr.y, off_p.y), fma(t_hit, lr.z, off_p.z));
+						float blend_p = parallax ? smooth_b : 1.0;
+						float hit_rsq = inversesqrt(flushf(fma(hit_d.z, hit_d.z, fma(hit_d.y, hit_d.y, hit_d.x * hit_d.x))));
+						vec3 sample_d = vec3(
+							fma(lr.x - hit_d.x, blend_p, hit_d.x),
+							fma(lr.y - hit_d.y, blend_p, hit_d.y),
+							fma(lr.z - hit_d.z, blend_p, hit_d.z)
+						);
+						float dist_r = t_hit * hit_rsq; // v105
+						float lod_b = log2(flushf(fma(p_lod_scale, fma(fma(-dist_r, lod_fac_b, lod_fac_b), blend_p, dist_r * lod_fac_b), 1.0)));
+						vec3 cc = cube_coord(sample_d, cube_idx);
+						vec4 s_col = textureLod(sampler2DArray(image_4[1], samplers[5]), cc, lod_b);
+						float s_a  = textureLod(sampler2DArray(image_4[2], samplers[5]), cc, lod_b).x;
+
+						vec3 p_spec = (s_col.xyz * rem_w) * env_brdf;
+						float p_alpha = s_a * s_col.w;
+
+						if (has_coat) {
+							vec3 lrc = vec3(
+								fma(pm0.x, R_coat_dom.x, fma(pm0.y, R_coat_dom.y, pm0.z * R_coat_dom.z)),
+								fma(pm1.x, R_coat_dom.x, fma(pm1.y, R_coat_dom.y, pm1.z * R_coat_dom.z)),
+								fma(pm2.x, R_coat_dom.x, fma(pm2.y, R_coat_dom.y, pm2.z * R_coat_dom.z))
+							);
+							float blend_c = parallax ? smooth_c : 1.0;
+							float lod_c = log2(flushf(fma(p_lod_scale, fma(fma(-dist_r, lod_fac_c, lod_fac_c), blend_c, dist_r * lod_fac_c), 1.0)));
+							float b_dot_c = fma(lrc.z, lp.z, fma(lp.y, lrc.y, lp.x * lrc.x));
+							float c_val_c = fma(R_sph, -R_sph, fma(lp.z, lp.z, fma(lp.y, lp.y, lp.x * lp.x)));
+							float b2_c = 2.0 * b_dot_c;
+							float tc_hit = 0.5 * abs(fma(-2.0, b_dot_c, sqrt(flushf(gmax(0.0, fma(-4.0, c_val_c, b2_c * b2_c))))));
+							vec3 h_c = vec3(fma(tc_hit, lrc.x, off_p.x), fma(tc_hit, lrc.y, off_p.y), fma(tc_hit, lrc.z, off_p.z));
+							vec3 sc_d = vec3(
+								fma(R_coat_dom.x - h_c.x, blend_c, h_c.x),
+								fma(R_coat_dom.y - h_c.y, blend_c, h_c.y),
+								fma(R_coat_dom.z - h_c.z, blend_c, h_c.z)
+							);
+							vec3 ccc = cube_coord(sc_d, cube_idx);
+							vec4 sc_col = textureLod(sampler2DArray(image_4[1], samplers[5]), ccc, lod_c);
+							float sc_a  = textureLod(sampler2DArray(image_4[2], samplers[5]), ccc, lod_c).x;
+							p_alpha = fma(om_coat_w, p_alpha, sc_a * sc_col.w);
+							p_spec = vec3(
+								fma(om_coat_w, p_spec.x, ((sc_col.x * rem_w) * coat_dfg_f) * coat_weight),
+								fma(om_coat_w, p_spec.y, ((rem_w * coat_dfg_f) * sc_col.y) * coat_weight),
+								fma(om_coat_w, p_spec.z, ((rem_w * coat_dfg_f) * sc_col.z) * coat_weight)
+							);
+						}
+
+						float p_gain = p_int_scale * p_mul_scale;
+						p_spec *= p_gain;
+						if (use_sh) {
+							float sh_rsq = inversesqrt(flushf(fma(sample_d.z, sample_d.z, fma(sample_d.y, sample_d.y, sample_d.x * sample_d.x))));
+							vec3 sh_d = sh_rsq * sample_d;
+							float sh_m = eval_sh_norm(
+								sh_d, pp1.x, pp1.y, pp1.z, pp1.w,
+								pp2.x, pp2.y, pp2.z, pp2.w, pp3.x,
+								gi_luma, sh_uncl
+							);
+							p_spec *= sh_m;
+						}
+
+						vec3 dp = W - sp_ctr;
+						float dist = sqrt(flushf(fma(dp.z, dp.z, fma(dp.y, dp.y, dp.x * dp.x))));
+						float f = clamp(sp_rad.y * (R_sph - dist), 0.0, 1.0);
+						float w = (pp3.z * (f * f)) * fma(-2.0, f, 3.0); // s18 = pp3.z
+						p_spec *= spec_ao;
+						ibl_spec += p_spec * w;
+						rem_w *= clamp(fma(-p_alpha, w, 1.0), 0.0, 1.0);
+					}
+				}
+
+				if ((probe_thresh >= 1.0) && (rem_w <= probe_thresh_sat)) {
+					need_fallback = false;
+					active_in_word = false;
+				}
+			}
+		}
+	}
+
+	// ---- Section 6: Global fallback cubemap IBL (0x2830..0x2b70) ----
+	// Preserve exact Wave32 subgroup-any semantics (V_CMP_NE_U32 vcc_lo, 0, v77; S_CMP_GT_U32 vcc_lo, 0).
+	if (subgroupAny(need_fallback)) {
+		const float g_lod_s = CBF(176u); // offset 704
+		const float om_r2_b = 1.0 - rough2;
+		const float dom_b = om_r2_b * (sqrt(flushf(clamp(gmax(0.0, om_r2_b), 0.0, 1.0))) + rough2);
+		const vec3 R_g = vec3(fma(dom_b, R2.x - N2.x, N2.x), fma(dom_b, R2.y - N2.y, N2.y), fma(dom_b, R2.z - N2.z, N2.z));
+		const float k_ndv = clamp(2.0 * N2dotV_sat, 0.0, 1.0);
+		const float lod_g = log2(flushf(fma(g_lod_s * rough2, fma(rough_lin, -k_ndv, rough_lin + k_ndv), 1.0)));
+
+		vec3 g_spec = (rem_w * textureLod(sampler2DArray(image_4[3], samplers[6]), cube_coord(R_g, 0u), lod_g).xyz) * env_brdf;
+
+		if (has_coat) {
+			const float r2_c = coat_rough * coat_rough;
+			const float om_r2_c = fma(-coat_rough, coat_rough, 1.0);
+			const float NdotV_c = fma(V.y, N.y, V.x * N.x);
+			const float neg2_ndv_c = fma(-V.z, N.z, -NdotV_c) * 2.0; // omod(1)
+			const vec3 R_c_raw = vec3(
+				fma(neg2_ndv_c, -N.x, (-V.x) + (-N.x)),
+				fma(neg2_ndv_c, -N.y, (-V.y) + (-N.y)),
+				fma(neg2_ndv_c, -N.z, (-V.z) + (-N.z))
+			);
+			const float dom_c = om_r2_c * fma(coat_rough, coat_rough, sqrt(flushf(clamp(gmax(0.0, om_r2_c), 0.0, 1.0))));
+			const vec3 R_gc = vec3(fma(dom_c, R_c_raw.x, N.x), fma(dom_c, R_c_raw.y, N.y), fma(dom_c, R_c_raw.z, N.z));
+			const float lod_gc = log2(flushf(fma(g_lod_s, r2_c, 1.0)));
+			vec3 gc_col = textureLod(sampler2DArray(image_4[3], samplers[6]), cube_coord(R_gc, 0u), lod_gc).xyz;
+			const float om_cw = 1.0 - coat_weight;
+			g_spec = vec3(
+				fma(g_spec.x, om_cw, ((rem_w * gc_col.x) * coat_dfg_f) * coat_weight),
+				fma(g_spec.y, om_cw, ((rem_w * coat_dfg_f) * gc_col.y) * coat_weight),
+				fma(g_spec.z, om_cw, ((rem_w * coat_dfg_f) * gc_col.z) * coat_weight)
+			);
+		}
+
+		const float gi_luma = fma(gi_diff.z, uintBitsToFloat(0x3e682fb4u),
+		                          fma(gi_diff.y, uintBitsToFloat(0x400fca36u), uintBitsToFloat(0x3f2b0aadu) * gi_diff.x));
+		const float g_sh_m = eval_sh_norm(
+			R_g,
+			CBF(191u), CBF(192u), CBF(193u), CBF(194u),
+			CBF(195u), CBF(196u), CBF(197u), CBF(198u), CBF(199u),
+			gi_luma, (s56 & (1u << 10u)) != 0u
+		);
+		const float g_int = CBF(178u); // offset 712
+		g_spec = (g_int * g_spec) * g_sh_m;
+		ibl_spec = vec3(
+			fma(spec_ao, g_spec.x, ibl_spec.x),
+			fma(spec_ao, g_spec.y, ibl_spec.y),
+			fma(spec_ao, g_spec.z, ibl_spec.z)
+		);
+	}
+
+	// ---- Section 7: Multi-bounce AO & Sun directional light (0x2b74..0x3494) ----
+	// Note: 0x2b7c..0x2d14 unpacks/repacks 12+12b bent normal into low 24 bits of v15,
+	// immediately discarded by V_CVT_F32_UBYTE3 at 0x2d24. Only top 8 bits of gb10_1.y are live.
+	const uint ao_top8 = cvtu(fma(255.0, clamp(INV_255 * float((gb10_1.y >> 8u) & 255u), 0.0, 1.0), 0.5)) & 255u;
+	const float ao_min = gmin3(INV_255 * float(ao_top8), ao_ssao, micro_ao); // v16
+	const vec3 diff_albedo = gb4.xyz * (1.0 - metal); // v61, v17, v62
+
+	// Jimenez multi-bounce AO (v14, v15, v16)
+	const float mb_a = fma(uintBitsToFloat(0x400295eau), ao_min, uintBitsToFloat(0xc0997176u));
+	const float mb_b = fma(uintBitsToFloat(0xbeaa3055u), ao_min, uintBitsToFloat(0x3f244674u));
+	const vec3 mb_ao = clamp(vec3(
+		ao_min * (uintBitsToFloat(0x3f30b780u) + fma(fma(diff_albedo.x, mb_a, mb_b), ao_min, uintBitsToFloat(0x40305532u) * diff_albedo.x)),
+		ao_min * (uintBitsToFloat(0x3f30b780u) + fma(fma(diff_albedo.y, mb_a, mb_b), ao_min, uintBitsToFloat(0x40305532u) * diff_albedo.y)),
+		ao_min * (uintBitsToFloat(0x3f30b780u) + fma(fma(diff_albedo.z, mb_a, mb_b), ao_min, uintBitsToFloat(0x40305532u) * diff_albedo.z))
+	), 0.0, 1.0);
+
+	const bool flag_200 = (s56 & 0x0200u) != 0u; // s2
+	const bool do_sun = ((s56 & 1u) != 0u) && (flag_4000_b || !flag_200);
+	if (do_sun) {
+		vec2 sun_sh_tex = textureLod(sampler2D(image_3[11], samplers[4]), vec2(uv_x, uv_y), 0.0).xy; // v12, v13
+		float sun_sh = flag_4000_b ? sun_ratio_r : sun_sh_tex.x; // v12
+		vec3 sun_dir = vec3(CBF(184u), CBF(185u), CBF(186u)); // offset 736 (s4..s6)
+		vec3 sun_col = vec3(CBF(208u), CBF(209u), CBF(210u)); // offset 832 (s8..s10)
+
+		float N2dotL_sun = fma(sun_dir.z, N2.z, fma(sun_dir.y, N2.y, sun_dir.x * N2.x)); // v63
+		float N2dotL_sun_sat = clamp(gmax(0.0, N2dotL_sun), 0.0, 1.0); // v64
+
+		precise vec3 sun_diff = vec3(0.0); // v77, v78, v79
+		precise vec3 sun_spec = vec3(0.0); // v73, v75, v76
+
+		if (N2dotL_sun > 0.0) {
+			// Representative point / sun disk direction R_sun (v72, v71, v70)
+			float r_dot_s = fma(sun_dir.z, R2.z, fma(sun_dir.y, R2.y, sun_dir.x * R2.x));
+			float sun_cos_ang = CBF(204u); // offset 816
+			vec3 L_spec = R2;
+			if (sun_cos_ang > r_dot_s) {
+				vec3 perp = vec3(fma(sun_dir.x, -r_dot_s, R2.x), fma(sun_dir.y, -r_dot_s, R2.y), fma(sun_dir.z, -r_dot_s, R2.z));
+				float perp_rsq = inversesqrt(flushf(fma(perp.z, perp.z, fma(perp.y, perp.y, perp.x * perp.x))));
+				float sun_sin_ang = CBF(205u); // offset 820
+				float k = sun_sin_ang * perp_rsq;
+				vec3 comb = vec3(
+					fma(perp.x, k, sun_dir.x * sun_cos_ang),
+					fma(perp.y, k, sun_cos_ang * sun_dir.y),
+					fma(perp.z, k, sun_cos_ang * sun_dir.z)
+				);
+				float comb_rsq = inversesqrt(flushf(fma(comb.z, comb.z, fma(comb.y, comb.y, comb.x * comb.x))));
+				L_spec = comb_rsq * comb;
+			}
+
+			const float eps = uintBitsToFloat(0x3727c5acu);
+			vec3 Hd_raw = sun_dir + V;
+			vec3 Hs_raw = L_spec + V;
+			float hd_rsq = inversesqrt(flushf(fma(Hd_raw.z, Hd_raw.z, fma(Hd_raw.y, Hd_raw.y, Hd_raw.x * Hd_raw.x))));
+			float hs_rsq = inversesqrt(flushf(fma(Hs_raw.z, Hs_raw.z, fma(Hs_raw.y, Hs_raw.y, Hs_raw.x * Hs_raw.x))));
+			vec3 Hd = hd_rsq * Hd_raw;
+			vec3 Hs = hs_rsq * Hs_raw;
+
+			float r_b_s = gmax(uintBitsToFloat(0x3d372dbfu), rough_lin);
+			float a_b_s = r_b_s * r_b_s;
+			float a2_b_s = a_b_s * a_b_s; // v57
+			float r_c_s = gmax(uintBitsToFloat(0x3d372dbfu), coat_rough);
+			float a_c_s = r_c_s * r_c_s;
+			float a2_c_s = a_c_s * a_c_s; // v56
+
+			float N2dotV_e = eps + abs(N2dotV);
+			float NdotV_e  = eps + abs(fma(N.z, V.z, fma(V.y, N.y, V.x * N.x)));
+			float N2dotLs  = clamp(fma(N2.z, L_spec.z, fma(N2.y, L_spec.y, L_spec.x * N2.x)), 0.0, 1.0);
+			float NdotLs   = clamp(fma(N.z, L_spec.z, fma(N.y, L_spec.y, L_spec.x * N.x)), 0.0, 1.0);
+			float LsdotHs  = clamp(fma(Hs.z, L_spec.z, fma(L_spec.y, Hs.y, L_spec.x * Hs.x)), 0.0, 1.0);
+			float N2dotHs  = clamp(fma(Hs.z, N2.z, fma(Hs.y, N2.y, N2.x * Hs.x)), 0.0, 1.0);
+			float NdotHs   = clamp(fma(Hs.z, N.z, fma(N.y, Hs.y, N.x * Hs.x)), 0.0, 1.0);
+			float LdotHd   = clamp(fma(sun_dir.z, Hd.z, fma(sun_dir.y, Hd.y, sun_dir.x * Hd.x)), 0.0, 1.0);
+			float N2dotHd  = fma(Hd.z, N2.z, fma(Hd.y, N2.y, N2.x * Hd.x));
+
+			float omVs = 1.0 - N2dotV_e;
+			float omVs2 = omVs * omVs;
+			float fv_s = fma((-omVs2) * omVs, omVs2, 1.0);
+			float omLs = 1.0 - N2dotL_sun_sat;
+			float omLs2 = omLs * omLs;
+			float fl_s = ((-omLs2) * omLs) * omLs2;
+			float omHd = 1.0 - LdotHd;
+			float omHd2 = omHd * omHd;
+			float fd_s = fma(omHd2 * omHd2, omHd, LdotHd);
+
+			float gloss_s = clamp(uintBitsToFloat(0x3d638e39u) * log2(flushf(fma(2.0, 1.0 / flushf(a2_b_s), -1.0))), 0.0, 1.0);
+			float fd_b_s = gmax(uintBitsToFloat(0x410e6666u), fma(uintBitsToFloat(0x42926666u), gloss_s, uintBitsToFloat(0xc1a9999au)));
+			float fd_a_s = fma(fma(uintBitsToFloat(0x420a0000u), gloss_s, uintBitsToFloat(0xc26c0000u)), gloss_s, uintBitsToFloat(0x41c40000u));
+			float fd_k1_s = clamp(fma(uintBitsToFloat(0x400ccccdu), gloss_s, -0.5), 0.0, 1.0);
+			float fd_e_s = exp2((-fd_b_s) * sqrt(flushf(eps + abs(N2dotHd)))) * LdotHd;
+			float fd_sun = gmax(0.0, fma(fd_a_s, fd_e_s, fma(fma(fv_s, fl_s, fv_s - fd_s), fd_k1_s, fd_s)));
+
+			float vis_vb = sqrt(flushf(fma(N2dotV_e, fma(-N2dotV_e, a2_b_s, N2dotV_e), a2_b_s)));
+			float vis_lb = sqrt(flushf(fma(N2dotLs,  fma(-N2dotLs,  a2_b_s, N2dotLs),  a2_b_s)));
+			float vis_b  = fma(N2dotV_e, vis_lb, vis_vb * N2dotLs);
+			float d_b    = fma(N2dotHs, fma(N2dotHs, a2_b_s, -N2dotHs), 1.0);
+			float spec_b = (0.5 * a2_b_s) * (1.0 / flushf(vis_b * (d_b * d_b)));
+			spec_b = fma(spec_b, -coat_weight, spec_b);
+
+			float vis_vc = sqrt(flushf(fma(NdotV_e, fma(-NdotV_e, a2_c_s, NdotV_e), a2_c_s)));
+			float vis_lc = sqrt(flushf(fma(NdotLs,  fma(-NdotLs,  a2_c_s, NdotLs),  a2_c_s)));
+			float vis_c  = fma(NdotV_e, vis_lc, vis_vc * NdotLs);
+			float d_c    = fma(NdotHs, fma(NdotHs, a2_c_s, -NdotHs), 1.0);
+			float omHs   = clamp(1.0 - LsdotHs, 0.0, 1.0);
+			float omHs4  = (omHs * omHs) * (omHs * omHs);
+			float omHs5  = omHs4 * omHs;
+			float F_c    = fma(omHs5, -coat_f0, fma(omHs4, omHs, coat_f0));
+			float spec_c = (((coat_weight * F_c) * a2_c_s) * 0.5) * (1.0 / flushf(vis_c * (d_c * d_c)));
+
+			vec3 F_b = vec3(
+				fma(omHs5, -F0.x, fma(omHs4, omHs, F0.x)),
+				fma(omHs5, -F0.y, fma(omHs4, omHs, F0.y)),
+				fma(omHs5, -F0.z, fma(omHs4, omHs, F0.z))
+			);
+
+			vec3 sun_irrad = sun_col * (N2dotL_sun_sat * sun_sh);
+			sun_diff = fd_sun * sun_irrad;
+			sun_spec = vec3(fma(F_b.x, spec_b, spec_c), fma(F_b.y, spec_b, spec_c), fma(F_b.z, spec_b, spec_c)) * sun_irrad;
+		}
+
+		// Micro-occlusion on sun (0x31fc..0x3254)
+		float micro_sun = (micro_u == 0u) ? 0.0 : 1.0;
+		if ((micro_u + 0xffffff01u) > 0xffffff01u) {
+			float t = clamp(exp2((1.0 / flushf(micro_ao)) * log2(flushf(inversesqrt(flushf(1.0 - micro_ao)) * N2dotL_sun_sat))), 0.0, 1.0);
+			micro_sun = t * t;
+		}
+		vec3 s_diff = sun_diff * micro_sun;
+
+		// Sun SSS transmission (0x3258..0x33c4)
+		if (sss_en_a != 0u) {
+			const float eps = uintBitsToFloat(0x3727c5acu);
+			float thick = (sss_en_b != 0u) ? (gb0.y - log2(flushf(gmax(eps, sun_sh_tex.y)))) : (sss_p1.x * gb0.y);
+			float wrap_t = clamp(fma(uintBitsToFloat(0xbfe8ba2eu), N2dotL_sun, uintBitsToFloat(0x3f68ba2eu)), 0.0, 1.0);
+			float wrap_s = (wrap_t * wrap_t) * fma(-2.0, wrap_t, 3.0) * fma(uintBitsToFloat(0xbe800000u), N2dotL_sun_sat, 0.25);
+			float back_s = sun_sh * clamp(uintBitsToFloat(0x3dcccccdu) - N2dotL_sun, 0.0, 1.0);
+			float sss_ang = (sss_en_b != 0u) ? wrap_s : back_s;
+			float neg_t2 = (-thick) * thick;
+			float t2_8 = 8.0 * (thick * thick);
+			vec3 tr_a = vec3(
+				exp2(uintBitsToFloat(0x3fb8aa3bu) * ((1.0 / flushf(gmax(eps, sss_rad.x) * 2.0)) * neg_t2)),
+				exp2(uintBitsToFloat(0x3fb8aa3bu) * ((1.0 / flushf(gmax(eps, sss_rad.y) * 2.0)) * neg_t2)),
+				exp2(uintBitsToFloat(0x3fb8aa3bu) * ((1.0 / flushf(gmax(eps, sss_rad.z) * 2.0)) * neg_t2))
+			);
+			vec3 tr_b = vec3(
+				exp2(log2(flushf(gmax(eps, gb4.x))) * t2_8),
+				exp2(log2(flushf(gmax(eps, gb4.y))) * t2_8),
+				exp2(log2(flushf(gmax(eps, gb4.z))) * t2_8)
+			);
+			vec3 tr = vec3(
+				fma(tr_b.x - tr_a.x, sss_blend, tr_a.x),
+				fma(tr_b.y - tr_a.y, sss_blend, tr_a.y),
+				fma(tr_b.z - tr_a.z, sss_blend, tr_a.z)
+			);
+			float sss_w = sss_p1.y * sss_ang;
+			float sss_m = clamp(fma(-4.0, gb0.y, 4.0), 0.0, 1.0);
+			s_diff = vec3(
+				fma(tr.x, (sun_col.x * sss_w) * sss_m, s_diff.x),
+				fma(tr.y, (sun_col.y * sss_w) * sss_m, s_diff.y),
+				fma(tr.z, (sun_col.z * sss_w) * sss_m, s_diff.z)
+			);
+		}
+
+		vec3 s_spec = (sun_spec * micro_sun) * CBF(211u); // offset 844
+		if ((s56 & 2u) != 0u) {
+			float f = clamp(fma(uintBitsToFloat(0x3f83f571u), rem_w, uintBitsToFloat(0xbcfd5c5eu)), 0.0, 1.0);
+			float m = clamp(fma(fma(-2.0, f, 3.0), f * f, clamp(uintBitsToFloat(0xbe800000u) + rough2, 0.0, 1.0)), 0.0, 1.0);
+			s_spec *= m;
+		}
+		acc_spec += s_spec;
+
+		float sun_ao_s = CBF(187u); // offset 748
+		acc_diff += vec3(
+			fma(mb_ao.x - 1.0, sun_ao_s * s_diff.x, s_diff.x),
+			fma(mb_ao.y - 1.0, sun_ao_s * s_diff.y, s_diff.y),
+			fma(mb_ao.z - 1.0, sun_ao_s * s_diff.z, s_diff.z)
+		);
+	}
+
+	// ---- Section 8: Energy compensation, RTGI, SSR, IGN dither & dual store (0x3498..0x3a8c) ----
+	const float ec_base = (1.0 / flushf(dfg.x)) - 1.0;
+	const vec3 ec_raw = ec_base * F0;
+	const vec3 ec = vec3(
+		1.0 + fma(fma(coat_ec, coat_f0, -ec_raw.x), coat_weight, ec_raw.x),
+		1.0 + fma(fma(coat_ec, coat_f0, -ec_raw.y), coat_weight, ec_raw.y),
+		1.0 + fma(fma(coat_ec, coat_f0, -ec_raw.z), coat_weight, ec_raw.z)
+	); // v6, v5, v4
+
+	const bool sss_split = ((s56 & 0x0080u) != 0u) && ((CB(106u) & sss_bit) != 0u); // offset 424
+	const vec3 eff_alb = sss_split ? vec3(1.0) : diff_albedo; // v12, v13, v17
+
+	vec3 out_spec = INV_PI * (acc_spec * ec);       // v9, v10, v11
+	vec3 out_diff = INV_PI * (acc_diff * eff_alb);  // v18, v19, v20
+
+	// RTGI / indirect composite (0x3590..0x370c)
+	if (flag_no_direct_lights || ((!flag_4000_b) && flag_200)) {
+		vec2 rt_uv = vec2(CBF(860u) * uv_x, CBF(861u) * uv_y); // offset 3440
+		bool ycocg = CB(203u) != 0u; // offset 812
+		vec3 rt_d = quantize_d16(textureLod(sampler2D(image_3[8], samplers[4]), rt_uv, 0.0));
+		if (ycocg) {
+			float t = rt_d.x - rt_d.z;
+			rt_d = vec3(gmax(0.0, rt_d.y + t), gmax(0.0, rt_d.x + rt_d.z), gmax(0.0, t - rt_d.y));
+		}
+		vec3 rt_s = quantize_d16(textureLod(sampler2D(image_3[7], samplers[4]), rt_uv, 0.0));
+		if (ycocg) {
+			float t = rt_s.x - rt_s.z;
+			rt_s = vec3(gmax(0.0, rt_s.y + t), gmax(0.0, rt_s.x + rt_s.z), gmax(0.0, t - rt_s.y));
+		}
+		float om_cw = 1.0 - coat_weight;
+		float c_dfg = coat_dfg_f * coat_weight;
+		vec3 rt_brdf = vec3(
+			gmax(0.01, fma(env_brdf.x, om_cw, c_dfg)),
+			gmax(0.01, fma(env_brdf.y, om_cw, c_dfg)),
+			gmax(0.01, fma(env_brdf.z, om_cw, c_dfg))
+		);
+		out_spec += vec3(
+			gmax(0.0, (rtgi_str * rt_s.x) * rt_brdf.x),
+			gmax(0.0, (rtgi_str * rt_s.y) * rt_brdf.y),
+			gmax(0.0, (rtgi_str * rt_s.z) * rt_brdf.z)
+		);
+		out_diff += vec3(
+			gmax(0.0, (rtgi_str * rt_d.x) * gmax(0.01, eff_alb.x)),
+			gmax(0.0, (rtgi_str * rt_d.y) * gmax(0.01, eff_alb.y)),
+			gmax(0.0, (rtgi_str * rt_d.z) * gmax(0.01, eff_alb.z))
+		);
+	}
+
+	// SSR composite (0x3710..0x37dc)
+	vec3 spec_ibl = hdr_scale * ibl_spec; // v34, v33, v21
+	uint ssr_mode = CB(174u); // offset 696
+	if (ssr_mode != 0u) {
+		vec4 ssr = textureLod(sampler2D(image_3[12], samplers[0]), vec2(uv_x, uv_y), 0.0);
+		float ssr_a = (ssr_mode == 2u)
+			? textureLod(sampler2D(image_3[13], samplers[0]), vec2(uv_x, uv_y), 0.0).x
+			: ssr.w;
+		float om_ssr = clamp(1.0 - ssr_a, 0.0, 1.0);
+		float ssr_ao = ((s56 & (1u << 11u)) != 0u) ? spec_ao : 1.0;
+		spec_ibl = vec3(
+			ssr_ao * fma(om_ssr, spec_ibl.x, env_brdf.x * gmed3_0(65504.0, ssr.x)),
+			ssr_ao * fma(om_ssr, spec_ibl.y, env_brdf.y * gmed3_0(65504.0, ssr.y)),
+			ssr_ao * fma(om_ssr, spec_ibl.z, env_brdf.z * gmed3_0(65504.0, ssr.z))
+		);
+	}
+
+	// Combine GI diffuse (0x37dc..0x383c)
+	vec3 gi_mod = (mb_ao * dfg.z) * eff_alb;
+	out_diff = hdr_scale * vec3(
+		fma(gi_diff.x, gi_mod.x, out_diff.x),
+		fma(gi_diff.y, gi_mod.y, out_diff.y),
+		fma(gi_diff.z, gi_mod.z, out_diff.z)
+	);
+
+	const uint dither_mode = CB(180u);  // offset 720 (s2)
+	const float ign_seed   = CBF(181u); // offset 724 (s3)
+	const float ign_base   = fma(py_f, uintBitsToFloat(0x3bbf4590u), fma(uintBitsToFloat(0x3d897143u), px_f, ign_seed)); // v7
+	const float hdr_max    = CBF(31u);  // offset 124
+
+	// Optional split-diffuse store to image_31[0] (0x3840..0x3944)
+	float ign_off2 = 0.0; // s12
+	const bool split_out = (s56 & 0x0080u) != 0u; // s20
+	if (split_out) {
+		vec3 d_out = out_diff;
+		if (dither_mode != 0u) {
+			ign_dither(d_out.x, d_out.y, d_out.z, ign_base, dither_mode);
+			ign_off2 = uintBitsToFloat(0x3ed0b766u);
+		}
+		d_out = vec3(gmax(0.0, gmin(hdr_max, d_out.x)), gmax(0.0, gmin(hdr_max, d_out.y)), gmax(0.0, gmin(hdr_max, d_out.z)));
+		imageStore(image_31[0], ivec2(px, py), vec4(d_out, 0.0));
+	}
+
+	// Final HDR combine & store to image_31[1] (0x3948..0x3a84)
+	vec3 final_rgb = vec3(
+		fma(ec.x, spec_ibl.x, hdr_scale * out_spec.x) + (split_out ? 0.0 : out_diff.x),
+		fma(ec.y, spec_ibl.y, hdr_scale * out_spec.y) + (split_out ? 0.0 : out_diff.y),
+		fma(ec.z, spec_ibl.z, hdr_scale * out_spec.z) + (split_out ? 0.0 : out_diff.z)
+	);
+	if (dither_mode != 0u) {
+		ign_dither(final_rgb.x, final_rgb.y, final_rgb.z, ign_off2 + ign_base, dither_mode);
+	}
+	final_rgb = vec3(
+		gmax(0.0, gmin(hdr_max, final_rgb.x)),
+		gmax(0.0, gmin(hdr_max, final_rgb.y)),
+		gmax(0.0, gmin(hdr_max, final_rgb.z))
+	);
+	imageStore(image_31[1], ivec2(px, py), vec4(final_rgb, 0.0));
+}

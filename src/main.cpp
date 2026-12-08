@@ -10,6 +10,10 @@
 #include "common/threads.h"
 #include "common/virtualMemory.h"
 #include "common/switches.h"
+
+namespace Libs::Graphics::Dlss {
+void Probe(const char* tag); // graphics/host_gpu/renderer/dlss.h (a test, KYTY_DLSS_PROBE=1)
+} // namespace Libs::Graphics::Dlss
 #include "emulator.h"
 #include "graphics/host_gpu/renderer/pipeline/shaderBench.h"
 #include "kytyGitVersion.h"
@@ -268,12 +272,18 @@ static bool g_timestamp_scale_given = false;
 static std::string DetectTitleId(const RunOptions& options, const std::string& game_arg) {
 	if (!options.app0_dir.empty()) {
 		const auto json = options.app0_dir / "sce_sys" / "param.json";
-		if (std::FILE* file = Common::File::IsFileExisting(json) ? std::fopen(Common::PathToString(json).c_str(), "rb")
-		                                                         : nullptr;
-		    file != nullptr) {
-			std::string text(65536, '\0');
-			text.resize(std::fread(text.data(), 1, text.size(), file));
-			std::fclose(file);
+		// Read through Common::File (the wide-character file API, and archives): std::fopen of the
+		// UTF-8 text found nothing when the game folder's path had a character outside the ANSI code
+		// page, and the title profile never applied (PORTHEON 2026-11-14: "İ" and "™" in players'
+		// game paths, no title profile in 10 of 10 such logs).
+		Common::File file;
+		if (Common::File::IsFileExisting(json) && file.Open(json, Common::File::Mode::Read)) {
+			const auto size = static_cast<uint32_t>(std::min<uint64_t>(file.Size(), 65536));
+			std::string text(size, '\0');
+			uint32_t    read = 0;
+			file.Read(text.data(), size, &read);
+			file.Close();
+			text.resize(read);
 			if (const auto key = text.find("\"titleId\""); key != std::string::npos) {
 				const auto open  = text.find('"', text.find(':', key) + 1);
 				const auto close = open != std::string::npos ? text.find('"', open + 1) : open;
@@ -422,6 +432,14 @@ static void ApplyTitleProfile(RunOptions& options, const std::string& title_id) 
 			// without waits, own loop limit for the shaders with data-bounded loops.
 			KYTY_SET_DEFAULT_SWITCH("KYTY_INDIRECT_THREADS_GPU", "1");
 			KYTY_SET_DEFAULT_SWITCH("KYTY_WRITE_DATA_BACKED", "1");
+			// PORTHEON 7.1 (A/B of the Pro mode's "grain"): a KYTY_DEBUG_LOOP_GUARD_TIGHT already in
+			// the environment replaces the default list below (a default never overwrites a value that
+			// is set), e.g. without 17a4b810f2137f7d, a43eef93bbb8230a and 1df15270c9e3607b, which then
+			// keep KYTY_DEBUG_LOOP_GUARD. Printed so that the log shows which list ran.
+			if (const char* tight = KYTY_GETENV("KYTY_DEBUG_LOOP_GUARD_TIGHT"); tight != nullptr) {
+				KYTY_INTERNAL_PRINTF("Title profile %s: loop guard (tight) from the environment: %s\n",
+				                     title_id.c_str(), tight);
+			}
 			KYTY_SET_DEFAULT_SWITCH(
 			    "KYTY_GPU_DRIVEN",
 			    "8369f070c43af7cf,32fe50a1e918498b,ac6f8f78cc7d117d,c448f587831bdfe4,4fa7c6c2f0a013f2,"
@@ -430,8 +448,16 @@ static void ApplyTitleProfile(RunOptions& options, const std::string& title_id) 
 			    "17a4b810f2137f7d,fd114615c62d2f26,329f5331d8c2c733,d0f76103e045d1fd,a43eef93bbb8230a,"
 			    "1df15270c9e3607b,91fa31099c1e67f7");
 			KYTY_SET_DEFAULT_SWITCH("KYTY_DEBUG_LOOP_GUARD_TIGHT",
-			                        "65536:17a4b810f2137f7d,d0f76103e045d1fd,a43eef93bbb8230a,"
-			                        "1df15270c9e3607b,91fa31099c1e67f7");
+			                        // PORTHEON 2026-11-12 (RTX 4060 8 GB, NVIDIA 621.14): at 65536 the main
+			                        // menu hung the GPU (Windows event Display 4101, device lost) in 9 of 9
+			                        // starts; cs e8c00dcb6eb206a2 was the one spinning. With it in the list
+			                        // 2048 rounds still left a 1.6 s GPU frame at the menu's load (1 of 3
+			                        // starts lost); 256 rounds: 5 of 5 starts, fight picture correct.
+			                        // Later the same day 2-3 of 7 starts still lost the device at the
+			                        // menu's load, the GPU checkpoint on cs 5f131363b01fe111 each time;
+			                        // with it in the list: 0 of 13 lost.
+			                        "256:17a4b810f2137f7d,d0f76103e045d1fd,a43eef93bbb8230a,"
+			                        "1df15270c9e3607b,91fa31099c1e67f7,e8c00dcb6eb206a2,5f131363b01fe111");
 			// GPU-result reads deferred while graphics is recorded, partial image reloads after GPU
 			// writes, barriers without indirect-argument reads, staging ring in device memory, chained
 			// indirect dispatches, labels joined with the upload helper.
@@ -459,6 +485,16 @@ static void ApplyTitleProfile(RunOptions& options, const std::string& title_id) 
 		KYTY_SET_DEFAULT_SWITCH("KYTY_COMPUTE_CHAIN", "1");
 		KYTY_INTERNAL_PRINTF("Title profile %s: bindless, compute chain\n",
 		                     title_id.c_str());
+	}
+	// PORTHEON 7.1: in PS5 Pro mode (KYTY_TRINITY_MODE=1) a shader the recompiler cannot translate
+	// is left out instead of ending the session, also when no title profile applied: the PPSA23566
+	// profile sets this with its Pro switches, and a game whose profile did not apply ended at 12 s
+	// on the ray-traced shadow shader d0f76103e045d1fd (player's log of 2026-11-14). Base mode keeps
+	// the upstream rule (the session ends). KYTY_SKIP_UNTRANSLATABLE=0 is not "off": unset it.
+	if (const char* trinity = KYTY_GETENV("KYTY_TRINITY_MODE");
+	    trinity != nullptr && trinity[0] == '1' && KYTY_GETENV("KYTY_SKIP_UNTRANSLATABLE") == nullptr) {
+		KYTY_SET_DEFAULT_SWITCH("KYTY_SKIP_UNTRANSLATABLE", "1");
+		KYTY_INTERNAL_PRINTF("PS5 Pro mode without a title profile: untranslatable shaders are left out\n");
 	}
 	// Without --dualsense-fix nothing goes to the DualSense: no vibration, no adaptive trigger
 	// resistance, and controller speaker sounds play on the PC output.
@@ -893,6 +929,24 @@ static bool ParseArgs(int argc, char* argv[], RunOptions& options, bool& show_he
 				::printf("invalid boolean for %s: %s\n", arg.c_str(), value.c_str());
 				return false;
 			}
+		} else if (arg == "--frame-replay") {
+			value = Common::FixFilenameSlash(value);
+			const auto path = Common::PathFromUtf8(value);
+			if (!Common::File::IsDirectoryExisting(path)) {
+				::printf("--frame-replay must point to an existing capture folder: %s\n", value.c_str());
+				return false;
+			}
+			options.frame_replay_dir = path;
+		} else if (arg == "--frame-replay-frames") {
+			if (!ParseUint32(value, options.frame_replay_frames)) {
+				::printf("invalid --frame-replay-frames: %s\n", value.c_str());
+				return false;
+			}
+		} else if (arg == "--frame-replay-warmup") {
+			if (!ParseUint32(value, options.frame_replay_warmup)) {
+				::printf("invalid --frame-replay-warmup: %s\n", value.c_str());
+				return false;
+			}
 		} else if (arg == "--keymap") {
 			const auto split = value.find('=');
 			if (split == std::string::npos || split == 0 || split + 1 == value.size()) {
@@ -910,7 +964,8 @@ static bool ParseArgs(int argc, char* argv[], RunOptions& options, bool& show_he
 		options.config.vulkan_validation_enabled = true;
 	}
 
-	return show_help || (!options.app0_dir.empty() && !options.elf.empty());
+	return show_help || !options.frame_replay_dir.empty() ||
+	       (!options.app0_dir.empty() && !options.elf.empty());
 }
 
 #if defined(KYTY_PGO_GENERATE)
@@ -942,11 +997,15 @@ static int Main(int argc, char* argv[]) {
 	if (argc >= 2 && std::string_view(argv[1]) == "--shader-bench") {
 		return Libs::Graphics::ShaderBench::Run(argc - 1, argv + 1);
 	}
+	Libs::Graphics::Dlss::Probe("start");
 	VirtualMemory::Init();
+	Libs::Graphics::Dlss::Probe("after VirtualMemory::Init");
 	InitializeThreads();
+	Libs::Graphics::Dlss::Probe("after InitializeThreads");
 	// After the address-space reservations, as its thread's stack must not land in the guest
 	// range: the report of an end no fault handler sees (usa-ratt's GT7 fork, round 125).
 	Common::LastWords::Install();
+	Libs::Graphics::Dlss::Probe("after LastWords");
 
 	RunOptions options;
 	bool       show_help = false;
@@ -1007,6 +1066,7 @@ static int Main(int argc, char* argv[]) {
 	}
 	std::fflush(stdout);
 
+	Libs::Graphics::Dlss::Probe("before Run");
 	Run(options);
 
 	return 0;

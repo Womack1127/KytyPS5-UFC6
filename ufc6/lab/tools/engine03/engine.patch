@@ -1,0 +1,1023 @@
+diff --git a/engine/commandScheduler.cpp b/engine/commandScheduler.cpp
+index 0e14a3b..161b72d 100644
+--- a/engine/commandScheduler.cpp
++++ b/engine/commandScheduler.cpp
+@@ -449,8 +449,9 @@ CommandBuffer& CommandScheduler::BeginCommand() {
+ 	}
+ 	m_command.Begin();
+ 	if (m_async_submit && DrainStats::Enabled()) {
++		m_command_frame = m_zone_sample_period != 0 ? DrainStats::FrameCount() : 0;
+ 		WriteStartTimestamp();
+-		if (m_zones) {
++		if (m_zones && (m_zone_sample_period == 0 || IsZoneSampledFrame(m_command_frame))) {
+ 			BeginZones();
+ 		}
+ 	}
+@@ -479,8 +480,9 @@ void CommandScheduler::WriteEndTimestamp() {
+ 	                                  slot * 2 + 1);
+ 	DrainStats::NoteBarrier("timestamp drain-stats buffer", vk::PipelineStageFlagBits::eBottomOfPipe, 0);
+ 	// Runs on this thread once the buffer's tick completes, in tick order.
++	const auto      frame = m_command_frame;
+ 	std::lock_guard lock(m_operation_mutex);
+-	m_pending_operations.push({[this, slot] { ReadTimestamps(slot); }, CurrentTick()});
++	m_pending_operations.push({[this, slot, frame] { ReadTimestamps(slot, frame); }, CurrentTick()});
+ }
+ 
+ void CommandScheduler::MarkZoneThunk(void* context, vk::CommandBuffer buffer,
+@@ -636,14 +638,96 @@ void CommandScheduler::EndZones() {
+ 	    chunk * ZoneChunkQueries + static_cast<uint32_t>(m_zone_marks.size()));
+ 	DrainStats::NoteBarrier("timestamp gpu-zone", vk::PipelineStageFlagBits::eBottomOfPipe, 0);
+ 	m_zone_chunk_ticks[chunk] = CurrentTick();
++	const auto      frame     = m_command_frame;
+ 	std::lock_guard lock(m_operation_mutex);
+ 	m_pending_operations.push(
+-	    {[this, chunk, marks = std::move(m_zone_marks)] { ReadZones(chunk, marks); },
++	    {[this, chunk, frame, marks = std::move(m_zone_marks)] { ReadZones(chunk, marks, frame); },
+ 	     CurrentTick()});
+ 	m_zone_marks = {};
+ }
+ 
+-void CommandScheduler::ReadZones(uint32_t chunk, const std::vector<ZoneMark>& marks) {
++bool CommandScheduler::IsZoneSampledFrame(uint64_t frame) const noexcept {
++	return m_zone_sample_period != 0 && frame >= m_zone_sample_period &&
++	       (frame % m_zone_sample_period) < m_zone_sample_burst;
++}
++
++CommandScheduler::SampledFrameRecord& CommandScheduler::FindOrAddFrameRecord(uint64_t frame) {
++	for (auto it = m_frame_samples.rbegin(); it != m_frame_samples.rend(); ++it) {
++		if (it->frame == frame) {
++			return *it;
++		}
++		if (it->frame < frame) {
++			break;
++		}
++	}
++	auto& rec   = m_frame_samples.emplace_back();
++	rec.frame   = frame;
++	rec.sampled = IsZoneSampledFrame(frame);
++	return rec;
++}
++
++void CommandScheduler::RetireSampledFrames(uint64_t current_frame) {
++	for (auto& rec: m_frame_samples) {
++		if (!rec.sampled || rec.committed) {
++			continue;
++		}
++		const uint64_t burst_start = rec.frame - (rec.frame % m_zone_sample_period);
++		const uint64_t burst_end   = burst_start + m_zone_sample_burst - 1;
++		if (current_frame <= burst_end + SampleNeighbourRadius) {
++			break;
++		}
++		uint64_t neighbour_sum_ns = 0;
++		uint32_t neighbour_count  = 0;
++		for (const auto& nb: m_frame_samples) {
++			if (nb.sampled || nb.gpu_busy_ns == 0) {
++				continue;
++			}
++			const bool pre = nb.frame < burst_start &&
++			                 nb.frame + SampleNeighbourRadius >= burst_start;
++			const bool post = nb.frame > burst_end &&
++			                  nb.frame <= burst_end + SampleNeighbourRadius;
++			if (pre || post) {
++				neighbour_sum_ns += nb.gpu_busy_ns;
++				neighbour_count++;
++			}
++		}
++		const uint64_t neighbour_avg_ns =
++		    neighbour_count != 0 ? neighbour_sum_ns / neighbour_count : 0;
++		if (!rec.samples.empty()) {
++			DrainStats::RecordSampledZoneFrame(rec.samples.data(), rec.samples.size(),
++			                                   rec.gpu_busy_ns, neighbour_avg_ns);
++			const double busy_ms = static_cast<double>(rec.gpu_busy_ns) / 1e6;
++			const double zone_ms = static_cast<double>(rec.zone_ns) / 1e6;
++			const double ratio   = busy_ms > 0.0 ? zone_ms / busy_ms : 0.0;
++			if (neighbour_avg_ns != 0) {
++				const double nb_ms   = static_cast<double>(neighbour_avg_ns) / 1e6;
++				const double diff_ms = busy_ms - nb_ms;
++				const double pct     = nb_ms > 0.0 ? 100.0 * diff_ms / nb_ms : 0.0;
++				std::printf("gpu-zone-sample: frame=%" PRIu64 " gpu-busy=%.2fms zones=%.2fms "
++				            "(ratio=%.2fx) neighbours=%.2fms (n=%u) overhead=%+.2fms (%+.1f%%)\n",
++				            rec.frame, busy_ms, zone_ms, ratio, nb_ms, neighbour_count, diff_ms,
++				            pct);
++			} else {
++				std::printf("gpu-zone-sample: frame=%" PRIu64 " gpu-busy=%.2fms zones=%.2fms "
++				            "(ratio=%.2fx) neighbours=n/a\n",
++				            rec.frame, busy_ms, zone_ms, ratio);
++			}
++			std::fflush(stdout);
++		}
++		rec.committed = true;
++		rec.samples.clear();
++		rec.samples.shrink_to_fit();
++	}
++	const uint64_t keep = m_zone_sample_burst + SampleNeighbourRadius + 4;
++	while (!m_frame_samples.empty() &&
++	       (!m_frame_samples.front().sampled || m_frame_samples.front().committed) &&
++	       m_frame_samples.front().frame + keep < current_frame) {
++		m_frame_samples.pop_front();
++	}
++}
++
++void CommandScheduler::ReadZones(uint32_t chunk, const std::vector<ZoneMark>& marks,
++                                 uint64_t frame) {
+ 	if (marks.empty()) {
+ 		return;
+ 	}
+@@ -667,7 +751,15 @@ void CommandScheduler::ReadZones(uint32_t chunk, const std::vector<ZoneMark>& ma
+ 		    {marks[i].zone, marks[i].key, marks[i].pixels,
+ 		     static_cast<uint64_t>(static_cast<double>(values[i + 1] - values[i]) * period)});
+ 	}
+-	DrainStats::RecordZones(samples.data(), samples.size());
++	if (m_zone_sample_period != 0) {
++		auto& rec = FindOrAddFrameRecord(frame);
++		for (const auto& sample: samples) {
++			rec.zone_ns += sample.ns;
++		}
++		rec.samples.insert(rec.samples.end(), samples.begin(), samples.end());
++	} else {
++		DrainStats::RecordZones(samples.data(), samples.size());
++	}
+ 	// The buffer's "tl cb" line was printed just before (same tick, queued in that order): its
+ 	// heaviest zones, as zone:key:us.
+ 	if (const auto handover = std::exchange(m_timeline_cb, 0); handover != 0) {
+@@ -695,7 +787,7 @@ void CommandScheduler::ReadZones(uint32_t chunk, const std::vector<ZoneMark>& ma
+ 	}
+ }
+ 
+-void CommandScheduler::ReadTimestamps(uint32_t slot) {
++void CommandScheduler::ReadTimestamps(uint32_t slot, uint64_t frame) {
+ 	uint64_t   values[2] {};
+ 	const auto result = m_graphics.device.getQueryPoolResults(
+ 	    m_timestamp_pool, slot * 2, 2, sizeof(values), values, sizeof(uint64_t),
+@@ -717,12 +809,18 @@ void CommandScheduler::ReadTimestamps(uint32_t slot) {
+ 	if (m_gpu_last_end != 0 && start > m_gpu_last_end) {
+ 		DrainStats::Record(DrainStats::Kind::GpuGap, to_ns(start - m_gpu_last_end));
+ 	}
+-	const auto from = std::max(start, m_gpu_last_end);
+-	if (end > from) {
+-		DrainStats::Record(DrainStats::Kind::GpuBusy, to_ns(end - from));
+-		g_gpu_busy_ns.fetch_add(to_ns(end - from), std::memory_order_relaxed);
++	const auto     from    = std::max(start, m_gpu_last_end);
++	const uint64_t busy_ns = end > from ? to_ns(end - from) : 0;
++	if (busy_ns != 0) {
++		DrainStats::Record(DrainStats::Kind::GpuBusy, busy_ns);
++		g_gpu_busy_ns.fetch_add(busy_ns, std::memory_order_relaxed);
+ 	}
+ 	m_gpu_last_end = std::max(m_gpu_last_end, end);
++	if (m_zone_sample_period != 0) {
++		auto& rec = FindOrAddFrameRecord(frame);
++		rec.gpu_busy_ns += busy_ns;
++		RetireSampledFrames(frame);
++	}
+ }
+ 
+ // KYTY_LATE_UPLOAD_JOIN=1 (with deferred recording): the submit thread, not the GPU thread, waits
+@@ -945,11 +1043,28 @@ void CommandScheduler::EnableAsyncSubmit() {
+ 		m_stream = std::make_unique<CommandStream>();
+ 	}
+ 	// Only the render scheduler submits asynchronously, so it alone owns the zone marker.
++	static const uint64_t zone_sample_period = [] {
++		const char* text = KYTY_GETENV("KYTY_GPU_ZONES_SAMPLE");
++		return text != nullptr ? std::strtoull(text, nullptr, 10) : uint64_t {0};
++	}();
++	static const uint64_t zone_sample_burst = [] {
++		const char* text  = KYTY_GETENV("KYTY_GPU_ZONES_SAMPLE_BURST");
++		const auto  value = text != nullptr ? std::strtoull(text, nullptr, 10) : uint64_t {1};
++		return value > 0 ? value : uint64_t {1};
++	}();
+ 	if (const char* zones = KYTY_GETENV("KYTY_GPU_ZONES");
+-	    zones != nullptr && zones[0] == '1' && GpuZones::g_marker == nullptr) {
++	    ((zones != nullptr && zones[0] == '1') || zone_sample_period != 0) &&
++	    GpuZones::g_marker == nullptr) {
+ 		m_zones             = true;
+ 		GpuZones::g_context = this;
+ 		GpuZones::g_marker  = &MarkZoneThunk;
++		if (zone_sample_period != 0) {
++			m_zone_sample_period = zone_sample_period;
++			m_zone_sample_burst  = std::min(zone_sample_burst, zone_sample_period);
++			std::printf("GPU zones: sampled (1/%" PRIu64 " frames, burst=%" PRIu64 ")\n",
++			            m_zone_sample_period, m_zone_sample_burst);
++			std::fflush(stdout);
++		}
+ 	} else if (const char* labels = KYTY_GETENV("KYTY_NSIGHT_LABELS");
+ 	           labels != nullptr && labels[0] == '1' && GpuZones::g_marker == nullptr &&
+ 	           VULKAN_HPP_DEFAULT_DISPATCHER.vkCmdBeginDebugUtilsLabelEXT != nullptr) {
+diff --git a/engine/commandScheduler.h b/engine/commandScheduler.h
+index 0bf45f7..ac62efd 100644
+--- a/engine/commandScheduler.h
++++ b/engine/commandScheduler.h
+@@ -230,7 +230,7 @@ private:
+ 	static constexpr uint32_t TimestampSlots = 4096;
+ 	void                      WriteStartTimestamp();
+ 	void                      WriteEndTimestamp();
+-	void                      ReadTimestamps(uint32_t slot);
++	void                      ReadTimestamps(uint32_t slot, uint64_t frame = 0);
+ 	vk::QueryPool             m_timestamp_pool = nullptr;
+ 	uint32_t                  m_timestamp_next = 0;
+ 	uint32_t                  m_timestamp_slot = UINT32_MAX; // Slot of the recording buffer.
+@@ -272,8 +272,27 @@ private:
+ 	void        BeginZones();
+ 	void        MarkZone(DrainStats::Zone zone, uint64_t key, uint64_t pixels = 0);
+ 	void        EndZones();
+-	void        ReadZones(uint32_t chunk, const std::vector<ZoneMark>& marks);
++	void        ReadZones(uint32_t chunk, const std::vector<ZoneMark>& marks, uint64_t frame = 0);
++	// KYTY_GPU_ZONES_SAMPLE=<n> (and KYTY_GPU_ZONES_SAMPLE_BURST=<k>): record zone timestamps only
++	// on k consecutive frames every n frames, accumulating each sampled frame's zones and GPU busy
++	// time against its non-sampled neighbours on the recording thread.
++	struct SampledFrameRecord {
++		uint64_t                            frame       = 0;
++		uint64_t                            gpu_busy_ns = 0;
++		uint64_t                            zone_ns     = 0;
++		bool                                sampled     = false;
++		bool                                committed   = false;
++		std::vector<DrainStats::ZoneSample> samples;
++	};
++	static constexpr uint64_t SampleNeighbourRadius = 2;
++	[[nodiscard]] bool        IsZoneSampledFrame(uint64_t frame) const noexcept;
++	SampledFrameRecord&       FindOrAddFrameRecord(uint64_t frame);
++	void                      RetireSampledFrames(uint64_t current_frame);
+ 	bool                  m_zones           = false;
++	uint64_t              m_zone_sample_period = 0;
++	uint64_t              m_zone_sample_burst  = 1;
++	uint64_t              m_command_frame      = 0;
++	std::deque<SampledFrameRecord> m_frame_samples;
+ 	vk::QueryPool         m_zone_pool       = nullptr;
+ 	uint32_t              m_zone_next_chunk = 0;
+ 	uint32_t              m_zone_chunk      = UINT32_MAX; // Chunk of the recording buffer.
+diff --git a/engine/debug.cpp b/engine/debug.cpp
+index ecdd19f..edaa301 100644
+--- a/engine/debug.cpp
++++ b/engine/debug.cpp
+@@ -884,7 +884,9 @@ void RecordFullBarrier(vk::CommandBuffer command) noexcept {
+ 	                        0, nullptr);
+ }
+ 
+-static std::atomic<bool> g_ab_off {false};
++static std::atomic<bool>     g_ab_off {false};
++static std::atomic<uint64_t> g_ab_window {0};
++static std::atomic<bool>     g_ab_flip_pending {false};
+ 
+ // KYTY_DEBUG_AB_OFF_FILE=<path>: the selected features are off while that file exists, so a run
+ // script can alternate them on its own clock (the title Pro: 10 s phases); no KYTY_DEBUG_DRAW_PHASES needed.
+@@ -928,6 +930,32 @@ bool AbFeatureOff() noexcept {
+ 	return forced || g_ab_off.load(std::memory_order_relaxed);
+ }
+ 
++const char* AbShotsDir() noexcept {
++	static const char* dir = [] {
++		const char* text = KYTY_GETENV("KYTY_DEBUG_AB_SHOTS");
++		return text != nullptr && text[0] != '\0' ? text : nullptr;
++	}();
++	return dir;
++}
++
++bool AbShotsEnabled() noexcept {
++	static const bool enabled = AbShotsDir() != nullptr && KYTY_GETENV("KYTY_DEBUG_AB") != nullptr;
++	return enabled;
++}
++
++bool AbConsumePendingFlip() noexcept {
++	return g_ab_flip_pending.exchange(false, std::memory_order_acq_rel);
++}
++
++void AbCommitPendingFlip() noexcept {
++	g_ab_off.store(!g_ab_off.load(std::memory_order_relaxed), std::memory_order_relaxed);
++	g_ab_window.fetch_add(1, std::memory_order_relaxed);
++}
++
++uint64_t AbWindowIndex() noexcept {
++	return g_ab_window.load(std::memory_order_relaxed);
++}
++
+ bool FileSwitch::Exists() noexcept {
+ 	if (m_path == nullptr) {
+ 		return false;
+@@ -1595,7 +1623,12 @@ void DrawPhaseTimer::End(uint64_t pixel_hash) {
+ 		ops = {};
+ 	}
+ 	if (AbEnabled()) {
+-		g_ab_off.store(!AbFeatureOff(), std::memory_order_relaxed);
++		if (AbShotsEnabled() && AbOffFile() == nullptr) {
++			g_ab_flip_pending.store(true, std::memory_order_release);
++		} else {
++			g_ab_off.store(!AbFeatureOff(), std::memory_order_relaxed);
++			g_ab_window.fetch_add(1, std::memory_order_relaxed);
++		}
+ 	}
+ 	totals.fill(0);
+ 	probe_totals.fill(0);
+diff --git a/engine/debug.h b/engine/debug.h
+index 9f75320..b2a76a4 100644
+--- a/engine/debug.h
++++ b/engine/debug.h
+@@ -76,6 +76,12 @@ enum class DebugShaderKind { Pixel, Vertex, Compute };
+                                    bool bisect = true) noexcept;
+ void               RecordFullBarrier(vk::CommandBuffer command) noexcept;
+ [[nodiscard]] bool AbFeatureOff() noexcept;
++// KYTY_DEBUG_AB_SHOTS=<dir>: saves presented frames before (-2) and after (+4) each A/B flip.
++[[nodiscard]] const char* AbShotsDir() noexcept;
++[[nodiscard]] bool        AbShotsEnabled() noexcept;
++[[nodiscard]] bool        AbConsumePendingFlip() noexcept;
++void                      AbCommitPendingFlip() noexcept;
++[[nodiscard]] uint64_t    AbWindowIndex() noexcept;
+ // In-run A/B by a file (KYTY_*_OFF_FILE=<path>): whether the file exists, looked at every 100 ms
+ // whatever the call rate; each change is printed with the steady clock in seconds, as the run
+ // scripts log theirs. No path: always false. Usage: static FileSwitch off(KYTY_GETENV("..."), "name").
+diff --git a/engine/drainStats.cpp b/engine/drainStats.cpp
+index b98be3a..32e45f2 100644
+--- a/engine/drainStats.cpp
++++ b/engine/drainStats.cpp
+@@ -101,8 +101,15 @@ struct ZoneCell {
+ };
+ 
+ // Per-interval zone time, keyed by zone and key. One command buffer's samples arrive together.
++struct SampledZoneTotals {
++	uint64_t sampled_frames   = 0;
++	uint64_t frame_gpu_ns     = 0;
++	uint64_t neighbour_gpu_ns = 0;
++	uint64_t neighbour_frames = 0;
++};
+ std::mutex                                    g_zone_mutex;
+ std::map<std::pair<Zone, uint64_t>, ZoneCell> g_zones;
++SampledZoneTotals                             g_zone_sample_totals {};
+ 
+ // KYTY_DEBUG_BARRIER_SOURCES: per interval, keyed by source and src/dst stage masks.
+ // ponytail: one mutex for every recording thread (~50k notes a second); per-thread tables if it
+@@ -200,15 +207,20 @@ const char* ZoneName(Zone zone) {
+ // GPU time per frame by zone, then the costliest zone keys (shader hashes for game work).
+ std::string ZoneSummary(uint64_t frames) {
+ 	std::map<std::pair<Zone, uint64_t>, ZoneCell> zones;
++	SampledZoneTotals                              sampled {};
+ 	{
+ 		std::lock_guard lock(g_zone_mutex);
+ 		zones.swap(g_zones);
++		sampled              = g_zone_sample_totals;
++		g_zone_sample_totals = {};
+ 	}
+-	if (zones.empty() || frames == 0) {
++	const bool     sampled_mode = sampled.sampled_frames != 0;
++	const uint64_t denom        = sampled_mode ? sampled.sampled_frames : frames;
++	if (zones.empty() || denom == 0) {
+ 		return {};
+ 	}
+-	const auto per_frame = [frames](uint64_t ns) {
+-		return static_cast<double>(ns) / 1e6 / static_cast<double>(frames);
++	const auto per_frame = [denom](uint64_t ns) {
++		return static_cast<double>(ns) / 1e6 / static_cast<double>(denom);
+ 	};
+ 	std::array<ZoneCell, static_cast<size_t>(Zone::Count)> totals {};
+ 	uint64_t                                               all_ns = 0;
+@@ -218,13 +230,30 @@ std::string ZoneSummary(uint64_t frames) {
+ 		total.ns += cell.ns;
+ 		all_ns += cell.ns;
+ 	}
+-	std::string text = fmt::format("  gpu-zones      {:.2f}ms/frame:", per_frame(all_ns));
++	std::string text;
++	if (sampled_mode) {
++		const double frame_ms =
++		    static_cast<double>(sampled.frame_gpu_ns) / 1e6 / static_cast<double>(denom);
++		text = fmt::format("  gpu-zones      {:.2f}ms/frame (samples={} frame-gpu={:.2f}ms",
++		                   per_frame(all_ns), denom, frame_ms);
++		if (sampled.neighbour_frames != 0) {
++			const double nb_ms = static_cast<double>(sampled.neighbour_gpu_ns) / 1e6 /
++			                     static_cast<double>(sampled.neighbour_frames);
++			const double diff_ms = frame_ms - nb_ms;
++			const double pct     = nb_ms > 0.0 ? 100.0 * diff_ms / nb_ms : 0.0;
++			text += fmt::format(" neighbours={:.2f}ms overhead={:+.2f}ms/{:+.1f}%", nb_ms,
++			                    diff_ms, pct);
++		}
++		text += "):";
++	} else {
++		text = fmt::format("  gpu-zones      {:.2f}ms/frame:", per_frame(all_ns));
++	}
+ 	for (size_t zone = 0; zone < totals.size(); zone++) {
+ 		if (totals[zone].count != 0) {
+ 			text += fmt::format(" {}={:.2f}ms/{:.0f}", ZoneName(static_cast<Zone>(zone)),
+ 			                    per_frame(totals[zone].ns),
+ 			                    static_cast<double>(totals[zone].count) /
+-			                        static_cast<double>(frames));
++			                        static_cast<double>(denom));
+ 		}
+ 	}
+ 	text += '\n';
+@@ -236,7 +265,7 @@ std::string ZoneSummary(uint64_t frames) {
+ 		text += fmt::format("  gpu-zone       {:<14} key={:016x} {:6.3f}ms/frame n/frame={:.1f} "
+ 		                    "avg={:.1f}us",
+ 		                    ZoneName(key.first), key.second, per_frame(cell.ns),
+-		                    static_cast<double>(cell.count) / static_cast<double>(frames),
++		                    static_cast<double>(cell.count) / static_cast<double>(denom),
+ 		                    static_cast<double>(cell.ns) / 1e3 / static_cast<double>(cell.count));
+ 		// Draws: the render area per run and the cost per million pixels of it, which stay
+ 		// comparable across the resolutions the game's dynamic scaling picks.
+@@ -245,6 +274,9 @@ std::string ZoneSummary(uint64_t frames) {
+ 			text += fmt::format(" area={:.2f}Mpx {:.1f}us/Mpx", mpx / static_cast<double>(cell.count),
+ 			                    static_cast<double>(cell.ns) / 1e3 / mpx);
+ 		}
++		if (sampled_mode) {
++			text += fmt::format(" samples={}", denom);
++		}
+ 		text += '\n';
+ 	}
+ 	return text;
+@@ -756,6 +788,30 @@ void RecordZones(const ZoneSample* samples, size_t count) noexcept {
+ 	}
+ }
+ 
++void RecordSampledZoneFrame(const ZoneSample* samples, size_t count, uint64_t frame_gpu_ns,
++                            uint64_t neighbour_gpu_ns) noexcept {
++	if (!Enabled() || count == 0) {
++		return;
++	}
++	std::lock_guard lock(g_zone_mutex);
++	for (size_t i = 0; i < count; i++) {
++		auto& cell = g_zones[{samples[i].zone, samples[i].key}];
++		cell.count++;
++		cell.ns += samples[i].ns;
++		cell.pixels += samples[i].pixels;
++	}
++	g_zone_sample_totals.sampled_frames++;
++	g_zone_sample_totals.frame_gpu_ns += frame_gpu_ns;
++	if (neighbour_gpu_ns != 0) {
++		g_zone_sample_totals.neighbour_gpu_ns += neighbour_gpu_ns;
++		g_zone_sample_totals.neighbour_frames++;
++	}
++}
++
++uint64_t FrameCount() noexcept {
++	return g_frames.load(std::memory_order_relaxed);
++}
++
+ namespace {
+ 
+ // A new game frame took `ms`. Frames of 50 ms or more (a hitch of three or more refreshes) print
+diff --git a/engine/drainStats.h b/engine/drainStats.h
+index c5d70ba..8bb072a 100644
+--- a/engine/drainStats.h
++++ b/engine/drainStats.h
+@@ -248,6 +248,8 @@ void Stop();
+ 
+ void Record(Kind kind, Reason reason, uint32_t pm4_op, uint64_t value) noexcept;
+ void CountFrame(bool new_frame) noexcept;
++// Number of new game frames presented so far (incremented in CountFrame).
++[[nodiscard]] uint64_t FrameCount() noexcept;
+ // The game window gained or lost keyboard focus (alt-tab); each interval reports the time without it.
+ void NoteWindowFocus(bool focused) noexcept;
+ // A GPU-memory fault stalled the faulting thread for `ns`; keyed by the faulting instruction.
+@@ -257,6 +259,10 @@ void RecordFaultSite(uint64_t pc, uint64_t address, bool write, uint64_t ns) noe
+ void RecordGpuWrite(uint64_t vaddr, uint64_t size) noexcept;
+ // GPU time of one command buffer's zone intervals.
+ void RecordZones(const ZoneSample* samples, size_t count) noexcept;
++// KYTY_GPU_ZONES_SAMPLE: one completed sampled frame's zone intervals, its own GPU busy time, and
++// the mean GPU busy time of its non-sampled neighbour frames (0 if none).
++void RecordSampledZoneFrame(const ZoneSample* samples, size_t count, uint64_t frame_gpu_ns,
++                            uint64_t neighbour_gpu_ns) noexcept;
+ 
+ inline void Record(Kind kind, uint64_t value) noexcept {
+ 	if (Enabled()) {
+diff --git a/engine/swapchain.cpp b/engine/swapchain.cpp
+index 4343b8c..822a26d 100644
+--- a/engine/swapchain.cpp
++++ b/engine/swapchain.cpp
+@@ -11,6 +11,7 @@
+ #include "gpu_blit_shaders/gpu_video_out_fxaa_spv.h"
+ #include "gpu_blit_shaders/gpu_video_out_overlay_spv.h"
+ #include "graphics/host_gpu/graphicContext.h"
++#include "graphics/host_gpu/renderer/debug.h"
+ #include "graphics/host_gpu/renderer/drainStats.h"
+ #include "graphics/host_gpu/renderer/render.h"
+ #include "graphics/host_gpu/renderer/renderContext.h"
+@@ -23,13 +24,17 @@
+ 
+ #include <algorithm>
+ #include <array>
++#include <atomic>
+ #include <bit>
++#include <cinttypes>
+ #include <cstdio>
++#include <cstring>
+ #include <deque>
+-#include <atomic>
++#include <filesystem>
+ #include <limits>
+ #include <memory>
+ #include <span>
++#include <string>
+ #include <string_view>
+ #include <vector>
+ #include <vulkan/vk_platform.h>
+@@ -556,6 +561,162 @@ void Presenter::Frame::Clear(CommandBuffer& command_buffer, const vk::ClearColor
+ 	command.clearColorImage(image.image, vk::ImageLayout::eTransferDstOptimal, &color, 1, &range);
+ }
+ 
++namespace {
++
++// Minimal dependency-free stored-zlib 24-bit RGB PNG writer for KYTY_DEBUG_AB_SHOTS.
++void AppendBe32(std::vector<uint8_t>& out, uint32_t value) {
++	out.push_back(static_cast<uint8_t>((value >> 24u) & 0xffu));
++	out.push_back(static_cast<uint8_t>((value >> 16u) & 0xffu));
++	out.push_back(static_cast<uint8_t>((value >> 8u) & 0xffu));
++	out.push_back(static_cast<uint8_t>(value & 0xffu));
++}
++
++uint32_t PngCrc32(const uint8_t* data, size_t length) {
++	static const auto table = [] {
++		std::array<uint32_t, 256> t {};
++		for (uint32_t i = 0; i < 256; i++) {
++			uint32_t c = i;
++			for (int k = 0; k < 8; k++) {
++				c = (c & 1u) != 0 ? (0xedb88320u ^ (c >> 1u)) : (c >> 1u);
++			}
++			t[i] = c;
++		}
++		return t;
++	}();
++	uint32_t crc = 0xffffffffu;
++	for (size_t i = 0; i < length; i++) {
++		crc = table[(crc ^ data[i]) & 0xffu] ^ (crc >> 8u);
++	}
++	return crc ^ 0xffffffffu;
++}
++
++void AppendPngChunk(std::vector<uint8_t>& out, const char type[4], const uint8_t* data,
++                    size_t length) {
++	AppendBe32(out, static_cast<uint32_t>(length));
++	const size_t type_offset = out.size();
++	out.insert(out.end(), type, type + 4);
++	if (length != 0) {
++		out.insert(out.end(), data, data + length);
++	}
++	AppendBe32(out, PngCrc32(out.data() + type_offset, 4 + length));
++}
++
++bool WriteRgbPng(const std::string& path, uint32_t width, uint32_t height, const uint8_t* rgb) {
++	const size_t         row_bytes = static_cast<size_t>(width) * 3u;
++	const size_t         raw_size  = static_cast<size_t>(height) * (1u + row_bytes);
++	std::vector<uint8_t> raw;
++	raw.reserve(raw_size);
++	for (uint32_t y = 0; y < height; y++) {
++		raw.push_back(0); // PNG filter type 0 (None).
++		const uint8_t* row = rgb + static_cast<size_t>(y) * row_bytes;
++		raw.insert(raw.end(), row, row + row_bytes);
++	}
++
++	// Stored-block zlib stream (RFC 1950 + RFC 1951 BTYPE=00).
++	constexpr size_t     MaxBlock = 65535;
++	std::vector<uint8_t> zlib;
++	zlib.reserve(raw.size() + (raw.size() / MaxBlock + 1u) * 5u + 6u);
++	zlib.push_back(0x78);
++	zlib.push_back(0x01);
++	uint32_t s1 = 1;
++	uint32_t s2 = 0;
++	for (size_t offset = 0; offset < raw.size();) {
++		const size_t   len   = std::min(MaxBlock, raw.size() - offset);
++		const bool     final = (offset + len) == raw.size();
++		const uint16_t l16   = static_cast<uint16_t>(len);
++		const uint16_t nl16  = static_cast<uint16_t>(~l16);
++		zlib.push_back(final ? 0x01 : 0x00);
++		zlib.push_back(static_cast<uint8_t>(l16 & 0xffu));
++		zlib.push_back(static_cast<uint8_t>((l16 >> 8u) & 0xffu));
++		zlib.push_back(static_cast<uint8_t>(nl16 & 0xffu));
++		zlib.push_back(static_cast<uint8_t>((nl16 >> 8u) & 0xffu));
++		const uint8_t* chunk = raw.data() + offset;
++		zlib.insert(zlib.end(), chunk, chunk + len);
++		for (size_t i = 0; i < len; i++) {
++			s1 += chunk[i];
++			if (s1 >= 65521u) {
++				s1 -= 65521u;
++			}
++			s2 += s1;
++			if (s2 >= 65521u) {
++				s2 -= 65521u;
++			}
++		}
++		offset += len;
++	}
++	AppendBe32(zlib, (s2 << 16u) | s1);
++
++	std::vector<uint8_t> png;
++	png.reserve(zlib.size() + 64u);
++	static constexpr uint8_t Sig[8] = {0x89, 'P', 'N', 'G', 0x0d, 0x0a, 0x1a, 0x0a};
++	png.insert(png.end(), Sig, Sig + 8);
++	std::vector<uint8_t> ihdr;
++	ihdr.reserve(13);
++	AppendBe32(ihdr, width);
++	AppendBe32(ihdr, height);
++	ihdr.push_back(8); // bit depth
++	ihdr.push_back(2); // color type: RGB
++	ihdr.push_back(0); // compression
++	ihdr.push_back(0); // filter
++	ihdr.push_back(0); // interlace
++	AppendPngChunk(png, "IHDR", ihdr.data(), ihdr.size());
++	AppendPngChunk(png, "IDAT", zlib.data(), zlib.size());
++	AppendPngChunk(png, "IEND", nullptr, 0);
++
++	FILE* file = std::fopen(path.c_str(), "wb");
++	if (file == nullptr) {
++		return false;
++	}
++	const bool ok = std::fwrite(png.data(), 1, png.size(), file) == png.size();
++	std::fclose(file);
++	return ok;
++}
++
++bool ConvertSwapchainToRgb(const uint8_t* src, uint32_t width, uint32_t height, vk::Format format,
++                           std::vector<uint8_t>& rgb) {
++	const size_t pixels = static_cast<size_t>(width) * static_cast<size_t>(height);
++	rgb.resize(pixels * 3u);
++	switch (format) {
++		case vk::Format::eB8G8R8A8Unorm:
++		case vk::Format::eB8G8R8A8Srgb:
++			for (size_t i = 0; i < pixels; i++) {
++				rgb[i * 3u + 0u] = src[i * 4u + 2u];
++				rgb[i * 3u + 1u] = src[i * 4u + 1u];
++				rgb[i * 3u + 2u] = src[i * 4u + 0u];
++			}
++			return true;
++		case vk::Format::eR8G8B8A8Unorm:
++		case vk::Format::eR8G8B8A8Srgb:
++			for (size_t i = 0; i < pixels; i++) {
++				rgb[i * 3u + 0u] = src[i * 4u + 0u];
++				rgb[i * 3u + 1u] = src[i * 4u + 1u];
++				rgb[i * 3u + 2u] = src[i * 4u + 2u];
++			}
++			return true;
++		case vk::Format::eA2B10G10R10UnormPack32:
++			for (size_t i = 0; i < pixels; i++) {
++				uint32_t px = 0;
++				std::memcpy(&px, src + i * 4u, sizeof(px));
++				rgb[i * 3u + 0u] = static_cast<uint8_t>((px & 0x3ffu) >> 2u);
++				rgb[i * 3u + 1u] = static_cast<uint8_t>(((px >> 10u) & 0x3ffu) >> 2u);
++				rgb[i * 3u + 2u] = static_cast<uint8_t>(((px >> 20u) & 0x3ffu) >> 2u);
++			}
++			return true;
++		case vk::Format::eA2R10G10B10UnormPack32:
++			for (size_t i = 0; i < pixels; i++) {
++				uint32_t px = 0;
++				std::memcpy(&px, src + i * 4u, sizeof(px));
++				rgb[i * 3u + 0u] = static_cast<uint8_t>(((px >> 20u) & 0x3ffu) >> 2u);
++				rgb[i * 3u + 1u] = static_cast<uint8_t>(((px >> 10u) & 0x3ffu) >> 2u);
++				rgb[i * 3u + 2u] = static_cast<uint8_t>((px & 0x3ffu) >> 2u);
++			}
++			return true;
++		default: return false;
++	}
++}
++
++} // namespace
++
+ class Swapchain final {
+ public:
+ 	enum class Status : uint8_t { Success, Recreate, SurfaceLost };
+@@ -570,7 +731,9 @@ public:
+ 	[[nodiscard]] Status AcquireNextImage(CommandScheduler& scheduler);
+ 	[[nodiscard]] bool   PrepareSystemOverlay();
+ 	void     RecordPresentCommands(CommandBuffer& command, Presenter::Frame* source,
+-	                               const Presenter::Layer& overlay, bool draw_system_overlay);
++	                               const Presenter::Layer& overlay, bool draw_system_overlay,
++	                               bool capture_shot = false);
++	void     SaveCapturedShot(const std::string& path);
+ 	uint64_t Submit(CommandScheduler& scheduler);
+ 	[[nodiscard]] Status Present();
+ 
+@@ -589,6 +752,8 @@ private:
+ 	vk::SurfaceFormatKHR SelectFormat();
+ 	void Destroy();
+ 	void DrawOverlay(vk::CommandBuffer command, const Presenter::Layer& layer, vk::Rect2D target);
++	bool EnsureShotBuffer();
++	void ReleaseShotBuffer();
+ 
+ 	WindowContext&   m_window;
+ 	vk::SwapchainKHR m_handle = nullptr;
+@@ -610,6 +775,11 @@ private:
+ 	vk::Pipeline                   m_overlay_pipeline    = nullptr;
+ 	vk::Sampler                    m_overlay_sampler     = nullptr;
+ 	PresentFilter                  m_filter;
++	bool                           m_transfer_src        = false;
++	vk::Buffer                     m_shot_buffer         = nullptr;
++	vk::DeviceMemory               m_shot_memory         = nullptr;
++	void*                          m_shot_mapped         = nullptr;
++	vk::DeviceSize                 m_shot_size           = 0;
+ 	uint32_t                       m_image_index         = static_cast<uint32_t>(-1);
+ 	uint32_t                       m_frame_index         = 0;
+ };
+@@ -662,6 +832,19 @@ struct Presenter::Impl {
+ 	Common::Mutex         present_mutex;
+ 	std::array<Layer, 2>  layers {};
+ 	std::atomic<uint64_t> presented_overlay_revision {0};
++	// KYTY_DEBUG_AB_SHOTS: captures presented frames at -2 and +4 frames around each A/B flip.
++	struct AbShotState {
++		static constexpr int PreFlipLead   = 2;
++		static constexpr int PostFlipDelay = 4;
++		uint64_t frame_index        = 0;
++		uint64_t flip_index         = 0;
++		int      frames_until_flip  = -1;
++		int      frames_until_after = -1;
++		uint64_t pending_after_win  = 0;
++		bool     last_ab_off        = false;
++		bool     initialized        = false;
++	};
++	AbShotState ab_shots;
+ };
+ 
+ vk::SurfaceFormatKHR Swapchain::SelectFormat() {
+@@ -755,6 +938,13 @@ void Swapchain::Create() {
+ 	create_info.imageArrayLayers = 1;
+ 	create_info.imageUsage =
+ 	    vk::ImageUsageFlagBits::eColorAttachment | vk::ImageUsageFlagBits::eTransferDst;
++	m_transfer_src = false;
++	if (AbShotsEnabled() &&
++	    static_cast<bool>(surface.capabilities.supportedUsageFlags &
++	                      vk::ImageUsageFlagBits::eTransferSrc)) {
++		create_info.imageUsage |= vk::ImageUsageFlagBits::eTransferSrc;
++		m_transfer_src = true;
++	}
+ 	create_info.imageSharingMode = vk::SharingMode::eExclusive;
+ 	create_info.preTransform     = transform;
+ 	create_info.compositeAlpha   = composite;
+@@ -847,6 +1037,8 @@ void Swapchain::Destroy() {
+ 	m_overlay_descriptors = nullptr;
+ 	m_overlay_sampler     = nullptr;
+ 	m_filter.Release(graphics.device);
++	ReleaseShotBuffer();
++	m_transfer_src = false;
+ 
+ 	for (const auto semaphore: m_image_acquired) {
+ 		if (semaphore != nullptr) {
+@@ -1010,14 +1202,102 @@ void Swapchain::DrawOverlay(vk::CommandBuffer command, const Presenter::Layer& l
+ 	command.endRendering();
+ }
+ 
++bool Swapchain::EnsureShotBuffer() {
++	const vk::DeviceSize needed =
++	    static_cast<vk::DeviceSize>(m_extent.width) * static_cast<vk::DeviceSize>(m_extent.height) * 4u;
++	if (needed == 0) {
++		return false;
++	}
++	if (m_shot_buffer != nullptr && m_shot_size >= needed) {
++		return true;
++	}
++	ReleaseShotBuffer();
++	auto&                graphics = m_window.graphic_ctx;
++	vk::BufferCreateInfo info {};
++	info.size        = needed;
++	info.usage       = vk::BufferUsageFlagBits::eTransferDst;
++	info.sharingMode = vk::SharingMode::eExclusive;
++	if (graphics.device.createBuffer(&info, nullptr, &m_shot_buffer) != vk::Result::eSuccess) {
++		return false;
++	}
++	const auto reqs  = graphics.device.getBufferMemoryRequirements(m_shot_buffer);
++	const auto props = graphics.physical_device.getMemoryProperties();
++	constexpr auto wanted =
++	    vk::MemoryPropertyFlagBits::eHostVisible | vk::MemoryPropertyFlagBits::eHostCoherent;
++	uint32_t mem_type = UINT32_MAX;
++	for (uint32_t i = 0; i < props.memoryTypeCount; i++) {
++		if ((reqs.memoryTypeBits & (1u << i)) != 0 &&
++		    (props.memoryTypes[i].propertyFlags & wanted) == wanted) {
++			mem_type = i;
++			break;
++		}
++	}
++	if (mem_type == UINT32_MAX) {
++		ReleaseShotBuffer();
++		return false;
++	}
++	vk::MemoryAllocateInfo alloc {};
++	alloc.allocationSize  = reqs.size;
++	alloc.memoryTypeIndex = mem_type;
++	if (graphics.device.allocateMemory(&alloc, nullptr, &m_shot_memory) != vk::Result::eSuccess ||
++	    graphics.device.bindBufferMemory(m_shot_buffer, m_shot_memory, 0) != vk::Result::eSuccess ||
++	    graphics.device.mapMemory(m_shot_memory, 0, needed, {}, &m_shot_mapped) !=
++	        vk::Result::eSuccess) {
++		ReleaseShotBuffer();
++		return false;
++	}
++	m_shot_size = needed;
++	return true;
++}
++
++void Swapchain::ReleaseShotBuffer() {
++	auto& graphics = m_window.graphic_ctx;
++	if (m_shot_mapped != nullptr) {
++		graphics.device.unmapMemory(m_shot_memory);
++		m_shot_mapped = nullptr;
++	}
++	if (m_shot_buffer != nullptr) {
++		graphics.device.destroyBuffer(m_shot_buffer, nullptr);
++		m_shot_buffer = nullptr;
++	}
++	if (m_shot_memory != nullptr) {
++		graphics.device.freeMemory(m_shot_memory, nullptr);
++		m_shot_memory = nullptr;
++	}
++	m_shot_size = 0;
++}
++
++void Swapchain::SaveCapturedShot(const std::string& path) {
++	if (m_shot_mapped == nullptr || m_extent.width == 0 || m_extent.height == 0) {
++		return;
++	}
++	std::vector<uint8_t> rgb;
++	if (!ConvertSwapchainToRgb(static_cast<const uint8_t*>(m_shot_mapped), m_extent.width,
++	                           m_extent.height, m_format, rgb)) {
++		std::printf("ab-shot: unsupported swapchain format %d\n", static_cast<int>(m_format));
++		std::fflush(stdout);
++		return;
++	}
++	std::error_code ec;
++	std::filesystem::create_directories(std::filesystem::path(path).parent_path(), ec);
++	if (WriteRgbPng(path, m_extent.width, m_extent.height, rgb.data())) {
++		std::printf("ab-shot: %s (%ux%u)\n", path.c_str(), m_extent.width, m_extent.height);
++	} else {
++		std::printf("ab-shot: failed to write %s\n", path.c_str());
++	}
++	std::fflush(stdout);
++}
++
+ void Swapchain::RecordPresentCommands(CommandBuffer& command, Presenter::Frame* source,
+-                                      const Presenter::Layer& overlay, bool draw_system_overlay) {
++                                      const Presenter::Layer& overlay, bool draw_system_overlay,
++                                      bool capture_shot) {
+ 	EXIT_IF(m_image_index >= m_images.size());
+ 	auto       vk_command      = command.Handle();
+ 	// The overlays bind their own graphics pipelines and dynamic state.
+ 	command.InvalidateGraphicsState();
+ 	const bool draw_overlay    = overlay.frame != nullptr;
+ 	const bool draw_attachment = draw_overlay || draw_system_overlay;
++	const bool do_capture      = capture_shot && m_transfer_src && EnsureShotBuffer();
+ 	if (source != nullptr) {
+ 		source->Transit(vk_command, vk::ImageLayout::eTransferSrcOptimal,
+ 		                vk::AccessFlagBits2::eTransferRead);
+@@ -1158,12 +1438,15 @@ void Swapchain::RecordPresentCommands(CommandBuffer& command, Presenter::Frame*
+ 	to_present.sType               = vk::StructureType::eImageMemoryBarrier;
+ 	to_present.srcAccessMask =
+ 	    filtered ? vk::AccessFlagBits::eColorAttachmentWrite : vk::AccessFlagBits::eTransferWrite;
+-	to_present.dstAccessMask       = draw_attachment ? vk::AccessFlagBits::eColorAttachmentRead |
+-	                                                       vk::AccessFlagBits::eColorAttachmentWrite
+-	                                                 : vk::AccessFlagBits::eMemoryRead;
+-	to_present.oldLayout           = to_transfer.newLayout;
+-	to_present.newLayout           = draw_attachment ? vk::ImageLayout::eColorAttachmentOptimal
+-	                                                 : vk::ImageLayout::ePresentSrcKHR;
++	to_present.dstAccessMask =
++	    draw_attachment
++	        ? (vk::AccessFlagBits::eColorAttachmentRead | vk::AccessFlagBits::eColorAttachmentWrite)
++	        : (do_capture ? vk::AccessFlagBits::eTransferRead : vk::AccessFlagBits::eMemoryRead);
++	to_present.oldLayout = to_transfer.newLayout;
++	to_present.newLayout =
++	    draw_attachment
++	        ? vk::ImageLayout::eColorAttachmentOptimal
++	        : (do_capture ? vk::ImageLayout::eTransferSrcOptimal : vk::ImageLayout::ePresentSrcKHR);
+ 	to_present.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+ 	to_present.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+ 	to_present.image               = m_images[m_image_index];
+@@ -1172,14 +1455,14 @@ void Swapchain::RecordPresentCommands(CommandBuffer& command, Presenter::Frame*
+ 	to_present.subresourceRange.levelCount     = 1;
+ 	to_present.subresourceRange.baseArrayLayer = 0;
+ 	to_present.subresourceRange.layerCount     = 1;
+-	DrainStats::NoteBarrier("present swapchain", write_stage,
+-	                        draw_attachment ? vk::PipelineStageFlagBits::eColorAttachmentOutput
+-	                                        : vk::PipelineStageFlagBits::eAllCommands);
+-	vk_command.pipelineBarrier(write_stage,
+-	                           draw_attachment ? vk::PipelineStageFlagBits::eColorAttachmentOutput
+-	                                           : vk::PipelineStageFlagBits::eAllCommands,
+-	                           vk::DependencyFlagBits::eByRegion, 0, nullptr, 0, nullptr, 1,
+-	                           &to_present);
++	const auto next_stage =
++	    draw_attachment
++	        ? vk::PipelineStageFlagBits::eColorAttachmentOutput
++	        : (do_capture ? vk::PipelineStageFlagBits::eTransfer
++	                      : vk::PipelineStageFlagBits::eAllCommands);
++	DrainStats::NoteBarrier("present swapchain", write_stage, next_stage);
++	vk_command.pipelineBarrier(write_stage, next_stage, vk::DependencyFlagBits::eByRegion, 0,
++	                           nullptr, 0, nullptr, 1, &to_present);
+ 	if (draw_attachment) {
+ 		if (draw_overlay) {
+ 			DrawOverlay(vk_command, overlay, target);
+@@ -1198,16 +1481,44 @@ void Swapchain::RecordPresentCommands(CommandBuffer& command, Presenter::Frame*
+ 			m_system_overlay->Record(vk_command, m_image_views[m_image_index]);
+ 		}
+ 		to_present.srcAccessMask = vk::AccessFlagBits::eColorAttachmentWrite;
+-		to_present.dstAccessMask = vk::AccessFlagBits::eMemoryRead;
+-		to_present.oldLayout     = vk::ImageLayout::eColorAttachmentOptimal;
+-		to_present.newLayout     = vk::ImageLayout::ePresentSrcKHR;
++		to_present.dstAccessMask =
++		    do_capture ? vk::AccessFlagBits::eTransferRead : vk::AccessFlagBits::eMemoryRead;
++		to_present.oldLayout = vk::ImageLayout::eColorAttachmentOptimal;
++		to_present.newLayout =
++		    do_capture ? vk::ImageLayout::eTransferSrcOptimal : vk::ImageLayout::ePresentSrcKHR;
++		const auto post_draw_stage =
++		    do_capture ? vk::PipelineStageFlagBits::eTransfer
++		               : vk::PipelineStageFlagBits::eAllCommands;
+ 		DrainStats::NoteBarrier("present swapchain", vk::PipelineStageFlagBits::eColorAttachmentOutput,
+-		                        vk::PipelineStageFlagBits::eAllCommands);
+-		vk_command.pipelineBarrier(vk::PipelineStageFlagBits::eColorAttachmentOutput,
+-		                           vk::PipelineStageFlagBits::eAllCommands,
++		                        post_draw_stage);
++		vk_command.pipelineBarrier(vk::PipelineStageFlagBits::eColorAttachmentOutput, post_draw_stage,
+ 		                           vk::DependencyFlagBits::eByRegion, 0, nullptr, 0, nullptr, 1,
+ 		                           &to_present);
+ 	}
++	if (do_capture) {
++		vk::BufferImageCopy region {};
++		region.imageSubresource.aspectMask = vk::ImageAspectFlagBits::eColor;
++		region.imageSubresource.layerCount = 1;
++		region.imageExtent                 = {m_extent.width, m_extent.height, 1};
++		vk_command.copyImageToBuffer(m_images[m_image_index],
++		                             vk::ImageLayout::eTransferSrcOptimal, m_shot_buffer, 1,
++		                             &region);
++		to_present.srcAccessMask = vk::AccessFlagBits::eTransferRead;
++		to_present.dstAccessMask = vk::AccessFlagBits::eMemoryRead;
++		to_present.oldLayout     = vk::ImageLayout::eTransferSrcOptimal;
++		to_present.newLayout     = vk::ImageLayout::ePresentSrcKHR;
++		vk::BufferMemoryBarrier host_barrier {};
++		host_barrier.srcAccessMask       = vk::AccessFlagBits::eTransferWrite;
++		host_barrier.dstAccessMask       = vk::AccessFlagBits::eHostRead;
++		host_barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
++		host_barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
++		host_barrier.buffer              = m_shot_buffer;
++		host_barrier.size                = m_shot_size;
++		vk_command.pipelineBarrier(
++		    vk::PipelineStageFlagBits::eTransfer,
++		    vk::PipelineStageFlagBits::eAllCommands | vk::PipelineStageFlagBits::eHost, {}, 0,
++		    nullptr, 1, &host_barrier, 1, &to_present);
++	}
+ }
+ 
+ uint64_t Swapchain::Submit(CommandScheduler& scheduler) {
+@@ -1371,6 +1682,47 @@ void Presenter::Impl::Present(bool new_frame) {
+ 	const auto* main_frame = layers[0].frame;
+ 	const bool hdr_changed = main_frame != nullptr && !main_frame->blank &&
+ 	                         swapchain.SetHdr(main_frame->hdr);
++	std::string shot_path;
++	if (new_frame && AbShotsEnabled()) [[unlikely]] {
++		const auto frame_no = ++ab_shots.frame_index;
++		if (!ab_shots.initialized) {
++			ab_shots.last_ab_off = AbFeatureOff();
++			ab_shots.initialized = true;
++		}
++		const auto make_path = [&](const char* role, uint64_t win, bool ab_off) {
++			char name[128];
++			std::snprintf(name, sizeof(name), "flip_%04" PRIu64 "_%s_win%04" PRIu64 "_ab-%s_f%06" PRIu64 ".png",
++			              ab_shots.flip_index, role, win, ab_off ? "off" : "on", frame_no);
++			return (std::filesystem::path(AbShotsDir()) / name).string();
++		};
++		if (AbConsumePendingFlip()) {
++			ab_shots.flip_index++;
++			shot_path                  = make_path("before", AbWindowIndex(), AbFeatureOff());
++			ab_shots.frames_until_flip = AbShotState::PreFlipLead;
++		} else if (ab_shots.frames_until_flip > 0) {
++			if (--ab_shots.frames_until_flip == 0) {
++				AbCommitPendingFlip();
++				ab_shots.last_ab_off        = AbFeatureOff();
++				ab_shots.pending_after_win  = AbWindowIndex();
++				ab_shots.frames_until_flip  = -1;
++				ab_shots.frames_until_after = AbShotState::PostFlipDelay;
++			}
++		} else if (ab_shots.frames_until_after > 0) {
++			if (--ab_shots.frames_until_after == 0) {
++				shot_path                   = make_path("after", ab_shots.pending_after_win, AbFeatureOff());
++				ab_shots.frames_until_after = -1;
++			}
++		} else if (const bool ab_off = AbFeatureOff(); ab_off != ab_shots.last_ab_off) {
++			// File-driven A/B (KYTY_DEBUG_AB_OFF_FILE): capture at flip detection and +4 frames.
++			ab_shots.flip_index++;
++			shot_path                   = make_path("before", ab_shots.flip_index - 1, ab_shots.last_ab_off);
++			ab_shots.pending_after_win  = ab_shots.flip_index;
++			ab_shots.last_ab_off        = ab_off;
++			ab_shots.frames_until_after = AbShotState::PostFlipDelay;
++		}
++	}
++	const bool capture_shot = !shot_path.empty();
++
+ 	// Some window systems keep presenting an old swapchain after a resize.
+ 	if (hdr_changed || swapchain.NeedsResize()) {
+ 		RecoverSwapchain(Swapchain::Status::Recreate);
+@@ -1381,6 +1733,7 @@ void Presenter::Impl::Present(bool new_frame) {
+ 			RecoverSwapchain(status);
+ 			continue;
+ 		}
++		uint64_t shot_tick = 0;
+ 		{
+ 			Common::LockGuard render_lock(renderer.GetMutex());
+ 			auto&             command = present_scheduler.BeginCommand();
+@@ -1388,8 +1741,9 @@ void Presenter::Impl::Present(bool new_frame) {
+ 			    (overlay_visual.active || PerformanceOverlayEnabled() || DebugMenuOpen()) &&
+ 			    swapchain.PrepareSystemOverlay();
+ 			swapchain.RecordPresentCommands(command, layers[0].frame, layers[1],
+-			                                draw_system_overlay);
++			                                draw_system_overlay, capture_shot);
+ 			const auto tick = swapchain.Submit(present_scheduler);
++			shot_tick       = tick;
+ 			for (const auto& layer: layers) {
+ 				if (layer.frame != nullptr) {
+ 					layer.frame->present_tick = tick;
+@@ -1401,6 +1755,10 @@ void Presenter::Impl::Present(bool new_frame) {
+ 			RecoverSwapchain(status);
+ 			continue;
+ 		}
++		if (capture_shot) [[unlikely]] {
++			present_scheduler.Wait(shot_tick);
++			swapchain.SaveCapturedShot(shot_path);
++		}
+ 
+ 		presented_overlay_revision.store(overlay_visual.revision, std::memory_order_release);
+ 		window.UpdateTitle(new_frame);

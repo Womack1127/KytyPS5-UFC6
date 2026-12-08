@@ -74,8 +74,27 @@ void NoteDispatchPassBreak(bool rendering) noexcept;
 enum class DebugShaderKind { Pixel, Vertex, Compute };
 [[nodiscard]] bool DebugSkipShader(uint64_t shader_hash, DebugShaderKind kind,
                                    bool bisect = true) noexcept;
+// The in-game menu's arena haze switch (UFC 6 ps 182705637061a72f). Until it is used, the haze
+// follows KYTY_DEBUG_SKIP_SHADERS (the launcher's nohaze word).
+[[nodiscard]] bool DebugHazeHidden() noexcept;
+// The in-game menu's KYTY_THREADCOUNT_BATCH switch (renderCompute.cpp); available only when the
+// switch is set at launch.
+[[nodiscard]] bool ThreadCountBatchAvailable() noexcept;
+[[nodiscard]] bool ThreadCountBatchMenuOn() noexcept;
+void               SetThreadCountBatchMenuOn(bool on) noexcept;
+void               SetDebugHazeHidden(bool hidden) noexcept;
 void               RecordFullBarrier(vk::CommandBuffer command) noexcept;
 [[nodiscard]] bool AbFeatureOff() noexcept;
+// KYTY_DEBUG_AB_SHOTS=<dir>: saves presented frames before (-2) and after (+4) each A/B flip.
+[[nodiscard]] const char* AbShotsDir() noexcept;
+[[nodiscard]] bool        AbShotsEnabled() noexcept;
+[[nodiscard]] bool        AbConsumePendingFlip() noexcept;
+void                      AbCommitPendingFlip() noexcept;
+[[nodiscard]] uint64_t    AbWindowIndex() noexcept;
+// Play-perf A/B (KYTY_DEBUG_AB + KYTY_DEBUG_AB_OFF_FILE): the current half as a blind letter for the
+// overlay, 'A' or 'B'; 0 when no A/B runs. Which letter is ON is random per run, logged once
+// ("ab-label: A=on B=off"), so the tester says which half felt better before seeing the mapping.
+[[nodiscard]] char        AbBlindLetter() noexcept;
 // In-run A/B by a file (KYTY_*_OFF_FILE=<path>): whether the file exists, looked at every 100 ms
 // whatever the call rate; each change is printed with the steady clock in seconds, as the run
 // scripts log theirs. No path: always false. Usage: static FileSwitch off(KYTY_GETENV("..."), "name").

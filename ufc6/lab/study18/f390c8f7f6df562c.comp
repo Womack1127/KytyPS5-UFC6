@@ -1,0 +1,402 @@
+#version 460
+// Hand-written replacement for PS5 Pro main-menu compute shader f390c8f7f6df562c
+// (8x8 YCoCg 5x5 neighborhood variance-clamping + adaptive temporal resolver for
+// diffuse & specular radiance with NaN/Inf sanitization).
+// Native guest thread count: LocalSize 8x8x1 (64 threads/WG, 1 guest lane per invocation),
+// replacing the 2-guest-lanes-per-host-thread Wave64 emulation in spv_f390c8f7f6df562c_r422.spvasm.
+//
+// Wave64 lockstep hazard fix:
+//   Original RDNA2 Wave64 executes all 64 lanes in lockstep and omits S_BARRIER between
+//   the 12x12 LDS tile population (0x02f0..0x051c) and neighborhood reads (0x0584..0x2824).
+//   On Ampere (32-lane warps), warp 0 and warp 1 are independent, so a workgroup-uniform
+//   barrier() is inserted at 0x0524 after LDS tile writes complete.
+#extension GL_EXT_samplerless_texture_functions : require
+#extension GL_EXT_scalar_block_layout : require
+#extension GL_EXT_spirv_intrinsics : require
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+// Match translation float controls (spv_f390c8f7f6df562c_r422 line 16):
+//   SignedZeroInfNanPreserve 32 (4461, cap 4466)
+spirv_execution_mode(extensions = ["SPV_KHR_float_controls"], capabilities = [4466], 4461, 32);
+
+// GLSL.std.450 NMin (id 79) and NMax (id 80) for RDNA2 V_MIN_F32 / V_MAX_F32 NaN semantics.
+spirv_instruction(set = "GLSL.std.450", id = 79) float nmin(float a, float b);
+spirv_instruction(set = "GLSL.std.450", id = 80) float nmax(float a, float b);
+
+// Exact descriptor interface of spv_f390c8f7f6df562c_r422.spvasm (lines 33-49, 833-860).
+layout(push_constant) uniform BufferResource { uint w[32]; } vsharp;
+layout(set = 0, binding = 0, std430) readonly buffer Buf { uint d[]; } buffers[1];
+layout(set = 0, binding = 56, scalar) uniform UBuf { uint d[16384]; } uniform_buffers[1];
+layout(set = 0, binding = 3) uniform texture2D image_3[9];
+layout(set = 0, binding = 31) uniform writeonly image2D image_31[5];
+
+const float FLT_MIN = 1.17549435e-38;
+const float LUMA_R = uintBitsToFloat(0x3e59b3d0u); // 0.2126
+const float LUMA_G = uintBitsToFloat(0x3f371759u); // 0.7152
+const float LUMA_B = uintBitsToFloat(0x3d93dd98u); // 0.0722
+const float EPS_DENOM = uintBitsToFloat(0x358637bdu); // 1e-6
+const float DIFF_FF_SCALE = uintBitsToFloat(0x40533334u); // 3.3000002
+const float SPEC_FF_SCALE = uintBitsToFloat(0x41200000u); // 10.0
+
+// 12x12 tile LDS (4 planes * 144 * 16 B = 9,216 B, exact match to lds_dwords[2304]).
+shared vec4 sh_diff_ycocg[144]; // LDS 0x0000..0x08ff
+shared vec4 sh_diff_rgb[144];   // LDS 0x0900..0x11ff (.w = valid)
+shared vec4 sh_spec_ycocg[144]; // LDS 0x1200..0x1aff
+shared vec4 sh_spec_rgb[144];   // LDS 0x1b00..0x23ff (.w = valid)
+
+float flushf(float x) {
+	uint u = floatBitsToUint(x);
+	return uintBitsToFloat((u & 0x7f800000u) == 0u ? (u & 0x80000000u) : u);
+}
+
+float gmin(float a, float b) {
+	uint ua = floatBitsToUint(a), ub = floatBitsToUint(b);
+	return ((ua | ub) & 0x7fffffffu) == 0u ? uintBitsToFloat(ua | ub) : nmin(a, b);
+}
+
+float gmax(float a, float b) {
+	uint ua = floatBitsToUint(a), ub = floatBitsToUint(b);
+	return ((ua | ub) & 0x7fffffffu) == 0u ? uintBitsToFloat(ua & ub) : nmax(a, b);
+}
+
+// V_CMP_CLASS_F32 v.abs.neg, 7 -> true iff v is NaN or +-Inf.
+bool is_nonfinite(float x) {
+	return (floatBitsToUint(x) & 0x7f800000u) == 0x7f800000u;
+}
+
+// V_CMP_CLASS_F32 v.neg, 7 -> true iff v is NaN or +Inf.
+bool is_nan_or_posinf(float x) {
+	uint u = floatBitsToUint(x);
+	return (u & 0x7f800000u) == 0x7f800000u && ((u & 0x007fffffu) != 0u || (u & 0x80000000u) == 0u);
+}
+
+// V_CVT_I32_F32 saturated trunc matching spv_f390c8f7f6df562c_r422 lines 1619-1632.
+int cvt_i32_f32(float x) {
+	if (isnan(x)) return 0;
+	if (x <= -2147483648.0) return -2147483648;
+	if (x >= 2147483648.0) return 2147483647;
+	return int(trunc(x));
+}
+
+float rec709_luma(vec3 c) {
+	return fma(c.b, LUMA_B, fma(c.g, LUMA_G, LUMA_R * c.r));
+}
+
+float rec709_luma_abs(vec3 c) {
+	return fma(LUMA_B, abs(c.b), fma(LUMA_G, abs(c.g), LUMA_R * abs(c.r)));
+}
+
+vec4 rgb_to_ycocg_a(vec4 c) {
+	float rb = c.r + c.b;
+	float hg = 0.5 * c.g;
+	float y  = fma(rb, 0.25, hg);
+	float co = fma(-0.5, c.b, 0.5 * c.r);
+	float cg = fma(rb, -0.25, hg);
+	return vec4(y, co, cg, c.a);
+}
+
+vec3 ycocg_to_rgb(vec3 yc) {
+	float t = yc.x - yc.z;
+	float r = yc.y + t;
+	float g = yc.x + yc.z;
+	float b = t - yc.y;
+	return vec3(r, g, b);
+}
+
+// Load one pixel of the 12x12 tile into LDS (0x0044..0x051c).
+void load_tile_pixel(uint idx, uint wg_x, uint wg_y, float max_x, float max_y, float depth_thresh) {
+	uint row = idx / 12u;
+	uint col = idx - row * 12u;
+	int sx = cvt_i32_f32(gmax(0.0, gmin(float(int(wg_x + col) - 2), max_x)));
+	int sy = cvt_i32_f32(gmax(0.0, gmin(float(int(wg_y + row) - 2), max_y)));
+	ivec2 coord = ivec2(sx, sy);
+
+	vec4 diff_cur = texelFetch(image_3[1], coord, 0);
+	vec4 spec_cur = texelFetch(image_3[2], coord, 0);
+	float depth   = texelFetch(image_3[3], coord, 0).x;
+	vec3 diff_rgb = texelFetch(image_3[4], coord, 0).xyz;
+	vec3 spec_rgb = texelFetch(image_3[5], coord, 0).xyz;
+
+	float valid = (flushf(depth_thresh) > flushf(depth)) ? 1.0 : 0.0;
+
+	sh_diff_ycocg[idx] = rgb_to_ycocg_a(diff_cur);
+	sh_diff_rgb[idx]   = vec4(diff_rgb, valid);
+	sh_spec_ycocg[idx] = rgb_to_ycocg_a(spec_cur);
+	sh_spec_rgb[idx]   = vec4(spec_rgb, valid);
+}
+
+// Shared variance-clamping + firefly-correction + adaptive blend resolver
+// (used identically for diffuse 0x2324..0x27b8 and specular 0x2774..0x2c14).
+void resolve_lobe(
+	vec3 cur_yc,
+	vec3 center_rgb,
+	vec4 hist,
+	vec3 yc_m1,
+	vec3 yc_m2,
+	vec3 rgb_m1,
+	float luma_m2,
+	float inv_w,
+	bool do_clamp,
+	bool low_hist,
+	float gamma,
+	float ff_boost,
+	float ff_scale,
+	float w_luma_std,
+	float w_y_std,
+	float blend_scale,
+	float blend_mul,
+	float out_alpha_in,
+	out vec3 out0_rgb,
+	out float out0_a,
+	out vec3 out1_rgb
+) {
+	// Y moment mean & std (computed unconditionally before clamp branch).
+	float mean_y = inv_w * yc_m1.x;
+	float var_y = gmax(0.0, fma(mean_y, -mean_y, inv_w * yc_m2.x));
+	float std_y = sqrt(flushf(var_y));
+
+	// Convert history RGB to YCoCg.
+	vec3 hist_yc = rgb_to_ycocg_a(hist).xyz;
+	vec3 clmp_yc = hist_yc;
+
+	if (do_clamp) {
+		float mean_cg = inv_w * yc_m1.z;
+		float mean_co = inv_w * yc_m1.y;
+		float var_cg = gmax(0.0, fma(mean_cg, -mean_cg, inv_w * yc_m2.z));
+		float var_co = gmax(0.0, fma(mean_co, -mean_co, inv_w * yc_m2.y));
+		float std_cg = sqrt(flushf(var_cg));
+		float std_co = sqrt(flushf(var_co));
+
+		float y_hi = gmax(cur_yc.x, fma(gamma, std_y, mean_y));
+		float y_lo = gmin(cur_yc.x, fma(-gamma, std_y, mean_y));
+		clmp_yc.x = gmax(y_lo, gmin(hist_yc.x, y_hi));
+
+		float cg_rad = gamma * std_cg;
+		float cg_hi = gmax(cur_yc.z, fma(gamma, std_cg, mean_cg));
+		float cg_lo = gmin(cur_yc.z, fma(inv_w, yc_m1.z, -cg_rad));
+		clmp_yc.z = gmax(cg_lo, gmin(hist_yc.z, cg_hi));
+
+		float co_rad = gamma * std_co;
+		float co_hi = gmax(cur_yc.y, fma(gamma, std_co, mean_co));
+		float co_lo = gmin(cur_yc.y, fma(inv_w, yc_m1.y, -co_rad));
+		clmp_yc.y = gmax(co_lo, gmin(hist_yc.y, co_hi));
+	}
+
+	vec3 cur_rgb = ycocg_to_rgb(cur_yc);
+	vec3 mean_rgb = inv_w * rgb_m1;
+	vec3 diff_to_mean = vec3(
+		fma(inv_w, rgb_m1.r, -cur_rgb.r),
+		fma(inv_w, rgb_m1.g, -cur_rgb.g),
+		fma(inv_w, rgb_m1.b, -cur_rgb.b)
+	);
+	float dy_clamp = clmp_yc.x - hist_yc.x;
+	bool y_changed = !(abs(dy_clamp) < FLT_MIN);
+
+	float luma_diff = rec709_luma_abs(diff_to_mean);
+	vec3 corr = vec3(0.0);
+
+	if (!(abs(luma_diff) < FLT_MIN)) {
+		float ratio = 0.0;
+		if (y_changed) {
+			precise float r_raw = dy_clamp * (1.0 / flushf(cur_yc.x - hist_yc.x));
+			ratio = clamp(r_raw, 0.0, 1.0);
+		}
+		ratio = low_hist ? 1.0 : ratio;
+		ratio = ff_boost * ratio;
+		float hist_err = rec709_luma_abs(cur_rgb - hist.rgb);
+		float boost = (ratio * hist_err) * ff_scale;
+		boost = low_hist ? 0.0 : boost;
+		float s = (1.0 / flushf(luma_diff)) * boost;
+		corr = s * diff_to_mean;
+	}
+
+	float luma_mean = rec709_luma(mean_rgb);
+	float luma_hist = rec709_luma(hist.rgb);
+	float luma_corr = rec709_luma_abs(corr);
+
+	float var_luma = gmax(0.0, fma(luma_mean, -luma_mean, inv_w * luma_m2));
+	float std_luma = sqrt(flushf(var_luma));
+
+	vec3 clmp_rgb = ycocg_to_rgb(clmp_yc);
+	vec3 base0 = low_hist ? cur_rgb : clmp_rgb;
+
+	float k = (!(abs(luma_corr) < FLT_MIN)) ? ((1.0 / flushf(luma_corr)) * luma_diff) : 0.0;
+	if (1.0 > flushf(k)) {
+		corr = corr * k;
+	}
+	if (0.0 >= flushf(k)) {
+		corr = vec3(0.0);
+	}
+
+	float std_mix = fma(w_y_std, std_y, w_luma_std * std_luma);
+	float denom = EPS_DENOM + (std_mix + gmax(luma_hist, luma_mean));
+	float num = gmax(0.0, fma(-w_luma_std, std_luma, fma(-w_y_std, std_y, abs(luma_hist - luma_mean))));
+	precise float blend_raw = ((blend_scale * (1.0 / flushf(denom))) * num) * blend_mul;
+	float blend = clamp(blend_raw, 0.0, 1.0);
+
+	vec3 p0 = corr + base0;
+	vec3 p1 = cur_rgb + corr;
+	out0_rgb = fma(center_rgb - p0, vec3(blend), p0);
+	out1_rgb = fma(center_rgb - p1, vec3(blend), p1);
+
+	float luma_out0 = rec709_luma(out0_rgb);
+	float a_acc = fma(luma_out0, luma_out0, out_alpha_in);
+	a_acc = fma(luma_hist, -luma_hist, a_acc);
+	out0_a = gmax(0.0, a_acc);
+}
+
+void main() {
+	const uint lx = gl_LocalInvocationID.x;
+	const uint ly = gl_LocalInvocationID.y;
+	const uint wg_x = gl_WorkGroupID.x << 3u;
+	const uint wg_y = gl_WorkGroupID.y << 3u;
+	const uint px = wg_x + lx;
+	const uint py = wg_y + ly;
+	const uint cb0 = (vsharp.w[0] & 255u) >> 2u;
+
+	// 0x0028..0x0040: tile mask check at 16x16 resolution; active when tile_val == 0.
+	const float tile_val = texelFetch(image_3[0], ivec2(int(px) >> 4, int(py) >> 4), 0).x;
+	const bool tile_active = abs(tile_val) < FLT_MIN;
+
+	// 0x0044..0x0524: populate 12x12 LDS tile (144 pixels across 64 lanes).
+	if (tile_active) {
+		const uint lid = (ly << 3u) + lx;
+		const float max_x = -1.0 + float(int(uniform_buffers[0].d[cb0 + 122u]));
+		const float max_y = -1.0 + float(int(uniform_buffers[0].d[cb0 + 123u]));
+		const float depth_thresh = uintBitsToFloat(uniform_buffers[0].d[cb0 + 151u]);
+
+		load_tile_pixel(lid, wg_x, wg_y, max_x, max_y, depth_thresh);
+		load_tile_pixel(lid + 64u, wg_x, wg_y, max_x, max_y, depth_thresh);
+		if (lid + 128u < 144u) {
+			load_tile_pixel(lid + 128u, wg_x, wg_y, max_x, max_y, depth_thresh);
+		}
+	}
+
+	// Workgroup-uniform barrier: fixes Wave64-lockstep hazard on 32-lane Ampere warps.
+	barrier();
+
+	// 0x0528..0x059c: bounds & center-pixel validity guard.
+	const int width_i = int(uniform_buffers[0].d[cb0 + 122u]);
+	const int height_i = int(uniform_buffers[0].d[cb0 + 123u]);
+	if (!tile_active || int(px) >= width_i || int(py) >= height_i) {
+		return;
+	}
+
+	const uint center_idx = (ly + 2u) * 12u + (lx + 2u);
+	const vec4 center_diff_v = sh_diff_rgb[center_idx];
+	if (abs(center_diff_v.w) < FLT_MIN) {
+		return;
+	}
+	const vec3 center_diff = center_diff_v.rgb;
+	const vec3 center_spec = sh_spec_rgb[center_idx].rgb;
+
+	// 0x05a0..0x22f8: 5x5 neighborhood moment accumulation (outer dx=0..4, inner dy=0..4).
+	float w_sum = 0.0;
+	vec3 sp_rgb_m1 = vec3(0.0);
+	float sp_luma_m2 = 0.0;
+	vec3 df_rgb_m1 = vec3(0.0);
+	float df_luma_m2 = 0.0;
+	vec3 df_yc_m1 = vec3(0.0);
+	vec3 df_yc_m2 = vec3(0.0);
+	vec3 sp_yc_m1 = vec3(0.0);
+	vec3 sp_yc_m2 = vec3(0.0);
+
+	for (uint dx = 0u; dx < 5u; dx++) {
+		for (uint dy = 0u; dy < 5u; dy++) {
+			const uint tidx = (ly + dy) * 12u + (lx + dx);
+			const vec4 sp_rgb = sh_spec_rgb[tidx];
+			if (!(abs(sp_rgb.w) < FLT_MIN)) {
+				const vec3 df_rgb = sh_diff_rgb[tidx].rgb;
+				const vec3 df_yc = sh_diff_ycocg[tidx].xyz;
+				const vec3 sp_yc = sh_spec_ycocg[tidx].xyz;
+				const float l_sp = rec709_luma(sp_rgb.rgb);
+				const float l_df = rec709_luma(df_rgb);
+
+				if (dx == 0u && dy == 0u) {
+					w_sum = sp_rgb.w;
+					sp_rgb_m1 = sp_rgb.rgb;
+					sp_luma_m2 = l_sp * l_sp;
+					df_rgb_m1 = df_rgb;
+					df_luma_m2 = l_df * l_df;
+					df_yc_m1 = df_yc;
+					df_yc_m2 = df_yc * df_yc;
+					sp_yc_m1 = sp_yc;
+					sp_yc_m2 = sp_yc * sp_yc;
+				} else {
+					w_sum += sp_rgb.w;
+					sp_rgb_m1 += sp_rgb.rgb;
+					sp_luma_m2 = fma(l_sp, l_sp, sp_luma_m2);
+					df_rgb_m1 += df_rgb;
+					df_luma_m2 = fma(l_df, l_df, df_luma_m2);
+					df_yc_m1 += df_yc;
+					df_yc_m2 = fma(df_yc, df_yc, df_yc_m2);
+					sp_yc_m1 += sp_yc;
+					sp_yc_m2 = fma(sp_yc, sp_yc, sp_yc_m2);
+				}
+			}
+		}
+	}
+
+	// 0x22f8..0x2c58: diffuse and specular variance-clamped temporal resolve.
+	const ivec2 pcoord = ivec2(int(px), int(py));
+	const float inv_w = 1.0 / flushf(w_sum);
+
+	const float cb_504 = uintBitsToFloat(uniform_buffers[0].d[cb0 + 126u]);
+	const float cb_508 = uintBitsToFloat(uniform_buffers[0].d[cb0 + 127u]);
+	const float cb_512 = uintBitsToFloat(uniform_buffers[0].d[cb0 + 128u]);
+	const float cb_516 = uintBitsToFloat(uniform_buffers[0].d[cb0 + 129u]);
+	const float gamma = uintBitsToFloat(uniform_buffers[0].d[cb0 + 146u]);
+	const float ff_boost = uintBitsToFloat(uniform_buffers[0].d[cb0 + 147u]);
+	const float w_luma_std = uintBitsToFloat(uniform_buffers[0].d[cb0 + 148u]);
+	const float w_y_std = uintBitsToFloat(uniform_buffers[0].d[cb0 + 149u]);
+	const float blend_scale = uintBitsToFloat(uniform_buffers[0].d[cb0 + 150u]);
+	const float hist_thresh = uintBitsToFloat(uniform_buffers[0].d[cb0 + 169u]);
+
+	const vec4 diff_hist = texelFetch(image_3[6], pcoord, 0);
+	const float hist_len = texelFetch(image_3[7], pcoord, 0).x;
+	const bool low_hist = flushf(hist_thresh) >= flushf(255.0 * hist_len);
+
+	// Diffuse lobe (0x2324..0x2844) -> image_31[0], image_31[1].
+	const vec4 cur_diff_yc = sh_diff_ycocg[center_idx];
+	const float diff_alpha_in = low_hist ? cur_diff_yc.a : diff_hist.a;
+	vec3 diff_out0, diff_out1;
+	float diff_out0_a;
+	resolve_lobe(
+		cur_diff_yc.xyz, center_diff, diff_hist,
+		df_yc_m1, df_yc_m2, df_rgb_m1, df_luma_m2,
+		inv_w, flushf(cb_508) < flushf(cb_504), low_hist,
+		gamma, ff_boost, DIFF_FF_SCALE, w_luma_std, w_y_std, blend_scale, 0.5,
+		diff_alpha_in, diff_out0, diff_out0_a, diff_out1
+	);
+
+	const bool diff0_bad = is_nonfinite(diff_out0.r) || is_nonfinite(diff_out0.g)
+		|| is_nonfinite(diff_out0.b) || is_nan_or_posinf(diff_out0_a);
+	const bool diff1_bad = is_nonfinite(diff_out1.r) || is_nonfinite(diff_out1.g)
+		|| is_nonfinite(diff_out1.b) || is_nonfinite(cur_diff_yc.a);
+
+	imageStore(image_31[0], pcoord, diff0_bad ? vec4(0.0) : vec4(diff_out0, diff_out0_a));
+	imageStore(image_31[1], pcoord, diff1_bad ? vec4(0.0) : vec4(diff_out1, cur_diff_yc.a));
+
+	// Specular lobe (0x274c..0x2c58) -> image_31[2], image_31[3], image_31[4].
+	const vec4 spec_hist = texelFetch(image_3[8], pcoord, 0);
+	const vec3 cur_spec_yc = sh_spec_ycocg[center_idx].xyz;
+	vec3 spec_out0, spec_out1;
+	float spec_out0_a;
+	resolve_lobe(
+		cur_spec_yc, center_spec, spec_hist,
+		sp_yc_m1, sp_yc_m2, sp_rgb_m1, sp_luma_m2,
+		inv_w, flushf(cb_516) < flushf(cb_512), low_hist,
+		gamma, ff_boost, SPEC_FF_SCALE, w_luma_std, w_y_std, blend_scale, 1.0,
+		spec_hist.a, spec_out0, spec_out0_a, spec_out1
+	);
+
+	const bool spec0_bad = is_nonfinite(spec_out0.r) || is_nonfinite(spec_out0.g)
+		|| is_nonfinite(spec_out0.b) || is_nan_or_posinf(spec_out0_a);
+	const bool spec1_bad = is_nonfinite(spec_out1.r) || is_nonfinite(spec_out1.g)
+		|| is_nonfinite(spec_out1.b);
+
+	imageStore(image_31[2], pcoord, spec0_bad ? vec4(0.0) : vec4(spec_out0, spec_out0_a));
+	imageStore(image_31[3], pcoord, spec1_bad ? vec4(0.0) : vec4(spec_out1, 0.0));
+	imageStore(image_31[4], pcoord, vec4(hist_len, 0.0, 0.0, 0.0));
+}

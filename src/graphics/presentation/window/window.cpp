@@ -440,9 +440,11 @@ void WindowContext::ProcessWindowEvent(const SDL_WindowEvent& event) {
 			break;
 		case SDL_EVENT_WINDOW_FOCUS_GAINED:
 			LOGF("Window %" PRIu32 " gained keyboard focus\n", window_event.windowID);
+			Libs::Graphics::DrainStats::NoteWindowFocus(true);
 			break;
 		case SDL_EVENT_WINDOW_FOCUS_LOST:
 			LOGF("Window %" PRIu32 " lost keyboard focus\n", window_event.windowID);
+			Libs::Graphics::DrainStats::NoteWindowFocus(false);
 			break;
 		case SDL_EVENT_WINDOW_CLOSE_REQUESTED:
 			LOGF("Window %" PRIu32 " closed\n", window_event.windowID);
@@ -868,7 +870,11 @@ static void WindowCreate(WindowContext& context) {
 		window_flags |= static_cast<uint32_t>(SDL_WINDOW_UTILITY | SDL_WINDOW_NOT_FOCUSABLE);
 		SDL_SetHint(SDL_HINT_WINDOW_ACTIVATE_WHEN_SHOWN, "0");
 	}
-	context.window = SDL_CreateWindow(KYTY_SDL_WINDOW_CAPTION, width, height, window_flags);
+	// PORTHEON: KYTY_WINDOW_TITLE=<name> gives the window that name from its creation on, and
+	// UpdateTitle then leaves it alone (no build/title/frame counter text every second). Without
+	// the variable nothing changes.
+	const char* fixed_title = KYTY_GETENV("KYTY_WINDOW_TITLE");
+	context.window = SDL_CreateWindow((fixed_title != nullptr && fixed_title[0] != '\0') ? fixed_title : KYTY_SDL_WINDOW_CAPTION, width, height, window_flags);
 
 	if (context.window == nullptr) {
 		EXIT("%s\n", SDL_GetError());
@@ -1013,6 +1019,11 @@ void WindowContext::UpdateTitle(bool new_frame) {
 	}
 	g_hud.game_fps_x10.store(static_cast<uint32_t>(frame_statistics.FrameRate() * 10.0 + 0.5),
 	                         std::memory_order_relaxed);
+	// PORTHEON: a name given by KYTY_WINDOW_TITLE stays (see WindowCreate); the statistics above still run
+	static const char* fixed_title = KYTY_GETENV("KYTY_WINDOW_TITLE");
+	if (fixed_title != nullptr && fixed_title[0] != '\0') {
+		return;
+	}
 	static char title[128];
 	static char title_id[12];
 	static bool has_title = Loader::SystemContentParamSfoGetString("TITLE", title, sizeof(title));

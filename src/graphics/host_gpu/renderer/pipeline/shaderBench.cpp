@@ -11,6 +11,8 @@
 #include "graphics/shader/shader.h"
 #include "graphics/shader/shaderCompiler.h"
 
+#include <fmt/format.h>
+
 #include <algorithm>
 #include <atomic>
 #include <charconv>
@@ -25,6 +27,7 @@
 #include <random>
 #include <set>
 #include <spirv-tools/libspirv.hpp>
+#include <spirv-tools/optimizer.hpp>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -58,6 +61,7 @@ struct Options {
 	std::optional<ShaderType> stage;
 	bool                     time          = false;
 	bool                     validate      = false;
+	bool                     optimize      = false; // spirv-opt -O before --time / --out
 	bool                     bindless      = true;
 	int                      hw_bounds     = -1; // -1: from the device (or on without Vulkan)
 	int                      lds_storage   = -1; // -1: as recorded; 2: the live rule (LDS > limit)
@@ -78,6 +82,7 @@ void PrintUsage() {
 	    "  --out <dir>             write spv_<hash>_r<record>.spv per record\n"
 	    "  --time                  time vkCreateComputePipelines per compute module (no cache)\n"
 	    "  --validate              run spirv-val (Vulkan 1.3) on each module\n"
+	    "  --opt                   run spirv-opt -O on each module before --time / --out\n"
 	    "  --repeat <n>            translate each record n times; report differing SPIR-V\n"
 	    "  --jobs <n>              translation threads (default 1; >1 skews translate ms)\n"
 	    "  --limit <n>             stop after n matching records\n"
@@ -129,6 +134,8 @@ bool ParseArgs(int argc, char* argv[], Options& o) {
 		uint32_t               number    = 0;
 		if (arg == "--time") {
 			o.time = true;
+		} else if (arg == "--opt") {
+			o.optimize = true;
 		} else if (arg == "--validate") {
 			o.validate = true;
 		} else if (arg == "--out" && has_value) {
@@ -280,18 +287,25 @@ void Translate(const Options& o, PermutationRecord record, uint32_t max_lds_byte
 	    },
 	    record.info);
 
+	// KYTY_BENCH_PAD_BUFFERS=1: a translation with more buffers than the journal record (a load
+	// newly bound as a buffer, cloud-05) is emitted with default specialization for the new ones.
+	static const bool pad_buffers = std::getenv("KYTY_BENCH_PAD_BUFFERS") != nullptr;
 	for (uint32_t pass = 0; pass < o.repeat; pass++) {
 		const auto t0         = std::chrono::steady_clock::now();
 		auto       translated = ShaderRecompiler::TranslateProgram(params.code, options);
 		const auto t1         = std::chrono::steady_clock::now();
 		if (translated.skip_dispatch || !translated.program.resource_tracking_complete ||
-		    translated.program.info.buffers.size() != record.specialization.buffers.size() ||
+		    (translated.program.info.buffers.size() != record.specialization.buffers.size() &&
+		     !(pad_buffers && translated.program.info.buffers.size() > record.specialization.buffers.size())) ||
 		    translated.program.info.images.size() > record.specialization.images.size()) {
 			out.skipped = true;
 			out.done    = true;
 			return;
 		}
 		auto specialization = record.specialization;
+		if (pad_buffers && specialization.buffers.size() < translated.program.info.buffers.size()) {
+			specialization.buffers.resize(translated.program.info.buffers.size());
+		}
 		if (o.bindless_class != Prospero::TextureNumericClass::Float) {
 			// As materialization: integer arrays for sampled 2D and 2D-array images only.
 			using ShaderRecompiler::Decoder::ImageDimension;
@@ -361,7 +375,11 @@ void Translate(const Options& o, PermutationRecord record, uint32_t max_lds_byte
 		                             const char* message) {
 			if (messages.empty()) messages = message;
 		});
-		out.validation = tools.Validate(out.spirv) ? "ok" : "FAIL: " + messages;
+		// Uniform views are packed words (uniformBufferStandardLayout, see UniformBuffersEnabled).
+		spvtools::ValidatorOptions options;
+		options.SetUniformBufferStandardLayout(true);
+		out.validation = tools.Validate(out.spirv.data(), out.spirv.size(), options)
+		                     ? "ok" : "FAIL: " + messages;
 	}
 	out.done = true;
 }
@@ -378,6 +396,8 @@ struct Device {
 	bool                       subgroup_control = false;
 	bool                       hw_bounds        = false;
 	bool                       native_float16   = false;
+	bool uniform_buffers = false;
+	bool                       statistics       = false; // VK_KHR_pipeline_executable_properties
 };
 
 #define BENCH_VK(x)                                                                         \
@@ -458,24 +478,42 @@ bool CreateDevice(Device& out) {
 	out.subgroup_control = f13.subgroupSizeControl == VK_TRUE;
 	out.hw_bounds = robust.robustBufferAccess2 == VK_TRUE && robust.nullDescriptor == VK_TRUE &&
 	                robust_props.robustStorageBufferAccessSizeAlignment <= sizeof(uint32_t);
+	out.uniform_buffers = f12.uniformBufferStandardLayout == VK_TRUE &&
+	                     props2.properties.limits.maxUniformBufferRange >= ShaderRecompiler::IR::UniformBufferBytes &&
+	                     robust_props.robustUniformBufferAccessSizeAlignment <= 16u;
+	std::printf("uniform buffer support: standard layout %u, max range %u, robust alignment %u\n",
+	            f12.uniformBufferStandardLayout, props2.properties.limits.maxUniformBufferRange,
+	            static_cast<uint32_t>(robust_props.robustUniformBufferAccessSizeAlignment));
 	// As vulkanWindow.cpp decides it.
 	out.native_float16 = f12.shaderFloat16 == VK_TRUE &&
 	                     float_controls.shaderDenormPreserveFloat16 == VK_TRUE &&
 	                     float_controls.shaderSignedZeroInfNanPreserveFloat16 == VK_TRUE;
 
 	// Every supported feature on, as spvtime does; robustness2 needs its extension.
-	const char*             extensions[] = {VK_EXT_ROBUSTNESS_2_EXTENSION_NAME};
+	// Pipeline executable statistics: the driver's register count per compute module (--time).
+	const char*             extensions[] = {VK_EXT_ROBUSTNESS_2_EXTENSION_NAME,
+	                                        VK_KHR_PIPELINE_EXECUTABLE_PROPERTIES_EXTENSION_NAME};
+	VkPhysicalDevicePipelineExecutablePropertiesFeaturesKHR executable_info {
+	    VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_EXECUTABLE_PROPERTIES_FEATURES_KHR};
+	executable_info.pipelineExecutableInfo = VK_TRUE;
+	executable_info.pNext                  = &f2;
 	float                   priority     = 1.0f;
 	VkDeviceQueueCreateInfo qci {VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO};
 	qci.queueCount       = 1;
 	qci.pQueuePriorities = &priority;
 	VkDeviceCreateInfo dci {VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO};
-	dci.pNext                   = &f2;
+	dci.pNext                   = &executable_info;
 	dci.queueCreateInfoCount    = 1;
 	dci.pQueueCreateInfos       = &qci;
-	dci.enabledExtensionCount   = 1;
+	dci.enabledExtensionCount   = 2;
 	dci.ppEnabledExtensionNames = extensions;
+	out.statistics              = true;
 	if (d.vkCreateDevice(out.physical, &dci, nullptr, &out.device) != VK_SUCCESS) {
+		out.statistics            = false;
+		dci.pNext                 = &f2;
+		dci.enabledExtensionCount = 1;
+	}
+	if (!out.statistics && d.vkCreateDevice(out.physical, &dci, nullptr, &out.device) != VK_SUCCESS) {
 		f13.pNext                 = nullptr;
 		dci.enabledExtensionCount = 0;
 		BENCH_VK(d.vkCreateDevice(out.physical, &dci, nullptr, &out.device));
@@ -634,11 +672,41 @@ bool TimeCompute(const Device& dev, const std::vector<uint32_t>& spirv, uint32_t
 	}
 	cpi.layout             = pipeline_layout;
 	cpi.basePipelineIndex  = -1;
+	if (dev.statistics) cpi.flags |= VK_PIPELINE_CREATE_CAPTURE_STATISTICS_BIT_KHR;
 	VkPipeline pipeline    = VK_NULL_HANDLE;
 	const auto t0          = std::chrono::steady_clock::now();
 	out.driver_result      = static_cast<int>(
         d.vkCreateComputePipelines(dev.device, VK_NULL_HANDLE, 1, &cpi, nullptr, &pipeline));
 	out.driver_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+	if (pipeline != VK_NULL_HANDLE && dev.statistics) {
+		// One line per executable: the driver's own names (NVIDIA: register count, shared memory...).
+		VkPipelineInfoKHR info {VK_STRUCTURE_TYPE_PIPELINE_INFO_KHR};
+		info.pipeline       = pipeline;
+		uint32_t executables = 0;
+		d.vkGetPipelineExecutablePropertiesKHR(dev.device, &info, &executables, nullptr);
+		for (uint32_t index = 0; index < executables; index++) {
+			VkPipelineExecutableInfoKHR executable {VK_STRUCTURE_TYPE_PIPELINE_EXECUTABLE_INFO_KHR};
+			executable.pipeline        = pipeline;
+			executable.executableIndex = index;
+			uint32_t count             = 0;
+			d.vkGetPipelineExecutableStatisticsKHR(dev.device, &executable, &count, nullptr);
+			std::vector<VkPipelineExecutableStatisticKHR> stats(
+			    count, VkPipelineExecutableStatisticKHR {VK_STRUCTURE_TYPE_PIPELINE_EXECUTABLE_STATISTIC_KHR});
+			d.vkGetPipelineExecutableStatisticsKHR(dev.device, &executable, &count, stats.data());
+			std::string line = "  driver-stats";
+			for (const auto& stat: stats) {
+				line += fmt::format(" {}=", stat.name);
+				switch (stat.format) {
+					case VK_PIPELINE_EXECUTABLE_STATISTIC_FORMAT_BOOL32_KHR: line += stat.value.b32 ? "1" : "0"; break;
+					case VK_PIPELINE_EXECUTABLE_STATISTIC_FORMAT_INT64_KHR: line += fmt::format("{}", stat.value.i64); break;
+					case VK_PIPELINE_EXECUTABLE_STATISTIC_FORMAT_UINT64_KHR: line += fmt::format("{}", stat.value.u64); break;
+					case VK_PIPELINE_EXECUTABLE_STATISTIC_FORMAT_FLOAT64_KHR: line += fmt::format("{:.2f}", stat.value.f64); break;
+					default: break;
+				}
+			}
+			std::puts(line.c_str());
+		}
+	}
 	if (pipeline != VK_NULL_HANDLE) d.vkDestroyPipeline(dev.device, pipeline, nullptr);
 	d.vkDestroyShaderModule(dev.device, module, nullptr);
 	d.vkDestroyPipelineLayout(dev.device, pipeline_layout, nullptr);
@@ -790,6 +858,7 @@ int Run(int argc, char* argv[]) {
 	                                              : 48u * 1024u;
 	const bool hw_bounds = o.hw_bounds >= 0 ? o.hw_bounds != 0 : !have_device || device.hw_bounds;
 	ShaderRecompiler::SetHardwareStorageBufferBounds(hw_bounds);
+	ShaderRecompiler::SetUniformBuffersSupported(have_device && device.uniform_buffers);
 	ShaderRecompiler::SetNativeFloat16(have_device && device.native_float16);
 	ShaderRecompiler::SetTableMode(std::getenv("KYTY_TABLE_MODE") != nullptr &&
 	                                 std::string_view(std::getenv("KYTY_TABLE_MODE")) == "1");
@@ -830,6 +899,17 @@ int Run(int argc, char* argv[]) {
 			            static_cast<unsigned long long>(record.hash), StageName(record.stage));
 			continue;
 		}
+		if (o.optimize) {
+			spvtools::Optimizer opt(SPV_ENV_VULKAN_1_3);
+			opt.RegisterPerformancePasses();
+			std::vector<uint32_t> out;
+			if (opt.Run(r.spirv.data(), r.spirv.size(), &out)) {
+				std::printf("  opt %016llx: %zu -> %zu words\n", static_cast<unsigned long long>(record.hash), r.spirv.size(), out.size());
+				r.spirv = std::move(out);
+			} else {
+				std::printf("  opt %016llx: failed\n", static_cast<unsigned long long>(record.hash));
+			}
+		}
 		if (o.time && record.stage == ShaderType::Compute) {
 			(void)TimeCompute(device, r.spirv, r.wave_size, r);
 			total_driver += r.driver_s;
@@ -840,6 +920,12 @@ int Run(int argc, char* argv[]) {
 			std::ofstream file(path, std::ios::binary);
 			file.write(reinterpret_cast<const char*>(r.spirv.data()),
 			           static_cast<std::streamsize>(r.spirv.size() * 4u));
+			std::string text;
+			if (spvtools::SpirvTools(SPV_ENV_VULKAN_1_3)
+			        .Disassemble(r.spirv, &text, SPV_BINARY_TO_TEXT_OPTION_FRIENDLY_NAMES)) {
+				auto asm_path = path;
+				std::ofstream(asm_path.replace_extension(".spvasm")) << text;
+			}
 		}
 		std::string extra = Describe(record) + fmt::format(" ir_blocks={} ir_phis={} ir_selects={}",
 		                                                   r.ir_blocks, r.ir_phis, r.ir_selects);

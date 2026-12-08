@@ -52,6 +52,13 @@ public:
 	DescriptorHeap&     GetDescriptorHeap() { return m_descriptor_heap; }
 	SamplerCache&       GetSamplerCache() { return m_sampler_cache; }
 	BufferCache&        GetBufferCache() { return m_buffer_cache; }
+	PageManager&        GetPageManager() { return m_page_manager; }
+	// func(begin, end) for each GPU-visible range (KYTY_FRAME_CAPTURE).
+	template <typename Func>
+	void ForEachMappedRange(Func&& func) const {
+		std::shared_lock lock(m_mapped_ranges_mutex);
+		m_mapped_ranges.ForEach(func);
+	}
 	TextureCache&       GetTextureCache() { return m_texture_cache; }
 	BindlessTable&      GetBindlessTable() { return m_bindless_table; }
 	RenderExecutor&     GetRenderExecutor() { return m_render_executor; }
@@ -84,7 +91,7 @@ public:
 	// anew if `reset`.
 	void ReportMipStats(void* dst, uint32_t size, bool reset);
 	void TickFrame();
-	void RunGarbageCollector();
+	void RunGarbageCollector(bool on_flip = false);
 
 	void AddInterruptEq(LibKernel::EventQueue::KernelEqueue eq, int event_id);
 	void DeleteInterruptEq(LibKernel::EventQueue::KernelEqueue eq, int event_id);

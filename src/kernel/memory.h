@@ -2,6 +2,7 @@
 #define EMULATOR_INCLUDE_EMULATOR_KERNEL_MEMORY_H_
 
 #include <string>
+#include <vector>
 #include "common/abi.h"
 #include "common/common.h"
 #include "common/virtualMemory.h"
@@ -9,6 +10,9 @@
 namespace Libs::Graphics {
 class RenderContext;
 enum class PageFaultAccess;
+namespace ReplayFormat {
+struct MemoryRangeDesc;
+} // namespace ReplayFormat
 } // namespace Libs::Graphics
 
 namespace Libs::LibKernel::Memory {
@@ -157,6 +161,8 @@ void                   WriteBacking(uint64_t vaddr, const void* data, uint64_t s
 void                   InvalidateMemory(uint64_t vaddr, uint64_t size);
 void                   InstallGpuResources(Graphics::RenderContext* renderer) noexcept;
 [[nodiscard]] bool HandleGpuFault(Graphics::PageFaultAccess access, uint64_t fault_vaddr) noexcept;
+// KYTY_FRAME_CAPTURE: every virtual range (the memory map a replay restores).
+void SnapshotMappedRangesForCapture(std::vector<Graphics::ReplayFormat::MemoryRangeDesc>& out);
 
 int KYTY_SYSV_ABI KernelMapNamedFlexibleMemory(void** addr_in_out, size_t len, int prot, int flags,
                                                const char* name);

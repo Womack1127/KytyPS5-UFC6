@@ -67,6 +67,32 @@ static bool audio_out_port_type_is_valid(int type) {
 	       type == AUDIO_OUT_PORT_TYPE_AUX;
 }
 
+static float audio_block_peak(const void* data, uint32_t frames, uint32_t channels, bool is_float) {
+	if (data == nullptr || frames == 0 || channels == 0) {
+		return 0.0f;
+	}
+	const size_t total = static_cast<size_t>(frames) * channels;
+	float        peak  = 0.0f;
+	if (is_float) {
+		const auto* s = static_cast<const float*>(data);
+		for (size_t i = 0; i < total; i++) {
+			const float v = s[i] < 0.0f ? -s[i] : s[i];
+			if (v > peak) {
+				peak = v;
+			}
+		}
+	} else {
+		const auto* s = static_cast<const int16_t*>(data);
+		for (size_t i = 0; i < total; i++) {
+			const float v = (s[i] < 0 ? -static_cast<float>(s[i]) : static_cast<float>(s[i])) / 32768.0f;
+			if (v > peak) {
+				peak = v;
+			}
+		}
+	}
+	return peak;
+}
+
 static const char* audio_out_port_type_name(int type) {
 	switch (type) {
 		case AUDIO_OUT_PORT_TYPE_MAIN: return "main";
@@ -151,7 +177,9 @@ public:
 
 	KYTY_CLASS_NO_COPY(Audio);
 
-	Id       AudioOutOpen(int type, uint32_t samples_num, uint32_t freq, Format format);
+	// pad_stream: a vibration or pad speaker port may play on the DualSense (player 1's).
+	Id       AudioOutOpen(int type, uint32_t samples_num, uint32_t freq, Format format,
+	                      bool pad_stream = true);
 	bool     AudioOutClose(Id handle);
 	bool     AudioOutValid(Id handle);
 	bool     AudioOutHasDevice(Id handle);
@@ -513,7 +541,8 @@ bool Audio::QueueSdlAudio(PortOut* port, const void* data, bool blocking, float 
 	return true;
 }
 
-Audio::Id Audio::AudioOutOpen(int type, uint32_t samples_num, uint32_t freq, Format format) {
+Audio::Id Audio::AudioOutOpen(int type, uint32_t samples_num, uint32_t freq, Format format,
+                              bool pad_stream) {
 	if (freq == 0) {
 		return Id::Invalid();
 	}
@@ -561,8 +590,8 @@ Audio::Id Audio::AudioOutOpen(int type, uint32_t samples_num, uint32_t freq, For
 				const char* text = KYTY_GETENV("KYTY_PAD_VIBRATION");
 				return text == nullptr || std::strcmp(text, "0") != 0;
 			}();
-			if ((type == AUDIO_OUT_PORT_TYPE_VIBRATION && pad_vibration) ||
-			    (type == AUDIO_OUT_PORT_TYPE_PADSPK && pad_speaker)) {
+			if (pad_stream && ((type == AUDIO_OUT_PORT_TYPE_VIBRATION && pad_vibration) ||
+			                   (type == AUDIO_OUT_PORT_TYPE_PADSPK && pad_speaker))) {
 				port.haptics =
 				    Controller::DualSenseHaptics::Open(freq, type == AUDIO_OUT_PORT_TYPE_PADSPK);
 			}
@@ -573,6 +602,11 @@ Audio::Id Audio::AudioOutOpen(int type, uint32_t samples_num, uint32_t freq, For
 			            magic_enum::enum_name(format).data(), port.channels_num,
 			            port.stream != nullptr ? "open" : "none",
 			            port.haptics != nullptr ? "created" : "none");
+
+			if ((type == AUDIO_OUT_PORT_TYPE_VIBRATION || type == AUDIO_OUT_PORT_TYPE_PADSPK) &&
+			    Controller::PadTraceEnabled()) [[unlikely]] {
+				Controller::PadTraceAudioPortEvent(type, true, samples_num, freq, port.channels_num);
+			}
 
 			return Id::Create(id);
 		}
@@ -590,6 +624,11 @@ bool Audio::AudioOutClose(Id handle) {
 		auto& port = m_out_ports[handle.GetId()];
 
 		Diag::Print("output port %d close: %s", handle.ToInt(), audio_out_port_type_name(port.type));
+		if ((port.type == AUDIO_OUT_PORT_TYPE_VIBRATION || port.type == AUDIO_OUT_PORT_TYPE_PADSPK) &&
+		    Controller::PadTraceEnabled()) [[unlikely]] {
+			Controller::PadTraceAudioPortEvent(port.type, false, port.samples_num, port.freq,
+			                                   port.channels_num);
+		}
 		CloseSdlDevice(&port);
 		port = {};
 
@@ -722,11 +761,39 @@ uint32_t Audio::AudioOutOutputs(OutputParam* params, uint32_t num, bool blocking
 				MeterOutput(params[i].handle.GetId(), &port, params[i].data,
 				            port.stream != nullptr, main_gain);
 			}
-			if (QueueSdlAudio(&port, params[i].data, blocking, main_gain, params[i].gains)) {
+			bool played_rumble = false;
+			if (port.type == AUDIO_OUT_PORT_TYPE_VIBRATION && port.haptics != nullptr) {
+				played_rumble = Controller::SubmitAudioHaptics(
+				    params[i].data, port.samples_num, static_cast<uint32_t>(port.channels_num),
+				    FormatIsFloat(port.format), port.freq, port.volume, gain, params[i].gains);
+			}
+			const bool played_main =
+			    QueueSdlAudio(&port, params[i].data, blocking, main_gain, params[i].gains);
+			if (played_main) {
 				any_device = true;
 				paced[i]   = port.queue_primed;
 			}
+			if ((port.type == AUDIO_OUT_PORT_TYPE_VIBRATION ||
+			     port.type == AUDIO_OUT_PORT_TYPE_PADSPK) &&
+			    Controller::PadTraceEnabled()) [[unlikely]] {
+				const float pk = audio_block_peak(params[i].data, port.samples_num,
+				                                  static_cast<uint32_t>(port.channels_num),
+				                                  FormatIsFloat(port.format));
+				const int route = played_rumble ? 3 : (played_main ? 2 : 0);
+				Controller::PadTraceAudioPortBlock(port.type, port.samples_num, port.freq,
+				                                   static_cast<uint32_t>(port.channels_num), pk,
+				                                   route);
+			}
 		} else {
+			if ((port.type == AUDIO_OUT_PORT_TYPE_VIBRATION ||
+			     port.type == AUDIO_OUT_PORT_TYPE_PADSPK) &&
+			    Controller::PadTraceEnabled()) [[unlikely]] {
+				const float pk = audio_block_peak(params[i].data, port.samples_num,
+				                                  static_cast<uint32_t>(port.channels_num),
+				                                  FormatIsFloat(port.format));
+				Controller::PadTraceAudioPortBlock(port.type, port.samples_num, port.freq,
+				                                   static_cast<uint32_t>(port.channels_num), pk, 1);
+			}
 			if (m_level_logging) {
 				MeterOutput(params[i].handle.GetId(), &port, params[i].data, false, gain);
 			}
@@ -1045,7 +1112,16 @@ int KYTY_SYSV_ABI AudioOutOpen(int user_id, int type, int index, uint32_t len, u
 
 	EXIT_IF(g_audio == nullptr);
 
-	auto id = g_audio->AudioOutOpen(type, len, freq, format);
+	// Two players: the DualSense stream is player 1's controller, so a second user's vibration and
+	// pad speaker ports get none (the pad speaker port then plays on the main output).
+	const bool player2 = Config::TwoPlayers() && user_id == Config::GetPlayerUserId(1);
+	if (player2) {
+		std::printf("audio: sceAudioOutOpen for player 2 (user %d), port type %d (%s)\n", user_id,
+		            type, audio_out_port_type_name(type));
+		std::fflush(stdout);
+	}
+
+	auto id = g_audio->AudioOutOpen(type, len, freq, format, !player2);
 
 	if (!id.IsValid()) {
 		return Diag::Error("sceAudioOutOpen", AUDIO_OUT_ERROR_PORT_FULL, type);

@@ -1,0 +1,464 @@
+#version 460
+// Hand-written native GLSL 460 replacement for PS5 Pro fight compute shader f30163c1e33cef26
+// (64x1x1 Hair Strand PBD Constraint & Voxel-Grid Capsule/Plane/OBB Collision Solver with Friction).
+// Native guest thread count: LocalSize 64x1x1 (1 guest lane per invocation), replacing the
+// 2-guest-lanes-per-host-thread Wave64 emulation (17,830 SPIR-V insts, 128 regs, 119 KB bin)
+// in spv_f30163c1e33cef26_r316.spvasm. Uses 768 B workgroup shared memory with explicit barrier()
+// between red-black strand passes for Warp32 safety, and preserves exact KYTY_GPU_DIRTY_TRACK
+// OpAtomicOr marks on buffers[4] (track table in vsharp.w[12..13]).
+#extension GL_EXT_scalar_block_layout : require
+#extension GL_EXT_spirv_intrinsics : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference_uvec2 : require
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+// Match translation float controls (spv_f30163c1e33cef26_r316 line 18):
+//   SignedZeroInfNanPreserve 32 (4461, cap 4466)
+spirv_execution_mode(extensions = ["SPV_KHR_float_controls"], capabilities = [4466], 4461, 32);
+
+// GLSL.std.450 NMin (id 79) and NMax (id 80) for RDNA2 V_MIN/V_MAX NaN semantics.
+spirv_instruction(set = "GLSL.std.450", id = 79) float nmin(float a, float b);
+spirv_instruction(set = "GLSL.std.450", id = 80) float nmax(float a, float b);
+
+// Exact descriptor interface of spv_f30163c1e33cef26_r316.spvasm (set = 0).
+layout(push_constant) uniform BufferResource { uint w[32]; } vsharp;
+layout(set = 0, binding = 0,  std430) buffer Buf { uint d[]; } buffers[15];
+layout(set = 0, binding = 56, scalar) uniform UBuf { uint d[16384]; } uniform_buffers[1];
+
+// KYTY_GPU_DIRTY_TRACK=1: vsharp.w[12..13] hold the 64-bit track table address (15 buffers:
+// w[0..3] = byte bases, w[4..11] = strides, w[12..13] = track table lo/hi).
+layout(buffer_reference, std430, buffer_reference_align = 16) buffer TrackEntry { uvec4 e; };
+layout(buffer_reference, std430, buffer_reference_align = 4)  buffer TrackWord  { uint w; };
+
+const uint CAP  = 536870848u;
+const uint BCAP = 2147483392u;
+const float EPS = uintBitsToFloat(0x358637bdu); // 1e-6f
+
+// Workgroup shared storage (768 B total = 64 x vec3 particle positions).
+shared vec3 sh_pos[64];
+
+uvec2 addOffset(uvec2 a, uint o) {
+	uint lo = a.x + o;
+	return uvec2(lo, a.y + ((lo < a.x) ? 1u : 0u));
+}
+
+void markStore4(uint dwordIdx) {
+	uvec2 table = uvec2(vsharp.w[12], vsharp.w[13]);
+	if ((table.x | table.y) == 0u || dwordIdx >= uint(buffers[4].d.length())) return;
+	uvec4 e = TrackEntry(addOffset(table, 64u)).e; // 4 << 4 = 64
+	uint off = e.z + (dwordIdx << 2u);
+	if ((e.x | e.y) == 0u || off >= e.w) return;
+	uint bit = 1u << ((off >> 2u) & 31u);
+	TrackWord word = TrackWord(addOffset(e.xy, (off >> 7u) << 2u));
+	if ((word.w & bit) != bit) atomicOr(word.w, bit);
+}
+
+uint bufBase(uint k) {
+	return (vsharp.w[k >> 2u] >> ((k & 3u) << 3u)) & 255u;
+}
+
+uint bufStride(uint k) {
+	return (vsharp.w[4u + (k >> 1u)] >> ((k & 1u) << 4u)) & 16383u;
+}
+
+uint bidx(uint byteOff, uint baseB) {
+	uint safe = (byteOff >= baseB) ? min(byteOff, BCAP) : BCAP;
+	return safe >> 2u;
+}
+
+// Compile-time-constant SSBO indexing helpers.
+#define UBO_U32(BYTE_OFF) (uniform_buffers[0].d[((BYTE_OFF) >> 2u) + (bufBase(0u) >> 2u)])
+#define UBO_F32(BYTE_OFF) uintBitsToFloat(UBO_U32(BYTE_OFF))
+
+#define LD_S_U32(B, BYTE_OFF) ( \
+	((((BYTE_OFF) >> 2u) + (bufBase(uint(B)) >> 2u)) < CAP) \
+	? buffers[B].d[min(((BYTE_OFF) >> 2u) + (bufBase(uint(B)) >> 2u), CAP)] \
+	: 0u)
+#define LD_S_F32(B, BYTE_OFF) uintBitsToFloat(LD_S_U32(B, BYTE_OFF))
+
+#define LD_V_U32(B, ELEM, OFF) (buffers[B].d[bidx((ELEM) * bufStride(uint(B)) + (OFF) + bufBase(uint(B)), bufBase(uint(B)))])
+#define LD_V_F32(B, ELEM, OFF) uintBitsToFloat(LD_V_U32(B, ELEM, OFF))
+
+#define LD_V_VEC3(B, ELEM, OFF) vec3(LD_V_F32(B, ELEM, (OFF) + 0u), LD_V_F32(B, ELEM, (OFF) + 4u), LD_V_F32(B, ELEM, (OFF) + 8u))
+#define LD_V_VEC4(B, ELEM, OFF) vec4(LD_V_F32(B, ELEM, (OFF) + 0u), LD_V_F32(B, ELEM, (OFF) + 4u), LD_V_F32(B, ELEM, (OFF) + 8u), LD_V_F32(B, ELEM, (OFF) + 12u))
+#define LD_V_UVEC4(B, ELEM, OFF) uvec4(LD_V_U32(B, ELEM, (OFF) + 0u), LD_V_U32(B, ELEM, (OFF) + 4u), LD_V_U32(B, ELEM, (OFF) + 8u), LD_V_U32(B, ELEM, (OFF) + 12u))
+
+float flushf(float x) {
+	uint u = floatBitsToUint(x);
+	return uintBitsToFloat((u & 0x7f800000u) == 0u ? (u & 0x80000000u) : u);
+}
+
+float gmin(float a, float b) {
+	uint ua = floatBitsToUint(a), ub = floatBitsToUint(b);
+	return ((ua | ub) & 0x7fffffffu) == 0u ? uintBitsToFloat(ua | ub) : nmin(a, b);
+}
+
+float gmax(float a, float b) {
+	uint ua = floatBitsToUint(a), ub = floatBitsToUint(b);
+	return ((ua | ub) & 0x7fffffffu) == 0u ? uintBitsToFloat(ua & ub) : nmax(a, b);
+}
+
+float clamp01_nan0(float x) {
+	return isnan(x) ? 0.0 : clamp(x, 0.0, 1.0);
+}
+
+uint cvtu(float x) {
+	bool big = x >= 4.2949673e+09;
+	float t = (isnan(x) || x <= 0.0) ? 0.0 : trunc(x);
+	return big ? 0xffffffffu : uint(big ? 4.29496704e+09 : t);
+}
+
+uint extractCellByte(uvec4 cell, uint byteIdx) {
+	uint word = (byteIdx < 4u) ? cell.x : ((byteIdx < 8u) ? cell.y : ((byteIdx < 12u) ? cell.z : cell.w));
+	return (word >> ((byteIdx & 3u) << 3u)) & 0xffu;
+}
+
+// Moving rigid-body Coulomb friction projection (matches capsule/plane/OBB friction blocks).
+vec3 applyFriction(vec3 pProj, vec3 prevPos, vec3 nrm, float muPen, vec3 linVel, vec3 angVel) {
+	vec3 surfVel = vec3(
+		fma(angVel.z, pProj.y, -(linVel.x + pProj.z * angVel.y)),
+		fma(angVel.x, pProj.z, -(linVel.y + pProj.x * angVel.z)),
+		fma(angVel.y, pProj.x, -(linVel.z + pProj.y * angVel.x))
+	);
+	vec3 relDisp = (surfVel - prevPos) + pProj;
+	float nd = fma(nrm.z, relDisp.z, fma(nrm.y, relDisp.y, nrm.x * relDisp.x));
+	vec3 tang = fma(vec3(nd), -nrm, relDisp);
+	float tLen2 = fma(tang.z, tang.z, fma(tang.y, tang.y, tang.x * tang.x));
+	float tLen = sqrt(flushf(tLen2));
+	if (tLen <= EPS) {
+		return pProj;
+	}
+	if (tLen < muPen) {
+		return pProj - tang;
+	}
+	float scale = inversesqrt(flushf(tLen2)) * muPen;
+	return pProj - tang * scale;
+}
+
+// Solve distance constraint between sh_pos[lid] and sh_pos[lid - 1].
+void solveDistanceLink(uint lid, float restLen, bool curOnly, bool prevOnly) {
+	vec3 pCur  = sh_pos[lid];
+	vec3 pPrev = sh_pos[lid - 1u];
+	vec3 d = pPrev - pCur;
+	float len2 = fma(d.z, d.z, fma(d.y, d.y, d.x * d.x));
+	float len = sqrt(flushf(len2));
+	if (len < EPS) return;
+	vec3 dir = d * inversesqrt(flushf(len2));
+	float err = len - restLen;
+	if (curOnly) {
+		sh_pos[lid] = fma(dir, vec3(err), pCur);
+	} else if (prevOnly) {
+		sh_pos[lid - 1u] = fma(dir, vec3(-err), pPrev);
+	} else {
+		sh_pos[lid]      = fma(dir, vec3( 0.5 * err), pCur);
+		sh_pos[lid - 1u] = fma(dir, vec3(-0.5 * err), pPrev);
+	}
+}
+
+// Solve local shape/stiffness constraint between sh_pos[lid] and sh_pos[lid - 1].
+void solveShapeLink(uint lid, vec3 restVec, float stiffHalf, bool curOnly, bool prevOnly) {
+	vec3 pCur  = sh_pos[lid];
+	vec3 pPrev = sh_pos[lid - 1u];
+	vec3 corr = ((pPrev - pCur) + restVec) * stiffHalf;
+	if (curOnly) {
+		sh_pos[lid] = fma(vec3(2.0), corr, pCur);
+	} else if (prevOnly) {
+		sh_pos[lid - 1u] = fma(vec3(-2.0), corr, pPrev);
+	} else {
+		sh_pos[lid]      = pCur + corr;
+		sh_pos[lid - 1u] = pPrev - corr;
+	}
+}
+
+// Signed slab penetration test for one OBB axis.
+float obbAxisPen(vec3 relToCenter, vec3 axis, float radius) {
+	float axisLen2 = fma(axis.z, axis.z, fma(axis.y, axis.y, axis.x * axis.x));
+	float invAxisLen = inversesqrt(flushf(axisLen2));
+	float axisLen = sqrt(flushf(axisLen2));
+	vec3 shifted = relToCenter + axis;
+	float proj = fma(axis.z, shifted.z, fma(axis.y, shifted.y, axis.x * shifted.x));
+	float dPos = fma(invAxisLen, proj, radius);
+	float dNeg = fma(2.0, axisLen + radius, -dPos);
+	float best = (dPos < dNeg) ? dPos : -dNeg;
+	return (gmin(dPos, dNeg) > 0.0) ? best : 0.0;
+}
+
+void main() {
+	uint lid = gl_LocalInvocationID.x;
+	uint groupIdx = UBO_U32(28u) + gl_WorkGroupID.x;
+
+	uint simSetIdx = LD_S_U32(1, groupIdx << 2u);
+	uint pinMask   = LD_S_U32(2, simSetIdx << 2u);
+	if (pinMask == 0xffffffffu) {
+		return;
+	}
+
+	uint desc0 = LD_S_U32(3, (groupIdx << 2u) + 0u);
+	uint desc1 = LD_S_U32(3, (groupIdx << 2u) + 4u);
+	uint strandLen  = desc0 & 63u;
+	uint baseVert   = desc0 >> 6u;
+	uint totalVerts = desc1 >> 6u;
+
+	uint rawVertIdx = baseVert + lid;
+	bool validVert = (strandLen != 0u) && (rawVertIdx < totalVerts);
+	uint vertIdx = validVert ? (rawVertIdx & 0x7fffffffu) : 0u;
+
+	// Compute local vertex index within strand: localIdx = lid % strandLen (matches RCP_IFLAG_F32 mod).
+	uint localIdx = 0u;
+	if (strandLen != 0u) {
+		float invLen = 1.0 / flushf(float(strandLen));
+		uint q = cvtu(fma(float(lid), invLen, uintBitsToFloat(0x38000000u)));
+		localIdx = (lid - strandLen * q) & 0xffu;
+	}
+
+	bool hasPrev   = (localIdx > 0u);
+	bool curPinned = (bitfieldExtract(pinMask, int(localIdx), 1) != 0u);
+	bool prevPinned = hasPrev ? (bitfieldExtract(pinMask, int(localIdx - 1u), 1) != 0u) : true;
+	bool prevFree  = hasPrev && !prevPinned;
+	bool curFree   = validVert && !curPinned;
+	bool linkActive = validVert && (curFree || prevFree);
+	bool isOddLink  = linkActive && ((localIdx & 1u) != 0u);
+	bool isEvenLink = linkActive && ((localIdx & 1u) == 0u);
+	bool curOnlyMove  = validVert && !curPinned && !prevFree;
+	bool prevOnlyMove = validVert && curPinned && prevFree;
+
+	// Load initial particle positions into LDS and previous positions into registers.
+	vec3 prevPos = vec3(0.0);
+	if (validVert) {
+		sh_pos[lid] = LD_V_VEC3(4, vertIdx, 0u);
+		prevPos     = LD_V_VEC3(5, vertIdx, 0u);
+	}
+	barrier();
+
+	// Load per-simSet physics parameters (buffers[6], stride 84 bytes).
+	uint pOff = simSetIdx * 84u;
+	float stiffMin     = LD_S_F32(6, pOff +  0u);
+	float stiffMax     = LD_S_F32(6, pOff +  4u);
+	float stiffRamp0   = LD_S_F32(6, pOff + 20u);
+	float stiffRamp1   = LD_S_F32(6, pOff + 24u);
+	float colRadMin    = LD_S_F32(6, pOff + 32u);
+	float colRadMax    = LD_S_F32(6, pOff + 36u);
+	float colRadRamp0  = LD_S_F32(6, pOff + 40u);
+	float colRadRamp1  = LD_S_F32(6, pOff + 44u);
+	float tetherMin    = LD_S_F32(6, pOff + 48u);
+	float tetherMax    = LD_S_F32(6, pOff + 52u);
+	float tetherRamp0  = LD_S_F32(6, pOff + 56u);
+	float tetherRamp1  = LD_S_F32(6, pOff + 60u);
+	float frictionMu   = LD_S_F32(6, pOff + 64u);
+	float stretchStiff = LD_S_F32(6, pOff + 68u);
+	uint  numIters     = LD_S_U32(6, pOff + 72u);
+	float maxStretch   = LD_S_F32(6, pOff + 76u);
+	float frictionBias = LD_S_F32(6, pOff + 80u);
+
+	// Per-vertex ramp interpolation along strand.
+	float invLenM1 = 1.0 / flushf(float(strandLen - 1u));
+	float invLenM2 = 1.0 / flushf(float(strandLen - 2u));
+	float tCur  = float(localIdx) * invLenM1;
+	float tPrev = float(localIdx - 1u) * invLenM1;
+	float tSeg  = float(localIdx - 1u) * invLenM2;
+
+	float uTether = clamp01_nan0((tCur  - tetherRamp0) * (1.0 / flushf((tetherRamp1 - tetherRamp0) + EPS)));
+	float uColRad = clamp01_nan0((tPrev - colRadRamp0) * (1.0 / flushf((colRadRamp1 - colRadRamp0) + EPS)));
+	float uStiff  = clamp01_nan0((tSeg  - stiffRamp0)  * (1.0 / flushf((stiffRamp1  - stiffRamp0)  + EPS)));
+
+	float maxTetherDist = fma(uTether, tetherMax - tetherMin, tetherMin);
+	float colRadius     = fma(uColRad, colRadMax - colRadMin, colRadMin) * uintBitsToFloat(0x38d1b717u); // * 1e-4f
+	float stiffHalf     = 0.5 * fma(uStiff, stiffMax - stiffMin, stiffMin);
+	bool  useFriction   = (frictionMu > 0.0);
+
+	// Global simulation / voxel-grid UBO parameters (uniform_buffers[0]).
+	uint  numPlanes   = UBO_U32(0u);
+	uint  numCapsules = UBO_U32(4u);
+	uint  gridDim     = UBO_U32(8u);
+	float gridDimF    = float(gridDim);
+	float invGridSize = 1.0 / flushf(UBO_F32(12u));
+	vec3  gridOrigin  = vec3(UBO_F32(16u), UBO_F32(20u), UBO_F32(24u));
+	uint  restBaseIdx = UBO_U32(32u);
+	uint  tetherEn    = UBO_U32(36u);
+	uint  numObbs     = UBO_U32(64u);
+
+	uint restIdx = vertIdx - restBaseIdx;
+
+	// Main PBD constraint + collision iteration loop.
+	for (uint iter = 0u; iter < numIters; ++iter) {
+		vec3 restVec = vec3(0.0);
+		if (linkActive) {
+			restVec = LD_V_VEC3(7, restIdx, 0u);
+		}
+		float restLen = sqrt(flushf(fma(restVec.z, restVec.z, fma(restVec.y, restVec.y, restVec.x * restVec.x))));
+
+		// 1. Red-black distance constraint (odd links, then even links).
+		if (isOddLink) {
+			solveDistanceLink(lid, restLen, curOnlyMove, prevOnlyMove);
+		}
+		barrier();
+		if (isEvenLink) {
+			solveDistanceLink(lid, restLen, curOnlyMove, prevOnlyMove);
+		}
+		barrier();
+
+		// 2. Red-black local shape/stiffness constraint (even links, then odd links).
+		if (isEvenLink) {
+			solveShapeLink(lid, restVec, stiffHalf, curOnlyMove, prevOnlyMove);
+		}
+		barrier();
+		if (isOddLink) {
+			solveShapeLink(lid, restVec, stiffHalf, curOnlyMove, prevOnlyMove);
+		}
+		barrier();
+
+		// 3. Max-stretch clamp (only moves current particle towards previous).
+		if (curFree) {
+			vec3 pCur  = sh_pos[lid];
+			vec3 pPrev = sh_pos[lid - 1u];
+			vec3 d = pPrev - pCur;
+			float len2 = fma(d.z, d.z, fma(d.y, d.y, d.x * d.x));
+			float len = sqrt(flushf(len2));
+			if (EPS < len) {
+				vec3 dir = d * inversesqrt(flushf(len2));
+				bool overMax = (maxStretch < len);
+				float corrLen = overMax ? (len - EPS) : gmax(0.0, len - restLen);
+				float weight  = overMax ? 1.0 : stretchStiff;
+				sh_pos[lid] = fma(dir, vec3(corrLen * weight), pCur);
+			}
+		}
+		barrier();
+
+		// 4. Optional skin-attachment tether clamp (buffers[8]).
+		if (tetherEn != 0u && curFree) {
+			vec3 guidePos = LD_V_VEC3(8, vertIdx, 0u);
+			vec3 pCur = sh_pos[lid];
+			vec3 d = pCur - guidePos;
+			float len2 = fma(d.z, d.z, fma(d.y, d.y, d.x * d.x));
+			float len = sqrt(flushf(len2));
+			if (len > maxTetherDist) {
+				float s = inversesqrt(flushf(len2)) * maxTetherDist;
+				sh_pos[lid] = fma(d, vec3(s), guidePos);
+			}
+		}
+		barrier();
+
+		// 5. Voxel-grid collision detection & response (capsules, planes, OBBs).
+		if (curFree) {
+			vec3 p = sh_pos[lid];
+			vec3 cellF = clamp((p - gridOrigin) * invGridSize, vec3(0.0), vec3(uintBitsToFloat(0x3f7fffefu))) * gridDimF;
+			uint cellIdx = cvtu(cellF.x) + gridDim * (cvtu(cellF.y) + gridDim * cvtu(cellF.z));
+
+			// 5a. Tapered Capsule colliders (buffers[9] voxel grid -> buffers[10] capsules).
+			if (numCapsules > 0u) {
+				uvec4 cell = LD_V_UVEC4(9, cellIdx, 0u);
+				uint cnt = cell.x & 0xffu;
+				for (uint ci = 1u; ci < cnt; ++ci) {
+					uint idx = extractCellByte(cell, ci);
+					vec4 p0r0 = LD_V_VEC4(10, idx, 0u);
+					vec4 axL  = LD_V_VEC4(10, idx, 16u);
+					float dr  = LD_V_F32(10, idx, 44u);
+
+					vec3 rel = p - p0r0.xyz;
+					float rEff = p0r0.w + colRadius;
+					float sinTerm = dr * inversesqrt(flushf(fma(dr, -dr, 1.0)));
+					float relSq = fma(rel.z, rel.z, fma(rel.y, rel.y, rel.x * rel.x));
+					float proj  = fma(rel.z, axL.z, fma(rel.y, axL.y, axL.x * rel.x));
+					float perp  = sqrt(flushf(fma(proj, -proj, relSq)));
+					float t = gmax(0.0, gmin(axL.w, fma(perp, sinTerm, proj)));
+
+					vec3 closest = fma(axL.xyz, vec3(t), p0r0.xyz);
+					float capR = fma(t, dr, rEff);
+					vec3 diff = p - closest;
+					float d2 = fma(diff.z, diff.z, fma(diff.y, diff.y, diff.x * diff.x));
+					float d  = sqrt(flushf(d2));
+					if (d < capR) {
+						vec3 nrm = (d < EPS) ? LD_V_VEC3(10, idx, 32u) : (diff * inversesqrt(flushf(d2)));
+						vec3 pProj = fma(nrm, vec3(capR), closest);
+						if (useFriction) {
+							vec3 linVel = LD_V_VEC3(10, idx, 48u);
+							vec3 angVel = vec3(LD_V_F32(10, idx, 60u), LD_V_F32(10, idx, 64u), LD_V_F32(10, idx, 68u));
+							float muPen = frictionMu * ((frictionBias - d) + capR);
+							p = applyFriction(pProj, prevPos, nrm, muPen, linVel, angVel);
+						} else {
+							p = pProj;
+						}
+					}
+				}
+			}
+
+			// 5b. Half-space Plane colliders (buffers[11] voxel grid -> buffers[12] planes).
+			if (numPlanes > 0u) {
+				uvec4 cell = LD_V_UVEC4(11, cellIdx, 0u);
+				uint cnt = cell.x & 0xffu;
+				for (uint pi = 1u; pi < cnt; ++pi) {
+					uint idx = extractCellByte(cell, pi);
+					vec4 p0nx = LD_V_VEC4(12, idx, 0u);
+					vec2 nYZ  = vec2(LD_V_F32(12, idx, 16u), LD_V_F32(12, idx, 20u));
+					vec3 nrm  = vec3(p0nx.w, nYZ.x, nYZ.y);
+					vec3 d    = p0nx.xyz - p;
+					float pen = fma(d.z, nrm.z, fma(d.y, nrm.y, fma(nrm.x, d.x, colRadius)));
+					if (pen > 0.0) {
+						vec3 pProj = fma(vec3(pen), nrm, p);
+						if (useFriction) {
+							vec3 linVel = LD_V_VEC3(12, idx, 24u);
+							vec3 angVel = vec3(LD_V_F32(12, idx, 36u), LD_V_F32(12, idx, 40u), LD_V_F32(12, idx, 44u));
+							float muPen = frictionMu * (frictionBias + pen);
+							p = applyFriction(pProj, prevPos, nrm, muPen, linVel, angVel);
+						} else {
+							p = pProj;
+						}
+					}
+				}
+			}
+
+			// 5c. Oriented Bounding Box (OBB) colliders (buffers[13] voxel grid -> buffers[14] OBBs).
+			if (numObbs > 0u) {
+				uvec4 cell = LD_V_UVEC4(13, cellIdx, 0u);
+				uint cnt = cell.x & 0xffu;
+				for (uint bi = 1u; bi < cnt; ++bi) {
+					uint idx = extractCellByte(cell, bi);
+					vec4 cAx0x = LD_V_VEC4(14, idx, 0u);
+					vec3 center = cAx0x.xyz;
+					vec3 ax0 = vec3(cAx0x.w, LD_V_F32(14, idx, 16u), LD_V_F32(14, idx, 20u));
+					vec3 rel = center - p;
+
+					float pen0 = obbAxisPen(rel, ax0, colRadius);
+					if (pen0 == 0.0) continue;
+					vec3 ax1 = LD_V_VEC3(14, idx, 24u);
+					float pen1 = obbAxisPen(rel, ax1, colRadius);
+					if (pen1 == 0.0) continue;
+					vec3 ax2 = LD_V_VEC3(14, idx, 36u);
+					float pen2 = obbAxisPen(rel, ax2, colRadius);
+					if (pen2 == 0.0) continue;
+
+					vec3 bestAx = ax0;
+					float bestPen = pen0;
+					if (abs(pen1) < abs(bestPen)) { bestAx = ax1; bestPen = pen1; }
+					if (abs(pen2) < abs(bestPen)) { bestAx = ax2; bestPen = pen2; }
+
+					float invAxLen = inversesqrt(flushf(fma(bestAx.z, bestAx.z, fma(bestAx.y, bestAx.y, bestAx.x * bestAx.x))));
+					vec3 nrm = bestAx * invAxLen;
+					vec3 pProj = fma(vec3(bestPen), nrm, p);
+					if (useFriction) {
+						vec3 linVel = LD_V_VEC3(14, idx, 48u);
+						vec3 angVel = vec3(LD_V_F32(14, idx, 60u), LD_V_F32(14, idx, 64u), LD_V_F32(14, idx, 68u));
+						float muPen = frictionMu * (frictionBias + abs(bestPen));
+						p = applyFriction(pProj, prevPos, nrm, muPen, linVel, angVel);
+					} else {
+						p = pProj;
+					}
+				}
+			}
+
+			sh_pos[lid] = p;
+		}
+		barrier();
+	}
+
+	// Write updated particle positions back to buffers[4] with exact KYTY_GPU_DIRTY_TRACK marks.
+	if (curFree) {
+		vec3 outP = sh_pos[lid];
+		uint base4 = bufBase(4u);
+		uint off4  = vertIdx * bufStride(4u) + base4;
+		uint i0 = bidx(off4 + 0u, base4); buffers[4].d[i0] = floatBitsToUint(outP.x); markStore4(i0);
+		uint i1 = bidx(off4 + 4u, base4); buffers[4].d[i1] = floatBitsToUint(outP.y); markStore4(i1);
+		uint i2 = bidx(off4 + 8u, base4); buffers[4].d[i2] = floatBitsToUint(outP.z); markStore4(i2);
+	}
+}

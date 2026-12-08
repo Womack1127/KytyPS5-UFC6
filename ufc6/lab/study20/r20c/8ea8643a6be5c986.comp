@@ -1,0 +1,409 @@
+#version 460
+// Hand-written replacement for UFC 6 compute shader 8ea8643a6be5c986
+// (16x16x1 GTAO screen-space ambient occlusion + packed depth-edge weight pass).
+// Native guest thread count: LocalSize 16x16x1 (256 threads/WG, 1 guest lane per invocation),
+// replacing the 2-guest-lanes-per-host-thread Wave64 emulation in spv_8ea8643a6be5c986_r103.spvasm.
+// Exact descriptor interface, float controls, NaN/signed-zero/denorm semantics, and
+// 3-slice horizon integration with fast acos approximation.
+#extension GL_EXT_samplerless_texture_functions : require
+#extension GL_EXT_spirv_intrinsics : require
+
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+// Match translation float controls (spv_8ea8643a6be5c986_r103 line 17):
+//   SignedZeroInfNanPreserve 32 (4461, cap 4466)
+spirv_execution_mode(extensions = ["SPV_KHR_float_controls"], capabilities = [4466], 4461, 32);
+
+// GLSL.std.450 NMin (id 79) and NMax (id 80) for RDNA2 V_MIN/V_MAX/V_MED3 NaN semantics.
+spirv_instruction(set = "GLSL.std.450", id = 79) float nmin(float a, float b);
+spirv_instruction(set = "GLSL.std.450", id = 80) float nmax(float a, float b);
+
+// Exact descriptor interface of spv_8ea8643a6be5c986_r103.spvasm (lines 22-49, 235-264).
+layout(push_constant) uniform BufferResource { uint w[32]; } vsharp;
+layout(set = 0, binding = 0, std430) readonly buffer Buf { uint d[]; } buffers[2];
+layout(set = 0, binding = 3) uniform texture2D image_3[3];
+layout(set = 0, binding = 31) uniform writeonly image2D image_31[1];
+layout(set = 0, binding = 36) uniform writeonly uimage2D image_36[1];
+layout(set = 0, binding = 49) uniform sampler samplers[1];
+
+const uint CAP = 536870848u;
+const uint BCAP = 2147483392u;
+const float FLT_MIN = 1.17549435e-38;
+
+#define LD(b, i) ((i) < CAP ? buffers[b].d[min((i), CAP)] : 0u)
+#define BIDX(a, base) (min(((a) >= (base)) ? (a) : BCAP, BCAP) >> 2u)
+
+// Flush fp32 denorms to signed zero (matches RDNA2 fp32 denorm-flush before rcp/rsq/sqrt/log2/cmp).
+float flushf(float x) {
+	uint u = floatBitsToUint(x);
+	return uintBitsToFloat((u & 0x7f800000u) == 0u ? (u & 0x80000000u) : u);
+}
+
+// V_MIN_F32: +-0 pairs by bit OR (-0 wins), else NMin.
+float gmin(float a, float b) {
+	uint ua = floatBitsToUint(a), ub = floatBitsToUint(b);
+	return ((ua | ub) & 0x7fffffffu) == 0u ? uintBitsToFloat(ua | ub) : nmin(a, b);
+}
+
+// V_MAX_F32: +-0 pairs by bit AND (+0 wins), else NMax.
+float gmax(float a, float b) {
+	uint ua = floatBitsToUint(a), ub = floatBitsToUint(b);
+	return ((ua | ub) & 0x7fffffffu) == 0u ? uintBitsToFloat(ua & ub) : nmax(a, b);
+}
+
+// V_MED3_F32 matching spv_8ea8643a6be5c986_r103 lines 1858-1922.
+float gmed3(float a, float b, float c) {
+	float mn = gmin(a, b);
+	float mx = gmax(a, b);
+	float med = gmax(mn, gmin(mx, c));
+	return (isnan(a) || isnan(b) || isnan(c)) ? gmin(mn, c) : med;
+}
+
+// V_CVT_U32_F32 matching spv_8ea8643a6be5c986_r103 lines 810-827.
+uint cvt_u32_f32(float x) {
+	bool is_neg_or_nan = isnan(x) || (x <= 0.0);
+	bool is_ovf = x >= uintBitsToFloat(0x4f800000u); // 4294967296.0
+	float t = is_neg_or_nan ? 0.0 : trunc(x);
+	float c = is_ovf ? uintBitsToFloat(0x4f7fffffu) : t; // 4294967040.0
+	return is_ovf ? 0xffffffffu : uint(c);
+}
+
+// V_FRACT_F32 matching spv_8ea8643a6be5c986_r103 lines 1782-1787.
+float gfract(float x) {
+	float f = fract(x);
+	float lim = uintBitsToFloat(0x3f7fffffu); // 0.99999994
+	return (f > lim) ? lim : f;
+}
+
+// V_SIN_F32 matching spv_8ea8643a6be5c986_r103 lines 1826-1832.
+float gsin(float x) {
+	float f = fract(x);
+	float s = ((floatBitsToUint(x) & 0x7fffffffu) == 0u) ? x : f;
+	return sin(s * uintBitsToFloat(0x40c90fdbu)); // 2*pi
+}
+
+// V_COS_F32 matching spv_8ea8643a6be5c986_r103 lines 1846-1848.
+float gcos(float x) {
+	return cos(fract(x) * uintBitsToFloat(0x40c90fdbu)); // 2*pi
+}
+
+void main() {
+	const uint base0 = vsharp.w[0] & 255u;
+	const uint base1 = (vsharp.w[0] >> 8u) & 255u;
+	const uint stride0 = vsharp.w[1] & 16383u;
+	const uint cb0 = base0 >> 2u;
+	const uint cb1 = base1 >> 2u;
+
+	// 0x0018..0x0060: indirect tile coordinates from buffers[1].
+	const uint tile_stride = LD(0, cb0 + 2u);
+	const uint tile_idx = gl_WorkGroupID.x + tile_stride * gl_WorkGroupID.y;
+	const uint tile_xy = LD(1, cb1 + tile_idx);
+	const uint px = (tile_xy >> 16u) + gl_LocalInvocationID.x;
+	const uint py = (tile_xy & 0xffffu) + gl_LocalInvocationID.y;
+
+	// 0x0034..0x0098: pixel center UV and max-depth threshold.
+	const float inv_w = uintBitsToFloat(LD(0, cb0 + 4u));
+	const float inv_h = uintBitsToFloat(LD(0, cb0 + 5u));
+	const float max_depth = uintBitsToFloat(LD(0, cb0 + 12u));
+
+	float u = inv_w * (0.5 + float(px));
+	float v = inv_h * (0.5 + float(py));
+
+	// 0x00a0..0x00ac: gather 3x3 cross of depths from image_3[0].
+	const vec4 g0 = textureGatherOffset(sampler2D(image_3[0], samplers[0]), vec2(u, v), ivec2(-1, -1), 0);
+	const vec4 g1 = textureGather(sampler2D(image_3[0], samplers[0]), vec2(u, v), 0);
+
+	// 0x00b8..0x0198: compute 4 directional depth edge weights and pack into 8-bit uint in image_36[0].
+	const float d_c = g0.y;
+	const float dr = g1.z - d_c;
+	const float dl = g0.x - d_c;
+	const float db = g1.x - d_c;
+	const float dt = g0.z - d_c;
+
+	const float inv_thresh = 1.0 / flushf(uintBitsToFloat(0x3ccccccdu) * d_c);
+	const float d_rl = dr - dl;
+	const float d_bt = db - dt;
+
+	const float dl_mid = fma(0.5, d_rl, dl);
+	const float dr_mid = fma(-0.5, d_rl, dr);
+	const float db_mid = fma(-0.5, d_bt, db);
+	const float dt_mid = fma(0.5, d_bt, dt);
+
+	const float el = gmin(abs(dl), abs(dl_mid));
+	const float er = gmin(abs(dr), abs(dr_mid));
+	const float eb = gmin(abs(db), abs(db_mid));
+	const float et = gmin(abs(dt), abs(dt_mid));
+
+	precise float wl_raw = fma(inv_thresh, -el, 1.25);
+	precise float wr_raw = fma(inv_thresh, -er, 1.25);
+	precise float wb_raw = fma(inv_thresh, -eb, 1.25);
+	precise float wt_raw = fma(inv_thresh, -et, 1.25);
+
+	const float c29 = uintBitsToFloat(0x4039999au); // 2.9000001
+	const float ql = roundEven(c29 * clamp(wl_raw, 0.0, 1.0));
+	const float qr = roundEven(c29 * clamp(wr_raw, 0.0, 1.0));
+	const float qb = roundEven(c29 * clamp(wb_raw, 0.0, 1.0));
+	const float qt = roundEven(c29 * clamp(wt_raw, 0.0, 1.0));
+
+	float packed_f = fma(ql, 64.0, qb);
+	packed_f = fma(qr, 16.0, packed_f);
+	packed_f = fma(4.0, qt, packed_f);
+	const uint packed_edges = cvt_u32_f32(roundEven(packed_f));
+	imageStore(image_36[0], ivec2(px, py), uvec4(packed_edges, 0u, 0u, 0u));
+
+	// 0x01a0..0x01a4: sky/background early-out (ao defaults to 1.0).
+	float ao = 1.0;
+
+	if (flushf(max_depth) > flushf(d_c)) {
+		// 0x01b4..0x0224: optional checkerboard / half-res UV adjustment when mode != 1.
+		const uint mode = LD(0, cb0 + 21u);
+		if (mode != 1u) {
+			const uint off_x = LD(0, cb0 + 28u);
+			const uint off_y = LD(0, cb0 + 29u);
+			const uint hx = (px << 1u) + ((off_x + py) & 1u);
+			const uint hy = (py << 1u) + ((off_y + px) & 1u);
+			u = (0.5 * inv_w) * (0.5 + float(hx));
+			v = (0.5 * inv_h) * (0.5 + float(hy));
+		}
+
+		// 0x0228..0x0294: reconstruct view-space position and normalized view vector V = -normalize(P).
+		const float view_z = uintBitsToFloat(0x3f7fcb92u) * d_c;
+		const float p0 = uintBitsToFloat(LD(0, cb0 + 8u));
+		const float p1 = uintBitsToFloat(LD(0, cb0 + 9u));
+		const float p2 = uintBitsToFloat(LD(0, cb0 + 10u));
+		const float p3 = uintBitsToFloat(LD(0, cb0 + 11u));
+
+		const float ndc_x = fma(u, p0, p2);
+		const float ndc_y = fma(p1, v, p3);
+
+		uint nx_i = (mode & 0xffffffu) * (px & 0xffffffu);
+		uint ny_i = (mode & 0xffffffu) * (py & 0xffffffu);
+
+		const float view_x = view_z * ndc_x;
+		const float view_y = view_z * ndc_y;
+		const float vlen2 = fma(view_z, view_z, fma(view_y, view_y, view_x * view_x));
+		const float inv_vlen = inversesqrt(flushf(vlen2));
+		const float Vx = inv_vlen * (-view_x);
+		const float Vy = inv_vlen * (-view_y);
+		const float Vz = inv_vlen * (-view_z);
+
+		if (mode == 2u) {
+			const uint off_x = LD(0, cb0 + 28u);
+			const uint off_y = LD(0, cb0 + 29u);
+			nx_i += (off_x + py) & 1u;
+			ny_i += (off_y + px) & 1u;
+		}
+
+		// 0x02d8, 0x0334: load packed G-buffer normal (image_3[1]) and 128x128 blue-noise (image_3[2]).
+		const vec4 gbuf = texelFetch(image_3[1], ivec2(nx_i, ny_i), 0);
+		const vec2 noise = texelFetch(image_3[2], ivec2(px & 127u, py & 127u), 0).xy;
+
+		// 0x02c8..0x0368: view-aligned orthonormal basis and step parameters.
+		const float inv_view_z = 1.0 / flushf(view_z);
+		const float inv_1mVz = 1.0 / flushf(1.0 - Vz);
+		const float steps = uintBitsToFloat(LD(0, cb0 + 37u));
+		const float inv_steps = 1.0 / flushf(steps);
+		const float inv_steps2 = inv_steps * inv_steps;
+
+		const float b_x = fma(Vx * Vx, inv_1mVz, -Vz);
+		const float vy_inv = inv_1mVz * Vy;
+		const float b_y = fma(Vy, vy_inv, -Vz);
+		const float b_xy = (-Vx) * vy_inv;
+
+		const float m00 = uintBitsToFloat(LD(0, cb0 + 40u));
+		const float m01 = uintBitsToFloat(LD(0, cb0 + 41u));
+		const float m02 = uintBitsToFloat(LD(0, cb0 + 42u));
+		const float m10 = uintBitsToFloat(LD(0, cb0 + 44u));
+		const float m11 = uintBitsToFloat(LD(0, cb0 + 45u));
+		const float m12 = uintBitsToFloat(LD(0, cb0 + 46u));
+		const float m20 = uintBitsToFloat(LD(0, cb0 + 48u));
+		const float m21 = uintBitsToFloat(LD(0, cb0 + 49u));
+		const float m22 = uintBitsToFloat(LD(0, cb0 + 50u));
+
+		const float falloff_mul = uintBitsToFloat(LD(0, cb0 + 13u));
+		const float falloff_add = uintBitsToFloat(LD(0, cb0 + 14u));
+
+		// 0x0370..0x03c4: unpack face-indexed normal from G-buffer.
+		const float n0 = fma(2.0, gbuf.x, -1.0);
+		const float n1 = fma(2.0, gbuf.y, -1.0);
+		const uint face_hi = cvt_u32_f32(fma(3.0, gbuf.w, 0.5));
+		const uint face_lo = (0.5 < gbuf.z) ? 1u : 0u;
+		const uint face_idx = min(5u, (face_hi << 1u) + face_lo);
+
+		precise float nz2_raw = 1.0 - fma(n1, n1, n0 * n0);
+		const float n2 = sqrt(flushf(clamp(nz2_raw, 0.0, 1.0)));
+
+		// 0x03ac..0x0424: temporal noise, screen-space radius, initial slice angle, and AO base offset.
+		const float j0 = uintBitsToFloat(LD(0, cb0 + 0u));
+		const float j1 = uintBitsToFloat(LD(0, cb0 + 1u));
+		const float jitter_step = fma(0.99609375, noise.y, j1);
+		const float jitter_ang = gfract(fma(0.99609375, noise.x, j0));
+
+		const float radius_param = uintBitsToFloat(LD(0, cb0 + 15u));
+		const float screen_r = radius_param * inv_view_z;
+		const float r_step_scale = inv_steps2 * screen_r;
+
+		const float init_ang = uintBitsToFloat(0x3e2aaaabu) * jitter_ang;
+		float sin_a = gsin(init_ang);
+		float cos_a = gcos(init_ang);
+
+		float ao_accum = gmed3(
+			1.0,
+			fma(uintBitsToFloat(0xbc23d70au), screen_r, uintBitsToFloat(0x3dccccccu)),
+			0.0
+		) * 0.5;
+
+		// 0x03e0..0x0440: load 3x3 face-orientation matrix from buffers[0] (indexed by stride0).
+		const uint f_off = (face_idx << 4u) + ((face_idx << 4u) << 1u);
+		const uint f_byte = f_off & 15u;
+		const uint f_idx = uint(int(f_off) >> 4);
+
+		const uint row0_base = (14u + f_idx) * stride0 + f_byte + base0;
+		const uint row1_base = (15u + f_idx) * stride0 + f_byte + base0;
+		const uint row2_base = (16u + f_idx) * stride0 + f_byte + base0;
+
+		const float f00 = uintBitsToFloat(buffers[0].d[BIDX(row0_base + 0u, base0)]);
+		const float f01 = uintBitsToFloat(buffers[0].d[BIDX(row0_base + 4u, base0)]);
+		const float f02 = uintBitsToFloat(buffers[0].d[BIDX(row0_base + 8u, base0)]);
+		const float f10 = uintBitsToFloat(buffers[0].d[BIDX(row1_base + 0u, base0)]);
+		const float f11 = uintBitsToFloat(buffers[0].d[BIDX(row1_base + 4u, base0)]);
+		const float f12 = uintBitsToFloat(buffers[0].d[BIDX(row1_base + 8u, base0)]);
+		const float f20 = uintBitsToFloat(buffers[0].d[BIDX(row2_base + 0u, base0)]);
+		const float f21 = uintBitsToFloat(buffers[0].d[BIDX(row2_base + 4u, base0)]);
+		const float f22 = uintBitsToFloat(buffers[0].d[BIDX(row2_base + 8u, base0)]);
+
+		// 0x044c..0x04e4: transform normal face -> world -> view -> view-aligned tangent frame.
+		const float nw_x = fma(n0, f00, fma(n1, f01, f02 * n2));
+		const float nw_y = fma(f10, n0, fma(n1, f11, f12 * n2));
+		const float nw_z = fma(n0, f20, fma(n1, f21, f22 * n2));
+
+		const float nv_x = fma(m20, nw_z, fma(m10, nw_y, m00 * nw_x));
+		const float nv_y = fma(m21, nw_z, fma(m11, nw_y, m01 * nw_x));
+		const float nv_z = fma(m22, nw_z, fma(m12, nw_y, m02 * nw_x));
+
+		const float nt_x = fma(Vx, -nv_z, fma(nv_y, b_xy, nv_x * b_y));
+		const float nt_y = fma(Vy, -nv_z, fma(b_x, nv_y, nv_x * b_xy));
+		const float nt_z = fma(nv_z, Vz, fma(nv_y, -Vy, (-Vx) * nv_x));
+		const float nt_z2 = nt_z * nt_z;
+
+		// 0x04e8..0x07d8: 3-slice GTAO horizon search and analytical integration.
+		float slice_i = 0.0;
+		do {
+			const float dir_x = cos_a;
+			const float dir_y = sin_a;
+
+			const float proj_dot = fma(dir_y, nt_x, nt_y * dir_x);
+			const float pn_y = fma(-dir_x, proj_dot, nt_y);
+			const float pn_x = fma(-dir_y, proj_dot, nt_x);
+			const float pn_len2 = fma(pn_x, pn_x, fma(pn_y, pn_y, nt_z2));
+			const float pn_side = fma(pn_y, -dir_y, dir_x * pn_x);
+
+			const float pn_len_approx = uintBitsToFloat(0x1fc00002u + uint(int(floatBitsToUint(pn_len2)) >> 1));
+			precise float abs_clamped = clamp(uintBitsToFloat(0x7f800000u) * abs(pn_side), 0.0, 1.0);
+			const float sign_side = uintBitsToFloat(
+				(floatBitsToUint(pn_side) & 0x80000000u) | (floatBitsToUint(abs_clamped) & 0x7fffffffu)
+			);
+
+			precise float cos_n_raw = (-nt_z) * (1.0 / flushf(pn_len_approx));
+			const float cos_n = clamp(cos_n_raw, 0.0, 1.0);
+			const float sin_n = sign_side * sqrt(flushf(fma(-cos_n, cos_n, 1.0)));
+
+			float h1 = sin_n;
+			float h2 = -sin_n;
+
+			// 0x0570..0x06c4: bidirectional horizon march along the current slice.
+			const float step_base = steps * slice_i;
+			float step_i = 0.0;
+			while (flushf(steps) > flushf(step_i)) {
+				const float s_j = gfract(fma(step_i + step_base, uintBitsToFloat(0x3f1e377au), jitter_step));
+				const float s_t = step_i + s_j;
+				step_i = 1.0 + step_i;
+
+				const float s_r = fma(s_t * s_t, r_step_scale, uintBitsToFloat(0x3fa66666u));
+				const float lod = log2(flushf(s_r));
+				const float dx_px = roundEven(dir_x * s_r);
+				const float dy_px = roundEven(dir_y * s_r);
+
+				const float u_neg = fma(-inv_w, dx_px, u);
+				const float v_neg = fma(-inv_h, dy_px, v);
+				const float u_pos = fma(inv_w, dx_px, u);
+				const float v_pos = fma(inv_h, dy_px, v);
+
+				const float d_neg = textureLod(sampler2D(image_3[0], samplers[0]), vec2(u_neg, v_neg), lod).x;
+				const float d_pos = textureLod(sampler2D(image_3[0], samplers[0]), vec2(u_pos, v_pos), lod).x;
+
+				const float nx_neg = fma(u_neg, p0, p2);
+				const float ny_neg = fma(v_neg, p1, p3);
+				const float nx_pos = fma(u_pos, p0, p2);
+				const float ny_pos = fma(v_pos, p1, p3);
+
+				const float dx_n = fma(d_neg, nx_neg, -view_x);
+				const float dy_n = fma(d_neg, ny_neg, -view_y);
+				const float dz_n = d_neg - view_z;
+
+				const float dx_p = fma(d_pos, nx_pos, -view_x);
+				const float dy_p = fma(d_pos, ny_pos, -view_y);
+				const float dz_p = d_pos - view_z;
+
+				const float len2_n = fma(dz_n, dz_n, fma(dy_n, dy_n, dx_n * dx_n));
+				const float dot_n = fma(dz_n, Vz, fma(dy_n, Vy, Vx * dx_n));
+				const float len2_p = fma(dz_p, dz_p, fma(dy_p, dy_p, dx_p * dx_p));
+				const float dot_p = fma(Vz, dz_p, fma(dy_p, Vy, Vx * dx_p));
+
+				const float inv_len_n = inversesqrt(flushf(len2_n));
+				const float dist_n = sqrt(flushf(len2_n));
+				const float inv_len_p = inversesqrt(flushf(len2_p));
+				const float dist_p = sqrt(flushf(len2_p));
+
+				precise float w_n_raw = fma(falloff_mul, dist_n, falloff_add);
+				precise float w_p_raw = fma(falloff_mul, dist_p, falloff_add);
+				const float w_n = clamp(w_n_raw, 0.0, 1.0);
+				const float w_p = clamp(w_p_raw, 0.0, 1.0);
+
+				const float c_n = fma(w_n, fma(inv_len_n, dot_n, -sin_n), sin_n);
+				const float c_p = fma(w_p, fma(inv_len_p, dot_p, sin_n), -sin_n);
+
+				h1 = gmax(h1, c_n);
+				h2 = gmax(h2, c_p);
+			}
+
+			// 0x06c8..0x07d8: fast acos approximation, slice rotation by 60 deg, and horizon integral.
+			const float a1_s = uintBitsToFloat(0x1fc00002u + uint(int(floatBitsToUint(1.0 + (-abs(h1)))) >> 1));
+			const float a2_s = uintBitsToFloat(0x1fc00002u + uint(int(floatBitsToUint(1.0 + (-abs(h2)))) >> 1));
+			const float an_s = uintBitsToFloat(0x1fc00002u + uint(int(floatBitsToUint(1.0 - cos_n)) >> 1));
+
+			const float p1_a = fma(uintBitsToFloat(0xbe20574bu), abs(h1), uintBitsToFloat(0x3fc90fdbu));
+			const float p2_a = fma(uintBitsToFloat(0xbe20574bu), abs(h2), uintBitsToFloat(0x3fc90fdbu));
+			const float pn_a = fma(uintBitsToFloat(0xbe20574bu), cos_n, uintBitsToFloat(0x3fc90fdbu));
+
+			const float slice_w = fma(uintBitsToFloat(0x3f733333u), pn_len_approx, uintBitsToFloat(0x3d4ccccdu));
+			const float acos_h1 = (h1 > -FLT_MIN) ? (a1_s * p1_a) : fma(-a1_s, p1_a, uintBitsToFloat(0x40490fdbu));
+			const float acos_h2 = (h2 > -FLT_MIN) ? (a2_s * p2_a) : fma(-a2_s, p2_a, uintBitsToFloat(0x40490fdbu));
+			const float an_signed = an_s * (-sign_side);
+
+			sin_a = fma(dir_y, uintBitsToFloat(0x3effffffu), uintBitsToFloat(0xbf5db3d8u) * dir_x);
+			cos_a = fma(dir_y, uintBitsToFloat(0x3f5db3d8u), uintBitsToFloat(0x3effffffu) * dir_x);
+
+			const float h_diff = acos_h2 - acos_h1;
+			const float h_neg_sum = (-acos_h1) + (-acos_h2);
+			float term = fma(sin_n, h_diff, cos_n);
+			const float ang_b = fma(pn_a, an_signed, h_diff);
+
+			const float c_a = gcos(uintBitsToFloat(0x3e22f983u) * h_neg_sum);
+			const float c_b = gcos(uintBitsToFloat(0x3e22f983u) * ang_b);
+			term = fma(-c_a, c_b, term);
+			ao_accum = fma(term, slice_w, ao_accum);
+
+			slice_i = 1.0 + slice_i;
+		} while (3.0 > slice_i);
+
+		// 0x07dc..0x080c: average across 3 slices, apply power curve, and clamp floor to 0.03.
+		const float ao_pow = uintBitsToFloat(LD(0, cb0 + 22u));
+		const float ao_avg = uintBitsToFloat(0x3e2aaaabu) * ao_accum;
+		ao = gmax(uintBitsToFloat(0x3cf5c28fu), exp2(ao_pow * log2(flushf(abs(ao_avg)))));
+	}
+
+	// 0x0814..0x0840: final scale and store to image_31[0].
+	const float ao_scale = uintBitsToFloat(LD(0, cb0 + 35u));
+	imageStore(image_31[0], ivec2(px, py), vec4(ao_scale * ao, 0.0, 0.0, 0.0));
+}

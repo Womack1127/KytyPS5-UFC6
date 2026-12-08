@@ -1,0 +1,200 @@
+#version 460
+// Hand-written replacement for UFC 6 compute shader ca552b5bf4a57833
+// (8x8 screen-space cosine-weighted spatial visibility / ReSTIR-style reuse filter).
+// Native guest thread count: LocalSize 8x8x1 (64 threads/WG, 1 guest lane per invocation),
+// replacing the 2-guest-lanes-per-host-thread Wave64 emulation in spv_ca552b5bf4a57833_r711.spvasm.
+// Same descriptor interface, exact float operation order, NaN/signed-zero semantics, and
+// 4x4 dithered neighbor offset table lookup in buffers[0].
+#extension GL_EXT_samplerless_texture_functions : require
+#extension GL_EXT_spirv_intrinsics : require
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+// Match translation float controls (spv_ca552b5bf4a57833_r711 line 16):
+//   SignedZeroInfNanPreserve 32 (4461, cap 4466)
+spirv_execution_mode(extensions = ["SPV_KHR_float_controls"], capabilities = [4466], 4461, 32);
+
+// GLSL.std.450 NMin (id 79) for RDNA2 V_MIN_F32 NaN semantics.
+spirv_instruction(set = "GLSL.std.450", id = 79) float nmin(float a, float b);
+
+// Exact descriptor interface of spv_ca552b5bf4a57833_r711.spvasm (lines 30-42, 73-101).
+layout(push_constant) uniform BufferResource { uint w[32]; } vsharp;
+layout(set = 0, binding = 0, std430) readonly buffer Buf { uint d[]; } buffers[2];
+layout(set = 0, binding = 3) uniform texture2D image_3[4];
+layout(set = 0, binding = 31) uniform writeonly image2D image_31[1];
+
+const uint CAP = 536870848u;
+const uint BCAP = 2147483392u;
+const float FLT_MIN = 1.17549435e-38;
+
+#define LD(b, i) ((i) < CAP ? buffers[b].d[min((i), CAP)] : 0u)
+#define BIDX(a, base) (min(((a) >= (base)) ? (a) : BCAP, BCAP) >> 2u)
+
+// Flush fp32 denorms to signed zero (matches RDNA2 fp32 denorm-flush before rcp/rsq/cmp).
+float flushf(float x) {
+	uint u = floatBitsToUint(x);
+	return uintBitsToFloat((u & 0x7f800000u) == 0u ? (u & 0x80000000u) : u);
+}
+
+// V_MIN_F32: +-0 pairs by bit OR (-0 wins), else NMin.
+float gmin(float a, float b) {
+	uint ua = floatBitsToUint(a), ub = floatBitsToUint(b);
+	return ((ua | ub) & 0x7fffffffu) == 0u ? uintBitsToFloat(ua | ub) : nmin(a, b);
+}
+
+void main() {
+	const uint lx = gl_LocalInvocationID.x;
+	const uint ly = gl_LocalInvocationID.y;
+	const uint px = (gl_WorkGroupID.x << 3u) + lx;
+	const uint py = (gl_WorkGroupID.y << 3u) + ly;
+
+	const uint base0 = vsharp.w[0] & 255u;
+	const uint base1 = (vsharp.w[0] >> 8u) & 255u;
+	const uint stride0 = vsharp.w[1] & 16383u;
+	const uint stride1 = (vsharp.w[1] >> 16u) & 16383u;
+	const uint cb0 = base0 >> 2u;
+
+	// 0x0028: depth fetch from image_3[0]; V_CMPX_NEQ_F32 0, d0 -> active if !(abs(d0) < FLT_MIN).
+	const float d0 = texelFetch(image_3[0], ivec2(px, py), 0).x;
+	const bool active_px = !(abs(d0) < FLT_MIN); // OpFUnordGreaterThanEqual(abs(d0), FLT_MIN)
+
+	float accum_num = 0.0;
+	float accum_den = 0.0;
+
+	if (active_px) {
+		// 0x004c: octahedral normal xy from image_3[1].
+		const vec2 n_raw = texelFetch(image_3[1], ivec2(px, py), 0).xy;
+
+		// 0x0060..0x0068: constant buffer parameters from buffers[0].
+		const float s4 = uintBitsToFloat(LD(0, cb0 + 0u));
+		const float s5 = uintBitsToFloat(LD(0, cb0 + 1u));
+		const float s6 = uintBitsToFloat(LD(0, cb0 + 2u));
+		const float s7 = uintBitsToFloat(LD(0, cb0 + 3u));
+		const uint s8 = LD(0, cb0 + 4u);
+		const int s10 = int(LD(0, cb0 + 6u));
+		const int s11 = int(LD(0, cb0 + 7u));
+		const uint sample_cnt = LD(0, cb0 + 8u);
+		const uint jitter = LD(0, cb0 + 9u);
+
+		// 0x0078..0x0094: linearize center depth and precompute inv depth-weight sigma.
+		const float inv_sigma = 1.0 / flushf(s6);
+		const float lin_d0 = s4 * (1.0 / flushf(d0 - s5));
+
+		// 0x009c..0x0128: decode center octahedral normal and normalize.
+		const bool ge_x = 0.5 <= n_raw.x;
+		const float ox = fma(2.0, n_raw.x, -1.0);
+		const float oy = fma(2.0, n_raw.y, -1.0);
+		const float ax_m1 = -1.0 + abs(ox);
+		const float one_m_ay = 1.0 + (-abs(oy));
+		const float nz_raw = (-abs(oy)) + (-ax_m1);
+		const float flip_x = ge_x ? one_m_ay : (-one_m_ay);
+		const bool ge_y = 0.5 <= n_raw.y;
+		const float flip_y = ge_y ? (-ax_m1) : ax_m1;
+		const bool neg_z = (-abs(oy)) < ax_m1;
+		const float nx_raw = neg_z ? flip_x : ox;
+		const float ny_raw = neg_z ? flip_y : oy;
+		const float n_len2 = fma(nz_raw, nz_raw, fma(ny_raw, ny_raw, nx_raw * nx_raw));
+		const float inv_nlen = inversesqrt(flushf(n_len2));
+		const float Nx = inv_nlen * nx_raw;
+		const float Ny = inv_nlen * ny_raw;
+		const float Nz = inv_nlen * nz_raw;
+
+		// 0x0074..0x0114: fetch 16-byte packed 4-bit neighbor offset table for (jitter, lx).
+		const uint t_x = (jitter + lx) & 3u;
+		const uint tbl_off = ((jitter & 3u) << 6u) + (16u * t_x);
+		const uint tbl_idx = uint(int(tbl_off) >> 4) + 3u;
+		const uint tbl_byte = tbl_off & 15u;
+		const uvec4 offsets = uvec4(
+			buffers[0].d[BIDX(tbl_idx * stride0 + (tbl_byte + 0u) + base0, base0)],
+			buffers[0].d[BIDX(tbl_idx * stride0 + (tbl_byte + 4u) + base0, base0)],
+			buffers[0].d[BIDX(tbl_idx * stride0 + (tbl_byte + 8u) + base0, base0)],
+			buffers[0].d[BIDX(tbl_idx * stride0 + (tbl_byte + 12u) + base0, base0)]
+		);
+
+		// 0x012c..0x0360: spatial reuse loop.
+		for (uint i = 0u; i < sample_cnt; i++) {
+			const uint wsel = uint(int(i) >> 2) & 3u;
+			uint pack = (wsel == 1u) ? offsets.y : offsets.x;
+			pack = (wsel == 2u) ? offsets.z : pack;
+			pack = (wsel == 3u) ? offsets.w : pack;
+
+			const uint sh = (i << 3u) & 24u;
+			const int sx = int(bitfieldExtract(pack, int(sh), 4) + px) - 6;
+			const int sy = int(bitfieldExtract(pack, int(sh + 4u), 4) + py) - 6;
+
+			// 0x0198..0x01bc: bounds check 0 <= sx < s10 && 0 <= sy < s11.
+			if (min(sx, sy) >= 0 && sx < s10 && sy < s11) {
+				// 0x01dc..0x01e8: load neighbor visibility and 3-dword reservoir payload.
+				const float vis_s = texelFetch(image_3[2], ivec2(sx, sy), 0).x;
+				const uint buf_idx = uint(sx) + s8 * uint(sy);
+				const uint b_off = buf_idx * stride1;
+				const uint r0 = buffers[1].d[BIDX(b_off + base1, base1)];
+				const uint r1 = buffers[1].d[BIDX(b_off + 4u + base1, base1)];
+				const uint r2 = buffers[1].d[BIDX(b_off + 8u + base1, base1)];
+
+				// 0x01f4..0x0218: validity test (r0_f + float(r1) > -float(r2)).
+				const float r0_f = uintBitsToFloat(r0);
+				if (flushf(r0_f + float(r1)) > flushf(-float(r2))) {
+					// 0x021c..0x0270: depth weight and neighbor octahedral normal unpack.
+					const uint n_lo = (r2 << 4u) & 0x7ff0u;
+					const uint n_hi = (r2 >> 7u) & 0x7ff0u;
+					const float n_fx = unpackHalf2x16(n_lo).x;
+					const float n_fy = unpackHalf2x16(n_hi).x;
+
+					const float inv_ds = 1.0 / flushf(r0_f - s5);
+					const float d_diff = fma(inv_ds, -s4, lin_d0);
+					precise float dw_raw = fma(-abs(d_diff), inv_sigma, 1.0);
+					const float dw = clamp(dw_raw, 0.0, 1.0);
+
+					const float snx0 = fma(2.0, n_fx, -1.0);
+					const float sny0 = fma(2.0, n_fy, -1.0);
+					const float s_ax_m1 = -1.0 + abs(snx0);
+					const float s_1_m_ay = 1.0 + (-abs(sny0));
+					const float snz = (-abs(sny0)) + (-s_ax_m1);
+					const float s_fx = (0.5 <= n_fx) ? s_1_m_ay : (-s_1_m_ay);
+					const float s_fy = (0.5 <= n_fy) ? (-s_ax_m1) : s_ax_m1;
+					const bool s_negz = (-abs(sny0)) < s_ax_m1;
+					const float snx = s_negz ? s_fx : snx0;
+					const float sny = s_negz ? s_fy : sny0;
+
+					// 0x02a4..0x02e4: normal dot threshold gating.
+					const float ndot = fma(Nz, snz, fma(sny, Ny, Nx * snx));
+					const float slen2 = fma(snz, snz, fma(sny, sny, snx * snx));
+					const float cos_n = inversesqrt(flushf(slen2)) * ndot;
+					const float w = (s7 < cos_n) ? dw : 0.0;
+
+					accum_den = accum_den + w;
+
+					// 0x02d4..0x0350: unpack 10-bit FP16 PDF and 10:10:10 direction, accumulate cosine-weighted visibility.
+					const uint pdf_h = (r2 >> 17u) & 0x7fe0u;
+					const float inv_pdf = 1.0 / flushf(unpackHalf2x16(pdf_h).x);
+
+					const float d_x = float(r1 & 0x3ffu);
+					const float d_y = float(bitfieldExtract(r1, 10, 10));
+					const float d_z = float(bitfieldExtract(r1, 20, 10));
+
+					const float c_scale = uintBitsToFloat(0x3b002008u); // 2.0 / 1023.0
+					const float c_invpi = uintBitsToFloat(0x3ea2f983u); // 1.0 / pi
+					const float n_sum = (Nx + Ny) + Nz;
+					const float t_x2 = c_scale * (d_x * Nx);
+					const float t_xy = fma(d_y * Ny, c_scale, t_x2);
+					const float t_xyz = fma(d_z * Nz, c_scale, t_xy);
+					precise float ndotl_raw = t_xyz - n_sum;
+					const float ndotl = clamp(ndotl_raw, 0.0, 1.0);
+
+					const float contrib = ((vis_s * inv_pdf) * w) * ndotl;
+					accum_num = fma(c_invpi, contrib, accum_num);
+				}
+			}
+		}
+	}
+
+	// 0x0364..0x03c0: normalize and combine with optional existing AO in image_3[3], store to image_31[0].
+	float prev = 1.0;
+	if (LD(0, cb0 + 10u) != 0u) {
+		prev = texelFetch(image_3[3], ivec2(px, py), 0).x;
+	}
+	const float res = accum_num * (1.0 / flushf(accum_den));
+	const float out_v = gmin(prev, res);
+	imageStore(image_31[0], ivec2(px, py), vec4(out_v, 0.0, 0.0, 0.0));
+}

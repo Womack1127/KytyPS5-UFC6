@@ -1,5 +1,6 @@
 #pragma once
 
+#include "graphics/shader/recompiler/ShaderRecompiler.h"
 #include "graphics/shader/recompiler/backend/spirv/spirvEmitterInternal.h"
 
 #include <bit>
@@ -9,11 +10,12 @@ namespace Libs::Graphics::ShaderRecompiler::Spirv::Emitter {
 // (IR::Value), and instructions whose metadata or operand loads must stay lazy.
 #define EMIT_NATIVE(name, opcode, type, ...)                                                       \
 	inline constexpr auto Emit##name = EmitNative<spv::opcode, IR::Type::type, __VA_ARGS__>;
-EMIT_NATIVE(BitCastU16F16, OpBitcast, U32, uint32_t)
-inline constexpr auto EmitBitCastF16U16 = EmitBitCastU16F16;
-inline constexpr auto EmitConvertU32U16 = EmitBitCastU16F16;
-inline constexpr auto EmitConvertU32U8  = EmitBitCastU16F16;
-inline constexpr auto EmitBitCastU32F32 = EmitBitCastU16F16;
+inline uint32_t EmitIdentityU32(EmitterState&, uint32_t arg0) { return arg0; }
+inline constexpr auto EmitBitCastU16F16 = EmitIdentityU32;
+inline constexpr auto EmitBitCastF16U16 = EmitIdentityU32;
+inline constexpr auto EmitConvertU32U16 = EmitIdentityU32;
+inline constexpr auto EmitConvertU32U8  = EmitIdentityU32;
+EMIT_NATIVE(BitCastU32F32, OpBitcast, U32, uint32_t)
 EMIT_NATIVE(BitCastF32U32, OpBitcast, F32, uint32_t)
 EMIT_NATIVE(BitCastU64F64, OpBitcast, U64, uint32_t)
 EMIT_NATIVE(BitCastF64U64, OpBitcast, F64, uint32_t)
@@ -46,6 +48,7 @@ inline constexpr auto EmitCompositeExtractU32x3 = EmitCompositeExtractU64;
 inline constexpr auto EmitCompositeExtractU32x4 = EmitCompositeExtractU64;
 inline constexpr auto EmitPackHalf2x16 = EmitGlsl<GLSLstd450PackHalf2x16, IR::Type::U32, uint32_t>;
 uint32_t EmitFPAddF16x2(EmitterState& state, uint32_t lhs, uint32_t rhs);
+uint32_t EmitFPSubF16x2(EmitterState& state, uint32_t lhs, uint32_t rhs);
 uint32_t EmitFPMulF16x2(EmitterState& state, uint32_t lhs, uint32_t rhs);
 uint32_t EmitFPFmaF16x2(EmitterState& state, uint32_t a, uint32_t b, uint32_t c);
 uint32_t EmitFPSaturateF16x2(EmitterState& state, uint32_t value);
@@ -128,21 +131,83 @@ EMIT_NATIVE(LogicalOr, OpLogicalOr, U1, uint32_t, uint32_t)
 EMIT_NATIVE(LogicalAnd, OpLogicalAnd, U1, uint32_t, uint32_t)
 EMIT_NATIVE(LogicalXor, OpLogicalNotEqual, U1, uint32_t, uint32_t)
 EMIT_NATIVE(LogicalNot, OpLogicalNot, U1, uint32_t)
+// The opcode comparing the operands the other way round (a < b is b > a).
+constexpr spv::Op MirroredFloatCompare(spv::Op opcode) {
+	switch (opcode) {
+		case spv::OpFOrdLessThan: return spv::OpFOrdGreaterThan;
+		case spv::OpFOrdGreaterThan: return spv::OpFOrdLessThan;
+		case spv::OpFOrdLessThanEqual: return spv::OpFOrdGreaterThanEqual;
+		case spv::OpFOrdGreaterThanEqual: return spv::OpFOrdLessThanEqual;
+		case spv::OpFUnordLessThan: return spv::OpFUnordGreaterThan;
+		case spv::OpFUnordGreaterThan: return spv::OpFUnordLessThan;
+		case spv::OpFUnordLessThanEqual: return spv::OpFUnordGreaterThanEqual;
+		case spv::OpFUnordGreaterThanEqual: return spv::OpFUnordLessThanEqual;
+		default: return opcode; // Equal and NotEqual
+	}
+}
+
+// flush(x) OP 0 as one compare of x with the smallest normal (FLT_MIN): flushing maps exactly the
+// values of magnitude below FLT_MIN to a zero, so the comparison moves to that boundary. NaN
+// stays unordered, so the Ord/Unord kind carries over. Returns the opcode, the bound's bits and
+// whether x compares by magnitude.
+struct FlushedZeroCompare {
+	spv::Op  opcode;
+	uint32_t bound;
+	bool     magnitude;
+};
+constexpr FlushedZeroCompare FlushedCompareWithZero(spv::Op opcode) {
+	constexpr uint32_t min = 0x00800000u, neg_min = 0x80800000u;
+	switch (opcode) {
+		case spv::OpFOrdLessThan: return {spv::OpFOrdLessThanEqual, neg_min, false};
+		case spv::OpFUnordLessThan: return {spv::OpFUnordLessThanEqual, neg_min, false};
+		case spv::OpFOrdLessThanEqual: return {spv::OpFOrdLessThan, min, false};
+		case spv::OpFUnordLessThanEqual: return {spv::OpFUnordLessThan, min, false};
+		case spv::OpFOrdGreaterThan: return {spv::OpFOrdGreaterThanEqual, min, false};
+		case spv::OpFUnordGreaterThan: return {spv::OpFUnordGreaterThanEqual, min, false};
+		case spv::OpFOrdGreaterThanEqual: return {spv::OpFOrdGreaterThan, neg_min, false};
+		case spv::OpFUnordGreaterThanEqual: return {spv::OpFUnordGreaterThan, neg_min, false};
+		case spv::OpFOrdEqual: return {spv::OpFOrdLessThan, min, true};
+		case spv::OpFUnordEqual: return {spv::OpFUnordLessThan, min, true};
+		case spv::OpFOrdNotEqual: return {spv::OpFOrdGreaterThanEqual, min, true};
+		default: return {spv::OpFUnordGreaterThanEqual, min, true}; // OpFUnordNotEqual
+	}
+}
+
 template <spv::Op opcode>
 uint32_t EmitFloatCompare32(ValueEmitContext& ctx, const IR::Inst& inst) {
 	// SPIR-V's DenormFlushToZero mode does not require comparison operands to flush.
 	const bool flush = inst.Flags<IR::FPCompareFlags>().flush_input_denorms;
+	auto&      state = ctx.state;
+	const auto flushed_immediate = [&](size_t index) {
+		const auto bits = std::bit_cast<uint32_t>(inst.Arg(index).F32Value());
+		return (bits & 0x7fffffffu) < 0x00800000u ? bits & 0x80000000u : bits;
+	};
+	if (flush && CompareFlushFold() && inst.Arg(0).IsImmediate() != inst.Arg(1).IsImmediate()) {
+		// One constant operand: fold the other operand's flush into the comparison instead of
+		// emitting it (four instructions per operand).
+		const size_t constant = inst.Arg(0).IsImmediate() ? 0 : 1;
+		const auto   bits     = flushed_immediate(constant);
+		const auto   value    = ctx.Arg(inst, 1 - constant);
+		if ((bits & 0x7f800000u) != 0) {
+			// A normal, infinite or NaN constant: a denormal compares with it as its zero does.
+			const auto c = ConstantF32(state, bits);
+			return constant == 0 ? EmitNative<opcode, IR::Type::U1>(state, c, value)
+			                     : EmitNative<opcode, IR::Type::U1>(state, value, c);
+		}
+		const auto zero =
+		    FlushedCompareWithZero(constant == 0 ? MirroredFloatCompare(opcode) : opcode);
+		return Binary(state, zero.opcode, TypeBool(state),
+		              zero.magnitude ? EmitFAbsValue(state, value) : value,
+		              ConstantF32(state, zero.bound));
+	}
 	const auto operand = [&](size_t index) {
-		const auto value = inst.Arg(index);
-		if (flush && value.IsImmediate()) {
-			const auto bits = std::bit_cast<uint32_t>(value.F32Value());
-			return ConstantF32(ctx.state, (bits & 0x7fffffffu) < 0x00800000u
-			                                  ? bits & 0x80000000u : bits);
+		if (flush && inst.Arg(index).IsImmediate()) {
+			return ConstantF32(state, flushed_immediate(index));
 		}
 		const auto id = ctx.Arg(inst, index);
-		return flush ? EmitFlushF32DenormToSignedZero(ctx.state, id) : id;
+		return flush ? EmitFlushF32DenormToSignedZero(state, id) : id;
 	};
-	return EmitNative<opcode, IR::Type::U1>(ctx.state, operand(0), operand(1));
+	return EmitNative<opcode, IR::Type::U1>(state, operand(0), operand(1));
 }
 inline constexpr auto EmitFPOrdEqual32 = EmitFloatCompare32<spv::OpFOrdEqual>;
 EMIT_NATIVE(FPOrdEqual64, OpFOrdEqual, U1, uint32_t, uint32_t)

@@ -1,0 +1,694 @@
+#version 460
+// Hand-written replacement for UFC 6 compute shader eaa2e4314416a692
+// (64x1x1 hair strand cubic spline frustum-clipping & 2D+depth tile binning).
+// Native guest thread count: LocalSize 64x1x1 (64 threads/WG, 1 guest lane per invocation),
+// replacing the 2-guest-lanes-per-host-thread Wave64 emulation in spv_eaa2e4314416a692_r237.spvasm.
+// Exact descriptor interface, generic BUFFER_LOAD_FORMAT_XYZW decoder for buffers[2],
+// exact float op order / NaN / denorm-flush semantics, explicit Wave64 shared+barrier
+// synchronization, and all KYTY_GPU_DIRTY_TRACK OpAtomicOr marks (table in vsharp.w[7..8]).
+#extension GL_EXT_samplerless_texture_functions : require
+#extension GL_EXT_scalar_block_layout : require
+#extension GL_EXT_spirv_intrinsics : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference_uvec2 : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_ballot : require
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+// Match translation float controls (spv_eaa2e4314416a692_r237 line 19):
+//   SignedZeroInfNanPreserve 32 (4461, cap 4466)
+spirv_execution_mode(extensions = ["SPV_KHR_float_controls"], capabilities = [4466], 4461, 32);
+
+// GLSL.std.450 NMin (id 79) and NMax (id 80) for RDNA2 V_MIN/V_MAX NaN semantics.
+spirv_instruction(set = "GLSL.std.450", id = 79) float nmin(float a, float b);
+spirv_instruction(set = "GLSL.std.450", id = 80) float nmax(float a, float b);
+
+// Exact descriptor interface of spv_eaa2e4314416a692_r237.spvasm (lines 42-50, 342-363).
+layout(push_constant) uniform BufferResource { uint w[32]; } vsharp;
+layout(set = 0, binding = 0, std430) buffer Buf { uint d[]; } buffers[8];
+layout(set = 0, binding = 56, scalar) uniform UBuf { uint d[16384]; } uniform_buffers[1];
+layout(set = 0, binding = 3) uniform texture2D image_3[1];
+
+// KYTY_GPU_DIRTY_TRACK=1: push words 7-8 hold the 64-bit track table address
+// (spv_eaa2e4314416a692_r237 lines 530-539).
+layout(buffer_reference, std430, buffer_reference_align = 16) buffer TrackEntry { uvec4 e; };
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer TrackWord { uint w; };
+
+uvec2 addOffset(uvec2 a, uint o) {
+	const uint lo = a.x + o;
+	return uvec2(lo, a.y + (lo < a.x ? 1u : 0u));
+}
+
+void markStore(uint k, uint idx) {
+	const uvec2 table = uvec2(vsharp.w[7], vsharp.w[8]);
+	if ((table.x | table.y) == 0u) return;
+	const uvec4 e = TrackEntry(addOffset(table, k << 4u)).e;
+	const uint off = e.z + (idx << 2u);
+	if ((e.x | e.y) == 0u || off >= e.w) return;
+	const uint bit = 1u << ((off >> 2u) & 31u);
+	TrackWord word = TrackWord(addOffset(e.xy, (off >> 7u) << 2u));
+	if ((word.w & bit) != bit) atomicOr(word.w, bit);
+}
+
+const uint BCAP = 2147483392u;
+const float FLT_MIN = 1.17549435e-38;
+
+#define BIDX(a, base) (min(((a) >= (base)) ? (a) : BCAP, BCAP) >> 2u)
+
+// Workgroup shared storage:
+// - sh_vtx[130]: 2,080 B replacing 2,560 B lds_dwords (130 vec4 vertices)
+// - sh_base_vtx: 4 B for V_READLANE_B32 s13, v17, 0 (0x0064)
+// - sh_emit[64]: 256 B for final 64-lane ballot (0x19a0)
+shared vec4 sh_vtx[130];
+shared uint sh_base_vtx;
+shared uint sh_emit[64];
+
+// Exact 128-entry format lookup tables from spv_eaa2e4314416a692_r237.spvasm (lines 395, 409, 422, 427).
+const uint FMT_INFO[128] = uint[128](
+	1u, 521u, 521u, 521u, 521u, 521u, 521u, 529u, 529u, 529u, 529u, 529u, 529u, 529u, 530u, 530u,
+	530u, 530u, 530u, 530u, 545u, 545u, 545u, 546u, 546u, 546u, 546u, 546u, 546u, 546u, 803u, 803u,
+	803u, 803u, 803u, 803u, 803u, 803u, 803u, 803u, 803u, 803u, 803u, 803u, 804u, 804u, 804u, 804u,
+	804u, 804u, 804u, 804u, 804u, 804u, 804u, 804u, 548u, 548u, 548u, 548u, 548u, 548u, 578u, 578u,
+	578u, 580u, 580u, 580u, 580u, 580u, 580u, 580u, 611u, 611u, 611u, 644u, 644u, 644u, 1u, 1u,
+	1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u,
+	1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u,
+	1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u
+);
+const uint FMT_BITS[128] = uint[128](
+	32u, 8u, 8u, 8u, 8u, 8u, 8u, 16u, 16u, 16u, 16u, 16u, 16u, 16u, 520u, 520u,
+	520u, 520u, 520u, 520u, 32u, 32u, 32u, 1040u, 1040u, 1040u, 1040u, 1040u, 1040u, 1040u, 41675u, 41675u,
+	41675u, 41675u, 41675u, 41675u, 41675u, 45770u, 45770u, 45770u, 45770u, 45770u, 45770u, 45770u, 2663042u, 2663042u, 2663042u, 2663042u,
+	2663042u, 2663042u, 565898u, 565898u, 565898u, 565898u, 565898u, 565898u, 2130440u, 2130440u, 2130440u, 2130440u, 2130440u, 2130440u, 2080u, 2080u,
+	2080u, 4260880u, 4260880u, 4260880u, 4260880u, 4260880u, 4260880u, 4260880u, 133152u, 133152u, 133152u, 8521760u, 8521760u, 8521760u, 32u, 32u,
+	32u, 32u, 32u, 32u, 32u, 32u, 32u, 32u, 32u, 32u, 32u, 32u, 32u, 32u, 32u, 32u,
+	32u, 32u, 32u, 32u, 32u, 32u, 32u, 32u, 32u, 32u, 32u, 32u, 32u, 32u, 32u, 32u,
+	32u, 32u, 32u, 32u, 32u, 32u, 32u, 32u, 32u, 32u, 32u, 32u, 32u, 32u, 32u, 32u
+);
+const uint FMT_SHFT[128] = uint[128](
+	0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 1024u, 1024u,
+	1024u, 1024u, 1024u, 1024u, 0u, 0u, 0u, 2048u, 2048u, 2048u, 2048u, 2048u, 2048u, 2048u, 361856u, 361856u,
+	361856u, 361856u, 361856u, 361856u, 361856u, 345344u, 345344u, 345344u, 345344u, 345344u, 345344u, 345344u, 46334208u, 46334208u, 46334208u, 46334208u,
+	46334208u, 46334208u, 63243520u, 63243520u, 63243520u, 63243520u, 63243520u, 63243520u, 50594816u, 50594816u, 50594816u, 50594816u, 50594816u, 50594816u, 4096u, 4096u,
+	4096u, 101189632u, 101189632u, 101189632u, 101189632u, 101189632u, 101189632u, 101189632u, 1052672u, 1052672u, 1052672u, 202379264u, 202379264u, 202379264u, 0u, 0u,
+	0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u,
+	0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u,
+	0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u
+);
+const uint FMT_NFMT[128] = uint[128](
+	0u, 3u, 4u, 5u, 6u, 1u, 2u, 3u, 4u, 5u, 6u, 1u, 2u, 7u, 3u, 4u,
+	5u, 6u, 1u, 2u, 1u, 2u, 7u, 3u, 4u, 5u, 6u, 1u, 2u, 7u, 3u, 4u,
+	5u, 6u, 1u, 2u, 7u, 3u, 4u, 5u, 6u, 1u, 2u, 7u, 3u, 4u, 5u, 6u,
+	1u, 2u, 3u, 4u, 5u, 6u, 1u, 2u, 3u, 4u, 5u, 6u, 1u, 2u, 1u, 2u,
+	7u, 3u, 4u, 5u, 6u, 1u, 2u, 7u, 1u, 2u, 7u, 1u, 2u, 7u, 0u, 0u,
+	0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u,
+	0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u,
+	0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u
+);
+
+float flushf(float x) {
+	uint u = floatBitsToUint(x);
+	return uintBitsToFloat((u & 0x7f800000u) == 0u ? (u & 0x80000000u) : u);
+}
+
+float gmin(float a, float b) {
+	uint ua = floatBitsToUint(a), ub = floatBitsToUint(b);
+	return ((ua | ub) & 0x7fffffffu) == 0u ? uintBitsToFloat(ua | ub) : nmin(a, b);
+}
+
+float gmax(float a, float b) {
+	uint ua = floatBitsToUint(a), ub = floatBitsToUint(b);
+	return ((ua | ub) & 0x7fffffffu) == 0u ? uintBitsToFloat(ua & ub) : nmax(a, b);
+}
+
+float gmin3(float a, float b, float c) {
+	return gmin(gmin(a, b), c);
+}
+
+float gmax3(float a, float b, float c) {
+	return gmax(gmax(a, b), c);
+}
+
+int cvt_i32_f32(float x) {
+	if (isnan(x)) return 0;
+	if (x <= -2147483648.0) return -2147483648;
+	if (x >= 2147483648.0) return 2147483647;
+	return int(trunc(x));
+}
+
+int cvt_flr_i32_f32(float x) {
+	return cvt_i32_f32(floor(x));
+}
+
+uint cvt_u32_f32(float x) {
+	if (isnan(x) || x <= 0.0) return 0u;
+	if (x >= 4294967296.0) return 0xffffffffu;
+	return uint(trunc(x));
+}
+
+struct FmtDesc {
+	uint stride;
+	uint bytes_m1;
+	uint align_mask;
+	uint one_bits;
+	uint nfmt;
+	bool valid;
+	uint ch_sel[4];
+	uint ch_bits[4];
+	uint ch_shft[4];
+};
+
+FmtDesc decode_fmt(uint w6) {
+	FmtDesc fd;
+	fd.stride = bitfieldExtract(w6, 0, 14);
+	uint swz_pack = bitfieldExtract(w6, 21, 11);
+	uint fmt_id = bitfieldExtract(w6, 14, 7);
+	for (int c = 0; c < 4; c++) {
+		uint r = swz_pack % 6u;
+		swz_pack /= 6u;
+		fd.ch_sel[c] = (r >= 2u) ? (r + 2u) : r;
+	}
+	uint idx = fmt_id & 127u;
+	uint info = FMT_INFO[idx];
+	uint bits_p = FMT_BITS[idx];
+	uint shft_p = FMT_SHFT[idx];
+	fd.nfmt = FMT_NFMT[idx];
+	fd.valid = (info & 512u) != 0u;
+	uint ncomp = max(bitfieldExtract(info, 0, 3), 1u);
+	uint bsize = max(bitfieldExtract(info, 3, 5), 1u);
+	fd.bytes_m1 = bsize - 1u;
+	fd.align_mask = ~(min(bsize, 4u) - 1u);
+	fd.one_bits = (fd.nfmt == 1u || fd.nfmt == 2u) ? 1u : 0x3f800000u;
+	for (int c = 0; c < 4; c++) {
+		uint ci = (fd.ch_sel[c] & 3u) % ncomp;
+		fd.ch_bits[c] = max(bitfieldExtract(bits_p, int(ci * 6u), 6), 1u);
+		fd.ch_shft[c] = bitfieldExtract(shft_p, int(ci * 7u), 7);
+	}
+	return fd;
+}
+
+uint decode_fmt_ch(uvec4 raw, uint bit_off, FmtDesc fd, int c, bool in_bounds) {
+	uint sel = fd.ch_sel[c];
+	if (fd.valid && sel == 1u) return fd.one_bits;
+	if (!(fd.valid && sel >= 4u && in_bounds)) return 0u;
+	uint bpos = bit_off + fd.ch_shft[c];
+	uint wi = bpos >> 5u;
+	uint bi = bpos & 31u;
+	uint w_lo = (wi == 0u) ? raw.x : ((wi == 1u) ? raw.y : ((wi == 2u) ? raw.z : raw.w));
+	uint w_hi = (wi == 0u) ? raw.y : ((wi == 1u) ? raw.z : ((wi == 2u) ? raw.w : 0u));
+	uint val = (w_lo >> bi) | ((bi == 0u) ? 0u : (w_hi << (32u - bi)));
+	uint bw = fd.ch_bits[c];
+	uint uval = bitfieldExtract(val, 0, int(bw));
+	int sval = bitfieldExtract(int(uval), 0, int(bw));
+	uint max_u = 0xffffffffu >> (32u - bw);
+	uint out_u = (fd.nfmt == 7u && bw == 16u) ? floatBitsToUint(unpackHalf2x16(uval).x) : uval;
+	if (fd.nfmt == 2u) out_u = uint(sval);
+	if (fd.nfmt == 5u) out_u = floatBitsToUint(float(uval));
+	if (fd.nfmt == 6u) out_u = floatBitsToUint(float(sval));
+	if (fd.nfmt == 3u) out_u = floatBitsToUint(float(uval) / float(max_u));
+	if (fd.nfmt == 4u) out_u = floatBitsToUint(max(float(sval) / float(max_u >> 1u), -1.0));
+	return out_u;
+}
+
+vec4 load_fmt_xyzw(uint vidx, uint base2, FmtDesc fd) {
+	uint addr = vidx * fd.stride + base2;
+	uint clamped = min((addr >= base2) ? addr : BCAP, BCAP);
+	uint end_addr = clamped + fd.bytes_m1;
+	bool in_bounds = (end_addr >= clamped) && ((end_addr >> 2u) < buffers[2].d.length());
+	uint aligned = clamped & fd.align_mask;
+	uint dw = aligned >> 2u;
+	uint bit_off = (aligned & 3u) << 3u;
+	uvec4 raw = uvec4(
+		buffers[2].d[dw + 0u],
+		buffers[2].d[dw + 1u],
+		buffers[2].d[dw + 2u],
+		buffers[2].d[dw + 3u]
+	);
+	return vec4(
+		uintBitsToFloat(decode_fmt_ch(raw, bit_off, fd, 0, in_bounds)),
+		uintBitsToFloat(decode_fmt_ch(raw, bit_off, fd, 1, in_bounds)),
+		uintBitsToFloat(decode_fmt_ch(raw, bit_off, fd, 2, in_bounds)),
+		uintBitsToFloat(decode_fmt_ch(raw, bit_off, fd, 3, in_bounds))
+	);
+}
+
+// Project 3D point by 4x4 matrix stored in uniform_buffers[0] at cb0 + 0..15.
+vec4 mul_mvp(vec3 p, vec4 r0, vec4 r1, vec4 r2, vec4 r3) {
+	float x = fma(r0.x, p.x, fma(r0.y, p.y, fma(r0.z, p.z, r0.w)));
+	float y = fma(r1.x, p.x, fma(r1.y, p.y, fma(r1.z, p.z, r1.w)));
+	float z = fma(r2.x, p.x, fma(r2.y, p.y, fma(r2.z, p.z, r2.w)));
+	float w = fma(r3.x, p.x, fma(r3.y, p.y, fma(r3.z, p.z, r3.w)));
+	return vec4(x, y, z, w);
+}
+
+uint frustum_outcode(vec4 c) {
+	uint oc = (flushf(-c.y) <= flushf(-c.w)) ? 32u : 0u;
+	if (flushf(c.y) <= flushf(-c.w)) oc |= 16u;
+	if (flushf(c.x) <= flushf(-c.w)) oc |= 4u;
+	if (flushf(-c.x) <= flushf(-c.w)) oc |= 8u;
+	if (flushf(c.w) <= flushf(-c.z)) oc |= 1u;
+	if (flushf(c.w) <= flushf(c.z)) oc |= 2u;
+	return oc;
+}
+
+// Exact Cohen-Sutherland + Liang-Barsky clip matching RDNA 0x049c..0x0708 (and 3 copies).
+// Returns status: 1 = visible, 2 = culled.
+uint clip_frustum_seg(vec4 c0, uint oc0, vec4 c1, uint oc1, out vec4 o0, out vec4 o1) {
+	o0 = c0;
+	o1 = c1;
+	uint or_oc = oc0 | oc1;
+	uint and_oc = oc0 & oc1;
+	if (or_oc == 0u) return 1u;
+	if (and_oc != 0u) return 2u;
+	if (((oc0 & 1u) != 0u) || ((oc1 & 1u) != 0u)) return 2u;
+
+	float d0_l = c0.x + c0.w;
+	float d1_l = c1.x + c1.w;
+	float d0_r = c0.w - c0.x;
+	float d1_r = c1.w - c1.x;
+	float d0_t = c0.w - c0.y;
+	float d1_t = c1.w - c1.y;
+	float d0_b = c0.y + c0.w;
+	float d1_b = c1.y + c1.w;
+
+	float t0 = 0.0;
+	float t1 = 1.0;
+
+	if (0.0 > flushf(d1_l)) {
+		float den = (((-c1.x) + (-c1.w)) + c0.x) + c0.w;
+		t1 = gmin(1.0, (1.0 / flushf(den)) * d0_l);
+	} else if (0.0 > flushf(d0_l)) {
+		float den = (((-c1.x) + (-c1.w)) + c0.x) + c0.w;
+		t0 = gmax(0.0, (1.0 / flushf(den)) * d0_l);
+	}
+
+	if (0.0 > flushf(d1_r)) {
+		float den = (((-c0.x) + (-c1.w)) + c0.w) + c1.x;
+		t1 = gmin(t1, (1.0 / flushf(den)) * d0_r);
+	} else if (0.0 > flushf(d0_r)) {
+		float den = (((-c0.x) + (-c1.w)) + c0.w) + c1.x;
+		t0 = gmax(t0, (1.0 / flushf(den)) * d0_r);
+	}
+
+	if (0.0 > flushf(d1_t)) {
+		float den = (((-c0.y) + (-c1.w)) + c0.w) + c1.y;
+		t1 = gmin(t1, (1.0 / flushf(den)) * d0_t);
+	} else if (0.0 > flushf(d0_t)) {
+		float den = (((-c0.y) + (-c1.w)) + c0.w) + c1.y;
+		t0 = gmax(t0, (1.0 / flushf(den)) * d0_t);
+	}
+
+	if (0.0 > flushf(d1_b)) {
+		float den = (((-c1.y) + (-c1.w)) + c0.y) + c0.w;
+		t1 = gmin(t1, (1.0 / flushf(den)) * d0_b);
+	} else if (0.0 > flushf(d0_b)) {
+		float den = (((-c1.y) + (-c1.w)) + c0.y) + c0.w;
+		t0 = gmax(t0, (1.0 / flushf(den)) * d0_b);
+	}
+
+	if (!(flushf(t0) > flushf(t1))) {
+		vec4 dc = c1 - c0;
+		o0 = vec4(fma(t0, dc.x, c0.x), fma(t0, dc.y, c0.y), fma(t0, dc.z, c0.z), fma(t0, dc.w, c0.w));
+		o1 = vec4(fma(t1, dc.x, c0.x), fma(t1, dc.y, c0.y), fma(t1, dc.z, c0.z), fma(t1, dc.w, c0.w));
+		return 1u;
+	}
+	return 2u;
+}
+
+vec3 project_tile(vec4 c, float sx_scale, float sy_scale) {
+	float rw = 1.0 / flushf(c.w);
+	precise float ux = fma(0.5, rw * c.x, 0.5);
+	precise float uy = fma(-0.5, rw * c.y, 0.5);
+	return vec3(sx_scale * clamp(ux, 0.0, 1.0), sy_scale * clamp(uy, 0.0, 1.0), rw * c.z);
+}
+
+// 2D AABB slab clip of segment (p0, p1) against [xlo, xhi] x [ylo, yhi], updating z bounds.
+uint clip_tile_seg(vec3 p0, vec3 p1, float xlo, float xhi, float ylo, float yhi, inout float zmax, inout float zmin) {
+	float dx = p1.x - p0.x;
+	float t1 = 1.0;
+	float t0 = 0.0;
+	if (!(abs(dx) < FLT_MIN)) {
+		bool pos = 0.0 < flushf(dx);
+		float rdx = 1.0 / flushf(dx);
+		float b_hi = pos ? xhi : xlo;
+		float b_lo = pos ? xlo : xhi;
+		t1 = gmin(1.0, rdx * (b_hi - p0.x));
+		t0 = gmax(0.0, rdx * (b_lo - p0.x));
+	}
+	float dy = p1.y - p0.y;
+	if (!(abs(dy) < FLT_MIN)) {
+		bool pos = 0.0 < flushf(dy);
+		float rdy = 1.0 / flushf(dy);
+		float b_hi = pos ? yhi : ylo;
+		float b_lo = pos ? ylo : yhi;
+		t1 = gmin(t1, rdy * (b_hi - p0.y));
+		t0 = gmax(t0, rdy * (b_lo - p0.y));
+	}
+	float dz = p1.z - p0.z;
+	bool miss = flushf(t0) > flushf(t1);
+	float za = fma(t0, dz, p0.z);
+	float zb = fma(t1, dz, p0.z);
+	if (!miss) {
+		zmax = gmax3(zb, zmax, za);
+		zmin = gmin3(zb, zmin, za);
+		return 1u;
+	}
+	return 0u;
+}
+
+void main() {
+	const uint lid = gl_LocalInvocationID.x;
+	const uint gid = gl_WorkGroupID.x;
+	const uint gidx = (gid << 6u) + lid;
+
+	// Push constant unpacking (spv_eaa2e4314416a692_r237 lines 540-572, 722-796, 16498-17926).
+	const uint w0 = vsharp.w[0];
+	const uint w1 = vsharp.w[1];
+	const uint cb0 = (w0 & 255u) >> 2u;
+	const uint base1 = (w0 >> 8u) & 255u;
+	const uint base2 = (w0 >> 16u) & 255u;
+	const uint base3 = (w0 >> 24u) & 255u;
+	const uint base4 = w1 & 255u;
+	const uint base5 = (w1 >> 8u) & 255u;
+	const uint base6 = (w1 >> 16u) & 255u;
+	const uint base7 = (w1 >> 24u) & 255u;
+
+	const uint stride1 = (vsharp.w[2] >> 16u) & 16383u;
+	const uint stride3 = vsharp.w[3] & 16383u;
+	const uint stride4 = (vsharp.w[3] >> 16u) & 16383u;
+	const uint stride6 = (vsharp.w[4] >> 16u) & 16383u;
+	const FmtDesc fmt2 = decode_fmt(vsharp.w[6]);
+
+	// 0x0024..0x0064: load segment descriptor and broadcast lane 0's vertex index (Wave64 hazard #1).
+	const uint seg_cnt = uniform_buffers[0].d[cb0 + 16u];
+	const uint vtx_base = uniform_buffers[0].d[cb0 + 36u];
+	const uint vtx_cnt = uniform_buffers[0].d[cb0 + 37u];
+	const uint seg_clamped = min(seg_cnt - 1u, gidx);
+	const uint seg_desc = buffers[1].d[BIDX(seg_clamped * stride1 + base1, base1)];
+	const uint vtx_id = seg_clamped + (seg_desc & 0x000fffffu);
+
+	if (lid == 0u) {
+		sh_base_vtx = vtx_id;
+	}
+	barrier();
+	const uint s13 = sh_base_vtx;
+
+	// 0x006c..0x019c: cooperatively load 130 formatted vertices into shared memory (Wave64 hazard #2).
+	const vec3 pos_off = vec3(
+		uintBitsToFloat(uniform_buffers[0].d[cb0 + 40u]),
+		uintBitsToFloat(uniform_buffers[0].d[cb0 + 41u]),
+		uintBitsToFloat(uniform_buffers[0].d[cb0 + 42u])
+	);
+
+	const uint v9 = (lid << 1u) + s13;
+	vec4 va = vec4(0.0);
+	if (v9 - 1u < vtx_cnt) {
+		va = load_fmt_xyzw(vtx_base + (v9 - 1u), base2, fmt2);
+		va.xyz += pos_off;
+	}
+	sh_vtx[lid << 1u] = va;
+
+	vec4 vb = vec4(0.0);
+	if (v9 < vtx_cnt) {
+		vb = load_fmt_xyzw(vtx_base + v9, base2, fmt2);
+		vb.xyz += pos_off;
+	}
+	sh_vtx[(lid << 1u) + 1u] = vb;
+
+	if (lid < 2u) {
+		const uint v5 = s13 + 128u + lid;
+		vec4 vc = vec4(0.0);
+		if (v5 < vtx_cnt) {
+			vc = load_fmt_xyzw(vtx_base + v5, base2, fmt2);
+			vc.xyz += pos_off;
+		}
+		sh_vtx[128u + lid] = vc;
+	}
+	barrier();
+
+	uint emitted_any = 0u;
+
+	// 0x01ac..0x1994: active segment processing.
+	if (seg_desc != 0xffffffffu && gidx < seg_cnt) {
+		const uint rel = vtx_id - s13;
+		const vec4 P2 = sh_vtx[rel + 2u];
+		const vec4 P1 = sh_vtx[rel + 1u];
+		vec3 P3 = P2.xyz;
+		if (!(abs(P2.w) < FLT_MIN)) {
+			P3 = sh_vtx[rel + 3u].xyz;
+		}
+		vec3 P0 = P1.xyz;
+		if (!(abs(P1.w) < FLT_MIN)) {
+			P0 = sh_vtx[rel].xyz;
+		}
+
+		// 0x024c..0x0324: cubic spline tangents & point at t=0.25.
+		const float tension = 1.0 - uintBitsToFloat(uniform_buffers[0].d[cb0 + 30u]);
+		const vec3 m1 = (P2.xyz - P0) * tension;
+		const vec3 m2 = (P3 - P1.xyz) * tension;
+
+		const float c27_32 = uintBitsToFloat(0x3f580000u);  // 0.84375
+		const float c9_64 = uintBitsToFloat(0x3e100000u);   // 0.140625
+		const float cm3_64 = uintBitsToFloat(0xbd400000u);  // -0.046875
+		const float c5_32 = uintBitsToFloat(0x3e200000u);   // 0.15625
+		const float c1_8 = uintBitsToFloat(0x3e000000u);    // 0.125
+		const float cm1_8 = uintBitsToFloat(0xbe000000u);   // -0.125
+		const float c3_64 = uintBitsToFloat(0x3d400000u);   // 0.046875
+		const float cm9_64 = uintBitsToFloat(0xbe100000u);  // -0.140625
+
+		const vec3 Q1 = vec3(
+			fma(P2.x, c5_32, fma(m2.x, cm3_64, fma(m1.x, c9_64, c27_32 * P1.x))),
+			fma(P2.y, c5_32, fma(m2.y, cm3_64, fma(m1.y, c9_64, c27_32 * P1.y))),
+			fma(P2.z, c5_32, fma(m2.z, cm3_64, fma(m1.z, c9_64, c27_32 * P1.z)))
+		);
+		const vec3 Q2 = vec3(
+			fma(0.5, P1.x + P2.x, fma(m2.x, cm1_8, c1_8 * m1.x)),
+			fma(0.5, P1.y + P2.y, fma(m2.y, cm1_8, c1_8 * m1.y)),
+			fma(0.5, P1.z + P2.z, fma(m2.z, cm1_8, c1_8 * m1.z))
+		);
+		const vec3 Q3 = vec3(
+			fma(P2.x, c27_32, fma(m2.x, cm9_64, fma(m1.x, c3_64, c5_32 * P1.x))),
+			fma(P2.y, c27_32, fma(m2.y, cm9_64, fma(m1.y, c3_64, c5_32 * P1.y))),
+			fma(P2.z, c27_32, fma(m2.z, cm9_64, fma(m1.z, c3_64, c5_32 * P1.z)))
+		);
+
+		const vec4 mr0 = vec4(
+			uintBitsToFloat(uniform_buffers[0].d[cb0 + 0u]),
+			uintBitsToFloat(uniform_buffers[0].d[cb0 + 1u]),
+			uintBitsToFloat(uniform_buffers[0].d[cb0 + 2u]),
+			uintBitsToFloat(uniform_buffers[0].d[cb0 + 3u])
+		);
+		const vec4 mr1 = vec4(
+			uintBitsToFloat(uniform_buffers[0].d[cb0 + 4u]),
+			uintBitsToFloat(uniform_buffers[0].d[cb0 + 5u]),
+			uintBitsToFloat(uniform_buffers[0].d[cb0 + 6u]),
+			uintBitsToFloat(uniform_buffers[0].d[cb0 + 7u])
+		);
+		const vec4 mr2 = vec4(
+			uintBitsToFloat(uniform_buffers[0].d[cb0 + 8u]),
+			uintBitsToFloat(uniform_buffers[0].d[cb0 + 9u]),
+			uintBitsToFloat(uniform_buffers[0].d[cb0 + 10u]),
+			uintBitsToFloat(uniform_buffers[0].d[cb0 + 11u])
+		);
+		const vec4 mr3 = vec4(
+			uintBitsToFloat(uniform_buffers[0].d[cb0 + 12u]),
+			uintBitsToFloat(uniform_buffers[0].d[cb0 + 13u]),
+			uintBitsToFloat(uniform_buffers[0].d[cb0 + 14u]),
+			uintBitsToFloat(uniform_buffers[0].d[cb0 + 15u])
+		);
+
+		const float sx_scale = uintBitsToFloat(uniform_buffers[0].d[cb0 + 26u]);
+		const float sy_scale = uintBitsToFloat(uniform_buffers[0].d[cb0 + 27u]);
+
+		// Transform 5 spline points & clip 4 subsegments against frustum.
+		const vec4 C0 = mul_mvp(P1.xyz, mr0, mr1, mr2, mr3);
+		const vec4 C1 = mul_mvp(Q1, mr0, mr1, mr2, mr3);
+		const vec4 C2 = mul_mvp(Q2, mr0, mr1, mr2, mr3);
+		const vec4 C3 = mul_mvp(Q3, mr0, mr1, mr2, mr3);
+		const vec4 C4 = mul_mvp(P2.xyz, mr0, mr1, mr2, mr3);
+
+		const uint oc0 = frustum_outcode(C0);
+		const uint oc1 = frustum_outcode(C1);
+		const uint oc2 = frustum_outcode(C2);
+		const uint oc3 = frustum_outcode(C3);
+		const uint oc4 = frustum_outcode(C4);
+
+		vec4 s0a, s0b, s1a, s1b, s2a, s2b, s3a, s3b;
+		const uint st0 = clip_frustum_seg(C0, oc0, C1, oc1, s0a, s0b);
+		const uint st1 = clip_frustum_seg(C1, oc1, C2, oc2, s1a, s1b);
+		const uint st2 = clip_frustum_seg(C2, oc2, C3, oc3, s2a, s2b);
+		const uint st3 = clip_frustum_seg(C3, oc3, C4, oc4, s3a, s3b);
+
+		const vec3 t0a = project_tile(s0a, sx_scale, sy_scale);
+		const vec3 t0b = project_tile(s0b, sx_scale, sy_scale);
+		const vec3 t1a = project_tile(s1a, sx_scale, sy_scale);
+		const vec3 t1b = project_tile(s1b, sx_scale, sy_scale);
+		const vec3 t2a = project_tile(s2a, sx_scale, sy_scale);
+		const vec3 t2b = project_tile(s2b, sx_scale, sy_scale);
+		const vec3 t3a = project_tile(s3a, sx_scale, sy_scale);
+		const vec3 t3b = project_tile(s3b, sx_scale, sy_scale);
+
+		// 0x12c0..0x13a4: 2D tile bounding box over visible subsegments.
+		float min_x = uintBitsToFloat(0x477fff00u);
+		float min_y = uintBitsToFloat(0x477fff00u);
+		float max_x = uintBitsToFloat(0xc77fff00u);
+		float max_y = uintBitsToFloat(0xc77fff00u);
+
+		if (st0 != 2u) {
+			min_x = gmin3(min_x, t0a.x, t0b.x);
+			min_y = gmin3(min_y, t0a.y, t0b.y);
+			max_x = gmax3(max_x, t0a.x, t0b.x);
+			max_y = gmax3(max_y, t0a.y, t0b.y);
+		}
+		if (st1 != 2u) {
+			min_x = gmin3(t1b.x, min_x, t1a.x);
+			min_y = gmin3(t1b.y, min_y, t1a.y);
+			max_x = gmax3(t1b.x, max_x, t1a.x);
+			max_y = gmax3(t1b.y, max_y, t1a.y);
+		}
+		if (st2 != 2u) {
+			min_x = gmin3(t2b.x, min_x, t2a.x);
+			min_y = gmin3(t2b.y, min_y, t2a.y);
+			max_x = gmax3(t2b.x, max_x, t2a.x);
+			max_y = gmax3(t2b.y, max_y, t2a.y);
+		}
+		if (st3 != 2u) {
+			min_x = gmin3(t3b.x, min_x, t3a.x);
+			min_y = gmin3(t3b.y, min_y, t3a.y);
+			max_x = gmax3(t3b.x, max_x, t3a.x);
+			max_y = gmax3(t3b.y, max_y, t3a.y);
+		}
+
+		// 0x13b4..0x14c0: expand by pad, clamp to tile grid, prepare depth-slice constants & packed IDs.
+		const float pad_x = uintBitsToFloat(uniform_buffers[0].d[cb0 + 24u]);
+		const float pad_y = uintBitsToFloat(uniform_buffers[0].d[cb0 + 25u]);
+		const float near_d = uintBitsToFloat(uniform_buffers[0].d[cb0 + 28u]);
+		const float far_d = uintBitsToFloat(uniform_buffers[0].d[cb0 + 29u]);
+		const uint flags_w = uniform_buffers[0].d[cb0 + 19u];
+		const int grid_w = int(uniform_buffers[0].d[cb0 + 20u]);
+		const int grid_h = int(uniform_buffers[0].d[cb0 + 21u]);
+		const float lin_a = uintBitsToFloat(uniform_buffers[0].d[cb0 + 32u]);
+		const float lin_b = uintBitsToFloat(uniform_buffers[0].d[cb0 + 33u]);
+
+		const int x_start = max(0, min(grid_w, cvt_flr_i32_f32(min_x - pad_x)));
+		const int x_end = max(0, min(grid_w, cvt_i32_f32(ceil(pad_x + max_x))));
+		const int y_start = max(0, min(grid_h, cvt_flr_i32_f32(min_y - pad_y)));
+		const int y_end = max(0, min(grid_h, cvt_i32_f32(ceil(pad_y + max_y))));
+
+		const float inv_near = 1.0 / flushf(near_d);
+		const float log_ratio = uintBitsToFloat(0x3f317218u) * log2(flushf(far_d * inv_near));
+		const float inv_log_ratio = 1.0 / flushf(log_ratio);
+
+		const uint seg_lo20 = seg_desc & 0x000fffffu;
+		const uint out_w2 = (seg_desc & 0x0ff00000u) | ((flags_w << 28u) | seg_lo20);
+		const uint out_w3 = bitfieldExtract(flags_w, 4, 4) | ((seg_clamped + seg_lo20) << 4u);
+		const uint num_tiles = uint(grid_w) * uint(grid_h);
+		const bool any_vis = (st0 != 2u) || (st1 != 2u) || (st2 != 2u) || (st3 != 2u);
+
+		if (any_vis && y_start < y_end) {
+			for (int ty = y_start; ty < y_end; ty++) {
+				const float fy = float(ty);
+				const float ylo = fy - pad_y;
+				const float yhi = 1.0 + (pad_y + fy);
+				const uint row_off = uint(grid_w) * uint(ty);
+
+				for (int tx = x_start; tx < x_end; tx++) {
+					const float fx = float(tx);
+					const float xlo = fx - pad_x;
+					const float xhi = 1.0 + (pad_x + fx);
+
+					float zmax = uintBitsToFloat(0xff7fffffu);
+					float zmin = uintBitsToFloat(0x7f7fffffu);
+					uint hit = 0u;
+
+					if (st0 != 2u) hit |= clip_tile_seg(t0a, t0b, xlo, xhi, ylo, yhi, zmax, zmin);
+					if (st1 != 2u) hit |= clip_tile_seg(t1a, t1b, xlo, xhi, ylo, yhi, zmax, zmin);
+					if (st2 != 2u) hit |= clip_tile_seg(t2a, t2b, xlo, xhi, ylo, yhi, zmax, zmin);
+					if (st3 != 2u) hit |= clip_tile_seg(t3a, t3b, xlo, xhi, ylo, yhi, zmax, zmin);
+
+					const float hiz = texelFetch(image_3[0], ivec2(tx, ty), 0).x;
+					if (hit != 0u && flushf(zmax) >= flushf(hiz)) {
+						emitted_any = 1u;
+						const uint tile_idx = uint(tx) + row_off;
+
+						const float r_zmax = 1.0 / flushf(zmax - lin_b);
+						const float r_zmin = 1.0 / flushf(zmin - lin_b);
+						const float d_zmax = lin_a * r_zmax;
+						const float d_zmin = lin_a * r_zmin;
+						const float avg_d = (inv_near * fma(lin_a, r_zmin, d_zmax)) * 0.5;
+						const float slice_f = uintBitsToFloat(0x41b17218u) * (log2(flushf(avg_d)) * inv_log_ratio);
+						const uint slice = min(31u, cvt_u32_f32(slice_f));
+
+						const uint out_w0 = (tile_idx << 5u) + slice;
+						const uint b3_idx = BIDX(out_w0 * stride3 + base3, base3);
+						uint out_w1 = 0u;
+						if (b3_idx < buffers[3].d.length()) {
+							out_w1 = atomicAdd(buffers[3].d[b3_idx], 1u);
+							markStore(3u, b3_idx);
+						}
+
+						const uint b4_min_idx = BIDX((num_tiles * slice + tile_idx) * stride4 + base4, base4);
+						if (b4_min_idx < buffers[4].d.length()) {
+							atomicMin(buffers[4].d[b4_min_idx], floatBitsToUint(d_zmax));
+							markStore(4u, b4_min_idx);
+						}
+
+						const uint b4_max_idx = BIDX((num_tiles * (32u + slice) + tile_idx) * stride4 + base4, base4);
+						if (b4_max_idx < buffers[4].d.length()) {
+							atomicMax(buffers[4].d[b4_max_idx], floatBitsToUint(d_zmin));
+							markStore(4u, b4_max_idx);
+						}
+
+						// 0x18a4..0x1970: subgroup-coalesced append-buffer allocation (safe in divergent loop).
+						const uvec4 ball = subgroupBallot(true);
+						const uint sg_cnt = subgroupBallotBitCount(ball);
+						const uint sg_off = subgroupBallotExclusiveBitCount(ball);
+						uint base_slot = 0u;
+						if (subgroupElect()) {
+							const uint b5_idx = BIDX(base5, base5);
+							if (b5_idx < buffers[5].d.length()) {
+								base_slot = atomicAdd(buffers[5].d[b5_idx], sg_cnt);
+								markStore(5u, b5_idx);
+							}
+						}
+						const uint slot = subgroupBroadcastFirst(base_slot) + sg_off;
+
+						const uint b6_off = slot * stride6;
+						const uint i0 = BIDX(b6_off + 0u + base6, base6);
+						const uint i1 = BIDX(b6_off + 4u + base6, base6);
+						const uint i2 = BIDX(b6_off + 8u + base6, base6);
+						const uint i3 = BIDX(b6_off + 12u + base6, base6);
+						buffers[6].d[i0] = out_w0;
+						if (i0 < buffers[6].d.length()) markStore(6u, i0);
+						buffers[6].d[i1] = out_w1;
+						if (i1 < buffers[6].d.length()) markStore(6u, i1);
+						buffers[6].d[i2] = out_w2;
+						if (i2 < buffers[6].d.length()) markStore(6u, i2);
+						buffers[6].d[i3] = out_w3;
+						if (i3 < buffers[6].d.length()) markStore(6u, i3);
+					}
+				}
+			}
+		}
+	}
+
+	// 0x1998..0x19d4: 64-lane ballot of emitted_any -> lane 0 writes uvec2 to buffers[7] (Wave64 hazard #3).
+	sh_emit[lid] = emitted_any;
+	barrier();
+
+	if (lid == 0u) {
+		uint mask_lo = 0u;
+		uint mask_hi = 0u;
+		for (uint i = 0u; i < 32u; i++) {
+			if (sh_emit[i] != 0u) mask_lo |= (1u << i);
+			if (sh_emit[i + 32u] != 0u) mask_hi |= (1u << i);
+		}
+		const uint b7_off = gid << 3u;
+		const uint j0 = BIDX(b7_off + 0u + base7, base7);
+		const uint j1 = BIDX(b7_off + 4u + base7, base7);
+		buffers[7].d[j0] = mask_lo;
+		if (j0 < buffers[7].d.length()) markStore(7u, j0);
+		buffers[7].d[j1] = mask_hi;
+		if (j1 < buffers[7].d.length()) markStore(7u, j1);
+	}
+}

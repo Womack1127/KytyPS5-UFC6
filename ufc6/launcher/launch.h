@@ -1,0 +1,202 @@
+/* UFC 6 Launcher - backend interface. See launch.c. */
+#ifndef UFC6_LAUNCH_H
+#define UFC6_LAUNCH_H
+#include <windows.h>
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/* Settings tabs */
+enum {
+    LTAB_DISPLAY,
+    LTAB_GRAPHICS,
+    LTAB_AUDIO,
+    LTAB_CONTROLS,
+    LTAB_GAME,
+    LTAB_ADVANCED,
+    NLTABS
+};
+
+/* Control kinds for each LaunchOpt */
+enum {
+    LK_TOGGLE,      /* 0/1 switch (1 = On) */
+    LK_TOGGLE_INV,  /* 0/1 switch where stored 1 = patch removes feature (UI displays 0 as On, 1 as Off) */
+    LK_SEG,         /* segmented picker using vals[0..nvals-1] */
+    LK_SLIDER,      /* integer slider minVal..maxVal with stepVal and unit suffix */
+    LK_LANG,        /* console language picker (0..29) */
+    LK_COLOR,       /* DualSense lightbar color (0 = Default, else 0x01000000 | RRGGBB) */
+    LK_GPU          /* GPU adapter picker (0 = Auto, 1..N = enumerated adapter index + 1) */
+};
+
+/* Graphics presets */
+enum {
+    LPRE_LOW,
+    LPRE_MEDIUM,
+    LPRE_HIGH,
+    LPRE_ULTRA,
+    LPRE_CUSTOM,
+    NLPRESETS
+};
+
+/* Option indices (registry IDs are preserved for existing keys) */
+enum {
+    /* Display */
+    LO_WINDOW,
+    LO_WINSIZE,
+    LO_OUTPUT,
+    LO_RES,
+    LO_FPS,
+    LO_PRESENT,
+    LO_HDR,
+    LO_GPU,
+    /* Graphics */
+    LO_PRO,
+    LO_DLSS,
+    LO_SHADOWQ,
+    LO_CROWD,
+    LO_DOF,
+    LO_BLUR,
+    LO_FILM_GRAIN,
+    LO_FILM_FILMIC,
+    LO_FILM_VIGNETTE,
+    LO_FILM_DIRT,
+    LO_FXAA,
+    LO_TUNED,
+    /* Audio */
+    LO_AUDIO_MASTER,
+    LO_AUDIO_MAIN,
+    LO_AUDIO_MUSIC,
+    LO_AUDIO_PAD,
+    /* Controls */
+    LO_DUALSENSE,
+    LO_CTRL_VIB,
+    LO_CTRL_VOL,
+    LO_CTRL_COLOR,
+    /* Game */
+    LO_LANG,
+    LO_INTRO,
+    LO_UNLOCK,
+    LO_TROPHY,
+    /* Advanced */
+    LO_ENGINE,
+    LO_OVERLAY,
+    LO_DIAG,
+    LO_ASYNC_PIPE,
+    LO_SHADER_PRE,
+    LO_X20,
+    NLOPTS
+};
+
+typedef struct {
+    const char *id;                  /* registry value suffix: "launch.<id>" */
+    const wchar_t *name;
+    const wchar_t *note;
+    const wchar_t *impact;           /* optional performance hint, e.g. L"Performance: High", or NULL */
+    unsigned char tab;               /* LTAB_* */
+    unsigned char kind;              /* LK_* */
+    unsigned char sure;              /* 1 = verified in-game, 0 = Experimental badge */
+    int def;                         /* default stored value */
+    int minVal, maxVal, stepVal;     /* for LK_SLIDER */
+    unsigned char nvals;             /* for LK_SEG */
+    const wchar_t *vals[5];
+} LaunchOpt;
+
+typedef struct {
+    wchar_t runDir[MAX_PATH];        /* folder with kyty_emulator*.exe & portheon-patch.json */
+    wchar_t gameDir[MAX_PATH];       /* folder with eboot.bin & sce_sys\ */
+    wchar_t dlssDir[MAX_PATH];       /* KYTY_DLSS_DIR (needed when PS5 Pro mode is On) */
+    wchar_t shaderDir[MAX_PATH];     /* KYTY_SHADER_REPLACE (needed when Optimized shaders is On) */
+    wchar_t x20Dir[MAX_PATH];        /* EasySMX X20 suite root (contains .venv\Scripts\python.exe & x20_daemon\) */
+    wchar_t userName[32];            /* --user-name (1..16 UTF-8 bytes) */
+} LaunchConfig;
+
+enum {
+    LPATH_RUN,
+    LPATH_GAME,
+    LPATH_DLSS,
+    LPATH_SHADERS,
+    LPATH_X20,
+    NLPATHS
+};
+
+typedef struct {
+    int ok;                          /* 1 if all required paths are valid and ready to launch */
+    int itemOk[NLPATHS];             /* 1 = valid, 0 = missing/invalid, 2 = optional (feature off) */
+    wchar_t itemMsg[NLPATHS][160];   /* short per-path status message */
+    wchar_t summary[260];            /* single-line blocker message if !ok */
+} LaunchPathStatus;
+
+typedef struct {
+    wchar_t timestamp[64];           /* human-readable last launch time, or empty */
+    wchar_t logFile[MAX_PATH];       /* full path to last play log, or empty */
+    wchar_t logName[96];             /* short filename of last play log */
+    int exitKnown;                   /* 1 = the last game has ended and exitCode is its exit code (0 = closed normally) */
+    DWORD exitCode;
+} LaunchSession;
+
+#define MAX_GPUS 4
+typedef struct {
+    int count;
+    wchar_t names[MAX_GPUS][128];
+} LaunchGpuList;
+
+extern const LaunchOpt LOPTS[NLOPTS];
+extern const wchar_t *LTAB_NAME[NLTABS];
+extern const wchar_t *LPRESET_NAME[NLPRESETS];
+extern const wchar_t *LLANG_NAME[30];
+
+/* Settings persistence & migration */
+void LaunchLoad(int *v, LaunchConfig *cfg);
+void LaunchFirstRun(int *v, const LaunchConfig *cfg);   /* public build: picks starting graphics once */
+void LaunchSave(int opt, int value);
+void LaunchSavePath(int which, const wchar_t *path);
+void LaunchSaveUserName(const wchar_t *name);
+void LaunchDetectDefaultPaths(LaunchConfig *cfg, int overwriteExisting);
+
+/* Defaults & graphics presets */
+int  LaunchDetectPreset(const int *v);
+void LaunchApplyPreset(int preset, int *v, int save);
+void LaunchRestoreTabDefaults(int tab, int *v, LaunchConfig *cfg, int save);
+void LaunchRestoreAllDefaults(int *v, LaunchConfig *cfg, int save);
+
+/* Validation, GPUs, sessions, launching */
+void LaunchValidatePaths(const int *v, const LaunchConfig *cfg, LaunchPathStatus *st);
+void LaunchEnumGpus(LaunchGpuList *out);
+void LaunchGetLastSession(LaunchSession *out);
+int  LaunchStart(const int *v, const LaunchConfig *cfg, wchar_t *msg, int n);
+int  LaunchRunning(void);
+void LaunchOpenLogs(const LaunchConfig *cfg);
+void LaunchOpenLastLog(void);
+/* Problem report: _Reports\UFC6-Report-<time>.zip with PC info, settings and the last game's log (user and PC
+   names removed), then opens the GitHub issue form, prefilled. extra = more report lines (launcher version, cheats).
+   open = 0 (script tests): opens nothing and writes the issue link to _Reports\_issue_url.txt. */
+int  LaunchMakeReport(const int *v, const LaunchConfig *cfg, const wchar_t *extra, int open, wchar_t *msg, int n);
+void LaunchFormatSummary(const int *v, wchar_t *out, int n);
+int  LaunchSelfTest(void);
+int  LaunchOptHidden(int opt);       /* 1 = not shown in this build (public build: engine choice, X20) */
+
+/* EasySMX X20 enhancement daemon */
+enum {
+    X20_STOPPED,
+    X20_RUNNING,
+    X20_NOT_FOUND,
+    X20_EXITED
+};
+
+typedef struct {
+    int state;                       /* X20_* */
+    DWORD exitCode;                  /* valid when state == X20_EXITED */
+    wchar_t logFile[MAX_PATH];       /* full path to latest _x20.log, or empty */
+} X20Status;
+
+int  X20ValidateDir(const wchar_t *x20Dir);
+int  X20Start(const LaunchConfig *cfg, wchar_t *msg, int n);
+void X20Stop(void);
+void X20GetStatus(const LaunchConfig *cfg, X20Status *out);
+void X20OpenLog(void);
+int  X20RunBleTest(const LaunchConfig *cfg, char *outBuf, int outCap, DWORD *exitCode, int *timedOut);
+
+#ifdef __cplusplus
+}
+#endif
+#endif

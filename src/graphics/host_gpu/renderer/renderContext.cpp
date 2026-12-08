@@ -5,6 +5,8 @@
 #include "common/logging/log.h"
 #include "common/profiler.h"
 #include "common/switches.h"
+#include "graphics/frameCapture.h"
+#include "graphics/frameReplay.h"
 #include "graphics/guest_gpu/graphicsRun.h"
 #include "graphics/host_gpu/renderer/debug.h"
 #include "graphics/host_gpu/renderer/drainStats.h"
@@ -32,14 +34,20 @@ RenderContext::RenderContext(GraphicContext& graphics)
 	if (Config::AsyncSubmitEnabled()) {
 		// vkQueueSubmit was about 40% of Thread_Gpu in Astro Bot; a queue thread takes it over.
 		m_command_scheduler.EnableAsyncSubmit();
+		// KYTY_ASYNC_QUEUE=1 (when the device has the queues for it, see VulkanCreateDevice).
+		m_command_scheduler.EnableAsyncQueue();
 	}
 	m_texture_cache.on_bindless_unregister = [this](ImageId id) {
 		m_bindless_table.OnImageUnregistered(id);
 	};
 	m_pipeline_cache.OnContextReady();
+	FrameCapture::Install(this);
+	FrameReplay::Install(this);
 }
 
 RenderContext::~RenderContext() {
+	FrameReplay::Install(nullptr);
+	FrameCapture::Install(nullptr);
 	ShutdownGpu();
 	m_command_scheduler.Shutdown();
 }
@@ -82,6 +90,15 @@ bool RenderContext::HandleFault(PageFaultAccess access, uint64_t fault_vaddr) no
 		return false;
 	}
 	const bool gpu_thread = GuestGpu::IsGpuThread();
+	if (FrameCapture::IsActive()) [[unlikely]] {
+		// The capture's own write watcher: lifted, the write goes on (another watcher faults again).
+		if (access == PageFaultAccess::Write && FrameCapture::OnWriteFault(fault_vaddr)) {
+			return true;
+		}
+		if (!gpu_thread && m_buffer_cache.IsPageGpuDirtyHint(fault_vaddr)) {
+			FrameCapture::OnGpuReadback(fault_vaddr, access == PageFaultAccess::Write);
+		}
+	}
 	struct SiteTimer {
 		bool                                  enabled;
 		bool                                  write;
@@ -126,6 +143,9 @@ bool RenderContext::InvalidateMemory(uint64_t vaddr, uint64_t size) {
 	if (!IsMapped(vaddr, size)) {
 		return false;
 	}
+	if (FrameCapture::IsArmedOrActive()) [[unlikely]] {
+		FrameCapture::OnHostWrite(vaddr, size);
+	}
 	DrainStats::ReasonScope reason(DrainStats::Reason::KernelInvalidate);
 	RecordUpload(UploadSource::Kernel, vaddr, size);
 	m_buffer_cache.InvalidateMemory(vaddr, size);
@@ -143,10 +163,15 @@ bool RenderContext::IsMapped(uint64_t vaddr, uint64_t size) const noexcept {
 }
 
 void RenderContext::MapMemory(uint64_t vaddr, uint64_t size) {
-	std::lock_guard lock(m_mapped_ranges_mutex);
-	m_mapped_ranges.Add(vaddr, size);
-	m_buffer_cache.PublishBdaHints(vaddr, size);
-	AdvanceBdaEpoch();
+	{
+		std::lock_guard lock(m_mapped_ranges_mutex);
+		m_mapped_ranges.Add(vaddr, size);
+		m_buffer_cache.PublishBdaHints(vaddr, size);
+		AdvanceBdaEpoch();
+	}
+	if (FrameCapture::IsArmedOrActive()) [[unlikely]] {
+		FrameCapture::OnMap(vaddr, size);
+	}
 }
 
 // KYTY_UNMAP_SKIP_DRAIN=1: an unmap of memory no buffer or image owns skips the GPU drain
@@ -171,6 +196,9 @@ void RenderContext::UnmapMemory(uint64_t vaddr, uint64_t size) {
 			return;
 		}
 	}
+	if (FrameCapture::IsArmedOrActive()) [[unlikely]] {
+		FrameCapture::OnUnmap(vaddr, size);
+	}
 	if (CommandScheduler::InDeferredOperation()) {
 		EXIT("unsupported memory unmap from an asynchronous GPU completion, "
 		     "addr=0x%016" PRIx64 " size=0x%016" PRIx64 "\n",
@@ -180,10 +208,41 @@ void RenderContext::UnmapMemory(uint64_t vaddr, uint64_t size) {
 		DrainStats::ReasonScope reason(DrainStats::Reason::Unmap);
 		// Check cache ownership on the GPU thread. Guest-memory callbacks can still
 		// access a range with no cached data, so they must finish before it is unmapped.
-		if (m_command_scheduler.Active() &&
-		    (!UnmapSkipDrainEnabled() || m_buffer_cache.IsRegionRegistered(vaddr, size) ||
-		     m_texture_cache.IsRegionRegistered(vaddr, size) ||
-		     m_command_scheduler.HasPendingPriorityOperations())) {
+		bool drain = m_command_scheduler.Active() &&
+		             (!UnmapSkipDrainEnabled() || m_buffer_cache.IsRegionRegistered(vaddr, size) ||
+		              m_texture_cache.IsRegionRegistered(vaddr, size) ||
+		              m_command_scheduler.HasPendingPriorityOperations());
+		// KYTY_UNMAP_DRAIN_NEEDED=1 (with KYTY_UNMAP_SKIP_DRAIN=1): cached memory drains only when
+		// the GPU wrote it or still has to publish it: GPU-written buffer bytes or a download in
+		// flight, images the GPU writes (targets, storage) or downloads, or pending priority
+		// operations (as KytyPS5-GTA). Queued GPU work reads only host copies, and the buffers and
+		// images freed here are destroyed two ticks later (DeleteBuffer, DeleteImage), after that
+		// work. ~40 drains a second at 3-5 ms cost the title fights 3-5 ms a frame (2026-12-04).
+		// KYTY_DEBUG_AB=unmapdrain alternates with the rule above.
+		static const bool needed_rule = [] {
+			const char* text = KYTY_GETENV("KYTY_UNMAP_DRAIN_NEEDED");
+			return text != nullptr && std::strcmp(text, "1") == 0;
+		}();
+		static const bool ab = AbSelected("unmapdrain");
+		if (drain && needed_rule && UnmapSkipDrainEnabled() && !(ab && AbFeatureOff())) {
+			const bool buffers = m_buffer_cache.UnmapNeedsDrain(vaddr, size);
+			const bool images  = !buffers && !m_texture_cache.OnlyCpuWrittenImages(vaddr, size);
+			const bool pending = !buffers && !images && m_command_scheduler.HasPendingPriorityOperations();
+			drain              = buffers || images || pending;
+			// One line every 2000 cached unmaps: why they drained.
+			static std::atomic<uint64_t> counts[4] {};
+			counts[buffers ? 0 : images ? 1 : pending ? 2 : 3].fetch_add(1, std::memory_order_relaxed);
+			if (const auto n = counts[0] + counts[1] + counts[2] + counts[3]; n % 2000 == 0) {
+				std::printf("unmap-drain: %llu cached unmaps: drained buffers=%llu images=%llu priority=%llu, "
+				            "skipped=%llu\n",
+				            static_cast<unsigned long long>(n), static_cast<unsigned long long>(counts[0].load()),
+				            static_cast<unsigned long long>(counts[1].load()),
+				            static_cast<unsigned long long>(counts[2].load()),
+				            static_cast<unsigned long long>(counts[3].load()));
+				std::fflush(stdout);
+			}
+		}
+		if (drain) {
 			const auto tick = m_command_scheduler.CurrentTick();
 			m_command_scheduler.Finish();
 			m_command_scheduler.WaitPriorityOperations(tick);
@@ -415,10 +474,18 @@ void RenderContext::TickFrame() {
 	m_buffer_cache.TickFrame();
 }
 
-void RenderContext::RunGarbageCollector() {
-	if (m_fault_process_pending) {
+void RenderContext::RunGarbageCollector(bool on_flip) {
+	static const bool scan_on_flip = [] {
+		const char* text = KYTY_GETENV("KYTY_FAULT_SCAN_ON_FLIP");
+		return text == nullptr || text[0] != '0';
+	}();
+	static const bool ab = AbSelected("faultflip");
+	const bool        coalesce = scan_on_flip && !(ab && AbFeatureOff());
+	if (m_fault_process_pending && (!coalesce || on_flip)) {
 		m_fault_process_pending = false;
 		m_buffer_cache.ProcessFaultBuffer();
+	} else {
+		m_command_scheduler.PopPendingOperations(false);
 	}
 	m_texture_cache.ProcessDownloadImages();
 	m_texture_cache.RunGarbageCollector();

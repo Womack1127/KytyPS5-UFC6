@@ -7,6 +7,7 @@
 #include <map>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace Libs::Graphics::ShaderRecompiler::IR {
@@ -19,9 +20,8 @@ bool IsSelect(ValueOpcode op) {
 
 // Reads another lane's value (or neighbouring lanes, for implicit derivatives), or merges control
 // flow: what an inactive lane holds must not reach it.
-bool IsBarrierToSinking(ValueOpcode op) {
+bool IsBarrierToSinking(ValueOpcode op, bool is_compute) {
 	switch (op) {
-		case ValueOpcode::Phi:
 		case ValueOpcode::Ballot:
 		case ValueOpcode::ReadFirstLane:
 		case ValueOpcode::ReadLane:
@@ -33,16 +33,38 @@ bool IsBarrierToSinking(ValueOpcode op) {
 		case ValueOpcode::DppMoveU32:
 		case ValueOpcode::DppUpdateU32:
 		case ValueOpcode::WqmU64:
-		case ValueOpcode::ImageSampleRaw:
-		case ValueOpcode::ImageGatherRaw:
 		case ValueOpcode::ImageQueryLod: return true;
+		case ValueOpcode::ImageSampleRaw: return !is_compute;
 		default: return false;
 	}
 }
 
+// Returns true if inner == true implies outer == true (so !outer => !inner).
+bool ImpliesExec(const Value& inner, const Value& outer, int depth = 8) {
+	const auto a = inner.Resolve();
+	const auto b = outer.Resolve();
+	if (a == b) return true;
+	if (depth <= 0 || a.IsImmediate()) return false;
+	const auto* inst = a.TryInstruction();
+	if (inst == nullptr) return false;
+	if (inst->GetOpcode() == ValueOpcode::LogicalAnd) {
+		return ImpliesExec(inst->Arg(0), b, depth - 1) ||
+		       ImpliesExec(inst->Arg(1), b, depth - 1);
+	}
+	if (inst->GetOpcode() == ValueOpcode::SelectU1 && inst->Arg(2).IsImmediate() &&
+	    !inst->Arg(2).U1()) {
+		return ImpliesExec(inst->Arg(0), b, depth - 1) ||
+		       ImpliesExec(inst->Arg(1), b, depth - 1);
+	}
+	return false;
+}
+
 class Sinking {
 public:
+	explicit Sinking(bool is_compute) : m_is_compute(is_compute) {}
+
 	ExecSelectSinkingStats Run(const BlockList& blocks) {
+		InitCfgAnalysis(blocks);
 		std::vector<Inst*> selects;
 		for (auto* block: blocks) {
 			for (auto& inst: *block) {
@@ -60,12 +82,120 @@ public:
 	}
 
 private:
+	void InitCfgAnalysis(const BlockList& blocks) {
+		const size_t n = blocks.size();
+		m_num_blocks   = n;
+		m_block_idx.clear();
+		if (n == 0) return;
+		for (size_t i = 0; i < n; i++) {
+			m_block_idx[blocks[i]] = i;
+		}
+		// Reachability from entry (blocks[0]).
+		std::vector<uint8_t> reachable(n, 0);
+		{
+			std::vector<size_t> work {0};
+			reachable[0] = 1;
+			while (!work.empty()) {
+				const size_t cur = work.back();
+				work.pop_back();
+				for (const auto* succ: blocks[cur]->ImmSuccessors()) {
+					if (const auto it = m_block_idx.find(succ);
+					    it != m_block_idx.end() && !reachable[it->second]) {
+						reachable[it->second] = 1;
+						work.push_back(it->second);
+					}
+				}
+			}
+		}
+		// Iterative dominator bit-matrix: m_dom[i * n + j] == 1 iff block j dominates block i.
+		m_dom.assign(n * n, 0);
+		for (size_t i = 0; i < n; i++) {
+			if (i == 0) {
+				m_dom[0] = 1;
+			} else if (reachable[i]) {
+				std::fill_n(&m_dom[i * n], n, uint8_t {1});
+			} else {
+				m_dom[i * n + i] = 1;
+			}
+		}
+		bool changed = true;
+		while (changed) {
+			changed = false;
+			for (size_t i = 1; i < n; i++) {
+				if (!reachable[i]) continue;
+				std::vector<uint8_t> next(n, 1);
+				bool                 any_pred = false;
+				for (const auto* pred: blocks[i]->ImmPredecessors()) {
+					const auto it = m_block_idx.find(pred);
+					if (it == m_block_idx.end() || !reachable[it->second]) continue;
+					any_pred = true;
+					const size_t p = it->second;
+					for (size_t k = 0; k < n; k++) {
+						next[k] &= m_dom[p * n + k];
+					}
+				}
+				if (!any_pred) {
+					std::fill(next.begin(), next.end(), uint8_t {0});
+				}
+				next[i] = 1;
+				for (size_t k = 0; k < n; k++) {
+					if (m_dom[i * n + k] != next[k]) {
+						m_dom[i * n + k] = next[k];
+						changed          = true;
+					}
+				}
+			}
+		}
+		// Precompute pairwise reachability m_reach[from * n + to] to verify loop invariance.
+		m_reach.assign(n * n, 0);
+		for (size_t src = 0; src < n; src++) {
+			std::vector<size_t> work;
+			for (const auto* succ: blocks[src]->ImmSuccessors()) {
+				if (const auto it = m_block_idx.find(succ);
+				    it != m_block_idx.end() && !m_reach[src * n + it->second]) {
+					m_reach[src * n + it->second] = 1;
+					work.push_back(it->second);
+				}
+			}
+			while (!work.empty()) {
+				const size_t cur = work.back();
+				work.pop_back();
+				for (const auto* succ: blocks[cur]->ImmSuccessors()) {
+					if (const auto it = m_block_idx.find(succ);
+					    it != m_block_idx.end() && !m_reach[src * n + it->second]) {
+						m_reach[src * n + it->second] = 1;
+						work.push_back(it->second);
+					}
+				}
+			}
+		}
+	}
+
+	bool ExecInvariantAtPhi(const Block* exec_block, const Block* phi_block) const {
+		if (exec_block == nullptr || phi_block == nullptr || exec_block == phi_block) return false;
+		const auto it_e = m_block_idx.find(exec_block);
+		const auto it_p = m_block_idx.find(phi_block);
+		if (it_e == m_block_idx.end() || it_p == m_block_idx.end()) return false;
+		const size_t e = it_e->second;
+		const size_t p = it_p->second;
+		return m_dom[p * m_num_blocks + e] != 0 && m_reach[p * m_num_blocks + e] == 0;
+	}
+
 	// Whether whatever an inactive lane computes into `value` is discarded by every consumer,
 	// directly or further on. `value` is computed from a sunk select, not the select itself.
 	bool Discarded(Inst& value, const Value& exec) {
 		const auto key = std::make_pair(&value, exec.TryInstruction());
 		if (const auto found = m_memo.find(key); found != m_memo.end()) return found->second;
-		m_memo[key] = false; // a cycle needs a phi, which is refused anyway
+		if (m_in_progress.contains(key)) {
+			m_used_cycle = true;
+			return true;
+		}
+		if (m_dfs_depth == 0) {
+			m_used_cycle = false;
+			m_tentative.clear();
+		}
+		m_dfs_depth++;
+		m_in_progress.insert(key);
 		bool ok = true;
 		for (const auto& use: value.Uses()) {
 			if (!UseDiscards(use, exec, /*select_itself=*/false)) {
@@ -73,7 +203,23 @@ private:
 				break;
 			}
 		}
-		m_memo[key] = ok;
+		m_in_progress.erase(key);
+		m_dfs_depth--;
+		if (!m_used_cycle) {
+			m_memo[key] = ok;
+		} else if (m_dfs_depth == 0) {
+			if (ok) {
+				m_memo[key] = true;
+				for (const auto& t: m_tentative) {
+					m_memo[t] = true;
+				}
+			} else {
+				m_memo[key] = false;
+			}
+			m_tentative.clear();
+		} else if (ok) {
+			m_tentative.push_back(key);
+		}
 		return ok;
 	}
 
@@ -83,18 +229,24 @@ private:
 		auto&      user = *use.user;
 		const auto op   = user.GetOpcode();
 		if (user.Parent() == nullptr) return Refuse("planning", user);
-		if (IsBarrierToSinking(op)) return Refuse(select_itself ? "direct" : "derived", user);
-		if (IsSelect(op) && SameExec(user.Arg(0), exec)) {
-			// Inactive lanes take the false operand: the true one is free, the false one is the
-			// select itself (rewritten to its old value) and nothing derived from it.
-			if (use.operand == 1 || (use.operand == 2 && select_itself)) return true;
-			return Refuse("derived-false-operand", user);
+		if (op == ValueOpcode::Phi) {
+			const auto* exec_inst = exec.TryInstruction();
+			if (exec_inst == nullptr || !ExecInvariantAtPhi(exec_inst->Parent(), user.Parent())) {
+				return Refuse(select_itself ? "direct-phi" : "derived-phi", user);
+			}
+			return Discarded(user, exec);
+		}
+		if (IsBarrierToSinking(op, m_is_compute)) return Refuse(select_itself ? "direct" : "derived", user);
+		if (IsSelect(op)) {
+			if (use.operand == 1 && ImpliesExec(user.Arg(0), exec)) return true;
+			if (use.operand == 2 && select_itself && SameExec(user.Arg(0), exec)) return true;
+			if (SameExec(user.Arg(0), exec)) return Refuse("derived-false-operand", user);
 		}
 		if (user.MayHaveSideEffects()) {
 			// Memory operations carry their EXEC as the last operand.
 			const auto last = user.NumArgs() - 1;
 			if (user.NumArgs() > 1 && use.operand != last && user.Arg(last).GetType() == Type::U1 &&
-			    SameExec(user.Arg(last), exec)) {
+			    ImpliesExec(user.Arg(last), exec)) {
 				return true;
 			}
 			return Refuse("side-effect", user);
@@ -148,16 +300,25 @@ private:
 		}
 	};
 
+	std::unordered_map<const Block*, size_t>                    m_block_idx;
+	size_t                                                      m_num_blocks = 0;
+	std::vector<uint8_t>                                        m_dom;
+	std::vector<uint8_t>                                        m_reach;
 	std::unordered_map<std::pair<Inst*, Inst*>, bool, PairHash> m_memo;
+	std::unordered_set<std::pair<Inst*, Inst*>, PairHash>       m_in_progress;
+	std::vector<std::pair<Inst*, Inst*>>                        m_tentative;
+	uint32_t                                                    m_dfs_depth  = 0;
+	bool                                                        m_used_cycle = false;
 	ExecSelectSinkingStats                                      m_stats;
+	const bool m_is_compute = false;
 	const bool m_report = KYTY_GETENV("KYTY_DEBUG_SINK_REASONS") != nullptr;
 	std::map<std::string, uint32_t> m_reasons;
 };
 
 } // namespace
 
-ExecSelectSinkingStats SinkExecSelects(const BlockList& blocks) {
-	return Sinking().Run(blocks);
+ExecSelectSinkingStats SinkExecSelects(const BlockList& blocks, bool is_compute) {
+	return Sinking(is_compute).Run(blocks);
 }
 
 } // namespace Libs::Graphics::ShaderRecompiler::IR

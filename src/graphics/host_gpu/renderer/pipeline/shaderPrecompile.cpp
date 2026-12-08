@@ -12,7 +12,7 @@ namespace Libs::Graphics::ShaderPrecompile {
 namespace {
 
 constexpr std::array<uint8_t, 8> Magic {'K', 'Y', 'T', 'Y', 'S', 'H', 'D', 'R'};
-constexpr uint32_t               FormatVersion  = 9; // 9: pixel target_half_float_mask, image clamp_half_float; 4: vertex buffer_index, pixel alpha_blend_source_remap; 5: pixel alpha_blend_source; 6: bindless images; 7: pixel id_buffer_slot; 8: compute float_mode and lds_storage, mesh fast_launch, indirect buffers.
+constexpr uint32_t               FormatVersion  = 10; // 10: pixel ps_perspective_sample_vgpr, ps_front_face_all_bits; 9:pixel target_half_float_mask, image clamp_half_float; 4: vertex buffer_index, pixel alpha_blend_source_remap; 5: pixel alpha_blend_source; 6: bindless images; 7: pixel id_buffer_slot; 8: compute float_mode and lds_storage, mesh fast_launch, indirect buffers.
 constexpr uint32_t               MaxCodeWords   = 256u * 1024u;
 constexpr uint32_t               MaxRecordBytes = 4u * 1024u * 1024u;
 constexpr uint64_t               MaxFileBytes   = 256u * 1024u * 1024u;
@@ -173,6 +173,8 @@ void Fields(Archive& a, ShaderPixelInputInfo& i) {
 	  i.ps_ancillary, i.ps_no_perspective, i.ps_pixel_kill_enable, i.ps_depth_export_enable,
 	  i.ps_sample_mask_export_enable, i.ps_sample_shading, i.dual_source_blending, i.ps_early_z,
 	  i.ps_execute_on_noop, i.alpha_blend_source, i.id_buffer_slot, i.target_half_float_mask);
+	// Both are part of the program key; without them a replayed module never matches a live lookup.
+	a(i.ps_perspective_sample_vgpr, i.ps_front_face_all_bits);
 }
 
 template <typename Archive>
@@ -267,7 +269,8 @@ bool Valid(const PermutationRecord& r) {
 		       (i->ps_perspective_center_vgpr == UINT32_MAX ||
 		        i->ps_perspective_center_vgpr < 255u) &&
 		       (i->ps_perspective_centroid_vgpr == UINT32_MAX ||
-		        i->ps_perspective_centroid_vgpr < 255u);
+		        i->ps_perspective_centroid_vgpr < 255u) &&
+		       (i->ps_perspective_sample_vgpr == UINT32_MAX || i->ps_perspective_sample_vgpr < 255u);
 	}
 	const auto& i = std::get<ShaderComputeInputInfo>(r.info);
 	return r.stage == ShaderType::Compute && i.wave_size == r.wave_size &&
@@ -327,7 +330,8 @@ bool Decode(std::span<const uint8_t> bytes, PermutationRecord& record) {
 }
 
 std::vector<PermutationRecord> Journal::Open(const std::filesystem::path& path,
-                                             std::string_view             key) {
+                                             std::string_view key, bool* carried) {
+	if (carried != nullptr) *carried = false;
 	Close();
 	m_out.clear();
 	m_count = 0;
@@ -380,6 +384,11 @@ std::vector<PermutationRecord> Journal::Open(const std::filesystem::path& path,
 		m_out.open(path, std::ios::binary | std::ios::app);
 		m_bytes = accepted;
 	} else {
+		// The records hold guest code, not translations: a new build can translate them again.
+		if (!ec && carried != nullptr) {
+			records = ReadJournal(path);
+			*carried = !records.empty();
+		}
 		ec.clear();
 		if (!path.parent_path().empty())
 			std::filesystem::create_directories(path.parent_path(), ec);
@@ -396,7 +405,7 @@ std::vector<PermutationRecord> Journal::Open(const std::filesystem::path& path,
 		}
 		m_bytes = header.bytes.size();
 	}
-	m_count = records.size();
+	m_count = compatible ? records.size() : 0;
 	return records;
 }
 

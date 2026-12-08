@@ -1,0 +1,1227 @@
+#version 460
+// Hand-written replacement for UFC 6 compute shader 049c677f85fc3962 (deferred PBR lighting resolve).
+// Matches spv_049c677f85fc3962_r570.spvasm (xxh3 ef2fa71e11564b37) and _r588.spvasm (xxh3 88ace11db069117f):
+// LocalSize 8x8x1, wave32 native, 0 LDS, 0 dirty-track atomics.
+// Same math, op for op (fma/unfused, denorm flush, NaN min/max/med3, d16 quantization, subgroupAny fallback);
+// structured control flow, hoisted uniform loads, dead-code & dead-bounds removal.
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_vote : require
+#extension GL_EXT_samplerless_texture_functions : require
+#extension GL_EXT_scalar_block_layout : require
+#extension GL_EXT_spirv_intrinsics : require
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+// Match translation float mode: SignedZeroInfNanPreserve 32 (mode 4461, cap 4466).
+spirv_execution_mode(extensions = ["SPV_KHR_float_controls"], capabilities = [4466], 4461, 32);
+
+// GLSL.std.450 NMin (id 79) and NMax (id 80) for RDNA2 V_MIN_F32 / V_MAX_F32 NaN semantics.
+spirv_instruction(set = "GLSL.std.450", id = 79) float nmin(float a, float b);
+spirv_instruction(set = "GLSL.std.450", id = 80) float nmax(float a, float b);
+
+// ---- Exact interface matching spv_049c677f85fc3962_r570.spvasm & _r588.spvasm ----
+layout(push_constant) uniform BufferResource { uint w[32]; } vsharp;
+layout(set = 0, binding = 0, std430) readonly buffer Buf { uint d[]; } buffers[9];
+layout(set = 0, binding = 56, scalar) uniform UBuf { uint d[16384]; } uniform_buffers[1];
+layout(set = 0, binding = 3) uniform texture2D image_3[13];
+layout(set = 0, binding = 4) uniform texture2DArray image_4[4];
+layout(set = 0, binding = 10) uniform utexture2D image_10[1];
+layout(set = 0, binding = 24) uniform texture2D image_24[1];
+layout(set = 0, binding = 31) uniform writeonly image2D image_31[2];
+layout(set = 0, binding = 49) uniform sampler samplers[6];
+// Alias binding 49 as samplerShadow for OpImageDrefGather on image_24[0] with samplers[1].
+layout(set = 0, binding = 49) uniform samplerShadow shadow_samplers[6];
+
+const uint CAP = 536870848u;     // hardware-bounds guard of dword loads
+const uint BCAP = 2147483392u;   // byte-address guard
+const float FLT_MIN = 1.17549435e-38;
+const float INV_255 = 0.00392156886; // 0x3b808081
+const float INV_PI  = 0.318309873;   // 0x3ea2f983
+
+#define LD(b, i) ((i) < CAP ? buffers[b].d[min((i), CAP)] : 0u)
+#define BIDX(a, base) (min(((a) >= (base)) ? (a) : BCAP, BCAP) >> 2u)
+
+// Flush fp32 denorms to signed zero (matches RDNA2 fp32 denorm-flush before rcp/rsq/sqrt/log2).
+float flushf(float x) {
+	uint u = floatBitsToUint(x);
+	return uintBitsToFloat((u & 0x7f800000u) == 0u ? (u & 0x80000000u) : u);
+}
+
+// V_MAX_F32(0.0, x): +-0 -> +0, else NMax(0.0, x).
+float gmax0(float x) {
+	return (floatBitsToUint(x) & 0x7fffffffu) == 0u ? 0.0 : nmax(0.0, x);
+}
+
+// V_MAX_F32: +-0 pairs by bit AND (+0 wins), else NMax.
+float gmax(float a, float b) {
+	uint ua = floatBitsToUint(a), ub = floatBitsToUint(b);
+	return ((ua | ub) & 0x7fffffffu) == 0u ? uintBitsToFloat(ua & ub) : nmax(a, b);
+}
+
+// V_MIN_F32: +-0 pairs by bit OR (-0 wins), else NMin.
+float gmin(float a, float b) {
+	uint ua = floatBitsToUint(a), ub = floatBitsToUint(b);
+	return ((ua | ub) & 0x7fffffffu) == 0u ? uintBitsToFloat(ua | ub) : nmin(a, b);
+}
+
+// V_MED3_F32(hi, x, 0.0) for hi > 0.0: NaN -> 0.0, -0.0 -> +0.0, else clamp(x, 0.0, hi).
+float gmed3_0(float hi, float x) {
+	return isnan(x) ? 0.0 : gmax0(nmin(hi, x));
+}
+
+// V_CVT_U32_F32 matching translator saturation/NaN handling.
+uint cvtu(float x) {
+	bool big = x >= 4.2949673e+09;
+	float t = (isnan(x) || x <= 0.0) ? 0.0 : trunc(x);
+	return big ? 0xffffffffu : uint(big ? 4.29496704e+09 : t);
+}
+
+// V_CVT_I32_F32 matching translator saturation/NaN handling.
+uint cvti(float x) {
+	bool n = isnan(x);
+	bool lo = x <= -2.14748365e+09;
+	bool hi = x >= 2.14748365e+09;
+	float t = n ? 0.0 : (hi ? 2.14748352e+09 : (lo ? -2.14748365e+09 : trunc(x)));
+	uint r = uint(int(t));
+	return n ? 0u : (lo ? 0x80000000u : (hi ? 0x7fffffffu : r));
+}
+
+// V_CVT_FLR_I32_F32 matching translator Floor + cvti.
+int cvt_flr_i(float x) {
+	return int(cvti(floor(x)));
+}
+
+// V_FRACT_F32 clamped to <= 0.99999994 (matches translator Fract + Select).
+float gfract(float x) {
+	float f = fract(x);
+	return f > 0.99999994 ? 0.99999994 : f;
+}
+
+// Half-precision quantization matching d16=1 image_sample_lz (PackHalf2x16 -> UnpackHalf2x16).
+vec3 quantize_d16(vec4 s) {
+	vec2 rg = unpackHalf2x16(packHalf2x16(s.xy));
+	vec2 ba = unpackHalf2x16(packHalf2x16(s.zw));
+	return vec3(rg.x, rg.y, ba.x);
+}
+
+// RDNA2 V_CUBEID / V_CUBESC / V_CUBETC / V_CUBEMA + 8-per-cube to 6-per-cube layer remap.
+vec3 cube_coord(vec3 d, uint cube_idx) {
+	float ax = abs(d.x), ay = abs(d.y), az = abs(d.z);
+	bool z_dom = (az >= ax) && (az >= ay);
+	bool y_dom = (ay >= ax);
+	float face = z_dom ? (d.z < 0.0 ? 5.0 : 4.0)
+	           : (y_dom ? (d.y < 0.0 ? 3.0 : 2.0)
+	                    : (d.x < 0.0 ? 1.0 : 0.0));
+	float sc = z_dom ? (d.z < 0.0 ? -d.x : d.x)
+	         : (y_dom ? d.x
+	                  : (d.x < 0.0 ? d.z : -d.z));
+	float tc = z_dom ? -d.y
+	         : (y_dom ? (d.y < 0.0 ? -d.z : d.z)
+	                  : -d.y);
+	float ma = z_dom ? (d.z * 2.0) : (y_dom ? (d.y * 2.0) : (d.x * 2.0));
+	float rcp_ma = 1.0 / flushf(abs(ma));
+	float u = fma(sc, rcp_ma, 1.5) - 1.0;
+	float v = fma(tc, rcp_ma, 1.5) - 1.0;
+	uint slice_raw = uint(fma(float(cube_idx), 8.0, face));
+	float layer = float(slice_raw - ((slice_raw >> 3u) << 1u));
+	return vec3(u, v, layer);
+}
+
+// L2 Spherical Harmonics irradiance normalization (used by box probes, sphere probes, global cubemap).
+float eval_sh_norm(vec3 d, float sh0, float sh1, float sh2, float sh3, float sh4,
+                   float sh5, float sh6, float sh7, float sh8, float gi_luma, bool unclamped) {
+	float a = 0.886227548 * sh0;
+	a = fma(sh1 * d.y, -1.02332771, a);
+	a = fma(sh3 * d.x, -1.02332771, a);
+	a = fma((sh4 * d.x) * d.y, 0.858085215, a);
+	float b = fma(sh6, -0.247708291, a);
+	float x2my2 = fma(d.y, -d.y, d.x * d.x);
+	b = fma(sh8 * x2my2, 0.429042608, b);
+	float c = fma(d.z, 0.743124843 * sh6, 1.02332771 * sh2);
+	float xy_z = fma(sh7, d.x, sh5 * d.y);
+	c = fma(xy_z, -0.858085215, c);
+	float sh_val = fma(c, d.z, b);
+	float ratio = gi_luma * (1.0 / flushf(nmax(1.00000001e-07, sh_val)));
+	return unclamped ? gmax0(ratio) : gmed3_0(1.0, ratio);
+}
+
+// Interleaved Gradient Noise 3-channel bit-dither matching RDNA 0x2854..0x2904 / 0x29a0..0x2a4c.
+vec3 apply_ign_dither(vec3 c, float base, uint dither_mode) {
+	float f_g = gfract(52.9829178 * gfract(base)) - 0.5;
+	float f_r = gfract(52.9829178 * gfract(0.251941085 + base)) - 0.5;
+	float f_b = gfract(52.9829178 * gfract(0.168853834 + base)) - 0.5;
+	bool hi = (dither_mode & 2u) == 2u;
+	float scale_rg = hi ? 131072.0 : 8192.0; // 0x48000000 (S_BREV_B32 18) : 0x46000000
+	float scale_b  = hi ? 262144.0 : 8192.0; // 0x48800000 : 0x46000000
+	uint ur = floatBitsToUint(c.r) + cvti(scale_rg * f_r);
+	uint ug = floatBitsToUint(c.g) + cvti(scale_rg * f_g);
+	uint ub = floatBitsToUint(c.b) + cvti(scale_b  * f_b);
+	ur = uint(max(-int(ur), int(ur)));
+	ug = uint(max(-int(ug), int(ug)));
+	ub = uint(max(-int(ub), int(ub)));
+	return vec3(uintBitsToFloat(ur), uintBitsToFloat(ug), uintBitsToFloat(ub));
+}
+
+void main() {
+	// Unpack push-constant buffer offsets & strides once (workgroup-uniform).
+	const uint w0 = vsharp.w[0];
+	const uint w1 = vsharp.w[1];
+	const uint b0_byte   = w0 & 255u;
+	const uint b0        = b0_byte >> 2u;
+	const uint b1        = ((w0 >> 8u) & 255u) >> 2u;
+	const uint b2        = ((w0 >> 16u) & 255u) >> 2u;
+	const uint b3        = ((w0 >> 24u) & 255u) >> 2u;
+	const uint b4        = (w1 & 255u) >> 2u;
+	const uint b5        = ((w1 >> 8u) & 255u) >> 2u;
+	const uint b6        = ((w1 >> 16u) & 255u) >> 2u;
+	const uint b7_byte   = (w1 >> 24u) & 255u;
+	const uint b7        = b7_byte >> 2u;
+	const uint b8        = (vsharp.w[2] & 255u) >> 2u;
+	const uint b0_stride = vsharp.w[3] & 16383u;
+	const uint b7_stride = (vsharp.w[6] >> 16u) & 16383u;
+
+	// Constant-offset loads from buffers[0] have index <= 861 + 63 = 924 < CAP (536870848):
+	// the SPIR-V CAP bounds check is provably dead.
+	#define CB(i)  buffers[0].d[(i) + b0]
+	#define CBF(i) uintBitsToFloat(CB(i))
+
+	// ---- Section 1: Tile lookup & early exit (RDNA 0x0004..0x00ac) ----
+	const uint wg = gl_WorkGroupID.x;
+	const uint tile_list_idx = CB(136u) + (wg >> (CB(108u) & 31u));
+	const uint tile_packed = LD(1, tile_list_idx + b1);
+	const uint tile_shift = CB(110u) & 31u;
+	const uint tile_mask  = CB(111u);
+	const uint tile_y_hi  = tile_packed & 65535u;
+	const uint tile_x_hi  = tile_packed >> 16u;
+	const uint tile_y = (tile_y_hi << tile_shift) + ((wg >> tile_shift) & tile_mask);
+	const uint tile_x = (tile_x_hi << tile_shift) + (wg & tile_mask);
+	const uint tile_mask_idx = tile_x + CB(33u) * tile_y;
+	if ((LD(2, tile_mask_idx + b2) & 1u) == 0u) {
+		return;
+	}
+
+	// ---- Section 2: G-buffer fetches & material/geometry unpack (RDNA 0x00b0..0x0430) ----
+	const uint px = (tile_x << 3u) + gl_LocalInvocationID.x;
+	const uint py = (tile_y << 3u) + gl_LocalInvocationID.y;
+	const ivec2 icoord = ivec2(px, py);
+
+	// image_3[0] (dmask=0xe -> y, z, w = v8, v9, v10).
+	const vec4 gb2 = texelFetch(image_3[0], icoord, 0);
+	const uint mat_byte = cvtu(fma(255.0, gb2.w, 0.5));
+	if ((mat_byte & 15u) != 0u) {
+		return;
+	}
+
+	const vec4  gb0   = texelFetch(image_3[1], icoord, 0);
+	const float depth = texelFetch(image_3[2], icoord, 0).x;
+	const uvec4 gb10  = texelFetch(image_10[0], icoord, 0);
+	const vec4  gb1   = texelFetch(image_3[3], icoord, 0);
+
+	const float fpx = float(px);
+	const float fpy = float(py);
+	const float uv_x = CBF(20u) * (0.5 + fpx);
+	const float uv_y = CBF(21u) * (0.5 + fpy);
+	const float ndc_y = fma(2.0, uv_y, -1.0);
+
+	// View-space position reconstruction with sub-pixel jitter (0x0150..0x0304).
+	const uint cb35 = CB(35u);
+	const float jitter_bit = float((cb35 + py) & 1u);
+	const float jitter_u = fma(uintBitsToFloat(cb35), jitter_bit - 0.5, uv_x);
+	const float ndc_x = fma(2.0, jitter_u, -1.0);
+
+	const float tw = fma(CBF(12u), ndc_x, fma(CBF(13u), -ndc_y, fma(depth, CBF(14u), CBF(15u))));
+	const float tx = fma(CBF(0u),  ndc_x, fma(CBF(1u),  -ndc_y, fma(depth, CBF(2u),  CBF(3u))));
+	const float ty = fma(CBF(4u),  ndc_x, fma(CBF(5u),  -ndc_y, fma(depth, CBF(6u),  CBF(7u))));
+	const float tz = fma(CBF(8u),  ndc_x, fma(CBF(9u),  -ndc_y, fma(depth, CBF(10u), CBF(11u))));
+	const float rcp_w = 1.0 / flushf(tw);
+	const vec3 P = vec3(rcp_w * tx, rcp_w * ty, rcp_w * tz);
+	const float rsq_P = inversesqrt(flushf(fma(P.z, P.z, fma(P.y, P.y, P.x * P.x))));
+	const vec3 V = vec3(rsq_P * (-P.x), rsq_P * (-P.y), rsq_P * (-P.z));
+
+	// Normal unpack via 6-frame tangent-basis table at cb rows 216..233 (0x021c..0x042c).
+	// Max byte address = (218 + 15) * 16383 + 8 + 255 = 3,817,502 < BCAP, bounds guard dead.
+	const float nx_l = fma(2.0, gb0.x, -1.0);
+	const float ny_l = fma(2.0, gb0.y, -1.0);
+	const float nz_l = sqrt(flushf(clamp(1.0 - fma(ny_l, ny_l, nx_l * nx_l), 0.0, 1.0)));
+	const uint frame_idx = min((cvtu(fma(3.0, gb0.w, 0.5)) << 1u) + (0.5 < gb0.z ? 1u : 0u), 5u);
+	const uint row_off = 3u * frame_idx;
+	const uint t0_base = (216u + row_off) * b0_stride + b0_byte;
+	const uint t1_base = (217u + row_off) * b0_stride + b0_byte;
+	const uint t2_base = (218u + row_off) * b0_stride + b0_byte;
+	const vec3 T0 = vec3(uintBitsToFloat(buffers[0].d[t0_base >> 2u]),
+	                     uintBitsToFloat(buffers[0].d[(t0_base + 4u) >> 2u]),
+	                     uintBitsToFloat(buffers[0].d[(t0_base + 8u) >> 2u]));
+	const vec3 T1 = vec3(uintBitsToFloat(buffers[0].d[t1_base >> 2u]),
+	                     uintBitsToFloat(buffers[0].d[(t1_base + 4u) >> 2u]),
+	                     uintBitsToFloat(buffers[0].d[(t1_base + 8u) >> 2u]));
+	const vec3 T2 = vec3(uintBitsToFloat(buffers[0].d[t2_base >> 2u]),
+	                     uintBitsToFloat(buffers[0].d[(t2_base + 4u) >> 2u]),
+	                     uintBitsToFloat(buffers[0].d[(t2_base + 8u) >> 2u]));
+	const vec3 N = vec3(
+		fma(T0.x, nx_l, fma(ny_l, T0.y, T0.z * nz_l)),
+		fma(T1.x, nx_l, fma(ny_l, T1.y, T1.z * nz_l)),
+		fma(T2.x, nx_l, fma(ny_l, T2.y, T2.z * nz_l))
+	);
+	const float NdotV = fma(V.z, N.z, fma(N.y, V.y, N.x * V.x));
+
+	// Material parameters: flags, roughness, metallic, F0, microshadow AO (0x01a0..0x03a4).
+	const uint flags = uniform_buffers[0].d[b3];
+	const bool skip_punctual = (flags & 0x1000u) != 0u;
+	const bool has_ratio_mod = (flags & 0x4000u) != 0u;
+
+	const float lin_rough = clamp(1.0 + fma(-2.00784326, abs(gb0.z - 0.5), 0.00294405175), 0.0, 1.0);
+	const float rough = lin_rough * lin_rough;
+	const float metallic = gb2.y;
+	const float spec_sq = gb2.z * gb2.z;
+	const float f0_diel = 0.159999996 * spec_sq;
+	const vec3 F0 = vec3(
+		fma(metallic, fma(0.159999996, -spec_sq, gb1.x), f0_diel),
+		fma(metallic, fma(0.159999996, -spec_sq, gb1.y), f0_diel),
+		fma(metallic, fma(0.159999996, -spec_sq, gb1.z), f0_diel)
+	);
+	// gb10.z & 255u roundtrips identically through float*INV_255 -> clamp -> *255+0.5 -> cvtu & 255.
+	const uint ao_u8 = gb10.z & 255u;
+	const float ao_f = INV_255 * float(ao_u8);
+
+	// Tile header for punctual lights and reflection probes (0x01ac..0x0364).
+	const uint tile_idx = tile_x_hi + CB(32u) * tile_y_hi;
+	const uint tile_mask_base = CB(172u) * tile_idx;
+	const uint light_hdr = LD(4, (tile_idx << 1u) + b4);
+	const uint probe_hdr = LD(4, (tile_idx << 1u) + 1u + b4);
+
+	// ---- Section 3: Punctual light loop (RDNA 0x0430..0x0f50) ----
+	vec3 diff_acc = vec3(0.0);
+	vec3 spec_acc = vec3(0.0);
+
+	if (!skip_punctual) {
+		const float alpha = nmax(0.00200000009, rough);
+		const float alpha2 = alpha * alpha;
+		const float NdotV_eps = 9.99999975e-06 + abs(NdotV);
+		const float omV = 1.0 - NdotV_eps;
+		const float omV2 = omV * omV;
+		const float omV3 = (-omV2) * omV;
+		const float fresnel_v = fma(omV3, omV2, 1.0);
+		const float vis_v = sqrt(flushf(fma(NdotV_eps, fma(-NdotV_eps, alpha2, NdotV_eps), alpha2)));
+		const float s_term = clamp(0.055555556 * log2(flushf(fma(2.0, 1.0 / flushf(alpha2), -1.0))), 0.0, 1.0);
+		const float fd_k1 = clamp(fma(2.20000005, s_term, -0.5), 0.0, 1.0);
+		const float fd_k2 = s_term * fma(34.5, s_term, -59.0);
+		const float fd_k3 = nmax(8.89999962, fma(73.1999969, s_term, -21.2000008));
+
+		const bool ao_need_pow = (ao_u8 > 0u && ao_u8 < 255u);
+		const float ao_default = (ao_u8 == 0u) ? 0.0 : 1.0;
+		const float ao_rcp = 1.0 / flushf(ao_f);
+		const float ao_inv_rsq = inversesqrt(flushf(1.0 - ao_f));
+		const float cb_microshadow_str = CBF(200u);
+
+		const uint lw_start = light_hdr & 0x3fffu;
+		const uint lw_end   = ((light_hdr >> 14u) & 0x3fffu) + lw_start;
+
+		for (uint lw = lw_start; lw < lw_end; ++lw) {
+			uint lmask = LD(5, lw + tile_mask_base + b5);
+			const uint lbase_idx = lw << 5u;
+			while (lmask != 0u) {
+				const uint lbit = uint(findLSB(lmask));
+				lmask &= ~(1u << lbit);
+				// light_idx <= 1,048,511 -> max dword index = 33,552,352 + 22 + 63 < CAP.
+				const uint li = lbase_idx + lbit;
+				const uint lb = (li << 5u) + b6;
+				const uint lflags = buffers[6].d[lb + 8u];
+				// Skip non-type-0 lights (bits 19..21 != 0, RDNA 0x05bc..0x05c4).
+				if (((lflags >> 19u) & 7u) != 0u) continue;
+
+				const vec3 lpos = vec3(uintBitsToFloat(buffers[6].d[lb + 0u]),
+				                       uintBitsToFloat(buffers[6].d[lb + 1u]),
+				                       uintBitsToFloat(buffers[6].d[lb + 2u]));
+				const float inv_r2 = uintBitsToFloat(buffers[6].d[lb + 3u]);
+				const float falloff_eps = uintBitsToFloat(buffers[6].d[lb + 7u]);
+				const float spot_scale  = uintBitsToFloat(buffers[6].d[lb + 9u]);
+				const float spot_offset = uintBitsToFloat(buffers[6].d[lb + 10u]);
+				const vec3 ldir = vec3(uintBitsToFloat(buffers[6].d[lb + 12u]),
+				                       uintBitsToFloat(buffers[6].d[lb + 13u]),
+				                       uintBitsToFloat(buffers[6].d[lb + 14u]));
+
+				const vec3 toL = lpos - P;
+				const float d2 = fma(toL.z, toL.z, fma(toL.y, toL.y, toL.x * toL.x));
+				const float rsq_d2 = inversesqrt(flushf(d2));
+				const vec3 L = vec3(rsq_d2 * toL.x, rsq_d2 * toL.y, rsq_d2 * toL.z);
+				const float r_ratio = inv_r2 * d2;
+				const float win = clamp(fma(-r_ratio, r_ratio, 1.0), 0.0, 1.0);
+				const float atten_denom = nmax(9.99999975e-05, falloff_eps + d2);
+				const float inv_d2 = 1.0 / flushf(atten_denom);
+
+				const float LdotDir = fma(ldir.z, L.z, fma(ldir.y, L.y, ldir.x * L.x));
+				const float NdotL_raw = fma(L.z, N.z, fma(L.y, N.y, N.x * L.x));
+				const float spot = clamp(fma(spot_scale, LdotDir, spot_offset), 0.0, 1.0);
+				const float NdotL = clamp(gmax0(NdotL_raw), 0.0, 1.0);
+
+				float atten = spot * win;
+				atten = atten * atten;
+				atten = atten * inv_d2;
+				const float irr = atten * NdotL;
+
+				vec3 l_diff = vec3(0.0);
+				vec3 l_spec = vec3(0.0);
+				if (irr >= FLT_MIN) {
+					vec3 H = L + V;
+					const float h_rsq = inversesqrt(flushf(fma(H.z, H.z, fma(H.y, H.y, H.x * H.x))));
+					H = vec3(h_rsq * H.x, h_rsq * H.y, h_rsq * H.z);
+
+					const float LdotH = clamp(fma(H.z, L.z, fma(L.y, H.y, L.x * H.x)), 0.0, 1.0);
+					const float NdotH_raw = fma(H.z, N.z, fma(H.y, N.y, N.x * H.x));
+					const float NdotH = clamp(gmax0(NdotH_raw), 0.0, 1.0);
+
+					const float omH = 1.0 - LdotH;
+					const float omH2 = omH * omH;
+					const float omH4 = omH2 * omH2;
+					const float omH5 = omH4 * omH;
+					const float fd_base = fma(omH4, omH, LdotH);
+					const float e_term = exp2((-fd_k3) * sqrt(flushf(9.99999975e-06 + abs(NdotH_raw))));
+					const float omL = 1.0 - NdotL;
+					const float omL2 = omL * omL;
+					const float omL3 = ((-omL2) * fresnel_v) * omL;
+					float fd = fma(omL2, omL3, fresnel_v - fd_base);
+					fd = fma(fd_k1, fd, fd_base);
+					fd = gmax0(fma(24.5 + fd_k2, e_term * LdotH, fd));
+
+					const vec3 lcol = vec3(uintBitsToFloat(buffers[6].d[lb + 4u]),
+					                       uintBitsToFloat(buffers[6].d[lb + 5u]),
+					                       uintBitsToFloat(buffers[6].d[lb + 6u]));
+
+					const float irr_d = ((lflags & 32u) != 0u) ? irr : 0.0;
+					l_diff = vec3((lcol.x * irr_d) * fd, (lcol.y * irr_d) * fd, (lcol.z * irr_d) * fd);
+
+					const float d_denom = fma(NdotH, fma(alpha2, NdotH, -NdotH), 1.0);
+					const float vis_l = sqrt(flushf(fma(NdotL, fma(-NdotL, alpha2, NdotL), alpha2)));
+					const float vis = fma(NdotV_eps, vis_l, NdotL * vis_v);
+					const float spec_brdf = (0.5 * alpha2) * (1.0 / flushf(vis * (d_denom * d_denom)));
+
+					const float irr_s = ((lflags & 64u) != 0u) ? irr : 0.0;
+					const vec3 F = vec3(
+						fma(omH5, -F0.x, fma(omH4, omH, F0.x)),
+						fma(omH5, -F0.y, fma(omH4, omH, F0.y)),
+						fma(omH5, -F0.z, fma(omH4, omH, F0.z))
+					);
+					l_spec = vec3(((lcol.x * irr_s) * F.x) * spec_brdf,
+					              ((lcol.y * irr_s) * F.y) * spec_brdf,
+					              ((lcol.z * irr_s) * F.z) * spec_brdf);
+				}
+
+				// Microshadow (0x0858..0x0898).
+				float ms = ao_default;
+				if (ao_need_pow) {
+					float m = clamp(exp2(ao_rcp * log2(flushf(ao_inv_rsq * NdotL))), 0.0, 1.0);
+					ms = m * m;
+				}
+				const float microshadow = nmin(1.0, fma(cb_microshadow_str, ms - 1.0, 1.0));
+
+				// Shadow / IES / Cookie path (0x089c..0x0f40).
+				if (!has_ratio_mod && atten >= FLT_MIN && (lflags & 0x100u) != 0u) {
+					float shadow_vis = 1.0;
+					const uint aux_idx = buffers[6].d[lb + 11u];
+					const uint aux_base = aux_idx * 52u + b7;
+
+					// Optional IES profile (lflags bit 4, 0x08cc..0x0a2c).
+					if ((lflags & 16u) != 0u && irr >= FLT_MIN) {
+						const vec3 ax0 = vec3(uintBitsToFloat(buffers[6].d[lb + 16u]),
+						                      uintBitsToFloat(buffers[6].d[lb + 17u]),
+						                      uintBitsToFloat(buffers[6].d[lb + 18u]));
+						const vec3 ax1 = vec3(uintBitsToFloat(buffers[6].d[lb + 20u]),
+						                      uintBitsToFloat(buffers[6].d[lb + 21u]),
+						                      uintBitsToFloat(buffers[6].d[lb + 22u]));
+						const float y_p = fma(ax1.z, L.z, fma(ax1.y, L.y, ax1.x * L.x));
+						const float x_p = fma(ax0.z, L.z, fma(ax0.y, L.y, ax0.x * L.x));
+
+						// Polynomial atan2(x_p, y_p) matching RDNA 0x0950..0x0a20.
+						const float pi_off = (y_p >= FLT_MIN) ? 0.0 : -3.14159274;
+						const float amax = gmax(abs(x_p), abs(y_p));
+						const float amin = gmin(abs(x_p), abs(y_p));
+						const float nmin_v = gmin(-y_p, -x_p);
+						const float nmax_v = gmax(-y_p, -x_p);
+						const float t = (1.0 / flushf(amax)) * amin;
+						const float t2 = t * t;
+						float poly = fma(0.0208349992, t2, -0.0851330012);
+						poly = fma(poly, t2, 0.180141002);
+						poly = fma(poly, t2, -0.33029899);
+						poly = fma(poly, t2, 0.999866009);
+						const float tp = t * poly;
+						const float swap_adj = (abs(y_p) < abs(x_p)) ? fma(-2.0, tp, 1.57079637) : 0.0;
+						float ang = fma(poly, t, swap_adj + pi_off);
+						if (nmin_v <= -FLT_MIN && nmax_v > -FLT_MIN) {
+							ang = -ang;
+						}
+						const float ies_u = 0.159154937 * ang;
+						const float ies_v = fma(-0.5, LdotDir, 0.5);
+						const float ies_layer = float(LD(7, aux_base + 17u) & 65535u);
+						shadow_vis = textureLod(sampler2DArray(image_4[0], samplers[0]),
+						                        vec3(ies_u, ies_v, ies_layer), 0.0).x;
+					}
+
+					const uint shadow_type = (lflags >> 11u) & 3u;
+					const uint cookie_type = (lflags >> 9u) & 3u;
+					float frustum_vis = 1.0;
+
+					if (shadow_type != 0u || cookie_type > 0u) {
+						// Load 4x4 shadow/cookie matrix (0x0a58) only when shadow or cookie is active.
+						const vec4 m0 = vec4(uintBitsToFloat(LD(7, aux_base + 0u)),
+						                     uintBitsToFloat(LD(7, aux_base + 1u)),
+						                     uintBitsToFloat(LD(7, aux_base + 2u)),
+						                     uintBitsToFloat(LD(7, aux_base + 3u)));
+						const vec4 m1 = vec4(uintBitsToFloat(LD(7, aux_base + 4u)),
+						                     uintBitsToFloat(LD(7, aux_base + 5u)),
+						                     uintBitsToFloat(LD(7, aux_base + 6u)),
+						                     uintBitsToFloat(LD(7, aux_base + 7u)));
+						const vec4 m2 = vec4(uintBitsToFloat(LD(7, aux_base + 8u)),
+						                     uintBitsToFloat(LD(7, aux_base + 9u)),
+						                     uintBitsToFloat(LD(7, aux_base + 10u)),
+						                     uintBitsToFloat(LD(7, aux_base + 11u)));
+						const vec4 m3 = vec4(uintBitsToFloat(LD(7, aux_base + 12u)),
+						                     uintBitsToFloat(LD(7, aux_base + 13u)),
+						                     uintBitsToFloat(LD(7, aux_base + 14u)),
+						                     uintBitsToFloat(LD(7, aux_base + 15u)));
+
+						// Shadow map PCF (lflags bits 11..12 != 0, 0x0a30..0x0df4).
+						if (shadow_type != 0u && irr >= FLT_MIN) {
+							const float fade_a = uintBitsToFloat(LD(7, aux_base + 20u));
+							const float fade_b = uintBitsToFloat(LD(7, aux_base + 21u));
+							const float sf = clamp(fma(fade_a, LdotDir, fade_b), 0.0, 1.0);
+							const float shadow_fade = sf * sf;
+							if (shadow_fade >= FLT_MIN) {
+								float su, sv, sz, sface;
+								bool in_bounds;
+								float max_coord = 0.0;
+								if (shadow_type != 2u) {
+									// Spot / projective shadow (0x0aa4..0x0b20).
+									const float pw = fma(m3.x, P.x, fma(m3.y, P.y, fma(m3.z, P.z, m3.w)));
+									const float pz = fma(m2.x, P.x, fma(m2.y, P.y, fma(m2.z, P.z, m2.w)));
+									const float py_s = fma(m1.x, P.x, fma(m1.y, P.y, fma(m1.z, P.z, m1.w)));
+									const float px_s = fma(m0.x, P.x, fma(m0.y, P.y, fma(m0.z, P.z, m0.w)));
+									const float rcp_pw = 1.0 / flushf(pw);
+									const float omz = fma(-rcp_pw, pz, 1.0);
+									sv = (-py_s) * rcp_pw;
+									su = rcp_pw * px_s;
+									sz = rcp_pw * pz;
+									max_coord = gmax(omz, gmax(abs(su), abs(sv)));
+									in_bounds = (1.0 >= max_coord);
+									sface = 0.0;
+								} else {
+									// Point-light cube shadow (0x0b24..0x0b68).
+									const float ax = abs(toL.x), ay = abs(toL.y), az = abs(toL.z);
+									const bool z_dom = (az >= ax) && (az >= ay);
+									const bool y_dom = (ay >= ax);
+									sface = z_dom ? (toL.z < 0.0 ? 5.0 : 4.0)
+									      : (y_dom ? (toL.y < 0.0 ? 3.0 : 2.0)
+									               : (toL.x < 0.0 ? 1.0 : 0.0));
+									const float sc = z_dom ? (toL.z < 0.0 ? -toL.x : toL.x)
+									               : (y_dom ? toL.x
+									                        : (toL.x < 0.0 ? toL.z : -toL.z));
+									const float tc = z_dom ? -toL.y
+									               : (y_dom ? (toL.y < 0.0 ? -toL.z : toL.z)
+									                        : -toL.y);
+									const float ma = z_dom ? (toL.z * 2.0) : (y_dom ? (toL.y * 2.0) : (toL.x * 2.0));
+									const float half_ma = 0.5 * abs(ma);
+									const float rcp_hm = 1.0 / flushf(half_ma);
+									sz = rcp_hm * fma(-half_ma, m2.z, m2.w);
+									su = (-sc) * rcp_hm;
+									sv = (-tc) * rcp_hm;
+									in_bounds = true;
+									max_coord = sf;
+								}
+
+								// Optional depth bias (0x0b70..0x0bb4).
+								if (CB(702u) != 0u) {
+									const float cb_bias_val = CBF(703u);
+									const float bsign = (NdotL_raw >= FLT_MIN) ? (-cb_bias_val) : cb_bias_val;
+									const float bp0 = uintBitsToFloat(LD(7, aux_base + 22u));
+									const float bp1 = uintBitsToFloat(LD(7, aux_base + 23u));
+									const float inv_z = 1.0 / flushf(sz - bp1);
+									const float z_lin = 1.0 / flushf(fma(bp0, inv_z, bsign));
+									sz = fma(bp0, z_lin, bp1);
+								}
+
+								// Atlas transform & separable PCF with OpImageDrefGather (0x0bbc..0x0df0).
+								const float cb_shadow_scale = CBF(24u);
+								const float cb_shadow_step  = CBF(26u);
+								const float cb_shadow_step2 = 2.0 * cb_shadow_step;
+								const uint face_off = cvtu(sface) << 4u;
+								const uint a_addr0 = aux_idx * b7_stride + (face_off + 96u) + b7_byte;
+								const uint a_addr1 = aux_idx * b7_stride + (face_off + 100u) + b7_byte;
+								const float atlas_ox = uintBitsToFloat(buffers[7].d[BIDX(a_addr0, b7_byte)]);
+								const float atlas_oy = uintBitsToFloat(buffers[7].d[BIDX(a_addr1, b7_byte)]);
+								const float atlas_sx = uintBitsToFloat(LD(7, aux_base + 50u));
+								const float atlas_sy = uintBitsToFloat(LD(7, aux_base + 51u));
+
+								const uint pcf_idx = (lflags >> 13u) & 1u;
+								const uint pcf_cb = 692u + (pcf_idx << 2u);
+								const uint pcf_n = CB(pcf_cb);
+								uint pcf_row = CB(pcf_cb + 1u);
+								const uint pcf_stride = CB(pcf_cb + 2u);
+								const uint pcf_half = (pcf_n - 1u) >> 1u;
+
+								const float tx_u = fma(cb_shadow_scale, fma(su, atlas_sx, atlas_ox), -0.5);
+								const float tx_v = fma(cb_shadow_scale, fma(atlas_sy, sv, atlas_oy), -0.5);
+								const int ix = cvt_flr_i(tx_u) - int(pcf_half);
+								const int iy = cvt_flr_i(tx_v) - int(pcf_half);
+								const float fu = gfract(tx_u);
+								const float fv = gfract(tx_v);
+								const float om_u = 1.0 - fu;
+								const float om_v = 1.0 - fv;
+								const float w11 = fu * fv;
+								const float w10 = fu * om_v;
+								const float w00 = om_u * om_v;
+								const float w01 = fv * om_u;
+
+								const float u_start = fma(cb_shadow_step, float(ix), cb_shadow_step);
+								float v_cur = fma(cb_shadow_step, float(iy), cb_shadow_step);
+								float pcf_sum = 0.0;
+
+								for (uint py_i = 0u; py_i < pcf_n; py_i += 2u) {
+									float u_cur = u_start;
+									for (uint px_i = 0u; px_i < pcf_n; px_i += 2u) {
+										const uint k_idx = pcf_row + px_i;
+										const uint kb0 = (k_idx << 2u) + 212u;
+										const uint kb1 = ((pcf_stride + k_idx) << 2u) + 212u;
+										const vec4 g = textureGather(
+											sampler2DShadow(image_24[0], shadow_samplers[1]),
+											vec2(u_cur, v_cur), sz);
+
+										const float k00 = uintBitsToFloat(LD(0, kb0 + 0u + b0));
+										const float k01 = uintBitsToFloat(LD(0, kb0 + 1u + b0));
+										const float k02 = uintBitsToFloat(LD(0, kb0 + 2u + b0));
+										const float k03 = uintBitsToFloat(LD(0, kb0 + 3u + b0));
+										const float k04 = uintBitsToFloat(LD(0, kb0 + 4u + b0));
+										const float k05 = uintBitsToFloat(LD(0, kb0 + 5u + b0));
+										const float k06 = uintBitsToFloat(LD(0, kb0 + 6u + b0));
+										const float k07 = uintBitsToFloat(LD(0, kb0 + 7u + b0));
+										const float w_top_l = fma(k03, w00, fma(k02, w10, fma(k01, w01, k00 * w11)));
+										const float w_top_r = fma(k07, w00, fma(k06, w10, fma(k05, w01, k04 * w11)));
+
+										const float k10 = uintBitsToFloat(LD(0, kb1 + 0u + b0));
+										const float k11 = uintBitsToFloat(LD(0, kb1 + 1u + b0));
+										const float k12 = uintBitsToFloat(LD(0, kb1 + 2u + b0));
+										const float k13 = uintBitsToFloat(LD(0, kb1 + 3u + b0));
+										const float k14 = uintBitsToFloat(LD(0, kb1 + 4u + b0));
+										const float k15 = uintBitsToFloat(LD(0, kb1 + 5u + b0));
+										const float k16 = uintBitsToFloat(LD(0, kb1 + 6u + b0));
+										const float k17 = uintBitsToFloat(LD(0, kb1 + 7u + b0));
+										const float w_bot_l = fma(k13, w00, fma(k12, w10, fma(k11, w01, k10 * w11)));
+										const float w_bot_r = fma(k17, w00, fma(k16, w10, fma(k15, w01, k14 * w11)));
+
+										pcf_sum = fma(w_top_l, g.w, pcf_sum);
+										pcf_sum = fma(w_top_r, g.z, pcf_sum);
+										pcf_sum = fma(w_bot_l, g.x, pcf_sum);
+										pcf_sum = fma(w_bot_r, g.y, pcf_sum);
+
+										u_cur += cb_shadow_step2;
+									}
+									v_cur += cb_shadow_step2;
+									pcf_row += (pcf_stride << 1u);
+								}
+
+								const bool valid_shadow = in_bounds && (max_coord > -FLT_MIN);
+								const float pcf_c = valid_shadow ? clamp(gmax0(pcf_sum), 0.0, 1.0) : 1.0;
+								const float shadow_str = uintBitsToFloat(LD(7, aux_base + 19u));
+								const float sh_mod = fma(shadow_str, pcf_c - 1.0, 1.0) - 1.0;
+								shadow_vis = fma(sh_mod, shadow_vis * shadow_fade, shadow_vis);
+							}
+						}
+
+						// Optional projector frustum / cookie (lflags bits 9..10 > 0, 0x0df8..0x0ef8).
+						if (cookie_type > 0u) {
+							const float cx = fma(m0.z, P.z, fma(m0.y, P.y, fma(m0.x, P.x, m0.w)));
+							const float cy = fma(m1.z, P.z, fma(m1.y, P.y, fma(m1.x, P.x, m1.w)));
+							const float cz = fma(m2.z, P.z, fma(m2.y, P.y, fma(m2.x, P.x, m2.w)));
+							const float cw = fma(m3.z, P.z, fma(m3.y, P.y, fma(m3.x, P.x, m3.w)));
+							const float cmax = gmax(abs(cz), gmax(abs(cx), abs(cy)));
+							frustum_vis = (cmax > cw) ? 0.0 : 1.0;
+							if ((lflags & 128u) != 0u) {
+								const float rcp_cw = 1.0 / flushf(cw);
+								const float ck_ox = uintBitsToFloat(LD(7, aux_base + 28u));
+								const float ck_oy = uintBitsToFloat(LD(7, aux_base + 29u));
+								const float ck_sx = uintBitsToFloat(LD(7, aux_base + 30u));
+								const float ck_sy = uintBitsToFloat(LD(7, aux_base + 31u));
+								const float cku = fma(0.5, fma(ck_sx * rcp_cw, cx, ck_sx), ck_ox);
+								const float ckv = fma(ck_sy, fma(-0.5 * rcp_cw, cy, 0.5), ck_oy);
+								const vec3 ck = textureLod(sampler2D(image_3[4], samplers[2]), vec2(cku, ckv), 0.0).xyz;
+								l_spec *= ck;
+								l_diff *= ck;
+							}
+						}
+					}
+
+					const float vis_all = (frustum_vis * microshadow) * shadow_vis;
+					diff_acc = fma(vec3(vis_all), l_diff, diff_acc);
+					spec_acc = fma(vec3(vis_all), l_spec, spec_acc);
+				} else {
+					diff_acc = fma(vec3(microshadow), l_diff, diff_acc);
+					spec_acc = fma(vec3(microshadow), l_spec, spec_acc);
+				}
+			}
+		}
+	}
+
+	// ---- Section 4: Conditional direct lighting ratio modulation (RDNA 0x0f54..0x10dc) ----
+	float sun_ratio_r = 0.0;
+	if (has_ratio_mod) {
+		sun_ratio_r = 1.0;
+		if (CB(179u) == 0u) {
+			const vec2 rt_uv = vec2(CBF(860u) * uv_x, CBF(861u) * uv_y);
+			const vec3 s1 = quantize_d16(textureLod(sampler2D(image_3[5], samplers[3]), rt_uv, 0.0));
+			const float len2 = fma(s1.z, s1.z, fma(s1.y, s1.y, fma(s1.x, s1.x, -0.0)));
+			vec3 ratio = vec3(1.0);
+			if (!(len2 < 0.00100000005)) {
+				const vec3 s2 = quantize_d16(textureLod(sampler2D(image_3[6], samplers[3]), rt_uv, 0.0));
+				ratio = vec3(
+					clamp(fma(s2.x, 1.0 / flushf(s1.x), -0.0), 0.0, 1.0),
+					clamp(fma(s2.y, 1.0 / flushf(s1.y), -0.0), 0.0, 1.0),
+					clamp(fma(s2.z, 1.0 / flushf(s1.z), -0.0), 0.0, 1.0)
+				);
+			}
+			// YCoCg-like luma remap (0x1064..0x10dc).
+			const float co = fma(-0.5, ratio.z, 0.5 * ratio.x);
+			const float y  = fma(ratio.z, 0.25, fma(ratio.x, 0.25, 0.5 * ratio.y));
+			const float cg = fma(ratio.x, -0.25, fma(0.25, -ratio.z, 0.5 * ratio.y));
+			const float y_mod = clamp(fma(CBF(700u), y, CBF(701u)), 0.0, 1.0);
+			const float t_sub = y_mod - cg;
+			const float mg = gmax0(cg + y_mod);
+			const float mr = gmax0(co + t_sub);
+			const float mb = gmax0(t_sub - co);
+			sun_ratio_r = mr;
+			diff_acc *= vec3(mr, mg, mb);
+			spec_acc *= vec3(mr, mg, mb);
+		}
+	}
+
+	// ---- Section 5: SSAO, Indirect diffuse, DFG LUT & Specular occlusion (RDNA 0x10e0..0x1254) ----
+	const float ssao = textureLod(sampler2D(image_3[7], samplers[2]), vec2(uv_x, uv_y), 0.0).x;
+	const vec3 gi_raw = texelFetch(image_3[8], icoord, 0).xyz;
+	const float NdotV_c = clamp(gmax0(NdotV), 0.0, 1.0);
+	const vec3 dfg = textureLod(sampler2D(image_3[9], samplers[2]), vec2(NdotV_c, rough), 0.0).xyz;
+
+	const float cb_gi_scale = CBF(17u);
+	const float cb_out_scale = CBF(18u);
+	const float cb_rtgi_scale = CBF(19u);
+	const vec3 gi_diff = vec3(cb_gi_scale * gi_raw.x, cb_gi_scale * gi_raw.y, cb_gi_scale * gi_raw.z);
+
+	const float dfg_diff = dfg.x - dfg.y;
+	const vec3 env_brdf = vec3(
+		fma(F0.x, dfg_diff, dfg.y),
+		fma(F0.y, dfg_diff, dfg.y),
+		fma(F0.z, dfg_diff, dfg.y)
+	);
+
+	// Cavity/AO byte from gb1.w (0x10e0..0x11e8).
+	const uint cav_u8 = cvtu(fma(255.0, clamp(gmax0(gb1.w), 0.0, 1.0), 0.5)) & 255u;
+	const float cav_ao = INV_255 * float(cav_u8);
+	const uint mat_hi = (mat_byte >> 4u) & 15u;
+
+	const float so_k = fma(-7.0, rough, 8.0);
+	const float so_p = fma(NdotV_c, -so_k, NdotV_c + so_k);
+	const float so_e = exp2(fma(-16.0, rough, -1.0));
+	const float so_base = clamp((ssao + exp2(so_e * log2(flushf(abs(ssao + NdotV_c))))) - 1.0, 0.0, 1.0);
+	const float spec_occ = gmin(exp2(log2(flushf(so_base)) * so_p), gmin(ao_f, cav_ao));
+
+	const float neg2_ndv = -2.0 * NdotV;
+	vec3 R = vec3(
+		fma(-N.x, neg2_ndv, -V.x),
+		fma(-N.y, neg2_ndv, -V.y),
+		fma(-N.z, neg2_ndv, -V.z)
+	);
+
+	// ---- Section 6: Reflection probe loop (RDNA 0x1254..0x1c24) ----
+	vec3 ibl_spec = vec3(0.0);
+	float rem_alpha = 1.0;
+	bool need_fallback = true;
+
+	if ((probe_hdr >> 28u) > 0u) {
+		const float om_r = 1.0 - rough;
+		const float r_dom = om_r * (sqrt(flushf(clamp(gmax0(om_r), 0.0, 1.0))) + rough);
+		const vec3 R_dom = vec3(
+			fma(r_dom, R.x - N.x, N.x),
+			fma(r_dom, R.y - N.y, N.y),
+			fma(r_dom, R.z - N.z, N.z)
+		);
+		const float gi_luma = fma(gi_diff.z, 0.226744473, fma(gi_diff.y, 2.24671698, 0.668131649 * gi_diff.x));
+		const float rc = clamp(gmax0(rough), 0.0, 1.0);
+		const float parallax_w = (rc * rc) * fma(-2.0, rc, 3.0);
+		const float mip_lin = rough * fma(lin_rough, -clamp(2.0 * NdotV_c, 0.0, 1.0),
+		                                  lin_rough + clamp(2.0 * NdotV_c, 0.0, 1.0));
+		const bool probe_en_bit = (mat_hi & 8u) != 0u;
+		const bool probe_ex_bit = (mat_hi & 4u) != 0u;
+
+		const float cb_probe_thresh = CBF(207u);
+		const float probe_thresh_c = clamp(gmax0(cb_probe_thresh), 0.0, 1.0);
+		const uint  probe_mask_base = CB(173u) + tile_mask_base;
+		const float cb_mip_scale = CBF(177u);
+		const float cb_probe_exp = CBF(178u);
+		const float cb_probe_int = CBF(202u);
+
+		const uint pw_start = probe_hdr & 0x3fffu;
+		const uint pw_end   = ((probe_hdr >> 14u) & 0x3fffu) + pw_start;
+
+		for (uint pw = pw_start; pw < pw_end; ++pw) {
+			uint pmask = LD(5, pw + probe_mask_base + b5);
+			const uint pbase_idx = pw << 5u;
+			bool lane_active = true;
+			while (pmask != 0u && subgroupAny(lane_active)) {
+				const uint pbit = uint(findLSB(pmask));
+				pmask &= ~(1u << pbit);
+				if (!lane_active) continue;
+
+				// probe_idx <= 1,048,511 -> max dword index = 50,328,528 + 40 + 63 < CAP.
+				const uint pi = pbase_idx + pbit;
+				const uint pb = pi * 48u + b8;
+				const uint pflags = buffers[8].d[pb + 3u];
+
+				// Only type-1 reflection probes (bits 14..15 == 1, RDNA 0x13d4..0x13e0).
+				if (((pflags >> 14u) & 3u) == 1u) {
+					const bool skip_probe = (!probe_en_bit) || (((pflags & 2u) != 0u) && (!probe_ex_bit));
+					if (!skip_probe) {
+						const vec4 pm0 = vec4(uintBitsToFloat(buffers[8].d[pb + 4u]),
+						                      uintBitsToFloat(buffers[8].d[pb + 5u]),
+						                      uintBitsToFloat(buffers[8].d[pb + 6u]),
+						                      uintBitsToFloat(buffers[8].d[pb + 7u]));
+						const vec4 pm1 = vec4(uintBitsToFloat(buffers[8].d[pb + 8u]),
+						                      uintBitsToFloat(buffers[8].d[pb + 9u]),
+						                      uintBitsToFloat(buffers[8].d[pb + 10u]),
+						                      uintBitsToFloat(buffers[8].d[pb + 11u]));
+						const vec4 pm2 = vec4(uintBitsToFloat(buffers[8].d[pb + 12u]),
+						                      uintBitsToFloat(buffers[8].d[pb + 13u]),
+						                      uintBitsToFloat(buffers[8].d[pb + 14u]),
+						                      uintBitsToFloat(buffers[8].d[pb + 15u]));
+						const vec3 p_off = vec3(uintBitsToFloat(buffers[8].d[pb + 20u]),
+						                        uintBitsToFloat(buffers[8].d[pb + 21u]),
+						                        uintBitsToFloat(buffers[8].d[pb + 22u]));
+						const bool parallax = (pflags & 1u) != 0u;
+						const uint cube_idx = (pflags >> 4u) & 255u;
+						const bool use_sh = (pflags & 4u) != 0u;
+						const bool sh_unclamped = (pflags & 8u) != 0u;
+						const bool is_box = ((pflags >> 16u) & 3u) != 0u;
+
+						bool hit_ok = true;
+						vec3 sample_d = vec3(0.0);
+						float mip = 0.0;
+						float probe_w = 0.0;
+						uint sh_off = 24u;
+
+						if (is_box) {
+							// Box reflection probe (0x143c..0x1850).
+							const vec3 lp = vec3(
+								fma(pm0.x, P.x, fma(pm0.y, P.y, fma(pm0.z, P.z, pm0.w))),
+								fma(pm1.x, P.x, fma(pm1.y, P.y, fma(pm1.z, P.z, pm1.w))),
+								fma(pm2.x, P.x, fma(pm2.y, P.y, fma(pm2.z, P.z, pm2.w)))
+							);
+							const vec3 lr = vec3(
+								fma(pm0.x, R_dom.x, fma(pm0.y, R_dom.y, pm0.z * R_dom.z)),
+								fma(pm1.x, R_dom.x, fma(pm1.y, R_dom.y, pm1.z * R_dom.z)),
+								fma(pm2.x, R_dom.x, fma(pm2.y, R_dom.y, pm2.z * R_dom.z))
+							);
+							float hit_t = 1.0;
+							if (parallax) {
+								const vec3 p_ext = vec3(uintBitsToFloat(buffers[8].d[pb + 28u]),
+								                        uintBitsToFloat(buffers[8].d[pb + 29u]),
+								                        uintBitsToFloat(buffers[8].d[pb + 30u]));
+								const float tx_b = (1.0 / flushf(lr.x)) * ((lr.x >= FLT_MIN ? p_ext.x : -p_ext.x) - lp.x);
+								const float ty_b = (1.0 / flushf(lr.y)) * ((lr.y >= FLT_MIN ? p_ext.y : -p_ext.y) - lp.y);
+								const float tz_b = (1.0 / flushf(lr.z)) * ((lr.z >= FLT_MIN ? p_ext.z : -p_ext.z) - lp.z);
+								hit_t = gmin(tz_b, gmin(tx_b, ty_b));
+								hit_ok = (hit_t > -FLT_MIN);
+							}
+							if (hit_ok) {
+								const vec3 p_corr = vec3(
+									fma(hit_t, lr.x, lp.x - p_off.x),
+									fma(hit_t, lr.y, lp.y - p_off.y),
+									fma(hit_t, lr.z, lp.z - p_off.z)
+								);
+								const float inv_len = inversesqrt(flushf(fma(p_corr.z, p_corr.z, fma(p_corr.y, p_corr.y, p_corr.x * p_corr.x))));
+								const float dist_fac = hit_t * inv_len;
+								const float pw_mix = parallax ? parallax_w : 1.0;
+								sample_d = vec3(
+									fma(lr.x - p_corr.x, pw_mix, p_corr.x),
+									fma(lr.y - p_corr.y, pw_mix, p_corr.y),
+									fma(lr.z - p_corr.z, pw_mix, p_corr.z)
+								);
+								const float mip_arg = fma(fma(-dist_fac, mip_lin, mip_lin), pw_mix, dist_fac * mip_lin);
+								mip = log2(flushf(fma(cb_mip_scale, mip_arg, 1.0)));
+
+								const vec3 p_box = vec3(uintBitsToFloat(buffers[8].d[pb + 24u]),
+								                        uintBitsToFloat(buffers[8].d[pb + 25u]),
+								                        uintBitsToFloat(buffers[8].d[pb + 26u]));
+								const float p_fall = uintBitsToFloat(buffers[8].d[pb + 23u]);
+								const float p_wt   = uintBitsToFloat(buffers[8].d[pb + 27u]);
+								float d2_box = 0.0;
+								if (lp.y < -p_box.y) { float t = (-p_box.y) + (-lp.y); d2_box = t * t; }
+								if (lp.x < -p_box.x) { float t = (-p_box.x) + (-lp.x); d2_box = fma(t, t, d2_box); }
+								if (lp.z < -p_box.z) { float t = (-p_box.z) + (-lp.z); d2_box = fma(t, t, d2_box); }
+								if (p_box.x < lp.x)  { float t = lp.x - p_box.x; d2_box = fma(t, t, d2_box); }
+								if (p_box.y < lp.y)  { float t = lp.y - p_box.y; d2_box = fma(t, t, d2_box); }
+								if (p_box.z < lp.z)  { float t = lp.z - p_box.z; d2_box = fma(t, t, d2_box); }
+								const float bf = clamp(fma(-p_fall, sqrt(flushf(d2_box)), 1.0), 0.0, 1.0);
+								probe_w = (p_wt * (bf * bf)) * fma(-2.0, bf, 3.0);
+								sh_off = 32u;
+							}
+						} else {
+							// Sphere reflection probe (0x1854..0x1be4).
+							const vec3 p_center = vec3(uintBitsToFloat(buffers[8].d[pb + 0u]),
+							                           uintBitsToFloat(buffers[8].d[pb + 1u]),
+							                           uintBitsToFloat(buffers[8].d[pb + 2u]));
+							const float p_rad_in  = uintBitsToFloat(buffers[8].d[pb + 16u]);
+							const float p_inv_fl  = uintBitsToFloat(buffers[8].d[pb + 17u]);
+							const float p_rad_out = uintBitsToFloat(buffers[8].d[pb + 18u]);
+							const float rad_sum   = p_rad_out + p_rad_in;
+
+							const vec3 dp = P - p_center;
+							const float dp2 = fma(dp.z, dp.z, fma(dp.y, dp.y, dp.x * dp.x));
+							float hit_t = 1.0;
+							if (parallax) {
+								const float b_dot = fma(dp.z, R_dom.z, fma(R_dom.y, dp.y, R_dom.x * dp.x));
+								const float c_term = fma(rad_sum, -rad_sum, dp2);
+								const float b2 = 2.0 * b_dot;
+								const float disc = gmax0(fma(-4.0, c_term, b2 * b2));
+								hit_t = 0.5 * abs(fma(-2.0, b_dot, sqrt(flushf(disc))));
+							}
+							const vec3 lp_o = vec3(
+								fma(pm0.x, P.x, fma(pm0.y, P.y, fma(pm0.z, P.z, pm0.w - p_off.x))),
+								fma(pm1.x, P.x, fma(pm1.y, P.y, fma(pm1.z, P.z, pm1.w - p_off.y))),
+								fma(pm2.x, P.x, fma(pm2.y, P.y, fma(pm2.z, P.z, pm2.w - p_off.z)))
+							);
+							const vec3 lr = vec3(
+								fma(pm0.x, R_dom.x, fma(pm0.y, R_dom.y, pm0.z * R_dom.z)),
+								fma(pm1.x, R_dom.x, fma(pm1.y, R_dom.y, pm1.z * R_dom.z)),
+								fma(pm2.x, R_dom.x, fma(pm2.y, R_dom.y, pm2.z * R_dom.z))
+							);
+							const vec3 p_corr = vec3(
+								fma(lr.x, hit_t, lp_o.x),
+								fma(lr.y, hit_t, lp_o.y),
+								fma(lr.z, hit_t, lp_o.z)
+							);
+							const float inv_len = inversesqrt(flushf(fma(p_corr.z, p_corr.z, fma(p_corr.y, p_corr.y, p_corr.x * p_corr.x))));
+							const float dist_fac = hit_t * inv_len;
+							const float pw_mix = parallax ? parallax_w : 1.0;
+							sample_d = vec3(
+								fma(pw_mix, lr.x - p_corr.x, p_corr.x),
+								fma(pw_mix, lr.y - p_corr.y, p_corr.y),
+								fma(pw_mix, lr.z - p_corr.z, p_corr.z)
+							);
+							const float mip_arg = fma(fma(-dist_fac, mip_lin, mip_lin), pw_mix, dist_fac * mip_lin);
+							mip = log2(flushf(fma(cb_mip_scale, mip_arg, 1.0)));
+
+							const float dist = sqrt(flushf(dp2));
+							const float sf_w = clamp(p_inv_fl * (rad_sum - dist), 0.0, 1.0);
+							const float p_wt = uintBitsToFloat(buffers[8].d[pb + 34u]);
+							probe_w = (p_wt * (sf_w * sf_w)) * fma(-2.0, sf_w, 3.0);
+							sh_off = 24u;
+						}
+
+						if (hit_ok) {
+							// Shared cubemap sample, L2 SH normalization, and alpha composite (0x1618..0x1848 / 0x1a4c..0x1bf0).
+							const vec3 tc = cube_coord(sample_d, cube_idx);
+							// image_sample_l dmask=0xf overwrites v6 with c_raw.w (used at 0x17f0 and 0x1bc4).
+							const vec4 c_raw = textureLod(sampler2DArray(image_4[1], samplers[4]), tc, mip);
+							const float pe = cb_probe_exp * cb_probe_int;
+							const float pe_a = pe * rem_alpha;
+							vec3 col = vec3(((pe * c_raw.x) * rem_alpha) * env_brdf.x,
+							                (pe_a * c_raw.y) * env_brdf.y,
+							                (pe_a * c_raw.z) * env_brdf.z);
+							if (use_sh) {
+								const float s_inv = inversesqrt(flushf(fma(sample_d.z, sample_d.z, fma(sample_d.y, sample_d.y, sample_d.x * sample_d.x))));
+								const vec3 sd = vec3(s_inv * sample_d.x, s_inv * sample_d.y, s_inv * sample_d.z);
+								const float sh_mod = eval_sh_norm(
+									sd,
+									uintBitsToFloat(buffers[8].d[pb + sh_off + 0u]),
+									uintBitsToFloat(buffers[8].d[pb + sh_off + 1u]),
+									uintBitsToFloat(buffers[8].d[pb + sh_off + 2u]),
+									uintBitsToFloat(buffers[8].d[pb + sh_off + 3u]),
+									uintBitsToFloat(buffers[8].d[pb + sh_off + 4u]),
+									uintBitsToFloat(buffers[8].d[pb + sh_off + 5u]),
+									uintBitsToFloat(buffers[8].d[pb + sh_off + 6u]),
+									uintBitsToFloat(buffers[8].d[pb + sh_off + 7u]),
+									uintBitsToFloat(buffers[8].d[pb + sh_off + 8u]),
+									gi_luma, sh_unclamped);
+								col *= sh_mod;
+							}
+							col *= spec_occ;
+							const float p_vis = textureLod(sampler2DArray(image_4[2], samplers[4]), tc, mip).x;
+							precise vec3 contrib = col * probe_w;
+							ibl_spec += contrib;
+							rem_alpha *= clamp(fma(p_vis * (-c_raw.w), probe_w, 1.0), 0.0, 1.0);
+						}
+					}
+				}
+
+				if (cb_probe_thresh >= 1.0 && flushf(rem_alpha) <= flushf(probe_thresh_c)) {
+					need_fallback = false;
+					lane_active = false;
+				}
+			}
+		}
+	}
+
+	// ---- Section 7: Fallback distant / global cubemap IBL (RDNA 0x1c28..0x1e28) ----
+	// Scalar wave32 branch in RDNA: if ANY active lane needs fallback, ALL active lanes execute.
+	if (subgroupAny(need_fallback)) {
+		const float om_r = 1.0 - rough;
+		const float r_dom = om_r * (sqrt(flushf(clamp(gmax0(om_r), 0.0, 1.0))) + rough);
+		const vec3 R_dom = vec3(
+			fma(r_dom, R.x - N.x, N.x),
+			fma(r_dom, R.y - N.y, N.y),
+			fma(r_dom, R.z - N.z, N.z)
+		);
+		const float k_ndv = clamp(2.0 * NdotV_c, 0.0, 1.0);
+		const float mip_fac = fma(lin_rough, -k_ndv, lin_rough + k_ndv);
+		const float mip = log2(flushf(fma(CBF(176u) * rough, mip_fac, 1.0)));
+
+		const vec3 tc = cube_coord(R_dom, 0u);
+		const vec3 g_raw = textureLod(sampler2DArray(image_4[3], samplers[5]), tc, mip).xyz;
+
+		const float gi_luma = fma(gi_diff.z, 0.226744473, fma(gi_diff.y, 2.24671698, 0.668131649 * gi_diff.x));
+		const float sh_mod = eval_sh_norm(
+			R_dom,
+			CBF(191u), CBF(192u), CBF(193u), CBF(194u), CBF(195u),
+			CBF(196u), CBF(197u), CBF(198u), CBF(199u),
+			gi_luma, (flags & 0x400u) != 0u);
+
+		const float g_exp = CBF(178u);
+		const float g_exp_a = g_exp * rem_alpha;
+		const vec3 g_col = vec3(
+			(((g_exp * (g_raw.x * rem_alpha)) * sh_mod) * env_brdf.x),
+			(((g_exp_a * g_raw.y) * sh_mod) * env_brdf.y),
+			(((g_exp_a * g_raw.z) * sh_mod) * env_brdf.z)
+		);
+		ibl_spec = fma(vec3(spec_occ), g_col, ibl_spec);
+	}
+
+	// ---- Section 8: Multi-bounce AO & Sun directional light (RDNA 0x1e2c..0x2524) ----
+	// Dead octahedral bent-normal decode/re-encode at 0x1e2c..0x1fd0 collapses to bits 24..31:
+	// ((gb10.y << 16) | gb10.x) >> 24 = ((gb10.y >> 8) | (gb10.x >> 24)) & 255.
+	const float bent_ao = INV_255 * float((((gb10.y << 16u) | gb10.x) >> 24u) & 255u);
+	const float ao_min = gmin(bent_ao, gmin(ssao, ao_f));
+
+	const vec3 diff_albedo = vec3(gb1.x * (1.0 - metallic), gb1.y * (1.0 - metallic), gb1.z * (1.0 - metallic));
+	const float mb_a = fma(2.04040003, ao_min, -4.79510021);
+	const float mb_b = fma(-0.332399994, ao_min, 0.641700029);
+	const vec3 mb_ao = vec3(
+		clamp(ao_min * (0.690299988 + fma(fma(diff_albedo.x, mb_a, mb_b), ao_min, 2.75519991 * diff_albedo.x)), 0.0, 1.0),
+		clamp(ao_min * (0.690299988 + fma(fma(diff_albedo.y, mb_a, mb_b), ao_min, 2.75519991 * diff_albedo.y)), 0.0, 1.0),
+		clamp(ao_min * (0.690299988 + fma(fma(diff_albedo.z, mb_a, mb_b), ao_min, 2.75519991 * diff_albedo.z)), 0.0, 1.0)
+	);
+
+	const bool has_rtgi_flag = (flags & 0x200u) != 0u;
+	if (((flags & 1u) != 0u) && (has_ratio_mod || !has_rtgi_flag)) {
+		const vec3 sun_dir = vec3(CBF(184u), CBF(185u), CBF(186u));
+		const float NdotL_sun_raw = fma(sun_dir.z, N.z, fma(sun_dir.y, N.y, sun_dir.x * N.x));
+		const float NdotL_sun = clamp(gmax0(NdotL_sun_raw), 0.0, 1.0);
+
+		vec3 s_diff = vec3(0.0);
+		vec3 s_spec = vec3(0.0);
+
+		if (NdotL_sun_raw >= FLT_MIN) {
+			// Representative-point sun disk reflection vector (0x20a4..0x2158).
+			vec3 R_sun = R;
+			const float RdotL = fma(sun_dir.z, R.z, fma(sun_dir.y, R.y, sun_dir.x * R.x));
+			const float sun_cos = CBF(204u);
+			if (sun_cos > RdotL) {
+				const float sun_sin = CBF(205u);
+				const vec3 perp = vec3(
+					fma(sun_dir.x, -RdotL, R.x),
+					fma(sun_dir.y, -RdotL, R.y),
+					fma(sun_dir.z, -RdotL, R.z)
+				);
+				const float p_scale = sun_sin * inversesqrt(flushf(fma(perp.z, perp.z, fma(perp.y, perp.y, perp.x * perp.x))));
+				const vec3 rp = vec3(
+					fma(perp.x, p_scale, sun_dir.x * sun_cos),
+					fma(perp.y, p_scale, sun_cos * sun_dir.y),
+					fma(perp.z, p_scale, sun_cos * sun_dir.z)
+				);
+				const float rp_rsq = inversesqrt(flushf(fma(rp.z, rp.z, fma(rp.y, rp.y, rp.x * rp.x))));
+				R_sun = vec3(rp_rsq * rp.x, rp_rsq * rp.y, rp_rsq * rp.z);
+			}
+
+			const float sun_sh_tex = textureLod(sampler2D(image_3[10], samplers[3]), vec2(uv_x, uv_y), 0.0).x;
+			const float sun_sh = has_ratio_mod ? sun_ratio_r : sun_sh_tex;
+
+			const float s_lin = nmax(0.0447213612, lin_rough);
+			const float s_alpha = s_lin * s_lin;
+			const float s_alpha2 = s_alpha * s_alpha;
+
+			vec3 H_d = sun_dir + V;
+			const float hd_rsq = inversesqrt(flushf(fma(H_d.z, H_d.z, fma(H_d.y, H_d.y, H_d.x * H_d.x))));
+			H_d = vec3(hd_rsq * H_d.x, hd_rsq * H_d.y, hd_rsq * H_d.z);
+
+			vec3 H_s = R_sun + V;
+			const float hs_rsq = inversesqrt(flushf(fma(H_s.z, H_s.z, fma(H_s.y, H_s.y, H_s.x * H_s.x))));
+			H_s = vec3(hs_rsq * H_s.x, hs_rsq * H_s.y, hs_rsq * H_s.z);
+
+			const float NdotV_eps = 9.99999975e-06 + abs(NdotV);
+			const float omV = 1.0 - NdotV_eps;
+			const float omV2 = omV * omV;
+			const float omV3 = (-omV2) * omV;
+			const float fresnel_v = fma(omV3, omV2, 1.0);
+			const float vis_v = sqrt(flushf(fma(NdotV_eps, fma(-NdotV_eps, s_alpha2, NdotV_eps), s_alpha2)));
+
+			const float s_term = clamp(0.055555556 * log2(flushf(fma(2.0, 1.0 / flushf(s_alpha2), -1.0))), 0.0, 1.0);
+			const float fd_k1 = clamp(fma(2.20000005, s_term, -0.5), 0.0, 1.0);
+			const float fd_k2 = fma(fma(34.5, s_term, -59.0), s_term, 24.5);
+			const float fd_k3 = nmax(8.89999962, fma(73.1999969, s_term, -21.2000008));
+
+			const float LdotH_d = clamp(fma(sun_dir.z, H_d.z, fma(sun_dir.y, H_d.y, sun_dir.x * H_d.x)), 0.0, 1.0);
+			const float NdotH_d = fma(H_d.z, N.z, fma(H_d.y, N.y, N.x * H_d.x));
+			const float omHd = 1.0 - LdotH_d;
+			const float omHd2 = omHd * omHd;
+			const float omHd4 = omHd2 * omHd2;
+			const float fd_base = fma(omHd4, omHd, LdotH_d);
+			const float omL = 1.0 - NdotL_sun;
+			const float omL2 = omL * omL;
+			const float omL3 = ((-omL2) * omL) * omL2;
+			const float e_term = exp2((-fd_k3) * sqrt(flushf(9.99999975e-06 + abs(NdotH_d))));
+			float fd = fma(fresnel_v, omL3, fresnel_v - fd_base);
+			fd = fma(fd, fd_k1, fd_base);
+			fd = gmax0(fma(fd_k2, e_term * LdotH_d, fd));
+
+			const float NdotL_s = clamp(fma(R_sun.z, N.z, fma(N.y, R_sun.y, R_sun.x * N.x)), 0.0, 1.0);
+			const float NdotH_s = clamp(fma(N.z, H_s.z, fma(H_s.y, N.y, N.x * H_s.x)), 0.0, 1.0);
+			const float LdotH_s = fma(H_s.z, R_sun.z, fma(H_s.y, R_sun.y, R_sun.x * H_s.x));
+			const float omHs = clamp(1.0 - LdotH_s, 0.0, 1.0);
+			const float omHs2 = omHs * omHs;
+			const float omHs4 = omHs2 * omHs2;
+			const float omHs5 = omHs4 * omHs;
+
+			const float d_denom = fma(NdotH_s, fma(NdotH_s, s_alpha2, -NdotH_s), 1.0);
+			const float vis_l = sqrt(flushf(fma(NdotL_s, fma(-NdotL_s, s_alpha2, NdotL_s), s_alpha2)));
+			const float vis = fma(NdotV_eps, vis_l, vis_v * NdotL_s);
+			const float spec_brdf = (0.5 * s_alpha2) * (1.0 / flushf(vis * (d_denom * d_denom)));
+
+			const vec3 F_s = vec3(
+				fma(omHs5, -F0.x, fma(omHs4, omHs, F0.x)),
+				fma(omHs5, -F0.y, fma(omHs4, omHs, F0.y)),
+				fma(omHs5, -F0.z, fma(omHs4, omHs, F0.z))
+			);
+			const float sun_irr = NdotL_sun * sun_sh;
+			const vec3 sun_col = vec3(CBF(208u) * sun_irr, CBF(209u) * sun_irr, CBF(210u) * sun_irr);
+			s_diff = vec3(fd * sun_col.x, fd * sun_col.y, fd * sun_col.z);
+			s_spec = vec3((F_s.x * spec_brdf) * sun_col.x,
+			              (F_s.y * spec_brdf) * sun_col.y,
+			              (F_s.z * spec_brdf) * sun_col.z);
+		}
+
+		// Sun microshadow (0x2400..0x2448).
+		float sun_ms = (ao_u8 == 0u) ? 0.0 : 1.0;
+		if (ao_u8 > 0u && ao_u8 < 255u) {
+			float m = clamp(exp2((1.0 / flushf(ao_f)) * log2(flushf(inversesqrt(flushf(1.0 - ao_f)) * NdotL_sun))), 0.0, 1.0);
+			sun_ms = m * m;
+		}
+		const float sun_spec_scale = CBF(211u);
+		s_spec = vec3((sun_spec_scale * s_spec.x) * sun_ms,
+		              (sun_spec_scale * s_spec.y) * sun_ms,
+		              (sun_spec_scale * s_spec.z) * sun_ms);
+		if ((flags & 2u) != 0u) {
+			const float a_s = clamp(fma(1.03092778, rem_alpha, -0.0309278332), 0.0, 1.0);
+			const float s_fade = clamp(fma(fma(-2.0, a_s, 3.0), a_s * a_s, clamp(-0.25 + rough, 0.0, 1.0)), 0.0, 1.0);
+			s_spec *= s_fade;
+		}
+		s_diff *= sun_ms;
+		const float sun_ao_str = CBF(187u);
+		s_diff = vec3(
+			fma(mb_ao.x - 1.0, sun_ao_str * s_diff.x, s_diff.x),
+			fma(mb_ao.y - 1.0, sun_ao_str * s_diff.y, s_diff.y),
+			fma(mb_ao.z - 1.0, sun_ao_str * s_diff.z, s_diff.z)
+		);
+		spec_acc += s_spec;
+		diff_acc += s_diff;
+	}
+
+	// ---- Section 9: Energy compensation, RTGI/diffuse+spec add, and SSR composite (RDNA 0x2528..0x27dc) ----
+	const float ecomp_k = (1.0 / flushf(dfg.x)) - 1.0;
+	const vec3 ecomp = vec3(fma(ecomp_k, F0.x, 1.0), fma(ecomp_k, F0.y, 1.0), fma(ecomp_k, F0.z, 1.0));
+
+	vec3 final_diff = vec3(INV_PI * (diff_acc.x * diff_albedo.x),
+	                       INV_PI * (diff_acc.y * diff_albedo.y),
+	                       INV_PI * (diff_acc.z * diff_albedo.z));
+	vec3 final_spec = vec3(INV_PI * (spec_acc.x * ecomp.x),
+	                       INV_PI * (spec_acc.y * ecomp.y),
+	                       INV_PI * (spec_acc.z * ecomp.z));
+
+	if (skip_punctual || (has_rtgi_flag && !has_ratio_mod)) {
+		const vec2 rt_uv = vec2(CBF(860u) * uv_x, CBF(861u) * uv_y);
+		const bool ycocg_rtgi = (CB(203u) != 0u);
+		vec3 rt_d = quantize_d16(textureLod(sampler2D(image_3[6], samplers[3]), rt_uv, 0.0));
+		if (ycocg_rtgi) {
+			const float t = rt_d.x - rt_d.z;
+			rt_d = vec3(gmax0(rt_d.y + t), gmax0(rt_d.x + rt_d.z), gmax0(t - rt_d.y));
+		}
+		vec3 rt_s = quantize_d16(textureLod(sampler2D(image_3[5], samplers[3]), rt_uv, 0.0));
+		if (ycocg_rtgi) {
+			const float t = rt_s.x - rt_s.z;
+			rt_s = vec3(gmax0(rt_s.y + t), gmax0(rt_s.x + rt_s.z), gmax0(t - rt_s.y));
+		}
+		final_diff += vec3(
+			gmax0((cb_rtgi_scale * rt_d.x) * nmax(0.00999999978, diff_albedo.x)),
+			gmax0((cb_rtgi_scale * rt_d.y) * nmax(0.00999999978, diff_albedo.y)),
+			gmax0((cb_rtgi_scale * rt_d.z) * nmax(0.00999999978, diff_albedo.z))
+		);
+		final_spec += vec3(
+			gmax0((cb_rtgi_scale * rt_s.x) * nmax(0.00999999978, env_brdf.x)),
+			gmax0((cb_rtgi_scale * rt_s.y) * nmax(0.00999999978, env_brdf.y)),
+			gmax0((cb_rtgi_scale * rt_s.z) * nmax(0.00999999978, env_brdf.z))
+		);
+	}
+
+	vec3 env_spec = vec3(cb_out_scale * ibl_spec.x, cb_out_scale * ibl_spec.y, cb_out_scale * ibl_spec.z);
+	const uint ssr_mode = CB(174u);
+	if (ssr_mode != 0u) {
+		const vec4 ssr_c = textureLod(sampler2D(image_3[11], samplers[2]), vec2(uv_x, uv_y), 0.0);
+		float ssr_a = ssr_c.w;
+		if (ssr_mode == 2u) {
+			ssr_a = textureLod(sampler2D(image_3[12], samplers[2]), vec2(uv_x, uv_y), 0.0).x;
+		}
+		const float om_ssr = clamp(1.0 - ssr_a, 0.0, 1.0);
+		const float ssr_occ = ((flags & 0x800u) != 0u) ? spec_occ : 1.0;
+		env_spec = vec3(
+			ssr_occ * fma(om_ssr, env_spec.x, env_brdf.x * gmed3_0(65504.0, ssr_c.x)),
+			ssr_occ * fma(om_ssr, env_spec.y, env_brdf.y * gmed3_0(65504.0, ssr_c.y)),
+			ssr_occ * fma(om_ssr, env_spec.z, env_brdf.z * gmed3_0(65504.0, ssr_c.z))
+		);
+	}
+
+	// ---- Section 10: Final combine, optional IGN bit-dither, clamp & dual store (RDNA 0x27dc..0x2a90) ----
+	final_diff = vec3(
+		fma(gi_diff.x, (dfg.z * mb_ao.x) * diff_albedo.x, final_diff.x),
+		fma(gi_diff.y, (dfg.z * mb_ao.y) * diff_albedo.y, final_diff.y),
+		fma(gi_diff.z, (dfg.z * mb_ao.z) * diff_albedo.z, final_diff.z)
+	);
+	vec3 out_diff = vec3(cb_out_scale * final_diff.x, cb_out_scale * final_diff.y, cb_out_scale * final_diff.z);
+
+	const uint  dither_mode = CB(180u);
+	const float dither_seed = CBF(181u);
+	const float dither_base = fma(fpy, 0.00583714992, fma(0.0671105608, fpx, dither_seed));
+	const bool  split_diffuse = (flags & 0x80u) != 0u;
+	const float max_val = CBF(31u);
+
+	float dither_off2 = 0.0;
+	if (split_diffuse) {
+		if (dither_mode != 0u) {
+			out_diff = apply_ign_dither(out_diff, dither_base, dither_mode);
+			dither_off2 = 0.407649219; // 0x3ed0b766
+		}
+		const vec3 diff_clamped = vec3(
+			gmax0(gmin(max_val, out_diff.x)),
+			gmax0(gmin(max_val, out_diff.y)),
+			gmax0(gmin(max_val, out_diff.z))
+		);
+		imageStore(image_31[0], icoord, vec4(diff_clamped, 0.0));
+	}
+
+	precise vec3 out_comb = vec3(
+		fma(ecomp.x, env_spec.x, cb_out_scale * final_spec.x) + (split_diffuse ? 0.0 : out_diff.x),
+		fma(ecomp.y, env_spec.y, cb_out_scale * final_spec.y) + (split_diffuse ? 0.0 : out_diff.y),
+		fma(ecomp.z, env_spec.z, cb_out_scale * final_spec.z) + (split_diffuse ? 0.0 : out_diff.z)
+	);
+	if (dither_mode != 0u) {
+		out_comb = apply_ign_dither(out_comb, dither_off2 + dither_base, dither_mode);
+	}
+	const vec3 comb_clamped = vec3(
+		gmax0(gmin(max_val, out_comb.x)),
+		gmax0(gmin(max_val, out_comb.y)),
+		gmax0(gmin(max_val, out_comb.z))
+	);
+	imageStore(image_31[1], icoord, vec4(comb_clamped, 0.0));
+}

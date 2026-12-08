@@ -1,9 +1,12 @@
 #include "common/emulatorConfig.h"
 
 #include "common/assert.h"
+#include "common/switches.h"
 
 #include <algorithm>
 #include <atomic>
+#include <cstdlib>
+#include <cstring>
 #include <memory>
 #include <thread>
 
@@ -47,6 +50,21 @@ const std::string& GetUserName() {
 
 int32_t GetUserId() {
 	return g_config->user_id;
+}
+
+bool TwoPlayers() {
+	// An environment switch, not a command-line option: a launcher can set it for every engine it
+	// starts, and an engine without it ignores it.
+	static const bool enabled = [] {
+		const char* text = KYTY_GETENV("KYTY_TWO_PLAYERS");
+		return text != nullptr && text[0] != '\0' && std::strcmp(text, "0") != 0;
+	}();
+	return enabled;
+}
+
+int32_t GetPlayerUserId(int player) {
+	// Player 2 is the next user id, the value UFC 6 local versus was first played with.
+	return g_config->user_id + (player > 0 ? 1 : 0);
 }
 
 const std::string& GetAudioInputDevice() {

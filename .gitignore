@@ -6,3 +6,20 @@ _Build/vscode-clang/
 _Build/
 cmake-build-debug/
 _PipelineCache/
+
+# UFC 6 work: run outputs, game data and local backups never go in the repo
+ufc6/run/_*/
+ufc6/run/_perf-patch.json
+ufc6/run/_diag-patch.json
+ufc6/run/_verify-patch.json
+ufc6/run/imgui.ini
+*.exe
+*.pdb
+*.dll
+*.log
+eboot.bin
+*.shaders
+*.spvasm
+*.before-*
+*.bak-*
+__pycache__/

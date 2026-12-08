@@ -5,7 +5,9 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <string>
+#include <type_traits>
 
 // Opt-in accounting of host waits on the GPU (--drain-stats). Wait sites record their kind and
 // duration under the calling thread's innermost reason scope and the PM4 packet it is executing.
@@ -143,6 +145,70 @@ inline void NoteFrameUpload(uint64_t bytes) noexcept {
 	}
 }
 
+// KYTY_DEBUG_BARRIER_SOURCES=1 (with --drain-stats): host pipeline barriers, render pass begins and
+// timestamp writes per frame by the code path that records them, with the src->dst stage masks
+// they use. On NVIDIA a barrier with shader stages on either side drains the pipe (an Nsight trace
+// of a fight: SMs idle 36 % of the frame at ~700 drains a frame); the lines say which paths those
+// are. Off, a call site costs one static bool check.
+[[nodiscard]] inline bool BarrierSourcesEnabled() noexcept {
+	static const bool enabled = std::getenv("KYTY_DEBUG_BARRIER_SOURCES") != nullptr;
+	return enabled;
+}
+// `source` is a string literal naming the path; masks are VkPipelineStageFlags2 bits (the legacy
+// VkPipelineStageFlags bits have the same values), 0 for render pass begins.
+void NoteBarrierSlow(const char* source, uint64_t src_stages, uint64_t dst_stages) noexcept;
+// KYTY_NSIGHT_LABELS=1: the render scheduler's hook that ends the open Nsight label and opens
+// "barrier <source>" (CommandScheduler::BarrierLabelThunk), so a barrier's wait is not counted
+// as the previous draw's or dispatch's time. Called before the barrier is recorded.
+inline void (*g_barrier_label)(const char* source) noexcept = nullptr;
+template <typename T>
+[[nodiscard]] constexpr uint64_t StageBits(T stages) noexcept {
+	if constexpr (std::is_enum_v<T> || std::is_integral_v<T>) {
+		return static_cast<uint64_t>(stages);
+	} else {
+		return static_cast<uint64_t>(static_cast<typename T::MaskType>(stages)); // vk::Flags
+	}
+}
+template <typename Src, typename Dst>
+inline void NoteBarrier(const char* source, Src src_stages, Dst dst_stages) noexcept {
+	if (g_barrier_label != nullptr) [[unlikely]] {
+		g_barrier_label(source);
+	}
+	if (BarrierSourcesEnabled()) [[unlikely]] {
+		NoteBarrierSlow(source, StageBits(src_stages), StageBits(dst_stages));
+	}
+}
+inline void NoteBarrier(const char* source) noexcept {
+	if (g_barrier_label != nullptr) [[unlikely]] {
+		g_barrier_label(source);
+	}
+	if (BarrierSourcesEnabled()) [[unlikely]] {
+		NoteBarrierSlow(source, 0, 0);
+	}
+}
+// A pipelineBarrier2: the union of its barriers' stage masks.
+template <typename Dependency>
+inline void NoteBarrier2(const char* source, const Dependency& dependency) noexcept {
+	if (g_barrier_label != nullptr) [[unlikely]] {
+		g_barrier_label(source);
+	}
+	if (!BarrierSourcesEnabled()) [[likely]] {
+		return;
+	}
+	uint64_t   src = 0;
+	uint64_t   dst = 0;
+	const auto add = [&](const auto* barriers, uint32_t count) {
+		for (uint32_t i = 0; i < count; i++) {
+			src |= StageBits(barriers[i].srcStageMask);
+			dst |= StageBits(barriers[i].dstStageMask);
+		}
+	};
+	add(dependency.pMemoryBarriers, dependency.memoryBarrierCount);
+	add(dependency.pBufferMemoryBarriers, dependency.bufferMemoryBarrierCount);
+	add(dependency.pImageMemoryBarriers, dependency.imageMemoryBarrierCount);
+	NoteBarrierSlow(source, src, dst);
+}
+
 // KYTY_DEBUG_GPU_TIMELINE=<start s>:<seconds> (with --drain-stats): during that window after the
 // first call, "tl" lines in stdout give each command buffer's handover time on the GPU thread and
 // its GPU start and end timestamps, and each GPU-thread idle period (waiting for the game), all in
@@ -182,6 +248,10 @@ void Stop();
 
 void Record(Kind kind, Reason reason, uint32_t pm4_op, uint64_t value) noexcept;
 void CountFrame(bool new_frame) noexcept;
+// Number of new game frames presented so far (incremented in CountFrame).
+[[nodiscard]] uint64_t FrameCount() noexcept;
+// The game window gained or lost keyboard focus (alt-tab); each interval reports the time without it.
+void NoteWindowFocus(bool focused) noexcept;
 // A GPU-memory fault stalled the faulting thread for `ns`; keyed by the faulting instruction.
 void RecordFaultSite(uint64_t pc, uint64_t address, bool write, uint64_t ns) noexcept;
 // A recorded GPU command writes [vaddr, vaddr+size). Read fault sites report the newest such
@@ -189,6 +259,10 @@ void RecordFaultSite(uint64_t pc, uint64_t address, bool write, uint64_t ns) noe
 void RecordGpuWrite(uint64_t vaddr, uint64_t size) noexcept;
 // GPU time of one command buffer's zone intervals.
 void RecordZones(const ZoneSample* samples, size_t count) noexcept;
+// KYTY_GPU_ZONES_SAMPLE: one completed sampled frame's zone intervals, its own GPU busy time, and
+// the mean GPU busy time of its non-sampled neighbour frames (0 if none).
+void RecordSampledZoneFrame(const ZoneSample* samples, size_t count, uint64_t frame_gpu_ns,
+                            uint64_t neighbour_gpu_ns) noexcept;
 
 inline void Record(Kind kind, uint64_t value) noexcept {
 	if (Enabled()) {

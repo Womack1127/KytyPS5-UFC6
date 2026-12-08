@@ -578,12 +578,49 @@ static bool GraphicsStateFilterEnabled() {
 	return enabled;
 }
 
+static bool ContextUnchanged(uint64_t writes, uint64_t hash, uint64_t current_hash);
+
+// KYTY_DYNAMIC_STATE_CHAIN=1 (toggle via KYTY_DYNAMIC_STATE_CHAIN_OFF_FILE): skip
+// recomputing viewports/scissors/depth/stencil/color-write dynamic state when context
+// registers, framebuffer extent, color mask, VS program, and depth flags are unchanged.
+static bool DynamicStateChainEnabled() {
+	static const bool enabled = [] {
+		const char* text = KYTY_GETENV("KYTY_DYNAMIC_STATE_CHAIN");
+		return text != nullptr && std::strcmp(text, "0") != 0;
+	}();
+	static FileSwitch off(KYTY_GETENV("KYTY_DYNAMIC_STATE_CHAIN_OFF_FILE"), "dynamic-state-chain");
+	return enabled && !off.Exists();
+}
+
 static void SetGraphicsDynamicParams(const CommandBuffer& buffer, vk::CommandBuffer vk_buffer,
                                      const ShaderVertexInputInfo& vs_input_info,
                                      const RenderDepthInfo& depth, const RenderState& rendering) {
 	KYTY_PROFILER_FUNCTION();
 
-	const auto& ctx = buffer.GetRegisters();
+	const auto& ctx   = buffer.GetRegisters();
+	auto&       known = buffer.GetGraphicsState();
+	uint32_t    color_mask = 0;
+	for (uint32_t slot = 0; slot < rendering.num_color_attachments; slot++) {
+		if (rendering.color_attachments[slot].image_view != nullptr) {
+			color_mask |= 1u << slot;
+		}
+	}
+	const bool dyn_chain = DynamicStateChainEnabled() && GraphicsStateFilterEnabled() &&
+	                       !DynamicDepthBoundsEnabled();
+	const uint64_t cx_hash = dyn_chain ? ctx.ContentHash() : 0u;
+	if (dyn_chain && known.fixed_valid &&
+	    ContextUnchanged(known.dynamic_cx_writes, known.dynamic_cx_hash, cx_hash) &&
+	    known.dynamic_vs_program == vs_input_info.stage.program &&
+	    known.dynamic_width == rendering.width && known.dynamic_height == rendering.height &&
+	    known.dynamic_color_count == rendering.num_color_attachments &&
+	    known.dynamic_color_mask == color_mask &&
+	    known.dynamic_depth_format == depth.desc.view_info.format &&
+	    known.depth_test == (depth.depth_test_enable ? VK_TRUE : VK_FALSE) &&
+	    known.depth_write == (depth.depth_write_enable ? VK_TRUE : VK_FALSE) &&
+	    known.depth_compare == depth.depth_compare_op &&
+	    known.stencil_test == (depth.stencil_test_enable ? VK_TRUE : VK_FALSE)) {
+		return;
+	}
 	const auto&        vp  = ctx.GetScreenViewport();
 	const vk::Extent2D framebuffer_extent {rendering.width, rendering.height};
 	const auto& outputs = vs_input_info.stage.program->info.outputs;
@@ -627,7 +664,6 @@ static void SetGraphicsDynamicParams(const CommandBuffer& buffer, vk::CommandBuf
 	DebugResolution(viewports[0].width, viewports[0].height, rendering.width, rendering.height);
 	// Consecutive draws mostly repeat their state: only changed values are recorded (see
 	// CommandBuffer::GraphicsState).
-	auto& known = buffer.GetGraphicsState();
 	if (!GraphicsStateFilterEnabled()) {
 		buffer.InvalidateGraphicsState();
 	}
@@ -762,6 +798,16 @@ static void SetGraphicsDynamicParams(const CommandBuffer& buffer, vk::CommandBuf
 		known.color_write_count = 0;
 	}
 #endif
+	if (dyn_chain) {
+		known.dynamic_cx_writes    = HW::g_context_register_writes;
+		known.dynamic_cx_hash      = cx_hash;
+		known.dynamic_vs_program   = vs_input_info.stage.program;
+		known.dynamic_width        = rendering.width;
+		known.dynamic_height       = rendering.height;
+		known.dynamic_color_count  = rendering.num_color_attachments;
+		known.dynamic_color_mask   = color_mask;
+		known.dynamic_depth_format = depth.desc.view_info.format;
+	}
 }
 
 static bool DrawHasValidVertexShader(const HW::Shader& sh_ctx) {
@@ -951,6 +997,7 @@ RenderState RenderExecutor::AcquireRenderTargets(CommandBuffer& buffer, RenderCo
                                                  uint32_t color_count, RenderDepthInfo& depth,
                                                  vk::ImageAspectFlags& feedback_aspects,
                                                  std::span<PreparedBindings* const> stages) {
+	KYTY_PROFILER_FUNCTION();
 	EXIT_IF(colors == nullptr || color_count > RENDER_COLOR_ATTACHMENTS_MAX);
 	feedback_aspects = {};
 	auto&       cache = m_context.GetTextureCache();
@@ -1387,9 +1434,27 @@ struct PreparedVertexBuffers {
 	uint32_t                               count = 0;
 };
 
+// KYTY_VB_IB_CACHE=1 (toggle via KYTY_VB_IB_CACHE_OFF_FILE): cache clean read-only VB/IB
+// acquisitions via BufferCache::KeepReadBinding and filter redundant vkCmdBindVertexBuffers2/IndexBuffer.
+static bool VbIbCacheEnabled() {
+	static const bool enabled = [] {
+		const char* text = KYTY_GETENV("KYTY_VB_IB_CACHE");
+		return text != nullptr && std::strcmp(text, "0") != 0;
+	}();
+	static FileSwitch off(KYTY_GETENV("KYTY_VB_IB_CACHE_OFF_FILE"), "vb-ib-cache");
+	return enabled && !off.Exists();
+}
+
+static uint32_t VbIbCacheSlot(uint64_t address, uint64_t size) noexcept {
+	const uint64_t x = (address >> 4u) ^ (size * 0x9e3779b97f4a7c15ull);
+	return static_cast<uint32_t>((x ^ (x >> 17u)) & 63u);
+}
+
 // Fills `prepared` in place: it is three RES_MAX arrays, which a returned copy moved per draw.
+template <typename RangeCache>
 static void AcquireVertexBuffers(CommandBuffer& buffer, const ShaderVertexInputInfo& vs_input_info,
-                                 PreparedVertexBuffers& prepared) {
+                                 PreparedVertexBuffers& prepared, RangeCache& range_cache) {
+	KYTY_PROFILER_FUNCTION();
 	EXIT_IF(vs_input_info.buffers_num < 0 ||
 	        vs_input_info.buffers_num > ShaderVertexInputInfo::RES_MAX);
 
@@ -1430,16 +1495,50 @@ static void AcquireVertexBuffers(CommandBuffer& buffer, const ShaderVertexInputI
 		merged_ranges[merged_count++] = {range.base_address, range.requested_end, 0, nullptr, 0};
 	}
 
-	auto& cache = buffer.GetContext().GetBufferCache();
+	auto&      cache   = buffer.GetContext().GetBufferCache();
+	const bool caching = VbIbCacheEnabled();
+	const auto map_gen = caching ? Libs::LibKernel::Memory::RangeMapGeneration() + 1u : 0u;
+	const auto buf_set = caching ? cache.BufferSetGeneration() : 0u;
+	std::array<vk::Buffer, ShaderVertexInputInfo::RES_MAX> merged_handles {};
 	for (uint32_t i = 0; i < merged_count; i++) {
-		auto& range = merged_ranges[i];
+		auto&      range = merged_ranges[i];
+		const auto req   = range.RequestedSize();
+		if (caching) {
+			const auto& entry = range_cache[VbIbCacheSlot(range.base_address, req)];
+			if (entry.map_generation == map_gen && entry.buffer_set == buf_set &&
+			    entry.address == range.base_address && entry.requested_size == req &&
+			    entry.handle != nullptr &&
+			    cache.KeepReadBinding(entry.id, entry.address, entry.clamped_size)) {
+				range.acquired_end  = range.base_address + entry.clamped_size;
+				merged_handles[i]   = entry.handle;
+				range.buffer_offset = entry.offset;
+				continue;
+			}
+		}
 		// PPSA20298
-		const auto size =
-		    Libs::LibKernel::Memory::ClampRangeSize(range.base_address, range.RequestedSize());
+		const auto size = Libs::LibKernel::Memory::ClampRangeSize(range.base_address, req);
 		range.acquired_end = range.base_address + size;
-		const auto [host, offset] = cache.ObtainBuffer(range.base_address, size, false);
-		range.buffer        = host;
-		range.buffer_offset = offset;
+		if (caching) {
+			const auto id             = cache.FindBuffer(range.base_address, size);
+			const auto [host, offset] = cache.ObtainBuffer(range.base_address, size, false, false, id);
+			merged_handles[i]         = host->Handle();
+			range.buffer_offset       = offset;
+			if (cache.IsBufferHandle(id, merged_handles[i])) {
+				auto& entry          = range_cache[VbIbCacheSlot(range.base_address, req)];
+				entry.address        = range.base_address;
+				entry.requested_size = req;
+				entry.clamped_size   = size;
+				entry.id             = id;
+				entry.handle         = merged_handles[i];
+				entry.offset         = offset;
+				entry.map_generation = map_gen;
+				entry.buffer_set     = cache.BufferSetGeneration();
+			}
+		} else {
+			const auto [host, offset] = cache.ObtainBuffer(range.base_address, size, false);
+			merged_handles[i]         = host->Handle();
+			range.buffer_offset       = offset;
+		}
 	}
 
 	// Rebuild slot bindings, offsetting non-empty slots into their acquired merged range.
@@ -1468,7 +1567,8 @@ static void AcquireVertexBuffers(CommandBuffer& buffer, const ShaderVertexInputI
 			     vertex.addr);
 		}
 
-		prepared.buffers[i] = range->buffer->Handle();
+		const auto merged_index = static_cast<size_t>(range - merged_ranges.begin());
+		prepared.buffers[i]     = merged_handles[merged_index];
 		prepared.offsets[i] = range->buffer_offset + vertex.addr - range->base_address;
 		prepared.sizes[i]   = std::min(size, range->acquired_end - vertex.addr);
 	}
@@ -1565,8 +1665,33 @@ static bool ResolvePrimitiveRestart(const CommandBuffer& buffer,
 	return false;
 }
 
+// Asynchronous pipelines never skip a draw into a small color target (at most
+// KYTY_ASYNC_SMALL_TARGET pixels, default 256x256; 0 turns this off): such targets are lookup tables
+// and exposure-style state a title draws once or carries across frames, so one skipped draw leaves
+// them uninitialized for good (UFC 6: 128x128 LUT at startup -> white or black 3D menu). Waiting
+// for their pipeline costs a one-time hitch.
+static bool IsSmallTarget(uint32_t width, uint32_t height) {
+	static const uint64_t limit = [] {
+		const char* text = KYTY_GETENV("KYTY_ASYNC_SMALL_TARGET");
+		return text != nullptr ? std::strtoull(text, nullptr, 10) : uint64_t {256u * 256u};
+	}();
+	return static_cast<uint64_t>(width) * height <= limit;
+}
+
+static bool DrawsSmallTarget(const HW::Context& ctx, uint32_t color_output_mask) {
+	for (uint32_t slot = 0; slot < RENDER_COLOR_ATTACHMENTS_MAX; slot++) {
+		const auto& rt = ctx.GetRenderTarget(slot);
+		if ((color_output_mask & (1u << slot)) != 0 && rt.base.addr != 0 &&
+		    IsSmallTarget(rt.attrib2.width + 1, rt.attrib2.height + 1)) {
+			return true;
+		}
+	}
+	return false;
+}
+
 static void RefreshShaders(CommandBuffer& buffer, const DrawCallInfo& draw,
                            uint32_t color_output_mask, DrawRenderState& state) {
+	KYTY_PROFILER_FUNCTION();
 	auto& ctx    = buffer.GetRegisters();
 	auto& sh_ctx = buffer.GetShaders();
 
@@ -1578,9 +1703,10 @@ static void RefreshShaders(CommandBuffer& buffer, const DrawCallInfo& draw,
 	state.ps_input_info = {};
 	std::array<Prospero::ColorComponentMapping, RENDER_COLOR_ATTACHMENTS_MAX>
 	    target_export_mapping {};
-	for (uint32_t slot = 0; slot < RENDER_COLOR_ATTACHMENTS_MAX; slot++) {
-		const auto& rt = ctx.GetRenderTarget(slot);
-		if ((color_output_mask & (1u << slot)) != 0 && rt.base.addr != 0) {
+	for (uint32_t mask = color_output_mask; mask != 0; mask &= mask - 1u) {
+		const uint32_t slot = static_cast<uint32_t>(std::countr_zero(mask));
+		const auto&    rt   = ctx.GetRenderTarget(slot);
+		if (rt.base.addr != 0) {
 			target_export_mapping[slot] =
 			    TextureGetRenderTargetFormat(rt.info.format, rt.info.channel_type,
 			                                 rt.info.channel_order)
@@ -1596,7 +1722,9 @@ static void RefreshShaders(CommandBuffer& buffer, const DrawCallInfo& draw,
 	state.programs = pipeline_cache.GetGraphicsPrograms(
 	    vertex_shader_info, pixel_shader_info, shader_regs, ctx, buffer.GetUserConfig(),
 	    target_export_mapping, state.ps_active, state.vertex_info, state.ps_input_info,
-	    Config::AsyncPipelinesEnabled() ? ProgramWait::Defer : ProgramWait::Wait);
+	    Config::AsyncPipelinesEnabled() && !DrawsSmallTarget(ctx, color_output_mask)
+	        ? ProgramWait::Defer
+	        : ProgramWait::Wait);
 }
 
 // KYTY_DRAW_CHAIN=0 resolves every indexed draw's targets; KYTY_DEBUG_AB=chain alternates.
@@ -2327,6 +2455,12 @@ bool RenderExecutor::PrepareDrawRenderState(CommandBuffer& buffer, const DrawCal
 	RefreshShaders(buffer, draw, color_output_mask, state);
 	if (state.programs.pending) {
 		// Asynchronous pipelines: a shader is still translating; skip the draw until it is ready.
+		static std::atomic<uint32_t> pending_logs {0};
+		if (pending_logs.fetch_add(1, std::memory_order_relaxed) < 200) {
+			std::printf("async-skip: translating ps_addr=0x%llx vs_addr=0x%llx\n",
+			            static_cast<unsigned long long>(buffer.GetShaders().GetPs().ps_regs.data_addr),
+			            static_cast<unsigned long long>(buffer.GetShaders().GetVs().gs_regs.data_addr));
+		}
 		return false;
 	}
 	// A stage the recompiler skipped (unsupported instruction or resources) has no program: skip
@@ -2492,8 +2626,11 @@ bool RenderExecutor::PrepareDrawRenderState(CommandBuffer& buffer, const DrawCal
 	return true;
 }
 
+template <typename RangeCache>
 static PreparedIndexBuffer PrepareIndexBuffer(CommandBuffer&               buffer,
-                                              const DrawIndexBufferSource& source) {
+                                              const DrawIndexBufferSource& source,
+                                              RangeCache&                  range_cache) {
+	KYTY_PROFILER_FUNCTION();
 	PreparedIndexBuffer prepared;
 	if (source.size == 0) {
 		return prepared;
@@ -2503,6 +2640,33 @@ static PreparedIndexBuffer PrepareIndexBuffer(CommandBuffer&               buffe
 		auto& stream = buffer.GetContext().GetBufferCache().GetUtilityBuffer(MemoryUsage::Stream);
 		prepared.offset = stream.Copy(source.host_data, source.size, 16);
 		prepared.buffer = stream.Handle();
+	} else if (VbIbCacheEnabled()) {
+		auto&      cache   = buffer.GetContext().GetBufferCache();
+		const auto map_gen = Libs::LibKernel::Memory::RangeMapGeneration() + 1u;
+		const auto buf_set = cache.BufferSetGeneration();
+		auto&      entry   = range_cache[VbIbCacheSlot(source.address, source.size)];
+		if (entry.map_generation == map_gen && entry.buffer_set == buf_set &&
+		    entry.address == source.address && entry.requested_size == source.size &&
+		    entry.clamped_size == source.size && entry.handle != nullptr &&
+		    cache.KeepReadBinding(entry.id, entry.address, entry.clamped_size)) {
+			prepared.buffer = entry.handle;
+			prepared.offset = entry.offset;
+		} else {
+			const auto id                   = cache.FindBuffer(source.address, source.size);
+			const auto [buffer_ptr, offset] = cache.ObtainBuffer(source.address, source.size, false, false, id);
+			prepared.buffer                 = buffer_ptr->Handle();
+			prepared.offset                 = offset;
+			if (cache.IsBufferHandle(id, prepared.buffer)) {
+				entry.address        = source.address;
+				entry.requested_size = source.size;
+				entry.clamped_size   = source.size;
+				entry.id             = id;
+				entry.handle         = prepared.buffer;
+				entry.offset         = offset;
+				entry.map_generation = map_gen;
+				entry.buffer_set     = cache.BufferSetGeneration();
+			}
+		}
 	} else {
 		auto [buffer_ptr, offset] =
 		    buffer.GetContext().GetBufferCache().ObtainBuffer(source.address, source.size, false);
@@ -2512,21 +2676,50 @@ static PreparedIndexBuffer PrepareIndexBuffer(CommandBuffer&               buffe
 	return prepared;
 }
 
-static void CommitVertexBuffers(vk::CommandBuffer            vk_buffer,
+static void CommitVertexBuffers(CommandBuffer& buffer, vk::CommandBuffer vk_buffer,
                                 const PreparedVertexBuffers& prepared) {
 	for (uint32_t i = 0; i < prepared.count; i++) {
 		EXIT_IF(prepared.buffers[i] == nullptr);
 	}
-	if (prepared.count != 0) {
-		// Guest descriptor bounds must survive allocation merging in the cache.
-		vk_buffer.bindVertexBuffers2(0, prepared.count, prepared.buffers.data(),
-		                             prepared.offsets.data(), prepared.sizes.data(), nullptr);
+	if (prepared.count == 0) {
+		return;
 	}
+	if (VbIbCacheEnabled() && GraphicsStateFilterEnabled() &&
+	    prepared.count <= CommandBuffer::GraphicsState {}.vb_buffers.size()) {
+		auto& known = buffer.GetGraphicsState();
+		if (known.vb_count == prepared.count &&
+		    std::equal(prepared.buffers.begin(), prepared.buffers.begin() + prepared.count,
+		               known.vb_buffers.begin()) &&
+		    std::equal(prepared.offsets.begin(), prepared.offsets.begin() + prepared.count,
+		               known.vb_offsets.begin()) &&
+		    std::equal(prepared.sizes.begin(), prepared.sizes.begin() + prepared.count,
+		               known.vb_sizes.begin())) {
+			return;
+		}
+		known.vb_count = prepared.count;
+		std::copy_n(prepared.buffers.begin(), prepared.count, known.vb_buffers.begin());
+		std::copy_n(prepared.offsets.begin(), prepared.count, known.vb_offsets.begin());
+		std::copy_n(prepared.sizes.begin(), prepared.count, known.vb_sizes.begin());
+	}
+	// Guest descriptor bounds must survive allocation merging in the cache.
+	vk_buffer.bindVertexBuffers2(0, prepared.count, prepared.buffers.data(),
+	                             prepared.offsets.data(), prepared.sizes.data(), nullptr);
 }
 
-static void CommitIndexBuffer(vk::CommandBuffer vk_buffer, const PreparedIndexBuffer& prepared) {
+static void CommitIndexBuffer(CommandBuffer& buffer, vk::CommandBuffer vk_buffer,
+                              const PreparedIndexBuffer& prepared) {
 	if (prepared.buffer == nullptr) {
 		return;
+	}
+	if (VbIbCacheEnabled() && GraphicsStateFilterEnabled()) {
+		auto& known = buffer.GetGraphicsState();
+		if (known.ib_buffer == prepared.buffer && known.ib_offset == prepared.offset &&
+		    known.ib_type == prepared.type) {
+			return;
+		}
+		known.ib_buffer = prepared.buffer;
+		known.ib_offset = prepared.offset;
+		known.ib_type   = prepared.type;
 	}
 	vk_buffer.bindIndexBuffer(prepared.buffer, prepared.offset, prepared.type);
 }
@@ -3902,8 +4095,8 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
 	PreparedIndexBuffer   index_binding;
 	if (!mesh_active) {
 		LogDrawPhase(draw.Name(), "PrepareVertexBuffers");
-		AcquireVertexBuffers(buffer, state.vertex_info[0], vertex_bindings);
-		index_binding   = PrepareIndexBuffer(buffer, index_source);
+		AcquireVertexBuffers(buffer, state.vertex_info[0], vertex_bindings, m_vb_ib_cache);
+		index_binding   = PrepareIndexBuffer(buffer, index_source, m_vb_ib_cache);
 	}
 	g_draw_phases.Mark(DrawPhaseTimer::GraphicsBindings);
 	vk::ImageAspectFlags feedback_aspects;
@@ -3935,6 +4128,9 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
 		may_defer = may_defer && !StoresData(stage.stage);
 	}
 	may_defer = may_defer && !(state.ps_active && StoresData(state.ps_input_info.stage));
+	for (uint32_t i = 0; i < state.color_count && may_defer; i++) {
+		may_defer = !IsSmallTarget(state.color_info[i].Extent().width, state.color_info[i].Extent().height);
+	}
 	// Target acquisition resolves the actual overlapping read/write aspects for this draw.
 	const auto lookup_pipeline = [&]() -> PipelineCache::Pipeline* {
 		DrainStats::SlowLookupTimer create_timer(DrainStats::Kind::PipelineCreate);
@@ -4066,6 +4262,25 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
 		m_context.GetCommandScheduler().BeginRendering(rendering);
 	}
 	if (found_pipeline == nullptr) {
+		// Asynchronous pipelines skipped this draw: print each skipped shader/target pair once
+		// (a skipped draw whose target persists across frames never recovers: UFC 6 white menu).
+		static std::mutex                   skip_mutex;
+		static std::unordered_set<uint64_t> skip_seen;
+		const uint64_t ps_hash = state.ps_active ? state.ps_input_info.stage.program->shader_hash : 0;
+		const uint64_t vs_hash = state.vertex_info[0].stage.program->shader_hash;
+		const auto&    rt      = state.color_info[0];
+		const uint64_t rt_addr = state.color_count != 0 ? rt.desc.info.data.address : 0;
+		std::scoped_lock skip_lock(skip_mutex);
+		if (skip_seen.insert(ps_hash ^ vs_hash * 31u ^ rt_addr).second && skip_seen.size() < 400) {
+			std::printf("async-skip: ps=%016llx vs=%016llx colors=%u rt0=0x%llx %ux%u fmt=%u depth=%d\n",
+			            static_cast<unsigned long long>(ps_hash), static_cast<unsigned long long>(vs_hash),
+			            state.color_count, static_cast<unsigned long long>(rt_addr),
+			            state.color_count != 0 ? rt.Extent().width : 0u,
+			            state.color_count != 0 ? rt.Extent().height : 0u,
+			            state.color_count != 0 ? static_cast<uint32_t>(rt.desc.info.guest_format) : 0u,
+			            state.depth_info.image_id ? 1 : 0);
+			std::fflush(stdout);
+		}
 		return;
 	}
 	auto& pipeline = *found_pipeline;
@@ -4220,6 +4435,7 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
 			vk::DependencyInfo dependency {};
 			dependency.memoryBarrierCount = 1;
 			dependency.pMemoryBarriers    = &before;
+			DrainStats::NoteBarrier2("draw-indirect args copy", dependency);
 			vk_buffer.pipelineBarrier2(dependency);
 			const vk::BufferCopy region {gpu_arguments.second, gpu_output,
 			                             sizeof(vk::DrawIndirectCommand)};
@@ -4230,6 +4446,7 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
 			after.dstStageMask         = vk::PipelineStageFlagBits2::eDrawIndirect;
 			after.dstAccessMask        = vk::AccessFlagBits2::eIndirectCommandRead;
 			dependency.pMemoryBarriers = &after;
+			DrainStats::NoteBarrier2("draw-indirect args copy", dependency);
 			vk_buffer.pipelineBarrier2(dependency);
 		} else if (m_mesh_indirect == nullptr) {
 			m_mesh_indirect = std::make_unique<MeshIndirectArgs>(m_context.GetGraphics());
@@ -4260,15 +4477,19 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
 			                        gpu_output, {.index_limit = index_limit, .plain = true});
 		}
 	}
+	// Declared before the zone's scope: used after it (tracy-01 07a).
+	vk::PipelineStageFlags shader_write_stages = {};
+	{
+	KYTY_PROFILER_BLOCK("Draw::EmitAndRecord");
 	if (!mesh_active) {
-		CommitVertexBuffers(vk_buffer, vertex_bindings);
+		CommitVertexBuffers(buffer, vk_buffer, vertex_bindings);
 	}
 	if (state.ps_active && !draw.IsIndexed()) {
 		SetDrawDebugPhase(buffer, submit_id, draw, 0x300u);
 	}
 	CommitBindings(buffer, vk::PipelineBindPoint::eGraphics, pipeline, stages);
 	if (!mesh_active) {
-		CommitIndexBuffer(vk_buffer, index_binding);
+		CommitIndexBuffer(buffer, vk_buffer, index_binding);
 	}
 	if (state.ps_active && state.ps_input_info.id_buffer_slot != UINT32_MAX && !mesh_active) {
 		// Layouts reserve this dword for graphics stages (BindingLayout::reserve_object_id); a stage
@@ -4393,7 +4614,6 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
 	if (!draw.IsIndexed()) {
 		SetDrawDebugPhase(buffer, submit_id, draw, 0x600u);
 	}
-	vk::PipelineStageFlags shader_write_stages = {};
 	for (const auto& stage: vertex_stages) {
 		if (HasShaderBufferWrites(stage.stage)) {
 			shader_write_stages |= ShaderPipelineStages(NativeShaderStage(stage.logical_stage));
@@ -4430,6 +4650,7 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
 		}
 	}
 	m_context.GetBufferCache().OnCommandRecorded();
+	}
 	g_draw_phases.Mark(DrawPhaseTimer::Record);
 	if (m_draw_memo_pending_valid && !memo_taken) {
 		DrawMemoRecord(stages, found_pipeline, chain_key);
@@ -4473,6 +4694,40 @@ RenderExecutor::RenderExecutor(RenderContext& context): m_context(context) {}
 
 RenderExecutor::~RenderExecutor() = default;
 
+// KYTY_SHADOW_INTERVAL=N renders the shadow atlas (a depth-only target of 4096x4096 or more, with
+// every color target masked off and depth writes on) on one frame in N; 0 never renders it. Off by
+// default (N=1). Skipped draws return before their shaders and resources are looked up.
+// Ported from Gabo-111/Kyty-UFC5-Optimized 7005e8ee7: in UFC 5 about half of each frame's draws go
+// to an 8192x8192 shadow atlas (UFC 6: 50-58 %). Not tested in game.
+static bool SkipShadowAtlasDraw(const CommandBuffer& buffer) {
+	static const int64_t interval = [] {
+		const char* value = KYTY_GETENV("KYTY_SHADOW_INTERVAL");
+		if (value == nullptr || value[0] == 0) {
+			return int64_t {1};
+		}
+		const auto result = std::clamp<int64_t>(std::strtoll(value, nullptr, 10), 0, 16);
+		std::printf("Shadows: rendering the shadow atlas %s%lld (KYTY_SHADOW_INTERVAL)\n",
+		            result == 0 ? "never, interval " : "on one frame in ", static_cast<long long>(result));
+		return result;
+	}();
+	if (interval == 1) {
+		return false;
+	}
+	const auto frame = static_cast<uint64_t>(buffer.GetContext().GetGpu().GetFrameNum());
+	if (interval > 1 && frame % static_cast<uint64_t>(interval) == 0) {
+		return false;
+	}
+	const auto& hw = buffer.GetRegisters();
+	if (hw.GetRenderTargetMask() != 0 || !hw.GetDepthControl().z_write_enable) {
+		return false;
+	}
+	const auto& z = hw.GetDepthRenderTarget();
+	if (z.z_info.format == Prospero::DepthFormat::kInvalid || !z.size.valid) {
+		return false;
+	}
+	return static_cast<uint32_t>(z.size.x_max) + 1u >= 4096u && static_cast<uint32_t>(z.size.y_max) + 1u >= 4096u;
+}
+
 void RenderExecutor::DrawIndex(uint64_t submit_id, CommandBuffer& buffer,
                                const DrawIndexArgs& args) {
 	KYTY_PROFILER_FUNCTION();
@@ -4497,6 +4752,10 @@ void RenderExecutor::DrawIndex(uint64_t submit_id, CommandBuffer& buffer,
 
 	Common::LockGuard lock(m_context.GetMutex());
 	if (args.index_count == 0 || args.instance_count == 0) {
+		g_pm4_ops.outcome = Pm4OpTimer::Empty;
+		return;
+	}
+	if (SkipShadowAtlasDraw(buffer)) {
 		g_pm4_ops.outcome = Pm4OpTimer::Empty;
 		return;
 	}
@@ -4663,6 +4922,10 @@ void RenderExecutor::DrawAuto(uint64_t submit_id, CommandBuffer& buffer, const D
 
 	Common::LockGuard lock(m_context.GetMutex());
 	if (args.vertex_count == 0 || args.instance_count == 0) {
+		g_pm4_ops.outcome = Pm4OpTimer::Empty;
+		return;
+	}
+	if (SkipShadowAtlasDraw(buffer)) {
 		g_pm4_ops.outcome = Pm4OpTimer::Empty;
 		return;
 	}

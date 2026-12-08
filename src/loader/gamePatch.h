@@ -19,6 +19,11 @@ bool ApplyPending(Program* program);
 // wins where both touch the same code).
 void ApplyBuiltIn(Program* main_program);
 void Clear();
+// UFC 6 Pro: the PSSR quality mode a cheat file fixed (make_pro_patch.py), which picks the 3D render
+// size: 0 Ultra Performance, 1 Performance, 2 Balanced, 3 Quality, 4 Ultra quality, 5 Native (DLAA); -1 without that
+// patch. The in-game menu changes it while the game runs.
+[[nodiscard]] int PssrQuality() noexcept;
+void              SetPssrQuality(int quality) noexcept;
 // The GPU timestamp scale an enabled mod of the cheat file asks for (its optional
 // "gpu_timestamp_scale" field, 25-1000), or 0: e.g. a fixed-resolution patch that needs the game's
 // dynamic resolution on its top step. Read before the game starts.

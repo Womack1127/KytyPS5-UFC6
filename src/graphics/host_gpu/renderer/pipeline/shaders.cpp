@@ -1256,7 +1256,10 @@ Common::UniqueFunction<vk::Pipeline> PrepareComputePipeline(GraphicContext&     
 	EXIT_NOT_IMPLEMENTED(result != vk::Result::eSuccess);
 	EXIT_NOT_IMPLEMENTED(pipeline.pipeline_layout == nullptr);
 
-	const auto wave_size         = input_info.stage.program->wave_size;
+	// A replacement whose .meta requires a subgroup size (e.g. 32 for NVIDIA-written shaders on
+	// AMD RDNA) gets that size instead of the guest wave size.
+	const auto required          = input_info.stage.program->required_subgroup;
+	const auto wave_size         = required != 0u ? required : input_info.stage.program->wave_size;
 	const bool required_subgroup = graphics.compute_subgroup_size_control_enabled &&
 	                               wave_size >= graphics.min_subgroup_size &&
 	                               wave_size <= graphics.max_subgroup_size;

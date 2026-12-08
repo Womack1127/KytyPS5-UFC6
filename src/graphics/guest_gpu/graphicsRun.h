@@ -11,12 +11,14 @@
 #include <atomic>
 #include <cstdint>
 #include <deque>
+#include <functional>
 #include <memory>
 #include <set>
 #include <mutex>
 #include <semaphore>
 #include <span>
 #include <thread>
+#include <vector>
 
 namespace Libs::Graphics {
 
@@ -42,6 +44,22 @@ public:
 	void SuspendPoint();
 	// Wait for guest command processing, including all compute queues (not native GPU completion).
 	void              WaitForIdle();
+	// KYTY_FRAME_CAPTURE start: a graphics or compute submission not yet complete, with the commands it
+	// has left. A started one has one entry per buffer level (innermost first), from where it stopped.
+	struct PendingSubmission {
+		bool                      graphics = false;
+		uint32_t                  queue    = 0; // Compute: the guest queue id.
+		std::span<const uint32_t> commands;
+		std::span<const uint32_t> constants;
+		bool                      started = false;
+	};
+	// KYTY_FRAME_CAPTURE start: the GPU thread starts no submission until ReleaseCaptureHold (it still runs
+	// queued commands, e.g. downloads). Waits up to `timeout_ms` for the one it runs to stop; false if not.
+	bool HoldForCapture(uint32_t timeout_ms);
+	void ReleaseCaptureHold();
+	// Calls `func` under the queue lock with the pending submissions, oldest first (during a hold).
+	void CollectPendingForCapture(const std::function<void(const std::vector<PendingSubmission>&)>& func);
+	void              WakeBlockedForReplay();
 	[[nodiscard]] int GetFrameNum() const;
 
 	[[nodiscard]] static bool IsGpuThread() noexcept;
@@ -103,6 +121,8 @@ private:
 	// Next sequence at each recent suspend point (GuestGpu::Done), oldest first.
 	std::deque<uint64_t>                           m_done_marks;
 	bool                                           m_processing        = false;
+	bool                                           m_in_submission     = false; // Between pick and requeue.
+	bool                                           m_capture_hold      = false;
 	bool                                           m_accepting         = true;
 	bool                                           m_stopping          = false;
 	bool                                           m_shutdown_complete = false;

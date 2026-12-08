@@ -7,10 +7,12 @@
 #include "common/switches.h"
 #include "kernel/memory.h"
 #include "loader/elf.h"
+#include "loader/modLog.h"
 #include "loader/runtimeLinker.h"
 #include "loader/systemContent.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -41,11 +43,23 @@ struct Plan {
 	std::vector<Write>       writes;
 	std::vector<std::string> mod_names;
 	std::vector<uint64_t>    cave_pages;
+	// Read-only logging hooks from the mods' "log" arrays (see modLog.h). Their bytes are checked
+	// like writes: writes[i] belongs to log_hooks[i].
+	std::vector<ModLog::Hook> log_hooks;
+	std::string               log_file;
 };
 
 using Json = nlohmann::json;
 
 std::unique_ptr<Plan> g_pending_plan;
+// Where a cheat file put UFC 6's PSSR quality-mode patch (make_pro_patch.py: mov ecx, 0x900 + q;
+// jmp +2; jmp -9), or 0.
+std::atomic<uint64_t> g_pssr_quality_site {0};
+
+bool IsPssrQualityPatch(const std::vector<uint8_t>& on) {
+	return on.size() == 9 && on[0] == 0xb9 && on[2] == 0x09 && on[3] == 0x00 && on[4] == 0x00 &&
+	       on[5] == 0xeb && on[6] == 0x02 && on[7] == 0xeb && on[8] == 0xf7;
+}
 std::vector<uint64_t> g_applied_cave_pages;
 
 bool Fail(std::string* error, std::string message) {
@@ -80,12 +94,41 @@ bool LoadPlan(const std::filesystem::path& path, Plan* plan, std::string* error)
 	plan->version  = root["version"].get<std::string>();
 	plan->process  = root["process"].get<std::string>();
 
+	std::vector<Write> hook_checks;
 	for (const auto& mod: root["mods"]) {
 		if (!mod.value("enabled", true)) {
 			continue;
 		}
 		const auto name = mod["name"].get<std::string>();
 		plan->mod_names.push_back(name);
+		if (mod.contains("log")) {
+			plan->log_file = mod.value("log_file", plan->log_file);
+			for (const auto& entry: mod["log"]) {
+				ModLog::Hook hook;
+				hook.name           = entry.value("name", std::string("?"));
+				hook.source_address = std::stoull(entry["offset"].get<std::string>(), nullptr, 16);
+				hook.mode           = entry.value("mode", std::string());
+				hook.args           = entry.value("args", std::string());
+				hook.ret            = entry.value("ret", false);
+				const auto& mode    = hook.mode;
+				if (!ParseBytes(entry["off"].get<std::string>(), &hook.moved) ||
+				    hook.moved.size() < 5 || hook.args.size() > 6 ||
+				    hook.args.find_first_not_of("iqpsSt") != std::string::npos ||
+				    !(mode.empty() || mode == "once" || mode == "resp_open" ||
+				      mode == "resp_set" || mode == "resp_send")) {
+					return Fail(error, "invalid log hook " + hook.name);
+				}
+				Write check;
+				check.source_address = hook.source_address;
+				check.off            = hook.moved;
+				check.on             = hook.moved;
+				hook_checks.push_back(std::move(check));
+				plan->log_hooks.push_back(std::move(hook));
+			}
+		}
+		if (!mod.contains("memory")) {
+			continue;
+		}
 		for (const auto& entry: mod["memory"]) {
 			Write write;
 			write.source_address = std::stoull(entry["offset"].get<std::string>(), nullptr, 16);
@@ -97,6 +140,11 @@ bool LoadPlan(const std::filesystem::path& path, Plan* plan, std::string* error)
 			plan->writes.push_back(std::move(write));
 		}
 	}
+	if (!plan->log_hooks.empty() && plan->log_file.empty()) {
+		return Fail(error, "a mod with a log array needs a log_file");
+	}
+	// Ahead of the real writes, so a cheat that patches the same bytes wins (the hook is then skipped).
+	plan->writes.insert(plan->writes.begin(), hook_checks.begin(), hook_checks.end());
 	return true;
 }
 
@@ -241,6 +289,9 @@ bool ApplyWrites(Plan* plan, const Program& program, std::string* error) {
 			                                                  write.on.size())) {
 				return Fail(error, "could not finalize cheat write");
 			}
+			if (IsPssrQualityPatch(write.on)) {
+				g_pssr_quality_site.store(write.target_address, std::memory_order_release);
+			}
 		}
 	}
 	return true;
@@ -346,12 +397,39 @@ bool ApplyPending(Program* program) {
 	for (const auto& name: g_pending_plan->mod_names) {
 		::printf("Successfully applied cheat: %s\n", name.c_str());
 	}
+	if (auto& hooks = g_pending_plan->log_hooks; !hooks.empty()) {
+		for (size_t index = 0; index < hooks.size(); index++) {
+			hooks[index].target_address = g_pending_plan->writes[index].target_address;
+		}
+		if (!ModLog::Install(std::move(hooks), g_pending_plan->log_file, program->base_vaddr,
+		                     program->base_vaddr + program->mapped_size, &error)) {
+			::printf("Game cheat: log hooks not installed: %s\n", error.c_str());
+		}
+	}
 	g_applied_cave_pages = std::move(g_pending_plan->cave_pages);
 	g_pending_plan.reset();
 	return true;
 }
 
+int PssrQuality() noexcept {
+	const auto site = g_pssr_quality_site.load(std::memory_order_acquire);
+	return site == 0 ? -1 : *reinterpret_cast<const volatile uint8_t*>(site + 1);
+}
+
+void SetPssrQuality(int quality) noexcept {
+	const auto site = g_pssr_quality_site.load(std::memory_order_acquire);
+	if (site == 0 || quality < 0 || quality > 5) {
+		return;
+	}
+	// One byte of the immediate: a guest thread sees either the old or the new mode.
+	*reinterpret_cast<volatile uint8_t*>(site + 1) = static_cast<uint8_t>(quality);
+	(void)Common::VirtualMemory::FlushInstructionCache(site + 1, 1);
+	::printf("Game patch: PSSR quality mode %d\n", quality);
+	std::fflush(stdout);
+}
+
 void Clear() {
+	ModLog::Flush();
 	if (g_pending_plan != nullptr) {
 		ReleaseCaves(&g_pending_plan->cave_pages);
 	}

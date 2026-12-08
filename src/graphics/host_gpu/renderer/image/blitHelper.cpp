@@ -222,6 +222,7 @@ void BlitHelper::ReinterpretColorAsMsDepth(Image& source, Image& destination) {
 	rendering.layerCount        = 1;
 	rendering.pDepthAttachment  = &depth_attachment;
 	command.beginRendering(&rendering);
+	DrainStats::NoteBarrier("begin-rendering blit");
 
 	vk::DescriptorImageInfo descriptor_image {};
 	descriptor_image.imageView   = source_view;
@@ -350,6 +351,7 @@ void BlitHelper::ScaleColor(vk::CommandBuffer command, Image& source, vk::ImageV
 	rendering.colorAttachmentCount = 1;
 	rendering.pColorAttachments   = &color_attachment;
 	command.beginRendering(&rendering);
+	DrainStats::NoteBarrier("begin-rendering blit");
 
 	vk::DescriptorImageInfo descriptor_image {};
 	descriptor_image.sampler     = m_scale_sampler;

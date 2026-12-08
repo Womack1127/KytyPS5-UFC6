@@ -376,11 +376,18 @@ enum class DescriptorBindingKind : uint32_t {
 	FlattenedSrt,
 	ShaderData,
 	SharedMemory,
+	// Uniform views of buffers only read by in-range immediate ReadConstBuffer (constant cache).
+	UniformBuffers,
 	Count,
 };
 
+// The uniform view range (maxUniformBufferRange is at least 64 KiB on the hosts that run the
+// emulator); constant reads stay below it with the base adjustment.
+inline constexpr uint32_t UniformBufferBytes     = 65536u;
+inline constexpr uint32_t UniformBufferBaseSlack = 256u;
+
 static_assert(static_cast<uint32_t>(DescriptorBindingKind::Samplers) == 49u);
-static_assert(static_cast<uint32_t>(DescriptorBindingKind::Count) == 56u);
+static_assert(static_cast<uint32_t>(DescriptorBindingKind::Count) == 57u);
 
 struct PushData {
 	static constexpr uint32_t DwordCount = 32;
@@ -676,6 +683,8 @@ struct CompiledShaderInfo {
 	ShaderType                    stage               = ShaderType::Unknown;
 	uint64_t                      shader_hash         = 0;
 	uint32_t                      wave_size           = 64;
+	// Host subgroup size a replacement's .meta requires (0 = none); see ApplyShaderReplacement.
+	uint32_t                      required_subgroup   = 0;
 	uint32_t                      user_data_base      = 0;
 	uint32_t                      user_data_count     = 64;
 	uint32_t                      scratch_dwords      = 0;
@@ -909,6 +918,7 @@ struct Program: ResourcePlan {
 	std::vector<std::unique_ptr<Block>> block_storage;
 	BlockList                           blocks;
 	uint32_t                      wave_size      = 64;
+	uint32_t                      required_subgroup = 0;
 	uint32_t                      scratch_dwords = 0;
 	bool                          dispatcher_fallback = false;
 	CFG::FailureKind              cfg_failure_kind    = CFG::FailureKind::None;

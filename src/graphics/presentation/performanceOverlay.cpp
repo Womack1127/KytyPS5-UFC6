@@ -4,11 +4,15 @@
 #include "common/emulatorConfig.h"
 #include "common/hostStats.h"
 #include "common/switches.h"
+#include "graphics/frameCapture.h"
 #include "graphics/host_gpu/graphicContext.h"
 #include "graphics/host_gpu/renderer/cache/dirtyRefresh.h"
 #include "graphics/host_gpu/renderer/debug.h"
+#include "graphics/host_gpu/renderer/dlss.h"
 #include "imgui.h"
 #include "kernel/memory.h"
+#include "loader/gamePatch.h"
+#include <SDL3/SDL.h>
 #include "libs/agc.h"
 
 #include <cstdlib>
@@ -17,6 +21,7 @@
 #include <atomic>
 #include <cctype>
 #include <chrono>
+#include <cmath>
 #include <condition_variable>
 #include <cstdarg>
 #include <cstdio>
@@ -93,7 +98,9 @@ struct Snapshot {
 	LibKernel::Memory::DebugStats            guest_memory;
 	uint64_t                                 render_size = 0; // Width << 32 | height.
 	uint64_t                                 pssr_sizes  = 0; // 0: no PS5 Pro upscaling lately.
-	const char*                              pssr_upscaler       = "linear";
+	PssrUpscaler                             pssr_upscaler = PssrUpscaler::Linear; // most of the window's requests
+	UpscaleQuality                           pssr_quality  = UpscaleQuality::Unknown;
+	uint32_t                                 pssr_share    = 100; // its share of them, %
 	uint64_t                                 texture_cache_bytes = 0;
 	uint64_t                                 texture_images      = 0;
 	uint64_t                                 buffer_cache_bytes  = 0;
@@ -110,11 +117,15 @@ std::mutex        g_host_mutex;
 Common::HostStats g_host_stats;
 std::jthread      g_sampler;
 
-// The last PS5 Pro upscaling request: render w << 48 | h << 32 | output w << 16 | h, when (steady
-// clock nanoseconds) and the upscaler's name, see PerformanceOverlayRecordPssr.
-std::atomic<uint64_t>    g_pssr_sizes {0};
-std::atomic<int64_t>     g_pssr_time_ns {0};
-std::atomic<const char*> g_pssr_upscaler {"linear"};
+// The last PS5 Pro upscaling request: render w << 48 | h << 32 | output w << 16 | h and when (steady
+// clock nanoseconds); per upscaler, the requests it made while the panel was shown since the
+// panel's last refresh, and its last quality mode. See PerformanceOverlayRecordPssr.
+constexpr size_t                             UPSCALERS = static_cast<size_t>(PssrUpscaler::Count);
+std::atomic<uint64_t>                        g_pssr_sizes {0};
+std::atomic<int64_t>                         g_pssr_time_ns {0};
+std::array<std::atomic<uint32_t>, UPSCALERS> g_pssr_counts {};
+std::array<std::atomic<uint8_t>, UPSCALERS>  g_pssr_quality {};
+std::atomic<uint8_t>                         g_pssr_last {0}; // the last request's upscaler
 
 int64_t NowNs() {
 	return std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now().time_since_epoch()).count();
@@ -329,34 +340,140 @@ float ContentWidth(bool details, float graph_width) {
 	return width;
 }
 
-// A small outlined "PRO" tag at the end of the header line, right-aligned to `right` (screen x) and
-// centred on a line of `line_height`, when the Pro mode is on (KYTY_TRINITY_MODE=1); nothing when it
-// is off.
-void DrawProBadge(float line_y, float line_height, float right, float scale, bool on) {
-	if (!on) {
+// Small outlined tags at the end of the header line, right-aligned together to `right` (screen x)
+// and centred on a line of `line_height`: during a Play-perf A/B the blind half letter (A or B, see
+// AbBlindLetter), then "PRO" when the Pro mode is on (KYTY_TRINITY_MODE=1). Nothing when neither.
+void DrawBadges(float line_y, float line_height, float right, float scale, bool pro, char ab) {
+	const char                 ab_text[2] = {ab, '\0'};
+	std::array<const char*, 2> names {};
+	size_t                     count = 0;
+	if (ab != 0) {
+		names[count++] = ab_text;
+	}
+	if (pro) {
+		names[count++] = "PRO";
+	}
+	if (count == 0) {
 		return;
 	}
-	constexpr const char* NAME = "PRO";
 	ImGui::PushFont(g_font_bold, ImGui::GetFontSize() * 0.78f);
-	const ImVec2 text = ImGui::CalcTextSize(NAME);
-	const float  pad  = 4.0f * scale;
-	const ImVec2 size {text.x + pad * 2.0f, text.y + pad * 0.6f};
+	const float           pad   = 4.0f * scale;
+	const float           gap   = 6.0f * scale;
+	std::array<ImVec2, 2> sizes {};
+	float                 total = gap * static_cast<float>(count - 1);
+	for (size_t i = 0; i < count; i++) {
+		const ImVec2 text = ImGui::CalcTextSize(names[i]);
+		sizes[i]          = {text.x + pad * 2.0f, text.y + pad * 0.6f};
+		total += sizes[i].x;
+	}
 	ImGui::SameLine(0.0f, 16.0f * scale);
-	const float room = right - size.x - ImGui::GetCursorScreenPos().x;
+	const float room = right - total - ImGui::GetCursorScreenPos().x;
 	if (room > 0.0f) {
 		ImGui::SetCursorPosX(ImGui::GetCursorPosX() + room);
 	}
-	ImGui::SetCursorPosY(line_y + std::max((line_height - size.y) * 0.5f, 0.0f));
-	auto*        draw   = ImGui::GetWindowDrawList();
-	const ImVec2 origin = ImGui::GetCursorScreenPos();
-	draw->AddRect(origin, {origin.x + size.x, origin.y + size.y}, ACCENT, 3.0f * scale, 0, 1.0f);
-	draw->AddText({origin.x + pad, origin.y + pad * 0.3f}, ACCENT, NAME);
+	ImGui::SetCursorPosY(line_y + std::max((line_height - sizes[0].y) * 0.5f, 0.0f));
+	auto*  draw   = ImGui::GetWindowDrawList();
+	ImVec2 origin = ImGui::GetCursorScreenPos();
+	for (size_t i = 0; i < count; i++) {
+		draw->AddRect(origin, {origin.x + sizes[i].x, origin.y + sizes[i].y}, ACCENT, 3.0f * scale, 0, 1.0f);
+		draw->AddText({origin.x + pad, origin.y + pad * 0.3f}, ACCENT, names[i]);
+		origin.x += sizes[i].x + gap;
+	}
 	ImGui::PopFont();
-	ImGui::Dummy(size);
+	ImGui::Dummy({total, sizes[0].y});
 }
 
-// Large FPS number, then the frame time on the same baseline; the Pro badge ends at `right`.
+constexpr float PI = 3.14159265f;
+
+// A point on a rounded diamond (a square standing on a corner): centre c, half diagonal r, corner
+// radius rc. u runs clockwise from the top corner: 0 top, 1 right, 2 bottom, 3 left, 4 top again.
+ImVec2 DiamondPoint(ImVec2 c, float r, float rc, float u) {
+	u = std::fmod(u, 4.0f);
+	if (u < 0.0f) {
+		u += 4.0f;
+	}
+	const int   corner = static_cast<int>(u); // the quarter from this corner to the next one
+	const float edge   = r * 1.41421356f - 2.0f * rc; // the straight part of an edge
+	const float arc    = rc * PI * 0.25f;             // half of a corner's arc
+	float       d      = (u - static_cast<float>(corner)) * (2.0f * arc + edge);
+	const auto  on_arc = [&](int i, float offset) {
+		const float a    = (-0.5f + 0.5f * static_cast<float>(i)) * PI; // the corner's direction
+		const float back = r - rc * 1.41421356f;                         // centre to the arc's centre
+		return ImVec2 {c.x + back * std::cos(a) + rc * std::cos(a + offset),
+		               c.y + back * std::sin(a) + rc * std::sin(a + offset)};
+	};
+	if (d < arc) {
+		return on_arc(corner, d / rc);
+	}
+	d -= arc;
+	if (d < edge) {
+		const ImVec2 from = on_arc(corner, PI * 0.25f);
+		const ImVec2 to   = on_arc(corner + 1, -PI * 0.25f);
+		const float  t    = d / edge;
+		return {from.x + (to.x - from.x) * t, from.y + (to.y - from.y) * t};
+	}
+	return on_arc(corner + 1, -PI * 0.25f + (d - edge) / rc);
+}
+
+// The part [u0, u1] of a rounded diamond (see DiamondPoint) as a stroke.
+void DiamondBand(ImDrawList* draw, ImVec2 c, float r, float rc, float u0, float u1, ImU32 color,
+                 float thickness) {
+	std::array<ImVec2, 128> points {};
+	const int count = std::clamp(static_cast<int>((u1 - u0) / 0.02f) + 1, 2, static_cast<int>(points.size()));
+	for (int i = 0; i < count; i++) {
+		points[i] = DiamondPoint(c, r, rc, u0 + (u1 - u0) * static_cast<float>(i) / static_cast<float>(count - 1));
+	}
+	draw->AddPolyline(points.data(), count, color, ImDrawFlags_None, thickness);
+}
+
+// PORTHEON's mark (the launcher's logo.png) in vectors, `size` pixels square from `origin`: a P inside
+// a diamond of two linked bands, each a broad stroke with a thin one inside it. Each band's broad
+// stroke ends just past a corner (the top, the bottom) and the other band's thin stroke runs on under
+// that end, so the two bands read as linked.
+void DrawMark(ImDrawList* draw, ImVec2 origin, float size, ImU32 color) {
+	const ImVec2 c {origin.x + size * 0.5f, origin.y + size * 0.5f};
+	const float  broad = std::max(size * 0.09f, 1.5f);
+	const float  thin  = std::max(size * 0.045f, 1.0f);
+	const float  outer = size * 0.455f;
+	const float  inner = size * 0.335f;
+	DiamondBand(draw, c, outer, size * 0.13f, 0.23f, 2.07f, color, broad); // right band
+	DiamondBand(draw, c, outer, size * 0.13f, 2.23f, 4.07f, color, broad); // left band
+	DiamondBand(draw, c, inner, size * 0.07f, 0.05f, 1.95f, color, thin);
+	DiamondBand(draw, c, inner, size * 0.07f, 2.05f, 3.95f, color, thin);
+	// The P (a box of 0.375..0.62 x 0.33..0.695 of the mark, drawn a little smaller around its middle):
+	// a top bar with its outer corner cut, the bowl's right side and bottom, the stem with a cut foot.
+	const auto at = [&](float x, float y) {
+		constexpr float SHRINK = 0.94f;
+		return ImVec2 {c.x + (x - 0.5f) * SHRINK * size, c.y + (y - 0.5f) * SHRINK * size};
+	};
+	const std::array<ImVec2, 5> bar {at(0.375f, 0.395f), at(0.44f, 0.33f), at(0.62f, 0.33f),
+	                                 at(0.62f, 0.405f), at(0.375f, 0.405f)};
+	const std::array<ImVec2, 5> stem {at(0.375f, 0.395f), at(0.46f, 0.395f), at(0.46f, 0.695f),
+	                                  at(0.41f, 0.695f), at(0.375f, 0.66f)};
+	draw->AddConvexPolyFilled(bar.data(), static_cast<int>(bar.size()), color);
+	draw->AddConvexPolyFilled(stem.data(), static_cast<int>(stem.size()), color);
+	draw->AddRectFilled(at(0.545f, 0.33f), at(0.62f, 0.555f), color);
+	draw->AddRectFilled(at(0.375f, 0.48f), at(0.62f, 0.555f), color);
+}
+
+// The panel's first line: PORTHEON's mark and name; the Pro badge ends at `right`.
+void DrawBrand(float right, float scale) {
+	const float  line_y = ImGui::GetCursorPosY();
+	const float  size   = std::round(ImGui::GetFontSize() * 1.3f);
+	const ImVec2 at     = ImGui::GetCursorScreenPos();
+	DrawMark(ImGui::GetWindowDrawList(), {std::round(at.x), std::round(at.y)}, size, ACCENT);
+	ImGui::Dummy({size, size});
+	ImGui::SameLine(0.0f, 6.0f * scale);
+	ImGui::PushFont(g_font_bold, ImGui::GetFontSize());
+	ImGui::SetCursorPosY(line_y + std::max((size - ImGui::GetFontSize()) * 0.5f, 0.0f));
+	ImGui::TextColored(Color(VALUE), "Portheon");
+	ImGui::PopFont();
+	DrawBadges(line_y, size, right, scale, Gen5::TrinityModeTest(), AbBlindLetter());
+}
+
+// PORTHEON's line, then the large FPS number and the frame time on the same baseline.
 void DrawHeader(const Snapshot& shown, float big_size, float right, float scale) {
+	DrawBrand(right, scale);
 	const float line_y      = ImGui::GetCursorPosY();
 	float       line_height = ImGui::GetFontSize();
 	if (shown.fps > 0.0) {
@@ -377,31 +494,88 @@ void DrawHeader(const Snapshot& shown, float big_size, float right, float scale)
 	} else {
 		ImGui::TextDisabled("Waiting for frames");
 	}
-	DrawProBadge(line_y, line_height, right, scale, Gen5::TrinityModeTest());
+	(void)line_height;
+	(void)right;
 }
 
-// Render size and, on a PS5 Pro, the upscaler standing in for Sony's PSSR (renderPssr.cpp:
-// a linear filter) with its input and output size.
+// Portuguese preset names when the game runs in Portuguese (console language 7 Portugal, 17
+// Brazil), as PORTHEON's DLSS list names them.
+bool Portuguese() {
+	static const bool portuguese = Config::GetConsoleLanguage() == 7 || Config::GetConsoleLanguage() == 17;
+	return portuguese;
+}
+
+const char* QualityName(UpscaleQuality quality) {
+	const bool pt = Portuguese();
+	switch (quality) {
+		case UpscaleQuality::UltraPerformance: return pt ? "Ultra desempenho" : "Ultra Performance";
+		case UpscaleQuality::Performance: return pt ? "Desempenho" : "Performance";
+		case UpscaleQuality::Balanced: return pt ? "Equilibrado" : "Balanced";
+		case UpscaleQuality::Quality: return pt ? "Qualidade" : "Quality";
+		case UpscaleQuality::UltraQuality: return pt ? "Ultra qualidade" : "Ultra Quality";
+		case UpscaleQuality::Native: return "AA";
+		case UpscaleQuality::Unknown: break;
+	}
+	return nullptr;
+}
+
+// What really ran: "DLSS Performance", "DLAA", "FSR 3.1 Quality", "FSR 4 Balanced", or the linear
+// stretch ("Linear", or "Linear (fallback)" when DLSS/FSR was asked for and did not take it).
+std::string UpscalerName(PssrUpscaler upscaler, UpscaleQuality quality) {
+	const bool  pt   = Portuguese();
+	const char* mode = QualityName(quality);
+	const auto  with = [&](const char* family) {
+		return mode != nullptr ? std::string(family) + " " + mode : std::string(family);
+	};
+	switch (upscaler) {
+		case PssrUpscaler::Dlss: return quality == UpscaleQuality::Native ? std::string("DLAA") : with("DLSS");
+		case PssrUpscaler::Fsr3: return with("FSR 3.1");
+		case PssrUpscaler::Fsr4: return with("FSR 4");
+		case PssrUpscaler::LinearFallback: return pt ? "Linear (reserva)" : "Linear (fallback)";
+		case PssrUpscaler::Linear:
+		case PssrUpscaler::Count: break;
+	}
+	return "Linear";
+}
+
+// Render size and, for a PS5 Pro upscaling request, the upscaler that answered it (renderPssr.cpp:
+// DLSS, AMD FSR or the engine's linear stretch) with its input and output size.
 void DrawRender(const Snapshot& shown) {
 	SectionTitle("Render");
 	if (!ImGui::BeginTable("##render", 2, TABLE_FLAGS)) {
 		return;
 	}
 	const auto sizes = shown.pssr_sizes;
-	if (Gen5::TrinityModeTest()) {
-		if (sizes == 0) {
-			Row("Upscaler", "idle (no PSSR request)");
-		} else {
-			Row("Upscaler", "Linear", MEDIUM);
-		}
-	}
 	if (sizes != 0) {
-		Row("Render > output",
-		    Fmt("%ux%u > %ux%u", static_cast<uint32_t>(sizes >> 48u), static_cast<uint32_t>(sizes >> 32u) & 0xffffu,
-		        static_cast<uint32_t>(sizes >> 16u) & 0xffffu, static_cast<uint32_t>(sizes) & 0xffffu));
-	} else if (shown.render_size != 0) {
-		Row("Render size", Fmt("%ux%u", static_cast<uint32_t>(shown.render_size >> 32u),
-		                       static_cast<uint32_t>(shown.render_size)));
+		const auto upscaler = shown.pssr_upscaler;
+		const bool learned  = upscaler == PssrUpscaler::Dlss || upscaler == PssrUpscaler::Fsr3 ||
+		                     upscaler == PssrUpscaler::Fsr4;
+		auto name = UpscalerName(upscaler, shown.pssr_quality);
+		if (shown.pssr_share < 100) {
+			name += Fmt("  %u%%", shown.pssr_share);
+		}
+		// Green: DLSS / FSR made every request of the last second. Yellow: some or all fell back to the
+		// stretch. Grey: the stretch is all there is (nothing else asked for, e.g. Pro mode only).
+		const ImU32 color = upscaler == PssrUpscaler::Linear     ? NEUTRAL
+		                    : learned && shown.pssr_share >= 100 ? GOOD
+		                                                         : MEDIUM;
+		Row("Upscaler", name, color);
+		const auto render_w = static_cast<uint32_t>(sizes >> 48u);
+		const auto render_h = static_cast<uint32_t>(sizes >> 32u) & 0xffffu;
+		const auto output_w = static_cast<uint32_t>(sizes >> 16u) & 0xffffu;
+		const auto output_h = static_cast<uint32_t>(sizes) & 0xffffu;
+		Row("Render > output", Fmt("%ux%u > %ux%u  (%u%%)", render_w, render_h, output_w, output_h,
+		                           output_w != 0 ? render_w * 100u / output_w : 0u));
+	} else {
+		if (Gen5::TrinityModeTest()) {
+			// Pro mode and no request in the last 2 s (also every "PS5 Pro only" session: without an
+			// upscaler the game sends none).
+			Row("Upscaler", "idle (no PSSR request)", NEUTRAL);
+		}
+		if (shown.render_size != 0) {
+			Row("Render size", Fmt("%ux%u", static_cast<uint32_t>(shown.render_size >> 32u),
+			                       static_cast<uint32_t>(shown.render_size)));
+		}
 	}
 	ImGui::EndTable();
 }
@@ -497,7 +671,31 @@ void Refresh(Snapshot& shown, const GraphicContext& graphics, Clock::time_point 
 	shown.render_size = g_hud.render_size.load(std::memory_order_relaxed);
 	const bool pssr   = NowNs() - g_pssr_time_ns.load(std::memory_order_relaxed) < 2'000'000'000;
 	shown.pssr_sizes  = pssr ? g_pssr_sizes.load(std::memory_order_relaxed) : 0;
-	shown.pssr_upscaler       = g_pssr_upscaler.load(std::memory_order_relaxed);
+	// The upscaler that made most of the requests since the last refresh, its last quality mode and
+	// its share. With no request in this window the last values stay (the 2 s gate above shows idle).
+	{
+		std::array<uint32_t, UPSCALERS> counts {};
+		uint32_t                        total = 0;
+		size_t                          most  = 0;
+		for (size_t i = 0; i < UPSCALERS; i++) {
+			counts[i] = g_pssr_counts[i].exchange(0, std::memory_order_relaxed);
+			total += counts[i];
+			if (counts[i] > counts[most]) {
+				most = i;
+			}
+		}
+		if (total != 0) {
+			shown.pssr_upscaler = static_cast<PssrUpscaler>(most);
+			shown.pssr_quality  = static_cast<UpscaleQuality>(g_pssr_quality[most].load(std::memory_order_relaxed));
+			shown.pssr_share    = static_cast<uint32_t>(uint64_t {counts[most]} * 100u / total);
+		} else if (shown.pssr_sizes != 0) {
+			// The panel was just turned on: the last request's upscaler until the next second.
+			const auto last     = std::min<size_t>(g_pssr_last.load(std::memory_order_relaxed), UPSCALERS - 1);
+			shown.pssr_upscaler = static_cast<PssrUpscaler>(last);
+			shown.pssr_quality  = static_cast<UpscaleQuality>(g_pssr_quality[last].load(std::memory_order_relaxed));
+			shown.pssr_share    = 100;
+		}
+	}
 	shown.texture_cache_bytes = Common::DebugCounters::Get(Gauge::TextureCacheBytes);
 	shown.texture_images      = Common::DebugCounters::Get(Gauge::TextureImages);
 	shown.buffer_cache_bytes  = Common::DebugCounters::Get(Gauge::BufferCacheBytes);
@@ -812,14 +1010,58 @@ void DrawMemoryAndIo(const Snapshot& shown) {
 
 namespace {
 
-// The F9 menu's rows; a row shows only where it does something.
-enum class MenuRow { ImageRefresh, Timestamp, Panel, Capture };
+// The menu's rows (F9, or LB+RB+Start on the pad); a row shows only where it does something.
+enum class MenuRow { Resolution, Haze, DlssPreset, TcBatch, ImageRefresh, Timestamp, Panel, Capture, FrameCapture, Quit };
 
-std::atomic<bool> g_menu_open {false};
-std::atomic<int>  g_menu_row {0};
+std::atomic<bool>    g_menu_open {false};
+std::atomic<int>     g_menu_row {0};
+std::atomic<int64_t> g_quit_armed_until {0}; // steady_clock ms: a second press before it quits
+
+int64_t NowMs() {
+	return std::chrono::duration_cast<std::chrono::milliseconds>(
+	           std::chrono::steady_clock::now().time_since_epoch())
+	    .count();
+}
+
+// The DLSS presets the menu steps through (0 = the model's own); others may not exist in the
+// installed model, and a preset DLSS refuses leaves the upscale linear until another is chosen.
+constexpr std::array<uint32_t, 6> DLSS_PRESETS {0, 'F' - 'A' + 1, 'J' - 'A' + 1, 'K' - 'A' + 1,
+                                                'L' - 'A' + 1, 'M' - 'A' + 1};
+
+std::string DlssPresetName(uint32_t preset) {
+	return preset == 0 ? std::string("Model default") : std::string(1, static_cast<char>('A' + preset - 1));
+}
+
+// The game's PSSR quality modes (Loader::GamePatch::PssrQuality), smallest 3D size first. Its
+// eboot divides the output by 3.0 / 2.0 / 1.7 / 1.5 / 1.3 / 1.0 (at 1440p: 853x480, 1280x720,
+// 1506x847, 1708x960, 1970x1108, 2560x1440). It applies when the game sets up its next screen.
+// Mode 4 (1.3) is left out: the game crashed with it (2026-12-07).
+constexpr std::array<int, 5> PSSR_MODES {0, 1, 2, 3, 5};
+
+const char* PssrModeName(int mode) {
+	switch (mode) {
+		case 0: return "Ultra performance";
+		case 1: return "Performance";
+		case 2: return "Balanced";
+		case 3: return "Quality";
+		case 4: return "Ultra quality";
+		case 5: return "Native (DLAA)";
+		default: return "?";
+	}
+}
 
 std::vector<MenuRow> MenuRows() {
 	std::vector<MenuRow> rows;
+	if (Loader::GamePatch::PssrQuality() >= 0) {
+		rows.push_back(MenuRow::Resolution);
+	}
+	rows.push_back(MenuRow::Haze);
+	if (Dlss::Capabilities() != nullptr) {
+		rows.push_back(MenuRow::DlssPreset);
+	}
+	if (ThreadCountBatchAvailable()) {
+		rows.push_back(MenuRow::TcBatch);
+	}
 	if (DirtyTrackAvailable()) {
 		rows.push_back(MenuRow::ImageRefresh);
 	}
@@ -830,6 +1072,10 @@ std::vector<MenuRow> MenuRows() {
 	if ((passes != nullptr && *passes != '\0') || (images != nullptr && *images != '\0')) {
 		rows.push_back(MenuRow::Capture);
 	}
+	if (FrameCapture::IsConfigured()) {
+		rows.push_back(MenuRow::FrameCapture);
+	}
+	rows.push_back(MenuRow::Quit);
 	return rows;
 }
 
@@ -855,6 +1101,47 @@ const char* PanelState() {
 
 void ChangeRow(MenuRow row, int delta) {
 	switch (row) {
+		case MenuRow::Resolution: {
+			const auto current = std::ranges::find(PSSR_MODES, Loader::GamePatch::PssrQuality());
+			const int  index   = current == PSSR_MODES.end() ? 0 : static_cast<int>(current - PSSR_MODES.begin());
+			const int  count   = static_cast<int>(PSSR_MODES.size());
+			const int  next    = (index + (delta < 0 ? count - 1 : 1)) % count;
+			Loader::GamePatch::SetPssrQuality(PSSR_MODES[next]);
+			std::printf("menu: 3D resolution %s\n", PssrModeName(PSSR_MODES[next]));
+			std::fflush(stdout);
+			break;
+		}
+		case MenuRow::TcBatch: SetThreadCountBatchMenuOn(!ThreadCountBatchMenuOn()); break;
+		case MenuRow::Haze:
+			SetDebugHazeHidden(!DebugHazeHidden());
+			std::printf("menu: arena haze %s\n", DebugHazeHidden() ? "off" : "on");
+			std::fflush(stdout);
+			break;
+		case MenuRow::DlssPreset: {
+			const auto current = std::ranges::find(DLSS_PRESETS, Dlss::CurrentPreset());
+			const int  index   = current == DLSS_PRESETS.end() ? 0 : static_cast<int>(current - DLSS_PRESETS.begin());
+			const int  count   = static_cast<int>(DLSS_PRESETS.size());
+			const int  next    = (index + (delta < 0 ? count - 1 : 1)) % count;
+			Dlss::SetPreset(DLSS_PRESETS[next]);
+			std::printf("menu: DLSS preset %s\n", DlssPresetName(DLSS_PRESETS[next]).c_str());
+			std::fflush(stdout);
+			break;
+		}
+		case MenuRow::Quit:
+			// Enter twice within 3 s; the same quit as closing the window.
+			if (delta != 0) {
+				break;
+			}
+			if (NowMs() < g_quit_armed_until.load(std::memory_order_acquire)) {
+				std::printf("menu: quit\n");
+				std::fflush(stdout);
+				SDL_Event quit {};
+				quit.type = SDL_EVENT_QUIT;
+				SDL_PushEvent(&quit);
+			} else {
+				g_quit_armed_until.store(NowMs() + 3000, std::memory_order_release);
+			}
+			break;
 		case MenuRow::ImageRefresh:
 			SetDirtyTrackPaused(!DirtyTrackPaused());
 			std::printf("F9: exact image refresh %s\n", DirtyTrackPaused() ? "paused" : "on");
@@ -880,6 +1167,11 @@ void ChangeRow(MenuRow row, int delta) {
 		case MenuRow::Capture:
 			if (delta == 0) {
 				TriggerCaptures();
+			}
+			break;
+		case MenuRow::FrameCapture:
+			if (delta == 0) {
+				FrameCapture::ArmFromMenu();
 			}
 			break;
 	}
@@ -930,6 +1222,31 @@ void DrawDebugMenu(vk::Extent2D extent) {
 						label = "Capture";
 						value = "Enter";
 						break;
+					case MenuRow::FrameCapture:
+						label = "Frame capture";
+						value = FrameCapture::MenuStatusText();
+						break;
+					case MenuRow::Resolution:
+						label = "3D resolution";
+						value = PssrModeName(Loader::GamePatch::PssrQuality());
+						break;
+					case MenuRow::TcBatch:
+						label = "Thread-count batch";
+						value = ThreadCountBatchMenuOn() ? "On" : "Off";
+						break;
+					case MenuRow::Haze:
+						label = "Arena haze";
+						value = DebugHazeHidden() ? "Off" : "On";
+						break;
+					case MenuRow::DlssPreset:
+						label = "DLSS preset";
+						value = DlssPresetName(Dlss::CurrentPreset());
+						break;
+					case MenuRow::Quit:
+						label = "Quit game";
+						value = NowMs() < g_quit_armed_until.load(std::memory_order_acquire) ? "Press again to quit"
+						                                                                     : "Enter / Cross";
+						break;
 				}
 				ImGui::TableNextRow();
 				ImGui::TableNextColumn();
@@ -941,6 +1258,7 @@ void DrawDebugMenu(vk::Extent2D extent) {
 		}
 		ImGui::Spacing();
 		ImGui::TextColored(Color(HINT), "Up/Down choose   Left/Right/Enter change   F9 close");
+		ImGui::TextColored(Color(HINT), "Pad: D-pad   Cross change   Circle or LB+RB+Start close");
 	}
 	ImGui::End();
 	ImGui::PopStyleVar(4);
@@ -966,9 +1284,15 @@ void PressDebugMenuKey(DebugMenuKey key) noexcept {
 	switch (key) {
 		case DebugMenuKey::Up: g_menu_row.store(row == 0 ? last : row - 1, std::memory_order_release); break;
 		case DebugMenuKey::Down: g_menu_row.store(row == last ? 0 : row + 1, std::memory_order_release); break;
-		case DebugMenuKey::Left: ChangeRow(rows[row], -1); break;
-		case DebugMenuKey::Right: ChangeRow(rows[row], 1); break;
-		case DebugMenuKey::Enter: ChangeRow(rows[row], rows[row] == MenuRow::Capture ? 0 : 1); break;
+		case DebugMenuKey::Left:
+		case DebugMenuKey::Right:
+			if (rows[row] != MenuRow::Quit) {
+				ChangeRow(rows[row], key == DebugMenuKey::Left ? -1 : 1);
+			}
+			break;
+		case DebugMenuKey::Enter:
+			ChangeRow(rows[row], rows[row] == MenuRow::Capture || rows[row] == MenuRow::FrameCapture || rows[row] == MenuRow::Quit ? 0 : 1);
+			break;
 		case DebugMenuKey::Close: g_menu_open.store(false, std::memory_order_release); break;
 	}
 	g_revision.fetch_add(1, std::memory_order_acq_rel);
@@ -1003,9 +1327,32 @@ void PerformanceOverlayLoadFonts() {
 #endif
 }
 
-void PerformanceOverlayRecordPssr(const char* upscaler, uint32_t render_width, uint32_t render_height,
-                                  uint32_t output_width, uint32_t output_height) noexcept {
-	g_pssr_upscaler.store(upscaler, std::memory_order_relaxed);
+UpscaleQuality UpscaleQualityFromSizes(uint32_t render_width, uint32_t output_width) noexcept {
+	if (render_width == 0 || output_width == 0) {
+		return UpscaleQuality::Unknown;
+	}
+	const float scale = static_cast<float>(output_width) / static_cast<float>(render_width);
+	return scale < 1.25f   ? UpscaleQuality::Native
+	       : scale < 1.6f  ? UpscaleQuality::Quality
+	       : scale < 1.85f ? UpscaleQuality::Balanced
+	       : scale < 2.5f  ? UpscaleQuality::Performance
+	                       : UpscaleQuality::UltraPerformance;
+}
+
+void PerformanceOverlayRecordPssr(PssrUpscaler upscaler, UpscaleQuality quality, uint32_t render_width,
+                                  uint32_t render_height, uint32_t output_width,
+                                  uint32_t output_height) noexcept {
+	const auto index = static_cast<size_t>(upscaler);
+	if (index >= UPSCALERS) {
+		return;
+	}
+	g_pssr_quality[index].store(static_cast<uint8_t>(quality), std::memory_order_relaxed);
+	g_pssr_last.store(static_cast<uint8_t>(index), std::memory_order_relaxed);
+	// Counted only while the panel is shown, so that its first second does not report the share
+	// over the whole time it was hidden.
+	if (g_enabled.load(std::memory_order_relaxed)) {
+		g_pssr_counts[index].fetch_add(1, std::memory_order_relaxed);
+	}
 	g_pssr_sizes.store(uint64_t {render_width & 0xffffu} << 48u | uint64_t {render_height & 0xffffu} << 32u |
 	                       uint64_t {output_width & 0xffffu} << 16u | (output_height & 0xffffu),
 	                   std::memory_order_relaxed);

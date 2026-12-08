@@ -1,0 +1,3521 @@
+#version 460
+// Hand-written replacement for UFC 6 compute shader 5429ea1e35018eb5 (hair strand lighting).
+// Native guest workgroup size (64x1x1, 1 guest lane per host thread) instead of Kyty's 2-lanes-per-thread
+// wave64 projection (32x1x1). Eliminates all 5 per-lane LDS spill slots (0 shared memory, 0 barriers),
+// factors the 5x-inlined Marschner/d'Eon hair BSDF into a single helper, and uses structured control flow.
+//
+// Interface variant: default matches spv_5429ea1e35018eb5_r256 (xxh3 d203997696cedabb: image_3[9], image_4[5]).
+// Compile with -DVARIANT_R615 for spv_5429ea1e35018eb5_r615 (xxh3 35a92ce6fe1e78e5: image_3[8], image_4[6]).
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_EXT_samplerless_texture_functions : require
+#extension GL_EXT_scalar_block_layout : require
+#extension GL_EXT_spirv_intrinsics : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference_uvec2 : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_ARB_gpu_shader5 : require
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+// Match translation float control modes: SignedZeroInfNanPreserve 32/16, DenormPreserve 16.
+spirv_execution_mode(extensions = ["SPV_KHR_float_controls"], capabilities = [4466], 4461, 32);
+spirv_execution_mode(extensions = ["SPV_KHR_float_controls"], capabilities = [4464], 4459, 16);
+spirv_execution_mode(extensions = ["SPV_KHR_float_controls"], capabilities = [4466], 4461, 16);
+
+spirv_instruction(set = "GLSL.std.450", id = 79) float nmin(float a, float b);
+spirv_instruction(set = "GLSL.std.450", id = 80) float nmax(float a, float b);
+
+layout(push_constant) uniform BufferResource { uint w[32]; } vsharp;
+layout(set = 0, binding = 0, std430) buffer Buf { uint d[]; } buffers[18];
+layout(set = 0, binding = 0, std430) buffer BufU16 { uint16_t d[]; } buffers_u16[18];
+layout(set = 0, binding = 56, scalar) uniform UBuf { uint d[16384]; } uniform_buffers[1];
+
+#ifdef VARIANT_R615
+layout(set = 0, binding = 3) uniform texture2D image_3[8];
+layout(set = 0, binding = 4) uniform texture2DArray image_4[6];
+#define IMG3_0 image_3[0]
+#define IMG3_1 image_3[1]
+#define IMG3_2 image_3[2]
+#define IMG3_3 image_3[3]
+#define IMG3_5 image_3[4]
+#define IMG3_6 image_3[5]
+#define IMG3_7 image_3[6]
+#define IMG3_8 image_3[7]
+#define IMG4_0 image_4[1]
+#define IMG4_1 image_4[2]
+#define IMG4_2 image_4[3]
+#define IMG4_3 image_4[4]
+#define IMG4_4 image_4[5]
+#define SAMPLE_LUT288(u, v, layer) textureLod(sampler2DArray(image_4[0], samplers[0]), vec3((u), (v), (layer)), 0.0)
+#else
+layout(set = 0, binding = 3) uniform texture2D image_3[9];
+layout(set = 0, binding = 4) uniform texture2DArray image_4[5];
+#define IMG3_0 image_3[0]
+#define IMG3_1 image_3[1]
+#define IMG3_2 image_3[2]
+#define IMG3_3 image_3[3]
+#define IMG3_5 image_3[5]
+#define IMG3_6 image_3[6]
+#define IMG3_7 image_3[7]
+#define IMG3_8 image_3[8]
+#define IMG4_0 image_4[0]
+#define IMG4_1 image_4[1]
+#define IMG4_2 image_4[2]
+#define IMG4_3 image_4[3]
+#define IMG4_4 image_4[4]
+#define SAMPLE_LUT288(u, v, layer) textureLod(sampler2D(image_3[4], samplers[0]), vec2((u), (v)), 0.0)
+#endif
+
+layout(set = 0, binding = 24) uniform texture2D image_24[3];
+#define IMG24_0 image_24[0]
+#define IMG24_1 image_24[1]
+#define IMG24_2 image_24[2]
+
+layout(set = 0, binding = 49) uniform sampler samplers[7];
+layout(set = 0, binding = 49) uniform samplerShadow shadow_samplers[7];
+
+// KYTY_GPU_DIRTY_TRACK=1: push words 16-17 hold the track table address; entry k=6 is at +96 bytes.
+layout(buffer_reference, std430, buffer_reference_align = 16) buffer TrackEntry { uvec4 e; };
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer TrackWord { uint w; };
+
+uvec2 addOffset64(uvec2 a, uint o) {
+	const uint lo = a.x + o;
+	return uvec2(lo, a.y + (lo < a.x ? 1u : 0u));
+}
+
+void markStore6(uint u16Idx) {
+	const uvec2 table = uvec2(vsharp.w[16], vsharp.w[17]);
+	if ((table.x | table.y) == 0u || u16Idx >= uint(buffers_u16[6].d.length())) return;
+	const uvec4 e = TrackEntry(addOffset64(table, 96u)).e;
+	const uint off = e.z + (u16Idx << 1u);
+	if ((e.x | e.y) == 0u || off >= e.w) return;
+	const uint bit = 1u << ((off >> 2u) & 31u);
+	TrackWord word = TrackWord(addOffset64(e.xy, (off >> 7u) << 2u));
+	if ((word.w & bit) != bit) atomicOr(word.w, bit);
+}
+
+const uint CAP  = 536870848u;
+const uint BCAP = 2147483392u;
+
+#define F(x) uintBitsToFloat(x)
+#define U(x) floatBitsToUint(x)
+#define ULD0(dw) ((dw) < 16384u ? uniform_buffers[0].d[min((dw), 16383u)] : 0u)
+#define LD(b, dw) ((dw) < CAP ? buffers[b].d[min((dw), CAP)] : 0u)
+
+uint clampByteAddrDw(uint a0, uint baseOff) {
+	return min((a0 >= baseOff) ? a0 : BCAP, BCAP) >> 2u;
+}
+#define LD_IDX(b, idx, str, off, imm) (buffers[b].d[clampByteAddrDw((idx) * (str) + (imm) + (off), (off))])
+#define LD_OFF(b, voff, off, imm) (buffers[b].d[clampByteAddrDw((voff) + (imm) + (off), (off))])
+#define LD_IDXOFF(b, idx, voff, str, off, imm) (buffers[b].d[clampByteAddrDw((idx) * (str) + (voff) + (imm) + (off), (off))])
+
+// ---- Exact RDNA2 fp32 math helpers (matching translator SPIR-V) ----
+float flushf(float x) {
+	uint u = floatBitsToUint(x);
+	return uintBitsToFloat((u & 0x7f800000u) == 0u ? (u & 0x80000000u) : u);
+}
+
+float gmax(float a, float b) {
+	uint ua = floatBitsToUint(a), ub = floatBitsToUint(b);
+	return ((ua | ub) & 0x7fffffffu) == 0u ? uintBitsToFloat(ua & ub) : nmax(a, b);
+}
+
+float gmin(float a, float b) {
+	uint ua = floatBitsToUint(a), ub = floatBitsToUint(b);
+	return ((ua | ub) & 0x7fffffffu) == 0u ? uintBitsToFloat(ua | ub) : nmin(a, b);
+}
+
+float gmed3(float a, float b, float c) {
+	if (isnan(a)) return gmin(b, c);
+	if (isnan(b)) return gmin(a, c);
+	if (isnan(c)) return gmin(a, b);
+	return gmax(gmin(a, b), gmin(gmax(a, b), c));
+}
+
+float gfract(float x) {
+	float f = fract(x);
+	return f > 0.99999994 ? 0.99999994 : f;
+}
+
+uint cvtu(float x) {
+	bool big = x >= 4.2949673e+09;
+	float t = (isnan(x) || x <= 0.0) ? 0.0 : trunc(x);
+	return big ? 0xffffffffu : uint(big ? 4.29496704e+09 : t);
+}
+
+uint cvti(float x) {
+	bool n = isnan(x), lo = x <= -2.14748365e+09, hi = x >= 2.14748365e+09;
+	float t = n ? 0.0 : (hi ? 2.14748352e+09 : (lo ? -2.14748365e+09 : trunc(x)));
+	uint r = uint(int(t));
+	return n ? 0u : (lo ? 0x80000000u : (hi ? 0x7fffffffu : r));
+}
+
+ivec2 unpackGatherOff(uint packed) {
+	return ivec2(bitfieldExtract(int(packed), 0, 6), bitfieldExtract(int(packed), 8, 6));
+}
+
+float cube_id(float x, float y, float z) {
+	float ax = abs(x), ay = abs(y), az = abs(z);
+	if (az >= ax && az >= ay) return (z < 0.0) ? 5.0 : 4.0;
+	if (ay >= ax) return (y < 0.0) ? 3.0 : 2.0;
+	return (x < 0.0) ? 1.0 : 0.0;
+}
+
+float cube_sc(float x, float y, float z) {
+	float ax = abs(x), ay = abs(y), az = abs(z);
+	if (az >= ax && az >= ay) return (z < 0.0) ? -x : x;
+	if (ay >= ax) return x;
+	return (x < 0.0) ? z : -z;
+}
+
+float cube_tc(float x, float y, float z) {
+	float ax = abs(x), ay = abs(y), az = abs(z);
+	if (az >= ax && az >= ay) return -y;
+	if (ay >= ax) return (y < 0.0) ? -z : z;
+	return -y;
+}
+
+float cube_ma(float x, float y, float z) {
+	float ax = abs(x), ay = abs(y), az = abs(z);
+	if (az >= ax && az >= ay) return z * 2.0;
+	if (ay >= ax) return y * 2.0;
+	return x * 2.0;
+}
+
+vec3 cubeRemapUV(float u, float v, float sliceF) {
+	uint slice = uint(sliceF);
+	float layer = float(slice - ((slice >> 3u) << 1u));
+	return vec3(u - 1.0, v - 1.0, layer);
+}
+#define SAMPLE_CUBE_ARRAY(tex, smp, u, v, sliceF, lod) textureLod(sampler2DArray((tex), (smp)), cubeRemapUV((u), (v), (sliceF)), (lod))
+
+// ---- Runtime-formatted buffer load helpers (b3, b4, b8) matching SPIR-V LUTs ----
+const uint FMT_META[128] = uint[128](
+	1u, 521u, 521u, 521u, 521u, 521u, 521u, 529u, 529u, 529u, 529u, 529u, 529u, 529u, 530u, 530u,
+	530u, 530u, 530u, 530u, 545u, 545u, 545u, 546u, 546u, 546u, 546u, 546u, 546u, 546u, 803u, 803u,
+	803u, 803u, 803u, 803u, 803u, 803u, 803u, 803u, 803u, 803u, 803u, 803u, 804u, 804u, 804u, 804u,
+	804u, 804u, 804u, 804u, 804u, 804u, 804u, 804u, 548u, 548u, 548u, 548u, 548u, 548u, 578u, 578u,
+	578u, 580u, 580u, 580u, 580u, 580u, 580u, 580u, 611u, 611u, 611u, 644u, 644u, 644u, 1u, 1u,
+	1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u,
+	1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u,
+	1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u
+);
+const uint FMT_BITS[128] = uint[128](
+	32u, 8u, 8u, 8u, 8u, 8u, 8u, 16u, 16u, 16u, 16u, 16u, 16u, 16u, 520u, 520u,
+	520u, 520u, 520u, 520u, 32u, 32u, 32u, 1040u, 1040u, 1040u, 1040u, 1040u, 1040u, 1040u, 41675u, 41675u,
+	41675u, 41675u, 41675u, 41675u, 41675u, 45770u, 45770u, 45770u, 45770u, 45770u, 45770u, 45770u, 2663042u, 2663042u, 2663042u, 2663042u,
+	2663042u, 2663042u, 565898u, 565898u, 565898u, 565898u, 565898u, 565898u, 2130440u, 2130440u, 2130440u, 2130440u, 2130440u, 2130440u, 2080u, 2080u,
+	2080u, 4260880u, 4260880u, 4260880u, 4260880u, 4260880u, 4260880u, 4260880u, 133152u, 133152u, 133152u, 8521760u, 8521760u, 8521760u, 32u, 32u,
+	32u, 32u, 32u, 32u, 32u, 32u, 32u, 32u, 32u, 32u, 32u, 32u, 32u, 32u, 32u, 32u,
+	32u, 32u, 32u, 32u, 32u, 32u, 32u, 32u, 32u, 32u, 32u, 32u, 32u, 32u, 32u, 32u,
+	32u, 32u, 32u, 32u, 32u, 32u, 32u, 32u, 32u, 32u, 32u, 32u, 32u, 32u, 32u, 32u
+);
+const uint FMT_OFFS[128] = uint[128](
+	0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 1024u, 1024u,
+	1024u, 1024u, 1024u, 1024u, 0u, 0u, 0u, 2048u, 2048u, 2048u, 2048u, 2048u, 2048u, 2048u, 361856u, 361856u,
+	361856u, 361856u, 361856u, 361856u, 361856u, 345344u, 345344u, 345344u, 345344u, 345344u, 345344u, 345344u, 46334208u, 46334208u, 46334208u, 46334208u,
+	46334208u, 46334208u, 63243520u, 63243520u, 63243520u, 63243520u, 63243520u, 63243520u, 50594816u, 50594816u, 50594816u, 50594816u, 50594816u, 50594816u, 4096u, 4096u,
+	4096u, 101189632u, 101189632u, 101189632u, 101189632u, 101189632u, 101189632u, 101189632u, 1052672u, 1052672u, 1052672u, 202379264u, 202379264u, 202379264u, 0u, 0u,
+	0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u,
+	0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u,
+	0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u
+);
+const uint FMT_NFMT[128] = uint[128](
+	0u, 3u, 4u, 5u, 6u, 1u, 2u, 3u, 4u, 5u, 6u, 1u, 2u, 7u, 3u, 4u,
+	5u, 6u, 1u, 2u, 1u, 2u, 7u, 3u, 4u, 5u, 6u, 1u, 2u, 7u, 3u, 4u,
+	5u, 6u, 1u, 2u, 7u, 3u, 4u, 5u, 6u, 1u, 2u, 7u, 3u, 4u, 5u, 6u,
+	1u, 2u, 3u, 4u, 5u, 6u, 1u, 2u, 3u, 4u, 5u, 6u, 1u, 2u, 1u, 2u,
+	7u, 3u, 4u, 5u, 6u, 1u, 2u, 7u, 1u, 2u, 7u, 1u, 2u, 7u, 0u, 0u,
+	0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u,
+	0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u,
+	0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u
+);
+
+uint decodeFmtChan(uint w0, uint w1, uint w2, uint w3, uint bitBase, uint swz,
+                   bool valid, bool inBounds, uint ncomp, uint fbits, uint foffs, uint nfmt, uint oneVal) {
+	if (!valid) return 0u;
+	if (swz == 1u) return oneVal;
+	if (swz < 4u || !inBounds) return 0u;
+	const uint ch = (swz & 3u) % ncomp;
+	const uint bw = max(bitfieldExtract(fbits, int(ch * 6u), 6), 1u);
+	const uint bo = bitfieldExtract(foffs, int(ch * 7u), 7);
+	const uint bp = bitBase + bo;
+	const uint wi = bp >> 5u;
+	const uint bs = bp & 31u;
+	const uint cur = (wi == 0u) ? w0 : ((wi == 1u) ? w1 : ((wi == 2u) ? w2 : w3));
+	const uint nxt = (wi == 0u) ? w1 : ((wi == 1u) ? w2 : ((wi == 2u) ? w3 : 0u));
+	const uint raw = (cur >> bs) | (bs == 0u ? 0u : (nxt << (32u - bs)));
+	const uint uval = bitfieldExtract(raw, 0, int(bw));
+	const int  sval = bitfieldExtract(int(uval), 0, int(bw));
+	if (nfmt == 7u) return (bw == 16u) ? floatBitsToUint(unpackHalf2x16(uval).x) : uval;
+	if (nfmt == 2u) return uint(sval);
+	if (nfmt == 5u) return floatBitsToUint(float(uval));
+	if (nfmt == 6u) return floatBitsToUint(float(sval));
+	const uint mask = 0xffffffffu >> (32u - bw);
+	if (nfmt == 3u) return floatBitsToUint(float(uval) / float(mask));
+	if (nfmt == 4u) return floatBitsToUint(max(float(sval) / float(mask >> 1u), -1.0));
+	return uval;
+}
+
+uvec4 loadFmtXYZW(uint bufIdx, uint elemIdx, uint baseOff, uint desc) {
+	const uint stride = bitfieldExtract(desc, 0, 14);
+	const uint fmt    = bitfieldExtract(desc, 14, 7);
+	uint swzP         = bitfieldExtract(desc, 21, 11);
+	uint swz[4];
+	for (int i = 0; i < 4; i++) {
+		const uint d = swzP % 6u;
+		swzP /= 6u;
+		swz[i] = (d >= 2u) ? (d + 2u) : d;
+	}
+	const uint meta  = FMT_META[fmt];
+	const uint fbits = FMT_BITS[fmt];
+	const uint foffs = FMT_OFFS[fmt];
+	const uint nfmt  = FMT_NFMT[fmt];
+	const bool valid = (meta & 512u) != 0u;
+	const uint ncomp = max(meta & 7u, 1u);
+	const uint bpe   = max(bitfieldExtract(meta, 3, 5), 1u);
+	const uint alignMask = ~(min(bpe, 4u) - 1u);
+	const uint oneVal = (nfmt == 1u || nfmt == 2u) ? 1u : 0x3f800000u;
+
+	const uint a0 = elemIdx * stride + baseOff;
+	const uint a  = min((a0 >= baseOff) ? a0 : BCAP, BCAP);
+	const uint endByte = a + (bpe - 1u);
+	const uint blen = (bufIdx == 3u) ? uint(buffers[3].d.length())
+	                : ((bufIdx == 4u) ? uint(buffers[4].d.length()) : uint(buffers[8].d.length()));
+	const bool inBounds = (endByte >= a) && ((endByte >> 2u) < blen);
+	const uint aa = a & alignMask;
+	const uint dw = aa >> 2u;
+	const uint bitBase = (aa & 3u) << 3u;
+	uint w0, w1, w2, w3;
+	if (bufIdx == 3u) {
+		w0 = buffers[3].d[dw]; w1 = buffers[3].d[dw + 1u]; w2 = buffers[3].d[dw + 2u]; w3 = buffers[3].d[dw + 3u];
+	} else if (bufIdx == 4u) {
+		w0 = buffers[4].d[dw]; w1 = buffers[4].d[dw + 1u]; w2 = buffers[4].d[dw + 2u]; w3 = buffers[4].d[dw + 3u];
+	} else {
+		w0 = buffers[8].d[dw]; w1 = buffers[8].d[dw + 1u]; w2 = buffers[8].d[dw + 2u]; w3 = buffers[8].d[dw + 3u];
+	}
+	return uvec4(
+		decodeFmtChan(w0, w1, w2, w3, bitBase, swz[0], valid, inBounds, ncomp, fbits, foffs, nfmt, oneVal),
+		decodeFmtChan(w0, w1, w2, w3, bitBase, swz[1], valid, inBounds, ncomp, fbits, foffs, nfmt, oneVal),
+		decodeFmtChan(w0, w1, w2, w3, bitBase, swz[2], valid, inBounds, ncomp, fbits, foffs, nfmt, oneVal),
+		decodeFmtChan(w0, w1, w2, w3, bitBase, swz[3], valid, inBounds, ncomp, fbits, foffs, nfmt, oneVal)
+	);
+}
+
+uint loadFmtX(uint bufIdx, uint elemIdx, uint baseOff, uint desc) {
+	return loadFmtXYZW(bufIdx, elemIdx, baseOff, desc).x;
+}
+
+// ---- Fixed RGBA16F load/store for buffers_u16[6] + dirty tracking ----
+uvec4 loadB6RGBA16F(uint elemIdx, uint stride, uint baseOff) {
+	const uint a0 = elemIdx * stride + baseOff;
+	const uint a  = min((a0 >= baseOff) ? a0 : BCAP, BCAP);
+	const uint aa = a & 0xfffffffcu;
+	const uint i0 = aa >> 1u;
+	return uvec4(
+		U(unpackHalf2x16(uint(buffers_u16[6].d[i0])).x),
+		U(unpackHalf2x16(uint(buffers_u16[6].d[i0 + 1u])).x),
+		U(unpackHalf2x16(uint(buffers_u16[6].d[i0 + 2u])).x),
+		U(unpackHalf2x16(uint(buffers_u16[6].d[i0 + 3u])).x)
+	);
+}
+
+uint16_t packF16FiniteSat(uint bits) {
+	const uint absb = bits & 0x7fffffffu;
+	const bool clampHi = (absb > 0x477fe000u) && (absb < 0x7f800000u);
+	const uint cbits = clampHi ? ((bits & 0x80000000u) | 0x477fe000u) : bits;
+	return uint16_t(packHalf2x16(vec2(F(cbits), 0.0)));
+}
+
+void storeB6RGBA16F(uint elemIdx, uint stride, uint baseOff, uvec4 v) {
+	const uint a0 = elemIdx * stride + baseOff;
+	const uint a  = min((a0 >= baseOff) ? a0 : BCAP, BCAP);
+	const uint endByte = a + 7u;
+	const uint len16 = uint(buffers_u16[6].d.length());
+	if (endByte >= a && (endByte >> 1u) < len16) {
+		const uint i0 = (a & 0xfffffffcu) >> 1u;
+		buffers_u16[6].d[i0]      = packF16FiniteSat(v.x); markStore6(i0);
+		buffers_u16[6].d[i0 + 1u] = packF16FiniteSat(v.y); markStore6(i0 + 1u);
+		buffers_u16[6].d[i0 + 2u] = packF16FiniteSat(v.z); markStore6(i0 + 2u);
+		buffers_u16[6].d[i0 + 3u] = packF16FiniteSat(v.w); markStore6(i0 + 3u);
+	}
+}
+
+// ---- Factored Marschner / d'Eon Energy-Conserving Hair BSDF (called 5x) ----
+struct HairCtx {
+	vec3 T, B1, B2;
+	float v34, v66, v69, v70, v71;
+	float v32, v31, v30, v68;
+	float v26, v56, v35, v42;
+	float v54, v47, v48, v49;
+	vec3 c0, c1, c2, c3;
+	bool useLut23, useDual, useMS, useSmallB;
+};
+
+void evalHairBSDF(vec3 L, HairCtx h,
+                  out float out_glint, out vec3 out_r0, out vec3 out_r1,
+                  out vec3 out_r2, out vec3 out_r3, out vec3 out_ms) {
+	float b1L = fma(L.z, h.B1.z, fma(L.y, h.B1.y, L.x * h.B1.x));
+	float sinTi = fma(L.z, h.T.z, fma(L.y, h.T.y, L.x * h.T.x));
+	float b2L = fma(L.z, h.B2.z, fma(L.y, h.B2.y, L.x * h.B2.x));
+
+	float p2 = fma(b2L, b2L, b1L * b1L);
+	float cosTiSqRaw = fma(-sinTi, sinTi, 1.0);
+	float dotP = fma(b2L, h.v69, h.v66 * b1L);
+	float sinTiTo = sinTi * h.v34;
+	float u_lut = fma(0.5, sinTi, 0.5);
+	float cosTiSq = gmed3(1.0, cosTiSqRaw, 0.0);
+	float cosTiSqMax = gmax(0.0, cosTiSqRaw);
+
+	float arg0 = uintBitsToFloat(0xc42a2974u) * sinTiTo;
+	float rcpP = inversesqrt(flushf(h.v70 * p2));
+	float cosTi = sqrt(flushf(cosTiSq));
+	float cosTiTo = cosTi * h.v71;
+	float cosPhi = gmed3(1.0, rcpP * dotP, -1.0);
+	float x_bess = uintBitsToFloat(0x442a2974u) * cosTiTo;
+
+	float logI0;
+	if (flushf(uintBitsToFloat(0x3aa3af21u)) > flushf(cosTiTo)) {
+		float t = fma(uintBitsToFloat(0x3e800000u), x_bess * x_bess, 1.0);
+		logI0 = uintBitsToFloat(0x3f317218u) * log2(flushf(t));
+	} else {
+		logI0 = uintBitsToFloat(0xbf6a2531u) + fma(log2(flushf(x_bess)), uintBitsToFloat(0xbeb17218u), x_bess);
+		if (flushf(uintBitsToFloat(0x3ca012cbu)) > flushf(cosTiTo)) {
+			float e = exp2(uintBitsToFloat(0x3fb8aa3bu) * x_bess);
+			float r = inversesqrt(flushf(uintBitsToFloat(0x40c307b4u) * x_bess));
+			float t = fma(e, r, uintBitsToFloat(0x3e2e147bu));
+			logI0 = uintBitsToFloat(0x3f317218u) * log2(flushf(t));
+		}
+	}
+
+	vec4 M = SAMPLE_LUT288(u_lut, h.v32, 0.0);
+	float glint_exp = exp2(uintBitsToFloat(0x4106927eu) + fma(uintBitsToFloat(0x3fb8aa3bu), logI0 + arg0, uintBitsToFloat(0xc4753de5u)));
+
+	if (h.useLut23) {
+		vec4 M1 = SAMPLE_LUT288(u_lut, h.v32, 1.0);
+		vec4 M2 = SAMPLE_LUT288(u_lut, h.v32, 2.0);
+		M = fma(vec4(h.v30), M1, M);
+		M = fma(vec4(h.v68), M2, M);
+	}
+
+	float phi_u = fma(0.5, cosPhi, 0.5);
+	float glint_w;
+	vec3 a0, a1, a2, a3;
+	if (h.useDual) {
+		vec3 s5 = textureLod(sampler2D(IMG3_5, samplers[0]), vec2(h.v31, 0.0), 0.0).xyz;
+		vec4 n1 = textureLod(sampler2DArray(IMG4_0, samplers[0]), vec3(h.v31, phi_u, 1.0), 0.0);
+		vec4 n0 = textureLod(sampler2DArray(IMG4_0, samplers[0]), vec3(h.v31, phi_u, 0.0), 0.0);
+		vec3 sq = fma(s5, s5, vec3(-1.0));
+		float n0w = fma(h.v56, -n0.w, n0.w);
+		glint_w = n1.x * h.v56;
+		vec3 sc = fma(vec3(h.v26), sq, vec3(1.0));
+		a3 = vec3(h.c2.x * n0w, h.c2.y * n0w, h.c2.z * n0w);
+		vec3 d1 = fma(vec3(n1.z), sc, vec3(-n0.y));
+		vec3 d2 = fma(vec3(n1.w), sc, vec3(-n0.z));
+		vec3 m1 = fma(vec3(h.v56), d1, vec3(n0.y));
+		vec3 m2 = fma(vec3(h.v56), d2, vec3(n0.z));
+		vec3 d0 = fma(vec3(n1.y), sc, vec3(-n0.x));
+		a1 = h.c0 * m1;
+		a2 = h.c1 * m2;
+		a0 = fma(vec3(h.v56), d0, vec3(n0.x));
+	} else {
+		glint_w = 0.0;
+		vec4 n0 = textureLod(sampler2DArray(IMG4_0, samplers[0]), vec3(h.v31, phi_u, 0.0), 0.0);
+		a1 = h.c0 * n0.y;
+		a2 = h.c1 * n0.z;
+		a3 = h.c2 * n0.w;
+		a0 = vec3(n0.x);
+	}
+
+	out_glint = glint_exp * glint_w;
+	out_r0 = M.x * a0;
+	out_r1 = M.y * a1;
+	out_r2 = M.z * a2;
+	out_r3 = M.w * a3;
+
+	out_ms = vec3(0.0);
+	if (h.useMS) {
+		float ms_cos = sqrt(flushf(cosTiSqMax)) * h.v54 * h.v35;
+		float ms_sin = (h.v35 * h.v42) * sinTi;
+		bool lt_thresh = flushf(uintBitsToFloat(0x3f59999au)) > flushf(ms_cos);
+		float ms_m;
+		if (h.useSmallB) {
+			float li;
+			if (lt_thresh) {
+				float t = fma(uintBitsToFloat(0x3e800000u), ms_cos * ms_cos, 1.0);
+				li = uintBitsToFloat(0x3f317218u) * log2(flushf(t));
+			} else {
+				li = uintBitsToFloat(0xbf6a2531u) + fma(log2(flushf(ms_cos)), uintBitsToFloat(0xbeb17218u), ms_cos);
+				if (flushf(uintBitsToFloat(0x4154cccdu)) > flushf(ms_cos)) {
+					float e = exp2(uintBitsToFloat(0x3fb8aa3bu) * ms_cos);
+					float r = inversesqrt(flushf(uintBitsToFloat(0x40c307b4u) * ms_cos));
+					float t = fma(e, r, uintBitsToFloat(0x3e2e147bu));
+					li = uintBitsToFloat(0x3f317218u) * log2(flushf(t));
+				}
+			}
+			float arg = ((li - ms_sin) - h.v35) + h.v47;
+			ms_m = exp2(fma(uintBitsToFloat(0x3fb8aa3bu), arg, uintBitsToFloat(0x3f7ffb89u)));
+		} else {
+			float i0 = fma(uintBitsToFloat(0x3e800000u), ms_cos * ms_cos, 1.0);
+			float ex = exp2(uintBitsToFloat(0xbfb8aa3bu) * ms_sin);
+			if (!(flushf(ms_cos) < flushf(uintBitsToFloat(0x3f59999au)))) {
+				float e = exp2(uintBitsToFloat(0x3fb8aa3bu) * ms_cos);
+				float r = inversesqrt(flushf(uintBitsToFloat(0x40c307b4u) * ms_cos));
+				i0 = fma(e, r, uintBitsToFloat(0x3e2e147bu));
+			}
+			ms_m = (ex * i0) * h.v48;
+		}
+		ms_m = uintBitsToFloat(0x3ea2f983u) * ms_m;
+		out_ms = uintBitsToFloat(0x3f333333u) * ((h.v49 * h.c3) * ms_m);
+	}
+}
+
+// Workgroup-wide wave64 reduction for RDNA 0x47b8..0x47d0 (any active lane with v0 != 0 enters global IBL).
+shared uint wg_any_ibl;
+
+void main() {
+	// Hoisted vsharp push-constant buffer offsets, strides, and runtime formats
+	const uint b0_dw  = (vsharp.w[0] & 255u) >> 2u;
+	const uint b1_off = (vsharp.w[0] >> 8u) & 255u;
+	const uint b2_off = (vsharp.w[0] >> 16u) & 255u; const uint b2_dw = b2_off >> 2u;
+	const uint b3_off = (vsharp.w[0] >> 24u) & 255u;
+	const uint b4_off =  vsharp.w[1] & 255u;
+	const uint b5_off = (vsharp.w[1] >> 8u) & 255u;
+	const uint b6_off = (vsharp.w[1] >> 16u) & 255u;
+	const uint b7_off = (vsharp.w[1] >> 24u) & 255u;
+	const uint b8_off =  vsharp.w[2] & 255u;
+	const uint b9_off = (vsharp.w[2] >> 8u) & 255u;
+	const uint b10_dw = ((vsharp.w[2] >> 16u) & 255u) >> 2u;
+	const uint b11_dw = ((vsharp.w[2] >> 24u) & 255u) >> 2u;
+	const uint b12_off = vsharp.w[3] & 255u;         const uint b12_dw = b12_off >> 2u;
+	const uint b13_dw = ((vsharp.w[3] >> 8u) & 255u) >> 2u;
+	const uint b14_dw = ((vsharp.w[3] >> 16u) & 255u) >> 2u;
+	const uint b15_dw = ((vsharp.w[3] >> 24u) & 255u) >> 2u;
+	const uint b16_dw = (vsharp.w[4] & 255u) >> 2u;
+	const uint b17_off = (vsharp.w[4] >> 8u) & 255u;
+
+	const uint b1_str  = (vsharp.w[5] >> 16u) & 16383u;
+	const uint b2_str  =  vsharp.w[6] & 16383u;
+	const uint b5_str  = (vsharp.w[6] >> 16u) & 16383u;
+	const uint b6_str  =  vsharp.w[7] & 16383u;
+	const uint b7_str  = (vsharp.w[7] >> 16u) & 16383u;
+	const uint b9_str  =  vsharp.w[8] & 16383u;
+	const uint b12_str = (vsharp.w[9] >> 16u) & 16383u;
+	const uint b17_str =  vsharp.w[12] & 16383u;
+
+	const uint b3_fmt = vsharp.w[13];
+	const uint b4_fmt = vsharp.w[14];
+	const uint b8_fmt = vsharp.w[15];
+
+	// Per-lane spill slots (replaces all 14 DS_WRITE/READ_ADDTID_B32 instructions; zero LDS)
+	uint lds_0 = 0u, lds_256 = 0u, lds_512 = 0u, lds_768 = 0u, lds_1024 = 0u;
+	bool scc = false;
+	uint vcc_lo = 0u, vcc_hi = 0u;
+	uint v0 = 0u, v1 = 0u, v2 = 0u, v3 = 0u, v4 = 0u, v5 = 0u, v6 = 0u, v7 = 0u, v8 = 0u, v9 = 0u, v10 = 0u, v11 = 0u;
+	uint v12 = 0u, v13 = 0u, v14 = 0u, v15 = 0u, v16 = 0u, v17 = 0u, v18 = 0u, v19 = 0u, v20 = 0u, v21 = 0u, v22 = 0u, v23 = 0u;
+	uint v24 = 0u, v25 = 0u, v26 = 0u, v27 = 0u, v28 = 0u, v29 = 0u, v30 = 0u, v31 = 0u, v32 = 0u, v33 = 0u, v34 = 0u, v35 = 0u;
+	uint v36 = 0u, v37 = 0u, v38 = 0u, v39 = 0u, v40 = 0u, v41 = 0u, v42 = 0u, v43 = 0u, v44 = 0u, v45 = 0u, v46 = 0u, v47 = 0u;
+	uint v48 = 0u, v49 = 0u, v50 = 0u, v51 = 0u, v52 = 0u, v53 = 0u, v54 = 0u, v55 = 0u, v56 = 0u, v57 = 0u, v58 = 0u, v59 = 0u;
+	uint v60 = 0u, v61 = 0u, v62 = 0u, v63 = 0u, v64 = 0u, v65 = 0u, v66 = 0u, v67 = 0u, v68 = 0u, v69 = 0u, v70 = 0u, v71 = 0u;
+	uint v72 = 0u, v73 = 0u, v74 = 0u, v75 = 0u, v76 = 0u, v77 = 0u, v78 = 0u, v79 = 0u, v80 = 0u, v81 = 0u, v82 = 0u, v83 = 0u;
+	uint v84 = 0u, v85 = 0u, v86 = 0u, v87 = 0u, v88 = 0u, v89 = 0u, v90 = 0u, v91 = 0u, v92 = 0u, v93 = 0u, v94 = 0u, v95 = 0u;
+	uint v96 = 0u, v97 = 0u, v98 = 0u, v99 = 0u;
+	bool s24_b = false, s28_b = false, s2_b = false, s32_b = false, s48_b = false, s4_b = false, s50_b = false, s52_b = false, s54_b = false, s56_b = false, s58_b = false, vcc_b = false;
+	uint s2 = 0u, s3 = 0u, s4 = 0u, s5 = 0u, s6 = 0u, s7 = 0u, s8 = 0u, s9 = 0u, s10 = 0u, s11 = 0u, s12 = 0u, s13 = 0u;
+	uint s14 = 0u, s15 = 0u, s16 = 0u, s17 = 0u, s18 = 0u, s19 = 0u, s20 = 0u, s21 = 0u, s22 = 0u, s23 = 0u, s24 = 0u, s25 = 0u;
+	uint s26 = 0u, s27 = 0u, s28 = 0u, s29 = 0u, s30 = 0u, s31 = 0u, s32 = 0u, s33 = 0u, s34 = 0u, s35 = 0u, s36 = 0u, s37 = 0u;
+	uint s38 = 0u, s39 = 0u, s40 = 0u, s41 = 0u, s42 = 0u, s43 = 0u, s44 = 0u, s45 = 0u, s46 = 0u, s47 = 0u, s48 = 0u, s49 = 0u;
+	uint s50 = 0u, s51 = 0u, s58 = 0u, s59 = 0u, s60 = 0u, s61 = 0u, s62 = 0u, s66 = 0u, s67 = 0u, s68 = 0u, s69 = 0u, s70 = 0u;
+	uint s71 = 0u, s72 = 0u, s73 = 0u, s74 = 0u, s75 = 0u;
+
+	// ---- Section 1: Thread index, bounds check, hair strand unpacking ----
+	v0 = (gl_WorkGroupID.x << 6u) + gl_LocalInvocationIndex;
+	vcc_lo = ULD0((0u >> 2u) + b0_dw + 0u);
+	if ((gl_WorkGroupID.x << 6u) >= vcc_lo) return;
+	const bool lane_active = (v0 < vcc_lo);
+	HairCtx hctx; // hoisted: used by Sections 1..5 and 6..7 (fix for round-2 scope split)
+	if (lane_active) {
+	{ uint _idx = v0;
+	  v18 = LD_IDX(1, _idx, b1_str, b1_off, 0u);
+	  v19 = LD_IDX(1, _idx, b1_str, b1_off, 4u);
+	}
+	vcc_lo = LD(2, (0u >> 2u) + b2_dw + 0u);
+	s2 = LD(2, (176u >> 2u) + b2_dw + 0u);
+	s3 = LD(2, (176u >> 2u) + b2_dw + 1u);
+	s32 = LD(2, (168u >> 2u) + b2_dw + 0u);
+	v46 = (0x000fffffu & v18);
+	v5 = (v18 >> (20u & 31u));
+	v2 = packHalf2x16(vec2(clamp(gmax(0.0, unpackHalf2x16((v19 >> 16u) & 0xffffu).x), 0.0, 1.0), 0.0)) & 0xffffu;
+	v0 = (0x000000ffu & v19);
+	v4 = (vcc_lo + v46);
+	v1 = loadFmtX(3u, v46, b3_off, b3_fmt);
+	v3 = loadFmtX(4u, v46, b4_off, b4_fmt);
+	v5 = U(float(v5));
+	vcc_lo = 0x39800801u;
+	{ uint _idx = v4;
+	  v4 = LD_IDX(5, _idx, b5_str, b5_off, 0u);
+	}
+	v20 = U(clamp(F(vcc_lo) * F(v5), 0.0, 1.0));
+	{ vec4 _t = textureLod(sampler2D(IMG3_0, samplers[0]), unpackHalf2x16(v1), 0.0); v1 = U(_t.x); }
+	v2 = U(fma(F(v3), unpackHalf2x16((v2 & 0xffffu)).x, (-(0.0))));
+	v53 = (((v19 >> 8u) & 0xffu) + v4);
+	s4_b = (flushf(F(s2)) >= flushf(F(v2)));
+	vcc_b = (flushf(F(s3)) <= flushf(F(v2)));
+	{ uvec4 _f = loadB6RGBA16F(v53, b6_str, b6_off); v4 = _f.x; v5 = _f.y; v6 = _f.z; v7 = _f.w; }
+	vcc_b = (vcc_b || s4_b);
+	v1 = U(F(s32) * F(v1));
+	if (vcc_b) {
+		vcc_b = (flushf(F(s2)) >= flushf(F(v2)));
+		v2 = (vcc_b ? 0x3f800000u : 0u);
+	} else {
+		v3 = U(uintBitsToFloat(0xbfb8aa3bu) * F(v2));
+		v2 = U(F(s3) - F(s2));
+		v3 = U(fma(F(s2), uintBitsToFloat(0x3fb8aa3bu), F(v3)));
+		v2 = U(1.0 / flushf(F(v2)));
+		vcc_lo = LD(2, (184u >> 2u) + b2_dw + 0u);
+		v2 = U(F(v2) * F(v3));
+		v2 = U(F(vcc_lo) * F(v2));
+		v2 = U(exp2(F(v2)));
+	}
+	v26 = U(F(v2) * F(v1));
+	v27 = 0u;
+	v1 = 0u;
+	{ uint _idx = v46;
+	  v8 = LD_IDX(7, _idx, b7_str, b7_off, 0u);
+	}
+	vcc_lo = LD(2, (172u >> 2u) + b2_dw + 0u);
+	vcc_hi = LD(2, (3044u >> 2u) + b2_dw + 0u);
+	v22 = 0u;
+	v16 = 0u;
+	v17 = 0u;
+	v3 = U(F(vcc_lo) * F(v7));
+	v15 = 0u;
+	v21 = 0u;
+	v14 = 0u;
+	v10 = 0u;
+	v3 = U(fma(F(v3), F(v26), F(v7)));
+	v11 = 0u;
+	v12 = 0u;
+	v7 = 0u;
+	v19 = (v8 + v0);
+	v0 = (1u + v19);
+	if (vcc_hi > v0) {
+		vcc_lo = LD(2, (3040u >> 2u) + b2_dw + 0u);
+		s8 = LD(2, (3056u >> 2u) + b2_dw + 0u);
+		s9 = LD(2, (3056u >> 2u) + b2_dw + 1u);
+		s10 = LD(2, (3056u >> 2u) + b2_dw + 2u);
+		s11 = LD(2, (3056u >> 2u) + b2_dw + 3u);
+		v0 = (vcc_lo + 4294967295u + v19);
+		v7 = (1u + v0);
+		v11 = (2u + v0);
+		v15 = (3u + v0);
+		{ uvec4 _f = loadFmtXYZW(8u, v0, b8_off, b8_fmt); v0 = _f.x; v1 = _f.y; v2 = _f.z; }
+		{ uvec4 _f = loadFmtXYZW(8u, v7, b8_off, b8_fmt); v7 = _f.x; v8 = _f.y; v9 = _f.z; v10 = _f.w; }
+		{ uvec4 _f = loadFmtXYZW(8u, v11, b8_off, b8_fmt); v11 = _f.x; v12 = _f.y; v13 = _f.z; v14 = _f.w; }
+		{ uvec4 _f = loadFmtXYZW(8u, v15, b8_off, b8_fmt); v15 = _f.x; v16 = _f.y; v17 = _f.z; }
+		vcc_b = (flushf(0.0) == flushf(F(v10)));
+		s2_b = (flushf(0.0) == flushf(F(v14)));
+		v21 = U(F(s8) + F(v11));
+		v14 = U(F(s9) + F(v12));
+		v10 = U(F(s10) + F(v13));
+		v0 = (vcc_b ? v7 : v0);
+		v22 = (vcc_b ? v8 : v1);
+		v23 = (vcc_b ? v9 : v2);
+		v15 = (s2_b ? v11 : v15);
+		v24 = (s2_b ? v12 : v16);
+		v25 = (s2_b ? v13 : v17);
+		v27 = U(F(v11) - F(v0));
+		v1 = U(F(v12) - F(v22));
+		v22 = U(F(v13) - F(v23));
+		v16 = U(F(v15) - F(v7));
+		v17 = U(F(v24) - F(v8));
+		v15 = U(F(v25) - F(v9));
+		v11 = U(F(s8) + F(v7));
+		v12 = U(F(s9) + F(v8));
+		v7 = U(F(s10) + F(v9));
+	}
+	v0 = U(F(v16) - F(v27));
+	v8 = U(F(v17) - F(v1));
+	v16 = U(F(v21) - F(v11));
+	v15 = U(F(v15) - F(v22));
+	v9 = U(F(v14) - F(v12));
+	v27 = U(fma(F(v0), F(v20), F(v27)));
+	v1 = U(fma(F(v8), F(v20), F(v1)));
+	v11 = U(fma(F(v16), F(v20), F(v11)));
+	s4 = LD(2, (752u >> 2u) + b2_dw + 0u);
+	s5 = LD(2, (752u >> 2u) + b2_dw + 1u);
+	s6 = LD(2, (752u >> 2u) + b2_dw + 2u);
+	s7 = LD(2, (752u >> 2u) + b2_dw + 3u);
+	v13 = U(F(v10) - F(v7));
+	v14 = U(F(v27) * F(v27));
+	v22 = U(fma(F(v15), F(v20), F(v22)));
+	v2 = U(F(s4) - F(v11));
+	v12 = U(fma(F(v9), F(v20), F(v12)));
+	v17 = U(fma(F(v20), F(v13), F(v7)));
+	v0 = U(fma(F(v1), F(v1), F(v14)));
+	vcc_lo = LD(2, (20u >> 2u) + b2_dw + 0u);
+	v10 = U(F(v2) * F(v2));
+	v9 = U(F(s5) - F(v12));
+	v7 = U(F(s6) - F(v17));
+	v0 = U(fma(F(v22), F(v22), F(v0)));
+	scc = (0u != vcc_lo);
+	v10 = U(fma(F(v9), F(v9), F(v10)));
+	v13 = U(sqrt(flushf(F(v0))));
+	v10 = U(fma(F(v7), F(v7), F(v10)));
+	v13 = U(gmax(uintBitsToFloat(0x34000000u), F(v13)));
+	v10 = U(inversesqrt(flushf(F(v10))));
+	v14 = U(1.0 / flushf(F(v13)));
+	v2 = U(F(v10) * F(v2));
+	v13 = U(F(v10) * F(v9));
+	v29 = U(F(v14) * F(v27));
+	v28 = U(F(v14) * F(v1));
+	v27 = U(F(v14) * F(v22));
+	v14 = U(F(v10) * F(v7));
+	if (scc) {
+		v0 = (v19 << (2u & 31u));
+		{ uint _off = v0;
+		  v0 = LD_OFF(9, _off, b9_off, 0u);
+		  v1 = LD_OFF(9, _off, b9_off, 4u);
+		}
+		s8 = LD(2, (2720u >> 2u) + b2_dw + 0u);
+		s9 = LD(2, (2720u >> 2u) + b2_dw + 1u);
+		s10 = LD(2, (2720u >> 2u) + b2_dw + 2u);
+		s11 = LD(2, (2720u >> 2u) + b2_dw + 3u);
+		v8 = U(float(int(uint(bitfieldExtract(int(v0), 24, 8)))));
+		v7 = U(float(int(uint(bitfieldExtract(int(v0), 8, 8)))));
+		v15 = U(float(int(uint(bitfieldExtract(int(v1), 24, 8)))));
+		v9 = U(float(int(uint(bitfieldExtract(int(v0), 16, 8)))));
+		v19 = U(float(int(uint(bitfieldExtract(int(v1), 8, 8)))));
+		v8 = U(uintBitsToFloat(0x3c010204u) * F(v8));
+		v10 = U(uintBitsToFloat(0x3c010204u) * F(v7));
+		v7 = U(uintBitsToFloat(0x3c010204u) * F(v15));
+		v16 = U(uintBitsToFloat(0x3c010204u) * F(v9));
+		v9 = U(uintBitsToFloat(0x3c010204u) * F(v19));
+		v30 = U(F(v8) * F(v8));
+		v21 = U(float(int(uint(bitfieldExtract(int(v1), 16, 8)))));
+		v25 = U(F(v7) * F(v7));
+		v22 = U(float(int(uint(bitfieldExtract(int(v1), 0, 8)))));
+		v24 = U(float(int(uint(bitfieldExtract(int(v0), 0, 8)))));
+		v30 = U(fma(F(v10), F(v10), F(v30)));
+		v0 = U(uintBitsToFloat(0x3c010204u) * F(v21));
+		v25 = U(fma(F(v9), F(v9), F(v25)));
+		v23 = U(fma(uintBitsToFloat(0x3c010204u), F(v19), (-(F(v10)))));
+		v78 = U(uintBitsToFloat(0x3c010204u) * F(v24));
+		v30 = U(fma(F(v16), F(v16), F(v30)));
+		v24 = U(fma(uintBitsToFloat(0x3c010204u), F(v21), (-(F(v16)))));
+		v21 = U(fma(F(v0), F(v0), F(v25)));
+		v19 = U(fma(uintBitsToFloat(0x3c010204u), F(v15), (-(F(v8)))));
+		v25 = U(fma(uintBitsToFloat(0x3c010204u), F(v22), (-(F(v78)))));
+		v22 = U(inversesqrt(flushf(F(v30))));
+		v23 = U(fma(F(v20), F(v23), F(v10)));
+		v21 = U(inversesqrt(flushf(F(v21))));
+		v24 = U(fma(F(v20), F(v24), F(v16)));
+		v78 = U(fma(F(v25), F(v20), F(v78)));
+		v15 = U(F(v22) * F(v16));
+		v30 = U(F(v22) * F(v10));
+		v10 = U(F(v22) * F(v8));
+		v25 = U(fma(F(v20), F(v19), F(v8)));
+		v0 = U(fma(F(v21), F(v0), (-(F(v15)))));
+		v8 = U(fma(F(v21), F(v9), (-(F(v30)))));
+		v7 = U(fma(F(v21), F(v7), (-(F(v10)))));
+		v15 = U(fma(F(v0), F(v20), F(v15)));
+		v30 = U(fma(F(v8), F(v20), F(v30)));
+		v10 = U(fma(F(v7), F(v20), F(v10)));
+		v1 = U(F(s9) * F(v15));
+		v7 = U(F(s8) * F(v30));
+		v9 = U(F(s10) * F(v10));
+		v1 = U(((fma((-(F(s10))), F(v30), F(v1))) * 2.0));
+		v7 = U(((fma((-(F(s9))), F(v10), F(v7))) * 2.0));
+		v9 = U(((fma((-(F(s8))), F(v15), F(v9))) * 2.0));
+		v10 = U(fma(F(s11), F(v1), F(v10)));
+		v15 = U(fma(F(s11), F(v7), F(v15)));
+		v30 = U(fma(F(s11), F(v9), F(v30)));
+		v0 = U(fma(F(s9), F(v7), F(v10)));
+		v15 = U(fma(F(s8), F(v9), F(v15)));
+		v30 = U(fma(F(s10), F(v1), F(v30)));
+		v0 = U(fma((-(F(s10))), F(v9), F(v0)));
+		v72 = U(fma((-(F(s9))), F(v1), F(v15)));
+		v73 = U(fma((-(F(s8))), F(v7), F(v30)));
+		lds_768 = v0;
+	} else {
+		v0 = U(F(v29) * F(v2));
+		v78 = 0u;
+		v23 = 0u;
+		v24 = 0u;
+		v25 = 0u;
+		v7 = U(fma(F(v28), F(v13), F(v0)));
+		v7 = U(fma(F(v14), F(v27), F(v7)));
+		v0 = U(fma((-(F(v29))), F(v7), F(v2)));
+		v1 = U(fma((-(F(v28))), F(v7), F(v13)));
+		v7 = U(fma((-(F(v27))), F(v7), F(v14)));
+		v8 = U(F(v0) * F(v0));
+		v8 = U(fma(F(v1), F(v1), F(v8)));
+		v8 = U(fma(F(v7), F(v7), F(v8)));
+		v8 = U(inversesqrt(flushf(F(v8))));
+		v0 = U(F(v8) * F(v0));
+		v73 = U(F(v8) * F(v1));
+		v72 = U(F(v8) * F(v7));
+		lds_768 = v0;
+	}
+	v0 = (v18 << (13u & 31u));
+	v58 = U(F(v11) - F(s4));
+	v59 = U(F(v12) - F(s5));
+	v60 = U(F(v17) - F(s6));
+	v1 = (v46 ^ v0);
+	s58 = LD(2, (2944u >> 2u) + b2_dw + 0u);
+	s59 = LD(2, (2944u >> 2u) + b2_dw + 1u);
+	vcc_lo = LD(2, (2952u >> 2u) + b2_dw + 0u);
+	s2 = LD(2, (480u >> 2u) + b2_dw + 0u);
+	s3 = LD(2, (480u >> 2u) + b2_dw + 1u);
+	v0 = 0u;
+	v9 = (v1 >> (17u & 31u));
+	v16 = 0u;
+	scc = (0u != s2);
+	v1 = (v9 ^ v1);
+	v7 = (v1 << (5u & 31u));
+	v1 = (v1 ^ v7);
+	v8 = (v1 << (13u & 31u));
+	v7 = U(float(v1));
+	v1 = (v1 ^ v8);
+	v8 = U(fma(uintBitsToFloat(0x30000000u), F(v7), -1.000000));
+	v7 = (v1 >> (17u & 31u));
+	v8 = U(clamp(fma(F(s59), F(v8), F(s58)), 0.0, 1.0));
+	v7 = (v7 ^ v1);
+	v1 = U(F(v8) - F(s58));
+	v8 = (v7 << (5u & 31u));
+	v7 = (v7 ^ v8);
+	v7 = U(float(v7));
+	v7 = U(uintBitsToFloat(0x2f800000u) * F(v7));
+	vcc_b = (flushf(F(vcc_lo)) > flushf(F(v7)));
+	v30 = (vcc_b ? v1 : 0u);
+
+	// ---- Section 2: Directional CSM shadow & PCF gather ----
+	if (scc) {
+		v16 = U(float(s3));
+		v7 = 0u;
+		v8 = 0u;
+		v39 = 0u;
+		while (s3 < s2) {
+			v0 = 0u;
+			v1 = U(1.000000 + F(v16));
+			vcc_lo = (s3 * 64u);
+			v0 = 1u;
+			s3 = (s3 + 1u);
+			{ uint _dyn = (vcc_lo >> 2u) + (224u >> 2u) + b2_dw;
+			  s4 = LD(2, _dyn + 0u);
+			  s5 = LD(2, _dyn + 1u);
+			  s6 = LD(2, _dyn + 2u);
+			  s7 = LD(2, _dyn + 3u);
+			  s8 = LD(2, _dyn + 4u);
+			  s9 = LD(2, _dyn + 5u);
+			  s10 = LD(2, _dyn + 6u);
+			  s11 = LD(2, _dyn + 7u);
+			}
+			{ uint _dyn = (vcc_lo >> 2u) + (256u >> 2u) + b2_dw;
+			  s12 = LD(2, _dyn + 0u);
+			  s13 = LD(2, _dyn + 1u);
+			  s14 = LD(2, _dyn + 2u);
+			  s15 = LD(2, _dyn + 3u);
+			}
+			v8 = U(fma(F(s6), F(v60), F(s7)));
+			v9 = U(fma(F(s10), F(v60), F(s11)));
+			v10 = U(fma(F(s14), F(v60), F(s15)));
+			v7 = U(fma(F(s5), F(v59), F(v8)));
+			v8 = U(fma(F(s9), F(v59), F(v9)));
+			v10 = U(fma(F(s13), F(v59), F(v10)));
+			v7 = U(fma(F(s4), F(v58), F(v7)));
+			v8 = U(fma(F(s8), F(v58), F(v8)));
+			v39 = U(fma(F(s12), F(v58), F(v10)));
+			v10 = U(gmax(F(v7), F(v8)));
+			v9 = U(gmin(F(v7), F(v8)));
+			v10 = U(1.000000 - F(v10));
+			v9 = U(gmin(gmin(F(v10), F(v9)), F(v39)));
+			vcc_b = (flushf(uintBitsToFloat(0x37800080u)) < flushf(F(v9)));
+			if (vcc_b) break;
+			v16 = v1;
+		}
+	}
+	v9 = 1u;
+	v1 = 0x3f800000u;
+	s36 = LD(2, (128u >> 2u) + b2_dw + 0u);
+	s37 = LD(2, (128u >> 2u) + b2_dw + 1u);
+	s38 = LD(2, (128u >> 2u) + b2_dw + 2u);
+	s39 = LD(2, (128u >> 2u) + b2_dw + 3u);
+	if (v0 != 0u) {
+		vcc_lo = LD(2, (3076u >> 2u) + b2_dw + 0u);
+		scc = (0u != vcc_lo);
+		if (scc) {
+			v10 = cvti(F(v16));
+			v9 = U(F(s38) * (-(F(v72))));
+			v0 = lds_768;
+			s8 = LD(2, (3080u >> 2u) + b2_dw + 0u);
+			v1 = U(F(s36) * F(v0));
+			v0 = (0x000000c2u + v10);
+			v1 = U(fma(F(s37), F(v73), F(v1)));
+			vcc_b = (flushf(F(v1)) > flushf(F(v9)));
+			{ uint _idx = v0;
+			  v0 = LD_IDX(2, _idx, b2_str, b2_off, 0u);
+			  v1 = LD_IDX(2, _idx, b2_str, b2_off, 4u);
+			}
+			v9 = (vcc_b ? (s8 ^ 0x80000000u) : s8); // RDNA 0x07c0 s8, s8.neg
+			v9 = U(fma(F(v1), F(v39), (-(F(v9)))));
+			v39 = U(F(v0) * F(v9));
+		}
+		v42 = U(roundEven(F(v16)));
+		v1 = 0u;
+		s24 = 0u;
+		s4 = LD(2, (192u >> 2u) + b2_dw + 0u);
+		s5 = LD(2, (192u >> 2u) + b2_dw + 1u);
+		s6 = LD(2, (192u >> 2u) + b2_dw + 2u);
+		s7 = LD(2, (192u >> 2u) + b2_dw + 3u);
+		s20 = LD(2, (496u >> 2u) + b2_dw + 0u);
+		s21 = LD(2, (496u >> 2u) + b2_dw + 1u);
+		s22 = LD(2, (496u >> 2u) + b2_dw + 2u);
+		s23 = LD(2, (496u >> 2u) + b2_dw + 3u);
+		v7 = U(fma(F(s4), F(v7), -0.500000));
+		v8 = U(fma(F(s4), F(v8), -0.500000));
+		vcc_lo = (s21 + 4294967295u);
+		v19 = U(2.000000 * F(s6));
+		vcc_lo = (vcc_lo >> (1u & 31u));
+		v10 = cvti(floor(F(v7)));
+		v9 = cvti(floor(F(v8)));
+		v7 = U(gfract(F(v7)));
+		v8 = U(gfract(F(v8)));
+		s25 = (s23 << (1u & 31u));
+		v10 = (v10 - vcc_lo);
+		v21 = (v9 - vcc_lo);
+		v22 = U(1.000000 - F(v7));
+		v9 = U(1.000000 - F(v8));
+		v20 = U(F(v7) * F(v8));
+		v10 = U(float(int(v10)));
+		v33 = U(float(int(v21)));
+		v21 = U(F(v8) * F(v22));
+		v22 = U(F(v22) * F(v9));
+		v31 = U(F(v7) * F(v9));
+		v32 = U(fma(F(s6), F(v10), F(s6)));
+		v41 = U(fma(F(s6), F(v33), F(s6)));
+		while (s24 < s21) {
+			v40 = v32;
+			s26 = 0u;
+			while (s26 < s21) {
+				vcc_lo = (s22 + s26);
+				vcc_hi = (vcc_lo * 16u);
+				vcc_lo = (s23 + vcc_lo);
+				s26 = (s26 + 2u);
+				{ vec4 _t = textureGather(sampler2DShadow(IMG24_0, shadow_samplers[1]), vec2(F(v40), F(v41)), F(v39)); v7 = U(_t.x); v8 = U(_t.y); v9 = U(_t.z); v10 = U(_t.w); }
+				{ uint _dyn = (vcc_hi >> 2u) + (800u >> 2u) + b2_dw;
+				  s4 = LD(2, _dyn + 0u);
+				  s5 = LD(2, _dyn + 1u);
+				  s6 = LD(2, _dyn + 2u);
+				  s7 = LD(2, _dyn + 3u);
+				  s8 = LD(2, _dyn + 4u);
+				  s9 = LD(2, _dyn + 5u);
+				  s10 = LD(2, _dyn + 6u);
+				  s11 = LD(2, _dyn + 7u);
+				}
+				vcc_lo = (vcc_lo * 16u);
+				v40 = U(F(v40) + F(v19));
+				{ uint _dyn = (vcc_lo >> 2u) + (800u >> 2u) + b2_dw;
+				  s12 = LD(2, _dyn + 0u);
+				  s13 = LD(2, _dyn + 1u);
+				  s14 = LD(2, _dyn + 2u);
+				  s15 = LD(2, _dyn + 3u);
+				  s16 = LD(2, _dyn + 4u);
+				  s17 = LD(2, _dyn + 5u);
+				  s18 = LD(2, _dyn + 6u);
+				  s19 = LD(2, _dyn + 7u);
+				}
+				v36 = U(F(s4) * F(v20));
+				v37 = U(F(s8) * F(v20));
+				v38 = U(F(s12) * F(v20));
+				v35 = U(F(s16) * F(v20));
+				v36 = U(fma(F(s5), F(v21), F(v36)));
+				v37 = U(fma(F(s9), F(v21), F(v37)));
+				v38 = U(fma(F(s13), F(v21), F(v38)));
+				v35 = U(fma(F(s17), F(v21), F(v35)));
+				v36 = U(fma(F(s6), F(v31), F(v36)));
+				v37 = U(fma(F(s10), F(v31), F(v37)));
+				v38 = U(fma(F(s14), F(v31), F(v38)));
+				v35 = U(fma(F(s18), F(v31), F(v35)));
+				v36 = U(fma(F(s7), F(v22), F(v36)));
+				v37 = U(fma(F(s11), F(v22), F(v37)));
+				v38 = U(fma(F(s15), F(v22), F(v38)));
+				v35 = U(fma(F(s19), F(v22), F(v35)));
+				v1 = U(fma(F(v36), F(v10), F(v1)));
+				v1 = U(fma(F(v37), F(v9), F(v1)));
+				v1 = U(fma(F(v38), F(v7), F(v1)));
+				v1 = U(fma(F(v35), F(v8), F(v1)));
+			}
+			v41 = U(F(v41) + F(v19));
+			s24 = (s24 + 2u);
+			s22 = (s22 + s25);
+		}
+		v0 = U(float(s20));
+		v1 = U(clamp(gmax(0.0, F(v1)), 0.0, 1.0));
+		vcc_b = (flushf(F(v16)) >= flushf(F(v0)));
+		v9 = (vcc_b ? 1u : 0u);
+	}
+	if (v9 != 0u) {
+		s20 = LD(2, (512u >> 2u) + b2_dw + 0u);
+		s21 = LD(2, (512u >> 2u) + b2_dw + 1u);
+		s22 = LD(2, (512u >> 2u) + b2_dw + 2u);
+		s23 = LD(2, (512u >> 2u) + b2_dw + 3u);
+		scc = (s20 > 0u);
+		if (scc) {
+			s4 = LD(2, (608u >> 2u) + b2_dw + 0u);
+			s5 = LD(2, (608u >> 2u) + b2_dw + 1u);
+			s6 = LD(2, (608u >> 2u) + b2_dw + 2u);
+			s7 = LD(2, (608u >> 2u) + b2_dw + 3u);
+			s8 = LD(2, (608u >> 2u) + b2_dw + 4u);
+			s9 = LD(2, (608u >> 2u) + b2_dw + 5u);
+			s10 = LD(2, (608u >> 2u) + b2_dw + 6u);
+			s11 = LD(2, (608u >> 2u) + b2_dw + 7u);
+			s12 = LD(2, (640u >> 2u) + b2_dw + 0u);
+			s13 = LD(2, (640u >> 2u) + b2_dw + 1u);
+			s14 = LD(2, (640u >> 2u) + b2_dw + 2u);
+			s15 = LD(2, (640u >> 2u) + b2_dw + 3u);
+			v7 = U(fma(F(s10), F(v60), F(s11)));
+			v8 = U(fma(F(s6), F(v60), F(s7)));
+			v0 = U(fma(F(s14), F(v60), F(s15)));
+			v7 = U(fma(F(s9), F(v59), F(v7)));
+			v8 = U(fma(F(s5), F(v59), F(v8)));
+			v38 = U(fma(F(s13), F(v59), F(v0)));
+			v7 = U(fma(F(s8), F(v58), F(v7)));
+			v8 = U(fma(F(s4), F(v58), F(v8)));
+			v38 = U(fma(F(s12), F(v58), F(v38)));
+			v10 = U(gmax(F(v8), F(v7)));
+			v9 = U(gmin(F(v8), F(v7)));
+			v10 = U(1.000000 - F(v10));
+			v9 = U(gmin(gmin(F(v10), F(v9)), F(v38)));
+			if (0.0 < flushf(F(v9))) {
+				v0 = 0u;
+				vcc_lo = (s21 + 4294967295u);
+				s20 = (s23 << (1u & 31u));
+				vcc_lo = (vcc_lo >> (1u & 31u));
+				s4 = LD(2, (592u >> 2u) + b2_dw + 0u);
+				s5 = LD(2, (592u >> 2u) + b2_dw + 1u);
+				s6 = LD(2, (592u >> 2u) + b2_dw + 2u);
+				s7 = LD(2, (592u >> 2u) + b2_dw + 3u);
+				s24 = 0u;
+				v8 = U(fma(F(s4), F(v8), -0.500000));
+				v19 = U(fma(F(s4), F(v7), -0.500000));
+				v16 = U(2.000000 * F(s6));
+				v10 = cvti(floor(F(v8)));
+				v9 = cvti(floor(F(v19)));
+				v7 = U(gfract(F(v8)));
+				v8 = U(gfract(F(v19)));
+				v10 = (v10 - vcc_lo);
+				v20 = (v9 - vcc_lo);
+				v21 = U(1.000000 - F(v7));
+				v9 = U(1.000000 - F(v8));
+				v19 = U(F(v7) * F(v8));
+				v10 = U(float(int(v10)));
+				v32 = U(float(int(v20)));
+				v20 = U(F(v8) * F(v21));
+				v21 = U(F(v21) * F(v9));
+				v22 = U(F(v7) * F(v9));
+				v31 = U(fma(F(s6), F(v10), F(s6)));
+				v40 = U(fma(F(s6), F(v32), F(s6)));
+				while (s24 < s21) {
+					v39 = v31;
+					s25 = 0u;
+					while (s25 < s21) {
+						vcc_lo = (s22 + s25);
+						vcc_hi = (vcc_lo * 16u);
+						vcc_lo = (s23 + vcc_lo);
+						s25 = (s25 + 2u);
+						{ vec4 _t = textureGather(sampler2DShadow(IMG24_1, shadow_samplers[2]), vec2(F(v39), F(v40)), F(v38)); v7 = U(_t.x); v8 = U(_t.y); v9 = U(_t.z); v10 = U(_t.w); }
+						{ uint _dyn = (vcc_hi >> 2u) + (800u >> 2u) + b2_dw;
+						  s4 = LD(2, _dyn + 0u);
+						  s5 = LD(2, _dyn + 1u);
+						  s6 = LD(2, _dyn + 2u);
+						  s7 = LD(2, _dyn + 3u);
+						  s8 = LD(2, _dyn + 4u);
+						  s9 = LD(2, _dyn + 5u);
+						  s10 = LD(2, _dyn + 6u);
+						  s11 = LD(2, _dyn + 7u);
+						}
+						vcc_lo = (vcc_lo * 16u);
+						v39 = U(F(v39) + F(v16));
+						{ uint _dyn = (vcc_lo >> 2u) + (800u >> 2u) + b2_dw;
+						  s12 = LD(2, _dyn + 0u);
+						  s13 = LD(2, _dyn + 1u);
+						  s14 = LD(2, _dyn + 2u);
+						  s15 = LD(2, _dyn + 3u);
+						  s16 = LD(2, _dyn + 4u);
+						  s17 = LD(2, _dyn + 5u);
+						  s18 = LD(2, _dyn + 6u);
+						  s19 = LD(2, _dyn + 7u);
+						}
+						v35 = U(F(s4) * F(v19));
+						v36 = U(F(s8) * F(v19));
+						v37 = U(F(s12) * F(v19));
+						v34 = U(F(s16) * F(v19));
+						v35 = U(fma(F(s5), F(v20), F(v35)));
+						v36 = U(fma(F(s9), F(v20), F(v36)));
+						v37 = U(fma(F(s13), F(v20), F(v37)));
+						v34 = U(fma(F(s17), F(v20), F(v34)));
+						v35 = U(fma(F(s6), F(v22), F(v35)));
+						v36 = U(fma(F(s10), F(v22), F(v36)));
+						v37 = U(fma(F(s14), F(v22), F(v37)));
+						v34 = U(fma(F(s18), F(v22), F(v34)));
+						v35 = U(fma(F(s7), F(v21), F(v35)));
+						v36 = U(fma(F(s11), F(v21), F(v36)));
+						v37 = U(fma(F(s15), F(v21), F(v37)));
+						v34 = U(fma(F(s19), F(v21), F(v34)));
+						v0 = U(fma(F(v35), F(v10), F(v0)));
+						v0 = U(fma(F(v36), F(v9), F(v0)));
+						v0 = U(fma(F(v37), F(v7), F(v0)));
+						v0 = U(fma(F(v34), F(v8), F(v0)));
+					}
+					v40 = U(F(v40) + F(v16));
+					s24 = (s24 + 2u);
+					s22 = (s22 + s20);
+				}
+				v0 = U(gmax(0.0, F(v0)));
+				v1 = U(gmin(F(v1), F(v0)));
+			}
+		}
+	}
+	vcc_lo = LD(2, (528u >> 2u) + b2_dw + 0u);
+	s4 = LD(2, (544u >> 2u) + b2_dw + 0u);
+	s5 = LD(2, (544u >> 2u) + b2_dw + 1u);
+	s6 = LD(2, (544u >> 2u) + b2_dw + 2u);
+	s7 = LD(2, (544u >> 2u) + b2_dw + 3u);
+	s8 = LD(2, (544u >> 2u) + b2_dw + 4u);
+	s9 = LD(2, (544u >> 2u) + b2_dw + 5u);
+	s10 = LD(2, (544u >> 2u) + b2_dw + 6u);
+	s11 = LD(2, (544u >> 2u) + b2_dw + 7u);
+	scc = (1u != vcc_lo);
+	if (scc) {
+		v16 = 0x3f800000u;
+		scc = (2u != vcc_lo);
+		if (!scc) {
+			v7 = s37;
+			vcc_lo = 0x358637bdu;
+			v0 = U(F(s9) - F(v12));
+			vcc_b = (!(flushf(abs(F(s37))) < flushf(F(vcc_lo))));
+			v7 = (vcc_b ? v7 : 0x358637bdu);
+			v7 = U(1.0 / flushf(F(v7)));
+			v0 = U(F(v7) * F(v0));
+			v17 = U(fma(F(s38), F(v0), F(v17)));
+			v11 = U(fma(F(s36), F(v0), F(v11)));
+			v7 = U(F(s5) + F(v17));
+			v0 = U(F(s4) + F(v11));
+			v9 = U(F(s6) * F(v7));
+			v8 = U(F(s6) * F(v0));
+			{ vec4 _t = textureLod(sampler2D(IMG3_1, samplers[3]), vec2(F(v8), F(v9)), 0.0); v16 = U(_t.x); }
+		}
+	} else {
+		v7 = U(F(s7) * (-(F(s38))));
+		v8 = U(F(s7) * (-(F(s36))));
+		v0 = U(F(v58) * F(v58));
+		v7 = U(fma(F(v7), F(v12), F(v60)));
+		v8 = U(fma(F(v8), F(v12), F(v58)));
+		v10 = U(fma(F(v59), F(v59), F(v0)));
+		v17 = U(fma(F(s6), F(v7), F(s5)));
+		v16 = U(fma(F(s6), F(v8), F(s4)));
+		v10 = U(fma(F(v60), F(v60), F(v10)));
+		s4 = LD(2, (576u >> 2u) + b2_dw + 0u);
+		s5 = LD(2, (576u >> 2u) + b2_dw + 1u);
+		s6 = LD(2, (576u >> 2u) + b2_dw + 2u);
+		s7 = LD(2, (576u >> 2u) + b2_dw + 3u);
+		{ vec4 _t = textureLod(sampler2D(IMG3_1, samplers[3]), vec2(F(v16), F(v17)), 0.0); v0 = U(_t.x); }
+		v8 = U(sqrt(flushf(F(v10))));
+		v7 = U(clamp(fma(F(s7), F(v12), F(s6)), 0.0, 1.0));
+		v8 = U(clamp(fma(F(s5), F(v8), F(s4)), 0.0, 1.0));
+		v8 = U(gmax(F(v8), F(v7)));
+		v7 = U(F(v8) * F(v8));
+		v0 = U(clamp(F(s8) + F(v0), 0.0, 1.0));
+		v0 = U(log2(flushf(F(v0))));
+		v0 = U(F(s9) * F(v0));
+		v0 = U(exp2(F(v0)));
+		v16 = U(fma(F(v8), F(v8), F(v0)));
+		v16 = U(fma(F(v7), (-(F(v0))), F(v16)));
+	}
+
+	// ---- Section 3: Hair material LUTs & scattering precomputation ----
+	v8 = U(F(v29) * F(v2));
+	vcc_lo = 0x3eaaaaabu;
+	v22 = 0x3f400000u;
+	v9 = U(clamp(F(vcc_lo) * F(v4), 0.0, 1.0));
+	v10 = U(clamp(F(vcc_lo) * F(v6), 0.0, 1.0));
+	v34 = U(fma(F(v28), F(v13), F(v8)));
+	v0 = U(clamp(F(vcc_lo) * F(v5), 0.0, 1.0));
+	v9 = U(log2(flushf(F(v9))));
+	v10 = U(log2(flushf(F(v10))));
+	v34 = U(fma(F(v14), F(v27), F(v34)));
+	v0 = U(log2(flushf(F(v0))));
+	v8 = U(uintBitsToFloat(0x3f400000u) * F(v9));
+	v9 = U(uintBitsToFloat(0x3f400000u) * F(v10));
+	v32 = U(fma(0.500000, F(v34), 0.500000));
+	v0 = U(uintBitsToFloat(0x3f400000u) * F(v0));
+	v74 = U(exp2(F(v8)));
+	v75 = U(exp2(F(v9)));
+	v21 = U(clamp(gmax(0.0, F(v32)), 0.0, 1.0));
+	v76 = U(exp2(F(v0)));
+	v8 = U(0.25);
+	v33 = U(fma((-(F(v34))), F(v34), 1.000000));
+	{ vec4 _t = textureLod(sampler2D(IMG3_2, samplers[0]), vec2(F(v21), F(v74)), 0.0); v19 = U(_t.x); v20 = U(_t.y); }
+	{ vec4 _t = textureLod(sampler2D(IMG3_2, samplers[0]), vec2(F(v21), F(v75)), 0.0); v17 = U(_t.x); v18 = U(_t.y); }
+	v41 = U(fma((-(F(v34))), F(v34), uintBitsToFloat(0x4019c28fu)));
+	{ vec4 _t = textureLod(sampler2D(IMG3_3, samplers[0]), vec2(F(v21), F(v22)), 0.0); v10 = U(_t.x); v11 = U(_t.y); v12 = U(_t.z); }
+	{ vec4 _t = textureLod(sampler2D(IMG3_3, samplers[0]), vec2(F(v21), F(v8)), 0.0); v7 = U(_t.x); v8 = U(_t.y); v9 = U(_t.z); }
+	{ vec4 _t = textureLod(sampler2D(IMG3_2, samplers[0]), vec2(F(v21), F(v76)), 0.0); v21 = U(_t.x); v22 = U(_t.y); }
+	v35 = U(gmax(0.0, F(v33)));
+	vcc_lo = LD(2, (784u >> 2u) + b2_dw + 0u);
+	v37 = U(F(v27) * F(v13));
+	v41 = U(inversesqrt(flushf(F(v41))));
+	v38 = U(F(v29) * F(v14));
+	v36 = U(4.000000 * F(vcc_lo));
+	v31 = U(sqrt(flushf(F(v35))));
+	v40 = U(0.500000 * F(vcc_lo));
+	v37 = U(fma(F(v28), (-(F(v14))), F(v37)));
+	v47 = U(sqrt(flushf(F(vcc_lo))));
+	v42 = U(fma(0.500000, F(vcc_lo), F(v36)));
+	v0 = U(uintBitsToFloat(0x3f3ecfa6u) * F(v31));
+	v45 = U(fma(F(vcc_lo), uintBitsToFloat(0x41400000u), F(v40)));
+	v39 = U(F(v28) * F(v2));
+	v44 = U(F(v37) * F(v37));
+	v38 = U(fma(F(v27), (-(F(v2))), F(v38)));
+	v40 = U(clamp(fma((-(F(v0))), F(v0), 1.000000), 0.0, 1.0));
+	v43 = U(sqrt(flushf(F(v42))));
+	v42 = U(clamp(1.000000 - F(v35), 0.0, 1.0));
+	v39 = U(fma(F(v29), (-(F(v13))), F(v39)));
+	v44 = U(fma(F(v38), F(v38), F(v44)));
+	v40 = U(sqrt(flushf(F(v40))));
+	v35 = U(sqrt(flushf(F(v45))));
+	v45 = U(sqrt(flushf(F(v36))));
+	v36 = U(F(v41) * F(v31));
+	v41 = U(sqrt(flushf(F(v42))));
+	v48 = U(uintBitsToFloat(0x3f25294bu) * F(v40));
+	v44 = U(fma(F(v39), F(v39), F(v44)));
+	v42 = U(fma(F(v45), uintBitsToFloat(0x40400000u), F(v47)));
+	v45 = U(uintBitsToFloat(0x3f2aaaabu) * F(v36));
+	v47 = U(uintBitsToFloat(0x3f25294bu) * F(v41));
+	v36 = U(0.500000 * F(v36));
+	v44 = U(inversesqrt(flushf(F(v44))));
+	vcc_lo = LD(2, (2988u >> 2u) + b2_dw + 0u);
+	v45 = U(clamp(fma((-(F(v45))), F(v45), 1.000000), 0.0, 1.0));
+	v47 = U(clamp(fma((-(F(v47))), F(v47), 1.000000), 0.0, 1.0));
+	v36 = U(clamp(fma((-(F(v36))), F(v36), 1.000000), 0.0, 1.0));
+	v40 = U(F(v44) * (-(F(v39))));
+	v39 = U(clamp(fma((-(F(v48))), F(v48), 1.000000), 0.0, 1.0));
+	v41 = U(F(v44) * (-(F(v38))));
+	v47 = U(inversesqrt(flushf(F(v47))));
+	v33 = U(gmed3(1.000000, F(v33), 0.0));
+	v48 = U(F(v28) * F(v40));
+	s59 = LD(2, (3004u >> 2u) + b2_dw + 0u);
+	v38 = U(F(v29) * F(v41));
+	s8 = LD(2, (2760u >> 2u) + b2_dw + 0u);
+	vcc_hi = LD(2, (140u >> 2u) + b2_dw + 0u);
+	v48 = U(fma(F(v41), (-(F(v27))), F(v48)));
+	s32 = 0x3dcccccdu;
+	s74 = LD(2, (24u >> 2u) + b2_dw + 0u);
+	s75 = LD(2, (24u >> 2u) + b2_dw + 1u);
+	s44 = LD(2, (208u >> 2u) + b2_dw + 0u);
+	s45 = LD(2, (208u >> 2u) + b2_dw + 1u);
+	s46 = LD(2, (208u >> 2u) + b2_dw + 2u);
+	s47 = LD(2, (208u >> 2u) + b2_dw + 3u);
+	s69 = LD(2, (2752u >> 2u) + b2_dw + 0u);
+	s70 = LD(2, (3072u >> 2u) + b2_dw + 0u);
+	s39 = LD(2, (2928u >> 2u) + b2_dw + 0u);
+	s40 = LD(2, (2720u >> 2u) + b2_dw + 0u);
+	s41 = LD(2, (2720u >> 2u) + b2_dw + 1u);
+	s42 = LD(2, (2720u >> 2u) + b2_dw + 2u);
+	s43 = LD(2, (2720u >> 2u) + b2_dw + 3u);
+	s60 = LD(2, (3084u >> 2u) + b2_dw + 0u);
+	s61 = LD(2, (3084u >> 2u) + b2_dw + 1u);
+	s73 = LD(2, (16u >> 2u) + b2_dw + 0u);
+	v81 = U(fma(uintBitsToFloat(0x3f59999au), F(s8), (-(F(s8)))));
+	lds_256 = v46;
+	v46 = U(F(v44) * (-(F(v37))));
+	v37 = U(sqrt(flushf(F(v39))));
+	v39 = U(sqrt(flushf(F(v45))));
+	lds_512 = v53;
+	s54_b = (flushf(F(s8)) > flushf(0.0));
+	v45 = U(F(v27) * F(v46));
+	v44 = U(fma(F(v0), uintBitsToFloat(0x3fc66666u), F(v37)));
+	v54 = U(((F(v47) * F(v39)) * 2.0));
+	v51 = U(fma(uintBitsToFloat(0x3fc66666u), F(v0), (-(F(v37)))));
+	v52 = U(fma(F(v37), uintBitsToFloat(0x3fc66666u), F(v0)));
+	v39 = U(F(v48) * F(v48));
+	v50 = U(1.0 / flushf(F(v44)));
+	v0 = U(F(v5) * F(v54));
+	v44 = U(uintBitsToFloat(0x3fc66666u) * F(v37));
+	v49 = U(F(v4) * F(v54));
+	v45 = U(fma(F(v40), (-(F(v29))), F(v45)));
+	v50 = U(F(v50) * F(v51));
+	v0 = U(gmax(0.0, F(v0)));
+	v44 = U(fma(uintBitsToFloat(0x3f3ecfa6u), F(v31), (-(F(v44)))));
+	v51 = U(1.0 / flushf(F(v52)));
+	v49 = U(gmax(0.0, F(v49)));
+	v39 = U(fma(F(v45), F(v45), F(v39)));
+	v38 = U(fma(F(v46), (-(F(v28))), F(v38)));
+	v56 = U(F(v50) * F(v50));
+	v51 = U(F(v51) * F(v44));
+	v52 = U(uintBitsToFloat(0xbfb8aa3bu) * F(v49));
+	v37 = U(F(v6) * F(v54));
+	v39 = U(fma(F(v38), F(v38), F(v39)));
+	v54 = U(uintBitsToFloat(0xbfb8aa3bu) * F(v0));
+	v0 = U(sqrt(flushf(F(v36))));
+	v56 = U(((fma(F(v51), F(v51), F(v56))) * 0.5));
+	v37 = U(gmax(0.0, F(v37)));
+	v44 = U(inversesqrt(flushf(F(v39))));
+	v39 = U(exp2(F(v52)));
+	v52 = U(F(v2) * F(v46));
+	v51 = U(((F(v47) * F(v0)) * 2.0));
+	v0 = lds_768;
+	v55 = U(uintBitsToFloat(0xbfb8aa3bu) * F(v37));
+	v57 = U(fma((-(F(v39))), F(v56), 1.000000));
+	v37 = U(exp2(F(v54)));
+	v53 = U(F(v44) * F(v48));
+	v52 = U(fma(F(v41), F(v13), F(v52)));
+	v36 = U(exp2(F(v55)));
+	v55 = U(F(v44) * F(v45));
+	v50 = U(F(v0) * F(v2));
+	v0 = U(F(v9) - F(v17));
+	v15 = U(fma((-(F(v37))), F(v56), 1.000000));
+	v56 = U(fma((-(F(v36))), F(v56), 1.000000));
+	v68 = U(F(v2) * F(v53));
+	v77 = U(fma(F(v73), F(v13), F(v50)));
+	v47 = U(F(v4) * F(v51));
+	v4 = U(F(v10) - F(v20));
+	v10 = U(F(v12) - F(v18));
+	v12 = U(F(v11) - F(v22));
+	v48 = U(F(v5) * F(v51));
+	v5 = U(F(v7) - F(v19));
+	v11 = U(fma(F(v26), F(v4), F(v20)));
+	v10 = U(fma(F(v26), F(v10), F(v18)));
+	v12 = U(fma(F(v26), F(v12), F(v22)));
+	v4 = U(F(v8) - F(v21));
+	v20 = U(fma(F(v26), F(v5), F(v19)));
+	v8 = U(F(v11) * F(v11));
+	v7 = U(F(v10) * F(v10));
+	v9 = U(F(v12) * F(v12));
+	v61 = U(F(v43) * F(v11));
+	v66 = U(F(v43) * F(v10));
+	v8 = U(F(v8) * F(v11));
+	v7 = U(F(v7) * F(v10));
+	v18 = U(fma(F(v26), F(v0), F(v17)));
+	v9 = U(F(v9) * F(v12));
+	v67 = U(F(v43) * F(v12));
+	v22 = U(fma(F(v26), F(v4), F(v21)));
+	v4 = U(F(v20) * F(v20));
+	v0 = U(F(v18) * F(v18));
+	v61 = U(fma(F(v8), F(v35), F(v61)));
+	v66 = U(fma(F(v7), F(v35), F(v66)));
+	v5 = U(F(v22) * F(v22));
+	v67 = U(fma(F(v9), F(v35), F(v67)));
+	v64 = U(fma(F(v42), F(v8), F(v11)));
+	v65 = U(F(v4) * F(v61));
+	v63 = U(F(v0) * F(v66));
+	v62 = U(fma(F(v42), F(v7), F(v10)));
+	v42 = U(fma(F(v42), F(v9), F(v12)));
+	v64 = U(1.0 / flushf(F(v64)));
+	v61 = U(fma(F(v65), uintBitsToFloat(0x3f333333u), F(v61)));
+	v43 = U(fma(F(v63), uintBitsToFloat(0x3f333333u), F(v66)));
+	v62 = U(1.0 / flushf(F(v62)));
+	v42 = U(1.0 / flushf(F(v42)));
+	v20 = U(fma((-(F(v20))), F(v20), 1.000000));
+	v22 = U(fma((-(F(v22))), F(v22), 1.000000));
+	v51 = U(F(v6) * F(v51));
+	v49 = U(F(vcc_lo) * F(v34));
+	vcc_lo = LD(2, (2972u >> 2u) + b2_dw + 0u);
+	v77 = U(fma(F(v14), F(v72), F(v77)));
+	v45 = U(1.0 / flushf(F(v57)));
+	v57 = U(F(v5) * F(v67));
+	v6 = U(1.0 / flushf(F(v15)));
+	v56 = U(1.0 / flushf(F(v56)));
+	v66 = U(fma(F(v14), F(v40), F(v52)));
+	v71 = U(gmax(0.0, F(v47)));
+	v35 = U(fma(F(v57), uintBitsToFloat(0x3f333333u), F(v67)));
+	v57 = U(F(v64) * F(v61));
+	v61 = U(F(v62) * F(v43));
+	v67 = U(F(v44) * F(v38));
+	v48 = U(gmax(0.0, F(v48)));
+	v42 = U(F(v42) * F(v35));
+	v43 = U(F(v57) * F(v57));
+	v35 = U(fma((-(F(v18))), F(v18), 1.000000));
+	v18 = U(F(v61) * F(v61));
+	v57 = U(F(v20) * F(v20));
+	v62 = U(F(v42) * F(v42));
+	v42 = U(1.0 / flushf(F(v20)));
+	v61 = U(F(v22) * F(v22));
+	v63 = U(F(v35) * F(v35));
+	v57 = U(F(v57) * F(v20));
+	v18 = U(gmax(gmax(F(v18), F(v43)), F(v62)));
+	v62 = U(1.0 / flushf(F(v22)));
+	v61 = U(F(v61) * F(v22));
+	v63 = U(F(v63) * F(v35));
+	v64 = U(1.0 / flushf(F(v35)));
+	v35 = U(1.0 / flushf(F(v18)));
+	v43 = U(2.000000 * F(v18));
+	v38 = U(1.0 / flushf(F(v57)));
+	v11 = U(F(v42) * F(v11));
+	v62 = U(F(v62) * F(v12));
+	v54 = U(uintBitsToFloat(0x3fb8aa3bu) * F(v35));
+	v44 = U(uintBitsToFloat(0xbfb8aa3bu) * F(v35));
+	v10 = U(F(v64) * F(v10));
+	v79 = U(gmax(0.0, F(v51)));
+	v68 = U(fma(F(v55), F(v13), F(v68)));
+	v42 = U(exp2(F(v54)));
+	v52 = U(exp2(F(v44)));
+	v44 = U(1.0 / flushf(F(v61)));
+	v54 = U(1.0 / flushf(F(v63)));
+	v43 = U(log2(flushf(F(v43))));
+	v45 = U(F(v39) * F(v45));
+	v52 = U(F(v42) - F(v52));
+	v42 = U(fma(F(vcc_lo), F(v31), F(v49)));
+	v50 = U(F(v39) * F(v39));
+	v6 = U(F(v37) * F(v6));
+	v51 = U(F(v37) * F(v37));
+	v47 = U(F(v18) * F(v52));
+	v15 = U(F(v36) * F(v56));
+	v52 = U(F(v36) * F(v36));
+	v69 = U(fma(F(v14), F(v67), F(v68)));
+	v70 = U(F(v66) * F(v66));
+	v37 = U(uintBitsToFloat(0xbfb8aa3bu) * F(v71));
+	v80 = U(uintBitsToFloat(0xbfb8aa3bu) * F(v48));
+	v71 = U(uintBitsToFloat(0xbfb8aa3bu) * F(v79));
+	v12 = U(clamp(fma((-(F(v42))), F(v42), 1.000000), 0.0, 1.0));
+	v39 = U(-2.000000 * F(v77));
+	v77 = U(clamp(gmax(0.0, F(v77)), 0.0, 1.0));
+	vcc_lo = (s59 << (2u & 31u));
+	v56 = U(gmax(F(vcc_hi), F(v26)));
+	v11 = U(fma(F(v8), F(v38), F(v11)));
+	v62 = U(fma(F(v9), F(v44), F(v62)));
+	v10 = U(fma(F(v7), F(v54), F(v10)));
+	{ uint _dyn = (vcc_lo >> 2u) + (0u >> 2u) + b10_dw;
+	  vcc_lo = LD(10, _dyn + 0u);
+	}
+	v48 = U(1.0 / flushf(F(v47)));
+	v47 = U(uintBitsToFloat(0xbf317218u) * F(v43));
+	s52_b = (flushf(F(s32)) >= flushf(F(v18)));
+	v64 = U(F(v45) * F(v50));
+	v65 = U(F(v6) * F(v51));
+	v57 = U(F(v15) * F(v52));
+	v43 = U(((F(v4) * F(v11)) * 2.0));
+	v44 = U(((F(v5) * F(v62)) * 2.0));
+	v45 = U(((F(v0) * F(v10)) * 2.0));
+	v61 = U(exp2(F(v37)));
+	v62 = U(exp2(F(v80)));
+	v63 = U(exp2(F(v71)));
+	v54 = U(sqrt(flushf(F(v12))));
+	v71 = U(sqrt(flushf(F(v33))));
+	v33 = lds_768;
+	lds_0 = v77;
+	lds_1024 = v3;
+	v22 = U(fma((-(F(v73))), F(v39), (-(F(v13)))));
+	v49 = U(fma(F(vcc_hi), F(v81), F(s8)));
+	s56_b = (flushf(0.0) < flushf(F(v56)));
+	v18 = U(uintBitsToFloat(0x3e906ec1u) * F(v78));
+	v68 = U(((F(v30) * F(v30)) * 0.5));
+	v20 = U(fma((-(F(v33))), F(v39), (-(F(v2)))));
+	v33 = U(fma((-(F(v72))), F(v39), (-(F(v14)))));
+	v39 = U(F(v16) * F(v1));
+	v38 = 0u;
+	v37 = 0u;
+	v36 = 0u;
+	v70 = U(fma(F(v69), F(v69), F(v70)));
+	vcc_lo = min(vcc_lo, 0x00000080u);
+	s68 = (s59 << (7u & 31u));
+	s3 = (s75 & 1u); scc = (s3 != 0u);
+	s47 = (vcc_lo + s68);
+	hctx.T = vec3(F(v29), F(v28), F(v27));
+	hctx.B1 = vec3(F(v46), F(v41), F(v40));
+	hctx.B2 = vec3(F(v53), F(v55), F(v67));
+	hctx.v34 = F(v34); hctx.v66 = F(v66); hctx.v69 = F(v69); hctx.v70 = F(v70); hctx.v71 = F(v71);
+	hctx.v32 = F(v32); hctx.v31 = F(v31); hctx.v30 = F(v30); hctx.v68 = F(v68);
+	hctx.v26 = F(v26); hctx.v56 = F(v56); hctx.v35 = F(v35); hctx.v42 = F(v42);
+	hctx.v54 = F(v54); hctx.v47 = F(v47); hctx.v48 = F(v48); hctx.v49 = F(v49);
+	hctx.c0 = vec3(F(v61), F(v62), F(v63));
+	hctx.c1 = vec3(F(v50), F(v51), F(v52));
+	hctx.c2 = vec3(F(v64), F(v65), F(v57));
+	hctx.c3 = vec3(F(v43), F(v44), F(v45));
+	hctx.useLut23 = (s3 != 0u); hctx.useDual = s56_b; hctx.useMS = s54_b; hctx.useSmallB = s52_b;
+
+	// ---- Section 4: Local Light Loop ----
+	while (s68 < s47) {
+		v77 = 0u;
+		vcc_lo = (s68 << (7u & 31u));
+		v78 = 0u;
+		v79 = 0u;
+		{ uint _dyn = (vcc_lo >> 2u) + (0u >> 2u) + b11_dw;
+		  s4 = LD(11, _dyn + 0u);
+		  s5 = LD(11, _dyn + 1u);
+		  s6 = LD(11, _dyn + 2u);
+		  s7 = LD(11, _dyn + 3u);
+		}
+		{ uint _dyn = (vcc_lo >> 2u) + (48u >> 2u) + b11_dw;
+		  s12 = LD(11, _dyn + 0u);
+		  s13 = LD(11, _dyn + 1u);
+		}
+		{ uint _dyn = (vcc_lo >> 2u) + (56u >> 2u) + b11_dw;
+		  vcc_hi = LD(11, _dyn + 0u);
+		}
+		{ uint _dyn = (vcc_lo >> 2u) + (28u >> 2u) + b11_dw;
+		  s48 = LD(11, _dyn + 0u);
+		  s49 = LD(11, _dyn + 1u);
+		  s50 = LD(11, _dyn + 2u);
+		  s51 = LD(11, _dyn + 3u);
+		}
+		v15 = U(F(s4) - F(v58));
+		v16 = U(F(s5) - F(v59));
+		v83 = U(F(s6) - F(v60));
+		v0 = U(F(v15) * F(v15));
+		v1 = U(fma(F(v16), F(v16), F(v0)));
+		v1 = U(fma(F(v83), F(v83), F(v1)));
+		v2 = U(inversesqrt(flushf(F(v1))));
+		v0 = U(F(s7) * F(v1));
+		v1 = U(F(s48) + F(v1));
+		v85 = U(F(v2) * F(v15));
+		v82 = U(F(v2) * F(v16));
+		v84 = U(F(v2) * F(v83));
+		v0 = U(clamp(fma((-(F(v0))), F(v0), 1.000000), 0.0, 1.0));
+		v1 = U(gmax(uintBitsToFloat(0x38d1b717u), F(v1)));
+		v2 = U(F(s12) * F(v85));
+		v1 = U(1.0 / flushf(F(v1)));
+		v81 = U(fma(F(s13), F(v82), F(v2)));
+		v81 = U(fma(F(vcc_hi), F(v84), F(v81)));
+		v2 = U(clamp(fma(F(s50), F(v81), F(s51)), 0.0, 1.0));
+		v0 = U(F(v2) * F(v0));
+		v0 = U(F(v0) * F(v0));
+		v80 = U(F(v0) * F(v1));
+		s24_b = (flushf(0.0) < flushf(F(v80)));
+		if (s24_b) {
+			{ float _g; vec3 _r0, _r1, _r2, _r3, _r4;
+			  evalHairBSDF(vec3(F(v85), F(v82), F(v84)), hctx, _g, _r0, _r1, _r2, _r3, _r4);
+			  v6 = U(_g); v4 = U(_r0.x); v5 = U(_r0.y); v0 = U(_r0.z);
+			  v7 = U(_r1.x); v8 = U(_r1.y); v1 = U(_r1.z);
+			  v9 = U(_r2.x); v10 = U(_r2.y); v2 = U(_r2.z);
+			  v11 = U(_r3.x); v12 = U(_r3.y); v3 = U(_r3.z);
+			  v14 = U(_r4.x); v79 = U(_r4.y); v13 = U(_r4.z); }
+			vcc_lo = (s49 & 0x00000100u); scc = (vcc_lo != 0u);
+			scc = (0u != s39);
+			s4_b = scc;
+			scc = (0u != vcc_lo);
+			vcc_b = scc;
+			vcc_b = (s4_b && vcc_b);
+			if (!vcc_b) {
+				v77 = 0x3f800000u;
+				scc = (0u == s74);
+				if (!scc) {
+					v77 = U((-(F(s42))) * F(v85));
+					v78 = U((-(F(s41))) * F(v84));
+					v86 = U((-(F(s40))) * F(v82));
+					v77 = U(((fma(F(s40), F(v84), F(v77))) * 2.0));
+					v78 = U(((fma(F(s42), F(v82), F(v78))) * 2.0));
+					v86 = U(((fma(F(s41), F(v85), F(v86))) * 2.0));
+					v88 = U(fma(F(s43), F(v77), F(v82)));
+					v89 = U(fma(F(s43), F(v78), F(v85)));
+					v87 = U(fma(F(s43), F(v86), F(v84)));
+					v88 = U(fma((-(F(s42))), F(v78), F(v88)));
+					v89 = U(fma((-(F(s41))), F(v86), F(v89)));
+					v87 = U(fma((-(F(s40))), F(v77), F(v87)));
+					v88 = U(fma(F(s40), F(v86), F(v88)));
+					v89 = U(fma(F(s42), F(v77), F(v89)));
+					v87 = U(fma(F(s41), F(v78), F(v87)));
+					v77 = U(F(v88) * F(v23));
+					v77 = U(fma(F(v24), F(v87), F(v77)));
+					v77 = U(fma(F(v25), F(v89), F(v77)));
+					v77 = U(fma(F(v77), uintBitsToFloat(0x3efa2a2cu), F(v18)));
+				}
+				v77 = U(clamp(gmax(0.0, F(v77)), 0.0, 1.0));
+				v6 = U(F(v6) * F(v77));
+				v11 = U(F(v11) * F(v77));
+				v12 = U(F(v12) * F(v77));
+				v3 = U(F(v3) * F(v77));
+				v9 = U(F(v9) * F(v77));
+				v10 = U(F(v10) * F(v77));
+				v2 = U(F(v2) * F(v77));
+				v7 = U(F(v7) * F(v77));
+				v8 = U(F(v8) * F(v77));
+				v1 = U(F(v1) * F(v77));
+				v4 = U(F(v4) * F(v77));
+				v5 = U(F(v5) * F(v77));
+				v0 = U(F(v0) * F(v77));
+				v14 = U(F(v14) * F(v77));
+				v79 = U(F(v79) * F(v77));
+				v13 = U(F(v13) * F(v77));
+			}
+			v11 = U(F(v6) + F(v11));
+			v12 = U(F(v6) + F(v12));
+			v3 = U(F(v6) + F(v3));
+			scc = (((s49 >> (6u & 31u)) & 1u) != 0u);
+			v6 = U(F(v11) + F(v9));
+			v9 = U(F(v12) + F(v10));
+			v2 = U(F(v3) + F(v2));
+			vcc_b = scc;
+			s10 = (s68 << (7u & 31u));
+			v3 = U(F(v6) + F(v7));
+			v6 = U(F(v9) + F(v8));
+			v2 = U(F(v2) + F(v1));
+			v1 = (vcc_b ? v80 : 0u);
+			{ uint _dyn = (s10 >> 2u) + (16u >> 2u) + b11_dw;
+			  s8 = LD(11, _dyn + 0u);
+			  s9 = LD(11, _dyn + 1u);
+			}
+			v3 = U(F(v3) + F(v4));
+			v4 = U(F(v6) + F(v5));
+			v2 = U(F(v2) + F(v0));
+			{ uint _dyn = (s10 >> 2u) + (24u >> 2u) + b11_dw;
+			  vcc_lo = LD(11, _dyn + 0u);
+			}
+			v0 = U(F(s8) * F(v1));
+			v3 = U(clamp(F(v3) + F(v14), 0.0, 1.0));
+			v4 = U(clamp(F(v4) + F(v79), 0.0, 1.0));
+			v5 = U(F(s9) * F(v1));
+			v2 = U(clamp(F(v2) + F(v13), 0.0, 1.0));
+			v1 = U(F(vcc_lo) * F(v1));
+			v77 = U(F(v0) * F(v3));
+			v78 = U(F(v5) * F(v4));
+			v79 = U(F(v1) * F(v2));
+		}
+		scc = (((s49 >> (8u & 31u)) & 1u) != 0u);
+		vcc_b = scc;
+		v0 = U(F(v38) + F(v77));
+		v1 = U(F(v37) + F(v78));
+		v2 = U(F(v36) + F(v79));
+		vcc_b = (vcc_b && s24_b);
+		if (vcc_b) {
+			v80 = 0x3f800000u;
+			vcc_lo = (s68 << (7u & 31u));
+			vcc_hi = (s49 & 16u); scc = (vcc_hi != 0u);
+			{ uint _dyn = (vcc_lo >> 2u) + (44u >> 2u) + b11_dw;
+			  s48 = LD(11, _dyn + 0u);
+			}
+			scc = (0u != vcc_hi);
+			if (scc) {
+				s8 = (s68 << (7u & 31u));
+				s2 = 0xc0490fdbu;
+				{ uint _dyn = (s8 >> 2u) + (80u >> 2u) + b11_dw;
+				  vcc_lo = LD(11, _dyn + 0u);
+				  vcc_hi = LD(11, _dyn + 1u);
+				}
+				{ uint _dyn = (s8 >> 2u) + (88u >> 2u) + b11_dw;
+				  s9 = LD(11, _dyn + 0u);
+				}
+				v0 = U(F(vcc_lo) * F(v85));
+				v1 = U(fma(F(vcc_hi), F(v82), F(v0)));
+				v1 = U(fma(F(s9), F(v84), F(v1)));
+				vcc_b = (flushf(uintBitsToFloat(0x80000000u)) < flushf(F(v1)));
+				v0 = (vcc_b ? s2 : 0u);
+				{ uint _dyn = (s8 >> 2u) + (64u >> 2u) + b11_dw;
+				  vcc_lo = LD(11, _dyn + 0u);
+				  vcc_hi = LD(11, _dyn + 1u);
+				}
+				{ uint _dyn = (s8 >> 2u) + (72u >> 2u) + b11_dw;
+				  s4 = LD(11, _dyn + 0u);
+				}
+				v2 = U(F(vcc_lo) * F(v85));
+				vcc_lo = 0x3caaae29u;
+				v2 = U(fma(F(vcc_hi), F(v82), F(v2)));
+				v2 = U(fma(F(s4), F(v84), F(v2)));
+				v4 = U(gmax(abs(F(v2)), abs(F(v1))));
+				v3 = U(gmin(abs(F(v2)), abs(F(v1))));
+				v6 = U(gmin((-(F(v1))), (-(F(v2)))));
+				v4 = U(1.0 / flushf(F(v4)));
+				s4_b = (flushf(0.0) > flushf(F(v6)));
+				v3 = U(F(v4) * F(v3));
+				v4 = U(F(v3) * F(v3));
+				v5 = U(fma(F(vcc_lo), F(v4), uintBitsToFloat(0xbdae5a36u)));
+				vcc_b = (flushf(abs(F(v1))) < flushf(abs(F(v2))));
+				v1 = U(gmax((-(F(v1))), (-(F(v2)))));
+				v5 = U(fma(F(v5), F(v4), uintBitsToFloat(0x3e3876e2u)));
+				v5 = U(fma(F(v5), F(v4), uintBitsToFloat(0xbea91cf3u)));
+				v4 = U(fma(F(v5), F(v4), uintBitsToFloat(0x3f7ff738u)));
+				v5 = U(F(v3) * F(v4));
+				v5 = U(fma(-2.000000, F(v5), uintBitsToFloat(0x3fc90fdbu)));
+				v5 = (vcc_b ? v5 : 0u);
+				vcc_b = (flushf(0.0) <= flushf(F(v1)));
+				v0 = U(F(v5) + F(v0));
+				vcc_b = (s4_b && vcc_b);
+				v0 = U(fma(F(v4), F(v3), F(v0)));
+				v3 = U(fma(-0.500000, F(v81), 0.500000));
+				v2 = (vcc_b ? (v0 ^ 0x80000000u) : v0); // RDNA 0x1c14 v0, v0.neg
+				vcc_lo = (s48 * 0x000000d0u);
+				{ uint _dyn = (vcc_lo >> 2u) + (68u >> 2u) + b12_dw;
+				  vcc_lo = LD(12, _dyn + 0u);
+				}
+				v2 = U(0.159155 * F(v2));
+				v4 = U(float((vcc_lo & 0xffffu)));
+				{ vec4 _t = textureLod(sampler2DArray(IMG4_1, samplers[4]), vec3(F(v2), F(v3), F(v4)), 0.0); v80 = U(_t.x); }
+			}
+			v3 = v80;
+			vcc_lo = (s48 * 0x000000d0u);
+			v4 = v80;
+			s72 = bitfieldExtract(s49, 11, 2); scc = (s72 != 0u);
+			{ uint _dyn = (vcc_lo >> 2u) + (0u >> 2u) + b12_dw;
+			  s4 = LD(12, _dyn + 0u);
+			  s5 = LD(12, _dyn + 1u);
+			  s6 = LD(12, _dyn + 2u);
+			  s7 = LD(12, _dyn + 3u);
+			  s8 = LD(12, _dyn + 4u);
+			  s9 = LD(12, _dyn + 5u);
+			  s10 = LD(12, _dyn + 6u);
+			  s11 = LD(12, _dyn + 7u);
+			  s12 = LD(12, _dyn + 8u);
+			  s13 = LD(12, _dyn + 9u);
+			  s14 = LD(12, _dyn + 10u);
+			  s15 = LD(12, _dyn + 11u);
+			  s16 = LD(12, _dyn + 12u);
+			  s17 = LD(12, _dyn + 13u);
+			  s18 = LD(12, _dyn + 14u);
+			  s19 = LD(12, _dyn + 15u);
+			}
+			if (scc) {
+				vcc_lo = (s48 * 0x000000d0u);
+				{ uint _dyn = (vcc_lo >> 2u) + (80u >> 2u) + b12_dw;
+				  vcc_lo = LD(12, _dyn + 0u);
+				  vcc_hi = LD(12, _dyn + 1u);
+				}
+				v0 = U(clamp(fma(F(vcc_lo), F(v81), F(vcc_hi)), 0.0, 1.0));
+				v81 = U(F(v0) * F(v0));
+				if (0.0 < flushf(F(v81))) {
+					v0 = U(F(v29) * F(v85));
+					scc = (s73 > 0u);
+					s71 = 4294967295u;
+					v82 = U(fma(F(v28), F(v82), F(v0)));
+					v82 = U(fma(F(v84), F(v27), F(v82)));
+					if (scc) {
+						vcc_lo = (s48 << (2u & 31u));
+						{ uint _dyn = (vcc_lo >> 2u) + (0u >> 2u) + b13_dw;
+						  s71 = LD(13, _dyn + 0u);
+						}
+					}
+					vcc_lo = (s48 * 0x000000d0u);
+					scc = (int(s71) >= int(0u));
+					{ uint _dyn = (vcc_lo >> 2u) + (200u >> 2u) + b12_dw;
+					  s66 = LD(12, _dyn + 0u);
+					  s67 = LD(12, _dyn + 1u);
+					}
+					if (scc) {
+						scc = (2u == s72);
+						if (scc) {
+							v0 = U(cube_id(F(v15), F(v16), F(v83)));
+							v4 = 1u;
+						} else {
+							v2 = U(fma(F(s18), F(v60), F(s19)));
+							v3 = U(fma(F(s14), F(v60), F(s15)));
+							v4 = U(fma(F(s10), F(v60), F(s11)));
+							v1 = U(fma(F(s6), F(v60), F(s7)));
+							v0 = 0u;
+							v2 = U(fma(F(s17), F(v59), F(v2)));
+							v3 = U(fma(F(s13), F(v59), F(v3)));
+							v4 = U(fma(F(s9), F(v59), F(v4)));
+							v1 = U(fma(F(s5), F(v59), F(v1)));
+							v2 = U(fma(F(s16), F(v58), F(v2)));
+							v3 = U(fma(F(s12), F(v58), F(v3)));
+							v4 = U(fma(F(s8), F(v58), F(v4)));
+							v1 = U(fma(F(s4), F(v58), F(v1)));
+							v2 = U(1.0 / flushf(F(v2)));
+							v3 = U(fma(F(v2), (-(F(v3))), 1.000000));
+							v4 = U((-(F(v4))) * F(v2));
+							v1 = U(F(v2) * F(v1));
+							v1 = U(gmax(gmax(F(v3), abs(F(v1))), abs(F(v4))));
+							vcc_b = (flushf(1.000000) >= flushf(F(v1)));
+							v4 = (vcc_b ? 1u : 0u);
+						}
+						v1 = cvtu(F(v0));
+						v0 = s48;
+						v2 = 0x3f800000u;
+						v3 = 0x3f800000u;
+						v13 = 0x3f800000u;
+						{ uint _idx = v0; uint _off = v1;
+						  v0 = LD_IDXOFF(12, _idx, _off, b12_str, b12_off, 96u);
+						  v1 = LD_IDXOFF(12, _idx, _off, b12_str, b12_off, 100u);
+						}
+						vcc_b = (flushf(0.0) <= flushf(F(v0)));
+						v5 = (vcc_b ? 1u : 0u);
+						v4 = (v4 & v5);
+						if (v4 != 0u) {
+							vcc_lo = (s71 * 0x00000070u);
+							{ uint _dyn = (vcc_lo >> 2u) + (0u >> 2u) + b14_dw;
+							  s20 = LD(14, _dyn + 0u);
+							  s21 = LD(14, _dyn + 1u);
+							  s22 = LD(14, _dyn + 2u);
+							  s23 = LD(14, _dyn + 3u);
+							  s24 = LD(14, _dyn + 4u);
+							  s25 = LD(14, _dyn + 5u);
+							  s26 = LD(14, _dyn + 6u);
+							  s27 = LD(14, _dyn + 7u);
+							  s28 = LD(14, _dyn + 8u);
+							  s29 = LD(14, _dyn + 9u);
+							  s30 = LD(14, _dyn + 10u);
+							  s31 = LD(14, _dyn + 11u);
+							  s32 = LD(14, _dyn + 12u);
+							  s33 = LD(14, _dyn + 13u);
+							  s34 = LD(14, _dyn + 14u);
+							  s35 = LD(14, _dyn + 15u);
+							}
+							v5 = U(fma(F(s34), F(v60), F(s35)));
+							v6 = U(fma(F(s22), F(v60), F(s23)));
+							v7 = U(fma(F(s26), F(v60), F(s27)));
+							v4 = U(fma(F(s30), F(v60), F(s31)));
+							v5 = U(fma(F(s33), F(v59), F(v5)));
+							v6 = U(fma(F(s21), F(v59), F(v6)));
+							v7 = U(fma(F(s25), F(v59), F(v7)));
+							v4 = U(fma(F(s29), F(v59), F(v4)));
+							v5 = U(fma(F(s32), F(v58), F(v5)));
+							v6 = U(fma(F(s20), F(v58), F(v6)));
+							v7 = U(fma(F(s24), F(v58), F(v7)));
+							v4 = U(fma(F(s28), F(v58), F(v4)));
+							v5 = U(1.0 / flushf(F(v5)));
+							v84 = U(F(v5) * F(v6));
+							v85 = U((-(F(v7))) * F(v5));
+							v86 = U(F(v5) * F(v4));
+							v4 = U(gmax(gmax(F(v86), F(v84)), F(v85)));
+							if ((1.0 > flushf(F(v4))) && (-1.0 < flushf(F(v85))) && (-1.0 < flushf(F(v84)))) {
+								scc = (2u == s72);
+								if (scc) {
+									v4 = U(cube_ma(F(v15), F(v16), F(v83)));
+									v2 = U(cube_sc(F(v15), F(v16), F(v83)));
+									v3 = U(cube_tc(F(v15), F(v16), F(v83)));
+									v4 = U(0.500000 * abs(F(v4)));
+									v5 = U(fma((-(F(v4))), F(s14), F(s15)));
+									v4 = U(1.0 / flushf(F(v4)));
+									v14 = U(F(v4) * F(v5));
+									v2 = U((-(F(v2))) * F(v4));
+									v3 = U((-(F(v3))) * F(v4));
+								} else {
+									v3 = U(fma(F(s18), F(v60), F(s19)));
+									v4 = U(fma(F(s6), F(v60), F(s7)));
+									v5 = U(fma(F(s10), F(v60), F(s11)));
+									v2 = U(fma(F(s14), F(v60), F(s15)));
+									v3 = U(fma(F(s17), F(v59), F(v3)));
+									v4 = U(fma(F(s5), F(v59), F(v4)));
+									v5 = U(fma(F(s9), F(v59), F(v5)));
+									v6 = U(fma(F(s13), F(v59), F(v2)));
+									v3 = U(fma(F(s16), F(v58), F(v3)));
+									v4 = U(fma(F(s4), F(v58), F(v4)));
+									v5 = U(fma(F(s8), F(v58), F(v5)));
+									v6 = U(fma(F(s12), F(v58), F(v6)));
+									v7 = U(1.0 / flushf(F(v3)));
+									v2 = U(F(v7) * F(v4));
+									v3 = U((-(F(v5))) * F(v7));
+									v14 = U(F(v7) * F(v6));
+								}
+								v15 = U(fma(F(v2), F(s66), F(v0)));
+								v16 = U(fma(F(v3), F(s67), F(v1)));
+								vcc_lo = bitfieldExtract(s49, 13, 1); scc = (vcc_lo != 0u);
+								scc = (1u != vcc_lo);
+								if (scc) {
+									vcc_b = (flushf(1.000000) > flushf(F(v14)));
+									{ vec4 _t = vec4(textureLod(sampler2DShadow(IMG24_2, shadow_samplers[1]), vec3(F(v15), F(v16), F(v14)), 0.0), 0.0, 0.0, 0.0); v0 = U(_t.x); }
+									v16 = (vcc_b ? v0 : 0x3f800000u);
+								} else {
+									v16 = U(fma(F(s44), F(v16), 0.500000));
+									v5 = 62u;
+									v96 = 2u;
+									v0 = U(floor(F(v16)));
+									v97 = 0x0000023eu;
+									v98 = 0x00000200u;
+									v99 = 0x00000202u;
+									v16 = U(gfract(F(v16)));
+									v83 = U(F(s46) * F(v0));
+									v0 = U(fma(F(s44), F(v15), 0.500000));
+									vcc_lo = 0x3c864b8au;
+									v1 = U(floor(F(v0)));
+									v15 = U(gfract(F(v0)));
+									v0 = 0x00003e3eu;
+									v87 = U(F(s46) * F(v1));
+									v91 = U(1.000000 - F(v15));
+									v90 = U(2.000000 - F(v15));
+									v88 = U(1.000000 + F(v15));
+									v92 = U(fma(-2.000000, F(v15), 2.000000));
+									{ vec4 _t = textureGatherOffset(sampler2DShadow(IMG24_2, shadow_samplers[1]), vec2(F(v87), F(v83)), F(v14), unpackGatherOff(v0)); v10 = U(_t.x); v11 = U(_t.y); v12 = U(_t.z); v13 = U(_t.w); }
+									v0 = 0x00003e00u;
+									v93 = U(fma(-2.000000, F(v15), 4.000000));
+									v94 = U(uintBitsToFloat(0x40a00000u) - F(v15));
+									v95 = U(4.000000 + F(v15));
+									{ vec4 _t = textureGatherOffset(sampler2DShadow(IMG24_2, shadow_samplers[1]), vec2(F(v87), F(v83)), F(v14), unpackGatherOff(v0)); v6 = U(_t.x); v7 = U(_t.y); v8 = U(_t.z); v9 = U(_t.w); }
+									v0 = 0x00003e02u;
+									{ vec4 _t = textureGatherOffset(sampler2DShadow(IMG24_2, shadow_samplers[1]), vec2(F(v87), F(v83)), F(v14), unpackGatherOff(v0)); v0 = U(_t.x); v1 = U(_t.y); v2 = U(_t.z); v3 = U(_t.w); }
+									v4 = U(F(v13) * F(v91));
+									v4 = U(fma(F(v90), F(v12), F(v4)));
+									v89 = U(F(v9) + F(v8));
+									v9 = U(F(v10) * F(v91));
+									v4 = U(fma(F(v88), F(v3), F(v4)));
+									v9 = U(fma(F(v90), F(v11), F(v9)));
+									v8 = U(fma(F(v2), F(v15), F(v4)));
+									{ vec4 _t = textureGatherOffset(sampler2DShadow(IMG24_2, shadow_samplers[1]), vec2(F(v87), F(v83)), F(v14), unpackGatherOff(v5)); v2 = U(_t.x); v3 = U(_t.y); v4 = U(_t.z); v5 = U(_t.w); }
+									v9 = U(fma(F(v88), F(v0), F(v9)));
+									v9 = U(fma(F(v15), F(v1), F(v9)));
+									v8 = U(fma(F(v92), F(v5), F(v8)));
+									v9 = U(fma(F(v92), F(v5), F(v9)));
+									v8 = U(fma(F(v93), F(v4), F(v8)));
+									v9 = U(fma(F(v92), F(v2), F(v9)));
+									v8 = U(fma(F(v92), F(v2), F(v8)));
+									v9 = U(fma(F(v93), F(v3), F(v9)));
+									v2 = U(uintBitsToFloat(0x40400000u) - F(v15));
+									v93 = U(4.000000 - F(v15));
+									v12 = U(fma(F(v10), F(v92), F(v8)));
+									v5 = U(fma(F(v4), F(v2), F(v9)));
+									v12 = U(fma(F(v2), F(v11), F(v12)));
+									{ vec4 _t = textureGather(sampler2DShadow(IMG24_2, shadow_samplers[1]), vec2(F(v87), F(v83)), F(v14)); v8 = U(_t.x); v9 = U(_t.y); v10 = U(_t.z); v11 = U(_t.w); }
+									v4 = U(fma(F(v11), F(v94), F(v12)));
+									v5 = U(fma(F(v94), F(v8), F(v5)));
+									v94 = U(F(v6) + F(v7));
+									v4 = U(fma(F(v95), F(v10), F(v4)));
+									v5 = U(fma(F(v95), F(v9), F(v5)));
+									v95 = U(uintBitsToFloat(0x40400000u) + F(v15));
+									v12 = U(fma(F(v11), F(v93), F(v5)));
+									v11 = U(fma(F(v6), F(v93), F(v4)));
+									v12 = U(fma(F(v95), F(v10), F(v12)));
+									v10 = U(fma(2.000000, F(v15), 2.000000));
+									v11 = U(fma(F(v95), F(v7), F(v11)));
+									{ vec4 _t = textureGatherOffset(sampler2DShadow(IMG24_2, shadow_samplers[1]), vec2(F(v87), F(v83)), F(v14), unpackGatherOff(v96)); v4 = U(_t.x); v5 = U(_t.y); v6 = U(_t.z); v7 = U(_t.w); }
+									v96 = U(2.000000 + F(v15));
+									v6 = U(F(v6) * F(v15));
+									v13 = U(fma(F(v7), F(v10), F(v11)));
+									v11 = U(F(v5) * F(v15));
+									v12 = U(fma(2.000000, F(v6), F(v12)));
+									v13 = U(fma(2.000000, F(v6), F(v13)));
+									v12 = U(fma(F(v10), F(v4), F(v12)));
+									v13 = U(fma(2.000000, F(v11), F(v13)));
+									v12 = U(fma(2.000000, F(v11), F(v12)));
+									v0 = U(fma(F(v0), F(v96), F(v13)));
+									v5 = U(fma(F(v7), F(v96), F(v12)));
+									{ vec4 _t = textureGatherOffset(sampler2DShadow(IMG24_2, shadow_samplers[1]), vec2(F(v87), F(v83)), F(v14), unpackGatherOff(v97)); v10 = U(_t.x); v11 = U(_t.y); v12 = U(_t.z); v13 = U(_t.w); }
+									v6 = U(fma(F(v13), F(v91), F(v0)));
+									v5 = U(fma(F(v91), F(v10), F(v5)));
+									v6 = U(fma(F(v90), F(v12), F(v6)));
+									v5 = U(fma(F(v90), F(v11), F(v5)));
+									v6 = U(fma(F(v2), F(v3), F(v6)));
+									v0 = U(fma(F(v13), F(v92), F(v5)));
+									v6 = U(fma(F(v93), F(v8), F(v6)));
+									v0 = U(fma(F(v2), F(v12), F(v0)));
+									v9 = U(fma(F(v9), F(v95), F(v6)));
+									{ vec4 _t = textureGatherOffset(sampler2DShadow(IMG24_2, shadow_samplers[1]), vec2(F(v87), F(v83)), F(v14), unpackGatherOff(v98)); v5 = U(_t.x); v6 = U(_t.y); v7 = U(_t.z); v8 = U(_t.w); }
+									{ vec4 _t = textureGatherOffset(sampler2DShadow(IMG24_2, shadow_samplers[1]), vec2(F(v87), F(v83)), F(v14), unpackGatherOff(v99)); v11 = U(_t.x); v12 = U(_t.y); v13 = U(_t.z); v14 = U(_t.w); }
+									v10 = U(fma(F(v8), F(v93), F(v0)));
+									v2 = U(F(v89) + F(v8));
+									v9 = U(fma(F(v88), F(v14), F(v9)));
+									v10 = U(fma(F(v95), F(v7), F(v10)));
+									v8 = U(F(v2) + F(v7));
+									v2 = U(F(v94) + F(v5));
+									v9 = U(fma(F(v15), F(v13), F(v9)));
+									v10 = U(fma(F(v88), F(v11), F(v10)));
+									v8 = U(fma(F(v15), F(v1), F(v8)));
+									v5 = U(F(v2) + F(v6));
+									v9 = U(fma(F(v96), F(v4), F(v9)));
+									v10 = U(fma(F(v15), F(v12), F(v10)));
+									v5 = U(fma(F(v15), F(v13), F(v5)));
+									v9 = U(fma(2.000000, F(v8), F(v9)));
+									v10 = U(fma(F(v96), F(v14), F(v10)));
+									v9 = U(fma(F(v9), (-(F(v16))), F(v9)));
+									v10 = U(fma(2.000000, F(v5), F(v10)));
+									v9 = U(fma(F(v10), F(v16), F(v9)));
+									v16 = U(clamp(F(vcc_lo) * F(v9), 0.0, 1.0));
+								}
+								v2 = U(fma(0.500000, F(s44), 0.500000));
+								v1 = U(0.500000 * F(v85));
+								v0 = U(0.500000 * F(v84));
+								v92 = U(float(s71));
+								v89 = 0x00000101u;
+								v0 = U(fma(F(s44), F(v0), F(v2)));
+								v2 = U(fma(F(s44), F(v1), F(v2)));
+								v10 = 0x0000013fu;
+								v85 = U(clamp(fma(-0.500000, F(v82), 0.500000), 0.0, 1.0));
+								v1 = U(floor(F(v2)));
+								vcc_lo = (s71 * 0x00000070u);
+								v88 = U(gmax(uintBitsToFloat(0x3727c5acu), F(v86)));
+								v83 = U(gfract(F(v0)));
+								v91 = U(F(s46) * F(v1));
+								v1 = U(floor(F(v0)));
+								v0 = 0x00003f3fu;
+								{ vec4 _t = textureLod(sampler2D(IMG3_2, samplers[0]), vec2(F(v85), F(v75)), 0.0); v86 = U(_t.x); }
+								{ vec4 _t = textureLod(sampler2D(IMG3_2, samplers[0]), vec2(F(v85), F(v74)), 0.0); v84 = U(_t.x); }
+								{ vec4 _t = textureLod(sampler2D(IMG3_2, samplers[0]), vec2(F(v85), F(v76)), 0.0); v85 = U(_t.x); }
+								{ uint _dyn = (vcc_lo >> 2u) + (96u >> 2u) + b14_dw;
+								  vcc_lo = LD(14, _dyn + 0u);
+								  vcc_hi = LD(14, _dyn + 1u);
+								}
+								v90 = U(F(s46) * F(v1));
+								v1 = 0x00003f01u;
+								v82 = U(gfract(F(v2)));
+								v88 = U(F(v88) - F(vcc_hi));
+								{ vec4 _t = textureGatherOffset(sampler2D(IMG3_6, samplers[5]), vec2(F(v90), F(v91)), unpackGatherOff(v1), 0); v12 = U(_t.x); v13 = U(_t.y); v14 = U(_t.z); v15 = U(_t.w); }
+								{ vec4 _t = textureGatherOffset(sampler2D(IMG3_6, samplers[5]), vec2(F(v90), F(v91)), unpackGatherOff(v0), 0); v0 = U(_t.x); v1 = U(_t.y); v2 = U(_t.z); v3 = U(_t.w); }
+								{ vec4 _t = textureGatherOffset(sampler2D(IMG3_6, samplers[5]), vec2(F(v90), F(v91)), unpackGatherOff(v89), 0); v4 = U(_t.x); v5 = U(_t.y); v6 = U(_t.z); v7 = U(_t.w); }
+								{ vec4 _t = textureGatherOffset(sampler2D(IMG3_6, samplers[5]), vec2(F(v90), F(v91)), unpackGatherOff(v10), 0); v8 = U(_t.x); v9 = U(_t.y); v10 = U(_t.z); v11 = U(_t.w); }
+								v88 = U(1.0 / flushf(F(v88)));
+								v93 = U(F(vcc_lo) * F(v88));
+								v86 = U(log2(flushf(abs(F(v86)))));
+								v85 = U(log2(flushf(abs(F(v85)))));
+								v84 = U(log2(flushf(abs(F(v84)))));
+								v3 = U(F(v3) - F(vcc_hi));
+								v0 = U(F(v0) - F(vcc_hi));
+								v6 = U(F(v6) - F(vcc_hi));
+								v8 = U(F(v8) - F(vcc_hi));
+								v5 = U(F(v5) - F(vcc_hi));
+								v4 = U(F(v4) - F(vcc_hi));
+								v11 = U(F(v11) - F(vcc_hi));
+								v89 = U(1.0 / flushf(F(v3)));
+								v3 = U(F(v12) - F(vcc_hi));
+								v12 = U(1.0 / flushf(F(v6)));
+								v6 = U(F(v1) - F(vcc_hi));
+								v92 = U(1.0 / flushf(F(v5)));
+								v4 = U(1.0 / flushf(F(v4)));
+								v91 = U(1.0 / flushf(F(v11)));
+								v5 = U(F(v9) - F(vcc_hi));
+								v9 = U(1.0 / flushf(F(v8)));
+								v8 = U(F(v15) - F(vcc_hi));
+								v11 = U(F(v14) - F(vcc_hi));
+								v14 = U(F(v2) - F(vcc_hi));
+								v5 = U(1.0 / flushf(F(v5)));
+								v2 = U(1.0 / flushf(F(v8)));
+								v8 = U(F(v13) - F(vcc_hi));
+								v13 = U(fma(F(v92), (-(F(vcc_lo))), F(v93)));
+								v87 = U(1.0 / flushf(F(v14)));
+								v11 = U(1.0 / flushf(F(v11)));
+								v2 = U(fma(F(v2), (-(F(vcc_lo))), F(v93)));
+								v90 = U(1.0 / flushf(F(v8)));
+								v8 = U(1.0 / flushf(F(v3)));
+								v3 = U(F(v7) - F(vcc_hi));
+								v7 = U(1.0 / flushf(F(v0)));
+								v13 = U(gmax(0.0, F(v13)));
+								v0 = U(fma(F(v91), (-(F(vcc_lo))), F(v93)));
+								v2 = U(gmax(0.0, F(v2)));
+								v1 = U(1.0 / flushf(F(v3)));
+								v7 = U(fma(F(v7), (-(F(vcc_lo))), F(v93)));
+								v3 = U(1.0 / flushf(F(v6)));
+								v6 = U(F(v10) - F(vcc_hi));
+								v14 = U(fma(F(s69), F(v13), -1.000000));
+								v1 = U(fma(F(v1), (-(F(vcc_lo))), F(v93)));
+								v7 = U(gmax(0.0, F(v7)));
+								v3 = U(fma(F(v3), (-(F(vcc_lo))), F(v93)));
+								v10 = U(1.0 / flushf(F(v6)));
+								v6 = U(fma(F(v4), (-(F(vcc_lo))), F(v93)));
+								v1 = U(gmax(0.0, F(v1)));
+								v7 = U(fma(F(s69), F(v7), -1.000000));
+								v3 = U(gmax(0.0, F(v3)));
+								v10 = U(fma(F(v10), (-(F(vcc_lo))), F(v93)));
+								v4 = U(gmax(0.0, F(v6)));
+								v1 = U(fma(F(s69), F(v1), -1.000000));
+								v0 = U(gmax(0.0, F(v0)));
+								v3 = U(fma(F(s69), F(v3), -1.000000));
+								v10 = U(gmax(0.0, F(v10)));
+								v4 = U(fma(F(s69), F(v4), -1.000000));
+								v15 = U(gmax(0.0, F(v7)));
+								v7 = U(fma(F(v8), (-(F(vcc_lo))), F(v93)));
+								v0 = U(fma(F(s69), F(v0), -1.000000));
+								v10 = U(fma(F(s69), F(v10), -1.000000));
+								v2 = U(fma(F(s69), F(v2), -1.000000));
+								v7 = U(gmax(0.0, F(v7)));
+								v13 = U(gmax(0.0, F(v0)));
+								v88 = U(gmax(0.0, F(v10)));
+								v0 = U(gmax(0.0, F(v14)));
+								v14 = U(gmax(0.0, F(v3)));
+								v7 = U(fma(F(s69), F(v7), -1.000000));
+								v3 = U(gmax(0.0, F(v1)));
+								v1 = U(fma(F(v12), (-(F(vcc_lo))), F(v93)));
+								v10 = U(gmax(0.0, F(v7)));
+								v7 = U(fma(F(v89), (-(F(vcc_lo))), F(v93)));
+								v1 = U(gmax(0.0, F(v1)));
+								v7 = U(gmax(0.0, F(v7)));
+								v1 = U(fma(F(s69), F(v1), -1.000000));
+								v7 = U(fma(F(s69), F(v7), -1.000000));
+								v8 = U(gmax(0.0, F(v1)));
+								v1 = U(fma(F(v90), (-(F(vcc_lo))), F(v93)));
+								v90 = U(gmax(0.0, F(v2)));
+								v2 = U(fma(F(v9), (-(F(vcc_lo))), F(v93)));
+								v9 = U(F(v86) * F(v15));
+								v91 = U(gmax(0.0, F(v7)));
+								v1 = U(gmax(0.0, F(v1)));
+								v2 = U(gmax(0.0, F(v2)));
+								v9 = U(exp2(F(v9)));
+								v1 = U(fma(F(s69), F(v1), -1.000000));
+								v2 = U(fma(F(s69), F(v2), -1.000000));
+								v94 = U(uintBitsToFloat(0x3f333333u) * F(v9));
+								v9 = U(fma(-2.000000, F(v83), 2.000000));
+								v12 = U(gmax(0.0, F(v1)));
+								v1 = U(fma(F(v87), (-(F(vcc_lo))), F(v93)));
+								v1 = U(gmax(0.0, F(v1)));
+								v1 = U(fma(F(s69), F(v1), -1.000000));
+								v92 = U(gmax(0.0, F(v1)));
+								v1 = U(fma(F(v11), (-(F(vcc_lo))), F(v93)));
+								v1 = U(gmax(0.0, F(v1)));
+								v1 = U(fma(F(s69), F(v1), -1.000000));
+								v89 = U(gmax(0.0, F(v1)));
+								v1 = U(gmax(0.0, F(v2)));
+								v2 = U(fma(F(v5), (-(F(vcc_lo))), F(v93)));
+								v5 = U(1.000000 - F(v83));
+								v93 = U(F(v86) * F(v91));
+								vcc_lo = 0x3d888889u;
+								v2 = U(gmax(0.0, F(v2)));
+								v97 = U(F(v94) * F(v5));
+								v93 = U(exp2(F(v93)));
+								v2 = U(fma(F(s69), F(v2), -1.000000));
+								v93 = U(F(v5) * F(v93));
+								v6 = U(gmax(0.0, F(v2)));
+								v2 = U(gmax(0.0, F(v4)));
+								v4 = U(F(v86) * F(v14));
+								v4 = U(exp2(F(v4)));
+								v7 = U(uintBitsToFloat(0x3f333333u) * F(v4));
+								v4 = U(F(v86) * F(v88));
+								v4 = U(exp2(F(v4)));
+								v87 = U(uintBitsToFloat(0x3f333333u) * F(v4));
+								v4 = U(F(v86) * F(v13));
+								v4 = U(exp2(F(v4)));
+								v95 = U(uintBitsToFloat(0x3f333333u) * F(v4));
+								v4 = U(2.000000 - F(v83));
+								v11 = U(F(v5) * F(v95));
+								v97 = U(fma(F(v4), F(v7), F(v97)));
+								v11 = U(fma(F(v87), F(v4), F(v11)));
+								v99 = U(fma(F(v94), F(v9), F(v11)));
+								v11 = U(uintBitsToFloat(0x40400000u) - F(v83));
+								v99 = U(fma(F(v11), F(v7), F(v99)));
+								v7 = U(F(v86) * F(v92));
+								v7 = U(exp2(F(v7)));
+								v93 = U(fma(F(v7), F(v4), F(v93)));
+								v7 = U(F(v86) * F(v10));
+								v7 = U(exp2(F(v7)));
+								v96 = U(uintBitsToFloat(0x3f333333u) * F(v7));
+								v7 = U(1.000000 + F(v83));
+								v98 = U(fma(F(v96), F(v7), F(v97)));
+								v97 = U(F(v86) * F(v12));
+								v97 = U(exp2(F(v97)));
+								v97 = U(F(v97) * F(v83));
+								v94 = U(fma(F(v97), uintBitsToFloat(0x3f333333u), F(v98)));
+								v98 = U(F(v86) * F(v3));
+								v97 = U(uintBitsToFloat(0x3f333333u) * F(v97));
+								v94 = U(fma(F(v9), F(v95), F(v94)));
+								v98 = U(exp2(F(v98)));
+								v95 = U(fma(F(v87), F(v11), F(v94)));
+								v87 = U(F(v86) * F(v8));
+								v98 = U(uintBitsToFloat(0x3f333333u) * F(v98));
+								v87 = U(exp2(F(v87)));
+								v99 = U(fma(F(v98), F(v7), F(v99)));
+								v87 = U(F(v87) * F(v83));
+								v99 = U(fma(F(v87), uintBitsToFloat(0x3f333333u), F(v99)));
+								v94 = U(uintBitsToFloat(0x3f333333u) * F(v87));
+								v87 = U(2.000000 + F(v83));
+								v99 = U(fma(F(v87), F(v96), F(v99)));
+								v96 = U(F(v86) * F(v90));
+								v98 = U(fma(F(v98), F(v87), F(v95)));
+								v95 = U(F(v85) * F(v91));
+								v91 = U(F(v84) * F(v91));
+								v99 = U(fma(2.000000, F(v97), F(v99)));
+								v96 = U(exp2(F(v96)));
+								v97 = U(F(v85) * F(v92));
+								v95 = U(exp2(F(v95)));
+								v98 = U(fma(2.000000, F(v94), F(v98)));
+								v91 = U(exp2(F(v91)));
+								v93 = U(fma(F(v96), F(v7), F(v93)));
+								v96 = U(F(v86) * F(v89));
+								v94 = U(F(v5) * F(v95));
+								v96 = U(exp2(F(v96)));
+								v93 = U(fma(F(v96), F(v83), F(v93)));
+								v96 = U(F(v84) * F(v92));
+								v92 = U(exp2(F(v97)));
+								v93 = U(fma(F(v93), uintBitsToFloat(0x3f333333u), F(v99)));
+								v95 = U(exp2(F(v96)));
+								v94 = U(fma(F(v92), F(v4), F(v94)));
+								v99 = U(F(v5) * F(v91));
+								v91 = U(F(v85) * F(v90));
+								v90 = U(F(v84) * F(v90));
+								v99 = U(fma(F(v95), F(v4), F(v99)));
+								v95 = U(F(v86) * F(v1));
+								v90 = U(exp2(F(v90)));
+								v91 = U(exp2(F(v91)));
+								v95 = U(exp2(F(v95)));
+								v99 = U(fma(F(v90), F(v7), F(v99)));
+								v90 = U(F(v86) * F(v6));
+								v91 = U(fma(F(v7), F(v91), F(v94)));
+								v92 = U(F(v5) * F(v95));
+								v95 = U(F(v86) * F(v2));
+								v90 = U(exp2(F(v90)));
+								v86 = U(F(v86) * F(v0));
+								v95 = U(exp2(F(v95)));
+								v92 = U(fma(F(v90), F(v4), F(v92)));
+								v90 = U(F(v84) * F(v15));
+								v86 = U(exp2(F(v86)));
+								v15 = U(F(v85) * F(v15));
+								v92 = U(fma(F(v95), F(v7), F(v92)));
+								v90 = U(exp2(F(v90)));
+								v15 = U(exp2(F(v15)));
+								v92 = U(fma(F(v86), F(v83), F(v92)));
+								v90 = U(uintBitsToFloat(0x3f333333u) * F(v90));
+								v86 = U(F(v84) * F(v88));
+								v88 = U(F(v85) * F(v88));
+								v15 = U(uintBitsToFloat(0x3f333333u) * F(v15));
+								v97 = U(fma(F(v92), uintBitsToFloat(0x3f333333u), F(v98)));
+								v92 = U(F(v84) * F(v12));
+								v96 = U(F(v90) * F(v5));
+								v88 = U(exp2(F(v88)));
+								v86 = U(exp2(F(v86)));
+								v12 = U(F(v85) * F(v12));
+								v92 = U(exp2(F(v92)));
+								v94 = U(uintBitsToFloat(0x3f333333u) * F(v86));
+								v86 = U(uintBitsToFloat(0x3f333333u) * F(v88));
+								v88 = U(F(v84) * F(v13));
+								v92 = U(F(v92) * F(v83));
+								v13 = U(F(v85) * F(v13));
+								v12 = U(exp2(F(v12)));
+								v88 = U(exp2(F(v88)));
+								v13 = U(exp2(F(v13)));
+								v12 = U(F(v12) * F(v83));
+								v95 = U(uintBitsToFloat(0x3f333333u) * F(v88));
+								v88 = U(uintBitsToFloat(0x3f333333u) * F(v13));
+								v13 = U(F(v5) * F(v95));
+								v13 = U(fma(F(v94), F(v4), F(v13)));
+								v13 = U(fma(F(v9), F(v90), F(v13)));
+								v90 = U(F(v84) * F(v14));
+								v14 = U(F(v85) * F(v14));
+								v90 = U(exp2(F(v90)));
+								v98 = U(exp2(F(v14)));
+								v14 = U(uintBitsToFloat(0x3f333333u) * F(v90));
+								v90 = U(uintBitsToFloat(0x3f333333u) * F(v98));
+								v98 = U(fma(F(v14), F(v4), F(v96)));
+								v96 = U(fma(F(v14), F(v11), F(v13)));
+								v14 = U(1.000000 - F(v82));
+								v13 = U(F(v93) * F(v14));
+								v93 = U(F(v84) * F(v89));
+								v13 = U(fma(F(v97), F(v82), F(v13)));
+								v97 = U(F(v85) * F(v89));
+								v13 = U(clamp(F(vcc_lo) * F(v13), 0.0, 1.0));
+								v89 = U(exp2(F(v97)));
+								v13 = U(F(v16) * F(v13));
+								v89 = U(fma(F(v83), F(v89), F(v91)));
+								v91 = U(exp2(F(v93)));
+								v93 = U(F(v84) * F(v10));
+								v10 = U(F(v85) * F(v10));
+								v99 = U(fma(F(v91), F(v83), F(v99)));
+								v93 = U(exp2(F(v93)));
+								v10 = U(exp2(F(v10)));
+								v97 = U(uintBitsToFloat(0x3f333333u) * F(v93));
+								v10 = U(uintBitsToFloat(0x3f333333u) * F(v10));
+								v98 = U(fma(F(v7), F(v97), F(v98)));
+								v93 = U(fma(F(v92), uintBitsToFloat(0x3f333333u), F(v98)));
+								v91 = U(fma(F(v95), F(v9), F(v93)));
+								v91 = U(fma(F(v11), F(v94), F(v91)));
+								v94 = U(uintBitsToFloat(0x3f333333u) * F(v92));
+								v92 = U(F(v84) * F(v8));
+								v8 = U(F(v85) * F(v8));
+								v92 = U(exp2(F(v92)));
+								v93 = U(exp2(F(v8)));
+								v8 = U(F(v92) * F(v83));
+								v92 = U(F(v93) * F(v83));
+								v93 = U(F(v84) * F(v3));
+								v3 = U(F(v85) * F(v3));
+								v93 = U(exp2(F(v93)));
+								v3 = U(exp2(F(v3)));
+								v98 = U(uintBitsToFloat(0x3f333333u) * F(v93));
+								v93 = U(uintBitsToFloat(0x3f333333u) * F(v3));
+								v96 = U(fma(F(v98), F(v7), F(v96)));
+								v3 = U(fma(F(v98), F(v87), F(v91)));
+								v95 = U(fma(F(v8), uintBitsToFloat(0x3f333333u), F(v96)));
+								v8 = U(uintBitsToFloat(0x3f333333u) * F(v8));
+								v91 = U(fma(F(v97), F(v87), F(v95)));
+								v3 = U(fma(2.000000, F(v8), F(v3)));
+								v91 = U(fma(2.000000, F(v94), F(v91)));
+								v91 = U(fma(F(v99), uintBitsToFloat(0x3f333333u), F(v91)));
+								v8 = U(F(v91) * F(v14));
+								v91 = U(F(v5) * F(v88));
+								v91 = U(fma(F(v86), F(v4), F(v91)));
+								v91 = U(fma(F(v9), F(v15), F(v91)));
+								v15 = U(F(v15) * F(v5));
+								v91 = U(fma(F(v11), F(v90), F(v91)));
+								v15 = U(fma(F(v4), F(v90), F(v15)));
+								v90 = U(uintBitsToFloat(0x3f333333u) * F(v92));
+								v91 = U(fma(F(v93), F(v7), F(v91)));
+								v15 = U(fma(F(v7), F(v10), F(v15)));
+								v91 = U(fma(F(v92), uintBitsToFloat(0x3f333333u), F(v91)));
+								v91 = U(fma(F(v87), F(v10), F(v91)));
+								v10 = U(fma(F(v12), uintBitsToFloat(0x3f333333u), F(v15)));
+								v10 = U(fma(F(v9), F(v88), F(v10)));
+								v10 = U(fma(F(v11), F(v86), F(v10)));
+								v11 = U(uintBitsToFloat(0x3f333333u) * F(v12));
+								v12 = U(F(v85) * F(v6));
+								v10 = U(fma(F(v87), F(v93), F(v10)));
+								v91 = U(fma(2.000000, F(v11), F(v91)));
+								v11 = U(F(v84) * F(v6));
+								v9 = U(fma(2.000000, F(v90), F(v10)));
+								v10 = U(fma(F(v89), uintBitsToFloat(0x3f333333u), F(v91)));
+								v6 = U(exp2(F(v11)));
+								v11 = U(exp2(F(v12)));
+								v12 = U(F(v84) * F(v1));
+								v1 = U(F(v85) * F(v1));
+								v10 = U(F(v10) * F(v14));
+								v12 = U(exp2(F(v12)));
+								v1 = U(exp2(F(v1)));
+								v12 = U(F(v5) * F(v12));
+								v5 = U(F(v5) * F(v1));
+								v1 = U(F(v85) * F(v0));
+								v12 = U(fma(F(v6), F(v4), F(v12)));
+								v6 = U(F(v85) * F(v2));
+								v2 = U(F(v84) * F(v2));
+								v5 = U(fma(F(v11), F(v4), F(v5)));
+								v11 = U(F(v84) * F(v0));
+								v1 = U(exp2(F(v1)));
+								v0 = U(exp2(F(v6)));
+								v2 = U(exp2(F(v2)));
+								v4 = U(exp2(F(v11)));
+								v5 = U(fma(F(v0), F(v7), F(v5)));
+								v12 = U(fma(F(v2), F(v7), F(v12)));
+								v5 = U(fma(F(v1), F(v83), F(v5)));
+								v12 = U(fma(F(v4), F(v83), F(v12)));
+								v0 = U(fma(F(v5), uintBitsToFloat(0x3f333333u), F(v9)));
+								v2 = U(fma(F(v12), uintBitsToFloat(0x3f333333u), F(v3)));
+								v10 = U(fma(F(v0), F(v82), F(v10)));
+								v8 = U(fma(F(v2), F(v82), F(v8)));
+								v0 = U(clamp(F(vcc_lo) * F(v10), 0.0, 1.0));
+								v1 = U(clamp(F(vcc_lo) * F(v8), 0.0, 1.0));
+								v3 = U(F(v16) * F(v0));
+								v2 = U(F(v16) * F(v1));
+							}
+						}
+					} else {
+						scc = (2u == s72);
+						if (scc) {
+							v3 = U(cube_ma(F(v15), F(v16), F(v83)));
+							v2 = U(cube_sc(F(v15), F(v16), F(v83)));
+							v1 = U(cube_tc(F(v15), F(v16), F(v83)));
+							v0 = U(cube_id(F(v15), F(v16), F(v83)));
+							v6 = 1u;
+							v3 = U(0.500000 * abs(F(v3)));
+							v4 = U(fma((-(F(v3))), F(s14), F(s15)));
+							v3 = U(1.0 / flushf(F(v3)));
+							v83 = U(F(v3) * F(v4));
+							v4 = U((-(F(v2))) * F(v3));
+							v5 = U((-(F(v1))) * F(v3));
+						} else {
+							v2 = U(fma(F(s18), F(v60), F(s19)));
+							v3 = U(fma(F(s14), F(v60), F(s15)));
+							v4 = U(fma(F(s10), F(v60), F(s11)));
+							v5 = U(fma(F(s6), F(v60), F(s7)));
+							v0 = 0u;
+							v2 = U(fma(F(s17), F(v59), F(v2)));
+							v1 = U(fma(F(s13), F(v59), F(v3)));
+							v3 = U(fma(F(s9), F(v59), F(v4)));
+							v5 = U(fma(F(s5), F(v59), F(v5)));
+							v2 = U(fma(F(s16), F(v58), F(v2)));
+							v1 = U(fma(F(s12), F(v58), F(v1)));
+							v3 = U(fma(F(s8), F(v58), F(v3)));
+							v4 = U(fma(F(s4), F(v58), F(v5)));
+							v6 = U(1.0 / flushf(F(v2)));
+							v2 = U(fma((-(F(v6))), F(v1), 1.000000));
+							v5 = U((-(F(v3))) * F(v6));
+							v4 = U(F(v6) * F(v4));
+							v83 = U(F(v6) * F(v1));
+							v1 = U(gmax(gmax(F(v2), abs(F(v4))), abs(F(v5))));
+							vcc_b = (flushf(1.000000) >= flushf(F(v1)));
+							v6 = (vcc_b ? 1u : 0u);
+						}
+						v1 = cvtu(F(v0));
+						v0 = s48;
+						v2 = 0x3f800000u;
+						v3 = 0x3f800000u;
+						v1 = (v1 << (4u & 31u));
+						v13 = 0x3f800000u;
+						{ uint _idx = v0; uint _off = v1;
+						  v0 = LD_IDXOFF(12, _idx, _off, b12_str, b12_off, 96u);
+						  v1 = LD_IDXOFF(12, _idx, _off, b12_str, b12_off, 100u);
+						}
+						vcc_b = (flushf(0.0) <= flushf(F(v0)));
+						v7 = (vcc_b ? 1u : 0u);
+						v6 = (v6 & v7);
+						if (v6 != 0u) {
+							vcc_lo = (s48 * 0x000000d0u);
+							scc = (0u != s60);
+							{ uint _dyn = (vcc_lo >> 2u) + (88u >> 2u) + b12_dw;
+							  vcc_lo = LD(12, _dyn + 0u);
+							  vcc_hi = LD(12, _dyn + 1u);
+							}
+							if (scc) {
+								v2 = U(F(v83) - F(vcc_hi));
+								v2 = U(1.0 / flushf(F(v2)));
+								v2 = U(fma(F(vcc_lo), F(v2), (-(F(s61)))));
+								v2 = U(1.0 / flushf(F(v2)));
+								v83 = U(fma(F(vcc_lo), F(v2), F(vcc_hi)));
+							}
+							v0 = U(fma(F(s66), F(v4), F(v0)));
+							v1 = U(fma(F(s67), F(v5), F(v1)));
+							v6 = 0x00003f01u;
+							v91 = U(fma(F(s44), F(v0), 0.500000));
+							v16 = U(fma(F(s44), F(v1), 0.500000));
+							v84 = 0x0000013fu;
+							v99 = U(clamp(fma(-0.500000, F(v82), 0.500000), 0.0, 1.0));
+							v0 = U(floor(F(v91)));
+							v1 = U(floor(F(v16)));
+							v83 = U(F(v83) - F(vcc_hi));
+							v85 = U(F(s46) * F(v0));
+							v86 = U(F(s46) * F(v1));
+							v1 = 0x00003f3fu;
+							v0 = 0x00000101u;
+							v83 = U(1.0 / flushf(F(v83)));
+							{ vec4 _t = textureGatherOffset(sampler2D(IMG3_7, samplers[5]), vec2(F(v85), F(v86)), unpackGatherOff(v6), 0); v4 = U(_t.x); v5 = U(_t.y); v6 = U(_t.z); v7 = U(_t.w); }
+							{ vec4 _t = textureGatherOffset(sampler2D(IMG3_7, samplers[5]), vec2(F(v85), F(v86)), unpackGatherOff(v84), 0); v12 = U(_t.x); v13 = U(_t.y); v14 = U(_t.z); v15 = U(_t.w); }
+							{ vec4 _t = textureGatherOffset(sampler2D(IMG3_7, samplers[5]), vec2(F(v85), F(v86)), unpackGatherOff(v1), 0); v8 = U(_t.x); v9 = U(_t.y); v10 = U(_t.z); v11 = U(_t.w); }
+							{ vec4 _t = textureGatherOffset(sampler2D(IMG3_7, samplers[5]), vec2(F(v85), F(v86)), unpackGatherOff(v0), 0); v0 = U(_t.x); v1 = U(_t.y); v2 = U(_t.z); v3 = U(_t.w); }
+							v83 = U(F(vcc_lo) * F(v83));
+							v87 = U(F(v7) - F(vcc_hi));
+							v84 = U(F(v12) - F(vcc_hi));
+							v8 = U(F(v8) - F(vcc_hi));
+							v7 = U(F(v2) - F(vcc_hi));
+							v2 = U(F(v1) - F(vcc_hi));
+							v1 = U(F(v3) - F(vcc_hi));
+							v12 = U(F(v9) - F(vcc_hi));
+							v9 = U(F(v10) - F(vcc_hi));
+							v8 = U(1.0 / flushf(F(v8)));
+							v2 = U(1.0 / flushf(F(v2)));
+							v1 = U(1.0 / flushf(F(v1)));
+							v7 = U(1.0 / flushf(F(v7)));
+							v9 = U(1.0 / flushf(F(v9)));
+							v86 = U(F(v6) - F(vcc_hi));
+							v6 = U(F(v0) - F(vcc_hi));
+							v0 = U(F(v5) - F(vcc_hi));
+							v5 = U(1.0 / flushf(F(v87)));
+							v85 = U(F(v4) - F(vcc_hi));
+							v11 = U(F(v11) - F(vcc_hi));
+							v6 = U(1.0 / flushf(F(v6)));
+							v10 = U(1.0 / flushf(F(v0)));
+							v0 = U(1.0 / flushf(F(v86)));
+							v4 = U(F(v14) - F(vcc_hi));
+							v14 = U(F(v13) - F(vcc_hi));
+							v13 = U(F(v15) - F(vcc_hi));
+							v11 = U(1.0 / flushf(F(v11)));
+							v3 = U(fma(F(v10), (-(F(vcc_lo))), F(v83)));
+							v4 = U(1.0 / flushf(F(v4)));
+							v87 = U(fma(F(v5), (-(F(vcc_lo))), F(v83)));
+							v5 = U(1.0 / flushf(F(v84)));
+							v89 = U(fma(F(v11), (-(F(vcc_lo))), F(v83)));
+							v3 = U(gmax(0.0, F(v3)));
+							v4 = U(fma(F(v4), (-(F(vcc_lo))), F(v83)));
+							v87 = U(gmax(0.0, F(v87)));
+							v90 = U(fma(F(v9), (-(F(vcc_lo))), F(v83)));
+							v9 = U(fma(F(v8), (-(F(vcc_lo))), F(v83)));
+							v89 = U(gmax(0.0, F(v89)));
+							v4 = U(gmax(0.0, F(v4)));
+							v3 = U(fma(F(s69), F(v3), -1.000000));
+							v87 = U(fma(F(s69), F(v87), -1.000000));
+							v8 = U(fma(F(v1), (-(F(vcc_lo))), F(v83)));
+							v89 = U(fma(F(s69), F(v89), -1.000000));
+							v4 = U(fma(F(s69), F(v4), -1.000000));
+							v86 = U(fma(F(v0), (-(F(vcc_lo))), F(v83)));
+							v0 = U(1.0 / flushf(F(v85)));
+							v8 = U(gmax(0.0, F(v8)));
+							v89 = U(gmax(0.0, F(v89)));
+							v90 = U(gmax(0.0, F(v90)));
+							v86 = U(gmax(0.0, F(v86)));
+							v0 = U(fma(F(v0), (-(F(vcc_lo))), F(v83)));
+							v8 = U(fma(F(s69), F(v8), -1.000000));
+							v84 = U(fma(F(v5), (-(F(vcc_lo))), F(v83)));
+							v5 = U(1.0 / flushf(F(v14)));
+							v14 = U(fma(F(v7), (-(F(vcc_lo))), F(v83)));
+							v0 = U(gmax(0.0, F(v0)));
+							v90 = U(fma(F(s69), F(v90), -1.000000));
+							v86 = U(fma(F(s69), F(v86), -1.000000));
+							v84 = U(gmax(0.0, F(v84)));
+							v14 = U(gmax(0.0, F(v14)));
+							v0 = U(fma(F(s69), F(v0), -1.000000));
+							v90 = U(gmax(0.0, F(v90)));
+							v15 = U(fma(F(v5), (-(F(vcc_lo))), F(v83)));
+							v5 = U(1.0 / flushf(F(v13)));
+							v14 = U(fma(F(s69), F(v14), -1.000000));
+							v10 = U(gmax(0.0, F(v0)));
+							v84 = U(fma(F(s69), F(v84), -1.000000));
+							v15 = U(gmax(0.0, F(v15)));
+							v13 = U(fma(F(v5), (-(F(vcc_lo))), F(v83)));
+							v5 = U(1.0 / flushf(F(v12)));
+							v14 = U(gmax(0.0, F(v14)));
+							v88 = U(fma(F(v6), (-(F(vcc_lo))), F(v83)));
+							v15 = U(fma(F(s69), F(v15), -1.000000));
+							v1 = U(gmax(0.0, F(v13)));
+							v5 = U(fma(F(v5), (-(F(vcc_lo))), F(v83)));
+							v85 = U(fma(F(v2), (-(F(vcc_lo))), F(v83)));
+							{ vec4 _t = textureLod(sampler2D(IMG3_2, samplers[0]), vec2(F(v99), F(v74)), 0.0); v82 = U(_t.x); }
+							{ vec4 _t = textureLod(sampler2D(IMG3_2, samplers[0]), vec2(F(v99), F(v76)), 0.0); v83 = U(_t.x); }
+							v2 = U(gmax(0.0, F(v9)));
+							v1 = U(fma(F(s69), F(v1), -1.000000));
+							v5 = U(gmax(0.0, F(v5)));
+							v88 = U(gmax(0.0, F(v88)));
+							v85 = U(gmax(0.0, F(v85)));
+							vcc_lo = 0x3d888889u;
+							v6 = U(gmax(0.0, F(v1)));
+							v85 = U(fma(F(s69), F(v85), -1.000000));
+							v85 = U(gmax(0.0, F(v85)));
+							v82 = U(log2(flushf(abs(F(v82)))));
+							v83 = U(log2(flushf(abs(F(v83)))));
+							v1 = U(F(v82) * F(v6));
+							v0 = U(F(v82) * F(v10));
+							v1 = U(exp2(F(v1)));
+							v0 = U(exp2(F(v0)));
+							v13 = U(uintBitsToFloat(0x3f333333u) * F(v1));
+							v1 = U(fma(F(s69), F(v2), -1.000000));
+							v7 = U(gmax(0.0, F(v1)));
+							v1 = U(F(v82) * F(v7));
+							v1 = U(exp2(F(v1)));
+							v93 = U(uintBitsToFloat(0x3f333333u) * F(v1));
+							v1 = U(fma(F(s69), F(v5), -1.000000));
+							v5 = U(gfract(F(v91)));
+							v91 = U(uintBitsToFloat(0x3f333333u) * F(v0));
+							v9 = U(gmax(0.0, F(v1)));
+							v2 = U(1.000000 - F(v5));
+							v0 = U(1.000000 + F(v5));
+							v1 = U(F(v82) * F(v9));
+							v11 = U(F(v93) * F(v2));
+							v1 = U(exp2(F(v1)));
+							v94 = U(uintBitsToFloat(0x3f333333u) * F(v1));
+							v1 = U(2.000000 - F(v5));
+							v11 = U(fma(F(v1), F(v94), F(v11)));
+							v12 = U(fma(F(v91), F(v0), F(v11)));
+							v11 = U(gmax(0.0, F(v3)));
+							v3 = U(F(v82) * F(v11));
+							v3 = U(exp2(F(v3)));
+							v92 = U(F(v3) * F(v5));
+							v3 = U(fma(-2.000000, F(v5), 2.000000));
+							v95 = U(fma(F(v92), uintBitsToFloat(0x3f333333u), F(v12)));
+							v12 = U(gmax(0.0, F(v4)));
+							v92 = U(uintBitsToFloat(0x3f333333u) * F(v92));
+							v95 = U(fma(F(v3), F(v13), F(v95)));
+							v4 = U(F(v82) * F(v12));
+							v13 = U(F(v2) * F(v13));
+							v4 = U(exp2(F(v4)));
+							v96 = U(uintBitsToFloat(0x3f333333u) * F(v4));
+							v4 = U(uintBitsToFloat(0x40400000u) - F(v5));
+							v13 = U(fma(F(v96), F(v1), F(v13)));
+							v98 = U(fma(F(v96), F(v4), F(v95)));
+							v95 = U(F(v82) * F(v14));
+							v97 = U(fma(F(v93), F(v3), F(v13)));
+							v13 = U(gmax(0.0, F(v8)));
+							v95 = U(exp2(F(v95)));
+							v97 = U(fma(F(v4), F(v94), F(v97)));
+							v8 = U(F(v82) * F(v13));
+							v94 = U(F(v82) * F(v90));
+							v95 = U(F(v95) * F(v5));
+							v8 = U(exp2(F(v8)));
+							v94 = U(exp2(F(v94)));
+							v96 = U(uintBitsToFloat(0x3f333333u) * F(v8));
+							v8 = U(2.000000 + F(v5));
+							v97 = U(fma(F(v96), F(v0), F(v97)));
+							v98 = U(fma(F(v8), F(v96), F(v98)));
+							v96 = U(uintBitsToFloat(0x3f333333u) * F(v95));
+							v93 = U(fma(F(v95), uintBitsToFloat(0x3f333333u), F(v97)));
+							v98 = U(fma(2.000000, F(v96), F(v98)));
+							v93 = U(fma(F(v8), F(v91), F(v93)));
+							v91 = U(F(v82) * F(v89));
+							v93 = U(fma(2.000000, F(v92), F(v93)));
+							v91 = U(exp2(F(v91)));
+							v92 = U(F(v2) * F(v91));
+							v91 = U(gmax(0.0, F(v87)));
+							v92 = U(fma(F(v94), F(v1), F(v92)));
+							v87 = U(F(v82) * F(v91));
+							v87 = U(exp2(F(v87)));
+							v92 = U(fma(F(v87), F(v0), F(v92)));
+							v87 = U(gmax(0.0, F(v86)));
+							v86 = U(F(v82) * F(v87));
+							v86 = U(exp2(F(v86)));
+							v92 = U(fma(F(v86), F(v5), F(v92)));
+							v86 = U(gmax(0.0, F(v84)));
+							v94 = U(fma(F(v92), uintBitsToFloat(0x3f333333u), F(v93)));
+							v84 = U(F(v82) * F(v86));
+							v92 = U(gmax(0.0, F(v15)));
+							v84 = U(exp2(F(v84)));
+							v15 = U(F(v82) * F(v92));
+							v93 = U(F(v2) * F(v84));
+							v84 = U(fma(F(s69), F(v88), -1.000000));
+							v15 = U(exp2(F(v15)));
+							v84 = U(gmax(0.0, F(v84)));
+							v93 = U(fma(F(v15), F(v1), F(v93)));
+							v15 = U(gfract(F(v16)));
+							v88 = U(F(v82) * F(v84));
+							v82 = U(F(v82) * F(v85));
+							v88 = U(exp2(F(v88)));
+							v82 = U(exp2(F(v82)));
+							v93 = U(fma(F(v88), F(v0), F(v93)));
+							v93 = U(fma(F(v82), F(v5), F(v93)));
+							v82 = U(1.000000 - F(v15));
+							v88 = U(fma(F(v93), uintBitsToFloat(0x3f333333u), F(v98)));
+							{ vec4 _t = textureLod(sampler2D(IMG3_2, samplers[0]), vec2(F(v99), F(v75)), 0.0); v93 = U(_t.x); }
+							v99 = U(F(v83) * F(v12));
+							v16 = U(F(v94) * F(v82));
+							v94 = U(F(v83) * F(v7));
+							v99 = U(exp2(F(v99)));
+							v16 = U(fma(F(v88), F(v15), F(v16)));
+							v88 = U(F(v83) * F(v6));
+							v94 = U(exp2(F(v94)));
+							v99 = U(uintBitsToFloat(0x3f333333u) * F(v99));
+							v88 = U(exp2(F(v88)));
+							v96 = U(uintBitsToFloat(0x3f333333u) * F(v94));
+							v94 = U(F(v83) * F(v9));
+							v88 = U(uintBitsToFloat(0x3f333333u) * F(v88));
+							v95 = U(F(v96) * F(v2));
+							v94 = U(exp2(F(v94)));
+							v97 = U(uintBitsToFloat(0x3f333333u) * F(v94));
+							v94 = U(F(v83) * F(v10));
+							v95 = U(fma(F(v1), F(v97), F(v95)));
+							v94 = U(exp2(F(v94)));
+							v94 = U(uintBitsToFloat(0x3f333333u) * F(v94));
+							v98 = U(fma(F(v94), F(v0), F(v95)));
+							v95 = U(F(v83) * F(v11));
+							v95 = U(exp2(F(v95)));
+							v95 = U(F(v95) * F(v5));
+							v98 = U(fma(F(v95), uintBitsToFloat(0x3f333333u), F(v98)));
+							v95 = U(uintBitsToFloat(0x3f333333u) * F(v95));
+							v98 = U(fma(F(v3), F(v88), F(v98)));
+							v88 = U(F(v2) * F(v88));
+							v98 = U(fma(F(v4), F(v99), F(v98)));
+							v88 = U(fma(F(v99), F(v1), F(v88)));
+							v99 = U(F(v83) * F(v92));
+							v96 = U(fma(F(v96), F(v3), F(v88)));
+							v88 = U(F(v83) * F(v13));
+							v96 = U(fma(F(v4), F(v97), F(v96)));
+							v88 = U(exp2(F(v88)));
+							v97 = U(uintBitsToFloat(0x3f333333u) * F(v88));
+							v96 = U(fma(F(v97), F(v0), F(v96)));
+							v88 = U(fma(F(v97), F(v8), F(v98)));
+							v97 = U(F(v83) * F(v14));
+							v97 = U(exp2(F(v97)));
+							v93 = U(log2(flushf(abs(F(v93)))));
+							v97 = U(F(v97) * F(v5));
+							v12 = U(F(v93) * F(v12));
+							v96 = U(fma(F(v97), uintBitsToFloat(0x3f333333u), F(v96)));
+							v98 = U(uintBitsToFloat(0x3f333333u) * F(v97));
+							v97 = U(F(v83) * F(v86));
+							v10 = U(F(v93) * F(v10));
+							v86 = U(F(v93) * F(v86));
+							v96 = U(fma(F(v8), F(v94), F(v96)));
+							v88 = U(fma(2.000000, F(v98), F(v88)));
+							v98 = U(F(v83) * F(v91));
+							v91 = U(F(v93) * F(v91));
+							v86 = U(exp2(F(v86)));
+							v94 = U(fma(2.000000, F(v95), F(v96)));
+							v95 = U(F(v83) * F(v89));
+							v89 = U(F(v93) * F(v89));
+							v96 = U(F(v83) * F(v90));
+							v90 = U(F(v93) * F(v90));
+							v91 = U(exp2(F(v91)));
+							v95 = U(exp2(F(v95)));
+							v89 = U(exp2(F(v89)));
+							v96 = U(exp2(F(v96)));
+							v90 = U(exp2(F(v90)));
+							v86 = U(F(v2) * F(v86));
+							v95 = U(F(v2) * F(v95));
+							v89 = U(F(v2) * F(v89));
+							v95 = U(fma(F(v96), F(v1), F(v95)));
+							v96 = U(fma(F(v1), F(v90), F(v89)));
+							v90 = U(exp2(F(v98)));
+							v89 = U(F(v83) * F(v87));
+							v87 = U(F(v93) * F(v87));
+							v96 = U(fma(F(v91), F(v0), F(v96)));
+							v95 = U(fma(F(v90), F(v0), F(v95)));
+							v89 = U(exp2(F(v89)));
+							v90 = U(exp2(F(v97)));
+							v91 = U(exp2(F(v99)));
+							v87 = U(exp2(F(v87)));
+							v95 = U(fma(F(v89), F(v5), F(v95)));
+							v90 = U(F(v2) * F(v90));
+							v96 = U(fma(F(v87), F(v5), F(v96)));
+							v89 = U(fma(F(v95), uintBitsToFloat(0x3f333333u), F(v94)));
+							v90 = U(fma(F(v91), F(v1), F(v90)));
+							v91 = U(F(v93) * F(v92));
+							v91 = U(exp2(F(v91)));
+							v86 = U(fma(F(v91), F(v1), F(v86)));
+							v91 = U(F(v83) * F(v84));
+							v83 = U(F(v83) * F(v85));
+							v91 = U(exp2(F(v91)));
+							v83 = U(exp2(F(v83)));
+							v87 = U(fma(F(v0), F(v91), F(v90)));
+							v90 = U(F(v93) * F(v85));
+							v85 = U(F(v93) * F(v6));
+							v6 = U(F(v93) * F(v13));
+							v87 = U(fma(F(v83), F(v5), F(v87)));
+							v13 = U(exp2(F(v90)));
+							v6 = U(exp2(F(v6)));
+							v83 = U(fma(F(v87), uintBitsToFloat(0x3f333333u), F(v88)));
+							v88 = U(F(v93) * F(v9));
+							v9 = U(F(v93) * F(v11));
+							v11 = U(F(v93) * F(v84));
+							v6 = U(uintBitsToFloat(0x3f333333u) * F(v6));
+							v87 = U(F(v89) * F(v82));
+							v89 = U(F(v93) * F(v7));
+							v9 = U(exp2(F(v9)));
+							v11 = U(exp2(F(v11)));
+							v7 = U(F(v93) * F(v14));
+							v87 = U(fma(F(v83), F(v15), F(v87)));
+							v9 = U(F(v9) * F(v5));
+							v86 = U(fma(F(v11), F(v0), F(v86)));
+							v11 = U(exp2(F(v89)));
+							v7 = U(exp2(F(v7)));
+							v86 = U(fma(F(v13), F(v5), F(v86)));
+							v14 = U(uintBitsToFloat(0x3f333333u) * F(v11));
+							v11 = U(exp2(F(v88)));
+							v7 = U(F(v7) * F(v5));
+							v5 = U(F(v14) * F(v2));
+							v84 = U(uintBitsToFloat(0x3f333333u) * F(v11));
+							v11 = U(exp2(F(v85)));
+							v5 = U(fma(F(v1), F(v84), F(v5)));
+							v11 = U(uintBitsToFloat(0x3f333333u) * F(v11));
+							v13 = U(F(v2) * F(v11));
+							v2 = U(exp2(F(v12)));
+							v2 = U(uintBitsToFloat(0x3f333333u) * F(v2));
+							v13 = U(fma(F(v2), F(v1), F(v13)));
+							v1 = U(exp2(F(v10)));
+							v13 = U(fma(F(v3), F(v14), F(v13)));
+							v1 = U(uintBitsToFloat(0x3f333333u) * F(v1));
+							v13 = U(fma(F(v4), F(v84), F(v13)));
+							v5 = U(fma(F(v0), F(v1), F(v5)));
+							v13 = U(fma(F(v6), F(v0), F(v13)));
+							v0 = U(fma(F(v9), uintBitsToFloat(0x3f333333u), F(v5)));
+							v0 = U(fma(F(v3), F(v11), F(v0)));
+							v0 = U(fma(F(v4), F(v2), F(v0)));
+							v2 = U(uintBitsToFloat(0x3f333333u) * F(v9));
+							v3 = U(fma(F(v6), F(v8), F(v0)));
+							v0 = U(fma(F(v7), uintBitsToFloat(0x3f333333u), F(v13)));
+							v0 = U(fma(F(v8), F(v1), F(v0)));
+							v1 = U(uintBitsToFloat(0x3f333333u) * F(v7));
+							v0 = U(fma(2.000000, F(v2), F(v0)));
+							v3 = U(fma(2.000000, F(v1), F(v3)));
+							v2 = U(clamp(F(vcc_lo) * F(v16), 0.0, 1.0));
+							v0 = U(fma(F(v96), uintBitsToFloat(0x3f333333u), F(v0)));
+							v1 = U(fma(F(v86), uintBitsToFloat(0x3f333333u), F(v3)));
+							v3 = U(clamp(F(vcc_lo) * F(v87), 0.0, 1.0));
+							v0 = U(F(v0) * F(v82));
+							v0 = U(fma(F(v1), F(v15), F(v0)));
+							v13 = U(clamp(F(vcc_lo) * F(v0), 0.0, 1.0));
+						}
+					}
+					v1 = U(-1.000000 + F(v2));
+					vcc_lo = (s48 * 0x000000d0u);
+					v2 = U(-1.000000 + F(v3));
+					v3 = U(-1.000000 + F(v13));
+					{ uint _dyn = (vcc_lo >> 2u) + (76u >> 2u) + b12_dw;
+					  vcc_lo = LD(12, _dyn + 0u);
+					}
+					v0 = U(F(v80) * F(v81));
+					v4 = U(-1.000000 + F(vcc_lo));
+					v4 = U(fma(F(s70), F(v4), 1.000000));
+					v1 = U(fma(F(v4), F(v1), 1.000000));
+					v2 = U(fma(F(v4), F(v2), 1.000000));
+					v3 = U(fma(F(v4), F(v3), 1.000000));
+					v1 = U(-1.000000 + F(v1));
+					v2 = U(-1.000000 + F(v2));
+					v5 = U(-1.000000 + F(v3));
+					v3 = U(fma(F(v0), F(v1), F(v80)));
+					v4 = U(fma(F(v0), F(v2), F(v80)));
+					v80 = U(fma(F(v5), F(v0), F(v80)));
+				}
+			}
+			v5 = 0x3f800000u;
+			vcc_lo = bitfieldExtract(s49, 9, 2); scc = (vcc_lo != 0u);
+			scc = (vcc_lo > 0u);
+			if (scc) {
+				v1 = U(fma(F(s12), F(v58), F(s15)));
+				v2 = U(fma(F(s8), F(v58), F(s11)));
+				v5 = U(fma(F(s4), F(v58), F(s7)));
+				v6 = U(fma(F(s16), F(v58), F(s19)));
+				scc = (((s49 >> (7u & 31u)) & 1u) != 0u);
+				v7 = U(fma(F(s13), F(v59), F(v1)));
+				v0 = U(fma(F(s9), F(v59), F(v2)));
+				v1 = U(fma(F(s5), F(v59), F(v5)));
+				v6 = U(fma(F(s17), F(v59), F(v6)));
+				v7 = U(fma(F(s14), F(v60), F(v7)));
+				v0 = U(fma(F(s10), F(v60), F(v0)));
+				v1 = U(fma(F(s6), F(v60), F(v1)));
+				v6 = U(fma(F(s18), F(v60), F(v6)));
+				v5 = U(gmax(gmax(abs(F(v7)), abs(F(v1))), abs(F(v0))));
+				vcc_b = (flushf(F(v5)) > flushf(F(v6)));
+				v5 = (vcc_b ? 0u : 0x3f800000u);
+				if (scc) {
+					v6 = U(1.0 / flushf(F(v6)));
+					vcc_lo = (s48 * 0x000000d0u);
+					v2 = U(-0.500000 * F(v6));
+					{ uint _dyn = (vcc_lo >> 2u) + (112u >> 2u) + b12_dw;
+					  s16 = LD(12, _dyn + 0u);
+					  s17 = LD(12, _dyn + 1u);
+					  s18 = LD(12, _dyn + 2u);
+					  s19 = LD(12, _dyn + 3u);
+					}
+					v0 = U(fma(F(v2), F(v0), 0.500000));
+					v6 = U(F(s18) * F(v6));
+					v2 = U(fma(F(s19), F(v0), F(s17)));
+					v1 = U(fma(F(v6), F(v1), F(s18)));
+					v1 = U(fma(0.500000, F(v1), F(s16)));
+					{ vec4 _t = textureLod(sampler2D(IMG3_8, samplers[6]), vec2(F(v1), F(v2)), 0.0); v0 = U(_t.x); v1 = U(_t.y); v2 = U(_t.z); }
+					v77 = U(F(v0) * F(v77));
+					v78 = U(F(v78) * F(v1));
+					v79 = U(F(v79) * F(v2));
+				}
+			}
+			v0 = U(F(v5) * F(v77));
+			v1 = U(F(v5) * F(v78));
+			v2 = U(F(v5) * F(v79));
+			v0 = U(fma(F(v0), F(v3), F(v38)));
+			v1 = U(fma(F(v1), F(v4), F(v37)));
+			v2 = U(fma(F(v2), F(v80), F(v36)));
+		}
+		s68 = (s68 + 1u);
+		v38 = v0;
+		v37 = v1;
+		v36 = v2;
+	}
+
+	// ---- Section 5: Reflection Probe Loop ----
+	v3 = U(F(v22) - F(v73));
+	vcc_lo = 0xbee66666u;
+	v1 = U(F(vcc_lo) + F(s58));
+	v0 = lds_0;
+	s60 = LD(2, (3024u >> 2u) + b2_dw + 0u);
+	s20 = LD(2, (3036u >> 2u) + b2_dw + 0u);
+	v2 = lds_768;
+	v6 = U(gmax(uintBitsToFloat(0x3dcccccdu), F(v1)));
+	v1 = U(F(v33) - F(v72));
+	s2 = LD(2, (2940u >> 2u) + b2_dw + 0u);
+	s22 = (s59 << (2u & 31u));
+	v75 = 0x3f800000u;
+	v74 = 0u;
+	v4 = U(clamp(2.000000 * F(v0), 0.0, 1.0));
+	scc = (0u != s60);
+	v78 = v2;
+	vcc_b = scc;
+	v2 = U(F(v20) - F(v2));
+	v5 = U(F(s58) + F(v4));
+	{ uint _dyn = (s22 >> 2u) + (0u >> 2u) + b15_dw;
+	  s61 = LD(15, _dyn + 0u);
+	}
+	v12 = U(clamp(gmax(0.0, F(s2)), 0.0, 1.0));
+	v15 = 0u;
+	v16 = 0u;
+	v5 = U(fma(F(s58), (-(F(v4))), F(v5)));
+	v4 = (vcc_b ? s20 : v6);
+	s62 = uint(findLSB(s61));
+	s4 = LD(2, (32u >> 2u) + b2_dw + 0u);
+	s5 = LD(2, (32u >> 2u) + b2_dw + 1u);
+	s6 = LD(2, (32u >> 2u) + b2_dw + 2u);
+	s7 = LD(2, (32u >> 2u) + b2_dw + 3u);
+	s8 = LD(2, (32u >> 2u) + b2_dw + 4u);
+	s9 = LD(2, (32u >> 2u) + b2_dw + 5u);
+	s10 = LD(2, (32u >> 2u) + b2_dw + 6u);
+	s11 = LD(2, (32u >> 2u) + b2_dw + 7u);
+	v0 = U(1.000000 - F(v4));
+	v8 = U(clamp(gmax(0.0, F(v4)), 0.0, 1.0));
+	s12 = LD(2, (2764u >> 2u) + b2_dw + 0u);
+	v77 = U(F(v4) * F(v5));
+	v7 = U(clamp(gmax(0.0, F(v0)), 0.0, 1.0));
+	v6 = U(fma(F(s4), F(v4), 1.000000));
+	v5 = U(fma(-2.000000, F(v8), uintBitsToFloat(0x40400000u)));
+	v8 = U(F(v8) * F(v8));
+	v76 = U(1.000000 - F(s12));
+	v13 = U(log2(flushf(F(v6))));
+	v6 = U(sqrt(flushf(F(v7))));
+	v14 = U(F(v8) * F(v5));
+	v4 = U(F(v6) + F(v4));
+	v4 = U(F(v0) * F(v4));
+	v78 = U(fma(F(v4), F(v2), F(v78)));
+	v73 = U(fma(F(v4), F(v3), F(v73)));
+	v72 = U(fma(F(v4), F(v1), F(v72)));
+	while (true) {
+		v0 = 1u;
+		if (s61 == 0u) break;
+		vcc_lo = (s62 * 0x000000c0u);
+		{ uint _dyn = (vcc_lo >> 2u) + (12u >> 2u) + b16_dw;
+		  s44 = LD(16, _dyn + 0u);
+		}
+		vcc_lo = bitfieldExtract(s44, 14, 2); scc = (vcc_lo != 0u);
+		scc = (1u != vcc_lo);
+		if (!scc) {
+			vcc_lo = bitfieldExtract(s44, 16, 2); scc = (vcc_lo != 0u);
+			vcc_lo = (s62 * 0x000000c0u);
+			{ uint _dyn = (vcc_lo >> 2u) + (16u >> 2u) + b16_dw;
+			  s12 = LD(16, _dyn + 0u);
+			  s13 = LD(16, _dyn + 1u);
+			  s14 = LD(16, _dyn + 2u);
+			  s15 = LD(16, _dyn + 3u);
+			  s16 = LD(16, _dyn + 4u);
+			  s17 = LD(16, _dyn + 5u);
+			  s18 = LD(16, _dyn + 6u);
+			  s19 = LD(16, _dyn + 7u);
+			}
+			{ uint _dyn = (vcc_lo >> 2u) + (48u >> 2u) + b16_dw;
+			  s24 = LD(16, _dyn + 0u);
+			  s25 = LD(16, _dyn + 1u);
+			  s26 = LD(16, _dyn + 2u);
+			  s27 = LD(16, _dyn + 3u);
+			}
+			{ uint _dyn = (vcc_lo >> 2u) + (80u >> 2u) + b16_dw;
+			  s28 = LD(16, _dyn + 0u);
+			  s29 = LD(16, _dyn + 1u);
+			  s30 = LD(16, _dyn + 2u);
+			  s31 = LD(16, _dyn + 3u);
+			}
+			if (scc) {
+				v1 = U(fma(F(s14), F(v60), F(s15)));
+				v2 = U(fma(F(s18), F(v60), F(s19)));
+				v3 = U(fma(F(s26), F(v60), F(s27)));
+				v4 = U(F(s14) * F(v72));
+				v5 = U(F(s18) * F(v72));
+				v6 = U(F(s26) * F(v72));
+				v80 = U(fma(F(s13), F(v59), F(v1)));
+				v81 = U(fma(F(s17), F(v59), F(v2)));
+				v79 = U(fma(F(s25), F(v59), F(v3)));
+				v3 = U(fma(F(s13), F(v73), F(v4)));
+				v0 = U(fma(F(s17), F(v73), F(v5)));
+				v6 = U(fma(F(s25), F(v73), F(v6)));
+				v4 = 0x3f800000u;
+				v7 = 1u;
+				v80 = U(fma(F(s12), F(v58), F(v80)));
+				v81 = U(fma(F(s16), F(v58), F(v81)));
+				v1 = U(fma(F(s24), F(v78), F(v6)));
+				v79 = U(fma(F(s24), F(v58), F(v79)));
+				v3 = U(fma(F(s12), F(v78), F(v3)));
+				v0 = U(fma(F(s16), F(v78), F(v0)));
+				s17 = (s44 & 1u); scc = (s17 != 0u);
+				if (scc) {
+					v5 = U(1.0 / flushf(F(v1)));
+					vcc_lo = (s62 * 0x000000c0u);
+					v4 = U(1.0 / flushf(F(v0)));
+					v2 = U(1.0 / flushf(F(v3)));
+					{ uint _dyn = (vcc_lo >> 2u) + (112u >> 2u) + b16_dw;
+					  s12 = LD(16, _dyn + 0u);
+					  s13 = LD(16, _dyn + 1u);
+					  s14 = LD(16, _dyn + 2u);
+					  s15 = LD(16, _dyn + 3u);
+					}
+					vcc_b = (flushf(0.0) < flushf(F(v1)));
+					v7 = (vcc_b ? s14 : (s14 ^ 0x80000000u)); // RDNA 0x3650 s14.neg, s14
+					vcc_b = (flushf(0.0) < flushf(F(v0)));
+					v7 = U(F(v7) - F(v79));
+					v8 = (vcc_b ? s13 : (s13 ^ 0x80000000u)); // RDNA 0x3660 s13.neg, s13
+					vcc_b = (flushf(0.0) < flushf(F(v3)));
+					v5 = U(F(v5) * F(v7));
+					v8 = U(F(v8) - F(v81));
+					v6 = (vcc_b ? s12 : (s12 ^ 0x80000000u)); // RDNA 0x3674 s12.neg, s12
+					v4 = U(F(v4) * F(v8));
+					v6 = U(F(v6) - F(v80));
+					v2 = U(F(v2) * F(v6));
+					v4 = U(gmin(gmin(F(v5), F(v2)), F(v4)));
+					vcc_b = (flushf(0.0) <= flushf(F(v4)));
+					v7 = (vcc_b ? 1u : 0u);
+				}
+				v6 = 0u;
+				v5 = 0u;
+				v2 = 0u;
+				if (v7 != 0u) {
+					v7 = U(F(v80) - F(s28));
+					v6 = U(F(v81) - F(s29));
+					scc = (0u != s17);
+					v5 = U(F(v79) - F(s30));
+					vcc_b = scc;
+					v7 = U(fma(F(v3), F(v4), F(v7)));
+					v2 = (vcc_b ? v14 : 0x3f800000u);
+					v83 = U(fma(F(v4), F(v0), F(v6)));
+					v5 = U(fma(F(v1), F(v4), F(v5)));
+					s24 = bitfieldExtract(s44, 4, 8); scc = (s24 != 0u);
+					v8 = U(F(v3) - F(v7));
+					v3 = U(F(v7) * F(v7));
+					v0 = U(F(v0) - F(v83));
+					v1 = U(F(v1) - F(v5));
+					v82 = U(fma(F(v2), F(v8), F(v7)));
+					v3 = U(fma(F(v83), F(v83), F(v3)));
+					v83 = U(fma(F(v0), F(v2), F(v83)));
+					v84 = U(fma(F(v2), F(v1), F(v5)));
+					v0 = U(F(v82) * F(v82));
+					v3 = U(fma(F(v5), F(v5), F(v3)));
+					v0 = U(fma(F(v83), F(v83), F(v0)));
+					v1 = U(inversesqrt(flushf(F(v3))));
+					v0 = U(fma(F(v84), F(v84), F(v0)));
+					v3 = U(F(v4) * F(v1));
+					v1 = U(inversesqrt(flushf(F(v0))));
+					v85 = U(F(v3) * F(v77));
+					v3 = U(fma((-(F(v3))), F(v77), F(v77)));
+					v86 = U(F(v1) * F(v82));
+					v87 = U(F(v1) * F(v83));
+					v88 = U(F(v1) * F(v84));
+					v85 = U(fma(F(v3), F(v2), F(v85)));
+					{ float _g; vec3 _r0, _r1, _r2, _r3, _r4;
+					  evalHairBSDF(vec3(F(v86), F(v87), F(v88)), hctx, _g, _r0, _r1, _r2, _r3, _r4);
+					  v5 = U(_g); v9 = U(_r0.x); v8 = U(_r0.y); v10 = U(_r0.z);
+					  v1 = U(_r1.x); v11 = U(_r1.y); v91 = U(_r1.z);
+					  v2 = U(_r2.x); v7 = U(_r2.y); v6 = U(_r2.z);
+					  v3 = U(_r3.x); v0 = U(_r3.y); v4 = U(_r3.z);
+					  v93 = U(_r4.x); v92 = U(_r4.y); v94 = U(_r4.z); }
+					v89 = 0x3f800000u;
+					scc = (0u == s74);
+					if (!scc) {
+						v90 = U((-(F(s42))) * F(v86));
+						v89 = U((-(F(s40))) * F(v87));
+						v90 = U(((fma(F(s40), F(v88), F(v90))) * 2.0));
+						v89 = U(((fma(F(s41), F(v86), F(v89))) * 2.0));
+						v96 = U(fma(F(s43), F(v90), F(v87)));
+						v97 = U(fma(F(s43), F(v89), F(v88)));
+						v88 = U((-(F(s41))) * F(v88));
+						v97 = U(fma((-(F(s40))), F(v90), F(v97)));
+						v88 = U(((fma(F(s42), F(v87), F(v88))) * 2.0));
+						v87 = U(fma(F(s43), F(v88), F(v86)));
+						v86 = U(fma((-(F(s42))), F(v88), F(v96)));
+						v97 = U(fma(F(s41), F(v88), F(v97)));
+						v87 = U(fma((-(F(s41))), F(v89), F(v87)));
+						v86 = U(fma(F(s40), F(v89), F(v86)));
+						v87 = U(fma(F(s42), F(v90), F(v87)));
+						v86 = U(F(v86) * F(v23));
+						v86 = U(fma(F(v24), F(v97), F(v86)));
+						v86 = U(fma(F(v25), F(v87), F(v86)));
+						v89 = U(fma(F(v86), uintBitsToFloat(0x3efa2a2cu), F(v18)));
+					}
+					v86 = U(F(v93) + F(v9));
+					v87 = U(F(v92) + F(v8));
+					v9 = U(cube_ma(F(v82), F(v83), F(v84)));
+					v85 = U(fma(F(s4), F(v85), 1.000000));
+					v86 = U(F(v86) + F(v1));
+					v11 = U(F(v87) + F(v11));
+					vcc_lo = (s62 * 0x000000c0u);
+					v87 = U(log2(flushf(F(v85))));
+					v85 = U(cube_sc(F(v82), F(v83), F(v84)));
+					v2 = U(F(v86) + F(v2));
+					{ uint _dyn = (vcc_lo >> 2u) + (96u >> 2u) + b16_dw;
+					  s32 = LD(16, _dyn + 0u);
+					  s33 = LD(16, _dyn + 1u);
+					  s34 = LD(16, _dyn + 2u);
+					  s35 = LD(16, _dyn + 3u);
+					}
+					v8 = U(clamp(gmax(0.0, F(v89)), 0.0, 1.0));
+					v10 = U(F(v94) + F(v10));
+					v7 = U(F(v11) + F(v7));
+					v11 = U(cube_tc(F(v82), F(v83), F(v84)));
+					vcc_b = (flushf(F(v81)) < flushf((-(F(s33)))));
+					s28_b = (flushf(F(v80)) < flushf((-(F(s32)))));
+					s48_b = (flushf(F(v79)) < flushf((-(F(s34)))));
+					v10 = U(F(v10) + F(v91));
+					s50_b = (flushf(F(s32)) < flushf(F(v80)));
+					v7 = U(F(v7) + F(v0));
+					v0 = U((-(F(s34))) + (-(F(v79))));
+					s58_b = (flushf(F(s34)) < flushf(F(v79)));
+					v10 = U(F(v10) + F(v6));
+					v6 = U(F(v2) + F(v3));
+					v2 = U(1.0 / flushf(abs(F(v9))));
+					v3 = U(cube_id(F(v82), F(v83), F(v84)));
+					v9 = U((-(F(s33))) + (-(F(v81))));
+					v83 = U((-(F(s32))) + (-(F(v80))));
+					v82 = U(F(v80) - F(s32));
+					v84 = U(fma(F(v85), F(v2), uintBitsToFloat(0x3fc00000u)));
+					v85 = U(fma(F(v11), F(v2), uintBitsToFloat(0x3fc00000u)));
+					v11 = U(float(s24));
+					v9 = U(F(v9) * F(v9));
+					scc = (0u != s74);
+					v4 = U(F(v10) + F(v4));
+					v86 = U(fma(F(v11), uintBitsToFloat(0x41000000u), F(v3)));
+					v10 = U(F(v81) - F(s33));
+					v80 = (vcc_b ? v9 : 0u);
+					s32_b = (flushf(F(s33)) < flushf(F(v81)));
+					v9 = U(F(v79) - F(s34));
+					{ vec4 _t = SAMPLE_CUBE_ARRAY(IMG4_2, samplers[0], F(v84), F(v85), F(v86), F(v87)); v11 = U(_t.x); } // swapped: RDNA T# off160 = scalar, off128 = colour
+					vcc_b = scc;
+					v81 = U(fma(F(v83), F(v83), F(v80)));
+					v80 = (s28_b ? v81 : v80);
+					v81 = U(F(v76) + F(v8));
+					v83 = U(fma(F(v0), F(v0), F(v80)));
+					{ vec4 _t = SAMPLE_CUBE_ARRAY(IMG4_3, samplers[0], F(v84), F(v85), F(v86), F(v87)); v0 = U(_t.x); v1 = U(_t.y); v2 = U(_t.z); v3 = U(_t.w); } // swapped: RDNA T# off160 = scalar, off128 = colour
+					v81 = U(fma(F(v76), (-(F(v8))), F(v81)));
+					v79 = (s48_b ? v83 : v80);
+					v8 = (vcc_b ? v81 : v8);
+					v81 = U(fma(F(v82), F(v82), F(v79)));
+					v80 = U(F(v8) * F(v5));
+					v79 = (s50_b ? v81 : v79);
+					v5 = U(clamp(fma(F(v8), F(v6), F(v80)), 0.0, 1.0));
+					v6 = U(clamp(fma(F(v8), F(v7), F(v80)), 0.0, 1.0));
+					v80 = U(clamp(fma(F(v4), F(v8), F(v80)), 0.0, 1.0));
+					v7 = U(fma(F(v10), F(v10), F(v79)));
+					v7 = (s32_b ? v7 : v79);
+					v8 = U(fma(F(v9), F(v9), F(v7)));
+					v7 = (s58_b ? v8 : v7);
+					v7 = U(sqrt(flushf(F(v7))));
+					v8 = U(clamp(fma((-(F(s31))), F(v7), 1.000000), 0.0, 1.0));
+					v7 = U(F(v8) * F(v8));
+					v8 = U(fma(-2.000000, F(v8), uintBitsToFloat(0x40400000u)));
+					v7 = U(F(s35) * F(v7));
+					v7 = U(F(v7) * F(v8));
+					v0 = U(F(v0) * F(v75));
+					v1 = U(F(v75) * F(v1));
+					v2 = U(F(v75) * F(v2));
+					v3 = U(F(v11) * (-(F(v3))));
+					v0 = U(F(s9) * F(v0));
+					v1 = U(F(s9) * F(v1));
+					v2 = U(F(s9) * F(v2));
+					v3 = U(clamp(fma(F(v3), F(v7), 1.000000), 0.0, 1.0));
+					v0 = U(F(v0) * F(v5));
+					v1 = U(F(v1) * F(v6));
+					v2 = U(F(v2) * F(v80));
+					v75 = U(F(v75) * F(v3));
+					v6 = U(F(v0) * F(v7));
+					v5 = U(F(v1) * F(v7));
+					v2 = U(F(v2) * F(v7));
+				}
+			} else {
+				v0 = 0x3f800000u;
+				vcc_lo = (s62 * 0x000000c0u);
+				vcc_hi = (s44 & 1u); scc = (vcc_hi != 0u);
+				{ uint _dyn = (vcc_lo >> 2u) + (64u >> 2u) + b16_dw;
+				  s20 = LD(16, _dyn + 0u);
+				  s21 = LD(16, _dyn + 1u);
+				  s22 = LD(16, _dyn + 2u);
+				  s23 = LD(16, _dyn + 3u);
+				}
+				{ uint _dyn = (vcc_lo >> 2u) + (0u >> 2u) + b16_dw;
+				  s10 = LD(16, _dyn + 0u);
+				  s11 = LD(16, _dyn + 1u);
+				}
+				{ uint _dyn = (vcc_lo >> 2u) + (8u >> 2u) + b16_dw;
+				  s2 = LD(16, _dyn + 0u);
+				}
+				v79 = U(F(s20) + F(s22));
+				if (scc) {
+					v3 = U(F(v58) - F(s10));
+					v0 = U(F(v59) - F(s11));
+					v1 = U(F(v60) - F(s2));
+					v2 = U(F(v78) * F(v3));
+					v3 = U(F(v3) * F(v3));
+					v4 = U(fma(F(v73), F(v0), F(v2)));
+					v0 = U(fma(F(v0), F(v0), F(v3)));
+					v4 = U(fma(F(v1), F(v72), F(v4)));
+					v0 = U(fma(F(v1), F(v1), F(v0)));
+					v1 = U(2.000000 * F(v4));
+					v0 = U(fma((-(F(v79))), F(v79), F(v0)));
+					v1 = U(F(v1) * F(v1));
+					v1 = U(fma(-4.000000, F(v0), F(v1)));
+					v1 = U(gmax(0.0, F(v1)));
+					v0 = U(sqrt(flushf(F(v1))));
+					v0 = U(fma(-2.000000, F(v4), F(v0)));
+					v0 = U(0.500000 * abs(F(v0)));
+				}
+				v4 = U(F(s15) - F(s28));
+				v5 = U(F(s14) * F(v72));
+				v6 = U(F(s19) - F(s29));
+				v3 = U(F(s18) * F(v72));
+				v2 = U(F(s27) - F(s30));
+				v7 = U(fma(F(s14), F(v60), F(v4)));
+				v1 = U(fma(F(s13), F(v73), F(v5)));
+				v6 = U(fma(F(s18), F(v60), F(v6)));
+				v8 = U(F(s26) * F(v72));
+				v3 = U(fma(F(s17), F(v73), F(v3)));
+				v7 = U(fma(F(s13), F(v59), F(v7)));
+				v2 = U(fma(F(s26), F(v60), F(v2)));
+				v1 = U(fma(F(s12), F(v78), F(v1)));
+				v6 = U(fma(F(s17), F(v59), F(v6)));
+				v3 = U(fma(F(s16), F(v78), F(v3)));
+				v4 = U(fma(F(s12), F(v58), F(v7)));
+				v7 = U(fma(F(s25), F(v59), F(v2)));
+				v8 = U(fma(F(s25), F(v73), F(v8)));
+				v5 = U(fma(F(s16), F(v58), F(v6)));
+				scc = (0u != vcc_hi);
+				v4 = U(fma(F(v1), F(v0), F(v4)));
+				vcc_b = scc;
+				v6 = U(fma(F(s24), F(v58), F(v7)));
+				v2 = (vcc_b ? v14 : 0x3f800000u);
+				v5 = U(fma(F(v3), F(v0), F(v5)));
+				v1 = U(F(v1) - F(v4));
+				v8 = U(fma(F(s24), F(v78), F(v8)));
+				s20 = bitfieldExtract(s44, 4, 8); scc = (s20 != 0u);
+				v3 = U(F(v3) - F(v5));
+				v80 = U(fma(F(v2), F(v1), F(v4)));
+				v6 = U(fma(F(v8), F(v0), F(v6)));
+				v81 = U(fma(F(v2), F(v3), F(v5)));
+				v0 = U(F(v80) * F(v80));
+				v3 = U(F(v8) - F(v6));
+				v0 = U(fma(F(v81), F(v81), F(v0)));
+				v82 = U(fma(F(v2), F(v3), F(v6)));
+				v0 = U(fma(F(v82), F(v82), F(v0)));
+				v0 = U(inversesqrt(flushf(F(v0))));
+				v83 = U(F(v0) * F(v80));
+				v85 = U(F(v0) * F(v81));
+				v84 = U(F(v0) * F(v82));
+				{ float _g; vec3 _r0, _r1, _r2, _r3, _r4;
+				  evalHairBSDF(vec3(F(v83), F(v85), F(v84)), hctx, _g, _r0, _r1, _r2, _r3, _r4);
+				  v5 = U(_g); v11 = U(_r0.x); v88 = U(_r0.y); v89 = U(_r0.z);
+				  v9 = U(_r1.x); v8 = U(_r1.y); v10 = U(_r1.z);
+				  v0 = U(_r2.x); v1 = U(_r2.y); v2 = U(_r2.z);
+				  v7 = U(_r3.x); v4 = U(_r3.y); v6 = U(_r3.z);
+				  v90 = U(_r4.x); v91 = U(_r4.y); v3 = U(_r4.z); }
+				v87 = 0x3f800000u;
+				scc = (0u == s74);
+				if (!scc) {
+					v86 = U((-(F(s42))) * F(v83));
+					v87 = U((-(F(s41))) * F(v84));
+					v92 = U((-(F(s40))) * F(v85));
+					v86 = U(((fma(F(s40), F(v84), F(v86))) * 2.0));
+					v87 = U(((fma(F(s42), F(v85), F(v87))) * 2.0));
+					v92 = U(((fma(F(s41), F(v83), F(v92))) * 2.0));
+					v85 = U(fma(F(s43), F(v86), F(v85)));
+					v83 = U(fma(F(s43), F(v87), F(v83)));
+					v84 = U(fma(F(s43), F(v92), F(v84)));
+					v85 = U(fma((-(F(s42))), F(v87), F(v85)));
+					v83 = U(fma((-(F(s41))), F(v92), F(v83)));
+					v84 = U(fma((-(F(s40))), F(v86), F(v84)));
+					v85 = U(fma(F(s40), F(v92), F(v85)));
+					v83 = U(fma(F(s42), F(v86), F(v83)));
+					v84 = U(fma(F(s41), F(v87), F(v84)));
+					v85 = U(F(v85) * F(v23));
+					v85 = U(fma(F(v24), F(v84), F(v85)));
+					v85 = U(fma(F(v25), F(v83), F(v85)));
+					v87 = U(fma(F(v85), uintBitsToFloat(0x3efa2a2cu), F(v18)));
+				}
+				v86 = U(F(v59) - F(s11));
+				v11 = U(F(v90) + F(v11));
+				v3 = U(F(v3) + F(v89));
+				v89 = U(cube_sc(F(v80), F(v81), F(v82)));
+				v85 = U(F(v58) - F(s10));
+				v3 = U(F(v3) + F(v10));
+				v84 = U(F(v60) - F(s2));
+				v83 = U(clamp(gmax(0.0, F(v87)), 0.0, 1.0));
+				v87 = U(cube_ma(F(v80), F(v81), F(v82)));
+				v92 = U(F(v85) * F(v85));
+				v85 = U(F(v91) + F(v88));
+				scc = (0u != s74);
+				v88 = U(F(v76) + F(v83));
+				v92 = U(fma(F(v86), F(v86), F(v92)));
+				v86 = U(1.0 / flushf(abs(F(v87))));
+				v87 = U(cube_tc(F(v80), F(v81), F(v82)));
+				v80 = U(cube_id(F(v80), F(v81), F(v82)));
+				v81 = U(float(s20));
+				v92 = U(fma(F(v84), F(v84), F(v92)));
+				v84 = U(F(v11) + F(v9));
+				v10 = U(fma(F(v87), F(v86), uintBitsToFloat(0x3fc00000u)));
+				v85 = U(F(v85) + F(v8));
+				v8 = U(fma(F(v89), F(v86), uintBitsToFloat(0x3fc00000u)));
+				v11 = U(fma(F(v81), uintBitsToFloat(0x41000000u), F(v80)));
+				v9 = U(sqrt(flushf(F(v92))));
+				v88 = U(fma(F(v76), (-(F(v83))), F(v88)));
+				vcc_b = scc;
+				v80 = U(F(v85) + F(v1));
+				v86 = U(F(v79) - F(v9));
+				v9 = (vcc_b ? v88 : v83);
+				vcc_lo = (s62 * 0x000000c0u);
+				v79 = U(F(v84) + F(v0));
+				v83 = U(F(v3) + F(v2));
+				v81 = U(clamp(F(s21) * F(v86), 0.0, 1.0));
+				{ uint _dyn = (vcc_lo >> 2u) + (136u >> 2u) + b16_dw;
+				  vcc_lo = LD(16, _dyn + 0u);
+				}
+				v85 = U(F(v9) * F(v5));
+				v5 = U(F(v79) + F(v7));
+				v82 = U(F(v81) * F(v81));
+				{ vec4 _t = SAMPLE_CUBE_ARRAY(IMG4_3, samplers[0], F(v8), F(v10), F(v11), F(v13)); v0 = U(_t.x); v1 = U(_t.y); v2 = U(_t.z); v3 = U(_t.w); } // swapped: RDNA T# off160 = scalar, off128 = colour
+				{ vec4 _t = SAMPLE_CUBE_ARRAY(IMG4_2, samplers[0], F(v8), F(v10), F(v11), F(v13)); v8 = U(_t.x); } // swapped: RDNA T# off160 = scalar, off128 = colour
+				v81 = U(fma(-2.000000, F(v81), uintBitsToFloat(0x40400000u)));
+				v4 = U(F(v80) + F(v4));
+				v84 = U(F(vcc_lo) * F(v82));
+				v6 = U(F(v83) + F(v6));
+				v5 = U(clamp(fma(F(v9), F(v5), F(v85)), 0.0, 1.0));
+				v4 = U(clamp(fma(F(v9), F(v4), F(v85)), 0.0, 1.0));
+				v10 = U(F(v84) * F(v81));
+				v6 = U(clamp(fma(F(v9), F(v6), F(v85)), 0.0, 1.0));
+				v82 = U(F(v0) * F(v75));
+				v1 = U(F(v75) * F(v1));
+				v7 = U(F(v75) * F(v2));
+				v3 = U(F(v8) * (-(F(v3))));
+				v8 = U(F(s9) * F(v82));
+				v1 = U(F(s9) * F(v1));
+				v7 = U(F(s9) * F(v7));
+				v3 = U(clamp(fma(F(v3), F(v10), 1.000000), 0.0, 1.0));
+				v5 = U(F(v8) * F(v5));
+				v1 = U(F(v1) * F(v4));
+				v0 = U(F(v7) * F(v6));
+				v75 = U(F(v75) * F(v3));
+				v6 = U(F(v5) * F(v10));
+				v5 = U(F(v1) * F(v10));
+				v2 = U(F(v0) * F(v10));
+			}
+			v74 = U(F(v74) + F(v6));
+			v15 = U(F(v15) + F(v5));
+			v16 = U(F(v16) + F(v2));
+		}
+		vcc_b = (flushf(F(v75)) <= flushf(F(v12)));
+		v0 = 0u;
+		if (vcc_b) break;
+		vcc_lo = (1u << (s62 & 31u));
+		s61 = (s61 ^ vcc_lo);
+		s62 = uint(findLSB(s61));
+	}
+
+	} // end if (lane_active) for Sections 1..5
+
+	// ---- Section 6: Global Cubemap / Skylight IBL (RDNA 0x47b4..0x47d0 wave64 any(v0 != 0)) ----
+	if (gl_LocalInvocationIndex == 0u) wg_any_ibl = 0u;
+	barrier();
+	if (lane_active && (v0 != 0u)) atomicOr(wg_any_ibl, 1u);
+	barrier();
+	if (lane_active) {
+	v0 = 0u;
+	v1 = 0u;
+	v2 = 0u;
+	scc = (wg_any_ibl != 0u);
+	if (scc) {
+		v0 = U(F(v78) * F(v78));
+		v0 = U(fma(F(v73), F(v73), F(v0)));
+		v0 = U(fma(F(v72), F(v72), F(v0)));
+		v0 = U(inversesqrt(flushf(F(v0))));
+		v58 = U(F(v0) * F(v78));
+		v60 = U(F(v0) * F(v73));
+		v59 = U(F(v0) * F(v72));
+		{ float _g; vec3 _r0, _r1, _r2, _r3, _r4;
+		  evalHairBSDF(vec3(F(v58), F(v60), F(v59)), hctx, _g, _r0, _r1, _r2, _r3, _r4);
+		  v4 = U(_g); v13 = U(_r0.x); v14 = U(_r0.y); v0 = U(_r0.z);
+		  v8 = U(_r1.x); v5 = U(_r1.y); v9 = U(_r1.z);
+		  v10 = U(_r2.x); v6 = U(_r2.y); v11 = U(_r2.z);
+		  v12 = U(_r3.x); v7 = U(_r3.y); v3 = U(_r3.z);
+		  v2 = U(_r4.x); v81 = U(_r4.y); v1 = U(_r4.z); }
+		v79 = 0x3f800000u;
+		scc = (0u == s74);
+		if (!scc) {
+			v79 = U((-(F(s42))) * F(v58));
+			v80 = U((-(F(s41))) * F(v59));
+			v82 = U((-(F(s40))) * F(v60));
+			v79 = U(((fma(F(s40), F(v59), F(v79))) * 2.0));
+			v80 = U(((fma(F(s42), F(v60), F(v80))) * 2.0));
+			v82 = U(((fma(F(s41), F(v58), F(v82))) * 2.0));
+			v60 = U(fma(F(s43), F(v79), F(v60)));
+			v58 = U(fma(F(s43), F(v80), F(v58)));
+			v59 = U(fma(F(s43), F(v82), F(v59)));
+			v60 = U(fma((-(F(s42))), F(v80), F(v60)));
+			v58 = U(fma((-(F(s41))), F(v82), F(v58)));
+			v59 = U(fma((-(F(s40))), F(v79), F(v59)));
+			v60 = U(fma(F(s40), F(v82), F(v60)));
+			v58 = U(fma(F(s42), F(v79), F(v58)));
+			v59 = U(fma(F(s41), F(v80), F(v59)));
+			v60 = U(F(v60) * F(v23));
+			v60 = U(fma(F(v24), F(v59), F(v60)));
+			v60 = U(fma(F(v25), F(v58), F(v60)));
+			v79 = U(fma(F(v60), uintBitsToFloat(0x3efa2a2cu), F(v18)));
+		}
+		v58 = U(cube_ma(F(v78), F(v73), F(v72)));
+		v80 = U(cube_sc(F(v78), F(v73), F(v72)));
+		v60 = U(cube_tc(F(v78), F(v73), F(v72)));
+		v77 = U(fma(F(s5), F(v77), 1.000000));
+		v84 = U(cube_id(F(v78), F(v73), F(v72)));
+		v78 = U(1.0 / flushf(abs(F(v58))));
+		v85 = U(log2(flushf(F(v77))));
+		v58 = U(clamp(gmax(0.0, F(v79)), 0.0, 1.0));
+		v82 = U(fma(F(v80), F(v78), uintBitsToFloat(0x3fc00000u)));
+		v83 = U(fma(F(v60), F(v78), uintBitsToFloat(0x3fc00000u)));
+		v13 = U(F(v2) + F(v13));
+		v14 = U(F(v81) + F(v14));
+		v59 = U(F(v76) + F(v58));
+		v78 = U(F(v1) + F(v0));
+		{ vec4 _t = SAMPLE_CUBE_ARRAY(IMG4_4, samplers[0], F(v82), F(v83), F(v84), F(v85)); v0 = U(_t.x); v1 = U(_t.y); v2 = U(_t.z); }
+		v8 = U(F(v13) + F(v8));
+		v14 = U(F(v14) + F(v5));
+		v59 = U(fma(F(v76), (-(F(v58))), F(v59)));
+		v9 = U(F(v78) + F(v9));
+		scc = (0u != s74);
+		v8 = U(F(v8) + F(v10));
+		vcc_b = scc;
+		v6 = U(F(v14) + F(v6));
+		v5 = (vcc_b ? v59 : v58);
+		v9 = U(F(v9) + F(v11));
+		v8 = U(F(v8) + F(v12));
+		v6 = U(F(v6) + F(v7));
+		v4 = U(F(v5) * F(v4));
+		v7 = U(F(v9) + F(v3));
+		v3 = U(clamp(fma(F(v5), F(v8), F(v4)), 0.0, 1.0));
+		v6 = U(clamp(fma(F(v5), F(v6), F(v4)), 0.0, 1.0));
+		v4 = U(clamp(fma(F(v7), F(v5), F(v4)), 0.0, 1.0));
+		v0 = U(F(v75) * F(v0));
+		v1 = U(F(v75) * F(v1));
+		v2 = U(F(v75) * F(v2));
+		v0 = U(F(v0) * F(v3));
+		v1 = U(F(v1) * F(v6));
+		v2 = U(F(v2) * F(v4));
+	}
+	v3 = U(F(s36) * F(v20));
+	v74 = U(fma(F(s9), F(v0), F(v74)));
+	v0 = v20;
+	v15 = U(fma(F(s9), F(v1), F(v15)));
+	v4 = U(fma(F(s37), F(v22), F(v3)));
+	vcc_lo = LD(2, (160u >> 2u) + b2_dw + 0u);
+	vcc_hi = LD(2, (160u >> 2u) + b2_dw + 1u);
+	v1 = v22;
+	v16 = U(fma(F(s9), F(v2), F(v16)));
+	v2 = v33;
+	v4 = U(fma(F(s38), F(v33), F(v4)));
+
+	// ---- Section 7: Directional Sun Hair BSDF, Ambient, Emissive & Store ----
+	if (flushf(F(vcc_lo)) > flushf(F(v4))) {
+		v3 = U(fma(F(s36), (-(F(v4))), F(v20)));
+		v0 = U(fma(F(s37), (-(F(v4))), F(v22)));
+		v1 = U(fma(F(s38), (-(F(v4))), F(v33)));
+		v7 = U(F(s36) * F(vcc_lo));
+		v4 = U(F(vcc_lo) * F(s37));
+		v6 = U(F(v3) * F(v3));
+		v2 = U(F(vcc_lo) * F(s38));
+		v6 = U(fma(F(v0), F(v0), F(v6)));
+		v6 = U(fma(F(v1), F(v1), F(v6)));
+		v6 = U(inversesqrt(flushf(F(v6))));
+		v6 = U(F(vcc_hi) * F(v6));
+		v7 = U(fma(F(v3), F(v6), F(v7)));
+		v4 = U(fma(F(v0), F(v6), F(v4)));
+		v2 = U(fma(F(v1), F(v6), F(v2)));
+		v0 = U(F(v7) * F(v7));
+		v0 = U(fma(F(v4), F(v4), F(v0)));
+		v0 = U(fma(F(v2), F(v2), F(v0)));
+		v5 = U(inversesqrt(flushf(F(v0))));
+		v0 = U(F(v5) * F(v7));
+		v1 = U(F(v5) * F(v4));
+		v2 = U(F(v5) * F(v2));
+	}
+	v3 = U(F(v0) * F(v0));
+	v3 = U(fma(F(v1), F(v1), F(v3)));
+	v3 = U(fma(F(v2), F(v2), F(v3)));
+	v3 = U(inversesqrt(flushf(F(v3))));
+	v59 = U(F(v3) * F(v0));
+	v60 = U(F(v3) * F(v1));
+	v72 = U(F(v3) * F(v2));
+	{ float _g; vec3 _r0, _r1, _r2, _r3, _r4;
+	  evalHairBSDF(vec3(F(v59), F(v60), F(v72)), hctx, _g, _r0, _r1, _r2, _r3, _r4);
+	  v6 = U(_g); v4 = U(_r0.x); v5 = U(_r0.y); v0 = U(_r0.z);
+	  v7 = U(_r1.x); v8 = U(_r1.y); v1 = U(_r1.z);
+	  v9 = U(_r2.x); v10 = U(_r2.y); v2 = U(_r2.z);
+	  v11 = U(_r3.x); v12 = U(_r3.y); v3 = U(_r3.z);
+	  v14 = U(_r4.x); v26 = U(_r4.y); v13 = U(_r4.z); }
+	v46 = lds_256;
+	v53 = lds_512;
+	scc = (0u != s39);
+	if (!scc) {
+		v27 = 0x3f800000u;
+		scc = (0u == s74);
+		if (!scc) {
+			v27 = U((-(F(s42))) * F(v59));
+			v28 = U((-(F(s41))) * F(v72));
+			v29 = U((-(F(s40))) * F(v60));
+			v27 = U(((fma(F(s40), F(v72), F(v27))) * 2.0));
+			v28 = U(((fma(F(s42), F(v60), F(v28))) * 2.0));
+			v29 = U(((fma(F(s41), F(v59), F(v29))) * 2.0));
+			v60 = U(fma(F(s43), F(v27), F(v60)));
+			v59 = U(fma(F(s43), F(v28), F(v59)));
+			v72 = U(fma(F(s43), F(v29), F(v72)));
+			v60 = U(fma((-(F(s42))), F(v28), F(v60)));
+			v59 = U(fma((-(F(s41))), F(v29), F(v59)));
+			v72 = U(fma((-(F(s40))), F(v27), F(v72)));
+			v60 = U(fma(F(s40), F(v29), F(v60)));
+			v59 = U(fma(F(s42), F(v27), F(v59)));
+			v72 = U(fma(F(s41), F(v28), F(v72)));
+			v27 = U(F(v60) * F(v23));
+			v27 = U(fma(F(v24), F(v72), F(v27)));
+			v27 = U(fma(F(v25), F(v59), F(v27)));
+			v27 = U(fma(F(v27), uintBitsToFloat(0x3efa2a2cu), F(v18)));
+		}
+		v27 = U(clamp(gmax(0.0, F(v27)), 0.0, 1.0));
+		v6 = U(F(v6) * F(v27));
+		v11 = U(F(v11) * F(v27));
+		v12 = U(F(v12) * F(v27));
+		v3 = U(F(v3) * F(v27));
+		v9 = U(F(v9) * F(v27));
+		v10 = U(F(v10) * F(v27));
+		v2 = U(F(v2) * F(v27));
+		v7 = U(F(v7) * F(v27));
+		v8 = U(F(v8) * F(v27));
+		v1 = U(F(v1) * F(v27));
+		v4 = U(F(v4) * F(v27));
+		v5 = U(F(v5) * F(v27));
+		v0 = U(F(v0) * F(v27));
+		v14 = U(F(v14) * F(v27));
+		v26 = U(F(v26) * F(v27));
+		v13 = U(F(v13) * F(v27));
+	}
+	v11 = U(F(v6) + F(v11));
+	v12 = U(F(v6) + F(v12));
+	v3 = U(F(v6) + F(v3));
+	v6 = U(F(v11) + F(v9));
+	v9 = U(F(v12) + F(v10));
+	v3 = U(F(v3) + F(v2));
+	s4 = LD(2, (144u >> 2u) + b2_dw + 0u);
+	s5 = LD(2, (144u >> 2u) + b2_dw + 1u);
+	s6 = LD(2, (144u >> 2u) + b2_dw + 2u);
+	s7 = LD(2, (144u >> 2u) + b2_dw + 3u);
+	scc = (0u != s60);
+	v2 = U(F(v6) + F(v7));
+	v6 = U(F(v9) + F(v8));
+	v7 = U(F(v3) + F(v1));
+	v3 = U(F(s4) * F(s7));
+	v1 = U(F(s5) * F(s7));
+	v2 = U(F(v2) + F(v4));
+	v5 = U(F(v6) + F(v5));
+	v6 = U(F(v7) + F(v0));
+	v4 = U(F(s6) * F(s7));
+	v0 = U(F(v3) * F(v39));
+	v2 = U(clamp(F(v2) + F(v14), 0.0, 1.0));
+	v5 = U(clamp(F(v5) + F(v26), 0.0, 1.0));
+	v1 = U(F(v1) * F(v39));
+	v6 = U(clamp(F(v6) + F(v13), 0.0, 1.0));
+	v4 = U(F(v4) * F(v39));
+	v38 = U(fma(F(v2), F(v0), F(v38)));
+	v3 = lds_1024;
+	v37 = U(fma(F(v5), F(v1), F(v37)));
+	v36 = U(fma(F(v6), F(v4), F(v36)));
+	v4 = U(F(v74) + F(v38));
+	v5 = U(F(v15) + F(v37));
+	v6 = U(F(v16) + F(v36));
+	if (scc) {
+		v4 = 0x3f800000u;
+		scc = (0u == s74);
+		if (!scc) {
+			v4 = U((-(F(s42))) * F(v20));
+			v5 = U((-(F(s41))) * F(v33));
+			v6 = U((-(F(s40))) * F(v22));
+			v4 = U(((fma(F(s40), F(v33), F(v4))) * 2.0));
+			v5 = U(((fma(F(s42), F(v22), F(v5))) * 2.0));
+			v6 = U(((fma(F(s41), F(v20), F(v6))) * 2.0));
+			v22 = U(fma(F(s43), F(v4), F(v22)));
+			v20 = U(fma(F(s43), F(v5), F(v20)));
+			v33 = U(fma(F(s43), F(v6), F(v33)));
+			v22 = U(fma((-(F(s42))), F(v5), F(v22)));
+			v20 = U(fma((-(F(s41))), F(v6), F(v20)));
+			v33 = U(fma((-(F(s40))), F(v4), F(v33)));
+			v22 = U(fma(F(s40), F(v6), F(v22)));
+			v20 = U(fma(F(s42), F(v4), F(v20)));
+			v33 = U(fma(F(s41), F(v5), F(v33)));
+			v4 = U(F(v22) * F(v23));
+			v4 = U(fma(F(v24), F(v33), F(v4)));
+			v4 = U(fma(F(v25), F(v20), F(v4)));
+			v4 = U(fma(F(v4), uintBitsToFloat(0x3efa2a2cu), F(v18)));
+		}
+		v7 = U(clamp(gmax(0.0, F(v4)), 0.0, 1.0));
+		v4 = U(log2(flushf(abs(F(v19)))));
+		v5 = U(log2(flushf(abs(F(v21)))));
+		v6 = U(log2(flushf(abs(F(v17)))));
+		vcc_lo = LD(2, (3028u >> 2u) + b2_dw + 0u);
+		vcc_hi = LD(2, (3028u >> 2u) + b2_dw + 1u);
+		v7 = U(clamp(fma((-(F(vcc_hi))), F(v7), 1.000000), 0.0, 1.0));
+		v7 = U(fma(F(vcc_lo), F(v7), 1.000000));
+		v4 = U(F(v4) * F(v7));
+		v5 = U(F(v5) * F(v7));
+		v6 = U(F(v6) * F(v7));
+		v4 = U(exp2(F(v4)));
+		v5 = U(exp2(F(v5)));
+		v6 = U(exp2(F(v6)));
+		v4 = U(F(v4) * F(v74));
+		v5 = U(F(v5) * F(v15));
+		v6 = U(F(v6) * F(v16));
+		v4 = U(fma(F(v4), uintBitsToFloat(0x410cbe4cu), F(v38)));
+		v5 = U(fma(F(v5), uintBitsToFloat(0x410cbe4cu), F(v37)));
+		v6 = U(fma(F(v6), uintBitsToFloat(0x410cbe4cu), F(v36)));
+	}
+	v0 = U(F(s8) * F(v4));
+	v1 = U(F(s8) * F(v5));
+	v2 = U(F(s8) * F(v6));
+	vcc_lo = LD(2, (776u >> 2u) + b2_dw + 0u);
+	vcc_hi = LD(2, (2780u >> 2u) + b2_dw + 0u);
+	v0 = U(F(vcc_lo) * F(v0));
+	v1 = U(F(vcc_lo) * F(v1));
+	v2 = U(F(vcc_lo) * F(v2));
+	scc = (0u != vcc_hi);
+	if (scc) {
+		vcc_lo = 0x7fe07ff0u;
+		{ uint _idx = v46;
+		  v6 = LD_IDX(17, _idx, b17_str, b17_off, 0u);
+		}
+		v5 = (v6 << (4u & 31u));
+		v4 = (v6 >> (7u & 31u));
+		v6 = (v6 >> (17u & 31u));
+		v5 = (v5 & 0xffff0000u) | ((vcc_lo & (v5 & 0xffffu)) & 0xffffu);
+		v4 = (v4 & 0x0000ffffu) | (((vcc_lo & (v4 & 0xffffu)) & 0xffffu) << 16u);
+		v4 = (v4 & 0xffff0000u) | ((((vcc_lo >> 16u) & 0xffffu) & (v6 & 0xffffu)) & 0xffffu);
+		v0 = U(fma(1.000000, unpackHalf2x16((v5 & 0xffffu)).x, F(v0)));
+		v1 = U(fma(1.000000, unpackHalf2x16(((v4 >> 16u) & 0xffffu)).x, F(v1)));
+		v2 = U(fma(1.000000, unpackHalf2x16((v4 & 0xffffu)).x, F(v2)));
+	}
+	storeB6RGBA16F(v53, b6_str, b6_off, uvec4(v0, v1, v2, v3));
+	} // end if (lane_active) for Sections 6..7
+}

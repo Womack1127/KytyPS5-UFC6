@@ -1,0 +1,402 @@
+#version 460
+// Hand-written replacement for UFC 6 compute shader fea7abc8f8264e95
+// (64x1x1 scanline post-process: HDR sample, 32^3 3D LUT, linear->sRGB OETF,
+// 4x4-tile UI overlay composite, optional Daltonization/color-grading, optional
+// YCbCr chroma dithering, and IGN output dithering with BGRA render-target swizzle).
+// Native guest thread count: LocalSize 64x1x1 (64 threads/WG, 1 guest lane per invocation),
+// replacing the 2-guest-lanes-per-host-thread Wave64 emulation in spv_fea7abc8f8264e95_r3.spvasm.
+#extension GL_EXT_samplerless_texture_functions : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_scalar_block_layout : require
+#extension GL_EXT_spirv_intrinsics : require
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+// Match translation float controls (spv_fea7abc8f8264e95_r3 lines 18-20):
+//   SignedZeroInfNanPreserve 32 (4461, cap 4466)
+//   DenormPreserve 16           (4459, cap 4464)
+//   SignedZeroInfNanPreserve 16 (4461, cap 4466)
+spirv_execution_mode(extensions = ["SPV_KHR_float_controls"], capabilities = [4466], 4461, 32);
+spirv_execution_mode(extensions = ["SPV_KHR_float_controls"], capabilities = [4464], 4459, 16);
+spirv_execution_mode(extensions = ["SPV_KHR_float_controls"], capabilities = [4466], 4461, 16);
+
+// GLSL.std.450 NMin (id 79) and NMax (id 80) for RDNA2 V_MIN/V_MAX NaN semantics.
+spirv_instruction(set = "GLSL.std.450", id = 79) float nmin(float a, float b);
+spirv_instruction(set = "GLSL.std.450", id = 80) float16_t nmax16(float16_t a, float16_t b);
+
+// Exact descriptor interface of spv_fea7abc8f8264e95_r3.spvasm (lines 37-58).
+layout(push_constant) uniform BufferResource { uint w[32]; } vsharp;
+layout(set = 0, binding = 0, std430) readonly buffer Buf { uint d[]; } buffers[2];
+layout(set = 0, binding = 56, scalar) uniform UBuf { uint d[16384]; } uniform_buffers[1];
+layout(set = 0, binding = 3) uniform texture2D image_3[4];
+layout(set = 0, binding = 7) uniform texture3D image_7[1];
+layout(set = 0, binding = 31) uniform writeonly image2D image_31[1];
+layout(set = 0, binding = 49) uniform sampler samplers[2];
+
+const uint CAP = 536870848u;
+#define LD(b, i) ((i) < CAP ? buffers[b].d[min((i), CAP)] : 0u)
+
+float flushf(float x) {
+	uint u = floatBitsToUint(x);
+	return uintBitsToFloat((u & 0x7f800000u) == 0u ? (u & 0x80000000u) : u);
+}
+
+float gmin(float a, float b) {
+	uint ua = floatBitsToUint(a), ub = floatBitsToUint(b);
+	return ((ua | ub) & 0x7fffffffu) == 0u ? uintBitsToFloat(ua | ub) : nmin(a, b);
+}
+
+float16_t h16(uint bits) {
+	return uint16BitsToFloat16(uint16_t(bits & 0xffffu));
+}
+
+float16_t abs16(float16_t x) {
+	return uint16BitsToFloat16(float16BitsToUint16(x) & uint16_t(0x7fffu));
+}
+
+float f16_to_f32(float16_t x) {
+	return unpackHalf2x16(uint(float16BitsToUint16(x))).x;
+}
+
+float16_t f32_to_f16(float x) {
+	return uint16BitsToFloat16(uint16_t(packHalf2x16(vec2(x, 0.0)) & 0xffffu));
+}
+
+float16_t gmax16(float16_t a, float16_t b) {
+	uint16_t ua = float16BitsToUint16(a), ub = float16BitsToUint16(b);
+	return ((ua | ub) & uint16_t(0x7fffu)) == uint16_t(0u)
+		? uint16BitsToFloat16(ua & ub)
+		: nmax16(a, b);
+}
+
+// V_LOG_F16: log2(flushf(x)) rounded to fp16; negative -> 0xfe00.
+float16_t log2_f16(float16_t x) {
+	float fx = f16_to_f32(x);
+	float r = log2(flushf(fx));
+	uint p = packHalf2x16(vec2(r, 0.0));
+	return uint16BitsToFloat16(uint16_t(fx < 0.0 ? 0xfe00u : (p & 0xffffu)));
+}
+
+// V_EXP_F16: exp2(x) rounded to fp16.
+float16_t exp2_f16(float16_t x) {
+	return f32_to_f16(exp2(f16_to_f32(x)));
+}
+
+// V_FRACT_F16: fract(x) clamped to <= 0.999511719 (0x3bff) rounded to fp16.
+float16_t fract_f16(float16_t x) {
+	float f = fract(f16_to_f32(x));
+	f = (f > 0.999511719) ? 0.999511719 : f;
+	return f32_to_f16(f);
+}
+
+float fract_f32(float x) {
+	float f = fract(x);
+	return (f > 0.99999994) ? 0.99999994 : f;
+}
+
+// V_CVT_I32_F32 matching translator saturation/NaN handling.
+uint cvti(float x) {
+	bool n = isnan(x);
+	bool lo = x <= -2.14748365e+09;
+	bool hi = x >= 2.14748365e+09;
+	float t = n ? 0.0 : (hi ? 2.14748352e+09 : (lo ? -2.14748365e+09 : trunc(x)));
+	uint r = uint(int(t));
+	return n ? 0u : (lo ? 0x80000000u : (hi ? 0x7fffffffu : r));
+}
+
+// V_CVT_PKRTZ_F16_F32 single-lane round-toward-zero fp32 -> fp16.
+float16_t f32_to_f16_rtz(float x) {
+	uint u = floatBitsToUint(x);
+	uint sign = (u >> 16u) & 0x8000u;
+	uint exp = (u >> 23u) & 0xffu;
+	uint mant = u & 0x7fffffu;
+	uint norm = sign | (((exp - 112u) << 10u) | (mant >> 13u));
+	uint sub_sh = (exp > 112u) ? 14u : ((exp < 103u) ? 31u : (126u - exp));
+	uint sub = sign | ((mant | 0x800000u) >> sub_sh);
+	uint nan_inf = (mant == 0u) ? (sign | 0x7c00u) : (sign | 0x7c00u | 0x0200u | (mant >> 13u));
+	uint ovf = sign | 0x7bffu;
+	uint r = (exp <= 112u) ? sub : norm;
+	r = (exp < 103u) ? sign : r;
+	r = (exp >= 143u) ? ovf : r;
+	r = (exp == 255u) ? nan_inf : r;
+	return uint16BitsToFloat16(uint16_t(r & 0xffffu));
+}
+
+// Piecewise linear->sRGB OETF in fp16 (0x02c0..0x0368, 0x047c..0x0544).
+float16_t linear_to_srgb_f16(float16_t c) {
+	const float16_t thresh = h16(0x1a69u); // 0.003130
+	const float16_t slope = h16(0x4a76u);  // 12.92
+	const float16_t inv_g = h16(0x36abu);  // 1/2.4
+	const float16_t a1 = h16(0x3c38u);     // 1.055
+	const float16_t a0 = h16(0x2b0au);     // 0.055
+	float16_t lin = slope * c;
+	float16_t pw = exp2_f16(inv_g * log2_f16(abs16(c)));
+	float16_t nl = fma(a1, pw, -a0);
+	return (f16_to_f32(thresh) >= f16_to_f32(c)) ? lin : nl;
+}
+
+// Piecewise sRGB->linear EOTF in fp16 (0x054c..0x0600).
+float16_t srgb_to_linear_f16(float16_t c_sub_half) {
+	// Input is (c - 0.5) before adding 0.5; threshold tested against (c - 0.5) <= -0.4595 (0xb75a).
+	const float16_t thresh_m05 = h16(0xb75au); // 0.04045 - 0.5
+	const float16_t inv_slope = h16(0x2cf4u);  // 1/12.92
+	const float16_t inv_a1 = h16(0x3b96u);     // 1/1.055
+	const float16_t off_a = h16(0x2aadu);      // 0.055/1.055
+	const float16_t gamma = h16(0x40cdu);      // 2.4
+	float16_t c = float16_t(0.5) + c_sub_half;
+	float16_t lin = inv_slope * c;
+	float16_t base = fma(inv_a1, c, off_a);
+	float16_t nl = exp2_f16(gamma * log2_f16(abs16(base)));
+	return (f16_to_f32(thresh_m05) >= f16_to_f32(c_sub_half)) ? lin : nl;
+}
+
+void main() {
+	const uint px = (gl_WorkGroupID.x << 6u) + gl_LocalInvocationID.x;
+	const uint py = gl_WorkGroupID.y;
+	const uint cb = (vsharp.w[0] & 255u) >> 2u;
+	const uint b1_base = ((vsharp.w[0] >> 8u) & 255u) >> 2u;
+
+	// 0x000c..0x00a8: compute UV and bounds-check against [0, 1] (or scale == 1.0).
+	const float s4 = uintBitsToFloat(uniform_buffers[0].d[cb + 56u]);
+	const float s5 = uintBitsToFloat(uniform_buffers[0].d[cb + 57u]);
+	const float s6 = uintBitsToFloat(uniform_buffers[0].d[cb + 58u]);
+	const float s7 = uintBitsToFloat(uniform_buffers[0].d[cb + 59u]);
+	const float s16 = uintBitsToFloat(uniform_buffers[0].d[cb + 10u]);
+	const float s17 = uintBitsToFloat(uniform_buffers[0].d[cb + 11u]);
+
+	const float x_f = float(px & 0xffffu) + 0.5;
+	const float y_f = float(py & 0xffffu) + 0.5;
+	const float uv_x = fma(s16, s4 * x_f, s5);
+	const float uv_y = fma(s17, s6 * y_f, s7);
+
+	const bool in_x = (flushf(1.0) == flushf(s4)) || (0.0 <= flushf(uv_x) && flushf(uv_x) <= 1.0);
+	const bool in_y = (flushf(1.0) == flushf(s6)) || (0.0 <= flushf(uv_y) && flushf(uv_y) <= 1.0);
+
+	float16_t r = float16_t(0.0), g = float16_t(0.0), b = float16_t(0.0);
+	float alpha = 1.0;
+
+	if (in_x && in_y) {
+		const vec4 hdr = textureLod(sampler2D(image_3[0], samplers[0]), vec2(uv_x, uv_y), 0.0);
+		const uint p0 = packHalf2x16(hdr.xy);
+		const uint p1 = packHalf2x16(hdr.zw);
+		r = h16(p0);
+		g = h16(p0 >> 16u);
+		b = h16(p1);
+		alpha = f16_to_f32(h16(p1 >> 16u));
+	}
+
+	// 0x00e4..0x015c: optional material/UI bypass mask from image_3[1].
+	const uint flags = uniform_buffers[0].d[cb + 37u];
+	bool masked = false;
+	if ((flags & 32u) != 0u) {
+		const float res_x = uintBitsToFloat(uniform_buffers[0].d[cb + 0u]);
+		const float res_y = uintBitsToFloat(uniform_buffers[0].d[cb + 1u]);
+		const ivec2 mc = ivec2(int(cvti(res_x * uv_x)), int(cvti(res_y * uv_y)));
+		const uint m_raw = floatBitsToUint(texelFetch(image_3[1], mc, 0).y);
+		masked = (bitfieldExtract(m_raw, 5, 3) == 2u);
+	}
+
+	// 0x0164..0x022c: exposure scale, max(0), and optional 32x32x32 3D LUT (image_7[0]).
+	if (!masked) {
+		const uint u16 = uniform_buffers[0].d[cb + 16u];
+		const float16_t exp_scale = h16(u16);
+		r = gmax16(float16_t(0.0), exp_scale * r);
+		g = gmax16(float16_t(0.0), exp_scale * g);
+		b = gmax16(float16_t(0.0), exp_scale * b);
+
+		if ((flags & 2u) != 0u) {
+			const float16_t lut_sc = h16(0x0211u);
+			const float16_t u_r = lut_sc * float16_t(uint16_t(float16BitsToUint16(r)));
+			const float16_t u_g = lut_sc * float16_t(uint16_t(float16BitsToUint16(g)));
+			const float16_t u_b = lut_sc * float16_t(uint16_t(float16BitsToUint16(b)));
+			const float c_mul = uintBitsToFloat(0x3f780000u); // 31/32
+			const float c_add = uintBitsToFloat(0x3c800000u); // 1/64
+			const vec3 lut_uvw = vec3(
+				fma(c_mul, f16_to_f32(u_r), c_add),
+				fma(c_mul, f16_to_f32(u_g), c_add),
+				fma(c_mul, f16_to_f32(u_b), c_add)
+			);
+			const vec4 lut_c = textureLod(sampler3D(image_7[0], samplers[1]), lut_uvw, 0.0);
+			const uint lp0 = packHalf2x16(lut_c.xy);
+			const uint lp1 = packHalf2x16(lut_c.zw);
+			r = h16(lp0);
+			g = h16(lp0 >> 16u);
+			b = h16(lp1);
+		}
+	}
+
+	// 0x0230..0x02bc: optional 4x4-tile UI presence bitmask in buffers[1].
+	bool has_ui = false;
+	if ((flags & 8u) != 0u) {
+		const uint tile_pitch = uniform_buffers[0].d[cb + 36u];
+		const uint tx = (gl_WorkGroupID.x & 0xfffeu) >> 1u;
+		const uint ty = (py & 0xfffcu) >> 2u;
+		const uint word_idx = (tx + tile_pitch * ty) & 0xffffu;
+		const uint bit_idx = ((px & 0xffffu) >> 2u) & 31u;
+		const uint mask_word = LD(1, word_idx + b1_base);
+		has_ui = ((mask_word & (1u << bit_idx)) != 0u);
+	}
+
+	// 0x02c0..0x0368: linear -> sRGB OETF (note: R->r, G->g, B->b).
+	r = linear_to_srgb_f16(r);
+	g = linear_to_srgb_f16(g);
+	b = linear_to_srgb_f16(b);
+
+	// 0x036c..0x03a4: masked pixel scale by UBO[16].hi16.
+	if (masked) {
+		const float16_t m_scale = h16(uniform_buffers[0].d[cb + 16u] >> 16u);
+		r = m_scale * r;
+		g = m_scale * g;
+		b = m_scale * b;
+	}
+
+	// 0x03a8..0x0418: UI overlay alpha composite from image_3[2].
+	if (has_ui) {
+		const float16_t ui_gain = h16(uniform_buffers[0].d[cb + 16u] >> 16u);
+		const float16_t ui_a_sc = h16(uniform_buffers[0].d[cb + 17u]);
+		const vec4 ui_raw = texelFetch(image_3[2], ivec2(int(px & 0xffffu), int(py & 0xffffu)), 0);
+		const uint up0 = packHalf2x16(ui_raw.xy);
+		const uint up1 = packHalf2x16(ui_raw.zw);
+		const float16_t ui_r = h16(up0);
+		const float16_t ui_g = h16(up0 >> 16u);
+		const float16_t ui_b = h16(up1);
+		const float16_t ui_a = h16(up1 >> 16u);
+		const float16_t inv_a = fma(-ui_a_sc, ui_a, float16_t(1.0));
+		r = fma(ui_r, ui_gain, r * inv_a);
+		g = fma(ui_g, ui_gain, g * inv_a);
+		b = fma(ui_b, ui_gain, b * inv_a);
+	}
+
+	// 0x0418..0x0774: optional color-blindness (Daltonization) + exposure/contrast grading.
+	if ((flags & 1u) != 0u) {
+		const float16_t grade_gain = exp2_f16(h16(uniform_buffers[0].d[cb + 44u]));
+		const float16_t contrast = float16_t(1.0) + h16(uniform_buffers[0].d[cb + 45u]);
+		const float16_t p_l = h16(uniform_buffers[0].d[cb + 40u]);
+		const float16_t p_m = h16(uniform_buffers[0].d[cb + 41u]);
+		const float16_t p_s = h16(uniform_buffers[0].d[cb + 42u]);
+		const float16_t p_blend = h16(uniform_buffers[0].d[cb + 43u]);
+
+		const float16_t sr = linear_to_srgb_f16(grade_gain * r);
+		const float16_t sg = linear_to_srgb_f16(grade_gain * g);
+		const float16_t sb = linear_to_srgb_f16(grade_gain * b);
+
+		const float16_t lin_r = srgb_to_linear_f16(contrast * (sr + float16_t(-0.5)));
+		const float16_t lin_g = srgb_to_linear_f16(contrast * (sg + float16_t(-0.5)));
+		const float16_t lin_b = srgb_to_linear_f16(contrast * (sb + float16_t(-0.5)));
+
+		// RGB -> LMS
+		const float16_t S_cone = fma(h16(0x3ddeu), lin_b, fma(h16(0x27abu), lin_r, h16(0x31e6u) * lin_g));
+		const float16_t L_cone = fma(h16(0x441fu), lin_b, fma(h16(0x4c78u), lin_r, h16(0x5171u) * lin_g));
+		const float16_t M_cone = fma(h16(0x43bcu), lin_b, fma(h16(0x42e9u), lin_r, h16(0x4ecau) * lin_g));
+
+		// Clamp R for Daltonization blend
+		precise float16_t r_cl_raw = gmax16(float16_t(0.0), lin_r);
+		const float16_t r_cl = clamp(r_cl_raw, float16_t(0.0), float16_t(1.0));
+		const float16_t r_out = gmax16(float16_t(0.0), fma(p_blend, r_cl - lin_r, lin_r));
+
+		// Simulated deficient cones blended with original LMS
+		const float16_t L_sim = fma(h16(0x400cu), M_cone, (-h16(0x410eu)) * S_cone);
+		const float16_t M_sim = fma(h16(0x37e8u), L_cone, h16(0x3cfeu) * S_cone);
+		const float16_t S_sim = fma(-h16(0x2245u), L_cone, h16(0x2c9cu) * M_cone);
+
+		const float16_t Lp = fma(p_l, L_sim, L_cone * (float16_t(1.0) - p_l));
+		const float16_t Mp = fma(p_m, M_sim, M_cone * (float16_t(1.0) - p_m));
+		const float16_t Sp = fma(p_s, S_sim, S_cone * (float16_t(1.0) - p_s));
+
+		// Inverse LMS -> RGB
+		const float16_t dR = fma(h16(0x2f78u), Sp, fma(h16(0x2d2eu), Lp, (-h16(0x302du)) * Mp));
+		const float16_t dG = fma(-h16(0x2f45u), Sp, fma(-h16(0x213fu), Lp, h16(0x2aeau) * Mp));
+		const float16_t dB = fma(h16(0x398cu), Sp, fma(-h16(0x0dfcu), Lp, h16(0x9c38u) * Mp));
+
+		// Daltonization error shift into G and B
+		const float16_t err_r = lin_r - dR;
+		const float16_t sh_g0 = fma(h16(0x399au), err_r, -dG);
+		const float16_t sh_b0 = fma(h16(0x399au), err_r, -dB);
+		precise float16_t sh_g_raw = fma(float16_t(2.0), lin_g, sh_g0);
+		precise float16_t sh_b_raw = fma(float16_t(2.0), lin_b, sh_b0);
+		const float16_t sh_g = clamp(sh_g_raw, float16_t(0.0), float16_t(1.0));
+		const float16_t sh_b = clamp(sh_b_raw, float16_t(0.0), float16_t(1.0));
+
+		r = r_out;
+		g = gmax16(float16_t(0.0), fma(p_blend, sh_g - lin_g, lin_g));
+		b = gmax16(float16_t(0.0), fma(p_blend, sh_b - lin_b, lin_b));
+	}
+
+	// 0x0774..0x089c: optional BT.601 YCbCr chroma dithering with image_3[3].
+	if ((flags & 16u) != 0u) {
+		const float gx = s16 * float(int(px << 16u) >> 16);
+		const float gy = s17 * float(int(py << 16u) >> 16);
+		const vec4 ns = textureLod(sampler2D(image_3[3], samplers[1]), vec2(gx, gy), 0.0);
+		const uint np0 = packHalf2x16(ns.xy);
+		const uint np1 = packHalf2x16(ns.zw);
+		const float16_t n0 = h16(np0);
+		const float16_t n1 = h16(np0 >> 16u);
+		const float16_t n2 = h16(np1);
+
+		const float16_t Cb = fma(h16(0x3800u), b, fma(-h16(0x3166u), r, (-h16(0x354du)) * g));
+		const float16_t Cr = fma(-h16(0x2d34u), b, fma(h16(0x3800u), r, (-h16(0x36b3u)) * g));
+		const float16_t Y = fma(h16(0x2f4cu), b, fma(h16(0x34c9u), r, h16(0x38b2u) * g));
+
+		precise float16_t mask_raw = (n0 + n1) + n2;
+		const float16_t mask = clamp(mask_raw, float16_t(0.0), float16_t(1.0));
+		const float16_t inv_mask = float16_t(1.0) - mask;
+
+		const float16_t f_cb = fract_f16(h16(0x4c80u) * Cb);
+		const float16_t f_cr = fract_f16(h16(0x4c80u) * Cr);
+		const float16_t d_cb = fma(float16_t(0.5), n1, -f_cb);
+		const float16_t d_cr = fma(float16_t(0.5), n2, -f_cr);
+		const float16_t Cb_q = fma(h16(0x2b1cu), mask * d_cb, Cb);
+		const float16_t Cr_q = fma(h16(0x2b1cu), mask * d_cr, Cr);
+
+		const float16_t r_ycc = fma(h16(0x3d9cu), Cr_q, Y);
+		const float16_t g_ycc = fma(-h16(0x39b7u), Cr_q, fma(-h16(0x3582u), Cb_q, Y));
+		const float16_t b_ycc = fma(h16(0x3f17u), Cb_q, Y);
+
+		r = fma(r, inv_mask, mask * r_ycc);
+		g = fma(g, inv_mask, mask * g_ycc);
+		b = fma(b, inv_mask, mask * b_ycc);
+	}
+
+	// 0x089c..0x08b4: saturate RGB to [0, 1].
+	precise float16_t r_sat_raw = gmax16(float16_t(0.0), r);
+	precise float16_t g_sat_raw = gmax16(float16_t(0.0), g);
+	precise float16_t b_sat_raw = gmax16(float16_t(0.0), b);
+	r = clamp(r_sat_raw, float16_t(0.0), float16_t(1.0));
+	g = clamp(g_sat_raw, float16_t(0.0), float16_t(1.0));
+	b = clamp(b_sat_raw, float16_t(0.0), float16_t(1.0));
+
+	// 0x08c0..0x09b4: optional Interleaved Gradient Noise (IGN) output dithering.
+	if (uniform_buffers[0].d[cb + 12u] != 0u) {
+		const float sx = float(int(px << 16u) >> 16);
+		const float sy = float(int(py << 16u) >> 16);
+		const float seed = uintBitsToFloat(uniform_buffers[0].d[cb + 13u]);
+		const uint shift = uniform_buffers[0].d[cb + 15u] & 31u;
+		const float inv_lvl = 1.0 / flushf(float(1024u >> shift));
+
+		const float h0 = fma(sy, uintBitsToFloat(0x3bbf4590u), fma(uintBitsToFloat(0x3d897143u), sx, seed));
+		const float h1 = uintBitsToFloat(0x3e80fe6cu) + h0;
+		const float h2 = uintBitsToFloat(0x3e2ce805u) + h0;
+		const float c52 = uintBitsToFloat(0x4253ee82u);
+		const float n_g = fract_f32(c52 * fract_f32(h0)) + (-0.5);
+		const float n_r = fract_f32(c52 * fract_f32(h1)) + (-0.5);
+		const float n_b = fract_f32(c52 * fract_f32(h2)) + (-0.5);
+
+		const float fp16_max = uintBitsToFloat(0x477fe000u);
+		const float g_d = gmin(fp16_max, abs(fma(inv_lvl, n_g, f16_to_f32(g))));
+		const float r_d = gmin(fp16_max, abs(fma(inv_lvl, n_r, f16_to_f32(r))));
+		const float b_d = gmin(fp16_max, abs(fma(inv_lvl, n_b, f16_to_f32(b))));
+
+		// Note: 0x09ac uses V_CVT_PKRTZ_F16_F32 for (G, R) and 0x09b0 uses V_CVT_F16_F32 (RTNE) for B.
+		g = f32_to_f16_rtz(g_d);
+		r = f32_to_f16_rtz(r_d);
+		b = f32_to_f16(b_d);
+	}
+
+	// 0x09b4..0x09d8: convert RGB back to fp32 and store to image_31[0] with BGRA swizzle (B, G, R, A).
+	imageStore(
+		image_31[0],
+		ivec2(int(px & 0xffffu), int(py & 0xffffu)),
+		vec4(f16_to_f32(b), f16_to_f32(g), f16_to_f32(r), alpha)
+	);
+}

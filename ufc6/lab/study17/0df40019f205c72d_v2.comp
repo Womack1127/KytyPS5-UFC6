@@ -1,0 +1,384 @@
+#version 460
+// Optimized v2 replacement for UFC 6 compute shader 0df40019f205c72d (tiled shadowed-light resolve).
+// Exact same descriptor interface, push constants, dirty-track OpAtomicOr marks, and bit-exact math
+// as 0df40019f205c72d_track.comp.
+//
+// Key v2 optimizations for GA102 (Ampere):
+// 1. Native 64-thread workgroup (local_size_x = 64, 1 guest lane / pixel per host thread, 2 warps/CTA):
+//    - Eliminates KYTY_WAVE64_PROJECTION 2x per-thread register doubling (vec2 -> float).
+//    - Lifts the GA102 16-CTA/SM hardware ceiling from 16 warps/SM (33.3%) to 32 warps/SM (66.7%).
+//    - Intra-quad subgroupShuffleXor(val, 1u/2u) stays 100% intra-warp; workgroup votes use 2-slot shared arrays.
+// 2. Cooperative shared-memory staging for per-light shadow block (s_sh[23]) and kernel config (s_kcfg[3]):
+//    - 26 uniform SSBO loads per thread reduced to 1 load per lane + shared broadcast; 0 VGPRs held for shadow matrix.
+// 3. Trimmed kc4 shared cache from 144 -> 127 uvec4s (dropping unused prefix kc4[0..16]); total shared mem = 2,168 B/CTA
+//    (<= 34.7 KB at 16 CTAs/SM, well under 48 KB/SM limit).
+// 4. Pre-loop frustum test (`lit_in = lit && (1.0 >= edge)`) frees ux, vy, zw (3 VGPRs) before the NxN PCF loop.
+// 5. Streaming TAP weight loads (w0 -> w1 -> x0 -> x1 sequentially) reuse 4 VGPRs instead of 16.
+// 6. Row-by-row normal basis unpack (3 VGPRs instead of 18) + on-demand vsharp.w[] push-constant reads.
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_ballot : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_KHR_shader_subgroup_vote : require
+#extension GL_EXT_samplerless_texture_functions : require
+#extension GL_EXT_spirv_intrinsics : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference_uvec2 : require
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+// The translation's float mode (SignedZeroInfNanPreserve 32).
+spirv_execution_mode(extensions = ["SPV_KHR_float_controls"], capabilities = [4466], 4461, 32);
+
+spirv_instruction(set = "GLSL.std.450", id = 80) float nmax(float a, float b);
+
+layout(push_constant) uniform BufferResource { uint w[32]; } vsharp;
+layout(set = 0, binding = 0, std430) buffer Buf { uint d[]; } buffers[10];
+layout(set = 0, binding = 3) uniform texture2D image_3[2];
+layout(set = 0, binding = 24) uniform texture2D image_24[1];
+layout(set = 0, binding = 49) uniform samplerShadow samplers[1];
+
+// KYTY_GPU_DIRTY_TRACK=1 (BindingLayout track): push words 8-9 hold the track table address; entry k
+// (16 bytes at +16*k) is {bitmap address lo, hi, byte offset of buffer k, tracked bytes}. Every dword
+// store sets its bit, one 32-bit bitmap word per 128 bytes, exactly as the translation does.
+layout(buffer_reference, std430, buffer_reference_align = 16) buffer TrackEntry { uvec4 e; };
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer TrackWord { uint w; };
+uvec2 addOffset(uvec2 a, uint o) { const uint lo = a.x + o; return uvec2(lo, a.y + (lo < a.x ? 1u : 0u)); }
+void markStore(uint k, uint idx) {
+	const uvec2 table = uvec2(vsharp.w[8], vsharp.w[9]);
+	if ((table.x | table.y) == 0u || idx >= uint(buffers[k].d.length())) return;
+	const uvec4 e = TrackEntry(addOffset(table, k << 4)).e;
+	const uint off = e.z + (idx << 2);
+	if ((e.x | e.y) == 0u || off >= e.w) return;
+	const uint bit = 1u << ((off >> 2) & 31u);
+	TrackWord word = TrackWord(addOffset(e.xy, (off >> 7) << 2));
+	if ((word.w & bit) != bit) atomicOr(word.w, bit);
+}
+
+const uint CAP = 536870848u;   // hardware-bounds guard of dword loads (the translator's constant)
+const uint BCAP = 2147483392u; // byte-address guard
+const float FLT_MIN = 1.17549435e-38;
+
+// Guarded dword load / byte-address access exactly as the translation emits them.
+#define LD(b, i) ((i) < CAP ? buffers[b].d[min((i), CAP)] : 0u)
+#define BIDX(a, base) (min(((a) >= (base)) ? (a) : BCAP, BCAP) >> 2)
+
+// Constant buffer (b0) PCF kernel cache: dwords [68, 576) -> 127 uvec4s (original kc4[17..143]).
+// Filled cooperatively once per workgroup on the first lit light.
+const uint KC4 = 127u;
+shared uvec4 kc4[KC4];
+// Per-light uniform shadow block (S5[0..15], S5[19], S5[22..25], S5[50..51]) and kernel config (N, tbl0, R).
+shared float s_sh[23];
+shared uint s_kcfg[3];
+// Separate 2-subgroup vote slots + broadcast slot (race-free across loop iterations without extra barriers).
+shared uint s_vote_in[2];
+shared uint s_vote_lit[2];
+shared uint s_vote_out[2];
+shared uint s_slot;
+
+float flushf(float x) {
+	uint u = floatBitsToUint(x);
+	return uintBitsToFloat((u & 0x7f800000u) == 0u ? (u & 0x80000000u) : u);
+}
+// v_max_f32: +-0 pairs by bit AND, else NMax.
+float gmax(float a, float b) {
+	uint ua = floatBitsToUint(a), ub = floatBitsToUint(b);
+	return ((ua | ub) & 0x7fffffffu) == 0u ? uintBitsToFloat(ua & ub) : nmax(a, b);
+}
+// v_cvt_u32_f32
+uint cvtu(float x) {
+	bool big = x >= 4.2949673e+09;
+	float t  = (isnan(x) || x <= 0.0) ? 0.0 : trunc(x);
+	return big ? 0xffffffffu : uint(big ? 4.29496704e+09 : t);
+}
+// v_cvt_i32_f32 of an already floored value
+uint cvti(float x) {
+	bool n = isnan(x), lo = x <= -2.14748365e+09, hi = x >= 2.14748365e+09;
+	float t = n ? 0.0 : (hi ? 2.14748352e+09 : (lo ? -2.14748365e+09 : trunc(x)));
+	uint  r = uint(int(t));
+	return n ? 0u : (lo ? 0x80000000u : (hi ? 0x7fffffffu : r));
+}
+float clampmin1(float x) { return x > 0.99999994 ? 0.99999994 : x; }
+
+void main() {
+	const uint t = gl_LocalInvocationIndex;
+	const uint v81 = vsharp.w[0] & 255u;
+	const uint cb = v81 >> 2; // constant buffer base (dwords)
+#define CB(i) LD(0, (i) + cb)
+#define CBF(i) uintBitsToFloat(CB(i))
+
+	// ---- tile and pixel (workgroup-uniform tile, lane t = pixel (t&7, t>>3) of 8x8 tile) ----
+	const uint gstride = CB(25u);
+	const uint gid = gl_WorkGroupID.x + gstride * gl_WorkGroupID.y;
+	const uint sh0 = CB(28u) & 31u;
+	const uint e1 = (((CB(66u) * 16u) >> 2) + 32u) + cb;
+	const uint tl0 = LD(0, e1);
+	const uint sh1 = CB(30u) & 31u, msk = CB(31u);
+	const uint tile = LD(1, (tl0 + (gid >> sh0)) + (((vsharp.w[0] >> 8) & 255u) >> 2));
+	const uint tx = ((tile >> 16) << sh1) + (msk & gid);
+	const uint ty = ((tile & 65535u) << sh1) + (msk & (gid >> sh1));
+	const uint px = (tx << 3) + (t & 7u);
+	const uint py = (ty << 3) + (t >> 3);
+
+	const uint lim_x = CB(64u), lim_y = CB(65u);
+	const float d = texelFetch(image_3[0], ivec2(px, py), 0).x;
+	const bool outP = !(d >= FLT_MIN) || lim_x <= px || lim_y <= py; // unordered <
+	{
+		bool any_in = subgroupAny(!outP);
+		if (gl_NumSubgroups > 1u) {
+			if (gl_SubgroupInvocationID == 0u) s_vote_in[gl_SubgroupID] = any_in ? 1u : 0u;
+			barrier();
+			any_in = (s_vote_in[0] | s_vote_in[1]) != 0u;
+		}
+		if (!any_in) return;
+	}
+
+	const vec4 n = texelFetch(image_3[1], ivec2(px, py), 0);
+
+	// ---- view-space position ----
+	float Px, Py, Pz;
+	{
+		const float c16 = CBF(16u), c17 = CBF(17u);
+		const float fy = -1.0 + fma(2.0, c17 * float(py), c17);
+		const float fx = -1.0 + fma(2.0, c16 * float(px), c16);
+		const float tw = fma(CBF(12u), fx, fma(CBF(13u), -fy, fma(d, CBF(14u), CBF(15u))));
+		const float ty_ = fma(CBF(4u), fx, fma(CBF(5u), -fy, fma(d, CBF(6u), CBF(7u))));
+		const float tx_ = fma(CBF(0u), fx, fma(CBF(1u), -fy, fma(d, CBF(2u), CBF(3u))));
+		const float tz = fma(CBF(8u), fx, fma(CBF(9u), -fy, fma(d, CBF(10u), CBF(11u))));
+		const float rw = 1.0 / flushf(tw);
+		Px = rw * tx_;
+		Py = rw * ty_;
+		Pz = rw * tz;
+	}
+
+	// ---- normal (octahedral-ish xy + reconstructed z) and material frame rows ----
+	float Nx, Ny, Nz;
+	{
+		const float nx = fma(2.0, n.x, -1.0);
+		const float ny = fma(2.0, n.y, -1.0);
+		const float nz = sqrt(flushf(clamp(1.0 - fma(ny, ny, nx * nx), 0.0, 1.0)));
+		const uint m = min(cvtu(fma(3.0, n.w, 0.5)) * 2u + (0.5 < n.z ? 1u : 0u), 5u);
+		// m <= 5 => (m << 4) * 3 has row offset = 3*m, byte offset = 0; max addr < BCAP.
+		const uint stride0 = vsharp.w[3] & 16383u;
+		const uint a0 = (178u + 3u * m) * stride0 + v81;
+		const uint a1 = a0 + stride0;
+		const uint a2 = a1 + stride0;
+		const vec3 T0 = uintBitsToFloat(uvec3(buffers[0].d[a0 >> 2], buffers[0].d[(a0 + 4u) >> 2], buffers[0].d[(a0 + 8u) >> 2]));
+		Nx = fma(T0.x, nx, fma(ny, T0.y, T0.z * nz));
+		const vec3 T1 = uintBitsToFloat(uvec3(buffers[0].d[a1 >> 2], buffers[0].d[(a1 + 4u) >> 2], buffers[0].d[(a1 + 8u) >> 2]));
+		Ny = fma(T1.x, nx, fma(ny, T1.y, T1.z * nz));
+		const vec3 T2 = uintBitsToFloat(uvec3(buffers[0].d[a2 >> 2], buffers[0].d[(a2 + 4u) >> 2], buffers[0].d[(a2 + 8u) >> 2]));
+		Nz = fma(T2.x, nx, fma(ny, T2.y, T2.z * nz));
+	}
+
+	// ---- light loop ----
+	const uint tileIdx = tx + gstride * ty;
+	const uint count = LD(2, tileIdx + (((vsharp.w[0] >> 16) & 255u) >> 2));
+	const uint lstride = CB(27u);
+	uint cnt = 0u;
+	bool cached = false;
+
+	for (uint i = 0u; i < count; i++) {
+		const uint word = LD(3, ((i >> 2) + (lstride >> 2) * tileIdx) + (((vsharp.w[0] >> 24) & 255u) >> 2));
+		const uint light = (word >> (((i << 3) & 24u) & 31u)) & 255u;
+		const uint lb = (light << 5) + ((vsharp.w[1] & 255u) >> 2);
+		const vec4 Lp = uintBitsToFloat(uvec4(LD(4, lb), LD(4, lb + 1u), LD(4, lb + 2u), LD(4, lb + 3u)));
+		const float L7 = uintBitsToFloat(LD(4, lb + 7u));
+		const uint sIdx = LD(4, lb + 11u);
+		const vec3 Ld = uintBitsToFloat(uvec3(LD(4, lb + 12u), LD(4, lb + 13u), LD(4, lb + 14u)));
+		const uint sb = ((sIdx * 208u) >> 2) + (((vsharp.w[1] >> 8) & 255u) >> 2);
+#define S5(j) uintBitsToFloat(LD(5, sb + (j)))
+		const float s20 = S5(20u), s21 = S5(21u);
+
+		const float dx = Lp.x - Px, dy = Lp.y - Py, dz = Lp.z - Pz;
+		const float d2 = fma(dz, dz, fma(dy, dy, dx * dx));
+		const float ri = inversesqrt(flushf(d2));
+		const float a1 = L7 + d2;
+		const float a2 = Lp.w * d2;
+		const float lx = ri * dx, ly = ri * dy, lz = ri * dz;
+		const float rcpd = 1.0 / flushf(gmax(9.99999975e-05, a1));
+		const float fall = clamp(fma(-a2, a2, 1.0), 0.0, 1.0);
+		const float cone = clamp(fma(s20, fma(Ld.z, lz, fma(Ld.y, ly, Ld.x * lx)), s21), 0.0, 1.0);
+		const float cone2 = cone * cone;
+		const float atten = ((fall * fall) * rcpd) * cone2;
+		const bool lit = (atten >= FLT_MIN);
+		float f = 1.0;
+
+		bool any_lit = subgroupAny(lit);
+		if (gl_NumSubgroups > 1u) {
+			if (gl_SubgroupInvocationID == 0u) s_vote_lit[gl_SubgroupID] = any_lit ? 1u : 0u;
+			barrier();
+			any_lit = (s_vote_lit[0] | s_vote_lit[1]) != 0u;
+		}
+
+		if (any_lit) {
+			// Cooperatively stage per-light shadow block (s_sh[0..22]), kernel config (s_kcfg[0..2]),
+			// and (once per workgroup) the PCF kernel table kc4[0..126] under a single barrier.
+			if (!cached) {
+				for (uint q = t; q < KC4; q += 64u) {
+					const uint b = 68u + (q << 2);
+					kc4[q] = uvec4(CB(b), CB(b + 1u), CB(b + 2u), CB(b + 3u));
+				}
+				cached = true;
+			}
+			if (t < 16u) {
+				s_sh[t] = S5(t);
+			} else if (t == 16u) {
+				s_sh[16] = S5(19u);
+			} else if (t < 21u) {
+				s_sh[t] = S5(t + 5u); // 17->22, 18->23, 19->24, 20->25
+			} else if (t < 23u) {
+				s_sh[t] = S5(t + 29u); // 21->50, 22->51
+			} else if (t < 26u) {
+				const uint ks = bitfieldExtract(LD(4, lb + 8u), 13, 1);
+				s_kcfg[t - 23u] = CB((ks << 2) + 548u + (t - 23u));
+			}
+			barrier();
+
+			const float c19 = CBF(19u);
+			const float back = fma(ly, Ny, Nx * lx);
+			const float nb = (-Nz) * lz;
+			const bool backf = flushf(back) > flushf(nb);
+			const float bias = (lit && backf) ? -c19 : c19;
+
+			const float cw = fma(s_sh[12], Px, fma(s_sh[13], Py, fma(s_sh[14], Pz, s_sh[15])));
+			const float cy = fma(s_sh[4],  Px, fma(s_sh[5],  Py, fma(s_sh[6],  Pz, s_sh[7])));
+			const float cz = fma(s_sh[8],  Px, fma(s_sh[9],  Py, fma(s_sh[10], Pz, s_sh[11])));
+			const float cx = fma(s_sh[0],  Px, fma(s_sh[1],  Py, fma(s_sh[2],  Pz, s_sh[3])));
+			const float s22 = s_sh[17], s23 = s_sh[18];
+			const float rw2 = 1.0 / flushf(cw);
+			const float ux = rw2 * cx;
+			const float vy = (-cy) * rw2;
+			const float zz = fma(rw2, cz, -s23);
+			const float zw = rw2 * cz;
+
+			// Compute frustum-bounds predicate BEFORE the PCF loop so ux, vy, zw are dead during PCF.
+			const float edge = gmax(gmax(1.0 - zw, abs(ux)), abs(vy));
+			const bool lit_in = lit && (1.0 >= edge);
+
+			const float c20 = CBF(20u), c22 = CBF(22u);
+			const float step = 2.0 * c22;
+			const float su = fma(c20, fma(s_sh[21], ux, s_sh[19]), -0.5);
+			const float sv = fma(c20, fma(s_sh[22], vy, s_sh[20]), -0.5);
+			const float z1 = fma(s22, 1.0 / flushf(zz), bias);
+			const float dref = fma(s22, 1.0 / flushf(z1), s23);
+
+			const uint N = s_kcfg[0], tbl0 = s_kcfg[1], R = s_kcfg[2];
+			const uint half_ = (N + 0xffffffffu) >> 1;
+
+			const float a = clampmin1(fract(su));
+			const float b = clampmin1(fract(sv));
+			const uint iu = cvti(floor(su)) - half_;
+			const uint iv = cvti(floor(sv)) - half_;
+			const float oma = 1.0 - a, omb = 1.0 - b;
+			const float wb = a * b, wc = a * omb, wd = oma * omb, wa = b * oma;
+			const float u0 = fma(c22, float(int(iu)), c22);
+			float vv = fma(c22, float(int(iv)), c22);
+			float sum = 0.0;
+
+			// Fast path when every kernel entry this light reads lies in kc4[0..KC4-1].
+			const uint steps = (N >> 1) + (N & 1u);
+			const bool fast = N <= 256u && R <= 256u && tbl0 <= 256u &&
+			                  (steps == 0u || tbl0 + (steps - 1u) * 2u * R + (steps - 1u) * 2u + R + 1u < KC4);
+
+			// Stream weight vectors one at a time (w0 -> w1 -> x0 -> x1) to hold only 4 VGPRs peak.
+#define TAP(W0, W1, X0, X1)                                                                       \
+	{                                                                                             \
+		const vec4 g = textureGather(sampler2DShadow(image_24[0], samplers[0]), vec2(uu, vv), dref); \
+		vec4 w = uintBitsToFloat(W0);                                                             \
+		float s = fma(g.w, fma(w.w, wd, fma(w.z, wc, fma(w.y, wa, w.x * wb))), sum);              \
+		w = uintBitsToFloat(W1);                                                                  \
+		s = fma(g.z, fma(w.w, wd, fma(w.z, wc, fma(w.y, wa, w.x * wb))), s);                      \
+		w = uintBitsToFloat(X0);                                                                  \
+		s = fma(fma(w.w, wd, fma(w.z, wc, fma(w.y, wa, w.x * wb))), g.x, s);                      \
+		w = uintBitsToFloat(X1);                                                                  \
+		s = fma(g.y, fma(w.w, wd, fma(w.z, wc, fma(w.y, wa, w.x * wb))), s);                      \
+		sum = lit ? s : sum;                                                                      \
+		uu = lit ? uu + step : uu;                                                                \
+	}
+			uint tbl = tbl0;
+			if (fast) {
+				for (uint oy = 0u; oy < N; oy += 2u) {
+					float uu = u0;
+					for (uint ox = 0u; ox < N; ox += 2u) {
+						const uint k = tbl + ox, k2 = R + k;
+						TAP(kc4[k], kc4[k + 1u], kc4[k2], kc4[k2 + 1u])
+					}
+					vv = lit ? vv + step : vv;
+					tbl = (R << 1) + tbl;
+				}
+			} else {
+				for (uint oy = 0u; oy < N; oy += 2u) {
+					float uu = u0;
+					for (uint ox = 0u; ox < N; ox += 2u) {
+						const uint k = tbl + ox, k2 = R + k;
+						const uint e = (((k * 16u) >> 2) + 68u) + cb, e2 = (((k2 * 16u) >> 2) + 68u) + cb;
+						TAP(uvec4(LD(0, e), LD(0, e + 1u), LD(0, e + 2u), LD(0, e + 3u)),
+						    uvec4(LD(0, e + 4u), LD(0, e + 5u), LD(0, e + 6u), LD(0, e + 7u)),
+						    uvec4(LD(0, e2), LD(0, e2 + 1u), LD(0, e2 + 2u), LD(0, e2 + 3u)),
+						    uvec4(LD(0, e2 + 4u), LD(0, e2 + 5u), LD(0, e2 + 6u), LD(0, e2 + 7u)))
+					}
+					vv = lit ? vv + step : vv;
+					tbl = (R << 1) + tbl;
+				}
+			}
+#undef TAP
+
+			const float s0 = clamp(gmax(0.0, sum), 0.0, 1.0);
+			const float sh = lit_in ? s0 : 1.0;
+			const float g1 = fma(s_sh[16], -1.0 + sh, 1.0);
+			f = lit ? fma(cone2, -1.0 + g1, 1.0) : 1.0;
+		}
+#undef S5
+
+		// ---- per-light output: fuse both all-shadowed and all-unshadowed votes into 1 barrier ----
+		uint both = (subgroupAll(0.00999999978 > f) ? 1u : 0u) | (subgroupAll(0.99000001 < f) ? 2u : 0u);
+		if (gl_NumSubgroups > 1u) {
+			if (gl_SubgroupInvocationID == 0u) s_vote_out[gl_SubgroupID] = both;
+			barrier();
+			both = s_vote_out[0] & s_vote_out[1];
+		}
+
+		if ((both & 1u) == 0u) {
+			uint slotWord = 0xffffffffu;
+			if ((both & 2u) == 0u) {
+				if (t == 0u) {
+					uint got = 0u;
+					const uint v108 = (vsharp.w[1] >> 16) & 255u;
+					const uint ai = BIDX(4u + v108, v108);
+					if (ai < uint(buffers[6].d.length())) {
+						got = atomicAdd(buffers[6].d[ai], 1u);
+						memoryBarrierBuffer();
+						markStore(6u, ai);
+					}
+					s_slot = got;
+				}
+				barrier();
+				const uint slot = s_slot;
+				if (((slot << 4) + 16u) <= CB(558u)) {
+					const uint q24 = cvtu(fma(255.0, f, 0.5)) << 24;
+					const uint r1 = q24 | (subgroupShuffleXor(q24, 1u) >> 8);
+					const uint r2 = subgroupShuffleXor(r1, 2u);
+					if ((t & 3u) == 3u) {
+						const uint v112 = (vsharp.w[1] >> 24) & 255u;
+						const uint i7 = BIDX((slot << 6) + t + v112, v112);
+						buffers[7].d[i7] = bitfieldExtract(r2, 16, 16) | r1;
+						markStore(7u, i7);
+					}
+					slotWord = slot;
+				}
+			}
+			if (t == 0u) {
+				const uint v116 = vsharp.w[2] & 255u;
+				const uint i8 = BIDX((((lstride * tileIdx) + cnt) << 2) + v116, v116);
+				buffers[8].d[i8] = (slotWord & 4194303u) | (light << 22);
+				markStore(8u, i8);
+			}
+			cnt++;
+		}
+	}
+	if (t == 0u) {
+		const uint v120 = (vsharp.w[2] >> 8) & 255u;
+		const uint i9 = BIDX((tileIdx << 2) + v120, v120);
+		buffers[9].d[i9] = cnt;
+		markStore(9u, i9);
+	}
+}

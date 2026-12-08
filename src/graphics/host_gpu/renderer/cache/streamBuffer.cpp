@@ -6,6 +6,7 @@
 #include "graphics/host_gpu/graphicContext.h"
 #include "graphics/host_gpu/handleRegistry.h"
 
+#include <atomic>
 #include <cstdio>
 #include "graphics/host_gpu/renderer/commandScheduler.h"
 #include "graphics/host_gpu/renderer/debug.h"
@@ -15,6 +16,9 @@
 #include <chrono>
 #include <cstring>
 #include <numeric>
+#include <array>
+#include <cinttypes>
+#include "common/switches.h"
 #include <vk_mem_alloc.h>
 
 namespace Libs::Graphics {
@@ -135,6 +139,19 @@ Buffer::Buffer(GraphicContext& graphics, CommandScheduler& scheduler, MemoryUsag
 	VkMemoryPropertyFlags properties = 0;
 	vmaGetAllocationMemoryProperties(graphics.allocator, m_allocation, &properties);
 	m_coherent = (properties & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) != 0;
+	m_device_local = (properties & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) != 0;
+	// WITHIN_BUDGET lets VMA place a device-local buffer in system memory when VRAM is over
+	// budget; the GPU then reads it over PCIe (a 10x slower shader in UFC 6). Report each one.
+	if (usage == MemoryUsage::DeviceLocal && !m_device_local) {
+		static std::atomic<uint32_t> logged {0};
+		if (logged.fetch_add(1, std::memory_order_relaxed) < 64) {
+			std::printf("\x1b[93mbuffer: device-local buffer guest=0x%llx size=0x%llx placed in system memory "
+			            "(VRAM over budget)\x1b[0m\n",
+			            static_cast<unsigned long long>(cpu_address), static_cast<unsigned long long>(size));
+			graphics.LogMemoryBudget();
+			std::fflush(stdout);
+		}
+	}
 	if (allocation_result.pMappedData != nullptr) {
 		m_mapped = {static_cast<uint8_t*>(allocation_result.pMappedData),
 		            static_cast<size_t>(size)};
@@ -226,6 +243,7 @@ void Buffer::CopyFrom(CommandBuffer& command, const Buffer& source, uint64_t sou
 	}
 	const auto native = command.Handle();
 	GpuZones::Mark(native, DrainStats::Zone::BufferCopy, 3); // key 3: buffer copy
+	DrainStats::NoteBarrier("buffer copy", before_stage, vk::PipelineStageFlagBits::eTransfer);
 	native.pipelineBarrier(before_stage, vk::PipelineStageFlagBits::eTransfer,
 	                       vk::DependencyFlagBits::eByRegion, 0, nullptr, 2, before, 0, nullptr);
 	const vk::BufferCopy copy {source_offset, destination_offset, size};
@@ -238,14 +256,56 @@ void Buffer::CopyFrom(CommandBuffer& command, const Buffer& source, uint64_t sou
 	if (static_cast<bool>((source_after | destination_after) & host_access)) {
 		after_stage |= vk::PipelineStageFlagBits::eHost;
 	}
+	DrainStats::NoteBarrier("buffer copy", vk::PipelineStageFlagBits::eTransfer, after_stage);
 	native.pipelineBarrier(vk::PipelineStageFlagBits::eTransfer, after_stage,
 	                       vk::DependencyFlagBits::eByRegion, 0, nullptr, 2, after, 0, nullptr);
 }
 
-void Buffer::Fill(uint64_t offset, uint64_t size, uint32_t value) {
+// KYTY_DEBUG_FILL_SITES=1: fills per caller, one line every 10 s (idle-01).
+static void NoteFillSite(FillSite site, uint64_t bytes) noexcept {
+	static const bool enabled = [] {
+		const char* text = KYTY_GETENV("KYTY_DEBUG_FILL_SITES");
+		return text != nullptr && text[0] == '1';
+	}();
+	if (!enabled) [[likely]] {
+		return;
+	}
+	constexpr size_t kSites = static_cast<size_t>(FillSite::Count);
+	static std::array<std::atomic<uint64_t>, kSites> counts {};
+	static std::array<std::atomic<uint64_t>, kSites> total_bytes {};
+	static std::atomic<int64_t>                      next_print_ns {0};
+	const auto idx = static_cast<size_t>(site) < kSites ? static_cast<size_t>(site)
+	                                                    : static_cast<size_t>(FillSite::Other);
+	counts[idx].fetch_add(1, std::memory_order_relaxed);
+	total_bytes[idx].fetch_add(bytes, std::memory_order_relaxed);
+	const auto now_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+	                        std::chrono::steady_clock::now().time_since_epoch())
+	                        .count();
+	int64_t expected = next_print_ns.load(std::memory_order_relaxed);
+	if (expected == 0) {
+		next_print_ns.compare_exchange_strong(expected, now_ns + 10'000'000'000LL,
+		                                      std::memory_order_relaxed);
+		return;
+	}
+	if (now_ns >= expected &&
+	    next_print_ns.compare_exchange_strong(expected, now_ns + 10'000'000'000LL,
+	                                          std::memory_order_relaxed)) {
+		std::printf("fill-sites 10s: dma=%" PRIu64 "(%" PRIu64 "B) label=%" PRIu64 "(%" PRIu64
+		            "B) gds=%" PRIu64 "(%" PRIu64 "B) bda=%" PRIu64 "(%" PRIu64 "B) other=%" PRIu64
+		            "(%" PRIu64 "B)\n",
+		            counts[0].exchange(0), total_bytes[0].exchange(0), counts[1].exchange(0),
+		            total_bytes[1].exchange(0), counts[2].exchange(0), total_bytes[2].exchange(0),
+		            counts[3].exchange(0), total_bytes[3].exchange(0), counts[4].exchange(0),
+		            total_bytes[4].exchange(0));
+		std::fflush(stdout);
+	}
+}
+
+void Buffer::Fill(uint64_t offset, uint64_t size, uint32_t value, FillSite site) {
 	if (((offset | size) & 3u) != 0) {
 		EXIT("Buffer: fill range must be dword aligned\n");
 	}
+	NoteFillSite(site, size);
 	auto& command = Scheduler().Current();
 	command.EndRendering();
 	const auto before =
@@ -253,6 +313,8 @@ void Buffer::Fill(uint64_t offset, uint64_t size, uint32_t value) {
 	            vk::AccessFlagBits::eTransferWrite);
 	const auto native = command.Handle();
 	GpuZones::Mark(native, DrainStats::Zone::BufferCopy, 4); // key 4: fill
+	DrainStats::NoteBarrier("buffer fill", vk::PipelineStageFlagBits::eAllCommands,
+	                        vk::PipelineStageFlagBits::eTransfer);
 	native.pipelineBarrier(vk::PipelineStageFlagBits::eAllCommands,
 	                       vk::PipelineStageFlagBits::eTransfer, vk::DependencyFlagBits::eByRegion,
 	                       0, nullptr, 1, &before, 0, nullptr);
@@ -260,6 +322,8 @@ void Buffer::Fill(uint64_t offset, uint64_t size, uint32_t value) {
 	const auto after =
 	    Barrier(offset, size, vk::AccessFlagBits::eTransferWrite,
 	            LaterAccessOr(LaterSite::Fill, vk::AccessFlagBits::eMemoryRead | vk::AccessFlagBits::eMemoryWrite));
+	DrainStats::NoteBarrier("buffer fill", vk::PipelineStageFlagBits::eTransfer,
+	                        vk::PipelineStageFlagBits::eAllCommands);
 	native.pipelineBarrier(vk::PipelineStageFlagBits::eTransfer,
 	                       vk::PipelineStageFlagBits::eAllCommands,
 	                       vk::DependencyFlagBits::eByRegion, 0, nullptr, 1, &after, 0, nullptr);

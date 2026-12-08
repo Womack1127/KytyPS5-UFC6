@@ -12,6 +12,7 @@
 #include "common/systemInfo.h"
 #include "common/threads.h"
 #include "common/switches.h"
+#include "graphics/frameReplay.h"
 #include "graphics/presentation/systemOverlay.h"
 #include "graphics/presentation/window.h"
 #include "kernel/fileSystem.h"
@@ -185,17 +186,50 @@ static void Execute(const std::filesystem::path& game_patch) {
 }
 
 void Run(const RunOptions& options) {
-	if (options.app0_dir.empty()) {
+	const bool replay_mode = !options.frame_replay_dir.empty();
+	if (!replay_mode && options.app0_dir.empty()) {
 		EXIT("app0 directory is required\n");
 	}
 
-	if (options.elf.empty()) {
+	if (!replay_mode && options.elf.empty()) {
 		EXIT("ELF is required\n");
 	}
 
-	const auto         param_json = options.app0_dir / "sce_sys" / "param.json";
+	const auto param_json =
+	    options.app0_dir.empty() ? std::filesystem::path() : (options.app0_dir / "sce_sys" / "param.json");
 	Common::Subsystems subsystems(true);
 	Init(options.config, param_json, subsystems);
+
+	if (replay_mode) {
+		PrintSystemInfo();
+		std::string title_id;
+		if (Loader::SystemContentParamSfoGetString("TITLE_ID", &title_id) && !title_id.empty()) {
+			Log::WriteToConsoleAndLog(fmt::format("Title ID: {}\n", title_id));
+		}
+		if (!options.app0_dir.empty()) {
+			Libs::LibKernel::FileSystem::Mount(options.app0_dir, "/app0");
+			Libs::LibKernel::FileSystem::Mount(options.app0_dir, "/hostapp");
+			MountSandboxDirs();
+			auto* rt = Common::Singleton<Loader::RuntimeLinker>::Instance();
+			Libs::InitAll(rt->Symbols());
+			if (!options.elf.empty()) {
+				LoadElf(options.elf);
+			}
+		}
+		struct ReplayArgs {
+			std::filesystem::path dir;
+			uint32_t              frames = 0;
+			uint32_t              warmup = 30;
+		} args {options.frame_replay_dir, options.frame_replay_frames, options.frame_replay_warmup};
+		Common::Thread replay_thread(
+		    [](void* param) {
+			    const auto* a = static_cast<const ReplayArgs*>(param);
+			    Libs::Graphics::FrameReplay::Run(a->dir, a->frames, a->warmup);
+		    },
+		    &args);
+		Libs::Graphics::WindowRun();
+		std::quick_exit(0);
+	}
 
 	ClearDebugTextureFolder();
 

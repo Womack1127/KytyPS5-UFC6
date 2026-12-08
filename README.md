@@ -1,3 +1,131 @@
+# KytyPS5-UFC6
+
+A fork of [peepoxx/KytyPS5](https://github.com/peepoxx/KytyPS5), itself a modified
+[KytyPS5](https://github.com/KytyPS5/KytyPS5), tuned for **EA Sports UFC 6 (PPSA23566, v01.006.000)** on PC,
+with a launcher in the style of [PORTHEON](#credits-and-license)'s. The goal is a steady 60 fps in fights in
+PS5 Pro mode at native 1440p + DLAA, with crowd, ray tracing and full shadows, on NVIDIA, AMD and Intel GPUs.
+Most of the engine work is general and helps other games too.
+
+Project page: [`docs/index.html`](docs/index.html) (served by GitHub Pages from `/docs`).
+
+> [!IMPORTANT]
+> This repository and the release zip contain **no game files**: no game executables, no assets, no firmware,
+> no keys, no shader dumps, no frame captures. You need your own legally dumped copy of the game.
+> Not affiliated with Sony, EA, PORTHEON or the KytyPS5 developers.
+
+## Play it
+
+1. Download `UFC6-Kyty-v1.0.zip` from **[Releases](../../releases)** and extract it anywhere.
+2. Double-click **`UFC6-Launcher.exe`**.
+3. First time only: click **CHOOSE GAME** and pick your UFC 6 folder (the one with `eboot.bin`).
+4. Click **PLAY**.
+
+The launcher picks good graphics settings on its first start and remembers your choices. Everything else
+(resolution, PS5 Pro + DLSS, shadows, crowd, audio, controller, cheats) is in its menus. Cheats sit in one
+**Cheats** folder in the left menu and are all off until you turn them on.
+
+PS5 Pro mode upscales with NVIDIA DLSS (RTX cards): put `nvngx_dlss.dll` in the `dlss` folder next to the
+launcher (found automatically if PORTHEON is installed). Not shipped here: it is NVIDIA's file.
+
+### Report a problem
+
+In the launcher click **Report a problem** (bottom left; Home also offers it after a game closes with an
+error). It saves `_Reports\UFC6-Report-<time>.zip` and opens a [new issue](../../issues/new/choose) with your
+graphics card, driver, Windows version and settings filled in: say what happened and drag the zip into it.
+The zip holds `report.txt` (PC specs, launcher settings and folders), the log of your last game and the patch
+file the game ran with. Your Windows user name, PC name and player name are taken out; open `report.txt` to see
+exactly what is shared.
+
+## Status
+
+Work in progress. On the test PC (RTX 3090, Ryzen 7 7800X3D, 32 GB) fights in Pro mode at native 1440p + DLAA
+with crowd, RT and full shadows run at about 44 to 50 fps, with GPU busy time around 17.5 to 18 ms per frame.
+Menus run at about 32 fps (fighter select at 60). The remaining work is mostly GPU idle gaps between
+submissions and a few heavy shaders.
+
+## What this fork adds
+
+**Engine (`src/`)**, compared with upstream peepoxx/KytyPS5 `09eaab28`:
+
+- **Frame capture and headless replay** (`graphics/frameCapture.*`, `graphics/frameReplay.*`): records a stretch
+  of gameplay (GPU submissions plus the memory they touch) and replays it without the game, deterministically
+  (every end-of-pipe write is checked per address, GPU timestamps come from the capture). Used to A/B engine
+  changes on identical frames: 200-frame runs repeat within about 1%.
+- **Shader replacements** (`KYTY_SHADER_REPLACE`): hand-written GLSL versions of the heaviest UFC 6 compute and
+  pixel shaders, loaded only when the game's shader hash and the translation hash both match. 58 compiled
+  replacements in `ufc6/lab/study5/replace`, sources in `ufc6/lab/study*`.
+- **Shader translator**: exec-mask select sinking, native half-float ops, wave vote ops, read-only buffer
+  decorations, lazy array lengths, BVH8 ray tracing emitter improvements (wide loads, faster sort and stack),
+  optional wave64-as-two-warps.
+- **Renderer**: narrower barriers (upscaler, uploads, fills, tiler, shader), dependency-chain flush skipping,
+  fault scan on flip, idle buffer cleanup and shadow interval (from
+  [Gabo-111/Kyty-UFC5-Optimized](https://github.com/Gabo-111/Kyty-UFC5-Optimized)), direct GPU tiler shaders,
+  sampler LOD bias and anisotropy cap, DLSS/DLAA and FSR paths, a portability tier for AMD and Intel
+  (`host_gpu/portability.*`).
+- **Diagnostics**: per-interval drain stats (GPU busy, GPU gap, draws, barriers), GPU timeline, per-shader GPU
+  zones, Tracy zones, texture cache mismatch logging, mod logging (`loader/modLog*`).
+- **Input and audio**: DualSense haptics and controller fixes.
+
+**Launcher (`ufc6/launcher/`)**: native Win32 app. Home with PLAY, graphics presets (Low to Ultra, PS5 Pro +
+DLSS), display, audio, controller and game settings, last session and logs, and the cheats (training, career,
+economy, fight, moves). It starts the engine with the A/B-tested engine switches and writes the game patch from
+`portheon-patch.json` for the chosen settings. `build.cmd` builds the public `UFC6-Launcher.exe`;
+`make_release.py` packs the release zip.
+
+Most engine behaviour sits behind `KYTY_*` environment switches and is off unless set; the launcher sets the
+tested ones, and `ufc6/run/Play-perf.cmd` documents each switch next to the word that turns it on.
+
+**Tooling and notes (`ufc6/`)**:
+
+| Folder | What it is |
+| --- | --- |
+| `ufc6/launcher/` | The launcher source, its build and the release packer |
+| `ufc6/build.cmd` | Engine release build with clang-cl + LTO (the build every test used) |
+| `ufc6/run/` | Developer launch and test scripts (`Play-perf.cmd` and its option words), report scripts, game patch JSON |
+| `ufc6/lab/study5/replace/` | The 58 compiled shader replacements |
+| `ufc6/lab/study*/` | Shader rewrites (GLSL sources), benches and notes, one folder per study |
+| `ufc6/lab/replay/` | Headless replay bench (`run_replay.ps1`, `probe_replay.ps1`, `capinfo.py`) |
+| `ufc6/lab/tools/` | `fightreport.py` (log summary and A/B), `dispatchbench` (single-dispatch GPU bench), `abshots.py` |
+| `ufc6/lab/mods/` | Career mode modding research and logger |
+| `ufc6/tools/shader-map/` | Builds a map from game shader hashes to the game's own shader names |
+| `ufc6/lab/HANDOFF.md` | The full work log, newest state at the top |
+
+Paths in the research scripts and notes were anonymized to `<repo>`, `<home>` and `<game>`.
+
+## Build it yourself
+
+Windows with Visual Studio 2022 Build Tools, CMake, Ninja, LLVM (clang-cl) and glslang:
+
+```bat
+ufc6\build.cmd
+ufc6\launcher\build.cmd
+python -I ufc6\launcher\make_release.py --engine build\kyty_emulator.exe
+```
+
+That gives `build\kyty_emulator.exe`, `ufc6\launcher\UFC6-Launcher.exe` and the release folder and zip under
+`publish\release`. The upstream CMake instructions below work for the engine as well.
+
+Developer runs without the launcher: copy the engine to `ufc6\run\kyty_emulator-merge.exe`,
+`set UFC6_GAME=D:\path\to\UFC 6`, then from `ufc6\run`:
+`Play-perf.cmd pro native1440 dlaa crowd fullshadows replace rt01 nozones`. Logs go to `ufc6\run\_Logs`.
+
+## Credits and license
+
+GPL-2.0, like upstream (`LICENSE`, `LICENSES/`).
+
+- **KytyPS5** developers and contributors, and **Kyty** by InoriRus: the emulator this is built on.
+- **peepoxx**: the KytyPS5 fork this one starts from (performance and accuracy changes).
+- **PORTHEON** (XAndromedaXR): the UFC 6 game patch set (`portheon-patch.json`: frame pacing, render scale,
+  DLSS / PS5 Pro hooks, crowd and shadow options), the PS5 Pro DLSS patch rows and two fight cheats in the
+  launcher come from PORTHEON's GPL-2.0 launcher, and our launcher follows its design. Thank you.
+- **Gabo-111**: Kyty-UFC5-Optimized (idle buffer cleanup, shadow interval, sampler options).
+- Some of the code and shader rewrites were written with AI assistance (Claude, Gemini) and checked against the
+  game in play-tests and headless replays.
+
+---
+
+*Upstream README follows.*
+
 > Unofficial, modified version of [KytyPS5](https://github.com/KytyPS5/KytyPS5), based on commit `dad900c61`, with work
 > from other KytyPS5 forks. Licensed under GPL-2.0, see `LICENSE`. Changes date from October and November 2026. It contains
 > no games or firmware. The text below is the original KytyPS5 README.

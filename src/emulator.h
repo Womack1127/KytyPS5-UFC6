@@ -13,6 +13,9 @@ struct RunOptions {
 	std::filesystem::path app0_dir;
 	std::filesystem::path elf;
 	std::filesystem::path game_patch;
+	std::filesystem::path frame_replay_dir;
+	uint32_t              frame_replay_frames = 0;
+	uint32_t              frame_replay_warmup = 30;
 };
 
 void Run(const RunOptions& options);

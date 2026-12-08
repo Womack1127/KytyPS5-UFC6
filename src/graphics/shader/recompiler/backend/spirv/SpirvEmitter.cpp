@@ -3,7 +3,9 @@
 #include "common/assert.h"
 #include "common/switches.h"
 #include "graphics/shader/recompiler/backend/spirv/spirvEmitterInternal.h"
+#include "graphics/shader/recompiler/ShaderRecompiler.h"
 #include "graphics/shader/recompiler/ir/ShaderIR.h"
+#include "graphics/shader/recompiler/ir/passes/BindingLayout.h"
 
 #include <algorithm>
 #include <array>
@@ -12,6 +14,8 @@
 #include <cstdlib>
 #include <cstring>
 #include <optional>
+#include <string>
+#include <string_view>
 #include <vector>
 
 #include <fmt/format.h>
@@ -27,6 +31,25 @@ bool SplitWavesEnabled() {
 		return value != nullptr && value[0] == '1';
 	}();
 	return enabled;
+}
+
+// KYTY_WAVE64_WARPS_ONLY=<hash,hash,...>: split only these shaders (hex hash prefixes). UFC 6
+// hangs the GPU at boot in c4ecee421e521de6 (waterfall loop + cross-wave atomics) when every
+// eligible shader splits.
+bool SplitWaveAllowed(uint64_t hash) {
+	static const std::vector<std::string> only = [] {
+		std::vector<std::string> list;
+		const char*              text = KYTY_GETENV("KYTY_WAVE64_WARPS_ONLY");
+		for (std::string_view rest = text != nullptr ? text : ""; !rest.empty();) {
+			const auto comma = rest.find(',');
+			if (comma != 0) list.emplace_back(rest.substr(0, comma));
+			rest = comma == std::string_view::npos ? std::string_view {} : rest.substr(comma + 1);
+		}
+		return list;
+	}();
+	if (only.empty()) return true;
+	const auto hex = fmt::format("{:016x}", hash);
+	return std::ranges::any_of(only, [&](const std::string& p) { return hex.starts_with(p); });
 }
 
 // KYTY_WAVE64_LOCAL_BRANCHES=0 keeps every branch of a split wave whole-wave (A/B runs).
@@ -81,6 +104,11 @@ void ValidateNativeProgram(const IR::Program& program, bool lds_storage) {
 	const bool table = program.bindings.table;
 	if (!program.info.buffers.empty() && !table) {
 		Expect(Kind::Buffers, Dense(program.info.buffers.size()));
+		if (UniformBuffersEnabled()) {
+			if (auto constant = IR::ConstantOnlyBuffers(program); !constant.empty()) {
+				Expect(Kind::UniformBuffers, std::move(constant));
+			}
+		}
 	}
 	for (uint32_t i = 0; i < program.info.images.size(); i++) {
 		const auto kind = IR::DescriptorBindingForImage(program.info.images[i]);
@@ -335,6 +363,7 @@ Emitter::SpirvRequirements Emitter::AnalyzeProgramRequirements(const IR::Program
 		for (const auto& inst: *block) {
 			requirements.float64 |= inst.GetType() == IR::Type::F64;
 			requirements.float16 |= inst.GetOpcode() == IR::ValueOpcode::FPAddF16x2 ||
+			                        inst.GetOpcode() == IR::ValueOpcode::FPSubF16x2 ||
 			                        inst.GetOpcode() == IR::ValueOpcode::FPMulF16x2 ||
 			                        inst.GetOpcode() == IR::ValueOpcode::FPFmaF16x2 ||
 			                        inst.GetOpcode() == IR::ValueOpcode::FPSaturateF16x2 ||
@@ -532,15 +561,296 @@ std::vector<uint32_t> EmitProgram(const IR::Program& program,
 	const auto* workgroup = ShaderWorkgroupInput(program.stage, input_info);
 	const bool narrow_host =
 	    workgroup != nullptr && program.wave_size == 64u && workgroup->host_subgroup_size == 32u;
+	// KYTY_WAVE_INDEPENDENT=1 (default on): a wave64 compute shader with no cross-lane ops, no
+	// guest LaneId / ADD_TID, no Ballot, and only unconditional non-loop workgroup barriers runs
+	// identically on 32-wide host subgroups at its native LocalSize (lane_count = 1), avoiding
+	// 2x VGPR doubling from wave64 projection.
+	static const bool wave_independent_enabled = [] {
+		const char* text = KYTY_GETENV("KYTY_WAVE_INDEPENDENT");
+		return text == nullptr || text[0] != '0';
+	}();
+	const bool wave_independent = [&]() -> bool {
+		if (!narrow_host || !wave_independent_enabled || program.stage != ShaderType::Compute ||
+		    state.requirements.compute_derivatives || program.blocks.empty()) {
+			return false;
+		}
+		for (const auto& buf: program.info.buffers) {
+			if ((buf.packed_stride & (1u << 20u)) != 0u) {
+				return false;
+			}
+		}
+		// 1. Recognizes Translator::ThreadBit(mask_lo, mask_hi) exactly:
+		//    lane -> ULessThan32(lane, 32) -> SelectU32(lt32, lo, hi) = word
+		//    lane -> BitwiseAnd32(lane, 31) -> ShiftRightLogical32(word, bit)
+		//         -> BitwiseAnd32(shr, 1) -> INotEqual32(lsb, 0)
+		auto is_thread_bit_lane_id = [](const IR::Inst& lane,
+		                                IR::Value& out_lo, IR::Value& out_hi,
+		                                const IR::Inst*& out_sel) -> bool {
+			const IR::Inst* sel = nullptr;
+			const IR::Inst* bit = nullptr;
+			for (const auto& use: lane.Uses()) {
+				const auto* u = use.user;
+				if (u == nullptr) return false;
+				if (u->GetOpcode() == IR::ValueOpcode::ULessThan32 && use.operand == 0 &&
+				    u->Arg(1).IsImmediate() && u->Arg(1).U32() == 32u) {
+					if (sel != nullptr || u->Uses().size() != 1u) return false;
+					const auto& su = *u->Uses().begin();
+					if (su.user == nullptr || su.operand != 0 ||
+					    su.user->GetOpcode() != IR::ValueOpcode::SelectU32) return false;
+					sel = su.user;
+				} else if (u->GetOpcode() == IR::ValueOpcode::BitwiseAnd32 &&
+				           ((use.operand == 0 && u->Arg(1).IsImmediate() && u->Arg(1).U32() == 31u) ||
+				            (use.operand == 1 && u->Arg(0).IsImmediate() && u->Arg(0).U32() == 31u))) {
+					if (bit != nullptr) return false;
+					bit = u;
+				} else {
+					return false;
+				}
+			}
+			if (sel == nullptr || bit == nullptr || sel->Uses().size() != 1u ||
+			    bit->Uses().size() != 1u) {
+				return false;
+			}
+			const auto& shr_use = *sel->Uses().begin();
+			const auto& bit_use = *bit->Uses().begin();
+			if (shr_use.user == nullptr || shr_use.user != bit_use.user ||
+			    shr_use.operand != 0 || bit_use.operand != 1 ||
+			    shr_use.user->GetOpcode() != IR::ValueOpcode::ShiftRightLogical32) {
+				return false;
+			}
+			const auto* shr = shr_use.user;
+			if (shr->Uses().size() != 1u) return false;
+			const auto* lsb = shr->Uses().begin()->user;
+			if (lsb == nullptr || lsb->GetOpcode() != IR::ValueOpcode::BitwiseAnd32 ||
+			    !lsb->Arg(1).IsImmediate() || lsb->Arg(1).U32() != 1u ||
+			    lsb->Uses().size() != 1u) {
+				return false;
+			}
+			const auto* cmp = lsb->Uses().begin()->user;
+			if (cmp == nullptr || cmp->GetOpcode() != IR::ValueOpcode::INotEqual32 ||
+			    !cmp->Arg(1).IsImmediate() || cmp->Arg(1).U32() != 0u) {
+				return false;
+			}
+			out_lo  = sel->Arg(1);
+			out_hi  = sel->Arg(2);
+			out_sel = sel;
+			return true;
+		};
+		auto is_uniform_exec_mask_word = [](IR::Value root) -> bool {
+			std::vector<IR::Value>              work {root};
+			std::unordered_set<const IR::Inst*> seen;
+			while (!work.empty()) {
+				const auto v = work.back().Resolve();
+				work.pop_back();
+				if (v.IsImmediate()) {
+					const uint32_t c = v.U32();
+					if (c != 0u && c != 0xffffffffu) return false;
+					continue;
+				}
+				const auto* inst = v.TryInstruction();
+				if (inst == nullptr) return false;
+				if (!seen.insert(inst).second) continue;
+				switch (inst->GetOpcode()) {
+					case IR::ValueOpcode::CompositeExtractU32x4: {
+						const auto*    src = inst->Arg(0).Resolve().TryInstruction();
+						const uint32_t idx =
+						    inst->Arg(1).IsImmediate() ? inst->Arg(1).U32() : 99u;
+						if (src == nullptr || src->GetOpcode() != IR::ValueOpcode::Ballot ||
+						    idx > 1u) {
+							return false;
+						}
+						break;
+					}
+					case IR::ValueOpcode::BitwiseAnd32:
+					case IR::ValueOpcode::BitwiseOr32:
+					case IR::ValueOpcode::BitwiseXor32:
+					case IR::ValueOpcode::BitwiseNot32:
+					case IR::ValueOpcode::Phi:
+						for (size_t i = 0; i < inst->NumArgs(); i++) {
+							work.push_back(inst->Arg(i));
+						}
+						break;
+					case IR::ValueOpcode::SelectU32:
+						work.push_back(inst->Arg(1));
+						work.push_back(inst->Arg(2));
+						break;
+					default: return false;
+				}
+			}
+			return true;
+		};
+		std::unordered_set<const IR::Inst*> valid_thread_bit_selects;
+		for (const auto* block: program.blocks) {
+			for (const auto& inst: *block) {
+				if (inst.GetOpcode() != IR::ValueOpcode::LaneId) continue;
+				IR::Value       lo, hi;
+				const IR::Inst* sel = nullptr;
+				if (!is_thread_bit_lane_id(inst, lo, hi, sel) ||
+				    !is_uniform_exec_mask_word(lo) || !is_uniform_exec_mask_word(hi)) {
+					return false;
+				}
+				valid_thread_bit_selects.insert(sel);
+			}
+		}
+		auto ballot_only_feeds_branch = [&](const IR::Inst& ballot) -> bool {
+			std::vector<const IR::Inst*>        work {&ballot};
+			std::unordered_set<const IR::Inst*> seen {&ballot};
+			while (!work.empty()) {
+				const auto* cur = work.back();
+				work.pop_back();
+				for (const auto& use: cur->Uses()) {
+					const auto* user = use.user;
+					if (user == nullptr) {
+						return false;
+					}
+					switch (user->GetOpcode()) {
+						case IR::ValueOpcode::ConditionRef:
+							break;
+						case IR::ValueOpcode::SelectU32:
+							if (!valid_thread_bit_selects.contains(user)) {
+								return false;
+							}
+							break;
+						case IR::ValueOpcode::CompositeExtractU32x4:
+							if (!user->Arg(1).IsImmediate() || user->Arg(1).U32() > 1u) {
+								return false;
+							}
+							if (seen.insert(user).second) {
+								work.push_back(user);
+							}
+							break;
+						case IR::ValueOpcode::CompositeExtractU64:
+						case IR::ValueOpcode::CompositeExtractU32x2:
+						case IR::ValueOpcode::BitwiseAnd32:
+						case IR::ValueOpcode::BitwiseOr32:
+						case IR::ValueOpcode::BitwiseXor32:
+						case IR::ValueOpcode::BitwiseNot32:
+						case IR::ValueOpcode::Phi:
+						case IR::ValueOpcode::IEqual32:
+						case IR::ValueOpcode::IEqual64:
+						case IR::ValueOpcode::INotEqual32:
+						case IR::ValueOpcode::INotEqual64:
+						case IR::ValueOpcode::LogicalNot:
+						case IR::ValueOpcode::LogicalAnd:
+						case IR::ValueOpcode::LogicalOr:
+							if (seen.insert(user).second) {
+								work.push_back(user);
+							}
+							break;
+						default:
+							return false;
+					}
+				}
+			}
+			return true;
+		};
+		std::vector<const IR::Block*> barrier_blocks;
+		for (const auto* block: program.blocks) {
+			for (const auto& inst: *block) {
+				switch (inst.GetOpcode()) {
+					case IR::ValueOpcode::ReadFirstLane:
+					case IR::ValueOpcode::ReadLane:
+					case IR::ValueOpcode::WriteLane:
+					case IR::ValueOpcode::Permlane16U32:
+					case IR::ValueOpcode::PermuteU32:
+					case IR::ValueOpcode::BpermuteU32:
+					case IR::ValueOpcode::SwizzleU32:
+					case IR::ValueOpcode::DppMoveU32:
+					case IR::ValueOpcode::DppUpdateU32:
+					case IR::ValueOpcode::WqmU64:
+						return false;
+					case IR::ValueOpcode::Ballot:
+						if (!ballot_only_feeds_branch(inst)) {
+							return false;
+						}
+						break;
+					case IR::ValueOpcode::Barrier:
+						barrier_blocks.push_back(block);
+						break;
+					default:
+						break;
+				}
+			}
+		}
+		// Every barrier block must post-dominate entry and not lie on a cycle (executed exactly
+		// once by every invocation in the workgroup, so splitting 64 -> 2x32 cannot deadlock).
+		const auto* entry = program.blocks.front();
+		for (const auto* b: barrier_blocks) {
+			// Check post-dominance: can we reach an exit block from entry without passing b?
+			if (entry != b) {
+				std::unordered_set<const IR::Block*> seen;
+				std::vector<const IR::Block*>        work {entry};
+				seen.insert(entry);
+				while (!work.empty()) {
+					const auto* cur = work.back();
+					work.pop_back();
+					const auto succs = cur->ImmSuccessors();
+					if (succs.empty()) {
+						return false;
+					}
+					for (const auto* s: succs) {
+						if (s != b && seen.insert(s).second) {
+							work.push_back(s);
+						}
+					}
+				}
+			}
+			// Check non-cycle: can b reach itself?
+			std::unordered_set<const IR::Block*> seen;
+			std::vector<const IR::Block*>        work;
+			for (const auto* s: b->ImmSuccessors()) {
+				if (s == b) {
+					return false;
+				}
+				if (seen.insert(s).second) {
+					work.push_back(s);
+				}
+			}
+			while (!work.empty()) {
+				const auto* cur = work.back();
+				work.pop_back();
+				for (const auto* s: cur->ImmSuccessors()) {
+					if (s == b) {
+						return false;
+					}
+					if (seen.insert(s).second) {
+						work.push_back(s);
+					}
+				}
+			}
+		}
+		return true;
+	}();
+	// KYTY_DEBUG_WAVE_INDEPENDENT_LDS=1: list the wave-independent shaders that touch LDS, with
+	// their barrier count (LDS shared between the two host halves needs a barrier between them).
+	static const bool debug_wi_lds = KYTY_GETENV("KYTY_DEBUG_WAVE_INDEPENDENT_LDS") != nullptr;
+	if (debug_wi_lds && wave_independent) [[unlikely]] {
+		uint32_t lds_ops = 0, barriers = 0;
+		for (const auto* block: program.blocks) {
+			for (const auto& inst: *block) {
+				if (inst.GetOpcode() == IR::ValueOpcode::Barrier) barriers++;
+				if (IR::SharedAccessOf(inst.GetOpcode()) != IR::SharedAccess::None &&
+				    program.memory_info[inst.Flags<IR::MemoryFlags>().index].kind == IR::ResourceKind::Lds) {
+					lds_ops++;
+				}
+			}
+		}
+		if (lds_ops != 0) {
+			std::printf("wave-independent-lds: hash=%016llx threads=%ux%ux%u lds_ops=%u barriers=%u\n",
+			            static_cast<unsigned long long>(program.shader_hash), workgroup->threads_num[0],
+			            workgroup->threads_num[1], workgroup->threads_num[2], lds_ops, barriers);
+		}
+	}
 	// Split waves need the workgroup to be one whole wave: their barriers synchronize the
 	// workgroup, and every lane exists. Explicitly laid out LDS cannot hold a separate exchange.
 	state.split_wave =
-	    narrow_host && SplitWavesEnabled() && program.stage == ShaderType::Compute &&
+	    narrow_host && !wave_independent && SplitWavesEnabled() && SplitWaveAllowed(program.shader_hash) &&
+	    program.stage == ShaderType::Compute &&
 	    std::max(workgroup->threads_num[0], 1u) * std::max(workgroup->threads_num[1], 1u) *
 	            std::max(workgroup->threads_num[2], 1u) == 64u &&
 	    !state.requirements.compute_derivatives && !state.requirements.shared_int64_atomics &&
 	    state.lds_storage_class == spv::StorageClassWorkgroup;
-	state.lane_count = narrow_host && !state.split_wave ? 2u : 1u;
+	state.lane_count = narrow_host && !wave_independent && !state.split_wave ? 2u : 1u;
 	// KYTY_DEBUG_WAVE_DECISION=<hex hash>: how this shader's guest wave maps to host invocations.
 	static const uint64_t wave_decision = [] {
 		const char* text = KYTY_GETENV("KYTY_DEBUG_WAVE_DECISION");

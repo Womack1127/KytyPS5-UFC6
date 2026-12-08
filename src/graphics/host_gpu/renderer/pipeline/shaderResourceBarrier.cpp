@@ -2,6 +2,7 @@
 
 #include "common/assert.h"
 #include "common/switches.h"
+#include "graphics/host_gpu/portability.h"
 #include "graphics/host_gpu/renderer/debug.h"
 #include "graphics/shader/shader.h"
 #include "graphics/shader/shaderBindings.h"
@@ -61,17 +62,46 @@ vk::MemoryBarrier MakeShaderWriteDependency() {
 	return barrier;
 }
 
+static bool ShaderBarrierNarrowOn() {
+	static const bool enabled = [] {
+		const char* text = KYTY_GETENV("KYTY_SHADER_BARRIER_NARROW");
+		return text != nullptr && text[0] == '1';
+	}();
+	if (!enabled || !Portability::Allow(Portability::Switch::ShaderBarrierNarrow)) {
+		return false;
+	}
+	static FileSwitch off(KYTY_GETENV("KYTY_SHADER_BARRIER_NARROW_OFF_FILE"), "shader-barrier");
+	return !off.Exists();
+}
+
 vk::MemoryBarrier MakeShaderAccessDependency() {
 	vk::MemoryBarrier barrier {};
-	barrier.srcAccessMask = vk::AccessFlagBits::eShaderRead | vk::AccessFlagBits::eShaderWrite;
-	barrier.dstAccessMask =
-	    LaterAccessOr(LaterSite::Dispatch, vk::AccessFlagBits::eMemoryRead | vk::AccessFlagBits::eMemoryWrite);
+	if (ShaderBarrierNarrowOn()) {
+		barrier.srcAccessMask = vk::AccessFlagBits::eShaderWrite;
+		barrier.dstAccessMask = LaterAccessOr(
+		    LaterSite::Dispatch,
+		    vk::AccessFlagBits::eShaderRead | vk::AccessFlagBits::eShaderWrite |
+		        vk::AccessFlagBits::eVertexAttributeRead | vk::AccessFlagBits::eIndexRead |
+		        vk::AccessFlagBits::eUniformRead | vk::AccessFlagBits::eIndirectCommandRead |
+		        vk::AccessFlagBits::eTransferRead | vk::AccessFlagBits::eTransferWrite |
+		        vk::AccessFlagBits::eColorAttachmentRead | vk::AccessFlagBits::eColorAttachmentWrite |
+		        vk::AccessFlagBits::eDepthStencilAttachmentRead |
+		        vk::AccessFlagBits::eDepthStencilAttachmentWrite);
+	} else {
+		barrier.srcAccessMask = vk::AccessFlagBits::eShaderRead | vk::AccessFlagBits::eShaderWrite;
+		barrier.dstAccessMask =
+		    LaterAccessOr(LaterSite::Dispatch, vk::AccessFlagBits::eMemoryRead | vk::AccessFlagBits::eMemoryWrite);
+	}
 	return barrier;
 }
 
 vk::MemoryBarrier MakeShaderWriteHazardDependency() {
 	vk::MemoryBarrier barrier {};
-	barrier.srcAccessMask = vk::AccessFlagBits::eMemoryRead | vk::AccessFlagBits::eMemoryWrite;
+	barrier.srcAccessMask = ShaderBarrierNarrowOn()
+	                            ? (vk::AccessFlagBits::eShaderWrite | vk::AccessFlagBits::eTransferWrite |
+	                               vk::AccessFlagBits::eColorAttachmentWrite |
+	                               vk::AccessFlagBits::eDepthStencilAttachmentWrite)
+	                            : (vk::AccessFlagBits::eMemoryRead | vk::AccessFlagBits::eMemoryWrite);
 	barrier.dstAccessMask = vk::AccessFlagBits::eShaderRead | vk::AccessFlagBits::eShaderWrite;
 	return barrier;
 }
@@ -96,9 +126,17 @@ uint32_t GlobalBarrierLiteLevel() noexcept {
 		const char* text = KYTY_GETENV("KYTY_GLOBAL_BARRIER_LITE");
 		return text != nullptr ? static_cast<uint32_t>(std::strtoul(text, nullptr, 10)) : 0u;
 	}();
-	// KYTY_DEBUG_AB=barrierlite: full barriers again in the ab=off windows (in-run comparison).
-	static const bool ab = AbSelected("barrierlite");
-	return ab && AbFeatureOff() ? 0u : level;
+	// KYTY_DEBUG_AB=barrierlite: full barriers again in the ab=off windows (in-run comparison), or
+	// level KYTY_GLOBAL_BARRIER_LITE_AB_OFF there (2 against 1).
+	static const bool     ab        = AbSelected("barrierlite");
+	static const uint32_t off_level = [] {
+		const char* text = KYTY_GETENV("KYTY_GLOBAL_BARRIER_LITE_AB_OFF");
+		return text != nullptr ? static_cast<uint32_t>(std::strtoul(text, nullptr, 10)) : 0u;
+	}();
+	if (!Portability::Allow(Portability::Switch::GlobalBarrierLite)) {
+		return 0u;
+	}
+	return ab && AbFeatureOff() ? off_level : level;
 }
 
 bool GlobalBarrierLiteEnabled() noexcept {
@@ -132,16 +170,27 @@ bool HasShaderBufferWrites(const ShaderStageRuntime& runtime) {
 void ShaderAccessBarrier(vk::CommandBuffer vk_buffer, vk::PipelineStageFlags source_stages) {
 	EXIT_IF(vk_buffer == nullptr || !source_stages);
 	const auto barrier = MakeShaderAccessDependency();
-	vk_buffer.pipelineBarrier(source_stages, vk::PipelineStageFlagBits::eAllCommands,
-	                          vk::DependencyFlags {}, 1, &barrier, 0, nullptr, 0, nullptr);
+	const auto dst_stages = ShaderBarrierNarrowOn()
+	                            ? (vk::PipelineStageFlagBits::eDrawIndirect |
+	                               vk::PipelineStageFlagBits::eComputeShader |
+	                               vk::PipelineStageFlagBits::eAllGraphics |
+	                               vk::PipelineStageFlagBits::eTransfer)
+	                            : vk::PipelineStageFlags {vk::PipelineStageFlagBits::eAllCommands};
+	vk_buffer.pipelineBarrier(source_stages, dst_stages, vk::DependencyFlags {}, 1, &barrier, 0,
+	                          nullptr, 0, nullptr);
 }
 
 void ShaderWriteHazardBarrier(vk::CommandBuffer      vk_buffer,
                               vk::PipelineStageFlags destination_stages) {
 	EXIT_IF(vk_buffer == nullptr || !destination_stages);
 	const auto barrier = MakeShaderWriteHazardDependency();
-	vk_buffer.pipelineBarrier(vk::PipelineStageFlagBits::eAllCommands, destination_stages,
-	                          vk::DependencyFlags {}, 1, &barrier, 0, nullptr, 0, nullptr);
+	const auto src_stages = ShaderBarrierNarrowOn()
+	                            ? (vk::PipelineStageFlagBits::eComputeShader |
+	                               vk::PipelineStageFlagBits::eAllGraphics |
+	                               vk::PipelineStageFlagBits::eTransfer)
+	                            : vk::PipelineStageFlags {vk::PipelineStageFlagBits::eAllCommands};
+	vk_buffer.pipelineBarrier(src_stages, destination_stages, vk::DependencyFlags {}, 1, &barrier,
+	                          0, nullptr, 0, nullptr);
 }
 
 void ShaderWriteBarrier(vk::CommandBuffer vk_buffer, vk::PipelineStageFlags source_stages) {

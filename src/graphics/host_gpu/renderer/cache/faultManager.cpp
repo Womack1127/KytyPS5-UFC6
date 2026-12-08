@@ -146,6 +146,7 @@ void FaultManager::ProcessFaultBuffer() {
 	dependency.dependencyFlags          = vk::DependencyFlagBits::eByRegion;
 	dependency.bufferMemoryBarrierCount = 1;
 	dependency.pBufferMemoryBarriers    = &pre_barrier;
+	DrainStats::NoteBarrier2("fault buffer scan", dependency);
 	command.pipelineBarrier2(dependency);
 	command.bindPipeline(vk::PipelineBindPoint::eCompute, m_fault_process_pipeline);
 	command.pushDescriptorSetKHR(vk::PipelineBindPoint::eCompute,
@@ -154,6 +155,7 @@ void FaultManager::ProcessFaultBuffer() {
 	const auto num_workgroups = (num_threads + 63) / 64;
 	command.dispatch(static_cast<uint32_t>(num_workgroups), 1, 1);
 	dependency.pBufferMemoryBarriers = &post_barrier;
+	DrainStats::NoteBarrier2("fault buffer scan", dependency);
 	command.pipelineBarrier2(dependency);
 
 	const auto area = m_current_area;
@@ -178,6 +180,17 @@ void FaultManager::ProcessFaultBuffer() {
 		}
 		for (uint32_t index = 1; index <= count; ++index) {
 			const auto address = BufferCache::GuestAddress(faults[index]);
+			// PORTHEON 2026-11-12 (UFC 6, PS5 Pro mode, main menu load: 3 of 8 starts ended in
+			// bufferCache.cpp's Register): a page that is not guest memory is left out instead of
+			// ending the program; the shader read the zero page there and goes on doing so.
+			if (!BufferCache::RangeUsable(address, BufferCache::CACHING_PAGESIZE)) [[unlikely]] {
+				static uint32_t skipped = 0;
+				if (skipped++ < 20u) {
+					std::printf("bda-fault: page 0x%016" PRIx64 " is not guest memory, left out\n", address);
+					std::fflush(stdout);
+				}
+				continue;
+			}
 			fault_ranges.Add(address, BufferCache::CACHING_PAGESIZE);
 			LOGF("Accessed non-GPU cached memory at 0x%016" PRIx64 "\n", address);
 			// KYTY_DEBUG_BDA_FAULTS=1 prints the pages shaders found missing in the BDA page table.

@@ -353,7 +353,7 @@ private:
 	void InitializeShaderPrecompile();
 	void InstallOptimizedPipeline(Pipeline& pipeline, CommandBuffer& command);
 	void WaitForPrecompile();
-	void ReplayPrecompiled(std::vector<ShaderPrecompile::PermutationRecord> records);
+	void ReplayPrecompiled(std::vector<ShaderPrecompile::PermutationRecord> records, bool carried);
 	// Makes the layouts of `program`'s compute pipeline and queues its compile on m_compute_queue,
 	// unless it is built or queued already. m_mutex must be held. Returns whether it queued one.
 	bool StartComputeBuild(const ShaderComputeInputInfo& input_info, const ShaderProgram& program,

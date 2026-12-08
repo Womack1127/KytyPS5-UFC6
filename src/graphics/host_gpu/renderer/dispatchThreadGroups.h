@@ -36,7 +36,11 @@ public:
 	void Record(vk::CommandBuffer command, const Buffer& arguments, uint64_t arguments_offset,
 	            const Buffer& output, uint64_t output_offset, const std::array<uint32_t, 3>& group_size,
 	            const vk::DescriptorBufferInfo& extent, uint32_t extent_dword, uint32_t max_groups,
-	            uint64_t shader_hash);
+	            uint64_t shader_hash, bool merge_barriers = false, bool emit_before = true,
+	            bool emit_after = true);
+
+	static void RecordPostBarrier(vk::CommandBuffer command, bool merge_barriers,
+	                              bool with_extent);
 
 private:
 	void ReportClipped();

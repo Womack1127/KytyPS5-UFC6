@@ -1,0 +1,773 @@
+#version 460
+// Hand-written replacement for UFC 6 compute shader b1da9fc6e6f341fe
+// (8x8x1 ReSTIR DI direct-lighting evaluation & NRD denoiser input packing, material ID 0).
+// Native guest thread count: LocalSize 8x8x1 (64 threads/WG, 1 guest lane per invocation),
+// replacing the 2-guest-lanes-per-host-thread Wave64 emulation in spv_b1da9fc6e6f341fe_r407.spvasm.
+// Zero LDS, zero wave/barrier hazards, zero dirty tracking; exact descriptor interface,
+// float op order, V_MIN/V_MAX/V_MED3 NaN semantics, and V_CMP_CLASS_F32 guards.
+#extension GL_EXT_samplerless_texture_functions : require
+#extension GL_EXT_spirv_intrinsics : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+// Match translation float controls (spv_b1da9fc6e6f341fe_r407 line 17):
+//   SignedZeroInfNanPreserve 32 (4461, cap 4466)
+spirv_execution_mode(extensions = ["SPV_KHR_float_controls"], capabilities = [4466], 4461, 32);
+
+// GLSL.std.450 NMin (id 79) and NMax (id 80) for RDNA2 V_MIN/V_MAX/V_MED3 NaN semantics.
+spirv_instruction(set = "GLSL.std.450", id = 79) float nmin(float a, float b);
+spirv_instruction(set = "GLSL.std.450", id = 80) float nmax(float a, float b);
+
+// Exact descriptor interface of spv_b1da9fc6e6f341fe_r407.spvasm (lines 41-61, 592-632).
+layout(push_constant) uniform BufferResource { uint w[32]; } vsharp;
+layout(set = 0, binding = 0, std430) readonly buffer Buf { uint d[]; } buffers[5];
+layout(set = 0, binding = 0, std430) readonly buffer Buf16 { uint16_t d[]; } buffers_u16[5];
+layout(set = 0, binding = 3) uniform texture2D image_3[6];
+layout(set = 0, binding = 4) uniform texture2DArray image_4[1];
+layout(set = 0, binding = 10) uniform utexture2D image_10[1];
+layout(set = 0, binding = 31) uniform writeonly image2D image_31[7];
+layout(set = 0, binding = 49) uniform sampler samplers[2];
+
+const uint CAP = 536870848u;
+const uint BCAP = 2147483392u;
+const float FLT_MIN = 1.17549435e-38;
+const float TWO_PI = uintBitsToFloat(0x40c90fdbu);
+
+#define LD(b, i) ((i) < CAP ? buffers[b].d[min((i), CAP)] : 0u)
+#define BIDX(a, base) (min(((a) >= (base)) ? (a) : BCAP, BCAP) >> 2u)
+#define BIDX16(a, base) (min(((a) >= (base)) ? (a) : BCAP, BCAP) >> 1u)
+
+float flushf(float x) {
+	uint u = floatBitsToUint(x);
+	return uintBitsToFloat((u & 0x7f800000u) == 0u ? (u & 0x80000000u) : u);
+}
+
+float gmin(float a, float b) {
+	uint ua = floatBitsToUint(a), ub = floatBitsToUint(b);
+	return ((ua | ub) & 0x7fffffffu) == 0u ? uintBitsToFloat(ua | ub) : nmin(a, b);
+}
+
+float gmax(float a, float b) {
+	uint ua = floatBitsToUint(a), ub = floatBitsToUint(b);
+	return ((ua | ub) & 0x7fffffffu) == 0u ? uintBitsToFloat(ua & ub) : nmax(a, b);
+}
+
+float gmed3(float a, float b, float c) {
+	float mn_ab = gmin(a, b);
+	float mn_abc = gmin(mn_ab, c);
+	float mx_ab = gmax(a, b);
+	float mid = gmax(mn_ab, gmin(mx_ab, c));
+	return (isnan(a) || isnan(b) || isnan(c)) ? mn_abc : mid;
+}
+
+uint cvt_u32_f32(float x) {
+	if (isnan(x) || x <= 0.0) return 0u;
+	if (x >= 4294967296.0) return 0xffffffffu;
+	return uint(trunc(x));
+}
+
+// RDNA2 V_COS_F32 / V_SIN_F32 (input in turns, matching spv_b1da9fc6e6f341fe_r407 lines 5579-5602).
+float vcos(float x) {
+	return cos(fract(x) * TWO_PI);
+}
+
+float vsin(float x) {
+	float fx = fract(x);
+	float arg = ((floatBitsToUint(x) & 0x7fffffffu) == 0u) ? x : fx;
+	return sin(arg * TWO_PI);
+}
+
+// V_CMP_CLASS_F32 helpers:
+bool is_finite_f32(float x) { return (floatBitsToUint(x) & 0x7f800000u) != 0x7f800000u; }
+bool is_inf_f32(float x)    { return (floatBitsToUint(x) & 0x7fffffffu) == 0x7f800000u; }
+bool is_posinf_f32(float x) { return floatBitsToUint(x) == 0x7f800000u; }
+
+// Shared GGX specular + Disney diffuse BRDF evaluation (0x0bac..0x0d9c and 0x0eb0..0x10d4).
+void eval_brdf(
+	vec3 L, vec3 V, vec3 N, vec3 F0, float rough, float NdotL, float weight,
+	out float out_diff, out vec3 out_spec
+) {
+	vec3 H_raw = L + V;
+	float r2 = gmax(uintBitsToFloat(0x3b03126fu), rough * rough);
+	float a2 = r2 * r2;
+	float NdotV = abs(fma(N.z, V.z, fma(N.y, V.y, N.x * V.x))) + uintBitsToFloat(0x3727c5acu);
+	float inv_hlen = inversesqrt(flushf(fma(H_raw.z, H_raw.z, fma(H_raw.y, H_raw.y, H_raw.x * H_raw.x))));
+	vec3 H = H_raw * inv_hlen;
+
+	precise float LdotH = clamp(fma(L.z, H.z, fma(H.y, L.y, L.x * H.x)), 0.0, 1.0);
+	float NdotH_raw = fma(N.z, H.z, fma(H.y, N.y, N.x * H.x));
+	float NdotH_abs = abs(NdotH_raw) + uintBitsToFloat(0x3727c5acu);
+	precise float NdotH = clamp(gmax(0.0, NdotH_raw), 0.0, 1.0);
+
+	float inv_a2 = 1.0 / flushf(a2);
+	precise float k_log = clamp(uintBitsToFloat(0x3d638e39u) * log2(flushf(fma(2.0, inv_a2, -1.0))), 0.0, 1.0);
+	float poly_a = fma(uintBitsToFloat(0x420a0000u), k_log, uintBitsToFloat(0xc26c0000u));
+	float poly_b = fma(poly_a, k_log, uintBitsToFloat(0x41c40000u));
+	float exp_c = gmax(uintBitsToFloat(0x410e6666u), fma(uintBitsToFloat(0x42926666u), k_log, uintBitsToFloat(0xc1a9999au)));
+	precise float rough_k = clamp(fma(uintBitsToFloat(0x400ccccdu), k_log, -0.5), 0.0, 1.0);
+
+	float om_nl = 1.0 - NdotL;
+	float om_nl2 = om_nl * om_nl;
+	float om_nl5_neg = ((-om_nl2) * om_nl) * om_nl2;
+
+	float om_nv = 1.0 - NdotV;
+	float om_nv2 = om_nv * om_nv;
+	float fd_nv = fma(((-om_nv2) * om_nv), om_nv2, 1.0);
+
+	float om_lh = 1.0 - LdotH;
+	float om_lh2 = om_lh * om_lh;
+	float om_lh4 = om_lh2 * om_lh2;
+	float om_lh5 = om_lh4 * om_lh;
+
+	float g_l = sqrt(flushf(fma(NdotL, fma(-NdotL, a2, NdotL), a2)));
+	float g_v = sqrt(flushf(fma(NdotV, fma(-NdotV, a2, NdotV), a2)));
+	float d_den = fma(NdotH, fma(NdotH, a2, -NdotH), 1.0);
+	float denom = fma(NdotV, g_l, g_v * NdotL) * (d_den * d_den);
+	float vis_d = (0.5 * a2) * (1.0 / flushf(denom));
+
+	float base_d = fma(om_lh4, om_lh, LdotH);
+	float diff_t = fma(fd_nv, om_nl5_neg, fd_nv - base_d);
+	float diff_e = exp2(flushf((-exp_c) * sqrt(flushf(NdotH_abs))));
+	float diff_raw = fma(poly_b, diff_e * LdotH, fma(diff_t, rough_k, base_d));
+	out_diff = weight * gmax(0.0, diff_raw);
+
+	vec3 F = vec3(
+		fma(om_lh5, -F0.x, fma(om_lh4, om_lh, F0.x)),
+		fma(om_lh5, -F0.y, fma(om_lh4, om_lh, F0.y)),
+		fma(om_lh5, -F0.z, fma(om_lh4, om_lh, F0.z))
+	);
+	out_spec = (weight * F) * vis_d;
+}
+
+void main() {
+	const uint w0 = vsharp.w[0];
+	const uint base0 = w0 & 255u;
+	const uint cb0 = base0 >> 2u;
+	const uint b1_dw = ((w0 >> 8u) & 255u) >> 2u;
+	const uint base2 = (w0 >> 16u) & 255u;
+	const uint base3 = (w0 >> 24u) & 255u;
+	const uint base4 = vsharp.w[1] & 255u;
+	const uint stride0 = vsharp.w[2] & 16383u;
+	const uint stride2 = vsharp.w[3] & 16383u;
+	const uint stride3 = (vsharp.w[3] >> 16u) & 16383u;
+	const uint stride4 = vsharp.w[4] & 16383u;
+
+	// 0x0018..0x006c: decode 8x8 tile coordinates from buffers[1] and bounds-check.
+	const uint tile_off = LD(0, cb0 + 45u);
+	const uint screen_w = LD(0, cb0 + 0u);
+	const uint screen_h = LD(0, cb0 + 1u);
+	const uint tile_pk = LD(1, (tile_off + gl_WorkGroupID.x) + b1_dw);
+	const uint px = ((tile_pk >> 16u) << 3u) + gl_LocalInvocationID.x;
+	const uint py = ((tile_pk & 0xffffu) << 3u) + gl_LocalInvocationID.y;
+	if (px >= screen_w || py >= screen_h) return;
+
+	// 0x007c..0x00a0: fetch G-buffer material (image_3[0]); early-out if material ID != 0.
+	const vec4 gb_mat = texelFetch(image_3[0], ivec2(px, py), 0);
+	const float metal = gb_mat.y;
+	const float refl = gb_mat.z;
+	const uint mat_id = cvt_u32_f32(fma(255.0, gb_mat.w, 0.5)) & 15u;
+	if (mat_id != 0u) return;
+
+	// 0x00b8..0x00f0: fetch depth (image_3[1]) and linearize view Z.
+	const float depth = texelFetch(image_3[1], ivec2(px, py), 0).x;
+	float lin_z = 0.0;
+	if (!(abs(depth) < FLT_MIN)) {
+		const float za = uintBitsToFloat(LD(0, cb0 + 36u));
+		const float zb = uintBitsToFloat(LD(0, cb0 + 37u));
+		lin_z = za * (1.0 / flushf(depth - zb));
+	}
+
+	// 0x0108..0x01d8: fetch G-buffer normal (image_3[2]), albedo (image_3[3]), and reservoir header (buffers[2]).
+	const vec4 gb_nrm = texelFetch(image_3[2], ivec2(px, py), 0);
+	const vec3 gb_alb = texelFetch(image_3[3], ivec2(px, py), 0).rgb;
+	const uint pix_idx = px + screen_w * py;
+	const uint r2_base = pix_idx * stride2;
+	const float res_w_raw = uintBitsToFloat(buffers[2].d[BIDX(r2_base + 20u + base2, base2)]);
+	const uint res_id_raw = buffers[2].d[BIDX(r2_base + 0u + base2, base2)];
+
+	// 0x0150..0x0250: reconstruct camera-relative world position and view vector V.
+	const float s4 = uintBitsToFloat(LD(0, cb0 + 2u));
+	const float s5 = uintBitsToFloat(LD(0, cb0 + 3u));
+	const float s6 = uintBitsToFloat(LD(0, cb0 + 4u));
+	const float s7 = uintBitsToFloat(LD(0, cb0 + 5u));
+	const float s8 = uintBitsToFloat(LD(0, cb0 + 6u));
+	const float s9 = uintBitsToFloat(LD(0, cb0 + 7u));
+	const float s10 = uintBitsToFloat(LD(0, cb0 + 8u));
+	const float s11 = uintBitsToFloat(LD(0, cb0 + 9u));
+	const float s28 = uintBitsToFloat(LD(0, cb0 + 10u));
+	const float s29 = uintBitsToFloat(LD(0, cb0 + 11u));
+	const float s30 = uintBitsToFloat(LD(0, cb0 + 12u));
+	const float s31 = uintBitsToFloat(LD(0, cb0 + 13u));
+	const float vcc_lo_f = uintBitsToFloat(LD(0, cb0 + 14u));
+	const float vcc_hi_f = uintBitsToFloat(LD(0, cb0 + 15u));
+	const float s24 = uintBitsToFloat(LD(0, cb0 + 16u));
+	const float s25 = uintBitsToFloat(LD(0, cb0 + 17u));
+	const float s26 = uintBitsToFloat(LD(0, cb0 + 18u));
+	const float s27 = uintBitsToFloat(LD(0, cb0 + 19u));
+	const vec3 cam_pos = vec3(
+		uintBitsToFloat(LD(0, cb0 + 40u)),
+		uintBitsToFloat(LD(0, cb0 + 41u)),
+		uintBitsToFloat(LD(0, cb0 + 42u))
+	);
+
+	const float ndc_y = -1.0 + fma(2.0, s5 * float(py), s5);
+	const float ndc_x = -1.0 + fma(2.0, s4 * float(px), s4);
+	const float wc = fma(s24, ndc_x, fma(-ndc_y, s25, fma(depth, s26, s27)));
+	const float xc = fma(s6, ndc_x, fma(s7, -ndc_y, fma(depth, s8, s9)));
+	const float yc = fma(s10, ndc_x, fma(-ndc_y, s11, fma(depth, s28, s29)));
+	const float zc = fma(s30, ndc_x, fma(s31, -ndc_y, fma(depth, vcc_lo_f, vcc_hi_f)));
+	const float inv_wc = 1.0 / flushf(wc);
+	const vec3 P = vec3(fma(inv_wc, xc, -cam_pos.x), fma(inv_wc, yc, -cam_pos.y), fma(inv_wc, zc, -cam_pos.z));
+	const float inv_plen = inversesqrt(flushf(fma(P.z, P.z, fma(P.y, P.y, P.x * P.x))));
+	const vec3 V = vec3(inv_plen * (-P.x), inv_plen * (-P.y), inv_plen * (-P.z));
+
+	// 0x0120..0x035c: diffuse albedo, F0, and tangent-frame normal decode.
+	const float one_m_metal = 1.0 - metal;
+	const float refl2 = refl * refl;
+	const float f0_dielec = uintBitsToFloat(0x3e23d70au) * refl2;
+	const vec3 diff_alb = gb_alb * one_m_metal;
+	const vec3 F0 = vec3(
+		fma(metal, fma(uintBitsToFloat(0x3e23d70au), -refl2, gb_alb.x), f0_dielec),
+		fma(metal, fma(uintBitsToFloat(0x3e23d70au), -refl2, gb_alb.y), f0_dielec),
+		fma(metal, fma(uintBitsToFloat(0x3e23d70au), -refl2, gb_alb.z), f0_dielec)
+	);
+	const float diff_lum = fma(diff_alb.z, uintBitsToFloat(0x3d93dd98u), fma(diff_alb.y, uintBitsToFloat(0x3f371759u), uintBitsToFloat(0x3e59b3d0u) * diff_alb.x));
+
+	const float nx_t = fma(2.0, gb_nrm.x, -1.0);
+	const float ny_t = fma(2.0, gb_nrm.y, -1.0);
+	precise float nz_t2 = clamp(1.0 - fma(ny_t, ny_t, nx_t * nx_t), 0.0, 1.0);
+	const float nz_t = sqrt(flushf(nz_t2));
+	const uint face_raw = (cvt_u32_f32(fma(3.0, gb_nrm.w, 0.5)) << 1u) + ((0.5 < flushf(gb_nrm.z)) ? 1u : 0u);
+	const uint tb_off = (min(5u, face_raw) << 4u) * 3u;
+	const uint tb_idx = tb_off >> 4u;
+	const uint tb_rem = tb_off & 15u;
+
+	const uint t0_b = (39u + tb_idx) * stride0 + tb_rem;
+	const uint t1_b = (40u + tb_idx) * stride0 + tb_rem;
+	const uint t2_b = (41u + tb_idx) * stride0 + tb_rem;
+	const vec3 T0 = vec3(
+		uintBitsToFloat(buffers[0].d[BIDX(t0_b + 0u + base0, base0)]),
+		uintBitsToFloat(buffers[0].d[BIDX(t0_b + 4u + base0, base0)]),
+		uintBitsToFloat(buffers[0].d[BIDX(t0_b + 8u + base0, base0)])
+	);
+	const vec3 T1 = vec3(
+		uintBitsToFloat(buffers[0].d[BIDX(t1_b + 0u + base0, base0)]),
+		uintBitsToFloat(buffers[0].d[BIDX(t1_b + 4u + base0, base0)]),
+		uintBitsToFloat(buffers[0].d[BIDX(t1_b + 8u + base0, base0)])
+	);
+	const vec3 T2 = vec3(
+		uintBitsToFloat(buffers[0].d[BIDX(t2_b + 0u + base0, base0)]),
+		uintBitsToFloat(buffers[0].d[BIDX(t2_b + 4u + base0, base0)]),
+		uintBitsToFloat(buffers[0].d[BIDX(t2_b + 8u + base0, base0)])
+	);
+	const vec3 N = vec3(
+		fma(T0.x, nx_t, fma(ny_t, T0.y, T0.z * nz_t)),
+		fma(T1.x, nx_t, fma(ny_t, T1.y, T1.z * nz_t)),
+		fma(T2.x, nx_t, fma(ny_t, T2.y, T2.z * nz_t))
+	);
+
+	// 0x03c0..0x052c: pack octahedral normal + roughness to image_31[0] and linear Z to image_31[1].
+	const float ndotv_raw = fma(V.z, N.z, fma(V.y, N.y, N.x * V.x));
+	const float om_nv_s = 1.0 - ndotv_raw;
+	const float om_nv2_s = om_nv_s * om_nv_s;
+	const float om_nv4_s = om_nv2_s * om_nv2_s;
+	const float om_nv5_s = om_nv4_s * om_nv_s;
+	const vec3 f_nv = vec3(
+		fma(om_nv5_s, -F0.x, fma(om_nv4_s, om_nv_s, F0.x)),
+		fma(om_nv5_s, -F0.y, fma(om_nv4_s, om_nv_s, F0.y)),
+		fma(om_nv5_s, -F0.z, fma(om_nv4_s, om_nv_s, F0.z))
+	);
+	precise float f_lum = clamp(fma(uintBitsToFloat(0x3d93dd98u), f_nv.z, fma(f_nv.y, uintBitsToFloat(0x3f371759u), uintBitsToFloat(0x3e59b3d0u) * f_nv.x)), 0.0, 1.0);
+	const float diff_part = diff_lum * (1.0 - f_lum);
+	const float tot_lum = fma(diff_lum, 1.0 - f_lum, f_lum);
+	const float inv_tot = 1.0 / flushf(tot_lum);
+	const bool tot_gt = uintBitsToFloat(0x34000000u) < flushf(tot_lum);
+	const float w_diff = tot_gt ? (inv_tot * diff_part) : 1.0;
+	const float w_spec = tot_gt ? (inv_tot * f_lum) : 0.0;
+	const vec3 N_sc = N * (w_diff + w_spec);
+	const float inv_nsc = inversesqrt(flushf(fma(N_sc.z, N_sc.z, fma(N_sc.y, N_sc.y, N_sc.x * N_sc.x))));
+	const vec3 N_u = N_sc * inv_nsc;
+	const float inv_l1 = 1.0 / flushf(fma(abs(N_sc.z), abs(inv_nsc), fma(abs(inv_nsc), abs(N_sc.y), abs(N_u.x))));
+	const vec3 N_oct = N_u * inv_l1;
+	const float wrap_x = fma(abs(inv_l1), abs(N_u.y), -1.0);
+	const float wrap_y = fma(abs(inv_l1), abs(N_u.x), -1.0);
+	const float fx_o = (0.0 <= flushf(N_oct.x)) ? (-wrap_x) : wrap_x;
+	const float fy_o = (0.0 <= flushf(N_oct.y)) ? (-wrap_y) : wrap_y;
+	const vec2 oct_n = (0.0 <= flushf(N_oct.z)) ? N_oct.xy : vec2(fx_o, fy_o);
+
+	precise float rough = clamp(1.0 + fma(uintBitsToFloat(0xc0008081u), abs(-0.5 + gb_nrm.z), uintBitsToFloat(0x3b40f0feu)), 0.0, 1.0);
+	const float packed_rough = fma(w_spec, rough, w_diff);
+	imageStore(image_31[0], ivec2(px, py), vec4(fma(0.5, oct_n.x, 0.5), fma(0.5, oct_n.y, 0.5), packed_rough, 0.0));
+	imageStore(image_31[1], ivec2(px, py), vec4(lin_z, 0.0, 0.0, 0.0));
+
+	// 0x0534..0x14d0: direct lighting evaluation from selected ReSTIR DI reservoir.
+	const bool valid_w = is_finite_f32(res_w_raw);
+	const uint res_id = valid_w ? res_id_raw : 0u;
+	const uint light_idx = res_id & 0x7fffffffu;
+
+	vec3 rad_diff = vec3(0.0);
+	vec3 rad_spec = vec3(0.0);
+	float hit_spec = 0.0;
+	float hit_diff = 0.0;
+	vec3 dir_spec = vec3(0.0);
+	vec3 dir_diff = vec3(0.0);
+
+	if (res_id != 0u) {
+		// Load 27-dword light record from buffers[3] (local lights) or buffers[0] (sun/directional).
+		vec3 l_pos, l_col, l_dir, l_tan, l_bitan, l_spot_pos;
+		float l_inv_r2, l_radius, l_param10, l_spot_scale, l_spot_bias, l_size2;
+		uint l_flags, l_aux_idx;
+
+		if (light_idx != 0x7fffffffu) {
+			const uint lb = light_idx * stride3;
+			l_pos = vec3(
+				uintBitsToFloat(buffers[3].d[BIDX(lb + 0u + base3, base3)]),
+				uintBitsToFloat(buffers[3].d[BIDX(lb + 4u + base3, base3)]),
+				uintBitsToFloat(buffers[3].d[BIDX(lb + 8u + base3, base3)])
+			);
+			l_inv_r2 = uintBitsToFloat(buffers[3].d[BIDX(lb + 12u + base3, base3)]);
+			l_col = vec3(
+				uintBitsToFloat(buffers[3].d[BIDX(lb + 16u + base3, base3)]),
+				uintBitsToFloat(buffers[3].d[BIDX(lb + 20u + base3, base3)]),
+				uintBitsToFloat(buffers[3].d[BIDX(lb + 24u + base3, base3)])
+			);
+			l_size2 = uintBitsToFloat(buffers[3].d[BIDX(lb + 28u + base3, base3)]);
+			l_flags = buffers[3].d[BIDX(lb + 32u + base3, base3)];
+			l_spot_scale = uintBitsToFloat(buffers[3].d[BIDX(lb + 36u + base3, base3)]);
+			l_spot_bias = uintBitsToFloat(buffers[3].d[BIDX(lb + 40u + base3, base3)]);
+			l_aux_idx = buffers[3].d[BIDX(lb + 44u + base3, base3)];
+			l_dir = vec3(
+				uintBitsToFloat(buffers[3].d[BIDX(lb + 48u + base3, base3)]),
+				uintBitsToFloat(buffers[3].d[BIDX(lb + 52u + base3, base3)]),
+				uintBitsToFloat(buffers[3].d[BIDX(lb + 56u + base3, base3)])
+			);
+			l_radius = uintBitsToFloat(buffers[3].d[BIDX(lb + 60u + base3, base3)]);
+			l_tan = vec3(
+				uintBitsToFloat(buffers[3].d[BIDX(lb + 64u + base3, base3)]),
+				uintBitsToFloat(buffers[3].d[BIDX(lb + 68u + base3, base3)]),
+				uintBitsToFloat(buffers[3].d[BIDX(lb + 72u + base3, base3)])
+			);
+			l_param10 = uintBitsToFloat(buffers[3].d[BIDX(lb + 76u + base3, base3)]);
+			l_bitan = vec3(
+				uintBitsToFloat(buffers[3].d[BIDX(lb + 80u + base3, base3)]),
+				uintBitsToFloat(buffers[3].d[BIDX(lb + 84u + base3, base3)]),
+				uintBitsToFloat(buffers[3].d[BIDX(lb + 88u + base3, base3)])
+			);
+			l_spot_pos = vec3(
+				uintBitsToFloat(buffers[3].d[BIDX(lb + 96u + base3, base3)]),
+				uintBitsToFloat(buffers[3].d[BIDX(lb + 100u + base3, base3)]),
+				uintBitsToFloat(buffers[3].d[BIDX(lb + 104u + base3, base3)])
+			);
+		} else {
+			l_pos = vec3(uintBitsToFloat(LD(0, cb0 + 52u)), uintBitsToFloat(LD(0, cb0 + 53u)), uintBitsToFloat(LD(0, cb0 + 54u)));
+			l_inv_r2 = uintBitsToFloat(LD(0, cb0 + 55u));
+			l_col = vec3(uintBitsToFloat(LD(0, cb0 + 56u)), uintBitsToFloat(LD(0, cb0 + 57u)), uintBitsToFloat(LD(0, cb0 + 58u)));
+			l_size2 = uintBitsToFloat(LD(0, cb0 + 59u));
+			l_flags = LD(0, cb0 + 60u);
+			l_spot_scale = uintBitsToFloat(LD(0, cb0 + 61u));
+			l_spot_bias = uintBitsToFloat(LD(0, cb0 + 62u));
+			l_aux_idx = LD(0, cb0 + 63u);
+			l_dir = vec3(uintBitsToFloat(LD(0, cb0 + 64u)), uintBitsToFloat(LD(0, cb0 + 65u)), uintBitsToFloat(LD(0, cb0 + 66u)));
+			l_radius = uintBitsToFloat(LD(0, cb0 + 67u));
+			l_tan = vec3(uintBitsToFloat(LD(0, cb0 + 68u)), uintBitsToFloat(LD(0, cb0 + 69u)), uintBitsToFloat(LD(0, cb0 + 70u)));
+			l_param10 = uintBitsToFloat(LD(0, cb0 + 71u));
+			l_bitan = vec3(uintBitsToFloat(LD(0, cb0 + 72u)), uintBitsToFloat(LD(0, cb0 + 73u)), uintBitsToFloat(LD(0, cb0 + 74u)));
+			l_spot_pos = vec3(uintBitsToFloat(LD(0, cb0 + 76u)), uintBitsToFloat(LD(0, cb0 + 77u)), uintBitsToFloat(LD(0, cb0 + 78u)));
+		}
+
+		const uint l_cat = bitfieldExtract(l_flags, 19, 3);
+		vec3 L_pt = (l_cat != 0u) ? vec3(0.0) : l_pos;
+		vec3 L_nrm = vec3(0.0);
+		float pdf_inv = 0.0;
+
+		// 0x0664..0x0a60: area/directional light surface sampling (when l_cat == 1).
+		if (l_cat == 1u) {
+			const uint l_type = bitfieldExtract(l_flags, 14, 3);
+			const uint uv_raw = valid_w ? buffers[2].d[BIDX(r2_base + 4u + base2, base2)] : 0u;
+			const float u0_i = float(uv_raw & 0xffffu);
+			const float u1_i = float(uv_raw >> 16u);
+			const float inv65535 = uintBitsToFloat(0x37800080u);
+
+			if (l_type == 0u) {
+				// Sphere light
+				float z_s = fma(uintBitsToFloat(0xb8000080u), u0_i, 1.0);
+				float phi = inv65535 * u1_i;
+				float sin_t = sqrt(flushf(fma(-z_s, z_s, 1.0)));
+				pdf_inv = 1.0 / flushf(uintBitsToFloat(0x41490fdbu) * (l_radius * l_radius));
+				L_nrm = vec3(vcos(phi) * sin_t, vsin(phi) * sin_t, z_s);
+				L_pt = vec3(fma(l_radius, L_nrm.x, l_pos.x), fma(l_radius, L_nrm.y, l_pos.y), fma(l_radius, L_nrm.z, l_pos.z));
+			} else {
+				const float u0 = inv65535 * u0_i;
+				if (l_type == 2u || l_type == 3u) {
+					// Cylinder / tube light
+					float phi = inv65535 * u1_i;
+					float c_p = vcos(phi);
+					float s_p = vsin(phi);
+					float h_off = l_param10 * (-0.5 + u0);
+					pdf_inv = 1.0 / flushf(TWO_PI * (l_radius * l_param10));
+					float inv_cs = inversesqrt(flushf(fma(s_p, s_p, c_p * c_p)));
+					float sx = s_p * l_radius;
+					float cx = c_p * l_radius;
+					L_pt = vec3(
+						fma(h_off, l_bitan.x, fma(l_tan.x, cx, fma(l_dir.x, sx, l_pos.x))),
+						fma(h_off, l_bitan.y, fma(l_tan.y, cx, fma(l_dir.y, sx, l_pos.y))),
+						fma(h_off, l_bitan.z, fma(l_tan.z, cx, fma(l_dir.z, sx, l_pos.z)))
+					);
+					float sn = s_p * inv_cs;
+					float cn = c_p * inv_cs;
+					L_nrm = vec3(fma(cn, l_tan.x, l_dir.x * sn), fma(cn, l_tan.y, l_dir.y * sn), fma(cn, l_tan.z, l_dir.z * sn));
+				} else if (l_type == 5u) {
+					// Rectangle light
+					float sx = l_param10 * fma(inv65535, u1_i, -0.5);
+					float sy = l_radius * (-0.5 + u0);
+					pdf_inv = 1.0 / flushf(l_radius * l_param10);
+					L_nrm = -l_dir;
+					L_pt = vec3(
+						fma(sy, l_bitan.x, fma(l_tan.x, sx, l_pos.x)),
+						fma(sy, l_bitan.y, fma(l_tan.y, sx, l_pos.y)),
+						fma(sy, l_bitan.z, fma(l_tan.z, sx, l_pos.z))
+					);
+				} else if (l_type == 4u) {
+					// Disk light
+					float phi = inv65535 * u1_i;
+					float rr = sqrt(flushf(u0));
+					float s_p = (vsin(phi) * l_radius) * rr;
+					float c_p = (vcos(phi) * l_radius) * rr;
+					pdf_inv = 1.0 / flushf(uintBitsToFloat(0x40490fdbu) * (l_radius * l_radius));
+					L_nrm = -l_dir;
+					L_pt = vec3(
+						fma(c_p, l_bitan.x, fma(l_tan.x, s_p, l_pos.x)),
+						fma(c_p, l_bitan.y, fma(l_tan.y, s_p, l_pos.y)),
+						fma(c_p, l_bitan.z, fma(l_tan.z, s_p, l_pos.z))
+					);
+				} else if (l_type == 6u) {
+					// Directional (cone) light
+					float cos_t = fma(-u0, 1.0 - l_param10, 1.0);
+					float solid_ang = fma(TWO_PI, -l_param10, TWO_PI);
+					pdf_inv = (1.0 > flushf(l_param10)) ? (1.0 / flushf(solid_ang)) : 1.0;
+					float phi = inv65535 * u1_i;
+					float sin_t = sqrt(flushf(gmax(0.0, fma(-cos_t, cos_t, 1.0))));
+					float cx = vcos(phi) * sin_t;
+					float sx = vsin(phi) * sin_t;
+					vec3 d_raw = vec3(
+						fma(cos_t, l_dir.x, fma(sx, l_tan.x, l_bitan.x * cx)),
+						fma(cos_t, l_dir.y, fma(sx, l_tan.y, l_bitan.y * cx)),
+						fma(cos_t, l_dir.z, fma(sx, l_tan.z, l_bitan.z * cx))
+					);
+					float inv_dl = inversesqrt(flushf(fma(d_raw.z, d_raw.z, fma(d_raw.y, d_raw.y, d_raw.x * d_raw.x))));
+					vec3 d_u = d_raw * inv_dl;
+					L_nrm = l_dir;
+					L_pt = vec3(
+						fma(d_u.x, uintBitsToFloat(0xc61c4000u), P.x),
+						fma(d_u.y, uintBitsToFloat(0xc61c4000u), P.y),
+						fma(d_u.z, uintBitsToFloat(0xc61c4000u), P.z)
+					);
+				} else {
+					L_nrm = vec3(0.0, 1.0, 0.0);
+					L_pt = vec3(0.0);
+					pdf_inv = 0.0;
+				}
+			}
+		}
+
+		// 0x0a64..0x0aa0: light vector L, squared distance, NdotL.
+		vec3 L_vec = L_pt - P;
+		float dist2 = fma(L_vec.z, L_vec.z, fma(L_vec.y, L_vec.y, L_vec.x * L_vec.x));
+		float inv_dist = inversesqrt(flushf(dist2));
+		vec3 L = L_vec * inv_dist;
+		precise float NdotL = clamp(fma(L.z, N.z, fma(L.y, N.y, N.x * L.x)), 0.0, 1.0);
+
+		vec3 ev_diff = vec3(0.0);
+		vec3 ev_spec = vec3(0.0);
+
+		if (l_cat == 1u) {
+			// 0x0ac8..0x0e08: area/directional light attenuation + BRDF.
+			const uint l_type = bitfieldExtract(l_flags, 14, 3);
+			float atten = 1.0;
+			if (l_type != 6u) {
+				vec3 dp = l_pos - P;
+				float dp2 = fma(dp.z, dp.z, fma(dp.y, dp.y, dp.x * dp.x));
+				precise float w_r = clamp(fma(-(l_inv_r2 * dp2), l_inv_r2 * dp2, 1.0), 0.0, 1.0);
+				atten = w_r * w_r;
+				if (l_type == 4u) {
+					vec3 sp = l_spot_pos - P;
+					float sp2 = fma(sp.z, sp.z, fma(sp.y, sp.y, sp.x * sp.x));
+					float sdot = fma(sp.z, l_dir.z, fma(l_dir.y, sp.y, sp.x * l_dir.x));
+					precise float sc = clamp(fma(sdot, l_spot_scale * inversesqrt(flushf(sp2)), l_spot_bias), 0.0, 1.0);
+					atten = (sc * sc) * atten;
+				}
+			}
+			if (0.0 < flushf(atten)) {
+				float denom_pdf = pdf_inv * ((l_type != 6u) ? dist2 : 1.0);
+				float cos_l = gmed3(1.0, -fma(L.z, L_nrm.z, fma(L.y, L_nrm.y, L_nrm.x * L.x)), 0.0);
+				float geom = ((1.0 / flushf(denom_pdf)) * NdotL) * cos_l;
+				float d_term = 0.0;
+				vec3 s_term = vec3(0.0);
+				if (0.0 < flushf(geom)) {
+					eval_brdf(L, V, N, F0, rough, NdotL, geom, d_term, s_term);
+				}
+				vec3 lc = atten * l_col;
+				float m_d = ((l_flags & 32u) != 0u) ? 1.0 : 0.0;
+				float m_s = ((l_flags & 64u) != 0u) ? 1.0 : 0.0;
+				ev_diff = (lc * d_term) * m_d;
+				ev_spec = (lc * s_term) * m_s;
+			}
+		} else if (l_cat == 0u) {
+			// 0x0e14..0x10d8: point/spot light attenuation + BRDF.
+			vec3 dp = l_pos - P;
+			float dp2 = fma(dp.z, dp.z, fma(dp.y, dp.y, dp.x * dp.x));
+			float inv_dp = inversesqrt(flushf(dp2));
+			vec3 Ld = dp * inv_dp;
+			precise float w_r = clamp(fma(-(l_inv_r2 * dp2), l_inv_r2 * dp2, 1.0), 0.0, 1.0);
+			float inv_d2 = 1.0 / flushf(gmax(uintBitsToFloat(0x38d1b717u), l_size2 + dp2));
+			float sdot = fma(Ld.z, l_dir.z, fma(Ld.y, l_dir.y, l_dir.x * Ld.x));
+			precise float sc = clamp(fma(sdot, l_spot_scale, l_spot_bias), 0.0, 1.0);
+			precise float ndl_p = clamp(fma(Ld.z, N.z, fma(Ld.y, N.y, N.x * Ld.x)), 0.0, 1.0);
+			float sw = sc * w_r;
+			float geom = ((sw * sw) * inv_d2) * ndl_p;
+			if (0.0 < flushf(geom)) {
+				float d_term = 0.0;
+				vec3 s_term = vec3(0.0);
+				eval_brdf(Ld, V, N, F0, rough, ndl_p, 1.0, d_term, s_term);
+				float wd = ((l_flags & 32u) != 0u) ? geom : 0.0;
+				float ws = ((l_flags & 64u) != 0u) ? geom : 0.0;
+				ev_diff = (l_col * wd) * d_term;
+				ev_spec = ((l_col * ws) * s_term);
+			}
+		}
+
+		// 0x10dc..0x1448: micro-shadowing, light cookie, IES profile, and reservoir visibility.
+		if (int(l_flags << 23u) < 0) {
+			uint ao_raw = texelFetch(image_10[0], ivec2(px, py), 0).z & 0xffu;
+			precise float ao_f = clamp(uintBitsToFloat(0x3b808081u) * float(ao_raw), 0.0, 1.0);
+			uint ao_u = cvt_u32_f32(fma(255.0, ao_f, 0.5)) & 0xffu;
+			float micro_sh;
+			if ((ao_u + 0xffffff01u) >= 0xffffff01u) {
+				micro_sh = (ao_u == 0u) ? 0.0 : 1.0;
+			} else {
+				float a_f = float(ao_u);
+				float k1 = inversesqrt(flushf(fma(uintBitsToFloat(0x3b808081u), -a_f, 1.0)));
+				float k2 = 1.0 / flushf(uintBitsToFloat(0x3b808081u) * a_f);
+				precise float e_sh = clamp(exp2(flushf(k2 * log2(flushf(k1 * NdotL)))), 0.0, 1.0);
+				micro_sh = e_sh * e_sh;
+			}
+
+			float proj_vis = 1.0;
+			if (bitfieldExtract(l_flags, 9, 2) > 0u) {
+				const uint ab = l_aux_idx * stride4;
+				vec4 m0 = vec4(
+					uintBitsToFloat(buffers[4].d[BIDX(ab + 0u + base4, base4)]),
+					uintBitsToFloat(buffers[4].d[BIDX(ab + 4u + base4, base4)]),
+					uintBitsToFloat(buffers[4].d[BIDX(ab + 8u + base4, base4)]),
+					uintBitsToFloat(buffers[4].d[BIDX(ab + 12u + base4, base4)])
+				);
+				vec4 m1 = vec4(
+					uintBitsToFloat(buffers[4].d[BIDX(ab + 16u + base4, base4)]),
+					uintBitsToFloat(buffers[4].d[BIDX(ab + 20u + base4, base4)]),
+					uintBitsToFloat(buffers[4].d[BIDX(ab + 24u + base4, base4)]),
+					uintBitsToFloat(buffers[4].d[BIDX(ab + 28u + base4, base4)])
+				);
+				vec4 m2 = vec4(
+					uintBitsToFloat(buffers[4].d[BIDX(ab + 32u + base4, base4)]),
+					uintBitsToFloat(buffers[4].d[BIDX(ab + 36u + base4, base4)]),
+					uintBitsToFloat(buffers[4].d[BIDX(ab + 40u + base4, base4)]),
+					uintBitsToFloat(buffers[4].d[BIDX(ab + 44u + base4, base4)])
+				);
+				vec4 m3 = vec4(
+					uintBitsToFloat(buffers[4].d[BIDX(ab + 48u + base4, base4)]),
+					uintBitsToFloat(buffers[4].d[BIDX(ab + 52u + base4, base4)]),
+					uintBitsToFloat(buffers[4].d[BIDX(ab + 56u + base4, base4)]),
+					uintBitsToFloat(buffers[4].d[BIDX(ab + 60u + base4, base4)])
+				);
+				float cx = fma(P.z, m0.z, fma(P.y, m0.y, fma(m0.x, P.x, m0.w)));
+				float cy = fma(P.z, m1.z, fma(P.y, m1.y, fma(m1.x, P.x, m1.w)));
+				float cz = fma(P.z, m2.z, fma(P.y, m2.y, fma(P.x, m2.x, m2.w)));
+				float cw = fma(P.z, m3.z, fma(P.y, m3.y, fma(m3.x, P.x, m3.w)));
+				float m_abs = gmax(gmax(abs(cz), abs(cx)), abs(cy));
+				proj_vis = (flushf(m_abs) > flushf(cw)) ? 0.0 : 1.0;
+
+				if (int(l_flags << 24u) < 0) {
+					float inv_cw = 1.0 / flushf(cw);
+					vec4 uv_xf = vec4(
+						uintBitsToFloat(buffers[4].d[BIDX(ab + 112u + base4, base4)]),
+						uintBitsToFloat(buffers[4].d[BIDX(ab + 116u + base4, base4)]),
+						uintBitsToFloat(buffers[4].d[BIDX(ab + 120u + base4, base4)]),
+						uintBitsToFloat(buffers[4].d[BIDX(ab + 124u + base4, base4)])
+					);
+					float u_c = fma(0.5, fma(cx, inv_cw * uv_xf.z, uv_xf.z), uv_xf.x);
+					float v_c = fma(fma(-0.5 * inv_cw, cy, 0.5), uv_xf.w, uv_xf.y);
+					vec3 cookie = textureLod(sampler2D(image_3[4], samplers[0]), vec2(u_c, v_c), 0.0).rgb;
+					ev_diff *= cookie;
+					ev_spec *= cookie;
+				}
+			}
+
+			float ies_val = 1.0;
+			if ((l_flags & 16u) != 0u) {
+				const uint ab = l_aux_idx * stride4;
+				const uint ies_slice = uint(buffers_u16[4].d[BIDX16(ab + 68u + base4, base4)]);
+				float lx = fma(L.z, l_bitan.z, fma(L.y, l_bitan.y, l_bitan.x * L.x));
+				float ly = fma(l_tan.z, L.z, fma(L.y, l_tan.y, l_tan.x * L.x));
+				float lz = fma(L.z, l_dir.z, fma(L.y, l_dir.y, l_dir.x * L.x));
+				// Polynomial atan2(ly, lx) / (2*pi) matching RDNA 0x1320..0x13d0.
+				float a_max = gmax(abs(ly), abs(lx));
+				float a_min = gmin(abs(ly), abs(lx));
+				float t = (1.0 / flushf(a_max)) * a_min;
+				float t2 = t * t;
+				float p = fma(uintBitsToFloat(0x3caaae29u), t2, uintBitsToFloat(0xbdae5a36u));
+				p = fma(p, t2, uintBitsToFloat(0x3e3876e2u));
+				p = fma(p, t2, uintBitsToFloat(0xbea91cf3u));
+				p = fma(p, t2, uintBitsToFloat(0x3f7ff738u));
+				float ang = (abs(lx) < abs(ly)) ? fma(-2.0, t * p, uintBitsToFloat(0x3fc90fdbu)) : 0.0;
+				ang = fma(p, t, ang + ((uintBitsToFloat(0x80000000u) < flushf(lx)) ? uintBitsToFloat(0xc0490fdbu) : 0.0));
+				bool flip_s = (0.0 > flushf(gmin(-lx, -ly))) && (0.0 <= flushf(gmax(-lx, -ly)));
+				float phi_u = uintBitsToFloat(0x3e22f983u) * (flip_s ? (-ang) : ang);
+				float theta_v = fma(-0.5, lz, 0.5);
+				ies_val = textureLod(sampler2DArray(image_4[0], samplers[1]), vec3(phi_u, theta_v, float(ies_slice)), 0.0).x;
+			}
+
+			const uint vis_w = buffers[2].d[BIDX(r2_base + 8u + base2, base2)];
+			const uint vis_bits = valid_w ? (vis_w & 0x003f0000u) : 0x003f0000u;
+			const float vis_f = uintBitsToFloat(0x3c820821u) * float(vis_bits >> 16u);
+			const float tot_vis = (ies_val * proj_vis) * gmin(micro_sh, vis_f);
+			ev_diff *= tot_vis;
+			ev_spec *= tot_vis;
+		}
+
+		// 0x144c..0x14cc: apply reservoir weight and record hit distances & light directions.
+		const float rw = valid_w ? res_w_raw : 0.0;
+		const float dist = sqrt(flushf(dist2));
+		rad_spec = ev_spec * rw;
+		rad_diff = ev_diff * rw;
+		const float spec_len = sqrt(flushf(fma(rad_spec.z, rad_spec.z, fma(rad_spec.y, rad_spec.y, rad_spec.x * rad_spec.x))));
+		const float diff_len = sqrt(flushf(fma(rad_diff.z, rad_diff.z, fma(rad_diff.y, rad_diff.y, rad_diff.x * rad_diff.x))));
+		const bool has_spec = 0.0 < flushf(spec_len);
+		const bool has_diff = 0.0 < flushf(diff_len);
+		hit_spec = has_spec ? dist : 0.0;
+		hit_diff = has_diff ? dist : 0.0;
+		dir_spec = has_spec ? L : vec3(0.0);
+		dir_diff = has_diff ? L : vec3(0.0);
+	}
+
+	// 0x14d4..0x1660: BRDF LUT lookup, exposure, diffuse/specular luma -> image_31[2].
+	const uint dem_raw = buffers[2].d[BIDX(r2_base + 12u + base2, base2)];
+	const uint dem_flag = valid_w ? ((dem_raw >> 16u) & 0xffu) : 0u;
+	precise float ndv_lut = clamp(fma(V.z, N.z, fma(N.y, V.y, V.x * N.x)), 0.0, 1.0);
+	const vec2 brdf_lut = textureLod(sampler2D(image_3[5], samplers[0]), vec2(ndv_lut, rough * rough), 0.0).rg;
+
+	const float exposure = uintBitsToFloat(LD(0, cb0 + 234u));
+	const uint nrd_mode = LD(0, cb0 + 228u);
+	const float inv_pi = uintBitsToFloat(0x3ea2f983u);
+
+	const vec3 d_pi = vec3(inv_pi * (rad_diff.x * diff_alb.x), inv_pi * (rad_diff.y * diff_alb.y), inv_pi * (rad_diff.z * diff_alb.z));
+	const float luma_d = fma(d_pi.z, uintBitsToFloat(0x3de978d5u), fma(d_pi.y, uintBitsToFloat(0x3f1645a2u), uintBitsToFloat(0x3e991687u) * d_pi.x));
+	const float mask_l = (0u < dem_flag) ? 0.0 : 1.0;
+
+	const float k_lut = -1.0 + (1.0 / flushf(brdf_lut.x));
+	const vec3 s_adj = vec3(
+		fma(k_lut * F0.x, rad_spec.x, rad_spec.x),
+		fma(k_lut * F0.y, rad_spec.y, rad_spec.y),
+		fma(k_lut * F0.z, rad_spec.z, rad_spec.z)
+	);
+	const vec3 s_pi = inv_pi * s_adj;
+	const float luma_s = fma(s_pi.z, uintBitsToFloat(0x3de978d5u), fma(s_pi.y, uintBitsToFloat(0x3f1645a2u), uintBitsToFloat(0x3e991687u) * s_pi.x));
+	imageStore(image_31[2], ivec2(px, py), vec4(mask_l * luma_d, mask_l * luma_s, 0.0, 0.0));
+
+	// Demodulated diffuse & specular RGB for NRD packing.
+	vec3 dem_d = vec3(
+		gmax(0.0, (exposure * (1.0 / flushf(gmax(0.01, diff_alb.x)))) * d_pi.x),
+		gmax(0.0, (exposure * (1.0 / flushf(gmax(0.01, diff_alb.y)))) * d_pi.y),
+		gmax(0.0, (exposure * (1.0 / flushf(gmax(0.01, diff_alb.z)))) * d_pi.z)
+	);
+
+	const float lut_diff = brdf_lut.x - brdf_lut.y;
+	vec3 dem_s = vec3(
+		gmax(0.0, (exposure * (1.0 / flushf(gmax(0.01, fma(F0.x, lut_diff, brdf_lut.y))))) * s_pi.x),
+		gmax(0.0, (exposure * (1.0 / flushf(gmax(0.01, fma(F0.y, lut_diff, brdf_lut.y))))) * s_pi.y),
+		gmax(0.0, (exposure * (1.0 / flushf(gmax(0.01, fma(F0.z, lut_diff, brdf_lut.y))))) * s_pi.z)
+	);
+
+	// 0x1664..0x1c5c: pack diffuse and specular outputs for NRD mode (3=SH1, 2=ReLAX, 1=ReBLUR, 0=raw).
+	vec4 out_diff = vec4(0.0);
+	vec4 out_spec = vec4(0.0);
+	vec4 out_sh_d = vec4(0.0);
+	vec4 out_sh_s = vec4(0.0);
+	const float fp16_max = uintBitsToFloat(0x477fe000u);
+
+	if (nrd_mode == 3u) {
+		bool bad_d = is_posinf_f32(dem_d.x) || is_posinf_f32(dem_d.y) || is_posinf_f32(dem_d.z) || isnan(dem_d.x) || isnan(dem_d.y) || isnan(dem_d.z);
+		vec3 cd = bad_d ? vec3(0.0) : vec3(gmin(fp16_max, dem_d.x), gmin(fp16_max, dem_d.y), gmin(fp16_max, dem_d.z));
+		float hd = (isnan(hit_diff) || is_posinf_f32(hit_diff)) ? 0.0 : gmin(fp16_max, hit_diff);
+		out_diff = vec4(cd, hd);
+		bool bad_dd = is_inf_f32(dir_diff.x) || is_inf_f32(dir_diff.y) || is_inf_f32(dir_diff.z) || isnan(dir_diff.x) || isnan(dir_diff.y) || isnan(dir_diff.z);
+		vec3 dd = bad_dd ? vec3(0.0) : vec3(gmed3(1.0, dir_diff.x, -1.0), gmed3(1.0, dir_diff.y, -1.0), gmed3(1.0, dir_diff.z, -1.0));
+		float ld = fma(cd.z, uintBitsToFloat(0x3d93dd98u), fma(cd.y, uintBitsToFloat(0x3f371759u), uintBitsToFloat(0x3e59b3d0u) * cd.x));
+		out_sh_d = vec4(dd * ld, 0.0);
+
+		bool bad_s = is_posinf_f32(dem_s.x) || is_posinf_f32(dem_s.y) || is_posinf_f32(dem_s.z) || isnan(dem_s.x) || isnan(dem_s.y) || isnan(dem_s.z);
+		vec3 cs = bad_s ? vec3(0.0) : vec3(gmin(fp16_max, dem_s.x), gmin(fp16_max, dem_s.y), gmin(fp16_max, dem_s.z));
+		float hs = (isnan(hit_spec) || is_posinf_f32(hit_spec)) ? 0.0 : gmin(fp16_max, hit_spec);
+		out_spec = vec4(cs, hs);
+		bool bad_ds = is_inf_f32(dir_spec.x) || is_inf_f32(dir_spec.y) || is_inf_f32(dir_spec.z) || isnan(dir_spec.x) || isnan(dir_spec.y) || isnan(dir_spec.z);
+		vec3 ds = bad_ds ? vec3(0.0) : vec3(gmed3(1.0, dir_spec.x, -1.0), gmed3(1.0, dir_spec.y, -1.0), gmed3(1.0, dir_spec.z, -1.0));
+		float ls = fma(cs.z, uintBitsToFloat(0x3d93dd98u), fma(cs.y, uintBitsToFloat(0x3f371759u), uintBitsToFloat(0x3e59b3d0u) * cs.x));
+		out_sh_s = vec4(ds * ls, 0.0);
+	} else if (nrd_mode == 2u) {
+		bool bad_d = is_posinf_f32(dem_d.x) || is_posinf_f32(dem_d.y) || is_posinf_f32(dem_d.z) || isnan(dem_d.x) || isnan(dem_d.y) || isnan(dem_d.z);
+		vec3 cd = bad_d ? vec3(0.0) : vec3(gmin(fp16_max, dem_d.x), gmin(fp16_max, dem_d.y), gmin(fp16_max, dem_d.z));
+		float hd = (isnan(hit_diff) || is_posinf_f32(hit_diff)) ? 0.0 : gmin(fp16_max, hit_diff);
+		out_diff = vec4(cd, hd);
+
+		bool bad_s = is_posinf_f32(dem_s.x) || is_posinf_f32(dem_s.y) || is_posinf_f32(dem_s.z) || isnan(dem_s.x) || isnan(dem_s.y) || isnan(dem_s.z);
+		vec3 cs = bad_s ? vec3(0.0) : vec3(gmin(fp16_max, dem_s.x), gmin(fp16_max, dem_s.y), gmin(fp16_max, dem_s.z));
+		float hs = (isnan(hit_spec) || is_posinf_f32(hit_spec)) ? 0.0 : gmin(fp16_max, hit_spec);
+		out_spec = vec4(cs, hs);
+	} else if (nrd_mode == 1u) {
+		float hd_c = 0.0;
+		if (!(abs(hit_diff) < FLT_MIN)) {
+			float norm_d = fma(uintBitsToFloat(0x3dccccd5u), abs(1.0 - depth), uintBitsToFloat(0x40400008u));
+			precise float hd_raw = (1.0 / flushf(norm_d)) * hit_diff;
+			hd_c = clamp(hd_raw, 0.0, 1.0);
+		}
+		bool bad_d = is_posinf_f32(dem_d.x) || is_posinf_f32(dem_d.y) || is_posinf_f32(dem_d.z) || isnan(dem_d.x) || isnan(dem_d.y) || isnan(dem_d.z);
+		vec3 cd = bad_d ? vec3(0.0) : vec3(gmin(fp16_max, dem_d.x), gmin(fp16_max, dem_d.y), gmin(fp16_max, dem_d.z));
+		precise float hd_cl = clamp(gmax(0.0, hd_c), 0.0, 1.0);
+		float hd = (isnan(hd_c) || is_posinf_f32(hd_c)) ? 0.0 : hd_cl;
+		float rb_d = cd.x + cd.z;
+		out_diff = vec4(fma(rb_d, 0.25, 0.5 * cd.y), fma(-0.5, cd.z, 0.5 * cd.x), fma(rb_d, -0.25, 0.5 * cd.y), hd);
+
+		float hs_c = 0.0;
+		if (!(abs(hit_spec) < FLT_MIN)) {
+			precise float e_r = clamp(exp2(flushf(uintBitsToFloat(0xc1c80000u) * (packed_rough * packed_rough))), 0.0, 1.0);
+			float norm_s = fma(uintBitsToFloat(0x41980000u), e_r, 1.0) * fma(uintBitsToFloat(0x3dcccccdu), abs(1.0 - depth), uintBitsToFloat(0x40400000u));
+			precise float hs_raw = (1.0 / flushf(norm_s)) * hit_spec;
+			hs_c = clamp(hs_raw, 0.0, 1.0);
+		}
+		bool bad_s = is_posinf_f32(dem_s.x) || is_posinf_f32(dem_s.y) || is_posinf_f32(dem_s.z) || isnan(dem_s.x) || isnan(dem_s.y) || isnan(dem_s.z);
+		vec3 cs = bad_s ? vec3(0.0) : vec3(gmin(fp16_max, dem_s.x), gmin(fp16_max, dem_s.y), gmin(fp16_max, dem_s.z));
+		precise float hs_cl = clamp(gmax(0.0, hs_c), 0.0, 1.0);
+		float hs = (isnan(hs_c) || is_posinf_f32(hs_c)) ? 0.0 : hs_cl;
+		float rb_s = cs.x + cs.z;
+		out_spec = vec4(fma(rb_s, 0.25, 0.5 * cs.y), fma(-0.5, cs.z, 0.5 * cs.x), fma(rb_s, -0.25, 0.5 * cs.y), hs);
+	} else {
+		out_diff = vec4(dem_d, hit_diff);
+		out_spec = vec4(dem_s, hit_spec);
+	}
+
+	// 0x1c68..0x1d48: final image stores to image_31[3..6].
+	const uint dbg_flags = LD(0, cb0 + 43u);
+	if ((dbg_flags & 12u) != 0u) {
+		const vec3 tot_rad = (rad_diff + rad_spec) * exposure;
+		imageStore(image_31[3], ivec2(px, py), vec4(tot_rad, gmin(hit_spec, hit_diff)));
+		imageStore(image_31[4], ivec2(px, py), vec4(0.0, 0.0, 0.0, 1.0));
+	} else {
+		imageStore(image_31[3], ivec2(px, py), out_diff);
+		imageStore(image_31[4], ivec2(px, py), out_spec);
+		if (nrd_mode == 3u) {
+			imageStore(image_31[5], ivec2(px, py), out_sh_d);
+			imageStore(image_31[6], ivec2(px, py), out_sh_s);
+		}
+	}
+}

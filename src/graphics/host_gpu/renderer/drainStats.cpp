@@ -1,5 +1,6 @@
 #include "graphics/host_gpu/renderer/drainStats.h"
 
+#include "common/debugCounters.h"
 #include "common/logging/log.h"
 #include "graphics/guest_gpu/graphicsRun.h"
 #include "kernel/pthread.h"
@@ -11,13 +12,16 @@
 #include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
+#include <ctime>
 #include <fmt/format.h>
 #include <immintrin.h>
 #include <map>
 #include <mutex>
 #include <stop_token>
 #include <string>
+#include <string_view>
 #include <thread>
+#include <tuple>
 #include <unordered_map>
 #include <vector>
 
@@ -97,8 +101,21 @@ struct ZoneCell {
 };
 
 // Per-interval zone time, keyed by zone and key. One command buffer's samples arrive together.
+struct SampledZoneTotals {
+	uint64_t sampled_frames   = 0;
+	uint64_t frame_gpu_ns     = 0;
+	uint64_t neighbour_gpu_ns = 0;
+	uint64_t neighbour_frames = 0;
+};
 std::mutex                                    g_zone_mutex;
 std::map<std::pair<Zone, uint64_t>, ZoneCell> g_zones;
+SampledZoneTotals                             g_zone_sample_totals {};
+
+// KYTY_DEBUG_BARRIER_SOURCES: per interval, keyed by source and src/dst stage masks.
+// ponytail: one mutex for every recording thread (~50k notes a second); per-thread tables if it
+// ever shows up in a profile.
+std::mutex                                                           g_barrier_mutex;
+std::map<std::tuple<std::string_view, uint64_t, uint64_t>, uint64_t> g_barriers;
 
 std::mutex                  g_reporter_mutex;
 std::condition_variable_any g_reporter_wake;
@@ -190,15 +207,20 @@ const char* ZoneName(Zone zone) {
 // GPU time per frame by zone, then the costliest zone keys (shader hashes for game work).
 std::string ZoneSummary(uint64_t frames) {
 	std::map<std::pair<Zone, uint64_t>, ZoneCell> zones;
+	SampledZoneTotals                              sampled {};
 	{
 		std::lock_guard lock(g_zone_mutex);
 		zones.swap(g_zones);
+		sampled              = g_zone_sample_totals;
+		g_zone_sample_totals = {};
 	}
-	if (zones.empty() || frames == 0) {
+	const bool     sampled_mode = sampled.sampled_frames != 0;
+	const uint64_t denom        = sampled_mode ? sampled.sampled_frames : frames;
+	if (zones.empty() || denom == 0) {
 		return {};
 	}
-	const auto per_frame = [frames](uint64_t ns) {
-		return static_cast<double>(ns) / 1e6 / static_cast<double>(frames);
+	const auto per_frame = [denom](uint64_t ns) {
+		return static_cast<double>(ns) / 1e6 / static_cast<double>(denom);
 	};
 	std::array<ZoneCell, static_cast<size_t>(Zone::Count)> totals {};
 	uint64_t                                               all_ns = 0;
@@ -208,13 +230,30 @@ std::string ZoneSummary(uint64_t frames) {
 		total.ns += cell.ns;
 		all_ns += cell.ns;
 	}
-	std::string text = fmt::format("  gpu-zones      {:.2f}ms/frame:", per_frame(all_ns));
+	std::string text;
+	if (sampled_mode) {
+		const double frame_ms =
+		    static_cast<double>(sampled.frame_gpu_ns) / 1e6 / static_cast<double>(denom);
+		text = fmt::format("  gpu-zones      {:.2f}ms/frame (samples={} frame-gpu={:.2f}ms",
+		                   per_frame(all_ns), denom, frame_ms);
+		if (sampled.neighbour_frames != 0) {
+			const double nb_ms = static_cast<double>(sampled.neighbour_gpu_ns) / 1e6 /
+			                     static_cast<double>(sampled.neighbour_frames);
+			const double diff_ms = frame_ms - nb_ms;
+			const double pct     = nb_ms > 0.0 ? 100.0 * diff_ms / nb_ms : 0.0;
+			text += fmt::format(" neighbours={:.2f}ms overhead={:+.2f}ms/{:+.1f}%", nb_ms,
+			                    diff_ms, pct);
+		}
+		text += "):";
+	} else {
+		text = fmt::format("  gpu-zones      {:.2f}ms/frame:", per_frame(all_ns));
+	}
 	for (size_t zone = 0; zone < totals.size(); zone++) {
 		if (totals[zone].count != 0) {
 			text += fmt::format(" {}={:.2f}ms/{:.0f}", ZoneName(static_cast<Zone>(zone)),
 			                    per_frame(totals[zone].ns),
 			                    static_cast<double>(totals[zone].count) /
-			                        static_cast<double>(frames));
+			                        static_cast<double>(denom));
 		}
 	}
 	text += '\n';
@@ -226,7 +265,7 @@ std::string ZoneSummary(uint64_t frames) {
 		text += fmt::format("  gpu-zone       {:<14} key={:016x} {:6.3f}ms/frame n/frame={:.1f} "
 		                    "avg={:.1f}us",
 		                    ZoneName(key.first), key.second, per_frame(cell.ns),
-		                    static_cast<double>(cell.count) / static_cast<double>(frames),
+		                    static_cast<double>(cell.count) / static_cast<double>(denom),
 		                    static_cast<double>(cell.ns) / 1e3 / static_cast<double>(cell.count));
 		// Draws: the render area per run and the cost per million pixels of it, which stay
 		// comparable across the resolutions the game's dynamic scaling picks.
@@ -234,6 +273,88 @@ std::string ZoneSummary(uint64_t frames) {
 			const auto mpx = static_cast<double>(cell.pixels) / 1e6;
 			text += fmt::format(" area={:.2f}Mpx {:.1f}us/Mpx", mpx / static_cast<double>(cell.count),
 			                    static_cast<double>(cell.ns) / 1e3 / mpx);
+		}
+		if (sampled_mode) {
+			text += fmt::format(" samples={}", denom);
+		}
+		text += '\n';
+	}
+	return text;
+}
+
+std::string StageNames(uint64_t mask) {
+	static constexpr std::pair<uint64_t, const char*> Names[] = {
+	    {0x1, "top"},          {0x2, "indirect"},      {0x4, "vertex-input"}, {0x8, "vs"},
+	    {0x10, "tcs"},         {0x20, "tes"},          {0x40, "gs"},          {0x80, "fs"},
+	    {0x100, "early-z"},    {0x200, "late-z"},      {0x400, "color"},      {0x800, "cs"},
+	    {0x1000, "transfer"},  {0x2000, "bottom"},     {0x4000, "host"},      {0x8000, "all-gfx"},
+	    {0x10000, "all"},      {0x40000, "cond"},      {0x80000, "task"},     {0x100000, "mesh"},
+	    {0x100000000, "copy"}, {0x200000000, "resolve"}, {0x400000000, "blit"},
+	    {0x800000000, "clear"}, {0x1000000000, "index"}, {0x2000000000, "vertex-attr"},
+	};
+	if (mask == 0) {
+		return "none";
+	}
+	std::string text;
+	for (const auto& [bit, name]: Names) {
+		if ((mask & bit) != 0) {
+			text += text.empty() ? "" : "|";
+			text += name;
+			mask &= ~bit;
+		}
+	}
+	if (mask != 0) {
+		text += fmt::format("{}{:#x}", text.empty() ? "" : "|", mask);
+	}
+	return text;
+}
+
+// KYTY_DEBUG_BARRIER_SOURCES: host barriers, render pass begins and timestamps per frame by source,
+// most first, each with its three most common src->dst stage masks.
+std::string BarrierSummary(uint64_t frames) {
+	std::map<std::tuple<std::string_view, uint64_t, uint64_t>, uint64_t> cells;
+	{
+		std::lock_guard lock(g_barrier_mutex);
+		cells.swap(g_barriers);
+	}
+	if (cells.empty() || frames == 0) {
+		return {};
+	}
+	struct Source {
+		uint64_t count = 0;
+		// Count, then src and dst stage masks.
+		std::vector<std::pair<uint64_t, std::pair<uint64_t, uint64_t>>> masks;
+	};
+	std::map<std::string_view, Source> sources;
+	uint64_t                           total = 0;
+	for (const auto& [key, count]: cells) {
+		auto& source = sources[std::get<0>(key)];
+		source.count += count;
+		source.masks.push_back({count, {std::get<1>(key), std::get<2>(key)}});
+		total += count;
+	}
+	std::vector<std::pair<std::string_view, Source*>> rows;
+	for (auto& [name, source]: sources) {
+		rows.emplace_back(name, &source);
+	}
+	std::sort(rows.begin(), rows.end(),
+	          [](const auto& a, const auto& b) { return a.second->count > b.second->count; });
+	const auto per_frame = [frames](uint64_t n) {
+		return static_cast<double>(n) / static_cast<double>(frames);
+	};
+	std::string text = fmt::format("  barrier-sources {:.1f}/frame\n", per_frame(total));
+	for (const auto& [name, source]: rows) {
+		text += fmt::format("  barrier        {:<34} {:7.1f}/frame n={:<8}", name,
+		                    per_frame(source->count), source->count);
+		auto& masks = source->masks;
+		std::sort(masks.begin(), masks.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
+		for (size_t i = 0; i < std::min<size_t>(masks.size(), 3); i++) {
+			const auto [src, dst] = masks[i].second;
+			if (src == 0 && dst == 0) {
+				continue; // Render pass begins carry no stages.
+			}
+			text += fmt::format(" {}->{} {:.1f}", StageNames(src), StageNames(dst),
+			                    per_frame(masks[i].first));
 		}
 		text += '\n';
 	}
@@ -275,6 +396,66 @@ std::string FrameTimeSummary(const Snapshot& before, const Snapshot& after) {
 	return fmt::format("  frame-times    p50={}ms p95={}ms p99={}ms max={}ms >=25ms={} of {} ({:.1f}%)\n",
 	                   percentile(0.5), percentile(0.95), percentile(0.99), worst, long_frames, total,
 	                   100.0 * static_cast<double>(long_frames) / static_cast<double>(total));
+}
+
+// Steady-clock ns when the window lost focus (0 while it has it), and unfocused ns not yet reported.
+std::atomic<int64_t>  g_unfocused_since {0};
+std::atomic<uint64_t> g_unfocused_ns {0};
+
+int64_t SteadyNs() {
+	return std::chrono::duration_cast<std::chrono::nanoseconds>(
+	           std::chrono::steady_clock::now().time_since_epoch())
+	    .count();
+}
+
+// What the interval asked of the engine and what it holds, so a slow interval can be told apart:
+// a heavier scene (more real draws and dispatches, not GPU timestamp segments), cache growth over
+// a long session, shader or pipeline builds, or the window being out of focus (alt-tab). The wall
+// clock lines it up with the GPU clock and temperature log the launcher writes beside it.
+std::string WorkloadSummary(uint64_t frames) {
+	namespace DC = Common::DebugCounters;
+	constexpr auto     count = static_cast<size_t>(DC::Counter::Count);
+	static uint64_t    previous[count] {};
+	uint64_t           delta[count] {};
+	for (size_t i = 0; i < count; i++) {
+		const auto now = DC::Get(static_cast<DC::Counter>(i));
+		delta[i]       = now - previous[i];
+		previous[i]    = now;
+	}
+	const auto d   = [&](DC::Counter c) { return delta[static_cast<size_t>(c)]; };
+	const auto per = [frames](uint64_t v) {
+		return frames == 0 ? 0.0 : static_cast<double>(v) / static_cast<double>(frames);
+	};
+	uint64_t unfocused = g_unfocused_ns.exchange(0, std::memory_order_relaxed);
+	if (int64_t since = g_unfocused_since.load(std::memory_order_relaxed); since != 0) {
+		const auto now = SteadyNs();
+		if (g_unfocused_since.compare_exchange_strong(since, now)) {
+			unfocused += static_cast<uint64_t>(now - since);
+		}
+	}
+	const std::time_t wall = std::time(nullptr);
+	std::tm           local {};
+#ifdef _WIN32
+	localtime_s(&local, &wall);
+#else
+	localtime_r(&wall, &local);
+#endif
+	constexpr double MiB = 1024.0 * 1024.0;
+	return fmt::format(
+	    "  workload       at={:02}:{:02}:{:02} draws/f={:.0f} dispatches/f={:.0f} submits/f={:.1f} "
+	    "write-faults/f={:.1f} upload={:.2f}MiB/f download={:.2f}MiB/f pipelines={} ({:.0f}ms) "
+	    "shaders={} late-vblanks={} texture-cache={} images {:.0f}MiB buffer-cache={:.0f}MiB "
+	    "unfocused={:.1f}s\n",
+	    local.tm_hour, local.tm_min, local.tm_sec, per(d(DC::Counter::Draws)),
+	    per(d(DC::Counter::Dispatches)), per(d(DC::Counter::QueueSubmits)),
+	    per(d(DC::Counter::GpuFaults)), per(d(DC::Counter::BufferUploadBytes)) / MiB,
+	    per(d(DC::Counter::BufferDownloadBytes)) / MiB, d(DC::Counter::PipelinesCreated),
+	    static_cast<double>(d(DC::Counter::PipelineCreateNs)) / 1e6,
+	    d(DC::Counter::ShadersCompiled), d(DC::Counter::LateVblanks),
+	    DC::Get(DC::Gauge::TextureImages),
+	    static_cast<double>(DC::Get(DC::Gauge::TextureCacheBytes)) / MiB,
+	    static_cast<double>(DC::Get(DC::Gauge::BufferCacheBytes)) / MiB,
+	    static_cast<double>(unfocused) / 1e9);
 }
 
 std::string OpName(uint32_t op) {
@@ -403,7 +584,9 @@ void Report(const Snapshot& before, const Snapshot& after, double seconds, bool 
 	text += FrameTimeSummary(before, after);
 	// Zones are swapped out per interval, so the session total leaves them out.
 	if (interval) {
+		text += WorkloadSummary(frames);
 		text += ZoneSummary(frames);
+		text += BarrierSummary(frames);
 	}
 
 	std::sort(rows.begin(), rows.end(), [](const Row& a, const Row& b) {
@@ -584,6 +767,14 @@ void RecordGpuWrite(uint64_t vaddr, uint64_t size) noexcept {
 	g_write_next = (g_write_next + 1) % WriteHistory;
 }
 
+void NoteBarrierSlow(const char* source, uint64_t src_stages, uint64_t dst_stages) noexcept {
+	if (!Enabled()) {
+		return;
+	}
+	std::lock_guard lock(g_barrier_mutex);
+	g_barriers[{source, src_stages, dst_stages}]++;
+}
+
 void RecordZones(const ZoneSample* samples, size_t count) noexcept {
 	if (!Enabled() || count == 0) {
 		return;
@@ -595,6 +786,30 @@ void RecordZones(const ZoneSample* samples, size_t count) noexcept {
 		cell.ns += samples[i].ns;
 		cell.pixels += samples[i].pixels;
 	}
+}
+
+void RecordSampledZoneFrame(const ZoneSample* samples, size_t count, uint64_t frame_gpu_ns,
+                            uint64_t neighbour_gpu_ns) noexcept {
+	if (!Enabled() || count == 0) {
+		return;
+	}
+	std::lock_guard lock(g_zone_mutex);
+	for (size_t i = 0; i < count; i++) {
+		auto& cell = g_zones[{samples[i].zone, samples[i].key}];
+		cell.count++;
+		cell.ns += samples[i].ns;
+		cell.pixels += samples[i].pixels;
+	}
+	g_zone_sample_totals.sampled_frames++;
+	g_zone_sample_totals.frame_gpu_ns += frame_gpu_ns;
+	if (neighbour_gpu_ns != 0) {
+		g_zone_sample_totals.neighbour_gpu_ns += neighbour_gpu_ns;
+		g_zone_sample_totals.neighbour_frames++;
+	}
+}
+
+uint64_t FrameCount() noexcept {
+	return g_frames.load(std::memory_order_relaxed);
 }
 
 namespace {
@@ -775,6 +990,17 @@ void NoteQueueReadFault(uint64_t vaddr) noexcept {
 	                                writer.shader, OpName(t_pm4_op)));
 }
 
+void NoteWindowFocus(bool focused) noexcept {
+	if (!focused) {
+		int64_t expected = 0;
+		g_unfocused_since.compare_exchange_strong(expected, SteadyNs());
+		return;
+	}
+	if (const auto since = g_unfocused_since.exchange(0); since != 0) {
+		g_unfocused_ns.fetch_add(static_cast<uint64_t>(SteadyNs() - since), std::memory_order_relaxed);
+	}
+}
+
 void CountFrame(bool new_frame) noexcept {
 	if (!Enabled()) {
 		return;
@@ -782,6 +1008,13 @@ void CountFrame(bool new_frame) noexcept {
 	g_presents.fetch_add(1, std::memory_order_relaxed);
 	if (new_frame) {
 		g_frames.fetch_add(1, std::memory_order_relaxed);
+		// KYTY_DEBUG_AB with KYTY_DEBUG_AB_OFF_FILE: one line a frame (time, 1 on / 0 off) for
+		// run\ab-summary.ps1, without the whole timeline.
+		static const bool ab_frames = std::getenv("KYTY_DEBUG_AB") != nullptr &&
+		                              std::getenv("KYTY_DEBUG_AB_OFF_FILE") != nullptr;
+		if (ab_frames) {
+			std::printf("ab frame %" PRIu64 " %d\n", TimelineNow(), AbFeatureOff() ? 0 : 1);
+		}
 		if (TimelineActive()) {
 			// With KYTY_DEBUG_AB: the features' state from this frame on (1 on, 0 off).
 			static const bool ab = std::getenv("KYTY_DEBUG_AB") != nullptr;

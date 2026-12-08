@@ -1,5 +1,6 @@
 #include "graphics/shader/recompiler/backend/spirv/spirvEmitterInternal.h"
 
+#include "common/switches.h"
 #include "graphics/shader/recompiler/ShaderRecompiler.h"
 
 #include <array>
@@ -110,6 +111,11 @@ uint32_t StorageBufferElementBits(const IR::Program& program, const IR::MemoryIn
 }
 
 void EmitMemoryOffsets(EmitterState& state) {
+	// When push constants hold shader data, load byte offsets and dynamic strides on demand
+	// at use sites so NVIDIA keeps them in constant-bank LDC rather than live across loops.
+	if (state.program.bindings.UsesPushData()) {
+		return;
+	}
 	for (uint32_t i = 0; i < state.program.bindings.memory_offset_count; i++) {
 		const auto word =
 		    EmitShaderDataDwordLoad(state, state.program.bindings.memory_offset_dword + i / 4u);
@@ -127,6 +133,47 @@ void EmitMemoryOffsets(EmitterState& state) {
 		state.buffer_strides[strides[k]] =
 		    EmitBinaryU32(state, spv::OpBitwiseAnd, word, ConstantU32(state, 0x3fffu));
 	}
+}
+
+uint32_t EmitMemoryByteOffset(EmitterState& state, uint32_t index) {
+	if (index < state.memory_byte_offsets.size() && state.memory_byte_offsets[index] != 0) {
+		return state.memory_byte_offsets[index];
+	}
+	if (index >= state.program.bindings.memory_offset_count) {
+		return ConstantU32(state, 0);
+	}
+	const auto word =
+	    EmitShaderDataDwordLoad(state, state.program.bindings.memory_offset_dword + index / 4u);
+	const auto shift = ConstantU32(state, (index % 4u) * 8u);
+	return EmitBinaryU32(state, spv::OpBitwiseAnd,
+	                     EmitBinaryU32(state, spv::OpShiftRightLogical, word, shift),
+	                     ConstantU32(state, 0xffu));
+}
+
+uint32_t EmitBufferDynamicStride(EmitterState& state, uint32_t buffer_resource) {
+	if (buffer_resource < state.buffer_strides.size() && state.buffer_strides[buffer_resource] != 0) {
+		return state.buffer_strides[buffer_resource];
+	}
+	const auto& strides = state.program.bindings.buffer_strides;
+	for (uint32_t k = 0; k < strides.size(); k++) {
+		if (strides[k] == buffer_resource) {
+			auto word = EmitShaderDataDwordLoad(state, state.program.bindings.BufferStrideDword() + k / 2u);
+			if (k % 2u != 0u) {
+				word = EmitBinaryU32(state, spv::OpShiftRightLogical, word, ConstantU32(state, 16));
+			}
+			return EmitBinaryU32(state, spv::OpBitwiseAnd, word, ConstantU32(state, 0x3fffu));
+		}
+	}
+	return ConstantU32(state, 0);
+}
+
+uint32_t EmitStorageArrayLength(EmitterState& state, const MemoryResourceAccess& access) {
+	if (access.length != 0) {
+		return access.length;
+	}
+	const auto length = state.builder.AllocateId();
+	state.builder.AddFunction(spv::OpArrayLength, TypeU32(state), length, access.object_pointer, 0);
+	return length;
 }
 
 namespace {
@@ -185,7 +232,7 @@ void MarkTrackedWrite(EmitterState& state, const MemoryResourceAccess& access, u
 	// binding must not mark.
 	const auto in_bounds = LogicalAnd(
 	    state, state.track_on,
-	    Binary(state, spv::OpULessThan, TypeBool(state), index, access.length));
+	    Binary(state, spv::OpULessThan, TypeBool(state), index, EmitStorageArrayLength(state, access)));
 	EmitIfCondition(state, in_bounds, [&]() {
 		const auto u32   = TypeU32(state);
 		const auto entry = LoadPhysical(
@@ -372,11 +419,14 @@ MemoryResourceAccess PrepareStorageBufferResourceAccess(EmitterState& state,
 	access.object_pointer = state.builder.AllocateId();
 	state.builder.AddFunction(spv::OpAccessChain, pointer_type, access.object_pointer, variable,
 	                          ConstantU32(state, array_index));
-	access.byte_offset = state.memory_byte_offsets[array_index];
+	access.byte_offset = EmitMemoryByteOffset(state, array_index);
 	access.buffer      = mem.resource;
-	access.length      = state.builder.AllocateId();
-	state.builder.AddFunction(spv::OpArrayLength, TypeU32(state), access.length,
-	                          access.object_pointer, 0);
+	static const bool force_len = KYTY_GETENV("KYTY_SCALAR_CLAMP_LEN") != nullptr;
+	if (!HardwareStorageBufferBounds() || force_len) {
+		access.length = state.builder.AllocateId();
+		state.builder.AddFunction(spv::OpArrayLength, TypeU32(state), access.length,
+		                          access.object_pointer, 0);
+	}
 	return access;
 }
 
@@ -437,7 +487,7 @@ MemoryResourceAccess PrepareMemoryResourceAccess(EmitterState& state, const IR::
 				    state, spv::OpISub,
 				    EmitGlsl<GLSLstd450UMax, IR::Type::U32>(state, access.length, ConstantU32(state, 1)),
 				    ConstantU32(state, 1));
-				access.byte_offset = state.memory_byte_offsets[mem.resource];
+				access.byte_offset = EmitMemoryByteOffset(state, mem.resource);
 				return access;
 			}
 			const auto variable = bits == 8u ? state.storage_buffer_u8_variable
@@ -454,8 +504,9 @@ MemoryResourceAccess PrepareMemoryResourceAccess(EmitterState& state, const IR::
 
 uint32_t EmitMemoryElementInBounds(EmitterState& state, const MemoryResourceAccess& access,
                                    uint32_t index) {
+	const auto length    = EmitStorageArrayLength(state, access);
 	const auto in_bounds = state.builder.AllocateId();
-	state.builder.AddFunction(spv::OpULessThan, TypeBool(state), in_bounds, index, access.length);
+	state.builder.AddFunction(spv::OpULessThan, TypeBool(state), in_bounds, index, length);
 	return in_bounds;
 }
 

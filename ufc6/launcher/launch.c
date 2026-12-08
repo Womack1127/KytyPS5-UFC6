@@ -1,0 +1,1700 @@
+/* UFC 6 Launcher - backend implementation.
+   Starts our KytyPS5 build of UFC 6 with the A/B-measured engine switch set and the user's chosen settings:
+   - BuildPatch() derives _launcher-patch.json from portheon-patch.json (never modified) by filtering disabled mods,
+     patching the fixed render-scale displacement, and appending native-1440p and PS5 Pro/DLSS rows as needed.
+   - LaunchStart() applies the exact A/B-tested environment variables, builds the emulator command line, redirects
+     output to <runDir>\_Logs\<timestamp>_play.log, optionally spawns nvidia-smi CSV logging in a kill-on-close job,
+     and records the last session in HKCU\Software\UFC6-Cheats.
+   - Existing registry keys ("launch.<id>") are preserved and migrated seamlessly (including splitting legacy
+     "launch.film" into the four individual film-effect switches). */
+#define _CRT_SECURE_NO_WARNINGS
+#include <windows.h>
+#include <shellapi.h>
+#include <dxgi.h>
+#include <ctype.h>
+#include <stdarg.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include "launch.h"
+
+#pragma comment(lib, "dxgi.lib")
+
+const wchar_t *LTAB_NAME[NLTABS] = {
+    L"Display", L"Graphics", L"Audio", L"Controls", L"Game", L"Advanced"
+};
+
+const wchar_t *LPRESET_NAME[NLPRESETS] = {
+    L"Low", L"Medium", L"High", L"Ultra", L"Custom"
+};
+
+/* Standard PS4/PS5 SceSystemParamLang table (0..29).
+   1 (English US) verified in emulator_help.txt:36; 18 (English UK) used in original launch.c:216. */
+const wchar_t *LLANG_NAME[30] = {
+    L"Japanese (0)",            L"English - US (1)",       L"French (2)",
+    L"Spanish - Spain (3)",     L"German (4)",             L"Italian (5)",
+    L"Dutch (6)",               L"Portuguese - PT (7)",    L"Russian (8)",
+    L"Korean (9)",              L"Chinese - Trad (10)",    L"Chinese - Simp (11)",
+    L"Finnish (12)",            L"Swedish (13)",           L"Danish (14)",
+    L"Norwegian (15)",          L"Polish (16)",            L"Portuguese - BR (17)",
+    L"English - UK (18)",       L"Turkish (19)",           L"Spanish - LatAm (20)",
+    L"Arabic (21)",             L"French - Canada (22)",   L"Czech (23)",
+    L"Hungarian (24)",          L"Greek (25)",             L"Romanian (26)",
+    L"Thai (27)",               L"Vietnamese (28)",        L"Indonesian (29)"
+};
+
+static const struct { int w, h; } WIN_SIZES[4] = {
+    { 1280, 720 }, { 1600, 900 }, { 1920, 1080 }, { 2560, 1440 }
+};
+
+static const wchar_t *PRESENT_NAMES[3] = { L"Mailbox", L"Fifo", L"Immediate" };
+
+const LaunchOpt LOPTS[NLOPTS] = {
+    /* ---- Display ---- */
+    { "window", L"Display mode",
+      L"Borderless fullscreen matches your desktop; windowed uses the size below.",
+      NULL, LTAB_DISPLAY, LK_SEG, 1, 0, 0, 0, 0, 2, { L"Fullscreen", L"Windowed" } },
+    { "winsize", L"Window size",
+      L"Window dimensions when running in Windowed mode.",
+      NULL, LTAB_DISPLAY, LK_SEG, 1, 2, 0, 0, 0, 4, { L"1280x720", L"1600x900", L"1920x1080", L"2560x1440" } },
+    { "output", L"Output resolution",
+      L"Native 1440p renders picture and menus at 2560x1440 for crisp 1440p displays.",
+      L"Performance: Medium", LTAB_DISPLAY, LK_SEG, 1, 0, 0, 0, 0, 2, { L"1080p", L"1440p native" } },
+    { "res", L"Render resolution",
+      L"Internal 3D render scale. Locked when PS5 Pro DLSS or 1440p native is active.",
+      L"Performance: High", LTAB_DISPLAY, LK_SEG, 1, 0, 0, 0, 0, 5, { L"720p", L"900p", L"1080p", L"1080p+", L"1440p" } },
+    { "fps", L"Frame-rate cap",
+      L"60 FPS keeps frame pacing even on high-refresh displays.",
+      NULL, LTAB_DISPLAY, LK_SEG, 1, 0, 0, 0, 0, 2, { L"60 FPS", L"Off" } },
+    { "present", L"VSync / Present mode",
+      L"Mailbox is tested (low latency, tear-free). Fifo is strict VSync; Immediate allows tearing.",
+      NULL, LTAB_DISPLAY, LK_SEG, 0, 0, 0, 0, 0, 3, { L"Mailbox", L"Fifo", L"Immediate" } },
+    { "hdr", L"HDR10 output",
+      L"Enable HDR10 presentation when supported by your display and Windows.",
+      NULL, LTAB_DISPLAY, LK_TOGGLE, 0, 0, 0, 1, 1, 0, { 0 } },
+    { "gpu", L"GPU adapter",
+      L"Vulkan physical device index (--gpu). Auto lets Kyty choose the default adapter.",
+      NULL, LTAB_DISPLAY, LK_GPU, 0, 0, 0, MAX_GPUS, 1, 0, { 0 } },
+
+    /* ---- Graphics ---- */
+    { "pro", L"Upscaling / PS5 Pro mode",
+      L"Runs the PS5 Pro path with PSSR routed to DLSS. FSR 3 backend is not yet available.",
+      L"Performance: High", LTAB_GRAPHICS, LK_SEG, 1, 0, 0, 0, 0, 2, { L"Off", L"PS5 Pro + DLSS" } },
+    { "dlss", L"DLSS quality mode",
+      L"Internal render size for DLSS upscaling. DLAA runs at native resolution.",
+      L"Performance: High", LTAB_GRAPHICS, LK_SEG, 1, 3, 0, 0, 0, 5, { L"DLAA", L"Quality", L"Balanced", L"Performance", L"Ultra Perf." } },
+    { "shadowq", L"Shadow quality",
+      L"Quarter renders shadow maps at 1/4 resolution across all presets for higher FPS.",
+      L"Performance: High", LTAB_GRAPHICS, LK_SEG, 1, 1, 0, 0, 0, 2, { L"Full", L"Quarter" } },
+    { "crowd", L"Crowd",
+      L"Off removes the arena crowd and its animation for a major GPU saving.",
+      L"Performance: Very High", LTAB_GRAPHICS, LK_TOGGLE_INV, 1, 1, 0, 1, 1, 0, { 0 } },
+    { "dof", L"Depth of field",
+      L"Background blur during fights, walkouts, and replays.",
+      L"Performance: Low", LTAB_GRAPHICS, LK_TOGGLE_INV, 1, 1, 0, 1, 1, 0, { 0 } },
+    { "blur", L"Motion blur",
+      L"Per-object and camera motion blur during fast strikes.",
+      L"Performance: Low", LTAB_GRAPHICS, LK_TOGGLE_INV, 1, 1, 0, 1, 1, 0, { 0 } },
+    { "film_grain", L"Film grain",
+      L"Broadcast film grain noise overlay.",
+      NULL, LTAB_GRAPHICS, LK_TOGGLE_INV, 1, 1, 0, 1, 1, 0, { 0 } },
+    { "film_filmic", L"Filmic pass",
+      L"Cinematic tone-mapping post-process pass.",
+      NULL, LTAB_GRAPHICS, LK_TOGGLE_INV, 1, 1, 0, 1, 1, 0, { 0 } },
+    { "film_vignette", L"Vignette",
+      L"Darkened edges around the screen corners.",
+      NULL, LTAB_GRAPHICS, LK_TOGGLE_INV, 1, 1, 0, 1, 1, 0, { 0 } },
+    { "film_dirt", L"Lens dirt",
+      L"Broadcast camera lens dirt and bloom smudges.",
+      NULL, LTAB_GRAPHICS, LK_TOGGLE_INV, 1, 1, 0, 1, 1, 0, { 0 } },
+    { "fxaa", L"FXAA (post)",
+      L"Emulator-level post-process anti-aliasing on the presented frame.",
+      L"Performance: Low", LTAB_GRAPHICS, LK_TOGGLE, 0, 0, 0, 1, 1, 0, { 0 } },
+    { "tuned", L"Optimized shaders",
+      L"Hand-tuned faster rewrites of heavy shadows, anti-aliasing, and cloth shaders.",
+      L"Performance: High", LTAB_GRAPHICS, LK_TOGGLE, 1, 1, 0, 1, 1, 0, { 0 } },
+
+    /* ---- Audio ---- */
+    { "audio_master", L"Master volume",
+      L"Overall volume on the main PC output (0-200%).",
+      NULL, LTAB_AUDIO, LK_SLIDER, 0, 100, 0, 200, 5, 0, { 0 } },
+    { "audio_main", L"Game sound",
+      L"Main game effects and commentary volume (0-200%).",
+      NULL, LTAB_AUDIO, LK_SLIDER, 0, 100, 0, 200, 5, 0, { 0 } },
+    { "audio_music", L"Music (BGM)",
+      L"Menu and walkout music volume on BGM ports (0-200%).",
+      NULL, LTAB_AUDIO, LK_SLIDER, 0, 100, 0, 200, 5, 0, { 0 } },
+    { "audio_pad", L"Controller speaker on PC",
+      L"Controller-speaker audio routed to PC speakers when no DualSense handles it (0-200%).",
+      NULL, LTAB_AUDIO, LK_SLIDER, 0, 30, 0, 200, 5, 0, { 0 } },
+
+    /* ---- Controls ---- */
+    { "dualsense", L"DualSense features",
+      L"Enable native DualSense vibration, adaptive triggers, and controller speaker (--dualsense-fix).",
+      NULL, LTAB_CONTROLS, LK_TOGGLE, 1, 1, 0, 1, 1, 0, { 0 } },
+    { "ctrl_vib", L"Vibration intensity",
+      L"DualSense rumble strength (0-100%).",
+      NULL, LTAB_CONTROLS, LK_SLIDER, 0, 100, 0, 100, 5, 0, { 0 } },
+    { "ctrl_vol", L"Controller speaker volume",
+      L"Built-in DualSense speaker volume (0-100%).",
+      NULL, LTAB_CONTROLS, LK_SLIDER, 0, 50, 0, 100, 5, 0, { 0 } },
+    { "ctrl_color", L"Lightbar color",
+      L"Override the DualSense lightbar color (--controller-color #RRGGBB).",
+      NULL, LTAB_CONTROLS, LK_COLOR, 0, 0, 0, 0, 0, 0, { 0 } },
+
+    /* ---- Game ---- */
+    { "lang", L"Console language",
+      L"System language reported to the game (18 = English UK is our tested default).",
+      NULL, LTAB_GAME, LK_LANG, 0, 18, 0, 29, 1, 0, { 0 } },
+    { "intro", L"Skip intro logos",
+      L"Shortens startup legal timers and intro movies.",
+      NULL, LTAB_GAME, LK_TOGGLE, 1, 1, 0, 1, 1, 0, { 0 } },
+    { "unlock", L"Unlock all fighters and skins",
+      L"Unlocks all roster fighters and cosmetic skins in-game.",
+      NULL, LTAB_GAME, LK_TOGGLE, 1, 1, 0, 1, 1, 0, { 0 } },
+    { "trophy", L"Trophy notifications",
+      L"Show trophy unlock toast banners and play their sound.",
+      NULL, LTAB_GAME, LK_TOGGLE, 0, 0, 0, 1, 1, 0, { 0 } },
+
+    /* ---- Advanced ---- */
+    { "engine", L"Engine build",
+      L"Daily is the tested build. Test build (kyty_emulator-merge.exe) is for trying new changes.",
+      NULL, LTAB_ADVANCED, LK_SEG, 1, 0, 0, 0, 0, 2, { L"Daily", L"Test build" } },
+    { "overlay", L"Performance overlay",
+      L"Show FPS and frame-time telemetry in a corner of the game (F2).",
+      NULL, LTAB_ADVANCED, LK_TOGGLE, 1, 1, 0, 1, 1, 0, { 0 } },
+    { "diag", L"Diagnostics log",
+      L"Log 30-second GPU drain stats and nvidia-smi clocks/temps to _Logs.",
+      NULL, LTAB_ADVANCED, LK_TOGGLE, 1, 1, 0, 1, 1, 0, { 0 } },
+    { "async_pipe", L"Async pipelines",
+      L"Skip draws whose pipeline is still compiling instead of stalling.",
+      L"Performance: High", LTAB_ADVANCED, LK_TOGGLE, 0, 1, 0, 1, 1, 0, { 0 } },
+    { "shader_pre", L"Shader precompile",
+      L"Replay recorded shaders before drawing to reduce in-fight stutter.",
+      L"Performance: Medium", LTAB_ADVANCED, LK_TOGGLE, 0, 1, 0, 1, 1, 0, { 0 } },
+    { "x20", L"EasySMX X20 enhancement daemon",
+      L"Starts the X20 helper in the background, reads the controller passively, and changes nothing about how the game gets input.",
+      NULL, LTAB_ADVANCED, LK_TOGGLE, 1, 0, 0, 1, 1, 0, { 0 } }
+};
+
+/* ---------------------------------------------------------------- registry & paths */
+#ifdef UFC6_PUBLIC
+#define LAUNCH_KEY L"Software\\UFC6-Kyty-Launcher"   /* the public build keeps its own settings */
+#else
+#define LAUNCH_KEY L"Software\\UFC6-Cheats"
+#endif
+static const wchar_t *Key(void)
+{
+    return GetEnvironmentVariableW(L"UFC6CHEATS_TESTKEY", NULL, 0)
+        ? LAUNCH_KEY L"-test" : LAUNCH_KEY;
+}
+
+/* options the public build does not show: one engine build ships, and the X20 helper is a separate project */
+int LaunchOptHidden(int opt)
+{
+#ifdef UFC6_PUBLIC
+    return opt == LO_ENGINE || opt == LO_X20;
+#else
+    (void)opt; return 0;
+#endif
+}
+
+static int RegReadDword(const wchar_t *name, DWORD *out)
+{
+    DWORD sz = sizeof(*out);
+    return RegGetValueW(HKEY_CURRENT_USER, Key(), name, RRF_RT_REG_DWORD, NULL, out, &sz) == ERROR_SUCCESS;
+}
+
+static void RegWriteDword(const wchar_t *name, DWORD val)
+{
+    HKEY k;
+    if (!RegCreateKeyExW(HKEY_CURRENT_USER, Key(), 0, NULL, 0, KEY_SET_VALUE, NULL, &k, NULL)) {
+        RegSetValueExW(k, name, 0, REG_DWORD, (const BYTE *)&val, sizeof val);
+        RegCloseKey(k);
+    }
+}
+
+static int RegReadStr(const wchar_t *name, wchar_t *buf, DWORD cap)
+{
+    DWORD sz = cap * sizeof(wchar_t);
+    if (RegGetValueW(HKEY_CURRENT_USER, Key(), name, RRF_RT_REG_SZ, NULL, buf, &sz) == ERROR_SUCCESS) {
+        buf[cap - 1] = 0;
+        return 1;
+    }
+    return 0;
+}
+
+static void RegWriteStr(const wchar_t *name, const wchar_t *val)
+{
+    HKEY k;
+    if (!RegCreateKeyExW(HKEY_CURRENT_USER, Key(), 0, NULL, 0, KEY_SET_VALUE, NULL, &k, NULL)) {
+        RegSetValueExW(k, name, 0, REG_SZ, (const BYTE *)val, (DWORD)((wcslen(val) + 1) * sizeof(wchar_t)));
+        RegCloseKey(k);
+    }
+}
+
+static void TrimTrailingSlash(wchar_t *p)
+{
+    size_t n = wcslen(p);
+    while (n > 3 && (p[n - 1] == L'\\' || p[n - 1] == L'/')) p[--n] = 0;
+}
+
+static int PathExists(const wchar_t *p)
+{
+    return p && p[0] && GetFileAttributesW(p) != INVALID_FILE_ATTRIBUTES;
+}
+
+static int DirExists(const wchar_t *p)
+{
+    if (!p || !p[0]) return 0;
+    DWORD a = GetFileAttributesW(p);
+    return a != INVALID_FILE_ATTRIBUTES && (a & FILE_ATTRIBUTE_DIRECTORY) != 0;
+}
+
+static void JoinPath(wchar_t *out, int cap, const wchar_t *a, const wchar_t *b)
+{
+    size_t la = wcslen(a);
+    if (la > 0 && (a[la - 1] == L'\\' || a[la - 1] == L'/'))
+        _snwprintf(out, cap, L"%s%s", a, b);
+    else
+        _snwprintf(out, cap, L"%s\\%s", a, b);
+    out[cap - 1] = 0;
+}
+
+static void ParentDir(const wchar_t *dir, wchar_t *out, int cap)
+{
+    lstrcpynW(out, dir ? dir : L"", cap);
+    TrimTrailingSlash(out);
+    wchar_t *sl = wcsrchr(out, L'\\');
+    if (!sl) sl = wcsrchr(out, L'/');
+    if (sl && sl > out) {
+        if (sl == out + 2 && out[1] == L':') sl[1] = 0;
+        else *sl = 0;
+    }
+}
+
+void LaunchDetectDefaultPaths(LaunchConfig *cfg, int overwriteExisting)
+{
+    wchar_t home[MAX_PATH] = { 0 };
+    if (!GetEnvironmentVariableW(L"USERPROFILE", home, MAX_PATH)) wcscpy(home, L"C:\\Users\\Public");
+    TrimTrailingSlash(home);
+
+    wchar_t exeDir[MAX_PATH] = { 0 };
+    if (GetModuleFileNameW(NULL, exeDir, MAX_PATH)) {
+        wchar_t *sl = wcsrchr(exeDir, L'\\');
+        if (sl) *sl = 0;
+    }
+
+#ifdef UFC6_PUBLIC
+    /* Extract-and-play: the engine, patch and shaders sit beside the launcher; only the game folder is the user's. */
+    JoinPath(cfg->runDir, MAX_PATH, exeDir, L"");
+    TrimTrailingSlash(cfg->runDir);
+    JoinPath(cfg->shaderDir, MAX_PATH, exeDir, L"shaders");
+    if (overwriteExisting || !cfg->dlssDir[0]) {
+        /* nvngx_dlss.dll: the dlss folder beside the launcher, else PORTHEON's copy if it is installed */
+        wchar_t probe[MAX_PATH], portheon[MAX_PATH];
+        JoinPath(cfg->dlssDir, MAX_PATH, exeDir, L"dlss");
+        JoinPath(probe, MAX_PATH, cfg->dlssDir, L"nvngx_dlss.dll");
+        _snwprintf(portheon, MAX_PATH, L"%s\\Desktop\\PORTHEON-5.1.1\\games\\UFC6\\novo\\dlss", home); portheon[MAX_PATH - 1] = 0;
+        if (!PathExists(probe) && DirExists(portheon)) lstrcpynW(cfg->dlssDir, portheon, MAX_PATH);
+    }
+    if (overwriteExisting) {
+        wchar_t probe[MAX_PATH];
+        JoinPath(probe, MAX_PATH, cfg->gameDir, L"eboot.bin");
+        if (!PathExists(probe)) cfg->gameDir[0] = 0;   /* no guessing: Home asks for the folder */
+    }
+    cfg->x20Dir[0] = 0;
+    if (overwriteExisting || !cfg->userName[0]) lstrcpynW(cfg->userName, L"Player", 32);
+    return;
+#endif
+    if (overwriteExisting || !cfg->runDir[0]) {
+        wchar_t probe[MAX_PATH];
+        JoinPath(probe, MAX_PATH, exeDir, L"kyty_emulator.exe");
+        if (PathExists(probe)) lstrcpynW(cfg->runDir, exeDir, MAX_PATH);
+        else _snwprintf(cfg->runDir, MAX_PATH, L"%s\\kyty-ufc6\\run", home);
+        cfg->runDir[MAX_PATH - 1] = 0;
+        TrimTrailingSlash(cfg->runDir);
+    }
+    if (overwriteExisting || !cfg->gameDir[0]) {
+        if (DirExists(L"<game>")) lstrcpynW(cfg->gameDir, L"<game>", MAX_PATH);
+        else _snwprintf(cfg->gameDir, MAX_PATH, L"%s\\Games\\UFC 6", home);
+        cfg->gameDir[MAX_PATH - 1] = 0;
+        TrimTrailingSlash(cfg->gameDir);
+    }
+    if (overwriteExisting || !cfg->dlssDir[0]) {
+        _snwprintf(cfg->dlssDir, MAX_PATH, L"%s\\Desktop\\PORTHEON-5.1.1\\games\\UFC6\\novo\\dlss", home);
+        cfg->dlssDir[MAX_PATH - 1] = 0;
+        TrimTrailingSlash(cfg->dlssDir);
+    }
+    if (overwriteExisting || !cfg->shaderDir[0]) {
+        _snwprintf(cfg->shaderDir, MAX_PATH, L"%s\\kyty-ufc6\\lab\\study5\\replace", home);
+        cfg->shaderDir[MAX_PATH - 1] = 0;
+        TrimTrailingSlash(cfg->shaderDir);
+    }
+    if (overwriteExisting || !cfg->x20Dir[0]) {
+        ParentDir(cfg->runDir, cfg->x20Dir, MAX_PATH);
+        TrimTrailingSlash(cfg->x20Dir);
+    }
+    if (overwriteExisting || !cfg->userName[0]) {
+        lstrcpynW(cfg->userName, L"Kyty", 32);
+    }
+}
+
+static int ClampOpt(int i, int val)
+{
+    const LaunchOpt *o = &LOPTS[i];
+    if (o->kind == LK_COLOR) return val;
+    if (o->kind == LK_SEG) return (val >= 0 && val < o->nvals) ? val : o->def;
+    if (o->kind == LK_TOGGLE || o->kind == LK_TOGGLE_INV) return (val == 0 || val == 1) ? val : o->def;
+    if (o->kind == LK_SLIDER || o->kind == LK_LANG || o->kind == LK_GPU)
+        return (val >= o->minVal && val <= o->maxVal) ? val : o->def;
+    return o->def;
+}
+
+void LaunchLoad(int *v, LaunchConfig *cfg)
+{
+    DWORD legacyFilm = 1;
+    int hasLegacyFilm = RegReadDword(L"launch.film", &legacyFilm) && (legacyFilm == 0 || legacyFilm == 1);
+
+    for (int i = 0; i < NLOPTS; i++) {
+        wchar_t name[64]; DWORD d;
+        _snwprintf(name, 64, L"launch.%S", LOPTS[i].id); name[63] = 0;
+        if (RegReadDword(name, &d)) {
+            v[i] = ClampOpt(i, (int)d);
+        } else if (hasLegacyFilm && (i == LO_FILM_GRAIN || i == LO_FILM_FILMIC || i == LO_FILM_VIGNETTE || i == LO_FILM_DIRT)) {
+            v[i] = (int)legacyFilm;   /* seamless migration from single "launch.film" key */
+        } else {
+            v[i] = LOPTS[i].def;
+        }
+    }
+    if (cfg) {
+        ZeroMemory(cfg, sizeof(*cfg));
+        RegReadStr(L"launch.path_run", cfg->runDir, MAX_PATH);
+        RegReadStr(L"launch.path_game", cfg->gameDir, MAX_PATH);
+        RegReadStr(L"launch.path_dlss", cfg->dlssDir, MAX_PATH);
+        RegReadStr(L"launch.path_shaders", cfg->shaderDir, MAX_PATH);
+        RegReadStr(L"launch.path_x20", cfg->x20Dir, MAX_PATH);
+        RegReadStr(L"launch.user_name", cfg->userName, 32);
+        LaunchDetectDefaultPaths(cfg, 0);
+    }
+#ifdef UFC6_PUBLIC
+    v[LO_ENGINE] = 0;   /* kyty_emulator.exe is the only engine in the release */
+    v[LO_X20] = 0;
+#endif
+}
+
+/* Public build, very first start: a better picture than the safe Low/720p defaults, decided once. */
+void LaunchFirstRun(int *v, const LaunchConfig *cfg)
+{
+#ifdef UFC6_PUBLIC
+    DWORD done;
+    if (RegReadDword(L"launch.first_run_done", &done)) return;
+    wchar_t probe[MAX_PATH];
+    JoinPath(probe, MAX_PATH, cfg->dlssDir, L"nvngx_dlss.dll");
+    if (PathExists(probe)) LaunchApplyPreset(LPRE_HIGH, v, 1);   /* PS5 Pro + DLSS Quality, 1440p, crowd on */
+    else { v[LO_RES] = 2; LaunchSave(LO_RES, 2); }               /* no DLSS: render at 1080p */
+    RegWriteDword(L"launch.first_run_done", 1);
+#else
+    (void)v; (void)cfg;
+#endif
+}
+
+void LaunchSave(int opt, int value)
+{
+    if (opt < 0 || opt >= NLOPTS) return;
+    wchar_t name[64];
+    _snwprintf(name, 64, L"launch.%S", LOPTS[opt].id); name[63] = 0;
+    RegWriteDword(name, (DWORD)value);
+}
+
+static const wchar_t *PATH_REG_KEYS[NLPATHS] = {
+    L"launch.path_run", L"launch.path_game", L"launch.path_dlss", L"launch.path_shaders", L"launch.path_x20"
+};
+
+void LaunchSavePath(int which, const wchar_t *path)
+{
+    if (which < 0 || which >= NLPATHS || !path) return;
+    wchar_t clean[MAX_PATH];
+    lstrcpynW(clean, path, MAX_PATH);
+    TrimTrailingSlash(clean);
+    RegWriteStr(PATH_REG_KEYS[which], clean);
+}
+
+void LaunchSaveUserName(const wchar_t *name)
+{
+    if (!name || !name[0]) return;
+    wchar_t clean[32]; int j = 0;
+    for (int i = 0; name[i] && j < 16; i++) {
+        if (name[i] == L'"' || name[i] == L'\r' || name[i] == L'\n') continue;
+        clean[j] = name[i]; clean[j + 1] = 0;
+        if (WideCharToMultiByte(CP_UTF8, 0, clean, -1, NULL, 0, NULL, NULL) - 1 > 16) { clean[j] = 0; break; }
+        j++;
+    }
+    clean[j] = 0;
+#ifdef UFC6_PUBLIC
+    if (!clean[0]) wcscpy(clean, L"Player");
+#else
+    if (!clean[0]) wcscpy(clean, L"Kyty");
+#endif
+    RegWriteStr(L"launch.user_name", clean);
+}
+
+/* ---------------------------------------------------------------- graphics presets */
+typedef struct {
+    int pro, dlss, output, res, shadowq, crowd, dof, blur, grain, filmic, vignette, dirt, fxaa, tuned;
+} GfxPreset;
+
+static const GfxPreset PRESETS[4] = {
+    /* Low    */ { 0, 3, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1, 0, 1 },
+    /* Medium */ { 1, 3, 0, 0, 1, 1, 1, 1, 1, 0, 1, 1, 0, 1 },
+    /* High   */ { 1, 1, 1, 2, 1, 0, 1, 1, 1, 0, 0, 0, 0, 1 },
+    /* Ultra  */ { 1, 0, 1, 4, 0, 0, 1, 0, 0, 0, 0, 0, 0, 1 }   /* dof=1: DoF off, as the daily (DoF on broke menu shaders in the v1.0 live test) */
+};
+
+int LaunchDetectPreset(const int *v)
+{
+    for (int p = 0; p < 4; p++) {
+        const GfxPreset *g = &PRESETS[p];
+        if (v[LO_PRO] != g->pro) continue;
+        if (g->pro && v[LO_DLSS] != g->dlss) continue;
+        if (v[LO_OUTPUT] != g->output) continue;
+        if (!g->pro && !g->output && v[LO_RES] != g->res) continue;
+        if (v[LO_SHADOWQ] == g->shadowq && v[LO_CROWD] == g->crowd &&
+            v[LO_DOF] == g->dof && v[LO_BLUR] == g->blur &&
+            v[LO_FILM_GRAIN] == g->grain && v[LO_FILM_FILMIC] == g->filmic &&
+            v[LO_FILM_VIGNETTE] == g->vignette && v[LO_FILM_DIRT] == g->dirt &&
+            v[LO_FXAA] == g->fxaa && v[LO_TUNED] == g->tuned)
+            return p;
+    }
+    return LPRE_CUSTOM;
+}
+
+void LaunchApplyPreset(int preset, int *v, int save)
+{
+    if (preset < 0 || preset >= 4) return;
+    const GfxPreset *g = &PRESETS[preset];
+    static const int opts[] = {
+        LO_PRO, LO_DLSS, LO_OUTPUT, LO_RES, LO_SHADOWQ, LO_CROWD,
+        LO_DOF, LO_BLUR, LO_FILM_GRAIN, LO_FILM_FILMIC, LO_FILM_VIGNETTE,
+        LO_FILM_DIRT, LO_FXAA, LO_TUNED
+    };
+    int vals[] = {
+        g->pro, g->dlss, g->output, g->res, g->shadowq, g->crowd,
+        g->dof, g->blur, g->grain, g->filmic, g->vignette,
+        g->dirt, g->fxaa, g->tuned
+    };
+    for (int i = 0; i < (int)(sizeof opts / sizeof opts[0]); i++) {
+        v[opts[i]] = vals[i];
+        if (save) LaunchSave(opts[i], vals[i]);
+    }
+}
+
+void LaunchRestoreTabDefaults(int tab, int *v, LaunchConfig *cfg, int save)
+{
+    for (int i = 0; i < NLOPTS; i++) {
+        if (LOPTS[i].tab == tab) {
+            v[i] = LOPTS[i].def;
+            if (save) LaunchSave(i, v[i]);
+        }
+    }
+    if (tab == LTAB_GAME && cfg) {
+#ifdef UFC6_PUBLIC
+        lstrcpynW(cfg->userName, L"Player", 32);
+#else
+        lstrcpynW(cfg->userName, L"Kyty", 32);
+#endif
+        if (save) LaunchSaveUserName(cfg->userName);
+    }
+    if (tab == LTAB_ADVANCED && cfg) {
+        LaunchDetectDefaultPaths(cfg, 1);
+        if (save) {
+            LaunchSavePath(LPATH_RUN, cfg->runDir);
+            LaunchSavePath(LPATH_GAME, cfg->gameDir);
+            LaunchSavePath(LPATH_DLSS, cfg->dlssDir);
+            LaunchSavePath(LPATH_SHADERS, cfg->shaderDir);
+            LaunchSavePath(LPATH_X20, cfg->x20Dir);
+        }
+    }
+}
+
+void LaunchRestoreAllDefaults(int *v, LaunchConfig *cfg, int save)
+{
+    for (int t = 0; t < NLTABS; t++) LaunchRestoreTabDefaults(t, v, cfg, save);
+}
+
+/* ---------------------------------------------------------------- GPU enumeration (DXGI) */
+void LaunchEnumGpus(LaunchGpuList *out)
+{
+    ZeroMemory(out, sizeof(*out));
+    IDXGIFactory1 *fac = NULL;
+    static const GUID kIID_IDXGIFactory1 = { 0x770aae78, 0xf26f, 0x4dba, { 0xa8, 0x29, 0x25, 0x3c, 0x83, 0xd1, 0xb3, 0x87 } };
+    if (FAILED(CreateDXGIFactory1(&kIID_IDXGIFactory1, (void **)&fac)) || !fac) return;
+    for (UINT i = 0; out->count < MAX_GPUS; i++) {
+        IDXGIAdapter1 *ad = NULL;
+        if (fac->lpVtbl->EnumAdapters1(fac, i, &ad) == DXGI_ERROR_NOT_FOUND) break;
+        if (!ad) break;
+        DXGI_ADAPTER_DESC1 desc;
+        if (SUCCEEDED(ad->lpVtbl->GetDesc1(ad, &desc)) && !(desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE)) {
+            lstrcpynW(out->names[out->count], desc.Description, 128);
+            out->count++;
+        }
+        ad->lpVtbl->Release(ad);
+    }
+    fac->lpVtbl->Release(fac);
+}
+
+/* ---------------------------------------------------------------- path validation */
+void LaunchValidatePaths(const int *v, const LaunchConfig *cfg, LaunchPathStatus *st)
+{
+    ZeroMemory(st, sizeof(*st));
+    st->ok = 1;
+    const wchar_t *exe = v[LO_ENGINE] ? L"kyty_emulator-merge.exe" : L"kyty_emulator.exe";
+    wchar_t probe[MAX_PATH], patchProbe[MAX_PATH];
+
+    /* 1. Run folder */
+    JoinPath(probe, MAX_PATH, cfg->runDir, exe);
+    JoinPath(patchProbe, MAX_PATH, cfg->runDir, L"portheon-patch.json");
+    if (!DirExists(cfg->runDir)) {
+        st->itemOk[LPATH_RUN] = 0;
+        _snwprintf(st->itemMsg[LPATH_RUN], 160, L"Folder not found");
+    } else if (!PathExists(probe)) {
+        st->itemOk[LPATH_RUN] = 0;
+        _snwprintf(st->itemMsg[LPATH_RUN], 160, L"Missing %s", exe);
+    } else if (!PathExists(patchProbe)) {
+        st->itemOk[LPATH_RUN] = 0;
+        _snwprintf(st->itemMsg[LPATH_RUN], 160, L"Missing portheon-patch.json");
+    } else {
+        st->itemOk[LPATH_RUN] = 1;
+        _snwprintf(st->itemMsg[LPATH_RUN], 160, L"Ready (%s)", exe);
+    }
+
+    /* 2. Game folder */
+    JoinPath(probe, MAX_PATH, cfg->gameDir, L"eboot.bin");
+    if (!cfg->gameDir[0]) {
+        st->itemOk[LPATH_GAME] = 0;
+        _snwprintf(st->itemMsg[LPATH_GAME], 160, L"Not chosen yet");
+    } else if (!DirExists(cfg->gameDir)) {
+        st->itemOk[LPATH_GAME] = 0;
+        _snwprintf(st->itemMsg[LPATH_GAME], 160, L"Game folder not found");
+#ifdef UFC6_PUBLIC
+    } else if (!PathExists(probe)) {   /* the engine needs the folder that holds eboot.bin */
+        st->itemOk[LPATH_GAME] = 0;
+        _snwprintf(st->itemMsg[LPATH_GAME], 160, L"No eboot.bin in this folder");
+#endif
+    } else {
+        st->itemOk[LPATH_GAME] = 1;
+        JoinPath(probe, MAX_PATH, cfg->gameDir, L"eboot.bin");
+        _snwprintf(st->itemMsg[LPATH_GAME], 160, PathExists(probe) ? L"Ready (eboot.bin found)" : L"Folder found");
+    }
+
+    /* 3. DLSS folder (required only when PS5 Pro mode is On): it must hold NVIDIA's nvngx_dlss.dll */
+    JoinPath(probe, MAX_PATH, cfg->dlssDir, L"nvngx_dlss.dll");
+    int dlssOk = DirExists(cfg->dlssDir) && PathExists(probe);
+    if (!v[LO_PRO]) {
+        st->itemOk[LPATH_DLSS] = dlssOk ? 1 : 2;
+        _snwprintf(st->itemMsg[LPATH_DLSS], 160, dlssOk ? L"Ready" : L"Not needed (PS5 Pro is Off)");
+    } else if (!dlssOk) {
+        st->itemOk[LPATH_DLSS] = 0;
+        _snwprintf(st->itemMsg[LPATH_DLSS], 160, DirExists(cfg->dlssDir) ? L"No nvngx_dlss.dll in this folder" : L"Missing (required for PS5 Pro + DLSS)");
+    } else {
+        st->itemOk[LPATH_DLSS] = 1;
+        _snwprintf(st->itemMsg[LPATH_DLSS], 160, L"Ready");
+    }
+
+    /* 4. Shader replacement folder (required only when Optimized shaders is On) */
+    if (!v[LO_TUNED]) {
+        st->itemOk[LPATH_SHADERS] = DirExists(cfg->shaderDir) ? 1 : 2;
+        _snwprintf(st->itemMsg[LPATH_SHADERS], 160, DirExists(cfg->shaderDir) ? L"Ready" : L"Not needed (Optimized shaders is Off)");
+    } else if (!DirExists(cfg->shaderDir)) {
+        st->itemOk[LPATH_SHADERS] = 0;
+        _snwprintf(st->itemMsg[LPATH_SHADERS], 160, L"Missing (required for Optimized shaders)");
+    } else {
+        st->itemOk[LPATH_SHADERS] = 1;
+        _snwprintf(st->itemMsg[LPATH_SHADERS], 160, L"Ready");
+    }
+
+    /* 5. EasySMX X20 suite folder (optional; never blocks launching UFC 6) */
+    {
+        wchar_t pyProbe[MAX_PATH], pkgProbe[MAX_PATH];
+        JoinPath(pyProbe, MAX_PATH, cfg->x20Dir, L".venv\\Scripts\\python.exe");
+        JoinPath(pkgProbe, MAX_PATH, cfg->x20Dir, L"x20_daemon\\__main__.py");
+        if (!DirExists(cfg->x20Dir)) {
+            st->itemOk[LPATH_X20] = 0;
+            _snwprintf(st->itemMsg[LPATH_X20], 160, L"Folder not found");
+        } else if (!PathExists(pyProbe)) {
+            st->itemOk[LPATH_X20] = 0;
+            _snwprintf(st->itemMsg[LPATH_X20], 160, L"Missing .venv\\Scripts\\python.exe");
+        } else if (!PathExists(pkgProbe)) {
+            st->itemOk[LPATH_X20] = 0;
+            _snwprintf(st->itemMsg[LPATH_X20], 160, L"Missing x20_daemon\\__main__.py");
+        } else {
+            st->itemOk[LPATH_X20] = 1;
+            _snwprintf(st->itemMsg[LPATH_X20], 160, L"Ready");
+        }
+    }
+
+    int errs = 0;
+    for (int i = 0; i < LPATH_X20; i++) if (st->itemOk[i] == 0) errs++;
+    if (errs) {
+        st->ok = 0;
+#ifdef UFC6_PUBLIC
+        if (!st->itemOk[LPATH_RUN])
+            _snwprintf(st->summary, 260, L"Launcher files are incomplete (%s). Extract the whole zip again into one folder.", st->itemMsg[LPATH_RUN]);
+        else if (!st->itemOk[LPATH_GAME])
+            _snwprintf(st->summary, 260, cfg->gameDir[0] ? L"That folder has no eboot.bin. Choose your UFC 6 folder (the one with eboot.bin)."
+                                                          : L"Choose your UFC 6 game folder (the one with eboot.bin) to play.");
+        else if (!st->itemOk[LPATH_DLSS])
+            _snwprintf(st->summary, 260, L"PS5 Pro + DLSS needs nvngx_dlss.dll in the dlss folder beside the launcher. Add it or turn off PS5 Pro.");
+        else
+            _snwprintf(st->summary, 260, L"The shaders folder beside the launcher is missing. Extract the zip again or turn off Optimized shaders.");
+#else
+        if (!st->itemOk[LPATH_RUN])
+            _snwprintf(st->summary, 260, L"Emulator path error: %s. Open Settings > Advanced to configure paths.", st->itemMsg[LPATH_RUN]);
+        else if (!st->itemOk[LPATH_GAME])
+            _snwprintf(st->summary, 260, L"Game folder is missing. Open Settings > Advanced to set the UFC 6 folder.");
+        else if (!st->itemOk[LPATH_DLSS])
+            _snwprintf(st->summary, 260, L"DLSS folder is missing while PS5 Pro mode is enabled. Fix path or turn off PS5 Pro.");
+        else
+            _snwprintf(st->summary, 260, L"Optimized shaders folder is missing. Fix path or turn off Optimized shaders.");
+#endif
+        st->summary[259] = 0;
+    }
+}
+
+/* ---------------------------------------------------------------- the patch file */
+/* "Render scale (fixed)" is lea rdx,[rip+disp] at eboot 0x1B57CA2 (next instruction 0x1B57CA9), pointing at a
+   float in the eboot that the game multiplies 1080 by. The floats for each resolution: */
+static const unsigned SCALE_VA[5] = { 0x94E3C58, 0x956123C, 0x94E3234, 0x94E4810, 0x94E3B8C };   /* 720p 900p 1080p, 1080p+ (1.0125), 1440p (1.3333) */
+static void DispHex(int res, char out[9])
+{
+    unsigned d = SCALE_VA[res] - 0x1B57CA9u;
+    sprintf(out, "%02X%02X%02X%02X", d & 255, d >> 8 & 255, d >> 16 & 255, d >> 24 & 255);
+}
+
+/* PS5 Pro mode: PORTHEON's DLSS rows (its ufc6.c for 01.006), byte-exact */
+static const struct { unsigned off; const char *field; } UPSAMPLE[19] = {
+    { 0x1B5895E, "44" }, { 0x1B5897E, "70" }, { 0x1B5899E, "68" }, { 0x1B589BE, "3C" }, { 0x1B589DE, "54" },
+    { 0x1B589FE, "60" }, { 0x1B58A1E, "34" }, { 0x1B58A3E, "4C" }, { 0x1B58A5E, "6C" }, { 0x1B58A7E, "50" },
+    { 0x1B58A9E, "2C" }, { 0x1B58ABE, "48" }, { 0x1B58ADE, "74" }, { 0x1B58AF7, "58" }, { 0x1B58B17, "64" },
+    { 0x1B58B37, "5C" }, { 0x1B58B57, "28" }, { 0x1B58B84, "38" }, { 0x1B58BA4, "30" } };
+static const int DLSS_Q[5] = { 5, 3, 2, 1, 0 };   /* DLAA (native), Quality, Balanced, Performance, Ultra Performance */
+#define PRO_MODS 21
+
+static char *ProMods(char *o, const int *v)
+{
+    for (int i = 0; i < 19; i++)
+        o += sprintf(o, ",\n    {\"name\": \"DLSS: temporal upsample %d\", \"type\": \"checkbox\", \"memory\": [{\"offset\": \"0x%X\", "
+                     "\"off\": \"418B8E%s0500008988E0010000\", \"on\": \"C780E0010000020000000F1F00\"}]}", i + 1, UPSAMPLE[i].off, UPSAMPLE[i].field);
+    o += sprintf(o, ",\n    {\"name\": \"DLSS: quality mode\", \"type\": \"checkbox\", \"memory\": [{\"offset\": \"0x1B58CB2\", "
+                 "\"off\": \"498D8EE80300008B09\", \"on\": \"B9%02X090000EB02EBF7\"}]}", DLSS_Q[v[LO_DLSS]]);
+    o += sprintf(o, ",\n    {\"name\": \"DLSS: upscaler available\", \"type\": \"checkbox\", \"memory\": [{\"offset\": \"0x3DCE919\", "
+                 "\"off\": \"E842A5110485C07453\", \"on\": \"B80100000085C07453\"}]}");
+    return o;
+}
+
+static const char NATIVE_ROW[] = "{\"name\": \"Output 2560x1440 (native 1440p)\", \"type\": \"checkbox\", \"memory\": ["
+    "{\"offset\": \"0x3B46914\", \"off\": \"BA000F0000B980070000BE70080000\", \"on\": \"BA000F0000B9000A0000BE70080000\"}, "
+    "{\"offset\": \"0x3B4692D\", \"off\": \"BA38040000\", \"on\": \"BAA0050000\"}]}";
+
+static void ScaleHex(const int *v, char out[9])
+{
+    if (v[LO_PRO] || v[LO_OUTPUT]) strcpy(out, "8BB59807");   /* 1.0 */
+    else DispHex(v[LO_RES], out);
+}
+
+static int Keep(const char *line, const int *v)
+{
+    static const struct { const char *prefix; int opt; } MAP[] = {
+        { "No depth of field", LO_DOF },
+        { "No motion blur", LO_BLUR },
+        { "No film grain", LO_FILM_GRAIN },
+        { "No film effects: filmic pass", LO_FILM_FILMIC },
+        { "No film effects: vignette", LO_FILM_VIGNETTE },
+        { "No film effects: lens dirt", LO_FILM_DIRT },
+        { "No crowd", LO_CROWD },
+        { "Shadows quarter", LO_SHADOWQ },
+        { "Unlock all", LO_UNLOCK },
+        { "Skip intro logos", LO_INTRO }
+    };
+    const char *n = strstr(line, "{\"name\": \"");
+    if (!n) return 1;
+    n += 10;
+    for (int i = 0; i < (int)(sizeof MAP / sizeof MAP[0]); i++)
+        if (!strncmp(n, MAP[i].prefix, strlen(MAP[i].prefix))) return v[MAP[i].opt];
+    return 1;
+}
+
+static char *BuildPatchFromBuf(const char *in, const int *v, int *nmods)
+{
+    size_t n = strlen(in);
+    char *out = (char *)malloc(n + 8192);
+    if (!out) return NULL;
+    const char *p = in; char *o = out; int inMods = 0, kept = 0, scaled = 0; *nmods = 0;
+    while (*p) {
+        const char *e = strchr(p, '\n'); size_t len = e ? (size_t)(e - p) : strlen(p);
+        char line[4096]; if (len >= sizeof line) { free(out); return NULL; }
+        memcpy(line, p, len); line[len] = 0; p += len + (e ? 1 : 0);
+        if (inMods && strncmp(line, "    {", 5)) {
+            inMods = 0;
+            if (v[LO_OUTPUT] && kept) { o += sprintf(o, ",\n    %s", NATIVE_ROW); (*nmods)++; }
+            if (v[LO_PRO] && kept) { o = ProMods(o, v); *nmods += PRO_MODS; }
+            if (kept) *o++ = '\n';
+        }
+        if (inMods) {
+            if (len > 0 && line[strlen(line) - 1] == ',') line[strlen(line) - 1] = 0;
+            if (!Keep(line, v)) continue;
+            if (strstr(line, "\"Render scale (fixed)\"")) {
+                char *on = strstr(line, "\"on\": \""), *lea = on ? strstr(on, "488D15") : NULL;
+                if (!lea) { free(out); return NULL; }
+                char hex[9]; ScaleHex(v, hex); memcpy(lea + 6, hex, 8); scaled = 1;
+            }
+            if (kept++) { *o++ = ','; *o++ = '\n'; }
+            size_t l = strlen(line); memcpy(o, line, l); o += l; (*nmods)++;
+            continue;
+        }
+        memcpy(o, line, len); o += len; if (e) *o++ = '\n';
+        if (strstr(line, "\"mods\": [")) inMods = 1;
+    }
+    *o = 0;
+    if (!scaled) { free(out); return NULL; }
+    return out;
+}
+
+static char *BuildPatch(const wchar_t *path, const int *v, int *nmods)
+{
+    FILE *f = _wfopen(path, L"rb"); if (!f) return NULL;
+    fseek(f, 0, SEEK_END); long n = ftell(f); fseek(f, 0, SEEK_SET);
+    char *in = (char *)malloc(n + 1);
+    if (!in || fread(in, 1, n, f) != (size_t)n) { fclose(f); free(in); return NULL; }
+    fclose(f); in[n] = 0;
+    char *out = BuildPatchFromBuf(in, v, nmods);
+    free(in);
+    return out;
+}
+
+/* ---------------------------------------------------------------- command line & summary */
+static void BuildCommandLine(const int *v, const LaunchConfig *cfg, const wchar_t *exePath,
+                             const wchar_t *outPatch, int screenW, int screenH, wchar_t *cmd, int cap)
+{
+    int w = v[LO_WINDOW] ? WIN_SIZES[v[LO_WINSIZE]].w : screenW;
+    int h = v[LO_WINDOW] ? WIN_SIZES[v[LO_WINSIZE]].h : screenH;
+    const wchar_t *uname = cfg->userName[0] ? cfg->userName : L"Kyty";
+
+    wchar_t gpuArg[32] = L"";
+    if (v[LO_GPU] > 0) _snwprintf(gpuArg, 32, L" --gpu %d", v[LO_GPU] - 1);
+
+    wchar_t colorArg[48] = L"";
+    if ((unsigned)v[LO_CTRL_COLOR] & 0x01000000u)
+        _snwprintf(colorArg, 48, L" --controller-color #%06X", (unsigned)v[LO_CTRL_COLOR] & 0xFFFFFFu);
+
+    _snwprintf(cmd, cap,
+        L"\"%s\" --game \"%s\" --screen-width %d --screen-height %d%s"
+        L" --present-mode %s%s%s"
+        L" --fxaa %s"
+        L" --audio-master-volume %d --audio-main-volume %d --audio-music-volume %d --audio-pad-speaker-volume %d"
+        L"%s --controller-vibration %d --controller-volume %d%s"
+        L" --console-language %d --user-name \"%s\" --trophy-notifications %s"
+        L" --redzone --hide-cursor --no-splash"
+        L" --perf-overlay %s --gpu-timestamp-scale 100 --gpu-frames-ahead 1"
+        L" --async-pipelines %s --shader-precompile %s"
+        L" --game-patch \"%s\" --vblank-frequency 120%s",
+        exePath, cfg->gameDir, w, h, v[LO_WINDOW] ? L"" : L" --fullscreen",
+        PRESENT_NAMES[v[LO_PRESENT]], v[LO_HDR] ? L" --hdr" : L"", gpuArg,
+        v[LO_FXAA] ? L"true" : L"false",
+        v[LO_AUDIO_MASTER], v[LO_AUDIO_MAIN], v[LO_AUDIO_MUSIC], v[LO_AUDIO_PAD],
+        v[LO_DUALSENSE] ? L" --dualsense-fix" : L"", v[LO_CTRL_VIB], v[LO_CTRL_VOL], colorArg,
+        v[LO_LANG], uname, v[LO_TROPHY] ? L"true" : L"false",
+        v[LO_OVERLAY] ? L"true" : L"false",
+        v[LO_ASYNC_PIPE] ? L"true" : L"false", v[LO_SHADER_PRE] ? L"true" : L"false",
+        outPatch, v[LO_DIAG] ? L" --drain-stats 30" : L"");
+    cmd[cap - 1] = 0;
+}
+
+void LaunchFormatSummary(const int *v, wchar_t *out, int n)
+{
+    int pre = LaunchDetectPreset(v);
+    wchar_t look[64];
+    if (v[LO_PRO])
+        _snwprintf(look, 64, L"PS5 Pro \x00B7 DLSS %s \x00B7 %s",
+                   LOPTS[LO_DLSS].vals[v[LO_DLSS]], v[LO_OUTPUT] ? L"1440p" : L"1080p");
+    else
+        _snwprintf(look, 64, L"%s", v[LO_OUTPUT] ? L"1440p native" : LOPTS[LO_RES].vals[v[LO_RES]]);
+    look[63] = 0;
+    _snwprintf(out, n, L"%s  \x00B7  %s  \x00B7  %s  \x00B7  %s",
+               LPRESET_NAME[pre], look,
+               v[LO_FPS] ? L"Uncapped" : L"60 FPS",
+               LOPTS[LO_WINDOW].vals[v[LO_WINDOW]]);
+    out[n - 1] = 0;
+}
+
+/* ---------------------------------------------------------------- sessions & starting */
+static HANDLE g_game, g_gpuJob;
+int LaunchRunning(void) { return g_game && WaitForSingleObject(g_game, 0) == WAIT_TIMEOUT; }
+
+static DWORD WINAPI Watch(void *arg)
+{
+    (void)arg;
+    WaitForSingleObject(g_game, INFINITE);
+    DWORD code;
+    if (GetExitCodeProcess(g_game, &code)) RegWriteDword(L"launch.last_exit", code);   /* 0 = closed normally */
+    if (g_gpuJob) { TerminateJobObject(g_gpuJob, 0); CloseHandle(g_gpuJob); g_gpuJob = NULL; }
+    return 0;
+}
+
+static void Env(const wchar_t *name, const wchar_t *value) { SetEnvironmentVariableW(name, value); }
+
+static BOOL Spawn(wchar_t *cmd, const wchar_t *workDir, HANDLE out, DWORD flags, HANDLE *proc)
+{
+    STARTUPINFOW si; PROCESS_INFORMATION pi; ZeroMemory(&si, sizeof si); si.cb = sizeof si;
+    if (out) { si.dwFlags = STARTF_USESTDHANDLES; si.hStdOutput = si.hStdError = out; si.hStdInput = GetStdHandle(STD_INPUT_HANDLE); }
+    if (!CreateProcessW(NULL, cmd, NULL, NULL, out != NULL, flags, NULL, workDir, &si, &pi)) return FALSE;
+    CloseHandle(pi.hThread); *proc = pi.hProcess; return TRUE;
+}
+
+void LaunchGetLastSession(LaunchSession *out)
+{
+    ZeroMemory(out, sizeof(*out));
+    RegReadStr(L"launch.last_run", out->timestamp, 64);
+    RegReadStr(L"launch.last_log", out->logFile, MAX_PATH);
+    if (out->logFile[0]) {
+        const wchar_t *sl = wcsrchr(out->logFile, L'\\');
+        lstrcpynW(out->logName, sl ? sl + 1 : out->logFile, 96);
+    }
+    DWORD c;
+    if (g_game && !LaunchRunning() && GetExitCodeProcess(g_game, &c)) { out->exitCode = c; out->exitKnown = 1; }
+    else if (!LaunchRunning() && RegReadDword(L"launch.last_exit", &c) && c != STILL_ACTIVE) { out->exitCode = c; out->exitKnown = 1; }
+}
+
+int LaunchStart(const int *v, const LaunchConfig *cfg, wchar_t *msg, int n)
+{
+    if (LaunchRunning()) { _snwprintf(msg, n, L"The game is already running."); return 1; }
+    LaunchPathStatus pst;
+    LaunchValidatePaths(v, cfg, &pst);
+    if (!pst.ok) { lstrcpynW(msg, pst.summary, n); return 2; }
+
+    const wchar_t *exe = v[LO_ENGINE] ? L"kyty_emulator-merge.exe" : L"kyty_emulator.exe";
+    wchar_t exePath[MAX_PATH], tplPath[MAX_PATH], outPatch[MAX_PATH], logsDir[MAX_PATH];
+    JoinPath(exePath, MAX_PATH, cfg->runDir, exe);
+    JoinPath(tplPath, MAX_PATH, cfg->runDir, L"portheon-patch.json");
+    JoinPath(outPatch, MAX_PATH, cfg->runDir, L"_launcher-patch.json");
+    JoinPath(logsDir, MAX_PATH, cfg->runDir, L"_Logs");
+
+    int nmods; char *patch = BuildPatch(tplPath, v, &nmods);
+    if (!patch) { _snwprintf(msg, n, L"Could not read the patch file %s", tplPath); return 4; }
+    FILE *f = _wfopen(outPatch, L"wb");
+    if (!f) { free(patch); _snwprintf(msg, n, L"Could not write %s", outPatch); return 5; }
+    fwrite(patch, 1, strlen(patch), f); fclose(f); free(patch);
+
+    /* Exact A/B-measured engine switch set (preserved verbatim from Play-perf.cmd / launch.c) */
+    Env(L"KYTY_TRINITY_MODE", v[LO_PRO] ? L"1" : L"0");
+    Env(L"KYTY_DLSS_DIR", v[LO_PRO] ? cfg->dlssDir : NULL);
+    Env(L"KYTY_BDA_ZERO_PAGE", L"0");
+    Env(L"KYTY_VIDEO_OUT_FHD", L"1");
+    Env(L"KYTY_DEBUG_SKIP_SHADERS", L"f09e3f823e353e6f");
+    Env(L"KYTY_DEBUG_FRAME_LIMIT_MS", v[LO_FPS] ? NULL : L"16.668");
+    static const wchar_t *const ON[] = {
+        L"KYTY_READBACK_QUEUE", L"KYTY_UNMAP_SKIP_DRAIN", L"KYTY_STAGING_DEVICE",
+        L"KYTY_GLOBAL_BARRIER_LITE", L"KYTY_COMPUTE_CHAIN", L"KYTY_CHAIN_IMAGE_SKIP", L"KYTY_SAMPLE_GENERAL",
+        L"KYTY_INDIRECT_IN_CHAIN", L"KYTY_LATER_ACCESS", L"KYTY_GPU_WRITE_RANGES", L"KYTY_DEFER_DIRTY_READS",
+        L"KYTY_GPU_DIRTY_TRACK", L"KYTY_LABEL_JOIN_UPLOADS", L"KYTY_INDIRECT_THREADS_GPU", L"KYTY_WRITE_DATA_BACKED",
+        L"KYTY_UNIFORM_BUFFERS", L"KYTY_WAVE64_PROJECTION", L"KYTY_HALF_UNIFORM",
+        /* Proved A/B wins (2026-12-06 tracy01 + idle01 + rt01; 0 regressions) */
+        L"KYTY_VB_IB_CACHE", L"KYTY_DYNAMIC_STATE_CHAIN", L"KYTY_WRITE_DATA_SPLIT",
+        L"KYTY_FILL_BATCH", L"KYTY_THREADCOUNT_MERGE", L"KYTY_THREADCOUNT_CPU",
+        L"KYTY_BVH8_WIDE_LOAD", L"KYTY_BVH8_FAST_SORT", L"KYTY_BVH8_FAST_STACK",
+        /* barriers19 (cloud-19a): narrow upscaler/upload/fill/tiler/shader barriers (A/B 001127: +0.28 fps median, p99 34.8 -> 32.1 ms, 0 glitches) */
+        L"KYTY_UPSCALER_BARRIER_NARROW", L"KYTY_UPLOAD_BATCH_NARROW", L"KYTY_FILL_BATCH_NARROW",
+        L"KYTY_TILER_BARRIER_NARROW", L"KYTY_SHADER_BARRIER_NARROW",
+        /* Daily defaults since 12-07 (tcbatch/tctrust blind A/B 102321, cloud-22 four blind A/B 125451) */
+        L"KYTY_THREADCOUNT_BATCH", L"KYTY_THREADCOUNT_BATCH_TRUST_CHAIN", L"KYTY_CROSS_BUFFER_CACHE",
+        L"KYTY_REFRESH_FAST", L"KYTY_SAMPLER_GROUP", L"KYTY_STAGE_RECORD_FAST" };
+    for (int i = 0; i < (int)(sizeof ON / sizeof ON[0]); i++) Env(ON[i], L"1");
+    Env(L"KYTY_SUBMIT_MIN_INTERVAL_US", L"1000");
+    Env(L"KYTY_WAVE64_WARPS", NULL);
+    Env(L"KYTY_WAVE64_WARPS_ONLY", NULL);
+    Env(L"KYTY_SHADER_REPLACE", v[LO_TUNED] ? cfg->shaderDir : NULL);
+    Env(L"KYTY_GPU_ZONES", NULL);
+
+    SYSTEMTIME t; GetLocalTime(&t);
+    wchar_t stamp[32], pretty[64];
+    _snwprintf(stamp, 32, L"%04d%02d%02d_%02d%02d%02d", t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond);
+    _snwprintf(pretty, 64, L"%04d-%02d-%02d %02d:%02d", t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute);
+    CreateDirectoryW(logsDir, NULL);
+    wchar_t log[MAX_PATH]; _snwprintf(log, MAX_PATH, L"%s\\%s_play.log", logsDir, stamp); log[MAX_PATH - 1] = 0;
+    SECURITY_ATTRIBUTES sa = { sizeof sa, NULL, TRUE };
+    HANDLE out = CreateFileW(log, GENERIC_WRITE, FILE_SHARE_READ, &sa, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (out == INVALID_HANDLE_VALUE) { _snwprintf(msg, n, L"Could not create the log %s", log); return 6; }
+
+    static wchar_t cmd[4096];
+    BuildCommandLine(v, cfg, exePath, outPatch, GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN), cmd, 4096);
+    HANDLE game;
+    BOOL ok = Spawn(cmd, cfg->runDir, out, CREATE_NO_WINDOW, &game);
+    CloseHandle(out);
+    if (!ok) { _snwprintf(msg, n, L"Could not start %s (error %lu).", exe, GetLastError()); return 7; }
+    if (g_game) CloseHandle(g_game);
+    g_game = game;
+
+    RegWriteStr(L"launch.last_run", pretty);
+    RegWriteStr(L"launch.last_log", log);
+    RegWriteDword(L"launch.last_exit", STILL_ACTIVE);
+
+    if (v[LO_DIAG]) {
+        static wchar_t smi[1024];
+        _snwprintf(smi, 1024, L"nvidia-smi --query-gpu=timestamp,pstate,clocks.gr,clocks.mem,temperature.gpu,power.draw,enforced.power.limit,"
+                   L"utilization.gpu,memory.used,clocks_event_reasons.active --format=csv -lms 2000 -f \"%s\\%s_gpu.csv\"", logsDir, stamp);
+        smi[1023] = 0;
+        HANDLE job = CreateJobObjectW(NULL, NULL), p;
+        JOBOBJECT_EXTENDED_LIMIT_INFORMATION li; ZeroMemory(&li, sizeof li);
+        li.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        if (job && SetInformationJobObject(job, JobObjectExtendedLimitInformation, &li, sizeof li) && Spawn(smi, cfg->runDir, NULL, CREATE_NO_WINDOW, &p)) {
+            AssignProcessToJobObject(job, p);
+            CloseHandle(p); g_gpuJob = job;
+        } else if (job) CloseHandle(job);
+    }
+    CloseHandle(CreateThread(NULL, 0, Watch, NULL, 0, NULL));
+    _snwprintf(msg, n, L"Started %s with %d patches. Log: _Logs\\%s_play.log", exe, nmods, stamp);
+    return 0;
+}
+
+void LaunchOpenLogs(const LaunchConfig *cfg)
+{
+    wchar_t logsDir[MAX_PATH];
+    JoinPath(logsDir, MAX_PATH, cfg->runDir, L"_Logs");
+    CreateDirectoryW(logsDir, NULL);
+    ShellExecuteW(NULL, L"open", logsDir, NULL, NULL, SW_SHOWNORMAL);
+}
+
+void LaunchOpenLastLog(void)
+{
+    LaunchSession s;
+    LaunchGetLastSession(&s);
+    if (s.logFile[0] && PathExists(s.logFile))
+        ShellExecuteW(NULL, L"open", s.logFile, NULL, NULL, SW_SHOWNORMAL);
+}
+
+/* ---------------------------------------------------------------- problem report */
+#define REPO_URL L"https://github.com/Womack1127/KytyPS5-UFC6"
+
+typedef struct { char *p; size_t n, cap; } Buf;
+
+static void BufAdd(Buf *b, const char *s, size_t n)
+{
+    if (b->n + n + 1 > b->cap) {
+        size_t cap = (b->n + n + 1) * 2;
+        char *p = (char *)realloc(b->p, cap);
+        if (!p) return;
+        b->p = p; b->cap = cap;
+    }
+    memcpy(b->p + b->n, s, n); b->n += n; b->p[b->n] = 0;
+}
+
+static void BufF(Buf *b, const wchar_t *fmt, ...)   /* formatted wide, stored as UTF-8 */
+{
+    wchar_t w[2048]; char u[6144];
+    va_list ap; va_start(ap, fmt); _vsnwprintf(w, 2047, fmt, ap); va_end(ap); w[2047] = 0;
+    int k = WideCharToMultiByte(CP_UTF8, 0, w, -1, u, sizeof u, NULL, NULL);
+    if (k > 1) BufAdd(b, u, (size_t)k - 1);
+}
+
+static int WordCh(char c) { return isalnum((unsigned char)c) || (unsigned char)c >= 0x80; }
+
+/* every whole-word, case-insensitive match of a name becomes its stand-in */
+static void Redact(Buf *b, char names[][128], const char *const *repl, int count)
+{
+    for (int k = 0; k < count; k++) {
+        size_t ln = strlen(names[k]), lr = strlen(repl[k]), i = 0, start = 0;
+        if (ln < 3 || !b->n) continue;
+        Buf o = { 0 };
+        int c0 = tolower((unsigned char)names[k][0]);
+        while (i + ln <= b->n) {
+            if (tolower((unsigned char)b->p[i]) == c0 && !_strnicmp(b->p + i, names[k], ln) &&
+                (i == 0 || !WordCh(b->p[i - 1])) && (i + ln == b->n || !WordCh(b->p[i + ln]))) {
+                BufAdd(&o, b->p + start, i - start); BufAdd(&o, repl[k], lr);
+                i += ln; start = i;
+            } else i++;
+        }
+        if (o.p) { BufAdd(&o, b->p + start, b->n - start); free(b->p); *b = o; }
+    }
+}
+
+/* a log over head+tail bytes keeps its start and its end (the end has the crash) */
+static int ReadTrimmed(const wchar_t *path, Buf *b, size_t head, size_t tail)
+{
+    HANDLE h = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL, OPEN_EXISTING, 0, NULL);
+    if (h == INVALID_HANDLE_VALUE) return 0;
+    LARGE_INTEGER sz; GetFileSizeEx(h, &sz);
+    size_t n = (size_t)sz.QuadPart, at[2] = { 0, 0 }, len[2] = { n, 0 };
+    if (n > head + tail) { len[0] = head; at[1] = n - tail; len[1] = tail; }
+    for (int i = 0; i < 2; i++) {
+        if (!len[i]) continue;
+        if (i) BufF(b, L"\r\n\r\n[... %u MB cut from the middle of this log ...]\r\n\r\n", (unsigned)((n - head - tail) >> 20));
+        LARGE_INTEGER pos; pos.QuadPart = (LONGLONG)at[i]; SetFilePointerEx(h, pos, NULL, FILE_BEGIN);
+        char *tmp = (char *)malloc(len[i]); DWORD got = 0;
+        if (tmp && ReadFile(h, tmp, (DWORD)len[i], &got, NULL)) BufAdd(b, tmp, got);
+        free(tmp);
+    }
+    CloseHandle(h);
+    return 1;
+}
+
+static int WriteBuf(const wchar_t *path, const Buf *b)
+{
+    FILE *f = _wfopen(path, L"wb");
+    if (!f) return 0;
+    if (b->n) fwrite(b->p, 1, b->n, f);
+    fclose(f);
+    return 1;
+}
+
+static void JsonStr(const char *s, const char *key, wchar_t *out, int cap)   /* "key": "value" -> value */
+{
+    out[0] = 0;
+    const char *p = strstr(s, key);
+    if (!p || !(p = strchr(p + strlen(key), ':')) || !(p = strchr(p, '"'))) return;
+    const char *e = strchr(++p, '"');
+    if (e) { int k = MultiByteToWideChar(CP_UTF8, 0, p, (int)(e - p), out, cap - 1); out[k > 0 ? k : 0] = 0; }
+}
+
+static void UrlAdd(wchar_t *url, int cap, const wchar_t *key, const wchar_t *val)
+{
+    char u[1024]; wchar_t *o = url + wcslen(url), *end = url + cap - 4;
+    int k = WideCharToMultiByte(CP_UTF8, 0, val, -1, u, sizeof u, NULL, NULL);
+    o += _snwprintf(o, end - o, L"&%s=", key);
+    for (int i = 0; i < k - 1 && o < end; i++) {
+        unsigned char c = (unsigned char)u[i];
+        if (isalnum(c) || c == '-' || c == '.' || c == '_' || c == '~') *o++ = c;
+        else o += _snwprintf(o, end - o, L"%%%02X", c);
+    }
+    *o = 0;
+}
+
+static void ToUtf8(const wchar_t *w, char *out, int cap)
+{
+    if (WideCharToMultiByte(CP_UTF8, 0, w, -1, out, cap, NULL, NULL) <= 0) out[0] = 0;
+}
+
+int LaunchMakeReport(const int *v, const LaunchConfig *cfg, const wchar_t *extra, int open, wchar_t *msg, int n)
+{
+    SYSTEMTIME t; GetLocalTime(&t);
+    wchar_t stamp[32], dir[MAX_PATH], rep[MAX_PATH], path[MAX_PATH], zip[MAX_PATH];
+    _snwprintf(stamp, 32, L"%04d%02d%02d_%02d%02d%02d", t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond);
+    JoinPath(dir, MAX_PATH, cfg->runDir, L"_Reports");
+    CreateDirectoryW(dir, NULL);
+    _snwprintf(path, MAX_PATH, L"UFC6-Report-%s", stamp);
+    JoinPath(rep, MAX_PATH, dir, path);
+    if (!CreateDirectoryW(rep, NULL)) { _snwprintf(msg, n, L"Could not create %s", rep); return 1; }
+
+    /* names that never leave the PC: Windows user (and its profile folder), PC name, player name */
+    char names[4][128]; wchar_t w[MAX_PATH]; DWORD wn;
+    static const char *const REPL[4] = { "<user>", "<user>", "<pc>", "<player>" };
+    GetEnvironmentVariableW(L"USERPROFILE", w, MAX_PATH);
+    const wchar_t *sl = wcsrchr(w, L'\\');
+    ToUtf8(sl ? sl + 1 : L"", names[0], 128);
+    wn = MAX_PATH; if (!GetUserNameW(w, &wn)) w[0] = 0;
+    ToUtf8(w, names[1], 128);
+    wn = MAX_PATH; if (!GetComputerNameW(w, &wn)) w[0] = 0;
+    ToUtf8(w, names[2], 128);
+    ToUtf8(cfg->userName, names[3], 128);
+    for (int i = 0; i < 4; i++)   /* plain words would wreck the log text: they say nothing about who you are */
+        if (!_stricmp(names[i], "user") || !_stricmp(names[i], "admin") || !_stricmp(names[i], "player")) names[i][0] = 0;
+
+    Buf r = { 0 };
+    BufF(&r, L"UFC 6 launcher problem report, made %04d-%02d-%02d %02d:%02d\r\n", t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute);
+    BufF(&r, L"This zip holds this file, the log of your last game and your launcher's patch file.\r\n"
+             L"Your Windows user name, PC name and player name were replaced by <user>, <pc> and <player>.\r\n\r\n");
+    if (extra) BufF(&r, L"%s", extra);
+
+    /* Windows, CPU, RAM, screen */
+    OSVERSIONINFOW os; ZeroMemory(&os, sizeof os); os.dwOSVersionInfoSize = sizeof os;
+    typedef LONG (WINAPI *RtlGetVersionFn)(OSVERSIONINFOW *);
+    RtlGetVersionFn rgv = (RtlGetVersionFn)(void *)GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "RtlGetVersion");
+    if (rgv) rgv(&os);
+    wchar_t disp[32] = L"", cpu[128] = L"", winv[96];
+    DWORD cb = sizeof disp;
+    RegGetValueW(HKEY_LOCAL_MACHINE, L"SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion", L"DisplayVersion", RRF_RT_REG_SZ, NULL, disp, &cb);
+    cb = sizeof cpu;
+    RegGetValueW(HKEY_LOCAL_MACHINE, L"HARDWARE\\DESCRIPTION\\System\\CentralProcessor\\0", L"ProcessorNameString", RRF_RT_REG_SZ, NULL, cpu, &cb);
+    _snwprintf(winv, 96, L"Windows %s %s (build %lu)", os.dwBuildNumber >= 22000 ? L"11" : L"10", disp, os.dwBuildNumber); winv[95] = 0;
+    SYSTEM_INFO si; GetSystemInfo(&si);
+    MEMORYSTATUSEX ms; ms.dwLength = sizeof ms; GlobalMemoryStatusEx(&ms);
+    wchar_t cpuLine[160]; _snwprintf(cpuLine, 160, L"%s (%lu threads)", cpu, si.dwNumberOfProcessors); cpuLine[159] = 0;
+    BufF(&r, L"Windows:  %s\r\nCPU:      %s\r\nRAM:      %.0f GB\r\n", winv, cpuLine, ms.ullTotalPhys / 1073741824.0);
+    DEVMODEW dm; ZeroMemory(&dm, sizeof dm); dm.dmSize = sizeof dm;
+    if (EnumDisplaySettingsW(NULL, ENUM_CURRENT_SETTINGS, &dm))
+        BufF(&r, L"Screen:   %lux%lu @ %lu Hz\r\n", dm.dmPelsWidth, dm.dmPelsHeight, dm.dmDisplayFrequency);
+
+    /* graphics cards with their driver versions */
+    wchar_t gpu1[192] = L"";
+    IDXGIFactory1 *fac = NULL;
+    static const GUID kFac1 = { 0x770aae78, 0xf26f, 0x4dba, { 0xa8, 0x29, 0x25, 0x3c, 0x83, 0xd1, 0xb3, 0x87 } };
+    static const GUID kDev = { 0x54ec77fa, 0x1377, 0x44e6, { 0x8c, 0x32, 0x88, 0xfd, 0x5f, 0x44, 0xc8, 0x4c } };   /* IDXGIDevice */
+    if (SUCCEEDED(CreateDXGIFactory1(&kFac1, (void **)&fac)) && fac) {
+        IDXGIAdapter1 *ad = NULL;
+        for (UINT i = 0; fac->lpVtbl->EnumAdapters1(fac, i, &ad) != DXGI_ERROR_NOT_FOUND && ad; i++) {
+            DXGI_ADAPTER_DESC1 d; LARGE_INTEGER umd; wchar_t drv[64] = L"unknown", line[192];
+            if (SUCCEEDED(ad->lpVtbl->GetDesc1(ad, &d)) && !(d.Flags & DXGI_ADAPTER_FLAG_SOFTWARE)) {
+                if (SUCCEEDED(ad->lpVtbl->CheckInterfaceSupport(ad, &kDev, &umd))) {
+                    unsigned a = HIWORD(umd.HighPart), b = LOWORD(umd.HighPart), c = HIWORD(umd.LowPart), e = LOWORD(umd.LowPart);
+                    if (d.VendorId == 0x10DE)   /* NVIDIA: 32.0.15.6094 is driver 560.94 */
+                        _snwprintf(drv, 64, L"%u.%02u (%u.%u.%u.%u)", (c % 10 * 10000 + e) / 100, (c % 10 * 10000 + e) % 100, a, b, c, e);
+                    else _snwprintf(drv, 64, L"%u.%u.%u.%u", a, b, c, e);
+                    drv[63] = 0;
+                }
+                _snwprintf(line, 192, L"%s, %.0f GB, driver %s", d.Description, d.DedicatedVideoMemory / 1073741824.0, drv); line[191] = 0;
+                BufF(&r, L"GPU %u:    %s\r\n", i + 1, line);
+                if (!gpu1[0]) lstrcpynW(gpu1, line, 192);
+            }
+            ad->lpVtbl->Release(ad); ad = NULL;
+        }
+        fac->lpVtbl->Release(fac);
+    }
+
+    /* game and engine */
+    wchar_t gameVer[64] = L"not found", title[32] = L"";
+    JoinPath(path, MAX_PATH, cfg->gameDir, L"sce_sys\\param.json");
+    Buf pj = { 0 };
+    if (cfg->gameDir[0] && ReadTrimmed(path, &pj, 65536, 0) && pj.p) {
+        JsonStr(pj.p, "\"titleId\"", title, 32);
+        JsonStr(pj.p, "\"contentVersion\"", gameVer, 64);
+        if (!gameVer[0]) lstrcpynW(gameVer, L"unknown", 64);
+    }
+    free(pj.p);
+    wchar_t game[96]; _snwprintf(game, 96, L"%s %s", title, gameVer); game[95] = 0;
+    BufF(&r, L"Game:     %s\r\n", game);
+    const wchar_t *exe = v[LO_ENGINE] ? L"kyty_emulator-merge.exe" : L"kyty_emulator.exe";
+    WIN32_FILE_ATTRIBUTE_DATA fa; SYSTEMTIME ft;
+    JoinPath(path, MAX_PATH, cfg->runDir, exe);
+    if (GetFileAttributesExW(path, GetFileExInfoStandard, &fa) && FileTimeToSystemTime(&fa.ftLastWriteTime, &ft))
+        BufF(&r, L"Engine:   %s, %lu bytes, %04d-%02d-%02d %02d:%02d\r\n", exe, fa.nFileSizeLow, ft.wYear, ft.wMonth, ft.wDay, ft.wHour, ft.wMinute);
+    else BufF(&r, L"Engine:   %s not found\r\n", exe);
+
+    /* last game */
+    LaunchSession s; LaunchGetLastSession(&s);
+    wchar_t ended[96];
+    if (LaunchRunning()) lstrcpynW(ended, L"still running", 96);
+    else if (!s.exitKnown) lstrcpynW(ended, L"unknown", 96);
+    else if (!s.exitCode) lstrcpynW(ended, L"closed normally (exit code 0)", 96);
+    else _snwprintf(ended, 96, L"closed with an error, exit code 0x%08lX", s.exitCode);
+    ended[95] = 0;
+    BufF(&r, L"Last game: %s, %s, %s\r\n", s.timestamp[0] ? s.timestamp : L"none", s.logName[0] ? s.logName : L"no log", ended);
+    wchar_t sum[220]; LaunchFormatSummary(v, sum, 220);
+    BufF(&r, L"Summary:  %s\r\n\r\nFOLDERS\r\n", sum);
+
+    LaunchPathStatus pst; LaunchValidatePaths(v, cfg, &pst);
+    static const wchar_t *PN[NLPATHS] = { L"Launcher", L"Game", L"DLSS", L"Shaders", L"X20" };
+    const wchar_t *pv[NLPATHS] = { cfg->runDir, cfg->gameDir, cfg->dlssDir, cfg->shaderDir, cfg->x20Dir };
+    for (int i = 0; i < NLPATHS; i++) {
+        if (i == LPATH_X20 && LaunchOptHidden(LO_X20)) continue;
+        BufF(&r, L"  %-9s %s  %s  (%s)\r\n", PN[i], pst.itemOk[i] == 1 ? L"ok  " : pst.itemOk[i] == 2 ? L"off " : L"BAD ",
+             pv[i][0] ? pv[i] : L"-", pst.itemMsg[i]);
+    }
+
+    BufF(&r, L"\r\nSETTINGS\r\n");
+    for (int i = 0; i < NLOPTS; i++) {
+        if (LaunchOptHidden(i)) continue;
+        const LaunchOpt *o = &LOPTS[i]; int x = v[i]; wchar_t val[64];
+        switch (o->kind) {
+        case LK_TOGGLE:     lstrcpynW(val, x ? L"On" : L"Off", 64); break;
+        case LK_TOGGLE_INV: lstrcpynW(val, x ? L"Off" : L"On", 64); break;
+        case LK_SEG:        lstrcpynW(val, x >= 0 && x < o->nvals ? o->vals[x] : L"?", 64); break;
+        case LK_LANG:       lstrcpynW(val, x >= 0 && x < 30 ? LLANG_NAME[x] : L"?", 64); break;
+        case LK_COLOR:      if (x) _snwprintf(val, 64, L"#%06X", x & 0xFFFFFF); else lstrcpynW(val, L"Default", 64); break;
+        case LK_GPU:        if (x) _snwprintf(val, 64, L"GPU %d", x); else lstrcpynW(val, L"Auto", 64); break;
+        default:            _snwprintf(val, 64, L"%d", x); break;
+        }
+        val[63] = 0;
+        BufF(&r, L"  %-28s %s\r\n", o->name, val);
+    }
+
+    /* the files: report.txt, the last game's log and GPU log, the patch the game ran with */
+    int nf = 1;
+    Redact(&r, names, REPL, 4);
+    JoinPath(path, MAX_PATH, rep, L"report.txt"); WriteBuf(path, &r); free(r.p);
+    if (s.logFile[0]) {
+        Buf lg = { 0 };
+        if (ReadTrimmed(s.logFile, &lg, 2u << 20, 20u << 20)) {
+            Redact(&lg, names, REPL, 4);
+            JoinPath(path, MAX_PATH, rep, s.logName); WriteBuf(path, &lg); nf++;
+        }
+        free(lg.p);
+        wchar_t csv[MAX_PATH]; lstrcpynW(csv, s.logFile, MAX_PATH);
+        wchar_t *p = wcsstr(csv, L"_play.log");
+        if (p && p - csv + 9 < MAX_PATH - 1) {
+            wcscpy(p, L"_gpu.csv");
+            Buf g = { 0 };
+            if (ReadTrimmed(csv, &g, 0, 8u << 20)) { JoinPath(path, MAX_PATH, rep, wcsrchr(csv, L'\\') + 1); WriteBuf(path, &g); nf++; }
+            free(g.p);
+        }
+    }
+    JoinPath(path, MAX_PATH, cfg->runDir, L"_launcher-patch.json");
+    Buf pb = { 0 };
+    if (ReadTrimmed(path, &pb, 8u << 20, 0)) { JoinPath(path, MAX_PATH, rep, L"_launcher-patch.json"); WriteBuf(path, &pb); nf++; }
+    free(pb.p);
+
+    /* zip it with Windows' own tar (Windows 10 1803 and newer) */
+    static wchar_t cmd[2048]; wchar_t sys[MAX_PATH]; HANDLE proc; DWORD code = 1;
+    GetSystemDirectoryW(sys, MAX_PATH);
+    _snwprintf(zip, MAX_PATH, L"%s.zip", rep); zip[MAX_PATH - 1] = 0;
+    _snwprintf(cmd, 2048, L"\"%s\\tar.exe\" -a -c -f \"%s\" -C \"%s\" \"UFC6-Report-%s\"", sys, zip, dir, stamp); cmd[2047] = 0;
+    if (Spawn(cmd, dir, NULL, CREATE_NO_WINDOW, &proc)) {
+        if (WaitForSingleObject(proc, 60000) == WAIT_OBJECT_0) GetExitCodeProcess(proc, &code);
+        CloseHandle(proc);
+    }
+    int zipped = code == 0 && PathExists(zip);
+    if (!open) ;
+    else if (zipped) {
+        _snwprintf(cmd, 2048, L"/select,\"%s\"", zip); cmd[2047] = 0;
+        ShellExecuteW(NULL, L"open", L"explorer.exe", cmd, NULL, SW_SHOWNORMAL);
+    } else ShellExecuteW(NULL, L"open", rep, NULL, NULL, SW_SHOWNORMAL);
+
+    /* the issue form, with what we know filled in */
+    static wchar_t url[4096];
+    _snwprintf(url, 4096, L"%s/issues/new?template=bug_report.yml", REPO_URL);
+    wchar_t lv[64] = L""; if (extra) { const wchar_t *e = wcschr(extra, L'\r'); lstrcpynW(lv, extra, e && e - extra < 63 ? (int)(e - extra) + 1 : 64); }
+    UrlAdd(url, 4096, L"launcher", lv);
+    UrlAdd(url, 4096, L"gpu", gpu1);
+    UrlAdd(url, 4096, L"cpu", cpu);
+    UrlAdd(url, 4096, L"windows", winv);
+    UrlAdd(url, 4096, L"game", game);
+    UrlAdd(url, 4096, L"settings", sum);
+    if (open) ShellExecuteW(NULL, L"open", url, NULL, NULL, SW_SHOWNORMAL);
+    else {
+        Buf u = { 0 }; BufF(&u, L"%s", url);
+        JoinPath(path, MAX_PATH, dir, L"_issue_url.txt"); WriteBuf(path, &u); free(u.p);
+    }
+
+    if (zipped) _snwprintf(msg, n, L"Report saved: _Reports\\UFC6-Report-%s.zip (%d files). Describe the problem in the GitHub page that opened and drag the zip into it.", stamp, nf);
+    else _snwprintf(msg, n, L"Report saved in _Reports\\UFC6-Report-%s. Zip that folder and attach it to the GitHub page that opened.", stamp);
+    msg[n - 1] = 0;
+    return 0;
+}
+
+/* ---------------------------------------------------------------- EasySMX X20 daemon */
+static INIT_ONCE g_x20CsOnce = INIT_ONCE_STATIC_INIT;
+static CRITICAL_SECTION g_x20Cs;
+static HANDLE g_x20Proc = NULL;
+static HANDLE g_x20Job = NULL;
+static HANDLE g_x20StopEv = NULL;
+static DWORD  g_x20Seq = 0;
+static DWORD  g_x20LastExit = 0;
+static int    g_x20Died = 0;
+static int    g_x20UserStopped = 0;
+static wchar_t g_x20Log[MAX_PATH] = L"";
+
+static BOOL CALLBACK X20InitCs(PINIT_ONCE once, PVOID param, PVOID *ctx)
+{
+    (void)once; (void)param; (void)ctx;
+    InitializeCriticalSection(&g_x20Cs);
+    return TRUE;
+}
+
+static void X20Lock(void)   { InitOnceExecuteOnce(&g_x20CsOnce, X20InitCs, NULL, NULL); EnterCriticalSection(&g_x20Cs); }
+static void X20Unlock(void) { LeaveCriticalSection(&g_x20Cs); }
+
+int X20ValidateDir(const wchar_t *x20Dir)
+{
+    if (!DirExists(x20Dir)) return 0;
+    wchar_t py[MAX_PATH], pkg[MAX_PATH];
+    JoinPath(py, MAX_PATH, x20Dir, L".venv\\Scripts\\python.exe");
+    JoinPath(pkg, MAX_PATH, x20Dir, L"x20_daemon\\__main__.py");
+    return PathExists(py) && PathExists(pkg);
+}
+
+static void BuildX20CommandLine(const wchar_t *x20Dir, const wchar_t *stopEventName, wchar_t *cmd, int cap)
+{
+    wchar_t py[MAX_PATH], cfgPath[MAX_PATH];
+    JoinPath(py, MAX_PATH, x20Dir, L".venv\\Scripts\\python.exe");
+    JoinPath(cfgPath, MAX_PATH, x20Dir, L"config.json");
+    _snwprintf(cmd, cap, L"\"%s\" -m x20_daemon --config \"%s\" --stop-event %s", py, cfgPath, stopEventName);
+    cmd[cap - 1] = 0;
+}
+
+int X20Start(const LaunchConfig *cfg, wchar_t *msg, int n)
+{
+    if (!cfg || !X20ValidateDir(cfg->x20Dir)) {
+        if (msg && n > 0) _snwprintf(msg, n, L"X20 suite folder is missing .venv\\Scripts\\python.exe or x20_daemon\\__main__.py.");
+        return 1;
+    }
+
+    X20Lock();
+    if (g_x20Proc && WaitForSingleObject(g_x20Proc, 0) == WAIT_TIMEOUT) {
+        X20Unlock();
+        if (msg && n > 0) _snwprintf(msg, n, L"X20 daemon is already running.");
+        return 0;
+    }
+    if (g_x20Proc)   { CloseHandle(g_x20Proc);   g_x20Proc = NULL; }
+    if (g_x20StopEv) { CloseHandle(g_x20StopEv); g_x20StopEv = NULL; }
+    if (g_x20Job)    { CloseHandle(g_x20Job);    g_x20Job = NULL; }
+
+    wchar_t logsDir[MAX_PATH];
+    JoinPath(logsDir, MAX_PATH, cfg->runDir, L"_Logs");
+    CreateDirectoryW(logsDir, NULL);
+
+    SYSTEMTIME t; GetLocalTime(&t);
+    wchar_t stamp[32];
+    _snwprintf(stamp, 32, L"%04d%02d%02d_%02d%02d%02d", t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond);
+    _snwprintf(g_x20Log, MAX_PATH, L"%s\\%s_x20.log", logsDir, stamp);
+    g_x20Log[MAX_PATH - 1] = 0;
+
+    SECURITY_ATTRIBUTES sa = { sizeof sa, NULL, TRUE };
+    HANDLE logH = CreateFileW(g_x20Log, GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, &sa,
+                              CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (logH == INVALID_HANDLE_VALUE) {
+        X20Unlock();
+        if (msg && n > 0) _snwprintf(msg, n, L"Could not create X20 log %s", g_x20Log);
+        return 2;
+    }
+
+    wchar_t evName[96];
+    _snwprintf(evName, 96, L"Local\\UFC6-Cheats-x20-stop-%lu-%lu", GetCurrentProcessId(), ++g_x20Seq);
+    evName[95] = 0;
+    HANDLE stopEv = CreateEventW(NULL, TRUE, FALSE, evName);
+    if (!stopEv) {
+        CloseHandle(logH);
+        X20Unlock();
+        if (msg && n > 0) _snwprintf(msg, n, L"Could not create stop event (error %lu).", GetLastError());
+        return 3;
+    }
+
+    wchar_t cmd[2048];
+    BuildX20CommandLine(cfg->x20Dir, evName, cmd, 2048);
+
+    STARTUPINFOW si; PROCESS_INFORMATION pi;
+    ZeroMemory(&si, sizeof si); ZeroMemory(&pi, sizeof pi);
+    si.cb = sizeof si;
+    si.dwFlags = STARTF_USESTDHANDLES;
+    si.hStdOutput = logH;
+    si.hStdError = logH;
+    si.hStdInput = GetStdHandle(STD_INPUT_HANDLE);
+
+    BOOL ok = CreateProcessW(NULL, cmd, NULL, NULL, TRUE, CREATE_NO_WINDOW | CREATE_SUSPENDED,
+                             NULL, cfg->x20Dir, &si, &pi);
+    CloseHandle(logH);
+    if (!ok) {
+        DWORD err = GetLastError();
+        CloseHandle(stopEv);
+        X20Unlock();
+        if (msg && n > 0) _snwprintf(msg, n, L"Could not start X20 daemon (error %lu).", err);
+        return 4;
+    }
+
+    HANDLE job = CreateJobObjectW(NULL, NULL);
+    JOBOBJECT_EXTENDED_LIMIT_INFORMATION li; ZeroMemory(&li, sizeof li);
+    li.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+    if (job && SetInformationJobObject(job, JobObjectExtendedLimitInformation, &li, sizeof li)) {
+        AssignProcessToJobObject(job, pi.hProcess);
+    } else if (job) {
+        CloseHandle(job);
+        job = NULL;
+    }
+
+    ResumeThread(pi.hThread);
+    CloseHandle(pi.hThread);
+
+    g_x20Proc = pi.hProcess;
+    g_x20Job = job;
+    g_x20StopEv = stopEv;
+    g_x20Died = 0;
+    g_x20UserStopped = 0;
+    g_x20LastExit = 0;
+    X20Unlock();
+
+    if (msg && n > 0) _snwprintf(msg, n, L"X20 daemon started. Log: _Logs\\%s_x20.log", stamp);
+    return 0;
+}
+
+void X20Stop(void)
+{
+    X20Lock();
+    HANDLE proc = g_x20Proc;
+    HANDLE ev = g_x20StopEv;
+    HANDLE job = g_x20Job;
+    g_x20Proc = NULL;
+    g_x20StopEv = NULL;
+    g_x20Job = NULL;
+    g_x20UserStopped = 1;
+    g_x20Died = 0;
+    X20Unlock();
+
+    if (proc) {
+        if (WaitForSingleObject(proc, 0) == WAIT_TIMEOUT) {
+            if (ev) SetEvent(ev);
+            if (WaitForSingleObject(proc, 5000) == WAIT_TIMEOUT) {
+                TerminateProcess(proc, 1);
+                WaitForSingleObject(proc, 500);
+            }
+        }
+        CloseHandle(proc);
+    }
+    if (ev) CloseHandle(ev);
+    if (job) CloseHandle(job);
+}
+
+void X20GetStatus(const LaunchConfig *cfg, X20Status *out)
+{
+    ZeroMemory(out, sizeof(*out));
+    X20Lock();
+    lstrcpynW(out->logFile, g_x20Log, MAX_PATH);
+    if (g_x20Proc) {
+        if (WaitForSingleObject(g_x20Proc, 0) == WAIT_TIMEOUT) {
+            out->state = X20_RUNNING;
+            X20Unlock();
+            return;
+        }
+        GetExitCodeProcess(g_x20Proc, &g_x20LastExit);
+        CloseHandle(g_x20Proc);   g_x20Proc = NULL;
+        if (g_x20StopEv) { CloseHandle(g_x20StopEv); g_x20StopEv = NULL; }
+        if (g_x20Job)    { CloseHandle(g_x20Job);    g_x20Job = NULL; }
+        g_x20Died = 1;
+    }
+    int died = g_x20Died && !g_x20UserStopped;
+    DWORD code = g_x20LastExit;
+    X20Unlock();
+
+    if (!cfg || !X20ValidateDir(cfg->x20Dir)) {
+        out->state = X20_NOT_FOUND;
+        return;
+    }
+    if (died) {
+        out->state = X20_EXITED;
+        out->exitCode = code;
+        return;
+    }
+    out->state = X20_STOPPED;
+}
+
+void X20OpenLog(void)
+{
+    wchar_t path[MAX_PATH];
+    X20Lock();
+    lstrcpynW(path, g_x20Log, MAX_PATH);
+    X20Unlock();
+    if (path[0] && PathExists(path))
+        ShellExecuteW(NULL, L"open", path, NULL, NULL, SW_SHOWNORMAL);
+}
+
+int X20RunBleTest(const LaunchConfig *cfg, char *outBuf, int outCap, DWORD *exitCode, int *timedOut)
+{
+    if (outBuf && outCap > 0) outBuf[0] = 0;
+    if (exitCode) *exitCode = 1;
+    if (timedOut) *timedOut = 0;
+
+    if (!cfg || !X20ValidateDir(cfg->x20Dir)) {
+        if (outBuf && outCap > 0)
+            _snprintf(outBuf, outCap, "X20 suite folder is missing .venv\\Scripts\\python.exe or x20_daemon\\__main__.py.\r\n");
+        return 1;
+    }
+
+    SECURITY_ATTRIBUTES sa = { sizeof sa, NULL, TRUE };
+    HANDLE hRead = NULL, hWrite = NULL;
+    if (!CreatePipe(&hRead, &hWrite, &sa, 0)) return 2;
+    SetHandleInformation(hRead, HANDLE_FLAG_INHERIT, 0);
+
+    wchar_t py[MAX_PATH], cmd[1024];
+    JoinPath(py, MAX_PATH, cfg->x20Dir, L".venv\\Scripts\\python.exe");
+    _snwprintf(cmd, 1024, L"\"%s\" -X utf8 -u -m x20_daemon --test-ble", py);  /* utf8: pipe is cp1252 otherwise (battery glyphs crashed); -u: keep print() output if the 30 s timeout kills it */
+    cmd[1023] = 0;
+
+    STARTUPINFOW si; PROCESS_INFORMATION pi;
+    ZeroMemory(&si, sizeof si); ZeroMemory(&pi, sizeof pi);
+    si.cb = sizeof si;
+    si.dwFlags = STARTF_USESTDHANDLES;
+    si.hStdOutput = hWrite;
+    si.hStdError = hWrite;
+    si.hStdInput = GetStdHandle(STD_INPUT_HANDLE);
+
+    BOOL ok = CreateProcessW(NULL, cmd, NULL, NULL, TRUE, CREATE_NO_WINDOW | CREATE_SUSPENDED,
+                             NULL, cfg->x20Dir, &si, &pi);
+    CloseHandle(hWrite);
+    if (!ok) {
+        DWORD err = GetLastError();
+        CloseHandle(hRead);
+        if (outBuf && outCap > 0) _snprintf(outBuf, outCap, "Could not start --test-ble (error %lu).\r\n", err);
+        return 3;
+    }
+
+    HANDLE job = CreateJobObjectW(NULL, NULL);
+    JOBOBJECT_EXTENDED_LIMIT_INFORMATION li; ZeroMemory(&li, sizeof li);
+    li.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+    if (job && SetInformationJobObject(job, JobObjectExtendedLimitInformation, &li, sizeof li))
+        AssignProcessToJobObject(job, pi.hProcess);
+    else if (job) { CloseHandle(job); job = NULL; }
+
+    ResumeThread(pi.hThread);
+    CloseHandle(pi.hThread);
+
+    DWORD t0 = GetTickCount();
+    int used = 0;
+    int didTimeout = 0;
+    for (;;) {
+        DWORD avail = 0;
+        while (PeekNamedPipe(hRead, NULL, 0, NULL, &avail, NULL) && avail > 0) {
+            char tmp[512];
+            DWORD want = avail < sizeof tmp ? avail : (DWORD)sizeof tmp;
+            DWORD got = 0;
+            if (!ReadFile(hRead, tmp, want, &got, NULL) || got == 0) break;
+            if (outBuf && outCap > 1 && used < outCap - 1) {
+                int take = (int)got;
+                if (used + take > outCap - 1) take = outCap - 1 - used;
+                memcpy(outBuf + used, tmp, take);
+                used += take;
+                outBuf[used] = 0;
+            }
+        }
+        if (WaitForSingleObject(pi.hProcess, 50) == WAIT_OBJECT_0) break;
+        if (GetTickCount() - t0 >= 30000) {
+            didTimeout = 1;
+            TerminateProcess(pi.hProcess, 1);
+            WaitForSingleObject(pi.hProcess, 500);
+            break;
+        }
+    }
+    /* Final drain */
+    for (;;) {
+        DWORD avail = 0;
+        if (!PeekNamedPipe(hRead, NULL, 0, NULL, &avail, NULL) || avail == 0) break;
+        char tmp[512];
+        DWORD want = avail < sizeof tmp ? avail : (DWORD)sizeof tmp;
+        DWORD got = 0;
+        if (!ReadFile(hRead, tmp, want, &got, NULL) || got == 0) break;
+        if (outBuf && outCap > 1 && used < outCap - 1) {
+            int take = (int)got;
+            if (used + take > outCap - 1) take = outCap - 1 - used;
+            memcpy(outBuf + used, tmp, take);
+            used += take;
+            outBuf[used] = 0;
+        }
+    }
+
+    DWORD rc = 1;
+    GetExitCodeProcess(pi.hProcess, &rc);
+    CloseHandle(pi.hProcess);
+    CloseHandle(hRead);
+    if (job) CloseHandle(job);
+
+    if (exitCode) *exitCode = rc;
+    if (timedOut) *timedOut = didTimeout;
+    return 0;
+}
+
+/* ---------------------------------------------------------------- self-test */
+int LaunchSelfTest(void)
+{
+    /* 1. Render-scale displacement hex bytes (byte-exact with original checks 9001, 9002, 9006) */
+    char hex[9];
+    DispHex(0, hex); if (strcmp(hex, "AFBF9807")) return 9001;
+    DispHex(1, hex); if (strcmp(hex, "9395A007")) return 9002;
+    DispHex(4, hex); if (strcmp(hex, "E3BE9807")) return 9006;
+
+    /* 2. Synthetic patch test: verifies independent film switches even without local portheon-patch.json */
+    static const char MINI_PATCH[] =
+        "{\n  \"mods\": [\n"
+        "    {\"name\": \"Render scale (fixed)\", \"type\": \"checkbox\", \"memory\": [{\"offset\": \"0x1B57C96\", \"off\": \"00\", \"on\": \"488D15AFBF980700\"}]},\n"
+        "    {\"name\": \"No film grain\", \"type\": \"checkbox\", \"memory\": []},\n"
+        "    {\"name\": \"No film effects: filmic pass\", \"type\": \"checkbox\", \"memory\": []},\n"
+        "    {\"name\": \"No film effects: vignette\", \"type\": \"checkbox\", \"memory\": []},\n"
+        "    {\"name\": \"No film effects: lens dirt\", \"type\": \"checkbox\", \"memory\": []}\n"
+        "  ]\n}\n";
+    int tv[NLOPTS], nm = 0;
+    for (int i = 0; i < NLOPTS; i++) tv[i] = LOPTS[i].def;
+    tv[LO_PRO] = 0; tv[LO_OUTPUT] = 0; tv[LO_RES] = 0;
+    tv[LO_FILM_GRAIN] = 1; tv[LO_FILM_FILMIC] = 0; tv[LO_FILM_VIGNETTE] = 1; tv[LO_FILM_DIRT] = 0;
+    char *mp = BuildPatchFromBuf(MINI_PATCH, tv, &nm);
+    if (!mp || nm != 3 || !strstr(mp, "No film grain") || strstr(mp, "filmic pass") ||
+        !strstr(mp, "vignette") || strstr(mp, "lens dirt") || strstr(mp, "},\n  ]")) { free(mp); return 9010; }
+    free(mp);
+
+    /* 3. Graphics preset apply + detect + Custom fallback */
+    for (int pr = 0; pr < 4; pr++) {
+        LaunchApplyPreset(pr, tv, 0);
+        if (LaunchDetectPreset(tv) != pr) return 9011;
+    }
+    tv[LO_CROWD] = !tv[LO_CROWD];
+    if (LaunchDetectPreset(tv) != LPRE_CUSTOM) return 9012;
+
+    /* 4. Command-line builder verifies all new emulator flags */
+    LaunchConfig cfg; ZeroMemory(&cfg, sizeof cfg);
+    wcscpy(cfg.runDir, L"C:\\kyty\\run"); wcscpy(cfg.gameDir, L"<games>\\UFC6");
+    wcscpy(cfg.userName, L"Champ01");
+    for (int i = 0; i < NLOPTS; i++) tv[i] = LOPTS[i].def;
+    tv[LO_WINDOW] = 1; tv[LO_WINSIZE] = 3; tv[LO_PRESENT] = 1; tv[LO_HDR] = 1; tv[LO_GPU] = 2;
+    tv[LO_FXAA] = 1; tv[LO_AUDIO_MASTER] = 140; tv[LO_AUDIO_MAIN] = 110; tv[LO_AUDIO_MUSIC] = 80; tv[LO_AUDIO_PAD] = 45;
+    tv[LO_DUALSENSE] = 1; tv[LO_CTRL_VIB] = 75; tv[LO_CTRL_VOL] = 60; tv[LO_CTRL_COLOR] = 0x01E5393F;
+    tv[LO_LANG] = 1; tv[LO_TROPHY] = 1; tv[LO_ASYNC_PIPE] = 0; tv[LO_SHADER_PRE] = 0;
+    wchar_t cmd[4096];
+    BuildCommandLine(tv, &cfg, L"C:\\kyty\\run\\kyty_emulator.exe", L"C:\\kyty\\run\\_launcher-patch.json", 2560, 1440, cmd, 4096);
+    if (!wcsstr(cmd, L"--screen-width 2560 --screen-height 1440") || wcsstr(cmd, L"--fullscreen") ||
+        !wcsstr(cmd, L"--present-mode Fifo") || !wcsstr(cmd, L"--hdr") || !wcsstr(cmd, L"--gpu 1") ||
+        !wcsstr(cmd, L"--fxaa true") || !wcsstr(cmd, L"--audio-master-volume 140") ||
+        !wcsstr(cmd, L"--audio-main-volume 110") || !wcsstr(cmd, L"--audio-music-volume 80") ||
+        !wcsstr(cmd, L"--audio-pad-speaker-volume 45") || !wcsstr(cmd, L"--dualsense-fix") ||
+        !wcsstr(cmd, L"--controller-vibration 75") || !wcsstr(cmd, L"--controller-volume 60") ||
+        !wcsstr(cmd, L"--controller-color #E5393F") || !wcsstr(cmd, L"--console-language 1") ||
+        !wcsstr(cmd, L"--user-name \"Champ01\"") || !wcsstr(cmd, L"--trophy-notifications true") ||
+        !wcsstr(cmd, L"--async-pipelines false") || !wcsstr(cmd, L"--gpu-frames-ahead 1") ||
+        !wcsstr(cmd, L"--shader-precompile false"))
+        return 9013;
+
+    /* 5. Path validation rejects non-existent paths */
+    LaunchPathStatus pst;
+    LaunchValidatePaths(tv, &cfg, &pst);
+    if (pst.ok || pst.itemOk[LPATH_RUN] != 0 || pst.itemOk[LPATH_GAME] != 0 || pst.itemOk[LPATH_X20] != 0) return 9014;
+
+    /* 5b. X20 option defaults, parent-dir derivation, and command-line format (no processes started) */
+    if (strcmp(LOPTS[LO_X20].id, "x20") || LOPTS[LO_X20].def != 0) return 9016;
+    {
+        LaunchConfig xcfg; ZeroMemory(&xcfg, sizeof xcfg);
+        wcscpy(xcfg.runDir, L"C:\\Users\\Demo\\kyty-ufc6\\run");
+        LaunchDetectDefaultPaths(&xcfg, 0);
+        if (wcscmp(xcfg.x20Dir, L"C:\\Users\\Demo\\kyty-ufc6")) return 9017;
+        wchar_t xcmd[1024];
+        BuildX20CommandLine(xcfg.x20Dir, L"Local\\UFC6-Cheats-x20-stop-1", xcmd, 1024);
+        if (!wcsstr(xcmd, L"\"C:\\Users\\Demo\\kyty-ufc6\\.venv\\Scripts\\python.exe\" -m x20_daemon --config \"C:\\Users\\Demo\\kyty-ufc6\\config.json\" --stop-event Local\\UFC6-Cheats-x20-stop-1"))
+            return 9018;
+    }
+
+    /* 6. Real portheon-patch.json byte-for-byte check (if present on this PC) */
+    LaunchConfig liveCfg; LaunchLoad(tv, &liveCfg);
+    wchar_t tpl[MAX_PATH]; JoinPath(tpl, MAX_PATH, liveCfg.runDir, L"portheon-patch.json");
+    if (!PathExists(tpl)) return 0;
+
+    int all[NLOPTS], v[NLOPTS];
+    for (int i = 0; i < NLOPTS; i++) all[i] = (LOPTS[i].kind == LK_TOGGLE || LOPTS[i].kind == LK_TOGGLE_INV) ? 1 : LOPTS[i].def;
+    all[LO_PRO] = 0; all[LO_OUTPUT] = 0; all[LO_RES] = 0; all[LO_SHADOWQ] = 1;
+    char *p = BuildPatch(tpl, all, &nm);
+    FILE *f = _wfopen(tpl, L"rb"); if (!f || !p) { free(p); return 9003; }
+    static char t[1 << 20]; size_t n = fread(t, 1, sizeof t - 1, f); fclose(f); t[n] = 0;
+    if (strcmp(p, t) || nm != 34) { free(p); return 9004; }
+    free(p);
+
+    memcpy(v, all, sizeof v); v[LO_CROWD] = 0; v[LO_RES] = 1; v[LO_PRO] = 0;
+    p = BuildPatch(tpl, v, &nm);
+    if (!p || nm != 29 || strstr(p, "No crowd") || !strstr(p, "488D159395A007") || strstr(p, "},\n  ]")) { free(p); return 9005; }
+    free(p);
+
+    v[LO_PRO] = 1; v[LO_DLSS] = 3;
+    p = BuildPatch(tpl, v, &nm);
+    if (!p || nm != 29 + PRO_MODS || !strstr(p, "488D158BB59807") || strstr(p, "488D159395A007") || !strstr(p, "B901090000EB02EBF7")
+        || !strstr(p, "upsample 19\", \"type\": \"checkbox\", \"memory\": [{\"offset\": \"0x1B58BA4\"") || strstr(p, "},\n  ]")) { free(p); return 9007; }
+    free(p);
+
+    v[LO_PRO] = 0; v[LO_OUTPUT] = 1;
+    p = BuildPatch(tpl, v, &nm);
+    if (!p || nm != 30 || !strstr(p, "488D158BB59807") || strstr(p, "488D159395A007") || !strstr(p, "B9000A0000BE70080000")
+        || !strstr(p, "\"on\": \"BAA0050000\"}]}") || strstr(p, "},\n  ]")) { free(p); return 9008; }
+    free(p);
+
+    v[LO_PRO] = 1;
+    p = BuildPatch(tpl, v, &nm);
+    if (!p || nm != 30 + PRO_MODS || !strstr(p, "B9000A0000BE70080000") || !strstr(p, "B901090000EB02EBF7")) { free(p); return 9009; }
+    free(p);
+
+    /* 7. Individual film-effect toggle on real template: turning off 2 of 4 film mods removes exactly 2 mods */
+    memcpy(v, all, sizeof v); v[LO_FILM_GRAIN] = 0; v[LO_FILM_DIRT] = 0;
+    p = BuildPatch(tpl, v, &nm);
+    if (!p || nm != 32 || strstr(p, "No film grain") || strstr(p, "lens dirt") ||
+        !strstr(p, "filmic pass") || !strstr(p, "vignette")) { free(p); return 9015; }
+    free(p);
+
+    return 0;
+}

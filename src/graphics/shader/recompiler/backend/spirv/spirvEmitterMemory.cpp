@@ -126,7 +126,7 @@ uint32_t BufferByteAddress(ValueEmitContext& ctx, const IR::Inst& inst, const IR
 	const bool dynamic = (packed & IR::DynamicBufferStride) != 0u;
 	const bool swizzle = (dynamic || stride != 0u) && (packed & (1u << 14u)) != 0u;
 	return CalculateBufferAddress(state, index, ctx.Arg(inst, 2), ctx.Arg(inst, 3), mem.offset,
-	                              dynamic ? state.buffer_strides[mem.resource]
+	                              dynamic ? EmitBufferDynamicStride(state, mem.resource)
 	                                      : ConstantU32(state, stride),
 	                              swizzle ? ConstantBool(state, true) : 0u,
 	                              ConstantU32(state, (packed >> 16u) & 3u))
@@ -357,10 +357,10 @@ uint32_t LoadBda(ValueEmitContext& ctx, uint32_t address, uint32_t active, uint3
 }
 
 // With hardware storage buffer bounds, byte offsets at or past this are out of bounds whatever
-// the access size (no binding is 2 GiB long): offset + size never wraps the 32-bit check, and as
-// an access chain index (signed) even a byte view's index stays positive, so it cannot address
-// below the binding.
-constexpr uint32_t HardwareBoundsByteCap = 0x7fffff00u;
+// the access size (the renderer binds no range past the cap, see NativeStorageBuffer): offset + size
+// never wraps the 32-bit check, and as an access chain index (signed) even a byte view's index
+// stays positive, so it cannot address below the binding. (HardwareBoundsByteCap,
+// ShaderRecompiler.h.)
 
 uint32_t ByteAddress(ValueEmitContext& ctx, const IR::Inst& inst, const IR::MemoryInfo& mem) {
 	if (mem.kind == IR::ResourceKind::Buffer) {
@@ -368,7 +368,7 @@ uint32_t ByteAddress(ValueEmitContext& ctx, const IR::Inst& inst, const IR::Memo
 		                          ? mem.resource
 		                          : ResourceForDescriptor(ctx.state, IR::DescriptorBindingKind::Buffers,
 		                                                  mem.resource);
-		const auto prefix = ctx.state.memory_byte_offsets[resource];
+		const auto prefix = EmitMemoryByteOffset(ctx.state, resource);
 		const auto address = Binary(ctx.state, spv::OpIAdd, TypeU32(ctx.state),
 		                            BufferByteAddress(ctx, inst, mem), prefix);
 		// The host binding prefix must not wrap an out-of-range guest address into the buffer.
@@ -530,6 +530,33 @@ uint32_t LoadSubwordInBounds(ValueEmitContext& ctx, const MemoryResourceAccess& 
 
 uint32_t LoadSubword(ValueEmitContext& ctx, const IR::Inst& inst, IR::MemoryInfo mem, uint32_t bits,
                      bool sign_extend) {
+	if (HasElementZero(ctx.state, mem.kind)) {
+		const auto resource = PrepareMemoryResourceAccess(ctx.state, mem);
+		if (resource.element_bits == 32u) {
+			const auto address = ByteAddress(ctx, inst, mem);
+			const auto index = Binary(
+			    ctx.state, spv::OpShiftRightLogical, TypeU32(ctx.state), address,
+			    ConstantU32(ctx.state, 2u));
+			const auto valid = AndCondition(ctx.state, ctx.Arg(inst, inst.NumArgs() - 1),
+			                                EmitMemoryElementInBounds(ctx.state, resource, index));
+			const auto word  = LoadLocalWordOrZero(ctx, resource, index, valid);
+			const auto byte  = Binary(ctx.state, spv::OpBitwiseAnd, TypeU32(ctx.state), address,
+			                          ConstantU32(ctx.state, 3));
+			const auto shift = Binary(ctx.state, spv::OpShiftLeftLogical, TypeU32(ctx.state), byte,
+			                          ConstantU32(ctx.state, 3));
+			auto value = Binary(ctx.state, spv::OpBitwiseAnd, TypeU32(ctx.state),
+			                    Binary(ctx.state, spv::OpShiftRightLogical, TypeU32(ctx.state),
+			                           word, shift),
+			                    ConstantU32(ctx.state, bits == 8u ? 0xffu : 0xffffu));
+			if (sign_extend) {
+				const auto left = Binary(ctx.state, spv::OpShiftLeftLogical, TypeU32(ctx.state),
+				                         value, ConstantU32(ctx.state, 32u - bits));
+				value = Binary(ctx.state, spv::OpShiftRightArithmetic, TypeU32(ctx.state), left,
+				               ConstantU32(ctx.state, 32u - bits));
+			}
+			return Select(ctx.state, TypeU32(ctx.state), valid, value, ConstantU32(ctx.state, 0));
+		}
+	}
 	if (IsStorageBufferKind(mem.kind)) {
 		// As in LoadWord.
 		const auto resource = PrepareMemoryResourceAccess(ctx.state, mem);
@@ -844,11 +871,26 @@ struct PreparedFormattedMemory {
 PreparedFormattedMemory PrepareFormattedMemory(ValueEmitContext& ctx, const IR::Inst& inst,
                                                const IR::MemoryInfo& mem,
                                                const MemoryResourceAccess& resource,
-                                               const Format::BufferFormatInfo& info) {
+                                               const Format::BufferFormatInfo& info, bool store = false) {
 	PreparedFormattedMemory plan;
 	plan.info      = info;
 	plan.resource  = resource;
 	const auto start = ByteAddress(ctx, inst, mem);
+	// cloud-05 (2026-12-06): with hardware bounds ByteAddress has clamped the address to the cap and
+	// robustBufferAccess2 reads zero past the binding, which every format maps to 0 (the same trade
+	// as unformatted loads, EmitWordAccessInBounds): no OpArrayLength or software check.
+	// KYTY_FORMATTED_HW_BOUNDS=0: the software check.
+	static const bool hw_formatted = [] {
+		const char* text = KYTY_GETENV("KYTY_FORMATTED_HW_BOUNDS");
+		return text == nullptr || text[0] != '0';
+	}();
+	if (hw_formatted && !store && mem.kind == IR::ResourceKind::Buffer && !resource.physical &&
+	    HardwareStorageBufferBounds() && !ctx.state.program.bindings.table) {
+		plan.in_bounds = ConstantBool(ctx.state, true);
+		plan.base      = Binary(ctx.state, spv::OpBitwiseAnd, TypeU32(ctx.state), start,
+		                        ConstantU32(ctx.state, ~(std::min(4u, info.byte_size) - 1u)));
+		return plan;
+	}
 	// Check the whole, unaligned format span before aligning the actual memory address.
 	const auto end = Binary(ctx.state, spv::OpIAdd, TypeU32(ctx.state), start,
 	                        ConstantU32(ctx.state, info.byte_size - 1u));
@@ -1081,7 +1123,7 @@ void StoreFormattedPrepared(ValueEmitContext& ctx, const IR::Inst& inst,
                              const Format::BufferFormatInfo& info, uint32_t data,
                              uint32_t components) {
 	// RDNA2 formatted stores transfer the entire format, zero-filling missing VGPRs.
-	const auto plan = PrepareFormattedMemory(ctx, inst, mem, resource, info);
+	const auto plan = PrepareFormattedMemory(ctx, inst, mem, resource, info, true);
 	EmitIfCondition(ctx.state, plan.in_bounds, [&]() {
 		auto packed = ConstantU32(ctx.state, 0);
 		for (uint32_t component = 0; component < info.component_count; component++) {
@@ -3017,6 +3059,27 @@ void EmitReadConstBuffer(ValueEmitContext& ctx, const IR::Inst& inst) {
 	if (mem.offset >= 4u) {
 		index = Binary(state, spv::OpIAdd, TypeU32(state), index, ConstantU32(state, mem.offset >> 2u));
 	}
+	if (const auto* uniform =
+	        IR::FindBinding(state.program.bindings, IR::DescriptorBindingKind::UniformBuffers);
+	    uniform != nullptr && IR::UniformViewRead(state.program, inst) &&
+	    std::ranges::find(uniform->resources, mem.resource) != uniform->resources.end()) {
+		// The constant cache: the uniform view starts where the storage view does (both aligned
+		// alike, see NativeStorageBuffer), and the device bounds checks it (robustBufferAccess2).
+		const auto byte_offset = EmitMemoryByteOffset(
+		    state, ResourceForDescriptor(state, IR::DescriptorBindingKind::Buffers, mem.resource));
+		const auto element = Binary(
+		    state, spv::OpIAdd, TypeU32(state), index,
+		    Binary(state, spv::OpShiftRightLogical, TypeU32(state), byte_offset, ConstantU32(state, 2)));
+		const auto pointer = state.builder.AllocateId();
+		state.builder.AddFunction(
+		    spv::OpAccessChain, TypePointer(state, spv::StorageClassUniform, TypeU32(state)), pointer,
+		    state.uniform_buffer_variable,
+		    ConstantU32(state, ResourceForDescriptor(state, IR::DescriptorBindingKind::UniformBuffers,
+		                                             mem.resource)),
+		    ConstantU32(state, 0), element);
+		ctx.Define(inst, EmitNative<spv::OpLoad, IR::Type::U32>(state, pointer));
+		return;
+	}
 	const auto access    = PrepareMemoryResourceAccess(state, mem);
 	// Scalar buffer addressing aligns the base and each offset independently.
 	auto element = Binary(
@@ -3026,16 +3089,34 @@ void EmitReadConstBuffer(ValueEmitContext& ctx, const IR::Inst& inst) {
 	if (HardwareStorageBufferBounds() && !access.physical) {
 		// SOFFSET and the immediate are aligned and added without wrapping, so an offset carry
 		// past 4 GiB gives an element of 2^30 or more. Hardware bounds check the element's byte
-		// offset plus size in 32 bits, which would wrap back into the buffer: reject those here,
-		// and the last elements below 4 GiB, whose end wraps.
-		const auto below = Binary(state, spv::OpULessThan, TypeBool(state), element,
-		                          ConstantU32(state, HardwareBoundsByteCap / 4u));
-		condition = condition == ConstantBool(state, true) ? below
-		                                                   : AndCondition(state, condition, below);
-		// A storage buffer load runs unconditionally and only its value is selected (see
-		// LoadElementOrZero): the rejected element must not reach the access either.
+		// offset plus size in 32 bits, which would wrap back into the buffer: clamp those to the
+		// cap, which no binding reaches (robustBufferAccess2 then reads zero). The clamp alone
+		// should suffice: a compare and select around it kept both values live (UFC 6 shadow resolve
+		// 0df40019: 110 -> 106 registers, code -6%), but only with KYTY_SCALAR_CLAMP (see
+		// ScalarClampOnly: the clamp alone gives UFC 6's referee a black bar).
+		// KYTY_SCALAR_CLAMP_LEN=1 (diagnostic, with KYTY_SCALAR_CLAMP): the clamp-only form clamps to
+		// the binding's own length, one element past its end, instead of the cap.
+		// KYTY_SCALAR_CLAMP_LEN=2 (diagnostic): the clamp-only values (clamped to the cap) inside the
+		// default form's shape, a select on `element != length` (the load there reads zero anyway).
+		static const char clamp_mode = [] {
+			const char* text = KYTY_GETENV("KYTY_SCALAR_CLAMP_LEN");
+			return text != nullptr ? text[0] : '0';
+		}();
+		const bool clamp_length = clamp_mode == '1';
+		const bool clamp_only = ScalarClampOnly(state.program.shader_hash, state.program.stage);
+		if (clamp_only && clamp_mode == '2' && access.length != 0) {
+			condition = Binary(state, spv::OpINotEqual, TypeBool(state), element, access.length);
+		}
+		if (!clamp_only) {
+			const auto below = Binary(state, spv::OpULessThan, TypeBool(state), element,
+			                          ConstantU32(state, HardwareBoundsByteCap / 4u));
+			condition = condition == ConstantBool(state, true) ? below
+			                                                   : AndCondition(state, condition, below);
+		}
 		element = EmitGlsl<GLSLstd450UMin, IR::Type::U32>(
-		    state, element, ConstantU32(state, HardwareBoundsByteCap / 4u));
+		    state, element,
+		    clamp_only && clamp_length && access.length != 0 ? access.length
+		                                                     : ConstantU32(state, HardwareBoundsByteCap / 4u));
 	}
 	ctx.Define(inst, LoadElementOrZero(state, access, condition, element, [&](uint32_t target) {
 		           if (access.physical) {

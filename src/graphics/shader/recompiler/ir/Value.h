@@ -102,6 +102,10 @@ struct Use {
 	bool operator==(const Use&) const = default;
 };
 
+// A Phi's flags hold its Type in the low 32 bits. RewriteToSsa also sets this bit on the Phis of a
+// guest scalar register, SCC or M0: one value for the whole wave (SplitWaveLocalInstructions).
+inline constexpr uint64_t ScalarPhiFlag = uint64_t {1} << 32u;
+
 class Inst {
 public:
 	explicit Inst(ValueOpcode opcode, uint64_t flags = 0);

@@ -1,0 +1,553 @@
+#version 460
+// Hand-written replacement for UFC 6 compute shader df673177243d1173
+// (8x8 tiled screen-space Hi-Z raymarch + ray-tracing fallback compaction + AO resolve).
+// Native 64-thread workgroup (local_size_x = 64, 1 guest lane per host thread, 2 warps/CTA on RTX 3090),
+// replacing the translator's wave64 projection (LocalSize 32x1x1, 2 guest lanes/thread, 112 regs/thread).
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_ballot : require
+#extension GL_EXT_samplerless_texture_functions : require
+#extension GL_EXT_scalar_block_layout : require
+#extension GL_EXT_spirv_intrinsics : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference_uvec2 : require
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+// Match translation float mode: SignedZeroInfNanPreserve 32 (op 4461, cap 4466).
+spirv_execution_mode(extensions = ["SPV_KHR_float_controls"], capabilities = [4466], 4461, 32);
+
+// GLSL.std.450 NMin (id 79) and NMax (id 80): non-NaN-propagating min/max (Ampere FMNMX).
+spirv_instruction(set = "GLSL.std.450", id = 79) float nmin(float a, float b);
+spirv_instruction(set = "GLSL.std.450", id = 80) float nmax(float a, float b);
+
+// Exact interface of spv_df673177243d1173_r709.spvasm.
+layout(push_constant) uniform BufferResource { uint w[32]; } vsharp;
+layout(set = 0, binding = 0, std430) buffer Buf { uint d[]; } buffers[5];
+layout(set = 0, binding = 56, scalar) uniform UBuf { uint d[16384]; } uniform_buffers[1];
+layout(set = 0, binding = 3) uniform texture2D image_3[4];
+layout(set = 0, binding = 31) uniform writeonly image2D image_31[1];
+
+// KYTY_GPU_DIRTY_TRACK=1: push words 5-6 hold the 64-bit track table address.
+// Entry k (16 bytes at table + 16*k) is {bitmap_lo, bitmap_hi, base_byte_offset, tracked_bytes}.
+// Verified against spv_df673177243d1173_r709.spvasm:
+//   buffers[2] -> +32 (%5341), buffers[3] -> +48 (%5524), buffers[4] -> +64 (%5988).
+layout(buffer_reference, std430, buffer_reference_align = 16) buffer TrackEntry { uvec4 e; };
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer TrackWord { uint w; };
+
+uvec2 addOffset(uvec2 a, uint o) {
+	const uint lo = a.x + o;
+	return uvec2(lo, a.y + (lo < a.x ? 1u : 0u));
+}
+
+void markDwordWithEntry(uvec4 e, uint idx, uint buf_len) {
+	if (idx >= buf_len) return;
+	const uint off = e.z + (idx << 2u);
+	if (off >= e.w) return;
+	const uint bit = 1u << ((off >> 2u) & 31u);
+	TrackWord word = TrackWord(addOffset(e.xy, (off >> 7u) << 2u));
+	if ((word.w & bit) != bit) atomicOr(word.w, bit);
+}
+
+const uint CAP  = 536870848u;   // dword load hardware-bounds guard
+const uint BCAP = 2147483392u;  // byte-address guard
+const float FLT_MIN = 1.17549435e-38;
+
+#define BIDX(a, base) (min(((a) >= (base)) ? (a) : BCAP, BCAP) >> 2u)
+
+// Workgroup-level wave64 compaction scratch (2 warps of 32 lanes on NVIDIA).
+shared uint sh_sg_cnt[2];
+shared uint sh_base;
+
+// Denormal flush to signed zero (matches translator's FTZ before transcendental/compare ops).
+float flushf(float x) {
+	uint u = floatBitsToUint(x);
+	return uintBitsToFloat((u & 0x7f800000u) == 0u ? (u & 0x80000000u) : u);
+}
+
+// RDNA2 V_MIN_F32 / V_MAX_F32: signed-zero tie-break + NMin/NMax.
+float gmin(float a, float b) {
+	uint ua = floatBitsToUint(a), ub = floatBitsToUint(b);
+	return ((ua | ub) & 0x7fffffffu) == 0u ? uintBitsToFloat(ua | ub) : nmin(a, b);
+}
+float gmax(float a, float b) {
+	uint ua = floatBitsToUint(a), ub = floatBitsToUint(b);
+	return ((ua | ub) & 0x7fffffffu) == 0u ? uintBitsToFloat(ua & ub) : nmax(a, b);
+}
+
+// RDNA2 V_FRACT_F32: fract clamped below 1.0 (0x3f7fffff = 0.99999994).
+float gfract(float x) {
+	float r = fract(x);
+	return r > 0.99999994 ? 0.99999994 : r;
+}
+
+// RDNA2 V_COS_F32 / V_SIN_F32: 2*pi-scaled trig matching SPIR-V L813-838.
+float gcos(float x) {
+	return cos(fract(x) * 6.28318548);
+}
+float gsin(float x) {
+	float fx = ((floatBitsToUint(x) & 0x7fffffffu) == 0u) ? x : fract(x);
+	return sin(fx * 6.28318548);
+}
+
+// RDNA2 V_CVT_I32_F32: saturating float->int32 with NaN->0 (matching SPIR-V L3050-3100).
+int cvti(float x) {
+	bool n  = isnan(x);
+	bool lo = x <= -2.14748365e+09;
+	bool hi = x >=  2.14748365e+09;
+	float t = n ? 0.0 : (hi ? 2.14748352e+09 : (lo ? -2.14748365e+09 : trunc(x)));
+	uint r  = uint(int(t));
+	return int(n ? 0u : (lo ? 0x80000000u : (hi ? 0x7fffffffu : r)));
+}
+
+// RDNA2 V_CVT_U32_F32: saturating float->uint32 with NaN/<=0 -> 0 (matching SPIR-V L4854-4870).
+uint cvtu(float x) {
+	bool big = x >= 4.2949673e+09;
+	float t  = (isnan(x) || x <= 0.0) ? 0.0 : trunc(x);
+	return big ? 0xffffffffu : uint(big ? 4.29496704e+09 : t);
+}
+
+void main() {
+	const uint lid = gl_LocalInvocationIndex; // 0..63
+
+	// Decode push-constant offsets and strides once.
+	const uint pw0     = vsharp.w[0];
+	const uint off0    = pw0 & 255u;
+	const uint cb      = ((pw0 >> 8u) & 255u) >> 2u;
+	const uint off2    = (pw0 >> 16u) & 255u;
+	const uint off3    = (pw0 >> 24u) & 255u;
+	const uint off4    = vsharp.w[1] & 255u;
+	const uint stride3 = (vsharp.w[3] >> 16u) & 16383u;
+	const uint stride4 = vsharp.w[4] & 16383u;
+	const uvec2 track_table = uvec2(vsharp.w[5], vsharp.w[6]);
+	const bool track_on = (track_table.x | track_table.y) != 0u;
+
+#define CB(i)  (uniform_buffers[0].d[(i) + cb])
+#define CBF(i) uintBitsToFloat(CB(i))
+
+	// ---- 0x0004..0x0094: Tile coordinates, clamped pixel coords, and depth early-out ----
+	const uint idx0 = gl_WorkGroupID.x + (off0 >> 2u);
+	const uint tile = (idx0 < CAP) ? buffers[0].d[min(idx0, CAP)] : 0u;
+	const uint max_x = CB(50u);
+	const uint max_y = CB(51u);
+	const uint px = min(max_x, ((tile & 0xffffu) << 3u) + (lid & 7u));
+	const uint py = min(max_y, ((tile >> 16u) << 3u) + (lid >> 3u));
+
+	const float depth = texelFetch(image_3[0], ivec2(int(px), int(py)), 0).x;
+
+	// Outputs carried to the wave64 compaction & store tail (default 0 for sky pixels).
+	uint out_ao_u   = 0u; // v14
+	uint out_emit   = 0u; // v13 (1 if appending ray to buffers[3])
+	uint out_valid  = 0u; // v15 (1 if writing non-zero entry to buffers[4])
+	uint out_r0     = 0u; // v0
+	uint out_r1     = 0u; // v1
+	uint out_r2     = 0u; // v2
+	uint out_r3     = 0u; // v3
+
+	// 0x0090: V_CMPX_NEQ_F32(0, depth) -> unordered abs(depth) >= FLT_MIN
+	if (!(abs(depth) < FLT_MIN)) {
+		// ---- 0x0098..0x0170: Blue-noise fetch & hemisphere direction sampling ----
+		const float bn_off  = CBF(48u); // s46
+		const uint  bn_mask = CB(49u) - 1u;
+		const float mix_thr = CBF(76u); // s3
+		const uint  smode   = CB(53u);  // s50
+
+		const vec4 bn = texelFetch(image_3[1], ivec2(int(px & bn_mask), int(py & bn_mask)), 0);
+		precise float u0 = gfract(bn_off + bn.x);
+		precise float u1 = gfract(bn_off + bn.y);
+		precise float u2 = gfract(bn_off + bn.z);
+
+		// 0x0108..0x011c: select cosine-weighted vs uniform hemisphere sampling
+		uint sample_cos = (smode == 2u) ? ((flushf(mix_thr) < flushf(u0)) ? 0u : 1u) : smode;
+		precise float hx, hy, hz;
+		if (sample_cos != 0u) {
+			precise float r = sqrt(flushf(u2));
+			hx = gcos(u1) * r;
+			hy = gsin(u1) * r;
+			precise float t = fma(hy, -hy, (-hx) * hx);
+			hz = sqrt(flushf(1.0 + t));
+		} else {
+			precise float r = sqrt(flushf(1.0 - u2));
+			hx = gcos(u1) * r;
+			hy = gsin(u1) * r;
+			hz = u2;
+		}
+
+		// ---- 0x0174..0x0280: Normal fetch & octahedral decode ----
+		const vec2 n_enc = texelFetch(image_3[2], ivec2(int(px), int(py)), 0).xy;
+		precise float nx_u, ny_u, nz_u;
+		{
+			precise float e1 = fma(2.0, n_enc.y, -1.0); // v8
+			bool cx = flushf(0.5) <= flushf(n_enc.x);
+			precise float e0 = fma(2.0, n_enc.x, -1.0); // v7
+			precise float t0 = 1.0 + (-abs(e1));
+			precise float w0 = cx ? t0 : -t0;
+			precise float t1 = -1.0 + abs(e0);
+			bool cy = flushf(0.5) <= flushf(n_enc.y);
+			precise float w1 = cy ? -t1 : t1;
+			bool cz = flushf(-abs(e1)) < flushf(t1);
+			nz_u = (-abs(e1)) + (-t1);
+			nx_u = cz ? w0 : e0;
+			ny_u = cz ? w1 : e1;
+		}
+		precise float n_len2 = fma(nz_u, nz_u, fma(ny_u, ny_u, nx_u * nx_u));
+		precise float n_rsq  = inversesqrt(flushf(n_len2));
+		precise float nz = n_rsq * nz_u; // v9
+		precise float ny = n_rsq * ny_u; // v7
+		precise float nx = n_rsq * nx_u; // v8
+
+		// ---- 0x0284..0x0360: Orthonormal basis (Duff) -> world ray direction (rx, ry, rz) ----
+		precise float rx, ry, rz;
+		{
+			bool cpos = flushf(0.00999999978) <= flushf(nz);
+			precise float ny2 = ny * ny;
+			precise float sgn = cpos ? 1.0 : -1.0;
+			precise float a10 = cpos ? -nx : nx;
+			precise float a1  = cpos ? hx : -hx;
+			precise float d11 = fma(n_rsq, nz_u, sgn);
+			precise float r23 = 1.0 / flushf(-d11);
+			precise float r21 = (cpos ? r23 : -r23) * hx;
+			precise float d28 = fma(hy, -ny, hz * nz);
+			rz = fma(hx, a10, d28); // v10
+			precise float d24 = fma(r23, ny2, sgn);
+			precise float b23 = (r23 * nx) * ny;
+			precise float d29 = fma(d24, hy, hz * ny);
+			precise float d30 = fma(nx, r21, hz);
+			precise float d12 = fma(b23, hy, hx);
+			ry = fma(a1, b23, d29); // v11
+			rx = fma(d30, nx, d12); // v12
+		}
+
+		// ---- 0x0194..0x04f0: World position reconstruction & screen-space ray setup ----
+		const float hiz_w_f = float(CB(70u)); // v13 (s40)
+		const float hiz_h_f = float(CB(71u)); // v2  (s41)
+		const float proj_a  = CBF(60u);       // s30
+		const float proj_b  = CBF(61u);       // s31
+		const float max_len = CBF(65u);       // s32
+
+		// Workgroup-uniform Hi-Z cell-crossing epsilon (0x0204..0x0210).
+		precise float hiz_max = gmax(hiz_w_f, hiz_h_f);
+		precise float hiz_eps = uintBitsToFloat(floatBitsToUint(hiz_max) + 1u) - hiz_max; // v15
+		precise float hiz_1pe = 1.0 + hiz_eps;                                            // v34
+
+		// View-space ray origin & direction + screen-space DDA parameters.
+		precise float orig_z;    // v14
+		precise float rcp_rdz;   // v15
+		precise float ray_x;     // v31
+		precise float ray_y;     // v29
+		precise float ray_z;     // v19
+		precise float dir_x;     // v17
+		precise float dir_y;     // v1
+		precise float dir_z;     // v21
+		precise float cell_ox;   // v20
+		precise float cell_oy;   // v18
+		{
+			// Pixel NDC from checkerboard subpixel phase (0x02dc..0x0390).
+			const uint  cb_phase = CB(75u); // s49
+			const uint  u54      = CB(54u); // vcc_hi (used as both uint and float!)
+			const float f54      = uintBitsToFloat(u54);
+			const float inv_w    = CBF(58u); // s28
+			const float inv_h    = CBF(59u); // s29
+
+			const uint y2 = (py << 1u) + bitfieldExtract(cb_phase, 1, 1);
+			const uint x2 = (px << 1u) + (cb_phase & 1u);
+			precise float ndc_y = -1.0 + fma(2.0, inv_h * float(y2), inv_h); // v20
+			precise float jitter = fma(f54, float((u54 + y2) & 1u), -0.5 * f54);
+			precise float ndc_x = fma(2.0, fma(inv_w, 0.5 + float(x2), jitter), -1.0); // v23
+
+			// World position via inverse view-projection (s4..s19 = CB(0..15)).
+			precise float wp_w = fma(CBF(12u), ndc_x, fma(-ndc_y, CBF(13u), fma(depth, CBF(14u), CBF(15u))));
+			precise float wp_x = fma(CBF(0u),  ndc_x, fma(-ndc_y, CBF(1u),  fma(depth, CBF(2u),  CBF(3u))));
+			precise float wp_y = fma(CBF(4u),  ndc_x, fma(-ndc_y, CBF(5u),  fma(depth, CBF(6u),  CBF(7u))));
+			precise float wp_z = fma(CBF(8u),  ndc_x, fma(-ndc_y, CBF(9u),  fma(depth, CBF(10u), CBF(11u))));
+
+			// Transform ray direction by 3x3 view matrix (s20..s27 = CB(16..23), s36..s39 = CB(24..27)).
+			precise float vd_x = fma(CBF(16u), rx, fma(CBF(17u), ry, CBF(18u) * rz)); // v1
+			precise float vd_y = fma(CBF(20u), rx, fma(CBF(21u), ry, CBF(22u) * rz)); // v16
+			precise float vd_z = fma(CBF(24u), rx, fma(CBF(25u), ry, CBF(26u) * rz)); // v19
+
+			precise float rcp_w = 1.0 / flushf(wp_w);
+			precise float dcx = fma(-rcp_w, wp_x, CBF(72u)); // s42
+			precise float dcy = fma(-rcp_w, wp_y, CBF(73u)); // s43
+			precise float dcz = fma(-rcp_w, wp_z, CBF(74u)); // s48
+			precise float cam_dist = sqrt(flushf(fma(dcz, dcz, fma(dcy, dcy, dcx * dcx))));
+			precise float n_bias = 0.00100000005 * gmax(1.0, cam_dist); // 0x3a83126f
+
+			precise float p_x = fma(n_bias, nx, rcp_w * wp_x); // v18
+			precise float p_y = fma(n_bias, ny, rcp_w * wp_y); // v21
+			precise float p_z = fma(n_bias, nz, rcp_w * wp_z); // v25
+
+			// View-space ray origin (0x0430..0x0464).
+			orig_z = fma(CBF(24u), p_x, fma(CBF(25u), p_y, fma(CBF(26u), p_z, CBF(27u)))); // v14
+			precise float orig_x = fma(CBF(16u), p_x, fma(CBF(17u), p_y, fma(CBF(18u), p_z, CBF(19u)))); // v25
+			precise float orig_y = fma(CBF(20u), p_x, fma(CBF(21u), p_y, fma(CBF(22u), p_z, CBF(23u)))); // v26
+
+			// Normalize view-space ray direction length scale (0x03bc..0x0408).
+			precise float vd_rsq = inversesqrt(flushf(fma(vd_z, vd_z, fma(vd_y, vd_y, vd_x * vd_x))));
+
+			// Project ray origin and ray endpoint into Hi-Z screen space (0x046c..0x04f0).
+			precise float s_fwd = vd_rsq * orig_z;    // v23
+			precise float s_neg = (-orig_z) * vd_rsq; // v24
+			precise float rcp_nz = 1.0 / flushf(-orig_z); // v17
+			precise float half_ny = -0.5 * orig_y;        // v22
+
+			precise float end_z_den = fma(s_fwd, vd_z, -orig_z); // v23
+			precise float end_x_num = fma(s_neg, vd_x, orig_x);  // v1
+			precise float end_y_num = fma(-s_neg, vd_y, -orig_y) * 0.5; // v26 (.omod(3))
+			precise float rcp_ez = 1.0 / flushf(end_z_den);      // v21
+
+			const float hiz_sx = CBF(62u); // s52
+			const float hiz_sy = CBF(63u); // s53
+
+			precise float z0 = fma(proj_a, rcp_nz, proj_b); // v22
+			ray_x = fma((orig_x * rcp_nz) * hiz_w_f, hiz_sx, hiz_w_f) * 0.5; // v31 (.omod(3))
+			ray_y = hiz_h_f * fma(half_ny * rcp_nz, hiz_sy, 0.5);            // v29
+
+			precise float end_x_h = fma((end_x_num * rcp_ez) * hiz_w_f, hiz_sx, hiz_w_f); // v18
+			precise float end_y_h = fma(end_y_num * rcp_ez, hiz_sy, 0.5);                 // v17
+			dir_y = fma(hiz_h_f, end_y_h, -ray_y);  // v1
+			dir_x = fma(0.5, end_x_h, -ray_x);      // v17
+
+			precise float rcp_ay = 1.0 / flushf(abs(dir_y)); // v25
+			precise float rcp_ax = 1.0 / flushf(abs(dir_x)); // v26
+			cell_oy = (flushf(0.0) <= flushf(dir_y)) ? hiz_1pe : -hiz_eps; // v18
+			cell_ox = (flushf(0.0) <= flushf(dir_x)) ? hiz_1pe : -hiz_eps; // v20
+			precise float step0 = gmin(rcp_ax, rcp_ay); // v27
+
+			// Advance start by 1 pixel along dominant axis & compute ray_z / dir_z / rcp_rdz (0x0524..0x0558).
+			precise float end_vz = fma(max_len, vd_z, orig_z); // v15
+			ray_x = fma(step0, dir_x, ray_x);
+			ray_y = fma(step0, dir_y, ray_y);
+			rcp_rdz = 1.0 / flushf(orig_z - end_vz);           // v15
+			dir_z = fma(proj_a, rcp_ez, proj_b - z0);          // v21
+			ray_z = fma(dir_z, step0, z0);                     // v19
+		}
+
+		// ---- 0x055c..0x06d8: Hi-Z Screen-Space Raymarch (up to 24 iterations) ----
+		precise float z_far_off = 100000.0 * dir_z; // v22
+		precise float rcp_dz    = 1.0 / flushf(dir_z); // v23
+		int  mip  = 0;   // v0
+		uint iter = 0u;  // s47 / v24
+		uint exceeded_max_t = 0u; // v35
+
+		for (; iter < 24u && mip >= 0; iter++) {
+			const uint mip_exp = uint(mip) << 23u;
+			int mip_delta = -1;
+			precise float z_next = ray_z;
+
+			precise float scale_dn = uintBitsToFloat(0x3f800000u - mip_exp);
+			precise float cx = scale_dn * ray_x;
+			precise float cy = scale_dn * ray_y;
+			const int ix = cvti(cx);
+			const int iy = cvti(cy);
+			precise float x_out = cx;
+			precise float y_out = cy;
+
+			const float hiz_z = texelFetch(image_3[3], ivec2(ix, iy), mip).x;
+			if (flushf(ray_z) > flushf(hiz_z)) {
+				precise float dx_mip = scale_dn * dir_x;
+				precise float dy_mip = scale_dn * dir_y;
+				precise float z_far  = ray_z + z_far_off;
+				precise float t_z    = rcp_dz * (hiz_z - ray_z);
+				bool t_neg = flushf(0.0) > flushf(t_z);
+				precise float t_step = t_neg ? 100000.0 : t_z;
+				z_next = t_neg ? z_far : hiz_z;
+				y_out  = fma(t_step, dy_mip, cy);
+				x_out  = fma(t_step, dx_mip, cx);
+				if (iy != cvti(y_out) || ix != cvti(x_out)) {
+					precise float tx_num = (cell_ox - cx) + trunc(cx);
+					precise float ty_num = (cell_oy - cy) + trunc(cy);
+					precise float t_x    = (1.0 / flushf(dx_mip)) * tx_num;
+					precise float t_y    = (1.0 / flushf(dy_mip)) * ty_num;
+					precise float t_cell = gmin(t_x, t_y);
+					mip_delta = 1;
+					x_out  = fma(dx_mip, t_cell, cx);
+					y_out  = fma(dy_mip, t_cell, cy);
+					z_next = fma(dir_z,  t_cell, ray_z);
+				}
+			}
+
+			precise float scale_up = uintBitsToFloat(0x3f800000u + mip_exp);
+			precise float rcp_zd   = 1.0 / flushf(z_next - proj_b);
+			ray_z = z_next;
+			ray_x = scale_up * x_out;
+			ray_y = scale_up * y_out;
+			mip = min(10, mip + mip_delta);
+
+			precise float t_ray = rcp_rdz * fma(proj_a, rcp_zd, orig_z);
+			bool x_lt_w = flushf(ray_x) < flushf(hiz_w_f);
+			bool y_lt_h = flushf(ray_y) < flushf(hiz_h_f);
+			bool xy_gt0 = flushf(0.0) < flushf(gmin(ray_x, ray_y));
+			bool t_ge1  = flushf(1.0) <= flushf(t_ray);
+			exceeded_max_t = t_ge1 ? 1u : 0u;
+			if (!(xy_gt0 && x_lt_w && y_lt_h && !t_ge1)) {
+				mip = -1;
+			}
+		}
+
+		// ---- 0x06d8..0x08f0: Hit/miss classification, Russian roulette, and AO resolve ----
+		const float hit_hiz_z = texelFetch(image_3[3], ivec2(int(cvtu(ray_x)), int(cvtu(ray_y))), 0).x;
+
+		precise float rcp_zsub   = 1.0 / flushf(ray_z - proj_b);
+		precise float rcp_maxlen = 1.0 / flushf(max_len);
+		precise float hit_dist   = (max_len * rcp_rdz) * fma(proj_a, rcp_zsub, orig_z); // v3
+		precise float dist_98    = 0.980000019 * hit_dist;                              // v15
+
+		bool in_bounds = (flushf(0.0) < flushf(gmin(ray_x, ray_y))) &&
+		                 (flushf(ray_x) < flushf(hiz_w_f)) &&
+		                 (flushf(ray_y) < flushf(hiz_h_f));
+		uint miss_flag = ((iter == 24u || !in_bounds) ? 1u : 0u) | exceeded_max_t;
+
+		precise float lin_depth  = proj_a * (1.0 / flushf(depth - proj_b));
+		const float bias_dist  = CBF(66u); // s8
+		const float thick_scl  = CBF(67u); // s9
+		const float rr_thresh  = CBF(69u); // vcc_lo
+
+		bool near_cam = flushf(lin_depth) < flushf(max_len + bias_dist); // s10
+		precise float rr_rand = gfract(bn_off + bn.w);
+		precise float rr_prob = (!(hit_dist <= -FLT_MIN)) ? (rcp_maxlen * dist_98) : 1.0;
+		bool rr_pass = flushf(rr_thresh) < flushf(rr_rand * rr_prob);    // s4
+
+		precise float hiz_lin  = proj_a * (1.0 / flushf(hit_hiz_z - proj_b));
+		precise float z_err    = fma(proj_a, rcp_zsub, -hiz_lin);
+		precise float thick_lm = thick_scl * sqrt(flushf(hiz_lin));
+		bool within_thick = !(flushf(abs(z_err)) > flushf(thick_lm)); // V_CMP_NGT_F32
+
+		uint hit_or_maxt = ((miss_flag == 0u && within_thick) ? 1u : 0u) | exceeded_max_t;
+		bool unresolved  = (hit_or_maxt == 0u); // s8
+		bool rt_branch   = unresolved && near_cam; // s10
+
+		if (rt_branch) {
+			out_ao_u = 0u;
+			if (!rr_pass) {
+				out_emit  = 1u;
+				out_valid = 1u;
+				uint h16  = packHalf2x16(vec2(dist_98, 0.0)) & 0xffffu;
+				out_r0    = (h16 >> 8u) << 24u;
+			}
+		} else {
+			out_valid = 1u;
+			const float ao_pow   = CBF(77u); // s8
+			const float ao_scale = CBF(78u); // s9
+			const float ao_min   = CBF(79u); // s4
+			uint miss_ao = (unresolved ? 1u : 0u) | exceeded_max_t;
+			precise float d_ao = (miss_ao == 0u) ? hit_dist : -1.0;
+			precise float t_ao = (!(d_ao <= -FLT_MIN)) ? (d_ao * rcp_maxlen) : 1.0;
+			precise float v_ao = exp2(abs(ao_pow) * log2(flushf(abs(ao_scale * t_ao))));
+			out_ao_u = floatBitsToUint(clamp(gmax(ao_min, v_ao), 0.0, 1.0));
+		}
+
+		// ---- 0x08f4..0x0a6c: Pack ray/surface payload (v0, v1, v2, v3) ----
+		if (out_valid != 0u) {
+			// Packed 10:10:10 ray direction (out_r2).
+			precise float f_rx = clamp(fma(0.5, rx, 0.5), 0.0, 1.0);
+			precise float f_ry = clamp(fma(0.5, ry, 0.5), 0.0, 1.0);
+			precise float f_rz = clamp(fma(0.5, rz, 0.5), 0.0, 1.0);
+			uint q_rx = cvtu(fma(1023.0, f_rx, 0.5));
+			uint q_ry = cvtu(fma(1023.0, f_ry, 0.5));
+			uint q_rz = cvtu(fma(1023.0, f_rz, 0.5));
+			out_r2 = (q_rz << 20u) | ((q_ry << 10u) | q_rx);
+
+			// Packed 24-bit depth + optional fp16 hi byte in bits 31..24 (out_r0).
+			out_r0 = cvtu(16777215.0 * depth) | out_r0;
+
+			// Packed 12:12 pixel coordinates (out_r1).
+			out_r1 = (px & 0xfffu) | ((py << 12u) & 0x00fff000u);
+
+			// Packed 11:11 octahedral normal + 10-bit fp16 PDF (out_r3).
+			precise float ndotl = clamp(fma(rz, nz, fma(ny, ry, nx * rx)), 0.0, 1.0);
+			float mix_w = (smode == 2u) ? mix_thr : ((smode == 0u) ? 0.0 : 1.0);
+			precise float pdf_f = fma(0.318309873, ndotl, -0.159154937);
+			uint pdf_h16 = packHalf2x16(vec2(fma(mix_w, pdf_f, 0.159154937), 0.0)) & 0xffffu;
+			uint pdf_top = (pdf_h16 + 16u) << 17u;
+
+			precise float inv_l1 = 1.0 / flushf((abs(nx) + abs(ny)) + abs(nz));
+			precise float oy = inv_l1 * ny;
+			precise float ox = inv_l1 * nx;
+			precise float fy_n = fma(abs(inv_l1), abs(nx), -1.0);
+			precise float fx_n = fma(abs(inv_l1), abs(ny), -1.0);
+			precise float oy_w = (flushf(0.0) <= flushf(oy)) ? -fy_n : fy_n;
+			precise float ox_w = (flushf(0.0) <= flushf(ox)) ? -fx_n : fx_n;
+			bool nz_neg = flushf(0.0) > flushf(nz);
+			precise float ey = nz_neg ? oy_w : oy;
+			precise float ex = nz_neg ? ox_w : ox;
+			uint ey_h16 = packHalf2x16(vec2(fma(0.5, ey, 0.5), 0.0)) & 0xffffu;
+			uint ex_h16 = packHalf2x16(vec2(fma(0.5, ex, 0.5), 0.0)) & 0xffffu;
+			uint p_ex   = (ex_h16 + 8u) >> 4u;
+			uint p_ey   = ((ey_h16 + 8u) << 7u) & 0x003ff800u;
+			out_r3 = (pdf_top & 0xffc00000u) | ((p_ex & 0x7ffu) | p_ey);
+		}
+	}
+
+	// ---- 0x0a6c..0x0b2c: Wave64 prefix sum, atomic append, and compacted ray store ----
+	const bool emit = (out_emit != 0u);
+	const uvec4 ballot = subgroupBallot(emit);
+	const uint lane_ex = subgroupBallotExclusiveBitCount(ballot);
+	const uint sg_cnt  = subgroupBallotBitCount(ballot);
+	if (gl_SubgroupInvocationID == 0u) {
+		sh_sg_cnt[gl_SubgroupID] = sg_cnt;
+	}
+	barrier();
+
+	if (lid == 0u) {
+		const uint total = (gl_NumSubgroups > 1u) ? (sh_sg_cnt[0] + sh_sg_cnt[1]) : sh_sg_cnt[0];
+		const uint idx2  = min(off2, BCAP) >> 2u;
+		uint base_off = 0u;
+		const uint len2 = uint(buffers[2].d.length());
+		if (idx2 < len2) {
+			base_off = atomicAdd(buffers[2].d[idx2], total);
+			if (track_on) {
+				const uvec4 e2 = TrackEntry(addOffset(track_table, 32u)).e;
+				if ((e2.x | e2.y) != 0u) markDwordWithEntry(e2, idx2, len2);
+			}
+		}
+		sh_base = base_off;
+	}
+	barrier();
+
+	if (emit) {
+		const uint ray_idx  = sh_base + ((gl_SubgroupID != 0u) ? sh_sg_cnt[0] : 0u) + lane_ex;
+		const uint byte_off = ray_idx * stride3;
+		const uint i0 = BIDX(byte_off + off3, off3);
+		const uint i1 = BIDX((byte_off + 4u) + off3, off3);
+		const uint i2 = BIDX((byte_off + 8u) + off3, off3);
+		const uint i3 = BIDX((byte_off + 12u) + off3, off3);
+		buffers[3].d[i0] = out_r0;
+		buffers[3].d[i1] = out_r1;
+		buffers[3].d[i2] = out_r2;
+		buffers[3].d[i3] = out_r3;
+		if (track_on) {
+			const uvec4 e3 = TrackEntry(addOffset(track_table, 48u)).e;
+			if ((e3.x | e3.y) != 0u) {
+				const uint len3 = uint(buffers[3].d.length());
+				markDwordWithEntry(e3, i0, len3);
+				markDwordWithEntry(e3, i1, len3);
+				markDwordWithEntry(e3, i2, len3);
+				markDwordWithEntry(e3, i3, len3);
+			}
+		}
+	}
+
+	// ---- 0x0b2c..0x0b7c: Per-pixel ray buffer store (buffers[4]) and AO image store (image_31[0]) ----
+	{
+		const uint pix_idx  = px + max_x * py;
+		const uint byte_off = pix_idx * stride4;
+		const uint j0 = BIDX(byte_off + off4, off4);
+		const uint j1 = BIDX((byte_off + 4u) + off4, off4);
+		const uint j2 = BIDX((byte_off + 8u) + off4, off4);
+		const bool valid = (out_valid != 0u);
+		buffers[4].d[j0] = valid ? floatBitsToUint(depth) : 0u;
+		buffers[4].d[j1] = valid ? out_r2 : 0u;
+		buffers[4].d[j2] = valid ? out_r3 : 0u;
+		if (track_on) {
+			const uvec4 e4 = TrackEntry(addOffset(track_table, 64u)).e;
+			if ((e4.x | e4.y) != 0u) {
+				const uint len4 = uint(buffers[4].d.length());
+				markDwordWithEntry(e4, j0, len4);
+				markDwordWithEntry(e4, j1, len4);
+				markDwordWithEntry(e4, j2, len4);
+			}
+		}
+	}
+
+	imageStore(image_31[0], ivec2(int(px), int(py)), vec4(uintBitsToFloat(out_ao_u), 0.0, 0.0, 0.0));
+}

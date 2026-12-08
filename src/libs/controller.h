@@ -87,6 +87,20 @@ enum class Setting { SpeakerVolume, VibrationIntensity, TriggerEffectIntensity }
 void  CycleSetting(Setting setting);
 float GetSettingScale(Setting setting);
 
+bool PadTraceEnabled();
+void PadTraceVibrationMode(int mode);
+void PadTraceTiltCorrection(bool enabled);
+void PadTraceWeakWhileMic(bool enabled);
+void PadTraceAudioPortEvent(int type, bool opened, uint32_t samples_num, uint32_t freq,
+                            int channels_num);
+// route: 0=dropped, 1=dualsense, 2=main_fallback, 3=rumble_fallback
+void PadTraceAudioPortBlock(int type, uint32_t frames, uint32_t freq, uint32_t channels,
+                            float peak, int route);
+// Fallback for non-DualSense pads: downmix an AudioOut VIBRATION block to two-motor rumble.
+bool SubmitAudioHaptics(const void* data, uint32_t frames, uint32_t channels, bool is_float,
+                        uint32_t freq, const int* volume, float gain,
+                        const float* gains = nullptr);
+
 int PadCheckHandle(int handle);
 
 int KYTY_SYSV_ABI PadInit();

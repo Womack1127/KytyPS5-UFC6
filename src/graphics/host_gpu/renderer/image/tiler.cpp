@@ -5,6 +5,7 @@
 #include "common/switches.h"
 #include "gpu_tiler_shaders/gpu_tiler_demote_d16_spv.h"
 #include "graphics/host_gpu/handleRegistry.h"
+#include "graphics/host_gpu/portability.h"
 #include "gpu_tiler_shaders/gpu_tiler_depth_spv.h"
 #include "gpu_tiler_shaders/gpu_tiler_promote_d16_spv.h"
 #include "gpu_tiler_shaders/gpu_tiler_prt_3d_spv.h"
@@ -15,6 +16,9 @@
 #include "gpu_tiler_shaders/gpu_tiler_standard4_spv.h"
 #include "gpu_tiler_shaders/gpu_tiler_standard64_3d_spv.h"
 #include "gpu_tiler_shaders/gpu_tiler_standard64_spv.h"
+#include "gpu_tiler_shaders/gpu_tiler_standard256_direct_spv.h"
+#include "gpu_tiler_shaders/gpu_tiler_standard4_direct_spv.h"
+#include "gpu_tiler_shaders/gpu_tiler_standard64_direct_spv.h"
 #include "gpu_tiler_shaders/gpu_tiler_color_transform_spv.h"
 #include "graphics/host_gpu/graphicContext.h"
 #include "graphics/host_gpu/renderer/cache/streamBuffer.h"
@@ -22,6 +26,7 @@
 #include "graphics/host_gpu/renderer/debug.h"
 #include "graphics/host_gpu/renderer/gpuZones.h"
 #include "graphics/host_gpu/renderer/image/image.h"
+#include "graphics/host_gpu/renderer/image/imageView.h"
 
 #include <algorithm>
 #include <array>
@@ -42,6 +47,25 @@ void NoteGpuOp(const char* what, uint64_t key, uint64_t handle0, uint64_t offset
 
 
 namespace Libs::Graphics {
+
+namespace {
+constexpr auto kTilerBufferStages = vk::PipelineStageFlagBits::eDrawIndirect |
+                                    vk::PipelineStageFlagBits::eAllGraphics |
+                                    vk::PipelineStageFlagBits::eComputeShader |
+                                    vk::PipelineStageFlagBits::eTransfer;
+
+bool TilerBarrierNarrowOn() {
+	static const bool enabled = [] {
+		const char* text = KYTY_GETENV("KYTY_TILER_BARRIER_NARROW");
+		return text != nullptr && text[0] == '1';
+	}();
+	if (!enabled || !Portability::Allow(Portability::Switch::TilerBarrierNarrow)) {
+		return false;
+	}
+	static FileSwitch off(KYTY_GETENV("KYTY_TILER_BARRIER_NARROW_OFF_FILE"), "tiler-barrier");
+	return !off.Exists();
+}
+} // namespace
 
 // Scratch buffers live through their scheduler tick. Creating and freeing one per upload made VMA
 // ask the driver for the memory budget (a kernel call) every few uploads: on Astro Bot's Sky
@@ -142,6 +166,17 @@ TileManager::TileManager(GraphicContext& graphics, CommandScheduler& scheduler,
 	RequireVulkanSuccess(
 	    m_graphics.device.createPipelineLayout(&layout_info, nullptr, &m_pipeline_layout),
 	    "create TileManager pipeline layout");
+
+	auto direct_bindings = bindings;
+	direct_bindings[1].descriptorType = vk::DescriptorType::eStorageImage;
+	descriptor_info.pBindings         = direct_bindings.data();
+	RequireVulkanSuccess(m_graphics.device.createDescriptorSetLayout(
+	                         &descriptor_info, nullptr, &m_direct_descriptor_layout),
+	                     "create TileManager direct descriptor layout");
+	layout_info.pSetLayouts = &m_direct_descriptor_layout;
+	RequireVulkanSuccess(
+	    m_graphics.device.createPipelineLayout(&layout_info, nullptr, &m_direct_pipeline_layout),
+	    "create TileManager direct pipeline layout");
 }
 
 TileManager::~TileManager() {
@@ -164,6 +199,17 @@ TileManager::~TileManager() {
 	}
 	if (m_color_transform != nullptr) {
 		m_graphics.device.destroyPipeline(m_color_transform, nullptr);
+	}
+	for (auto pipeline: m_direct_pipelines) {
+		if (pipeline != nullptr) {
+			m_graphics.device.destroyPipeline(pipeline, nullptr);
+		}
+	}
+	if (m_direct_pipeline_layout != nullptr) {
+		m_graphics.device.destroyPipelineLayout(m_direct_pipeline_layout, nullptr);
+	}
+	if (m_direct_descriptor_layout != nullptr) {
+		m_graphics.device.destroyDescriptorSetLayout(m_direct_descriptor_layout, nullptr);
 	}
 	if (m_pipeline_layout != nullptr) {
 		m_graphics.device.destroyPipelineLayout(m_pipeline_layout, nullptr);
@@ -502,15 +548,31 @@ void TileManager::Record(vk::Buffer source, uint64_t source_offset,
 	barriers[2].offset        = dispatches.front().params_offset;
 	barriers[2].size =
 	    dispatches.back().params_offset - dispatches.front().params_offset + sizeof(Push);
-	command.pipelineBarrier(
-	    vk::PipelineStageFlagBits::eAllCommands | vk::PipelineStageFlagBits::eHost,
-	    vk::PipelineStageFlagBits::eComputeShader | vk::PipelineStageFlagBits::eTransfer, {}, 0,
-	    nullptr, 3, barriers, 0, nullptr);
+	const bool narrow = TilerBarrierNarrowOn();
+	if (narrow) {
+		barriers[0].srcAccessMask = vk::AccessFlagBits::eShaderWrite | vk::AccessFlagBits::eTransferWrite;
+		barriers[1].srcAccessMask = vk::AccessFlagBits::eShaderWrite | vk::AccessFlagBits::eTransferWrite;
+		const auto dst_stages = clear_target
+		                            ? (vk::PipelineStageFlagBits::eComputeShader |
+		                               vk::PipelineStageFlagBits::eTransfer)
+		                            : vk::PipelineStageFlags {vk::PipelineStageFlagBits::eComputeShader};
+		DrainStats::NoteBarrier("tiler", kTilerBufferStages, dst_stages);
+		command.pipelineBarrier(kTilerBufferStages, dst_stages, {}, 0, nullptr, 2, barriers, 0, nullptr);
+	} else {
+		DrainStats::NoteBarrier("tiler", vk::PipelineStageFlagBits::eAllCommands | vk::PipelineStageFlagBits::eHost,
+		                        vk::PipelineStageFlagBits::eComputeShader | vk::PipelineStageFlagBits::eTransfer);
+		command.pipelineBarrier(
+		    vk::PipelineStageFlagBits::eAllCommands | vk::PipelineStageFlagBits::eHost,
+		    vk::PipelineStageFlagBits::eComputeShader | vk::PipelineStageFlagBits::eTransfer, {}, 0,
+		    nullptr, 3, barriers, 0, nullptr);
+	}
 	if (clear_target) {
 		command.fillBuffer(target, target_offset, target_capacity, 0);
 		barriers[1].srcAccessMask = vk::AccessFlagBits::eTransferWrite;
 		barriers[1].dstAccessMask =
 		    vk::AccessFlagBits::eShaderRead | vk::AccessFlagBits::eShaderWrite;
+		DrainStats::NoteBarrier("tiler", vk::PipelineStageFlagBits::eTransfer,
+		                        vk::PipelineStageFlagBits::eComputeShader);
 		command.pipelineBarrier(vk::PipelineStageFlagBits::eTransfer,
 		                        vk::PipelineStageFlagBits::eComputeShader, {}, 0, nullptr, 1,
 		                        &barriers[1], 0, nullptr);
@@ -538,11 +600,190 @@ void TileManager::Record(vk::Buffer source, uint64_t source_offset,
 	}
 
 	barriers[1].srcAccessMask = vk::AccessFlagBits::eShaderWrite;
-	barriers[1].dstAccessMask =
-	    LaterAccessOr(LaterSite::Tiler, vk::AccessFlagBits::eTransferRead | vk::AccessFlagBits::eMemoryRead);
-	command.pipelineBarrier(vk::PipelineStageFlagBits::eComputeShader,
-	                        vk::PipelineStageFlagBits::eAllCommands, {}, 0, nullptr, 1,
-	                        &barriers[1], 0, nullptr);
+	if (narrow) {
+		const auto post_dst_stages =
+		    clear_target ? (vk::PipelineStageFlagBits::eTransfer | vk::PipelineStageFlagBits::eComputeShader)
+		                 : kTilerBufferStages;
+		barriers[1].dstAccessMask = LaterAccessOr(
+		    LaterSite::Tiler, clear_target ? (vk::AccessFlagBits::eTransferRead | vk::AccessFlagBits::eShaderRead)
+		                                   : (vk::AccessFlagBits::eTransferRead | vk::AccessFlagBits::eShaderRead |
+		                                      vk::AccessFlagBits::eUniformRead | vk::AccessFlagBits::eVertexAttributeRead |
+		                                      vk::AccessFlagBits::eIndexRead | vk::AccessFlagBits::eIndirectCommandRead));
+		command.pipelineBarrier(vk::PipelineStageFlagBits::eComputeShader, post_dst_stages, {}, 0,
+		                        nullptr, 1, &barriers[1], 0, nullptr);
+		DrainStats::NoteBarrier("tiler", vk::PipelineStageFlagBits::eComputeShader, post_dst_stages);
+	} else {
+		barriers[1].dstAccessMask =
+		    LaterAccessOr(LaterSite::Tiler, vk::AccessFlagBits::eTransferRead | vk::AccessFlagBits::eMemoryRead);
+		command.pipelineBarrier(vk::PipelineStageFlagBits::eComputeShader,
+		                        vk::PipelineStageFlagBits::eAllCommands, {}, 0, nullptr, 1,
+		                        &barriers[1], 0, nullptr);
+		DrainStats::NoteBarrier("tiler", vk::PipelineStageFlagBits::eComputeShader,
+		                        vk::PipelineStageFlagBits::eAllCommands);
+	}
+}
+
+vk::Pipeline TileManager::GetDirectPipeline(uint32_t family_slot, uint32_t element_index) {
+	const uint32_t slot = family_slot * BytesPerElementCount + element_index;
+	EXIT_IF(family_slot >= 3 || element_index >= BytesPerElementCount);
+	if (m_direct_pipelines[slot] != nullptr) {
+		return m_direct_pipelines[slot];
+	}
+	struct Shader {
+		const uint32_t* code;
+		size_t          words;
+	};
+	static constexpr std::array<Shader, 3> shaders {{
+	    {GPU_TILER_STANDARD256_DIRECT_SPV, std::size(GPU_TILER_STANDARD256_DIRECT_SPV)},
+	    {GPU_TILER_STANDARD4_DIRECT_SPV, std::size(GPU_TILER_STANDARD4_DIRECT_SPV)},
+	    {GPU_TILER_STANDARD64_DIRECT_SPV, std::size(GPU_TILER_STANDARD64_DIRECT_SPV)},
+	}};
+	const uint32_t                   value = 1u << element_index;
+	const vk::SpecializationMapEntry entry {0, 0, 4};
+	const vk::SpecializationInfo     specialization {1, &entry, sizeof(value), &value};
+	const auto module = CompileSPV({shaders[family_slot].code, shaders[family_slot].words},
+	                               m_graphics.device);
+	vk::PipelineShaderStageCreateInfo stage {};
+	stage.stage               = vk::ShaderStageFlagBits::eCompute;
+	stage.module              = module;
+	stage.pName               = "main";
+	stage.pSpecializationInfo = &specialization;
+	vk::ComputePipelineCreateInfo create {};
+	create.stage  = stage;
+	create.layout = m_direct_pipeline_layout;
+	const auto result = m_graphics.device.createComputePipelines(nullptr, 1, &create, nullptr,
+	                                                             &m_direct_pipelines[slot]);
+	m_graphics.device.destroyShaderModule(module, nullptr);
+	RequireVulkanSuccess(result, "create TileManager direct pipeline");
+	return m_direct_pipelines[slot];
+}
+
+bool TileManager::DetileDirectEnabled() noexcept {
+	static const bool enabled = [] {
+		const char* value = KYTY_GETENV("KYTY_DETILE_DIRECT");
+		return value != nullptr && value[0] == '1';
+	}();
+	// KYTY_DEBUG_AB=detiledirect: the copy path again in the ab=off windows.
+	static const bool ab = AbSelected("detiledirect");
+	return enabled && !(ab && AbFeatureOff());
+}
+
+bool TileManager::DetileToImage(Image& image, vk::Buffer tiled, uint64_t tiled_offset,
+                                uint64_t tiled_capacity, const GpuTileInfo& info,
+                                ColorTransform transform) {
+	if (!DetileDirectEnabled() || tiled == nullptr || image.backing.image == nullptr) {
+		return false;
+	}
+	const uint32_t family_slot = info.family == TileBlockFamily::Standard256B   ? 0u
+	                             : info.family == TileBlockFamily::Standard4KB  ? 1u
+	                             : info.family == TileBlockFamily::Standard64KB ? 2u
+	                                                                           : 3u;
+	const auto&    image_info  = image.info;
+	if (family_slot == 3u || info.depth != 1 || !std::has_single_bit(info.bytes_per_element) ||
+	    info.bytes_per_element > 16u || info.width != image_info.extent.width ||
+	    info.height != image_info.extent.height || image_info.IsVolume() || image_info.IsBlock() ||
+	    image_info.IsDepth() || image_info.resources.levels != 1 ||
+	    image_info.resources.layers != 1 || image_info.samples != 1 ||
+	    image.backing.samples != 1 ||
+	    !(image.backing.usage & vk::ImageUsageFlagBits::eStorage)) {
+		return false;
+	}
+	static constexpr std::array<vk::Format, BytesPerElementCount> raw_formats {
+	    vk::Format::eR8Uint, vk::Format::eR16Uint, vk::Format::eR32Uint, vk::Format::eR32G32Uint,
+	    vk::Format::eR32G32B32A32Uint};
+	const uint32_t element_index = std::countr_zero(info.bytes_per_element);
+	// FindView exits on an incompatible format: a host format of another texel size takes the copy.
+	if (!ImageViewOps::FormatsCompatible(image.backing.format, raw_formats[element_index])) {
+		return false;
+	}
+	ImageViewInfo  view_info {};
+	view_info.format = raw_formats[element_index];
+	view_info.usage  = vk::ImageUsageFlagBits::eStorage;
+	const auto view  = image.FindView(view_info);
+	if (!view) {
+		return false;
+	}
+	const auto&    limits = m_graphics.GetPhysicalDeviceProperties().limits;
+	const uint64_t descriptor_alignment =
+	    std::max<uint64_t>(limits.minStorageBufferOffsetAlignment, 4);
+	const uint64_t source_descriptor_offset = Common::AlignDown(tiled_offset, descriptor_alignment);
+	const uint64_t source_base              = tiled_offset - source_descriptor_offset;
+	const uint64_t source_range             = Common::AlignUp(source_base + tiled_capacity, 4);
+	if (source_range > limits.maxStorageBufferRange) {
+		return false;
+	}
+	// The stream parameters first: Map may submit the current tick when the ring wraps.
+	std::vector<Dispatch> dispatches;
+	Prepare(false, tiled_capacity, info.linear_offset + info.linear_size, {&info, 1}, source_base, 0,
+	        dispatches, transform);
+	EXIT_IF(dispatches.size() != 1);
+	const auto& dispatch = dispatches.front();
+
+	m_scheduler.EndRendering();
+	auto command = m_scheduler.Current().Handle();
+	GpuZones::Mark(command, DrainStats::Zone::Tiler);
+	vk::BufferMemoryBarrier barriers[2] {};
+	barriers[0].srcAccessMask       = vk::AccessFlagBits::eMemoryWrite | vk::AccessFlagBits::eHostWrite;
+	barriers[0].dstAccessMask       = vk::AccessFlagBits::eShaderRead;
+	barriers[0].srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+	barriers[0].dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+	barriers[0].buffer              = tiled;
+	barriers[0].offset              = tiled_offset;
+	barriers[0].size                = tiled_capacity;
+	barriers[1]                     = barriers[0];
+	barriers[1].srcAccessMask       = vk::AccessFlagBits::eHostWrite;
+	barriers[1].dstAccessMask       = vk::AccessFlagBits::eUniformRead;
+	barriers[1].buffer              = m_stream_buffer.Handle();
+	barriers[1].offset              = dispatch.params_offset;
+	barriers[1].size                = sizeof(Push);
+	if (TilerBarrierNarrowOn()) {
+		barriers[0].srcAccessMask = vk::AccessFlagBits::eShaderWrite | vk::AccessFlagBits::eTransferWrite;
+		DrainStats::NoteBarrier("tiler direct", kTilerBufferStages,
+		                        vk::PipelineStageFlagBits::eComputeShader);
+		command.pipelineBarrier(kTilerBufferStages, vk::PipelineStageFlagBits::eComputeShader, {}, 0,
+		                        nullptr, 1, barriers, 0, nullptr);
+	} else {
+		DrainStats::NoteBarrier("tiler direct", vk::PipelineStageFlagBits::eAllCommands | vk::PipelineStageFlagBits::eHost,
+		                        vk::PipelineStageFlagBits::eComputeShader);
+		command.pipelineBarrier(vk::PipelineStageFlagBits::eAllCommands | vk::PipelineStageFlagBits::eHost,
+		                        vk::PipelineStageFlagBits::eComputeShader, {}, 0, nullptr, 2, barriers, 0,
+		                        nullptr);
+	}
+	// As the dirty refresh writes images (TextureCache::RefreshTracked).
+	image.Transit(vk::ImageLayout::eGeneral,
+	              vk::AccessFlagBits2::eShaderRead | vk::AccessFlagBits2::eShaderWrite, {}, command,
+	              false);
+
+	const vk::DescriptorBufferInfo source_info {tiled, source_descriptor_offset, source_range};
+	const vk::DescriptorImageInfo  target_info {nullptr, view, vk::ImageLayout::eGeneral};
+	const vk::DescriptorBufferInfo params_info {m_stream_buffer.Handle(), dispatch.params_offset,
+	                                            sizeof(Push)};
+	std::array<vk::WriteDescriptorSet, 3> writes {};
+	for (uint32_t index = 0; index < writes.size(); index++) {
+		writes[index].dstBinding      = index;
+		writes[index].descriptorCount = 1;
+	}
+	writes[0].descriptorType = vk::DescriptorType::eStorageBuffer;
+	writes[0].pBufferInfo    = &source_info;
+	writes[1].descriptorType = vk::DescriptorType::eStorageImage;
+	writes[1].pImageInfo     = &target_info;
+	writes[2].descriptorType = vk::DescriptorType::eUniformBuffer;
+	writes[2].pBufferInfo    = &params_info;
+	command.pushDescriptorSetKHR(vk::PipelineBindPoint::eCompute, m_direct_pipeline_layout, 0,
+	                             static_cast<uint32_t>(writes.size()), writes.data());
+	command.bindPipeline(vk::PipelineBindPoint::eCompute, GetDirectPipeline(family_slot, element_index));
+	command.dispatch((dispatch.push.width + 7u) / 8u, (dispatch.push.height + 7u) / 8u, 1u);
+	// As Image::Upload leaves it.
+	image.Transit(vk::ImageLayout::eGeneral,
+	              vk::AccessFlagBits2::eShaderRead | vk::AccessFlagBits2::eTransferRead, {}, command);
+	image.NoteDirectUpload();
+	static std::atomic<uint32_t> noted {0};
+	if (noted.fetch_add(1, std::memory_order_relaxed) < 8u) {
+		std::printf("detile-direct: guest=0x%016" PRIx64 " %ux%u element=%u family=%u\n",
+		            image_info.data.address, info.width, info.height, info.bytes_per_element,
+		            family_slot);
+	}
+	return true;
 }
 
 TileManager::Result TileManager::Detile(vk::Buffer tiled, uint64_t tiled_offset,
@@ -717,9 +958,21 @@ void TileManager::ConvertD16(Result source, Result target, D16Direction directio
 	                            vk::AccessFlagBits::eTransferWrite |
 	                            vk::AccessFlagBits::eShaderWrite;
 	barriers[1].dstAccessMask = vk::AccessFlagBits::eShaderRead | vk::AccessFlagBits::eShaderWrite;
-	command.pipelineBarrier(
-	    vk::PipelineStageFlagBits::eAllCommands | vk::PipelineStageFlagBits::eHost,
-	    vk::PipelineStageFlagBits::eComputeShader, {}, 0, nullptr, 2, barriers, 0, nullptr);
+	const bool narrow = TilerBarrierNarrowOn();
+	if (narrow) {
+		barriers[0].srcAccessMask = vk::AccessFlagBits::eShaderWrite | vk::AccessFlagBits::eTransferWrite;
+		barriers[1].srcAccessMask = vk::AccessFlagBits::eShaderWrite | vk::AccessFlagBits::eTransferWrite;
+		DrainStats::NoteBarrier("tiler d16", kTilerBufferStages,
+		                        vk::PipelineStageFlagBits::eComputeShader);
+		command.pipelineBarrier(kTilerBufferStages, vk::PipelineStageFlagBits::eComputeShader, {}, 0,
+		                        nullptr, 2, barriers, 0, nullptr);
+	} else {
+		DrainStats::NoteBarrier("tiler d16", vk::PipelineStageFlagBits::eAllCommands | vk::PipelineStageFlagBits::eHost,
+		                        vk::PipelineStageFlagBits::eComputeShader);
+		command.pipelineBarrier(
+		    vk::PipelineStageFlagBits::eAllCommands | vk::PipelineStageFlagBits::eHost,
+		    vk::PipelineStageFlagBits::eComputeShader, {}, 0, nullptr, 2, barriers, 0, nullptr);
+	}
 	command.bindPipeline(vk::PipelineBindPoint::eCompute, pipeline);
 	const auto& limits              = m_graphics.GetPhysicalDeviceProperties().limits;
 	const auto descriptor_alignment = std::max<uint64_t>(limits.minStorageBufferOffsetAlignment, 4);
@@ -781,11 +1034,25 @@ void TileManager::ConvertD16(Result source, Result target, D16Direction directio
 		}
 	}
 	barriers[1].srcAccessMask = vk::AccessFlagBits::eShaderWrite;
-	barriers[1].dstAccessMask =
-	    LaterAccessOr(LaterSite::Tiler, vk::AccessFlagBits::eTransferRead | vk::AccessFlagBits::eMemoryRead);
-	command.pipelineBarrier(vk::PipelineStageFlagBits::eComputeShader,
-	                        vk::PipelineStageFlagBits::eAllCommands, {}, 0, nullptr, 1,
-	                        &barriers[1], 0, nullptr);
+	if (narrow) {
+		barriers[1].dstAccessMask = LaterAccessOr(
+		    LaterSite::Tiler,
+		    vk::AccessFlagBits::eTransferRead | vk::AccessFlagBits::eShaderRead |
+		        vk::AccessFlagBits::eUniformRead | vk::AccessFlagBits::eVertexAttributeRead |
+		        vk::AccessFlagBits::eIndexRead | vk::AccessFlagBits::eIndirectCommandRead);
+		command.pipelineBarrier(vk::PipelineStageFlagBits::eComputeShader, kTilerBufferStages, {}, 0,
+		                        nullptr, 1, &barriers[1], 0, nullptr);
+		DrainStats::NoteBarrier("tiler d16", vk::PipelineStageFlagBits::eComputeShader,
+		                        kTilerBufferStages);
+	} else {
+		barriers[1].dstAccessMask =
+		    LaterAccessOr(LaterSite::Tiler, vk::AccessFlagBits::eTransferRead | vk::AccessFlagBits::eMemoryRead);
+		command.pipelineBarrier(vk::PipelineStageFlagBits::eComputeShader,
+		                        vk::PipelineStageFlagBits::eAllCommands, {}, 0, nullptr, 1,
+		                        &barriers[1], 0, nullptr);
+		DrainStats::NoteBarrier("tiler d16", vk::PipelineStageFlagBits::eComputeShader,
+		                        vk::PipelineStageFlagBits::eAllCommands);
+	}
 }
 
 void TileManager::TransformColor(Result input, Result output, ColorTransform transform,
@@ -848,9 +1115,21 @@ void TileManager::TransformColor(Result input, Result output, ColorTransform tra
 		NoteGpuOp("tiler-TransformColor", GpuZones::t_key, reinterpret_cast<uint64_t>(static_cast<VkBuffer>(infos[0].buffer)), infos[0].offset, infos[0].range,
 		          reinterpret_cast<uint64_t>(static_cast<VkBuffer>(infos[1].buffer)), infos[1].offset, infos[1].range);
 	}
-	command.pipelineBarrier(
-	    vk::PipelineStageFlagBits::eAllCommands | vk::PipelineStageFlagBits::eHost,
-	    vk::PipelineStageFlagBits::eComputeShader, {}, 0, nullptr, 2, barriers, 0, nullptr);
+	if (TilerBarrierNarrowOn()) {
+		barriers[0].srcAccessMask = vk::AccessFlagBits::eShaderWrite | vk::AccessFlagBits::eTransferWrite;
+		barriers[1].srcAccessMask = vk::AccessFlagBits::eShaderWrite | vk::AccessFlagBits::eTransferWrite;
+		DrainStats::NoteBarrier("tiler color-transform", kTilerBufferStages,
+		                        vk::PipelineStageFlagBits::eComputeShader);
+		command.pipelineBarrier(kTilerBufferStages, vk::PipelineStageFlagBits::eComputeShader, {}, 0,
+		                        nullptr, 2, barriers, 0, nullptr);
+	} else {
+		DrainStats::NoteBarrier("tiler color-transform",
+		                        vk::PipelineStageFlagBits::eAllCommands | vk::PipelineStageFlagBits::eHost,
+		                        vk::PipelineStageFlagBits::eComputeShader);
+		command.pipelineBarrier(
+		    vk::PipelineStageFlagBits::eAllCommands | vk::PipelineStageFlagBits::eHost,
+		    vk::PipelineStageFlagBits::eComputeShader, {}, 0, nullptr, 2, barriers, 0, nullptr);
+	}
 	command.bindPipeline(vk::PipelineBindPoint::eCompute, m_color_transform);
 	command.pushDescriptorSetKHR(vk::PipelineBindPoint::eCompute, m_pipeline_layout, 0,
 	                             static_cast<uint32_t>(writes.size()), writes.data());
@@ -865,6 +1144,8 @@ void TileManager::TransformColor(Result input, Result output, ColorTransform tra
 	command.dispatch((pixels + 63u) / 64u, 1, 1);
 	barriers[1].srcAccessMask = vk::AccessFlagBits::eShaderWrite;
 	barriers[1].dstAccessMask = vk::AccessFlagBits::eTransferRead;
+	DrainStats::NoteBarrier("tiler color-transform", vk::PipelineStageFlagBits::eComputeShader,
+	                        vk::PipelineStageFlagBits::eTransfer);
 	command.pipelineBarrier(vk::PipelineStageFlagBits::eComputeShader,
 	                        vk::PipelineStageFlagBits::eTransfer, {}, 0, nullptr, 1, &barriers[1],
 	                        0, nullptr);

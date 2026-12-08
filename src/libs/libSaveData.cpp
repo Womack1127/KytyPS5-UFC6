@@ -1,6 +1,7 @@
 #include "common/abi.h"
 #include "common/assert.h"
 #include "common/common.h"
+#include "common/emulatorConfig.h"
 #include "common/file.h"
 #include "common/logging/log.h"
 #include "common/stringUtils.h"
@@ -300,9 +301,35 @@ static std::string memory_dir_name(uint32_t slot_id) {
 	return "sce_sdmemory" + (slot_id == 0 ? std::string() : std::to_string(slot_id));
 }
 
+// Two players (Config::TwoPlayers): save folders are not per user, so player 2's user gets a root
+// of its own ("<title>-p2") and can never open, overwrite or delete player 1's saves. The first
+// such calls are printed, to learn whether a game makes any.
+static bool is_player2_save(int32_t user_id) {
+	return Config::TwoPlayers() && user_id == Config::GetPlayerUserId(1);
+}
+
+static void note_player2_save(const char* what, int32_t user_id) {
+	static int lines = 0;
+	if (is_player2_save(user_id) && lines < 32) {
+		lines++;
+		std::printf("savedata: %s for player 2 (user %d), in player 2's own folder (-p2)\n", what,
+		            user_id);
+		std::fflush(stdout);
+	}
+}
+
+static std::filesystem::path save_root(std::string_view title_id, int32_t user_id) {
+	std::string title(title_id);
+	if (is_player2_save(user_id)) {
+		title += "-p2";
+	}
+	return std::filesystem::path(SAVE_DATA_DIR) / title;
+}
+
 static std::filesystem::path save_directory(std::string_view title_id, std::string_view dir_name,
                                             int32_t user_id) {
-	const auto directory = std::filesystem::path(SAVE_DATA_DIR) / title_id / dir_name;
+	note_player2_save(std::string(dir_name).c_str(), user_id);
+	const auto directory = save_root(title_id, user_id) / dir_name;
 	for (uint32_t slot = 0; slot < 4; slot++) {
 		if (dir_name == memory_dir_name(slot)) {
 			return directory / std::to_string(user_id);
@@ -570,6 +597,7 @@ int KYTY_SYSV_ABI SaveDataDirNameSearch(const SaveDataDirNameSearchCond* cond,
 	if (cond->user_id < 0) {
 		return SAVE_DATA_ERROR_INVALID_LOGIN_USER;
 	}
+	note_player2_save("directory search", cond->user_id);
 
 	LOGF("\t user_id       = %d\n"
 	     "\t title_id      = %s\n"
@@ -590,7 +618,7 @@ int KYTY_SYSV_ABI SaveDataDirNameSearch(const SaveDataDirNameSearchCond* cond,
 
 	Common::LockGuard lock(g_mount_mutex);
 	const std::string title_id = cond->title_id != nullptr ? cond->title_id->data : get_title_id();
-	const auto        root     = std::filesystem::path(SAVE_DATA_DIR) / title_id;
+	const auto        root     = save_root(title_id, cond->user_id);
 	std::vector<std::string> dir_list;
 
 	if (Common::File::IsDirectoryExisting(root)) {

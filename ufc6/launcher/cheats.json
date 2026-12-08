@@ -1,0 +1,92 @@
+[
+ {
+  "name": "Infinite weekly points",
+  "windows": [
+   [
+    96818997,
+    "448b6da4488b7d98be0a0000004489e8c1f81fc44278f2f5",
+    "448b6da4488b7d98be0a0000004589ee4585e47e034501e6"
+   ]
+  ]
+ },
+ {
+  "name": "Always peak fitness",
+  "windows": [
+   [
+    99043696,
+    "488b4710488b88900c0000488b80980c0000480fbf096b048864c3cccccccccc",
+    "488b4710488b88900c0000488b80980c0000480fbf096b44882464c3cccccccc"
+   ]
+  ]
+ },
+ {
+  "name": "Free attribute upgrades (evolution points are not spent)",
+  "windows": [
+   [
+    97831998,
+    "e82d6fa7fb4439e87e13488b75904c89ff31d2e83a6895ffe902030000498b7f",
+    "e82d6fa7fb4439e8eb13488b75904c89ff31d2e83a6895ffe902030000498b7f"
+   ],
+   [
+    97832293,
+    "8b6770be0a0000004129c5498b7c2428e8660b97ff4d8b742410418b74241848",
+    "8b6770be0a0000000f1f00498b7c2428e8660b97ff4d8b742410418b74241848"
+   ]
+  ]
+ },
+ {
+  "name": "Free skill purchases (evolution points are not spent)",
+  "windows": [
+   [
+    97833484,
+    "e85f69a7fb4439e00f8f8b0000004c896dc04d8bafa0000000488d351f614c03",
+    "e85f69a7fb4439e00f1f440000904c896dc04d8bafa0000000488d351f614c03"
+   ],
+   [
+    97833570,
+    "8b7770be0a0000004129c4498b7e28e86a0697ff4d8b6e10418b76184c8b352b",
+    "8b7770be0a0000000f1f00498b7e28e86a0697ff4d8b6e10418b76184c8b352b"
+   ]
+  ]
+ },
+ {
+  "name": "Training sessions always get the top rating (black belt)",
+  "windows": [
+   [
+    96864159,
+    "488d35b6198003e8a553b6fb488b38e8bd33b6fb4189c7498b064c89f7ff1049",
+    "488d35b6198003e8a553b6fb488b38b8040000004189c7498b064c89f7ff1049"
+   ]
+  ]
+ },
+ {
+  "name": "Fan gains x10",
+  "windows": [
+   [
+    97364873,
+    "4101c54189c6b8c06878044c89e64181fdc0687804410f42c54183fd0a41bd0a000000440f4de84489ea",
+    "4189c64585ed7e04456bed0a4101c5b8c06878044c89e64139c5410f42c56a0a5a4139d50f4dd04189d5"
+   ]
+  ]
+ },
+ {
+  "name": "Training camp hype x5",
+  "windows": [
+   [
+    99040864,
+    "554889e5b8400b00004803471089f131f6ba0100000041b901000000",
+    "554889e5b8400b0000480347108d0cb631f66a015a6a0141590f1f00"
+   ]
+  ]
+ },
+ {
+  "name": "Moves level up instantly",
+  "windows": [
+   [
+    96714560,
+    "554889e5415741564154534883ec304c8b255ac30f044189f689d34889fe488d",
+    "b801000000c341564154534883ec304c8b255ac30f044189f689d34889fe488d"
+   ]
+  ]
+ }
+]

@@ -1,5 +1,7 @@
 #include "graphics/shader/recompiler/backend/spirv/spirvEmitterInstructions.h"
 
+#include "common/switches.h"
+
 namespace Libs::Graphics::ShaderRecompiler::Spirv::Emitter {
 namespace {
 
@@ -121,6 +123,67 @@ void DefineBvhStack(EmitterState& s) {
 	};
 	const auto initial_valid = Binary(s, spv::OpLogicalOr, b, Unary(s, spv::OpLogicalNot, b, walkback),
 	    Binary(s, spv::OpLogicalOr, b, found(args[2]), found(args[3])));
+	static const bool fast_stack = KYTY_GETENV("KYTY_BVH8_FAST_STACK") != nullptr;
+	if (fast_stack) {
+		uint32_t ctrl = args[0], valid_v = initial_valid;
+		uint32_t skip_low_v = ConstantBool(s, false), skip_high_v = ConstantBool(s, false);
+		uint32_t has_top = ConstantBool(s, false), top_node = ConstantU32(s, 0xffffffff);
+		for (int i = 7; i >= 0; --i) {
+			const bool high_c = (i >= 4);
+			const auto node = s.builder.AllocateId();
+			s.builder.AddFunction(spv::OpCompositeExtract, u, node, high_c ? args[3] : args[2],
+			                      static_cast<uint32_t>(i & 3));
+			const auto sentinel = Binary(s, spv::OpIEqual, b, Bits(s, node, 3, 29), ConstantU32(s, 0x1fffffff));
+			const auto enabled = Unary(s, spv::OpLogicalNot, b, high_c ? skip_high_v : skip_low_v);
+			const auto marker = Binary(s, spv::OpLogicalAnd, b, sentinel, enabled);
+			skip_low_v = Binary(s, spv::OpLogicalOr, b, skip_low_v,
+			    Binary(s, spv::OpLogicalAnd, b, marker, Binary(s, spv::OpIEqual, b, Bits(s, node, 1, 1), zero)));
+			if (high_c) {
+				skip_high_v = Binary(s, spv::OpLogicalOr, b, skip_high_v,
+				    Binary(s, spv::OpLogicalAnd, b, marker, Binary(s, spv::OpIEqual, b, Bits(s, node, 2, 1), zero)));
+			}
+			const auto stop = Binary(s, spv::OpLogicalAnd, b, walkback, Binary(s, spv::OpIEqual, b, node, last));
+			valid_v = Binary(s, spv::OpLogicalAnd, b, valid_v, Unary(s, spv::OpLogicalNot, b, stop));
+			const auto push = Binary(s, spv::OpLogicalAnd, b, valid_v,
+			    Unary(s, spv::OpLogicalNot, b, Binary(s, spv::OpLogicalOr, b, sentinel, high_c ? skip_high_v : skip_low_v)));
+			const auto spill = Binary(s, spv::OpLogicalAnd, b, push, has_top);
+			ctrl = EmitValueOrDefaultIfCondition(s, spill, u, ctrl, [&] {
+				return StackPush(s, memory, ctrl, top_node, capacity);
+			});
+			top_node = Select(s, u, push, node, top_node);
+			has_top  = Binary(s, spv::OpLogicalOr, b, has_top, push);
+		}
+		// Strict overflow & parent-capacity parity: bypass LDS push+pop only when count < capacity && parent < capacity.
+		const auto not_full = Binary(s, spv::OpLogicalAnd, b,
+		    Binary(s, spv::OpULessThan, b, Bits(s, ctrl, 0, 5), capacity),
+		    Binary(s, spv::OpULessThan, b, Bits(s, ctrl, 5, 5), capacity));
+		const auto direct = Binary(s, spv::OpLogicalAnd, b, has_top, not_full);
+		const auto need_push_pop = Binary(s, spv::OpLogicalAnd, b, has_top, Unary(s, spv::OpLogicalNot, b, not_full));
+		const auto ret = EmitValueOrDefaultIfCondition(s, direct, pair,
+		    EmitValueOrDefaultIfCondition(s, Unary(s, spv::OpLogicalNot, b, direct), pair,
+		        Pair(s, ctrl, top_node), [&] {
+			const auto pushed = EmitValueOrDefaultIfCondition(s, need_push_pop, u, ctrl, [&] {
+				return StackPush(s, memory, ctrl, top_node, capacity);
+			});
+			return StackPop(s, memory, pushed, capacity);
+		}), [&] {
+			auto c = SetBits(s, ctrl, zero, 31, 1);
+			const auto inst = Binary(s, spv::OpIEqual, b, Bits(s, top_node, 0, 3), ConstantU32(s, 6));
+			c = EmitValueOrDefaultIfCondition(s, inst, u, c, [&] {
+				const auto nested = Binary(s, spv::OpINotEqual, b, Bits(s, c, 29, 1), zero);
+				const auto discarded = Binary(s, spv::OpBitwiseOr, u,
+				    SetBits(s, c, Bits(s, c, 5, 5), 0, 5), ConstantU32(s, 1u << 30));
+				return Binary(s, spv::OpBitwiseOr, u,
+				    SetBits(s, Select(s, u, nested, discarded, c), zero, 5, 5), ConstantU32(s, 1u << 29));
+			});
+			return Pair(s, c, top_node);
+		});
+		s.builder.AddFunction(spv::OpReturnValue, ret);
+		s.builder.AddFunction(spv::OpFunctionEnd);
+		if (local) s.lds_variable = old_lds;
+		if (buffer) s.lds_base_dwords = old_base;
+		return;
+	}
 	const auto header = s.builder.AllocateId(), body = s.builder.AllocateId();
 	const auto cont = s.builder.AllocateId(), merge = s.builder.AllocateId();
 	s.builder.AddFunction(spv::OpBranch, header);

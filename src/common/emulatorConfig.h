@@ -136,6 +136,12 @@ uint32_t GetScreenWidth();
 uint32_t GetScreenHeight();
 const std::string& GetUserName();
 int32_t  GetUserId();
+// KYTY_TWO_PLAYERS=1: a second local player. A second user is logged in beside the configured
+// one, and the second connected gamepad is that user's pad (libs/controller.cpp); the keyboard and
+// the first gamepad stay with player 1. Read once; without it there is one user and one pad port.
+bool     TwoPlayers();
+// The user id of local player 0 or 1 (player 1 exists only with TwoPlayers).
+int32_t  GetPlayerUserId(int player);
 const std::string& GetAudioInputDevice();
 const std::optional<ControllerColor>& GetControllerColor();
 uint32_t GetControllerSpeakerVolume();

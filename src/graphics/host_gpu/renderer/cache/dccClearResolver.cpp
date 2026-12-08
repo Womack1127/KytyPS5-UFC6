@@ -124,6 +124,7 @@ void DccClearResolver::Record(vk::CommandBuffer command, const Buffer& metadata,
 	vk::DependencyInfo dependency {};
 	dependency.memoryBarrierCount = 1;
 	dependency.pMemoryBarriers    = &before;
+	DrainStats::NoteBarrier2("dcc clear check", dependency);
 	command.pipelineBarrier2(dependency);
 
 	const vk::DescriptorBufferInfo infos[] {
@@ -159,6 +160,7 @@ void DccClearResolver::Record(vk::CommandBuffer command, const Buffer& metadata,
 	                      LaterAccessOr(LaterSite::DccResolver, vk::AccessFlagBits2::eMemoryRead |
 	                                    vk::AccessFlagBits2::eMemoryWrite);
 	dependency.pMemoryBarriers = &after;
+	DrainStats::NoteBarrier2("dcc clear check", dependency);
 	command.pipelineBarrier2(dependency);
 }
 

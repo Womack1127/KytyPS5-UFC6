@@ -1,0 +1,1073 @@
+#version 460
+#extension GL_EXT_spirv_intrinsics : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference_uvec2 : require
+#extension GL_EXT_samplerless_texture_functions : require
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+// Preserve SignedZeroInfNanPreserve (4461) for 32-bit floats to match spv_683ae5d72270dbab_r405.spvasm.
+spirv_execution_mode(extensions = ["SPV_KHR_float_controls"], capabilities = [4466], 4461, 32);
+
+spirv_instruction(set = "GLSL.std.450", id = 79) float nmin(float a, float b);
+spirv_instruction(set = "GLSL.std.450", id = 80) float nmax(float a, float b);
+
+layout(push_constant) uniform BufferResource {
+    uint w[32];
+} vsharp;
+
+// Binding 0 aliases buffers (uint32) and buffers_u16 (uint16) in spv_683ae5d72270dbab_r405.spvasm.
+// We unpack the single uint16 load (buffers[4], byte offset 68) directly from buffers[4].d[].
+layout(set = 0, binding = 0, std430) buffer Buf {
+    uint d[];
+} buffers[6];
+
+layout(set = 0, binding = 3) uniform texture2D image_3[6];
+layout(set = 0, binding = 4) uniform texture2DArray image_4[1];
+layout(set = 0, binding = 10) uniform utexture2D image_10[1];
+layout(set = 0, binding = 49) uniform sampler samplers[2];
+
+// KYTY_GPU_DIRTY_TRACK physical storage buffer references (table pointer in vsharp.w[5..6])
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer TrackEntry {
+    uvec4 e;
+};
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer TrackWord {
+    uint w;
+};
+
+const uint CAP  = 536870848u;
+const uint BCAP = 2147483392u;
+
+#define LD(b, i) ((i) < CAP ? buffers[b].d[min((i), CAP)] : 0u)
+#define BIDX(a, base) (min(((a) >= (base)) ? (a) : BCAP, BCAP) >> 2u)
+
+float flushf(float x) {
+    uint u = floatBitsToUint(x);
+    return ((u & 0x7f800000u) == 0u) ? uintBitsToFloat(u & 0x80000000u) : x;
+}
+
+float gmin(float a, float b) { return nmin(flushf(a), flushf(b)); }
+float gmax(float a, float b) { return nmax(flushf(a), flushf(b)); }
+float sat(float x)           { return clamp(x, 0.0, 1.0); }
+bool  isFiniteF(float x)     { return (floatBitsToUint(x) & 0x7f800000u) != 0x7f800000u; }
+
+float rdnaSin(float x) {
+    float fx = fract(x);
+    float sx = ((floatBitsToUint(x) & 0x7fffffffu) == 0u) ? x : fx;
+    return sin(sx * 6.28318548);
+}
+
+float rdnaCos(float x) {
+    return cos(fract(x) * 6.28318548);
+}
+
+uvec2 addOffset(uvec2 p, uint off) {
+    uint lo = p.x + off;
+    return uvec2(lo, p.y + ((lo < p.x) ? 1u : 0u));
+}
+
+void markStore5(uint wordIdx) {
+    uvec2 table = uvec2(vsharp.w[5], vsharp.w[6]);
+    if ((table.x | table.y) == 0u) return;
+    if (wordIdx >= buffers[5].d.length()) return;
+    uvec4 ent = TrackEntry(addOffset(table, 80u)).e; // 5u << 4u = 80u
+    uint boff = ent.z + (wordIdx << 2u);
+    if ((ent.x | ent.y) == 0u || boff >= ent.w) return;
+    uint bit = 1u << ((boff >> 2u) & 31u);
+    TrackWord tw = TrackWord(addOffset(ent.xy, (boff >> 7u) << 2u));
+    if ((tw.w & bit) != bit) atomicOr(tw.w, bit);
+}
+
+// Structured buffer helpers
+uint ld0_s(uint cb0, uint byte_off) {
+    return LD(0, cb0 + (byte_off >> 2u));
+}
+float ld0_sf(uint cb0, uint byte_off) {
+    return uintBitsToFloat(LD(0, cb0 + (byte_off >> 2u)));
+}
+uint ld0_idx(uint base0, uint stride0, uint idx, uint byte_off) {
+    uint a = idx * stride0 + byte_off + base0;
+    return LD(0, BIDX(a, base0));
+}
+uint ld1(uint base1, uint stride1, uint idx, uint byte_off) {
+    uint a = idx * stride1 + byte_off + base1;
+    return LD(1, BIDX(a, base1));
+}
+uint ld2(uint base2, uint byte_off) {
+    uint a = byte_off + base2;
+    return LD(2, BIDX(a, base2));
+}
+uint ld3(uint base3, uint stride3, uint idx, uint byte_off) {
+    uint a = idx * stride3 + byte_off + base3;
+    return LD(3, BIDX(a, base3));
+}
+uint ld4(uint base4, uint stride4, uint idx, uint byte_off) {
+    uint a = idx * stride4 + byte_off + base4;
+    return LD(4, BIDX(a, base4));
+}
+uint ld4_u16(uint base4, uint stride4, uint idx, uint byte_off) {
+    uint a = idx * stride4 + byte_off + base4;
+    uint b = min((a >= base4) ? a : BCAP, BCAP);
+    uint widx = b >> 2u;
+    uint len_u16 = buffers[4].d.length() << 1u;
+    if ((b >> 1u) >= len_u16) return 0u;
+    uint w = (widx < CAP) ? buffers[4].d[min(widx, CAP)] : 0u;
+    return ((b & 2u) != 0u) ? (w >> 16u) : (w & 0xffffu);
+}
+
+struct CoatExtra {
+    vec3  nrm;
+    float weight;
+    float rough;
+    float f0;
+};
+
+CoatExtra decode_coat_extra(uvec4 raw) {
+    CoatExtra c;
+    uint p0 = (raw.x << 16u) | raw.y;
+    uint hi16 = p0 >> 16u;
+    uint lo16 = raw.y & 0xffffu;
+    float fy = fma(uintBitsToFloat(0x38000080u), float(hi16), -1.0);
+    float fx = fma(uintBitsToFloat(0x38000080u), float(lo16), -1.0);
+    uint p1 = (raw.z << 16u) | raw.w;
+    float t1 = 1.0 - abs(fy);
+    float t2 = abs(fx) - 1.0;
+    float ox = (32767u < lo16) ? t1 : -t1;
+    float oy = (32767u < hi16) ? -t2 : t2;
+    bool fold = (-abs(fy) < t2);
+    float nx = fold ? ox : fx;
+    float ny = fold ? oy : fy;
+    float nz = -abs(fy) - t2;
+    float invl = inversesqrt(fma(nz, nz, fma(ny, ny, nx * nx)));
+    c.nrm = vec3(nx, ny, nz) * invl;
+
+    float b0 = float(raw.w & 0xffu) * uintBitsToFloat(0x3b808081u);
+    float b1 = float((p1 >> 8u) & 0xffu) * uintBitsToFloat(0x3b808081u);
+    float b2 = float((p1 >> 16u) & 0xffu) * uintBitsToFloat(0x3b808081u);
+    float b3 = float((p1 >> 24u) & 0xffu) * uintBitsToFloat(0x3b808081u);
+    float f0_base = uintBitsToFloat(0x3e23d70au) * (b0 * b0);
+    c.f0 = fma(b3, -f0_base, f0_base);
+    c.rough = fma(uintBitsToFloat(0xbb808081u), b2, 1.0);
+    c.weight = b1;
+    return c;
+}
+
+vec3 decode_gbuf_normal(vec4 g2, uint base0, uint stride0) {
+    uint face_u = uint(fma(3.0, g2.w, 0.5));
+    float nx = fma(2.0, g2.x, -1.0);
+    float ny = fma(2.0, g2.y, -1.0);
+    uint idx = (face_u << 1u) + ((0.5 < g2.z) ? 1u : 0u);
+    idx = min(5u, idx);
+    float nz = sqrt(sat(1.0 - fma(ny, ny, nx * nx)));
+    uint byte_off_full = (idx << 4u);
+    byte_off_full = (byte_off_full << 1u) + byte_off_full; // idx * 48
+    uint row = uint(int(byte_off_full) >> 4);
+    uint off = byte_off_full & 15u;
+
+    vec3 r0 = vec3(
+        uintBitsToFloat(ld0_idx(base0, stride0, 39u + row, off + 0u)),
+        uintBitsToFloat(ld0_idx(base0, stride0, 39u + row, off + 4u)),
+        uintBitsToFloat(ld0_idx(base0, stride0, 39u + row, off + 8u))
+    );
+    vec3 r1 = vec3(
+        uintBitsToFloat(ld0_idx(base0, stride0, 40u + row, off + 0u)),
+        uintBitsToFloat(ld0_idx(base0, stride0, 40u + row, off + 4u)),
+        uintBitsToFloat(ld0_idx(base0, stride0, 40u + row, off + 8u))
+    );
+    vec3 r2 = vec3(
+        uintBitsToFloat(ld0_idx(base0, stride0, 41u + row, off + 0u)),
+        uintBitsToFloat(ld0_idx(base0, stride0, 41u + row, off + 4u)),
+        uintBitsToFloat(ld0_idx(base0, stride0, 41u + row, off + 8u))
+    );
+    return vec3(
+        fma(nx, r0.x, fma(r0.y, ny, r0.z * nz)),
+        fma(r1.x, nx, fma(ny, r1.y, r1.z * nz)),
+        fma(r2.x, nx, fma(ny, r2.y, r2.z * nz))
+    );
+}
+
+struct SurfaceBasis {
+    vec3  pos;
+    vec3  V;
+    vec3  N;
+    vec3  F0;
+    vec3  diff_alb;
+    vec4  lobe_w;     // (diff, spec, coat, sheen)
+    vec3  blend_nrm;
+    float ndv;
+};
+
+SurfaceBasis compute_surface_basis(
+    vec3 pos, vec3 V, vec3 N,
+    vec3 gbuf1_rgb, float gbuf0_y, float gbuf0_z,
+    uint mat_id, float sheen_w,
+    CoatExtra coat
+) {
+    SurfaceBasis sb;
+    sb.pos = pos;
+    sb.V = V;
+    sb.N = N;
+
+    float sheen_fres = 0.0;
+    if (mat_id == 3u && 0.0 < sheen_w) {
+        float ndv_s = fma(N.z, V.z, fma(V.y, N.y, V.x * N.x));
+        float om = 1.0 - ndv_s;
+        float t = fma(uintBitsToFloat(0x3f75c28fu), -ndv_s, uintBitsToFloat(0x3f75c28fu));
+        float om2 = om * om;
+        sheen_fres = sat(sheen_w * fma(t * om2, om2, uintBitsToFloat(0x3d23d70au)));
+    }
+
+    float coat_fres = 0.0;
+    float coat_w_eff = (mat_id == 6u) ? coat.weight : 0.0;
+    if (mat_id == 6u && 0.0 < coat_w_eff) {
+        float cndv = fma(V.z, coat.nrm.z, fma(V.y, coat.nrm.y, coat.nrm.x * V.x));
+        float om = 1.0 - cndv;
+        float om2 = om * om;
+        float om4 = om2 * om2;
+        float om5 = om4 * om;
+        float f = fma(om5, -coat.f0, fma(om4, om, coat.f0));
+        coat_fres = sat(coat_w_eff * f);
+    }
+
+    float ndv = fma(N.z, V.z, fma(N.y, V.y, V.x * N.x));
+    sb.ndv = ndv;
+
+    float spec_scale = fma(gbuf0_z, -sheen_w, gbuf0_z);
+    float spec_scale2 = spec_scale * spec_scale;
+    float one_m_sheen = 1.0 - sheen_fres;
+    float one_m_coat = 1.0 - coat_fres;
+    float metallic = (mat_id == 2u || mat_id == 1u) ? 0.0 : gbuf0_y;
+    float one_m_met = 1.0 - metallic;
+
+    float diel_f0 = uintBitsToFloat(0x3e23d70au) * spec_scale2;
+    vec3 f0_diff = gbuf1_rgb - vec3(diel_f0);
+    sb.F0 = fma(vec3(metallic), f0_diff, vec3(diel_f0));
+    sb.diff_alb = gbuf1_rgb * one_m_met;
+
+    float om = 1.0 - ndv;
+    float om2 = om * om;
+    float om4 = om2 * om2;
+    float om5 = om4 * om;
+    vec3 F_v = fma(vec3(om5), 1.0 - sb.F0, sb.F0);
+
+    float lum_diff = fma(sb.diff_alb.z, uintBitsToFloat(0x3d93dd98u),
+                     fma(sb.diff_alb.y, uintBitsToFloat(0x3f371759u),
+                         uintBitsToFloat(0x3e59b3d0u) * sb.diff_alb.x));
+    float lum_spec = sat(fma(F_v.z, uintBitsToFloat(0x3d93dd98u),
+                         fma(F_v.y, uintBitsToFloat(0x3f371759u),
+                             uintBitsToFloat(0x3e59b3d0u) * F_v.x)));
+
+    float w_coat_raw = coat_fres * one_m_sheen;
+    float w_spec_raw = (lum_spec * one_m_sheen) * one_m_coat;
+    float w_diff_base = (one_m_sheen * one_m_coat) * lum_diff;
+    float w_diff_raw = fma(w_diff_base, -lum_spec, w_diff_base);
+
+    float w_sum = fma(one_m_coat, lum_spec * one_m_sheen, fma(coat_fres, one_m_sheen, sheen_fres)) + w_diff_raw;
+    sb.lobe_w = vec4(1.0, 0.0, 0.0, 0.0);
+    if (uintBitsToFloat(0x34000000u) < w_sum) {
+        float inv_w = 1.0 / w_sum;
+        sb.lobe_w = vec4(inv_w * w_diff_raw, inv_w * w_spec_raw, inv_w * w_coat_raw, sheen_fres * inv_w);
+    }
+
+    vec3 bn = N * (sb.lobe_w.x + sb.lobe_w.y);
+    if (0.0 < sb.lobe_w.z) {
+        vec3 cn = (mat_id == 6u) ? coat.nrm : vec3(0.0);
+        bn = fma(cn, vec3(sb.lobe_w.z), bn);
+    }
+    if (0.0 < sb.lobe_w.w) {
+        bn = fma(N, vec3(sb.lobe_w.w), bn);
+    }
+    sb.blend_nrm = bn;
+    return sb;
+}
+
+// Shared GGX + Chan Diffuse + Coat + Sheen BRDF evaluation (used by both area & analytic lights)
+void eval_surface_brdf(
+    vec3 V, vec3 L, vec3 N, float ndl,
+    vec3 F0, vec3 one_m_F0,
+    float a2, float ndv_abs, float vis_v, float diff_k0, float diff_k1, float diff_k2, float diff_k3,
+    float one_m_coatw,
+    bool has_coat, vec3 coat_n, float coat_a2, float coat_ndv, float coat_vis_v, float coat_f0, float one_m_coat_f0, float coat_w_eff,
+    bool has_sheen, float sheen_w, float sheen_vis_v,
+    out vec3 out_spec, out float out_diff
+) {
+    vec3 H_raw = V + L;
+    vec3 H = H_raw * inversesqrt(dot(H_raw, H_raw));
+
+    float om_ndl = 1.0 - ndl;
+    float om_ndl2 = om_ndl * om_ndl;
+    float om_ndl3 = (-om_ndl2 * diff_k3) * om_ndl;
+
+    float ldh = sat(dot(L, H));
+    float om_ldh = 1.0 - ldh;
+    float om_ldh2 = om_ldh * om_ldh;
+    float om_ldh4 = om_ldh2 * om_ldh2;
+    float om_ldh5 = om_ldh4 * om_ldh;
+
+    float diff_base = fma(om_ldh4, om_ldh, ldh);
+    float diff_term = fma(om_ndl2, om_ndl3, diff_k3 - diff_base);
+    diff_base = fma(diff_term, diff_k0, diff_base);
+
+    float ndh_raw = dot(N, H);
+    float ndh = sat(gmax(0.0, ndh_raw));
+    float ndh_s = sqrt(uintBitsToFloat(0x3727c5acu) + abs(ndh_raw));
+    float diff_retro = exp2(-diff_k2 * ndh_s) * diff_k1;
+    diff_base = fma(ldh, diff_retro, diff_base);
+    out_diff = gmax(0.0, diff_base);
+
+    float vis_l = sqrt(fma(ndl, fma(-ndl, a2, ndl), a2));
+    float vis_denom = fma(ndv_abs, vis_l, vis_v * ndl);
+    float d_t = fma(ndh, fma(a2, ndh, -ndh), 1.0);
+    float ggx = (0.5 * (one_m_coatw * a2)) * (1.0 / (vis_denom * (d_t * d_t)));
+    out_spec = fma(one_m_F0, vec3(om_ldh5), F0) * ggx;
+
+    if (has_coat) {
+        float c_ndl = sat(dot(coat_n, L));
+        float c_ndh = sat(dot(coat_n, H));
+        float c_vis_l = sqrt(fma(c_ndl, fma(-c_ndl, coat_a2, c_ndl), coat_a2));
+        float c_vd = fma(coat_ndv, c_vis_l, coat_vis_v * c_ndl);
+        float c_dt = fma(c_ndh, fma(coat_a2, c_ndh, -c_ndh), 1.0);
+        float c_F = fma(one_m_coat_f0, om_ldh5, coat_f0);
+        float c_ggx = (0.5 * ((coat_w_eff * coat_a2) * c_F)) * (1.0 / (c_vd * (c_dt * c_dt)));
+        out_spec += vec3(c_ggx);
+    }
+
+    if (has_sheen) {
+        const float sa2 = uintBitsToFloat(0x368637beu);
+        float s_F = fma(uintBitsToFloat(0x3f75c28fu), om_ldh5, uintBitsToFloat(0x3d23d70au));
+        float s_vis_l = sqrt(fma(ndl, fma(sa2, -ndl, ndl), sa2));
+        float s_vd = fma(ndv_abs, s_vis_l, sheen_vis_v * ndl);
+        float s_dt = fma(ndh, fma(sa2, ndh, -ndh), 1.0);
+        float s_spec = (0.5 * ((sa2 * sheen_w) * s_F)) * (1.0 / (s_vd * (s_dt * s_dt)));
+        float s_atten = fma(-sheen_w, s_F, 1.0);
+        out_diff *= s_atten;
+        out_spec = fma(out_spec, vec3(s_atten), vec3(s_spec));
+    }
+}
+
+void main() {
+    uint base0   = vsharp.w[0] & 255u;
+    uint cb0     = base0 >> 2u;
+    uint stride0 = vsharp.w[2] & 16383u;
+    uint base1   = (vsharp.w[0] >> 8u) & 255u;
+    uint stride1 = (vsharp.w[2] >> 16u) & 16383u;
+    uint base2   = (vsharp.w[0] >> 16u) & 255u;
+    uint base3   = (vsharp.w[0] >> 24u) & 255u;
+    uint stride3 = vsharp.w[3] & 16383u;
+    uint base4   = vsharp.w[1] & 255u;
+    uint stride4 = (vsharp.w[3] >> 16u) & 16383u;
+    uint base5   = (vsharp.w[1] >> 8u) & 255u;
+    uint stride5 = vsharp.w[4] & 16383u;
+
+    uint px = gl_GlobalInvocationID.x;
+    uint py = gl_GlobalInvocationID.y;
+    uint res_w = ld0_s(cb0, 0u);
+    uint res_h = ld0_s(cb0, 4u);
+    if (!(res_h > py && res_w > px)) return;
+
+    float depth = texelFetch(image_3[0], ivec2(int(px), int(py)), 0).x;
+    float lin_z = 0.0;
+    bool valid_px = false;
+    if (depth != 0.0) {
+        float proj_a = ld0_sf(cb0, 144u);
+        float proj_b = ld0_sf(cb0, 148u);
+        float z_far  = ld0_sf(cb0, 176u);
+        lin_z = proj_a * (1.0 / (depth - proj_b));
+        valid_px = !(z_far < lin_z);
+    }
+    if (!valid_px) return;
+
+    uint lin_idx = res_w * py + px;
+    float max_m = float(ld0_s(cb0, 936u));
+    uint r_w2 = ld1(base1, stride1, lin_idx, 8u);
+    uint r_w5_u = ld1(base1, stride1, lin_idx, 20u);
+    float r_w5 = uintBitsToFloat(r_w5_u);
+    bool r_ok = isFiniteF(r_w5);
+    float cur_m = r_ok ? float(r_w2 >> 22u) : 0.0;
+
+    uint num_iters = (cur_m < max_m) ? ld0_s(cb0, 940u) : ld0_s(cb0, 916u);
+
+    vec4 g0 = texelFetch(image_3[1], ivec2(int(px), int(py)), 0);
+    vec4 g1 = texelFetch(image_3[2], ivec2(int(px), int(py)), 0);
+
+    uint g0_a_u = uint(fma(255.0, g0.w, 0.5));
+    uint g0_r_u = uint(fma(255.0, sat(gmax(0.0, g0.x)), 0.5));
+    uint g1_a_u = uint(fma(255.0, sat(gmax(0.0, g1.w)), 0.5));
+    uint mat_id = g0_a_u & 15u;
+    uint packed_meta = ((g0_r_u << 16u) | bitfieldExtract(g0_a_u, 4, 4)) | (g1_a_u << 8u);
+    packed_meta = ((g0_a_u << 4u) & 0xf0u) | packed_meta;
+
+    CoatExtra coat;
+    coat.nrm = vec3(0.0);
+    coat.weight = 0.0;
+    coat.rough = 0.0;
+    coat.f0 = 0.0;
+    float v20_rough = 0.0;
+    if (4u <= mat_id) {
+        uvec4 gext = texelFetch(image_10[0], ivec2(int(px), int(py)), 0);
+        if (mat_id == 6u) {
+            coat = decode_coat_extra(gext);
+        }
+        if (mat_id == 7u) {
+            uint p0 = (gext.x << 16u) | gext.y;
+            v20_rough = float(bitfieldExtract(p0, 10, 6)) * uintBitsToFloat(0x3c820821u);
+        }
+    }
+
+    float sheen_w = 0.0;
+    if (mat_id == 3u) {
+        sheen_w = float((packed_meta >> 16u) & 0xffu) * uintBitsToFloat(0x3b808081u);
+    }
+    bool has_sheen = (mat_id == 3u) && (0.0 < sheen_w);
+    bool has_coat  = (mat_id == 6u);
+
+    // Camera / inverse projection constants from buffers[0]
+    float inv_w = ld0_sf(cb0, 8u);
+    float inv_h = ld0_sf(cb0, 12u);
+    vec4 ip_x = vec4(ld0_sf(cb0, 16u), ld0_sf(cb0, 20u), ld0_sf(cb0, 24u), ld0_sf(cb0, 28u));
+    vec4 ip_y = vec4(ld0_sf(cb0, 32u), ld0_sf(cb0, 36u), ld0_sf(cb0, 40u), ld0_sf(cb0, 44u));
+    vec4 ip_z = vec4(ld0_sf(cb0, 48u), ld0_sf(cb0, 52u), ld0_sf(cb0, 56u), ld0_sf(cb0, 60u));
+    vec4 ip_w = vec4(ld0_sf(cb0, 64u), ld0_sf(cb0, 68u), ld0_sf(cb0, 72u), ld0_sf(cb0, 76u));
+    vec3 cam_pos = vec3(ld0_sf(cb0, 160u), ld0_sf(cb0, 164u), ld0_sf(cb0, 168u));
+
+    float ndc_x = fma(2.0, inv_w * float(px), inv_w) - 1.0;
+    float ndc_y = fma(2.0, inv_h * float(py), inv_h) - 1.0;
+    float hw = fma(ip_w.x, ndc_x, fma(ip_w.y, -ndc_y, fma(depth, ip_w.z, ip_w.w)));
+    float hx = fma(ip_x.x, ndc_x, fma(ip_x.y, -ndc_y, fma(depth, ip_x.z, ip_x.w)));
+    float hy = fma(ip_y.x, ndc_x, fma(ip_y.y, -ndc_y, fma(depth, ip_y.z, ip_y.w)));
+    float hz = fma(ip_z.x, ndc_x, fma(ip_z.y, -ndc_y, fma(depth, ip_z.z, ip_z.w)));
+    float inv_hw = 1.0 / hw;
+    vec3 pos = vec3(fma(inv_hw, hx, -cam_pos.x), fma(inv_hw, hy, -cam_pos.y), fma(inv_hw, hz, -cam_pos.z));
+    vec3 V = -pos * inversesqrt(dot(pos, pos));
+
+    vec4 g2 = texelFetch(image_3[3], ivec2(int(px), int(py)), 0);
+    vec3 N = decode_gbuf_normal(g2, base0, stride0);
+
+    SurfaceBasis sb = compute_surface_basis(pos, V, N, g1.rgb, g0.y, g0.z, mat_id, sheen_w, coat);
+
+    // Center pixel material / subsurface / RNG setup
+    uint sss_mask0 = ld0_s(cb0, 608u);
+    uint sss_mask1 = ld0_s(cb0, 612u);
+    float lobe_thresh = ld0_sf(cb0, 952u);
+    float rad_min     = ld0_sf(cb0, 956u);
+
+    uint is_sss_mat = ((mat_id == 2u || mat_id == 1u) ? 1u : 0u) | (has_coat ? 1u : 0u);
+    bool sss_any = (is_sss_mat != 0u);
+    uint sss_idx = sss_any ? bitfieldExtract(packed_meta, 21, 3) : 0u;
+    uint sss_bit = 1u << sss_idx;
+    vec3 sss_col = sss_any ? g1.rgb : vec3(0.0);
+    vec3 sss_log = log2(vec3(
+        gmax(uintBitsToFloat(0x3727c5acu), sss_col.x),
+        gmax(uintBitsToFloat(0x3727c5acu), sss_col.y),
+        gmax(uintBitsToFloat(0x3727c5acu), sss_col.z)
+    ));
+
+    uint sss_flag0 = (((sss_mask0 & sss_bit) != 0u ? 1u : 0u) & is_sss_mat) != 0u ? 1u : 0u;
+    uint sss_flag1 = ((sss_mask1 & sss_bit) != 0u) ? 1u : 0u;
+
+    float sss_thick = sss_any ? g0.y : 0.0;
+    float sss_fade  = sat(fma(-4.0, sss_thick, 4.0));
+    float sss_scale = sss_any ? (float(bitfieldExtract(packed_meta, 16, 5)) * uintBitsToFloat(0x3d042108u)) : 0.0;
+
+    float normal_thresh = ld0_sf(cb0, 920u);
+    float depth_thresh  = ld0_sf(cb0, 924u);
+    float radius_max    = ld0_sf(cb0, 928u);
+    uint  frame_idx     = ld0_s(cb0, 932u);
+    uint  sss_enable_w  = ld0_s(cb0, 172u);
+    float z_far_n       = ld0_sf(cb0, 176u);
+
+    float spatial_rad = radius_max * fma(1.0 - rad_min, sb.lobe_w.x, rad_min);
+
+    // Load center input reservoir
+    uvec2 res_meta = uvec2(ld1(base1, stride1, lin_idx, 12u), ld1(base1, stride1, lin_idx, 16u));
+    uvec2 res_data = uvec2(ld1(base1, stride1, lin_idx, 0u),  ld1(base1, stride1, lin_idx, 4u));
+
+    float res_target = r_ok ? uintBitsToFloat(res_meta.y) : 0.0;
+    float res_weight = r_ok ? r_w5 : 0.0;
+    float w_sum = (res_target * cur_m) * res_weight;
+    bool keep_center = (0.5 * w_sum) < w_sum;
+    bool valid_center = keep_center && r_ok;
+
+    uint cur_r0 = valid_center ? res_data.x : 0u;
+    uint cur_r1 = valid_center ? res_data.y : 0u;
+    uint cur_r2_lo = valid_center ? (r_w2 & 0x003fffffu) : 0x003f63d0u;
+    float cur_target = keep_center ? res_target : 0.0;
+    uint cur_age = valid_center ? ((res_meta.x >> 16u) & 0xffu) : 0u;
+    uint cur_offx = valid_center ? uint(bitfieldExtract(int(res_meta.x), 0, 8)) : 0u;
+    uint cur_offy = valid_center ? uint(bitfieldExtract(int(res_meta.x), 8, 8)) : 0u;
+
+    // Precompute BRDF terms for center pixel
+    float rough_lin = sat(1.0 + fma(uintBitsToFloat(0xc0008081u), abs(g2.z - 0.5), uintBitsToFloat(0x3b40f0feu)));
+    float a = gmax(uintBitsToFloat(0x3b03126fu), rough_lin * rough_lin);
+    float a2 = a * a;
+    float ndv_clamped = sat(gmax(0.0, sb.ndv));
+    float ndv_abs = uintBitsToFloat(0x3727c5acu) + abs(sb.ndv);
+    float vis_v = sqrt(fma(ndv_abs, fma(-ndv_abs, a2, ndv_abs), a2));
+
+    float sheen_r = has_sheen ? uintBitsToFloat(0x3d372dbfu) : v20_rough;
+    float sheen_a = gmax(uintBitsToFloat(0x3b03126fu), sheen_r * sheen_r);
+    float sheen_a2 = sheen_a * sheen_a;
+    float sheen_vis_v = sqrt(fma(ndv_abs, fma(-ndv_abs, sheen_a2, ndv_abs), sheen_a2));
+
+    vec3 coat_n = has_coat ? coat.nrm : vec3(0.0);
+    float coat_f0 = has_coat ? coat.f0 : 0.0;
+    float one_m_coat_f0 = 1.0 - coat_f0;
+    float coat_w_eff = has_coat ? coat.weight : 1.0;
+    float one_m_coatw = has_coat ? (1.0 - coat.weight) : 1.0;
+    float coat_a = gmax(uintBitsToFloat(0x3b03126fu), has_coat ? (coat.rough * coat.rough) : 0.0);
+    float coat_a2 = coat_a * coat_a;
+    float coat_ndv_raw = dot(coat_n, V);
+    float coat_ndv_clamped = sat(gmax(0.0, coat_ndv_raw));
+    float coat_ndv_abs = uintBitsToFloat(0x3727c5acu) + abs(coat_ndv_raw);
+    float coat_vis_v = sqrt(fma(coat_ndv_abs, fma(-coat_ndv_abs, coat_a2, coat_ndv_abs), coat_a2));
+
+    // LUT energy compensation samples (image_3[4], samplers[0])
+    float lut_coat = textureLod(sampler2D(image_3[4], samplers[0]), vec2(coat_ndv_clamped, coat_a), 0.0).x;
+    float coat_e_comp = (has_coat && (0.0 < coat.weight)) ? ((1.0 / lut_coat) - 1.0) : 0.0;
+    float om_ndv = 1.0 - ndv_clamped;
+    float om_ndv5 = (om_ndv * om_ndv) * (om_ndv * om_ndv) * om_ndv;
+    float sheen_e_comp = (1.0 / fma(uintBitsToFloat(0x3f75c28fu), om_ndv5, uintBitsToFloat(0x3d23d70au))) - 1.0;
+    float ec_extra = has_sheen ? sheen_e_comp : coat_e_comp;
+
+    float lut_base = textureLod(sampler2D(image_3[4], samplers[0]), vec2(ndv_clamped, a), 0.0).x;
+    float base_ec = (1.0 / lut_base) - 1.0;
+    vec3 ec_base_rgb = fma(sb.F0, vec3(base_ec), vec3(1.0));
+    vec3 base_t = sb.F0 * base_ec;
+    vec3 ec_coat_rgb = vec3(1.0) + fma(fma(vec3(coat_f0), vec3(ec_extra), -base_t), vec3(coat.weight), base_t);
+
+    // Chan diffuse precomputation
+    float diff_k_log = sat(uintBitsToFloat(0x3d638e39u) * log2(fma(2.0, 1.0 / a2, -1.0)));
+    float diff_k0 = sat(fma(uintBitsToFloat(0x400ccccdu), diff_k_log, -0.5));
+    float diff_k1 = fma(diff_k_log, fma(uintBitsToFloat(0x420a0000u), diff_k_log, uintBitsToFloat(0xc26c0000u)), uintBitsToFloat(0x41c40000u));
+    float diff_k2 = gmax(uintBitsToFloat(0x410e6666u), fma(uintBitsToFloat(0x42926666u), diff_k_log, uintBitsToFloat(0xc1a9999au)));
+    float om_ndv_a = 1.0 - ndv_abs;
+    float om_ndv_a2 = om_ndv_a * om_ndv_a;
+    float diff_k3 = fma(-om_ndv_a2 * om_ndv_a, om_ndv_a2, 1.0);
+
+    vec3 diff_alb_over_pi = sb.diff_alb * uintBitsToFloat(0x3ea2f983u);
+    vec3 one_m_F0 = 1.0 - sb.F0;
+    float blend_nrm_len2 = dot(sb.blend_nrm, sb.blend_nrm);
+    float nrm_thresh_slope = uintBitsToFloat(0x3c23d70au) - normal_thresh;
+
+    bool do_sss = (((sss_enable_w & 1u) != 0u ? 1u : 0u) & is_sss_mat) != 0u;
+    bool apply_ec = (mat_id != 7u);
+    bool depth_thresh_le0 = (depth_thresh <= 0.0);
+
+    // Pixel hash / Halton sequence RNG
+    uint h = (py << 10u) + py;
+    h ^= (h >> 6u);
+    h = (h << 3u) + h;
+    h ^= (h >> 11u);
+    h = (h << 15u) + h;
+    h ^= px;
+    h = (h << 10u) + h;
+    h ^= (h >> 6u);
+    h = (h << 3u) + h;
+    h ^= (h >> 11u);
+    uint rng_seed = h * 0x001fe60du;
+    uint frame_salt = ld0_s(cb0, 912u);
+    uint rng_state = frame_salt * 0x0019660du + 0x006ef35fu + rng_seed;
+
+    uint s30 = frame_idx + ((frame_idx != 0xffffffffu) ? 1u : 0u);
+    uint q_hi, q_lo;
+    umulExtended(s30, 0x00100001u, q_hi, q_lo);
+    uint frame_mod = frame_idx - 0x000fffffu * (q_hi >> 8u);
+    float jitter0 = fract(fma(float(frame_mod), uintBitsToFloat(0x3ec3910du), float(rng_state & 0x00ffffffu) * uintBitsToFloat(0x33800000u)));
+    uint disk_start = uint(32.0 * jitter0);
+    uint halton_idx = frame_idx + 1u;
+
+    // Default (sun/env) light constants from buffers[0] (offsets 208..316)
+    vec4 def_l0 = vec4(ld0_sf(cb0, 208u), ld0_sf(cb0, 212u), ld0_sf(cb0, 216u), ld0_sf(cb0, 220u));
+    vec4 def_l1 = vec4(ld0_sf(cb0, 224u), ld0_sf(cb0, 228u), ld0_sf(cb0, 232u), ld0_sf(cb0, 236u));
+    vec4 def_l2 = vec4(ld0_sf(cb0, 240u), ld0_sf(cb0, 244u), ld0_sf(cb0, 248u), ld0_sf(cb0, 252u));
+    vec4 def_l3 = vec4(ld0_sf(cb0, 256u), ld0_sf(cb0, 260u), ld0_sf(cb0, 264u), ld0_sf(cb0, 268u));
+    vec4 def_l4 = vec4(ld0_sf(cb0, 272u), ld0_sf(cb0, 276u), ld0_sf(cb0, 280u), ld0_sf(cb0, 284u));
+    vec3 def_l5 = vec3(ld0_sf(cb0, 288u), ld0_sf(cb0, 292u), ld0_sf(cb0, 296u));
+    vec3 def_l6 = vec3(ld0_sf(cb0, 304u), ld0_sf(cb0, 308u), ld0_sf(cb0, 312u));
+    uint def_l2_w0 = ld0_s(cb0, 240u);
+    uint def_l2_w3 = ld0_s(cb0, 252u);
+
+    float proj_a_n = ld0_sf(cb0, 144u);
+    float proj_b_n = ld0_sf(cb0, 148u);
+    uint max_iters = min(32u, num_iters);
+
+    for (uint iter = 0u; iter < max_iters; ++iter) {
+        uint disk_idx = (iter + disk_start) & 31u;
+        vec2 disk_off = vec2(
+            uintBitsToFloat(ld2(base2, disk_idx * 8u)),
+            uintBitsToFloat(ld2(base2, disk_idx * 8u + 4u))
+        ) * spatial_rad;
+        int ox = int(disk_off.x);
+        int oy = int(disk_off.y);
+        int nx = ox + int(px);
+        int ny = oy + int(py);
+        if (nx < 0) nx = -nx;
+        if (ny < 0) ny = -ny;
+        if (int(res_w) <= nx) nx = int(res_w << 1u) - 1 - nx;
+        if (int(res_h) <= ny) ny = int(res_h << 1u) - 1 - ny;
+
+        float n_depth = texelFetch(image_3[0], ivec2(nx, ny), 0).x;
+        float n_lin_z_raw = proj_a_n * (1.0 / (n_depth - proj_b_n));
+        bool n_zero = (n_depth == 0.0);
+        float n_lin_z = n_zero ? 0.0 : n_lin_z_raw;
+        bool n_far = (z_far_n < n_lin_z_raw);
+        float z_diff = abs(lin_z - n_lin_z);
+        float z_lim = depth_thresh * gmax(lin_z, n_lin_z);
+        if (n_zero || n_far || (!depth_thresh_le0 && !(z_diff <= z_lim))) continue;
+
+        uint n_lin_idx = res_w * uint(ny) + uint(nx);
+        uint nr_w2 = ld1(base1, stride1, n_lin_idx, 8u);
+        uint nr_w5_u = ld1(base1, stride1, n_lin_idx, 20u);
+        float nr_w5 = uintBitsToFloat(nr_w5_u);
+        bool nr_ok = isFiniteF(nr_w5);
+        float nr_m = nr_ok ? float(nr_w2 >> 22u) : 0.0;
+        if (nr_m <= 0.0) continue;
+
+        // Neighbor surface similarity check
+        vec4 ng0 = texelFetch(image_3[1], ivec2(nx, ny), 0);
+        uint ng0_a_u = uint(fma(255.0, ng0.w, 0.5));
+        uint n_mat_id = ng0_a_u & 15u;
+
+        CoatExtra n_coat;
+        n_coat.nrm = vec3(0.0);
+        n_coat.weight = 0.0;
+        n_coat.rough = 0.0;
+        n_coat.f0 = 0.0;
+        if (n_mat_id == 6u) {
+            uvec4 ngext = texelFetch(image_10[0], ivec2(nx, ny), 0);
+            n_coat = decode_coat_extra(ngext);
+        }
+
+        vec4 ng1 = texelFetch(image_3[2], ivec2(nx, ny), 0);
+        float n_sheen_w = 0.0;
+        if (n_mat_id == 3u) {
+            uint ng0_r_u = uint(fma(255.0, sat(gmax(0.0, ng0.x)), 0.5));
+            uint ng1_a_u = uint(fma(255.0, sat(gmax(0.0, ng1.w)), 0.5));
+            uint np = ((ng0_r_u << 16u) | bitfieldExtract(ng0_a_u, 4, 4)) | (ng1_a_u << 8u);
+            np = ((ng0_a_u << 4u) & 0xf0u) | np;
+            n_sheen_w = float((np >> 16u) & 0xffu) * uintBitsToFloat(0x3b808081u);
+        }
+
+        float n_ndc_x = fma(2.0, inv_w * float(nx), inv_w) - 1.0;
+        float n_ndc_y = fma(2.0, inv_h * float(ny), inv_h) - 1.0;
+        float nhw = fma(ip_w.x, n_ndc_x, fma(ip_w.y, -n_ndc_y, fma(n_depth, ip_w.z, ip_w.w)));
+        float nhx = fma(ip_x.x, n_ndc_x, fma(ip_x.y, -n_ndc_y, fma(n_depth, ip_x.z, ip_x.w)));
+        float nhy = fma(ip_y.x, n_ndc_x, fma(ip_y.y, -n_ndc_y, fma(n_depth, ip_y.z, ip_y.w)));
+        float nhz = fma(ip_z.x, n_ndc_x, fma(ip_z.y, -n_ndc_y, fma(n_depth, ip_z.z, ip_z.w)));
+        float n_inv_hw = 1.0 / nhw;
+        vec3 n_pos = vec3(fma(n_inv_hw, nhx, -cam_pos.x), fma(n_inv_hw, nhy, -cam_pos.y), fma(n_inv_hw, nhz, -cam_pos.z));
+        vec3 n_V = -n_pos * inversesqrt(dot(n_pos, n_pos));
+
+        vec4 ng2 = texelFetch(image_3[3], ivec2(nx, ny), 0);
+        vec3 n_N = decode_gbuf_normal(ng2, base0, stride0);
+
+        SurfaceBasis nsb = compute_surface_basis(n_pos, n_V, n_N, ng1.rgb, ng0.y, ng0.z, n_mat_id, n_sheen_w, n_coat);
+
+        float lobe_diff = abs(sb.lobe_w.x - nsb.lobe_w.x) + abs(sb.lobe_w.y - nsb.lobe_w.y)
+                        + abs(sb.lobe_w.z - nsb.lobe_w.z) + abs(sb.lobe_w.w - nsb.lobe_w.w);
+        if (lobe_diff > lobe_thresh) continue;
+
+        float n_dot = dot(sb.blend_nrm, nsb.blend_nrm) * inversesqrt(blend_nrm_len2 * dot(nsb.blend_nrm, nsb.blend_nrm));
+        float min_diff_w = gmin(sb.lobe_w.x, nsb.lobe_w.x);
+        float n_lim = fma(nrm_thresh_slope, min_diff_w, normal_thresh);
+        if (n_dot < n_lim) continue;
+
+        // Neighbor passed geometric/material similarity; evaluate candidate reservoir on center pixel
+        uint cand_r0 = nr_ok ? ld1(base1, stride1, n_lin_idx, 0u) : 0u;
+        uint cand_r1 = nr_ok ? ld1(base1, stride1, n_lin_idx, 4u) : 0u;
+
+        float cand_target = 0.0;
+        if (cand_r0 != 0u) {
+            float sss_p0 = 0.0, sss_p1 = 0.0, sss_blend = 0.0;
+            vec3 sss_rad = vec3(0.0);
+            uint sss_f0_cur = 0u, sss_f1_cur = 0u;
+            if (do_sss) {
+                sss_f0_cur = sss_flag0;
+                sss_f1_cur = sss_flag1;
+                vec4 st0 = vec4(
+                    uintBitsToFloat(ld0_idx(base0, stride0, 22u + sss_idx, 0u)),
+                    uintBitsToFloat(ld0_idx(base0, stride0, 22u + sss_idx, 4u)),
+                    uintBitsToFloat(ld0_idx(base0, stride0, 22u + sss_idx, 8u)),
+                    uintBitsToFloat(ld0_idx(base0, stride0, 22u + sss_idx, 12u))
+                );
+                sss_p0 = uintBitsToFloat(ld0_idx(base0, stride0, 30u + sss_idx, 0u));
+                sss_p1 = uintBitsToFloat(ld0_idx(base0, stride0, 30u + sss_idx, 4u));
+                sss_rad = st0.xyz * sss_scale;
+                sss_blend = st0.w;
+            }
+
+            uint light_idx = cand_r0 & 0x7fffffffu;
+            vec3  l_pos  = def_l0.xyz;
+            float l_invr = def_l0.w;
+            vec3  l_col  = def_l1.xyz;
+            float l_soft = def_l1.w;
+            uint  l_flags = def_l2_w0;
+            float l_sp_a = def_l2.y;
+            float l_sp_b = def_l2.z;
+            uint  l_meta = def_l2_w3;
+            vec3  l_dir  = def_l3.xyz;
+            float l_sz0  = def_l3.w;
+            vec3  l_bit  = def_l4.xyz;
+            float l_sz1  = def_l4.w;
+            vec3  l_tan  = def_l5;
+            vec3  l_spot_pos = def_l6;
+
+            if (light_idx != 0x7fffffffu) {
+                l_pos  = vec3(uintBitsToFloat(ld3(base3, stride3, light_idx, 0u)),
+                              uintBitsToFloat(ld3(base3, stride3, light_idx, 4u)),
+                              uintBitsToFloat(ld3(base3, stride3, light_idx, 8u)));
+                l_invr = uintBitsToFloat(ld3(base3, stride3, light_idx, 12u));
+                l_col  = vec3(uintBitsToFloat(ld3(base3, stride3, light_idx, 16u)),
+                              uintBitsToFloat(ld3(base3, stride3, light_idx, 20u)),
+                              uintBitsToFloat(ld3(base3, stride3, light_idx, 24u)));
+                l_soft = uintBitsToFloat(ld3(base3, stride3, light_idx, 28u));
+                l_flags = ld3(base3, stride3, light_idx, 32u);
+                l_sp_a = uintBitsToFloat(ld3(base3, stride3, light_idx, 36u));
+                l_sp_b = uintBitsToFloat(ld3(base3, stride3, light_idx, 40u));
+                l_meta = ld3(base3, stride3, light_idx, 44u);
+                l_dir  = vec3(uintBitsToFloat(ld3(base3, stride3, light_idx, 48u)),
+                              uintBitsToFloat(ld3(base3, stride3, light_idx, 52u)),
+                              uintBitsToFloat(ld3(base3, stride3, light_idx, 56u)));
+                l_sz0  = uintBitsToFloat(ld3(base3, stride3, light_idx, 60u));
+                l_bit  = vec3(uintBitsToFloat(ld3(base3, stride3, light_idx, 64u)),
+                              uintBitsToFloat(ld3(base3, stride3, light_idx, 68u)),
+                              uintBitsToFloat(ld3(base3, stride3, light_idx, 72u)));
+                l_sz1  = uintBitsToFloat(ld3(base3, stride3, light_idx, 76u));
+                l_tan  = vec3(uintBitsToFloat(ld3(base3, stride3, light_idx, 80u)),
+                              uintBitsToFloat(ld3(base3, stride3, light_idx, 84u)),
+                              uintBitsToFloat(ld3(base3, stride3, light_idx, 88u)));
+                l_spot_pos = vec3(uintBitsToFloat(ld3(base3, stride3, light_idx, 96u)),
+                                  uintBitsToFloat(ld3(base3, stride3, light_idx, 100u)),
+                                  uintBitsToFloat(ld3(base3, stride3, light_idx, 104u)));
+            }
+
+            uint l_class = bitfieldExtract(l_flags, 19, 3);
+            vec3 sample_pos = (l_class == 0u) ? l_pos : vec3(0.0);
+            vec3 sample_nrm = vec3(0.0);
+            float sample_pdf = 0.0;
+
+            if (l_class == 1u) {
+                uint l_shape = bitfieldExtract(l_flags, 14, 3);
+                float u0_i = float(cand_r1 & 0xffffu);
+                float u1_i = float(cand_r1 >> 16u);
+                float u0 = u0_i * uintBitsToFloat(0x37800080u);
+                float u1 = u1_i * uintBitsToFloat(0x37800080u);
+
+                if (l_shape == 0u) {
+                    // Sphere area light
+                    float cz = fma(uintBitsToFloat(0xb8000080u), u0_i, 1.0);
+                    float sr = sqrt(fma(-cz, cz, 1.0));
+                    float cp = rdnaCos(u1);
+                    float sp = rdnaSin(u1);
+                    sample_nrm = vec3(cp * sr, sp * sr, cz);
+                    sample_pos = fma(vec3(l_sz0), sample_nrm, l_pos);
+                    sample_pdf = 1.0 / (uintBitsToFloat(0x41490fdbu) * (l_sz0 * l_sz0));
+                } else if (l_shape == 2u || l_shape == 3u) {
+                    // Cylinder / tube area light
+                    float h_off = l_sz1 * (u0 - 0.5);
+                    float cp = rdnaCos(u1);
+                    float sp = rdnaSin(u1);
+                    float inv_cs = inversesqrt(fma(sp, sp, cp * cp));
+                    sample_pos = fma(vec3(h_off), l_tan, fma(l_bit, vec3(cp * l_sz0), fma(l_dir, vec3(sp * l_sz0), l_pos)));
+                    sample_nrm = fma(vec3(cp * inv_cs), l_bit, l_dir * (sp * inv_cs));
+                    sample_pdf = 1.0 / (uintBitsToFloat(0x40c90fdbu) * (l_sz0 * l_sz1));
+                } else if (l_shape == 4u) {
+                    // Disk area light
+                    float r = sqrt(u0);
+                    float sp = rdnaSin(u1);
+                    float cp = rdnaCos(u1);
+                    float dx = (cp * l_sz0) * r;
+                    float dy = (sp * l_sz0) * r;
+                    sample_pos = fma(vec3(dx), l_tan, fma(l_bit, vec3(dy), l_pos));
+                    sample_nrm = -l_dir;
+                    sample_pdf = 1.0 / (uintBitsToFloat(0x40490fdbu) * (l_sz0 * l_sz0));
+                } else if (l_shape == 5u) {
+                    // Rect area light
+                    float rx = l_sz0 * (u0 - 0.5);
+                    float ry = l_sz1 * (u1 - 0.5);
+                    sample_pos = fma(vec3(rx), l_tan, fma(l_bit, vec3(ry), l_pos));
+                    sample_nrm = -l_dir;
+                    sample_pdf = 1.0 / (l_sz0 * l_sz1);
+                } else if (l_shape == 6u) {
+                    // Directional / cone light
+                    float cos_t = fma(-u0, 1.0 - l_sz1, 1.0);
+                    float sin_t = sqrt(gmax(0.0, fma(-cos_t, cos_t, 1.0)));
+                    float sp = rdnaSin(u1) * sin_t;
+                    float cp = rdnaCos(u1) * sin_t;
+                    vec3 d_raw = fma(vec3(cos_t), l_dir, fma(l_bit, vec3(sp), l_tan * cp));
+                    vec3 d = d_raw * inversesqrt(dot(d_raw, d_raw));
+                    sample_pos = fma(d, vec3(uintBitsToFloat(0xc61c4000u)), pos);
+                    sample_nrm = l_dir;
+                    float solid_a = fma(uintBitsToFloat(0x40c90fdbu), -l_sz1, uintBitsToFloat(0x40c90fdbu));
+                    sample_pdf = (1.0 > l_sz1) ? (1.0 / solid_a) : 1.0;
+                } else {
+                    sample_pos = vec3(0.0);
+                    sample_nrm = vec3(0.0, 1.0, 0.0);
+                    sample_pdf = 0.0;
+                }
+            }
+
+            vec3 diff_rgb = vec3(0.0);
+            vec3 spec_rgb = vec3(0.0);
+
+            if (l_class == 1u) {
+                uint l_shape = bitfieldExtract(l_flags, 14, 3);
+                float atten = 1.0;
+                if (l_shape != 6u) {
+                    vec3 to_c = l_pos - pos;
+                    float d2 = dot(to_c, to_c);
+                    float t = l_invr * d2;
+                    float w = sat(fma(-t, t, 1.0));
+                    atten = w * w;
+                    if (l_shape == 4u) {
+                        vec3 to_sp = l_spot_pos - pos;
+                        float sd2 = dot(to_sp, to_sp);
+                        float s_cos = dot(to_sp, l_dir) * inversesqrt(sd2);
+                        float sw = sat(fma(l_sp_a, s_cos, l_sp_b));
+                        atten *= (sw * sw);
+                    }
+                }
+                if (0.0 < atten) {
+                    vec3 to_s = sample_pos - pos;
+                    float sd2 = dot(to_s, to_s);
+                    float dist_term = (l_shape != 6u) ? sd2 : 1.0;
+                    float inv_geom = 1.0 / (dist_term * sample_pdf);
+                    vec3 L = to_s * inversesqrt(sd2);
+                    float ndl = sat(dot(N, L));
+                    float l_cos = clamp(-dot(sample_nrm, L), 0.0, 1.0);
+                    float g_w = (inv_geom * l_cos) * ndl;
+                    vec3 brdf_spec = vec3(0.0);
+                    float brdf_diff = 0.0;
+                    if (0.0 < g_w) {
+                        if (apply_ec) {
+                            eval_surface_brdf(
+                                V, L, N, ndl, sb.F0, one_m_F0,
+                                a2, ndv_abs, vis_v, diff_k0, diff_k1, diff_k2, diff_k3,
+                                one_m_coatw,
+                                has_coat, coat_n, coat_a2, coat_ndv_abs, coat_vis_v, coat_f0, one_m_coat_f0, coat_w_eff,
+                                has_sheen, sheen_w, sheen_vis_v,
+                                brdf_spec, brdf_diff
+                            );
+                        }
+                        brdf_spec *= g_w;
+                        brdf_diff *= g_w;
+                    }
+                    vec3 lc = l_col * atten;
+                    float en_d = ((l_flags & 32u) != 0u) ? 1.0 : 0.0;
+                    float en_s = ((l_flags & 64u) != 0u) ? 1.0 : 0.0;
+                    diff_rgb = (lc * brdf_diff) * en_d;
+                    spec_rgb = (lc * brdf_spec) * en_s;
+                }
+            } else if (l_class == 0u) {
+                vec3 to_l = l_pos - pos;
+                float d2 = dot(to_l, to_l);
+                vec3 L = to_l * inversesqrt(d2);
+                float t = l_invr * d2;
+                float w = sat(fma(-t, t, 1.0));
+                float inv_d = 1.0 / gmax(uintBitsToFloat(0x38d1b717u), l_soft + d2);
+                float spot = sat(fma(l_sp_a, dot(l_dir, L), l_sp_b));
+                float ndl = sat(dot(N, L));
+                float sw = spot * w;
+                float atten = ((sw * sw) * inv_d) * ndl;
+                if (0.0 < atten) {
+                    vec3 brdf_spec = vec3(0.0);
+                    float brdf_diff = 0.0;
+                    if (apply_ec) {
+                        eval_surface_brdf(
+                            V, L, N, ndl, sb.F0, one_m_F0,
+                            a2, ndv_abs, vis_v, diff_k0, diff_k1, diff_k2, diff_k3,
+                            one_m_coatw,
+                            has_coat, coat_n, coat_a2, coat_ndv_abs, coat_vis_v, coat_f0, one_m_coat_f0, coat_w_eff,
+                            has_sheen, sheen_w, sheen_vis_v,
+                            brdf_spec, brdf_diff
+                        );
+                    }
+                    float ad = ((l_flags & 32u) != 0u) ? atten : 0.0;
+                    float as = ((l_flags & 64u) != 0u) ? atten : 0.0;
+                    diff_rgb = (l_col * brdf_diff) * ad;
+                    spec_rgb = (l_col * brdf_spec) * as;
+                }
+            }
+
+            // Cookie / IES profile attenuation
+            float cookie_mask = 1.0;
+            float ies_val = 1.0;
+            vec3 cookie_rgb = vec3(1.0);
+            if (int(l_flags << 23u) < 0) {
+                if (bitfieldExtract(l_flags, 9, 2) > 0u) {
+                    vec4 m0 = vec4(uintBitsToFloat(ld4(base4, stride4, l_meta, 0u)),
+                                   uintBitsToFloat(ld4(base4, stride4, l_meta, 4u)),
+                                   uintBitsToFloat(ld4(base4, stride4, l_meta, 8u)),
+                                   uintBitsToFloat(ld4(base4, stride4, l_meta, 12u)));
+                    vec4 m1 = vec4(uintBitsToFloat(ld4(base4, stride4, l_meta, 16u)),
+                                   uintBitsToFloat(ld4(base4, stride4, l_meta, 20u)),
+                                   uintBitsToFloat(ld4(base4, stride4, l_meta, 24u)),
+                                   uintBitsToFloat(ld4(base4, stride4, l_meta, 28u)));
+                    vec4 m2 = vec4(uintBitsToFloat(ld4(base4, stride4, l_meta, 32u)),
+                                   uintBitsToFloat(ld4(base4, stride4, l_meta, 36u)),
+                                   uintBitsToFloat(ld4(base4, stride4, l_meta, 40u)),
+                                   uintBitsToFloat(ld4(base4, stride4, l_meta, 44u)));
+                    vec4 m3 = vec4(uintBitsToFloat(ld4(base4, stride4, l_meta, 48u)),
+                                   uintBitsToFloat(ld4(base4, stride4, l_meta, 52u)),
+                                   uintBitsToFloat(ld4(base4, stride4, l_meta, 56u)),
+                                   uintBitsToFloat(ld4(base4, stride4, l_meta, 60u)));
+                    float px_c = fma(pos.z, m0.z, fma(pos.y, m0.y, fma(m0.x, pos.x, m0.w)));
+                    float py_c = fma(pos.z, m1.z, fma(pos.y, m1.y, fma(m1.x, pos.x, m1.w)));
+                    float pz_c = fma(pos.z, m2.z, fma(pos.y, m2.y, fma(m2.x, pos.x, m2.w)));
+                    float pw_c = fma(pos.z, m3.z, fma(pos.y, m3.y, fma(m3.x, pos.x, m3.w)));
+                    float max_c = gmax(gmax(abs(pz_c), abs(px_c)), abs(py_c));
+                    cookie_mask = (max_c > pw_c) ? 0.0 : 1.0;
+
+                    if (int(l_flags << 24u) < 0) {
+                        float inv_pw = 1.0 / pw_c;
+                        float uv_y_t = fma(-0.5 * inv_pw, py_c, 0.5);
+                        vec4 uv_rect = vec4(uintBitsToFloat(ld4(base4, stride4, l_meta, 112u)),
+                                            uintBitsToFloat(ld4(base4, stride4, l_meta, 116u)),
+                                            uintBitsToFloat(ld4(base4, stride4, l_meta, 120u)),
+                                            uintBitsToFloat(ld4(base4, stride4, l_meta, 124u)));
+                        float cuv_y = fma(uv_y_t, uv_rect.w, uv_rect.y);
+                        float cuv_x = fma(0.5, fma(px_c, inv_pw * uv_rect.z, uv_rect.z), uv_rect.x);
+                        cookie_rgb = textureLod(sampler2D(image_3[5], samplers[0]), vec2(cuv_x, cuv_y), 0.0).rgb;
+                        diff_rgb *= cookie_rgb;
+                        spec_rgb *= cookie_rgb;
+                    }
+                }
+
+                if ((l_flags & 16u) != 0u) {
+                    vec3 d_ies = sample_pos - pos;
+                    d_ies *= inversesqrt(dot(d_ies, d_ies));
+                    float tx = dot(l_tan, d_ies);
+                    float ty = dot(l_bit, d_ies);
+                    float mx = gmax(abs(ty), abs(tx));
+                    float mn = gmin(abs(ty), abs(tx));
+                    float r = mn * (1.0 / mx);
+                    float r2 = r * r;
+                    float p = fma(uintBitsToFloat(0x3caaae29u), r2, uintBitsToFloat(0xbdae5a36u));
+                    p = fma(p, r2, uintBitsToFloat(0x3e3876e2u));
+                    p = fma(p, r2, uintBitsToFloat(0xbea91cf3u));
+                    p = fma(p, r2, uintBitsToFloat(0x3f7ff738u));
+                    float a_t = (abs(tx) < abs(ty)) ? fma(-2.0, r * p, uintBitsToFloat(0x3fc90fdbu)) : 0.0;
+                    a_t += (-0.0 < tx) ? uintBitsToFloat(0xc0490fdbu) : 0.0;
+                    a_t = fma(p, r, a_t);
+                    bool flip = (0.0 > gmin(-tx, -ty)) && (0.0 <= gmax(-tx, -ty));
+                    float ang = flip ? -a_t : a_t;
+                    float ies_u = uintBitsToFloat(0x3e22f983u) * ang; // 0.159155
+                    float ies_v = fma(-0.5, dot(l_dir, d_ies), 0.5);
+                    float ies_slice = float(ld4_u16(base4, stride4, l_meta, 68u));
+                    ies_val = textureLod(sampler2DArray(image_4[0], samplers[1]), vec3(ies_u, ies_v, ies_slice), 0.0).x;
+                }
+
+                float ci = ies_val * cookie_mask;
+                diff_rgb *= ci;
+                spec_rgb *= ci;
+            }
+
+            // Subsurface scattering transmission term
+            vec3 sss_rgb = vec3(0.0);
+            if ((sss_f0_cur & ((l_class == 1u) ? 0u : 1u)) != 0u) {
+                vec3 to_l = l_pos - pos;
+                vec3 to_s = sample_pos - pos;
+                float d2 = dot(to_l, to_l);
+                float sd2 = dot(to_s, to_s);
+                float inv_d_l = inversesqrt(d2);
+                float inv_d_s = inversesqrt(sd2);
+                float t = l_invr * d2;
+                float w = sat(fma(-t, t, 1.0));
+                float spot = sat(fma(l_sp_a * inv_d_l, dot(to_l, l_dir), l_sp_b));
+                float atten = ((spot * w) * (spot * w)) * (1.0 / gmax(uintBitsToFloat(0x38d1b717u), l_soft + d2));
+                float en_d = ((l_flags & 32u) != 0u) ? atten : 0.0;
+
+                float ndl_s = dot(to_s, N) * inv_d_s;
+                float ndl_s_pos = sat(gmax(0.0, ndl_s));
+                float s_t = sat(fma(uintBitsToFloat(0xbfe8ba2eu), ndl_s, uintBitsToFloat(0x3f68ba2eu)));
+                float s_wrap = (s_t * s_t) * fma(-2.0, s_t, 3.0) * fma(uintBitsToFloat(0xbe800000u), ndl_s_pos, 0.25);
+                float s_back = ies_val * sat(fma(-inv_d_s, dot(to_s, N), 0.1));
+                bool is_thin = (sss_f1_cur != 0u);
+                float phase = (is_thin ? s_wrap : s_back) * sss_p1;
+
+                float d_th = is_thin ? sss_thick : (sss_p0 * sss_thick);
+                float neg_d2 = -d_th * d_th;
+                float d2_8 = 8.0 * (d_th * d_th);
+                vec3 r2_safe = vec3(
+                    2.0 * gmax(uintBitsToFloat(0x3727c5acu), sss_rad.x),
+                    2.0 * gmax(uintBitsToFloat(0x3727c5acu), sss_rad.y),
+                    2.0 * gmax(uintBitsToFloat(0x3727c5acu), sss_rad.z)
+                );
+                vec3 e_gauss = exp2((neg_d2 / r2_safe) * uintBitsToFloat(0x3fb8aa3bu));
+                vec3 e_exp   = exp2(sss_log * d2_8);
+                vec3 trans   = fma(e_exp - e_gauss, vec3(sss_blend), e_gauss);
+                sss_rgb = (((l_col * en_d) * sss_fade) * (cookie_mask * cookie_rgb)) * phase * trans;
+            }
+
+            if (apply_ec) {
+                vec3 ec = has_coat ? ec_coat_rgb : ec_base_rgb;
+                spec_rgb = (spec_rgb * ec) * uintBitsToFloat(0x3ea2f983u);
+            }
+
+            vec3 tot_rgb = fma(diff_rgb + sss_rgb, diff_alb_over_pi, spec_rgb);
+            float lum = fma(tot_rgb.z, uintBitsToFloat(0x3d93dd98u),
+                        fma(tot_rgb.y, uintBitsToFloat(0x3f371759u),
+                            uintBitsToFloat(0x3e59b3d0u) * tot_rgb.x));
+            cand_target = (250.0 >= lum) ? lum : fma(uintBitsToFloat(0x432d496bu), log2(lum), uintBitsToFloat(0xc48d4bb0u));
+        }
+
+        // Reservoir merge (RIS)
+        uint p_hi, p_lo;
+        umulExtended(0x80000800u, halton_idx, p_hi, p_lo);
+        uint carry = ((p_lo + 0x80000800u) < p_lo) ? 1u : 0u;
+        uint q_h = (p_hi + carry) >> 19u;
+        uint h_rem = halton_idx - 0x000fffffu * q_h;
+        halton_idx += 1u;
+
+        rng_state = rng_state * 0x0019660du + 0x006ef35fu;
+        float u_ris = fract(fma(float(h_rem), uintBitsToFloat(0x3ec3910du), float(rng_state & 0x00ffffffu) * uintBitsToFloat(0x33800000u)));
+
+        float eff_m = gmin(max_m, nr_m);
+        float cand_w = (cand_target * (nr_ok ? nr_w5 : 0.0)) * eff_m;
+        cur_m += eff_m;
+        w_sum = fma(eff_m, cand_target * (nr_ok ? nr_w5 : 0.0), w_sum);
+
+        uint n_meta = ld1(base1, stride1, n_lin_idx, 12u);
+        if ((u_ris * w_sum) < cand_w) {
+            cur_r0 = cand_r0;
+            cur_r1 = cand_r1;
+            cur_r2_lo = nr_ok ? (nr_w2 & 0x003fffffu) : 0x003f63d0u;
+            cur_target = cand_target;
+            cur_age  = nr_ok ? ((n_meta >> 16u) & 0xffu) : 0u;
+            cur_offx = uint(ox) + (nr_ok ? uint(bitfieldExtract(int(n_meta), 0, 8)) : 0u);
+            cur_offy = uint(oy) + (nr_ok ? uint(bitfieldExtract(int(n_meta), 8, 8)) : 0u);
+        }
+    }
+
+    // Finalize & write output reservoir to buffers[5] with KYTY_GPU_DIRTY_TRACK
+    float denom = cur_m * cur_target;
+    float inv_denom = 1.0 / denom;
+    float out_w = !(denom < uintBitsToFloat(0x34000000u)) ? (inv_denom * w_sum) : 0.0;
+    float final_w = (cur_r0 != 0u) ? out_w : w_sum;
+
+    uint out_r2 = (uint(cur_m) << 22u) | cur_r2_lo;
+    uint clamped_x = uint(clamp(int(cur_offx), -127, 127)) & 0xffu;
+    uint clamped_y = (uint(clamp(int(cur_offy), -127, 127)) & 0xffu) << 8u;
+    uint out_r3 = (min(255u, cur_age) << 16u) | (clamped_x | clamped_y);
+
+    uint base_off = lin_idx * stride5 + base5;
+    uint idx0 = BIDX(base_off + 0u,  base5);
+    uint idx1 = BIDX(base_off + 4u,  base5);
+    uint idx2 = BIDX(base_off + 8u,  base5);
+    uint idx3 = BIDX(base_off + 12u, base5);
+    uint idx4 = BIDX(base_off + 16u, base5);
+    uint idx5 = BIDX(base_off + 20u, base5);
+
+    buffers[5].d[idx0] = cur_r0;
+    markStore5(idx0);
+    buffers[5].d[idx1] = cur_r1;
+    markStore5(idx1);
+    buffers[5].d[idx2] = out_r2;
+    markStore5(idx2);
+    buffers[5].d[idx3] = out_r3;
+    markStore5(idx3);
+    buffers[5].d[idx4] = floatBitsToUint(cur_target);
+    markStore5(idx4);
+    buffers[5].d[idx5] = floatBitsToUint(final_w);
+    markStore5(idx5);
+}

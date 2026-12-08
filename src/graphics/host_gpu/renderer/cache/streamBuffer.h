@@ -27,6 +27,16 @@ enum class MemoryUsage : uint8_t {
 	Stream,
 };
 
+// Which caller recorded a Buffer::Fill (KYTY_DEBUG_FILL_SITES=1 counts them per 10 s).
+enum class FillSite : uint8_t {
+	DmaFill,
+	LabelMirror,
+	Gds,
+	BdaPageTable,
+	Other,
+	Count,
+};
+
 inline constexpr vk::BufferUsageFlags ReadFlags =
     vk::BufferUsageFlagBits::eTransferSrc | vk::BufferUsageFlagBits::eUniformBuffer |
     vk::BufferUsageFlagBits::eIndexBuffer | vk::BufferUsageFlagBits::eVertexBuffer |
@@ -46,6 +56,7 @@ public:
 	[[nodiscard]] uint64_t           Size() const noexcept { return m_size; }
 	[[nodiscard]] std::span<uint8_t> Mapped() const noexcept { return m_mapped; }
 	[[nodiscard]] bool               IsCoherent() const noexcept { return m_coherent; }
+	[[nodiscard]] bool               IsDeviceLocal() const noexcept { return m_device_local; }
 	// The Vulkan memory property flags of the allocation.
 	[[nodiscard]] uint32_t           MemoryProperties() const noexcept;
 	[[nodiscard]] MemoryUsage        Usage() const noexcept { return m_usage; }
@@ -71,7 +82,7 @@ public:
 	              vk::AccessFlags destination_after  = LaterAccessOr(LaterSite::CopyFrom,
 	                                                                 vk::AccessFlagBits::eMemoryRead |
 	                                                                     vk::AccessFlagBits::eMemoryWrite));
-	void Fill(uint64_t offset, uint64_t size, uint32_t value);
+	void Fill(uint64_t offset, uint64_t size, uint32_t value, FillSite site = FillSite::Other);
 
 	// BufferCache state lives directly on the resource.
 	bool   is_deleted   = false;
@@ -103,6 +114,7 @@ private:
 	VmaAllocation                 m_allocation = nullptr;
 	uint64_t                      m_size;
 	bool                          m_coherent = false;
+	bool                          m_device_local = true;
 	std::span<uint8_t>            m_mapped;
 };
 

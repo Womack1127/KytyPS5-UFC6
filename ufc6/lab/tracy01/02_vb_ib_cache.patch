@@ -1,0 +1,268 @@
+--- a/src/graphics/host_gpu/renderer/render.h
++++ b/src/graphics/host_gpu/renderer/render.h
+@@ -203,6 +203,14 @@
+ 		std::array<vk::Bool32, RENDER_COLOR_ATTACHMENTS_MAX> color_write {};
+ 		bool                                        feedback_valid = false;
+ 		vk::ImageAspectFlags                        feedback;
++		// KYTY_VB_IB_CACHE: last bound vertex/index buffers on this command buffer.
++		uint32_t                                    vb_count = 0;
++		std::array<vk::Buffer, 32>                  vb_buffers {};
++		std::array<vk::DeviceSize, 32>              vb_offsets {};
++		std::array<vk::DeviceSize, 32>              vb_sizes {};
++		vk::Buffer                                  ib_buffer = nullptr;
++		vk::DeviceSize                              ib_offset = 0;
++		vk::IndexType                               ib_type   = vk::IndexType::eUint16;
+ 	};
+ 	[[nodiscard]] GraphicsState& GetGraphicsState() const noexcept { return m_graphics_state; }
+ 	void InvalidateGraphicsState() const noexcept { m_graphics_state = {}; }
+@@ -609,6 +617,18 @@
+ 	std::vector<vk::DescriptorImageInfo>  m_descriptor_images;
+ 	std::vector<vk::WriteDescriptorSet>   m_descriptor_writes;
+ 	std::vector<uint32_t>                 m_image_occurrences;
++	// KYTY_VB_IB_CACHE: direct-mapped read-only VB/IB host-buffer cache.
++	struct BufferRangeCacheEntry {
++		uint64_t   address        = 0;
++		uint64_t   requested_size = 0;
++		uint64_t   clamped_size   = 0;
++		BufferId   id;
++		vk::Buffer handle         = nullptr;
++		uint64_t   offset         = 0;
++		uint64_t   map_generation = 0;
++		uint64_t   buffer_set     = 0;
++	};
++	std::array<BufferRangeCacheEntry, 64> m_vb_ib_cache;
+ 	std::unique_ptr<MeshIndirectArgs>     m_mesh_indirect; // Created on first GPU-args draw.
+ 	// Created on the first indirect dispatch in thread dimensions.
+ 	std::unique_ptr<DispatchThreadGroups> m_dispatch_groups;
+--- a/src/graphics/host_gpu/renderer/renderDraw.cpp
++++ b/src/graphics/host_gpu/renderer/renderDraw.cpp
+@@ -1387,9 +1387,26 @@
+ 	uint32_t                               count = 0;
+ };
+
++// KYTY_VB_IB_CACHE=1 (toggle via KYTY_VB_IB_CACHE_OFF_FILE): cache clean read-only VB/IB
++// acquisitions via BufferCache::KeepReadBinding and filter redundant vkCmdBindVertexBuffers2/IndexBuffer.
++static bool VbIbCacheEnabled() {
++	static const bool enabled = [] {
++		const char* text = KYTY_GETENV("KYTY_VB_IB_CACHE");
++		return text != nullptr && std::strcmp(text, "0") != 0;
++	}();
++	static FileSwitch off(KYTY_GETENV("KYTY_VB_IB_CACHE_OFF_FILE"), "vb-ib-cache");
++	return enabled && !off.Exists();
++}
++
++static uint32_t VbIbCacheSlot(uint64_t address, uint64_t size) noexcept {
++	const uint64_t x = (address >> 4u) ^ (size * 0x9e3779b97f4a7c15ull);
++	return static_cast<uint32_t>((x ^ (x >> 17u)) & 63u);
++}
++
+ // Fills `prepared` in place: it is three RES_MAX arrays, which a returned copy moved per draw.
++template <typename RangeCache>
+ static void AcquireVertexBuffers(CommandBuffer& buffer, const ShaderVertexInputInfo& vs_input_info,
+-                                 PreparedVertexBuffers& prepared) {
++                                 PreparedVertexBuffers& prepared, RangeCache& range_cache) {
+ 	EXIT_IF(vs_input_info.buffers_num < 0 ||
+ 	        vs_input_info.buffers_num > ShaderVertexInputInfo::RES_MAX);
+
+@@ -1430,16 +1447,50 @@
+ 		merged_ranges[merged_count++] = {range.base_address, range.requested_end, 0, nullptr, 0};
+ 	}
+
+-	auto& cache = buffer.GetContext().GetBufferCache();
++	auto&      cache   = buffer.GetContext().GetBufferCache();
++	const bool caching = VbIbCacheEnabled();
++	const auto map_gen = caching ? Libs::LibKernel::Memory::RangeMapGeneration() + 1u : 0u;
++	const auto buf_set = caching ? cache.BufferSetGeneration() : 0u;
++	std::array<vk::Buffer, ShaderVertexInputInfo::RES_MAX> merged_handles {};
+ 	for (uint32_t i = 0; i < merged_count; i++) {
+-		auto& range = merged_ranges[i];
++		auto&      range = merged_ranges[i];
++		const auto req   = range.RequestedSize();
++		if (caching) {
++			const auto& entry = range_cache[VbIbCacheSlot(range.base_address, req)];
++			if (entry.map_generation == map_gen && entry.buffer_set == buf_set &&
++			    entry.address == range.base_address && entry.requested_size == req &&
++			    entry.handle != nullptr &&
++			    cache.KeepReadBinding(entry.id, entry.address, entry.clamped_size)) {
++				range.acquired_end  = range.base_address + entry.clamped_size;
++				merged_handles[i]   = entry.handle;
++				range.buffer_offset = entry.offset;
++				continue;
++			}
++		}
+ 		// PPSA20298
+-		const auto size =
+-		    Libs::LibKernel::Memory::ClampRangeSize(range.base_address, range.RequestedSize());
++		const auto size = Libs::LibKernel::Memory::ClampRangeSize(range.base_address, req);
+ 		range.acquired_end = range.base_address + size;
+-		const auto [host, offset] = cache.ObtainBuffer(range.base_address, size, false);
+-		range.buffer        = host;
+-		range.buffer_offset = offset;
++		if (caching) {
++			const auto id             = cache.FindBuffer(range.base_address, size);
++			const auto [host, offset] = cache.ObtainBuffer(range.base_address, size, false, false, id);
++			merged_handles[i]         = host->Handle();
++			range.buffer_offset       = offset;
++			if (cache.IsBufferHandle(id, merged_handles[i])) {
++				auto& entry          = range_cache[VbIbCacheSlot(range.base_address, req)];
++				entry.address        = range.base_address;
++				entry.requested_size = req;
++				entry.clamped_size   = size;
++				entry.id             = id;
++				entry.handle         = merged_handles[i];
++				entry.offset         = offset;
++				entry.map_generation = map_gen;
++				entry.buffer_set     = cache.BufferSetGeneration();
++			}
++		} else {
++			const auto [host, offset] = cache.ObtainBuffer(range.base_address, size, false);
++			merged_handles[i]         = host->Handle();
++			range.buffer_offset       = offset;
++		}
+ 	}
+
+ 	// Rebuild slot bindings, offsetting non-empty slots into their acquired merged range.
+@@ -1468,7 +1519,8 @@
+ 			     vertex.addr);
+ 		}
+
+-		prepared.buffers[i] = range->buffer->Handle();
++		const auto merged_index = static_cast<size_t>(range - merged_ranges.begin());
++		prepared.buffers[i]     = merged_handles[merged_index];
+ 		prepared.offsets[i] = range->buffer_offset + vertex.addr - range->base_address;
+ 		prepared.sizes[i]   = std::min(size, range->acquired_end - vertex.addr);
+ 	}
+@@ -2524,8 +2576,10 @@
+ 	return true;
+ }
+
++template <typename RangeCache>
+ static PreparedIndexBuffer PrepareIndexBuffer(CommandBuffer&               buffer,
+-                                              const DrawIndexBufferSource& source) {
++                                              const DrawIndexBufferSource& source,
++                                              RangeCache&                  range_cache) {
+ 	PreparedIndexBuffer prepared;
+ 	if (source.size == 0) {
+ 		return prepared;
+@@ -2535,6 +2589,33 @@
+ 		auto& stream = buffer.GetContext().GetBufferCache().GetUtilityBuffer(MemoryUsage::Stream);
+ 		prepared.offset = stream.Copy(source.host_data, source.size, 16);
+ 		prepared.buffer = stream.Handle();
++	} else if (VbIbCacheEnabled()) {
++		auto&      cache   = buffer.GetContext().GetBufferCache();
++		const auto map_gen = Libs::LibKernel::Memory::RangeMapGeneration() + 1u;
++		const auto buf_set = cache.BufferSetGeneration();
++		auto&      entry   = range_cache[VbIbCacheSlot(source.address, source.size)];
++		if (entry.map_generation == map_gen && entry.buffer_set == buf_set &&
++		    entry.address == source.address && entry.requested_size == source.size &&
++		    entry.clamped_size == source.size && entry.handle != nullptr &&
++		    cache.KeepReadBinding(entry.id, entry.address, entry.clamped_size)) {
++			prepared.buffer = entry.handle;
++			prepared.offset = entry.offset;
++		} else {
++			const auto id                   = cache.FindBuffer(source.address, source.size);
++			const auto [buffer_ptr, offset] = cache.ObtainBuffer(source.address, source.size, false, false, id);
++			prepared.buffer                 = buffer_ptr->Handle();
++			prepared.offset                 = offset;
++			if (cache.IsBufferHandle(id, prepared.buffer)) {
++				entry.address        = source.address;
++				entry.requested_size = source.size;
++				entry.clamped_size   = source.size;
++				entry.id             = id;
++				entry.handle         = prepared.buffer;
++				entry.offset         = offset;
++				entry.map_generation = map_gen;
++				entry.buffer_set     = cache.BufferSetGeneration();
++			}
++		}
+ 	} else {
+ 		auto [buffer_ptr, offset] =
+ 		    buffer.GetContext().GetBufferCache().ObtainBuffer(source.address, source.size, false);
+@@ -2544,21 +2625,50 @@
+ 	return prepared;
+ }
+
+-static void CommitVertexBuffers(vk::CommandBuffer            vk_buffer,
++static void CommitVertexBuffers(CommandBuffer& buffer, vk::CommandBuffer vk_buffer,
+                                 const PreparedVertexBuffers& prepared) {
+ 	for (uint32_t i = 0; i < prepared.count; i++) {
+ 		EXIT_IF(prepared.buffers[i] == nullptr);
+ 	}
+-	if (prepared.count != 0) {
+-		// Guest descriptor bounds must survive allocation merging in the cache.
+-		vk_buffer.bindVertexBuffers2(0, prepared.count, prepared.buffers.data(),
+-		                             prepared.offsets.data(), prepared.sizes.data(), nullptr);
+-	}
+-}
+-
+-static void CommitIndexBuffer(vk::CommandBuffer vk_buffer, const PreparedIndexBuffer& prepared) {
++	if (prepared.count == 0) {
++		return;
++	}
++	if (VbIbCacheEnabled() && GraphicsStateFilterEnabled() &&
++	    prepared.count <= CommandBuffer::GraphicsState {}.vb_buffers.size()) {
++		auto& known = buffer.GetGraphicsState();
++		if (known.vb_count == prepared.count &&
++		    std::equal(prepared.buffers.begin(), prepared.buffers.begin() + prepared.count,
++		               known.vb_buffers.begin()) &&
++		    std::equal(prepared.offsets.begin(), prepared.offsets.begin() + prepared.count,
++		               known.vb_offsets.begin()) &&
++		    std::equal(prepared.sizes.begin(), prepared.sizes.begin() + prepared.count,
++		               known.vb_sizes.begin())) {
++			return;
++		}
++		known.vb_count = prepared.count;
++		std::copy_n(prepared.buffers.begin(), prepared.count, known.vb_buffers.begin());
++		std::copy_n(prepared.offsets.begin(), prepared.count, known.vb_offsets.begin());
++		std::copy_n(prepared.sizes.begin(), prepared.count, known.vb_sizes.begin());
++	}
++	// Guest descriptor bounds must survive allocation merging in the cache.
++	vk_buffer.bindVertexBuffers2(0, prepared.count, prepared.buffers.data(),
++	                             prepared.offsets.data(), prepared.sizes.data(), nullptr);
++}
++
++static void CommitIndexBuffer(CommandBuffer& buffer, vk::CommandBuffer vk_buffer,
++                              const PreparedIndexBuffer& prepared) {
+ 	if (prepared.buffer == nullptr) {
+ 		return;
++	}
++	if (VbIbCacheEnabled() && GraphicsStateFilterEnabled()) {
++		auto& known = buffer.GetGraphicsState();
++		if (known.ib_buffer == prepared.buffer && known.ib_offset == prepared.offset &&
++		    known.ib_type == prepared.type) {
++			return;
++		}
++		known.ib_buffer = prepared.buffer;
++		known.ib_offset = prepared.offset;
++		known.ib_type   = prepared.type;
+ 	}
+ 	vk_buffer.bindIndexBuffer(prepared.buffer, prepared.offset, prepared.type);
+ }
+@@ -3934,8 +4044,8 @@
+ 	PreparedIndexBuffer   index_binding;
+ 	if (!mesh_active) {
+ 		LogDrawPhase(draw.Name(), "PrepareVertexBuffers");
+-		AcquireVertexBuffers(buffer, state.vertex_info[0], vertex_bindings);
+-		index_binding   = PrepareIndexBuffer(buffer, index_source);
++		AcquireVertexBuffers(buffer, state.vertex_info[0], vertex_bindings, m_vb_ib_cache);
++		index_binding   = PrepareIndexBuffer(buffer, index_source, m_vb_ib_cache);
+ 	}
+ 	g_draw_phases.Mark(DrawPhaseTimer::GraphicsBindings);
+ 	vk::ImageAspectFlags feedback_aspects;
+@@ -4317,14 +4427,14 @@
+ 		}
+ 	}
+ 	if (!mesh_active) {
+-		CommitVertexBuffers(vk_buffer, vertex_bindings);
++		CommitVertexBuffers(buffer, vk_buffer, vertex_bindings);
+ 	}
+ 	if (state.ps_active && !draw.IsIndexed()) {
+ 		SetDrawDebugPhase(buffer, submit_id, draw, 0x300u);
+ 	}
+ 	CommitBindings(buffer, vk::PipelineBindPoint::eGraphics, pipeline, stages);
+ 	if (!mesh_active) {
+-		CommitIndexBuffer(vk_buffer, index_binding);
++		CommitIndexBuffer(buffer, vk_buffer, index_binding);
+ 	}
+ 	if (state.ps_active && state.ps_input_info.id_buffer_slot != UINT32_MAX && !mesh_active) {
+ 		// Layouts reserve this dword for graphics stages (BindingLayout::reserve_object_id); a stage

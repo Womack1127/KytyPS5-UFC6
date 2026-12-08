@@ -4,6 +4,7 @@
 #include "common/logging/log.h"
 #include "common/profiler.h"
 #include "graphics/host_gpu/handleRegistry.h"
+#include "graphics/host_gpu/portability.h"
 #include "graphics/host_gpu/renderer/cache/streamBuffer.h"
 #include "graphics/host_gpu/renderer/commandScheduler.h"
 #include "graphics/host_gpu/renderer/debug.h"
@@ -401,6 +402,7 @@ static void ZeroNewImage(vk::Image image, const ImageInfo& info, vk::CommandBuff
 	vk::DependencyInfo dependency {};
 	dependency.imageMemoryBarrierCount = 1;
 	dependency.pImageMemoryBarriers    = &barrier;
+	DrainStats::NoteBarrier2("image initial clear", dependency);
 	command.pipelineBarrier2(dependency);
 	if (depth) {
 		const vk::ClearDepthStencilValue zero {0.0f, 0};
@@ -413,12 +415,13 @@ static void ZeroNewImage(vk::Image image, const ImageInfo& info, vk::CommandBuff
 }
 
 void Image::Transit(vk::ImageLayout destination_layout, vk::AccessFlags2 destination_access,
-                    std::optional<ImageSubresourceRange> range, vk::CommandBuffer command_buffer) {
+                    std::optional<ImageSubresourceRange> range, vk::CommandBuffer command_buffer,
+                    bool zero_new) {
 	NoteNullImage(*this, "transit");
 	if (backing.state.layout == vk::ImageLayout::eUndefined && backing.subresource_states.empty() &&
 	    destination_layout != vk::ImageLayout::eUndefined &&
 	    destination_layout != vk::ImageLayout::eTransferDstOptimal && backing.image &&
-	    ZeroNewImages() && vk::blockExtent(info.pixel_format)[0] == 1) {
+	    zero_new && ZeroNewImages() && vk::blockExtent(info.pixel_format)[0] == 1) {
 		m_scheduler.EndRendering();
 		ZeroNewImage(backing.image, info, command_buffer);
 		backing.state = {vk::PipelineStageFlagBits2::eTransfer, vk::AccessFlagBits2::eTransferWrite,
@@ -441,6 +444,31 @@ void Image::Transit(vk::ImageLayout destination_layout, vk::AccessFlags2 destina
 	if (barriers.empty()) {
 		return;
 	}
+	// A plain texture read after a write keeps its barrier even in a chain: sampling goes through
+	// the texture cache, which a storage write does not update (black boxes on the fighters with
+	// KYTY_SAMPLE_GENERAL, 2026-12-05).
+	const bool skippable = std::ranges::all_of(barriers, [](const vk::ImageMemoryBarrier2& b) {
+		constexpr auto writes = vk::AccessFlagBits2::eShaderWrite | vk::AccessFlagBits2::eShaderStorageWrite |
+		                        vk::AccessFlagBits2::eMemoryWrite | vk::AccessFlagBits2::eTransferWrite;
+		const bool sample_after_write =
+		    static_cast<bool>(b.srcAccessMask & writes) && b.dstAccessMask == vk::AccessFlagBits2::eShaderRead;
+		return b.oldLayout == b.newLayout && !sample_after_write;
+	});
+	// KYTY_CHAIN_IMAGE_SKIP=1 (A/B feature "chainimg"): a dispatch that continues a compute chain
+	// records no barrier that only orders accesses (a storage image the previous dispatch also
+	// used): the game asked for no sync between the two, as with the chain's buffers. Layout changes
+	// keep theirs. The state is updated either way.
+	static const bool chain_skip = [] {
+		const char* value = KYTY_GETENV("KYTY_CHAIN_IMAGE_SKIP");
+		return value != nullptr && value[0] == '1';
+	}();
+	static const bool chain_skip_ab = AbSelected("chainimg");
+	if (t_transit_in_chain && skippable && chain_skip &&
+	    Portability::Allow(Portability::Switch::ChainImageSkip) &&
+	    !(chain_skip_ab && AbFeatureOff())) {
+		DrainStats::NoteBarrier("image hazard in chain (skipped)");
+		return;
+	}
 	if (g_render_debug_counters.counting.load(std::memory_order_relaxed)) [[unlikely]] {
 		g_render_debug_counters.image_barriers.fetch_add(1, std::memory_order_relaxed);
 	}
@@ -459,6 +487,10 @@ void Image::Transit(vk::ImageLayout destination_layout, vk::AccessFlags2 destina
 	vk::DependencyInfo dependency {};
 	dependency.imageMemoryBarrierCount = static_cast<uint32_t>(barriers.size());
 	dependency.pImageMemoryBarriers    = barriers.data();
+	DrainStats::NoteBarrier2(!skippable            ? "image layout or sample (Transit)"
+	                         : t_transit_in_chain ? "image hazard in chain (Transit)"
+	                                              : "image hazard (Transit)",
+	                         dependency);
 	command_buffer.pipelineBarrier2(dependency);
 }
 
@@ -469,9 +501,40 @@ void Image::Upload(std::span<const vk::BufferImageCopy> copies, vk::Buffer buffe
 	std::vector<vk::BufferImageCopy> clamped;
 	copies = ClampCopyRegions(info, backing.format, "upload", copies, offset, size, capacity, clamped);
 	m_scheduler.EndRendering();
+	// KYTY_IMAGE_UPLOAD_NARROW=1 (cloud-21b rank 4, KYTY_IMAGE_UPLOAD_NARROW_OFF_FILE in-run A/B): the
+	// source buffer barriers name the stages that can touch guest memory (graphics, compute,
+	// transfer, host) instead of all commands, and the post-copy one is execution-only (the copy
+	// only reads the source: write-after-read). Graphics stages stay in: pixel shaders can write it.
+	static const bool narrow_upload_cfg = [] {
+		const char* text = KYTY_GETENV("KYTY_IMAGE_UPLOAD_NARROW");
+		return text != nullptr && text[0] == '1';
+	}();
+	static FileSwitch narrow_upload_off(KYTY_GETENV("KYTY_IMAGE_UPLOAD_NARROW_OFF_FILE"),
+	                                    "image-upload-narrow");
+	const bool narrow_upload = narrow_upload_cfg && !narrow_upload_off.Exists();
+	// KYTY_IMAGE_UPLOAD_STAGING_SKIP=1 (cloud-26): when the source is a host-written staging buffer
+	// (!IsBufferModified()), Vulkan queue submission already makes host writes visible to eTransfer
+	// and the staging ring is not reused until the tick completes, so skip the source buffer barriers.
+	static const bool staging_skip_cfg = [] {
+		const char* text = KYTY_GETENV("KYTY_IMAGE_UPLOAD_STAGING_SKIP");
+		const bool  on   = text != nullptr && text[0] == '1';
+		if (on) {
+			std::printf("image-upload-staging-skip: ON (KYTY_IMAGE_UPLOAD_STAGING_SKIP=1)\n");
+			std::fflush(stdout);
+		}
+		return on;
+	}();
+	const bool skip_src_barrier = staging_skip_cfg && !IsBufferModified();
+	constexpr vk::PipelineStageFlags2 kUploadSrcStages =
+	    vk::PipelineStageFlagBits2::eAllGraphics | vk::PipelineStageFlagBits2::eComputeShader |
+	    vk::PipelineStageFlagBits2::eTransfer | vk::PipelineStageFlagBits2::eHost;
 	vk::BufferMemoryBarrier2 buffer_barrier {};
-	buffer_barrier.srcStageMask        = vk::PipelineStageFlagBits2::eAllCommands;
-	buffer_barrier.srcAccessMask       = vk::AccessFlagBits2::eMemoryWrite;
+	buffer_barrier.srcStageMask =
+	    narrow_upload ? kUploadSrcStages : vk::PipelineStageFlags2 {vk::PipelineStageFlagBits2::eAllCommands};
+	buffer_barrier.srcAccessMask =
+	    narrow_upload ? (vk::AccessFlagBits2::eShaderWrite | vk::AccessFlagBits2::eTransferWrite |
+	                     vk::AccessFlagBits2::eHostWrite)
+	                  : vk::AccessFlags2 {vk::AccessFlagBits2::eMemoryWrite};
 	buffer_barrier.dstStageMask        = vk::PipelineStageFlagBits2::eTransfer;
 	buffer_barrier.dstAccessMask       = vk::AccessFlagBits2::eTransferRead;
 	buffer_barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
@@ -484,8 +547,8 @@ void Image::Upload(std::span<const vk::BufferImageCopy> copies, vk::Buffer buffe
 	                vk::PipelineStageFlagBits2::eCopy, {});
 	vk::DependencyInfo dependency {};
 	dependency.dependencyFlags          = vk::DependencyFlagBits::eByRegion;
-	dependency.bufferMemoryBarrierCount = 1;
-	dependency.pBufferMemoryBarriers    = &buffer_barrier;
+	dependency.bufferMemoryBarrierCount = skip_src_barrier ? 0u : 1u;
+	dependency.pBufferMemoryBarriers    = skip_src_barrier ? nullptr : &buffer_barrier;
 	dependency.imageMemoryBarrierCount  = static_cast<uint32_t>(image_barriers.size());
 	dependency.pImageMemoryBarriers     = image_barriers.data();
 	auto command                        = m_scheduler.Current().Handle();
@@ -494,7 +557,32 @@ void Image::Upload(std::span<const vk::BufferImageCopy> copies, vk::Buffer buffe
 		NoteGpuOp("upload", info.data.address, reinterpret_cast<uint64_t>(static_cast<VkBuffer>(buffer)), offset, size,
 		          reinterpret_cast<uint64_t>(static_cast<VkImage>(backing.image)), 0, info.data.size);
 	}
-	command.pipelineBarrier2(dependency);
+	DrainStats::NoteBarrier2("image upload", dependency);
+	if (DrainStats::BarrierSourcesEnabled()) [[unlikely]] {
+		// Why and how much (Play-perf "barriers"): Nsight 2026-12-05 put 8 uploads a frame at 0.8 ms.
+		// mark_reason is only kept under RenderDoc: the image's state says why instead.
+		static constexpr const char* Cause[5][2] = {
+		    {"upload cause: new image", "upload cause: new image, > 1 MiB"},
+		    {"upload cause: GPU wrote its memory", "upload cause: GPU wrote its memory, > 1 MiB"},
+		    {"upload cause: CPU write", "upload cause: CPU write, > 1 MiB"},
+		    {"upload cause: CPU write same page", "upload cause: CPU write same page, > 1 MiB"},
+		    {"upload cause: other (copy source, stencil)", "upload cause: other, > 1 MiB"}};
+		const int cause = !m_uploaded                ? 0
+		                  : IsBufferModified()       ? 1
+		                  : IsDefinitelyCpuDirty()   ? 2
+		                  : IsMaybeCpuDirty()        ? 3
+		                                             : 4;
+		DrainStats::NoteBarrierSlow(Cause[cause][size > (1u << 20u) ? 1 : 0], 0, 0);
+		DrainStats::NoteBarrierSlow(size <= (64u << 10u)   ? "upload size <= 64 KiB"
+		                            : size <= (1u << 20u)  ? "upload size <= 1 MiB"
+		                            : size <= (16u << 20u) ? "upload size <= 16 MiB"
+		                                                   : "upload size > 16 MiB",
+		                            0, 0);
+	}
+	m_uploaded = true;
+	if (dependency.bufferMemoryBarrierCount != 0 || dependency.imageMemoryBarrierCount != 0) {
+		command.pipelineBarrier2(dependency);
+	}
 	// With --rd the capture shows why the emulator loads this image from guest memory.
 	InsertCaptureLabelF(command,
 	                    "Kyty.Upload guest=0x{:x} size=0x{:x} {}x{} format={} cpu_dirty={} "
@@ -510,13 +598,44 @@ void Image::Upload(std::span<const vk::BufferImageCopy> copies, vk::Buffer buffe
 		                          static_cast<uint32_t>(copies.size()), copies.data());
 	}
 	buffer_barrier.srcStageMask  = vk::PipelineStageFlagBits2::eTransfer;
-	buffer_barrier.srcAccessMask = vk::AccessFlagBits2::eTransferRead;
-	buffer_barrier.dstStageMask  = vk::PipelineStageFlagBits2::eAllCommands;
+	buffer_barrier.srcAccessMask =
+	    narrow_upload ? vk::AccessFlags2 {} : vk::AccessFlags2 {vk::AccessFlagBits2::eTransferRead};
+	buffer_barrier.dstStageMask =
+	    narrow_upload ? (kUploadSrcStages & ~vk::PipelineStageFlags2 {vk::PipelineStageFlagBits2::eHost})
+	                  : vk::PipelineStageFlags2 {vk::PipelineStageFlagBits2::eAllCommands};
 	buffer_barrier.dstAccessMask =
-	    LaterAccessOr(LaterSite::Image, vk::AccessFlagBits2::eMemoryRead | vk::AccessFlagBits2::eMemoryWrite);
+	    narrow_upload ? vk::AccessFlags2 {}
+	                  : LaterAccessOr(LaterSite::Image,
+	                                  vk::AccessFlagBits2::eMemoryRead | vk::AccessFlagBits2::eMemoryWrite);
+	dependency.bufferMemoryBarrierCount = skip_src_barrier ? 0u : 1u;
+	dependency.pBufferMemoryBarriers    = skip_src_barrier ? nullptr : &buffer_barrier;
 	dependency.imageMemoryBarrierCount = 0;
 	dependency.pImageMemoryBarriers    = nullptr;
-	command.pipelineBarrier2(dependency);
+	// KYTY_UPLOAD_ONE_BARRIER=0 turns it off: the layout change Transit would record next rides in
+	// this barrier, one GPU drain instead of two per upload (Nsight 2026-12-05: upload barriers
+	// 0.5 ms a frame with every SM idle). Same stages and accesses as Transit below.
+	static const bool one_barrier = [] {
+		const char* text = KYTY_GETENV("KYTY_UPLOAD_ONE_BARRIER");
+		return text == nullptr || text[0] != '0';
+	}();
+	if (one_barrier) {
+		const auto layout = GetBarriers(
+		    vk::ImageLayout::eGeneral, vk::AccessFlagBits2::eShaderRead | vk::AccessFlagBits2::eTransferRead,
+		    vk::PipelineStageFlagBits2::eTransfer | vk::PipelineStageFlagBits2::eAllGraphics |
+		        vk::PipelineStageFlagBits2::eComputeShader,
+		    {});
+		dependency.imageMemoryBarrierCount = static_cast<uint32_t>(layout.size());
+		dependency.pImageMemoryBarriers    = layout.data();
+		if (dependency.bufferMemoryBarrierCount != 0 || dependency.imageMemoryBarrierCount != 0) {
+			DrainStats::NoteBarrier2("image upload", dependency);
+			command.pipelineBarrier2(dependency);
+		}
+		return;
+	}
+	if (dependency.bufferMemoryBarrierCount != 0) {
+		DrainStats::NoteBarrier2("image upload", dependency);
+		command.pipelineBarrier2(dependency);
+	}
 	Transit(vk::ImageLayout::eGeneral,
 	        vk::AccessFlagBits2::eShaderRead | vk::AccessFlagBits2::eTransferRead, {}, command);
 }
@@ -555,6 +674,7 @@ void Image::Download(std::span<const vk::BufferImageCopy> copies, vk::Buffer buf
 		NoteGpuOp("download", info.data.address, reinterpret_cast<uint64_t>(static_cast<VkImage>(backing.image)), 0, info.data.size,
 		          reinterpret_cast<uint64_t>(static_cast<VkBuffer>(buffer)), offset, size);
 	}
+	DrainStats::NoteBarrier2("image download", dependency);
 	command.pipelineBarrier2(dependency);
 	if (!copies.empty()) {
 		command.copyImageToBuffer(backing.image, vk::ImageLayout::eTransferSrcOptimal, buffer,
@@ -567,6 +687,7 @@ void Image::Download(std::span<const vk::BufferImageCopy> copies, vk::Buffer buf
 	    LaterAccessOr(LaterSite::Image, vk::AccessFlagBits2::eMemoryRead | vk::AccessFlagBits2::eMemoryWrite);
 	dependency.imageMemoryBarrierCount = 0;
 	dependency.pImageMemoryBarriers    = nullptr;
+	DrainStats::NoteBarrier2("image download", dependency);
 	command.pipelineBarrier2(dependency);
 }
 
@@ -807,6 +928,7 @@ void Image::CopyImageWithBuffer(Image& source, Buffer& buffer, TileManager& tile
 				barrier.size          = copy_size;
 				barrier.srcAccessMask = vk::AccessFlagBits2::eTransferRead;
 				barrier.dstAccessMask = vk::AccessFlagBits2::eTransferWrite;
+				DrainStats::NoteBarrier2("image reinterpret copy", dependency);
 				command.pipelineBarrier2(dependency);
 				command.copyImageToBuffer(source.backing.image,
 				                          vk::ImageLayout::eTransferSrcOptimal, buffer.Handle(),
@@ -822,6 +944,7 @@ void Image::CopyImageWithBuffer(Image& source, Buffer& buffer, TileManager& tile
 				} else {
 					barrier.srcAccessMask = vk::AccessFlagBits2::eTransferWrite;
 					barrier.dstAccessMask = vk::AccessFlagBits2::eTransferRead;
+					DrainStats::NoteBarrier2("image reinterpret copy", dependency);
 					command.pipelineBarrier2(dependency);
 				}
 				command.copyBufferToImage(buffer.Handle(), backing.image,

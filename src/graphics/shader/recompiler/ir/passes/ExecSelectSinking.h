@@ -24,6 +24,6 @@ struct ExecSelectSinkingStats {
 // either discards (select on e, EXEC-masked memory op) or that are discarded further on, and the
 // last select of the chain restores their old register. Run after SSA construction and read-lane
 // elimination; leaves replaced selects as identities for RemoveIdentities.
-ExecSelectSinkingStats SinkExecSelects(const BlockList& blocks);
+ExecSelectSinkingStats SinkExecSelects(const BlockList& blocks, bool is_compute = false);
 
 } // namespace Libs::Graphics::ShaderRecompiler::IR

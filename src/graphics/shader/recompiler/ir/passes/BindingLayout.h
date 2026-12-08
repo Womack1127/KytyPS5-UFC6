@@ -25,6 +25,10 @@ uint32_t ShaderDataBaseDwords(const Program& program);
 
 SharedMemoryResources CollectMemoryResources(const Program& program, std::vector<uint32_t>& buffers);
 bool UsesFlattenedSrt(const Program& program);
+// The buffers that get a uniform view (DescriptorBindingKind::UniformBuffers) when enabled.
+std::vector<uint32_t> ConstantOnlyBuffers(const Program& program);
+// A constant read (ReadConstBuffer) at an immediate offset inside the uniform view.
+bool UniformViewRead(const Program& program, const Inst& inst);
 
 const DescriptorBinding* FindBinding(const BindingLayout& layout, DescriptorBindingKind kind);
 

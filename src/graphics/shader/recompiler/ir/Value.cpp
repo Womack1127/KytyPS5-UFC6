@@ -120,7 +120,7 @@ Inst::~Inst() {
 
 Type Inst::GetType() const {
 	if (opcode == ValueOpcode::Phi) {
-		return static_cast<Type>(flags);
+		return static_cast<Type>(static_cast<uint32_t>(flags));
 	}
 	if (opcode == ValueOpcode::Identity && num_args != 0) {
 		return Arg(0).GetType();

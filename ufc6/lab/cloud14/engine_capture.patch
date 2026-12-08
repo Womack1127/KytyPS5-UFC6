@@ -1,0 +1,408 @@
+--- a/engine/bufferCache.h
++++ b/engine/bufferCache.h
+@@ -147,6 +147,12 @@
+ 	void DescribeDeviceAddress(uint64_t address) const;
+ 	// Debugging aid: prints the cache buffer owning that guest page and its page-table entry.
+ 	void DebugDescribePage(uint64_t vaddr);
++	// KYTY_DEBUG_BDA_CAPTURE: read-only GPU snapshots for offline harness verification.
++	[[nodiscard]] std::pair<uint64_t, uint64_t> DebugFindOwnerRange(uint64_t vaddr) const;
++	[[nodiscard]] std::vector<uint64_t> DebugCollectMappedPages(
++	    std::span<const std::pair<uint64_t, uint64_t>> ranges) const;
++	bool DebugReadVulkanBuffer(vk::Buffer src, uint64_t offset, uint64_t size, void* dst);
++	bool DebugReadGuestPages(std::span<const uint64_t> page_vaddrs, std::vector<uint8_t>& out);
+ 	[[nodiscard]] Buffer* GetFaultBuffer() noexcept { return m_fault_manager.GetFaultBuffer(); }
+ 	[[nodiscard]] std::pair<Buffer*, uint64_t> ObtainBufferForImage(uint64_t vaddr, uint64_t size);
+ 	void FillBuffer(uint64_t vaddr, uint64_t size, uint32_t value, bool is_gds);
+--- a/engine/bufferCache.cpp
++++ b/engine/bufferCache.cpp
+@@ -1469,6 +1469,123 @@
+ 	std::fflush(stdout);
+ }
+ 
++std::pair<uint64_t, uint64_t> BufferCache::DebugFindOwnerRange(uint64_t vaddr) const {
++	if (vaddr == 0) {
++		return {0, 0};
++	}
++	const auto* owner = m_page_table.Find(vaddr >> PageTable::kPageBits);
++	if (owner == nullptr || !*owner) {
++		return {0, 0};
++	}
++	const auto& buffer = m_slot_buffers[*owner];
++	if (buffer.is_deleted) {
++		return {0, 0};
++	}
++	return {buffer.CpuAddress(), buffer.Size()};
++}
++
++std::vector<uint64_t> BufferCache::DebugCollectMappedPages(
++    std::span<const std::pair<uint64_t, uint64_t>> ranges) const {
++	std::vector<uint64_t> pages;
++	for (const auto& [vaddr, size]: ranges) {
++		if (vaddr == 0 || size == 0) {
++			continue;
++		}
++		const uint64_t start = vaddr & ~(CACHING_PAGESIZE - 1u);
++		const uint64_t end   = (vaddr + size + CACHING_PAGESIZE - 1u) & ~(CACHING_PAGESIZE - 1u);
++		if (end <= start) {
++			continue;
++		}
++		for (uint64_t page = start; page < end; page += CACHING_PAGESIZE) {
++			const auto* owner = m_page_table.Find(page >> PageTable::kPageBits);
++			if (owner != nullptr && *owner && !m_slot_buffers[*owner].is_deleted) {
++				pages.push_back(page);
++			}
++		}
++	}
++	std::sort(pages.begin(), pages.end());
++	pages.erase(std::unique(pages.begin(), pages.end()), pages.end());
++	return pages;
++}
++
++bool BufferCache::DebugReadVulkanBuffer(vk::Buffer src, uint64_t offset, uint64_t size, void* dst) {
++	if (src == nullptr || size == 0 || dst == nullptr) {
++		return false;
++	}
++	Buffer staging(m_graphics, m_scheduler, MemoryUsage::Download, 0,
++	               vk::BufferUsageFlagBits::eTransferDst, size);
++	auto& command = m_scheduler.Current();
++	command.EndRendering();
++	const auto native = command.Handle();
++	vk::MemoryBarrier pre {};
++	pre.srcAccessMask = vk::AccessFlagBits::eMemoryWrite;
++	pre.dstAccessMask = vk::AccessFlagBits::eTransferRead;
++	native.pipelineBarrier(vk::PipelineStageFlagBits::eAllCommands,
++	                       vk::PipelineStageFlagBits::eTransfer, {}, 1, &pre, 0, nullptr, 0, nullptr);
++	native.copyBuffer(src, staging.Handle(), vk::BufferCopy {offset, 0, size});
++	vk::MemoryBarrier post {};
++	post.srcAccessMask = vk::AccessFlagBits::eTransferWrite;
++	post.dstAccessMask = vk::AccessFlagBits::eHostRead;
++	native.pipelineBarrier(vk::PipelineStageFlagBits::eTransfer,
++	                       vk::PipelineStageFlagBits::eHost, {}, 1, &post, 0, nullptr, 0, nullptr);
++	const auto tick = m_scheduler.CurrentTick();
++	m_scheduler.Wait(tick);
++	staging.Invalidate(0, size);
++	std::memcpy(dst, staging.Mapped().data(), static_cast<size_t>(size));
++	return true;
++}
++
++bool BufferCache::DebugReadGuestPages(std::span<const uint64_t> page_vaddrs,
++                                      std::vector<uint8_t>&     out) {
++	out.assign(page_vaddrs.size() * CACHING_PAGESIZE, 0);
++	if (page_vaddrs.empty()) {
++		return true;
++	}
++	// Copy in chunks up to 64 MiB so large BVHs never exceed staging limits.
++	constexpr size_t MaxChunkPages = (64u << 20u) / CACHING_PAGESIZE;
++	for (size_t base_idx = 0; base_idx < page_vaddrs.size(); base_idx += MaxChunkPages) {
++		const size_t   chunk_pages = std::min(MaxChunkPages, page_vaddrs.size() - base_idx);
++		const uint64_t chunk_bytes = chunk_pages * CACHING_PAGESIZE;
++		Buffer         staging(m_graphics, m_scheduler, MemoryUsage::Download, 0,
++		                       vk::BufferUsageFlagBits::eTransferDst, chunk_bytes);
++		auto&          command = m_scheduler.Current();
++		command.EndRendering();
++		const auto        native = command.Handle();
++		vk::MemoryBarrier pre {};
++		pre.srcAccessMask = vk::AccessFlagBits::eMemoryWrite;
++		pre.dstAccessMask = vk::AccessFlagBits::eTransferRead;
++		native.pipelineBarrier(vk::PipelineStageFlagBits::eAllCommands,
++		                       vk::PipelineStageFlagBits::eTransfer, {}, 1, &pre, 0, nullptr, 0,
++		                       nullptr);
++		for (size_t i = 0; i < chunk_pages; ++i) {
++			const uint64_t page_vaddr = page_vaddrs[base_idx + i];
++			const auto*    owner      = m_page_table.Find(page_vaddr >> PageTable::kPageBits);
++			if (owner == nullptr || !*owner) {
++				continue;
++			}
++			const auto& buf = m_slot_buffers[*owner];
++			if (buf.is_deleted || !buf.IsInBounds(page_vaddr, CACHING_PAGESIZE)) {
++				continue;
++			}
++			native.copyBuffer(buf.Handle(), staging.Handle(),
++			                  vk::BufferCopy {buf.Offset(page_vaddr), i * CACHING_PAGESIZE,
++			                                  CACHING_PAGESIZE});
++		}
++		vk::MemoryBarrier post {};
++		post.srcAccessMask = vk::AccessFlagBits::eTransferWrite;
++		post.dstAccessMask = vk::AccessFlagBits::eHostRead;
++		native.pipelineBarrier(vk::PipelineStageFlagBits::eTransfer,
++		                       vk::PipelineStageFlagBits::eHost, {}, 1, &post, 0, nullptr, 0,
++		                       nullptr);
++		const auto tick = m_scheduler.CurrentTick();
++		m_scheduler.Wait(tick);
++		staging.Invalidate(0, chunk_bytes);
++		std::memcpy(out.data() + base_idx * CACHING_PAGESIZE, staging.Mapped().data(),
++		            static_cast<size_t>(chunk_bytes));
++	}
++	return true;
++}
++
+ BufferId BufferCache::FindBuffer(uint64_t vaddr, uint64_t size) {
+ 	if (vaddr == 0) {
+ 		return NULL_BUFFER_ID;
+--- a/engine/renderCompute.cpp
++++ b/engine/renderCompute.cpp
+@@ -993,6 +993,218 @@
+ 	std::fflush(stdout);
+ }
+ 
++// KYTY_DEBUG_BDA_CAPTURE=<16-hex hash>[,...] + KYTY_DEBUG_BDA_CAPTURE_EVERY=<n> (default 200):
++// Captures BDA-only indirect compute dispatches (e.g. ba78160c39d50f77) into
++// _dispatch_dumps\<hash>_<n>_{meta,in,out}.bin for offline verification in bdabench.
++// Always captures dispatches #0 and #1, plus every Nth after. Zero cost when unset.
++struct BdaDumpHeader {
++	uint32_t magic;
++	uint32_t version;
++	uint64_t shader_hash;
++	uint64_t dispatch_index;
++	uint32_t page_size;
++	uint32_t thread_dimensions;
++	uint32_t indirect_args[3];
++	uint32_t dispatch_groups[3];
++	uint32_t local_size[3];
++	uint32_t shader_data_count;
++	uint32_t page_count;
++	uint32_t reserved;
++};
++
++struct BdaCaptureState {
++	bool                  active            = false;
++	uint64_t              shader_hash       = 0;
++	uint64_t              dispatch_index    = 0;
++	uint32_t              thread_dimensions = 0;
++	uint32_t              indirect_args[3]  = {};
++	uint32_t              dispatch_groups[3] = {};
++	uint32_t              local_size[3]     = {};
++	std::vector<uint32_t> shader_data;
++	std::vector<uint64_t> page_vaddrs;
++	std::vector<uint8_t>  before_bytes;
++};
++
++static bool ShouldCaptureBdaDispatch(uint64_t hash, uint64_t& out_index) {
++	static const std::vector<uint64_t> hashes = [] {
++		std::vector<uint64_t> list;
++		const char*           text = KYTY_GETENV("KYTY_DEBUG_BDA_CAPTURE");
++		while (text != nullptr && *text != '\0') {
++			char*      end   = nullptr;
++			const auto value = std::strtoull(text, &end, 16);
++			if (end == text) break;
++			if (value != 0) list.push_back(value);
++			text = (*end == ',') ? end + 1 : end;
++		}
++		return list;
++	}();
++	if (hashes.empty()) [[likely]] {
++		return false;
++	}
++	const auto found = std::ranges::find(hashes, hash);
++	if (found == hashes.end()) {
++		return false;
++	}
++	static const uint64_t every = [] {
++		const char* text = KYTY_GETENV("KYTY_DEBUG_BDA_CAPTURE_EVERY");
++		const auto  val  = text != nullptr ? std::strtoull(text, nullptr, 10) : 200ull;
++		return val != 0 ? val : 200ull;
++	}();
++	static std::array<uint64_t, 16> counts {};
++	const auto slot = static_cast<size_t>(found - hashes.begin()) % counts.size();
++	out_index       = counts[slot]++;
++	return out_index < 2u || (out_index % every) == 0u;
++}
++
++static void BeginBdaCapture(RenderContext& context, BdaCaptureState& cap,
++                            const Buffer& args_buffer, uint64_t args_offset,
++                            const StreamBuffer& records, uint64_t groups_slot,
++                            const PreparedBindings& bindings, bool thread_dimensions,
++                            uint32_t local_x, uint32_t local_y, uint32_t local_z) {
++	auto& cache           = context.GetBufferCache();
++	cap.thread_dimensions = thread_dimensions ? 1u : 0u;
++	cap.local_size[0]     = local_x;
++	cap.local_size[1]     = local_y;
++	cap.local_size[2]     = local_z;
++
++	// Flush & read exact GPU indirect arguments and (when thread_dimensions) converted group counts.
++	cache.DebugReadVulkanBuffer(args_buffer.Handle(), args_offset, sizeof(cap.indirect_args),
++	                            cap.indirect_args);
++	if (thread_dimensions) {
++		cache.DebugReadVulkanBuffer(records.Handle(), groups_slot, sizeof(cap.dispatch_groups),
++		                            cap.dispatch_groups);
++	} else {
++		std::memcpy(cap.dispatch_groups, cap.indirect_args, sizeof(cap.dispatch_groups));
++	}
++
++	// Read the final GPU-side shader_data (includes thread extents patched by DispatchThreadGroups).
++	const uint64_t sd_bytes = bindings.shader_data.size() * sizeof(uint32_t);
++	cap.shader_data         = bindings.shader_data;
++	if (bindings.shader_data_buffer.buffer != nullptr && sd_bytes > 0) {
++		cache.DebugReadVulkanBuffer(bindings.shader_data_buffer.buffer,
++		                            bindings.shader_data_buffer.offset, sd_bytes,
++		                            cap.shader_data.data());
++	}
++
++	// Collect candidate guest ranges from shader_data pointers and BVH header descriptors.
++	std::vector<std::pair<uint64_t, uint64_t>> ranges;
++	auto add_owner = [&](uint64_t addr) {
++		if (addr < 0x100000ull) return;
++		const auto [base, size] = cache.DebugFindOwnerRange(addr);
++		if (base != 0 && size != 0) {
++			ranges.push_back({base, size});
++		}
++	};
++	// Generic scan: any 64-bit guest pointer in shader_data (aligned or 48-bit masked).
++	for (size_t i = 0; i + 1 < cap.shader_data.size(); ++i) {
++		const uint64_t ptr = uint64_t {cap.shader_data[i]} |
++		                     (uint64_t {cap.shader_data[i + 1] & 0xffffu} << 32u);
++		add_owner(ptr);
++	}
++	// AS/BVH header inspection (s4:s5 in shader_data[0..1], e.g. ba78160c39d50f77).
++	if (cap.shader_data.size() >= 2) {
++		const uint64_t hdr_va = uint64_t {cap.shader_data[0]} |
++		                        (uint64_t {cap.shader_data[1] & 0xffffu} << 32u);
++		const uint64_t hdr_page = hdr_va & ~(BufferCache::CACHING_PAGESIZE - 1u);
++		std::vector<uint64_t> hdr_pages = cache.DebugCollectMappedPages(
++		    std::array<std::pair<uint64_t, uint64_t>, 1> {{{hdr_va, 256u}}});
++		if (!hdr_pages.empty()) {
++			std::vector<uint8_t> hdr_raw;
++			cache.DebugReadGuestPages(hdr_pages, hdr_raw);
++			const uint64_t off = hdr_va - hdr_page;
++			if (off + 132u <= hdr_raw.size()) {
++				uint32_t h[33] {};
++				std::memcpy(h, hdr_raw.data() + off, sizeof(h));
++				// "PSR_BVHL" total allocation size at header bytes 16..23.
++				if (h[0] == 0x5f525350u && h[1] == 0x4c485642u) {
++					const uint64_t total_sz = uint64_t {h[4]} | (uint64_t {h[5]} << 32u);
++					if (total_sz >= 256u && total_sz <= (1ull << 30u)) {
++						ranges.push_back({hdr_va, total_sz});
++					}
++				}
++				// Explicit ba78160c V#1..V#4 + parent-link prefix (in case split across buffers).
++				const uint64_t node_base = hdr_va + (uint64_t {h[8]} | (uint64_t {h[9]} << 32u));
++				const uint64_t cnt_base  = hdr_va + (uint64_t {h[14]} | (uint64_t {h[15]} << 32u));
++				const uint64_t wq_base   = hdr_va + (uint64_t {h[18]} | (uint64_t {h[19]} << 32u));
++				const uint64_t node_sz   = uint64_t {h[22]} * 64ull;
++				const uint64_t parent_sz = uint64_t {h[22]} * 4ull;
++				const uint64_t cnt_sz    = uint64_t {h[29]} * 4ull;
++				const uint64_t wq_sz     = uint64_t {h[32]};
++				ranges.push_back({hdr_va, 256u});
++				if (node_sz > 0 && node_sz <= (1ull << 30u)) {
++					ranges.push_back({node_base, node_sz});
++					if (node_base > parent_sz) {
++						ranges.push_back({node_base - parent_sz, parent_sz});
++					}
++				}
++				if (cnt_sz > 0 && cnt_sz <= (1ull << 28u)) ranges.push_back({cnt_base, cnt_sz});
++				if (wq_sz > 0 && wq_sz <= (1ull << 28u)) ranges.push_back({wq_base, wq_sz});
++			}
++		}
++	}
++
++	cap.page_vaddrs = cache.DebugCollectMappedPages(ranges);
++	cache.DebugReadGuestPages(cap.page_vaddrs, cap.before_bytes);
++	cap.active = true;
++}
++
++static void FinishBdaCapture(RenderContext& context, const BdaCaptureState& cap) {
++	if (!cap.active) {
++		return;
++	}
++	auto&                cache = context.GetBufferCache();
++	std::vector<uint8_t> after_bytes;
++	cache.DebugReadGuestPages(cap.page_vaddrs, after_bytes);
++
++	std::filesystem::create_directories("_dispatch_dumps");
++	const auto prefix =
++	    fmt::format("_dispatch_dumps/{:016x}_{}", cap.shader_hash, cap.dispatch_index);
++
++	BdaDumpHeader hdr {};
++	hdr.magic             = 0x42444131u; // 'BDA1'
++	hdr.version           = 1u;
++	hdr.shader_hash       = cap.shader_hash;
++	hdr.dispatch_index    = cap.dispatch_index;
++	hdr.page_size         = static_cast<uint32_t>(BufferCache::CACHING_PAGESIZE);
++	hdr.thread_dimensions = cap.thread_dimensions;
++	std::memcpy(hdr.indirect_args, cap.indirect_args, sizeof(hdr.indirect_args));
++	std::memcpy(hdr.dispatch_groups, cap.dispatch_groups, sizeof(hdr.dispatch_groups));
++	std::memcpy(hdr.local_size, cap.local_size, sizeof(hdr.local_size));
++	hdr.shader_data_count = static_cast<uint32_t>(cap.shader_data.size());
++	hdr.page_count        = static_cast<uint32_t>(cap.page_vaddrs.size());
++
++	if (std::FILE* f = std::fopen((prefix + "_meta.bin").c_str(), "wb"); f != nullptr) {
++		std::fwrite(&hdr, sizeof(hdr), 1, f);
++		if (!cap.shader_data.empty()) {
++			std::fwrite(cap.shader_data.data(), sizeof(uint32_t), cap.shader_data.size(), f);
++		}
++		if (!cap.page_vaddrs.empty()) {
++			std::fwrite(cap.page_vaddrs.data(), sizeof(uint64_t), cap.page_vaddrs.size(), f);
++		}
++		std::fclose(f);
++	}
++	if (std::FILE* f = std::fopen((prefix + "_in.bin").c_str(), "wb"); f != nullptr) {
++		if (!cap.before_bytes.empty()) {
++			std::fwrite(cap.before_bytes.data(), 1, cap.before_bytes.size(), f);
++		}
++		std::fclose(f);
++	}
++	if (std::FILE* f = std::fopen((prefix + "_out.bin").c_str(), "wb"); f != nullptr) {
++		if (!after_bytes.empty()) {
++			std::fwrite(after_bytes.data(), 1, after_bytes.size(), f);
++		}
++		std::fclose(f);
++	}
++	std::printf("bda-capture: cs %016" PRIx64 " #%llu td=%u args=%ux%ux%u groups=%ux%ux%u "
++	            "sdata=%zu pages=%zu (%.2f MiB)\n",
++	            cap.shader_hash, static_cast<unsigned long long>(cap.dispatch_index),
++	            cap.thread_dimensions, cap.indirect_args[0], cap.indirect_args[1],
++	            cap.indirect_args[2], cap.dispatch_groups[0], cap.dispatch_groups[1],
++	            cap.dispatch_groups[2], cap.shader_data.size(), cap.page_vaddrs.size(),
++	            static_cast<double>(cap.before_bytes.size()) / (1024.0 * 1024.0));
++	std::fflush(stdout);
++}
++
+ // KYTY_DEBUG_BASE_CHANGE=<cs hash>[:<buffer index>],..: cheap enough to play with (the title headless
+ // opponent: the game moves a per-frame ping-pong state buffer and a fresh one must start zeroed). Acts
+ // only when a buffer (>= 4 KiB; with an index only that one) gets a base not among the last 16 distinct
+@@ -2162,6 +2374,9 @@
+ 		ShaderAccessBarrier(vk_buffer, vk::PipelineStageFlagBits::eComputeShader);
+ 	}
+ 	m_context.GetBufferCache().OnCommandRecorded();
++	if (bda_capture.active) [[unlikely]] {
++		FinishBdaCapture(m_context, bda_capture);
++	}
+ 	// KYTY_DEBUG_DUMP_AT_CS=<hash> (the title black tiles): the KYTY_DEBUG_DUMP_IMAGES list is written right
+ 	// after this shader's dispatch in filmed frames, while the game's reused memory still holds them.
+ 	static const std::vector<uint64_t> dump_at_cs = [] {
+@@ -2339,21 +2554,29 @@
+ 		                  input_info.stage.program->shader_hash,
+ 		                  m_context.GetCommandScheduler().CurrentTick());
+ 	}
+-	ChainDeps(buffer, input_info.stage, bindings, args_addr);
++	BdaCaptureState bda_capture {};
++	if (ShouldCaptureBdaDispatch(program.shader_hash, bda_capture.dispatch_index)) [[unlikely]] {
++		bda_capture.shader_hash = program.shader_hash;
++		BeginBdaCapture(m_context, bda_capture, *args_buffer, args_offset, records, groups_slot,
++		                bindings, thread_dimensions, cs_regs.cs_regs.num_thread_x,
++		                cs_regs.cs_regs.num_thread_y, cs_regs.cs_regs.num_thread_z);
++	}
++	auto& dispatch_buf = bda_capture.active ? m_context.GetCommandScheduler().Current() : buffer;
++	ChainDeps(dispatch_buf, input_info.stage, bindings, args_addr);
+ 	PreparedBindings* descriptor_stage = &bindings;
+-	const bool chain = ComputeChainEnabled() && bindings.shared_memory.buffer == nullptr;
+-	t_transit_in_chain = chain && buffer.ComputeChainPending(); // Image::Transit, KYTY_CHAIN_IMAGE_SKIP
+-	CommitBindings(buffer, vk::PipelineBindPoint::eCompute, pipeline,
++	const bool chain = !bda_capture.active && ComputeChainEnabled() && bindings.shared_memory.buffer == nullptr;
++	t_transit_in_chain = chain && dispatch_buf.ComputeChainPending(); // Image::Transit, KYTY_CHAIN_IMAGE_SKIP
++	CommitBindings(dispatch_buf, vk::PipelineBindPoint::eCompute, pipeline,
+ 	               std::span {&descriptor_stage, 1u}, chain);
+ 	t_transit_in_chain = false;
+ 	if (DispatchBindingsEnabled()) [[unlikely]] {
+ 		LogDispatchBindings(m_context, program, bindings);
+ 	}
+-	const bool continues_chain = chain && buffer.ComputeChainPending();
++	const bool continues_chain = chain && dispatch_buf.ComputeChainPending();
+ 	if (chain) {
+ 		NoteComputeChain(continues_chain);
+ 	}
+-	const auto vk_buffer = chain ? buffer.ChainHandle() : buffer.Handle();
++	const auto vk_buffer = chain ? dispatch_buf.ChainHandle() : dispatch_buf.Handle();
+ 	const bool has_storage_writes = bindings.shared_memory.buffer != nullptr ||
+ 	    HasShaderBufferWrites(input_info.stage) ||
+ 	    std::any_of(program.info.images.begin(), program.info.images.end(), [](const auto& image) {

@@ -83,6 +83,9 @@ public:
 	void PinBda(BufferId id);
 	// A shader faulted on [vaddr, vaddr + size) through the BDA page table (release counters).
 	void NoteBdaFault(uint64_t vaddr, uint64_t size);
+	// PORTHEON: whether a buffer may be made over the range (the test Register ends the program
+	// on). A shader that followed a stale or null pointer reports a page that is not guest memory.
+	[[nodiscard]] static bool RangeUsable(uint64_t vaddr, uint64_t size);
 	// FindBuffer, keeping `id` while it is a live buffer covering the range (as ObtainBuffer does):
 	// buffers never overlap, so a live buffer over the range is the one FindBuffer would find.
 	[[nodiscard]] BufferId RefindBuffer(BufferId id, uint64_t vaddr, uint64_t size) {
@@ -144,6 +147,12 @@ public:
 	void DescribeDeviceAddress(uint64_t address) const;
 	// Debugging aid: prints the cache buffer owning that guest page and its page-table entry.
 	void DebugDescribePage(uint64_t vaddr);
+	// KYTY_DEBUG_BDA_CAPTURE: read-only GPU snapshots for offline harness verification.
+	[[nodiscard]] std::pair<uint64_t, uint64_t> DebugFindOwnerRange(uint64_t vaddr) const;
+	[[nodiscard]] std::vector<uint64_t> DebugCollectMappedPages(
+	    std::span<const std::pair<uint64_t, uint64_t>> ranges) const;
+	bool DebugReadVulkanBuffer(vk::Buffer src, uint64_t offset, uint64_t size, void* dst);
+	bool DebugReadGuestPages(std::span<const uint64_t> page_vaddrs, std::vector<uint8_t>& out);
 	[[nodiscard]] Buffer* GetFaultBuffer() noexcept { return m_fault_manager.GetFaultBuffer(); }
 	[[nodiscard]] std::pair<Buffer*, uint64_t> ObtainBufferForImage(uint64_t vaddr, uint64_t size);
 	void FillBuffer(uint64_t vaddr, uint64_t size, uint32_t value, bool is_gds);
@@ -186,6 +195,8 @@ public:
 	[[nodiscard]] bool HasGpuDirtyBytes(uint64_t vaddr, uint64_t size);
 	[[nodiscard]] bool IsRegionCpuModified(uint64_t vaddr, uint64_t size);
 	[[nodiscard]] bool IsRegionGpuModified(uint64_t vaddr, uint64_t size);
+	// GPU-written bytes or a download in flight in the range: an unmap must drain the GPU first.
+	[[nodiscard]] bool UnmapNeedsDrain(uint64_t vaddr, uint64_t size);
 	[[nodiscard]] bool IsPageGpuDirtyHint(uint64_t vaddr) const noexcept {
 		return m_memory_tracker.IsPageGpuDirtyHint(vaddr);
 	}
@@ -228,6 +239,10 @@ public:
 	// ~9 ms while 43 graphics submissions were ready (run qs2). KYTY_DEFER_DIRTY_READS_OFF_FILE=<path>:
 	// no deferral while the file exists (in-run A/B; read sites are still learned).
 	[[nodiscard]] static bool DeferDirtyReadsEnabled() noexcept;
+	// KYTY_DEFER_READS_V2 (and its _OFF_FILE), KYTY_DEFER_READS_V2_GFX (cloud-23b).
+	[[nodiscard]] static bool DeferReadsV2Active();
+	[[nodiscard]] static bool DeferReadsV2Gfx();
+	static void               NoteDeferV2Wait(bool woke_for_work) noexcept;
 	// Thread_Gpu, before the program lookup of a deferrable dispatch of `shader_addr`: the tick whose
 	// publication its read sites wait for (their download recorded and submitted here), or 0 when it
 	// may run now. The tick is kept for TakeDeferredReadTick.
@@ -306,6 +321,12 @@ private:
 		BufferCache& m_cache;
 		bool         m_previous;
 	};
+	struct PendingFill {
+		vk::Buffer buffer;
+		uint64_t   offset;
+		uint64_t   size;
+		uint32_t   value;
+	};
 	struct PendingUpload {
 		vk::Buffer                  source;
 		vk::Buffer                  destination;
@@ -316,6 +337,9 @@ private:
 	// (CommandScheduler::SetPreSubmitHook), possibly inside an upload callback of the memory
 	// tracker: it must never call the tracker or submit.
 	void FlushUploadBatch();
+	// KYTY_FILL_BATCH=1 (idle-01): fills queued behind one barrier pair; FlushFillBatch records them.
+	void QueueFill(Buffer& dst, uint64_t offset, uint64_t size, uint32_t value, FillSite site);
+	void FlushFillBatch();
 	// deferred: the pages' protections are queued (PageManager::DeferProtects).
 	[[nodiscard]] vk::Buffer UploadCopies(Buffer& buffer, std::span<vk::BufferCopy> copies,
 	                                      uint64_t total_size, bool deferred = false);
@@ -341,6 +365,7 @@ private:
 	[[nodiscard]] std::shared_ptr<QueuedReadback> QueueReadback(uint64_t vaddr, uint64_t size,
 	                                                            bool is_write);
 	void PublishQueuedReadback(QueuedReadback& request);
+	void VerifyQueuedRead(uint64_t vaddr, uint64_t size, uint64_t wait_tick);
 	void                   NoteGpuWrite(uint64_t vaddr, uint64_t size);
 	[[nodiscard]] uint64_t InflightWriteTick(uint64_t begin, uint64_t end, uint64_t completed);
 	[[nodiscard]] bool     GpuWriteLogComplete(uint64_t completed) const noexcept {
@@ -468,6 +493,8 @@ private:
 	// queued copies.
 	bool                                                                     m_upload_batch = false;
 	std::vector<PendingUpload>                                               m_pending_uploads;
+	std::vector<PendingFill>                                                 m_pending_fills;
+	std::unordered_map<VkBuffer, std::pair<vk::DeviceSize, vk::DeviceSize>> m_pending_fill_spans;
 	std::unordered_map<VkBuffer, std::pair<vk::DeviceSize, vk::DeviceSize>> m_pending_spans;
 	// Tracker pages hit by CPU read faults, with the tick of their latest fault.
 	static constexpr size_t HotReadbackPages = 64;

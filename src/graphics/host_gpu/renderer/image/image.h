@@ -29,6 +29,11 @@ struct ImageTestAccess;
 
 using ImageId = Common::SlotId;
 
+// Set by the dispatch path while it commits the bindings of a dispatch that continues a compute
+// chain (KYTY_COMPUTE_CHAIN): Image::Transit then counts, and with KYTY_CHAIN_IMAGE_SKIP=1 skips,
+// barriers that keep the layout (see Image::Transit).
+inline thread_local bool t_transit_in_chain = false;
+
 // Bumped whenever an image may stop being clean for a sampled binding (TextureCache::IsTextureClean):
 // CPU or buffer writes, a rebind, tracking, depth or stencil association and registration changes.
 // While it is unchanged, an image group that was clean is still clean (see ImageGroupStands).
@@ -85,8 +90,11 @@ public:
 	                                   vk::AccessFlags2                     destination_access,
 	                                   vk::PipelineStageFlags2              destination_stage,
 	                                   std::optional<ImageSubresourceRange> range);
+	// zero_new = false: the caller overwrites every texel next (TileManager::DetileToImage), so a
+	// new image is not cleared first (KYTY_ZERO_NEW_IMAGES).
 	void Transit(vk::ImageLayout destination_layout, vk::AccessFlags2 destination_access,
-	             std::optional<ImageSubresourceRange> range, vk::CommandBuffer command_buffer);
+	             std::optional<ImageSubresourceRange> range, vk::CommandBuffer command_buffer,
+	             bool zero_new = true);
 	// [offset, offset + size) is the guest data's range in `buffer`; `capacity` is the whole
 	// VkBuffer's size. Regions that would run past `capacity` are clamped (see ClampCopyRegions).
 	void Upload(std::span<const vk::BufferImageCopy> copies, vk::Buffer buffer, uint64_t offset,
@@ -232,6 +240,8 @@ public:
 	}
 	// RefreshTracked copied the tracked DWORDs and zeroed their bits.
 	void ClearBufferTracked() noexcept { m_buffer_tracked = false; }
+	// TileManager::DetileToImage wrote the whole image from memory (as Upload does).
+	void NoteDirectUpload() noexcept { m_uploaded = true; }
 
 	[[nodiscard]] bool Overlaps(uint64_t address, uint64_t size,
 	                            bool pages = false) const noexcept {
@@ -334,6 +344,7 @@ private:
 	bool              m_gpu_modified     = false;
 	bool              m_buffer_modified  = false;
 	bool              m_buffer_tracked   = false;
+	bool              m_uploaded         = false; // Upload ran once (barrier-sources upload cause).
 	// With m_buffer_modified: all of the image written (or where is not known), else m_buffer_ranges.
 	static constexpr size_t MaxBufferRanges = 16;
 	bool                    m_buffer_whole = false;

@@ -571,6 +571,8 @@ void BindlessTable::RecordFeedbackSnapshot(CommandScheduler& scheduler) {
 	flags_written.buffer              = m_feedback->Handle();
 	flags_written.offset              = 0;
 	flags_written.size                = size;
+	DrainStats::NoteBarrier("bindless feedback snapshot", vk::PipelineStageFlagBits::eAllCommands,
+	                        vk::PipelineStageFlagBits::eTransfer);
 	command.pipelineBarrier(vk::PipelineStageFlagBits::eAllCommands,
 	                        vk::PipelineStageFlagBits::eTransfer, {}, 0, nullptr, 1,
 	                        &flags_written, 0, nullptr);
@@ -580,6 +582,8 @@ void BindlessTable::RecordFeedbackSnapshot(CommandScheduler& scheduler) {
 	snapshot_written.srcAccessMask = vk::AccessFlagBits::eTransferWrite;
 	snapshot_written.dstAccessMask = vk::AccessFlagBits::eHostRead;
 	snapshot_written.buffer        = m_feedback_snapshot->Handle();
+	DrainStats::NoteBarrier("bindless feedback snapshot", vk::PipelineStageFlagBits::eTransfer,
+	                        vk::PipelineStageFlagBits::eHost);
 	command.pipelineBarrier(vk::PipelineStageFlagBits::eTransfer,
 	                        vk::PipelineStageFlagBits::eHost, {}, 0, nullptr, 1,
 	                        &snapshot_written, 0, nullptr);

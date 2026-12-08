@@ -1,0 +1,567 @@
+#version 460
+// Hand-written replacement for UFC 6 compute shader bd01272b30f8f199
+// (8x8 tiled temporal accumulation / variance-clamped denoiser with 5-tap depth/ID dilation).
+// Native guest thread count: LocalSize 8x8x1 (64 threads/WG, 1 guest lane per invocation),
+// replacing the 2-guest-lanes-per-host-thread Wave64 emulation in spv_bd01272b30f8f199_r713.spvasm.
+// Same descriptor interface, exact float/half operation order, NaN/signed-zero semantics, and
+// 10x10 shared-memory tile with an explicit workgroup barrier() for 32-lane warp safety.
+#extension GL_EXT_samplerless_texture_functions : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_scalar_block_layout : require
+#extension GL_EXT_spirv_intrinsics : require
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+// Match translation float controls (spv_bd01272b30f8f199_r713 lines 20-22):
+//   SignedZeroInfNanPreserve 32 (4461, cap 4466)
+//   DenormPreserve 16           (4459, cap 4464)
+//   SignedZeroInfNanPreserve 16 (4461, cap 4466)
+spirv_execution_mode(extensions = ["SPV_KHR_float_controls"], capabilities = [4466], 4461, 32);
+spirv_execution_mode(extensions = ["SPV_KHR_float_controls"], capabilities = [4464], 4459, 16);
+spirv_execution_mode(extensions = ["SPV_KHR_float_controls"], capabilities = [4466], 4461, 16);
+
+// GLSL.std.450 NMin (id 79) and NMax (id 80) for RDNA2 V_MIN/V_MAX NaN semantics.
+spirv_instruction(set = "GLSL.std.450", id = 79) float nmin(float a, float b);
+spirv_instruction(set = "GLSL.std.450", id = 80) float nmax(float a, float b);
+spirv_instruction(set = "GLSL.std.450", id = 79) float16_t nmin16(float16_t a, float16_t b);
+spirv_instruction(set = "GLSL.std.450", id = 80) float16_t nmax16(float16_t a, float16_t b);
+
+// Exact descriptor interface of spv_bd01272b30f8f199_r713.spvasm (lines 47-64, 246-285).
+layout(push_constant) uniform BufferResource { uint w[32]; } vsharp;
+layout(set = 0, binding = 0, std430) readonly buffer Buf { uint d[]; } buffers[1];
+layout(set = 0, binding = 56, scalar) uniform UBuf { uint d[16384]; } uniform_buffers[1];
+layout(set = 0, binding = 3) uniform texture2D image_3[5];
+layout(set = 0, binding = 10) uniform utexture2D image_10[2];
+layout(set = 0, binding = 31) uniform writeonly image2D image_31[3];
+layout(set = 0, binding = 36) uniform writeonly uimage2D image_36[1];
+layout(set = 0, binding = 49) uniform sampler samplers[1];
+
+// 10x10 tile of FP16 current-frame signal (200 bytes total; replaces 1024-byte lds_dwords
+// with 16-bit atomic CAS spin-loops and 24 OpControlBarriers).
+shared float16_t sh_tile[100];
+
+// Flush fp32 denorms to signed zero (matches RDNA2 fp32 denorm-flush before cmp/rcp/sqrt).
+float flushf(float x) {
+	uint u = floatBitsToUint(x);
+	return uintBitsToFloat((u & 0x7f800000u) == 0u ? (u & 0x80000000u) : u);
+}
+
+// V_MAX_F32: +-0 pairs by bit AND (+0 wins), else NMax.
+float gmax(float a, float b) {
+	uint ua = floatBitsToUint(a), ub = floatBitsToUint(b);
+	return ((ua | ub) & 0x7fffffffu) == 0u ? uintBitsToFloat(ua & ub) : nmax(a, b);
+}
+
+// Bit-exact FP16 abs (clear sign bit) and NaN test.
+float16_t abs16(float16_t x) {
+	return uint16BitsToFloat16(float16BitsToUint16(x) & uint16_t(0x7fffu));
+}
+
+bool isnan16(float16_t x) {
+	return (float16BitsToUint16(x) & uint16_t(0x7fffu)) > uint16_t(0x7c00u);
+}
+
+// V_MIN_F16: +-0 pairs by bit OR (-0 wins), else NMin.
+float16_t gmin16(float16_t a, float16_t b) {
+	uint16_t ua = float16BitsToUint16(a), ub = float16BitsToUint16(b);
+	return ((ua | ub) & uint16_t(0x7fffu)) == uint16_t(0u)
+		? uint16BitsToFloat16(ua | ub)
+		: nmin16(a, b);
+}
+
+// V_MAX_F16: +-0 pairs by bit AND (+0 wins), else NMax.
+float16_t gmax16(float16_t a, float16_t b) {
+	uint16_t ua = float16BitsToUint16(a), ub = float16BitsToUint16(b);
+	return ((ua | ub) & uint16_t(0x7fffu)) == uint16_t(0u)
+		? uint16BitsToFloat16(ua & ub)
+		: nmax16(a, b);
+}
+
+// V_MED3_F16(1.0h, x, 0.03125h): NaN -> 0.03125h (min(1.0, 0.03125)), else clamp to [0.03125h, 1.0h].
+float16_t med3_f16_blend(float16_t x) {
+	const float16_t lo = uint16BitsToFloat16(uint16_t(0x2800u)); // 0.03125
+	const float16_t hi = float16_t(1.0);
+	return isnan16(x) ? lo : gmax16(gmin16(hi, x), lo);
+}
+
+// V_CVT_U32_F32 matching translator saturation/NaN handling (spv lines 1554-1575).
+uint cvtu(float x) {
+	bool big = x >= 4.2949673e+09;
+	float t = (isnan(x) || x <= 0.0) ? 0.0 : trunc(x);
+	return big ? 0xffffffffu : uint(big ? 4.29496704e+09 : t);
+}
+
+// V_CVT_I32_F32 matching translator saturation/NaN handling (spv lines 3060-3086).
+uint cvti(float x) {
+	bool n = isnan(x);
+	bool lo = x <= -2.14748365e+09;
+	bool hi = x >= 2.14748365e+09;
+	float t = n ? 0.0 : (hi ? 2.14748352e+09 : (lo ? -2.14748365e+09 : trunc(x)));
+	uint r = uint(int(t));
+	return n ? 0u : (lo ? 0x80000000u : (hi ? 0x7fffffffu : r));
+}
+
+// V_MED3_I16(a, 0, c) with 16-bit sign-extension and 16-bit masked result.
+uint med3_i16_0(uint raw_a, uint raw_c) {
+	int a = int(raw_a << 16u) >> 16;
+	int c = int(raw_c << 16u) >> 16;
+	int lo = min(0, c);
+	int hi = max(0, c);
+	return uint(clamp(a, lo, hi)) & 0xffffu;
+}
+
+// V_FRACT_F16 matching translator Fract in fp32 clamped to <= 0.999511719 (0x3bff).
+float16_t fract_f16(float16_t x) {
+	float f = fract(float(x));
+	f = (f > 0.999511719) ? 0.999511719 : f;
+	return uint16BitsToFloat16(uint16_t(packHalf2x16(vec2(f, 0.0)) & 0xffffu));
+}
+
+// V_RCP_F16 matching translator (1.0 / flushf(float(x))) rounded to fp16.
+float16_t rcp_f16(float16_t x) {
+	float r = 1.0 / flushf(float(x));
+	return uint16BitsToFloat16(uint16_t(packHalf2x16(vec2(r, 0.0)) & 0xffffu));
+}
+
+// V_SQRT_F16 matching translator sqrt(flushf(float(x))) rounded to fp16 (x < 0 -> 0xfe00).
+float16_t sqrt_f16(float16_t x) {
+	float fx = float(x);
+	float s = sqrt(flushf(fx));
+	uint p = packHalf2x16(vec2(s, 0.0));
+	return uint16BitsToFloat16(uint16_t(fx < 0.0 ? 0xfe00u : (p & 0xffffu)));
+}
+
+// Translator fp16-surface finite overflow clamp on non-d16 IMAGE_STORE (spv lines 6288-6296).
+float clamp_fp16_max(float x) {
+	uint u = floatBitsToUint(x);
+	uint mag = u & 0x7fffffffu;
+	bool over = (mag > 0x477fe000u) && (mag < 0x7f800000u);
+	return uintBitsToFloat(over ? ((u & 0x80000000u) | 0x477fe000u) : u);
+}
+
+// Helper: low 16 bits of a constant buffer dword as float16_t.
+float16_t u16_to_f16(uint u) {
+	return uint16BitsToFloat16(uint16_t(u & 0xffffu));
+}
+
+// Helper: quantize float to fp16 via packHalf2x16 (matches d16=1 image loads & V_MAD_MIX).
+float16_t f32_to_f16(float x) {
+	return uint16BitsToFloat16(uint16_t(packHalf2x16(vec2(x, 0.0)) & 0xffffu));
+}
+
+void main() {
+	const uint lx = gl_LocalInvocationID.x;
+	const uint ly = gl_LocalInvocationID.y;
+	const uint lid = (ly << 3u) + lx;
+	const uint wg_x = gl_WorkGroupID.x << 3u;
+	const uint wg_y = gl_WorkGroupID.y << 3u;
+
+	// 0x0004..0x007c: pixel coordinates and 16-bit wrapped +-1 neighbors.
+	const uint px = wg_x + lx;
+	const uint py = wg_y + ly;
+	const uint x0 = px & 0xffffu;
+	const uint y0 = py & 0xffffu;
+	const uint xp = (px + 1u) & 0xffffu;
+	const uint yp = (py + 1u) & 0xffffu;
+	const uint xm = (px + 0xffffu) & 0xffffu;
+	const uint ym = (py + 0xffffu) & 0xffffu;
+
+	const float px_f = float(int(px << 16u) >> 16) + 0.5;
+	const float py_f = float(int(py << 16u) >> 16) + 0.5;
+
+	// Hoisted uniform buffer base offset (vsharp.w[0] & 255) >> 2.
+	const uint cb_base = (vsharp.w[0] & 255u) >> 2u;
+
+	// 0x0088: s28..s31 (invRes.xy, res.xy) at dwords 2..5.
+	const float s28 = uintBitsToFloat(uniform_buffers[0].d[cb_base + 2u]);
+	const float s29 = uintBitsToFloat(uniform_buffers[0].d[cb_base + 3u]);
+	const float s30 = uintBitsToFloat(uniform_buffers[0].d[cb_base + 4u]);
+	const float s31 = uintBitsToFloat(uniform_buffers[0].d[cb_base + 5u]);
+
+	// 0x0094, 0x00b0, 0x0138, 0x0148: UV and NDC coordinates.
+	const float uv_x = s28 * px_f;
+	const float uv_y = s29 * py_f;
+	precise float ndc_y = fma(2.0, uv_y, -1.0);
+	precise float ndc_x = fma(2.0, uv_x, -1.0);
+
+	// 0x0098..0x00a8, 0x0118..0x0120: 5-tap depth loads from image_3[0].
+	const float d_pp = texelFetch(image_3[0], ivec2(int(xp), int(yp)), 0).x;
+	const float d_cc = texelFetch(image_3[0], ivec2(int(x0), int(y0)), 0).x;
+	const float d_pm = texelFetch(image_3[0], ivec2(int(xp), int(ym)), 0).x;
+	const float d_mp = texelFetch(image_3[0], ivec2(int(xm), int(yp)), 0).x;
+	const float d_mm = texelFetch(image_3[0], ivec2(int(xm), int(ym)), 0).x;
+
+	// 0x00d8: motion vector sample from image_3[1] with samplers[0], quantized to d16.
+	const vec2 mv_raw = textureLod(sampler2D(image_3[1], samplers[0]), vec2(uv_x, uv_y), 0.0).xy;
+	const uint mv_pk = packHalf2x16(mv_raw);
+	const float16_t mv_x = uint16BitsToFloat16(uint16_t(mv_pk & 0xffffu));
+	const float16_t mv_y = uint16BitsToFloat16(uint16_t(mv_pk >> 16u));
+
+	// 0x00e0, 0x00e8: s44 (material mask) at dword 69; s40..s41 (prev max XY) at dwords 94..95.
+	const uint s44 = uniform_buffers[0].d[cb_base + 69u];
+	const uint s40 = uniform_buffers[0].d[cb_base + 94u];
+	const uint s41 = uniform_buffers[0].d[cb_base + 95u];
+
+	// 0x00f0..0x0110: 5-tap material/flag ID loads from image_10[0] (dmask=0x3, d16=1 -> .y is hi16).
+	const uint m_pp = texelFetch(image_10[0], ivec2(int(xp), int(yp)), 0).y & 0xffffu;
+	const uint m_cc = texelFetch(image_10[0], ivec2(int(x0), int(y0)), 0).y & 0xffffu;
+	const uint m_pm = texelFetch(image_10[0], ivec2(int(xp), int(ym)), 0).y & 0xffffu;
+	const uint m_mp = texelFetch(image_10[0], ivec2(int(xm), int(yp)), 0).y & 0xffffu;
+	const uint m_mm = texelFetch(image_10[0], ivec2(int(xm), int(ym)), 0).y & 0xffffu;
+
+	const uint id_pp = (s44 & ((m_pp >> 5u) & 7u)) & 0xffffu;
+	const uint id_cc = (s44 & ((m_cc >> 5u) & 7u)) & 0xffffu;
+	const uint id_pm = (s44 & ((m_pm >> 5u) & 7u)) & 0xffffu;
+	const uint id_mp = s44 & ((m_mp >> 5u) & 7u);
+	const uint id_mm = s44 & ((m_mm >> 5u) & 7u);
+
+	// 0x015c..0x0294: 5-tap closest-depth (reverse-Z max) material ID dilation.
+	bool c1 = flushf(d_pp) > flushf(d_cc);
+	float d_max = gmax(d_pp, d_cc);
+	uint m_win = c1 ? m_pp : m_cc;
+
+	bool c2 = flushf(d_pm) > flushf(d_max);
+	d_max = gmax(d_pm, d_max);
+	m_win = c2 ? m_pm : m_win;
+	uint id_win = s44 & ((m_win >> 5u) & 7u);
+
+	bool c3 = flushf(d_mp) > flushf(d_max);
+	d_max = gmax(d_mp, d_max);
+	id_win = c3 ? id_mp : id_win;
+
+	bool c4 = flushf(d_mm) > flushf(d_max);
+	id_win = c4 ? id_mm : id_win;
+
+	// 0x0298..0x0310: special material ID remap (id == 4 -> keep 3 if center == 3; flag 8 if id == 2).
+	const bool c_ne3 = (3u != id_cc);
+	const bool c_eq4 = (4u == (id_win & 0xffffu));
+	const uint id_adj = c_ne3 ? id_win : 3u;
+	const uint id_out = c_eq4 ? id_adj : id_win; // stored to image_36[0]
+	const uint flag_8 = (2u == (id_out & 0xffffu)) ? 8u : 0u;
+
+	// 0x01c8, 0x01e8..0x0210: reprojected UV from motion vector.
+	// V_PK_MUL_F16: lo = -0.5h * mv_y, hi = +0.5h * mv_x (constant 0x3800b800).
+	precise float16_t h_mv_y = float16_t(-0.5) * mv_y;
+	precise float16_t h_mv_x = float16_t(0.5) * mv_x;
+	const float mv_dx = float(-h_mv_x);
+	const float mv_dy = float(-h_mv_y);
+
+	precise float prev_uv_x_raw = fma(s28, px_f, mv_dx);
+	precise float prev_uv_y_raw = fma(s29, py_f, mv_dy);
+	const float prev_uv_x = clamp(gmax(0.0, prev_uv_x_raw), 0.0, 1.0);
+	const float prev_uv_y = clamp(gmax(0.0, prev_uv_y_raw), 0.0, 1.0);
+	const uint oob_flag = ((flushf(prev_uv_x_raw) != flushf(prev_uv_x)) ||
+	                       (flushf(prev_uv_y_raw) != flushf(prev_uv_y))) ? 1u : 0u;
+
+	// 0x0234..0x0288, 0x02c4: reprojected integer pixel coord & previous-frame material ID (image_10[1]).
+	const uint reproj_x = med3_i16_0(cvtu(s30 * prev_uv_x), s40);
+	const uint reproj_y = med3_i16_0(cvtu(s31 * prev_uv_y), s41);
+	const uint prev_id = texelFetch(image_10[1], ivec2(int(reproj_x), int(reproj_y)), 0).x & 0xffffu;
+
+	// 0x025c, 0x02e0, 0x02f8, 0x0334..0x03a0: material disocclusion flags.
+	const bool all_same = ((id_mp & 0xffffu) == id_cc) &&
+	                      (id_pp == id_cc) &&
+	                      (id_pm == id_cc) &&
+	                      ((id_mm & 0xffffu) == id_cc);
+	const bool mis_adj = c_eq4 && ((id_adj & 0xffffu) != prev_id);
+	const uint flg_not_same = mis_adj ? 4u : 0u;
+	const uint flg_same = ((mis_adj || ((id_out & 0xffffu) != prev_id)) ? 4u : 0u) | flag_8;
+	uint flags = ((all_same ? flg_same : flg_not_same) | oob_flag) & 0xffffu;
+
+	// 0x0130, 0x0150, 0x0168..0x0328: current linear depth & depth threshold.
+	const float s4  = uintBitsToFloat(uniform_buffers[0].d[cb_base + 20u]);
+	const float s5  = uintBitsToFloat(uniform_buffers[0].d[cb_base + 21u]);
+	const float s6  = uintBitsToFloat(uniform_buffers[0].d[cb_base + 22u]);
+	const float s7  = uintBitsToFloat(uniform_buffers[0].d[cb_base + 23u]);
+	const float s8  = uintBitsToFloat(uniform_buffers[0].d[cb_base + 24u]);
+	const float s9  = uintBitsToFloat(uniform_buffers[0].d[cb_base + 25u]);
+	const float s10 = uintBitsToFloat(uniform_buffers[0].d[cb_base + 26u]);
+	const float s11 = uintBitsToFloat(uniform_buffers[0].d[cb_base + 27u]);
+	const float s42 = uintBitsToFloat(uniform_buffers[0].d[cb_base + 8u]);
+	const float s43 = uintBitsToFloat(uniform_buffers[0].d[cb_base + 9u]);
+
+	precise float z_num = fma(d_cc, s6, s7);
+	z_num = fma(s5, -ndc_y, z_num);
+	z_num = fma(s4, ndc_x, z_num);
+
+	precise float z_den = fma(d_cc, s10, s11);
+	z_den = fma(-ndc_y, s9, z_den);
+	z_den = fma(s8, ndc_x, z_den);
+
+	precise float z_ndc_sub = fma(1.0 / flushf(z_den), z_num, -s43);
+	const float z_cur_lin = s42 * (1.0 / flushf(z_ndc_sub));
+	const float z_clamp1 = gmax(1.0, z_cur_lin);
+
+	const float cb96 = float(u16_to_f16(uniform_buffers[0].d[cb_base + 96u]));
+	precise float thresh_raw = fma(cb96, z_clamp1, -0.0);
+	const float thresh = uintBitsToFloat(0x3a83126fu) * thresh_raw;
+
+	// 0x029c, 0x033c..0x049c: gather 4 previous-frame depths (image_3[2]) & bilateral depth test.
+	// Gather component order: w=(0,0), z=(1,0), x=(0,1), y=(1,1).
+	const vec4 prev_z4 = textureGather(sampler2D(image_3[2], samplers[0]), vec2(prev_uv_x, prev_uv_y), 0);
+	const float z_cur_fl = flushf(z_cur_lin);
+
+	const float r_w = 1.0 / flushf(prev_z4.w - s43);
+	precise float hi_w = fma(s42, r_w, thresh);
+	precise float lo_w = fma(s42, r_w, -thresh);
+	const bool fail_0 = (z_cur_fl < flushf(lo_w)) || (z_cur_fl > flushf(hi_w));
+
+	const float r_z = 1.0 / flushf(prev_z4.z - s43);
+	precise float lo_z = fma(s42, r_z, -thresh);
+	precise float hi_z = fma(s42, r_z, thresh);
+	const bool fail_1 = (z_cur_fl < flushf(lo_z)) || (z_cur_fl > flushf(hi_z));
+
+	const float r_x = 1.0 / flushf(prev_z4.x - s43);
+	precise float lo_x = fma(s42, r_x, -thresh);
+	precise float hi_x = fma(s42, r_x, thresh);
+	const bool fail_2 = (z_cur_fl < flushf(lo_x)) || (z_cur_fl > flushf(hi_x));
+
+	const float r_y = 1.0 / flushf(prev_z4.y - s43);
+	precise float lo_y = fma(s42, r_y, -thresh);
+	precise float hi_y = fma(s42, r_y, thresh);
+	const bool fail_3 = (z_cur_fl < flushf(lo_y)) || (z_cur_fl > flushf(hi_y));
+
+	if (fail_0 && fail_1 && fail_2 && fail_3) {
+		flags |= 32u;
+	}
+
+	// 0x02e8, 0x0304, 0x031c, 0x04a4..0x04b0: motion vector magnitude scaled to fp16.
+	precise float mv_len2 = fma(mv_dx, mv_dx, -0.0);
+	mv_len2 = fma(mv_dy, mv_dy, mv_len2);
+	const float mv_len = sqrt(flushf(mv_len2));
+	const float cb76 = float(u16_to_f16(uniform_buffers[0].d[cb_base + 76u]));
+	precise float mv_scaled_f = fma(cb76, mv_len, -0.0);
+	const float16_t mv_scaled = f32_to_f16(mv_scaled_f);
+
+	// 0x04d0..0x058c: cooperative 10x10 tile load from image_3[3] into shared memory.
+	const uint s12 = uniform_buffers[0].d[cb_base + 64u];
+	const uint s13 = uniform_buffers[0].d[cb_base + 65u];
+	{
+		uint r0 = lid / 10u;
+		uint c0 = lid - r0 * 10u;
+		uint tx0 = med3_i16_0((wg_x - 1u + c0) & 0xffffu, s12);
+		uint ty0 = med3_i16_0((wg_y - 1u + r0) & 0xffffu, s13);
+		sh_tile[lid] = f32_to_f16(texelFetch(image_3[3], ivec2(int(tx0), int(ty0)), 0).x);
+	}
+	if (lid < 36u) {
+		uint idx1 = lid + 64u;
+		uint r1 = idx1 / 10u;
+		uint c1 = idx1 - r1 * 10u;
+		uint tx1 = med3_i16_0((wg_x - 1u + c1) & 0xffffu, s12);
+		uint ty1 = med3_i16_0((wg_y - 1u + r1) & 0xffffu, s13);
+		sh_tile[idx1] = f32_to_f16(texelFetch(image_3[3], ivec2(int(tx1), int(ty1)), 0).x);
+	}
+	// Workgroup barrier required on 32-lane warps (RDNA2 relied on 64-lane wave64 lockstep).
+	barrier();
+
+	// 0x0600: center pixel from shared tile.
+	float16_t cur_val = sh_tile[(ly + 1u) * 10u + (lx + 1u)];
+	float16_t out_hist = float16_t(0.0);
+
+	// 0x05a8..0x060c: temporal accumulation path when history is valid and enabled.
+	const uint s18 = uniform_buffers[0].d[cb_base + 90u];
+	if (flags == 0u && ((s18 & 1u) == 0u)) {
+		// 0x0610..0x06e8: bilinear footprint & depth-masked weights.
+		precise float fx_fl = floor(fma(s30, prev_uv_x, -0.5));
+		precise float fy_fl = floor(fma(s31, prev_uv_y, -0.5));
+		const float fx_c = 0.5 + fx_fl;
+		const float fy_c = 0.5 + fy_fl;
+		precise float wx = fma(s30, prev_uv_x, -fx_c);
+		precise float wy = fma(s31, prev_uv_y, -fy_c);
+		const float omx = 1.0 - wx;
+		const float omy = 1.0 - wy;
+
+		const uint ix0_raw = cvti(fx_c) & 0xffffu;
+		const uint iy0_raw = cvti(fy_c) & 0xffffu;
+		const uint ix0 = med3_i16_0(ix0_raw, s40);
+		const uint iy0 = med3_i16_0(iy0_raw, s41);
+		const uint ix1 = med3_i16_0((ix0_raw + 1u) & 0xffffu, s40);
+		const uint iy1 = med3_i16_0((iy0_raw + 1u) & 0xffffu, s41);
+
+		const float w0 = fail_0 ? 0.0 : (omx * omy);
+		const float w1 = fail_1 ? 0.0 : (wx * omy);
+		const float w2 = fail_2 ? 0.0 : (wy * omx);
+		const float w3 = fail_3 ? 0.0 : (wx * wy);
+		precise float w_sum = ((w0 + w1) + w2) + w3;
+		precise float w_den = uintBitsToFloat(0x3089705fu) + w_sum;
+
+		// 0x06f4..0x070c: 4 previous-frame history taps from image_3[4] (R = signal, A = hist count).
+		const vec4 h0_raw = texelFetch(image_3[4], ivec2(int(ix0), int(iy0)), 0);
+		const vec4 h1_raw = texelFetch(image_3[4], ivec2(int(ix1), int(iy0)), 0);
+		const vec4 h2_raw = texelFetch(image_3[4], ivec2(int(ix0), int(iy1)), 0);
+		const vec4 h3_raw = texelFetch(image_3[4], ivec2(int(ix1), int(iy1)), 0);
+
+		const float16_t h0_x = f32_to_f16(h0_raw.x);
+		const float16_t h0_w = f32_to_f16(h0_raw.w);
+		const float16_t h1_x = f32_to_f16(h1_raw.x);
+		const float16_t h1_w = f32_to_f16(h1_raw.w);
+		const float16_t h2_x = f32_to_f16(h2_raw.x);
+		const float16_t h2_w = f32_to_f16(h2_raw.w);
+		const float16_t h3_x = f32_to_f16(h3_raw.x);
+		const float16_t h3_w = f32_to_f16(h3_raw.w);
+
+		// 0x0724..0x080c: weighted history average or valid-tap fallback (replaces V_READFIRSTLANE/V_MOVRELS).
+		float16_t hist_val = h0_x;
+		float16_t hist_cnt = h0_w;
+		if (uintBitsToFloat(0x3dcccccdu) < flushf(w_sum)) {
+			precise float acc_val = fma(float(h0_x), w0, -0.0);
+			precise float acc_cnt = fma(float(h0_w), w0, -0.0);
+			acc_val = fma(float(h1_x), w1, acc_val);
+			acc_cnt = fma(float(h1_w), w1, acc_cnt);
+			acc_val = fma(float(h2_x), w2, acc_val);
+			acc_cnt = fma(float(h2_w), w2, acc_cnt);
+			acc_val = fma(float(h3_x), w3, acc_val);
+			acc_cnt = fma(float(h3_w), w3, acc_cnt);
+
+			const float inv_w = 1.0 / flushf(w_den);
+			precise float hv = fma(inv_w, acc_val, -0.0);
+			precise float hc = fma(inv_w, acc_cnt, -0.0);
+			hist_val = f32_to_f16(hv);
+			hist_cnt = f32_to_f16(hc);
+		} else {
+			if (!fail_1) {
+				hist_val = h1_x;
+				hist_cnt = h1_w;
+			} else if (!fail_2) {
+				hist_val = h2_x;
+				hist_cnt = h2_w;
+			} else if (!fail_3) {
+				hist_val = h3_x;
+				hist_cnt = h3_w;
+			}
+		}
+
+		// 0x0888..0x0a48: 3x3 neighborhood mean and standard deviation from shared tile.
+		const uint row0 = ly * 10u;
+		const uint row1 = row0 + 10u;
+		const uint row2 = row0 + 20u;
+		const float16_t t00 = sh_tile[row0 + lx];
+		const float16_t t01 = sh_tile[row0 + lx + 1u];
+		const float16_t t02 = sh_tile[row0 + lx + 2u];
+		const float16_t t10 = sh_tile[row1 + lx];
+		const float16_t t11 = cur_val;
+		const float16_t t12 = sh_tile[row1 + lx + 2u];
+		const float16_t t20 = sh_tile[row2 + lx];
+		const float16_t t21 = sh_tile[row2 + lx + 1u];
+		const float16_t t22 = sh_tile[row2 + lx + 2u];
+
+		precise float16_t sum = t00 + t01;
+		sum = sum + t02;
+		sum = sum + t10;
+		sum = sum + t11;
+		sum = sum + t12;
+		sum = sum + t20;
+		sum = sum + t21;
+		sum = sum + t22;
+
+		precise float16_t sum2 = t01 * t01;
+		sum2 = fma(t00, t00, sum2);
+		sum2 = fma(t02, t02, sum2);
+		sum2 = fma(t10, t10, sum2);
+		sum2 = fma(t11, t11, sum2);
+		sum2 = fma(t12, t12, sum2);
+		sum2 = fma(t20, t20, sum2);
+		sum2 = fma(t21, t21, sum2);
+		sum2 = fma(t22, t22, sum2);
+
+		const float16_t inv9 = uint16BitsToFloat16(uint16_t(12060u)); // 0x2f1c = 1/9 in fp16
+		precise float16_t mean = inv9 * sum;
+		precise float16_t neg_mean2 = (-mean) * mean;
+		precise float16_t var16 = fma(inv9, sum2, neg_mean2);
+		const float16_t std16 = sqrt_f16(abs16(var16));
+
+		// 0x0830, 0x08e4, 0x094c..0x0a34: subpixel motion blend boost.
+		precise float mv_py_f = fma(s31, mv_dy, -0.0);
+		precise float mv_px_f = fma(s30, mv_dx, -0.0);
+		const float16_t fy_fr = fract_f16(f32_to_f16(mv_py_f));
+		const float16_t fx_fr = fract_f16(f32_to_f16(mv_px_f));
+		precise float16_t d_fr_x = float16_t(0.5) + (-fx_fr);
+		precise float16_t d_fr_y = float16_t(0.5) + (-fy_fr);
+		precise float16_t neg_abs_fr = (-abs16(d_fr_x)) + (-abs16(d_fr_y));
+		precise float16_t sub_fac = float16_t(1.0) + neg_abs_fr;
+		const float16_t cb72 = u16_to_f16(uniform_buffers[0].d[cb_base + 72u]);
+		precise float16_t sub_boost = clamp(cb72 * sub_fac, float16_t(0.0), float16_t(1.0));
+
+		// 0x0968..0x0a7c: velocity-modulated variance clamp box.
+		const float cb101 = float(u16_to_f16(uniform_buffers[0].d[cb_base + 101u]));
+		const float cb99  = float(u16_to_f16(uniform_buffers[0].d[cb_base + 99u]));
+		const float16_t cb100 = u16_to_f16(uniform_buffers[0].d[cb_base + 100u]);
+		precise float16_t half_bias = float16_t(0.5) * cb100;
+
+		const float inv_neg_cb101 = 1.0 / flushf(-cb101);
+		precise float t_vel = clamp(fma(float(mv_scaled), inv_neg_cb101, 1.0), 0.0, 1.0);
+		const float t_vel2 = t_vel * t_vel;
+		precise float t_vel_k = fma(-2.0, t_vel, 3.0);
+
+		precise float mean_plus_bias = fma(1.0, float(half_bias), float(mean));
+		precise float gamma_std = fma(cb99, float(std16), -0.0);
+		const float scaled_t2 = gamma_std * t_vel2;
+		precise float mean_minus_box = fma(-scaled_t2, t_vel_k, float(mean));
+
+		precise float box_hi_f = clamp(fma(scaled_t2, t_vel_k, mean_plus_bias), 0.0, 1.0);
+		precise float box_lo_f = clamp(fma(1.0, mean_minus_box, -float(half_bias)), 0.0, 1.0);
+		const float16_t box_hi = f32_to_f16(box_hi_f);
+		const float16_t box_lo = f32_to_f16(box_lo_f);
+
+		const float16_t hist_clamped = gmax16(box_lo, gmin16(box_hi, hist_val));
+
+		// 0x0a80..0x0adc: optional anti-flicker clamp-distance adjustment (s18 & 4).
+		float16_t af_sub = float16_t(0.0);
+		if ((s18 & 4u) != 0u) {
+			precise float16_t d_lo = box_lo + (-hist_val);
+			precise float16_t d_hi = box_hi + (-hist_val);
+			const float16_t min_dist = gmin16(abs16(d_lo), abs16(d_hi));
+			const float16_t cb77 = u16_to_f16(uniform_buffers[0].d[cb_base + 77u]);
+			const float16_t cb78 = u16_to_f16(uniform_buffers[0].d[cb_base + 78u]);
+			const float16_t inv_cb78 = rcp_f16(cb78);
+			precise float16_t s_af = clamp(inv_cb78 * min_dist, float16_t(0.0), float16_t(1.0));
+			precise float16_t s2_af = s_af * s_af;
+			precise float16_t sk_af = fma(float16_t(-2.0), s_af, float16_t(3.0));
+			precise float16_t s2_sc = cb77 * s2_af;
+			af_sub = clamp(s2_sc * sk_af, float16_t(0.0), float16_t(1.0));
+		}
+		precise float16_t alpha_adj = sub_boost - af_sub;
+
+		// 0x0af0..0x0b48: history sample count update & base blend weight.
+		const float16_t cb73 = u16_to_f16(uniform_buffers[0].d[cb_base + 73u]);
+		const float16_t cb71 = u16_to_f16(uniform_buffers[0].d[cb_base + 71u]);
+		const float16_t cb75 = u16_to_f16(uniform_buffers[0].d[cb_base + 75u]);
+
+		precise float16_t hist_den = fma(cb73, hist_cnt, float16_t(2.0));
+		out_hist = fma(cb73, hist_cnt, float16_t(1.0));
+
+		const float16_t inv_hist = rcp_f16(hist_den);
+		float16_t base_w = gmax16(cb71, inv_hist);
+		if (cb75 < hist_den) {
+			base_w = cb71;
+		}
+		precise float16_t blend_w = alpha_adj + base_w;
+
+		// 0x0b50..0x0ba0: optional max-difference blend weight boost (s18 & 16).
+		if ((s18 & 16u) != 0u) {
+			precise float16_t diff_hc = cur_val - hist_clamped;
+			precise float16_t abs_diff = float16_t(0.0) + abs16(diff_hc);
+			const float16_t min_eps = uint16BitsToFloat16(uint16_t(7172u)); // 0x1c04
+			const float16_t inv_diff = rcp_f16(gmax16(min_eps, abs_diff));
+			const float16_t cb102 = u16_to_f16(uniform_buffers[0].d[cb_base + 102u]);
+			precise float16_t diff_w = cb102 * inv_diff;
+			blend_w = gmax16(blend_w, diff_w);
+		}
+
+		// 0x0ba8..0x0bbc: clamp blend weight to [1/32, 1] and lerp history -> current.
+		blend_w = med3_f16_blend(blend_w);
+		precise float16_t delta_val = cur_val - hist_clamped;
+		cur_val = fma(blend_w, delta_val, hist_clamped);
+	}
+
+	// 0x0bd4..0x0c34: scale output history count and write all 4 output images.
+	const float16_t cb74 = u16_to_f16(uniform_buffers[0].d[cb_base + 74u]);
+	precise float16_t out_hist_scaled = cb74 * out_hist;
+
+	const ivec2 out_coord = ivec2(int(x0), int(y0));
+	imageStore(image_31[0], out_coord, vec4(float(cur_val), float(out_hist_scaled), 0.0, 0.0));
+	imageStore(image_31[1], out_coord, vec4(float(cur_val), 0.0, 0.0, 0.0));
+	imageStore(image_36[0], out_coord, uvec4(id_out & 0xffffu, 0u, 0u, 0u));
+	imageStore(image_31[2], out_coord, vec4(clamp_fp16_max(d_cc), 0.0, 0.0, 0.0));
+}

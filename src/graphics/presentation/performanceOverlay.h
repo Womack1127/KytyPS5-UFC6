@@ -12,10 +12,29 @@ struct GraphicContext;
 // Called for every guest flip that reaches the screen, with the guest's video-out size.
 void PerformanceOverlayRecordFlip(uint32_t guest_width, uint32_t guest_height) noexcept;
 
-// Called for every PS5 Pro upscaling request (renderPssr.cpp): the upscaler that ran (a string
-// literal) and the render and output sizes.
-void PerformanceOverlayRecordPssr(const char* upscaler, uint32_t render_width, uint32_t render_height,
-                                  uint32_t output_width, uint32_t output_height) noexcept;
+// Which upscaler made a PS5 Pro upscaling request's picture (renderPssr.cpp). Add values only
+// before Count.
+enum class PssrUpscaler : uint8_t {
+	Linear,         // the engine's own linear stretch: no DLSS or FSR asked for this session
+	LinearFallback, // DLSS or FSR was asked for (or is loaded) but did not take this request
+	Dlss,           // NVIDIA DLSS super resolution
+	Fsr3,           // AMD FSR 3.x through the AMD runtime (fsr.cpp)
+	Fsr4,           // AMD FSR 4 through the AMD runtime (fsr.cpp)
+	Count
+};
+
+// The upscaler's quality mode as the panel names it. Native = the output size (DLAA, FSR's AA mode).
+enum class UpscaleQuality : uint8_t { Unknown, UltraPerformance, Performance, Balanced, Quality, UltraQuality, Native };
+
+// The quality mode whose scale is nearest to output / render width (1.0, 1.5, 1.7, 2.0, 3.0): the
+// preset the game's request really ran at.
+[[nodiscard]] UpscaleQuality UpscaleQualityFromSizes(uint32_t render_width, uint32_t output_width) noexcept;
+
+// Called for every PS5 Pro upscaling request (renderPssr.cpp): the upscaler that ran, its quality
+// mode and the render and output sizes.
+void PerformanceOverlayRecordPssr(PssrUpscaler upscaler, UpscaleQuality quality, uint32_t render_width,
+                                  uint32_t render_height, uint32_t output_width,
+                                  uint32_t output_height) noexcept;
 
 [[nodiscard]] bool PerformanceOverlayEnabled() noexcept;
 void               TogglePerformanceOverlay() noexcept;

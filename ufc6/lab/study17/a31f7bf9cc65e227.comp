@@ -1,0 +1,478 @@
+#version 460
+// Hand-written replacement for UFC 6 compute shader a31f7bf9cc65e227
+// (64x1x1 per-query BVH/spatial-grid closest-point-on-triangle-mesh solver).
+// Native guest thread count: LocalSize 64x1x1 (64 threads/WG, 1 guest lane per invocation),
+// replacing the 2-guest-lanes-per-host-thread Wave64 emulation in spv_a31f7bf9cc65e227_r506.spvasm.
+// Replaces Wave64 DPP/PERMLANEX16/READLANE/READFIRSTLANE reductions & inclusive prefix sums
+// with explicit workgroup-safe shared-memory reductions + barrier(), and preserves exact
+// KYTY_GPU_DIRTY_TRACK OpAtomicOr marks on buffers[11] (track table in vsharp.w[9..10]).
+#extension GL_EXT_scalar_block_layout : require
+#extension GL_EXT_spirv_intrinsics : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference_uvec2 : require
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+// Match translation float controls (spv_a31f7bf9cc65e227_r506 line 19):
+//   SignedZeroInfNanPreserve 32 (4461, cap 4466)
+spirv_execution_mode(extensions = ["SPV_KHR_float_controls"], capabilities = [4466], 4461, 32);
+
+// GLSL.std.450 NMin (id 79) and NMax (id 80) for RDNA2 V_MIN/V_MAX NaN semantics.
+spirv_instruction(set = "GLSL.std.450", id = 79) float nmin(float a, float b);
+spirv_instruction(set = "GLSL.std.450", id = 80) float nmax(float a, float b);
+
+// Exact descriptor interface of spv_a31f7bf9cc65e227_r506.spvasm (lines 41-47).
+layout(push_constant) uniform BufferResource { uint w[32]; } vsharp;
+layout(set = 0, binding = 0, std430) buffer Buf { uint d[]; } buffers[12];
+layout(set = 0, binding = 56, scalar) uniform UBuf { uint d[16384]; } uniform_buffers[1];
+
+// KYTY_GPU_DIRTY_TRACK=1: push words 9-10 hold the 64-bit track table address (12 buffers:
+// w[0..2] = byte bases, w[3..8] = strides, w[9..10] = track table lo/hi).
+layout(buffer_reference, std430, buffer_reference_align = 16) buffer TrackEntry { uvec4 e; };
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer TrackWord { uint w; };
+
+uvec2 addOffset(uvec2 a, uint o) {
+	const uint lo = a.x + o;
+	return uvec2(lo, a.y + (lo < a.x ? 1u : 0u));
+}
+
+void markStore(uint k, uint idx) {
+	const uvec2 table = uvec2(vsharp.w[9], vsharp.w[10]);
+	if ((table.x | table.y) == 0u) return;
+	const uvec4 e = TrackEntry(addOffset(table, k << 4u)).e;
+	const uint off = e.z + (idx << 2u);
+	if ((e.x | e.y) == 0u || off >= e.w) return;
+	const uint bit = 1u << ((off >> 2u) & 31u);
+	TrackWord word = TrackWord(addOffset(e.xy, (off >> 7u) << 2u));
+	if ((word.w & bit) != bit) atomicOr(word.w, bit);
+}
+
+const uint CAP = 536870848u;
+const uint BCAP = 2147483392u;
+const float BIG_DIST2 = uintBitsToFloat(0x4f800000u); // 2^32
+
+#define LD(b, i) ((i) < CAP ? buffers[b].d[min((i), CAP)] : 0u)
+#define BIDX(a, base) (min(((a) >= (base)) ? (a) : BCAP, BCAP) >> 2u)
+
+// Workgroup shared storage (1,072 B total, replacing 2,560 B lds_dwords).
+shared uint sh_cluster[64];
+shared uint sh_prefix[64];
+shared float sh_aabb_min[64];
+shared float sh_red_f[64];
+shared uint sh_red_u[64];
+shared vec3 sh_best_disp;
+shared uint sh_best_packed;
+
+float flushf(float x) {
+	uint u = floatBitsToUint(x);
+	return uintBitsToFloat((u & 0x7f800000u) == 0u ? (u & 0x80000000u) : u);
+}
+
+float gmin(float a, float b) {
+	uint ua = floatBitsToUint(a), ub = floatBitsToUint(b);
+	return ((ua | ub) & 0x7fffffffu) == 0u ? uintBitsToFloat(ua | ub) : nmin(a, b);
+}
+
+float gmax(float a, float b) {
+	uint ua = floatBitsToUint(a), ub = floatBitsToUint(b);
+	return ((ua | ub) & 0x7fffffffu) == 0u ? uintBitsToFloat(ua & ub) : nmax(a, b);
+}
+
+float gmax3(float a, float b, float c) {
+	return gmax(gmax(a, b), c);
+}
+
+// V_CVT_PKRTZ_F16_F32 single-lane round-toward-zero fp32 -> fp16 bits.
+uint f32_to_f16_rtz_bits(float x) {
+	uint u = floatBitsToUint(x);
+	uint sign = (u >> 16u) & 0x8000u;
+	uint exp = (u >> 23u) & 0xffu;
+	uint mant = u & 0x7fffffu;
+	uint norm = sign | (((exp - 112u) << 10u) | (mant >> 13u));
+	uint sub_sh = (exp > 112u) ? 14u : ((exp < 103u) ? 31u : (126u - exp));
+	uint sub = sign | ((mant | 0x800000u) >> sub_sh);
+	uint nan_inf = (mant == 0u) ? (sign | 0x7c00u) : (sign | 0x7c00u | 0x0200u | (mant >> 13u));
+	uint ovf = sign | 0x7bffu;
+	uint r = (exp <= 112u) ? sub : norm;
+	r = (exp < 103u) ? sign : r;
+	r = (exp >= 143u) ? ovf : r;
+	r = (exp == 255u) ? nan_inf : r;
+	return r & 0xffffu;
+}
+
+// Workgroup-safe 64-lane float minimum reduction using gmin.
+float wg_min_f32(float val, uint lid) {
+	sh_red_f[lid] = val;
+	barrier();
+	for (uint stride = 32u; stride > 0u; stride >>= 1u) {
+		if (lid < stride) {
+			sh_red_f[lid] = gmin(sh_red_f[lid], sh_red_f[lid + stride]);
+		}
+		barrier();
+	}
+	return sh_red_f[0];
+}
+
+// Workgroup-safe 64-lane inclusive prefix sum (uint).
+uint wg_inclusive_scan_u32(uint val, uint lid) {
+	sh_red_u[lid] = val;
+	barrier();
+	for (uint off = 1u; off < 64u; off <<= 1u) {
+		uint v = (lid >= off) ? (sh_red_u[lid] + sh_red_u[lid - off]) : sh_red_u[lid];
+		barrier();
+		sh_red_u[lid] = v;
+		barrier();
+	}
+	return sh_red_u[lid];
+}
+
+void store_result(uint qid, uint base11, uint stride11, uint w0, uint w1, uint w2) {
+	const uint off = qid * stride11;
+	const uint i0 = BIDX(off + base11, base11);
+	const uint i1 = BIDX(off + 4u + base11, base11);
+	const uint i2 = BIDX(off + 8u + base11, base11);
+	buffers[11].d[i0] = w0;
+	markStore(11u, i0);
+	buffers[11].d[i1] = w1;
+	markStore(11u, i1);
+	buffers[11].d[i2] = w2;
+	markStore(11u, i2);
+}
+
+void main() {
+	const uint lid = gl_LocalInvocationID.x;
+	const uint qid = gl_WorkGroupID.x;
+
+	const uint cb0 = (vsharp.w[0] & 255u) >> 2u;
+	const uint b1_dw = ((vsharp.w[0] >> 8u) & 255u) >> 2u;
+	const uint b2_dw = ((vsharp.w[0] >> 16u) & 255u) >> 2u;
+	const uint b3_dw = ((vsharp.w[0] >> 24u) & 255u) >> 2u;
+	const uint b4_dw = (vsharp.w[1] & 255u) >> 2u;
+	const uint b5_dw = ((vsharp.w[1] >> 8u) & 255u) >> 2u;
+	const uint b6_dw = ((vsharp.w[1] >> 16u) & 255u) >> 2u;
+
+	const uint base7 = (vsharp.w[1] >> 24u) & 255u;
+	const uint stride7 = (vsharp.w[6] >> 16u) & 16383u;
+	const uint base8 = vsharp.w[2] & 255u;
+	const uint stride8 = vsharp.w[7] & 16383u;
+	const uint base9 = (vsharp.w[2] >> 8u) & 255u;
+	const uint stride9 = (vsharp.w[7] >> 16u) & 16383u;
+	const uint base10 = (vsharp.w[2] >> 16u) & 255u;
+	const uint stride10 = vsharp.w[8] & 16383u;
+	const uint base11 = (vsharp.w[2] >> 24u) & 255u;
+	const uint stride11 = (vsharp.w[8] >> 16u) & 16383u;
+
+	// 0x0010..0x0144: query validity, position load (buffers[2] or [3]), and optional byte-tag check (buffers[4]).
+	const uint query_cnt = uniform_buffers[0].d[cb0 + 0u];
+	bool active_q = false;
+	vec3 Q = vec3(0.0);
+
+	if (qid < query_cnt) {
+		const uint mask_w = LD(1, (qid >> 5u) + b1_dw);
+		const bool use_b2 = ((mask_w & (1u << (qid & 31u))) != 0u);
+		const uint q_dw = (qid * 12u) >> 2u;
+		if (use_b2) {
+			Q = vec3(
+				uintBitsToFloat(LD(2, q_dw + 0u + b2_dw)),
+				uintBitsToFloat(LD(2, q_dw + 1u + b2_dw)),
+				uintBitsToFloat(LD(2, q_dw + 2u + b2_dw))
+			);
+			active_q = false;
+		} else {
+			Q = vec3(
+				uintBitsToFloat(LD(3, q_dw + 0u + b3_dw)),
+				uintBitsToFloat(LD(3, q_dw + 1u + b3_dw)),
+				uintBitsToFloat(LD(3, q_dw + 2u + b3_dw))
+			);
+			const uint mode = uniform_buffers[0].d[cb0 + 2u];
+			if (mode != 1u) {
+				active_q = true;
+			} else {
+				const uint tag_w = LD(4, (qid >> 2u) + b4_dw);
+				const uint tag_b = (tag_w >> ((qid << 3u) & 24u)) & 0xffu;
+				active_q = (tag_b != 95u);
+			}
+		}
+	}
+
+	if (!active_q) {
+		if (lid == 0u) {
+			store_result(qid, base11, stride11, 0xffffffffu, 0u, 0u);
+		}
+		return;
+	}
+
+	// 0x0148..0x01ac: fetch cell header {count:12 | start:20} from buffers[5] -> buffers[6].
+	const uint cell = LD(5, qid + b5_dw);
+	const uint hdr = LD(6, cell + b6_dw);
+	uint rem_clusters = hdr >> 20u;
+	uint cluster_cursor = hdr & 0xfffffu;
+
+	float best_dist2 = BIG_DIST2;
+	vec3 best_disp = vec3(0.0);
+	uint best_packed = 0u;
+
+	const float fp_scale = uintBitsToFloat(0x3a800000u);     // +2^-10
+	const float fp_neg_scale = uintBitsToFloat(0xba800000u); // -2^-10
+
+	// 0x01a4..0x0c10: outer loop over clusters in batches of 64.
+	while (rem_clusters > 0u) {
+		const uint batch = min(rem_clusters, 64u);
+		float lane_upper = BIG_DIST2;
+
+		// 0x01c4..0x0314: each lane lid < batch evaluates one cluster AABB.
+		if (lid < batch) {
+			const uint cid = buffers[7].d[BIDX((cluster_cursor + lid) * stride7 + base7, base7)];
+			const uint b8_lo = (cid << 1u) * stride8;
+			const uint b8_hi = ((cid << 1u) + 1u) * stride8;
+			const ivec3 aabb_min_i = ivec3(
+				int(buffers[8].d[BIDX(b8_lo + 0u + base8, base8)]),
+				int(buffers[8].d[BIDX(b8_lo + 4u + base8, base8)]),
+				int(buffers[8].d[BIDX(b8_lo + 8u + base8, base8)])
+			);
+			const ivec3 aabb_max_i = ivec3(
+				int(buffers[8].d[BIDX(b8_hi + 0u + base8, base8)]),
+				int(buffers[8].d[BIDX(b8_hi + 4u + base8, base8)]),
+				int(buffers[8].d[BIDX(b8_hi + 8u + base8, base8)])
+			);
+
+			const uint b9_off = (cid + 1u) * stride9;
+			const uint t_start = buffers[9].d[BIDX(b9_off + 0u + base9, base9)];
+			const uint t_end = buffers[9].d[BIDX(b9_off + 4u + base9, base9)];
+
+			const vec3 mn_f = vec3(aabb_min_i);
+			const vec3 mx_f = vec3(aabb_max_i);
+
+			const float dx_hi = fma(mx_f.x, fp_neg_scale, Q.x);
+			const float dx_lo = fma(fp_scale, -mn_f.x, Q.x);
+			const float dx_lo_neg = fma(fp_scale, mn_f.x, -Q.x);
+			const float dy_hi = fma(mx_f.y, fp_neg_scale, Q.y);
+			const float dy_lo = fma(fp_scale, -mn_f.y, Q.y);
+			const float dy_lo_neg = fma(fp_scale, mn_f.y, -Q.y);
+			const float dz_hi = fma(mx_f.z, fp_neg_scale, Q.z);
+			const float dz_lo = fma(fp_scale, -mn_f.z, Q.z);
+			const float dz_lo_neg = fma(fp_scale, mn_f.z, -Q.z);
+
+			const float fx = gmax(abs(dx_lo), abs(dx_hi));
+			const float fy = gmax(abs(dy_lo), abs(dy_hi));
+			const float fz = gmax(abs(dz_lo), abs(dz_hi));
+			const float max_d2 = fma(fz, fz, fma(fy, fy, fx * fx));
+
+			const float cx = gmax3(0.0, dx_lo_neg, dx_hi);
+			const float cy = gmax3(0.0, dy_lo_neg, dy_hi);
+			const float cz = gmax3(0.0, dz_lo_neg, dz_hi);
+			const float min_d2 = fma(cz, cz, fma(cy, cy, cx * cx));
+
+			sh_cluster[lid] = cid;
+			sh_prefix[lid] = t_end - t_start;
+			sh_aabb_min[lid] = min_d2;
+			lane_upper = gmin(best_dist2, max_d2);
+		}
+
+		cluster_cursor += batch;
+		rem_clusters -= batch;
+
+		// 0x0320..0x0404: 64-lane min reduction of upper bound dist2.
+		const float bound_dist2 = wg_min_f32(lane_upper, lid);
+
+		// 0x0408..0x04ec: prune clusters with aabb_min >= bound_dist2 and inclusive-scan triangle counts.
+		uint tri_cnt = 0u;
+		if (lid < batch && flushf(sh_aabb_min[lid]) < flushf(bound_dist2)) {
+			tri_cnt = sh_prefix[lid];
+		}
+		const uint psum = wg_inclusive_scan_u32(tri_cnt, lid);
+		if (lid < batch) {
+			sh_prefix[lid] = psum;
+		}
+		barrier();
+
+		const uint total_tris = (batch > 0u) ? sh_prefix[batch - 1u] : 0u;
+
+		// 0x0514..0x0c0c: inner loop over candidate triangles in batches of 64.
+		uint c_idx = 0u;
+		for (uint tri_base = 0u; tri_base < total_tris; tri_base += 64u) {
+			const uint g_tri = tri_base + lid;
+			while (g_tri < total_tris && g_tri >= sh_prefix[c_idx]) {
+				c_idx++;
+			}
+
+			float cand_dist2 = BIG_DIST2;
+			vec3 cand_disp = vec3(0.0);
+			uint cand_packed = 0u;
+			bool cand_valid = false;
+
+			if (g_tri < total_tris && flushf(sh_aabb_min[c_idx]) < flushf(best_dist2)) {
+				const uint cid = sh_cluster[c_idx];
+				const uint prev_sum = (c_idx > 0u) ? sh_prefix[c_idx - 1u] : 0u;
+				const uint base_tri = buffers[9].d[BIDX((cid + 1u) * stride9 + base9, base9)];
+				const uint tri_id = (base_tri - prev_sum) + g_tri;
+				const uint t10 = tri_id * 10u;
+
+				// 0x0608..0x0618: load packed fp16 edge vectors e1, e2 from buffers[10] at t10 + 3, 4, 5.
+				const uint w3 = buffers[10].d[BIDX((t10 + 3u) * stride10 + base10, base10)];
+				const uint w4 = buffers[10].d[BIDX((t10 + 4u) * stride10 + base10, base10)];
+				const uint w5 = buffers[10].d[BIDX((t10 + 5u) * stride10 + base10, base10)];
+
+				const vec2 h3 = unpackHalf2x16(w3); // e1.x, e1.y
+				const vec2 h4 = unpackHalf2x16(w4); // e1.z, e2.x
+				const vec2 h5 = unpackHalf2x16(w5); // e2.y, e2.z
+				const vec3 e1 = vec3(h3.x, h3.y, h4.x);
+				const vec3 e2 = vec3(h4.y, h5.x, h5.y);
+
+				// 0x0624..0x06a8: triangle face normal N = cross(e1, e2) and degenerate guard.
+				const float Nx = fma(e2.y, -e1.z, fma(e1.y, e2.z, -0.0));
+				const float Ny = fma(e2.z, -e1.x, fma(e1.z, e2.x, -0.0));
+				const float Nz = fma(e2.x, -e1.y, fma(e1.x, e2.y, -0.0));
+				const float N_len2 = fma(Nz, Nz, fma(Ny, Ny, Nx * Nx));
+
+				if (!(flushf(N_len2) < uintBitsToFloat(0x2b8cbcccu))) {
+					// 0x06e8..0x06f8: load vertex A from buffers[10] at t10 + 0, 1, 2.
+					const vec3 A = vec3(
+						uintBitsToFloat(buffers[10].d[BIDX((t10 + 0u) * stride10 + base10, base10)]),
+						uintBitsToFloat(buffers[10].d[BIDX((t10 + 1u) * stride10 + base10, base10)]),
+						uintBitsToFloat(buffers[10].d[BIDX((t10 + 2u) * stride10 + base10, base10)])
+					);
+
+					const vec3 e3 = vec3(e2.x + (-e1.x), e2.y + (-e1.y), e2.z + (-e1.z));
+					const float e1_len2 = fma(e1.z, e1.z, fma(e1.y, e1.y, fma(e1.x, e1.x, -0.0)));
+					const float e3_len2 = fma(e3.z, e3.z, fma(e3.y, e3.y, e3.x * e3.x));
+					const float e2_len2 = fma(e2.z, e2.z, fma(e2.y, e2.y, fma(e2.x, e2.x, -0.0)));
+
+					const float inv_e1 = 1.0 / flushf(e1_len2);
+					const float inv_e3 = 1.0 / flushf(e3_len2);
+					const float inv_e2 = 1.0 / flushf(e2_len2);
+
+					const vec3 pA = Q - A;
+					const vec3 pB = vec3(fma(1.0, -e1.x, pA.x), fma(1.0, -e1.y, pA.y), fma(1.0, -e1.z, pA.z));
+					const vec3 pC = vec3(fma(1.0, -e2.x, pA.x), fma(1.0, -e2.y, pA.y), fma(1.0, -e2.z, pA.z));
+
+					const float d_e1_pA = fma(e1.z, pA.z, fma(e1.y, pA.y, fma(e1.x, pA.x, -0.0)));
+					const float d_e3_pB = fma(e3.z, pB.z, fma(pB.y, e3.y, e3.x * pB.x));
+					const float d_e2_pB = fma(e2.z, pB.z, fma(e2.y, pB.y, fma(e2.x, pB.x, -0.0)));
+					const float d_e1_e2 = fma(e1.z, e2.z, fma(e1.y, e2.y, fma(e1.x, e2.x, -0.0)));
+					const float d_e2_pC = fma(e2.z, pC.z, fma(e2.y, pC.y, fma(e2.x, pC.x, -0.0)));
+					const float d_e1_pC = fma(e1.z, pC.z, fma(e1.y, pC.y, fma(e1.x, pC.x, -0.0)));
+					const float d_e2_e3 = fma(e2.z, e3.z, fma(e2.y, e3.y, fma(e2.x, e3.x, -0.0)));
+					const float d_e1_e3 = fma(e1.z, e3.z, fma(e1.y, e3.y, fma(e1.x, e3.x, -0.0)));
+					const float d_e3_pA = fma(pA.z, e3.z, fma(pA.y, e3.y, e3.x * pA.x));
+
+					const float t_ab = inv_e1 * d_e1_pA;
+					const float t_bc = inv_e3 * d_e3_pB;
+					const float t_ca = (-d_e2_pC) * inv_e2;
+
+					const float lhs_ca = d_e1_e2 * d_e2_pC;
+					const float rhs_ca = e2_len2 * d_e1_pC;
+					const float lhs_bc = (-d_e2_e3) * d_e3_pB;
+					const float rhs_bc = (-d_e2_pB) * e3_len2;
+					const float lhs_ab = d_e1_e3 * d_e1_pA;
+					const float rhs_ab = e1_len2 * d_e3_pA;
+
+					const bool c_ca = flushf(lhs_ca) < flushf(rhs_ca);
+					const bool c_bc = flushf(lhs_bc) < flushf(rhs_bc);
+					const bool c_ab = flushf(lhs_ab) < flushf(rhs_ab);
+
+					if (c_ca && c_bc && c_ab) {
+						// 0x089c..0x0914: closest point lies in triangle face interior.
+						const float inv_n = inversesqrt(flushf(N_len2));
+						const float nx = inv_n * Nx;
+						const float ny = inv_n * Ny;
+						const float nz = inv_n * Nz;
+						const float sd = fma(pA.z, nz, fma(ny, pA.y, nx * pA.x));
+						cand_disp = vec3((-nx) * sd, (-ny) * sd, (-nz) * sd);
+						const uint feat = (0.0 > flushf(sd)) ? 0xf0000000u : 0x70000000u;
+						cand_packed = feat | t10;
+						cand_dist2 = fma(cand_disp.z, cand_disp.z, fma(cand_disp.y, cand_disp.y, cand_disp.x * cand_disp.x));
+						cand_valid = true;
+					} else {
+						// 0x091c..0x0b54: closest point lies on an edge or vertex.
+						const bool ab_neg = 0.0 > flushf(d_e1_pA);
+						const bool bc_neg = 0.0 > flushf(d_e3_pB);
+						const bool ca_pos = (-0.0) < flushf(d_e2_pC);
+						const bool tab_ge1 = 1.0 <= flushf(t_ab);
+						const bool tbc_ge1 = 1.0 <= flushf(t_bc);
+						const bool tca_ge1 = 1.0 <= flushf(t_ca);
+
+						const bool ab_out = c_ab || ab_neg || tab_ge1;
+						const bool bc_out = c_bc || bc_neg || tbc_ge1;
+						const bool ca_out = c_ca || ca_pos || tca_ge1;
+
+						vec3 d0 = A - Q;
+						uint feat = 0u;
+
+						if (!(ab_out && bc_out && ca_out)) {
+							if (!ab_out) {
+								// Edge AB
+								d0 = vec3(fma(e1.x, t_ab, d0.x), fma(e1.y, t_ab, d0.y), fma(e1.z, t_ab, d0.z));
+								feat = 0u;
+							} else if (!bc_out) {
+								// Edge BC
+								d0 = vec3(fma(1.0, e1.x, d0.x), fma(1.0, e1.y, d0.y), fma(1.0, e1.z, d0.z));
+								d0 = vec3(fma(e3.x, t_bc, d0.x), fma(e3.y, t_bc, d0.y), fma(e3.z, t_bc, d0.z));
+								feat = 1u;
+							} else {
+								// Edge CA
+								d0 = vec3(fma(1.0, e2.x, d0.x), fma(1.0, e2.y, d0.y), fma(1.0, e2.z, d0.z));
+								d0 = vec3(fma(-e2.x, t_ca, d0.x), fma(-e2.y, t_ca, d0.y), fma(-e2.z, t_ca, d0.z));
+								feat = 2u;
+							}
+						} else {
+							if (ab_neg && tca_ge1) {
+								// Vertex A
+								feat = 3u;
+							} else if (bc_neg && tab_ge1) {
+								// Vertex B
+								d0 = vec3(fma(1.0, e1.x, d0.x), fma(1.0, e1.y, d0.y), fma(1.0, e1.z, d0.z));
+								feat = 4u;
+							} else {
+								// Vertex C
+								d0 = vec3(fma(1.0, e2.x, d0.x), fma(1.0, e2.y, d0.y), fma(1.0, e2.z, d0.z));
+								feat = 5u;
+							}
+						}
+
+						cand_disp = d0;
+						cand_packed = (feat << 28u) | t10;
+						cand_dist2 = fma(d0.z, d0.z, fma(d0.y, d0.y, d0.x * d0.x));
+						cand_valid = true;
+					}
+				}
+			}
+
+			// 0x0b58..0x0c0c: 64-lane min reduction + lowest-lane tie-break (replacing V_READFIRSTLANE_B32).
+			const float wave_min = wg_min_f32(cand_dist2, lid);
+			if (flushf(wave_min) < flushf(best_dist2)) {
+				const bool is_winner = cand_valid && (flushf(cand_dist2) == flushf(wave_min));
+				sh_red_u[lid] = is_winner ? lid : 64u;
+				barrier();
+				for (uint stride = 32u; stride > 0u; stride >>= 1u) {
+					if (lid < stride) {
+						sh_red_u[lid] = min(sh_red_u[lid], sh_red_u[lid + stride]);
+					}
+					barrier();
+				}
+				const uint win_lid = sh_red_u[0];
+				if (lid == win_lid) {
+					sh_best_disp = cand_disp;
+					sh_best_packed = cand_packed;
+				}
+				barrier();
+				best_dist2 = wave_min;
+				if (win_lid < 64u) {
+					best_disp = sh_best_disp;
+					best_packed = sh_best_packed;
+				}
+			}
+		}
+	}
+
+	// 0x0c14..0x0c74: lane 0 writes 3-dword result to buffers[11] with dirty tracking.
+	if (lid == 0u) {
+		if (flushf(best_dist2) != BIG_DIST2) {
+			const uint pk_xy = f32_to_f16_rtz_bits(best_disp.x) | (f32_to_f16_rtz_bits(best_disp.y) << 16u);
+			const uint pk_z = packHalf2x16(vec2(best_disp.z, 0.0)) & 0xffffu;
+			store_result(qid, base11, stride11, best_packed, pk_xy, pk_z);
+		} else {
+			store_result(qid, base11, stride11, 0xffffffffu, 0u, 0u);
+		}
+	}
+}

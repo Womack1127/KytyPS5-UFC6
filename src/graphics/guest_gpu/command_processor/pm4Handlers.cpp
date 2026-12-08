@@ -2325,7 +2325,19 @@ KYTY_CP_OP_PARSER(CpOpMarker) {
 			cp.FlipWithInterrupt(eop_event_type, cache_action, addr, value);
 			break;
 		}
-		default: EXIT("unknown marker at %05" PRIx32 ": 0x%" PRIx32 "\n", num_dw - dw, id);
+		default: {
+			// PORTHEON 7.1: an unknown marker id is skipped, as real hardware skips a NOP's payload. It
+			// ended the session after up to an hour (ids 0x10, 0x11 and 0x1e8 in players' logs of
+			// 2026-11-10..14, on every card). Printed once per id.
+			static std::array<std::atomic<uint64_t>, 64> seen {};
+			const uint64_t bit = uint64_t {1} << (id & 63u);
+			if ((seen[(id >> 6u) & 63u].fetch_or(bit, std::memory_order_relaxed) & bit) == 0) {
+				std::printf("pm4: unknown marker at %05" PRIx32 ": 0x%" PRIx32 " skipped (NOP payload)\n",
+				            num_dw - dw, id);
+				std::fflush(stdout);
+			}
+			break;
+		}
 	}
 
 	return len_dw + 1;

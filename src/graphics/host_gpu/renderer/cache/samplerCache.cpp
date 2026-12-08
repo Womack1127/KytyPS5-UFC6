@@ -12,7 +12,41 @@
 #include <cstdio>
 #include <cstring>
 
+#include <algorithm>
+#include <cstdlib>
+
 namespace Libs::Graphics {
+
+namespace {
+
+// Texture quality switches for weak GPUs. They touch only anisotropic samplers, which games use
+// for surface textures; render-target reads in post-processing walk explicit mips with plain
+// samplers, and a LOD bias there would read the wrong level.
+struct TextureQuality {
+	float lod_bias      = 0.0f;  // KYTY_TEXTURE_LOD_BIAS: added mip levels, 0 to 4.
+	float max_anisotropy = 16.0f; // KYTY_MAX_ANISOTROPY: 1 to 16.
+};
+
+const TextureQuality& GetTextureQuality() {
+	static const TextureQuality quality = [] {
+		TextureQuality result;
+		if (const char* value = std::getenv("KYTY_TEXTURE_LOD_BIAS"); value != nullptr) {
+			result.lod_bias = std::clamp(std::strtof(value, nullptr), 0.0f, 4.0f);
+		}
+		if (const char* value = std::getenv("KYTY_MAX_ANISOTROPY"); value != nullptr) {
+			result.max_anisotropy = std::clamp(std::strtof(value, nullptr), 1.0f, 16.0f);
+		}
+		if (result.lod_bias != 0.0f || result.max_anisotropy != 16.0f) {
+			Log::WriteToConsoleAndLog(fmt::format(
+			    "Texture quality: LOD bias +{:.2f}, anisotropy up to {:.0f}x\n", result.lod_bias,
+			    result.max_anisotropy));
+		}
+		return result;
+	}();
+	return quality;
+}
+
+} // namespace
 
 SamplerCache::~SamplerCache() {
 	for (const auto& [key, sampler]: m_made) {
@@ -166,6 +200,7 @@ vk::Sampler SamplerCache::FindOrCreateSampler(const ShaderSamplerResource& r,
 			// Reserved encodings 5-7 fall back to the maximum ratio.
 			default: aniso_ratio = 16.0f; break;
 		}
+		aniso_ratio = std::min(aniso_ratio, GetTextureQuality().max_anisotropy);
 	}
 
 	const auto mip_filter = r.MipFilter();
@@ -235,6 +270,10 @@ vk::Sampler SamplerCache::FindOrCreateSampler(const ShaderSamplerResource& r,
         static_cast<float>(static_cast<int16_t>((r.LodBias() ^ 0x2000u) - 0x2000u)) / 256.0f,
         -max_lod_bias, max_lod_bias
     );
+	if (aniso) {
+		sampler_info.mipLodBias = std::min(sampler_info.mipLodBias + GetTextureQuality().lod_bias,
+		                                   max_lod_bias);
+	}
 	sampler_info.anisotropyEnable        = (aniso ? VK_TRUE : VK_FALSE);
 	sampler_info.maxAnisotropy           = aniso_ratio;
 	sampler_info.compareEnable           = (r.DepthCompareFunc() != 0 ? VK_TRUE : VK_FALSE);

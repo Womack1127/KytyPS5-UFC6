@@ -8,6 +8,7 @@
 #include "common/stringUtils.h"
 #include "common/switches.h"
 #include "common/virtualMemory.h"
+#include "graphics/frameCapture.h"
 #include "graphics/guest_gpu/command_processor/commandProcessor.h"
 #include "graphics/guest_gpu/gpu_defs.h"
 #include "graphics/guest_gpu/graphicsRun.h"
@@ -4247,6 +4248,7 @@ uint32_t* KYTY_SYSV_ABI AgcDcbSetFlip(CommandBuffer* buf, uint32_t video_out_han
 
 	EXIT_NOT_IMPLEMENTED(cmd == nullptr);
 
+	FrameCapture::NoteFlipPacket();
 	cmd[0] = KYTY_PM4(6, Pm4::IT_NOP, Pm4::R_FLIP);
 	cmd[1] = video_out_handle;
 	cmd[2] = display_buffer_index;

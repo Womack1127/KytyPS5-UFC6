@@ -156,6 +156,9 @@ include_directories(
 	${KYTY_THIRD_PARTY_DIR}/magic_enum/include/magic_enum
 	${PROJECT_BINARY_DIR}
 	${KYTY_SOURCE_DIR}
+	# AMD FidelityFX API headers (MIT, AMD FSR SDK 2.4.0; 3rdparty/FidelityFX/license.md) for
+	# graphics/host_gpu/renderer/fsr.cpp, which loads AMD's runtime DLLs at run time (PORTHEON).
+	${KYTY_THIRD_PARTY_DIR}/FidelityFX
 )
 
 set(KYTY_VERSION "${PROJECT_VERSION}")
@@ -289,6 +292,9 @@ set(gpu_tiler_shader_names
 	promote_d16
 	demote_d16
 	color_transform
+	standard256_direct
+	standard4_direct
+	standard64_direct
 )
 file(GLOB gpu_tiler_shader_includes CONFIGURE_DEPENDS "${gpu_tiler_shader_dir}/gpu_tiler_*.inc")
 foreach(shader_name IN LISTS gpu_tiler_shader_names)
@@ -968,6 +974,11 @@ elseif(WIN32 OR LINUX)
 	# LINK_FLAGS is a space-delimited string: a -Map path containing spaces would
 	# be split into bogus arguments, so pass it as a discrete link option instead.
 	target_link_options(kyty_emulator PRIVATE "-Wl,-Map=${KYTY_EMULATOR_MAP_LINK_PATH}")
+	if (WIN32)
+		# llvm-mingw: wmain entry, fixed image base like clang-cl's /DYNAMICBASE:NO
+		target_link_options(kyty_emulator PRIVATE -municode -Wl,--disable-dynamicbase -Wl,--disable-high-entropy-va)
+		target_link_libraries(kyty_emulator onecore bcrypt)
+	endif()
 endif()
 
 if(LINUX)

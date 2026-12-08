@@ -17,6 +17,8 @@
 #include "graphics/host_gpu/renderer/image/imageInfo.h"
 #include "graphics/host_gpu/renderer/render.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
+#include "graphics/frameCapture.h"
+#include "graphics/frameCaptureFormat.h"
 #include "graphics/presentation/performanceOverlay.h"
 #include "graphics/presentation/presenter.h"
 #include "graphics/presentation/renderDoc.h"
@@ -39,6 +41,7 @@ void DebugNoteFlipAddress(uint64_t address);
 #include <cstdlib>
 #include <fmt/format.h>
 #include <list>
+#include <span>
 #include <thread>
 #include <vector>
 
@@ -1724,6 +1727,9 @@ KYTY_SYSV_ABI int VideoOutSubmitFlip(int handle, int index, int flip_mode, int64
 	KYTY_PROFILER_BLOCK("VideoOutSubmitFlip");
 	PRINT_NAME();
 
+	if (Graphics::FrameCapture::IsArmedOrActive()) [[unlikely]] {
+		Graphics::FrameCapture::OnCpuFlip(handle, index, flip_mode, flip_arg);
+	}
 	uint64_t  request_id = 0;
 	const int result     = ReserveFlipRequest(DriverState(), handle, index, flip_mode, flip_arg,
 	                                          FlipRequestSource::Cpu, request_id);
@@ -2154,6 +2160,98 @@ KYTY_SYSV_ABI int VideoOutAdjustColor(int handle, const VideoOutColorSettings* s
 	ctx->mutex.Unlock();
 
 	return OK;
+}
+
+// KYTY_FRAME_CAPTURE: the registered display buffer sets, for a replay to register again.
+void SnapshotBufferSetsForCapture(std::vector<Graphics::ReplayFormat::VideoOutBufferSetDesc>& out) {
+	if (g_video_out_driver == nullptr) {
+		return;
+	}
+	auto& state = DriverState();
+	for (int handle = 1; handle < VideoOutDriver::Impl::VIDEO_OUT_NUM_MAX; handle++) {
+		auto* ctx = state.Get(handle);
+		if (ctx == nullptr) {
+			continue;
+		}
+		Common::LockGuard lock(ctx->mutex);
+		for (int set = 0; set < VIDEO_OUT_BUFFER_ATTRIBUTE_NUM_MAX; set++) {
+			const auto& group = ctx->groups[set];
+			if (!group.occupied) {
+				continue;
+			}
+			Graphics::ReplayFormat::VideoOutBufferSetDesc desc {};
+			desc.handle          = handle;
+			desc.set_index       = set;
+			desc.category        = group.category;
+			desc.tiling_mode     = group.attribute.tiling_mode;
+			desc.aspect_ratio    = group.attribute.aspect_ratio;
+			desc.width           = group.attribute.width;
+			desc.height          = group.attribute.height;
+			desc.pitch_in_pixel  = group.attribute.pitch_in_pixel;
+			desc.option          = group.attribute.option;
+			desc.pixel_format    = group.attribute.pixel_format;
+			desc.dcc_clear_color = group.attribute.dcc_cb_register_clear_color;
+			desc.dcc_control     = group.attribute.dcc_control;
+			int count            = 0;
+			for (int i = 0; i < VIDEO_OUT_BUFFER_NUM_MAX && count < static_cast<int>(Graphics::ReplayFormat::kMaxVideoBuffers); i++) {
+				if (ctx->buffers[i].group_index == set) {
+					if (count == 0) {
+						desc.buffer_start = i;
+					}
+					desc.data_addrs[count] = ctx->buffers[i].data_address;
+					desc.meta_addrs[count] = ctx->buffers[i].metadata_address;
+					count++;
+				}
+			}
+			desc.buffer_num = count;
+			out.push_back(desc);
+		}
+	}
+}
+
+bool RestoreBufferSetsForReplay(std::span<const Graphics::ReplayFormat::VideoOutBufferSetDesc> sets) {
+	if (g_video_out_driver == nullptr) {
+		return false;
+	}
+	auto& state = DriverState();
+	bool  ok    = true;
+	for (const auto& desc: sets) {
+		if (desc.handle <= 0 || desc.handle >= VideoOutDriver::Impl::VIDEO_OUT_NUM_MAX) {
+			ok = false;
+			continue;
+		}
+		if (!state.IsOpened(desc.handle)) {
+			const int bus_idx = std::clamp(desc.handle - 1, 0,
+			                               static_cast<int>(VideoOutDriver::Impl::VIDEO_OUT_BUSES.size()) - 1);
+			const int h       = VideoOutOpen(255, VideoOutDriver::Impl::VIDEO_OUT_BUSES[bus_idx], 0, nullptr);
+			if (h < 0) {
+				ok = false;
+				continue;
+			}
+		}
+		VideoOutBufferAttribute2 attr {};
+		attr.tiling_mode                 = desc.tiling_mode;
+		attr.aspect_ratio                = desc.aspect_ratio;
+		attr.width                       = desc.width;
+		attr.height                      = desc.height;
+		attr.pitch_in_pixel              = desc.pitch_in_pixel;
+		attr.option                      = desc.option;
+		attr.pixel_format                = desc.pixel_format;
+		attr.dcc_cb_register_clear_color = desc.dcc_clear_color;
+		attr.dcc_control                 = desc.dcc_control;
+
+		std::array<VideoOutBuffers, Graphics::ReplayFormat::kMaxVideoBuffers> bufs {};
+		const int count = std::min<int>(desc.buffer_num, static_cast<int>(bufs.size()));
+		for (int i = 0; i < count; i++) {
+			bufs[i].data     = reinterpret_cast<const void*>(desc.data_addrs[i]);
+			bufs[i].metadata = reinterpret_cast<const void*>(desc.meta_addrs[i]);
+		}
+		if (VideoOutRegisterBuffers2(desc.handle, desc.set_index, desc.buffer_start, bufs.data(), count,
+		                             &attr, desc.category, nullptr) != OK) {
+			ok = false;
+		}
+	}
+	return ok;
 }
 
 } // namespace Libs::VideoOut

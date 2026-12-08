@@ -1,0 +1,50 @@
+--- a/src/graphics/guest_gpu/graphicsRun.cpp
++++ b/src/graphics/guest_gpu/graphicsRun.cpp
+@@ -845,8 +845,45 @@
+ 			}
+ 		}
+ 	}
+-	if (backed && !write_one_address && dw_num <= 64u &&
+-	    cache.CanWriteBacked(write_target, write_bytes, false, 256)) {
++	// KYTY_WRITE_DATA_SPLIT=1 (toggle via KYTY_WRITE_DATA_SPLIT_OFF_FILE): split
++	// cross-page or larger (>64 dw, up to 1024 dw) WRITE_DATA packets into same-page
++	// <=256B chunks and also handle CPU-only image pages (EopImageLabels) without
++	// falling through to memcpy and triggering a full-drain write fault.
++	static const bool split_backed = [] {
++		const char* text = KYTY_GETENV("KYTY_WRITE_DATA_SPLIT");
++		return text != nullptr && std::strcmp(text, "0") != 0;
++	}();
++	static FileSwitch split_off(KYTY_GETENV("KYTY_WRITE_DATA_SPLIT_OFF_FILE"), "write-data-split");
++	if (backed && split_backed && !split_off.Exists() && !write_one_address && dw_num <= 1024u) {
++		const auto* src_bytes = reinterpret_cast<const uint8_t*>(src);
++		uint64_t    addr      = write_target;
++		uint32_t    remaining = write_bytes;
++		while (remaining > 0u) {
++			const uint64_t page_end    = (addr & ~uint64_t {0xfffu}) + 0x1000u;
++			const uint32_t chunk_bytes = static_cast<uint32_t>(
++			    std::min<uint64_t>({remaining, 256u, page_end - addr}));
++			if (cache.CanWriteBacked(addr, chunk_bytes, false, 256)) {
++				cache.WriteBacked(addr, src_bytes, chunk_bytes);
++			} else if (cache.CanOverwriteGpuBytes(addr, chunk_bytes, false, true)) {
++				cache.OverwriteGpuBytes(addr, src_bytes, chunk_bytes);
++			} else if (EopImageLabels() && cache.CanWriteBacked(addr, chunk_bytes, true, 256)) {
++				cache.InvalidateImagesForWrite(addr, chunk_bytes);
++				cache.WriteBacked(addr, src_bytes, chunk_bytes);
++			} else if (EopImageLabels() && EopOverwriteLabels() &&
++			           cache.CanOverwriteGpuBytes(addr, chunk_bytes, true, true)) {
++				cache.InvalidateImagesForWrite(addr, chunk_bytes);
++				cache.OverwriteGpuBytes(addr, src_bytes, chunk_bytes);
++			} else if (chunk_bytes <= 64u) {
++				WriteEopLabel(cache, reinterpret_cast<void*>(addr), src_bytes, chunk_bytes);
++			} else {
++				std::memcpy(reinterpret_cast<void*>(addr), src_bytes, chunk_bytes);
++			}
++			addr += chunk_bytes;
++			src_bytes += chunk_bytes;
++			remaining -= chunk_bytes;
++		}
++	} else if (backed && !write_one_address && dw_num <= 64u &&
++	           cache.CanWriteBacked(write_target, write_bytes, false, 256)) {
+ 		cache.WriteBacked(write_target, src, write_bytes);
+ 	} else if (backed && !write_one_address && dw_num <= 64u &&
+ 	           cache.CanOverwriteGpuBytes(write_target, write_bytes, false, true)) {

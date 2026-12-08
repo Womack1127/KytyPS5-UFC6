@@ -163,6 +163,14 @@ Value InitialValue(M0Tag) {
 	return Value(0u);
 }
 
+template <typename T>
+uint64_t PhiFlags(T variable) {
+	const auto type = static_cast<uint64_t>(static_cast<uint32_t>(InitialValue(variable).GetType()));
+	constexpr bool scalar =
+	    std::is_same_v<T, ScalarReg> || std::is_same_v<T, SccTag> || std::is_same_v<T, M0Tag>;
+	return scalar ? type | ScalarPhiFlag : type;
+}
+
 enum class ReadStep { Start, SetValue, PushPhiArgument };
 
 struct ReadState {
@@ -207,7 +215,7 @@ public:
 						state.result = def;
 					} else if (!block->IsSsaSealed()) {
 						auto& phi = *block->PrependNewInst(block->begin(), ValueOpcode::Phi);
-						phi.SetFlags(InitialValue(variable).GetType());
+						phi.SetFlags(PhiFlags(variable));
 						incomplete_phis[block][Variable(variable)] = &phi;
 						state.result                               = Value(&phi);
 					} else if (const auto predecessors = block->ImmPredecessors();
@@ -217,7 +225,7 @@ public:
 						break;
 					} else {
 						auto& phi = *block->PrependNewInst(block->begin(), ValueOpcode::Phi);
-						phi.SetFlags(InitialValue(variable).GetType());
+						phi.SetFlags(PhiFlags(variable));
 						Write(variable, block, Value(&phi));
 						state.phi = &phi;
 						prepare_phi();

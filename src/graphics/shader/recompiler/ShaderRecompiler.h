@@ -48,6 +48,17 @@ struct CompileResult {
 // four bytes, and the renderer rounds storage buffer ranges down to whole dwords.
 void SetHardwareStorageBufferBounds(bool enabled);
 [[nodiscard]] bool HardwareStorageBufferBounds();
+// With hardware storage buffer bounds, shaders clamp byte offsets to this cap and rely on the
+// device to read zero there, so the renderer never binds a storage range past it.
+inline constexpr uint32_t HardwareBoundsByteCap = 0x7fffff00u;
+
+// KYTY_UNIFORM_BUFFERS=1 (with hardware storage buffer bounds): buffers a shader only reads by
+// immediate-offset constant reads (s_buffer_load) also get a uniform buffer view, and those reads
+// go through the constant cache. The renderer aligns storage views for both (see
+// NativeStorageBuffer).
+// Set before any compile: the device can bind those views (see vulkanWindow.cpp).
+void SetUniformBuffersSupported(bool supported);
+[[nodiscard]] bool UniformBuffersEnabled();
 
 // KYTY_TABLE_MODE=1 (research, off by default): vertex and pixel shaders that only read their
 // buffers read them and the flattened SRT through a per-draw block (IR::BindingLayout::table)
@@ -67,6 +78,20 @@ void SetNativeFloat16(bool enabled);
 // flush 32-bit denormals apart from the other widths; KYTY_DENORM_FLUSH=0 turns it off.
 void SetDenormFlushF32(bool enabled);
 [[nodiscard]] bool DenormFlushF32();
+// KYTY_COMPARE_FOLD=0: float compares flush a constant compare's other operand explicitly again
+// instead of folding the flush into the comparison (EmitFloatCompare32). Bisect switch.
+[[nodiscard]] bool CompareFlushFold();
+// Scalar constant loads reject out-of-range offsets with a compare as well as the clamp
+// (EmitReadConstBuffer). KYTY_SCALAR_CLAMP=1 drops the compare (fewer registers), "cs"/"vs"/"ps"
+// for one stage, or a list of shader hash prefixes. Off by default: with it on, UFC 6's referee
+// gets a black bar from his hair bun (2026-12-05, cause not found yet; not a 2 GiB binding, not an
+// LDS race).
+[[nodiscard]] bool ScalarClampOnly(uint64_t shader_hash, ShaderType stage);
+// KYTY_UNIFORM_SCALARS (off by default; values as KYTY_SCALAR_CLAMP): wave-uniform values (the
+// guest's SGPR state) are re-read with OpGroupNonUniformBroadcastFirst where the host compiler
+// cannot prove them uniform, so it may keep them in uniform registers (spirvEmitterProgram.cpp,
+// SelectUniformPins).
+[[nodiscard]] bool UniformScalars(uint64_t shader_hash, ShaderType stage);
 
 // A float bound for a 16-bit float format (half-float render targets, written storage images of
 // 16-bit float formats) is clamped to the half range first, as the guest GPU's conversion (D3D's,

@@ -7,6 +7,7 @@
 #include "common/threads.h"
 #include "common/virtualMemory.h"
 #include "common/switches.h"
+#include "graphics/frameCaptureFormat.h"
 #include "graphics/guest_gpu/graphicsRun.h"
 #include "graphics/host_gpu/renderer/debug.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
@@ -399,6 +400,55 @@ public:
 		BeginChange();
 
 		EditUnlocked(start, size, [protection](Range* r) { r->protection = protection; });
+	}
+
+	void SnapshotAll(std::vector<Graphics::ReplayFormat::MemoryRangeDesc>& out) {
+		Common::LockGuard lock(m_mutex);
+		for (const auto& r: m_ranges) {
+			Graphics::ReplayFormat::MemoryRangeDesc desc {};
+			desc.start       = r.start;
+			desc.size        = r.size;
+			desc.phys_offset = r.offset;
+			desc.protection  = r.protection;
+			desc.memory_type = r.memory_type;
+			desc.kind        = static_cast<uint32_t>(r.type);
+			std::memcpy(desc.name, r.name, std::min(sizeof(desc.name) - 1, sizeof(r.name)));
+			out.push_back(desc);
+		}
+	}
+
+	void QueryGpuVisibleBacked(uint64_t vaddr, uint64_t size,
+	                           std::vector<std::pair<uint64_t, uint64_t>>& out) {
+		if (size == 0) {
+			return;
+		}
+		const uint64_t    end = End(vaddr, size);
+		Common::LockGuard lock(m_mutex);
+		auto              it = std::upper_bound(
+		    m_ranges.begin(), m_ranges.end(), vaddr,
+		    [](uint64_t value, const Range& range) { return value < range.start; });
+		if (it != m_ranges.begin()) {
+			--it;
+		}
+		for (; it != m_ranges.end() && it->start < end; ++it) {
+			const auto& r = *it;
+			if (r.size == 0) {
+				continue;
+			}
+			if (r.type != VirtualRangeType::Direct && r.type != VirtualRangeType::Flexible &&
+			    r.type != VirtualRangeType::Pooled) {
+				continue;
+			}
+			if ((r.protection & (PROT_GPU_READ | PROT_GPU_WRITE)) == 0) {
+				continue;
+			}
+			const uint64_t r_end = End(r.start, r.size);
+			const uint64_t b     = std::max(vaddr, r.start);
+			const uint64_t e     = std::min(end, r_end);
+			if (b < e) {
+				out.emplace_back(b, e);
+			}
+		}
 	}
 
 	bool Query(uint64_t addr, int flags, Range* out) {
@@ -4828,6 +4878,19 @@ DebugStats GetDebugStats() {
 		stats.gpu_page_entries = g_virtual_ranges->CountPageTableEntries(true);
 	}
 	return stats;
+}
+
+void SnapshotMappedRangesForCapture(std::vector<Graphics::ReplayFormat::MemoryRangeDesc>& out) {
+	if (g_virtual_ranges != nullptr) {
+		g_virtual_ranges->SnapshotAll(out);
+	}
+}
+
+void QueryGpuVisibleBackedRangesForCapture(uint64_t vaddr, uint64_t size,
+                                           std::vector<std::pair<uint64_t, uint64_t>>& out) {
+	if (g_virtual_ranges != nullptr) {
+		g_virtual_ranges->QueryGpuVisibleBacked(vaddr, size, out);
+	}
 }
 
 } // namespace Libs::LibKernel::Memory

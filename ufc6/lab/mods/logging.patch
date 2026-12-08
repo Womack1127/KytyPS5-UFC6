@@ -1,0 +1,864 @@
+diff --git a/src/loader/gamePatch.cpp b/src/loader/gamePatch.cpp
+index d770da1..d14050e 100644
+--- a/src/loader/gamePatch.cpp
++++ b/src/loader/gamePatch.cpp
+@@ -7,6 +7,7 @@
+ #include "common/switches.h"
+ #include "kernel/memory.h"
+ #include "loader/elf.h"
++#include "loader/modLog.h"
+ #include "loader/runtimeLinker.h"
+ #include "loader/systemContent.h"
+ 
+@@ -41,6 +42,10 @@ struct Plan {
+ 	std::vector<Write>       writes;
+ 	std::vector<std::string> mod_names;
+ 	std::vector<uint64_t>    cave_pages;
++	// Read-only logging hooks from the mods' "log" arrays (see modLog.h). Their bytes are checked
++	// like writes: writes[i] belongs to log_hooks[i].
++	std::vector<ModLog::Hook> log_hooks;
++	std::string               log_file;
+ };
+ 
+ using Json = nlohmann::json;
+@@ -80,12 +85,41 @@ bool LoadPlan(const std::filesystem::path& path, Plan* plan, std::string* error)
+ 	plan->version  = root["version"].get<std::string>();
+ 	plan->process  = root["process"].get<std::string>();
+ 
++	std::vector<Write> hook_checks;
+ 	for (const auto& mod: root["mods"]) {
+ 		if (!mod.value("enabled", true)) {
+ 			continue;
+ 		}
+ 		const auto name = mod["name"].get<std::string>();
+ 		plan->mod_names.push_back(name);
++		if (mod.contains("log")) {
++			plan->log_file = mod.value("log_file", plan->log_file);
++			for (const auto& entry: mod["log"]) {
++				ModLog::Hook hook;
++				hook.name           = entry.value("name", std::string("?"));
++				hook.source_address = std::stoull(entry["offset"].get<std::string>(), nullptr, 16);
++				hook.mode           = entry.value("mode", std::string());
++				hook.args           = entry.value("args", std::string());
++				hook.ret            = entry.value("ret", false);
++				const auto& mode    = hook.mode;
++				if (!ParseBytes(entry["off"].get<std::string>(), &hook.moved) ||
++				    hook.moved.size() < 5 || hook.args.size() > 6 ||
++				    hook.args.find_first_not_of("iqpsSt") != std::string::npos ||
++				    !(mode.empty() || mode == "once" || mode == "resp_open" ||
++				      mode == "resp_set" || mode == "resp_send")) {
++					return Fail(error, "invalid log hook " + hook.name);
++				}
++				Write check;
++				check.source_address = hook.source_address;
++				check.off            = hook.moved;
++				check.on             = hook.moved;
++				hook_checks.push_back(std::move(check));
++				plan->log_hooks.push_back(std::move(hook));
++			}
++		}
++		if (!mod.contains("memory")) {
++			continue;
++		}
+ 		for (const auto& entry: mod["memory"]) {
+ 			Write write;
+ 			write.source_address = std::stoull(entry["offset"].get<std::string>(), nullptr, 16);
+@@ -97,6 +131,11 @@ bool LoadPlan(const std::filesystem::path& path, Plan* plan, std::string* error)
+ 			plan->writes.push_back(std::move(write));
+ 		}
+ 	}
++	if (!plan->log_hooks.empty() && plan->log_file.empty()) {
++		return Fail(error, "a mod with a log array needs a log_file");
++	}
++	// Ahead of the real writes, so a cheat that patches the same bytes wins (the hook is then skipped).
++	plan->writes.insert(plan->writes.begin(), hook_checks.begin(), hook_checks.end());
+ 	return true;
+ }
+ 
+@@ -346,12 +385,22 @@ bool ApplyPending(Program* program) {
+ 	for (const auto& name: g_pending_plan->mod_names) {
+ 		::printf("Successfully applied cheat: %s\n", name.c_str());
+ 	}
++	if (auto& hooks = g_pending_plan->log_hooks; !hooks.empty()) {
++		for (size_t index = 0; index < hooks.size(); index++) {
++			hooks[index].target_address = g_pending_plan->writes[index].target_address;
++		}
++		if (!ModLog::Install(std::move(hooks), g_pending_plan->log_file, program->base_vaddr,
++		                     program->base_vaddr + program->mapped_size, &error)) {
++			::printf("Game cheat: log hooks not installed: %s\n", error.c_str());
++		}
++	}
+ 	g_applied_cave_pages = std::move(g_pending_plan->cave_pages);
+ 	g_pending_plan.reset();
+ 	return true;
+ }
+ 
+ void Clear() {
++	ModLog::Flush();
+ 	if (g_pending_plan != nullptr) {
+ 		ReleaseCaves(&g_pending_plan->cave_pages);
+ 	}
+diff --git a/src/loader/modLog.cpp b/src/loader/modLog.cpp
+new file mode 100644
+index 0000000..10a5a08
+--- /dev/null
++++ b/src/loader/modLog.cpp
+@@ -0,0 +1,592 @@
++#include "loader/modLog.h"
++
++#include "common/abi.h"
++#include "common/assert.h"
++#include "common/virtualMemory.h"
++#include "kernel/memory.h"
++#include "loader/modLogStub.h"
++
++#include <algorithm>
++#include <atomic>
++#include <chrono>
++#include <cstdio>
++#include <cstring>
++#include <ctime>
++#include <filesystem>
++#include <mutex>
++#include <string>
++#include <thread>
++#include <unordered_map>
++#include <unordered_set>
++#include <utility>
++#include <vector>
++
++#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
++#ifndef NOMINMAX
++#define NOMINMAX
++#endif
++#ifndef WIN32_LEAN_AND_MEAN
++#define WIN32_LEAN_AND_MEAN
++#endif
++#include <windows.h>
++#undef min
++#undef max
++#endif
++
++namespace Loader::ModLog {
++
++namespace {
++
++enum class Mode { Every, Once, RespOpen, RespSet, RespSend };
++
++struct Installed {
++	Hook hook;
++	Mode mode = Mode::Every;
++};
++
++struct Pending {
++	uint64_t* slot;
++	uint64_t  ret;
++	uint32_t  id;
++};
++
++struct Response {
++	uint64_t    caller = 0;
++	std::string items;
++	int         count = 0;
++};
++
++struct ThreadState {
++	std::vector<Pending>                   pending; // logged returns still to come; its size is the depth
++	std::vector<Response>                  responses;
++	std::unordered_map<uint64_t, uint32_t> once;
++};
++
++constexpr uint64_t kMaxFileBytes    = 500ull << 20;
++constexpr size_t   kMaxPending      = 256;
++constexpr size_t   kMaxResponses    = 8;
++constexpr int      kMaxResponseKeys = 512;
++constexpr size_t   kMaxOnce         = 1u << 18; // per thread
++constexpr size_t   kMaxTables       = 4096;
++
++std::vector<Installed> g_hooks;
++uint64_t               g_thunk  = 0;
++uint64_t               g_delta  = 0; // loaded address - cheat-file address
++uint64_t               g_begin  = 0;
++uint64_t               g_end    = 0;
++std::atomic<bool>      g_running {false};
++std::atomic<bool>      g_paused {false};
++std::mutex             g_mutex; // guards everything below
++std::string            g_buffer;
++std::unordered_set<uint64_t> g_tables;
++FILE*                  g_file    = nullptr;
++uint64_t               g_written = 0;
++const auto             g_start   = std::chrono::steady_clock::now();
++
++ThreadState* State() {
++	// A plain pointer: guest threads start without running any thread_local constructors.
++	static thread_local ThreadState* state = nullptr;
++	if (state == nullptr) {
++		state = new ThreadState;
++	}
++	return state;
++}
++
++long long Millis() {
++	return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() -
++	                                                             g_start)
++	    .count();
++}
++
++#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
++bool ReadGuest(uint64_t address, void* out, size_t size) {
++	SIZE_T done = 0;
++	return address >= 0x10000 &&
++	       ReadProcessMemory(GetCurrentProcess(), reinterpret_cast<LPCVOID>(address), out, size,
++	                         &done) != 0 &&
++	       done == size;
++}
++unsigned long ThreadId() {
++	return GetCurrentThreadId();
++}
++#else
++bool ReadGuest(uint64_t /*address*/, void* /*out*/, size_t /*size*/) {
++	return false;
++}
++unsigned long ThreadId() {
++	return 0;
++}
++#endif
++
++void Hex(uint64_t value, std::string* out) {
++	char text[24];
++	std::snprintf(text, sizeof(text), "\"0x%llX\"", static_cast<unsigned long long>(value));
++	*out += text;
++}
++
++void Bytes(const uint8_t* bytes, size_t size, std::string* out) {
++	static const char* digits = "0123456789ABCDEF";
++	*out += '"';
++	for (size_t i = 0; i < size; i++) {
++		*out += digits[bytes[i] >> 4];
++		*out += digits[bytes[i] & 15];
++	}
++	*out += '"';
++}
++
++void Json(const std::string& text, std::string* out) {
++	*out += '"';
++	for (const char ch: text) {
++		const auto c = static_cast<unsigned char>(ch);
++		if (c == '"' || c == '\\') {
++			*out += '\\';
++			*out += ch;
++		} else if (c < 0x20 || c >= 0x7F) {
++			char escaped[8];
++			std::snprintf(escaped, sizeof(escaped), "\\u%04X", c);
++			*out += escaped;
++		} else {
++			*out += ch;
++		}
++	}
++	*out += '"';
++}
++
++// A NUL-terminated run of printable ASCII (tabs and newlines allowed), cut at 256 characters.
++bool ReadString(uint64_t address, std::string* text) {
++	char   buffer[256];
++	size_t got = 0;
++	while (got < sizeof(buffer)) {
++		const size_t chunk =
++		    std::min<size_t>(sizeof(buffer) - got, 0x1000 - ((address + got) & 0xFFF));
++		if (!ReadGuest(address + got, buffer + got, chunk)) {
++			break;
++		}
++		got += chunk;
++	}
++	size_t length = 0;
++	for (; length < got && buffer[length] != 0; length++) {
++		const auto c = static_cast<unsigned char>(buffer[length]);
++		if ((c < 0x20 && c != '\t' && c != '\n') || c >= 0x7F) {
++			return false;
++		}
++	}
++	if (length == 0 || (length == got && got < sizeof(buffer))) {
++		return false; // empty, or unreadable memory before the end
++	}
++	text->assign(buffer, length);
++	return true;
++}
++
++void Emit(const std::string& line) {
++	std::lock_guard<std::mutex> lock(g_mutex);
++	g_buffer += line;
++	g_buffer += '\n';
++}
++
++// {"x":"0x...","b":"<size bytes>"}; the bytes only if all of them are readable.
++void Pointer(uint64_t value, size_t size, std::string* out) {
++	uint8_t bytes[0x100];
++	*out += "{\"x\":";
++	Hex(value, out);
++	if (size != 0 && size <= sizeof(bytes) && ReadGuest(value, bytes, size)) {
++		*out += ",\"b\":";
++		Bytes(bytes, size, out);
++	}
++	*out += '}';
++}
++
++void Table(uint64_t value, std::string* out) {
++	Hex(value, out);
++	{
++		std::lock_guard<std::mutex> lock(g_mutex);
++		if (g_tables.size() >= kMaxTables || !g_tables.insert(value).second) {
++			return;
++		}
++	}
++	std::string line = "{\"table\":";
++	Pointer(value, 0x100, &line);
++	line += '}';
++	Emit(line);
++}
++
++void Arg(char type, uint64_t value, std::string* out) {
++	std::string text;
++	switch (type) {
++		case 'i': *out += std::to_string(static_cast<int32_t>(value)); return;
++		case 'q': *out += std::to_string(static_cast<int64_t>(value)); return;
++		case 's':
++			if (ReadString(value, &text)) {
++				Json(text, out);
++			} else {
++				Hex(value, out);
++			}
++			return;
++		case 'S':
++			if (ReadString(value, &text)) {
++				Json(text, out);
++			} else {
++				Pointer(value, 0x10, out);
++			}
++			return;
++		case 'p': Pointer(value, 0x40, out); return;
++		case 't': Table(value, out); return;
++		default: *out += "null"; return;
++	}
++}
++
++void Args(const Installed& hook, const uint64_t* regs, std::string* out) {
++	*out += '[';
++	for (size_t i = 0; i < hook.hook.args.size() && i < 6; i++) {
++		if (i != 0) {
++			*out += ',';
++		}
++		Arg(hook.hook.args[i], regs[i], out);
++	}
++	*out += ']';
++}
++
++void Caller(uint64_t address, std::string* out) {
++	if (address >= g_begin && address < g_end) {
++		Hex(address - g_delta, out);
++	} else {
++		*out += "\"host:";
++		out->append(std::to_string(address));
++		*out += '"';
++	}
++}
++
++void Head(const char* name, size_t depth, std::string* line) {
++	*line += "{\"t\":";
++	*line += std::to_string(Millis());
++	*line += ",\"th\":";
++	*line += std::to_string(ThreadId());
++	*line += ",\"d\":";
++	*line += std::to_string(depth);
++	*line += ",\"h\":";
++	Json(name, line);
++}
++
++// Counts calls with the same hook, caller and raw arguments (pointers left out: objects differ per
++// call); true on the 1st, 10th, 100th... call.
++bool Once(ThreadState* state, uint32_t id, uint64_t caller, const Installed& hook,
++          const uint64_t* regs, uint32_t* count) {
++	uint64_t hash = 1469598103934665603ull;
++	auto     mix  = [&hash](uint64_t value) {
++        hash = (hash ^ value) * 1099511628211ull;
++	};
++	mix(id);
++	mix(caller);
++	for (size_t i = 0; i < hook.hook.args.size() && i < 6; i++) {
++		if (hook.hook.args[i] != 'p') {
++			mix(regs[i]);
++		}
++	}
++	auto found = state->once.find(hash);
++	if (found == state->once.end()) {
++		if (state->once.size() >= kMaxOnce) {
++			return false;
++		}
++		found = state->once.emplace(hash, 0).first;
++	}
++	*count = ++found->second;
++	for (uint32_t power = 1; power != 0 && power <= *count; power *= 10) {
++		if (power == *count) {
++			return true;
++		}
++		if (power > 100000000) {
++			break;
++		}
++	}
++	return false;
++}
++
++void EmitResponse(ThreadState* state, uint64_t send_caller) {
++	const Response& response = state->responses.back();
++	std::string     line;
++	Head("response", state->pending.size(), &line);
++	line += ",\"handler\":";
++	Caller(response.caller, &line);
++	line += ",\"send\":";
++	if (send_caller != 0) {
++		Caller(send_caller, &line);
++	} else {
++		line += "null";
++	}
++	line += ",\"kv\":[";
++	line += response.items;
++	line += "]}";
++	Emit(line);
++	state->responses.pop_back();
++}
++
++KYTY_SYSV_ABI void Enter(Stub::EntryFrame* frame) {
++	if (!g_running.load(std::memory_order_relaxed) || g_paused.load(std::memory_order_relaxed) ||
++	    frame->id >= g_hooks.size()) {
++		return;
++	}
++	const auto     id     = static_cast<uint32_t>(frame->id);
++	const auto&    hook   = g_hooks[id];
++	auto*          state  = State();
++	const uint64_t regs[] = {frame->rdi, frame->rsi, frame->rdx, frame->rcx, frame->r8, frame->r9};
++	uint32_t       count  = 0;
++
++	switch (hook.mode) {
++		case Mode::RespOpen:
++			if (state->responses.size() >= kMaxResponses) {
++				EmitResponse(state, 0);
++			}
++			state->responses.push_back({frame->ret, {}, 0});
++			return;
++		case Mode::RespSet:
++			if (!state->responses.empty()) {
++				auto& response = state->responses.back();
++				if (response.count++ < kMaxResponseKeys) {
++					if (!response.items.empty()) {
++						response.items += ',';
++					}
++					Args(hook, regs, &response.items);
++				}
++				return;
++			}
++			if (!Once(state, id, frame->ret, hook, regs, &count)) {
++				return;
++			}
++			break;
++		case Mode::RespSend:
++			if (!state->responses.empty()) {
++				EmitResponse(state, frame->ret);
++				return;
++			}
++			break;
++		case Mode::Once:
++			if (!Once(state, id, frame->ret, hook, regs, &count)) {
++				return;
++			}
++			break;
++		case Mode::Every: break;
++	}
++
++	std::string line;
++	Head(hook.hook.name.c_str(), state->pending.size(), &line);
++	line += ",\"c\":";
++	Caller(frame->ret, &line);
++	if (count != 0) {
++		line += ",\"n\":";
++		line += std::to_string(count);
++	}
++	line += ",\"a\":";
++	Args(hook, regs, &line);
++	line += '}';
++	Emit(line);
++
++	if (hook.hook.ret && state->pending.size() < kMaxPending) {
++		state->pending.push_back({&frame->ret, frame->ret, id});
++		frame->ret = g_thunk;
++	}
++}
++
++KYTY_SYSV_ABI void Leave(Stub::LeaveFrame* frame) {
++	auto*      state   = State();
++	auto&      pending = state->pending;
++	uint64_t*  slot    = &frame->ret;
++	for (size_t i = pending.size(); i-- > 0;) {
++		if (pending[i].slot != slot) {
++			continue;
++		}
++		const Pending found = pending[i];
++		// Entries pushed after this one, deeper on this same stack, belong to frames unwound without
++		// returning; entries on other stacks (fibers) stay.
++		pending.erase(std::remove_if(pending.begin() + static_cast<ptrdiff_t>(i) + 1, pending.end(),
++		                             [slot](const Pending& entry) {
++			                             return entry.slot < slot && slot - entry.slot < (1 << 17);
++		                             }),
++		              pending.end());
++		pending.erase(pending.begin() + static_cast<ptrdiff_t>(i));
++		frame->ret = found.ret;
++
++		if (g_running.load(std::memory_order_relaxed) && !g_paused.load(std::memory_order_relaxed)) {
++			std::string line;
++			Head(g_hooks[found.id].hook.name.c_str(), pending.size(), &line);
++			line += ",\"r\":";
++			Hex(frame->rax, &line);
++			line += ",\"ri\":";
++			line += std::to_string(static_cast<int32_t>(frame->rax));
++			line += '}';
++			Emit(line);
++		}
++		return;
++	}
++	EXIT("ModLog: a hooked function returned, but its return address is lost\n");
++}
++
++void WriteBuffer() {
++	std::string out;
++	std::lock_guard<std::mutex> lock(g_mutex);
++	out.swap(g_buffer);
++	if (g_file == nullptr || out.empty()) {
++		return;
++	}
++	if (g_written + out.size() > kMaxFileBytes) {
++		const char* full = "{\"full\":true}\n";
++		std::fwrite(full, 1, std::strlen(full), g_file);
++		std::fclose(g_file);
++		g_file = nullptr;
++		g_running = false;
++		::printf("ModLog: log file is full, logging stopped\n");
++		return;
++	}
++	std::fwrite(out.data(), 1, out.size(), g_file);
++	std::fflush(g_file);
++	g_written += out.size();
++}
++
++// Flushes the buffer every second; F5 writes a marker line, F6 pauses and resumes.
++void Writer() {
++	bool       f5_down = false;
++	bool       f6_down = false;
++	int        marker  = 0;
++	long long  flushed = Millis();
++	for (;;) {
++		std::this_thread::sleep_for(std::chrono::milliseconds(50));
++#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
++		const bool f5 = (GetAsyncKeyState(VK_F5) & 0x8000) != 0;
++		const bool f6 = (GetAsyncKeyState(VK_F6) & 0x8000) != 0;
++		if (f5 && !f5_down) {
++			marker++;
++			Emit("{\"t\":" + std::to_string(Millis()) + ",\"marker\":" + std::to_string(marker) +
++			     "}");
++			::printf("ModLog: marker %d\n", marker);
++		}
++		if (f6 && !f6_down) {
++			const bool paused = !g_paused.load();
++			g_paused          = paused;
++			Emit("{\"t\":" + std::to_string(Millis()) + ",\"paused\":" + (paused ? "true" : "false") +
++			     "}");
++			::printf("ModLog: %s\n", paused ? "paused" : "logging");
++		}
++		f5_down = f5;
++		f6_down = f6;
++#endif
++		if (Millis() - flushed >= 1000) {
++			WriteBuffer();
++			flushed = Millis();
++		}
++	}
++}
++
++FILE* OpenLog(const std::string& log_file, std::string* path_out) {
++	std::filesystem::path path(log_file);
++	const auto            now = std::time(nullptr);
++	std::tm               local {};
++#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
++	localtime_s(&local, &now);
++#else
++	localtime_r(&now, &local);
++#endif
++	char stamp[32];
++	std::strftime(stamp, sizeof(stamp), "-%Y%m%d-%H%M%S", &local);
++	path.replace_filename(path.stem().string() + stamp + path.extension().string());
++	std::error_code ignored;
++	std::filesystem::create_directories(path.parent_path(), ignored);
++	*path_out = path.string();
++	return std::fopen(path_out->c_str(), "wb");
++}
++
++} // namespace
++
++bool Install(std::vector<Hook> hooks, const std::string& log_file, uint64_t module_begin,
++             uint64_t module_end, std::string* error) {
++#if KYTY_PLATFORM != KYTY_PLATFORM_WINDOWS
++	*error = "log hooks are only built for Windows";
++	return false;
++#else
++	if (hooks.empty()) {
++		return true;
++	}
++	if (!g_hooks.empty()) {
++		*error = "log hooks are already installed";
++		return false;
++	}
++
++	size_t size = Stub::Thunk(0).size() + 16;
++	for (const auto& hook: hooks) {
++		size += Stub::Entry(0, 0, hook.moved, 0).size() + 16;
++	}
++	size                = (size + 0x3FFF) & ~static_cast<size_t>(0x3FFF);
++	const uint64_t search = (module_end + 0x3FFF) & ~0x3FFFull;
++	const uint64_t memory = Libs::LibKernel::Memory::AllocateRuntimeMemory(
++	    search, size, Common::VirtualMemory::Mode::ExecuteReadWrite, "game_cheat_log_stubs");
++	if (memory == 0) {
++		*error = "could not allocate log stub memory";
++		return false;
++	}
++
++	std::string path;
++	g_file = OpenLog(log_file, &path);
++	if (g_file == nullptr) {
++		Libs::LibKernel::Memory::FreeGuestMemory(memory, size);
++		*error = "could not create log file " + path;
++		return false;
++	}
++
++	g_begin = module_begin;
++	g_end   = module_end;
++	g_delta = hooks.front().target_address - hooks.front().source_address;
++	for (auto& hook: hooks) {
++		Installed installed;
++		installed.mode = hook.mode == "once"        ? Mode::Once
++		                 : hook.mode == "resp_open" ? Mode::RespOpen
++		                 : hook.mode == "resp_set"  ? Mode::RespSet
++		                 : hook.mode == "resp_send" ? Mode::RespSend
++		                                            : Mode::Every;
++		installed.hook = std::move(hook);
++		g_hooks.push_back(std::move(installed));
++	}
++
++	uint64_t at  = memory;
++	auto     put = [&at](const std::vector<uint8_t>& code) {
++        const uint64_t start = at;
++        std::memcpy(reinterpret_cast<void*>(start), code.data(), code.size());
++        (void)Common::VirtualMemory::FlushInstructionCache(start, code.size());
++        at += (code.size() + 15) & ~static_cast<size_t>(15);
++        return start;
++	};
++	g_thunk = put(Stub::Thunk(reinterpret_cast<uint64_t>(&Leave)));
++
++	int hooked = 0;
++	for (uint32_t id = 0; id < g_hooks.size(); id++) {
++		const auto& hook   = g_hooks[id].hook;
++		auto*       target = reinterpret_cast<uint8_t*>(hook.target_address);
++		if (std::memcmp(target, hook.moved.data(), hook.moved.size()) != 0) {
++			::printf("ModLog: skipped %s: its bytes were changed by another cheat\n",
++			         hook.name.c_str());
++			continue;
++		}
++		const uint64_t stub = put(Stub::Entry(id, reinterpret_cast<uint64_t>(&Enter), hook.moved,
++		                                      hook.target_address + hook.moved.size()));
++		const auto     jump = Stub::Jump(hook.target_address, stub, hook.moved.size());
++		if (jump.empty()) {
++			::printf("ModLog: skipped %s: its stub is out of jump range\n", hook.name.c_str());
++			continue;
++		}
++		std::memcpy(target, jump.data(), jump.size());
++		(void)Common::VirtualMemory::FlushInstructionCache(hook.target_address, jump.size());
++		hooked++;
++	}
++
++	g_running = true;
++	std::thread(Writer).detach();
++	::printf("ModLog: %d of %zu hooks installed, log %s (F5 marker, F6 pause)\n", hooked,
++	         g_hooks.size(), path.c_str());
++	return true;
++#endif
++}
++
++void Flush() {
++	if (!g_hooks.empty()) {
++		WriteBuffer();
++	}
++}
++
++} // namespace Loader::ModLog
+diff --git a/src/loader/modLog.h b/src/loader/modLog.h
+new file mode 100644
+index 0000000..a56074d
+--- /dev/null
++++ b/src/loader/modLog.h
+@@ -0,0 +1,42 @@
++#ifndef KYTY_LOADER_MOD_LOG_H_
++#define KYTY_LOADER_MOD_LOG_H_
++
++// Read-only logging hooks on guest functions, set up by a cheat-file mod's "log" array (see
++// gamePatch.cpp). Each hooked function jumps to a stub that calls the logger with the argument
++// registers, then runs the function's moved first instructions and carries on. Off unless an
++// enabled mod has a "log" array. F5 writes a marker line; F6 pauses and resumes logging.
++
++#include "common/common.h"
++
++#include <cstdint>
++#include <string>
++#include <vector>
++
++namespace Loader::ModLog {
++
++struct Hook {
++	std::string          name;
++	uint64_t             source_address = 0; // as written in the cheat file
++	uint64_t             target_address = 0; // in the loaded module
++	std::vector<uint8_t> moved;              // the function's first whole instructions, as in the game
++	// "" every call; "once" first, 10th, 100th... call with the same caller and raw arguments;
++	// "resp_open", "resp_set", "resp_send": group key/value sets on a thread into one response line
++	// (a set outside an open response is logged like "once").
++	std::string mode;
++	// One letter per argument register (rdi, rsi, rdx, rcx, r8, r9): i int32, q int64, p pointer
++	// with 0x40 bytes, s string, S string or else pointer, t table pointer (0x100 bytes, first time).
++	std::string args;
++	bool        ret = false; // also log the return value (rax)
++};
++
++// Installs the hooks whose bytes still match "moved" (others are skipped with a message) and starts
++// the log at log_file, with a time stamp added to its name. module_begin/module_end: the module the
++// hooks are in, for stub placement and caller addresses.
++bool Install(std::vector<Hook> hooks, const std::string& log_file, uint64_t module_begin,
++             uint64_t module_end, std::string* error);
++// Writes what is buffered (at shutdown).
++void Flush();
++
++} // namespace Loader::ModLog
++
++#endif // KYTY_LOADER_MOD_LOG_H_
+diff --git a/src/loader/modLogStub.h b/src/loader/modLogStub.h
+new file mode 100644
+index 0000000..0304e69
+--- /dev/null
++++ b/src/loader/modLogStub.h
+@@ -0,0 +1,112 @@
++#ifndef KYTY_LOADER_MOD_LOG_STUB_H_
++#define KYTY_LOADER_MOD_LOG_STUB_H_
++
++// Machine code for the cheat-file log hooks (see modLog.h). Kept free of other emulator headers so
++// a standalone test can run the same bytes.
++
++#include <cstdint>
++#include <initializer_list>
++#include <vector>
++
++namespace Loader::ModLog::Stub {
++
++// What the entry stub hands the logger: the registers it saved, lowest address first. "ret" is the
++// hooked function's own return-address slot: the logger may point it at the return thunk.
++struct EntryFrame {
++	uint64_t r11, r10, r9, r8, rdi, rsi, rdx, rcx, rax, id, ret;
++};
++// What the return thunk hands the logger: the return values and the slot the thunk returns through,
++// which is the same stack address as EntryFrame::ret was. The logger writes the real address there.
++struct LeaveFrame {
++	uint64_t rax, rdx, ret;
++};
++
++struct Code {
++	std::vector<uint8_t> bytes;
++	void Put(std::initializer_list<uint8_t> list) { bytes.insert(bytes.end(), list); }
++	void Put(const std::vector<uint8_t>& list) { bytes.insert(bytes.end(), list.begin(), list.end()); }
++	void Put32(uint32_t value) {
++		for (int i = 0; i < 4; i++) {
++			bytes.push_back(static_cast<uint8_t>(value >> (8 * i)));
++		}
++	}
++	void Put64(uint64_t value) {
++		for (int i = 0; i < 8; i++) {
++			bytes.push_back(static_cast<uint8_t>(value >> (8 * i)));
++		}
++	}
++	// movdqu [rsp+16*k], xmmk (store) or the reverse (load), for k < count.
++	void Xmm(int count, bool store) {
++		for (int k = 0; k < count; k++) {
++			Put({0xF3, 0x0F, static_cast<uint8_t>(store ? 0x7F : 0x6F),
++			     static_cast<uint8_t>(0x44 | (k << 3)), 0x24, static_cast<uint8_t>(k * 16)});
++		}
++	}
++};
++
++// Entry stub for one hook: saves the argument registers and calls enter(EntryFrame*) with the SysV
++// ABI, restores them, runs the moved bytes, then jumps back into the function after them.
++inline std::vector<uint8_t> Entry(uint32_t id, uint64_t enter, const std::vector<uint8_t>& moved,
++                                  uint64_t resume) {
++	Code c;
++	c.Put({0x68});
++	c.Put32(id); // push id
++	c.Put({0x50, 0x51, 0x52, 0x56, 0x57});             // push rax, rcx, rdx, rsi, rdi
++	c.Put({0x41, 0x50, 0x41, 0x51, 0x41, 0x52, 0x41, 0x53}); // push r8, r9, r10, r11
++	c.Put({0x55, 0x48, 0x89, 0xE5});                   // push rbp; mov rbp, rsp
++	c.Put({0x48, 0x81, 0xEC, 0x80, 0x00, 0x00, 0x00}); // sub rsp, 0x80
++	c.Put({0x48, 0x83, 0xE4, 0xF0});                   // and rsp, -16
++	c.Xmm(8, true);
++	c.Put({0x48, 0x8D, 0x7D, 0x08}); // lea rdi, [rbp+8] (EntryFrame)
++	c.Put({0x48, 0xB8});
++	c.Put64(enter);          // mov rax, enter
++	c.Put({0xFF, 0xD0});     // call rax
++	c.Xmm(8, false);
++	c.Put({0x48, 0x89, 0xEC, 0x5D});                   // mov rsp, rbp; pop rbp
++	c.Put({0x41, 0x5B, 0x41, 0x5A, 0x41, 0x59, 0x41, 0x58}); // pop r11, r10, r9, r8
++	c.Put({0x5F, 0x5E, 0x5A, 0x59, 0x58});             // pop rdi, rsi, rdx, rcx, rax
++	c.Put({0x48, 0x8D, 0x64, 0x24, 0x08});             // lea rsp, [rsp+8] (drop id)
++	c.Put(moved);
++	c.Put({0xFF, 0x25, 0x00, 0x00, 0x00, 0x00});
++	c.Put64(resume); // jmp [rip+0]
++	return c.bytes;
++}
++
++// Shared return thunk: a hooked function with a logged return comes back here instead of to its
++// caller. It calls leave(LeaveFrame*), which logs the return value and stores the real return
++// address in the slot, then returns through it with rax, rdx, xmm0 and xmm1 intact.
++inline std::vector<uint8_t> Thunk(uint64_t leave) {
++	Code c;
++	c.Put({0x48, 0x83, 0xEC, 0x08});       // sub rsp, 8 (the slot, at the old return-address address)
++	c.Put({0x52, 0x50});                   // push rdx, rax
++	c.Put({0x55, 0x48, 0x89, 0xE5});       // push rbp; mov rbp, rsp
++	c.Put({0x48, 0x83, 0xEC, 0x20});       // sub rsp, 0x20
++	c.Put({0x48, 0x83, 0xE4, 0xF0});       // and rsp, -16
++	c.Xmm(2, true);
++	c.Put({0x48, 0x8D, 0x7D, 0x08}); // lea rdi, [rbp+8] (LeaveFrame)
++	c.Put({0x48, 0xB8});
++	c.Put64(leave);      // mov rax, leave
++	c.Put({0xFF, 0xD0}); // call rax
++	c.Xmm(2, false);
++	c.Put({0x48, 0x89, 0xEC, 0x5D}); // mov rsp, rbp; pop rbp
++	c.Put({0x58, 0x5A, 0xC3});       // pop rax, rdx; ret
++	return c.bytes;
++}
++
++// What replaces the first bytes of a hooked function: jmp rel32 to its stub, the rest int3 (nothing
++// may jump into the moved bytes). Empty if the stub is out of rel32 reach.
++inline std::vector<uint8_t> Jump(uint64_t from, uint64_t to, size_t size) {
++	const auto distance = static_cast<int64_t>(to - (from + 5));
++	if (size < 5 || distance < INT32_MIN || distance > INT32_MAX) {
++		return {};
++	}
++	Code c;
++	c.Put({0xE9});
++	c.Put32(static_cast<uint32_t>(distance));
++	c.bytes.resize(size, 0xCC);
++	return c.bytes;
++}
++
++} // namespace Loader::ModLog::Stub
++
++#endif // KYTY_LOADER_MOD_LOG_STUB_H_

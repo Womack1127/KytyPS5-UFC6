@@ -392,6 +392,7 @@ public:
 		PlanScalarReads();
 		EliminateDeadCode(m_program.blocks, PlanRoots(m_program));
 		PlanIndirectDescriptors();
+		PromoteGlobalAddressLoads();
 		for (auto* block: m_program.blocks) {
 			for (auto& inst: *block) {
 				Collect(inst);
@@ -2800,6 +2801,208 @@ private:
 					m_indirect_descriptors.push_back(std::move(plan));
 				}
 			}
+		}
+	}
+
+	// cloud-05 (2026-12-06): a read-only Global load off an SGPR base pointer that the host can
+	// evaluate (UserData / SRT), with a VGPR offset proven small, becomes a bound storage-buffer
+	// load, so the shader needs no BDA page table. KYTY_PROMOTE_GLOBAL_LOADS=0: off.
+	static constexpr uint32_t MaxPromotedGlobalBufferBytes = 64u * 1024u;
+
+	uint32_t PossibleU32BitsUnderGuard(Value value, Value guard, uint32_t depth = 0) const {
+		if (depth > 16u) {
+			return UINT32_MAX;
+		}
+		value = value.Resolve();
+		if (value.IsImmediate()) {
+			return value.GetType() == Type::U32 ? value.U32() : UINT32_MAX;
+		}
+		const auto* inst = value.TryInstruction();
+		if (inst == nullptr) {
+			return UINT32_MAX;
+		}
+		switch (inst->GetOpcode()) {
+			case ValueOpcode::SelectU32:
+				if (Implies(guard, inst->Arg(0))) {
+					return PossibleU32BitsUnderGuard(inst->Arg(1), guard, depth + 1u);
+				}
+				return PossibleU32BitsUnderGuard(inst->Arg(1), guard, depth + 1u) |
+				       PossibleU32BitsUnderGuard(inst->Arg(2), guard, depth + 1u);
+			case ValueOpcode::BitwiseAnd32:
+				return PossibleU32BitsUnderGuard(inst->Arg(0), guard, depth + 1u) &
+				       PossibleU32BitsUnderGuard(inst->Arg(1), guard, depth + 1u);
+			case ValueOpcode::BitwiseOr32:
+				return PossibleU32BitsUnderGuard(inst->Arg(0), guard, depth + 1u) |
+				       PossibleU32BitsUnderGuard(inst->Arg(1), guard, depth + 1u);
+			case ValueOpcode::ShiftLeftLogical32:
+			case ValueOpcode::ShiftRightLogical32: {
+				const auto shift = inst->Arg(1).Resolve();
+				if (!shift.IsImmediate() || shift.GetType() != Type::U32) {
+					return UINT32_MAX;
+				}
+				const auto bits = PossibleU32BitsUnderGuard(inst->Arg(0), guard, depth + 1u);
+				return inst->GetOpcode() == ValueOpcode::ShiftLeftLogical32
+				           ? bits << (shift.U32() & 31u)
+				           : bits >> (shift.U32() & 31u);
+			}
+			case ValueOpcode::BitFieldUExtract: {
+				const auto width = inst->Arg(2).Resolve();
+				if (!width.IsImmediate() || width.GetType() != Type::U32) {
+					return UINT32_MAX;
+				}
+				const auto w = width.U32() & 31u;
+				if (width.U32() >= 32u) {
+					return UINT32_MAX;
+				}
+				if (w == 0u) {
+					return 0u;
+				}
+				const uint32_t mask   = (uint32_t {1} << w) - 1u;
+				const auto     offset = inst->Arg(1).Resolve();
+				if (offset.IsImmediate() && offset.GetType() == Type::U32 && offset.U32() < 32u) {
+					return (PossibleU32BitsUnderGuard(inst->Arg(0), guard, depth + 1u) >> offset.U32()) &
+					       mask;
+				}
+				return mask;
+			}
+			default: return UINT32_MAX;
+		}
+	}
+
+	Value PeelActiveSelect(Value value, Value active) const {
+		value = value.Resolve();
+		while (const auto* select = value.TryInstruction()) {
+			if (select->GetOpcode() != ValueOpcode::SelectU32 || !Implies(active, select->Arg(0))) {
+				break;
+			}
+			value = select->Arg(1).Resolve();
+		}
+		return value;
+	}
+
+	void PromoteGlobalAddressLoads() {
+		static const bool enabled = [] {
+			const char* text = KYTY_GETENV("KYTY_PROMOTE_GLOBAL_LOADS");
+			return text == nullptr || text[0] != '0';
+		}();
+		if (!enabled || GpuDrivenShader(m_program)) {
+			return;
+		}
+		struct PromotedLoad {
+			Inst*       inst      = nullptr;
+			ValueOpcode buffer_op = ValueOpcode::LoadBufferU32;
+			Value       base_lo;
+			Value       base_hi;
+			Value       offset;
+			Value       active;
+			uint32_t    memory_index = 0;
+			uint32_t    pc           = 0;
+			uint32_t    group        = 0;
+		};
+		struct PointerGroup {
+			Value    base_lo;
+			Value    base_hi;
+			uint32_t max_size = 0;
+		};
+		std::vector<PromotedLoad> candidates;
+		std::vector<PointerGroup> groups;
+		for (auto* block: m_program.blocks) {
+			for (auto& inst: *block) {
+				const auto op = inst.GetOpcode();
+				if (AddressOpcodeInfoOf(op).access != AddressAccess::Read) {
+					continue;
+				}
+				ValueOpcode buffer_op;
+				switch (op) {
+					case ValueOpcode::LoadAddressU8: buffer_op = ValueOpcode::LoadBufferU8; break;
+					case ValueOpcode::LoadAddressU16: buffer_op = ValueOpcode::LoadBufferU16; break;
+					case ValueOpcode::LoadAddressU32: buffer_op = ValueOpcode::LoadBufferU32; break;
+					default: continue;
+				}
+				const auto flags = inst.Flags<MemoryFlags>();
+				if (flags.index >= m_program.memory_info.size() || inst.NumArgs() != 4u) {
+					continue;
+				}
+				const auto& memory = m_program.memory_info[flags.index];
+				if (memory.planning_only || IsIndirectPlanningMemory(flags.index) ||
+				    memory.kind != ResourceKind::Global || memory.address_is_full) {
+					continue;
+				}
+				const auto high = inst.Arg(2).Resolve();
+				if (!high.IsImmediate() || high.GetType() != Type::U32 || high.U32() != 0u) {
+					continue;
+				}
+				if (static_cast<int32_t>(memory.offset) < 0) {
+					continue;
+				}
+				const auto* handle = inst.Arg(0).Resolve().TryInstruction();
+				if (handle == nullptr || handle->GetOpcode() != ValueOpcode::GetAddressResource ||
+				    handle->NumArgs() != 2u) {
+					continue;
+				}
+				DescriptorSource base_source;
+				MakeSource(*handle, 2u, false, false, UINT32_MAX, base_source, flags.pc);
+				uint32_t bad_dword = 0;
+				if (!ValidateSource(base_source, bad_dword) || DependsOnVectorLoad(base_source.dwords[0]) ||
+				    DependsOnVectorLoad(base_source.dwords[1])) {
+					continue;
+				}
+				const auto active       = inst.Arg(3).Resolve();
+				const auto offset_val   = PeelActiveSelect(inst.Arg(1), active);
+				const auto max_low      = PossibleU32BitsUnderGuard(offset_val, active);
+				const auto access_bytes = std::max((memory.data_bits + 7u) / 8u, 1u);
+				const auto align_mask   = access_bytes - 1u;
+				if ((memory.offset & align_mask) != 0u || (max_low & align_mask) != 0u) {
+					continue;
+				}
+				const uint64_t end = uint64_t {memory.offset} + uint64_t {max_low} + access_bytes;
+				if (end > MaxPromotedGlobalBufferBytes) {
+					continue;
+				}
+				const auto aligned_end = static_cast<uint32_t>((end + 3u) & ~uint64_t {3});
+				uint32_t   group_index = 0;
+				for (; group_index < groups.size(); ++group_index) {
+					if (EquivalentValue(m_program, groups[group_index].base_lo, base_source.dwords[0]) &&
+					    EquivalentValue(m_program, groups[group_index].base_hi, base_source.dwords[1])) {
+						groups[group_index].max_size = std::max(groups[group_index].max_size, aligned_end);
+						break;
+					}
+				}
+				if (group_index == groups.size()) {
+					groups.push_back({base_source.dwords[0], base_source.dwords[1], aligned_end});
+				}
+				candidates.push_back({&inst, buffer_op, base_source.dwords[0], base_source.dwords[1], offset_val,
+				                      active, flags.index, flags.pc, group_index});
+			}
+		}
+		for (const auto& item: candidates) {
+			auto*      block = item.inst->Parent();
+			auto&      list  = block->Instructions();
+			const auto where = std::ranges::find_if(list, [&](const Inst& cur) { return &cur == item.inst; });
+			// V# dword 1: base_hi only (stride 0, no swizzle); dword 2: size in bytes.
+			const auto masked_hi = Value(
+			    &*block->PrependNewInst(where, ValueOpcode::BitwiseAnd32, {item.base_hi, Value(0xffffu)}));
+			const uint32_t buffer_size = groups[item.group].max_size;
+			auto*          buf_handle  = &*block->PrependNewInst(
+                where, ValueOpcode::GetBufferResource, {item.base_lo, masked_hi, Value(buffer_size), Value(0u)});
+			DescriptorSource synth {};
+			synth.dword_count = 4u;
+			synth.dwords[0]   = item.base_lo;
+			synth.dwords[1]   = masked_hi;
+			synth.dwords[2]   = Value(buffer_size);
+			synth.dwords[3]   = Value(0u);
+			m_resolved_handles.push_back({buf_handle, item.pc, synth, {}});
+			auto& memory           = m_program.memory_info[item.memory_index];
+			memory.kind            = ResourceKind::Buffer;
+			memory.address_is_full = false;
+			memory.idxen           = false;
+			memory.offen           = true;
+			memory.formatted       = false;
+			memory.typed           = false;
+			const auto replacement = Value(&*block->PrependNewInst(
+			    where, item.buffer_op, {Value(buf_handle), Value(0u), item.offset, Value(0u), item.active},
+			    item.inst->Flags<uint64_t>()));
+			item.inst->ReplaceUsesWith(replacement);
 		}
 	}
 

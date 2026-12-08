@@ -374,6 +374,12 @@ void MasterSemaphore::Wait(uint64_t tick) {
 		std::printf("gpu-wait: tick %" PRIu64 " not reached after %" PRIu64 " ms: semaphore at %" PRIu64
 		            ", newest tick %" PRIu64 "\n",
 		            tick, timeout_ns / 1000000, counter, CurrentTick());
+		if (GpuZones::g_op_ring) {
+			ReportOpRing(counter);
+		}
+		if (m_graphics.checkpoints_enabled) {
+			ReportCheckpoints(m_graphics);
+		}
 		std::fflush(stdout);
 		result = m_graphics.device.waitSemaphores(&wait_info, UINT64_MAX);
 	}

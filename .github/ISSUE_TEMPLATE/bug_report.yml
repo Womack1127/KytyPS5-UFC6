@@ -1,0 +1,88 @@
+name: Report a problem
+description: The game crashes, looks wrong, runs slowly or will not start.
+title: "[Problem] "
+labels: ["problem"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting! The easiest way: in the launcher click **Report a problem** (bottom left).
+        It saves a zip in the `_Reports` folder and opens this page with your PC details filled in.
+        **Drag that zip into the box at the bottom.**
+
+        The zip holds your PC specs, launcher settings and the log of your last game. Your Windows user name,
+        PC name and player name are taken out (open `report.txt` in the zip to see exactly what is shared).
+        Never attach game files.
+
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened?
+      description: What did you see, and what did you expect? A screenshot or short video helps a lot.
+      placeholder: "Example: the game closes to the desktop when the fight starts in the Octagon."
+    validations:
+      required: true
+
+  - type: textarea
+    id: steps
+    attributes:
+      label: How do we make it happen?
+      description: The steps, for example the mode, the fighters and the arena.
+      placeholder: |
+        1. Fight Now, Jon Jones vs Alex Pereira, UFC Apex
+        2. Start the fight
+        3. Crash after about 10 seconds
+    validations:
+      required: false
+
+  - type: dropdown
+    id: often
+    attributes:
+      label: How often?
+      options:
+        - Every time
+        - Sometimes
+        - Once
+    validations:
+      required: true
+
+  - type: input
+    id: launcher
+    attributes:
+      label: Launcher version
+      placeholder: "Launcher: v1.0 (public)"
+  - type: input
+    id: gpu
+    attributes:
+      label: Graphics card and driver
+      placeholder: "NVIDIA GeForce RTX 3090, 24 GB, driver 566.36"
+    validations:
+      required: true
+  - type: input
+    id: cpu
+    attributes:
+      label: CPU
+  - type: input
+    id: windows
+    attributes:
+      label: Windows version
+  - type: input
+    id: game
+    attributes:
+      label: Game version
+      description: The launcher reads it from your game folder. The tested version is 01.006.000.
+      placeholder: "PPSA23566 01.006.000"
+  - type: input
+    id: settings
+    attributes:
+      label: Launcher settings
+      placeholder: "High · PS5 Pro · DLSS Quality · 1440p · 60 FPS · Fullscreen"
+
+  - type: textarea
+    id: report
+    attributes:
+      label: Report zip
+      description: Drag the `UFC6-Report-....zip` from the launcher's `_Reports` folder here. No zip? Attach the newest `..._play.log` from the `_Logs` folder.
+      placeholder: Drop the zip here.
+    validations:
+      required: true

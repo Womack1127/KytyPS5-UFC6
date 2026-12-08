@@ -1,0 +1,921 @@
+#version 460
+// Hand-written replacement for PS5 Pro main-menu compute shader 423a08a8032c6233
+// (8x16x1 NRD-style REBLUR temporal accumulation pass for diffuse & specular radiance,
+// with 10x18 LDS normal/hit-distance tile, 12-tap Catmull-Rom disocclusion footprint,
+// 5-tap Catmull-Rom / 4-tap bilinear history sampling, virtual-motion specular
+// reprojection, and NaN/Inf sanitization).
+// Native guest thread count: LocalSize 8x16x1 (128 threads/WG, 1 guest lane per invocation),
+// replacing the 2-guest-lanes-per-host-thread Wave64 emulation in spv_423a08a8032c6233_r420.spvasm.
+//
+// Wave64 lockstep audit:
+//   Uses 10x18 LDS tile (180 * 16 B = 2,880 B <= 3,072 B lds_dwords[768]) with an explicit
+//   workgroup-uniform s_barrier at 0x02b8 (preserved as barrier()). Zero cross-lane DPP,
+//   PERMLANE, READLANE, or BALLOT ops.
+#extension GL_EXT_samplerless_texture_functions : require
+#extension GL_EXT_scalar_block_layout : require
+#extension GL_EXT_spirv_intrinsics : require
+
+layout(local_size_x = 8, local_size_y = 16, local_size_z = 1) in;
+
+// Match translation float controls (spv_423a08a8032c6233_r420 line 17):
+//   SignedZeroInfNanPreserve 32 (4461, cap 4466)
+spirv_execution_mode(extensions = ["SPV_KHR_float_controls"], capabilities = [4466], 4461, 32);
+
+// GLSL.std.450 NMin (id 79) and NMax (id 80) for RDNA2 V_MIN_F32 / V_MAX_F32 / V_MIN3_F32 semantics.
+spirv_instruction(set = "GLSL.std.450", id = 79) float nmin(float a, float b);
+spirv_instruction(set = "GLSL.std.450", id = 80) float nmax(float a, float b);
+
+// Exact descriptor interface of spv_423a08a8032c6233_r420.spvasm (lines 35-53, 1263-1295).
+layout(push_constant) uniform BufferResource { uint w[32]; } vsharp;
+layout(set = 0, binding = 0, std430) readonly buffer Buf { uint d[]; } buffers[1];
+layout(set = 0, binding = 56, scalar) uniform UBuf { uint d[16384]; } uniform_buffers[1];
+layout(set = 0, binding = 3) uniform texture2D image_3[18];
+layout(set = 0, binding = 31) uniform writeonly image2D image_31[7];
+layout(set = 0, binding = 49) uniform sampler samplers[2];
+
+const float FLT_MIN = 1.17549435e-38;
+const float LUMA_R = uintBitsToFloat(0x3e59b3d0u);
+const float LUMA_G = uintBitsToFloat(0x3f371759u);
+const float LUMA_B = uintBitsToFloat(0x3d93dd98u);
+const float EPS_NORM = uintBitsToFloat(0x3089705fu);  // 1e-9
+const float EPS_TINY = uintBitsToFloat(0x26901d7du);  // 1e-15
+const float EPS_1E6 = uintBitsToFloat(0x358637bdu);   // 1e-6
+const float NEG_EPS_1E6 = uintBitsToFloat(0xb58637bdu);
+const float W_THRESH = uintBitsToFloat(0x38d1b717u);  // 1e-4
+const float BIG_HIT = uintBitsToFloat(0x49742400u);   // 1e6
+const float INV_9 = uintBitsToFloat(0x3de38e39u);     // 1/9
+const float SQRT2 = uintBitsToFloat(0x3fb504f3u);
+const float HALF_PI = uintBitsToFloat(0x3fc90fdbu);
+const float ATAN_C1 = uintBitsToFloat(0x3db2c69fu);
+const float ATAN_C2 = uintBitsToFloat(0xbe9a91fbu);
+const float MIN_ANG = uintBitsToFloat(0x3bc0c0c1u);
+const float NEG_MIN_ANG = uintBitsToFloat(0xbbc0c0c1u);
+
+// 10x18 tile LDS (180 * 16 B = 2,880 B <= 3,072 B lds_dwords[768]).
+shared vec4 sh_tile[180];
+
+float flushf(float x) {
+	uint u = floatBitsToUint(x);
+	return uintBitsToFloat((u & 0x7f800000u) == 0u ? (u & 0x80000000u) : u);
+}
+
+float gmin(float a, float b) {
+	uint ua = floatBitsToUint(a), ub = floatBitsToUint(b);
+	return ((ua | ub) & 0x7fffffffu) == 0u ? uintBitsToFloat(ua | ub) : nmin(a, b);
+}
+
+float gmax(float a, float b) {
+	uint ua = floatBitsToUint(a), ub = floatBitsToUint(b);
+	return ((ua | ub) & 0x7fffffffu) == 0u ? uintBitsToFloat(ua & ub) : nmax(a, b);
+}
+
+vec3 gmax(vec3 a, vec3 b) {
+	return vec3(gmax(a.x, b.x), gmax(a.y, b.y), gmax(a.z, b.z));
+}
+
+vec4 gmax(vec4 a, vec4 b) {
+	return vec4(gmax(a.x, b.x), gmax(a.y, b.y), gmax(a.z, b.z), gmax(a.w, b.w));
+}
+
+float gmin3(float a, float b, float c) {
+	return gmin(gmin(a, b), c);
+}
+
+float gmed3_01(float x) {
+	return gmin(1.0, gmax(0.0, x));
+}
+
+bool is_nonfinite(float x) {
+	return (floatBitsToUint(x) & 0x7f800000u) == 0x7f800000u;
+}
+
+int cvt_i32_f32(float x) {
+	if (isnan(x)) return 0;
+	if (x <= -2147483648.0) return -2147483648;
+	if (x >= 2147483648.0) return 2147483647;
+	return int(trunc(x));
+}
+
+float rec709_luma(vec3 c) {
+	return fma(c.b, LUMA_B, fma(c.g, LUMA_G, LUMA_R * c.r));
+}
+
+vec3 decode_oct_norm(vec2 enc) {
+	float ox = fma(2.0, enc.x, -1.0);
+	float oy = fma(2.0, enc.y, -1.0);
+	float nz = 1.0 + ((-abs(ox)) + (-abs(oy)));
+	float t = gmed3_01(-nz);
+	float nx = ox - ((0.5 <= flushf(enc.x)) ? t : -t);
+	float ny = oy - ((0.5 <= flushf(enc.y)) ? t : -t);
+	float len2 = fma(nz, nz, fma(ny, ny, nx * nx));
+	float inv_l = inversesqrt(flushf(EPS_NORM + len2));
+	return vec3(inv_l * nx, inv_l * ny, inv_l * nz);
+}
+
+float fast_atan_pos(float x) {
+	bool lt1 = 1.0 > flushf(x);
+	float r = lt1 ? x : (1.0 / flushf(x));
+	float r2 = r * r;
+	float poly = fma(ATAN_C1, r2, ATAN_C2);
+	float a = fma(poly, r * r2, r);
+	return lt1 ? a : (HALF_PI - a);
+}
+
+float smoothstep01(float t) {
+	return (t * t) * fma(-2.0, t, 3.0);
+}
+
+float load_cb_f(uint cb0, uint idx) {
+	return uintBitsToFloat(uniform_buffers[0].d[cb0 + idx]);
+}
+
+vec3 load_cb_v3(uint cb0, uint idx) {
+	return vec3(load_cb_f(cb0, idx), load_cb_f(cb0, idx + 1u), load_cb_f(cb0, idx + 2u));
+}
+
+vec4 load_cb_v4(uint cb0, uint idx) {
+	return vec4(load_cb_f(cb0, idx), load_cb_f(cb0, idx + 1u), load_cb_f(cb0, idx + 2u), load_cb_f(cb0, idx + 3u));
+}
+
+// Reconstruct view-space position from NDC (nx, ny) and linear depth abs_z using 3x4 frustum matrix at cb0+mat_off.
+vec3 reconstruct_pos(uint cb0, uint mat_off, bool is_persp, float nx, float ny, float abs_z) {
+	vec3 c0 = load_cb_v3(cb0, mat_off + 0u);
+	vec3 c1 = load_cb_v3(cb0, mat_off + 4u);
+	vec3 c2 = load_cb_v3(cb0, mat_off + 8u);
+	if (is_persp) {
+		vec3 ray = fma(-c1, vec3(ny), fma(c0, vec3(nx), c2));
+		return abs_z * ray;
+	}
+	return fma(-c1, vec3(ny), fma(c0, vec3(nx), c2 * abs_z));
+}
+
+// Project 3D position to UV using 4x4 matrix at cb0+mat_off (row-major columns c0..c3).
+vec2 project_to_uv(uint cb0, uint mat_off, vec3 p) {
+	vec4 c0 = load_cb_v4(cb0, mat_off + 0u);
+	vec4 c1 = load_cb_v4(cb0, mat_off + 4u);
+	vec4 c2 = load_cb_v4(cb0, mat_off + 8u);
+	vec4 c3 = load_cb_v4(cb0, mat_off + 12u);
+	float x = c3.x + fma(c2.x, p.z, fma(c1.x, p.y, c0.x * p.x));
+	float y = c3.y + fma(c2.y, p.z, fma(c1.y, p.y, c0.y * p.x));
+	float w = fma(c2.w, p.z, fma(c1.w, p.y, fma(c0.w, p.x, c3.w)));
+	float inv_w = 1.0 / flushf(w);
+	return vec2(fma(0.5, inv_w * x, 0.5), fma(-0.5, inv_w * y, 0.5));
+}
+
+// Decode prev-frame normal from RGB [0,1] and rotate to current frame via 3x3 at cb0+48,52,56.
+vec3 decode_and_rotate_prev_normal(uint cb0, vec3 enc_rgb) {
+	vec3 n = fma(vec3(2.0), enc_rgb, vec3(-1.0));
+	float l2 = fma(n.z, n.z, fma(n.y, n.y, n.x * n.x));
+	n *= inversesqrt(flushf(EPS_NORM + l2));
+	vec3 r0 = load_cb_v3(cb0, 48u);
+	vec3 r1 = load_cb_v3(cb0, 52u);
+	vec3 r2 = load_cb_v3(cb0, 56u);
+	return vec3(
+		fma(r2.x, n.z, fma(r1.x, n.y, r0.x * n.x)),
+		fma(r2.y, n.z, fma(r1.y, n.y, r0.y * n.x)),
+		fma(r2.z, n.z, fma(r1.z, n.y, r0.z * n.x))
+	);
+}
+
+// 5-tap Catmull-Rom / 4-tap bilinear setup (0x0d78..0x1320 and 0x2864..0x2a34).
+struct Filter5Tap {
+	vec2 uv0, uv1, uv2, uv3, uv4;
+	float w0, w1, w2, w3, w4;
+	float w_sum;
+};
+
+Filter5Tap build_5tap(
+	vec2 pos, vec2 flr, vec2 frc, vec2 inv_res,
+	vec4 bil_w, bool use_bicubic
+) {
+	vec2 tc = flr + 0.5;
+	vec2 f = clamp(pos - tc, 0.0, 1.0);
+	vec2 f2 = f * f;
+
+	vec2 w0_c = f * (fma(vec2(-0.5), f2, f) - 0.5);
+	vec2 w2_c = f * fma(fma(vec2(-1.5), f, vec2(2.0)), f, vec2(0.5));
+	vec2 w12_c = 1.0 + fma(f2, fma(vec2(1.5), f, vec2(-2.5)), w2_c);
+	vec2 w3_c = f2 * fma(vec2(0.5), f, vec2(-0.5));
+	vec2 off_c = vec2(w2_c.x * (1.0 / flushf(w12_c.x)), w2_c.y * (1.0 / flushf(w12_c.y)));
+
+	Filter5Tap ft;
+	ft.w0 = use_bicubic ? (w0_c.y * w12_c.x) : bil_w.x;
+	ft.w1 = use_bicubic ? (w0_c.x * w12_c.y) : bil_w.y;
+	ft.w2 = use_bicubic ? (w12_c.x * w12_c.y) : bil_w.z;
+	ft.w3 = use_bicubic ? (w3_c.x * w12_c.y) : bil_w.w;
+	ft.w4 = use_bicubic ? (w3_c.y * w12_c.x) : 0.0;
+	ft.w_sum = (((ft.w0 + ft.w1) + ft.w2) + ft.w3) + ft.w4;
+
+	float x_mid = tc.x + (use_bicubic ? off_c.x : 0.0);
+	float x_l   = tc.x + (use_bicubic ? -1.0 : 1.0);
+	float x_r   = tc.x + (use_bicubic ? 2.0 : 1.0);
+	float x_b   = tc.x + (use_bicubic ? off_c.x : f.x);
+
+	float y_t   = tc.y + (use_bicubic ? -1.0 : 0.0);
+	float y_mid = tc.y + (use_bicubic ? off_c.y : 0.0);
+	float y_c   = tc.y + (use_bicubic ? off_c.y : 1.0);
+	float y_b   = tc.y + (use_bicubic ? 2.0 : f.y);
+
+	ft.uv0 = vec2(x_mid * inv_res.x, y_t * inv_res.y);
+	ft.uv1 = vec2(x_l * inv_res.x,   y_mid * inv_res.y);
+	ft.uv2 = vec2(x_mid * inv_res.x, y_c * inv_res.y);
+	ft.uv3 = vec2(x_r * inv_res.x,   y_c * inv_res.y);
+	ft.uv4 = vec2(x_b * inv_res.x,   y_b * inv_res.y);
+	return ft;
+}
+
+vec4 sample_5tap_rgba(texture2D tex, Filter5Tap ft) {
+	if (flushf(W_THRESH) > flushf(ft.w_sum)) return vec4(0.0);
+	float inv_s = 1.0 / flushf(ft.w_sum);
+	vec4 s0 = textureLod(sampler2D(tex, samplers[1]), ft.uv0, 0.0);
+	vec4 s1 = textureLod(sampler2D(tex, samplers[1]), ft.uv1, 0.0);
+	vec4 s2 = textureLod(sampler2D(tex, samplers[1]), ft.uv2, 0.0);
+	vec4 s3 = textureLod(sampler2D(tex, samplers[1]), ft.uv3, 0.0);
+	vec4 s4 = textureLod(sampler2D(tex, samplers[1]), ft.uv4, 0.0);
+	vec4 acc = s0 * ft.w0;
+	acc = fma(vec4(ft.w1), s1, acc);
+	acc = fma(vec4(ft.w2), s2, acc);
+	acc = fma(vec4(ft.w3), s3, acc);
+	acc = fma(vec4(ft.w4), s4, acc);
+	return acc * inv_s;
+}
+
+vec3 sample_5tap_rgb(texture2D tex, Filter5Tap ft) {
+	vec3 s0 = textureLod(sampler2D(tex, samplers[1]), ft.uv0, 0.0).rgb;
+	vec3 s1 = textureLod(sampler2D(tex, samplers[1]), ft.uv1, 0.0).rgb;
+	vec3 s2 = textureLod(sampler2D(tex, samplers[1]), ft.uv2, 0.0).rgb;
+	vec3 s3 = textureLod(sampler2D(tex, samplers[1]), ft.uv3, 0.0).rgb;
+	vec3 s4 = textureLod(sampler2D(tex, samplers[1]), ft.uv4, 0.0).rgb;
+	vec3 acc = s0 * ft.w0;
+	acc = fma(vec3(ft.w1), s1, acc);
+	acc = fma(vec3(ft.w2), s2, acc);
+	acc = fma(vec3(ft.w3), s3, acc);
+	acc = fma(vec3(ft.w4), s4, acc);
+	if (flushf(W_THRESH) > flushf(ft.w_sum)) return vec3(0.0);
+	return acc * (1.0 / flushf(ft.w_sum));
+}
+
+void load_lds_pixel(uint idx, uint wg_x, uint wg_y, float max_x, float max_y) {
+	uint row = idx / 10u;
+	uint col = idx - row * 10u;
+	int sx = cvt_i32_f32(gmax(0.0, gmin(float(int(wg_x + col) - 1), max_x)));
+	int sy = cvt_i32_f32(gmax(0.0, gmin(float(int(wg_y + row) - 1), max_y)));
+	ivec2 c = ivec2(sx, sy);
+	vec2 n_enc = texelFetch(image_3[1], c, 0).xy;
+	float hit_d = texelFetch(image_3[2], c, 0).w;
+	sh_tile[idx] = vec4(decode_oct_norm(n_enc), hit_d);
+}
+
+// Specular lobe-consistency weight for curvature probe samples (0x3010..0x31cc).
+float eval_probe_weight(uint cb0, vec3 probe_rgb, vec3 n_prev_rot, float ang_bias, float inv_lobe_ang) {
+	vec3 np = decode_and_rotate_prev_normal(cb0, probe_rgb);
+	float nd = fma(n_prev_rot.z, np.z, fma(n_prev_rot.y, np.y, np.x * n_prev_rot.x));
+	float ang = fma(sqrt(flushf(clamp(1.0 - nd, 0.0, 1.0))), SQRT2, ang_bias);
+	float t1 = clamp(fma(inv_lobe_ang, -(NEG_MIN_ANG + ang), 1.0), 0.0, 1.0);
+	float s1 = smoothstep01(t1);
+	float t2 = clamp(fma(uintBitsToFloat(0x3f8e38e4u), s1, uintBitsToFloat(0xbd638e3au)), 0.0, 1.0);
+	return smoothstep01(t2);
+}
+
+void main() {
+	const uint lx = gl_LocalInvocationID.x;
+	const uint ly = gl_LocalInvocationID.y;
+	const uint wg_x = gl_WorkGroupID.x << 3u;
+	const uint wg_y = gl_WorkGroupID.y << 4u;
+	const int px = int(wg_x + lx);
+	const int py = int(wg_y + ly);
+	const uint cb0 = (vsharp.w[0] & 255u) >> 2u;
+
+	// 0x0028..0x02b8: 16x16 tile mask check & 10x18 LDS normal/hit-distance tile load.
+	const float tile_val = texelFetch(image_3[0], ivec2(px >> 4, py >> 4), 0).x;
+	const bool tile_active = abs(tile_val) < FLT_MIN;
+
+	if (tile_active) {
+		const uint lid = (ly << 3u) + lx;
+		const float max_x = -1.0 + float(int(uniform_buffers[0].d[cb0 + 122u]));
+		const float max_y = -1.0 + float(int(uniform_buffers[0].d[cb0 + 123u]));
+		load_lds_pixel(lid, wg_x, wg_y, max_x, max_y);
+		if (lid + 128u < 180u) {
+			load_lds_pixel(lid + 128u, wg_x, wg_y, max_x, max_y);
+		}
+	}
+
+	// Explicit workgroup barrier (matches s_barrier at 0x02b8).
+	barrier();
+
+	// 0x02bc..0x0334: bounds & center depth guard.
+	const int width_i = int(uniform_buffers[0].d[cb0 + 122u]);
+	const int height_i = int(uniform_buffers[0].d[cb0 + 123u]);
+	if (!tile_active || px >= width_i || py >= height_i) {
+		return;
+	}
+
+	const ivec2 pcoord = ivec2(px, py);
+	const float depth_scale = load_cb_f(cb0, 172u);
+	const float depth_thresh = load_cb_f(cb0, 151u);
+	const float z_c = depth_scale * texelFetch(image_3[3], pcoord, 0).x;
+	const float abs_z = abs(z_c);
+	if (flushf(abs_z) > flushf(depth_thresh)) {
+		return;
+	}
+
+	// 0x0338..0x05b0: center G-buffer, view-space position P_c, view vector V_c, motion vector.
+	const vec4 gb_c = texelFetch(image_3[1], pcoord, 0);
+	const float inv_w_f = load_cb_f(cb0, 112u);
+	const float inv_h_f = load_cb_f(cb0, 113u);
+	const float cb_660 = load_cb_f(cb0, 165u);
+	const bool is_persp = (flushf(cb_660) == 0.0);
+
+	const vec2 uv_c = vec2(inv_w_f * (0.5 + float(px)), inv_h_f * (0.5 + float(py)));
+	const vec2 ndc_c = fma(vec2(2.0), uv_c, vec2(-1.0));
+	const vec3 N_c = decode_oct_norm(gb_c.xy);
+	const float rough_c = gb_c.z;
+	const float mat3_c = 3.0 * gb_c.w;
+
+	const vec3 P_c = reconstruct_pos(cb0, 68u, is_persp, ndc_c.x, ndc_c.y, abs_z);
+	vec3 view_dir_raw = P_c;
+	if (!is_persp) {
+		vec3 c2 = load_cb_v3(cb0, 76u);
+		float inv_c2 = inversesqrt(flushf(fma(c2.z, c2.z, fma(c2.y, c2.y, c2.x * c2.x))));
+		view_dir_raw = c2 * (abs_z * inv_c2);
+	}
+	const float v_len2 = fma(view_dir_raw.z, view_dir_raw.z, fma(view_dir_raw.y, view_dir_raw.y, view_dir_raw.x * view_dir_raw.x));
+	const vec3 V_c = inversesqrt(flushf(v_len2)) * view_dir_raw;
+	const float ndotv = fma(V_c.z, N_c.z, fma(N_c.y, V_c.y, N_c.x * V_c.x));
+
+	// 0x0568..0x0768: motion vector reprojection -> prev_uv (v73, v74) and P_prev (v67, v68, v70).
+	const vec3 mv_raw = texelFetch(image_3[4], pcoord, 0).xyz;
+	const vec4 mv_scale = load_cb_v4(cb0, 96u);
+	const vec3 mv = mv_raw * mv_scale.xyz;
+	const bool world_mv = !(abs(mv_scale.w) < FLT_MIN);
+
+	vec2 prev_uv;
+	vec3 P_prev;
+	if (world_mv) {
+		P_prev = mv + P_c;
+		prev_uv = project_to_uv(cb0, 16u, P_prev);
+	} else {
+		float dz = mv.z;
+		if (abs(mv_scale.z) < FLT_MIN) {
+			vec4 m_row2 = vec4(load_cb_f(cb0, 34u), load_cb_f(cb0, 38u), load_cb_f(cb0, 42u), load_cb_f(cb0, 46u));
+			dz = fma(m_row2.z, P_c.z, fma(m_row2.y, P_c.y, fma(m_row2.x, P_c.x, m_row2.w - abs_z)));
+		}
+		prev_uv = uv_c + mv.xy;
+		vec2 p_ndc = fma(vec2(2.0), prev_uv, vec2(-1.0));
+		vec3 p_rec = reconstruct_pos(cb0, 80u, is_persp, p_ndc.x, p_ndc.y, abs_z + dz);
+		P_prev = load_cb_v3(cb0, 92u) + p_rec;
+	}
+
+	// 0x0768..0x0b68: load current diffuse/specular, 3x3 LDS average normal & min non-zero hit distance.
+	const vec4 cur_diff_raw = texelFetch(image_3[2], pcoord, 0);
+	const vec3 cur_spec_raw = texelFetch(image_3[5], pcoord, 0).rgb;
+
+	vec3 n_sum = vec3(0.0);
+	float min_hit = BIG_HIT;
+	for (uint dy = 0u; dy < 3u; dy++) {
+		for (uint dx = 0u; dx < 3u; dx++) {
+			vec4 t = sh_tile[(ly + dy) * 10u + (lx + dx)];
+			if (dx != 1u || dy != 1u) {
+				n_sum += t.xyz;
+			}
+			float hd = (!(abs(t.w) < FLT_MIN)) ? t.w : BIG_HIT;
+			min_hit = gmin(min_hit, hd);
+		}
+	}
+	const vec3 avg_n = (n_sum + N_c) * INV_9;
+	const float avg_n_len2 = fma(avg_n.z, avg_n.z, fma(avg_n.y, avg_n.y, avg_n.x * avg_n.x));
+	const float toksvig_den = gmax(EPS_TINY, sqrt(flushf(avg_n_len2)) * (3.0 - avg_n_len2));
+	const float r2_c = rough_c * rough_c;
+	const float toksvig_r2 = clamp(fma(1.0 / flushf(toksvig_den), clamp(1.0 - avg_n_len2, 0.0, 1.0), r2_c), 0.0, 1.0);
+	const float eff_rough = sqrt(flushf(toksvig_r2));
+	const float inv_avg_n_len = inversesqrt(flushf(avg_n_len2));
+
+	// Camera-motion pixel velocity & parallax estimates (0x0898..0x0b50).
+	const vec3 cam_delta = load_cb_v3(cb0, 92u);
+	const vec3 P_prev_m_cam = P_prev - cam_delta;
+	const vec3 P_prev_p_cam = P_prev + cam_delta;
+	const vec2 uv_proj_cur = project_to_uv(cb0, 0u, P_prev_m_cam);
+	const vec2 uv_proj_prev = project_to_uv(cb0, 16u, P_prev_p_cam);
+
+	const vec2 res_f = vec2(float(width_i), float(height_i));
+	const vec2 uv_ref_a = is_persp ? uv_c : prev_uv;
+	const vec2 uv_ref_b = is_persp ? prev_uv : uv_c;
+	const vec2 vel_a = res_f * (uv_proj_cur - uv_ref_a);
+	const vec2 vel_b = res_f * (uv_proj_prev - uv_ref_b);
+	const float speed_a = sqrt(flushf(fma(vel_a.y, vel_a.y, vel_a.x * vel_a.x)));
+	const float speed_b = sqrt(flushf(fma(vel_b.y, vel_b.y, vel_b.x * vel_b.x)));
+	const float max_speed = gmax(speed_b, speed_a);
+	const float min_speed = gmin(speed_b, speed_a);
+
+	const float luma_cur_diff = rec709_luma(cur_diff_raw.rgb);
+	const float luma_cur_spec = rec709_luma(cur_spec_raw);
+	const float diff_luma2 = luma_cur_diff * luma_cur_diff;
+	const float spec_luma2 = luma_cur_spec * luma_cur_spec;
+
+	const float cb_664 = load_cb_f(cb0, 166u);
+	const float z_scale = cb_664 * fma(abs(cb_660), -abs_z, abs(cb_660) + abs_z);
+
+	// 0x0b6c..0x0bd0: optional anti-firefly / disocclusion boost (image_3[6]).
+	float disocc_extra = 0.0;
+	if (flushf(load_cb_f(cb0, 133u)) == flushf(mat3_c)) {
+		float c536 = load_cb_f(cb0, 134u);
+		disocc_extra = z_scale * (1.0 / flushf(c536 + z_scale));
+	}
+	if (uniform_buffers[0].d[cb0 + 181u] != 0u) {
+		disocc_extra = texelFetch(image_3[6], pcoord, 0).x;
+	}
+
+	// 0x0bd0..0x1260: 12-tap Catmull-Rom disocclusion footprint via 8 textureGathers on image_3[7] & image_3[8].
+	const vec4 prev_rect = load_cb_v4(cb0, 114u); // (prev_w, prev_h, inv_prev_w, inv_prev_h)
+	const vec2 prev_jitter = vec2(load_cb_f(cb0, 124u), load_cb_f(cb0, 125u));
+	const float cb_520 = load_cb_f(cb0, 130u);
+	const float cb_524 = load_cb_f(cb0, 131u);
+	const float mat_floor_min = gmin(load_cb_f(cb0, 175u), load_cb_f(cb0, 174u));
+	const float mat_c_clmp = gmax(mat3_c, mat_floor_min);
+
+	const float disocc_thresh = fma(disocc_extra, cb_524 - cb_520, cb_520);
+	const float view_cos_term = fma(uintBitsToFloat(0x3f733333u), abs(ndotv), uintBitsToFloat(0x3d4ccccdu));
+	const float speed_term = clamp(uintBitsToFloat(0x3d088889u) * max_speed, 0.0, 1.0);
+	const float plane_mul = 1.0 / flushf(fma(speed_term, -view_cos_term, view_cos_term + speed_term));
+	const float z_thresh_base = (z_scale * float(min(width_i, height_i))) * clamp(plane_mul * disocc_thresh, 0.0, 1.0);
+
+	// Expected previous-frame view-space Z of P_prev (0x0dd4..0x0e10).
+	const float prev_z_exp = fma(load_cb_f(cb0, 42u), P_prev.z, fma(load_cb_f(cb0, 38u), P_prev.y, fma(load_cb_f(cb0, 34u), P_prev.x, load_cb_f(cb0, 46u))));
+
+	const vec2 prev_pos = vec2(fma(prev_rect.x, prev_uv.x, prev_jitter.x), fma(prev_rect.y, prev_uv.y, -prev_jitter.y));
+	const vec2 prev_flr = floor(prev_pos - 0.5);
+	const vec2 prev_frc = fract(prev_pos - 0.5);
+
+	const vec2 g_uv0 = prev_flr * prev_rect.zw;
+	const vec2 g_uv2 = (prev_flr + 2.0) * prev_rect.zw;
+	const vec2 g_uv1 = (prev_flr + 1.0) * prev_rect.zw;
+
+	const vec4 gm00 = textureGather(sampler2D(image_3[7], samplers[0]), g_uv0, 0);
+	const vec4 gm10 = textureGather(sampler2D(image_3[7], samplers[0]), vec2(g_uv2.x, g_uv0.y), 0);
+	const vec4 gm01 = textureGather(sampler2D(image_3[7], samplers[0]), vec2(g_uv0.x, g_uv2.y), 0);
+	const vec4 gm11 = textureGather(sampler2D(image_3[7], samplers[0]), g_uv2, 0);
+
+	const vec4 gz00 = textureGather(sampler2D(image_3[8], samplers[0]), g_uv0, 0);
+	const vec4 gz10 = textureGather(sampler2D(image_3[8], samplers[0]), vec2(g_uv2.x, g_uv0.y), 0);
+	const vec4 gz01 = textureGather(sampler2D(image_3[8], samplers[0]), vec2(g_uv0.x, g_uv2.y), 0);
+	const vec4 gz11 = textureGather(sampler2D(image_3[8], samplers[0]), g_uv2, 0);
+
+	const vec3 prev_n_enc = textureLod(sampler2D(image_3[9], samplers[1]), g_uv1, 0.0).rgb;
+	const vec3 prev_n_rot = decode_and_rotate_prev_normal(cb0, prev_n_enc);
+
+	// Per-quadrant bounds checks for the 4x4 gather footprint.
+	const float vx0 = (flushf(prev_rect.x) > flushf(prev_flr.x) && 0.0 <= flushf(prev_flr.x)) ? 1.0 : 0.0;
+	const float vy0 = (flushf(prev_rect.y) > flushf(prev_flr.y) && 0.0 <= flushf(prev_flr.y)) ? 1.0 : 0.0;
+	const float vx1 = (flushf(prev_rect.x) > flushf(prev_flr.x + 1.0) && -1.0 <= flushf(prev_flr.x)) ? 1.0 : 0.0;
+	const float vy1 = (flushf(prev_rect.y) > flushf(prev_flr.y + 1.0) && -1.0 <= flushf(prev_flr.y)) ? 1.0 : 0.0;
+
+	const float th00 = fma(vx0 * vy0, z_thresh_base, NEG_EPS_1E6);
+	const float th10 = fma(vy0 * vx1, z_thresh_base, NEG_EPS_1E6);
+	const float th01 = fma(vx0 * vy1, z_thresh_base, NEG_EPS_1E6);
+	const float th11 = fma(vx1 * vy1, z_thresh_base, NEG_EPS_1E6);
+	const float abs_ds = abs(depth_scale);
+
+	// Helper macro for 1-sample mat + depth disocclusion test.
+	#define FOOT_OK(m_raw, z_raw, th) \
+		((flushf(mat_c_clmp) == flushf(gmax(255.0 * (m_raw), mat_floor_min)) \
+		&& flushf(th) >= flushf(abs(fma(abs_ds, abs(z_raw), -prev_z_exp)))) ? 1.0 : 0.0)
+
+	const float f00_x = FOOT_OK(gm00.x, gz00.x, th00);
+	const float f00_y = FOOT_OK(gm00.y, gz00.y, th00);
+	const float f00_z = FOOT_OK(gm00.z, gz00.z, th00);
+	const float f10_x = FOOT_OK(gm10.x, gz10.x, th10);
+	const float f10_y = FOOT_OK(gm10.y, gz10.y, th10);
+	const float f10_w = FOOT_OK(gm10.w, gz10.w, th10);
+	const float f01_y = FOOT_OK(gm01.y, gz01.y, th01);
+	const float f01_z = FOOT_OK(gm01.z, gz01.z, th01);
+	const float f01_w = FOOT_OK(gm01.w, gz01.w, th01);
+	const float f11_x = FOOT_OK(gm11.x, gz11.x, th11);
+	const float f11_z = FOOT_OK(gm11.z, gz11.z, th11);
+	const float f11_w = FOOT_OK(gm11.w, gz11.w, th11);
+	#undef FOOT_OK
+
+	const float foot_sum = ((((((((((f00_z + f00_x) + f00_y) + f10_w) + f10_x) + f10_y) + f01_w) + f01_z) + f01_y) + f11_w) + f11_z) + f11_x;
+	const float bicubic_flag_raw = (11.5 < flushf(foot_sum)) ? 1.0 : 0.0;
+
+	// Normal consistency gate on prev_n_rot vs avg_n (0x11c4..0x1258).
+	const float n_rot_xy = inv_avg_n_len * fma(avg_n.y, prev_n_rot.y, prev_n_rot.x * avg_n.x);
+	const float n_rot_z  = (inv_avg_n_len * (-avg_n.z)) * prev_n_rot.z;
+	const bool normal_bad = flushf(n_rot_xy) < flushf(n_rot_z);
+
+	const float b00 = normal_bad ? 0.0 : f00_y;
+	const float b10 = normal_bad ? 0.0 : f10_x;
+	const float b01 = normal_bad ? 0.0 : f01_z;
+	const float b11 = normal_bad ? 0.0 : f11_w;
+	const float bicubic_ok = normal_bad ? 0.0 : bicubic_flag_raw;
+
+	// Bilinear weights for the 4 center footprint samples.
+	const vec2 one_m_frc = clamp(1.0 - prev_frc, 0.0, 1.0);
+	const vec4 bil_w_d = vec4(
+		(b00 * one_m_frc.x) * one_m_frc.y,
+		(prev_frc.x * b10) * one_m_frc.y,
+		(prev_frc.y * b01) * one_m_frc.x,
+		(prev_frc.x * prev_frc.y) * b11
+	);
+	const float bil_w_d_sum = ((bil_w_d.x + bil_w_d.y) + bil_w_d.z) + bil_w_d.w;
+
+	// 0x1260..0x1734: 5-tap Catmull-Rom / bilinear history sampling for diffuse (image_3[10], [12])
+	// and surface-motion specular (image_3[11], [15]) + history length (image_3[14]) & hit-dist (image_3[13]).
+	const Filter5Tap ft_d = build_5tap(prev_pos, prev_flr, prev_frc, prev_rect.zw, bil_w_d, 0.0 < flushf(bicubic_ok));
+
+	const vec4 hist_diff_0 = gmax(vec4(0.0), sample_5tap_rgba(image_3[10], ft_d));
+	const vec4 hist_spec_s0 = gmax(vec4(0.0), sample_5tap_rgba(image_3[11], ft_d));
+	const vec3 hist_diff_1 = gmax(vec3(0.0), sample_5tap_rgb(image_3[12], ft_d));
+	const vec3 hist_spec_s1 = gmax(vec3(0.0), sample_5tap_rgb(image_3[15], ft_d));
+
+	const vec4 g_hit = textureGather(sampler2D(image_3[13], samplers[0]), g_uv1, 0);
+	const vec4 g_hlen = textureGather(sampler2D(image_3[14], samplers[0]), g_uv1, 0);
+	const float inv_bil_d = 1.0 / flushf(bil_w_d_sum);
+	const bool bil_d_zero = flushf(W_THRESH) > flushf(bil_w_d_sum);
+
+	float prev_hlen_raw = fma(bil_w_d.w, g_hlen.y, fma(bil_w_d.z, g_hlen.x, fma(bil_w_d.y, g_hlen.z, g_hlen.w * bil_w_d.x)));
+	float prev_hlen_n = bil_d_zero ? 0.0 : (inv_bil_d * prev_hlen_raw);
+	float prev_hlen = gmin(255.0, fma(255.0, prev_hlen_n, 1.0));
+
+	float prev_hit_raw = fma(bil_w_d.w, g_hit.y, fma(bil_w_d.z, g_hit.x, fma(bil_w_d.y, g_hit.z, g_hit.w * bil_w_d.x)));
+	float prev_hit_s = gmax(uintBitsToFloat(0x3a83126fu), bil_d_zero ? 0.0 : (inv_bil_d * prev_hit_raw));
+
+	const bool all_4_zero = (flushf(b00) == 0.0) && (flushf(b10) == 0.0) && (flushf(b01) == 0.0) && (flushf(b11) == 0.0);
+	const float surf_conf = all_4_zero ? 0.0 : ((!(flushf(bicubic_ok) > 0.0)) ? bil_w_d_sum : 1.0);
+	const float surf_valid = all_4_zero ? 0.0 : ((0.0 < flushf(bicubic_ok)) ? 2.0 : 1.0);
+
+	// 0x1738..0x1a74: diffuse temporal accumulation & image_31[0..2] writes.
+	vec3 prev_vdir;
+	if (is_persp) {
+		float l2 = fma(P_prev_m_cam.z, P_prev_m_cam.z, fma(P_prev_m_cam.y, P_prev_m_cam.y, P_prev_m_cam.x * P_prev_m_cam.x));
+		prev_vdir = inversesqrt(flushf(l2)) * (-P_prev_m_cam);
+	} else {
+		vec3 pc2 = load_cb_v3(cb0, 88u);
+		float l2 = fma(pc2.z, pc2.z, fma(pc2.y, pc2.y, pc2.x * pc2.x));
+		prev_vdir = (-pc2) * inversesqrt(flushf(l2));
+	}
+	const float prev_ndotv = fma(N_c.z, prev_vdir.z, fma(N_c.y, prev_vdir.y, prev_vdir.x * N_c.x));
+	const float ang_ratio = (1.0 / flushf(uintBitsToFloat(0x3a83126fu) + abs(ndotv))) * (uintBitsToFloat(0x3a83126fu) + abs(prev_ndotv));
+	const float ang_r2 = ang_ratio * ang_ratio;
+	const float ang_f = fma(uintBitsToFloat(0x3f666666u), clamp(fma(ang_r2, ang_r2, abs(cb_660)), 0.0, 1.0), uintBitsToFloat(0x3dcccccdu));
+	const float conf_scaled = surf_conf * ang_f;
+
+	const uint frame_idx = uniform_buffers[0].d[cb0 + 177u];
+	const float cb_504 = load_cb_f(cb0, 126u);
+	const float cb_512 = load_cb_f(cb0, 128u);
+	const uint cb_728 = uniform_buffers[0].d[cb0 + 182u];
+	const uint use_disocc_d = uniform_buffers[0].d[cb0 + 180u];
+	const uint parity = (frame_idx ^ uint(px) ^ uint(py)) & 1u;
+
+	float hlen_d = prev_hlen;
+	if (1.0 > flushf(conf_scaled)) {
+		hlen_d = gmax(1.0, sqrt(flushf(conf_scaled)) * hlen_d);
+	}
+	if (cb_728 != 0u) {
+		hlen_d = 1.0;
+	}
+	hlen_d = gmin(hlen_d, 1.0 + gmax(cb_512, cb_504));
+
+	float alpha_d0 = 1.0;
+	float alpha_d1 = 1.0;
+	if (0.0 < flushf(surf_valid)) {
+		float max_d0 = cb_512;
+		float max_d1 = load_cb_f(cb0, 129u);
+		if (use_disocc_d != 0u) {
+			float dm = texelFetch(image_3[16], pcoord, 0).x;
+			max_d0 *= dm;
+			max_d1 *= dm;
+		}
+		float inv_h = 1.0 / flushf(hlen_d);
+		alpha_d0 = gmax(1.0 / flushf(1.0 + max_d0), inv_h);
+		alpha_d1 = gmax(inv_h, 1.0 / flushf(1.0 + max_d1));
+	}
+
+	const uint cb_712 = uniform_buffers[0].d[cb0 + 178u];
+	if (cb_712 != 2u && cb_712 != parity && 1.0 < flushf(hlen_d)) {
+		float k = 1.0 - load_cb_f(cb0, 168u);
+		alpha_d0 *= k;
+		alpha_d1 *= k;
+	}
+
+	const vec3 out_d0_rgb = fma(cur_spec_raw - hist_diff_0.rgb, vec3(alpha_d0), hist_diff_0.rgb);
+	const float out_d0_a  = fma(spec_luma2 - hist_diff_0.a, alpha_d0, hist_diff_0.a);
+	const vec3 out_d1_rgb = fma(cur_spec_raw - hist_diff_1, vec3(alpha_d1), hist_diff_1);
+
+	const bool d0_bad = is_nonfinite(out_d0_rgb.r) || is_nonfinite(out_d0_rgb.g)
+		|| is_nonfinite(out_d0_rgb.b) || is_nonfinite(out_d0_a);
+	const bool d1_bad = is_nonfinite(out_d1_rgb.r) || is_nonfinite(out_d1_rgb.g) || is_nonfinite(out_d1_rgb.b);
+
+	imageStore(image_31[0], pcoord, d0_bad ? vec4(0.0) : vec4(out_d0_rgb, out_d0_a));
+	imageStore(image_31[1], pcoord, d1_bad ? vec4(0.0) : vec4(out_d1_rgb, 0.0));
+	imageStore(image_31[2], pcoord, vec4(uintBitsToFloat(0x3b808081u) * hlen_d, 0.0, 0.0, 0.0));
+
+	// 0x1a74..0x2268: virtual-motion specular reprojection (curvature estimation + virtual point projection).
+	float max_s0 = cb_504;
+	float max_s1 = load_cb_f(cb0, 127u);
+	if (use_disocc_d != 0u) {
+		float sm = texelFetch(image_3[17], pcoord, 0).x;
+		max_s0 *= sm;
+		max_s1 *= sm;
+	}
+	const float hlen_s0 = gmin(max_s0, hlen_d);
+	const float hlen_s1 = gmin(max_s1, hlen_d);
+	const float min_hit_clmp = (flushf(BIG_HIT) == flushf(min_hit)) ? 0.0 : min_hit;
+
+	const float inv_sp = 1.0 / flushf(gmax(uintBitsToFloat(0x3b800000u), speed_b));
+	const vec2 step_dir = (res_f * inv_sp) * (uv_ref_a - uv_proj_cur);
+
+	// Plane-intersected neighbor positions along +x and +y for local surface curvature (0x1ad8..0x1f00).
+	vec3 ray_x = reconstruct_pos(cb0, 68u, true, fma(2.0, uv_c.x + inv_w_f, -1.0), ndc_c.y, 1.0);
+	vec3 dir_x = is_persp ? (-normalize(ray_x)) : load_cb_v3(cb0, 76u);
+	vec3 o_x = is_persp ? vec3(0.0) : ray_x;
+	float t_x = dot(N_c, P_c - o_x) * (1.0 / flushf(dot(N_c, dir_x)));
+	vec3 P_dx = o_x + t_x * dir_x;
+
+	vec3 ray_y = reconstruct_pos(cb0, 68u, true, ndc_c.x, fma(2.0, uv_c.y + inv_h_f, -1.0), 1.0);
+	vec3 dir_y = is_persp ? (-normalize(ray_y)) : load_cb_v3(cb0, 76u);
+	vec3 o_y = is_persp ? vec3(0.0) : ray_y;
+	float t_y = dot(N_c, P_c - o_y) * (1.0 / flushf(dot(N_c, dir_y)));
+	vec3 P_dy = o_y + t_y * dir_y;
+
+	// 4x4 Bayer jittered probe distance for curvature estimation (0x1d64..0x1ef8).
+	const uint b_bit = (uint(px) >> 1u) & 1u;
+	const uint b_sh = ((uint(py) & 3u) + ((uint(px) << 2u) & 4u)) << 2u;
+	const uint b_tbl = (0x7b48f3c0u + 0xde21de22u * b_bit) >> b_sh;
+	uint f_rev = ((frame_idx & 10u) >> 1u) | ((frame_idx << 1u) & 10u);
+	f_rev = ((f_rev & 12u) >> 2u) | ((f_rev << 2u) & 12u);
+	const uint bayer = (b_tbl + f_rev) & 15u;
+	const float probe_dist = fma(float(bayer) * (load_cb_f(cb0, 167u) * min_speed), uintBitsToFloat(0x3d800000u), min_speed);
+
+	const vec2 w_xy_abs = vec2(uintBitsToFloat(0x3b800000u)) + abs(step_dir);
+	const float inv_wxy = 1.0 / flushf(w_xy_abs.x + w_xy_abs.y);
+	const vec2 w_xy = w_xy_abs * inv_wxy;
+
+	// Blend neighbor normals from LDS (+1,0) and (0,+1) with w_xy.
+	const vec3 n_px = sh_tile[(ly + 1u) * 10u + (lx + 2u)].xyz;
+	const vec3 n_py = sh_tile[(ly + 2u) * 10u + (lx + 1u)].xyz;
+	vec3 P_probe = P_dx * w_xy.x + P_dy * w_xy.y;
+	vec3 N_probe = normalize(n_px * w_xy.x + n_py * w_xy.y);
+
+	const vec2 probe_uv_raw = uv_c + probe_dist * (vec2(inv_w_f, inv_h_f) * step_dir);
+	const vec2 probe_uv = (floor(res_f * probe_uv_raw) + 0.5) * vec2(inv_w_f, inv_h_f);
+	if (probe_uv.x > 0.0 && probe_uv.x < 1.0 && probe_uv.y > 0.0 && probe_uv.y < 1.0 && probe_dist > 1.0) {
+		const vec2 sc_uv = vec2(load_cb_f(cb0, 104u), load_cb_f(cb0, 105u));
+		const vec2 px_uv = vec2(load_cb_f(cb0, 108u), load_cb_f(cb0, 109u));
+		const vec2 samp_uv = vec2(
+			gmin(sc_uv.x * probe_uv.x, fma(-0.5, px_uv.x, sc_uv.x)),
+			gmin(sc_uv.y * probe_uv.y, fma(-0.5, px_uv.y, sc_uv.y))
+		);
+		const float z_p = abs(depth_scale * textureLod(sampler2D(image_3[3], samplers[0]), samp_uv, 0.0).x);
+		const vec2 p_ndc = fma(vec2(2.0), probe_uv, vec2(-1.0));
+		const vec3 P_p = reconstruct_pos(cb0, 68u, is_persp, p_ndc.x, p_ndc.y, z_p);
+		const float rel_dz = abs(z_p - abs_z) * (1.0 / flushf(gmax(abs_z, z_p)));
+		if (uintBitsToFloat(0x3dcccccdu) > flushf(rel_dz)) {
+			P_probe = P_p;
+			N_probe = decode_oct_norm(textureLod(sampler2D(image_3[1], samplers[0]), samp_uv, 0.0).xy);
+		}
+	}
+
+	const vec3 dp_curv = P_probe - P_c;
+	const float curv = dot(dp_curv, N_probe - N_c) * (1.0 / flushf(gmax(EPS_TINY, dot(dp_curv, dp_curv))));
+	const float curv2 = 2.0 * curv;
+	const float virt_hit = min_hit_clmp * (1.0 / flushf(fma(min_hit_clmp, curv2, 1.0)));
+	const vec3 P_virt = fma(V_c, vec3(virt_hit), P_prev);
+	const vec2 virt_uv_proj = project_to_uv(cb0, 16u, P_virt);
+	const bool flat_mat = (flushf(load_cb_f(cb0, 132u)) == flushf(mat3_c));
+	const vec2 virt_uv = flat_mat ? prev_uv : virt_uv_proj;
+
+	// 0x226c..0x2860: 4-corner virtual-motion disocclusion check via textureGather on image_3[8] & image_3[7].
+	const vec2 v_pos = vec2(fma(prev_rect.x, virt_uv.x, prev_jitter.x), fma(prev_rect.y, virt_uv.y, -prev_jitter.y));
+	const vec2 v_flr = floor(v_pos - 0.5);
+	const vec2 v_frc = fract(v_pos - 0.5);
+	const vec2 v_g_uv = (v_flr + 1.0) * prev_rect.zw;
+	const float inv_pw = 1.0 / flushf(prev_rect.x);
+	const float inv_ph = 1.0 / flushf(prev_rect.y);
+
+	const vec4 v_gz = textureGather(sampler2D(image_3[8], samplers[0]), v_g_uv, 0);
+	const vec4 v_gm = textureGather(sampler2D(image_3[7], samplers[0]), v_g_uv, 0);
+	const float v_z_th = (is_persp ? abs_z : 1.0) * disocc_thresh;
+
+	const float v_vx0 = (flushf(prev_rect.x) > flushf(v_flr.x) && 0.0 <= flushf(v_flr.x)) ? 1.0 : 0.0;
+	const float v_vx1 = (flushf(prev_rect.x) > flushf(v_flr.x + 1.0) && -1.0 <= flushf(v_flr.x)) ? 1.0 : 0.0;
+	const float v_vy0 = (flushf(prev_rect.y) > flushf(v_flr.y) && 0.0 <= flushf(v_flr.y)) ? 1.0 : 0.0;
+	const float v_vy1 = (flushf(prev_rect.y) > flushf(v_flr.y + 1.0) && -1.0 <= flushf(v_flr.y)) ? 1.0 : 0.0;
+
+	const vec3 P_c_m_cam = P_c - cam_delta;
+	const float nx0 = fma(2.0, v_flr.x * inv_pw, inv_pw) - 1.0;
+	const float nx1 = fma(2.0, float(cvt_i32_f32(v_flr.x) + 1) * inv_pw, inv_pw) - 1.0;
+	const float ny0 = fma(2.0, v_flr.y * inv_ph, inv_ph) - 1.0;
+	const float ny1 = fma(2.0, float(cvt_i32_f32(v_flr.y) + 1) * inv_ph, inv_ph) - 1.0;
+
+	const float mat_s_c = gmax(load_cb_f(cb0, 175u), mat3_c);
+	const float mat_s_flr = load_cb_f(cb0, 175u);
+
+	const float pd00 = abs(dot(N_c, P_c_m_cam - reconstruct_pos(cb0, 80u, is_persp, nx0, ny0, abs(depth_scale * v_gz.w))));
+	const float pd10 = abs(dot(N_c, P_c_m_cam - reconstruct_pos(cb0, 80u, is_persp, nx1, ny0, abs(depth_scale * v_gz.z))));
+	const float pd01 = abs(dot(N_c, P_c_m_cam - reconstruct_pos(cb0, 80u, is_persp, nx0, ny1, abs(depth_scale * v_gz.x))));
+	const float pd11 = abs(dot(N_c, P_c_m_cam - reconstruct_pos(cb0, 80u, is_persp, nx1, ny1, abs(depth_scale * v_gz.y))));
+
+	const float vb00 = (flushf(mat_s_c) == flushf(gmax(mat_s_flr, 255.0 * v_gm.w)) && !(flushf(pd00) > flushf(fma(v_vx0 * v_vy0, v_z_th, NEG_EPS_1E6)))) ? 1.0 : 0.0;
+	const float vb10 = (flushf(mat_s_c) == flushf(gmax(mat_s_flr, 255.0 * v_gm.z)) && !(flushf(pd10) > flushf(fma(v_vy0 * v_vx1, v_z_th, NEG_EPS_1E6)))) ? 1.0 : 0.0;
+	const float vb01 = (flushf(mat_s_c) == flushf(gmax(mat_s_flr, 255.0 * v_gm.x)) && !(flushf(pd01) > flushf(fma(v_vx0 * v_vy1, v_z_th, NEG_EPS_1E6)))) ? 1.0 : 0.0;
+	const float vb11 = (flushf(mat_s_c) == flushf(gmax(mat_s_flr, 255.0 * v_gm.y)) && !(flushf(pd11) > flushf(fma(v_vx1 * v_vy1, v_z_th, NEG_EPS_1E6)))) ? 1.0 : 0.0;
+
+	const bool v_any = (vb00 != 0.0) || (vb10 != 0.0) || (vb01 != 0.0) || (vb11 != 0.0);
+	const bool v_all = (vb00 != 0.0) && (vb10 != 0.0) && (vb01 != 0.0) && (vb11 != 0.0);
+
+	// 0x2860..0x2cb8: sample virtual-motion specular history (image_3[11], [15], [9], [13]).
+	vec4 hist_spec_v0 = vec4(0.0);
+	vec4 hist_spec_v1 = vec4(0.0);
+	float prev_hit_v = depth_thresh;
+	vec3 v_prev_n_rot = N_c;
+	float v_prev_rough = 0.0;
+
+	if (v_any) {
+		const vec2 v_omf = clamp(1.0 - v_frc, 0.0, 1.0);
+		const vec4 bil_w_v = vec4(
+			(vb00 * v_omf.x) * v_omf.y,
+			(v_frc.x * vb10) * v_omf.y,
+			(v_frc.y * vb01) * v_omf.x,
+			(v_frc.x * v_frc.y) * vb11
+		);
+		const Filter5Tap ft_v = build_5tap(v_pos, v_flr, v_frc, prev_rect.zw, bil_w_v, v_all && (flushf(surf_valid) == 2.0));
+		hist_spec_v0 = gmax(vec4(0.0), sample_5tap_rgba(image_3[11], ft_v));
+		hist_spec_v1 = gmax(vec4(0.0), sample_5tap_rgba(image_3[15], ft_v));
+
+		const vec2 v_samp_uv = vec2(virt_uv.x * (prev_rect.x * prev_rect.z), virt_uv.y * (prev_rect.y * prev_rect.w));
+		const vec4 v_pn = textureLod(sampler2D(image_3[9], samplers[1]), v_samp_uv, 0.0);
+		prev_hit_v = gmax(uintBitsToFloat(0x3a83126fu), textureLod(sampler2D(image_3[13], samplers[1]), v_samp_uv, 0.0).x);
+		v_prev_n_rot = decode_and_rotate_prev_normal(cb0, v_pn.rgb);
+		v_prev_rough = v_pn.w;
+	}
+
+	// 0x2cbc..0x3764: virtual vs surface specular motion confidence, parallax & curvature probe blending.
+	const vec2 d_uv_vs = virt_uv - prev_uv;
+	const vec2 d_px_vs = res_f * d_uv_vs;
+	const float vs_px_dist = sqrt(flushf(fma(d_px_vs.y, d_px_vs.y, d_px_vs.x * d_px_vs.x)));
+	const float vs_uv_inv = inversesqrt(flushf(gmax(EPS_TINY, dot(d_uv_vs, d_uv_vs))));
+	const vec2 probe_step = vec2(vs_uv_inv * inv_pw * d_uv_vs.x, vs_uv_inv * inv_ph * d_uv_vs.y);
+	const float probe_rad = fma(0.5, vs_px_dist, clamp(10.0 * vs_px_dist, 0.0, 1.0));
+	const vec2 p1_uv = virt_uv + probe_step * probe_rad;
+	const vec2 p2_uv = virt_uv + probe_step * (2.0 * probe_rad);
+	const vec2 uv_to_samp = vec2(prev_rect.x * prev_rect.z, prev_rect.y * prev_rect.w);
+
+	const vec4 probe1 = textureLod(sampler2D(image_3[9], samplers[1]), p1_uv * uv_to_samp, 0.0);
+	const vec4 probe2 = textureLod(sampler2D(image_3[9], samplers[1]), p2_uv * uv_to_samp, 0.0);
+
+	const float eff_r_clmp = clamp(gmax(0.0, eff_rough), 0.0, 1.0);
+	const float eff_r2 = eff_r_clmp * eff_r_clmp;
+	const float lobe_arg = uintBitsToFloat(0x403fffcdu) * eff_r2;
+	const float lobe_ang = gmax(MIN_ANG, fast_atan_pos(lobe_arg));
+	const float inv_lobe_ang = 1.0 / flushf(lobe_ang);
+
+	const float curv_ang_arg = abs(curv * z_scale) * gmax(1.0, vs_px_dist * (1.0 / flushf(gmax(uintBitsToFloat(0x3c23d70au), abs(ndotv)))));
+	const float curv_ang = fast_atan_pos(curv_ang_arg);
+
+	const float cb_540 = load_cb_f(cb0, 135u);
+	const float r_sigma_den = fma(uintBitsToFloat(0x3f7d70a4u), fma(cb_540, fma(-r2_c, r2_c, r2_c), r2_c * r2_c), uintBitsToFloat(0x3c23d70au));
+	const float r_inv_s = 1.0 / flushf(r_sigma_den);
+	const float r_neg_b = r_inv_s * (-r2_c);
+
+	const float fresnel_term = exp2(flushf(uintBitsToFloat(0x412dd6a1u) * log2(flushf(clamp(gmax(0.0, 1.0 - abs(ndotv)), 0.0, 1.0)))));
+	const float rough_dom_l = uintBitsToFloat(0x3e53da36u) * log2(flushf(fma(uintBitsToFloat(0xc21c02f8u), eff_r_clmp, uintBitsToFloat(0x421da560u))));
+	const float rough_dom = clamp(fma(-rough_dom_l, fresnel_term, rough_dom_l + fresnel_term), 0.0, 1.0);
+
+	const float nd_vp = dot(N_c, v_prev_n_rot);
+	const float ang_vp = fma(SQRT2, sqrt(flushf(clamp(1.0 - nd_vp, 0.0, 1.0))), -curv_ang);
+	const float w_ang_vp = smoothstep01(clamp(fma(inv_lobe_ang, -(NEG_MIN_ANG + ang_vp), 1.0), 0.0, 1.0));
+	const float w_ang_vp2 = smoothstep01(clamp(fma(uintBitsToFloat(0x3f8e38e4u), w_ang_vp, uintBitsToFloat(0xbd638e3au)), 0.0, 1.0));
+
+	const float r_vp_diff = smoothstep01(gmed3_01(-(-1.0 + abs(fma(v_prev_rough * v_prev_rough, r_inv_s, r_neg_b)))));
+	const float vs_px_clmp = clamp(gmax(0.0, vs_px_dist), 0.0, 1.0);
+	const float w_r_mix = fma(vs_px_clmp * r_vp_diff, 1.0, 1.0 - vs_px_clmp);
+	const float w_n_ok = (dot(avg_n.xy, v_prev_n_rot.xy) > (-v_prev_n_rot.z * avg_n.z)) ? 1.0 : 0.0;
+	const float v_base_conf = w_n_ok * ((v_all ? rough_dom : 0.0) * (is_persp ? 1.0 : 0.75));
+	const float v_conf_0 = (v_base_conf * (is_persp ? w_r_mix : 1.0)) * fma(w_ang_vp2, vs_px_clmp, 1.0 - vs_px_clmp);
+
+	float w_probe1 = 1.0;
+	if (p1_uv.x > 0.0 && p1_uv.x < 1.0 && p1_uv.y > 0.0 && p1_uv.y < 1.0) {
+		w_probe1 = eval_probe_weight(cb0, probe1.rgb, v_prev_n_rot, -2.0 * curv_ang, inv_lobe_ang);
+	}
+	float w_probe2 = 1.0;
+	if (p2_uv.x > 0.0 && p2_uv.x < 1.0 && p2_uv.y > 0.0 && p2_uv.y < 1.0) {
+		w_probe2 = eval_probe_weight(cb0, probe2.rgb, v_prev_n_rot, fma(-4.0, curv_ang, curv_ang), inv_lobe_ang);
+	}
+	const float w_p1_r = smoothstep01(gmed3_01(-(-1.0 + abs(fma(probe1.w * probe1.w, r_inv_s, r_neg_b)))));
+	const float w_p2_r = smoothstep01(gmed3_01(-(-1.0 + abs(fma(probe2.w * probe2.w, r_inv_s, r_neg_b)))));
+	const float w_pr_comb = is_persp ? fma(uintBitsToFloat(0x3f666666u), w_p1_r * w_p2_r, uintBitsToFloat(0x3dcccccdu)) : 1.0;
+	const float w_probes = fma(uintBitsToFloat(0x3f2b851fu), w_probe1 * w_probe2, uintBitsToFloat(0x3ea8f5c3u));
+
+	// Virtual-hit parallax & motion-difference confidence (0x31d8..0x3764).
+	const vec3 R_c = (V_c - N_c) - 2.0 * ndotv * N_c;
+	const float r_clmp = clamp(gmax(0.0, rough_c), 0.0, 1.0);
+	const float r_dom_l2 = uintBitsToFloat(0x3e53da36u) * log2(flushf(fma(uintBitsToFloat(0xc21c02f8u), r_clmp, uintBitsToFloat(0x421da560u))));
+	const float spec_dom = clamp(fma(-r_dom_l2, fresnel_term, r_dom_l2 + fresnel_term), 0.0, 1.0);
+	const vec3 dom_dir = normalize(fma(vec3(spec_dom), R_c, N_c));
+
+	const float sgn_z = (0.0 <= flushf(N_c.z)) ? 1.0 : -1.0;
+	const float inv_sz = 1.0 / flushf(sgn_z + N_c.z);
+	const vec3 T_b = vec3(fma(inv_sz * N_c.x, (0.0 <= flushf(N_c.z)) ? N_c.x : -N_c.x, -1.0),
+		(0.0 <= flushf(N_c.z)) ? (N_c.x * (inv_sz * N_c.y)) : -(N_c.x * (inv_sz * N_c.y)),
+		(0.0 <= flushf(N_c.z)) ? N_c.x : -N_c.x);
+	const vec3 B_b = vec3(N_c.x * (inv_sz * N_c.y),
+		fma(inv_sz * N_c.y, N_c.y, (0.0 <= flushf(N_c.z)) ? -1.0 : 1.0), N_c.y);
+
+	const float cam_dist = sqrt(flushf(dot(P_c, P_c)));
+	const float curv_pos = gmax(0.0, curv);
+	const float curv_den = 1.0 / flushf(fma(curv_pos, abs(ndotv) * cam_dist, 1.0));
+	const float spec_r_fade = inversesqrt(flushf(inversesqrt(flushf(eff_r_clmp))));
+	const float spec_r_mod = fma(spec_r_fade, -exp2(flushf(uintBitsToFloat(0xc3480000u) * toksvig_r2)), spec_r_fade);
+
+	// Virtual point motion displacement for hit_dist_v vs hit_dist_s.
+	const vec3 vh_vec = dom_dir * hist_spec_v1.a;
+	const float vh_n = dot(N_c, vh_vec);
+	const float vh_scale = curv_den * (1.0 / flushf(fma(-vh_n, curv2, -1.0)));
+	const vec3 vh_proj = vec3(dot(T_b, vh_vec) * vh_scale, dot(B_b, vh_vec) * vh_scale, (-vh_n) * vh_scale);
+	const vec3 vh_ray = (-V_c) * sqrt(flushf(dot(vh_proj, vh_proj)));
+	const float vh_w = spec_dom * clamp(1.0 / flushf((EPS_1E6 + hist_spec_v1.a) * inversesqrt(flushf(dot(vh_ray, vh_ray)))), 0.0, 1.0);
+	const vec3 P_vh = fma(P_c - P_prev, vec3(vh_w), P_prev) + spec_dom * (-vh_ray);
+	const vec2 uv_vh_raw = project_to_uv(cb0, 16u, P_vh);
+	const vec2 uv_vh = flat_mat ? prev_uv : uv_vh_raw;
+
+	const vec3 sh_vec = dom_dir * min_hit_clmp;
+	const float sh_n = dot(N_c, sh_vec);
+	const float sh_scale = curv_den * (1.0 / flushf(fma(-sh_n, curv2, -1.0)));
+	const vec3 sh_proj = vec3(dot(T_b, sh_vec) * sh_scale, dot(B_b, sh_vec) * sh_scale, (-sh_n) * sh_scale);
+	const vec3 sh_ray = (-V_c) * sqrt(flushf(dot(sh_proj, sh_proj)));
+	const float sh_w = spec_dom * clamp(1.0 / flushf((EPS_1E6 + min_hit_clmp) * inversesqrt(flushf(dot(sh_ray, sh_ray)))), 0.0, 1.0);
+	const vec3 P_sh = fma(P_c - P_prev, vec3(sh_w), P_prev) + spec_dom * (-sh_ray);
+
+	const float hit_s_lerp = fma(spec_r_mod, prev_hit_s - cur_diff_raw.w, cur_diff_raw.w);
+	const float h_s_eff = hit_s_lerp * (1.0 / flushf(fma(curv2, hit_s_lerp, 1.0)));
+	const float h_v_eff = prev_hit_v * (1.0 / flushf(fma(prev_hit_v, curv2, 1.0)));
+	const float hit_rel_diff = clamp(abs(h_s_eff - h_v_eff) * (1.0 / flushf(abs_z + gmax(h_s_eff, h_v_eff))) * fma(uintBitsToFloat(0xc1a00000u), spec_r_mod, uintBitsToFloat(0x41a00000u)), 0.0, 1.0);
+	const float hit_conf = fma(spec_r_mod, hit_rel_diff, 1.0 - hit_rel_diff);
+
+	const float view_ang = dot(prev_vdir, V_c);
+	const float lobe_tol = abs(ndotv) * lobe_ang * inversesqrt(flushf(clamp(1.0 + view_ang, 0.0, 1.0)));
+	const float lobe_s = clamp(fma(uintBitsToFloat(0xbfb504f3u) * load_cb_f(cb0, 167u), 1.0 / flushf(lobe_tol), 1.0), 0.0, 1.0);
+	const float surf_s_w = (0.0 < flushf(surf_valid) ? 1.0 : 0.0) * smoothstep01(lobe_s);
+
+	const float max_p_dist = gmax(sqrt(flushf(dot(P_sh, P_sh))), sqrt(flushf(dot(P_vh, P_vh))));
+	const float px_err = sqrt(flushf(dot(res_f * (uv_vh - virt_uv), res_f * (uv_vh - virt_uv))));
+	const float lobe_rad = fma(gmax(uintBitsToFloat(0x3fbfffe1u) * (r_clmp * r_clmp), 0.5 * inv_w_f) * (1.0 / flushf(cb_664 * fma(abs(cb_660), -max_p_dist, abs(cb_660) + max_p_dist))), gmin(hist_spec_v1.a, min_hit_clmp), 0.25);
+	const float hit_px_conf = hit_conf * smoothstep01(clamp((px_err - lobe_rad) * (1.0 / flushf(-lobe_rad)), 0.0, 1.0));
+
+	const float w_virt_blend = v_conf_0 * w_pr_comb * w_probes;
+	const float w_virt_raw = w_probes * fma(uintBitsToFloat(0x3f666666u), w_r_mix, uintBitsToFloat(0x3dcccccdu));
+
+	float alpha_s0 = gmax(1.0 / flushf(1.0 + hlen_s0), 1.0 - surf_s_w);
+	float alpha_s1 = gmax(1.0 / flushf(1.0 + hlen_s1), alpha_s0);
+	float alpha_v0 = gmax(1.0 / flushf(1.0 + hlen_s0), fma(-w_virt_raw, hit_px_conf, 1.0));
+	float alpha_v1 = gmax(1.0 / flushf(1.0 + hlen_s1), fma(-w_virt_raw, hit_px_conf, 1.0));
+	float alpha_v_hit = gmax(1.0 / flushf(1.0 + hlen_s0), 1.0 - w_virt_raw);
+
+	const uint cb_716 = uniform_buffers[0].d[cb0 + 179u];
+	const bool spec_cb_skip = (cb_716 != 2u) && (cb_716 != parity) && (0.5 > flushf(max_speed));
+	if (spec_cb_skip) {
+		float c672 = load_cb_f(cb0, 168u);
+		float ks = fma((0.0 < flushf(surf_valid) ? 1.0 : 0.0), -c672, 1.0);
+		alpha_s0 *= ks;
+		alpha_s1 *= ks;
+		float kv = 1.0 - (v_all ? c672 : 0.0);
+		alpha_v0 *= kv;
+		alpha_v1 *= kv;
+		alpha_v_hit *= kv;
+	}
+
+	// 0x3798..0x39ec: blend surface & virtual specular histories, sanitize, and write image_31[3..6].
+	const float alpha_s_hit = gmax(uintBitsToFloat(0x3dcccccdu), alpha_s0);
+	const float alpha_v_hit2 = gmax(uintBitsToFloat(0x3dcccccdu), alpha_v0);
+
+	vec3 s0_rgb = fma(cur_diff_raw.rgb - hist_spec_s0.rgb, vec3(alpha_s0), hist_spec_s0.rgb);
+	float s0_a  = fma(diff_luma2 - hist_spec_s0.a, alpha_s0, hist_spec_s0.a);
+	vec3 s1_rgb = fma(cur_diff_raw.rgb - hist_spec_s1, vec3(alpha_s1), hist_spec_s1);
+	float s_hit = fma(cur_diff_raw.w - prev_hit_s, alpha_s_hit, prev_hit_s);
+
+	vec3 v0_rgb = fma(cur_diff_raw.rgb - hist_spec_v0.rgb, vec3(alpha_v_hit), hist_spec_v0.rgb);
+	float v0_a  = fma(diff_luma2 - hist_spec_v0.a, alpha_v_hit, hist_spec_v0.a);
+	vec3 v1_rgb = fma(cur_diff_raw.rgb - hist_spec_v1.rgb, vec3(alpha_v1), hist_spec_v1.rgb);
+	float v_hit = fma(cur_diff_raw.w - prev_hit_v, alpha_v_hit2, prev_hit_v);
+
+	const float v_mix = w_virt_blend * clamp(w_virt_raw * (1.0 / flushf(EPS_1E6 + surf_s_w)), 0.0, 1.0);
+	const vec3 out_s0_rgb = fma(v0_rgb - s0_rgb, vec3(v_mix), s0_rgb);
+	float out_s0_a = fma(v0_a - s0_a, v_mix, s0_a);
+	const vec3 out_s1_rgb = fma(v1_rgb - s1_rgb, vec3(v_mix), s1_rgb);
+	const float out_s_hit = fma(v_hit - s_hit, v_mix, s_hit);
+	const float out_s_conf = fma(w_virt_raw - surf_s_w, v_mix, surf_s_w);
+
+	if (flushf(out_s0_a) == 0.0) {
+		float c544 = load_cb_f(cb0, 136u);
+		out_s0_a = fma(-out_s_conf, c544, c544);
+	}
+
+	const bool s0_bad = is_nonfinite(out_s0_rgb.r) || is_nonfinite(out_s0_rgb.g)
+		|| is_nonfinite(out_s0_rgb.b) || is_nonfinite(out_s0_a);
+	const bool s1_bad = is_nonfinite(out_s1_rgb.r) || is_nonfinite(out_s1_rgb.g) || is_nonfinite(out_s1_rgb.b);
+
+	imageStore(image_31[3], pcoord, s0_bad ? vec4(0.0) : vec4(out_s0_rgb, out_s0_a));
+	imageStore(image_31[4], pcoord, s1_bad ? vec4(0.0) : vec4(out_s1_rgb, 0.0));
+	imageStore(image_31[5], pcoord, vec4(out_s_hit, 0.0, 0.0, 0.0));
+	imageStore(image_31[6], pcoord, vec4(out_s_conf, 0.0, 0.0, 0.0));
+}

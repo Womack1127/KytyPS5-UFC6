@@ -1,0 +1,1379 @@
+#version 460
+// Hand-written native-32 GLSL compute shader replacement for UFC 6 shader 5f131363b01fe111
+// (PS5 Pro / Trinity BVH8 Ray-Traced Soft Shadow & Transmission Pass) - Turn 2 Register Diet.
+//
+// Target: NVIDIA RTX 3090 (Ampere, warp size 32, 64K regs/SM, Vulkan 1.3)
+// Compile: glslang --target-env vulkan1.3 -V 5f131363b01fe111.comp -o 5f131363b01fe111.spv
+// Target runtime translation hashes: cc42294f210caceb (rt01 OFF) / 44e10e982b9ce3e8 (rt01 ON)
+//
+// Interface parity verified 1-to-1 against shaders/spv_5f131363b01fe111_r734.spvasm:
+//   - LocalSize 8x4x1 (32 threads/WG, native 1 warp/CTA)
+//   - Descriptor Set 0 bindings:
+//       binding 0:  buffers[4]     (SSBO, std430)
+//       binding 3:  image_3[4]     (sampled 2D images, fetched via texelFetch)
+//       binding 51: bda_pagetable  (SSBO, uint64_t[])
+//       binding 52: fault_buffer   (SSBO, uint[])
+//       binding 53: flattened_srt  (SSBO, uint[])
+//       binding 54: shader_data    (SSBO, uint[])
+//   - Float controls: SignedZeroInfNanPreserve 32
+//   - KYTY_GPU_DIRTY_TRACK: OpAtomicOr via shader_data.d[12..13], entry 0 (+0) & entry 3 (+48)
+//   - KYTY_DEBUG_LOOP_GUARD_TIGHT: 256 traversal iterations max + bda_fault_seen early exit
+
+#extension GL_EXT_spirv_intrinsics : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_samplerless_texture_functions : require
+#extension GL_KHR_shader_subgroup_vote : require
+#extension GL_KHR_shader_subgroup_ballot : require
+#extension GL_EXT_control_flow_attributes : require
+
+layout(local_size_x = 8, local_size_y = 4, local_size_z = 1) in;
+
+// Match spv_5f131363b01fe111_r734.spvasm L7, L14, L18: SignedZeroInfNanPreserve 32 (4461, cap 4466).
+spirv_execution_mode(extensions = ["SPV_KHR_float_controls"], capabilities = [4466], 4461, 32);
+
+// GLSL.std.450 NMin (id 79) and NMax (id 80) for RDNA2/3 V_MIN_F32 / V_MAX_F32 NaN semantics.
+spirv_instruction(set = "GLSL.std.450", id = 79) float nmin(float a, float b);
+spirv_instruction(set = "GLSL.std.450", id = 80) float nmax(float a, float b);
+
+// Exact descriptor interface (spvasm L48-62, L215-236).
+layout(set = 0, binding = 0, std430) buffer Buf { uint d[]; } buffers[4];
+layout(set = 0, binding = 3) uniform texture2D image_3[4];
+layout(set = 0, binding = 51, std430) readonly buffer BdaPageTable { uint64_t pt[]; } bda_pagetable;
+layout(set = 0, binding = 52, std430) buffer FaultBuffer { uint fb[]; } fault_buffer;
+layout(set = 0, binding = 53, std430) readonly buffer FlattenedSrt { uint d[]; } flattened_srt;
+layout(set = 0, binding = 54, std430) readonly buffer ShaderData { uint d[]; } shader_data;
+
+// PhysicalStorageBuffer pointer types (spvasm L291, L473).
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer PtrU32 { uint v; };
+layout(buffer_reference, std430, buffer_reference_align = 16) buffer PtrUVec4 { uvec4 v; };
+
+// Zero-bank-conflict per-lane LDS (3072 B/WG total -> 32 WGs/SM fits within 100 KB SMEM):
+//   lds_bvh_stack[16][32]: 2048 B circular BVH8 stack
+//   lds_scratch[8][32]:    1024 B cold per-ray state:
+//     [0..2] = tlas_org.xyz, [3..5] = tlas_dir.xyz,
+//     [6]    = ray_tmin,     [7]    = back_trans ? ray_len_v33 : shadow_strength
+shared uint lds_bvh_stack[16][32];
+shared uint lds_scratch[8][32];
+
+const uint BCAP = 2147483392u; // 0x7fffff00 (spvasm L350)
+const float TWO_PI = uintBitsToFloat(0x40c90fdbu); // 6.28318548 (spvasm L423)
+const float INV65535 = uintBitsToFloat(0x37800080u); // 1.52590219e-5 (spvasm L422)
+const float NEG2_INV65535 = uintBitsToFloat(0xb8000080u); // -3.05180438e-5 (spvasm L426)
+const float FLT_MIN_NORM = uintBitsToFloat(0x00800000u); // 1.17549435e-38 (spvasm L358)
+const float POS_INF = uintBitsToFloat(0x7f800000u);
+
+uint bda_fault_seen = 0u;
+
+// =============================================================================
+// BDA page-table translation (exact match to spvasm L479-513 %get_bda_pointer)
+// =============================================================================
+uint64_t get_bda_pointer(uint64_t va) {
+	const bool high = va >= 8796093022208ul; // 0x80000000000
+	const uint64_t adj = high ? (va - 7696581394432ul) : va; // - 0x70000000000
+	const uint64_t page64 = adj >> 14u;
+	const uint page = uint(page64);
+	const bool in_range = (high || (va < 1099511627776ul)) && (page64 < 100663296ul);
+	const uint64_t base = bda_pagetable.pt[in_range ? page : 0u];
+	const bool mapped = (base != 0ul);
+	if (in_range && !mapped) {
+		atomicOr(fault_buffer.fb[page >> 5u], 1u << (page & 31u));
+		bda_fault_seen = 1u;
+	}
+	return (in_range && mapped) ? (base + (va & 16383ul)) : 0ul;
+}
+
+uint bda_load_u32(uint64_t va) {
+	const uint64_t ptr = get_bda_pointer(va);
+	return (ptr != 0ul) ? PtrU32(ptr).v : 0u;
+}
+
+// =============================================================================
+// KYTY_GPU_DIRTY_TRACK (exact match to spvasm L2461-2470, L8672-9100)
+// =============================================================================
+void markStoreEntry(uvec4 e, uint dw_idx, uint buf_len) {
+	if (dw_idx >= buf_len) return;
+	const uint off = e.z + (dw_idx << 2u);
+	const uint64_t bm = uint64_t(e.x) | (uint64_t(e.y) << 32u);
+	if (bm == 0ul || off >= e.w) return;
+	const uint bit = 1u << ((off >> 2u) & 31u);
+	PtrU32 word = PtrU32(bm + uint64_t((off >> 7u) << 2u));
+	if ((word.v & bit) != bit) atomicOr(word.v, bit);
+}
+
+// =============================================================================
+// Buffer & RDNA float helpers
+// =============================================================================
+uint bidx(uint raw_b, uint base_b) {
+	return min((raw_b >= base_b) ? raw_b : BCAP, BCAP) >> 2u;
+}
+
+float flushf(float x) {
+	const uint u = floatBitsToUint(x);
+	return uintBitsToFloat((u & 0x7f800000u) == 0u ? (u & 0x80000000u) : u);
+}
+
+bool isFiniteF32(float x) {
+	return (floatBitsToUint(x) & 0x7f800000u) != 0x7f800000u;
+}
+
+float gmin(float a, float b) {
+	const uint ua = floatBitsToUint(a), ub = floatBitsToUint(b);
+	return ((ua | ub) & 0x7fffffffu) == 0u ? uintBitsToFloat(ua | ub) : nmin(a, b);
+}
+
+float gmax(float a, float b) {
+	const uint ua = floatBitsToUint(a), ub = floatBitsToUint(b);
+	return ((ua | ub) & 0x7fffffffu) == 0u ? uintBitsToFloat(ua & ub) : nmax(a, b);
+}
+
+uint f32_to_u32_sat(float x) {
+	if (isnan(x) || x <= 0.0) return 0u;
+	if (x >= 4294967296.0) return 0xffffffffu;
+	return uint(trunc(x));
+}
+
+int f32_to_i32_sat(float x) {
+	if (isnan(x)) return 0;
+	if (x <= -2147483648.0) return -2147483648;
+	if (x >= 2147483648.0) return 2147483647;
+	return int(trunc(x));
+}
+
+float rdna_cos(float turns) {
+	return cos(fract(turns) * TWO_PI);
+}
+
+float rdna_sin(float turns) {
+	const float arg = ((floatBitsToUint(turns) & 0x7fffffffu) == 0u) ? turns : fract(turns);
+	return sin(arg * TWO_PI);
+}
+
+// Uniform TLAS address/enc helpers (reloaded only on rare TLAS restore / overflow / hit resolve).
+uint64_t load_tlas_addr() {
+	const uint a0 = subgroupBroadcastFirst(flattened_srt.d[48]);
+	const uint a1 = subgroupBroadcastFirst(flattened_srt.d[49]);
+	const uint b0 = subgroupBroadcastFirst(flattened_srt.d[63]);
+	const uint b1 = subgroupBroadcastFirst(flattened_srt.d[64]);
+	return (uint64_t(a0) | (uint64_t(a1) << 32u)) + (uint64_t(b0) | (uint64_t(b1) << 32u));
+}
+
+uint64_t load_tlas_enc() {
+	return (load_tlas_addr() >> 3u) | (1ul << 54u);
+}
+
+// =============================================================================
+// BVH8 compressed-box 18-bit shared-exponent decompression
+// (exact match to spirvEmitterTrinityBvh.cpp L219-239 & spvasm L673-715)
+// =============================================================================
+float trinity_shared_exponent(uint exponent, uint packed, bool is_min) {
+	const bool negative = (packed & 0x20000u) != 0u;
+	const uint mantissa = packed & 0x1ffffu;
+	const bool outward = (negative == is_min);
+	const bool nonzero = (mantissa != 0u);
+	const uint highest = uint(findMSB(mantissa));
+	const uint shift = min(16u - highest, exponent);
+	const uint decoded_exp = nonzero
+		? (exponent - shift)
+		: ((outward && exponent > 17u) ? (exponent - 17u) : 0u);
+	const uint amount = 7u + (nonzero ? shift : 0u);
+	const uint trail = (outward && decoded_exp != 255u) ? ((1u << amount) - 1u) : 0u;
+	const uint fraction = nonzero
+		? (((mantissa << amount) | trail) & 0x7fffffu)
+		: (outward ? 0x7fffffu : 0u);
+	return uintBitsToFloat(fraction | (decoded_exp << 23u) | (negative ? 0x80000000u : 0u));
+}
+
+// =============================================================================
+// BVH8 watertight Woop/Benthin/Wald triangle intersection (streaming vertices)
+// (exact match to spvasm L716-1090 & spirvEmitterTrinityBvh.cpp L125-179)
+// Returns uvec2(t_num_bits, det_bits); barycentrics r2/r3 are dead in this pass.
+// =============================================================================
+uvec2 trinity_triangle_stream(uint64_t first_ptr, uint slot, uint flag_word,
+                              uint flags, vec3 org, vec3 dir) {
+	const uint tri_flags = flag_word >> (slot << 3u);
+	const bool procedural = (tri_flags & 64u) != 0u;
+
+	uint r0 = 0u, r1 = 0x3f800000u;
+
+	if (!procedural) {
+		// Dominant axis permutation (spvasm L828-853).
+		const float ax = abs(dir.x), ay = abs(dir.y), az = abs(dir.z);
+		const bool xy = ax < ay;
+		const bool xz = (xy ? ay : ax) < az;
+
+		const float ox = xz ? org.x : (xy ? org.z : org.y);
+		const float oy = xz ? org.y : (xy ? org.x : org.z);
+		const float oz = xz ? org.z : (xy ? org.y : org.x);
+
+		const float dx = xz ? dir.x : (xy ? dir.z : dir.y);
+		const float dy = xz ? dir.y : (xy ? dir.x : dir.z);
+		const float dz = xz ? dir.z : (xy ? dir.y : dir.x);
+
+		// Stream vertex 0 (slot * 12B) -> compute u0, v0, a0z, drop p0.
+		const uint64_t v0_ptr = first_ptr + uint64_t(slot * 12u);
+		const float p0x = uintBitsToFloat(PtrU32(v0_ptr).v);
+		const float p0y = uintBitsToFloat(PtrU32(v0_ptr + 4ul).v);
+		const float p0z = uintBitsToFloat(PtrU32(v0_ptr + 8ul).v);
+		const float a0x = (xz ? p0x : (xy ? p0z : p0y)) - ox;
+		const float a0y = (xz ? p0y : (xy ? p0x : p0z)) - oy;
+		const float a0z = (xz ? p0z : (xy ? p0y : p0x)) - oz;
+		precise float u0 = a0x * dz - dx * a0z;
+		precise float v0 = a0y * dz - dy * a0z;
+
+		// Stream vertex 1 ((slot == 0 ? 12 : 36)B) -> compute u1, v1, a1z, drop p1.
+		const uint64_t v1_ptr = first_ptr + uint64_t((slot == 0u) ? 12u : 36u);
+		const float p1x = uintBitsToFloat(PtrU32(v1_ptr).v);
+		const float p1y = uintBitsToFloat(PtrU32(v1_ptr + 4ul).v);
+		const float p1z = uintBitsToFloat(PtrU32(v1_ptr + 8ul).v);
+		const float a1x = (xz ? p1x : (xy ? p1z : p1y)) - ox;
+		const float a1y = (xz ? p1y : (xy ? p1x : p1z)) - oy;
+		const float a1z = (xz ? p1z : (xy ? p1y : p1x)) - oz;
+		precise float u1 = a1x * dz - dx * a1z;
+		precise float v1 = a1y * dz - dy * a1z;
+
+		// Stream vertex 2 (24B) -> compute u2, v2, a2z, drop p2.
+		const uint64_t v2_ptr = first_ptr + 24ul;
+		const float p2x = uintBitsToFloat(PtrU32(v2_ptr).v);
+		const float p2y = uintBitsToFloat(PtrU32(v2_ptr + 4ul).v);
+		const float p2z = uintBitsToFloat(PtrU32(v2_ptr + 8ul).v);
+		const float a2x = (xz ? p2x : (xy ? p2z : p2y)) - ox;
+		const float a2y = (xz ? p2y : (xy ? p2x : p2z)) - oy;
+		const float a2z = (xz ? p2z : (xy ? p2y : p2x)) - oz;
+		precise float u2 = a2x * dz - dx * a2z;
+		precise float v2 = a2y * dz - dy * a2z;
+
+		// 2D edge functions & depth (spvasm L893-911, NoContraction).
+		precise float e0 = u2 * v1 - v2 * u1;
+		precise float e1 = u0 * v2 - v0 * u2;
+		precise float e2 = u1 * v0 - v1 * u0;
+
+		precise float b0 = e0 * dz;
+		precise float b1 = e1 * dz;
+		precise float b2 = e2 * dz;
+
+		precise float t_num = (e0 * a0z + e1 * a1z) + e2 * a2z;
+		precise float det   = (b0 + b1) + b2;
+
+		const bool any_neg = (e0 < 0.0) || (e1 < 0.0) || (e2 < 0.0);
+		const bool any_pos = (e0 > 0.0) || (e1 > 0.0) || (e2 > 0.0);
+		const bool det_pos = det > 0.0;
+
+		bool miss = (any_neg && any_pos) || (det == 0.0) || isnan(t_num)
+			|| ((det_pos ? t_num : -t_num) < 0.0);
+
+		// Watertight edge tie-breaking rules (spvasm L934-972).
+		if (e0 == 0.0) {
+			const bool tie0 = (v1 == 0.0 && v2 == 0.0)
+				? (v0 > 0.0)
+				: (((v1 < 0.0) || (v1 == 0.0 && v2 > 0.0)) != det_pos);
+			miss = miss || tie0;
+		}
+		if (e1 == 0.0) {
+			const bool tie1 = (v2 == 0.0 && v0 == 0.0)
+				? (v1 > 0.0)
+				: (((v2 < 0.0) || (v2 == 0.0 && v0 > 0.0)) != det_pos);
+			miss = miss || tie1;
+		}
+		if (e2 == 0.0) {
+			const bool tie2 = (v0 == 0.0 && v1 == 0.0)
+				? (v2 > 0.0)
+				: (((v0 < 0.0) || (v0 == 0.0 && v1 > 0.0)) != det_pos);
+			miss = miss || tie2;
+		}
+
+		r0 = floatBitsToUint(miss ? POS_INF : t_num);
+		r1 = floatBitsToUint(miss ? 1.0 : det);
+	}
+
+	// Sign flip, culling, opacity flags (spvasm L1002-1088).
+	bool missed = (r0 == 0x7f800000u);
+	const bool flip = !procedural && !missed && (((flags & 8u) != 0u) != ((tri_flags & 32u) != 0u));
+	if (flip) {
+		r0 ^= 0x80000000u;
+		r1 ^= 0x80000000u;
+	}
+
+	const bool front = uintBitsToFloat(r1) > 0.0;
+	const bool opaque = (((tri_flags & 128u) != 0u) || ((flags & 1u) != 0u)) && ((flags & 2u) == 0u);
+	missed = missed || (opaque && ((flags & 64u) != 0u)) || (!opaque && ((flags & 128u) != 0u));
+	missed = missed || (((tri_flags & 16u) == 0u) && !procedural && (front ? ((flags & 32u) != 0u) : ((flags & 16u) != 0u)));
+	missed = missed || (procedural ? ((flags & 512u) != 0u) : ((flags & 256u) != 0u));
+
+	return missed ? uvec2(0x7f800000u, 0x3f800000u) : uvec2(r0, r1);
+}
+
+// =============================================================================
+// BVH8 4-child COMPRESSED box slab test (streaming uvec4, zero bw[16] / bnd[6])
+// (exact match to spirvEmitterTrinityBvh.cpp L254-312, heuristic=2, grow_ulp=0)
+// =============================================================================
+void eval_box4_compressed(uint64_t first, uint flags, float extent, vec3 org, vec3 inv_dir,
+                          out uvec4 out_nodes, out vec4 out_keys,
+                          inout uint hit_count, inout uint single_hit) {
+	out_nodes = uvec4(0xffffffffu);
+	out_keys = vec4(POS_INF);
+
+	uvec4 q_cur = PtrUVec4(first).v;
+	uint prefix = q_cur.x & 0x1fffffffu;
+	// Pack all 4x 3-bit kinds (bits 0..11) and 15-bit cflags (bits 12..26, bit 27=0) into 1 uint.
+	const uint hdr_kf = (q_cur.x >> 29u) | ((q_cur.y & 0x00ffffffu) << 3u);
+	// Pack exp_x (0..7), exp_y (8..15), exp_z (16..23) into 1 uint.
+	const uint exps = (q_cur.y >> 24u) | ((q_cur.z & 0xffffu) << 8u);
+
+	[[dont_unroll]]
+	for (uint c = 0u; c < 4u; ++c) {
+		const uvec4 q_next = (c < 3u) ? PtrUVec4(first + uint64_t((c + 1u) << 4u)).v : uvec4(0u);
+		// Align child c's 108-bit bounds to bit 0 of cb (bits 0..107).
+		uvec4 cb;
+		if (c == 0u) {
+			cb = uvec4((q_cur.z >> 16u) | (q_cur.w << 16u),
+			           (q_cur.w >> 16u) | (q_next.x << 16u),
+			           (q_next.x >> 16u) | (q_next.y << 16u),
+			           q_next.y >> 16u);
+		} else if (c == 1u) {
+			cb = uvec4((q_cur.y >> 28u) | (q_cur.z << 4u),
+			           (q_cur.z >> 28u) | (q_cur.w << 4u),
+			           (q_cur.w >> 28u) | (q_next.x << 4u),
+			           (q_next.x >> 28u) | (q_next.y << 4u));
+		} else if (c == 2u) {
+			cb = uvec4((q_cur.y >> 8u) | (q_cur.z << 24u),
+			           (q_cur.z >> 8u) | (q_cur.w << 24u),
+			           (q_cur.w >> 8u) | (q_next.x << 24u),
+			           q_next.x >> 8u);
+		} else {
+			cb = uvec4((q_cur.x >> 20u) | (q_cur.y << 12u),
+			           (q_cur.y >> 20u) | (q_cur.z << 12u),
+			           (q_cur.z >> 20u) | (q_cur.w << 12u),
+			           q_cur.w >> 20u);
+		}
+		q_cur = q_next;
+
+		const uint kind = (hdr_kf >> (c * 3u)) & 7u;
+		const uint node = (prefix << 3u) | kind;
+		const uint cflags = (hdr_kf >> (12u + (c << 2u))) & 15u;
+		prefix += (kind == 3u || kind == 6u) ? 2u : 1u;
+
+		const bool hp_invalid = (kind == 2u);
+		const bool opaque = (((cflags & 1u) != 0u) || ((flags & 1u) != 0u)) && ((flags & 2u) == 0u);
+		const bool nonopaque = (((cflags & 2u) != 0u) || ((flags & 2u) != 0u)) && ((flags & 1u) == 0u);
+		const bool culled = (opaque && ((flags & 64u) != 0u)) || (nonopaque && ((flags & 128u) != 0u))
+			|| (((cflags & 4u) != 0u) && ((flags & 256u) != 0u))
+			|| (((cflags & 8u) != 0u) && ((flags & 512u) != 0u));
+
+		if (!hp_invalid && ((cflags & 3u) != 3u) && !culled) {
+			// Axis-by-axis decompression & slab test (identical op order to Bvh8Emitter L289-298).
+			float lo_a, hi_a, t0, t1, entry, exit_t;
+			bool ok;
+
+			// X axis
+			lo_a = trinity_shared_exponent(exps & 255u, cb.x & 0x3ffffu, true);
+			hi_a = trinity_shared_exponent(exps & 255u, (cb.y >> 22u) | ((cb.z & 0xffu) << 10u), false);
+			ok = (lo_a <= hi_a);
+			t0 = (lo_a - org.x) * inv_dir.x;
+			t1 = (hi_a - org.x) * inv_dir.x;
+			entry  = (inv_dir.x >= 0.0) ? t0 : t1;
+			exit_t = (inv_dir.x >= 0.0) ? t1 : t0;
+
+			// Y axis
+			lo_a = trinity_shared_exponent((exps >> 8u) & 255u, (cb.x >> 18u) | ((cb.y & 0xfu) << 14u), true);
+			hi_a = trinity_shared_exponent((exps >> 8u) & 255u, (cb.z >> 8u) & 0x3ffffu, false);
+			ok = ok && (lo_a <= hi_a);
+			t0 = (lo_a - org.y) * inv_dir.y;
+			t1 = (hi_a - org.y) * inv_dir.y;
+			entry  = max(entry,  (inv_dir.y >= 0.0) ? t0 : t1);
+			exit_t = min(exit_t, (inv_dir.y >= 0.0) ? t1 : t0);
+
+			// Z axis
+			lo_a = trinity_shared_exponent(exps >> 16u, (cb.y >> 4u) & 0x3ffffu, true);
+			hi_a = trinity_shared_exponent(exps >> 16u, (cb.z >> 26u) | ((cb.w & 0xfffu) << 6u), false);
+			ok = ok && (lo_a <= hi_a);
+			t0 = (lo_a - org.z) * inv_dir.z;
+			t1 = (hi_a - org.z) * inv_dir.z;
+			entry  = max(entry,  (inv_dir.z >= 0.0) ? t0 : t1);
+			exit_t = min(exit_t, (inv_dir.z >= 0.0) ? t1 : t0);
+
+			// d[1] = 0x80400000 -> grow_ulp = 0, heuristic = 2 (entry + exit_t).
+			const float exit_norm = (exit_t == 0.0) ? 0.0 : exit_t;
+			const float grown = uintBitsToFloat(min(floatBitsToUint(exit_norm), 0x7f800000u));
+			ok = ok && (exit_t >= 0.0) && (entry < extent) && (entry <= grown);
+
+			if (ok) {
+				out_nodes[c] = node;
+				out_keys[c] = entry + exit_t;
+				hit_count++;
+				single_hit = node;
+			}
+		}
+	}
+}
+
+// =============================================================================
+// BVH8 4-child FULL FP32 box slab test (kind 2 / 5, zero bw[16] / bnd[6])
+// (exact match to spirvEmitterTrinityBvh.cpp L373-416; cflags=0 -> never culled)
+// =============================================================================
+void eval_box4_full(uint64_t first, uint64_t second, float extent, vec3 org, vec3 inv_dir,
+                    out uvec4 out_nodes, out vec4 out_keys,
+                    inout uint hit_count, inout uint single_hit) {
+	out_nodes = uvec4(0xffffffffu);
+	out_keys = vec4(POS_INF);
+
+	const uvec4 child_ids = PtrUVec4(first).v;
+
+	[[dont_unroll]]
+	for (uint c = 0u; c < 4u; ++c) {
+		const uint64_t blk = (c < 2u) ? first : second;
+		const uint64_t boff = uint64_t(((c < 2u) ? (4u + c * 6u) : ((c - 2u) * 6u)) << 2u);
+		const uint64_t bp = blk + boff;
+
+		float lo_a, hi_a, t0, t1, entry, exit_t;
+		bool ok;
+
+		// X axis (+0, +12)
+		lo_a = uintBitsToFloat(PtrU32(bp).v);
+		hi_a = uintBitsToFloat(PtrU32(bp + 12ul).v);
+		ok = (lo_a <= hi_a);
+		t0 = (lo_a - org.x) * inv_dir.x;
+		t1 = (hi_a - org.x) * inv_dir.x;
+		entry  = (inv_dir.x >= 0.0) ? t0 : t1;
+		exit_t = (inv_dir.x >= 0.0) ? t1 : t0;
+
+		// Y axis (+4, +16)
+		lo_a = uintBitsToFloat(PtrU32(bp + 4ul).v);
+		hi_a = uintBitsToFloat(PtrU32(bp + 16ul).v);
+		ok = ok && (lo_a <= hi_a);
+		t0 = (lo_a - org.y) * inv_dir.y;
+		t1 = (hi_a - org.y) * inv_dir.y;
+		entry  = max(entry,  (inv_dir.y >= 0.0) ? t0 : t1);
+		exit_t = min(exit_t, (inv_dir.y >= 0.0) ? t1 : t0);
+
+		// Z axis (+8, +20)
+		lo_a = uintBitsToFloat(PtrU32(bp + 8ul).v);
+		hi_a = uintBitsToFloat(PtrU32(bp + 20ul).v);
+		ok = ok && (lo_a <= hi_a);
+		t0 = (lo_a - org.z) * inv_dir.z;
+		t1 = (hi_a - org.z) * inv_dir.z;
+		entry  = max(entry,  (inv_dir.z >= 0.0) ? t0 : t1);
+		exit_t = min(exit_t, (inv_dir.z >= 0.0) ? t1 : t0);
+
+		const float exit_norm = (exit_t == 0.0) ? 0.0 : exit_t;
+		const float grown = uintBitsToFloat(min(floatBitsToUint(exit_norm), 0x7f800000u));
+		ok = ok && (exit_t >= 0.0) && (entry < extent) && (entry <= grown);
+
+		if (ok) {
+			const uint node = child_ids[c];
+			out_nodes[c] = node;
+			out_keys[c] = entry + exit_t;
+			hit_count++;
+			single_hit = node;
+		}
+	}
+}
+
+// =============================================================================
+// BVH8 stack push/pop (exact parity with spirvEmitterTrinity.cpp L33-91 & L127-185)
+// Uses zero-bank-conflict lds_bvh_stack[slot][lid] + direct top-of-stack bypass.
+// =============================================================================
+void bvh_stack_push(inout uint ctrl, uint node, uint lid) {
+	const uint count  = ctrl & 31u;
+	const uint parent = (ctrl >> 5u) & 31u;
+	const uint ring   = (ctrl >> 10u) & 31u;
+	lds_bvh_stack[ring & 15u][lid] = node;
+	if (count == 16u) ctrl |= (1u << 30u);
+	if (parent == 16u) ctrl &= ~(1u << 29u);
+	const uint ncount  = min(count + 1u, 16u);
+	const uint nparent = min(parent + 1u, 16u);
+	const uint nring   = (ring + 1u == 16u) ? 0u : (ring + 1u);
+	ctrl = (ctrl & 0xffff8000u) | ncount | (nparent << 5u) | (nring << 10u);
+}
+
+uint bvh_stack_pop(inout uint ctrl, uint lid) {
+	const uint count  = ctrl & 31u;
+	const uint parent = (ctrl >> 5u) & 31u;
+	const uint ring   = (ctrl >> 10u) & 31u;
+	const bool has_parent = (ctrl & (1u << 29u)) != 0u;
+	const bool returning = has_parent && (parent == 0u);
+	ctrl = (ctrl & 0x7fffffffu) | (returning ? (1u << 31u) : 0u);
+	if (returning) ctrl &= ~(1u << 29u);
+	if (count == 0u) {
+		const bool overflow = (ctrl & (1u << 30u)) != 0u;
+		ctrl &= 0x5fffffffu;
+		return overflow ? 0xffffffffu : 0xfffffffeu;
+	}
+	const uint prev = (ring == 0u) ? 15u : (ring - 1u);
+	ctrl = (ctrl & 0xffff8000u) | ((count - 1u) & 31u) | (((parent - 1u) & 31u) << 5u) | (prev << 10u);
+	const uint node = lds_bvh_stack[prev & 15u][lid];
+	if ((node & 7u) == 6u) {
+		if ((ctrl & (1u << 29u)) != 0u) {
+			const uint p = (ctrl >> 5u) & 31u;
+			ctrl = (ctrl & ~31u) | p | (1u << 30u);
+		}
+		ctrl = (ctrl & ~(31u << 5u)) | (1u << 29u);
+	}
+	return node;
+}
+
+uint bvh_stack_finish_top(inout uint ctrl, bool has_top, uint top_node, uint lid) {
+	if (has_top) {
+		const uint count  = ctrl & 31u;
+		const uint parent = (ctrl >> 5u) & 31u;
+		if (count < 16u && parent < 16u) {
+			ctrl &= 0x7fffffffu;
+			if ((top_node & 7u) == 6u) {
+				if ((ctrl & (1u << 29u)) != 0u) {
+					const uint p = (ctrl >> 5u) & 31u;
+					ctrl = (ctrl & ~31u) | p | (1u << 30u);
+				}
+				ctrl = (ctrl & ~(31u << 5u)) | (1u << 29u);
+			}
+			return top_node;
+		}
+		bvh_stack_push(ctrl, top_node, lid);
+	}
+	return bvh_stack_pop(ctrl, lid);
+}
+
+uint bvh_stack_step_single(inout uint ctrl, uint last_node, uint cand, uint lid) {
+	const bool walkback = (last_node >> 3u) != 0x1fffffffu;
+	const bool push = !walkback && ((cand >> 3u) != 0x1fffffffu);
+	return bvh_stack_finish_top(ctrl, push, cand, lid);
+}
+
+uint bvh_stack_step_box(inout uint ctrl, uint last_node, uvec4 lo4, uvec4 hi4, bool big, uint lid) {
+	const bool walkback = (last_node >> 3u) != 0x1fffffffu;
+	bool valid = !walkback || any(equal(lo4, uvec4(last_node)))
+		|| (big && any(equal(hi4, uvec4(last_node))));
+	bool has_top = false;
+	uint top_node = 0xffffffffu;
+	const int start_i = big ? 7 : 3;
+	[[dont_unroll]]
+	for (int i = start_i; i >= 0; --i) {
+		const uint node = (i >= 4) ? hi4[i - 4] : lo4[i];
+		const bool sentinel = (node >> 3u) == 0x1fffffffu;
+		if (walkback && node == last_node) valid = false;
+		if (valid && !sentinel) {
+			if (has_top) bvh_stack_push(ctrl, top_node, lid);
+			top_node = node;
+			has_top = true;
+		}
+	}
+	return bvh_stack_finish_top(ctrl, has_top, top_node, lid);
+}
+
+// Scalar in-place compare-and-swap (avoids sn[8]/sk[8] local array copies).
+#define CMP_SWAP_S(na, ka, nb, kb) do { \
+	if ((ka) > (kb)) { \
+		uint _tn = (na); (na) = (nb); (nb) = _tn; \
+		float _tk = (ka); (ka) = (kb); (kb) = _tk; \
+	} \
+} while (false)
+
+// Helper: load a float from light buffer (buffers[1]) or default light (flattened_srt).
+float load_light_f(bool use_buf, uint l_off, uint byte_off, uint base1, uint srt_idx) {
+	return uintBitsToFloat(use_buf
+		? buffers[1].d[bidx(l_off + byte_off + base1, base1)]
+		: flattened_srt.d[srt_idx]);
+}
+
+void main() {
+	// Dispatch bounds check (spvasm L2515-2531) with uniform broadcasts.
+	if (gl_GlobalInvocationID.x >= subgroupBroadcastFirst(shader_data.d[6]) ||
+	    gl_GlobalInvocationID.y >= subgroupBroadcastFirst(shader_data.d[7]) ||
+	    gl_GlobalInvocationID.z >= subgroupBroadcastFirst(shader_data.d[8])) {
+		return;
+	}
+
+	const uint lid = gl_LocalInvocationIndex;
+	const uint gx = (gl_WorkGroupID.x << 3u) + gl_LocalInvocationID.x;
+	const uint gy = (gl_WorkGroupID.y << 2u) + gl_LocalInvocationID.y;
+
+	// Screen bounds check (RDNA 0x001c..0x003c, spvasm L2550-2577).
+	const uint scr_w = subgroupBroadcastFirst(flattened_srt.d[51]);
+	const uint scr_h = subgroupBroadcastFirst(flattened_srt.d[52]);
+	if (gx >= scr_w || gy >= scr_h) return;
+
+	// Unpack buffer 0 base & stride for initial reservoir check (defer v18 & v27 loads until writeback).
+	const uint base0 = subgroupBroadcastFirst(shader_data.d[9]) & 255u;
+	const uint stride0 = subgroupBroadcastFirst(shader_data.d[10]) & 16383u;
+	const uint b0_off = (gx + gy * scr_w) * stride0;
+
+	// Early-out on empty reservoir (raw_v2 == 0) before loading v19, v18, v27, raw_v2_12.
+	const uint raw_v2 = buffers[0].d[bidx(b0_off + base0, base0)];
+	if (raw_v2 == 0u) return;
+	const uint v19 = buffers[0].d[bidx(b0_off + 20u + base0, base0)];
+	if (!isFiniteF32(uintBitsToFloat(v19))) return;
+
+	// Pixel coordinate + jitter offset (RDNA 0x0090..0x0104, spvasm L2720-2770).
+	const uint raw_v2_12 = buffers[0].d[bidx(b0_off + 12u + base0, base0)];
+	const uint pscale = subgroupBroadcastFirst(flattened_srt.d[53]);
+	const bool use_jitter = pscale > 1u;
+	const int jx = bitfieldExtract(int(raw_v2_12), 0, 8);
+	const int jy = bitfieldExtract(int(raw_v2_12), 8, 8);
+	const uint px = uint(use_jitter ? jx : 0) + pscale * gx;
+	const uint py = uint(use_jitter ? jy : 0) + pscale * gy;
+	const ivec2 pcoord = ivec2(int(px), int(py));
+
+	// Depth fetch from image_3[0] & linearize/far-plane cull (RDNA 0x0108..0x0154, spvasm L2774-2867).
+	const float depth = texelFetch(image_3[0], pcoord, 0).x;
+	if (!(abs(depth) >= FLT_MIN_NORM)) return;
+
+	const float dep_a = uintBitsToFloat(subgroupBroadcastFirst(flattened_srt.d[55]));
+	const float dep_b = uintBitsToFloat(subgroupBroadcastFirst(flattened_srt.d[56]));
+	const float max_lin_z = uintBitsToFloat(subgroupBroadcastFirst(flattened_srt.d[54]));
+	const float lin_z = dep_a * (1.0 / flushf(depth - dep_b));
+	if (flushf(max_lin_z) < flushf(lin_z)) return;
+
+	// Optional temporal/spatial jitter cull (RDNA 0x0158..0x01bc, spvasm L2869-2948).
+	if (subgroupBroadcastFirst(flattened_srt.d[109]) != 0u) {
+		const uint v31 = (raw_v2_12 >> 16u) & 0xffu;
+		const float max_jdist = uintBitsToFloat(subgroupBroadcastFirst(flattened_srt.d[58]));
+		const uint max_jage = subgroupBroadcastFirst(flattened_srt.d[57]);
+		const float fx = float(jx), fy = float(jy);
+		const float jdist = sqrt(flushf(fma(fy, fy, fx * fx)));
+		if (v31 <= max_jage && flushf(max_jdist) >= flushf(jdist)) return;
+	}
+
+	// Compute shadow_strength FIRST (loading only light_flags & optional l_v11.x)
+	// so shadow_strength < FLT_MIN_NORM skips remaining light loads, gbuf1/2/3, and traversal.
+	const uint light_idx = raw_v2 & 0x7fffffffu;
+	const bool use_lbuf = (light_idx != 0x7fffffffu);
+	const uint base1 = (subgroupBroadcastFirst(shader_data.d[9]) >> 8u) & 255u;
+	const uint stride1 = (subgroupBroadcastFirst(shader_data.d[10]) >> 16u) & 16383u;
+	const uint l_off = light_idx * stride1;
+	const uint light_flags = use_lbuf
+		? buffers[1].d[bidx(l_off + 32u + base1, base1)]
+		: subgroupBroadcastFirst(flattened_srt.d[59]);
+	const uint light_mode = (light_flags >> 19u) & 7u;
+
+	float shadow_strength;
+	if (int(light_flags << 23u) < 0) {
+		const uint s_idx = use_lbuf
+			? buffers[1].d[bidx(l_off + 44u + base1, base1)]
+			: subgroupBroadcastFirst(flattened_srt.d[60]);
+		const uint base2 = (subgroupBroadcastFirst(shader_data.d[9]) >> 16u) & 255u;
+		const uint stride2 = subgroupBroadcastFirst(shader_data.d[11]) & 16383u;
+		shadow_strength = uintBitsToFloat(buffers[2].d[bidx(s_idx * stride2 + 76u + base2, base2)]);
+	} else {
+		const uint shape = (light_flags >> 14u) & 7u;
+		const bool active_s = (int(subgroupBroadcastFirst(flattened_srt.d[61])) > 0)
+			|| (light_mode == 1u && shape == 6u);
+		shadow_strength = active_s ? 1.0 : 0.0;
+	}
+
+	float hit_dist_v36 = 0.0;
+	float vis_v11 = 1.0;
+	bool hit_v37 = false;
+	// state_pk layout: bits 0..8 = iter, bit 9 = prev_not_instance, bit 10 = back_trans_v34, bits 11..13 = sss_idx.
+	uint state_pk = 0u;
+
+	if (shadow_strength >= FLT_MIN_NORM) {
+		// Unproject pixel to world space & camera-relative space (RDNA 0x04a0..0x058c).
+		const float inv_rx = uintBitsToFloat(subgroupBroadcastFirst(flattened_srt.d[67]));
+		const float inv_ry = uintBitsToFloat(subgroupBroadcastFirst(flattened_srt.d[69]));
+		const float ndc_x = fma(2.0, inv_rx * float(px), inv_rx) - 1.0;
+		const float ndc_y = fma(2.0, inv_ry * float(py), inv_ry) - 1.0;
+
+		const float cw = fma(uintBitsToFloat(subgroupBroadcastFirst(flattened_srt.d[83])), ndc_x,
+			fma(uintBitsToFloat(subgroupBroadcastFirst(flattened_srt.d[84])), -ndc_y,
+				fma(depth, uintBitsToFloat(subgroupBroadcastFirst(flattened_srt.d[85])),
+				    uintBitsToFloat(subgroupBroadcastFirst(flattened_srt.d[86])))));
+		const float cx = fma(uintBitsToFloat(subgroupBroadcastFirst(flattened_srt.d[95])), ndc_x,
+			fma(-ndc_y, uintBitsToFloat(subgroupBroadcastFirst(flattened_srt.d[96])),
+				fma(depth, uintBitsToFloat(subgroupBroadcastFirst(flattened_srt.d[97])),
+				    uintBitsToFloat(subgroupBroadcastFirst(flattened_srt.d[98])))));
+		const float cy = fma(uintBitsToFloat(subgroupBroadcastFirst(flattened_srt.d[89])), ndc_x,
+			fma(uintBitsToFloat(subgroupBroadcastFirst(flattened_srt.d[90])), -ndc_y,
+				fma(depth, uintBitsToFloat(subgroupBroadcastFirst(flattened_srt.d[91])),
+				    uintBitsToFloat(subgroupBroadcastFirst(flattened_srt.d[92])))));
+		const float cz = fma(uintBitsToFloat(subgroupBroadcastFirst(flattened_srt.d[66])), ndc_x,
+			fma(uintBitsToFloat(subgroupBroadcastFirst(flattened_srt.d[68])), -ndc_y,
+				fma(depth, uintBitsToFloat(subgroupBroadcastFirst(flattened_srt.d[70])),
+				    uintBitsToFloat(subgroupBroadcastFirst(flattened_srt.d[71])))));
+
+		const float inv_w = 1.0 / flushf(cw);
+		const vec3 cam_pos = vec3(uintBitsToFloat(subgroupBroadcastFirst(flattened_srt.d[99])),
+		                          uintBitsToFloat(subgroupBroadcastFirst(flattened_srt.d[93])),
+		                          uintBitsToFloat(subgroupBroadcastFirst(flattened_srt.d[87])));
+		const vec3 cam_rel = vec3(fma(inv_w, cx, -cam_pos.x),
+		                          fma(inv_w, cy, -cam_pos.y),
+		                          fma(inv_w, cz, -cam_pos.z));
+		const vec3 world_pos = vec3(inv_w * cx, inv_w * cy, inv_w * cz);
+
+		// Sample target point on light surface, loading ONLY the fields needed by light_mode/shape.
+		vec3 target_pos = vec3(0.0);
+		if (light_mode == 0u) {
+			target_pos = vec3(
+				load_light_f(use_lbuf, l_off, 0u, base1, 94u),
+				load_light_f(use_lbuf, l_off, 4u, base1, 88u),
+				load_light_f(use_lbuf, l_off, 8u, base1, 72u));
+		} else if (light_mode == 1u) {
+			const uint shape = (light_flags >> 14u) & 7u;
+			const uint v10_rng = buffers[0].d[bidx(b0_off + 4u + base0, base0)];
+			const float u_raw = float(v10_rng & 0xffffu);
+			const float v_raw = float(v10_rng >> 16u);
+			if (shape == 0u) {
+				// Sphere light (RDNA 0x07f4..0x083c).
+				const float l_v2x = load_light_f(use_lbuf, l_off, 60u, base1, 82u);
+				const vec3 l_pos = vec3(
+					load_light_f(use_lbuf, l_off, 0u, base1, 94u),
+					load_light_f(use_lbuf, l_off, 4u, base1, 88u),
+					load_light_f(use_lbuf, l_off, 8u, base1, 72u));
+				const float z = fma(NEG2_INV65535, u_raw, 1.0);
+				const float phi = INV65535 * v_raw;
+				const float rxy = sqrt(flushf(fma(-z, z, 1.0)));
+				target_pos.z = fma(l_v2x, z, l_pos.z);
+				target_pos.y = fma(rxy, rdna_sin(phi) * l_v2x, l_pos.y);
+				target_pos.x = fma(rxy, rdna_cos(phi) * l_v2x, l_pos.x);
+			} else {
+				const float u = INV65535 * u_raw;
+				if (shape == 2u || shape == 3u) {
+					// Cylinder / tube light (RDNA 0x074c..0x07f0).
+					const float phi = INV65535 * v_raw;
+					const float h = load_light_f(use_lbuf, l_off, 76u, base1, 74u) * (-0.5 + u);
+					const float l_v2x = load_light_f(use_lbuf, l_off, 60u, base1, 82u);
+					const float s = rdna_sin(phi) * l_v2x;
+					const float c = rdna_cos(phi) * l_v2x;
+					target_pos.z = fma(load_light_f(use_lbuf, l_off, 88u, base1, 76u), h,
+						fma(c, load_light_f(use_lbuf, l_off, 72u, base1, 75u),
+							fma(s, load_light_f(use_lbuf, l_off, 56u, base1, 50u),
+							    load_light_f(use_lbuf, l_off, 8u, base1, 72u))));
+					target_pos.y = fma(load_light_f(use_lbuf, l_off, 84u, base1, 80u), h,
+						fma(c, load_light_f(use_lbuf, l_off, 68u, base1, 79u),
+							fma(s, load_light_f(use_lbuf, l_off, 52u, base1, 77u),
+							    load_light_f(use_lbuf, l_off, 4u, base1, 88u))));
+					target_pos.x = fma(load_light_f(use_lbuf, l_off, 80u, base1, 81u), h,
+						fma(c, load_light_f(use_lbuf, l_off, 64u, base1, 65u),
+							fma(s, load_light_f(use_lbuf, l_off, 48u, base1, 62u),
+							    load_light_f(use_lbuf, l_off, 0u, base1, 94u))));
+				} else if (shape == 5u) {
+					// Rect area light (RDNA 0x070c..0x0748).
+					const float s = load_light_f(use_lbuf, l_off, 76u, base1, 74u) * fma(INV65535, v_raw, -0.5);
+					const float c = load_light_f(use_lbuf, l_off, 60u, base1, 82u) * (-0.5 + u);
+					target_pos.z = fma(load_light_f(use_lbuf, l_off, 88u, base1, 76u), c,
+						fma(s, load_light_f(use_lbuf, l_off, 72u, base1, 75u),
+						    load_light_f(use_lbuf, l_off, 8u, base1, 72u)));
+					target_pos.y = fma(load_light_f(use_lbuf, l_off, 84u, base1, 80u), c,
+						fma(s, load_light_f(use_lbuf, l_off, 68u, base1, 79u),
+						    load_light_f(use_lbuf, l_off, 4u, base1, 88u)));
+					target_pos.x = fma(load_light_f(use_lbuf, l_off, 80u, base1, 81u), c,
+						fma(s, load_light_f(use_lbuf, l_off, 64u, base1, 65u),
+						    load_light_f(use_lbuf, l_off, 0u, base1, 94u)));
+				} else if (shape == 4u) {
+					// Disk light (RDNA 0x06c0..0x0708).
+					const float phi = INV65535 * v_raw;
+					const float r = sqrt(flushf(u));
+					const float l_v2x = load_light_f(use_lbuf, l_off, 60u, base1, 82u);
+					const float s = (rdna_sin(phi) * l_v2x) * r;
+					const float c = (rdna_cos(phi) * l_v2x) * r;
+					target_pos.z = fma(load_light_f(use_lbuf, l_off, 88u, base1, 76u), c,
+						fma(s, load_light_f(use_lbuf, l_off, 72u, base1, 75u),
+						    load_light_f(use_lbuf, l_off, 8u, base1, 72u)));
+					target_pos.y = fma(load_light_f(use_lbuf, l_off, 84u, base1, 80u), c,
+						fma(s, load_light_f(use_lbuf, l_off, 68u, base1, 79u),
+						    load_light_f(use_lbuf, l_off, 4u, base1, 88u)));
+					target_pos.x = fma(load_light_f(use_lbuf, l_off, 80u, base1, 81u), c,
+						fma(s, load_light_f(use_lbuf, l_off, 64u, base1, 65u),
+						    load_light_f(use_lbuf, l_off, 0u, base1, 94u)));
+				} else if (shape == 6u) {
+					// Directional cone light (RDNA 0x0628..0x06bc).
+					const float cos_t = 1.0 + fma(load_light_f(use_lbuf, l_off, 76u, base1, 74u), u, -u);
+					const float phi = INV65535 * v_raw;
+					const float sin_t = sqrt(flushf(gmax(0.0, fma(-cos_t, cos_t, 1.0))));
+					const float cx_s = rdna_cos(phi) * sin_t;
+					const float sy_s = rdna_sin(phi) * sin_t;
+					vec3 d;
+					d.x = fma(cos_t, load_light_f(use_lbuf, l_off, 48u, base1, 62u),
+						fma(sy_s, load_light_f(use_lbuf, l_off, 64u, base1, 65u),
+						    load_light_f(use_lbuf, l_off, 80u, base1, 81u) * cx_s));
+					d.y = fma(cos_t, load_light_f(use_lbuf, l_off, 52u, base1, 77u),
+						fma(sy_s, load_light_f(use_lbuf, l_off, 68u, base1, 79u),
+						    load_light_f(use_lbuf, l_off, 84u, base1, 80u) * cx_s));
+					d.z = fma(cos_t, load_light_f(use_lbuf, l_off, 56u, base1, 50u),
+						fma(sy_s, load_light_f(use_lbuf, l_off, 72u, base1, 75u),
+						    load_light_f(use_lbuf, l_off, 88u, base1, 76u) * cx_s));
+					const float inv_l = inversesqrt(flushf(fma(d.z, d.z, fma(d.y, d.y, d.x * d.x))));
+					target_pos.x = fma(inv_l * d.x, -10000.0, cam_rel.x);
+					target_pos.y = fma(inv_l * d.y, -10000.0, cam_rel.y);
+					target_pos.z = fma(inv_l * d.z, -10000.0, cam_rel.z);
+				}
+			}
+		}
+
+		// Decode GBuffer normal from image_3[3] + basis table at s4+624/640/656
+		// (RDNA 0x0840..0x099c, spvasm L4956-6060).
+		const vec4 gbuf3 = texelFetch(image_3[3], pcoord, 0);
+		const vec3 to_light = target_pos - cam_rel;
+		const float dist2 = fma(to_light.z, to_light.z, fma(to_light.y, to_light.y, to_light.x * to_light.x));
+		const float inv_dist = inversesqrt(flushf(dist2));
+		const float ray_len_v33 = sqrt(flushf(dist2));
+		vec3 ray_dir = to_light * inv_dist;
+
+		const float dep_bias = gmax(0.0, depth - uintBitsToFloat(subgroupBroadcastFirst(flattened_srt.d[103])));
+		const float lin_bias = fma(dep_a, 1.0 / flushf(dep_bias - dep_b), -lin_z);
+		const float base_bias = gmax(uintBitsToFloat(subgroupBroadcastFirst(flattened_srt.d[102])),
+		                             fma(uintBitsToFloat(0x3a83126fu), lin_z, abs(lin_bias)));
+
+		const float nx_oct = fma(2.0, gbuf3.x, -1.0);
+		const float ny_oct = fma(2.0, gbuf3.y, -1.0);
+		const float nz_oct = sqrt(flushf(clamp(1.0 - fma(ny_oct, ny_oct, nx_oct * nx_oct), 0.0, 1.0)));
+		uint face_idx = (f32_to_u32_sat(fma(3.0, gbuf3.w, 0.5)) << 1u) + (0.5 < flushf(gbuf3.z) ? 1u : 0u);
+		face_idx = min(5u, face_idx);
+
+		// Single BDA page-table lookup for all 9 basis floats when on the same 16 KB page.
+		const uint64_t s4_va = uint64_t(subgroupBroadcastFirst(shader_data.d[2]))
+		                     | (uint64_t(subgroupBroadcastFirst(shader_data.d[3])) << 32u);
+		const uint64_t b_va = s4_va + uint64_t(face_idx * 48u) + 624ul;
+		vec3 N;
+		if ((b_va & 16383ul) <= 16340ul) {
+			const uint64_t bp = get_bda_pointer(b_va);
+			if (bp != 0ul) {
+				N.x = fma(nx_oct, uintBitsToFloat(PtrU32(bp).v),
+					fma(ny_oct, uintBitsToFloat(PtrU32(bp + 4ul).v),
+					    uintBitsToFloat(PtrU32(bp + 8ul).v) * nz_oct));
+				N.y = fma(nx_oct, uintBitsToFloat(PtrU32(bp + 16ul).v),
+					fma(ny_oct, uintBitsToFloat(PtrU32(bp + 20ul).v),
+					    uintBitsToFloat(PtrU32(bp + 24ul).v) * nz_oct));
+				N.z = fma(nx_oct, uintBitsToFloat(PtrU32(bp + 32ul).v),
+					fma(ny_oct, uintBitsToFloat(PtrU32(bp + 36ul).v),
+					    uintBitsToFloat(PtrU32(bp + 40ul).v) * nz_oct));
+			} else {
+				N = vec3(0.0);
+			}
+		} else {
+			N.x = fma(nx_oct, uintBitsToFloat(bda_load_u32(b_va)),
+				fma(ny_oct, uintBitsToFloat(bda_load_u32(b_va + 4ul)),
+				    uintBitsToFloat(bda_load_u32(b_va + 8ul)) * nz_oct));
+			N.y = fma(nx_oct, uintBitsToFloat(bda_load_u32(b_va + 16ul)),
+				fma(ny_oct, uintBitsToFloat(bda_load_u32(b_va + 20ul)),
+				    uintBitsToFloat(bda_load_u32(b_va + 24ul)) * nz_oct));
+			N.z = fma(nx_oct, uintBitsToFloat(bda_load_u32(b_va + 32ul)),
+				fma(ny_oct, uintBitsToFloat(bda_load_u32(b_va + 36ul)),
+				    uintBitsToFloat(bda_load_u32(b_va + 40ul)) * nz_oct));
+		}
+
+		const float ndotl = fma(ray_dir.z, N.z, fma(ray_dir.y, N.y, N.x * ray_dir.x));
+		const float ndotl_clamped = clamp(abs(ndotl), 0.0, 1.0);
+		float ray_tmin = base_bias * fma(-4.0, ndotl_clamped, 5.0);
+
+		// Deferred SSS check: image_3[1]/[2] & sss_idx are ONLY needed when backfacing
+		// AND the uniform SSS transmission masks have at least one overlapping bit.
+		const bool backfacing = (ndotl <= -FLT_MIN_NORM);
+		bool back_trans_v34 = false;
+		if (backfacing
+		    && (subgroupBroadcastFirst(flattened_srt.d[73]) & 1u) != 0u
+		    && (subgroupBroadcastFirst(flattened_srt.d[78]) & subgroupBroadcastFirst(flattened_srt.d[100])) != 0u) {
+			const vec4 gbuf1 = texelFetch(image_3[1], pcoord, 0);
+			const uint mat_byte = f32_to_u32_sat(fma(255.0, gbuf1.w, 0.5));
+			const uint mat_type = mat_byte & 15u;
+			if (mat_type == 1u || mat_type == 2u || mat_type == 6u) {
+				uint sss_idx = 0u;
+				if (((mat_type - 1u) <= 1u) || (mat_type == 6u)) {
+					const uint c0 = f32_to_u32_sat(fma(255.0, clamp(gmax(0.0, gbuf1.x), 0.0, 1.0), 0.5));
+					const float gbuf2_w = texelFetch(image_3[2], pcoord, 0).w;
+					const uint c1 = f32_to_u32_sat(fma(255.0, clamp(gmax(0.0, gbuf2_w), 0.0, 1.0), 0.5));
+					const uint pk = ((mat_byte << 4u) & 0xf0u) | (c1 << 8u) | (c0 << 16u) | ((mat_byte >> 4u) & 15u);
+					sss_idx = (pk >> 21u) & 7u;
+				}
+				const uint bit_m = 1u << sss_idx;
+				if (((subgroupBroadcastFirst(flattened_srt.d[78]) & bit_m) != 0u) &&
+				    ((subgroupBroadcastFirst(flattened_srt.d[100]) & bit_m) != 0u)) {
+					back_trans_v34 = true;
+					state_pk = 0x400u | (sss_idx << 11u);
+				}
+			}
+		}
+
+		// Compute biased shadow ray origin & tmax (RDNA 0x09a0..0x0aa8, spvasm L6061-6341).
+		const float max_ray_cap = uintBitsToFloat(subgroupBroadcastFirst(flattened_srt.d[104]));
+		vec3 ray_org;
+		float ray_tmax_end;
+		if (back_trans_v34) {
+			ray_org = cam_pos + target_pos;
+			const vec3 rev = world_pos - ray_org;
+			const float r2 = fma(rev.z, rev.z, fma(rev.y, rev.y, rev.x * rev.x));
+			const float r_len = sqrt(flushf(r2));
+			const float r_inv = inversesqrt(flushf(r2));
+			ray_dir = rev * r_inv;
+			ray_tmax_end = r_len + ray_tmin;
+			ray_tmin = gmax(0.0, r_len - max_ray_cap);
+		} else {
+			// Wächter & Binder (2019) integer-ULP normal offset (RDNA 0x09f8..0x0aa0).
+			const ivec3 of_i = ivec3(f32_to_i32_sat(256.0 * N.x),
+			                         f32_to_i32_sat(256.0 * N.y),
+			                         f32_to_i32_sat(256.0 * N.z));
+			const float thresh = uintBitsToFloat(61u << 24u); // 0x3d000000 = 0.03125
+			const float eps = uintBitsToFloat(0x37800000u);   // 2^-16
+			ray_org.x = (abs(world_pos.x) < thresh)
+				? fma(N.x, eps, world_pos.x)
+				: uintBitsToFloat(floatBitsToUint(world_pos.x) + uint(world_pos.x < 0.0 ? -of_i.x : of_i.x));
+			ray_org.y = (abs(world_pos.y) < thresh)
+				? fma(N.y, eps, world_pos.y)
+				: uintBitsToFloat(floatBitsToUint(world_pos.y) + uint(world_pos.y < 0.0 ? -of_i.y : of_i.y));
+			ray_org.z = (abs(world_pos.z) < thresh)
+				? fma(N.z, eps, world_pos.z)
+				: uintBitsToFloat(floatBitsToUint(world_pos.z) + uint(world_pos.z < 0.0 ? -of_i.z : of_i.z));
+			ray_tmax_end = gmin(max_ray_cap, ray_len_v33);
+		}
+
+		// =====================================================================
+		// BVH8 Traversal Setup (RDNA 0x0aa8..0x0b9c, spvasm L6355-6452)
+		// Stash cold ray values in lds_scratch[0..7][lid] to cut 8 regs across loop.
+		// =====================================================================
+		vec3 cur_org = vec3(fma(ray_dir.x, ray_tmin, ray_org.x),
+		                    fma(ray_dir.y, ray_tmin, ray_org.y),
+		                    fma(ray_dir.z, ray_tmin, ray_org.z));
+		vec3 cur_dir = ray_dir;
+		const float initial_tmax = ray_tmax_end - ray_tmin;
+
+		lds_scratch[0][lid] = floatBitsToUint(cur_org.x);
+		lds_scratch[1][lid] = floatBitsToUint(cur_org.y);
+		lds_scratch[2][lid] = floatBitsToUint(cur_org.z);
+		lds_scratch[3][lid] = floatBitsToUint(cur_dir.x);
+		lds_scratch[4][lid] = floatBitsToUint(cur_dir.y);
+		lds_scratch[5][lid] = floatBitsToUint(cur_dir.z);
+		lds_scratch[6][lid] = floatBitsToUint(ray_tmin);
+		// shadow_strength is only read when !back_trans_v34; ray_len_v33 only when back_trans_v34.
+		lds_scratch[7][lid] = floatBitsToUint(back_trans_v34 ? ray_len_v33 : shadow_strength);
+
+		float best_t = initial_tmax;
+		uint best_tri = 0xffffffffu;
+		uint best_inst = 0xffffffffu;
+
+		// If initial_tmax <= 0.0 or NaN, no triangle can satisfy flushf(t) < flushf(best_t)
+		// (valid triangle hits have t >= 0.0), so best_tri is guaranteed 0xffffffffu.
+		if (initial_tmax > 0.0) {
+			uint64_t cur_enc = load_tlas_enc();
+			uint cur_node = subgroupBroadcastFirst(flattened_srt.d[101]);
+			uint last_node = 0xffffffffu;
+			uint stack_ctrl = lid << 15u;
+			uint cur_inst = 0xffffffffu;
+			uint saved_inst = 0xffffffffu;
+			uint blas_root = 0xffffffffu;
+			uint prev_node_v52 = 0xffffffffu;
+
+			// =================================================================
+			// Main BVH8 Traversal Loop (RDNA 0x0ba0..0x0dd4, spvasm L6800-7944)
+			// KYTY_DEBUG_LOOP_GUARD_TIGHT: 256 iterations max + bda_fault_seen
+			// =================================================================
+			[[dont_unroll]]
+			while (true) {
+				state_pk += 1u;
+				if (subgroupAny((state_pk & 0x1ffu) > 256u || bda_fault_seen != 0u)) return;
+
+				const float ray_extent = ((state_pk & 0x200u) != 0u) ? initial_tmax : best_t;
+				const uint kind = cur_node & 7u;
+				state_pk = (state_pk & ~0x200u) | ((kind != 6u) ? 0x200u : 0u);
+
+				// Normalize ray flags from encoded_base[63:54] (spirvEmitterTrinityBvh.cpp L120-123).
+				uint rflags = uint(cur_enc >> 54u);
+				if ((rflags & 4u) != 0u) rflags &= ~0x30u;
+				if ((rflags & 0x30u) == 0x30u) rflags |= 0x100u;
+
+				const bool is_tri  = (kind < 2u);
+				const bool is_inst = (kind == 6u);
+				const bool is_full = (kind == 2u || kind == 5u);
+				const bool is_big  = (kind == 2u || kind == 3u);
+
+				const uint64_t lane_base = (cur_enc & 0x003ffffffffffffful) << 3u;
+				const uint64_t node_va = lane_base + (uint64_t(cur_node >> 3u) << 6u);
+
+				bool valid = ((uint(cur_enc) & 7u) == 0u) && (kind != 7u)
+					&& !isnan(ray_extent)
+					&& isFiniteF32(cur_org.x) && isFiniteF32(cur_org.y) && isFiniteF32(cur_org.z)
+					&& !isnan(cur_dir.x) && !isnan(cur_dir.y) && !isnan(cur_dir.z);
+				const bool fl_op = (rflags & 1u) != 0u, fl_nop = (rflags & 2u) != 0u;
+				const bool fl_c_op = (rflags & 64u) != 0u, fl_c_nop = (rflags & 128u) != 0u;
+				valid = valid && !((fl_op && fl_c_op) || (fl_nop && fl_c_nop) || (fl_c_op && fl_c_nop));
+
+				const uint64_t fsz = is_full ? 128ul : 64ul;
+				uint64_t first_ptr = 0ul;
+				uint64_t second_ptr = 0ul;
+				if (valid && (node_va + fsz) <= 0xfffffffffffful) {
+					first_ptr = get_bda_pointer(node_va);
+					if (is_full && first_ptr != 0ul) {
+						second_ptr = ((node_va & 16383ul) < 16320ul)
+							? (first_ptr + 64ul)
+							: get_bda_pointer(node_va + 64ul);
+					}
+				}
+				const bool avail = (first_ptr != 0ul) && (!is_full || second_ptr != 0ul);
+
+				uint popped;
+
+				if (is_tri) {
+					// ---------------------------------------------------------
+					// Triangle leaf (kind 0 = 1 tri, kind 1 = 2 tris)
+					// Streaming vertices: zero bw[16], single non-unrolled loop.
+					// ---------------------------------------------------------
+					uint next_cand = 0xffffffffu;
+					if (valid && avail) {
+						const uint meta_v8 = PtrU32(first_ptr + 56ul).v;
+						const uint flag_word = PtrU32(first_ptr + 60ul).v;
+						const bool allow_hit = (meta_v8 & 0x00800000u) == 0u;
+						const uint even_node = cur_node & ~1u;
+
+						[[dont_unroll]]
+						for (uint slot = 0u; slot <= kind; ++slot) {
+							const uvec2 h = trinity_triangle_stream(first_ptr, slot, flag_word,
+							                                        rflags, cur_org, cur_dir);
+							const float t_num = uintBitsToFloat(h.x);
+							if (isFiniteF32(t_num)) {
+								const float t_hit = t_num * (1.0 / flushf(uintBitsToFloat(h.y)));
+								const float lim = allow_hit ? best_t : 0.0;
+								if (flushf(t_hit) < flushf(lim)) {
+									best_tri = (slot == 0u) ? even_node : (cur_node | 1u);
+									best_t = t_hit;
+									best_inst = cur_inst;
+								}
+							}
+						}
+
+						// Triangle node chaining (RDNA 0x0c48..0x0c74).
+						const uint chain_off = (meta_v8 >> 24u) & 249u;
+						if ((meta_v8 & 0x02000000u) == 0u) cur_node = prev_node_v52;
+						if (chain_off != 0u) next_cand = even_node + chain_off;
+					}
+					popped = bvh_stack_step_single(stack_ctrl, last_node, next_cand, lid);
+
+				} else if (is_inst) {
+					// ---------------------------------------------------------
+					// Instance node (kind 6): stream 1 uvec4 row at a time
+					// ---------------------------------------------------------
+					uint next_cand = 0xffffffffu;
+					if (valid && avail) {
+						vec3 n_org, n_dir;
+						uvec4 q = PtrUVec4(first_ptr).v;
+						vec3 r = uintBitsToFloat(q.xyz);
+						n_org.x = ((r.x * cur_org.x + r.y * cur_org.y) + r.z * cur_org.z) + uintBitsToFloat(q.w);
+						n_dir.x = (r.x * cur_dir.x + r.y * cur_dir.y) + r.z * cur_dir.z;
+
+						q = PtrUVec4(first_ptr + 16ul).v;
+						r = uintBitsToFloat(q.xyz);
+						n_org.y = ((r.x * cur_org.x + r.y * cur_org.y) + r.z * cur_org.z) + uintBitsToFloat(q.w);
+						n_dir.y = (r.x * cur_dir.x + r.y * cur_dir.y) + r.z * cur_dir.z;
+
+						q = PtrUVec4(first_ptr + 32ul).v;
+						r = uintBitsToFloat(q.xyz);
+						n_org.z = ((r.x * cur_org.x + r.y * cur_org.y) + r.z * cur_org.z) + uintBitsToFloat(q.w);
+						n_dir.z = (r.x * cur_dir.x + r.y * cur_dir.y) + r.z * cur_dir.z;
+
+						cur_org = n_org;
+						cur_dir = n_dir;
+
+						q = PtrUVec4(first_ptr + 48ul).v;
+						const uint lo = q.x, hi = q.y, blas_r = q.z, user = q.w;
+						const uint inst_flags = hi >> 22u;
+						uint merged = ((rflags | inst_flags) & 0x3f0u) | (inst_flags & 4u)
+							| ((rflags ^ inst_flags) & 8u);
+						if (((rflags & 1u) != 0u) || (((inst_flags & 1u) != 0u) && ((rflags & 2u) == 0u))) merged |= 1u;
+						if (((rflags & 2u) != 0u) || (((inst_flags & 2u) != 0u) && ((rflags & 1u) == 0u))) merged |= 2u;
+
+						cur_enc = uint64_t(lo) | (uint64_t((hi & 0x3fffffu) | (merged << 22u)) << 32u);
+						cur_inst = cur_node;
+						saved_inst = cur_node;
+						next_cand = ((0x00ffffffu & (user >> 24u)) == 0u) ? 0xffffffffu : blas_r;
+						blas_root = next_cand;
+					}
+					popped = bvh_stack_step_single(stack_ctrl, last_node, next_cand, lid);
+
+				} else {
+					// ---------------------------------------------------------
+					// Box node (kind 2, 3, 4, 5): split compressed vs full FP32
+					// ---------------------------------------------------------
+					uvec4 lo4 = uvec4(0xffffffffu), hi4 = uvec4(0xffffffffu);
+					vec4 lk4 = vec4(POS_INF), hk4 = vec4(POS_INF);
+					uint hit_count = 0u;
+					uint single_hit = 0xffffffffu;
+
+					if (valid) {
+						const vec3 inv_dir = vec3(1.0 / cur_dir.x, 1.0 / cur_dir.y, 1.0 / cur_dir.z);
+						if (!is_full) {
+							if (avail) {
+								eval_box4_compressed(first_ptr, rflags, ray_extent, cur_org, inv_dir,
+								                     lo4, lk4, hit_count, single_hit);
+							}
+							if (is_big) {
+								const uint64_t next_va = node_va + 64ul;
+								uint64_t nf_ptr = 0ul;
+								if ((next_va + 64ul) <= 0xfffffffffffful) {
+									nf_ptr = ((node_va & 16383ul) < 16320ul && first_ptr != 0ul)
+										? (first_ptr + 64ul)
+										: get_bda_pointer(next_va);
+								}
+								if (nf_ptr != 0ul) {
+									eval_box4_compressed(nf_ptr, rflags, ray_extent, cur_org, inv_dir,
+									                     hi4, hk4, hit_count, single_hit);
+								}
+							}
+						} else {
+							if (avail) {
+								eval_box4_full(first_ptr, second_ptr, ray_extent, cur_org, inv_dir,
+								               lo4, lk4, hit_count, single_hit);
+							}
+							if (is_big) {
+								const uint64_t next_va = node_va + 128ul;
+								uint64_t nf_ptr = 0ul, ns_ptr = 0ul;
+								if ((next_va + 128ul) <= 0xfffffffffffful) {
+									nf_ptr = get_bda_pointer(next_va);
+									if (nf_ptr != 0ul) {
+										ns_ptr = ((next_va & 16383ul) < 16320ul)
+											? (nf_ptr + 64ul)
+											: get_bda_pointer(next_va + 64ul);
+									}
+								}
+								if (nf_ptr != 0ul && ns_ptr != 0ul) {
+									eval_box4_full(nf_ptr, ns_ptr, ray_extent, cur_org, inv_dir,
+									               hi4, hk4, hit_count, single_hit);
+								}
+							}
+						}
+					}
+
+					if (hit_count == 0u) {
+						popped = bvh_stack_pop(stack_ctrl, lid);
+					} else if (hit_count == 1u) {
+						popped = bvh_stack_step_single(stack_ctrl, last_node, single_hit, lid);
+					} else if (!is_big) {
+						// 5-step sorting network in place on lo4/lk4.
+						CMP_SWAP_S(lo4.x, lk4.x, lo4.y, lk4.y);
+						CMP_SWAP_S(lo4.z, lk4.z, lo4.w, lk4.w);
+						CMP_SWAP_S(lo4.x, lk4.x, lo4.z, lk4.z);
+						CMP_SWAP_S(lo4.y, lk4.y, lo4.w, lk4.w);
+						CMP_SWAP_S(lo4.y, lk4.y, lo4.z, lk4.z);
+						popped = bvh_stack_step_box(stack_ctrl, last_node, lo4, hi4, false, lid);
+					} else {
+						// Exact 19-step sorting network in place on lo4/hi4/lk4/hk4 (no sn[8]/sk[8]).
+						CMP_SWAP_S(lo4.x, lk4.x, lo4.y, lk4.y);
+						CMP_SWAP_S(lo4.z, lk4.z, lo4.w, lk4.w);
+						CMP_SWAP_S(lo4.x, lk4.x, lo4.z, lk4.z);
+						CMP_SWAP_S(lo4.y, lk4.y, lo4.w, lk4.w);
+						CMP_SWAP_S(lo4.y, lk4.y, lo4.z, lk4.z);
+
+						CMP_SWAP_S(hi4.x, hk4.x, hi4.y, hk4.y);
+						CMP_SWAP_S(hi4.z, hk4.z, hi4.w, hk4.w);
+						CMP_SWAP_S(hi4.x, hk4.x, hi4.z, hk4.z);
+						CMP_SWAP_S(hi4.y, hk4.y, hi4.w, hk4.w);
+						CMP_SWAP_S(hi4.y, hk4.y, hi4.z, hk4.z);
+
+						CMP_SWAP_S(lo4.x, lk4.x, hi4.x, hk4.x);
+						CMP_SWAP_S(lo4.y, lk4.y, hi4.y, hk4.y);
+						CMP_SWAP_S(lo4.y, lk4.y, hi4.x, hk4.x);
+						CMP_SWAP_S(lo4.z, lk4.z, hi4.z, hk4.z);
+						CMP_SWAP_S(lo4.w, lk4.w, hi4.w, hk4.w);
+						CMP_SWAP_S(lo4.w, lk4.w, hi4.z, hk4.z);
+						CMP_SWAP_S(lo4.z, lk4.z, hi4.x, hk4.x);
+						CMP_SWAP_S(lo4.w, lk4.w, hi4.y, hk4.y);
+						CMP_SWAP_S(lo4.w, lk4.w, hi4.x, hk4.x);
+
+						popped = bvh_stack_step_box(stack_ctrl, last_node, lo4, hi4, true, lid);
+					}
+				}
+
+				// -------------------------------------------------------------
+				// Stack pop handling, TLAS restore, and walkback (RDNA 0x0cc4..0x0dd4)
+				// -------------------------------------------------------------
+				const bool restore_tlas = (int(stack_ctrl) < 0) || (int(popped) < -2);
+				last_node = 0xffffffffu;
+				if (restore_tlas) {
+					cur_enc = load_tlas_enc();
+					prev_node_v52 = saved_inst;
+					cur_org = vec3(uintBitsToFloat(lds_scratch[0][lid]),
+					               uintBitsToFloat(lds_scratch[1][lid]),
+					               uintBitsToFloat(lds_scratch[2][lid]));
+					cur_dir = vec3(uintBitsToFloat(lds_scratch[3][lid]),
+					               uintBitsToFloat(lds_scratch[4][lid]),
+					               uintBitsToFloat(lds_scratch[5][lid]));
+				} else {
+					prev_node_v52 = cur_node;
+				}
+
+				if (popped == 0xfffffffeu) break;
+
+				if (popped == 0xffffffffu) {
+					// Stack overflow walkback via parent pointer table (RDNA 0x0d1c..0x0dbc).
+					const uint64_t tlas_enc_u = load_tlas_enc();
+					const bool at_tlas = (cur_enc == tlas_enc_u);
+					if (at_tlas && prev_node_v52 == subgroupBroadcastFirst(flattened_srt.d[101])) break;
+
+					if (!at_tlas && (((prev_node_v52 & 7u) == 6u) || (prev_node_v52 == blas_root))) {
+						prev_node_v52 = saved_inst;
+						cur_enc = tlas_enc_u;
+						cur_org = vec3(uintBitsToFloat(lds_scratch[0][lid]),
+						               uintBitsToFloat(lds_scratch[1][lid]),
+						               uintBitsToFloat(lds_scratch[2][lid]));
+						cur_dir = vec3(uintBitsToFloat(lds_scratch[3][lid]),
+						               uintBitsToFloat(lds_scratch[4][lid]),
+						               uintBitsToFloat(lds_scratch[5][lid]));
+					}
+					last_node = prev_node_v52;
+					const uint64_t bvh_va = (cur_enc & 0x003ffffffffffffful) << 3u;
+					const uint64_t parent_va = bvh_va - uint64_t((prev_node_v52 >> 3u) << 2u);
+					popped = bda_load_u32(parent_va);
+				}
+
+				cur_node = popped;
+			}
+		}
+
+		// =====================================================================
+		// Post-traversal hit resolve (RDNA 0x0ddc..0x0e8c, spvasm L7948-8340)
+		// =====================================================================
+		uint prim_id = 0xffffffffu;
+		float total_hit_t = 0.0;
+		if (best_tri != 0xffffffffu) {
+			total_hit_t = uintBitsToFloat(lds_scratch[6][lid]) + best_t;
+			const uint64_t inst_va = load_tlas_addr() + (uint64_t(best_inst >> 3u) << 6u) + 48ul;
+			uint blas_lo = 0u, blas_hi = 0u;
+			if ((inst_va & 16383ul) <= 16376ul) {
+				const uint64_t ip = get_bda_pointer(inst_va);
+				if (ip != 0ul) {
+					blas_lo = PtrU32(ip).v;
+					blas_hi = PtrU32(ip + 4ul).v;
+				}
+			} else {
+				blas_lo = bda_load_u32(inst_va);
+				blas_hi = bda_load_u32(inst_va + 4ul);
+			}
+			const uint64_t blas_va = ((uint64_t(blas_hi & 0x3fffffu) << 32u) | uint64_t(blas_lo)) << 3u;
+			const uint64_t prim_va = blas_va + (uint64_t(best_tri >> 3u) << 6u)
+				+ uint64_t((best_tri << 2u) & 28u) + 48ul;
+			prim_id = bda_load_u32(prim_va) & 0x3fffffffu;
+		}
+
+		const float signed_t = (prim_id != 0xffffffffu) ? total_hit_t : -1.0;
+		hit_dist_v36 = gmax(0.0, signed_t);
+		hit_v37 = (signed_t > -FLT_MIN_NORM);
+		if (hit_v37 && ((state_pk & 0x400u) == 0u)) {
+			vis_v11 = 1.0 - uintBitsToFloat(lds_scratch[7][lid]);
+		}
+	}
+
+	// =========================================================================
+	// Visibility / transmission penumbra & output packing (RDNA 0x0e8c..0x1078)
+	// Reload reservoir words from buffers[0] here (0 regs carried across BVH loop).
+	// =========================================================================
+	const bool back_trans_v34 = ((state_pk & 0x400u) != 0u);
+	float out_v0, out_v1_cmp, out_v3;
+	if (!hit_v37 || !back_trans_v34) {
+		out_v3 = 1000.0;
+		out_v1_cmp = 1000.0;
+		out_v0 = hit_v37 ? vis_v11 : 1.0;
+		hit_dist_v36 = hit_v37 ? hit_dist_v36 : uintBitsToFloat(0x7f7fffffu);
+	} else {
+		const uint sss_idx = (state_pk >> 11u) & 7u;
+		const uint64_t s4_va = uint64_t(subgroupBroadcastFirst(shader_data.d[2]))
+		                     | (uint64_t(subgroupBroadcastFirst(shader_data.d[3])) << 32u);
+		const uint64_t tbl_va = s4_va + uint64_t(sss_idx << 4u) + 488ul;
+		float sss_v20 = 0.0, sss_v21 = 0.0;
+		if ((tbl_va & 16383ul) <= 16376ul) {
+			const uint64_t tp = get_bda_pointer(tbl_va);
+			if (tp != 0ul) {
+				sss_v20 = uintBitsToFloat(PtrU32(tp).v);
+				sss_v21 = uintBitsToFloat(PtrU32(tp + 4ul).v);
+			}
+		} else {
+			sss_v20 = uintBitsToFloat(bda_load_u32(tbl_va));
+			sss_v21 = uintBitsToFloat(bda_load_u32(tbl_va + 4ul));
+		}
+		const float thick = uintBitsToFloat(lds_scratch[7][lid]) - hit_dist_v36;
+		const float inv_s20 = 1.0 / flushf(sss_v20);
+		out_v0 = 0.0;
+		out_v1_cmp = gmax(0.0, fma(-0.25, sss_v21, 1.0));
+		out_v3 = gmax(0.0, fma(inv_s20 * thick, uintBitsToFloat(0x3eaaaaabu), -0.25 * sss_v21));
+	}
+
+	// Recompute pixel buffer indices & reload reservoir fields from buffers[0] (L1 hot).
+	const uint pidx_w = ((gl_WorkGroupID.x << 3u) + gl_LocalInvocationID.x)
+		+ ((gl_WorkGroupID.y << 2u) + gl_LocalInvocationID.y) * subgroupBroadcastFirst(flattened_srt.d[51]);
+	const uint bases_pk = subgroupBroadcastFirst(shader_data.d[9]);
+	const uint base0_w = bases_pk & 255u;
+	const uint base3_w = (bases_pk >> 24u) & 255u;
+	const uint stride0_w = subgroupBroadcastFirst(shader_data.d[10]) & 16383u;
+	const uint stride3_w = (subgroupBroadcastFirst(shader_data.d[11]) >> 16u) & 16383u;
+	const uint b0_off_w = pidx_w * stride0_w;
+
+	const uint i0 = bidx(b0_off_w + 0u  + base0_w, base0_w);
+	const uint i1 = bidx(b0_off_w + 4u  + base0_w, base0_w);
+	const uint i2 = bidx(b0_off_w + 8u  + base0_w, base0_w);
+	const uint i3 = bidx(b0_off_w + 12u + base0_w, base0_w);
+	const uint i4 = bidx(b0_off_w + 16u + base0_w, base0_w);
+	const uint i5 = bidx(b0_off_w + 20u + base0_w, base0_w);
+
+	const uint v29_w = buffers[0].d[i0];
+	const uint v10_w = buffers[0].d[i1];
+	const uint v27_w = buffers[0].d[i2];
+	const uint v18_w = buffers[0].d[i4];
+	const uint v19_w = buffers[0].d[i5];
+
+	uint out_v9 = v29_w;
+	uint out_v1_store = v19_w;
+	uint out_v2_pk;
+	uint out_v12 = 0u;
+
+	bool write_new_pack = true;
+	if (subgroupBroadcastFirst(flattened_srt.d[111]) != 0u) {
+		const bool s0_no_trans = !back_trans_v34;
+		const bool s1_dark = uintBitsToFloat(0x3c23d70au) > out_v0; // 0.01 > out_v0
+		const bool penumbra_gt = flushf(out_v3) > flushf(out_v1_cmp);
+		if (s0_no_trans || (s1_dark && penumbra_gt)) {
+			write_new_pack = false;
+			out_v2_pk = v27_w & 0x003fffffu;
+			out_v9 = (s1_dark || !s0_no_trans) ? 0u : v29_w;
+			out_v1_store = (!s0_no_trans) ? 0u : (s1_dark ? 0u : v19_w);
+			const uint raw12_w = buffers[0].d[i3];
+			const uint v31_w = (raw12_w >> 16u) & 0xffu;
+			const int v28_w = bitfieldExtract(int(raw12_w), 0, 8);
+			const int v30_w = bitfieldExtract(int(raw12_w), 8, 8);
+			const uint c_v28 = uint(clamp(v28_w, -127, 127)) & 0xffu;
+			const uint c_v30 = uint(clamp(v30_w, -127, 127)) & 0xffu;
+			out_v12 = (v31_w << 16u) | (c_v30 << 8u) | c_v28;
+		}
+	}
+
+	if (write_new_pack) {
+		const float c0 = clamp(gmax(0.0, out_v0), 0.0, 1.0);
+		const uint h_v3 = packHalf2x16(vec2(out_v3, 0.0)) & 0xffffu;
+		const uint q_v0 = f32_to_u32_sat(63.0 * c0);
+		out_v2_pk = (q_v0 << 16u) | h_v3;
+		out_v9 = v29_w;
+		out_v1_store = v19_w;
+		// v31 = 0, v28 = 0, v30 = 0 -> out_v12 = 0u.
+	}
+
+	// Pack final 6 dwords to buffers[0] + 1 dword to buffers[3] with dirty tracking
+	// (RDNA 0x1000..0x1078, spvasm L8628-9104).
+	const uint age_u = f32_to_u32_sat(float(v27_w >> 22u));
+	const uint out_v11 = (age_u << 22u) | out_v2_pk;
+
+	const uint64_t track_table = uint64_t(subgroupBroadcastFirst(shader_data.d[12]))
+	                           | (uint64_t(subgroupBroadcastFirst(shader_data.d[13])) << 32u);
+	const uint len0 = uint(buffers[0].d.length());
+
+	buffers[0].d[i4] = v18_w;
+	buffers[0].d[i5] = out_v1_store;
+	buffers[0].d[i0] = out_v9;
+	buffers[0].d[i1] = v10_w;
+	buffers[0].d[i2] = out_v11;
+	buffers[0].d[i3] = out_v12;
+
+	if (track_table != 0ul) {
+		const uvec4 e0 = PtrUVec4(track_table).v;
+		markStoreEntry(e0, i4, len0);
+		markStoreEntry(e0, i5, len0);
+		markStoreEntry(e0, i0, len0);
+		markStoreEntry(e0, i1, len0);
+		markStoreEntry(e0, i2, len0);
+		markStoreEntry(e0, i3, len0);
+	}
+
+	const uint len3 = uint(buffers[3].d.length());
+	const uint raw3 = pidx_w * stride3_w + base3_w;
+	const uint clamped3 = min((raw3 >= base3_w) ? raw3 : BCAP, BCAP);
+	if ((clamped3 + 3u) >= clamped3 && ((clamped3 + 3u) >> 2u) < len3) {
+		const uint dw3 = (clamped3 & ~3u) >> 2u;
+		buffers[3].d[dw3] = floatBitsToUint(hit_dist_v36);
+		if (track_table != 0ul) {
+			const uvec4 e3 = PtrUVec4(track_table + 48ul).v;
+			markStoreEntry(e3, dw3, len3);
+		}
+	}
+}

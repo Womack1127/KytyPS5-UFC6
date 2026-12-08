@@ -1,0 +1,190 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>KytyPS5-UFC6: UFC 6 on PC at 60 fps, work in progress</title>
+<meta name="description" content="A KytyPS5 fork tuned for EA Sports UFC 6: frame capture and headless replay, hand-written shader replacements, renderer and translator optimizations.">
+<style>
+  :root {
+    --bg: #0d0f12; --panel: #15181d; --line: #262b33; --text: #e6e8eb; --muted: #9aa3ad;
+    --accent: #e0383e; --accent2: #f2c94c; --ok: #4cc38a;
+    font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--text); line-height: 1.6; }
+  a { color: var(--accent2); }
+  code, pre { font-family: ui-monospace, "Cascadia Code", Consolas, monospace; font-size: .9em; }
+  code { background: #1d2128; padding: .1em .35em; border-radius: 4px; }
+  pre { background: #1d2128; padding: 1rem; border-radius: 8px; overflow-x: auto; border: 1px solid var(--line); }
+  pre code { background: none; padding: 0; }
+  .wrap { max-width: 1040px; margin: 0 auto; padding: 0 1.25rem; }
+  header { border-bottom: 1px solid var(--line); background: linear-gradient(180deg, #1a0f11 0%, var(--bg) 100%); }
+  nav { display: flex; justify-content: space-between; align-items: center; padding: 1rem 0; }
+  nav .brand { font-weight: 700; letter-spacing: .02em; }
+  nav .brand span { color: var(--accent); }
+  nav a.btn { text-decoration: none; }
+  .hero { padding: 3.5rem 0 3rem; }
+  .hero h1 { font-size: clamp(2rem, 5vw, 3.2rem); line-height: 1.1; margin: 0 0 1rem; }
+  .hero h1 em { font-style: normal; color: var(--accent); }
+  .hero p { color: var(--muted); font-size: 1.15rem; max-width: 46rem; margin: 0 0 1.75rem; }
+  .btn { display: inline-block; padding: .65rem 1.1rem; border-radius: 8px; font-weight: 600; color: var(--text);
+         border: 1px solid var(--line); background: var(--panel); margin: 0 .5rem .5rem 0; text-decoration: none; }
+  .btn.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+  .btn:hover { filter: brightness(1.12); }
+  section { padding: 2.75rem 0; border-bottom: 1px solid var(--line); }
+  h2 { font-size: 1.6rem; margin: 0 0 1.25rem; }
+  h3 { margin: 0 0 .4rem; font-size: 1.08rem; }
+  .note { border-left: 3px solid var(--accent2); background: var(--panel); padding: .9rem 1.1rem; border-radius: 0 8px 8px 0; }
+  .stats { display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: 1rem; }
+  .stat { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 1.1rem 1.2rem; }
+  .stat b { display: block; font-size: 1.9rem; line-height: 1.2; }
+  .stat small { color: var(--muted); }
+  .stat.goal b { color: var(--ok); }
+  .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(290px, 1fr)); gap: 1rem; }
+  .card { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 1.2rem 1.3rem; }
+  .card p { margin: 0; color: var(--muted); }
+  .steps { counter-reset: s; list-style: none; padding: 0; margin: 0; }
+  .steps li { counter-increment: s; position: relative; padding: 0 0 1rem 2.6rem; }
+  .steps li::before { content: counter(s); position: absolute; left: 0; top: 0; width: 1.8rem; height: 1.8rem;
+                      border-radius: 50%; background: var(--accent); color: #fff; font-weight: 700;
+                      display: grid; place-items: center; font-size: .9rem; }
+  table { width: 100%; border-collapse: collapse; }
+  td, th { text-align: left; padding: .55rem .6rem; border-bottom: 1px solid var(--line); vertical-align: top; }
+  th { color: var(--muted); font-weight: 600; }
+  footer { padding: 2rem 0 3rem; color: var(--muted); font-size: .92rem; }
+</style>
+</head>
+<body>
+<header>
+  <div class="wrap">
+    <nav>
+      <div class="brand">KytyPS5-<span>UFC6</span></div>
+      <a class="btn repo-link" href="#">Source on GitHub</a>
+    </nav>
+    <div class="hero">
+      <h1>UFC 6 on PC, chasing a <em>locked 60</em></h1>
+      <p>A fork of the KytyPS5 translation layer tuned for EA Sports UFC 6 (PPSA23566): PS5 Pro mode at native
+        1440p with DLAA, crowd, ray tracing and full shadows. Most of the engine work helps other games too.</p>
+      <a class="btn primary release-link" href="#">Download v1.0</a>
+      <a class="btn" href="#play">How to play</a>
+      <a class="btn repo-link" href="#">Source code</a>
+    </div>
+  </div>
+</header>
+
+<main>
+  <section>
+    <div class="wrap">
+      <div class="note"><b>No game files here.</b> No executables, assets, firmware, keys, shader dumps or captures.
+        Everything in the repository was written or rewritten by us. You need your own legally dumped copy of the
+        game. Not affiliated with Sony, EA or the KytyPS5 developers.</div>
+    </div>
+  </section>
+
+  <section>
+    <div class="wrap">
+      <h2>Where it stands</h2>
+      <div class="stats">
+        <div class="stat"><b>44&ndash;50 fps</b><small>Fights, Pro mode, native 1440p + DLAA, crowd, RT, full shadows</small></div>
+        <div class="stat"><b>17.5 ms</b><small>GPU busy per fight frame in that mode (best runs)</small></div>
+        <div class="stat"><b>58</b><small>Hand-written shader replacements for the heaviest passes</small></div>
+        <div class="stat goal"><b>16.7 ms</b><small>The target: every frame, every arena</small></div>
+      </div>
+      <p style="color:var(--muted);margin-top:1rem">Test PC: RTX 3090, Ryzen 7 7800X3D, 32 GB. What is left is
+        mostly idle time between GPU submissions and a few heavy shaders. AMD and Intel support is part of the goal.</p>
+    </div>
+  </section>
+
+  <section>
+    <div class="wrap">
+      <h2>What the fork adds</h2>
+      <div class="grid">
+        <div class="card"><h3>A real launcher</h3>
+          <p>Extract and play. PLAY button, graphics presets from Low to Ultra, PS5 Pro + DLSS, display, audio and
+            controller settings, logs, and the cheats tucked into one folder, all off until you want them.</p></div>
+        <div class="card"><h3>Frame capture and headless replay</h3>
+          <p>Record a stretch of a fight (GPU submissions plus the memory they touch), then replay it without the
+            game. Every end-of-pipe write is checked per address and GPU timestamps come from the capture, so
+            200-frame A/B runs repeat within about 1%.</p></div>
+        <div class="card"><h3>Shader replacements</h3>
+          <p>GLSL rewrites of the heaviest compute and pixel shaders (shadows, hair, cloth, TAA, ray tracing,
+            post effects, menus), loaded only when both the game hash and the translation hash match.</p></div>
+        <div class="card"><h3>Shader translator</h3>
+          <p>Exec-mask select sinking, native half-float math, wave vote ops, read-only buffer decorations, lazy
+            array lengths, faster BVH8 ray tracing code, optional wave64 as two warps.</p></div>
+        <div class="card"><h3>Renderer</h3>
+          <p>Narrower barriers, dependency-chain flush skipping, fault scan on flip, idle buffer cleanup, direct
+            GPU tiler shaders, DLSS/DLAA and FSR paths, and a portability tier for AMD and Intel.</p></div>
+        <div class="card"><h3>Diagnostics</h3>
+          <p>Drain stats every 30 s (GPU busy and gap, draws, barriers), per-shader GPU zones, GPU timeline, Tracy
+            zones, Nsight helpers, and <code>fightreport.py</code> to summarize and A/B the logs.</p></div>
+        <div class="card"><h3>Switches, not forks of forks</h3>
+          <p>New behaviour sits behind <code>KYTY_*</code> switches and stays off unless set.
+            <code>Play-perf.cmd</code> documents each one next to the word that turns it on.</p></div>
+      </div>
+    </div>
+  </section>
+
+  <section id="play">
+    <div class="wrap">
+      <h2>How to play</h2>
+      <ol class="steps">
+        <li><b>Download</b> <code>UFC6-Kyty-v1.0.zip</code> from the <a class="release-link" href="#">Releases page</a>
+          and extract it anywhere.</li>
+        <li><b>Open</b> <code>UFC6-Launcher.exe</code>.</li>
+        <li><b>First time only:</b> click <b>CHOOSE GAME</b> and pick your UFC 6 folder (the one with
+          <code>eboot.bin</code>).</li>
+        <li><b>Click PLAY.</b> Graphics, PS5 Pro + DLSS, audio, controller and cheats are all in the launcher's menus.</li>
+      </ol>
+      <p style="color:var(--muted)">PS5 Pro mode uses NVIDIA DLSS (RTX cards): put <code>nvngx_dlss.dll</code> in the
+        <code>dlss</code> folder next to the launcher. If PORTHEON is installed it is found automatically.
+        Building from source is described in the README.</p>
+      <p style="color:var(--muted)"><b>Something wrong?</b> Click <b>Report a problem</b> in the launcher (bottom
+        left). It saves a zip with your PC specs, settings and the last game's log (your user and PC names taken out)
+        and opens a <a class="issue-link" href="#">new issue</a> with your details filled in: describe the problem
+        and drag the zip in.</p>
+    </div>
+  </section>
+
+  <section>
+    <div class="wrap">
+      <h2>What is in the repository</h2>
+      <table>
+        <tr><th>Path</th><th>Contents</th></tr>
+        <tr><td><code>src/</code></td><td>The emulator, with our changes on top of peepoxx/KytyPS5</td></tr>
+        <tr><td><code>ufc6/launcher/</code></td><td>The launcher source, its build and the release packer</td></tr>
+        <tr><td><code>ufc6/run/</code></td><td>Launch and test scripts, report scripts, game patch JSON</td></tr>
+        <tr><td><code>ufc6/lab/study5/replace/</code></td><td>The 58 compiled shader replacements</td></tr>
+        <tr><td><code>ufc6/lab/study*/</code></td><td>Shader rewrites (GLSL), benches and notes</td></tr>
+        <tr><td><code>ufc6/lab/replay/</code></td><td>Headless replay bench</td></tr>
+        <tr><td><code>ufc6/lab/tools/</code></td><td>Log reports, single-dispatch GPU bench, screenshot A/B</td></tr>
+        <tr><td><code>ufc6/tools/shader-map/</code></td><td>Maps game shader hashes to the game's shader names</td></tr>
+        <tr><td><code>ufc6/lab/HANDOFF.md</code></td><td>The full work log</td></tr>
+      </table>
+    </div>
+  </section>
+</main>
+
+<footer>
+  <div class="wrap">
+    GPL-2.0. Built on the work of the KytyPS5 developers and contributors and Kyty by InoriRus; peepoxx (the
+    KytyPS5 fork this starts from); <b>PORTHEON</b> by XAndromedaXR (the UFC 6 game patch set, the PS5 Pro DLSS
+    patches, two fight cheats, and the launcher this one is modelled on); and Gabo-111 (Kyty-UFC5-Optimized).
+    Some code and shader rewrites were written with AI assistance and checked in play-tests and headless replays.
+    Not affiliated with Sony, EA, PORTHEON or the KytyPS5 developers.
+  </div>
+</footer>
+
+<script>
+  // user.github.io/Repo -> github.com/user/Repo, so the page needs no hard-coded account name
+  (function () {
+    var host = location.hostname, parts = location.pathname.split("/").filter(Boolean), url = "../";
+    if (/\.github\.io$/.test(host) && parts.length) url = "https://github.com/" + host.split(".")[0] + "/" + parts[0];
+    document.querySelectorAll(".repo-link").forEach(function (a) { a.href = url; });
+    document.querySelectorAll(".release-link").forEach(function (a) { a.href = url.replace(/\/?$/, "/releases/latest"); });
+    document.querySelectorAll(".issue-link").forEach(function (a) { a.href = url.replace(/\/?$/, "/issues/new/choose"); });
+  })();
+</script>
+</body>
+</html>

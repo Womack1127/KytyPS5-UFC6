@@ -333,7 +333,7 @@ void DefineDescriptors(EmitterState& state) {
 			    ConstantU32(state, static_cast<uint32_t>(binding.resources.size())));
 		};
 		switch (binding.kind) {
-			case IR::DescriptorBindingKind::Buffers:
+			case IR::DescriptorBindingKind::Buffers: {
 				state.storage_buffer_variable =
 				    Define(ArrayType(StorageBufferType(state)), "buffers");
 				if (state.requirements.buffer_u8) {
@@ -348,9 +348,18 @@ void DefineDescriptors(EmitterState& state) {
 					state.storage_buffer_u64_variable =
 					    Define(ArrayType(StorageBufferType(state, 64)), "buffers_u64");
 				}
+				const bool readonly_buffers =
+				    !state.program.info.buffers.empty() &&
+				    std::ranges::all_of(state.program.info.buffers, [](const auto& b) {
+					    return !b.written && !b.atomic;
+				    });
 				for (const auto variable: {state.storage_buffer_variable, state.storage_buffer_u8_variable,
 				                           state.storage_buffer_u16_variable, state.storage_buffer_u64_variable}) {
 					if (variable == 0) continue;
+					if (readonly_buffers) {
+						state.builder.AddAnnotation(spv::OpDecorate, variable,
+						                            spv::DecorationNonWritable);
+					}
 					if (state.storage_buffer_u8_variable != 0 || state.storage_buffer_u16_variable != 0 ||
 					    state.storage_buffer_u64_variable != 0) {
 						state.builder.AddAnnotation(spv::OpDecorate, variable, spv::DecorationAliased);
@@ -362,6 +371,7 @@ void DefineDescriptors(EmitterState& state) {
 					}
 				}
 				break;
+			}
 			case IR::DescriptorBindingKind::BdaPagetable:
 				state.bda_pagetable_variable = Define(StorageBufferType(state, 64), "bda_pagetable");
 				break;
@@ -388,6 +398,18 @@ void DefineDescriptors(EmitterState& state) {
 			case IR::DescriptorBindingKind::Gds:
 				state.gds_variable = Define(StorageBufferType(state), "gds");
 				break;
+			case IR::DescriptorBindingKind::UniformBuffers: {
+				// Tightly packed words: needs uniformBufferStandardLayout.
+				const auto words = state.builder.DecoratedType(
+				    spv::OpTypeArray, {{spv::OpDecorate, {spv::DecorationArrayStride, 4u}}},
+				    TypeU32(state), ConstantU32(state, IR::UniformBufferBytes / 4u));
+				const auto block = state.builder.DecoratedType(
+				    spv::OpTypeStruct, {{spv::OpMemberDecorate, {0u, spv::DecorationOffset, 0u}},
+				                        {spv::OpDecorate, {spv::DecorationBlock}}}, words);
+				state.uniform_buffer_variable =
+				    Define(ArrayType(block), "uniform_buffers", spv::StorageClassUniform);
+				break;
+			}
 			case IR::DescriptorBindingKind::SharedMemory:
 				state.lds_variable = Define(StorageBufferType(state), "lds_dwords");
 				state.builder.AddAnnotation(spv::OpDecorate, state.lds_variable, spv::DecorationCoherent);
@@ -872,6 +894,9 @@ void DefineModule(EmitterState& state) {
 	}
 	if (state.lane_count == 2 || state.split_wave || state.requirements.subgroup_ballot) {
 		state.builder.RequireCapability(spv::CapabilityGroupNonUniformBallot);
+	}
+	if (state.lane_count == 2) {
+		state.builder.RequireCapability(spv::CapabilityGroupNonUniformVote);
 	}
 	if (state.requirements.subgroup_shuffle) {
 		state.builder.RequireCapability(spv::CapabilityGroupNonUniformShuffle);

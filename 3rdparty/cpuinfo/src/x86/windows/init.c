@@ -9,6 +9,9 @@
 #include <cpuinfo/log.h>
 
 #include <windows.h>
+#ifndef max
+#define max(a, b) (((a) > (b)) ? (a) : (b))
+#endif
 
 #ifdef __GNUC__
   #define CPUINFO_ALLOCA __builtin_alloca

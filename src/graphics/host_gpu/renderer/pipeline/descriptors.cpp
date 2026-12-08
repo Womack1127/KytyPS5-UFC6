@@ -14,6 +14,7 @@
 #include "graphics/guest_gpu/gpu_defs.h"
 #include "graphics/guest_gpu/gpu_format.h"
 #include "graphics/shader/recompiler/BufferFormat.h"
+#include "graphics/shader/recompiler/ShaderRecompiler.h"
 #include "graphics/guest_gpu/graphicsRun.h"
 #include "graphics/guest_gpu/hardwareContext.h"
 #include "graphics/guest_gpu/tile.h"
@@ -87,6 +88,7 @@ vk::DescriptorType NativeDescriptorType(BindingKind kind) {
 		case BindingKind::FlattenedSrt:
 		case BindingKind::ShaderData:
 		case BindingKind::SharedMemory: return vk::DescriptorType::eStorageBuffer;
+		case BindingKind::UniformBuffers: return vk::DescriptorType::eUniformBuffer;
 		case BindingKind::Count: EXIT("invalid native descriptor binding kind");
 	}
 	EXIT("invalid native descriptor binding kind");
@@ -94,6 +96,24 @@ vk::DescriptorType NativeDescriptorType(BindingKind kind) {
 
 uint32_t NativeDescriptorCount(const ShaderRecompiler::IR::DescriptorBinding& binding) {
 	return binding.resources.empty() ? 1u : static_cast<uint32_t>(binding.resources.size());
+}
+
+// The uniform view of a constant-only buffer: its storage view, at most 64 KiB of it (the shader
+// reads no further). A null descriptor stays one.
+vk::DescriptorBufferInfo UniformView(vk::DescriptorBufferInfo view) {
+	if (view.buffer != nullptr) {
+		view.range = std::min<vk::DeviceSize>(view.range, ShaderRecompiler::IR::UniformBufferBytes);
+		// The device checks uniform ranges in 16-byte units (NVIDIA): words past a range that is
+		// not a multiple of 16 may read memory instead of zero. Reported for the first 32.
+		if (view.range % 16u != 0u) {
+			static std::atomic<uint32_t> reported {0};
+			if (reported.fetch_add(1, std::memory_order_relaxed) < 32u) {
+				std::printf("uniform-view: range 0x%" PRIx64 " not a multiple of 16 (offset 0x%" PRIx64 ")\n",
+				            static_cast<uint64_t>(view.range), static_cast<uint64_t>(view.offset));
+			}
+		}
+	}
+	return view;
 }
 
 vk::DescriptorImageInfo MakeImageInfo(const TextureBinding& texture, uint32_t element) {
@@ -159,7 +179,14 @@ NativeStorageBuffer(RenderContext& context, const PreparedBindings::BufferSource
 		return {context.GetBufferCache().GetBuffer(NULL_BUFFER_ID).Handle(), 0, 16};
 	}
 	const auto& graphics  = context.GetGraphics();
-	const auto  alignment = graphics.StorageMinAlignment();
+	// With uniform views (constant-only buffers), every storage view is aligned for both, so the
+	// shader's byte adjustment holds for the uniform view of the same range.
+	static const bool uniform_views = ShaderRecompiler::UniformBuffersEnabled();
+	const auto       alignment     = uniform_views
+	                                    ? std::max<vk::DeviceSize>(
+	                                          graphics.StorageMinAlignment(),
+	                                          graphics.GetPhysicalDeviceProperties().limits.minUniformBufferOffsetAlignment)
+	                                    : graphics.StorageMinAlignment();
 	if (size > graphics.GetPhysicalDeviceProperties().limits.maxStorageBufferRange) {
 		EXIT("storage buffer range is unsupported\n");
 	}
@@ -224,6 +251,20 @@ NativeStorageBuffer(RenderContext& context, const PreparedBindings::BufferSource
 		// in whole dwords: a trailing partial dword is out of range. A range without one whole
 		// dword is a null descriptor, which the device treats as empty.
 		range &= ~vk::DeviceSize {sizeof(uint32_t) - 1};
+		// Shaders clamp out-of-range offsets to HardwareBoundsByteCap and expect zero there: a
+		// longer range (guest buffers of 2 GiB or more) would read real data instead. Nothing past
+		// the cap is addressable anyway. (Not seen in UFC 6 so far: the log line never fired.)
+		if (range > ShaderRecompiler::HardwareBoundsByteCap) {
+			static std::atomic<uint32_t> capped {0};
+			if (capped.fetch_add(1, std::memory_order_relaxed) < 16u) {
+				std::printf("storage-bounds: range 0x%" PRIx64 " at 0x%016" PRIx64
+				            " capped to 0x%x (written=%d scalar=%d)\n",
+				            static_cast<uint64_t>(range), static_cast<uint64_t>(address),
+				            ShaderRecompiler::HardwareBoundsByteCap, resource.written ? 1 : 0,
+				            resource.scalar ? 1 : 0);
+			}
+			range = ShaderRecompiler::HardwareBoundsByteCap;
+		}
 		if (range == 0) {
 			buffer_offset = 0;
 			null_address();
@@ -1844,21 +1885,92 @@ PreparedBindings& RenderExecutor::StageRecord(uint32_t slot, const ShaderStageRu
 	if (!StageRecordsEnabled()) {
 		return fallback;
 	}
+	// KYTY_STAGE_RECORD_FAST=1 (toggle via KYTY_STAGE_RECORD_FAST_OFF_FILE):
+	// 1-entry MRU cache per stage slot + hash bypass when a stage binds no images (most VS stages).
+	static const bool fast_env = [] {
+		const char* text = KYTY_GETENV("KYTY_STAGE_RECORD_FAST");
+		return text != nullptr && std::strcmp(text, "0") != 0;
+	}();
+	static FileSwitch fast_off(KYTY_GETENV("KYTY_STAGE_RECORD_FAST_OFF_FILE"), "stage-record-fast");
+	static const bool fast_verify = KYTY_GETENV("KYTY_VERIFY_STAGE_RECORD_FAST") != nullptr;
+	const bool        fast_on     = fast_env && !fast_off.Exists();
+	struct StageRecordFastStats {
+		uint64_t calls       = 0;
+		uint64_t mru_hits    = 0;
+		uint64_t empty_hits  = 0;
+		uint64_t verify_diff = 0;
+		std::chrono::steady_clock::time_point window = std::chrono::steady_clock::now();
+		void MaybePrint() {
+			const auto now = std::chrono::steady_clock::now();
+			if (now - window < std::chrono::seconds(5)) return;
+			const double pct =
+			    calls ? 100.0 * static_cast<double>(mru_hits) / static_cast<double>(calls) : 0.0;
+			std::printf("stage-record-fast: mru=%" PRIu64 "/%" PRIu64 " (%.1f%%) empty-img=%" PRIu64
+			            " verify-diff=%" PRIu64 "\n",
+			            mru_hits, calls, pct, empty_hits, verify_diff);
+			std::fflush(stdout);
+			*this  = {};
+			window = now;
+		}
+	};
+	static StageRecordFastStats s_stage_record_stats;
+
+	const auto& images = runtime.resources->images;
+	if (fast_on && slot < m_last_stage_record.size()) {
+		s_stage_record_stats.calls++;
+		auto& mru = m_last_stage_record[slot];
+		if (mru.record != nullptr && mru.program == runtime.program &&
+		    (images.empty() ? mru.images.empty() : std::ranges::equal(images, mru.images))) {
+			s_stage_record_stats.mru_hits++;
+			if (images.empty()) {
+				s_stage_record_stats.empty_hits++;
+			}
+			if (fast_verify) [[unlikely]] {
+				const auto check_key =
+				    images.empty()
+				        ? reinterpret_cast<uint64_t>(runtime.program)
+				        : XXH3_64bits_withSeed(images.data(), images.size() * sizeof(images[0]),
+				                               reinterpret_cast<uint64_t>(runtime.program));
+				auto& records = m_graphics_bindings.records[slot];
+				const auto found = records.find(check_key);
+				if (found == records.end() || found->second.get() != mru.record) {
+					s_stage_record_stats.verify_diff++;
+				}
+			}
+			s_stage_record_stats.MaybePrint();
+			return *mru.record;
+		}
+		s_stage_record_stats.MaybePrint();
+	}
 	// Draws of one program mostly cycle through a few materials: each program and image descriptor
 	// set keeps its own bindings, so its images (the image group) and buffer and view sources stay
 	// recorded while other draws come between. A key collision only shares one record.
-	const auto& images  = runtime.resources->images;
-	const auto  key     = XXH3_64bits_withSeed(images.data(), images.size() * sizeof(images[0]),
-	                                           reinterpret_cast<uint64_t>(runtime.program));
-	auto&       records = m_graphics_bindings.records[slot];
+	const auto key =
+	    (fast_on && images.empty())
+	        ? reinterpret_cast<uint64_t>(runtime.program)
+	        : XXH3_64bits_withSeed(images.data(), images.size() * sizeof(images[0]),
+	                               reinterpret_cast<uint64_t>(runtime.program));
+	auto& records = m_graphics_bindings.records[slot];
+	PreparedBindings* result = nullptr;
 	if (const auto found = records.find(key); found != records.end()) {
-		return *found->second;
+		result = found->second.get();
+	} else {
+		// Bounded: a scene change starts over.
+		if (records.size() >= 8192) {
+			records.clear();
+			if (slot < m_last_stage_record.size()) {
+				m_last_stage_record[slot] = {};
+			}
+		}
+		result = records.emplace(key, std::make_unique<PreparedBindings>()).first->second.get();
 	}
-	// Bounded: a scene change starts over.
-	if (records.size() >= 8192) {
-		records.clear();
+	if (fast_on && slot < m_last_stage_record.size()) {
+		auto& mru   = m_last_stage_record[slot];
+		mru.program = runtime.program;
+		mru.images  = images;
+		mru.record  = result;
 	}
-	return *records.emplace(key, std::make_unique<PreparedBindings>()).first->second;
+	return *result;
 }
 
 static uint32_t BindlessBindingFor(const ShaderRecompiler::IR::ImageResource& resource) {
@@ -2455,10 +2567,76 @@ void RenderExecutor::PrepareBindings(const ShaderStageRuntime& runtime,
 		g_bind_stats.prepare_count[kind]++;
 	}
 	g_draw_phases.Mark(DrawPhaseTimer::StageTextures);
-	prepared.samplers.reserve(program.info.samplers.size());
-	for (uint32_t i = 0; i < program.info.samplers.size(); i++) {
-		prepared.samplers.push_back(NativeSampler(
-		    m_context, program, i, snapshot.samplers[program.info.samplers[i].snapshot_index]));
+	// KYTY_SAMPLER_GROUP=1 (toggle via KYTY_SAMPLER_GROUP_OFF_FILE):
+	// Cache immutable vk::Sampler handles per stage record when program + sampler S# match.
+	static const bool sampler_group_env = [] {
+		const char* text = KYTY_GETENV("KYTY_SAMPLER_GROUP");
+		return text != nullptr && std::strcmp(text, "0") != 0;
+	}();
+	static FileSwitch sampler_group_off(KYTY_GETENV("KYTY_SAMPLER_GROUP_OFF_FILE"), "sampler-group");
+	static const bool sampler_group_verify = KYTY_GETENV("KYTY_VERIFY_SAMPLER_GROUP") != nullptr;
+	const bool        sampler_group_on = sampler_group_env && !sampler_group_off.Exists();
+	struct SamplerGroupStats {
+		uint64_t stages      = 0;
+		uint64_t hits        = 0;
+		uint64_t misses      = 0;
+		uint64_t verify_diff = 0;
+		std::chrono::steady_clock::time_point window = std::chrono::steady_clock::now();
+		void MaybePrint() {
+			const auto now = std::chrono::steady_clock::now();
+			if (now - window < std::chrono::seconds(5)) return;
+			const double pct =
+			    stages ? 100.0 * static_cast<double>(hits) / static_cast<double>(stages) : 0.0;
+			std::printf("sampler-group: hits=%" PRIu64 "/%" PRIu64 " (%.1f%%) misses=%" PRIu64
+			            " verify-diff=%" PRIu64 "\n",
+			            hits, stages, pct, misses, verify_diff);
+			std::fflush(stdout);
+			*this  = {};
+			window = now;
+		}
+	};
+	static SamplerGroupStats s_sampler_group_stats;
+
+	if (sampler_group_on && !program.info.samplers.empty()) {
+		s_sampler_group_stats.stages++;
+		auto& sgroup = prepared.sampler_group;
+		if (sgroup.program == &program &&
+		    sgroup.samplers.size() == program.info.samplers.size() &&
+		    std::ranges::equal(snapshot.samplers, sgroup.descriptors)) {
+			s_sampler_group_stats.hits++;
+			prepared.samplers = sgroup.samplers;
+			if (sampler_group_verify) [[unlikely]] {
+				for (uint32_t i = 0; i < program.info.samplers.size(); i++) {
+					const auto expected = NativeSampler(
+					    m_context, program, i, snapshot.samplers[program.info.samplers[i].snapshot_index]);
+					if (expected != prepared.samplers[i]) {
+						s_sampler_group_stats.verify_diff++;
+						static uint32_t printed = 0;
+						if (printed++ < 32) {
+							std::printf("sampler-group verify: slot %u differs\n", i);
+							std::fflush(stdout);
+						}
+					}
+				}
+			}
+		} else {
+			s_sampler_group_stats.misses++;
+			prepared.samplers.reserve(program.info.samplers.size());
+			for (uint32_t i = 0; i < program.info.samplers.size(); i++) {
+				prepared.samplers.push_back(NativeSampler(
+				    m_context, program, i, snapshot.samplers[program.info.samplers[i].snapshot_index]));
+			}
+			sgroup.program     = &program;
+			sgroup.descriptors = snapshot.samplers;
+			sgroup.samplers    = prepared.samplers;
+		}
+		s_sampler_group_stats.MaybePrint();
+	} else {
+		prepared.samplers.reserve(program.info.samplers.size());
+		for (uint32_t i = 0; i < program.info.samplers.size(); i++) {
+			prepared.samplers.push_back(NativeSampler(
+			    m_context, program, i, snapshot.samplers[program.info.samplers[i].snapshot_index]));
+		}
 	}
 	g_draw_phases.Mark(DrawPhaseTimer::StageSamplers);
 	PrepareBindlessHeaps(runtime, prepared);
@@ -2595,6 +2773,74 @@ struct BufferKeepStats {
 
 BufferKeepStats g_buffer_keep_stats;
 
+// KYTY_CROSS_BUFFER_CACHE=1 (toggle via KYTY_CROSS_BUFFER_CACHE_OFF_FILE):
+// Cross-stage, cross-slot direct-mapped cache for clean read-only buffers in FindBuffers and
+// RebindBuffers (both descriptor and table modes). Every reuse checks RangeMapGeneration,
+// BufferSetGeneration, TextureCache image-set generation (for formatted/texel buffers), and
+// BufferCache::KeepReadBinding (live page-table / CPU-dirty / GPU-dirty validation).
+static bool CrossBufferCacheEnabled() {
+	static const bool enabled = [] {
+		const char* text = KYTY_GETENV("KYTY_CROSS_BUFFER_CACHE");
+		return text != nullptr && std::strcmp(text, "0") != 0;
+	}();
+	static FileSwitch off(KYTY_GETENV("KYTY_CROSS_BUFFER_CACHE_OFF_FILE"), "cross-buffer-cache");
+	return enabled && !off.Exists();
+}
+
+static bool VerifyCrossBufferCache() {
+	static const bool enabled = KYTY_GETENV("KYTY_VERIFY_CROSS_BUFFER_CACHE") != nullptr;
+	return enabled;
+}
+
+static size_t CrossBufferCacheSlot(uint64_t address, uint64_t size) noexcept {
+	const uint64_t x = (address >> 4u) ^ (size * 0x9e3779b97f4a7c15ull);
+	return static_cast<size_t>((x ^ (x >> 17u) ^ (x >> 31u)) & 1023u);
+}
+
+struct CrossBufferCacheStats {
+	uint64_t find_total    = 0;
+	uint64_t find_hits     = 0;
+	uint64_t rebind_total  = 0;
+	uint64_t rebind_hits   = 0;
+	uint64_t miss_written  = 0;
+	uint64_t miss_dirty    = 0;
+	uint64_t miss_stream   = 0;
+	uint64_t verify_diff   = 0;
+	std::chrono::steady_clock::time_point window = std::chrono::steady_clock::now();
+
+	void MaybePrint() {
+		const auto now = std::chrono::steady_clock::now();
+		if (now - window < std::chrono::seconds(5)) {
+			return;
+		}
+		const double find_pct =
+		    find_total ? 100.0 * static_cast<double>(find_hits) / static_cast<double>(find_total) : 0.0;
+		const double rebind_pct =
+		    rebind_total ? 100.0 * static_cast<double>(rebind_hits) / static_cast<double>(rebind_total)
+		                 : 0.0;
+		std::printf("cross-buffer-cache: find=%" PRIu64 "/%" PRIu64 " (%.1f%%) rebind=%" PRIu64
+		            "/%" PRIu64 " (%.1f%%) miss(written=%" PRIu64 " dirty=%" PRIu64
+		            " stream=%" PRIu64 ") verify-diff=%" PRIu64 "\n",
+		            find_hits, find_total, find_pct, rebind_hits, rebind_total, rebind_pct,
+		            miss_written, miss_dirty, miss_stream, verify_diff);
+		std::fflush(stdout);
+		*this  = {};
+		window = now;
+	}
+};
+
+CrossBufferCacheStats g_cross_buffer_cache_stats;
+
+void ReportCrossBufferCacheDiff(const char* what, uint64_t address, uint64_t size) {
+	g_cross_buffer_cache_stats.verify_diff++;
+	static uint32_t printed = 0;
+	if (printed++ < 32) {
+		std::printf("cross-buffer-cache verify: %s differs (address=0x%016" PRIx64 " size=0x%" PRIx64 ")\n",
+		            what, address, size);
+		std::fflush(stdout);
+	}
+}
+
 void ReportBufferKeepDiff(const char* what, uint64_t address, uint64_t size) {
 	g_buffer_keep_stats.verify_diff++;
 	static uint32_t printed = 0;
@@ -2613,10 +2859,13 @@ void RenderExecutor::FindBuffers(PreparedBindings& prepared) {
 	const auto& program  = *prepared.runtime->program;
 	const auto& snapshot = *prepared.runtime->resources;
 	auto&       cache    = m_context.GetBufferCache();
-	const bool  keep     = BufferKeepEnabled();
-	const bool  verify   = keep && VerifyBufferKeep();
+	const bool  keep         = BufferKeepEnabled();
+	const bool  verify       = keep && VerifyBufferKeep();
+	const bool  cross        = CrossBufferCacheEnabled();
+	const bool  cross_verify = cross && VerifyCrossBufferCache();
 	// Map generations are stored plus one: 0 marks a source that is not kept.
-	const auto  map_generation = keep ? Libs::LibKernel::Memory::RangeMapGeneration() + 1u : 0u;
+	const auto  map_generation =
+	    (keep || cross) ? Libs::LibKernel::Memory::RangeMapGeneration() + 1u : 0u;
 
 	// The previous draw's sources of this stage: consecutive draws mostly bind buffers the same
 	// cached buffer still covers, which RefindBuffer confirms without the page table.
@@ -2656,6 +2905,29 @@ void RenderExecutor::FindBuffers(PreparedBindings& prepared) {
 		auto descriptor = DecodeNativeDescriptor<ShaderBufferResource>(value);
 		const auto address = descriptor.Base48();
 		const auto requested_size = descriptor.GetSize();
+		if (cross && address != 0 && requested_size != 0) {
+			g_cross_buffer_cache_stats.find_total++;
+			const auto& entry = m_cross_buffer_cache[CrossBufferCacheSlot(address, requested_size)];
+			if (entry.map_generation == map_generation && entry.buffer_set == cache.BufferSetGeneration() &&
+			    entry.address == address && entry.requested_size == requested_size && entry.id) {
+				g_cross_buffer_cache_stats.find_hits++;
+				if (!cross_verify) {
+					source = {address, entry.clamped_size, entry.id};
+					continue;
+				}
+				const auto check_size =
+				    Libs::LibKernel::Memory::MappedRangeSize(address, requested_size) == 0
+				        ? 0u
+				        : Libs::LibKernel::Memory::ClampRangeSize(address, requested_size);
+				const auto check_id =
+				    check_size == 0 ? BufferId {} : cache.FindBuffer(address, check_size);
+				if (check_size != entry.clamped_size || check_id != entry.id) {
+					ReportCrossBufferCacheDiff("find", address, requested_size);
+				}
+				source = {address, entry.clamped_size, entry.id};
+				continue;
+			}
+		}
 		// A base in no mapped range is bound as a null buffer (reads zero) instead of ending the
 		// emulator: the title in Pro mode, an indirect dispatch at the first LBVH build read a V# at
 		// 0x12ffff9964 (2026-10-30, one run in several).
@@ -2678,6 +2950,16 @@ void RenderExecutor::FindBuffers(PreparedBindings& prepared) {
 			const auto id   = i < previous_count && source.id ? source.id : BufferId {};
 			source          = {address, size,
 			                   id ? cache.RefindBuffer(id, address, size) : cache.FindBuffer(address, size)};
+			if (cross && source.id) {
+				auto& entry          = m_cross_buffer_cache[CrossBufferCacheSlot(address, requested_size)];
+				entry                = {};
+				entry.address        = address;
+				entry.requested_size = requested_size;
+				entry.clamped_size   = size;
+				entry.id             = source.id;
+				entry.map_generation = map_generation;
+				entry.buffer_set     = cache.BufferSetGeneration();
+			}
 		}
 		if (keep) {
 			// After FindBuffer, which may have registered a buffer.
@@ -2712,16 +2994,87 @@ void RenderExecutor::RebindBuffers(PreparedBindings& prepared) {
 	if (layout.table) {
 		block.assign(layout.table_srt_dword, 0u);
 	}
+	const bool cross        = CrossBufferCacheEnabled();
+	const bool cross_verify = cross && VerifyCrossBufferCache();
+	auto&      cache        = m_context.GetBufferCache();
+	const bool keep         = BufferKeepEnabled();
+	const bool verify       = keep && VerifyBufferKeep();
+	const auto image_set    =
+	    (keep || cross)
+	        ? m_context.GetTextureCache().m_image_set_generation.load(std::memory_order_acquire)
+	        : 0;
+	const auto cross_map_gen = cross ? Libs::LibKernel::Memory::RangeMapGeneration() + 1u : 0u;
+	// The buffer set is read live: an earlier slot's ObtainBuffer may merge or delete buffers.
 	for (uint32_t i = 0; i < program.info.buffers.size() && layout.table; i++) {
-		uint32_t          buffer_offset = 0;
-		vk::DeviceAddress address       = 0;
-		const auto&       resource      = program.info.buffers[i];
-		auto              runtime_resource = resource;
-		if (resource.descriptor_format == ShaderRecompiler::IR::GenericBufferFormat) {
-			runtime_resource.descriptor_format = RuntimeBufferFormat(snapshot, i);
+		uint32_t                 buffer_offset = 0;
+		vk::DeviceAddress        address       = 0;
+		vk::DescriptorBufferInfo info {};
+		const auto&              resource      = program.info.buffers[i];
+		const auto&              source        = prepared.buffer_sources[i];
+		bool                     cross_hit     = false;
+		CrossBufferCacheEntry*   centry        = nullptr;
+		if (cross && source.size != 0) {
+			g_cross_buffer_cache_stats.rebind_total++;
+			if (resource.written) {
+				g_cross_buffer_cache_stats.miss_written++;
+			} else {
+				const auto req = DecodeNativeDescriptor<ShaderBufferResource>(snapshot.buffers[i]).GetSize();
+				centry = &m_cross_buffer_cache[CrossBufferCacheSlot(source.address, req)];
+				if (centry->rebind_valid && centry->device_address != 0 &&
+				    centry->map_generation == cross_map_gen && centry->buffer_set == cache.BufferSetGeneration() &&
+				    centry->address == source.address && centry->clamped_size == source.size &&
+				    centry->id == source.id &&
+				    (!resource.formatted || (centry->formatted_ok && centry->image_set == image_set))) {
+					if (cache.KeepReadBinding(centry->id, centry->address, centry->clamped_size)) {
+						cross_hit = true;
+						g_cross_buffer_cache_stats.rebind_hits++;
+						info          = centry->info;
+						buffer_offset = centry->buffer_offset;
+						address       = centry->device_address;
+					} else {
+						g_cross_buffer_cache_stats.miss_dirty++;
+					}
+				}
+			}
 		}
-		const auto info = NativeStorageBuffer(m_context, prepared.buffer_sources[i],
-		                                      runtime_resource, buffer_offset, &address);
+		if (!cross_hit || cross_verify) {
+			auto runtime_resource = resource;
+			if (resource.descriptor_format == ShaderRecompiler::IR::GenericBufferFormat) {
+				runtime_resource.descriptor_format = RuntimeBufferFormat(snapshot, i);
+			}
+			uint32_t          slow_offset  = 0;
+			vk::DeviceAddress slow_address = 0;
+			const auto        slow_info    = NativeStorageBuffer(m_context, source, runtime_resource,
+			                                                     slow_offset, &slow_address);
+			if (cross_hit) {
+				if (slow_info.buffer != info.buffer || slow_info.offset != info.offset ||
+				    slow_info.range != info.range || slow_offset != buffer_offset ||
+				    slow_address != address) {
+					ReportCrossBufferCacheDiff("rebind-table", source.address, source.size);
+				}
+			}
+			info          = slow_info;
+			buffer_offset = slow_offset;
+			address       = slow_address;
+			if (cross && centry != nullptr && !resource.written && source.size != 0) {
+				const bool cached_host =
+				    info.buffer && cache.IsBufferHandle(source.id, info.buffer) &&
+				    (buffer_offset % sizeof(uint32_t) == 0);
+				if (!cached_host) {
+					g_cross_buffer_cache_stats.miss_stream++;
+				} else if (centry->address == source.address && centry->clamped_size == source.size &&
+				           centry->id == source.id) {
+					centry->rebind_valid   = true;
+					// Only a texel read made the image check (ObtainBuffer's SynchronizeBufferFromImage).
+					centry->formatted_ok   = resource.formatted && cache.LastNoImageStable();
+					centry->image_set      = image_set;
+					centry->buffer_set     = cache.BufferSetGeneration();
+					centry->info           = info;
+					centry->buffer_offset  = buffer_offset;
+					centry->device_address = address;
+				}
+			}
+		}
 		const uint64_t bytes = info.buffer ? info.range : 0u;
 		EXIT_IF(bytes > UINT32_MAX || address == 0);
 		auto* entry = &block[i * ShaderRecompiler::IR::TableBufferEntryDwords];
@@ -2731,11 +3084,6 @@ void RenderExecutor::RebindBuffers(PreparedBindings& prepared) {
 		entry[3]    = buffer_offset;
 	}
 	m_track_entries.clear();
-	const bool keep   = BufferKeepEnabled();
-	const bool verify = keep && VerifyBufferKeep();
-	auto&      cache  = m_context.GetBufferCache();
-	const auto image_set =
-	    keep ? m_context.GetTextureCache().m_image_set_generation.load(std::memory_order_acquire) : 0;
 	for (uint32_t i = 0; i < program.info.buffers.size() && !layout.table; i++) {
 		uint32_t buffer_offset = 0;
 		const auto& resource = program.info.buffers[i];
@@ -2766,6 +3114,33 @@ void RenderExecutor::RebindBuffers(PreparedBindings& prepared) {
 			prepared.buffers.push_back(source.info);
 			pack_memory_offset(i, source.buffer_offset);
 			continue;
+		}
+		bool                   cross_hit = false;
+		CrossBufferCacheEntry* centry    = nullptr;
+		if (cross && source.size != 0) {
+			g_cross_buffer_cache_stats.rebind_total++;
+			if (resource.written) {
+				g_cross_buffer_cache_stats.miss_written++;
+			} else {
+				const auto req = DecodeNativeDescriptor<ShaderBufferResource>(snapshot.buffers[i]).GetSize();
+				centry = &m_cross_buffer_cache[CrossBufferCacheSlot(source.address, req)];
+				if (centry->rebind_valid && centry->map_generation == cross_map_gen &&
+				    centry->buffer_set == cache.BufferSetGeneration() && centry->address == source.address &&
+				    centry->clamped_size == source.size && centry->id == source.id &&
+				    (!resource.formatted || (centry->formatted_ok && centry->image_set == image_set))) {
+					if (cache.KeepReadBinding(centry->id, centry->address, centry->clamped_size)) {
+						cross_hit = true;
+						g_cross_buffer_cache_stats.rebind_hits++;
+						if (!cross_verify) {
+							prepared.buffers.push_back(centry->info);
+							pack_memory_offset(i, centry->buffer_offset);
+							continue;
+						}
+					} else {
+						g_cross_buffer_cache_stats.miss_dirty++;
+					}
+				}
+			}
 		}
 		const bool texel = resource.formatted;
 		// KYTY_GPU_DIRTY_TRACK: a written buffer of a tracked program may take its image's bitmap.
@@ -2805,6 +3180,31 @@ void RenderExecutor::RebindBuffers(PreparedBindings& prepared) {
 				ReportBufferKeepDiff("rebind", source.address, source.size);
 			}
 		}
+		if (cross_hit) {
+			const auto& made = prepared.buffers.back();
+			if (made.buffer != centry->info.buffer || made.offset != centry->info.offset ||
+			    made.range != centry->info.range || buffer_offset != centry->buffer_offset) {
+				ReportCrossBufferCacheDiff("rebind", source.address, source.size);
+			}
+		}
+		if (cross && centry != nullptr && !resource.written && source.size != 0) {
+			const auto& made = prepared.buffers.back();
+			const bool  cached_host =
+			    made.buffer && cache.IsBufferHandle(source.id, made.buffer) &&
+			    (buffer_offset % sizeof(uint32_t) == 0);
+			if (!cached_host) {
+				g_cross_buffer_cache_stats.miss_stream++;
+			} else if (centry->address == source.address && centry->clamped_size == source.size &&
+			           centry->id == source.id) {
+				centry->rebind_valid  = true;
+				// Only a texel read made the image check (ObtainBuffer's SynchronizeBufferFromImage).
+				centry->formatted_ok  = texel && cache.LastNoImageStable();
+				centry->image_set     = image_set;
+				centry->buffer_set    = cache.BufferSetGeneration();
+				centry->info          = made;
+				centry->buffer_offset = buffer_offset;
+			}
+		}
 		if (keep) {
 			// Reusable: read-only, served by the cached buffer itself (not a stream copy or the
 			// null buffer), and for texel buffers no image over the range now or while the image
@@ -2821,6 +3221,9 @@ void RenderExecutor::RebindBuffers(PreparedBindings& prepared) {
 	}
 	if (keep) {
 		g_buffer_keep_stats.MaybePrint();
+	}
+	if (cross) {
+		g_cross_buffer_cache_stats.MaybePrint();
 	}
 	if (!m_track_entries.empty()) {
 		auto& ring = m_context.GetBufferCache().GetUtilityBuffer(MemoryUsage::Stream);
@@ -3521,6 +3924,7 @@ struct BindingPlan {
 		Image,        // MakeImageInfo(images[resource], element).
 		Sampler,      // samplers[resource].
 		Buffer,       // buffers[resource].
+		Uniform,      // UniformView(buffers[resource]).
 		BdaPagetable, // The buffer cache's BDA page table.
 		FaultBuffer,  // The buffer cache's fault buffer.
 		FlattenedSrt,
@@ -3569,6 +3973,12 @@ const BindingPlan& MakeBindingPlan(const ShaderRecompiler::IR::CompiledShaderInf
 						made.infos.push_back({Source::Buffer, resource, 0});
 					}
 					break;
+				case BindingKind::UniformBuffers:
+					for (const auto resource: binding.resources) {
+						EXIT_IF(resource >= program.info.buffers.size());
+						made.infos.push_back({Source::Uniform, resource, 0});
+					}
+					break;
 				case BindingKind::Samplers:
 					for (const auto resource: binding.resources) {
 						EXIT_IF(resource >= program.info.samplers.size());
@@ -3611,6 +4021,59 @@ const BindingPlan& GetBindingPlan(const ShaderRecompiler::IR::CompiledShaderInfo
 	return MakeBindingPlan(program);
 }
 
+// KYTY_COMMIT_DEDUP=1 (toggle via KYTY_COMMIT_DEDUP_OFF_FILE):
+// Deduplicate identical graphics descriptor set commits (set 0 and/or set 1) on the same
+// VkCommandBuffer + VkPipelineLayout + scheduler tick. Invalidated automatically whenever
+// CommandBuffer::InvalidateGraphicsState() runs, the command buffer/tick/layout changes, or
+// bindless is active.
+bool CommitDedupEnabled() {
+	static const bool enabled = [] {
+		const char* text = KYTY_GETENV("KYTY_COMMIT_DEDUP");
+		return text != nullptr && std::strcmp(text, "0") != 0;
+	}();
+	static FileSwitch off(KYTY_GETENV("KYTY_COMMIT_DEDUP_OFF_FILE"), "commit-dedup");
+	return enabled && !off.Exists();
+}
+
+bool VerifyCommitDedup() {
+	static const bool enabled = KYTY_GETENV("KYTY_VERIFY_COMMIT_DEDUP") != nullptr;
+	return enabled;
+}
+
+struct CommitDedupCache {
+	VkCommandBuffer                      vk_buffer = VK_NULL_HANDLE;
+	uint64_t                             tick      = UINT64_MAX;
+	VkPipelineLayout                     layout    = VK_NULL_HANDLE;
+	std::array<bool, 2>                  valid {};
+	std::array<std::vector<RecordedWrite>, 2> writes;
+	std::array<std::vector<uint8_t>, 2>       infos;
+
+	uint64_t sets_total  = 0;
+	uint64_t sets_skipped = 0;
+	uint64_t invalidations = 0;
+	std::chrono::steady_clock::time_point window = std::chrono::steady_clock::now();
+
+	void Reset() {
+		valid = {};
+		invalidations++;
+	}
+
+	void MaybePrint() {
+		const auto now = std::chrono::steady_clock::now();
+		if (now - window < std::chrono::seconds(5)) return;
+		const double pct =
+		    sets_total ? 100.0 * static_cast<double>(sets_skipped) / static_cast<double>(sets_total)
+		               : 0.0;
+		std::printf("commit-dedup: sets-skipped=%" PRIu64 "/%" PRIu64 " (%.1f%%) invalidations=%" PRIu64 "\n",
+		            sets_skipped, sets_total, pct, invalidations);
+		std::fflush(stdout);
+		sets_total = sets_skipped = invalidations = 0;
+		window = now;
+	}
+};
+
+CommitDedupCache g_commit_dedup;
+
 // RecordPushedBindings for planned stages: the payload's writes are copied from the plans, and
 // the infos are written into it directly from the stages' prepared bindings. False as there.
 template <typename Allocate>
@@ -3621,6 +4084,7 @@ bool RecordPlannedBindings(vk::CommandBuffer buffer, vk::Device device,
                            std::span<const BindingPlan* const>        plans,
                            std::span<PreparedBindings* const>         stages,
                            BufferCache& cache, bool hardware_bounds, std::array<bool, 2> push,
+                           bool allow_dedup, bool* gfx_bindings_valid, uint64_t tick,
                            Allocate&& allocate) {
 	static const bool ab = AbSelected("pushpayload");
 	if (ab && AbFeatureOff()) {
@@ -3632,6 +4096,122 @@ bool RecordPlannedBindings(vk::CommandBuffer buffer, vk::Device device,
 		set_writes[plan->set] += static_cast<uint32_t>(plan->writes.size());
 		info_count += plan->infos.size();
 	}
+	const auto fill_stage_infos = [&](const BindingPlan& plan, const PreparedBindings& stage,
+	                                  uint8_t* dst) {
+		for (const auto& info: plan.infos) {
+			using Source = BindingPlan::Source;
+			switch (info.source) {
+				case Source::Image: {
+					const auto image_info = MakeImageInfo(stage.images[info.resource], info.element);
+					std::memcpy(dst, &image_info, sizeof(image_info));
+					break;
+				}
+				case Source::Sampler: {
+					const auto sampler = stage.samplers[info.resource];
+					EXIT_IF(sampler == nullptr);
+					const vk::DescriptorImageInfo image_info {sampler, nullptr,
+					                                          vk::ImageLayout::eUndefined};
+					std::memcpy(dst, &image_info, sizeof(image_info));
+					break;
+				}
+				case Source::Uniform: {
+					const auto view = UniformView(stage.buffers[info.resource]);
+					EXIT_IF(view.buffer == nullptr && !hardware_bounds);
+					std::memcpy(dst, &view, sizeof(view));
+					break;
+				}
+				case Source::Buffer: {
+					const auto& view = stage.buffers[info.resource];
+					// With hardware bounds, a range without a whole dword is a null descriptor.
+					EXIT_IF(view.buffer == nullptr && !hardware_bounds);
+					std::memcpy(dst, &view, sizeof(view));
+					break;
+				}
+				case Source::BdaPagetable:
+				case Source::FaultBuffer: {
+					const auto* bda_buffer = info.source == Source::BdaPagetable
+					                             ? cache.GetBdaPageTableBuffer()
+					                             : cache.GetFaultBuffer();
+					const vk::DescriptorBufferInfo view {bda_buffer->Handle(), 0, bda_buffer->Size()};
+					std::memcpy(dst, &view, sizeof(view));
+					break;
+				}
+				case Source::FlattenedSrt:
+				case Source::ShaderData:
+				case Source::Gds: {
+					const auto& view = info.source == Source::FlattenedSrt ? stage.flattened_srt
+					                   : info.source == Source::ShaderData ? stage.shader_data_buffer
+					                                                       : stage.gds;
+					EXIT_IF(view.buffer == nullptr);
+					std::memcpy(dst, &view, sizeof(view));
+					break;
+				}
+			}
+			dst += RecordedInfoBytes;
+		}
+		return dst;
+	};
+
+	const bool dedup_on = allow_dedup && CommitDedupEnabled() && gfx_bindings_valid != nullptr;
+	std::array<bool, 2> emit_set {set_writes[0] != 0, set_writes[1] != 0};
+	thread_local std::array<std::vector<RecordedWrite>, 2> scratch_writes;
+	thread_local std::array<std::vector<uint8_t>, 2>       scratch_infos;
+	if (dedup_on) {
+		const auto vk_buf    = static_cast<VkCommandBuffer>(buffer);
+		const auto vk_layout = static_cast<VkPipelineLayout>(layout);
+		if (!*gfx_bindings_valid || g_commit_dedup.vk_buffer != vk_buf ||
+		    g_commit_dedup.tick != tick || g_commit_dedup.layout != vk_layout) {
+			g_commit_dedup.Reset();
+			g_commit_dedup.vk_buffer = vk_buf;
+			g_commit_dedup.tick      = tick;
+			g_commit_dedup.layout    = vk_layout;
+		}
+		std::array<size_t, 2> set_info_counts {};
+		for (const auto* plan: plans) {
+			set_info_counts[plan->set] += plan->infos.size();
+		}
+		for (uint32_t si = 0; si < 2; si++) {
+			scratch_writes[si].clear();
+			scratch_infos[si].resize(set_info_counts[si] * RecordedInfoBytes);
+		}
+		std::array<uint8_t*, 2> info_ptrs {scratch_infos[0].data(), scratch_infos[1].data()};
+		for (size_t s = 0; s < plans.size(); s++) {
+			const auto& plan = *plans[s];
+			const auto  si   = plan.set;
+			scratch_writes[si].insert(scratch_writes[si].end(), plan.writes.begin(), plan.writes.end());
+			info_ptrs[si] = fill_stage_infos(plan, *stages[s], info_ptrs[si]);
+		}
+		const bool verify_dedup = VerifyCommitDedup();
+		for (uint32_t si = 0; si < 2; si++) {
+			if (set_writes[si] == 0) continue;
+			g_commit_dedup.sets_total++;
+			const bool same =
+			    g_commit_dedup.valid[si] &&
+			    g_commit_dedup.writes[si].size() == scratch_writes[si].size() &&
+			    g_commit_dedup.infos[si].size() == scratch_infos[si].size() &&
+			    std::memcmp(g_commit_dedup.writes[si].data(), scratch_writes[si].data(),
+			                scratch_writes[si].size() * sizeof(RecordedWrite)) == 0 &&
+			    std::memcmp(g_commit_dedup.infos[si].data(), scratch_infos[si].data(),
+			                scratch_infos[si].size()) == 0;
+			if (same) {
+				g_commit_dedup.sets_skipped++;
+				if (!verify_dedup) {
+					emit_set[si]   = false;
+					set_writes[si] = 0;
+					info_count -= set_info_counts[si];
+				}
+			} else {
+				g_commit_dedup.writes[si] = scratch_writes[si];
+				g_commit_dedup.infos[si]  = scratch_infos[si];
+				g_commit_dedup.valid[si]  = true;
+			}
+		}
+		*gfx_bindings_valid = true;
+		g_commit_dedup.MaybePrint();
+	} else if (bind_point == vk::PipelineBindPoint::eGraphics && gfx_bindings_valid != nullptr) {
+		*gfx_bindings_valid = false;
+	}
+
 	const size_t write_count = set_writes[0] + set_writes[1];
 	if (write_count == 0 && !push_stages) {
 		return true;
@@ -3659,56 +4239,25 @@ bool RecordPlannedBindings(vk::CommandBuffer buffer, vk::Device device,
 	header.stamped     = HandleRegistry::CheckEnabled() ? 1u : 0u;
 	auto* writes = payload + sizeof(RecordedBindings);
 	auto* infos  = writes + write_count * sizeof(RecordedWrite);
-	for (size_t s = 0; s < plans.size(); s++) {
-		const auto& plan  = *plans[s];
-		const auto& stage = *stages[s];
-		const auto  bytes = plan.writes.size() * sizeof(RecordedWrite);
-		std::memcpy(writes, plan.writes.data(), bytes);
-		writes += bytes;
-		for (const auto& info: plan.infos) {
-			using Source = BindingPlan::Source;
-			switch (info.source) {
-				case Source::Image: {
-					const auto image_info = MakeImageInfo(stage.images[info.resource], info.element);
-					std::memcpy(infos, &image_info, sizeof(image_info));
-					break;
-				}
-				case Source::Sampler: {
-					const auto sampler = stage.samplers[info.resource];
-					EXIT_IF(sampler == nullptr);
-					const vk::DescriptorImageInfo image_info {sampler, nullptr,
-					                                          vk::ImageLayout::eUndefined};
-					std::memcpy(infos, &image_info, sizeof(image_info));
-					break;
-				}
-				case Source::Buffer: {
-					const auto& view = stage.buffers[info.resource];
-					// With hardware bounds, a range without a whole dword is a null descriptor.
-					EXIT_IF(view.buffer == nullptr && !hardware_bounds);
-					std::memcpy(infos, &view, sizeof(view));
-					break;
-				}
-				case Source::BdaPagetable:
-				case Source::FaultBuffer: {
-					const auto* bda_buffer = info.source == Source::BdaPagetable
-					                             ? cache.GetBdaPageTableBuffer()
-					                             : cache.GetFaultBuffer();
-					const vk::DescriptorBufferInfo view {bda_buffer->Handle(), 0, bda_buffer->Size()};
-					std::memcpy(infos, &view, sizeof(view));
-					break;
-				}
-				case Source::FlattenedSrt:
-				case Source::ShaderData:
-				case Source::Gds: {
-					const auto& view = info.source == Source::FlattenedSrt ? stage.flattened_srt
-					                   : info.source == Source::ShaderData ? stage.shader_data_buffer
-					                                                       : stage.gds;
-					EXIT_IF(view.buffer == nullptr);
-					std::memcpy(infos, &view, sizeof(view));
-					break;
-				}
+	if (dedup_on) {
+		for (uint32_t si = 0; si < 2; si++) {
+			if (!emit_set[si]) continue;
+			const auto wbytes = scratch_writes[si].size() * sizeof(RecordedWrite);
+			std::memcpy(writes, scratch_writes[si].data(), wbytes);
+			writes += wbytes;
+			if (!scratch_infos[si].empty()) {
+				std::memcpy(infos, scratch_infos[si].data(), scratch_infos[si].size());
+				infos += scratch_infos[si].size();
 			}
-			infos += RecordedInfoBytes;
+		}
+	} else {
+		for (size_t s = 0; s < plans.size(); s++) {
+			const auto& plan  = *plans[s];
+			const auto& stage = *stages[s];
+			const auto  bytes = plan.writes.size() * sizeof(RecordedWrite);
+			std::memcpy(writes, plan.writes.data(), bytes);
+			writes += bytes;
+			infos = fill_stage_infos(plan, stage, infos);
 		}
 	}
 	if (g_draw_phases.Active() && BindStatsEnabled()) [[unlikely]] {
@@ -3760,6 +4309,28 @@ void RenderExecutor::CommitBindings(CommandBuffer&                     buffer,
                                     std::span<PreparedBindings* const> prepared_bindings,
                                     bool                               compute_chain) {
 	KYTY_PROFILER_FUNCTION();
+	// KYTY_ASYNC_QUEUE: graphics work binding what an async dispatch still uses waits for it; one
+	// that reads memory by address may touch anything.
+	if (auto& scheduler = m_context.GetCommandScheduler(); scheduler.AsyncOutstanding()) [[unlikely]] {
+		for (const auto* prepared: prepared_bindings) {
+			const auto& program = *prepared->runtime->program;
+			if (pipeline.uses_bindless || program.info.uses_dma || program.has_address_writes ||
+			    program.bindings.table ||
+			    std::ranges::any_of(program.info.buffers, [](const auto& buffer) {
+				    return buffer.indirect_root !=
+				           ShaderRecompiler::IR::BufferResource::NoIndirectBuffer;
+			    })) {
+				scheduler.JoinAsync("by-address");
+				break;
+			}
+			const bool known = prepared->buffers.size() == program.info.buffers.size();
+			for (size_t i = 0; i < prepared->buffers.size(); i++) {
+				const auto& info = prepared->buffers[i];
+				scheduler.AsyncCheck(info.buffer, info.offset, info.range,
+				                     !known || program.info.buffers[i].written, "binding");
+			}
+		}
+	}
 	uint64_t lap              = g_draw_phases.Lap();
 	// Binding commands do not touch memory, so they leave a pending compute chain barrier pending.
 	auto     vk_buffer        = compute_chain ? buffer.ChainHandle() : buffer.Handle();
@@ -3895,6 +4466,14 @@ void RenderExecutor::CommitBindings(CommandBuffer&                     buffer,
 							m_descriptor_buffers.push_back(view);
 						}
 						break;
+					case BindingKind::UniformBuffers:
+						for (const auto resource: binding.resources) {
+							const auto view = UniformView(descriptors.buffers.at(resource));
+							EXIT_IF(view.buffer == nullptr &&
+							        !m_context.GetGraphics().hardware_storage_buffer_bounds);
+							m_descriptor_buffers.push_back(view);
+						}
+						break;
 					case BindingKind::BdaPagetable:
 					case BindingKind::FaultBuffer: {
 						auto&       cache      = m_context.GetBufferCache();
@@ -3957,6 +4536,11 @@ void RenderExecutor::CommitBindings(CommandBuffer&                     buffer,
 		if (descriptors.gds.buffer != nullptr) {
 			buffer.EndRendering();
 			const auto barrier = MakeGdsDependency(descriptors.gds.buffer);
+			DrainStats::NoteBarrier("gds binding",
+			                        vk::PipelineStageFlagBits::eHost | vk::PipelineStageFlagBits::eTransfer |
+			                            vk::PipelineStageFlagBits::eAllGraphics |
+			                            vk::PipelineStageFlagBits::eComputeShader,
+			                        shader_stages);
 			vk_buffer.pipelineBarrier(
 			    vk::PipelineStageFlagBits::eHost | vk::PipelineStageFlagBits::eTransfer |
 			        vk::PipelineStageFlagBits::eAllGraphics |
@@ -4018,8 +4602,22 @@ void RenderExecutor::CommitBindings(CommandBuffer&                     buffer,
 				              vk::AccessFlagBits2::eShaderRead | vk::AccessFlagBits2::eShaderWrite,
 				              range, vk_buffer);
 			} else {
-				image.Transit(image.info.IsDepth() ? vk::ImageLayout::eDepthStencilReadOnlyOptimal
-				                                   : vk::ImageLayout::eShaderReadOnlyOptimal,
+				// KYTY_SAMPLE_GENERAL=1 (A/B "samplegeneral"): a colour image that a storage write
+				// left in General is sampled in General instead of moving to ShaderReadOnly and back
+				// for the next write (A/B 2026-12-05: fps even, but slow frames -3.9 points and
+				// jitter -0.38 ms, 20 of 29 pairs). The write -> sample barrier stays (Image::Transit).
+				static const bool sample_general = [] {
+					const char* value = KYTY_GETENV("KYTY_SAMPLE_GENERAL");
+					return value != nullptr && value[0] == '1';
+				}();
+				static const bool sample_general_ab = AbSelected("samplegeneral");
+				const bool general = sample_general && !image.info.IsDepth() &&
+				                     image.backing.state.layout == vk::ImageLayout::eGeneral &&
+				                     image.backing.subresource_states.empty() &&
+				                     !(sample_general_ab && AbFeatureOff());
+				image.Transit(general                ? vk::ImageLayout::eGeneral
+				              : image.info.IsDepth() ? vk::ImageLayout::eDepthStencilReadOnlyOptimal
+				                                     : vk::ImageLayout::eShaderReadOnlyOptimal,
 				              vk::AccessFlagBits2::eShaderRead, range, vk_buffer);
 			}
 			binding.layout = image.backing.state.layout;
@@ -4049,6 +4647,38 @@ void RenderExecutor::CommitBindings(CommandBuffer&                     buffer,
 		// The stages must match the layout's push constant range exactly.
 		push_stages = pipeline.push_constant_stages;
 	}
+	// KYTY_DEBUG_PUSH_DUMP=<compute hash>[,<hash>...]: prints the push words of each one's
+	// dispatches #0..23 and every 200th, numbered as KYTY_DEBUG_DISPATCH_INPUTS numbers its dumps
+	// (offline harnesses).
+	static const std::vector<uint64_t> push_dump = [] {
+		std::vector<uint64_t> list;
+		for (const char* text = KYTY_GETENV("KYTY_DEBUG_PUSH_DUMP"); text != nullptr && *text != 0;) {
+			char* end = nullptr;
+			if (const auto value = std::strtoull(text, &end, 16); value != 0) list.push_back(value);
+			if (end == text) break;
+			text = (*end == ',') ? end + 1 : end;
+		}
+		return list;
+	}();
+	if (has_push_data && !push_dump.empty() && pipeline_bind_point == vk::PipelineBindPoint::eCompute &&
+	    !prepared_bindings.empty()) [[unlikely]] {
+		const auto hash  = prepared_bindings[0]->runtime->program->shader_hash;
+		const auto found = std::ranges::find(push_dump, hash);
+		static std::array<std::atomic<uint64_t>, 16> counts {};
+		if (found != push_dump.end() && found - push_dump.begin() < 16) {
+			const auto index = counts[static_cast<size_t>(found - push_dump.begin())].fetch_add(
+			    1, std::memory_order_relaxed);
+			if (index < 24 || index % 200 == 0) {
+				std::string words;
+				for (const auto word: push_data.dwords) {
+					words += fmt::format(" {:08x}", word);
+				}
+				std::printf("push-words: cs %016" PRIx64 " #%" PRIu64 ":%s\n", hash, index,
+				            words.c_str());
+				std::fflush(stdout);
+			}
+		}
+	}
 	if (pipeline.uses_bindless) {
 		// The shared bindless table; the pipeline's own sets 0 and 1 follow below.
 		const auto set = m_context.GetGraphics().bindless_set;
@@ -4063,12 +4693,16 @@ void RenderExecutor::CommitBindings(CommandBuffer&                     buffer,
 		}
 		EXIT_IF((sets_used[0] && pipeline.descriptor_set_layout == nullptr) ||
 		        (sets_used[1] && pipeline.pixel_set_layout == nullptr));
+		const bool allow_dedup =
+		    pipeline_bind_point == vk::PipelineBindPoint::eGraphics && !pipeline.uses_bindless;
 		if (RecordPlannedBindings(
 		        vk_buffer, m_context.GetGraphics().device, pipeline_bind_point,
 		        pipeline.pipeline_layout, has_push_data ? push_stages : vk::ShaderStageFlags {},
 		        push_data, std::span(plans.data(), prepared_bindings.size()), prepared_bindings,
 		        m_context.GetBufferCache(), m_context.GetGraphics().hardware_storage_buffer_bounds,
-		        {pipeline.uses_push_descriptors, pipeline.pixel_uses_push}, [&](uint32_t set_index) {
+		        {pipeline.uses_push_descriptors, pipeline.pixel_uses_push}, allow_dedup,
+		        &buffer.GetGraphicsState().commit_bindings_valid,
+		        m_context.GetCommandScheduler().CurrentTick(), [&](uint32_t set_index) {
 			        return m_context.GetDescriptorHeap().Commit(
 			            set_index == 0 ? pipeline.descriptor_set_layout : pipeline.pixel_set_layout);
 		        })) {
@@ -4078,6 +4712,10 @@ void RenderExecutor::CommitBindings(CommandBuffer&                     buffer,
 		for (auto* prepared: prepared_bindings) {
 			append_writes(*prepared);
 		}
+	}
+	// KYTY_COMMIT_DEDUP: graphics sets bound below, outside the dedup cache.
+	if (pipeline_bind_point == vk::PipelineBindPoint::eGraphics) {
+		buffer.GetGraphicsState().commit_bindings_valid = false;
 	}
 	// Set 0 holds compute or vertex-side descriptors; the pixel shader's tail goes to set 1.
 	const auto set0 = std::span(m_descriptor_writes).first(pixel_write_start);

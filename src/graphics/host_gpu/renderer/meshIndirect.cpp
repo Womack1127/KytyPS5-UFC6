@@ -109,6 +109,7 @@ void MeshIndirectArgs::Record(vk::CommandBuffer command, const Buffer& arguments
 	vk::DependencyInfo dependency {};
 	dependency.memoryBarrierCount = 1;
 	dependency.pMemoryBarriers    = &before;
+	DrainStats::NoteBarrier2("mesh-indirect args pass", dependency);
 	command.pipelineBarrier2(dependency);
 
 	const vk::DescriptorBufferInfo infos[] {
@@ -152,6 +153,7 @@ void MeshIndirectArgs::Record(vk::CommandBuffer command, const Buffer& arguments
 	after.dstAccessMask = vk::AccessFlagBits2::eIndirectCommandRead |
 	                      vk::AccessFlagBits2::eShaderRead | vk::AccessFlagBits2::eMemoryRead;
 	dependency.pMemoryBarriers = &after;
+	DrainStats::NoteBarrier2("mesh-indirect args pass", dependency);
 	command.pipelineBarrier2(dependency);
 }
 

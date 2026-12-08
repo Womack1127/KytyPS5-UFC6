@@ -133,6 +133,7 @@ void DirtyRefresh::RecordClear(vk::CommandBuffer command, uint32_t slot, uint32_
 	vk::DependencyInfo dependency {};
 	dependency.memoryBarrierCount = 1;
 	dependency.pMemoryBarriers    = &before;
+	DrainStats::NoteBarrier2("dirty-refresh clear", dependency);
 	command.pipelineBarrier2(dependency);
 	command.fillBuffer(m_arena.Handle(), uint64_t {slot} * sizeof(uint32_t),
 	                   uint64_t {Common::AlignUp(words, 4u)} * sizeof(uint32_t), 0u);
@@ -142,6 +143,7 @@ void DirtyRefresh::RecordClear(vk::CommandBuffer command, uint32_t slot, uint32_
 	after.dstStageMask         = vk::PipelineStageFlagBits2::eAllCommands;
 	after.dstAccessMask        = vk::AccessFlagBits2::eMemoryRead | vk::AccessFlagBits2::eMemoryWrite;
 	dependency.pMemoryBarriers = &after;
+	DrainStats::NoteBarrier2("dirty-refresh clear", dependency);
 	command.pipelineBarrier2(dependency);
 }
 
@@ -167,6 +169,7 @@ void DirtyRefresh::RecordRefresh(vk::CommandBuffer command, vk::Buffer source,
 	vk::DependencyInfo dependency {};
 	dependency.memoryBarrierCount = 1;
 	dependency.pMemoryBarriers    = &before;
+	DrainStats::NoteBarrier2("dirty-refresh copy", dependency);
 	command.pipelineBarrier2(dependency);
 
 	const vk::DescriptorBufferInfo buffers[] {

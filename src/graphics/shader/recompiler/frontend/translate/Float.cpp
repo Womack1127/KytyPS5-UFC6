@@ -136,6 +136,7 @@ void Translator::Float16Trig(const Decoder::Instruction& inst, IR::ValueOpcode o
 bool Translator::NativeFloat16Scalar(const Decoder::Instruction& inst, IR::ValueOpcode opcode,
                                      std::span<const Decoder::Operand* const> sources) {
 	const auto native = opcode == IR::ValueOpcode::FPAdd32      ? IR::ValueOpcode::FPAddF16x2
+	                    : opcode == IR::ValueOpcode::FPSub32    ? IR::ValueOpcode::FPSubF16x2
 	                    : opcode == IR::ValueOpcode::FPMul32    ? IR::ValueOpcode::FPMulF16x2
 	                    : opcode == IR::ValueOpcode::FPFma32    ? IR::ValueOpcode::FPFmaF16x2
 	                    : opcode == IR::ValueOpcode::FPMin32    ? IR::ValueOpcode::FPMinF16x2

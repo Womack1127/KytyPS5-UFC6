@@ -1,0 +1,51 @@
+--- a/src/graphics/host_gpu/renderer/renderDraw.cpp
++++ b/src/graphics/host_gpu/renderer/renderDraw.cpp
+@@ -951,6 +951,7 @@
+                                                  uint32_t color_count, RenderDepthInfo& depth,
+                                                  vk::ImageAspectFlags& feedback_aspects,
+                                                  std::span<PreparedBindings* const> stages) {
++	KYTY_PROFILER_FUNCTION();
+ 	EXIT_IF(colors == nullptr || color_count > RENDER_COLOR_ATTACHMENTS_MAX);
+ 	feedback_aspects = {};
+ 	auto&       cache = m_context.GetTextureCache();
+@@ -1390,6 +1391,7 @@
+ // Fills `prepared` in place: it is three RES_MAX arrays, which a returned copy moved per draw.
+ static void AcquireVertexBuffers(CommandBuffer& buffer, const ShaderVertexInputInfo& vs_input_info,
+                                  PreparedVertexBuffers& prepared) {
++	KYTY_PROFILER_FUNCTION();
+ 	EXIT_IF(vs_input_info.buffers_num < 0 ||
+ 	        vs_input_info.buffers_num > ShaderVertexInputInfo::RES_MAX);
+
+@@ -1591,6 +1593,7 @@
+
+ static void RefreshShaders(CommandBuffer& buffer, const DrawCallInfo& draw,
+                            uint32_t color_output_mask, DrawRenderState& state) {
++	KYTY_PROFILER_FUNCTION();
+ 	auto& ctx    = buffer.GetRegisters();
+ 	auto& sh_ctx = buffer.GetShaders();
+
+@@ -2526,6 +2529,7 @@
+
+ static PreparedIndexBuffer PrepareIndexBuffer(CommandBuffer&               buffer,
+                                               const DrawIndexBufferSource& source) {
++	KYTY_PROFILER_FUNCTION();
+ 	PreparedIndexBuffer prepared;
+ 	if (source.size == 0) {
+ 		return prepared;
+@@ -4316,6 +4320,8 @@
+ 			                        gpu_output, {.index_limit = index_limit, .plain = true});
+ 		}
+ 	}
++	{
++	KYTY_PROFILER_BLOCK("Draw::EmitAndRecord");
+ 	if (!mesh_active) {
+ 		CommitVertexBuffers(vk_buffer, vertex_bindings);
+ 	}
+@@ -4486,6 +4492,7 @@
+ 		}
+ 	}
+ 	m_context.GetBufferCache().OnCommandRecorded();
++	}
+ 	g_draw_phases.Mark(DrawPhaseTimer::Record);
+ 	if (m_draw_memo_pending_valid && !memo_taken) {
+ 		DrawMemoRecord(stages, found_pipeline, chain_key);

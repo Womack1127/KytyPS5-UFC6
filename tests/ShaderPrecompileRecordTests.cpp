@@ -65,6 +65,8 @@ PermutationRecord MakeRecord(ShaderType stage) {
     i.interpolator_settings[1] = 0x76543210;
     i.ps_perspective_center_vgpr = 2;
     i.ps_perspective_centroid_vgpr = 4;
+    i.ps_perspective_sample_vgpr = 8;
+    i.ps_front_face_all_bits = true;
     i.ps_system_input_base = 6;
     i.dual_source_blending = true;
     i.ps_sample_shading = true;
@@ -183,6 +185,8 @@ void TestAllStagesRoundTrip() {
             "floating metadata preserves NaN payloads and negative zero");
     } else if (const auto *i =
                    std::get_if<ShaderPixelInputInfo>(&result.info)) {
+      Check(i->ps_perspective_sample_vgpr == 8 && i->ps_front_face_all_bits,
+            "sample position and front-face bits survive");
       Check(i->ps_perspective_centroid_vgpr == 4 && i->dual_source_blending &&
                 i->target_export_mapping[3].packed == 0xc6 &&
                 i->ps_sample_shading &&

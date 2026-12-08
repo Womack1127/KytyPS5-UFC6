@@ -69,7 +69,10 @@ public:
 	Journal(const Journal&)            = delete;
 	Journal& operator=(const Journal&) = delete;
 
-	std::vector<PermutationRecord> Open(const std::filesystem::path& path, std::string_view key);
+	// A journal with another key (an older build) starts over empty, but its records are still
+	// returned with `carried` set: the caller replays them and appends the ones that still fit.
+	std::vector<PermutationRecord> Open(const std::filesystem::path& path, std::string_view key,
+	                                    bool* carried = nullptr);
 	bool                           Append(const PermutationRecord& record);
 	void                           Close();
 	[[nodiscard]] bool             IsOpen() const { return m_out.is_open(); }

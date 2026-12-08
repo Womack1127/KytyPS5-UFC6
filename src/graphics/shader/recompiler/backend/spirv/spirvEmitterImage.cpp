@@ -831,11 +831,18 @@ static uint32_t BindlessSlot(ValueEmitContext& ctx, const IR::ImageResource& ima
 		const auto flag = state.builder.AllocateId();
 		state.builder.AddFunction(spv::OpSelect, TypeU32(state), flag, in_range, pending_flag,
 		                          marked_key);
-		const auto pointer = state.builder.AllocateId();
-		state.builder.AddFunction(spv::OpAccessChain, TypeStorageBufferElementPointer(state),
-		                          pointer, state.bindless_feedback_variable, ConstantU32(state, 0),
-		                          index);
-		state.builder.AddFunction(spv::OpStore, pointer, flag);
+		// Only a flag is stored: the host clears the words it takes (TakeRequests), and an
+		// unconditional store of 0 from every lane of every access is a same-word write per
+		// sample, in PCF loops many per pixel.
+		const auto raise = Binary(state, spv::OpINotEqual, TypeBool(state), flag,
+		                          ConstantU32(state, 0u));
+		EmitIfCondition(state, raise, [&] {
+			const auto pointer = state.builder.AllocateId();
+			state.builder.AddFunction(spv::OpAccessChain, TypeStorageBufferElementPointer(state),
+			                          pointer, state.bindless_feedback_variable,
+			                          ConstantU32(state, 0), index);
+			state.builder.AddFunction(spv::OpStore, pointer, flag);
+		});
 	}
 	const auto slot    = state.builder.AllocateId();
 	// Pending keys sample slot 2 (the blue placeholder) while their texture is loaded.

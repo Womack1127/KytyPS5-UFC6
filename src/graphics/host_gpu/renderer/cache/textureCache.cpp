@@ -73,11 +73,12 @@ void NoteExtentMismatch(const ImageInfo& requested, const ImageInfo& cached, Tex
 		return;
 	}
 	std::printf("TextureCache: extent differs #%u addr=0x%" PRIx64 " req=%ux%u cached=%ux%u binding=%u "
-	            "fmt=%u size=0x%" PRIx64 "/0x%" PRIx64 " -> %s\n",
+	            "fmt=%u/%u tile=%u/%u size=0x%" PRIx64 "/0x%" PRIx64 " -> %s\n",
 	            n, requested.data.address, requested.extent.width, requested.extent.height,
 	            cached.extent.width, cached.extent.height, static_cast<uint32_t>(binding),
-	            static_cast<uint32_t>(requested.pixel_format), requested.data.size, cached.data.size,
-	            action);
+	            static_cast<uint32_t>(requested.pixel_format), static_cast<uint32_t>(cached.pixel_format),
+	            static_cast<uint32_t>(requested.tile_mode), static_cast<uint32_t>(cached.tile_mode),
+	            requested.data.size, cached.data.size, action);
 	std::fflush(stdout);
 }
 
@@ -138,11 +139,11 @@ void LogZoneBufferWrite(const Image& image, uint64_t address, uint64_t size,
 	const bool  whole = address <= info.data.address &&
 	                   address + size >= info.data.address + info.data.size;
 	std::printf("gpu-zones: buffer %s on image 0x%016" PRIx64 " %ux%u guest_format=%u tile=%u "
-	            "write=0x%016" PRIx64 "+0x%" PRIx64 " %s pm4=0x%x image_gpu_modified=%d\n",
+	            "write=0x%016" PRIx64 "+0x%" PRIx64 " %s pm4=0x%x image_gpu_modified=%d shader=%016" PRIx64 "\n",
 	            kind, info.data.address, info.extent.width, info.extent.height,
 	            static_cast<uint32_t>(info.guest_format), static_cast<uint32_t>(info.tile_mode),
 	            address, size, whole ? "whole-image" : "partial", DrainStats::t_pm4_op,
-	            image.IsGpuModified() ? 1 : 0);
+	            image.IsGpuModified() ? 1 : 0, DrainStats::t_binding_shader);
 }
 
 [[nodiscard]] bool DecodeColorClear(const TextureCache::ImageDesc& desc, uint8_t code,
@@ -1559,6 +1560,11 @@ TextureCache::OverlapResult TextureCache::ResolveOverlap(const ImageInfo& reques
 		}
 		if (requested.pixel_format != cached.info.pixel_format ||
 		    requested.data.size <= cached.info.data.size) {
+			// The same memory read in another format (also when the extents match, which logs
+			// nothing above): native-1080p UFC 6 renders white, and this is where its buffers meet.
+			if (requested.pixel_format != cached.info.pixel_format && requested.extent == cached.info.extent) {
+				NoteExtentMismatch(requested, cached.info, binding, "format-alias");
+			}
 			const auto result_id = merged_id ? merged_id : cached_id;
 			const auto result    = m_slot_images.try_get(result_id);
 			return {result != nullptr && ImageViewOps::FormatsCompatible(result->info.pixel_format,
@@ -1796,6 +1802,15 @@ void TextureCache::UploadImage(Image& image, Buffer& source, uint64_t source_off
 			     static_cast<uint32_t>(transfer.layout.surface.texture.block.family), info.extent.width,
 			     info.extent.height, info.extent.depth, info.pitch, info.resources.levels,
 			     info.resources.layers, info.samples);
+		}
+		// KYTY_DETILE_DIRECT: one whole-image tile detiled straight into the image (no copy).
+		const auto& region = transfer.regions.empty() ? vk::BufferImageCopy {} : transfer.regions.front();
+		if (transfer.tiles.size() == 1 && transfer.regions.size() == 1 &&
+		    region.imageOffset == vk::Offset3D {} && region.imageExtent.width == info.extent.width &&
+		    region.imageExtent.height == info.extent.height && region.imageSubresource.mipLevel == 0 &&
+		    m_tiler.DetileToImage(destination, source.Handle(), source_offset, info.data.size,
+		                          transfer.tiles.front(), transfer.color_transform)) {
+			return;
 		}
 		TileManager::Result linear {source.Handle(), source_offset, info.data.size, source.Size()};
 		if (!transfer.tiles.empty()) {
@@ -2575,6 +2590,7 @@ bool TextureCache::MaterializeDccClearOnGpu(ImageId id, const ImageDesc& desc,
 		rendering.colorAttachmentCount = 1;
 		rendering.pColorAttachments    = &attachment;
 		native.beginRendering(&rendering);
+		DrainStats::NoteBarrier("begin-rendering dcc clear");
 		for (uint32_t slice = 0; slice < count; slice++) {
 			for (uint32_t index = 0; index < DccClearResolver::CodeCount; index++) {
 				if ((code_mask & (1u << index)) == 0) {
@@ -2603,6 +2619,7 @@ bool TextureCache::MaterializeDccClearOnGpu(ImageId id, const ImageDesc& desc,
 		vk::DependencyInfo dependency {};
 		dependency.memoryBarrierCount = 1;
 		dependency.pMemoryBarriers    = &ordered;
+		DrainStats::NoteBarrier2("dcc clear draw", dependency);
 		native.pipelineBarrier2(dependency);
 		CommitGpuWrite(image);
 	}
@@ -3880,6 +3897,7 @@ void TextureCache::ClearImage(CommandBuffer& command, ImageId id, vk::Format for
 		rendering.colorAttachmentCount = 1;
 		rendering.pColorAttachments    = &attachment;
 		command.Handle().beginRendering(&rendering);
+		DrainStats::NoteBarrier("begin-rendering image clear");
 		command.Handle().endRendering();
 		CommitGpuWrite(image);
 		return;
@@ -4192,6 +4210,8 @@ bool TextureCache::DownloadImageMemory(ImageId id) {
 	barrier.offset              = offset;
 	barrier.size                = range.size;
 	m_scheduler.EndRendering();
+	DrainStats::NoteBarrier("texture download", vk::PipelineStageFlagBits::eAllCommands,
+	                        vk::PipelineStageFlagBits::eHost);
 	m_scheduler.Current().Handle().pipelineBarrier(vk::PipelineStageFlagBits::eAllCommands,
 	                                               vk::PipelineStageFlagBits::eHost, {}, 0, nullptr,
 	                                               1, &barrier, 0, nullptr);
@@ -4703,10 +4723,26 @@ void TextureCache::SynthesizeHtile(const StaleHtile& surface) {
 	{
 		std::scoped_lock lock {m_lock};
 		const auto* image = m_slot_images.try_get(surface.image);
-		if (image == nullptr || !image->registered || image->backing.image == nullptr ||
-		    image->depth_id || image->info.metadata.kind != ImageMetadataKind::Htile ||
-		    image->info.metadata.range.address != surface.address) {
-			return skip("depth image gone or rebound");
+		const char* gone  = image == nullptr                                        ? "depth image deleted"
+		                    : !image->registered                                    ? "depth image unregistered"
+		                    : image->backing.image == nullptr                       ? "depth image has no backing"
+		                    : image->depth_id                                       ? "slot is a stencil plane"
+		                    : image->info.metadata.kind != ImageMetadataKind::Htile ? "image lost its HTile"
+		                    : image->info.metadata.range.address != surface.address ? "image moved to another HTile"
+		                                                                            : nullptr;
+		if (gone != nullptr) {
+			// What owns the depth address now tells whether a same-size color target took it over.
+			for (const auto id: FindImagesInRegion(surface.data_address, 1, false)) {
+				if (const auto* now = m_slot_images.try_get(id); now != nullptr && skipped.load() < 16) {
+					std::printf("htile:   now at 0x%016" PRIx64 ": img %u 0x%016" PRIx64 " %ux%u fmt=%u depth=%d "
+					            "registered=%d htile=0x%016" PRIx64 "\n",
+					            surface.data_address, static_cast<uint32_t>(id.index), now->info.data.address,
+					            now->info.extent.width, now->info.extent.height,
+					            static_cast<uint32_t>(now->info.pixel_format), now->info.IsDepth() ? 1 : 0,
+					            now->registered ? 1 : 0, now->info.metadata.range.address);
+				}
+			}
+			return skip(gone);
 		}
 		info = image->info;
 	}

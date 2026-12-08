@@ -2,6 +2,7 @@
 
 #include "common/assert.h"
 #include "common/switches.h"
+#include "graphics/shader/recompiler/ShaderRecompiler.h"
 #include "graphics/shader/recompiler/ir/ShaderIR.h"
 #include "graphics/shader/recompiler/ir/passes/ResourceMaterialization.h"
 
@@ -57,6 +58,71 @@ void AddBinding(BindingLayout& layout, DescriptorBindingKind kind,
 }
 
 } // namespace
+
+bool UniformViewRead(const Program& program, const Inst& inst) {
+	if (inst.GetOpcode() != ValueOpcode::ReadConstBuffer) return false;
+	const auto& memory = program.memory_info.at(inst.Flags<MemoryFlags>().index);
+	if (memory.kind != ResourceKind::ScalarBuffer || memory.coherent) return false;
+	const auto offset = inst.Arg(1).Resolve();
+	return offset.IsImmediate() && offset.GetType() == Type::U32 &&
+	       static_cast<uint64_t>(offset.U32() & ~3u) + memory.offset + sizeof(uint32_t) <=
+	           UniformBufferBytes - UniformBufferBaseSlack;
+}
+
+// KYTY_UNIFORM_MIXED=1: a buffer with other reads too (vector loads, constant reads at register
+// offsets) also gets a uniform view; those reads keep the storage view of the same range. Off by
+// default: with it, UFC 6's referee showed a black spike (fight 20261205_132218, warps on).
+static bool UniformMixedBuffers() {
+	static const bool enabled = [] {
+		const char* text = KYTY_GETENV("KYTY_UNIFORM_MIXED");
+		return text != nullptr && text[0] == '1';
+	}();
+	return enabled;
+}
+
+// Read-only buffers with a constant read the uniform view serves (UniformViewRead), never
+// written, formatted, aliased or reached through indirect tables. Without KYTY_UNIFORM_MIXED,
+// only buffers the shader reads no other way.
+std::vector<uint32_t> ConstantOnlyBuffers(const Program& program) {
+	const auto&       buffers = program.info.buffers;
+	const bool        mixed   = UniformMixedBuffers();
+	std::vector<bool> read(buffers.size()), indirect(buffers.size()), other(buffers.size());
+	for (const auto* block: program.blocks) {
+		for (const auto& inst: *block) {
+			const auto op = inst.GetOpcode();
+			if (BufferAccessOf(op) == BufferAccess::None &&
+			    AddressOpcodeInfoOf(op).access == AddressAccess::None) {
+				continue;
+			}
+			const auto& memory = program.memory_info.at(inst.Flags<MemoryFlags>().index);
+			if (memory.planning_only || memory.resource >= buffers.size() ||
+			    (memory.kind != ResourceKind::Buffer && memory.kind != ResourceKind::ScalarBuffer &&
+			     memory.kind != ResourceKind::IndirectBuffer)) {
+				continue;
+			}
+			if (UniformViewRead(program, inst)) {
+				read[memory.resource] = true;
+			} else if (!mixed || memory.kind == ResourceKind::IndirectBuffer) {
+				other[memory.resource] = true;
+			}
+			for (const auto child: buffers[memory.resource].indirect_resources) {
+				if (child < buffers.size()) indirect[child] = true;
+			}
+		}
+	}
+	std::vector<uint32_t> result;
+	for (uint32_t i = 0; i < buffers.size(); i++) {
+		const auto& buffer = buffers[i];
+		if (read[i] && !other[i] && !indirect[i] && !buffer.written && !buffer.atomic &&
+		    !buffer.formatted &&
+		    buffer.image_alias == BufferResource::NoImageAlias &&
+		    buffer.indirect_root == BufferResource::NoIndirectBuffer &&
+		    buffer.indirect_resources.empty()) {
+			result.push_back(i);
+		}
+	}
+	return result;
+}
 
 uint32_t ShaderDataBaseDwords(const Program& program) {
 	BindingLayout layout;
@@ -194,6 +260,11 @@ void AllocateBindings(Program& program, uint32_t push_data_start_dword, bool lds
 			resources[i] = i;
 		}
 		AddBinding(next, DescriptorBindingKind::Buffers, std::move(resources));
+		if (UniformBuffersEnabled()) {
+			if (auto constant = ConstantOnlyBuffers(program); !constant.empty()) {
+				AddBinding(next, DescriptorBindingKind::UniformBuffers, std::move(constant));
+			}
+		}
 	}
 
 	std::array<std::vector<uint32_t>, ImageBindingCount> image_groups;

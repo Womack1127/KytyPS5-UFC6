@@ -203,6 +203,25 @@ public:
 		std::array<vk::Bool32, RENDER_COLOR_ATTACHMENTS_MAX> color_write {};
 		bool                                        feedback_valid = false;
 		vk::ImageAspectFlags                        feedback;
+		// KYTY_VB_IB_CACHE: last bound vertex/index buffers on this command buffer.
+		uint32_t                                    vb_count = 0;
+		std::array<vk::Buffer, 32>                  vb_buffers {};
+		std::array<vk::DeviceSize, 32>              vb_offsets {};
+		std::array<vk::DeviceSize, 32>              vb_sizes {};
+		vk::Buffer                                  ib_buffer = nullptr;
+		vk::DeviceSize                              ib_offset = 0;
+		vk::IndexType                               ib_type   = vk::IndexType::eUint16;
+		// KYTY_DYNAMIC_STATE_CHAIN: inputs of the last SetGraphicsDynamicParams call.
+		uint64_t                                    dynamic_cx_writes    = 0;
+		uint64_t                                    dynamic_cx_hash      = 0;
+		const void*                                 dynamic_vs_program   = nullptr;
+		uint32_t                                    dynamic_width        = 0;
+		uint32_t                                    dynamic_height       = 0;
+		uint32_t                                    dynamic_color_count  = 0;
+		uint32_t                                    dynamic_color_mask   = 0;
+		vk::Format                                  dynamic_depth_format = vk::Format::eUndefined;
+		// KYTY_COMMIT_DEDUP: cleared automatically by InvalidateGraphicsState() / new command buffer.
+		bool                                        commit_bindings_valid = false;
 	};
 	[[nodiscard]] GraphicsState& GetGraphicsState() const noexcept { return m_graphics_state; }
 	void InvalidateGraphicsState() const noexcept { m_graphics_state = {}; }
@@ -238,6 +257,22 @@ public:
 			m_chain_writes.emplace_back(begin, end);
 		}
 	}
+	// KYTY_CHAIN_DEPS=1 (dependency-tracked compute barriers; KYTY_DEBUG_AB=chaindeps): a guest CS
+	// partial flush inside a compute chain records nothing while every access of the chain is a
+	// placed buffer range (DeferGuestFlush); the next chained dispatch then takes the pending
+	// barrier (Handle) only if it touches what the dispatches before the flush wrote, or writes
+	// what they read (ChainDepsConflict). Any other command still records the barrier first.
+	struct ChainRange {
+		uint64_t begin = 0;
+		uint64_t end   = 0;
+		bool     write = false;
+	};
+	[[nodiscard]] static bool ChainDepsEnabled() noexcept;
+	[[nodiscard]] bool        DeferGuestFlush() const;
+	[[nodiscard]] bool        ChainDeferred() const noexcept { return m_dep_deferred; }
+	[[nodiscard]] bool        ChainDepsConflict(std::span<const ChainRange> next) const noexcept;
+	void NoteChainAccesses(std::span<const ChainRange> next, bool unplaced) const;
+	void MarkChainFenced() const noexcept { m_dep_fenced = true; }
 	[[nodiscard]] GraphicContext&   GetGraphics() const noexcept { return m_graphics; }
 	[[nodiscard]] RenderContext&    GetContext() const noexcept { return m_context; }
 	[[nodiscard]] HW::Context&      GetRegisters() const noexcept { return *m_registers; }
@@ -270,6 +305,18 @@ private:
 	mutable bool        m_compute_access_pending = false;
 	mutable bool        m_indirect_visible       = false;
 	mutable std::vector<std::pair<uint64_t, uint64_t>> m_chain_writes;
+	void ResetChainDeps() const noexcept {
+		m_dep_before.clear();
+		m_dep_current.clear();
+		m_dep_unplaced = false;
+		m_dep_deferred = false;
+		m_dep_fenced   = false;
+	}
+	mutable std::vector<ChainRange> m_dep_before;  // Accesses before the deferred guest flushes.
+	mutable std::vector<ChainRange> m_dep_current; // Accesses since the last deferred flush.
+	mutable bool m_dep_unplaced = false; // The chain accessed memory the host cannot place.
+	mutable bool m_dep_deferred = false; // A guest flush is deferred into the pending barrier.
+	mutable bool m_dep_fenced   = false; // The chain began with a write-hazard barrier.
 	mutable vk::PipelineStageFlags m_pending_shader_writes;
 	mutable GraphicsState          m_graphics_state;
 	HW::Context*        m_registers   = nullptr;
@@ -566,6 +613,13 @@ private:
 	DepthTargetSource                     m_depth_target_source;
 	std::vector<PendingWrite>             m_pending_writes;
 	GraphicsBindings                     m_graphics_bindings;
+	// KYTY_STAGE_RECORD_FAST: 1-entry MRU cache per stage slot (VS=0, PS=1) to skip XXH3 + map lookup.
+	struct LastStageRecord {
+		const void*                                        program = nullptr;
+		std::vector<ShaderRecompiler::IR::DescriptorValue> images;
+		PreparedBindings*                                  record  = nullptr;
+	};
+	std::array<LastStageRecord, 2>        m_last_stage_record;
 	PreparedBindings                     m_compute_bindings;
 	std::vector<ImageId>                  m_bound_images;
 
@@ -581,6 +635,35 @@ private:
 	std::vector<vk::DescriptorImageInfo>  m_descriptor_images;
 	std::vector<vk::WriteDescriptorSet>   m_descriptor_writes;
 	std::vector<uint32_t>                 m_image_occurrences;
+	// KYTY_VB_IB_CACHE: direct-mapped read-only VB/IB host-buffer cache.
+	struct BufferRangeCacheEntry {
+		uint64_t   address        = 0;
+		uint64_t   requested_size = 0;
+		uint64_t   clamped_size   = 0;
+		BufferId   id;
+		vk::Buffer handle         = nullptr;
+		uint64_t   offset         = 0;
+		uint64_t   map_generation = 0;
+		uint64_t   buffer_set     = 0;
+	};
+	std::array<BufferRangeCacheEntry, 64> m_vb_ib_cache;
+	// KYTY_CROSS_BUFFER_CACHE: direct-mapped cross-stage read-only buffer cache (FindBuffers/RebindBuffers).
+	struct CrossBufferCacheEntry {
+		uint64_t                 address        = 0;
+		uint64_t                 requested_size = 0;
+		uint64_t                 clamped_size   = 0;
+		BufferId                 id;
+		uint64_t                 map_generation = 0;
+		uint64_t                 buffer_set     = 0;
+		uint64_t                 image_set      = 0;
+		bool                     rebind_valid   = false;
+		bool                     formatted_ok   = false;
+		vk::DescriptorBufferInfo info {};
+		uint32_t                 buffer_offset  = 0;
+		vk::DeviceAddress        device_address = 0;
+	};
+	static constexpr size_t CrossBufferCacheSize = 1024;
+	std::array<CrossBufferCacheEntry, CrossBufferCacheSize> m_cross_buffer_cache;
 	std::unique_ptr<MeshIndirectArgs>     m_mesh_indirect; // Created on first GPU-args draw.
 	// Created on the first indirect dispatch in thread dimensions.
 	std::unique_ptr<DispatchThreadGroups> m_dispatch_groups;

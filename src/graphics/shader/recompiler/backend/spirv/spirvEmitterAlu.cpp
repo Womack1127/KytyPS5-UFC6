@@ -351,24 +351,22 @@ uint32_t FromF16x2(EmitterState& state, uint32_t value) {
 	return Unary(state, spv::OpBitcast, TypeU32(state), value);
 }
 
-// EmitMinMaxF32Value per half of two f16vec2 values: a NaN takes the other operand, two zeros
-// give the bitwise AND (max) or OR (min) of their bits so -0 < +0, otherwise the ordered pick.
+// EmitMinMaxF32Value per half of two f16vec2 values: NMin/NMax handles ordered comparison and
+// non-IEEE NaN propagation natively (HMNMX2 on NVIDIA); two zeros take bitwise AND (max) or OR
+// (min) so -0 < +0.
 uint32_t MinMaxF16x2Value(EmitterState& state, uint32_t lhs, uint32_t rhs, bool max_value) {
-	const auto f16x2   = TypeF16x2(state);
-	const auto bool2   = TypeBoolVector(state, 2);
-	const auto ordered = Select(state, f16x2,
-	                            Binary(state, max_value ? spv::OpFOrdGreaterThanEqual : spv::OpFOrdLessThan,
-	                                   bool2, lhs, rhs),
-	                            lhs, rhs);
+	const auto f16x2  = TypeF16x2(state);
+	const auto bool2  = TypeBoolVector(state, 2);
+	const auto native = state.builder.AllocateId();
+	state.builder.AddFunction(spv::OpExtInst, f16x2, native, GlslStd450(state),
+	                          max_value ? GLSLstd450NMax : GLSLstd450NMin, lhs, rhs);
 	const auto zero      = AsF16x2(state, ConstantU32(state, 0));
 	const auto both_zero = Binary(state, spv::OpLogicalAnd, bool2,
 	                              Binary(state, spv::OpFOrdEqual, bool2, lhs, zero),
 	                              Binary(state, spv::OpFOrdEqual, bool2, rhs, zero));
 	const auto zero_bits = Binary(state, max_value ? spv::OpBitwiseAnd : spv::OpBitwiseOr,
 	                              TypeU32(state), FromF16x2(state, lhs), FromF16x2(state, rhs));
-	const auto numeric   = Select(state, f16x2, both_zero, AsF16x2(state, zero_bits), ordered);
-	const auto rhs_nan   = Select(state, f16x2, Unary(state, spv::OpIsNan, bool2, rhs), lhs, numeric);
-	return Select(state, f16x2, Unary(state, spv::OpIsNan, bool2, lhs), rhs, rhs_nan);
+	return Select(state, f16x2, both_zero, AsF16x2(state, zero_bits), native);
 }
 
 uint32_t PackedF16Binary(EmitterState& state, spv::Op op, uint32_t lhs, uint32_t rhs) {
@@ -381,6 +379,10 @@ uint32_t PackedF16Binary(EmitterState& state, spv::Op op, uint32_t lhs, uint32_t
 
 uint32_t EmitFPAddF16x2(EmitterState& state, uint32_t lhs, uint32_t rhs) {
 	return PackedF16Binary(state, spv::OpFAdd, lhs, rhs);
+}
+
+uint32_t EmitFPSubF16x2(EmitterState& state, uint32_t lhs, uint32_t rhs) {
+	return PackedF16Binary(state, spv::OpFSub, lhs, rhs);
 }
 
 uint32_t EmitFPMulF16x2(EmitterState& state, uint32_t lhs, uint32_t rhs) {

@@ -1,5 +1,6 @@
 #include "common/assert.h"
 #include "common/switches.h"
+#include "graphics/shader/recompiler/ShaderRecompiler.h"
 #include "graphics/shader/recompiler/backend/spirv/spirvEmitterInstructions.h"
 
 #include <algorithm>
@@ -9,6 +10,7 @@
 #include <functional>
 #include <optional>
 #include <type_traits>
+#include <unordered_map>
 #include <unordered_set>
 #include <utility>
 #include <vector>
@@ -114,6 +116,17 @@ uint32_t EmitLoopGuardExceededLane(EmitterState& state, bool counted);
 // departed lane forever (Playroom lab, cs d0c04d632a1db584).
 uint32_t EmitLoopGuardExceeded(EmitterState& state, bool counted = true) {
 	const auto lane = EmitLoopGuardExceededLane(state, counted);
+	if (state.split_wave) {
+		// A split wave is two host subgroups: a Subgroup-scope vote let one half return while
+		// the other waited for it at the next wave exchange barrier (GPU hang, cs c4ecee421e521de6).
+		const auto ballot = ExchangeWaveBallot(state, lane);
+		const auto low    = state.builder.AllocateId();
+		const auto high   = state.builder.AllocateId();
+		state.builder.AddFunction(spv::OpCompositeExtract, TypeU32(state), low, ballot, 0);
+		state.builder.AddFunction(spv::OpCompositeExtract, TypeU32(state), high, ballot, 1);
+		const auto words = Binary(state, spv::OpBitwiseOr, TypeU32(state), low, high);
+		return Binary(state, spv::OpINotEqual, TypeBool(state), words, ConstantU32(state, 0));
+	}
 	if (!state.requirements.subgroup_ballot && !state.requirements.subgroup_shuffle) {
 		return lane;
 	}
@@ -589,6 +602,7 @@ HalfInvariance HalfInvarianceOf(IR::ValueOpcode opcode) {
 		case Op::CompositeExtractU32x4:
 		case Op::PackHalf2x16:
 		case Op::FPAddF16x2:
+		case Op::FPSubF16x2:
 		case Op::FPMulF16x2:
 		case Op::FPFmaF16x2:
 		case Op::FPSaturateF16x2:
@@ -741,9 +755,8 @@ bool HalfUniformDedupEnabled() {
 
 // Values every lane of the wave computes identically. Branches are wave-uniform, so a Phi of such
 // values is too; Phis start optimistic and the set shrinks to a fixpoint.
-void FindHalfInvariantValues(EmitterState& state) {
-	auto& invariant = state.half_invariant;
-	for (const auto* block: state.program.blocks) {
+void FindWaveUniformValues(const IR::Program& program, std::unordered_set<const IR::Inst*>& invariant) {
+	for (const auto* block: program.blocks) {
 		for (const auto& inst: *block) {
 			if (HalfInvarianceOf(inst.GetOpcode()) != HalfInvariance::Never) {
 				invariant.insert(&inst);
@@ -762,7 +775,7 @@ void FindHalfInvariantValues(EmitterState& state) {
 	};
 	for (bool changed = true; changed;) {
 		changed = false;
-		for (const auto* block: state.program.blocks) {
+		for (const auto* block: program.blocks) {
 			for (const auto& inst: *block) {
 				if (HalfInvarianceOf(inst.GetOpcode()) == HalfInvariance::Operands &&
 				    invariant.contains(&inst) && !operands_invariant(inst)) {
@@ -772,6 +785,71 @@ void FindHalfInvariantValues(EmitterState& state) {
 			}
 		}
 	}
+}
+
+void FindHalfInvariantValues(EmitterState& state) {
+	FindWaveUniformValues(state.program, state.half_invariant);
+}
+
+// KYTY_UNIFORM_SCALARS: the wave-uniform values to re-read with OpGroupNonUniformBroadcastFirst.
+// They hold the guest's SGPR state, which the guest keeps once per wave; the host compiler sees
+// per-invocation values and keeps them in per-thread registers unless it proves them uniform.
+// A storage buffer load (the guest's scalar loads) and a Phi at a loop or branch merge are where
+// its proof stops, so those are re-read; values computed from them are uniform again by its own
+// analysis.
+// Sound because every invocation of the host subgroup that reaches the definition holds the same
+// value (FindWaveUniformValues; all branches the IR has are subgroup-uniform), so reading the first
+// active invocation's copy changes nothing. Not where a host subgroup holds two guest waves
+// (WaveHalvesInHostSubgroup) or in the dispatcher fallback.
+void SelectUniformPins(EmitterState& state) {
+	const auto& program = state.program;
+	if (!UniformScalars(program.shader_hash, program.stage) || program.dispatcher_fallback ||
+	    WaveHalvesInHostSubgroup(state)) {
+		return;
+	}
+	// KYTY_UNIFORM_SCALARS_PIN (study): 1 loads, 2 Phis, 4 every other uniform value.
+	static const uint32_t mode = [] {
+		const char* text = KYTY_GETENV("KYTY_UNIFORM_SCALARS_PIN");
+		return text != nullptr ? static_cast<uint32_t>(std::strtoul(text, nullptr, 0)) : 3u;
+	}();
+	std::unordered_set<const IR::Inst*> local;
+	const auto* uniform = &state.half_invariant;
+	if (uniform->empty()) {
+		FindWaveUniformValues(program, local);
+		uniform = &local;
+	}
+	for (const auto* inst: *uniform) {
+		const auto type = inst->GetType();
+		if (type != IR::Type::U1 && type != IR::Type::U32 && type != IR::Type::F32) continue;
+		const auto op = inst->GetOpcode();
+		const bool load = op == IR::ValueOpcode::ReadConstBuffer || op == IR::ValueOpcode::ReadConst;
+		const bool phi  = op == IR::ValueOpcode::Phi;
+		if ((load && (mode & 1u) != 0) || (phi && (mode & 2u) != 0) ||
+		    (!load && !phi && (mode & 4u) != 0)) {
+			state.uniform_pins.insert(inst);
+		}
+	}
+}
+
+// Re-reads a pinned value's definition (SelectUniformPins). In half 1, a value aliased to half 0's
+// pinned definition (KYTY_HALF_UNIFORM) is already pinned.
+void EmitUniformPin(ValueEmitContext& ctx, const IR::Inst& inst, uint32_t half0_raw = 0) {
+	auto& state = ctx.state;
+	const auto found = ctx.definitions.find(&inst);
+	if (found == ctx.definitions.end() || !state.uniform_pins.contains(&inst)) return;
+	if (ctx.half != 0) {
+		const auto other = ctx.other_half->definitions.find(&inst);
+		if (other != ctx.other_half->definitions.end() &&
+		    (found->second == other->second || found->second == half0_raw)) {
+			found->second = other->second;
+			return;
+		}
+	}
+	state.builder.RequireCapability(spv::CapabilityGroupNonUniformBallot);
+	const auto pinned = state.builder.AllocateId();
+	state.builder.AddFunction(spv::OpGroupNonUniformBroadcastFirst, TypeId(state, inst.GetType()),
+	                          pinned, ConstantU32(state, spv::ScopeSubgroup), found->second);
+	found->second = pinned;
 }
 
 // Half 1 reuses half 0's result for a half-invariant value half 0 has defined.
@@ -867,18 +945,119 @@ bool SyncsLdsAccess(const EmitterState& state, const IR::Inst& inst) {
 	       (state.ds_writes_lds || IR::SharedAccessOf(inst.GetOpcode()) != IR::SharedAccess::Read);
 }
 
+// KYTY_LDS_WAIT_PRUNE=1: the LdsWaitBarriers (S_WAITCNT lgkmcnt(0), KYTY_LDS_WAIT_BARRIER) that
+// order nothing. One is kept where a DS write may have run since the last S_BARRIER or wait
+// barrier (another lane reads it after the wait), or a DS read may have and a DS write may follow
+// before the next S_BARRIER (another lane's write must not overtake it). The rest only wait for
+// scalar loads: the title cloth cs 11699e14 had ~100 of its 117.
+bool LdsWaitPruneEnabled() {
+	static const bool enabled = [] {
+		const char* text = KYTY_GETENV("KYTY_LDS_WAIT_PRUNE");
+		return text != nullptr && text[0] == '1';
+	}();
+	return enabled;
+}
+
+std::unordered_set<const IR::Inst*> RedundantLdsWaits(const IR::Program& program) {
+	constexpr uint8_t Read  = 1;
+	constexpr uint8_t Write = 2;
+	const auto access = [&](const IR::Inst& inst) -> uint8_t {
+		if (!AccessesLds(program, inst)) return 0;
+		const auto kind = IR::SharedAccessOf(inst.GetOpcode());
+		return kind == IR::SharedAccess::Read ? Read : kind == IR::SharedAccess::Write ? Write : Read | Write;
+	};
+	const auto is = [](const IR::Inst& inst, IR::ValueOpcode op) { return inst.GetOpcode() == op; };
+	// Forward: the accesses that may have run since the last S_BARRIER or wait barrier. A dropped
+	// wait clears nothing that a kept one would not (nothing was pending at it).
+	std::unordered_map<const IR::Block*, uint8_t> out;
+	// Backward: whether a DS write may run before the next S_BARRIER, from the block's start.
+	std::unordered_map<const IR::Block*, bool> write_ahead;
+	for (bool changed = true; changed;) {
+		changed = false;
+		for (const auto* block: program.blocks) {
+			uint8_t pending = 0;
+			for (const auto* pred: block->ImmPredecessors()) pending |= out[pred];
+			for (const auto& inst: *block) {
+				pending = is(inst, IR::ValueOpcode::Barrier) || is(inst, IR::ValueOpcode::LdsWaitBarrier)
+				              ? 0
+				              : pending | access(inst);
+			}
+			changed |= std::exchange(out[block], pending) != pending;
+		}
+	}
+	std::vector<const IR::Inst*> insts;
+	const auto block_insts = [&](const IR::Block* block) {
+		insts.clear();
+		for (const auto& inst: *block) insts.push_back(&inst);
+	};
+	for (bool changed = true; changed;) {
+		changed = false;
+		for (auto it = program.blocks.rbegin(); it != program.blocks.rend(); ++it) {
+			bool ahead = false;
+			for (const auto* succ: (*it)->ImmSuccessors()) ahead |= write_ahead[succ];
+			block_insts(*it);
+			for (auto inst = insts.rbegin(); inst != insts.rend(); ++inst) {
+				ahead = !is(**inst, IR::ValueOpcode::Barrier) && (ahead || (access(**inst) & Write) != 0);
+			}
+			changed |= std::exchange(write_ahead[*it], ahead) != ahead;
+		}
+	}
+	std::unordered_set<const IR::Inst*> redundant;
+	std::vector<bool>                   ahead_at;
+	for (const auto* block: program.blocks) {
+		block_insts(block);
+		ahead_at.assign(insts.size(), false);
+		bool ahead = false;
+		for (const auto* succ: block->ImmSuccessors()) ahead |= write_ahead[succ];
+		for (size_t i = insts.size(); i-- > 0;) {
+			ahead_at[i] = ahead; // Writes after instruction i.
+			ahead = !is(*insts[i], IR::ValueOpcode::Barrier) && (ahead || (access(*insts[i]) & Write) != 0);
+		}
+		uint8_t pending = 0;
+		for (const auto* pred: block->ImmPredecessors()) pending |= out[pred];
+		for (size_t i = 0; i < insts.size(); i++) {
+			const auto& inst = *insts[i];
+			if (is(inst, IR::ValueOpcode::LdsWaitBarrier)) {
+				if ((pending & Write) == 0 && ((pending & Read) == 0 || !ahead_at[i])) {
+					redundant.insert(&inst);
+				}
+				pending = 0;
+			} else {
+				pending = is(inst, IR::ValueOpcode::Barrier) ? 0 : pending | access(inst);
+			}
+		}
+	}
+	return redundant;
+}
+
 template <typename EmitInstruction>
 void EmitBlock(ValueEmitContext& ctx, const IR::Block* block, EmitInstruction&& emit_instruction) {
 	ctx.state.current_block = block;
 	EmitLabel(ctx.state, ctx.Label(block));
 	bool emitted_non_phi = false;
+	// Pinned Phis (SelectUniformPins) are re-read after the block's last Phi.
+	std::vector<const IR::Inst*> pinned_phis;
+	const auto pin_phis = [&] {
+		for (const auto* phi: pinned_phis) {
+			const auto raw = ctx.definitions.contains(phi) ? ctx.definitions.at(phi) : 0u;
+			EmitUniformPin(ctx, *phi);
+			if (ctx.other_half != nullptr) EmitUniformPin(*ctx.other_half, *phi, raw);
+		}
+		pinned_phis.clear();
+	};
 	for (const auto& inst: *block) {
 		if (inst.GetOpcode() == IR::ValueOpcode::Phi) {
 			if (emitted_non_phi) {
 				ctx.Fail(inst, "appears after a non-Phi instruction");
 			}
+			if (ctx.state.uniform_pins.contains(&inst)) pinned_phis.push_back(&inst);
 		} else {
+			if (!emitted_non_phi) pin_phis();
 			emitted_non_phi = true;
+		}
+		if (inst.GetOpcode() == IR::ValueOpcode::LdsWaitBarrier &&
+		    ctx.state.redundant_lds_waits.contains(&inst)) {
+			continue;
 		}
 		if (ctx.state.split_wave && SyncsLdsAccess(ctx.state, inst)) {
 			// The guest's lanes ran in lockstep: a lane may read what another lane of its wave
@@ -898,10 +1077,12 @@ void EmitBlock(ValueEmitContext& ctx, const IR::Block* block, EmitInstruction&& 
 			                  inst.GetOpcode() != IR::ValueOpcode::LdsWaitBarrier &&
 			                  inst.GetOpcode() != IR::ValueOpcode::MeshAllocate)) {
 				emit_instruction(lane, inst);
+				if (inst.GetOpcode() != IR::ValueOpcode::Phi) EmitUniformPin(lane, inst);
 			}
 		}
 		ctx.state.lane_half = 0;
 	}
+	pin_phis();
 }
 
 void PatchStructuredPhis(ValueEmitContext& ctx, StructuredFunctionState& structured) {
@@ -1256,6 +1437,7 @@ void EmitProgram(EmitterState& state) {
 			FindHalfInvariantValues(state);
 		}
 	}
+	SelectUniformPins(state);
 	std::optional<DispatcherFunctionState> dispatcher;
 	if (state.program.stage == ShaderType::Pixel && state.requirements.pixel_valid_mask) {
 		state.pixel_valid_mask_variable = state.builder.AllocateId();
@@ -1486,6 +1668,9 @@ void EmitProgram(EmitterState& state) {
 			state.ds_writes_lds |= AccessesLds(program, inst) &&
 			                       IR::SharedAccessOf(inst.GetOpcode()) != IR::SharedAccess::Read;
 		}
+	}
+	if (state.ds_writes_lds && LdsWaitBarrierEnabled() && LdsWaitPruneEnabled()) {
+		state.redundant_lds_waits = RedundantLdsWaits(program);
 	}
 	if (program.blocks.empty()) {
 		EmitReturn(ctx);

@@ -1,3 +1,4 @@
+#include "graphics/host_gpu/portability.h"
 #include "graphics/host_gpu/renderer/debug.h"
 
 #include "common/assert.h"
@@ -23,6 +24,7 @@
 #include <filesystem>
 #include <fmt/format.h>
 #include <mutex>
+#include <random>
 #include <string>
 #include <string_view>
 #include <system_error>
@@ -667,7 +669,11 @@ bool ComputeChainEnabled() noexcept {
 		return value != nullptr && value[0] != '0' && KYTY_GETENV("KYTY_DEBUG_FULL_BARRIERS") == nullptr &&
 		       KYTY_GETENV("KYTY_DEBUG_FULL_BARRIERS_FILE") == nullptr;
 	}();
-	return enabled;
+	// KYTY_DEBUG_AB=computechain: barriers between dispatches again in the ab=off windows. A
+	// dispatch outside the chain records the chain's pending barrier first (CommandBuffer::Handle).
+	static const bool ab = AbSelected("computechain");
+	return enabled && Portability::Allow(Portability::Switch::ComputeChain) &&
+	       !(ab && AbFeatureOff());
 }
 
 bool ReadbackAgeEnabled() noexcept {
@@ -734,6 +740,21 @@ static bool LiveSkipListed(const char* file, uint64_t shader_hash) {
 	return std::ranges::find(hashes, shader_hash) != hashes.end();
 }
 
+constexpr uint64_t HAZE_PS = 0x182705637061a72full;
+std::atomic<int>   g_haze_hidden {-1}; // -1: as KYTY_DEBUG_SKIP_SHADERS says
+
+bool DebugHazeHidden() noexcept {
+	if (const int hidden = g_haze_hidden.load(std::memory_order_acquire); hidden >= 0) {
+		return hidden == 1;
+	}
+	const char* list = KYTY_GETENV("KYTY_DEBUG_SKIP_SHADERS");
+	return list != nullptr && std::strstr(list, "182705637061a72f") != nullptr;
+}
+
+void SetDebugHazeHidden(bool hidden) noexcept {
+	g_haze_hidden.store(hidden ? 1 : 0, std::memory_order_release);
+}
+
 // KYTY_DEBUG_SKIP_SHADERS_FILE=<path> skips them only while that file exists (checked twice a
 // second), like KYTY_DEBUG_FULL_BARRIERS_FILE.
 // Each shader is printed the first time it is skipped ("skip-shader: ps <hash>"), so a bisection
@@ -784,6 +805,11 @@ bool DebugSkipShader(uint64_t shader_hash, DebugShaderKind kind, bool bisect) no
 			std::fflush(stdout);
 		}
 		it->second = now_ms;
+	}
+	if (shader_hash == HAZE_PS && kind == DebugShaderKind::Pixel) [[unlikely]] {
+		if (const int hidden = g_haze_hidden.load(std::memory_order_relaxed); hidden >= 0) {
+			return hidden == 1;
+		}
 	}
 	static const char* live_file = KYTY_GETENV("KYTY_DEBUG_SKIP_SHADERS_LIVE");
 	if (live_file != nullptr && shader_hash != 0 && kind != DebugShaderKind::Compute &&
@@ -881,7 +907,9 @@ void RecordFullBarrier(vk::CommandBuffer command) noexcept {
 	                        0, nullptr);
 }
 
-static std::atomic<bool> g_ab_off {false};
+static std::atomic<bool>     g_ab_off {false};
+static std::atomic<uint64_t> g_ab_window {0};
+static std::atomic<bool>     g_ab_flip_pending {false};
 
 // KYTY_DEBUG_AB_OFF_FILE=<path>: the selected features are off while that file exists, so a run
 // script can alternate them on its own clock (the title Pro: 10 s phases); no KYTY_DEBUG_DRAW_PHASES needed.
@@ -923,6 +951,47 @@ bool AbFeatureOff() noexcept {
 		return off.Exists();
 	}
 	return forced || g_ab_off.load(std::memory_order_relaxed);
+}
+
+const char* AbShotsDir() noexcept {
+	static const char* dir = [] {
+		const char* text = KYTY_GETENV("KYTY_DEBUG_AB_SHOTS");
+		return text != nullptr && text[0] != '\0' ? text : nullptr;
+	}();
+	return dir;
+}
+
+bool AbShotsEnabled() noexcept {
+	static const bool enabled = AbShotsDir() != nullptr && KYTY_GETENV("KYTY_DEBUG_AB") != nullptr;
+	return enabled;
+}
+
+bool AbConsumePendingFlip() noexcept {
+	return g_ab_flip_pending.exchange(false, std::memory_order_acq_rel);
+}
+
+void AbCommitPendingFlip() noexcept {
+	g_ab_off.store(!g_ab_off.load(std::memory_order_relaxed), std::memory_order_relaxed);
+	g_ab_window.fetch_add(1, std::memory_order_relaxed);
+}
+
+uint64_t AbWindowIndex() noexcept {
+	return g_ab_window.load(std::memory_order_relaxed);
+}
+
+char AbBlindLetter() noexcept {
+	static const bool active = KYTY_GETENV("KYTY_DEBUG_AB") != nullptr && AbOffFile() != nullptr;
+	if (!active) {
+		return 0;
+	}
+	static const bool a_is_on = [] {
+		const bool on = (std::random_device {}() & 1u) != 0u;
+		std::printf("ab-label: A=%s B=%s\n", on ? "on" : "off", on ? "off" : "on");
+		std::fflush(stdout);
+		return on;
+	}();
+	const bool on = !AbFeatureOff();
+	return on == a_is_on ? 'A' : 'B';
 }
 
 bool FileSwitch::Exists() noexcept {
@@ -1592,7 +1661,12 @@ void DrawPhaseTimer::End(uint64_t pixel_hash) {
 		ops = {};
 	}
 	if (AbEnabled()) {
-		g_ab_off.store(!AbFeatureOff(), std::memory_order_relaxed);
+		if (AbShotsEnabled() && AbOffFile() == nullptr) {
+			g_ab_flip_pending.store(true, std::memory_order_release);
+		} else {
+			g_ab_off.store(!AbFeatureOff(), std::memory_order_relaxed);
+			g_ab_window.fetch_add(1, std::memory_order_relaxed);
+		}
 	}
 	totals.fill(0);
 	probe_totals.fill(0);

@@ -630,6 +630,36 @@ bool ProcessSystemOverlayInput(const SDL_Event& event) {
 		ToggleDebugMenu();
 		return true;
 	}
+	// LB+RB+Start (Start pressed while both shoulders are held) opens and closes the same menu
+	// from the pad. While it is open the d-pad moves, Cross changes and Circle closes; those
+	// presses do not reach the game (their releases do, which it ignores).
+	if (event.type == SDL_EVENT_GAMEPAD_BUTTON_DOWN && !g_input_active) {
+		const auto button = event.gbutton.button;
+		if (button == SDL_GAMEPAD_BUTTON_START) {
+			SDL_Gamepad* pad = SDL_GetGamepadFromID(event.gbutton.which);
+			if (pad != nullptr && SDL_GetGamepadButton(pad, SDL_GAMEPAD_BUTTON_LEFT_SHOULDER) &&
+			    SDL_GetGamepadButton(pad, SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER)) {
+				ToggleDebugMenu();
+				return true;
+			}
+		}
+		if (DebugMenuOpen()) {
+			std::optional<DebugMenuKey> key;
+			switch (button) {
+				case SDL_GAMEPAD_BUTTON_DPAD_UP: key = DebugMenuKey::Up; break;
+				case SDL_GAMEPAD_BUTTON_DPAD_DOWN: key = DebugMenuKey::Down; break;
+				case SDL_GAMEPAD_BUTTON_DPAD_LEFT: key = DebugMenuKey::Left; break;
+				case SDL_GAMEPAD_BUTTON_DPAD_RIGHT: key = DebugMenuKey::Right; break;
+				case SDL_GAMEPAD_BUTTON_SOUTH: key = DebugMenuKey::Enter; break;
+				case SDL_GAMEPAD_BUTTON_EAST: key = DebugMenuKey::Close; break;
+				default: break;
+			}
+			if (key) {
+				PressDebugMenuKey(*key);
+				return true;
+			}
+		}
+	}
 	// Only presses: a release reaches the game (a key held before F9 must not stay down there).
 	if (DebugMenuOpen() && !g_input_active && event.type == SDL_EVENT_KEY_DOWN) {
 		std::optional<DebugMenuKey> key;

@@ -1,0 +1,703 @@
+#version 460
+// Hand-written replacement for UFC 6 compute shader 9030fc64062e3620
+// (4x4x4 3D spatial-grid collider broadphase + dual-quaternion skeletal collider pose &
+// axis-angle/linear velocity precomputation).
+// Native guest thread count: LocalSize 4x4x4 (64 threads/WG, 1 guest lane per invocation),
+// replacing the 2-guest-lanes-per-host-thread Wave64 emulation in spv_9030fc64062e3620_r304.spvasm
+// (27,114 SPIR-V insts, 168 regs, 173.8 KB binary, 8,320 B SMEM spill).
+// Factors the ~10x duplicated bone-skinning / Gram-Schmidt / Shepperd mat3->quat / dual-quat
+// helpers and preserves exact KYTY_GPU_DIRTY_TRACK OpAtomicOr marks on buffers[3] (19 dwords)
+// and buffers[4] (4 dwords) via vsharp.w[5..6].
+#extension GL_EXT_spirv_intrinsics : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference_uvec2 : require
+
+layout(local_size_x = 4, local_size_y = 4, local_size_z = 4) in;
+
+// Match translation float controls (spv_9030fc64062e3620_r304 line 18):
+//   SignedZeroInfNanPreserve 32 (4461, cap 4466)
+spirv_execution_mode(extensions = ["SPV_KHR_float_controls"], capabilities = [4466], 4461, 32);
+
+// GLSL.std.450 NMin (id 79) and NMax (id 80) for RDNA2 V_MIN/V_MAX NaN semantics.
+spirv_instruction(set = "GLSL.std.450", id = 79) float nmin(float a, float b);
+spirv_instruction(set = "GLSL.std.450", id = 80) float nmax(float a, float b);
+
+// Exact descriptor interface of spv_9030fc64062e3620_r304.spvasm (lines 36-37).
+layout(push_constant) uniform BufferResource { uint w[32]; } vsharp;
+layout(set = 0, binding = 0, std430) buffer Buf { uint d[]; } buffers[5];
+
+// KYTY_GPU_DIRTY_TRACK=1: push words 5-6 hold the 64-bit track table address (5 buffers:
+// w[0..1] = byte bases, w[2..4] = strides, w[5..6] = track table lo/hi).
+layout(buffer_reference, std430, buffer_reference_align = 16) buffer TrackEntry { uvec4 e; };
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer TrackWord { uint w; };
+
+uvec2 addOffset(uvec2 a, uint o) {
+	const uint lo = a.x + o;
+	return uvec2(lo, a.y + (lo < a.x ? 1u : 0u));
+}
+
+void markStore(uint k, uint idx) {
+	const uvec2 table = uvec2(vsharp.w[5], vsharp.w[6]);
+	if ((table.x | table.y) == 0u) return;
+	const uvec4 e = TrackEntry(addOffset(table, k << 4u)).e;
+	const uint off = e.z + (idx << 2u);
+	if ((e.x | e.y) == 0u || off >= e.w) return;
+	const uint bit = 1u << ((off >> 2u) & 31u);
+	TrackWord word = TrackWord(addOffset(e.xy, (off >> 7u) << 2u));
+	if ((word.w & bit) != bit) atomicOr(word.w, bit);
+}
+
+const uint CAP = 536870848u;
+const uint BCAP = 2147483392u;
+const float EPS = uintBitsToFloat(0x358637bdu); // 1e-6
+
+#define LD(b, i) ((i) < CAP ? buffers[b].d[min((i), CAP)] : 0u)
+#define LDF(b, i) uintBitsToFloat(LD(b, i))
+#define BIDX(a, base) (min(((a) >= (base)) ? (a) : BCAP, BCAP) >> 2u)
+
+float flushf(float x) {
+	uint u = floatBitsToUint(x);
+	return uintBitsToFloat((u & 0x7f800000u) == 0u ? (u & 0x80000000u) : u);
+}
+
+float gmin(float a, float b) {
+	uint ua = floatBitsToUint(a), ub = floatBitsToUint(b);
+	return ((ua | ub) & 0x7fffffffu) == 0u ? uintBitsToFloat(ua | ub) : nmin(a, b);
+}
+
+float gmax(float a, float b) {
+	uint ua = floatBitsToUint(a), ub = floatBitsToUint(b);
+	return ((ua | ub) & 0x7fffffffu) == 0u ? uintBitsToFloat(ua & ub) : nmax(a, b);
+}
+
+float gmax3(float a, float b, float c) {
+	return gmax(gmax(a, b), c);
+}
+
+struct ColliderDesc {
+	vec3 pos;
+	float r0;
+	vec3 axis_z;
+	float half_len;
+	vec3 axis_x;
+	float r1;
+	uvec4 b0;
+	vec4 w0;
+	uvec4 b1;
+	vec4 w1;
+	vec3 axis_y;
+	uint flip_flag;
+	uint palette_idx;
+	uint ctype;
+};
+
+struct PoseFrame {
+	vec3 pos;
+	vec3 ax;
+	vec3 ay;
+	vec3 az;
+	float len;
+	float r0;
+	float r1;
+};
+
+// Resolve ping-pong bone palette base (in vec4 units) for curr or prev frame.
+uint get_palette_base(uint palette_idx, bool prev_frame, uint frame_id, uint b2_dw) {
+	const uint hdr_dw = (palette_idx << 2u) + b2_dw;
+	const uint h0 = LD(2, hdr_dw);
+	const uint half_sz = (h0 & 0x1fffeu) >> 1u;
+	uint skip;
+	if (!prev_frame) {
+		skip = ((h0 & 1u) == 0u) ? 0u : half_sz;
+	} else {
+		const uint h1 = LD(2, hdr_dw + 1u);
+		const uint flip = (h1 != frame_id) ? 1u : 0u;
+		const uint sel = flip ^ (h0 & 1u);
+		skip = (sel == 1u) ? 0u : half_sz;
+	}
+	return palette_idx + skip + 1u;
+}
+
+// Load 3x4 row-major affine matrix from buffers[2] at vec4_idx (3 consecutive vec4s).
+void load_mat3x4(uint vec4_idx, uint b2_dw, out vec4 r0, out vec4 r1, out vec4 r2) {
+	const uint dw = (vec4_idx << 2u) + b2_dw;
+	r0 = vec4(LDF(2, dw + 0u), LDF(2, dw + 1u), LDF(2, dw + 2u), LDF(2, dw + 3u));
+	r1 = vec4(LDF(2, dw + 4u), LDF(2, dw + 5u), LDF(2, dw + 6u), LDF(2, dw + 7u));
+	r2 = vec4(LDF(2, dw + 8u), LDF(2, dw + 9u), LDF(2, dw + 10u), LDF(2, dw + 11u));
+}
+
+// Shepperd's 4-branch orthonormal mat3 (columns c0, c1, c2) -> unit quaternion (x, y, z, w).
+vec4 mat3_to_quat(vec3 c0, vec3 c1, vec3 c2) {
+	const float tr = fma(c2.z, 1.0, c0.x + c1.y);
+	if (0.0 < flushf(tr)) {
+		const float s = 1.0 + tr;
+		const float k = 0.5 * inversesqrt(flushf(s));
+		return vec4(k * (c1.z - c2.y), k * (c2.x - c0.z), k * (c0.y - c1.x), s * k);
+	} else if (flushf(c0.x) > flushf(c1.y) && flushf(c0.x) > flushf(c2.z)) {
+		const float s = 1.0 + (((-c1.y) + (-c2.z)) + c0.x);
+		const float k = 0.5 * inversesqrt(flushf(s));
+		return vec4(s * k, k * (c0.y + c1.x), k * (c0.z + c2.x), k * (c1.z - c2.y));
+	} else if (flushf(c1.y) > flushf(c2.z)) {
+		const float s = 1.0 + (((-c0.x) + (-c2.z)) + c1.y);
+		const float k = 0.5 * inversesqrt(flushf(s));
+		return vec4(k * (c0.y + c1.x), s * k, k * (c1.z + c2.y), k * (c2.x - c0.z));
+	} else {
+		const float s = 1.0 + (((-c0.x) + (-c1.y)) + c2.z);
+		const float k = 0.5 * inversesqrt(flushf(s));
+		return vec4(k * (c0.z + c2.x), k * (c1.z + c2.y), s * k, k * (c0.y - c1.x));
+	}
+}
+
+// Accumulate weighted rigid bone transform (orthonormalized mat3 -> quat + pos) into dual quaternion.
+void dq_accum(
+	vec3 pos, vec3 c0, vec3 c1, vec3 c2, float w,
+	inout vec4 qr, inout vec4 qd, inout vec3 scale_acc
+) {
+	// Modified Gram-Schmidt on (c0, c1, c2) preserving column lengths.
+	const float l0_sq = fma(c0.z, c0.z, fma(c0.y, c0.y, c0.x * c0.x));
+	const float inv_l0_sq = 1.0 / flushf(l0_sq);
+	const float rsq_l0 = inversesqrt(flushf(l0_sq));
+	const float len0 = sqrt(flushf(l0_sq));
+
+	const float d01 = fma(c0.z, c1.z, fma(c0.y, c1.y, c0.x * c1.x));
+	const float d02 = fma(c0.z, c2.z, fma(c0.y, c2.y, c0.x * c2.x));
+	const float p01 = inv_l0_sq * (-d01);
+	const float p02 = inv_l0_sq * (-d02);
+	vec3 u1 = vec3(fma(c0.x, p01, c1.x), fma(c0.y, p01, c1.y), fma(c0.z, p01, c1.z));
+	vec3 u2 = vec3(fma(c0.x, p02, c2.x), fma(c0.y, p02, c2.y), fma(c0.z, p02, c2.z));
+
+	const float l1_sq = fma(u1.z, u1.z, fma(u1.y, u1.y, u1.x * u1.x));
+	const float inv_l1_sq = 1.0 / flushf(l1_sq);
+	const float rsq_l1 = inversesqrt(flushf(l1_sq));
+	const float len1 = sqrt(flushf(l1_sq));
+
+	const float d12 = fma(u1.z, u2.z, fma(u1.y, u2.y, u1.x * u2.x));
+	const float p12 = inv_l1_sq * (-d12);
+	u2 = vec3(fma(u1.x, p12, u2.x), fma(u1.y, p12, u2.y), fma(u1.z, p12, u2.z));
+
+	const float l2_sq = fma(u2.z, u2.z, fma(u2.y, u2.y, u2.x * u2.x));
+	const float rsq_l2 = inversesqrt(flushf(l2_sq));
+	const float len2 = sqrt(flushf(l2_sq));
+
+	const vec3 n0 = rsq_l0 * c0;
+	const vec3 n1 = rsq_l1 * u1;
+	const vec3 n2 = rsq_l2 * u2;
+
+	vec4 q = w * mat3_to_quat(n0, n1, n2);
+	scale_acc = vec3(fma(w, len0, scale_acc.x), fma(w, len1, scale_acc.y), fma(w, len2, scale_acc.z));
+
+	// Shortest-arc hemisphere sign flip.
+	const float dot_xyz = fma(q.z, qr.z, fma(q.y, qr.y, qr.x * q.x));
+	if (flushf(dot_xyz) < flushf(qr.w * (-q.w))) {
+		q = -q;
+	}
+
+	// Dual part: 0.5 * (pos, 0) * q
+	const vec4 d = vec4(
+		fma(-pos.z, q.y, fma(pos.y, q.z, q.w * pos.x)),
+		fma(-pos.x, q.z, fma(pos.z, q.x, q.w * pos.y)),
+		fma(-pos.y, q.x, fma(pos.x, q.y, q.w * pos.z)),
+		fma(-pos.z, q.z, fma(-pos.y, q.y, q.x * (-pos.x)))
+	);
+	qr = qr + q;
+	qd = fma(vec4(0.5), d, qd);
+}
+
+// Extract position from dual quaternion (qr, qd): 2 * qd * conj(qr) / |qr|^2.
+vec3 dq_extract_pos(vec4 qr, vec4 qd, float inv_n2) {
+	const float px = fma(qd.z, qr.y, fma(-qd.y, qr.z, fma(qr.w, qd.x, (-qd.w) * qr.x)));
+	const float py = fma(qr.w, qd.y, fma(qd.z, -qr.x, fma(qd.x, qr.z, (-qd.w) * qr.y)));
+	const float pz = fma(qr.y, -qd.x, fma(qd.z, qr.w, fma(qd.y, qr.x, (-qd.w) * qr.z)));
+	return 2.0 * (inv_n2 * vec3(px, py, pz));
+}
+
+// Extract scaled rotation columns from dual quaternion (qr, qd, scale_acc).
+void dq_extract_pose(
+	vec4 qr, vec4 qd, vec3 sc,
+	out vec3 pos, out vec3 c0, out vec3 c1, out vec3 c2
+) {
+	const float n2 = fma(qr.w, qr.w, fma(qr.z, qr.z, fma(qr.y, qr.y, qr.x * qr.x)));
+	const float inv_n2 = 1.0 / flushf(n2);
+	pos = dq_extract_pos(qr, qd, inv_n2);
+
+	const float sx = inv_n2 * sc.x;
+	const float sy = inv_n2 * sc.y;
+	const float sz = inv_n2 * sc.z;
+
+	const float xx = qr.x * qr.x, yy = qr.y * qr.y, zz = qr.z * qr.z, ww = qr.w * qr.w;
+	const float xy = qr.x * qr.y, xz = qr.x * qr.z, yz = qr.y * qr.z;
+	const float wx = qr.w * qr.x, wy = qr.w * qr.y, wz = qr.w * qr.z;
+
+	c0 = vec3(sx * (ww + (xx - yy - zz)), 2.0 * sx * (xy + wz), 2.0 * sx * (xz - wy));
+	c1 = vec3(2.0 * sy * (xy - wz), sy * (ww + (yy - xx - zz)), 2.0 * sy * (yz + wx));
+	c2 = vec3(2.0 * sz * (xz + wy), 2.0 * sz * (yz - wx), sz * (ww + (zz - xx - yy)));
+}
+
+// Single-bone transform + modified Gram-Schmidt on (local_x, local_y, local_z).
+void eval_single_bone(
+	ColliderDesc cd, uint base, vec3 grid_org, uint b2_dw,
+	out vec3 pos, out vec3 c0, out vec3 c1, out vec3 c2
+) {
+	const uint root_dw = (base << 2u) + b2_dw;
+	const vec3 root_off = vec3(LDF(2, root_dw + 0u), LDF(2, root_dw + 1u), LDF(2, root_dw + 2u)) - grid_org;
+	vec4 r0, r1, r2;
+	load_mat3x4(base + 4u + 3u * cd.b0.x, b2_dw, r0, r1, r2);
+
+	pos = vec3(
+		fma(cd.pos.x, r0.x, fma(r0.y, cd.pos.y, fma(r0.z, cd.pos.z, r0.w + root_off.x))),
+		fma(cd.pos.x, r1.x, fma(r1.y, cd.pos.y, fma(r1.z, cd.pos.z, r1.w + root_off.y))),
+		fma(cd.pos.x, r2.x, fma(r2.y, cd.pos.y, fma(r2.z, cd.pos.z, r2.w + root_off.z)))
+	);
+
+	c0 = vec3(
+		fma(r0.z, cd.axis_x.z, fma(r0.y, cd.axis_x.y, cd.axis_x.x * r0.x)),
+		fma(r1.z, cd.axis_x.z, fma(r1.y, cd.axis_x.y, cd.axis_x.x * r1.x)),
+		fma(r2.z, cd.axis_x.z, fma(r2.y, cd.axis_x.y, cd.axis_x.x * r2.x))
+	);
+	c1 = vec3(
+		fma(r0.z, cd.axis_y.z, fma(r0.y, cd.axis_y.y, cd.axis_y.x * r0.x)),
+		fma(r1.z, cd.axis_y.z, fma(r1.y, cd.axis_y.y, cd.axis_y.x * r1.x)),
+		fma(r2.z, cd.axis_y.z, fma(r2.y, cd.axis_y.y, cd.axis_y.x * r2.x))
+	);
+	c2 = vec3(
+		fma(r0.z, cd.axis_z.z, fma(r0.y, cd.axis_z.y, cd.axis_z.x * r0.x)),
+		fma(r1.z, cd.axis_z.z, fma(r1.y, cd.axis_z.y, cd.axis_z.x * r1.x)),
+		fma(r2.z, cd.axis_z.z, fma(r2.y, cd.axis_z.y, cd.axis_z.x * r2.x))
+	);
+
+	const float inv_l0 = 1.0 / flushf(fma(c0.z, c0.z, fma(c0.y, c0.y, c0.x * c0.x)));
+	const float p01 = inv_l0 * (-fma(c0.z, c1.z, fma(c0.y, c1.y, c0.x * c1.x)));
+	const float p02 = inv_l0 * (-fma(c0.z, c2.z, fma(c0.y, c2.y, c0.x * c2.x)));
+	c1 = vec3(fma(c0.x, p01, c1.x), fma(c0.y, p01, c1.y), fma(c0.z, p01, c1.z));
+	c2 = vec3(fma(c0.x, p02, c2.x), fma(c0.y, p02, c2.y), fma(c0.z, p02, c2.z));
+
+	const float inv_l1 = 1.0 / flushf(fma(c1.z, c1.z, fma(c1.y, c1.y, c1.x * c1.x)));
+	const float p12 = inv_l1 * (-fma(c1.z, c2.z, fma(c1.y, c2.y, c1.x * c2.x)));
+	c2 = vec3(fma(c1.x, p12, c2.x), fma(c1.y, p12, c2.y), fma(c1.z, p12, c2.z));
+}
+
+// Multi-bone DQ skinning for endpoint 0 (up to 4 bones b0[0..3], w0[0..3]).
+void eval_multi_bone_ep0(
+	ColliderDesc cd, uint base, vec3 grid_org, uint b2_dw,
+	out vec3 pos, out vec3 c0, out vec3 c1, out vec3 c2
+) {
+	const uint root_dw = (base << 2u) + b2_dw;
+	const vec3 root_off = vec3(LDF(2, root_dw + 0u), LDF(2, root_dw + 1u), LDF(2, root_dw + 2u)) - grid_org;
+	vec4 qr = vec4(0.0), qd = vec4(0.0);
+	vec3 sc = vec3(0.0);
+
+	for (uint k = 0u; k < 4u; k++) {
+		const float w = cd.w0[k];
+		if (flushf(w) == -1.0) break;
+		vec4 r0, r1, r2;
+		load_mat3x4(base + 4u + 3u * cd.b0[k], b2_dw, r0, r1, r2);
+
+		const vec3 bp = vec3(
+			fma(cd.pos.x, r0.x, fma(r0.y, cd.pos.y, fma(r0.z, cd.pos.z, r0.w + root_off.x))),
+			fma(cd.pos.x, r1.x, fma(r1.y, cd.pos.y, fma(r1.z, cd.pos.z, r1.w + root_off.y))),
+			fma(cd.pos.x, r2.x, fma(r2.y, cd.pos.y, fma(r2.z, cd.pos.z, r2.w + root_off.z)))
+		);
+		const vec3 bx = vec3(
+			fma(r0.z, cd.axis_x.z, fma(r0.y, cd.axis_x.y, cd.axis_x.x * r0.x)),
+			fma(r1.z, cd.axis_x.z, fma(r1.y, cd.axis_x.y, cd.axis_x.x * r1.x)),
+			fma(r2.z, cd.axis_x.z, fma(r2.y, cd.axis_x.y, cd.axis_x.x * r2.x))
+		);
+		const vec3 by = vec3(
+			fma(r0.z, cd.axis_y.z, fma(r0.y, cd.axis_y.y, cd.axis_y.x * r0.x)),
+			fma(r1.z, cd.axis_y.z, fma(r1.y, cd.axis_y.y, cd.axis_y.x * r1.x)),
+			fma(r2.z, cd.axis_y.z, fma(r2.y, cd.axis_y.y, cd.axis_y.x * r2.x))
+		);
+		const vec3 bz = vec3(
+			fma(r0.z, cd.axis_z.z, fma(r0.y, cd.axis_z.y, cd.axis_z.x * r0.x)),
+			fma(r1.z, cd.axis_z.z, fma(r1.y, cd.axis_z.y, cd.axis_z.x * r1.x)),
+			fma(r2.z, cd.axis_z.z, fma(r2.y, cd.axis_z.y, cd.axis_z.x * r2.x))
+		);
+		dq_accum(bp, bx, by, bz, w, qr, qd, sc);
+	}
+	dq_extract_pose(qr, qd, sc, pos, c0, c1, c2);
+}
+
+// Endpoint 1 position evaluation (single bone b1.x if w1.y == -1.0, else multi-bone DQ).
+vec3 eval_ep1_pos(ColliderDesc cd, uint base, vec3 grid_org, uint b2_dw) {
+	const vec3 ep1_local = vec3(
+		fma(cd.axis_z.x, cd.half_len, cd.pos.x),
+		fma(cd.half_len, cd.axis_z.y, cd.pos.y),
+		fma(cd.half_len, cd.axis_z.z, cd.pos.z)
+	);
+	const uint root_dw = (base << 2u) + b2_dw;
+	const vec3 root_off = vec3(LDF(2, root_dw + 0u), LDF(2, root_dw + 1u), LDF(2, root_dw + 2u)) - grid_org;
+
+	if (flushf(cd.w1.y) == -1.0) {
+		vec4 r0, r1, r2;
+		load_mat3x4(base + 4u + 3u * cd.b1.x, b2_dw, r0, r1, r2);
+		return vec3(
+			fma(r0.x, ep1_local.x, fma(r0.y, ep1_local.y, fma(r0.z, ep1_local.z, r0.w + root_off.x))),
+			fma(r1.x, ep1_local.x, fma(r1.y, ep1_local.y, fma(r1.z, ep1_local.z, r1.w + root_off.y))),
+			fma(r2.x, ep1_local.x, fma(r2.y, ep1_local.y, fma(r2.z, ep1_local.z, r2.w + root_off.z)))
+		);
+	}
+
+	vec4 qr = vec4(0.0), qd = vec4(0.0);
+	vec3 sc_unused = vec3(0.0);
+	for (uint k = 0u; k < 4u; k++) {
+		const float w = cd.w1[k];
+		if (flushf(w) == -1.0) break;
+		vec4 r0, r1, r2;
+		load_mat3x4(base + 4u + 3u * cd.b1[k], b2_dw, r0, r1, r2);
+
+		const vec3 bp = vec3(
+			fma(r0.x, ep1_local.x, fma(r0.y, ep1_local.y, fma(r0.z, ep1_local.z, r0.w + root_off.x))),
+			fma(r1.x, ep1_local.x, fma(r1.y, ep1_local.y, fma(r1.z, ep1_local.z, r1.w + root_off.y))),
+			fma(r2.x, ep1_local.x, fma(r2.y, ep1_local.y, fma(r2.z, ep1_local.z, r2.w + root_off.z)))
+		);
+		// Columns of raw bone 3x3 matrix
+		const vec3 bx = vec3(r0.x, r1.x, r2.x);
+		const vec3 by = vec3(r0.y, r1.y, r2.y);
+		const vec3 bz = vec3(r0.z, r1.z, r2.z);
+		dq_accum(bp, bx, by, bz, w, qr, qd, sc_unused);
+	}
+	const float n2 = fma(qr.w, qr.w, fma(qr.z, qr.z, fma(qr.y, qr.y, qr.x * qr.x)));
+	return dq_extract_pos(qr, qd, 1.0 / flushf(n2));
+}
+
+// Full collider pose evaluation for either current frame (prev_frame=false) or previous frame.
+PoseFrame eval_collider_pose(ColliderDesc cd, bool prev_frame, uint frame_id, vec3 grid_org, uint b2_dw) {
+	const uint base = get_palette_base(cd.palette_idx, prev_frame, frame_id, b2_dw);
+	const bool path_a = (cd.ctype == 3u) || (flushf(cd.w1.x) == -1.0);
+	const bool single_ep0 = (flushf(cd.w0.y) == -1.0);
+
+	vec3 pos, c0, c1, c2;
+	PoseFrame pf;
+
+	if (path_a) {
+		if ((cd.ctype - 3u) <= 1u) {
+			// Rigid root-attached collider (ctype 3 -> base, ctype 4 -> base + 1).
+			vec4 r0, r1, r2;
+			load_mat3x4(base + ((cd.ctype == 4u) ? 1u : 0u), b2_dw, r0, r1, r2);
+			pos = vec3(
+				fma(cd.pos.x, r0.x, fma(r0.y, cd.pos.y, fma(r0.z, cd.pos.z, r0.w - grid_org.x))),
+				fma(cd.pos.x, r1.x, fma(r1.y, cd.pos.y, fma(r1.z, cd.pos.z, r1.w - grid_org.y))),
+				fma(cd.pos.x, r2.x, fma(r2.y, cd.pos.y, fma(r2.z, cd.pos.z, r2.w - grid_org.z)))
+			);
+			c0 = vec3(
+				fma(r0.z, cd.axis_x.z, fma(r0.y, cd.axis_x.y, cd.axis_x.x * r0.x)),
+				fma(r1.z, cd.axis_x.z, fma(r1.y, cd.axis_x.y, cd.axis_x.x * r1.x)),
+				fma(r2.z, cd.axis_x.z, fma(r2.y, cd.axis_x.y, cd.axis_x.x * r2.x))
+			);
+			c1 = vec3(
+				fma(r0.z, cd.axis_y.z, fma(r0.y, cd.axis_y.y, cd.axis_y.x * r0.x)),
+				fma(r1.z, cd.axis_y.z, fma(r1.y, cd.axis_y.y, cd.axis_y.x * r1.x)),
+				fma(r2.z, cd.axis_y.z, fma(r2.y, cd.axis_y.y, cd.axis_y.x * r2.x))
+			);
+			c2 = vec3(
+				fma(r0.z, cd.axis_z.z, fma(r0.y, cd.axis_z.y, cd.axis_z.x * r0.x)),
+				fma(r1.z, cd.axis_z.z, fma(r1.y, cd.axis_z.y, cd.axis_z.x * r1.x)),
+				fma(r2.z, cd.axis_z.z, fma(r2.y, cd.axis_z.y, cd.axis_z.x * r2.x))
+			);
+		} else if (single_ep0) {
+			eval_single_bone(cd, base, grid_org, b2_dw, pos, c0, c1, c2);
+		} else {
+			eval_multi_bone_ep0(cd, base, grid_org, b2_dw, pos, c0, c1, c2);
+		}
+
+		const float l0_sq = fma(c0.z, c0.z, fma(c0.y, c0.y, c0.x * c0.x));
+		const float l1_sq = fma(c1.z, c1.z, fma(c1.y, c1.y, c1.x * c1.x));
+		const float l2_sq = fma(c2.z, c2.z, fma(c2.y, c2.y, c2.x * c2.x));
+		const float r_sc = 0.5 * (sqrt(flushf(l0_sq)) + sqrt(flushf(l1_sq)));
+		pf.pos = pos;
+		pf.ax = inversesqrt(flushf(l0_sq)) * c0;
+		pf.ay = inversesqrt(flushf(l1_sq)) * c1;
+		pf.az = inversesqrt(flushf(l2_sq)) * c2;
+		pf.len = cd.half_len * sqrt(flushf(l2_sq));
+		pf.r0 = cd.r0 * r_sc;
+		pf.r1 = cd.r1 * r_sc;
+	} else {
+		// Path B: two-endpoint skinned capsule.
+		if (single_ep0) {
+			eval_single_bone(cd, base, grid_org, b2_dw, pos, c0, c1, c2);
+		} else {
+			eval_multi_bone_ep0(cd, base, grid_org, b2_dw, pos, c0, c1, c2);
+		}
+		const vec3 p1 = eval_ep1_pos(cd, base, grid_org, b2_dw);
+		const vec3 diff = p1 - pos;
+		const float d_sq = fma(diff.z, diff.z, fma(diff.y, diff.y, diff.x * diff.x));
+		const float seg_len = sqrt(flushf(d_sq));
+		vec3 az = inversesqrt(flushf(d_sq)) * diff;
+		if (flushf(seg_len) < EPS) {
+			const float l2_sq = fma(c2.z, c2.z, fma(c2.y, c2.y, c2.x * c2.x));
+			az = inversesqrt(flushf(l2_sq)) * c2;
+		}
+
+		const float l0_sq = fma(c0.z, c0.z, fma(c0.y, c0.y, c0.x * c0.x));
+		const float l1_sq = fma(c1.z, c1.z, fma(c1.y, c1.y, c1.x * c1.x));
+		const float r_sc = 0.5 * (sqrt(flushf(l0_sq)) + sqrt(flushf(l1_sq)));
+
+		const float d_zx = fma(c0.z, az.z, fma(az.y, c0.y, az.x * c0.x));
+		vec3 ux = vec3(fma(-d_zx, az.x, c0.x), fma(-d_zx, az.y, c0.y), fma(-d_zx, az.z, c0.z));
+		float ux_len = sqrt(flushf(fma(ux.z, ux.z, fma(ux.y, ux.y, ux.x * ux.x))));
+		if (flushf(ux_len) < EPS) {
+			const float d_zz = fma(c2.z, az.z, fma(az.y, c2.y, az.x * c2.x));
+			ux = vec3(fma(-d_zz, az.x, c2.x), fma(-d_zz, az.y, c2.y), fma(-d_zz, az.z, c2.z));
+			ux_len = sqrt(flushf(fma(ux.z, ux.z, fma(ux.y, ux.y, ux.x * ux.x))));
+		}
+		const float inv_ux = 1.0 / flushf(ux_len);
+		const vec3 ax = ux * inv_ux;
+		const vec3 ay = vec3(
+			fma(ax.y, -az.z, az.y * ax.z),
+			fma(ax.z, -az.x, az.z * ax.x),
+			fma(ax.x, -az.y, az.x * ax.y)
+		);
+
+		pf.pos = pos;
+		pf.ax = ax;
+		pf.ay = ay;
+		pf.az = az;
+		pf.len = seg_len;
+		pf.r0 = cd.r0 * r_sc;
+		pf.r1 = cd.r1 * r_sc;
+	}
+
+	return pf;
+}
+
+// Compute axis-angle angular velocity omega from R_curr * R_prev^T (0x37fc..0x3938).
+vec3 compute_omega(PoseFrame cur, PoseFrame prv) {
+	// Skew-symmetric off-diagonal differences of M = R_curr * R_prev^T.
+	const float m12 = fma(prv.az.z, cur.az.y, fma(prv.ay.z, cur.ay.y, cur.ax.y * prv.ax.z));
+	const float m20 = fma(prv.az.x, cur.az.z, fma(prv.ay.x, cur.ay.z, cur.ax.z * prv.ax.x));
+	const float m01 = fma(prv.az.y, cur.az.x, fma(prv.ay.y, cur.ay.x, cur.ax.x * prv.ax.y));
+
+	const float sx = fma(prv.az.y, cur.az.z, fma(prv.ay.y, cur.ay.z, fma(cur.ax.z, prv.ax.y, -m12)));
+	const float sy = fma(prv.az.z, cur.az.x, fma(prv.ay.z, cur.ay.x, fma(cur.ax.x, prv.ax.z, -m20)));
+	const float sz = fma(prv.az.x, cur.az.y, fma(prv.ay.x, cur.ay.y, fma(cur.ax.y, prv.ax.x, -m01)));
+
+	const float s2 = fma(sz, sz, fma(sy, sy, sx * sx));
+	const float s_len = sqrt(flushf(s2));
+	if (!(EPS < flushf(s_len))) {
+		return vec3(0.0);
+	}
+
+	// trace(M) = dot(Xc, Xp) + dot(Yc, Yp) + dot(Zc, Zp)
+	float tr = cur.ax.x * prv.ax.x;
+	tr = fma(prv.ay.x, cur.ay.x, tr);
+	tr = fma(prv.az.x, cur.az.x, tr);
+	tr = fma(prv.ax.y, cur.ax.y, tr);
+	tr = fma(prv.ay.y, cur.ay.y, tr);
+	tr = fma(prv.az.y, cur.az.y, tr);
+	tr = fma(prv.ax.z, cur.ax.z, tr);
+	tr = fma(prv.ay.z, cur.ay.z, tr);
+	tr = fma(prv.az.z, cur.az.z, tr);
+
+	const float c_val = tr - 1.0;
+	const float a_c = abs(c_val);
+	const float mx = gmax(a_c, s_len);
+	const float mn = gmin(a_c, s_len);
+	const float r = (1.0 / flushf(mx)) * mn;
+	const float r2 = r * r;
+
+	float poly = fma(uintBitsToFloat(0x3caaae29u), r2, uintBitsToFloat(0xbdae5a36u));
+	poly = fma(poly, r2, uintBitsToFloat(0x3e3876e2u));
+	poly = fma(poly, r2, uintBitsToFloat(0xbea91cf3u));
+	poly = fma(poly, r2, uintBitsToFloat(0x3f7ff738u));
+
+	float base_ang = (1.0 > flushf(tr)) ? uintBitsToFloat(0xc0490fdbu) : 0.0; // -pi if trace < 1
+	const float fold = (flushf(a_c) < flushf(s_len)) ? fma(-2.0, r * poly, uintBitsToFloat(0x3fc90fdbu)) : 0.0;
+	float ang = fma(poly, r, base_ang + fold);
+	if (0.0 > flushf(gmin(s_len, c_val))) {
+		ang = -ang;
+	}
+	const float k = inversesqrt(flushf(s2)) * ang;
+	return k * vec3(sx, sy, sz);
+}
+
+void store_b3(uint idx, uint val) {
+	buffers[3].d[idx] = val;
+	markStore(3u, idx);
+}
+
+void store_b4(uint idx, uint val) {
+	buffers[4].d[idx] = val;
+	markStore(4u, idx);
+}
+
+void main() {
+	const uint vx = (gl_WorkGroupID.x << 2u) + gl_LocalInvocationID.x;
+	const uint vy = (gl_WorkGroupID.y << 2u) + gl_LocalInvocationID.y;
+	const uint vz = (gl_WorkGroupID.z << 2u) + gl_LocalInvocationID.z;
+
+	const uint b0_dw = (vsharp.w[0] & 255u) >> 2u;
+	const uint b1_dw = ((vsharp.w[0] >> 8u) & 255u) >> 2u;
+	const uint b2_dw = ((vsharp.w[0] >> 16u) & 255u) >> 2u;
+	const uint base3 = (vsharp.w[0] >> 24u) & 255u;
+	const uint stride3 = (vsharp.w[3] >> 16u) & 16383u;
+	const uint base4 = vsharp.w[1] & 255u;
+	const uint stride4 = vsharp.w[4] & 16383u;
+
+	// 0x0028..0x0040: bounds check max(vx, vy, vz) < grid_dim.
+	const uint grid_dim = LD(0, b0_dw + 39u);
+	if (!(grid_dim > max(max(vz, vx), vy))) {
+		return;
+	}
+
+	// 0x0044..0x00fc: voxel AABB [vmin, vmax] and grid/frame parameters.
+	const float inv_n = 1.0 / flushf(float(grid_dim));
+	const vec3 grid_size = vec3(LDF(0, b0_dw + 36u), LDF(0, b0_dw + 37u), LDF(0, b0_dw + 38u));
+	const vec3 box_org = vec3(LDF(0, b0_dw + 40u), LDF(0, b0_dw + 41u), LDF(0, b0_dw + 42u));
+	const float pad_margin = LDF(0, b0_dw + 43u);
+	const uint frame_id = LD(0, b0_dw + 32u);
+	const uint collider_cnt = LD(0, b0_dw + 33u);
+	const vec3 grid_org = vec3(LDF(0, b0_dw + 44u), LDF(0, b0_dw + 45u), LDF(0, b0_dw + 46u));
+
+	const vec3 vf = vec3(float(vx), float(vy), float(vz));
+	const vec3 vmin = vec3(
+		fma(grid_size.x * vf.x, inv_n, box_org.x),
+		fma(grid_size.y * vf.y, inv_n, box_org.y),
+		fma(grid_size.z * vf.z, inv_n, box_org.z)
+	);
+	const vec3 vmax = vec3(
+		fma(grid_size.x, fma(inv_n, vf.x, inv_n), box_org.x),
+		fma(grid_size.y, fma(inv_n, vf.y, inv_n), box_org.y),
+		fma(grid_size.z, fma(inv_n, vf.z, inv_n), box_org.z)
+	);
+
+	const bool is_origin = (vx == 0u) && (vy == 0u) && (vz == 0u);
+	uint hit_cnt = 1u; // byte 0 of packed.x holds hit_cnt; hits stored in bytes 1..15.
+	uvec4 packed = uvec4(0u);
+
+	// 0x010c..0x39b4: loop over colliders while hit_cnt < 16 && c < collider_cnt.
+	for (uint c = 0u; c < collider_cnt; c++) {
+		if (hit_cnt >= 16u) break;
+
+		const uint cdw = ((c * 0x88u) >> 2u) + b1_dw;
+		ColliderDesc cd;
+		cd.pos = vec3(LDF(1, cdw + 0u), LDF(1, cdw + 1u), LDF(1, cdw + 2u));
+		cd.r0 = LDF(1, cdw + 3u);
+		cd.axis_z = vec3(LDF(1, cdw + 4u), LDF(1, cdw + 5u), LDF(1, cdw + 6u));
+		cd.half_len = LDF(1, cdw + 7u);
+		cd.axis_x = vec3(LDF(1, cdw + 8u), LDF(1, cdw + 9u), LDF(1, cdw + 10u));
+		cd.r1 = LDF(1, cdw + 11u);
+		cd.b0 = uvec4(LD(1, cdw + 12u), LD(1, cdw + 13u), LD(1, cdw + 14u), LD(1, cdw + 15u));
+		cd.w0 = vec4(LDF(1, cdw + 16u), LDF(1, cdw + 17u), LDF(1, cdw + 18u), LDF(1, cdw + 19u));
+		cd.b1 = uvec4(LD(1, cdw + 20u), LD(1, cdw + 21u), LD(1, cdw + 22u), LD(1, cdw + 23u));
+		cd.w1 = vec4(LDF(1, cdw + 24u), LDF(1, cdw + 25u), LDF(1, cdw + 26u), LDF(1, cdw + 27u));
+		cd.axis_y = vec3(LDF(1, cdw + 28u), LDF(1, cdw + 29u), LDF(1, cdw + 30u));
+		cd.flip_flag = LD(1, cdw + 31u);
+		const uint skel_idx = LD(1, cdw + 32u);
+		cd.ctype = LD(1, cdw + 33u);
+		cd.palette_idx = LD(0, b0_dw + 48u + skel_idx);
+
+		// 0x01b8..0x1bf4: evaluate current-frame collider pose.
+		PoseFrame cur = eval_collider_pose(cd, false, frame_id, grid_org, b2_dw);
+
+		vec3 out_pos = cur.pos;
+		vec3 out_az = cur.az;
+		if (cd.flip_flag != 0u) {
+			out_az = -cur.az;
+			out_pos = vec3(
+				fma(cur.az.x, cur.len, cur.pos.x),
+				fma(cur.az.y, cur.len, cur.pos.y),
+				fma(cur.az.z, cur.len, cur.pos.z)
+			);
+		}
+
+		// 0x1c2c..0x1cb0: tapered capsule cone slope and tilted tangent axis.
+		float sin_t = 1.0;
+		if (EPS < flushf(cur.len)) {
+			sin_t = gmin(1.0, (1.0 / flushf(cur.len)) * (cur.r1 - cur.r0));
+		}
+
+		float out_len = 0.0;
+		float out_r = cur.r1;
+		vec3 out_ax = cur.ax;
+		if (!(1.0 <= flushf(sin_t))) {
+			out_r = cur.r0;
+			out_len = cur.len;
+			const float tan_t = inversesqrt(flushf(fma(sin_t, -sin_t, 1.0))) * sin_t;
+			vec3 tx = vec3(
+				fma(-out_az.x, tan_t, cur.ax.x),
+				fma(-out_az.y, tan_t, cur.ax.y),
+				fma(-out_az.z, tan_t, cur.ax.z)
+			);
+			const float inv_tx = inversesqrt(flushf(fma(tx.z, tx.z, fma(tx.y, tx.y, tx.x * tx.x))));
+			out_ax = inv_tx * tx;
+		}
+
+		// 0x1cb0..0x1da4: collider AABB vs voxel [vmin, vmax] overlap test.
+		const vec3 p_end = vec3(
+			fma(out_len, out_az.x, out_pos.x),
+			fma(out_len, out_az.y, out_pos.y),
+			fma(out_len, out_az.z, out_pos.z)
+		);
+		const float r_pad = fma(out_len, sin_t, pad_margin + out_r);
+		const vec3 c_min = vec3(gmin(out_pos.x, p_end.x), gmin(out_pos.y, p_end.y), gmin(out_pos.z, p_end.z));
+		const vec3 c_max = vec3(gmax(out_pos.x, p_end.x), gmax(out_pos.y, p_end.y), gmax(out_pos.z, p_end.z));
+
+		const float sep_hi = gmax3(c_min.z - vmax.z, c_min.x - vmax.x, c_min.y - vmax.y) - r_pad;
+		const float sep_lo = gmax3(vmin.z - (c_max.z + r_pad), vmin.x - (c_max.x + r_pad), vmin.y - (c_max.y + r_pad));
+		const float sep = gmax(sep_hi, sep_lo);
+
+		if (cd.palette_idx != 0xffffffffu && 0.0 > flushf(sep)) {
+			const uint slot = hit_cnt >> 2u;
+			const uint sh = (hit_cnt << 3u) & 24u;
+			const uint cid_b = c & 0xffu;
+			if (slot == 0u) packed.x |= (cid_b << sh);
+			else if (slot == 1u) packed.y |= (cid_b << sh);
+			else if (slot == 2u) packed.z |= (cid_b << sh);
+			else packed.w |= (cid_b << sh);
+			hit_cnt++;
+		}
+
+		// 0x1dac..0x39ac: origin thread (0,0,0) only computes prev-frame pose, velocities, and stores 19 dwords to buffers[3].
+		if (is_origin) {
+			PoseFrame prv = eval_collider_pose(cd, true, frame_id, grid_org, b2_dw);
+			vec3 prv_pos = prv.pos;
+			if (cd.flip_flag != 0u) {
+				prv_pos = vec3(
+					fma(prv.az.x, prv.len, prv.pos.x),
+					fma(prv.az.y, prv.len, prv.pos.y),
+					fma(prv.az.z, prv.len, prv.pos.z)
+				);
+			}
+
+			const vec3 omega = compute_omega(cur, prv);
+			const vec3 lin_vel = vec3(
+				fma(omega.z, out_pos.y, fma(-omega.y, out_pos.z, out_pos.x - prv_pos.x)),
+				fma(out_pos.z, omega.x, fma(-omega.z, out_pos.x, out_pos.y - prv_pos.y)),
+				fma(omega.y, out_pos.x, fma(out_pos.y, -omega.x, out_pos.z - prv_pos.z))
+			);
+
+			const uint o3 = c * stride3;
+			store_b3(BIDX(o3 + 0u + base3, base3), floatBitsToUint(out_pos.x));
+			store_b3(BIDX(o3 + 4u + base3, base3), floatBitsToUint(out_pos.y));
+			store_b3(BIDX(o3 + 8u + base3, base3), floatBitsToUint(out_pos.z));
+			store_b3(BIDX(o3 + 12u + base3, base3), floatBitsToUint(out_r));
+
+			store_b3(BIDX(o3 + 16u + base3, base3), floatBitsToUint(out_az.x));
+			store_b3(BIDX(o3 + 20u + base3, base3), floatBitsToUint(out_az.y));
+			store_b3(BIDX(o3 + 24u + base3, base3), floatBitsToUint(out_az.z));
+			store_b3(BIDX(o3 + 28u + base3, base3), floatBitsToUint(out_len));
+
+			store_b3(BIDX(o3 + 32u + base3, base3), floatBitsToUint(out_ax.x));
+			store_b3(BIDX(o3 + 36u + base3, base3), floatBitsToUint(out_ax.y));
+			store_b3(BIDX(o3 + 40u + base3, base3), floatBitsToUint(out_ax.z));
+			store_b3(BIDX(o3 + 44u + base3, base3), floatBitsToUint(sin_t));
+
+			store_b3(BIDX(o3 + 48u + base3, base3), floatBitsToUint(lin_vel.x));
+			store_b3(BIDX(o3 + 52u + base3, base3), floatBitsToUint(lin_vel.y));
+			store_b3(BIDX(o3 + 56u + base3, base3), floatBitsToUint(lin_vel.z));
+			store_b3(BIDX(o3 + 60u + base3, base3), floatBitsToUint(omega.x));
+
+			store_b3(BIDX(o3 + 64u + base3, base3), floatBitsToUint(omega.y));
+			store_b3(BIDX(o3 + 68u + base3, base3), floatBitsToUint(omega.z));
+			store_b3(BIDX(o3 + 72u + base3, base3), cd.ctype);
+		}
+	}
+
+	// 0x39bc..0x39e4: store packed voxel collider list (uvec4) to buffers[4] with dirty tracking.
+	const uint v_idx = vx + grid_dim * (vy + grid_dim * vz);
+	const uint o4 = v_idx * stride4;
+	store_b4(BIDX(o4 + 0u + base4, base4), hit_cnt | packed.x);
+	store_b4(BIDX(o4 + 4u + base4, base4), packed.y);
+	store_b4(BIDX(o4 + 8u + base4, base4), packed.z);
+	store_b4(BIDX(o4 + 12u + base4, base4), packed.w);
+}

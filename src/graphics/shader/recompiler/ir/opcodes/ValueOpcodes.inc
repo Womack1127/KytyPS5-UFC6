@@ -82,6 +82,7 @@ VALUE_OPCODE(CompositeExtractU32x4, U32, U32x4, U32)
 VALUE_OPCODE(PackHalf2x16, U32, F32x2)
 // Two FP16 values packed in a U32 (low half first), computed as a native 16-bit float vector.
 VALUE_OPCODE(FPAddF16x2, U32, U32, U32)
+VALUE_OPCODE(FPSubF16x2, U32, U32, U32)
 VALUE_OPCODE(FPMulF16x2, U32, U32, U32)
 VALUE_OPCODE(FPFmaF16x2, U32, U32, U32, U32)
 VALUE_OPCODE(FPSaturateF16x2, U32, U32)

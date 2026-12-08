@@ -4,6 +4,7 @@
 #include "common/assert.h"
 #include "gpu_tiler_shaders/dispatch_thread_groups_spv.h"
 #include "graphics/host_gpu/graphicContext.h"
+#include "graphics/host_gpu/renderer/drainStats.h"
 #include "graphics/host_gpu/vulkanCommon.h"
 
 #include <algorithm>
@@ -90,7 +91,8 @@ void DispatchThreadGroups::Record(vk::CommandBuffer command, const Buffer& argum
                                   uint64_t arguments_offset, const Buffer& output,
                                   uint64_t output_offset, const std::array<uint32_t, 3>& group_size,
                                   const vk::DescriptorBufferInfo& extent, uint32_t extent_dword,
-                                  uint32_t max_groups, uint64_t shader_hash) {
+                                  uint32_t max_groups, uint64_t shader_hash, bool merge_barriers,
+                                  bool emit_before, bool emit_after) {
 	ReportClipped();
 	const auto alignment = m_graphics.StorageMinAlignment();
 	EXIT_IF(arguments_offset % sizeof(uint32_t) != 0 || output_offset % sizeof(uint32_t) != 0);
@@ -104,15 +106,22 @@ void DispatchThreadGroups::Record(vk::CommandBuffer command, const Buffer& argum
 
 	// The game's dispatch wrote the arguments earlier in this queue, and an earlier dispatch may
 	// still read a slot this ring is reusing.
-	vk::MemoryBarrier2 before {};
-	before.srcStageMask  = vk::PipelineStageFlagBits2::eAllCommands;
-	before.srcAccessMask = vk::AccessFlagBits2::eMemoryWrite;
-	before.dstStageMask  = vk::PipelineStageFlagBits2::eComputeShader;
-	before.dstAccessMask = vk::AccessFlagBits2::eShaderRead | vk::AccessFlagBits2::eShaderWrite;
-	vk::DependencyInfo dependency {};
-	dependency.memoryBarrierCount = 1;
-	dependency.pMemoryBarriers    = &before;
-	command.pipelineBarrier2(dependency);
+	if (emit_before) {
+		vk::MemoryBarrier2 before {};
+		before.srcStageMask  = vk::PipelineStageFlagBits2::eAllCommands;
+		// KYTY_THREADCOUNT_MERGE: reads too, so this barrier also stands in for the dispatch's own
+		// write-hazard barrier (AllCommands read/write -> compute) that the caller then skips.
+		before.srcAccessMask = merge_barriers
+		                           ? (vk::AccessFlagBits2::eMemoryRead | vk::AccessFlagBits2::eMemoryWrite)
+		                           : vk::AccessFlagBits2::eMemoryWrite;
+		before.dstStageMask  = vk::PipelineStageFlagBits2::eComputeShader;
+		before.dstAccessMask = vk::AccessFlagBits2::eShaderRead | vk::AccessFlagBits2::eShaderWrite;
+		vk::DependencyInfo dependency {};
+		dependency.memoryBarrierCount = 1;
+		dependency.pMemoryBarriers    = &before;
+		DrainStats::NoteBarrier2("dispatch thread-count pass", dependency);
+		command.pipelineBarrier2(dependency);
+	}
 
 	// The shader data is uploaded at a storage-aligned offset (NativeUpload). Without an extent the
 	// output stands in for the unused binding.
@@ -149,14 +158,26 @@ void DispatchThreadGroups::Record(vk::CommandBuffer command, const Buffer& argum
 	                      sizeof(shader_params), &shader_params);
 	command.dispatch(1, 1, 1);
 
+	if (emit_after) {
+		RecordPostBarrier(command, merge_barriers, with_extent);
+	}
+}
+
+void DispatchThreadGroups::RecordPostBarrier(vk::CommandBuffer command, bool merge_barriers,
+                                             bool with_extent) {
 	vk::MemoryBarrier2 after {};
 	after.srcStageMask         = vk::PipelineStageFlagBits2::eComputeShader;
 	after.srcAccessMask        = vk::AccessFlagBits2::eShaderWrite;
-	after.dstStageMask         = vk::PipelineStageFlagBits2::eDrawIndirect |
-	                     vk::PipelineStageFlagBits2::eComputeShader;
-	after.dstAccessMask        = vk::AccessFlagBits2::eIndirectCommandRead |
-	                      vk::AccessFlagBits2::eShaderStorageRead;
+	after.dstStageMask         = vk::PipelineStageFlagBits2::eDrawIndirect;
+	after.dstAccessMask        = vk::AccessFlagBits2::eIndirectCommandRead;
+	if (!merge_barriers || with_extent) {
+		after.dstStageMask |= vk::PipelineStageFlagBits2::eComputeShader;
+		after.dstAccessMask |= vk::AccessFlagBits2::eShaderStorageRead;
+	}
+	vk::DependencyInfo dependency {};
+	dependency.memoryBarrierCount = 1;
 	dependency.pMemoryBarriers = &after;
+	DrainStats::NoteBarrier2("dispatch thread-count pass", dependency);
 	command.pipelineBarrier2(dependency);
 }
 

@@ -19,13 +19,20 @@ static int KYTY_SYSV_ABI PadSetVibrationMode(int handle, int mode) {
 	     "\t mode        = %d\n",
 	     handle, mode);
 
-	return Controller::PadCheckHandle(handle);
+	const int err = Controller::PadCheckHandle(handle);
+	if (err == OK && Controller::PadTraceEnabled()) [[unlikely]] {
+		Controller::PadTraceVibrationMode(mode);
+	}
+	return err;
 }
 
 static int KYTY_SYSV_ABI PadSetVibrationTriggerEffectWeakWhileEmbeddedMicInUse(bool enabled) {
 	PRINT_NAME();
 
 	LOGF("\t enabled = %d\n", enabled ? 1 : 0);
+	if (Controller::PadTraceEnabled()) [[unlikely]] {
+		Controller::PadTraceWeakWhileMic(enabled);
+	}
 
 	return OK;
 }
@@ -120,7 +127,11 @@ static int KYTY_SYSV_ABI PadSetTiltCorrectionState(int handle, bool enabled) {
 	     "\t enabled = %d\n",
 	     handle, enabled ? 1 : 0);
 
-	return Controller::PadCheckHandle(handle);
+	const int err = Controller::PadCheckHandle(handle);
+	if (err == OK && Controller::PadTraceEnabled()) [[unlikely]] {
+		Controller::PadTraceTiltCorrection(enabled);
+	}
+	return err;
 }
 
 // PPSA02385

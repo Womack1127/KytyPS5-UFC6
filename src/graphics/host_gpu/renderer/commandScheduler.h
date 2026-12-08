@@ -9,6 +9,7 @@
 #include "graphics/host_gpu/renderer/render.h"
 
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <deque>
@@ -65,6 +66,32 @@ public:
 		m_pre_submit_context = context;
 	}
 
+	// KYTY_ASYNC_QUEUE=1 (see commandScheduler.cpp): selected dispatches run on a second queue and
+	// may overlap the graphics queue. Enable after EnableAsyncSubmit, before the first Submit.
+	void EnableAsyncQueue();
+	// On, and not in an off window of KYTY_DEBUG_AB=asyncqueue.
+	[[nodiscard]] bool AsyncQueueEnabled() const noexcept;
+	// The recording thread, around one dispatch: BeginAsyncSlice submits what was recorded so far
+	// (to the graphics queue, without ending the tick) and opens a buffer for the async queue;
+	// EndAsyncSlice submits that one and opens a graphics buffer again.
+	void               BeginAsyncSlice();
+	void               EndAsyncSlice();
+	[[nodiscard]] bool RecordingAsync() const noexcept { return m_command_async; }
+	// A buffer range the open async buffer's dispatch binds (`written`: it may write it).
+	void AsyncBindBuffer(VkBuffer buffer, uint64_t offset, uint64_t size, bool written);
+	// Whether graphics work recorded now may still overlap async work (recording thread).
+	[[nodiscard]] bool AsyncOutstanding() const noexcept {
+		return !m_command_async && m_async_recorded > m_gfx_wait_async;
+	}
+	// Graphics work recorded now accesses this buffer range: it waits for the async queue if an
+	// outstanding async dispatch writes the range, or reads it and `write`.
+	void AsyncCheck(VkBuffer buffer, uint64_t offset, uint64_t size, bool write, const char* reason);
+	// The graphics buffers submitted from now on wait for every async buffer submitted so far.
+	// `reason` is a literal (counted).
+	void JoinAsync(const char* reason);
+	// A listed dispatch stays on the graphics queue (`reason` a literal, counted with the shader).
+	void NoteAsyncRefusal(const char* reason, uint64_t shader);
+
 	[[nodiscard]] bool Active() const noexcept { return m_command.m_registers != nullptr; }
 	void                           CheckActive() const;
 	CommandBuffer&                 Current();
@@ -79,7 +106,7 @@ public:
 private:
 	class CommandPool {
 	public:
-		CommandPool(GraphicContext& graphics, MasterSemaphore& master);
+		CommandPool(GraphicContext& graphics, MasterSemaphore& master, uint32_t family);
 		~CommandPool();
 		KYTY_CLASS_NO_COPY(CommandPool);
 
@@ -120,9 +147,16 @@ private:
 		uint64_t          debug_arg4   = 0;
 		uint8_t           reason       = 0;
 		uint32_t          pm4_op       = 0;
+		// KYTY_ASYNC_QUEUE: for the async queue; a part (does not end the tick); the async
+		// timeline value a graphics buffer waits for.
+		bool              async        = false;
+		bool              part         = false;
+		uint64_t          async_wait   = 0;
 	};
 
-	void BeginNext();
+	void     BeginNext();
+	uint64_t SubmitOpen(SubmitInfo submit, bool part);
+	void     SubmitToQueues(SubmitJob& job, vk::Result& result);
 	void PriorityOperationsThread(std::stop_token stop);
 	void SubmitThread(std::stop_token stop);
 	void QueueSubmit(SubmitJob& job);
@@ -154,12 +188,49 @@ private:
 	// order by the submit thread (see CommandStream).
 	std::unique_ptr<CommandStream> m_stream;
 	bool                         m_async_submit = false;
+	// KYTY_ASYNC_QUEUE. Recording thread: the open buffer is a part for the async queue, inside a
+	// slice; async buffers submitted, and the newest one graphics buffers wait for; the ranges the
+	// async buffers since that join bind (and the open one's).
+	static void ObserveThunk(VkCommandBuffer buffer, AsyncUse use, VkBuffer target,
+	                         VkDeviceSize offset, VkDeviceSize size);
+	void        PrintAsyncStats();
+	struct AsyncRange {
+		VkBuffer buffer;
+		uint64_t begin;
+		uint64_t end;
+		bool     written;
+	};
+	std::unique_ptr<CommandPool> m_async_pool;
+	bool                         m_async_queue      = false;
+	bool                         m_async_slice      = false;
+	bool                         m_command_async    = false;
+	uint64_t                     m_async_recorded   = 0;
+	uint64_t                     m_gfx_wait_async   = 0;
+	std::vector<AsyncRange>      m_async_ranges;
+	std::vector<AsyncRange>      m_async_open_ranges;
+	std::thread::id              m_async_thread;
+	// For the observer on any thread: the open async buffer, whether async work may be
+	// outstanding, a join requested by another thread's command, unexpected async commands.
+	std::atomic<VkCommandBuffer> m_async_buffer {VK_NULL_HANDLE};
+	std::atomic<bool>            m_async_any {false};
+	std::atomic<bool>            m_join_request {false};
+	std::atomic<uint64_t>        m_async_unexpected {0};
+	// Submit thread, under graphics.queue_mutex: each queue's own timeline.
+	vk::Semaphore                m_gfx_semaphore   = nullptr;
+	vk::Semaphore                m_async_semaphore = nullptr;
+	uint64_t                     m_gfx_value       = 0;
+	uint64_t                     m_async_value     = 0;
+	// Counted on the recording thread, printed every 5 s ("async-queue:" lines).
+	uint64_t                                                           m_async_parts = 0;
+	std::vector<std::pair<std::pair<const char*, uint64_t>, uint64_t>> m_async_refusals;
+	std::vector<std::pair<const char*, uint64_t>>                      m_async_joins;
+	std::chrono::steady_clock::time_point                              m_async_print {};
 	// --drain-stats on the render scheduler: GPU execution time from timestamps written at the
 	// start and end of each command buffer, read back once its tick completes.
 	static constexpr uint32_t TimestampSlots = 4096;
 	void                      WriteStartTimestamp();
 	void                      WriteEndTimestamp();
-	void                      ReadTimestamps(uint32_t slot);
+	void                      ReadTimestamps(uint32_t slot, uint64_t frame = 0);
 	vk::QueryPool             m_timestamp_pool = nullptr;
 	uint32_t                  m_timestamp_next = 0;
 	uint32_t                  m_timestamp_slot = UINT32_MAX; // Slot of the recording buffer.
@@ -188,11 +259,89 @@ private:
 	// KYTY_DEBUG_OP_RING: each mark goes into the host-side ring only (see GpuZones).
 	static void OpRingThunk(void* context, vk::CommandBuffer buffer, DrainStats::Zone zone,
 	                        uint64_t key, uint64_t pixels);
+	// KYTY_NSIGHT_LABELS=1: a debug label per zone ("dispatch <hash>", ...) instead of timestamps,
+	// so an Nsight GPU Trace export (D3DPERF_EVENTS / GPUTRACE_REGIMES) ranks the work by shader.
+	static void LabelThunk(void* context, vk::CommandBuffer buffer, DrainStats::Zone zone,
+	                       uint64_t key, uint64_t pixels);
+	void        EndLabel();
+	static void BarrierLabelThunk(const char* source) noexcept;
+	bool                  m_label_open = false;
+	DrainStats::Zone      m_label_zone = DrainStats::Zone::Unmarked;
+	uint64_t              m_label_key  = 0;
+	std::thread::id       m_label_thread;
 	void        BeginZones();
 	void        MarkZone(DrainStats::Zone zone, uint64_t key, uint64_t pixels = 0);
 	void        EndZones();
-	void        ReadZones(uint32_t chunk, const std::vector<ZoneMark>& marks);
+	void        ReadZones(uint32_t chunk, const std::vector<ZoneMark>& marks, uint64_t frame = 0);
+	// KYTY_GPU_ZONES_SAMPLE=<n> (and KYTY_GPU_ZONES_SAMPLE_BURST=<k>): record zone timestamps only
+	// on k consecutive frames every n frames, accumulating each sampled frame's zones and GPU busy
+	// time against its non-sampled neighbours on the recording thread.
+	struct SampledFrameRecord {
+		uint64_t                            frame       = 0;
+		uint64_t                            gpu_busy_ns = 0;
+		uint64_t                            zone_ns     = 0;
+		bool                                sampled     = false;
+		bool                                committed   = false;
+		std::vector<DrainStats::ZoneSample> samples;
+	};
+	static constexpr uint64_t SampleNeighbourRadius = 2;
+	[[nodiscard]] bool        IsZoneSampledFrame(uint64_t frame) const noexcept;
+	SampledFrameRecord&       FindOrAddFrameRecord(uint64_t frame);
+	void                      RetireSampledFrames(uint64_t current_frame);
+	// KYTY_PIPELINE_COST_MAP=<csv path>: per-pipeline GPU timestamp profiler using
+	// vkCmdWriteTimestamp2 (resolved off the GPU thread), coalescing consecutive identical
+	// marks while counting exact calls/frame.
+	struct CostMapMark {
+		DrainStats::Zone zone             = DrainStats::Zone::Unmarked;
+		uint64_t         ps_or_cs_hash    = 0;
+		uint64_t         vs_hash          = 0;
+		uint64_t         translation_xxh3 = 0;
+		uint32_t         calls            = 1;
+		bool             replaced         = false;
+	};
+	struct CostMapKey {
+		DrainStats::Zone zone             = DrainStats::Zone::Unmarked;
+		uint64_t         ps_or_cs_hash    = 0;
+		uint64_t         vs_hash          = 0;
+		uint64_t         translation_xxh3 = 0;
+		bool             operator==(const CostMapKey&) const = default;
+	};
+	struct CostMapKeyHash {
+		size_t operator()(const CostMapKey& k) const noexcept {
+			size_t h = static_cast<size_t>(k.zone);
+			h ^= std::hash<uint64_t> {}(k.ps_or_cs_hash) + 0x9e3779b97f4a7c15ull + (h << 6u) + (h >> 2u);
+			h ^= std::hash<uint64_t> {}(k.vs_hash) + 0x9e3779b97f4a7c15ull + (h << 6u) + (h >> 2u);
+			h ^= std::hash<uint64_t> {}(k.translation_xxh3) + 0x9e3779b97f4a7c15ull + (h << 6u) + (h >> 2u);
+			return h;
+		}
+	};
+	struct CostMapAgg {
+		uint64_t total_ns    = 0;
+		uint64_t total_calls = 0;
+		bool     replaced    = false;
+	};
+	static void CostMapThunk(void* context, vk::CommandBuffer buffer, DrainStats::Zone zone,
+	                         uint64_t key, uint64_t pixels);
+	static void FlushCostMapThunk();
+	void        BeginCostMapZones();
+	void        MarkCostMapZone(DrainStats::Zone zone, uint64_t key);
+	void        EndCostMapZones();
+	void        ReadCostMapZones(uint32_t chunk, const std::vector<CostMapMark>& marks);
+	void        FlushCostMapCsv();
+	bool                                                          m_cost_map               = false;
+	bool                                                          m_cost_map_flushed       = false;
+	uint32_t                                                      m_cost_map_sample_period = 1;
+	std::string                                                   m_cost_map_path;
+	std::vector<CostMapMark>                                      m_cost_marks;
+	std::unordered_set<uint64_t>                                  m_replaced_hashes;
+	std::mutex                                                    m_cost_mutex;
+	std::unordered_map<CostMapKey, CostMapAgg, CostMapKeyHash>    m_cost_table;
+	uint64_t                                                      m_cost_total_ns          = 0;
 	bool                  m_zones           = false;
+	uint64_t              m_zone_sample_period = 0;
+	uint64_t              m_zone_sample_burst  = 1;
+	uint64_t              m_command_frame      = 0;
+	std::deque<SampledFrameRecord> m_frame_samples;
 	vk::QueryPool         m_zone_pool       = nullptr;
 	uint32_t              m_zone_next_chunk = 0;
 	uint32_t              m_zone_chunk      = UINT32_MAX; // Chunk of the recording buffer.

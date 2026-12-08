@@ -39,6 +39,14 @@ struct UserServiceGamePresets {
 
 static_assert(sizeof(UserServiceGamePresets) == 40);
 
+constexpr const char* PLAYER2_NAME = "Player 2";
+
+// With Config::TwoPlayers a second user is logged in from boot: the owner of the second pad port.
+static bool IsLoggedIn(int user_id) {
+	return user_id == Config::GetUserId() ||
+	       (Config::TwoPlayers() && user_id == Config::GetPlayerUserId(1));
+}
+
 static KYTY_SYSV_ABI int UserServiceInitialize(const void* /*params*/) {
 	PRINT_NAME();
 
@@ -66,12 +74,17 @@ static KYTY_SYSV_ABI int UserServiceGetEvent(SceUserServiceEvent* event) {
 
 	EXIT_NOT_IMPLEMENTED(event == nullptr);
 
-	static bool logged_in = false;
+	// One Login event per local player, in player order.
+	static int logged_in = 0;
 
-	if (!logged_in) {
-		logged_in         = true;
+	if (logged_in < (Config::TwoPlayers() ? 2 : 1)) {
 		event->event_type = UserServiceEventTypeLogin;
-		event->user_id    = Config::GetUserId();
+		event->user_id    = Config::GetPlayerUserId(logged_in);
+		logged_in++;
+		if (Config::TwoPlayers()) {
+			std::printf("user: login event for user %d (player %d)\n", event->user_id, logged_in);
+			std::fflush(stdout);
+		}
 		return OK;
 	}
 
@@ -84,7 +97,7 @@ static KYTY_SYSV_ABI int UserServiceGetLoginUserIdList(UserServiceLoginUserIdLis
 	EXIT_NOT_IMPLEMENTED(user_id_list == nullptr);
 
 	user_id_list->user_id[0] = Config::GetUserId();
-	user_id_list->user_id[1] = -1;
+	user_id_list->user_id[1] = Config::TwoPlayers() ? Config::GetPlayerUserId(1) : -1;
 	user_id_list->user_id[2] = -1;
 	user_id_list->user_id[3] = -1;
 
@@ -92,10 +105,16 @@ static KYTY_SYSV_ABI int UserServiceGetLoginUserIdList(UserServiceLoginUserIdLis
 }
 
 static KYTY_SYSV_ABI int UserServiceGetUserName(int user_id, char* name, size_t size) {
-	if (user_id != Config::GetUserId()) {
+	if (!IsLoggedIn(user_id)) {
 		return USER_SERVICE_ERROR_NOT_LOGGED_IN;
 	}
 	EXIT_NOT_IMPLEMENTED(size < 5);
+
+	if (user_id != Config::GetUserId()) {
+		// Player 2 (two-player mode), cut to the caller's buffer.
+		(void)snprintf(name, size, "%.*s", static_cast<int>(size - 1), PLAYER2_NAME);
+		return OK;
+	}
 
 	const auto& user_name = Config::GetUserName();
 	int         s         = snprintf(name, size, "%s", user_name.c_str());
@@ -111,11 +130,11 @@ static KYTY_SYSV_ABI int UserServiceGetUserNumber(int user_id, int32_t* number) 
 	if (number == nullptr) {
 		return USER_SERVICE_ERROR_INVALID_ARGUMENT;
 	}
-	if (user_id != Config::GetUserId()) {
+	if (!IsLoggedIn(user_id)) {
 		return USER_SERVICE_ERROR_NOT_LOGGED_IN;
 	}
 
-	*number = 1;
+	*number = user_id == Config::GetUserId() ? 1 : 2;
 
 	return OK;
 }
@@ -126,7 +145,7 @@ static KYTY_SYSV_ABI int UserServiceGetGamePresets(int user_id, UserServiceGameP
 	if (presets == nullptr) {
 		return USER_SERVICE_ERROR_INVALID_ARGUMENT;
 	}
-	if (user_id != Config::GetUserId()) {
+	if (!IsLoggedIn(user_id)) {
 		return USER_SERVICE_ERROR_NOT_LOGGED_IN;
 	}
 
@@ -147,7 +166,7 @@ static KYTY_SYSV_ABI int UserServiceGetAccessibilityVibration(int user_id, int32
 	if (vibration == nullptr) {
 		return USER_SERVICE_ERROR_INVALID_ARGUMENT;
 	}
-	if (user_id != Config::GetUserId()) {
+	if (!IsLoggedIn(user_id)) {
 		return USER_SERVICE_ERROR_NOT_LOGGED_IN;
 	}
 
@@ -163,7 +182,7 @@ static KYTY_SYSV_ABI int UserServiceGetAccessibilityTriggerEffect(int      user_
 	if (trigger_effect == nullptr) {
 		return USER_SERVICE_ERROR_INVALID_ARGUMENT;
 	}
-	if (user_id != Config::GetUserId()) {
+	if (!IsLoggedIn(user_id)) {
 		return USER_SERVICE_ERROR_NOT_LOGGED_IN;
 	}
 
@@ -178,7 +197,7 @@ static KYTY_SYSV_ABI int UserServiceGetAgeLevel(int user_id, uint32_t* age_level
 	if (age_level == nullptr) {
 		return USER_SERVICE_ERROR_INVALID_ARGUMENT;
 	}
-	if (user_id != Config::GetUserId()) {
+	if (!IsLoggedIn(user_id)) {
 		return USER_SERVICE_ERROR_NOT_LOGGED_IN;
 	}
 
@@ -194,7 +213,7 @@ static KYTY_SYSV_ABI int UserServiceGetAccessibilityChatTranscription(int      u
 	if (chat_transcription == nullptr) {
 		return USER_SERVICE_ERROR_INVALID_ARGUMENT;
 	}
-	if (user_id != Config::GetUserId()) {
+	if (!IsLoggedIn(user_id)) {
 		return USER_SERVICE_ERROR_NOT_LOGGED_IN;
 	}
 
@@ -210,7 +229,7 @@ UserServiceGetAccessibilityPressAndHoldDelay(int user_id, int32_t* press_and_hol
 	if (press_and_hold_delay == nullptr) {
 		return USER_SERVICE_ERROR_INVALID_ARGUMENT;
 	}
-	if (user_id != Config::GetUserId()) {
+	if (!IsLoggedIn(user_id)) {
 		return USER_SERVICE_ERROR_NOT_LOGGED_IN;
 	}
 
@@ -226,7 +245,7 @@ static KYTY_SYSV_ABI int UserServiceGetAccessibilityZoomEnabled(int      user_id
 	if (zoom_enabled == nullptr) {
 		return USER_SERVICE_ERROR_INVALID_ARGUMENT;
 	}
-	if (user_id != Config::GetUserId()) {
+	if (!IsLoggedIn(user_id)) {
 		return USER_SERVICE_ERROR_NOT_LOGGED_IN;
 	}
 
@@ -242,7 +261,7 @@ static KYTY_SYSV_ABI int UserServiceGetAccessibilityZoomFollowFocus(int      use
 	if (zoom_follow_focus == nullptr) {
 		return USER_SERVICE_ERROR_INVALID_ARGUMENT;
 	}
-	if (user_id != Config::GetUserId()) {
+	if (!IsLoggedIn(user_id)) {
 		return USER_SERVICE_ERROR_NOT_LOGGED_IN;
 	}
 

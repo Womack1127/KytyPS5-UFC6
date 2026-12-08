@@ -1,0 +1,830 @@
+#version 460
+// Hand-written drop-in replacement for UFC 6 PS5 Pro async compute shader ba78160c39d50f77
+// (bottom-up BVH4/BVH8 18-bit sign-magnitude quantized box node refit + root AABB writeback).
+//
+// Interface matches spv_ba78160c39d50f77_pro.spvasm:
+//   - No push constants
+//   - set 0, binding 51: bda_pagetable (uint64_t[], 16 KiB pages)
+//   - set 0, binding 52: fault_buffer  (uint[], 1 bit per faulting page)
+//   - set 0, binding 54: shader_data   (uint[]: [0]=s4, [1]=s5, [2..4]=dispatch_threads_xyz)
+//
+// Key optimizations over the translated SPIR-V (43,878 lines, 286 get_bda_pointer calls, LocalSize 32):
+//   1. Native LocalSize 64x1x1 (1 guest lane per host invocation, 2 independent 32-wide warps):
+//      all cross-lane ops (quad ballots, DS_BPERMUTE_B32, quad LDS reductions, root AABB) are
+//      strictly intra-quad (4 lanes), so splitting wave64 into two 32-wide subgroups is 100% safe,
+//      halves register pressure, and removes cross-half-wave divergence.
+//   2. One get_bda_pointer walk per 64-byte aligned BVH node (with page-cross fallback) and one
+//      walk for the AS header, eliminating ~90% of software page-table walks.
+//   3. Zero shared memory (LDS) and zero LDS atomics/CAS spin-loops: intra-quad exponent max,
+//      18-bit bound exchange (each lane c only needs self and c-1), and root AABB float min/max
+//      use subgroupShuffle / subgroupShuffleXor directly.
+//   4. Coherent (L2-cached) loads/stores instead of scalar Volatile loads, and shared helper
+//      functions instead of 2x duplicated 1,180-instruction Half 1 / Half 2 bodies.
+
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_ballot : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_KHR_shader_subgroup_vote : require
+#extension GL_EXT_spirv_intrinsics : require
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+// Match translation float controls: SignedZeroInfNanPreserve 32 (4461, cap 4466)
+spirv_execution_mode(extensions = ["SPV_KHR_float_controls"], capabilities = [4466], 4461, 32);
+
+// GLSL.std.450 NMin (id 79) and NMax (id 80), matching spv_ba78160c39d50f77_pro.spvasm
+spirv_instruction(set = "GLSL.std.450", id = 79) float nmin(float a, float b);
+spirv_instruction(set = "GLSL.std.450", id = 80) float nmax(float a, float b);
+
+layout(set = 0, binding = 51, std430) buffer BdaPageTable { uint64_t entries[]; } bda_pagetable;
+layout(set = 0, binding = 52, std430) buffer FaultBuffer  { uint words[]; }       fault_buffer;
+layout(set = 0, binding = 54, std430) buffer ShaderData   { uint d[]; }           shader_data;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) coherent buffer CoherentU32  { uint v; };
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer          PlainU32     { uint v; };
+layout(buffer_reference, std430, buffer_reference_align = 4) coherent buffer CoherentNode { uint d[16]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer          PlainNode    { uint d[16]; };
+
+uint bda_fault_seen = 0u;
+uint loop_guard = 0u;
+
+// Exact copy of get_bda_pointer from spv_ba78160c39d50f77_pro.spvasm (%238..%282).
+uint64_t get_bda_pointer(uint64_t guest_addr) {
+	bool is_hi = guest_addr >= 8796093022208ul;
+	uint64_t adj = is_hi ? (guest_addr - 7696581394432ul) : guest_addr;
+	uint64_t page64 = adj >> 14u;
+	uint page = uint(page64);
+	bool in_range = (is_hi || guest_addr < 1099511627776ul) && (page64 < 100663296ul);
+	uint idx = in_range ? page : 0u;
+	uint64_t base = bda_pagetable.entries[idx];
+	if (in_range && base == 0ul) {
+		atomicOr(fault_buffer.words[page >> 5u], 1u << (page & 31u));
+		bda_fault_seen = 1u;
+	}
+	uint64_t off = guest_addr & 16383ul;
+	return (in_range && base != 0ul) ? (base + off) : 0ul;
+}
+
+uint bda_load_u32(uint64_t va) {
+	uint64_t p = get_bda_pointer(va & 0xfffffffffffffffcul);
+	return (p != 0ul) ? PlainU32(p).v : 0u;
+}
+
+uint bda_load_u32_coh(uint64_t va) {
+	uint64_t p = get_bda_pointer(va & 0xfffffffffffffffcul);
+	return (p != 0ul) ? CoherentU32(p).v : 0u;
+}
+
+void bda_store_u32(uint64_t va, uint val) {
+	uint64_t p = get_bda_pointer(va & 0xfffffffffffffffcul);
+	if (p != 0ul) PlainU32(p).v = val;
+}
+
+void bda_store_u32_coh(uint64_t va, uint val) {
+	uint64_t p = get_bda_pointer(va & 0xfffffffffffffffcul);
+	if (p != 0ul) CoherentU32(p).v = val;
+}
+
+// Quad helpers (4 consecutive lanes within a subgroup; works on both 32-wide and 64-wide subgroups).
+uint quad_ballot(bool cond) {
+	uvec4 b = subgroupBallot(cond);
+	uint id = gl_SubgroupInvocationID;
+	uint word = (id >= 32u) ? b.y : b.x;
+	return (word >> (id & 28u)) & 15u;
+}
+
+uint quad_broadcast0(uint val) {
+	return subgroupShuffle(val, gl_SubgroupInvocationID & ~3u);
+}
+
+uint quad_max_u32(uint val) {
+	val = max(val, subgroupShuffleXor(val, 1u));
+	val = max(val, subgroupShuffleXor(val, 2u));
+	return val;
+}
+
+float quad_nmin(float val) {
+	val = nmin(val, subgroupShuffleXor(val, 1u));
+	val = nmin(val, subgroupShuffleXor(val, 2u));
+	return val;
+}
+
+float quad_nmax(float val) {
+	val = nmax(val, subgroupShuffleXor(val, 1u));
+	val = nmax(val, subgroupShuffleXor(val, 2u));
+	return val;
+}
+
+// Map 18-bit sign-magnitude integer to monotonically ordered unsigned 18-bit key (0x0658..0x0694).
+uint sm18_ord(uint x) {
+	return x ^ ((x > 0x0001ffffu) ? 0x0003ffffu : 0x00020000u);
+}
+
+// Child block count (in 64-byte nodes) from 3-bit child type (0x02cc..0x0384).
+uint child_block_size(uint t) {
+	if (t == 2u) return 4u;
+	if (t == 3u || t == 5u || t == 6u) return 2u;
+	return 1u;
+}
+
+// Quantize a finite float32 to 18-bit sign-magnitude given the shared 8-bit axis exponent (0x1a7c..0x1ca4).
+uint quantize_sm18(uint fbits, uint axis_exp) {
+	uint e = bitfieldExtract(fbits, 23, 8);
+	uint m = fbits & 0x007fffc0u;
+	if (e > 0u) {
+		m = (m >> 1u) | 0x00400000u;
+	}
+	uint d = axis_exp - e;
+	uint shifted = (d < 23u) ? (m >> d) : 0u;
+	return ((fbits >> 31u) << 17u) | (shifted >> 6u);
+}
+
+// Dequantize 18-bit sign-magnitude + 8-bit exponent to float32 with conservative rounding (0x42bc..0x4de8).
+float dequantize_sm18(uint sm18, uint exp8, bool is_max) {
+	uint mag = sm18 & 0x0001ffffu;
+	uint sign = sm18 >> 17u;
+	bool expand = is_max ? (sign == 0u) : (sign == 1u);
+	uint exp_out;
+	uint mant_out;
+	if (mag == 0u) {
+		exp_out = (expand && (exp8 > 17u)) ? (exp8 - 17u) : 0u;
+		mant_out = expand ? 0x007fffffu : 0u;
+	} else {
+		uint lz = 16u - uint(findMSB(mag));
+		uint shift = min(exp8, lz);
+		exp_out = exp8 - shift;
+		uint shl = 7u + shift;
+		uint fill = (expand && (exp_out != 0xffu)) ? ((1u << shl) - 1u) : 0u;
+		mant_out = ((mag << shl) | fill) & 0x007fffffu;
+	}
+	return uintBitsToFloat((sign << 31u) | (exp_out << 23u) | mant_out);
+}
+
+// Load dwords [1..15] of a 64-byte coherent BVH box node with a single BDA walk when non-page-crossing.
+void load_box_block(uint64_t node_base, uint node_records, uint idx, out uint w[15]) {
+	if (idx >= node_records) {
+		for (int i = 0; i < 15; i++) w[i] = 0u;
+		return;
+	}
+	uint64_t va = node_base + uint64_t(idx) * 64ul;
+	if ((va & 16383ul) <= 16320ul) {
+		uint64_t p = get_bda_pointer(va & 0xfffffffffffffffcul);
+		if (p != 0ul) {
+			CoherentNode n = CoherentNode(p);
+			for (int i = 0; i < 15; i++) w[i] = n.d[i + 1];
+		} else {
+			for (int i = 0; i < 15; i++) w[i] = 0u;
+		}
+	} else {
+		for (int i = 0; i < 15; i++) {
+			w[i] = bda_load_u32_coh(va + uint64_t((i + 1) * 4));
+		}
+	}
+}
+
+// Reduce the 4 quantized children of one 64-byte internal box node into its combined 18-bit AABB (0x048c..0x0c5c).
+void reduce_box_block(
+	uint64_t node_base, uint node_records, uint idx,
+	out uint oMinX, out uint oMinY, out uint oMinZ,
+	out uint oMaxX, out uint oMaxY, out uint oMaxZ,
+	out uint oExpX, out uint oExpY, out uint oExpZ,
+	out uint valid_cnt
+) {
+	uint w[15];
+	load_box_block(node_base, node_records, idx, w);
+
+	oExpX = w[0] >> 24u;
+	oExpY = w[1] & 0xffu;
+	oExpZ = bitfieldExtract(w[1], 8, 8);
+
+	// Unpack all 4 sub-children's 6 x 18-bit bounds (bits 80..511 -> w[1]..w[14]).
+	uint bx[4], by[4], bz[4], ex[4], ey[4], ez[4];
+	bx[0] = ((w[2] << 16u) & 0x00030000u) | (w[1] >> 16u);
+	by[0] = bitfieldExtract(w[2], 2, 18);
+	bz[0] = ((w[3] << 12u) & 0x0003f000u) | (w[2] >> 20u);
+	ex[0] = bitfieldExtract(w[3], 6, 18);
+	ey[0] = ((w[4] << 8u)  & 0x0003ff00u) | (w[3] >> 24u);
+	ez[0] = bitfieldExtract(w[4], 10, 18);
+
+	bx[1] = ((w[5] << 4u)  & 0x0003fff0u) | (w[4] >> 28u);
+	by[1] = w[5] >> 14u;
+	bz[1] = w[6] & 0x0003ffffu;
+	ex[1] = ((w[7] << 14u) & 0x0003c000u) | (w[6] >> 18u);
+	ey[1] = bitfieldExtract(w[7], 4, 18);
+	ez[1] = ((w[8] & 0xffu) << 10u) | (w[7] >> 22u);
+
+	bx[2] = bitfieldExtract(w[8], 8, 18);
+	by[2] = ((w[9] << 6u)  & 0x0003ffc0u) | (w[8] >> 26u);
+	bz[2] = bitfieldExtract(w[9], 12, 18);
+	ex[2] = ((w[10] & 0xffffu) << 2u) | (w[9] >> 30u);
+	ey[2] = ((w[11] << 16u) & 0x00030000u) | (w[10] >> 16u);
+	ez[2] = bitfieldExtract(w[11], 2, 18);
+
+	bx[3] = ((w[12] << 12u) & 0x0003f000u) | (w[11] >> 20u);
+	by[3] = bitfieldExtract(w[12], 6, 18);
+	bz[3] = ((w[13] << 8u)  & 0x0003ff00u) | (w[12] >> 24u);
+	ex[3] = bitfieldExtract(w[13], 10, 18);
+	ey[3] = ((w[14] << 4u)  & 0x0003fff0u) | (w[13] >> 28u);
+	ez[3] = w[14] >> 14u;
+
+	oMinX = 0x0001ffffu; oMinY = 0x0001ffffu; oMinZ = 0x0001ffffu;
+	oMaxX = 0x0003ffffu; oMaxY = 0x0003ffffu; oMaxZ = 0x0003ffffu;
+	valid_cnt = 0u;
+
+	for (int k = 0; k < 4; k++) {
+		uint fl = bitfieldExtract(w[0], 9 + 4 * k, 2);
+		if (fl != 3u) {
+			uint obx = sm18_ord(bx[k]);
+			uint oex = sm18_ord(ex[k]);
+			if (obx <= oex) {
+				if (valid_cnt == 0u) {
+					oMinX = bx[k]; oMinY = by[k]; oMinZ = bz[k];
+					oMaxX = ex[k]; oMaxY = ey[k]; oMaxZ = ez[k];
+				} else {
+					if (obx <= sm18_ord(oMinX)) oMinX = bx[k];
+					if (sm18_ord(by[k]) <= sm18_ord(oMinY)) oMinY = by[k];
+					if (sm18_ord(bz[k]) <= sm18_ord(oMinZ)) oMinZ = bz[k];
+					if (oex > sm18_ord(oMaxX)) oMaxX = ex[k];
+					if (sm18_ord(ey[k]) > sm18_ord(oMaxY)) oMaxY = ey[k];
+					if (sm18_ord(ez[k]) > sm18_ord(oMaxZ)) oMaxZ = ez[k];
+				}
+				valid_cnt++;
+			}
+		}
+	}
+}
+
+// Compute the refitted 64-byte node half at `node_idx` (Half 1: node_idx = v15; Half 2: node_idx = v15 + 1).
+// Returns whether this lane had a non-empty child slot (for the atomicOr child count at 0x3fb0),
+// and sets `guard_abort = true` if the loop guard or BDA fault tripped inside the triangle loop.
+uint process_node_half(
+	uint64_t node_base, uint node_records,
+	uint node_idx, bool active_quad, uint c,
+	inout bool guard_abort
+) {
+	// 1. Load header (w0, w1) and cache node host pointer when non-page-crossing.
+	uint w0 = 0u, w1 = 0u;
+	uint64_t node_va = node_base + uint64_t(node_idx) * 64ul;
+	bool in_bounds = (node_idx < node_records);
+	bool single_page = in_bounds && ((node_va & 16383ul) <= 16320ul);
+	uint64_t node_ptr = 0ul;
+
+	if (active_quad && in_bounds) {
+		if (single_page) {
+			// Quad-uniform: lane 0 walks the page table once and broadcasts to the 4-lane quad.
+			uint lo_p = 0u, hi_p = 0u;
+			if (c == 0u) {
+				uint64_t p = get_bda_pointer(node_va & 0xfffffffffffffffcul);
+				lo_p = uint(p);
+				hi_p = uint(p >> 32u);
+			}
+			node_ptr = uint64_t(quad_broadcast0(lo_p)) | (uint64_t(quad_broadcast0(hi_p)) << 32u);
+			if (node_ptr != 0ul) {
+				CoherentNode n = CoherentNode(node_ptr);
+				w0 = n.d[0];
+				w1 = n.d[1];
+			}
+		} else {
+			w0 = bda_load_u32_coh(node_va);
+			w1 = bda_load_u32_coh(node_va + 4ul);
+		}
+	}
+
+	// Decode child reference for lane c (0x02d4..0x03e4).
+	uint child_ref = 0xffffffffu;
+	if (active_quad) {
+		uint t0 = w0 >> 29u;
+		uint t1 = w1 & 7u;
+		uint t2 = bitfieldExtract(w1, 3, 3);
+		uint t3 = (w1 >> 6u) & 7u;
+
+		uint b0 = w0;
+		uint b1 = b0 + child_block_size(t0);
+		uint b2 = b1 + child_block_size(t1);
+		uint b3 = b2 + child_block_size(t2);
+
+		uint cr;
+		if (c == 0u)      cr = (b0 << 3u) | t0;
+		else if (c == 1u) cr = (b1 << 3u) | t1;
+		else if (c == 2u) cr = (b2 << 3u) | t2;
+		else              cr = (b3 << 3u) | t3;
+
+		uint fl = bitfieldExtract(w1, int(9u + 4u * c), 2);
+		child_ref = (fl != 3u) ? cr : 0xffffffffu;
+	}
+
+	// Default child bounds and exponents (0x0414..0x0460).
+	uint minX = 0x0001ffffu, minY = 0x0001ffffu, minZ = 0x0001ffffu;
+	uint maxX = 0x0003ffffu, maxY = 0x0003ffffu, maxZ = 0x0003ffffu;
+	uint expX = 1u, expY = 1u, expZ = 1u;
+	uint has_bounds = 0u;
+	uint slot_nonempty = 0u;
+
+	bool do_child = active_quad && (child_ref != 0xffffffffu);
+	uint ctype = child_ref & 7u;
+	uint cidx  = child_ref >> 3u;
+
+	// Case 1: Internal box child (type 3 = paired 128B BVH8, type 4 = single 64B BVH4) (0x0484..0x17d0).
+	if (do_child && (ctype == 3u || ctype == 4u)) {
+		uint vcnt0 = 0u;
+		reduce_box_block(
+			node_base, node_records, cidx,
+			minX, minY, minZ, maxX, maxY, maxZ,
+			expX, expY, expZ, vcnt0
+		);
+		has_bounds = (vcnt0 > 0u) ? 1u : 0u;
+
+		if (ctype == 3u) {
+			uint minX2, minY2, minZ2, maxX2, maxY2, maxZ2;
+			uint expX2, expY2, expZ2, vcnt1;
+			reduce_box_block(
+				node_base, node_records, cidx + 1u,
+				minX2, minY2, minZ2, maxX2, maxY2, maxZ2,
+				expX2, expY2, expZ2, vcnt1
+			);
+			uint mExpX = max(expX, expX2);
+			uint mExpY = max(expY, expY2);
+			uint mExpZ = max(expZ, expZ2);
+			has_bounds |= (vcnt1 > 0u) ? 1u : 0u;
+
+			// Re-align both halves when both have valid sub-children (0x1488..0x15e0).
+			if (vcnt0 > 0u && vcnt1 > 0u) {
+				uint sx0 = min(31u, mExpX - expX),  sy0 = min(31u, mExpY - expY),  sz0 = min(31u, mExpZ - expZ);
+				uint sx1 = min(31u, mExpX - expX2), sy1 = min(31u, mExpY - expY2), sz1 = min(31u, mExpZ - expZ2);
+				minX  = (minX  & 0x00020000u) | ((minX  & 0x0001ffffu) >> sx0);
+				minY  = (minY  & 0x00020000u) | ((minY  & 0x0001ffffu) >> sy0);
+				minZ  = (minZ  & 0x00020000u) | ((minZ  & 0x0001ffffu) >> sz0);
+				maxX  = (maxX  & 0x00020000u) | ((maxX  & 0x0001ffffu) >> sx0);
+				maxY  = (maxY  & 0x00020000u) | ((maxY  & 0x0001ffffu) >> sy0);
+				maxZ  = (maxZ  & 0x00020000u) | ((maxZ  & 0x0001ffffu) >> sz0);
+
+				minX2 = (minX2 & 0x00020000u) | ((minX2 & 0x0001ffffu) >> sx1);
+				minY2 = (minY2 & 0x00020000u) | ((minY2 & 0x0001ffffu) >> sy1);
+				minZ2 = (minZ2 & 0x00020000u) | ((minZ2 & 0x0001ffffu) >> sz1);
+				maxX2 = (maxX2 & 0x00020000u) | ((maxX2 & 0x0001ffffu) >> sx1);
+				maxY2 = (maxY2 & 0x00020000u) | ((maxY2 & 0x0001ffffu) >> sy1);
+				maxZ2 = (maxZ2 & 0x00020000u) | ((maxZ2 & 0x0001ffffu) >> sz1);
+			}
+			expX = mExpX; expY = mExpY; expZ = mExpZ;
+
+			if (sm18_ord(minX2) < sm18_ord(minX)) minX = minX2;
+			if (sm18_ord(minY2) < sm18_ord(minY)) minY = minY2;
+			if (sm18_ord(minZ2) < sm18_ord(minZ)) minZ = minZ2;
+			if (sm18_ord(maxX) <= sm18_ord(maxX2)) maxX = maxX2;
+			if (sm18_ord(maxY) <= sm18_ord(maxY2)) maxY = maxY2;
+			if (sm18_ord(maxZ) <= sm18_ord(maxZ2)) maxZ = maxZ2;
+		}
+		slot_nonempty = 1u;
+	}
+
+	// Case 2: Leaf triangle child (type != 3 && type != 4) (0x17d4..0x1cac).
+	bool do_leaf = do_child && (ctype != 3u && ctype != 4u);
+	bool run_tri = do_leaf && (ctype <= 1u);
+	float fminX = uintBitsToFloat(0x7f800000u);
+	float fminY = uintBitsToFloat(0x7f800000u);
+	float fminZ = uintBitsToFloat(0x7f800000u);
+	float fmaxX = uintBitsToFloat(0xff800000u);
+	float fmaxY = uintBitsToFloat(0xff800000u);
+	float fmaxZ = uintBitsToFloat(0xff800000u);
+
+	if (subgroupAny(run_tri)) {
+		uint tri_idx = cidx;
+		bool tri_active = run_tri;
+		while (subgroupAny(tri_active)) {
+			loop_guard++;
+			if (subgroupAny((loop_guard > 1000000u) || (bda_fault_seen != 0u))) {
+				guard_abort = true;
+				return 0u;
+			}
+			if (tri_active) {
+				uint d0 = 0u, d1 = 0u, d2 = 0u, d3 = 0u;
+				uint d4 = 0u, d5 = 0u, d6 = 0u, d7 = 0u;
+				uint d8 = 0u, d9 = 0u, d10 = 0u, d11 = 0u, d14 = 0u;
+				if (tri_idx < node_records) {
+					uint64_t tva = node_base + uint64_t(tri_idx) * 64ul;
+					if ((tva & 16383ul) <= 16320ul) {
+						uint64_t tp = get_bda_pointer(tva & 0xfffffffffffffffcul);
+						if (tp != 0ul) {
+							PlainNode tn = PlainNode(tp);
+							d0 = tn.d[0]; d1 = tn.d[1]; d2 = tn.d[2]; d3 = tn.d[3];
+							d4 = tn.d[4]; d5 = tn.d[5]; d6 = tn.d[6]; d7 = tn.d[7];
+							d8 = tn.d[8]; d9 = tn.d[9]; d10 = tn.d[10]; d11 = tn.d[11];
+							d14 = tn.d[14];
+						}
+					} else {
+						d0  = bda_load_u32(tva + 0ul);  d1  = bda_load_u32(tva + 4ul);
+						d2  = bda_load_u32(tva + 8ul);  d3  = bda_load_u32(tva + 12ul);
+						d4  = bda_load_u32(tva + 16ul); d5  = bda_load_u32(tva + 20ul);
+						d6  = bda_load_u32(tva + 24ul); d7  = bda_load_u32(tva + 28ul);
+						d8  = bda_load_u32(tva + 32ul); d9  = bda_load_u32(tva + 36ul);
+						d10 = bda_load_u32(tva + 40ul); d11 = bda_load_u32(tva + 44ul);
+						d14 = bda_load_u32(tva + 56ul);
+					}
+				}
+				float ax = uintBitsToFloat(d0),  ay = uintBitsToFloat(d1),  az = uintBitsToFloat(d2);
+				float bx = uintBitsToFloat(d3),  by = uintBitsToFloat(d4),  bz = uintBitsToFloat(d5);
+				float cx = uintBitsToFloat(d6),  cy = uintBitsToFloat(d7),  cz = uintBitsToFloat(d8);
+				float dx = uintBitsToFloat(d9),  dy = uintBitsToFloat(d10), dz = uintBitsToFloat(d11);
+
+				bool eBC = (bx != cx) || (by != cy) || (bz != cz);
+				bool eAB = (ax != bx) || (ay != by) || (az != bz);
+				bool eAC = (ax != cx) || (ay != cy) || (az != cz);
+				bool eDB = (dx != bx) || (dy != by) || (dz != bz);
+				bool eDC = (dx != cx) || (dy != cy) || (dz != cz);
+
+				if (eBC && eAB && eAC) {
+					fminX = nmin(cx, nmin(nmin(fminX, ax), bx));
+					fminY = nmin(cy, nmin(nmin(fminY, ay), by));
+					fminZ = nmin(cz, nmin(nmin(fminZ, az), bz));
+					fmaxX = nmax(cx, nmax(nmax(fmaxX, ax), bx));
+					fmaxY = nmax(cy, nmax(nmax(fmaxY, ay), by));
+					fmaxZ = nmax(cz, nmax(nmax(fmaxZ, az), bz));
+				}
+				if (eBC && eDB && eDC) {
+					fminX = nmin(nmin(fminX, nmin(bx, cx)), dx);
+					fminY = nmin(nmin(fminY, nmin(by, cy)), dy);
+					fminZ = nmin(nmin(fminZ, nmin(bz, cz)), dz);
+					fmaxX = nmax(nmax(fmaxX, nmax(bx, cx)), dx);
+					fmaxY = nmax(nmax(fmaxY, nmax(by, cy)), dy);
+					fmaxZ = nmax(nmax(fmaxZ, nmax(bz, cz)), dz);
+				}
+
+				tri_idx += (d14 >> 27u);
+				tri_active = ((d14 & 0xf9000000u) != 0u);
+			}
+		}
+	}
+
+	if (do_leaf) {
+		uint bMinX = floatBitsToUint(fminX), bMinY = floatBitsToUint(fminY), bMinZ = floatBitsToUint(fminZ);
+		uint bMaxX = floatBitsToUint(fmaxX), bMaxY = floatBitsToUint(fmaxY), bMaxZ = floatBitsToUint(fmaxZ);
+		bool non_finite =
+			((bMinX & 0x7f800000u) == 0x7f800000u) || ((bMinY & 0x7f800000u) == 0x7f800000u) ||
+			((bMinZ & 0x7f800000u) == 0x7f800000u) || ((bMaxX & 0x7f800000u) == 0x7f800000u) ||
+			((bMaxY & 0x7f800000u) == 0x7f800000u) || ((bMaxZ & 0x7f800000u) == 0x7f800000u);
+		if (!non_finite) {
+			has_bounds = 1u;
+			expX = max(bMinX & 0x7f800000u, bMaxX & 0x7f800000u) >> 23u;
+			expY = max(bMinY & 0x7f800000u, bMaxY & 0x7f800000u) >> 23u;
+			expZ = max(bMinZ & 0x7f800000u, bMaxZ & 0x7f800000u) >> 23u;
+			minX = quantize_sm18(bMinX, expX);
+			minY = quantize_sm18(bMinY, expY);
+			minZ = quantize_sm18(bMinZ, expZ);
+			maxX = quantize_sm18(bMaxX, expX);
+			maxY = quantize_sm18(bMaxY, expY);
+			maxZ = quantize_sm18(bMaxZ, expZ);
+		}
+		slot_nonempty = 1u;
+	}
+
+	// 2. Quad-wide shared exponent max (replaces LDS init=1 + DS_MAX_U32 + DS_READ) (0x1cbc..0x1d14).
+	uint qExpX = quad_max_u32(max(1u, expX));
+	uint qExpY = quad_max_u32(max(1u, expY));
+	uint qExpZ = quad_max_u32(max(1u, expZ));
+
+	// 3. Re-align valid child bounds to the quad-wide shared exponents (0x1cd8..0x1dac).
+	if (has_bounds != 0u) {
+		uint dx = min(31u, qExpX - expX);
+		uint dy = min(31u, qExpY - expY);
+		uint dz = min(31u, qExpZ - expZ);
+		minX = (minX & 0x00020000u) | ((minX & 0x0001ffffu) >> dx);
+		minY = (minY & 0x00020000u) | ((minY & 0x0001ffffu) >> dy);
+		minZ = (minZ & 0x00020000u) | ((minZ & 0x0001ffffu) >> dz);
+		maxX = (maxX & 0x00020000u) | ((maxX & 0x0001ffffu) >> dx);
+		maxY = (maxY & 0x00020000u) | ((maxY & 0x0001ffffu) >> dy);
+		maxZ = (maxZ & 0x00020000u) | ((maxZ & 0x0001ffffu) >> dz);
+	}
+
+	// 4. Exchange bounds with previous lane in the quad (replaces LDS write/read of 24 bounds).
+	uint prev_lane = (gl_SubgroupInvocationID & ~3u) | ((c + 3u) & 3u);
+	uint pMinZ = subgroupShuffle(minZ, prev_lane);
+	uint pMaxX = subgroupShuffle(maxX, prev_lane);
+	uint pMaxY = subgroupShuffle(maxY, prev_lane);
+	uint pMaxZ = subgroupShuffle(maxZ, prev_lane);
+
+	// 5. Pack 4 dwords per lane and store the 64-byte node (0x1de0..0x2104).
+	if (active_quad && in_bounds) {
+		if (((w1 >> 9u) & 0x3333u) == 0x3333u) {
+			qExpX = 1u; qExpY = 1u; qExpZ = 1u;
+		}
+		uvec4 out4;
+		if (c == 0u) {
+			out4.x = w0;
+			out4.y = (w1 & 0x00ffffffu) | (qExpX << 24u);
+			out4.z = (qExpY & 0xffu) | ((qExpZ & 0xffu) << 8u) | (minX << 16u);
+			out4.w = (minX >> 16u) | (minY << 2u) | (minZ << 20u);
+		} else if (c == 1u) {
+			out4.x = (pMinZ >> 12u) | (pMaxX << 6u) | (pMaxY << 24u);
+			out4.y = (pMaxY >> 8u) | (pMaxZ << 10u) | (minX << 28u);
+			out4.z = (minX >> 4u) | (minY << 14u);
+			out4.w = minZ | (maxX << 18u);
+		} else if (c == 2u) {
+			out4.x = (pMaxX >> 14u) | (pMaxY << 4u) | (pMaxZ << 22u);
+			out4.y = (pMaxZ >> 10u) | (minX << 8u) | (minY << 26u);
+			out4.z = (minY >> 6u) | (minZ << 12u) | (maxX << 30u);
+			out4.w = (maxX >> 2u) | (maxY << 16u);
+		} else {
+			out4.x = (pMaxY >> 16u) | (pMaxZ << 2u) | (minX << 20u);
+			out4.y = (minX >> 12u) | (minY << 6u) | (minZ << 24u);
+			out4.z = (minZ >> 8u) | (maxX << 10u) | (maxY << 28u);
+			out4.w = (maxY >> 4u) | (maxZ << 14u);
+		}
+
+		if (single_page) {
+			if (node_ptr != 0ul) {
+				CoherentNode n = CoherentNode(node_ptr);
+				uint base_dw = c * 4u;
+				n.d[base_dw + 0u] = out4.x;
+				n.d[base_dw + 1u] = out4.y;
+				n.d[base_dw + 2u] = out4.z;
+				n.d[base_dw + 3u] = out4.w;
+			}
+		} else {
+			uint64_t dst = node_va + uint64_t(c * 16u);
+			bda_store_u32_coh(dst + 0ul,  out4.x);
+			bda_store_u32_coh(dst + 4ul,  out4.y);
+			bda_store_u32_coh(dst + 8ul,  out4.z);
+			bda_store_u32_coh(dst + 12ul, out4.w);
+		}
+	}
+
+	return slot_nonempty;
+}
+
+// Count leaf children (child_type <= 1 && flag != 3) in one 64-byte node half (0x00d0..0x01f0).
+uint count_leaf_children(uint64_t node_base, uint node_records, uint node_idx, bool is_active, uint c) {
+	uint child_type = 7u;
+	if (is_active && (node_idx < node_records)) {
+		uint64_t va = node_base + uint64_t(node_idx) * 64ul;
+		uint w0 = 0u, w1 = 0u;
+		if ((va & 16383ul) <= 16320ul) {
+			uint lo_p = 0u, hi_p = 0u;
+			if (c == 0u) {
+				uint64_t p = get_bda_pointer(va & 0xfffffffffffffffcul);
+				lo_p = uint(p);
+				hi_p = uint(p >> 32u);
+			}
+			uint64_t ptr = uint64_t(quad_broadcast0(lo_p)) | (uint64_t(quad_broadcast0(hi_p)) << 32u);
+			if (ptr != 0ul) {
+				CoherentNode n = CoherentNode(ptr);
+				w1 = n.d[1];
+				if (bitfieldExtract(w1, int(9u + 4u * c), 2) != 3u) {
+					w0 = n.d[0];
+					if (c == 0u)      child_type = w0 >> 29u;
+					else if (c == 1u) child_type = w1 & 7u;
+					else if (c == 2u) child_type = (w1 >> 3u) & 7u;
+					else              child_type = (w1 >> 6u) & 7u;
+				}
+			}
+		} else {
+			w1 = bda_load_u32_coh(va + 4ul);
+			if (bitfieldExtract(w1, int(9u + 4u * c), 2) != 3u) {
+				w0 = bda_load_u32_coh(va);
+				if (c == 0u)      child_type = w0 >> 29u;
+				else if (c == 1u) child_type = w1 & 7u;
+				else if (c == 2u) child_type = (w1 >> 3u) & 7u;
+				else              child_type = (w1 >> 6u) & 7u;
+			}
+		}
+	}
+	return uint(bitCount(quad_ballot(is_active && (child_type <= 1u))));
+}
+
+// Decode child c's 6 dequantized float32 bounds from root node block `root_idx` (0 or 1) (0x4090..0x4de8).
+void decode_root_child(
+	uint64_t node_base, uint node_records, uint root_idx, uint c,
+	inout float rMinX, inout float rMinY, inout float rMinZ,
+	inout float rMaxX, inout float rMaxY, inout float rMaxZ
+) {
+	uint w[15];
+	load_box_block(node_base, node_records, root_idx, w);
+	uint fl = bitfieldExtract(w[0], int(9u + 4u * c), 2);
+	if (fl == 3u) return;
+
+	uint expX = w[0] >> 24u;
+	uint expY = w[1] & 0xffu;
+	uint expZ = bitfieldExtract(w[1], 8, 8);
+
+	uint sm[6];
+	uint base_bit = 80u + 108u * c;
+	for (int f = 0; f < 6; f++) {
+		uint b = base_bit + uint(f) * 18u;
+		uint dw = (b >> 5u) - 1u; // index into w[0..14] (dwords 1..15)
+		uint lo = b & 31u;
+		uint rem = 32u - lo;
+		uint v = w[dw] >> lo;
+		if (rem < 18u) {
+			v |= (w[dw + 1u] << rem);
+		}
+		sm[f] = v & 0x0003ffffu;
+	}
+
+	rMinX = nmin(rMinX, dequantize_sm18(sm[0], expX, false));
+	rMinY = nmin(rMinY, dequantize_sm18(sm[1], expY, false));
+	rMinZ = nmin(rMinZ, dequantize_sm18(sm[2], expZ, false));
+	rMaxX = nmax(rMaxX, dequantize_sm18(sm[3], expX, true));
+	rMaxY = nmax(rMaxY, dequantize_sm18(sm[4], expY, true));
+	rMaxZ = nmax(rMaxZ, dequantize_sm18(sm[5], expZ, true));
+}
+
+void main() {
+	const uint lane = gl_LocalInvocationIndex; // 0..63
+	const uint c = lane & 3u;                  // child lane within 4-lane quad (0..3)
+	const uint gid = (gl_WorkGroupID.x << 6u) + lane;
+
+	// KYTY_GPU_DRIVEN is_active thread bounds check (spv %294..%377).
+	if (gid >= shader_data.d[2] || gl_WorkGroupID.y >= shader_data.d[3] || gl_WorkGroupID.z >= shader_data.d[4]) {
+		return;
+	}
+
+	// ---- Load AS header (s4:s5) with a single page-table walk when non-page-crossing ----
+	const uint s4 = shader_data.d[0];
+	const uint s5 = shader_data.d[1] & 0xffffu;
+	const uint64_t hdr_raw = uint64_t(s4) | (uint64_t(s5) << 32u);
+	const uint64_t hdr_aligned = uint64_t(s4 & 0xfffffffcu) | (uint64_t(s5) << 32u);
+
+	uint h32, h36, h56, h60, h72, h76, h88, h116, h128;
+	const uint64_t hdr_lo = hdr_aligned + 32ul;
+	if ((hdr_lo & 16383ul) <= 16284ul) {
+		// Entire header range [32..131] lies on a single 16 KiB page (1 walk per subgroup).
+		uint lp = 0u, hp = 0u;
+		if (subgroupElect()) {
+			uint64_t p = get_bda_pointer(hdr_lo);
+			lp = uint(p);
+			hp = uint(p >> 32u);
+		}
+		uint64_t hp_base = uint64_t(subgroupBroadcastFirst(lp)) | (uint64_t(subgroupBroadcastFirst(hp)) << 32u);
+		if (hp_base != 0ul) {
+			h32  = PlainU32(hp_base + 0ul).v;
+			h36  = PlainU32(hp_base + 4ul).v;
+			h56  = PlainU32(hp_base + 24ul).v;
+			h60  = PlainU32(hp_base + 28ul).v;
+			h72  = PlainU32(hp_base + 40ul).v;
+			h76  = PlainU32(hp_base + 44ul).v;
+			h88  = PlainU32(hp_base + 56ul).v;
+			h116 = PlainU32(hp_base + 84ul).v;
+			h128 = PlainU32(hp_base + 96ul).v;
+		} else {
+			h32 = 0u; h36 = 0u; h56 = 0u; h60 = 0u; h72 = 0u; h76 = 0u; h88 = 0u; h116 = 0u; h128 = 0u;
+		}
+	} else {
+		h32  = bda_load_u32(hdr_aligned + 32ul);
+		h36  = bda_load_u32(hdr_aligned + 36ul);
+		h56  = bda_load_u32(hdr_aligned + 56ul);
+		h60  = bda_load_u32(hdr_aligned + 60ul);
+		h72  = bda_load_u32(hdr_aligned + 72ul);
+		h76  = bda_load_u32(hdr_aligned + 76ul);
+		h88  = bda_load_u32(hdr_aligned + 88ul);
+		h116 = bda_load_u32(hdr_aligned + 116ul);
+		h128 = bda_load_u32(hdr_aligned + 128ul);
+	}
+
+	// Reconstruct the 3 relative buffer bases (V#1 work-queue, V#2/V#3 node pool, V#4 atomic counters).
+	const uint64_t wq_base   = hdr_raw + (uint64_t(h72) | (uint64_t(h76) << 32u));
+	const uint     wq_recs   = h128 >> 2u;
+	const uint64_t node_base = hdr_raw + (uint64_t(h32) | (uint64_t(h36) << 32u));
+	const uint     node_recs = h88;
+	const uint64_t cnt_base  = hdr_raw + (uint64_t(h56) | (uint64_t(h60) << 32u));
+	const uint     cnt_recs  = h116;
+
+	// ---- Initial work-queue fetch (0x0050) & leaf-child count (0x00c8..0x0208) ----
+	const uint qidx = gid >> 2u;
+	uint wq_word = 0u;
+	if (c == 0u && qidx < wq_recs) {
+		wq_word = bda_load_u32(wq_base + uint64_t(qidx) * 4ul);
+	}
+	wq_word = quad_broadcast0(wq_word);
+
+	uint cur_node = wq_word >> 3u;
+	uint cur_type = wq_word & 7u;
+	bool is_paired = (cur_type == 2u || cur_type == 3u);
+
+	uint leaf_cnt = count_leaf_children(node_base, node_recs, cur_node, true, c);
+	if (is_paired) {
+		leaf_cnt += count_leaf_children(node_base, node_recs, cur_node + 1u, true, c);
+	}
+
+	uint dec_val = leaf_cnt;
+	bool has_work = (leaf_cnt > 0u);
+	bool reached_root = false;
+
+	// ---- Bottom-up BVH refit loop (0x0254..0x402c) ----
+	for (;;) {
+		loop_guard++;
+		if (subgroupAny((loop_guard > 1000000u) || (bda_fault_seen != 0u))) {
+			return;
+		}
+
+		// Atomic decrement of parent's unfinished-child counter byte (0x026c..0x02a4).
+		uint rem = 0u;
+		if (c == 0u && has_work) {
+			uint cnt_dw = cur_node >> 2u;
+			uint shift = (cur_node & 3u) * 8u;
+			if (cnt_dw < cnt_recs) {
+				uint64_t cp = get_bda_pointer((cnt_base + uint64_t(cnt_dw) * 4ul) & 0xfffffffffffffffcul);
+				if (cp != 0ul) {
+					memoryBarrierBuffer();
+					uint sub = (0u - dec_val) << shift;
+					uint old = atomicAdd(CoherentU32(cp).v, sub);
+					uint nw = old - (dec_val << shift);
+					rem = bitfieldExtract(nw, int(shift), 4);
+				}
+			}
+		}
+		uint quad_rem = quad_broadcast0(rem);
+		bool ready = has_work && (quad_rem == 0u);
+
+		if (!subgroupAny(ready)) {
+			break;
+		}
+		memoryBarrierBuffer();
+
+		// Half 1: refit 64-byte node at cur_node (0x02c4..0x2104).
+		bool guard_abort = false;
+		uint ne0 = process_node_half(node_base, node_recs, cur_node, ready, c, guard_abort);
+		if (guard_abort) return;
+		uint total_ne = quad_rem + uint(bitCount(quad_ballot(ne0 != 0u)));
+
+		// Half 2: refit 64-byte node at cur_node + 1 when paired (0x2130..0x3f80).
+		uint ne1 = process_node_half(node_base, node_recs, cur_node + 1u, ready && is_paired, c, guard_abort);
+		if (guard_abort) return;
+		total_ne += uint(bitCount(quad_ballot(ne1 != 0u)));
+
+		// Restore this node's child-count byte for the next frame's refit (0x3fa4..0x3fb8).
+		if (c == 0u && ready) {
+			uint cnt_dw = cur_node >> 2u;
+			uint shift = (cur_node & 3u) * 8u;
+			if (cnt_dw < cnt_recs) {
+				uint64_t cp = get_bda_pointer((cnt_base + uint64_t(cnt_dw) * 4ul) & 0xfffffffffffffffcul);
+				if (cp != 0ul) {
+					memoryBarrierBuffer();
+					atomicOr(CoherentU32(cp).v, total_ne << shift);
+				}
+			}
+		}
+
+		// Climb to parent node via Parent-Link array at (node_base - 4 * cur_node) (0x3fbc..0x402c).
+		bool is_root = (cur_node == 0u);
+		if (is_root && ready) {
+			reached_root = true;
+		}
+		uint parent_word = 0u;
+		if (c == 0u && !is_root) {
+			parent_word = bda_load_u32(node_base - uint64_t(cur_node) * 4ul);
+		}
+		parent_word = is_root ? 0u : quad_broadcast0(parent_word);
+
+		has_work = ready && !is_root;
+		dec_val = 1u;
+		cur_node = parent_word >> 3u;
+		cur_type = parent_word & 7u;
+		is_paired = (cur_type == 2u || cur_type == 3u);
+	}
+
+	// ---- Epilogue: decode root nodes 0 & 1 and store 6-float Root AABB to H+152..175 (0x4030..0x4e68) ----
+	if (subgroupAny(reached_root)) {
+		float rMinX = uintBitsToFloat(0x7f800000u);
+		float rMinY = uintBitsToFloat(0x7f800000u);
+		float rMinZ = uintBitsToFloat(0x7f800000u);
+		float rMaxX = uintBitsToFloat(0xff800000u);
+		float rMaxY = uintBitsToFloat(0xff800000u);
+		float rMaxZ = uintBitsToFloat(0xff800000u);
+
+		if (reached_root) {
+			memoryBarrierBuffer();
+			decode_root_child(node_base, node_recs, 0u, c, rMinX, rMinY, rMinZ, rMaxX, rMaxY, rMaxZ);
+			decode_root_child(node_base, node_recs, 1u, c, rMinX, rMinY, rMinZ, rMaxX, rMaxY, rMaxZ);
+		}
+
+		rMinX = quad_nmin(rMinX);
+		rMinY = quad_nmin(rMinY);
+		rMinZ = quad_nmin(rMinZ);
+		rMaxX = quad_nmax(rMaxX);
+		rMaxY = quad_nmax(rMaxY);
+		rMaxZ = quad_nmax(rMaxZ);
+
+		if (c == 0u && reached_root) {
+			uint64_t out_va = hdr_raw + 152ul;
+			if ((out_va & 16383ul) <= 16360ul) {
+				uint64_t op = get_bda_pointer(out_va & 0xfffffffffffffffcul);
+				if (op != 0ul) {
+					PlainU32(op + 0ul).v  = floatBitsToUint(rMinX);
+					PlainU32(op + 4ul).v  = floatBitsToUint(rMinY);
+					PlainU32(op + 8ul).v  = floatBitsToUint(rMinZ);
+					PlainU32(op + 12ul).v = floatBitsToUint(rMaxX);
+					PlainU32(op + 16ul).v = floatBitsToUint(rMaxY);
+					PlainU32(op + 20ul).v = floatBitsToUint(rMaxZ);
+				}
+			} else {
+				bda_store_u32(out_va + 0ul,  floatBitsToUint(rMinX));
+				bda_store_u32(out_va + 4ul,  floatBitsToUint(rMinY));
+				bda_store_u32(out_va + 8ul,  floatBitsToUint(rMinZ));
+				bda_store_u32(out_va + 12ul, floatBitsToUint(rMaxX));
+				bda_store_u32(out_va + 16ul, floatBitsToUint(rMaxY));
+				bda_store_u32(out_va + 20ul, floatBitsToUint(rMaxZ));
+			}
+		}
+	}
+}

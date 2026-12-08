@@ -65,6 +65,8 @@ namespace {
 	X(vkCmdClearDepthStencilImage)                                                                \
 	X(vkCmdClearAttachments)                                                                      \
 	X(vkCmdWriteTimestamp)                                                                        \
+	X(vkCmdBeginDebugUtilsLabelEXT)                                                               \
+	X(vkCmdEndDebugUtilsLabelEXT)                                                                 \
 	X(vkCmdResetQueryPool)                                                                        \
 	X(vkCmdBeginConditionalRenderingEXT)                                                          \
 	X(vkCmdEndConditionalRenderingEXT)                                                            \
@@ -174,8 +176,6 @@ namespace {
 	X(vkCmdBeginRenderPass2KHR)                                                                   \
 	X(vkCmdNextSubpass2KHR)                                                                       \
 	X(vkCmdEndRenderPass2KHR)                                                                     \
-	X(vkCmdBeginDebugUtilsLabelEXT)                                                               \
-	X(vkCmdEndDebugUtilsLabelEXT)                                                                 \
 	X(vkCmdInsertDebugUtilsLabelEXT)                                                              \
 	X(vkCmdSetSampleLocationsEXT)                                                                 \
 	X(vkCmdBuildAccelerationStructuresKHR)                                                        \
@@ -724,6 +724,31 @@ enum class WriteArray { Image, Buffer, TexelBuffer };
 	return copies;
 }
 
+// KYTY_ASYNC_QUEUE: tells the observer about a producer's command (a consumer's calls replay
+// commands it was told about already).
+void Observe(VkCommandBuffer buffer, AsyncUse use, VkBuffer target = VK_NULL_HANDLE,
+             VkDeviceSize offset = 0, VkDeviceSize size = VK_WHOLE_SIZE) {
+	if (g_async_observer != nullptr && t_consuming == nullptr) [[unlikely]] {
+		g_async_observer(buffer, use, target, offset, size);
+	}
+}
+
+void ObserveWrites(VkCommandBuffer buffer, uint32_t count, const VkWriteDescriptorSet* writes) {
+	if (g_async_observer == nullptr || t_consuming != nullptr) [[likely]] {
+		return;
+	}
+	for (uint32_t i = 0; i < count; i++) {
+		for (uint32_t j = 0; j < writes[i].descriptorCount; j++) {
+			if (WriteArrayOf(writes[i].descriptorType) != WriteArray::Buffer) {
+				Observe(buffer, AsyncUse::Image);
+				break;
+			}
+			const auto& info = writes[i].pBufferInfo[j];
+			Observe(buffer, AsyncUse::Bind, info.buffer, info.offset, info.range);
+		}
+	}
+}
+
 // --- Hooks: routed calls go into the stream; other calls on a routing thread drain it first.
 
 VkResult VKAPI_PTR HookBeginCommandBuffer(VkCommandBuffer buffer, const VkCommandBufferBeginInfo* info) {
@@ -841,6 +866,9 @@ void VKAPI_PTR HookCmdPipelineBarrier(VkCommandBuffer buffer, VkPipelineStageFla
                                       uint32_t memory_count, const VkMemoryBarrier* memory,
                                       uint32_t buffer_count, const VkBufferMemoryBarrier* buffers,
                                       uint32_t image_count, const VkImageMemoryBarrier* images) {
+	if (image_count != 0) {
+		Observe(buffer, AsyncUse::Image);
+	}
 	if (Routed(buffer)) {
 		Packet      packet(*t_stream, Bytes<VkMemoryBarrier>(memory_count) +
 		                                   Bytes<VkBufferMemoryBarrier>(buffer_count) +
@@ -860,6 +888,9 @@ void VKAPI_PTR HookCmdPipelineBarrier(VkCommandBuffer buffer, VkPipelineStageFla
 }
 
 void VKAPI_PTR HookCmdPipelineBarrier2(VkCommandBuffer buffer, const VkDependencyInfo* info) {
+	if (info->imageMemoryBarrierCount != 0) {
+		Observe(buffer, AsyncUse::Image);
+	}
 	if (Routed(buffer)) {
 		RequireNoNext(info->pNext, "a dependency info");
 		Packet packet(*t_stream, Bytes<VkDependencyInfo>(1) +
@@ -911,6 +942,7 @@ void VKAPI_PTR HookCmdBindDescriptorSets(VkCommandBuffer buffer, VkPipelineBindP
 void VKAPI_PTR HookCmdPushDescriptorSetKHR(VkCommandBuffer buffer, VkPipelineBindPoint point,
                                            VkPipelineLayout layout, uint32_t set, uint32_t count,
                                            const VkWriteDescriptorSet* writes) {
+	ObserveWrites(buffer, count, writes);
 	if (Routed(buffer)) {
 		Packet      packet(*t_stream, WritesBytes(count, writes));
 		const auto* copies = CopyWrites(packet, count, writes);
@@ -938,6 +970,9 @@ void VKAPI_PTR HookCmdPushConstants(VkCommandBuffer buffer, VkPipelineLayout lay
 void VKAPI_PTR HookCmdBindVertexBuffers2(VkCommandBuffer buffer, uint32_t first, uint32_t count,
                                          const VkBuffer* buffers, const VkDeviceSize* offsets,
                                          const VkDeviceSize* sizes, const VkDeviceSize* strides) {
+	for (uint32_t i = 0; i < count; i++) {
+		Observe(buffer, AsyncUse::Read, buffers[i], offsets[i], sizes != nullptr ? sizes[i] : VK_WHOLE_SIZE);
+	}
 	if (Routed(buffer)) {
 		Packet      packet(*t_stream, Bytes<VkBuffer>(count) + 3 * Bytes<VkDeviceSize>(count));
 		const auto* b  = packet.Copy(buffers, count);
@@ -953,6 +988,7 @@ void VKAPI_PTR HookCmdBindVertexBuffers2(VkCommandBuffer buffer, uint32_t first,
 
 void VKAPI_PTR HookCmdBindIndexBuffer(VkCommandBuffer buffer, VkBuffer index_buffer,
                                       VkDeviceSize offset, VkIndexType type) {
+	Observe(buffer, AsyncUse::Read, index_buffer, offset);
 	if (Routed(buffer)) {
 		Emit([=] { g_real.vkCmdBindIndexBuffer(buffer, index_buffer, offset, type); });
 		return;
@@ -962,6 +998,7 @@ void VKAPI_PTR HookCmdBindIndexBuffer(VkCommandBuffer buffer, VkBuffer index_buf
 }
 
 void VKAPI_PTR HookCmdBeginRendering(VkCommandBuffer buffer, const VkRenderingInfo* info) {
+	Observe(buffer, AsyncUse::Image);
 	if (Routed(buffer)) {
 		RequireNoNext(info->pNext, "a rendering info");
 		Packet packet(*t_stream, Bytes<VkRenderingInfo>(1) +
@@ -1019,6 +1056,7 @@ void VKAPI_PTR HookCmdDrawIndexed(VkCommandBuffer buffer, uint32_t index_count,
 
 void VKAPI_PTR HookCmdDrawIndexedIndirect(VkCommandBuffer buffer, VkBuffer args,
                                           VkDeviceSize offset, uint32_t count, uint32_t stride) {
+	Observe(buffer, AsyncUse::Read, args, offset);
 	if (Routed(buffer)) {
 		Emit([=] { g_real.vkCmdDrawIndexedIndirect(buffer, args, offset, count, stride); });
 		return;
@@ -1039,6 +1077,7 @@ void VKAPI_PTR HookCmdDrawMeshTasksEXT(VkCommandBuffer buffer, uint32_t x, uint3
 void VKAPI_PTR HookCmdDrawMeshTasksIndirectEXT(VkCommandBuffer buffer, VkBuffer args,
                                                VkDeviceSize offset, uint32_t count,
                                                uint32_t stride) {
+	Observe(buffer, AsyncUse::Read, args, offset);
 	if (Routed(buffer)) {
 		Emit([=] { g_real.vkCmdDrawMeshTasksIndirectEXT(buffer, args, offset, count, stride); });
 		return;
@@ -1057,6 +1096,7 @@ void VKAPI_PTR HookCmdDispatch(VkCommandBuffer buffer, uint32_t x, uint32_t y, u
 }
 
 void VKAPI_PTR HookCmdDispatchIndirect(VkCommandBuffer buffer, VkBuffer args, VkDeviceSize offset) {
+	Observe(buffer, AsyncUse::Read, args, offset);
 	if (Routed(buffer)) {
 		Emit([=] { g_real.vkCmdDispatchIndirect(buffer, args, offset); });
 		return;
@@ -1067,6 +1107,10 @@ void VKAPI_PTR HookCmdDispatchIndirect(VkCommandBuffer buffer, VkBuffer args, Vk
 
 void VKAPI_PTR HookCmdCopyBuffer(VkCommandBuffer buffer, VkBuffer source, VkBuffer target,
                                  uint32_t count, const VkBufferCopy* regions) {
+	for (uint32_t i = 0; i < count; i++) {
+		Observe(buffer, AsyncUse::Read, source, regions[i].srcOffset, regions[i].size);
+		Observe(buffer, AsyncUse::Write, target, regions[i].dstOffset, regions[i].size);
+	}
 	if (Routed(buffer)) {
 		Packet      packet(*t_stream, Bytes<VkBufferCopy>(count));
 		const auto* r = packet.Copy(regions, count);
@@ -1088,6 +1132,7 @@ void VKAPI_PTR HookCmdCopyBuffer(VkCommandBuffer buffer, VkBuffer source, VkBuff
 void VKAPI_PTR HookCmdCopyImage(VkCommandBuffer buffer, VkImage source, VkImageLayout source_layout,
                                 VkImage target, VkImageLayout target_layout, uint32_t count,
                                 const VkImageCopy* regions) {
+	Observe(buffer, AsyncUse::Image);
 	if (Routed(buffer)) {
 		Packet      packet(*t_stream, Bytes<VkImageCopy>(count));
 		const auto* r = packet.Copy(regions, count);
@@ -1109,6 +1154,10 @@ void VKAPI_PTR HookCmdCopyImage(VkCommandBuffer buffer, VkImage source, VkImageL
 void VKAPI_PTR HookCmdCopyBufferToImage(VkCommandBuffer buffer, VkBuffer source, VkImage target,
                                         VkImageLayout layout, uint32_t count,
                                         const VkBufferImageCopy* regions) {
+	// The buffer side from each region's offset on: a safe bound without the row math.
+	for (uint32_t i = 0; i < count; i++) {
+		Observe(buffer, AsyncUse::Read, source, regions[i].bufferOffset);
+	}
 	if (Routed(buffer)) {
 		Packet      packet(*t_stream, Bytes<VkBufferImageCopy>(count));
 		const auto* r = packet.Copy(regions, count);
@@ -1130,6 +1179,9 @@ void VKAPI_PTR HookCmdCopyBufferToImage(VkCommandBuffer buffer, VkBuffer source,
 void VKAPI_PTR HookCmdCopyImageToBuffer(VkCommandBuffer buffer, VkImage source,
                                         VkImageLayout layout, VkBuffer target, uint32_t count,
                                         const VkBufferImageCopy* regions) {
+	for (uint32_t i = 0; i < count; i++) {
+		Observe(buffer, AsyncUse::Write, target, regions[i].bufferOffset);
+	}
 	if (Routed(buffer)) {
 		Packet      packet(*t_stream, Bytes<VkBufferImageCopy>(count));
 		const auto* r = packet.Copy(regions, count);
@@ -1152,6 +1204,7 @@ void VKAPI_PTR HookCmdResolveImage(VkCommandBuffer buffer, VkImage source,
                                    VkImageLayout source_layout, VkImage target,
                                    VkImageLayout target_layout, uint32_t count,
                                    const VkImageResolve* regions) {
+	Observe(buffer, AsyncUse::Image);
 	if (Routed(buffer)) {
 		Packet      packet(*t_stream, Bytes<VkImageResolve>(count));
 		const auto* r = packet.Copy(regions, count);
@@ -1172,6 +1225,7 @@ void VKAPI_PTR HookCmdResolveImage(VkCommandBuffer buffer, VkImage source,
 
 void VKAPI_PTR HookCmdFillBuffer(VkCommandBuffer buffer, VkBuffer target, VkDeviceSize offset,
                                  VkDeviceSize size, uint32_t data) {
+	Observe(buffer, AsyncUse::Write, target, offset, size);
 	if (Routed(buffer)) {
 		const auto s_target = HandleRegistry::Stamp(reinterpret_cast<uint64_t>(target));
 		Emit([=] {
@@ -1189,6 +1243,7 @@ void VKAPI_PTR HookCmdFillBuffer(VkCommandBuffer buffer, VkBuffer target, VkDevi
 void VKAPI_PTR HookCmdClearColorImage(VkCommandBuffer buffer, VkImage image, VkImageLayout layout,
                                       const VkClearColorValue* color, uint32_t count,
                                       const VkImageSubresourceRange* ranges) {
+	Observe(buffer, AsyncUse::Image);
 	if (Routed(buffer)) {
 		Packet      packet(*t_stream,
 		                   Bytes<VkClearColorValue>(1) + Bytes<VkImageSubresourceRange>(count));
@@ -1211,6 +1266,7 @@ void VKAPI_PTR HookCmdClearDepthStencilImage(VkCommandBuffer buffer, VkImage ima
                                              VkImageLayout layout,
                                              const VkClearDepthStencilValue* value, uint32_t count,
                                              const VkImageSubresourceRange* ranges) {
+	Observe(buffer, AsyncUse::Image);
 	if (Routed(buffer)) {
 		Packet      packet(*t_stream,
 		                   Bytes<VkClearDepthStencilValue>(1) + Bytes<VkImageSubresourceRange>(count));
@@ -1232,6 +1288,7 @@ void VKAPI_PTR HookCmdClearDepthStencilImage(VkCommandBuffer buffer, VkImage ima
 void VKAPI_PTR HookCmdClearAttachments(VkCommandBuffer buffer, uint32_t attachment_count,
                                        const VkClearAttachment* attachments, uint32_t rect_count,
                                        const VkClearRect* rects) {
+	Observe(buffer, AsyncUse::Image);
 	if (Routed(buffer)) {
 		Packet      packet(*t_stream,
 		                   Bytes<VkClearAttachment>(attachment_count) + Bytes<VkClearRect>(rect_count));
@@ -1252,6 +1309,31 @@ void VKAPI_PTR HookCmdWriteTimestamp(VkCommandBuffer buffer, VkPipelineStageFlag
 	}
 	BeforeDirect();
 	g_real.vkCmdWriteTimestamp(buffer, stage, pool, query);
+}
+
+// Labels (KYTY_NSIGHT_LABELS) go through the stream like any command; the name is copied into the
+// packet, since the caller's string dies before the stream replays it.
+void VKAPI_PTR HookCmdBeginDebugUtilsLabelEXT(VkCommandBuffer buffer, const VkDebugUtilsLabelEXT* label) {
+	if (Routed(buffer)) {
+		RequireNoNext(label->pNext, "a debug label");
+		const auto length = static_cast<uint32_t>(std::strlen(label->pLabelName)) + 1;
+		Packet     packet(*t_stream, Bytes<VkDebugUtilsLabelEXT>(1) + Bytes<char>(length));
+		auto*      copy = packet.Copy(label, 1);
+		copy->pLabelName = packet.Copy(label->pLabelName, length);
+		packet.Commit([=] { g_real.vkCmdBeginDebugUtilsLabelEXT(buffer, copy); });
+		return;
+	}
+	BeforeDirect();
+	g_real.vkCmdBeginDebugUtilsLabelEXT(buffer, label);
+}
+
+void VKAPI_PTR HookCmdEndDebugUtilsLabelEXT(VkCommandBuffer buffer) {
+	if (Routed(buffer)) {
+		Emit([=] { g_real.vkCmdEndDebugUtilsLabelEXT(buffer); });
+		return;
+	}
+	BeforeDirect();
+	g_real.vkCmdEndDebugUtilsLabelEXT(buffer);
 }
 
 void VKAPI_PTR HookCmdResetQueryPool(VkCommandBuffer buffer, VkQueryPool pool, uint32_t first,
@@ -1497,6 +1579,7 @@ struct FallbackHook<Tag, R(VKAPI_PTR*)(VkCommandBuffer, A...)> {
 		if (t_consuming != nullptr) {
 			return real(buffer, args...);
 		}
+		Observe(buffer, AsyncUse::Unknown);
 		if (auto* stream = StreamFor(buffer); stream != nullptr) {
 			g_fallback_calls.fetch_add(1, std::memory_order_relaxed);
 			stream->Drain();
@@ -1539,6 +1622,8 @@ struct FallbackHook<Tag, R(VKAPI_PTR*)(VkCommandBuffer, A...)> {
 #define KYTY_HOOK_FUNCTION_vkCmdClearDepthStencilImage HookCmdClearDepthStencilImage
 #define KYTY_HOOK_FUNCTION_vkCmdClearAttachments HookCmdClearAttachments
 #define KYTY_HOOK_FUNCTION_vkCmdWriteTimestamp HookCmdWriteTimestamp
+#define KYTY_HOOK_FUNCTION_vkCmdBeginDebugUtilsLabelEXT HookCmdBeginDebugUtilsLabelEXT
+#define KYTY_HOOK_FUNCTION_vkCmdEndDebugUtilsLabelEXT HookCmdEndDebugUtilsLabelEXT
 #define KYTY_HOOK_FUNCTION_vkCmdResetQueryPool HookCmdResetQueryPool
 #define KYTY_HOOK_FUNCTION_vkCmdBeginConditionalRenderingEXT HookCmdBeginConditionalRenderingEXT
 #define KYTY_HOOK_FUNCTION_vkCmdEndConditionalRenderingEXT HookCmdEndConditionalRenderingEXT

@@ -1,0 +1,223 @@
+#version 460
+// Hand-written replacement for PS5 Pro main-menu compute shader 4b2e6b1318fe062e
+// (8x8 3x3 depth-aware luminance clamping / firefly suppression on 2 RGBA buffers).
+// Native guest thread count: LocalSize 8x8x1 (64 threads/WG, 1 guest lane per invocation),
+// replacing the 2-guest-lanes-per-host-thread Wave64 emulation in spv_4b2e6b1318fe062e_r424.spvasm
+// (8,469 SPIR-V insts, 79 regs, 59 KB binary, 4,096 B LDS).
+// Fixes Wave64 -> Warp32 implicit LDS lockstep hazard with an explicit workgroup-uniform
+// barrier() between the 10x10 LDS tile load and the 3x3 neighborhood reads, and factors
+// the 8 unrolled neighbor taps into a compact loop.
+#extension GL_EXT_scalar_block_layout : require
+#extension GL_EXT_spirv_intrinsics : require
+#extension GL_EXT_samplerless_texture_functions : require
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+// Match translation float controls (spv_4b2e6b1318fe062e_r424 line 16):
+//   SignedZeroInfNanPreserve 32 (4461, cap 4466)
+spirv_execution_mode(extensions = ["SPV_KHR_float_controls"], capabilities = [4466], 4461, 32);
+
+// GLSL.std.450 NMin (id 79) and NMax (id 80) for RDNA2 V_MIN/V_MAX NaN semantics.
+spirv_instruction(set = "GLSL.std.450", id = 79) float nmin(float a, float b);
+spirv_instruction(set = "GLSL.std.450", id = 80) float nmax(float a, float b);
+
+// Exact descriptor interface of spv_4b2e6b1318fe062e_r424.spvasm (lines 38-49, 134-160).
+layout(push_constant) uniform BufferResource { uint w[32]; } vsharp;
+layout(set = 0, binding = 0, std430) readonly buffer Buf { uint d[]; } buffers[1];
+layout(set = 0, binding = 56, scalar) uniform UBuf { uint d[16384]; } uniform_buffers[1];
+layout(set = 0, binding = 3) uniform texture2D image_3[5];
+layout(set = 0, binding = 31) uniform writeonly image2D image_31[2];
+
+// 10x10 LDS tile (3,600 B total, matching lds_dwords offsets 0x0000, 0x0640, 0x0c80).
+shared vec4 sh_cA[100];
+shared vec4 sh_cB[100];
+shared float sh_depth[100];
+
+const float LUMA_R = uintBitsToFloat(0x3e59b3d0u); // 0.2126
+const float LUMA_G = uintBitsToFloat(0x3f371759u); // 0.7152
+const float LUMA_B = uintBitsToFloat(0x3d93dd98u); // 0.0722
+const float BIG_LUMA = uintBitsToFloat(0x49742400u); // 1e6
+
+float flushf(float x) {
+	uint u = floatBitsToUint(x);
+	return uintBitsToFloat((u & 0x7f800000u) == 0u ? (u & 0x80000000u) : u);
+}
+
+float gmin(float a, float b) {
+	uint ua = floatBitsToUint(a), ub = floatBitsToUint(b);
+	return ((ua | ub) & 0x7fffffffu) == 0u ? uintBitsToFloat(ua | ub) : nmin(a, b);
+}
+
+float gmax(float a, float b) {
+	uint ua = floatBitsToUint(a), ub = floatBitsToUint(b);
+	return ((ua | ub) & 0x7fffffffu) == 0u ? uintBitsToFloat(ua & ub) : nmax(a, b);
+}
+
+float luma3(vec3 c) {
+	float v = LUMA_R * c.r;
+	v = fma(c.g, LUMA_G, v);
+	v = fma(c.b, LUMA_B, v);
+	return v;
+}
+
+// Match Kyty IMAGE_STORE FP16-max clamp (spv_4b2e6b1318fe062e_r424 lines 8220-8249):
+// finite values with |x| > 65504.0 (0x477fe000) clamp to +-65504.0; Inf/NaN pass through.
+float clamp_f16_store(float x) {
+	uint u = floatBitsToUint(x);
+	uint a = u & 0x7fffffffu;
+	if (a > 0x477fe000u && a < 0x7f800000u) {
+		u = (u & 0x80000000u) | 0x477fe000u;
+	}
+	return uintBitsToFloat(u);
+}
+
+vec4 clamp_f16_store4(vec4 v) {
+	return vec4(
+		clamp_f16_store(v.x),
+		clamp_f16_store(v.y),
+		clamp_f16_store(v.z),
+		clamp_f16_store(v.w)
+	);
+}
+
+void main() {
+	const uint wg_x = gl_WorkGroupID.x << 3u;
+	const uint wg_y = gl_WorkGroupID.y << 3u;
+	const uint lx = gl_LocalInvocationID.x;
+	const uint ly = gl_LocalInvocationID.y;
+	const uint px = wg_x + lx;
+	const uint py = wg_y + ly;
+
+	const uint cb0 = (vsharp.w[0] & 255u) >> 2u;
+
+	// 16x16 tile skip mask (image_3[0]): active iff flushf(mask) == 0.0 (non-NaN).
+	const float tile_mask = texelFetch(image_3[0], ivec2(int(px) >> 4, int(py) >> 4), 0).x;
+	const bool tile_active = !(abs(tile_mask) >= uintBitsToFloat(0x00800000u));
+
+	// Cooperative 10x10 LDS tile load (100 pixels across 64 lanes: 0..63 then 64..99).
+	if (tile_active) {
+		const int width_i = int(uniform_buffers[0].d[cb0 + 122u]);
+		const int height_i = int(uniform_buffers[0].d[cb0 + 123u]);
+		const float max_x = float(width_i) - 1.0;
+		const float max_y = float(height_i) - 1.0;
+		const uint lid = (ly << 3u) + lx;
+
+		for (uint pass = 0u; pass < 2u; ++pass) {
+			const uint idx = lid + (pass << 6u);
+			if (idx < 100u) {
+				const uint ty = idx / 10u;
+				const uint tx = idx - ty * 10u;
+				const int gx = int(wg_x) - 1 + int(tx);
+				const int gy = int(wg_y) - 1 + int(ty);
+				const int cx = int(gmax(0.0, gmin(float(gx), max_x)));
+				const int cy = int(gmax(0.0, gmin(float(gy), max_y)));
+				const ivec2 tc = ivec2(cx, cy);
+
+				const float w = texelFetch(image_3[1], tc, 0).w;
+				sh_depth[idx] = fma(2.0, w, w);
+				sh_cA[idx] = texelFetch(image_3[2], tc, 0);
+				sh_cB[idx] = texelFetch(image_3[3], tc, 0);
+			}
+		}
+	}
+
+	// Explicit workgroup-uniform barrier replacing Wave64 implicit LDS lockstep.
+	barrier();
+
+	if (!tile_active) {
+		return;
+	}
+
+	const int width_i = int(uniform_buffers[0].d[cb0 + 122u]);
+	const int height_i = int(uniform_buffers[0].d[cb0 + 123u]);
+	const int px_i = int(px);
+	const int py_i = int(py);
+	if (px_i >= width_i || py_i >= height_i) {
+		return;
+	}
+
+	// Depth / distance early exit (V_CMPX_NGT_F32: keep iff !(flushf(|d * u688|) > flushf(u604))).
+	const float depth_val = texelFetch(image_3[4], ivec2(px_i, py_i), 0).x;
+	const float u688 = uintBitsToFloat(uniform_buffers[0].d[cb0 + 172u]);
+	const float u604 = uintBitsToFloat(uniform_buffers[0].d[cb0 + 151u]);
+	if (flushf(abs(u688 * depth_val)) > flushf(u604)) {
+		return;
+	}
+
+	const uint cx_lds = lx + 1u;
+	const uint cy_lds = ly + 1u;
+	const uint center_idx = cy_lds * 10u + cx_lds;
+	const float center_d = sh_depth[center_idx];
+
+	const float threshB = uintBitsToFloat(uniform_buffers[0].d[cb0 + 174u]);
+	const float threshA = uintBitsToFloat(uniform_buffers[0].d[cb0 + 175u]);
+	const float refA = gmax(threshA, center_d);
+	const float refB = gmax(threshB, center_d);
+	const float refA_f = flushf(refA);
+	const float refB_f = flushf(refB);
+
+	float minLumA = BIG_LUMA;
+	float maxLumA = -1.0;
+	uint minIdxA = center_idx;
+	uint maxIdxA = center_idx;
+
+	float minLumB = BIG_LUMA;
+	float maxLumB = -1.0;
+	uint minIdxB = center_idx;
+	uint maxIdxB = center_idx;
+
+	for (int dy = -1; dy <= 1; ++dy) {
+		const int ny = py_i + dy;
+		const uint nly = uint(int(cy_lds) + dy);
+		for (int dx = -1; dx <= 1; ++dx) {
+			if (dx == 0 && dy == 0) {
+				continue;
+			}
+			const int nx = px_i + dx;
+			if (min(nx, ny) < 0 || nx >= width_i || ny >= height_i) {
+				continue;
+			}
+			const uint nlx = uint(int(cx_lds) + dx);
+			const uint nidx = nly * 10u + nlx;
+			const float nd = sh_depth[nidx];
+
+			if (flushf(gmax(threshA, nd)) == refA_f) {
+				const float lum = luma3(sh_cA[nidx].rgb);
+				const bool is_lt = lum < minLumA;
+				const bool is_gt = lum > maxLumA;
+				minLumA = gmin(minLumA, lum);
+				maxLumA = gmax(maxLumA, lum);
+				if (is_lt) minIdxA = nidx;
+				if (is_gt) maxIdxA = nidx;
+			}
+
+			if (flushf(gmax(threshB, nd)) == refB_f) {
+				const float lum = luma3(sh_cB[nidx].rgb);
+				const bool is_lt = lum < minLumB;
+				const bool is_gt = lum > maxLumB;
+				minLumB = gmin(minLumB, lum);
+				maxLumB = gmax(maxLumB, lum);
+				if (is_lt) minIdxB = nidx;
+				if (is_gt) maxIdxB = nidx;
+			}
+		}
+	}
+
+	// Clamp center RGB to neighbor [minLum, maxLum] while preserving center alpha.
+	const vec4 cA_center = sh_cA[center_idx];
+	const vec4 cB_center = sh_cB[center_idx];
+	const float lumA = luma3(cA_center.rgb);
+	const float lumB = luma3(cB_center.rgb);
+
+	uint selA = (lumA > maxLumA) ? maxIdxA : center_idx;
+	selA = (lumA < minLumA) ? minIdxA : selA;
+
+	uint selB = (lumB > maxLumB) ? maxIdxB : center_idx;
+	selB = (lumB < minLumB) ? minIdxB : selB;
+
+	const vec4 outA = vec4(sh_cA[selA].rgb, cA_center.a);
+	const vec4 outB = vec4(sh_cB[selB].rgb, cB_center.a);
+
+	imageStore(image_31[0], ivec2(px_i, py_i), clamp_f16_store4(outA));
+	imageStore(image_31[1], ivec2(px_i, py_i), clamp_f16_store4(outB));
+}

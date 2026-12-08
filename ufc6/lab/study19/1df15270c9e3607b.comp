@@ -1,0 +1,448 @@
+#version 460
+// Hand-written native GLSL 460 replacement for PS5 Pro fight compute shader 1df15270c9e3607b
+// (2-level BVH2 treelet SAH restructuring / rotation pass, 256x1x1 Wave32).
+// Replaces 33,280 B SMEM (31.7 KB register spill!) and 80 regs in spv_1df15270c9e3607b_r383.spvasm
+// with native FP32/U32 GLSL using only 1,028 B of workgroup shared memory, preserving exact
+// descriptor interface, float controls, 256-round parent-walk loop guard, NaN/signed-zero
+// semantics, and exact KYTY_GPU_DIRTY_TRACK OpAtomicOr marks on buffers[0], buffers[1], buffers[3].
+#extension GL_EXT_spirv_intrinsics : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference_uvec2 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+// Match translation float controls (spv_1df15270c9e3607b_r383 line 18):
+//   SignedZeroInfNanPreserve 32 (4461, cap 4466)
+spirv_execution_mode(extensions = ["SPV_KHR_float_controls"], capabilities = [4466], 4461, 32);
+
+// GLSL.std.450 NMin (id 79) and NMax (id 80) for RDNA2 V_MIN/V_MAX NaN semantics.
+spirv_instruction(set = "GLSL.std.450", id = 79) float nmin(float a, float b);
+spirv_instruction(set = "GLSL.std.450", id = 80) float nmax(float a, float b);
+
+// Exact descriptor interface of spv_1df15270c9e3607b_r383.spvasm (set = 0).
+layout(set = 0, binding = 0,  std430) buffer Buf { uint d[]; } buffers[5];
+layout(set = 0, binding = 51, std430) buffer BdaPageTable { uint64_t p[]; } bda_pagetable;
+layout(set = 0, binding = 52, std430) buffer FaultBuffer { uint d[]; } fault_buffer;
+layout(set = 0, binding = 53, std430) buffer FlattenedSrt { uint d[]; } flattened_srt;
+layout(set = 0, binding = 54, std430) buffer ShaderData { uint d[]; } shader_data;
+
+// KYTY_GPU_DIRTY_TRACK=1: shader_data.d[9..10] hold the 64-bit track table address.
+layout(buffer_reference, std430, buffer_reference_align = 16) buffer TrackEntry { uvec4 e; };
+layout(buffer_reference, std430, buffer_reference_align = 4)  buffer TrackWord  { uint w; };
+
+const uint BCAP = 2147483392u;
+
+// Workgroup shared storage (1,028 B total vs 33,280 B in translated SPIR-V).
+shared uint sh_count;
+shared uint sh_nodes[256];
+
+uvec2 addOffset(uvec2 a, uint o) {
+	uint lo = a.x + o;
+	return uvec2(lo, a.y + ((lo < a.x) ? 1u : 0u));
+}
+
+void markStoreRaw(uint k, uint dwordIdx, uint bufLen) {
+	uvec2 table = uvec2(shader_data.d[9], shader_data.d[10]);
+	if ((table.x | table.y) == 0u || dwordIdx >= bufLen) return;
+	uvec4 e = TrackEntry(addOffset(table, k << 4u)).e;
+	uint off = e.z + (dwordIdx << 2u);
+	if ((e.x | e.y) == 0u || off >= e.w) return;
+	uint bit = 1u << ((off >> 2u) & 31u);
+	TrackWord word = TrackWord(addOffset(e.xy, (off >> 7u) << 2u));
+	if ((word.w & bit) != bit) atomicOr(word.w, bit);
+}
+
+uint bufDwordIdx(uint byteOff, uint baseBytes) {
+	uint safe = (byteOff >= baseBytes) ? min(byteOff, BCAP) : BCAP;
+	return safe >> 2u;
+}
+
+// Compile-time-constant SSBO indexing helpers (avoids dynamic descriptor indexing).
+#define STORE_BUF(B, ELEM, BASE, STRIDE, VAL) \
+	do { \
+		uint _idx = bufDwordIdx((ELEM) * (STRIDE) + (BASE), (BASE)); \
+		buffers[B].d[_idx] = (VAL); \
+		markStoreRaw(uint(B), _idx, uint(buffers[B].d.length())); \
+	} while (false)
+
+#define LOAD_BUF(B, ELEM, BASE, STRIDE) \
+	(buffers[B].d[bufDwordIdx((ELEM) * (STRIDE) + (BASE), (BASE))])
+
+float flushf(float x) {
+	uint u = floatBitsToUint(x);
+	return uintBitsToFloat((u & 0x7f800000u) == 0u ? (u & 0x80000000u) : u);
+}
+
+float gmin(float a, float b) {
+	uint ua = floatBitsToUint(a), ub = floatBitsToUint(b);
+	return ((ua | ub) & 0x7fffffffu) == 0u ? uintBitsToFloat(ua | ub) : nmin(a, b);
+}
+
+float gmax(float a, float b) {
+	uint ua = floatBitsToUint(a), ub = floatBitsToUint(b);
+	return ((ua | ub) & 0x7fffffffu) == 0u ? uintBitsToFloat(ua & ub) : nmax(a, b);
+}
+
+struct AABB {
+	vec3 lo;
+	vec3 hi;
+};
+
+AABB aabbUnion(AABB a, AABB b) {
+	AABB r;
+	r.lo = vec3(gmin(a.lo.x, b.lo.x), gmin(a.lo.y, b.lo.y), gmin(a.lo.z, b.lo.z));
+	r.hi = vec3(gmax(a.hi.x, b.hi.x), gmax(a.hi.y, b.hi.y), gmax(a.hi.z, b.hi.z));
+	return r;
+}
+
+float halfArea(AABB b) {
+	float dx = b.hi.x - b.lo.x;
+	float dy = b.hi.y - b.lo.y;
+	float dz = b.hi.z - b.lo.z;
+	return fma(dy + dz, dx, dy * dz);
+}
+
+bool isInternal(uint childPtr) {
+	uint tag = childPtr & 7u;
+	return (tag == 2u) || (tag == 5u);
+}
+
+uint childNodeIdx(uint childPtr) {
+	return (childPtr >> 3u) - 4u;
+}
+
+void loadNodeChildren(uint nodeIdx, uint base0, uint stride0, out uint c0, out uint c1) {
+	uint off = nodeIdx * stride0 + base0;
+	c0 = buffers[0].d[bufDwordIdx(off + 0u, base0)];
+	c1 = buffers[0].d[bufDwordIdx(off + 4u, base0)];
+}
+
+void loadNodeAABBs(uint nodeIdx, uint base0, uint stride0, out AABB leftBox, out AABB rightBox) {
+	uint off = nodeIdx * stride0 + base0;
+	leftBox.lo  = vec3(
+		uintBitsToFloat(buffers[0].d[bufDwordIdx(off + 16u, base0)]),
+		uintBitsToFloat(buffers[0].d[bufDwordIdx(off + 20u, base0)]),
+		uintBitsToFloat(buffers[0].d[bufDwordIdx(off + 24u, base0)])
+	);
+	leftBox.hi  = vec3(
+		uintBitsToFloat(buffers[0].d[bufDwordIdx(off + 28u, base0)]),
+		uintBitsToFloat(buffers[0].d[bufDwordIdx(off + 32u, base0)]),
+		uintBitsToFloat(buffers[0].d[bufDwordIdx(off + 36u, base0)])
+	);
+	rightBox.lo = vec3(
+		uintBitsToFloat(buffers[0].d[bufDwordIdx(off + 40u, base0)]),
+		uintBitsToFloat(buffers[0].d[bufDwordIdx(off + 44u, base0)]),
+		uintBitsToFloat(buffers[0].d[bufDwordIdx(off + 48u, base0)])
+	);
+	rightBox.hi = vec3(
+		uintBitsToFloat(buffers[0].d[bufDwordIdx(off + 52u, base0)]),
+		uintBitsToFloat(buffers[0].d[bufDwordIdx(off + 56u, base0)]),
+		uintBitsToFloat(buffers[0].d[bufDwordIdx(off + 60u, base0)])
+	);
+}
+
+void storeNodeAABB(uint nodeIdx, uint base0, uint stride0, uint byteDelta, AABB b) {
+	uint off = nodeIdx * stride0 + base0 + byteDelta;
+	uint len0 = uint(buffers[0].d.length());
+	uint i0 = bufDwordIdx(off +  0u, base0); buffers[0].d[i0] = floatBitsToUint(b.lo.x); markStoreRaw(0u, i0, len0);
+	uint i1 = bufDwordIdx(off +  4u, base0); buffers[0].d[i1] = floatBitsToUint(b.lo.y); markStoreRaw(0u, i1, len0);
+	uint i2 = bufDwordIdx(off +  8u, base0); buffers[0].d[i2] = floatBitsToUint(b.lo.z); markStoreRaw(0u, i2, len0);
+	uint i3 = bufDwordIdx(off + 12u, base0); buffers[0].d[i3] = floatBitsToUint(b.hi.x); markStoreRaw(0u, i3, len0);
+	uint i4 = bufDwordIdx(off + 16u, base0); buffers[0].d[i4] = floatBitsToUint(b.hi.y); markStoreRaw(0u, i4, len0);
+	uint i5 = bufDwordIdx(off + 20u, base0); buffers[0].d[i5] = floatBitsToUint(b.hi.z); markStoreRaw(0u, i5, len0);
+}
+
+void main() {
+	// Unpack buffer bases/strides and dispatch bounds from shader_data (matches spvasm lines 209-276).
+	uint s0Word = shader_data.d[0];
+	uint parity = s0Word & 1u;
+	bool activeThread = (gl_GlobalInvocationID.x < shader_data.d[1])
+	                 && (gl_GlobalInvocationID.y < shader_data.d[2])
+	                 && (gl_GlobalInvocationID.z < shader_data.d[3]);
+
+	uint bases03 = shader_data.d[4];
+	uint base0 = (bases03 >>  0u) & 255u;
+	uint base1 = (bases03 >>  8u) & 255u;
+	uint base2 = (bases03 >> 16u) & 255u;
+	uint base3 = (bases03 >> 24u) & 255u;
+	uint base4 = shader_data.d[5] & 255u;
+
+	uint str01 = shader_data.d[6];
+	uint str23 = shader_data.d[7];
+	uint stride0 = (str01 >>  0u) & 16383u;
+	uint stride1 = (str01 >> 16u) & 16383u;
+	uint stride2 = (str23 >>  0u) & 16383u;
+	uint stride3 = (str23 >> 16u) & 16383u;
+	uint stride4 = shader_data.d[8] & 16383u;
+
+	uint lid = gl_LocalInvocationID.x;
+	uint gid = (gl_WorkGroupID.x << 8u) + lid;
+	int numNodes = int(flattened_srt.d[2]);
+
+	// Phase 0: On odd parity passes, thread 0 initializes root (node 0) children's parent links and root count.
+	if (activeThread && gid == 0u && parity != 0u) {
+		uint r0, r1;
+		loadNodeChildren(0u, base0, stride0, r0, r1);
+		if (isInternal(r0)) {
+			STORE_BUF(1, childNodeIdx(r0), base1, stride1, 2u);
+		}
+		if (isInternal(r1)) {
+			STORE_BUF(1, childNodeIdx(r1), base1, stride1, 0x40000002u);
+		}
+		uint rootCnt = buffers[2].d[bufDwordIdx(base2, base2)];
+		uint outIdx = bufDwordIdx(base3, base3);
+		buffers[3].d[outIdx] = rootCnt;
+		markStoreRaw(3u, outIdx, uint(buffers[3].d.length()));
+	}
+
+	// Phase 1: Walk parent links up to root to determine node depth parity (with 256-round safety guard).
+	bool selected = false;
+	if (activeThread && int(gid) < numNodes) {
+		uint cur = gid;
+		uint depth = 0u;
+		for (uint guard = 0u; guard < 256u; ++guard) {
+			if (cur == 0u) break;
+			uint pword = LOAD_BUF(4, cur, base4, stride4);
+			cur = bitfieldExtract(pword, 3, 27);
+			depth += 1u;
+		}
+		selected = ((depth & 1u) == parity);
+	}
+
+	// Phase 2: Compact selected node IDs into workgroup shared memory.
+	if (lid == 0u) {
+		sh_count = 0u;
+	}
+	barrier();
+
+	if (selected) {
+		uint slot = atomicAdd(sh_count, 1u);
+		sh_nodes[slot] = gid;
+	}
+	barrier();
+
+	uint count = sh_count;
+	if (!activeThread || int(lid) >= int(count)) {
+		return;
+	}
+
+	uint nodeIdx = sh_nodes[lid];
+
+	// Phase 3: Load node children; if both are leaves, write subtree count = 2 and exit.
+	uint childL, childR;
+	loadNodeChildren(nodeIdx, base0, stride0, childL, childR);
+	bool intL = isInternal(childL);
+	bool intR = isInternal(childR);
+
+	if (!intL && !intR) {
+		STORE_BUF(3, nodeIdx, base3, stride3, 2u);
+		return;
+	}
+
+	AABB boxL, boxR;
+	loadNodeAABBs(nodeIdx, base0, stride0, boxL, boxR);
+	float costL = halfArea(boxL);
+	float costR = halfArea(boxR);
+
+	uint idxL = childNodeIdx(childL);
+	uint idxR = childNodeIdx(childR);
+
+	// Load grandchildren & subtree counts for internal children.
+	uint childLL = 0xffffffffu, childLR = 0xffffffffu;
+	AABB boxLL, boxLR;
+	uint cntLL = 1u, cntLR = 1u, cntL = 1u;
+	float sahLL = 0.0, sahLR = 0.0;
+
+	if (intL) {
+		loadNodeChildren(idxL, base0, stride0, childLL, childLR);
+		loadNodeAABBs(idxL, base0, stride0, boxLL, boxLR);
+		if (isInternal(childLL)) cntLL = LOAD_BUF(2, childNodeIdx(childLL), base2, stride2);
+		if (isInternal(childLR)) cntLR = LOAD_BUF(2, childNodeIdx(childLR), base2, stride2);
+		cntL = cntLL + cntLR;
+		sahLL = float(cntLL) * halfArea(boxLL);
+		sahLR = float(cntLR) * halfArea(boxLR);
+		costL += (sahLL + sahLR);
+	}
+
+	uint childRL = 0xffffffffu, childRR = 0xffffffffu;
+	AABB boxRL, boxRR;
+	uint cntRL = 1u, cntRR = 1u, cntR = 1u;
+	float sahRL = 0.0, sahRR = 0.0;
+
+	if (intR) {
+		loadNodeChildren(idxR, base0, stride0, childRL, childRR);
+		loadNodeAABBs(idxR, base0, stride0, boxRL, boxRR);
+		if (isInternal(childRL)) cntRL = LOAD_BUF(2, childNodeIdx(childRL), base2, stride2);
+		if (isInternal(childRR)) cntRR = LOAD_BUF(2, childNodeIdx(childRR), base2, stride2);
+		cntR = cntRL + cntRR;
+		sahRL = float(cntRL) * halfArea(boxRL);
+		sahRR = float(cntRR) * halfArea(boxRR);
+		costR += (sahRL + sahRR);
+	}
+
+	// Phase 4: Evaluate SAH cost for all valid treelet rotations (0 = none, 1..6 = rotations).
+	uint bestRot = 0u;
+	if (!isinf(boxR.lo.x) && !isinf(boxL.lo.x)) {
+		float invParentArea = 1.0 / flushf(halfArea(aabbUnion(boxL, boxR)));
+		float bestCost = invParentArea * (costR + costL);
+
+		if (intL) {
+			// rot 1: swap LL with R -> L'=(R, LR), R'=LL
+			float c1 = invParentArea * ((sahLL + halfArea(aabbUnion(boxR, boxLR))) + (costR + sahLR));
+			if (c1 < bestCost) {
+				bestCost = c1;
+				bestRot = 1u;
+			}
+			// rot 2: swap LR with R -> L'=(LL, R), R'=LR
+			float c2 = invParentArea * ((sahLR + halfArea(aabbUnion(boxR, boxLL))) + (costR + sahLL));
+			if (c2 < bestCost) {
+				bestCost = c2;
+				bestRot = 2u;
+			}
+		}
+
+		if (intR) {
+			// rot 3: swap RL with L -> L'=RL, R'=(L, RR)
+			float c3 = invParentArea * ((sahRL + halfArea(aabbUnion(boxRR, boxL))) + (sahRR + costL));
+			if (c3 < bestCost) {
+				bestCost = c3;
+				bestRot = 3u;
+			}
+			// rot 4: swap RR with L -> L'=RR, R'=(RL, L)
+			float c4 = invParentArea * ((sahRR + halfArea(aabbUnion(boxRL, boxL))) + (sahRL + costL));
+			if (c4 < bestCost) {
+				bestCost = c4;
+				bestRot = 4u;
+			}
+		}
+
+		if (intL && intR) {
+			// rot 5: swap LL with RL -> L'=(RL, LR), R'=(LL, RR)
+			float c5 = invParentArea * (((halfArea(aabbUnion(boxRL, boxLR)) + (sahRL + sahLR))
+			                           + halfArea(aabbUnion(boxRR, boxLL))) + (sahRR + sahLL));
+			if (c5 < bestCost) {
+				bestCost = c5;
+				bestRot = 5u;
+			}
+			// rot 6: swap LL with RR -> L'=(RR, LR), R'=(RL, LL)
+			float c6 = invParentArea * (((halfArea(aabbUnion(boxRR, boxLR)) + (sahRR + sahLR))
+			                           + halfArea(aabbUnion(boxRL, boxLL))) + (sahRL + sahLL));
+			if (c6 < bestCost) {
+				bestCost = c6;
+				bestRot = 6u;
+			}
+		}
+	}
+
+	// Phase 5: Write updated subtree counts (buffers[3]) and parent links (buffers[1]).
+	STORE_BUF(3, nodeIdx, base3, stride3, cntR + cntL);
+
+	uint pN0 = ((nodeIdx << 3u) | 2u) & 0x3ffffffau;
+	uint pN1 = pN0 | 0x40000000u;
+	uint pL0 = ((idxL << 3u) | 2u) & 0x3ffffffau;
+	uint pL1 = pL0 | 0x40000000u;
+	uint pR0 = ((idxR << 3u) | 2u) & 0x3ffffffau;
+	uint pR1 = pR0 | 0x40000000u;
+
+	uint outCntL = cntL, outCntR = cntR;
+	uint outPL = pN0, outPR = pN1;
+	uint outPLL = pL0, outPLR = pL1, outPRL = pR0, outPRR = pR1;
+
+	if (bestRot == 1u) {
+		outCntL = cntR + cntLR;
+		outPR = pL0; outPLL = pN1;
+	} else if (bestRot == 2u) {
+		outCntL = cntR + cntLL;
+		outPR = pL1; outPLR = pN1;
+	} else if (bestRot == 3u) {
+		outCntR = cntRR + cntL;
+		outPL = pR0; outPRL = pN0;
+	} else if (bestRot == 4u) {
+		outCntR = cntRL + cntL;
+		outPL = pR1; outPRR = pN0;
+	} else if (bestRot == 5u) {
+		outCntL = cntRL + cntLR; outCntR = cntRR + cntLL;
+		outPLL = pR0; outPRL = pL0;
+	} else if (bestRot == 6u) {
+		outCntL = cntRR + cntLR; outCntR = cntRL + cntLL;
+		outPLL = pR1; outPRR = pL0;
+	}
+
+	if (intL) {
+		STORE_BUF(3, idxL, base3, stride3, outCntL);
+		STORE_BUF(1, idxL, base1, stride1, outPL);
+	}
+	if (intR) {
+		STORE_BUF(3, idxR, base3, stride3, outCntR);
+		STORE_BUF(1, idxR, base1, stride1, outPR);
+	}
+	if (isInternal(childLL)) STORE_BUF(1, childNodeIdx(childLL), base1, stride1, outPLL);
+	if (isInternal(childLR)) STORE_BUF(1, childNodeIdx(childLR), base1, stride1, outPLR);
+	if (isInternal(childRL)) STORE_BUF(1, childNodeIdx(childRL), base1, stride1, outPRL);
+	if (isInternal(childRR)) STORE_BUF(1, childNodeIdx(childRR), base1, stride1, outPRR);
+
+	if (bestRot == 0u) {
+		return;
+	}
+
+	// Phase 6: Apply chosen rotation to BVH2 nodes in buffers[0].
+	uint newN0 = childL, newN1 = childR;
+	AABB newBoxN0 = boxL, newBoxN1 = boxR;
+
+	uint updLChild = 0xffffffffu, updLSlot = 0u;
+	AABB updLBox = boxL;
+	uint updRChild = 0xffffffffu, updRSlot = 0u;
+	AABB updRBox = boxR;
+
+	if (bestRot == 1u) {
+		newN0 = childL; newN1 = childLL;
+		newBoxN0 = aabbUnion(boxR, boxLR); newBoxN1 = boxLL;
+		updLChild = childR; updLSlot = 0u; updLBox = boxR;
+	} else if (bestRot == 2u) {
+		newN0 = childL; newN1 = childLR;
+		newBoxN0 = aabbUnion(boxR, boxLL); newBoxN1 = boxLR;
+		updLChild = childR; updLSlot = 1u; updLBox = boxR;
+	} else if (bestRot == 3u) {
+		newN0 = childRL; newN1 = childR;
+		newBoxN0 = boxRL; newBoxN1 = aabbUnion(boxRR, boxL);
+		updRChild = childL; updRSlot = 0u; updRBox = boxL;
+	} else if (bestRot == 4u) {
+		newN0 = childRR; newN1 = childR;
+		newBoxN0 = boxRR; newBoxN1 = aabbUnion(boxRL, boxL);
+		updRChild = childL; updRSlot = 1u; updRBox = boxL;
+	} else if (bestRot == 5u) {
+		newN0 = childL; newN1 = childR;
+		newBoxN0 = aabbUnion(boxRL, boxLR); newBoxN1 = aabbUnion(boxRR, boxLL);
+		updLChild = childRL; updLSlot = 0u; updLBox = boxRL;
+		updRChild = childLL; updRSlot = 0u; updRBox = boxLL;
+	} else if (bestRot == 6u) {
+		newN0 = childL; newN1 = childR;
+		newBoxN0 = aabbUnion(boxRR, boxLR); newBoxN1 = aabbUnion(boxRL, boxLL);
+		updLChild = childRR; updLSlot = 0u; updLBox = boxRR;
+		updRChild = childLL; updRSlot = 1u; updRBox = boxLL;
+	}
+
+	uint len0 = uint(buffers[0].d.length());
+	uint offN = nodeIdx * stride0 + base0;
+	uint nIdx0 = bufDwordIdx(offN + 0u, base0); buffers[0].d[nIdx0] = newN0; markStoreRaw(0u, nIdx0, len0);
+	uint nIdx1 = bufDwordIdx(offN + 4u, base0); buffers[0].d[nIdx1] = newN1; markStoreRaw(0u, nIdx1, len0);
+	storeNodeAABB(nodeIdx, base0, stride0, 16u, newBoxN0);
+	storeNodeAABB(nodeIdx, base0, stride0, 40u, newBoxN1);
+
+	if (updLChild != 0xffffffffu) {
+		uint offL = idxL * stride0 + base0;
+		uint lIdx = bufDwordIdx(offL + (updLSlot << 2u), base0);
+		buffers[0].d[lIdx] = updLChild;
+		markStoreRaw(0u, lIdx, len0);
+		storeNodeAABB(idxL, base0, stride0, 16u + updLSlot * 24u, updLBox);
+	}
+
+	if (updRChild != 0xffffffffu) {
+		uint offR = idxR * stride0 + base0;
+		uint rIdx = bufDwordIdx(offR + (updRSlot << 2u), base0);
+		buffers[0].d[rIdx] = updRChild;
+		markStoreRaw(0u, rIdx, len0);
+		storeNodeAABB(idxR, base0, stride0, 16u + updRSlot * 24u, updRBox);
+	}
+}

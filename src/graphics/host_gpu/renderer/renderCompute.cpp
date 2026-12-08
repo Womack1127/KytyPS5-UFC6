@@ -8,8 +8,10 @@
 #include "common/stringUtils.h"
 #include "common/threads.h"
 #include "common/switches.h"
+#include "common/uniqueFunction.h"
 #include "graphics/guest_gpu/gpu_defs.h"
 #include "graphics/guest_gpu/graphicsRun.h"
+#include "graphics/host_gpu/portability.h"
 #include "graphics/guest_gpu/hardwareContext.h"
 #include "graphics/guest_gpu/pm4.h"
 #include "graphics/host_gpu/graphicContext.h"
@@ -17,6 +19,7 @@
 #include "graphics/host_gpu/renderer/debug.h"
 #include "graphics/host_gpu/renderer/dispatchThreadGroups.h"
 #include "graphics/host_gpu/renderer/gpuZones.h"
+#include "graphics/host_gpu/renderer/image/image.h"
 #include "graphics/host_gpu/renderer/image/imageInfo.h"
 #include "graphics/host_gpu/renderer/pipeline/descriptors.h"
 #include "graphics/host_gpu/renderer/pipeline/pipelineCache.h"
@@ -37,6 +40,7 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <map>
 #include <cinttypes>
 #include <cmath>
 #include <cstdio>
@@ -828,6 +832,13 @@ static void DebugDumpDispatchInputs(RenderContext& context, const ShaderStageRun
 	}
 	static std::array<uint64_t, 16> counts {};
 	const auto index = counts[static_cast<size_t>(found - hashes.begin()) % counts.size()]++;
+	// KYTY_DEBUG_DISPATCH_INPUTS_ALL=1: every dispatch (shaders that run rarely, e.g. The title b092a36d).
+	// Unprinted dispatches read nothing: each read of a GPU-written buffer drains the GPU (8 a
+	// dispatch for 11699e14 cost a fight ~20 fps, 20261204_203847_perf_warps.log).
+	static const bool all = KYTY_GETENV("KYTY_DEBUG_DISPATCH_INPUTS_ALL") != nullptr;
+	if (!all && window_flag == nullptr && index >= 40 && index % 200 != 0) {
+		return;
+	}
 	const auto& snapshot = *stage.resources;
 	const auto& info     = stage.program->info;
 	std::string text     = fmt::format("dispatch-inputs: cs {:016x} #{} buffers={} flattened={} queue={} "
@@ -896,7 +907,15 @@ static void DebugDumpDispatchInputs(RenderContext& context, const ShaderStageRun
 		                    gpu ? 1 : 0, state, words);
 		// NaN dwords over the whole buffer (read like the words above), and the first ones as float3
 		// element indices: where does a NaN state enter (the title cloth)?
-		if (base != 0 && size >= 4 && size <= (1u << 20)) {
+		// KYTY_DEBUG_DISPATCH_INPUTS_BIG_MIB=<n>: buffers over 1 MiB, up to n MiB, are read (and saved)
+		// too, at dispatches #0, #1 and every 2000th only (the cloth's 25 MiB table, the hair's 36 MiB
+		// outputs): a 2-minute fight stays near 1 GB of dumps.
+		static const uint64_t big_limit = [] {
+			const char* value = KYTY_GETENV("KYTY_DEBUG_DISPATCH_INPUTS_BIG_MIB");
+			return value != nullptr ? std::strtoull(value, nullptr, 10) << 20u : uint64_t {0};
+		}();
+		const uint64_t read_limit = (index < 2 || index % 2000 == 0) ? std::max<uint64_t>(big_limit, 1u << 20) : (1u << 20);
+		if (base != 0 && size >= 4 && size <= read_limit) {
 			// KYTY_DEBUG_DISPATCH_INPUTS_READBACK=1: take the GPU's bytes first (a drain per buffer),
 			// so the counts are the GPU state at this dispatch, not the CPU copy.
 			static const bool readback = KYTY_GETENV("KYTY_DEBUG_DISPATCH_INPUTS_READBACK") != nullptr;
@@ -908,10 +927,12 @@ static void DebugDumpDispatchInputs(RenderContext& context, const ShaderStageRun
 			std::vector<uint32_t> data(size / 4);
 			std::memcpy(data.data(), reinterpret_cast<const void*>(base), data.size() * 4);
 			// KYTY_DEBUG_DISPATCH_INPUTS_SAVE=1 (with _READBACK): the whole buffer to
-			// _dispatch_dumps\<hash>_<n>_b<i>.bin, the first 24 dispatches of each shader (offline
-			// checks of a whole structure, e.g. the sort order of the title's PS5 Pro LBVH keys).
+			// _dispatch_dumps\<hash>_<n>_b<i>.bin, the first 24 dispatches of each shader and every
+			// 200th after (offline checks of a whole structure, e.g. the sort order of the title's PS5
+			// Pro LBVH keys; the cloth's inputs across a whole fight). Without _READBACK it saves the
+			// CPU copy and drains nothing.
 			static const bool save = KYTY_GETENV("KYTY_DEBUG_DISPATCH_INPUTS_SAVE") != nullptr;
-			if (save && (window_flag != nullptr ? seq < 6000 : index < 24)) {
+			if (save && (window_flag != nullptr ? seq < 6000 : index < 24 || index % 200 == 0)) {
 				std::filesystem::create_directories("_dispatch_dumps");
 				const auto path =
 				    window_flag != nullptr
@@ -970,12 +991,222 @@ static void DebugDumpDispatchInputs(RenderContext& context, const ShaderStageRun
 		std::fwrite(text.data(), 1, text.size(), file);
 		std::fclose(file);
 	}
-	// KYTY_DEBUG_DISPATCH_INPUTS_ALL=1: every dispatch (shaders that run rarely, e.g. The title b092a36d).
-	static const bool all = KYTY_GETENV("KYTY_DEBUG_DISPATCH_INPUTS_ALL") != nullptr;
-	if (all || window_flag != nullptr || index < 40 || index % 200 == 0) {
-		std::fwrite(text.data(), 1, text.size(), stdout);
-		std::fflush(stdout);
+	std::fwrite(text.data(), 1, text.size(), stdout);
+	std::fflush(stdout);
+}
+
+// KYTY_DEBUG_BDA_CAPTURE=<16-hex hash>[,...] + KYTY_DEBUG_BDA_CAPTURE_EVERY=<n> (default 200):
+// Captures BDA-only indirect compute dispatches (e.g. ba78160c39d50f77) into
+// _dispatch_dumps\<hash>_<n>_{meta,in,out}.bin for offline verification in bdabench.
+// Always captures dispatches #0 and #1, plus every Nth after. Zero cost when unset.
+struct BdaDumpHeader {
+	uint32_t magic;
+	uint32_t version;
+	uint64_t shader_hash;
+	uint64_t dispatch_index;
+	uint32_t page_size;
+	uint32_t thread_dimensions;
+	uint32_t indirect_args[3];
+	uint32_t dispatch_groups[3];
+	uint32_t local_size[3];
+	uint32_t shader_data_count;
+	uint32_t page_count;
+	uint32_t reserved;
+};
+
+struct BdaCaptureState {
+	bool                  active            = false;
+	uint64_t              shader_hash       = 0;
+	uint64_t              dispatch_index    = 0;
+	uint32_t              thread_dimensions = 0;
+	uint32_t              indirect_args[3]  = {};
+	uint32_t              dispatch_groups[3] = {};
+	uint32_t              local_size[3]     = {};
+	std::vector<uint32_t> shader_data;
+	std::vector<uint64_t> page_vaddrs;
+	std::vector<uint8_t>  before_bytes;
+};
+
+static bool ShouldCaptureBdaDispatch(uint64_t hash, uint64_t& out_index) {
+	static const std::vector<uint64_t> hashes = [] {
+		std::vector<uint64_t> list;
+		const char*           text = KYTY_GETENV("KYTY_DEBUG_BDA_CAPTURE");
+		while (text != nullptr && *text != '\0') {
+			char*      end   = nullptr;
+			const auto value = std::strtoull(text, &end, 16);
+			if (end == text) break;
+			if (value != 0) list.push_back(value);
+			text = (*end == ',') ? end + 1 : end;
+		}
+		return list;
+	}();
+	if (hashes.empty()) [[likely]] {
+		return false;
 	}
+	const auto found = std::ranges::find(hashes, hash);
+	if (found == hashes.end()) {
+		return false;
+	}
+	static const uint64_t every = [] {
+		const char* text = KYTY_GETENV("KYTY_DEBUG_BDA_CAPTURE_EVERY");
+		const auto  val  = text != nullptr ? std::strtoull(text, nullptr, 10) : 200ull;
+		return val != 0 ? val : 200ull;
+	}();
+	static std::array<uint64_t, 16> counts {};
+	const auto slot = static_cast<size_t>(found - hashes.begin()) % counts.size();
+	out_index       = counts[slot]++;
+	return out_index < 2u || (out_index % every) == 0u;
+}
+
+static void BeginBdaCapture(RenderContext& context, BdaCaptureState& cap,
+                            const Buffer& args_buffer, uint64_t args_offset,
+                            const StreamBuffer& records, uint64_t groups_slot,
+                            const PreparedBindings& bindings, bool thread_dimensions,
+                            uint32_t local_x, uint32_t local_y, uint32_t local_z) {
+	auto& cache           = context.GetBufferCache();
+	cap.thread_dimensions = thread_dimensions ? 1u : 0u;
+	cap.local_size[0]     = local_x;
+	cap.local_size[1]     = local_y;
+	cap.local_size[2]     = local_z;
+
+	// Flush & read exact GPU indirect arguments and (when thread_dimensions) converted group counts.
+	cache.DebugReadVulkanBuffer(args_buffer.Handle(), args_offset, sizeof(cap.indirect_args),
+	                            cap.indirect_args);
+	if (thread_dimensions) {
+		cache.DebugReadVulkanBuffer(records.Handle(), groups_slot, sizeof(cap.dispatch_groups),
+		                            cap.dispatch_groups);
+	} else {
+		std::memcpy(cap.dispatch_groups, cap.indirect_args, sizeof(cap.dispatch_groups));
+	}
+
+	// Read the final GPU-side shader_data (includes thread extents patched by DispatchThreadGroups).
+	const uint64_t sd_bytes = bindings.shader_data.size() * sizeof(uint32_t);
+	cap.shader_data         = bindings.shader_data;
+	if (bindings.shader_data_buffer.buffer != nullptr && sd_bytes > 0) {
+		cache.DebugReadVulkanBuffer(bindings.shader_data_buffer.buffer,
+		                            bindings.shader_data_buffer.offset, sd_bytes,
+		                            cap.shader_data.data());
+	}
+
+	// Collect candidate guest ranges from shader_data pointers and BVH header descriptors.
+	std::vector<std::pair<uint64_t, uint64_t>> ranges;
+	auto add_owner = [&](uint64_t addr) {
+		if (addr < 0x100000ull) return;
+		const auto [base, size] = cache.DebugFindOwnerRange(addr);
+		// Owners over 256 MiB are left out (a stray word pair can name a huge buffer); fault bits in
+		// bdabench show any page that was needed.
+		if (base != 0 && size != 0 && size <= (256ull << 20u)) {
+			ranges.push_back({base, size});
+		}
+	};
+	// Generic scan: any 64-bit guest pointer in shader_data (aligned or 48-bit masked).
+	for (size_t i = 0; i + 1 < cap.shader_data.size(); ++i) {
+		const uint64_t ptr = uint64_t {cap.shader_data[i]} |
+		                     (uint64_t {cap.shader_data[i + 1] & 0xffffu} << 32u);
+		add_owner(ptr);
+	}
+	// AS/BVH header inspection (s4:s5 in shader_data[0..1], e.g. ba78160c39d50f77).
+	if (cap.shader_data.size() >= 2) {
+		const uint64_t hdr_va = uint64_t {cap.shader_data[0]} |
+		                        (uint64_t {cap.shader_data[1] & 0xffffu} << 32u);
+		const uint64_t hdr_page = hdr_va & ~(BufferCache::CACHING_PAGESIZE - 1u);
+		std::vector<uint64_t> hdr_pages = cache.DebugCollectMappedPages(
+		    std::array<std::pair<uint64_t, uint64_t>, 1> {{{hdr_va, 256u}}});
+		if (!hdr_pages.empty()) {
+			std::vector<uint8_t> hdr_raw;
+			cache.DebugReadGuestPages(hdr_pages, hdr_raw);
+			const uint64_t off = hdr_va - hdr_page;
+			if (off + 132u <= hdr_raw.size()) {
+				uint32_t h[33] {};
+				std::memcpy(h, hdr_raw.data() + off, sizeof(h));
+				// "PSR_BVHL" total allocation size at header bytes 16..23.
+				if (h[0] == 0x5f525350u && h[1] == 0x4c485642u) {
+					const uint64_t total_sz = uint64_t {h[4]} | (uint64_t {h[5]} << 32u);
+					if (total_sz >= 256u && total_sz <= (1ull << 30u)) {
+						ranges.push_back({hdr_va, total_sz});
+					}
+				}
+				// Explicit ba78160c V#1..V#4 + parent-link prefix (in case split across buffers).
+				const uint64_t node_base = hdr_va + (uint64_t {h[8]} | (uint64_t {h[9]} << 32u));
+				const uint64_t cnt_base  = hdr_va + (uint64_t {h[14]} | (uint64_t {h[15]} << 32u));
+				const uint64_t wq_base   = hdr_va + (uint64_t {h[18]} | (uint64_t {h[19]} << 32u));
+				const uint64_t node_sz   = uint64_t {h[22]} * 64ull;
+				const uint64_t parent_sz = uint64_t {h[22]} * 4ull;
+				const uint64_t cnt_sz    = uint64_t {h[29]} * 4ull;
+				const uint64_t wq_sz     = uint64_t {h[32]};
+				ranges.push_back({hdr_va, 256u});
+				if (node_sz > 0 && node_sz <= (1ull << 30u)) {
+					ranges.push_back({node_base, node_sz});
+					if (node_base > parent_sz) {
+						ranges.push_back({node_base - parent_sz, parent_sz});
+					}
+				}
+				if (cnt_sz > 0 && cnt_sz <= (1ull << 28u)) ranges.push_back({cnt_base, cnt_sz});
+				if (wq_sz > 0 && wq_sz <= (1ull << 28u)) ranges.push_back({wq_base, wq_sz});
+			}
+		}
+	}
+
+	cap.page_vaddrs = cache.DebugCollectMappedPages(ranges);
+	cache.DebugReadGuestPages(cap.page_vaddrs, cap.before_bytes);
+	cap.active = true;
+}
+
+static void FinishBdaCapture(RenderContext& context, const BdaCaptureState& cap) {
+	if (!cap.active) {
+		return;
+	}
+	auto&                cache = context.GetBufferCache();
+	std::vector<uint8_t> after_bytes;
+	cache.DebugReadGuestPages(cap.page_vaddrs, after_bytes);
+
+	std::filesystem::create_directories("_dispatch_dumps");
+	const auto prefix =
+	    fmt::format("_dispatch_dumps/{:016x}_{}", cap.shader_hash, cap.dispatch_index);
+
+	BdaDumpHeader hdr {};
+	hdr.magic             = 0x42444131u; // 'BDA1'
+	hdr.version           = 1u;
+	hdr.shader_hash       = cap.shader_hash;
+	hdr.dispatch_index    = cap.dispatch_index;
+	hdr.page_size         = static_cast<uint32_t>(BufferCache::CACHING_PAGESIZE);
+	hdr.thread_dimensions = cap.thread_dimensions;
+	std::memcpy(hdr.indirect_args, cap.indirect_args, sizeof(hdr.indirect_args));
+	std::memcpy(hdr.dispatch_groups, cap.dispatch_groups, sizeof(hdr.dispatch_groups));
+	std::memcpy(hdr.local_size, cap.local_size, sizeof(hdr.local_size));
+	hdr.shader_data_count = static_cast<uint32_t>(cap.shader_data.size());
+	hdr.page_count        = static_cast<uint32_t>(cap.page_vaddrs.size());
+
+	if (std::FILE* f = std::fopen((prefix + "_meta.bin").c_str(), "wb"); f != nullptr) {
+		std::fwrite(&hdr, sizeof(hdr), 1, f);
+		if (!cap.shader_data.empty()) {
+			std::fwrite(cap.shader_data.data(), sizeof(uint32_t), cap.shader_data.size(), f);
+		}
+		if (!cap.page_vaddrs.empty()) {
+			std::fwrite(cap.page_vaddrs.data(), sizeof(uint64_t), cap.page_vaddrs.size(), f);
+		}
+		std::fclose(f);
+	}
+	if (std::FILE* f = std::fopen((prefix + "_in.bin").c_str(), "wb"); f != nullptr) {
+		if (!cap.before_bytes.empty()) {
+			std::fwrite(cap.before_bytes.data(), 1, cap.before_bytes.size(), f);
+		}
+		std::fclose(f);
+	}
+	if (std::FILE* f = std::fopen((prefix + "_out.bin").c_str(), "wb"); f != nullptr) {
+		if (!after_bytes.empty()) {
+			std::fwrite(after_bytes.data(), 1, after_bytes.size(), f);
+		}
+		std::fclose(f);
+	}
+	std::printf("bda-capture: cs %016" PRIx64 " #%llu td=%u args=%ux%ux%u groups=%ux%ux%u "
+	            "sdata=%zu pages=%zu (%.2f MiB)\n",
+	            cap.shader_hash, static_cast<unsigned long long>(cap.dispatch_index),
+	            cap.thread_dimensions, cap.indirect_args[0], cap.indirect_args[1],
+	            cap.indirect_args[2], cap.dispatch_groups[0], cap.dispatch_groups[1],
+	            cap.dispatch_groups[2], cap.shader_data.size(), cap.page_vaddrs.size(),
+	            static_cast<double>(cap.before_bytes.size()) / (1024.0 * 1024.0));
+	std::fflush(stdout);
 }
 
 // KYTY_DEBUG_BASE_CHANGE=<cs hash>[:<buffer index>],..: cheap enough to play with (the title headless
@@ -1170,11 +1401,279 @@ static bool IndirectInChainOn() {
 		const char* text = KYTY_GETENV("KYTY_INDIRECT_IN_CHAIN");
 		return text != nullptr && text[0] == '1';
 	}();
-	if (!enabled) {
+	if (!enabled || !Portability::Allow(Portability::Switch::IndirectInChain)) {
 		return false;
 	}
 	static FileSwitch off(KYTY_GETENV("KYTY_INDIRECT_IN_CHAIN_OFF_FILE"), "indirect-in-chain");
 	return !off.Exists();
+}
+
+// KYTY_THREADCOUNT_MERGE=1 (idle-01): the thread-count pass records on the chain handle (no
+// compute-chain flush before it) and its widened first barrier replaces the dispatch's
+// write-hazard barrier. KYTY_THREADCOUNT_MERGE_OFF_FILE: in-run A/B.
+static bool ThreadCountMergeOn() {
+	static const bool enabled = [] {
+		const char* text = KYTY_GETENV("KYTY_THREADCOUNT_MERGE");
+		return text != nullptr && text[0] == '1';
+	}();
+	if (!enabled || !Portability::Allow(Portability::Switch::ThreadCountMerge)) {
+		return false;
+	}
+	static FileSwitch off(KYTY_GETENV("KYTY_THREADCOUNT_MERGE_OFF_FILE"), "threadcount-merge");
+	return !off.Exists();
+}
+
+// KYTY_THREADCOUNT_BATCH=1 (cloud-21b rank 2): defer recording CommitBindings + dispatchIndirect for
+// consecutive chained thread-count indirect dispatches so all DispatchThreadGroups conversions run
+// first and the dispatches (e.g. 17x ba78160c, 17x 32fe50a1) launch back-to-back with no barriers
+// between them. KYTY_THREADCOUNT_BATCH_OFF_FILE: in-run A/B.
+static bool ThreadCountBatchEnabled() {
+	static const bool enabled = [] {
+		const char* text = KYTY_GETENV("KYTY_THREADCOUNT_BATCH");
+		return text != nullptr && text[0] == '1';
+	}();
+	return enabled;
+}
+
+// The in-game menu's switch (only while KYTY_THREADCOUNT_BATCH=1): off wins over the A/B file.
+static std::atomic<bool> g_tcbatch_menu_off {false};
+
+bool ThreadCountBatchAvailable() noexcept {
+	return ThreadCountBatchEnabled();
+}
+
+bool ThreadCountBatchMenuOn() noexcept {
+	return ThreadCountBatchEnabled() && !g_tcbatch_menu_off.load(std::memory_order_acquire);
+}
+
+void SetThreadCountBatchMenuOn(bool on) noexcept {
+	g_tcbatch_menu_off.store(!on, std::memory_order_release);
+	std::printf("menu: thread-count batch %s\n", on ? "on" : "off");
+	std::fflush(stdout);
+}
+
+static bool ThreadCountBatchOn() {
+	if (!ThreadCountBatchMenuOn()) {
+		return false;
+	}
+	static FileSwitch off(KYTY_GETENV("KYTY_THREADCOUNT_BATCH_OFF_FILE"), "threadcount-batch");
+	return !off.Exists();
+}
+
+// KYTY_THREADCOUNT_BARRIER_COALESCE=1 (cloud-26): inside a deferred thread-count batch, emit the
+// pre-conversion barrier only on the first conversion and one shared post-conversion barrier at
+// FlushDeferredThreadCountDispatches instead of 2 barriers per conversion.
+static bool ThreadCountBarrierCoalesceOn() {
+	static const bool enabled = [] {
+		const char* text = KYTY_GETENV("KYTY_THREADCOUNT_BARRIER_COALESCE");
+		const bool  on   = text != nullptr && text[0] == '1';
+		if (on) {
+			std::printf("threadcount-barrier-coalesce: ON (KYTY_THREADCOUNT_BARRIER_COALESCE=1)\n");
+			std::fflush(stdout);
+		}
+		return on;
+	}();
+	return enabled;
+}
+
+// cloud-21c: why deferred thread-count dispatches were flushed, printed every 50000 indirect
+// dispatches while KYTY_THREADCOUNT_BATCH=1 (render thread only).
+enum class TcFlushReason : uint8_t {
+	Handle,
+	Direct,
+	NonThreadCount,
+	ArgsOverlap,
+	Untracked,
+	GuestFlush,
+	Other,
+	Count,
+};
+
+struct TcBatchStats {
+	uint64_t                                                         total                  = 0;
+	uint64_t                                                         deferred               = 0;
+	uint64_t                                                         not_deferred_untracked = 0;
+	std::array<uint64_t, static_cast<size_t>(TcFlushReason::Count)> flushes {};
+};
+static TcBatchStats g_tc_batch_stats;
+
+// Per shader: what happened to its thread-count dispatches ("deferred", or why not), top 12 printed
+// with each threadcount-batch line as "threadcount-batch-shader: <hash> <outcome> <count>".
+static std::map<std::pair<uint64_t, uintptr_t>, uint64_t> g_tc_batch_outcomes;
+
+static void NoteTcBatchDispatch(bool deferred, bool not_deferred_untracked, uint64_t shader_hash,
+                                const char* outcome) {
+	static const bool configured = [] {
+		const char* text = KYTY_GETENV("KYTY_THREADCOUNT_BATCH");
+		return text != nullptr && text[0] == '1';
+	}();
+	if (!configured) {
+		return;
+	}
+	g_tc_batch_stats.total++;
+	if (outcome != nullptr) {
+		g_tc_batch_outcomes[{shader_hash, reinterpret_cast<uintptr_t>(outcome)}]++;
+	}
+	g_tc_batch_stats.deferred += deferred ? 1u : 0u;
+	g_tc_batch_stats.not_deferred_untracked += not_deferred_untracked ? 1u : 0u;
+	if (g_tc_batch_stats.total % 50000u == 0u) {
+		const auto&    f     = g_tc_batch_stats.flushes;
+		const uint64_t total = f[0] + f[1] + f[2] + f[3] + f[4] + f[5] + f[6];
+		std::printf("threadcount-batch: deferred %" PRIu64 " of %" PRIu64
+		            " indirect dispatches (not deferred untracked %" PRIu64 "); flushes %" PRIu64
+		            " (handle %" PRIu64 ", direct %" PRIu64 ", non-tc %" PRIu64 ", args-overlap %" PRIu64
+		            ", untracked %" PRIu64 ", guest-flush %" PRIu64 ", other %" PRIu64 ")\n",
+		            g_tc_batch_stats.deferred, g_tc_batch_stats.total, g_tc_batch_stats.not_deferred_untracked,
+		            total, f[static_cast<size_t>(TcFlushReason::Handle)],
+		            f[static_cast<size_t>(TcFlushReason::Direct)],
+		            f[static_cast<size_t>(TcFlushReason::NonThreadCount)],
+		            f[static_cast<size_t>(TcFlushReason::ArgsOverlap)],
+		            f[static_cast<size_t>(TcFlushReason::Untracked)],
+		            f[static_cast<size_t>(TcFlushReason::GuestFlush)],
+		            f[static_cast<size_t>(TcFlushReason::Other)]);
+		std::vector<std::pair<uint64_t, std::pair<uint64_t, uintptr_t>>> top;
+		for (const auto& [key, count]: g_tc_batch_outcomes) {
+			top.emplace_back(count, key);
+		}
+		std::sort(top.begin(), top.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
+		for (size_t i = 0; i < top.size() && i < 12; i++) {
+			std::printf("threadcount-batch-shader: %016" PRIx64 " %s %" PRIu64 "\n", top[i].second.first,
+			            reinterpret_cast<const char*>(top[i].second.second), top[i].first);
+		}
+		std::fflush(stdout);
+		g_tc_batch_stats = {};
+		g_tc_batch_outcomes.clear();
+	}
+}
+
+struct DeferredTcBatch {
+	const CommandBuffer*                       owner             = nullptr;
+	bool                                       flushing          = false;
+	bool                                       need_post_barrier = false;
+	bool                                       post_with_extent  = false;
+	std::vector<std::pair<uint64_t, uint64_t>> writes;
+	std::vector<Common::UniqueFunction<void>>  items;
+
+	[[nodiscard]] bool OverlapsWrite(uint64_t addr, uint64_t size) const noexcept {
+		const uint64_t end = addr + size;
+		for (const auto& [b, e]: writes) {
+			if (b < end && addr < e) {
+				return true;
+			}
+		}
+		return false;
+	}
+};
+static DeferredTcBatch g_deferred_tc_batch;
+
+static void FlushDeferredThreadCountDispatches(const CommandBuffer& buffer, TcFlushReason reason) {
+	if (g_deferred_tc_batch.flushing || g_deferred_tc_batch.items.empty() ||
+	    g_deferred_tc_batch.owner != &buffer) {
+		return;
+	}
+	g_tc_batch_stats.flushes[static_cast<size_t>(reason)]++;
+	g_deferred_tc_batch.flushing = true;
+	auto items                   = std::move(g_deferred_tc_batch.items);
+	const bool emit_post         = g_deferred_tc_batch.need_post_barrier;
+	const bool post_extent       = g_deferred_tc_batch.post_with_extent;
+	g_deferred_tc_batch.items.clear();
+	g_deferred_tc_batch.writes.clear();
+	g_deferred_tc_batch.owner = nullptr;
+	g_deferred_tc_batch.need_post_barrier = false;
+	g_deferred_tc_batch.post_with_extent  = false;
+	if (emit_post) {
+		DispatchThreadGroups::RecordPostBarrier(buffer.ChainHandle(), true, post_extent);
+	}
+	for (auto& fn: items) {
+		fn();
+	}
+	g_deferred_tc_batch.flushing = false;
+}
+
+void FlushDeferredThreadCountDispatches(const CommandBuffer& buffer) {
+	FlushDeferredThreadCountDispatches(buffer, TcFlushReason::Handle);
+}
+
+// cloud-21c: every guest range a deferred thread-count dispatch may write (host-evaluated linear
+// buffers and resolved storage images, resolved as ChainDeps does). False when the shader can write
+// memory the host cannot place (address writes, DMA, indirect-root or swizzled buffers, GDS,
+// bindless or unresolved storage images, mismatched buffer counts): such a dispatch is not deferred.
+// KYTY_THREADCOUNT_BATCH_TRUST_CHAIN=1: shaders whose writes the host cannot place (raw addresses,
+// DMA, ...: ba78160c and 32fe50a1, the 17x chains) are deferred too; their placeable writes still
+// count for the args-overlap check. On the console the command processor reads a dispatch's
+// arguments without waiting for the dispatches before it, so a guest never lets one dispatch of a chain
+// write a later one's arguments: it ends the chain first (flush or wait), and every chain end flushes
+// the batch (guest-flush / Handle() / DispatchDirect / non-thread-count dispatch in the gate below).
+static bool ThreadCountBatchTrustChain() {
+	static const bool enabled = [] {
+		const char* text = KYTY_GETENV("KYTY_THREADCOUNT_BATCH_TRUST_CHAIN");
+		return text != nullptr && text[0] == '1';
+	}();
+	return enabled;
+}
+
+static bool CollectDeferredTcWrites(RenderContext& context, const ShaderStageRuntime& runtime,
+                                    const PreparedBindings&                     bindings,
+                                    std::vector<std::pair<uint64_t, uint64_t>>& out_writes,
+                                    const char**                                why) {
+	const auto& program   = *runtime.program;
+	const auto& resources = *runtime.resources;
+	*why = program.has_address_writes                                   ? "untracked:address-writes"
+	       : program.info.uses_dma                                      ? "untracked:dma"
+	       : resources.buffers.size() != program.info.buffers.size()    ? "untracked:buffer-count"
+	       : bindings.gds.buffer != nullptr                              ? "untracked:gds"
+	       : !bindings.bindless_images.empty()                           ? "untracked:bindless"
+	                                                                     : nullptr;
+	if (*why != nullptr) {
+		return false;
+	}
+	for (size_t i = 0; i < program.info.buffers.size(); i++) {
+		const auto& info = program.info.buffers[i];
+		if (!info.written) {
+			continue;
+		}
+		if (info.indirect_root != ShaderRecompiler::IR::BufferResource::NoIndirectBuffer) {
+			*why = "untracked:indirect-root";
+			return false;
+		}
+		const auto desc = DecodeNativeDescriptor<ShaderBufferResource>(resources.buffers[i]);
+		if (desc.SwizzleEnabled()) {
+			*why = "untracked:swizzled";
+			return false;
+		}
+		if (const uint64_t base = desc.Base48(), sz = desc.GetSize(); base != 0 && sz != 0) {
+			out_writes.emplace_back(base, base + sz);
+		}
+	}
+	auto& cache = context.GetTextureCache();
+	for (size_t i = 0; i < program.info.images.size(); i++) {
+		const auto& image = program.info.images[i];
+		if (!image.written || image.resource_class != ShaderRecompiler::IR::ImageResourceClass::Storage) {
+			continue;
+		}
+		if (i >= bindings.image_sources.size()) {
+			*why = "untracked:image-no-source";
+			return false;
+		}
+		const auto& source = bindings.image_sources[i];
+		if (source.null_image) {
+			continue;
+		}
+		const ImageId id = source.found ? source.found
+		                   : i < bindings.images.size() ? bindings.images[i].image_id
+		                                                : ImageId {};
+		if (!id) {
+			*why = "untracked:image-no-id";
+			return false;
+		}
+		const auto* cached = cache.PeekImage(id);
+		if (cached == nullptr || cached->info.data.address == 0 || cached->info.data.size == 0) {
+			*why = "untracked:image-not-cached";
+			return false;
+		}
+		out_writes.emplace_back(cached->info.data.address, cached->info.data.address + cached->info.data.size);
+	}
+	return true;
 }
 
 // Why indirect dispatches kept their argument barrier (KYTY_INDIRECT_IN_CHAIN), printed every 50000.
@@ -1233,6 +1732,162 @@ static void NoteChainWrites(const CommandBuffer& buffer, const ShaderStageRuntim
 		}
 	}
 	g_chain_unplaced_writes += unplaced ? 1u : 0u;
+}
+
+// KYTY_CHAIN_DEPS: what a chained dispatch reads and writes, as guest ranges of its host-evaluated
+// buffer descriptors (plus `args` for an indirect dispatch). Before a dispatch after a deferred guest
+// flush (CommandBuffer::DeferGuestFlush) records anything, the pending barrier is recorded if it
+// accesses memory the host cannot place or overlaps the accesses before that flush.
+// KYTY_DEBUG_CHAIN_DEPS_STATS=1 (with KYTY_CHAIN_DEPS): every 5 s, why dispatches could not be
+// placed (by reason, and the 6 shaders behind most of them). An unplaced dispatch keeps every
+// guest flush of its chain a full barrier (85% of the compute-chain flushes, fight 2026-12-05).
+static void NoteChainDepsReason(const char* reason, uint64_t shader) {
+	static const bool enabled = KYTY_GETENV("KYTY_DEBUG_CHAIN_DEPS_STATS") != nullptr;
+	if (!enabled) [[likely]] {
+		return;
+	}
+	static std::map<std::string, uint64_t>                       reasons;
+	static std::map<std::pair<std::string, uint64_t>, uint64_t> shaders;
+	static auto                                                  start = std::chrono::steady_clock::now();
+	reasons[reason != nullptr ? reason : "placed"]++;
+	if (reason != nullptr) {
+		shaders[{reason, shader}]++;
+	}
+	if (std::chrono::steady_clock::now() - start < std::chrono::seconds(5)) {
+		return;
+	}
+	std::string line = "chain-deps 5 s:";
+	for (const auto& [name, n]: reasons) {
+		line += fmt::format(" {}={}", name, n);
+	}
+	std::vector<std::pair<uint64_t, std::pair<std::string, uint64_t>>> top;
+	for (const auto& [key, n]: shaders) {
+		top.push_back({n, key});
+	}
+	std::sort(top.rbegin(), top.rend());
+	for (size_t i = 0; i < top.size() && i < 6; i++) {
+		line += fmt::format(" | {}:{:016x}={}", top[i].second.first, top[i].second.second, top[i].first);
+	}
+	std::printf("%s\n", line.c_str());
+	std::fflush(stdout);
+	reasons.clear();
+	shaders.clear();
+	start = std::chrono::steady_clock::now();
+}
+
+static void ChainDeps(const CommandBuffer& buffer, const ShaderStageRuntime& runtime,
+                      const PreparedBindings& bindings, uint64_t args_addr = 0) {
+	static const bool configured = [] {
+		const char* text = KYTY_GETENV("KYTY_CHAIN_DEPS");
+		return text == nullptr || text[0] != '0';
+	}();
+	if (!configured) {
+		return;
+	}
+	if (!CommandBuffer::ChainDepsEnabled()) {
+		// The in-run A/B is off: a flush deferred before the switch is recorded now, and the chain
+		// is not tracked (no deferral until the next one).
+		if (buffer.ChainDeferred()) {
+			(void)buffer.Handle();
+		}
+		buffer.NoteChainAccesses({}, true);
+		return;
+	}
+	const auto& program   = *runtime.program;
+	const auto& resources = *runtime.resources;
+	// KYTY_CHAIN_DEPS_IMAGES=1 (default on): images are placed by the guest range of the cached
+	// image each binding resolved to (storage writes no longer make the chain unplaced; every read
+	// counts too). Bindless images still do.
+	static const bool images_placed = [] {
+		const char* text = KYTY_GETENV("KYTY_CHAIN_DEPS_IMAGES");
+		return text == nullptr || text[0] != '0';
+	}();
+	const bool storage_writes =
+	    std::any_of(program.info.images.begin(), program.info.images.end(), [](const auto& image) {
+		    return image.written && image.resource_class == ShaderRecompiler::IR::ImageResourceClass::Storage;
+	    });
+	// The first reason the dispatch cannot be placed, for KYTY_DEBUG_CHAIN_DEPS_STATS.
+	// GDS is a single 64 KiB host buffer outside the 48-bit guest VA space, placed below as a
+	// synthetic range so non-GDS dispatches can skip flushes while GDS-to-GDS still conflicts.
+	const char* reason = program.has_address_writes                            ? "address-writes"
+	                     : program.info.uses_dma                               ? "dma"
+	                     : bindings.shared_memory.buffer != nullptr            ? "shared-memory"
+	                     : resources.buffers.size() != program.info.buffers.size() ? "buffer-count"
+	                     : storage_writes && !images_placed                    ? "storage-image"
+	                     : images_placed && !bindings.bindless_images.empty()  ? "bindless"
+	                                                                           : nullptr;
+	thread_local std::vector<CommandBuffer::ChainRange> ranges;
+	ranges.clear();
+	if (bindings.gds.buffer != nullptr) {
+		constexpr uint64_t kGdsSyntheticBase = 0xFFFF000000000000ULL;
+		constexpr uint64_t kGdsSyntheticSize = 65536ULL;
+		ranges.push_back({kGdsSyntheticBase, kGdsSyntheticBase + kGdsSyntheticSize, true});
+	}
+	if (args_addr != 0) {
+		ranges.push_back({args_addr, args_addr + sizeof(vk::DispatchIndirectCommand), false});
+	}
+	const auto count = std::min(program.info.buffers.size(), resources.buffers.size());
+	for (size_t i = 0; i < count && reason == nullptr; i++) {
+		const auto& info = program.info.buffers[i];
+		if (!info.read && !info.written) {
+			continue;
+		}
+		const auto descriptor = DecodeNativeDescriptor<ShaderBufferResource>(resources.buffers[i]);
+		if (info.indirect_root != ShaderRecompiler::IR::BufferResource::NoIndirectBuffer) {
+			reason = "indirect-buffer";
+			break;
+		}
+		if (descriptor.SwizzleEnabled()) {
+			reason = "swizzled-buffer";
+			break;
+		}
+		const uint64_t base = descriptor.Base48();
+		const uint64_t size = descriptor.GetSize();
+		if (base != 0 && size != 0) {
+			ranges.push_back({base, base + size, info.written});
+		}
+	}
+	if (images_placed && reason == nullptr) {
+		auto& cache = buffer.GetContext().GetTextureCache();
+		for (size_t i = 0; i < program.info.images.size(); i++) {
+			const auto& image = program.info.images[i];
+			if (i >= bindings.image_sources.size()) {
+				reason = "image-unresolved";
+				break;
+			}
+			const auto& source = bindings.image_sources[i];
+			if (source.null_image) {
+				continue;
+			}
+			// The image the binding holds when the lookup memo is empty (storage images bound
+			// directly: 5429ea1e, 0df40019 and 3a4e5bbe were ~95% of the unresolved, 2026-12-06).
+			const ImageId id = source.found ? source.found
+			                   : i < bindings.images.size() ? bindings.images[i].image_id
+			                                                : ImageId {};
+			if (!id) {
+				reason = "image-unresolved";
+				break;
+			}
+			// PeekImage: between PrepareBindings and CommitBindings an image can be replaced and freed
+			// (Nsight fight 20261206_003049: GetImage on a freed id); a freed one counts as unresolved.
+			const auto* cached = cache.PeekImage(id);
+			if (cached == nullptr || cached->info.data.address == 0 || cached->info.data.size == 0) {
+				reason = "image-unresolved";
+				break;
+			}
+			const auto& data = cached->info.data;
+			ranges.push_back({data.address, data.address + data.size,
+			                  image.written && image.resource_class == ShaderRecompiler::IR::ImageResourceClass::Storage});
+		}
+	}
+	const bool unplaced = reason != nullptr;
+	NoteChainDepsReason(reason, program.shader_hash);
+	if (buffer.ChainDeferred() && (unplaced || buffer.ChainDepsConflict(ranges))) {
+		DrainStats::NoteBarrier(unplaced ? "compute-chain flush after deferral (unplaced)"
+		                                 : "compute-chain flush after deferral (overlap)");
+		(void)buffer.Handle();
+	}
+	buffer.NoteChainAccesses(ranges, unplaced);
 }
 
 // KYTY_DEBUG_DISPATCH_BINDINGS=1: for the dispatches of the shaders at the early device losses in
@@ -1309,6 +1964,70 @@ static void LogDispatchBindings(RenderContext& context,
 		}
 	}
 	std::fflush(stdout);
+}
+
+// KYTY_ASYNC_QUEUE=1: the dispatches that may run on the async queue (CommandScheduler::
+// BeginAsyncSlice), KYTY_ASYNC_QUEUE_SHADERS: hex hash prefixes separated by commas (default the
+// cloth solver 11699e14, one workgroup per dispatch); "ring" adds every dispatch of a guest
+// asynchronous compute ring.
+static bool AsyncQueueListed(uint64_t hash) {
+	static const std::vector<std::string> list = [] {
+		std::vector<std::string> prefixes;
+		const char*              text = KYTY_GETENV("KYTY_ASYNC_QUEUE_SHADERS");
+		for (std::string_view rest = text != nullptr ? text : "11699e14"; !rest.empty();) {
+			const auto comma = rest.find(',');
+			if (comma != 0) {
+				prefixes.emplace_back(rest.substr(0, comma));
+			}
+			rest = comma == std::string_view::npos ? std::string_view {} : rest.substr(comma + 1);
+		}
+		return prefixes;
+	}();
+	const auto hex = fmt::format("{:016x}", hash);
+	return std::ranges::any_of(list, [&](const std::string& prefix) {
+		return prefix == "ring" ? DrainStats::t_async_compute : hex.starts_with(prefix);
+	});
+}
+
+// Why a listed dispatch must stay on the graphics queue, or null. The async queue takes only a
+// dispatch whose every memory access is one of its bound buffer ranges: the scheduler then knows
+// each range the async queue may still be using (CommandScheduler::AsyncCheck). Images (layouts
+// and caches are per queue in effect), memory by address (DMA, bindless, GPU-selected V#s, table
+// mode, dirty-track bitmaps), GDS and the shared LDS spill buffer (used by every dispatch) do not
+// qualify.
+static const char* AsyncQueueRefusal(const ShaderStageRuntime& stage, const PreparedBindings& bindings,
+                                     const PipelineCache::Pipeline& pipeline) {
+	const auto& program   = *stage.program;
+	const auto& resources = *stage.resources;
+	if (!program.info.images.empty()) {
+		return "images";
+	}
+	if (program.info.uses_dma || program.has_address_writes || pipeline.uses_bindless ||
+	    program.bindings.table) {
+		return "by-address";
+	}
+	if (resources.buffers.size() != program.info.buffers.size() ||
+	    bindings.buffers.size() != program.info.buffers.size() ||
+	    std::ranges::any_of(program.info.buffers, [](const auto& info) {
+		    return info.indirect_root != ShaderRecompiler::IR::BufferResource::NoIndirectBuffer;
+	    })) {
+		return "unplaced";
+	}
+	if (bindings.gds.buffer || bindings.shared_memory.buffer) {
+		return "gds-or-lds";
+	}
+	// KYTY_GPU_DIRTY_TRACK: a nonzero entry address means the stores mark image bitmaps.
+	if (program.bindings.track) {
+		const auto dword = program.bindings.TrackDword();
+		if (dword + 1 >= bindings.shader_data.size() ||
+		    (bindings.shader_data[dword] | bindings.shader_data[dword + 1]) != 0) {
+			return "dirty-track";
+		}
+	}
+	if (DebugFullBarriers()) {
+		return "full-barriers";
+	}
+	return nullptr;
 }
 
 bool RenderExecutor::DispatchDirect(uint64_t submit_id, CommandBuffer& buffer,
@@ -1814,12 +2533,41 @@ bool RenderExecutor::DispatchDirect(uint64_t submit_id, CommandBuffer& buffer,
 		                  m_context.GetCommandScheduler().CurrentTick());
 	}
 
+	// KYTY_ASYNC_QUEUE: everything the preparation recorded (uploads, copies) stays in the graphics
+	// buffer, which the async buffer waits for; the async buffer gets only the bindings and the
+	// dispatch. The slice ends when this function returns.
+	auto& scheduler = m_context.GetCommandScheduler();
+	struct AsyncSlice {
+		CommandScheduler* scheduler = nullptr;
+		~AsyncSlice() {
+			if (scheduler != nullptr) {
+				scheduler->EndAsyncSlice();
+			}
+		}
+	} async_slice;
+	if (scheduler.AsyncQueueEnabled() && AsyncQueueListed(program.shader_hash)) [[unlikely]] {
+		if (const char* refusal = AsyncQueueRefusal(input_info.stage, bindings, pipeline)) {
+			scheduler.NoteAsyncRefusal(refusal, program.shader_hash);
+		} else {
+			scheduler.BeginAsyncSlice();
+			async_slice.scheduler = &scheduler;
+			for (size_t i = 0; i < bindings.buffers.size(); i++) {
+				const auto& info = bindings.buffers[i];
+				scheduler.AsyncBindBuffer(info.buffer, info.offset, info.range,
+				                          program.info.buffers[i].written);
+			}
+		}
+	}
+	FlushDeferredThreadCountDispatches(buffer, TcFlushReason::Direct);
+	ChainDeps(buffer, input_info.stage, bindings);
 	// The large shared memory buffer is reused by every dispatch: no chaining past one.
 	const bool chain = ComputeChainEnabled() && bindings.shared_memory.buffer == nullptr;
 	auto              vk_buffer        = chain ? buffer.ChainHandle() : buffer.Handle();
 	PreparedBindings* descriptor_stage = &bindings;
+	t_transit_in_chain = chain && buffer.ComputeChainPending(); // Image::Transit, KYTY_CHAIN_IMAGE_SKIP
 	CommitBindings(buffer, vk::PipelineBindPoint::eCompute, pipeline,
 	               std::span {&descriptor_stage, 1u}, chain);
+	t_transit_in_chain = false;
 	if (DispatchBindingsEnabled()) [[unlikely]] {
 		LogDispatchBindings(m_context, program, bindings);
 	}
@@ -1841,9 +2589,14 @@ bool RenderExecutor::DispatchDirect(uint64_t submit_id, CommandBuffer& buffer,
 				const auto& info   = bindings.buffers[i];
 				const auto  source = i < bindings.buffer_sources.size() ? bindings.buffer_sources[i]
 				                                                       : PreparedBindings::BufferSource {};
-				text += fmt::format("  [{}] handle={} offset=0x{:x} range=0x{:x} guest=0x{:x}+0x{:x}\n", i,
+				auto&       cache  = m_context.GetBufferCache();
+				const char* memory = "copy";
+				if (cache.IsBufferHandle(source.id, info.buffer)) {
+					memory = cache.GetBuffer(source.id).IsDeviceLocal() ? "vram" : "SYSTEM-RAM";
+				}
+				text += fmt::format("  [{}] handle={} offset=0x{:x} range=0x{:x} guest=0x{:x}+0x{:x} mem={}\n", i,
 				                    info.buffer ? "set" : "NULL", info.offset, info.range, source.address,
-				                    source.size);
+				                    source.size, memory);
 			}
 			std::fwrite(text.data(), 1, text.size(), stdout);
 			std::fflush(stdout);
@@ -1864,10 +2617,17 @@ bool RenderExecutor::DispatchDirect(uint64_t submit_id, CommandBuffer& buffer,
 		                           ShaderRecompiler::IR::ImageResourceClass::Storage;
 	                }) ||
 	    has_storage_writes;
-	if (has_storage_writes && !continues_chain) {
+	// cloud-21b: inside an async slice (possibly a compute-only queue family) the cross-queue
+	// semaphores already order the work; graphics-stage barriers there are invalid
+	// (VUID-vkCmdPipelineBarrier-srcStageMask-04094 / dstStageMask-04095).
+	const bool recording_async = scheduler.RecordingAsync();
+	if (has_storage_writes && !continues_chain && !recording_async) {
 		// A host fence used to serialize every dispatch. Preserve its read-before-write ordering
 		// while allowing the queue to execute asynchronously.
+		DrainStats::NoteBarrier("dispatch write-hazard", vk::PipelineStageFlagBits::eAllCommands,
+		                        vk::PipelineStageFlagBits::eComputeShader);
 		ShaderWriteHazardBarrier(vk_buffer, vk::PipelineStageFlagBits::eComputeShader);
+		buffer.MarkChainFenced();
 	}
 	if (DebugFullBarriers()) [[unlikely]] {
 		m_context.GetCommandScheduler().EndRendering();
@@ -1882,10 +2642,14 @@ bool RenderExecutor::DispatchDirect(uint64_t submit_id, CommandBuffer& buffer,
 	Common::DebugCounters::Add(Common::DebugCounters::Counter::Dispatches);
 
 	// The removed host fence also ordered read-only dispatches before later writers.
-	if (chain) {
+	// An async slice ends right after this dispatch with a semaphore signal (SubmitToQueues).
+	if (recording_async) {
+	} else if (chain) {
 		buffer.ContinueComputeChain();
 		NoteChainWrites(buffer, input_info.stage);
 	} else {
+		DrainStats::NoteBarrier("dispatch access (unchained)", vk::PipelineStageFlagBits::eComputeShader,
+		                        vk::PipelineStageFlagBits::eAllCommands);
 		ShaderAccessBarrier(vk_buffer, vk::PipelineStageFlagBits::eComputeShader);
 	}
 	m_context.GetBufferCache().OnCommandRecorded();
@@ -2044,6 +2808,54 @@ bool RenderExecutor::DispatchIndirect(uint64_t submit_id, CommandBuffer& buffer,
 	    args_addr, sizeof(vk::DispatchIndirectCommand), false);
 	EXIT_IF(args_buffer == nullptr || (args_offset & 3u) != 0);
 	RebindBuffers(bindings);
+	// cloud-21c: decide whether this dispatch may be deferred BEFORE its thread-count conversion is
+	// recorded, and flush earlier deferred dispatches first whenever it may not (a conversion or a
+	// non-deferred dispatch must never run ahead of them: the 430 ms stalls of 2026-12-07).
+	const bool tcbatch_on          = ThreadCountBatchOn();
+	const bool thread_count_merged = thread_dimensions && ThreadCountMergeOn() && ComputeChainEnabled();
+	const bool chain_candidate     = ComputeChainEnabled() && bindings.shared_memory.buffer == nullptr;
+	const bool may_try_defer       = thread_count_merged && chain_candidate && tcbatch_on &&
+	                           !DispatchBindingsEnabled() && !DebugFullBarriers() && LaterAccessEnabled() &&
+	                           input_info.stage.resources->specialization_reads.empty();
+	thread_local std::vector<std::pair<uint64_t, uint64_t>> tc_writes;
+	tc_writes.clear();
+	const char* tc_why = nullptr;
+	const bool  writes_tracked =
+	    !may_try_defer || CollectDeferredTcWrites(m_context, input_info.stage, bindings, tc_writes, &tc_why);
+	const bool trusted   = may_try_defer && !writes_tracked && ThreadCountBatchTrustChain();
+	const bool can_defer = may_try_defer && (writes_tracked || trusted);
+	// What happened to this thread-count dispatch, for the threadcount-batch-shader lines.
+	const char* tc_outcome = !thread_dimensions                                               ? nullptr
+	                         : !tcbatch_on                                                     ? "off"
+	                         : !thread_count_merged                                            ? "not:no-merge"
+	                         : !chain_candidate                                                ? "not:shared-memory"
+	                         : !input_info.stage.resources->specialization_reads.empty()       ? "not:spec-reads"
+	                         : !may_try_defer                                                  ? "not:debug-switch"
+	                         : trusted         ? "deferred:trusted-untracked"
+	                         : !writes_tracked ? (tc_why != nullptr ? tc_why : "untracked:?")
+	                                           : "deferred";
+	if (!g_deferred_tc_batch.items.empty() && g_deferred_tc_batch.owner != &buffer) {
+		FlushDeferredThreadCountDispatches(*g_deferred_tc_batch.owner, TcFlushReason::Other);
+	}
+	if (!thread_dimensions) {
+		FlushDeferredThreadCountDispatches(buffer, TcFlushReason::NonThreadCount);
+	} else if (!tcbatch_on) {
+		FlushDeferredThreadCountDispatches(buffer, TcFlushReason::Other);
+	} else if (!writes_tracked && !trusted) {
+		FlushDeferredThreadCountDispatches(buffer, TcFlushReason::Untracked);
+	} else if (!can_defer) {
+		FlushDeferredThreadCountDispatches(buffer, TcFlushReason::Other);
+	} else if (buffer.ChainDeferred()) {
+		FlushDeferredThreadCountDispatches(buffer, TcFlushReason::GuestFlush);
+	} else if (g_deferred_tc_batch.OverlapsWrite(args_addr, sizeof(vk::DispatchIndirectCommand))) {
+		FlushDeferredThreadCountDispatches(buffer, TcFlushReason::ArgsOverlap);
+	}
+	BdaCaptureState bda_capture {};
+	const bool capture_bda =
+	    ShouldCaptureBdaDispatch(program.shader_hash, bda_capture.dispatch_index);
+	const bool will_defer = can_defer && !capture_bda && ComputeChainEnabled() &&
+	                        bindings.shared_memory.buffer == nullptr;
+	const bool coalesce_tc = will_defer && ThreadCountBarrierCoalesceOn();
 	if (thread_dimensions) {
 		// The pass also writes the thread counts into the uploaded shader data, as DispatchDirect
 		// fills the dispatch thread extent (shader data with an extent is never push data).
@@ -2053,12 +2865,20 @@ bool RenderExecutor::DispatchIndirect(uint64_t submit_id, CommandBuffer& buffer,
 		        (program.bindings.UsesPushData() || bindings.shader_data_buffer.buffer == nullptr));
 		// Before the dispatch's bindings: the pass binds its own pipeline and pushed set. With
 		// KYTY_GPU_ZONES its GPU time is zone mesh-args, key 7d1.
-		GpuZones::Mark(buffer.Handle(), DrainStats::Zone::MeshArgs, 0x7d1);
-		m_dispatch_groups->Record(buffer.Handle(), *args_buffer, args_offset, records, groups_slot,
+		const auto tc_cmd = thread_count_merged ? buffer.ChainHandle() : buffer.Handle();
+		GpuZones::Mark(tc_cmd, DrainStats::Zone::MeshArgs, 0x7d1);
+		const bool emit_before = !coalesce_tc || g_deferred_tc_batch.items.empty();
+		const bool emit_after  = !coalesce_tc;
+		m_dispatch_groups->Record(tc_cmd, *args_buffer, args_offset, records, groups_slot,
 		                          {cs_regs.cs_regs.num_thread_x, cs_regs.cs_regs.num_thread_y,
 		                           cs_regs.cs_regs.num_thread_z},
 		                          with_extent ? bindings.shader_data_buffer : vk::DescriptorBufferInfo {},
-		                          extent_dword, LdsGroups(input_info, bindings), program.shader_hash);
+		                          extent_dword, LdsGroups(input_info, bindings), program.shader_hash,
+		                          thread_count_merged, emit_before, emit_after);
+		if (coalesce_tc) {
+			g_deferred_tc_batch.need_post_barrier = true;
+			g_deferred_tc_batch.post_with_extent  = g_deferred_tc_batch.post_with_extent || with_extent;
+		}
 	}
 	if (DrawResourcesEnabled()) [[unlikely]] {
 		PreparedBindings* const compute_stages[] {&bindings};
@@ -2066,26 +2886,85 @@ bool RenderExecutor::DispatchIndirect(uint64_t submit_id, CommandBuffer& buffer,
 		                  input_info.stage.program->shader_hash,
 		                  m_context.GetCommandScheduler().CurrentTick());
 	}
+	if (capture_bda) [[unlikely]] {
+		bda_capture.shader_hash = program.shader_hash;
+		BeginBdaCapture(m_context, bda_capture, *args_buffer, args_offset, records, groups_slot,
+		                bindings, thread_dimensions, cs_regs.cs_regs.num_thread_x,
+		                cs_regs.cs_regs.num_thread_y, cs_regs.cs_regs.num_thread_z);
+	}
+	auto& dispatch_buf = bda_capture.active ? m_context.GetCommandScheduler().Current() : buffer;
+	ChainDeps(dispatch_buf, input_info.stage, bindings, args_addr);
+	const bool chain = !bda_capture.active && ComputeChainEnabled() && bindings.shared_memory.buffer == nullptr;
+	// KYTY_THREADCOUNT_BATCH: record this dispatch later, together with the chain's other
+	// thread-count dispatches (FlushDeferredThreadCountDispatches; Handle() flushes first).
+	if (can_defer && chain) {
+		g_deferred_tc_batch.writes.insert(g_deferred_tc_batch.writes.end(), tc_writes.begin(), tc_writes.end());
+		g_deferred_tc_batch.owner = &dispatch_buf;
+		// The bindings point at input_info.stage (this function's local) and through it at the
+		// program cache's per-shader resource snapshot, which the shader's next dispatch overwrites
+		// (the crash of 2026-12-07: CommitBindings read a dead stage). The deferred dispatch owns
+		// copies of all three; heap-held so that moving the item keeps the pointers.
+		struct Saved {
+			ShaderRecompiler::IR::CompiledShaderInfo program;
+			ShaderRecompiler::IR::ResourceSnapshot   resources;
+			ShaderStageRuntime                       runtime;
+			PreparedBindings                         bindings;
+		};
+		auto saved               = std::make_unique<Saved>(Saved {*input_info.stage.program,
+		                                                          *input_info.stage.resources, {}, bindings});
+		saved->runtime           = {.program = &saved->program, .resources = &saved->resources};
+		saved->bindings.runtime  = &saved->runtime;
+		g_deferred_tc_batch.items.emplace_back(
+		    [this, &dispatch_buf, &pipeline, saved = std::move(saved),
+		     indirect_buf = records.Handle(), groups_slot, shader_hash = program.shader_hash,
+		     is_async = DrainStats::t_async_compute]() mutable {
+			    PreparedBindings* stage = &saved->bindings;
+			    t_transit_in_chain      = dispatch_buf.ComputeChainPending();
+			    CommitBindings(dispatch_buf, vk::PipelineBindPoint::eCompute, pipeline,
+			                   std::span {&stage, 1u}, true);
+			    t_transit_in_chain = false;
+			    const auto vk_buf  = dispatch_buf.ChainHandle();
+			    GpuZones::Mark(vk_buf,
+			                   is_async ? DrainStats::Zone::GameDispatchAsync
+			                            : DrainStats::Zone::GameDispatch,
+			                   shader_hash);
+			    vk_buf.bindPipeline(vk::PipelineBindPoint::eCompute, pipeline.pipeline);
+			    vk_buf.dispatchIndirect(indirect_buf, groups_slot);
+			    Common::DebugCounters::Add(Common::DebugCounters::Counter::Dispatches);
+		    });
+		dispatch_buf.ContinueComputeChain();
+		NoteChainWrites(dispatch_buf, input_info.stage);
+		m_context.GetBufferCache().OnCommandRecorded();
+		NoteTcBatchDispatch(true, false, program.shader_hash, tc_outcome);
+		ResetBindings();
+		return true;
+	}
+	NoteTcBatchDispatch(false, may_try_defer && !writes_tracked, program.shader_hash,
+	                    tc_outcome != nullptr && can_defer ? "not:bda-capture" : tc_outcome);
 	PreparedBindings* descriptor_stage = &bindings;
-	const bool chain = ComputeChainEnabled() && bindings.shared_memory.buffer == nullptr;
-	CommitBindings(buffer, vk::PipelineBindPoint::eCompute, pipeline,
+	t_transit_in_chain = chain && dispatch_buf.ComputeChainPending(); // Image::Transit, KYTY_CHAIN_IMAGE_SKIP
+	CommitBindings(dispatch_buf, vk::PipelineBindPoint::eCompute, pipeline,
 	               std::span {&descriptor_stage, 1u}, chain);
+	t_transit_in_chain = false;
 	if (DispatchBindingsEnabled()) [[unlikely]] {
 		LogDispatchBindings(m_context, program, bindings);
 	}
-	const bool continues_chain = chain && buffer.ComputeChainPending();
+	const bool continues_chain = chain && dispatch_buf.ComputeChainPending();
 	if (chain) {
 		NoteComputeChain(continues_chain);
 	}
-	const auto vk_buffer = chain ? buffer.ChainHandle() : buffer.Handle();
+	const auto vk_buffer = chain ? dispatch_buf.ChainHandle() : dispatch_buf.Handle();
 	const bool has_storage_writes = bindings.shared_memory.buffer != nullptr ||
 	    HasShaderBufferWrites(input_info.stage) ||
 	    std::any_of(program.info.images.begin(), program.info.images.end(), [](const auto& image) {
 		    return image.written && image.resource_class ==
 		                                ShaderRecompiler::IR::ImageResourceClass::Storage;
 	    });
-	if (has_storage_writes && !continues_chain) {
+	if (has_storage_writes && !continues_chain && !thread_count_merged) {
+		DrainStats::NoteBarrier("dispatch write-hazard", vk::PipelineStageFlagBits::eAllCommands,
+		                        vk::PipelineStageFlagBits::eComputeShader);
 		ShaderWriteHazardBarrier(vk_buffer, vk::PipelineStageFlagBits::eComputeShader);
+		buffer.MarkChainFenced();
 	}
 	// The dispatch reads its group counts from the conversion pass's slot when the arguments are
 	// thread counts; the pass's own barrier already made them visible to indirect reads. With
@@ -2109,12 +2988,14 @@ bool RenderExecutor::DispatchIndirect(uint64_t submit_id, CommandBuffer& buffer,
 		                              : vk::AccessFlagBits::eShaderWrite |
 		                                    vk::AccessFlagBits::eTransferWrite;
 		barrier.dstAccessMask = vk::AccessFlagBits::eIndirectCommandRead;
-		vk_buffer.pipelineBarrier(later ? vk::PipelineStageFlags {vk::PipelineStageFlagBits::eAllCommands}
-		                                : vk::PipelineStageFlagBits::eAllGraphics |
-		                                      vk::PipelineStageFlagBits::eComputeShader |
-		                                      vk::PipelineStageFlagBits::eTransfer,
-		                          vk::PipelineStageFlagBits::eDrawIndirect, {},
-		                          1, &barrier, 0, nullptr, 0, nullptr);
+		const auto source_stages = later ? vk::PipelineStageFlags {vk::PipelineStageFlagBits::eAllCommands}
+		                                 : vk::PipelineStageFlagBits::eAllGraphics |
+		                                       vk::PipelineStageFlagBits::eComputeShader |
+		                                       vk::PipelineStageFlagBits::eTransfer;
+		DrainStats::NoteBarrier("dispatch-indirect args", source_stages,
+		                        vk::PipelineStageFlagBits::eDrawIndirect);
+		vk_buffer.pipelineBarrier(source_stages, vk::PipelineStageFlagBits::eDrawIndirect, {}, 1,
+		                          &barrier, 0, nullptr, 0, nullptr);
 		// Only a chain keeps the mark: a dispatch outside it leaves no pending barrier, so the
 		// game's next flush point would not end the mark.
 		if (chain) {
@@ -2140,9 +3021,14 @@ bool RenderExecutor::DispatchIndirect(uint64_t submit_id, CommandBuffer& buffer,
 		buffer.ContinueComputeChain();
 		NoteChainWrites(buffer, input_info.stage);
 	} else {
+		DrainStats::NoteBarrier("dispatch access (unchained)", vk::PipelineStageFlagBits::eComputeShader,
+		                        vk::PipelineStageFlagBits::eAllCommands);
 		ShaderAccessBarrier(vk_buffer, vk::PipelineStageFlagBits::eComputeShader);
 	}
 	m_context.GetBufferCache().OnCommandRecorded();
+	if (bda_capture.active) [[unlikely]] {
+		FinishBdaCapture(m_context, bda_capture);
+	}
 	// KYTY_DEBUG_DUMP_AT_CS=<hash> (the title black tiles): the KYTY_DEBUG_DUMP_IMAGES list is written right
 	// after this shader's dispatch in filmed frames, while the game's reused memory still holds them.
 	static const std::vector<uint64_t> dump_at_cs = [] {

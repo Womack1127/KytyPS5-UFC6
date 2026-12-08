@@ -90,12 +90,20 @@ struct GraphicContext {
 	// ReadbackQueue). Buffers are then shared by both families (shared_queue_families).
 	uint32_t                           readback_family = static_cast<uint32_t>(-1);
 	vk::Queue                          readback_queue  = nullptr;
-	std::array<uint32_t, 2>            shared_queue_families {};
-	// Makes a buffer usable on both queues when the readback queue exists.
+	std::array<uint32_t, 3>            shared_queue_families {};
+	uint32_t                           shared_family_count = 1;
+	// KYTY_ASYNC_QUEUE=1: a queue for dispatches that may overlap the graphics queue, and one that
+	// only joins both into the render timeline (see CommandScheduler::QueueSubmit). Two queues of a
+	// compute-only family (NVIDIA overlaps compute with graphics only from such a queue), else
+	// queues 1 and 2 of the graphics family. Buffers are shared with that family (ShareBuffer).
+	uint32_t                           async_family = static_cast<uint32_t>(-1);
+	vk::Queue                          async_queue  = nullptr;
+	vk::Queue                          join_queue   = nullptr;
+	// Makes a buffer usable on every queue family in use (readback, async compute).
 	void ShareBuffer(vk::BufferCreateInfo& info) const noexcept {
-		if (readback_queue != nullptr) {
+		if (shared_family_count > 1) {
 			info.sharingMode           = vk::SharingMode::eConcurrent;
-			info.queueFamilyIndexCount = 2;
+			info.queueFamilyIndexCount = shared_family_count;
 			info.pQueueFamilyIndices   = shared_queue_families.data();
 		}
 	}

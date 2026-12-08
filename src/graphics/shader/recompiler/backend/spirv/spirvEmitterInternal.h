@@ -129,10 +129,15 @@ struct EmitterState {
 	uint32_t                                         lane_half               = 0;
 	// lane_count == 2: values equal in both wave halves, emitted once in half 0.
 	std::unordered_set<const IR::Inst*>              half_invariant;
+	// KYTY_UNIFORM_SCALARS: wave-uniform values re-read with OpGroupNonUniformBroadcastFirst
+	// right after their definition (SelectUniformPins).
+	std::unordered_set<const IR::Inst*>              uniform_pins;
 	uint32_t                                         storage_buffer_variable = 0;
 	uint32_t                                         storage_buffer_u8_variable = 0;
 	uint32_t                                         storage_buffer_u16_variable = 0;
 	uint32_t                                         storage_buffer_u64_variable = 0;
+	// IR::DescriptorBindingKind::UniformBuffers: constant reads of constant-only buffers.
+	uint32_t                                         uniform_buffer_variable = 0;
 	std::array<uint32_t, IR::ShaderInfo::MaxBuffers> memory_byte_offsets {};
 	// Table mode (IR::BindingLayout::table), read at entry (EmitTableEntries): the block's device
 	// address, each buffer's device address (u64) and byte range, and the last flattened-SRT
@@ -171,6 +176,8 @@ struct EmitterState {
 	std::unordered_set<const IR::Block*>*            wave_sync_blocks        = nullptr;
 	// Whether DS instructions write the LDS, which DS reads must then wait for in split waves.
 	bool                                             ds_writes_lds           = false;
+	// KYTY_LDS_WAIT_PRUNE=1: LdsWaitBarriers no DS access can race across (RedundantLdsWaits).
+	std::unordered_set<const IR::Inst*>              redundant_lds_waits;
 	uint32_t                                         bda_pagetable_variable  = 0;
 	uint32_t                                         fault_buffer_variable   = 0;
 	uint32_t                                         bda_pointer_function    = 0;
@@ -565,7 +572,12 @@ uint32_t StorageBufferPackedStride(const EmitterState& state, const IR::MemoryIn
 Prospero::BufferFormat StorageBufferFormat(const EmitterState& state, const IR::MemoryInfo& mem);
 uint32_t StorageBufferElementBits(const IR::Program& program, const IR::MemoryInfo& mem);
 
+struct MemoryResourceAccess;
+
 void EmitMemoryOffsets(EmitterState& state);
+uint32_t EmitMemoryByteOffset(EmitterState& state, uint32_t index);
+uint32_t EmitBufferDynamicStride(EmitterState& state, uint32_t buffer_resource);
+uint32_t EmitStorageArrayLength(EmitterState& state, const MemoryResourceAccess& access);
 
 // Decodes the shader-data format words of IR::GenericBufferFormat buffers at function entry.
 void EmitGenericBufferFormats(EmitterState& state);

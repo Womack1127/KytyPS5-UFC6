@@ -1,0 +1,82 @@
+--- a/src/graphics/shader/recompiler/ShaderRecompiler.cpp
++++ b/src/graphics/shader/recompiler/ShaderRecompiler.cpp
+@@ -26,11 +26,16 @@
+ #include <cstdio>
+ #include <cstdlib>
+ #include <cstring>
++#include <filesystem>
+ #include <fmt/format.h>
++#include <fstream>
++#include <iterator>
+ #include <map>
++#include <set>
+ #include <span>
+ #include <utility>
+ #include <vector>
++#include <xxhash.h>
+ 
+ namespace Libs::Graphics::ShaderRecompiler {
+ 
+@@ -613,6 +618,54 @@
+ 	return hashes.Contains(shader_hash);
+ }
+ 
++// KYTY_SHADER_REPLACE=<dir>: hand-written SPIR-V for guest shaders (off when unset).
++// <dir>\<shader hash>_<xxh3>.spv replaces the module only when the translation's own XXH3-64 (the
++// bench's spirv_xxh3 column) is <xxh3>: a replacement keeps that translation's descriptor bindings
++// and push-constant words, so any translator change leaves the translation in place (logged).
++static void ApplyShaderReplacement(uint64_t shader_hash, std::vector<uint32_t>& spirv) {
++	static const char* const dir_text = KYTY_GETENV("KYTY_SHADER_REPLACE");
++	if (dir_text == nullptr || *dir_text == 0) [[likely]] {
++		return;
++	}
++	// The shaders with any replacement file, to report a translation that has none.
++	static const std::set<uint64_t> listed = [] {
++		std::set<uint64_t> hashes;
++		std::error_code    error;
++		for (const auto& entry: std::filesystem::directory_iterator(dir_text, error)) {
++			const auto name = entry.path().filename().string();
++			if (name.size() == 16 + 1 + 16 + 4 && name.ends_with(".spv")) {
++				hashes.insert(std::strtoull(name.substr(0, 16).c_str(), nullptr, 16));
++			}
++		}
++		return hashes;
++	}();
++	if (!listed.contains(shader_hash)) {
++		return;
++	}
++	const auto translated = XXH3_64bits(spirv.data(), spirv.size() * sizeof(uint32_t));
++	const auto path = std::filesystem::path(dir_text) /
++	                  fmt::format("{:016x}_{:016x}.spv", shader_hash, translated);
++	std::ifstream        file(path, std::ios::binary);
++	std::vector<char>    bytes;
++	if (file) {
++		bytes.assign(std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>());
++	}
++	uint32_t magic = 0;
++	if (bytes.size() >= 20) {
++		std::memcpy(&magic, bytes.data(), sizeof(magic));
++	}
++	if (bytes.size() < 20 || bytes.size() % 4u != 0 || magic != 0x07230203u) {
++		Log::WriteToConsoleAndLog(fmt::format(
++		    "shader-replace: {:016x} kept: no valid replacement for translation {:016x}\n",
++		    shader_hash, translated));
++		return;
++	}
++	spirv.resize(bytes.size() / 4u);
++	std::memcpy(spirv.data(), bytes.data(), bytes.size());
++	Log::WriteToConsoleAndLog(fmt::format("shader-replace: {:016x} translation {:016x} -> {}\n",
++	                                      shader_hash, translated, path.string()));
++}
++
+ static TranslateResult TranslateProgramChecked(std::span<const uint32_t> code,
+                                                const CompileOptions&     options) {
+ 	if (code.empty()) {
+@@ -884,6 +937,7 @@
+ 	     static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
+ 	                               std::chrono::steady_clock::now() - emit_begin)
+ 	                               .count()));
++	ApplyShaderReplacement(ir.shader_hash, spirv);
+ 	// KYTY_DEBUG_DUMP_SPIRV: writes the module to spv_<hash>.spv.
+ 	if (DumpRequested(ir.shader_hash)) {
+ 		const auto name = fmt::format("spv_{:016x}.spv", ir.shader_hash);

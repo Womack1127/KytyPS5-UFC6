@@ -8,6 +8,8 @@
 #include "common/stringUtils.h"
 #include "common/threads.h"
 #include "common/switches.h"
+#include "graphics/frameCapture.h"
+#include "graphics/frameReplay.h"
 #include "graphics/guest_gpu/command_processor/commandProcessor.h"
 #include "graphics/guest_gpu/command_processor/drawSpeculator.h"
 #include "graphics/guest_gpu/command_processor/pm4Dispatch.h"
@@ -279,6 +281,12 @@ void GuestGpu::Submit(std::span<const uint32_t> draw_commands,
 	if (draw_commands.empty()) {
 		return;
 	}
+	if (FrameCapture::IsArmedOrActive()) [[unlikely]] {
+		FrameCapture::OnGraphicsSubmit(reinterpret_cast<uint64_t>(draw_commands.data()),
+		                               static_cast<uint32_t>(draw_commands.size()),
+		                               reinterpret_cast<uint64_t>(constant_commands.data()),
+		                               static_cast<uint32_t>(constant_commands.size()));
+	}
 	Submission submission;
 	submission.type              = SubmissionType::Graphics;
 	submission.queue_id          = 0;
@@ -291,6 +299,10 @@ void GuestGpu::SubmitCompute(uint32_t queue, std::span<const uint32_t> commands)
 	EXIT_IF(commands.empty());
 
 	EXIT_NOT_IMPLEMENTED(queue < ComputeQueueBase || queue >= ComputeQueueBase + ComputeQueueCount);
+	if (FrameCapture::IsActive()) [[unlikely]] {
+		FrameCapture::OnComputeSubmit(queue, reinterpret_cast<uint64_t>(commands.data()),
+		                              static_cast<uint32_t>(commands.size()));
+	}
 
 	const auto compute_queue = queue - ComputeQueueBase;
 	Submission submission;
@@ -744,6 +756,10 @@ void CommandProcessor::WaitRegMem(uint32_t func, const T* addr, T ref, T mask, u
 
 	(void)poll;
 	BreakComputeChain();
+	// KYTY_ASYNC_QUEUE: the guest's own synchronization between its queues (and with the CPU).
+	// The scheduler's range checks should cover what the guest guards here; a join on every wait
+	// keeps the overlap within one stretch between waits even if they miss something.
+	m_renderer.GetCommandScheduler().JoinAsync("wait-reg-mem");
 	// The CPU may have written the data this wait guards just before its flag.
 	AdvanceBdaEpoch();
 	T value {};
@@ -777,6 +793,12 @@ void CommandProcessor::WaitRegMem(uint32_t func, const T* addr, T ref, T mask, u
 // KYTY_DEBUG_QUEUE_SYNC (DrainStats::QueueSyncActive): a CP write of `size` bytes at `address`
 // whose first bytes are `value`.
 static void QueueSyncWrite(const char* kind, const void* address, uint64_t size, uint64_t value) {
+	if (FrameCapture::IsActive()) [[unlikely]] {
+		FrameCapture::NoteEopWrite(reinterpret_cast<uint64_t>(address), size, value);
+	}
+	if (FrameReplay::IsActive()) [[unlikely]] {
+		FrameReplay::NoteEopWrite(reinterpret_cast<uint64_t>(address), size, value);
+	}
 	if (DrainStats::QueueSyncActive()) [[unlikely]] {
 		DrainStats::QueueSyncLine("w", fmt::format("{:#x} {} {:#x} {}",
 		                                           reinterpret_cast<uint64_t>(address), size, value,
@@ -841,8 +863,45 @@ void CommandProcessor::WriteData(uint32_t* dst, const uint32_t* src, uint32_t dw
 			}
 		}
 	}
-	if (backed && !write_one_address && dw_num <= 64u &&
-	    cache.CanWriteBacked(write_target, write_bytes, false, 256)) {
+	// KYTY_WRITE_DATA_SPLIT=1 (toggle via KYTY_WRITE_DATA_SPLIT_OFF_FILE): split
+	// cross-page or larger (>64 dw, up to 1024 dw) WRITE_DATA packets into same-page
+	// <=256B chunks and also handle CPU-only image pages (EopImageLabels) without
+	// falling through to memcpy and triggering a full-drain write fault.
+	static const bool split_backed = [] {
+		const char* text = KYTY_GETENV("KYTY_WRITE_DATA_SPLIT");
+		return text != nullptr && std::strcmp(text, "0") != 0;
+	}();
+	static FileSwitch split_off(KYTY_GETENV("KYTY_WRITE_DATA_SPLIT_OFF_FILE"), "write-data-split");
+	if (backed && split_backed && !split_off.Exists() && !write_one_address && dw_num <= 1024u) {
+		const auto* src_bytes = reinterpret_cast<const uint8_t*>(src);
+		uint64_t    addr      = write_target;
+		uint32_t    remaining = write_bytes;
+		while (remaining > 0u) {
+			const uint64_t page_end    = (addr & ~uint64_t {0xfffu}) + 0x1000u;
+			const uint32_t chunk_bytes = static_cast<uint32_t>(
+			    std::min<uint64_t>({remaining, 256u, page_end - addr}));
+			if (cache.CanWriteBacked(addr, chunk_bytes, false, 256)) {
+				cache.WriteBacked(addr, src_bytes, chunk_bytes);
+			} else if (cache.CanOverwriteGpuBytes(addr, chunk_bytes, false, true)) {
+				cache.OverwriteGpuBytes(addr, src_bytes, chunk_bytes);
+			} else if (EopImageLabels() && cache.CanWriteBacked(addr, chunk_bytes, true, 256)) {
+				cache.InvalidateImagesForWrite(addr, chunk_bytes);
+				cache.WriteBacked(addr, src_bytes, chunk_bytes);
+			} else if (EopImageLabels() && EopOverwriteLabels() &&
+			           cache.CanOverwriteGpuBytes(addr, chunk_bytes, true, true)) {
+				cache.InvalidateImagesForWrite(addr, chunk_bytes);
+				cache.OverwriteGpuBytes(addr, src_bytes, chunk_bytes);
+			} else if (chunk_bytes <= 64u) {
+				WriteEopLabel(cache, reinterpret_cast<void*>(addr), src_bytes, chunk_bytes);
+			} else {
+				std::memcpy(reinterpret_cast<void*>(addr), src_bytes, chunk_bytes);
+			}
+			addr += chunk_bytes;
+			src_bytes += chunk_bytes;
+			remaining -= chunk_bytes;
+		}
+	} else if (backed && !write_one_address && dw_num <= 64u &&
+	           cache.CanWriteBacked(write_target, write_bytes, false, 256)) {
 		cache.WriteBacked(write_target, src, write_bytes);
 	} else if (backed && !write_one_address && dw_num <= 64u &&
 	           cache.CanOverwriteGpuBytes(write_target, write_bytes, false, true)) {
@@ -958,6 +1017,20 @@ void GuestGpu::Enqueue(Submission submission) {
 	m_outstanding.insert(submission.sequence);
 	m_queues[submission.queue_id].push_back(std::move(submission));
 	m_submission_count++;
+	if (FrameReplay::IsActive()) [[unlikely]] {
+		FrameReplay::SetGpuWaiting(false);
+	}
+	m_work_available.Signal();
+}
+
+void GuestGpu::WakeBlockedForReplay() {
+	Common::LockGuard lock(m_queue_mutex);
+	for (auto& queue: m_queues) {
+		if (!queue.empty()) {
+			queue.front().blocked = false;
+		}
+	}
+	FrameReplay::SetGpuWaiting(false);
 	m_work_available.Signal();
 }
 
@@ -967,6 +1040,80 @@ void GuestGpu::WaitForIdle() {
 	while (m_processing || !m_commands.empty() || m_submission_count != 0) {
 		m_idle.Wait(&m_queue_mutex);
 	}
+}
+
+bool GuestGpu::HoldForCapture(uint32_t timeout_ms) {
+	EXIT_IF(IsGpuThread());
+	const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+	{
+		Common::LockGuard lock(m_queue_mutex);
+		m_capture_hold = true;
+	}
+	// Polls without the lock (a wait on m_idle could take the one Signal a WaitForIdle caller needs).
+	for (;;) {
+		{
+			Common::LockGuard lock(m_queue_mutex);
+			if (!m_in_submission) {
+				return true;
+			}
+		}
+		if (std::chrono::steady_clock::now() >= deadline) {
+			return false;
+		}
+		std::this_thread::sleep_for(std::chrono::milliseconds(1));
+	}
+}
+
+void GuestGpu::ReleaseCaptureHold() {
+	Common::LockGuard lock(m_queue_mutex);
+	m_capture_hold = false;
+	m_work_available.Signal();
+}
+
+void GuestGpu::CollectPendingForCapture(
+    const std::function<void(const std::vector<PendingSubmission>&)>& func) {
+	EXIT_IF(IsGpuThread());
+	Common::LockGuard lock(m_queue_mutex);
+	std::vector<const Submission*> order;
+	for (const auto& queue: m_queues) {
+		for (const auto& s: queue) {
+			if (s.type == SubmissionType::Graphics || s.type == SubmissionType::Compute) {
+				order.push_back(&s);
+			}
+		}
+	}
+	std::sort(order.begin(), order.end(), [](const auto* a, const auto* b) { return a->sequence < b->sequence; });
+	std::vector<PendingSubmission> pending;
+	for (const auto* s: order) {
+		PendingSubmission p;
+		p.graphics = s->type == SubmissionType::Graphics;
+		p.queue    = p.graphics ? 0 : s->queue_id - 1 + ComputeQueueBase;
+		p.started  = s->started;
+		if (!s->started) {
+			p.commands  = s->commands;
+			p.constants = s->constant_commands;
+			pending.push_back(p);
+			continue;
+		}
+		// ponytail: a started constant stream keeps only its innermost level; CE call chains are rare.
+		if (p.graphics && !s->constant_complete) {
+			s->constant_execution.ForEachRemaining([&](std::span<const uint32_t> c) {
+				if (p.constants.empty()) {
+					p.constants = c;
+				}
+			});
+		}
+		if (s->command_complete) {
+			pending.push_back(p);
+			continue;
+		}
+		s->command_execution.ForEachRemaining([&](std::span<const uint32_t> c) {
+			p.commands = c;
+			pending.push_back(p);
+			p.constants = {};
+		});
+	}
+	func(pending);
 }
 
 void GuestGpu::WaitForSubmissionsBefore(uint64_t sequence) {
@@ -1022,7 +1169,13 @@ void GuestGpu::ThreadRun(void* data) {
 				}
 				gpu->m_processing = false;
 				gpu->m_idle.Signal();
+				if (FrameReplay::IsActive()) [[unlikely]] {
+					FrameReplay::SetGpuWaiting(true);
+				}
 				gpu->m_work_available.Wait(&gpu->m_queue_mutex);
+				if (FrameReplay::IsActive()) [[unlikely]] {
+					FrameReplay::SetGpuWaiting(false);
+				}
 			}
 			if (timeline_idle != 0) {
 				std::printf("tl idle %" PRIu64 " %" PRIu64 "\n", timeline_idle, DrainStats::TimelineNow());
@@ -1041,7 +1194,8 @@ void GuestGpu::ThreadRun(void* data) {
 				// KYTY_DEFER_DIRTY_READS: a submission whose dispatch waits for a download runs again
 				// once the download's tick is done, not at every other completion.
 				uint64_t read_tick = 0;
-				for (uint32_t offset = 0; offset < QueueCount; offset++) {
+				// KYTY_FRAME_CAPTURE start (HoldForCapture): pick nothing; the blocked poll below waits.
+				for (uint32_t offset = 0; offset < QueueCount && !gpu->m_capture_hold; offset++) {
 					const auto id = (gpu->m_next_queue + offset) % QueueCount;
 					if (gpu->m_queues[id].empty()) {
 						continue;
@@ -1061,6 +1215,24 @@ void GuestGpu::ThreadRun(void* data) {
 					// Every queue waits: first submit what the blocked slices recorded (the waits
 					// may need the GPU to run it), outside the queue lock, then look again.
 					flush_pending = true;
+				} else if (selected_queue < 0 && read_tick != 0 && BufferCache::DeferReadsV2Active()) {
+					// KYTY_DEFER_READS_V2: wait in short slices, so a new submission (or a blocked queue
+					// whose wait the GPU met meanwhile) runs while the download is in flight.
+					gpu->m_processing = false;
+					const auto submissions = gpu->m_submission_count;
+					{
+						DrainStats::ReasonScope reason(DrainStats::Reason::GpuThreadReadFault);
+						DrainStats::WaitTimer   wait(DrainStats::Kind::TickWait);
+						gpu->m_work_available.WaitFor(&gpu->m_queue_mutex, 200);
+					}
+					BufferCache::NoteDeferV2Wait(gpu->m_submission_count != submissions ||
+					                             !gpu->m_commands.empty());
+					for (auto& queue: gpu->m_queues) {
+						if (!queue.empty()) {
+							queue.front().blocked = false;
+						}
+					}
+					continue;
 				} else if (selected_queue < 0 && read_tick != 0) {
 					// Every other queue waits as well: wait for the download, outside the queue lock
 					// (what the dispatch's read fault waited for, only later).
@@ -1068,7 +1240,13 @@ void GuestGpu::ThreadRun(void* data) {
 				} else if (selected_queue < 0) {
 					gpu->m_processing = false;
 					DrainStats::WaitTimer poll(DrainStats::Kind::BlockedPoll);
+					if (FrameReplay::IsActive()) [[unlikely]] {
+						FrameReplay::SetGpuWaiting(true);
+					}
 					gpu->m_work_available.WaitFor(&gpu->m_queue_mutex, 100);
+					if (FrameReplay::IsActive()) [[unlikely]] {
+						FrameReplay::SetGpuWaiting(false);
+					}
 					for (auto& queue: gpu->m_queues) {
 						if (!queue.empty()) {
 							queue.front().blocked = false;
@@ -1083,6 +1261,7 @@ void GuestGpu::ThreadRun(void* data) {
 					gpu->m_next_queue = (static_cast<uint32_t>(selected_queue) + 1) % QueueCount;
 					gpu->m_processing = true;
 					has_submission    = true;
+					gpu->m_in_submission = true;
 				}
 			}
 		}
@@ -1139,6 +1318,7 @@ void GuestGpu::ThreadRun(void* data) {
 		}
 
 		Common::LockGuard lock(gpu->m_queue_mutex);
+		gpu->m_in_submission = false;
 		if (debug_queues && std::chrono::steady_clock::now() >= next_queue_print) {
 			next_queue_print = std::chrono::steady_clock::now() + std::chrono::seconds(5);
 			std::string line = "queues:";
@@ -1212,13 +1392,36 @@ static bool SliceFlushDeferEnabled() {
 // idle GPU thread (ThreadRun) submits a deferred end at once, as does an interrupt batched into the
 // tick. The title submits ~50 command buffers a frame, each new tick costing the CP ~0.1 ms
 // (revalidation). Default 0 = off; KYTY_DEBUG_AB=submitdefer alternates.
+// KYTY_SUBMIT_MIN_INTERVAL_AB_OFF_US=<n>: the interval in the ab=off windows (default 0 = no defer),
+// e.g. 3000 against 1000 (cloud-21b rank 1).
 static bool SubmitDeferAllowed(uint64_t micros_since_submit) {
 	static const uint64_t interval = [] {
 		const char* text = KYTY_GETENV("KYTY_SUBMIT_MIN_INTERVAL_US");
 		return text != nullptr ? std::strtoull(text, nullptr, 10) : 0ull;
 	}();
-	static const bool ab = AbSelected("submitdefer");
-	return interval != 0 && micros_since_submit < interval && !(ab && AbFeatureOff());
+	static const uint64_t off_interval = [] {
+		const char* text = KYTY_GETENV("KYTY_SUBMIT_MIN_INTERVAL_AB_OFF_US");
+		return text != nullptr ? std::strtoull(text, nullptr, 10) : 0ull;
+	}();
+	static const bool ab  = AbSelected("submitdefer");
+	const uint64_t    now = ab && AbFeatureOff() ? off_interval : interval;
+	return now != 0 && micros_since_submit < now;
+}
+
+// KYTY_GPU_IDLE_KICK=1 (cloud-26): never defer a !complete slice when the host GPU is already
+// idle (IsFree(tick - 1)), and kick an open non-rendering command buffer mid-submission once
+// the GPU goes idle and >= 250 us have elapsed since the last submit.
+static bool GpuIdleKickEnabled() {
+	static const bool enabled = [] {
+		const char* text = KYTY_GETENV("KYTY_GPU_IDLE_KICK");
+		const bool  on   = text != nullptr && text[0] == '1';
+		if (on) {
+			std::printf("gpu-idle-kick: ON (KYTY_GPU_IDLE_KICK=1)\n");
+			std::fflush(stdout);
+		}
+		return on;
+	}();
+	return enabled;
 }
 
 void GuestGpu::FlushSlice(CommandProcessor& cp, bool complete) {
@@ -1226,8 +1429,14 @@ void GuestGpu::FlushSlice(CommandProcessor& cp, bool complete) {
 	// is submitted and done (code review 2026-10-18).
 	auto&      scheduler = m_renderer.GetCommandScheduler();
 	const auto tick      = scheduler.CurrentTick();
-	const bool defer     = complete ? SubmitDeferAllowed(scheduler.MicrosSinceSubmit())
-	                                : SliceFlushDeferEnabled();
+	// A deferred end waits for the next submission's end; when the host GPU has already finished
+	// everything submitted, that leaves it idle meanwhile (fight 2026-12-05: ~6 gaps of 0.24 ms a
+	// frame before draws), so an idle GPU gets the work now. KYTY_DEBUG_AB=idleflush alternates.
+	static const bool idle_ab = AbSelected("idleflush");
+	const bool        defer   = complete ? SubmitDeferAllowed(scheduler.MicrosSinceSubmit()) &&
+	                                    ((idle_ab && AbFeatureOff()) || !scheduler.IsFree(tick - 1))
+	                                     : SliceFlushDeferEnabled() &&
+	                                           (!GpuIdleKickEnabled() || !scheduler.IsFree(tick - 1));
 	if (defer && g_interrupt_batched_tick != tick) {
 		m_slice_flush_pending = true;
 		m_slice_flush_tick    = tick;
@@ -1334,7 +1543,7 @@ bool GuestGpu::Process(Submission& submission) {
 			break;
 		}
 		case SubmissionType::FlipPreparation:
-			m_renderer.RunGarbageCollector();
+			m_renderer.RunGarbageCollector(true);
 			cp.PrepareCpuFlip(submission.flip_request_id);
 			break;
 		case SubmissionType::SuspendPoint:
@@ -2431,8 +2640,10 @@ bool CommandProcessor::MayDeferDispatch() const {
 
 bool CommandProcessor::MayDeferReads() const {
 	// The graphics queue keeps its order: only asynchronous queues run beside it on the PS5.
-	return g_current_execution != nullptr && IsAsyncComputeQueue() &&
-	       BufferCache::DeferDirtyReadsEnabled();
+	// KYTY_DEFER_READS_V2_GFX: the graphics queue too; it keeps its order (the deferred submission
+	// goes back to the front of its queue), only the asynchronous queues run meanwhile.
+	return g_current_execution != nullptr && BufferCache::DeferDirtyReadsEnabled() &&
+	       (IsAsyncComputeQueue() || BufferCache::DeferReadsV2Gfx());
 }
 
 void CommandProcessor::DispatchIndirect(uint64_t args_addr, uint32_t mode) {
@@ -2445,12 +2656,31 @@ void CommandProcessor::DispatchIndirect(uint64_t args_addr, uint32_t mode) {
 		const char* text = KYTY_GETENV("KYTY_INDIRECT_THREADS_GPU");
 		return text == nullptr || text[0] != '1';
 	}();
-	if ((mode & Pm4::COMPUTE_DISPATCH_INITIATOR_USE_THREAD_DIMENSIONS) != 0 && threads_on_cpu) {
-		const auto* args = reinterpret_cast<const vk::DispatchIndirectCommand*>(args_addr);
-		g_debug_cp_indirect_args = args_addr;
-		DispatchDirect(args->x, args->y, args->z, mode);
-		g_debug_cp_indirect_args = 0;
-		return;
+	// KYTY_THREADCOUNT_CPU=1 (idle-01): thread-count arguments on a page the GPU has not written
+	// are read here (no fault, no wait) and dispatched directly, without the GPU conversion pass.
+	static const bool cpu_clean_threads = [] {
+		const char* text = KYTY_GETENV("KYTY_THREADCOUNT_CPU");
+		return text != nullptr && text[0] == '1';
+	}();
+	static FileSwitch cpu_threads_off(KYTY_GETENV("KYTY_THREADCOUNT_CPU_OFF_FILE"),
+	                                  "threadcount-cpu");
+	if ((mode & Pm4::COMPUTE_DISPATCH_INITIATOR_USE_THREAD_DIMENSIONS) != 0) {
+		if (threads_on_cpu) {
+			const auto* args = reinterpret_cast<const vk::DispatchIndirectCommand*>(args_addr);
+			g_debug_cp_indirect_args = args_addr;
+			DispatchDirect(args->x, args->y, args->z, mode);
+			g_debug_cp_indirect_args = 0;
+			return;
+		}
+		vk::DispatchIndirectCommand args {};
+		if (cpu_clean_threads && !cpu_threads_off.Exists() &&
+		    !m_renderer.GetBufferCache().IsRegionGpuModified(args_addr, sizeof(args)) &&
+		    LibKernel::Memory::TryReadBacking(args_addr, &args, sizeof(args))) {
+			g_debug_cp_indirect_args = args_addr;
+			DispatchDirect(args.x, args.y, args.z, mode);
+			g_debug_cp_indirect_args = 0;
+			return;
+		}
 	}
 	m_sh_ctx.SetCsWaveSize(Pm4::ComputeWaveSize(mode));
 	static const bool log_modes = KYTY_GETENV("KYTY_DEBUG_DISPATCH_MODES") != nullptr;
@@ -2469,6 +2699,15 @@ void CommandProcessor::DispatchIndirect(uint64_t args_addr, uint32_t mode) {
 	if (!m_renderer.GetRenderExecutor().DispatchIndirect(m_submit_id, CurrentBuffer(), args_addr,
 	                                                     mode, MayDeferDispatch(), MayDeferReads())) {
 		SuspendPm4();
+		return;
+	}
+	if (GpuIdleKickEnabled()) {
+		auto& scheduler = GetScheduler();
+		const auto tick = scheduler.CurrentTick();
+		if (!CurrentBuffer().IsRendering() && scheduler.MicrosSinceSubmit() >= 250 &&
+		    tick > 1 && scheduler.IsFree(tick - 1)) {
+			BufferFlush();
+		}
 	}
 }
 
@@ -2610,6 +2849,10 @@ void CommandProcessor::WriteAtEndOfPipe(uint32_t cache_policy, uint32_t event_wr
 			} else {
 				if (event_write_source == 0x04) {
 					value = GuestGpuTimestamp();
+					if (FrameReplay::IsActive()) [[unlikely]] {
+						value = FrameReplay::CapturedTimestamp(reinterpret_cast<uint64_t>(dst_gpu_addr),
+						                                       sizeof(value), value);
+					}
 					DrainStats::Record(DrainStats::Kind::GpuTimestamp, 1);
 					LogTimestampWrite("eop", eop_event_type | (event_index << 8u),
 					                  reinterpret_cast<uint64_t>(dst_gpu_addr), value);
@@ -2785,6 +3028,12 @@ void CommandProcessor::EmitGlobalBarrier(uint32_t source) {
 		// review 2026-10-22; without it dispatches ran unordered across CS partial flushes).
 		auto& buffer = CurrentBuffer();
 		if (GetScheduler().Active() && !buffer.IsInvalid() && buffer.ComputeChainPending()) {
+			// KYTY_CHAIN_DEPS: a CS partial flush between placed-buffer dispatches waits only if a
+			// later dispatch needs it (CommandBuffer::DeferGuestFlush, ChainDeps in renderCompute.cpp).
+			if (source == 0x07u && buffer.DeferGuestFlush()) {
+				DrainStats::NoteBarrier("compute-chain flush deferred (skipped)");
+				return;
+			}
 			(void)buffer.Handle();
 		}
 		return;
@@ -2801,6 +3050,7 @@ void CommandProcessor::EmitGlobalBarrier(uint32_t source) {
 	dependency.memoryBarrierCount = 1;
 	dependency.pMemoryBarriers    = &barrier;
 	GetScheduler().EndRendering();
+	DrainStats::NoteBarrier2("guest global barrier (flush event)", dependency);
 	CurrentBuffer().HandleForFullBarrier().pipelineBarrier2(dependency);
 }
 

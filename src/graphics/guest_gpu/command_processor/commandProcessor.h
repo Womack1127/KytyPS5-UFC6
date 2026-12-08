@@ -45,6 +45,13 @@ enum class ContextStateOperation : uint32_t {
 class Pm4Execution {
 public:
 	[[nodiscard]] bool MadeProgress() const noexcept { return m_made_progress; }
+	// Every buffer level's commands from where the execution stands, innermost first (KYTY_FRAME_CAPTURE).
+	template <typename F>
+	void ForEachRemaining(F&& func) const {
+		for (auto it = m_buffer_stack.rbegin(); it != m_buffer_stack.rend(); ++it) {
+			func(it->commands.subspan(std::min<size_t>(it->offset_dw, it->commands.size())));
+		}
+	}
 	// The innermost buffer's commands from the packet the execution stopped at (for debugging).
 	[[nodiscard]] std::span<const uint32_t> RemainingCommands() const noexcept {
 		if (m_buffer_stack.empty()) {

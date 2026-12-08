@@ -1,4 +1,5 @@
 #include "common/assert.h"
+#include "common/switches.h"
 #include "graphics/guest_gpu/gpu_defs.h"
 #include "graphics/shader/recompiler/backend/spirv/SpirvEmitter.h"
 #include "graphics/shader/recompiler/backend/spirv/spirvEmitterInternal.h"
@@ -474,6 +475,14 @@ std::unordered_set<const IR::Inst*> SplitWaveLocalInstructions(
 		}
 	}
 
+	// KYTY_SPLITWAVE_BROAD=1: the first fix (2026-12-05), dependence through every value.
+	static const bool broad = [] {
+		const char* value = KYTY_GETENV("KYTY_SPLITWAVE_BROAD");
+		return value != nullptr && value[0] == '1';
+	}();
+	const auto ScalarPhi = [](const IR::Inst& inst) {
+		return (inst.Flags<uint64_t>() & IR::ScalarPhiFlag) != 0;
+	};
 	std::vector<bool> local(conditions.size(), true);
 	for (;;) {
 		// The local conditions each branch condition and each block's execution depends on.
@@ -507,9 +516,15 @@ std::unordered_set<const IR::Inst*> SplitWaveLocalInstructions(
 							    found != condition_index.end() && local[found->second]) {
 								set.Set(found->second);
 							}
+							// Broad rule: a scalar branch's emitted condition (argument 1) is built from scalar
+							// state, which depends on the half-local branches that state passed through.
+							for (size_t arg = 0; broad && arg < inst.NumArgs(); arg++) {
+								set.Merge(value_of(inst.Arg(arg)));
+							}
 							break;
 						case IR::ValueOpcode::Phi:
-							if (inst.GetType() != IR::Type::U1) {
+							// Lane masks (U1) and wave scalars; the broad rule takes every Phi.
+							if (!broad && inst.GetType() != IR::Type::U1 && !ScalarPhi(inst)) {
 								continue;
 							}
 							// A merged value also depends on which predecessor the wave came from.
@@ -530,7 +545,16 @@ std::unordered_set<const IR::Inst*> SplitWaveLocalInstructions(
 								set.Merge(value_of(inst.Arg(arg)));
 							}
 							break;
-						default: continue;
+						default:
+							// Broad rule: compares and arithmetic on a value that came out of a half-local
+							// branch carry its dependence on.
+							if (!broad) {
+								continue;
+							}
+							for (size_t arg = 0; arg < inst.NumArgs(); arg++) {
+								set.Merge(value_of(inst.Arg(arg)));
+							}
+							break;
 					}
 					changed |= values.try_emplace(&inst, conditions.size()).first->second.Merge(set);
 				}
@@ -549,6 +573,51 @@ std::unordered_set<const IR::Inst*> SplitWaveLocalInstructions(
 			}
 			if (syncs) {
 				whole.Merge(control[block]);
+			}
+		}
+		// A guest scalar (SGPR, SCC, M0) merged after a half-local branch is the region's value in
+		// one half and the bypass value in the other, and both halves' lanes read it afterwards: the
+		// guest ran the region for the whole wave. Such a branch stays whole-wave, barrier or not.
+		// Branches the merge block itself only runs under, from outside its cycles, are left out:
+		// a half that skipped them never runs the merge.
+		for (size_t block = 0; block < count && !broad; block++) {
+			std::vector<bool> reach;
+			for (const auto& inst: *blocks[block]) {
+				if (inst.GetOpcode() != IR::ValueOpcode::Phi || !ScalarPhi(inst) || !inst.HasUses()) {
+					continue;
+				}
+				if (reach.empty()) {
+					reach.assign(count, false);
+					std::vector<size_t> work {block};
+					while (!work.empty()) {
+						const auto next = work.back();
+						work.pop_back();
+						for (const auto* successor: blocks[next]->ImmSuccessors()) {
+							if (const auto to = index.at(successor); !reach[to]) {
+								reach[to] = true;
+								work.push_back(to);
+							}
+						}
+					}
+				}
+				ConditionSet inside(conditions.size());
+				for (const auto controller: controllers[block]) {
+					if (controller != block && !reach[controller]) {
+						inside.Merge(branch_of(controller));
+						inside.Merge(control[controller]);
+					}
+				}
+				ConditionSet merged(conditions.size());
+				for (size_t arg = 0; arg < inst.NumArgs(); arg++) {
+					merged.Merge(value_of(inst.Arg(arg)));
+					const auto predecessor = index.at(inst.PhiBlock(arg));
+					merged.Merge(control[predecessor]);
+					merged.Merge(branch_of(predecessor));
+				}
+				for (size_t word = 0; word < merged.words.size(); word++) {
+					merged.words[word] &= ~inside.words[word];
+				}
+				whole.Merge(merged);
 			}
 		}
 		bool removed = false;

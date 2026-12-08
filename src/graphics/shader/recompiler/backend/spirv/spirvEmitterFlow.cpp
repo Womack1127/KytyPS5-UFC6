@@ -953,34 +953,20 @@ uint32_t EmitConditionRef(ValueEmitContext& ctx, const IR::Inst& inst) {
 	if (ctx.half != 0) return ctx.other_half->Def(IR::Value(&inst));
 	const auto kind = inst.Flags<CFG::BranchCondition>();
 	if (kind == CFG::BranchCondition::ScalarInstruction) return ctx.Arg(inst, 1);
-	const auto ballot = ctx.Ballot(inst.Arg(1));
-	const auto low = ctx.state.builder.AllocateId();
-	const auto high = ctx.state.builder.AllocateId();
-	const auto combined = ctx.state.builder.AllocateId();
-	const auto result = ctx.state.builder.AllocateId();
-	ctx.state.builder.AddFunction(spv::OpCompositeExtract, TypeU32(ctx.state), low, ballot, 0);
-	ctx.state.builder.AddFunction(spv::OpCompositeExtract, TypeU32(ctx.state), high, ballot, 1);
 	const bool zero = kind == CFG::BranchCondition::ExecZero ||
 	                  kind == CFG::BranchCondition::VccZero || kind == CFG::BranchCondition::SccZero;
-	if (!zero) {
-		ctx.state.builder.AddFunction(spv::OpBitwiseOr, TypeU32(ctx.state), combined, low, high);
-		ctx.state.builder.AddFunction(spv::OpINotEqual, TypeBool(ctx.state), result, combined,
-		                              ConstantU32(ctx.state, 0u));
-		return result;
-	}
-	// "Zero" holds when every active lane of both halves says so. Invocations that are not running
-	// (a partial wave, lanes that left the shader) have no ballot bit; comparing with all ones
-	// instead of the active mask kept such waves in their loop forever (Ghost of Yotei cutscene
-	// compute b5d1ae71f2600147, a merge-path search, hung the GPU).
-	const auto active      = ctx.Ballot(IR::Value(true));
-	const auto active_word = ctx.state.builder.AllocateId();
-	const auto low_all     = ctx.state.builder.AllocateId();
-	const auto high_all    = ctx.state.builder.AllocateId();
-	ctx.state.builder.AddFunction(spv::OpCompositeExtract, TypeU32(ctx.state), active_word, active, 0);
-	ctx.state.builder.AddFunction(spv::OpIEqual, TypeBool(ctx.state), low_all, low, active_word);
-	ctx.state.builder.AddFunction(spv::OpIEqual, TypeBool(ctx.state), high_all, high, active_word);
-	ctx.state.builder.AddFunction(spv::OpLogicalAnd, TypeBool(ctx.state), combined, low_all, high_all);
-	return combined;
+	// Combine both emulated wave halves in one subgroup vote (OpGroupNonUniformAll/Any only
+	// evaluates active invocations, so partial waves cannot hang as an all-ones mask compare did).
+	const auto lo_cond  = ctx.Arg(inst, 1);
+	const auto hi_cond  = ctx.other_half->Arg(inst, 1);
+	const auto combined = ctx.state.builder.AllocateId();
+	const auto result   = ctx.state.builder.AllocateId();
+	ctx.state.builder.AddFunction(zero ? spv::OpLogicalAnd : spv::OpLogicalOr, TypeBool(ctx.state),
+	                              combined, lo_cond, hi_cond);
+	ctx.state.builder.AddFunction(zero ? spv::OpGroupNonUniformAll : spv::OpGroupNonUniformAny,
+	                              TypeBool(ctx.state), result,
+	                              ConstantU32(ctx.state, spv::ScopeSubgroup), combined);
+	return result;
 }
 
 uint32_t EmitBallot(ValueEmitContext& ctx, IR::Value predicate) {

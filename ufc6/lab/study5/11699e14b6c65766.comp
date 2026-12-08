@@ -1,0 +1,1227 @@
+#version 460
+// Hand-written native 1024-thread replacement for UFC 6 compute shader 11699e14b6c65766
+// (PBD cloth solver: Verlet integration, collision body pose interpolation into LDS,
+// max-distance tether, 4-level long-range attachment, graph-colored distance constraints,
+// backstop/normal-plane constraint, 3D spatial-grid capsule/box/plane collision + friction,
+// and sticky-contact reprojection).
+//
+// Matches spv_11699e14b6c65766_r656.spvasm (xxh3 6ff3b1d3fdaaa4f4) interface and bit-exact math,
+// running at native local_size_x = 1024 (1 guest lane per host invocation, 32 warps/CTA on RTX 3090)
+// instead of LocalSize 512 with lane_count = 2.
+#extension GL_EXT_scalar_block_layout : require
+#extension GL_EXT_spirv_intrinsics : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference_uvec2 : require
+
+layout(local_size_x = 1024, local_size_y = 1, local_size_z = 1) in;
+
+// Match translation float controls: SignedZeroInfNanPreserve 32 (4461, cap 4466).
+spirv_execution_mode(extensions = ["SPV_KHR_float_controls"], capabilities = [4466], 4461, 32);
+
+spirv_instruction(set = "GLSL.std.450", id = 79) float nmin(float a, float b);
+spirv_instruction(set = "GLSL.std.450", id = 80) float nmax(float a, float b);
+
+layout(push_constant) uniform BufferResource { uint w[32]; } vsharp;
+layout(set = 0, binding = 0, std430) buffer Buf { uint d[]; } buffers[23];
+layout(set = 0, binding = 56, scalar) uniform UBuf { uint d[16384]; } uniform_buffers[1];
+
+// 23,552 bytes LDS:
+//   dwords [0..3071]    (bytes 0..12287):     1024 vertex positions (3 floats = 12 B each)
+//   dwords [3072..5887] (bytes 12288..23551): 128 collision bodies (22 dwords = 88 B each)
+shared uint lds_dwords[5888];
+
+// KYTY_GPU_DIRTY_TRACK=1: in spv_11699e14b6c65766_r656.spvasm (L782-784), push words 21-22 hold
+// the 64-bit track table address (entry k at +16*k = {bitmap lo, hi, byte offset, tracked bytes}).
+layout(buffer_reference, std430, buffer_reference_align = 16) buffer TrackEntry { uvec4 e; };
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer TrackWord { uint w; };
+
+uvec2 addOffset(uvec2 a, uint o) {
+	const uint lo = a.x + o;
+	return uvec2(lo, a.y + (lo < a.x ? 1u : 0u));
+}
+
+void markStore(uint k, uint dwIdx, uint bufLen) {
+	const uvec2 table = uvec2(vsharp.w[21], vsharp.w[22]);
+	if ((table.x | table.y) == 0u || dwIdx >= bufLen) return;
+	const uvec4 e = TrackEntry(addOffset(table, k << 4u)).e;
+	const uint off = e.z + (dwIdx << 2u);
+	if ((e.x | e.y) == 0u || off >= e.w) return;
+	const uint bit = 1u << ((off >> 2u) & 31u);
+	TrackWord word = TrackWord(addOffset(e.xy, (off >> 7u) << 2u));
+	if ((word.w & bit) != bit) atomicOr(word.w, bit);
+}
+
+const uint CAP  = 536870848u;
+const uint BCAP = 2147483392u;
+const float TWO_PI_F = uintBitsToFloat(0x40c90fdbu); // 6.28318548
+
+// Exact GenericBufferFormat lookup tables from spv_11699e14b6c65766_r656.spvasm (%280,%295,%308,%313).
+const uint FMT_META[128] = uint[128](
+	1u, 521u, 521u, 521u, 521u, 521u, 521u, 529u, 529u, 529u, 529u, 529u, 529u, 529u, 530u, 530u,
+	530u, 530u, 530u, 530u, 545u, 545u, 545u, 546u, 546u, 546u, 546u, 546u, 546u, 546u, 803u, 803u,
+	803u, 803u, 803u, 803u, 803u, 803u, 803u, 803u, 803u, 803u, 803u, 803u, 804u, 804u, 804u, 804u,
+	804u, 804u, 804u, 804u, 804u, 804u, 804u, 804u, 548u, 548u, 548u, 548u, 548u, 548u, 578u, 578u,
+	578u, 580u, 580u, 580u, 580u, 580u, 580u, 580u, 611u, 611u, 611u, 644u, 644u, 644u, 1u, 1u,
+	1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u,
+	1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u,
+	1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u
+);
+const uint FMT_BITS[128] = uint[128](
+	32u, 8u, 8u, 8u, 8u, 8u, 8u, 16u, 16u, 16u, 16u, 16u, 16u, 16u, 520u, 520u,
+	520u, 520u, 520u, 520u, 32u, 32u, 32u, 1040u, 1040u, 1040u, 1040u, 1040u, 1040u, 1040u, 41675u, 41675u,
+	41675u, 41675u, 41675u, 41675u, 41675u, 45770u, 45770u, 45770u, 45770u, 45770u, 45770u, 45770u, 2663042u, 2663042u, 2663042u, 2663042u,
+	2663042u, 2663042u, 565898u, 565898u, 565898u, 565898u, 565898u, 565898u, 2130440u, 2130440u, 2130440u, 2130440u, 2130440u, 2130440u, 2080u, 2080u,
+	2080u, 4260880u, 4260880u, 4260880u, 4260880u, 4260880u, 4260880u, 4260880u, 133152u, 133152u, 133152u, 8521760u, 8521760u, 8521760u, 32u, 32u,
+	32u, 32u, 32u, 32u, 32u, 32u, 32u, 32u, 32u, 32u, 32u, 32u, 32u, 32u, 32u, 32u,
+	32u, 32u, 32u, 32u, 32u, 32u, 32u, 32u, 32u, 32u, 32u, 32u, 32u, 32u, 32u, 32u,
+	32u, 32u, 32u, 32u, 32u, 32u, 32u, 32u, 32u, 32u, 32u, 32u, 32u, 32u, 32u, 32u
+);
+const uint FMT_OFFS[128] = uint[128](
+	0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 1024u, 1024u,
+	1024u, 1024u, 1024u, 1024u, 0u, 0u, 0u, 2048u, 2048u, 2048u, 2048u, 2048u, 2048u, 2048u, 361856u, 361856u,
+	361856u, 361856u, 361856u, 361856u, 361856u, 345344u, 345344u, 345344u, 345344u, 345344u, 345344u, 345344u, 46334208u, 46334208u, 46334208u, 46334208u,
+	46334208u, 46334208u, 63243520u, 63243520u, 63243520u, 63243520u, 63243520u, 63243520u, 50594816u, 50594816u, 50594816u, 50594816u, 50594816u, 50594816u, 4096u, 4096u,
+	4096u, 101189632u, 101189632u, 101189632u, 101189632u, 101189632u, 101189632u, 101189632u, 1052672u, 1052672u, 1052672u, 202379264u, 202379264u, 202379264u, 0u, 0u,
+	0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u,
+	0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u,
+	0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u
+);
+const uint FMT_NUM[128] = uint[128](
+	0u, 3u, 4u, 5u, 6u, 1u, 2u, 3u, 4u, 5u, 6u, 1u, 2u, 7u, 3u, 4u,
+	5u, 6u, 1u, 2u, 1u, 2u, 7u, 3u, 4u, 5u, 6u, 1u, 2u, 7u, 3u, 4u,
+	5u, 6u, 1u, 2u, 7u, 3u, 4u, 5u, 6u, 1u, 2u, 7u, 3u, 4u, 5u, 6u,
+	1u, 2u, 3u, 4u, 5u, 6u, 1u, 2u, 3u, 4u, 5u, 6u, 1u, 2u, 1u, 2u,
+	7u, 3u, 4u, 5u, 6u, 1u, 2u, 7u, 1u, 2u, 7u, 1u, 2u, 7u, 0u, 0u,
+	0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u,
+	0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u,
+	0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u
+);
+
+struct FmtX {
+	uint  stride;
+	uint  byte_size_m1;
+	uint  align_mask;
+	uint  num_type;
+	uint  one_val;
+	bool  use_comp;
+	bool  use_one;
+	uint  bits;
+	uint  bit_off;
+	float umax;
+	float smax;
+	bool  is_f16;
+};
+
+FmtX decodeFmtX(uint slot) {
+	FmtX f;
+	f.stride = slot & 16383u;
+	uint d0   = bitfieldExtract(slot, 21, 11) % 6u;
+	uint sel0 = (d0 >= 2u) ? (d0 + 2u) : d0;
+	uint fid  = bitfieldExtract(slot, 14, 7) & 127u;
+	uint meta   = FMT_META[fid];
+	uint bits_w = FMT_BITS[fid];
+	uint offs_w = FMT_OFFS[fid];
+	f.num_type = FMT_NUM[fid];
+	bool valid = (meta & 512u) != 0u;
+	uint comps = max(meta & 7u, 1u);
+	uint bsz   = max(bitfieldExtract(meta, 3, 5), 1u);
+	f.byte_size_m1 = bsz - 1u;
+	f.align_mask   = ~(min(bsz, 4u) - 1u);
+	f.one_val      = (f.num_type == 1u || f.num_type == 2u) ? 1u : 0x3f800000u;
+	f.use_comp     = valid && (sel0 >= 4u);
+	f.use_one      = valid && (sel0 == 1u);
+	uint cidx      = (sel0 & 3u) % comps;
+	f.bits         = max(bitfieldExtract(bits_w, int(cidx * 6u), 6), 1u);
+	f.bit_off      = bitfieldExtract(offs_w, int(cidx * 7u), 7);
+	uint mask      = 0xffffffffu >> (32u - f.bits);
+	f.umax         = float(mask);
+	f.smax         = float(mask >> 1u);
+	f.is_f16       = (f.num_type == 7u) && (f.bits == 16u);
+	return f;
+}
+
+uint convertFmtX(FmtX f, uint uval) {
+	if (f.num_type == 2u) return uint(bitfieldExtract(int(uval), 0, int(f.bits)));
+	if (f.num_type == 5u) return floatBitsToUint(float(uval));
+	if (f.num_type == 6u) return floatBitsToUint(float(bitfieldExtract(int(uval), 0, int(f.bits))));
+	if (f.num_type == 3u) return floatBitsToUint(float(uval) / f.umax);
+	if (f.num_type == 4u) return floatBitsToUint(max(float(bitfieldExtract(int(uval), 0, int(f.bits))) / f.smax, -1.0));
+	return f.is_f16 ? floatBitsToUint(unpackHalf2x16(uval).x) : uval;
+}
+
+// Guarded uniform / storage buffer loads and stores matching translator bounds semantics.
+#define ULD0(dw) ((dw) < 16384u ? uniform_buffers[0].d[min((dw), 16383u)] : 0u)
+#define B_OFF(b) ((vsharp.w[(b) >> 2u] >> (((b) & 3u) << 3u)) & 255u)
+#define BIDX(a, base) (min(((a) >= (base)) ? (a) : BCAP, BCAP) >> 2u)
+
+#define LD_SCALAR(B, dw) (((dw) < CAP && (dw) < uint(buffers[B].d.length())) ? buffers[B].d[dw] : 0u)
+#define LD_BYTE(B, raw_b, base_b) ((BIDX((raw_b), (base_b)) < uint(buffers[B].d.length())) ? buffers[B].d[BIDX((raw_b), (base_b))] : 0u)
+
+#define ST_BYTE(B, raw_b, base_b, val) do { \
+	uint _dw = BIDX((raw_b), (base_b)); \
+	uint _len = uint(buffers[B].d.length()); \
+	if (_dw < _len) { \
+		buffers[B].d[_dw] = (val); \
+		markStore(uint(B), _dw, _len); \
+	} \
+} while (false)
+
+#define LOAD_FMT_X(OUT_VAR, B, F, IDX, OFF_B) do { \
+	if ((F).use_one) { \
+		(OUT_VAR) = (F).one_val; \
+	} else if (!(F).use_comp) { \
+		(OUT_VAR) = 0u; \
+	} else { \
+		uint _raw = (IDX) * (F).stride + (OFF_B); \
+		uint _start = min((_raw >= (OFF_B)) ? _raw : BCAP, BCAP); \
+		uint _end = _start + (F).byte_size_m1; \
+		uint _last = _end >> 2u; \
+		uint _blen = uint(buffers[B].d.length()); \
+		if (_end < _start || _last >= _blen) { \
+			(OUT_VAR) = 0u; \
+		} else { \
+			uint _al = _start & (F).align_mask; \
+			uint _bdw = _al >> 2u; \
+			uint _tb = ((_al & 3u) << 3u) + (F).bit_off; \
+			uint _wi = _tb >> 5u; \
+			uint _bo = _tb & 31u; \
+			uint _w0 = (_bdw + _wi < _blen) ? buffers[B].d[_bdw + _wi] : 0u; \
+			uint _w1 = (_bo != 0u && _bdw + _wi + 1u < _blen) ? buffers[B].d[_bdw + _wi + 1u] : 0u; \
+			uint _sh = (_w0 >> _bo) | ((_bo != 0u) ? (_w1 << (32u - _bo)) : 0u); \
+			uint _uv = bitfieldExtract(_sh, 0, int((F).bits)); \
+			(OUT_VAR) = convertFmtX((F), _uv); \
+		} \
+	} \
+} while (false)
+
+// Bit-exact RDNA2 float helpers matching spv_11699e14b6c65766_r656.spvasm.
+float flushf(float x) {
+	uint u = floatBitsToUint(x);
+	return uintBitsToFloat((u & 0x7f800000u) == 0u ? (u & 0x80000000u) : u);
+}
+float gsqrt(float x) { return sqrt(flushf(x)); }
+float grsq(float x)  { return inversesqrt(flushf(x)); }
+float grcp(float x)  { return 1.0 / flushf(x); }
+float gsin(float x) {
+	float t = ((floatBitsToUint(x) & 0x7fffffffu) == 0u) ? x : fract(x);
+	return sin(t * TWO_PI_F);
+}
+float gcos(float x) {
+	float t = ((floatBitsToUint(x) & 0x7fffffffu) == 0u) ? x : fract(x);
+	return cos(t * TWO_PI_F);
+}
+float gmax(float a, float b) {
+	uint ua = floatBitsToUint(a), ub = floatBitsToUint(b);
+	return ((ua | ub) & 0x7fffffffu) == 0u ? uintBitsToFloat(ua & ub) : nmax(a, b);
+}
+float gmin(float a, float b) {
+	uint ua = floatBitsToUint(a), ub = floatBitsToUint(b);
+	return ((ua | ub) & 0x7fffffffu) == 0u ? uintBitsToFloat(ua | ub) : nmin(a, b);
+}
+float gmed3(float a, float b, float c) {
+	return gmax(gmin(a, b), gmin(gmax(a, b), c));
+}
+uint cvtu(float x) {
+	bool big = x >= 4.2949673e+09;
+	float t  = (isnan(x) || x <= 0.0) ? 0.0 : trunc(x);
+	return big ? 0xffffffffu : uint(big ? 4.29496704e+09 : t);
+}
+
+// LDS helpers (byte-addressed -> dword-addressed; all accesses are 4-byte aligned and < 23552).
+vec3 ldsReadPos(uint vertIdx) {
+	uint d = vertIdx * 3u;
+	return vec3(
+		uintBitsToFloat(lds_dwords[d]),
+		uintBitsToFloat(lds_dwords[d + 1u]),
+		uintBitsToFloat(lds_dwords[d + 2u])
+	);
+}
+void ldsWritePos(uint vertIdx, vec3 p) {
+	uint d = vertIdx * 3u;
+	lds_dwords[d]      = floatBitsToUint(p.x);
+	lds_dwords[d + 1u] = floatBitsToUint(p.y);
+	lds_dwords[d + 2u] = floatBitsToUint(p.z);
+}
+// Collision body struct in LDS: base dword = 3072 + bodyIdx * 22 (bytes 12288 + bodyIdx * 88).
+uint bodyBaseDw(uint bodyIdx) { return 3072u + bodyIdx * 22u; }
+
+// Helper for buffer 1 rigid-body / skeletal root transform fetch (0x0034..0x0304).
+vec3 fetchB1Transform(uint s16, uint s2, uint off1_dw, bool useFrameCheck, uint frameVal) {
+	if (s16 == 0xffffffffu) return vec3(0.0);
+	uint hdr_dw = (s16 << 2u) + off1_dw;
+	uint h0 = LD_SCALAR(1, hdr_dw);
+	uint delta_raw = (h0 & 0x0001fffeu) >> 1u;
+	uint delta;
+	if (!useFrameCheck) {
+		delta = ((h0 & 1u) == 0u) ? 0u : delta_raw;
+	} else {
+		uint h1 = LD_SCALAR(1, hdr_dw + 1u);
+		uint ne = (h1 != frameVal) ? 1u : 0u;
+		uint x  = ne ^ (h0 & 1u);
+		delta   = (x == 1u) ? 0u : delta_raw;
+	}
+	if (s2 == 0xffffffffu) {
+		uint base_dw = ((s16 + delta + 1u) << 2u) + off1_dw;
+		return vec3(
+			uintBitsToFloat(LD_SCALAR(1, base_dw)),
+			uintBitsToFloat(LD_SCALAR(1, base_dw + 1u)),
+			uintBitsToFloat(LD_SCALAR(1, base_dw + 2u))
+		);
+	} else {
+		uint base_dw = ((s16 + delta + s2 * 3u + 5u) << 2u) + off1_dw;
+		return vec3(
+			uintBitsToFloat(LD_SCALAR(1, base_dw + 3u)),
+			uintBitsToFloat(LD_SCALAR(1, base_dw + 7u)),
+			uintBitsToFloat(LD_SCALAR(1, base_dw + 11u))
+		);
+	}
+}
+
+void main() {
+	// Native 1024-thread workgroup: v31 = s2 * 1024 + v0 = gl_WorkGroupID.x * 1024 + gl_LocalInvocationIndex.
+	const uint tid = (gl_WorkGroupID.x << 10u) + gl_LocalInvocationIndex;
+
+	// Push constant byte offsets & dynamic strides.
+	const uint off0_dw = B_OFF(0u) >> 2u;
+	const uint off1_dw = B_OFF(1u) >> 2u;
+	const uint off2    = B_OFF(2u);  const uint str2  = vsharp.w[7] & 16383u;
+	const uint off3    = B_OFF(3u);  const uint str3  = (vsharp.w[7] >> 16u) & 16383u;
+	const uint off4    = B_OFF(4u);  const uint str4  = vsharp.w[8] & 16383u;
+	const uint off5    = B_OFF(5u);  const uint str5  = (vsharp.w[8] >> 16u) & 16383u;
+	const uint off6    = B_OFF(6u);  const uint str6  = vsharp.w[9] & 16383u;
+	const uint off7    = B_OFF(7u);  const uint str7  = (vsharp.w[9] >> 16u) & 16383u;
+	const uint off8    = B_OFF(8u);  const FmtX fmt8  = decodeFmtX(vsharp.w[14]);
+	const uint off9    = B_OFF(9u);  const uint str9  = vsharp.w[10] & 16383u;
+	const uint off10   = B_OFF(10u); const FmtX fmt10 = decodeFmtX(vsharp.w[15]);
+	const uint off11   = B_OFF(11u); const uint str11 = (vsharp.w[10] >> 16u) & 16383u;
+	const uint off12   = B_OFF(12u); const uint str12 = vsharp.w[11] & 16383u;
+	const uint off13   = B_OFF(13u); const uint str13 = (vsharp.w[11] >> 16u) & 16383u;
+	const uint off14   = B_OFF(14u); const uint str14 = vsharp.w[12] & 16383u;
+	const uint off15   = B_OFF(15u); const FmtX fmt15 = decodeFmtX(vsharp.w[16]);
+	const uint off16_dw = B_OFF(16u) >> 2u;
+	const uint off17   = B_OFF(17u); const FmtX fmt17 = decodeFmtX(vsharp.w[17]);
+	const uint off18   = B_OFF(18u); const uint str18 = vsharp.w[13] & 16383u;
+	const uint off19   = B_OFF(19u); const FmtX fmt19 = decodeFmtX(vsharp.w[18]);
+	const uint off20   = B_OFF(20u); const FmtX fmt20 = decodeFmtX(vsharp.w[19]);
+	const uint off21   = B_OFF(21u); const FmtX fmt21 = decodeFmtX(vsharp.w[20]);
+	const uint off22   = B_OFF(22u); const uint off22_dw = off22 >> 2u;
+	const uint str22   = (vsharp.w[13] >> 16u) & 16383u;
+
+	// ---- Prologue: root motion delta from buffer 1 (0x000c..0x0370) ----
+	const uint b0_s16 = ULD0(off0_dw + 4u);     // byte offset 16
+	const uint b0_s2  = ULD0(off0_dw + 6u);     // byte offset 24
+	const uint s24_reset = ULD0(off0_dw + 27u); // byte offset 108
+	const uint b0_80  = ULD0(off0_dw + 20u);    // byte offset 80
+
+	const vec3 rootCur  = fetchB1Transform(b0_s16, b0_s2, off1_dw, false, 0u);
+	const vec3 rootPrev = fetchB1Transform(b0_s16, b0_s2, off1_dw, (s24_reset == 0u), b0_80);
+
+	const float b0_96_f = uintBitsToFloat(ULD0(off0_dw + 24u)); // byte offset 96
+	const uint  s60     = ULD0(off0_dw + 0u);                   // byte offset 0 (num verts)
+
+	precise vec3 rootInterp = vec3(
+		fma(b0_96_f, rootCur.x - rootPrev.x, rootPrev.x),
+		fma(b0_96_f, rootCur.y - rootPrev.y, rootPrev.y),
+		fma(b0_96_f, rootCur.z - rootPrev.z, rootPrev.z)
+	);
+	const vec3 rootShift = rootCur - rootInterp; // v6, v7, v8
+
+	// ---- Phase 0: initialize vertex positions in LDS (0x0374..0x050c) ----
+	uint v32_dyn = 0u;
+	uint v22 = 0x0000ffffu;
+	uint v23 = 0u;
+	const bool activeVert = (tid < s60);
+
+	if (activeVert) {
+		uint pinWord = LD_BYTE(2, (tid >> 5u) * str2 + off2, off2);
+		bool isPinned = ((pinWord & (1u << (tid & 31u))) != 0u);
+		if (isPinned) {
+			uint b0_104 = ULD0(off0_dw + 26u);
+			uint baseMul = (b0_104 != 0u) ? (ULD0(off0_dw + 21u) - 1u) : 0u;
+			uint idx3 = baseMul * s60 + tid;
+			uint a3 = idx3 * str3 + off3;
+			vec3 p = vec3(
+				uintBitsToFloat(LD_BYTE(3, a3, off3)),
+				uintBitsToFloat(LD_BYTE(3, a3 + 4u, off3)),
+				uintBitsToFloat(LD_BYTE(3, a3 + 8u, off3))
+			);
+			ldsWritePos(tid, p);
+		} else {
+			v32_dyn = 1u;
+			uint a4 = tid * str4 + off4;
+			vec3 p = vec3(
+				uintBitsToFloat(LD_BYTE(4, a4, off4)),
+				uintBitsToFloat(LD_BYTE(4, a4 + 4u, off4)),
+				uintBitsToFloat(LD_BYTE(4, a4 + 8u, off4))
+			);
+			ldsWritePos(tid, p - rootShift);
+			// 0x0460..0x04a0: S_CSELECT_B64 + S_CBRANCH_VCCZ (both s24_reset==0 and b0_160>0 are uniform)
+			float b0_160_f = uintBitsToFloat(ULD0(off0_dw + 40u));
+			if (s24_reset == 0u && b0_160_f > 0.0) {
+				uint a5 = tid * str5 + off5;
+				v22 = LD_BYTE(5, a5, off5);
+				v23 = LD_BYTE(5, a5 + 4u, off5);
+			}
+		}
+	}
+
+	uint v33_tag = 0u;
+	if (ULD0(off0_dw + 23u) != 0u) { // byte offset 92
+		uint a6 = (tid >> 2u) * str6 + off6;
+		uint w6 = LD_BYTE(6, a6, off6);
+		uint b6 = bitfieldExtract(w6, int((tid * 8u) & 24u), 8);
+		v33_tag = (b6 == 0x5fu) ? 1u : 0u;
+	}
+
+	barrier(); // 0x0000050c
+
+	// ---- Load previous positions from b7, store current LDS positions to b7 (0x0510..0x0574) ----
+	vec3 prevPos = vec3(0.0); // v48, v34, v35
+	if (activeVert) {
+		uint a7 = tid * str7 + off7;
+		vec3 old7 = vec3(
+			uintBitsToFloat(LD_BYTE(7, a7, off7)),
+			uintBitsToFloat(LD_BYTE(7, a7 + 4u, off7)),
+			uintBitsToFloat(LD_BYTE(7, a7 + 8u, off7))
+		);
+		vec3 curLds = ldsReadPos(tid);
+		ST_BYTE(7, a7,      off7, floatBitsToUint(curLds.x));
+		ST_BYTE(7, a7 + 4u, off7, floatBitsToUint(curLds.y));
+		ST_BYTE(7, a7 + 8u, off7, floatBitsToUint(curLds.z));
+		prevPos = old7 - rootShift;
+	}
+
+	// ---- Load uniform simulation parameters from b0 (0x0574..0x0690) ----
+	const uint  s38_substeps = ULD0(off0_dw + 21u);                  // off 84
+	const float s39_f        = uintBitsToFloat(ULD0(off0_dw + 22u)); // off 88
+	const uint  s40_tether   = ULD0(off0_dw + 25u);                  // off 100
+	const uint  s41_interp   = ULD0(off0_dw + 26u);                  // off 104
+	const uint  s42_caps     = ULD0(off0_dw + 44u);                  // off 176
+	const uint  s43_boxes    = ULD0(off0_dw + 45u);                  // off 180
+	const float s44_f        = uintBitsToFloat(ULD0(off0_dw + 36u)); // off 144
+	const float s45_f        = uintBitsToFloat(ULD0(off0_dw + 37u)); // off 148
+	const uint  s4_gridDim   = ULD0(off0_dw + 7u);                   // off 28
+	const uint  s5_backstop  = ULD0(off0_dw + 8u);                   // off 32
+	const float s6_f         = uintBitsToFloat(ULD0(off0_dw + 9u));  // off 36
+	const float s7_f         = uintBitsToFloat(ULD0(off0_dw + 10u)); // off 40
+	const uint  s8_lraOn     = ULD0(off0_dw + 11u);                  // off 44
+	const uint  s9_collOn    = ULD0(off0_dw + 12u);                  // off 48
+	const float s10_damp0    = uintBitsToFloat(ULD0(off0_dw + 13u)); // off 52
+	const float s11_dampN    = uintBitsToFloat(ULD0(off0_dw + 14u)); // off 56
+	const float s67_fric     = uintBitsToFloat(ULD0(off0_dw + 5u));  // off 20
+	const float s46_sticky   = uintBitsToFloat(ULD0(off0_dw + 40u)); // off 160
+	const float s47_margin   = uintBitsToFloat(ULD0(off0_dw + 41u)); // off 164
+	const uint  b0_184       = ULD0(off0_dw + 46u);                  // off 184
+	const float s56_f        = uintBitsToFloat(ULD0(off0_dw + 15u)); // off 60
+	const float s57_f        = uintBitsToFloat(ULD0(off0_dw + 16u)); // off 64
+	const float s29_gx       = uintBitsToFloat(ULD0(off0_dw + 17u)); // off 68
+	const float s30_gy       = uintBitsToFloat(ULD0(off0_dw + 18u)); // off 72
+	const float s31_gz       = uintBitsToFloat(ULD0(off0_dw + 19u)); // off 76
+	const uint  s68_extForce = ULD0(off0_dw + 38u);                  // off 152
+	const uint  s58_colors   = ULD0(off0_dw + 1u);                   // off 4
+	const uint  s59_iters0   = ULD0(off0_dw + 2u);                   // off 8
+	const uint  s69_itersN   = ULD0(off0_dw + 3u);                   // off 12
+	const uint  s12_lra0     = ULD0(off0_dw + 28u);                  // off 112
+	const uint  s13_lra1     = ULD0(off0_dw + 29u);                  // off 116
+	const uint  s14_lra2     = ULD0(off0_dw + 30u);                  // off 120
+	const uint  s15_lra3     = ULD0(off0_dw + 31u);                  // off 124
+	const uint  s16_mask0    = ULD0(off0_dw + 32u);                  // off 128
+	const uint  s17_mask1    = ULD0(off0_dw + 33u);                  // off 132
+	const uint  s18_mask2    = ULD0(off0_dw + 34u);                  // off 136
+	const uint  s19_mask3    = ULD0(off0_dw + 35u);                  // off 140
+
+	const uint  v36 = min(tid, 127u);
+	const uint  v37 = tid * 3u;
+	const uint  v38 = v36 - s42_caps;
+	const uint  v39 = v38 - s43_boxes;
+	const bool  s48_tether = (s40_tether != 0u) && (v32_dyn != 0u);
+	const uint  v40_split  = cvtu(s45_f * float(s38_substeps));
+	const uint  v41 = v37 + 1u;
+	const uint  v42 = v37 + 2u;
+	const uint  v24_q = v36 >> 2u;
+	const uint  v43_r = v36 & 3u;
+	const float v44_rcpSub = grcp(float(s38_substeps));
+	const float v45_maxFric = gmax(s67_fric, s46_sticky);
+	const float v46_gridDimF = float(s4_gridDim);
+	const uint  s43_sum = s42_caps + s43_boxes;
+	const uint  s61_totalBodies = b0_184 + s43_sum;
+	const float s62_backstopK = (s5_backstop == 2u) ? 0.0 : 4.0;
+	const bool  s36_stickyOn  = (s46_sticky > 0.0);
+
+	// =========================================================================
+	// OUTER SUBSTEP LOOP: 0x0694 .. 0x23b8 (s34 = 0 .. s38_substeps - 1)
+	// =========================================================================
+	for (uint s34 = 0u; s34 < s38_substeps; ++s34) {
+		const uint s63 = s34 + 1u;
+
+		// ---- 1. Verlet integration (dynamic verts) / skinned target (pinned verts) (0x069c..0x07c0) ----
+		if (v32_dyn != 0u) {
+			vec3 cur = ldsReadPos(tid);
+			float damp = (s34 == 0u) ? s10_damp0 : s11_dampN;
+			float dt2  = (s34 > v40_split) ? s44_f : s56_f;
+			vec3 vel   = cur - prevPos;
+			prevPos    = cur;
+			precise vec3 nextP = vec3(
+				fma(damp, vel.x, cur.x),
+				fma(damp, vel.y, cur.y),
+				fma(damp, vel.z, cur.z)
+			);
+			nextP.x = fma(s29_gx, dt2, nextP.x);
+			nextP.y = fma(s30_gy, dt2, nextP.y);
+			nextP.z = fma(s31_gz, dt2, nextP.z);
+			if (s68_extForce != 0u) {
+				float invSub2 = v44_rcpSub * v44_rcpSub;
+				uint fx_u, fy_u, fz_u;
+				LOAD_FMT_X(fx_u, 8, fmt8, v37, off8);
+				LOAD_FMT_X(fy_u, 8, fmt8, v41, off8);
+				LOAD_FMT_X(fz_u, 8, fmt8, v42, off8);
+				nextP.x = fma(uintBitsToFloat(fx_u), invSub2, nextP.x);
+				nextP.y = fma(uintBitsToFloat(fy_u), invSub2, nextP.y);
+				nextP.z = fma(uintBitsToFloat(fz_u), invSub2, nextP.z);
+			}
+			ldsWritePos(tid, nextP);
+		} else {
+			uint subOff = (s41_interp != 0u) ? ((s38_substeps - s34) - 1u) : 0u;
+			uint idx3 = subOff * s60 + tid;
+			uint a3 = idx3 * str3 + off3;
+			vec3 p = vec3(
+				uintBitsToFloat(LD_BYTE(3, a3, off3)),
+				uintBitsToFloat(LD_BYTE(3, a3 + 4u, off3)),
+				uintBitsToFloat(LD_BYTE(3, a3 + 8u, off3))
+			);
+			ldsWritePos(tid, p);
+		}
+
+		// ---- 2. Collision body interpolation into LDS[3072..] (threads 0..127, 0x07c0..0x0f54) ----
+		if (tid < 128u) {
+			uint btype = 0u;
+			if (v36 < max(s42_caps, s43_sum)) {
+				btype = (v36 < s42_caps) ? 1u : 2u;
+			} else if (v36 < s61_totalBodies) {
+				btype = 3u;
+			}
+			uint bdw = bodyBaseDw(v36);
+			// Zero-initialize 22 dwords (0x0844..0x0890), with type written at +15 (byte +60 = 12348).
+			for (uint k = 0u; k < 22u; ++k) lds_dwords[bdw + k] = 0u;
+			lds_dwords[bdw + 15u] = btype;
+
+			float tSub = float(s63) * v44_rcpSub;
+			if (btype == 3u) {
+				// Plane / type-3 collider (0x08b8..0x0a98)
+				float oneMinusT = 1.0 - tSub;
+				uint base9 = v39 * str9 + off9;
+				uint a524 = base9 + 524u, a476 = base9 + 476u, a540 = base9 + 540u, a508 = base9 + 508u, a492 = base9 + 492u;
+				float v0f  = uintBitsToFloat(LD_BYTE(9, a524,       off9));
+				float v1f  = uintBitsToFloat(LD_BYTE(9, a524 + 4u,  off9));
+				float v2f  = uintBitsToFloat(LD_BYTE(9, a524 + 8u,  off9));
+				float v3f  = uintBitsToFloat(LD_BYTE(9, a524 + 12u, off9));
+				float v12f = uintBitsToFloat(LD_BYTE(9, a476,       off9));
+				float v13f = uintBitsToFloat(LD_BYTE(9, a476 + 4u,  off9));
+				float v14f = uintBitsToFloat(LD_BYTE(9, a476 + 8u,  off9));
+				float v15f = uintBitsToFloat(LD_BYTE(9, a476 + 12u, off9));
+				float v16f = uintBitsToFloat(LD_BYTE(9, a540,       off9));
+				float v17f = uintBitsToFloat(LD_BYTE(9, a540 + 4u,  off9));
+				float v8f  = uintBitsToFloat(LD_BYTE(9, a508,       off9));
+				float v9f  = uintBitsToFloat(LD_BYTE(9, a508 + 4u,  off9));
+				float v10f = uintBitsToFloat(LD_BYTE(9, a508 + 8u,  off9));
+				float v11f = uintBitsToFloat(LD_BYTE(9, a508 + 12u, off9));
+				float v4f  = uintBitsToFloat(LD_BYTE(9, a492,       off9));
+				float v5f  = uintBitsToFloat(LD_BYTE(9, a492 + 4u,  off9));
+				float v6f  = uintBitsToFloat(LD_BYTE(9, a492 + 8u,  off9));
+				float v7f  = uintBitsToFloat(LD_BYTE(9, a492 + 12u, off9));
+
+				precise float px = fma(-v9f,  oneMinusT, v12f);
+				precise float py = fma(-v10f, oneMinusT, v13f);
+				precise float pz = fma(-v11f, oneMinusT, v14f);
+				precise float w2 = fma(v17f, v17f, fma(v16f, v16f, v3f * v3f));
+				float wlen = gsqrt(w2);
+				float r14 = v4f;
+				if (uintBitsToFloat(0x358637bdu) < wlen) {
+					float ang = oneMinusT * wlen;
+					float invW = grsq(w2);
+					float halfT = uintBitsToFloat(0x3da2f983u) * ang;
+					float sn = gsin(halfT);
+					float cs = gcos(halfT);
+					float sInv = sn * invW;
+					float qx = sInv * (-v16f);
+					float qy = sInv * (-v17f);
+					float qz = sInv * (-v3f);
+					// Rotate (v6,v7,v8) (0x0968..0x09c0)
+					precise float t19 = fma(-qy, v7f, v8f * qx) * 2.0;
+					precise float t20 = fma(-qz, v8f, v6f * qy) * 2.0;
+					precise float t21 = fma(-qx, v6f, v7f * qz) * 2.0;
+					precise float t26 = fma(-qy, v4f, v5f * qx) * 2.0;
+					v6f = fma(t19, cs, v6f); v7f = fma(t20, cs, v7f); v8f = fma(t21, cs, v8f);
+					v6f = fma(t21, qx, v6f); v7f = fma(t19, qy, v7f); v8f = fma(t20, qz, v8f);
+					v6f = fma(t20, -qy, v6f); v7f = fma(t21, -qz, v7f); v8f = fma(t19, -qx, v8f);
+					// Rotate (v15, v4, v5) (0x09c8..0x0a0c)
+					precise float u19 = fma(-qz, v5f, v15f * qy) * 2.0;
+					precise float u20 = fma(cs, u19, v4f);
+					precise float u4  = fma(-qx, v15f, v4f * qz) * 2.0;
+					u20 = fma(t26, qy, u20);
+					v15f = fma(t26, cs, v15f);
+					v5f  = fma(u4, cs, v5f);
+					v15f = fma(u4, qx, v15f);
+					r14  = fma(-qz, u4, u20);
+					v5f  = fma(u19, qz, v5f);
+					v15f = fma(u19, -qy, v15f);
+					v5f  = fma(t26, -qx, v5f);
+				}
+				lds_dwords[bdw + 20u] = floatBitsToUint(v16f);
+				lds_dwords[bdw + 21u] = floatBitsToUint(v17f);
+				lds_dwords[bdw + 0u]  = floatBitsToUint(px);
+				lds_dwords[bdw + 1u]  = floatBitsToUint(py);
+				lds_dwords[bdw + 2u]  = floatBitsToUint(pz);
+				lds_dwords[bdw + 3u]  = 0u;
+				lds_dwords[bdw + 4u]  = floatBitsToUint(v6f);
+				lds_dwords[bdw + 5u]  = floatBitsToUint(v7f);
+				lds_dwords[bdw + 6u]  = floatBitsToUint(v8f);
+				lds_dwords[bdw + 7u]  = 0u;
+				lds_dwords[bdw + 8u]  = floatBitsToUint(v15f);
+				lds_dwords[bdw + 9u]  = floatBitsToUint(r14);
+				lds_dwords[bdw + 10u] = floatBitsToUint(v5f);
+				lds_dwords[bdw + 11u] = 0u;
+				lds_dwords[bdw + 16u] = floatBitsToUint(v0f);
+				lds_dwords[bdw + 17u] = floatBitsToUint(v1f);
+				lds_dwords[bdw + 18u] = floatBitsToUint(v2f);
+				lds_dwords[bdw + 19u] = floatBitsToUint(v3f);
+			} else if (btype == 2u) {
+				// Box / OBB collider (0x0aa4..0x0d24)
+				float oneMinusT = 1.0 - tSub;
+				uint base9 = v38 * str9 + off9;
+				uint a448 = base9 + 448u, a464 = base9 + 464u, a384 = base9 + 384u;
+				uint a432 = base9 + 432u, a400 = base9 + 400u, a416 = base9 + 416u;
+				float v0f  = uintBitsToFloat(LD_BYTE(9, a448,       off9));
+				float v1f  = uintBitsToFloat(LD_BYTE(9, a448 + 4u,  off9));
+				float v2f  = uintBitsToFloat(LD_BYTE(9, a448 + 8u,  off9));
+				float v3f  = uintBitsToFloat(LD_BYTE(9, a448 + 12u, off9));
+				float v20f = uintBitsToFloat(LD_BYTE(9, a464,       off9));
+				float v12f = uintBitsToFloat(LD_BYTE(9, a384,       off9));
+				float v13f = uintBitsToFloat(LD_BYTE(9, a384 + 4u,  off9));
+				float v14f = uintBitsToFloat(LD_BYTE(9, a384 + 8u,  off9));
+				float v15f = uintBitsToFloat(LD_BYTE(9, a384 + 12u, off9));
+				float v16f = uintBitsToFloat(LD_BYTE(9, a432,       off9));
+				float v17f = uintBitsToFloat(LD_BYTE(9, a432 + 4u,  off9));
+				float v18f = uintBitsToFloat(LD_BYTE(9, a432 + 8u,  off9));
+				float v19f = uintBitsToFloat(LD_BYTE(9, a432 + 12u, off9));
+				float v4f  = uintBitsToFloat(LD_BYTE(9, a400,       off9));
+				float v5f  = uintBitsToFloat(LD_BYTE(9, a400 + 4u,  off9));
+				float v6f  = uintBitsToFloat(LD_BYTE(9, a400 + 8u,  off9));
+				float v7f  = uintBitsToFloat(LD_BYTE(9, a400 + 12u, off9));
+				float v8f  = uintBitsToFloat(LD_BYTE(9, a416,       off9));
+				float v9f  = uintBitsToFloat(LD_BYTE(9, a416 + 4u,  off9));
+				float v10f = uintBitsToFloat(LD_BYTE(9, a416 + 8u,  off9));
+				float v11f = uintBitsToFloat(LD_BYTE(9, a416 + 12u, off9));
+
+				float s25 = v19f, s26 = v0f, s19 = v3f;
+				float r27 = v9f, r28 = v10f, r30 = v4f;
+				precise float w2 = fma(v20f, v20f, fma(v3f, v3f, v2f * v2f));
+				precise float px = fma(oneMinusT, -v16f, v12f);
+				precise float pz = fma(-v18f, oneMinusT, v14f);
+				precise float py = fma(oneMinusT, -v17f, v13f);
+				float wlen = gsqrt(w2);
+				if (uintBitsToFloat(0x358637bdu) < wlen) {
+					float ang = oneMinusT * wlen;
+					float invW = grsq(w2);
+					float halfT = uintBitsToFloat(0x3da2f983u) * ang;
+					float sn = gsin(halfT);
+					float cs = gcos(halfT);
+					float sInv = sn * invW;
+					float qy = sInv * (-v3f);  // v17
+					float qx = sInv * (-v2f);  // v3
+					float qz = sInv * (-v20f); // v14
+					precise float t29 = fma(-qz, v10f, v11f * qy) * 2.0;
+					precise float t30 = fma(-qy, v9f,  v10f * qx) * 2.0;
+					precise float t27 = fma(-qx, v11f, v9f  * qz) * 2.0;
+					precise float t18 = fma(-qy, v15f, v4f  * qx) * 2.0;
+					precise float u49 = fma(cs, t29, v9f);
+					precise float t9  = fma(-qz, v7f,  v8f  * qy) * 2.0;
+					r28 = fma(cs, t27, v10f);
+					precise float t10 = fma(-qx, v8f,  v6f  * qz) * 2.0;
+					precise float u21 = fma(cs, t18, v5f);
+					u49  = fma(t30, qy, u49);
+					v11f = fma(t30, cs, v11f);
+					r28  = fma(t29, qz, r28);
+					v11f = fma(t27, qx, v11f);
+					r27  = fma(-qz, t27, u49);
+					precise float k49 = fma(-qx, v5f, v15f * qz) * 2.0;
+					r28  = fma(t30, -qx, r28);
+					precise float k30 = fma(-qy, v6f, v7f * qx) * 2.0;
+					v7f  = fma(t10, cs, v7f);
+					v11f = fma(t29, -qy, v11f);
+					precise float k29 = fma(cs, t9, v6f);
+					v7f  = fma(t9, qz, v7f);
+					u21  = fma(k49, qx, u21);
+					v8f  = fma(k30, cs, v8f);
+					v6f  = fma(qy, k30, k29);
+					v7f  = fma(k30, -qx, v7f);
+					v8f  = fma(t10, qx, v8f);
+					v6f  = fma(t10, -qz, v6f);
+					v8f  = fma(t9, -qy, v8f);
+					precise float m9 = fma(-qz, v4f, v5f * qy) * 2.0;
+					v4f  = fma(k49, cs, v4f);
+					v15f = fma(m9, cs, v15f);
+					r30  = fma(qz, m9, v4f);
+					v5f  = fma(-qy, m9, u21);
+					v15f = fma(t18, qy, v15f);
+					r30  = fma(t18, -qx, r30);
+					v15f = fma(k49, -qz, v15f);
+				}
+				lds_dwords[bdw + 14u] = floatBitsToUint(v11f);
+				lds_dwords[bdw + 0u]  = floatBitsToUint(px);
+				lds_dwords[bdw + 1u]  = floatBitsToUint(py);
+				lds_dwords[bdw + 2u]  = floatBitsToUint(pz);
+				lds_dwords[bdw + 3u]  = 0u;
+				lds_dwords[bdw + 4u]  = floatBitsToUint(v15f);
+				lds_dwords[bdw + 5u]  = floatBitsToUint(r30);
+				lds_dwords[bdw + 6u]  = floatBitsToUint(v5f);
+				lds_dwords[bdw + 7u]  = 0u;
+				lds_dwords[bdw + 8u]  = floatBitsToUint(v6f);
+				lds_dwords[bdw + 9u]  = floatBitsToUint(v7f);
+				lds_dwords[bdw + 10u] = floatBitsToUint(v8f);
+				lds_dwords[bdw + 11u] = 0u;
+				lds_dwords[bdw + 12u] = floatBitsToUint(r27);
+				lds_dwords[bdw + 13u] = floatBitsToUint(r28);
+				lds_dwords[bdw + 16u] = floatBitsToUint(s25);
+				lds_dwords[bdw + 17u] = floatBitsToUint(s26);
+				lds_dwords[bdw + 18u] = floatBitsToUint(v1f);
+				lds_dwords[bdw + 19u] = floatBitsToUint(v2f);
+				lds_dwords[bdw + 20u] = floatBitsToUint(s19);
+				lds_dwords[bdw + 21u] = floatBitsToUint(v20f);
+			} else if (btype == 1u) {
+				// Tapered capsule collider (0x0d30..0x0f4c): idxen=1 (v24_q), offen=1 (96*v43_r)
+				float oneMinusT = 1.0 - tSub;
+				uint base9 = v24_q * str9 + v43_r * 96u + off9;
+				uint a64 = base9 + 64u, a0 = base9, a80 = base9 + 80u;
+				uint a32 = base9 + 32u, a16 = base9 + 16u, a48 = base9 + 48u;
+				float v16f = uintBitsToFloat(LD_BYTE(9, a64,       off9));
+				float v17f = uintBitsToFloat(LD_BYTE(9, a64 + 4u,  off9));
+				float v18f = uintBitsToFloat(LD_BYTE(9, a64 + 8u,  off9));
+				float v4f  = uintBitsToFloat(LD_BYTE(9, a0,        off9));
+				float v5f  = uintBitsToFloat(LD_BYTE(9, a0  + 4u,  off9));
+				float v6f  = uintBitsToFloat(LD_BYTE(9, a0  + 8u,  off9));
+				float v7f  = uintBitsToFloat(LD_BYTE(9, a0  + 12u, off9));
+				float v19f = uintBitsToFloat(LD_BYTE(9, a80,       off9));
+				float v20f = uintBitsToFloat(LD_BYTE(9, a80 + 4u,  off9));
+				float v21f = uintBitsToFloat(LD_BYTE(9, a80 + 8u,  off9));
+				float v12f = uintBitsToFloat(LD_BYTE(9, a32,       off9));
+				float v13f = uintBitsToFloat(LD_BYTE(9, a32 + 4u,  off9));
+				float v14f = uintBitsToFloat(LD_BYTE(9, a32 + 8u,  off9));
+				float v15f = uintBitsToFloat(LD_BYTE(9, a32 + 12u, off9));
+				float v8f  = uintBitsToFloat(LD_BYTE(9, a16,       off9));
+				float v9f  = uintBitsToFloat(LD_BYTE(9, a16 + 4u,  off9));
+				float v10f = uintBitsToFloat(LD_BYTE(9, a16 + 8u,  off9));
+				float v11f = uintBitsToFloat(LD_BYTE(9, a16 + 12u, off9));
+				float v0f  = uintBitsToFloat(LD_BYTE(9, a48,       off9));
+				float v1f  = uintBitsToFloat(LD_BYTE(9, a48 + 4u,  off9));
+				float v2f  = uintBitsToFloat(LD_BYTE(9, a48 + 8u,  off9));
+				float v3f  = uintBitsToFloat(LD_BYTE(9, a48 + 12u, off9));
+
+				precise float px = fma(-v19f, oneMinusT, v4f);
+				precise float py = fma(-v20f, oneMinusT, v5f);
+				precise float pz = fma(-v21f, oneMinusT, v6f);
+				precise float w2 = fma(v18f, v18f, fma(v17f, v17f, v16f * v16f));
+				float taper = v15f;
+				float wlen = gsqrt(w2);
+				if (uintBitsToFloat(0x358637bdu) < wlen) {
+					float ang = oneMinusT * wlen;
+					float invW = grsq(w2);
+					float halfT = uintBitsToFloat(0x3da2f983u) * ang;
+					float sn = gsin(halfT);
+					float cs = gcos(halfT);
+					float sInv = sn * invW;
+					float qz = sInv * (-v18f); // v5
+					float qx = sInv * (-v16f); // v6
+					float qy = sInv * (-v17f); // v15
+					precise float t26 = fma(-qx, v14f, v12f * qz) * 2.0;
+					precise float t28 = fma(-qy, v12f, v13f * qx) * 2.0;
+					precise float t27 = fma(-qz, v13f, v14f * qy) * 2.0;
+					precise float t49 = fma(-qy, v8f,  v9f  * qx) * 2.0;
+					v13f = fma(t26, cs, v13f);
+					v14f = fma(t28, cs, v14f);
+					v12f = fma(t27, cs, v12f);
+					v13f = fma(t27, qz, v13f);
+					v14f = fma(t26, qx, v14f);
+					v12f = fma(t28, qy, v12f);
+					v13f = fma(t28, -qx, v13f);
+					v14f = fma(t27, -qy, v14f);
+					precise float u27 = fma(-qz, v9f,  v10f * qy) * 2.0;
+					v12f = fma(t26, -qz, v12f);
+					precise float u26 = fma(-qx, v10f, v8f  * qz) * 2.0;
+					v10f = fma(t49, cs, v10f);
+					v8f  = fma(u27, cs, v8f);
+					v9f  = fma(u26, cs, v9f);
+					v10f = fma(u26, qx, v10f);
+					v8f  = fma(t49, qy, v8f);
+					v9f  = fma(u27, qz, v9f);
+					v10f = fma(u27, -qy, v10f);
+					v8f  = fma(u26, -qz, v8f);
+					v9f  = fma(t49, -qx, v9f);
+				}
+				float rSlope = taper * grsq(fma(taper, -taper, 1.0));
+				lds_dwords[bdw + 14u] = 0u;
+				lds_dwords[bdw + 0u]  = floatBitsToUint(px);
+				lds_dwords[bdw + 1u]  = floatBitsToUint(py);
+				lds_dwords[bdw + 2u]  = floatBitsToUint(pz);
+				lds_dwords[bdw + 3u]  = floatBitsToUint(v7f);
+				lds_dwords[bdw + 4u]  = floatBitsToUint(v8f);
+				lds_dwords[bdw + 5u]  = floatBitsToUint(v9f);
+				lds_dwords[bdw + 6u]  = floatBitsToUint(v10f);
+				lds_dwords[bdw + 7u]  = floatBitsToUint(v11f);
+				lds_dwords[bdw + 8u]  = floatBitsToUint(v12f);
+				lds_dwords[bdw + 9u]  = floatBitsToUint(v13f);
+				lds_dwords[bdw + 10u] = floatBitsToUint(v14f);
+				lds_dwords[bdw + 11u] = floatBitsToUint(v3f);
+				lds_dwords[bdw + 12u] = floatBitsToUint(taper);
+				lds_dwords[bdw + 13u] = floatBitsToUint(rSlope);
+				lds_dwords[bdw + 16u] = floatBitsToUint(v0f);
+				lds_dwords[bdw + 17u] = floatBitsToUint(v1f);
+				lds_dwords[bdw + 18u] = floatBitsToUint(v2f);
+				lds_dwords[bdw + 19u] = floatBitsToUint(v16f);
+				lds_dwords[bdw + 20u] = floatBitsToUint(v17f);
+				lds_dwords[bdw + 21u] = floatBitsToUint(v18f);
+			}
+		}
+
+		barrier(); // 0x00000f54
+
+		// ---- 3. Constraint + Collision Iteration Loop (0x0f58..0x2150, workgroup-uniform trip count) ----
+		uint v19_hitBody = 0xffffffffu;
+		const uint  iterCount = (s34 > v40_split) ? s69_itersN : s59_iters0;
+		const float v18_fricDt = s46_sticky * ((s34 > v40_split) ? s44_f : s56_f);
+		const uint  s65_base = s60 * ((s41_interp != 0u) ? ((s38_substeps - s34) - 1u) : 0u);
+		const uint  v25_skinIdx = s65_base + tid;
+
+		for (uint s64 = 0u; s64 < iterCount; ++s64) {
+			// ---- Phase 2: max-distance tether on last iteration (0x0fa4..0x1084) ----
+			if (s64 == iterCount - 1u) {
+				if (s48_tether) {
+					uint a3 = v25_skinIdx * str3 + off3;
+					vec3 skinP = vec3(
+						uintBitsToFloat(LD_BYTE(3, a3, off3)),
+						uintBitsToFloat(LD_BYTE(3, a3 + 4u, off3)),
+						uintBitsToFloat(LD_BYTE(3, a3 + 8u, off3))
+					);
+					uint maxDU;
+					LOAD_FMT_X(maxDU, 10, fmt10, tid, off10);
+					float maxD_raw = uintBitsToFloat(maxDU);
+					vec3 cur = ldsReadPos(tid);
+					vec3 d = cur - skinP;
+					float limit = s57_f * maxD_raw;
+					precise float d2 = fma(d.z, d.z, fma(d.y, d.y, d.x * d.x));
+					float dlen = gsqrt(d2);
+					float invD = grsq(d2);
+					precise float corr = fma(maxD_raw, s57_f, -dlen);
+					float c = (dlen > limit) ? corr : 0.0;
+					bool nz = (uintBitsToFloat(0x358637bdu) < dlen);
+					vec3 dir = nz ? (d * invD) : vec3(0.0);
+					cur.x = fma(c, dir.x, cur.x);
+					cur.y = fma(c, dir.y, cur.y);
+					cur.z = fma(c, dir.z, cur.z);
+					ldsWritePos(tid, cur);
+				}
+				barrier(); // 0x00001084
+			}
+
+			// ---- Phases 3..6: 4-level long-range attachment tethers (0x1088..0x1694) ----
+			// 0x1098/0x10a4/0x10b0: 3x S_CSELECT_B64 -> uniform guard (s8!=0 && s64==0 && s12!=0)
+			if (s8_lraOn != 0u && s64 == 0u && s12_lra0 != 0u) {
+				uint lraLo[4] = uint[4](0u, s12_lra0, s13_lra1, s14_lra2);
+				uint lraHi[4] = uint[4](s12_lra0, s13_lra1, s14_lra2, s15_lra3);
+				for (uint lvl = 0u; lvl < 4u; ++lvl) {
+					uint cnt = lraHi[lvl] - lraLo[lvl];
+					if (lvl > 0u && cnt == 0u) break; // 0x1234 / 0x13b0 / 0x152c skip remaining levels & barriers
+					if (tid < cnt) {
+						uint cIdx = lraLo[lvl] + tid;
+						float stiff = uintBitsToFloat(LD_BYTE(11, cIdx * str11 + off11, off11));
+						if (!(stiff <= 0.0)) { // V_CMPX_NLE_F32(stiff, 0)
+							uint  isGlobal = LD_BYTE(12, cIdx * str12 + off12, off12);
+							float slack    = uintBitsToFloat(LD_BYTE(13, cIdx * str13 + off13, off13));
+							float restLen  = uintBitsToFloat(LD_BYTE(14, cIdx * str14 + off14, off14));
+							uint  vDst, vAnchor;
+							LOAD_FMT_X(vDst,    15, fmt15, (cIdx << 1u),      off15);
+							LOAD_FMT_X(vAnchor, 15, fmt15, (cIdx << 1u) + 1u, off15);
+							precise float effLen = fma(restLen, slack, restLen);
+							vec3 anchorP;
+							if (isGlobal != 0u) {
+								uint a3 = (s65_base + vAnchor) * str3 + off3;
+								anchorP = vec3(
+									uintBitsToFloat(LD_BYTE(3, a3, off3)),
+									uintBitsToFloat(LD_BYTE(3, a3 + 4u, off3)),
+									uintBitsToFloat(LD_BYTE(3, a3 + 8u, off3))
+								);
+							} else {
+								anchorP = ldsReadPos(vAnchor);
+							}
+							vec3 dstP = ldsReadPos(vDst);
+							vec3 diff = anchorP - dstP;
+							precise float d2 = fma(diff.z, diff.z, fma(diff.y, diff.y, diff.x * diff.x));
+							float scale = 0.0;
+							if (d2 > effLen * effLen) {
+								scale = fma(stiff * grsq(d2), -effLen, stiff);
+							}
+							dstP.x = fma(scale, diff.x, dstP.x);
+							dstP.y = fma(scale, diff.y, dstP.y);
+							dstP.z = fma(scale, diff.z, dstP.z);
+							ldsWritePos(vDst, dstP);
+						}
+					}
+					barrier(); // 0x1220, 0x139c, 0x1518, 0x1694
+				}
+			}
+
+			// ---- Phase 7: Graph-colored distance constraints (0x1698..0x189c) ----
+			for (uint c = 0u; c < s58_colors; ++c) {
+				uint lo = LD_SCALAR(16, c + off16_dw);
+				uint hi = LD_SCALAR(16, c + 1u + off16_dw);
+				uint eIdx = lo + tid;
+				if (eIdx < hi) {
+					uint vB, vA;
+					LOAD_FMT_X(vB, 17, fmt17, (eIdx << 1u) + 1u, off17);
+					LOAD_FMT_X(vA, 17, fmt17, (eIdx << 1u),      off17);
+					vec3 pB = ldsReadPos(vB);
+					vec3 pA = ldsReadPos(vA);
+					vec3 d  = pB - pA;
+					precise float d2 = fma(d.z, d.z, fma(d.y, d.y, d.x * d.x));
+					float dlen = gsqrt(d2);
+					if (!(dlen < uintBitsToFloat(0x358637bdu))) { // V_CMPX_NLT_F32
+						float rest = uintBitsToFloat(LD_BYTE(18, eIdx * str18 + off18, off18));
+						uint pinA = LD_BYTE(2, (vA >> 5u) * str2 + off2, off2) & (1u << (vA & 31u));
+						uint pinB = LD_BYTE(2, (vB >> 5u) * str2 + off2, off2) & (1u << (vB & 31u));
+						float invD = grsq(d2);
+						vec3 dir = d * invD;
+						float minRest = uintBitsToFloat(0x3f333333u) * rest; // 0.7 * rest
+						float stretch = dlen - rest;
+						float compress = (dlen < minRest) ? fma(uintBitsToFloat(0x3f333333u), -rest, dlen) : 0.0;
+						float corr = (dlen > rest) ? stretch : compress;
+						float w = (pinA == 0u && pinB == 0u) ? 0.5 : 1.0;
+						if (pinA == 0u) {
+							float s = w * corr;
+							pA.x = fma(dir.x, s, pA.x);
+							pA.y = fma(dir.y, s, pA.y);
+							pA.z = fma(dir.z, s, pA.z);
+							ldsWritePos(vA, pA);
+						}
+						if (pinB == 0u) {
+							float s = w * (-corr);
+							vec3 curB = ldsReadPos(vB);
+							curB.x = fma(dir.x, s, curB.x);
+							curB.y = fma(dir.y, s, curB.y);
+							curB.z = fma(dir.z, s, curB.z);
+							ldsWritePos(vB, curB);
+						}
+					}
+				}
+				barrier(); // 0x00001898
+			}
+
+			// ---- Phase 8: Backstop / normal-plane constraint (0x18a0..0x19a8) ----
+			if (s5_backstop != 0u) {
+				if (v32_dyn != 0u) {
+					uint a3 = v25_skinIdx * str3 + off3;
+					vec3 skinP = vec3(
+						uintBitsToFloat(LD_BYTE(3, a3, off3)),
+						uintBitsToFloat(LD_BYTE(3, a3 + 4u, off3)),
+						uintBitsToFloat(LD_BYTE(3, a3 + 8u, off3))
+					);
+					uint nxU, nyU, nzU, radU;
+					LOAD_FMT_X(nxU,  19, fmt19, v37, off19);
+					LOAD_FMT_X(nyU,  19, fmt19, v41, off19);
+					LOAD_FMT_X(nzU,  19, fmt19, v42, off19);
+					LOAD_FMT_X(radU, 20, fmt20, tid, off20);
+					vec3 nrm = vec3(uintBitsToFloat(nxU), uintBitsToFloat(nyU), uintBitsToFloat(nzU));
+					float rad = uintBitsToFloat(radU);
+					vec3 cur = ldsReadPos(tid);
+					vec3 diff = skinP - cur;
+					precise float nd = fma(diff.z, nrm.z, fma(diff.y, nrm.y, nrm.x * diff.x));
+					precise vec3 tang = vec3(
+						fma(-nd, nrm.x, diff.x),
+						fma(-nd, nrm.y, diff.y),
+						fma(-nd, nrm.z, diff.z)
+					);
+					precise float t2 = fma(tang.z, tang.z, fma(tang.y, tang.y, tang.x * tang.x));
+					float lim = (v33_tag == 0u) ? fma(rad, s7_f, s39_f) : (s7_f * rad);
+					precise float pen = fma(s62_backstopK, -t2, nd - lim);
+					float push = s6_f * gmax(0.0, pen);
+					cur.x = fma(push, nrm.x, cur.x);
+					cur.y = fma(push, nrm.y, cur.y);
+					cur.z = fma(push, nrm.z, cur.z);
+					ldsWritePos(tid, cur);
+				}
+				barrier(); // 0x000019a8
+			}
+
+			// ---- Phase 9: 3D spatial-grid collision + friction (0x19ac..0x2148) ----
+			// 0x19b8/0x19c4: 2x S_CSELECT_B64 -> skip if v32==0 || s9==0 || s61==0
+			if (v32_dyn == 0u || s9_collOn == 0u || s61_totalBodies == 0u) {
+				// 0x19d4..0x19ec: only reset v19 to -1 when v32!=0 && s9!=0 (i.e. s61==0)
+				if (v32_dyn != 0u && s9_collOn != 0u) v19_hitBody = 0xffffffffu;
+			} else {
+				vec3 origP = ldsReadPos(tid);
+				vec3 curP  = origP;
+				float pad  = 0.0;
+				uint  useBodyRadiusScale = 1u;
+				if (v33_tag != 0u) {
+					useBodyRadiusScale = 0u;
+					uint pU;
+					LOAD_FMT_X(pU, 21, fmt21, tid, off21);
+					pad = uintBitsToFloat(pU);
+				}
+				// Read spatial grid header from b22 (0x1a44: S_BUFFER_LOAD_DWORDX8)
+				vec3 gScale = vec3(
+					uintBitsToFloat(LD_SCALAR(22, off22_dw + 0u)),
+					uintBitsToFloat(LD_SCALAR(22, off22_dw + 1u)),
+					uintBitsToFloat(LD_SCALAR(22, off22_dw + 2u))
+				);
+				vec3 gMin = vec3(
+					uintBitsToFloat(LD_SCALAR(22, off22_dw + 4u)),
+					uintBitsToFloat(LD_SCALAR(22, off22_dw + 5u)),
+					uintBitsToFloat(LD_SCALAR(22, off22_dw + 6u))
+				);
+				v19_hitBody = 0xffffffffu;
+				float clampHi = uintBitsToFloat(0x3f7fffefu);
+				uint gz = cvtu(v46_gridDimF * gmed3(clampHi, grcp(gScale.z) * (origP.z - gMin.z), 0.0));
+				uint gy = cvtu(v46_gridDimF * gmed3(clampHi, grcp(gScale.y) * (origP.y - gMin.y), 0.0));
+				uint gx = cvtu(v46_gridDimF * gmed3(clampHi, grcp(gScale.x) * (origP.x - gMin.x), 0.0));
+				uint cellIdx = 2u + gx + s4_gridDim * (gy + s4_gridDim * gz);
+				uint a22 = cellIdx * str22 + off22;
+				uvec4 cell = uvec4(
+					LD_BYTE(22, a22,       off22),
+					LD_BYTE(22, a22 + 4u,  off22),
+					LD_BYTE(22, a22 + 8u,  off22),
+					LD_BYTE(22, a22 + 12u, off22)
+				);
+				uint cnt = cell.x & 0xffu;
+
+				// Collision body loop (0x1af8..0x1fcc)
+				for (uint s66 = 1u; s66 < cnt; ++s66) {
+					uint w = cell[s66 >> 2u];
+					uint sh = (s66 & 3u) << 3u;
+					uint bIdx = (w >> sh) & 0xffu;
+					uint bdw  = bodyBaseDw(bIdx);
+					uint btype = lds_dwords[bdw + 15u];
+
+					if (btype == 1u) {
+						// Capsule collider (0x1e0c..0x1fc4)
+						uint mword = (bIdx >> 5u) == 0u ? s16_mask0
+						           : (bIdx >> 5u) == 1u ? s17_mask1
+						           : (bIdx >> 5u) == 2u ? s18_mask2 : s19_mask3;
+						if ((mword & (1u << (bIdx & 31u))) != 0u) {
+							vec3 cP = vec3(uintBitsToFloat(lds_dwords[bdw]), uintBitsToFloat(lds_dwords[bdw + 1u]), uintBitsToFloat(lds_dwords[bdw + 2u]));
+							float rScale = (useBodyRadiusScale != 0u) ? uintBitsToFloat(lds_dwords[bdw + 3u]) : 1.0;
+							vec3 axis = vec3(uintBitsToFloat(lds_dwords[bdw + 4u]), uintBitsToFloat(lds_dwords[bdw + 5u]), uintBitsToFloat(lds_dwords[bdw + 6u]));
+							float segLen = uintBitsToFloat(lds_dwords[bdw + 7u]);
+							vec3 rel = curP - cP;
+							precise float rel2 = fma(rel.z, rel.z, fma(rel.y, rel.y, rel.x * rel.x));
+							precise float proj = fma(rel.z, axis.z, fma(rel.y, axis.y, axis.x * rel.x));
+							float taper  = uintBitsToFloat(lds_dwords[bdw + 12u]);
+							float rSlope = uintBitsToFloat(lds_dwords[bdw + 13u]);
+							float perp = gsqrt(fma(proj, -proj, rel2));
+							float t = gmax(0.0, gmin(segLen, fma(perp, rSlope, proj)));
+							vec3 closest = vec3(
+								fma(axis.x, t, cP.x),
+								fma(axis.y, t, cP.y),
+								fma(axis.z, t, cP.z)
+							);
+							vec3 upAxis = vec3(uintBitsToFloat(lds_dwords[bdw + 8u]), uintBitsToFloat(lds_dwords[bdw + 9u]), uintBitsToFloat(lds_dwords[bdw + 10u]));
+							float baseR = uintBitsToFloat(lds_dwords[bdw + 11u]);
+							precise float rad = fma(t, taper, fma(baseR, rScale, pad));
+							vec3 diff = curP - closest;
+							precise float d2 = fma(diff.z, diff.z, fma(diff.y, diff.y, diff.x * diff.x));
+							float dist = gsqrt(d2);
+							if (dist < s47_margin + rad) v19_hitBody = bIdx;
+							if (dist < rad) {
+								float invD = grsq(d2);
+								vec3 n = diff * invD;
+								if (uintBitsToFloat(0x358637bdu) > dist) {
+									vec3 fb = vec3(
+										fma(rSlope, -axis.x, upAxis.x),
+										fma(-axis.y, rSlope, upAxis.y),
+										fma(-axis.z, rSlope, upAxis.z)
+									);
+									float invFb = grsq(fma(fb.z, fb.z, fma(fb.y, fb.y, fb.x * fb.x)));
+									n = fb * invFb;
+								}
+								curP = vec3(
+									fma(n.x, rad, closest.x),
+									fma(n.y, rad, closest.y),
+									fma(n.z, rad, closest.z)
+								);
+								v19_hitBody = bIdx;
+							}
+						}
+					} else if (btype == 2u) {
+						// Box / OBB collider (0x1bf0..0x1e00)
+						vec3 bCenter = vec3(uintBitsToFloat(lds_dwords[bdw]), uintBitsToFloat(lds_dwords[bdw + 1u]), uintBitsToFloat(lds_dwords[bdw + 2u]));
+						vec3 ax0 = vec3(uintBitsToFloat(lds_dwords[bdw + 4u]), uintBitsToFloat(lds_dwords[bdw + 5u]), uintBitsToFloat(lds_dwords[bdw + 6u]));
+						vec3 ax1 = vec3(uintBitsToFloat(lds_dwords[bdw + 8u]), uintBitsToFloat(lds_dwords[bdw + 9u]), uintBitsToFloat(lds_dwords[bdw + 10u]));
+						vec3 ax2 = vec3(uintBitsToFloat(lds_dwords[bdw + 12u]), uintBitsToFloat(lds_dwords[bdw + 13u]), uintBitsToFloat(lds_dwords[bdw + 14u]));
+						vec3 rel = curP - bCenter;
+						precise float len0_2 = fma(ax0.z, ax0.z, fma(ax0.y, ax0.y, ax0.x * ax0.x));
+						precise float len1_2 = fma(ax1.z, ax1.z, fma(ax1.y, ax1.y, ax1.x * ax1.x));
+						precise float len2_2 = fma(ax2.z, ax2.z, fma(ax2.y, ax2.y, ax2.x * ax2.x));
+						precise float p0 = fma(ax0.z, rel.z, fma(rel.y, ax0.y, ax0.x * rel.x));
+						precise float p1 = fma(ax1.z, rel.z, fma(rel.y, ax1.y, ax1.x * rel.x));
+						precise float p2 = fma(ax2.z, rel.z, fma(rel.y, ax2.y, ax2.x * rel.x));
+						float r0 = grsq(len0_2), l0 = gsqrt(len0_2);
+						float r1 = grsq(len1_2), l1 = gsqrt(len1_2);
+						float r2 = grsq(len2_2), l2 = gsqrt(len2_2);
+						float d0 = r0 * p0, d1 = r1 * p1, d2 = r2 * p2;
+						if (abs(d2) < l2 && abs(d1) < l1 && abs(d0) < l0) {
+							float pen0 = l0 - abs(d0);
+							float pen1 = l1 - abs(d1);
+							float pen2 = l2 - abs(d2);
+							float c0 = r0 * d0, c1 = r1 * d1, c2 = r2 * d2;
+							v19_hitBody = bIdx;
+							uint axisSel = (pen0 < gmin(pen1, pen2)) ? 0u : ((pen1 < gmin(pen2, pen0)) ? 1u : 2u);
+							float selC = (axisSel == 1u) ? c1 : ((axisSel == 2u) ? c2 : c0);
+							float sgn  = (selC < 0.0) ? -1.0 : 1.0;
+							if (axisSel == 0u) c0 = sgn;
+							else if (axisSel == 1u) c1 = sgn;
+							else c2 = sgn;
+							precise vec3 tmp = vec3(
+								fma(ax0.x, c0, bCenter.x),
+								fma(ax0.y, c0, bCenter.y),
+								fma(ax0.z, c0, bCenter.z)
+							);
+							tmp.x = fma(c1, ax1.x, tmp.x);
+							tmp.y = fma(ax1.y, c1, tmp.y);
+							tmp.z = fma(ax1.z, c1, tmp.z);
+							curP.x = fma(ax2.x, c2, tmp.x);
+							curP.y = fma(c2, ax2.y, tmp.y);
+							curP.z = fma(c2, ax2.z, tmp.z);
+						} else {
+							if (abs(d0) < s47_margin + l0 && abs(d1) < s47_margin + l1 && abs(d2) < s47_margin + l2) {
+								v19_hitBody = bIdx;
+							}
+						}
+					} else {
+						// Plane / type-3 (or type-0) collider (0x1b6c..0x1be4)
+						vec3 plP = vec3(uintBitsToFloat(lds_dwords[bdw]), uintBitsToFloat(lds_dwords[bdw + 1u]), uintBitsToFloat(lds_dwords[bdw + 2u]));
+						vec3 plN = vec3(uintBitsToFloat(lds_dwords[bdw + 8u]), uintBitsToFloat(lds_dwords[bdw + 9u]), uintBitsToFloat(lds_dwords[bdw + 10u]));
+						precise float pen = fma(plN.z, plP.z - curP.z, fma(plP.y - curP.y, plN.y, fma(plN.x, plP.x - curP.x, pad)));
+						if (pen > -s47_margin) {
+							float push = gmax(0.0, pen);
+							v19_hitBody = bIdx;
+							curP.z = fma(push, plN.z, curP.z);
+							curP.y = fma(push, plN.y, curP.y);
+							curP.x = fma(push, plN.x, curP.x);
+						}
+					}
+				}
+
+				// Friction post-pass (0x1fd4..0x2128)
+				if (v45_maxFric > 0.0 && v19_hitBody != 0xffffffffu) {
+					uint hb = min(v19_hitBody, 127u);
+					uint bdw = bodyBaseDw(hb);
+					vec3 disp = curP - origP;
+					float lv0 = uintBitsToFloat(lds_dwords[bdw + 16u]) * v44_rcpSub;
+					float lv1 = uintBitsToFloat(lds_dwords[bdw + 17u]) * v44_rcpSub;
+					float lv2 = uintBitsToFloat(lds_dwords[bdw + 18u]) * v44_rcpSub;
+					float av0 = uintBitsToFloat(lds_dwords[bdw + 19u]) * v44_rcpSub;
+					float av1 = uintBitsToFloat(lds_dwords[bdw + 20u]) * v44_rcpSub;
+					float av2 = uintBitsToFloat(lds_dwords[bdw + 21u]) * v44_rcpSub;
+					// Body surface velocity at curP (0x2020..0x2090)
+					precise float bz = fma(av1, curP.x, -fma(av0, curP.y, lv2));
+					precise float bx = fma(av2, curP.y, -fma(curP.z, av1, lv0));
+					precise float by = fma(av0, curP.z, -fma(curP.x, av2, lv1));
+					vec3 relV = vec3(
+						(bx - prevPos.x) + curP.x,
+						(by - prevPos.y) + curP.y,
+						(bz - prevPos.z) + curP.z
+					);
+					precise float disp2 = fma(disp.z, disp.z, fma(disp.y, disp.y, disp.x * disp.x));
+					float invDisp = grsq(disp2);
+					vec3 nrm = disp * invDisp;
+					precise float vn = fma(relV.z, nrm.z, fma(relV.y, nrm.y, nrm.x * relV.x));
+					precise vec3 tangV = vec3(
+						fma(vn, -nrm.x, relV.x),
+						fma(vn, -nrm.y, relV.y),
+						fma(vn, -nrm.z, relV.z)
+					);
+					precise float tv2 = fma(tangV.z, tangV.z, fma(tangV.y, tangV.y, tangV.x * tangV.x));
+					vec3 fricDelta = vec3(0.0);
+					if (uintBitsToFloat(0x2b8cbcccu) < tv2) {
+						float dispLen = gsqrt(disp2);
+						float invTv   = grsq(tv2);
+						float maxSlip = fma(dispLen, s67_fric, v18_fricDt);
+						float frac    = gmin(1.0, invTv * maxSlip);
+						fricDelta     = tangV * frac;
+					}
+					curP -= fricDelta;
+				}
+				ldsWritePos(tid, curP);
+			}
+
+			barrier(); // 0x00002148
+		}
+
+		// ---- Phase 10: Sticky-contact reprojection (0x2154..0x23b4) ----
+		// 0x215c: S_CSELECT_B64 -> uniform guard (s9_collOn != 0 && s36_stickyOn)
+		if (s9_collOn != 0u && s36_stickyOn) {
+			if (v32_dyn != 0u) {
+				vec3 curP = ldsReadPos(tid);
+				uint prevBody = v22 & 0xffffu;
+				uint activeSticky = (prevBody != 0xffffu) ? prevBody : 0xffffffffu;
+				if (activeSticky != 0xffffffffu) {
+					uint hb = min(activeSticky, 127u);
+					uint bdw = bodyBaseDw(hb);
+					vec3 bC = vec3(uintBitsToFloat(lds_dwords[bdw]), uintBitsToFloat(lds_dwords[bdw + 1u]), uintBitsToFloat(lds_dwords[bdw + 2u]));
+					vec3 bX = vec3(uintBitsToFloat(lds_dwords[bdw + 4u]), uintBitsToFloat(lds_dwords[bdw + 5u]), uintBitsToFloat(lds_dwords[bdw + 6u]));
+					vec3 bY = vec3(uintBitsToFloat(lds_dwords[bdw + 8u]), uintBitsToFloat(lds_dwords[bdw + 9u]), uintBitsToFloat(lds_dwords[bdw + 10u]));
+					vec3 bZ = cross(bX, bY);
+					float lx = unpackHalf2x16(v22).y;
+					vec2  lyz = unpackHalf2x16(v23);
+					precise vec3 worldP = vec3(
+						fma(lyz.y, bZ.x, fma(lyz.x, bY.x, fma(lx, bX.x, bC.x))),
+						fma(lyz.y, bZ.y, fma(lyz.x, bY.y, fma(lx, bX.y, bC.y))),
+						fma(lyz.y, bZ.z, fma(lyz.x, bY.z, fma(lx, bX.z, bC.z)))
+					);
+					vec3 d = curP - worldP;
+					float dist = gsqrt(fma(d.z, d.z, fma(d.y, d.y, d.x * d.x)));
+					if (dist < v18_fricDt) {
+						curP = worldP;
+						activeSticky = hb;
+					} else {
+						activeSticky = 0xffffffffu;
+						v22 = 0x0000ffffu;
+						v23 = 0u;
+					}
+					ldsWritePos(tid, curP);
+				}
+				if (activeSticky == 0xffffffffu && v19_hitBody != 0xffffffffu) {
+					uint hb = min(v19_hitBody, 127u);
+					uint bdw = bodyBaseDw(hb);
+					vec3 bC = vec3(uintBitsToFloat(lds_dwords[bdw]), uintBitsToFloat(lds_dwords[bdw + 1u]), uintBitsToFloat(lds_dwords[bdw + 2u]));
+					vec3 bX = vec3(uintBitsToFloat(lds_dwords[bdw + 4u]), uintBitsToFloat(lds_dwords[bdw + 5u]), uintBitsToFloat(lds_dwords[bdw + 6u]));
+					vec3 bY = vec3(uintBitsToFloat(lds_dwords[bdw + 8u]), uintBitsToFloat(lds_dwords[bdw + 9u]), uintBitsToFloat(lds_dwords[bdw + 10u]));
+					vec3 bZ = cross(bX, bY);
+					vec3 rel = curP - bC;
+					float lx = fma(bX.z, rel.z, fma(rel.y, bX.y, bX.x * rel.x));
+					float ly = fma(bY.z, rel.z, fma(rel.y, bY.y, bY.x * rel.x));
+					float lz = fma(bZ.z, rel.z, fma(rel.y, bZ.y, bZ.x * rel.x));
+					uint hx = packHalf2x16(vec2(lx, 0.0)) & 0xffffu;
+					uint hy = packHalf2x16(vec2(ly, 0.0)) & 0xffffu;
+					uint hz = packHalf2x16(vec2(lz, 0.0)) & 0xffffu;
+					v22 = (hb & 0xffffu) | (hx << 16u);
+					v23 = hy | (hz << 16u);
+				}
+			}
+			barrier(); // 0x000023b0
+		}
+	}
+
+	// ---- Phase 11: Write final positions to b4 and sticky contact state to b5 (0x23bc..0x2408) ----
+	if (activeVert) {
+		vec3 finalP = ldsReadPos(tid);
+		uint a4 = tid * str4 + off4;
+		ST_BYTE(4, a4,      off4, floatBitsToUint(finalP.x));
+		ST_BYTE(4, a4 + 4u, off4, floatBitsToUint(finalP.y));
+		ST_BYTE(4, a4 + 8u, off4, floatBitsToUint(finalP.z));
+		if (s36_stickyOn) {
+			uint a5 = tid * str5 + off5;
+			ST_BYTE(5, a5,      off5, v22);
+			ST_BYTE(5, a5 + 4u, off5, v23);
+		}
+	}
+}

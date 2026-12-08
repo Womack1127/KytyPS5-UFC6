@@ -121,6 +121,14 @@ struct PreparedBindings {
 	// the views if the group still stands then.
 	bool image_group_kept = false;
 
+	// KYTY_SAMPLER_GROUP=1: immutable vk::Sampler handles for this stage's last program and
+	// sampler descriptors.
+	struct SamplerGroup {
+		const void*                                        program = nullptr;
+		std::vector<ShaderRecompiler::IR::DescriptorValue> descriptors;
+		std::vector<vk::Sampler>                           samplers;
+	} sampler_group;
+
 	struct RepeatKey {
 		const void* program  = nullptr;
 		uint64_t    images   = 0;

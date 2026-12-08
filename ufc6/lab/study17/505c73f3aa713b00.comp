@@ -1,0 +1,253 @@
+#version 460
+// Hand-written native 64-thread replacement for UFC 6 compute shader 505c73f3aa713b00
+// (3-stage sparse morph-target / blendshape vertex position accumulator).
+//
+// Matches spv_505c73f3aa713b00_r204.spvasm (xxh3 a09d07226cd02c89) interface and bit-exact math,
+// running at native local_size_x = 64 (1 guest lane per host invocation, 2 warps/CTA on RTX 3090)
+// instead of LocalSize 32 with lane_count = 2.
+#extension GL_EXT_scalar_block_layout : require
+#extension GL_EXT_spirv_intrinsics : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference_uvec2 : require
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+// Match translation float controls: SignedZeroInfNanPreserve 32 (4461, cap 4466).
+spirv_execution_mode(extensions = ["SPV_KHR_float_controls"], capabilities = [4466], 4461, 32);
+
+spirv_instruction(set = "GLSL.std.450", id = 79) float nmin(float a, float b);
+
+layout(push_constant) uniform BufferResource { uint w[32]; } vsharp;
+layout(set = 0, binding = 0, std430) buffer Buf { uint d[]; } buffers[10];
+layout(set = 0, binding = 56, scalar) uniform UBuf { uint d[16384]; } uniform_buffers[1];
+
+// KYTY_GPU_DIRTY_TRACK=1: in spv_505c73f3aa713b00_r204.spvasm (L197-206, L2915-2960),
+// push words 8-9 hold the 64-bit track table address; entry 9 (+144 bytes) holds
+// {bitmap lo, hi, byte offset of buffers[9], tracked bytes}.
+layout(buffer_reference, std430, buffer_reference_align = 16) buffer TrackEntry { uvec4 e; };
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer TrackWord { uint w; };
+
+uvec2 addOffset(uvec2 a, uint o) {
+	const uint lo = a.x + o;
+	return uvec2(lo, a.y + (lo < a.x ? 1u : 0u));
+}
+
+void markStore9(uint dwIdx, uint bufLen) {
+	const uvec2 table = uvec2(vsharp.w[8], vsharp.w[9]);
+	if ((table.x | table.y) == 0u || dwIdx >= bufLen) return;
+	const uvec4 e = TrackEntry(addOffset(table, 144u)).e;
+	const uint off = e.z + (dwIdx << 2u);
+	if ((e.x | e.y) == 0u || off >= e.w) return;
+	const uint bit = 1u << ((off >> 2u) & 31u);
+	TrackWord word = TrackWord(addOffset(e.xy, (off >> 7u) << 2u));
+	if ((word.w & bit) != bit) atomicOr(word.w, bit);
+}
+
+const uint CAP  = 536870848u;  // 0x1fffffc0: scalar dword-load guard
+const uint BCAP = 2147483392u; // 0x7fffff00: byte-address load/store guard
+const float INV255 = uintBitsToFloat(0x3b808081u); // 1.0f / 255.0f
+
+#define ULD0(dw) ((dw) < 16384u ? uniform_buffers[0].d[min((dw), 16383u)] : 0u)
+#define B_OFF(b) ((vsharp.w[(b) >> 2u] >> (((b) & 3u) << 3u)) & 255u)
+#define BIDX(a, base) (min(((a) >= (base)) ? (a) : BCAP, BCAP) >> 2u)
+
+#define LD_SCALAR(B, dw) ((dw) < CAP ? buffers[B].d[min((dw), CAP)] : 0u)
+#define LD_BYTE(B, raw_b, base_b) (buffers[B].d[BIDX((raw_b), (base_b))])
+
+#define ST_BYTE9(raw_b, base_b, val, len9) do { \
+	uint _dw = BIDX((raw_b), (base_b)); \
+	buffers[9].d[_dw] = (val); \
+	markStore9(_dw, (len9)); \
+} while (false)
+
+// RDNA2 V_MIN_F32: NMin with -0.0 winning on +-0 tie (matches spvasm L1030-1039).
+float gmin(float a, float b) {
+	uint ua = floatBitsToUint(a), ub = floatBitsToUint(b);
+	return ((ua | ub) & 0x7fffffffu) == 0u ? uintBitsToFloat(ua | ub) : nmin(a, b);
+}
+
+// 4-channel u8 mask blend: min_{i=0..3}(mix(s[i], 1.0, b[i]/255.0)) (matches spvasm L892-1097).
+float evalMask4(uint maskU, float s4, float s5, float s6, float s7) {
+	float b0 = float(maskU & 255u);
+	float b1 = float((maskU >> 8u) & 255u);
+	float b2 = float((maskU >> 16u) & 255u);
+	float b3 = float((maskU >> 24u) & 255u);
+
+	precise float m0 = fma(s4, -(INV255 * b0), fma(INV255, b0, s4));
+	precise float m1 = fma(s5, -(INV255 * b1), fma(INV255, b1, s5));
+	precise float m2 = fma(s6, -(INV255 * b2), fma(INV255, b2, s6));
+	precise float m3 = fma(s7, -(INV255 * b3), fma(INV255, b3, s7));
+
+	return gmin(gmin(m3, gmin(m0, m1)), m2);
+}
+
+void main() {
+	const uint gid = (gl_WorkGroupID.x << 6u) + gl_LocalInvocationIndex;
+
+	const uint off0_dw = B_OFF(0u) >> 2u;
+	const uint vtxCount = ULD0(off0_dw + 24u); // cb offset 96
+	if (gid >= vtxCount) return;
+
+	const uint off1 = B_OFF(1u);
+	const uint off2 = B_OFF(2u);
+	const uint off3 = B_OFF(3u);
+	const uint off4 = B_OFF(4u); const uint off4_dw = off4 >> 2u;
+	const uint off5 = B_OFF(5u);
+	const uint off6 = B_OFF(6u); const uint off6_dw = off6 >> 2u;
+	const uint off7 = B_OFF(7u);
+	const uint off8 = B_OFF(8u); const uint off8_dw = off8 >> 2u;
+	const uint off9 = B_OFF(9u);
+
+	const uint stageCtrl = ULD0(off0_dw + 27u); // cb offset 108
+	const uint entryIdx  = LD_BYTE(1, (gid << 2u) + off1, off1);
+	const uint hdrByte   = entryIdx << 2u;      // v7
+	uint stageByte       = hdrByte + 4u;        // v3: running byte cursor in buffers[2]
+
+	const uint v2_hdr = LD_BYTE(2, hdrByte + off2, off2);
+
+	float accX = 0.0; // v5
+	float accY = 0.0; // v4
+	float accZ = 0.0; // v6
+
+	// =========================================================================
+	// STAGE 1: buffers[3] (sparse fp16x3+u16 deltas), buffers[4] (weights)
+	// =========================================================================
+	if (((stageCtrl & 1u) & v2_hdr) != 0u) {
+		if ((stageCtrl & 0x00010000u) == 0u) {
+			const uint morphOff = LD_BYTE(2, hdrByte + 4u + off2, off2);
+			const uint wBase    = ULD0(off0_dw + 16u); // cb offset 64
+			const uint count    = LD_BYTE(3, (morphOff << 2u) + off3, off3);
+			uint curByte        = (morphOff << 2u) + 4u;
+
+			precise float sumX = 0.0; // v6
+			precise float sumY = 0.0; // v5
+			precise float sumZ = 0.0; // v4
+			for (uint i = 0u; i < count; ++i) {
+				const uint w0 = LD_BYTE(3, curByte + off3, off3);
+				const uint w1 = LD_BYTE(3, curByte + 4u + off3, off3);
+				curByte += 8u;
+				const uint wByte = wBase + ((w1 >> 14u) & 0xfffffffcu);
+				const float wt   = uintBitsToFloat(LD_BYTE(4, wByte + off4, off4));
+				const vec2 dxy   = unpackHalf2x16(w0);
+				const float dz   = unpackHalf2x16(w1 & 0xffffu).x;
+				sumX = fma(dxy.x, wt, sumX);
+				sumY = fma(dxy.y, wt, sumY);
+				sumZ = fma(dz,    wt, sumZ);
+			}
+
+			const uint maskU    = LD_BYTE(2, hdrByte + 8u + off2, off2);
+			const uint wtCount  = ULD0(off0_dw + 0u);  // cb offset 0
+			const float scale   = uintBitsToFloat(ULD0(off0_dw + 8u)); // cb offset 32
+			const uint maskDw   = (((wtCount << 2u) + wBase) + 0xfffffff0u) >> 2u;
+			const float s4 = uintBitsToFloat(LD_SCALAR(4, maskDw + 0u + off4_dw));
+			const float s5 = uintBitsToFloat(LD_SCALAR(4, maskDw + 1u + off4_dw));
+			const float s6 = uintBitsToFloat(LD_SCALAR(4, maskDw + 2u + off4_dw));
+			const float s7 = uintBitsToFloat(LD_SCALAR(4, maskDw + 3u + off4_dw));
+
+			const float wMask = evalMask4(maskU, s4, s5, s6, s7);
+			accX = (scale * sumX) * wMask;
+			accY = (scale * sumY) * wMask;
+			accZ = (scale * sumZ) * wMask;
+		}
+		stageByte += 8u; // 0x00000280: always advances when stage-1 bit is set in v2_hdr
+	}
+
+	// =========================================================================
+	// STAGE 2: buffers[5] (sparse fp16x3+u16 deltas), buffers[6] (weights)
+	// =========================================================================
+	if (((stageCtrl & 2u) & v2_hdr) != 0u) {
+		if ((stageCtrl & 0x00020000u) == 0u) {
+			const uint morphOff = LD_BYTE(2, stageByte + off2, off2);
+			const uint wBase    = ULD0(off0_dw + 17u); // cb offset 68
+			const uint count    = LD_BYTE(5, (morphOff << 2u) + off5, off5);
+			uint curByte        = (morphOff << 2u) + 4u;
+
+			precise float sumX = 0.0; // v9
+			precise float sumY = 0.0; // v8
+			precise float sumZ = 0.0; // v7
+			for (uint i = 0u; i < count; ++i) {
+				const uint w0 = LD_BYTE(5, curByte + off5, off5);
+				const uint w1 = LD_BYTE(5, curByte + 4u + off5, off5);
+				curByte += 8u;
+				const uint wByte = wBase + ((w1 >> 14u) & 0xfffffffcu);
+				const float wt   = uintBitsToFloat(LD_BYTE(6, wByte + off6, off6));
+				const vec2 dxy   = unpackHalf2x16(w0);
+				const float dz   = unpackHalf2x16(w1 & 0xffffu).x;
+				sumX = fma(dxy.x, wt, sumX);
+				sumY = fma(dxy.y, wt, sumY);
+				sumZ = fma(dz,    wt, sumZ);
+			}
+
+			const uint maskU    = LD_BYTE(2, stageByte + 4u + off2, off2);
+			const uint wtCount  = ULD0(off0_dw + 1u);  // cb offset 4
+			const float scale   = uintBitsToFloat(ULD0(off0_dw + 9u)); // cb offset 36
+			const uint maskDw   = (((wtCount << 2u) + wBase) + 0xfffffff0u) >> 2u;
+			const float s4 = uintBitsToFloat(LD_SCALAR(6, maskDw + 0u + off6_dw));
+			const float s5 = uintBitsToFloat(LD_SCALAR(6, maskDw + 1u + off6_dw));
+			const float s6 = uintBitsToFloat(LD_SCALAR(6, maskDw + 2u + off6_dw));
+			const float s7 = uintBitsToFloat(LD_SCALAR(6, maskDw + 3u + off6_dw));
+
+			const float wMask = evalMask4(maskU, s4, s5, s6, s7);
+			precise float nx = fma(wMask, scale * sumX, accX);
+			precise float ny = fma(wMask, scale * sumY, accY);
+			precise float nz = fma(wMask, scale * sumZ, accZ);
+			accX = nx; accY = ny; accZ = nz;
+		}
+		stageByte += 8u; // 0x00000470: always advances when stage-2 bit is set in v2_hdr
+	}
+
+	// =========================================================================
+	// STAGE 3: buffers[7] (sparse fp16x3+u16 deltas), buffers[8] (weights)
+	// =========================================================================
+	if (((stageCtrl & 4u) & v2_hdr) != 0u && (stageCtrl & 0x00040000u) == 0u) {
+		const uint morphOff = LD_BYTE(2, stageByte + off2, off2);
+		const uint wBase    = ULD0(off0_dw + 18u); // cb offset 72
+		const uint count    = LD_BYTE(7, (morphOff << 2u) + off7, off7);
+		uint curByte        = (morphOff << 2u) + 4u;
+
+		precise float sumX = 0.0; // v9
+		precise float sumY = 0.0; // v8
+		precise float sumZ = 0.0; // v7
+		for (uint i = 0u; i < count; ++i) {
+			const uint w0 = LD_BYTE(7, curByte + off7, off7);
+			const uint w1 = LD_BYTE(7, curByte + 4u + off7, off7);
+			curByte += 8u;
+			const uint wByte = wBase + ((w1 >> 14u) & 0xfffffffcu);
+			const float wt   = uintBitsToFloat(LD_BYTE(8, wByte + off8, off8));
+			const vec2 dxy   = unpackHalf2x16(w0);
+			const float dz   = unpackHalf2x16(w1 & 0xffffu).x;
+			sumX = fma(dxy.x, wt, sumX);
+			sumY = fma(dxy.y, wt, sumY);
+			sumZ = fma(dz,    wt, sumZ);
+		}
+
+		const uint maskU    = LD_BYTE(2, stageByte + 4u + off2, off2);
+		const uint wtCount  = ULD0(off0_dw + 2u);  // cb offset 8
+		const float scale   = uintBitsToFloat(ULD0(off0_dw + 10u)); // cb offset 40
+		const uint maskDw   = (((wtCount << 2u) + wBase) + 0xfffffff0u) >> 2u;
+		const float s4 = uintBitsToFloat(LD_SCALAR(8, maskDw + 0u + off8_dw));
+		const float s5 = uintBitsToFloat(LD_SCALAR(8, maskDw + 1u + off8_dw));
+		const float s6 = uintBitsToFloat(LD_SCALAR(8, maskDw + 2u + off8_dw));
+		const float s7 = uintBitsToFloat(LD_SCALAR(8, maskDw + 3u + off8_dw));
+
+		const float wMask = evalMask4(maskU, s4, s5, s6, s7);
+		precise float nx = fma(wMask, scale * sumX, accX);
+		precise float ny = fma(wMask, scale * sumY, accY);
+		precise float nz = fma(wMask, scale * sumZ, accZ);
+		accX = nx; accY = ny; accZ = nz;
+	}
+
+	// =========================================================================
+	// EPILOGUE: read-modify-write vec3 position in buffers[9] + dirty-track
+	// =========================================================================
+	const uint dstVtx  = (v2_hdr >> 8u) & 0x00ffffffu;
+	const uint outByte = dstVtx * 12u + ULD0(off0_dw + 25u); // cb offset 100
+	const float px = uintBitsToFloat(LD_BYTE(9, outByte + off9, off9)) + accX;
+	const float py = uintBitsToFloat(LD_BYTE(9, outByte + 4u + off9, off9)) + accY;
+	const float pz = uintBitsToFloat(LD_BYTE(9, outByte + 8u + off9, off9)) + accZ;
+
+	const uint len9 = uint(buffers[9].d.length());
+	ST_BYTE9(outByte + off9,      off9, floatBitsToUint(px), len9);
+	ST_BYTE9(outByte + 4u + off9, off9, floatBitsToUint(py), len9);
+	ST_BYTE9(outByte + 8u + off9, off9, floatBitsToUint(pz), len9);
+}

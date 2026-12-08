@@ -12,8 +12,11 @@
 #include "common/timer.h"
 #include "common/switches.h"
 #include "graphics/host_gpu/aftermath.h"
+#include "graphics/host_gpu/renderer/dlss.h"
+#include "graphics/host_gpu/renderer/fsr.h"
 #include "graphics/host_gpu/renderer/gpuZones.h"
 #include "graphics/host_gpu/graphicContext.h"
+#include "graphics/host_gpu/portability.h"
 #include "graphics/host_gpu/renderer/render.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
 #include "graphics/host_gpu/vulkanCommon.h"
@@ -430,7 +433,7 @@ static vk::Device VulkanCreateDevice(GraphicContext& graphics,
 
 	// KYTY_READBACK_QUEUE=1: a second queue for guest readbacks (ReadbackQueue), preferably of a
 	// transfer-only family (the copy engine).
-	std::array<vk::DeviceQueueCreateInfo, 2> queue_create_infos {queue_create_info, {}};
+	std::array<vk::DeviceQueueCreateInfo, 3> queue_create_infos {queue_create_info, {}, {}};
 	uint32_t                                 queue_create_count = 1;
 	if (const char* readback = KYTY_GETENV("KYTY_READBACK_QUEUE");
 	    readback != nullptr && readback[0] != '0') {
@@ -464,6 +467,42 @@ static vk::Device VulkanCreateDevice(GraphicContext& graphics,
 			            vk::to_string(families[best].queueFlags).c_str());
 		} else {
 			std::printf("readback queue: no second family with transfer support\n");
+		}
+	}
+	// KYTY_ASYNC_QUEUE=1: two queues for the async compute path (GraphicContext::async_queue),
+	// preferably of a compute-only family, else queues 1 and 2 of the graphics family. Without
+	// either the switch stays off.
+	static constexpr std::array<float, 3> async_priorities {1.0f, 1.0f, 1.0f};
+	graphics.async_family = static_cast<uint32_t>(-1);
+	if (const char* async = KYTY_GETENV("KYTY_ASYNC_QUEUE"); async != nullptr && async[0] != '0') {
+		uint32_t family_count = 0;
+		physical_device.getQueueFamilyProperties(&family_count, nullptr);
+		std::vector<vk::QueueFamilyProperties> families(family_count);
+		physical_device.getQueueFamilyProperties(&family_count, families.data());
+		for (uint32_t family = 0; family < family_count; family++) {
+			const auto flags = families[family].queueFlags;
+			if (family != queue_family && family != graphics.readback_family &&
+			    (flags & vk::QueueFlagBits::eCompute) && !(flags & vk::QueueFlagBits::eGraphics) &&
+			    families[family].queueCount >= 2) {
+				graphics.async_family                                    = family;
+				queue_create_infos[queue_create_count].queueFamilyIndex = family;
+				queue_create_infos[queue_create_count].queueCount       = 2;
+				queue_create_infos[queue_create_count].pQueuePriorities = async_priorities.data();
+				queue_create_count++;
+				break;
+			}
+		}
+		if (graphics.async_family == static_cast<uint32_t>(-1) &&
+		    families[queue_family].queueCount >= 3) {
+			graphics.async_family                  = queue_family;
+			queue_create_infos[0].queueCount       = 3;
+			queue_create_infos[0].pQueuePriorities = async_priorities.data();
+		}
+		if (graphics.async_family != static_cast<uint32_t>(-1)) {
+			std::printf("async queue: family %u (%s)\n", graphics.async_family,
+			            vk::to_string(families[graphics.async_family].queueFlags).c_str());
+		} else {
+			std::printf("async queue: off, no compute family with two free queues\n");
 		}
 	}
 
@@ -580,6 +619,30 @@ static vk::Device VulkanCreateDevice(GraphicContext& graphics,
 		maximal_reconvergence.pNext = &uniform_control_flow;
 		supported_features2.pNext   = &maximal_reconvergence;
 	}
+	// AMD FSR (only when AMD's runtime loaded): what the card has of the features its upscalers'
+	// shaders may use (FSR 4: cooperative matrices and 8-bit floats; its INT8 variants: 8-bit
+	// integers and dot products). The extensions are only in the list when the card has them and
+	// FSR is on (WindowContext::CreateVulkan); the features are enabled below.
+	const bool fsr_features = Fsr::Loaded();
+	const bool fsr_cooperative_matrix_extension =
+	    fsr_features && HasExtension(device_extensions, VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME);
+	const bool fsr_float8_extension =
+	    fsr_features && HasExtension(device_extensions, VK_EXT_SHADER_FLOAT8_EXTENSION_NAME);
+	vk::PhysicalDeviceVulkan11Features             supported_features11 {};
+	vk::PhysicalDeviceCooperativeMatrixFeaturesKHR fsr_cooperative_matrix {};
+	vk::PhysicalDeviceShaderFloat8FeaturesEXT      fsr_float8 {};
+	if (fsr_features) {
+		supported_features11.pNext = supported_features2.pNext;
+		supported_features2.pNext  = &supported_features11;
+	}
+	if (fsr_cooperative_matrix_extension) {
+		fsr_cooperative_matrix.pNext = supported_features2.pNext;
+		supported_features2.pNext    = &fsr_cooperative_matrix;
+	}
+	if (fsr_float8_extension) {
+		fsr_float8.pNext          = supported_features2.pNext;
+		supported_features2.pNext = &fsr_float8;
+	}
 	physical_device.getFeatures2(&supported_features2);
 	graphics.maximal_reconvergence_enabled =
 	    reconvergence_extension && uniform_control_flow.shaderSubgroupUniformControlFlow == VK_TRUE &&
@@ -593,6 +656,7 @@ static vk::Device VulkanCreateDevice(GraphicContext& graphics,
 
 	auto features12 = WindowContext::RequiredVulkan12Features();
 	features12.shaderSharedInt64Atomics = supported_features12.shaderSharedInt64Atomics;
+	features12.uniformBufferStandardLayout = supported_features12.uniformBufferStandardLayout;
 	vk::PhysicalDeviceWorkgroupMemoryExplicitLayoutFeaturesKHR workgroup_layout {};
 	workgroup_layout.workgroupMemoryExplicitLayout =
 	    supported_workgroup_layout.workgroupMemoryExplicitLayout;
@@ -793,6 +857,52 @@ static vk::Device VulkanCreateDevice(GraphicContext& graphics,
 	    supported_features13.pipelineCreationCacheControl == VK_TRUE;
 	features13.subgroupSizeControl =
 	    graphics.compute_subgroup_size_control_enabled ? VK_TRUE : VK_FALSE;
+	// AMD FSR (KYTY_FSR_DIR, only when AMD's runtime loaded): its backend picks FP16 and wave64
+	// shader variants from what the card supports, so the device enables those features when the
+	// card has them. The engine's own shaders do not change (ShaderRecompiler keeps its settings).
+	// AMD's runtime decides what its shaders use from the card's extension and feature lists (it
+	// cannot see what this device turned on), so the device turns on every one of those the card has:
+	// FSR 4's cooperative matrices and 8-bit floats, the INT8 variants' 8-bit integers and dot
+	// products, 8- and 16-bit buffer access. Only what the card supports; none of it is required.
+	if (fsr_features) {
+		features12.shaderFloat16         = supported_features12.shaderFloat16 == VK_TRUE ? VK_TRUE : features12.shaderFloat16;
+		device_features.shaderInt16      = supported_features2.features.shaderInt16;
+		features13.subgroupSizeControl   = supported_features13.subgroupSizeControl == VK_TRUE ? VK_TRUE : features13.subgroupSizeControl;
+		features13.computeFullSubgroups  = supported_features13.computeFullSubgroups;
+		features12.shaderInt8            = supported_features12.shaderInt8;
+		features12.uniformAndStorageBuffer8BitAccess = supported_features12.uniformAndStorageBuffer8BitAccess;
+		features11.uniformAndStorageBuffer16BitAccess = supported_features11.uniformAndStorageBuffer16BitAccess;
+		features13.shaderIntegerDotProduct = supported_features13.shaderIntegerDotProduct;
+		// Robust cooperative-matrix loads are not asked for (AMD's shaders stay within their buffers).
+		fsr_cooperative_matrix.cooperativeMatrixRobustBufferAccess = VK_FALSE;
+		if (!fsr_cooperative_matrix_extension) {
+			fsr_cooperative_matrix.cooperativeMatrix = VK_FALSE;
+		}
+		if (!fsr_float8_extension) {
+			fsr_float8.shaderFloat8 = VK_FALSE;
+		}
+		// 8-bit float matrices need cooperative matrices on.
+		fsr_float8.shaderFloat8CooperativeMatrix =
+		    fsr_float8_extension && fsr_float8.shaderFloat8CooperativeMatrix == VK_TRUE &&
+		            fsr_cooperative_matrix.cooperativeMatrix == VK_TRUE
+		        ? VK_TRUE
+		        : VK_FALSE;
+		std::printf("FSR: device features for AMD's runtime: shaderFloat16 %u shaderInt16 %u "
+		            "subgroupSizeControl %u computeFullSubgroups %u shaderInt8 %u "
+		            "shaderIntegerDotProduct %u uniformAndStorageBuffer8BitAccess %u "
+		            "uniformAndStorageBuffer16BitAccess %u cooperativeMatrix %u shaderFloat8 %u "
+		            "shaderFloat8CooperativeMatrix %u\n",
+		            static_cast<uint32_t>(features12.shaderFloat16), static_cast<uint32_t>(device_features.shaderInt16),
+		            static_cast<uint32_t>(features13.subgroupSizeControl),
+		            static_cast<uint32_t>(features13.computeFullSubgroups),
+		            static_cast<uint32_t>(features12.shaderInt8),
+		            static_cast<uint32_t>(features13.shaderIntegerDotProduct),
+		            static_cast<uint32_t>(features12.uniformAndStorageBuffer8BitAccess),
+		            static_cast<uint32_t>(features11.uniformAndStorageBuffer16BitAccess),
+		            static_cast<uint32_t>(fsr_cooperative_matrix.cooperativeMatrix),
+		            static_cast<uint32_t>(fsr_float8.shaderFloat8),
+		            static_cast<uint32_t>(fsr_float8.shaderFloat8CooperativeMatrix));
+	}
 
 	// Storage buffer range checks can be left to the device when out-of-range dword accesses are
 	// defined (robustBufferAccess2, checked in units of at most a dword) and a range too short for
@@ -806,9 +916,26 @@ static vk::Device VulkanCreateDevice(GraphicContext& graphics,
 	    robustness2.nullDescriptor == VK_TRUE &&
 	    robustness2_properties.robustStorageBufferAccessSizeAlignment <= sizeof(uint32_t);
 	ShaderRecompiler::SetHardwareStorageBufferBounds(graphics.hardware_storage_buffer_bounds);
+	// KYTY_UNIFORM_BUFFERS=1: constant-only buffers also bound as uniform buffers, read as packed
+	// words (uniformBufferStandardLayout) in a 64 KiB view, out-of-range words reading zero. The
+	// device checks uniform ranges in up to 16-byte units (NVIDIA: 16): a buffer whose size is not
+	// a multiple of 16 may read guest memory just past its end instead of zero.
+	ShaderRecompiler::SetUniformBuffersSupported(
+	    features12.uniformBufferStandardLayout == VK_TRUE &&
+	    properties2.properties.limits.maxUniformBufferRange >= ShaderRecompiler::IR::UniformBufferBytes &&
+	    robustness2_properties.robustUniformBufferAccessSizeAlignment <= 16u);
+	if (ShaderRecompiler::UniformBuffersEnabled() || KYTY_GETENV("KYTY_UNIFORM_BUFFERS") != nullptr) {
+		std::printf("uniform buffers: %s (standard layout %u, max range %u, robust alignment %u)\n",
+		            ShaderRecompiler::UniformBuffersEnabled() ? "on" : "off",
+		            static_cast<uint32_t>(features12.uniformBufferStandardLayout),
+		            properties2.properties.limits.maxUniformBufferRange,
+		            static_cast<uint32_t>(robustness2_properties.robustUniformBufferAccessSizeAlignment));
+	}
 	// KYTY_TABLE_MODE=1: read-only vertex and pixel shaders read buffers through a per-draw block.
 	ShaderRecompiler::SetTableMode(KYTY_GETENV("KYTY_TABLE_MODE") != nullptr &&
 	                                 std::strcmp(KYTY_GETENV("KYTY_TABLE_MODE"), "1") == 0);
+	Portability::Init(graphics, properties12, float_controls, device_features, features12,
+	                  features13);
 
 	LOGF("Vulkan robustness: robustImageAccess=%s robustImageAccess2=%s robustBufferAccess2=%s "
 	     "nullDescriptor=%s storage alignment=%u hardware storage buffer bounds=%s\n",
@@ -895,6 +1022,15 @@ static vk::Device VulkanCreateDevice(GraphicContext& graphics,
 		maintenance8.pNext = const_cast<void*>(create_info.pNext);
 		create_info.pNext = &maintenance8;
 	}
+	// AMD FSR 4's features (see above), only with their extensions in the list.
+	if (fsr_cooperative_matrix_extension) {
+		fsr_cooperative_matrix.pNext = const_cast<void*>(create_info.pNext);
+		create_info.pNext            = &fsr_cooperative_matrix;
+	}
+	if (fsr_float8_extension) {
+		fsr_float8.pNext  = const_cast<void*>(create_info.pNext);
+		create_info.pNext = &fsr_float8;
+	}
 	create_info.pQueueCreateInfos       = queue_create_infos.data();
 	create_info.queueCreateInfoCount    = queue_create_count;
 	create_info.enabledExtensionCount   = static_cast<uint32_t>(device_extensions.size());
@@ -912,6 +1048,50 @@ static vk::Device VulkanCreateDevice(GraphicContext& graphics,
 		}
 		std::printf("\n");
 		std::fflush(stdout);
+		// KYTY_DLSS_PROBE=1 (a test): what has to go for the device to be made.
+		if (KYTY_GETENV("KYTY_DLSS_PROBE") != nullptr) {
+			const auto attempt = [&](const char* label, const vk::DeviceCreateInfo& info) {
+				vk::Device test = nullptr;
+				const auto test_result = physical_device.createDevice(&info, nullptr, &test);
+				std::printf("DLSS probe: %s -> %s\n", label, vk::to_string(test_result).c_str());
+				std::fflush(stdout);
+				if (test != nullptr) {
+					test.destroy(nullptr);
+				}
+			};
+			auto info = create_info;
+			info.pEnabledFeatures = nullptr;
+			attempt("no core 1.0 features", info);
+			info = create_info;
+			info.pNext = nullptr;
+			attempt("no feature chain", info);
+			info.pEnabledFeatures = nullptr;
+			attempt("no features at all", info);
+			for (size_t skip = 0; skip < device_extensions.size(); skip++) {
+				std::vector<const char*> less;
+				for (size_t i = 0; i < device_extensions.size(); i++) {
+					if (i != skip) {
+						less.push_back(device_extensions[i]);
+					}
+				}
+				info                         = create_info;
+				info.enabledExtensionCount   = static_cast<uint32_t>(less.size());
+				info.ppEnabledExtensionNames = less.data();
+				attempt((std::string("without ") + device_extensions[skip]).c_str(), info);
+			}
+			// each core 1.0 feature the engine turns on, one at a time off
+			const auto* base = reinterpret_cast<const VkBool32*>(&device_features);
+			for (size_t i = 0; i < sizeof(vk::PhysicalDeviceFeatures) / sizeof(VkBool32); i++) {
+				if (base[i] == VK_FALSE) {
+					continue;
+				}
+				auto less = device_features;
+				reinterpret_cast<VkBool32*>(&less)[i] = VK_FALSE;
+				info                  = create_info;
+				info.pEnabledFeatures = &less;
+				attempt(fmt::format("without core feature #{}", i).c_str(), info);
+			}
+		}
 		return nullptr;
 	}
 
@@ -1182,8 +1362,14 @@ void WindowContext::CreateVulkan() {
 	}
 	VULKAN_HPP_DEFAULT_DISPATCHER.init(get_instance_proc_addr);
 
+	Dlss::Probe("CreateVulkan");
+	Dlss::Load();
+	// AMD FSR (KYTY_FSR_DIR): AMD's signed runtime, loaded here; it needs no instance extension.
+	Fsr::Load();
+
 	VulkanExtensions r;
 	VulkanGetExtensions(r);
+	Dlss::AppendExtensions(r.required_extensions, r.available_extensions, false);
 	VulkanCheckInstanceVersion();
 
 	vk::ApplicationInfo app_info {};
@@ -1295,6 +1481,10 @@ void WindowContext::CreateVulkan() {
 	}
 	surface = native_surface;
 
+	// The extensions DLSS (NGX) asked for, to start again without them if the device is refused.
+	std::vector<const char*> dlss_device_extensions;
+	// The same for the extensions turned on for AMD FSR.
+	std::vector<const char*> fsr_device_extensions;
 	std::vector<const char*> device_extensions = {
 	    VK_KHR_SWAPCHAIN_EXTENSION_NAME, VK_EXT_DEPTH_CLIP_CONTROL_EXTENSION_NAME,
 	    VK_EXT_IMAGE_VIEW_MIN_LOD_EXTENSION_NAME, VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME,
@@ -1357,6 +1547,23 @@ void WindowContext::CreateVulkan() {
 			        nullptr, count, values);
 		    });
 
+		const size_t dlss_first = device_extensions.size();
+		Dlss::AppendExtensions(device_extensions, available_extensions, true);
+		dlss_device_extensions.assign(device_extensions.begin() + static_cast<ptrdiff_t>(dlss_first),
+		                              device_extensions.end());
+		// AMD FSR (only when AMD's runtime loaded): AMD's runtime picks FSR 4 from the card's
+		// extension list, and FSR 4's shaders use cooperative matrices and 8-bit floats, so the
+		// device turns those extensions on when the card has them (features: VulkanCreateDevice).
+		if (Fsr::Loaded()) {
+			for (const auto* extension:
+			     {VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME, VK_EXT_SHADER_FLOAT8_EXTENSION_NAME}) {
+				if (HasExtension(available_extensions, extension) &&
+				    !HasExtension(device_extensions, extension)) {
+					device_extensions.push_back(extension);
+					fsr_device_extensions.push_back(extension);
+				}
+			}
+		}
 		if (HasExtension(available_extensions, VK_EXT_MEMORY_BUDGET_EXTENSION_NAME)) {
 			device_extensions.push_back(VK_EXT_MEMORY_BUDGET_EXTENSION_NAME);
 			graphic_ctx.memory_budget_ext_enabled = true;
@@ -1462,16 +1669,60 @@ void WindowContext::CreateVulkan() {
 	}
 
 	graphic_ctx.device = VulkanCreateDevice(graphic_ctx, device_extensions);
+	if (graphic_ctx.device == nullptr && !dlss_device_extensions.empty()) {
+		// The device was refused with NGX's extensions (the address-space warm-up did not take on
+		// this PC): the game still starts, with the usual upscale instead of DLSS.
+		std::printf("WARNING: DLSS: the device could not be created with NGX's extensions; DLSS is "
+		            "off this session\n");
+		std::fflush(stdout);
+		std::erase_if(device_extensions, [&](const char* name) {
+			return std::find(dlss_device_extensions.begin(), dlss_device_extensions.end(), name) !=
+			       dlss_device_extensions.end();
+		});
+		Dlss::Shutdown();
+		graphic_ctx.device = VulkanCreateDevice(graphic_ctx, device_extensions);
+	}
+	if (graphic_ctx.device == nullptr && Fsr::Loaded()) {
+		// The device was refused with what was turned on for AMD's runtime: the game still starts,
+		// with the usual upscale instead of FSR (the launcher reads "FSR: not loaded:").
+		std::printf("FSR: not loaded: the video driver refused the device with the features for AMD's "
+		            "runtime\n");
+		std::fflush(stdout);
+		std::erase_if(device_extensions, [&](const char* name) {
+			return std::find(fsr_device_extensions.begin(), fsr_device_extensions.end(), name) !=
+			       fsr_device_extensions.end();
+		});
+		Fsr::Shutdown();
+		graphic_ctx.device = VulkanCreateDevice(graphic_ctx, device_extensions);
+	}
 	if (graphic_ctx.device == nullptr) {
 		EXIT("Could not create device");
 	}
 	VULKAN_HPP_DEFAULT_DISPATCHER.init(graphic_ctx.device);
 	graphic_ctx.device.getQueue(graphic_ctx.queue_family, 0, &graphic_ctx.queue);
 	EXIT_IF(graphic_ctx.queue == nullptr);
+	Dlss::Init(graphic_ctx, VULKAN_HPP_DEFAULT_DISPATCHER.vkGetInstanceProcAddr,
+	           VULKAN_HPP_DEFAULT_DISPATCHER.vkGetDeviceProcAddr);
+	Fsr::Init(graphic_ctx, VULKAN_HPP_DEFAULT_DISPATCHER.vkGetDeviceProcAddr);
 	if (graphic_ctx.readback_family != static_cast<uint32_t>(-1)) {
 		graphic_ctx.device.getQueue(graphic_ctx.readback_family, 0, &graphic_ctx.readback_queue);
 		EXIT_IF(graphic_ctx.readback_queue == nullptr);
-		graphic_ctx.shared_queue_families = {graphic_ctx.queue_family, graphic_ctx.readback_family};
+	}
+	// Buffers are shared by every family in use (GraphicContext::ShareBuffer).
+	graphic_ctx.shared_queue_families = {graphic_ctx.queue_family};
+	graphic_ctx.shared_family_count   = 1;
+	if (graphic_ctx.readback_queue != nullptr) {
+		graphic_ctx.shared_queue_families[graphic_ctx.shared_family_count++] = graphic_ctx.readback_family;
+	}
+	if (const auto family = graphic_ctx.async_family; family != static_cast<uint32_t>(-1)) {
+		// In the graphics family queue 0 is `queue`; a compute-only family's queues are all ours.
+		const uint32_t first = family == graphic_ctx.queue_family ? 1 : 0;
+		graphic_ctx.device.getQueue(family, first, &graphic_ctx.async_queue);
+		graphic_ctx.device.getQueue(family, first + 1, &graphic_ctx.join_queue);
+		EXIT_IF(graphic_ctx.async_queue == nullptr || graphic_ctx.join_queue == nullptr);
+		if (family != graphic_ctx.queue_family) {
+			graphic_ctx.shared_queue_families[graphic_ctx.shared_family_count++] = family;
+		}
 	}
 
 	if (!graphic_ctx.CreateAllocator()) {
@@ -1510,6 +1761,8 @@ WindowContext::~WindowContext() {
 
 	if (graphic_ctx.device != nullptr) {
 		RequireVulkanSuccess(graphic_ctx.device.waitIdle(), "wait for Vulkan device shutdown");
+		Dlss::Shutdown();
+		Fsr::Shutdown();
 		graphic_ctx.DestroyAllocator();
 		graphic_ctx.device.destroy(nullptr);
 		graphic_ctx.device = nullptr;

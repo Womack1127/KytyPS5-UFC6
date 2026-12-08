@@ -1,0 +1,192 @@
+#version 460
+// Hand-written replacement for UFC 6 compute shader 5a05e4de5a0da96b (16x16 tiled 3-channel FP16
+// morphological opening: 3x3 erosion -> 3x3 dilation -> linear threshold/clamp -> 2-channel store).
+// Same interface as spv_5a05e4de5a0da96b_r113.spvasm (LocalSize 128x1x1, each host thread carries
+// two guest lanes: base = lid + (lid & ~31u), laneA = base, laneB = base + 32u).
+// No cross-lane wave64 ops are used; shared memory replaces 16-bit LDS CAS spin-loops and
+// branchy LDS reads with unconditional f16vec4 loads/stores, and GLSL.std.450 NMin/NMax replaces
+// the 17-instruction MinMaxF16x2Value sequence.
+#extension GL_EXT_samplerless_texture_functions : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_scalar_block_layout : require
+#extension GL_EXT_spirv_intrinsics : require
+
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+// Match translation float controls:
+//   SignedZeroInfNanPreserve 32 (4461, cap 4466)
+//   DenormPreserve 16           (4459, cap 4464)
+//   SignedZeroInfNanPreserve 16 (4461, cap 4466)
+spirv_execution_mode(extensions = ["SPV_KHR_float_controls"], capabilities = [4466], 4461, 32);
+spirv_execution_mode(extensions = ["SPV_KHR_float_controls"], capabilities = [4464], 4459, 16);
+spirv_execution_mode(extensions = ["SPV_KHR_float_controls"], capabilities = [4466], 4461, 16);
+
+// GLSL.std.450 NMin (id 79) and NMax (id 80): map directly to Ampere HMNMX2 / HMNMX and
+// return the non-NaN operand when one operand is NaN (matching RDNA2 non-IEEE V_MIN3/V_MAX3_F16).
+spirv_instruction(set = "GLSL.std.450", id = 79) f16vec4 nmin4(f16vec4 a, f16vec4 b);
+spirv_instruction(set = "GLSL.std.450", id = 80) f16vec4 nmax4(f16vec4 a, f16vec4 b);
+spirv_instruction(set = "GLSL.std.450", id = 79) float16_t nmin1(float16_t a, float16_t b);
+spirv_instruction(set = "GLSL.std.450", id = 80) float16_t nmax1(float16_t a, float16_t b);
+
+layout(push_constant) uniform BufferResource { uint w[32]; } vsharp;
+layout(set = 0, binding = 56, scalar) uniform UBuf { uint d[16384]; } uniform_buffers[1];
+layout(set = 0, binding = 3) uniform texture2D image_3[1];
+layout(set = 0, binding = 31) uniform writeonly image2D image_31[1];
+
+#define LD0(i) ((i) < 16384u ? uniform_buffers[0].d[min((i), 16383u)] : 0u)
+
+// 16x16 tile of 3 FP16 channels padded to f16vec4 (2048 B total -> single 64-bit LDS/STS per pixel,
+// zero 16-bit atomic CAS spin-loops, zero nested bounds/exec branches).
+shared f16vec4 sh_tile[256];
+
+// Bit-exact RDNA2 V_PK_MAX_F16(0.0, x) as emitted at spv_5a05e4de lines 4513-4592:
+// - NaN input quietens sNaN (bits | 0x0200) and returns NaN (matching lines 4549-4584);
+// - +0.0 vs -0.0 returns +0.0;
+// - otherwise max(0.0, x).
+float16_t max_zero_f16_exact(float16_t x) {
+	uint16_t bx = float16BitsToUint16(x);
+	bool is_snan = ((bx & uint16_t(0x7e00u)) == uint16_t(0x7c00u)) && ((bx & uint16_t(0x01ffu)) != uint16_t(0u));
+	if (is_snan) {
+		return uint16BitsToFloat16(bx | uint16_t(0x0200u));
+	}
+	float16_t m = nmax1(float16_t(0.0), x);
+	// If x is -0.0, force +0.0 (nmax leaves -0/+0 unspecified).
+	if ((bx & uint16_t(0x7fffu)) == uint16_t(0u)) {
+		return float16_t(0.0);
+	}
+	return m;
+}
+
+f16vec4 fetch_diffs(uint px, uint py) {
+	// 0x0040: IMAGE_LOAD dmask=0xf d16=1 -> translator packs (r,g) and (b,a) via PackHalf2x16
+	vec4 raw = texelFetch(image_3[0], ivec2(int(px), int(py)), 0);
+	uint p01 = packHalf2x16(raw.xy);
+	uint p23 = packHalf2x16(raw.zw);
+	float16_t c0 = uint16BitsToFloat16(uint16_t(p01 & 0xffffu));
+	float16_t c1 = uint16BitsToFloat16(uint16_t(p01 >> 16u));
+	float16_t c2 = uint16BitsToFloat16(uint16_t(p23 & 0xffffu));
+	float16_t c3 = uint16BitsToFloat16(uint16_t(p23 >> 16u));
+
+	// 0x0074: V_PK_ADD_F16 (c0, c0) + (-c1, -c2); 0x0084: abs both lanes (clear sign bit)
+	f16vec2 d01 = f16vec2(c0, c0) + f16vec2(-c1, -c2);
+	float16_t ch0 = uint16BitsToFloat16(float16BitsToUint16(d01.x) & uint16_t(0x7fffu));
+	float16_t ch1 = uint16BitsToFloat16(float16BitsToUint16(d01.y) & uint16_t(0x7fffu));
+
+	// 0x006c: V_SUB_F16 c0 - c3 (native FPSubF16x2); 0x007c: 0.0 + abs(diff)
+	float16_t d03 = c0 - c3;
+	float16_t ch2 = float16_t(0.0) + uint16BitsToFloat16(float16BitsToUint16(d03) & uint16_t(0x7fffu));
+
+	return f16vec4(ch0, ch1, ch2, float16_t(0.0));
+}
+
+// 3x3 minimum over sh_tile centered at idx (valid for 1 <= lx < 15 && 1 <= ly < 15).
+// All entries are abs(...) >= +0.0 (or NaN), so -0.0/+0.0 ambiguity cannot occur.
+f16vec4 erode3x3(uint idx, f16vec4 center) {
+	f16vec4 m = nmin4(sh_tile[idx - 17u], sh_tile[idx - 16u]);
+	m = nmin4(m, sh_tile[idx - 15u]);
+	m = nmin4(m, sh_tile[idx - 1u]);
+	m = nmin4(m, center);
+	m = nmin4(m, sh_tile[idx + 1u]);
+	m = nmin4(m, sh_tile[idx + 15u]);
+	m = nmin4(m, sh_tile[idx + 16u]);
+	m = nmin4(m, sh_tile[idx + 17u]);
+	return m;
+}
+
+// 3x3 maximum over sh_tile centered at idx (valid for 2 <= lx < 14 && 2 <= ly < 14).
+f16vec4 dilate3x3(uint idx, f16vec4 center) {
+	f16vec4 m = nmax4(sh_tile[idx - 17u], sh_tile[idx - 16u]);
+	m = nmax4(m, sh_tile[idx - 15u]);
+	m = nmax4(m, sh_tile[idx - 1u]);
+	m = nmax4(m, center);
+	m = nmax4(m, sh_tile[idx + 1u]);
+	m = nmax4(m, sh_tile[idx + 15u]);
+	m = nmax4(m, sh_tile[idx + 16u]);
+	m = nmax4(m, sh_tile[idx + 17u]);
+	return m;
+}
+
+void finish_and_store(uint px, uint py, f16vec4 d, float16_t orig_ch0, vec4 cb) {
+	// 0x0488: V_MIN3_F16(d.y, d.z, d.x); 0x0490: V_MAX3_F16(d.y, d.z, d.x)
+	float16_t lo_val = nmin1(nmin1(d.y, d.z), d.x);
+	float16_t hi_val = nmax1(nmax1(d.y, d.z), d.x);
+
+	// 0x04b8 / 0x04c0: V_MAD_MIXLO/HI_F16(1.0, cb.y / cb.w, lo_val / hi_val)
+	float16_t t0 = float16_t(fma(1.0, cb.y, float(lo_val)));
+	float16_t t1 = float16_t(fma(1.0, cb.w, float(hi_val)));
+
+	// 0x04c8: V_PK_MAX_F16(0, (t0, t1))
+	float16_t m0 = max_zero_f16_exact(t0);
+	float16_t m1 = max_zero_f16_exact(t1);
+
+	// 0x04d0 / 0x04d8: V_MAD_MIXLO_F16.clamp(cb.z / cb.x, m1 / m0, -0.0)
+	float16_t out_sub = float16_t(clamp(fma(cb.z, float(m1), -0.0), 0.0, 1.0));
+	float16_t out_x   = float16_t(clamp(fma(cb.x, float(m0), -0.0), 0.0, 1.0));
+
+	// 0x04e0: V_SUB_F16.clamp(orig_ch0, out_sub)
+	float16_t out_y   = clamp(orig_ch0 - out_sub, float16_t(0.0), float16_t(1.0));
+
+	// 0x04e8: IMAGE_STORE dmask=0x3 d16=1
+	imageStore(image_31[0], ivec2(int(px), int(py)), vec4(float(out_x), float(out_y), 0.0, 0.0));
+}
+
+void main() {
+	// Wave64-projected lane mapping matching spv_5a05e4de lines 162-185:
+	// lid in [0, 128) -> laneA = lid + (lid & ~31), laneB = laneA + 32 (covers all 256 tile pixels).
+	const uint lid   = gl_LocalInvocationIndex;
+	const uint laneA = lid + (lid & 0xffffffe0u);
+	const uint laneB = laneA + 32u;
+
+	const uint lxA = laneA & 15u, lyA = laneA >> 4u;
+	const uint lxB = laneB & 15u, lyB = laneB >> 4u;
+
+	// 0x000c..0x0024: 16-bit wrapped base coordinates: (wg * 12 - 2 + local) & 0xffff
+	const uint baseX = gl_WorkGroupID.x * 12u + 0xfffffffeu;
+	const uint baseY = gl_WorkGroupID.y * 12u + 0xfffffffeu;
+	const uint pxA = (baseX + lxA) & 0xffffu, pyA = (baseY + lyA) & 0xffffu;
+	const uint pxB = (baseX + lxB) & 0xffffu, pyB = (baseY + lyB) & 0xffffu;
+
+	// Stage 0: fetch 16x16 tile, compute 3 absolute channel diffs, store to shared memory.
+	const f16vec4 initA = fetch_diffs(pxA, pyA);
+	const f16vec4 initB = fetch_diffs(pxB, pyB);
+	sh_tile[laneA] = initA;
+	sh_tile[laneB] = initB;
+	barrier();
+
+	// Stage 1: 3x3 erosion (min) on interior 14x14 (1 <= x,y < 15).
+	f16vec4 eroA = initA;
+	f16vec4 eroB = initB;
+	if (lxA >= 1u && lxA < 15u && lyA >= 1u && lyA < 15u) {
+		eroA = erode3x3(laneA, initA);
+	}
+	if (lxB >= 1u && lxB < 15u && lyB >= 1u && lyB < 15u) {
+		eroB = erode3x3(laneB, initB);
+	}
+	barrier();
+	sh_tile[laneA] = eroA;
+	sh_tile[laneB] = eroB;
+	barrier();
+
+	// Stage 2: 3x3 dilation (max) + final threshold/clamp/store on interior 12x12 (2 <= x,y < 14).
+	const bool in2A = (lxA >= 2u && lxA < 14u && lyA >= 2u && lyA < 14u);
+	const bool in2B = (lxB >= 2u && lxB < 14u && lyB >= 2u && lyB < 14u);
+	if (in2A || in2B) {
+		// 0x04a4: S_BUFFER_LOAD_DWORDX4 s8..s11 at byte offset 164 (dwords 41..44) + push byte offset
+		const uint cb_base = (vsharp.w[0] & 255u) >> 2u;
+		const vec4 cb = uintBitsToFloat(uvec4(
+			LD0(41u + cb_base),
+			LD0(42u + cb_base),
+			LD0(43u + cb_base),
+			LD0(44u + cb_base)
+		));
+		if (in2A) {
+			f16vec4 dilA = dilate3x3(laneA, eroA);
+			finish_and_store(pxA, pyA, dilA, initA.x, cb);
+		}
+		if (in2B) {
+			f16vec4 dilB = dilate3x3(laneB, eroB);
+			finish_and_store(pxB, pyB, dilB, initB.x, cb);
+		}
+	}
+}

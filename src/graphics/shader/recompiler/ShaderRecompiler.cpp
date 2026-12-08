@@ -4,6 +4,7 @@
 #include "common/assert.h"
 #include "common/logging/log.h"
 #include "common/switches.h"
+#include "graphics/host_gpu/portability.h"
 #include "graphics/shader/recompiler/backend/spirv/SpirvEmitter.h"
 #include "graphics/shader/recompiler/frontend/cfg/ShaderCFG.h"
 #include "graphics/shader/recompiler/frontend/decode/ShaderDecoder.h"
@@ -19,17 +20,23 @@
 #include "graphics/shader/recompiler/ir/passes/ShaderInfoCollection.h"
 #include "graphics/shader/recompiler/ir/passes/SsaRewrite.h"
 
+#include <atomic>
 #include <algorithm>
 #include <array>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <fmt/format.h>
+#include <fstream>
+#include <iterator>
 #include <map>
+#include <set>
 #include <span>
 #include <utility>
 #include <vector>
+#include <xxhash.h>
 
 namespace Libs::Graphics::ShaderRecompiler {
 
@@ -497,6 +504,21 @@ bool HardwareStorageBufferBounds() {
 	return g_hardware_storage_buffer_bounds.load(std::memory_order_relaxed);
 }
 
+static std::atomic<bool> g_uniform_buffers_supported {false};
+
+void SetUniformBuffersSupported(bool supported) {
+	g_uniform_buffers_supported.store(supported, std::memory_order_relaxed);
+}
+
+bool UniformBuffersEnabled() {
+	static const bool enabled = [] {
+		const char* text = KYTY_GETENV("KYTY_UNIFORM_BUFFERS");
+		return text != nullptr && text[0] == '1';
+	}();
+	return enabled && HardwareStorageBufferBounds() &&
+	       g_uniform_buffers_supported.load(std::memory_order_relaxed);
+}
+
 static std::atomic<bool> g_table_mode {false};
 
 void SetTableMode(bool enabled) {
@@ -529,6 +551,48 @@ bool DenormFlushF32() {
 	return allowed && g_denorm_flush_f32.load(std::memory_order_relaxed);
 }
 
+bool CompareFlushFold() {
+	static const bool enabled = [] {
+		const char* text = KYTY_GETENV("KYTY_COMPARE_FOLD");
+		return text == nullptr || std::strcmp(text, "0") != 0;
+	}();
+	return enabled;
+}
+
+// A shader switch's value: "1" every shader; "cs" / "vs" / "ps" that stage; else hash prefixes
+// "a,b,...". Unset or "0": none.
+static bool ShaderSwitchSelects(const std::string& text, uint64_t shader_hash, ShaderType stage) {
+	if (text.empty() || text == "0") return false;
+	if (text == "1") return true;
+	if (text == "cs") return stage == ShaderType::Compute;
+	if (text == "vs") return stage == ShaderType::Vertex;
+	if (text == "ps") return stage == ShaderType::Pixel;
+	char hex[17];
+	std::snprintf(hex, sizeof(hex), "%016llx", static_cast<unsigned long long>(shader_hash));
+	for (size_t start = 0; start < text.size();) {
+		const auto end    = std::min(text.find(',', start), text.size());
+		const auto prefix = std::string_view(text).substr(start, end - start);
+		if (!prefix.empty() && std::string_view(hex).starts_with(prefix)) return true;
+		start = end + 1;
+	}
+	return false;
+}
+
+static std::string ShaderSwitchText(const char* name) {
+	const char* value = KYTY_GETENV(name);
+	return value != nullptr ? value : "";
+}
+
+bool ScalarClampOnly(uint64_t shader_hash, ShaderType stage) {
+	static const std::string text = ShaderSwitchText("KYTY_SCALAR_CLAMP");
+	return ShaderSwitchSelects(text, shader_hash, stage);
+}
+
+bool UniformScalars(uint64_t shader_hash, ShaderType stage) {
+	static const std::string text = ShaderSwitchText("KYTY_UNIFORM_SCALARS");
+	return ShaderSwitchSelects(text, shader_hash, stage);
+}
+
 static std::atomic<bool> g_native_float16 {false};
 
 void SetNativeFloat16(bool enabled) {
@@ -553,6 +617,129 @@ static bool ExecSelectSinkingEnabled() {
 static bool DumpRequested(uint64_t shader_hash) {
 	static const Common::Switches::HashList hashes {KYTY_GETENV("KYTY_DEBUG_DUMP_SPIRV")};
 	return hashes.Contains(shader_hash);
+}
+
+// KYTY_SHADER_REPLACE=<dir>: hand-written SPIR-V for guest shaders (off when unset).
+// <dir>\<shader hash>_<xxh3>.spv replaces the module only when the translation's own XXH3-64 (the
+// bench's spirv_xxh3 column) is <xxh3>: a replacement keeps that translation's descriptor bindings
+// and push-constant words, so any translator change leaves the translation in place (logged).
+// Computes a 64-bit interface fingerprint invariant to host_subgroup_size: descriptor bindings
+// (slot, kind, resource count), push/shader-data word layout, dirty-track layout, and guest
+// workgroup/LDS shape. Enables wave-agnostic replacements to match wave64-host translations.
+static uint64_t ComputeInterfaceFingerprint(const IR::Program& ir, ShaderStageInputInfo input) {
+	std::vector<uint32_t> words;
+	words.reserve(64);
+	words.push_back(1u); // fingerprint schema version
+	words.push_back(static_cast<uint32_t>(ir.stage));
+	words.push_back(ir.bindings.push_data_start_dword);
+	words.push_back(ir.bindings.UsesPushData() ? 1u : 0u);
+	words.push_back(ir.bindings.ShaderDataDwords());
+	words.push_back(ir.bindings.memory_offset_dword);
+	words.push_back(ir.bindings.dispatch_thread_dword);
+	words.push_back(ir.bindings.track ? 1u : 0u);
+	words.push_back(ir.bindings.track ? ir.bindings.TrackDword() : UINT32_MAX);
+	words.push_back(ir.bindings.table ? 1u : 0u);
+	words.push_back(static_cast<uint32_t>(ir.bindings.user_data_registers.size()));
+	for (const auto reg: ir.bindings.user_data_registers) {
+		words.push_back(reg);
+	}
+	words.push_back(static_cast<uint32_t>(ir.bindings.buffer_strides.size()));
+	for (const auto idx: ir.bindings.buffer_strides) {
+		words.push_back(idx);
+	}
+	words.push_back(static_cast<uint32_t>(ir.bindings.descriptors.size()));
+	for (const auto& b: ir.bindings.descriptors) {
+		words.push_back(IR::NativeBinding(ir.stage, b.kind));
+		words.push_back(static_cast<uint32_t>(b.kind));
+		words.push_back(static_cast<uint32_t>(b.resources.size()));
+	}
+	if (const auto* wg = ShaderWorkgroupInput(ir.stage, input); wg != nullptr) {
+		words.push_back(wg->threads_num[0]);
+		words.push_back(wg->threads_num[1]);
+		words.push_back(wg->threads_num[2]);
+		words.push_back(wg->wave_size);
+		words.push_back(wg->lds_size_dwords);
+	}
+	if (ir.stage == ShaderType::Compute && input.compute != nullptr) {
+		words.push_back(input.compute->lds_storage ? 1u : 0u);
+		words.push_back(input.compute->dispatch_thread_dimensions ? 1u : 0u);
+	}
+	return XXH3_64bits(words.data(), words.size() * sizeof(uint32_t));
+}
+
+static void ApplyShaderReplacement(IR::Program& ir, ShaderStageInputInfo input,
+                                   std::vector<uint32_t>& spirv) {
+	static const char* const dir_text = KYTY_GETENV("KYTY_SHADER_REPLACE");
+	if (dir_text == nullptr || *dir_text == 0) [[likely]] {
+		return;
+	}
+	const uint64_t shader_hash = ir.shader_hash;
+	// The shaders with any replacement file (exact-bytes or interface-keyed).
+	static const std::set<uint64_t> listed = [] {
+		std::set<uint64_t> hashes;
+		std::error_code    error;
+		for (const auto& entry: std::filesystem::directory_iterator(dir_text, error)) {
+			const auto name = entry.path().filename().string();
+			if (name.size() >= 17 && name[16] == '_' && name.ends_with(".spv")) {
+				hashes.insert(std::strtoull(name.substr(0, 16).c_str(), nullptr, 16));
+			}
+		}
+		return hashes;
+	}();
+	if (!listed.contains(shader_hash)) {
+		return;
+	}
+	const auto translated = XXH3_64bits(spirv.data(), spirv.size() * sizeof(uint32_t));
+	const auto exact_path = std::filesystem::path(dir_text) /
+	                        fmt::format("{:016x}_{:016x}.spv", shader_hash, translated);
+	const auto iface      = ComputeInterfaceFingerprint(ir, input);
+	const auto iface_path = std::filesystem::path(dir_text) /
+	                        fmt::format("{:016x}_iface_{:016x}.spv", shader_hash, iface);
+
+	std::error_code       ec;
+	std::filesystem::path chosen_path = exact_path;
+	const char*           match_kind  = "exact";
+	if (!std::filesystem::is_regular_file(exact_path, ec)) {
+		if (std::filesystem::is_regular_file(iface_path, ec)) {
+			chosen_path = iface_path;
+			match_kind  = "iface";
+		}
+	}
+
+	std::ifstream     file(chosen_path, std::ios::binary);
+	std::vector<char> bytes;
+	if (file) {
+		bytes.assign(std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>());
+	}
+	uint32_t magic = 0;
+	if (bytes.size() >= 20) {
+		std::memcpy(&magic, bytes.data(), sizeof(magic));
+	}
+	if (bytes.size() < 20 || bytes.size() % 4u != 0 || magic != 0x07230203u) {
+		Log::WriteToConsoleAndLog(fmt::format(
+		    "shader-replace: {:016x} kept: no valid replacement for translation {:016x} (iface {:016x})\n",
+		    shader_hash, translated, iface));
+		return;
+	}
+	Portability::ReplacementMeta meta {};
+	const auto meta_path = chosen_path.parent_path() / (chosen_path.stem().string() + ".meta");
+	(void)Portability::ParseReplacementMeta(meta_path.string(), meta);
+	std::string reject_reason;
+	if (!Portability::ReplacementCompatible(meta, &reject_reason, ir.stage == ShaderType::Compute)) {
+		Log::WriteToConsoleAndLog(fmt::format(
+		    "shader-replace: {:016x} skipped ({}): {}\n",
+		    shader_hash, match_kind, reject_reason));
+		return;
+	}
+	spirv.resize(bytes.size() / 4u);
+	std::memcpy(spirv.data(), bytes.data(), bytes.size());
+	// The compute pipeline requests this size where the host can (CreateComputePipeline).
+	ir.required_subgroup = meta.required_subgroup;
+	// iface is host-subgroup invariant: a 3090 log names the _iface_ files for AMD hosts.
+	Log::WriteToConsoleAndLog(fmt::format(
+	    "shader-replace: {:016x} translation {:016x} ({}) -> {} iface {:016x} subgroup {}\n",
+	    shader_hash, translated, match_kind, chosen_path.filename().string(), iface,
+	    meta.required_subgroup));
 }
 
 static TranslateResult TranslateProgramChecked(std::span<const uint32_t> code,
@@ -696,7 +883,7 @@ static TranslateResult TranslateProgramChecked(std::span<const uint32_t> code,
 	}
 	// After read-lane elimination, so the reads it turns lane-local no longer stop a chain.
 	if (ExecSelectSinkingEnabled()) {
-		const auto sinking = IR::SinkExecSelects(ir.blocks);
+		const auto sinking = IR::SinkExecSelects(ir.blocks, ir.stage == ShaderType::Compute);
 		if (sinking.sunk != 0) {
 			LOGF("%s exec select sinking: selects=%" PRIu32 " sunk=%" PRIu32 "\n",
 			     GetDumpLabel(options), sinking.selects, sinking.sunk);
@@ -826,6 +1013,7 @@ CompileResult CompileProgram(TranslateResult translated, const CompileOptions& o
 	     static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
 	                               std::chrono::steady_clock::now() - emit_begin)
 	                               .count()));
+	ApplyShaderReplacement(ir, options.input_info, spirv);
 	// KYTY_DEBUG_DUMP_SPIRV: writes the module to spv_<hash>.spv.
 	if (DumpRequested(ir.shader_hash)) {
 		const auto name = fmt::format("spv_{:016x}.spv", ir.shader_hash);

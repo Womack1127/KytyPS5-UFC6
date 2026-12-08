@@ -90,6 +90,15 @@ public:
 	               std::span<const GpuTileInfo> infos,
 	               ColorTransform               transform = ColorTransform::None);
 	[[nodiscard]] Result GetScratchBuffer(uint64_t size);
+	// KYTY_DETILE_DIRECT=1: detiles one whole 2D level straight into `image` through a raw-integer
+	// storage view, instead of into a scratch buffer the image is then copied from (Detile +
+	// Image::Upload: a copy and two more barriers). False when the tile or image doesn't qualify
+	// (standard 256 B / 4 KiB / 64 KiB families, 1-16 byte elements, one level and layer); the
+	// caller then takes the copy path.
+	[[nodiscard]] bool DetileToImage(Image& image, vk::Buffer tiled, uint64_t tiled_offset,
+	                                 uint64_t tiled_capacity, const GpuTileInfo& info,
+	                                 ColorTransform transform);
+	[[nodiscard]] static bool DetileDirectEnabled() noexcept;
 	void                 ConvertD16(Result source, Result target, D16Direction direction, bool d32,
 	                                const D16Layout& layout);
 	[[nodiscard]] Result TransformColor(Result input, ColorTransform transform, bool to_host);
@@ -154,6 +163,7 @@ private:
 	            vk::Buffer target, uint64_t target_offset, uint64_t target_capacity,
 	            std::span<Dispatch> dispatches, bool clear_target);
 	[[nodiscard]] vk::Pipeline GetPipeline(uint32_t slot);
+	[[nodiscard]] vk::Pipeline GetDirectPipeline(uint32_t family_slot, uint32_t element_index);
 
 	GraphicContext&                         m_graphics;
 	CommandScheduler&                       m_scheduler;
@@ -161,6 +171,10 @@ private:
 	vk::DescriptorSetLayout                 m_descriptor_layout = nullptr;
 	vk::PipelineLayout                      m_pipeline_layout   = nullptr;
 	std::array<vk::Pipeline, PipelineCount> m_pipelines {};
+	// DetileToImage: binding 1 is a storage image; families 256 B, 4 KiB, 64 KiB x element sizes.
+	vk::DescriptorSetLayout                     m_direct_descriptor_layout = nullptr;
+	vk::PipelineLayout                          m_direct_pipeline_layout   = nullptr;
+	std::array<vk::Pipeline, 3 * BytesPerElementCount> m_direct_pipelines {};
 	vk::Pipeline                            m_d16_to_d24      = nullptr;
 	vk::Pipeline                            m_d16_to_d32      = nullptr;
 	vk::Pipeline                            m_d24_to_d16      = nullptr;

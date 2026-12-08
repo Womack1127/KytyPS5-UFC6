@@ -42,6 +42,14 @@ void DrainGpuThreadCommands();
 [[nodiscard]] uint8_t* ReserveRecordedCall(VkCommandBuffer buffer, size_t bytes);
 void CommitRecordedCall(void (*run)(VkCommandBuffer buffer, const uint8_t* payload));
 
+// KYTY_ASYNC_QUEUE (CommandScheduler::ObserveThunk): told, on the thread that records, about each
+// command that touches memory: buffer ranges it reads or writes (Bind: a binding, direction
+// unknown), image-only commands, and commands the hooks cannot decode. Needs deferred recording
+// (the hooks are installed only then).
+enum class AsyncUse : uint8_t { Read, Write, Bind, Image, Unknown };
+inline void (*g_async_observer)(VkCommandBuffer buffer, AsyncUse use, VkBuffer target,
+                                VkDeviceSize offset, VkDeviceSize size) = nullptr;
+
 // An ordered stream of recorded Vulkan calls and other work, from the thread that routed it last
 // to one consumer. At most four exist at a time.
 class CommandStream {

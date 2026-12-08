@@ -57,6 +57,12 @@ struct StackHash {
 	}
 };
 
+#if defined(__MINGW32__) && !defined(_MSC_VER)
+// llvm-mingw build: no SEH blocks; the guarded unwind runs unguarded (profiling sampler only).
+#define __try if (true)
+#define __except(filter) else
+#endif
+
 // Moves every register that points into the sampled stack range into the copy, so that the
 // unwinder reads saved registers and return addresses from the copy.
 void RebaseRegisters(CONTEXT& context, uint64_t live, uint64_t copy, uint64_t size) {

@@ -1,0 +1,915 @@
+#version 460
+// Hand-written replacement for PS5 Pro main-menu compute shader ccad416e65279d53
+// (8x8x1 ReSTIR DI initial candidate sampling: tiled local lights + sun/directional light
+// with 6-type area/directional light sampling, GGX + multi-scatter Kulla-Conty BRDF,
+// 2D cookie + 2D-array IES profile evaluation, log-compressed target PDF, and 6-dword
+// reservoir output to buffers[8] with KYTY_GPU_DIRTY_TRACK).
+// Native guest thread count: LocalSize 8x8x1 (64 threads/WG, 1 guest lane per invocation),
+// replacing the 2-guest-lanes-per-host-thread Wave64 emulation in spv_ccad416e65279d53_r398.spvasm
+// (29,468 SPIR-V insts, 254 regs, 172 KB binary, 512 B per-lane LDS spill).
+// Eliminates all LDS register spills (DS_*_ADDTID_B32 had zero cross-lane traffic) and factors
+// the 3x-inlined light-shape sampler, GGX BRDF, and cookie/IES evaluator into helpers.
+#extension GL_EXT_spirv_intrinsics : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference_uvec2 : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_samplerless_texture_functions : require
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+// Match translation float controls (spv_ccad416e65279d53_r398 line 19):
+//   SignedZeroInfNanPreserve 32 (4461, cap 4466)
+spirv_execution_mode(extensions = ["SPV_KHR_float_controls"], capabilities = [4466], 4461, 32);
+
+// GLSL.std.450 NMin (id 79) and NMax (id 80) for RDNA2 V_MIN/V_MAX NaN semantics.
+spirv_instruction(set = "GLSL.std.450", id = 79) float nmin(float a, float b);
+spirv_instruction(set = "GLSL.std.450", id = 80) float nmax(float a, float b);
+
+// Exact descriptor interface of spv_ccad416e65279d53_r398.spvasm (lines 44-58, 1011-1042).
+layout(push_constant) uniform BufferResource { uint w[32]; } vsharp;
+layout(set = 0, binding = 0, std430) buffer Buf { uint d[]; } buffers[9];
+layout(set = 0, binding = 0, std430) buffer Buf16 { uint16_t d[]; } buffers_u16[9];
+layout(set = 0, binding = 3) uniform texture2D image_3[6];
+layout(set = 0, binding = 4) uniform texture2DArray image_4[1];
+layout(set = 0, binding = 49) uniform sampler samplers[2];
+
+// KYTY_GPU_DIRTY_TRACK=1: push words 8-9 hold the 64-bit track table address (entry 8 = +128 B).
+layout(buffer_reference, std430, buffer_reference_align = 16) buffer TrackEntry { uvec4 e; };
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer TrackWord { uint w; };
+
+uvec2 addOffset(uvec2 a, uint o) {
+	const uint lo = a.x + o;
+	return uvec2(lo, a.y + (lo < a.x ? 1u : 0u));
+}
+
+void markStore(uint k, uint idx) {
+	const uvec2 table = uvec2(vsharp.w[8], vsharp.w[9]);
+	if ((table.x | table.y) == 0u) return;
+	if (idx >= buffers[8].d.length()) return;
+	const uvec4 e = TrackEntry(addOffset(table, k << 4u)).e;
+	const uint off = e.z + (idx << 2u);
+	if ((e.x | e.y) == 0u || off >= e.w) return;
+	const uint bit = 1u << ((off >> 2u) & 31u);
+	TrackWord word = TrackWord(addOffset(e.xy, (off >> 7u) << 2u));
+	if ((word.w & bit) != bit) atomicOr(word.w, bit);
+}
+
+const uint BCAP = 2147483392u;
+#define BIDX(a, base) (min(((a) >= (base)) ? (a) : BCAP, BCAP) >> 2u)
+#define BIDX16(a, base) (min(((a) >= (base)) ? (a) : BCAP, BCAP) >> 1u)
+
+const float PI = uintBitsToFloat(0x40490fdbu);
+const float TWO_PI = uintBitsToFloat(0x40c90fdbu);
+const float FOUR_PI = uintBitsToFloat(0x41490fdbu);
+const float HALF_PI = uintBitsToFloat(0x3fc90fdbu);
+const float INV_PI = uintBitsToFloat(0x3ea2f983u);
+const float INV_TWO_PI = 0.159155;
+const float LUMA_R = uintBitsToFloat(0x3e59b3d0u);
+const float LUMA_G = uintBitsToFloat(0x3f371759u);
+const float LUMA_B = uintBitsToFloat(0x3d93dd98u);
+const float EPS_NLT = uintBitsToFloat(0x34000000u); // 2^-23 (S_BREV_B32 44)
+const float EPS_NDOT = uintBitsToFloat(0x3727c5acu); // 1e-5
+const float EPS_FALLOFF = uintBitsToFloat(0x38d1b717u); // 1e-4
+
+float flushf(float x) {
+	uint u = floatBitsToUint(x);
+	return uintBitsToFloat((u & 0x7f800000u) == 0u ? (u & 0x80000000u) : u);
+}
+
+float gmin(float a, float b) {
+	uint ua = floatBitsToUint(a), ub = floatBitsToUint(b);
+	return ((ua | ub) & 0x7fffffffu) == 0u ? uintBitsToFloat(ua | ub) : nmin(a, b);
+}
+
+float gmax(float a, float b) {
+	uint ua = floatBitsToUint(a), ub = floatBitsToUint(b);
+	return ((ua | ub) & 0x7fffffffu) == 0u ? uintBitsToFloat(ua & ub) : nmax(a, b);
+}
+
+float sat(float x) {
+	return gmin(1.0, gmax(0.0, x));
+}
+
+float cos_turns(float x) {
+	return cos(fract(x) * TWO_PI);
+}
+
+float sin_turns(float x) {
+	return sin(fract(x) * TWO_PI);
+}
+
+float luma3(vec3 c) {
+	return fma(c.b, LUMA_B, fma(c.g, LUMA_G, LUMA_R * c.r));
+}
+
+float log_compress_luma(float lum) {
+	if (250.0 >= lum) return lum;
+	return fma(uintBitsToFloat(0x432d496bu), log2(lum), uintBitsToFloat(0xc48d4bb0u));
+}
+
+// Cranley-Patterson rotated R1 quasirandom sequence + LCG (matches RDNA lines 328-343).
+float rng_next(inout uint lcg, inout uint seq) {
+	lcg = lcg * 0x0019660du + 0x006ef35fu;
+	const uint m = seq % 0x000fffffu;
+	seq += 1u;
+	const float u = float(lcg & 0x00ffffffu) * uintBitsToFloat(0x33800000u);
+	return fract(fma(float(m), uintBitsToFloat(0x3ec3910du), u));
+}
+
+uint ld_b0(uint b0_dw, uint byte_off) {
+	return buffers[0].d[b0_dw + (byte_off >> 2u)];
+}
+
+float ld_b0f(uint b0_dw, uint byte_off) {
+	return uintBitsToFloat(ld_b0(b0_dw, byte_off));
+}
+
+uint ld_b0_strided(uint base0, uint stride0, uint idx, uint byte_off) {
+	const uint addr = idx * stride0 + byte_off + base0;
+	return buffers[0].d[BIDX(addr, base0)];
+}
+
+#define LD_BUF(b, base, stride, idx, byte_off) (buffers[b].d[BIDX((idx) * (stride) + (byte_off) + (base), (base))])
+#define LD_BUFF(b, base, stride, idx, byte_off) uintBitsToFloat(LD_BUF(b, base, stride, idx, byte_off))
+
+uint ld_buf7_u16(uint base7, uint stride7, uint idx, uint byte_off) {
+	const uint addr = idx * stride7 + byte_off + base7;
+	const uint i16 = BIDX16(addr, base7);
+	return (i16 < buffers_u16[7].d.length()) ? uint(buffers_u16[7].d[i16]) : 0u;
+}
+
+struct Light {
+	vec3 pos;
+	float inv_r2;
+	vec3 color;
+	float falloff_bias;
+	uint flags;
+	float spot_scale;
+	float spot_bias;
+	uint aux_idx;
+	vec3 dir;
+	float size_x;
+	vec3 up;
+	float size_y;
+	vec3 right;
+	vec3 spot_origin;
+};
+
+Light load_sun_light(uint b0_dw) {
+	Light L;
+	L.pos = vec3(ld_b0f(b0_dw, 208u), ld_b0f(b0_dw, 212u), ld_b0f(b0_dw, 216u));
+	L.inv_r2 = ld_b0f(b0_dw, 220u);
+	L.color = vec3(ld_b0f(b0_dw, 224u), ld_b0f(b0_dw, 228u), ld_b0f(b0_dw, 232u));
+	L.falloff_bias = ld_b0f(b0_dw, 236u);
+	L.flags = ld_b0(b0_dw, 240u);
+	L.spot_scale = ld_b0f(b0_dw, 244u);
+	L.spot_bias = ld_b0f(b0_dw, 248u);
+	L.aux_idx = ld_b0(b0_dw, 252u);
+	L.dir = vec3(ld_b0f(b0_dw, 256u), ld_b0f(b0_dw, 260u), ld_b0f(b0_dw, 264u));
+	L.size_x = ld_b0f(b0_dw, 268u);
+	L.up = vec3(ld_b0f(b0_dw, 272u), ld_b0f(b0_dw, 276u), ld_b0f(b0_dw, 280u));
+	L.size_y = ld_b0f(b0_dw, 284u);
+	L.right = vec3(ld_b0f(b0_dw, 288u), ld_b0f(b0_dw, 292u), ld_b0f(b0_dw, 296u));
+	L.spot_origin = vec3(ld_b0f(b0_dw, 304u), ld_b0f(b0_dw, 308u), ld_b0f(b0_dw, 312u));
+	return L;
+}
+
+Light load_local_light(uint base6, uint stride6, uint idx) {
+	Light L;
+	L.pos = vec3(LD_BUFF(6, base6, stride6, idx, 0u), LD_BUFF(6, base6, stride6, idx, 4u), LD_BUFF(6, base6, stride6, idx, 8u));
+	L.inv_r2 = LD_BUFF(6, base6, stride6, idx, 12u);
+	L.color = vec3(LD_BUFF(6, base6, stride6, idx, 16u), LD_BUFF(6, base6, stride6, idx, 20u), LD_BUFF(6, base6, stride6, idx, 24u));
+	L.falloff_bias = LD_BUFF(6, base6, stride6, idx, 28u);
+	L.flags = LD_BUF(6, base6, stride6, idx, 32u);
+	L.spot_scale = LD_BUFF(6, base6, stride6, idx, 36u);
+	L.spot_bias = LD_BUFF(6, base6, stride6, idx, 40u);
+	L.aux_idx = LD_BUF(6, base6, stride6, idx, 44u);
+	L.dir = vec3(LD_BUFF(6, base6, stride6, idx, 48u), LD_BUFF(6, base6, stride6, idx, 52u), LD_BUFF(6, base6, stride6, idx, 56u));
+	L.size_x = LD_BUFF(6, base6, stride6, idx, 60u);
+	L.up = vec3(LD_BUFF(6, base6, stride6, idx, 64u), LD_BUFF(6, base6, stride6, idx, 68u), LD_BUFF(6, base6, stride6, idx, 72u));
+	L.size_y = LD_BUFF(6, base6, stride6, idx, 76u);
+	L.right = vec3(LD_BUFF(6, base6, stride6, idx, 80u), LD_BUFF(6, base6, stride6, idx, 84u), LD_BUFF(6, base6, stride6, idx, 88u));
+	L.spot_origin = vec3(LD_BUFF(6, base6, stride6, idx, 96u), LD_BUFF(6, base6, stride6, idx, 100u), LD_BUFF(6, base6, stride6, idx, 104u));
+	return L;
+}
+
+// Pick k-th set bit in a tiled light bitmask array (buffers[3] or buffers[5], constant index).
+uint pick_nth_bit_light(bool use_buf5, uint base, uint stride, uint tile_off, uint start_w, uint k) {
+	uint cnt = 0u;
+	uint w_off = 0u;
+	uint word = 0u;
+	while (true) {
+		const uint widx = start_w + tile_off + w_off;
+		word = use_buf5 ? LD_BUF(5, base, stride, widx, 0u) : LD_BUF(3, base, stride, widx, 0u);
+		uint next_cnt = cnt + bitCount(word);
+		if (next_cnt > k) break;
+		cnt = next_cnt;
+		w_off += 1u;
+	}
+	uint bit = 0u;
+	while (true) {
+		bit = uint(findLSB(word));
+		cnt += 1u;
+		word ^= (1u << bit);
+		if (cnt > k) break;
+	}
+	return ((w_off + start_w) << 5u) + bit;
+}
+
+// Sample a point & surface normal on the light shape (types 0, 2, 3, 4, 5, 6; lines 440-652).
+void sample_light_shape(
+	Light L, vec3 P, float u1, float u2,
+	out vec3 sample_pos, out vec3 light_n, out float inv_area_pdf
+) {
+	const uint mode = (L.flags >> 19u) & 7u;
+	inv_area_pdf = 0.0;
+	if (mode == 0u) {
+		sample_pos = L.pos;
+		const vec3 d = L.pos - P;
+		light_n = d * inversesqrt(dot(d, d));
+		return;
+	}
+	sample_pos = vec3(0.0);
+	light_n = vec3(0.0, 1.0, 0.0);
+	if (mode == 1u) {
+		return;
+	}
+	const uint shape = (L.flags >> 14u) & 7u;
+	if (shape == 0u) {
+		// Sphere
+		const float z = fma(-2.0, u1, 1.0);
+		const float r = sqrt(fma(-z, z, 1.0));
+		const float sx = cos_turns(u2) * r;
+		const float sy = sin_turns(u2) * r;
+		light_n = vec3(sx, sy, z);
+		sample_pos = fma(vec3(L.size_x), light_n, L.pos);
+		inv_area_pdf = 1.0 / (FOUR_PI * (L.size_x * L.size_x));
+	} else if (shape == 2u || shape == 3u) {
+		// Tube / cylinder
+		const float c = cos_turns(u2);
+		const float s = sin_turns(u2);
+		const float inv_r = inversesqrt(c * c + s * s);
+		const float cn = c * inv_r;
+		const float sn = s * inv_r;
+		const float t = L.size_y * (u1 - 0.5);
+		light_n = L.dir * sn + L.up * cn;
+		sample_pos = L.pos + L.dir * (s * L.size_x) + L.up * (c * L.size_x) + L.right * t;
+		inv_area_pdf = 1.0 / (TWO_PI * (L.size_x * L.size_y));
+	} else if (shape == 4u) {
+		// Disk
+		const float rad = sqrt(u1);
+		const float sr = (sin_turns(u2) * L.size_x) * rad;
+		const float cr = (cos_turns(u2) * L.size_x) * rad;
+		light_n = -L.dir;
+		sample_pos = L.pos + L.up * sr + L.right * cr;
+		inv_area_pdf = 1.0 / (PI * (L.size_x * L.size_x));
+	} else if (shape == 5u) {
+		// Rectangle
+		const float tx = L.size_x * (u1 - 0.5);
+		const float ty = L.size_y * (u2 - 0.5);
+		light_n = -L.dir;
+		sample_pos = L.pos + L.up * ty + L.right * tx;
+		inv_area_pdf = 1.0 / (L.size_x * L.size_y);
+	} else if (shape == 6u) {
+		// Directional / sun cone
+		const float cos_t = fma(-u1, 1.0 - L.size_y, 1.0);
+		const float sin_t = sqrt(gmax(0.0, fma(-cos_t, cos_t, 1.0)));
+		const float cx = cos_turns(u2) * sin_t;
+		const float sy = sin_turns(u2) * sin_t;
+		const vec3 raw_d = L.right * cx + L.up * sy + L.dir * cos_t;
+		const vec3 dir_n = raw_d * inversesqrt(dot(raw_d, raw_d));
+		light_n = L.dir;
+		sample_pos = fma(dir_n, vec3(uintBitsToFloat(0xc61c4000u)), P); // P - 10000 * dir_n
+		inv_area_pdf = (1.0 > L.size_y) ? (1.0 / fma(TWO_PI, -L.size_y, TWO_PI)) : 1.0;
+	}
+}
+
+float light_shape_area(Light L) {
+	const uint mode = (L.flags >> 19u) & 7u;
+	if (mode == 0u) return 0.0;
+	const uint shape = (L.flags >> 14u) & 7u;
+	if (shape == 0u) return TWO_PI * L.size_x * L.size_x;
+	if (shape == 2u) return TWO_PI * L.size_x * L.size_y;
+	if (shape == 4u) return PI * L.size_x * L.size_x;
+	if (shape == 5u) return L.size_x * L.size_y;
+	return 0.0;
+}
+
+// Compute MIS sampling PDF (lines 665-748 & 1559-1652).
+float eval_mis_pdf(
+	Light L, vec3 L_dir, vec3 light_n, float dist2,
+	vec3 N, vec3 V, float a4_mis, float diff_w, float spec_w,
+	float base_pdf, float env_pdf, float mis_scale, float mis_thresh
+) {
+	const float area = light_shape_area(L);
+	const float cos_l = gmin(1.0, gmax(EPS_NLT, gmax(0.0, -dot(light_n, L_dir))));
+	const float sa_pdf = dist2 * (1.0 / (area * cos_l));
+	if (!(sa_pdf > 0.0) || isinf(sa_pdf) || isnan(sa_pdf)) {
+		return base_pdf;
+	}
+	const vec3 H_raw = L_dir + V;
+	const vec3 H = H_raw * inversesqrt(dot(H_raw, H_raw));
+	const float VdotH = dot(V, H);
+	const float NdotH = sat(dot(N, H));
+	const float NdotL = dot(N, L_dir);
+	const float denom_h = fma(a4_mis, NdotH * NdotH, -(NdotH * NdotH)) + 1.0;
+	const float ggx_den = (PI * (denom_h * denom_h)) * (2.0 * sat(VdotH));
+	const float spec_pdf = (0.0 < VdotH) ? (a4_mis * (1.0 / ggx_den)) : 0.0;
+	const float brdf_pdf = (0.0 < NdotL) ? fma(spec_pdf, spec_w, diff_w * (INV_PI * sat(NdotL))) : 0.0;
+	const float max_d = (mis_thresh > 0.0) ? sqrt(brdf_pdf * mis_scale) : uintBitsToFloat(0x7f7fffffu);
+	const float brdf_term = (!(sqrt(dist2) > max_d)) ? brdf_pdf : 0.0;
+	return fma(env_pdf, brdf_term, base_pdf * sa_pdf) * (1.0 / sa_pdf);
+}
+
+struct BrdfParams {
+	vec3 N;
+	vec3 V;
+	vec3 F0;
+	vec3 one_m_F0;
+	float NdotV_eps;
+	float a4;
+	float ggx_v;
+	float burley_f0;
+	float burley_blend;
+	float burley_exp_k;
+	float burley_exp_s;
+};
+
+// Evaluate diffuse + GGX specular BRDF for a given light direction & solid-angle weight.
+void eval_brdf_core(
+	BrdfParams bp, vec3 L_dir, float NdotL, float weight,
+	out vec3 spec_out, out float diff_scalar
+) {
+	spec_out = vec3(0.0);
+	diff_scalar = 0.0;
+	if (!(0.0 < weight)) return;
+
+	const vec3 H_raw = L_dir + bp.V;
+	const vec3 H = H_raw * inversesqrt(dot(H_raw, H_raw));
+	const float LdotH = sat(dot(L_dir, H));
+	const float NdotH_raw = dot(bp.N, H);
+	const float NdotH = sat(NdotH_raw);
+
+	const float om_l = 1.0 - NdotL;
+	const float om_l2 = om_l * om_l;
+	const float om_lh = 1.0 - LdotH;
+	const float om_lh2 = om_lh * om_lh;
+	const float om_lh4 = om_lh2 * om_lh2;
+	const float om_lh5 = om_lh4 * om_lh;
+
+	// Diffuse (Burley + retro-reflection approximation matching lines 838-882).
+	const float f_l = fma(om_lh4, om_lh, LdotH);
+	const float fd_term = fma(om_l2, (-om_l2 * bp.burley_f0) * om_l, bp.burley_f0 - f_l);
+	const float retro = exp2(-bp.burley_exp_k * sqrt(EPS_NDOT + abs(NdotH_raw))) * bp.burley_exp_s;
+	const float diff_raw = fma(LdotH, retro, fma(fd_term, bp.burley_blend, f_l));
+	diff_scalar = weight * gmax(0.0, diff_raw);
+
+	// GGX Specular (D * V * F).
+	const float d_den = fma(NdotH, fma(bp.a4, NdotH, -NdotH), 1.0);
+	const float ggx_l = sqrt(fma(NdotL, fma(-NdotL, bp.a4, NdotL), bp.a4));
+	const float vis = (0.5 * bp.a4) * (1.0 / ((bp.ggx_v * NdotL + bp.NdotV_eps * ggx_l) * (d_den * d_den)));
+	const vec3 F = fma(bp.one_m_F0, vec3(om_lh5), bp.F0);
+	spec_out = (weight * F) * vis;
+}
+
+// Fast atan2(-x, -y) polynomial for IES azimuthal angle (lines 1099-1123 & 2295-2319).
+float fast_ies_u(float lx, float ly) {
+	const float ax = abs(lx);
+	const float ay = abs(ly);
+	const float mn = gmin(ax, ay);
+	const float mx = gmax(ax, ay);
+	const float t = mn * (1.0 / mx);
+	const float t2 = t * t;
+	float p = fma(uintBitsToFloat(0x3caaae29u), t2, uintBitsToFloat(0xbdae5a36u));
+	p = fma(p, t2, uintBitsToFloat(0x3e3876e2u));
+	p = fma(p, t2, uintBitsToFloat(0xbea91cf3u));
+	p = fma(p, t2, uintBitsToFloat(0x3f7ff738u));
+	float ang = (uintBitsToFloat(0x80000000u) < ly) ? uintBitsToFloat(0xc0490fdbu) : 0.0;
+	if (ay < ax) {
+		ang += fma(-2.0, t * p, HALF_PI);
+	}
+	ang = fma(p, t, ang);
+	const bool neg_quad = (0.0 > gmin(-ly, -lx)) && (0.0 <= gmax(-ly, -lx));
+	if (neg_quad) ang = -ang;
+	return INV_TWO_PI * ang;
+}
+
+// Evaluate 2D cookie projection + 2D-array IES profile (lines 1018-1136 & 2218-2328).
+void eval_cookie_ies(
+	Light L, vec3 P, vec3 L_dir, uint base7, uint stride7,
+	inout vec3 diff_rgb, inout vec3 spec_rgb
+) {
+	if ((int(L.flags) << 23) >= 0) return;
+
+	float clip_vis = 1.0;
+	if (((L.flags >> 9u) & 3u) > 0u) {
+		const uint idx = L.aux_idx;
+		const vec4 r0 = vec4(LD_BUFF(7, base7, stride7, idx, 0u), LD_BUFF(7, base7, stride7, idx, 4u), LD_BUFF(7, base7, stride7, idx, 8u), LD_BUFF(7, base7, stride7, idx, 12u));
+		const vec4 r1 = vec4(LD_BUFF(7, base7, stride7, idx, 16u), LD_BUFF(7, base7, stride7, idx, 20u), LD_BUFF(7, base7, stride7, idx, 24u), LD_BUFF(7, base7, stride7, idx, 28u));
+		const vec4 r2 = vec4(LD_BUFF(7, base7, stride7, idx, 32u), LD_BUFF(7, base7, stride7, idx, 36u), LD_BUFF(7, base7, stride7, idx, 40u), LD_BUFF(7, base7, stride7, idx, 44u));
+		const vec4 r3 = vec4(LD_BUFF(7, base7, stride7, idx, 48u), LD_BUFF(7, base7, stride7, idx, 52u), LD_BUFF(7, base7, stride7, idx, 56u), LD_BUFF(7, base7, stride7, idx, 60u));
+
+		const float px = fma(r0.z, P.z, fma(r0.y, P.y, fma(r0.x, P.x, r0.w)));
+		const float py = fma(r1.z, P.z, fma(r1.y, P.y, fma(r1.x, P.x, r1.w)));
+		const float pz = fma(r2.z, P.z, fma(r2.y, P.y, fma(r2.x, P.x, r2.w)));
+		const float pw = fma(r3.z, P.z, fma(r3.y, P.y, fma(r3.x, P.x, r3.w)));
+
+		clip_vis = (gmax(gmax(abs(pz), abs(px)), abs(py)) > pw) ? 0.0 : 1.0;
+
+		if ((int(L.flags) << 24) < 0) {
+			const float inv_w = 1.0 / pw;
+			const vec4 uv_st = vec4(
+				LD_BUFF(7, base7, stride7, idx, 112u),
+				LD_BUFF(7, base7, stride7, idx, 116u),
+				LD_BUFF(7, base7, stride7, idx, 120u),
+				LD_BUFF(7, base7, stride7, idx, 124u)
+			);
+			const float u = fma(0.5, fma(px, inv_w * uv_st.z, uv_st.z), uv_st.x);
+			const float v = fma(fma(-0.5 * inv_w, py, 0.5), uv_st.w, uv_st.y);
+			const vec3 cookie = textureLod(sampler2D(image_3[5], samplers[0]), vec2(u, v), 0.0).rgb;
+			diff_rgb *= cookie;
+			spec_rgb *= cookie;
+		}
+	}
+
+	float ies_val = 1.0;
+	if ((L.flags & 16u) != 0u) {
+		const float slice = float(ld_buf7_u16(base7, stride7, L.aux_idx, 68u));
+		const float lx = dot(L.up, L_dir);
+		const float ly = dot(L.right, L_dir);
+		const float lz = dot(L.dir, L_dir);
+		const float u = fast_ies_u(lx, ly);
+		const float v = fma(-0.5, lz, 0.5);
+		ies_val = textureLod(sampler2DArray(image_4[0], samplers[1]), vec3(u, v, slice), 0.0).x;
+	}
+
+	const float att = ies_val * clip_vis;
+	diff_rgb *= att;
+	spec_rgb *= att;
+}
+
+void main() {
+	const uint base0 = vsharp.w[0] & 255u;
+	const uint b0_dw = base0 >> 2u;
+	const uint stride0 = vsharp.w[3] & 16383u;
+	const uint b1_dw = ((vsharp.w[0] >> 8u) & 255u) >> 2u;
+	const uint base2 = (vsharp.w[0] >> 16u) & 255u;
+	const uint stride2 = vsharp.w[4] & 16383u;
+	const uint base3 = (vsharp.w[0] >> 24u) & 255u;
+	const uint stride3 = (vsharp.w[4] >> 16u) & 16383u;
+	const uint base4 = vsharp.w[1] & 255u;
+	const uint stride4 = vsharp.w[5] & 16383u;
+	const uint base5 = (vsharp.w[1] >> 8u) & 255u;
+	const uint stride5 = (vsharp.w[5] >> 16u) & 16383u;
+	const uint base6 = (vsharp.w[1] >> 16u) & 255u;
+	const uint stride6 = vsharp.w[6] & 16383u;
+	const uint base7 = (vsharp.w[1] >> 24u) & 255u;
+	const uint stride7 = (vsharp.w[6] >> 16u) & 16383u;
+	const uint base8 = vsharp.w[2] & 255u;
+	const uint stride8 = vsharp.w[7] & 16383u;
+
+	// Tile coordinates from indirect tile list in buffers[1] (lines 5-20).
+	const uint tile_ofs = ld_b0(b0_dw, 180u);
+	const uint width = ld_b0(b0_dw, 0u);
+	const uint height = ld_b0(b0_dw, 4u);
+	const uint packed_tile = buffers[1].d[b1_dw + tile_ofs + gl_WorkGroupID.x];
+	const uint px = ((packed_tile >> 16u) << 3u) + gl_LocalInvocationID.x;
+	const uint py = ((packed_tile & 0xffffu) << 3u) + gl_LocalInvocationID.y;
+	if (px >= width || py >= height) return;
+
+	// G-Buffer material ID check: only material class 0 (lines 21-29).
+	const vec4 gb0 = texelFetch(image_3[0], ivec2(px, py), 0);
+	const uint mat_id = uint(fma(255.0, gb0.a, 0.5)) & 15u;
+	if (mat_id != 0u) return;
+
+	// Count active local lights in tile bitmasks 1 (buffers[2]/[3]) and 2 (buffers[4]/[5]).
+	const uint grid_w = ld_b0(b0_dw, 912u);
+	const uint tile_shift = ld_b0(b0_dw, 916u);
+	const uint words_per_tile = ld_b0(b0_dw, 920u);
+	const uint tx = uint(int(px) >> int(tile_shift));
+	const uint ty = uint(int(py) >> int(tile_shift));
+	const uint tile_idx = ty * grid_w + tx;
+	const uint tile_word_off = tile_idx * words_per_tile;
+
+	const uint hdr1 = LD_BUF(2, base2, stride2, tile_idx, 0u);
+	const uint start1 = hdr1 & 0x3fffu;
+	const uint end1 = start1 + ((hdr1 >> 14u) & 0x3fffu);
+	uint pop1 = 0u;
+	for (uint w = start1; w < end1; ++w) {
+		pop1 += bitCount(LD_BUF(3, base3, stride3, w + tile_word_off, 0u));
+	}
+
+	const uint hdr2 = LD_BUF(4, base4, stride4, tile_idx, 0u);
+	const uint start2 = hdr2 & 0x3fffu;
+	const uint end2 = start2 + ((hdr2 >> 14u) & 0x3fffu);
+	uint pop2 = 0u;
+	for (uint w = start2; w < end2; ++w) {
+		pop2 += bitCount(LD_BUF(5, base5, stride5, w + tile_word_off, 0u));
+	}
+
+	// G-Buffer decode: depth, normal/roughness, albedo, world position, view vector.
+	const float depth = texelFetch(image_3[1], ivec2(px, py), 0).x;
+	const vec4 gb2 = texelFetch(image_3[2], ivec2(px, py), 0);
+	const vec3 albedo = texelFetch(image_3[3], ivec2(px, py), 0).rgb;
+
+	const uint seed_base = ld_b0(b0_dw, 924u);
+	const uint max_m1 = ld_b0(b0_dw, 928u);
+	const uint max_m2 = ld_b0(b0_dw, 964u);
+	const uint env_cnt = ld_b0(b0_dw, 976u);
+	const uint seq_init = ld_b0(b0_dw, 940u);
+	const float mis_thresh = ld_b0f(b0_dw, 988u);
+
+	const uint m1 = min(max_m1, pop1);
+	const uint m2 = min(max_m2, pop2);
+	const uint total_m = env_cnt + m1 + m2;
+	const float inv_total_m = 1.0 / float(total_m);
+	const float env_pdf = float(env_cnt) * inv_total_m;
+
+	// Per-pixel Jenkins hash -> LCG state (lines 83-151, 213).
+	uint h = (py << 10u) + py;
+	h ^= (h >> 6u);
+	h = (h << 3u) + h;
+	h ^= (h >> 11u);
+	h = (h << 15u) + h;
+	h ^= px;
+	h = (h << 10u) + h;
+	h ^= (h >> 6u);
+	h = (h << 3u) + h;
+	h ^= (h >> 11u);
+	h = (h << 15u) + h;
+	uint rng_lcg = seed_base + h;
+	uint rng_seq = seq_init;
+
+	// World position & view vector from inverse view-proj (lines 114-208).
+	const vec2 inv_res = vec2(ld_b0f(b0_dw, 8u), ld_b0f(b0_dw, 12u));
+	const float ndc_x = fma(2.0, inv_res.x * float(px), inv_res.x) - 1.0;
+	const float ndc_y = fma(2.0, inv_res.y * float(py), inv_res.y) - 1.0;
+
+	const float wp_w = fma(ld_b0f(b0_dw, 64u), ndc_x, fma(ld_b0f(b0_dw, 68u), -ndc_y, fma(depth, ld_b0f(b0_dw, 72u), ld_b0f(b0_dw, 76u))));
+	const float wp_x = fma(ld_b0f(b0_dw, 16u), ndc_x, fma(-ndc_y, ld_b0f(b0_dw, 20u), fma(depth, ld_b0f(b0_dw, 24u), ld_b0f(b0_dw, 28u))));
+	const float wp_y = fma(ld_b0f(b0_dw, 32u), ndc_x, fma(-ndc_y, ld_b0f(b0_dw, 36u), fma(depth, ld_b0f(b0_dw, 40u), ld_b0f(b0_dw, 44u))));
+	const float wp_z = fma(ld_b0f(b0_dw, 48u), ndc_x, fma(ld_b0f(b0_dw, 52u), -ndc_y, fma(depth, ld_b0f(b0_dw, 56u), ld_b0f(b0_dw, 60u))));
+	const float inv_wp_w = 1.0 / wp_w;
+	const vec3 cam_pos = vec3(ld_b0f(b0_dw, 160u), ld_b0f(b0_dw, 164u), ld_b0f(b0_dw, 168u));
+	const vec3 P = fma(vec3(inv_wp_w), vec3(wp_x, wp_y, wp_z), -cam_pos);
+	const vec3 V = (-P) * inversesqrt(dot(P, P));
+
+	// Decode tangent-basis normal from gb2 + basis matrix in buffers[0][39..56] (lines 155-234).
+	const float nx_l = fma(2.0, gb2.x, -1.0);
+	const float ny_l = fma(2.0, gb2.y, -1.0);
+	const float nz_l = sqrt(sat(1.0 - (nx_l * nx_l + ny_l * ny_l)));
+	const uint basis_id = min(5u, (uint(fma(3.0, gb2.w, 0.5)) << 1u) + ((0.5 < gb2.z) ? 1u : 0u));
+	const uint basis_row = 39u + basis_id * 3u;
+	const vec3 bm0 = vec3(uintBitsToFloat(ld_b0_strided(base0, stride0, basis_row + 0u, 0u)), uintBitsToFloat(ld_b0_strided(base0, stride0, basis_row + 0u, 4u)), uintBitsToFloat(ld_b0_strided(base0, stride0, basis_row + 0u, 8u)));
+	const vec3 bm1 = vec3(uintBitsToFloat(ld_b0_strided(base0, stride0, basis_row + 1u, 0u)), uintBitsToFloat(ld_b0_strided(base0, stride0, basis_row + 1u, 4u)), uintBitsToFloat(ld_b0_strided(base0, stride0, basis_row + 1u, 8u)));
+	const vec3 bm2 = vec3(uintBitsToFloat(ld_b0_strided(base0, stride0, basis_row + 2u, 0u)), uintBitsToFloat(ld_b0_strided(base0, stride0, basis_row + 2u, 4u)), uintBitsToFloat(ld_b0_strided(base0, stride0, basis_row + 2u, 8u)));
+	const vec3 N = vec3(
+		fma(nx_l, bm0.x, fma(bm0.y, ny_l, bm0.z * nz_l)),
+		fma(bm1.x, nx_l, fma(ny_l, bm1.y, bm1.z * nz_l)),
+		fma(bm2.x, nx_l, fma(ny_l, bm2.y, bm2.z * nz_l))
+	);
+	const float NdotV = dot(N, V);
+
+	// Material parameters: metallic, roughness, F0, diffuse albedo, Kulla-Conty LUT (lines 102-261).
+	const float metallic = gb0.g;
+	const float spec_f0_s = uintBitsToFloat(0x3e23d70au) * (gb0.b * gb0.b); // 0.16 * spec^2
+	const vec3 F0 = fma(vec3(metallic), fma(vec3(uintBitsToFloat(0x3e23d70au)), vec3(-(gb0.b * gb0.b)), albedo), vec3(spec_f0_s));
+	const vec3 diff_albedo = albedo * (1.0 - metallic);
+	const float rough = sat(1.0 + fma(uintBitsToFloat(0xc0008081u), abs(gb2.z - 0.5), uintBitsToFloat(0x3b40f0feu)));
+	const float rough2 = rough * rough;
+
+	const float lut_val = textureLod(sampler2D(image_3[4], samplers[0]), vec2(sat(NdotV), rough2), 0.0).x;
+	const float kc_scale = (1.0 / lut_val) - 1.0;
+
+	// Diffuse vs specular MIS lobe weights (lines 236-258).
+	const float om_nv = 1.0 - NdotV;
+	const float om_nv5 = (om_nv * om_nv) * (om_nv * om_nv) * om_nv;
+	const vec3 fres_v = fma(vec3(om_nv5), vec3(1.0) - F0, F0);
+	const float spec_lum = sat(luma3(fres_v));
+	const float diff_lum = luma3(diff_albedo);
+	const float diff_term = diff_lum * (1.0 - spec_lum);
+	const float tot_lum = diff_term + spec_lum;
+	const bool lum_ok = EPS_NLT < tot_lum;
+	const float diff_w = lum_ok ? (diff_term * (1.0 / tot_lum)) : 1.0;
+	const float spec_w = lum_ok ? (spec_lum * (1.0 / tot_lum)) : 0.0;
+
+	// Precompute shared BRDF params (lines 268-317).
+	BrdfParams bp;
+	bp.N = N;
+	bp.V = V;
+	bp.F0 = F0;
+	bp.one_m_F0 = vec3(1.0) - F0;
+	bp.NdotV_eps = EPS_NDOT + abs(NdotV);
+	const float a2 = gmax(uintBitsToFloat(0x3b03126fu), rough2);
+	bp.a4 = a2 * a2;
+	bp.ggx_v = sqrt(fma(bp.NdotV_eps, fma(-bp.NdotV_eps, bp.a4, bp.NdotV_eps), bp.a4));
+	const float om_v = 1.0 - bp.NdotV_eps;
+	const float om_v2 = om_v * om_v;
+	bp.burley_f0 = fma((-om_v2 * om_v), om_v2, 1.0);
+	const float log_term = sat(uintBitsToFloat(0x3d638e39u) * log2(fma(2.0, 1.0 / bp.a4, -1.0)));
+	bp.burley_blend = sat(fma(uintBitsToFloat(0x400ccccdu), log_term, -0.5));
+	bp.burley_exp_k = gmax(uintBitsToFloat(0x410e6666u), fma(uintBitsToFloat(0x42926666u), log_term, uintBitsToFloat(0xc1a9999au)));
+	bp.burley_exp_s = fma(log_term, fma(uintBitsToFloat(0x420a0000u), log_term, uintBitsToFloat(0xc26c0000u)), uintBitsToFloat(0x41c40000u));
+
+	const vec3 diff_tint = diff_albedo * INV_PI;
+	const vec3 spec_tint = vec3(INV_PI) + (F0 * kc_scale) * INV_PI;
+	const float r_mis = gmax(uintBitsToFloat(0x3d4ccccdu), rough);
+	const float a4_mis = (r_mis * r_mis) * (r_mis * r_mis);
+	const float mis_scale = (1.0 / mis_thresh) - 1.0;
+
+	const Light sunL = load_sun_light(b0_dw);
+
+	// Final reservoir state (v1, v2, v17, v22, v23, v24).
+	uint res_id = 0u;
+	uint res_uv = 0u;
+	float res_phat = 0.0;
+	float res_M = 0.0;
+	float res_W_sum = 0.0;
+	float res_rand = 0.5;
+
+	// ==================== STRATUM 1: Local Lights (buffers[2]/[3]) ====================
+	if (pop1 > 0u) {
+		const float inv_pop1 = 1.0 / float(pop1);
+		const float base_pdf1 = inv_pop1 * (float(m1) * inv_total_m);
+		const float strat_scale1 = float(pop1) * (1.0 / float(m1));
+
+		uint s1_id = 0u;
+		uint s1_uv = 0u;
+		float s1_phat = 0.0;
+		float s1_wsum = 0.0;
+
+		for (uint i = 0u; i < m1; ++i) {
+			const float r_sel = rng_next(rng_lcg, rng_seq);
+			const uint k = min(uint(strat_scale1 * (r_sel + float(i))), pop1 - 1u);
+			const uint light_idx = pick_nth_bit_light(false, base3, stride3, tile_word_off, start1, k);
+			const Light L = (light_idx == 0x7fffffffu) ? sunL : load_local_light(base6, stride6, light_idx);
+
+			const float u1 = rng_next(rng_lcg, rng_seq);
+			const float u2 = rng_next(rng_lcg, rng_seq);
+
+			vec3 sample_pos, light_n;
+			float inv_area_pdf;
+			sample_light_shape(L, P, u1, u2, sample_pos, light_n, inv_area_pdf);
+
+			const vec3 d_vec = sample_pos - P;
+			const float dist2 = dot(d_vec, d_vec);
+			const vec3 L_dir = d_vec * inversesqrt(dist2);
+
+			float pdf = base_pdf1;
+			if (flushf(env_pdf) != 0.0) {
+				pdf = eval_mis_pdf(L, L_dir, light_n, dist2, N, V, a4_mis, diff_w, spec_w, base_pdf1, env_pdf, mis_scale, mis_thresh);
+			}
+
+			if (flushf(pdf) != 0.0) {
+				const uint mode = (L.flags >> 19u) & 7u;
+				vec3 diff_rgb = vec3(0.0);
+				vec3 spec_rgb = vec3(0.0);
+
+				if (mode == 0u) {
+					// Point / spot analytic light (lines 906-1016).
+					const vec3 dl = L.pos - P;
+					const float d2 = dot(dl, dl);
+					const vec3 ld = dl * inversesqrt(d2);
+					const float rad_att = sat(fma(-L.inv_r2 * d2, L.inv_r2 * d2, 1.0));
+					const float spot_att = sat(fma(dot(L.dir, ld), L.spot_scale, L.spot_bias));
+					const float att = (spot_att * rad_att) * (spot_att * rad_att) * (1.0 / gmax(EPS_FALLOFF, L.falloff_bias + d2));
+					const float NdotL = sat(dot(N, ld));
+					const float w = att * NdotL;
+					if (0.0 < w) {
+						vec3 sp;
+						float df;
+						eval_brdf_core(bp, ld, NdotL, w, sp, df);
+						const float d_en = ((L.flags & 32u) != 0u) ? 1.0 : 0.0;
+						const float s_en = ((L.flags & 64u) != 0u) ? 1.0 : 0.0;
+						diff_rgb = (L.color * df) * d_en;
+						spec_rgb = (L.color * sp) * s_en;
+					}
+				} else if (mode != 1u) {
+					// Area / directional light (lines 765-905).
+					const uint shape = (L.flags >> 14u) & 7u;
+					float att = 1.0;
+					if (shape != 6u) {
+						const vec3 dl = L.pos - P;
+						const float r_att = sat(fma(-(L.inv_r2 * dot(dl, dl)), L.inv_r2 * dot(dl, dl), 1.0));
+						att = r_att * r_att;
+						if (shape == 4u) {
+							const vec3 ds = L.spot_origin - P;
+							const float sp_att = sat(fma(dot(ds, L.dir), L.spot_scale * inversesqrt(dot(ds, ds)), L.spot_bias));
+							att *= sp_att * sp_att;
+						}
+					}
+					if (0.0 < att) {
+						const float NdotL = sat(dot(N, L_dir));
+						const float cos_l = sat(-dot(light_n, L_dir));
+						const float geom_den = inv_area_pdf * ((shape != 6u) ? dist2 : 1.0);
+						const float w = ((1.0 / geom_den) * cos_l) * NdotL;
+						vec3 sp;
+						float df;
+						eval_brdf_core(bp, L_dir, NdotL, w, sp, df);
+						const vec3 col_att = L.color * att;
+						const float d_en = ((L.flags & 32u) != 0u) ? 1.0 : 0.0;
+						const float s_en = ((L.flags & 64u) != 0u) ? 1.0 : 0.0;
+						diff_rgb = (col_att * df) * d_en;
+						spec_rgb = (col_att * sp) * s_en;
+					}
+				}
+
+				eval_cookie_ies(L, P, L_dir, base7, stride7, diff_rgb, spec_rgb);
+
+				const vec3 total_rgb = fma(spec_tint, spec_rgb, diff_rgb * diff_tint);
+				const float p_hat = log_compress_luma(luma3(total_rgb));
+				const float w_ris = p_hat * (1.0 / pdf);
+				const float r_ris = rng_next(rng_lcg, rng_seq);
+				s1_wsum += w_ris;
+				if (r_ris * s1_wsum < w_ris) {
+					s1_id = 0x80000000u | light_idx;
+					s1_phat = p_hat;
+					s1_uv = (uint(uintBitsToFloat(0x477fff00u) * sat(u2)) << 16u) | uint(uintBitsToFloat(0x477fff00u) * sat(u1));
+				}
+			}
+		}
+
+		// Finalize Stratum 1 into output reservoir (lines 1187-1227).
+		if (s1_id != 0u) {
+			res_M = 1.0;
+			const float denom = float(total_m) * s1_phat;
+			const float W = (!(denom < EPS_NLT)) ? ((1.0 / denom) * s1_wsum) : 0.0;
+			res_W_sum = W * s1_phat;
+			res_rand = rng_next(rng_lcg, rng_seq);
+			if (0.5 * res_W_sum < res_W_sum) {
+				res_id = s1_id;
+				res_uv = s1_uv;
+				res_phat = s1_phat;
+			}
+		}
+	}
+
+	// ==================== STRATUM 2 & 3: Bitmask 2 RNG sync + Sun/Directional Light ====================
+	const uint sun_samples = ld_b0(b0_dw, 932u);
+	const int sun_enable = int(ld_b0(b0_dw, 336u));
+	if (sun_enable > 0 && sun_samples > 0u) {
+		// Stratum 2: advances RNG identically to RDNA lines 1243-1661.
+		if (pop2 > 0u) {
+			const float inv_pop2 = 1.0 / float(pop2);
+			const float base_pdf2 = inv_pop2 * (float(m2) * inv_total_m);
+			const float strat_scale2 = float(pop2) * (1.0 / float(m2));
+			for (uint i = 0u; i < m2; ++i) {
+				const float r_sel = rng_next(rng_lcg, rng_seq);
+				const uint k = min(uint(strat_scale2 * (r_sel + float(i))), pop2 - 1u);
+				const uint light_idx = pick_nth_bit_light(true, base5, stride5, tile_word_off, start2, k);
+				const Light L = (light_idx == 0x7fffffffu) ? sunL : load_local_light(base6, stride6, light_idx);
+
+				const float u1 = rng_next(rng_lcg, rng_seq);
+				const float u2 = rng_next(rng_lcg, rng_seq);
+				vec3 sample_pos, light_n;
+				float inv_area_pdf;
+				sample_light_shape(L, P, u1, u2, sample_pos, light_n, inv_area_pdf);
+				const vec3 d_vec = sample_pos - P;
+				const float dist2 = dot(d_vec, d_vec);
+				const vec3 L_dir = d_vec * inversesqrt(dist2);
+				float pdf2 = base_pdf2;
+				if (flushf(env_pdf) != 0.0) {
+					pdf2 = eval_mis_pdf(L, L_dir, light_n, dist2, N, V, a4_mis, diff_w, spec_w, base_pdf2, env_pdf, mis_scale, mis_thresh);
+				}
+				if (flushf(pdf2) != 0.0) {
+					// Advance RNG by 1 extra step (matching lines 1654-1660).
+					rng_next(rng_lcg, rng_seq);
+				}
+			}
+		}
+
+		// Stratum 3: Sun / directional light Russian roulette & sampling (lines 1664-2394).
+		const float rr_prob = (res_id != 0u) ? sat(ld_b0f(b0_dw, 936u)) : 1.0;
+		const float r_rr = rng_next(rng_lcg, rng_seq);
+		if (r_rr <= rr_prob) {
+			// Precompute analytic mode-0 sun evaluation (lines 1687-1853).
+			const uint sun_mode = (sunL.flags >> 19u) & 7u;
+			const uint sun_shape = (sunL.flags >> 14u) & 7u;
+			vec3 sun_diff0 = vec3(0.0);
+			vec3 sun_spec0 = vec3(0.0);
+			float sun_att_area = 1.0;
+			{
+				const vec3 dl = sunL.pos - P;
+				const float d2 = dot(dl, dl);
+				const vec3 ld = dl * inversesqrt(d2);
+				const float r_att = sat(fma(-(sunL.inv_r2 * d2), sunL.inv_r2 * d2, 1.0));
+				const float sp_att = sat(fma(sunL.spot_scale, dot(sunL.dir, ld), sunL.spot_bias));
+				const float att0 = (sp_att * sp_att) * (1.0 / gmax(EPS_FALLOFF, sunL.falloff_bias + d2)) * (r_att * r_att);
+				const float NdotL = sat(dot(N, ld));
+				const float w0 = att0 * NdotL;
+				if (0.0 < w0) {
+					vec3 sp;
+					float df;
+					eval_brdf_core(bp, ld, NdotL, w0, sp, df);
+					const float d_en = ((sunL.flags & 32u) != 0u) ? 1.0 : 0.0;
+					const float s_en = ((sunL.flags & 64u) != 0u) ? 1.0 : 0.0;
+					sun_diff0 = (sunL.color * df) * d_en;
+					sun_spec0 = (sunL.color * sp) * s_en;
+				}
+				if (sun_shape != 6u) {
+					sun_att_area = r_att * r_att;
+					if (sun_shape == 4u) {
+						const vec3 ds = sunL.spot_origin - P;
+						const float sp4 = sat(fma(sunL.spot_scale * inversesqrt(dot(ds, ds)), dot(ds, sunL.dir), sunL.spot_bias));
+						sun_att_area *= sp4 * sp4;
+					}
+				}
+			}
+
+			uint s3_id = 0u;
+			uint s3_uv = 0u;
+			float s3_phat = 0.0;
+			float s3_wsum = 0.0;
+			float s3_M = 0.0;
+
+			for (uint i = 0u; i < sun_samples; ++i) {
+				const float u1 = rng_next(rng_lcg, rng_seq);
+				const float u2 = rng_next(rng_lcg, rng_seq);
+
+				vec3 sample_pos, light_n;
+				float inv_area_pdf;
+				sample_light_shape(sunL, P, u1, u2, sample_pos, light_n, inv_area_pdf);
+
+				const vec3 d_vec = sample_pos - P;
+				const float dist2 = dot(d_vec, d_vec);
+				const vec3 L_dir = d_vec * inversesqrt(dist2);
+
+				vec3 diff_rgb = vec3(0.0);
+				vec3 spec_rgb = vec3(0.0);
+				if (sun_mode == 0u) {
+					diff_rgb = sun_diff0;
+					spec_rgb = sun_spec0;
+				} else if (sun_mode != 1u && 0.0 < sun_att_area) {
+					const float NdotL = sat(dot(N, L_dir));
+					const float cos_l = sat(-dot(light_n, L_dir));
+					const float geom_den = inv_area_pdf * ((sun_shape != 6u) ? dist2 : 1.0);
+					const float w = ((1.0 / geom_den) * cos_l) * NdotL;
+					vec3 sp;
+					float df;
+					eval_brdf_core(bp, L_dir, NdotL, w, sp, df);
+					const vec3 col_att = sunL.color * sun_att_area;
+					const float d_en = ((sunL.flags & 32u) != 0u) ? 1.0 : 0.0;
+					const float s_en = ((sunL.flags & 64u) != 0u) ? 1.0 : 0.0;
+					diff_rgb = (col_att * df) * d_en;
+					spec_rgb = (col_att * sp) * s_en;
+				}
+
+				eval_cookie_ies(sunL, P, L_dir, base7, stride7, diff_rgb, spec_rgb);
+
+				const vec3 total_rgb = fma(spec_tint, spec_rgb, diff_rgb * diff_tint);
+				const float p_hat = log_compress_luma(luma3(total_rgb));
+				const float r_ris = rng_next(rng_lcg, rng_seq);
+				s3_wsum += p_hat;
+				if (r_ris * s3_wsum < p_hat) {
+					s3_id = 0xffffffffu;
+					s3_phat = p_hat;
+					s3_uv = (uint(uintBitsToFloat(0x477fff00u) * sat(u2)) << 16u) | uint(uintBitsToFloat(0x477fff00u) * sat(u1));
+				}
+				s3_M += 1.0;
+			}
+
+			// Merge Stratum 3 reservoir into output reservoir (lines 2378-2394).
+			const float denom3 = s3_phat * s3_M;
+			const float W3 = (!(denom3 < EPS_NLT)) ? ((1.0 / denom3) * s3_wsum) : 0.0;
+			const float W3_rr = (1.0 / rr_prob) * W3;
+			const float w_merge = W3_rr * s3_phat;
+			res_M += 1.0;
+			res_W_sum = fma(s3_phat, W3_rr, res_W_sum);
+			if (res_rand * res_W_sum < w_merge) {
+				res_id = s3_id;
+				res_uv = s3_uv;
+				res_phat = s3_phat;
+			}
+		}
+	}
+
+	// ==================== FINAL RESERVOIR STORE TO buffers[8] (lines 2395-2415) ====================
+	const float W_final = (!(res_phat < EPS_NLT)) ? ((1.0 / res_phat) * res_W_sum) : 0.0;
+	const bool use_raw = (env_cnt != 0u) || (res_id == 0u);
+	const float out_W = use_raw ? res_W_sum : W_final;
+	const uint out_M_packed = (uint(use_raw ? res_M : 1.0) << 22u) | 0x003f63d0u;
+
+	const uint pixel_idx = py * width + px;
+	const uint off_base = pixel_idx * stride8 + base8;
+	const uint i0 = BIDX(off_base + 0u, base8);
+	const uint i1 = BIDX(off_base + 4u, base8);
+	const uint i2 = BIDX(off_base + 8u, base8);
+	const uint i3 = BIDX(off_base + 12u, base8);
+	const uint i4 = BIDX(off_base + 16u, base8);
+	const uint i5 = BIDX(off_base + 20u, base8);
+
+	buffers[8].d[i4] = floatBitsToUint(res_phat);
+	markStore(8u, i4);
+	buffers[8].d[i5] = floatBitsToUint(out_W);
+	markStore(8u, i5);
+
+	buffers[8].d[i0] = res_id;
+	markStore(8u, i0);
+	buffers[8].d[i1] = res_uv;
+	markStore(8u, i1);
+	buffers[8].d[i2] = out_M_packed;
+	markStore(8u, i2);
+	buffers[8].d[i3] = 0u;
+	markStore(8u, i3);
+}

@@ -22,6 +22,9 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
+#include <unordered_map>
+#include <unordered_set>
 #include <optional>
 #include <string>
 #include <system_error>
@@ -30,6 +33,8 @@
 namespace Libs::Graphics {
 
 static thread_local CommandScheduler* g_deferred_callback_scheduler = nullptr;
+// KYTY_ASYNC_QUEUE: the scheduler whose async buffers the observer checks (the render one).
+static CommandScheduler* g_async_scheduler = nullptr;
 
 namespace {
 
@@ -49,11 +54,12 @@ void ReportVulkanFatal(const char* what, vk::Result result, uint64_t tick, uint3
 
 } // namespace
 
-CommandScheduler::CommandPool::CommandPool(GraphicContext& graphics, MasterSemaphore& master)
+CommandScheduler::CommandPool::CommandPool(GraphicContext& graphics, MasterSemaphore& master,
+                                           uint32_t family)
     : m_graphics(graphics), m_master(master) {
-	EXIT_IF(graphics.queue_family == static_cast<uint32_t>(-1));
+	EXIT_IF(family == static_cast<uint32_t>(-1));
 	vk::CommandPoolCreateInfo create {};
-	create.queueFamilyIndex = graphics.queue_family;
+	create.queueFamilyIndex = family;
 	create.flags            = vk::CommandPoolCreateFlagBits::eTransient |
 	                          vk::CommandPoolCreateFlagBits::eResetCommandBuffer;
 	const auto result       = graphics.device.createCommandPool(&create, nullptr, &m_pool);
@@ -114,20 +120,30 @@ bool CommandScheduler::InDeferredOperation() noexcept {
 
 CommandScheduler::CommandScheduler(RenderContext& context, GraphicContext& graphics)
     : m_master(graphics), m_context(context), m_graphics(graphics),
-      m_command_pool(graphics, m_master), m_command(*this),
+      m_command_pool(graphics, m_master, graphics.queue_family), m_command(*this),
       m_priority_thread([this](std::stop_token stop) { PriorityOperationsThread(stop); }) {}
 
 CommandScheduler::~CommandScheduler() {
 	Shutdown();
+	if (m_cost_map && !m_cost_map_flushed) {
+		FlushCostMapCsv();
+	}
 	if (GpuZones::g_context == this) {
-		GpuZones::g_marker  = nullptr;
-		GpuZones::g_context = nullptr;
+		GpuZones::g_marker         = nullptr;
+		GpuZones::g_context        = nullptr;
+		GpuZones::g_cost_map_flush = nullptr;
 	}
 	if (m_timestamp_pool != nullptr) {
 		m_graphics.device.destroyQueryPool(m_timestamp_pool, nullptr);
 	}
 	if (m_zone_pool != nullptr) {
 		m_graphics.device.destroyQueryPool(m_zone_pool, nullptr);
+	}
+	if (m_async_queue) {
+		g_async_observer  = nullptr;
+		g_async_scheduler = nullptr;
+		m_graphics.device.destroySemaphore(m_gfx_semaphore, nullptr);
+		m_graphics.device.destroySemaphore(m_async_semaphore, nullptr);
 	}
 }
 
@@ -421,7 +437,13 @@ CommandBuffer& CommandScheduler::Current() {
 
 CommandBuffer& CommandScheduler::BeginCommand() {
 	EXIT_IF(!m_command.IsInvalid());
-	m_command.m_buffer = m_command_pool.Commit();
+	// KYTY_ASYNC_QUEUE: inside a slice the buffer is for the async queue (its own pool: the queue
+	// may be of another family).
+	m_command_async    = m_async_slice;
+	m_command.m_buffer = m_command_async ? m_async_pool->Commit() : m_command_pool.Commit();
+	if (m_command_async) {
+		m_async_buffer.store(m_command.m_buffer, std::memory_order_relaxed);
+	}
 	if (m_async_submit) {
 		MarkCommandHookThread();
 	}
@@ -433,10 +455,19 @@ CommandBuffer& CommandScheduler::BeginCommand() {
 		m_stream->Route(route ? m_command.m_buffer : VK_NULL_HANDLE);
 	}
 	m_command.Begin();
-	if (m_async_submit && DrainStats::Enabled()) {
+	// cloud-21b: no timestamps or zones in an async slice (compute-only queue; keeps gpu-gap linear).
+	if (m_async_submit && DrainStats::Enabled() && !m_command_async) {
+		m_command_frame = m_zone_sample_period != 0 ? DrainStats::FrameCount() : 0;
 		WriteStartTimestamp();
-		if (m_zones) {
+		if (m_zones && (m_zone_sample_period == 0 || IsZoneSampledFrame(m_command_frame))) {
 			BeginZones();
+		}
+	}
+	if (m_async_submit && m_cost_map && !m_command_async &&
+	    GpuZones::g_cost_map_measuring.load(std::memory_order_acquire)) {
+		const uint32_t f = GpuZones::g_cost_map_frames.load(std::memory_order_relaxed);
+		if (m_cost_map_sample_period <= 1u || (f % m_cost_map_sample_period) == 0u) {
+			BeginCostMapZones();
 		}
 	}
 	return m_command;
@@ -454,6 +485,7 @@ void CommandScheduler::WriteStartTimestamp() {
 	m_command.m_buffer.resetQueryPool(m_timestamp_pool, m_timestamp_slot * 2, 2);
 	m_command.m_buffer.writeTimestamp(vk::PipelineStageFlagBits::eTopOfPipe, m_timestamp_pool,
 	                                  m_timestamp_slot * 2);
+	DrainStats::NoteBarrier("timestamp drain-stats buffer", vk::PipelineStageFlagBits::eTopOfPipe, 0);
 }
 
 void CommandScheduler::WriteEndTimestamp() {
@@ -461,9 +493,11 @@ void CommandScheduler::WriteEndTimestamp() {
 	m_timestamp_slot = UINT32_MAX;
 	m_command.m_buffer.writeTimestamp(vk::PipelineStageFlagBits::eBottomOfPipe, m_timestamp_pool,
 	                                  slot * 2 + 1);
+	DrainStats::NoteBarrier("timestamp drain-stats buffer", vk::PipelineStageFlagBits::eBottomOfPipe, 0);
 	// Runs on this thread once the buffer's tick completes, in tick order.
+	const auto      frame = m_command_frame;
 	std::lock_guard lock(m_operation_mutex);
-	m_pending_operations.push({[this, slot] { ReadTimestamps(slot); }, CurrentTick()});
+	m_pending_operations.push({[this, slot, frame] { ReadTimestamps(slot, frame); }, CurrentTick()});
 }
 
 void CommandScheduler::MarkZoneThunk(void* context, vk::CommandBuffer buffer,
@@ -477,6 +511,74 @@ void CommandScheduler::MarkZoneThunk(void* context, vk::CommandBuffer buffer,
 	if (self->m_graphics.checkpoints_enabled) {
 		CheckpointThunk(context, buffer, zone, key, pixels);
 	}
+}
+
+void CommandScheduler::LabelThunk(void* context, vk::CommandBuffer buffer, DrainStats::Zone zone,
+                                  uint64_t key, uint64_t /*pixels*/) {
+	auto* self = static_cast<CommandScheduler*>(context);
+	if (buffer != self->m_command.m_buffer ||
+	    (self->m_label_open && self->m_label_zone == zone && self->m_label_key == key)) {
+		return;
+	}
+	self->EndLabel();
+	const char* kind = "other";
+	switch (zone) {
+		case DrainStats::Zone::GameDraw:
+		case DrainStats::Zone::GameDrawPredicated: kind = "draw"; break;
+		case DrainStats::Zone::GameDispatch:
+		case DrainStats::Zone::GameDispatchAsync: kind = "dispatch"; break;
+		case DrainStats::Zone::Tiler: kind = "tiler"; break;
+		case DrainStats::Zone::Blit: kind = "blit"; break;
+		case DrainStats::Zone::ImageCopy: kind = "image-copy"; break;
+		case DrainStats::Zone::BufferCopy: kind = "buffer-copy"; break;
+		case DrainStats::Zone::DccClear: kind = "dcc-clear"; break;
+		case DrainStats::Zone::MeshArgs: kind = "mesh-args"; break;
+		case DrainStats::Zone::FaultBuffer: kind = "fault-buffer"; break;
+		default: break;
+	}
+	// Game work is named by its 8-digit shader hash (as zones_avg.py and gpu-zone lines); copies
+	// and helpers by kind alone, so they aggregate.
+	const bool game = std::strcmp(kind, "draw") == 0 || std::strcmp(kind, "dispatch") == 0;
+	char       name[48];
+	if (game) {
+		std::snprintf(name, sizeof(name), "%s %08x", kind, static_cast<uint32_t>(key >> 32u));
+	} else {
+		std::snprintf(name, sizeof(name), "%s", kind);
+	}
+	vk::DebugUtilsLabelEXT label {};
+	label.pLabelName = name;
+	buffer.beginDebugUtilsLabelEXT(&label);
+	self->m_label_open   = true;
+	self->m_label_zone   = zone;
+	self->m_label_key    = key;
+	self->m_label_thread = std::this_thread::get_id();
+}
+
+void CommandScheduler::EndLabel() {
+	if (m_label_open) {
+		m_command.m_buffer.endDebugUtilsLabelEXT();
+		m_label_open = false;
+	}
+}
+
+// A barrier ends the open label and opens "barrier <source>" until the next mark, so its wait
+// shows as its own row instead of inside the previous draw or dispatch. Only on the thread that
+// is recording the labelled buffer, and only while a label is open in it (so the buffer is being
+// recorded); a barrier recorded into another buffer may still close the label a little early.
+void CommandScheduler::BarrierLabelThunk(const char* source) noexcept {
+	auto* self = static_cast<CommandScheduler*>(GpuZones::g_context);
+	if (self == nullptr || !self->m_label_open || self->m_label_thread != std::this_thread::get_id()) {
+		return;
+	}
+	self->EndLabel();
+	char name[64];
+	std::snprintf(name, sizeof(name), "barrier %s", source);
+	vk::DebugUtilsLabelEXT label {};
+	label.pLabelName = name;
+	self->m_command.m_buffer.beginDebugUtilsLabelEXT(&label);
+	self->m_label_open = true;
+	self->m_label_zone = DrainStats::Zone::Unmarked; // the next mark always opens its own label
+	self->m_label_key  = 0;
 }
 
 void CommandScheduler::CheckpointThunk(void* context, vk::CommandBuffer buffer,
@@ -509,6 +611,12 @@ void CommandScheduler::BeginZones() {
 	}
 	m_zone_chunk = m_zone_next_chunk++ % ZoneChunks;
 	if (const auto last = m_zone_chunk_ticks[m_zone_chunk]; last != 0 && !IsFree(last)) {
+		if (last >= CurrentTick()) {
+			// KYTY_ASYNC_QUEUE: a chunk of an earlier buffer of the open tick (one tick can have
+			// many): waiting for that tick would never return. This buffer goes without zones.
+			m_zone_chunk = UINT32_MAX;
+			return;
+		}
 		m_master.Wait(last);
 	}
 	m_command.m_buffer.resetQueryPool(m_zone_pool, m_zone_chunk * ZoneChunkQueries,
@@ -530,7 +638,174 @@ void CommandScheduler::MarkZone(DrainStats::Zone zone, uint64_t key, uint64_t pi
 	m_command.m_buffer.writeTimestamp(
 	    vk::PipelineStageFlagBits::eBottomOfPipe, m_zone_pool,
 	    m_zone_chunk * ZoneChunkQueries + static_cast<uint32_t>(m_zone_marks.size()));
+	DrainStats::NoteBarrier("timestamp gpu-zone", vk::PipelineStageFlagBits::eBottomOfPipe, 0);
 	m_zone_marks.push_back({zone, key, pixels});
+}
+
+void CommandScheduler::CostMapThunk(void* context, vk::CommandBuffer buffer,
+                                    DrainStats::Zone zone, uint64_t key, uint64_t pixels) {
+	auto* self = static_cast<CommandScheduler*>(context);
+	if (self->m_zone_chunk != UINT32_MAX && buffer == self->m_command.m_buffer) {
+		self->MarkCostMapZone(zone, key);
+	}
+	if (self->m_graphics.checkpoints_enabled) {
+		CheckpointThunk(context, buffer, zone, key, pixels);
+	} else {
+		GpuZones::t_detail = {};
+	}
+	GpuZones::t_translation_xxh3 = 0;
+	GpuZones::t_replaced         = false;
+}
+
+void CommandScheduler::FlushCostMapThunk() {
+	if (auto* self = static_cast<CommandScheduler*>(GpuZones::g_context); self != nullptr) {
+		self->FlushCostMapCsv();
+	}
+}
+
+void CommandScheduler::BeginCostMapZones() {
+	if (m_zone_pool == nullptr) {
+		vk::QueryPoolCreateInfo info {};
+		info.queryType  = vk::QueryType::eTimestamp;
+		info.queryCount = ZoneChunkQueries * ZoneChunks;
+		RequireVulkanSuccess(m_graphics.device.createQueryPool(&info, nullptr, &m_zone_pool),
+		                     "create pipeline cost map query pool");
+	}
+	m_zone_chunk = m_zone_next_chunk++ % ZoneChunks;
+	if (const auto last = m_zone_chunk_ticks[m_zone_chunk]; last != 0 && !IsFree(last)) {
+		if (last >= CurrentTick()) {
+			m_zone_chunk = UINT32_MAX;
+			return;
+		}
+		m_master.Wait(last);
+	}
+	m_command.m_buffer.resetQueryPool(m_zone_pool, m_zone_chunk * ZoneChunkQueries,
+	                                  ZoneChunkQueries);
+	m_cost_marks.clear();
+	MarkCostMapZone(DrainStats::Zone::Unmarked, 0);
+}
+
+void CommandScheduler::MarkCostMapZone(DrainStats::Zone zone, uint64_t key) {
+	const bool     is_draw = zone == DrainStats::Zone::GameDraw ||
+	                         zone == DrainStats::Zone::GameDrawPredicated;
+	const uint64_t vs_hash = is_draw ? GpuZones::t_detail[1] : 0u;
+	const uint64_t tx_hash = GpuZones::t_translation_xxh3;
+	const bool     repl    = GpuZones::t_replaced || (key != 0 && m_replaced_hashes.contains(key)) ||
+	                         (vs_hash != 0 && m_replaced_hashes.contains(vs_hash));
+	if (!m_cost_marks.empty() && m_cost_marks.back().zone == zone &&
+	    m_cost_marks.back().ps_or_cs_hash == key && m_cost_marks.back().vs_hash == vs_hash &&
+	    m_cost_marks.back().translation_xxh3 == tx_hash) {
+		// Coalesce consecutive identical pipeline marks to avoid per-draw timestamp stalls,
+		// while preserving exact calls/frame.
+		m_cost_marks.back().calls++;
+		m_cost_marks.back().replaced = m_cost_marks.back().replaced || repl;
+		return;
+	}
+	if (m_cost_marks.size() + 1 >= ZoneChunkQueries) {
+		return;
+	}
+	m_command.m_buffer.writeTimestamp2(
+	    vk::PipelineStageFlagBits2::eBottomOfPipe, m_zone_pool,
+	    m_zone_chunk * ZoneChunkQueries + static_cast<uint32_t>(m_cost_marks.size()));
+	m_cost_marks.push_back({zone, key, vs_hash, tx_hash, 1u, repl});
+}
+
+void CommandScheduler::EndCostMapZones() {
+	if (!m_cost_map || m_zone_chunk == UINT32_MAX) {
+		return;
+	}
+	const auto chunk = m_zone_chunk;
+	m_zone_chunk     = UINT32_MAX;
+	m_command.m_buffer.writeTimestamp2(
+	    vk::PipelineStageFlagBits2::eBottomOfPipe, m_zone_pool,
+	    chunk * ZoneChunkQueries + static_cast<uint32_t>(m_cost_marks.size()));
+	m_zone_chunk_ticks[chunk] = CurrentTick();
+	std::lock_guard lock(m_operation_mutex);
+	m_pending_operations.push(
+	    {[this, chunk, marks = std::move(m_cost_marks)] { ReadCostMapZones(chunk, marks); },
+	     CurrentTick()});
+	m_cost_marks = {};
+}
+
+void CommandScheduler::ReadCostMapZones(uint32_t chunk, const std::vector<CostMapMark>& marks) {
+	if (marks.empty()) return;
+	std::vector<uint64_t> values(marks.size() + 1u);
+	const auto result = m_graphics.device.getQueryPoolResults(
+	    m_zone_pool, chunk * ZoneChunkQueries, static_cast<uint32_t>(values.size()),
+	    values.size() * sizeof(uint64_t), values.data(), sizeof(uint64_t),
+	    vk::QueryResultFlagBits::e64);
+	if (result != vk::Result::eSuccess) return;
+	const double    period = m_graphics.GetPhysicalDeviceProperties().limits.timestampPeriod;
+	std::lock_guard lock(m_cost_mutex);
+	for (size_t i = 0; i < marks.size(); ++i) {
+		if (values[i + 1u] < values[i]) return;
+		const uint64_t ns =
+		    static_cast<uint64_t>(static_cast<double>(values[i + 1u] - values[i]) * period);
+		const CostMapKey k {marks[i].zone, marks[i].ps_or_cs_hash, marks[i].vs_hash,
+		                    marks[i].translation_xxh3};
+		auto& agg = m_cost_table[k];
+		agg.total_ns += ns;
+		agg.total_calls += marks[i].calls;
+		agg.replaced = agg.replaced || marks[i].replaced;
+		m_cost_total_ns += ns;
+	}
+}
+
+void CommandScheduler::FlushCostMapCsv() {
+	if (!m_cost_map || m_cost_map_flushed || m_cost_map_path.empty()) return;
+	m_cost_map_flushed = true;
+	// Drain any pending timestamp readbacks that already finished on the GPU.
+	PopPendingOperations();
+	std::vector<std::pair<CostMapKey, CostMapAgg>> rows;
+	uint64_t                                       total_ns = 0;
+	{
+		std::lock_guard lock(m_cost_mutex);
+		total_ns = m_cost_total_ns;
+		rows.assign(m_cost_table.begin(), m_cost_table.end());
+	}
+	std::sort(rows.begin(), rows.end(), [](const auto& a, const auto& b) {
+		return a.second.total_ns > b.second.total_ns;
+	});
+	const uint32_t raw_frames = GpuZones::g_cost_map_frames.load(std::memory_order_acquire);
+	const double   measured_frames =
+	    std::max(1.0, static_cast<double>(raw_frames) / static_cast<double>(m_cost_map_sample_period));
+	const auto stage_str = [](DrainStats::Zone z) -> const char* {
+		switch (z) {
+			case DrainStats::Zone::GameDraw:           return "draw";
+			case DrainStats::Zone::GameDrawPredicated: return "draw_pred";
+			case DrainStats::Zone::GameDispatch:       return "dispatch";
+			case DrainStats::Zone::GameDispatchAsync:  return "dispatch_async";
+			case DrainStats::Zone::MeshArgs:           return "mesh_args";
+			case DrainStats::Zone::Tiler:              return "tiler";
+			case DrainStats::Zone::DccClear:           return "dcc_clear";
+			case DrainStats::Zone::FaultBuffer:        return "fault_buffer";
+			case DrainStats::Zone::Blit:               return "blit";
+			case DrainStats::Zone::ImageCopy:          return "image_copy";
+			case DrainStats::Zone::BufferCopy:         return "buffer_copy";
+			default:                                   return "unmarked";
+		}
+	};
+	std::ofstream out(m_cost_map_path, std::ios::trunc);
+	if (!out) {
+		std::printf("Pipeline cost map: failed to open %s\n", m_cost_map_path.c_str());
+		return;
+	}
+	out << "stage,vs_hash,ps_or_cs_hash,translation_xxh3,calls_per_frame,gpu_ms_per_frame,share_pct,replaced\n";
+	char line[256];
+	for (const auto& [k, agg]: rows) {
+		const double calls_f = static_cast<double>(agg.total_calls) / measured_frames;
+		const double ms_f    = (static_cast<double>(agg.total_ns) / 1e6) / measured_frames;
+		const double share   = total_ns != 0 ? (100.0 * static_cast<double>(agg.total_ns) / static_cast<double>(total_ns)) : 0.0;
+		std::snprintf(line, sizeof(line), "%s,%016" PRIx64 ",%016" PRIx64 ",%016" PRIx64 ",%.3f,%.4f,%.2f,%d\n",
+		              stage_str(k.zone), k.vs_hash, k.ps_or_cs_hash, k.translation_xxh3,
+		              calls_f, ms_f, share, agg.replaced ? 1 : 0);
+		out << line;
+	}
+	out.flush();
+	std::printf("Pipeline cost map: wrote %zu entries over %.1f sampled frames (total %.2f ms/f) to %s\n",
+	            rows.size(), measured_frames, (static_cast<double>(total_ns) / 1e6) / measured_frames,
+	            m_cost_map_path.c_str());
+	std::fflush(stdout);
 }
 
 void CommandScheduler::EndZones() {
@@ -542,15 +817,98 @@ void CommandScheduler::EndZones() {
 	m_command.m_buffer.writeTimestamp(
 	    vk::PipelineStageFlagBits::eBottomOfPipe, m_zone_pool,
 	    chunk * ZoneChunkQueries + static_cast<uint32_t>(m_zone_marks.size()));
+	DrainStats::NoteBarrier("timestamp gpu-zone", vk::PipelineStageFlagBits::eBottomOfPipe, 0);
 	m_zone_chunk_ticks[chunk] = CurrentTick();
+	const auto      frame     = m_command_frame;
 	std::lock_guard lock(m_operation_mutex);
 	m_pending_operations.push(
-	    {[this, chunk, marks = std::move(m_zone_marks)] { ReadZones(chunk, marks); },
+	    {[this, chunk, frame, marks = std::move(m_zone_marks)] { ReadZones(chunk, marks, frame); },
 	     CurrentTick()});
 	m_zone_marks = {};
 }
 
-void CommandScheduler::ReadZones(uint32_t chunk, const std::vector<ZoneMark>& marks) {
+bool CommandScheduler::IsZoneSampledFrame(uint64_t frame) const noexcept {
+	return m_zone_sample_period != 0 && frame >= m_zone_sample_period &&
+	       (frame % m_zone_sample_period) < m_zone_sample_burst;
+}
+
+CommandScheduler::SampledFrameRecord& CommandScheduler::FindOrAddFrameRecord(uint64_t frame) {
+	for (auto it = m_frame_samples.rbegin(); it != m_frame_samples.rend(); ++it) {
+		if (it->frame == frame) {
+			return *it;
+		}
+		if (it->frame < frame) {
+			break;
+		}
+	}
+	auto& rec   = m_frame_samples.emplace_back();
+	rec.frame   = frame;
+	rec.sampled = IsZoneSampledFrame(frame);
+	return rec;
+}
+
+void CommandScheduler::RetireSampledFrames(uint64_t current_frame) {
+	for (auto& rec: m_frame_samples) {
+		if (!rec.sampled || rec.committed) {
+			continue;
+		}
+		const uint64_t burst_start = rec.frame - (rec.frame % m_zone_sample_period);
+		const uint64_t burst_end   = burst_start + m_zone_sample_burst - 1;
+		if (current_frame <= burst_end + SampleNeighbourRadius) {
+			break;
+		}
+		uint64_t neighbour_sum_ns = 0;
+		uint32_t neighbour_count  = 0;
+		for (const auto& nb: m_frame_samples) {
+			if (nb.sampled || nb.gpu_busy_ns == 0) {
+				continue;
+			}
+			const bool pre = nb.frame < burst_start &&
+			                 nb.frame + SampleNeighbourRadius >= burst_start;
+			const bool post = nb.frame > burst_end &&
+			                  nb.frame <= burst_end + SampleNeighbourRadius;
+			if (pre || post) {
+				neighbour_sum_ns += nb.gpu_busy_ns;
+				neighbour_count++;
+			}
+		}
+		const uint64_t neighbour_avg_ns =
+		    neighbour_count != 0 ? neighbour_sum_ns / neighbour_count : 0;
+		if (!rec.samples.empty()) {
+			DrainStats::RecordSampledZoneFrame(rec.samples.data(), rec.samples.size(),
+			                                   rec.gpu_busy_ns, neighbour_avg_ns);
+			const double busy_ms = static_cast<double>(rec.gpu_busy_ns) / 1e6;
+			const double zone_ms = static_cast<double>(rec.zone_ns) / 1e6;
+			const double ratio   = busy_ms > 0.0 ? zone_ms / busy_ms : 0.0;
+			if (neighbour_avg_ns != 0) {
+				const double nb_ms   = static_cast<double>(neighbour_avg_ns) / 1e6;
+				const double diff_ms = busy_ms - nb_ms;
+				const double pct     = nb_ms > 0.0 ? 100.0 * diff_ms / nb_ms : 0.0;
+				std::printf("gpu-zone-sample: frame=%" PRIu64 " gpu-busy=%.2fms zones=%.2fms "
+				            "(ratio=%.2fx) neighbours=%.2fms (n=%u) overhead=%+.2fms (%+.1f%%)\n",
+				            rec.frame, busy_ms, zone_ms, ratio, nb_ms, neighbour_count, diff_ms,
+				            pct);
+			} else {
+				std::printf("gpu-zone-sample: frame=%" PRIu64 " gpu-busy=%.2fms zones=%.2fms "
+				            "(ratio=%.2fx) neighbours=n/a\n",
+				            rec.frame, busy_ms, zone_ms, ratio);
+			}
+			std::fflush(stdout);
+		}
+		rec.committed = true;
+		rec.samples.clear();
+		rec.samples.shrink_to_fit();
+	}
+	const uint64_t keep = m_zone_sample_burst + SampleNeighbourRadius + 4;
+	while (!m_frame_samples.empty() &&
+	       (!m_frame_samples.front().sampled || m_frame_samples.front().committed) &&
+	       m_frame_samples.front().frame + keep < current_frame) {
+		m_frame_samples.pop_front();
+	}
+}
+
+void CommandScheduler::ReadZones(uint32_t chunk, const std::vector<ZoneMark>& marks,
+                                 uint64_t frame) {
 	if (marks.empty()) {
 		return;
 	}
@@ -574,7 +932,15 @@ void CommandScheduler::ReadZones(uint32_t chunk, const std::vector<ZoneMark>& ma
 		    {marks[i].zone, marks[i].key, marks[i].pixels,
 		     static_cast<uint64_t>(static_cast<double>(values[i + 1] - values[i]) * period)});
 	}
-	DrainStats::RecordZones(samples.data(), samples.size());
+	if (m_zone_sample_period != 0) {
+		auto& rec = FindOrAddFrameRecord(frame);
+		for (const auto& sample: samples) {
+			rec.zone_ns += sample.ns;
+		}
+		rec.samples.insert(rec.samples.end(), samples.begin(), samples.end());
+	} else {
+		DrainStats::RecordZones(samples.data(), samples.size());
+	}
 	// The buffer's "tl cb" line was printed just before (same tick, queued in that order): its
 	// heaviest zones, as zone:key:us.
 	if (const auto handover = std::exchange(m_timeline_cb, 0); handover != 0) {
@@ -602,7 +968,7 @@ void CommandScheduler::ReadZones(uint32_t chunk, const std::vector<ZoneMark>& ma
 	}
 }
 
-void CommandScheduler::ReadTimestamps(uint32_t slot) {
+void CommandScheduler::ReadTimestamps(uint32_t slot, uint64_t frame) {
 	uint64_t   values[2] {};
 	const auto result = m_graphics.device.getQueryPoolResults(
 	    m_timestamp_pool, slot * 2, 2, sizeof(values), values, sizeof(uint64_t),
@@ -621,15 +987,26 @@ void CommandScheduler::ReadTimestamps(uint32_t slot) {
 		std::printf("tl cb %" PRIu64 " %" PRIu64 " %" PRIu64 " %u %u\n", m_timeline_cb, to_ns(start),
 		            to_ns(end), m_timeline_cause[slot] & 0xffffu, m_timeline_cause[slot] >> 16u);
 	}
+	// cloud-21b: charge gap and busy time to the packet that submitted this command buffer (saved at
+	// SubmitOpen), not to whichever packet the reading thread happens to run (was DRAW_INDEX_2).
+	const auto cause_op     = m_timeline_cause[slot] & 0xffffu;
+	const auto cause_reason = static_cast<DrainStats::Reason>(m_timeline_cause[slot] >> 16u);
 	if (m_gpu_last_end != 0 && start > m_gpu_last_end) {
-		DrainStats::Record(DrainStats::Kind::GpuGap, to_ns(start - m_gpu_last_end));
+		DrainStats::Record(DrainStats::Kind::GpuGap, cause_reason, cause_op,
+		                   to_ns(start - m_gpu_last_end));
 	}
-	const auto from = std::max(start, m_gpu_last_end);
-	if (end > from) {
-		DrainStats::Record(DrainStats::Kind::GpuBusy, to_ns(end - from));
-		g_gpu_busy_ns.fetch_add(to_ns(end - from), std::memory_order_relaxed);
+	const auto     from    = std::max(start, m_gpu_last_end);
+	const uint64_t busy_ns = end > from ? to_ns(end - from) : 0;
+	if (busy_ns != 0) {
+		DrainStats::Record(DrainStats::Kind::GpuBusy, cause_reason, cause_op, busy_ns);
+		g_gpu_busy_ns.fetch_add(busy_ns, std::memory_order_relaxed);
 	}
 	m_gpu_last_end = std::max(m_gpu_last_end, end);
+	if (m_zone_sample_period != 0) {
+		auto& rec = FindOrAddFrameRecord(frame);
+		rec.gpu_busy_ns += busy_ns;
+		RetireSampledFrames(frame);
+	}
 }
 
 // KYTY_LATE_UPLOAD_JOIN=1 (with deferred recording): the submit thread, not the GPU thread, waits
@@ -650,8 +1027,15 @@ static bool LateUploadJoinEnabled() {
 }
 
 uint64_t CommandScheduler::Submit(SubmitInfo submit) {
+	return SubmitOpen(submit, false);
+}
+
+// `part` (KYTY_ASYNC_QUEUE): the buffer is submitted but the tick stays open, so the work recorded
+// next belongs to the same tick; the tick's last buffer ends it (see SubmitToQueues).
+uint64_t CommandScheduler::SubmitOpen(SubmitInfo submit, bool part) {
 	// Records into the open buffer only while a batch is queued, which needs an open buffer.
-	if (m_pre_submit != nullptr) {
+	// cloud-21b: never flush graphics-stage upload barriers into a compute-only async slice buffer.
+	if (m_pre_submit != nullptr && !m_command_async) {
 		m_pre_submit(m_pre_submit_context);
 	}
 	const bool late_join = m_async_submit && m_stream != nullptr && LateUploadJoinEnabled();
@@ -679,7 +1063,12 @@ uint64_t CommandScheduler::Submit(SubmitInfo submit) {
 		    DrainStats::t_pm4_op | (static_cast<uint32_t>(DrainStats::CurrentReason()) << 16u);
 		WriteEndTimestamp();
 	}
-	EndZones();
+	if (m_cost_map) {
+		EndCostMapZones();
+	} else {
+		EndZones();
+	}
+	EndLabel();
 	m_last_submit = std::chrono::steady_clock::now();
 	m_command.End();
 	EXIT_IF(m_graphics.queue == nullptr);
@@ -698,6 +1087,44 @@ uint64_t CommandScheduler::Submit(SubmitInfo submit) {
 	    .pm4_op       = DrainStats::t_pm4_op,
 	};
 	m_command.m_buffer = nullptr;
+	if (m_async_queue) {
+		job.part  = part;
+		job.async = m_command_async;
+		if (m_command_async) {
+			m_async_buffer.store(VK_NULL_HANDLE, std::memory_order_relaxed);
+			m_command_async = false;
+			m_async_recorded++;
+			m_async_parts++;
+			m_async_any.store(true, std::memory_order_relaxed);
+			m_async_ranges.insert(m_async_ranges.end(), m_async_open_ranges.begin(),
+			                      m_async_open_ranges.end());
+			m_async_open_ranges.clear();
+			// ponytail: linear range scans; past this many the graphics queue simply waits.
+			if (m_async_ranges.size() > 1024) {
+				JoinAsync("range-cap");
+			}
+		} else {
+			if (m_join_request.exchange(false, std::memory_order_relaxed)) {
+				JoinAsync("other-thread");
+			}
+			job.async_wait = m_gfx_wait_async;
+		}
+	}
+	if (part) {
+		// Ends no tick: every stage of the tick is still recording into it.
+		EXIT_IF(!m_async_queue || !m_async_submit || m_stream == nullptr);
+		job.tick = CurrentTick();
+		m_stream->Route(VK_NULL_HANDLE);
+		const uint64_t ticket = late_join ? AsyncUploadTicket() : 0;
+		m_stream->Push([this, job, ticket]() mutable {
+			if (ticket != 0) {
+				JoinAsyncUploads(ticket);
+			}
+			QueueSubmit(job);
+		});
+		m_stream->Wake();
+		return job.tick;
+	}
 	if (!m_async_submit) {
 		QueueSubmit(job);
 		return job.tick;
@@ -705,7 +1132,10 @@ uint64_t CommandScheduler::Submit(SubmitInfo submit) {
 	if (m_stream != nullptr) {
 		// The submit thread records the stream's commands and submits in order.
 		job.tick = m_master.NextTick();
-		job.submit.AddSignal(m_master.Handle(), job.tick);
+		if (!m_async_queue) {
+			// With it the join queue signals the tick (SubmitToQueues).
+			job.submit.AddSignal(m_master.Handle(), job.tick);
+		}
 		m_stream->Route(VK_NULL_HANDLE);
 		const uint64_t ticket = late_join ? AsyncUploadTicket() : 0;
 		m_stream->Push([this, job, ticket]() mutable {
@@ -726,6 +1156,28 @@ uint64_t CommandScheduler::Submit(SubmitInfo submit) {
 	}
 	m_submit_available.notify_one();
 	return job.tick;
+}
+
+// One vkQueueSubmit of `buffer` (none if null) with the semaphores of `submit`.
+static vk::Result SubmitBatch(vk::Queue queue, const SubmitInfo& submit,
+                              const vk::CommandBuffer* buffer) {
+	vk::TimelineSemaphoreSubmitInfo timeline_info {};
+	timeline_info.waitSemaphoreValueCount   = submit.num_wait_semaphores;
+	timeline_info.pWaitSemaphoreValues      = submit.wait_ticks.data();
+	timeline_info.signalSemaphoreValueCount = submit.num_signal_semaphores;
+	timeline_info.pSignalSemaphoreValues    = submit.signal_ticks.data();
+
+	vk::SubmitInfo submit_info {};
+	submit_info.pNext                = &timeline_info;
+	submit_info.waitSemaphoreCount   = submit.num_wait_semaphores;
+	submit_info.pWaitSemaphores      = submit.wait_semaphores.data();
+	submit_info.pWaitDstStageMask    = submit.wait_stages.data();
+	submit_info.commandBufferCount   = buffer != nullptr ? 1 : 0;
+	submit_info.pCommandBuffers      = buffer;
+	submit_info.signalSemaphoreCount = submit.num_signal_semaphores;
+	submit_info.pSignalSemaphores    = submit.signal_semaphores.data();
+
+	return queue.submit(1, &submit_info, nullptr);
 }
 
 void CommandScheduler::QueueSubmit(SubmitJob& job) {
@@ -753,25 +1205,11 @@ void CommandScheduler::QueueSubmit(SubmitJob& job) {
 			job.tick = m_master.NextTick();
 			job.submit.AddSignal(m_master.Handle(), job.tick);
 		}
-		auto& submit = job.submit;
-
-		vk::TimelineSemaphoreSubmitInfo timeline_info {};
-		timeline_info.waitSemaphoreValueCount   = submit.num_wait_semaphores;
-		timeline_info.pWaitSemaphoreValues      = submit.wait_ticks.data();
-		timeline_info.signalSemaphoreValueCount = submit.num_signal_semaphores;
-		timeline_info.pSignalSemaphoreValues    = submit.signal_ticks.data();
-
-		vk::SubmitInfo submit_info {};
-		submit_info.pNext                = &timeline_info;
-		submit_info.waitSemaphoreCount   = submit.num_wait_semaphores;
-		submit_info.pWaitSemaphores      = submit.wait_semaphores.data();
-		submit_info.pWaitDstStageMask    = submit.wait_stages.data();
-		submit_info.commandBufferCount   = 1;
-		submit_info.pCommandBuffers      = &job.buffer;
-		submit_info.signalSemaphoreCount = submit.num_signal_semaphores;
-		submit_info.pSignalSemaphores    = submit.signal_semaphores.data();
-
-		result = graphics.queue.submit(1, &submit_info, nullptr);
+		if (m_async_queue) {
+			SubmitToQueues(job, result);
+		} else {
+			result = SubmitBatch(graphics.queue, job.submit, &job.buffer);
+		}
 	}
 	if (stats) {
 		DrainStats::Record(DrainStats::Kind::Submit, reason, job.pm4_op, elapsed_ns());
@@ -796,11 +1234,59 @@ void CommandScheduler::EnableAsyncSubmit() {
 		m_stream = std::make_unique<CommandStream>();
 	}
 	// Only the render scheduler submits asynchronously, so it alone owns the zone marker.
-	if (const char* zones = KYTY_GETENV("KYTY_GPU_ZONES");
-	    zones != nullptr && zones[0] == '1' && GpuZones::g_marker == nullptr) {
+	static const uint64_t zone_sample_period = [] {
+		const char* text = KYTY_GETENV("KYTY_GPU_ZONES_SAMPLE");
+		return text != nullptr ? std::strtoull(text, nullptr, 10) : uint64_t {0};
+	}();
+	static const uint64_t zone_sample_burst = [] {
+		const char* text  = KYTY_GETENV("KYTY_GPU_ZONES_SAMPLE_BURST");
+		const auto  value = text != nullptr ? std::strtoull(text, nullptr, 10) : uint64_t {1};
+		return value > 0 ? value : uint64_t {1};
+	}();
+	if (const char* cost_csv = KYTY_GETENV("KYTY_PIPELINE_COST_MAP");
+	    cost_csv != nullptr && cost_csv[0] != '\0' && GpuZones::g_marker == nullptr) {
+		m_cost_map      = true;
+		m_cost_map_path = cost_csv;
+		if (const char* sp = KYTY_GETENV("KYTY_PIPELINE_COST_MAP_SAMPLE"); sp != nullptr) {
+			const auto v = std::strtoul(sp, nullptr, 10);
+			if (v > 1u) m_cost_map_sample_period = static_cast<uint32_t>(v);
+		}
+		if (const char* rdir = KYTY_GETENV("KYTY_SHADER_REPLACE"); rdir != nullptr && rdir[0] != '\0') {
+			std::error_code ec;
+			for (const auto& entry: std::filesystem::directory_iterator(rdir, ec)) {
+				const auto name = entry.path().filename().string();
+				if (name.size() >= 17 && name[16] == '_' && name.ends_with(".spv")) {
+					m_replaced_hashes.insert(std::strtoull(name.substr(0, 16).c_str(), nullptr, 16));
+				}
+			}
+		}
+		GpuZones::g_context        = this;
+		GpuZones::g_marker         = &CostMapThunk;
+		GpuZones::g_cost_map_flush = &FlushCostMapThunk;
+		std::printf("Pipeline cost map: KYTY_PIPELINE_COST_MAP=%s (vkCmdWriteTimestamp2, "
+		            "sample=1/%u, known_replacements=%zu)\n",
+		            m_cost_map_path.c_str(), m_cost_map_sample_period, m_replaced_hashes.size());
+		std::fflush(stdout);
+	} else if (const char* zones = KYTY_GETENV("KYTY_GPU_ZONES");
+	           ((zones != nullptr && zones[0] == '1') || zone_sample_period != 0) &&
+	           GpuZones::g_marker == nullptr) {
 		m_zones             = true;
 		GpuZones::g_context = this;
 		GpuZones::g_marker  = &MarkZoneThunk;
+		if (zone_sample_period != 0) {
+			m_zone_sample_period = zone_sample_period;
+			m_zone_sample_burst  = std::min(zone_sample_burst, zone_sample_period);
+			std::printf("GPU zones: sampled (1/%" PRIu64 " frames, burst=%" PRIu64 ")\n",
+			            m_zone_sample_period, m_zone_sample_burst);
+			std::fflush(stdout);
+		}
+	} else if (const char* labels = KYTY_GETENV("KYTY_NSIGHT_LABELS");
+	           labels != nullptr && labels[0] == '1' && GpuZones::g_marker == nullptr &&
+	           VULKAN_HPP_DEFAULT_DISPATCHER.vkCmdBeginDebugUtilsLabelEXT != nullptr) {
+		GpuZones::g_context = this;
+		GpuZones::g_marker  = &LabelThunk;
+		DrainStats::g_barrier_label = &BarrierLabelThunk;
+		std::printf("Nsight labels: on (one debug label per shader change, one per barrier)\n");
 	} else if (m_graphics.checkpoints_enabled && GpuZones::g_marker == nullptr) {
 		GpuZones::g_context = this;
 		GpuZones::g_marker  = &CheckpointThunk;
@@ -844,6 +1330,212 @@ void CommandScheduler::StopSubmitThread() {
 	}
 	std::lock_guard lock(m_submit_mutex);
 	EXIT_IF(!m_submit_jobs.empty());
+}
+
+// KYTY_ASYNC_QUEUE=1: dispatches selected by RenderExecutor::DispatchDirect (renderCompute.cpp) run
+// on graphics.async_queue, so a small dispatch (UFC 6's cloth solver: one workgroup) overlaps the
+// graphics work recorded after it instead of leaving the GPU mostly idle in line with it.
+// - Recording: one open buffer at a time. Around such a dispatch the open graphics buffer is
+//   submitted as a part (the tick stays open), the dispatch records into a buffer from the async
+//   pool, which is submitted as a part too, and graphics recording goes on in a new buffer.
+// - Order (SubmitToQueues): each queue has its own timeline. An async buffer waits for every
+//   graphics buffer submitted before it, so it sees all earlier work as before. Graphics buffers
+//   do not wait for it until a join: from then on each waits for every async buffer submitted
+//   before the join. A tick's last buffer is followed by an empty submit on graphics.join_queue
+//   that waits for both timelines and signals the tick, so "tick done" still means everything
+//   recorded up to it is done, on both queues: every CPU wait, deferred operation, readback and
+//   resource reuse keyed by ticks stays correct without change.
+// - Joins (JoinAsync): graphics work that touches a buffer range an outstanding async dispatch
+//   writes (or writes one it reads): descriptor bindings (CommitBindings) and every copy, fill,
+//   vertex, index and indirect-argument buffer the command hooks see (ObserveThunk); any command
+//   the hooks cannot decode; programs reading memory by address (DMA, bindless); and every guest
+//   WAIT_REG_MEM (the guest's own cross-queue synchronization, kept as a backstop).
+void CommandScheduler::EnableAsyncQueue() {
+	if (m_graphics.async_queue == nullptr) {
+		return;
+	}
+	// The observer lives in the recording hooks, and parts go through the command stream.
+	if (!m_async_submit || m_stream == nullptr || !CommandRecordingDeferred()) {
+		std::printf("async queue: off (needs async submit and deferred recording)\n");
+		return;
+	}
+	EXIT_IF(CurrentTick() != 1 || g_async_observer != nullptr);
+	for (auto* semaphore: {&m_gfx_semaphore, &m_async_semaphore}) {
+		vk::SemaphoreTypeCreateInfo type_info {};
+		type_info.semaphoreType = vk::SemaphoreType::eTimeline;
+		vk::SemaphoreCreateInfo create_info {};
+		create_info.pNext = &type_info;
+		RequireVulkanSuccess(m_graphics.device.createSemaphore(&create_info, nullptr, semaphore),
+		                     "create async queue timeline");
+	}
+	m_async_pool = std::make_unique<CommandPool>(m_graphics, m_master, m_graphics.async_family);
+	g_async_scheduler = this;
+	g_async_observer  = &ObserveThunk;
+	m_async_queue    = true;
+	std::printf("async queue: on (family %u)\n", m_graphics.async_family);
+}
+
+bool CommandScheduler::AsyncQueueEnabled() const noexcept {
+	if (!m_async_queue) {
+		return false;
+	}
+	// KYTY_ASYNC_QUEUE_OFF_FILE: in-run A/B (cloud-21b).
+	static FileSwitch off(KYTY_GETENV("KYTY_ASYNC_QUEUE_OFF_FILE"), "async-queue");
+	static const bool ab = AbSelected("asyncqueue");
+	return !off.Exists() && !(ab && AbFeatureOff());
+}
+
+void CommandScheduler::BeginAsyncSlice() {
+	EXIT_IF(!m_async_queue || m_async_slice || m_command_async);
+	m_async_thread = std::this_thread::get_id();
+	SubmitOpen({}, true);
+	m_async_slice = true;
+	BeginCommand();
+}
+
+void CommandScheduler::EndAsyncSlice() {
+	EXIT_IF(!m_async_slice);
+	m_async_slice = false;
+	SubmitOpen({}, true);
+	BeginCommand();
+	PrintAsyncStats();
+}
+
+void CommandScheduler::AsyncBindBuffer(VkBuffer buffer, uint64_t offset, uint64_t size,
+                                       bool written) {
+	EXIT_IF(!m_command_async);
+	if (buffer != VK_NULL_HANDLE) {
+		const uint64_t end = size == VK_WHOLE_SIZE ? UINT64_MAX : offset + size;
+		m_async_open_ranges.push_back({buffer, offset, end, written});
+	}
+}
+
+void CommandScheduler::AsyncCheck(VkBuffer buffer, uint64_t offset, uint64_t size, bool write,
+                                  const char* reason) {
+	if (!AsyncOutstanding() || buffer == VK_NULL_HANDLE) {
+		return;
+	}
+	const uint64_t end = size == VK_WHOLE_SIZE ? UINT64_MAX : offset + size;
+	for (const auto& range: m_async_ranges) {
+		if (range.buffer == buffer && range.begin < end && offset < range.end &&
+		    (write || range.written)) {
+			JoinAsync(reason);
+			return;
+		}
+	}
+}
+
+void CommandScheduler::JoinAsync(const char* reason) {
+	// An async buffer follows the earlier ones on its own queue anyway.
+	if (!AsyncOutstanding()) {
+		return;
+	}
+	m_gfx_wait_async = m_async_recorded;
+	m_async_ranges.clear();
+	m_async_any.store(false, std::memory_order_relaxed);
+	auto it = std::find_if(m_async_joins.begin(), m_async_joins.end(),
+	                       [&](const auto& entry) { return std::strcmp(entry.first, reason) == 0; });
+	if (it == m_async_joins.end()) {
+		m_async_joins.emplace_back(reason, 1);
+	} else {
+		it->second++;
+	}
+}
+
+void CommandScheduler::NoteAsyncRefusal(const char* reason, uint64_t shader) {
+	auto it = std::find_if(m_async_refusals.begin(), m_async_refusals.end(), [&](const auto& entry) {
+		return entry.first.second == shader && std::strcmp(entry.first.first, reason) == 0;
+	});
+	if (it == m_async_refusals.end()) {
+		m_async_refusals.push_back({{reason, shader}, 1});
+	} else {
+		it->second++;
+	}
+	PrintAsyncStats();
+}
+
+// Every 5 s (recording thread): async buffers, refusals by reason and shader, joins by reason,
+// commands in an async buffer that should not be there.
+void CommandScheduler::PrintAsyncStats() {
+	const auto now = std::chrono::steady_clock::now();
+	if (now - m_async_print < std::chrono::seconds(5)) {
+		return;
+	}
+	m_async_print = now;
+	std::string line = "async-queue: parts=" + std::to_string(m_async_parts) + " joins";
+	for (const auto& [reason, count]: m_async_joins) {
+		line += " " + std::string(reason) + "=" + std::to_string(count);
+	}
+	line += " refused";
+	for (const auto& [key, count]: m_async_refusals) {
+		char text[96];
+		std::snprintf(text, sizeof(text), " %s:%08x=%" PRIu64, key.first,
+		              static_cast<uint32_t>(key.second >> 32u), count);
+		line += text;
+	}
+	line += " unexpected=" + std::to_string(m_async_unexpected.load(std::memory_order_relaxed));
+	std::printf("%s\n", line.c_str());
+	std::fflush(stdout);
+	m_async_parts = 0;
+	m_async_joins.clear();
+	m_async_refusals.clear();
+}
+
+void CommandScheduler::ObserveThunk(VkCommandBuffer buffer, AsyncUse use, VkBuffer target,
+                                    VkDeviceSize offset, VkDeviceSize size) {
+	auto* self = g_async_scheduler;
+	if (self == nullptr) {
+		return;
+	}
+	if (buffer == self->m_async_buffer.load(std::memory_order_relaxed)) {
+		// Only the dispatch's own bindings are expected here (the async queue would run anything
+		// else unordered with the graphics queue). Counted and kept: the buffer is of the async
+		// family, so it cannot move to the graphics queue.
+		if (use != AsyncUse::Bind &&
+		    self->m_async_unexpected.fetch_add(1, std::memory_order_relaxed) < 8) {
+			std::printf("async-queue: unexpected command (use %d) in an async buffer\n",
+			            static_cast<int>(use));
+			std::fflush(stdout);
+		}
+		return;
+	}
+	if (use == AsyncUse::Image || !self->m_async_any.load(std::memory_order_relaxed)) {
+		return;
+	}
+	if (std::this_thread::get_id() != self->m_async_thread) {
+		// Another thread recording into the graphics buffer: the next graphics submit joins.
+		self->m_join_request.store(true, std::memory_order_relaxed);
+		return;
+	}
+	switch (use) {
+		case AsyncUse::Read: self->AsyncCheck(target, offset, size, false, "command-read"); break;
+		case AsyncUse::Write: self->AsyncCheck(target, offset, size, true, "command-write"); break;
+		case AsyncUse::Bind: self->AsyncCheck(target, offset, size, true, "helper-binding"); break;
+		default: self->JoinAsync("other-command"); break;
+	}
+}
+
+// Submit thread, under graphics.queue_mutex (see EnableAsyncQueue).
+void CommandScheduler::SubmitToQueues(SubmitJob& job, vk::Result& result) {
+	auto submit = job.submit;
+	if (job.async) {
+		submit.AddWait(m_gfx_semaphore, m_gfx_value);
+		submit.AddSignal(m_async_semaphore, ++m_async_value);
+	} else {
+		if (job.async_wait != 0) {
+			submit.AddWait(m_async_semaphore, job.async_wait);
+		}
+		submit.AddSignal(m_gfx_semaphore, ++m_gfx_value);
+	}
+	result = SubmitBatch(job.async ? m_graphics.async_queue : m_graphics.queue, submit, &job.buffer);
+	if (result != vk::Result::eSuccess || job.part) {
+		return;
+	}
+	SubmitInfo join;
+	join.AddWait(m_gfx_semaphore, m_gfx_value);
+	join.AddWait(m_async_semaphore, m_async_value);
+	join.AddSignal(m_master.Handle(), job.tick);
+	result = SubmitBatch(m_graphics.join_queue, join, nullptr);
 }
 
 void CommandScheduler::BeginNext() {

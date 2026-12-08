@@ -110,6 +110,7 @@ void HtileWriter::Record(vk::CommandBuffer command, vk::Buffer depth, uint64_t d
 	vk::DependencyInfo dependency {};
 	dependency.memoryBarrierCount = 1;
 	dependency.pMemoryBarriers    = &before;
+	DrainStats::NoteBarrier2("htile synth", dependency);
 	command.pipelineBarrier2(dependency);
 
 	const vk::DescriptorBufferInfo infos[] {
@@ -146,6 +147,7 @@ void HtileWriter::Record(vk::CommandBuffer command, vk::Buffer depth, uint64_t d
 	after.dstAccessMask =
 	    LaterAccessOr(LaterSite::Htile, vk::AccessFlagBits2::eMemoryRead | vk::AccessFlagBits2::eMemoryWrite);
 	dependency.pMemoryBarriers = &after;
+	DrainStats::NoteBarrier2("htile synth", dependency);
 	command.pipelineBarrier2(dependency);
 }
 

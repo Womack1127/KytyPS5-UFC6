@@ -1,0 +1,644 @@
+diff -ru -x build -x .git src/src/graphics/host_gpu/renderer/pipeline/pipelineCache.cpp ../kyty-ufc6-study/src/src/graphics/host_gpu/renderer/pipeline/pipelineCache.cpp
+--- src/src/graphics/host_gpu/renderer/pipeline/pipelineCache.cpp	2026-12-04 23:08:10.457143500 -0700
++++ ../kyty-ufc6-study/src/src/graphics/host_gpu/renderer/pipeline/pipelineCache.cpp	2026-12-05 21:21:11.142190700 -0700
+@@ -38,6 +38,7 @@
+ #include <algorithm>
+ #include <array>
+ #include <atomic>
++#include <bit>
+ #include <chrono>
+ #include <cctype>
+ #include <cstdio>
+@@ -1472,6 +1473,210 @@
+ 		            std::chrono::duration<double>(now).count(), reason.c_str());
+ 	}
+ 
++	// ---- KYTY_CB_SPECIALIZE (see ShaderRecompiler::CbSpecialize) ----
++
++	// The words a dispatch's bakeable buffers hold now, from each V#'s base (at most CbMaxWords), in
++	// buffer order; empty for a null buffer. Reads only bytes no GPU work wrote (never a drain or
++	// a readback). False when a buffer cannot be read that way: the dispatch keeps the plain module.
++	static constexpr uint32_t CbMaxWords = 4096;
++	static bool ReadCbWords(const ShaderComputeInputInfo&                       input_info,
++	                        std::vector<ShaderRecompiler::IR::BakedConstants>& out) {
++		out.clear();
++		if (input_info.stage.program == nullptr || input_info.stage.resources == nullptr) {
++			return false;
++		}
++		const auto& buffers  = input_info.stage.program->info.buffers;
++		const auto& snapshot = *input_info.stage.resources;
++		for (uint32_t i = 0; i < buffers.size() && i < snapshot.buffers.size(); i++) {
++			if (!ShaderRecompiler::CbBakeable(buffers[i])) {
++				continue;
++			}
++			ShaderBufferResource descriptor {};
++			if (snapshot.buffers[i].dword_count >= 4) {
++				std::memcpy(descriptor.fields, snapshot.buffers[i].dwords.data(), sizeof(descriptor.fields));
++			}
++			const auto base  = descriptor.Base48();
++			const auto count = base == 0 ? 0 : std::min<uint64_t>(descriptor.GetSize() / 4u, CbMaxWords);
++			auto&      entry = out.emplace_back();
++			entry.buffer     = i;
++			entry.words.resize(count);
++			// A base off a dword binds the null buffer (NativeStorageBuffer).
++			if (count != 0 && ((base & 3u) != 0 || !ReadShaderGuestMemory(nullptr, base, entry.words))) {
++				return false;
++			}
++		}
++		return true;
++	}
++
++	// KYTY_DEBUG_CB_CAPTURE: what ReadCbWords sees at a shader's first dispatches, saved as
++	// _dispatch_dumps/cb_<hash>_<n>_b<buffer>.bin (the bench's KYTY_CB_BENCH input).
++	static void CaptureCbWords(const ShaderComputeInputInfo& input_info) {
++		static const uint32_t limit = [] {
++			const char* text = KYTY_GETENV("KYTY_DEBUG_CB_CAPTURE_COUNT");
++			return text != nullptr ? static_cast<uint32_t>(std::strtoul(text, nullptr, 10)) : 64u;
++		}();
++		static std::unordered_map<uint64_t, uint32_t> counts;
++		const auto hash  = input_info.stage.program->shader_hash;
++		auto&      index = counts[hash];
++		if (index >= limit) {
++			return;
++		}
++		std::vector<ShaderRecompiler::IR::BakedConstants> words;
++		const bool ok = ReadCbWords(input_info, words);
++		std::string saved;
++		if (ok) {
++			std::filesystem::create_directories("_dispatch_dumps");
++			for (const auto& buffer: words) {
++				const auto path = fmt::format("_dispatch_dumps/cb_{:016x}_{}_b{}.bin", hash, index, buffer.buffer);
++				if (FILE* file = std::fopen(path.c_str(), "wb"); file != nullptr) {
++					std::fwrite(buffer.words.data(), 4, buffer.words.size(), file);
++					std::fclose(file);
++				}
++				saved += fmt::format(" b{}:{}", buffer.buffer, buffer.words.size());
++			}
++		}
++		std::printf("cb-capture: cs %016llx #%u %s\n", static_cast<unsigned long long>(hash), index,
++		            ok ? saved.c_str() : "unreadable (GPU-written or unmapped)");
++		std::fflush(stdout);
++		index++;
++	}
++
++	struct CbState {
++		// The words of the first dispatch read, and (mask) which of them every dispatch since held.
++		std::vector<ShaderRecompiler::IR::BakedConstants> learned;
++		uint32_t                                          seen     = 0;
++		uint32_t                                          builds   = 0;
++		bool                                              disabled = false;
++		// The variant for `learned` as it is now: compiling, then compiled.
++		std::shared_ptr<const std::vector<ShaderRecompiler::IR::BakedConstants>> baked;
++		std::future<CompiledModule>                       compiling;
++		ShaderProgram                                     variant;
++		uint64_t                                          used = 0, plain = 0;
++	};
++	// By the plain module's id (GPU thread).
++	std::unordered_map<uint64_t, CbState>                 cb_states;
++	std::vector<ShaderRecompiler::IR::BakedConstants>     cb_current;
++	// ponytail: variant modules live as long as the cache (at most CbMaxBuilds per shader); a
++	// replaced one may still be compiling into a pipeline.
++	std::vector<vk::ShaderModule>                         cb_modules;
++
++	// The variant of `plain` (the compute module Get just returned for `params`) whose baked words
++	// this dispatch's buffers still hold, else `plain`. The first CbLearn dispatches only learn which
++	// words stay the same; then a variant with those baked compiles in the background. A dispatch
++	// whose words differ narrows them and starts another variant, CbMaxBuilds times at most.
++	ShaderProgram CbVariant(const ShaderParams& params, const ShaderComputeInputInfo& input_info,
++	                        ShaderProgram plain) {
++		constexpr uint32_t CbLearn = 32, CbMaxBuilds = 4;
++		auto& cb = cb_states[plain.id];
++		if (cb.disabled) {
++			return plain;
++		}
++		if (!ReadCbWords(input_info, cb_current)) {
++			cb.plain++;
++			return plain;
++		}
++		bool narrowed = false;
++		if (cb.learned.empty()) {
++			cb.learned = cb_current;
++			for (auto& buffer: cb.learned) {
++				const auto count = buffer.words.size();
++				buffer.mask.assign((count + 31u) / 32u, ~0u);
++				if (count % 32u != 0) {
++					buffer.mask.back() = (1u << (count % 32u)) - 1u;
++				}
++			}
++		} else {
++			for (size_t i = 0; i < cb.learned.size() && i < cb_current.size(); i++) {
++				auto&       learned = cb.learned[i];
++				const auto& now     = cb_current[i].words;
++				for (size_t w = 0; w < learned.words.size(); w++) {
++					auto&      bits = learned.mask[w / 32u];
++					const auto bit  = 1u << (w % 32u);
++					if ((bits & bit) != 0 && (w >= now.size() || now[w] != learned.words[w])) {
++						bits &= ~bit;
++						narrowed = true;
++					}
++				}
++			}
++		}
++		const auto hash = input_info.stage.program->shader_hash;
++		if (++cb.seen <= CbLearn) {
++			return plain;
++		}
++		if (narrowed || !cb.baked) {
++			cb.variant = {};
++			uint32_t baked = 0, total = 0;
++			for (const auto& buffer: cb.learned) {
++				total += static_cast<uint32_t>(buffer.words.size());
++				for (const auto bits: buffer.mask) {
++					baked += static_cast<uint32_t>(std::popcount(bits));
++				}
++			}
++			if (baked == 0 || cb.builds == CbMaxBuilds) {
++				cb.disabled = true;
++				PipelineCacheLog("cb-specialize: cs {:016x} off ({} of {} words stable, {} variants)", hash,
++				                 baked, total, cb.builds);
++				return plain;
++			}
++			const ShaderRecompiler::IR::ResourceSpecialization* specialization = nullptr;
++			for (const auto& [key, source]: programs) {
++				for (const auto& permutation: source.permutations) {
++					if (permutation.handle.id == plain.id) {
++						specialization = &permutation.specialization;
++					}
++				}
++			}
++			if (specialization == nullptr) {
++				cb.disabled = true;
++				return plain;
++			}
++			if (cb.compiling.valid() && IsReady(cb.compiling)) {
++				if (auto compiled = TakeResult(cb.compiling); compiled && compiled->module != nullptr) {
++					cb_modules.push_back(compiled->module);
++				}
++			}
++			cb.builds++;
++			cb.baked = std::make_shared<const std::vector<ShaderRecompiler::IR::BakedConstants>>(cb.learned);
++			PipelineCacheLog("cb-specialize: cs {:016x} variant {}: {} of {} words baked after {} dispatches",
++			                 hash, cb.builds, baked, total, cb.seen);
++			std::promise<CompiledModule> promise;
++			cb.compiling = promise.get_future();
++			// As Get compiles a compute permutation (push data from dword 0, a linked program too).
++			ShaderParams linked;
++			const auto&  source = LinkShaderCalls(params, linked) ? linked : params;
++			auto compile = [device = device, input = CopyTranslationInput(ShaderType::Compute, source, input_info),
++			                baked = cb.baked, specialization = *specialization,
++			                promise = std::move(promise)]() mutable {
++				input->options.baked_constants = *baked;
++				auto translated = ShaderRecompiler::TranslateProgram(input->code, input->options);
++				promise.set_value(CompileModule(device, input->code, input->options, std::move(translated),
++				                                specialization, 0));
++			};
++			if (workers != nullptr) {
++				PostJob(std::move(compile), false);
++			} else {
++				compile();
++			}
++			return plain;
++		}
++		if (!cb.variant && IsReady(cb.compiling)) {
++			const auto compiled = TakeResult(cb.compiling);
++			if (!compiled || compiled->failed || compiled->module == nullptr) {
++				cb.disabled = true;
++				PipelineCacheLog("cb-specialize: cs {:016x} off (variant failed)", hash);
++				return plain;
++			}
++			cb_modules.push_back(compiled->module);
++			cb.variant = {.id = ++next_shader_id, .module = compiled->module};
++		}
++		(cb.variant ? cb.used : cb.plain)++;
++		if ((cb.used + cb.plain) % 8192u == 0) {
++			PipelineCacheLog("cb-specialize: cs {:016x} variant {} used by {} of {} dispatches", hash,
++			                 cb.builds, cb.used, cb.used + cb.plain);
++		}
++		return cb.variant ? cb.variant : plain;
++	}
++
+ 	explicit ProgramCache(vk::Device device): device(device) {
+ 		lookup_key.static_state.reserve(MaxStaticKeyWords);
+ 		// Debugging aids: KYTY_VERIFY_SRT=1 checks every cached resource refresh against the
+@@ -1505,6 +1710,9 @@
+ 		}
+ 	}
+ 	~ProgramCache() {
++		for (const auto module: cb_modules) {
++			device.destroyShaderModule(module, nullptr);
++		}
+ 		for (auto& [key, entry]: programs) {
+ 			(void)key;
+ 			for (const auto& permutation: entry.permutations) {
+@@ -2474,7 +2682,26 @@
+ 	    m_graphics.GetPhysicalDeviceProperties().limits.maxComputeSharedMemorySize;
+ 	Common::LockGuard lock(m_mutex);
+ 	uint32_t          push_data_cursor = 0;
+-	const auto program = m_program_cache->Get(params, input_info, push_data_cursor, wait, pending);
++	auto program = m_program_cache->Get(params, input_info, push_data_cursor, wait, pending);
++	if (program && wait == ProgramWait::Wait) {
++		// A dispatch (look-aheads run before the game wrote what the dispatch reads).
++		const auto hash = input_info.stage.program->shader_hash;
++		if (ShaderRecompiler::CbCapture(hash, ShaderType::Compute)) [[unlikely]] {
++			ProgramCache::CaptureCbWords(input_info);
++		}
++		if (ShaderRecompiler::CbSpecialize(hash, ShaderType::Compute)) [[unlikely]] {
++			// The variant's pipeline compiles on the queue meanwhile; the plain one runs until then.
++			if (const auto variant = m_program_cache->CbVariant(params, input_info, program);
++			    variant.id != program.id) {
++				(void)StartComputeBuild(input_info, variant, ComputeOrigin::Sync, false);
++				if (m_compute_pipelines.contains(variant.id) ||
++				    m_compute_builds.at(variant.id).result.wait_for(std::chrono::seconds(0)) ==
++				        std::future_status::ready) {
++					program = variant;
++				}
++			}
++		}
++	}
+ 	if (program) {
+ 		m_compute_sources.insert(ComputeSourceKey(regs));
+ 	}
+diff -ru -x build -x .git src/src/graphics/host_gpu/renderer/pipeline/shaderBench.cpp ../kyty-ufc6-study/src/src/graphics/host_gpu/renderer/pipeline/shaderBench.cpp
+--- src/src/graphics/host_gpu/renderer/pipeline/shaderBench.cpp	2026-12-05 04:28:51.106370900 -0700
++++ ../kyty-ufc6-study/src/src/graphics/host_gpu/renderer/pipeline/shaderBench.cpp	2026-12-05 21:21:11.167720400 -0700
+@@ -2,6 +2,7 @@
+ 
+ #include "common/emulatorConfig.h"
+ #include "common/logging/log.h"
++#include "common/switches.h"
+ #include "common/subsystems.h"
+ #include "common/threads.h"
+ #include "graphics/host_gpu/renderer/pipeline/shaderPrecompile.h"
+@@ -250,6 +251,57 @@
+ 	uint32_t              forced_images = 0; // --bindless-class
+ };
+ 
++// KYTY_CB_BENCH=<file>[,<file>...] (with KYTY_CB_SPECIALIZE): KYTY_DEBUG_CB_CAPTURE files
++// (cb_<hash>_<n>_b<i>.bin) baked into the selected shaders, each into buffer <i>; words that differ
++// between the files of one buffer stay memory reads, as at run time. KYTY_CB_BENCH=test: 64 words
++// in every bakeable buffer, every other one baked (checks the emitted code on all shaders).
++std::vector<ShaderRecompiler::IR::BakedConstants>
++BenchBakedConstants(const std::vector<ShaderRecompiler::IR::BufferResource>& buffers) {
++	std::vector<ShaderRecompiler::IR::BakedConstants> result;
++	const char*            value = KYTY_GETENV("KYTY_CB_BENCH");
++	const std::string_view text  = value != nullptr ? value : "";
++	if (text == "test") {
++		for (uint32_t i = 0; i < buffers.size(); i++) {
++			if (ShaderRecompiler::CbBakeable(buffers[i])) {
++				auto& baked  = result.emplace_back();
++				baked.buffer = i;
++				for (uint32_t w = 0; w < 64; w++) {
++					baked.words.push_back(w * 0x9e3779b9u);
++				}
++				baked.mask = {0x55555555u, 0x55555555u};
++			}
++		}
++		return result;
++	}
++	for (size_t start = 0; start < text.size();) {
++		const auto end  = std::min(text.find(',', start), text.size());
++		const auto path = std::string(text.substr(start, end - start));
++		start           = end + 1;
++		const auto at   = path.rfind("_b");
++		if (at == std::string::npos) continue;
++		const auto            buffer = static_cast<uint32_t>(std::strtoul(path.c_str() + at + 2, nullptr, 10));
++		std::ifstream         file(path, std::ios::binary);
++		std::vector<uint32_t> words;
++		for (uint32_t word = 0; file.read(reinterpret_cast<char*>(&word), 4);) {
++			words.push_back(word);
++		}
++		auto found = std::ranges::find(result, buffer, &ShaderRecompiler::IR::BakedConstants::buffer);
++		if (found == result.end()) {
++			auto& baked  = result.emplace_back();
++			baked.buffer = buffer;
++			baked.mask.assign((words.size() + 31u) / 32u, ~0u);
++			baked.words = std::move(words);
++			continue;
++		}
++		for (size_t w = 0; w < found->words.size(); w++) {
++			if (w >= words.size() || words[w] != found->words[w]) {
++				found->mask[w / 32u] &= ~(1u << (w % 32u));
++			}
++		}
++	}
++	return result;
++}
++
+ // Mirrors ReplayPrecompiled's options_for.
+ void Translate(const Options& o, PermutationRecord record, uint32_t max_lds_bytes, Result& out) {
+ 	ShaderParams params;
+@@ -319,6 +371,11 @@
+ 			}
+ 			out.forced_images = forced;
+ 		}
++		std::vector<ShaderRecompiler::IR::BakedConstants> baked;
++		if (ShaderRecompiler::CbSpecialize(record.hash, record.stage)) {
++			baked                   = BenchBakedConstants(translated.program.info.buffers);
++			options.baked_constants = baked;
++		}
+ 		auto       compiled = ShaderRecompiler::CompileProgram(std::move(translated), options,
+ 		                                                       specialization,
+ 		                                                       record.push_data_start_dword);
+diff -ru -x build -x .git src/src/graphics/shader/recompiler/ShaderRecompiler.cpp ../kyty-ufc6-study/src/src/graphics/shader/recompiler/ShaderRecompiler.cpp
+--- src/src/graphics/shader/recompiler/ShaderRecompiler.cpp	2026-12-05 21:24:41.378153600 -0700
++++ ../kyty-ufc6-study/src/src/graphics/shader/recompiler/ShaderRecompiler.cpp	2026-12-05 21:21:11.193603900 -0700
+@@ -26,16 +26,11 @@
+ #include <cstdio>
+ #include <cstdlib>
+ #include <cstring>
+-#include <filesystem>
+ #include <fmt/format.h>
+-#include <fstream>
+-#include <iterator>
+ #include <map>
+-#include <set>
+ #include <span>
+ #include <utility>
+ #include <vector>
+-#include <xxhash.h>
+ 
+ namespace Libs::Graphics::ShaderRecompiler {
+ 
+@@ -592,6 +587,23 @@
+ 	return ShaderSwitchSelects(text, shader_hash, stage);
+ }
+ 
++bool CbSpecialize(uint64_t shader_hash, ShaderType stage) {
++	static const std::string text = ShaderSwitchText("KYTY_CB_SPECIALIZE");
++	return stage == ShaderType::Compute && ShaderSwitchSelects(text, shader_hash, stage);
++}
++
++bool CbCapture(uint64_t shader_hash, ShaderType stage) {
++	static const std::string text = ShaderSwitchText("KYTY_DEBUG_CB_CAPTURE");
++	return stage == ShaderType::Compute && ShaderSwitchSelects(text, shader_hash, stage);
++}
++
++bool CbBakeable(const IR::BufferResource& buffer) {
++	return buffer.scalar && !buffer.written && !buffer.atomic &&
++	       buffer.image_alias == IR::BufferResource::NoImageAlias &&
++	       buffer.indirect_root == IR::BufferResource::NoIndirectBuffer &&
++	       buffer.indirect_resources.empty();
++}
++
+ static std::atomic<bool> g_native_float16 {false};
+ 
+ void SetNativeFloat16(bool enabled) {
+@@ -618,54 +630,6 @@
+ 	return hashes.Contains(shader_hash);
+ }
+ 
+-// KYTY_SHADER_REPLACE=<dir>: hand-written SPIR-V for guest shaders (off when unset).
+-// <dir>\<shader hash>_<xxh3>.spv replaces the module only when the translation's own XXH3-64 (the
+-// bench's spirv_xxh3 column) is <xxh3>: a replacement keeps that translation's descriptor bindings
+-// and push-constant words, so any translator change leaves the translation in place (logged).
+-static void ApplyShaderReplacement(uint64_t shader_hash, std::vector<uint32_t>& spirv) {
+-	static const char* const dir_text = KYTY_GETENV("KYTY_SHADER_REPLACE");
+-	if (dir_text == nullptr || *dir_text == 0) [[likely]] {
+-		return;
+-	}
+-	// The shaders with any replacement file, to report a translation that has none.
+-	static const std::set<uint64_t> listed = [] {
+-		std::set<uint64_t> hashes;
+-		std::error_code    error;
+-		for (const auto& entry: std::filesystem::directory_iterator(dir_text, error)) {
+-			const auto name = entry.path().filename().string();
+-			if (name.size() == 16 + 1 + 16 + 4 && name.ends_with(".spv")) {
+-				hashes.insert(std::strtoull(name.substr(0, 16).c_str(), nullptr, 16));
+-			}
+-		}
+-		return hashes;
+-	}();
+-	if (!listed.contains(shader_hash)) {
+-		return;
+-	}
+-	const auto translated = XXH3_64bits(spirv.data(), spirv.size() * sizeof(uint32_t));
+-	const auto path = std::filesystem::path(dir_text) /
+-	                  fmt::format("{:016x}_{:016x}.spv", shader_hash, translated);
+-	std::ifstream        file(path, std::ios::binary);
+-	std::vector<char>    bytes;
+-	if (file) {
+-		bytes.assign(std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>());
+-	}
+-	uint32_t magic = 0;
+-	if (bytes.size() >= 20) {
+-		std::memcpy(&magic, bytes.data(), sizeof(magic));
+-	}
+-	if (bytes.size() < 20 || bytes.size() % 4u != 0 || magic != 0x07230203u) {
+-		Log::WriteToConsoleAndLog(fmt::format(
+-		    "shader-replace: {:016x} kept: no valid replacement for translation {:016x}\n",
+-		    shader_hash, translated));
+-		return;
+-	}
+-	spirv.resize(bytes.size() / 4u);
+-	std::memcpy(spirv.data(), bytes.data(), bytes.size());
+-	Log::WriteToConsoleAndLog(fmt::format("shader-replace: {:016x} translation {:016x} -> {}\n",
+-	                                      shader_hash, translated, path.string()));
+-}
+-
+ static TranslateResult TranslateProgramChecked(std::span<const uint32_t> code,
+                                                const CompileOptions&     options) {
+ 	if (code.empty()) {
+@@ -865,6 +829,7 @@
+                              uint32_t push_data_start_dword) {
+ 	const auto emit_begin = std::chrono::steady_clock::now();
+ 	auto& ir = translated.program;
++	ir.baked_constants = options.baked_constants;
+ 	// Replays of older records (baked strides and formats) build the module a dispatch builds now.
+ 	auto normalized = specialization;
+ 	IR::NormalizeBufferSpecialization(normalized, ir.stage, ir.info, IR::ShaderDataBaseDwords(ir));
+@@ -937,7 +902,6 @@
+ 	     static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
+ 	                               std::chrono::steady_clock::now() - emit_begin)
+ 	                               .count()));
+-	ApplyShaderReplacement(ir.shader_hash, spirv);
+ 	// KYTY_DEBUG_DUMP_SPIRV: writes the module to spv_<hash>.spv.
+ 	if (DumpRequested(ir.shader_hash)) {
+ 		const auto name = fmt::format("spv_{:016x}.spv", ir.shader_hash);
+diff -ru -x build -x .git src/src/graphics/shader/recompiler/ShaderRecompiler.h ../kyty-ufc6-study/src/src/graphics/shader/recompiler/ShaderRecompiler.h
+--- src/src/graphics/shader/recompiler/ShaderRecompiler.h	2026-12-05 20:22:47.375342100 -0700
++++ ../kyty-ufc6-study/src/src/graphics/shader/recompiler/ShaderRecompiler.h	2026-12-05 21:21:11.219167400 -0700
+@@ -23,6 +23,8 @@
+ 	std::span<const uint32_t>   user_data;
+ 	std::span<const uint32_t>   back_code;
+ 	ShaderStageInputInfo        input_info;
++	// KYTY_CB_SPECIALIZE variants only (CompileProgram; empty for every other module).
++	std::span<const IR::BakedConstants> baked_constants;
+ };
+ 
+ struct TranslateResult {
+@@ -92,6 +94,17 @@
+ // cannot prove them uniform, so it may keep them in uniform registers (spirvEmitterProgram.cpp,
+ // SelectUniformPins).
+ [[nodiscard]] bool UniformScalars(uint64_t shader_hash, ShaderType stage);
++// KYTY_CB_SPECIALIZE (off by default; values as KYTY_SCALAR_CLAMP, compute shaders only): the
++// renderer learns which words of a shader's read-only scalar buffers stay the same across its
++// dispatches and compiles a second module with them baked in (IR::BakedConstants), which a
++// dispatch uses only while those guest words still hold (PipelineCache::CbVariant).
++[[nodiscard]] bool CbSpecialize(uint64_t shader_hash, ShaderType stage);
++// KYTY_DEBUG_CB_CAPTURE (values as KYTY_CB_SPECIALIZE): saves those words of a compute shader's
++// first dispatches (KYTY_DEBUG_CB_CAPTURE_COUNT, default 64) to _dispatch_dumps, for the bench.
++[[nodiscard]] bool CbCapture(uint64_t shader_hash, ShaderType stage);
++// A buffer KYTY_CB_SPECIALIZE may bake: read by scalar loads, never written by the shader, not an
++// image alias or indirect.
++[[nodiscard]] bool CbBakeable(const IR::BufferResource& buffer);
+ 
+ // A float bound for a 16-bit float format (half-float render targets, written storage images of
+ // 16-bit float formats) is clamped to the half range first, as the guest GPU's conversion (D3D's,
+diff -ru -x build -x .git src/src/graphics/shader/recompiler/backend/spirv/spirvEmitterInternal.h ../kyty-ufc6-study/src/src/graphics/shader/recompiler/backend/spirv/spirvEmitterInternal.h
+--- src/src/graphics/shader/recompiler/backend/spirv/spirvEmitterInternal.h	2026-12-05 20:22:47.400767200 -0700
++++ ../kyty-ufc6-study/src/src/graphics/shader/recompiler/backend/spirv/spirvEmitterInternal.h	2026-12-05 21:21:11.244866600 -0700
+@@ -242,6 +242,8 @@
+ 	// Private tables of the per-format layout words, indexed by the V# format
+ 	// (LookupDynamicBufferFormat).
+ 	std::array<uint32_t, 4>                          format_tables {};
++	// KYTY_CB_SPECIALIZE: per baked buffer, its Private word and mask tables (BakedConstRead).
++	std::unordered_map<uint32_t, std::array<uint32_t, 2>> baked_tables;
+ 	// Formatted loads through GPU-selected V#s: one helper function per variant, emitted after
+ 	// the entry function (EmitIndirectFormattedHelpers).
+ 	struct IndirectFormattedHelper {
+diff -ru -x build -x .git src/src/graphics/shader/recompiler/backend/spirv/spirvEmitterMemory.cpp ../kyty-ufc6-study/src/src/graphics/shader/recompiler/backend/spirv/spirvEmitterMemory.cpp
+--- src/src/graphics/shader/recompiler/backend/spirv/spirvEmitterMemory.cpp	2026-12-05 19:15:32.332260900 -0700
++++ ../kyty-ufc6-study/src/src/graphics/shader/recompiler/backend/spirv/spirvEmitterMemory.cpp	2026-12-05 21:21:11.270233500 -0700
+@@ -3003,6 +3003,68 @@
+ 	return EmitNative<spv::OpLoad, IR::Type::U32>(state, pointer);
+ }
+ 
++// KYTY_CB_SPECIALIZE: a baked word is the constant the guest buffer held when the variant was made
++// (the renderer uses the variant only while those words still hold), so loop bounds and table reads
++// can fold in the driver. Other words, and words past the baked ones, take `read` behind a branch.
++template <typename Fn>
++uint32_t BakedConstRead(EmitterState& state, uint32_t resource, bool coherent, uint32_t index,
++                        Fn&& read) {
++	const auto& baked = state.program.baked_constants;
++	const auto  found = std::ranges::find(baked, resource, &IR::BakedConstants::buffer);
++	if (found == baked.end() || coherent || found->words.empty()) {
++		return read();
++	}
++	const auto count  = static_cast<uint32_t>(found->words.size());
++	auto&      tables = state.baked_tables[resource];
++	if (tables[0] == 0) {
++		const auto table = [&](std::span<const uint32_t> values) {
++			const auto array = state.builder.Type(spv::OpTypeArray, TypeU32(state),
++			                                      ConstantU32(state, static_cast<uint32_t>(values.size())));
++			std::vector<uint32_t> ids;
++			ids.reserve(values.size());
++			for (const auto value: values) {
++				ids.push_back(ConstantU32(state, value));
++			}
++			const auto initializer = state.builder.Constant(spv::OpConstantComposite, array,
++			                                                std::span<const uint32_t>(ids));
++			// As the format tables: the builder lists Private globals in the entry point itself.
++			return state.builder.DefineGlobalVariable(
++			    TypePointer(state, spv::StorageClassPrivate, array), spv::StorageClassPrivate, initializer);
++		};
++		bool all = true;
++		for (uint32_t w = 0; w < count; w++) {
++			all = all && w / 32u < found->mask.size() && ((found->mask[w / 32u] >> (w % 32u)) & 1u) != 0;
++		}
++		tables[0] = table(found->words);
++		tables[1] = all ? 0u : table(found->mask);
++	}
++	const auto load = [&](uint32_t table, uint32_t slot) {
++		const auto pointer = state.builder.AllocateId();
++		state.builder.AddFunction(spv::OpAccessChain,
++		                          TypePointer(state, spv::StorageClassPrivate, TypeU32(state)), pointer,
++		                          table, slot);
++		return EmitNative<spv::OpLoad, IR::Type::U32>(state, pointer);
++	};
++	const auto slot =
++	    EmitGlsl<GLSLstd450UMin, IR::Type::U32>(state, index, ConstantU32(state, count - 1u));
++	auto baked_word =
++	    Binary(state, spv::OpULessThan, TypeBool(state), index, ConstantU32(state, count));
++	if (tables[1] != 0) {
++		const auto bits = load(tables[1], Binary(state, spv::OpShiftRightLogical, TypeU32(state), slot,
++		                                         ConstantU32(state, 5)));
++		const auto bit  = Binary(state, spv::OpBitwiseAnd, TypeU32(state),
++		                         Binary(state, spv::OpShiftRightLogical, TypeU32(state), bits,
++		                                Binary(state, spv::OpBitwiseAnd, TypeU32(state), slot,
++		                                       ConstantU32(state, 31))),
++		                         ConstantU32(state, 1));
++		baked_word = AndCondition(
++		    state, baked_word, Binary(state, spv::OpINotEqual, TypeBool(state), bit, ConstantU32(state, 0)));
++	}
++	const auto word = load(tables[0], slot);
++	return EmitValueOrDefaultIfCondition(
++	    state, Unary(state, spv::OpLogicalNot, TypeBool(state), baked_word), TypeU32(state), word, read);
++}
++
+ void EmitReadConstBuffer(ValueEmitContext& ctx, const IR::Inst& inst) {
+ 	auto mem = ctx.Memory(inst);
+ 	if (mem.planning_only) return;
+@@ -3017,6 +3079,7 @@
+ 	if (mem.offset >= 4u) {
+ 		index = Binary(state, spv::OpIAdd, TypeU32(state), index, ConstantU32(state, mem.offset >> 2u));
+ 	}
++	const auto read = [&]() -> uint32_t {
+ 	if (const auto* uniform =
+ 	        IR::FindBinding(state.program.bindings, IR::DescriptorBindingKind::UniformBuffers);
+ 	    uniform != nullptr && IR::UniformViewRead(state.program, inst) &&
+@@ -3035,8 +3098,7 @@
+ 		    ConstantU32(state, ResourceForDescriptor(state, IR::DescriptorBindingKind::UniformBuffers,
+ 		                                             mem.resource)),
+ 		    ConstantU32(state, 0), element);
+-		ctx.Define(inst, EmitNative<spv::OpLoad, IR::Type::U32>(state, pointer));
+-		return;
++		return EmitNative<spv::OpLoad, IR::Type::U32>(state, pointer);
+ 	}
+ 	const auto access    = PrepareMemoryResourceAccess(state, mem);
+ 	// Scalar buffer addressing aligns the base and each offset independently.
+@@ -3076,7 +3138,7 @@
+ 		    clamp_only && clamp_length && access.length != 0 ? access.length
+ 		                                                     : ConstantU32(state, HardwareBoundsByteCap / 4u));
+ 	}
+-	ctx.Define(inst, LoadElementOrZero(state, access, condition, element, [&](uint32_t target) {
++	return LoadElementOrZero(state, access, condition, element, [&](uint32_t target) {
+ 		           if (access.physical) {
+ 			           const auto value = state.builder.AllocateId();
+ 			           EmitBufferElementLoad(state, TypeU32(state), value,
+@@ -3085,7 +3147,9 @@
+ 		           }
+ 		           return EmitNative<spv::OpLoad, IR::Type::U32>(
+ 		               state, EmitMemoryElementPointer(state, access, target));
+-	           }));
++	           });
++	};
++	ctx.Define(inst, BakedConstRead(state, mem.resource, mem.coherent, index, read));
+ }
+ 
+ void EmitLoadMemory(ValueEmitContext& ctx, const IR::Inst& inst) {
+diff -ru -x build -x .git src/src/graphics/shader/recompiler/ir/ShaderIR.h ../kyty-ufc6-study/src/src/graphics/shader/recompiler/ir/ShaderIR.h
+--- src/src/graphics/shader/recompiler/ir/ShaderIR.h	2026-12-04 22:59:01.958936200 -0700
++++ ../kyty-ufc6-study/src/src/graphics/shader/recompiler/ir/ShaderIR.h	2026-12-05 21:21:11.295389300 -0700
+@@ -18,6 +18,7 @@
+ #include <list>
+ #include <memory>
+ #include <optional>
++#include <span>
+ #include <string_view>
+ #include <unordered_map>
+ #include <vector>
+@@ -903,6 +904,15 @@
+ 	return scratch[t_resource_scratch_slot];
+ }
+ 
++// KYTY_CB_SPECIALIZE: guest words of one read-only scalar buffer a module bakes in. Word w is the
++// dword at the V#'s (dword-aligned) base + 4w, baked where bit w of `mask` is set; other words, and
++// words past the end, are read from memory as usual (EmitReadConstBuffer).
++struct BakedConstants {
++	uint32_t              buffer = 0; // ShaderInfo::buffers index
++	std::vector<uint32_t> words;
++	std::vector<uint32_t> mask; // (words.size() + 31) / 32 bits
++};
++
+ struct Program: ResourcePlan {
+ 	Program() = default;
+ 	~Program();
+@@ -930,6 +940,8 @@
+ 	bool                          shader_info_complete = false;
+ 	BindingLayout                 bindings;
+ 	bool                          binding_layout_complete = false;
++	// CompileOptions::baked_constants, for the emitter.
++	std::span<const BakedConstants> baked_constants;
+ 
+ };
+ 

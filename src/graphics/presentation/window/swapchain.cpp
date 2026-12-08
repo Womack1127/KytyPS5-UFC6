@@ -11,6 +11,7 @@
 #include "gpu_blit_shaders/gpu_video_out_fxaa_spv.h"
 #include "gpu_blit_shaders/gpu_video_out_overlay_spv.h"
 #include "graphics/host_gpu/graphicContext.h"
+#include "graphics/host_gpu/renderer/debug.h"
 #include "graphics/host_gpu/renderer/drainStats.h"
 #include "graphics/host_gpu/renderer/render.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
@@ -23,13 +24,17 @@
 
 #include <algorithm>
 #include <array>
-#include <bit>
-#include <cstdio>
-#include <deque>
 #include <atomic>
+#include <bit>
+#include <cinttypes>
+#include <cstdio>
+#include <cstring>
+#include <deque>
+#include <filesystem>
 #include <limits>
 #include <memory>
 #include <span>
+#include <string>
 #include <string_view>
 #include <vector>
 #include <vulkan/vk_platform.h>
@@ -251,6 +256,7 @@ void Presenter::Frame::Transit(vk::CommandBuffer command, vk::ImageLayout layout
 	vk::DependencyInfo dependency {};
 	dependency.imageMemoryBarrierCount = 1;
 	dependency.pImageMemoryBarriers    = &barrier;
+	DrainStats::NoteBarrier2("present frame layout", dependency);
 	command.pipelineBarrier2(dependency);
 	image.state = {stage, access, layout};
 	image.subresource_states.clear();
@@ -328,6 +334,7 @@ void RecordPresentDownscale(vk::CommandBuffer command, vk::Image image, vk::Exte
 		vk::DependencyInfo dependency {};
 		dependency.imageMemoryBarrierCount = 1;
 		dependency.pImageMemoryBarriers    = &barrier;
+		DrainStats::NoteBarrier2("present mips", dependency);
 		command.pipelineBarrier2(dependency);
 
 		const auto  source      = MipExtent(extent, mip - 1);
@@ -346,6 +353,7 @@ void RecordPresentDownscale(vk::CommandBuffer command, vk::Image image, vk::Exte
 		barrier.dstAccessMask = vk::AccessFlagBits2::eTransferRead;
 		barrier.oldLayout     = vk::ImageLayout::eTransferDstOptimal;
 		barrier.newLayout     = vk::ImageLayout::eTransferSrcOptimal;
+		DrainStats::NoteBarrier2("present mips", dependency);
 		command.pipelineBarrier2(dependency);
 	}
 }
@@ -519,6 +527,7 @@ void PresentFilter::Record(vk::Device device, vk::CommandBuffer command, vk::Ima
 	rendering.colorAttachmentCount = 1;
 	rendering.pColorAttachments    = &attachment;
 	command.beginRendering(&rendering);
+	DrainStats::NoteBarrier("begin-rendering present");
 	const vk::Viewport viewport {
 	    static_cast<float>(target.offset.x),     static_cast<float>(target.offset.y),
 	    static_cast<float>(target.extent.width), static_cast<float>(target.extent.height),
@@ -552,6 +561,162 @@ void Presenter::Frame::Clear(CommandBuffer& command_buffer, const vk::ClearColor
 	command.clearColorImage(image.image, vk::ImageLayout::eTransferDstOptimal, &color, 1, &range);
 }
 
+namespace {
+
+// Minimal dependency-free stored-zlib 24-bit RGB PNG writer for KYTY_DEBUG_AB_SHOTS.
+void AppendBe32(std::vector<uint8_t>& out, uint32_t value) {
+	out.push_back(static_cast<uint8_t>((value >> 24u) & 0xffu));
+	out.push_back(static_cast<uint8_t>((value >> 16u) & 0xffu));
+	out.push_back(static_cast<uint8_t>((value >> 8u) & 0xffu));
+	out.push_back(static_cast<uint8_t>(value & 0xffu));
+}
+
+uint32_t PngCrc32(const uint8_t* data, size_t length) {
+	static const auto table = [] {
+		std::array<uint32_t, 256> t {};
+		for (uint32_t i = 0; i < 256; i++) {
+			uint32_t c = i;
+			for (int k = 0; k < 8; k++) {
+				c = (c & 1u) != 0 ? (0xedb88320u ^ (c >> 1u)) : (c >> 1u);
+			}
+			t[i] = c;
+		}
+		return t;
+	}();
+	uint32_t crc = 0xffffffffu;
+	for (size_t i = 0; i < length; i++) {
+		crc = table[(crc ^ data[i]) & 0xffu] ^ (crc >> 8u);
+	}
+	return crc ^ 0xffffffffu;
+}
+
+void AppendPngChunk(std::vector<uint8_t>& out, const char type[4], const uint8_t* data,
+                    size_t length) {
+	AppendBe32(out, static_cast<uint32_t>(length));
+	const size_t type_offset = out.size();
+	out.insert(out.end(), type, type + 4);
+	if (length != 0) {
+		out.insert(out.end(), data, data + length);
+	}
+	AppendBe32(out, PngCrc32(out.data() + type_offset, 4 + length));
+}
+
+bool WriteRgbPng(const std::string& path, uint32_t width, uint32_t height, const uint8_t* rgb) {
+	const size_t         row_bytes = static_cast<size_t>(width) * 3u;
+	const size_t         raw_size  = static_cast<size_t>(height) * (1u + row_bytes);
+	std::vector<uint8_t> raw;
+	raw.reserve(raw_size);
+	for (uint32_t y = 0; y < height; y++) {
+		raw.push_back(0); // PNG filter type 0 (None).
+		const uint8_t* row = rgb + static_cast<size_t>(y) * row_bytes;
+		raw.insert(raw.end(), row, row + row_bytes);
+	}
+
+	// Stored-block zlib stream (RFC 1950 + RFC 1951 BTYPE=00).
+	constexpr size_t     MaxBlock = 65535;
+	std::vector<uint8_t> zlib;
+	zlib.reserve(raw.size() + (raw.size() / MaxBlock + 1u) * 5u + 6u);
+	zlib.push_back(0x78);
+	zlib.push_back(0x01);
+	uint32_t s1 = 1;
+	uint32_t s2 = 0;
+	for (size_t offset = 0; offset < raw.size();) {
+		const size_t   len   = std::min(MaxBlock, raw.size() - offset);
+		const bool     final = (offset + len) == raw.size();
+		const uint16_t l16   = static_cast<uint16_t>(len);
+		const uint16_t nl16  = static_cast<uint16_t>(~l16);
+		zlib.push_back(final ? 0x01 : 0x00);
+		zlib.push_back(static_cast<uint8_t>(l16 & 0xffu));
+		zlib.push_back(static_cast<uint8_t>((l16 >> 8u) & 0xffu));
+		zlib.push_back(static_cast<uint8_t>(nl16 & 0xffu));
+		zlib.push_back(static_cast<uint8_t>((nl16 >> 8u) & 0xffu));
+		const uint8_t* chunk = raw.data() + offset;
+		zlib.insert(zlib.end(), chunk, chunk + len);
+		for (size_t i = 0; i < len; i++) {
+			s1 += chunk[i];
+			if (s1 >= 65521u) {
+				s1 -= 65521u;
+			}
+			s2 += s1;
+			if (s2 >= 65521u) {
+				s2 -= 65521u;
+			}
+		}
+		offset += len;
+	}
+	AppendBe32(zlib, (s2 << 16u) | s1);
+
+	std::vector<uint8_t> png;
+	png.reserve(zlib.size() + 64u);
+	static constexpr uint8_t Sig[8] = {0x89, 'P', 'N', 'G', 0x0d, 0x0a, 0x1a, 0x0a};
+	png.insert(png.end(), Sig, Sig + 8);
+	std::vector<uint8_t> ihdr;
+	ihdr.reserve(13);
+	AppendBe32(ihdr, width);
+	AppendBe32(ihdr, height);
+	ihdr.push_back(8); // bit depth
+	ihdr.push_back(2); // color type: RGB
+	ihdr.push_back(0); // compression
+	ihdr.push_back(0); // filter
+	ihdr.push_back(0); // interlace
+	AppendPngChunk(png, "IHDR", ihdr.data(), ihdr.size());
+	AppendPngChunk(png, "IDAT", zlib.data(), zlib.size());
+	AppendPngChunk(png, "IEND", nullptr, 0);
+
+	FILE* file = std::fopen(path.c_str(), "wb");
+	if (file == nullptr) {
+		return false;
+	}
+	const bool ok = std::fwrite(png.data(), 1, png.size(), file) == png.size();
+	std::fclose(file);
+	return ok;
+}
+
+bool ConvertSwapchainToRgb(const uint8_t* src, uint32_t width, uint32_t height, vk::Format format,
+                           std::vector<uint8_t>& rgb) {
+	const size_t pixels = static_cast<size_t>(width) * static_cast<size_t>(height);
+	rgb.resize(pixels * 3u);
+	switch (format) {
+		case vk::Format::eB8G8R8A8Unorm:
+		case vk::Format::eB8G8R8A8Srgb:
+			for (size_t i = 0; i < pixels; i++) {
+				rgb[i * 3u + 0u] = src[i * 4u + 2u];
+				rgb[i * 3u + 1u] = src[i * 4u + 1u];
+				rgb[i * 3u + 2u] = src[i * 4u + 0u];
+			}
+			return true;
+		case vk::Format::eR8G8B8A8Unorm:
+		case vk::Format::eR8G8B8A8Srgb:
+			for (size_t i = 0; i < pixels; i++) {
+				rgb[i * 3u + 0u] = src[i * 4u + 0u];
+				rgb[i * 3u + 1u] = src[i * 4u + 1u];
+				rgb[i * 3u + 2u] = src[i * 4u + 2u];
+			}
+			return true;
+		case vk::Format::eA2B10G10R10UnormPack32:
+			for (size_t i = 0; i < pixels; i++) {
+				uint32_t px = 0;
+				std::memcpy(&px, src + i * 4u, sizeof(px));
+				rgb[i * 3u + 0u] = static_cast<uint8_t>((px & 0x3ffu) >> 2u);
+				rgb[i * 3u + 1u] = static_cast<uint8_t>(((px >> 10u) & 0x3ffu) >> 2u);
+				rgb[i * 3u + 2u] = static_cast<uint8_t>(((px >> 20u) & 0x3ffu) >> 2u);
+			}
+			return true;
+		case vk::Format::eA2R10G10B10UnormPack32:
+			for (size_t i = 0; i < pixels; i++) {
+				uint32_t px = 0;
+				std::memcpy(&px, src + i * 4u, sizeof(px));
+				rgb[i * 3u + 0u] = static_cast<uint8_t>(((px >> 20u) & 0x3ffu) >> 2u);
+				rgb[i * 3u + 1u] = static_cast<uint8_t>(((px >> 10u) & 0x3ffu) >> 2u);
+				rgb[i * 3u + 2u] = static_cast<uint8_t>((px & 0x3ffu) >> 2u);
+			}
+			return true;
+		default: return false;
+	}
+}
+
+} // namespace
+
 class Swapchain final {
 public:
 	enum class Status : uint8_t { Success, Recreate, SurfaceLost };
@@ -566,7 +731,9 @@ public:
 	[[nodiscard]] Status AcquireNextImage(CommandScheduler& scheduler);
 	[[nodiscard]] bool   PrepareSystemOverlay();
 	void     RecordPresentCommands(CommandBuffer& command, Presenter::Frame* source,
-	                               const Presenter::Layer& overlay, bool draw_system_overlay);
+	                               const Presenter::Layer& overlay, bool draw_system_overlay,
+	                               bool capture_shot = false);
+	void     SaveCapturedShot(const std::string& path);
 	uint64_t Submit(CommandScheduler& scheduler);
 	[[nodiscard]] Status Present();
 
@@ -585,6 +752,8 @@ private:
 	vk::SurfaceFormatKHR SelectFormat();
 	void Destroy();
 	void DrawOverlay(vk::CommandBuffer command, const Presenter::Layer& layer, vk::Rect2D target);
+	bool EnsureShotBuffer();
+	void ReleaseShotBuffer();
 
 	WindowContext&   m_window;
 	vk::SwapchainKHR m_handle = nullptr;
@@ -606,6 +775,11 @@ private:
 	vk::Pipeline                   m_overlay_pipeline    = nullptr;
 	vk::Sampler                    m_overlay_sampler     = nullptr;
 	PresentFilter                  m_filter;
+	bool                           m_transfer_src        = false;
+	vk::Buffer                     m_shot_buffer         = nullptr;
+	vk::DeviceMemory               m_shot_memory         = nullptr;
+	void*                          m_shot_mapped         = nullptr;
+	vk::DeviceSize                 m_shot_size           = 0;
 	uint32_t                       m_image_index         = static_cast<uint32_t>(-1);
 	uint32_t                       m_frame_index         = 0;
 };
@@ -658,6 +832,19 @@ struct Presenter::Impl {
 	Common::Mutex         present_mutex;
 	std::array<Layer, 2>  layers {};
 	std::atomic<uint64_t> presented_overlay_revision {0};
+	// KYTY_DEBUG_AB_SHOTS: captures presented frames at -2 and +4 frames around each A/B flip.
+	struct AbShotState {
+		static constexpr int PreFlipLead   = 2;
+		static constexpr int PostFlipDelay = 4;
+		uint64_t frame_index        = 0;
+		uint64_t flip_index         = 0;
+		int      frames_until_flip  = -1;
+		int      frames_until_after = -1;
+		uint64_t pending_after_win  = 0;
+		bool     last_ab_off        = false;
+		bool     initialized        = false;
+	};
+	AbShotState ab_shots;
 };
 
 vk::SurfaceFormatKHR Swapchain::SelectFormat() {
@@ -751,6 +938,13 @@ void Swapchain::Create() {
 	create_info.imageArrayLayers = 1;
 	create_info.imageUsage =
 	    vk::ImageUsageFlagBits::eColorAttachment | vk::ImageUsageFlagBits::eTransferDst;
+	m_transfer_src = false;
+	if (AbShotsEnabled() &&
+	    static_cast<bool>(surface.capabilities.supportedUsageFlags &
+	                      vk::ImageUsageFlagBits::eTransferSrc)) {
+		create_info.imageUsage |= vk::ImageUsageFlagBits::eTransferSrc;
+		m_transfer_src = true;
+	}
 	create_info.imageSharingMode = vk::SharingMode::eExclusive;
 	create_info.preTransform     = transform;
 	create_info.compositeAlpha   = composite;
@@ -843,6 +1037,8 @@ void Swapchain::Destroy() {
 	m_overlay_descriptors = nullptr;
 	m_overlay_sampler     = nullptr;
 	m_filter.Release(graphics.device);
+	ReleaseShotBuffer();
+	m_transfer_src = false;
 
 	for (const auto semaphore: m_image_acquired) {
 		if (semaphore != nullptr) {
@@ -993,6 +1189,7 @@ void Swapchain::DrawOverlay(vk::CommandBuffer command, const Presenter::Layer& l
 	rendering.colorAttachmentCount = 1;
 	rendering.pColorAttachments    = &attachment;
 	command.beginRendering(&rendering);
+	DrainStats::NoteBarrier("begin-rendering present");
 	// The overlay layer covers the same letterboxed rectangle as the frame.
 	const vk::Viewport viewport {
 	    static_cast<float>(target.offset.x),     static_cast<float>(target.offset.y),
@@ -1005,14 +1202,102 @@ void Swapchain::DrawOverlay(vk::CommandBuffer command, const Presenter::Layer& l
 	command.endRendering();
 }
 
+bool Swapchain::EnsureShotBuffer() {
+	const vk::DeviceSize needed =
+	    static_cast<vk::DeviceSize>(m_extent.width) * static_cast<vk::DeviceSize>(m_extent.height) * 4u;
+	if (needed == 0) {
+		return false;
+	}
+	if (m_shot_buffer != nullptr && m_shot_size >= needed) {
+		return true;
+	}
+	ReleaseShotBuffer();
+	auto&                graphics = m_window.graphic_ctx;
+	vk::BufferCreateInfo info {};
+	info.size        = needed;
+	info.usage       = vk::BufferUsageFlagBits::eTransferDst;
+	info.sharingMode = vk::SharingMode::eExclusive;
+	if (graphics.device.createBuffer(&info, nullptr, &m_shot_buffer) != vk::Result::eSuccess) {
+		return false;
+	}
+	const auto reqs  = graphics.device.getBufferMemoryRequirements(m_shot_buffer);
+	const auto props = graphics.physical_device.getMemoryProperties();
+	constexpr auto wanted =
+	    vk::MemoryPropertyFlagBits::eHostVisible | vk::MemoryPropertyFlagBits::eHostCoherent;
+	uint32_t mem_type = UINT32_MAX;
+	for (uint32_t i = 0; i < props.memoryTypeCount; i++) {
+		if ((reqs.memoryTypeBits & (1u << i)) != 0 &&
+		    (props.memoryTypes[i].propertyFlags & wanted) == wanted) {
+			mem_type = i;
+			break;
+		}
+	}
+	if (mem_type == UINT32_MAX) {
+		ReleaseShotBuffer();
+		return false;
+	}
+	vk::MemoryAllocateInfo alloc {};
+	alloc.allocationSize  = reqs.size;
+	alloc.memoryTypeIndex = mem_type;
+	if (graphics.device.allocateMemory(&alloc, nullptr, &m_shot_memory) != vk::Result::eSuccess ||
+	    graphics.device.bindBufferMemory(m_shot_buffer, m_shot_memory, 0) != vk::Result::eSuccess ||
+	    graphics.device.mapMemory(m_shot_memory, 0, needed, {}, &m_shot_mapped) !=
+	        vk::Result::eSuccess) {
+		ReleaseShotBuffer();
+		return false;
+	}
+	m_shot_size = needed;
+	return true;
+}
+
+void Swapchain::ReleaseShotBuffer() {
+	auto& graphics = m_window.graphic_ctx;
+	if (m_shot_mapped != nullptr) {
+		graphics.device.unmapMemory(m_shot_memory);
+		m_shot_mapped = nullptr;
+	}
+	if (m_shot_buffer != nullptr) {
+		graphics.device.destroyBuffer(m_shot_buffer, nullptr);
+		m_shot_buffer = nullptr;
+	}
+	if (m_shot_memory != nullptr) {
+		graphics.device.freeMemory(m_shot_memory, nullptr);
+		m_shot_memory = nullptr;
+	}
+	m_shot_size = 0;
+}
+
+void Swapchain::SaveCapturedShot(const std::string& path) {
+	if (m_shot_mapped == nullptr || m_extent.width == 0 || m_extent.height == 0) {
+		return;
+	}
+	std::vector<uint8_t> rgb;
+	if (!ConvertSwapchainToRgb(static_cast<const uint8_t*>(m_shot_mapped), m_extent.width,
+	                           m_extent.height, m_format, rgb)) {
+		std::printf("ab-shot: unsupported swapchain format %d\n", static_cast<int>(m_format));
+		std::fflush(stdout);
+		return;
+	}
+	std::error_code ec;
+	std::filesystem::create_directories(std::filesystem::path(path).parent_path(), ec);
+	if (WriteRgbPng(path, m_extent.width, m_extent.height, rgb.data())) {
+		std::printf("ab-shot: %s (%ux%u)\n", path.c_str(), m_extent.width, m_extent.height);
+	} else {
+		std::printf("ab-shot: failed to write %s\n", path.c_str());
+	}
+	std::fflush(stdout);
+}
+
 void Swapchain::RecordPresentCommands(CommandBuffer& command, Presenter::Frame* source,
-                                      const Presenter::Layer& overlay, bool draw_system_overlay) {
+                                      const Presenter::Layer& overlay, bool draw_system_overlay,
+                                      bool capture_shot) {
 	EXIT_IF(m_image_index >= m_images.size());
 	auto       vk_command      = command.Handle();
 	// The overlays bind their own graphics pipelines and dynamic state.
 	command.InvalidateGraphicsState();
 	const bool draw_overlay    = overlay.frame != nullptr;
 	const bool draw_attachment = draw_overlay || draw_system_overlay;
+	const bool do_capture      = capture_shot && m_transfer_src && EnsureShotBuffer();
 	if (source != nullptr) {
 		source->Transit(vk_command, vk::ImageLayout::eTransferSrcOptimal,
 		                vk::AccessFlagBits2::eTransferRead);
@@ -1097,6 +1382,7 @@ void Swapchain::RecordPresentCommands(CommandBuffer& command, Presenter::Frame* 
 	// Match the acquire wait stage so the layout transition cannot precede acquisition.
 	const auto write_stage = filtered ? vk::PipelineStageFlagBits::eColorAttachmentOutput
 	                                  : vk::PipelineStageFlagBits::eTransfer;
+	DrainStats::NoteBarrier("present swapchain", vk::PipelineStageFlagBits::eTransfer, write_stage);
 	vk_command.pipelineBarrier(vk::PipelineStageFlagBits::eTransfer, write_stage,
 	                           vk::DependencyFlags {}, 0, nullptr, 0, nullptr, 1, &to_transfer);
 
@@ -1116,6 +1402,8 @@ void Swapchain::RecordPresentCommands(CommandBuffer& command, Presenter::Frame* 
 			cleared.dstAccessMask          = vk::AccessFlagBits::eTransferWrite;
 			cleared.oldLayout              = vk::ImageLayout::eTransferDstOptimal;
 			cleared.newLayout              = vk::ImageLayout::eTransferDstOptimal;
+			DrainStats::NoteBarrier("present swapchain", vk::PipelineStageFlagBits::eTransfer,
+			                        vk::PipelineStageFlagBits::eTransfer);
 			vk_command.pipelineBarrier(vk::PipelineStageFlagBits::eTransfer,
 			                           vk::PipelineStageFlagBits::eTransfer, vk::DependencyFlags {},
 			                           0, nullptr, 0, nullptr, 1, &cleared);
@@ -1150,12 +1438,15 @@ void Swapchain::RecordPresentCommands(CommandBuffer& command, Presenter::Frame* 
 	to_present.sType               = vk::StructureType::eImageMemoryBarrier;
 	to_present.srcAccessMask =
 	    filtered ? vk::AccessFlagBits::eColorAttachmentWrite : vk::AccessFlagBits::eTransferWrite;
-	to_present.dstAccessMask       = draw_attachment ? vk::AccessFlagBits::eColorAttachmentRead |
-	                                                       vk::AccessFlagBits::eColorAttachmentWrite
-	                                                 : vk::AccessFlagBits::eMemoryRead;
-	to_present.oldLayout           = to_transfer.newLayout;
-	to_present.newLayout           = draw_attachment ? vk::ImageLayout::eColorAttachmentOptimal
-	                                                 : vk::ImageLayout::ePresentSrcKHR;
+	to_present.dstAccessMask =
+	    draw_attachment
+	        ? (vk::AccessFlagBits::eColorAttachmentRead | vk::AccessFlagBits::eColorAttachmentWrite)
+	        : (do_capture ? vk::AccessFlagBits::eTransferRead : vk::AccessFlagBits::eMemoryRead);
+	to_present.oldLayout = to_transfer.newLayout;
+	to_present.newLayout =
+	    draw_attachment
+	        ? vk::ImageLayout::eColorAttachmentOptimal
+	        : (do_capture ? vk::ImageLayout::eTransferSrcOptimal : vk::ImageLayout::ePresentSrcKHR);
 	to_present.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
 	to_present.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
 	to_present.image               = m_images[m_image_index];
@@ -1164,17 +1455,22 @@ void Swapchain::RecordPresentCommands(CommandBuffer& command, Presenter::Frame* 
 	to_present.subresourceRange.levelCount     = 1;
 	to_present.subresourceRange.baseArrayLayer = 0;
 	to_present.subresourceRange.layerCount     = 1;
-	vk_command.pipelineBarrier(write_stage,
-	                           draw_attachment ? vk::PipelineStageFlagBits::eColorAttachmentOutput
-	                                           : vk::PipelineStageFlagBits::eAllCommands,
-	                           vk::DependencyFlagBits::eByRegion, 0, nullptr, 0, nullptr, 1,
-	                           &to_present);
+	const auto next_stage =
+	    draw_attachment
+	        ? vk::PipelineStageFlagBits::eColorAttachmentOutput
+	        : (do_capture ? vk::PipelineStageFlagBits::eTransfer
+	                      : vk::PipelineStageFlagBits::eAllCommands);
+	DrainStats::NoteBarrier("present swapchain", write_stage, next_stage);
+	vk_command.pipelineBarrier(write_stage, next_stage, vk::DependencyFlagBits::eByRegion, 0,
+	                           nullptr, 0, nullptr, 1, &to_present);
 	if (draw_attachment) {
 		if (draw_overlay) {
 			DrawOverlay(vk_command, overlay, target);
 			if (draw_system_overlay) {
 				to_present.srcAccessMask = vk::AccessFlagBits::eColorAttachmentWrite;
 				to_present.oldLayout     = vk::ImageLayout::eColorAttachmentOptimal;
+				DrainStats::NoteBarrier("present swapchain", vk::PipelineStageFlagBits::eColorAttachmentOutput,
+				                        vk::PipelineStageFlagBits::eColorAttachmentOutput);
 				vk_command.pipelineBarrier(vk::PipelineStageFlagBits::eColorAttachmentOutput,
 				                           vk::PipelineStageFlagBits::eColorAttachmentOutput,
 				                           vk::DependencyFlagBits::eByRegion, 0, nullptr, 0,
@@ -1185,13 +1481,43 @@ void Swapchain::RecordPresentCommands(CommandBuffer& command, Presenter::Frame* 
 			m_system_overlay->Record(vk_command, m_image_views[m_image_index]);
 		}
 		to_present.srcAccessMask = vk::AccessFlagBits::eColorAttachmentWrite;
-		to_present.dstAccessMask = vk::AccessFlagBits::eMemoryRead;
-		to_present.oldLayout     = vk::ImageLayout::eColorAttachmentOptimal;
-		to_present.newLayout     = vk::ImageLayout::ePresentSrcKHR;
-		vk_command.pipelineBarrier(vk::PipelineStageFlagBits::eColorAttachmentOutput,
-		                           vk::PipelineStageFlagBits::eAllCommands,
+		to_present.dstAccessMask =
+		    do_capture ? vk::AccessFlagBits::eTransferRead : vk::AccessFlagBits::eMemoryRead;
+		to_present.oldLayout = vk::ImageLayout::eColorAttachmentOptimal;
+		to_present.newLayout =
+		    do_capture ? vk::ImageLayout::eTransferSrcOptimal : vk::ImageLayout::ePresentSrcKHR;
+		const auto post_draw_stage =
+		    do_capture ? vk::PipelineStageFlagBits::eTransfer
+		               : vk::PipelineStageFlagBits::eAllCommands;
+		DrainStats::NoteBarrier("present swapchain", vk::PipelineStageFlagBits::eColorAttachmentOutput,
+		                        post_draw_stage);
+		vk_command.pipelineBarrier(vk::PipelineStageFlagBits::eColorAttachmentOutput, post_draw_stage,
 		                           vk::DependencyFlagBits::eByRegion, 0, nullptr, 0, nullptr, 1,
 		                           &to_present);
+	}
+	if (do_capture) {
+		vk::BufferImageCopy region {};
+		region.imageSubresource.aspectMask = vk::ImageAspectFlagBits::eColor;
+		region.imageSubresource.layerCount = 1;
+		region.imageExtent                 = {m_extent.width, m_extent.height, 1};
+		vk_command.copyImageToBuffer(m_images[m_image_index],
+		                             vk::ImageLayout::eTransferSrcOptimal, m_shot_buffer, 1,
+		                             &region);
+		to_present.srcAccessMask = vk::AccessFlagBits::eTransferRead;
+		to_present.dstAccessMask = vk::AccessFlagBits::eMemoryRead;
+		to_present.oldLayout     = vk::ImageLayout::eTransferSrcOptimal;
+		to_present.newLayout     = vk::ImageLayout::ePresentSrcKHR;
+		vk::BufferMemoryBarrier host_barrier {};
+		host_barrier.srcAccessMask       = vk::AccessFlagBits::eTransferWrite;
+		host_barrier.dstAccessMask       = vk::AccessFlagBits::eHostRead;
+		host_barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+		host_barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+		host_barrier.buffer              = m_shot_buffer;
+		host_barrier.size                = m_shot_size;
+		vk_command.pipelineBarrier(
+		    vk::PipelineStageFlagBits::eTransfer,
+		    vk::PipelineStageFlagBits::eAllCommands | vk::PipelineStageFlagBits::eHost, {}, 0,
+		    nullptr, 1, &host_barrier, 1, &to_present);
 	}
 }
 
@@ -1356,6 +1682,47 @@ void Presenter::Impl::Present(bool new_frame) {
 	const auto* main_frame = layers[0].frame;
 	const bool hdr_changed = main_frame != nullptr && !main_frame->blank &&
 	                         swapchain.SetHdr(main_frame->hdr);
+	std::string shot_path;
+	if (new_frame && AbShotsEnabled()) [[unlikely]] {
+		const auto frame_no = ++ab_shots.frame_index;
+		if (!ab_shots.initialized) {
+			ab_shots.last_ab_off = AbFeatureOff();
+			ab_shots.initialized = true;
+		}
+		const auto make_path = [&](const char* role, uint64_t win, bool ab_off) {
+			char name[128];
+			std::snprintf(name, sizeof(name), "flip_%04" PRIu64 "_%s_win%04" PRIu64 "_ab-%s_f%06" PRIu64 ".png",
+			              ab_shots.flip_index, role, win, ab_off ? "off" : "on", frame_no);
+			return (std::filesystem::path(AbShotsDir()) / name).string();
+		};
+		if (AbConsumePendingFlip()) {
+			ab_shots.flip_index++;
+			shot_path                  = make_path("before", AbWindowIndex(), AbFeatureOff());
+			ab_shots.frames_until_flip = AbShotState::PreFlipLead;
+		} else if (ab_shots.frames_until_flip > 0) {
+			if (--ab_shots.frames_until_flip == 0) {
+				AbCommitPendingFlip();
+				ab_shots.last_ab_off        = AbFeatureOff();
+				ab_shots.pending_after_win  = AbWindowIndex();
+				ab_shots.frames_until_flip  = -1;
+				ab_shots.frames_until_after = AbShotState::PostFlipDelay;
+			}
+		} else if (ab_shots.frames_until_after > 0) {
+			if (--ab_shots.frames_until_after == 0) {
+				shot_path                   = make_path("after", ab_shots.pending_after_win, AbFeatureOff());
+				ab_shots.frames_until_after = -1;
+			}
+		} else if (const bool ab_off = AbFeatureOff(); ab_off != ab_shots.last_ab_off) {
+			// File-driven A/B (KYTY_DEBUG_AB_OFF_FILE): capture at flip detection and +4 frames.
+			ab_shots.flip_index++;
+			shot_path                   = make_path("before", ab_shots.flip_index - 1, ab_shots.last_ab_off);
+			ab_shots.pending_after_win  = ab_shots.flip_index;
+			ab_shots.last_ab_off        = ab_off;
+			ab_shots.frames_until_after = AbShotState::PostFlipDelay;
+		}
+	}
+	const bool capture_shot = !shot_path.empty();
+
 	// Some window systems keep presenting an old swapchain after a resize.
 	if (hdr_changed || swapchain.NeedsResize()) {
 		RecoverSwapchain(Swapchain::Status::Recreate);
@@ -1366,6 +1733,7 @@ void Presenter::Impl::Present(bool new_frame) {
 			RecoverSwapchain(status);
 			continue;
 		}
+		uint64_t shot_tick = 0;
 		{
 			Common::LockGuard render_lock(renderer.GetMutex());
 			auto&             command = present_scheduler.BeginCommand();
@@ -1373,8 +1741,9 @@ void Presenter::Impl::Present(bool new_frame) {
 			    (overlay_visual.active || PerformanceOverlayEnabled() || DebugMenuOpen()) &&
 			    swapchain.PrepareSystemOverlay();
 			swapchain.RecordPresentCommands(command, layers[0].frame, layers[1],
-			                                draw_system_overlay);
+			                                draw_system_overlay, capture_shot);
 			const auto tick = swapchain.Submit(present_scheduler);
+			shot_tick       = tick;
 			for (const auto& layer: layers) {
 				if (layer.frame != nullptr) {
 					layer.frame->present_tick = tick;
@@ -1385,6 +1754,10 @@ void Presenter::Impl::Present(bool new_frame) {
 		if (status != Swapchain::Status::Success) {
 			RecoverSwapchain(status);
 			continue;
+		}
+		if (capture_shot) [[unlikely]] {
+			present_scheduler.Wait(shot_tick);
+			swapchain.SaveCapturedShot(shot_path);
 		}
 
 		presented_overlay_revision.store(overlay_visual.revision, std::memory_order_release);

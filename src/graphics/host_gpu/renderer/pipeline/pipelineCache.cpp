@@ -354,7 +354,10 @@ bool ValidateShaderSpirv(const char* label, uint64_t shader_hash,
 		                        static_cast<int>(position.column), static_cast<int>(position.index),
 		                        message);
 	});
-	if (tools.Validate(spirv)) {
+	// Uniform views are packed words (uniformBufferStandardLayout, see UniformBuffersEnabled).
+	spvtools::ValidatorOptions options;
+	options.SetUniformBufferStandardLayout(true);
+	if (tools.Validate(spirv.data(), spirv.size(), options)) {
 		return true;
 	}
 	spvtools::SpirvTools disassembler(SPV_ENV_VULKAN_1_2);
@@ -1768,12 +1771,20 @@ void PipelineCache::InitializeShaderPrecompile() {
 	std::string app_version;
 	(void)Loader::SystemContentParamSfoGetString("APP_VER", &app_version);
 	key += app_version;
-	auto records = m_program_cache->recording.Open(path, key);
+	// KYTY_PRECOMPILE_CARRY=0: a new build discards the old journal, as before.
+	static const bool carry = [] {
+		const char* value = KYTY_GETENV("KYTY_PRECOMPILE_CARRY");
+		return value == nullptr || std::strcmp(value, "0") != 0;
+	}();
+	bool carried = false;
+	auto records = m_program_cache->recording.Open(path, key, carry ? &carried : nullptr);
 	if (records.empty()) return;
-	PipelineCacheLog("Shader precompile: replaying {} recorded permutations", records.size());
+	PipelineCacheLog("Shader precompile: replaying {} recorded permutations{}", records.size(),
+	                 carried ? " (carried from an older build)" : "");
 	m_precompile_done.store(false, std::memory_order_release);
-	m_precompile_thread = std::jthread(
-	    [this, records = std::move(records)]() mutable { ReplayPrecompiled(std::move(records)); });
+	m_precompile_thread = std::jthread([this, carried, records = std::move(records)]() mutable {
+		ReplayPrecompiled(std::move(records), carried);
+	});
 }
 
 void PipelineCache::WaitForPrecompile() {
@@ -1783,7 +1794,8 @@ void PipelineCache::WaitForPrecompile() {
 	m_precompile_done.store(true, std::memory_order_release);
 }
 
-void PipelineCache::ReplayPrecompiled(std::vector<ShaderPrecompile::PermutationRecord> records) {
+void PipelineCache::ReplayPrecompiled(std::vector<ShaderPrecompile::PermutationRecord> records,
+                                      bool                                           carried) {
 	KYTY_PROFILER_THREAD("ShaderPrecompile");
 	// The first draw waits for the replay, so it translates and compiles the records on several
 	// threads without the cache lock, then adds them in order under it.
@@ -1793,6 +1805,12 @@ void PipelineCache::ReplayPrecompiled(std::vector<ShaderPrecompile::PermutationR
 		bool                                             valid = false;
 	};
 	const auto options_for = ReplayOptions;
+	// An older build's journal goes into the new one whole, as a journal of this build keeps its
+	// records: the ones this mode skips (Pro-only shaders in a base run) must reach the next run.
+	if (carried) {
+		std::unique_lock append_lock(m_program_cache->programs_mutex);
+		for (const auto& record: records) (void)m_program_cache->recording.Append(record);
+	}
 
 	const auto            started = std::chrono::steady_clock::now();
 	std::vector<Replayed> replayed(records.size());
@@ -2182,6 +2200,50 @@ static void CaptureGraphicsStageRegisters(
 	registers.rt_half_float_mask = RenderTargetHalfFloatMask(context);
 }
 
+// KYTY_REFRESH_FAST=1 (toggle via KYTY_REFRESH_FAST_OFF_FILE):
+// Fast path for RefreshShaders / GetGraphicsPrograms:
+// 1. Defers StoresData hash lookups to the cold cache-miss path (when a stage returns pending).
+// 2. Skips VertexTableReadsUnchanged when DrawSpeculator::ReadsCurrent already holds.
+// 3. Skips pixel-only register comparisons when !pixel_active (depth-only / shadow draws).
+static bool RefreshFastEnabled() {
+	static const bool enabled = [] {
+		const char* text = KYTY_GETENV("KYTY_REFRESH_FAST");
+		return text != nullptr && std::strcmp(text, "0") != 0;
+	}();
+	static FileSwitch off(KYTY_GETENV("KYTY_REFRESH_FAST_OFF_FILE"), "refresh-fast");
+	return enabled && !off.Exists();
+}
+
+static bool VerifyRefreshFast() {
+	static const bool enabled = KYTY_GETENV("KYTY_VERIFY_REFRESH_FAST") != nullptr;
+	return enabled;
+}
+
+struct RefreshFastStats {
+	uint64_t draws           = 0;
+	uint64_t vt_skipped      = 0;
+	uint64_t ps_skipped      = 0;
+	uint64_t stores_deferred = 0;
+	uint64_t verify_diff     = 0;
+	std::chrono::steady_clock::time_point window = std::chrono::steady_clock::now();
+
+	void MaybePrint() {
+		const auto now = std::chrono::steady_clock::now();
+		if (now - window < std::chrono::seconds(5)) {
+			return;
+		}
+		std::printf("refresh-fast: draws=%" PRIu64 " vt-reads-skipped=%" PRIu64
+		            " depth-only-ps-skipped=%" PRIu64 " stores-deferred=%" PRIu64
+		            " verify-diff=%" PRIu64 "\n",
+		            draws, vt_skipped, ps_skipped, stores_deferred, verify_diff);
+		std::fflush(stdout);
+		*this  = {};
+		window = now;
+	}
+};
+
+static RefreshFastStats g_refresh_fast_stats;
+
 // Whether the live registers would capture to the same bytes as `captured`
 // (CaptureGraphicsStageRegisters), compared in place instead of through a copy.
 static bool SameGraphicsStageRegisters(
@@ -2197,17 +2259,23 @@ static bool SameGraphicsStageRegisters(
 	const auto& viewport = context.GetScreenViewport().viewports[0];
 	const std::array<float, 4> viewport0 {viewport.xscale, viewport.yscale, viewport.xoffset,
 	                                      viewport.yoffset};
-	return captured.shader_stages == context.GetShaderStages() &&
-	       captured.prim_type == static_cast<uint32_t>(user_config.GetPrimType()) &&
-	       captured.pixel_active == pixel_active &&
-	       captured.rt_half_float_mask == RenderTargetHalfFloatMask(context) &&
+	if (captured.shader_stages != context.GetShaderStages() ||
+	    captured.prim_type != static_cast<uint32_t>(user_config.GetPrimType()) ||
+	    captured.pixel_active != pixel_active || !same(captured.viewport0, viewport0) ||
+	    !same(captured.vertex, vertex_regs) || !same(captured.shader, sh) ||
+	    !same(captured.clip, context.GetClipControl()) ||
+	    !same(captured.mode, context.GetModeControl()) ||
+	    !same(captured.ge, user_config.GetGeControl())) {
+		return false;
+	}
+	if (!pixel_active && RefreshFastEnabled()) {
+		g_refresh_fast_stats.ps_skipped++;
+		return true;
+	}
+	return captured.rt_half_float_mask == RenderTargetHalfFloatMask(context) &&
 	       captured.rt0_blend_bypass == context.GetRenderTarget(0).info.blend_bypass &&
-	       same(captured.viewport0, viewport0) && same(captured.vertex, vertex_regs) &&
-	       same(captured.pixel, pixel_regs) && same(captured.shader, sh) &&
+	       same(captured.pixel, pixel_regs) &&
 	       same(captured.blend0, context.GetBlendControl(0)) &&
-	       same(captured.clip, context.GetClipControl()) &&
-	       same(captured.mode, context.GetModeControl()) &&
-	       same(captured.ge, user_config.GetGeControl()) &&
 	       std::memcmp(captured.export_mapping.data(), target_export_mapping.data(),
 	                   sizeof(captured.export_mapping)) == 0;
 }
@@ -2357,13 +2425,34 @@ PipelineCache::GraphicsPrograms PipelineCache::GetGraphicsPrograms(
 		if (ab && AbFeatureOff()) {
 			return nullptr;
 		}
+		const bool fast_on     = RefreshFastEnabled();
+		const bool fast_verify = fast_on && VerifyRefreshFast();
+		if (fast_on) {
+			g_refresh_fast_stats.draws++;
+			g_refresh_fast_stats.MaybePrint();
+		}
 		const bool unchanged = [&] {
 			DrawPhaseTimer::ProbeScope probe(g_draw_phases, DrawPhaseTimer::InputsCheck);
-			return SameGraphicsStageRegisters(prepared.registers, vertex_regs, pixel_regs, sh,
-			                                  context, user_config, target_export_mapping,
-			                                  pixel_active) &&
-			       ShaderMapVersion() == prepared.shader_map_version &&
-			       VertexTableReadsUnchanged(prepared.vertex_tables);
+			if (!SameGraphicsStageRegisters(prepared.registers, vertex_regs, pixel_regs, sh,
+			                                context, user_config, target_export_mapping,
+			                                pixel_active) ||
+			    ShaderMapVersion() != prepared.shader_map_version) {
+				return false;
+			}
+			if (fast_on && draw->reads_current && prepared.vertex_tables.complete) {
+				g_refresh_fast_stats.vt_skipped++;
+				if (fast_verify && !VertexTableReadsUnchanged(prepared.vertex_tables)) {
+					g_refresh_fast_stats.verify_diff++;
+					static uint32_t printed = 0;
+					if (printed++ < 32) {
+						std::printf("refresh-fast verify: vertex table changed under reads_current\n");
+						std::fflush(stdout);
+					}
+					return false;
+				}
+				return true;
+			}
+			return VertexTableReadsUnchanged(prepared.vertex_tables);
 		}();
 		if (!unchanged) {
 			m_program_cache->speculation.inputs_changed++;
@@ -2418,14 +2507,18 @@ PipelineCache::GraphicsPrograms PipelineCache::GetGraphicsPrograms(
 	uint32_t          push_data_cursor =
 	    mesh_active ? ShaderRecompiler::IR::PushData::MeshDrawDwordCount : 0;
 	GraphicsPrograms  result;
-	if (wait == ProgramWait::Defer) {
-		// A draw that stores data is never skipped (see StoresData in renderDraw.cpp), so its
-		// shaders compile now.
+	const auto any_stores_data = [&] {
 		bool stores = pixel_active && m_program_cache->StoresData(ShaderType::Pixel, pixel_params);
 		for (uint32_t i = 0; i < (tess_active ? 3u : 1u) && !stores; i++) {
 			stores = m_program_cache->StoresData(vertex_info[i].logical_stage, vertex_params[i]);
 		}
-		if (stores) {
+		return stores;
+	};
+	const bool defer_stores_check = (wait == ProgramWait::Defer) && RefreshFastEnabled();
+	if (wait == ProgramWait::Defer) {
+		if (defer_stores_check) {
+			g_refresh_fast_stats.stores_deferred++;
+		} else if (any_stores_data()) {
 			wait = ProgramWait::Wait;
 		}
 	}
@@ -2440,20 +2533,35 @@ PipelineCache::GraphicsPrograms PipelineCache::GetGraphicsPrograms(
 		}
 		return result;
 	};
-	if (pixel_active) {
-		result.pixel = m_program_cache->Get(pixel_params, pixel_info, push_data_cursor, wait,
-		                                    &result.pending, known_pixel);
-		if (result.pending) {
-			return translate_rest(0);
+	const auto resolve_stages = [&](ProgramWait stage_wait) {
+		push_data_cursor = mesh_active ? ShaderRecompiler::IR::PushData::MeshDrawDwordCount : 0;
+		result           = {};
+		if (pixel_active) {
+			result.pixel = m_program_cache->Get(pixel_params, pixel_info, push_data_cursor,
+			                                    stage_wait, &result.pending, known_pixel);
+			if (result.pending) {
+				return 0u;
+			}
 		}
-	}
-	g_draw_phases.Mark(DrawPhaseTimer::PixelProgram);
-	for (uint32_t i = 0; i < (tess_active ? 3u : 1u); i++) {
-		result.vertex[i] = m_program_cache->Get(vertex_params[i], vertex_info[i], push_data_cursor,
-		                                        wait, &result.pending,
-		                                        i == 0 ? known_vertex : nullptr);
-		if (result.pending) {
-			return translate_rest(i + 1);
+		g_draw_phases.Mark(DrawPhaseTimer::PixelProgram);
+		for (uint32_t i = 0; i < (tess_active ? 3u : 1u); i++) {
+			result.vertex[i] = m_program_cache->Get(vertex_params[i], vertex_info[i],
+			                                        push_data_cursor, stage_wait, &result.pending,
+			                                        i == 0 ? known_vertex : nullptr);
+			if (result.pending) {
+				return i + 1u;
+			}
+		}
+		return UINT32_MAX;
+	};
+	if (const uint32_t pending_at = resolve_stages(wait); pending_at != UINT32_MAX) {
+		if (defer_stores_check && any_stores_data()) {
+			// Cold miss on a shader-storing draw: retry synchronously as before.
+			known_pixel  = nullptr;
+			known_vertex = nullptr;
+			(void)resolve_stages(ProgramWait::Wait);
+		} else {
+			return translate_rest(pending_at);
 		}
 	}
 	g_draw_phases.Mark(DrawPhaseTimer::VertexProgram);

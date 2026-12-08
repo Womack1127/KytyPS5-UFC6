@@ -4,6 +4,7 @@
 #include "common/switches.h"
 #include "graphics/guest_gpu/gpu_defs.h"
 #include "graphics/host_gpu/aftermath.h"
+#include "graphics/host_gpu/portability.h"
 
 #include <array>
 #include <atomic>
@@ -21,7 +22,7 @@ bool LaterAccessEnabled() noexcept {
 		const char* value = KYTY_GETENV("KYTY_LATER_ACCESS");
 		return value != nullptr && value[0] == '1';
 	}();
-	return enabled;
+	return enabled && Portability::Allow(Portability::Switch::LaterAccess);
 }
 
 bool LaterAccessOn(LaterSite site) noexcept {

@@ -1,0 +1,406 @@
+#version 460
+// Hand-written replacement for PS5 Pro main-menu compute shader ade917edf1af1123
+// (8x8 reversed-tile 3x3 dual-channel specular/diffuse bilateral spatial denoiser
+// with 12x12 LDS tile cache, octahedral normal decode, view-space position reconstruction,
+// auxiliary history G-buffer writes, and variance re-estimation).
+// Native guest thread count: LocalSize 8x8x1 (64 threads/WG, 1 guest lane per invocation),
+// replacing the 2-guest-lanes-per-host-thread Wave64 emulation in spv_ade917edf1af1123_r425.spvasm
+// (29,503 SPIR-V insts, 255 regs, 159 KB binary, 10,368 B SMEM / 9,216 B LDS + 1,152 B spill).
+// Fixes Wave64 -> Warp32 implicit LDS lockstep hazard with an explicit workgroup-uniform
+// barrier(), and factors the 3-pass 12x12 tile load + 9-tap Gaussian pre-pass + 9-tap
+// bilateral filter into loops, eliminating the 72-VGPR live neighbor cache and all SMEM spills.
+#extension GL_EXT_scalar_block_layout : require
+#extension GL_EXT_spirv_intrinsics : require
+#extension GL_EXT_samplerless_texture_functions : require
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+// Match translation float controls (spv_ade917edf1af1123_r425 line 16):
+//   SignedZeroInfNanPreserve 32 (4461, cap 4466)
+spirv_execution_mode(extensions = ["SPV_KHR_float_controls"], capabilities = [4466], 4461, 32);
+
+// GLSL.std.450 NMin (id 79) and NMax (id 80) for RDNA2 V_MIN/V_MAX NaN semantics.
+spirv_instruction(set = "GLSL.std.450", id = 79) float nmin(float a, float b);
+spirv_instruction(set = "GLSL.std.450", id = 80) float nmax(float a, float b);
+
+// Exact descriptor interface of spv_ade917edf1af1123_r425.spvasm (lines 38-49, 958-984).
+layout(push_constant) uniform BufferResource { uint w[32]; } vsharp;
+layout(set = 0, binding = 0, std430) readonly buffer Buf { uint d[]; } buffers[1];
+layout(set = 0, binding = 56, scalar) uniform UBuf { uint d[16384]; } uniform_buffers[1];
+layout(set = 0, binding = 3) uniform texture2D image_3[9];
+layout(set = 0, binding = 31) uniform writeonly image2D image_31[5];
+
+// 12x12 LDS tile (9,216 B total, matching lds_dwords offsets 0x0000, 0x0900, 0x1200, 0x1b00).
+shared vec4 sh_cB[144];         // 0x0000: image_3[1] (diffuse RGBA + moment2)
+shared vec4 sh_cA[144];         // 0x0900: image_3[4] (specular RGBA + moment2)
+shared vec4 sh_norm_rough[144]; // 0x1200: decoded octahedral normal.xyz + roughness
+shared vec4 sh_pos_mat[144];    // 0x1b00: view-space pos.xyz + 3.0 * material
+
+const float LUMA_R = uintBitsToFloat(0x3e59b3d0u);      // 0.2126
+const float LUMA_G = uintBitsToFloat(0x3f371759u);      // 0.7152
+const float LUMA_B = uintBitsToFloat(0x3d93dd98u);      // 0.0722
+const float SQRT2 = uintBitsToFloat(0x3fb504f3u);       // 1.4142135
+const float HALF_PI = uintBitsToFloat(0x3fc90fdbu);     // 1.5707964
+const float INV255 = uintBitsToFloat(0x3b808081u);      // 1.0 / 255.0
+const float EPS_NORM = uintBitsToFloat(0x3089705fu);    // 1e-9
+const float EPS_SUM = uintBitsToFloat(0x358637bdu);     // 1e-6
+const float MIN_LUM = uintBitsToFloat(0x3a83126fu);     // 0.001
+const float MIN_ANG = uintBitsToFloat(0x3bc0c0c1u);     // ~0.005882353
+const float ONE_PLUS_EPS = uintBitsToFloat(0x3f800008u);
+const float ATAN_C1 = uintBitsToFloat(0x3db2c69fu);     // 0.0872929
+const float ATAN_C2 = uintBitsToFloat(0xbe9a91fbu);     // -0.301895
+const float KW_CORNER = uintBitsToFloat(0x3d9f6e07u);   // 0.077847
+const float KW_EDGE = uintBitsToFloat(0x3dfc8d8au);     // 0.123317
+const float KW_CENTER = uintBitsToFloat(0x3e4808deu);   // 0.1953463
+
+float flushf(float x) {
+	uint u = floatBitsToUint(x);
+	return uintBitsToFloat((u & 0x7f800000u) == 0u ? (u & 0x80000000u) : u);
+}
+
+float gmin(float a, float b) {
+	uint ua = floatBitsToUint(a), ub = floatBitsToUint(b);
+	return ((ua | ub) & 0x7fffffffu) == 0u ? uintBitsToFloat(ua | ub) : nmin(a, b);
+}
+
+float gmax(float a, float b) {
+	uint ua = floatBitsToUint(a), ub = floatBitsToUint(b);
+	return ((ua | ub) & 0x7fffffffu) == 0u ? uintBitsToFloat(ua & ub) : nmax(a, b);
+}
+
+float sat(float x) {
+	return gmin(1.0, gmax(0.0, x));
+}
+
+float luma3(vec3 c) {
+	float v = LUMA_R * c.r;
+	v = fma(c.g, LUMA_G, v);
+	v = fma(c.b, LUMA_B, v);
+	return v;
+}
+
+// Fast positive atan(x) polynomial matching RDNA lines 836-865 / 907-918.
+float fast_atan_pos(float x) {
+	const bool lt1 = 1.0 > x;
+	const float t = lt1 ? x : (1.0 / x);
+	const float t2 = t * t;
+	const float poly = fma(fma(ATAN_C1, t2, ATAN_C2), t * t2, t);
+	return lt1 ? poly : (HALF_PI - poly);
+}
+
+// Match Kyty IMAGE_STORE FP16-max clamp (spv_ade917edf1af1123_r425 lines 29290-29500).
+float clamp_f16_store(float x) {
+	uint u = floatBitsToUint(x);
+	uint a = u & 0x7fffffffu;
+	if (a > 0x477fe000u && a < 0x7f800000u) {
+		u = (u & 0x80000000u) | 0x477fe000u;
+	}
+	return uintBitsToFloat(u);
+}
+
+vec4 clamp_f16_store4(vec4 v) {
+	return vec4(
+		clamp_f16_store(v.x),
+		clamp_f16_store(v.y),
+		clamp_f16_store(v.z),
+		clamp_f16_store(v.w)
+	);
+}
+
+// Decode octahedral normal from gbuffer.xy in [0,1]^2.
+vec3 decode_oct_normal(vec2 enc) {
+	const float fx = fma(2.0, enc.x, -1.0);
+	const float fy = fma(2.0, enc.y, -1.0);
+	const float fz = 1.0 + ((-abs(fx)) + (-abs(fy)));
+	const float t = sat(-fz);
+	const float nx = fx - ((0.5 <= enc.x) ? t : -t);
+	const float ny = fy - ((0.5 <= enc.y) ? t : -t);
+	const float len_sq = EPS_NORM + fma(fz, fz, fma(ny, ny, nx * nx));
+	const float inv_len = inversesqrt(len_sq);
+	return vec3(nx * inv_len, ny * inv_len, fz * inv_len);
+}
+
+float ubuf_f(uint cb0, uint dw) {
+	return uintBitsToFloat(uniform_buffers[0].d[cb0 + dw]);
+}
+
+void main() {
+	const uint cb0 = (vsharp.w[0] & 255u) >> 2u;
+	const int width_i = int(uniform_buffers[0].d[cb0 + 122u]);
+	const int height_i = int(uniform_buffers[0].d[cb0 + 123u]);
+
+	// Reversed workgroup tile origin (lines 3-18).
+	const uint wg_x = ((((uint(width_i) + 7u) >> 3u) - 1u) << 3u) - (gl_WorkGroupID.x << 3u);
+	const uint wg_y = ((((uint(height_i) + 7u) >> 3u) - 1u) << 3u) - (gl_WorkGroupID.y << 3u);
+	const uint lx = gl_LocalInvocationID.x;
+	const uint ly = gl_LocalInvocationID.y;
+	const uint px = wg_x + lx;
+	const uint py = wg_y + ly;
+	const int px_i = int(px);
+	const int py_i = int(py);
+
+	// 16x16 tile skip mask (image_3[0]): active iff flushf(mask) == 0.0 (non-NaN).
+	const float tile_mask = texelFetch(image_3[0], ivec2(px_i >> 4, py_i >> 4), 0).x;
+	const bool tile_active = !(abs(tile_mask) >= uintBitsToFloat(0x00800000u));
+
+	// Cooperative 12x12 LDS tile load (144 pixels across 64 lanes: 0..63, 64..127, 128..143).
+	if (tile_active) {
+		const float max_x = float(width_i) - 1.0;
+		const float max_y = float(height_i) - 1.0;
+		const bool is_ortho = flushf(ubuf_f(cb0, 165u)) != 0.0;
+		const float depth_scale = ubuf_f(cb0, 172u);
+		const vec2 inv_res = vec2(ubuf_f(cb0, 112u), ubuf_f(cb0, 113u));
+		const vec3 cam_x = vec3(ubuf_f(cb0, 68u), ubuf_f(cb0, 69u), ubuf_f(cb0, 70u));
+		const vec3 cam_y = vec3(ubuf_f(cb0, 72u), ubuf_f(cb0, 73u), ubuf_f(cb0, 74u));
+		const vec3 cam_z = vec3(ubuf_f(cb0, 76u), ubuf_f(cb0, 77u), ubuf_f(cb0, 78u));
+		const uint lid = (ly << 3u) + lx;
+
+		for (uint pass = 0u; pass < 3u; ++pass) {
+			const uint idx = lid + (pass << 6u);
+			if (idx < 144u) {
+				const uint ty = idx / 12u;
+				const uint tx = idx - ty * 12u;
+				const float cx_f = gmax(0.0, gmin(float(int(wg_x) - 2 + int(tx)), max_x));
+				const float cy_f = gmax(0.0, gmin(float(int(wg_y) - 2 + int(ty)), max_y));
+				const ivec2 tc = ivec2(int(cx_f), int(cy_f));
+
+				const vec4 cB = texelFetch(image_3[1], tc, 0);
+				const vec4 gbuf = texelFetch(image_3[2], tc, 0);
+				const float raw_d = texelFetch(image_3[3], tc, 0).x;
+				const vec4 cA = texelFetch(image_3[4], tc, 0);
+
+				const float ndc_x = fma(2.0, inv_res.x * trunc(cx_f), inv_res.x) - 1.0;
+				const float ndc_y = fma(2.0, inv_res.y * trunc(cy_f), inv_res.y) - 1.0;
+				const float lin_d = abs(depth_scale * raw_d);
+
+				vec3 pos;
+				if (is_ortho) {
+					pos = vec3(
+						fma(-cam_y.x, ndc_y, fma(cam_x.x, ndc_x, cam_z.x * lin_d)),
+						fma(-cam_y.y, ndc_y, fma(cam_x.y, ndc_x, cam_z.y * lin_d)),
+						fma(-cam_y.z, ndc_y, fma(cam_x.z, ndc_x, cam_z.z * lin_d))
+					);
+				} else {
+					const vec3 ray = vec3(
+						fma(-cam_y.x, ndc_y, fma(cam_x.x, ndc_x, cam_z.x)),
+						fma(-cam_y.y, ndc_y, fma(cam_x.y, ndc_x, cam_z.y)),
+						fma(-cam_y.z, ndc_y, fma(cam_x.z, ndc_x, cam_z.z))
+					);
+					pos = lin_d * ray;
+				}
+
+				sh_cB[idx] = cB;
+				sh_cA[idx] = cA;
+				sh_norm_rough[idx] = vec4(decode_oct_normal(gbuf.xy), gbuf.z);
+				sh_pos_mat[idx] = vec4(pos, fma(2.0, gbuf.w, gbuf.w));
+			}
+		}
+	}
+
+	// Explicit workgroup-uniform barrier replacing Wave64 implicit LDS lockstep.
+	barrier();
+
+	// Unconditional auxiliary history G-buffer writes (lines 547-588).
+	const uint center_idx = (ly + 2u) * 12u + (lx + 2u);
+	const float depth_scale = ubuf_f(cb0, 172u);
+	const float u604 = ubuf_f(cb0, 151u);
+	const float raw_d_c = texelFetch(image_3[3], ivec2(px_i, py_i), 0).x;
+	const vec4 c_nr = sh_norm_rough[center_idx];
+	const vec4 c_pm = sh_pos_mat[center_idx];
+
+	const float lin_d_signed = depth_scale * raw_d_c;
+	const bool is_far = flushf(abs(lin_d_signed)) > flushf(u604);
+	const vec3 cnorm = is_far ? vec3(INV255) : c_nr.xyz;
+	const float rough_c = is_far ? INV255 : c_nr.w;
+
+	imageStore(image_31[0], ivec2(px_i, py_i), vec4(raw_d_c, 0.0, 0.0, 0.0));
+	imageStore(image_31[1], ivec2(px_i, py_i), vec4(
+		fma(0.5, cnorm.x, 0.5),
+		fma(0.5, cnorm.y, 0.5),
+		fma(0.5, cnorm.z, 0.5),
+		rough_c
+	));
+	imageStore(image_31[2], ivec2(px_i, py_i), vec4(INV255 * c_pm.w, 0.0, 0.0, 0.0));
+
+	if (!tile_active || px_i >= width_i || py_i >= height_i || is_far) {
+		return;
+	}
+
+	// 3x3 Gaussian mean & variance pre-pass on sh_cA and sh_cB (lines 591-796).
+	const float hist_raw = texelFetch(image_3[5], ivec2(px_i, py_i), 0).x;
+	const float spec_hit = texelFetch(image_3[6], ivec2(px_i, py_i), 0).x;
+
+	vec4 meanA = vec4(0.0);
+	vec4 meanB = vec4(0.0);
+	for (int dy = -1; dy <= 1; ++dy) {
+		const uint row = uint(int(ly) + 2 + dy) * 12u;
+		for (int dx = -1; dx <= 1; ++dx) {
+			const uint nidx = row + uint(int(lx) + 2 + dx);
+			const float gw = (dx == 0 && dy == 0) ? 0.25 : ((dx == 0 || dy == 0) ? 0.125 : 0.0625);
+			meanA = fma(sh_cA[nidx], vec4(gw), meanA);
+			meanB = fma(sh_cB[nidx], vec4(gw), meanB);
+		}
+	}
+
+	const float meanLumA = luma3(meanA.rgb);
+	const float varA = gmax(0.0, fma(meanLumA, -meanLumA, meanA.a));
+	const float inv_cvA = 1.0 / (inversesqrt(varA) * gmax(MIN_LUM, meanLumA));
+
+	const float meanLumB = luma3(meanB.rgb);
+	const float varB = gmax(0.0, fma(meanLumB, -meanLumB, meanB.a));
+	const float inv_cvB = 1.0 / (inversesqrt(varB) * gmax(MIN_LUM, meanLumB));
+
+	// Roughness tolerance (lines 771-791).
+	const float u540 = ubuf_f(cb0, 135u);
+	const float r_scale = fma(uintBitsToFloat(0x3f7d70a4u), sat(u540 * rough_c), uintBitsToFloat(0x3c23d70au));
+	const float inv_r_tol = 1.0 / r_scale;
+	const float neg_r_bias = inv_r_tol * (-rough_c);
+
+	// Specular & diffuse normal-angle tolerances (lines 784-941).
+	const float u564 = ubuf_f(cb0, 141u);
+	const uint u720 = uniform_buffers[0].d[cb0 + 180u];
+	const float hist_len = ceil(255.0 * hist_raw);
+
+	float ang_param_A = u564;
+	if (u720 != 0u) {
+		const float m7 = texelFetch(image_3[7], ivec2(px_i, py_i), 0).x;
+		const float u644 = ubuf_f(cb0, 161u);
+		const float u652 = ubuf_f(cb0, 163u);
+		const float t7 = sat(u652 * sat(fma(-m7, u644, u644)));
+		ang_param_A = fma(t7, 1.0 - u564, u564);
+	}
+	ang_param_A = sat(ang_param_A);
+
+	const float rough_sat = sat(rough_c);
+	const float inv_one_m_a = 1.0 / (ONE_PLUS_EPS - ang_param_A);
+	const float atan_spec_base = fast_atan_pos(inv_one_m_a * ang_param_A);
+	const float inv_ang_spec_simple = 1.0 / gmax(MIN_ANG, atan_spec_base);
+
+	const float atan_spec_rough = fast_atan_pos(((rough_sat * rough_sat) * inv_one_m_a) * ang_param_A);
+	const float u580 = ubuf_f(cb0, 145u);
+	const float u568 = ubuf_f(cb0, 142u);
+	float hist_f = sat(uintBitsToFloat(0x3e4ccccdu) * hist_len);
+	hist_f = fma(spec_hit - 1.0, u580 * hist_f, hist_f);
+
+	const float spec_cone_ang = gmin(HALF_PI, fma(atan_spec_rough, fma(-9.0, hist_f, 10.0), u568));
+	const float inv_ang_spec_cone = 1.0 / spec_cone_ang;
+	const float spec_lobe_scale = fma(uintBitsToFloat(0x3dcccccdu), hist_f, uintBitsToFloat(0x3f666666u));
+
+	const vec3 cpos = c_pm.xyz;
+	const vec3 V_dir = cpos * inversesqrt(fma(cpos.z, cpos.z, fma(cpos.y, cpos.y, cpos.x * cpos.x)));
+
+	float ang_param_B = u564;
+	if (u720 != 0u) {
+		const float m8 = texelFetch(image_3[8], ivec2(px_i, py_i), 0).x;
+		const float u644 = ubuf_f(cb0, 161u);
+		const float u652 = ubuf_f(cb0, 163u);
+		const float t8 = sat(u652 * sat(fma(-m8, u644, u644)));
+		ang_param_B = fma(t8, 1.0 - u564, u564);
+	}
+	ang_param_B = sat(ang_param_B);
+	const float atan_diff = fast_atan_pos((1.0 / (ONE_PLUS_EPS - ang_param_B)) * ang_param_B);
+	const float inv_ang_diff = 1.0 / gmax(MIN_ANG, atan_diff);
+
+	// Skip flags & plane-distance / material references (lines 883-943).
+	const float hist_m1 = hist_len - 1.0;
+	const float u624 = ubuf_f(cb0, 156u);
+	const float u628 = ubuf_f(cb0, 157u);
+	const uint u632 = uniform_buffers[0].d[cb0 + 158u];
+	const uint u636 = uniform_buffers[0].d[cb0 + 159u];
+	const float u504 = ubuf_f(cb0, 126u);
+	const float u512 = ubuf_f(cb0, 128u);
+
+	const bool skipA = (1u >= u636) || (inv_cvA < (u628 * sat(hist_m1 * (1.0 / u504))));
+	const bool skipB = (1u >= u632) || (inv_cvB < (u624 * sat(hist_m1 * (1.0 / u512))));
+
+	const bool use_view_cone = (uniform_buffers[0].d[cb0 + 176u] != 0u);
+	const float threshB = ubuf_f(cb0, 174u);
+	const float threshA = ubuf_f(cb0, 175u);
+	const float refA_f = flushf(gmax(threshA, c_pm.w));
+	const float refB_f = flushf(gmax(threshB, c_pm.w));
+
+	const float depth_factor = (flushf(ubuf_f(cb0, 165u)) == 0.0) ? abs(lin_d_signed) : 1.0;
+	const float plane_tol = ubuf_f(cb0, 140u) * depth_factor;
+	const vec3 pos_scaled = ubuf_f(cb0, 144u) * cpos;
+
+	// 3x3 bilateral accumulation (columns dx = -1, 0, +1; rows dy = -1, 0, +1).
+	vec4 accA = vec4(0.0);
+	vec4 accB = vec4(0.0);
+	float sumW_A = 0.0;
+	float sumW_B = 0.0;
+
+	for (int dx = -1; dx <= 1; ++dx) {
+		const int nx = px_i + dx;
+		const bool x_ok = (nx >= 0 && nx < width_i);
+		const uint nlx = uint(int(lx) + 2 + dx);
+		for (int dy = -1; dy <= 1; ++dy) {
+			const int ny = py_i + dy;
+			const bool in_bounds = x_ok && (ny >= 0 && ny < height_i);
+			const uint nidx = uint(int(ly) + 2 + dy) * 12u + nlx;
+
+			float wA;
+			float wB;
+			if (dx == 0 && dy == 0) {
+				const float w00 = in_bounds ? KW_CENTER : 0.0;
+				wA = skipA ? 1.0 : w00;
+				wB = skipB ? 1.0 : w00;
+			} else {
+				const float kw = (dx == 0 || dy == 0) ? KW_EDGE : KW_CORNER;
+				const vec4 npm = sh_pos_mat[nidx];
+				const vec4 nnr = sh_norm_rough[nidx];
+				const vec3 dp = npm.xyz - cpos;
+				const float plane_d = fma(dp.z, cnorm.z, fma(dp.y, cnorm.y, cnorm.x * dp.x));
+				const float w_base = (in_bounds && abs(plane_d) < plane_tol) ? kw : 0.0;
+
+				const float ndot = fma(nnr.z, cnorm.z, fma(nnr.y, cnorm.y, nnr.x * cnorm.x));
+				const float ang_n = sqrt(sat(1.0 - ndot));
+
+				// Diffuse bilateral weight (wB).
+				float tB;
+				if (use_view_cone) {
+					tB = sat(-fma(SQRT2, inv_ang_diff * ang_n, -1.0));
+				} else {
+					tB = sat(-fma(inv_ang_diff, SQRT2 * ang_n, -1.0));
+				}
+				const float wB_raw = (w_base * (tB * tB)) * fma(-2.0, tB, 3.0);
+				wB = (!skipB && flushf(gmax(threshB, npm.w)) == refB_f) ? wB_raw : 0.0;
+
+				// Specular bilateral weight (wA).
+				float wA_raw;
+				if (use_view_cone) {
+					const vec3 rel = npm.xyz + pos_scaled;
+					const float rel_len2 = fma(rel.z, rel.z, fma(rel.y, rel.y, rel.x * rel.x));
+					const float vdot = fma(rel.z, V_dir.z, fma(rel.y, V_dir.y, rel.x * V_dir.x)) * inversesqrt(rel_len2);
+					const float u_ang = sat(SQRT2 * (inv_ang_spec_cone * sqrt(sat(1.0 - gmin(ndot, vdot)))));
+					const float w_ang = sat(fma(spec_lobe_scale * ((-u_ang) * u_ang), fma(-2.0, u_ang, 3.0), 1.0));
+					const float tr = sat(-(abs(fma(inv_r_tol, nnr.w, neg_r_bias)) - 1.0));
+					wA_raw = ((w_base * w_ang) * (tr * tr)) * fma(-2.0, tr, 3.0);
+				} else {
+					const float tA = sat(-fma(inv_ang_spec_simple, SQRT2 * ang_n, -1.0));
+					wA_raw = (w_base * (tA * tA)) * fma(-2.0, tA, 3.0);
+				}
+				wA = (!skipA && flushf(gmax(threshA, npm.w)) == refA_f) ? wA_raw : 0.0;
+			}
+
+			accA = fma(sh_cA[nidx], vec4(wA), accA);
+			sumW_A += wA;
+			accB = fma(sh_cB[nidx], vec4(wB), accB);
+			sumW_B += wB;
+		}
+	}
+
+	// Normalize and recompute output variance in .a (lines 2194-2220).
+	const float inv_sumA = 1.0 / gmax(EPS_SUM, sumW_A);
+	const float inv_sumB = 1.0 / gmax(EPS_SUM, sumW_B);
+
+	vec4 outA = accA * inv_sumA;
+	vec4 outB = accB * inv_sumB;
+
+	const float lumA = luma3(outA.rgb);
+	const float lumB = luma3(outB.rgb);
+	outA.a = gmax(0.0, fma(lumA, -lumA, outA.a));
+	outB.a = gmax(0.0, fma(lumB, -lumB, outB.a));
+
+	imageStore(image_31[3], ivec2(px_i, py_i), clamp_f16_store4(outA));
+	imageStore(image_31[4], ivec2(px_i, py_i), clamp_f16_store4(outB));
+}

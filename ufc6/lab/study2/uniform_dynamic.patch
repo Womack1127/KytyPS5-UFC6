@@ -1,0 +1,228 @@
+--- a/src/graphics/shader/recompiler/ShaderRecompiler.cpp
++++ b/src/graphics/shader/recompiler/ShaderRecompiler.cpp
+@@ -553,12 +553,9 @@
+ 	return enabled;
+ }
+ 
+-bool ScalarClampOnly(uint64_t shader_hash, ShaderType stage) {
+-	// "1": every shader; "cs" / "vs" / "ps": that stage; else hash prefixes "a,b,...".
+-	static const std::string text = [] {
+-		const char* value = KYTY_GETENV("KYTY_SCALAR_CLAMP");
+-		return std::string(value != nullptr ? value : "0");
+-	}();
++// A per-shader switch's value: "1": every shader; "cs" / "vs" / "ps": that stage; else hash
++// prefixes "a,b,...".
++static bool ShaderSwitchSelects(const std::string& text, uint64_t shader_hash, ShaderType stage) {
+ 	if (text == "0") return false;
+ 	if (text == "1") return true;
+ 	if (text == "cs") return stage == ShaderType::Compute;
+@@ -575,6 +572,22 @@
+ 	return false;
+ }
+ 
++bool ScalarClampOnly(uint64_t shader_hash, ShaderType stage) {
++	static const std::string text = [] {
++		const char* value = KYTY_GETENV("KYTY_SCALAR_CLAMP");
++		return std::string(value != nullptr ? value : "0");
++	}();
++	return ShaderSwitchSelects(text, shader_hash, stage);
++}
++
++bool UniformDynamicReads(uint64_t shader_hash, ShaderType stage) {
++	static const std::string text = [] {
++		const char* value = KYTY_GETENV("KYTY_UNIFORM_DYNAMIC");
++		return std::string(value != nullptr ? value : "0");
++	}();
++	return ShaderSwitchSelects(text, shader_hash, stage);
++}
++
+ static std::atomic<bool> g_native_float16 {false};
+ 
+ void SetNativeFloat16(bool enabled) {
+--- a/src/graphics/shader/recompiler/ShaderRecompiler.h
++++ b/src/graphics/shader/recompiler/ShaderRecompiler.h
+@@ -87,6 +87,11 @@
+ // gets a black bar from his hair bun (2026-12-05, cause not found yet; not a 2 GiB binding, not an
+ // LDS race).
+ [[nodiscard]] bool ScalarClampOnly(uint64_t shader_hash, ShaderType stage);
++// KYTY_UNIFORM_DYNAMIC (with KYTY_UNIFORM_BUFFERS=1; values as KYTY_SCALAR_CLAMP): constant reads
++// at register (wave-uniform SGPR) offsets of read-only buffers also go through the uniform view
++// when the word is inside both the view and the storage range, else through the storage path as
++// before (IR::UniformDynamicRead, EmitReadConstBuffer). Off by default.
++[[nodiscard]] bool UniformDynamicReads(uint64_t shader_hash, ShaderType stage);
+ 
+ // A float bound for a 16-bit float format (half-float render targets, written storage images of
+ // 16-bit float formats) is clamped to the half range first, as the guest GPU's conversion (D3D's,
+--- a/src/graphics/shader/recompiler/ir/passes/BindingLayout.cpp
++++ b/src/graphics/shader/recompiler/ir/passes/BindingLayout.cpp
+@@ -69,6 +69,14 @@
+ 	           UniformBufferBytes - UniformBufferBaseSlack;
+ }
+ 
++bool UniformDynamicRead(const Program& program, const Inst& inst) {
++	if (inst.GetOpcode() != ValueOpcode::ReadConstBuffer) return false;
++	const auto& memory = program.memory_info.at(inst.Flags<MemoryFlags>().index);
++	return memory.kind == ResourceKind::ScalarBuffer && !memory.coherent &&
++	       !inst.Arg(1).Resolve().IsImmediate() &&
++	       UniformDynamicReads(program.shader_hash, program.stage);
++}
++
+ // KYTY_UNIFORM_MIXED=1: a buffer with other reads too (vector loads, constant reads at register
+ // offsets) also gets a uniform view; those reads keep the storage view of the same range. Off by
+ // default: with it, UFC 6's referee showed a black spike (fight 20261205_132218, warps on).
+@@ -100,7 +108,7 @@
+ 			     memory.kind != ResourceKind::IndirectBuffer)) {
+ 				continue;
+ 			}
+-			if (UniformViewRead(program, inst)) {
++			if (UniformViewRead(program, inst) || UniformDynamicRead(program, inst)) {
+ 				read[memory.resource] = true;
+ 			} else if (!mixed || memory.kind == ResourceKind::IndirectBuffer) {
+ 				other[memory.resource] = true;
+--- a/src/graphics/shader/recompiler/ir/passes/BindingLayout.h
++++ b/src/graphics/shader/recompiler/ir/passes/BindingLayout.h
+@@ -29,6 +29,9 @@
+ std::vector<uint32_t> ConstantOnlyBuffers(const Program& program);
+ // A constant read (ReadConstBuffer) at an immediate offset inside the uniform view.
+ bool UniformViewRead(const Program& program, const Inst& inst);
++// With KYTY_UNIFORM_DYNAMIC: a constant read at a register offset the uniform view serves when
++// the word is in range (a run-time check picks the view or the storage path).
++bool UniformDynamicRead(const Program& program, const Inst& inst);
+ 
+ const DescriptorBinding* FindBinding(const BindingLayout& layout, DescriptorBindingKind kind);
+ 
+--- a/src/graphics/shader/recompiler/backend/spirv/spirvEmitterMemory.cpp
++++ b/src/graphics/shader/recompiler/backend/spirv/spirvEmitterMemory.cpp
+@@ -3017,12 +3017,13 @@
+ 	if (mem.offset >= 4u) {
+ 		index = Binary(state, spv::OpIAdd, TypeU32(state), index, ConstantU32(state, mem.offset >> 2u));
+ 	}
+-	if (const auto* uniform =
+-	        IR::FindBinding(state.program.bindings, IR::DescriptorBindingKind::UniformBuffers);
+-	    uniform != nullptr && IR::UniformViewRead(state.program, inst) &&
+-	    std::ranges::find(uniform->resources, mem.resource) != uniform->resources.end()) {
+-		// The constant cache: the uniform view starts where the storage view does (both aligned
+-		// alike, see NativeStorageBuffer), and the device bounds checks it (robustBufferAccess2).
++	const auto* uniform =
++	    IR::FindBinding(state.program.bindings, IR::DescriptorBindingKind::UniformBuffers);
++	const bool uniform_view = uniform != nullptr &&
++	                          std::ranges::find(uniform->resources, mem.resource) != uniform->resources.end();
++	// The constant cache: the uniform view starts where the storage view does (both aligned
++	// alike, see NativeStorageBuffer), and the device bounds checks it (robustBufferAccess2).
++	const auto uniform_load = [&]() {
+ 		const auto byte_offset = state.memory_byte_offsets[ResourceForDescriptor(
+ 		    state, IR::DescriptorBindingKind::Buffers, mem.resource)];
+ 		const auto element = Binary(
+@@ -3035,51 +3036,72 @@
+ 		    ConstantU32(state, ResourceForDescriptor(state, IR::DescriptorBindingKind::UniformBuffers,
+ 		                                             mem.resource)),
+ 		    ConstantU32(state, 0), element);
+-		ctx.Define(inst, EmitNative<spv::OpLoad, IR::Type::U32>(state, pointer));
++		return std::pair {element, EmitNative<spv::OpLoad, IR::Type::U32>(state, pointer)};
++	};
++	if (uniform_view && IR::UniformViewRead(state.program, inst)) {
++		ctx.Define(inst, uniform_load().second);
+ 		return;
+ 	}
+ 	const auto access    = PrepareMemoryResourceAccess(state, mem);
+-	// Scalar buffer addressing aligns the base and each offset independently.
+-	auto element = Binary(
+-	    state, spv::OpIAdd, TypeU32(state), index,
+-	    Binary(state, spv::OpShiftRightLogical, TypeU32(state), access.byte_offset, ConstantU32(state, 2)));
+-	auto condition = EmitWordAccessInBounds(state, access, element);
+-	if (HardwareStorageBufferBounds() && !access.physical) {
+-		// SOFFSET and the immediate are aligned and added without wrapping, so an offset carry
+-		// past 4 GiB gives an element of 2^30 or more. Hardware bounds check the element's byte
+-		// offset plus size in 32 bits, which would wrap back into the buffer: clamp those to the
+-		// cap, which no binding reaches (robustBufferAccess2 then reads zero). The clamp alone
+-		// should suffice: a compare and select around it kept both values live (UFC 6 shadow resolve
+-		// 0df40019: 110 -> 106 registers, code -6%), but only with KYTY_SCALAR_CLAMP (see
+-		// ScalarClampOnly: the clamp alone gives UFC 6's referee a black bar).
+-		// KYTY_SCALAR_CLAMP_LEN=1 (diagnostic, with KYTY_SCALAR_CLAMP): the clamp-only form clamps to
+-		// the binding's own length, one element past its end, instead of the cap.
+-		static const bool clamp_length = [] {
+-			const char* text = KYTY_GETENV("KYTY_SCALAR_CLAMP_LEN");
+-			return text != nullptr && text[0] == '1';
+-		}();
+-		const bool clamp_only = ScalarClampOnly(state.program.shader_hash, state.program.stage);
+-		if (!clamp_only) {
+-			const auto below = Binary(state, spv::OpULessThan, TypeBool(state), element,
+-			                          ConstantU32(state, HardwareBoundsByteCap / 4u));
+-			condition = condition == ConstantBool(state, true) ? below
+-			                                                   : AndCondition(state, condition, below);
++	const auto storage_load = [&]() {
++		// Scalar buffer addressing aligns the base and each offset independently.
++		auto element = Binary(
++		    state, spv::OpIAdd, TypeU32(state), index,
++		    Binary(state, spv::OpShiftRightLogical, TypeU32(state), access.byte_offset, ConstantU32(state, 2)));
++		auto condition = EmitWordAccessInBounds(state, access, element);
++		if (HardwareStorageBufferBounds() && !access.physical) {
++			// SOFFSET and the immediate are aligned and added without wrapping, so an offset carry
++			// past 4 GiB gives an element of 2^30 or more. Hardware bounds check the element's byte
++			// offset plus size in 32 bits, which would wrap back into the buffer: clamp those to the
++			// cap, which no binding reaches (robustBufferAccess2 then reads zero). The clamp alone
++			// should suffice: a compare and select around it kept both values live (UFC 6 shadow resolve
++			// 0df40019: 110 -> 106 registers, code -6%), but only with KYTY_SCALAR_CLAMP (see
++			// ScalarClampOnly: the clamp alone gives UFC 6's referee a black bar).
++			// KYTY_SCALAR_CLAMP_LEN=1 (diagnostic, with KYTY_SCALAR_CLAMP): the clamp-only form clamps to
++			// the binding's own length, one element past its end, instead of the cap.
++			static const bool clamp_length = [] {
++				const char* text = KYTY_GETENV("KYTY_SCALAR_CLAMP_LEN");
++				return text != nullptr && text[0] == '1';
++			}();
++			const bool clamp_only = ScalarClampOnly(state.program.shader_hash, state.program.stage);
++			if (!clamp_only) {
++				const auto below = Binary(state, spv::OpULessThan, TypeBool(state), element,
++				                          ConstantU32(state, HardwareBoundsByteCap / 4u));
++				condition = condition == ConstantBool(state, true) ? below
++				                                                   : AndCondition(state, condition, below);
++			}
++			element = EmitGlsl<GLSLstd450UMin, IR::Type::U32>(
++			    state, element,
++			    clamp_only && clamp_length && access.length != 0 ? access.length
++			                                                     : ConstantU32(state, HardwareBoundsByteCap / 4u));
+ 		}
+-		element = EmitGlsl<GLSLstd450UMin, IR::Type::U32>(
+-		    state, element,
+-		    clamp_only && clamp_length && access.length != 0 ? access.length
+-		                                                     : ConstantU32(state, HardwareBoundsByteCap / 4u));
++		return LoadElementOrZero(state, access, condition, element, [&](uint32_t target) {
++			           if (access.physical) {
++				           const auto value = state.builder.AllocateId();
++				           EmitBufferElementLoad(state, TypeU32(state), value,
++				                                 EmitMemoryElementPointer(state, access, target), access);
++				           return value;
++			           }
++			           return EmitNative<spv::OpLoad, IR::Type::U32>(
++			               state, EmitMemoryElementPointer(state, access, target));
++		           });
++	};
++	if (uniform_view && IR::UniformDynamicRead(state.program, inst)) {
++		// A register offset: the uniform view only when the word is inside both the storage range
++		// (the guest's bound, ArrayLength in whole dwords) and the view's first 64 KiB; anything
++		// else takes the storage path above, unchanged, so out-of-range words read zero exactly as
++		// there (the view's own bounds check is never relied on, see UniformView's 16-byte note).
++		const auto [element, value] = uniform_load();
++		const auto in_view = Binary(
++		    state, spv::OpULessThan, TypeBool(state), element,
++		    EmitGlsl<GLSLstd450UMin, IR::Type::U32>(state, access.length,
++		                                             ConstantU32(state, IR::UniformBufferBytes / 4u)));
++		ctx.Define(inst, EmitValueOrDefaultIfCondition(
++		                     state, Unary(state, spv::OpLogicalNot, TypeBool(state), in_view),
++		                     TypeU32(state), value, storage_load));
++		return;
+ 	}
+-	ctx.Define(inst, LoadElementOrZero(state, access, condition, element, [&](uint32_t target) {
+-		           if (access.physical) {
+-			           const auto value = state.builder.AllocateId();
+-			           EmitBufferElementLoad(state, TypeU32(state), value,
+-			                                 EmitMemoryElementPointer(state, access, target), access);
+-			           return value;
+-		           }
+-		           return EmitNative<spv::OpLoad, IR::Type::U32>(
+-		               state, EmitMemoryElementPointer(state, access, target));
+-	           }));
++	ctx.Define(inst, storage_load());
+ }
+ 
+ void EmitLoadMemory(ValueEmitContext& ctx, const IR::Inst& inst) {
