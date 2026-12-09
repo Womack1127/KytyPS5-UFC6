@@ -3,9 +3,13 @@
 #include <algorithm>
 #include <array>
 #include <bit>
+#include <cctype>
 #include <cstdint>
+#include <cstdio>
+#include <cstdlib>
 #include <limits>
 #include <type_traits>
+#include <unordered_map>
 #include <xxhash.h>
 
 namespace Libs::Graphics::ShaderPrecompile {
@@ -444,7 +448,7 @@ std::vector<PermutationRecord> ReadJournal(const std::filesystem::path& path, st
 	return records;
 }
 
-bool Journal::Append(const PermutationRecord& record) {
+bool Journal::Append(const PermutationRecord& record, bool flush) {
 	if (!IsOpen() || m_count >= MaxRecords) return false;
 	std::vector<uint8_t> body;
 	if (!Encode(record, body)) return false;
@@ -457,15 +461,27 @@ bool Journal::Append(const PermutationRecord& record) {
 		Close();
 		return false;
 	}
-	// Preserve complete records across a later crash. On an I/O failure stop appending; the
-	// next Open can repair the tail instead of splicing subsequent records into damaged data.
+	if (flush) {
+		// Preserve complete records across a later crash. On an I/O failure stop appending; the
+		// next Open can repair the tail instead of splicing subsequent records into damaged data.
+		m_out.flush();
+		if (!m_out) {
+			Close();
+			return false;
+		}
+	}
+	m_bytes += bytes;
+	++m_count;
+	return true;
+}
+
+bool Journal::Flush() {
+	if (!IsOpen()) return false;
 	m_out.flush();
 	if (!m_out) {
 		Close();
 		return false;
 	}
-	m_bytes += bytes;
-	++m_count;
 	return true;
 }
 
@@ -474,6 +490,376 @@ void Journal::Close() {
 		m_out.flush();
 		m_out.close();
 	}
+}
+
+std::string Digest128Hex(std::span<const uint8_t> data) {
+	uint64_t h1 = 0xCBF29CE484222325ull;
+	uint64_t h2 = 0x9E3779B97F4A7C15ull ^ static_cast<uint64_t>(data.size());
+	for (const uint8_t b: data) {
+		h1 = (h1 ^ b) * 0x100000001B3ull;
+		h2 = ((h2 ^ static_cast<uint8_t>(b + 0x51u)) * 0x9E3779B185EBCA87ull) ^ (h2 >> 29u);
+	}
+	char buf[33];
+	std::snprintf(buf, sizeof(buf), "%016llx%016llx", static_cast<unsigned long long>(h1),
+	              static_cast<unsigned long long>(h2));
+	return std::string(buf, 32);
+}
+
+namespace {
+
+bool Base64Decode(std::string_view in, std::vector<uint8_t>& out) {
+	out.clear();
+	out.reserve((in.size() * 3u) / 4u);
+	auto val = [](unsigned char c) -> int {
+		if (c >= 'A' && c <= 'Z') return c - 'A';
+		if (c >= 'a' && c <= 'z') return c - 'a' + 26;
+		if (c >= '0' && c <= '9') return c - '0' + 52;
+		if (c == '+') return 62;
+		if (c == '/') return 63;
+		return -1;
+	};
+	uint32_t acc = 0;
+	int      bits = -8;
+	for (const unsigned char c: in) {
+		if (c == '=' || std::isspace(c)) continue;
+		const int d = val(c);
+		if (d < 0) return false;
+		acc = (acc << 6u) | static_cast<uint32_t>(d);
+		bits += 6;
+		if (bits >= 0) {
+			out.push_back(static_cast<uint8_t>((acc >> static_cast<uint32_t>(bits)) & 0xFFu));
+			bits -= 8;
+		}
+	}
+	return true;
+}
+
+bool IsSafeRelativePath(std::string_view rel) {
+	if (rel.empty() || rel.front() == '/' || rel.front() == '\\') return false;
+	if (rel.size() >= 2u && rel[1] == ':') return false;
+	const std::filesystem::path p(rel);
+	if (p.is_absolute()) return false;
+	for (const auto& part: p) {
+		if (part == "..") return false;
+	}
+	return true;
+}
+
+// Minimal strict JSON scanner for shader_map.json (objects, arrays, strings, uint64).
+struct JsonCursor {
+	std::string_view src;
+	size_t           pos = 0;
+	bool             ok  = true;
+
+	void SkipWs() {
+		while (pos < src.size() && std::isspace(static_cast<unsigned char>(src[pos]))) ++pos;
+	}
+	bool Consume(char c) {
+		SkipWs();
+		if (pos >= src.size() || src[pos] != c) {
+			ok = false;
+			return false;
+		}
+		++pos;
+		return true;
+	}
+	bool Peek(char c) {
+		SkipWs();
+		return pos < src.size() && src[pos] == c;
+	}
+	bool ReadString(std::string& out) {
+		out.clear();
+		if (!Consume('"')) return false;
+		while (pos < src.size()) {
+			const char c = src[pos++];
+			if (c == '"') return true;
+			if (c == '\\') {
+				if (pos >= src.size()) { ok = false; return false; }
+				const char esc = src[pos++];
+				switch (esc) {
+					case '"': case '\\': case '/': out.push_back(esc); break;
+					case 'b': out.push_back('\b'); break;
+					case 'f': out.push_back('\f'); break;
+					case 'n': out.push_back('\n'); break;
+					case 'r': out.push_back('\r'); break;
+					case 't': out.push_back('\t'); break;
+					default: ok = false; return false;
+				}
+			} else {
+				out.push_back(c);
+			}
+		}
+		ok = false;
+		return false;
+	}
+	bool ReadUint64(uint64_t& out) {
+		SkipWs();
+		if (pos >= src.size() || !std::isdigit(static_cast<unsigned char>(src[pos]))) {
+			ok = false;
+			return false;
+		}
+		uint64_t v = 0;
+		while (pos < src.size() && std::isdigit(static_cast<unsigned char>(src[pos]))) {
+			v = v * 10u + static_cast<uint64_t>(src[pos++] - '0');
+		}
+		out = v;
+		return true;
+	}
+	bool SkipValue() {
+		SkipWs();
+		if (pos >= src.size()) { ok = false; return false; }
+		const char c = src[pos];
+		if (c == '"') { std::string tmp; return ReadString(tmp); }
+		if (c == '{') {
+			++pos;
+			if (Peek('}')) return Consume('}');
+			for (;;) {
+				std::string k;
+				if (!ReadString(k) || !Consume(':') || !SkipValue()) return false;
+				if (Peek(',')) { Consume(','); continue; }
+				return Consume('}');
+			}
+		}
+		if (c == '[') {
+			++pos;
+			if (Peek(']')) return Consume(']');
+			for (;;) {
+				if (!SkipValue()) return false;
+				if (Peek(',')) { Consume(','); continue; }
+				return Consume(']');
+			}
+		}
+		while (pos < src.size() && src[pos] != ',' && src[pos] != '}' && src[pos] != ']' &&
+		       !std::isspace(static_cast<unsigned char>(src[pos]))) {
+			++pos;
+		}
+		return true;
+	}
+};
+
+struct MapBlobLoc {
+	std::string                               file;
+	uint64_t                                  size = 0;
+	std::vector<std::pair<uint64_t, uint64_t>> segments;
+};
+
+struct MapRecordEntry {
+	uint64_t    shader_hash           = 0;
+	uint32_t    stage                 = 0;
+	uint32_t    push_data_start_dword = 0;
+	uint32_t    user_data_base        = 0;
+	uint32_t    user_data_count       = 0;
+	uint32_t    wave_size             = 64;
+	std::string code_digest;
+	uint32_t    code_size             = 0;
+	std::string back_code_digest;
+	uint32_t    back_code_size        = 0;
+	std::string meta_b64;
+};
+
+} // namespace
+
+std::vector<PermutationRecord> RebuildJournalFromMap(const std::filesystem::path& map_path,
+                                                     const std::filesystem::path& game_root,
+                                                     MapRebuildStats*             stats) {
+	MapRebuildStats                local_stats {};
+	std::vector<PermutationRecord> result;
+	auto                           finish = [&] {
+		if (stats != nullptr) *stats = local_stats;
+		return result;
+	};
+	if (map_path.empty() || game_root.empty()) return finish();
+	std::ifstream in(map_path, std::ios::binary);
+	if (!in) return finish();
+	std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+	if (text.empty()) return finish();
+
+	uint64_t                                   format_version  = 0;
+	uint64_t                                   journal_version = 0;
+	std::unordered_map<std::string, MapBlobLoc> blob_locs;
+	std::vector<MapRecordEntry>                 entries;
+
+	JsonCursor cur {text};
+	if (!cur.Consume('{')) return finish();
+	while (cur.ok && !cur.Peek('}')) {
+		std::string key;
+		if (!cur.ReadString(key) || !cur.Consume(':')) return finish();
+		if (key == "format_version") {
+			cur.ReadUint64(format_version);
+		} else if (key == "journal_version") {
+			cur.ReadUint64(journal_version);
+		} else if (key == "blobs") {
+			if (!cur.Consume('{')) return finish();
+			while (cur.ok && !cur.Peek('}')) {
+				std::string digest;
+				if (!cur.ReadString(digest) || !cur.Consume(':') || !cur.Consume('{')) return finish();
+				MapBlobLoc loc {};
+				while (cur.ok && !cur.Peek('}')) {
+					std::string fk;
+					if (!cur.ReadString(fk) || !cur.Consume(':')) return finish();
+					if (fk == "file") {
+						cur.ReadString(loc.file);
+					} else if (fk == "size") {
+						cur.ReadUint64(loc.size);
+					} else if (fk == "segments") {
+						if (!cur.Consume('[')) return finish();
+						while (cur.ok && !cur.Peek(']')) {
+							uint64_t off = 0, len = 0;
+							if (!cur.Consume('[') || !cur.ReadUint64(off) || !cur.Consume(',') ||
+							    !cur.ReadUint64(len) || !cur.Consume(']'))
+								return finish();
+							loc.segments.emplace_back(off, len);
+							if (cur.Peek(',')) cur.Consume(',');
+						}
+						cur.Consume(']');
+					} else {
+						cur.SkipValue();
+					}
+					if (cur.Peek(',')) cur.Consume(',');
+				}
+				cur.Consume('}');
+				blob_locs.emplace(std::move(digest), std::move(loc));
+				if (cur.Peek(',')) cur.Consume(',');
+			}
+			cur.Consume('}');
+		} else if (key == "records") {
+			if (!cur.Consume('[')) return finish();
+			while (cur.ok && !cur.Peek(']') && entries.size() < MaxRecords) {
+				if (!cur.Consume('{')) return finish();
+				MapRecordEntry rec {};
+				while (cur.ok && !cur.Peek('}')) {
+					std::string rk;
+					if (!cur.ReadString(rk) || !cur.Consume(':')) return finish();
+					uint64_t num = 0;
+					std::string str;
+					if (rk == "shader_hash") {
+						if (cur.ReadString(str)) rec.shader_hash = std::strtoull(str.c_str(), nullptr, 16);
+					} else if (rk == "stage") {
+						if (cur.ReadUint64(num)) rec.stage = static_cast<uint32_t>(num);
+					} else if (rk == "push_data_start_dword") {
+						if (cur.ReadUint64(num)) rec.push_data_start_dword = static_cast<uint32_t>(num);
+					} else if (rk == "user_data_base") {
+						if (cur.ReadUint64(num)) rec.user_data_base = static_cast<uint32_t>(num);
+					} else if (rk == "user_data_count") {
+						if (cur.ReadUint64(num)) rec.user_data_count = static_cast<uint32_t>(num);
+					} else if (rk == "wave_size") {
+						if (cur.ReadUint64(num)) rec.wave_size = static_cast<uint32_t>(num);
+					} else if (rk == "code_digest") {
+						cur.ReadString(rec.code_digest);
+					} else if (rk == "code_size") {
+						if (cur.ReadUint64(num)) rec.code_size = static_cast<uint32_t>(num);
+					} else if (rk == "back_code_digest") {
+						cur.ReadString(rec.back_code_digest);
+					} else if (rk == "back_code_size") {
+						if (cur.ReadUint64(num)) rec.back_code_size = static_cast<uint32_t>(num);
+					} else if (rk == "meta_b64") {
+						cur.ReadString(rec.meta_b64);
+					} else {
+						cur.SkipValue();
+					}
+					if (cur.Peek(',')) cur.Consume(',');
+				}
+				cur.Consume('}');
+				entries.push_back(std::move(rec));
+				if (cur.Peek(',')) cur.Consume(',');
+			}
+			cur.Consume(']');
+		} else {
+			cur.SkipValue();
+		}
+		if (cur.Peek(',')) cur.Consume(',');
+	}
+	if (!cur.ok || format_version != 1u || journal_version != FormatVersion) return finish();
+
+	local_stats.total_blobs   = static_cast<uint32_t>(blob_locs.size());
+	local_stats.total_records = static_cast<uint32_t>(entries.size());
+
+	// Read and digest-verify every unique blob once from the user's own game files.
+	std::unordered_map<std::string, std::vector<uint8_t>> verified;
+	verified.reserve(blob_locs.size());
+	std::unordered_map<std::string, std::ifstream> open_files;
+	for (const auto& [digest, loc]: blob_locs) {
+		if (loc.size == 0 || (loc.size % 4u) != 0 || loc.size > uint64_t {MaxCodeWords} * 4u ||
+		    loc.segments.empty() || !IsSafeRelativePath(loc.file)) {
+			++local_stats.failed_blobs;
+			continue;
+		}
+		auto& f = open_files[loc.file];
+		if (!f.is_open()) {
+			f.open(game_root / std::filesystem::path(loc.file), std::ios::binary);
+		}
+		if (!f.is_open()) {
+			++local_stats.failed_blobs;
+			continue;
+		}
+		std::vector<uint8_t> buf;
+		buf.reserve(static_cast<size_t>(loc.size));
+		bool seg_ok = true;
+		for (const auto& [off, len]: loc.segments) {
+			if (len == 0 || buf.size() + len > loc.size) { seg_ok = false; break; }
+			const size_t prev = buf.size();
+			buf.resize(prev + static_cast<size_t>(len));
+			f.clear();
+			f.seekg(static_cast<std::streamoff>(off), std::ios::beg);
+			f.read(reinterpret_cast<char*>(buf.data() + prev), static_cast<std::streamsize>(len));
+			if (!f || static_cast<uint64_t>(f.gcount()) != len) { seg_ok = false; break; }
+		}
+		if (!seg_ok || buf.size() != loc.size || Digest128Hex(buf) != digest) {
+			++local_stats.failed_blobs;
+			continue;
+		}
+		++local_stats.verified_blobs;
+		verified.emplace(digest, std::move(buf));
+	}
+
+	result.reserve(entries.size());
+	for (const auto& e: entries) {
+		const auto code_it = verified.find(e.code_digest);
+		if (code_it == verified.end() || code_it->second.size() != e.code_size) {
+			++local_stats.skipped_records;
+			continue;
+		}
+		const std::vector<uint8_t>* back_ptr = nullptr;
+		if (!e.back_code_digest.empty()) {
+			const auto back_it = verified.find(e.back_code_digest);
+			if (back_it == verified.end() || back_it->second.size() != e.back_code_size) {
+				++local_stats.skipped_records;
+				continue;
+			}
+			back_ptr = &back_it->second;
+		}
+		std::vector<uint8_t> meta;
+		if (!Base64Decode(e.meta_b64, meta)) {
+			++local_stats.skipped_records;
+			continue;
+		}
+		// Reassemble v10 record body and validate through the canonical Decode() path.
+		Encoder body;
+		body.Word(e.stage);
+		body.Wide(e.shader_hash);
+		body.Word(e.push_data_start_dword);
+		body.Word(e.user_data_base);
+		body.Word(e.user_data_count);
+		body.Word(e.wave_size);
+		body.Word(static_cast<uint32_t>(code_it->second.size() / 4u));
+		body.bytes.insert(body.bytes.end(), code_it->second.begin(), code_it->second.end());
+		if (back_ptr != nullptr) {
+			body.Word(static_cast<uint32_t>(back_ptr->size() / 4u));
+			body.bytes.insert(body.bytes.end(), back_ptr->begin(), back_ptr->end());
+		} else {
+			body.Word(0u);
+		}
+		body.bytes.insert(body.bytes.end(), meta.begin(), meta.end());
+
+		PermutationRecord record;
+		if (!Decode(body.bytes, record)) {
+			++local_stats.skipped_records;
+			continue;
+		}
+		result.push_back(std::move(record));
+		++local_stats.rebuilt_records;
+	}
+	return finish();
 }
 
 } // namespace Libs::Graphics::ShaderPrecompile

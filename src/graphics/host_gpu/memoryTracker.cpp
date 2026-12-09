@@ -67,7 +67,8 @@ RegionManager* MemoryTracker::GetOrCreateRegion(uint64_t index) {
 	}
 	auto  manager = std::make_unique<RegionManager>(m_page_manager, index * TRACKER_REGION_SIZE,
 	                                                m_bda_hints[index / 64],
-	                                                m_bda_summary[index / 64 / 64], m_armed_pages);
+	                                                m_bda_summary[index / 64 / 64], m_armed_pages,
+	                                                m_cpu_dirty_gen);
 	auto* ptr     = manager.get();
 	m_region_storage.push_back(std::move(manager));
 	// New managers start entirely dirty. Publish the hint before the pointer; a consumer

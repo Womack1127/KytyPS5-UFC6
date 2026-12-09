@@ -342,6 +342,17 @@ private:
 	// Asynchronous pipelines: draws skipped so far for each pipeline whose parts are compiling.
 	std::unordered_map<GraphicsPipelineKey, uint32_t, GraphicsPipelineKeyHash> m_deferred_draws;
 	std::unordered_map<uint64_t, std::unique_ptr<Pipeline>> m_compute_pipelines;
+	// KYTY_COMPUTE_FAST_PATH: m_compute_pipelines entries by id, read without m_mutex by the GPU
+	// thread and written under it; and the last key inserted into m_compute_sources.
+	struct ComputePipelineFastEntry {
+		uint64_t  id       = 0;
+		Pipeline* pipeline = nullptr;
+	};
+	static constexpr size_t ComputePipelineFastSize = 512;
+	std::array<ComputePipelineFastEntry, ComputePipelineFastSize> m_compute_pipeline_fast {};
+	uint64_t  m_last_compute_source_key = 0;
+	Pipeline* FastComputePipeline(uint64_t id);
+	void      RememberComputePipeline(uint64_t id, Pipeline* pipeline);
 	Common::Mutex m_mutex;
 	std::jthread                                            m_precompile_thread;
 	std::mutex                                              m_precompile_join_mutex;
@@ -353,7 +364,8 @@ private:
 	void InitializeShaderPrecompile();
 	void InstallOptimizedPipeline(Pipeline& pipeline, CommandBuffer& command);
 	void WaitForPrecompile();
-	void ReplayPrecompiled(std::vector<ShaderPrecompile::PermutationRecord> records, bool carried);
+	void ReplayPrecompiled(std::vector<ShaderPrecompile::PermutationRecord> records, bool carried,
+	                       bool from_map = false);
 	// Makes the layouts of `program`'s compute pipeline and queues its compile on m_compute_queue,
 	// unless it is built or queued already. m_mutex must be held. Returns whether it queued one.
 	bool StartComputeBuild(const ShaderComputeInputInfo& input_info, const ShaderProgram& program,

@@ -32,9 +32,17 @@ HOW TO PLAY
 
 You need your own legally dumped copy of UFC 6 (PPSA23566, version 01.006.000). No game files are included.
 
+FIRST LAUNCH
+The first launch prepares the game's shaders from your own game files (shader_map.json says where they are;
+it holds no game code) and builds the graphics pipelines as they come up, so it can stutter for a while.
+The picture stays correct. From the second launch on, everything comes from the cache and runs smoothly.
+
 PS5 PRO + DLSS (optional, NVIDIA RTX)
 PS5 Pro mode upscales with NVIDIA DLSS. Put nvngx_dlss.dll in the "dlss" folder next to the launcher
 (PORTHEON users: it is found automatically). Then turn on Settings > Graphics > Upscaling / PS5 Pro.
+
+AMD GPUS
+The optimized shaders now load on AMD GPUs too (tested in replay on RDNA2 integrated graphics only).
 
 CHEATS
 Cheats live in the Cheats folder in the left menu. All of them are off until you turn them on.
@@ -81,6 +89,7 @@ def main():
         "libwinpthread-1.dll": ROOT / "run" / "libwinpthread-1.dll",
         "portheon-patch.json": ROOT / "run" / "portheon-patch.json",
         "LICENSE.txt": ROOT / "src" / "LICENSE",
+        "shader_map.json": ROOT / "lab" / "shadermap" / "shader_map.json",   # code-free: offsets + digests only
     }
     files.update({d: Path(CRT[-1]) / d for d in CRT_DLLS})
     for dst, src in files.items():
@@ -92,8 +101,10 @@ def main():
                       exe.read_bytes())
     exe.write_bytes(data)
     print(f"engine: {n} build paths anonymized")
-    spv = sorted((ROOT / "lab" / "study5" / "replace").glob("*.spv"))
-    for f in spv:
+    # study5 set + AMD _iface_ copies with .meta (required_subgroup / wave-agnostic); NVIDIA loads the same 58 as before
+    rep = ROOT / "lab" / "amd-audit" / "replace-amd3"
+    spv = sorted(rep.glob("*.spv"))
+    for f in spv + sorted(rep.glob("*.meta")):
         shutil.copy2(f, out / "shaders" / f.name)
     (out / "dlss" / "PUT nvngx_dlss.dll HERE.txt").write_bytes(
         b"Copy NVIDIA's nvngx_dlss.dll into this folder to use PS5 Pro + DLSS (RTX graphics cards).\r\n")

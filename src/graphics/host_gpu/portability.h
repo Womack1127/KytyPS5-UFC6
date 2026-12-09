@@ -67,9 +67,9 @@ void Init(const GraphicContext&                            graphics,
 // Parses an optional sidecar manifest (<stem>.meta) and checks whether the replacement shader
 // is safe to run on the active GPU. Sets `reason` on rejection.
 [[nodiscard]] bool ParseReplacementMeta(const std::string& meta_path, ReplacementMeta& out);
-// compute: the replacement is a compute shader, whose pipeline can request meta.required_subgroup.
+// compute/fragment: whether the stage's pipeline can request meta.required_subgroup.
 [[nodiscard]] bool ReplacementCompatible(const ReplacementMeta& meta, std::string* reason = nullptr,
-                                         bool compute = false);
+                                         bool compute = false, bool fragment = false);
 
 } // namespace Libs::Graphics::Portability
 

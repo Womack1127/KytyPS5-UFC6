@@ -24,28 +24,50 @@ constexpr uint32_t kVendorIntel  = 0x8086u;
 
 constexpr uint64_t kRebarMinBytes = 1024ull * 1024ull * 1024ull; // 1 GiB DEVICE_LOCAL|HOST_VISIBLE
 
+enum class Tier : uint8_t {
+	Default,
+	Safe,
+	Aggressive,
+};
+
 struct SwitchSpec {
 	Switch      sw;
 	const char* env_name;
 	const char* short_name;
 	Policy      policy;
+	bool        safe_tier; // Spec-correct Vulkan barrier narrowing safe on AMD/Intel.
 };
 
 constexpr std::array<SwitchSpec, static_cast<size_t>(Switch::Count)> kSpecs {{
-    {Switch::StagingDevice,         "KYTY_STAGING_DEVICE",         "STAGING_DEVICE",          Policy::Capability},
-    {Switch::GlobalBarrierLite,     "KYTY_GLOBAL_BARRIER_LITE",    "GLOBAL_BARRIER_LITE",     Policy::NvidiaOnly},
-    {Switch::ShaderBarrierNarrow,   "KYTY_SHADER_BARRIER_NARROW",  "SHADER_BARRIER_NARROW",   Policy::NvidiaOnly},
-    {Switch::ComputeChain,          "KYTY_COMPUTE_CHAIN",          "COMPUTE_CHAIN",           Policy::NvidiaOnly},
-    {Switch::ChainDeps,             "KYTY_CHAIN_DEPS",             "CHAIN_DEPS",              Policy::NvidiaOnly},
-    {Switch::ChainImageSkip,        "KYTY_CHAIN_IMAGE_SKIP",       "CHAIN_IMAGE_SKIP",        Policy::NvidiaOnly},
-    {Switch::IndirectInChain,       "KYTY_INDIRECT_IN_CHAIN",      "INDIRECT_IN_CHAIN",       Policy::NvidiaOnly},
-    {Switch::ThreadCountMerge,      "KYTY_THREADCOUNT_MERGE",      "THREADCOUNT_MERGE",       Policy::NvidiaOnly},
-    {Switch::LaterAccess,           "KYTY_LATER_ACCESS",           "LATER_ACCESS",            Policy::NvidiaOnly},
-    {Switch::UploadBatchNarrow,     "KYTY_UPLOAD_BATCH_NARROW",    "UPLOAD_BATCH_NARROW",     Policy::NvidiaOnly},
-    {Switch::FillBatchNarrow,       "KYTY_FILL_BATCH_NARROW",      "FILL_BATCH_NARROW",       Policy::NvidiaOnly},
-    {Switch::UpscalerBarrierNarrow, "KYTY_UPSCALER_BARRIER_NARROW","UPSCALER_BARRIER_NARROW", Policy::NvidiaOnly},
-    {Switch::TilerBarrierNarrow,    "KYTY_TILER_BARRIER_NARROW",   "TILER_BARRIER_NARROW",    Policy::NvidiaOnly},
+    {Switch::StagingDevice,         "KYTY_STAGING_DEVICE",         "STAGING_DEVICE",          Policy::Capability, true},
+    {Switch::GlobalBarrierLite,     "KYTY_GLOBAL_BARRIER_LITE",    "GLOBAL_BARRIER_LITE",     Policy::NvidiaOnly, true},
+    {Switch::ShaderBarrierNarrow,   "KYTY_SHADER_BARRIER_NARROW",  "SHADER_BARRIER_NARROW",   Policy::NvidiaOnly, true},
+    {Switch::ComputeChain,          "KYTY_COMPUTE_CHAIN",          "COMPUTE_CHAIN",           Policy::NvidiaOnly, false},
+    {Switch::ChainDeps,             "KYTY_CHAIN_DEPS",             "CHAIN_DEPS",              Policy::NvidiaOnly, false},
+    {Switch::ChainImageSkip,        "KYTY_CHAIN_IMAGE_SKIP",       "CHAIN_IMAGE_SKIP",        Policy::NvidiaOnly, false},
+    {Switch::IndirectInChain,       "KYTY_INDIRECT_IN_CHAIN",      "INDIRECT_IN_CHAIN",       Policy::NvidiaOnly, false},
+    {Switch::ThreadCountMerge,      "KYTY_THREADCOUNT_MERGE",      "THREADCOUNT_MERGE",       Policy::NvidiaOnly, false},
+    {Switch::LaterAccess,           "KYTY_LATER_ACCESS",           "LATER_ACCESS",            Policy::NvidiaOnly, false},
+    {Switch::UploadBatchNarrow,     "KYTY_UPLOAD_BATCH_NARROW",    "UPLOAD_BATCH_NARROW",     Policy::NvidiaOnly, true},
+    {Switch::FillBatchNarrow,       "KYTY_FILL_BATCH_NARROW",      "FILL_BATCH_NARROW",       Policy::NvidiaOnly, true},
+    {Switch::UpscalerBarrierNarrow, "KYTY_UPSCALER_BARRIER_NARROW","UPSCALER_BARRIER_NARROW", Policy::NvidiaOnly, true},
+    {Switch::TilerBarrierNarrow,    "KYTY_TILER_BARRIER_NARROW",   "TILER_BARRIER_NARROW",    Policy::NvidiaOnly, true},
 }};
+
+Tier ParseTier(const char* text) noexcept {
+	if (text == nullptr || text[0] == '\0') return Tier::Default;
+	if (std::strcmp(text, "safe") == 0 || std::strcmp(text, "1") == 0) return Tier::Safe;
+	if (std::strcmp(text, "aggressive") == 0 || std::strcmp(text, "all") == 0) return Tier::Aggressive;
+	return Tier::Default;
+}
+
+const char* TierName(Tier tier) noexcept {
+	switch (tier) {
+		case Tier::Safe:       return "safe";
+		case Tier::Aggressive: return "aggressive";
+		default:               return "default";
+	}
+}
 
 struct State {
 	bool     initialized            = false;
@@ -56,6 +78,7 @@ struct State {
 	uint32_t max_subgroup_size      = 32;
 	bool     subgroup_size_control  = false;
 	bool     compute_size_control   = false; // pipelines can request a compute subgroup size
+	bool     fragment_size_control  = false; // pipelines can request a fragment subgroup size
 	bool     wave64                 = false;
 	bool     has_rebar              = false;
 	bool     has_fp16               = false;
@@ -178,7 +201,8 @@ bool ParseReplacementMeta(const std::string& meta_path, ReplacementMeta& out) {
 	return true;
 }
 
-bool ReplacementCompatible(const ReplacementMeta& meta, std::string* reason, bool compute) {
+bool ReplacementCompatible(const ReplacementMeta& meta, std::string* reason, bool compute,
+                           bool fragment) {
 	if (!g_state.initialized || g_state.force) {
 		return true;
 	}
@@ -206,7 +230,9 @@ bool ReplacementCompatible(const ReplacementMeta& meta, std::string* reason, boo
 		const bool fixed_match = g_state.min_subgroup_size == meta.required_subgroup &&
 		                         g_state.max_subgroup_size == meta.required_subgroup &&
 		                         g_state.subgroup_size == meta.required_subgroup;
-		forced = !fixed_match && compute && g_state.compute_size_control &&
+		const bool can_force = (compute && g_state.compute_size_control) ||
+		                       (fragment && g_state.fragment_size_control);
+		forced = !fixed_match && can_force &&
 		         g_state.min_subgroup_size <= meta.required_subgroup &&
 		         meta.required_subgroup <= g_state.max_subgroup_size;
 		if (!fixed_match && !forced) {
@@ -265,6 +291,9 @@ void Init(const GraphicContext&                            graphics,
 	g_state.subgroup_size_control = graphics.compute_subgroup_size_control_enabled ||
 	                                features13.subgroupSizeControl == VK_TRUE;
 	g_state.compute_size_control  = graphics.compute_subgroup_size_control_enabled;
+	g_state.fragment_size_control = graphics.compute_subgroup_size_control_enabled &&
+	                                static_cast<bool>(graphics.required_subgroup_size_stages &
+	                                                  vk::ShaderStageFlagBits::eFragment);
 	g_state.wave64                = graphics.SupportsComputeWave64();
 	g_state.has_rebar             = HasLargeRebarHeap(graphics.GetPhysicalDeviceMemoryProperties());
 	g_state.has_fp16              = features12.shaderFloat16 == VK_TRUE;
@@ -274,6 +303,7 @@ void Init(const GraphicContext&                            graphics,
 	g_state.has_float_ctrl_f32    = float_controls.shaderSignedZeroInfNanPreserveFloat32 == VK_TRUE;
 
 	const bool is_nvidia = g_state.vendor_id == kVendorNvidia;
+	const Tier tier      = ParseTier(KYTY_GETENV("KYTY_PORTABILITY_TIER"));
 	std::string gated_list;
 
 	for (const auto& spec: kSpecs) {
@@ -288,7 +318,8 @@ void Init(const GraphicContext&                            graphics,
 				}
 				break;
 			case Policy::NvidiaOnly:
-				allow = is_nvidia;
+				allow = is_nvidia || (tier == Tier::Safe && spec.safe_tier) ||
+				        tier == Tier::Aggressive;
 				break;
 			case Policy::Off:
 				allow = false;
@@ -321,13 +352,13 @@ void Init(const GraphicContext&                            graphics,
 	const auto cpu_cores = std::thread::hardware_concurrency();
 	const auto line = fmt::format(
 	    "portability: vendor={}(0x{:04x}) device=\"{}\" driver=\"{} {}\" (0x{:08x}) "
-	    "cpu_cores={} subgroup={}(min={},max={},ctrl={},wave64={}) rebar={} force={} "
+	    "cpu_cores={} subgroup={}(min={},max={},ctrl={},wave64={}) rebar={} tier={} force={} "
 	    "gated=[{}] replacements={}({}/{})\n",
 	    VendorName(props.vendorID), props.vendorID, props.deviceName.data(),
 	    props12.driverName.data(), props12.driverInfo.data(), props.driverVersion,
 	    cpu_cores, g_state.subgroup_size, g_state.min_subgroup_size, g_state.max_subgroup_size,
 	    g_state.subgroup_size_control ? 1 : 0, g_state.wave64 ? 1 : 0,
-	    g_state.has_rebar ? 1 : 0, g_state.force ? 1 : 0,
+	    g_state.has_rebar ? 1 : 0, TierName(tier), g_state.force ? 1 : 0,
 	    gated_list.empty() ? "none" : gated_list, replace_label, matchable_spv, total_spv);
 	Log::WriteToConsoleAndLog(line);
 }

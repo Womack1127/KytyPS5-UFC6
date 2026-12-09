@@ -68,6 +68,13 @@
 
 namespace Libs::Graphics {
 
+namespace {
+inline uint64_t ActiveCxWrites() noexcept {
+	return t_render_cx_writes_override_active ? t_render_cx_writes_override
+	                                          : HW::g_context_register_writes;
+}
+} // namespace
+
 // graphicsRun.cpp: prints the GPU thread's last PM4 packets (KYTY_DEBUG_MRT_SHADER).
 void DebugDumpRecentPm4();
 
@@ -799,7 +806,7 @@ static void SetGraphicsDynamicParams(const CommandBuffer& buffer, vk::CommandBuf
 	}
 #endif
 	if (dyn_chain) {
-		known.dynamic_cx_writes    = HW::g_context_register_writes;
+		known.dynamic_cx_writes    = ActiveCxWrites();
 		known.dynamic_cx_hash      = cx_hash;
 		known.dynamic_vs_program   = vs_input_info.stage.program;
 		known.dynamic_width        = rendering.width;
@@ -1180,16 +1187,18 @@ RenderState RenderExecutor::AcquireRenderTargets(CommandBuffer& buffer, RenderCo
 		EXIT_IF(image_view == nullptr || image.backing.samples != depth.desc.info.samples);
 		const auto draw_writes = depth.AttachmentWriteAspects();
 		vk::ImageAspectFlags sampled_aspects;
-		for (const auto* stage: stages) {
-			for (const auto& binding: stage->images) {
-				if (binding.image_id != depth.image_id ||
-				    binding.desc.type != TextureCache::BindingType::Texture) continue;
-				const auto native =
-				    std::ranges::find(image.views, binding.image_view, &CachedImageView::view);
-				EXIT_IF(native == image.views.end());
-				sampled_aspects |= native->info.aspect;
-				feedback_aspects |= DepthFeedbackAspects(draw_writes, depth.desc.view_info,
-				                                         native->info);
+		if (image.binding.is_bound) {
+			for (const auto* stage: stages) {
+				for (const auto& binding: stage->images) {
+					if (binding.image_id != depth.image_id ||
+					    binding.desc.type != TextureCache::BindingType::Texture) continue;
+					const auto native =
+					    std::ranges::find(image.views, binding.image_view, &CachedImageView::view);
+					EXIT_IF(native == image.views.end());
+					sampled_aspects |= native->info.aspect;
+					feedback_aspects |= DepthFeedbackAspects(draw_writes, depth.desc.view_info,
+					                                         native->info);
+				}
 			}
 		}
 		if (feedback_aspects && !m_context.GetGraphics().attachment_feedback_loop_enabled) {
@@ -1246,6 +1255,159 @@ RenderState RenderExecutor::AcquireRenderTargets(CommandBuffer& buffer, RenderCo
 	        state.width == std::numeric_limits<uint32_t>::max() ||
 	        state.height == std::numeric_limits<uint32_t>::max());
 	return state;
+}
+
+// KYTY_RT_STATE_CHAIN=1 (cloud-29b): a draw that took the chain's targets (TakeDrawChain) takes the
+// render state AcquireRenderTargets gave the chain's draw before it, when AcquireRenderTargets would
+// now keep every view (the reuse checks it makes itself), record no barrier (each target still in
+// the layout and access it leaves), find no clear (no metadata or clear state change) and see no
+// feedback (no target sampled). KYTY_VERIFY_RT_STATE_CHAIN=1 acquires as well and compares.
+static bool RtStateChainEnabled() {
+	static const bool enabled = [] {
+		const char* text = KYTY_GETENV("KYTY_RT_STATE_CHAIN");
+		return text != nullptr && std::strcmp(text, "0") != 0;
+	}();
+	return enabled;
+}
+
+static bool VerifyRtStateChain() {
+	static const bool verify = KYTY_GETENV("KYTY_VERIFY_RT_STATE_CHAIN") != nullptr;
+	return verify;
+}
+
+bool RenderExecutor::TakeChainRenderState(DrawRenderState& state, RenderState& rendering) {
+	const auto& chain = m_draw_chain;
+	if (!RtStateChainEnabled() || !m_draw_chain_taken || !chain.valid || !chain.render_state_valid ||
+	    !TargetReuseEnabled() || FlightRecorderEnabled() || state.color_count != chain.color_count) {
+		return false;
+	}
+	static const bool depth_ab = AbSelected("depthreuse");
+	auto&             cache    = m_context.GetTextureCache();
+	if (cache.SurfaceMetaGeneration() != chain.surface_meta_generation ||
+	    cache.MetaClearGeneration() != chain.meta_clear_generation || cache.HasPendingHtileFills()) {
+		return false;
+	}
+	constexpr auto ColorAccess =
+	    vk::AccessFlagBits2::eColorAttachmentRead | vk::AccessFlagBits2::eColorAttachmentWrite;
+	for (uint32_t i = 0; i < state.color_count; i++) {
+		const auto& target = state.color_info[i];
+		const auto& kept   = chain.colors[i];
+		if (target.image_id != kept.image_id || target.target_slot != kept.target_slot ||
+		    !(target.desc.view_info == kept.desc.view_info)) {
+			return false;
+		}
+		const auto* image = cache.m_slot_images.try_get(target.image_id);
+		const auto& acquired = m_color_target_sources.at(target.target_slot);
+		if (image == nullptr || !image->registered || image->binding.needs_rebind ||
+		    image->binding.is_bound || image->depth_id ||
+		    image->backing.state.layout != chain.color_layouts[i] ||
+		    image->backing.state.access_mask != ColorAccess || !image->backing.subresource_states.empty() ||
+		    acquired.view_image != target.image_id || !(acquired.view_info == target.desc.view_info) ||
+		    !cache.IsRenderTargetCurrent(target.image_id, acquired.view_generation)) {
+			return false;
+		}
+	}
+	auto& depth = state.depth_info;
+	if (depth.image_id != chain.depth.image_id) {
+		return false;
+	}
+	if (depth.image_id) {
+		const auto* image    = cache.m_slot_images.try_get(depth.image_id);
+		const auto& acquired = m_depth_target_source;
+		if (!(depth.desc.view_info == chain.depth.desc.view_info) || depth.depth_clear_enable ||
+		    depth.stencil_clear_enable || (depth_ab && AbFeatureOff()) || image == nullptr ||
+		    !image->registered || image->binding.needs_rebind || image->binding.is_bound ||
+		    image->backing.state.layout != chain.depth_layout ||
+		    image->backing.state.access_mask != chain.depth_access ||
+		    !image->backing.subresource_states.empty() || acquired.view_image != depth.image_id ||
+		    !(acquired.view_info == depth.desc.view_info) ||
+		    !cache.IsDepthTargetCurrent(depth.image_id, acquired.view_generation,
+		                                acquired.view_meta_generation, depth.desc)) {
+			return false;
+		}
+	}
+	// What AcquireRenderTargets would set on this path.
+	for (uint32_t i = 0; i < state.color_count; i++) {
+		auto& image                     = cache.GetImage(state.color_info[i].image_id);
+		image.binding.attachment_layout = chain.color_layouts[i];
+		image.binding.attachment_access = ColorAccess;
+	}
+	if (depth.image_id) {
+		auto& image                     = cache.GetImage(depth.image_id);
+		image.binding.attachment_layout = chain.depth_layout;
+		image.binding.attachment_access = chain.depth_access;
+		depth.depth_load_clear_enable   = false;
+		depth.stencil_load_clear_enable = false;
+	}
+	rendering = chain.render_state;
+	return true;
+}
+
+// After a full AcquireRenderTargets in a draw that took or recorded the chain: keeps its result for
+// the chain's next draws, unless it cleared or saw feedback (those depend on more than the chain).
+void RenderExecutor::RecordChainRenderState(const DrawRenderState& state, const RenderState& rendering,
+                                            vk::ImageAspectFlags feedback_aspects) {
+	auto& chain = m_draw_chain;
+	if (!RtStateChainEnabled() || !m_draw_chain_own || !chain.valid) {
+		return;
+	}
+	chain.render_state_valid = false;
+	const auto& depth        = state.depth_info;
+	if (feedback_aspects || (depth.image_id && (depth.depth_load_clear_enable ||
+	                                            depth.stencil_load_clear_enable))) {
+		return;
+	}
+	auto& cache = m_context.GetTextureCache();
+	for (uint32_t i = 0; i < state.color_count; i++) {
+		chain.color_layouts[i] = rendering.color_attachments[state.color_info[i].target_slot].image_layout;
+	}
+	if (depth.image_id) {
+		const auto& image  = cache.GetImage(depth.image_id);
+		chain.depth_layout = image.binding.attachment_layout;
+		chain.depth_access = image.binding.attachment_access;
+	}
+	chain.render_state            = rendering;
+	chain.surface_meta_generation = cache.SurfaceMetaGeneration();
+	chain.meta_clear_generation   = cache.MetaClearGeneration();
+	chain.render_state_valid      = true;
+}
+
+void RenderExecutor::CheckChainRenderState(CommandBuffer& buffer, const DrawRenderState& state,
+                                           const RenderState&                 rendering,
+                                           std::span<PreparedBindings* const> stages) {
+	std::array<RenderColorInfo, RENDER_COLOR_ATTACHMENTS_MAX> colors;
+	std::copy_n(state.color_info, state.color_count, colors.begin());
+	auto                 depth = state.depth_info;
+	vk::ImageAspectFlags feedback;
+	const auto check =
+	    AcquireRenderTargets(buffer, colors.data(), state.color_count, depth, feedback, stages);
+	bool       differ = feedback || check.width != rendering.width || check.height != rendering.height ||
+	              check.num_layers != rendering.num_layers ||
+	              check.num_color_attachments != rendering.num_color_attachments ||
+	              depth.depth_load_clear_enable != state.depth_info.depth_load_clear_enable ||
+	              depth.stencil_load_clear_enable != state.depth_info.stencil_load_clear_enable;
+	for (uint32_t i = 0; !differ && i < rendering.num_color_attachments; i++) {
+		differ = check.color_attachments[i].image_view != rendering.color_attachments[i].image_view ||
+		         check.color_attachments[i].image_layout != rendering.color_attachments[i].image_layout;
+	}
+	if (!differ && state.depth_info.image_id) {
+		const auto& a = check.depth_stencil_attachment;
+		const auto& b = rendering.depth_stencil_attachment;
+		differ = a.image_view != b.image_view || a.image_layout != b.image_layout ||
+		         a.depth_clear != b.depth_clear || a.stencil_clear != b.stencil_clear ||
+		         a.clear_value != b.clear_value;
+	}
+	static uint64_t checked = 0;
+	static uint64_t differs = 0;
+	checked++;
+	if (differ && differs++ < 16) {
+		std::printf("rt-state-chain verify: the chain's render state differs from an acquisition\n");
+		std::fflush(stdout);
+	}
+	if (checked % 100000 == 0) {
+		std::printf("rt-state-chain verify: checked=%" PRIu64 " differ=%" PRIu64 "\n", checked, differs);
+		std::fflush(stdout);
+	}
 }
 
 // Slots the render target and shader masks let a draw write, whatever their export format.
@@ -1445,9 +1607,18 @@ static bool VbIbCacheEnabled() {
 	return enabled && !off.Exists();
 }
 
-static uint32_t VbIbCacheSlot(uint64_t address, uint64_t size) noexcept {
+static bool VbIbCacheV2Enabled() {
+	static const bool enabled = [] {
+		const char* text = KYTY_GETENV("KYTY_VB_IB_CACHE_V2");
+		return text != nullptr && std::strcmp(text, "0") != 0;
+	}();
+	static FileSwitch off(KYTY_GETENV("KYTY_VB_IB_CACHE_OFF_FILE"), "vb-ib-cache");
+	return enabled && !off.Exists();
+}
+
+static uint32_t VbIbCacheSlot(uint64_t address, uint64_t size, size_t mask) noexcept {
 	const uint64_t x = (address >> 4u) ^ (size * 0x9e3779b97f4a7c15ull);
-	return static_cast<uint32_t>((x ^ (x >> 17u)) & 63u);
+	return static_cast<uint32_t>((x ^ (x >> 17u) ^ (x >> 31u)) & mask);
 }
 
 // Fills `prepared` in place: it is three RES_MAX arrays, which a returned copy moved per draw.
@@ -1495,24 +1666,51 @@ static void AcquireVertexBuffers(CommandBuffer& buffer, const ShaderVertexInputI
 		merged_ranges[merged_count++] = {range.base_address, range.requested_end, 0, nullptr, 0};
 	}
 
-	auto&      cache   = buffer.GetContext().GetBufferCache();
-	const bool caching = VbIbCacheEnabled();
-	const auto map_gen = caching ? Libs::LibKernel::Memory::RangeMapGeneration() + 1u : 0u;
-	const auto buf_set = caching ? cache.BufferSetGeneration() : 0u;
+	auto&      cache    = buffer.GetContext().GetBufferCache();
+	const bool v2       = VbIbCacheV2Enabled();
+	const bool caching  = v2 || VbIbCacheEnabled();
+	const auto map_gen  = caching ? Libs::LibKernel::Memory::RangeMapGeneration() + 1u : 0u;
+	uint64_t   buf_set  = caching ? cache.BufferSetGeneration() : 0u;
+	uint64_t   dirty_g  = v2 ? cache.CpuDirtyGeneration() : 0u;
+	const auto gc_tick  = v2 ? cache.GcTick() + 1u : 0u;
+	const auto mask     = range_cache.size() - 1u;
 	std::array<vk::Buffer, ShaderVertexInputInfo::RES_MAX> merged_handles {};
 	for (uint32_t i = 0; i < merged_count; i++) {
 		auto&      range = merged_ranges[i];
 		const auto req   = range.RequestedSize();
 		if (caching) {
-			const auto& entry = range_cache[VbIbCacheSlot(range.base_address, req)];
-			if (entry.map_generation == map_gen && entry.buffer_set == buf_set &&
+			auto& entry = range_cache[VbIbCacheSlot(range.base_address, req, mask)];
+			if (entry.map_generation == map_gen &&
 			    entry.address == range.base_address && entry.requested_size == req &&
 			    entry.handle != nullptr &&
-			    cache.KeepReadBinding(entry.id, entry.address, entry.clamped_size)) {
-				range.acquired_end  = range.base_address + entry.clamped_size;
-				merged_handles[i]   = entry.handle;
-				range.buffer_offset = entry.offset;
-				continue;
+			    (entry.buffer_set == buf_set ||
+			     (v2 && cache.IsBufferAlive(entry.id, entry.address, entry.clamped_size) &&
+			      ((entry.buffer_set = buf_set), true)))) {
+				bool hit = false;
+				if (v2 && entry.cpu_dirty_gen == dirty_g && dirty_g != 0) {
+					if (entry.lru_gc_tick != gc_tick) [[unlikely]] {
+						cache.TouchBufferById(entry.id);
+						entry.lru_gc_tick = gc_tick;
+					}
+					hit = true;
+				} else {
+					if (v2) {
+						dirty_g = cache.CpuDirtyGeneration();
+					}
+					if (cache.KeepReadBinding(entry.id, entry.address, entry.clamped_size)) {
+						if (v2) {
+							entry.cpu_dirty_gen = dirty_g;
+							entry.lru_gc_tick   = gc_tick;
+						}
+						hit = true;
+					}
+				}
+				if (hit) {
+					range.acquired_end  = range.base_address + entry.clamped_size;
+					merged_handles[i]   = entry.handle;
+					range.buffer_offset = entry.offset;
+					continue;
+				}
 			}
 		}
 		// PPSA20298
@@ -1521,10 +1719,11 @@ static void AcquireVertexBuffers(CommandBuffer& buffer, const ShaderVertexInputI
 		if (caching) {
 			const auto id             = cache.FindBuffer(range.base_address, size);
 			const auto [host, offset] = cache.ObtainBuffer(range.base_address, size, false, false, id);
+			buf_set                   = cache.BufferSetGeneration();
 			merged_handles[i]         = host->Handle();
 			range.buffer_offset       = offset;
 			if (cache.IsBufferHandle(id, merged_handles[i])) {
-				auto& entry          = range_cache[VbIbCacheSlot(range.base_address, req)];
+				auto& entry          = range_cache[VbIbCacheSlot(range.base_address, req, mask)];
 				entry.address        = range.base_address;
 				entry.requested_size = req;
 				entry.clamped_size   = size;
@@ -1532,7 +1731,9 @@ static void AcquireVertexBuffers(CommandBuffer& buffer, const ShaderVertexInputI
 				entry.handle         = merged_handles[i];
 				entry.offset         = offset;
 				entry.map_generation = map_gen;
-				entry.buffer_set     = cache.BufferSetGeneration();
+				entry.buffer_set     = buf_set;
+				entry.cpu_dirty_gen  = 0;
+				entry.lru_gc_tick    = gc_tick;
 			}
 		} else {
 			const auto [host, offset] = cache.ObtainBuffer(range.base_address, size, false);
@@ -1798,7 +1999,7 @@ static bool ChainContentHashEnabled() {
 
 // No context register changed since a chain took `writes` and `hash` (see above).
 static bool ContextUnchanged(uint64_t writes, uint64_t hash, uint64_t current_hash) {
-	return writes == HW::g_context_register_writes ||
+	return writes == ActiveCxWrites() ||
 	       (ChainContentHashEnabled() && hash == current_hash);
 }
 
@@ -1831,13 +2032,14 @@ void RenderExecutor::RecordDrawChain(uint32_t slice_offset, uint32_t mrt_mask, u
 	}
 	chain.depth        = state.depth_info;
 	chain.color_count  = state.color_count;
-	chain.cx_writes    = HW::g_context_register_writes;
+	chain.cx_writes    = ActiveCxWrites();
 	chain.cx_hash      = cx_hash;
 	chain.slice_offset = slice_offset;
 	chain.color_filter = m_color_slot_filter;
 	chain.mrt_mask     = mrt_mask;
-	chain.targets      = m_context.GetTextureCache().CurrentTargetState();
-	chain.valid        = true;
+	chain.targets            = m_context.GetTextureCache().CurrentTargetState();
+	chain.render_state_valid = false;
+	chain.valid              = true;
 }
 
 // The chain's targets for a draw after it: no context register changed, so the same registers
@@ -1890,7 +2092,7 @@ bool RenderExecutor::TakeDrawChain(uint32_t slice_offset, uint32_t mrt_mask, uin
 	if (!ContextUnchanged(chain.cx_writes, chain.cx_hash, cx_hash)) {
 		return refuse(2);
 	}
-	const bool by_hash = chain.cx_writes != HW::g_context_register_writes;
+	const bool by_hash = chain.cx_writes != ActiveCxWrites();
 	if (chain.slice_offset != slice_offset || chain.color_filter != m_color_slot_filter ||
 	    chain.mrt_mask != mrt_mask) {
 		return refuse(3);
@@ -2566,6 +2768,8 @@ bool RenderExecutor::PrepareDrawRenderState(CommandBuffer& buffer, const DrawCal
 		}
 		ResolveRenderDepthTarget(buffer, out.depth_info);
 	};
+	m_draw_chain_taken = false;
+	m_draw_chain_own   = false;
 	if (DrawMemoEnabled()) {
 		DrawMemoLookup(buffer, draw, render_target_slice_offset, mrt_mask, state);
 	}
@@ -2586,6 +2790,8 @@ bool RenderExecutor::PrepareDrawRenderState(CommandBuffer& buffer, const DrawCal
 		}
 	} else if (draw.IsIndexed() && TakeDrawChain(render_target_slice_offset, mrt_mask,
 	                                               buffer.GetRegisters().ContentHash(), state)) {
+		m_draw_chain_taken = true;
+		m_draw_chain_own   = true;
 		if (VerifyDrawChain()) [[unlikely]] {
 			auto check = std::make_unique<DrawRenderState>();
 			resolve_targets(*check);
@@ -2597,6 +2803,7 @@ bool RenderExecutor::PrepareDrawRenderState(CommandBuffer& buffer, const DrawCal
 		if (draw.IsIndexed()) {
 			RecordDrawChain(render_target_slice_offset, mrt_mask, buffer.GetRegisters().ContentHash(),
 			                state);
+			m_draw_chain_own = m_draw_chain.valid;
 		}
 		DrawMemoNoteTargets(render_target_slice_offset, state);
 	}
@@ -2640,15 +2847,42 @@ static PreparedIndexBuffer PrepareIndexBuffer(CommandBuffer&               buffe
 		auto& stream = buffer.GetContext().GetBufferCache().GetUtilityBuffer(MemoryUsage::Stream);
 		prepared.offset = stream.Copy(source.host_data, source.size, 16);
 		prepared.buffer = stream.Handle();
-	} else if (VbIbCacheEnabled()) {
+	} else if (VbIbCacheV2Enabled() || VbIbCacheEnabled()) {
+		const bool v2      = VbIbCacheV2Enabled();
 		auto&      cache   = buffer.GetContext().GetBufferCache();
 		const auto map_gen = Libs::LibKernel::Memory::RangeMapGeneration() + 1u;
 		const auto buf_set = cache.BufferSetGeneration();
-		auto&      entry   = range_cache[VbIbCacheSlot(source.address, source.size)];
-		if (entry.map_generation == map_gen && entry.buffer_set == buf_set &&
+		uint64_t   dirty_g = v2 ? cache.CpuDirtyGeneration() : 0u;
+		const auto gc_tick = v2 ? cache.GcTick() + 1u : 0u;
+		auto&      entry   = range_cache[VbIbCacheSlot(source.address, source.size,
+		                                               range_cache.size() - 1u)];
+		bool hit = false;
+		if (entry.map_generation == map_gen &&
 		    entry.address == source.address && entry.requested_size == source.size &&
 		    entry.clamped_size == source.size && entry.handle != nullptr &&
-		    cache.KeepReadBinding(entry.id, entry.address, entry.clamped_size)) {
+		    (entry.buffer_set == buf_set ||
+		     (v2 && cache.IsBufferAlive(entry.id, entry.address, entry.clamped_size) &&
+		      ((entry.buffer_set = buf_set), true)))) {
+			if (v2 && entry.cpu_dirty_gen == dirty_g && dirty_g != 0) {
+				if (entry.lru_gc_tick != gc_tick) [[unlikely]] {
+					cache.TouchBufferById(entry.id);
+					entry.lru_gc_tick = gc_tick;
+				}
+				hit = true;
+			} else {
+				if (v2) {
+					dirty_g = cache.CpuDirtyGeneration();
+				}
+				if (cache.KeepReadBinding(entry.id, entry.address, entry.clamped_size)) {
+					if (v2) {
+						entry.cpu_dirty_gen = dirty_g;
+						entry.lru_gc_tick   = gc_tick;
+					}
+					hit = true;
+				}
+			}
+		}
+		if (hit) {
 			prepared.buffer = entry.handle;
 			prepared.offset = entry.offset;
 		} else {
@@ -2665,6 +2899,8 @@ static PreparedIndexBuffer PrepareIndexBuffer(CommandBuffer&               buffe
 				entry.offset         = offset;
 				entry.map_generation = map_gen;
 				entry.buffer_set     = cache.BufferSetGeneration();
+				entry.cpu_dirty_gen  = 0;
+				entry.lru_gc_tick    = gc_tick;
 			}
 		}
 	} else {
@@ -2684,7 +2920,7 @@ static void CommitVertexBuffers(CommandBuffer& buffer, vk::CommandBuffer vk_buff
 	if (prepared.count == 0) {
 		return;
 	}
-	if (VbIbCacheEnabled() && GraphicsStateFilterEnabled() &&
+	if ((VbIbCacheEnabled() || VbIbCacheV2Enabled()) && GraphicsStateFilterEnabled() &&
 	    prepared.count <= CommandBuffer::GraphicsState {}.vb_buffers.size()) {
 		auto& known = buffer.GetGraphicsState();
 		if (known.vb_count == prepared.count &&
@@ -2711,7 +2947,7 @@ static void CommitIndexBuffer(CommandBuffer& buffer, vk::CommandBuffer vk_buffer
 	if (prepared.buffer == nullptr) {
 		return;
 	}
-	if (VbIbCacheEnabled() && GraphicsStateFilterEnabled()) {
+	if ((VbIbCacheEnabled() || VbIbCacheV2Enabled()) && GraphicsStateFilterEnabled()) {
 		auto& known = buffer.GetGraphicsState();
 		if (known.ib_buffer == prepared.buffer && known.ib_offset == prepared.offset &&
 		    known.ib_type == prepared.type) {
@@ -3835,7 +4071,7 @@ static void NoteChain(const DrawRenderState& state) {
 		std::chrono::steady_clock::time_point start = std::chrono::steady_clock::now();
 	};
 	static Chain c;
-	const bool chained = c.writes == HW::g_context_register_writes;
+	const bool chained = c.writes == ActiveCxWrites();
 	bool       same_targets = c.color_count == state.color_count && c.depth == state.depth_info.image_id;
 	for (uint32_t i = 0; same_targets && i < state.color_count; i++) {
 		same_targets = c.colors[i] == state.color_info[i].image_id;
@@ -3847,7 +4083,7 @@ static void NoteChain(const DrawRenderState& state) {
 	c.same_targets += same_targets ? 1 : 0;
 	c.chained_same_targets += chained && same_targets ? 1 : 0;
 	c.same_programs += chained && vertex == c.vertex && pixel == c.pixel ? 1 : 0;
-	c.writes      = HW::g_context_register_writes;
+	c.writes      = ActiveCxWrites();
 	c.color_count = state.color_count;
 	for (uint32_t i = 0; i < state.color_count; i++) {
 		c.colors[i] = state.color_info[i].image_id;
@@ -4095,13 +4331,27 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
 	PreparedIndexBuffer   index_binding;
 	if (!mesh_active) {
 		LogDrawPhase(draw.Name(), "PrepareVertexBuffers");
-		AcquireVertexBuffers(buffer, state.vertex_info[0], vertex_bindings, m_vb_ib_cache);
-		index_binding   = PrepareIndexBuffer(buffer, index_source, m_vb_ib_cache);
+		if (VbIbCacheV2Enabled()) {
+			if (m_vb_ib_cache_v2.empty()) [[unlikely]] {
+				m_vb_ib_cache_v2.resize(2048);
+			}
+			AcquireVertexBuffers(buffer, state.vertex_info[0], vertex_bindings, m_vb_ib_cache_v2);
+			index_binding = PrepareIndexBuffer(buffer, index_source, m_vb_ib_cache_v2);
+		} else {
+			AcquireVertexBuffers(buffer, state.vertex_info[0], vertex_bindings, m_vb_ib_cache);
+			index_binding = PrepareIndexBuffer(buffer, index_source, m_vb_ib_cache);
+		}
 	}
 	g_draw_phases.Mark(DrawPhaseTimer::GraphicsBindings);
 	vk::ImageAspectFlags feedback_aspects;
-	const auto rendering = AcquireRenderTargets(buffer, state.color_info, state.color_count,
-	                                            state.depth_info, feedback_aspects, stages);
+	RenderState          rendering;
+	if (!TakeChainRenderState(state, rendering)) {
+		rendering = AcquireRenderTargets(buffer, state.color_info, state.color_count, state.depth_info,
+		                                 feedback_aspects, stages);
+		RecordChainRenderState(state, rendering, feedback_aspects);
+	} else if (VerifyRtStateChain()) [[unlikely]] {
+		CheckChainRenderState(buffer, state, rendering, stages);
+	}
 	g_draw_phases.Mark(DrawPhaseTimer::RenderTargets);
 	if (DrawResourcesEnabled()) [[unlikely]] {
 		NoteDrawResources(m_context.GetTextureCache(), stages,
@@ -4237,7 +4487,7 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
 	} else {
 		found_pipeline  = lookup_pipeline();
 		chain.pipeline  = chain_on && chain_key.usable ? found_pipeline : nullptr;
-		chain.cx_writes = HW::g_context_register_writes;
+		chain.cx_writes = ActiveCxWrites();
 		chain.cx_hash   = buffer.GetRegisters().ContentHash();
 		if (chain.pipeline != nullptr) {
 			chain.key.size = chain_key.size;

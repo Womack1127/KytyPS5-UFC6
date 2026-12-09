@@ -23,6 +23,7 @@
 namespace Libs::Graphics {
 
 class RenderContext;
+class CmdSplitWorker;
 
 class GuestGpu final {
 public:
@@ -63,6 +64,7 @@ public:
 	[[nodiscard]] int GetFrameNum() const;
 
 	[[nodiscard]] static bool IsGpuThread() noexcept;
+	static void               DrainSplitBackendIfCpThread();
 
 private:
 	static constexpr uint32_t ComputePipeCount     = 7;
@@ -135,6 +137,10 @@ private:
 
 	uint64_t        m_submit_id = 0;
 	std::atomic_int m_done_num  = 0;
+	// KYTY_CMD_SPLIT=1: dedicated backend thread owning RenderExecutor / CommandScheduler recording.
+	std::unique_ptr<CmdSplitWorker> m_split_worker;
+	bool                            m_split_active = false;
+	void                            DrainSplitBackend();
 	std::jthread    m_thread;
 
 	friend class CommandProcessor;

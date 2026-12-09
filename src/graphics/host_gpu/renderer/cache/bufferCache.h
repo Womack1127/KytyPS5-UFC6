@@ -109,10 +109,22 @@ public:
 		TouchBuffer(m_slot_buffers[id]);
 		return true;
 	}
+	void TouchBufferById(BufferId id) {
+		if (!IsBufferInvalid(id)) {
+			TouchBuffer(m_slot_buffers[id]);
+		}
+	}
 	// Whether `handle` is live buffer `id`'s (a binding ObtainBuffer served from it, not from a
 	// stream copy).
 	[[nodiscard]] bool IsBufferHandle(BufferId id, vk::Buffer handle) const {
 		return !IsBufferInvalid(id) && m_slot_buffers[id].Handle() == handle;
+	}
+	// Whether `id` is still a live (not deleted/merged) buffer covering [vaddr, vaddr + size).
+	// Because live buffers never overlap or move in place, this revalidates a cached entry across
+	// unrelated BufferSetGeneration bumps.
+	[[nodiscard]] bool IsBufferAlive(BufferId id, uint64_t vaddr, uint64_t size) const noexcept {
+		const auto* buffer = m_slot_buffers.try_get(id);
+		return buffer != nullptr && !buffer->is_deleted && buffer->IsInBounds(vaddr, size);
 	}
 	[[nodiscard]] StreamBuffer&                GetUtilityBuffer(MemoryUsage usage) noexcept {
 		switch (usage) {
@@ -206,6 +218,10 @@ public:
 	// Changes whenever a buffer is registered or unregistered: while it does not, every buffer id
 	// still covers what it covered (KYTY_BUFFER_KEEP). GPU thread only.
 	[[nodiscard]] uint64_t BufferSetGeneration() const noexcept { return m_buffer_set_generation; }
+	[[nodiscard]] uint64_t CpuDirtyGeneration() const noexcept {
+		return m_memory_tracker.CpuDirtyGeneration();
+	}
+	[[nodiscard]] uint64_t GcTick() const noexcept { return m_gc_tick; }
 	// Whether the last ObtainBuffer of a texel buffer found an image over the range.
 	[[nodiscard]] bool LastImageFound() const noexcept { return m_last_image_found; }
 	[[nodiscard]] bool LastNoImageStable() const noexcept { return m_last_no_image_stable; }

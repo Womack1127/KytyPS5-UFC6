@@ -31,6 +31,7 @@
 #include "graphics/shader/recompiler/frontend/decode/ShaderDecoder.h"
 #include "graphics/shader/shaderCallLink.h"
 #include "graphics/shader/shaderCompiler.h"
+#include "kernel/fileSystem.h"
 #include "kernel/memory.h"
 #include "kytyGitVersion.h"
 #include "loader/systemContent.h"
@@ -202,6 +203,52 @@ bool ReadShaderGuestMemoryOnGpuThread(void*, uint64_t address, std::span<uint32_
 	}
 	Libs::LibKernel::Memory::ReadGuestOnGpuThread(address, values.data(), values.size_bytes());
 	return true;
+}
+
+bool PrefetchNoGpuWaitEnabled() noexcept {
+	static const bool enabled = [] {
+		const char* text = KYTY_GETENV("KYTY_PREFETCH_NO_GPU_WAIT");
+		return text != nullptr && text[0] == '1';
+	}();
+	return enabled;
+}
+
+bool PrefetchNoGpuWaitOff() {
+	static FileSwitch off(KYTY_GETENV("KYTY_PREFETCH_NO_GPU_WAIT_OFF_FILE"), "prefetch-no-wait");
+	return off.Exists();
+}
+
+struct PrefetchNoWaitStats {
+	uint32_t checked       = 0;
+	uint32_t skipped_dirty = 0;
+	uint32_t off           = 0;
+	std::chrono::steady_clock::time_point next_print {};
+};
+thread_local PrefetchNoWaitStats g_prefetch_no_wait_stats {};
+
+void ReportPrefetchNoWaitStats() {
+	const auto now = std::chrono::steady_clock::now();
+	if (now < g_prefetch_no_wait_stats.next_print) {
+		return;
+	}
+	if (g_prefetch_no_wait_stats.next_print != std::chrono::steady_clock::time_point {}) {
+		std::printf("prefetch-no-wait 10 s: checked=%u skipped-dirty=%u off=%u\n",
+		            g_prefetch_no_wait_stats.checked, g_prefetch_no_wait_stats.skipped_dirty,
+		            g_prefetch_no_wait_stats.off);
+		std::fflush(stdout);
+	}
+	g_prefetch_no_wait_stats            = {};
+	g_prefetch_no_wait_stats.next_print = now + std::chrono::seconds(10);
+}
+
+bool ReadShaderGuestMemoryClean(void*, uint64_t address, std::span<uint32_t> values) {
+	if (address < NullGuestRegionEnd || !GuestRangeMapped(address, values.size_bytes())) {
+		std::fill(values.begin(), values.end(), 0u);
+		return true;
+	}
+	return !values.empty() &&
+	       Libs::LibKernel::Memory::TryReadGpuCleanBacking(address, values.data(),
+	                                                       values.size_bytes());
 }
 
 // A whole 64-byte block for the reads above, when each of them would be a plain copy.
@@ -960,14 +1007,26 @@ struct PipelineCache::ProgramCache {
 			return {};
 		}
 		const auto user_data = std::span(params.user_data).first(params.user_data_count);
+		bool prefetch_clean_only = false;
+		if ((wait == ProgramWait::Prefetch || t_speculative_lookup) && PrefetchNoGpuWaitEnabled()) {
+			ReportPrefetchNoWaitStats();
+			if (PrefetchNoGpuWaitOff()) {
+				g_prefetch_no_wait_stats.off++;
+			} else {
+				g_prefetch_no_wait_stats.checked++;
+				prefetch_clean_only = true;
+			}
+		}
 		ShaderRecompiler::IR::SrtRuntime runtime {
 		    .user_data                  = user_data,
 		    .shader_base                = params.Base(),
-		    .read_memory                = ReadShaderGuestMemoryOnGpuThread,
+		    .read_memory                = prefetch_clean_only ? ReadShaderGuestMemoryClean
+		                                                      : ReadShaderGuestMemoryOnGpuThread,
 		    .read_specialization_memory = ReadShaderGuestMemory,
 		    // TryReadGpuCleanBacking fails for a range when any byte is GPU-dirty or unbacked.
 		    .specialization_block_reads = true,
-		    .read_memory_block          = ReadShaderGuestBlockOnGpuThread,
+		    .read_memory_block          = prefetch_clean_only ? nullptr
+		                                                      : ReadShaderGuestBlockOnGpuThread,
 		};
 		if constexpr (std::is_same_v<InputInfo, ShaderComputeInputInfo>) {
 			runtime.workgroup_counts = input_info.workgroup_counts;
@@ -984,6 +1043,10 @@ struct PipelineCache::ProgramCache {
 				    &source.memo);
 				LibKernel::Memory::t_debug_reading_shader = 0;
 				if (!materialized) {
+					if (prefetch_clean_only) {
+						g_prefetch_no_wait_stats.skipped_dirty++;
+						return ShaderProgram {};
+					}
 					// Skip this draw or dispatch, not the session; the next use materializes again.
 					ReportMaterializeFailure(params.hash);
 					return ShaderProgram {};
@@ -1148,6 +1211,10 @@ struct PipelineCache::ProgramCache {
 			if (!ShaderRecompiler::IR::MaterializeResources(
 			        entry->second.resource_plan, runtime, entry->second.resources,
 			        entry->second.specialization, &entry->second.memo)) {
+				if (prefetch_clean_only) {
+					g_prefetch_no_wait_stats.skipped_dirty++;
+					return {};
+				}
 				// Skip this draw or dispatch, not the session; the next use materializes again.
 				ReportMaterializeFailure(params.hash);
 				return {};
@@ -1776,26 +1843,109 @@ void PipelineCache::InitializeShaderPrecompile() {
 		const char* value = KYTY_GETENV("KYTY_PRECOMPILE_CARRY");
 		return value == nullptr || std::strcmp(value, "0") != 0;
 	}();
-	bool carried = false;
-	auto records = m_program_cache->recording.Open(path, key, carry ? &carried : nullptr);
+	bool carried  = false;
+	bool from_map = false;
+	auto records  = m_program_cache->recording.Open(path, key, carry ? &carried : nullptr);
+	// The shipped map was recorded on NVIDIA: replaying it on AMD (amdvlk 26.11.2) crashes the driver
+	// in compute pipeline creation, so other vendors start empty and record their own journal.
+	const bool map_vendor_ok = m_graphics.GetPhysicalDeviceProperties().vendorID == 0x10DE;
+	if (records.empty()) {
+		if (const char* map_env = KYTY_GETENV("KYTY_SHADER_MAP");
+		    map_env != nullptr && map_env[0] != '\0' && !map_vendor_ok) {
+			PipelineCacheLog("Shader map: skipped on vendor 0x{:x} (map recorded on NVIDIA)",
+			                 m_graphics.GetPhysicalDeviceProperties().vendorID);
+		} else if (map_env != nullptr && map_env[0] != '\0') {
+			std::filesystem::path game_root;
+			if (const char* root_env = KYTY_GETENV("KYTY_SHADER_MAP_ROOT");
+			    root_env != nullptr && root_env[0] != '\0') {
+				game_root = root_env;
+			} else {
+				// Default to the --game folder mounted at /app0, NOT the working directory.
+				game_root = LibKernel::FileSystem::GetRealFilename("/app0");
+			}
+			ShaderPrecompile::MapRebuildStats map_stats {};
+			records = ShaderPrecompile::RebuildJournalFromMap(map_env, game_root, &map_stats);
+			PipelineCacheLog("Shader map: KYTY_SHADER_MAP={} root={} rebuilt={}/{} records "
+			                 "(blobs={}/{} verified, {} failed, {} skipped)",
+			                 map_env, game_root.string(), map_stats.rebuilt_records,
+			                 map_stats.total_records, map_stats.verified_blobs,
+			                 map_stats.total_blobs, map_stats.failed_blobs,
+			                 map_stats.skipped_records);
+			if (!records.empty()) {
+				carried  = true;
+				from_map = true;
+			}
+		}
+	}
 	if (records.empty()) return;
 	PipelineCacheLog("Shader precompile: replaying {} recorded permutations{}", records.size(),
-	                 carried ? " (carried from an older build)" : "");
+	                 from_map ? " (rebuilt from shader map)"
+	                 : carried ? " (carried from an older build)"
+	                           : "");
 	m_precompile_done.store(false, std::memory_order_release);
-	m_precompile_thread = std::jthread([this, carried, records = std::move(records)]() mutable {
-		ReplayPrecompiled(std::move(records), carried);
-	});
+	m_precompile_thread =
+	    std::jthread([this, carried, from_map, records = std::move(records)]() mutable {
+		    ReplayPrecompiled(std::move(records), carried, from_map);
+	    });
+}
+
+static bool PrecompileEnvFlag(const char* name) {
+	const char* value = KYTY_GETENV(name);
+	return value != nullptr && value[0] != '\0' && std::strcmp(value, "0") != 0;
 }
 
 void PipelineCache::WaitForPrecompile() {
 	if (m_precompile_done.load(std::memory_order_acquire)) return;
 	std::lock_guard lock(m_precompile_join_mutex);
 	if (m_precompile_thread.joinable()) m_precompile_thread.join();
+	static const bool wait_compute = [] {
+		const bool on = PrecompileEnvFlag("KYTY_PRECOMPILE_WAIT_COMPUTE");
+		if (on) PipelineCacheLog("Shader precompile: KYTY_PRECOMPILE_WAIT_COMPUTE=1 enabled");
+		return on;
+	}();
+	static const bool show_progress = PrecompileEnvFlag("KYTY_PRECOMPILE_PROGRESS");
+	if (wait_compute) {
+		std::vector<std::shared_future<vk::Pipeline>> pending;
+		{
+			Common::LockGuard cache_lock(m_mutex);
+			pending.reserve(m_compute_builds.size());
+			for (const auto& [id, build]: m_compute_builds) {
+				if (build.origin == ComputeOrigin::Replay && build.result.valid()) {
+					pending.push_back(build.result);
+				}
+			}
+		}
+		if (!pending.empty()) {
+			const auto wait_start = std::chrono::steady_clock::now();
+			auto       last_log   = wait_start;
+			size_t     done       = 0;
+			for (auto& fut: pending) {
+				fut.wait();
+				++done;
+				if (show_progress) {
+					const auto now = std::chrono::steady_clock::now();
+					if (done == pending.size() || (done % 100u == 0) ||
+					    now - last_log >= std::chrono::seconds(1)) {
+						PipelineCacheLog("Shader precompile: compute pipelines {}/{} ({:.1f}s)",
+						                 done, pending.size(),
+						                 std::chrono::duration<double>(now - wait_start).count());
+						last_log = now;
+					}
+				}
+			}
+			PipelineCacheLog("Shader precompile: waited for {} compute pipelines in {:.0f} ms",
+			                 pending.size(),
+			                 std::chrono::duration<double, std::milli>(
+			                     std::chrono::steady_clock::now() - wait_start)
+			                     .count());
+		}
+	}
 	m_precompile_done.store(true, std::memory_order_release);
 }
 
 void PipelineCache::ReplayPrecompiled(std::vector<ShaderPrecompile::PermutationRecord> records,
-                                      bool                                           carried) {
+                                      bool                                           carried,
+                                      bool                                           from_map) {
 	KYTY_PROFILER_THREAD("ShaderPrecompile");
 	// The first draw waits for the replay, so it translates and compiles the records on several
 	// threads without the cache lock, then adds them in order under it.
@@ -1804,26 +1954,86 @@ void PipelineCache::ReplayPrecompiled(std::vector<ShaderPrecompile::PermutationR
 		ProgramCache::CompiledModule                     compiled;
 		bool                                             valid = false;
 	};
+	static const bool precompile_fast = [] {
+		const bool on = PrecompileEnvFlag("KYTY_PRECOMPILE_FAST");
+		if (on) PipelineCacheLog("Shader precompile: KYTY_PRECOMPILE_FAST=1 enabled");
+		return on;
+	}();
+	static const bool precompile_progress = [] {
+		const bool on = PrecompileEnvFlag("KYTY_PRECOMPILE_PROGRESS");
+		if (on) PipelineCacheLog("Shader precompile: KYTY_PRECOMPILE_PROGRESS=1 enabled");
+		return on;
+	}();
+	static const bool adapt_gpu_env = PrecompileEnvFlag("KYTY_PRECOMPILE_ADAPT_GPU");
+	const bool        adapt_gpu     = adapt_gpu_env || from_map;
+	if (adapt_gpu) {
+		const uint32_t host_sg  = m_graphics.SupportsComputeWave64() ? 64u : 32u;
+		const uint32_t max_lds  = m_graphics.GetPhysicalDeviceProperties().limits.maxComputeSharedMemorySize;
+		size_t         adapted  = 0;
+		for (auto& record: records) {
+			if (auto* cs = std::get_if<ShaderComputeInputInfo>(&record.info)) {
+				const bool need_lds_storage = cs->lds_size_dwords * 4u > max_lds;
+				if (cs->host_subgroup_size != host_sg || cs->lds_storage != need_lds_storage) {
+					cs->host_subgroup_size = host_sg;
+					cs->lds_storage        = need_lds_storage;
+					++adapted;
+				}
+			} else if (auto* vs = std::get_if<ShaderVertexInputInfo>(&record.info);
+			           vs != nullptr && record.stage == ShaderType::Mesh) {
+				if (vs->mesh.host_subgroup_size != m_graphics.subgroup_size) {
+					vs->mesh.host_subgroup_size = m_graphics.subgroup_size;
+					++adapted;
+				}
+			}
+		}
+		PipelineCacheLog("Shader precompile: KYTY_PRECOMPILE_ADAPT_GPU=1 adapted {} records "
+		                 "(host_subgroup={}, max_lds={}B)",
+		                 adapted, host_sg, max_lds);
+	}
+
 	const auto options_for = ReplayOptions;
 	// An older build's journal goes into the new one whole, as a journal of this build keeps its
 	// records: the ones this mode skips (Pro-only shaders in a base run) must reach the next run.
 	if (carried) {
 		std::unique_lock append_lock(m_program_cache->programs_mutex);
-		for (const auto& record: records) (void)m_program_cache->recording.Append(record);
+		for (const auto& record: records) {
+			(void)m_program_cache->recording.Append(record, !precompile_fast);
+		}
+		if (precompile_fast) {
+			(void)m_program_cache->recording.Flush();
+		}
 	}
 
 	const auto            started = std::chrono::steady_clock::now();
 	std::vector<Replayed> replayed(records.size());
 	// Compute records first, each group in journal order: their pipelines are queued as soon as
 	// their modules exist, and their driver compiles are the longest.
-	std::vector<size_t> order(records.size());
-	std::iota(order.begin(), order.end(), size_t {0});
+	std::vector<size_t> order;
+	order.reserve(records.size());
+	if (precompile_fast) {
+		// Deduplicate identical (ProgramKey, specialization, push_start) records before translating.
+		std::unordered_set<uint64_t> seen_keys;
+		seen_keys.reserve(records.size());
+		std::vector<uint8_t> encoded;
+		for (size_t i = 0; i < records.size(); ++i) {
+			if (ShaderPrecompile::Encode(records[i], encoded)) {
+				const uint64_t sig = XXH3_64bits(encoded.data(), encoded.size());
+				if (!seen_keys.insert(sig).second) continue;
+			}
+			order.push_back(i);
+		}
+	} else {
+		order.resize(records.size());
+		std::iota(order.begin(), order.end(), size_t {0});
+	}
 	const auto compute_end = std::stable_partition(order.begin(), order.end(), [&](size_t index) {
 		return records[index].stage == ShaderType::Compute;
 	});
 	std::span<const size_t> indices;
 	std::atomic_size_t      next {0};
-	const auto              work = [&] {
+	std::atomic_size_t      completed_total {0};
+	const size_t            total_to_replay = order.size();
+	const auto              work            = [&] {
 		for (size_t position = next.fetch_add(1); position < indices.size();
 		     position        = next.fetch_add(1)) {
 			const auto   index  = indices[position];
@@ -1844,6 +2054,16 @@ void PipelineCache::ReplayPrecompiled(std::vector<ShaderPrecompile::PermutationR
 			    ProgramCache::CompileModule(m_graphics.device, params.code, options, std::move(translated),
 			                                record.specialization, record.push_data_start_dword);
 			result.valid = !result.compiled.failed;
+			if (precompile_progress) {
+				const size_t done = completed_total.fetch_add(1, std::memory_order_relaxed) + 1u;
+				if (done == total_to_replay || (done % 100u) == 0u) {
+					PipelineCacheLog("Shader precompile: translated {}/{} ({:.1f}s)", done,
+					                 total_to_replay,
+					                 std::chrono::duration<double>(
+					                     std::chrono::steady_clock::now() - started)
+					                     .count());
+				}
+			}
 		}
 	};
 	// As before the compute pipeline queue (whose thread count is configured): translating with
@@ -2225,9 +2445,17 @@ struct RefreshFastStats {
 	uint64_t ps_skipped      = 0;
 	uint64_t stores_deferred = 0;
 	uint64_t verify_diff     = 0;
+	uint64_t clock_ticks     = 0;
 	std::chrono::steady_clock::time_point window = std::chrono::steady_clock::now();
 
 	void MaybePrint() {
+		static const bool throttle = [] {
+			const char* text = KYTY_GETENV("KYTY_STATS_THROTTLE");
+			return text != nullptr && std::strcmp(text, "0") != 0;
+		}();
+		if (throttle && (++clock_ticks & 4095u) != 0) {
+			return;
+		}
 		const auto now = std::chrono::steady_clock::now();
 		if (now - window < std::chrono::seconds(5)) {
 			return;
@@ -2503,6 +2731,81 @@ PipelineCache::GraphicsPrograms PipelineCache::GetGraphicsPrograms(
 	const void* known_pixel =
 	    prepared != nullptr ? prepared->stages[SpeculatedDraw::Pixel].source : nullptr;
 	const bool mesh_active = vertex_info[0].logical_stage == ShaderType::Mesh;
+	// KYTY_REFRESH_ADOPT_FAST=1 (cloud-29b): with both stages speculated, their reads current and
+	// each source's last permutation matching, adopt as ProgramCache::Get would (AdoptSpeculation,
+	// then the permutation of the adopted specialization) without m_mutex: after the precompile
+	// replay, only this thread changes the sources and their permutations.
+	static const bool adopt_fast = [] {
+		const char* text = KYTY_GETENV("KYTY_REFRESH_ADOPT_FAST");
+		return text != nullptr && std::strcmp(text, "0") != 0;
+	}();
+	if (adopt_fast && prepared != nullptr && prepared->reads_current && !tess_active &&
+	    wait != ProgramWait::Prefetch && known_vertex != nullptr &&
+	    (!pixel_active || known_pixel != nullptr) && !m_program_cache->verify_speculation &&
+	    !m_program_cache->verify_speculation_reads && !m_program_cache->stats_enabled) {
+		auto* const draw = const_cast<SpeculatedDraw*>(prepared);
+		using Source     = ProgramCache::SourceEntry;
+		auto* const vs   = static_cast<Source*>(const_cast<void*>(known_vertex));
+		auto* const ps   = pixel_active ? static_cast<Source*>(const_cast<void*>(known_pixel)) : nullptr;
+		auto&       vs_stage = draw->stages[SpeculatedDraw::Vertex];
+		auto&       ps_stage = draw->stages[SpeculatedDraw::Pixel];
+		// AdoptSpeculation's input check, and the permutation Get's match would keep.
+		const auto match = [](Source& source, const SpeculatedStage& stage, const ShaderParams& params,
+		                      uint32_t cursor) -> uint32_t {
+			const auto user_data = std::span(params.user_data).first(params.user_data_count);
+			const auto index     = source.last_permutation;
+			if (source.skip_dispatch || stage.source != &source || stage.shader_base != params.Base() ||
+			    !std::ranges::equal(stage.user_data, user_data) || index >= source.permutations.size()) {
+				return UINT32_MAX;
+			}
+			const auto& candidate = source.permutations[index];
+			const auto& layout    = candidate.program.bindings;
+			return !candidate.replay_source && !candidate.unrecorded &&
+			               layout.push_data_start_dword == layout.PushStartFor(cursor) &&
+			               candidate.specialization == stage.specialization
+			           ? index
+			           : UINT32_MAX;
+		};
+		uint32_t cursor   = mesh_active ? ShaderRecompiler::IR::PushData::MeshDrawDwordCount : 0;
+		uint32_t ps_index = UINT32_MAX;
+		bool     ok       = true;
+		if (pixel_active) {
+			ps_index = match(*ps, ps_stage, pixel_params, cursor);
+			ok       = ps_index != UINT32_MAX;
+			if (ok) {
+				ps->permutations[ps_index].program.bindings.AdvancePushData(cursor);
+			}
+		}
+		const uint32_t vs_index = ok ? match(*vs, vs_stage, vertex_params[0], cursor) : UINT32_MAX;
+		if (vs_index != UINT32_MAX) {
+			const auto adopt = [&](Source& source, SpeculatedStage& stage, uint32_t index,
+			                       uint32_t& push_cursor) -> ShaderProgram {
+				stage.source = nullptr;
+				std::swap(source.resources, stage.snapshot);
+				std::swap(source.specialization, stage.specialization);
+				source.memo.valid       = false;
+				source.memo.reused      = false;
+				source.last_permutation = index;
+				source.last_push_cursor = push_cursor;
+				auto& permutation       = source.permutations[index];
+				permutation.program.bindings.AdvancePushData(push_cursor);
+				m_program_cache->speculation.adopted++;
+				m_program_cache->speculation.reads_kept++;
+				return permutation.handle;
+			};
+			GraphicsPrograms fast;
+			uint32_t         push_cursor = mesh_active ? ShaderRecompiler::IR::PushData::MeshDrawDwordCount : 0;
+			if (pixel_active) {
+				pixel_info.stage = {.program = &ps->permutations[ps_index].program, .resources = &ps->resources};
+				fast.pixel       = adopt(*ps, ps_stage, ps_index, push_cursor);
+			}
+			g_draw_phases.Mark(DrawPhaseTimer::PixelProgram);
+			vertex_info[0].stage = {.program = &vs->permutations[vs_index].program, .resources = &vs->resources};
+			fast.vertex[0]       = adopt(*vs, vs_stage, vs_index, push_cursor);
+			g_draw_phases.Mark(DrawPhaseTimer::VertexProgram);
+			return fast;
+		}
+	}
 	Common::LockGuard lock(m_mutex);
 	uint32_t          push_data_cursor =
 	    mesh_active ? ShaderRecompiler::IR::PushData::MeshDrawDwordCount : 0;
@@ -2568,6 +2871,8 @@ PipelineCache::GraphicsPrograms PipelineCache::GetGraphicsPrograms(
 	return result;
 }
 
+static bool ComputeFastPathEnabled();
+
 ShaderProgram PipelineCache::GetComputeProgram(const HW::ComputeShaderInfo& regs,
                                                const HW::ShaderRegisters&   sh,
                                                ShaderComputeInputInfo&      input_info,
@@ -2581,7 +2886,12 @@ ShaderProgram PipelineCache::GetComputeProgram(const HW::ComputeShaderInfo& regs
 	uint32_t          push_data_cursor = 0;
 	const auto program = m_program_cache->Get(params, input_info, push_data_cursor, wait, pending);
 	if (program) {
-		m_compute_sources.insert(ComputeSourceKey(regs));
+		// KYTY_COMPUTE_FAST_PATH: the set only grows, so the same key again inserts nothing.
+		const auto key = ComputeSourceKey(regs);
+		if (!ComputeFastPathEnabled() || key != m_last_compute_source_key) {
+			m_compute_sources.insert(key);
+			m_last_compute_source_key = key;
+		}
 	}
 	return program;
 }
@@ -3357,11 +3667,51 @@ void PipelineCache::SaveThread(const std::stop_token& stop) {
 	}
 }
 
+// KYTY_COMPUTE_FAST_PATH=1 (cloud-29b): built compute pipelines are looked up in a direct-mapped
+// table without m_mutex (entries of m_compute_pipelines are never erased, so the pointers stay
+// valid); the table is filled under m_mutex. KYTY_VERIFY_COMPUTE_FAST_PATH=1 checks each hit.
+static bool ComputeFastPathEnabled() {
+	static const bool enabled = [] {
+		const char* text = KYTY_GETENV("KYTY_COMPUTE_FAST_PATH");
+		return text != nullptr && std::strcmp(text, "0") != 0;
+	}();
+	return enabled;
+}
+
+PipelineCache::Pipeline* PipelineCache::FastComputePipeline(uint64_t id) {
+	if (!ComputeFastPathEnabled()) {
+		return nullptr;
+	}
+	const auto& fast = m_compute_pipeline_fast[id & (ComputePipelineFastSize - 1u)];
+	if (fast.id != id || fast.pipeline == nullptr) {
+		return nullptr;
+	}
+	static const bool verify = KYTY_GETENV("KYTY_VERIFY_COMPUTE_FAST_PATH") != nullptr;
+	if (verify) [[unlikely]] {
+		Common::LockGuard lock(m_mutex);
+		const auto        iter = m_compute_pipelines.find(id);
+		if (iter == m_compute_pipelines.end() || iter->second.get() != fast.pipeline) {
+			EXIT("compute-fast-path verify: cached compute pipeline differs\n");
+		}
+	}
+	return fast.pipeline;
+}
+
+void PipelineCache::RememberComputePipeline(uint64_t id, Pipeline* pipeline) {
+	if (ComputeFastPathEnabled()) {
+		m_compute_pipeline_fast[id & (ComputePipelineFastSize - 1u)] = {id, pipeline};
+	}
+}
+
 bool PipelineCache::ComputePipelineReady(const ShaderComputeInputInfo& input_info,
                                          const ShaderProgram&          compute_program) {
 	EXIT_IF(!compute_program);
+	if (FastComputePipeline(compute_program.id) != nullptr) {
+		return true;
+	}
 	Common::LockGuard lock(m_mutex);
-	if (m_compute_pipelines.contains(compute_program.id)) {
+	if (auto iter = m_compute_pipelines.find(compute_program.id); iter != m_compute_pipelines.end()) {
+		RememberComputePipeline(compute_program.id, iter->second.get());
 		return true;
 	}
 	(void)StartComputeBuild(input_info, compute_program, ComputeOrigin::Sync, true);
@@ -3384,6 +3734,9 @@ PipelineCache::GetComputePipeline(const ShaderComputeInputInfo& input_info,
 	KYTY_PROFILER_BLOCK("PipelineCache::CreatePipeline(Compute)", profiler::colors::RedA100);
 
 	EXIT_IF(!compute_program);
+	if (auto* fast = FastComputePipeline(compute_program.id)) {
+		return *fast;
+	}
 
 	const auto                            wait_start = std::chrono::steady_clock::now();
 	std::shared_future<vk::Pipeline>      result;
@@ -3393,6 +3746,7 @@ PipelineCache::GetComputePipeline(const ShaderComputeInputInfo& input_info,
 		Common::LockGuard lock(m_mutex);
 		if (auto iter = m_compute_pipelines.find(compute_program.id);
 		    iter != m_compute_pipelines.end()) {
+			RememberComputePipeline(compute_program.id, iter->second.get());
 			return *iter->second;
 		}
 		if (graphics_debug_dump_enabled()) {
@@ -3490,6 +3844,7 @@ PipelineCache::GetComputePipeline(const ShaderComputeInputInfo& input_info,
 
 	auto [iter, inserted] = m_compute_pipelines.emplace(compute_program.id, std::move(cached));
 	EXIT_IF(!inserted);
+	RememberComputePipeline(compute_program.id, iter->second.get());
 
 	return *iter->second;
 }

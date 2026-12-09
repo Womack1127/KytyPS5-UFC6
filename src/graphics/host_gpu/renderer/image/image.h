@@ -4,6 +4,7 @@
 #include "common/alignment.h"
 #include "common/assert.h"
 #include "common/slotVector.h"
+#include "common/switches.h"
 #include "graphics/host_gpu/graphicContext.h"
 #include "graphics/host_gpu/renderer/image/imageInfo.h"
 
@@ -92,9 +93,44 @@ public:
 	                                   std::optional<ImageSubresourceRange> range);
 	// zero_new = false: the caller overwrites every texel next (TileManager::DetileToImage), so a
 	// new image is not cleared first (KYTY_ZERO_NEW_IMAGES).
+	static bool TransitInlineEnabled() noexcept {
+		static const bool enabled = [] {
+			const char* text = KYTY_GETENV("KYTY_TRANSIT_INLINE");
+			return text != nullptr && text[0] != '0';
+		}();
+		return enabled;
+	}
+	void TransitSlow(vk::ImageLayout destination_layout, vk::AccessFlags2 destination_access,
+	                 std::optional<ImageSubresourceRange> range, vk::CommandBuffer command_buffer,
+	                 bool zero_new = true);
 	void Transit(vk::ImageLayout destination_layout, vk::AccessFlags2 destination_access,
 	             std::optional<ImageSubresourceRange> range, vk::CommandBuffer command_buffer,
-	             bool zero_new = true);
+	             bool zero_new = true) {
+		if (TransitInlineEnabled() && backing.image != nullptr &&
+		    destination_layout != vk::ImageLayout::eUndefined) {
+			constexpr auto write_access = vk::AccessFlagBits2::eTransferWrite |
+			                              vk::AccessFlagBits2::eShaderWrite |
+			                              vk::AccessFlagBits2::eMemoryWrite;
+			if (!(destination_access & write_access)) {
+				if (backing.subresource_states.empty()) {
+					if (backing.state.layout == destination_layout &&
+					    backing.state.access_mask == destination_access) [[likely]] {
+						return;
+					}
+				} else if (range && range->level_count == 1 && range->layer_count == 1 &&
+				           !info.IsVolume()) {
+					const auto idx = range->base_level * info.resources.layers + range->base_layer;
+					if (idx < backing.subresource_states.size()) {
+						const auto& s = backing.subresource_states[idx];
+						if (s.layout == destination_layout && s.access_mask == destination_access) {
+							return;
+						}
+					}
+				}
+			}
+		}
+		TransitSlow(destination_layout, destination_access, range, command_buffer, zero_new);
+	}
 	// [offset, offset + size) is the guest data's range in `buffer`; `capacity` is the whole
 	// VkBuffer's size. Regions that would run past `capacity` are clamped (see ClampCopyRegions).
 	void Upload(std::span<const vk::BufferImageCopy> copies, vk::Buffer buffer, uint64_t offset,
@@ -286,6 +322,11 @@ public:
 	bool             stencil_restored = false;
 	// The current stencil plane's mapping into the depth image, also retained by its association.
 	ImageSubresourceRange stencil_subresources;
+	// KYTY_DEPTH_STENCIL_REUSE / KYTY_SAMPLE_DEPTH_CLEAN: last associated stencil record & HTile stale stamp.
+	ImageId          last_stencil_id {};
+	uint64_t         last_stencil_gen     = 0;
+	uint64_t         last_stencil_gc_tick = 0;
+	uint64_t         htile_stale_gen      = 0;
 	uint64_t         tick_accessed_last = 0;
 	// Alias coherence (TextureCache::SyncAliases): the order of the image's last GPU write among
 	// all images, and whether that write is still only in the native image (not yet tiled into

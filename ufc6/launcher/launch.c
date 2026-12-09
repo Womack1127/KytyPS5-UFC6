@@ -787,6 +787,12 @@ static void BuildCommandLine(const int *v, const LaunchConfig *cfg, const wchar_
     if ((unsigned)v[LO_CTRL_COLOR] & 0x01000000u)
         _snwprintf(colorArg, 48, L" --controller-color #%06X", (unsigned)v[LO_CTRL_COLOR] & 0xFFFFFFu);
 
+    /* First launch (no Vulkan pipeline cache yet): async pipelines skip every draw whose pipeline is
+       still compiling, which showed as broken menus. Compile them in line once; later launches go async. */
+    wchar_t pipeCache[MAX_PATH];
+    JoinPath(pipeCache, MAX_PATH, cfg->runDir, L"_PipelineCache\\PPSA23566.bin");
+    const int asyncPipes = v[LO_ASYNC_PIPE] && PathExists(pipeCache);
+
     _snwprintf(cmd, cap,
         L"\"%s\" --game \"%s\" --screen-width %d --screen-height %d%s"
         L" --present-mode %s%s%s"
@@ -805,7 +811,7 @@ static void BuildCommandLine(const int *v, const LaunchConfig *cfg, const wchar_
         v[LO_DUALSENSE] ? L" --dualsense-fix" : L"", v[LO_CTRL_VIB], v[LO_CTRL_VOL], colorArg,
         v[LO_LANG], uname, v[LO_TROPHY] ? L"true" : L"false",
         v[LO_OVERLAY] ? L"true" : L"false",
-        v[LO_ASYNC_PIPE] ? L"true" : L"false", v[LO_SHADER_PRE] ? L"true" : L"false",
+        asyncPipes ? L"true" : L"false", v[LO_SHADER_PRE] ? L"true" : L"false",
         outPatch, v[LO_DIAG] ? L" --drain-stats 30" : L"");
     cmd[cap - 1] = 0;
 }
@@ -914,6 +920,12 @@ int LaunchStart(const int *v, const LaunchConfig *cfg, wchar_t *msg, int n)
     Env(L"KYTY_WAVE64_WARPS_ONLY", NULL);
     Env(L"KYTY_SHADER_REPLACE", v[LO_TUNED] ? cfg->shaderDir : NULL);
     Env(L"KYTY_GPU_ZONES", NULL);
+    /* Code-free shader map (offsets + digests into the user's own game files): an empty journal
+       (first launch) is rebuilt from it, so the shaders translate before the first draw. */
+    wchar_t shaderMap[MAX_PATH];
+    JoinPath(shaderMap, MAX_PATH, cfg->runDir, L"shader_map.json");
+    Env(L"KYTY_SHADER_MAP", PathExists(shaderMap) ? shaderMap : NULL);
+    Env(L"KYTY_SHADER_MAP_ROOT", cfg->gameDir[0] ? cfg->gameDir : NULL);   /* /app0 is not mounted yet at that point */
 
     SYSTEMTIME t; GetLocalTime(&t);
     wchar_t stamp[32], pretty[64];

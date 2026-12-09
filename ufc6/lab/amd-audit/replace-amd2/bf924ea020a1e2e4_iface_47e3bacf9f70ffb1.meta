@@ -1,0 +1,3 @@
+# wave-size agnostic (no subgroup ops, or quad ops only): any host subgroup size
+min_subgroup=1
+max_subgroup=128

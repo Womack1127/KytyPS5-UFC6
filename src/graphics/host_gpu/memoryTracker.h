@@ -66,6 +66,12 @@ public:
 		return granted;
 	}
 	[[nodiscard]] bool HasArmedPages(uint64_t vaddr, uint64_t size);
+	// Monotonic generation incremented after any page transitions to CPU-dirty (before write
+	// protection is lifted). Pairing load(acquire) before IsRegionCpuCleanHint lets callers skip
+	// repeat slice/word walks while the generation is unchanged.
+	[[nodiscard]] uint64_t CpuDirtyGeneration() const noexcept {
+		return m_cpu_dirty_gen.load(std::memory_order_acquire);
+	}
 	// Lock-free and possibly stale: whether the tracker page holding vaddr is GPU-dirty. Only
 	// for choosing a read path whose outcome stays correct either way.
 	[[nodiscard]] bool IsPageGpuDirtyHint(uint64_t vaddr) const noexcept {
@@ -306,6 +312,7 @@ private:
 	std::unique_ptr<std::atomic<uint64_t>[]>       m_bda_summary;
 	// Pages armed by recorded downloads across all regions; zero lets queries skip the walk.
 	std::atomic<int64_t>                           m_armed_pages {0};
+	std::atomic<uint64_t>                          m_cpu_dirty_gen {1};
 };
 
 } // namespace Libs::Graphics

@@ -71,6 +71,11 @@ public:
 	// KYTY_OVERLAP_TARGETS=0 gives overlap lookups no generation (every draw looks its targets up
 	// again, as before); KYTY_DEBUG_AB=overlap alternates.
 	[[nodiscard]] static bool   OverlapTargetsEnabled() noexcept;
+	// KYTY_OVERLAP_TEXTURES=1: overlap lookups of sampled textures get a generation as well.
+	[[nodiscard]] static bool   OverlapTexturesEnabled() noexcept;
+	// KYTY_VERIFY_OVERLAP_TEXTURES=1: checks a texture kept from an overlap lookup.
+	void VerifyOverlapTextureRefind(ImageId id, const ImageDesc& request, const ImageDesc& resolved,
+	                                bool exact_format);
 	// KYTY_VERIFY_OVERLAP_TARGETS=1: checks a target kept from an overlap lookup against a full one.
 	void                        VerifyOverlapRefind(ImageId id, const ImageDesc& desc, bool exact_format);
 	// FindImage's bookkeeping for a request FindImage resolved to id under generation (see
@@ -100,6 +105,7 @@ public:
 	// registered or unregistered since it took the generation (see CurrentTargetState): the slot
 	// still holds the image, and the range's generation needs no lookup.
 	[[nodiscard]] bool          IsTextureClean(ImageId id) const noexcept;
+	[[nodiscard]] bool          IsStencilRecordClean(ImageId depth_id, const Image& depth) const noexcept;
 	// Whether FinishFind's color clear for this request on `id` would do nothing: the surface has
 	// no color metadata, or its last check was for the same request and still holds.
 	[[nodiscard]] bool IsColorClearCurrent(ImageId id, const ImageDesc& desc,
@@ -124,6 +130,19 @@ public:
 	}
 	[[nodiscard]] uint64_t SurfaceMetaGeneration() const noexcept {
 		return m_surface_meta_generation.load(std::memory_order_acquire);
+	}
+	[[nodiscard]] uint64_t MetaClearGeneration() const noexcept {
+		return m_meta_clear_generation.load(std::memory_order_acquire);
+	}
+	// KYTY_COMPUTE_FAST_PATH: a lock-free filter in front of IsMeta. false: address is not a key of
+	// m_surface_metas; true: ask IsMeta. Bits are added on insert and rebuilt on erase (under m_lock).
+	[[nodiscard]] bool MayBeMeta(uint64_t address) const noexcept {
+		if (address == 0 || m_meta_bloom_count.load(std::memory_order_acquire) == 0) {
+			return false;
+		}
+		const auto [b1, b2] = MetaBloomBits(address);
+		return (m_meta_bloom[b1 >> 6u].load(std::memory_order_relaxed) & (1ull << (b1 & 63u))) != 0 &&
+		       (m_meta_bloom[b2 >> 6u].load(std::memory_order_relaxed) & (1ull << (b2 & 63u))) != 0;
 	}
 	// What a successful RefindImage depends on besides its request: the image set, and the tick
 	// and GC tick its bookkeeping keys on. While this is unchanged, repeating a request that
@@ -443,6 +462,33 @@ private:
 	std::unordered_set<ImageId>                       m_download_images;
 	std::unordered_map<uint64_t, StencilKeeper>       m_stencil_keepers;
 	std::map<uint64_t, MetaDataInfo>                  m_surface_metas;
+	// MayBeMeta's 256-bit filter over m_surface_metas' keys, two bits per key.
+	std::array<std::atomic<uint64_t>, 4> m_meta_bloom {};
+	std::atomic<uint32_t>                m_meta_bloom_count {0};
+	static std::pair<uint32_t, uint32_t> MetaBloomBits(uint64_t address) noexcept {
+		const uint64_t h1 = (address >> 8u) * 0x9e3779b97f4a7c15ull;
+		const uint64_t h2 = (h1 ^ (h1 >> 32u)) * 0xbf58476d1ce4e5b9ull;
+		return {static_cast<uint32_t>(h1 >> 56u), static_cast<uint32_t>(h2 >> 56u)};
+	}
+	void AddMetaBloom(uint64_t address) noexcept {
+		const auto [b1, b2] = MetaBloomBits(address);
+		m_meta_bloom[b1 >> 6u].fetch_or(1ull << (b1 & 63u), std::memory_order_relaxed);
+		m_meta_bloom[b2 >> 6u].fetch_or(1ull << (b2 & 63u), std::memory_order_relaxed);
+		m_meta_bloom_count.store(static_cast<uint32_t>(m_surface_metas.size()), std::memory_order_release);
+	}
+	// After an erase: stale bits only cost a fallback to IsMeta, so this only keeps the filter useful.
+	void RebuildMetaBloom() noexcept {
+		std::array<uint64_t, 4> bits {};
+		for (const auto& [address, info]: m_surface_metas) {
+			const auto [b1, b2] = MetaBloomBits(address);
+			bits[b1 >> 6u] |= 1ull << (b1 & 63u);
+			bits[b2 >> 6u] |= 1ull << (b2 & 63u);
+		}
+		for (size_t i = 0; i < bits.size(); i++) {
+			m_meta_bloom[i].store(bits[i], std::memory_order_relaxed);
+		}
+		m_meta_bloom_count.store(static_cast<uint32_t>(m_surface_metas.size()), std::memory_order_release);
+	}
 	// Bumped when a surface's clear state changes (ClearMeta, TouchMeta). With
 	// m_surface_meta_generation it validates m_meta_clear_memo.
 	std::atomic<uint64_t> m_meta_clear_generation {0};
@@ -479,6 +525,7 @@ private:
 		ImageId  image {};
 	};
 	std::vector<StaleHtile>            m_htile_stale;
+	uint64_t                           m_htile_stale_drop_gen = 1;
 	void MarkHtileStale(const ImageDesc& desc, ImageId image);
 	void SynthesizeHtile(const StaleHtile& surface);
 	// Uniform HTile-clearing fills at addresses not (yet) known as HTile (see NotePendingHtileFill).

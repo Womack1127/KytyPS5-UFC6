@@ -6,6 +6,7 @@
 #include "common/switches.h"
 #include "graphics/guest_gpu/gpu_defs.h"
 #include "graphics/host_gpu/graphicContext.h"
+#include "graphics/host_gpu/portability.h"
 #include "graphics/host_gpu/renderer/debug.h"
 #include "graphics/host_gpu/renderer/pipeline/descriptors.h"
 #include "graphics/host_gpu/renderer/pipeline/pipelineCache.h"
@@ -376,7 +377,15 @@ void BuildGraphicsPipelineState(GraphicsPipelineState& state, GraphicContext& gr
 		// compiles fragment shaders as wave64 by default: in a wave32 shader, host lanes 32-63
 		// would then read lanes 0-31's masks, so EXECZ loop exits could skip their work. Request
 		// the guest's wave size wherever the driver takes one for fragment shaders.
-		const auto wave_size = ps_input_info->wave_size;
+		static const bool replace_portable_v2 = [] {
+			const char* v = KYTY_GETENV("KYTY_REPLACE_PORTABLE_V2");
+			return v != nullptr && v[0] != '\0' && std::strcmp(v, "0") != 0;
+		}();
+		const auto required =
+		    (replace_portable_v2 && ps_input_info->stage.program != nullptr)
+		        ? ps_input_info->stage.program->required_subgroup
+		        : 0u;
+		const auto wave_size = required != 0u ? required : ps_input_info->wave_size;
 		if (graphics.compute_subgroup_size_control_enabled &&
 		    (graphics.required_subgroup_size_stages & vk::ShaderStageFlagBits::eFragment) &&
 		    wave_size >= graphics.min_subgroup_size && wave_size <= graphics.max_subgroup_size) {
@@ -620,12 +629,37 @@ void BuildGraphicsPipelineState(GraphicsPipelineState& state, GraphicContext& gr
 	state.uses_tessellation = state.rect_list || tessellation;
 }
 
+// KYTY_GPL_INDEPENDENT_SETS=1: use VK_PIPELINE_LAYOUT_CREATE_INDEPENDENT_SETS_BIT_EXT on
+// NVIDIA/Intel so pre-raster and fragment library parts are cached independently of the other
+// stage's descriptor set. Disabled on AMD (26.6 driver device-loss bug) unless forced.
+bool GplIndependentSetsEnabled(const GraphicContext& graphics) {
+	static const bool requested = [] {
+		const char* v = KYTY_GETENV("KYTY_GPL_INDEPENDENT_SETS");
+		return v != nullptr && v[0] != '\0' && std::strcmp(v, "0") != 0;
+	}();
+	if (!requested) return false;
+	static const bool active = [&] {
+		const uint32_t vendor = graphics.GetPhysicalDeviceProperties().vendorID;
+		if (vendor == 0x1002u && !Portability::ForceEnabled()) {
+			Log::WriteToConsoleAndLog(
+			    "PipelineLibrary: KYTY_GPL_INDEPENDENT_SETS=1 suppressed on AMD "
+			    "(driver device-loss bug; set KYTY_PORTABILITY_FORCE=1 to override)\n");
+			return false;
+		}
+		Log::WriteToConsoleAndLog("PipelineLibrary: KYTY_GPL_INDEPENDENT_SETS=1 enabled\n");
+		return true;
+	}();
+	return active;
+}
+
 vk::PipelineLayout CreatePipelineLayout(GraphicContext&                        graphics,
                                         std::span<const vk::DescriptorSetLayout> set_layouts,
-                                        vk::ShaderStageFlags                     push_stages) {
+                                        vk::ShaderStageFlags                     push_stages,
+                                        vk::PipelineLayoutCreateFlags            flags = {}) {
 	const vk::PushConstantRange push_constants {push_stages, 0,
 	                                            ShaderRecompiler::IR::NativePushConstantSize};
 	vk::PipelineLayoutCreateInfo info {};
+	info.flags                  = flags;
 	info.setLayoutCount         = static_cast<uint32_t>(set_layouts.size());
 	info.pSetLayouts            = set_layouts.data();
 	info.pushConstantRangeCount = 1;
@@ -638,7 +672,8 @@ vk::PipelineLayout CreatePipelineLayout(GraphicContext&                        g
 
 // The pipeline's own two descriptor sets and its pipeline layout.
 void CreateGraphicsLayouts(GraphicContext& graphics, PipelineCache::Pipeline& pipeline,
-                           const GraphicsPipelineState& state, vk::ShaderStageFlags push_stages) {
+                           const GraphicsPipelineState& state, vk::ShaderStageFlags push_stages,
+                           bool independent_sets = false) {
 	pipeline.uses_push_descriptors = state.vertex_uses_push;
 	pipeline.pixel_uses_push       = state.pixel_uses_push;
 	pipeline.descriptor_set_layout =
@@ -653,7 +688,9 @@ void CreateGraphicsLayouts(GraphicContext& graphics, PipelineCache::Pipeline& pi
 		set_layouts.push_back(graphics.bindless_layout);
 	}
 	EXIT_IF(pipeline.pipeline_layout != nullptr);
-	pipeline.pipeline_layout = CreatePipelineLayout(graphics, set_layouts, push_stages);
+	const auto flags = independent_sets ? vk::PipelineLayoutCreateFlagBits::eIndependentSetsEXT
+	                                    : vk::PipelineLayoutCreateFlags {};
+	pipeline.pipeline_layout = CreatePipelineLayout(graphics, set_layouts, push_stages, flags);
 }
 
 void CreateMonolithicPipeline(GraphicContext& graphics, PipelineCache::Pipeline& pipeline,
@@ -750,13 +787,28 @@ struct LibraryPartKeys {
 };
 
 LibraryPartKeys BuildLibraryPartKeys(const GraphicsPipelineState&           state,
-                                     const PipelineCache::GraphicsPrograms& programs) {
+                                     const PipelineCache::GraphicsPrograms& programs,
+                                     bool                                   independent_sets) {
 	LibraryPartKeys keys;
 	std::string     layout_key;
-	AppendBindingsKey(layout_key, state.vertex_bindings, state.vertex_uses_push);
-	AppendBindingsKey(layout_key, state.pixel_bindings, state.pixel_uses_push);
-	AppendKey(layout_key, static_cast<uint32_t>(LibraryPushStages(state)));
-	AppendKey(layout_key, state.uses_bindless);
+	std::string     pre_layout_key;
+	std::string     frag_layout_key;
+	if (independent_sets) {
+		AppendBindingsKey(pre_layout_key, state.vertex_bindings, state.vertex_uses_push);
+		AppendKey(pre_layout_key, static_cast<uint32_t>(LibraryPushStages(state)));
+		AppendKey(pre_layout_key, state.uses_bindless);
+		AppendKey(pre_layout_key, uint8_t {1});
+
+		AppendBindingsKey(frag_layout_key, state.pixel_bindings, state.pixel_uses_push);
+		AppendKey(frag_layout_key, static_cast<uint32_t>(LibraryPushStages(state)));
+		AppendKey(frag_layout_key, state.uses_bindless);
+		AppendKey(frag_layout_key, uint8_t {1});
+	} else {
+		AppendBindingsKey(layout_key, state.vertex_bindings, state.vertex_uses_push);
+		AppendBindingsKey(layout_key, state.pixel_bindings, state.pixel_uses_push);
+		AppendKey(layout_key, static_cast<uint32_t>(LibraryPushStages(state)));
+		AppendKey(layout_key, state.uses_bindless);
+	}
 
 	auto& vertex_input_key = keys.vertex_input;
 	vertex_input_key       = "V";
@@ -787,7 +839,7 @@ LibraryPartKeys BuildLibraryPartKeys(const GraphicsPipelineState&           stat
 	AppendKey(pre_raster_key, static_cast<uint32_t>(state.rasterizer.cullMode));
 	AppendKey(pre_raster_key, state.rasterizer.frontFace);
 	AppendKey(pre_raster_key, state.rasterizer.polygonMode);
-	pre_raster_key += layout_key;
+	pre_raster_key += independent_sets ? pre_layout_key : layout_key;
 
 	if (state.with_depth && state.depth_stencil.depthBoundsTestEnable == VK_TRUE) {
 		keys.depth_stencil = state.depth_stencil;
@@ -806,7 +858,7 @@ LibraryPartKeys BuildLibraryPartKeys(const GraphicsPipelineState&           stat
 		AppendKey(fragment_key, state.shared_dynamic_state_count);
 		AppendKey(pre_raster_key, state.shared_dynamic_state_count);
 	}
-	fragment_key += layout_key;
+	fragment_key += independent_sets ? frag_layout_key : layout_key;
 
 	auto& output_key = keys.output;
 	output_key       = "O";
@@ -885,10 +937,11 @@ uint32_t CreateLibraryPipeline(GraphicContext& graphics, PipelineCache::Pipeline
 	shared_dynamic_state.dynamicStateCount = state.shared_dynamic_state_count;
 	shared_dynamic_state.pDynamicStates    = state.dynamic_states.data();
 
-	const auto push_stages = LibraryPushStages(state);
-	CreateGraphicsLayouts(graphics, pipeline, state, push_stages);
+	const bool independent_sets = GplIndependentSetsEnabled(graphics);
+	const auto push_stages      = LibraryPushStages(state);
+	CreateGraphicsLayouts(graphics, pipeline, state, push_stages, independent_sets);
 	pipeline.push_constant_stages = push_stages;
-	auto keys = BuildLibraryPartKeys(state, programs);
+	auto keys = BuildLibraryPartKeys(state, programs, independent_sets);
 
 	uint32_t   built           = 0;
 	const auto found_input     = libraries.Find(keys.vertex_input);
@@ -900,14 +953,32 @@ uint32_t CreateLibraryPipeline(GraphicContext& graphics, PipelineCache::Pipeline
 	auto       fragment        = found_fragment.pipeline;
 	auto       fragment_output = found_output.pipeline;
 	built |= (found_pre.prefetched ? 1u << 5u : 0u) | (found_fragment.prefetched ? 1u << 6u : 0u);
-	const auto& layout = pipeline.pipeline_layout;
+	const auto&        layout      = pipeline.pipeline_layout;
+	vk::PipelineLayout pre_layout  = layout;
+	vk::PipelineLayout frag_layout = layout;
+	if (independent_sets) {
+		if (pre_raster == nullptr) {
+			std::vector<vk::DescriptorSetLayout> pre_sets {pipeline.descriptor_set_layout,
+			                                               vk::DescriptorSetLayout {}};
+			if (state.uses_bindless) pre_sets.push_back(graphics.bindless_layout);
+			pre_layout = CreatePipelineLayout(graphics, pre_sets, push_stages,
+			                                  vk::PipelineLayoutCreateFlagBits::eIndependentSetsEXT);
+		}
+		if (fragment == nullptr) {
+			std::vector<vk::DescriptorSetLayout> frag_sets {vk::DescriptorSetLayout {},
+			                                                pipeline.pixel_set_layout};
+			if (state.uses_bindless) frag_sets.push_back(graphics.bindless_layout);
+			frag_layout = CreatePipelineLayout(graphics, frag_sets, push_stages,
+			                                   vk::PipelineLayoutCreateFlagBits::eIndependentSetsEXT);
+		}
+	}
 
 	// The two shader parts hold nearly all of the compile time; when both are new, the fragment
 	// part compiles on another thread while this one compiles the pre-rasterization part.
 	std::future<vk::Pipeline> fragment_compile;
 	if (fragment == nullptr) {
 		const auto compile = [&] {
-			return CreateFragmentPart(graphics, state, keys.depth_stencil, layout, driver_cache,
+			return CreateFragmentPart(graphics, state, keys.depth_stencil, frag_layout, driver_cache,
 			                          false);
 		};
 		if (pre_raster == nullptr) {
@@ -919,13 +990,15 @@ uint32_t CreateLibraryPipeline(GraphicContext& graphics, PipelineCache::Pipeline
 	}
 	if (pre_raster == nullptr) {
 		pre_raster = libraries.Insert(
-		    keys.pre_raster, CreatePreRasterPart(graphics, state, layout, driver_cache, false));
+		    keys.pre_raster, CreatePreRasterPart(graphics, state, pre_layout, driver_cache, false));
 		built |= 1u << 1u;
 	}
 	if (fragment_compile.valid()) {
 		fragment = libraries.Insert(keys.fragment, fragment_compile.get());
 		built |= 1u << 2u;
 	}
+	if (pre_layout != layout) graphics.device.destroyPipelineLayout(pre_layout, nullptr);
+	if (frag_layout != layout) graphics.device.destroyPipelineLayout(frag_layout, nullptr);
 	if (vertex_input == nullptr && !state.mesh) {
 		vk::GraphicsPipelineCreateInfo info {};
 		info.pVertexInputState   = &state.vertex_input;
@@ -1002,9 +1075,10 @@ uint32_t PrefetchLibraryParts(GraphicContext& graphics, const PipelineRenderingS
 		}
 		return 0;
 	}
-	const auto keys = BuildLibraryPartKeys(*state, programs);
-	const bool need_pre      = !libraries.Contains(keys.pre_raster);
-	const bool need_fragment = !libraries.Contains(keys.fragment);
+	const bool independent_sets = GplIndependentSetsEnabled(graphics);
+	const auto keys             = BuildLibraryPartKeys(*state, programs, independent_sets);
+	const bool need_pre         = !libraries.Contains(keys.pre_raster);
+	const bool need_fragment    = !libraries.Contains(keys.fragment);
 	// A skipped draw waits for these parts: its jobs go ahead of look-ahead prefetches.
 	const bool urgent = ready != nullptr;
 	if (urgent) {
@@ -1020,24 +1094,49 @@ uint32_t PrefetchLibraryParts(GraphicContext& graphics, const PipelineRenderingS
 	if (!need_pre && !need_fragment) {
 		return 0;
 	}
-	// A layout identically defined to the one the pipeline itself will create.
-	PipelineCache::Pipeline layouts;
-	CreateGraphicsLayouts(graphics, layouts, *state, LibraryPushStages(*state));
-	const std::array set_layouts {layouts.descriptor_set_layout, layouts.pixel_set_layout};
-	libraries.KeepLayout(layouts.pipeline_layout, set_layouts);
-	const auto layout = layouts.pipeline_layout;
+	const auto         push_stages = LibraryPushStages(*state);
+	vk::PipelineLayout pre_layout  = nullptr;
+	vk::PipelineLayout frag_layout = nullptr;
+	if (independent_sets) {
+		if (need_pre) {
+			const auto vs_set = CreateSetLayout(graphics, state->vertex_bindings, state->vertex_uses_push);
+			std::vector<vk::DescriptorSetLayout> pre_sets {vs_set, vk::DescriptorSetLayout {}};
+			if (state->uses_bindless) pre_sets.push_back(graphics.bindless_layout);
+			pre_layout = CreatePipelineLayout(graphics, pre_sets, push_stages,
+			                                  vk::PipelineLayoutCreateFlagBits::eIndependentSetsEXT);
+			const std::array keep_sets {vs_set, vk::DescriptorSetLayout {}};
+			libraries.KeepLayout(pre_layout, keep_sets);
+		}
+		if (need_fragment) {
+			const auto ps_set = CreateSetLayout(graphics, state->pixel_bindings, state->pixel_uses_push);
+			std::vector<vk::DescriptorSetLayout> frag_sets {vk::DescriptorSetLayout {}, ps_set};
+			if (state->uses_bindless) frag_sets.push_back(graphics.bindless_layout);
+			frag_layout = CreatePipelineLayout(graphics, frag_sets, push_stages,
+			                                   vk::PipelineLayoutCreateFlagBits::eIndependentSetsEXT);
+			const std::array keep_sets {vk::DescriptorSetLayout {}, ps_set};
+			libraries.KeepLayout(frag_layout, keep_sets);
+		}
+	} else {
+		// A layout identically defined to the one the pipeline itself will create.
+		PipelineCache::Pipeline layouts;
+		CreateGraphicsLayouts(graphics, layouts, *state, push_stages, false);
+		const std::array set_layouts {layouts.descriptor_set_layout, layouts.pixel_set_layout};
+		libraries.KeepLayout(layouts.pipeline_layout, set_layouts);
+		pre_layout  = layouts.pipeline_layout;
+		frag_layout = layouts.pipeline_layout;
+	}
 
 	uint32_t queued = 0;
 	if (need_pre &&
-	    libraries.Prefetch(keys.pre_raster, [&graphics, state, layout, driver_cache] {
-		    return CreatePreRasterPart(graphics, *state, layout, driver_cache, true);
+	    libraries.Prefetch(keys.pre_raster, [&graphics, state, pre_layout, driver_cache] {
+		    return CreatePreRasterPart(graphics, *state, pre_layout, driver_cache, true);
 	    }, urgent)) {
 		queued++;
 	}
 	if (need_fragment &&
-	    libraries.Prefetch(keys.fragment, [&graphics, state, layout, driver_cache,
+	    libraries.Prefetch(keys.fragment, [&graphics, state, frag_layout, driver_cache,
 	                                       depth_stencil = keys.depth_stencil] {
-		    return CreateFragmentPart(graphics, *state, depth_stencil, layout, driver_cache, true);
+		    return CreateFragmentPart(graphics, *state, depth_stencil, frag_layout, driver_cache, true);
 	    }, urgent)) {
 		queued++;
 	}
@@ -1287,19 +1386,28 @@ Common::UniqueFunction<vk::Pipeline> PrepareComputePipeline(GraphicContext&     
 		info.basePipelineIndex = -1;
 		vk::Pipeline pipeline  = nullptr;
 		const auto   started   = std::chrono::steady_clock::now();
-		// A compile still running after 10 s names its shader while the game stalls on it.
-		std::promise<void> compiled;
-		auto watch = std::async(std::launch::async, [finished = compiled.get_future(), shader_hash] {
-			if (finished.wait_for(std::chrono::seconds(10)) == std::future_status::timeout) {
-				std::printf("PipelineCache: compute pipeline %016llx still compiling in the driver\n",
-				            static_cast<unsigned long long>(shader_hash));
-				std::fflush(stdout);
-			}
-		});
-		const auto created =
-		    driver_cache.CreateCompute(graphics.device, info, &pipeline);
-		compiled.set_value();
-		watch.wait();
+		// KYTY_PRECOMPILE_FAST=1: skip spawning a watchdog thread per compute pipeline compile.
+		static const bool skip_watchdog = [] {
+			const char* v = KYTY_GETENV("KYTY_PRECOMPILE_FAST");
+			return v != nullptr && v[0] != '\0' && std::strcmp(v, "0") != 0;
+		}();
+		vk::Result created = vk::Result::eErrorUnknown;
+		if (skip_watchdog) {
+			created = driver_cache.CreateCompute(graphics.device, info, &pipeline);
+		} else {
+			// A compile still running after 10 s names its shader while the game stalls on it.
+			std::promise<void> compiled;
+			auto watch = std::async(std::launch::async, [finished = compiled.get_future(), shader_hash] {
+				if (finished.wait_for(std::chrono::seconds(10)) == std::future_status::timeout) {
+					std::printf("PipelineCache: compute pipeline %016llx still compiling in the driver\n",
+					            static_cast<unsigned long long>(shader_hash));
+					std::fflush(stdout);
+				}
+			});
+			created = driver_cache.CreateCompute(graphics.device, info, &pipeline);
+			compiled.set_value();
+			watch.wait();
+		}
 		if (created != vk::Result::eSuccess) {
 			LOGF("PipelineCache: compute pipeline creation failed\n");
 			return vk::Pipeline {};

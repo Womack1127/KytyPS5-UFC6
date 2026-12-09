@@ -1473,6 +1473,7 @@ KYTY_CP_OP_PARSER(CpOpCondExec) {
 	EXIT_NOT_IMPLEMENTED(addr == 0);
 	EXIT_NOT_IMPLEMENTED(payload_dw + exec_count >= dw);
 
+	cp.DrainSplitBackend("cond_exec");
 	cp.AdvanceBdaEpoch();
 	if (*reinterpret_cast<const volatile uint32_t*>(addr) == 0) {
 		return payload_dw + exec_count;
@@ -1508,6 +1509,7 @@ KYTY_CP_OP_PARSER(CpOpBranch) {
 	EXIT_NOT_IMPLEMENTED(function > 6);
 	EXIT_NOT_IMPLEMENTED(then_buffer == nullptr || then_num_dw == 0);
 
+	cp.DrainSplitBackend("branch");
 	cp.AdvanceBdaEpoch();
 	const bool take_then = TestWaitRegMemValue(*compare_addr, reference, mask, function);
 	LOGF("\t branch: take=%u then=0x%016" PRIx64 "/%" PRIu32 " else=0x%016" PRIx64 "/%" PRIu32 "\n",
@@ -2021,13 +2023,21 @@ KYTY_CP_OP_PARSER(CpOpIndirectBuffer) {
 // come from the backing. The title keeps its pair lists on pages with compute output; reading them in
 // place faulted and drained the GPU (~1.8 ms a frame once labels stopped draining).
 // Pairs the GPU did write still fault and wait, as before.
-static uint32_t* ReadIndirectPairs(uint32_t* pairs, uint32_t num_pairs) {
+static uint32_t* ReadIndirectPairs(CommandProcessor& cp, uint32_t* pairs, uint32_t num_pairs) {
 	static const bool enabled = [] {
 		const char* text = KYTY_GETENV("KYTY_INDIRECT_REGS_BACKING");
 		return text != nullptr && std::strcmp(text, "0") != 0;
 	}();
 	if (!enabled) {
+		if (cp.GetSplitWorker() != nullptr) {
+			cp.DrainSplitBackend("indirect_pairs_off");
+		}
 		return pairs;
+	}
+	if (cp.GetSplitWorker() != nullptr &&
+	    cp.IsRangeGpuDirtyHint(reinterpret_cast<uint64_t>(pairs),
+	                           static_cast<uint64_t>(num_pairs) * 2u * sizeof(uint32_t))) {
+		cp.DrainSplitBackend("indirect_pairs_dirty");
 	}
 	thread_local std::vector<uint32_t> copy;
 	copy.resize(static_cast<size_t>(num_pairs) * 2);
@@ -2073,7 +2083,7 @@ KYTY_CP_OP_PARSER(CpOpIndirectCxRegs) {
 	if (indirect_buffer == nullptr) {
 		EXIT("indirect CX registers have null address, num_regs = %" PRIu32 "\n", indirect_num_dw);
 	}
-	indirect_buffer = ReadIndirectPairs(indirect_buffer, indirect_num_dw);
+	indirect_buffer = ReadIndirectPairs(cp, indirect_buffer, indirect_num_dw);
 	for (uint32_t i = 0; i < indirect_num_dw; i++, indirect_buffer += 2) {
 		// Keep the encoded offset for packet control values, and use the normalized offset
 		// only for register dispatch.
@@ -2152,7 +2162,7 @@ KYTY_CP_OP_PARSER(CpOpIndirectShRegs) {
 		EXIT("indirect SH registers have null address, num_regs = %" PRIu32 "\n", indirect_num_dw);
 	}
 	const auto indirect_address = reinterpret_cast<uint64_t>(indirect_buffer);
-	indirect_buffer             = ReadIndirectPairs(indirect_buffer, indirect_num_dw);
+	indirect_buffer             = ReadIndirectPairs(cp, indirect_buffer, indirect_num_dw);
 
 	for (uint32_t i = 0; i < indirect_num_dw; i++, indirect_buffer += 2) {
 		auto raw_cmd_offset = indirect_buffer[0];
@@ -2215,7 +2225,7 @@ KYTY_CP_OP_PARSER(CpOpIndirectUcRegs) {
 	if (indirect_buffer == nullptr) {
 		EXIT("indirect UC registers have null address, num_regs = %" PRIu32 "\n", indirect_num_dw);
 	}
-	indirect_buffer = ReadIndirectPairs(indirect_buffer, indirect_num_dw);
+	indirect_buffer = ReadIndirectPairs(cp, indirect_buffer, indirect_num_dw);
 	for (uint32_t i = 0; i < indirect_num_dw; i++, indirect_buffer += 2) {
 		auto raw_cmd_offset = indirect_buffer[0];
 		auto cmd_offset     = NormalizeRegisterOffset(raw_cmd_offset);

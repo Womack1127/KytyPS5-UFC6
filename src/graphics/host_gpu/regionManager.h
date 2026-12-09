@@ -158,12 +158,12 @@ class RegionManager final {
 public:
 	RegionManager(PageManager& page_manager, uint64_t cpu_addr,
 	              std::atomic<uint64_t>& bda_hint_word, std::atomic<uint64_t>& bda_summary_word,
-	              std::atomic<int64_t>& armed_pages)
+	              std::atomic<int64_t>& armed_pages, std::atomic<uint64_t>& cpu_dirty_gen)
 	    : m_page_manager(page_manager), m_cpu_addr(cpu_addr), m_bda_hint_word(bda_hint_word),
 	      m_bda_hint_mask(uint64_t {1} << ((cpu_addr / TRACKER_REGION_SIZE) % 64u)),
 	      m_bda_summary_word(bda_summary_word),
 	      m_bda_summary_mask(uint64_t {1} << ((cpu_addr / TRACKER_REGION_SIZE / 64u) % 64u)),
-	      m_armed_pages(armed_pages) {
+	      m_armed_pages(armed_pages), m_cpu_dirty_gen(cpu_dirty_gen) {
 		if (m_cpu_addr % TRACKER_REGION_SIZE != 0) {
 			EXIT("invalid region tracking manager construction\n");
 		}
@@ -246,6 +246,7 @@ public:
 			// Publish every write, even if already dirty: a selective pass may have consumed
 			// the previous hint. The caller still holds the region lock while publishing.
 			PublishBdaHint();
+			m_cpu_dirty_gen.fetch_add(1, std::memory_order_release);
 		}
 		if constexpr (source == DirtySource::Cpu) {
 			UpdateProtection<!enable, false>();
@@ -267,6 +268,7 @@ public:
 		m_cpu_dirty |= add;
 		PublishCpuDirtySlices();
 		PublishBdaHint();
+		m_cpu_dirty_gen.fetch_add(1, std::memory_order_release);
 		UpdateProtection<false, false>();
 	}
 
@@ -636,6 +638,7 @@ private:
 	std::unique_ptr<HotWrites> m_hot_writes;
 	std::unique_ptr<PageHistory> m_history;
 	std::atomic<int64_t>&  m_armed_pages;
+	std::atomic<uint64_t>& m_cpu_dirty_gen;
 };
 
 } // namespace Libs::Graphics

@@ -19,6 +19,8 @@
 #include "graphics/shader/recompiler/ir/passes/ResourceTracking.h"
 #include "graphics/shader/recompiler/ir/passes/ShaderInfoCollection.h"
 #include "graphics/shader/recompiler/ir/passes/SsaRewrite.h"
+#include "graphics/shader/shader.h"
+#include "graphics/shader/shaderCompiler.h" // BuildStageStaticKey (cloud-27 03, iface v2)
 
 #include <atomic>
 #include <algorithm>
@@ -32,10 +34,15 @@
 #include <fstream>
 #include <iterator>
 #include <map>
+#include <memory>
+#include <mutex>
 #include <set>
+#include <shared_mutex>
+#include <unordered_map>
 #include <span>
 #include <utility>
 #include <vector>
+#include <spirv-tools/optimizer.hpp>
 #include <xxhash.h>
 
 namespace Libs::Graphics::ShaderRecompiler {
@@ -513,7 +520,9 @@ void SetUniformBuffersSupported(bool supported) {
 bool UniformBuffersEnabled() {
 	static const bool enabled = [] {
 		const char* text = KYTY_GETENV("KYTY_UNIFORM_BUFFERS");
-		return text != nullptr && text[0] == '1';
+		const bool  on   = text != nullptr && text[0] == '1';
+		if (on) Log::WriteToConsoleAndLog("shader-recompiler: KYTY_UNIFORM_BUFFERS=1 enabled\n");
+		return on;
 	}();
 	return enabled && HardwareStorageBufferBounds() &&
 	       g_uniform_buffers_supported.load(std::memory_order_relaxed);
@@ -589,8 +598,70 @@ bool ScalarClampOnly(uint64_t shader_hash, ShaderType stage) {
 }
 
 bool UniformScalars(uint64_t shader_hash, ShaderType stage) {
-	static const std::string text = ShaderSwitchText("KYTY_UNIFORM_SCALARS");
+	static const std::string text = [] {
+		auto v = ShaderSwitchText("KYTY_UNIFORM_SCALARS");
+		if (!v.empty() && v != "0") {
+			Log::WriteToConsoleAndLog(fmt::format("shader-recompiler: KYTY_UNIFORM_SCALARS={} enabled\n", v));
+		}
+		return v;
+	}();
 	return ShaderSwitchSelects(text, shader_hash, stage);
+}
+
+// KYTY_POST_SPEC_CONSTPROP=1: run ConstantPropagation + ResolveControlFlowIdentities after
+// ApplyResourceSpecialization to fold constants exposed by baked strides/formats/swizzles.
+static bool PostSpecConstPropEnabled() {
+	static const bool enabled = [] {
+		const char* text = KYTY_GETENV("KYTY_POST_SPEC_CONSTPROP");
+		const bool  on   = text != nullptr && text[0] != '\0' && std::strcmp(text, "0") != 0;
+		if (on) Log::WriteToConsoleAndLog("shader-recompiler: KYTY_POST_SPEC_CONSTPROP=1 enabled\n");
+		return on;
+	}();
+	return enabled;
+}
+
+// KYTY_SPIRV_OPT=1|light|perf: run a lightweight (or full -O) spirv-opt pass on non-replaced
+// modules to cut dead temporaries / VGPR pressure. Fail-safe: keeps original SPIR-V on failure.
+enum class SpirvOptMode : uint8_t { Off, Light, Perf };
+
+static SpirvOptMode GetSpirvOptMode() {
+	static const SpirvOptMode mode = [] {
+		const char* text = KYTY_GETENV("KYTY_SPIRV_OPT");
+		if (text == nullptr || text[0] == '\0' || std::strcmp(text, "0") == 0) {
+			return SpirvOptMode::Off;
+		}
+		if (std::strcmp(text, "perf") == 0 || std::strcmp(text, "O") == 0) {
+			Log::WriteToConsoleAndLog("shader-recompiler: KYTY_SPIRV_OPT=perf enabled\n");
+			return SpirvOptMode::Perf;
+		}
+		Log::WriteToConsoleAndLog("shader-recompiler: KYTY_SPIRV_OPT=light enabled\n");
+		return SpirvOptMode::Light;
+	}();
+	return mode;
+}
+
+static void RunLightweightSpirvOpt(std::vector<uint32_t>& spirv, SpirvOptMode mode) {
+	if (mode == SpirvOptMode::Off || spirv.empty()) return;
+	spvtools::Optimizer opt(SPV_ENV_VULKAN_1_3);
+	if (mode == SpirvOptMode::Perf) {
+		opt.RegisterPerformancePasses();
+	} else {
+		opt.RegisterPass(spvtools::CreateDeadBranchElimPass());
+		opt.RegisterPass(spvtools::CreateEliminateDeadConstantPass());
+		opt.RegisterPass(spvtools::CreateLocalAccessChainConvertPass());
+		opt.RegisterPass(spvtools::CreateLocalSingleBlockLoadStoreElimPass());
+		opt.RegisterPass(spvtools::CreateLocalSingleStoreElimPass());
+		opt.RegisterPass(spvtools::CreateSimplificationPass());
+		opt.RegisterPass(spvtools::CreateCCPPass());
+		opt.RegisterPass(spvtools::CreateRedundancyEliminationPass());
+		opt.RegisterPass(spvtools::CreateVectorDCEPass());
+		opt.RegisterPass(spvtools::CreateDeadInsertElimPass());
+		opt.RegisterPass(spvtools::CreateAggressiveDCEPass());
+	}
+	std::vector<uint32_t> optimized;
+	if (opt.Run(spirv.data(), spirv.size(), &optimized) && !optimized.empty()) {
+		spirv = std::move(optimized);
+	}
 }
 
 static std::atomic<bool> g_native_float16 {false};
@@ -626,10 +697,24 @@ static bool DumpRequested(uint64_t shader_hash) {
 // Computes a 64-bit interface fingerprint invariant to host_subgroup_size: descriptor bindings
 // (slot, kind, resource count), push/shader-data word layout, dirty-track layout, and guest
 // workgroup/LDS shape. Enables wave-agnostic replacements to match wave64-host translations.
-static uint64_t ComputeInterfaceFingerprint(const IR::Program& ir, ShaderStageInputInfo input) {
+static bool ReplacePortableV2Enabled() {
+	static const bool enabled = [] {
+		const char* v = KYTY_GETENV("KYTY_REPLACE_PORTABLE_V2");
+		const bool  on = v != nullptr && v[0] != '\0' && std::strcmp(v, "0") != 0;
+		if (on) {
+			Log::WriteToConsoleAndLog("shader-replace: KYTY_REPLACE_PORTABLE_V2=1 enabled "
+			                          "(iface v2 + capability fallback + fragment required_subgroup)\n");
+		}
+		return on;
+	}();
+	return enabled;
+}
+
+static uint64_t ComputeInterfaceFingerprint(const IR::Program& ir, ShaderStageInputInfo input,
+                                            bool portable_v2) {
 	std::vector<uint32_t> words;
-	words.reserve(64);
-	words.push_back(1u); // fingerprint schema version
+	words.reserve(128);
+	words.push_back(portable_v2 ? 2u : 1u); // fingerprint schema version
 	words.push_back(static_cast<uint32_t>(ir.stage));
 	words.push_back(ir.bindings.push_data_start_dword);
 	words.push_back(ir.bindings.UsesPushData() ? 1u : 0u);
@@ -646,6 +731,12 @@ static uint64_t ComputeInterfaceFingerprint(const IR::Program& ir, ShaderStageIn
 	words.push_back(static_cast<uint32_t>(ir.bindings.buffer_strides.size()));
 	for (const auto idx: ir.bindings.buffer_strides) {
 		words.push_back(idx);
+	}
+	if (portable_v2) {
+		words.push_back(static_cast<uint32_t>(ir.bindings.buffer_formats.size()));
+		for (const auto idx: ir.bindings.buffer_formats) {
+			words.push_back(idx);
+		}
 	}
 	words.push_back(static_cast<uint32_t>(ir.bindings.descriptors.size()));
 	for (const auto& b: ir.bindings.descriptors) {
@@ -664,14 +755,20 @@ static uint64_t ComputeInterfaceFingerprint(const IR::Program& ir, ShaderStageIn
 		words.push_back(input.compute->lds_storage ? 1u : 0u);
 		words.push_back(input.compute->dispatch_thread_dimensions ? 1u : 0u);
 	}
+	if (portable_v2 && ir.stage == ShaderType::Pixel && input.pixel != nullptr) {
+		std::vector<uint32_t> pixel_key;
+		BuildStageStaticKey(*input.pixel, pixel_key);
+		words.push_back(static_cast<uint32_t>(pixel_key.size()));
+		words.insert(words.end(), pixel_key.begin(), pixel_key.end());
+	}
 	return XXH3_64bits(words.data(), words.size() * sizeof(uint32_t));
 }
 
-static void ApplyShaderReplacement(IR::Program& ir, ShaderStageInputInfo input,
+static bool ApplyShaderReplacement(IR::Program& ir, ShaderStageInputInfo input,
                                    std::vector<uint32_t>& spirv) {
 	static const char* const dir_text = KYTY_GETENV("KYTY_SHADER_REPLACE");
 	if (dir_text == nullptr || *dir_text == 0) [[likely]] {
-		return;
+		return false;
 	}
 	const uint64_t shader_hash = ir.shader_hash;
 	// The shaders with any replacement file (exact-bytes or interface-keyed).
@@ -687,59 +784,71 @@ static void ApplyShaderReplacement(IR::Program& ir, ShaderStageInputInfo input,
 		return hashes;
 	}();
 	if (!listed.contains(shader_hash)) {
-		return;
+		return false;
 	}
-	const auto translated = XXH3_64bits(spirv.data(), spirv.size() * sizeof(uint32_t));
-	const auto exact_path = std::filesystem::path(dir_text) /
-	                        fmt::format("{:016x}_{:016x}.spv", shader_hash, translated);
-	const auto iface      = ComputeInterfaceFingerprint(ir, input);
-	const auto iface_path = std::filesystem::path(dir_text) /
-	                        fmt::format("{:016x}_iface_{:016x}.spv", shader_hash, iface);
+	const bool portable_v2 = ReplacePortableV2Enabled();
+	const auto translated  = XXH3_64bits(spirv.data(), spirv.size() * sizeof(uint32_t));
+	const auto exact_path  = std::filesystem::path(dir_text) /
+	                         fmt::format("{:016x}_{:016x}.spv", shader_hash, translated);
+	const auto iface       = ComputeInterfaceFingerprint(ir, input, portable_v2);
+	const auto iface_path  = std::filesystem::path(dir_text) /
+	                         fmt::format("{:016x}_iface_{:016x}.spv", shader_hash, iface);
 
-	std::error_code       ec;
-	std::filesystem::path chosen_path = exact_path;
-	const char*           match_kind  = "exact";
-	if (!std::filesystem::is_regular_file(exact_path, ec)) {
-		if (std::filesystem::is_regular_file(iface_path, ec)) {
-			chosen_path = iface_path;
-			match_kind  = "iface";
+	const std::array<std::pair<std::filesystem::path, const char*>, 2> candidates {{
+	    {exact_path, "exact"},
+	    {iface_path, "iface"},
+	}};
+	bool any_skipped = false;
+	for (const auto& [cand_path, match_kind]: candidates) {
+		std::error_code ec;
+		if (!std::filesystem::is_regular_file(cand_path, ec)) {
+			continue;
 		}
+		std::ifstream     file(cand_path, std::ios::binary);
+		std::vector<char> bytes;
+		if (file) {
+			bytes.assign(std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>());
+		}
+		uint32_t magic = 0;
+		if (bytes.size() >= 20) {
+			std::memcpy(&magic, bytes.data(), sizeof(magic));
+		}
+		if (bytes.size() < 20 || bytes.size() % 4u != 0 || magic != 0x07230203u) {
+			if (!portable_v2) break;
+			continue;
+		}
+		Portability::ReplacementMeta meta {};
+		const auto meta_path = cand_path.parent_path() / (cand_path.stem().string() + ".meta");
+		(void)Portability::ParseReplacementMeta(meta_path.string(), meta);
+		std::string reject_reason;
+		const bool  allow_compute  = ir.stage == ShaderType::Compute;
+		const bool  allow_fragment = portable_v2 && ir.stage == ShaderType::Pixel;
+		if (!Portability::ReplacementCompatible(meta, &reject_reason, allow_compute, allow_fragment)) {
+			Log::WriteToConsoleAndLog(fmt::format(
+			    "shader-replace: {:016x} skipped ({}): {}\n",
+			    shader_hash, match_kind, reject_reason));
+			any_skipped = true;
+			// With KYTY_REPLACE_PORTABLE_V2=1, a capability-rejected exact .spv falls back to _iface_.
+			if (!portable_v2) return false;
+			continue;
+		}
+		spirv.resize(bytes.size() / 4u);
+		std::memcpy(spirv.data(), bytes.data(), bytes.size());
+		// Compute and (with v2) fragment pipelines request this size where the host supports it.
+		ir.required_subgroup = meta.required_subgroup;
+		// iface is host-subgroup invariant: a 3090 log names the _iface_ files for AMD hosts.
+		Log::WriteToConsoleAndLog(fmt::format(
+		    "shader-replace: {:016x} translation {:016x} ({}) -> {} iface {:016x} subgroup {}\n",
+		    shader_hash, translated, match_kind, cand_path.filename().string(), iface,
+		    meta.required_subgroup));
+		return true;
 	}
-
-	std::ifstream     file(chosen_path, std::ios::binary);
-	std::vector<char> bytes;
-	if (file) {
-		bytes.assign(std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>());
-	}
-	uint32_t magic = 0;
-	if (bytes.size() >= 20) {
-		std::memcpy(&magic, bytes.data(), sizeof(magic));
-	}
-	if (bytes.size() < 20 || bytes.size() % 4u != 0 || magic != 0x07230203u) {
+	if (!any_skipped) {
 		Log::WriteToConsoleAndLog(fmt::format(
 		    "shader-replace: {:016x} kept: no valid replacement for translation {:016x} (iface {:016x})\n",
 		    shader_hash, translated, iface));
-		return;
 	}
-	Portability::ReplacementMeta meta {};
-	const auto meta_path = chosen_path.parent_path() / (chosen_path.stem().string() + ".meta");
-	(void)Portability::ParseReplacementMeta(meta_path.string(), meta);
-	std::string reject_reason;
-	if (!Portability::ReplacementCompatible(meta, &reject_reason, ir.stage == ShaderType::Compute)) {
-		Log::WriteToConsoleAndLog(fmt::format(
-		    "shader-replace: {:016x} skipped ({}): {}\n",
-		    shader_hash, match_kind, reject_reason));
-		return;
-	}
-	spirv.resize(bytes.size() / 4u);
-	std::memcpy(spirv.data(), bytes.data(), bytes.size());
-	// The compute pipeline requests this size where the host can (CreateComputePipeline).
-	ir.required_subgroup = meta.required_subgroup;
-	// iface is host-subgroup invariant: a 3090 log names the _iface_ files for AMD hosts.
-	Log::WriteToConsoleAndLog(fmt::format(
-	    "shader-replace: {:016x} translation {:016x} ({}) -> {} iface {:016x} subgroup {}\n",
-	    shader_hash, translated, match_kind, chosen_path.filename().string(), iface,
-	    meta.required_subgroup));
+	return false;
 }
 
 static TranslateResult TranslateProgramChecked(std::span<const uint32_t> code,
@@ -766,80 +875,120 @@ static TranslateResult TranslateProgramChecked(std::span<const uint32_t> code,
 	     GetDumpLabel(options), StageName(options.stage), options.shader_hash,
 	     static_cast<uint64_t>(code.size()));
 
-	Decoder::Program decoded;
-	std::vector<uint32_t> joined_code;
-	if (!options.back_code.empty()) {
-		decoded = DecodeFusedProgram(code, options.back_code, joined_code);
-	} else if (options.stage == ShaderType::Local) {
-		decoded = Decoder::DecodeFrontProgram(code);
-		// The separately compiled hull half runs in the next Vulkan stage.
-		auto& handoff     = decoded.instructions.back();
-		handoff.opcode    = Decoder::Opcode::S_ENDPGM;
-		handoff.src_count = 0;
-	} else {
-		Decoder::DecodeProgram(code, decoded);
-	}
-	LOGF("%s phase end: stage=%s hash=0x%016" PRIx64 " decode instructions=%" PRIu64
-	     " elapsed_ms=%" PRIu64 "\n",
-	     GetDumpLabel(options), StageName(options.stage), options.shader_hash,
-	     static_cast<uint64_t>(decoded.instructions.size()), phase_ms());
+	// KYTY_PRECOMPILE_FAST=1: reuse decoded RDNA2 + native/structured CFG across permutations
+	// sharing the exact same guest code bytes (skips ~204 duplicate decode+CFG runs at boot).
+	struct CachedFrontend {
+		Decoder::Program decoded;
+		CFG::Graph       native_cfg;
+		CFG::Graph       structured_cfg;
+		bool             use_structured = false;
+	};
+	static const bool fast_frontend_cache = [] {
+		const char* v = KYTY_GETENV("KYTY_PRECOMPILE_FAST");
+		return v != nullptr && v[0] != '\0' && std::strcmp(v, "0") != 0;
+	}();
+	static std::shared_mutex                                           g_fe_mutex;
+	static std::unordered_map<uint64_t, std::shared_ptr<CachedFrontend>> g_fe_cache;
+	const uint64_t fe_key = [&] {
+		uint64_t h = XXH3_64bits(code.data(), code.size() * sizeof(uint32_t));
+		if (!options.back_code.empty()) {
+			h ^= XXH3_64bits(options.back_code.data(), options.back_code.size() * sizeof(uint32_t)) *
+			     0x9E3779B97F4A7C15ull;
+		}
+		if (options.stage == ShaderType::Local) h ^= 0x517CC1B727220A95ull;
+		return h;
+	}();
 
-	// KYTY_DEBUG_DUMP_SPIRV also writes the decoded RDNA2 code to rdna_<hash>.txt (precompiled
-	// shaders included, which translate without dumps).
-	if (DumpRequested(options.shader_hash)) [[unlikely]] {
-		const auto text = Decoder::ProgramToString(decoded);
-		const auto name = fmt::format("rdna_{:016x}.txt", options.shader_hash);
-		if (auto* file = std::fopen(name.c_str(), "wb"); file != nullptr) {
-			std::fwrite(text.data(), 1, text.size(), file);
-			std::fclose(file);
+	std::shared_ptr<CachedFrontend> fe;
+	if (fast_frontend_cache && !options.dump_ir) {
+		std::shared_lock lock(g_fe_mutex);
+		if (const auto it = g_fe_cache.find(fe_key); it != g_fe_cache.end()) {
+			fe = it->second;
 		}
 	}
 	std::string decoded_dump;
-	if (options.dump_ir) {
-		decoded_dump = Decoder::ProgramToString(decoded);
-		if (options.early_dump) {
-			// The hash, since shaders translate on several threads and their dumps interleave.
-			LOGF("%s decoded RDNA2 (early) hash=0x%016" PRIx64 ":\n%s", GetDumpLabel(options),
-			     options.shader_hash, decoded_dump.c_str());
-		}
-	}
-
-	LOGF("%s phase begin: stage=%s hash=0x%016" PRIx64 " CFG BuildGraph\n", GetDumpLabel(options),
-	     StageName(options.stage), options.shader_hash);
-	auto native_cfg = CFG::BuildGraph(decoded);
-	CFG::Graph structured_cfg;
-	auto* selected_cfg = &native_cfg;
-	LOGF("%s phase end: stage=%s hash=0x%016" PRIx64 " CFG BuildGraph blocks=%" PRIu64
-	     " loops=%" PRIu64 " back_edges=%" PRIu64 " elapsed_ms=%" PRIu64 "\n",
-	     GetDumpLabel(options), StageName(options.stage), options.shader_hash,
-	     static_cast<uint64_t>(native_cfg.blocks.size()),
-	     static_cast<uint64_t>(native_cfg.natural_loops.size()),
-	     static_cast<uint64_t>(native_cfg.back_edges.size()), phase_ms());
-	if (native_cfg.irreducible) {
-		LogDispatcherFallback(options, native_cfg, "build");
-	} else {
-		LOGF("%s phase begin: stage=%s hash=0x%016" PRIx64 " CFG Structurize\n",
-		     GetDumpLabel(options), StageName(options.stage), options.shader_hash);
-		structured_cfg = CFG::Structurize(native_cfg);
-		if (structured_cfg.unsupported) {
-			native_cfg.unsupported = true;
-			native_cfg.failure_kind = structured_cfg.failure_kind;
-			native_cfg.failure_block = structured_cfg.failure_block;
-			native_cfg.unsupported_reason = structured_cfg.unsupported_reason;
-			LogDispatcherFallback(options, native_cfg, "structurize");
+	if (!fe) {
+		fe = std::make_shared<CachedFrontend>();
+		std::vector<uint32_t> joined_code;
+		if (!options.back_code.empty()) {
+			fe->decoded = DecodeFusedProgram(code, options.back_code, joined_code);
+		} else if (options.stage == ShaderType::Local) {
+			fe->decoded = Decoder::DecodeFrontProgram(code);
+			// The separately compiled hull half runs in the next Vulkan stage.
+			auto& handoff     = fe->decoded.instructions.back();
+			handoff.opcode    = Decoder::Opcode::S_ENDPGM;
+			handoff.src_count = 0;
 		} else {
-			selected_cfg = &structured_cfg;
-			LOGF("%s structured CFG success: blocks=%" PRIu64 "\n", GetDumpLabel(options),
-			     static_cast<uint64_t>(selected_cfg->blocks.size()));
+			Decoder::DecodeProgram(code, fe->decoded);
 		}
-		LOGF("%s phase end: stage=%s hash=0x%016" PRIx64 " CFG Structurize blocks=%" PRIu64
-		     " loops=%" PRIu64 " elapsed_ms=%" PRIu64 "\n",
+		LOGF("%s phase end: stage=%s hash=0x%016" PRIx64 " decode instructions=%" PRIu64
+		     " elapsed_ms=%" PRIu64 "\n",
 		     GetDumpLabel(options), StageName(options.stage), options.shader_hash,
-		     static_cast<uint64_t>(selected_cfg->blocks.size()),
-		     static_cast<uint64_t>(selected_cfg->natural_loops.size()), phase_ms());
+		     static_cast<uint64_t>(fe->decoded.instructions.size()), phase_ms());
+
+		// KYTY_DEBUG_DUMP_SPIRV also writes the decoded RDNA2 code to rdna_<hash>.txt (precompiled
+		// shaders included, which translate without dumps).
+		if (DumpRequested(options.shader_hash)) [[unlikely]] {
+			const auto text = Decoder::ProgramToString(fe->decoded);
+			const auto name = fmt::format("rdna_{:016x}.txt", options.shader_hash);
+			if (auto* file = std::fopen(name.c_str(), "wb"); file != nullptr) {
+				std::fwrite(text.data(), 1, text.size(), file);
+				std::fclose(file);
+			}
+		}
+		if (options.dump_ir) {
+			decoded_dump = Decoder::ProgramToString(fe->decoded);
+			if (options.early_dump) {
+				// The hash, since shaders translate on several threads and their dumps interleave.
+				LOGF("%s decoded RDNA2 (early) hash=0x%016" PRIx64 ":\n%s", GetDumpLabel(options),
+				     options.shader_hash, decoded_dump.c_str());
+			}
+		}
+
+		LOGF("%s phase begin: stage=%s hash=0x%016" PRIx64 " CFG BuildGraph\n", GetDumpLabel(options),
+		     StageName(options.stage), options.shader_hash);
+		fe->native_cfg = CFG::BuildGraph(fe->decoded);
+		LOGF("%s phase end: stage=%s hash=0x%016" PRIx64 " CFG BuildGraph blocks=%" PRIu64
+		     " loops=%" PRIu64 " back_edges=%" PRIu64 " elapsed_ms=%" PRIu64 "\n",
+		     GetDumpLabel(options), StageName(options.stage), options.shader_hash,
+		     static_cast<uint64_t>(fe->native_cfg.blocks.size()),
+		     static_cast<uint64_t>(fe->native_cfg.natural_loops.size()),
+		     static_cast<uint64_t>(fe->native_cfg.back_edges.size()), phase_ms());
+		if (fe->native_cfg.irreducible) {
+			LogDispatcherFallback(options, fe->native_cfg, "build");
+		} else {
+			LOGF("%s phase begin: stage=%s hash=0x%016" PRIx64 " CFG Structurize\n",
+			     GetDumpLabel(options), StageName(options.stage), options.shader_hash);
+			fe->structured_cfg = CFG::Structurize(fe->native_cfg);
+			if (fe->structured_cfg.unsupported) {
+				fe->native_cfg.unsupported        = true;
+				fe->native_cfg.failure_kind       = fe->structured_cfg.failure_kind;
+				fe->native_cfg.failure_block      = fe->structured_cfg.failure_block;
+				fe->native_cfg.unsupported_reason = fe->structured_cfg.unsupported_reason;
+				LogDispatcherFallback(options, fe->native_cfg, "structurize");
+			} else {
+				fe->use_structured = true;
+				LOGF("%s structured CFG success: blocks=%" PRIu64 "\n", GetDumpLabel(options),
+				     static_cast<uint64_t>(fe->structured_cfg.blocks.size()));
+			}
+			const auto& sel = fe->use_structured ? fe->structured_cfg : fe->native_cfg;
+			LOGF("%s phase end: stage=%s hash=0x%016" PRIx64 " CFG Structurize blocks=%" PRIu64
+			     " loops=%" PRIu64 " elapsed_ms=%" PRIu64 "\n",
+			     GetDumpLabel(options), StageName(options.stage), options.shader_hash,
+			     static_cast<uint64_t>(sel.blocks.size()),
+			     static_cast<uint64_t>(sel.natural_loops.size()), phase_ms());
+		}
+		if (fast_frontend_cache && !options.dump_ir) {
+			std::unique_lock lock(g_fe_mutex);
+			if (g_fe_cache.size() < 4096u) {
+				g_fe_cache.try_emplace(fe_key, fe);
+			}
+		}
 	}
 
-	const auto& cfg = *selected_cfg;
+	const auto& decoded    = fe->decoded;
+	const auto& native_cfg = fe->native_cfg;
+	const auto& cfg        = fe->use_structured ? fe->structured_cfg : fe->native_cfg;
 	Frontend::EmbeddedFetchPlan embedded_fetch;
 	if ((options.stage == ShaderType::Vertex || options.stage == ShaderType::Local) &&
 	    options.input_info.vertex != nullptr && options.input_info.vertex->fetch_embedded) {
@@ -979,6 +1128,10 @@ CompileResult CompileProgram(TranslateResult translated, const CompileOptions& o
 		}
 	}
 	ir.value_storage.clear();
+	if (PostSpecConstPropEnabled()) {
+		IR::ConstantPropagationPass(ir.blocks, ir.wave_size);
+		IR::ResolveControlFlowIdentities(ir);
+	}
 	IR::RemoveIdentities(ir.blocks);
 	IR::EliminateDeadCode(ir.blocks);
 	// KYTY_DEBUG_NO_MASKED_SELECTS=1 keeps them (A/B runs).
@@ -1013,7 +1166,10 @@ CompileResult CompileProgram(TranslateResult translated, const CompileOptions& o
 	     static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
 	                               std::chrono::steady_clock::now() - emit_begin)
 	                               .count()));
-	ApplyShaderReplacement(ir, options.input_info, spirv);
+	const bool replaced = ApplyShaderReplacement(ir, options.input_info, spirv);
+	if (!replaced) {
+		RunLightweightSpirvOpt(spirv, GetSpirvOptMode());
+	}
 	// KYTY_DEBUG_DUMP_SPIRV: writes the module to spv_<hash>.spv.
 	if (DumpRequested(ir.shader_hash)) {
 		const auto name = fmt::format("spv_{:016x}.spv", ir.shader_hash);

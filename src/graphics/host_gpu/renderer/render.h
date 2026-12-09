@@ -326,6 +326,11 @@ private:
 	friend class CommandScheduler;
 };
 
+// KYTY_CMD_SPLIT: Thread_Render sets the draw's snapshotted HW::g_context_register_writes so
+// DrawChain / DrawMemo / UpdateDrawPipeline do not race with Thread_Gpu's later PM4 writes.
+inline thread_local bool     t_render_cx_writes_override_active = false;
+inline thread_local uint64_t t_render_cx_writes_override        = 0;
+
 class RenderExecutor {
 public:
 	explicit RenderExecutor(RenderContext& context);
@@ -361,15 +366,15 @@ public:
 	                    std::span<PreparedBindings* const> bindings, bool compute_chain = false);
 
 private:
+	friend class CmdSplitWorker;
 	void DrawIndex(uint64_t submit_id, CommandBuffer& buffer, const DrawIndexArgs& args);
 	void DrawAuto(uint64_t submit_id, CommandBuffer& buffer, const DrawAutoArgs& args);
 
 	struct GraphicsBindings {
 		std::array<PreparedBindings, 3> vertex;
 		std::optional<PreparedBindings> pixel;
-		// KYTY_STAGE_RECORDS: the first vertex stage's and the pixel stage's bindings as the last
-		// draw of each program and image descriptors left them (see StageRecord).
-		std::array<std::unordered_map<uint64_t, std::unique_ptr<PreparedBindings>>, 2> records;
+		// KYTY_STAGE_RECORDS: per-(program, images) stage bindings (slot 0: VS, 1: PS, 2: CS).
+		std::array<std::unordered_map<uint64_t, std::unique_ptr<PreparedBindings>>, 3> records;
 	};
 	// The bindings to prepare a stage in: with KYTY_STAGE_RECORDS, the record of the runtime's
 	// program and image descriptors (`slot` 0: vertex, 1: pixel), else `fallback`.
@@ -497,7 +502,25 @@ private:
 		std::array<uint32_t, RENDER_COLOR_ATTACHMENTS_MAX>        color_base_layers {};
 		RenderDepthInfo           depth {};
 		uint32_t                  depth_base_layer = 0;
+		// KYTY_RT_STATE_CHAIN (cloud-29b): AcquireRenderTargets' result for the chain's targets, and
+		// the attachment states it left them in, taken again by the chain's next draws.
+		bool                      render_state_valid      = false;
+		uint64_t                  surface_meta_generation = 0;
+		uint64_t                  meta_clear_generation   = 0;
+		RenderState               render_state {};
+		std::array<vk::ImageLayout, RENDER_COLOR_ATTACHMENTS_MAX> color_layouts {};
+		vk::ImageLayout           depth_layout = vk::ImageLayout::eUndefined;
+		vk::AccessFlags2          depth_access {};
 	};
+	// KYTY_RT_STATE_CHAIN: this draw took the chain's targets (it may reuse the chain's render state),
+	// or recorded the chain (it may store its render state there). Reset by every draw.
+	bool m_draw_chain_taken = false;
+	bool m_draw_chain_own   = false;
+	[[nodiscard]] bool TakeChainRenderState(DrawRenderState& state, RenderState& rendering);
+	void RecordChainRenderState(const DrawRenderState& state, const RenderState& rendering,
+	                            vk::ImageAspectFlags feedback_aspects);
+	void CheckChainRenderState(CommandBuffer& buffer, const DrawRenderState& state,
+	                           const RenderState& rendering, std::span<PreparedBindings* const> stages);
 	[[nodiscard]] bool TakeDrawChain(uint32_t slice_offset, uint32_t mrt_mask, uint64_t cx_hash,
 	                                 DrawRenderState& state);
 	void               RecordDrawChain(uint32_t slice_offset, uint32_t mrt_mask, uint64_t cx_hash,
@@ -619,7 +642,7 @@ private:
 		std::vector<ShaderRecompiler::IR::DescriptorValue> images;
 		PreparedBindings*                                  record  = nullptr;
 	};
-	std::array<LastStageRecord, 2>        m_last_stage_record;
+	std::array<LastStageRecord, 3>        m_last_stage_record;
 	PreparedBindings                     m_compute_bindings;
 	std::vector<ImageId>                  m_bound_images;
 
@@ -635,7 +658,7 @@ private:
 	std::vector<vk::DescriptorImageInfo>  m_descriptor_images;
 	std::vector<vk::WriteDescriptorSet>   m_descriptor_writes;
 	std::vector<uint32_t>                 m_image_occurrences;
-	// KYTY_VB_IB_CACHE: direct-mapped read-only VB/IB host-buffer cache.
+	// KYTY_VB_IB_CACHE / KYTY_VB_IB_CACHE_V2: direct-mapped read-only VB/IB host-buffer cache.
 	struct BufferRangeCacheEntry {
 		uint64_t   address        = 0;
 		uint64_t   requested_size = 0;
@@ -645,9 +668,12 @@ private:
 		uint64_t   offset         = 0;
 		uint64_t   map_generation = 0;
 		uint64_t   buffer_set     = 0;
+		uint64_t   cpu_dirty_gen  = 0;
+		uint64_t   lru_gc_tick    = 0;
 	};
 	std::array<BufferRangeCacheEntry, 64> m_vb_ib_cache;
-	// KYTY_CROSS_BUFFER_CACHE: direct-mapped cross-stage read-only buffer cache (FindBuffers/RebindBuffers).
+	std::vector<BufferRangeCacheEntry>    m_vb_ib_cache_v2;
+	// KYTY_CROSS_BUFFER_CACHE / V2: cross-stage read-only buffer cache (FindBuffers/RebindBuffers).
 	struct CrossBufferCacheEntry {
 		uint64_t                 address        = 0;
 		uint64_t                 requested_size = 0;
@@ -656,6 +682,8 @@ private:
 		uint64_t                 map_generation = 0;
 		uint64_t                 buffer_set     = 0;
 		uint64_t                 image_set      = 0;
+		uint64_t                 cpu_dirty_gen  = 0;
+		uint64_t                 lru_gc_tick    = 0;
 		bool                     rebind_valid   = false;
 		bool                     formatted_ok   = false;
 		vk::DescriptorBufferInfo info {};
@@ -664,6 +692,9 @@ private:
 	};
 	static constexpr size_t CrossBufferCacheSize = 1024;
 	std::array<CrossBufferCacheEntry, CrossBufferCacheSize> m_cross_buffer_cache;
+	static constexpr size_t CrossBufferCacheV2Sets = 8192;
+	std::vector<CrossBufferCacheEntry>                      m_cross_buffer_cache_v2;
+	std::vector<uint8_t>                                    m_cross_v2_lru;
 	std::unique_ptr<MeshIndirectArgs>     m_mesh_indirect; // Created on first GPU-args draw.
 	// Created on the first indirect dispatch in thread dimensions.
 	std::unique_ptr<DispatchThreadGroups> m_dispatch_groups;

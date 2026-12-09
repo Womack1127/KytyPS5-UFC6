@@ -1003,6 +1003,41 @@ public:
 	}
 	[[nodiscard]] uint64_t ContentHash() const noexcept { return m_content_hash; }
 
+	// KYTY_CMD_SPLIT: copy only the fields Thread_Render reads (skips the 4224-byte raw shadow
+	// used solely by NoteRawWrite on Thread_Gpu).
+	void CopyRenderStateFrom(const Context& src) noexcept {
+		m_content_hash          = src.m_content_hash;
+		m_line_width            = src.m_line_width;
+		m_primitive_reset_index = src.m_primitive_reset_index;
+		for (uint32_t i = 0; i < 8; i++) {
+			m_blend_control[i]  = src.m_blend_control[i];
+			m_render_targets[i] = src.m_render_targets[i];
+		}
+		m_blend_color           = src.m_blend_color;
+		m_render_target_mask    = src.m_render_target_mask;
+		m_screen_viewport       = src.m_screen_viewport;
+		m_clip_control          = src.m_clip_control;
+		m_color_control         = src.m_color_control;
+		m_scan_mode_control     = src.m_scan_mode_control;
+		m_aa_sample_control     = src.m_aa_sample_control;
+		m_aa_config             = src.m_aa_config;
+		m_shader_stages         = src.m_shader_stages;
+		m_depth_render_target   = src.m_depth_render_target;
+		m_render_control        = src.m_render_control;
+		m_depth_render_override = src.m_depth_render_override;
+		m_depth_control         = src.m_depth_control;
+		m_stencil_control       = src.m_stencil_control;
+		m_stencil_mask          = src.m_stencil_mask;
+		m_depth_clear_value     = src.m_depth_clear_value;
+		m_depth_bounds_min      = src.m_depth_bounds_min;
+		m_depth_bounds_max      = src.m_depth_bounds_max;
+		m_stencil_clear_value   = src.m_stencil_clear_value;
+		m_mode_control          = src.m_mode_control;
+		m_poly_offset           = src.m_poly_offset;
+		m_eqaa_control          = src.m_eqaa_control;
+		m_sh_regs               = src.m_sh_regs;
+	}
+
 private:
 	static constexpr uint32_t RawRegisterCount = 0x400;
 	static uint64_t           MixRaw(uint32_t offset, uint32_t value) noexcept {
@@ -1173,6 +1208,11 @@ public:
 	[[nodiscard]] const PixelShaderInfo&   GetPs() const { return m_ps; }
 	[[nodiscard]] const VertexShaderInfo&  GetVs() const { return m_vs; }
 	[[nodiscard]] const ComputeShaderInfo& GetCs() const { return m_cs; }
+	void SetGraphics(const VertexShaderInfo& vs, const PixelShaderInfo& ps) noexcept {
+		m_vs = vs;
+		m_ps = ps;
+	}
+	void SetCs(const ComputeShaderInfo& cs) noexcept { m_cs = cs; }
 
 private:
 	static void SetUserDataAddressWord(uint64_t& address, uint32_t word, uint32_t value) {

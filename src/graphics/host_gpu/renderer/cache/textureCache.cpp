@@ -805,6 +805,7 @@ void TextureCache::DeleteImage(ImageId id, std::vector<ImageId>* retired) {
 					            image->info.extent.height, static_cast<size_t>(erased));
 					std::fflush(stdout);
 				}
+				RebuildMetaBloom();
 				m_surface_meta_generation.fetch_add(1, std::memory_order_release);
 			}
 		}
@@ -854,6 +855,7 @@ void TextureCache::DeleteImage(ImageId id, std::vector<ImageId>* retired) {
 				std::fflush(stdout);
 			}
 			m_surface_metas.erase(metadata);
+			RebuildMetaBloom();
 			m_surface_meta_generation.fetch_add(1, std::memory_order_release);
 		}
 	}
@@ -2342,6 +2344,7 @@ TextureCache::MaterializeColorClearNow(ImageId id, const ImageDesc& desc,
 				            range.address, static_cast<uint32_t>(id.index));
 			}
 			changed = true;
+			RebuildMetaBloom();
 			m_surface_meta_generation.fetch_add(1, std::memory_order_release);
 		}
 		if (DrainStats::Enabled() && range.Valid()) {
@@ -3253,8 +3256,10 @@ ImageId TextureCache::FindImage(ImageDesc& desc, bool exact_format, uint64_t* un
 					*unique_generation = found_generation;
 				}
 			} else if (backing_matches == 0 && unique_generation != nullptr && result == only_candidate &&
-			           (desc.type == BindingType::RenderTarget || desc.type == BindingType::DepthTarget) &&
-			           OverlapTargetsEnabled() && RangeGeneration(desc.info.data) == range_generation) {
+			           (((desc.type == BindingType::RenderTarget || desc.type == BindingType::DepthTarget) &&
+			             OverlapTargetsEnabled()) ||
+			            (desc.type == BindingType::Texture && OverlapTexturesEnabled())) &&
+			           RangeGeneration(desc.info.data) == range_generation) {
 				// The request overlapped the one image over its range, which ResolveOverlap kept (a
 				// depth target over a texture's image, a layer or level of it, a compatible view)
 				// without registering or freeing an image: those outcomes depend only on the two
@@ -3317,6 +3322,42 @@ bool TextureCache::OverlapTargetsEnabled() noexcept {
 	}();
 	static const bool ab = AbSelected("overlap");
 	return enabled && !(ab && AbFeatureOff());
+}
+
+// KYTY_OVERLAP_TEXTURES=1 (cloud-29b): sampled textures resolved through an overlap also get a
+// generation, so TextureDescriptionCache and image groups can repeat them. Default off.
+bool TextureCache::OverlapTexturesEnabled() noexcept {
+	static const bool enabled = [] {
+		const char* text = KYTY_GETENV("KYTY_OVERLAP_TEXTURES");
+		return text != nullptr && std::strcmp(text, "0") != 0;
+	}();
+	return enabled;
+}
+
+// KYTY_VERIFY_OVERLAP_TEXTURES=1: a texture taken again from an overlap lookup is looked up in full
+// as well (from its unresolved request), which must find the same image and view.
+void TextureCache::VerifyOverlapTextureRefind(ImageId id, const ImageDesc& request,
+                                              const ImageDesc& resolved, bool exact_format) {
+	static const bool verify = KYTY_GETENV("KYTY_VERIFY_OVERLAP_TEXTURES") != nullptr;
+	if (!verify) [[likely]] {
+		return;
+	}
+	auto       check = request;
+	const auto found = FindImage(check, exact_format);
+	static uint64_t checked = 0;
+	static uint64_t differ  = 0;
+	checked++;
+	if ((found != id || !(check.view_info == resolved.view_info)) && differ++ < 16) {
+		std::printf("overlap-textures verify: 0x%016" PRIx64 " %ux%u kept image %u, lookup finds %u%s\n",
+		            request.info.data.address, request.info.extent.width, request.info.extent.height,
+		            static_cast<uint32_t>(id.index), static_cast<uint32_t>(found.index),
+		            found == id ? " with another view" : "");
+		std::fflush(stdout);
+	}
+	if (checked % 200000 == 0) {
+		std::printf("overlap-textures verify: checked=%" PRIu64 " differ=%" PRIu64 "\n", checked, differ);
+		std::fflush(stdout);
+	}
 }
 
 // KYTY_VERIFY_OVERLAP_TARGETS=1: a target taken again from an overlap lookup (see LastFindOverlap)
@@ -3390,17 +3431,56 @@ bool TextureCache::IsTextureCurrent(ImageId id, uint64_t generation) const noexc
 	return IsTextureClean(id);
 }
 
+static bool DepthStencilReuseEnabled() {
+	static const bool enabled = [] {
+		const char* text = KYTY_GETENV("KYTY_DEPTH_STENCIL_REUSE");
+		return text != nullptr && std::strcmp(text, "0") != 0;
+	}();
+	return enabled;
+}
+
+static bool SampleDepthCleanEnabled() {
+	static const bool enabled = [] {
+		const char* text = KYTY_GETENV("KYTY_SAMPLE_DEPTH_CLEAN");
+		return text != nullptr && std::strcmp(text, "0") != 0;
+	}();
+	return enabled;
+}
+
+bool TextureCache::IsStencilRecordClean(ImageId depth_id, const Image& depth) const noexcept {
+	if (depth.stencil_restored || !depth.last_stencil_id || depth.last_stencil_gen == 0) {
+		return false;
+	}
+	const auto* stencil = m_slot_images.try_get(depth.last_stencil_id);
+	if (stencil == nullptr || !stencil->registered || stencil->depth_id != depth_id ||
+	    stencil->binding.needs_rebind || stencil->info.data != depth.info.stencil ||
+	    stencil->info.extent != depth.info.extent || stencil->IsCpuDirty() ||
+	    stencil->IsBufferModified() || stencil->track_addr != stencil->info.data.address ||
+	    stencil->track_addr_end != stencil->info.data.End()) {
+		return false;
+	}
+	const auto range_gen = RangeGeneration(depth.info.stencil);
+	return depth.last_stencil_gen == range_gen &&
+	       (!AliasSyncEnabled() || stencil->alone_generation == range_gen);
+}
+
 bool TextureCache::IsTextureClean(ImageId id) const noexcept {
 	const auto& image = m_slot_images[id];
 	// FindTexture's RefreshImage and stencil refresh would do nothing: the image is tracked over
 	// its whole range and neither CPU nor buffer writes made it dirty.
 	// An image other images overlap can go stale through their writes (see SyncAliases), which
 	// change none of its own state: it is looked up every time.
-	return image.registered && !image.depth_id && !image.binding.needs_rebind &&
-	       !image.info.data.Empty() && !image.info.HasStencil() && !image.IsCpuDirty() &&
-	       !image.IsBufferModified() && image.track_addr == image.info.data.address &&
-	       image.track_addr_end == image.info.data.End() &&
-	       (!AliasSyncEnabled() || image.alone_generation == RangeGeneration(image.info.data));
+	if (!image.registered || image.depth_id || image.binding.needs_rebind ||
+	    image.info.data.Empty() || image.IsCpuDirty() || image.IsBufferModified() ||
+	    image.track_addr != image.info.data.address ||
+	    image.track_addr_end != image.info.data.End() ||
+	    (AliasSyncEnabled() && image.alone_generation != RangeGeneration(image.info.data))) {
+		return false;
+	}
+	if (image.info.HasStencil()) {
+		return SampleDepthCleanEnabled() && IsStencilRecordClean(id, image);
+	}
+	return true;
 }
 
 bool TextureCache::IsRenderTargetCurrent(ImageId id, uint64_t generation) const noexcept {
@@ -3427,9 +3507,45 @@ bool TextureCache::IsStorageCurrent(ImageId id, uint64_t generation) const noexc
 
 bool TextureCache::IsDepthTargetCurrent(ImageId id, uint64_t generation, uint64_t meta_generation,
                                         const ImageDesc& desc) const noexcept {
-	// A stencil request associates the stencil image, which IsTextureCurrent does not cover.
-	if (desc.info.HasStencil() || !IsTextureCurrent(id, generation) ||
-	    meta_generation != m_surface_meta_generation.load(std::memory_order_acquire)) {
+	if (meta_generation != m_surface_meta_generation.load(std::memory_order_acquire)) {
+		return false;
+	}
+	if (desc.info.HasStencil()) {
+		if (!DepthStencilReuseEnabled()) {
+			return false;
+		}
+		const auto* owner = m_slot_images.try_get(id);
+		if (owner == nullptr || generation == 0 || generation != RangeGeneration(owner->info.data)) {
+			return false;
+		}
+		const auto& image = *owner;
+		if (!image.registered || image.depth_id || image.binding.needs_rebind ||
+		    image.info.data.Empty() || image.IsCpuDirty() || image.IsBufferModified() ||
+		    image.track_addr != image.info.data.address ||
+		    image.track_addr_end != image.info.data.End() ||
+		    (AliasSyncEnabled() && image.alone_generation != generation)) {
+			return false;
+		}
+		if (!image.IsGpuModified() || !image.usage.depth_target || image.backing.image == nullptr ||
+		    image.info.stencil != desc.info.stencil || image.info.metadata != desc.info.metadata) {
+			return false;
+		}
+		if (desc.info.data.address != image.info.data.address ||
+		    desc.info.extent != image.info.extent ||
+		    desc.info.resources.levels != image.stencil_subresources.level_count ||
+		    desc.info.resources.layers != image.stencil_subresources.layer_count ||
+		    image.stencil_subresources.base_level != 0 ||
+		    image.stencil_subresources.base_layer != 0) {
+			return false;
+		}
+		if (desc.info.metadata.kind == ImageMetadataKind::Htile &&
+		    desc.info.metadata.range.size != 0 &&
+		    image.htile_stale_gen != m_htile_stale_drop_gen) {
+			return false;
+		}
+		return image.last_stencil_gc_tick == m_gc_tick && IsStencilRecordClean(id, image);
+	}
+	if (!IsTextureCurrent(id, generation)) {
 		return false;
 	}
 	// FindDepthTarget's MarkGpuModified, CommitGpuWrite, usage flag and stencil and metadata
@@ -3630,6 +3746,9 @@ vk::ImageView TextureCache::FindDepthTarget(ImageId id, const ImageDesc& desc) {
 		                  .clear_mask    = image.info.htile_clear_mask,
 		                  .size          = desc.info.metadata.range.size,
 		                  .depth_address = image.info.data.address});
+		if (inserted) {
+			AddMetaBloom(desc.info.metadata.range.address);
+		}
 		// KYTY_HTILE_SURFACE_KEEP=1 (upstream PR 1743): clear state kept for another surface does not
 		// carry over when this HTile changes surfaces; it restarts from this image's initial state.
 		if (!inserted && HtileSurfaceKeepEnabled() && entry->second.type == MetaDataInfo::Type::HTile &&
@@ -3662,7 +3781,11 @@ vk::ImageView TextureCache::FindDepthTarget(ImageId id, const ImageDesc& desc) {
 	RefreshImage(id);
 	CommitGpuWrite(image);
 	if (desc.info.HasStencil()) {
-		RefreshImage(AssociateStencil(id, desc.info.stencil));
+		const auto stencil_id = AssociateStencil(id, desc.info.stencil);
+		RefreshImage(stencil_id);
+		image.last_stencil_id      = stencil_id;
+		image.last_stencil_gen     = RangeGeneration(desc.info.stencil);
+		image.last_stencil_gc_tick = m_gc_tick;
 	}
 	return image.FindView(desc.view_info);
 }
@@ -4657,6 +4780,12 @@ void TextureCache::MarkHtileStale(const ImageDesc& desc, ImageId image) {
 	for (auto& stale: m_htile_stale) {
 		if (stale.address == range.address) {
 			stale = surface;
+			auto& img = m_slot_images[image];
+			if (desc.info.data.address == img.info.data.address &&
+			    desc.info.resources.layers == img.info.resources.layers &&
+			    desc.info.extent == img.info.extent) {
+				img.htile_stale_gen = m_htile_stale_drop_gen;
+			}
 			return;
 		}
 	}
@@ -4664,8 +4793,15 @@ void TextureCache::MarkHtileStale(const ImageDesc& desc, ImageId image) {
 	constexpr size_t MaxStale = 32;
 	if (m_htile_stale.size() >= MaxStale) {
 		m_htile_stale.erase(m_htile_stale.begin());
+		m_htile_stale_drop_gen++;
 	}
 	m_htile_stale.push_back(surface);
+	auto& img = m_slot_images[image];
+	if (desc.info.data.address == img.info.data.address &&
+	    desc.info.resources.layers == img.info.resources.layers &&
+	    desc.info.extent == img.info.extent) {
+		img.htile_stale_gen = m_htile_stale_drop_gen;
+	}
 }
 
 void TextureCache::SyncHtile(uint64_t address, uint64_t size) {
@@ -4676,6 +4812,7 @@ void TextureCache::SyncHtile(uint64_t address, uint64_t size) {
 		const auto stale = m_htile_stale[index];
 		if (stale.address < address + size && address < stale.address + stale.size) {
 			m_htile_stale.erase(m_htile_stale.begin() + static_cast<std::ptrdiff_t>(index));
+			m_htile_stale_drop_gen++;
 			SynthesizeHtile(stale);
 		} else {
 			index++;
@@ -4692,6 +4829,7 @@ void TextureCache::DropStaleHtile(uint64_t address, uint64_t size, const char* w
 		const auto stale = m_htile_stale[index];
 		if (stale.address < address + size && address < stale.address + stale.size) {
 			m_htile_stale.erase(m_htile_stale.begin() + static_cast<std::ptrdiff_t>(index));
+			m_htile_stale_drop_gen++;
 			if (logged.fetch_add(1, std::memory_order_relaxed) < 32) {
 				std::printf("htile: stale entry 0x%016" PRIx64 "+0x%" PRIx64 " (%ux%u) dropped, %s wrote "
 				            "0x%016" PRIx64 "+0x%" PRIx64 "\n",
@@ -5030,6 +5168,7 @@ void TextureCache::UnmapMemory(uint64_t address, uint64_t size) {
 				std::printf("frame-pass meta-erase htile=0x%" PRIx64 " (unmap)\n", base);
 			}
 			metadata = m_surface_metas.erase(metadata);
+			RebuildMetaBloom();
 			m_surface_meta_generation.fetch_add(1, std::memory_order_release);
 		} else {
 			++metadata;

@@ -1042,6 +1042,11 @@ public:
 		uint64_t                              generation = 0;
 		ImageId                               found;
 		ImageId                               bound;
+		// KYTY_OVERLAP_TEXTURES: the found lookup was an overlap, which resolved the view's base
+		// level and layer to these.
+		bool                                  overlap          = false;
+		uint32_t                              found_base_level = 0;
+		uint32_t                              found_base_layer = 0;
 		// The view RebindImages acquired for a binding of this description.
 		PreparedBindings::ViewMemo            view;
 	};
@@ -1203,10 +1208,23 @@ void RenderExecutor::ResolveTextureInto(const ShaderRecompiler::IR::ImageResourc
 	// The description's previous lookup still holds while the image set is unchanged, and the
 	// validation below passed for the image it bound while that image's stencil association is
 	// unchanged (see ReuseTexture).
+	// An overlap lookup left the view at the level and layer it resolved: the refind (FinishFind)
+	// and the binding see that view, as they did after the lookup. Undone if the refind fails.
+	const auto request_view = desc.view_info;
+	if (TextureReuseEnabled() && entry.generation != 0 && entry.overlap) {
+		desc.view_info.base_level = entry.found_base_level;
+		desc.view_info.base_layer = entry.found_base_layer;
+	}
 	if (TextureReuseEnabled() && entry.generation != 0 &&
 	    texture_cache.RefindImage(entry.found, entry.generation, desc, metadata_base_layer)) {
 		const auto depth_id = texture_cache.GetImage(entry.found).depth_id;
 		if ((depth_id ? depth_id : entry.found) == entry.bound) {
+			if (entry.overlap) [[unlikely]] {
+				auto request      = desc;
+				request.view_info = request_view;
+				texture_cache.VerifyOverlapTextureRefind(entry.found, request, desc,
+				                                         described.shader_conversion);
+			}
 			remember(entry.found, entry.generation);
 			out.image_id = entry.bound;
 			if (source != nullptr) {
@@ -1223,7 +1241,9 @@ void RenderExecutor::ResolveTextureInto(const ShaderRecompiler::IR::ImageResourc
 			return;
 		}
 	}
+	desc.view_info   = request_view;
 	entry.generation = 0;
+	entry.overlap    = false;
 	if (source != nullptr) {
 		source->view_memo = &entry.view;
 	}
@@ -1284,9 +1304,12 @@ void RenderExecutor::ResolveTextureInto(const ShaderRecompiler::IR::ImageResourc
 		                             descriptor.DstSelXYZW());
 	}
 	if (generation != 0) {
-		entry.generation = generation;
-		entry.found      = found;
-		entry.bound      = id;
+		entry.generation       = generation;
+		entry.found            = found;
+		entry.bound            = id;
+		entry.overlap          = texture_cache.LastFindOverlap();
+		entry.found_base_level = desc.view_info.base_level;
+		entry.found_base_layer = desc.view_info.base_layer;
 	}
 	out.image_id = id;
 }
@@ -1893,14 +1916,20 @@ PreparedBindings& RenderExecutor::StageRecord(uint32_t slot, const ShaderStageRu
 	}();
 	static FileSwitch fast_off(KYTY_GETENV("KYTY_STAGE_RECORD_FAST_OFF_FILE"), "stage-record-fast");
 	static const bool fast_verify = KYTY_GETENV("KYTY_VERIFY_STAGE_RECORD_FAST") != nullptr;
+	static const bool throttle_clock = [] {
+		const char* text = KYTY_GETENV("KYTY_STATS_THROTTLE");
+		return text != nullptr && std::strcmp(text, "0") != 0;
+	}();
 	const bool        fast_on     = fast_env && !fast_off.Exists();
 	struct StageRecordFastStats {
 		uint64_t calls       = 0;
 		uint64_t mru_hits    = 0;
 		uint64_t empty_hits  = 0;
 		uint64_t verify_diff = 0;
+		uint64_t clock_ticks = 0;
 		std::chrono::steady_clock::time_point window = std::chrono::steady_clock::now();
-		void MaybePrint() {
+		void MaybePrint(bool throttle) {
+			if (throttle && (++clock_ticks & 4095u) != 0) return;
 			const auto now = std::chrono::steady_clock::now();
 			if (now - window < std::chrono::seconds(5)) return;
 			const double pct =
@@ -1937,10 +1966,10 @@ PreparedBindings& RenderExecutor::StageRecord(uint32_t slot, const ShaderStageRu
 					s_stage_record_stats.verify_diff++;
 				}
 			}
-			s_stage_record_stats.MaybePrint();
+			s_stage_record_stats.MaybePrint(throttle_clock);
 			return *mru.record;
 		}
-		s_stage_record_stats.MaybePrint();
+		s_stage_record_stats.MaybePrint(throttle_clock);
 	}
 	// Draws of one program mostly cycle through a few materials: each program and image descriptor
 	// set keeps its own bindings, so its images (the image group) and buffer and view sources stay
@@ -2575,14 +2604,20 @@ void RenderExecutor::PrepareBindings(const ShaderStageRuntime& runtime,
 	}();
 	static FileSwitch sampler_group_off(KYTY_GETENV("KYTY_SAMPLER_GROUP_OFF_FILE"), "sampler-group");
 	static const bool sampler_group_verify = KYTY_GETENV("KYTY_VERIFY_SAMPLER_GROUP") != nullptr;
+	static const bool sampler_throttle = [] {
+		const char* text = KYTY_GETENV("KYTY_STATS_THROTTLE");
+		return text != nullptr && std::strcmp(text, "0") != 0;
+	}();
 	const bool        sampler_group_on = sampler_group_env && !sampler_group_off.Exists();
 	struct SamplerGroupStats {
 		uint64_t stages      = 0;
 		uint64_t hits        = 0;
 		uint64_t misses      = 0;
 		uint64_t verify_diff = 0;
+		uint64_t clock_ticks = 0;
 		std::chrono::steady_clock::time_point window = std::chrono::steady_clock::now();
-		void MaybePrint() {
+		void MaybePrint(bool throttle) {
+			if (throttle && (++clock_ticks & 4095u) != 0) return;
 			const auto now = std::chrono::steady_clock::now();
 			if (now - window < std::chrono::seconds(5)) return;
 			const double pct =
@@ -2597,6 +2632,8 @@ void RenderExecutor::PrepareBindings(const ShaderStageRuntime& runtime,
 	};
 	static SamplerGroupStats s_sampler_group_stats;
 
+	{
+	KYTY_PROFILER_BLOCK("PrepareBindings::Samplers");
 	if (sampler_group_on && !program.info.samplers.empty()) {
 		s_sampler_group_stats.stages++;
 		auto& sgroup = prepared.sampler_group;
@@ -2630,7 +2667,7 @@ void RenderExecutor::PrepareBindings(const ShaderStageRuntime& runtime,
 			sgroup.descriptors = snapshot.samplers;
 			sgroup.samplers    = prepared.samplers;
 		}
-		s_sampler_group_stats.MaybePrint();
+		s_sampler_group_stats.MaybePrint(sampler_throttle);
 	} else {
 		prepared.samplers.reserve(program.info.samplers.size());
 		for (uint32_t i = 0; i < program.info.samplers.size(); i++) {
@@ -2638,8 +2675,12 @@ void RenderExecutor::PrepareBindings(const ShaderStageRuntime& runtime,
 			    m_context, program, i, snapshot.samplers[program.info.samplers[i].snapshot_index]));
 		}
 	}
+	}
 	g_draw_phases.Mark(DrawPhaseTimer::StageSamplers);
-	PrepareBindlessHeaps(runtime, prepared);
+	{
+		KYTY_PROFILER_BLOCK("PrepareBindings::Bindless");
+		PrepareBindlessHeaps(runtime, prepared);
+	}
 	prepared.shader_data.reserve(program.bindings.ShaderDataDwords());
 	for (const auto reg: program.bindings.user_data_registers) {
 		prepared.shader_data.push_back(snapshot.user_data[reg - program.user_data_base]);
@@ -2778,9 +2819,30 @@ BufferKeepStats g_buffer_keep_stats;
 // RebindBuffers (both descriptor and table modes). Every reuse checks RangeMapGeneration,
 // BufferSetGeneration, TextureCache image-set generation (for formatted/texel buffers), and
 // BufferCache::KeepReadBinding (live page-table / CPU-dirty / GPU-dirty validation).
+static bool StatsThrottleEnabled() {
+	static const bool enabled = [] {
+		const char* text = KYTY_GETENV("KYTY_STATS_THROTTLE");
+		return text != nullptr && std::strcmp(text, "0") != 0;
+	}();
+	return enabled;
+}
+
 static bool CrossBufferCacheEnabled() {
 	static const bool enabled = [] {
 		const char* text = KYTY_GETENV("KYTY_CROSS_BUFFER_CACHE");
+		return text != nullptr && std::strcmp(text, "0") != 0;
+	}();
+	static FileSwitch off(KYTY_GETENV("KYTY_CROSS_BUFFER_CACHE_OFF_FILE"), "cross-buffer-cache");
+	return enabled && !off.Exists();
+}
+
+// KYTY_CROSS_BUFFER_CACHE_V2=1 (toggle via KYTY_CROSS_BUFFER_CACHE_OFF_FILE):
+// 2-way set-associative 8192-entry (4096x2) cross-buffer cache with direct Find->Rebind slot
+// handoff (no V# re-decode or re-hash in RebindBuffers), hoisted BufferSetGeneration, and
+// CpuDirtyGeneration + GcTick fast path skipping IsRegionCpuCleanHint and TouchBuffer when clean.
+static bool CrossBufferCacheV2Enabled() {
+	static const bool enabled = [] {
+		const char* text = KYTY_GETENV("KYTY_CROSS_BUFFER_CACHE_V2");
 		return text != nullptr && std::strcmp(text, "0") != 0;
 	}();
 	static FileSwitch off(KYTY_GETENV("KYTY_CROSS_BUFFER_CACHE_OFF_FILE"), "cross-buffer-cache");
@@ -2797,18 +2859,31 @@ static size_t CrossBufferCacheSlot(uint64_t address, uint64_t size) noexcept {
 	return static_cast<size_t>((x ^ (x >> 17u) ^ (x >> 31u)) & 1023u);
 }
 
+static size_t CrossBufferCacheV2Set(uint64_t address, uint64_t size, size_t mask) noexcept {
+	uint64_t x = (address >> 4u) ^ (size * 0x9e3779b97f4a7c15ull);
+	x ^= x >> 17u;
+	x *= 0xbf58476d1ce4e5b9ull;
+	x ^= x >> 31u;
+	return static_cast<size_t>(x & mask);
+}
+
 struct CrossBufferCacheStats {
-	uint64_t find_total    = 0;
-	uint64_t find_hits     = 0;
-	uint64_t rebind_total  = 0;
-	uint64_t rebind_hits   = 0;
-	uint64_t miss_written  = 0;
-	uint64_t miss_dirty    = 0;
-	uint64_t miss_stream   = 0;
-	uint64_t verify_diff   = 0;
+	uint64_t find_total        = 0;
+	uint64_t find_hits         = 0;
+	uint64_t rebind_total      = 0;
+	uint64_t rebind_hits       = 0;
+	uint64_t rebind_fast_clean = 0;
+	uint64_t miss_written      = 0;
+	uint64_t miss_dirty        = 0;
+	uint64_t miss_stream       = 0;
+	uint64_t verify_diff       = 0;
+	uint64_t clock_ticks       = 0;
 	std::chrono::steady_clock::time_point window = std::chrono::steady_clock::now();
 
 	void MaybePrint() {
+		if (StatsThrottleEnabled() && (++clock_ticks & 4095u) != 0) {
+			return;
+		}
 		const auto now = std::chrono::steady_clock::now();
 		if (now - window < std::chrono::seconds(5)) {
 			return;
@@ -2819,10 +2894,10 @@ struct CrossBufferCacheStats {
 		    rebind_total ? 100.0 * static_cast<double>(rebind_hits) / static_cast<double>(rebind_total)
 		                 : 0.0;
 		std::printf("cross-buffer-cache: find=%" PRIu64 "/%" PRIu64 " (%.1f%%) rebind=%" PRIu64
-		            "/%" PRIu64 " (%.1f%%) miss(written=%" PRIu64 " dirty=%" PRIu64
-		            " stream=%" PRIu64 ") verify-diff=%" PRIu64 "\n",
+		            "/%" PRIu64 " (%.1f%% fast-clean=%" PRIu64 ") miss(written=%" PRIu64
+		            " dirty=%" PRIu64 " stream=%" PRIu64 ") verify-diff=%" PRIu64 "\n",
 		            find_hits, find_total, find_pct, rebind_hits, rebind_total, rebind_pct,
-		            miss_written, miss_dirty, miss_stream, verify_diff);
+		            rebind_fast_clean, miss_written, miss_dirty, miss_stream, verify_diff);
 		std::fflush(stdout);
 		*this  = {};
 		window = now;
@@ -2861,11 +2936,26 @@ void RenderExecutor::FindBuffers(PreparedBindings& prepared) {
 	auto&       cache    = m_context.GetBufferCache();
 	const bool  keep         = BufferKeepEnabled();
 	const bool  verify       = keep && VerifyBufferKeep();
-	const bool  cross        = CrossBufferCacheEnabled();
-	const bool  cross_verify = cross && VerifyCrossBufferCache();
+	const bool  cross_v2     = CrossBufferCacheV2Enabled();
+	const bool  cross        = !cross_v2 && CrossBufferCacheEnabled();
+	const bool  cross_verify = (cross || cross_v2) && VerifyCrossBufferCache();
+	// KYTY_VSHARP_FAST_REPEAT=1 (cloud-29b, with KYTY_CROSS_BUFFER_CACHE_V2): a slot whose V# repeats
+	// the last one found through the v2 cache takes that entry again, when it still holds the same
+	// buffer, without decoding and hashing the V#. KYTY_VERIFY_VSHARP_FAST_REPEAT=1 decodes as well.
+	static const bool vsharp_repeat_on = [] {
+		const char* text = KYTY_GETENV("KYTY_VSHARP_FAST_REPEAT");
+		return text != nullptr && std::strcmp(text, "0") != 0;
+	}();
+	static const bool verify_vsharp_repeat = KYTY_GETENV("KYTY_VERIFY_VSHARP_FAST_REPEAT") != nullptr;
+	const bool        vsharp_repeat        = vsharp_repeat_on && cross_v2 && !keep;
+	if (cross_v2 && m_cross_buffer_cache_v2.empty()) [[unlikely]] {
+		m_cross_buffer_cache_v2.resize(CrossBufferCacheV2Sets * 2u);
+		m_cross_v2_lru.assign(CrossBufferCacheV2Sets, 0u);
+	}
 	// Map generations are stored plus one: 0 marks a source that is not kept.
 	const auto  map_generation =
-	    (keep || cross) ? Libs::LibKernel::Memory::RangeMapGeneration() + 1u : 0u;
+	    (keep || cross || cross_v2) ? Libs::LibKernel::Memory::RangeMapGeneration() + 1u : 0u;
+	uint64_t    buf_set        = (keep || cross || cross_v2) ? cache.BufferSetGeneration() : 0u;
 
 	// The previous draw's sources of this stage: consecutive draws mostly bind buffers the same
 	// cached buffer still covers, which RefindBuffer confirms without the page table.
@@ -2879,7 +2969,7 @@ void RenderExecutor::FindBuffers(PreparedBindings& prepared) {
 		if (keep) {
 			g_buffer_keep_stats.sources++;
 			if (i < previous_count && source.map_generation == map_generation &&
-			    source.buffer_set == cache.BufferSetGeneration() && source.descriptor == value) {
+			    source.buffer_set == buf_set && source.descriptor == value) {
 				g_buffer_keep_stats.found_kept++;
 				if (!verify) {
 					source.found_kept = true;
@@ -2895,6 +2985,7 @@ void RenderExecutor::FindBuffers(PreparedBindings& prepared) {
 				const auto id = size == 0 ? BufferId {}
 				                : kept.id ? cache.RefindBuffer(kept.id, address, size)
 				                          : cache.FindBuffer(address, size);
+				buf_set = cache.BufferSetGeneration();
 				if ((size == 0 ? 0 : address) != kept.address || size != kept.size || id != kept.id) {
 					ReportBufferKeepDiff("source", address, size);
 				}
@@ -2902,13 +2993,90 @@ void RenderExecutor::FindBuffers(PreparedBindings& prepared) {
 				continue;
 			}
 		}
+		if (vsharp_repeat && i < previous_count && source.cross_index != 0 && source.descriptor == value) {
+			auto& entry = m_cross_buffer_cache_v2[source.cross_index - 1u];
+			if (entry.map_generation == map_generation && entry.id && entry.id == source.id &&
+			    entry.address == source.address && entry.clamped_size == source.size &&
+			    (entry.buffer_set == buf_set ||
+			     (cache.IsBufferAlive(entry.id, entry.address, entry.clamped_size) &&
+			      (entry.buffer_set = buf_set, true)))) {
+				g_cross_buffer_cache_stats.find_total++;
+				g_cross_buffer_cache_stats.find_hits++;
+				if (verify_vsharp_repeat) [[unlikely]] {
+					const auto check = DecodeNativeDescriptor<ShaderBufferResource>(value);
+					const auto size  = check.Base48() == 0 || check.GetSize() == 0
+					                       ? 0
+					                       : Libs::LibKernel::Memory::ClampRangeSize(check.Base48(),
+					                                                                 check.GetSize());
+					const auto id = size == 0 ? BufferId {} : cache.FindBuffer(check.Base48(), size);
+					buf_set       = cache.BufferSetGeneration();
+					if (check.Base48() != source.address || size != source.size || id != source.id) {
+						ReportCrossBufferCacheDiff("vsharp-repeat", check.Base48(), check.GetSize());
+					}
+				}
+				continue;
+			}
+		}
 		auto descriptor = DecodeNativeDescriptor<ShaderBufferResource>(value);
 		const auto address = descriptor.Base48();
 		const auto requested_size = descriptor.GetSize();
-		if (cross && address != 0 && requested_size != 0) {
+		size_t v2_set = 0;
+		if (cross_v2 && address != 0 && requested_size != 0) {
+			g_cross_buffer_cache_stats.find_total++;
+			v2_set = CrossBufferCacheV2Set(address, requested_size, CrossBufferCacheV2Sets - 1u);
+			const size_t base = v2_set * 2u;
+			auto&        e0   = m_cross_buffer_cache_v2[base];
+			auto&        e1   = m_cross_buffer_cache_v2[base + 1u];
+			CrossBufferCacheEntry* hit     = nullptr;
+			size_t                 hit_idx = 0;
+			const auto match_v2 = [&](CrossBufferCacheEntry& e) -> bool {
+				if (e.map_generation != map_generation || e.address != address ||
+				    e.requested_size != requested_size || !e.id) {
+					return false;
+				}
+				if (e.buffer_set == buf_set) {
+					return true;
+				}
+				if (cache.IsBufferAlive(e.id, e.address, e.clamped_size)) {
+					e.buffer_set = buf_set;
+					return true;
+				}
+				return false;
+			};
+			if (match_v2(e0)) {
+				hit     = &e0;
+				hit_idx = base;
+				m_cross_v2_lru[v2_set] = 1u;
+			} else if (match_v2(e1)) {
+				hit     = &e1;
+				hit_idx = base + 1u;
+				m_cross_v2_lru[v2_set] = 0u;
+			}
+			if (hit != nullptr) {
+				g_cross_buffer_cache_stats.find_hits++;
+				if (cross_verify) [[unlikely]] {
+					const auto check_size =
+					    Libs::LibKernel::Memory::MappedRangeSize(address, requested_size) == 0
+					        ? 0u
+					        : Libs::LibKernel::Memory::ClampRangeSize(address, requested_size);
+					const auto check_id =
+					    check_size == 0 ? BufferId {} : cache.FindBuffer(address, check_size);
+					buf_set = cache.BufferSetGeneration();
+					if (check_size != hit->clamped_size || check_id != hit->id) {
+						ReportCrossBufferCacheDiff("find-v2", address, requested_size);
+					}
+				}
+				source = {address, hit->clamped_size, hit->id,
+				          static_cast<uint32_t>(hit_idx + 1u)};
+				if (vsharp_repeat) {
+					source.descriptor = value;
+				}
+				continue;
+			}
+		} else if (cross && address != 0 && requested_size != 0) {
 			g_cross_buffer_cache_stats.find_total++;
 			const auto& entry = m_cross_buffer_cache[CrossBufferCacheSlot(address, requested_size)];
-			if (entry.map_generation == map_generation && entry.buffer_set == cache.BufferSetGeneration() &&
+			if (entry.map_generation == map_generation && entry.buffer_set == buf_set &&
 			    entry.address == address && entry.requested_size == requested_size && entry.id) {
 				g_cross_buffer_cache_stats.find_hits++;
 				if (!cross_verify) {
@@ -2921,6 +3089,7 @@ void RenderExecutor::FindBuffers(PreparedBindings& prepared) {
 				        : Libs::LibKernel::Memory::ClampRangeSize(address, requested_size);
 				const auto check_id =
 				    check_size == 0 ? BufferId {} : cache.FindBuffer(address, check_size);
+				buf_set = cache.BufferSetGeneration();
 				if (check_size != entry.clamped_size || check_id != entry.id) {
 					ReportCrossBufferCacheDiff("find", address, requested_size);
 				}
@@ -2950,7 +3119,34 @@ void RenderExecutor::FindBuffers(PreparedBindings& prepared) {
 			const auto id   = i < previous_count && source.id ? source.id : BufferId {};
 			source          = {address, size,
 			                   id ? cache.RefindBuffer(id, address, size) : cache.FindBuffer(address, size)};
-			if (cross && source.id) {
+			buf_set         = cache.BufferSetGeneration();
+			if (cross_v2 && source.id) {
+				const size_t base = v2_set * 2u;
+				auto&        e0   = m_cross_buffer_cache_v2[base];
+				auto&        e1   = m_cross_buffer_cache_v2[base + 1u];
+				uint8_t victim;
+				if (!e0.id || e0.map_generation != map_generation) {
+					victim = 0u;
+				} else if (!e1.id || e1.map_generation != map_generation) {
+					victim = 1u;
+				} else {
+					victim = m_cross_v2_lru[v2_set];
+				}
+				m_cross_v2_lru[v2_set] = static_cast<uint8_t>(victim ^ 1u);
+				const size_t idx     = base + victim;
+				auto&        entry   = m_cross_buffer_cache_v2[idx];
+				entry                = {};
+				entry.address        = address;
+				entry.requested_size = requested_size;
+				entry.clamped_size   = size;
+				entry.id             = source.id;
+				entry.map_generation = map_generation;
+				entry.buffer_set     = buf_set;
+				source.cross_index   = static_cast<uint32_t>(idx + 1u);
+				if (vsharp_repeat) {
+					source.descriptor = value;
+				}
+			} else if (cross && source.id) {
 				auto& entry          = m_cross_buffer_cache[CrossBufferCacheSlot(address, requested_size)];
 				entry                = {};
 				entry.address        = address;
@@ -2958,14 +3154,14 @@ void RenderExecutor::FindBuffers(PreparedBindings& prepared) {
 				entry.clamped_size   = size;
 				entry.id             = source.id;
 				entry.map_generation = map_generation;
-				entry.buffer_set     = cache.BufferSetGeneration();
+				entry.buffer_set     = buf_set;
 			}
 		}
 		if (keep) {
 			// After FindBuffer, which may have registered a buffer.
 			source.descriptor     = value;
 			source.map_generation = map_generation;
-			source.buffer_set     = cache.BufferSetGeneration();
+			source.buffer_set     = buf_set;
 		}
 	}
 }
@@ -2994,17 +3190,22 @@ void RenderExecutor::RebindBuffers(PreparedBindings& prepared) {
 	if (layout.table) {
 		block.assign(layout.table_srt_dword, 0u);
 	}
-	const bool cross        = CrossBufferCacheEnabled();
-	const bool cross_verify = cross && VerifyCrossBufferCache();
+	const bool cross_v2     = CrossBufferCacheV2Enabled();
+	const bool cross        = !cross_v2 && CrossBufferCacheEnabled();
+	const bool cross_any    = cross || cross_v2;
+	const bool cross_verify = cross_any && VerifyCrossBufferCache();
 	auto&      cache        = m_context.GetBufferCache();
 	const bool keep         = BufferKeepEnabled();
 	const bool verify       = keep && VerifyBufferKeep();
 	const auto image_set    =
-	    (keep || cross)
+	    (keep || cross_any)
 	        ? m_context.GetTextureCache().m_image_set_generation.load(std::memory_order_acquire)
 	        : 0;
-	const auto cross_map_gen = cross ? Libs::LibKernel::Memory::RangeMapGeneration() + 1u : 0u;
-	// The buffer set is read live: an earlier slot's ObtainBuffer may merge or delete buffers.
+	const auto cross_map_gen = cross_any ? Libs::LibKernel::Memory::RangeMapGeneration() + 1u : 0u;
+	uint64_t   buf_set       = (keep || cross_any) ? cache.BufferSetGeneration() : 0u;
+	uint64_t   cpu_dirty_gen = cross_v2 ? cache.CpuDirtyGeneration() : 0u;
+	const auto gc_tick       = cross_v2 ? cache.GcTick() + 1u : 0u;
+	// The buffer set is refreshed after any slow-path NativeStorageBuffer (ObtainBuffer may merge/delete).
 	for (uint32_t i = 0; i < program.info.buffers.size() && layout.table; i++) {
 		uint32_t                 buffer_offset = 0;
 		vk::DeviceAddress        address       = 0;
@@ -3013,7 +3214,49 @@ void RenderExecutor::RebindBuffers(PreparedBindings& prepared) {
 		const auto&              source        = prepared.buffer_sources[i];
 		bool                     cross_hit     = false;
 		CrossBufferCacheEntry*   centry        = nullptr;
-		if (cross && source.size != 0) {
+		if (cross_v2 && source.size != 0) {
+			g_cross_buffer_cache_stats.rebind_total++;
+			if (resource.written) {
+				g_cross_buffer_cache_stats.miss_written++;
+			} else if (source.cross_index != 0 &&
+			           source.cross_index <= m_cross_buffer_cache_v2.size()) {
+				centry = &m_cross_buffer_cache_v2[source.cross_index - 1u];
+				if (centry->rebind_valid && centry->device_address != 0 &&
+				    centry->map_generation == cross_map_gen &&
+				    centry->address == source.address && centry->clamped_size == source.size &&
+				    centry->id == source.id &&
+				    (centry->buffer_set == buf_set ||
+				     (cache.IsBufferAlive(centry->id, centry->address, centry->clamped_size) &&
+				      ((centry->buffer_set = buf_set), true))) &&
+				    (!resource.formatted || (centry->formatted_ok && centry->image_set == image_set))) {
+					if (centry->cpu_dirty_gen == cpu_dirty_gen && cpu_dirty_gen != 0) {
+						if (centry->lru_gc_tick != gc_tick) [[unlikely]] {
+							cache.TouchBufferById(centry->id);
+							centry->lru_gc_tick = gc_tick;
+						}
+						cross_hit = true;
+						g_cross_buffer_cache_stats.rebind_hits++;
+						g_cross_buffer_cache_stats.rebind_fast_clean++;
+						info          = centry->info;
+						buffer_offset = centry->buffer_offset;
+						address       = centry->device_address;
+					} else {
+						cpu_dirty_gen = cache.CpuDirtyGeneration();
+						if (cache.KeepReadBinding(centry->id, centry->address, centry->clamped_size)) {
+							centry->cpu_dirty_gen = cpu_dirty_gen;
+							centry->lru_gc_tick   = gc_tick;
+							cross_hit             = true;
+							g_cross_buffer_cache_stats.rebind_hits++;
+							info          = centry->info;
+							buffer_offset = centry->buffer_offset;
+							address       = centry->device_address;
+						} else {
+							g_cross_buffer_cache_stats.miss_dirty++;
+						}
+					}
+				}
+			}
+		} else if (cross && source.size != 0) {
 			g_cross_buffer_cache_stats.rebind_total++;
 			if (resource.written) {
 				g_cross_buffer_cache_stats.miss_written++;
@@ -3021,7 +3264,7 @@ void RenderExecutor::RebindBuffers(PreparedBindings& prepared) {
 				const auto req = DecodeNativeDescriptor<ShaderBufferResource>(snapshot.buffers[i]).GetSize();
 				centry = &m_cross_buffer_cache[CrossBufferCacheSlot(source.address, req)];
 				if (centry->rebind_valid && centry->device_address != 0 &&
-				    centry->map_generation == cross_map_gen && centry->buffer_set == cache.BufferSetGeneration() &&
+				    centry->map_generation == cross_map_gen && centry->buffer_set == buf_set &&
 				    centry->address == source.address && centry->clamped_size == source.size &&
 				    centry->id == source.id &&
 				    (!resource.formatted || (centry->formatted_ok && centry->image_set == image_set))) {
@@ -3046,6 +3289,7 @@ void RenderExecutor::RebindBuffers(PreparedBindings& prepared) {
 			vk::DeviceAddress slow_address = 0;
 			const auto        slow_info    = NativeStorageBuffer(m_context, source, runtime_resource,
 			                                                     slow_offset, &slow_address);
+			buf_set = cache.BufferSetGeneration();
 			if (cross_hit) {
 				if (slow_info.buffer != info.buffer || slow_info.offset != info.offset ||
 				    slow_info.range != info.range || slow_offset != buffer_offset ||
@@ -3056,7 +3300,7 @@ void RenderExecutor::RebindBuffers(PreparedBindings& prepared) {
 			info          = slow_info;
 			buffer_offset = slow_offset;
 			address       = slow_address;
-			if (cross && centry != nullptr && !resource.written && source.size != 0) {
+			if (cross_any && centry != nullptr && !resource.written && source.size != 0) {
 				const bool cached_host =
 				    info.buffer && cache.IsBufferHandle(source.id, info.buffer) &&
 				    (buffer_offset % sizeof(uint32_t) == 0);
@@ -3068,7 +3312,11 @@ void RenderExecutor::RebindBuffers(PreparedBindings& prepared) {
 					// Only a texel read made the image check (ObtainBuffer's SynchronizeBufferFromImage).
 					centry->formatted_ok   = resource.formatted && cache.LastNoImageStable();
 					centry->image_set      = image_set;
-					centry->buffer_set     = cache.BufferSetGeneration();
+					centry->buffer_set     = buf_set;
+					if (!cross_hit) {
+						centry->cpu_dirty_gen = 0;
+						centry->lru_gc_tick   = gc_tick;
+					}
 					centry->info           = info;
 					centry->buffer_offset  = buffer_offset;
 					centry->device_address = address;
@@ -3096,8 +3344,7 @@ void RenderExecutor::RebindBuffers(PreparedBindings& prepared) {
 				stats.not_found++;
 			} else if (source.image_set == 0 || source.program != &program) {
 				stats.no_record++;
-			} else if (source.image_set != image_set ||
-			           source.buffer_set != cache.BufferSetGeneration()) {
+			} else if (source.image_set != image_set || source.buffer_set != buf_set) {
 				stats.image_set++;
 			} else if (!cache.KeepReadBinding(source.id, source.address, source.size)) {
 				stats.not_clean++;
@@ -3117,7 +3364,52 @@ void RenderExecutor::RebindBuffers(PreparedBindings& prepared) {
 		}
 		bool                   cross_hit = false;
 		CrossBufferCacheEntry* centry    = nullptr;
-		if (cross && source.size != 0) {
+		if (cross_v2 && source.size != 0) {
+			g_cross_buffer_cache_stats.rebind_total++;
+			if (resource.written) {
+				g_cross_buffer_cache_stats.miss_written++;
+			} else if (source.cross_index != 0 &&
+			           source.cross_index <= m_cross_buffer_cache_v2.size()) {
+				centry = &m_cross_buffer_cache_v2[source.cross_index - 1u];
+				if (centry->rebind_valid && centry->map_generation == cross_map_gen &&
+				    centry->address == source.address &&
+				    centry->clamped_size == source.size && centry->id == source.id &&
+				    (centry->buffer_set == buf_set ||
+				     (cache.IsBufferAlive(centry->id, centry->address, centry->clamped_size) &&
+				      ((centry->buffer_set = buf_set), true))) &&
+				    (!resource.formatted || (centry->formatted_ok && centry->image_set == image_set))) {
+					if (centry->cpu_dirty_gen == cpu_dirty_gen && cpu_dirty_gen != 0) {
+						if (centry->lru_gc_tick != gc_tick) [[unlikely]] {
+							cache.TouchBufferById(centry->id);
+							centry->lru_gc_tick = gc_tick;
+						}
+						cross_hit = true;
+						g_cross_buffer_cache_stats.rebind_hits++;
+						g_cross_buffer_cache_stats.rebind_fast_clean++;
+						if (!cross_verify) {
+							prepared.buffers.push_back(centry->info);
+							pack_memory_offset(i, centry->buffer_offset);
+							continue;
+						}
+					} else {
+						cpu_dirty_gen = cache.CpuDirtyGeneration();
+						if (cache.KeepReadBinding(centry->id, centry->address, centry->clamped_size)) {
+							centry->cpu_dirty_gen = cpu_dirty_gen;
+							centry->lru_gc_tick   = gc_tick;
+							cross_hit             = true;
+							g_cross_buffer_cache_stats.rebind_hits++;
+							if (!cross_verify) {
+								prepared.buffers.push_back(centry->info);
+								pack_memory_offset(i, centry->buffer_offset);
+								continue;
+							}
+						} else {
+							g_cross_buffer_cache_stats.miss_dirty++;
+						}
+					}
+				}
+			}
+		} else if (cross && source.size != 0) {
 			g_cross_buffer_cache_stats.rebind_total++;
 			if (resource.written) {
 				g_cross_buffer_cache_stats.miss_written++;
@@ -3125,7 +3417,7 @@ void RenderExecutor::RebindBuffers(PreparedBindings& prepared) {
 				const auto req = DecodeNativeDescriptor<ShaderBufferResource>(snapshot.buffers[i]).GetSize();
 				centry = &m_cross_buffer_cache[CrossBufferCacheSlot(source.address, req)];
 				if (centry->rebind_valid && centry->map_generation == cross_map_gen &&
-				    centry->buffer_set == cache.BufferSetGeneration() && centry->address == source.address &&
+				    centry->buffer_set == buf_set && centry->address == source.address &&
 				    centry->clamped_size == source.size && centry->id == source.id &&
 				    (!resource.formatted || (centry->formatted_ok && centry->image_set == image_set))) {
 					if (cache.KeepReadBinding(centry->id, centry->address, centry->clamped_size)) {
@@ -3157,6 +3449,7 @@ void RenderExecutor::RebindBuffers(PreparedBindings& prepared) {
 			prepared.buffers.push_back(
 			    NativeStorageBuffer(m_context, source, resource, buffer_offset, nullptr, track));
 		}
+		buf_set = cache.BufferSetGeneration();
 		pack_memory_offset(i, buffer_offset);
 		if (track_write.bitmap != 0) {
 			// The shader's byte offsets count from the host binding's start, `buffer_offset` below
@@ -3187,7 +3480,7 @@ void RenderExecutor::RebindBuffers(PreparedBindings& prepared) {
 				ReportCrossBufferCacheDiff("rebind", source.address, source.size);
 			}
 		}
-		if (cross && centry != nullptr && !resource.written && source.size != 0) {
+		if (cross_any && centry != nullptr && !resource.written && source.size != 0) {
 			const auto& made = prepared.buffers.back();
 			const bool  cached_host =
 			    made.buffer && cache.IsBufferHandle(source.id, made.buffer) &&
@@ -3200,7 +3493,11 @@ void RenderExecutor::RebindBuffers(PreparedBindings& prepared) {
 				// Only a texel read made the image check (ObtainBuffer's SynchronizeBufferFromImage).
 				centry->formatted_ok  = texel && cache.LastNoImageStable();
 				centry->image_set     = image_set;
-				centry->buffer_set    = cache.BufferSetGeneration();
+				centry->buffer_set    = buf_set;
+				if (!cross_hit) {
+					centry->cpu_dirty_gen = 0;
+					centry->lru_gc_tick   = gc_tick;
+				}
 				centry->info          = made;
 				centry->buffer_offset = buffer_offset;
 			}
@@ -3222,7 +3519,7 @@ void RenderExecutor::RebindBuffers(PreparedBindings& prepared) {
 	if (keep) {
 		g_buffer_keep_stats.MaybePrint();
 	}
-	if (cross) {
+	if (cross_any) {
 		g_cross_buffer_cache_stats.MaybePrint();
 	}
 	if (!m_track_entries.empty()) {
@@ -3254,6 +3551,7 @@ void RenderExecutor::RebindBuffers(PreparedBindings& prepared) {
 		    ShaderRecompiler::IR::RuntimeBufferSlotWord(snapshot.buffers[index]);
 	}
 	g_draw_phases.Mark(DrawPhaseTimer::BufferViews);
+	KYTY_PROFILER_BLOCK("RebindBuffers::Uploads");
 	if (layout.table) {
 		// The header's first DWORD is the flattened SRT's size; at least one (zero) DWORD
 		// follows, which a shader index past the SRT reads.
@@ -3453,8 +3751,36 @@ void RenderExecutor::RebindImages(PreparedBindings& prepared) {
 				CheckViewReuse(texture_cache, binding);
 			}
 		} else {
+			static const bool rebind_slow = KYTY_GETENV("KYTY_DEBUG_REBIND_SLOW") != nullptr;
+			const auto t0 = rebind_slow ? std::chrono::steady_clock::now()
+			                            : std::chrono::steady_clock::time_point {};
 			const auto generation = texture_cache.ImageGeneration(binding.image_id);
 			binding.image_view    = texture_cache.FindTexture(binding.image_id, binding.desc);
+			if (rebind_slow) [[unlikely]] {
+				const auto ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+				                    std::chrono::steady_clock::now() - t0)
+				                    .count();
+				static uint32_t logged = 0;
+				if (ns >= 2000 && logged++ < 40) {
+					const auto& img = texture_cache.GetImage(binding.image_id);
+					std::printf("rebind-slow: stage=%u shader=%016llx slot=%u ns=%lld img=%u "
+					            "0x%llx %ux%u fmt=%d type=%u stencil=%d cpu=%d buf=%d alone=%d "
+					            "gen_eq=%d src_gen=%llu\n",
+					            static_cast<uint32_t>(program.stage),
+					            static_cast<unsigned long long>(program.shader_hash), i,
+					            static_cast<long long>(ns), static_cast<uint32_t>(binding.image_id.index),
+					            static_cast<unsigned long long>(img.info.data.address),
+					            img.info.extent.width, img.info.extent.height,
+					            static_cast<int>(img.info.pixel_format),
+					            static_cast<uint32_t>(binding.desc.type),
+					            img.info.HasStencil() ? 1 : 0, img.IsCpuDirty() ? 1 : 0,
+					            img.IsBufferModified() ? 1 : 0,
+					            img.alone_generation == generation ? 1 : 0,
+					            source.view_generation == generation ? 1 : 0,
+					            static_cast<unsigned long long>(source.generation));
+					std::fflush(stdout);
+				}
+			}
 			source.view_generation =
 			    binding.desc.type == TextureCache::BindingType::Texture ||
 			            binding.desc.type == TextureCache::BindingType::Storage
@@ -4693,6 +5019,7 @@ void RenderExecutor::CommitBindings(CommandBuffer&                     buffer,
 		}
 		EXIT_IF((sets_used[0] && pipeline.descriptor_set_layout == nullptr) ||
 		        (sets_used[1] && pipeline.pixel_set_layout == nullptr));
+		KYTY_PROFILER_BLOCK("CommitBindings::RecordPlanned");
 		const bool allow_dedup =
 		    pipeline_bind_point == vk::PipelineBindPoint::eGraphics && !pipeline.uses_bindless;
 		if (RecordPlannedBindings(

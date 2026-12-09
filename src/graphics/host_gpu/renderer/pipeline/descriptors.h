@@ -32,6 +32,9 @@ struct PreparedBindings {
 		uint64_t address = 0;
 		uint64_t size    = 0;
 		BufferId id;
+		// KYTY_CROSS_BUFFER_CACHE_V2: 1-based flat slot index recorded in FindBuffers so
+		// RebindBuffers indexes the cache entry directly without re-decoding V# or hashing.
+		uint32_t cross_index = 0;
 		// KYTY_BUFFER_KEEP: what found this source and what the last rebind made of it, so that
 		// the next draw binding the same descriptor skips both while nothing they read changed
 		// (see FindBuffers, RebindBuffers). map_generation 0: the source is not kept.

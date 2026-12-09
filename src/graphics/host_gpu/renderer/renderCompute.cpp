@@ -2150,7 +2150,33 @@ bool RenderExecutor::DispatchDirect(uint64_t submit_id, CommandBuffer& buffer,
 	// HTile word in place (no address swizzle, one buffer exactly on the metadata). It is not a
 	// proven full overwrite, so it is not consumed, but the clear is recorded for the next draw:
 	// without it the depth target was never cleared and every caster failed the depth test.
-	RecordHtileRewriteClear(input_info);
+	// KYTY_COMPUTE_FAST_PATH=1 (cloud-29b): a dispatch none of whose written buffers can be metadata
+	// (TextureCache::MayBeMeta) skips the metadata checks below: each would find nothing.
+	// KYTY_VERIFY_COMPUTE_FAST_PATH=1 asks IsMeta as well and ends the session on a miss.
+	static const bool compute_fast = [] {
+		const char* text = KYTY_GETENV("KYTY_COMPUTE_FAST_PATH");
+		return text != nullptr && std::strcmp(text, "0") != 0;
+	}();
+	static const bool verify_compute_fast = KYTY_GETENV("KYTY_VERIFY_COMPUTE_FAST_PATH") != nullptr;
+	bool              may_write_meta      = true;
+	if (compute_fast) {
+		auto&      tex_cache = m_context.GetTextureCache();
+		const auto count     = std::min(program.info.buffers.size(), resources.buffers.size());
+		may_write_meta       = false;
+		for (size_t i = 0; i < count && !may_write_meta; i++) {
+			if (!program.info.buffers[i].written) {
+				continue;
+			}
+			const auto base = DecodeNativeDescriptor<ShaderBufferResource>(resources.buffers[i]).Base48();
+			may_write_meta  = tex_cache.MayBeMeta(base);
+			if (!may_write_meta && verify_compute_fast && tex_cache.IsMeta(base)) [[unlikely]] {
+				EXIT("compute-fast-path verify: MayBeMeta missed 0x%016" PRIx64 "\n", base);
+			}
+		}
+	}
+	if (may_write_meta) {
+		RecordHtileRewriteClear(input_info);
+	}
 	// A fill consumed as a metadata clear may also cover color images over exactly its memory:
 	// Ghost of Yotei's 8-bit shadow mask lives at an address a depth target used once as its HTile
 	// base, so every later "Clear G-Buffer" fill of the mask became an HTile clear only and the
@@ -2200,6 +2226,10 @@ bool RenderExecutor::DispatchDirect(uint64_t submit_id, CommandBuffer& buffer,
 		return false;
 	};
 	const auto consume_fill = [&] {
+		if (!may_write_meta) {
+			return TryConsumeComputeImageClear(input_info, buffer, thread_group_x, thread_group_y,
+			                                   thread_group_z, mode);
+		}
 		if (meta_dispatch_run) {
 			(void)TryConsumeComputeMetaClear(input_info, buffer, thread_group_x, thread_group_y,
 			                                 thread_group_z, mode, false);
@@ -2379,7 +2409,12 @@ bool RenderExecutor::DispatchDirect(uint64_t submit_id, CommandBuffer& buffer,
 		DrainStats::SlowLookupTimer create_timer(DrainStats::Kind::PipelineCreate);
 		return m_context.GetPipelineCache().GetComputePipeline(input_info, compute_program);
 	}();
-	auto& bindings = m_compute_bindings;
+	static const bool compute_stage_records = [] {
+		const char* text = KYTY_GETENV("KYTY_COMPUTE_STAGE_RECORDS");
+		return text != nullptr && std::strcmp(text, "0") != 0;
+	}();
+	auto& bindings =
+	    compute_stage_records ? StageRecord(2, input_info.stage, m_compute_bindings) : m_compute_bindings;
 	DrainStats::t_binding_shader = input_info.stage.program->shader_hash;
 	PrepareBindings(input_info.stage, bindings);
 	if (program.bindings.dispatch_thread_dword != ShaderRecompiler::IR::PushData::NoStart) {
@@ -2675,7 +2710,7 @@ bool RenderExecutor::DispatchDirect(uint64_t submit_id, CommandBuffer& buffer,
 		}
 		{
 			std::vector<ImageId> bound;
-			for (const auto& b: m_compute_bindings.images) {
+			for (const auto& b: bindings.images) {
 				bound.push_back(b.image_id);
 			}
 			m_context.GetTextureCache().DebugDumpListedNow(bound);
@@ -2699,7 +2734,10 @@ bool RenderExecutor::DispatchIndirect(uint64_t submit_id, CommandBuffer& buffer,
 	                    static_cast<uint32_t>(args_addr), static_cast<uint32_t>(args_addr >> 32u),
 	                    0, mode, buffer.GetShaders().GetCs().cs_regs.data_addr);
 	s_debug_args = args_addr;
-	Common::LockGuard lock(m_context.GetMutex());
+	Common::LockGuard lock = [&] {
+		KYTY_PROFILER_BLOCK("DispatchIndirect::Lock");
+		return Common::LockGuard(m_context.GetMutex());
+	}();
 	// KYTY_SKIP_EMPTY_INDIRECT=1: arguments the CPU wrote (no GPU-written byte) that ask for no
 	// groups run nothing, so neither the program nor its bindings are prepared (upstream
 	// be5915c24). Off by default: it trusts the GPU-written tracking of the arguments, and the
@@ -2728,6 +2766,7 @@ bool RenderExecutor::DispatchIndirect(uint64_t submit_id, CommandBuffer& buffer,
 	}
 	const BufferCache::ReadSiteScope read_site(may_defer_reads ? cs_regs.cs_regs.data_addr : 0);
 	const auto compute_program = [&] {
+		KYTY_PROFILER_BLOCK("DispatchIndirect::GetComputeProgram");
 		DrainStats::SlowLookupTimer compile_timer(DrainStats::Kind::ShaderCompile);
 		return m_context.GetPipelineCache().GetComputeProgram(
 		    cs_regs, buffer.GetRegisters().GetShaderRegisters(), input_info);
@@ -2749,6 +2788,7 @@ bool RenderExecutor::DispatchIndirect(uint64_t submit_id, CommandBuffer& buffer,
 	auto&    records      = m_context.GetBufferCache().GetDrawRecordBuffer();
 	uint64_t groups_slot  = 0;
 	if (thread_dimensions) {
+		KYTY_PROFILER_BLOCK("DispatchIndirect::RecordsMap");
 		const auto [mapped, offset] = records.Map(DispatchThreadGroups::OutputSize, 64);
 		EXIT_IF(mapped == nullptr);
 		records.Commit();
@@ -2765,7 +2805,12 @@ bool RenderExecutor::DispatchIndirect(uint64_t submit_id, CommandBuffer& buffer,
 		DrainStats::SlowLookupTimer create_timer(DrainStats::Kind::PipelineCreate);
 		return m_context.GetPipelineCache().GetComputePipeline(input_info, compute_program);
 	}();
-	auto& bindings = m_compute_bindings;
+	static const bool compute_stage_records = [] {
+		const char* text = KYTY_GETENV("KYTY_COMPUTE_STAGE_RECORDS");
+		return text != nullptr && std::strcmp(text, "0") != 0;
+	}();
+	auto& bindings =
+	    compute_stage_records ? StageRecord(2, input_info.stage, m_compute_bindings) : m_compute_bindings;
 	DrainStats::t_binding_shader = input_info.stage.program->shader_hash;
 	PrepareBindings(input_info.stage, bindings);
 	FindBuffers(bindings);
@@ -2804,8 +2849,11 @@ bool RenderExecutor::DispatchIndirect(uint64_t submit_id, CommandBuffer& buffer,
 		               input_info.stage.program->shader_hash);
 	}
 	// Acquiring arguments can merge cache buffers; finalize shader bindings afterward.
-	const auto [args_buffer, args_offset] = m_context.GetBufferCache().ObtainBuffer(
-	    args_addr, sizeof(vk::DispatchIndirectCommand), false);
+	const auto [args_buffer, args_offset] = [&] {
+		KYTY_PROFILER_BLOCK("DispatchIndirect::ObtainArgs");
+		return m_context.GetBufferCache().ObtainBuffer(
+		    args_addr, sizeof(vk::DispatchIndirectCommand), false);
+	}();
 	EXIT_IF(args_buffer == nullptr || (args_offset & 3u) != 0);
 	RebindBuffers(bindings);
 	// cloud-21c: decide whether this dispatch may be deferred BEFORE its thread-count conversion is
@@ -3051,7 +3099,7 @@ bool RenderExecutor::DispatchIndirect(uint64_t submit_id, CommandBuffer& buffer,
 		}
 		{
 			std::vector<ImageId> bound;
-			for (const auto& b: m_compute_bindings.images) {
+			for (const auto& b: bindings.images) {
 				bound.push_back(b.image_id);
 			}
 			m_context.GetTextureCache().DebugDumpListedNow(bound);

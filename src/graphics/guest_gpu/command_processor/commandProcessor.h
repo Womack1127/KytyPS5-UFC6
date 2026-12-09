@@ -16,6 +16,7 @@
 namespace Libs::Graphics {
 
 class DrawSpeculator;
+class CmdSplitWorker;
 namespace Pssr {
 struct Request;
 } // namespace Pssr
@@ -210,6 +211,11 @@ public:
 	[[nodiscard]] bool     IsAsyncComputeQueue() const { return m_interrupt_event_id >= 0x20; }
 	// Process is about to run the constant engine's stream (no draws to speculate) or not.
 	void SetConstantStream(bool constant) { m_constant_stream = constant; }
+	void SetSplitWorker(CmdSplitWorker* worker) noexcept { m_split_worker = worker; }
+	[[nodiscard]] CmdSplitWorker* GetSplitWorker() const noexcept { return m_split_worker; }
+	void DrainSplitBackend(const char* reason = "other");
+	void RebindSchedulerRegisters() { GetScheduler().Begin(m_ctx, m_ucfg, m_sh_ctx); }
+	[[nodiscard]] bool IsRangeGpuDirtyHint(uint64_t vaddr, uint64_t size) const noexcept;
 
 private:
 	friend class DrawSpeculator;
@@ -292,6 +298,8 @@ private:
 	std::unique_ptr<DrawSpeculator> m_speculator;
 	// Process is running the constant engine's stream, which has no draws to speculate.
 	bool                            m_constant_stream = false;
+	// Non-null while KYTY_CMD_SPLIT is active for this submission.
+	CmdSplitWorker*                 m_split_worker    = nullptr;
 };
 
 } // namespace Libs::Graphics

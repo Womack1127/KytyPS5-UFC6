@@ -59,6 +59,24 @@ bool Decode(std::span<const uint8_t> bytes, PermutationRecord& record);
 std::vector<PermutationRecord> ReadJournal(const std::filesystem::path& path,
                                            std::string*                 key = nullptr);
 
+struct MapRebuildStats {
+	uint32_t total_records   = 0;
+	uint32_t rebuilt_records = 0;
+	uint32_t total_blobs     = 0;
+	uint32_t verified_blobs  = 0;
+	uint32_t failed_blobs    = 0;
+	uint32_t skipped_records = 0;
+};
+
+// Deterministic 128-bit hex digest matching tools/shader-map/build_map.py:blob_digest128.
+[[nodiscard]] std::string Digest128Hex(std::span<const uint8_t> data);
+
+// Rebuilds v10 PermutationRecords from a code-free shader_map.json and the user's own game
+// files under `game_root`, verifying every 128-bit blob digest before use.
+std::vector<PermutationRecord> RebuildJournalFromMap(const std::filesystem::path& map_path,
+                                                     const std::filesystem::path& game_root,
+                                                     MapRebuildStats*             stats = nullptr);
+
 // A journal belongs to one PipelineCache; its caller serializes Append/Close with that cache.
 // Open validates the header/checksums and repairs a torn tail before permitting appends. A
 // failed repair leaves recording disabled, while previously validated records can still replay.
@@ -73,7 +91,8 @@ public:
 	// returned with `carried` set: the caller replays them and appends the ones that still fit.
 	std::vector<PermutationRecord> Open(const std::filesystem::path& path, std::string_view key,
 	                                    bool* carried = nullptr);
-	bool                           Append(const PermutationRecord& record);
+	bool                           Append(const PermutationRecord& record, bool flush = true);
+	bool                           Flush();
 	void                           Close();
 	[[nodiscard]] bool             IsOpen() const { return m_out.is_open(); }
 	[[nodiscard]] uint64_t         RecordedCount() const { return m_count; }

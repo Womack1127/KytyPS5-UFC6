@@ -89,6 +89,7 @@ bool RenderContext::HandleFault(PageFaultAccess access, uint64_t fault_vaddr) no
 	if (!IsMapped(fault_vaddr, fault_size)) {
 		return false;
 	}
+	GuestGpu::DrainSplitBackendIfCpThread();
 	const bool gpu_thread = GuestGpu::IsGpuThread();
 	if (FrameCapture::IsActive()) [[unlikely]] {
 		// The capture's own write watcher: lifted, the write goes on (another watcher faults again).

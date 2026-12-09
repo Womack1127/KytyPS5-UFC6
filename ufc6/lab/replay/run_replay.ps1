@@ -3,7 +3,9 @@ param(
     [int]$Frames = 0,
     [int]$Warmup = 30,
     [string]$Tag = "baseline",
-    [hashtable]$ExtraEnv = @{}
+    [hashtable]$ExtraEnv = @{},
+    [string]$RunDir = "",
+    [string]$Async = "true"
 )
 
 $ErrorActionPreference = 'Stop'
@@ -15,7 +17,7 @@ if (Get-Process kyty_emulator* -ErrorAction SilentlyContinue) {
 }
 
 $root = "<repo>"
-$runDir = Join-Path $root "run"
+$runDir = if ($RunDir) { $RunDir } else { Join-Path $root "run" }
 $replayExe = Join-Path $root "lab\replay\kyty_replay_bench.exe"
 $srcExe = if ($env:KYTY_REPLAY_SRC_EXE) { $env:KYTY_REPLAY_SRC_EXE } else { Join-Path $runDir "kyty_emulator-merge.exe" }
 
@@ -88,7 +90,7 @@ $argList = @(
     "--perf-overlay", "false",
     "--gpu-timestamp-scale", "100",
     "--gpu-frames-ahead", "1",
-    "--async-pipelines", "true",
+    "--async-pipelines", $Async,
     "--trophy-notifications", "false",
     "--vblank-frequency", "120",
     "--drain-stats", $(if ($env:KYTY_REPLAY_DRAIN_SEC) { $env:KYTY_REPLAY_DRAIN_SEC } else { "30" })

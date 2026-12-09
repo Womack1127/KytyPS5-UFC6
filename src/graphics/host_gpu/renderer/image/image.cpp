@@ -414,9 +414,9 @@ static void ZeroNewImage(vk::Image image, const ImageInfo& info, vk::CommandBuff
 	}
 }
 
-void Image::Transit(vk::ImageLayout destination_layout, vk::AccessFlags2 destination_access,
-                    std::optional<ImageSubresourceRange> range, vk::CommandBuffer command_buffer,
-                    bool zero_new) {
+void Image::TransitSlow(vk::ImageLayout destination_layout, vk::AccessFlags2 destination_access,
+                        std::optional<ImageSubresourceRange> range, vk::CommandBuffer command_buffer,
+                        bool zero_new) {
 	NoteNullImage(*this, "transit");
 	if (backing.state.layout == vk::ImageLayout::eUndefined && backing.subresource_states.empty() &&
 	    destination_layout != vk::ImageLayout::eUndefined &&

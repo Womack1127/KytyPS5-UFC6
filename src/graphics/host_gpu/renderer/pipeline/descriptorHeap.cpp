@@ -2,10 +2,12 @@
 
 #include "common/assert.h"
 #include "common/profiler.h"
+#include "common/switches.h"
 #include "graphics/host_gpu/graphicContext.h"
 #include "graphics/host_gpu/renderer/masterSemaphore.h"
 
 #include <algorithm>
+#include <cstring>
 
 namespace Libs::Graphics {
 namespace {
@@ -20,6 +22,14 @@ constexpr std::array DescriptorPoolSizes = {
 };
 
 } // namespace
+
+static bool DescPoolPreallocEnabled() {
+	static const bool enabled = [] {
+		const char* text = KYTY_GETENV("KYTY_DESC_POOL_PREALLOC");
+		return text != nullptr && std::strcmp(text, "0") != 0;
+	}();
+	return enabled;
+}
 
 DescriptorHeap::DescriptorHeap(GraphicContext& graphics, MasterSemaphore& master_semaphore)
     : m_graphics(graphics), m_master_semaphore(master_semaphore) {
@@ -80,10 +90,15 @@ void DescriptorHeap::Allocate(vk::DescriptorSetLayout layout, std::vector<vk::De
 }
 
 void DescriptorHeap::CreateDescriptorPool() {
+	const uint32_t scale = DescPoolPreallocEnabled() ? 4u : 1u;
+	std::array<vk::DescriptorPoolSize, DescriptorPoolSizes.size()> scaled = DescriptorPoolSizes;
+	for (auto& s: scaled) {
+		s.descriptorCount *= scale;
+	}
 	vk::DescriptorPoolCreateInfo create {};
-	create.maxSets       = DescriptorHeapCount;
-	create.poolSizeCount = static_cast<uint32_t>(DescriptorPoolSizes.size());
-	create.pPoolSizes    = DescriptorPoolSizes.data();
+	create.maxSets       = DescriptorHeapCount * scale;
+	create.poolSizeCount = static_cast<uint32_t>(scaled.size());
+	create.pPoolSizes    = scaled.data();
 	vk::DescriptorPool pool;
 	EXIT_IF(m_graphics.device.createDescriptorPool(&create, nullptr, &pool) != vk::Result::eSuccess);
 	m_pools.push_back(pool);
