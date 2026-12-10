@@ -68,24 +68,84 @@ uint32_t Branch(uint32_t opcode, uint32_t from, uint32_t to) {
 	return 0xbf800000u | (opcode << 16u) | (static_cast<uint32_t>(delta) & 0xffffu);
 }
 
-constexpr uint32_t SBranch      = 0x02u;
-constexpr uint32_t SCbranchScc0 = 0x04u;
-constexpr uint32_t SCbranchScc1 = 0x05u;
+constexpr uint32_t SBranch       = 0x02u;
+constexpr uint32_t SCbranchScc0  = 0x04u;
+constexpr uint32_t SCbranchScc1  = 0x05u;
+constexpr uint32_t SWaitcntLgkm0 = 0xbf8cc07fu; // GFX10 s_waitcnt lgkmcnt(0)
+
+// GFX10 SMEM s_load_dword s[sdata], s[sbase_reg:sbase_reg+1], byte_offset (soffset = null).
+std::array<uint32_t, 2> SLoadDword(uint32_t sdata, uint32_t sbase_reg, uint32_t byte_offset) {
+	EXIT_IF((sbase_reg & 1u) != 0u || (sbase_reg >> 1u) > 0x3fu || sdata >= NullSgpr ||
+	        byte_offset > 0xfffffu);
+	const uint32_t w0 = 0xf4000000u | (sdata << 6u) | (sbase_reg >> 1u);
+	const uint32_t w1 = (NullSgpr << 25u) | (byte_offset & 0x1fffffu);
+	return {w0, w1};
+}
+
+bool CanUseStableDispatch(const Site& site) {
+	return (site.target_reg & 1u) == 0u && (site.target_reg >> 1u) <= 0x3fu &&
+	       site.return_reg < NullSgpr && site.return_reg != site.target_reg &&
+	       site.return_reg != site.target_reg + 1u;
+}
+
+bool BodyEqual(const Function& a, const Function& b) {
+	return a.body == b.body && a.return_word == b.return_word;
+}
+
+bool BodyLess(const Function& a, const Function& b) {
+	if (a.body != b.body) {
+		return a.body < b.body;
+	}
+	return a.return_word < b.return_word;
+}
+
+// The call's return address, as the S_SWAPPC_B64 would write it: S_GETPC_B64 here, moved
+// back to the call (the stub is always after it).
+void EmitReturnAddress(std::vector<uint32_t>& out, uint32_t back, uint32_t return_reg) {
+	const auto at    = static_cast<uint32_t>(out.size());
+	const auto bytes = (static_cast<int64_t>(back) - static_cast<int64_t>(at) - 1) * 4;
+	out.push_back(0xbe801f00u | (return_reg << 16u));                               // s_getpc_b64
+	out.push_back(0x8000ff00u | (return_reg << 16u) | return_reg);                  // s_add_u32 lit
+	out.push_back(static_cast<uint32_t>(bytes));
+	out.push_back(0x8200c100u | ((return_reg + 1u) << 16u) | (return_reg + 1u));    // s_addc_u32 -1
+}
+
+void EmitAddressDispatch(std::vector<uint32_t>& out, const Site& site,
+                         std::span<const Function> targets, std::vector<uint32_t>& entries) {
+	const auto here = [&] { return static_cast<uint32_t>(out.size()); };
+	for (const auto& function: targets) {
+		out.push_back(0xbf06ff00u | site.target_reg); // s_cmp_eq_u32 target lo, lit
+		out.push_back(static_cast<uint32_t>(function.target));
+		const auto next = here();
+		out.push_back(0);
+		out.push_back(0xbf06ff00u | (site.target_reg + 1u)); // s_cmp_eq_u32 target hi, lit
+		out.push_back(static_cast<uint32_t>(function.target >> 32u));
+		entries.push_back(here());
+		out.push_back(0);
+		out[next] = Branch(SCbranchScc0, next, here());
+	}
+}
 
 bool ReadGuest(uint64_t address, void* data, uint64_t size) {
 	return address != 0 && LibKernel::Memory::TryReadGpuCleanBacking(address, data, size);
 }
 
+struct BodyKey {
+	std::vector<uint32_t> body;
+	uint32_t              return_word = 0;
+};
+
 struct Entry {
-	bool                               scanned    = false;
-	uint32_t                           code_words = 0;
-	std::vector<Site>                  sites;
-	std::vector<std::vector<Function>> functions;
-	std::vector<uint64_t>              rejected;
-	std::span<const uint32_t>          linked;
-	uint64_t                           variant = 0;
-	bool                               read_failed = false;
-	std::string                        trace;
+	bool                                                scanned    = false;
+	uint32_t                                            code_words = 0;
+	std::vector<Site>                                   sites;
+	std::vector<std::vector<Function>>                  functions;
+	std::vector<std::unordered_map<uint64_t, BodyKey>>  seen_targets;
+	std::vector<uint64_t>                               rejected;
+	std::span<const uint32_t>                           linked;
+	uint64_t                                            variant = 0;
+	bool                                                read_failed = false;
+	std::string                                         trace;
 };
 
 } // namespace
@@ -172,8 +232,10 @@ std::vector<Site> FindSites(std::span<const uint32_t> code, uint32_t user_data_c
 	return sites;
 }
 
-bool ReadLeaf(std::span<const uint32_t> code, uint32_t return_reg, std::vector<uint32_t>& body) {
+bool ReadLeaf(std::span<const uint32_t> code, uint32_t return_reg, std::vector<uint32_t>& body,
+              uint32_t& return_word) {
 	body.clear();
+	return_word = 0;
 	for (uint32_t word = 0; word + D::MaxInstructionRawWords <= code.size();) {
 		D::Instruction inst;
 		try {
@@ -184,6 +246,7 @@ bool ReadLeaf(std::span<const uint32_t> code, uint32_t return_reg, std::vector<u
 		const uint32_t raw = inst.raw[0];
 		if (inst.family == D::Family::SOP1 && (raw & 0xffu) == return_reg &&
 		    ((inst.opcode_id == 0x21u && Sdst(raw) == NullSgpr) || inst.opcode_id == 0x20u)) {
+			return_word = raw;
 			return true;
 		}
 		const bool control =
@@ -206,6 +269,11 @@ bool ReadLeaf(std::span<const uint32_t> code, uint32_t return_reg, std::vector<u
 	return false;
 }
 
+bool ReadLeaf(std::span<const uint32_t> code, uint32_t return_reg, std::vector<uint32_t>& body) {
+	uint32_t return_word = 0;
+	return ReadLeaf(code, return_reg, body, return_word);
+}
+
 std::vector<uint32_t> Build(std::span<const uint32_t> code, uint32_t code_words,
                             std::span<const Site> sites,
                             std::span<const std::vector<Function>> functions) {
@@ -219,36 +287,108 @@ std::vector<uint32_t> Build(std::span<const uint32_t> code, uint32_t code_words,
 		}
 		const uint32_t back = site.call_word + 1u;
 		out[site.call_word] = Branch(SBranch, site.call_word, here());
-		// The call's return address, as the S_SWAPPC_B64 would write it: S_GETPC_B64 here, moved
-		// back to the call (the stub is always after it).
-		const auto return_address = [&] {
-			const auto at    = here();
-			const auto bytes = (static_cast<int64_t>(back) - static_cast<int64_t>(at) - 1) * 4;
-			const auto reg   = site.return_reg;
-			out.push_back(0xbe801f00u | (reg << 16u));                               // s_getpc_b64
-			out.push_back(0x8000ff00u | (reg << 16u) | reg);                         // s_add_u32 lit
-			out.push_back(static_cast<uint32_t>(bytes));
-			out.push_back(0x8200c100u | ((reg + 1u) << 16u) | (reg + 1u));           // s_addc_u32 -1
-		};
 		// shortcut: clobbers SCC, which the call leaves alone; no SCC reader follows d0f76103's call,
 		// check the next shader that gets linked.
 		std::vector<uint32_t> entries;
-		for (const auto& function: targets) {
-			out.push_back(0xbf06ff00u | site.target_reg); // s_cmp_eq_u32 target lo, lit
-			out.push_back(static_cast<uint32_t>(function.target));
-			const auto next = here();
-			out.push_back(0);
-			out.push_back(0xbf06ff00u | (site.target_reg + 1u)); // s_cmp_eq_u32 target hi, lit
-			out.push_back(static_cast<uint32_t>(function.target >> 32u));
-			entries.push_back(here());
-			out.push_back(0);
-			out[next] = Branch(SCbranchScc0, next, here());
-		}
-		return_address();
+		EmitAddressDispatch(out, site, targets, entries);
+		EmitReturnAddress(out, back, site.return_reg);
 		out.push_back(Branch(SBranch, here(), back));
 		for (size_t f = 0; f < targets.size(); f++) {
 			out[entries[f]] = Branch(SCbranchScc1, entries[f], here());
-			return_address();
+			EmitReturnAddress(out, back, site.return_reg);
+			out.insert(out.end(), targets[f].body.begin(), targets[f].body.end());
+			out.push_back(Branch(SBranch, here(), back));
+		}
+	}
+	out.push_back(D::ExecutionOrderMarker);
+	out.push_back(~D::ExecutionOrderMarker);
+	return out;
+}
+
+std::vector<uint32_t> BuildStable(std::span<const uint32_t> code, uint32_t code_words,
+                                  std::span<const Site> sites,
+                                  std::span<const std::vector<Function>> functions) {
+	std::vector<uint32_t> out(code.begin(), code.begin() + code_words);
+	const auto            here = [&] { return static_cast<uint32_t>(out.size()); };
+	for (size_t s = 0; s < sites.size(); s++) {
+		const auto& site    = sites[s];
+		const auto& targets = functions[s];
+		if (targets.empty()) {
+			continue; // stays a call, decoded as KYTY_PRO_SWAPPC_SKIP decodes it
+		}
+		const uint32_t back = site.call_word + 1u;
+		out[site.call_word] = Branch(SBranch, site.call_word, here());
+		std::vector<uint32_t> entries;
+		if (!CanUseStableDispatch(site)) {
+			EmitAddressDispatch(out, site, targets, entries);
+			EmitReturnAddress(out, back, site.return_reg);
+			out.push_back(Branch(SBranch, here(), back));
+			for (size_t f = 0; f < targets.size(); f++) {
+				out[entries[f]] = Branch(SCbranchScc1, entries[f], here());
+				EmitReturnAddress(out, back, site.return_reg);
+				out.insert(out.end(), targets[f].body.begin(), targets[f].body.end());
+				out.push_back(Branch(SBranch, here(), back));
+			}
+			continue;
+		}
+		// Null-target guard: never dereference target == 0; fall through directly.
+		out.push_back(0xbf06ff00u | site.target_reg); // s_cmp_eq_u32 target lo, 0
+		out.push_back(0u);
+		const auto non_zero_branch = here();
+		out.push_back(0);
+		out.push_back(0xbf06ff00u | (site.target_reg + 1u)); // s_cmp_eq_u32 target hi, 0
+		out.push_back(0u);
+		const auto null_fallthrough = here();
+		out.push_back(0);
+		out[non_zero_branch] = Branch(SCbranchScc0, non_zero_branch, here());
+
+		// Match the target function's machine code at run time using site.return_reg as a scratch
+		// SGPR (dead until EmitReturnAddress writes the return pair before entering the body or
+		// falling through). Comparing the trailing return instruction word too ensures a longer
+		// unlinked function sharing a linked prefix cannot false-match.
+		entries.assign(targets.size(), UINT32_MAX);
+		for (size_t f = 0; f < targets.size(); f++) {
+			const auto&           function = targets[f];
+			std::vector<uint32_t> expected = function.body;
+			if (function.return_word != 0u) {
+				expected.push_back(function.return_word);
+			}
+			if (expected.empty()) {
+				continue;
+			}
+			std::vector<uint32_t> mismatches;
+			mismatches.reserve(expected.size());
+			for (size_t w = 0; w < expected.size(); w++) {
+				const auto load = SLoadDword(site.return_reg, site.target_reg,
+				                             static_cast<uint32_t>(w * 4u));
+				out.push_back(load[0]);
+				out.push_back(load[1]);
+				out.push_back(SWaitcntLgkm0);
+				out.push_back(0xbf06ff00u | site.return_reg); // s_cmp_eq_u32 s[return_reg], lit
+				out.push_back(expected[w]);
+				if (w + 1u < expected.size()) {
+					mismatches.push_back(here());
+					out.push_back(0);
+				} else {
+					entries[f] = here();
+					out.push_back(0);
+				}
+			}
+			const auto next_fn = here();
+			for (const auto patch: mismatches) {
+				out[patch] = Branch(SCbranchScc0, patch, next_fn);
+			}
+		}
+
+		out[null_fallthrough] = Branch(SCbranchScc1, null_fallthrough, here());
+		EmitReturnAddress(out, back, site.return_reg);
+		out.push_back(Branch(SBranch, here(), back));
+		for (size_t f = 0; f < targets.size(); f++) {
+			if (entries[f] == UINT32_MAX) {
+				continue;
+			}
+			out[entries[f]] = Branch(SCbranchScc1, entries[f], here());
+			EmitReturnAddress(out, back, site.return_reg);
 			out.insert(out.end(), targets[f].body.begin(), targets[f].body.end());
 			out.push_back(Branch(SBranch, here(), back));
 		}
@@ -261,6 +401,10 @@ std::vector<uint32_t> Build(std::span<const uint32_t> code, uint32_t code_words,
 bool Link(const ShaderParams& params, ShaderParams& linked) {
 	static const bool enabled = [] {
 		const char* text = KYTY_GETENV("KYTY_PRO_SWAPPC_LINK");
+		return text != nullptr && text[0] == '1';
+	}();
+	static const bool stable = [] {
+		const char* text = KYTY_GETENV("KYTY_SWAPPC_LINK_STABLE");
 		return text != nullptr && text[0] == '1';
 	}();
 	if (!enabled || params.base_address != 0 || params.code.empty()) {
@@ -276,6 +420,7 @@ bool Link(const ShaderParams& params, ShaderParams& linked) {
 		if (std::any_of(params.code.begin(), params.code.end(), IsCallWord)) {
 			entry.sites = FindSites(params.code, params.user_data_count, entry.code_words);
 			entry.functions.resize(entry.sites.size());
+			entry.seen_targets.resize(entry.sites.size());
 			for (const auto& site: entry.sites) {
 				std::printf("KYTY_PRO_SWAPPC_LINK: shader 0x%016llx call at pc 0x%x, table at user "
 				            "s%u+0x%x\n",
@@ -290,9 +435,10 @@ bool Link(const ShaderParams& params, ShaderParams& linked) {
 	}
 	bool grew = false;
 	for (size_t s = 0; s < entry.sites.size(); s++) {
-		const auto&    site    = entry.sites[s];
-		const uint64_t pointer = params.user_data[site.table_sgpr] |
-		                         (uint64_t {params.user_data[site.table_sgpr + 1u]} << 32u);
+		const auto&    site        = entry.sites[s];
+		const bool     site_stable = stable && CanUseStableDispatch(site);
+		const uint64_t pointer     = params.user_data[site.table_sgpr] |
+		                             (uint64_t {params.user_data[site.table_sgpr + 1u]} << 32u);
 		ShaderBufferResource descriptor {};
 		if (!ReadGuest(pointer + static_cast<int64_t>(site.table_offset), descriptor.fields,
 		               sizeof(descriptor.fields))) {
@@ -305,10 +451,14 @@ bool Link(const ShaderParams& params, ShaderParams& linked) {
 			continue;
 		}
 		auto& functions = entry.functions[s];
+		auto& seen      = entry.seen_targets[s];
 		for (uint32_t e = 0; e < count; e++) {
 			const uint64_t target = table[e * 4u] | (uint64_t {table[e * 4u + 1u]} << 32u);
-			const auto     known  = [&](const Function& f) { return f.target == target; };
-			if (target == 0 || std::any_of(functions.begin(), functions.end(), known) ||
+			const bool     known =
+			    site_stable ? seen.contains(target)
+			                : std::any_of(functions.begin(), functions.end(),
+			                              [&](const Function& f) { return f.target == target; });
+			if (target == 0 || known ||
 			    std::find(entry.rejected.begin(), entry.rejected.end(), target) !=
 			        entry.rejected.end()) {
 				continue;
@@ -324,8 +474,8 @@ bool Link(const ShaderParams& params, ShaderParams& linked) {
 				}
 				continue;
 			}
-			Function function {.target = target};
-			const bool leaf = ReadLeaf(words, site.return_reg, function.body);
+			Function   function {.target = target};
+			const bool leaf = ReadLeaf(words, site.return_reg, function.body, function.return_word);
 			std::printf("KYTY_PRO_SWAPPC_LINK: shader 0x%016llx pc 0x%x target 0x%llx %s:",
 			            static_cast<unsigned long long>(params.hash), site.call_word * 4u,
 			            static_cast<unsigned long long>(target),
@@ -339,19 +489,43 @@ bool Link(const ShaderParams& params, ShaderParams& linked) {
 				entry.rejected.push_back(target);
 				continue;
 			}
+			if (site_stable) {
+				seen.emplace(target, BodyKey {.body        = function.body,
+				                              .return_word = function.return_word});
+				const bool have_body = std::any_of(
+				    functions.begin(), functions.end(),
+				    [&](const Function& f) { return BodyEqual(f, function); });
+				if (have_body) {
+					continue;
+				}
+				function.target = 0;
+			}
 			functions.push_back(std::move(function));
 			grew = true;
 		}
 		// The same set gives the same code, whatever order the tables named it in.
-		std::sort(functions.begin(), functions.end(),
-		          [](const Function& a, const Function& b) { return a.target < b.target; });
+		if (site_stable) {
+			std::sort(functions.begin(), functions.end(), BodyLess);
+		} else {
+			std::sort(functions.begin(), functions.end(),
+			          [](const Function& a, const Function& b) { return a.target < b.target; });
+		}
 		// KYTY_DEBUG_SWAPPC_TARGETS=1: which target entry 0 named, as a run of letters (a = the
 		// lowest linked target, ...) per 60 dispatches, to see how the game picks its function.
 		static const bool trace = KYTY_GETENV("KYTY_DEBUG_SWAPPC_TARGETS") != nullptr;
 		if (trace) {
 			const uint64_t first = table[0] | (uint64_t {table[1]} << 32u);
-			const auto     found = std::find_if(functions.begin(), functions.end(),
-			                                    [&](const Function& f) { return f.target == first; });
+			auto           found = functions.end();
+			if (site_stable) {
+				if (const auto it = seen.find(first); it != seen.end()) {
+					found = std::find_if(functions.begin(), functions.end(), [&](const Function& f) {
+						return f.body == it->second.body && f.return_word == it->second.return_word;
+					});
+				}
+			} else {
+				found = std::find_if(functions.begin(), functions.end(),
+				                     [&](const Function& f) { return f.target == first; });
+			}
 			entry.trace += found == functions.end() ? '?' : static_cast<char>('a' + (found - functions.begin()));
 			if (entry.trace.size() == 60) {
 				std::printf("KYTY_DEBUG_SWAPPC_TARGETS: pc 0x%x table 0x%llx %s\n", site.call_word * 4u,
@@ -362,9 +536,20 @@ bool Link(const ShaderParams& params, ShaderParams& linked) {
 		}
 	}
 	if (grew) {
-		codes.push_back(Build(params.code, entry.code_words, entry.sites, entry.functions));
+		codes.push_back(stable ? BuildStable(params.code, entry.code_words, entry.sites, entry.functions)
+		                       : Build(params.code, entry.code_words, entry.sites, entry.functions));
 		entry.linked  = codes.back();
 		entry.variant = XXH3_64bits(entry.linked.data(), entry.linked.size_bytes()) | 1u;
+		if (stable) {
+			size_t total_bodies = 0;
+			for (const auto& site_functions: entry.functions) {
+				total_bodies += site_functions.size();
+			}
+			std::printf("swappc-link-stable: shader 0x%016llx bodies=%zu key=0x%016llx\n",
+			            static_cast<unsigned long long>(params.hash), total_bodies,
+			            static_cast<unsigned long long>(entry.variant));
+			std::fflush(stdout);
+		}
 	}
 	if (entry.linked.empty()) {
 		return false;

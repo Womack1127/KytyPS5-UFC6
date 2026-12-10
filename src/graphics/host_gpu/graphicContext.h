@@ -45,6 +45,10 @@ struct GraphicContext {
 	// VK_EXT_graphics_pipeline_library: compile pipeline stages as libraries and link them.
 	bool                               pipeline_library_enabled              = false;
 	bool                               pipeline_library_fast_linking         = false;
+	// KYTY_DESCRIPTOR_BUFFER=1: VK_EXT_descriptor_buffer for game draws, dispatches and bindless.
+	bool                               descriptor_buffer_enabled             = false;
+	bool                               descriptor_buffer_image_layout_ignored = false;
+	vk::PhysicalDeviceDescriptorBufferPropertiesEXT descriptor_buffer_properties = {};
 	// VK_KHR_pipeline_executable_properties, enabled only for KYTY_DEBUG_PIPELINE_STATS.
 	bool                               pipeline_executable_info_enabled      = false;
 	// KYTY_DEBUG_DEVICE_FAULT=1: VK_EXT_device_fault is on, a lost device reports what faulted.
@@ -75,6 +79,7 @@ struct GraphicContext {
 	uint32_t                           bindless_max_samplers                 = 0;
 	vk::DescriptorSetLayout            bindless_layout                       = nullptr;
 	vk::DescriptorSet                  bindless_set                          = nullptr;
+	vk::DeviceAddress                  bindless_descriptor_buffer_address    = 0;
 	// Swapchain presents so far; the bindless table resolves requested textures once per frame.
 	std::atomic<uint64_t>              presented_frames {0};
 	vk::PhysicalDeviceMeshShaderPropertiesEXT mesh_shader_properties                = {};

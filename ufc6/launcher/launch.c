@@ -17,6 +17,20 @@
 #include <stdlib.h>
 #include <string.h>
 #include "launch.h"
+#include <intrin.h>
+
+/* The engine is built with AVX2 (and PGO): on a CPU or OS without AVX2 it would crash at start. */
+static int CpuHasAvx2(void)
+{
+    int r[4];
+    __cpuid(r, 0);
+    if (r[0] < 7) return 0;
+    __cpuid(r, 1);
+    if (!(r[2] & (1 << 27)) || !(r[2] & (1 << 28))) return 0;     /* OSXSAVE, AVX */
+    if ((_xgetbv(0) & 6) != 6) return 0;                           /* OS saves the YMM registers */
+    __cpuidex(r, 7, 0);
+    return (r[1] & (1 << 5)) != 0;                                  /* AVX2 */
+}
 
 #pragma comment(lib, "dxgi.lib")
 
@@ -57,12 +71,13 @@ const LaunchOpt LOPTS[NLOPTS] = {
     { "winsize", L"Window size",
       L"Window dimensions when running in Windowed mode.",
       NULL, LTAB_DISPLAY, LK_SEG, 1, 2, 0, 0, 0, 4, { L"1280x720", L"1600x900", L"1920x1080", L"2560x1440" } },
-    { "output", L"Output resolution",
-      L"Native 1440p renders picture and menus at 2560x1440 for crisp 1440p displays.",
-      L"Performance: Medium", LTAB_DISPLAY, LK_SEG, 1, 0, 0, 0, 0, 2, { L"1080p", L"1440p native" } },
-    { "res", L"Render resolution",
-      L"Internal 3D render scale. Locked when PS5 Pro DLSS or 1440p native is active.",
-      L"Performance: High", LTAB_DISPLAY, LK_SEG, 1, 0, 0, 0, 0, 5, { L"720p", L"900p", L"1080p", L"1080p+", L"1440p" } },
+    { "output2", L"Output resolution",
+      L"Picture and menu size; pick your monitor's. 720p, 900p, 4K untested.",
+      L"Performance: Medium", LTAB_DISPLAY, LK_SEG, 1, OUT_1080, 0, 0, 0, 5, { L"720p", L"900p", L"1080p", L"1440p", L"4K" } },
+    { "res3d", L"Render resolution",
+      L"3D detail; menus stay sharp. Lower is faster.",
+      L"Performance: High", LTAB_DISPLAY, LK_SEG, 1, RES_720, 0, 0, 0, 11,
+      { L"360p", L"480p", L"540p", L"648p", L"720p", L"810p", L"900p", L"1080p", L"1080p+", L"1296p", L"1440p" } },
     { "fps", L"Frame-rate cap",
       L"60 FPS keeps frame pacing even on high-refresh displays.",
       NULL, LTAB_DISPLAY, LK_SEG, 1, 0, 0, 0, 0, 2, { L"60 FPS", L"Off" } },
@@ -78,11 +93,14 @@ const LaunchOpt LOPTS[NLOPTS] = {
 
     /* ---- Graphics ---- */
     { "pro", L"Upscaling / PS5 Pro mode",
-      L"Runs the PS5 Pro path with PSSR routed to DLSS. FSR 3 backend is not yet available.",
-      L"Performance: High", LTAB_GRAPHICS, LK_SEG, 1, 0, 0, 0, 0, 2, { L"Off", L"PS5 Pro + DLSS" } },
-    { "dlss", L"DLSS quality mode",
-      L"Internal render size for DLSS upscaling. DLAA runs at native resolution.",
+      L"Upscaler: DLSS for NVIDIA RTX, FSR for any card (FSR 4 on RX 9000).",
+      L"Performance: High", LTAB_GRAPHICS, LK_SEG, 1, 0, 0, 0, 0, 3, { L"Off", L"PS5 Pro + DLSS", L"PS5 Pro + FSR" } },
+    { "dlss", L"Upscaler quality",
+      L"Internal render size for DLSS or FSR. DLAA (native AA for FSR) runs at native resolution.",
       L"Performance: High", LTAB_GRAPHICS, LK_SEG, 1, 3, 0, 0, 0, 5, { L"DLAA", L"Quality", L"Balanced", L"Performance", L"Ultra Perf." } },
+    { "fg", L"Frame generation",
+      L"Doubles shown frames (60 to 120). Needs PS5 Pro mode and a 120 Hz+ screen.",
+      L"Smoothness: High", LTAB_GRAPHICS, LK_SEG, 0, 0, 0, 0, 0, 3, { L"Off", L"AMD FSR", L"NVIDIA" } },
     { "shadowq", L"Shadow quality",
       L"Quarter renders shadow maps at 1/4 resolution across all presets for higher FPS.",
       L"Performance: High", LTAB_GRAPHICS, LK_SEG, 1, 1, 0, 0, 0, 2, { L"Full", L"Quarter" } },
@@ -261,6 +279,28 @@ static void JoinPath(wchar_t *out, int cap, const wchar_t *a, const wchar_t *b)
     out[cap - 1] = 0;
 }
 
+int LaunchNvFgStatus(const LaunchConfig *cfg, wchar_t *missing, int n, int *unlocker)
+{
+    static const wchar_t *const need[] = { L"sl.interposer.dll", L"sl.common.dll", L"sl.dlss_g.dll",
+                                           L"sl.reflex.dll", L"sl.pcl.dll", L"nvngx_dlssg.dll" };
+    wchar_t p[MAX_PATH];
+    int count = 0;
+    if (missing && n > 0) missing[0] = 0;
+    for (int i = 0; i < (int)(sizeof need / sizeof need[0]); i++) {
+        JoinPath(p, MAX_PATH, cfg->dlssDir, need[i]);
+        if (PathExists(p)) continue;
+        if (missing && n > 0) {
+            size_t len = wcslen(missing);
+            _snwprintf(missing + len, n - len, L"%s%s", count ? L", " : L"", need[i]);
+            missing[n - 1] = 0;
+        }
+        count++;
+    }
+    JoinPath(p, MAX_PATH, cfg->dlssDir, L"MFGUnlocker.dll");
+    if (unlocker) *unlocker = PathExists(p);
+    return count;
+}
+
 static void ParentDir(const wchar_t *dir, wchar_t *out, int cap)
 {
     lstrcpynW(out, dir ? dir : L"", cap);
@@ -361,6 +401,13 @@ void LaunchLoad(int *v, LaunchConfig *cfg)
         _snwprintf(name, 64, L"launch.%S", LOPTS[i].id); name[63] = 0;
         if (RegReadDword(name, &d)) {
             v[i] = ClampOpt(i, (int)d);
+        } else if (i == LO_RES && RegReadDword(L"launch.output", &d) && d == 1) {
+            v[i] = RES_1080;   /* the old 1440p native rendered the 3D at 1.0 of it, whatever "launch.res" held */
+        } else if (i == LO_RES && RegReadDword(L"launch.res", &d) && d < 5) {
+            static const int OLD_RES[5] = { RES_720, RES_900, RES_1080, RES_1080P, RES_1440 };
+            v[i] = OLD_RES[d];
+        } else if (i == LO_OUTPUT && RegReadDword(L"launch.output", &d) && d < 2) {
+            v[i] = d ? OUT_1440 : OUT_1080;   /* "launch.output" was 1080p / 1440p native */
         } else if (hasLegacyFilm && (i == LO_FILM_GRAIN || i == LO_FILM_FILMIC || i == LO_FILM_VIGNETTE || i == LO_FILM_DIRT)) {
             v[i] = (int)legacyFilm;   /* seamless migration from single "launch.film" key */
         } else {
@@ -391,8 +438,8 @@ void LaunchFirstRun(int *v, const LaunchConfig *cfg)
     if (RegReadDword(L"launch.first_run_done", &done)) return;
     wchar_t probe[MAX_PATH];
     JoinPath(probe, MAX_PATH, cfg->dlssDir, L"nvngx_dlss.dll");
-    if (PathExists(probe)) LaunchApplyPreset(LPRE_HIGH, v, 1);   /* PS5 Pro + DLSS Quality, 1440p, crowd on */
-    else { v[LO_RES] = 2; LaunchSave(LO_RES, 2); }               /* no DLSS: render at 1080p */
+    if (PathExists(probe)) LaunchApplyPreset(LPRE_HIGH, v, 1);   /* PS5 Pro + DLSS Quality, crowd on */
+    else { v[LO_RES] = RES_1080; LaunchSave(LO_RES, RES_1080); }  /* no DLSS: 3D at the output size */
     RegWriteDword(L"launch.first_run_done", 1);
 #else
     (void)v; (void)cfg;
@@ -440,15 +487,16 @@ void LaunchSaveUserName(const wchar_t *name)
 }
 
 /* ---------------------------------------------------------------- graphics presets */
+/* Output resolution is not part of a preset: it follows the player's monitor (LaunchFirstRun), not the quality. */
 typedef struct {
-    int pro, dlss, output, res, shadowq, crowd, dof, blur, grain, filmic, vignette, dirt, fxaa, tuned;
+    int pro, dlss, res, shadowq, crowd, dof, blur, grain, filmic, vignette, dirt, fxaa, tuned;
 } GfxPreset;
 
 static const GfxPreset PRESETS[4] = {
-    /* Low    */ { 0, 3, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1, 0, 1 },
-    /* Medium */ { 1, 3, 0, 0, 1, 1, 1, 1, 1, 0, 1, 1, 0, 1 },
-    /* High   */ { 1, 1, 1, 2, 1, 0, 1, 1, 1, 0, 0, 0, 0, 1 },
-    /* Ultra  */ { 1, 0, 1, 4, 0, 0, 1, 0, 0, 0, 0, 0, 0, 1 }   /* dof=1: DoF off, as the daily (DoF on broke menu shaders in the v1.0 live test) */
+    /* Low    */ { 0, 3, RES_720, 1, 1, 1, 1, 1, 1, 1, 1, 0, 1 },
+    /* Medium */ { 1, 3, RES_720, 1, 1, 1, 1, 1, 0, 1, 1, 0, 1 },
+    /* High   */ { 1, 1, RES_1080, 1, 0, 1, 1, 1, 0, 0, 0, 0, 1 },
+    /* Ultra  */ { 1, 0, RES_1440, 0, 0, 1, 0, 0, 0, 0, 0, 0, 1 }   /* dof=1: DoF off, as the daily (DoF on broke menu shaders in the v1.0 live test) */
 };
 
 int LaunchDetectPreset(const int *v)
@@ -457,8 +505,7 @@ int LaunchDetectPreset(const int *v)
         const GfxPreset *g = &PRESETS[p];
         if (v[LO_PRO] != g->pro) continue;
         if (g->pro && v[LO_DLSS] != g->dlss) continue;
-        if (v[LO_OUTPUT] != g->output) continue;
-        if (!g->pro && !g->output && v[LO_RES] != g->res) continue;
+        if (!g->pro && v[LO_RES] != g->res) continue;
         if (v[LO_SHADOWQ] == g->shadowq && v[LO_CROWD] == g->crowd &&
             v[LO_DOF] == g->dof && v[LO_BLUR] == g->blur &&
             v[LO_FILM_GRAIN] == g->grain && v[LO_FILM_FILMIC] == g->filmic &&
@@ -474,12 +521,12 @@ void LaunchApplyPreset(int preset, int *v, int save)
     if (preset < 0 || preset >= 4) return;
     const GfxPreset *g = &PRESETS[preset];
     static const int opts[] = {
-        LO_PRO, LO_DLSS, LO_OUTPUT, LO_RES, LO_SHADOWQ, LO_CROWD,
+        LO_PRO, LO_DLSS, LO_RES, LO_SHADOWQ, LO_CROWD,
         LO_DOF, LO_BLUR, LO_FILM_GRAIN, LO_FILM_FILMIC, LO_FILM_VIGNETTE,
         LO_FILM_DIRT, LO_FXAA, LO_TUNED
     };
     int vals[] = {
-        g->pro, g->dlss, g->output, g->res, g->shadowq, g->crowd,
+        g->pro, g->dlss, g->res, g->shadowq, g->crowd,
         g->dof, g->blur, g->grain, g->filmic, g->vignette,
         g->dirt, g->fxaa, g->tuned
     };
@@ -543,6 +590,77 @@ void LaunchEnumGpus(LaunchGpuList *out)
     fac->lpVtbl->Release(fac);
 }
 
+/* ---------------------------------------------------------------- "Auto for my PC" (only on the player's click) */
+void LaunchDetectPc(const int *v, const LaunchConfig *cfg, LaunchPc *pc)
+{
+    ZeroMemory(pc, sizeof(*pc));
+    /* GPU: the one picked in GPU adapter, else the one with the most video memory */
+    IDXGIFactory1 *fac = NULL;
+    static const GUID kIID_IDXGIFactory1 = { 0x770aae78, 0xf26f, 0x4dba, { 0xa8, 0x29, 0x25, 0x3c, 0x83, 0xd1, 0xb3, 0x87 } };
+    if (SUCCEEDED(CreateDXGIFactory1(&kIID_IDXGIFactory1, (void **)&fac)) && fac) {
+        int n = 0;
+        for (UINT i = 0;; i++) {
+            IDXGIAdapter1 *ad = NULL;
+            if (fac->lpVtbl->EnumAdapters1(fac, i, &ad) == DXGI_ERROR_NOT_FOUND || !ad) break;
+            DXGI_ADAPTER_DESC1 d;
+            if (SUCCEEDED(ad->lpVtbl->GetDesc1(ad, &d)) && !(d.Flags & DXGI_ADAPTER_FLAG_SOFTWARE)) {
+                int mb = (int)(d.DedicatedVideoMemory >> 20);
+                if (v[LO_GPU] > 0 ? n == v[LO_GPU] - 1 : mb > pc->vramMb) {
+                    pc->vramMb = mb; pc->vendor = d.VendorId; lstrcpynW(pc->gpu, d.Description, 128);
+                }
+                n++;
+            }
+            ad->lpVtbl->Release(ad);
+        }
+        fac->lpVtbl->Release(fac);
+    }
+    wchar_t probe[MAX_PATH];
+    JoinPath(probe, MAX_PATH, cfg->dlssDir, L"nvngx_dlss.dll");
+    pc->dlss = pc->vendor == 0x10DE && wcsstr(pc->gpu, L"RTX") != NULL && PathExists(probe);
+    pc->threads = (int)GetActiveProcessorCount(ALL_PROCESSOR_GROUPS);
+    MEMORYSTATUSEX ms; ms.dwLength = sizeof ms;
+    if (GlobalMemoryStatusEx(&ms)) pc->ramGb = (int)((ms.ullTotalPhys + (1023ull << 20)) >> 30);   /* Windows reserves some: round up */
+    DEVMODEW dm; ZeroMemory(&dm, sizeof dm); dm.dmSize = sizeof dm;   /* real pixels, not DPI-scaled */
+    if (EnumDisplaySettingsW(NULL, ENUM_CURRENT_SETTINGS, &dm)) { pc->monW = (int)dm.dmPelsWidth; pc->monH = (int)dm.dmPelsHeight; }
+}
+
+/* The rules (a starting point, tuned on an RTX 3090 only): video memory sets the tier, DLSS or the render scale
+   follows it, crowd needs memory, CPU threads and RAM. Output = the monitor (4K screens: 1440p, 4K untested).
+   Personal options (audio, controls, language, game, overlay/log, X20, GPU pick) are left alone. */
+void LaunchAutoSettings(const LaunchPc *pc, int *v)
+{
+    int tier = pc->vramMb >= 10000 ? 3 : pc->vramMb >= 7500 ? 2 : pc->vramMb >= 5500 ? 1 : 0;
+    int h = pc->monH;
+    v[LO_OUTPUT]  = h >= 1440 ? OUT_1440 : h >= 1080 || h == 0 ? OUT_1080 : h >= 900 ? OUT_900 : OUT_720;
+    v[LO_WINSIZE] = v[LO_OUTPUT] == OUT_1440 ? 3 : v[LO_OUTPUT] == OUT_1080 ? 2 : v[LO_OUTPUT] == OUT_900 ? 1 : 0;
+    v[LO_WINDOW] = 0; v[LO_FPS] = 0; v[LO_PRESENT] = 0; v[LO_HDR] = 0;
+    v[LO_PRO] = pc->dlss;
+    if (pc->dlss) v[LO_DLSS] = tier == 3 ? (v[LO_OUTPUT] == OUT_1440 ? 1 : 0) : tier == 2 ? 2 : tier == 1 ? 3 : 4;
+    v[LO_RES] = tier == 3 ? RES_1080 : tier == 2 ? RES_810 : tier == 1 ? RES_720 : RES_540;   /* x the output */
+    v[LO_SHADOWQ] = tier == 3 ? 0 : 1;
+    v[LO_CROWD] = !((tier == 3 || (tier == 2 && pc->threads >= 12)) && pc->threads >= 8 && pc->ramGb >= 16);
+    v[LO_DOF] = 1;                  /* off, as every preset */
+    v[LO_BLUR] = tier == 3 ? 0 : 1;
+    v[LO_FILM_GRAIN] = 1;
+    v[LO_FILM_FILMIC] = v[LO_FILM_VIGNETTE] = v[LO_FILM_DIRT] = tier == 0;
+    v[LO_FXAA] = 0; v[LO_TUNED] = 1;
+    v[LO_ENGINE] = 0; v[LO_ASYNC_PIPE] = 1; v[LO_SHADER_PRE] = 1;
+}
+
+/* AMD's FSR runtime (amd_fidelityfx_loader_vk.dll + amd_fidelityfx_upscaler_vk.dll): the fsr folder beside
+   the dlss folder (the launcher's own, or PORTHEON's novo\fsr beside novo\dlss). */
+static void SiblingOfDlss(const LaunchConfig *cfg, const wchar_t *name, wchar_t *out, int n)
+{
+    lstrcpynW(out, cfg->dlssDir, n);
+    wchar_t *slash = wcsrchr(out, L'\\');
+    if (slash) slash[1] = 0; else out[0] = 0;
+    wcsncat(out, name, n - (int)wcslen(out) - 1);
+}
+void LaunchFsrDir(const LaunchConfig *cfg, wchar_t *out, int n) { SiblingOfDlss(cfg, L"fsr", out, n); }
+/* amd_fidelityfx_vk.dll (FidelityFX SDK 1.1.4: FSR 3.1 frame generation for Vulkan), beside fsr */
+/* AMD FSR SDK 2.4.0: one loader in the fsr folder serves both the upscaler and frame generation. */
+void LaunchFgDir(const LaunchConfig *cfg, wchar_t *out, int n) { SiblingOfDlss(cfg, L"fsr", out, n); }
+
 /* ---------------------------------------------------------------- path validation */
 void LaunchValidatePaths(const int *v, const LaunchConfig *cfg, LaunchPathStatus *st)
 {
@@ -587,10 +705,16 @@ void LaunchValidatePaths(const int *v, const LaunchConfig *cfg, LaunchPathStatus
         _snwprintf(st->itemMsg[LPATH_GAME], 160, PathExists(probe) ? L"Ready (eboot.bin found)" : L"Folder found");
     }
 
-    /* 3. DLSS folder (required only when PS5 Pro mode is On): it must hold NVIDIA's nvngx_dlss.dll */
+    /* 3. DLSS folder (required only when PS5 Pro + DLSS is On): it must hold NVIDIA's nvngx_dlss.dll.
+       PS5 Pro + FSR needs AMD's runtime in the fsr folder beside it instead. */
     JoinPath(probe, MAX_PATH, cfg->dlssDir, L"nvngx_dlss.dll");
     int dlssOk = DirExists(cfg->dlssDir) && PathExists(probe);
-    if (!v[LO_PRO]) {
+    if (v[LO_PRO] == 2) {
+        wchar_t fsr[MAX_PATH]; LaunchFsrDir(cfg, fsr, MAX_PATH);
+        JoinPath(probe, MAX_PATH, fsr, L"amd_fidelityfx_loader_vk.dll");
+        st->itemOk[LPATH_DLSS] = PathExists(probe) ? 1 : 0;
+        _snwprintf(st->itemMsg[LPATH_DLSS], 160, PathExists(probe) ? L"Ready (AMD FSR)" : L"No AMD FSR files in the fsr folder");
+    } else if (!v[LO_PRO]) {
         st->itemOk[LPATH_DLSS] = dlssOk ? 1 : 2;
         _snwprintf(st->itemMsg[LPATH_DLSS], 160, dlssOk ? L"Ready" : L"Not needed (PS5 Pro is Off)");
     } else if (!dlssOk) {
@@ -644,7 +768,8 @@ void LaunchValidatePaths(const int *v, const LaunchConfig *cfg, LaunchPathStatus
             _snwprintf(st->summary, 260, cfg->gameDir[0] ? L"That folder has no eboot.bin. Choose your UFC 6 folder (the one with eboot.bin)."
                                                           : L"Choose your UFC 6 game folder (the one with eboot.bin) to play.");
         else if (!st->itemOk[LPATH_DLSS])
-            _snwprintf(st->summary, 260, L"PS5 Pro + DLSS needs nvngx_dlss.dll in the dlss folder beside the launcher. Add it or turn off PS5 Pro.");
+            _snwprintf(st->summary, 260, v[LO_PRO] == 2 ? L"PS5 Pro + FSR needs AMD's FSR files in the fsr folder beside the launcher. Extract the zip again or turn off PS5 Pro."
+                                                        : L"PS5 Pro + DLSS needs nvngx_dlss.dll in the dlss folder beside the launcher. Add it or turn off PS5 Pro.");
         else
             _snwprintf(st->summary, 260, L"The shaders folder beside the launcher is missing. Extract the zip again or turn off Optimized shaders.");
 #else
@@ -663,8 +788,11 @@ void LaunchValidatePaths(const int *v, const LaunchConfig *cfg, LaunchPathStatus
 
 /* ---------------------------------------------------------------- the patch file */
 /* "Render scale (fixed)" is lea rdx,[rip+disp] at eboot 0x1B57CA2 (next instruction 0x1B57CA9), pointing at a
-   float in the eboot that the game multiplies 1080 by. The floats for each resolution: */
-static const unsigned SCALE_VA[5] = { 0x94E3C58, 0x956123C, 0x94E3234, 0x94E4810, 0x94E3B8C };   /* 720p 900p 1080p, 1080p+ (1.0125), 1440p (1.3333) */
+   float in the eboot's read-only data that the game multiplies 1080 by. The floats for each resolution
+   (in the order of the "res3d" picker): 0.3333 0.4444 0.5 0.6 0.6667 0.75 0.8334 1.0 1.0125 1.2 1.3333
+   (360p and 480p: PORTHEON's constants, ufc6.c SCALE_BITS) */
+static const unsigned SCALE_VA[11] = { 0x94E374C, 0x951B050, 0x94E3B10, 0x94E3750, 0x94E3C58, 0x94E480C, 0x956123C,
+                                      0x94E3234, 0x94E4810, 0x94E3948, 0x94E3B8C };
 static void DispHex(int res, char out[9])
 {
     unsigned d = SCALE_VA[res] - 0x1B57CA9u;
@@ -692,13 +820,30 @@ static char *ProMods(char *o, const int *v)
     return o;
 }
 
-static const char NATIVE_ROW[] = "{\"name\": \"Output 2560x1440 (native 1440p)\", \"type\": \"checkbox\", \"memory\": ["
-    "{\"offset\": \"0x3B46914\", \"off\": \"BA000F0000B980070000BE70080000\", \"on\": \"BA000F0000B9000A0000BE70080000\"}, "
-    "{\"offset\": \"0x3B4692D\", \"off\": \"BA38040000\", \"on\": \"BAA0050000\"}]}";
+/* Output size: the game picks 4K mode ? 3840x2160 : 1920x1080 at 0x3B46914 (make_native1440.py); the Full-HD
+   pair's immediates (mov ecx,780h / mov edx,438h) become the chosen size. 1080p adds no row. */
+static const int OUT_W[5] = { 1280, 1600, 1920, 2560, 3840 }, OUT_H[5] = { 720, 900, 1080, 1440, 2160 };
+/* The render scale multiplies the output height (1440p native at 1.0 renders 2560x1440), so each picker step is
+   labelled with the 3D height it gives at the chosen output. */
+static const float SCALE_F[11] = { 1.f / 3, 0.444361f, 0.5f, 0.6f, 2.f / 3, 0.75f, 0.83343f, 1.f, 1.0125f, 1.2f, 4.f / 3 };
+void LaunchResLabel(int res, int out, wchar_t *buf, int n)
+{
+    if (res == RES_1080P) _snwprintf(buf, n, L"%dp+", OUT_H[out]);
+    else _snwprintf(buf, n, L"%dp", (int)(OUT_H[out] * SCALE_F[res] + 0.5f));
+    buf[n - 1] = 0;
+}
+static char *NativeRow(char *o, int out)
+{
+    unsigned w = (unsigned)OUT_W[out], h = (unsigned)OUT_H[out];
+    return o + sprintf(o, ",\n    {\"name\": \"Output %ux%u (native %up)\", \"type\": \"checkbox\", \"memory\": ["
+        "{\"offset\": \"0x3B46914\", \"off\": \"BA000F0000B980070000BE70080000\", \"on\": \"BA000F0000B9%02X%02X0000BE70080000\"}, "
+        "{\"offset\": \"0x3B4692D\", \"off\": \"BA38040000\", \"on\": \"BA%02X%02X0000\"}]}",
+        w, h, h, w & 255, w >> 8, h & 255, h >> 8);
+}
 
 static void ScaleHex(const int *v, char out[9])
 {
-    if (v[LO_PRO] || v[LO_OUTPUT]) strcpy(out, "8BB59807");   /* 1.0 */
+    if (v[LO_PRO]) strcpy(out, "8BB59807");   /* 1.0: DLSS picks the 3D size */
     else DispHex(v[LO_RES], out);
 }
 
@@ -736,7 +881,7 @@ static char *BuildPatchFromBuf(const char *in, const int *v, int *nmods)
         memcpy(line, p, len); line[len] = 0; p += len + (e ? 1 : 0);
         if (inMods && strncmp(line, "    {", 5)) {
             inMods = 0;
-            if (v[LO_OUTPUT] && kept) { o += sprintf(o, ",\n    %s", NATIVE_ROW); (*nmods)++; }
+            if (v[LO_OUTPUT] != OUT_1080 && kept) { o = NativeRow(o, v[LO_OUTPUT]); (*nmods)++; }
             if (v[LO_PRO] && kept) { o = ProMods(o, v); *nmods += PRO_MODS; }
             if (kept) *o++ = '\n';
         }
@@ -821,10 +966,14 @@ void LaunchFormatSummary(const int *v, wchar_t *out, int n)
     int pre = LaunchDetectPreset(v);
     wchar_t look[64];
     if (v[LO_PRO])
-        _snwprintf(look, 64, L"PS5 Pro \x00B7 DLSS %s \x00B7 %s",
-                   LOPTS[LO_DLSS].vals[v[LO_DLSS]], v[LO_OUTPUT] ? L"1440p" : L"1080p");
+        _snwprintf(look, 64, L"PS5 Pro \x00B7 %s %s \x00B7 %s", v[LO_PRO] == 2 ? L"FSR" : L"DLSS",
+                   LOPTS[LO_DLSS].vals[v[LO_DLSS]], LOPTS[LO_OUTPUT].vals[v[LO_OUTPUT]]);
     else
-        _snwprintf(look, 64, L"%s", v[LO_OUTPUT] ? L"1440p native" : LOPTS[LO_RES].vals[v[LO_RES]]);
+    {
+        wchar_t r[16]; LaunchResLabel(v[LO_RES], v[LO_OUTPUT], r, 16);
+        if (v[LO_OUTPUT] == OUT_1080) _snwprintf(look, 64, L"%s", r);
+        else _snwprintf(look, 64, L"%s native \x00B7 %s 3D", LOPTS[LO_OUTPUT].vals[v[LO_OUTPUT]], r);
+    }
     look[63] = 0;
     _snwprintf(out, n, L"%s  \x00B7  %s  \x00B7  %s  \x00B7  %s",
                LPRESET_NAME[pre], look,
@@ -874,6 +1023,7 @@ void LaunchGetLastSession(LaunchSession *out)
 int LaunchStart(const int *v, const LaunchConfig *cfg, wchar_t *msg, int n)
 {
     if (LaunchRunning()) { _snwprintf(msg, n, L"The game is already running."); return 1; }
+    if (!CpuHasAvx2()) { _snwprintf(msg, n, L"This CPU does not support AVX2, which the emulator needs (Intel Haswell / AMD Ryzen or newer)."); return 3; }
     LaunchPathStatus pst;
     LaunchValidatePaths(v, cfg, &pst);
     if (!pst.ok) { lstrcpynW(msg, pst.summary, n); return 2; }
@@ -893,7 +1043,20 @@ int LaunchStart(const int *v, const LaunchConfig *cfg, wchar_t *msg, int n)
 
     /* Exact A/B-measured engine switch set (preserved verbatim from Play-perf.cmd / launch.c) */
     Env(L"KYTY_TRINITY_MODE", v[LO_PRO] ? L"1" : L"0");
-    Env(L"KYTY_DLSS_DIR", v[LO_PRO] ? cfg->dlssDir : NULL);
+    Env(L"KYTY_DLSS_DIR", v[LO_PRO] == 1 ? cfg->dlssDir : NULL);
+    wchar_t fsrDir[MAX_PATH]; LaunchFsrDir(cfg, fsrDir, MAX_PATH);
+    Env(L"KYTY_FSR_DIR", v[LO_PRO] == 2 ? fsrDir : NULL);   /* the engine checks AMD's signature itself */
+    /* Frame generation takes its inputs from the PS5 Pro upscale request, so only with PS5 Pro on. */
+    wchar_t fgDir[MAX_PATH]; LaunchFgDir(cfg, fgDir, MAX_PATH);
+    Env(L"KYTY_FRAMEGEN_DIR", v[LO_PRO] && v[LO_FG] == 1 ? fgDir : NULL);
+    /* NVIDIA DLSS frame generation (Streamline): the player puts NVIDIA's files in the dlss folder. RTX 20/30
+       also need dashdogy's MFG Unlocker (MFGUnlocker.dll, not shipped) there; the engine loads it first. */
+    int nvfg = v[LO_PRO] && v[LO_FG] == 2;
+    wchar_t unlocker[MAX_PATH]; JoinPath(unlocker, MAX_PATH, cfg->dlssDir, L"MFGUnlocker.dll");
+    Env(L"KYTY_DLSSG", nvfg ? L"1" : NULL);
+    Env(L"KYTY_DLSSG_DIR", nvfg ? cfg->dlssDir : NULL);
+    Env(L"KYTY_DLSSG_UNLOCKER", nvfg && PathExists(unlocker) ? unlocker : NULL);
+    Env(L"KYTY_DLSSG_LOG", nvfg ? L"1" : NULL);   /* Streamline's own messages in the play log: why it did not start */
     Env(L"KYTY_BDA_ZERO_PAGE", L"0");
     Env(L"KYTY_VIDEO_OUT_FHD", L"1");
     Env(L"KYTY_DEBUG_SKIP_SHADERS", L"f09e3f823e353e6f");
@@ -913,7 +1076,12 @@ int LaunchStart(const int *v, const LaunchConfig *cfg, wchar_t *msg, int n)
         L"KYTY_TILER_BARRIER_NARROW", L"KYTY_SHADER_BARRIER_NARROW",
         /* Daily defaults since 12-07 (tcbatch/tctrust blind A/B 102321, cloud-22 four blind A/B 125451) */
         L"KYTY_THREADCOUNT_BATCH", L"KYTY_THREADCOUNT_BATCH_TRUST_CHAIN", L"KYTY_CROSS_BUFFER_CACHE",
-        L"KYTY_REFRESH_FAST", L"KYTY_SAMPLER_GROUP", L"KYTY_STAGE_RECORD_FAST" };
+        L"KYTY_REFRESH_FAST", L"KYTY_SAMPLER_GROUP", L"KYTY_STAGE_RECORD_FAST",
+        /* OPT3 (Play-c29 test default since 12-08). Replay 31.4 vs 28.7-30.0 fps.
+           KYTY_CROSS_BUFFER_CACHE_V2 left out: it turns the menu highlight bar black (bisect 12-08). */
+        L"KYTY_VB_IB_CACHE_V2", L"KYTY_STATS_THROTTLE",
+        L"KYTY_DEPTH_STENCIL_REUSE", L"KYTY_SAMPLE_DEPTH_CLEAN", L"KYTY_DEPTH_EPOCH_EXACT",
+        L"KYTY_TRANSIT_INLINE" };
     for (int i = 0; i < (int)(sizeof ON / sizeof ON[0]); i++) Env(ON[i], L"1");
     Env(L"KYTY_SUBMIT_MIN_INTERVAL_US", L"1000");
     Env(L"KYTY_WAVE64_WARPS", NULL);
@@ -1594,9 +1762,13 @@ int LaunchSelfTest(void)
 {
     /* 1. Render-scale displacement hex bytes (byte-exact with original checks 9001, 9002, 9006) */
     char hex[9];
-    DispHex(0, hex); if (strcmp(hex, "AFBF9807")) return 9001;
-    DispHex(1, hex); if (strcmp(hex, "9395A007")) return 9002;
-    DispHex(4, hex); if (strcmp(hex, "E3BE9807")) return 9006;
+    DispHex(RES_720, hex); if (strcmp(hex, "AFBF9807")) return 9001;
+    DispHex(RES_900, hex); if (strcmp(hex, "9395A007")) return 9002;
+    DispHex(RES_1440, hex); if (strcmp(hex, "E3BE9807")) return 9006;
+    DispHex(RES_1080, hex); if (strcmp(hex, "8BB59807")) return 9019;   /* the 1.0 that Pro / native use */
+    DispHex(RES_360, hex); if (strcmp(hex, "A3BA9807")) return 9022;   /* PORTHEON's 1/3 (SCALE_DISP_1005) */
+    DispHex(RES_480, hex); if (strcmp(hex, "A7339C07")) return 9023;   /* PORTHEON's 0.444 */
+    DispHex(RES_540, hex); if (strcmp(hex, "67BE9807")) return 9024;   /* PORTHEON's 0.5 */
 
     /* 2. Synthetic patch test: verifies independent film switches even without local portheon-patch.json */
     static const char MINI_PATCH[] =
@@ -1609,7 +1781,7 @@ int LaunchSelfTest(void)
         "  ]\n}\n";
     int tv[NLOPTS], nm = 0;
     for (int i = 0; i < NLOPTS; i++) tv[i] = LOPTS[i].def;
-    tv[LO_PRO] = 0; tv[LO_OUTPUT] = 0; tv[LO_RES] = 0;
+    tv[LO_PRO] = 0; tv[LO_OUTPUT] = OUT_1080; tv[LO_RES] = RES_720;
     tv[LO_FILM_GRAIN] = 1; tv[LO_FILM_FILMIC] = 0; tv[LO_FILM_VIGNETTE] = 1; tv[LO_FILM_DIRT] = 0;
     char *mp = BuildPatchFromBuf(MINI_PATCH, tv, &nm);
     if (!mp || nm != 3 || !strstr(mp, "No film grain") || strstr(mp, "filmic pass") ||
@@ -1623,6 +1795,35 @@ int LaunchSelfTest(void)
     }
     tv[LO_CROWD] = !tv[LO_CROWD];
     if (LaunchDetectPreset(tv) != LPRE_CUSTOM) return 9012;
+    {   /* Auto for my PC: three PCs */
+        LaunchPc big = { L"NVIDIA GeForce RTX 3090", 0x10DE, 24311, 1, 16, 32, 2560, 1440 };
+        LaunchPc lo = { L"NVIDIA GeForce RTX 3050", 0x10DE, 6144, 1, 8, 16, 1920, 1080 };
+        LaunchPc amd = { L"AMD Radeon RX 6600", 0x1002, 8176, 0, 12, 16, 1920, 1080 };
+        int a[NLOPTS]; memcpy(a, tv, sizeof a);
+        LaunchAutoSettings(&big, a);
+        if (a[LO_OUTPUT] != OUT_1440 || !a[LO_PRO] || a[LO_DLSS] != 1 || a[LO_CROWD] || a[LO_SHADOWQ]) return 9031;
+        LaunchAutoSettings(&lo, a);
+        if (a[LO_OUTPUT] != OUT_1080 || !a[LO_PRO] || a[LO_DLSS] != 3 || !a[LO_CROWD] || !a[LO_SHADOWQ]) return 9032;
+        LaunchAutoSettings(&amd, a);
+        if (a[LO_PRO] || a[LO_RES] != RES_810 || a[LO_CROWD] || a[LO_OUTPUT] != OUT_1080) return 9033;
+    }
+    {   /* PS5 Pro + FSR: summary and the fsr folder beside the dlss folder */
+        int a[NLOPTS]; memcpy(a, tv, sizeof a); a[LO_PRO] = 2; a[LO_DLSS] = 1;
+        wchar_t s[128], d[MAX_PATH]; LaunchFormatSummary(a, s, 128);
+        if (!wcsstr(s, L"FSR Quality")) return 9034;
+        LaunchConfig c; ZeroMemory(&c, sizeof c); lstrcpyW(c.dlssDir, L"C:\\x\\novo\\dlss"); LaunchFsrDir(&c, d, MAX_PATH);
+        if (wcscmp(d, L"C:\\x\\novo\\fsr")) return 9035;
+        LaunchFgDir(&c, d, MAX_PATH);
+        if (wcscmp(d, L"C:\\x\\novo\\fsr")) return 9036;
+        if (LOPTS[LO_FG].def != 0 || strcmp(LOPTS[LO_FG].id, "fg")) return 9037;
+        {   /* NVIDIA frame generation: all six NVIDIA files missing, no unlocker, in an empty folder */
+            wchar_t miss[160]; int unl = 1;
+            if (LOPTS[LO_FG].nvals != 3 || LaunchNvFgStatus(&c, miss, 160, &unl) != 6 || unl ||
+                !wcsstr(miss, L"sl.interposer.dll") || !wcsstr(miss, L"nvngx_dlssg.dll")) return 9038;
+        }
+    }
+    tv[LO_OUTPUT] = OUT_720; LaunchApplyPreset(LPRE_ULTRA, tv, 0);   /* a preset keeps the monitor's output */
+    if (tv[LO_OUTPUT] != OUT_720 || LaunchDetectPreset(tv) != LPRE_ULTRA) return 9030;
 
     /* 4. Command-line builder verifies all new emulator flags */
     LaunchConfig cfg; ZeroMemory(&cfg, sizeof cfg);
@@ -1672,14 +1873,14 @@ int LaunchSelfTest(void)
 
     int all[NLOPTS], v[NLOPTS];
     for (int i = 0; i < NLOPTS; i++) all[i] = (LOPTS[i].kind == LK_TOGGLE || LOPTS[i].kind == LK_TOGGLE_INV) ? 1 : LOPTS[i].def;
-    all[LO_PRO] = 0; all[LO_OUTPUT] = 0; all[LO_RES] = 0; all[LO_SHADOWQ] = 1;
+    all[LO_PRO] = 0; all[LO_OUTPUT] = OUT_1080; all[LO_RES] = RES_720; all[LO_SHADOWQ] = 1;
     char *p = BuildPatch(tpl, all, &nm);
     FILE *f = _wfopen(tpl, L"rb"); if (!f || !p) { free(p); return 9003; }
     static char t[1 << 20]; size_t n = fread(t, 1, sizeof t - 1, f); fclose(f); t[n] = 0;
     if (strcmp(p, t) || nm != 34) { free(p); return 9004; }
     free(p);
 
-    memcpy(v, all, sizeof v); v[LO_CROWD] = 0; v[LO_RES] = 1; v[LO_PRO] = 0;
+    memcpy(v, all, sizeof v); v[LO_CROWD] = 0; v[LO_RES] = RES_900; v[LO_PRO] = 0;
     p = BuildPatch(tpl, v, &nm);
     if (!p || nm != 29 || strstr(p, "No crowd") || !strstr(p, "488D159395A007") || strstr(p, "},\n  ]")) { free(p); return 9005; }
     free(p);
@@ -1690,15 +1891,36 @@ int LaunchSelfTest(void)
         || !strstr(p, "upsample 19\", \"type\": \"checkbox\", \"memory\": [{\"offset\": \"0x1B58BA4\"") || strstr(p, "},\n  ]")) { free(p); return 9007; }
     free(p);
 
-    v[LO_PRO] = 0; v[LO_OUTPUT] = 1;
+    v[LO_PRO] = 0; v[LO_OUTPUT] = OUT_1440; v[LO_RES] = RES_1080;
     p = BuildPatch(tpl, v, &nm);
     if (!p || nm != 30 || !strstr(p, "488D158BB59807") || strstr(p, "488D159395A007") || !strstr(p, "B9000A0000BE70080000")
         || !strstr(p, "\"on\": \"BAA0050000\"}]}") || strstr(p, "},\n  ]")) { free(p); return 9008; }
     free(p);
 
+    v[LO_RES] = RES_810;   /* 1440p output, 3D at 0.75 = 1080p: the scale is free with a native output */
+    p = BuildPatch(tpl, v, &nm);
+    if (!p || nm != 30 || !strstr(p, "488D1563CB9807") || !strstr(p, "B9000A0000BE70080000")) { free(p); return 9025; }
+    free(p);
+    {
+        wchar_t r[16];
+        LaunchResLabel(RES_810, OUT_1440, r, 16); if (wcscmp(r, L"1080p")) return 9026;
+        LaunchResLabel(RES_900, OUT_1080, r, 16); if (wcscmp(r, L"900p")) return 9027;
+        LaunchResLabel(RES_480, OUT_1080, r, 16); if (wcscmp(r, L"480p")) return 9028;
+        LaunchResLabel(RES_1080P, OUT_1440, r, 16); if (wcscmp(r, L"1440p+")) return 9029;
+    }
+
     v[LO_PRO] = 1;
     p = BuildPatch(tpl, v, &nm);
-    if (!p || nm != 30 + PRO_MODS || !strstr(p, "B9000A0000BE70080000") || !strstr(p, "B901090000EB02EBF7")) { free(p); return 9009; }
+    if (!p || nm != 30 + PRO_MODS || !strstr(p, "488D158BB59807") || !strstr(p, "B9000A0000BE70080000") || !strstr(p, "B901090000EB02EBF7")) { free(p); return 9009; }
+    free(p);
+
+    v[LO_PRO] = 0; v[LO_OUTPUT] = OUT_2160;   /* 4K: 3840x2160 = 0F00h x 0870h */
+    p = BuildPatch(tpl, v, &nm);
+    if (!p || nm != 30 || !strstr(p, "B9000F0000BE70080000") || !strstr(p, "\"on\": \"BA70080000\"}]}") || !strstr(p, "Output 3840x2160")) { free(p); return 9020; }
+    free(p);
+    v[LO_OUTPUT] = OUT_720;                    /* 1280x720 = 0500h x 02D0h */
+    p = BuildPatch(tpl, v, &nm);
+    if (!p || nm != 30 || !strstr(p, "B900050000BE70080000") || !strstr(p, "\"on\": \"BAD0020000\"}]}")) { free(p); return 9021; }
     free(p);
 
     /* 7. Individual film-effect toggle on real template: turning off 2 of 4 film mods removes exactly 2 mods */

@@ -31,6 +31,9 @@
 #include <algorithm>
 #include <array>
 #include <bit>
+#include <chrono>
+#include <cinttypes>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <limits>
@@ -53,6 +56,43 @@ constexpr auto kTilerBufferStages = vk::PipelineStageFlagBits::eDrawIndirect |
                                     vk::PipelineStageFlagBits::eAllGraphics |
                                     vk::PipelineStageFlagBits::eComputeShader |
                                     vk::PipelineStageFlagBits::eTransfer;
+constexpr auto kTilerExactWriteStages = vk::PipelineStageFlagBits::eVertexShader |
+                                        vk::PipelineStageFlagBits::eTessellationControlShader |
+                                        vk::PipelineStageFlagBits::eTessellationEvaluationShader |
+                                        vk::PipelineStageFlagBits::eGeometryShader |
+                                        vk::PipelineStageFlagBits::eFragmentShader |
+                                        vk::PipelineStageFlagBits::eComputeShader |
+                                        vk::PipelineStageFlagBits::eTransfer;
+constexpr auto kTilerExactBufferStages = kTilerExactWriteStages |
+                                         vk::PipelineStageFlagBits::eVertexInput |
+                                         vk::PipelineStageFlagBits::eDrawIndirect;
+
+bool TilerBarrierExactOn() noexcept {
+	static const bool enabled = [] {
+		const char* text = KYTY_GETENV("KYTY_BUFFER_BARRIER_EXACT");
+		return text != nullptr && text[0] == '1';
+	}();
+	return enabled;
+}
+
+vk::PipelineStageFlags ActiveTilerBufferStages(bool write_only_src = false) {
+	if (!TilerBarrierExactOn()) {
+		return kTilerBufferStages;
+	}
+	thread_local uint64_t                              barriers = 0;
+	thread_local std::chrono::steady_clock::time_point next_print {};
+	barriers++;
+	const auto now = std::chrono::steady_clock::now();
+	if (next_print == std::chrono::steady_clock::time_point {}) {
+		next_print = now + std::chrono::seconds(5);
+	} else if (now >= next_print) {
+		next_print = now + std::chrono::seconds(5);
+		std::printf("tiler-barrier-exact: barriers=%" PRIu64 "\n", barriers);
+		std::fflush(stdout);
+	}
+	return write_only_src ? vk::PipelineStageFlags {kTilerExactWriteStages}
+	                      : vk::PipelineStageFlags {kTilerExactBufferStages};
+}
 
 bool TilerBarrierNarrowOn() {
 	static const bool enabled = [] {
@@ -64,6 +104,43 @@ bool TilerBarrierNarrowOn() {
 	}
 	static FileSwitch off(KYTY_GETENV("KYTY_TILER_BARRIER_NARROW_OFF_FILE"), "tiler-barrier");
 	return !off.Exists();
+}
+
+// KYTY_DETILE_NO_CLEAR=1 (cloud-36): when detiling into a fresh scratch buffer and every tile has
+// bytes_per_element >= 4 (no sub-dword RMW), skip the pre-detile vkCmdFillBuffer(0), its
+// eTransfer->eComputeShader barrier, and the scratch buffer's pre-barrier.
+bool DetileNoClearOn() noexcept {
+	static const bool enabled = [] {
+		const char* text = KYTY_GETENV("KYTY_DETILE_NO_CLEAR");
+		return text != nullptr && text[0] == '1';
+	}();
+	return enabled;
+}
+
+thread_local bool t_detile_skip_clear = false;
+
+void NoteDetileNoClear(bool skipped, uint64_t bytes) {
+	thread_local uint64_t                              skipped_count = 0;
+	thread_local uint64_t                              kept_count    = 0;
+	thread_local uint64_t                              saved_bytes   = 0;
+	thread_local std::chrono::steady_clock::time_point next_print {};
+	if (skipped) {
+		skipped_count++;
+		saved_bytes += bytes;
+	} else {
+		kept_count++;
+	}
+	const auto now = std::chrono::steady_clock::now();
+	if (next_print == std::chrono::steady_clock::time_point {}) {
+		next_print = now + std::chrono::seconds(5);
+		return;
+	}
+	if (now >= next_print) {
+		next_print = now + std::chrono::seconds(5);
+		std::printf("detile-no-clear: skipped=%" PRIu64 " kept=%" PRIu64 " saved_kb=%" PRIu64 "\n",
+		            skipped_count, kept_count, saved_bytes / 1024u);
+		std::fflush(stdout);
+	}
 }
 } // namespace
 
@@ -548,25 +625,33 @@ void TileManager::Record(vk::Buffer source, uint64_t source_offset,
 	barriers[2].offset        = dispatches.front().params_offset;
 	barriers[2].size =
 	    dispatches.back().params_offset - dispatches.front().params_offset + sizeof(Push);
-	const bool narrow = TilerBarrierNarrowOn();
+	const bool skip_clear = clear_target && t_detile_skip_clear;
+	const bool do_clear   = clear_target && !skip_clear;
+	const bool narrow     = TilerBarrierNarrowOn();
 	if (narrow) {
 		barriers[0].srcAccessMask = vk::AccessFlagBits::eShaderWrite | vk::AccessFlagBits::eTransferWrite;
 		barriers[1].srcAccessMask = vk::AccessFlagBits::eShaderWrite | vk::AccessFlagBits::eTransferWrite;
-		const auto dst_stages = clear_target
+		const auto dst_stages = do_clear
 		                            ? (vk::PipelineStageFlagBits::eComputeShader |
 		                               vk::PipelineStageFlagBits::eTransfer)
 		                            : vk::PipelineStageFlags {vk::PipelineStageFlagBits::eComputeShader};
-		DrainStats::NoteBarrier("tiler", kTilerBufferStages, dst_stages);
-		command.pipelineBarrier(kTilerBufferStages, dst_stages, {}, 0, nullptr, 2, barriers, 0, nullptr);
+		const auto src_stages    = ActiveTilerBufferStages(skip_clear);
+		const uint32_t bar_count = skip_clear ? 1u : 2u;
+		DrainStats::NoteBarrier("tiler", src_stages, dst_stages);
+		command.pipelineBarrier(src_stages, dst_stages, {}, 0, nullptr, bar_count, barriers, 0,
+		                        nullptr);
 	} else {
+		const auto dst_stages = do_clear
+		                            ? (vk::PipelineStageFlagBits::eComputeShader |
+		                               vk::PipelineStageFlagBits::eTransfer)
+		                            : vk::PipelineStageFlags {vk::PipelineStageFlagBits::eComputeShader};
 		DrainStats::NoteBarrier("tiler", vk::PipelineStageFlagBits::eAllCommands | vk::PipelineStageFlagBits::eHost,
-		                        vk::PipelineStageFlagBits::eComputeShader | vk::PipelineStageFlagBits::eTransfer);
+		                        dst_stages);
 		command.pipelineBarrier(
 		    vk::PipelineStageFlagBits::eAllCommands | vk::PipelineStageFlagBits::eHost,
-		    vk::PipelineStageFlagBits::eComputeShader | vk::PipelineStageFlagBits::eTransfer, {}, 0,
-		    nullptr, 3, barriers, 0, nullptr);
+		    dst_stages, {}, 0, nullptr, 3, barriers, 0, nullptr);
 	}
-	if (clear_target) {
+	if (do_clear) {
 		command.fillBuffer(target, target_offset, target_capacity, 0);
 		barriers[1].srcAccessMask = vk::AccessFlagBits::eTransferWrite;
 		barriers[1].dstAccessMask =
@@ -602,8 +687,9 @@ void TileManager::Record(vk::Buffer source, uint64_t source_offset,
 	barriers[1].srcAccessMask = vk::AccessFlagBits::eShaderWrite;
 	if (narrow) {
 		const auto post_dst_stages =
-		    clear_target ? (vk::PipelineStageFlagBits::eTransfer | vk::PipelineStageFlagBits::eComputeShader)
-		                 : kTilerBufferStages;
+		    clear_target ? vk::PipelineStageFlags {vk::PipelineStageFlagBits::eTransfer |
+		                                           vk::PipelineStageFlagBits::eComputeShader}
+		                 : ActiveTilerBufferStages();
 		barriers[1].dstAccessMask = LaterAccessOr(
 		    LaterSite::Tiler, clear_target ? (vk::AccessFlagBits::eTransferRead | vk::AccessFlagBits::eShaderRead)
 		                                   : (vk::AccessFlagBits::eTransferRead | vk::AccessFlagBits::eShaderRead |
@@ -738,9 +824,11 @@ bool TileManager::DetileToImage(Image& image, vk::Buffer tiled, uint64_t tiled_o
 	barriers[1].size                = sizeof(Push);
 	if (TilerBarrierNarrowOn()) {
 		barriers[0].srcAccessMask = vk::AccessFlagBits::eShaderWrite | vk::AccessFlagBits::eTransferWrite;
-		DrainStats::NoteBarrier("tiler direct", kTilerBufferStages,
+		// DetileToImage only reads the tiled source buffer (RAW): only buffer-writing stages matter.
+		const auto src_stages = ActiveTilerBufferStages(true);
+		DrainStats::NoteBarrier("tiler direct", src_stages,
 		                        vk::PipelineStageFlagBits::eComputeShader);
-		command.pipelineBarrier(kTilerBufferStages, vk::PipelineStageFlagBits::eComputeShader, {}, 0,
+		command.pipelineBarrier(src_stages, vk::PipelineStageFlagBits::eComputeShader, {}, 0,
 		                        nullptr, 1, barriers, 0, nullptr);
 	} else {
 		DrainStats::NoteBarrier("tiler direct", vk::PipelineStageFlagBits::eAllCommands | vk::PipelineStageFlagBits::eHost,
@@ -798,6 +886,25 @@ TileManager::Result TileManager::Detile(vk::Buffer tiled, uint64_t tiled_offset,
 	Prepare(false, tiled_capacity, linear_capacity, infos, source_base, 0, dispatches, transform);
 	auto scratch = AllocateScratch(Common::AlignUp(linear_capacity, 4));
 	DeferRelease(scratch);
+	bool no_clear = DetileNoClearOn() && !infos.empty();
+	if (no_clear) {
+		for (const auto& info: infos) {
+			if (info.bytes_per_element < 4u) {
+				no_clear = false;
+				break;
+			}
+		}
+	}
+	if (DetileNoClearOn()) {
+		NoteDetileNoClear(no_clear, scratch.size);
+	}
+	struct SkipClearScope {
+		bool prev;
+		explicit SkipClearScope(bool enable): prev(t_detile_skip_clear) {
+			t_detile_skip_clear = enable;
+		}
+		~SkipClearScope() { t_detile_skip_clear = prev; }
+	} skip_clear_scope(no_clear);
 	Record(tiled, tiled_offset, tiled_capacity, scratch.buffer, 0, scratch.size, dispatches,
 	       true);
 	return {scratch.buffer, 0, linear_capacity, scratch.capacity};
@@ -962,9 +1069,10 @@ void TileManager::ConvertD16(Result source, Result target, D16Direction directio
 	if (narrow) {
 		barriers[0].srcAccessMask = vk::AccessFlagBits::eShaderWrite | vk::AccessFlagBits::eTransferWrite;
 		barriers[1].srcAccessMask = vk::AccessFlagBits::eShaderWrite | vk::AccessFlagBits::eTransferWrite;
-		DrainStats::NoteBarrier("tiler d16", kTilerBufferStages,
+		const auto src_stages = ActiveTilerBufferStages();
+		DrainStats::NoteBarrier("tiler d16", src_stages,
 		                        vk::PipelineStageFlagBits::eComputeShader);
-		command.pipelineBarrier(kTilerBufferStages, vk::PipelineStageFlagBits::eComputeShader, {}, 0,
+		command.pipelineBarrier(src_stages, vk::PipelineStageFlagBits::eComputeShader, {}, 0,
 		                        nullptr, 2, barriers, 0, nullptr);
 	} else {
 		DrainStats::NoteBarrier("tiler d16", vk::PipelineStageFlagBits::eAllCommands | vk::PipelineStageFlagBits::eHost,
@@ -1040,10 +1148,10 @@ void TileManager::ConvertD16(Result source, Result target, D16Direction directio
 		    vk::AccessFlagBits::eTransferRead | vk::AccessFlagBits::eShaderRead |
 		        vk::AccessFlagBits::eUniformRead | vk::AccessFlagBits::eVertexAttributeRead |
 		        vk::AccessFlagBits::eIndexRead | vk::AccessFlagBits::eIndirectCommandRead);
-		command.pipelineBarrier(vk::PipelineStageFlagBits::eComputeShader, kTilerBufferStages, {}, 0,
+		const auto dst_stages = ActiveTilerBufferStages();
+		command.pipelineBarrier(vk::PipelineStageFlagBits::eComputeShader, dst_stages, {}, 0,
 		                        nullptr, 1, &barriers[1], 0, nullptr);
-		DrainStats::NoteBarrier("tiler d16", vk::PipelineStageFlagBits::eComputeShader,
-		                        kTilerBufferStages);
+		DrainStats::NoteBarrier("tiler d16", vk::PipelineStageFlagBits::eComputeShader, dst_stages);
 	} else {
 		barriers[1].dstAccessMask =
 		    LaterAccessOr(LaterSite::Tiler, vk::AccessFlagBits::eTransferRead | vk::AccessFlagBits::eMemoryRead);
@@ -1118,9 +1226,10 @@ void TileManager::TransformColor(Result input, Result output, ColorTransform tra
 	if (TilerBarrierNarrowOn()) {
 		barriers[0].srcAccessMask = vk::AccessFlagBits::eShaderWrite | vk::AccessFlagBits::eTransferWrite;
 		barriers[1].srcAccessMask = vk::AccessFlagBits::eShaderWrite | vk::AccessFlagBits::eTransferWrite;
-		DrainStats::NoteBarrier("tiler color-transform", kTilerBufferStages,
+		const auto src_stages = ActiveTilerBufferStages();
+		DrainStats::NoteBarrier("tiler color-transform", src_stages,
 		                        vk::PipelineStageFlagBits::eComputeShader);
-		command.pipelineBarrier(kTilerBufferStages, vk::PipelineStageFlagBits::eComputeShader, {}, 0,
+		command.pipelineBarrier(src_stages, vk::PipelineStageFlagBits::eComputeShader, {}, 0,
 		                        nullptr, 2, barriers, 0, nullptr);
 	} else {
 		DrainStats::NoteBarrier("tiler color-transform",

@@ -13,6 +13,8 @@
 #include "common/switches.h"
 #include "graphics/host_gpu/aftermath.h"
 #include "graphics/host_gpu/renderer/dlss.h"
+#include "graphics/host_gpu/renderer/dlssg.h"
+#include "graphics/host_gpu/renderer/frameGen.h"
 #include "graphics/host_gpu/renderer/fsr.h"
 #include "graphics/host_gpu/renderer/gpuZones.h"
 #include "graphics/host_gpu/graphicContext.h"
@@ -83,6 +85,16 @@ vk::PhysicalDeviceVulkan13Features WindowContext::RequiredVulkan13Features() noe
 	features.dynamicRendering = VK_TRUE;
 	features.synchronization2 = VK_TRUE;
 	return features;
+}
+
+// With NVIDIA DLSS-G loaded the surface goes through Streamline (it must know the swapchain's window);
+// otherwise, or if that fails, through SDL.
+static bool CreateWindowSurface(SDL_Window* window, vk::Instance instance, vk::SurfaceKHR::CType* out) {
+	void* hwnd = SDL_GetPointerProperty(SDL_GetWindowProperties(window), SDL_PROP_WINDOW_WIN32_HWND_POINTER, nullptr);
+	if (Dlssg::Loaded() && Dlssg::CreateSurface(static_cast<VkInstance>(instance), hwnd, out)) {
+		return true;
+	}
+	return SDL_Vulkan_CreateSurface(window, static_cast<vk::Instance::CType>(instance), nullptr, out);
 }
 
 static bool HasExtension(const std::vector<vk::ExtensionProperties>& extensions, const char* name) {
@@ -418,8 +430,21 @@ static void VulkanFindPhysicalDevice(vk::Instance instance, vk::SurfaceKHR surfa
 	}
 }
 
-static vk::Device VulkanCreateDevice(GraphicContext& graphics,
-	                                 const std::vector<const char*>& device_extensions) {
+struct FrameGenQueuePlan {
+	uint32_t present_family = static_cast<uint32_t>(-1);
+	uint32_t present_index  = 0;
+	uint32_t acquire_family = static_cast<uint32_t>(-1);
+	uint32_t acquire_index  = 0;
+	[[nodiscard]] bool Valid() const noexcept {
+		return present_family != static_cast<uint32_t>(-1) &&
+		       acquire_family != static_cast<uint32_t>(-1);
+	}
+};
+
+static vk::Device VulkanCreateDevice(GraphicContext& graphics, vk::SurfaceKHR surface,
+	                                 const std::vector<const char*>& device_extensions,
+	                                 FrameGenQueuePlan* fg_queues = nullptr,
+	                                 Dlssg::QueuePlan* dlssg_queues = nullptr) {
 	const auto physical_device = graphics.physical_device;
 	const auto queue_family    = graphics.queue_family;
 	EXIT_IF(physical_device == nullptr);
@@ -433,7 +458,7 @@ static vk::Device VulkanCreateDevice(GraphicContext& graphics,
 
 	// KYTY_READBACK_QUEUE=1: a second queue for guest readbacks (ReadbackQueue), preferably of a
 	// transfer-only family (the copy engine).
-	std::array<vk::DeviceQueueCreateInfo, 3> queue_create_infos {queue_create_info, {}, {}};
+	std::array<vk::DeviceQueueCreateInfo, 6> queue_create_infos {queue_create_info, {}, {}, {}, {}, {}};
 	uint32_t                                 queue_create_count = 1;
 	if (const char* readback = KYTY_GETENV("KYTY_READBACK_QUEUE");
 	    readback != nullptr && readback[0] != '0') {
@@ -503,6 +528,207 @@ static vk::Device VulkanCreateDevice(GraphicContext& graphics,
 			            vk::to_string(families[graphics.async_family].queueFlags).c_str());
 		} else {
 			std::printf("async queue: off, no compute family with two free queues\n");
+		}
+	}
+	// AMD FSR 3.1 Frame Generation (KYTY_FRAMEGEN_DIR, only when loaded): AMD's proxy
+	// FrameInterpolationSwapChainVK requires three distinct VkQueue handles (gameQueue,
+	// presentQueue, imageAcquireQueue; FrameInterpolationSwapchainVK.cpp:1503-1510). Zero
+	// extra queues are requested when FrameGen::Loaded() is false.
+	static constexpr std::array<float, 6> fg_priorities {1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f};
+	if (fg_queues != nullptr) {
+		*fg_queues = {};
+	}
+	if (dlssg_queues != nullptr) {
+		*dlssg_queues = {};
+	}
+	if (Dlssg::Loaded() && dlssg_queues != nullptr) {
+		uint32_t family_count = 0;
+		physical_device.getQueueFamilyProperties(&family_count, nullptr);
+		std::vector<vk::QueueFamilyProperties> families(family_count);
+		physical_device.getQueueFamilyProperties(&family_count, families.data());
+		// Streamline's queues come after the game's own (ProgrammingGuideManualHooking.md:434-492):
+		// graphics ones in the game's family, compute ones in a compute-only family with room, else
+		// in the game's family too. Never the game's queue itself (it is not locked by Streamline).
+		const auto room = [&](uint32_t family, uint32_t used, uint32_t more) {
+			return used + more <= families[family].queueCount && used + more <= fg_priorities.size();
+		};
+		auto&          game          = queue_create_infos[0];
+		const uint32_t need_graphics = Dlssg::GraphicsQueuesRequired();
+		const uint32_t need_compute  = Dlssg::ComputeQueuesRequired();
+		bool           ok            = room(queue_family, game.queueCount, need_graphics);
+		if (ok) {
+			dlssg_queues->graphics_index = game.queueCount;
+			game.queueCount += need_graphics;
+			game.pQueuePriorities = fg_priorities.data();
+		}
+		if (ok && need_compute > 0) {
+			for (uint32_t f = 0; f < family_count && dlssg_queues->compute_family == static_cast<uint32_t>(-1); f++) {
+				const auto flags = families[f].queueFlags;
+				if (!(flags & vk::QueueFlagBits::eCompute) || (flags & vk::QueueFlagBits::eGraphics)) {
+					continue;
+				}
+				uint32_t i = queue_create_count;
+				for (uint32_t k = 0; k < queue_create_count; k++) {
+					if (queue_create_infos[k].queueFamilyIndex == f) {
+						i = k;
+					}
+				}
+				const uint32_t used = i < queue_create_count ? queue_create_infos[i].queueCount : 0;
+				if (!room(f, used, need_compute) || i >= queue_create_infos.size()) {
+					continue;
+				}
+				if (i == queue_create_count) {
+					queue_create_infos[i]                  = {};
+					queue_create_infos[i].queueFamilyIndex = f;
+					queue_create_count++;
+				}
+				dlssg_queues->compute_family = f;
+				dlssg_queues->compute_index  = used;
+				queue_create_infos[i].queueCount += need_compute;
+				queue_create_infos[i].pQueuePriorities = fg_priorities.data();
+			}
+			if (dlssg_queues->compute_family == static_cast<uint32_t>(-1) &&
+			    room(queue_family, game.queueCount, need_compute)) {
+				dlssg_queues->compute_family = queue_family;
+				dlssg_queues->compute_index  = game.queueCount;
+				game.queueCount += need_compute;
+			}
+			ok = dlssg_queues->compute_family != static_cast<uint32_t>(-1);
+		} else if (ok) {
+			dlssg_queues->compute_family = queue_family; // none asked for: nothing is created
+			dlssg_queues->compute_index  = game.queueCount;
+		}
+		// Native optical flow queue family: exclusive to graphics/compute/transfer, queue index 0
+		// (ProgrammingGuideManualHooking.md:472-477). If absent, Streamline uses interop mode.
+		for (uint32_t f = 0; ok && Dlssg::OpticalFlowQueuesRequired() > 0 && f < family_count &&
+		                     queue_create_count < queue_create_infos.size();
+		     f++) {
+			const auto flags = families[f].queueFlags;
+			if ((flags & vk::QueueFlagBits::eOpticalFlowNV) && !(flags & vk::QueueFlagBits::eGraphics) &&
+			    !(flags & vk::QueueFlagBits::eCompute) && !(flags & vk::QueueFlagBits::eTransfer)) {
+				queue_create_infos[queue_create_count].queueFamilyIndex = f;
+				queue_create_infos[queue_create_count].queueCount       = 1;
+				queue_create_infos[queue_create_count].pQueuePriorities = fg_priorities.data();
+				queue_create_count++;
+				dlssg_queues->optical_flow_family = f;
+				dlssg_queues->optical_flow_index  = 0;
+				dlssg_queues->native_optical_flow = true;
+				break;
+			}
+		}
+		dlssg_queues->valid = ok;
+		std::printf("DLSSG: queues %s (graphics %u+%u, compute family %u from %u)\n",
+		            ok ? "ready" : "unavailable", dlssg_queues->graphics_index, need_graphics,
+		            dlssg_queues->compute_family, dlssg_queues->compute_index);
+		std::fflush(stdout);
+	}
+	if (FrameGen::Loaded() && fg_queues != nullptr && surface != nullptr) {
+		uint32_t family_count = 0;
+		physical_device.getQueueFamilyProperties(&family_count, nullptr);
+		std::vector<vk::QueueFamilyProperties> families(family_count);
+		physical_device.getQueueFamilyProperties(&family_count, families.data());
+
+		const auto allocated_in = [&](uint32_t family) -> uint32_t {
+			for (uint32_t i = 0; i < queue_create_count; i++) {
+				if (queue_create_infos[i].queueFamilyIndex == family) {
+					return queue_create_infos[i].queueCount;
+				}
+			}
+			return 0;
+		};
+		const auto has_free_queue = [&](uint32_t family) -> bool {
+			if (family >= family_count) {
+				return false;
+			}
+			const uint32_t used = allocated_in(family);
+			return used < families[family].queueCount && used < fg_priorities.size() &&
+			       (used > 0 || queue_create_count < queue_create_infos.size());
+		};
+		const auto alloc_queue = [&](uint32_t family, uint32_t& out_index) -> bool {
+			if (!has_free_queue(family)) {
+				return false;
+			}
+			for (uint32_t i = 0; i < queue_create_count; i++) {
+				if (queue_create_infos[i].queueFamilyIndex == family) {
+					out_index                              = queue_create_infos[i].queueCount;
+					queue_create_infos[i].queueCount      += 1;
+					queue_create_infos[i].pQueuePriorities = fg_priorities.data();
+					return true;
+				}
+			}
+			out_index                                               = 0;
+			queue_create_infos[queue_create_count].queueFamilyIndex = family;
+			queue_create_infos[queue_create_count].queueCount       = 1;
+			queue_create_infos[queue_create_count].pQueuePriorities = fg_priorities.data();
+			queue_create_count++;
+			return true;
+		};
+		const auto supports_present = [&](uint32_t family) -> bool {
+			vk::Bool32 supported = VK_FALSE;
+			return physical_device.getSurfaceSupportKHR(family, surface, &supported) ==
+			           vk::Result::eSuccess &&
+			       supported == VK_TRUE;
+		};
+
+		// 1) presentQueue: must support surface presentation. Prefer a graphics+compute family
+		// (e.g. NVIDIA family 0 with 16 queues -> eComposeOnPresentQueue), then compute or
+		// transfer present-capable families (e.g. AMD RDNA3 where family 0 has 1 queue and
+		// compute family has >=2 -> AMD falls back to eComposeOnGameQueue).
+		uint32_t chosen_present = static_cast<uint32_t>(-1);
+		if (has_free_queue(queue_family) && supports_present(queue_family)) {
+			chosen_present = queue_family;
+		}
+		for (int pass = 0; pass < 3 && chosen_present == static_cast<uint32_t>(-1); pass++) {
+			for (uint32_t f = 0; f < family_count; f++) {
+				if (!has_free_queue(f) || !supports_present(f)) {
+					continue;
+				}
+				const auto flags = families[f].queueFlags;
+				const bool match =
+				    (pass == 0 && (flags & vk::QueueFlagBits::eGraphics) &&
+				     (flags & vk::QueueFlagBits::eCompute)) ||
+				    (pass == 1 && (flags & vk::QueueFlagBits::eCompute)) ||
+				    (pass == 2 && (flags & vk::QueueFlagBits::eTransfer));
+				if (match) {
+					chosen_present = f;
+					break;
+				}
+			}
+		}
+		if (chosen_present != static_cast<uint32_t>(-1) &&
+		    alloc_queue(chosen_present, fg_queues->present_index)) {
+			fg_queues->present_family = chosen_present;
+		}
+
+		// 2) imageAcquireQueue: only submits empty (VK_NULL_HANDLE) wait/signal batches
+		// (FrameInterpolationSwapchainVK.cpp:1344), so any distinct free queue works.
+		uint32_t chosen_acquire = static_cast<uint32_t>(-1);
+		if (has_free_queue(queue_family)) {
+			chosen_acquire = queue_family;
+		} else {
+			for (uint32_t f = 0; f < family_count; f++) {
+				if (has_free_queue(f)) {
+					chosen_acquire = f;
+					break;
+				}
+			}
+		}
+		if (chosen_acquire != static_cast<uint32_t>(-1) &&
+		    alloc_queue(chosen_acquire, fg_queues->acquire_index)) {
+			fg_queues->acquire_family = chosen_acquire;
+		}
+
+		if (fg_queues->Valid()) {
+			std::printf("FG: queues present=family %u[%u] (%s) acquire=family %u[%u] (%s)\n",
+			            fg_queues->present_family, fg_queues->present_index,
+			            vk::to_string(families[fg_queues->present_family].queueFlags).c_str(),
+			            fg_queues->acquire_family, fg_queues->acquire_index,
+			            vk::to_string(families[fg_queues->acquire_family].queueFlags).c_str());
+			std::fflush(stdout);
+		} else {
+			std::printf("FG: not loaded: GPU does not expose 3 distinct Vulkan queues "
+			            "(game + present + acquire)\n");
+			std::fflush(stdout);
 		}
 	}
 
@@ -593,6 +819,13 @@ static vk::Device VulkanCreateDevice(GraphicContext& graphics,
 		pipeline_library.pNext    = supported_features2.pNext;
 		supported_features2.pNext = &pipeline_library;
 	}
+	const bool descriptor_buffer_extension =
+	    HasExtension(device_extensions, VK_EXT_DESCRIPTOR_BUFFER_EXTENSION_NAME);
+	vk::PhysicalDeviceDescriptorBufferFeaturesEXT supported_descriptor_buffer {};
+	if (descriptor_buffer_extension) {
+		supported_descriptor_buffer.pNext = supported_features2.pNext;
+		supported_features2.pNext         = &supported_descriptor_buffer;
+	}
 	const bool maintenance8_extension =
 	    HasExtension(device_extensions, VK_KHR_MAINTENANCE_8_EXTENSION_NAME);
 	vk::PhysicalDeviceMaintenance8FeaturesKHR maintenance8 {};
@@ -623,15 +856,17 @@ static vk::Device VulkanCreateDevice(GraphicContext& graphics,
 	// shaders may use (FSR 4: cooperative matrices and 8-bit floats; its INT8 variants: 8-bit
 	// integers and dot products). The extensions are only in the list when the card has them and
 	// FSR is on (WindowContext::CreateVulkan); the features are enabled below.
-	const bool fsr_features = Fsr::Loaded();
+	const bool fsr_features     = Fsr::Loaded();
+	const bool fg_features      = FrameGen::Loaded();
+	const bool amd_ffx_features = fsr_features || fg_features;
 	const bool fsr_cooperative_matrix_extension =
-	    fsr_features && HasExtension(device_extensions, VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME);
+	    amd_ffx_features && HasExtension(device_extensions, VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME);
 	const bool fsr_float8_extension =
-	    fsr_features && HasExtension(device_extensions, VK_EXT_SHADER_FLOAT8_EXTENSION_NAME);
+	    amd_ffx_features && HasExtension(device_extensions, VK_EXT_SHADER_FLOAT8_EXTENSION_NAME);
 	vk::PhysicalDeviceVulkan11Features             supported_features11 {};
 	vk::PhysicalDeviceCooperativeMatrixFeaturesKHR fsr_cooperative_matrix {};
 	vk::PhysicalDeviceShaderFloat8FeaturesEXT      fsr_float8 {};
-	if (fsr_features) {
+	if (amd_ffx_features) {
 		supported_features11.pNext = supported_features2.pNext;
 		supported_features2.pNext  = &supported_features11;
 	}
@@ -751,6 +986,56 @@ static vk::Device VulkanCreateDevice(GraphicContext& graphics,
 	LOGF("Vulkan graphics pipeline library: %s fast_linking=%s\n",
 	     graphics.pipeline_library_enabled ? "true" : "false",
 	     graphics.pipeline_library_fast_linking ? "true" : "false");
+	vk::PhysicalDeviceDescriptorBufferFeaturesEXT enabled_descriptor_buffer {};
+	if (descriptor_buffer_extension) {
+		vk::PhysicalDeviceDescriptorBufferPropertiesEXT db_props {};
+		vk::PhysicalDeviceProperties2                 db_props2 {};
+		db_props2.pNext = &db_props;
+		physical_device.getProperties2(&db_props2);
+		constexpr size_t MaxInlineDescriptorBytes = 64;
+		const size_t     ubo_size =
+		    std::max(db_props.uniformBufferDescriptorSize,
+		             db_props.robustUniformBufferDescriptorSize);
+		const size_t ssbo_size =
+		    std::max(db_props.storageBufferDescriptorSize,
+		             db_props.robustStorageBufferDescriptorSize);
+		const bool sizes_ok =
+		    db_props.samplerDescriptorSize > 0 &&
+		    db_props.samplerDescriptorSize <= MaxInlineDescriptorBytes &&
+		    db_props.sampledImageDescriptorSize > 0 &&
+		    db_props.sampledImageDescriptorSize <= MaxInlineDescriptorBytes &&
+		    db_props.storageImageDescriptorSize > 0 &&
+		    db_props.storageImageDescriptorSize <= MaxInlineDescriptorBytes &&
+		    ubo_size > 0 && ubo_size <= MaxInlineDescriptorBytes &&
+		    ssbo_size > 0 && ssbo_size <= MaxInlineDescriptorBytes &&
+		    db_props.descriptorBufferOffsetAlignment > 0;
+		const bool bindings_ok =
+		    db_props.combinedImageSamplerDescriptorSingleArray == VK_TRUE &&
+		    db_props.maxDescriptorBufferBindings >= 2 &&
+		    db_props.maxResourceDescriptorBufferBindings >= 2 &&
+		    db_props.maxSamplerDescriptorBufferBindings >= 2;
+		if (supported_descriptor_buffer.descriptorBuffer == VK_TRUE && sizes_ok && bindings_ok) {
+			graphics.descriptor_buffer_enabled = true;
+			graphics.descriptor_buffer_image_layout_ignored =
+			    supported_descriptor_buffer.descriptorBufferImageLayoutIgnored == VK_TRUE;
+			graphics.descriptor_buffer_properties       = db_props;
+			enabled_descriptor_buffer.descriptorBuffer  = VK_TRUE;
+			LOGF("Vulkan descriptor buffer: enabled align=%llu max_bindings=%u layout_ignored=%s "
+			     "sizes(ubo=%zu ssbo=%zu img=%zu stg=%zu smp=%zu)\n",
+			     static_cast<unsigned long long>(db_props.descriptorBufferOffsetAlignment),
+			     db_props.maxDescriptorBufferBindings,
+			     graphics.descriptor_buffer_image_layout_ignored ? "true" : "false",
+			     ubo_size, ssbo_size, db_props.sampledImageDescriptorSize,
+			     db_props.storageImageDescriptorSize, db_props.samplerDescriptorSize);
+		} else {
+			LOGF("Vulkan descriptor buffer: unsupported feature/properties "
+			     "(feature=%s single_array=%s max_bindings=%u sizes_ok=%s); "
+			     "falling back to push descriptors\n",
+			     supported_descriptor_buffer.descriptorBuffer == VK_TRUE ? "true" : "false",
+			     db_props.combinedImageSamplerDescriptorSingleArray == VK_TRUE ? "true" : "false",
+			     db_props.maxDescriptorBufferBindings, sizes_ok ? "true" : "false");
+		}
+	}
 	LOGF("Vulkan conditional rendering: %s\n",
 	     graphics.conditional_rendering_enabled ? "true" : "false");
 	graphics.attachment_feedback_loop_enabled =
@@ -864,7 +1149,7 @@ static vk::Device VulkanCreateDevice(GraphicContext& graphics,
 	// cannot see what this device turned on), so the device turns on every one of those the card has:
 	// FSR 4's cooperative matrices and 8-bit floats, the INT8 variants' 8-bit integers and dot
 	// products, 8- and 16-bit buffer access. Only what the card supports; none of it is required.
-	if (fsr_features) {
+	if (amd_ffx_features) {
 		features12.shaderFloat16         = supported_features12.shaderFloat16 == VK_TRUE ? VK_TRUE : features12.shaderFloat16;
 		device_features.shaderInt16      = supported_features2.features.shaderInt16;
 		features13.subgroupSizeControl   = supported_features13.subgroupSizeControl == VK_TRUE ? VK_TRUE : features13.subgroupSizeControl;
@@ -873,6 +1158,25 @@ static vk::Device VulkanCreateDevice(GraphicContext& graphics,
 		features12.uniformAndStorageBuffer8BitAccess = supported_features12.uniformAndStorageBuffer8BitAccess;
 		features11.uniformAndStorageBuffer16BitAccess = supported_features11.uniformAndStorageBuffer16BitAccess;
 		features13.shaderIntegerDotProduct = supported_features13.shaderIntegerDotProduct;
+	}
+	if (fg_features) {
+		// Required by GL_EXT_shader_image_load_formatted in FSR 3.1 frame interpolation shaders
+		// (frame-interpolation.md:46). Untouched when KYTY_FRAMEGEN_DIR is unset.
+		device_features.shaderStorageImageReadWithoutFormat =
+		    supported_features2.features.shaderStorageImageReadWithoutFormat;
+		std::printf("FG: device features: shaderStorageImageReadWithoutFormat %u shaderFloat16 %u "
+		            "shaderInt16 %u subgroupSizeControl %u computeFullSubgroups %u\n",
+		            static_cast<uint32_t>(device_features.shaderStorageImageReadWithoutFormat),
+		            static_cast<uint32_t>(features12.shaderFloat16),
+		            static_cast<uint32_t>(device_features.shaderInt16),
+		            static_cast<uint32_t>(features13.subgroupSizeControl),
+		            static_cast<uint32_t>(features13.computeFullSubgroups));
+		std::fflush(stdout);
+	}
+	if (Dlssg::Loaded()) {
+		Dlssg::EnableDeviceFeatures(supported_features12, supported_features13, features12, features13);
+	}
+	if (amd_ffx_features) {
 		// Robust cooperative-matrix loads are not asked for (AMD's shaders stay within their buffers).
 		fsr_cooperative_matrix.cooperativeMatrixRobustBufferAccess = VK_FALSE;
 		if (!fsr_cooperative_matrix_extension) {
@@ -978,6 +1282,10 @@ static vk::Device VulkanCreateDevice(GraphicContext& graphics,
 	if (graphics.pipeline_library_enabled) {
 		pipeline_library.pNext = const_cast<void*>(create_info.pNext);
 		create_info.pNext      = &pipeline_library;
+	}
+	if (graphics.descriptor_buffer_enabled) {
+		enabled_descriptor_buffer.pNext = const_cast<void*>(create_info.pNext);
+		create_info.pNext               = &enabled_descriptor_buffer;
 	}
 	if (graphics.maximal_reconvergence_enabled) {
 		uniform_control_flow.pNext  = const_cast<void*>(create_info.pNext);
@@ -1355,6 +1663,10 @@ void WindowContext::CreateVulkan() {
 	// KYTY_AFTERMATH=1: Aftermath watches the device created below (see aftermath.h).
 	Aftermath::EnableCrashDumps();
 
+	// NVIDIA DLSS Frame Generation (KYTY_DLSSG=1): must load unlocker (if set) and call slInit
+	// BEFORE any Vulkan call (ProgrammingGuideManualHooking.md:92, mfg_install.md:51-52).
+	Dlssg::Load();
+
 	auto get_instance_proc_addr =
 	    reinterpret_cast<PFN_vkGetInstanceProcAddr>(SDL_Vulkan_GetVkGetInstanceProcAddr());
 	if (get_instance_proc_addr == nullptr) {
@@ -1366,10 +1678,20 @@ void WindowContext::CreateVulkan() {
 	Dlss::Load();
 	// AMD FSR (KYTY_FSR_DIR): AMD's signed runtime, loaded here; it needs no instance extension.
 	Fsr::Load();
+	// AMD FSR Frame Generation (KYTY_FRAMEGEN_DIR): signed SDK 2.4.0 runtime (skipped if KYTY_DLSSG=1).
+	FrameGen::Load();
 
 	VulkanExtensions r;
 	VulkanGetExtensions(r);
 	Dlss::AppendExtensions(r.required_extensions, r.available_extensions, false);
+	if (Dlssg::Loaded()) {
+		for (const char* ext: Dlssg::InstanceExtensions()) {
+			if (HasExtension(r.available_extensions, ext) &&
+			    !HasExtension(r.required_extensions, ext)) {
+				r.required_extensions.push_back(ext);
+			}
+		}
+	}
 	VulkanCheckInstanceVersion();
 
 	vk::ApplicationInfo app_info {};
@@ -1475,16 +1797,17 @@ void WindowContext::CreateVulkan() {
 	}
 
 	vk::SurfaceKHR::CType native_surface = VK_NULL_HANDLE;
-	if (!SDL_Vulkan_CreateSurface(window, static_cast<vk::Instance::CType>(graphic_ctx.instance),
-	                              nullptr, &native_surface)) {
+	if (!CreateWindowSurface(window, graphic_ctx.instance, &native_surface)) {
 		EXIT("Could not create a Vulkan surface");
 	}
 	surface = native_surface;
 
 	// The extensions DLSS (NGX) asked for, to start again without them if the device is refused.
 	std::vector<const char*> dlss_device_extensions;
-	// The same for the extensions turned on for AMD FSR.
+	// The same for the extensions turned on for AMD FSR, AMD Frame Generation, and NVIDIA DLSS-G.
 	std::vector<const char*> fsr_device_extensions;
+	std::vector<const char*> fg_device_extensions;
+	std::vector<const char*> dlssg_device_extensions;
 	std::vector<const char*> device_extensions = {
 	    VK_KHR_SWAPCHAIN_EXTENSION_NAME, VK_EXT_DEPTH_CLIP_CONTROL_EXTENSION_NAME,
 	    VK_EXT_IMAGE_VIEW_MIN_LOD_EXTENSION_NAME, VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME,
@@ -1526,6 +1849,9 @@ void WindowContext::CreateVulkan() {
 	const auto& device_properties = graphic_ctx.GetPhysicalDeviceProperties();
 
 	LOGF("Select device: %s\n", device_properties.deviceName.data());
+	if (Dlssg::Loaded()) {
+		(void)Dlssg::CheckAdapter(graphic_ctx.physical_device);
+	}
 
 	const vk::PhysicalDeviceImageFormatInfo2 block_texel_view_info {
 	    .format = vk::Format::eBc1RgbaUnormBlock,
@@ -1554,7 +1880,16 @@ void WindowContext::CreateVulkan() {
 		// AMD FSR (only when AMD's runtime loaded): AMD's runtime picks FSR 4 from the card's
 		// extension list, and FSR 4's shaders use cooperative matrices and 8-bit floats, so the
 		// device turns those extensions on when the card has them (features: VulkanCreateDevice).
-		if (Fsr::Loaded()) {
+		if (Dlssg::Loaded()) {
+			for (const char* extension: Dlssg::DeviceExtensions()) {
+				if (HasExtension(available_extensions, extension) &&
+				    !HasExtension(device_extensions, extension)) {
+					device_extensions.push_back(extension);
+					dlssg_device_extensions.push_back(extension);
+				}
+			}
+		}
+		if (Fsr::Loaded() || FrameGen::Loaded()) {
 			for (const auto* extension:
 			     {VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME, VK_EXT_SHADER_FLOAT8_EXTENSION_NAME}) {
 				if (HasExtension(available_extensions, extension) &&
@@ -1562,6 +1897,15 @@ void WindowContext::CreateVulkan() {
 					device_extensions.push_back(extension);
 					fsr_device_extensions.push_back(extension);
 				}
+			}
+		}
+		if (FrameGen::Loaded()) {
+			// Optional HDR metadata passthrough for FrameInterpolationSwapChainVK
+			// (FrameInterpolationSwapchainVK.cpp:619, 1714). Untouched when FG is off.
+			if (HasExtension(available_extensions, VK_EXT_HDR_METADATA_EXTENSION_NAME) &&
+			    !HasExtension(device_extensions, VK_EXT_HDR_METADATA_EXTENSION_NAME)) {
+				device_extensions.push_back(VK_EXT_HDR_METADATA_EXTENSION_NAME);
+				fg_device_extensions.push_back(VK_EXT_HDR_METADATA_EXTENSION_NAME);
 			}
 		}
 		if (HasExtension(available_extensions, VK_EXT_MEMORY_BUDGET_EXTENSION_NAME)) {
@@ -1666,9 +2010,36 @@ void WindowContext::CreateVulkan() {
 				    VK_EXT_ATTACHMENT_FEEDBACK_LOOP_DYNAMIC_STATE_EXTENSION_NAME);
 			}
 		}
+		// KYTY_DESCRIPTOR_BUFFER=1: replace game push descriptors / descriptor sets with
+		// VK_EXT_descriptor_buffer (default OFF).
+		if (const char* db_env = KYTY_GETENV("KYTY_DESCRIPTOR_BUFFER");
+		    db_env != nullptr && db_env[0] != '\0' && std::strcmp(db_env, "0") != 0) {
+			if (HasExtension(available_extensions, VK_EXT_DESCRIPTOR_BUFFER_EXTENSION_NAME)) {
+				device_extensions.push_back(VK_EXT_DESCRIPTOR_BUFFER_EXTENSION_NAME);
+			} else {
+				LOGF("Vulkan descriptor buffer: VK_EXT_descriptor_buffer not available; "
+				     "falling back to push descriptors\n");
+			}
+		}
 	}
 
-	graphic_ctx.device = VulkanCreateDevice(graphic_ctx, device_extensions);
+	FrameGenQueuePlan fg_queue_plan {};
+	Dlssg::QueuePlan  dlssg_queue_plan {};
+	graphic_ctx.device = VulkanCreateDevice(graphic_ctx, surface, device_extensions, &fg_queue_plan,
+	                                        &dlssg_queue_plan);
+	if (graphic_ctx.device == nullptr && Dlssg::Loaded()) {
+		std::printf("DLSSG: not loaded: the video driver refused the device with Streamline's "
+		            "extensions/queues\n");
+		std::fflush(stdout);
+		std::erase_if(device_extensions, [&](const char* name) {
+			return std::find(dlssg_device_extensions.begin(), dlssg_device_extensions.end(), name) !=
+			       dlssg_device_extensions.end();
+		});
+		Dlssg::Shutdown();
+		dlssg_queue_plan   = {};
+		graphic_ctx.device = VulkanCreateDevice(graphic_ctx, surface, device_extensions,
+		                                        &fg_queue_plan, &dlssg_queue_plan);
+	}
 	if (graphic_ctx.device == nullptr && !dlss_device_extensions.empty()) {
 		// The device was refused with NGX's extensions (the address-space warm-up did not take on
 		// this PC): the game still starts, with the usual upscale instead of DLSS.
@@ -1680,7 +2051,22 @@ void WindowContext::CreateVulkan() {
 			       dlss_device_extensions.end();
 		});
 		Dlss::Shutdown();
-		graphic_ctx.device = VulkanCreateDevice(graphic_ctx, device_extensions);
+		graphic_ctx.device = VulkanCreateDevice(graphic_ctx, surface, device_extensions,
+		                                        &fg_queue_plan, &dlssg_queue_plan);
+	}
+	if (graphic_ctx.device == nullptr && FrameGen::Loaded()) {
+		// The device was refused with what was turned on for AMD frame generation: the game still
+		// starts on the normal swapchain without FG.
+		std::printf("FG: not loaded: the video driver refused the device with the features/queues "
+		            "for AMD's frame generation\n");
+		std::fflush(stdout);
+		std::erase_if(device_extensions, [&](const char* name) {
+			return std::find(fg_device_extensions.begin(), fg_device_extensions.end(), name) !=
+			       fg_device_extensions.end();
+		});
+		FrameGen::Shutdown();
+		fg_queue_plan      = {};
+		graphic_ctx.device = VulkanCreateDevice(graphic_ctx, surface, device_extensions, &fg_queue_plan);
 	}
 	if (graphic_ctx.device == nullptr && Fsr::Loaded()) {
 		// The device was refused with what was turned on for AMD's runtime: the game still starts,
@@ -1693,7 +2079,7 @@ void WindowContext::CreateVulkan() {
 			       fsr_device_extensions.end();
 		});
 		Fsr::Shutdown();
-		graphic_ctx.device = VulkanCreateDevice(graphic_ctx, device_extensions);
+		graphic_ctx.device = VulkanCreateDevice(graphic_ctx, surface, device_extensions, &fg_queue_plan);
 	}
 	if (graphic_ctx.device == nullptr) {
 		EXIT("Could not create device");
@@ -1703,7 +2089,27 @@ void WindowContext::CreateVulkan() {
 	EXIT_IF(graphic_ctx.queue == nullptr);
 	Dlss::Init(graphic_ctx, VULKAN_HPP_DEFAULT_DISPATCHER.vkGetInstanceProcAddr,
 	           VULKAN_HPP_DEFAULT_DISPATCHER.vkGetDeviceProcAddr);
+	// Streamline finds the game window through the surface it created, and its surface hook works
+	// only after Init (slSetVulkanInfo): the startup surface is SDL's, made again here through it.
+	if (Dlssg::Loaded() && Dlssg::Init(graphic_ctx, dlssg_queue_plan)) {
+		RecreateSurface();
+		RefreshSurfaceCapabilities();
+	}
 	Fsr::Init(graphic_ctx, VULKAN_HPP_DEFAULT_DISPATCHER.vkGetDeviceProcAddr);
+	if (FrameGen::Loaded()) {
+		if (fg_queue_plan.Valid()) {
+			FrameGen::QueueHandles fg_queues {};
+			fg_queues.present_family = fg_queue_plan.present_family;
+			fg_queues.acquire_family = fg_queue_plan.acquire_family;
+			graphic_ctx.device.getQueue(fg_queue_plan.present_family, fg_queue_plan.present_index,
+			                            &fg_queues.present_queue);
+			graphic_ctx.device.getQueue(fg_queue_plan.acquire_family, fg_queue_plan.acquire_index,
+			                            &fg_queues.acquire_queue);
+			FrameGen::Init(graphic_ctx, VULKAN_HPP_DEFAULT_DISPATCHER.vkGetDeviceProcAddr, fg_queues);
+		} else {
+			FrameGen::Shutdown();
+		}
+	}
 	if (graphic_ctx.readback_family != static_cast<uint32_t>(-1)) {
 		graphic_ctx.device.getQueue(graphic_ctx.readback_family, 0, &graphic_ctx.readback_queue);
 		EXIT_IF(graphic_ctx.readback_queue == nullptr);
@@ -1742,12 +2148,13 @@ void WindowContext::RefreshSurfaceCapabilities() {
 void WindowContext::RecreateSurface() {
 	EXIT_IF(window == nullptr || graphic_ctx.instance == nullptr);
 	if (surface != nullptr) {
-		graphic_ctx.instance.destroySurfaceKHR(surface, nullptr);
+		if (!Dlssg::DestroySurface(static_cast<VkInstance>(graphic_ctx.instance), static_cast<VkSurfaceKHR>(surface))) {
+			graphic_ctx.instance.destroySurfaceKHR(surface, nullptr);
+		}
 		surface = nullptr;
 	}
 	vk::SurfaceKHR::CType native_surface = VK_NULL_HANDLE;
-	if (!SDL_Vulkan_CreateSurface(window, static_cast<vk::Instance::CType>(graphic_ctx.instance),
-	                              nullptr, &native_surface)) {
+	if (!CreateWindowSurface(window, graphic_ctx.instance, &native_surface)) {
 		EXIT("Could not recreate the Vulkan surface: %s\n", SDL_GetError());
 	}
 	surface = native_surface;
@@ -1762,7 +2169,9 @@ WindowContext::~WindowContext() {
 	if (graphic_ctx.device != nullptr) {
 		RequireVulkanSuccess(graphic_ctx.device.waitIdle(), "wait for Vulkan device shutdown");
 		Dlss::Shutdown();
+		Dlssg::Shutdown();
 		Fsr::Shutdown();
+		FrameGen::Shutdown();
 		graphic_ctx.DestroyAllocator();
 		graphic_ctx.device.destroy(nullptr);
 		graphic_ctx.device = nullptr;

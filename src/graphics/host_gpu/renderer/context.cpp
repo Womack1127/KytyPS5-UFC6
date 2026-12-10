@@ -115,6 +115,9 @@ vk::CommandBuffer CommandBuffer::HandleForFullBarrier() const {
 	m_compute_access_pending = false;
 	m_indirect_visible       = false;
 	ResetChainDeps();
+	// Conservatively force re-binding descriptor buffers + offsets after any full barrier /
+	// helper pass synchronization point.
+	m_graphics_state.db_bound_cmd = VK_NULL_HANDLE;
 	return m_buffer;
 }
 

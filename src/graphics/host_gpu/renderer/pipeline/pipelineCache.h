@@ -162,6 +162,30 @@ public:
 	// layouts may use): the precompile replay may queue the journal's compute pipelines now.
 	void OnContextReady();
 
+	// KYTY_DESCRIPTOR_BUFFER: cached layout size and per-binding byte offsets queried once
+	// at layout creation so CommitBindings never calls vkGetDescriptorSetLayout* per draw.
+	struct DescriptorBufferSetLayout {
+		static constexpr uint32_t InlineBindings = 32;
+		vk::DeviceSize                             size         = 0;
+		vk::DeviceSize                             aligned_size = 0;
+		std::array<vk::DeviceSize, InlineBindings> offsets {};
+		std::vector<std::pair<uint32_t, vk::DeviceSize>> extra_offsets;
+
+		DescriptorBufferSetLayout() { offsets.fill(UINT64_MAX); }
+
+		[[nodiscard]] vk::DeviceSize BindingOffset(uint32_t binding) const noexcept {
+			if (binding < InlineBindings) {
+				return offsets[binding];
+			}
+			for (const auto& [b, off]: extra_offsets) {
+				if (b == binding) {
+					return off;
+				}
+			}
+			return UINT64_MAX;
+		}
+	};
+
 	struct Pipeline {
 		vk::PipelineLayout      pipeline_layout       = nullptr;
 		vk::Pipeline            pipeline              = nullptr;
@@ -176,8 +200,11 @@ public:
 		vk::ShaderStageFlags    push_constant_stages {};
 		// Fast-linked from pipeline libraries, with a link-time-optimized link still to swap in.
 		bool                    optimize_pending      = false;
-		// Samples bindless images: descriptor set 1 is the bindless table.
+		// Samples bindless images: descriptor set 2 is the bindless table.
 		bool                    uses_bindless         = false;
+		// KYTY_DESCRIPTOR_BUFFER: per-set layout sizes and binding offsets.
+		DescriptorBufferSetLayout db_set0_layout;
+		DescriptorBufferSetLayout db_set1_layout;
 	};
 
 	struct GraphicsPrograms {

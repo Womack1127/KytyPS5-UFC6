@@ -30,7 +30,7 @@ using namespace Gdiplus;
 
 #define APP_TITLE L"UFC 6"
 #ifdef UFC6_PUBLIC
-#define APP_VER   L"v1.2"
+#define APP_VER   L"v1.3"
 #define APP_BUILD L"public"
 #else
 #define APP_VER   L"v10"
@@ -212,6 +212,25 @@ static void LoadHeroArt(const wchar_t *gameDir)
     }
 }
 
+/* Parsectagon overlay (thyaguster, GPL-2.0), shipped beside the engine with his OK: credit + logo.
+   Shown when its files sit in the run folder; the logo is parsectagon.png beside the launcher. */
+static Image *g_ptgImg = NULL;
+static int g_ptgLoaded = 0;
+static Image *PtgLogo(void)
+{
+    if (g_ptgLoaded) return g_ptgImg;
+    g_ptgLoaded = 1;
+    wchar_t path[MAX_PATH];
+    if (!GetModuleFileNameW(NULL, path, MAX_PATH)) return NULL;
+    wchar_t *sl = wcsrchr(path, L'\\');
+    if (!sl) return NULL;
+    lstrcpyW(sl + 1, L"parsectagon.png");
+    if (GetFileAttributesW(path) == INVALID_FILE_ATTRIBUTES) return NULL;
+    g_ptgImg = Image::FromFile(path);
+    if (g_ptgImg && g_ptgImg->GetLastStatus() != Ok) { delete g_ptgImg; g_ptgImg = NULL; }
+    return g_ptgImg;
+}
+
 /* ---- application state */
 static Snap g_s;
 static int g_page = PAGE_PLAY, g_setTab = LTAB_DISPLAY, g_advOpen = 0;
@@ -247,7 +266,8 @@ enum {
     H_LTOG, H_LSEG, H_LSLIDER, H_LANG_MENU, H_GPU_MENU,
     H_COLOR_SWATCH, H_COLOR_PICK, H_NAME_BOX,
     H_BROWSE_PATH, H_DETECT_PATHS, H_ADV_TOGGLE,
-    H_X20_TEST, H_X20_LOG, H_CHEATS_FOLDER, H_REPORT
+    H_X20_TEST, H_X20_LOG, H_CHEATS_FOLDER, H_REPORT, H_AUTO, H_PTG_LOBBY, H_PTG_SOURCE,
+    H_NVFG_SL, H_NVFG_UNLOCK, H_NVFG_DIR
 };
 static int g_cheatsOpen = 0;   /* the sidebar's Cheats folder starts closed */
 
@@ -285,7 +305,7 @@ static void RefreshPaths(void)
         for (int i = 0; i < NLPATHS; i++) g_pstat.itemOk[i] = 1;
         wcscpy(g_pstat.itemMsg[LPATH_RUN], L"Ready (kyty_emulator.exe)");
         wcscpy(g_pstat.itemMsg[LPATH_GAME], L"Ready (eboot.bin found)");
-        wcscpy(g_pstat.itemMsg[LPATH_DLSS], g_lv[LO_PRO] ? L"Ready" : L"Not needed (PS5 Pro is Off)");
+        wcscpy(g_pstat.itemMsg[LPATH_DLSS], g_lv[LO_PRO] == 2 ? L"Ready (AMD FSR)" : g_lv[LO_PRO] ? L"Ready" : L"Not needed (PS5 Pro is Off)");
         wcscpy(g_pstat.itemMsg[LPATH_SHADERS], g_lv[LO_TUNED] ? L"Ready" : L"Not needed (Optimized shaders is Off)");
         wcscpy(g_pstat.itemMsg[LPATH_X20], L"Ready");
         if (!g_lv[LO_PRO]) g_pstat.itemOk[LPATH_DLSS] = 2;
@@ -548,6 +568,23 @@ static void PagePlay(int x, int y0, int w)
 
     y += ch + S(16);
 
+    /* 4b. Parsectagon online overlay (only when its files are installed beside the engine) */
+    wchar_t ptgFile[MAX_PATH];
+    _snwprintf(ptgFile, MAX_PATH, L"%s\\ufc6_menu_layer.json", g_cfg.runDir); ptgFile[MAX_PATH - 1] = 0;
+    if (g_demo || GetFileAttributesW(ptgFile) != INVALID_FILE_ATTRIBUTES) {
+        int oh = S(84), lg = S(56);
+        Box(x, y, w, oh, S(10), SURF, LINE);
+        if (Image *logo = PtgLogo())
+            g_g->DrawImage(logo, (REAL)(x + S(16)), (REAL)(y + (oh - lg) / 2), (REAL)lg, (REAL)lg);
+        int tx = x + S(16) + lg + S(14), bw = S(132), tw = w - (tx - x) - 2 * bw - S(40);
+        Text(F_NAME, TXT, tx, y + S(14), tw, S(24), L"Parsectagon Online", 0);
+        Text(F_SMALL, TXT2, tx, y + S(40), tw, S(34),
+             L"Casual, Ranked and Championship lobbies. Press F10 in game. Overlay by thyaguster.", DT_WORDBREAK);
+        Button(x + w - S(16) - bw, y + (oh - S(32)) / 2, bw, S(32), L"Credits & source", 1, H_PTG_SOURCE, 0);
+        Button(x + w - S(24) - 2 * bw, y + (oh - S(32)) / 2, bw, S(32), L"Online lobby", 3, H_PTG_LOBBY, 0);
+        y += oh + S(16);
+    }
+
     /* 5. Quick settings shortcuts row */
     int qh = S(54);
     Box(x, y, w, qh, S(10), SURF, LINE);
@@ -590,13 +627,15 @@ static void DrawSettingRow(int optIdx, int x, int &y, int w)
     int locked = 0;
     const wchar_t *lockNote = NULL;
     if (optIdx == LO_WINSIZE && !g_lv[LO_WINDOW]) { locked = 1; lockNote = L"Active only in Windowed mode."; }
-    if (optIdx == LO_RES && (g_lv[LO_PRO] || g_lv[LO_OUTPUT])) {
+    if (optIdx == LO_RES && g_lv[LO_PRO]) {
         locked = 1;
-        lockNote = g_lv[LO_PRO] ? L"Controlled by PS5 Pro DLSS quality mode." : L"Locked to 1.0x by 1440p native output.";
+        lockNote = L"Set by DLSS quality (PS5 Pro).";
     }
-    if (optIdx == LO_DLSS && !g_lv[LO_PRO]) { locked = 1; lockNote = L"Enable PS5 Pro + DLSS above to choose DLSS quality."; }
+    if (optIdx == LO_DLSS && !g_lv[LO_PRO]) { locked = 1; lockNote = L"Turn on PS5 Pro above to choose upscaler quality."; }
+    if (optIdx == LO_FG && !g_lv[LO_PRO]) { locked = 1; lockNote = L"Turn on PS5 Pro above to use frame generation."; }
+    int nvfg = optIdx == LO_FG && g_lv[LO_FG] == 2 && !locked;
 
-    int h = S(o->kind == LK_COLOR ? 92 : 70);
+    int h = S(o->kind == LK_COLOR ? 92 : nvfg ? 166 : 70);
     int isRowToggle = (o->kind == LK_TOGGLE || o->kind == LK_TOGGLE_INV) && !locked;
     int over = isRowToggle && Over(H_LTOG, optIdx, 0);
     Box(x, y, w, h, S(8), over ? SURF2 : SURF, over ? LINE2 : LINE);
@@ -622,15 +661,15 @@ static void DrawSettingRow(int optIdx, int x, int &y, int w)
         Text(F_SMALLB, dispOn ? OK : TXT3, xr - S(86), y + S(24), S(38), S(22), dispOn ? L"On" : L"Off", DT_RIGHT);
         if (!locked) AddHot(x, y, w, h, H_LTOG, optIdx, 0);
     } else if (optIdx == LO_PRO) {
-        /* Special: Off | PS5 Pro + DLSS | FSR 3 (coming) [disabled] */
+        /* Special: Off | PS5 Pro + DLSS | PS5 Pro + FSR */
         int sw1 = S(64), sw2 = S(126), sw3 = S(112), totalW = sw1 + sw2 + sw3 + S(4);
         int sx0 = xr - totalW, sy = y + S(20), sh = S(30);
         Box(sx0, sy, totalW, sh, S(7), BG0, LINE);
-        const wchar_t *labs[3] = { L"Off", L"PS5 Pro + DLSS", L"FSR 3 (coming)" };
+        const wchar_t *labs[3] = { L"Off", L"PS5 Pro + DLSS", L"PS5 Pro + FSR" };
         int ws[3] = { sw1, sw2, sw3 };
         int cx = sx0 + S(2);
         for (int i = 0; i < 3; i++) {
-            int dis = (i == 2);
+            int dis = 0;
             int sel = (!dis && g_lv[LO_PRO] == i);
             if (sel) FillRR((float)cx, (float)(sy + S(2)), (float)ws[i], (float)(sh - S(4)), (float)S(5), SURF3);
             else if (!dis && Over(H_LSEG, LO_PRO, i)) FillRR((float)cx, (float)(sy + S(2)), (float)ws[i], (float)(sh - S(4)), (float)S(5), SURF2);
@@ -639,9 +678,15 @@ static void DrawSettingRow(int optIdx, int x, int &y, int w)
             cx += ws[i];
         }
     } else if (o->kind == LK_SEG) {
-        int segw = o->nvals >= 5 ? S(64) : o->nvals == 4 ? S(72) : o->nvals == 3 ? S(82) : S(98);
+        int segw = o->nvals > 9 ? S(50) : o->nvals > 5 ? S(56) : o->nvals == 5 ? S(64) : o->nvals == 4 ? S(72) : o->nvals == 3 ? S(82) : S(98);
         int cw = o->nvals * segw + S(4);
-        Segmented(xr - cw, y + S(20), (const wchar_t **)o->vals, o->nvals, g_lv[optIdx], segw, H_LSEG, optIdx, locked);
+        const wchar_t **items = (const wchar_t **)o->vals;
+        static wchar_t resLab[11][16]; static const wchar_t *resPtr[11];
+        if (optIdx == LO_RES) {   /* the 3D height of each step at the chosen output */
+            for (int i = 0; i < o->nvals && i < 11; i++) { LaunchResLabel(i, g_lv[LO_OUTPUT], resLab[i], 16); resPtr[i] = resLab[i]; }
+            items = resPtr;
+        }
+        Segmented(xr - cw, y + S(20), items, o->nvals, g_lv[optIdx], segw, H_LSEG, optIdx, locked);
     } else if (o->kind == LK_SLIDER) {
         int val = g_lv[optIdx];
         int sw = S(200), sx = xr - S(58) - sw, cy = y + S(35), th = S(5);
@@ -695,6 +740,23 @@ static void DrawSettingRow(int optIdx, int x, int &y, int w)
         }
         Button(cx + S(4), cy - S(3), customW, S(28), L"Custom...", 1, H_COLOR_PICK, 0);
     }
+    if (nvfg) {
+        /* NVIDIA DLSS frame generation: NVIDIA's Streamline files go in the dlss folder (players get them
+           from NVIDIA); RTX 20/30 also need MFG Unlocker by dashdogy. Neither ships with this release. */
+        wchar_t miss[160], line[260]; int unl = 0;
+        int nmiss = LaunchNvFgStatus(&g_cfg, miss, 160, &unl);
+        if (nmiss) _snwprintf(line, 260, L"Missing in the dlss folder: %s. Get them from NVIDIA's Streamline SDK (bin\\x64).", miss);
+        else wcscpy(line, L"NVIDIA frame generation files found in the dlss folder.");
+        line[259] = 0;
+        Text(F_SMALL, nmiss ? WARN : OK, tx, y + S(64), w - S(32), S(20), line, 0);
+        Text(F_SMALL, unl ? OK : TXT2, tx, y + S(86), w - S(32), S(20),
+             unl ? L"MFG Unlocker found: RTX 20/30 path on (experimental; turn on Hardware-accelerated GPU scheduling)."
+                 : L"RTX 40/50 need nothing more. RTX 20/30 (experimental): add MFGUnlocker.dll to the dlss folder.", 0);
+        int bw = S(170), by = y + S(118);
+        Button(tx, by, bw, S(32), L"Get Streamline (NVIDIA)", 1, H_NVFG_SL, 0);
+        Button(tx + bw + S(10), by, bw, S(32), L"Get MFG Unlocker", 1, H_NVFG_UNLOCK, 0);
+        Button(tx + 2 * (bw + S(10)), by, bw, S(32), L"Open dlss folder", 1, H_NVFG_DIR, 0);
+    }
     y += h + S(8);
 }
 
@@ -711,10 +773,11 @@ static void PageSettings(int x, int y0, int w)
         int ph = S(78);
         Box(x, ly, w, ph, S(10), SURF, LINE);
         Text(F_NAME, TXT, x + S(16), ly + S(12), S(220), S(22), L"Graphics preset", 0);
-        Text(F_BODY, TXT2, x + S(16), ly + S(38), w - S(420), S(20), L"Sets upscaling, output, shadows, crowd, and post-processing together.", 0);
+        Text(F_BODY, TXT2, x + S(16), ly + S(38), w - S(600), S(20), L"Quality options in one click.", 0);
         int curPre = LaunchDetectPreset(g_lv);
         int segw = S(74), cw = NLPRESETS * segw + S(4);
         Segmented(x + w - S(16) - cw, ly + S(24), LPRESET_NAME, NLPRESETS, curPre, segw, H_PRESET, 0);
+        Button(x + w - S(16) - cw - S(160), ly + S(24), S(148), S(32), L"Auto for my PC...", 1, H_AUTO, 0);
         ly += ph + S(12);
     }
 
@@ -741,7 +804,7 @@ static void PageSettings(int x, int y0, int w)
         ly += S(32);
 
         static const wchar_t *PLAB[4] = {
-            L"Emulator run folder", L"Game folder (UFC 6)", L"DLSS folder (PS5 Pro)", L"Optimized shaders folder"
+            L"Emulator run folder", L"Game folder (UFC 6)", L"Upscaler folder (PS5 Pro)", L"Optimized shaders folder"
         };
         const wchar_t *pvals[4] = { g_cfg.runDir, g_cfg.gameDir, g_cfg.dlssDir, g_cfg.shaderDir };
         for (int i = 0; i < 4; i++) {
@@ -1462,6 +1525,7 @@ static void DemoData(void)
     }
     for (int i = 0; i < NMOVES; i++) { g_s.level[i] = (i * 7 + i / 3) % 6; g_s.xp[i] = i * 13 % 900; }
     LaunchApplyPreset(LPRE_HIGH, g_lv, 0);
+    g_lv[LO_PRO] = 1; g_lv[LO_FG] = 2;   /* demo shows the NVIDIA frame generation setup */
     wcscpy(g_cfg.runDir, L"C:\\Users\\Demo\\kyty-ufc6\\run");
     wcscpy(g_cfg.gameDir, L"<games>\\UFC 6");
     wcscpy(g_cfg.dlssDir, L"C:\\Users\\Demo\\PORTHEON-5.1.1\\games\\UFC6\\novo\\dlss");
@@ -1514,6 +1578,7 @@ static int MoneyAt(int x, int sx, int sw)
 }
 
 static void MakeReport(int ask);
+static void AutoForPc(void);
 
 static void GoPage(int p)
 {
@@ -1536,6 +1601,7 @@ static void Click(const Hot &h, int x)
     case H_GOTO_CHEATS: GoPage(0); break;
     case H_STAB:       g_setTab = h.a; g_scroll = 0; break;
     case H_PRESET:     if (h.b < 4) { LaunchApplyPreset(h.b, g_lv, !g_demo); RefreshPaths(); } break;
+    case H_AUTO:       AutoForPc(); break;
     case H_RESTORE_TAB:
         LaunchRestoreTabDefaults(h.a, g_lv, &g_cfg, !g_demo);
         if (!g_demo && !g_ro && !g_scriptMode && !g_lv[LO_X20]) X20Stop();
@@ -1639,7 +1705,54 @@ static void Click(const Hot &h, int x)
         if (g_demo) break;
         MakeReport(1);
         break; }
+    case H_PTG_LOBBY:  ShellExecuteW(g_wnd, L"open", L"https://parsectagon.cc/", NULL, NULL, SW_SHOWNORMAL); break;
+    case H_PTG_SOURCE: ShellExecuteW(g_wnd, L"open", L"https://github.com/thyaguster/ufc6-parsectagon-overlay", NULL, NULL, SW_SHOWNORMAL); break;
+    case H_NVFG_SL:     ShellExecuteW(g_wnd, L"open", L"https://github.com/NVIDIA-RTX/Streamline/releases/latest", NULL, NULL, SW_SHOWNORMAL); break;
+    case H_NVFG_UNLOCK: ShellExecuteW(g_wnd, L"open", L"https://github.com/dashdogy/MFG-Unlocker/releases/latest", NULL, NULL, SW_SHOWNORMAL); break;
+    case H_NVFG_DIR:
+        if (g_demo || !g_cfg.dlssDir[0]) break;
+        CreateDirectoryW(g_cfg.dlssDir, NULL);
+        ShellExecuteW(g_wnd, L"open", g_cfg.dlssDir, NULL, NULL, SW_SHOWNORMAL);
+        break;
     }
+}
+
+/* "Auto for my PC": reads the PC, shows what it found and every change, applies only on Yes. */
+static void OptText(int i, const int *v, wchar_t *b, int n)
+{
+    const LaunchOpt *o = &LOPTS[i];
+    if (i == LO_RES) LaunchResLabel(v[i], v[LO_OUTPUT], b, n);
+    else if (o->kind == LK_SEG) lstrcpynW(b, o->vals[v[i]], n);
+    else if (o->kind == LK_TOGGLE_INV) lstrcpynW(b, v[i] ? L"Off" : L"On", n);
+    else lstrcpynW(b, v[i] ? L"On" : L"Off", n);
+}
+static void AutoForPc(void)
+{
+    LaunchPc pc; LaunchDetectPc(g_lv, &g_cfg, &pc);
+    int a[NLOPTS]; memcpy(a, g_lv, sizeof a);
+    LaunchAutoSettings(&pc, a);
+    static wchar_t msg[4096];
+    int k = _snwprintf(msg, 4096, L"This PC:\n  %s, %d MB video memory%s\n  %d CPU threads, %d GB RAM, screen %dx%d\n\n",
+                       pc.gpu[0] ? pc.gpu : L"graphics card not found", pc.vramMb, pc.dlss ? L", DLSS" : L"",
+                       pc.threads, pc.ramGb, pc.monW, pc.monH);
+    int changes = 0;
+    for (int i = 0; i < NLOPTS && k > 0 && k < 3800; i++) {
+        if (a[i] == g_lv[i] && !(i == LO_RES && a[LO_OUTPUT] != g_lv[LO_OUTPUT])) continue;
+        if (i == LO_DLSS && !a[LO_PRO]) continue;
+        if (i == LO_RES && a[LO_PRO]) continue;            /* DLSS sets the 3D size */
+        if (i == LO_WINSIZE && !a[LO_WINDOW]) continue;
+        wchar_t was[32], now[32]; OptText(i, g_lv, was, 32); OptText(i, a, now, 32);
+        if (!wcscmp(was, now)) continue;
+        k += _snwprintf(msg + k, 4096 - k, L"  %s: %s  \x2192  %s\n", LOPTS[i].name, was, now);
+        changes++;
+    }
+    if (!changes) k += _snwprintf(msg + k, 4096 - k, L"Your settings already match this PC.\n");
+    else k += _snwprintf(msg + k, 4096 - k, L"\nApply these %d changes? Audio, controls, language and game options stay as they are.", changes);
+    msg[4095] = 0;
+    if (!changes) { MessageBoxW(g_wnd, msg, L"Auto for my PC", MB_OK | MB_ICONINFORMATION); return; }
+    if (MessageBoxW(g_wnd, msg, L"Auto for my PC", MB_YESNO | MB_ICONQUESTION) != IDYES) return;
+    for (int i = 0; i < NLOPTS; i++) if (a[i] != g_lv[i]) { g_lv[i] = a[i]; if (!g_demo) LaunchSave(i, a[i]); }
+    RefreshPaths();
 }
 
 static void MakeReport(int ask)

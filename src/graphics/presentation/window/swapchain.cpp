@@ -12,7 +12,11 @@
 #include "gpu_blit_shaders/gpu_video_out_overlay_spv.h"
 #include "graphics/host_gpu/graphicContext.h"
 #include "graphics/host_gpu/renderer/debug.h"
+#include <SDL3/SDL.h>
+
 #include "graphics/host_gpu/renderer/drainStats.h"
+#include "graphics/host_gpu/renderer/dlssg.h"
+#include "graphics/host_gpu/renderer/frameGen.h"
 #include "graphics/host_gpu/renderer/render.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
 #include "graphics/host_gpu/vulkanCommon.h"
@@ -735,7 +739,7 @@ public:
 	                               bool capture_shot = false);
 	void     SaveCapturedShot(const std::string& path);
 	uint64_t Submit(CommandScheduler& scheduler);
-	[[nodiscard]] Status Present();
+	[[nodiscard]] Status Present(bool new_frame = true);
 
 	[[nodiscard]] uint32_t ImageCount() const noexcept {
 		return static_cast<uint32_t>(m_images.size());
@@ -751,7 +755,10 @@ public:
 private:
 	vk::SurfaceFormatKHR SelectFormat();
 	void Destroy();
-	void DrawOverlay(vk::CommandBuffer command, const Presenter::Layer& layer, vk::Rect2D target);
+	void DrawOverlay(vk::CommandBuffer command, const Presenter::Layer& layer, vk::Rect2D target,
+	                 vk::ImageView target_view, vk::AttachmentLoadOp load_op);
+	bool EnsureFgUiImage();
+	void ReleaseFgUiImage();
 	bool EnsureShotBuffer();
 	void ReleaseShotBuffer();
 
@@ -780,6 +787,12 @@ private:
 	vk::DeviceMemory               m_shot_memory         = nullptr;
 	void*                          m_shot_mapped         = nullptr;
 	vk::DeviceSize                 m_shot_size           = 0;
+	bool                           m_fg_active           = false;
+	bool                           m_dlssg_active        = false;
+	VulkanImage                    m_fg_ui_image {};
+	vk::ImageView                  m_fg_ui_view          = nullptr;
+	bool                           m_fg_ui_has_content   = false;
+	vk::Rect2D                     m_fg_target_rect {};
 	uint32_t                       m_image_index         = static_cast<uint32_t>(-1);
 	uint32_t                       m_frame_index         = 0;
 };
@@ -964,15 +977,37 @@ void Swapchain::Create() {
 		create_info.presentMode = vk::PresentModeKHR::eFifo;
 	}
 	create_info.clipped = VK_TRUE;
-	RequireVulkanSuccess(graphics.device.createSwapchainKHR(&create_info, nullptr, &m_handle),
-	                     "vkCreateSwapchainKHR");
+	m_fg_active          = false;
+	m_dlssg_active       = false;
+	m_fg_ui_has_content  = false;
+	if (Dlssg::Active()) {
+		m_dlssg_active = Dlssg::CreateSwapchain(create_info, m_hdr_active, m_handle, m_images);
+	} else if (FrameGen::Active()) {
+		float display_refresh_hz = 0.0f;
+		if (m_window.window != nullptr) {
+			if (const SDL_DisplayID display = SDL_GetDisplayForWindow(m_window.window); display != 0) {
+				if (const SDL_DisplayMode* mode = SDL_GetCurrentDisplayMode(display);
+				    mode != nullptr && mode->refresh_rate > 0.0f) {
+					display_refresh_hz = mode->refresh_rate;
+				}
+			}
+		}
+		m_fg_active = FrameGen::CreateSwapchain(create_info, m_hdr_active, display_refresh_hz,
+		                                        m_handle, m_images);
+	}
+	if (!m_fg_active && !m_dlssg_active) {
+		RequireVulkanSuccess(graphics.device.createSwapchainKHR(&create_info, nullptr, &m_handle),
+		                     "vkCreateSwapchainKHR");
+		EXIT_IF(m_handle == nullptr);
+		m_images = EnumerateVulkan<vk::Image>(
+		    "vkGetSwapchainImagesKHR", [&](uint32_t* count, vk::Image* images) {
+			    return graphics.device.getSwapchainImagesKHR(m_handle, count, images);
+		    });
+	}
 	EXIT_IF(m_handle == nullptr);
-	LOGF("Vulkan presentation: %s\n", m_hdr_active ? "HDR10 (PQ)" : "SDR");
-
-	m_images = EnumerateVulkan<vk::Image>(
-	    "vkGetSwapchainImagesKHR", [&](uint32_t* count, vk::Image* images) {
-		    return graphics.device.getSwapchainImagesKHR(m_handle, count, images);
-	    });
+	LOGF("Vulkan presentation: %s%s\n", m_hdr_active ? "HDR10 (PQ)" : "SDR",
+	     m_dlssg_active ? " (NVIDIA DLSS-G swapchain)"
+	                    : (m_fg_active ? " (AMD FSR FG swapchain)" : ""));
 	EXIT_NOT_IMPLEMENTED(m_images.empty());
 
 	m_image_views.resize(m_images.size());
@@ -1037,6 +1072,7 @@ void Swapchain::Destroy() {
 	m_overlay_descriptors = nullptr;
 	m_overlay_sampler     = nullptr;
 	m_filter.Release(graphics.device);
+	ReleaseFgUiImage();
 	ReleaseShotBuffer();
 	m_transfer_src = false;
 
@@ -1056,10 +1092,20 @@ void Swapchain::Destroy() {
 		}
 	}
 	if (m_handle != nullptr) {
-		graphics.device.destroySwapchainKHR(m_handle, nullptr);
+		if (m_dlssg_active) {
+			Dlssg::DestroySwapchain(m_handle);
+		} else if (m_fg_active) {
+			FrameGen::DestroySwapchain();
+		} else {
+			graphics.device.destroySwapchainKHR(m_handle, nullptr);
+		}
 	}
 
-	m_handle        = nullptr;
+	m_fg_active          = false;
+	m_dlssg_active       = false;
+	m_fg_ui_has_content  = false;
+	m_fg_target_rect    = {};
+	m_handle            = nullptr;
 	m_format        = vk::Format::eUndefined;
 	m_extent        = {};
 	m_window_extent = {};
@@ -1100,11 +1146,19 @@ Swapchain::Status Swapchain::AcquireNextImage(CommandScheduler& scheduler) {
 	// Wait for the submission that consumed this slot before signaling it again.
 	scheduler.Wait(m_image_acquired_ticks[m_frame_index]);
 	m_image_index     = static_cast<uint32_t>(-1);
-	const auto result = m_window.graphic_ctx.device.acquireNextImageKHR(
-	    m_handle, std::numeric_limits<uint64_t>::max(), m_image_acquired[m_frame_index], nullptr,
-	    &m_image_index);
+	const auto result =
+	    m_dlssg_active ? Dlssg::AcquireNextImage(m_handle, std::numeric_limits<uint64_t>::max(),
+	                                             m_image_acquired[m_frame_index], m_image_index)
+	    : m_fg_active  ? FrameGen::AcquireNextImage(m_handle, std::numeric_limits<uint64_t>::max(),
+	                                                m_image_acquired[m_frame_index], m_image_index)
+	                   : m_window.graphic_ctx.device.acquireNextImageKHR(
+	                         m_handle, std::numeric_limits<uint64_t>::max(),
+	                         m_image_acquired[m_frame_index], nullptr, &m_image_index);
 	switch (result) {
 		case vk::Result::eSuccess: break;
+		case vk::Result::eNotReady:
+			LOGF("vkAcquireNextImageKHR returned vk::Result::eNotReady\n");
+			return Status::Recreate;
 		case vk::Result::eSuboptimalKHR:
 			LOGF("vkAcquireNextImageKHR returned vk::Result::eSuboptimalKHR\n");
 			return Status::Recreate;
@@ -1131,7 +1185,8 @@ bool Swapchain::PrepareSystemOverlay() {
 }
 
 void Swapchain::DrawOverlay(vk::CommandBuffer command, const Presenter::Layer& layer,
-                            vk::Rect2D target) {
+                            vk::Rect2D target, vk::ImageView target_view,
+                            vk::AttachmentLoadOp load_op) {
 	auto device = m_window.graphic_ctx.device;
 	if (m_overlay_pipeline == nullptr) {
 		vk::SamplerCreateInfo sampler {};
@@ -1179,10 +1234,11 @@ void Swapchain::DrawOverlay(vk::CommandBuffer command, const Presenter::Layer& l
 	                      sizeof(flags), &flags);
 	command.bindPipeline(vk::PipelineBindPoint::eGraphics, m_overlay_pipeline);
 	vk::RenderingAttachmentInfo attachment {};
-	attachment.imageView   = m_image_views[m_image_index];
-	attachment.imageLayout = vk::ImageLayout::eColorAttachmentOptimal;
-	attachment.loadOp      = vk::AttachmentLoadOp::eLoad;
-	attachment.storeOp     = vk::AttachmentStoreOp::eStore;
+	attachment.imageView        = target_view;
+	attachment.imageLayout      = vk::ImageLayout::eColorAttachmentOptimal;
+	attachment.loadOp           = load_op;
+	attachment.storeOp          = vk::AttachmentStoreOp::eStore;
+	attachment.clearValue.color = vk::ClearColorValue {std::array<float, 4> {0.0f, 0.0f, 0.0f, 0.0f}};
 	vk::RenderingInfo rendering {};
 	rendering.renderArea.extent    = m_extent;
 	rendering.layerCount           = 1;
@@ -1200,6 +1256,66 @@ void Swapchain::DrawOverlay(vk::CommandBuffer command, const Presenter::Layer& l
 	command.setScissor(0, 1, &scissor);
 	command.draw(3, 1, 0, 0);
 	command.endRendering();
+}
+
+bool Swapchain::EnsureFgUiImage() {
+	if (m_extent.width == 0 || m_extent.height == 0 || m_format == vk::Format::eUndefined) {
+		return false;
+	}
+	if (m_fg_ui_image.image != nullptr && m_fg_ui_view != nullptr &&
+	    m_fg_ui_image.extent.width == m_extent.width &&
+	    m_fg_ui_image.extent.height == m_extent.height && m_fg_ui_image.format == m_format) {
+		return true;
+	}
+	ReleaseFgUiImage();
+	auto&               graphics = m_window.graphic_ctx;
+	vk::ImageCreateInfo create {};
+	create.sType         = vk::StructureType::eImageCreateInfo;
+	create.imageType     = vk::ImageType::e2D;
+	create.extent        = {m_extent.width, m_extent.height, 1};
+	create.mipLevels     = 1;
+	create.arrayLayers   = 1;
+	create.format        = m_format;
+	create.tiling        = vk::ImageTiling::eOptimal;
+	create.initialLayout = vk::ImageLayout::eUndefined;
+	create.usage         = vk::ImageUsageFlagBits::eColorAttachment | vk::ImageUsageFlagBits::eSampled |
+	                       vk::ImageUsageFlagBits::eTransferSrc | vk::ImageUsageFlagBits::eTransferDst;
+	create.sharingMode   = vk::SharingMode::eExclusive;
+	create.samples       = vk::SampleCountFlagBits::e1;
+	if (!graphics.CreateImage(create, m_fg_ui_image)) {
+		std::printf("FG: warning: could not allocate %ux%u UI texture; overlays will composite onto "
+		            "the backbuffer\n",
+		            m_extent.width, m_extent.height);
+		std::fflush(stdout);
+		return false;
+	}
+	vk::ImageViewCreateInfo view {};
+	view.sType                           = vk::StructureType::eImageViewCreateInfo;
+	view.image                           = m_fg_ui_image.image;
+	view.viewType                        = vk::ImageViewType::e2D;
+	view.format                          = m_format;
+	view.subresourceRange.aspectMask     = vk::ImageAspectFlagBits::eColor;
+	view.subresourceRange.baseArrayLayer = 0;
+	view.subresourceRange.baseMipLevel   = 0;
+	view.subresourceRange.layerCount     = 1;
+	view.subresourceRange.levelCount     = 1;
+	if (graphics.device.createImageView(&view, nullptr, &m_fg_ui_view) != vk::Result::eSuccess) {
+		ReleaseFgUiImage();
+		return false;
+	}
+	return true;
+}
+
+void Swapchain::ReleaseFgUiImage() {
+	auto& graphics = m_window.graphic_ctx;
+	if (m_fg_ui_view != nullptr) {
+		graphics.device.destroyImageView(m_fg_ui_view, nullptr);
+		m_fg_ui_view = nullptr;
+	}
+	if (m_fg_ui_image.image != nullptr) {
+		graphics.DeleteImage(m_fg_ui_image);
+	}
+	m_fg_ui_has_content = false;
 }
 
 bool Swapchain::EnsureShotBuffer() {
@@ -1295,9 +1411,15 @@ void Swapchain::RecordPresentCommands(CommandBuffer& command, Presenter::Frame* 
 	auto       vk_command      = command.Handle();
 	// The overlays bind their own graphics pipelines and dynamic state.
 	command.InvalidateGraphicsState();
-	const bool draw_overlay    = overlay.frame != nullptr;
-	const bool draw_attachment = draw_overlay || draw_system_overlay;
-	const bool do_capture      = capture_shot && m_transfer_src && EnsureShotBuffer();
+	const bool draw_overlay      = overlay.frame != nullptr;
+	const bool draw_attachment   = draw_overlay || draw_system_overlay;
+	const bool fg_separate_ui    = (m_fg_active || m_dlssg_active) && draw_attachment && EnsureFgUiImage();
+	// AMD FG composites uiResource onto both real and generated frames; NVIDIA DLSS-G expects the
+	// real swapchain backbuffer to carry the final composited UI while also receiving the UI
+	// Color&Alpha tag for generated frames (ProgrammingGuideDLSS_G.md:268-269). The optional
+	// HUD-less tag is not sent (cloud-40 review: its copy was recorded after the present barrier).
+	const bool draw_on_swapchain = draw_attachment && (!fg_separate_ui || m_dlssg_active);
+	const bool do_capture        = capture_shot && m_transfer_src && EnsureShotBuffer();
 	if (source != nullptr) {
 		source->Transit(vk_command, vk::ImageLayout::eTransferSrcOptimal,
 		                vk::AccessFlagBits2::eTransferRead);
@@ -1317,6 +1439,7 @@ void Swapchain::RecordPresentCommands(CommandBuffer& command, Presenter::Frame* 
 		target = PresentRect(
 		    {overlay.frame->image.extent.width, overlay.frame->image.extent.height}, m_extent);
 	}
+	m_fg_target_rect          = target;
 	const bool   bars         = target.offset.x != 0 || target.offset.y != 0;
 	// One log line per change of the shown rectangle (window resized, frame size changed).
 	static vk::Rect2D   logged_target {};
@@ -1439,12 +1562,12 @@ void Swapchain::RecordPresentCommands(CommandBuffer& command, Presenter::Frame* 
 	to_present.srcAccessMask =
 	    filtered ? vk::AccessFlagBits::eColorAttachmentWrite : vk::AccessFlagBits::eTransferWrite;
 	to_present.dstAccessMask =
-	    draw_attachment
+	    draw_on_swapchain
 	        ? (vk::AccessFlagBits::eColorAttachmentRead | vk::AccessFlagBits::eColorAttachmentWrite)
 	        : (do_capture ? vk::AccessFlagBits::eTransferRead : vk::AccessFlagBits::eMemoryRead);
 	to_present.oldLayout = to_transfer.newLayout;
 	to_present.newLayout =
-	    draw_attachment
+	    draw_on_swapchain
 	        ? vk::ImageLayout::eColorAttachmentOptimal
 	        : (do_capture ? vk::ImageLayout::eTransferSrcOptimal : vk::ImageLayout::ePresentSrcKHR);
 	to_present.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
@@ -1456,16 +1579,17 @@ void Swapchain::RecordPresentCommands(CommandBuffer& command, Presenter::Frame* 
 	to_present.subresourceRange.baseArrayLayer = 0;
 	to_present.subresourceRange.layerCount     = 1;
 	const auto next_stage =
-	    draw_attachment
+	    draw_on_swapchain
 	        ? vk::PipelineStageFlagBits::eColorAttachmentOutput
 	        : (do_capture ? vk::PipelineStageFlagBits::eTransfer
 	                      : vk::PipelineStageFlagBits::eAllCommands);
 	DrainStats::NoteBarrier("present swapchain", write_stage, next_stage);
 	vk_command.pipelineBarrier(write_stage, next_stage, vk::DependencyFlagBits::eByRegion, 0,
 	                           nullptr, 0, nullptr, 1, &to_present);
-	if (draw_attachment) {
+	if (draw_on_swapchain) {
 		if (draw_overlay) {
-			DrawOverlay(vk_command, overlay, target);
+			DrawOverlay(vk_command, overlay, target, m_image_views[m_image_index],
+			            vk::AttachmentLoadOp::eLoad);
 			if (draw_system_overlay) {
 				to_present.srcAccessMask = vk::AccessFlagBits::eColorAttachmentWrite;
 				to_present.oldLayout     = vk::ImageLayout::eColorAttachmentOptimal;
@@ -1494,6 +1618,77 @@ void Swapchain::RecordPresentCommands(CommandBuffer& command, Presenter::Frame* 
 		vk_command.pipelineBarrier(vk::PipelineStageFlagBits::eColorAttachmentOutput, post_draw_stage,
 		                           vk::DependencyFlagBits::eByRegion, 0, nullptr, 0, nullptr, 1,
 		                           &to_present);
+	}
+	// When FSR 3.1 Frame Generation is active, composite VideoOut overlay (layers[1]) and
+	// SystemOverlay into a dedicated premultiplied-alpha UI texture cleared to {0,0,0,0},
+	// then pass it to AMD's swapchain via RegisterUiResourceVK so overlays stay sharp on both
+	// real and generated frames.
+	if (fg_separate_ui) {
+		vk::ImageMemoryBarrier ui_barrier {};
+		ui_barrier.sType                           = vk::StructureType::eImageMemoryBarrier;
+		ui_barrier.srcQueueFamilyIndex             = VK_QUEUE_FAMILY_IGNORED;
+		ui_barrier.dstQueueFamilyIndex             = VK_QUEUE_FAMILY_IGNORED;
+		ui_barrier.image                           = m_fg_ui_image.image;
+		ui_barrier.subresourceRange.aspectMask     = vk::ImageAspectFlagBits::eColor;
+		ui_barrier.subresourceRange.baseMipLevel   = 0;
+		ui_barrier.subresourceRange.levelCount     = 1;
+		ui_barrier.subresourceRange.baseArrayLayer = 0;
+		ui_barrier.subresourceRange.layerCount     = 1;
+		if (draw_overlay) {
+			ui_barrier.srcAccessMask = {};
+			ui_barrier.dstAccessMask = vk::AccessFlagBits::eColorAttachmentWrite;
+			ui_barrier.oldLayout     = vk::ImageLayout::eUndefined;
+			ui_barrier.newLayout     = vk::ImageLayout::eColorAttachmentOptimal;
+			vk_command.pipelineBarrier(vk::PipelineStageFlagBits::eTopOfPipe,
+			                           vk::PipelineStageFlagBits::eColorAttachmentOutput, {}, 0,
+			                           nullptr, 0, nullptr, 1, &ui_barrier);
+			DrawOverlay(vk_command, overlay, target, m_fg_ui_view, vk::AttachmentLoadOp::eClear);
+			if (draw_system_overlay) {
+				ui_barrier.srcAccessMask = vk::AccessFlagBits::eColorAttachmentWrite;
+				ui_barrier.dstAccessMask = vk::AccessFlagBits::eColorAttachmentRead |
+				                           vk::AccessFlagBits::eColorAttachmentWrite;
+				ui_barrier.oldLayout     = vk::ImageLayout::eColorAttachmentOptimal;
+				ui_barrier.newLayout     = vk::ImageLayout::eColorAttachmentOptimal;
+				vk_command.pipelineBarrier(vk::PipelineStageFlagBits::eColorAttachmentOutput,
+				                           vk::PipelineStageFlagBits::eColorAttachmentOutput,
+				                           vk::DependencyFlagBits::eByRegion, 0, nullptr, 0,
+				                           nullptr, 1, &ui_barrier);
+				m_system_overlay->Record(vk_command, m_fg_ui_view);
+			}
+		} else {
+			// SystemOverlay uses eLoad; clear the UI texture to transparent black first.
+			ui_barrier.srcAccessMask = {};
+			ui_barrier.dstAccessMask = vk::AccessFlagBits::eTransferWrite;
+			ui_barrier.oldLayout     = vk::ImageLayout::eUndefined;
+			ui_barrier.newLayout     = vk::ImageLayout::eTransferDstOptimal;
+			vk_command.pipelineBarrier(vk::PipelineStageFlagBits::eTopOfPipe,
+			                           vk::PipelineStageFlagBits::eTransfer, {}, 0, nullptr, 0,
+			                           nullptr, 1, &ui_barrier);
+			const vk::ClearColorValue transparent {std::array<float, 4> {0.0f, 0.0f, 0.0f, 0.0f}};
+			vk_command.clearColorImage(m_fg_ui_image.image, vk::ImageLayout::eTransferDstOptimal,
+			                           &transparent, 1, &ui_barrier.subresourceRange);
+			ui_barrier.srcAccessMask = vk::AccessFlagBits::eTransferWrite;
+			ui_barrier.dstAccessMask = vk::AccessFlagBits::eColorAttachmentRead |
+			                           vk::AccessFlagBits::eColorAttachmentWrite;
+			ui_barrier.oldLayout     = vk::ImageLayout::eTransferDstOptimal;
+			ui_barrier.newLayout     = vk::ImageLayout::eColorAttachmentOptimal;
+			vk_command.pipelineBarrier(vk::PipelineStageFlagBits::eTransfer,
+			                           vk::PipelineStageFlagBits::eColorAttachmentOutput, {}, 0,
+			                           nullptr, 0, nullptr, 1, &ui_barrier);
+			m_system_overlay->Record(vk_command, m_fg_ui_view);
+		}
+		ui_barrier.srcAccessMask = vk::AccessFlagBits::eColorAttachmentWrite;
+		ui_barrier.dstAccessMask = vk::AccessFlagBits::eShaderRead | vk::AccessFlagBits::eTransferRead;
+		ui_barrier.oldLayout     = vk::ImageLayout::eColorAttachmentOptimal;
+		ui_barrier.newLayout     = vk::ImageLayout::eShaderReadOnlyOptimal;
+		vk_command.pipelineBarrier(vk::PipelineStageFlagBits::eColorAttachmentOutput,
+		                           vk::PipelineStageFlagBits::eComputeShader |
+		                               vk::PipelineStageFlagBits::eFragmentShader |
+		                               vk::PipelineStageFlagBits::eTransfer,
+		                           {}, 0, nullptr, 0, nullptr, 1, &ui_barrier);
+		m_fg_ui_has_content = true;
+	} else {
+		m_fg_ui_has_content = false;
 	}
 	if (do_capture) {
 		vk::BufferImageCopy region {};
@@ -1531,20 +1726,51 @@ uint64_t Swapchain::Submit(CommandScheduler& scheduler) {
 	return tick;
 }
 
-Swapchain::Status Swapchain::Present() {
+Swapchain::Status Swapchain::Present(bool new_frame) {
 	EXIT_IF(m_image_index >= m_render_complete.size());
-	const auto         ready = m_render_complete[m_image_index];
-	vk::PresentInfoKHR present {};
-	present.sType              = vk::StructureType::ePresentInfoKHR;
-	present.swapchainCount     = 1;
-	present.pSwapchains        = &m_handle;
-	present.pImageIndices      = &m_image_index;
-	present.pWaitSemaphores    = &ready;
-	present.waitSemaphoreCount = 1;
+	const auto ready = m_render_complete[m_image_index];
 
 	m_window.graphic_ctx.presented_frames.fetch_add(1, std::memory_order_relaxed);
 	vk::Result result;
-	{
+	if (m_dlssg_active) {
+		DrainStats::ReasonScope reason(DrainStats::Reason::PresentFrame);
+		Dlssg::Resource         ui_res {};
+		const Dlssg::Resource*  ui_ptr      = nullptr;
+		if (m_fg_ui_has_content && m_fg_ui_image.image != nullptr) {
+			ui_res.image  = static_cast<VkImage>(m_fg_ui_image.image);
+			ui_res.view   = static_cast<VkImageView>(m_fg_ui_view);
+			ui_res.layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+			ui_res.format = static_cast<VkFormat>(m_fg_ui_image.format);
+			ui_res.usage  = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT |
+			                VK_IMAGE_USAGE_SAMPLED_BIT;
+			ui_res.width  = m_fg_ui_image.extent.width;
+			ui_res.height = m_fg_ui_image.extent.height;
+			ui_ptr        = &ui_res;
+		}
+		Dlssg::SetPresentOverlayResources(nullptr, ui_ptr, m_fg_target_rect);
+		result = Dlssg::Present(m_handle, m_image_index, ready, new_frame);
+	} else if (m_fg_active) {
+		// Do NOT hold graphics.queue_mutex here: AMD's proxy present submits on gameQueue via our
+		// submitFunc callback, which locks graphics.queue_mutex internally.
+		DrainStats::ReasonScope reason(DrainStats::Reason::PresentFrame);
+		FrameGen::Image         ui_image {};
+		const FrameGen::Image*  ui_ptr = nullptr;
+		if (m_fg_ui_has_content && m_fg_ui_image.image != nullptr) {
+			ui_image.image  = static_cast<VkImage>(m_fg_ui_image.image);
+			ui_image.format = static_cast<VkFormat>(m_fg_ui_image.format);
+			ui_image.width  = m_fg_ui_image.extent.width;
+			ui_image.height = m_fg_ui_image.extent.height;
+			ui_ptr          = &ui_image;
+		}
+		result = FrameGen::Present(m_handle, m_image_index, ready, m_fg_target_rect, ui_ptr, new_frame);
+	} else {
+		vk::PresentInfoKHR present {};
+		present.sType              = vk::StructureType::ePresentInfoKHR;
+		present.swapchainCount     = 1;
+		present.pSwapchains        = &m_handle;
+		present.pImageIndices      = &m_image_index;
+		present.pWaitSemaphores    = &ready;
+		present.waitSemaphoreCount = 1;
 		DrainStats::ReasonScope reason(DrainStats::Reason::PresentFrame);
 		DrainStats::WaitTimer   held(DrainStats::Kind::Submit);
 		Common::LockGuard       lock(m_window.graphic_ctx.queue_mutex);
@@ -1750,7 +1976,7 @@ void Presenter::Impl::Present(bool new_frame) {
 				}
 			}
 		}
-		status = swapchain.Present();
+		status = swapchain.Present(new_frame);
 		if (status != Swapchain::Status::Success) {
 			RecoverSwapchain(status);
 			continue;

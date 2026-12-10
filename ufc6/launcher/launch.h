@@ -52,6 +52,7 @@ enum {
     /* Graphics */
     LO_PRO,
     LO_DLSS,
+    LO_FG,
     LO_SHADOWQ,
     LO_CROWD,
     LO_DOF,
@@ -87,6 +88,11 @@ enum {
     NLOPTS
 };
 
+/* LO_RES values, in picker order */
+enum { RES_360, RES_480, RES_540, RES_648, RES_720, RES_810, RES_900, RES_1080, RES_1080P, RES_1296, RES_1440 };
+/* LO_OUTPUT values, in picker order (OUT_1080 = the game's own output) */
+enum { OUT_720, OUT_900, OUT_1080, OUT_1440, OUT_2160 };
+
 typedef struct {
     const char *id;                  /* registry value suffix: "launch.<id>" */
     const wchar_t *name;
@@ -98,7 +104,7 @@ typedef struct {
     int def;                         /* default stored value */
     int minVal, maxVal, stepVal;     /* for LK_SLIDER */
     unsigned char nvals;             /* for LK_SEG */
-    const wchar_t *vals[5];
+    const wchar_t *vals[11];
 } LaunchOpt;
 
 typedef struct {
@@ -140,6 +146,21 @@ typedef struct {
     wchar_t names[MAX_GPUS][128];
 } LaunchGpuList;
 
+typedef struct {
+    wchar_t gpu[128];
+    unsigned vendor;          /* PCI vendor: 0x10DE NVIDIA, 0x1002 AMD, 0x8086 Intel */
+    int vramMb;               /* dedicated video memory */
+    int dlss;                 /* NVIDIA RTX and nvngx_dlss.dll in the DLSS folder */
+    int threads, ramGb, monW, monH;
+} LaunchPc;
+void LaunchDetectPc(const int *v, const LaunchConfig *cfg, LaunchPc *pc);
+void LaunchAutoSettings(const LaunchPc *pc, int *v);
+void LaunchFsrDir(const LaunchConfig *cfg, wchar_t *out, int n);   /* AMD FSR runtime folder */
+void LaunchFgDir(const LaunchConfig *cfg, wchar_t *out, int n);
+/* NVIDIA frame generation files in the dlss folder: returns how many are missing (names in missing),
+   *unlocker = 1 when MFGUnlocker.dll is there too. */
+int  LaunchNvFgStatus(const LaunchConfig *cfg, wchar_t *missing, int n, int *unlocker);    /* AMD frame generation runtime folder */   /* sets the hardware-dependent options in v (no save) */
+
 extern const LaunchOpt LOPTS[NLOPTS];
 extern const wchar_t *LTAB_NAME[NLTABS];
 extern const wchar_t *LPRESET_NAME[NLPRESETS];
@@ -170,6 +191,7 @@ void LaunchOpenLastLog(void);
 /* Problem report: _Reports\UFC6-Report-<time>.zip with PC info, settings and the last game's log (user and PC
    names removed), then opens the GitHub issue form, prefilled. extra = more report lines (launcher version, cheats).
    open = 0 (script tests): opens nothing and writes the issue link to _Reports\_issue_url.txt. */
+void LaunchResLabel(int res, int out, wchar_t *buf, int n);   /* "1080p": the 3D height of a render step at an output */
 int  LaunchMakeReport(const int *v, const LaunchConfig *cfg, const wchar_t *extra, int open, wchar_t *msg, int n);
 void LaunchFormatSummary(const int *v, wchar_t *out, int n);
 int  LaunchSelfTest(void);

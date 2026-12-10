@@ -1,4 +1,4 @@
-# make_native1440.py <in-patch.json> <out-patch.json> [eboot]
+# make_native1440.py <in-patch.json> <out-patch.json> [eboot] [WxH, default 2560x1440]
 # UFC 6 01.006.000 native 1440p: the game's output (flip buffers, UI, final passes) at 2560x1440 instead
 # of 1920x1080, and the 3D at render scale 1.0 of that (no 1080p downsample + monitor upscale).
 # Site (eboot VA 0x3B46914): display size = 4K mode ? 3840x2160 : 1920x1080, stored at +0x15F0/+0x15F4
@@ -25,8 +25,13 @@ def eboot_bytes(path, va, n):
 
 
 def main():
-    src, dst = sys.argv[1], sys.argv[2]
-    eboot = sys.argv[3] if len(sys.argv) > 3 else r'<game>\eboot.bin'
+    size = [a for a in sys.argv[1:] if a.replace('x', '', 1).isdigit() and 'x' in a]
+    args = [a for a in sys.argv[1:] if a not in size]
+    w, h = map(int, size[0].split('x')) if size else (2560, 1440)
+    src, dst = args[0], args[1]
+    eboot = args[2] if len(args) > 2 else r'<game>\eboot.bin'
+    site_on = SITE_OFF[:6] + w.to_bytes(4, 'little') + SITE_OFF[10:]
+    site2_on = SITE2_OFF[:1] + h.to_bytes(4, 'little')
     assert eboot_bytes(eboot, SITE_VA, len(SITE_OFF)) == SITE_OFF, 'output-size site differs'
     assert eboot_bytes(eboot, SITE2_VA, len(SITE2_OFF)) == SITE2_OFF, 'output-height site differs'
     patch = json.load(open(src))
@@ -36,11 +41,11 @@ def main():
     on = mem['on']
     lea = on.index('488D15')
     mem['on'] = on[:lea + 6] + SCALE_DISP_ONE + on[lea + 14:]
-    patch['mods'].append({'name': 'Output 2560x1440 (native 1440p)', 'type': 'checkbox', 'memory': [
-        {'offset': hex(SITE_VA).upper().replace('0X', '0x'), 'off': SITE_OFF.hex().upper(), 'on': SITE_ON.hex().upper()},
-        {'offset': hex(SITE2_VA).upper().replace('0X', '0x'), 'off': SITE2_OFF.hex().upper(), 'on': SITE2_ON.hex().upper()}]})
+    patch['mods'].append({'name': f'Output {w}x{h} (native {h}p)', 'type': 'checkbox', 'memory': [
+        {'offset': hex(SITE_VA).upper().replace('0X', '0x'), 'off': SITE_OFF.hex().upper(), 'on': site_on.hex().upper()},
+        {'offset': hex(SITE2_VA).upper().replace('0X', '0x'), 'off': SITE2_OFF.hex().upper(), 'on': site2_on.hex().upper()}]})
     json.dump(patch, open(dst, 'w'), indent=1)
-    print(f'{dst}: {len(patch["mods"])} mods, render scale 1.0, output 2560x1440')
+    print(f'{dst}: {len(patch["mods"])} mods, render scale 1.0, output {w}x{h}')
 
 
 if __name__ == '__main__':

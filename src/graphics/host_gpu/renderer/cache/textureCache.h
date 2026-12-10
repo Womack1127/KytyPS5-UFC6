@@ -124,6 +124,51 @@ public:
 	[[nodiscard]] bool     IsDepthTargetCurrent(ImageId id, uint64_t generation,
 	                                            uint64_t meta_generation,
 	                                            const ImageDesc& desc) const noexcept;
+	// KYTY_DRAW_TEMPLATE=1 (cloud-31c): per-target color-clear and depth/HTile validation
+	// with exact sub-reason attribution; never fails on unrelated surfaces bumping global
+	// generations (m_surface_meta_generation, m_meta_clear_generation, GpuDirtyGeneration,
+	// m_dcc_checked_generation, m_htile_stale_drop_gen) or unrelated pending HTile fills.
+	enum class TemplateMetaReason : uint8_t {
+		Ok = 0,
+		ColorValid,
+		ColorDesc,
+		ColorMeta,
+		ColorGpuDirty,
+		ColorDcc,
+		ColorKeys,
+		DepthDlGen,
+		DepthGen,
+		DepthStale,
+		DepthStencilReuse,
+		DepthStencilGcTick,
+		DepthStencilRestored,
+		DepthStencilNoId,
+		DepthStencilNoGen,
+		DepthStencilMissing,
+		DepthStencilUnregistered,
+		DepthStencilDepthId,
+		DepthStencilNeedsRebind,
+		DepthStencilData,
+		DepthStencilExtent,
+		DepthStencilCpuDirty,
+		DepthStencilBufferMod,
+		DepthStencilTrackRange,
+		DepthStencilRangeGen,
+		DepthStencilAloneGen,
+		DepthPendingFill,
+		DepthMemo,
+		DepthClear,
+		Count,
+	};
+	[[nodiscard]] TemplateMetaReason CheckStencilRecordTemplateClean(ImageId depth_id,
+	                                                                 const Image& depth) const noexcept;
+	[[nodiscard]] TemplateMetaReason IsColorClearTemplateCurrent(ImageId id,
+	                                                             const ImageDesc& desc,
+	                                                             uint32_t metadata_base_layer);
+	[[nodiscard]] TemplateMetaReason IsDepthTargetTemplateCurrent(ImageId id,
+	                                                              uint64_t generation,
+	                                                              uint32_t htile_download_gen,
+	                                                              const ImageDesc& desc);
 	// Bumped whenever an image becomes GPU-modified.
 	[[nodiscard]] uint64_t GpuModifiedGeneration() const noexcept {
 		return m_gpu_modified_generation.load(std::memory_order_acquire);
@@ -502,6 +547,19 @@ private:
 		bool     found              = false;
 		bool     valid              = false;
 	} m_meta_clear_memo;
+	// Per-HTile-address template validation memo (Thread_Gpu only). Refreshes under m_lock
+	// only when global surface/clear generations moved since the last check for this address.
+	struct {
+		uint64_t address            = 0;
+		uint64_t depth_address      = 0;
+		uint64_t size               = 0;
+		uint64_t surface_generation = 0;
+		uint64_t clear_generation   = 0;
+		uint32_t clear_mask         = 0;
+		uint32_t stencil_clear_mask = 0;
+		bool     valid_htile        = false;
+		bool     valid              = false;
+	} m_htile_template_memo;
 	// Bumped when m_surface_metas gains or loses an entry (see ColorClearUnchanged and
 	// IsDepthTargetCurrent).
 	std::atomic<uint64_t>                             m_surface_meta_generation {0};

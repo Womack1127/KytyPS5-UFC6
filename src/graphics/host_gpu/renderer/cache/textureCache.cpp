@@ -767,8 +767,23 @@ void TextureCache::DeleteImage(ImageId id, std::vector<ImageId>* retired) {
 	}
 	m_download_images.erase(id);
 	if (image->dirty_slot != DirtyRefresh::NoSlot && m_dirty_refresh != nullptr) {
-		m_dirty_refresh->Free(image->dirty_slot, image->dirty_words);
+		const auto slot   = image->dirty_slot;
+		const auto words  = image->dirty_words;
 		image->dirty_slot = DirtyRefresh::NoSlot;
+		// cloud-32: in-flight tracked compute dispatches (e.g. 99c47b82) still hold this slot's
+		// bitmap BDA in their stream-ring track entries; defer Free across two ticks like
+		// m_slot_images.erase so the slot cannot be reallocated/cleared while the GPU writes it.
+		if (m_scheduler.Active()) {
+			m_scheduler.DeferOperation([this, slot, words] {
+				m_scheduler.DeferOperation([this, slot, words] {
+					if (m_dirty_refresh != nullptr) {
+						m_dirty_refresh->Free(slot, words);
+					}
+				});
+			});
+		} else {
+			m_dirty_refresh->Free(slot, words);
+		}
 	}
 	// KYTY_HTILE_SURFACE_KEEP=1 (upstream PR 1743): HTile clear state belongs to the guest depth
 	// surface, not to one native image. The title binds one surface as D32 and D32S8 with separate
@@ -1771,11 +1786,13 @@ void TextureCache::UploadImage(Image& image, Buffer& source, uint64_t source_off
 	}
 	auto& destination = image.depth_id ? m_slot_images[image.depth_id] : image;
 	const auto binding = image.depth_id ? BindingType::DepthTarget : UploadBinding(image);
-	const auto  upload  = [&](std::vector<vk::BufferImageCopy>& copies, TileManager::Result linear) {
+	const auto  upload  = [&](std::vector<vk::BufferImageCopy>& copies, TileManager::Result linear,
+	                          bool source_already_synced) {
 		for (auto& copy: copies) {
 			copy.bufferOffset += linear.offset;
 		}
-		destination.Upload(copies, linear.buffer, linear.offset, linear.size, linear.capacity);
+		destination.Upload(copies, linear.buffer, linear.offset, linear.size, linear.capacity,
+		                   source_already_synced);
 	};
 
 	if (binding != BindingType::DepthTarget) {
@@ -1815,13 +1832,16 @@ void TextureCache::UploadImage(Image& image, Buffer& source, uint64_t source_off
 			return;
 		}
 		TileManager::Result linear {source.Handle(), source_offset, info.data.size, source.Size()};
+		bool                is_scratch = false;
 		if (!transfer.tiles.empty()) {
 			linear = m_tiler.Detile(source.Handle(), source_offset, info.data.size,
 			                        transfer.LinearSize(), transfer.tiles, transfer.color_transform);
+			is_scratch = true;
 		} else if (transfer.color_transform != ColorTransform::None) {
-			linear = m_tiler.TransformColor(linear, transfer.color_transform, true);
+			linear     = m_tiler.TransformColor(linear, transfer.color_transform, true);
+			is_scratch = true;
 		}
-		upload(transfer.regions, linear);
+		upload(transfer.regions, linear, is_scratch);
 		return;
 	}
 
@@ -1852,10 +1872,12 @@ void TextureCache::UploadImage(Image& image, Buffer& source, uint64_t source_off
 		}
 	}
 	TileManager::Result linear {source.Handle(), source_offset, source.Size() - source_offset};
+	bool                depth_scratch = false;
 	if (info.IsTiled()) {
 		const auto tiles = BuildDepthTiles(info);
 		linear =
 		    m_tiler.Detile(source.Handle(), source_offset, info.data.size, info.data.size, tiles);
+		depth_scratch = true;
 	}
 	const auto transfer_bytes = image.depth_id ? 1u : DepthAspectTransferBytes(info.pixel_format);
 	if (transfer_bytes != info.bytes_per_block) {
@@ -1876,12 +1898,13 @@ void TextureCache::UploadImage(Image& image, Buffer& source, uint64_t source_off
 		     .target_row_stride   = static_cast<uint64_t>(info.pitch) * sizeof(uint32_t),
 		     .source_slice_stride = full_slice_size,
 		     .target_slice_stride = transfer_slice});
-		linear = promoted;
+		linear        = promoted;
+		depth_scratch = true;
 		for (uint32_t layer = 0; layer < layers; layer++) {
 			copies[layer].bufferOffset = transfer_slice * layer;
 		}
 	}
-	upload(copies, linear);
+	upload(copies, linear, depth_scratch);
 }
 
 // Each run of written blocks within one block row is a rectangle of texels: its own detile pass (the
@@ -2002,7 +2025,7 @@ bool TextureCache::UploadImageRanges(Image& image) {
 	for (auto& copy: copies) {
 		copy.bufferOffset += linear.offset;
 	}
-	image.Upload(copies, linear.buffer, linear.offset, linear.size, linear.capacity);
+	image.Upload(copies, linear.buffer, linear.offset, linear.size, linear.capacity, true);
 	DebugRefresh(image, "upload-ranges", info.data.address + span_begin, written_blocks * block_bytes);
 	return true;
 }
@@ -2149,8 +2172,59 @@ void TextureCache::InitializeImage(ImageId id) {
 	if (image.info.samples > 1) {
 		return;
 	}
+	// KYTY_IMAGE_CPU_DEDUP=1 (cloud-36): for CPU-only dirty images already uploaded once (no GPU
+	// writes, no buffer writes, valid layout), compare guest backing bytes against the last
+	// uploaded snapshot. If byte-for-byte identical, skip ObtainBufferForImage + Detile + Upload.
+	static const bool img_cpu_dedup = [] {
+		const char* text = KYTY_GETENV("KYTY_IMAGE_CPU_DEDUP");
+		return text != nullptr && text[0] == '1';
+	}();
+	static const uint64_t img_cpu_dedup_max = [] {
+		const char* text = KYTY_GETENV("KYTY_IMAGE_CPU_DEDUP_MAX_KB");
+		return (text != nullptr ? std::strtoull(text, nullptr, 10) : 4096ull) * 1024ull;
+	}();
 	const bool upload = image.IsBufferModified() || image.IsCpuDirty();
 	if (upload) {
+		bool                              save_cpu_snapshot = false;
+		thread_local std::vector<uint8_t> dedup_probe;
+		if (img_cpu_dedup && !image.IsBufferModified() && !image.IsGpuModified() &&
+		    image.IsCpuDirty() && !image.depth_id && image.backing.image != nullptr &&
+		    image.info.data.size > 0 && image.info.data.size <= img_cpu_dedup_max) {
+			thread_local uint64_t                              dedup_skipped = 0;
+			thread_local uint64_t                              dedup_checked = 0;
+			thread_local uint64_t                              dedup_saved   = 0;
+			thread_local std::chrono::steady_clock::time_point next_print {};
+			const auto layout = image.backing.subresource_states.empty()
+			                        ? image.backing.state.layout
+			                        : image.backing.subresource_states[0].layout;
+			dedup_probe.resize(static_cast<size_t>(image.info.data.size));
+			if (LibKernel::Memory::TryReadBacking(image.info.data.address, dedup_probe.data(),
+			                                      dedup_probe.size())) {
+				dedup_checked++;
+				const auto& snap = image.CpuUploadSnapshot();
+				if (image.IsUploaded() && layout != vk::ImageLayout::eUndefined &&
+				    snap.size() == dedup_probe.size() &&
+				    std::memcmp(snap.data(), dedup_probe.data(), dedup_probe.size()) == 0) {
+					dedup_skipped++;
+					dedup_saved += dedup_probe.size();
+					const auto now = std::chrono::steady_clock::now();
+					if (next_print == std::chrono::steady_clock::time_point {}) {
+						next_print = now + std::chrono::seconds(5);
+					} else if (now >= next_print) {
+						next_print = now + std::chrono::seconds(5);
+						std::printf("image-cpu-dedup: skipped=%" PRIu64 " checked=%" PRIu64
+						            " saved_kb=%" PRIu64 "\n",
+						            dedup_skipped, dedup_checked, dedup_saved / 1024u);
+						std::fflush(stdout);
+					}
+					image.RefreshComplete();
+					return;
+				}
+				save_cpu_snapshot = true;
+			} else {
+				image.ClearCpuUploadSnapshot();
+			}
+		}
 		DebugRefresh(image, "upload");
 		RecordImageUpload(image.info.data.address, image.info.data.size, image.info.extent.width,
 		                  image.info.extent.height, static_cast<uint32_t>(image.info.guest_format),
@@ -2176,6 +2250,9 @@ void TextureCache::InitializeImage(ImageId id) {
 					g_dirty_stats.big_uploads++;
 				}
 			}
+		}
+		if (save_cpu_snapshot && !image.IsGpuModified() && !image.IsBufferModified()) {
+			image.CpuUploadSnapshot().assign(dedup_probe.begin(), dedup_probe.end());
 		}
 		// The flags end as after a whole upload: the image's texels outside the uploaded blocks stay
 		// out of the buffer until a later GPU write commits the image again (no new downloads).
@@ -3555,6 +3632,273 @@ bool TextureCache::IsDepthTargetCurrent(ImageId id, uint64_t generation, uint64_
 	       image.info.stencil == desc.info.stencil && image.info.metadata == desc.info.metadata;
 }
 
+TextureCache::TemplateMetaReason
+TextureCache::IsColorClearTemplateCurrent(ImageId id, const ImageDesc& desc,
+                                          uint32_t metadata_base_layer) {
+	if (desc.info.metadata.kind != ImageMetadataKind::Dcc &&
+	    desc.info.metadata.kind != ImageMetadataKind::Cmask) {
+		return TemplateMetaReason::Ok;
+	}
+	auto& image = m_slot_images[id];
+	auto& check = image.color_clear_check;
+	if (!check.valid) {
+		return TemplateMetaReason::ColorValid;
+	}
+	if (!(check.metadata == desc.info.metadata) || !(image.info.metadata == desc.info.metadata) ||
+	    !(check.view == desc.view_info) || !(check.resources == desc.info.resources) ||
+	    !(check.extent == desc.info.extent) ||
+	    check.image_type != static_cast<uint32_t>(desc.info.type) ||
+	    check.metadata_base_layer != metadata_base_layer ||
+	    check.binding_type != static_cast<uint8_t>(desc.type)) {
+		return TemplateMetaReason::ColorDesc;
+	}
+	// Replace global m_surface_meta_generation check with per-address check: CheckColorClear
+	// erases m_surface_metas[range.address] only if an entry exists at this exact address.
+	const auto& range     = desc.info.metadata.range;
+	const auto  meta_addr = range.address;
+	if (MayBeMeta(meta_addr) && IsMeta(meta_addr)) {
+		return TemplateMetaReason::ColorMeta;
+	}
+	const auto cur_gpu_dirty = m_buffer_cache.GpuDirtyGeneration();
+	if (check.gpu_checked) {
+		const auto cur_dcc_gen = m_dcc_checked_generation.load(std::memory_order_acquire);
+		if (check.gpu_dirty_generation != cur_gpu_dirty ||
+		    check.dcc_checked_generation != cur_dcc_gen) {
+			// Per-target fallback: unrelated GPU writes bump GpuDirtyGeneration() and unrelated
+			// DCC checks bump m_dcc_checked_generation. Check whether THIS target's slices are
+			// still GPU-modified and present in m_dcc_checked.
+			if (!m_buffer_cache.IsRegionGpuModified(range.address, range.size)) {
+				return TemplateMetaReason::ColorGpuDirty;
+			}
+			const auto layers = desc.info.TransferLayers();
+			if (layers == 0 || range.size == 0 || (range.size % layers) != 0) {
+				return TemplateMetaReason::ColorDesc;
+			}
+			const auto& view           = desc.view_info;
+			const bool  volume_texture = desc.info.IsVolume() && view.type == vk::ImageViewType::e3D;
+			const auto  first          = volume_texture ? 0u : metadata_base_layer;
+			const auto  count          = volume_texture ? desc.info.extent.depth : view.layer_count;
+			if (first >= layers || count > layers - first) {
+				return TemplateMetaReason::ColorDesc;
+			}
+			const auto slice_size = range.size / layers;
+			std::array<vk::ClearColorValue, DccClearResolver::CodeCount> colors {};
+			uint32_t                                                     code_mask = 0;
+			for (uint32_t index = 0; index < DccClearResolver::CodeCount; index++) {
+				if (DecodeColorClear(desc, DccClearResolver::Code(index), colors[index])) {
+					code_mask |= 1u << index;
+				}
+			}
+			if (code_mask != 0 &&
+			    !DccSlicesChecked(range.address + slice_size * first, slice_size, count,
+			                      code_mask)) {
+				return TemplateMetaReason::ColorDcc;
+			}
+			// Still clean for this target: advance its cached generations so subsequent draws
+			// in this pass take the 1 ns fast path.
+			check.gpu_dirty_generation   = cur_gpu_dirty;
+			check.dcc_checked_generation = cur_dcc_gen;
+		}
+		return TemplateMetaReason::Ok;
+	}
+	if (check.cpu_checked) {
+		if (check.gpu_dirty_generation != cur_gpu_dirty) {
+			// Per-target fallback: unrelated GPU writes bump GpuDirtyGeneration(). Only reject
+			// if THIS target's metadata range actually became GPU-modified.
+			if (m_buffer_cache.IsRegionGpuModified(range.address, range.size)) {
+				return TemplateMetaReason::ColorGpuDirty;
+			}
+			check.gpu_dirty_generation = cur_gpu_dirty;
+		}
+		if (!ColorClearKeysUnchanged(check.keys)) {
+			return TemplateMetaReason::ColorKeys;
+		}
+		return TemplateMetaReason::Ok;
+	}
+	return TemplateMetaReason::Ok;
+}
+
+TextureCache::TemplateMetaReason
+TextureCache::CheckStencilRecordTemplateClean(ImageId depth_id, const Image& depth) const noexcept {
+	if (depth.stencil_restored) {
+		return TemplateMetaReason::DepthStencilRestored;
+	}
+	if (!depth.last_stencil_id) {
+		return TemplateMetaReason::DepthStencilNoId;
+	}
+	if (depth.last_stencil_gen == 0) {
+		return TemplateMetaReason::DepthStencilNoGen;
+	}
+	const auto* stencil = m_slot_images.try_get(depth.last_stencil_id);
+	if (stencil == nullptr) {
+		return TemplateMetaReason::DepthStencilMissing;
+	}
+	if (!stencil->registered) {
+		return TemplateMetaReason::DepthStencilUnregistered;
+	}
+	if (stencil->depth_id != depth_id) {
+		return TemplateMetaReason::DepthStencilDepthId;
+	}
+	if (stencil->binding.needs_rebind) {
+		return TemplateMetaReason::DepthStencilNeedsRebind;
+	}
+	if (stencil->info.data != depth.info.stencil) {
+		return TemplateMetaReason::DepthStencilData;
+	}
+	if (stencil->info.extent != depth.info.extent) {
+		return TemplateMetaReason::DepthStencilExtent;
+	}
+	const auto range_gen = RangeGeneration(depth.info.stencil);
+	if (depth.last_stencil_gen != range_gen) {
+		return TemplateMetaReason::DepthStencilRangeGen;
+	}
+	// RefreshImage(stencil_id) returns immediately without calling TrackImage, SyncAliases, or
+	// uploading when the depth image has stencil_compressed || samples != 1. In that case,
+	// AssociateStencil is a no-op once the record invariants above and last_stencil_gc_tick ==
+	// m_gc_tick hold, so track_addr/cpu_dirty/buffer_modified/alone_generation are never updated
+	// by FindDepthTarget and must not reject template hits.
+	if (!depth.info.metadata.stencil_compressed && depth.info.samples == 1) {
+		if (stencil->IsCpuDirty()) {
+			return TemplateMetaReason::DepthStencilCpuDirty;
+		}
+		if (stencil->IsBufferModified()) {
+			return TemplateMetaReason::DepthStencilBufferMod;
+		}
+		if (stencil->track_addr != stencil->info.data.address ||
+		    stencil->track_addr_end != stencil->info.data.End()) {
+			return TemplateMetaReason::DepthStencilTrackRange;
+		}
+		if (AliasSyncEnabled() && stencil->alone_generation != range_gen) {
+			return TemplateMetaReason::DepthStencilAloneGen;
+		}
+	}
+	return TemplateMetaReason::Ok;
+}
+
+TextureCache::TemplateMetaReason
+TextureCache::IsDepthTargetTemplateCurrent(ImageId id, uint64_t generation,
+                                           uint32_t htile_download_gen, const ImageDesc& desc) {
+	auto* owner = m_slot_images.try_get(id);
+	if (owner == nullptr || owner->htile_download_gen != htile_download_gen) {
+		return TemplateMetaReason::DepthDlGen;
+	}
+	if (desc.info.HasStencil()) {
+		if (!DepthStencilReuseEnabled()) {
+			return TemplateMetaReason::DepthStencilReuse;
+		}
+		if (generation == 0 || generation != RangeGeneration(owner->info.data)) {
+			return TemplateMetaReason::DepthGen;
+		}
+		auto& image = *owner;
+		if (!image.registered || image.depth_id || image.binding.needs_rebind ||
+		    image.info.data.Empty() || image.IsCpuDirty() || image.IsBufferModified() ||
+		    image.track_addr != image.info.data.address ||
+		    image.track_addr_end != image.info.data.End() ||
+		    (AliasSyncEnabled() && image.alone_generation != generation)) {
+			return TemplateMetaReason::DepthGen;
+		}
+		if (!image.IsGpuModified() || !image.usage.depth_target || image.backing.image == nullptr ||
+		    image.info.stencil != desc.info.stencil || image.info.metadata != desc.info.metadata) {
+			return TemplateMetaReason::DepthGen;
+		}
+		if (desc.info.data.address != image.info.data.address ||
+		    desc.info.extent != image.info.extent ||
+		    desc.info.resources.levels != image.stencil_subresources.level_count ||
+		    desc.info.resources.layers != image.stencil_subresources.layer_count ||
+		    image.stencil_subresources.base_level != 0 ||
+		    image.stencil_subresources.base_layer != 0) {
+			return TemplateMetaReason::DepthGen;
+		}
+		if (desc.info.metadata.kind == ImageMetadataKind::Htile &&
+		    desc.info.metadata.range.size != 0 &&
+		    image.htile_stale_gen != m_htile_stale_drop_gen) {
+			// Per-target fallback: m_htile_stale_drop_gen is global (bumped when any other
+			// surface is dropped/synced). Check whether THIS depth target is still listed in
+			// m_htile_stale (at most 32 entries) before rejecting.
+			const uint64_t htile_addr = desc.info.metadata.range.address;
+			const uint64_t htile_size = desc.info.metadata.range.size;
+			bool           still_listed = false;
+			for (const auto& stale: m_htile_stale) {
+				if (stale.image == id && stale.address == htile_addr && stale.size == htile_size &&
+				    stale.width == desc.info.extent.width &&
+				    stale.height == desc.info.extent.height &&
+				    stale.layers == desc.info.resources.layers) {
+					still_listed = true;
+					break;
+				}
+			}
+			if (!still_listed) {
+				return TemplateMetaReason::DepthStale;
+			}
+			image.htile_stale_gen = m_htile_stale_drop_gen;
+		}
+		if (image.last_stencil_gc_tick != m_gc_tick) {
+			return TemplateMetaReason::DepthStencilGcTick;
+		}
+		const auto sr = CheckStencilRecordTemplateClean(id, image);
+		if (sr != TemplateMetaReason::Ok) {
+			return sr;
+		}
+	} else {
+		if (!IsTextureCurrent(id, generation)) {
+			return TemplateMetaReason::DepthGen;
+		}
+		const auto& image = *owner;
+		if (!image.IsGpuModified() || !image.usage.depth_target || image.backing.image == nullptr ||
+		    image.info.stencil != desc.info.stencil || image.info.metadata != desc.info.metadata) {
+			return TemplateMetaReason::DepthGen;
+		}
+	}
+
+	// Per-surface HTile validation: ignore global bumps caused by other surfaces, but force a
+	// miss if THIS depth surface has a pending HTile fill, lost/changed its HTile entry, or has
+	// a pending depth/stencil clear on its slice.
+	const auto& metadata = desc.info.metadata;
+	if (metadata.kind == ImageMetadataKind::Htile) {
+		const uint64_t htile_addr = metadata.range.address;
+		const uint64_t htile_size = metadata.range.size;
+		const uint32_t slice      = desc.view_info.base_layer;
+		if (HasPendingHtileFills()) {
+			std::scoped_lock lock {m_lock};
+			for (const auto& fill: m_pending_htile_fills) {
+				if (fill.address < htile_addr + htile_size &&
+				    htile_addr < fill.address + fill.size) {
+					return TemplateMetaReason::DepthPendingFill;
+				}
+			}
+		}
+		auto&      memo     = m_htile_template_memo;
+		const auto surfaces = m_surface_meta_generation.load(std::memory_order_acquire);
+		const auto clears   = m_meta_clear_generation.load(std::memory_order_acquire);
+		if (!(memo.valid && memo.address == htile_addr && memo.surface_generation == surfaces &&
+		      memo.clear_generation == clears)) {
+			std::scoped_lock lock {m_lock};
+			const auto       found = m_surface_metas.find(htile_addr);
+			const bool       is_htile =
+			    found != m_surface_metas.end() && found->second.type == MetaDataInfo::Type::HTile;
+			memo = {.address            = htile_addr,
+			        .depth_address      = is_htile ? found->second.depth_address : 0,
+			        .size               = is_htile ? found->second.size : 0,
+			        .surface_generation = surfaces,
+			        .clear_generation   = clears,
+			        .clear_mask         = is_htile ? found->second.clear_mask : 0,
+			        .stencil_clear_mask = is_htile ? found->second.stencil_clear_mask : 0,
+			        .valid_htile        = is_htile,
+			        .valid              = true};
+		}
+		if (!memo.valid_htile || memo.depth_address != owner->info.data.address ||
+		    memo.size != htile_size) {
+			return TemplateMetaReason::DepthMemo;
+		}
+		if (slice < 32 &&
+		    ((memo.clear_mask & (1u << slice)) != 0 ||
+		     (metadata.stencil_compressed && (memo.stencil_clear_mask & (1u << slice)) != 0))) {
+			return TemplateMetaReason::DepthClear;
+		}
+	}
+	return TemplateMetaReason::Ok;
+}
+
 // The part of FindImage after the lookup that runs without the lock.
 void TextureCache::FinishFind(ImageId id, const ImageDesc& desc, uint32_t metadata_base_layer) {
 	DrawPhaseTimer::ProbeScope probe(g_draw_phases, DrawPhaseTimer::FindFinish);
@@ -4931,6 +5275,7 @@ void TextureCache::SynthesizeHtile(const StaleHtile& surface) {
 			return skip("depth image gone");
 		}
 		RefreshImage(surface.image);
+		image->htile_download_gen++;
 		image->Download(copies, linear.buffer, 0, linear.size, linear.capacity);
 	}
 	HtileWriter::Surface params {};

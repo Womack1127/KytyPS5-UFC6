@@ -86,6 +86,7 @@ struct State {
 	bool     has_bda                = false;
 	bool     has_uniform_std        = false;
 	bool     has_float_ctrl_f32     = false;
+	std::string driver;                     // "<driverName> <driverInfo>"
 	std::array<bool, static_cast<size_t>(Switch::Count)> allowed {};
 };
 
@@ -190,6 +191,8 @@ bool ParseReplacementMeta(const std::string& meta_path, ReplacementMeta& out) {
 			out.max_subgroup = static_cast<uint32_t>(std::strtoul(val.c_str(), nullptr, 10));
 		} else if (key == "required_subgroup") {
 			out.required_subgroup = static_cast<uint32_t>(std::strtoul(val.c_str(), nullptr, 10));
+		} else if (key == "skip_driver") {
+			out.skip_driver = val;
 		} else if (key == "features") {
 			out.needs_fp16        = val.find("fp16") != std::string::npos;
 			out.needs_int8        = val.find("int8") != std::string::npos;
@@ -221,6 +224,11 @@ bool ReplacementCompatible(const ReplacementMeta& meta, std::string* reason, boo
 			                      g_state.subgroup_size, g_state.min_subgroup_size,
 			                      g_state.max_subgroup_size);
 		}
+		return false;
+	}
+	// A driver whose compiler crashes on this shader (RX 6000 on AMD's older shader compiler, 26.11.2).
+	if (!meta.skip_driver.empty() && g_state.driver.find(meta.skip_driver) != std::string::npos) {
+		if (reason != nullptr) *reason = fmt::format("skipped on driver \"{}\"", meta.skip_driver);
 		return false;
 	}
 	// A compute replacement that requires a size the host can request (e.g. 32 on AMD RDNA, whose
@@ -285,6 +293,7 @@ void Init(const GraphicContext&                            graphics,
 	g_state.initialized           = true;
 	g_state.force                 = EnvTruthy("KYTY_PORTABILITY_FORCE");
 	g_state.vendor_id             = props.vendorID;
+	g_state.driver                = fmt::format("{} {}", props12.driverName.data(), props12.driverInfo.data());
 	g_state.subgroup_size         = graphics.subgroup_size;
 	g_state.min_subgroup_size     = graphics.min_subgroup_size;
 	g_state.max_subgroup_size     = graphics.max_subgroup_size;

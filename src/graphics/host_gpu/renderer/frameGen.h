@@ -1,0 +1,106 @@
+#ifndef EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_FRAMEGEN_H_
+#define EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_FRAMEGEN_H_
+
+#include "graphics/host_gpu/vulkanCommon.h"
+
+#include <cstdint>
+#include <vector>
+
+namespace Libs::Graphics {
+struct GraphicContext;
+} // namespace Libs::Graphics
+
+// AMD FSR 3.1 Frame Generation (Vulkan) through AMD's signed FSR SDK 2.4.0 runtime
+// (amd_fidelityfx_loader_vk.dll + amd_fidelityfx_framegeneration_vk.dll), opt-in behind KYTY_FRAMEGEN_DIR=<folder>. Default off: when the switch
+// is unset, nothing is loaded, no extra Vulkan queues/features are requested, and the normal
+// swapchain path runs untouched.
+//
+// Works on any GPU (AMD, NVIDIA, Intel) and with any PS5 Pro upscaler route (DLSS, FSR 3.1/4, or
+// linear fallback). Uses AMD's proxy FrameInterpolationSwapChainVK and registers our VideoOut
+// overlay layer + SystemOverlay as a double-buffered premultiplied-alpha UI texture so overlays do
+// not smear.
+//
+// Switches:
+//   KYTY_FRAMEGEN_DIR=<folder>   Folder holding AMD's loader + framegeneration DLLs (enables FG;
+//                                ignored when KYTY_DLSSG=1).
+//   KYTY_FRAMEGEN_LOG=1          Per-second stats (real, generated, presented, resets) + FFX debug
+//                                messages.
+//   KYTY_FRAMEGEN_FOV=<radians>  Override vertical FOV in radians (default: KYTY_FSR_FOV or 1.0).
+//   KYTY_FRAMEGEN_DEBUG=<flags>  Optional FFX debug overlay: "tear", "reset", "pacing", "view".
+namespace Libs::Graphics::FrameGen {
+
+struct Image {
+	VkImage  image   = VK_NULL_HANDLE;
+	VkFormat format  = VK_FORMAT_UNDEFINED;
+	uint32_t width   = 0;
+	uint32_t height  = 0;
+	bool     depth   = false;
+	bool     stencil = false;
+};
+
+struct PrepareInputs {
+	Image depth;
+	Image motion;
+};
+
+struct PrepareFrame {
+	uint32_t width           = 0;
+	uint32_t height          = 0;
+	uint32_t output_width    = 0;
+	uint32_t output_height   = 0;
+	float    jitter[2]       = {};
+	float    motion_scale[2] = {};
+	float    pre_exposure    = 1.0f;
+	float    near_plane      = 0.1f;
+	float    far_plane       = 1000.0f;
+	bool     reverse_depth   = false;
+};
+
+// Dedicated queues allocated for FrameInterpolationSwapChainVK at device creation.
+// AMD's FrameInterpolationSwapChainVK::init requires gameQueue, presentQueue, and imageAcquireQueue
+// to be three distinct VkQueue handles (FrameInterpolationSwapchainVK.cpp:1503-1510).
+struct QueueHandles {
+	vk::Queue present_queue  = nullptr;
+	uint32_t  present_family = static_cast<uint32_t>(-1);
+	vk::Queue acquire_queue  = nullptr;
+	uint32_t  acquire_family = static_cast<uint32_t>(-1);
+};
+
+// KYTY_FRAMEGEN_DIR is set.
+[[nodiscard]] bool Requested();
+// Verifies AMD's Authenticode signature and loads amd_fidelityfx_loader_vk.dll. Call before vkCreateInstance.
+void Load();
+// True from Load() until Shutdown(): VulkanCreateDevice adds FG queues and shader features.
+[[nodiscard]] bool Loaded();
+// Initializes FG on the Vulkan device with its dedicated queues.
+void Init(GraphicContext& graphics, PFN_vkGetDeviceProcAddr get_device_proc_addr,
+          const QueueHandles& queues);
+// Unloads AMD's loader after the swapchain is destroyed and device is idle.
+void Shutdown();
+// True when FG is loaded, initialized, and ready to wrap the swapchain.
+[[nodiscard]] bool Active();
+
+// Swapchain lifecycle wrappers (called by Swapchain only when Active()).
+[[nodiscard]] bool CreateSwapchain(const vk::SwapchainCreateInfoKHR& create_info, bool hdr_active,
+                                   float display_refresh_hz, vk::SwapchainKHR& out_swapchain,
+                                   std::vector<vk::Image>& out_images);
+void               DestroySwapchain();
+
+[[nodiscard]] vk::Result AcquireNextImage(vk::SwapchainKHR swapchain, uint64_t timeout,
+                                          vk::Semaphore semaphore, uint32_t& out_image_index);
+
+// Called from Swapchain::Present() WITHOUT holding graphics.queue_mutex (our gameQueue submitFunc
+// locks graphics.queue_mutex internally for every vkQueueSubmit).
+[[nodiscard]] vk::Result Present(vk::SwapchainKHR swapchain, uint32_t image_index,
+                                 vk::Semaphore wait_semaphore, vk::Rect2D target_rect,
+                                 const Image* ui_image, bool new_frame);
+
+// Dispatches ffxDispatchDescFrameGenerationPrepare on the render command buffer right after the
+// PSSR2 upscale (works with DLSS, FSR, or linear fallback). Depth and motion vectors must be in
+// VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL before this call.
+[[nodiscard]] bool Prepare(vk::CommandBuffer command, const PrepareFrame& frame,
+                           const PrepareInputs& inputs, bool reset);
+
+} // namespace Libs::Graphics::FrameGen
+
+#endif // EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_FRAMEGEN_H_

@@ -265,6 +265,9 @@ std::atomic<uint64_t> g_invalidate_ns {0};
 void BufferCache::WriteDataBuffer(Buffer& buffer, uint64_t address, const void* source,
                                   uint64_t size) {
 	NoteAddrWatchUpload(address, size, "write-data (PM4 DMA/WRITE_DATA)");
+	if (buffer.CpuAddress() != 0) {
+		InvalidateUploadShadow(address, size);
+	}
 	auto* bytes = static_cast<const uint8_t*>(source);
 	while (size != 0) {
 		const auto chunk  = std::min(size, m_staging_buffer.Size());
@@ -475,6 +478,7 @@ void BufferCache::DeleteBuffer(BufferId id) {
 	}
 	{
 		const auto& buffer = m_slot_buffers[id];
+		InvalidateUploadShadow(buffer.CpuAddress(), buffer.Size());
 		auto&       freed  = m_freed_buffers[m_freed_next++ % m_freed_buffers.size()];
 		freed = {buffer.HasDeviceAddress() ? buffer.BufferDeviceAddress() : 0, buffer.Size(),
 		         buffer.CpuAddress(), m_scheduler.Active() ? m_scheduler.CurrentTick() : 0};
@@ -489,12 +493,43 @@ void BufferCache::DeleteBuffer(BufferId id) {
 		const char* text = KYTY_GETENV("KYTY_BUFFER_DELETE_ONCE");
 		return text != nullptr && std::strcmp(text, "0") != 0;
 	}();
-	if (m_scheduler.Active() && once) {
+	// KYTY_DEBUG_CLOUD32=keepalive:<N>: keep deleted VkBuffers alive for N extra ticks
+	// beyond the default double deferral to prove or rule out stale-VkBuffer UAF.
+	static const uint32_t extra_keepalive = [] {
+		const char* text = KYTY_GETENV("KYTY_DEBUG_CLOUD32");
+		if (text == nullptr) {
+			return 0u;
+		}
+		const char* pos = std::strstr(text, "keepalive:");
+		if (pos == nullptr) {
+			return 0u;
+		}
+		const auto n = static_cast<uint32_t>(std::strtoul(pos + 10, nullptr, 10));
+		return std::min(n, 64u);
+	}();
+	if (m_scheduler.Active() && once && extra_keepalive == 0u) {
 		m_scheduler.DeferOperation([this, id] { m_slot_buffers.erase(id); });
 	} else if (m_scheduler.Active()) {
-		m_scheduler.DeferOperation([this, id] {
-			m_scheduler.DeferOperation([this, id] { m_slot_buffers.erase(id); });
-		});
+		if (extra_keepalive == 0u) {
+			m_scheduler.DeferOperation([this, id] {
+				m_scheduler.DeferOperation([this, id] { m_slot_buffers.erase(id); });
+			});
+		} else {
+			struct DeferredErase {
+				BufferCache* cache;
+				BufferId     id;
+				uint32_t     remaining;
+				void         operator()() const {
+					if (remaining <= 1u) {
+						cache->m_slot_buffers.erase(id);
+						return;
+					}
+					cache->m_scheduler.DeferOperation(
+					    DeferredErase {cache, id, remaining - 1u});
+				}
+			};
+			m_scheduler.DeferOperation(DeferredErase {this, id, 2u + extra_keepalive});
+		}
 	} else {
 		m_slot_buffers.erase(id);
 	}
@@ -2072,6 +2107,198 @@ void BufferCache::NoteBdaPass(uint64_t elapsed_ns) {
 
 static bool DeferProtectsEnabled();
 
+// KYTY_UPLOAD_DEDUP=1 (cloud-36): compare read-only CPU-dirty upload pages byte-for-byte against
+// a shadow copy of the last uploaded bytes for that VkBuffer; skip identical 4 KiB pages and trim
+// partially changed pages to the changed dword span.
+static bool UploadDedupOn() noexcept {
+	static const bool enabled = [] {
+		const char* text = KYTY_GETENV("KYTY_UPLOAD_DEDUP");
+		return text != nullptr && text[0] == '1';
+	}();
+	return enabled;
+}
+
+// KYTY_UPLOAD_WAR_EXEC_ONLY=1 (cloud-36): for uploads whose destination range has no GPU writes,
+// make the pre-upload barrier an execution-only WAR dependency (srcAccessMask=0, dstAccessMask=0)
+// on exact buffer-accessing stages (excluding ROP stages), and coalesce contiguous copy regions.
+static bool UploadWarExecOnlyOn() noexcept {
+	static const bool enabled = [] {
+		const char* text = KYTY_GETENV("KYTY_UPLOAD_WAR_EXEC_ONLY");
+		return text != nullptr && text[0] == '1';
+	}();
+	return enabled;
+}
+
+static void NoteUploadWarExecOnly(uint64_t batch_war, uint64_t batch_waw, uint64_t single_war,
+                                  uint64_t merged_regions) {
+	thread_local uint64_t                              t_batch_war      = 0;
+	thread_local uint64_t                              t_batch_waw      = 0;
+	thread_local uint64_t                              t_single_war     = 0;
+	thread_local uint64_t                              t_merged_regions = 0;
+	thread_local std::chrono::steady_clock::time_point next_print {};
+	t_batch_war += batch_war;
+	t_batch_waw += batch_waw;
+	t_single_war += single_war;
+	t_merged_regions += merged_regions;
+	const auto now = std::chrono::steady_clock::now();
+	if (next_print == std::chrono::steady_clock::time_point {}) {
+		next_print = now + std::chrono::seconds(5);
+		return;
+	}
+	if (now >= next_print) {
+		next_print = now + std::chrono::seconds(5);
+		std::printf("upload-war-exec-only: batch_war=%" PRIu64 " batch_waw=%" PRIu64
+		            " single_war=%" PRIu64 " merged_regions=%" PRIu64 "\n",
+		            t_batch_war, t_batch_waw, t_single_war, t_merged_regions);
+		std::fflush(stdout);
+	}
+}
+
+void BufferCache::InvalidateUploadShadow(uint64_t vaddr, uint64_t size) {
+	if (m_upload_shadow.empty() || size == 0) {
+		return;
+	}
+	const uint64_t first_page = vaddr & ~(UploadShadowPageSize - 1u);
+	const uint64_t end_addr   = vaddr > UINT64_MAX - size ? UINT64_MAX : vaddr + size;
+	const uint64_t last_page  = (end_addr - 1u) & ~(UploadShadowPageSize - 1u);
+	const uint64_t page_count = (last_page - first_page) / UploadShadowPageSize + 1u;
+	if (page_count >= UploadShadowSlots) {
+		for (auto& slot: m_upload_shadow) {
+			slot.valid = false;
+		}
+		return;
+	}
+	for (uint64_t i = 0; i < page_count; ++i) {
+		const uint64_t page = first_page + i * UploadShadowPageSize;
+		auto&          slot = m_upload_shadow[(page >> 12u) % UploadShadowSlots];
+		if (slot.valid && slot.page == page) {
+			slot.valid = false;
+		}
+	}
+}
+
+void BufferCache::DedupUploadCopies(const Buffer& buffer, std::vector<vk::BufferCopy>& copies,
+                                    uint64_t& total_size) {
+	if (copies.empty()) {
+		return;
+	}
+	if (m_upload_shadow.empty()) {
+		m_upload_shadow.resize(UploadShadowSlots);
+	}
+	thread_local uint64_t                              skipped_pages   = 0;
+	thread_local uint64_t                              trimmed_pages   = 0;
+	thread_local uint64_t                              kept_pages      = 0;
+	thread_local uint64_t                              skipped_uploads = 0;
+	thread_local uint64_t                              saved_bytes     = 0;
+	thread_local std::chrono::steady_clock::time_point next_print {};
+
+	alignas(64) std::array<uint8_t, UploadShadowPageSize> probe {};
+	const auto vk_buf       = static_cast<VkBuffer>(buffer.Handle());
+	const auto buffer_vaddr = buffer.CpuAddress();
+
+	std::vector<vk::BufferCopy> filtered;
+	filtered.reserve(copies.size());
+	uint64_t new_total = 0;
+
+	const auto push_region = [&](uint64_t dst_offset, uint64_t bytes) {
+		if (bytes == 0) {
+			return;
+		}
+		if (!filtered.empty()) {
+			auto& prev = filtered.back();
+			if (prev.dstOffset + prev.size == dst_offset) {
+				prev.size += bytes;
+				new_total += bytes;
+				return;
+			}
+		}
+		filtered.emplace_back(new_total, dst_offset, bytes);
+		new_total += bytes;
+	};
+
+	for (const auto& copy: copies) {
+		uint64_t cur_addr = buffer_vaddr + copy.dstOffset;
+		uint64_t rem      = copy.size;
+		while (rem != 0) {
+			const uint64_t page       = cur_addr & ~(UploadShadowPageSize - 1u);
+			const uint64_t page_off   = cur_addr - page;
+			const uint64_t chunk_size = std::min(rem, UploadShadowPageSize - page_off);
+			auto&          slot       = m_upload_shadow[(page >> 12u) % UploadShadowSlots];
+			if (page_off != 0 || chunk_size != UploadShadowPageSize) {
+				// Partial page: invalidate shadow entry and upload unchanged.
+				if (slot.valid && slot.page == page) {
+					slot.valid = false;
+				}
+				push_region(cur_addr - buffer_vaddr, chunk_size);
+				kept_pages++;
+			} else if (!Libs::LibKernel::Memory::TryReadBacking(page, probe.data(),
+			                                                    UploadShadowPageSize)) {
+				if (slot.valid && slot.page == page) {
+					slot.valid = false;
+				}
+				push_region(cur_addr - buffer_vaddr, UploadShadowPageSize);
+				kept_pages++;
+			} else if (slot.valid && slot.page == page && slot.vk_buffer == vk_buf &&
+			           slot.buffer_vaddr == buffer_vaddr) {
+				if (std::memcmp(probe.data(), slot.data.data(), UploadShadowPageSize) == 0) {
+					skipped_pages++;
+					saved_bytes += UploadShadowPageSize;
+				} else {
+					// Find exact changed dword span [first, last).
+					const auto* cur_w = reinterpret_cast<const uint32_t*>(probe.data());
+					const auto* old_w = reinterpret_cast<const uint32_t*>(slot.data.data());
+					constexpr size_t kWords = UploadShadowPageSize / sizeof(uint32_t);
+					size_t           first  = 0;
+					while (first < kWords && cur_w[first] == old_w[first]) {
+						first++;
+					}
+					size_t last = kWords;
+					while (last > first && cur_w[last - 1] == old_w[last - 1]) {
+						last--;
+					}
+					std::memcpy(slot.data.data() + first * 4u, probe.data() + first * 4u,
+					            (last - first) * 4u);
+					const uint64_t diff_bytes = (last - first) * 4u;
+					push_region((page - buffer_vaddr) + first * 4u, diff_bytes);
+					if (diff_bytes < UploadShadowPageSize) {
+						trimmed_pages++;
+						saved_bytes += UploadShadowPageSize - diff_bytes;
+					} else {
+						kept_pages++;
+					}
+				}
+			} else {
+				slot.page         = page;
+				slot.buffer_vaddr = buffer_vaddr;
+				slot.vk_buffer    = vk_buf;
+				slot.valid        = true;
+				std::memcpy(slot.data.data(), probe.data(), UploadShadowPageSize);
+				push_region(cur_addr - buffer_vaddr, UploadShadowPageSize);
+				kept_pages++;
+			}
+			cur_addr += chunk_size;
+			rem -= chunk_size;
+		}
+	}
+
+	if (filtered.empty()) {
+		skipped_uploads++;
+	}
+	copies     = std::move(filtered);
+	total_size = new_total;
+
+	const auto now = std::chrono::steady_clock::now();
+	if (next_print == std::chrono::steady_clock::time_point {}) {
+		next_print = now + std::chrono::seconds(5);
+	} else if (now >= next_print) {
+		next_print = now + std::chrono::seconds(5);
+		std::printf("upload-dedup: skipped_pages=%" PRIu64 " trimmed_pages=%" PRIu64
+		            " kept_pages=%" PRIu64 " skipped_uploads=%" PRIu64 " saved_kb=%" PRIu64 "\n",
+		            skipped_pages, trimmed_pages, kept_pages, skipped_uploads, saved_bytes / 1024u);
+		std::fflush(stdout);
+	}
+}
+
 bool BufferCache::SynchronizeBuffer(Buffer& buffer, uint64_t vaddr, uint64_t size, bool is_written,
                                     bool is_texel_buffer) {
 	std::vector<vk::BufferCopy> copies;
@@ -2086,6 +2313,7 @@ bool BufferCache::SynchronizeBuffer(Buffer& buffer, uint64_t vaddr, uint64_t siz
 	const bool defer = !is_written && DeferProtectsEnabled() && m_staging_buffer.IsCoherent();
 	if (is_written) {
 		WatchGpuWrite(vaddr, size);
+		InvalidateUploadShadow(vaddr, size);
 	}
 	// KYTY_DEBUG_SYNC_SIZE=<hex size>: the first synchronization of each address with exactly that
 	// binding size prints the tracker state (CPU/GPU modified), the bytes it uploads and the NaN
@@ -2129,6 +2357,11 @@ bool BufferCache::SynchronizeBuffer(Buffer& buffer, uint64_t vaddr, uint64_t siz
 			std::fflush(stdout);
 		}
 	}
+	// Query GPU-modified state before entering ForEachUploadRange (which holds the tracker lock).
+	const bool region_gpu_modified =
+	    (UploadDedupOn() || UploadWarExecOnlyOn()) &&
+	    (m_gpu_modified_ranges.Intersects(vaddr, size) ||
+	     m_memory_tracker.IsRegionGpuModified(vaddr, size));
 	PageManager::DeferProtects(defer);
 	const auto pushes = defer ? PageManager::DeferredPushes() : 0;
 	m_memory_tracker.ForEachUploadRange(
@@ -2141,6 +2374,10 @@ bool BufferCache::SynchronizeBuffer(Buffer& buffer, uint64_t vaddr, uint64_t siz
 	    },
 	    [&]() noexcept {
 		    const uint64_t copy_start = stats_on ? SyncStats::Now() : 0;
+		    if (UploadDedupOn() && !is_written && !is_texel_buffer && !copies.empty() &&
+		        !region_gpu_modified) {
+			    DedupUploadCopies(buffer, copies, total_size);
+		    }
 		    source = UploadCopies(buffer, copies, total_size,
 		                          defer && PageManager::DeferredPushes() != pushes);
 		    if (stats_on) {
@@ -2180,7 +2417,7 @@ bool BufferCache::SynchronizeBuffer(Buffer& buffer, uint64_t vaddr, uint64_t siz
 		ClampBufferCopies(copies, StagingCapacity(source),
 		                  buffer.Size(), "upload", buffer.CpuAddress());
 		if (!copies.empty()) {
-			QueueUpload(source, buffer.Handle(), std::move(copies));
+			QueueUpload(source, buffer.Handle(), std::move(copies), region_gpu_modified);
 		}
 	} else if (source) {
 		auto& command = m_scheduler.Current();
@@ -2196,8 +2433,8 @@ bool BufferCache::SynchronizeBuffer(Buffer& buffer, uint64_t vaddr, uint64_t siz
 		static FileSwitch narrow_buf_off(KYTY_GETENV("KYTY_BUFFER_UPLOAD_NARROW_OFF_FILE"),
 		                                 "buffer-upload-narrow");
 		const bool narrow_buf = narrow_buf_cfg && !narrow_buf_off.Exists();
-		// KYTY_UPLOAD_BARRIER_TIGHT=1 (cloud-26): range-precise buffer barriers with exact
-		// buffer-accessing stages (excludes ROP stages from eAllGraphics).
+		// KYTY_UPLOAD_BARRIER_TIGHT=1 (cloud-26) / KYTY_BUFFER_BARRIER_EXACT=1 (cloud-35):
+		// range-precise buffer barriers with exact buffer-accessing stages (excludes ROP stages).
 		static const bool tight_upload = [] {
 			const char* text = KYTY_GETENV("KYTY_UPLOAD_BARRIER_TIGHT");
 			const bool  on   = text != nullptr && text[0] == '1';
@@ -2207,7 +2444,13 @@ bool BufferCache::SynchronizeBuffer(Buffer& buffer, uint64_t vaddr, uint64_t siz
 			}
 			return on;
 		}();
-		const bool use_narrow = narrow_buf || tight_upload;
+		static const bool exact_buf = [] {
+			const char* text = KYTY_GETENV("KYTY_BUFFER_BARRIER_EXACT");
+			return text != nullptr && text[0] == '1';
+		}();
+		const bool war_exec   = UploadWarExecOnlyOn();
+		const bool use_exact  = tight_upload || exact_buf || war_exec;
+		const bool use_narrow = narrow_buf || use_exact;
 		ClampBufferCopies(copies, StagingCapacity(source),
 		                  buffer.Size(), "upload", buffer.CpuAddress());
 		vk::DeviceSize span_begin = 0;
@@ -2234,17 +2477,24 @@ bool BufferCache::SynchronizeBuffer(Buffer& buffer, uint64_t vaddr, uint64_t siz
 		                                 vk::PipelineStageFlagBits::eFragmentShader |
 		                                 vk::PipelineStageFlagBits::eComputeShader |
 		                                 vk::PipelineStageFlagBits::eTransfer;
-		const auto stages = tight_upload ? vk::PipelineStageFlags {kTightBufStages}
+		const auto stages = use_exact    ? vk::PipelineStageFlags {kTightBufStages}
 		                    : narrow_buf ? vk::PipelineStageFlags {kBufStages}
 		                                 : vk::PipelineStageFlags {vk::PipelineStageFlagBits::eAllCommands};
 		const auto dep_flags = use_narrow ? vk::DependencyFlags {}
 		                                  : vk::DependencyFlags {vk::DependencyFlagBits::eByRegion};
+		const bool single_war_only = war_exec && !is_written && !region_gpu_modified;
 		vk::BufferMemoryBarrier before {};
-		before.srcAccessMask =
-		    use_narrow ? (vk::AccessFlagBits::eShaderWrite | vk::AccessFlagBits::eTransferWrite)
-		               : (vk::AccessFlagBits::eMemoryRead | vk::AccessFlagBits::eMemoryWrite |
-		                  vk::AccessFlagBits::eTransferRead | vk::AccessFlagBits::eTransferWrite);
-		before.dstAccessMask       = vk::AccessFlagBits::eTransferWrite;
+		if (single_war_only) {
+			before.srcAccessMask = {};
+			before.dstAccessMask = {};
+			NoteUploadWarExecOnly(0, 0, 1, 0);
+		} else {
+			before.srcAccessMask =
+			    use_narrow ? (vk::AccessFlagBits::eShaderWrite | vk::AccessFlagBits::eTransferWrite)
+			               : (vk::AccessFlagBits::eMemoryRead | vk::AccessFlagBits::eMemoryWrite |
+			                  vk::AccessFlagBits::eTransferRead | vk::AccessFlagBits::eTransferWrite);
+			before.dstAccessMask = vk::AccessFlagBits::eTransferWrite;
+		}
 		before.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
 		before.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
 		before.buffer              = buffer.Handle();
@@ -2278,7 +2528,11 @@ bool BufferCache::SynchronizeBuffer(Buffer& buffer, uint64_t vaddr, uint64_t siz
 		}
 	}
 	if (is_texel_buffer && !is_written) {
-		return SynchronizeBufferFromImage(buffer, vaddr, size);
+		const bool copied = SynchronizeBufferFromImage(buffer, vaddr, size);
+		if (copied) {
+			InvalidateUploadShadow(vaddr, size);
+		}
+		return copied;
 	}
 	return false;
 }
@@ -2331,6 +2585,39 @@ static bool FillBatchNarrowOn() {
 	return !off.Exists();
 }
 
+// KYTY_BUFFER_BARRIER_EXACT=1 (cloud-35): replace eAllGraphics with exact buffer-accessing
+// shader/input/indirect/transfer stages (excluding ROP color/depth stages) in upload-batch,
+// fill-batch, and single-buffer upload barriers.
+static bool BufferBarrierExactOn() noexcept {
+	static const bool enabled = [] {
+		const char* text = KYTY_GETENV("KYTY_BUFFER_BARRIER_EXACT");
+		return text != nullptr && text[0] == '1';
+	}();
+	return enabled;
+}
+
+static void NoteBufferBarrierExact(bool is_upload_batch) {
+	thread_local uint64_t                              upload_batches = 0;
+	thread_local uint64_t                              fill_batches   = 0;
+	thread_local std::chrono::steady_clock::time_point next_print {};
+	if (is_upload_batch) {
+		upload_batches++;
+	} else {
+		fill_batches++;
+	}
+	const auto now = std::chrono::steady_clock::now();
+	if (next_print == std::chrono::steady_clock::time_point {}) {
+		next_print = now + std::chrono::seconds(5);
+		return;
+	}
+	if (now >= next_print) {
+		next_print = now + std::chrono::seconds(5);
+		std::printf("buffer-barrier-exact: upload_batch=%" PRIu64 " fill_batch=%" PRIu64 "\n",
+		            upload_batches, fill_batches);
+		std::fflush(stdout);
+	}
+}
+
 void BufferCache::QueueFill(Buffer& dst, uint64_t offset, uint64_t size, uint32_t value,
                             FillSite site) {
 	if (!FillBatchOn()) {
@@ -2377,11 +2664,26 @@ void BufferCache::FlushFillBatch() {
 	command.EndRendering();
 	const auto native = command.Handle();
 	GpuZones::Mark(native, DrainStats::Zone::BufferCopy, 4); // key 4: fill
-	if (FillBatchNarrowOn()) {
-		constexpr auto kBufferStages = vk::PipelineStageFlagBits::eDrawIndirect |
-		                               vk::PipelineStageFlagBits::eAllGraphics |
-		                               vk::PipelineStageFlagBits::eComputeShader |
-		                               vk::PipelineStageFlagBits::eTransfer;
+	const bool exact_fill = BufferBarrierExactOn();
+	if (FillBatchNarrowOn() || exact_fill) {
+		constexpr auto kTightFillStages = vk::PipelineStageFlagBits::eDrawIndirect |
+		                                  vk::PipelineStageFlagBits::eVertexInput |
+		                                  vk::PipelineStageFlagBits::eVertexShader |
+		                                  vk::PipelineStageFlagBits::eTessellationControlShader |
+		                                  vk::PipelineStageFlagBits::eTessellationEvaluationShader |
+		                                  vk::PipelineStageFlagBits::eGeometryShader |
+		                                  vk::PipelineStageFlagBits::eFragmentShader |
+		                                  vk::PipelineStageFlagBits::eComputeShader |
+		                                  vk::PipelineStageFlagBits::eTransfer;
+		const vk::PipelineStageFlags kBufferStages =
+		    exact_fill ? vk::PipelineStageFlags {kTightFillStages}
+		               : vk::PipelineStageFlags {vk::PipelineStageFlagBits::eDrawIndirect |
+		                                         vk::PipelineStageFlagBits::eAllGraphics |
+		                                         vk::PipelineStageFlagBits::eComputeShader |
+		                                         vk::PipelineStageFlagBits::eTransfer};
+		if (exact_fill) {
+			NoteBufferBarrierExact(false);
+		}
 		std::vector<vk::BufferMemoryBarrier> barriers;
 		barriers.reserve(m_pending_fill_spans.size());
 		for (const auto& [vk_buf, span]: m_pending_fill_spans) {
@@ -2455,7 +2757,7 @@ BufferCache::UploadBatchScope::~UploadBatchScope() {
 }
 
 void BufferCache::QueueUpload(vk::Buffer source, vk::Buffer destination,
-                              std::vector<vk::BufferCopy>&& copies) {
+                              std::vector<vk::BufferCopy>&& copies, bool gpu_written) {
 	vk::DeviceSize begin = std::numeric_limits<vk::DeviceSize>::max();
 	vk::DeviceSize end   = 0;
 	for (const auto& copy: copies) {
@@ -2497,9 +2799,11 @@ void BufferCache::QueueUpload(vk::Buffer source, vk::Buffer destination,
 		}
 	}
 	if (span == m_pending_spans.end()) {
-		m_pending_spans.emplace(key, std::pair {begin, end});
+		m_pending_spans.emplace(key, PendingSpan {begin, end, gpu_written});
 	} else {
-		span->second = {std::min(span->second.first, begin), std::max(span->second.second, end)};
+		span->second.first       = std::min(span->second.first, begin);
+		span->second.second      = std::max(span->second.second, end);
+		span->second.gpu_written = span->second.gpu_written || gpu_written;
 	}
 	if (!m_pending_uploads.empty() && m_pending_uploads.back().source == source &&
 	    m_pending_uploads.back().destination == destination) {
@@ -2527,7 +2831,9 @@ void BufferCache::FlushUploadBatch() {
 		const char* text = KYTY_GETENV("KYTY_UPLOAD_BARRIER_TIGHT");
 		return text != nullptr && text[0] == '1';
 	}();
-	if (UploadBatchNarrowOn() || tight_batch) {
+	const bool war_exec    = UploadWarExecOnlyOn();
+	const bool exact_batch = tight_batch || BufferBarrierExactOn() || war_exec;
+	if (UploadBatchNarrowOn() || exact_batch) {
 		constexpr auto kTightBufferStages = vk::PipelineStageFlagBits::eDrawIndirect |
 		                                    vk::PipelineStageFlagBits::eVertexInput |
 		                                    vk::PipelineStageFlagBits::eVertexShader |
@@ -2538,20 +2844,32 @@ void BufferCache::FlushUploadBatch() {
 		                                    vk::PipelineStageFlagBits::eComputeShader |
 		                                    vk::PipelineStageFlagBits::eTransfer;
 		const vk::PipelineStageFlags kBufferStages =
-		    tight_batch ? vk::PipelineStageFlags {kTightBufferStages}
+		    exact_batch ? vk::PipelineStageFlags {kTightBufferStages}
 		                : vk::PipelineStageFlags {vk::PipelineStageFlagBits::eDrawIndirect |
 		                                          vk::PipelineStageFlagBits::eAllGraphics |
 		                                          vk::PipelineStageFlagBits::eComputeShader |
 		                                          vk::PipelineStageFlagBits::eTransfer};
+		if (BufferBarrierExactOn()) {
+			NoteBufferBarrierExact(true);
+		}
 		std::vector<vk::BufferMemoryBarrier> barriers;
 		barriers.reserve(m_pending_spans.size());
+		uint64_t batch_war = 0;
+		uint64_t batch_waw = 0;
 		for (const auto& [vk_buf, span]: m_pending_spans) {
 			if (span.second <= span.first) {
 				continue;
 			}
 			vk::BufferMemoryBarrier b {};
-			b.srcAccessMask       = vk::AccessFlagBits::eShaderWrite | vk::AccessFlagBits::eTransferWrite;
-			b.dstAccessMask       = vk::AccessFlagBits::eTransferWrite;
+			if (war_exec && !span.gpu_written) {
+				b.srcAccessMask = {};
+				b.dstAccessMask = {};
+				batch_war++;
+			} else {
+				b.srcAccessMask = vk::AccessFlagBits::eShaderWrite | vk::AccessFlagBits::eTransferWrite;
+				b.dstAccessMask = vk::AccessFlagBits::eTransferWrite;
+				batch_waw++;
+			}
 			b.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
 			b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
 			b.buffer              = vk::Buffer {vk_buf};
@@ -2562,9 +2880,28 @@ void BufferCache::FlushUploadBatch() {
 		DrainStats::NoteBarrier("buffer upload-batch", kBufferStages, vk::PipelineStageFlagBits::eTransfer);
 		native.pipelineBarrier(kBufferStages, vk::PipelineStageFlagBits::eTransfer, {}, 0, nullptr,
 		                       static_cast<uint32_t>(barriers.size()), barriers.data(), 0, nullptr);
-		for (const auto& upload: m_pending_uploads) {
+		uint64_t merged_regions = 0;
+		for (auto& upload: m_pending_uploads) {
+			if (war_exec && upload.copies.size() > 1) {
+				size_t write_idx = 0;
+				for (size_t i = 1; i < upload.copies.size(); ++i) {
+					auto& prev = upload.copies[write_idx];
+					const auto& cur = upload.copies[i];
+					if (prev.srcOffset + prev.size == cur.srcOffset &&
+					    prev.dstOffset + prev.size == cur.dstOffset) {
+						prev.size += cur.size;
+						merged_regions++;
+					} else {
+						upload.copies[++write_idx] = cur;
+					}
+				}
+				upload.copies.resize(write_idx + 1);
+			}
 			native.copyBuffer(upload.source, upload.destination,
 			                  static_cast<uint32_t>(upload.copies.size()), upload.copies.data());
+		}
+		if (war_exec) {
+			NoteUploadWarExecOnly(batch_war, batch_waw, 0, merged_regions);
 		}
 		const auto after_dst = LaterAccessOr(
 		    LaterSite::BufferCache,
@@ -3489,9 +3826,56 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainBuffer(uint64_t vaddr, uint64_t 
 	// bound again rather than copied again (Sky Garden binds most such ranges several times an
 	// epoch): while the copy's command buffer is current and no buffer or image became
 	// GPU-written since. KYTY_DEBUG_STREAM_REUSE=0 copies every time.
+	// KYTY_STREAM_READ_LARGE=1 (cloud-36): serve repeatedly CPU-written read-only buffers larger
+	// than CACHING_PAGESIZE (up to KYTY_STREAM_READ_MAX_KB, default 256 KiB) directly from the
+	// host-visible stream ring so ObtainBuffer avoids vkCmdCopyBuffer, barriers, and EndRendering.
+	static const bool stream_read_large = [] {
+		const char* text = KYTY_GETENV("KYTY_STREAM_READ_LARGE");
+		return text != nullptr && text[0] == '1';
+	}();
+	static const uint64_t stream_read_max = [] {
+		const char* text = KYTY_GETENV("KYTY_STREAM_READ_MAX_KB");
+		return (text != nullptr ? std::strtoull(text, nullptr, 10) : 256ull) * 1024ull;
+	}();
+	const bool large_candidate = stream_read_large && !is_written && !cpu_clean && !is_texel_buffer &&
+	                             size > CACHING_PAGESIZE && size <= stream_read_max;
+	DynamicReadSlot* dynamic_slot = nullptr;
+	bool             stream_large = false;
+	if (large_candidate) {
+		dynamic_slot =
+		    &m_dynamic_read_slots[((vaddr >> 12u) ^ (size >> 10u)) % m_dynamic_read_slots.size()];
+		if (dynamic_slot->vaddr == vaddr && dynamic_slot->size == size && dynamic_slot->hits >= 2 &&
+		    m_gc_tick - dynamic_slot->last_sync_tick < 64u) {
+			stream_large              = true;
+			dynamic_slot->last_gc_tick = m_gc_tick;
+		}
+	}
+	const bool allow_stream = !is_written && !cpu_clean && (size <= CACHING_PAGESIZE || stream_large);
+	auto       note_stream_large = [](bool reused, uint64_t bytes) {
+		thread_local uint64_t                              streamed_cnt = 0;
+		thread_local uint64_t                              reused_cnt   = 0;
+		thread_local uint64_t                              streamed_b   = 0;
+		thread_local std::chrono::steady_clock::time_point next_print {};
+		if (reused) {
+			reused_cnt++;
+		} else {
+			streamed_cnt++;
+			streamed_b += bytes;
+		}
+		const auto now = std::chrono::steady_clock::now();
+		if (next_print == std::chrono::steady_clock::time_point {}) {
+			next_print = now + std::chrono::seconds(5);
+		} else if (now >= next_print) {
+			next_print = now + std::chrono::seconds(5);
+			std::printf("stream-read-large: streamed=%" PRIu64 " reused=%" PRIu64 " kb=%" PRIu64
+			            "\n",
+			            streamed_cnt, reused_cnt, streamed_b / 1024u);
+			std::fflush(stdout);
+		}
+	};
 	StreamCopy* copy_slot = nullptr;
 	uint64_t    epoch     = 0;
-	if (!is_written && !cpu_clean && size <= CACHING_PAGESIZE && StreamReuseEnabled()) {
+	if (allow_stream && StreamReuseEnabled()) {
 		epoch     = m_scheduler.Context().CurrentBdaEpoch();
 		copy_slot = &m_stream_copies[((vaddr >> 4u) ^ (vaddr >> 16u) ^ size) % StreamCopySlots];
 		const auto& copy = *copy_slot;
@@ -3500,14 +3884,16 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainBuffer(uint64_t vaddr, uint64_t 
 		    copy.image_writes == m_texture_cache.GpuModifiedGeneration() &&
 		    copy.stream == &ActiveStream()) {
 			if (!VerifyStreamReuse(copy)) {
+				if (stream_large) {
+					note_stream_large(true, size);
+				}
 				stats_scope.path = ObtainStats::StreamReuse;
 				TouchStreamOwner(id, vaddr, size);
 				return {copy.stream, copy.offset};
 			}
 		}
 	}
-	if (!is_written && !cpu_clean && size <= CACHING_PAGESIZE &&
-	    m_memory_tracker.IsRegionOnlyCpuModified(vaddr, size)) {
+	if (allow_stream && m_memory_tracker.IsRegionOnlyCpuModified(vaddr, size)) {
 		const auto alignment = std::max<uint64_t>(
 		    m_graphics.physical_device_properties.limits.minUniformBufferOffsetAlignment, 1);
 		DrawPhaseTimer::ProbeScope probe(g_draw_phases, DrawPhaseTimer::StreamCopy);
@@ -3519,6 +3905,9 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainBuffer(uint64_t vaddr, uint64_t 
 			std::memcpy(mapped, reinterpret_cast<const void*>(vaddr), size);
 			stream.Commit();
 			RecordUpload(UploadSource::Stream, vaddr, size);
+			if (stream_large) {
+				note_stream_large(false, size);
+			}
 			if (copy_slot != nullptr && epoch != 0) {
 				*copy_slot = {.vaddr        = vaddr,
 				              .size         = size,
@@ -3545,15 +3934,33 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainBuffer(uint64_t vaddr, uint64_t 
 	if (!cpu_clean) {
 		(void)SynchronizeBuffer(buffer, vaddr, size, is_written, is_texel_buffer);
 		stats_scope.path = m_last_sync_uploaded ? ObtainStats::SyncUpload : ObtainStats::SyncNone;
+		if (dynamic_slot != nullptr && m_last_sync_uploaded) {
+			if (dynamic_slot->vaddr == vaddr && dynamic_slot->size == size &&
+			    m_gc_tick - dynamic_slot->last_gc_tick <= 8u) {
+				dynamic_slot->hits =
+				    static_cast<uint8_t>(dynamic_slot->hits < 4u ? dynamic_slot->hits + 1u : 4u);
+				dynamic_slot->last_gc_tick   = m_gc_tick;
+				dynamic_slot->last_sync_tick = m_gc_tick;
+			} else {
+				*dynamic_slot = {.vaddr          = vaddr,
+				                 .size           = size,
+				                 .last_gc_tick   = m_gc_tick,
+				                 .last_sync_tick = m_gc_tick,
+				                 .hits           = 1u};
+			}
+		}
 	} else if (is_texel_buffer) {
 		// SynchronizeBuffer's image half: the CPU upload has nothing to copy.
-		(void)SynchronizeBufferFromImage(buffer, vaddr, size);
+		if (SynchronizeBufferFromImage(buffer, vaddr, size)) {
+			InvalidateUploadShadow(vaddr, size);
+		}
 		stats_scope.path = m_last_image_found ? ObtainStats::TexelImage : ObtainStats::TexelNone;
 	}
 	if (is_written) {
 		stats_scope.path = ObtainStats::Written;
 		NoteAddrWatchUpload(vaddr, size, cpu_clean ? "gpu-write-mark(cpu-clean)" : "gpu-write-mark");
 		WatchGpuWrite(vaddr, size);
+		InvalidateUploadShadow(vaddr, size);
 		if (m_gpu_modified_ranges.Add(vaddr, size)) {
 			m_gpu_dirty_generation++;
 		}
@@ -3711,6 +4118,7 @@ void BufferCache::MirrorLabel(uint64_t vaddr, const void* data, uint32_t size) {
 	if ((vaddr & 3u) != 0 || size == 0 || (size & 3u) != 0) {
 		EXIT("BufferCache: label mirror must be dword aligned\n");
 	}
+	InvalidateUploadShadow(vaddr, size);
 	auto [dst, dst_offset] = ObtainBuffer(vaddr, size, false, true);
 	if (m_graphics.buffer_marker_enabled) {
 		// As the PS5 writes a label: once all earlier commands are done, without holding later

@@ -1868,6 +1868,27 @@ int KYTY_SYSV_ABI PadIsRemoteController(int handle, bool* is_remote) {
 	return OK;
 }
 
+static std::atomic<uint64_t> g_last_pad_read_ns {0};
+
+static bool DebugLatencyEnabled() noexcept {
+	static const bool enabled = [] {
+		const char* text = KYTY_GETENV("KYTY_DEBUG_LATENCY");
+		return text != nullptr && std::strcmp(text, "0") != 0;
+	}();
+	return enabled;
+}
+
+static uint64_t LatencyNowNs() noexcept {
+	return static_cast<uint64_t>(
+	    std::chrono::duration_cast<std::chrono::nanoseconds>(
+	        std::chrono::steady_clock::now().time_since_epoch())
+	        .count());
+}
+
+uint64_t LastPadReadNs() noexcept {
+	return g_last_pad_read_ns.load(std::memory_order_acquire);
+}
+
 int KYTY_SYSV_ABI PadReadState(int handle, PadData* data) {
 	PRINT_NAME();
 
@@ -1885,6 +1906,9 @@ int KYTY_SYSV_ABI PadReadState(int handle, PadData* data) {
 	ForHandle(handle)->ReadState(&state, &connected, &connected_count);
 
 	pad_fill_data(data, state, connected, connected_count, handle == PAD_HANDLE ? 0 : 1);
+	if (DebugLatencyEnabled()) [[unlikely]] {
+		g_last_pad_read_ns.store(LatencyNowNs(), std::memory_order_release);
+	}
 
 	return OK;
 }
@@ -1918,6 +1942,9 @@ int KYTY_SYSV_ABI PadRead(int handle, PadData* data, int num) {
 
 	for (int i = 0; i < ret_num; i++) {
 		pad_fill_data(&data[i], states[i], connected, connected_count, handle == PAD_HANDLE ? 0 : 1);
+	}
+	if (DebugLatencyEnabled()) [[unlikely]] {
+		g_last_pad_read_ns.store(LatencyNowNs(), std::memory_order_release);
 	}
 
 	return ret_num;

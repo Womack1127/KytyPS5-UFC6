@@ -157,8 +157,11 @@ include_directories(
 	${PROJECT_BINARY_DIR}
 	${KYTY_SOURCE_DIR}
 	# AMD FidelityFX API headers (MIT, AMD FSR SDK 2.4.0; 3rdparty/FidelityFX/license.md) for
-	# graphics/host_gpu/renderer/fsr.cpp, which loads AMD's runtime DLLs at run time (PORTHEON).
+	# graphics/host_gpu/renderer/fsr.cpp and frameGen.cpp, which load AMD's runtime DLLs at run time.
 	${KYTY_THIRD_PARTY_DIR}/FidelityFX
+	# NVIDIA Streamline 2.14.16 headers (MIT, 3rdparty/Streamline/include) for dlssg.cpp:
+	# DLSS Frame Generation on Vulkan via manual hooking (sl.interposer.dll, loaded at run time).
+	${KYTY_THIRD_PARTY_DIR}/Streamline/include
 )
 
 set(KYTY_VERSION "${PROJECT_VERSION}")

@@ -41,8 +41,40 @@ PS5 PRO + DLSS (optional, NVIDIA RTX)
 PS5 Pro mode upscales with NVIDIA DLSS. Put nvngx_dlss.dll in the "dlss" folder next to the launcher
 (PORTHEON users: it is found automatically). Then turn on Settings > Graphics > Upscaling / PS5 Pro.
 
+PS5 PRO + FSR (optional, any graphics card)
+PS5 Pro mode can upscale with AMD FSR instead: FSR 4 on Radeon RX 9000, FSR 3.1 on other cards. AMD's
+runtime is included in the "fsr" folder. Choose "PS5 Pro + FSR" in Settings > Graphics > Upscaling / PS5 Pro.
+
+FRAME GENERATION (optional, needs PS5 Pro mode and a 120 Hz+ screen)
+AMD FSR frame generation adds a generated frame between real ones, e.g. 60 real to 120 shown, on any
+graphics card (FSR 4 frame generation on Radeon RX 9000 with Windows 11, FSR 3.1 on other cards). AMD's
+runtime is included in the "fsr" folder. Turn on Settings > Graphics > Frame
+generation and pick "AMD FSR". Fast camera moves can show slight ghosting around the fight HUD.
+
+NVIDIA FRAME GENERATION (optional, RTX 40/50; RTX 20/30 experimental with MFG Unlocker)
+NVIDIA DLSS frame generation runs through NVIDIA Streamline. NVIDIA's files are not included:
+1. In Settings > Graphics > Frame generation, pick "NVIDIA" (PS5 Pro mode must be on).
+2. Click "Get Streamline (NVIDIA)" and download streamline-sdk-v2.x.x.zip (not the arm64 ones).
+3. Click "Open dlss folder" and copy these files from the zip's bin\\x64 folder into it:
+   sl.interposer.dll, sl.common.dll, sl.dlss_g.dll, sl.reflex.dll, sl.pcl.dll, nvngx_dlssg.dll,
+   NvLowLatencyVk.dll (nvngx_dlss.dll from the same folder also gives you the DLSS upscaler).
+4. RTX 20/30 only (experimental): click "Get MFG Unlocker", download MFGUnlocker-vX.Y.Z.zip and copy
+   MFGUnlocker.dll into the dlss folder. Do not rename it. Turn on Hardware-accelerated GPU scheduling in
+   Windows Settings > System > Display > Graphics, and use NVIDIA driver R580 or newer.
+   MFG Unlocker is made by dashdogy and is not part of this release. RTX 40/50 need nothing more.
+The launcher shows which files are still missing. If NVIDIA frame generation cannot start, the game
+runs without it (the play log says why).
+In game, F2 shows the performance overlay: with frame generation on, a line under the frame rate shows
+the frames shown and the real ones, or that frame generation is not running.
+
 AMD GPUS
 The optimized shaders now load on AMD GPUs too (tested in replay on RDNA2 integrated graphics only).
+On Radeon RX 6000 cards one of them, which crashed AMD's shader compiler in the intro videos, is left out.
+
+PARSECTAGON ONLINE (overlay by thyaguster)
+The Parsectagon overlay is included: Casual, Ranked and Championship online lobbies, blood presets, rulesets
+and more. Press F10 in game (or hold LB + RB + Start). "Online lobby" on the launcher's Home page opens
+parsectagon.cc. Source and license (GPL-2.0): https://github.com/thyaguster/ufc6-parsectagon-overlay
 
 CHEATS
 Cheats live in the Cheats folder in the left menu. All of them are off until you turn them on.
@@ -61,6 +93,9 @@ CREDITS
 - PORTHEON by XAndromedaXR: the UFC 6 game patch set (portheon-patch.json), the PS5 Pro DLSS patches,
   two fight cheats, and the launcher this one is modelled on. Thank you!
 - Gabo-111: Kyty-UFC5-Optimized.
+- thyaguster: the Parsectagon overlay and online lobbies (GPL-2.0, LICENSE-Parsectagon-Overlay.txt).
+- AMD FidelityFX (FSR SDK 2.4.0): the upscaler and frame generation runtime in the fsr folder
+  (MIT license: the LICENSE file in that folder).
 Not affiliated with Sony, EA, PORTHEON or the KytyPS5 developers.
 """
 
@@ -82,6 +117,7 @@ def main():
         shutil.rmtree(out)
     (out / "shaders").mkdir(parents=True)
     (out / "dlss").mkdir()
+    shutil.copytree(ROOT / "launcher" / "fsr-runtime", out / "fsr")   # AMD's signed FSR runtime + MIT license
     assert CRT, "Visual C++ redistributable folder not found"
     files = {
         "UFC6-Launcher.exe": ROOT / "launcher" / "UFC6-Launcher.exe",
@@ -94,6 +130,13 @@ def main():
     files.update({d: Path(CRT[-1]) / d for d in CRT_DLLS})
     for dst, src in files.items():
         shutil.copy2(src, out / dst)
+    # Parsectagon overlay (thyaguster, GPL-2.0, shipped with his OK: credit + logo), laid out like his
+    # installer's "Clean Kyty" install: our pthread runtime renamed, his bridge in its place.
+    ptg = ROOT / "launcher" / "parsectagon-overlay"
+    (out / "libwinpthread-1.dll").rename(out / "ufc6_pthread_original.dll")
+    for f in ptg.iterdir():
+        shutil.copy2(f, out / f.name)
+    shutil.copy2(ROOT / "launcher" / "parsectagon.png", out / "parsectagon.png")
     # The compiler keeps source paths (assert/log file names) in the engine: same-length swap of the user folder.
     exe = out / "kyty_emulator.exe"
     data, n = re.subn(rb"(?i)([\\/]Users[\\/]+)" + re.escape(Path.home().name.encode()) + rb"(?=[\\/])",
@@ -103,11 +146,15 @@ def main():
     print(f"engine: {n} build paths anonymized")
     # study5 set + AMD _iface_ copies with .meta (required_subgroup / wave-agnostic); NVIDIA loads the same 58 as before
     rep = ROOT / "lab" / "amd-audit" / "replace-amd3"
-    spv = sorted(rep.glob("*.spv"))
-    for f in spv + sorted(rep.glob("*.meta")):
+    # 11699e14 (our fight-shorts cloth shader) stays out: it can hang the GPU at random (frame-225 hang, HANDOFF
+    # 2026-12-09), with or without OPT3; the game's own translation runs at the same frame rate.
+    skip = lambda f: f.name.startswith("11699e14b6c65766")
+    spv = sorted(f for f in rep.glob("*.spv") if not skip(f))
+    for f in spv + sorted(f for f in rep.glob("*.meta") if not skip(f)):
         shutil.copy2(f, out / "shaders" / f.name)
     (out / "dlss" / "PUT nvngx_dlss.dll HERE.txt").write_bytes(
-        b"Copy NVIDIA's nvngx_dlss.dll into this folder to use PS5 Pro + DLSS (RTX graphics cards).\r\n")
+        b"Copy NVIDIA's nvngx_dlss.dll into this folder to use PS5 Pro + DLSS (RTX graphics cards).\r\n"
+        b"NVIDIA frame generation also needs NVIDIA's Streamline files here: see README.txt.\r\n")
     (out / "README.txt").write_bytes(README.format(ver=a.ver).replace("\n", "\r\n").encode("utf-8"))
 
     # nothing personal may ship: the user folder name, or the PC name

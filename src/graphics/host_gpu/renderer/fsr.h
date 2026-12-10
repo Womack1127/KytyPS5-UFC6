@@ -4,6 +4,7 @@
 #include "graphics/host_gpu/vulkanCommon.h"
 
 #include <cstdint>
+#include <string>
 
 namespace Libs::Graphics {
 struct GraphicContext;
@@ -56,6 +57,16 @@ struct Frame {
 };
 
 struct Context;
+
+#ifdef _WIN32
+// Verifies that every amd_fidelityfx_*.dll in `folder` carries a valid Authenticode signature from
+// Advanced Micro Devices. On success, returns true and writes the UTF-8 signer name of
+// `runtime_filename` into `out_signer`. On failure, returns false and writes the reason into
+// `out_reason`. Shared with FrameGen (frameGen.cpp).
+[[nodiscard]] bool VerifyAmdDirectory(const std::wstring& folder,
+                                      const std::wstring& runtime_filename,
+                                      std::string& out_signer, std::string& out_reason);
+#endif
 
 // KYTY_FSR_DIR is set and KYTY_DLSS_DIR is not (DLSS wins).
 [[nodiscard]] bool Requested();

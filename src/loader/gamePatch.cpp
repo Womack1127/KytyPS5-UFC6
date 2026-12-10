@@ -8,6 +8,7 @@
 #include "kernel/memory.h"
 #include "loader/elf.h"
 #include "loader/modLog.h"
+#include "loader/patchReloc.h"
 #include "loader/runtimeLinker.h"
 #include "loader/systemContent.h"
 
@@ -18,6 +19,7 @@
 #include <cstring>
 #include <fstream>
 #include <memory>
+#include <optional>
 #include <nlohmann/json.hpp>
 #include <string>
 #include <utility>
@@ -34,6 +36,7 @@ struct Write {
 	uint64_t             target_address = 0;
 	std::vector<uint8_t> off;
 	std::vector<uint8_t> on;
+	std::string          mod; // the mod this write belongs to, for the mismatch log
 };
 
 struct Plan {
@@ -122,6 +125,7 @@ bool LoadPlan(const std::filesystem::path& path, Plan* plan, std::string* error)
 				check.source_address = hook.source_address;
 				check.off            = hook.moved;
 				check.on             = hook.moved;
+				check.mod            = name + " (log hook)";
 				hook_checks.push_back(std::move(check));
 				plan->log_hooks.push_back(std::move(hook));
 			}
@@ -137,6 +141,7 @@ bool LoadPlan(const std::filesystem::path& path, Plan* plan, std::string* error)
 			    write.off.size() != write.on.size()) {
 				return Fail(error, "invalid mod memory bytes");
 			}
+			write.mod = name;
 			plan->writes.push_back(std::move(write));
 		}
 	}
@@ -155,10 +160,17 @@ bool ValidateGame(const Plan& plan, const Program* main_program, std::string* er
 	std::string title_id;
 	std::string version;
 	if (!SystemContentParamSfoGetString("TITLE_ID", &title_id) ||
-	    !SystemContentParamSfoGetString("APP_VER", &version) ||
-	    !Common::EqualNoCase(main_program->file_name.filename().string(), plan.process) ||
-	    !Common::EqualNoCase(title_id, plan.title_id) || version != plan.version) {
-		return Fail(error, "cheat file does not match the loaded game");
+	    !Common::EqualNoCase(title_id, plan.title_id)) {
+		return Fail(error, "cheat file is for " + plan.title_id + ", the game is " + title_id);
+	}
+	// Another version or exe name: not fatal. ApplyPending byte-checks every edit and drops the
+	// features whose bytes differ, so only edits that fit this copy of the game are applied.
+	SystemContentParamSfoGetString("APP_VER", &version);
+	const auto process = main_program->file_name.filename().string();
+	if (version != plan.version || !Common::EqualNoCase(process, plan.process)) {
+		::printf("Game cheat: made for %s %s, this game is %s %s; applying only the edits whose "
+		         "bytes match\n",
+		         plan.version.c_str(), plan.process.c_str(), version.c_str(), process.c_str());
 	}
 	return true;
 }
@@ -192,6 +204,275 @@ bool TranslateAndValidate(Plan* plan, const Program& program, uint64_t source_ba
 		}
 	}
 	return true;
+}
+
+// The process module did not match: name the mods whose bytes differ, assuming the cheat file's
+// offsets are relative to the module base (source base 0, as for UFC 6's eboot.bin).
+void LogMismatch(const Plan& plan, const Program& program) {
+	auto hex = [](const uint8_t* bytes, size_t size) {
+		std::string out;
+		char        buf[3];
+		for (size_t i = 0; i < size && i < 16; i++) {
+			std::snprintf(buf, sizeof(buf), "%02X", bytes[i]);
+			out += buf;
+		}
+		return out;
+	};
+	int bad = 0;
+	for (const auto& write: plan.writes) {
+		if (IsZero(write.off)) {
+			continue;
+		}
+		const uint64_t address = program.base_vaddr + write.source_address;
+		const bool     inside  = IsInsideProgram(program, address, write.off.size());
+		if (inside && (std::memcmp(reinterpret_cast<const void*>(address), write.off.data(),
+		                           write.off.size()) == 0 ||
+		               std::memcmp(reinterpret_cast<const void*>(address), write.on.data(),
+		                           write.on.size()) == 0)) {
+			continue;
+		}
+		if (++bad <= 12) {
+			::printf("Game cheat mismatch: %s at 0x%llx expected %s found %s\n", write.mod.c_str(),
+			         static_cast<unsigned long long>(write.source_address),
+			         hex(write.off.data(), write.off.size()).c_str(),
+			         inside ? hex(reinterpret_cast<const uint8_t*>(address), write.off.size()).c_str()
+			                : "outside the module");
+		}
+	}
+	::printf("Game cheat mismatch: %d of %zu byte checks differ in %s\n", bad, plan.writes.size(),
+	         program.file_name.filename().string().c_str());
+}
+
+// Modified dumps (a patched or backported eboot.bin): keep source base 0 and drop every feature
+// (mods with the same name before ':' or before a trailing number, e.g. "No crowd 1".."4") that has
+// a byte check that differs, so a feature is applied whole or not at all. Bytes that already equal
+// "on" (patched on disk) count as matching. A differing log hook keeps the old all-or-nothing.
+// ponytail: features are independent only by name; a cross-feature dependency would need a table.
+std::string FeatureOf(std::string name) {
+	// The crowd removal without its animation patch crashed loading a fight (01.004: crowd 1-4 found,
+	// the animation edit not), so the two go together.
+	if (name == "No crowd animation") {
+		return "No crowd";
+	}
+	if (const auto colon = name.find(':'); colon != std::string::npos) {
+		return name.substr(0, colon);
+	}
+	while (!name.empty() && ((name.back() >= '0' && name.back() <= '9') || name.back() == ' ')) {
+		name.pop_back();
+	}
+	return name;
+}
+
+// The edit's byte check with the 4 displacement bytes of every call/jmp rel32 and jcc rel32 left
+// open (-1): their targets move between game versions by other amounts than the edit. Empty when
+// there is none, when the edit changes such bytes or when fewer than 16 fixed bytes remain.
+std::vector<int> MaskRelative(const std::vector<uint8_t>& off, const std::vector<uint8_t>& on) {
+	std::vector<int> pattern(off.begin(), off.end());
+	size_t           open = 0;
+	for (size_t i = 0; i < off.size(); i++) {
+		size_t disp = 0;
+		if (off[i] == 0xE8 || off[i] == 0xE9) {
+			disp = i + 1;
+		} else if (off[i] == 0x0F && i + 1 < off.size() && (off[i + 1] & 0xF0u) == 0x80u) {
+			disp = i + 2;
+		}
+		if (disp == 0 || disp + 4 > off.size()) {
+			continue;
+		}
+		for (size_t k = disp; k < disp + 4; k++) {
+			if (on[k] != off[k]) {
+				return {};
+			}
+			open += pattern[k] >= 0 ? 1 : 0;
+			pattern[k] = -1;
+		}
+	}
+	return open == 0 || off.size() - open < 16 ? std::vector<int> {} : pattern;
+}
+
+// Counts the places (up to 2) in the module's loaded segments that hold these bytes (-1 matches any
+// byte); `segment` gets the found one's [rva, rva + size).
+int FindInModule(const Program& program, const std::vector<int>& bytes, uint64_t* rva,
+                 std::pair<uint64_t, uint64_t>* segment_range = nullptr) {
+	const auto same = [](uint8_t value, int want) { return want < 0 || value == want; };
+	int         count = 0;
+	const auto* ehdr  = program.elf->GetEhdr();
+	const auto* phdr  = program.elf->GetPhdr();
+	for (Elf64_Half index = 0; index < ehdr->e_phnum && count < 2; index++) {
+		const auto& segment = phdr[index];
+		if (segment.p_type != PT_LOAD || segment.p_filesz < bytes.size()) {
+			continue;
+		}
+		const auto* begin = reinterpret_cast<const uint8_t*>(program.base_vaddr + segment.p_vaddr);
+		const auto* end   = begin + segment.p_filesz;
+		for (const auto* at = std::search(begin, end, bytes.begin(), bytes.end(), same);
+		     at != end && count < 2; at = std::search(at + 1, end, bytes.begin(), bytes.end(), same)) {
+			*rva = segment.p_vaddr + static_cast<uint64_t>(at - begin);
+			if (segment_range != nullptr) {
+				*segment_range = {segment.p_vaddr, segment.p_filesz};
+			}
+			count++;
+		}
+	}
+	return count;
+}
+
+// Another game version: a feature whose code moved is applied at the new place when every one of
+// its byte checks is found exactly once (each edit may have moved by its own amount) and every new
+// relative operand still lands right (patchReloc.h: decoded with Zydis; jumps between the feature's
+// own edits are corrected, near targets move with their function, a far one blocks the feature).
+// An edit not found as is may be found with its calls' and jumps' targets left open (MaskRelative):
+// then it must sit at the same shift as one of the feature's exactly found edits, and keeps the
+// game's own bytes where the check was open (01.004: "No crowd animation" starts with a call).
+bool RelocateFeature(Plan* plan, const Program& program, const std::string& name, size_t first) {
+	struct Found {
+		size_t                        index;
+		uint64_t                      rva;
+		std::pair<uint64_t, uint64_t> segment;
+		std::vector<int>              mask; // non-empty: found only with relative targets open
+	};
+	std::vector<Found> found;
+	bool               movable = true;
+	for (size_t i = first; i < plan->writes.size(); i++) {
+		const auto& write = plan->writes[i];
+		if (FeatureOf(write.mod) != name) {
+			continue;
+		}
+		if (IsZero(write.off) || write.off.size() < 8) {
+			movable = false;
+			continue;
+		}
+		// Logged for every edit, so a log from another version is enough to write its patch file.
+		Found f {i, 0, {}, {}};
+		int   count = FindInModule(program, std::vector<int>(write.off.begin(), write.off.end()), &f.rva,
+		                           &f.segment);
+		if (count == 0) {
+			f.mask = MaskRelative(write.off, write.on);
+			count  = f.mask.empty() ? 0 : FindInModule(program, f.mask, &f.rva, &f.segment);
+		}
+		const auto d = static_cast<int64_t>(f.rva - write.source_address);
+		::printf("Game cheat scan: %s at 0x%llx: %s\n", write.mod.c_str(),
+		         static_cast<unsigned long long>(write.source_address),
+		         count == 0   ? "not found"
+		         : count == 1 ? ("found once" + std::string(f.mask.empty() ? "" : " with call targets open") +
+		                         ", " + std::to_string(d) + " bytes away")
+		                            .c_str()
+		                      : "found more than once");
+		movable = movable && count == 1;
+		found.push_back(f);
+	}
+	if (found.empty() || !movable) {
+		return false;
+	}
+	for (const auto& f: found) {
+		const auto shift = [&](const Found& g) {
+			return static_cast<int64_t>(g.rva) - static_cast<int64_t>(plan->writes[g.index].source_address);
+		};
+		if (!f.mask.empty() && std::none_of(found.begin(), found.end(), [&](const Found& g) {
+			    return g.mask.empty() && shift(g) == shift(f);
+		    })) {
+			::printf("Game cheat not moved: %s (%s found only with call targets open, not at the shift of "
+			         "an exactly found edit)\n",
+			         name.c_str(), plan->writes[f.index].mod.c_str());
+			return false;
+		}
+	}
+	auto delta_at = [&](uint64_t old) -> std::optional<int64_t> {
+		for (const auto& f: found) {
+			const auto& w = plan->writes[f.index];
+			if (old >= w.source_address && old < w.source_address + w.off.size()) {
+				return static_cast<int64_t>(f.rva) - static_cast<int64_t>(w.source_address);
+			}
+		}
+		return std::nullopt;
+	};
+	std::vector<std::vector<uint8_t>> fixed;
+	std::vector<std::vector<uint8_t>> checks; // the bytes now expected at the new place
+	for (const auto& f: found) {
+		const auto& w   = plan->writes[f.index];
+		auto        on  = w.on;
+		auto        off = w.off;
+		std::string why;
+		const auto* seg = reinterpret_cast<const uint8_t*>(program.base_vaddr + f.segment.first);
+		if (!f.mask.empty()) {
+			const auto* here = reinterpret_cast<const uint8_t*>(program.base_vaddr + f.rva);
+			off.assign(here, here + w.off.size());
+			for (size_t k = 0; k < on.size(); k++) {
+				on[k] = f.mask[k] < 0 ? off[k] : on[k];
+			}
+		}
+		checks.push_back(off);
+		if (!Reloc::Fix(on, off, w.source_address, f.rva, seg, f.segment.first, f.segment.second,
+		                delta_at, &why)) {
+			::printf("Game cheat not moved: %s (%s at 0x%llx)\n", name.c_str(), why.c_str(),
+			         static_cast<unsigned long long>(w.source_address));
+			return false;
+		}
+		fixed.push_back(std::move(on));
+	}
+	for (size_t k = 0; k < found.size(); k++) {
+		auto& w = plan->writes[found[k].index];
+		if (found[k].rva != w.source_address) {
+			::printf("Game cheat moved: %s at 0x%llx -> 0x%llx%s\n", w.mod.c_str(),
+			         static_cast<unsigned long long>(w.source_address),
+			         static_cast<unsigned long long>(found[k].rva),
+			         fixed[k] != w.on ? " (relative operands corrected)" : "");
+		}
+		w.source_address = found[k].rva;
+		w.on             = std::move(fixed[k]);
+		w.off            = std::move(checks[k]);
+	}
+	return true;
+}
+
+bool DropMismatchedFeatures(Plan* plan, const Program& program) {
+	auto                     feature = FeatureOf;
+	const size_t             hooks = plan->log_hooks.size();
+	std::vector<std::string> bad;
+	for (size_t i = 0; i < plan->writes.size(); i++) {
+		auto& write = plan->writes[i];
+		if (IsZero(write.off)) {
+			continue;
+		}
+		const uint64_t address = program.base_vaddr + write.source_address;
+		const auto*    bytes   = reinterpret_cast<const uint8_t*>(address);
+		const bool     inside  = IsInsideProgram(program, address, write.off.size());
+		if (inside && std::memcmp(bytes, write.off.data(), write.off.size()) == 0) {
+			continue;
+		}
+		if (inside && std::memcmp(bytes, write.on.data(), write.on.size()) == 0) {
+			write.off = write.on;
+			continue;
+		}
+		if (i < hooks) {
+			return false;
+		}
+		bad.push_back(feature(write.mod));
+	}
+	std::sort(bad.begin(), bad.end());
+	bad.erase(std::unique(bad.begin(), bad.end()), bad.end());
+	bad.erase(std::remove_if(bad.begin(), bad.end(),
+	                         [&](const std::string& name) {
+		                         return RelocateFeature(plan, program, name, hooks);
+	                         }),
+	          bad.end());
+	auto is_bad = [&](const std::string& mod) {
+		return std::find(bad.begin(), bad.end(), feature(mod)) != bad.end();
+	};
+	plan->writes.erase(std::remove_if(plan->writes.begin() + static_cast<ptrdiff_t>(hooks),
+	                                  plan->writes.end(),
+	                                  [&](const Write& write) { return is_bad(write.mod); }),
+	                   plan->writes.end());
+	for (const auto& name: plan->mod_names) {
+		if (is_bad(name)) {
+			::printf("Game cheat skipped: %s (its bytes differ in this copy of the game)\n",
+			         name.c_str());
+		}
+	}
+	plan->mod_names.erase(
+	    std::remove_if(plan->mod_names.begin(), plan->mod_names.end(), is_bad),
+	    plan->mod_names.end());
+	return plan->writes.size() > hooks;
 }
 
 bool Matches(Plan* plan, const Program& program, uint64_t* source_base) {
@@ -378,9 +659,19 @@ void ApplyBuiltIn(Program* main_program) {
 
 bool ApplyPending(Program* program) {
 	uint64_t source_base = 0;
-	if (g_pending_plan == nullptr || program == nullptr || program->elf == nullptr ||
-	    !Matches(g_pending_plan.get(), *program, &source_base)) {
+	if (g_pending_plan == nullptr || program == nullptr || program->elf == nullptr) {
 		return true;
+	}
+	if (!Matches(g_pending_plan.get(), *program, &source_base)) {
+		if (!Common::EqualNoCase(program->file_name.filename().string(), g_pending_plan->process)) {
+			return true;
+		}
+		LogMismatch(*g_pending_plan, *program);
+		if (!DropMismatchedFeatures(g_pending_plan.get(), *program) ||
+		    !TranslateAndValidate(g_pending_plan.get(), *program, 0)) {
+			::printf("Game cheat: no mods applied\n");
+			return true;
+		}
 	}
 	::printf("Game cheat: matched %s with source base 0x%llx\n",
 	         program->file_name.filename().string().c_str(),

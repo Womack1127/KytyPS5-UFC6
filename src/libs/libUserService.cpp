@@ -116,10 +116,8 @@ static KYTY_SYSV_ABI int UserServiceGetUserName(int user_id, char* name, size_t 
 		return OK;
 	}
 
-	const auto& user_name = Config::GetUserName();
-	int         s         = snprintf(name, size, "%s", user_name.c_str());
-
-	EXIT_NOT_IMPLEMENTED(static_cast<size_t>(s) >= size);
+	// A name longer than the game's buffer (PS5 names are 16 characters) is cut, like player 2's.
+	(void)snprintf(name, size, "%.*s", static_cast<int>(size - 1), Config::GetUserName().c_str());
 
 	return OK;
 }

@@ -136,39 +136,60 @@ vec3 applyFriction(vec3 pProj, vec3 prevPos, vec3 nrm, float muPen, vec3 linVel,
 	return pProj - tang * scale;
 }
 
-// Solve distance constraint between sh_pos[lid] and sh_pos[lid - 1].
-void solveDistanceLink(uint lid, float restLen, bool curOnly, bool prevOnly) {
+// The particle before sh_pos[lid]. lid 0 has none in this workgroup: the original reads it at LDS
+// address -12, which the hardware answers with 0, and drops the write. sh_pos[lid - 1u] there is out
+// of range (on NVIDIA it can fault the GPU: the frame-225 device lost), so do what the original does.
+vec3 loadPrev(uint lid) {
+	return (lid != 0u) ? sh_pos[lid - 1u] : vec3(0.0);
+}
+void storePrev(uint lid, vec3 v) {
+	if (lid != 0u) sh_pos[lid - 1u] = v;
+}
+
+// One red-black link phase in the original's wave64 lockstep order: every lane reads, then the
+// cur-only writes, the prev-only writes, and the both-ends writes (cur, then a fresh read of prev)
+// each finish before the next. A strand root that is not pinned links to the previous strand's tip,
+// so two links of one phase can share a particle; the barriers keep that exact on 32-wide waves
+// (GPU-assisted validation found the race). Every invocation calls these (barriers); `act` picks
+// the links of this phase.
+
+// Distance constraint between sh_pos[lid] and the particle before it.
+void solveDistancePhase(uint lid, bool act, float restLen, bool curOnly, bool prevOnly) {
 	vec3 pCur  = sh_pos[lid];
-	vec3 pPrev = sh_pos[lid - 1u];
+	vec3 pPrev = loadPrev(lid);
 	vec3 d = pPrev - pCur;
 	float len2 = fma(d.z, d.z, fma(d.y, d.y, d.x * d.x));
 	float len = sqrt(flushf(len2));
-	if (len < EPS) return;
+	act = act && !(len < EPS);
 	vec3 dir = d * inversesqrt(flushf(len2));
 	float err = len - restLen;
-	if (curOnly) {
-		sh_pos[lid] = fma(dir, vec3(err), pCur);
-	} else if (prevOnly) {
-		sh_pos[lid - 1u] = fma(dir, vec3(-err), pPrev);
-	} else {
-		sh_pos[lid]      = fma(dir, vec3( 0.5 * err), pCur);
-		sh_pos[lid - 1u] = fma(dir, vec3(-0.5 * err), pPrev);
-	}
+	bool both = !curOnly && !prevOnly;
+	barrier();
+	if (act && curOnly) sh_pos[lid] = fma(dir, vec3(err), pCur);
+	barrier();
+	if (act && !curOnly && prevOnly) storePrev(lid, fma(dir, vec3(-err), pPrev));
+	barrier();
+	if (act && both) sh_pos[lid] = fma(dir, vec3(0.5 * err), pCur);
+	barrier();
+	if (act && both) storePrev(lid, fma(dir, vec3(-0.5 * err), loadPrev(lid)));
+	barrier();
 }
 
-// Solve local shape/stiffness constraint between sh_pos[lid] and sh_pos[lid - 1].
-void solveShapeLink(uint lid, vec3 restVec, float stiffHalf, bool curOnly, bool prevOnly) {
+// Local shape/stiffness constraint between sh_pos[lid] and the particle before it.
+void solveShapePhase(uint lid, bool act, vec3 restVec, float stiffHalf, bool curOnly, bool prevOnly) {
 	vec3 pCur  = sh_pos[lid];
-	vec3 pPrev = sh_pos[lid - 1u];
+	vec3 pPrev = loadPrev(lid);
 	vec3 corr = ((pPrev - pCur) + restVec) * stiffHalf;
-	if (curOnly) {
-		sh_pos[lid] = fma(vec3(2.0), corr, pCur);
-	} else if (prevOnly) {
-		sh_pos[lid - 1u] = fma(vec3(-2.0), corr, pPrev);
-	} else {
-		sh_pos[lid]      = pCur + corr;
-		sh_pos[lid - 1u] = pPrev - corr;
-	}
+	bool both = !curOnly && !prevOnly;
+	barrier();
+	if (act && curOnly) sh_pos[lid] = fma(vec3(2.0), corr, pCur);
+	barrier();
+	if (act && !curOnly && prevOnly) storePrev(lid, fma(vec3(-2.0), corr, pPrev));
+	barrier();
+	if (act && both) sh_pos[lid] = pCur + corr;
+	barrier();
+	if (act && both) storePrev(lid, loadPrev(lid) - corr);
+	barrier();
 }
 
 // Signed slab penetration test for one OBB axis.
@@ -289,29 +310,20 @@ void main() {
 		float restLen = sqrt(flushf(fma(restVec.z, restVec.z, fma(restVec.y, restVec.y, restVec.x * restVec.x))));
 
 		// 1. Red-black distance constraint (odd links, then even links).
-		if (isOddLink) {
-			solveDistanceLink(lid, restLen, curOnlyMove, prevOnlyMove);
-		}
-		barrier();
-		if (isEvenLink) {
-			solveDistanceLink(lid, restLen, curOnlyMove, prevOnlyMove);
-		}
-		barrier();
+		solveDistancePhase(lid, isOddLink, restLen, curOnlyMove, prevOnlyMove);
+		solveDistancePhase(lid, isEvenLink, restLen, curOnlyMove, prevOnlyMove);
 
 		// 2. Red-black local shape/stiffness constraint (even links, then odd links).
-		if (isEvenLink) {
-			solveShapeLink(lid, restVec, stiffHalf, curOnlyMove, prevOnlyMove);
-		}
-		barrier();
-		if (isOddLink) {
-			solveShapeLink(lid, restVec, stiffHalf, curOnlyMove, prevOnlyMove);
-		}
-		barrier();
+		solveShapePhase(lid, isEvenLink, restVec, stiffHalf, curOnlyMove, prevOnlyMove);
+		solveShapePhase(lid, isOddLink, restVec, stiffHalf, curOnlyMove, prevOnlyMove);
 
-		// 3. Max-stretch clamp (only moves current particle towards previous).
+		// 3. Max-stretch clamp (only moves current particle towards previous). Every lane reads before
+		// any lane writes, as in the original: lane i writes the particle lane i + 1 reads as its prev.
+		vec3 clampP = vec3(0.0);
+		bool clampW = false;
 		if (curFree) {
 			vec3 pCur  = sh_pos[lid];
-			vec3 pPrev = sh_pos[lid - 1u];
+			vec3 pPrev = loadPrev(lid);
 			vec3 d = pPrev - pCur;
 			float len2 = fma(d.z, d.z, fma(d.y, d.y, d.x * d.x));
 			float len = sqrt(flushf(len2));
@@ -320,9 +332,12 @@ void main() {
 				bool overMax = (maxStretch < len);
 				float corrLen = overMax ? (len - EPS) : gmax(0.0, len - restLen);
 				float weight  = overMax ? 1.0 : stretchStiff;
-				sh_pos[lid] = fma(dir, vec3(corrLen * weight), pCur);
+				clampP = fma(dir, vec3(corrLen * weight), pCur);
+				clampW = true;
 			}
 		}
+		barrier();
+		if (clampW) sh_pos[lid] = clampP;
 		barrier();
 
 		// 4. Optional skin-attachment tether clamp (buffers[8]).

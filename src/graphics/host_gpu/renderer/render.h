@@ -222,6 +222,21 @@ public:
 		vk::Format                                  dynamic_depth_format = vk::Format::eUndefined;
 		// KYTY_COMMIT_DEDUP: cleared automatically by InvalidateGraphicsState() / new command buffer.
 		bool                                        commit_bindings_valid = false;
+		// KYTY_DESCRIPTOR_BUFFER: cleared automatically by InvalidateGraphicsState() / Begin().
+		// Tracks the currently bound descriptor buffers and last emitted set offsets per bind
+		// point on this command buffer; any helper pass (InvalidateGraphicsState) or new
+		// VkCommandBuffer forces re-binding vkCmdBindDescriptorBuffersEXT + offsets.
+		VkCommandBuffer                             db_bound_cmd          = VK_NULL_HANDLE;
+		uint64_t                                    db_bound_generation   = 0;
+		vk::DeviceAddress                           db_bound_bindless     = 0;
+		VkPipelineLayout                            db_gfx_layout         = VK_NULL_HANDLE;
+		uint32_t                                    db_gfx_set_count      = 0;
+		std::array<uint32_t, 3>                     db_gfx_indices {};
+		std::array<vk::DeviceSize, 3>               db_gfx_offsets {};
+		VkPipelineLayout                            db_cmp_layout         = VK_NULL_HANDLE;
+		uint32_t                                    db_cmp_set_count      = 0;
+		std::array<uint32_t, 3>                     db_cmp_indices {};
+		std::array<vk::DeviceSize, 3>               db_cmp_offsets {};
 	};
 	[[nodiscard]] GraphicsState& GetGraphicsState() const noexcept { return m_graphics_state; }
 	void InvalidateGraphicsState() const noexcept { m_graphics_state = {}; }
@@ -403,7 +418,9 @@ private:
 	[[nodiscard]] bool PrepareDrawRenderState(CommandBuffer& buffer,
 	                                          const DrawCallInfo& draw,
 	                                          uint32_t            render_target_slice_offset,
-	                                          DrawRenderState& state);
+	                                          DrawRenderState& state,
+	                                          vk::PrimitiveTopology topology = vk::PrimitiveTopology::ePointList,
+	                                          bool primitive_restart = false);
 	void ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buffer, const DrawCallInfo& draw,
 	                         DrawRenderState& state, vk::PrimitiveTopology topology,
 	                         const DrawEmitInfo& emit, const DrawIndexBufferSource& index_source,
@@ -625,6 +642,246 @@ private:
 	// The keyed draw's targets (DrawMemoNoteTargets), filled in by DrawMemoRecord.
 	std::unique_ptr<DrawMemoEntry>                                m_draw_memo_pending;
 	bool                                                          m_draw_memo_pending_valid = false;
+
+public: // the template types are used by file-local helpers in renderDraw.cpp
+	// KYTY_DRAW_TEMPLATE=1 (cloud-31): flat, fixed-size draw template pool (zero per-entry heap
+	// allocations). Stores everything prepared for an indexed graphics draw except moving ring-
+	// allocated buffers, validated via existing TextureCache / BufferCache / PipelineCache epochs.
+	// Requires KYTY_DESCRIPTOR_BUFFER=1; when DB is off, logs once and stays inactive.
+	static constexpr size_t   DrawTemplatePoolSize       = 4096; // Power of 2, L2-resident tags.
+	static constexpr uint32_t DrawTemplateProbeLen       = 4;
+	static constexpr size_t   DrawTemplateSightingSize   = 8192; // Tag-only 2-frame gate.
+	static constexpr uint32_t DrawTemplateKeyParts       = 6;
+	static constexpr uint32_t DrawTemplateMaxStages      = 2;
+	static constexpr uint32_t DrawTemplateMaxImages      = 16;
+	static constexpr uint32_t DrawTemplateMaxBuffers     = 16;
+	static constexpr uint32_t DrawTemplateMaxMipCounters = 16;
+	static constexpr size_t   DrawTemplateMaxSetBytes    = 768;
+
+	struct DrawTemplateTag {
+		uint64_t key_lo            = 0;
+		uint64_t key_hi            = 0;
+		uint32_t last_frame        = 0;
+		uint32_t last_record_frame = 0;
+		uint8_t  valid             = 0;
+		uint8_t  pad[7]            = {};
+	};
+	struct DrawTemplateSighting {
+		uint64_t key_lo = 0;
+		uint32_t frame  = 0;
+		uint32_t pad    = 0;
+	};
+	struct DrawTemplateImage {
+		ImageId               found_id {};
+		ImageId               bound_id {};
+		uint64_t              range_gen           = 0;
+		uint64_t              view_gen            = 0;
+		uint32_t              metadata_base_layer = 0;
+		vk::ImageView         view                = nullptr;
+		vk::ImageLayout       layout              = vk::ImageLayout::eUndefined;
+		ImageSubresourceRange range {};
+		uint16_t              db_offset           = 0;
+		uint8_t               db_set              = 0;
+		uint8_t               flags               = 0; // bit0=null, bit1=depth, bit2=color_meta, bit3=has_db
+		vk::DescriptorType    db_type             = vk::DescriptorType::eSampledImage;
+	};
+	struct DrawTemplateBuffer {
+		std::array<uint32_t, 4>  vsharp {};
+		BufferId                 id {};
+		uint64_t                 address        = 0;
+		uint64_t                 clamped_size   = 0;
+		uint64_t                 map_gen        = 0;
+		uint64_t                 buffer_set     = 0;
+		uint64_t                 image_set      = 0;
+		uint64_t                 cpu_dirty_gen  = 0;
+		uint64_t                 lru_gc_tick    = 0;
+		vk::DescriptorBufferInfo info {};
+		uint32_t                 buffer_offset  = 0;
+		uint16_t                 db_offset      = 0;
+		uint8_t                  db_set         = 0;
+		uint8_t                  flags          = 0; // bit0=written, bit1=formatted, bit2=uniform, bit3=rebind_valid, bit4=has_db, bit5=has_extra_patches
+		vk::DescriptorType       db_type        = vk::DescriptorType::eStorageBuffer;
+	};
+	struct DrawTemplateBufferPatch {
+		uint8_t            resource   = 0;
+		uint8_t            db_set     = 0;
+		uint8_t            is_uniform = 0;
+		uint16_t           db_offset  = 0;
+		vk::DescriptorType db_type    = vk::DescriptorType::eStorageBuffer;
+	};
+	struct DrawTemplateStage {
+		const ShaderRecompiler::IR::CompiledShaderInfo* program = nullptr;
+		uint8_t                                         image_count       = 0;
+		uint8_t                                         buffer_count      = 0;
+		uint8_t                                         mip_counter_count = 0;
+		uint8_t                                         has_flattened_srt = 0;
+		uint8_t                                         has_shader_data   = 0;
+		uint8_t                                         has_shared_memory = 0;
+		uint8_t                                         extra_patch_count = 0;
+		uint16_t                                        srt_db_offset     = 0;
+		uint16_t                                        sdata_db_offset   = 0;
+		uint8_t                                         db_set            = 0;
+		std::array<DrawTemplateImage, DrawTemplateMaxImages>        images {};
+		std::array<DrawTemplateBuffer, DrawTemplateMaxBuffers>      buffers {};
+		std::array<DrawTemplateBufferPatch, DrawTemplateMaxBuffers> extra_patches {};
+		std::array<uint16_t, DrawTemplateMaxMipCounters>            mip_counters {};
+	};
+	struct DrawTemplateColorTarget {
+		ImageId               image_id {};
+		uint64_t              range_gen           = 0;
+		uint64_t              view_gen            = 0;
+		uint32_t              target_slot         = 0;
+		uint32_t              metadata_base_layer = 0;
+		vk::ImageView         view                = nullptr;
+		vk::ImageLayout       layout              = vk::ImageLayout::eUndefined;
+		ImageSubresourceRange range {};
+		TextureCache::ImageDesc desc {};
+		vk::Extent2D          extent {};
+		vk::Format            format              = vk::Format::eUndefined;
+		uint8_t               samples             = 1;
+		uint8_t               has_color_meta      = 0;
+	};
+	struct DrawTemplateDynamicState {
+		bool                                              valid              = false;
+		bool                                              indexed_viewports  = false;
+		vk::Viewport                                      viewport {};
+		vk::Rect2D                                        scissor {};
+		float                                             line_width         = 1.0f;
+		std::array<float, 4>                              blend_constants {};
+		vk::Bool32                                        depth_test         = VK_FALSE;
+		vk::Bool32                                        depth_write        = VK_FALSE;
+		vk::CompareOp                                     depth_compare      = vk::CompareOp::eAlways;
+		vk::Bool32                                        depth_bias         = VK_FALSE;
+		std::array<float, 3>                              bias {};
+		vk::Bool32                                        stencil_test       = VK_FALSE;
+		std::array<vk::StencilOpState, 2>                 stencil {};
+		uint32_t                                          color_write_count  = 0;
+		std::array<vk::Bool32, RENDER_COLOR_ATTACHMENTS_MAX> color_write {};
+	};
+	struct DrawTemplatePayload {
+		uint8_t                   stage_count      = 0;
+		uint8_t                   ps_active        = 0;
+		uint8_t                   color_count      = 0;
+		uint8_t                   has_depth        = 0;
+		uint8_t                   clear_free       = 0;
+		uint8_t                   has_shader_write = 0;
+		uint32_t                  slice_offset     = 0;
+		uint32_t                  mrt_mask         = 0;
+		uint64_t                  cx_hash          = 0;
+		uint64_t                  depth_range_gen          = 0;
+		uint64_t                  depth_view_gen           = 0;
+		uint32_t                  depth_htile_download_gen = 0;
+		TextureCache::TargetState target_state {};
+		PipelineCache::Pipeline*  pipeline         = nullptr;
+		vk::Pipeline              pipeline_handle  = nullptr;
+		vk::PipelineStageFlags    write_stages {};
+		vk::ImageLayout           depth_layout     = vk::ImageLayout::eUndefined;
+		vk::AccessFlags2          depth_access {};
+		RenderState               render_state {};
+		RenderDepthInfo           depth_info {};
+		std::array<DrawTemplateColorTarget, RENDER_COLOR_ATTACHMENTS_MAX> colors {};
+		std::array<DrawTemplateStage, DrawTemplateMaxStages>              stages {};
+		DrawTemplateDynamicState                                          dynamic_state {};
+		uint16_t                                          set0_size    = 0;
+		uint16_t                                          set1_size    = 0;
+		uint16_t                                          set0_aligned = 0;
+		uint16_t                                          set1_aligned = 0;
+		std::pair<uint64_t, uint64_t>                     set0_hash {};
+		std::pair<uint64_t, uint64_t>                     set1_hash {};
+		std::array<uint8_t, DrawTemplateMaxSetBytes>      set0_bytes {};
+		std::array<uint8_t, DrawTemplateMaxSetBytes>      set1_bytes {};
+	};
+	struct DrawTemplateActive {
+		bool                 keyed         = false;
+		bool                 hit           = false;
+		bool                 eligible      = false;
+		bool                 should_record = false;
+		uint32_t             slot          = 0;
+		std::array<uint64_t, 2> key {};
+		uint64_t             start_tsc     = 0;
+		uint32_t             slice_offset  = 0;
+		uint32_t             mrt_mask      = 0;
+		vk::PrimitiveTopology topology     = vk::PrimitiveTopology::ePointList;
+		bool                 prim_restart  = false;
+	};
+	struct DrawTemplateBufStats {
+		enum ResolveReason : uint32_t {
+			Vsharp = 0,
+			Written,
+			Formatted,
+			NoRebind,
+			MapGen,
+			BufAlive,
+			CpuDirty,
+			Clamped0,
+			Count
+		};
+		static constexpr std::array<const char*, Count> ResolveNames {
+		    "vsharp", "written", "formatted", "no-rebind",
+		    "map-gen", "buf-alive", "cpu-dirty", "clamped0"};
+		uint32_t                    patched_buffers = 0;
+		uint32_t                    patched_images  = 0;
+		uint32_t                    kept_clean      = 0;
+		uint32_t                    same_buf_fast   = 0;
+		uint32_t                    full_resolve    = 0;
+		std::array<uint32_t, Count> resolve_reasons {};
+	};
+	struct DrawTemplateVerifyBuf {
+		uint64_t address       = 0;
+		uint64_t clamped_size  = 0;
+		uint64_t info_range    = 0;
+		uint32_t buffer_offset = 0;
+		uint8_t  path          = 0; // 1=clamped0, 2=gen-eq, 3=KeepRead, 4=full-resolve, 5=same-buf-fast
+		uint8_t  flags         = 0;
+		uint8_t  db_set        = 0;
+		uint16_t db_offset     = 0;
+	};
+	struct DrawTemplateCommitResult {
+		uint16_t                                     set0_size = 0;
+		uint16_t                                     set1_size = 0;
+		std::array<uint8_t, DrawTemplateMaxSetBytes> set0_bytes {};
+		std::array<uint8_t, DrawTemplateMaxSetBytes> set1_bytes {};
+		std::array<std::array<vk::ImageLayout, DrawTemplateMaxImages>, DrawTemplateMaxStages>
+		         image_layouts {};
+		uint32_t patched_buffers     = 0;
+		uint32_t patched_images      = 0;
+		bool     upload_content_diff = false;
+		uint64_t upload_diff_tmpl    = 0;
+		uint64_t upload_diff_full    = 0;
+		// Verify-only debug: per buffer, path<<28 | flags<<20 | db_set<<16 | db_offset
+		// (path 1 = kept clamped0, 2 = kept gen-equal, 3 = kept KeepReadBinding, 4 = resolved, 5 = same-buf-fast).
+		std::array<std::array<uint32_t, DrawTemplateMaxBuffers>, DrawTemplateMaxStages>              dbg_buf {};
+		std::array<std::array<DrawTemplateVerifyBuf, DrawTemplateMaxBuffers>, DrawTemplateMaxStages> verify_buf {};
+	};
+
+private:
+	[[nodiscard]] bool DrawTemplateLookup(CommandBuffer& buffer, const DrawCallInfo& draw,
+	                                      uint32_t slice_offset, uint32_t mrt_mask,
+	                                      vk::PrimitiveTopology topology, bool primitive_restart,
+	                                      DrawRenderState& state);
+	void               DrawTemplateRecord(CommandBuffer& buffer, const DrawRenderState& state,
+	                                      const RenderState& rendering,
+	                                      vk::ImageAspectFlags feedback_aspects,
+	                                      std::span<PreparedBindings* const> stages,
+	                                      PipelineCache::Pipeline* pipeline,
+	                                      const DrawTemplateDynamicState& dyn_state);
+	[[nodiscard]] bool BuildTemplateDescriptorBlocks(const PipelineCache::Pipeline&     pipeline,
+	                                                 std::span<PreparedBindings* const> stages,
+	                                                 DrawTemplatePayload&               payload);
+	void               VerifyTemplateBuffersPreSync(const DrawRenderState& state);
+	void               CommitTemplateDescriptorBuffer(CommandBuffer&                         buffer,
+	                                                  const PipelineCache::Pipeline&         pipeline,
+	                                                  DrawTemplatePayload&                   payload,
+	                                                  std::span<const ShaderStageRuntime* const> runtimes,
+	                                                  bool                                   emit_vulkan,
+	                                                  DrawTemplateCommitResult*              out_result,
+	                                                  DrawTemplateBufStats*                  out_stats          = nullptr,
+	                                                  std::span<PreparedBindings* const>     verify_full_stages = {});
+
+	std::vector<DrawTemplateTag>      m_draw_template_tags;
+	std::vector<DrawTemplatePayload>  m_draw_template_payloads;
+	std::vector<DrawTemplateSighting> m_draw_template_sightings;
+	DrawTemplateActive                m_draw_template_active;
 
 	RenderContext&                        m_context;
 	DrawChain                             m_draw_chain;

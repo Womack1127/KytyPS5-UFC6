@@ -864,8 +864,16 @@ void Run(const std::filesystem::path& dir, uint32_t max_frames, uint32_t warmup_
 		g_diag_payload.store(eh.payload_bytes, std::memory_order_relaxed);
 		g_diag_phase.store(1, std::memory_order_relaxed);
 
+		bool stalled = false; // debug: this event went ahead before the GPU reached its recorded progress
 		if (eh.gpu_progress > 0) {
-			WaitForGpuProgress(eh.gpu_progress, timeouts);
+			stalled = !WaitForGpuProgress(eh.gpu_progress, timeouts);
+			if (stalled) {
+				std::printf("frame-replay: stall #%" PRIu64 " frame=%u seq=%" PRIu64 " type=%u target_eop=%" PRIu64
+				            " eop=%" PRIu64 " payload=%u\n",
+				            timeouts, frames_done, eh.seq, uint32_t {eh.type}, eh.gpu_progress,
+				            g_gpu_progress.load(std::memory_order_acquire), uint32_t(eh.payload_bytes));
+				std::fflush(stdout);
+			}
 		}
 		g_diag_phase.store(2, std::memory_order_relaxed);
 
@@ -890,6 +898,10 @@ void Run(const std::filesystem::path& dir, uint32_t max_frames, uint32_t warmup_
 						j++;
 					}
 					(void)ctx->InvalidateMemory(entries[i].vaddr, (j - i) * kPageSize);
+					if (stalled) {
+						std::printf("frame-replay: stall write 0x%" PRIx64 " +0x%" PRIx64 "\n",
+						            uint64_t {entries[i].vaddr}, uint64_t {(j - i) * kPageSize});
+					}
 					i = j;
 				}
 				g_diag_phase.store(22, std::memory_order_relaxed);

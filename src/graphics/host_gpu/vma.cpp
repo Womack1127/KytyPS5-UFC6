@@ -27,6 +27,7 @@
 #include <atomic>
 #include <chrono>
 #include <cinttypes>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <mutex>
@@ -150,6 +151,19 @@ void VKAPI_PTR CachedMemoryProperties2(VkPhysicalDevice                     phys
 			cache.usage[heap]              = budget->heapUsage[heap];
 			cache.budget[heap]             = budget->heapBudget[heap];
 			cache.allocated_at_fetch[heap] = cache.allocated[heap].load(std::memory_order_relaxed);
+		}
+		// Tester logs: each new peak of GPU memory use (256 MiB steps), so a report shows how close a
+		// small card got to its budget.
+		static std::array<VkDeviceSize, VK_MAX_MEMORY_HEAPS> logged_peak {};
+		for (uint32_t heap = 0; heap < cache.memory.memoryHeapCount; heap++) {
+			if ((cache.memory.memoryHeaps[heap].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) != 0 &&
+			    cache.usage[heap] >= logged_peak[heap] + (VkDeviceSize {256} << 20u)) {
+				logged_peak[heap] = cache.usage[heap];
+				std::printf("vram: heap %u peak %" PRIu64 " MiB of budget %" PRIu64 " MiB (heap %" PRIu64 " MiB)\n", heap,
+				       static_cast<uint64_t>(cache.usage[heap] >> 20u),
+				       static_cast<uint64_t>(cache.budget[heap] >> 20u),
+				       static_cast<uint64_t>(cache.memory.memoryHeaps[heap].size >> 20u));
+			}
 		}
 		cache.fetched = now;
 		cache.valid   = true;

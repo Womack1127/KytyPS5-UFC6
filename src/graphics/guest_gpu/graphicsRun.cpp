@@ -2083,6 +2083,36 @@ bool GuestGpu::Process(Submission& submission) {
 	cp.SetSplitWorker(m_split_active ? m_split_worker.get() : nullptr);
 	if (!m_split_active) {
 		cp.BufferInit();
+		// KYTY_BDA_HOIST=1 (cloud-35): synchronize CPU-dirty BDA pages once at submission start
+		// before any render pass or compute chain opens, instead of triggering FlushUploadBatch()
+		// mid-chain on the first DMA dispatch (which forces a compute-chain flush + upload barrier).
+		static const bool bda_hoist = [] {
+			const char* text = KYTY_GETENV("KYTY_BDA_HOIST");
+			return text != nullptr && text[0] == '1';
+		}();
+		if (bda_hoist && first_slice &&
+		    (submission.type == SubmissionType::Graphics ||
+		     submission.type == SubmissionType::Compute)) {
+			thread_local uint64_t                              hoisted      = 0;
+			thread_local uint64_t                              skipped_busy = 0;
+			thread_local std::chrono::steady_clock::time_point next_print {};
+			auto& cmd = m_renderer.GetCommandScheduler().Current();
+			if (!cmd.IsRendering() && !cmd.ComputeChainPending()) {
+				m_renderer.PrepareBda();
+				hoisted++;
+			} else {
+				skipped_busy++;
+			}
+			const auto now = std::chrono::steady_clock::now();
+			if (next_print == std::chrono::steady_clock::time_point {}) {
+				next_print = now + std::chrono::seconds(5);
+			} else if (now >= next_print) {
+				next_print = now + std::chrono::seconds(5);
+				std::printf("bda-hoist: hoisted=%" PRIu64 " skipped_busy=%" PRIu64 "\n",
+				            hoisted, skipped_busy);
+				std::fflush(stdout);
+			}
+		}
 	}
 	const auto fe_t0 = m_split_active ? std::chrono::steady_clock::now()
 	                                  : std::chrono::steady_clock::time_point {};

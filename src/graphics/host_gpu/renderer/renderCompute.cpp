@@ -1408,6 +1408,67 @@ static bool IndirectInChainOn() {
 	return !off.Exists();
 }
 
+// KYTY_TC_IN_CHAIN=1 (cloud-35): skip DispatchThreadGroups pre-barrier when continuing a compute
+// chain whose earlier thread-count pre-barrier already covers args_addr (no chain write to
+// args_addr since, and no deferred guest flush pending).
+static bool TcInChainOn() noexcept {
+	static const bool enabled = [] {
+		const char* text = KYTY_GETENV("KYTY_TC_IN_CHAIN");
+		return text != nullptr && text[0] == '1';
+	}();
+	return enabled;
+}
+
+// KYTY_TC_BARRIER_NARROW=1 (cloud-35): narrow dispatch-indirect args barrier from eAllCommands
+// to exact buffer-writing stages (excluding ROP color/depth, vertex-input, draw-indirect).
+static bool TcBarrierNarrowOn() noexcept {
+	static const bool enabled = [] {
+		const char* text = KYTY_GETENV("KYTY_TC_BARRIER_NARROW");
+		return text != nullptr && text[0] == '1';
+	}();
+	return enabled;
+}
+
+thread_local const CommandBuffer* t_tc_args_visible_buf = nullptr;
+
+static void NoteTcInChain(bool skipped) {
+	thread_local uint64_t                              skipped_count = 0;
+	thread_local uint64_t                              emitted_count = 0;
+	thread_local std::chrono::steady_clock::time_point next_print {};
+	if (skipped) {
+		skipped_count++;
+	} else {
+		emitted_count++;
+	}
+	const auto now = std::chrono::steady_clock::now();
+	if (next_print == std::chrono::steady_clock::time_point {}) {
+		next_print = now + std::chrono::seconds(5);
+		return;
+	}
+	if (now >= next_print) {
+		next_print = now + std::chrono::seconds(5);
+		std::printf("tc-in-chain: skipped=%" PRIu64 " emitted=%" PRIu64 "\n", skipped_count,
+		            emitted_count);
+		std::fflush(stdout);
+	}
+}
+
+static void NoteTcArgsNarrow() {
+	thread_local uint64_t                              narrowed_count = 0;
+	thread_local std::chrono::steady_clock::time_point next_print {};
+	narrowed_count++;
+	const auto now = std::chrono::steady_clock::now();
+	if (next_print == std::chrono::steady_clock::time_point {}) {
+		next_print = now + std::chrono::seconds(5);
+		return;
+	}
+	if (now >= next_print) {
+		next_print = now + std::chrono::seconds(5);
+		std::printf("tc-barrier-narrow-args: narrowed=%" PRIu64 "\n", narrowed_count);
+		std::fflush(stdout);
+	}
+}
+
 // KYTY_THREADCOUNT_MERGE=1 (idle-01): the thread-count pass records on the chain handle (no
 // compute-chain flush before it) and its widened first barrier replaces the dispatch's
 // write-hazard barrier. KYTY_THREADCOUNT_MERGE_OFF_FILE: in-run A/B.
@@ -1995,6 +2056,143 @@ static bool AsyncQueueListed(uint64_t hash) {
 // and caches are per queue in effect), memory by address (DMA, bindless, GPU-selected V#s, table
 // mode, dirty-track bitmaps), GDS and the shared LDS spill buffer (used by every dispatch) do not
 // qualify.
+// KYTY_DEBUG_CLOUD32=<comma-separated modes>: proof switch for the frame-225 99c47b82 hang.
+//   trace (or 1): logs mid-dispatch ring-wrap tick skews on any compute dispatch, stale/invalid
+//                 buffer handles, huge indirect group counts (>65536), and the first 8 dispatches
+//                 of 99c47b820c0885bc (direct vs indirect, groups, track_address, stream vs vram).
+//   notrack:      zeroes track_address for 99c47b820c0885bc (marking written ranges whole on the
+//                 texture cache to keep eop mismatch=0), bypassing MarkTrackedWrite BDA loads/atomics.
+//   barrier:      flushes the compute chain and emits a full memory barrier before 99c47b820c0885bc.
+//   keepalive:<N> (handled in BufferCache::DeleteBuffer): delays VkBuffer destruction by N extra ticks.
+struct Cloud32DebugConfig {
+	static constexpr uint64_t TargetShader = 0x99c47b820c0885bcull;
+	bool trace   = false;
+	bool notrack = false;
+	bool barrier = false;
+};
+
+static const Cloud32DebugConfig& Cloud32Debug() noexcept {
+	static const Cloud32DebugConfig cfg = [] {
+		Cloud32DebugConfig c {};
+		const char*        text = KYTY_GETENV("KYTY_DEBUG_CLOUD32");
+		if (text == nullptr || text[0] == '\0' || std::strcmp(text, "0") == 0) {
+			return c;
+		}
+		if (std::strcmp(text, "1") == 0 || std::strstr(text, "trace") != nullptr ||
+		    std::strstr(text, "all") != nullptr) {
+			c.trace = true;
+		}
+		if (std::strstr(text, "notrack") != nullptr || std::strstr(text, "all") != nullptr) {
+			c.notrack = true;
+		}
+		if (std::strstr(text, "barrier") != nullptr || std::strstr(text, "all") != nullptr) {
+			c.barrier = true;
+		}
+		std::printf("cloud32-debug: active (trace=%d notrack=%d barrier=%d raw='%s')\n",
+		            c.trace ? 1 : 0, c.notrack ? 1 : 0, c.barrier ? 1 : 0, text);
+		std::fflush(stdout);
+		return c;
+	}();
+	return cfg;
+}
+
+static void Cloud32TraceDispatch(RenderContext& context, const char* kind,
+                                 const ShaderRecompiler::IR::CompiledShaderInfo& program,
+                                 const PreparedBindings& bindings, uint32_t gx, uint32_t gy,
+                                 uint32_t gz, uint64_t args_addr, uint64_t prep_tick,
+                                 uint64_t final_tick, uint32_t rebind_retries) {
+	const auto& cfg = Cloud32Debug();
+	if (!cfg.trace) [[likely]] {
+		return;
+	}
+	const bool tick_skew  = final_tick != prep_tick || rebind_retries != 0u;
+	const bool is_target  = program.shader_hash == Cloud32DebugConfig::TargetShader;
+	const bool huge_group = gx > 65536u || gy > 65536u || gz > 65536u;
+	uint64_t   track_addr = 0;
+	if (program.bindings.track) {
+		const auto dword = program.bindings.TrackDword();
+		if (dword + 1u < bindings.shader_data.size()) {
+			track_addr = uint64_t {bindings.shader_data[dword]} |
+			             (uint64_t {bindings.shader_data[dword + 1u]} << 32u);
+		}
+	}
+	auto&      cache         = context.GetBufferCache();
+	const auto stream_handle = cache.ActiveStream().Handle();
+	bool       bad_handle    = false;
+	for (size_t i = 0; i < bindings.buffers.size(); i++) {
+		const auto& info = bindings.buffers[i];
+		if (info.buffer == nullptr || info.buffer == stream_handle) {
+			continue;
+		}
+		if (i < bindings.buffer_sources.size() &&
+		    !cache.IsBufferHandle(bindings.buffer_sources[i].id, info.buffer)) {
+			bad_handle = true;
+		}
+	}
+	if (!tick_skew && !huge_group && !bad_handle && !is_target) {
+		return;
+	}
+	static std::atomic<uint32_t> target_samples {0};
+	static std::atomic<uint32_t> anomaly_logs {0};
+	const bool                   anomaly = tick_skew || huge_group || bad_handle || (is_target && track_addr != 0);
+	if (anomaly) {
+		if (anomaly_logs.fetch_add(1, std::memory_order_relaxed) >= 64u) {
+			return;
+		}
+	} else {
+		if (target_samples.fetch_add(1, std::memory_order_relaxed) >= 8u) {
+			return;
+		}
+	}
+	std::printf("cloud32: %s cs=%016" PRIx64 " groups=%ux%ux%u args=0x%016" PRIx64
+	            " prep_tick=%" PRIu64 " tick=%" PRIu64 " retries=%u track=0x%016" PRIx64
+	            " bad_handle=%d%s\n",
+	            kind, program.shader_hash, gx, gy, gz, args_addr, prep_tick, final_tick,
+	            rebind_retries, track_addr, bad_handle ? 1 : 0,
+	            anomaly ? " [ANOMALY]" : "");
+	for (size_t i = 0; i < bindings.buffers.size(); i++) {
+		const auto& info = bindings.buffers[i];
+		const auto  src  = i < bindings.buffer_sources.size()
+		                       ? bindings.buffer_sources[i]
+		                       : PreparedBindings::BufferSource {};
+		const char* where = info.buffer == nullptr       ? "null"
+		                    : info.buffer == stream_handle ? "stream-host"
+		                    : cache.IsBufferHandle(src.id, info.buffer)
+		                        ? (cache.GetBuffer(src.id).IsDeviceLocal() ? "vram" : "host-buf")
+		                        : "STALE-HANDLE";
+		const bool written = i < program.info.buffers.size() && program.info.buffers[i].written;
+		std::printf("cloud32:   b%zu %s %s handle=0x%016" PRIx64 " off=0x%" PRIx64 " range=0x%" PRIx64
+		            " guest=0x%016" PRIx64 "+0x%" PRIx64 "\n",
+		            i, written ? "RW" : "RO", where,
+		            static_cast<uint64_t>(reinterpret_cast<uintptr_t>(static_cast<VkBuffer>(info.buffer))),
+		            static_cast<uint64_t>(info.offset), static_cast<uint64_t>(info.range),
+		            src.address, src.size);
+	}
+	std::fflush(stdout);
+}
+
+static void Cloud32MaybeDisableTrack(RenderContext& context,
+                                     const ShaderRecompiler::IR::CompiledShaderInfo& program,
+                                     PreparedBindings& bindings) {
+	if (!Cloud32Debug().notrack || program.shader_hash != Cloud32DebugConfig::TargetShader ||
+	    !program.bindings.track) [[likely]] {
+		return;
+	}
+	const auto dword = program.bindings.TrackDword();
+	if (dword + 1u < bindings.shader_data.size() &&
+	    (bindings.shader_data[dword] | bindings.shader_data[dword + 1u]) != 0u) {
+		bindings.shader_data[dword]      = 0u;
+		bindings.shader_data[dword + 1u] = 0u;
+		// Preserve eop mismatch=0: mark any written buffer range whole on the texture cache.
+		for (size_t i = 0; i < program.info.buffers.size() && i < bindings.buffer_sources.size(); i++) {
+			if (program.info.buffers[i].written && bindings.buffer_sources[i].size != 0) {
+				context.GetTextureCache().OnBufferGpuWrite(bindings.buffer_sources[i].address,
+				                                           bindings.buffer_sources[i].size);
+			}
+		}
+	}
+}
+
 static const char* AsyncQueueRefusal(const ShaderStageRuntime& stage, const PreparedBindings& bindings,
                                      const PipelineCache::Pipeline& pipeline) {
 	const auto& program   = *stage.program;
@@ -2560,7 +2758,24 @@ bool RenderExecutor::DispatchDirect(uint64_t submit_id, CommandBuffer& buffer,
 		NoteImageUsers(m_context.GetTextureCache(), compute_stages, {}, nullptr, 0,
 		               input_info.stage.program->shader_hash);
 	}
-	RebindBuffers(bindings);
+	const uint64_t prep_tick = m_context.GetCommandScheduler().CurrentTick();
+	uint32_t       rebind_retries = 0;
+	for (;;) {
+		const uint64_t before_tick = m_context.GetCommandScheduler().CurrentTick();
+		RebindBuffers(bindings);
+		// cloud-32: if a ring wrap (m_stream_buffer / m_staging_buffer) inside RebindBuffers
+		// submitted and completed before_tick, earlier stream slices in bindings were committed
+		// under that completed tick and can be overwritten while this dispatch runs on the new
+		// tick. Rebind once on the new tick so every slice is tagged with the recording tick.
+		if (m_context.GetCommandScheduler().CurrentTick() == before_tick || rebind_retries >= 2u) {
+			break;
+		}
+		rebind_retries++;
+	}
+	Cloud32MaybeDisableTrack(m_context, program, bindings);
+	Cloud32TraceDispatch(m_context, "direct", program, bindings, thread_group_x, thread_group_y,
+	                     thread_group_z, 0, prep_tick, m_context.GetCommandScheduler().CurrentTick(),
+	                     rebind_retries);
 	if (DrawResourcesEnabled()) [[unlikely]] {
 		PreparedBindings* const compute_stages[] {&bindings};
 		NoteDrawResources(m_context.GetTextureCache(), compute_stages, {}, nullptr, nullptr, 0,
@@ -2664,7 +2879,9 @@ bool RenderExecutor::DispatchDirect(uint64_t submit_id, CommandBuffer& buffer,
 		ShaderWriteHazardBarrier(vk_buffer, vk::PipelineStageFlagBits::eComputeShader);
 		buffer.MarkChainFenced();
 	}
-	if (DebugFullBarriers()) [[unlikely]] {
+	if (DebugFullBarriers() ||
+	    (Cloud32Debug().barrier && program.shader_hash == Cloud32DebugConfig::TargetShader))
+	    [[unlikely]] {
 		m_context.GetCommandScheduler().EndRendering();
 		RecordFullBarrier(vk_buffer);
 	}
@@ -2785,9 +3002,13 @@ bool RenderExecutor::DispatchIndirect(uint64_t submit_id, CommandBuffer& buffer,
 	}
 	// The group counts' slot, reserved before recording starts: the ring can wait and restart the
 	// scheduler (as for the mesh-draw records in ExecutePreparedDraw).
-	auto&    records      = m_context.GetBufferCache().GetDrawRecordBuffer();
-	uint64_t groups_slot  = 0;
-	if (thread_dimensions) {
+	auto&          records     = m_context.GetBufferCache().GetDrawRecordBuffer();
+	const uint64_t prep_tick   = m_context.GetCommandScheduler().CurrentTick();
+	uint64_t       groups_slot = 0;
+	auto           reserve_groups_slot = [&] {
+		if (!thread_dimensions) {
+			return;
+		}
 		KYTY_PROFILER_BLOCK("DispatchIndirect::RecordsMap");
 		const auto [mapped, offset] = records.Map(DispatchThreadGroups::OutputSize, 64);
 		EXIT_IF(mapped == nullptr);
@@ -2797,7 +3018,8 @@ bool RenderExecutor::DispatchIndirect(uint64_t submit_id, CommandBuffer& buffer,
 			m_dispatch_groups = std::make_unique<DispatchThreadGroups>(m_context.GetGraphics(),
 			                                                           m_context.GetCommandScheduler());
 		}
-	}
+	};
+	reserve_groups_slot();
 	NoteDispatchPassBreak(buffer.IsRendering());
 	buffer.EndRendering();
 	SyncHtileReads(input_info);
@@ -2849,13 +3071,39 @@ bool RenderExecutor::DispatchIndirect(uint64_t submit_id, CommandBuffer& buffer,
 		               input_info.stage.program->shader_hash);
 	}
 	// Acquiring arguments can merge cache buffers; finalize shader bindings afterward.
-	const auto [args_buffer, args_offset] = [&] {
-		KYTY_PROFILER_BLOCK("DispatchIndirect::ObtainArgs");
-		return m_context.GetBufferCache().ObtainBuffer(
-		    args_addr, sizeof(vk::DispatchIndirectCommand), false);
-	}();
-	EXIT_IF(args_buffer == nullptr || (args_offset & 3u) != 0);
-	RebindBuffers(bindings);
+	Buffer*  args_buffer    = nullptr;
+	uint64_t args_offset    = 0;
+	uint32_t rebind_retries = 0;
+	for (;;) {
+		const uint64_t before_tick = m_context.GetCommandScheduler().CurrentTick();
+		{
+			KYTY_PROFILER_BLOCK("DispatchIndirect::ObtainArgs");
+			std::tie(args_buffer, args_offset) = m_context.GetBufferCache().ObtainBuffer(
+			    args_addr, sizeof(vk::DispatchIndirectCommand), false);
+		}
+		EXIT_IF(args_buffer == nullptr || (args_offset & 3u) != 0);
+		RebindBuffers(bindings);
+		// cloud-32: if a ring wrap during RebindImages, ObtainArgs, or RebindBuffers advanced the
+		// tick, groups_slot and earlier stream slices belong to the completed tick. Re-reserve
+		// groups_slot and re-acquire args/bindings on the current tick.
+		const uint64_t after_tick = m_context.GetCommandScheduler().CurrentTick();
+		if ((after_tick == before_tick && (rebind_retries > 0u || after_tick == prep_tick)) ||
+		    rebind_retries >= 2u) {
+			break;
+		}
+		rebind_retries++;
+		reserve_groups_slot();
+	}
+	Cloud32MaybeDisableTrack(m_context, program, bindings);
+	{
+		vk::DispatchIndirectCommand diag_args {};
+		if (Cloud32Debug().trace) [[unlikely]] {
+			(void)LibKernel::Memory::TryReadBacking(args_addr, &diag_args, sizeof(diag_args));
+		}
+		Cloud32TraceDispatch(m_context, thread_dimensions ? "indirect-td" : "indirect", program,
+		                     bindings, diag_args.x, diag_args.y, diag_args.z, args_addr, prep_tick,
+		                     m_context.GetCommandScheduler().CurrentTick(), rebind_retries);
+	}
 	// cloud-21c: decide whether this dispatch may be deferred BEFORE its thread-count conversion is
 	// recorded, and flush earlier deferred dispatches first whenever it may not (a conversion or a
 	// non-deferred dispatch must never run ahead of them: the 430 ms stalls of 2026-12-07).
@@ -2915,14 +3163,28 @@ bool RenderExecutor::DispatchIndirect(uint64_t submit_id, CommandBuffer& buffer,
 		// KYTY_GPU_ZONES its GPU time is zone mesh-args, key 7d1.
 		const auto tc_cmd = thread_count_merged ? buffer.ChainHandle() : buffer.Handle();
 		GpuZones::Mark(tc_cmd, DrainStats::Zone::MeshArgs, 0x7d1);
-		const bool emit_before = !coalesce_tc || g_deferred_tc_batch.items.empty();
-		const bool emit_after  = !coalesce_tc;
+		const bool tc_in_chain_on = TcInChainOn();
+		const bool tc_in_chain_skip =
+		    tc_in_chain_on && thread_count_merged && chain_candidate && !coalesce_tc &&
+		    !buffer.ChainDeferred() && buffer.ComputeChainPending() &&
+		    t_tc_args_visible_buf == &buffer &&
+		    buffer.IndirectArgsVisible(args_addr, sizeof(vk::DispatchIndirectCommand));
+		if (tc_in_chain_on && thread_count_merged && chain_candidate && !coalesce_tc) {
+			NoteTcInChain(tc_in_chain_skip);
+		}
+		const bool emit_before =
+		    (!coalesce_tc || g_deferred_tc_batch.items.empty()) && !tc_in_chain_skip;
+		const bool emit_after = !coalesce_tc;
 		m_dispatch_groups->Record(tc_cmd, *args_buffer, args_offset, records, groups_slot,
 		                          {cs_regs.cs_regs.num_thread_x, cs_regs.cs_regs.num_thread_y,
 		                           cs_regs.cs_regs.num_thread_z},
 		                          with_extent ? bindings.shader_data_buffer : vk::DescriptorBufferInfo {},
 		                          extent_dword, LdsGroups(input_info, bindings), program.shader_hash,
 		                          thread_count_merged, emit_before, emit_after);
+		if (tc_in_chain_on && emit_before && thread_count_merged && chain_candidate) {
+			buffer.SetIndirectArgsVisible();
+			t_tc_args_visible_buf = &buffer;
+		}
 		if (coalesce_tc) {
 			g_deferred_tc_batch.need_post_barrier = true;
 			g_deferred_tc_batch.post_with_extent  = g_deferred_tc_batch.post_with_extent || with_extent;
@@ -3032,14 +3294,28 @@ bool RenderExecutor::DispatchIndirect(uint64_t submit_id, CommandBuffer& buffer,
 	NoteIndirectInChain(in_chain);
 	if (!(thread_dimensions && later) && !args_covered) {
 		vk::MemoryBarrier barrier {};
-		barrier.srcAccessMask = later ? vk::AccessFlags {vk::AccessFlagBits::eMemoryWrite}
-		                              : vk::AccessFlagBits::eShaderWrite |
-		                                    vk::AccessFlagBits::eTransferWrite;
+		const bool narrow_args = TcBarrierNarrowOn();
+		constexpr vk::PipelineStageFlags kExactBufferWriteStages =
+		    vk::PipelineStageFlagBits::eVertexShader |
+		    vk::PipelineStageFlagBits::eTessellationControlShader |
+		    vk::PipelineStageFlagBits::eTessellationEvaluationShader |
+		    vk::PipelineStageFlagBits::eGeometryShader |
+		    vk::PipelineStageFlagBits::eFragmentShader |
+		    vk::PipelineStageFlagBits::eComputeShader | vk::PipelineStageFlagBits::eTransfer;
+		barrier.srcAccessMask =
+		    narrow_args ? (vk::AccessFlagBits::eShaderWrite | vk::AccessFlagBits::eTransferWrite)
+		    : later     ? vk::AccessFlags {vk::AccessFlagBits::eMemoryWrite}
+		                : (vk::AccessFlagBits::eShaderWrite | vk::AccessFlagBits::eTransferWrite);
 		barrier.dstAccessMask = vk::AccessFlagBits::eIndirectCommandRead;
-		const auto source_stages = later ? vk::PipelineStageFlags {vk::PipelineStageFlagBits::eAllCommands}
-		                                 : vk::PipelineStageFlagBits::eAllGraphics |
-		                                       vk::PipelineStageFlagBits::eComputeShader |
-		                                       vk::PipelineStageFlagBits::eTransfer;
+		const auto source_stages =
+		    narrow_args ? kExactBufferWriteStages
+		    : later     ? vk::PipelineStageFlags {vk::PipelineStageFlagBits::eAllCommands}
+		                : vk::PipelineStageFlags {vk::PipelineStageFlagBits::eAllGraphics |
+		                                          vk::PipelineStageFlagBits::eComputeShader |
+		                                          vk::PipelineStageFlagBits::eTransfer};
+		if (narrow_args) {
+			NoteTcArgsNarrow();
+		}
 		DrainStats::NoteBarrier("dispatch-indirect args", source_stages,
 		                        vk::PipelineStageFlagBits::eDrawIndirect);
 		vk_buffer.pipelineBarrier(source_stages, vk::PipelineStageFlagBits::eDrawIndirect, {}, 1,
@@ -3048,9 +3324,12 @@ bool RenderExecutor::DispatchIndirect(uint64_t submit_id, CommandBuffer& buffer,
 		// game's next flush point would not end the mark.
 		if (chain) {
 			buffer.SetIndirectArgsVisible();
+			t_tc_args_visible_buf = nullptr;
 		}
 	}
-	if (DebugFullBarriers()) [[unlikely]] {
+	if (DebugFullBarriers() ||
+	    (Cloud32Debug().barrier && program.shader_hash == Cloud32DebugConfig::TargetShader))
+	    [[unlikely]] {
 		m_context.GetCommandScheduler().EndRendering();
 		RecordFullBarrier(vk_buffer);
 	}

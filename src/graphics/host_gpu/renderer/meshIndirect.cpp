@@ -2,12 +2,16 @@
 
 #include "common/alignment.h"
 #include "common/assert.h"
+#include "common/switches.h"
 #include "gpu_tiler_shaders/mesh_indirect_args_spv.h"
 #include "graphics/host_gpu/graphicContext.h"
 #include "graphics/host_gpu/renderer/gpuZones.h"
 #include "graphics/host_gpu/vulkanCommon.h"
 
 #include <array>
+#include <chrono>
+#include <cinttypes>
+#include <cstdio>
 
 namespace Libs::Graphics {
 
@@ -30,7 +34,35 @@ struct ShaderParams {
 	uint32_t plain;
 };
 
-} // namespace
+// KYTY_MESH_ARGS_BARRIER_NARROW=1 (cloud-36): replace the global eAllCommands memory barriers
+// around each mesh-indirect args conversion with buffer-scoped barriers on the arguments input
+// (shader/transfer write -> compute read) and output record (execution-only WAR before, compute
+// write -> draw indirect / mesh shader read after).
+bool MeshArgsBarrierNarrowOn() noexcept {
+	static const bool enabled = [] {
+		const char* text = KYTY_GETENV("KYTY_MESH_ARGS_BARRIER_NARROW");
+		return text != nullptr && text[0] == '1';
+	}();
+	return enabled;
+}
+
+void NoteMeshArgsBarrierNarrow() {
+	thread_local uint64_t                              dispatches = 0;
+	thread_local std::chrono::steady_clock::time_point next_print {};
+	dispatches++;
+	const auto now = std::chrono::steady_clock::now();
+	if (next_print == std::chrono::steady_clock::time_point {}) {
+		next_print = now + std::chrono::seconds(5);
+		return;
+	}
+	if (now >= next_print) {
+		next_print = now + std::chrono::seconds(5);
+		std::printf("mesh-args-barrier-narrow: dispatches=%" PRIu64 "\n", dispatches);
+		std::fflush(stdout);
+	}
+}
+
+} // namespace
 
 MeshIndirectArgs::MeshIndirectArgs(GraphicContext& graphics): m_graphics(graphics) {
 	const vk::DescriptorSetLayoutBinding bindings[] {
@@ -99,18 +131,60 @@ void MeshIndirectArgs::Record(vk::CommandBuffer command, const Buffer& arguments
 	        arguments_size > arguments.Size() - arguments_binding ||
 	        output_binding > output.Size() || output_size > output.Size() - output_binding);
 
-	// The game's dispatch wrote the arguments earlier in this queue, and an earlier draw may
-	// still read a record slot this ring is reusing.
-	vk::MemoryBarrier2 before {};
-	before.srcStageMask  = vk::PipelineStageFlagBits2::eAllCommands;
-	before.srcAccessMask = vk::AccessFlagBits2::eMemoryWrite;
-	before.dstStageMask  = vk::PipelineStageFlagBits2::eComputeShader;
-	before.dstAccessMask = vk::AccessFlagBits2::eShaderRead | vk::AccessFlagBits2::eShaderWrite;
+	const bool narrow = MeshArgsBarrierNarrowOn();
 	vk::DependencyInfo dependency {};
-	dependency.memoryBarrierCount = 1;
-	dependency.pMemoryBarriers    = &before;
-	DrainStats::NoteBarrier2("mesh-indirect args pass", dependency);
-	command.pipelineBarrier2(dependency);
+	if (narrow) {
+		NoteMeshArgsBarrierNarrow();
+		// Arguments come from a prior shader or transfer write (never color/depth ROP stages);
+		// the output ring slot only needs an execution-only WAR barrier against earlier draws.
+		constexpr vk::PipelineStageFlags2 kArgWriteStages =
+		    vk::PipelineStageFlagBits2::eComputeShader | vk::PipelineStageFlagBits2::eTransfer |
+		    vk::PipelineStageFlagBits2::eVertexShader |
+		    vk::PipelineStageFlagBits2::eTessellationControlShader |
+		    vk::PipelineStageFlagBits2::eTessellationEvaluationShader |
+		    vk::PipelineStageFlagBits2::eGeometryShader |
+		    vk::PipelineStageFlagBits2::eFragmentShader;
+		std::array<vk::BufferMemoryBarrier2, 2> before_bufs {};
+		before_bufs[0].srcStageMask        = kArgWriteStages;
+		before_bufs[0].srcAccessMask       = vk::AccessFlagBits2::eShaderWrite |
+		                                     vk::AccessFlagBits2::eTransferWrite;
+		before_bufs[0].dstStageMask        = vk::PipelineStageFlagBits2::eComputeShader;
+		before_bufs[0].dstAccessMask       = vk::AccessFlagBits2::eShaderRead;
+		before_bufs[0].srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+		before_bufs[0].dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+		before_bufs[0].buffer              = arguments.Handle();
+		before_bufs[0].offset              = arguments_binding;
+		before_bufs[0].size                = arguments_size;
+
+		before_bufs[1].srcStageMask        = vk::PipelineStageFlagBits2::eDrawIndirect |
+		                                     vk::PipelineStageFlagBits2::eMeshShaderEXT |
+		                                     vk::PipelineStageFlagBits2::eComputeShader;
+		before_bufs[1].srcAccessMask       = {};
+		before_bufs[1].dstStageMask        = vk::PipelineStageFlagBits2::eComputeShader;
+		before_bufs[1].dstAccessMask       = vk::AccessFlagBits2::eShaderWrite;
+		before_bufs[1].srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+		before_bufs[1].dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+		before_bufs[1].buffer              = output.Handle();
+		before_bufs[1].offset              = output_binding;
+		before_bufs[1].size                = output_size;
+
+		dependency.bufferMemoryBarrierCount = static_cast<uint32_t>(before_bufs.size());
+		dependency.pBufferMemoryBarriers    = before_bufs.data();
+		DrainStats::NoteBarrier2("mesh-indirect args pass", dependency);
+		command.pipelineBarrier2(dependency);
+	} else {
+		// The game's dispatch wrote the arguments earlier in this queue, and an earlier draw may
+		// still read a record slot this ring is reusing.
+		vk::MemoryBarrier2 before {};
+		before.srcStageMask  = vk::PipelineStageFlagBits2::eAllCommands;
+		before.srcAccessMask = vk::AccessFlagBits2::eMemoryWrite;
+		before.dstStageMask  = vk::PipelineStageFlagBits2::eComputeShader;
+		before.dstAccessMask = vk::AccessFlagBits2::eShaderRead | vk::AccessFlagBits2::eShaderWrite;
+		dependency.memoryBarrierCount = 1;
+		dependency.pMemoryBarriers    = &before;
+		DrainStats::NoteBarrier2("mesh-indirect args pass", dependency);
+		command.pipelineBarrier2(dependency);
+	}
 
 	const vk::DescriptorBufferInfo infos[] {
 	    {arguments.Handle(), arguments_binding, arguments_size},
@@ -145,16 +219,36 @@ void MeshIndirectArgs::Record(vk::CommandBuffer command, const Buffer& arguments
 	                      sizeof(shader_params), &shader_params);
 	command.dispatch(1, 1, 1);
 
-	vk::MemoryBarrier2 after {};
-	after.srcStageMask  = vk::PipelineStageFlagBits2::eComputeShader;
-	after.srcAccessMask = vk::AccessFlagBits2::eShaderWrite;
-	after.dstStageMask  = vk::PipelineStageFlagBits2::eDrawIndirect |
-	                     vk::PipelineStageFlagBits2::eMeshShaderEXT;
-	after.dstAccessMask = vk::AccessFlagBits2::eIndirectCommandRead |
-	                      vk::AccessFlagBits2::eShaderRead | vk::AccessFlagBits2::eMemoryRead;
-	dependency.pMemoryBarriers = &after;
-	DrainStats::NoteBarrier2("mesh-indirect args pass", dependency);
-	command.pipelineBarrier2(dependency);
+	if (narrow) {
+		vk::BufferMemoryBarrier2 after_buf {};
+		after_buf.srcStageMask        = vk::PipelineStageFlagBits2::eComputeShader;
+		after_buf.srcAccessMask       = vk::AccessFlagBits2::eShaderWrite;
+		after_buf.dstStageMask        = vk::PipelineStageFlagBits2::eDrawIndirect |
+		                                vk::PipelineStageFlagBits2::eMeshShaderEXT;
+		after_buf.dstAccessMask       = vk::AccessFlagBits2::eIndirectCommandRead |
+		                                vk::AccessFlagBits2::eShaderRead;
+		after_buf.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+		after_buf.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+		after_buf.buffer              = output.Handle();
+		after_buf.offset              = output_binding;
+		after_buf.size                = output_size;
+		vk::DependencyInfo after_dep {};
+		after_dep.bufferMemoryBarrierCount = 1;
+		after_dep.pBufferMemoryBarriers    = &after_buf;
+		DrainStats::NoteBarrier2("mesh-indirect args pass", after_dep);
+		command.pipelineBarrier2(after_dep);
+	} else {
+		vk::MemoryBarrier2 after {};
+		after.srcStageMask  = vk::PipelineStageFlagBits2::eComputeShader;
+		after.srcAccessMask = vk::AccessFlagBits2::eShaderWrite;
+		after.dstStageMask  = vk::PipelineStageFlagBits2::eDrawIndirect |
+		                     vk::PipelineStageFlagBits2::eMeshShaderEXT;
+		after.dstAccessMask = vk::AccessFlagBits2::eIndirectCommandRead |
+		                      vk::AccessFlagBits2::eShaderRead | vk::AccessFlagBits2::eMemoryRead;
+		dependency.pMemoryBarriers = &after;
+		DrainStats::NoteBarrier2("mesh-indirect args pass", dependency);
+		command.pipelineBarrier2(dependency);
+	}
 }
 
 } // namespace Libs::Graphics

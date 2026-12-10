@@ -258,6 +258,71 @@ float FloatSwitch(const char* text, float fallback, float low, float high) {
 
 } // namespace
 
+#ifdef _WIN32
+bool VerifyAmdDirectory(const std::wstring& folder, const std::wstring& runtime_filename,
+                        std::string& out_signer, std::string& out_reason) {
+	out_signer.clear();
+	out_reason.clear();
+	if (folder.empty()) {
+		out_reason = "empty folder";
+		return false;
+	}
+	const std::wstring base = folder.back() == L'\\' || folder.back() == L'/' ? folder : folder + L"\\";
+	Trust trust;
+	if (!LoadTrust(trust)) {
+		out_reason = "the Windows signature check is not available";
+		return false;
+	}
+	std::wstring     runtime_signer;
+	WIN32_FIND_DATAW found {};
+	HANDLE           search = FindFirstFileW((base + L"amd_fidelityfx_*.dll").c_str(), &found);
+	if (search == INVALID_HANDLE_VALUE) {
+		out_reason = "no amd_fidelityfx DLL could be listed in folder";
+		return false;
+	}
+	bool trusted = true;
+	do {
+		if ((found.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0) {
+			continue;
+		}
+		std::string        why;
+		LONG               status = ERROR_SUCCESS;
+		const std::wstring signer = SignerOf(trust, base + found.cFileName, why, status);
+		if (signer.empty() && (ChainNotBuilt(status) || status == CERT_E_EXPIRED)) {
+			// Signed, but the chain to the root (or the time stamp's) could not be built on this
+			// PC (offline and the root never fetched), or the certificate expired without a time
+			// stamp Windows could check.
+			out_reason = (status == CERT_E_EXPIRED ? "AMD's signature of " + Narrow(found.cFileName) +
+			                                             " has expired or its time stamp could not be checked"
+			                                       : "Windows could not check AMD's signature of " +
+			                                             Narrow(found.cFileName)) +
+			             " (" + why + ")";
+			trusted = false;
+			break;
+		}
+		if (signer.empty() || signer.find(L"Advanced Micro Devices") == std::wstring::npos) {
+			out_reason = Narrow(found.cFileName) + " is not signed by AMD (" +
+			             (signer.empty() ? why : "signer " + Narrow(signer)) + ")";
+			trusted = false;
+			break;
+		}
+		if (_wcsicmp(found.cFileName, runtime_filename.c_str()) == 0) {
+			runtime_signer = signer;
+		}
+	} while (FindNextFileW(search, &found) != 0);
+	FindClose(search);
+	if (!trusted) {
+		return false;
+	}
+	if (runtime_signer.empty()) {
+		out_reason = Narrow(runtime_filename) + " was not verified in folder";
+		return false;
+	}
+	out_signer = Narrow(runtime_signer);
+	return true;
+}
+#endif
+
 bool Requested() {
 #ifdef _WIN32
 	return !EnvironmentW(L"KYTY_FSR_DIR").empty() && EnvironmentW(L"KYTY_DLSS_DIR").empty();
@@ -291,50 +356,10 @@ void Load() {
 	}
 	// Every AMD FidelityFX DLL in the folder must carry a valid signature of Advanced Micro Devices
 	// before anything there is loaded (the loader loads the others itself).
-	Trust trust;
-	if (!LoadTrust(trust)) {
-		NotLoaded("the Windows signature check is not available");
-		return;
-	}
-	std::wstring     runtime_signer;
-	WIN32_FIND_DATAW found {};
-	HANDLE           search = FindFirstFileW((base + L"amd_fidelityfx_*.dll").c_str(), &found);
-	if (search == INVALID_HANDLE_VALUE) {
-		NotLoaded("no amd_fidelityfx DLL could be listed in KYTY_FSR_DIR");
-		return;
-	}
-	bool trusted = true;
-	do {
-		if ((found.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0) {
-			continue;
-		}
-		std::string        why;
-		LONG               status = ERROR_SUCCESS;
-		const std::wstring signer = SignerOf(trust, base + found.cFileName, why, status);
-		if (signer.empty() && (ChainNotBuilt(status) || status == CERT_E_EXPIRED)) {
-			// Signed, but the chain to the root (or the time stamp's) could not be built on this
-			// PC (offline and the root never fetched), or the certificate expired without a time
-			// stamp Windows could check.
-			NotLoaded((status == CERT_E_EXPIRED ? "AMD's signature of " + Narrow(found.cFileName) +
-			                                          " has expired or its time stamp could not be checked"
-			                                    : "Windows could not check AMD's signature of " +
-			                                          Narrow(found.cFileName)) +
-			          " (" + why + ")");
-			trusted = false;
-			break;
-		}
-		if (signer.empty() || signer.find(L"Advanced Micro Devices") == std::wstring::npos) {
-			NotLoaded(Narrow(found.cFileName) + " is not signed by AMD (" +
-			          (signer.empty() ? why : "signer " + Narrow(signer)) + ")");
-			trusted = false;
-			break;
-		}
-		if (_wcsicmp(found.cFileName, runtime.c_str()) == 0) {
-			runtime_signer = signer;
-		}
-	} while (FindNextFileW(search, &found) != 0);
-	FindClose(search);
-	if (!trusted) {
+	std::string runtime_signer;
+	std::string trust_reason;
+	if (!VerifyAmdDirectory(folder, runtime, runtime_signer, trust_reason)) {
+		NotLoaded(trust_reason);
 		return;
 	}
 	g_module = LoadLibraryExW((base + runtime).c_str(), nullptr, LOAD_WITH_ALTERED_SEARCH_PATH);
@@ -358,7 +383,7 @@ void Load() {
 	g_sharpness = FloatSwitch(KYTY_GETENV("KYTY_FSR_SHARPNESS"), 0.3f, 0.0f, 1.0f);
 	const char* log = KYTY_GETENV("KYTY_FSR_LOG");
 	g_log           = log != nullptr && log[0] == '1';
-	std::printf("FSR: runtime %s (%s)\n", Narrow(runtime).c_str(), Narrow(runtime_signer).c_str());
+	std::printf("FSR: runtime %s (%s)\n", Narrow(runtime).c_str(), runtime_signer.c_str());
 	std::fflush(stdout);
 #endif
 }

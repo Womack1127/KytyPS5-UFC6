@@ -109,6 +109,51 @@ public:
 		TouchBuffer(m_slot_buffers[id]);
 		return true;
 	}
+	// Same-backing-buffer fast path for draw-template hits when a read-only non-texel V# moved
+	// inside the same live Buffer (e.g. per-draw constant arena): verifies `id` is live, covers
+	// [vaddr, vaddr + size), and is CPU-clean, touches LRU when needed, and returns handle/offset/BDA.
+	[[nodiscard]] bool TryKeepReadInBuffer(BufferId id, uint64_t vaddr, uint64_t size,
+	                                       bool touch_lru, vk::Buffer& out_handle,
+	                                       uint64_t& out_offset,
+	                                       vk::DeviceAddress& out_base_bda) noexcept {
+		auto* buffer = m_slot_buffers.try_get(id);
+		if (buffer == nullptr || buffer->is_deleted || !buffer->IsInBounds(vaddr, size) ||
+		    !m_memory_tracker.IsRegionCpuCleanHint(vaddr, size)) {
+			return false;
+		}
+		if (touch_lru) [[unlikely]] {
+			TouchBuffer(*buffer);
+		}
+		out_handle   = buffer->Handle();
+		out_offset   = buffer->Offset(vaddr);
+		out_base_bda = buffer->HasDeviceAddress() ? buffer->BufferDeviceAddress() : 0;
+		return true;
+	}
+	// Page-table variant of TryKeepReadInBuffer for moving read-only non-texel V#s that land in
+	// a different live BufferId than the template recorded: enforces the exact FindBuffer +
+	// ObtainBuffer cpu_clean invariants (live, in-bounds, IsRegionCpuCleanHint, TouchBuffer).
+	[[nodiscard]] bool TryKeepReadAnyBuffer(uint64_t vaddr, uint64_t size, bool touch_lru,
+	                                        BufferId& out_id, vk::Buffer& out_handle,
+	                                        uint64_t& out_offset,
+	                                        vk::DeviceAddress& out_base_bda) {
+		const auto* owner = m_page_table.Find(vaddr >> CACHING_PAGEBITS);
+		if (owner == nullptr || !*owner) {
+			return false;
+		}
+		const auto* buffer = m_slot_buffers.try_get(*owner);
+		if (buffer == nullptr || buffer->is_deleted || !buffer->IsInBounds(vaddr, size) ||
+		    !m_memory_tracker.IsRegionCpuCleanHint(vaddr, size)) {
+			return false;
+		}
+		if (touch_lru) {
+			TouchBuffer(*buffer);
+		}
+		out_id       = *owner;
+		out_handle   = buffer->Handle();
+		out_offset   = buffer->Offset(vaddr);
+		out_base_bda = buffer->HasDeviceAddress() ? buffer->BufferDeviceAddress() : 0;
+		return true;
+	}
 	void TouchBufferById(BufferId id) {
 		if (!IsBufferInvalid(id)) {
 			TouchBuffer(m_slot_buffers[id]);
@@ -348,7 +393,11 @@ private:
 		vk::Buffer                  destination;
 		std::vector<vk::BufferCopy> copies;
 	};
-	void QueueUpload(vk::Buffer source, vk::Buffer destination, std::vector<vk::BufferCopy>&& copies);
+	void QueueUpload(vk::Buffer source, vk::Buffer destination, std::vector<vk::BufferCopy>&& copies,
+	                 bool gpu_written = true);
+	void DedupUploadCopies(const Buffer& buffer, std::vector<vk::BufferCopy>& copies,
+	                       uint64_t& total_size);
+	void InvalidateUploadShadow(uint64_t vaddr, uint64_t size);
 	// Records the queued uploads; also runs at the start of every submit
 	// (CommandScheduler::SetPreSubmitHook), possibly inside an upload callback of the memory
 	// tracker: it must never call the tracker or submit.
@@ -511,7 +560,12 @@ private:
 	std::vector<PendingUpload>                                               m_pending_uploads;
 	std::vector<PendingFill>                                                 m_pending_fills;
 	std::unordered_map<VkBuffer, std::pair<vk::DeviceSize, vk::DeviceSize>> m_pending_fill_spans;
-	std::unordered_map<VkBuffer, std::pair<vk::DeviceSize, vk::DeviceSize>> m_pending_spans;
+	struct PendingSpan {
+		vk::DeviceSize first       = 0;
+		vk::DeviceSize second      = 0;
+		bool           gpu_written = false;
+	};
+	std::unordered_map<VkBuffer, PendingSpan> m_pending_spans;
 	// Tracker pages hit by CPU read faults, with the tick of their latest fault.
 	static constexpr size_t HotReadbackPages = 64;
 	std::unordered_map<uint64_t, uint64_t> m_hot_pages;
@@ -584,6 +638,26 @@ private:
 	bool     m_last_no_image_stable  = false;
 	uint64_t m_buffer_set_generation = 0;
 	[[nodiscard]] bool          IsRepeatedImageStage(uint64_t vaddr, uint64_t size);
+	// KYTY_UPLOAD_DEDUP=1 (cloud-36): byte-exact 4 KiB shadow pages for read-only CPU uploads.
+	static constexpr uint64_t UploadShadowPageSize = 4096;
+	static constexpr size_t   UploadShadowSlots    = 2048;
+	struct UploadShadowSlot {
+		uint64_t                                page         = 0;
+		uint64_t                                buffer_vaddr = 0;
+		VkBuffer                                vk_buffer    = VK_NULL_HANDLE;
+		bool                                    valid        = false;
+		std::array<uint8_t, UploadShadowPageSize> data {};
+	};
+	std::vector<UploadShadowSlot> m_upload_shadow;
+	// KYTY_STREAM_READ_LARGE=1 (cloud-36): tracks >16 KiB read-only ranges written repeatedly.
+	struct DynamicReadSlot {
+		uint64_t vaddr          = 0;
+		uint64_t size           = 0;
+		uint64_t last_gc_tick   = 0;
+		uint64_t last_sync_tick = 0;
+		uint8_t  hits           = 0;
+	};
+	std::array<DynamicReadSlot, 256> m_dynamic_read_slots {};
 };
 
 } // namespace Libs::Graphics

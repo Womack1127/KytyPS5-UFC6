@@ -50,6 +50,11 @@ if(SOURCE_DIRECTORY)
 			"${SOURCE_DIRECTORY}/${directory}/*")
 		list(APPEND shader_cache_files ${directory_files})
 	endforeach()
+	# The recompiler runs SPIRV-Tools' optimizer on every translated shader, so its version is part of
+	# the generated SPIR-V: a SPIRV-Tools update must not reuse caches built by the old one.
+	if(EXISTS "${SOURCE_DIRECTORY}/../3rdParty/SPIRV-Tools/CHANGES")
+		list(APPEND shader_cache_files "${SOURCE_DIRECTORY}/../3rdParty/SPIRV-Tools/CHANGES")
+	endif()
 	list(SORT shader_cache_files)
 	set(shader_cache_digest "")
 	foreach(source_file ${shader_cache_files})

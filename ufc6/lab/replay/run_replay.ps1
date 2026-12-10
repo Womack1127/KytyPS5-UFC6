@@ -95,6 +95,8 @@ $argList = @(
     "--vblank-frequency", "120",
     "--drain-stats", $(if ($env:KYTY_REPLAY_DRAIN_SEC) { $env:KYTY_REPLAY_DRAIN_SEC } else { "30" })
 )
+# KYTY_REPLAY_EXTRA_ARGS: more engine flags, space-separated (validation runs).
+if ($env:KYTY_REPLAY_EXTRA_ARGS) { $argList += $env:KYTY_REPLAY_EXTRA_ARGS -split " " }
 
 Push-Location $runDir
 try {

@@ -218,8 +218,12 @@ static bool UsesBindless(const ShaderRecompiler::IR::CompiledShaderInfo& program
 CreateSetLayout(GraphicContext& graphics, std::span<const vk::DescriptorSetLayoutBinding> bindings,
                 bool push) {
 	vk::DescriptorSetLayoutCreateInfo create {};
-	create.flags        = push ? vk::DescriptorSetLayoutCreateFlagBits::ePushDescriptorKHR
-	                           : vk::DescriptorSetLayoutCreateFlags {};
+	if (graphics.descriptor_buffer_enabled) {
+		create.flags = vk::DescriptorSetLayoutCreateFlagBits::eDescriptorBufferEXT;
+	} else {
+		create.flags = push ? vk::DescriptorSetLayoutCreateFlagBits::ePushDescriptorKHR
+		                    : vk::DescriptorSetLayoutCreateFlags {};
+	}
 	create.bindingCount = static_cast<uint32_t>(bindings.size());
 	create.pBindings    = bindings.data();
 	vk::DescriptorSetLayout layout = nullptr;
@@ -228,11 +232,41 @@ CreateSetLayout(GraphicContext& graphics, std::span<const vk::DescriptorSetLayou
 	return layout;
 }
 
+static PipelineCache::DescriptorBufferSetLayout
+QueryDescriptorBufferSetLayout(const GraphicContext& graphics, vk::DescriptorSetLayout layout,
+                               std::span<const vk::DescriptorSetLayoutBinding> bindings) {
+	PipelineCache::DescriptorBufferSetLayout info;
+	if (!graphics.descriptor_buffer_enabled || layout == nullptr || bindings.empty()) {
+		return info;
+	}
+	vk::DeviceSize raw_size = 0;
+	graphics.device.getDescriptorSetLayoutSizeEXT(layout, &raw_size);
+	const vk::DeviceSize align =
+	    std::max<vk::DeviceSize>(1, graphics.descriptor_buffer_properties.descriptorBufferOffsetAlignment);
+	info.size         = raw_size;
+	info.aligned_size = (raw_size + align - 1) & ~(align - 1);
+	for (const auto& binding: bindings) {
+		vk::DeviceSize offset = 0;
+		graphics.device.getDescriptorSetLayoutBindingOffsetEXT(layout, binding.binding, &offset);
+		if (binding.binding < PipelineCache::DescriptorBufferSetLayout::InlineBindings) {
+			info.offsets[binding.binding] = offset;
+		} else {
+			info.extra_offsets.emplace_back(binding.binding, offset);
+		}
+	}
+	return info;
+}
+
 static void CreateDescriptorLayout(GraphicContext& graphics, PipelineCache::Pipeline& pipeline,
                                    std::span<const vk::DescriptorSetLayoutBinding> bindings) {
-	pipeline.uses_push_descriptors = FitsPushDescriptors(graphics, bindings);
+	pipeline.uses_push_descriptors =
+	    !graphics.descriptor_buffer_enabled && FitsPushDescriptors(graphics, bindings);
 	pipeline.descriptor_set_layout =
 	    CreateSetLayout(graphics, bindings, pipeline.uses_push_descriptors);
+	if (graphics.descriptor_buffer_enabled) {
+		pipeline.db_set0_layout =
+		    QueryDescriptorBufferSetLayout(graphics, pipeline.descriptor_set_layout, bindings);
+	}
 }
 
 namespace {
@@ -566,9 +600,11 @@ void BuildGraphicsPipelineState(GraphicsPipelineState& state, GraphicContext& gr
 		state.uses_bindless |= UsesBindless(*ps_input_info->stage.program);
 	}
 	state.graphics_stages = graphics_stages;
-	state.pixel_uses_push =
-	    !state.pixel_bindings.empty() && FitsPushDescriptors(graphics, state.pixel_bindings);
-	state.vertex_uses_push = !state.pixel_uses_push && !state.vertex_bindings.empty() &&
+	state.pixel_uses_push = !graphics.descriptor_buffer_enabled &&
+	                        !state.pixel_bindings.empty() &&
+	                        FitsPushDescriptors(graphics, state.pixel_bindings);
+	state.vertex_uses_push = !graphics.descriptor_buffer_enabled && !state.pixel_uses_push &&
+	                         !state.vertex_bindings.empty() &&
 	                         FitsPushDescriptors(graphics, state.vertex_bindings);
 
 	auto& depth_stencil_info = state.depth_stencil;
@@ -679,6 +715,12 @@ void CreateGraphicsLayouts(GraphicContext& graphics, PipelineCache::Pipeline& pi
 	pipeline.descriptor_set_layout =
 	    CreateSetLayout(graphics, state.vertex_bindings, state.vertex_uses_push);
 	pipeline.pixel_set_layout = CreateSetLayout(graphics, state.pixel_bindings, state.pixel_uses_push);
+	if (graphics.descriptor_buffer_enabled) {
+		pipeline.db_set0_layout = QueryDescriptorBufferSetLayout(
+		    graphics, pipeline.descriptor_set_layout, state.vertex_bindings);
+		pipeline.db_set1_layout = QueryDescriptorBufferSetLayout(
+		    graphics, pipeline.pixel_set_layout, state.pixel_bindings);
+	}
 	pipeline.uses_bindless    = state.uses_bindless;
 	// Set 2, when a stage samples bindless images, is the shared bindless table.
 	std::vector<vk::DescriptorSetLayout> set_layouts {pipeline.descriptor_set_layout,
@@ -700,6 +742,9 @@ void CreateMonolithicPipeline(GraphicContext& graphics, PipelineCache::Pipeline&
 
 	vk::GraphicsPipelineCreateInfo pipeline_info {};
 	pipeline_info.flags               = state.flags;
+	if (graphics.descriptor_buffer_enabled) {
+		pipeline_info.flags |= vk::PipelineCreateFlagBits::eDescriptorBufferEXT;
+	}
 	pipeline_info.pNext               = &state.rendering;
 	pipeline_info.stageCount          = state.stage_count;
 	pipeline_info.pStages             = state.stages.data();
@@ -755,6 +800,9 @@ vk::Pipeline CreateLibraryPart(GraphicContext& graphics, vk::GraphicsPipelineLib
 	info.pNext    = &library;
 	info.flags |= vk::PipelineCreateFlagBits::eLibraryKHR |
 	              vk::PipelineCreateFlagBits::eRetainLinkTimeOptimizationInfoEXT;
+	if (graphics.descriptor_buffer_enabled) {
+		info.flags |= vk::PipelineCreateFlagBits::eDescriptorBufferEXT;
+	}
 	info.basePipelineIndex = -1;
 	vk::Pipeline pipeline  = nullptr;
 	const auto   result =
@@ -1027,6 +1075,9 @@ uint32_t CreateLibraryPipeline(GraphicContext& graphics, PipelineCache::Pipeline
 	link_libraries.pLibraries   = parts.data();
 	vk::GraphicsPipelineCreateInfo link {};
 	link.pNext             = &link_libraries;
+	if (graphics.descriptor_buffer_enabled) {
+		link.flags |= vk::PipelineCreateFlagBits::eDescriptorBufferEXT;
+	}
 	link.layout            = layout;
 	link.basePipelineIndex = -1;
 	EXIT_IF(pipeline.pipeline != nullptr);
@@ -1166,6 +1217,9 @@ static void DumpPipelineStatistics(GraphicContext& graphics, const GraphicsPipel
 	vk::GraphicsPipelineCreateInfo info {};
 	info.flags = state.flags | vk::PipelineCreateFlagBits::eCaptureStatisticsKHR |
 	             vk::PipelineCreateFlagBits::eCaptureInternalRepresentationsKHR;
+	if (graphics.descriptor_buffer_enabled) {
+		info.flags |= vk::PipelineCreateFlagBits::eDescriptorBufferEXT;
+	}
 	info.pNext               = &state.rendering;
 	info.stageCount          = state.stage_count;
 	info.pStages             = state.stages.data();
@@ -1367,6 +1421,9 @@ Common::UniqueFunction<vk::Pipeline> PrepareComputePipeline(GraphicContext&     
 	        required_subgroup, shader_hash, prefetch, layout_hash] {
 		vk::PipelineShaderStageRequiredSubgroupSizeCreateInfo subgroup_size {};
 		vk::ComputePipelineCreateInfo                         info {};
+		if (graphics.descriptor_buffer_enabled) {
+			info.flags |= vk::PipelineCreateFlagBits::eDescriptorBufferEXT;
+		}
 		// Whether the driver took the pipeline from driver_cache (core in Vulkan 1.3).
 		vk::PipelineCreationFeedback           feedback {};
 		vk::PipelineCreationFeedback           stage_feedback {};

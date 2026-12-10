@@ -2,12 +2,14 @@
 
 #include "common/alignment.h"
 #include "common/assert.h"
+#include "common/switches.h"
 #include "gpu_tiler_shaders/dispatch_thread_groups_spv.h"
 #include "graphics/host_gpu/graphicContext.h"
 #include "graphics/host_gpu/renderer/drainStats.h"
 #include "graphics/host_gpu/vulkanCommon.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cinttypes>
 #include <cstdio>
 #include <cstring>
@@ -27,6 +29,49 @@ struct ShaderParams {
 	uint32_t max_groups;
 	uint32_t shader_low;
 };
+
+// KYTY_TC_BARRIER_NARROW=1 (cloud-35): narrow DispatchThreadGroups pre-barrier from eAllCommands
+// to exact buffer-accessing/writing stages (excluding ROP color/depth stages).
+bool TcBarrierNarrowOn() noexcept {
+	static const bool enabled = [] {
+		const char* text = KYTY_GETENV("KYTY_TC_BARRIER_NARROW");
+		return text != nullptr && text[0] == '1';
+	}();
+	return enabled;
+}
+
+// KYTY_TC_IN_CHAIN=1 (cloud-35): also make prior writes visible to eDrawIndirect on emit_before
+// so CommandBuffer::SetIndirectArgsVisible() is sound for both thread-count and non-thread-count
+// indirect dispatches later in the same compute chain.
+bool TcInChainOn() noexcept {
+	static const bool enabled = [] {
+		const char* text = KYTY_GETENV("KYTY_TC_IN_CHAIN");
+		return text != nullptr && text[0] == '1';
+	}();
+	return enabled;
+}
+
+void NoteTcBeforeNarrow(bool merged) {
+	thread_local uint64_t                              merged_count   = 0;
+	thread_local uint64_t                              unmerged_count = 0;
+	thread_local std::chrono::steady_clock::time_point next_print {};
+	if (merged) {
+		merged_count++;
+	} else {
+		unmerged_count++;
+	}
+	const auto now = std::chrono::steady_clock::now();
+	if (next_print == std::chrono::steady_clock::time_point {}) {
+		next_print = now + std::chrono::seconds(5);
+		return;
+	}
+	if (now >= next_print) {
+		next_print = now + std::chrono::seconds(5);
+		std::printf("tc-barrier-narrow: before_merged=%" PRIu64 " before_unmerged=%" PRIu64 "\n",
+		            merged_count, unmerged_count);
+		std::fflush(stdout);
+	}
+}
 
 } // namespace
 
@@ -108,14 +153,45 @@ void DispatchThreadGroups::Record(vk::CommandBuffer command, const Buffer& argum
 	// still read a slot this ring is reusing.
 	if (emit_before) {
 		vk::MemoryBarrier2 before {};
-		before.srcStageMask  = vk::PipelineStageFlagBits2::eAllCommands;
-		// KYTY_THREADCOUNT_MERGE: reads too, so this barrier also stands in for the dispatch's own
-		// write-hazard barrier (AllCommands read/write -> compute) that the caller then skips.
-		before.srcAccessMask = merge_barriers
-		                           ? (vk::AccessFlagBits2::eMemoryRead | vk::AccessFlagBits2::eMemoryWrite)
-		                           : vk::AccessFlagBits2::eMemoryWrite;
+		if (TcBarrierNarrowOn()) {
+			constexpr vk::PipelineStageFlags2 kBufferWriteStages =
+			    vk::PipelineStageFlagBits2::eVertexShader |
+			    vk::PipelineStageFlagBits2::eTessellationControlShader |
+			    vk::PipelineStageFlagBits2::eTessellationEvaluationShader |
+			    vk::PipelineStageFlagBits2::eGeometryShader |
+			    vk::PipelineStageFlagBits2::eFragmentShader |
+			    vk::PipelineStageFlagBits2::eComputeShader |
+			    vk::PipelineStageFlagBits2::eTransfer;
+			constexpr vk::PipelineStageFlags2 kBufferAccessStages =
+			    kBufferWriteStages | vk::PipelineStageFlagBits2::eVertexInput |
+			    vk::PipelineStageFlagBits2::eDrawIndirect;
+			// ROP (color/depth attachment) stages never read or write Vulkan buffers; image
+			// attachment-to-storage transitions carry their own Image::Transit barriers.
+			before.srcStageMask = merge_barriers ? kBufferAccessStages : kBufferWriteStages;
+			before.srcAccessMask =
+			    merge_barriers
+			        ? (vk::AccessFlagBits2::eShaderRead | vk::AccessFlagBits2::eShaderWrite |
+			           vk::AccessFlagBits2::eUniformRead |
+			           vk::AccessFlagBits2::eVertexAttributeRead |
+			           vk::AccessFlagBits2::eIndexRead |
+			           vk::AccessFlagBits2::eIndirectCommandRead |
+			           vk::AccessFlagBits2::eTransferRead | vk::AccessFlagBits2::eTransferWrite)
+			        : (vk::AccessFlagBits2::eShaderWrite | vk::AccessFlagBits2::eTransferWrite);
+			NoteTcBeforeNarrow(merge_barriers);
+		} else {
+			before.srcStageMask = vk::PipelineStageFlagBits2::eAllCommands;
+			// KYTY_THREADCOUNT_MERGE: reads too, so this barrier also stands in for the dispatch's own
+			// write-hazard barrier (AllCommands read/write -> compute) that the caller then skips.
+			before.srcAccessMask = merge_barriers
+			                           ? (vk::AccessFlagBits2::eMemoryRead | vk::AccessFlagBits2::eMemoryWrite)
+			                           : vk::AccessFlagBits2::eMemoryWrite;
+		}
 		before.dstStageMask  = vk::PipelineStageFlagBits2::eComputeShader;
 		before.dstAccessMask = vk::AccessFlagBits2::eShaderRead | vk::AccessFlagBits2::eShaderWrite;
+		if (TcInChainOn()) {
+			before.dstStageMask |= vk::PipelineStageFlagBits2::eDrawIndirect;
+			before.dstAccessMask |= vk::AccessFlagBits2::eIndirectCommandRead;
+		}
 		vk::DependencyInfo dependency {};
 		dependency.memoryBarrierCount = 1;
 		dependency.pMemoryBarriers    = &before;

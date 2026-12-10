@@ -100,6 +100,87 @@ public:
 		}();
 		return enabled;
 	}
+	// KYTY_IMAGE_BARRIER_NARROW=1 (cloud-35): exact per-access stage masks in TransitSlow/Upload,
+	// read-after-read subset skip in same layout, WAR execution-only srcAccessMask, and eNone
+	// srcStageMask in ZeroNewImage.
+	static bool ImageBarrierNarrowOn() noexcept {
+		static const bool enabled = [] {
+			const char* text = KYTY_GETENV("KYTY_IMAGE_BARRIER_NARROW");
+			return text != nullptr && text[0] == '1';
+		}();
+		return enabled;
+	}
+	static constexpr vk::AccessFlags2 AllImageWriteAccess =
+	    vk::AccessFlagBits2::eTransferWrite | vk::AccessFlagBits2::eShaderWrite |
+	    vk::AccessFlagBits2::eShaderStorageWrite | vk::AccessFlagBits2::eMemoryWrite |
+	    vk::AccessFlagBits2::eColorAttachmentWrite |
+	    vk::AccessFlagBits2::eDepthStencilAttachmentWrite;
+	static constexpr vk::PipelineStageFlags2 ExactShaderImageStages =
+	    vk::PipelineStageFlagBits2::eVertexShader |
+	    vk::PipelineStageFlagBits2::eTessellationControlShader |
+	    vk::PipelineStageFlagBits2::eTessellationEvaluationShader |
+	    vk::PipelineStageFlagBits2::eGeometryShader |
+	    vk::PipelineStageFlagBits2::eFragmentShader |
+	    vk::PipelineStageFlagBits2::eComputeShader;
+	static constexpr vk::PipelineStageFlags2 ExactImageStages(vk::AccessFlags2 access) noexcept {
+		if (!access) {
+			return vk::PipelineStageFlagBits2::eAllGraphics |
+			       vk::PipelineStageFlagBits2::eComputeShader;
+		}
+		constexpr auto transfer_bits =
+		    vk::AccessFlagBits2::eTransferRead | vk::AccessFlagBits2::eTransferWrite;
+		constexpr auto color_bits =
+		    vk::AccessFlagBits2::eColorAttachmentRead | vk::AccessFlagBits2::eColorAttachmentWrite;
+		constexpr auto depth_bits =
+		    vk::AccessFlagBits2::eDepthStencilAttachmentRead |
+		    vk::AccessFlagBits2::eDepthStencilAttachmentWrite;
+		constexpr auto shader_bits =
+		    vk::AccessFlagBits2::eShaderRead | vk::AccessFlagBits2::eShaderWrite |
+		    vk::AccessFlagBits2::eShaderSampledRead | vk::AccessFlagBits2::eShaderStorageRead |
+		    vk::AccessFlagBits2::eShaderStorageWrite;
+		constexpr auto host_bits =
+		    vk::AccessFlagBits2::eHostRead | vk::AccessFlagBits2::eHostWrite;
+		constexpr auto known_bits =
+		    transfer_bits | color_bits | depth_bits | shader_bits | host_bits;
+		vk::PipelineStageFlags2 stages {};
+		if (static_cast<bool>(access & transfer_bits)) {
+			stages |= vk::PipelineStageFlagBits2::eTransfer;
+		}
+		if (static_cast<bool>(access & color_bits)) {
+			stages |= vk::PipelineStageFlagBits2::eColorAttachmentOutput;
+		}
+		if (static_cast<bool>(access & depth_bits)) {
+			stages |= vk::PipelineStageFlagBits2::eEarlyFragmentTests |
+			          vk::PipelineStageFlagBits2::eLateFragmentTests;
+		}
+		if (static_cast<bool>(access & shader_bits)) {
+			stages |= ExactShaderImageStages;
+		}
+		if (static_cast<bool>(access & host_bits)) {
+			stages |= vk::PipelineStageFlagBits2::eHost;
+		}
+		if (static_cast<bool>(access & ~known_bits)) {
+			stages |= vk::PipelineStageFlagBits2::eAllGraphics |
+			          vk::PipelineStageFlagBits2::eComputeShader;
+		}
+		return stages;
+	}
+	template <typename StateT>
+	static bool IsRarSubset(const StateT& s, vk::ImageLayout dst_layout,
+	                        vk::AccessFlags2 dst_access) noexcept {
+		if (s.layout != dst_layout || !dst_access) {
+			return false;
+		}
+		if (static_cast<bool>(s.access_mask & AllImageWriteAccess) ||
+		    static_cast<bool>(dst_access & AllImageWriteAccess)) {
+			return false;
+		}
+		if ((s.access_mask & dst_access) != dst_access) {
+			return false;
+		}
+		const auto dst_stage = ExactImageStages(dst_access);
+		return (s.pl_stage & dst_stage) == dst_stage;
+	}
 	void TransitSlow(vk::ImageLayout destination_layout, vk::AccessFlags2 destination_access,
 	                 std::optional<ImageSubresourceRange> range, vk::CommandBuffer command_buffer,
 	                 bool zero_new = true);
@@ -112,9 +193,12 @@ public:
 			                              vk::AccessFlagBits2::eShaderWrite |
 			                              vk::AccessFlagBits2::eMemoryWrite;
 			if (!(destination_access & write_access)) {
+				const bool narrow = ImageBarrierNarrowOn();
 				if (backing.subresource_states.empty()) {
-					if (backing.state.layout == destination_layout &&
-					    backing.state.access_mask == destination_access) [[likely]] {
+					if ((backing.state.layout == destination_layout &&
+					     backing.state.access_mask == destination_access) ||
+					    (narrow && IsRarSubset(backing.state, destination_layout, destination_access)))
+					    [[likely]] {
 						return;
 					}
 				} else if (range && range->level_count == 1 && range->layer_count == 1 &&
@@ -122,7 +206,8 @@ public:
 					const auto idx = range->base_level * info.resources.layers + range->base_layer;
 					if (idx < backing.subresource_states.size()) {
 						const auto& s = backing.subresource_states[idx];
-						if (s.layout == destination_layout && s.access_mask == destination_access) {
+						if ((s.layout == destination_layout && s.access_mask == destination_access) ||
+						    (narrow && IsRarSubset(s, destination_layout, destination_access))) {
 							return;
 						}
 					}
@@ -131,10 +216,42 @@ public:
 		}
 		TransitSlow(destination_layout, destination_access, range, command_buffer, zero_new);
 	}
+	// True when Transit() would take TransitSlow (and potentially emit a barrier).
+	// Used by KYTY_DRAW_TEMPLATE=1 to end an active render pass only when a barrier is needed.
+	[[nodiscard]] bool NeedsTransit(vk::ImageLayout destination_layout,
+	                                vk::AccessFlags2 destination_access,
+	                                std::optional<ImageSubresourceRange> range) const noexcept {
+		if (backing.image != nullptr && destination_layout != vk::ImageLayout::eUndefined) {
+			constexpr auto write_access = vk::AccessFlagBits2::eTransferWrite |
+			                              vk::AccessFlagBits2::eShaderWrite |
+			                              vk::AccessFlagBits2::eMemoryWrite;
+			if (!(destination_access & write_access)) {
+				const bool narrow = ImageBarrierNarrowOn();
+				if (backing.subresource_states.empty()) {
+					if ((backing.state.layout == destination_layout &&
+					     backing.state.access_mask == destination_access) ||
+					    (narrow && IsRarSubset(backing.state, destination_layout, destination_access))) {
+						return false;
+					}
+				} else if (range && range->level_count == 1 && range->layer_count == 1 &&
+				           !info.IsVolume()) {
+					const auto idx = range->base_level * info.resources.layers + range->base_layer;
+					if (idx < backing.subresource_states.size()) {
+						const auto& s = backing.subresource_states[idx];
+						if ((s.layout == destination_layout && s.access_mask == destination_access) ||
+						    (narrow && IsRarSubset(s, destination_layout, destination_access))) {
+							return false;
+						}
+					}
+				}
+			}
+		}
+		return true;
+	}
 	// [offset, offset + size) is the guest data's range in `buffer`; `capacity` is the whole
 	// VkBuffer's size. Regions that would run past `capacity` are clamped (see ClampCopyRegions).
 	void Upload(std::span<const vk::BufferImageCopy> copies, vk::Buffer buffer, uint64_t offset,
-	            uint64_t size, uint64_t capacity);
+	            uint64_t size, uint64_t capacity, bool source_already_synced = false);
 	void Download(std::span<const vk::BufferImageCopy> copies, vk::Buffer buffer, uint64_t offset,
 	              uint64_t size, uint64_t capacity);
 	// Copies the color or depth aspect, or with stencil=true only the stencil aspect.
@@ -208,7 +325,10 @@ public:
 	}
 
 	[[nodiscard]] bool IsGpuModified() const noexcept { return m_gpu_modified; }
-	void               MarkGpuModified() noexcept { m_gpu_modified = true; }
+	void               MarkGpuModified() noexcept {
+		m_gpu_modified = true;
+		m_cpu_upload_snapshot.clear();
+	}
 	void               ClearGpuModified() noexcept { m_gpu_modified = false; }
 
 	[[nodiscard]] bool IsBufferModified() const noexcept { return m_buffer_modified; }
@@ -216,6 +336,7 @@ public:
 		m_buffer_modified = true;
 		m_buffer_whole    = true;
 		m_buffer_ranges.clear();
+		m_cpu_upload_snapshot.clear();
 		BumpImageCleanEpoch();
 	}
 	// KYTY_GPU_WRITE_RANGES: a GPU buffer write over [begin, end) of the image only. The ranges stay
@@ -227,6 +348,7 @@ public:
 			m_buffer_ranges.clear();
 		}
 		m_buffer_modified = true;
+		m_cpu_upload_snapshot.clear();
 		if (!m_buffer_whole && begin < end) {
 			auto at = std::lower_bound(m_buffer_ranges.begin(), m_buffer_ranges.end(), begin,
 			                           [](const GuestRange& range, uint64_t value) { return range.End() < value; });
@@ -267,6 +389,7 @@ public:
 		}
 		m_buffer_modified = true;
 		m_buffer_tracked  = true;
+		m_cpu_upload_snapshot.clear();
 		BumpImageCleanEpoch();
 	}
 	[[nodiscard]] bool IsBufferTracked() const noexcept { return m_buffer_tracked; }
@@ -278,6 +401,9 @@ public:
 	void ClearBufferTracked() noexcept { m_buffer_tracked = false; }
 	// TileManager::DetileToImage wrote the whole image from memory (as Upload does).
 	void NoteDirectUpload() noexcept { m_uploaded = true; }
+	[[nodiscard]] bool IsUploaded() const noexcept { return m_uploaded; }
+	std::vector<uint8_t>& CpuUploadSnapshot() noexcept { return m_cpu_upload_snapshot; }
+	void ClearCpuUploadSnapshot() noexcept { m_cpu_upload_snapshot.clear(); }
 
 	[[nodiscard]] bool Overlaps(uint64_t address, uint64_t size,
 	                            bool pages = false) const noexcept {
@@ -327,6 +453,9 @@ public:
 	uint64_t         last_stencil_gen     = 0;
 	uint64_t         last_stencil_gc_tick = 0;
 	uint64_t         htile_stale_gen      = 0;
+	// Per-image counter bumped in DownloadHtile so KYTY_DRAW_TEMPLATE=1 can validate
+	// a bound depth target without depending on global m_surface_meta_generation.
+	uint32_t         htile_download_gen   = 0;
 	uint64_t         tick_accessed_last = 0;
 	// Alias coherence (TextureCache::SyncAliases): the order of the image's last GPU write among
 	// all images, and whether that write is still only in the native image (not yet tiled into
@@ -390,6 +519,7 @@ private:
 	static constexpr size_t MaxBufferRanges = 16;
 	bool                    m_buffer_whole = false;
 	std::vector<GuestRange> m_buffer_ranges;
+	std::vector<uint8_t>    m_cpu_upload_snapshot;
 };
 
 // Debugging aid: GPU work recorded on an image without a VkImage (a stencil association image has

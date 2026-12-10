@@ -17,6 +17,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cinttypes>
@@ -270,6 +271,34 @@ vk::ImageAspectFlags Image::FullAspectMask(vk::Format format) noexcept {
 	}
 }
 
+namespace {
+struct ImageBarrierNarrowStats {
+	uint64_t exact_stage = 0;
+	uint64_t rar_skip    = 0;
+	uint64_t war_exec    = 0;
+	uint64_t zero_none   = 0;
+	uint64_t upload_narrow = 0;
+	std::chrono::steady_clock::time_point next_print {};
+
+	void MaybePrint() {
+		const auto now = std::chrono::steady_clock::now();
+		if (next_print == std::chrono::steady_clock::time_point {}) {
+			next_print = now + std::chrono::seconds(5);
+			return;
+		}
+		if (now < next_print) {
+			return;
+		}
+		next_print = now + std::chrono::seconds(5);
+		std::printf("image-barrier-narrow: exact_stage=%" PRIu64 " rar_skip=%" PRIu64
+		            " war_exec=%" PRIu64 " zero_none=%" PRIu64 " upload_narrow=%" PRIu64 "\n",
+		            exact_stage, rar_skip, war_exec, zero_none, upload_narrow);
+		std::fflush(stdout);
+	}
+};
+thread_local ImageBarrierNarrowStats t_image_barrier_narrow_stats {};
+} // namespace
+
 Image::Barriers Image::GetBarriers(vk::ImageLayout                      destination_layout,
                                    vk::AccessFlags2                     destination_access,
                                    vk::PipelineStageFlags2              destination_stage,
@@ -302,16 +331,38 @@ Image::Barriers Image::GetBarriers(vk::ImageLayout                      destinat
 				EXIT_IF(index >= subresource_states.size());
 				auto& subresource_state = subresource_states[index];
 
+				const bool     narrow_mode  = ImageBarrierNarrowOn();
 				constexpr auto write_access = vk::AccessFlagBits2::eTransferWrite |
 				                              vk::AccessFlagBits2::eShaderWrite |
 				                              vk::AccessFlagBits2::eMemoryWrite;
-				const bool     repeated_write =
-				    static_cast<bool>(subresource_state.access_mask & write_access);
+				const auto     active_writes =
+				    narrow_mode ? AllImageWriteAccess : vk::AccessFlags2 {write_access};
+				const bool repeated_write =
+				    static_cast<bool>(subresource_state.access_mask & active_writes);
+				const bool rar_subset =
+				    narrow_mode && !repeated_write &&
+				    subresource_state.layout == destination_layout && destination_access &&
+				    !static_cast<bool>(destination_access & AllImageWriteAccess) &&
+				    (subresource_state.access_mask & destination_access) == destination_access &&
+				    (subresource_state.pl_stage & destination_stage) == destination_stage;
+				if (rar_subset) {
+					t_image_barrier_narrow_stats.rar_skip++;
+					t_image_barrier_narrow_stats.MaybePrint();
+					continue;
+				}
 				if (subresource_state.layout != destination_layout ||
 				    subresource_state.access_mask != destination_access || repeated_write) {
 					vk::ImageMemoryBarrier2 barrier {};
-					barrier.srcStageMask                    = subresource_state.pl_stage;
-					barrier.srcAccessMask                   = subresource_state.access_mask;
+					barrier.srcStageMask = subresource_state.pl_stage;
+					if (narrow_mode && subresource_state.layout == destination_layout &&
+					    !repeated_write) {
+						// Same-layout WAR (no prior writes): execution dependency only, no cache flush.
+						barrier.srcAccessMask = vk::AccessFlags2 {};
+						t_image_barrier_narrow_stats.war_exec++;
+						t_image_barrier_narrow_stats.MaybePrint();
+					} else {
+						barrier.srcAccessMask = subresource_state.access_mask;
+					}
 					barrier.dstStageMask                    = destination_stage;
 					barrier.dstAccessMask                   = destination_access;
 					barrier.oldLayout                       = subresource_state.layout;
@@ -334,18 +385,39 @@ Image::Barriers Image::GetBarriers(vk::ImageLayout                      destinat
 			subresource_states.clear();
 		}
 	} else {
-		constexpr auto write_access   = vk::AccessFlagBits2::eTransferWrite |
-		                                vk::AccessFlagBits2::eShaderWrite |
-		                                vk::AccessFlagBits2::eMemoryWrite;
-		const bool     repeated_write = static_cast<bool>(state.access_mask & write_access);
+		const bool     narrow_mode  = ImageBarrierNarrowOn();
+		constexpr auto write_access = vk::AccessFlagBits2::eTransferWrite |
+		                              vk::AccessFlagBits2::eShaderWrite |
+		                              vk::AccessFlagBits2::eMemoryWrite;
+		const auto     active_writes =
+		    narrow_mode ? AllImageWriteAccess : vk::AccessFlags2 {write_access};
+		const bool repeated_write = static_cast<bool>(state.access_mask & active_writes);
+		const bool rar_subset =
+		    narrow_mode && !repeated_write && state.layout == destination_layout &&
+		    destination_access &&
+		    !static_cast<bool>(destination_access & AllImageWriteAccess) &&
+		    (state.access_mask & destination_access) == destination_access &&
+		    (state.pl_stage & destination_stage) == destination_stage;
+		if (rar_subset) {
+			t_image_barrier_narrow_stats.rar_skip++;
+			t_image_barrier_narrow_stats.MaybePrint();
+			return {};
+		}
 		if (state.layout == destination_layout && state.access_mask == destination_access &&
 		    !repeated_write) {
 			return {};
 		}
 
 		vk::ImageMemoryBarrier2 barrier {};
-		barrier.srcStageMask                    = state.pl_stage;
-		barrier.srcAccessMask                   = state.access_mask;
+		barrier.srcStageMask = state.pl_stage;
+		if (narrow_mode && state.layout == destination_layout && !repeated_write) {
+			// Same-layout WAR (no prior writes): execution dependency only, no cache flush.
+			barrier.srcAccessMask = vk::AccessFlags2 {};
+			t_image_barrier_narrow_stats.war_exec++;
+			t_image_barrier_narrow_stats.MaybePrint();
+		} else {
+			barrier.srcAccessMask = state.access_mask;
+		}
 		barrier.dstStageMask                    = destination_stage;
 		barrier.dstAccessMask                   = destination_access;
 		barrier.oldLayout                       = state.layout;
@@ -390,7 +462,14 @@ static void ZeroNewImage(vk::Image image, const ImageInfo& info, vk::CommandBuff
 	whole.levelCount = VK_REMAINING_MIP_LEVELS;
 	whole.layerCount = VK_REMAINING_ARRAY_LAYERS;
 	vk::ImageMemoryBarrier2 barrier {};
-	barrier.srcStageMask        = vk::PipelineStageFlagBits2::eAllCommands;
+	if (Image::ImageBarrierNarrowOn()) {
+		// Brand-new image transitioning from eUndefined: no prior GPU access to wait on.
+		barrier.srcStageMask = vk::PipelineStageFlagBits2::eNone;
+		t_image_barrier_narrow_stats.zero_none++;
+		t_image_barrier_narrow_stats.MaybePrint();
+	} else {
+		barrier.srcStageMask = vk::PipelineStageFlagBits2::eAllCommands;
+	}
 	barrier.dstStageMask        = vk::PipelineStageFlagBits2::eTransfer;
 	barrier.dstAccessMask       = vk::AccessFlagBits2::eTransferWrite;
 	barrier.oldLayout           = vk::ImageLayout::eUndefined;
@@ -427,16 +506,22 @@ void Image::TransitSlow(vk::ImageLayout destination_layout, vk::AccessFlags2 des
 		backing.state = {vk::PipelineStageFlagBits2::eTransfer, vk::AccessFlagBits2::eTransferWrite,
 		                 vk::ImageLayout::eTransferDstOptimal};
 	}
-	const auto transfer_access =
-	    vk::AccessFlagBits2::eTransferRead | vk::AccessFlagBits2::eTransferWrite;
 	vk::PipelineStageFlags2 destination_stage {};
-	if (static_cast<bool>(destination_access & transfer_access)) {
-		destination_stage |= vk::PipelineStageFlagBits2::eTransfer;
-	}
-	if (!destination_access ||
-	    static_cast<bool>(destination_access & ~vk::AccessFlags2 {transfer_access})) {
-		destination_stage |=
-		    vk::PipelineStageFlagBits2::eAllGraphics | vk::PipelineStageFlagBits2::eComputeShader;
+	if (ImageBarrierNarrowOn()) {
+		destination_stage = ExactImageStages(destination_access);
+		t_image_barrier_narrow_stats.exact_stage++;
+		t_image_barrier_narrow_stats.MaybePrint();
+	} else {
+		const auto transfer_access =
+		    vk::AccessFlagBits2::eTransferRead | vk::AccessFlagBits2::eTransferWrite;
+		if (static_cast<bool>(destination_access & transfer_access)) {
+			destination_stage |= vk::PipelineStageFlagBits2::eTransfer;
+		}
+		if (!destination_access ||
+		    static_cast<bool>(destination_access & ~vk::AccessFlags2 {transfer_access})) {
+			destination_stage |= vk::PipelineStageFlagBits2::eAllGraphics |
+			                     vk::PipelineStageFlagBits2::eComputeShader;
+		}
 	}
 	const auto old_state = backing.state;
 	const auto barriers =
@@ -495,7 +580,7 @@ void Image::TransitSlow(vk::ImageLayout destination_layout, vk::AccessFlags2 des
 }
 
 void Image::Upload(std::span<const vk::BufferImageCopy> copies, vk::Buffer buffer, uint64_t offset,
-                   uint64_t size, uint64_t capacity) {
+                   uint64_t size, uint64_t capacity, bool source_already_synced) {
 	NoteNullImage(*this, "upload");
 	EXIT_IF(copies.empty() || buffer == nullptr || size == 0);
 	std::vector<vk::BufferImageCopy> clamped;
@@ -524,17 +609,50 @@ void Image::Upload(std::span<const vk::BufferImageCopy> copies, vk::Buffer buffe
 		}
 		return on;
 	}();
-	const bool skip_src_barrier = staging_skip_cfg && !IsBufferModified();
+	// KYTY_IMAGE_UPLOAD_SCRATCH_BARRIER_SKIP=1 (cloud-36): when the source buffer is a TileManager
+	// scratch buffer already synchronized by Detile/TransformColor/ConvertD16 (eComputeShader ->
+	// eTransfer) and never written again in this tick, skip the duplicate source buffer barriers.
+	static const bool scratch_skip_cfg = [] {
+		const char* text = KYTY_GETENV("KYTY_IMAGE_UPLOAD_SCRATCH_BARRIER_SKIP");
+		return text != nullptr && text[0] == '1';
+	}();
+	const bool skip_scratch_barrier = scratch_skip_cfg && source_already_synced;
+	if (skip_scratch_barrier) {
+		thread_local uint64_t                              skipped = 0;
+		thread_local std::chrono::steady_clock::time_point next_print {};
+		skipped++;
+		const auto now = std::chrono::steady_clock::now();
+		if (next_print == std::chrono::steady_clock::time_point {}) {
+			next_print = now + std::chrono::seconds(5);
+		} else if (now >= next_print) {
+			next_print = now + std::chrono::seconds(5);
+			std::printf("image-upload-scratch-barrier-skip: skipped=%" PRIu64 "\n", skipped);
+			std::fflush(stdout);
+		}
+	}
+	const bool skip_src_barrier = (staging_skip_cfg && !IsBufferModified()) || skip_scratch_barrier;
+	const bool narrow_img_upload = ImageBarrierNarrowOn();
+	const bool use_narrow_upload = narrow_upload || narrow_img_upload;
 	constexpr vk::PipelineStageFlags2 kUploadSrcStages =
 	    vk::PipelineStageFlagBits2::eAllGraphics | vk::PipelineStageFlagBits2::eComputeShader |
 	    vk::PipelineStageFlagBits2::eTransfer | vk::PipelineStageFlagBits2::eHost;
+	constexpr vk::PipelineStageFlags2 kExactUploadSrcStages =
+	    ExactShaderImageStages | vk::PipelineStageFlagBits2::eTransfer |
+	    vk::PipelineStageFlagBits2::eHost;
+	const vk::PipelineStageFlags2 upload_src_stages =
+	    narrow_img_upload ? kExactUploadSrcStages : kUploadSrcStages;
+	if (narrow_img_upload) {
+		t_image_barrier_narrow_stats.upload_narrow++;
+		t_image_barrier_narrow_stats.MaybePrint();
+	}
 	vk::BufferMemoryBarrier2 buffer_barrier {};
 	buffer_barrier.srcStageMask =
-	    narrow_upload ? kUploadSrcStages : vk::PipelineStageFlags2 {vk::PipelineStageFlagBits2::eAllCommands};
+	    use_narrow_upload ? upload_src_stages
+	                      : vk::PipelineStageFlags2 {vk::PipelineStageFlagBits2::eAllCommands};
 	buffer_barrier.srcAccessMask =
-	    narrow_upload ? (vk::AccessFlagBits2::eShaderWrite | vk::AccessFlagBits2::eTransferWrite |
-	                     vk::AccessFlagBits2::eHostWrite)
-	                  : vk::AccessFlags2 {vk::AccessFlagBits2::eMemoryWrite};
+	    use_narrow_upload ? (vk::AccessFlagBits2::eShaderWrite | vk::AccessFlagBits2::eTransferWrite |
+	                         vk::AccessFlagBits2::eHostWrite)
+	                      : vk::AccessFlags2 {vk::AccessFlagBits2::eMemoryWrite};
 	buffer_barrier.dstStageMask        = vk::PipelineStageFlagBits2::eTransfer;
 	buffer_barrier.dstAccessMask       = vk::AccessFlagBits2::eTransferRead;
 	buffer_barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
@@ -599,14 +717,16 @@ void Image::Upload(std::span<const vk::BufferImageCopy> copies, vk::Buffer buffe
 	}
 	buffer_barrier.srcStageMask  = vk::PipelineStageFlagBits2::eTransfer;
 	buffer_barrier.srcAccessMask =
-	    narrow_upload ? vk::AccessFlags2 {} : vk::AccessFlags2 {vk::AccessFlagBits2::eTransferRead};
+	    use_narrow_upload ? vk::AccessFlags2 {} : vk::AccessFlags2 {vk::AccessFlagBits2::eTransferRead};
 	buffer_barrier.dstStageMask =
-	    narrow_upload ? (kUploadSrcStages & ~vk::PipelineStageFlags2 {vk::PipelineStageFlagBits2::eHost})
-	                  : vk::PipelineStageFlags2 {vk::PipelineStageFlagBits2::eAllCommands};
+	    use_narrow_upload
+	        ? (upload_src_stages & ~vk::PipelineStageFlags2 {vk::PipelineStageFlagBits2::eHost})
+	        : vk::PipelineStageFlags2 {vk::PipelineStageFlagBits2::eAllCommands};
 	buffer_barrier.dstAccessMask =
-	    narrow_upload ? vk::AccessFlags2 {}
-	                  : LaterAccessOr(LaterSite::Image,
-	                                  vk::AccessFlagBits2::eMemoryRead | vk::AccessFlagBits2::eMemoryWrite);
+	    use_narrow_upload
+	        ? vk::AccessFlags2 {}
+	        : LaterAccessOr(LaterSite::Image,
+	                        vk::AccessFlagBits2::eMemoryRead | vk::AccessFlagBits2::eMemoryWrite);
 	dependency.bufferMemoryBarrierCount = skip_src_barrier ? 0u : 1u;
 	dependency.pBufferMemoryBarriers    = skip_src_barrier ? nullptr : &buffer_barrier;
 	dependency.imageMemoryBarrierCount = 0;
@@ -619,11 +739,15 @@ void Image::Upload(std::span<const vk::BufferImageCopy> copies, vk::Buffer buffe
 		return text == nullptr || text[0] != '0';
 	}();
 	if (one_barrier) {
+		const auto post_upload_stages =
+		    narrow_img_upload
+		        ? (vk::PipelineStageFlagBits2::eTransfer | ExactShaderImageStages)
+		        : (vk::PipelineStageFlagBits2::eTransfer | vk::PipelineStageFlagBits2::eAllGraphics |
+		           vk::PipelineStageFlagBits2::eComputeShader);
 		const auto layout = GetBarriers(
-		    vk::ImageLayout::eGeneral, vk::AccessFlagBits2::eShaderRead | vk::AccessFlagBits2::eTransferRead,
-		    vk::PipelineStageFlagBits2::eTransfer | vk::PipelineStageFlagBits2::eAllGraphics |
-		        vk::PipelineStageFlagBits2::eComputeShader,
-		    {});
+		    vk::ImageLayout::eGeneral,
+		    vk::AccessFlagBits2::eShaderRead | vk::AccessFlagBits2::eTransferRead,
+		    post_upload_stages, {});
 		dependency.imageMemoryBarrierCount = static_cast<uint32_t>(layout.size());
 		dependency.pImageMemoryBarriers    = layout.data();
 		if (dependency.bufferMemoryBarrierCount != 0 || dependency.imageMemoryBarrierCount != 0) {
@@ -714,6 +838,7 @@ std::pair<uint32_t, uint32_t> Image::SanitizeCopyLayers(const Image& source,
 }
 
 void Image::CopyImage(Image& source, bool stencil) {
+	ClearCpuUploadSnapshot();
 	NoteNullImage(source, "copy-image source");
 	NoteNullImage(*this, "copy-image target");
 	EXIT_IF(source.backing.samples != backing.samples);
@@ -780,6 +905,7 @@ void Image::CopyImage(Image& source, bool stencil) {
 
 void Image::Resolve(Image& source, const ImageSubresourceRange& source_range,
                     const ImageSubresourceRange& destination_range) {
+	ClearCpuUploadSnapshot();
 	NoteNullImage(source, "resolve source");
 	NoteNullImage(*this, "resolve target");
 	EXIT_IF(backing.samples != 1 || source.backing.image_type != vk::ImageType::e2D ||
@@ -848,6 +974,7 @@ uint32_t Image::CopyRows(uint64_t row_size, uint32_t rows, uint64_t capacity) no
 }
 
 void Image::CopyImageWithBuffer(Image& source, Buffer& buffer, TileManager& tiler) {
+	ClearCpuUploadSnapshot();
 	NoteNullImage(source, "copy-via-buffer source");
 	NoteNullImage(*this, "copy-via-buffer target");
 	EXIT_IF(buffer.Handle() == nullptr || source.backing.samples != 1 || backing.samples != 1);
@@ -957,6 +1084,7 @@ void Image::CopyImageWithBuffer(Image& source, Buffer& buffer, TileManager& tile
 }
 
 void Image::CopyMip(Image& source, uint32_t mip, uint32_t layer) {
+	ClearCpuUploadSnapshot();
 	NoteNullImage(source, "copy-mip source");
 	NoteNullImage(*this, "copy-mip target");
 	EXIT_IF(source.backing.samples != backing.samples || mip >= backing.mip_levels ||

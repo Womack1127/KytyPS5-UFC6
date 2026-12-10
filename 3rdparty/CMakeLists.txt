@@ -19,7 +19,7 @@ if(MSVC AND CMAKE_C_COMPILER_ID STREQUAL "Clang")
 endif()
 FetchContent_Declare(opus
 	GIT_REPOSITORY https://github.com/xiph/opus.git
-	GIT_TAG ddbe48383984d56acd9e1ab6a090c54ca6b735a6
+	GIT_TAG v1.5.2
 	GIT_SHALLOW FALSE)
 FetchContent_MakeAvailable(opus)
 set(BUILD_TESTING "${kyty_build_testing_saved}")
@@ -31,7 +31,7 @@ set(XBYAK_BUILD_TESTS OFF CACHE BOOL "" FORCE)
 FetchContent_Declare(
 	xbyak
 	GIT_REPOSITORY https://github.com/herumi/xbyak.git
-	GIT_TAG 44a72f369268f7d552650891b296693e91db86bb
+	GIT_TAG v7.47
 	GIT_SHALLOW FALSE
 )
 

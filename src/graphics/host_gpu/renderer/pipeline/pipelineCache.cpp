@@ -135,12 +135,19 @@ vk::PolygonMode ResolvePolygonMode(const HW::ModeControl& mode, bool cull_front,
 	}
 }
 
-std::string DriverCacheSignature(const vk::PhysicalDeviceProperties& properties) {
+std::string DriverCacheSignature(const vk::PhysicalDeviceProperties& properties,
+                                 bool descriptor_buffer = false) {
 	constexpr char hex[] = "0123456789abcdef";
 	std::string    uuid(VK_UUID_SIZE * 2, '0');
 	for (size_t i = 0; i < VK_UUID_SIZE; i++) {
 		uuid[i * 2]     = hex[properties.pipelineCacheUUID[i] >> 4u];
 		uuid[i * 2 + 1] = hex[properties.pipelineCacheUUID[i] & 0xfu];
+	}
+	if (descriptor_buffer) {
+		return fmt::format("KytyPC3:{}:{:08x}:{:08x}:{:08x}:{}:opt={}:db=1\n",
+		                   KYTY_SHADER_CACHE_KEY, properties.vendorID, properties.deviceID,
+		                   properties.driverVersion, uuid,
+		                   static_cast<uint32_t>(Config::GetShaderOptimizationType()));
 	}
 	return fmt::format("KytyPC3:{}:{:08x}:{:08x}:{:08x}:{}:opt={}\n", KYTY_SHADER_CACHE_KEY,
 	                   properties.vendorID, properties.deviceID, properties.driverVersion, uuid,
@@ -1708,12 +1715,16 @@ void PipelineCache::InitializeDriverCache() {
 		return;
 	}
 
-	m_driver_cache_path = std::filesystem::path("_PipelineCache") / (title_id + ".bin");
-	// Shard i > 0 is "<title>.<i>.bin". Without pipelineCreationCacheControl only shard 0 is used.
+	// KYTY_DESCRIPTOR_BUFFER: isolate the driver pipeline cache and journal files so
+	// OFF/ON A/B runs do not thrash or invalidate the default cache.
+	const std::string cache_stem =
+	    m_graphics.descriptor_buffer_enabled ? (title_id + "_db") : title_id;
+	m_driver_cache_path = std::filesystem::path("_PipelineCache") / (cache_stem + ".bin");
+	// Shard i > 0 is "<stem>.<i>.bin". Without pipelineCreationCacheControl only shard 0 is used.
 	const auto shard_path = [&](uint32_t index) {
 		return index == 0 ? m_driver_cache_path
 		                  : std::filesystem::path("_PipelineCache") /
-		                        fmt::format("{}.{}.bin", title_id, index);
+		                        fmt::format("{}.{}.bin", cache_stem, index);
 	};
 	const uint32_t max_shards =
 	    m_graphics.pipeline_creation_cache_control ? DriverPipelineCache::kMaxShards : 1;
@@ -1770,7 +1781,8 @@ vk::PipelineCache PipelineCache::LoadDriverCacheShard(const std::filesystem::pat
 	if (cache_exists) {
 		Common::File file(cache_path, Common::File::Mode::Read);
 		const auto   file_size = file.IsInvalid() ? 0 : file.Size();
-		const auto   signature = DriverCacheSignature(m_graphics.GetPhysicalDeviceProperties());
+		const auto   signature = DriverCacheSignature(m_graphics.GetPhysicalDeviceProperties(),
+		                                              m_graphics.descriptor_buffer_enabled);
 		if (file_size >= signature.size() + sizeof(uint64_t) &&
 		    file_size <= std::numeric_limits<uint32_t>::max()) {
 			std::string cached_signature(signature.size(), '\0');
@@ -1834,7 +1846,8 @@ void PipelineCache::InitializeShaderPrecompile() {
 		return;
 	auto path = m_driver_cache_path;
 	path.replace_extension(".shaders");
-	auto        key = DriverCacheSignature(m_graphics.GetPhysicalDeviceProperties());
+	auto        key = DriverCacheSignature(m_graphics.GetPhysicalDeviceProperties(),
+	                                       m_graphics.descriptor_buffer_enabled);
 	std::string app_version;
 	(void)Loader::SystemContentParamSfoGetString("APP_VER", &app_version);
 	key += app_version;
@@ -2349,7 +2362,8 @@ bool PipelineCache::WriteDriverCache() {
 		return false;
 	}
 	payload.resize(size);
-	auto       prefix       = DriverCacheSignature(m_graphics.GetPhysicalDeviceProperties());
+	auto       prefix       = DriverCacheSignature(m_graphics.GetPhysicalDeviceProperties(),
+	                                               m_graphics.descriptor_buffer_enabled);
 	const auto payload_hash = XXH3_64bits(payload.data(), payload.size());
 	prefix.append(reinterpret_cast<const char*>(&payload_hash), sizeof(payload_hash));
 	if (!Common::File::CreateDirectories(m_driver_cache_write_path.parent_path())) {

@@ -43,6 +43,7 @@ struct ReplacementMeta {
 	bool     needs_uniform_std = false;
 	bool     needs_float_ctrl  = false;
 	bool     has_meta_file     = false;
+	std::string skip_driver;    // skip_driver=<text>: not loaded when the Vulkan driver name/info contains it
 };
 
 // Initializes the single device-capability gate once during Vulkan device creation and prints

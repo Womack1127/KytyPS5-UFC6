@@ -257,6 +257,9 @@ void PipelineLibraryCache::LinkThread(const std::stop_token& stop) {
 		vk::GraphicsPipelineCreateInfo info {};
 		info.pNext  = &libraries;
 		info.flags  = vk::PipelineCreateFlagBits::eLinkTimeOptimizationEXT;
+		if (m_graphics.descriptor_buffer_enabled) {
+			info.flags |= vk::PipelineCreateFlagBits::eDescriptorBufferEXT;
+		}
 		info.layout = job.layout;
 		vk::Pipeline optimized = nullptr;
 		const auto   result =

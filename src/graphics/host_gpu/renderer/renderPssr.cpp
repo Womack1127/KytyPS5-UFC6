@@ -5,10 +5,12 @@
 #include "graphics/host_gpu/renderer/commandScheduler.h"
 #include "graphics/host_gpu/renderer/commandHooks.h"
 #include "graphics/host_gpu/renderer/dlss.h"
+#include "graphics/host_gpu/renderer/dlssg.h"
 #include "graphics/host_gpu/renderer/drainStats.h"
 #include "graphics/host_gpu/portability.h"
 #include "graphics/host_gpu/renderer/gpuZones.h"
 #include "graphics/host_gpu/renderer/debug.h"
+#include "graphics/host_gpu/renderer/frameGen.h"
 #include "graphics/host_gpu/renderer/fsr.h"
 #include "graphics/host_gpu/renderer/image/blitHelper.h"
 #include "graphics/host_gpu/renderer/image/image.h"
@@ -371,6 +373,162 @@ void RenderExecutor::ProcessPssr(uint64_t /*submit_id*/, CommandBuffer& buffer,
 		std::fflush(stdout);
 	}
 
+	// AMD FSR 3.1 Frame Generation (KYTY_FRAMEGEN_DIR, frameGen.cpp): dispatches
+	// ffxDispatchDescFrameGenerationPrepare right after the PSSR2 upscale, regardless of whether
+	// DLSS, FSR, or the linear fallback produced the upscaled frame. Runs on the same render
+	// command buffer so depth and motion vectors are still valid and in-flight.
+	const auto dispatch_frame_gen = [&](bool extra_reset) {
+		const bool amd_fg_on = FrameGen::Active();
+		const bool dlssg_on  = Dlssg::Active();
+		if (!amd_fg_on && !dlssg_on) {
+			return;
+		}
+		if (request.version != Pssr::Version || !slots[2].valid || !slots[3].valid) {
+			return;
+		}
+		const auto&    p     = request.params;
+		const uint32_t flags = p[kFlags];
+		const bool     plain = ((p[kReset] >> 16u) & 0xffu) == 0 && (flags & 4u) == 0 &&
+		                       p[kMotionOffset] == 0 && p[kMotionOffset + 1] == 0 && p[kX] == 0 &&
+		                       p[kY] == 0;
+		if (!plain) {
+			return;
+		}
+		FrameGen::PrepareFrame fg_frame {};
+		fg_frame.width         = p[kWidth];
+		fg_frame.height        = p[kHeight];
+		fg_frame.output_width  = slots[output].width;
+		fg_frame.output_height = slots[output].height;
+		if (fg_frame.width == 0 || fg_frame.height == 0 || fg_frame.width > slots[color].width ||
+		    fg_frame.height > slots[color].height) {
+			return;
+		}
+		static const float fg_jitter_x = Factor(KYTY_GETENV("KYTY_FRAMEGEN_JITTER_X"));
+		static const float fg_jitter_y = Factor(KYTY_GETENV("KYTY_FRAMEGEN_JITTER_Y"));
+		static const float fg_motion_x = Factor(KYTY_GETENV("KYTY_FRAMEGEN_MOTION_X"));
+		static const float fg_motion_y = Factor(KYTY_GETENV("KYTY_FRAMEGEN_MOTION_Y"));
+		fg_frame.jitter[0]       = AsFloat(p[kJitter]) * fg_jitter_x;
+		fg_frame.jitter[1]       = AsFloat(p[kJitter + 1]) * fg_jitter_y;
+		fg_frame.motion_scale[0] = AsFloat(p[kMotionScale]) * fg_motion_x;
+		fg_frame.motion_scale[1] = AsFloat(p[kMotionScale + 1]) * fg_motion_y;
+		const float pre_exposure = AsFloat(p[kPreExposure]);
+		fg_frame.pre_exposure    = pre_exposure > 0.0f ? pre_exposure : 1.0f;
+		const float near_plane   = AsFloat(p[kNear]);
+		const float far_plane    = AsFloat(p[kFar]);
+		if (near_plane > 0.0f && far_plane > near_plane && far_plane < 1.0e30f) {
+			fg_frame.near_plane = near_plane;
+			fg_frame.far_plane  = far_plane;
+		}
+		static const char* fg_depth_text = KYTY_GETENV("KYTY_FRAMEGEN_DEPTH");
+		fg_frame.reverse_depth = fg_depth_text != nullptr && fg_depth_text[0] != 0
+		                             ? fg_depth_text[0] == '1'
+		                             : (flags & 1u) != 0;
+
+		const auto motion_binding = resolve(slots[2]);
+		const auto depth_binding  = resolve(slots[3]);
+		bool       whole          = true;
+		const auto fg_image_of    = [&](const TextureBinding& binding, const PssrSlot& slot) {
+			auto&       image = cache.GetImage(binding.image_id);
+			const auto& view  = binding.desc.view_info;
+			whole             = whole && view.base_level == 0 && view.base_layer == 0;
+			FrameGen::Image out {};
+			out.image   = static_cast<VkImage>(image.backing.image);
+			out.depth   = image.info.IsDepth();
+			out.format  = static_cast<VkFormat>(out.depth ? image.backing.format : view.format);
+			out.stencil = out.depth && (out.format == VK_FORMAT_D32_SFLOAT_S8_UINT ||
+			                            out.format == VK_FORMAT_D24_UNORM_S8_UINT ||
+			                            out.format == VK_FORMAT_D16_UNORM_S8_UINT);
+			out.width   = slot.width;
+			out.height  = slot.height;
+			return out;
+		};
+		FrameGen::PrepareInputs fg_inputs {fg_image_of(depth_binding, slots[3]),
+		                                   fg_image_of(motion_binding, slots[2])};
+		if (!whole) {
+			return;
+		}
+		buffer.EndRendering();
+		const auto command        = buffer.Handle();
+		const bool merge_barriers = UpscalerBarrierMergeOn();
+		std::array<UpscalerImageRef, 2> fg_refs {};
+		if (merge_barriers) {
+			std::vector<vk::ImageMemoryBarrier2> barriers;
+			barriers.reserve(2);
+			CollectUpscalerBarriers(cache.GetImage(depth_binding.image_id),
+			                        vk::ImageLayout::eShaderReadOnlyOptimal, false, command, barriers);
+			CollectUpscalerBarriers(cache.GetImage(motion_binding.image_id),
+			                        vk::ImageLayout::eShaderReadOnlyOptimal, false, command, barriers);
+			if (!barriers.empty()) {
+				vk::DependencyInfo dependency {};
+				dependency.imageMemoryBarrierCount = static_cast<uint32_t>(barriers.size());
+				dependency.pImageMemoryBarriers    = barriers.data();
+				DrainStats::NoteBarrier2("upscaler", dependency);
+				command.pipelineBarrier2(dependency);
+			}
+			GpuZones::Mark(command, DrainStats::Zone::Blit);
+		} else {
+			cache.GetImage(depth_binding.image_id)
+			    .Transit(vk::ImageLayout::eShaderReadOnlyOptimal, vk::AccessFlagBits2::eShaderRead, {},
+			             command);
+			cache.GetImage(motion_binding.image_id)
+			    .Transit(vk::ImageLayout::eShaderReadOnlyOptimal, vk::AccessFlagBits2::eShaderRead, {},
+			             command);
+			const auto make_ref = [](const FrameGen::Image& r) {
+				const vk::ImageAspectFlags aspect =
+				    r.depth ? (r.stencil ? (vk::ImageAspectFlagBits::eDepth |
+				                            vk::ImageAspectFlagBits::eStencil)
+				                         : vk::ImageAspectFlags {vk::ImageAspectFlagBits::eDepth})
+				            : vk::ImageAspectFlags {vk::ImageAspectFlagBits::eColor};
+				return UpscalerImageRef {vk::Image {r.image}, {aspect, 0, 1, 0, 1},
+				                         vk::ImageLayout::eShaderReadOnlyOptimal, false};
+			};
+			fg_refs[0] = make_ref(fg_inputs.depth);
+			fg_refs[1] = make_ref(fg_inputs.motion);
+			UpscalerPreBarrier(command, fg_refs.data(), 2);
+		}
+		// External runtimes record straight into the VkCommandBuffer: flush deferred commands first.
+		DrainGpuThreadCommands();
+		const bool fg_reset = (p[kReset] & 0xffu) != 0 || extra_reset;
+		if (amd_fg_on) {
+			(void)FrameGen::Prepare(command, fg_frame, fg_inputs, fg_reset);
+		}
+		if (dlssg_on) {
+			const auto dlssg_res_of = [&](const TextureBinding& binding, const FrameGen::Image& img) {
+				auto&            host_img = cache.GetImage(binding.image_id);
+				const auto       view     = cache.FindTexture(binding.image_id, binding.desc);
+				Dlssg::Resource  out {};
+				out.image        = img.image;
+				out.view         = static_cast<VkImageView>(view);
+				out.memory       = VK_NULL_HANDLE;
+				out.layout       = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+				out.format       = img.format;
+				out.usage        = static_cast<VkImageUsageFlags>(host_img.backing.usage);
+				out.width        = img.width;
+				out.height       = img.height;
+				out.mip_levels   = 1;
+				out.array_layers = 1;
+				return out;
+			};
+			Dlssg::PrepareFrame d_frame {};
+			d_frame.width           = fg_frame.width;
+			d_frame.height          = fg_frame.height;
+			d_frame.output_width    = fg_frame.output_width;
+			d_frame.output_height   = fg_frame.output_height;
+			d_frame.jitter[0]       = fg_frame.jitter[0];
+			d_frame.jitter[1]       = fg_frame.jitter[1];
+			d_frame.motion_scale[0] = fg_frame.motion_scale[0];
+			d_frame.motion_scale[1] = fg_frame.motion_scale[1];
+			d_frame.reverse_depth   = fg_frame.reverse_depth;
+			d_frame.reset           = fg_reset;
+			Dlssg::Prepare(command, d_frame, dlssg_res_of(depth_binding, fg_inputs.depth),
+			               dlssg_res_of(motion_binding, fg_inputs.motion));
+		}
+		if (!merge_barriers) {
+			UpscalerPostBarrier(command, fg_refs.data(), 2);
+		}
+		buffer.InvalidateGraphicsState();
+	};
+
 	// Every 1800 requests: how many DLSS took and why the others went linear (the last one's numbers).
 	// Printed at the start of request 1801, 3601, ...: each line counts exactly 1800 processed
 	// requests (printed at the 1800th, the first line read 1799 of 1800).
@@ -618,6 +776,7 @@ void RenderExecutor::ProcessPssr(uint64_t /*submit_id*/, CommandBuffer& buffer,
 					                             slots[output].height);
 					buffer.InvalidateGraphicsState();
 					cache.MarkGpuWritten(storage_binding.image_id);
+					dispatch_frame_gen(reset);
 					return;
 				}
 				g_dlss.refused = 8;
@@ -846,6 +1005,7 @@ void RenderExecutor::ProcessPssr(uint64_t /*submit_id*/, CommandBuffer& buffer,
 							    frame.height, slots[output].width, slots[output].height);
 							buffer.InvalidateGraphicsState();
 							cache.MarkGpuWritten(storage_binding.image_id);
+							dispatch_frame_gen(reset);
 							return;
 						}
 						g_fsr.refused = 8;
@@ -879,6 +1039,7 @@ void RenderExecutor::ProcessPssr(uint64_t /*submit_id*/, CommandBuffer& buffer,
 	                             slots[output].width, slots[output].height);
 	buffer.InvalidateGraphicsState();
 	cache.MarkGpuWritten(target_binding.image_id);
+	dispatch_frame_gen(false);
 }
 
 } // namespace Libs::Graphics

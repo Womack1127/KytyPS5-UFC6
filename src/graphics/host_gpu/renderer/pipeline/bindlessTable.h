@@ -63,7 +63,12 @@ public:
 	~BindlessTable();
 	KYTY_CLASS_NO_COPY(BindlessTable);
 
-	[[nodiscard]] bool                    Enabled() const noexcept { return m_set != nullptr; }
+	[[nodiscard]] bool                    Enabled() const noexcept {
+		return m_set != nullptr || m_db_buffer != nullptr;
+	}
+	[[nodiscard]] vk::DeviceAddress       DescriptorBufferAddress() const noexcept {
+		return m_db_address;
+	}
 	[[nodiscard]] vk::DescriptorSetLayout Layout() const noexcept { return m_layout; }
 	[[nodiscard]] vk::DescriptorSet       Set() const noexcept { return m_set; }
 	[[nodiscard]] uint32_t                ImagesPerArray() const noexcept { return m_images_per_array; }
@@ -197,9 +202,19 @@ private:
 	    PlaceholderColors, PlaceholderColors, PlaceholderColors, PlaceholderColors};
 	std::array<VulkanImage, Placeholders>   m_placeholders;
 	std::array<vk::ImageView, Placeholders> m_placeholder_views {};
+	void WriteDescriptorBufferSlot(uint32_t binding, uint32_t slot, vk::DescriptorType type,
+	                               const vk::DescriptorGetInfoEXT& get_info);
 	vk::DescriptorPool      m_pool   = nullptr;
 	vk::DescriptorSetLayout m_layout = nullptr;
 	vk::DescriptorSet       m_set    = nullptr;
+	// KYTY_DESCRIPTOR_BUFFER: persistent mapped descriptor buffer backing set 2.
+	vk::Buffer              m_db_buffer     = nullptr;
+	VmaAllocation           m_db_allocation = nullptr;
+	uint8_t*                m_db_mapped     = nullptr;
+	vk::DeviceSize          m_db_size       = 0;
+	vk::DeviceAddress       m_db_address    = 0;
+	bool                    m_db_coherent   = true;
+	std::array<vk::DeviceSize, 11> m_db_binding_offsets {};
 	uint32_t                m_images_per_array = 0;
 	uint32_t                m_samplers_per_array = 0;
 	uint32_t                m_next_sampler_slot  = 1; // slot 0 is the default sampler

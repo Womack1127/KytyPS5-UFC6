@@ -77,6 +77,11 @@ Buffer::Buffer(GraphicContext& graphics, CommandScheduler& scheduler, MemoryUsag
 	vk::BufferCreateInfo buffer_info {};
 	buffer_info.size        = size;
 	buffer_info.usage       = flags;
+	// KYTY_DESCRIPTOR_BUFFER=1: descriptors are written from device addresses, so every buffer a
+	// game draw or dispatch can bind needs one. The allocation choice below still follows `flags`.
+	if (graphics.descriptor_buffer_enabled) {
+		buffer_info.usage |= vk::BufferUsageFlagBits::eShaderDeviceAddress;
+	}
 	graphics.ShareBuffer(buffer_info);
 
 	// Game buffers (the ones with device addresses) took dedicated memory, a kernel allocation

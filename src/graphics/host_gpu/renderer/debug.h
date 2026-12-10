@@ -143,6 +143,10 @@ struct HudStats {
 	std::atomic<uint64_t> draws_per_second {0};
 	// The game's frame rate as the window title shows it, times 10.
 	std::atomic<uint32_t> game_fps_x10 {0};
+	// Frame generation (FrameGen / Dlssg): 1 = AMD FSR, 2 = NVIDIA DLSS was asked for; the frames shown
+	// per second times 10 while it generates frames, 0 while it does not.
+	std::atomic<uint32_t> fg_kind {0};
+	std::atomic<uint32_t> fg_shown_x10 {0};
 };
 inline HudStats g_hud;
 

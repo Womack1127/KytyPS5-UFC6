@@ -66,39 +66,113 @@ BindlessTable::BindlessTable(GraphicContext& graphics, CommandScheduler& schedul
 	    {Images2DArraySint, vk::DescriptorType::eSampledImage, m_images_per_array,
 	     vk::ShaderStageFlagBits::eAll, nullptr},
 	}};
+	const bool use_db = graphics.descriptor_buffer_enabled;
+	const auto active_image_flags =
+	    use_db ? vk::DescriptorBindingFlags {vk::DescriptorBindingFlagBits::ePartiallyBound}
+	           : image_flags;
 	const std::array<vk::DescriptorBindingFlags, 11> binding_flags {
-	    image_flags, image_flags, image_flags, image_flags, buffer_flags, buffer_flags,
-	    image_flags, image_flags, image_flags, image_flags, image_flags};
+	    active_image_flags, active_image_flags, active_image_flags, active_image_flags,
+	    buffer_flags,       buffer_flags,       active_image_flags, active_image_flags,
+	    active_image_flags, active_image_flags, active_image_flags};
 	vk::DescriptorSetLayoutBindingFlagsCreateInfo flags_info {};
 	flags_info.bindingCount  = static_cast<uint32_t>(binding_flags.size());
 	flags_info.pBindingFlags = binding_flags.data();
 	vk::DescriptorSetLayoutCreateInfo layout_info {};
 	layout_info.pNext        = &flags_info;
-	layout_info.flags        = vk::DescriptorSetLayoutCreateFlagBits::eUpdateAfterBindPool;
+	layout_info.flags        = use_db ? vk::DescriptorSetLayoutCreateFlagBits::eDescriptorBufferEXT
+	                                  : vk::DescriptorSetLayoutCreateFlagBits::eUpdateAfterBindPool;
 	layout_info.bindingCount = static_cast<uint32_t>(bindings.size());
 	layout_info.pBindings    = bindings.data();
 	RequireVulkanSuccess(graphics.device.createDescriptorSetLayout(&layout_info, nullptr, &m_layout),
 	                     "create bindless descriptor layout");
 
-	const std::array<vk::DescriptorPoolSize, 3> sizes {{
-	    {vk::DescriptorType::eSampledImage, m_images_per_array * ImageArrays},
-	    {vk::DescriptorType::eStorageBuffer, 2},
-	    {vk::DescriptorType::eSampler, std::max(m_samplers_per_array, 1u)},
-	}};
-	vk::DescriptorPoolCreateInfo pool_info {};
-	pool_info.flags         = vk::DescriptorPoolCreateFlagBits::eUpdateAfterBind;
-	pool_info.maxSets       = 1;
-	pool_info.poolSizeCount = static_cast<uint32_t>(sizes.size());
-	pool_info.pPoolSizes    = sizes.data();
-	RequireVulkanSuccess(graphics.device.createDescriptorPool(&pool_info, nullptr, &m_pool),
-	                     "create bindless descriptor pool");
+	if (use_db) {
+		vk::DeviceSize raw_size = 0;
+		graphics.device.getDescriptorSetLayoutSizeEXT(m_layout, &raw_size);
+		const vk::DeviceSize align = std::max<vk::DeviceSize>(
+		    1, graphics.descriptor_buffer_properties.descriptorBufferOffsetAlignment);
+		m_db_size = (raw_size + align - 1) & ~(align - 1);
+		for (uint32_t b = 0; b < static_cast<uint32_t>(m_db_binding_offsets.size()); b++) {
+			vk::DeviceSize off = 0;
+			graphics.device.getDescriptorSetLayoutBindingOffsetEXT(m_layout, b, &off);
+			m_db_binding_offsets[b] = off;
+		}
+		vk::BufferCreateInfo buf_info {};
+		buf_info.size  = m_db_size;
+		buf_info.usage = vk::BufferUsageFlagBits::eResourceDescriptorBufferEXT |
+		                 vk::BufferUsageFlagBits::eSamplerDescriptorBufferEXT |
+		                 vk::BufferUsageFlagBits::eShaderDeviceAddress;
+		graphics.ShareBuffer(buf_info);
+		const auto vk_buf_info = static_cast<VkBufferCreateInfo>(buf_info);
+		VkBuffer          raw_buf   = VK_NULL_HANDLE;
+		VmaAllocationInfo alloc_out {};
+		bool              in_bar    = false;
+		// Try device-local + host-visible (BAR) first; fall back to host-visible system memory.
+		{
+			VmaAllocationCreateInfo bar_alloc {};
+			bar_alloc.usage         = VMA_MEMORY_USAGE_AUTO;
+			bar_alloc.flags         = VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT |
+			                          VMA_ALLOCATION_CREATE_MAPPED_BIT;
+			bar_alloc.requiredFlags = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+			                          VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
+			bar_alloc.preferredFlags = VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+			if (vmaCreateBuffer(graphics.allocator, &vk_buf_info, &bar_alloc, &raw_buf,
+			                    &m_db_allocation, &alloc_out) == VK_SUCCESS) {
+				in_bar = true;
+			}
+		}
+		if (raw_buf == VK_NULL_HANDLE) {
+			VmaAllocationCreateInfo sys_alloc {};
+			sys_alloc.usage          = VMA_MEMORY_USAGE_AUTO;
+			sys_alloc.flags          = VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT |
+			                           VMA_ALLOCATION_CREATE_MAPPED_BIT;
+			sys_alloc.requiredFlags  = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT;
+			sys_alloc.preferredFlags = VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+			RequireVulkanSuccess(
+			    static_cast<vk::Result>(vmaCreateBuffer(graphics.allocator, &vk_buf_info,
+			                                            &sys_alloc, &raw_buf, &m_db_allocation,
+			                                            &alloc_out)),
+			    "create bindless descriptor buffer");
+		}
+		m_db_buffer = raw_buf;
+		m_db_mapped = static_cast<uint8_t*>(alloc_out.pMappedData);
+		EXIT_IF(m_db_mapped == nullptr);
+		VkMemoryPropertyFlags mem_props = 0;
+		vmaGetAllocationMemoryProperties(graphics.allocator, m_db_allocation, &mem_props);
+		m_db_coherent = (mem_props & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) != 0;
+		std::memset(m_db_mapped, 0, static_cast<size_t>(m_db_size));
+		if (!m_db_coherent) {
+			vmaFlushAllocation(graphics.allocator, m_db_allocation, 0, m_db_size);
+		}
+		vk::BufferDeviceAddressInfo addr_info {};
+		addr_info.buffer = m_db_buffer;
+		m_db_address     = graphics.device.getBufferAddress(&addr_info);
+		SetVulkanObjectNameF(graphics.device, m_db_buffer, "Bindless Descriptor Buffer");
+		LOGF("Bindless descriptor buffer: %.2f MiB in %s (coherent=%s, addr=0x%016" PRIx64 ")\n",
+		     static_cast<double>(m_db_size) / (1024.0 * 1024.0),
+		     in_bar ? "device-local BAR" : "host-visible system memory",
+		     m_db_coherent ? "true" : "false", static_cast<uint64_t>(m_db_address));
+	} else {
+		const std::array<vk::DescriptorPoolSize, 3> sizes {{
+		    {vk::DescriptorType::eSampledImage, m_images_per_array * ImageArrays},
+		    {vk::DescriptorType::eStorageBuffer, 2},
+		    {vk::DescriptorType::eSampler, std::max(m_samplers_per_array, 1u)},
+		}};
+		vk::DescriptorPoolCreateInfo pool_info {};
+		pool_info.flags         = vk::DescriptorPoolCreateFlagBits::eUpdateAfterBind;
+		pool_info.maxSets       = 1;
+		pool_info.poolSizeCount = static_cast<uint32_t>(sizes.size());
+		pool_info.pPoolSizes    = sizes.data();
+		RequireVulkanSuccess(graphics.device.createDescriptorPool(&pool_info, nullptr, &m_pool),
+		                     "create bindless descriptor pool");
 
-	vk::DescriptorSetAllocateInfo allocate_info {};
-	allocate_info.descriptorPool     = m_pool;
-	allocate_info.descriptorSetCount = 1;
-	allocate_info.pSetLayouts        = &m_layout;
-	RequireVulkanSuccess(graphics.device.allocateDescriptorSets(&allocate_info, &m_set),
-	                     "allocate bindless descriptor set");
+		vk::DescriptorSetAllocateInfo allocate_info {};
+		allocate_info.descriptorPool     = m_pool;
+		allocate_info.descriptorSetCount = 1;
+		allocate_info.pSetLayouts        = &m_layout;
+		RequireVulkanSuccess(graphics.device.allocateDescriptorSets(&allocate_info, &m_set),
+		                     "allocate bindless descriptor set");
+	}
 
 	// Both live in host-visible device memory: the host writes translations and clears feedback
 	// flags directly, while shaders access them at device speed. The host reads the flags from
@@ -118,23 +192,47 @@ BindlessTable::BindlessTable(GraphicContext& graphics, CommandScheduler& schedul
 	SetVulkanObjectNameF(graphics.device, m_translation->Handle(), "Bindless Translation");
 	SetVulkanObjectNameF(graphics.device, m_feedback->Handle(), "Bindless Feedback");
 
-	const std::array<vk::DescriptorBufferInfo, 2> buffer_infos {{
-	    {m_translation->Handle(), 0, VK_WHOLE_SIZE},
-	    {m_feedback->Handle(), 0, VK_WHOLE_SIZE},
-	}};
-	std::array<vk::WriteDescriptorSet, 2> writes {};
-	for (uint32_t i = 0; i < writes.size(); i++) {
-		writes[i].dstSet          = m_set;
-		writes[i].dstBinding      = Translation + i;
-		writes[i].descriptorCount = 1;
-		writes[i].descriptorType  = vk::DescriptorType::eStorageBuffer;
-		writes[i].pBufferInfo     = &buffer_infos[i];
+	if (use_db) {
+		const std::array<const Buffer*, 2> db_bufs {m_translation.get(), m_feedback.get()};
+		for (uint32_t i = 0; i < db_bufs.size(); i++) {
+			vk::DeviceAddress bda = 0;
+			if (db_bufs[i]->HasDeviceAddress()) {
+				bda = db_bufs[i]->BufferDeviceAddress();
+			} else {
+				vk::BufferDeviceAddressInfo ai {};
+				ai.buffer = db_bufs[i]->Handle();
+				bda       = graphics.device.getBufferAddress(&ai);
+			}
+			vk::DescriptorAddressInfoEXT addr {};
+			addr.address = bda;
+			addr.range   = db_bufs[i]->Size();
+			addr.format  = vk::Format::eUndefined;
+			vk::DescriptorGetInfoEXT get_info {};
+			get_info.type                = vk::DescriptorType::eStorageBuffer;
+			get_info.data.pStorageBuffer = &addr;
+			WriteDescriptorBufferSlot(Translation + i, 0, vk::DescriptorType::eStorageBuffer,
+			                          get_info);
+		}
+	} else {
+		const std::array<vk::DescriptorBufferInfo, 2> buffer_infos {{
+		    {m_translation->Handle(), 0, VK_WHOLE_SIZE},
+		    {m_feedback->Handle(), 0, VK_WHOLE_SIZE},
+		}};
+		std::array<vk::WriteDescriptorSet, 2> writes {};
+		for (uint32_t i = 0; i < writes.size(); i++) {
+			writes[i].dstSet          = m_set;
+			writes[i].dstBinding      = Translation + i;
+			writes[i].descriptorCount = 1;
+			writes[i].descriptorType  = vk::DescriptorType::eStorageBuffer;
+			writes[i].pBufferInfo     = &buffer_infos[i];
+		}
+		graphics.device.updateDescriptorSets(static_cast<uint32_t>(writes.size()), writes.data(), 0,
+		                                     nullptr);
 	}
-	graphics.device.updateDescriptorSets(static_cast<uint32_t>(writes.size()), writes.data(), 0,
-	                                     nullptr);
 	CreatePlaceholders(scheduler);
-	graphics.bindless_layout = m_layout;
-	graphics.bindless_set    = m_set;
+	graphics.bindless_layout                    = m_layout;
+	graphics.bindless_set                       = m_set;
+	graphics.bindless_descriptor_buffer_address = m_db_address;
 	LOGF("Bindless table: %u images per array, %u translation entries, %u samplers\n",
 	     m_images_per_array, TranslationEntries, m_samplers_per_array);
 }
@@ -154,19 +252,50 @@ BindlessTable::SamplerHeap* BindlessTable::FindOrCreateSamplerHeap(uint64_t base
 	return &heap;
 }
 
+void BindlessTable::WriteDescriptorBufferSlot(uint32_t binding, uint32_t slot,
+                                              vk::DescriptorType             type,
+                                              const vk::DescriptorGetInfoEXT& get_info) {
+	EXIT_IF(m_db_mapped == nullptr || binding >= m_db_binding_offsets.size());
+	const auto& props = m_graphics.descriptor_buffer_properties;
+	size_t      desc_size = 0;
+	switch (type) {
+		case vk::DescriptorType::eSampledImage: desc_size = props.sampledImageDescriptorSize; break;
+		case vk::DescriptorType::eSampler: desc_size = props.samplerDescriptorSize; break;
+		case vk::DescriptorType::eStorageBuffer:
+			desc_size = std::max(props.storageBufferDescriptorSize,
+			                     props.robustStorageBufferDescriptorSize);
+			break;
+		default: EXIT("BindlessTable: unexpected descriptor buffer type %u\n",
+		              static_cast<uint32_t>(type));
+	}
+	const vk::DeviceSize offset = m_db_binding_offsets[binding] + static_cast<vk::DeviceSize>(slot) * desc_size;
+	EXIT_IF(offset + desc_size > m_db_size);
+	m_graphics.device.getDescriptorEXT(&get_info, desc_size, m_db_mapped + offset);
+	if (!m_db_coherent) {
+		vmaFlushAllocation(m_graphics.allocator, m_db_allocation, offset, desc_size);
+	}
+}
+
 void BindlessTable::WriteDefaultSampler(vk::Sampler sampler) {
-	if (m_default_sampler_written || m_set == nullptr) {
+	if (m_default_sampler_written || !Enabled()) {
 		return;
 	}
-	vk::DescriptorImageInfo info {sampler, nullptr, vk::ImageLayout::eUndefined};
-	vk::WriteDescriptorSet  write {};
-	write.dstSet          = m_set;
-	write.dstBinding      = Samplers;
-	write.dstArrayElement = 0;
-	write.descriptorCount = 1;
-	write.descriptorType  = vk::DescriptorType::eSampler;
-	write.pImageInfo      = &info;
-	m_graphics.device.updateDescriptorSets(1, &write, 0, nullptr);
+	if (m_db_buffer != nullptr) {
+		vk::DescriptorGetInfoEXT get_info {};
+		get_info.type          = vk::DescriptorType::eSampler;
+		get_info.data.pSampler = &sampler;
+		WriteDescriptorBufferSlot(Samplers, 0, vk::DescriptorType::eSampler, get_info);
+	} else {
+		vk::DescriptorImageInfo info {sampler, nullptr, vk::ImageLayout::eUndefined};
+		vk::WriteDescriptorSet  write {};
+		write.dstSet          = m_set;
+		write.dstBinding      = Samplers;
+		write.dstArrayElement = 0;
+		write.descriptorCount = 1;
+		write.descriptorType  = vk::DescriptorType::eSampler;
+		write.pImageInfo      = &info;
+		m_graphics.device.updateDescriptorSets(1, &write, 0, nullptr);
+	}
 	m_default_sampler_written = true;
 }
 
@@ -211,14 +340,25 @@ bool BindlessTable::MirrorSamplerHeap(SamplerHeap&                              
 		                 nullptr, vk::ImageLayout::eUndefined});
 	}
 	if (!infos.empty()) {
-		vk::WriteDescriptorSet write {};
-		write.dstSet          = m_set;
-		write.dstBinding      = Samplers;
-		write.dstArrayElement = heap.region + first;
-		write.descriptorCount = static_cast<uint32_t>(infos.size());
-		write.descriptorType  = vk::DescriptorType::eSampler;
-		write.pImageInfo      = infos.data();
-		m_graphics.device.updateDescriptorSets(1, &write, 0, nullptr);
+		if (m_db_buffer != nullptr) {
+			for (uint32_t k = 0; k < static_cast<uint32_t>(infos.size()); k++) {
+				const vk::Sampler        smp = infos[k].sampler;
+				vk::DescriptorGetInfoEXT get_info {};
+				get_info.type          = vk::DescriptorType::eSampler;
+				get_info.data.pSampler = &smp;
+				WriteDescriptorBufferSlot(Samplers, heap.region + first + k,
+				                          vk::DescriptorType::eSampler, get_info);
+			}
+		} else {
+			vk::WriteDescriptorSet write {};
+			write.dstSet          = m_set;
+			write.dstBinding      = Samplers;
+			write.dstArrayElement = heap.region + first;
+			write.descriptorCount = static_cast<uint32_t>(infos.size());
+			write.descriptorType  = vk::DescriptorType::eSampler;
+			write.pImageInfo      = infos.data();
+			m_graphics.device.updateDescriptorSets(1, &write, 0, nullptr);
+		}
 	}
 	static std::atomic<uint32_t> logged = 0;
 	if (logged.fetch_add(1) < 32) {
@@ -373,19 +513,31 @@ void BindlessTable::CreatePlaceholders(CommandScheduler& /*scheduler*/) {
 	m_graphics.device.destroyFence(fence, nullptr);
 	m_graphics.device.destroyCommandPool(pool, nullptr);
 
-	std::array<vk::DescriptorImageInfo, Placeholders> infos {};
-	std::array<vk::WriteDescriptorSet, Placeholders> writes {};
-	for (uint32_t i = 0; i < Placeholders; i++) {
-		infos[i]                  = {nullptr, m_placeholder_views[i],
-		                             vk::ImageLayout::eShaderReadOnlyOptimal};
-		writes[i].dstSet          = m_set;
-		writes[i].dstBinding      = ShaderRecompiler::IR::BindlessImageArrayBindings[i % ImageArrays];
-		writes[i].dstArrayElement = i / ImageArrays;
-		writes[i].descriptorCount = 1;
-		writes[i].descriptorType  = vk::DescriptorType::eSampledImage;
-		writes[i].pImageInfo      = &infos[i];
+	if (m_db_buffer != nullptr) {
+		for (uint32_t i = 0; i < Placeholders; i++) {
+			const vk::DescriptorImageInfo info {nullptr, m_placeholder_views[i],
+			                                    vk::ImageLayout::eShaderReadOnlyOptimal};
+			vk::DescriptorGetInfoEXT      get_info {};
+			get_info.type               = vk::DescriptorType::eSampledImage;
+			get_info.data.pSampledImage = &info;
+			WriteDescriptorBufferSlot(ShaderRecompiler::IR::BindlessImageArrayBindings[i % ImageArrays],
+			                          i / ImageArrays, vk::DescriptorType::eSampledImage, get_info);
+		}
+	} else {
+		std::array<vk::DescriptorImageInfo, Placeholders> infos {};
+		std::array<vk::WriteDescriptorSet, Placeholders> writes {};
+		for (uint32_t i = 0; i < Placeholders; i++) {
+			infos[i]                  = {nullptr, m_placeholder_views[i],
+			                             vk::ImageLayout::eShaderReadOnlyOptimal};
+			writes[i].dstSet          = m_set;
+			writes[i].dstBinding      = ShaderRecompiler::IR::BindlessImageArrayBindings[i % ImageArrays];
+			writes[i].dstArrayElement = i / ImageArrays;
+			writes[i].descriptorCount = 1;
+			writes[i].descriptorType  = vk::DescriptorType::eSampledImage;
+			writes[i].pImageInfo      = &infos[i];
+		}
+		m_graphics.device.updateDescriptorSets(Placeholders, writes.data(), 0, nullptr);
 	}
-	m_graphics.device.updateDescriptorSets(Placeholders, writes.data(), 0, nullptr);
 }
 
 BindlessTable::~BindlessTable() {
@@ -400,6 +552,13 @@ BindlessTable::~BindlessTable() {
 	m_translation.reset();
 	m_feedback.reset();
 	m_feedback_snapshot.reset();
+	if (m_db_buffer != nullptr) {
+		vmaDestroyBuffer(m_graphics.allocator, static_cast<VkBuffer>(m_db_buffer), m_db_allocation);
+		m_db_buffer     = nullptr;
+		m_db_allocation = nullptr;
+		m_db_mapped     = nullptr;
+		m_db_address    = 0;
+	}
 	if (m_pool != nullptr) {
 		m_graphics.device.destroyDescriptorPool(m_pool, nullptr);
 	}
@@ -540,6 +699,13 @@ uint32_t BindlessTable::AllocateSlot(uint32_t binding) {
 void BindlessTable::WriteSlot(uint32_t binding, uint32_t slot, vk::ImageView view,
                               vk::ImageLayout layout) {
 	const vk::DescriptorImageInfo info {nullptr, view, layout};
+	if (m_db_buffer != nullptr) {
+		vk::DescriptorGetInfoEXT get_info {};
+		get_info.type               = vk::DescriptorType::eSampledImage;
+		get_info.data.pSampledImage = &info;
+		WriteDescriptorBufferSlot(binding, slot, vk::DescriptorType::eSampledImage, get_info);
+		return;
+	}
 	vk::WriteDescriptorSet        write {};
 	write.dstSet          = m_set;
 	write.dstBinding      = binding;

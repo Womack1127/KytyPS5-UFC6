@@ -3229,30 +3229,19 @@ void RenderExecutor::RebindBuffers(PreparedBindings& prepared) {
 				     (cache.IsBufferAlive(centry->id, centry->address, centry->clamped_size) &&
 				      ((centry->buffer_set = buf_set), true))) &&
 				    (!resource.formatted || (centry->formatted_ok && centry->image_set == image_set))) {
-					if (centry->cpu_dirty_gen == cpu_dirty_gen && cpu_dirty_gen != 0) {
-						if (centry->lru_gc_tick != gc_tick) [[unlikely]] {
-							cache.TouchBufferById(centry->id);
-							centry->lru_gc_tick = gc_tick;
-						}
-						cross_hit = true;
+					// Always verify IsRegionCpuCleanHint via KeepReadBinding (exact ObtainBuffer
+					// clean check) instead of a draw-scoped cpu_dirty_gen cache, so concurrent CPU
+					// writes can never skip SynchronizeBuffer.
+					(void)cpu_dirty_gen;
+					if (cache.KeepReadBinding(centry->id, centry->address, centry->clamped_size)) {
+						centry->lru_gc_tick = gc_tick;
+						cross_hit           = true;
 						g_cross_buffer_cache_stats.rebind_hits++;
-						g_cross_buffer_cache_stats.rebind_fast_clean++;
 						info          = centry->info;
 						buffer_offset = centry->buffer_offset;
 						address       = centry->device_address;
 					} else {
-						cpu_dirty_gen = cache.CpuDirtyGeneration();
-						if (cache.KeepReadBinding(centry->id, centry->address, centry->clamped_size)) {
-							centry->cpu_dirty_gen = cpu_dirty_gen;
-							centry->lru_gc_tick   = gc_tick;
-							cross_hit             = true;
-							g_cross_buffer_cache_stats.rebind_hits++;
-							info          = centry->info;
-							buffer_offset = centry->buffer_offset;
-							address       = centry->device_address;
-						} else {
-							g_cross_buffer_cache_stats.miss_dirty++;
-						}
+						g_cross_buffer_cache_stats.miss_dirty++;
 					}
 				}
 			}
@@ -3378,34 +3367,21 @@ void RenderExecutor::RebindBuffers(PreparedBindings& prepared) {
 				     (cache.IsBufferAlive(centry->id, centry->address, centry->clamped_size) &&
 				      ((centry->buffer_set = buf_set), true))) &&
 				    (!resource.formatted || (centry->formatted_ok && centry->image_set == image_set))) {
-					if (centry->cpu_dirty_gen == cpu_dirty_gen && cpu_dirty_gen != 0) {
-						if (centry->lru_gc_tick != gc_tick) [[unlikely]] {
-							cache.TouchBufferById(centry->id);
-							centry->lru_gc_tick = gc_tick;
-						}
-						cross_hit = true;
+					// Always verify IsRegionCpuCleanHint via KeepReadBinding (exact ObtainBuffer
+					// clean check) instead of a draw-scoped cpu_dirty_gen cache, so concurrent CPU
+					// writes can never skip SynchronizeBuffer.
+					(void)cpu_dirty_gen;
+					if (cache.KeepReadBinding(centry->id, centry->address, centry->clamped_size)) {
+						centry->lru_gc_tick = gc_tick;
+						cross_hit           = true;
 						g_cross_buffer_cache_stats.rebind_hits++;
-						g_cross_buffer_cache_stats.rebind_fast_clean++;
 						if (!cross_verify) {
 							prepared.buffers.push_back(centry->info);
 							pack_memory_offset(i, centry->buffer_offset);
 							continue;
 						}
 					} else {
-						cpu_dirty_gen = cache.CpuDirtyGeneration();
-						if (cache.KeepReadBinding(centry->id, centry->address, centry->clamped_size)) {
-							centry->cpu_dirty_gen = cpu_dirty_gen;
-							centry->lru_gc_tick   = gc_tick;
-							cross_hit             = true;
-							g_cross_buffer_cache_stats.rebind_hits++;
-							if (!cross_verify) {
-								prepared.buffers.push_back(centry->info);
-								pack_memory_offset(i, centry->buffer_offset);
-								continue;
-							}
-						} else {
-							g_cross_buffer_cache_stats.miss_dirty++;
-						}
+						g_cross_buffer_cache_stats.miss_dirty++;
 					}
 				}
 			}
@@ -4627,6 +4603,85 @@ bool RecordPlannedBindings(vk::CommandBuffer buffer, vk::Device device,
 	return true;
 }
 
+// KYTY_DESCRIPTOR_BUFFER: deferred recording payload for vkCmdBindDescriptorBuffersEXT,
+// vkCmdPushConstants, and vkCmdSetDescriptorBufferOffsetsEXT.
+struct RecordedDescriptorBufferBindings {
+	VkPipelineLayout                       layout        = VK_NULL_HANDLE;
+	VkPipelineBindPoint                    bind_point    = VK_PIPELINE_BIND_POINT_GRAPHICS;
+	VkShaderStageFlags                     push_stages   = 0;
+	uint32_t                               bind_buffers  = 0; // 0 = no, 1 or 2 = count
+	uint32_t                               emit_offsets  = 0;
+	uint32_t                               set_count     = 0;
+	std::array<VkDescriptorBufferBindingInfoEXT, 2> buffer_infos {};
+	std::array<uint32_t, 3>                buffer_indices {};
+	std::array<VkDeviceSize, 3>            offsets {};
+	ShaderRecompiler::IR::PushData         push_data;
+};
+
+void RunRecordedDescriptorBufferBindings(VkCommandBuffer command_buffer, const uint8_t* payload) {
+	const auto&             header = *reinterpret_cast<const RecordedDescriptorBufferBindings*>(payload);
+	const vk::CommandBuffer cmd(command_buffer);
+	if (header.bind_buffers != 0) {
+		cmd.bindDescriptorBuffersEXT(
+		    header.bind_buffers,
+		    reinterpret_cast<const vk::DescriptorBufferBindingInfoEXT*>(header.buffer_infos.data()));
+	}
+	if (header.push_stages != 0) {
+		cmd.pushConstants(vk::PipelineLayout(header.layout),
+		                  static_cast<vk::ShaderStageFlags>(header.push_stages), 0,
+		                  sizeof(header.push_data), header.push_data.dwords.data());
+	}
+	if (header.emit_offsets != 0 && header.set_count != 0) {
+		cmd.setDescriptorBufferOffsetsEXT(static_cast<vk::PipelineBindPoint>(header.bind_point),
+		                                  vk::PipelineLayout(header.layout), 0, header.set_count,
+		                                  header.buffer_indices.data(), header.offsets.data());
+	}
+}
+
+void EmitDescriptorBufferBindings(vk::CommandBuffer vk_buffer, vk::PipelineBindPoint bind_point,
+                                  vk::PipelineLayout layout, vk::ShaderStageFlags push_stages,
+                                  const ShaderRecompiler::IR::PushData& push_data,
+                                  uint32_t bind_buffer_count,
+                                  const std::array<vk::DescriptorBufferBindingInfoEXT, 2>& buf_infos,
+                                  bool emit_offsets, uint32_t set_count,
+                                  const std::array<uint32_t, 3>&       indices,
+                                  const std::array<vk::DeviceSize, 3>& offsets) {
+	if (bind_buffer_count == 0 && !push_stages && (!emit_offsets || set_count == 0)) {
+		return;
+	}
+	if (auto* payload = ReserveRecordedCall(static_cast<VkCommandBuffer>(vk_buffer),
+	                                        sizeof(RecordedDescriptorBufferBindings));
+	    payload != nullptr) {
+		auto& header         = *::new (payload) RecordedDescriptorBufferBindings;
+		header.layout        = static_cast<VkPipelineLayout>(layout);
+		header.bind_point    = static_cast<VkPipelineBindPoint>(bind_point);
+		header.push_stages   = static_cast<VkShaderStageFlags>(push_stages);
+		header.bind_buffers  = bind_buffer_count;
+		header.emit_offsets  = emit_offsets ? 1u : 0u;
+		header.set_count     = set_count;
+		for (uint32_t i = 0; i < bind_buffer_count; i++) {
+			header.buffer_infos[i] = static_cast<VkDescriptorBufferBindingInfoEXT>(buf_infos[i]);
+		}
+		header.buffer_indices = indices;
+		header.offsets        = offsets;
+		if (push_stages) {
+			header.push_data = push_data;
+		}
+		CommitRecordedCall(RunRecordedDescriptorBufferBindings);
+		return;
+	}
+	if (bind_buffer_count != 0) {
+		vk_buffer.bindDescriptorBuffersEXT(bind_buffer_count, buf_infos.data());
+	}
+	if (push_stages) {
+		vk_buffer.pushConstants(layout, push_stages, 0, sizeof(push_data), push_data.dwords.data());
+	}
+	if (emit_offsets && set_count != 0) {
+		vk_buffer.setDescriptorBufferOffsetsEXT(bind_point, layout, 0, set_count, indices.data(),
+		                                        offsets.data());
+	}
+}
+
 } // namespace
 
 void RenderExecutor::CommitBindings(CommandBuffer&                     buffer,
@@ -4950,7 +5005,7 @@ void RenderExecutor::CommitBindings(CommandBuffer&                     buffer,
 		}
 		g_draw_phases.Lap(DrawPhaseTimer::CommitTransit, lap);
 
-		if (!planned) {
+		if (!planned && !m_context.GetGraphics().descriptor_buffer_enabled) {
 			append_writes(descriptors);
 		}
 
@@ -5004,6 +5059,219 @@ void RenderExecutor::CommitBindings(CommandBuffer&                     buffer,
 				std::fflush(stdout);
 			}
 		}
+	}
+	if (m_context.GetGraphics().descriptor_buffer_enabled) {
+		KYTY_PROFILER_BLOCK("CommitBindings::DescriptorBuffer");
+		const auto& graphics     = m_context.GetGraphics();
+		auto&       heap         = m_context.GetDescriptorHeap();
+		auto&       buf_cache    = m_context.GetBufferCache();
+		const auto  consume_tick = m_context.GetCommandScheduler().CurrentTick();
+		const bool  verify_db    = DescriptorHeap::VerifyDescriptorBufferEnabled();
+
+		thread_local std::array<std::vector<uint8_t>, 2> scratch_sets;
+		const std::array<const PipelineCache::DescriptorBufferSetLayout*, 2> set_layouts {
+		    &pipeline.db_set0_layout, &pipeline.db_set1_layout};
+		for (uint32_t si = 0; si < 2; si++) {
+			const auto sz = static_cast<size_t>(set_layouts[si]->size);
+			scratch_sets[si].assign(sz, 0u);
+		}
+
+		for (auto* prepared: prepared_bindings) {
+			const auto& program   = *prepared->runtime->program;
+			const auto  set_index = ShaderRecompiler::IR::NativeDescriptorSet(program.stage);
+			EXIT_IF(set_index >= 2u);
+			const auto& layout_meta = *set_layouts[set_index];
+			auto&       dst_buf     = scratch_sets[set_index];
+			m_image_occurrences.assign(prepared->images.size(), 0);
+			for (const auto& binding: program.bindings.descriptors) {
+				const uint32_t       binding_num = ShaderRecompiler::IR::NativeBinding(program.stage, binding.kind);
+				const vk::DeviceSize base_off    = layout_meta.BindingOffset(binding_num);
+				const auto           type        = NativeDescriptorType(binding.kind);
+				const uint32_t       count       = NativeDescriptorCount(binding);
+				const size_t         stride      = heap.DescriptorSize(type);
+				if (verify_db && (base_off == UINT64_MAX || base_off + count * stride > dst_buf.size())) [[unlikely]] {
+					heap.NoteVerifyDiff("layout-binding-bounds");
+				}
+				EXIT_IF(base_off == UINT64_MAX || base_off + count * stride > dst_buf.size());
+				uint8_t* dst = dst_buf.data() + base_off;
+				if (ShaderRecompiler::IR::ImageBindingResourceClass(binding.kind) !=
+				    ShaderRecompiler::IR::ImageResourceClass::None) {
+					for (const auto resource: binding.resources) {
+						const auto&    tex      = prepared->images.at(resource);
+						const auto     img_info = MakeImageInfo(tex, m_image_occurrences.at(resource)++);
+						const uint64_t img_key =
+						    tex.image_id ? (static_cast<uint64_t>(tex.image_id.index) |
+						                    (static_cast<uint64_t>(tex.image_id.generation) << 32u))
+						                 : 0ull;
+						heap.FillImageDescriptor(dst, type, img_key, img_info.imageView,
+						                         img_info.imageLayout);
+						dst += stride;
+					}
+				} else {
+					switch (binding.kind) {
+						case BindingKind::Buffers:
+							for (const auto resource: binding.resources) {
+								const auto&    view = prepared->buffers.at(resource);
+								const BufferId bid  = resource < prepared->buffer_sources.size()
+								                          ? prepared->buffer_sources[resource].id
+								                          : BufferId {};
+								const uint64_t bkey =
+								    bid ? (static_cast<uint64_t>(bid.index) |
+								           (static_cast<uint64_t>(bid.generation) << 32u))
+								        : 0ull;
+								EXIT_IF(view.buffer == nullptr && !graphics.hardware_storage_buffer_bounds);
+								heap.FillBufferDescriptor(dst, type, view.buffer, view.offset,
+								                          view.range, bkey);
+								dst += stride;
+							}
+							break;
+						case BindingKind::UniformBuffers:
+							for (const auto resource: binding.resources) {
+								const auto     view = UniformView(prepared->buffers.at(resource));
+								const BufferId bid  = resource < prepared->buffer_sources.size()
+								                          ? prepared->buffer_sources[resource].id
+								                          : BufferId {};
+								const uint64_t bkey =
+								    bid ? (static_cast<uint64_t>(bid.index) |
+								           (static_cast<uint64_t>(bid.generation) << 32u))
+								        : 0ull;
+								EXIT_IF(view.buffer == nullptr && !graphics.hardware_storage_buffer_bounds);
+								heap.FillBufferDescriptor(dst, type, view.buffer, view.offset,
+								                          view.range, bkey);
+								dst += stride;
+							}
+							break;
+						case BindingKind::BdaPagetable:
+						case BindingKind::FaultBuffer: {
+							const auto* bda_buffer = binding.kind == BindingKind::BdaPagetable
+							                             ? buf_cache.GetBdaPageTableBuffer()
+							                             : buf_cache.GetFaultBuffer();
+							const vk::DeviceAddress known_bda =
+							    bda_buffer->HasDeviceAddress() ? bda_buffer->BufferDeviceAddress() : 0;
+							heap.FillBufferDescriptor(dst, type, bda_buffer->Handle(), 0,
+							                          bda_buffer->Size(), 0ull, known_bda);
+							break;
+						}
+						case BindingKind::FlattenedSrt:
+						case BindingKind::ShaderData:
+						case BindingKind::SharedMemory:
+						case BindingKind::Gds: {
+							const vk::DescriptorBufferInfo* view = &prepared->gds;
+							if (binding.kind == BindingKind::FlattenedSrt) {
+								view = &prepared->flattened_srt;
+							} else if (binding.kind == BindingKind::ShaderData) {
+								view = &prepared->shader_data_buffer;
+							} else if (binding.kind == BindingKind::SharedMemory) {
+								view = &prepared->shared_memory;
+							}
+							EXIT_IF(view->buffer == nullptr);
+							// The GDS view uses VK_WHOLE_SIZE, which descriptor buffers do not take: give the real size.
+							const vk::DeviceSize range =
+							    view->range == VK_WHOLE_SIZE && binding.kind == BindingKind::Gds
+							        ? buf_cache.GetGdsBuffer()->Size() - view->offset
+							        : view->range;
+							heap.FillBufferDescriptor(dst, type, view->buffer, view->offset, range);
+							break;
+						}
+						case BindingKind::Samplers:
+							for (const auto resource: binding.resources) {
+								const auto sampler = prepared->samplers.at(resource);
+								EXIT_IF(sampler == nullptr);
+								heap.FillSamplerDescriptor(dst, sampler);
+								dst += stride;
+							}
+							break;
+						case BindingKind::Count: EXIT("invalid descriptor binding kind");
+					}
+				}
+			}
+		}
+
+		std::array<vk::DeviceSize, 3> offsets {0, 0, 0};
+		std::array<uint32_t, 3>       indices {0, 0, 0};
+		if (pipeline.db_set0_layout.aligned_size != 0) {
+			offsets[0] = heap.CommitDescriptorBlock(pipeline.descriptor_set_layout, scratch_sets[0],
+			                                        pipeline.db_set0_layout.aligned_size,
+			                                        consume_tick);
+		}
+		if (pipeline.db_set1_layout.aligned_size != 0) {
+			offsets[1] = heap.CommitDescriptorBlock(pipeline.pixel_set_layout, scratch_sets[1],
+			                                        pipeline.db_set1_layout.aligned_size,
+			                                        consume_tick);
+		}
+		uint32_t set_count = 0;
+		if (pipeline.uses_bindless) {
+			EXIT_IF(graphics.bindless_descriptor_buffer_address == 0);
+			indices[2] = 1u;
+			offsets[2] = 0u;
+			set_count  = 3u;
+		} else if (pipeline_bind_point == vk::PipelineBindPoint::eGraphics) {
+			set_count = pipeline.db_set1_layout.aligned_size != 0   ? 2u
+			            : pipeline.db_set0_layout.aligned_size != 0 ? 1u
+			                                                        : 0u;
+		} else {
+			set_count = pipeline.db_set0_layout.aligned_size != 0 ? 1u : 0u;
+		}
+
+		auto&      gs        = buffer.GetGraphicsState();
+		const auto raw_cmd   = static_cast<VkCommandBuffer>(vk_buffer);
+		const auto raw_lay   = static_cast<VkPipelineLayout>(pipeline.pipeline_layout);
+		const auto ring_gen  = heap.DescriptorBufferGeneration();
+		const auto bindless_addr = graphics.bindless_descriptor_buffer_address;
+		const bool need_bind_bufs =
+		    gs.db_bound_cmd != raw_cmd || gs.db_bound_generation != ring_gen ||
+		    gs.db_bound_bindless != bindless_addr;
+		uint32_t bind_buf_count = 0;
+		std::array<vk::DescriptorBufferBindingInfoEXT, 2> buf_infos {};
+		if (need_bind_bufs) {
+			constexpr auto kDbUsage = vk::BufferUsageFlagBits::eResourceDescriptorBufferEXT |
+			                          vk::BufferUsageFlagBits::eSamplerDescriptorBufferEXT;
+			buf_infos[0].address = heap.DescriptorBufferAddress();
+			buf_infos[0].usage   = kDbUsage;
+			bind_buf_count       = 1u;
+			if (bindless_addr != 0) {
+				buf_infos[1].address = bindless_addr;
+				buf_infos[1].usage   = kDbUsage;
+				bind_buf_count       = 2u;
+			}
+			gs.db_bound_cmd        = raw_cmd;
+			gs.db_bound_generation = ring_gen;
+			gs.db_bound_bindless   = bindless_addr;
+			gs.db_gfx_layout       = VK_NULL_HANDLE;
+			gs.db_cmp_layout       = VK_NULL_HANDLE;
+		}
+
+		bool emit_offsets = set_count != 0;
+		if (emit_offsets) {
+			const bool is_gfx = pipeline_bind_point == vk::PipelineBindPoint::eGraphics;
+			auto&      cached_layout  = is_gfx ? gs.db_gfx_layout : gs.db_cmp_layout;
+			auto&      cached_count   = is_gfx ? gs.db_gfx_set_count : gs.db_cmp_set_count;
+			auto&      cached_indices = is_gfx ? gs.db_gfx_indices : gs.db_cmp_indices;
+			auto&      cached_offsets = is_gfx ? gs.db_gfx_offsets : gs.db_cmp_offsets;
+			const bool same = !need_bind_bufs && !verify_db && cached_layout == raw_lay &&
+			                  cached_count == set_count &&
+			                  std::equal(indices.begin(), indices.begin() + set_count,
+			                             cached_indices.begin()) &&
+			                  std::equal(offsets.begin(), offsets.begin() + set_count,
+			                             cached_offsets.begin());
+			if (same) {
+				emit_offsets = false;
+				heap.NoteOffsetBindSkipped();
+			} else {
+				cached_layout  = raw_lay;
+				cached_count   = set_count;
+				cached_indices = indices;
+				cached_offsets = offsets;
+				heap.NoteOffsetBindEmitted();
+			}
+		}
+
+		EmitDescriptorBufferBindings(vk_buffer, pipeline_bind_point, pipeline.pipeline_layout,
+		                             has_push_data ? push_stages : vk::ShaderStageFlags {},
+		                             push_data, bind_buf_count, buf_infos, emit_offsets, set_count,
+		                             indices, offsets);
+		heap.MaybePrintDescriptorBufferStats();
+		return;
 	}
 	if (pipeline.uses_bindless) {
 		// The shared bindless table; the pipeline's own sets 0 and 1 follow below.
@@ -5087,6 +5355,910 @@ void RenderExecutor::CommitBindings(CommandBuffer&                     buffer,
 	};
 	commit_set(0, pipeline.descriptor_set_layout, pipeline.uses_push_descriptors, set0);
 	commit_set(1, pipeline.pixel_set_layout, pipeline.pixel_uses_push, set1);
+}
+
+// --- KYTY_DRAW_TEMPLATE=1 descriptor-buffer & CrossBufferCacheV2 helpers (cloud-31) ---
+// Template recording (renderDraw.cpp) follows the same null-texture reuse rule as bindings here.
+bool TemplateNullReuseEnabled() {
+	return NullReuseEnabled();
+}
+
+
+bool RenderExecutor::BuildTemplateDescriptorBlocks(const PipelineCache::Pipeline&     pipeline,
+                                                   std::span<PreparedBindings* const> stages,
+                                                   DrawTemplatePayload&               payload) {
+	if (!m_context.GetGraphics().descriptor_buffer_enabled || pipeline.uses_bindless) {
+		return false;
+	}
+	const auto set0_sz = static_cast<size_t>(pipeline.db_set0_layout.size);
+	const auto set1_sz = static_cast<size_t>(pipeline.db_set1_layout.size);
+	if (set0_sz > DrawTemplateMaxSetBytes || set1_sz > DrawTemplateMaxSetBytes) {
+		return false;
+	}
+	payload.set0_size    = static_cast<uint16_t>(set0_sz);
+	payload.set1_size    = static_cast<uint16_t>(set1_sz);
+	payload.set0_aligned = static_cast<uint16_t>(pipeline.db_set0_layout.aligned_size);
+	payload.set1_aligned = static_cast<uint16_t>(pipeline.db_set1_layout.aligned_size);
+	std::memset(payload.set0_bytes.data(), 0, set0_sz);
+	std::memset(payload.set1_bytes.data(), 0, set1_sz);
+
+	const auto& graphics  = m_context.GetGraphics();
+	auto&       heap      = m_context.GetDescriptorHeap();
+	auto&       buf_cache = m_context.GetBufferCache();
+	const std::array<const PipelineCache::DescriptorBufferSetLayout*, 2> set_layouts {
+	    &pipeline.db_set0_layout, &pipeline.db_set1_layout};
+	std::array<uint8_t*, 2> set_ptrs {payload.set0_bytes.data(), payload.set1_bytes.data()};
+	const std::array<size_t, 2> set_sizes {set0_sz, set1_sz};
+
+	for (size_t s = 0; s < stages.size(); s++) {
+		const auto* prepared = stages[s];
+		const auto& program  = *prepared->runtime->program;
+		auto&       tstage   = payload.stages[s];
+		const auto  set_idx  = ShaderRecompiler::IR::NativeDescriptorSet(program.stage);
+		if (set_idx >= 2u) {
+			return false;
+		}
+		tstage.db_set            = static_cast<uint8_t>(set_idx);
+		tstage.has_flattened_srt = 0;
+		tstage.has_shader_data   = 0;
+		tstage.has_shared_memory = 0;
+		tstage.extra_patch_count = 0;
+		const auto& layout_meta  = *set_layouts[set_idx];
+		uint8_t*    dst_base     = set_ptrs[set_idx];
+		const size_t dst_limit   = set_sizes[set_idx];
+
+		for (const auto& binding: program.bindings.descriptors) {
+			const uint32_t       binding_num = ShaderRecompiler::IR::NativeBinding(program.stage, binding.kind);
+			const vk::DeviceSize base_off    = layout_meta.BindingOffset(binding_num);
+			const auto           type        = NativeDescriptorType(binding.kind);
+			const uint32_t       count       = NativeDescriptorCount(binding);
+			const size_t         stride      = heap.DescriptorSize(type);
+			if (base_off == UINT64_MAX || base_off + count * stride > dst_limit) {
+				return false;
+			}
+			uint8_t* dst = dst_base + base_off;
+			if (ShaderRecompiler::IR::ImageBindingResourceClass(binding.kind) !=
+			    ShaderRecompiler::IR::ImageResourceClass::None) {
+				uint32_t elem = 0;
+				for (const auto resource: binding.resources) {
+					if (resource >= tstage.image_count) {
+						return false;
+					}
+					const auto&    tex      = prepared->images.at(resource);
+					const auto     img_info = MakeImageInfo(tex, 0);
+					const uint64_t img_key =
+					    tex.image_id ? (static_cast<uint64_t>(tex.image_id.index) |
+					                    (static_cast<uint64_t>(tex.image_id.generation) << 32u))
+					                 : 0ull;
+					const size_t elem_off = static_cast<size_t>(base_off) + elem * stride;
+					heap.FillImageDescriptor(dst_base + elem_off, type, img_key, img_info.imageView,
+					                         img_info.imageLayout);
+					auto& timg     = tstage.images[resource];
+					if ((timg.flags & 0x08u) != 0) {
+						return false;
+					}
+					timg.db_set    = static_cast<uint8_t>(set_idx);
+					timg.db_offset = static_cast<uint16_t>(elem_off);
+					timg.db_type   = type;
+					timg.layout    = img_info.imageLayout;
+					timg.flags |= 0x08u;
+					elem++;
+				}
+			} else {
+				switch (binding.kind) {
+					case BindingKind::Buffers:
+					case BindingKind::UniformBuffers: {
+						const bool is_uniform = binding.kind == BindingKind::UniformBuffers;
+						uint32_t   elem       = 0;
+						for (const auto resource: binding.resources) {
+							if (resource >= tstage.buffer_count) {
+								return false;
+							}
+							const auto raw_view = prepared->buffers.at(resource);
+							const auto view     = is_uniform ? UniformView(raw_view) : raw_view;
+							const BufferId bid  = resource < prepared->buffer_sources.size()
+							                          ? prepared->buffer_sources[resource].id
+							                          : BufferId {};
+							const uint64_t bkey =
+							    bid ? (static_cast<uint64_t>(bid.index) |
+							           (static_cast<uint64_t>(bid.generation) << 32u))
+							        : 0ull;
+							if (view.buffer == nullptr && !graphics.hardware_storage_buffer_bounds) {
+								return false;
+							}
+							const size_t elem_off = static_cast<size_t>(base_off) + elem * stride;
+							heap.FillBufferDescriptor(dst_base + elem_off, type, view.buffer,
+							                          view.offset, view.range, bkey);
+							auto& tbuf = tstage.buffers[resource];
+							if ((tbuf.flags & 0x10u) == 0) {
+								tbuf.db_set    = static_cast<uint8_t>(set_idx);
+								tbuf.db_offset = static_cast<uint16_t>(elem_off);
+								tbuf.db_type   = type;
+								tbuf.flags |= 0x10u;
+								if (is_uniform) {
+									tbuf.flags |= 0x04u;
+								}
+							} else {
+								if (tstage.extra_patch_count >= DrawTemplateMaxBuffers) {
+									return false;
+								}
+								auto& ep      = tstage.extra_patches[tstage.extra_patch_count++];
+								ep.resource   = static_cast<uint8_t>(resource);
+								ep.db_set     = static_cast<uint8_t>(set_idx);
+								ep.is_uniform = static_cast<uint8_t>(is_uniform ? 1u : 0u);
+								ep.db_offset  = static_cast<uint16_t>(elem_off);
+								ep.db_type    = type;
+								tbuf.flags |= 0x20u;
+							}
+							elem++;
+						}
+						break;
+					}
+					case BindingKind::BdaPagetable:
+					case BindingKind::FaultBuffer: {
+						const auto* bda_buffer = binding.kind == BindingKind::BdaPagetable
+						                             ? buf_cache.GetBdaPageTableBuffer()
+						                             : buf_cache.GetFaultBuffer();
+						const vk::DeviceAddress known_bda =
+						    bda_buffer->HasDeviceAddress() ? bda_buffer->BufferDeviceAddress() : 0;
+						heap.FillBufferDescriptor(dst, type, bda_buffer->Handle(), 0,
+						                          bda_buffer->Size(), 0ull, known_bda);
+						break;
+					}
+					case BindingKind::FlattenedSrt: {
+						tstage.has_flattened_srt = 1;
+						tstage.srt_db_offset     = static_cast<uint16_t>(base_off);
+						if (prepared->flattened_srt.buffer != nullptr) {
+							heap.FillBufferDescriptor(dst, type, prepared->flattened_srt.buffer,
+							                          prepared->flattened_srt.offset,
+							                          prepared->flattened_srt.range);
+						}
+						break;
+					}
+					case BindingKind::ShaderData: {
+						tstage.has_shader_data = 1;
+						tstage.sdata_db_offset = static_cast<uint16_t>(base_off);
+						if (prepared->shader_data_buffer.buffer != nullptr) {
+							heap.FillBufferDescriptor(dst, type, prepared->shader_data_buffer.buffer,
+							                          prepared->shader_data_buffer.offset,
+							                          prepared->shader_data_buffer.range);
+						}
+						break;
+					}
+					case BindingKind::SharedMemory:
+					case BindingKind::Gds:
+						return false;
+					case BindingKind::Samplers: {
+						uint32_t elem = 0;
+						for (const auto resource: binding.resources) {
+							const auto sampler = prepared->samplers.at(resource);
+							if (sampler == nullptr) {
+								return false;
+							}
+							heap.FillSamplerDescriptor(dst + elem * stride, sampler);
+							elem++;
+						}
+						break;
+					}
+					case BindingKind::Count: return false;
+				}
+			}
+		}
+	}
+	if (payload.set0_aligned != 0) {
+		payload.set0_hash = DescriptorHeap::HashDescriptorBlock(
+		    pipeline.descriptor_set_layout,
+		    std::span<const uint8_t> {payload.set0_bytes.data(), payload.set0_size});
+	}
+	if (payload.set1_aligned != 0) {
+		payload.set1_hash = DescriptorHeap::HashDescriptorBlock(
+		    pipeline.pixel_set_layout,
+		    std::span<const uint8_t> {payload.set1_bytes.data(), payload.set1_size});
+	}
+	return true;
+}
+
+void RenderExecutor::CommitTemplateDescriptorBuffer(
+    CommandBuffer& buffer, const PipelineCache::Pipeline& pipeline, DrawTemplatePayload& payload,
+    std::span<const ShaderStageRuntime* const> runtimes, bool emit_vulkan,
+    DrawTemplateCommitResult* out_result, DrawTemplateBufStats* out_stats,
+    std::span<PreparedBindings* const> verify_full_stages) {
+	KYTY_PROFILER_BLOCK("CommitBindings::DrawTemplate");
+	const auto& graphics  = m_context.GetGraphics();
+	auto&       heap      = m_context.GetDescriptorHeap();
+	auto&       buf_cache = m_context.GetBufferCache();
+	auto&       tex_cache = m_context.GetTextureCache();
+	auto        vk_buffer = buffer.Handle();
+
+	// Lazy copy-on-write for set0/set1 descriptor blocks: unpatched sets skip both memcpy and
+	// XXH3_128bits_withSeed by passing payload.setN_bytes + precomputed payload.setN_hash.
+	std::array<uint8_t, DrawTemplateMaxSetBytes> set0_work;
+	std::array<uint8_t, DrawTemplateMaxSetBytes> set1_work;
+	std::array<uint8_t*, 2> work_ptrs {set0_work.data(), set1_work.data()};
+	std::array<bool, 2>     set_dirty {false, false};
+	std::array<bool, 2>     payload_set_rebaked {false, false};
+	const auto ensure_writable = [&](uint32_t set_idx) noexcept -> uint8_t* {
+		if (!set_dirty[set_idx]) {
+			set_dirty[set_idx] = true;
+			if (set_idx == 0) {
+				if (payload.set0_size != 0) {
+					std::memcpy(set0_work.data(), payload.set0_bytes.data(), payload.set0_size);
+				}
+			} else {
+				if (payload.set1_size != 0) {
+					std::memcpy(set1_work.data(), payload.set1_bytes.data(), payload.set1_size);
+				}
+			}
+		}
+		return work_ptrs[set_idx];
+	};
+
+	const bool cross_v2  = CrossBufferCacheV2Enabled();
+	const auto map_gen   = Libs::LibKernel::Memory::RangeMapGeneration() + 1u;
+	uint64_t   buf_set   = buf_cache.BufferSetGeneration();
+	const auto gc_tick   = buf_cache.GcTick() + 1u;
+	const auto image_set = tex_cache.m_image_set_generation.load(std::memory_order_acquire);
+	if (cross_v2 && m_cross_buffer_cache_v2.empty()) [[unlikely]] {
+		m_cross_buffer_cache_v2.resize(CrossBufferCacheV2Sets * 2u);
+		m_cross_v2_lru.assign(CrossBufferCacheV2Sets, 0u);
+	}
+
+	static const bool uniform_views = ShaderRecompiler::UniformBuffersEnabled();
+	const auto        buf_alignment =
+	    uniform_views
+	        ? std::max<vk::DeviceSize>(
+	              graphics.StorageMinAlignment(),
+	              graphics.GetPhysicalDeviceProperties().limits.minUniformBufferOffsetAlignment)
+	        : graphics.StorageMinAlignment();
+	const auto buf_max_range = graphics.GetPhysicalDeviceProperties().limits.maxStorageBufferRange;
+
+	ShaderRecompiler::IR::PushData push_data {};
+	bool                           has_push_data   = false;
+	vk::ShaderStageFlags           push_stages     = vk::ShaderStageFlagBits::eFragment;
+	uint32_t                       patched_buffers = 0;
+	uint32_t                       patched_images  = 0;
+
+	// Async compute hazard check (identical to CommitBindings).
+	auto&      scheduler   = m_context.GetCommandScheduler();
+	const bool check_async = scheduler.AsyncOutstanding();
+
+	// Resolve only changed or dirty/written buffers; use TryKeepReadInBuffer when a read-only
+	// non-texel V# moved inside the same live backing Buffer, falling back to CrossBufferCacheV2 /
+	// FindBuffer + NativeStorageBuffer otherwise.
+	for (size_t s = 0; s < runtimes.size(); s++) {
+		const auto& runtime  = *runtimes[s];
+		const auto& program  = *runtime.program;
+		const auto& snapshot = *runtime.resources;
+		const auto& layout   = program.bindings;
+		auto&       tstage   = payload.stages[s];
+		push_stages |= NativeShaderStage(program.stage);
+
+		// Build fresh shader_data (user_data words + packed memory offsets) on the stack.
+		const size_t                  sdata_dwords = layout.ShaderDataDwords();
+		std::array<uint32_t, 64>      shader_data_stack;
+		std::vector<uint32_t>         shader_data_heap;
+		uint32_t*                     shader_data_ptr = shader_data_stack.data();
+		if (sdata_dwords > shader_data_stack.size()) [[unlikely]] {
+			shader_data_heap.resize(sdata_dwords, 0u);
+			shader_data_ptr = shader_data_heap.data();
+		}
+		size_t udata_idx = 0;
+		for (const auto reg: layout.user_data_registers) {
+			shader_data_ptr[udata_idx++] = snapshot.user_data[reg - program.user_data_base];
+		}
+		if (udata_idx < sdata_dwords) {
+			std::memset(shader_data_ptr + udata_idx, 0, (sdata_dwords - udata_idx) * sizeof(uint32_t));
+		}
+		const std::span<const uint32_t> shader_data_span {shader_data_ptr, sdata_dwords};
+		auto pack_memory_offset = [&](uint32_t index, uint32_t offset) {
+			const auto dword = layout.memory_offset_dword + index / 4u;
+			const auto shift = (index % 4u) * 8u;
+			shader_data_ptr[dword] |= offset << shift;
+		};
+
+		for (uint32_t i = 0; i < tstage.buffer_count; i++) {
+			auto&       tbuf       = tstage.buffers[i];
+			const auto& resource   = program.info.buffers[i];
+			const auto& value      = snapshot.buffers[i];
+			const bool  written    = (tbuf.flags & 0x01u) != 0;
+			const bool  formatted  = (tbuf.flags & 0x02u) != 0;
+			const bool  is_uniform = (tbuf.flags & 0x04u) != 0;
+			const bool  vsharp_eq  =
+			    value.dword_count >= 4 &&
+			    std::memcmp(value.dwords.data(), tbuf.vsharp.data(), 4 * sizeof(uint32_t)) == 0;
+
+			bool                                kept_clean  = false;
+			uint32_t                            kpath       = 4u;
+			DrawTemplateBufStats::ResolveReason miss_reason = DrawTemplateBufStats::Vsharp;
+			if (written) {
+				miss_reason = DrawTemplateBufStats::Written;
+			} else if (!vsharp_eq) {
+				miss_reason = DrawTemplateBufStats::Vsharp;
+			} else if ((tbuf.flags & 0x08u) == 0) {
+				miss_reason =
+				    formatted ? DrawTemplateBufStats::Formatted : DrawTemplateBufStats::NoRebind;
+			} else if (tbuf.clamped_size == 0) {
+				if (tbuf.map_gen == map_gen) {
+					kept_clean = true;
+					kpath      = 1u;
+				} else {
+					miss_reason = DrawTemplateBufStats::Clamped0;
+				}
+			} else if (tbuf.map_gen != map_gen) {
+				miss_reason = DrawTemplateBufStats::MapGen;
+			} else if (!tbuf.id ||
+			           (tbuf.buffer_set != buf_set &&
+			            !(buf_cache.IsBufferAlive(tbuf.id, tbuf.address, tbuf.clamped_size) &&
+			              ((tbuf.buffer_set = buf_set), true)))) {
+				miss_reason = DrawTemplateBufStats::BufAlive;
+			} else if (formatted && tbuf.image_set != image_set) {
+				miss_reason = DrawTemplateBufStats::Formatted;
+			} else if (buf_cache.KeepReadBinding(tbuf.id, tbuf.address, tbuf.clamped_size)) {
+				tbuf.lru_gc_tick = gc_tick;
+				kept_clean       = true;
+				kpath            = 3u;
+			} else {
+				miss_reason = DrawTemplateBufStats::CpuDirty;
+			}
+
+			if (kept_clean) {
+				if (out_stats != nullptr) {
+					out_stats->kept_clean++;
+				}
+				if (out_result != nullptr) [[unlikely]] {
+					out_result->dbg_buf[s][i] = (kpath << 28u) | (uint32_t {tbuf.flags} << 20u) |
+					                            (uint32_t {tbuf.db_set & 0xfu} << 16u) | tbuf.db_offset;
+					out_result->verify_buf[s][i] = {tbuf.address, tbuf.clamped_size, tbuf.info.range,
+					                                tbuf.buffer_offset, static_cast<uint8_t>(kpath),
+					                                tbuf.flags, tbuf.db_set, tbuf.db_offset};
+				}
+				pack_memory_offset(i, tbuf.buffer_offset);
+				if (check_async) [[unlikely]] {
+					scheduler.AsyncCheck(tbuf.info.buffer, tbuf.info.offset, tbuf.info.range, false,
+					                     "template-binding");
+				}
+				continue;
+			}
+
+			const auto descriptor     = DecodeNativeDescriptor<ShaderBufferResource>(value);
+			const auto address        = descriptor.Base48();
+			const auto requested_size = descriptor.GetSize();
+
+			// Live-clean-buffer fast path (cloud-31f): when a read-only non-texel V# moved
+			// into either the recorded Buffer or any live CPU-clean Buffer in the page table,
+			// compute aligned offset + range directly with exact ObtainBuffer/NativeStorageBuffer
+			// invariants (MappedRangeSize, live & in-bounds, IsRegionCpuCleanHint, TouchBuffer).
+			if (!written && !formatted && !vsharp_eq &&
+			    address != 0 && requested_size != 0 && requested_size <= buf_max_range) {
+				const bool inside_recorded =
+				    tbuf.map_gen == map_gen && tbuf.clamped_size != 0 && address >= tbuf.address &&
+				    requested_size <= tbuf.clamped_size &&
+				    (address - tbuf.address) <= (tbuf.clamped_size - requested_size);
+				BufferId          fast_id      = tbuf.id;
+				vk::Buffer        fast_vk_buf  = nullptr;
+				uint64_t          fast_offset  = 0;
+				vk::DeviceAddress fast_bda     = 0;
+				const bool        mapped_ok =
+				    inside_recorded ||
+				    Libs::LibKernel::Memory::MappedRangeSize(address, requested_size) == requested_size;
+				const bool fast_hit =
+				    mapped_ok &&
+				    ((tbuf.id && buf_cache.TryKeepReadInBuffer(tbuf.id, address, requested_size, true,
+				                                               fast_vk_buf, fast_offset, fast_bda)) ||
+				     buf_cache.TryKeepReadAnyBuffer(address, requested_size, true, fast_id,
+				                                    fast_vk_buf, fast_offset, fast_bda));
+				if (fast_hit) {
+					const auto aligned_offset = Common::AlignDown(fast_offset, buf_alignment);
+					const auto adjustment     = fast_offset - aligned_offset;
+					if (adjustment % sizeof(uint32_t) == 0 && adjustment < 256 &&
+					    requested_size <= buf_max_range - adjustment) {
+						auto range = requested_size + adjustment;
+						if (graphics.hardware_storage_buffer_bounds) {
+							range &= ~vk::DeviceSize {sizeof(uint32_t) - 1};
+							if (range > ShaderRecompiler::HardwareBoundsByteCap) {
+								range = ShaderRecompiler::HardwareBoundsByteCap;
+							}
+						}
+						if (range != 0) {
+							tbuf.lru_gc_tick = gc_tick;
+							const vk::DescriptorBufferInfo fast_info {fast_vk_buf, aligned_offset, range};
+							const uint32_t                 fast_boff = static_cast<uint32_t>(adjustment);
+							pack_memory_offset(i, fast_boff);
+							if (check_async) [[unlikely]] {
+								scheduler.AsyncCheck(fast_info.buffer, fast_info.offset, fast_info.range,
+								                     false, "template-binding");
+							}
+							if ((tbuf.flags & 0x10u) != 0) {
+								const auto     view = is_uniform ? UniformView(fast_info) : fast_info;
+								const uint64_t bkey =
+								    static_cast<uint64_t>(fast_id.index) |
+								    (static_cast<uint64_t>(fast_id.generation) << 32u);
+								heap.FillBufferDescriptor(ensure_writable(tbuf.db_set) + tbuf.db_offset,
+								                          tbuf.db_type, view.buffer, view.offset,
+								                          view.range, bkey, fast_bda);
+								patched_buffers++;
+								if ((tbuf.flags & 0x20u) != 0) [[unlikely]] {
+									for (uint32_t ep = 0; ep < tstage.extra_patch_count; ep++) {
+										const auto& p = tstage.extra_patches[ep];
+										if (p.resource == i) {
+											const auto pview = p.is_uniform ? UniformView(fast_info)
+											                                : fast_info;
+											heap.FillBufferDescriptor(
+											    ensure_writable(p.db_set) + p.db_offset, p.db_type,
+											    pview.buffer, pview.offset, pview.range, bkey,
+											    fast_bda);
+											patched_buffers++;
+										}
+									}
+								}
+							}
+							if (out_stats != nullptr) {
+								out_stats->same_buf_fast++;
+							}
+							if (out_result != nullptr) [[unlikely]] {
+								out_result->dbg_buf[s][i] = (5u << 28u) | (uint32_t {tbuf.flags} << 20u) |
+								                            (uint32_t {tbuf.db_set & 0xfu} << 16u) |
+								                            tbuf.db_offset;
+								out_result->verify_buf[s][i] = {address, requested_size, fast_info.range,
+								                                fast_boff, 5u, tbuf.flags,
+								                                tbuf.db_set, tbuf.db_offset};
+							}
+							continue;
+						}
+					}
+				}
+			}
+
+			if (out_stats != nullptr) {
+				out_stats->full_resolve++;
+				out_stats->resolve_reasons[miss_reason]++;
+			}
+
+			// Changed, written, or dirty buffer: resolve via the exact normal CrossBufferCacheV2
+			// FindBuffers + RebindBuffers path (never bypassing CrossBufferCacheV2!).
+			PreparedBindings::BufferSource source {};
+			CrossBufferCacheEntry*         centry  = nullptr;
+			size_t                         v2_set  = 0;
+			bool                           found_v2 = false;
+			if (cross_v2 && address != 0 && requested_size != 0) {
+				g_cross_buffer_cache_stats.find_total++;
+				v2_set = CrossBufferCacheV2Set(address, requested_size, CrossBufferCacheV2Sets - 1u);
+				const size_t base = v2_set * 2u;
+				auto&        e0   = m_cross_buffer_cache_v2[base];
+				auto&        e1   = m_cross_buffer_cache_v2[base + 1u];
+				const auto match_v2 = [&](CrossBufferCacheEntry& e) -> bool {
+					if (e.map_generation != map_gen || e.address != address ||
+					    e.requested_size != requested_size || !e.id) {
+						return false;
+					}
+					if (e.buffer_set == buf_set) {
+						return true;
+					}
+					if (buf_cache.IsBufferAlive(e.id, e.address, e.clamped_size)) {
+						e.buffer_set = buf_set;
+						return true;
+					}
+					return false;
+				};
+				if (match_v2(e0)) {
+					centry                 = &e0;
+					m_cross_v2_lru[v2_set] = 1u;
+					found_v2               = true;
+				} else if (match_v2(e1)) {
+					centry                 = &e1;
+					m_cross_v2_lru[v2_set] = 0u;
+					found_v2               = true;
+				}
+				if (found_v2) {
+					g_cross_buffer_cache_stats.find_hits++;
+					source = {address, centry->clamped_size, centry->id};
+				}
+			}
+
+			if (!found_v2) {
+				const bool unmapped = address != 0 && requested_size != 0 &&
+				                      Libs::LibKernel::Memory::MappedRangeSize(address, requested_size) == 0;
+				if (address == 0 || requested_size == 0 || unmapped) {
+					source = {};
+				} else {
+					const auto clamped = Libs::LibKernel::Memory::ClampRangeSize(address, requested_size);
+					source             = {address, clamped, buf_cache.FindBuffer(address, clamped)};
+					buf_set            = buf_cache.BufferSetGeneration();
+					if (cross_v2 && source.id) {
+						const size_t base = v2_set * 2u;
+						auto&        e0   = m_cross_buffer_cache_v2[base];
+						auto&        e1   = m_cross_buffer_cache_v2[base + 1u];
+						uint8_t      victim;
+						if (!e0.id || e0.map_generation != map_gen) {
+							victim = 0u;
+						} else if (!e1.id || e1.map_generation != map_gen) {
+							victim = 1u;
+						} else {
+							victim = m_cross_v2_lru[v2_set];
+						}
+						m_cross_v2_lru[v2_set] = static_cast<uint8_t>(victim ^ 1u);
+						centry                 = &m_cross_buffer_cache_v2[base + victim];
+						*centry                = {};
+						centry->address        = address;
+						centry->requested_size = requested_size;
+						centry->clamped_size   = clamped;
+						centry->id             = source.id;
+						centry->map_generation = map_gen;
+						centry->buffer_set     = buf_set;
+					}
+				}
+			}
+
+			vk::DescriptorBufferInfo info {};
+			uint32_t                 buffer_offset = 0;
+			bool                     rebind_hit    = false;
+			if (cross_v2 && source.size != 0) {
+				g_cross_buffer_cache_stats.rebind_total++;
+				if (written) {
+					g_cross_buffer_cache_stats.miss_written++;
+				} else if (centry != nullptr && centry->rebind_valid &&
+				           centry->map_generation == map_gen && centry->address == source.address &&
+				           centry->clamped_size == source.size && centry->id == source.id &&
+				           (centry->buffer_set == buf_set ||
+				            (buf_cache.IsBufferAlive(centry->id, centry->address, centry->clamped_size) &&
+				             ((centry->buffer_set = buf_set), true))) &&
+				           (!formatted || (centry->formatted_ok && centry->image_set == image_set))) {
+					if (buf_cache.KeepReadBinding(centry->id, centry->address, centry->clamped_size)) {
+						centry->lru_gc_tick = gc_tick;
+						rebind_hit          = true;
+						info                = centry->info;
+						buffer_offset       = centry->buffer_offset;
+						g_cross_buffer_cache_stats.rebind_hits++;
+					} else {
+						g_cross_buffer_cache_stats.miss_dirty++;
+					}
+				}
+			}
+
+			bool resolved_formatted_stable = rebind_hit && formatted;
+			if (!rebind_hit) {
+				auto runtime_resource = resource;
+				if (resource.descriptor_format == ShaderRecompiler::IR::GenericBufferFormat) {
+					runtime_resource.descriptor_format = RuntimeBufferFormat(snapshot, i);
+				}
+				info    = NativeStorageBuffer(m_context, source, runtime_resource, buffer_offset);
+				buf_set = buf_cache.BufferSetGeneration();
+				const bool cached_host =
+				    !written && source.size != 0 && info.buffer &&
+				    buf_cache.IsBufferHandle(source.id, info.buffer) &&
+				    (buffer_offset % sizeof(uint32_t) == 0);
+				resolved_formatted_stable = cached_host && formatted && buf_cache.LastNoImageStable();
+				if (cross_v2 && centry != nullptr && !written && source.size != 0) {
+					if (!cached_host) {
+						g_cross_buffer_cache_stats.miss_stream++;
+					} else if (centry->address == source.address &&
+					           centry->clamped_size == source.size && centry->id == source.id) {
+						centry->rebind_valid  = true;
+						centry->formatted_ok  = resolved_formatted_stable;
+						centry->image_set     = image_set;
+						centry->buffer_set    = buf_set;
+						centry->cpu_dirty_gen = 0;
+						centry->lru_gc_tick   = gc_tick;
+						centry->info          = info;
+						centry->buffer_offset = buffer_offset;
+					}
+				}
+			}
+
+			// Refresh & re-bake unchanged read-only template slots after map-gen, buf-alive
+			// (JoinBuffers), or formatted image_set bumps so subsequent hits return to the
+			// kept path instead of paying full resolve forever.
+			const bool can_rebake_vsharp =
+			    vsharp_eq && !written && source.id && source.size != 0 && info.buffer &&
+			    buf_cache.IsBufferHandle(source.id, info.buffer) &&
+			    (buffer_offset % sizeof(uint32_t) == 0) &&
+			    (!formatted || resolved_formatted_stable);
+			bool rebake_bytes = false;
+			if (can_rebake_vsharp) {
+				rebake_bytes = (info.buffer != tbuf.info.buffer || info.offset != tbuf.info.offset ||
+				                info.range != tbuf.info.range || buffer_offset != tbuf.buffer_offset);
+				tbuf.id            = source.id;
+				tbuf.address       = source.address;
+				tbuf.clamped_size  = source.size;
+				tbuf.flags        |= 0x08u;
+				tbuf.image_set     = image_set;
+				tbuf.buffer_set    = buf_set;
+				tbuf.map_gen       = map_gen;
+				tbuf.cpu_dirty_gen = 0;
+				tbuf.lru_gc_tick   = gc_tick;
+				tbuf.info          = info;
+				tbuf.buffer_offset = buffer_offset;
+			} else if (vsharp_eq && !written && source.size == 0 && tbuf.clamped_size == 0 &&
+			           (tbuf.flags & 0x08u) != 0) {
+				tbuf.map_gen = map_gen;
+			}
+			// Note: never mutate tbuf.id when !vsharp_eq (that would desync tbuf.id from
+			// tbuf.info/setN_bytes if the original vsharp returns after JoinBuffers).
+			// Moving V#s in new/joined buffers are handled directly by TryKeepReadAnyBuffer.
+
+			if (out_result != nullptr) [[unlikely]] {
+				out_result->dbg_buf[s][i] = (4u << 28u) | (uint32_t {tbuf.flags} << 20u) |
+				                            (uint32_t {tbuf.db_set & 0xfu} << 16u) | tbuf.db_offset;
+				out_result->verify_buf[s][i] = {source.address, source.size, info.range,
+				                                buffer_offset, 4u, tbuf.flags, tbuf.db_set,
+				                                tbuf.db_offset};
+			}
+
+			pack_memory_offset(i, buffer_offset);
+			if (check_async) [[unlikely]] {
+				scheduler.AsyncCheck(info.buffer, info.offset, info.range, written,
+				                     "template-binding");
+			}
+			if ((tbuf.flags & 0x10u) != 0) {
+				const auto     view = is_uniform ? UniformView(info) : info;
+				const uint64_t bkey =
+				    source.id ? (static_cast<uint64_t>(source.id.index) |
+				                 (static_cast<uint64_t>(source.id.generation) << 32u))
+				              : 0ull;
+				vk::DeviceAddress known_bda = 0;
+				if (view.buffer != nullptr && source.id &&
+				    buf_cache.IsBufferHandle(source.id, view.buffer)) {
+					const auto& b = buf_cache.GetBuffer(source.id);
+					if (b.HasDeviceAddress()) {
+						known_bda = b.BufferDeviceAddress();
+					}
+				}
+				EXIT_IF(view.buffer == nullptr && !graphics.hardware_storage_buffer_bounds);
+				uint8_t* dst = ensure_writable(tbuf.db_set) + tbuf.db_offset;
+				heap.FillBufferDescriptor(dst, tbuf.db_type, view.buffer, view.offset, view.range,
+				                          bkey, known_bda);
+				if (rebake_bytes) {
+					const size_t dsz = heap.DescriptorSize(tbuf.db_type);
+					uint8_t*     pbase =
+					    tbuf.db_set == 0 ? payload.set0_bytes.data() : payload.set1_bytes.data();
+					std::memcpy(pbase + tbuf.db_offset, dst, dsz);
+					payload_set_rebaked[tbuf.db_set] = true;
+				}
+				patched_buffers++;
+				if ((tbuf.flags & 0x20u) != 0) [[unlikely]] {
+					for (uint32_t ep = 0; ep < tstage.extra_patch_count; ep++) {
+						const auto& p = tstage.extra_patches[ep];
+						if (p.resource == i) {
+							const auto pview = p.is_uniform ? UniformView(info) : info;
+							EXIT_IF(pview.buffer == nullptr &&
+							        !graphics.hardware_storage_buffer_bounds);
+							uint8_t* pdst = ensure_writable(p.db_set) + p.db_offset;
+							heap.FillBufferDescriptor(pdst, p.db_type, pview.buffer, pview.offset,
+							                          pview.range, bkey, known_bda);
+							if (rebake_bytes) {
+								const size_t pdsz = heap.DescriptorSize(p.db_type);
+								uint8_t*     ppbase = p.db_set == 0 ? payload.set0_bytes.data()
+								                                    : payload.set1_bytes.data();
+								std::memcpy(ppbase + p.db_offset, pdst, pdsz);
+								payload_set_rebaked[p.db_set] = true;
+							}
+							patched_buffers++;
+						}
+					}
+				}
+			}
+		}
+
+		// Upload flattened SRT / shader_data buffer ONLY if the program actually binds them.
+		const bool verify_reuse_uploads = !emit_vulkan && s < verify_full_stages.size() &&
+		                                  verify_full_stages[s] != nullptr;
+		if (tstage.has_flattened_srt) {
+			vk::DescriptorBufferInfo srt_view {};
+			if (verify_reuse_uploads) {
+				const auto& full_srt = verify_full_stages[s]->runtime->resources->flattened_srt;
+				if (snapshot.flattened_srt != full_srt && out_result != nullptr &&
+				    !out_result->upload_content_diff) {
+					out_result->upload_content_diff = true;
+					out_result->upload_diff_tmpl    = snapshot.flattened_srt.size();
+					out_result->upload_diff_full    = full_srt.size();
+				}
+				srt_view = verify_full_stages[s]->flattened_srt;
+			} else {
+				srt_view = NativeUpload(m_context, snapshot.flattened_srt);
+			}
+			EXIT_IF(srt_view.buffer == nullptr);
+			heap.FillBufferDescriptor(ensure_writable(tstage.db_set) + tstage.srt_db_offset,
+			                          vk::DescriptorType::eStorageBuffer, srt_view.buffer,
+			                          srt_view.offset, srt_view.range);
+			patched_buffers++;
+		}
+		if (tstage.has_shader_data) {
+			vk::DescriptorBufferInfo sdata_view {};
+			if (verify_reuse_uploads) {
+				const auto& full_sdata = verify_full_stages[s]->shader_data;
+				if ((shader_data_span.size() != full_sdata.size() ||
+				     std::memcmp(shader_data_span.data(), full_sdata.data(),
+				                 shader_data_span.size() * sizeof(uint32_t)) != 0) &&
+				    out_result != nullptr && !out_result->upload_content_diff) {
+					out_result->upload_content_diff = true;
+					uint64_t     a                  = shader_data_span.size();
+					uint64_t     b                  = full_sdata.size();
+					const size_t n                  = std::min(shader_data_span.size(), full_sdata.size());
+					for (size_t k = 0; k < n; k++) {
+						if (shader_data_span[k] != full_sdata[k]) {
+							a = (uint64_t {k} << 32u) | shader_data_span[k];
+							b = (uint64_t {k} << 32u) | full_sdata[k];
+							break;
+						}
+					}
+					out_result->upload_diff_tmpl = a;
+					out_result->upload_diff_full = b;
+				}
+				sdata_view = verify_full_stages[s]->shader_data_buffer;
+			} else {
+				sdata_view = NativeUpload(m_context, shader_data_span);
+			}
+			EXIT_IF(sdata_view.buffer == nullptr);
+			heap.FillBufferDescriptor(ensure_writable(tstage.db_set) + tstage.sdata_db_offset,
+			                          vk::DescriptorType::eStorageBuffer, sdata_view.buffer,
+			                          sdata_view.offset, sdata_view.range);
+			patched_buffers++;
+		}
+
+		// Keep Image::Transit side effects for every sampled texture and patch descriptor bytes
+		// if the resulting layout differs from the template's baked layout (critical on AMD!).
+		static const bool sample_general = [] {
+			const char* value = KYTY_GETENV("KYTY_SAMPLE_GENERAL");
+			return value != nullptr && value[0] == '1';
+		}();
+		static const bool sample_general_ab = AbSelected("samplegeneral");
+		for (uint32_t i = 0; i < tstage.image_count; i++) {
+			const auto& timg  = tstage.images[i];
+			auto&       image = tex_cache.GetImage(timg.bound_id);
+			if (emit_vulkan) {
+				vk::ImageLayout                      dst_layout = vk::ImageLayout::eGeneral;
+				std::optional<ImageSubresourceRange> dst_range  = timg.range;
+				if ((timg.flags & 0x01u) != 0 || image.info.data.Empty()) {
+					dst_layout = vk::ImageLayout::eGeneral;
+				} else if (image.binding.force_general && !image.info.IsDepth()) {
+					dst_layout = vk::ImageLayout::eGeneral;
+					dst_range  = std::nullopt;
+				} else {
+					const bool general = sample_general && !image.info.IsDepth() &&
+					                     image.backing.state.layout == vk::ImageLayout::eGeneral &&
+					                     image.backing.subresource_states.empty() &&
+					                     !(sample_general_ab && AbFeatureOff());
+					dst_layout = general                ? vk::ImageLayout::eGeneral
+					             : image.info.IsDepth() ? vk::ImageLayout::eDepthStencilReadOnlyOptimal
+					                                    : vk::ImageLayout::eShaderReadOnlyOptimal;
+				}
+				if (image.NeedsTransit(dst_layout, vk::AccessFlagBits2::eShaderRead, dst_range)) {
+					scheduler.EndRendering();
+					image.Transit(dst_layout, vk::AccessFlagBits2::eShaderRead, dst_range,
+					              vk_buffer);
+				}
+			}
+			const auto cur_layout = image.backing.state.layout;
+			if (out_result != nullptr) {
+				out_result->image_layouts[s][i] = cur_layout;
+			}
+			if (cur_layout != timg.layout && (timg.flags & 0x08u) != 0) {
+				const uint64_t img_key =
+				    timg.bound_id ? (static_cast<uint64_t>(timg.bound_id.index) |
+				                     (static_cast<uint64_t>(timg.bound_id.generation) << 32u))
+				                  : 0ull;
+				heap.FillImageDescriptor(ensure_writable(timg.db_set) + timg.db_offset,
+				                         timg.db_type, img_key, timg.view, cur_layout);
+				patched_images++;
+			}
+		}
+
+		if (layout.UsesPushData()) {
+			std::ranges::copy(shader_data_span, push_data.dwords.begin() + layout.push_data_start_dword);
+			has_push_data = true;
+		}
+	}
+
+	if (payload_set_rebaked[0] && payload.set0_aligned != 0) [[unlikely]] {
+		payload.set0_hash = DescriptorHeap::HashDescriptorBlock(
+		    pipeline.descriptor_set_layout,
+		    std::span<const uint8_t> {payload.set0_bytes.data(), payload.set0_size});
+	}
+	if (payload_set_rebaked[1] && payload.set1_aligned != 0) [[unlikely]] {
+		payload.set1_hash = DescriptorHeap::HashDescriptorBlock(
+		    pipeline.pixel_set_layout,
+		    std::span<const uint8_t> {payload.set1_bytes.data(), payload.set1_size});
+	}
+
+	if (out_stats != nullptr) {
+		out_stats->patched_buffers = patched_buffers;
+		out_stats->patched_images  = patched_images;
+	}
+	if (out_result != nullptr) [[unlikely]] {
+		out_result->set0_size       = payload.set0_size;
+		out_result->set1_size       = payload.set1_size;
+		out_result->patched_buffers = patched_buffers;
+		out_result->patched_images  = patched_images;
+		if (payload.set0_size != 0) {
+			const uint8_t* src0 = set_dirty[0] ? set0_work.data() : payload.set0_bytes.data();
+			std::memcpy(out_result->set0_bytes.data(), src0, payload.set0_size);
+		}
+		if (payload.set1_size != 0) {
+			const uint8_t* src1 = set_dirty[1] ? set1_work.data() : payload.set1_bytes.data();
+			std::memcpy(out_result->set1_bytes.data(), src1, payload.set1_size);
+		}
+	}
+	if (!emit_vulkan) {
+		return;
+	}
+
+	if (has_push_data && pipeline.push_constant_stages) {
+		push_stages = pipeline.push_constant_stages;
+	}
+	const auto                    consume_tick = scheduler.CurrentTick();
+	const bool                    verify_db    = DescriptorHeap::VerifyDescriptorBufferEnabled();
+	std::array<vk::DeviceSize, 3> offsets {0, 0, 0};
+	std::array<uint32_t, 3>       indices {0, 0, 0};
+	if (payload.set0_aligned != 0) {
+		const uint8_t* src0 = set_dirty[0] ? set0_work.data() : payload.set0_bytes.data();
+		offsets[0] = heap.CommitDescriptorBlock(
+		    pipeline.descriptor_set_layout, std::span<const uint8_t> {src0, payload.set0_size},
+		    payload.set0_aligned, consume_tick, set_dirty[0] ? nullptr : &payload.set0_hash);
+	}
+	if (payload.set1_aligned != 0) {
+		const uint8_t* src1 = set_dirty[1] ? set1_work.data() : payload.set1_bytes.data();
+		offsets[1] = heap.CommitDescriptorBlock(
+		    pipeline.pixel_set_layout, std::span<const uint8_t> {src1, payload.set1_size},
+		    payload.set1_aligned, consume_tick, set_dirty[1] ? nullptr : &payload.set1_hash);
+	}
+	const uint32_t set_count = payload.set1_aligned != 0   ? 2u
+	                           : payload.set0_aligned != 0 ? 1u
+	                                                       : 0u;
+
+	auto&      gs            = buffer.GetGraphicsState();
+	const auto raw_cmd       = static_cast<VkCommandBuffer>(vk_buffer);
+	const auto raw_lay       = static_cast<VkPipelineLayout>(pipeline.pipeline_layout);
+	const auto ring_gen      = heap.DescriptorBufferGeneration();
+	const auto bindless_addr = graphics.bindless_descriptor_buffer_address;
+	const bool need_bind_bufs =
+	    gs.db_bound_cmd != raw_cmd || gs.db_bound_generation != ring_gen ||
+	    gs.db_bound_bindless != bindless_addr;
+	uint32_t                                          bind_buf_count = 0;
+	std::array<vk::DescriptorBufferBindingInfoEXT, 2> buf_infos {};
+	if (need_bind_bufs) {
+		constexpr auto kDbUsage = vk::BufferUsageFlagBits::eResourceDescriptorBufferEXT |
+		                          vk::BufferUsageFlagBits::eSamplerDescriptorBufferEXT;
+		buf_infos[0].address = heap.DescriptorBufferAddress();
+		buf_infos[0].usage   = kDbUsage;
+		bind_buf_count       = 1u;
+		if (bindless_addr != 0) {
+			buf_infos[1].address = bindless_addr;
+			buf_infos[1].usage   = kDbUsage;
+			bind_buf_count       = 2u;
+		}
+		gs.db_bound_cmd        = raw_cmd;
+		gs.db_bound_generation = ring_gen;
+		gs.db_bound_bindless   = bindless_addr;
+		gs.db_gfx_layout       = VK_NULL_HANDLE;
+		gs.db_cmp_layout       = VK_NULL_HANDLE;
+	}
+
+	bool emit_offsets = set_count != 0;
+	if (emit_offsets) {
+		const bool same = !need_bind_bufs && !verify_db && gs.db_gfx_layout == raw_lay &&
+		                  gs.db_gfx_set_count == set_count &&
+		                  std::equal(indices.begin(), indices.begin() + set_count,
+		                             gs.db_gfx_indices.begin()) &&
+		                  std::equal(offsets.begin(), offsets.begin() + set_count,
+		                             gs.db_gfx_offsets.begin());
+		if (same) {
+			emit_offsets = false;
+			heap.NoteOffsetBindSkipped();
+		} else {
+			gs.db_gfx_layout    = raw_lay;
+			gs.db_gfx_set_count = set_count;
+			gs.db_gfx_indices   = indices;
+			gs.db_gfx_offsets   = offsets;
+			heap.NoteOffsetBindEmitted();
+		}
+	}
+
+	EmitDescriptorBufferBindings(vk_buffer, vk::PipelineBindPoint::eGraphics,
+	                             pipeline.pipeline_layout,
+	                             has_push_data ? push_stages : vk::ShaderStageFlags {}, push_data,
+	                             bind_buf_count, buf_infos, emit_offsets, set_count, indices,
+	                             offsets);
+	heap.MaybePrintDescriptorBufferStats();
 }
 
 } // namespace Libs::Graphics

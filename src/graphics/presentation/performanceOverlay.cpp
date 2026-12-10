@@ -494,6 +494,16 @@ void DrawHeader(const Snapshot& shown, float big_size, float right, float scale)
 	} else {
 		ImGui::TextDisabled("Waiting for frames");
 	}
+	// Frame generation: the frames shown next to the game's own (real) frame rate above.
+	if (const uint32_t kind = g_hud.fg_kind.load(std::memory_order_relaxed); kind != 0) {
+		const char*    name      = kind == 1 ? "AMD" : "NVIDIA";
+		const uint32_t shown_x10 = g_hud.fg_shown_x10.load(std::memory_order_relaxed);
+		if (shown_x10 != 0) {
+			ImGui::TextColored(Color(VALUE), "Frame gen %s: %.0f shown (%.0f real)", name, shown_x10 / 10.0, shown.fps);
+		} else {
+			ImGui::TextColored(Color(BAD), "Frame gen %s: not running (see the play log)", name);
+		}
+	}
 	(void)line_height;
 	(void)right;
 }

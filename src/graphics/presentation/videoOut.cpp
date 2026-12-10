@@ -32,6 +32,10 @@ void DebugRegisterDumpAddress(uint64_t address);
 void DebugNoteFlipAddress(uint64_t address);
 } // namespace Libs::Graphics
 
+namespace Libs::Controller {
+uint64_t LastPadReadNs() noexcept;
+} // namespace Libs::Controller
+
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -228,6 +232,7 @@ public:
 	void Prepare(uint64_t request_id, Graphics::CommandBuffer& buffer);
 	void Complete(uint64_t request_id);
 	void WaitForSubmitSlot(VideoOutConfig& cfg);
+	void WaitForFramesAhead(VideoOutConfig& cfg, uint32_t max_frames_ahead);
 	bool Flip(uint32_t micros, bool ignore_flip_rate = false);
 	bool IsFlipReady();
 	void GetFlipStatus(VideoOutConfig& cfg, VideoOutFlipStatus& out);
@@ -249,6 +254,12 @@ private:
 		RequestState                state;
 		Graphics::Presenter::Frame* frame;
 		bool                        premultiplied_alpha;
+		// KYTY_DEBUG_LATENCY=1 timestamps (steady_clock ns) and guest frames queued ahead.
+		uint64_t                    pad_read_ns;
+		uint64_t                    submit_ns;
+		uint64_t                    gpu_thread_ns;
+		uint64_t                    gpu_done_ns;
+		uint32_t                    queued_ahead;
 	};
 
 	Graphics::Presenter& m_presenter;
@@ -256,6 +267,7 @@ private:
 	Common::CondVar      m_submit_cond_var;
 	Common::CondVar      m_submit_slot_cond_var;
 	Common::CondVar      m_done_cond_var;
+	Common::CondVar      m_frames_ahead_cond_var;
 	std::list<Request>   m_requests;
 	std::list<Request>   m_cpu_requests;
 	std::list<Request>   m_cancelled_requests;
@@ -987,6 +999,37 @@ void VideoOutDriver::Impl::PresentThread(std::stop_token token) {
 	}
 }
 
+// KYTY_DEBUG_LATENCY=1: per-frame stage timestamps and guest frames queued ahead of Thread_Gpu,
+// reported every 5 s as p50/p95/max.
+static bool DebugLatencyEnabled() noexcept {
+	static const bool enabled = [] {
+		const char* value = KYTY_GETENV("KYTY_DEBUG_LATENCY");
+		return value != nullptr && std::string_view(value) != "0";
+	}();
+	return enabled;
+}
+
+// KYTY_MAX_FRAMES_AHEAD=N (default 0 = off): block guest SubmitFlip after enqueuing the flip
+// while >= N of its frames remain unprocessed by Thread_Gpu / the GPU (N=1 = lowest latency).
+static uint32_t MaxFramesAhead() noexcept {
+	static const uint32_t max_frames = [] {
+		const char* value = KYTY_GETENV("KYTY_MAX_FRAMES_AHEAD");
+		if (value == nullptr || *value == '\0') {
+			return 0u;
+		}
+		const int parsed = std::atoi(value);
+		return parsed > 0 ? static_cast<uint32_t>(parsed) : 0u;
+	}();
+	return max_frames;
+}
+
+static uint64_t LatencyNowNs() noexcept {
+	return static_cast<uint64_t>(
+	    std::chrono::duration_cast<std::chrono::nanoseconds>(
+	        std::chrono::steady_clock::now().time_since_epoch())
+	        .count());
+}
+
 bool FlipQueue::Reserve(VideoOutConfig& cfg, int index, int64_t flip_arg, FlipRequestSource source,
                         uint64_t& request_id) {
 	Common::LockGuard lock(m_mutex);
@@ -1029,6 +1072,17 @@ bool FlipQueue::Reserve(VideoOutConfig& cfg, int index, int64_t flip_arg, FlipRe
 	r.submit_ptc = LibKernel::KernelGetProcessTimeCounter();
 	r.source     = source;
 	r.state      = RequestState::Reserved;
+	if (DebugLatencyEnabled() && source == FlipRequestSource::Cpu && cfg.master == nullptr) [[unlikely]] {
+		r.pad_read_ns = Libs::Controller::LastPadReadNs();
+		r.submit_ns   = LatencyNowNs();
+		uint32_t queued = 0;
+		for (const auto& req: m_cpu_requests) {
+			if (req.group == req.id) {
+				queued++;
+			}
+		}
+		r.queued_ahead = queued;
+	}
 	if (cfg.slave_count != 0) {
 		for (auto* queue: {&m_requests, &m_cpu_requests}) {
 			for (auto& slave: *queue) {
@@ -1091,6 +1145,7 @@ void FlipQueue::Cancel(VideoOutConfig& cfg) {
 		}
 	}
 	m_done_cond_var.SignalAll();
+	m_frames_ahead_cond_var.SignalAll();
 	m_submit_slot_cond_var.SignalAll();
 	m_submit_cond_var.SignalAll();
 	m_mutex.Unlock();
@@ -1131,6 +1186,9 @@ void FlipQueue::Prepare(uint64_t request_id, Graphics::CommandBuffer& buffer) {
 			EXIT("cannot prepare video-out request id=%" PRIu64 "\n", request_id);
 		}
 		request->state = RequestState::Recording;
+		if (DebugLatencyEnabled() && request->submit_ns != 0) [[unlikely]] {
+			request->gpu_thread_ns = LatencyNowNs();
+		}
 		cfg            = request->cfg;
 		generation     = request->generation;
 		index          = request->index;
@@ -1225,7 +1283,11 @@ void FlipQueue::Complete(uint64_t request_id) {
 			EXIT("completed GPU flip has no prepared recording, id=%" PRIu64 "\n", request_id);
 		}
 		request->state = RequestState::Ready;
+		if (DebugLatencyEnabled() && request->submit_ns != 0) [[unlikely]] {
+			request->gpu_done_ns = LatencyNowNs();
+		}
 		m_submit_cond_var.Signal();
+		m_frames_ahead_cond_var.SignalAll();
 		m_mutex.Unlock();
 		return;
 	}
@@ -1238,6 +1300,7 @@ void FlipQueue::Complete(uint64_t request_id) {
 	auto* frame = cancelled->frame;
 	m_cancelled_requests.erase(cancelled);
 	m_done_cond_var.SignalAll();
+	m_frames_ahead_cond_var.SignalAll();
 	m_mutex.Unlock();
 	if (frame != nullptr) {
 		m_presenter.Discard(*frame);
@@ -1254,6 +1317,43 @@ void FlipQueue::WaitForSubmitSlot(VideoOutConfig& cfg) {
 			EXIT("video-out queue is saturated by CPU flips queued behind the current EOP\n");
 		}
 		m_submit_slot_cond_var.Wait(&m_mutex);
+	}
+}
+
+void FlipQueue::WaitForFramesAhead(VideoOutConfig& cfg, uint32_t max_frames_ahead) {
+	if (max_frames_ahead == 0) {
+		return;
+	}
+	auto&          gpu     = m_presenter.Renderer().GetGpu();
+	// Safety cap: never block forever if a game writes a CPU-polled WAIT_REG_MEM label
+	// after SubmitFlip returns. Exceeds observed shader-compile hitches (~1.5 s).
+	constexpr auto MaxWait = std::chrono::milliseconds(2000);
+	const auto     start   = std::chrono::steady_clock::now();
+
+	for (;;) {
+		if (gpu.IsStopping()) {
+			return;
+		}
+		Common::LockGuard lock(m_mutex);
+		uint32_t          unprocessed = 0;
+		for (const auto& r: m_cpu_requests) {
+			if (r.cfg == &cfg && r.group == r.id) {
+				unprocessed++;
+			}
+		}
+		for (const auto& r: m_requests) {
+			if (r.cfg == &cfg && r.group == r.id &&
+			    (r.state == RequestState::Reserved || r.state == RequestState::Recording)) {
+				unprocessed++;
+			}
+		}
+		if (unprocessed < max_frames_ahead) {
+			return;
+		}
+		if (std::chrono::steady_clock::now() - start >= MaxWait) {
+			return;
+		}
+		m_frames_ahead_cond_var.WaitFor(&m_mutex, 50000);
 	}
 }
 
@@ -1299,6 +1399,74 @@ static void DebugPacing() {
 		std::fflush(stdout);
 		count = 0;
 	}
+}
+
+static void DebugLatencyRecord(uint64_t pad_read_ns, uint64_t submit_ns, uint64_t gpu_thread_ns,
+                               uint64_t gpu_done_ns, uint64_t present_ns, uint32_t queued_ahead) {
+	static std::vector<double>   pad_to_submit;
+	static std::vector<double>   submit_to_gpu;
+	static std::vector<double>   gpu_to_done;
+	static std::vector<double>   done_to_present;
+	static std::vector<double>   pad_to_present;
+	static std::vector<uint32_t> queued;
+	static bool                  started      = false;
+	static auto                  window_start = std::chrono::steady_clock::now();
+
+	const auto now = std::chrono::steady_clock::now();
+	if (!started) {
+		window_start = now;
+		started      = true;
+	}
+	auto to_ms = [](uint64_t a, uint64_t b) {
+		return b >= a ? static_cast<double>(b - a) * 1e-6 : 0.0;
+	};
+	if (pad_read_ns != 0 && pad_read_ns <= submit_ns) {
+		pad_to_submit.push_back(to_ms(pad_read_ns, submit_ns));
+		pad_to_present.push_back(to_ms(pad_read_ns, present_ns));
+	}
+	if (gpu_thread_ns != 0) {
+		submit_to_gpu.push_back(to_ms(submit_ns, gpu_thread_ns));
+	}
+	if (gpu_thread_ns != 0 && gpu_done_ns != 0) {
+		gpu_to_done.push_back(to_ms(gpu_thread_ns, gpu_done_ns));
+	}
+	if (gpu_done_ns != 0) {
+		done_to_present.push_back(to_ms(gpu_done_ns, present_ns));
+	}
+	queued.push_back(queued_ahead);
+
+	const double elapsed_s = std::chrono::duration<double>(now - window_start).count();
+	if (elapsed_s < 5.0 || queued.empty()) {
+		return;
+	}
+	auto fmt_stage = [](std::vector<double>& v) -> std::string {
+		if (v.empty()) {
+			return "n/a";
+		}
+		std::sort(v.begin(), v.end());
+		const size_t n   = v.size();
+		const double p50 = v[(n - 1) * 50 / 100];
+		const double p95 = v[(n - 1) * 95 / 100];
+		const double mx  = v.back();
+		return fmt::format("{:.1f}/{:.1f}/{:.1f}ms", p50, p95, mx);
+	};
+	std::sort(queued.begin(), queued.end());
+	const uint32_t q_p50 = queued[(queued.size() - 1) * 50 / 100];
+	const uint32_t q_max = queued.back();
+	std::printf(
+	    "latency (%.1fs, n=%zu): pad->submit %s | submit->gpu %s | gpu->done %s | "
+	    "done->present %s | pad->present %s | queued p50=%u max=%u\n",
+	    elapsed_s, queued.size(), fmt_stage(pad_to_submit).c_str(),
+	    fmt_stage(submit_to_gpu).c_str(), fmt_stage(gpu_to_done).c_str(),
+	    fmt_stage(done_to_present).c_str(), fmt_stage(pad_to_present).c_str(), q_p50, q_max);
+	std::fflush(stdout);
+	pad_to_submit.clear();
+	submit_to_gpu.clear();
+	gpu_to_done.clear();
+	done_to_present.clear();
+	pad_to_present.clear();
+	queued.clear();
+	window_start = now;
 }
 
 // True when the oldest flip group has every frame recorded and could be presented now.
@@ -1368,6 +1536,17 @@ bool FlipQueue::Flip(uint32_t micros, bool ignore_flip_rate) {
 	}
 	if (due) {
 		m_presenter.Present(std::span(layers.data(), count));
+		if (DebugLatencyEnabled()) [[unlikely]] {
+			const uint64_t present_ns = LatencyNowNs();
+			for (size_t i = 0; i < count; i++) {
+				if (requests[i].id == group && requests[i].submit_ns != 0) {
+					DebugLatencyRecord(requests[i].pad_read_ns, requests[i].submit_ns,
+					                   requests[i].gpu_thread_ns, requests[i].gpu_done_ns,
+					                   present_ns, requests[i].queued_ahead);
+					break;
+				}
+			}
+		}
 		DebugPacing();
 		Graphics::PerformanceOverlayRecordFlip(requests[0].cfg->width, requests[0].cfg->height);
 	}
@@ -1740,6 +1919,11 @@ KYTY_SYSV_ABI int VideoOutSubmitFlip(int handle, int index, int flip_mode, int64
 		return result;
 	}
 	g_video_out_driver->SubmitFlipPreparation(request_id);
+	if (const uint32_t max_frames = MaxFramesAhead(); max_frames != 0) [[unlikely]] {
+		if (auto* cfg = DriverState().Get(handle); cfg != nullptr) {
+			DriverState().GetFlipQueue().WaitForFramesAhead(*cfg, max_frames);
+		}
+	}
 
 	return OK;
 }

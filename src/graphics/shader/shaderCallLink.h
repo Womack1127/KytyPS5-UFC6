@@ -13,6 +13,9 @@
 // have named so far and runs a copy of it; an unknown target returns at once, as
 // KYTY_PRO_SWAPPC_SKIP does. Needs KYTY_PRO_SWAPPC_SKIP=1 for the calls it cannot follow
 // (d0f76103's pc 0x3e8), which the decoder rejects otherwise.
+// KYTY_SWAPPC_LINK_STABLE=1: dispatches by matching the target function's code words at run time
+// instead of absolute guest address literals, deduplicated and sorted by body content so the linked
+// SPIR-V and pipeline cache key stay identical across sessions.
 namespace Libs::Graphics::ShaderCallLink {
 
 struct Site {
@@ -24,8 +27,9 @@ struct Site {
 };
 
 struct Function {
-	uint64_t              target = 0;
-	std::vector<uint32_t> body; // without its return
+	uint64_t              target      = 0;
+	std::vector<uint32_t> body;       // without its return
+	uint32_t              return_word = 0; // terminating s_setpc_b64 / s_swappc_b64 null
 };
 
 // Call sites of the program in `code` the linker can follow; `code_words` is where decoding ends.
@@ -34,11 +38,18 @@ std::vector<Site> FindSites(std::span<const uint32_t> code, uint32_t user_data_c
 // The body of a leaf function at `code` returning through `return_reg`, or false when it is not
 // a straight leaf (a branch, a nested call, a write to the return pair, too long).
 bool ReadLeaf(std::span<const uint32_t> code, uint32_t return_reg, std::vector<uint32_t>& body);
+bool ReadLeaf(std::span<const uint32_t> code, uint32_t return_reg, std::vector<uint32_t>& body,
+              uint32_t& return_word);
 // The program with each site's call replaced by a jump into its stub; `functions[i]` belongs to
 // `sites[i]`.
 std::vector<uint32_t> Build(std::span<const uint32_t> code, uint32_t code_words,
                             std::span<const Site> sites,
                             std::span<const std::vector<Function>> functions);
+// Address-independent variant of Build: matches each target's code words at run time instead of
+// comparing against absolute guest address literals.
+std::vector<uint32_t> BuildStable(std::span<const uint32_t> code, uint32_t code_words,
+                                  std::span<const Site> sites,
+                                  std::span<const std::vector<Function>> functions);
 
 // Points `linked` at the linked program of `params` when the shader has linkable calls and the
 // switch is on; the linked code lives as long as the process.
