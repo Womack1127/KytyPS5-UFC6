@@ -57,6 +57,16 @@ static const Cheat CHEATS[] = {
         { 0x5A9A270ULL, "0000000000c3ccccccccccccccccccccf0ff4708c3cccccccccccccccccccccc554889e55350f0ff4f080f94c3750eb801000000874708488b07ff501089d84883c4085b5dc3cccccccccccccccccccc0f0bcccccccccccccccccccccccccccc0f0bcccccccccccccccccccccccccccc", "0000000000c3488b35733f9b05eb06ccf0ff4708c34885f67448488b7660eb26554889e55350f0ff4f080f94c3750eb801000000874708488b07ff501089d84883c4085b5dc30fb74e1c85c97414eb020f0b6a015a89540e0489540e08eb03cc0f0b488b77600fb7561ce9d1ecffffcc", "", 89, -1, 1 },
         { 0x5A98FA8ULL, "488b77600fb7561c4801d64885d2480f44f24801f0c3cccc554889e541565349", "e9c91200009090904801d64885d2480f44f24801f0c3cccc554889e541565349", "", -1, -1, 0 },
     } },
+    { "gpp_unlock", L"Unlock all gear, emotes and taunts", L"Every lockable customization item, emote and taunt counts as owned.", 2, 0, 0, 1, 0x00000000U, 0x00000000U, 0x0ULL, {
+        { 0x5ED4E80ULL, "554889e54157415641554154534883ec284c8b251834e6034889fb498b042448", "48c707000000004889f8c354534883ec284c8b251834e6034889fb498b042448", "", -1, -1, 0 },
+    } },
+    { "embargo", L"Show embargoed fighters", L"Fighters held back for later release appear in fighter select.", 2, 0, 0, 2, 0x00000000U, 0x00000000U, 0x0ULL, {
+        { 0x5F0F535ULL, "84c07427e9520300004983c714418b07488b8590feffff488b78184885ff75ab", "84c0eb27e9520300004983c714418b07488b8590feffff488b78184885ff75ab", "", -1, -1, 0 },
+        { 0x5F0FC32ULL, "89c3eb0c662e0f1f84000000000031db488b8558ffffff488b7808488b07ff50", "31dbeb0c662e0f1f84000000000031db488b8558ffffff488b7808488b07ff50", "", -1, -1, 0 },
+    } },
+    { "pride_modes", L"PRIDE match types", L"Adds PRIDE, Vale Tudo and Kickboxing to the match type setting.", 2, 0, 0, 1, 0x00000000U, 0x00000000U, 0x0ULL, {
+        { 0x5E72190ULL, "488b47104863d6488b4810488b4018480fbf094801ca833c90000f95c0c3cccc", "b001c3104863d6488b4810488b4018480fbf094801ca833c90000f95c0c3cccc", "", -1, -1, 0 },
+    } },
 };
 static const char *const LEGACY_BITS[] = { "weekly_points", "peak_fitness", "top_rating", "free_attributes", "free_skills", "fans_x10", "camp_hype_x5", "move_xp", "hype100", "money", "stamina" };
 #define NMOVES 195

@@ -1889,6 +1889,121 @@ uint64_t LastPadReadNs() noexcept {
 	return g_last_pad_read_ns.load(std::memory_order_acquire);
 }
 
+// KYTY_PAD_RECORD=<file>: writes the first player's buttons and sticks whenever they change, one line
+// "<ms of process time> <buttons hex> <6 axes>". KYTY_PAD_PLAY=<file>: plays such a file back in place
+// of the first player's pad (reported connected), for repeatable hands-free runs (lab bench).
+// ponytail: keyed on process time, so a load much longer than in the recording shifts later presses;
+// record with slack after each load. Sync on a game event if that bites.
+namespace PadScript {
+
+struct Event {
+	uint64_t ms      = 0;
+	uint32_t buttons = 0;
+	int      axes[static_cast<int>(Axis::AxisMax)] = {128, 128, 128, 128, 0, 0};
+};
+
+std::mutex g_mutex;
+
+const char* Path(const char* name) {
+	const char* text = KYTY_GETENV(name);
+	return text != nullptr && text[0] != '\0' ? text : nullptr;
+}
+
+const char* RecordPath() {
+	static const char* path = Path("KYTY_PAD_RECORD");
+	return path;
+}
+
+const char* PlayPath() {
+	static const char* path = Path("KYTY_PAD_PLAY");
+	return path;
+}
+
+uint64_t NowMs() {
+	return LibKernel::KernelGetProcessTime() / 1000u;
+}
+
+void Record(const ControllerState& state) {
+	static FILE*  file = nullptr;
+	static Event  last {UINT64_MAX, UINT32_MAX};
+	std::scoped_lock lock(g_mutex);
+	if (file == nullptr) {
+		file = std::fopen(RecordPath(), "w");
+		if (file == nullptr) {
+			return;
+		}
+		std::printf("pad-record: writing %s\n", RecordPath());
+	}
+	if (last.buttons == state.buttons &&
+	    std::equal(std::begin(last.axes), std::end(last.axes), std::begin(state.axes))) {
+		return;
+	}
+	last.buttons = state.buttons;
+	std::copy(std::begin(state.axes), std::end(state.axes), std::begin(last.axes));
+	std::fprintf(file, "%llu %x", static_cast<unsigned long long>(NowMs()), state.buttons);
+	for (const int axis: state.axes) {
+		std::fprintf(file, " %d", axis);
+	}
+	std::fprintf(file, "\n");
+	std::fflush(file);
+}
+
+void Play(ControllerState* state) {
+	static std::vector<Event> events;
+	static size_t             next   = 0;
+	static bool               loaded = false;
+	static Event              current;
+	static uint64_t           time   = 0;
+	std::scoped_lock lock(g_mutex);
+	if (!loaded) {
+		loaded = true;
+		if (FILE* file = std::fopen(PlayPath(), "r"); file != nullptr) {
+			Event              e;
+			unsigned long long ms = 0;
+			while (std::fscanf(file, "%llu %x %d %d %d %d %d %d", &ms, &e.buttons, &e.axes[0], &e.axes[1],
+			                   &e.axes[2], &e.axes[3], &e.axes[4], &e.axes[5]) == 8) {
+				e.ms = ms;
+				events.push_back(e);
+			}
+			std::fclose(file);
+		}
+		std::printf("pad-play: %zu events from %s\n", events.size(), PlayPath());
+		std::fflush(stdout);
+	}
+	const auto now = NowMs();
+	while (next < events.size() && events[next].ms <= now) {
+		current = events[next++];
+		time    = LibKernel::KernelGetProcessTime();
+		if (next == events.size()) {
+			std::printf("pad-play: done at %llu ms\n", static_cast<unsigned long long>(now));
+			std::fflush(stdout);
+		}
+	}
+	state->buttons = current.buttons;
+	std::copy(std::begin(current.axes), std::end(current.axes), std::begin(state->axes));
+	state->time = time != 0 ? time : state->time;
+}
+
+// The first player's states as the game reads them: replaced while playing, written while recording.
+void Apply(int handle, ControllerState* states, int count, bool* connected, int* connected_count) {
+	if (handle != PAD_HANDLE) {
+		return;
+	}
+	if (PlayPath() != nullptr) [[unlikely]] {
+		*connected       = true;
+		*connected_count = std::max(*connected_count, 1);
+		for (int i = 0; i < count; i++) {
+			Play(&states[i]);
+		}
+	} else if (RecordPath() != nullptr) [[unlikely]] {
+		for (int i = 0; i < count; i++) {
+			Record(states[i]);
+		}
+	}
+}
+
+} // namespace PadScript
+
 int KYTY_SYSV_ABI PadReadState(int handle, PadData* data) {
 	PRINT_NAME();
 
@@ -1904,6 +2019,7 @@ int KYTY_SYSV_ABI PadReadState(int handle, PadData* data) {
 	ControllerState state;
 
 	ForHandle(handle)->ReadState(&state, &connected, &connected_count);
+	PadScript::Apply(handle, &state, 1, &connected, &connected_count);
 
 	pad_fill_data(data, state, connected, connected_count, handle == PAD_HANDLE ? 0 : 1);
 	if (DebugLatencyEnabled()) [[unlikely]] {
@@ -1939,6 +2055,7 @@ int KYTY_SYSV_ABI PadRead(int handle, PadData* data, int num) {
 		}
 		ret_num = 1;
 	}
+	PadScript::Apply(handle, states, ret_num, &connected, &connected_count);
 
 	for (int i = 0; i < ret_num; i++) {
 		pad_fill_data(&data[i], states[i], connected, connected_count, handle == PAD_HANDLE ? 0 : 1);

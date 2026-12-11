@@ -1078,8 +1078,9 @@ int LaunchStart(const int *v, const LaunchConfig *cfg, wchar_t *msg, int n)
         L"KYTY_THREADCOUNT_BATCH", L"KYTY_THREADCOUNT_BATCH_TRUST_CHAIN", L"KYTY_CROSS_BUFFER_CACHE",
         L"KYTY_REFRESH_FAST", L"KYTY_SAMPLER_GROUP", L"KYTY_STAGE_RECORD_FAST",
         /* OPT3 (Play-c29 test default since 12-08). Replay 31.4 vs 28.7-30.0 fps.
-           KYTY_CROSS_BUFFER_CACHE_V2 left out: it turns the menu highlight bar black (bisect 12-08). */
-        L"KYTY_VB_IB_CACHE_V2", L"KYTY_STATS_THROTTLE",
+           KYTY_CROSS_BUFFER_CACHE_V2: the 12-08 black menu bar came from its CPU-dirty rebind shortcut,
+           removed by cloud-31f; menu bar white with it on (the user 12-11), replay verify-diff 0. */
+        L"KYTY_CROSS_BUFFER_CACHE_V2", L"KYTY_VB_IB_CACHE_V2", L"KYTY_STATS_THROTTLE",
         L"KYTY_DEPTH_STENCIL_REUSE", L"KYTY_SAMPLE_DEPTH_CLEAN", L"KYTY_DEPTH_EPOCH_EXACT",
         L"KYTY_TRANSIT_INLINE" };
     for (int i = 0; i < (int)(sizeof ON / sizeof ON[0]); i++) Env(ON[i], L"1");
@@ -1094,6 +1095,25 @@ int LaunchStart(const int *v, const LaunchConfig *cfg, wchar_t *msg, int n)
     JoinPath(shaderMap, MAX_PATH, cfg->runDir, L"shader_map.json");
     Env(L"KYTY_SHADER_MAP", PathExists(shaderMap) ? shaderMap : NULL);
     Env(L"KYTY_SHADER_MAP_ROOT", cfg->gameDir[0] ? cfg->gameDir : NULL);   /* /app0 is not mounted yet at that point */
+
+    /* Test hook for switch bisects: <runDir>\launcher-env.txt, one KYTY_NAME=value per line (# = comment,
+       empty value = unset), applied after everything above. */
+    wchar_t envFile[MAX_PATH];
+    JoinPath(envFile, MAX_PATH, cfg->runDir, L"launcher-env.txt");
+    FILE *ef = _wfopen(envFile, L"rt");
+    if (ef) {
+        char line[512];
+        while (fgets(line, sizeof line, ef)) {
+            line[strcspn(line, "\r\n")] = 0;
+            char *eq = strchr(line, '=');
+            if (!eq || line[0] == '#') continue;
+            *eq = 0;
+            wchar_t wn[128], wv[384];
+            if (!MultiByteToWideChar(CP_UTF8, 0, line, -1, wn, 128) || !MultiByteToWideChar(CP_UTF8, 0, eq + 1, -1, wv, 384)) continue;
+            Env(wn, wv[0] ? wv : NULL);
+        }
+        fclose(ef);
+    }
 
     SYSTEMTIME t; GetLocalTime(&t);
     wchar_t stamp[32], pretty[64];

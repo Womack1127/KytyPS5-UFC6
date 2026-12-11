@@ -17,6 +17,8 @@
 #include <stdlib.h>
 #include <string.h>
 #include <math.h>
+#include <urlmon.h>
+#include <tlhelp32.h>
 #include "core.h"
 #include "launch.h"
 
@@ -30,7 +32,7 @@ using namespace Gdiplus;
 
 #define APP_TITLE L"UFC 6"
 #ifdef UFC6_PUBLIC
-#define APP_VER   L"v1.3"
+#define APP_VER   L"v1.3.2"
 #define APP_BUILD L"public"
 #else
 #define APP_VER   L"v10"
@@ -39,6 +41,9 @@ using namespace Gdiplus;
 #define WM_CORE          (WM_APP + 1)
 #define WM_X20_TEST_DONE (WM_APP + 2)
 #define WM_X20_DLG_TEXT  (WM_APP + 3)
+#define WM_DLSS_DONE     (WM_APP + 4)
+#define WM_UPDATE_FOUND  (WM_APP + 5)
+#define WM_UPDATE_READY  (WM_APP + 6)
 
 /* Color palette: deep obsidian surfaces + UFC octagon crimson accent */
 enum {
@@ -256,6 +261,12 @@ static int g_editName = 0;
 static wchar_t g_nameBuf[32];
 static X20Status g_x20st;
 static int g_x20TestBusy = 0;
+static int g_dlssBusy = 0;
+static wchar_t g_dlssTarget[MAX_PATH];
+/* Updates: only a release folder (version.txt from make_release.py) checks GitHub for a newer release. */
+static wchar_t g_myVer[32], g_updTag[32], g_updZipName[96], g_updApply[MAX_PATH];
+static wchar_t g_updNotes[2048];
+static int g_updAvail = 0, g_updBusy = 0, g_updAmd = 0;
 static HWND g_bleDlg = NULL;
 
 /* hit testing */
@@ -266,7 +277,7 @@ enum {
     H_LTOG, H_LSEG, H_LSLIDER, H_LANG_MENU, H_GPU_MENU,
     H_COLOR_SWATCH, H_COLOR_PICK, H_NAME_BOX,
     H_BROWSE_PATH, H_DETECT_PATHS, H_ADV_TOGGLE,
-    H_X20_TEST, H_X20_LOG, H_CHEATS_FOLDER, H_REPORT, H_AUTO, H_PTG_LOBBY, H_PTG_SOURCE,
+    H_X20_TEST, H_X20_LOG, H_DLSS_DOWNLOAD, H_UPDATE, H_CHEATS_FOLDER, H_REPORT, H_AUTO, H_PTG_LOBBY, H_PTG_SOURCE,
     H_NVFG_SL, H_NVFG_UNLOCK, H_NVFG_DIR
 };
 static int g_cheatsOpen = 0;   /* the sidebar's Cheats folder starts closed */
@@ -818,7 +829,13 @@ static void PageSettings(int x, int y0, int w)
             int nw = Text(F_NAME, TXT, x + S(16), ly + S(12), S(260), S(22), PLAB[i], 0);
             unsigned sc = st == 1 ? OK : st == 0 ? ERRC : TXT2;
             BadgeL(x + S(16) + nw + S(10), ly + S(14), g_pstat.itemMsg[i], sc);
-            Text(F_SMALL, TXT2, x + S(16), ly + S(38), w - S(136), S(22), pvals[i][0] ? pvals[i] : L"(not set)", 0);
+            /* No nvngx_dlss.dll: offer NVIDIA's own copy (github.com/NVIDIA/DLSS) into a dlss folder beside the launcher. */
+            int dlBtn = i == LPATH_DLSS && st == 0 && g_lv[LO_PRO] == 1 && !g_demo;
+            int dlW = S(150);
+            Text(F_SMALL, TXT2, x + S(16), ly + S(38), w - S(136) - (dlBtn ? dlW + S(8) : 0), S(22), pvals[i][0] ? pvals[i] : L"(not set)", 0);
+            if (dlBtn)
+                Button(x + w - S(108) - S(8) - dlW, ly + S(20), dlW, S(30), g_dlssBusy ? L"Downloading..." : L"Download (NVIDIA)",
+                       3, H_DLSS_DOWNLOAD, 0, 0, g_dlssBusy);
             Button(x + w - S(108), ly + S(20), S(92), S(30), L"Browse...", 1, H_BROWSE_PATH, i);
             ly += ph + S(8);
         }
@@ -1139,6 +1156,11 @@ static void Chrome(int W, int H)
             for (int i = 0; i <= NGROUPS; i++) nav(i, i < NGROUPS ? CGROUP_NAME[i] : L"Moves", 0, S(14));
     }
 
+    if (g_updAvail) {
+        wchar_t ul[64];
+        _snwprintf(ul, 64, g_updBusy ? L"Updating..." : L"Update to %s", g_updTag); ul[63] = 0;
+        Button(S(14), H - S(112), rail - S(28), S(32), ul, 3, H_UPDATE, 0, 0, g_updBusy);
+    }
     Button(S(14), H - S(74), rail - S(28), S(32), L"Report a problem", 1, H_REPORT, 0);
     Text(F_SMALL, TXT3, S(20), H - S(30), rail - S(40), S(20),
          g_ro ? APP_VER L"  \x00B7  read-only" : g_demo ? APP_VER L"  \x00B7  demo data" : APP_VER, 0);
@@ -1430,6 +1452,278 @@ static DWORD WINAPI BleTestWorker(void *arg)
     return 0;
 }
 
+/* ---- Updates ----------------------------------------------------------------------------------------------
+   version.txt beside the launcher ("v1.3.2" or "v1.3.2-AMD", written by make_release.py) turns this on; dev folders
+   have none. At start a thread reads GitHub's latest release; a newer tag offers its notes once per launch (Cancel
+   skips that version). Update downloads the matching zip, unpacks it with Windows' tar, and a small script copies it
+   over this folder after the launcher exits (user data: settings in the registry, _* folders, dlss are not in the
+   zip, so they stay), then starts the new launcher. */
+static const wchar_t *UPD_REPO = L"https://github.com/Womack1127/KytyPS5-UFC6";   /* + 19 = owner/repo */
+
+static void ExeDir(wchar_t *out, int n)
+{
+    GetModuleFileNameW(NULL, out, n);
+    wchar_t *slash = wcsrchr(out, L'\\');
+    if (slash) *slash = 0;
+}
+
+static void VerNums(const wchar_t *v, int out[3])
+{
+    out[0] = out[1] = out[2] = 0;
+    if (*v == L'v' || *v == L'V') v++;
+    for (int i = 0; i < 3 && *v; i++) {
+        out[i] = _wtoi(v);
+        while (*v >= L'0' && *v <= L'9') v++;
+        if (*v != L'.') break;
+        v++;
+    }
+}
+
+static int VerNewer(const wchar_t *a, const wchar_t *b)   /* a > b */
+{
+    int x[3], y[3]; VerNums(a, x); VerNums(b, y);
+    for (int i = 0; i < 3; i++) if (x[i] != y[i]) return x[i] > y[i];
+    return 0;
+}
+
+/* The string value of "key" in GitHub's JSON, unescaped (\n \r \t \" \\ \/; \uXXXX kept as one char if BMP). */
+static int JsonStr(const char *json, const char *key, wchar_t *out, int n)
+{
+    char pat[64]; _snprintf(pat, 64, "\"%s\"", key); pat[63] = 0;
+    const char *p = strstr(json, pat);
+    if (!p) return 0;
+    p = strchr(p + strlen(pat), ':');
+    if (!p) return 0;
+    while (*++p == ' ') {}
+    if (*p != '"') return 0;
+    char *buf = (char *)malloc(strlen(p) + 1); int k = 0;
+    if (!buf) return 0;
+    for (p++; *p && *p != '"'; p++) {
+        if (*p != '\\') { buf[k++] = *p; continue; }
+        p++;
+        if (*p == 'n') buf[k++] = '\n';
+        else if (*p == 'r') {}
+        else if (*p == 't') buf[k++] = ' ';
+        else if (*p == 'u' && p[1] && p[2] && p[3] && p[4]) {
+            char hx[5] = { p[1], p[2], p[3], p[4], 0 };
+            wchar_t wc = (wchar_t)strtol(hx, NULL, 16); char u8[8];
+            int m = WideCharToMultiByte(CP_UTF8, 0, &wc, 1, u8, 8, NULL, NULL);
+            for (int i = 0; i < m; i++) buf[k++] = u8[i];
+            p += 4;
+        } else if (*p) buf[k++] = *p;
+        else break;
+    }
+    buf[k] = 0;
+    int ok = MultiByteToWideChar(CP_UTF8, 0, buf, -1, out, n) > 0;
+    out[n - 1] = 0;
+    free(buf);
+    return ok;
+}
+
+static DWORD WINAPI UpdateCheckWorker(LPVOID param)
+{
+    wchar_t url[256], tmp[MAX_PATH], file[MAX_PATH];
+    _snwprintf(url, 256, L"https://api.github.com/repos/%s/releases/latest?t=%lu", UPD_REPO + 19, GetTickCount()); url[255] = 0;
+    GetTempPathW(MAX_PATH, tmp);
+    _snwprintf(file, MAX_PATH, L"%sUFC6-update-check.json", tmp); file[MAX_PATH - 1] = 0;
+    if (FAILED(URLDownloadToFileW(NULL, url, file, 0, NULL))) return 0;
+    FILE *f = _wfopen(file, L"rb");
+    if (!f) return 0;
+    char *json = (char *)calloc(1, 1 << 20);
+    size_t got = json ? fread(json, 1, (1 << 20) - 1, f) : 0;
+    fclose(f); DeleteFileW(file);
+    (void)got;
+    wchar_t tag[32];
+    if (json && JsonStr(json, "tag_name", tag, 32) && VerNewer(tag, g_myVer)) {
+        lstrcpynW(g_updTag, tag, 32);
+        if (!JsonStr(json, "body", g_updNotes, 2048)) g_updNotes[0] = 0;
+        PostMessageW((HWND)param, WM_UPDATE_FOUND, 0, 0);
+    }
+    free(json);
+    return 0;
+}
+
+static void StartUpdateCheck(void)
+{
+    wchar_t dir[MAX_PATH], vf[MAX_PATH];
+    ExeDir(dir, MAX_PATH);
+    _snwprintf(vf, MAX_PATH, L"%s\\version.txt", dir); vf[MAX_PATH - 1] = 0;
+    FILE *f = _wfopen(vf, L"rt");
+    if (!f) return;
+    char line[64] = { 0 };
+    fgets(line, sizeof line, f); fclose(f);
+    line[strcspn(line, "\r\n ")] = 0;
+    if (!line[0]) return;
+    MultiByteToWideChar(CP_UTF8, 0, line, -1, g_myVer, 32);
+    g_updAmd = strstr(line, "-AMD") != NULL;
+    HANDLE th = CreateThread(NULL, 0, UpdateCheckWorker, g_wnd, 0, NULL);
+    if (th) CloseHandle(th);
+}
+
+static int GameRunning(void)
+{
+    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    if (snap == INVALID_HANDLE_VALUE) return 0;
+    PROCESSENTRY32W pe; pe.dwSize = sizeof pe; int found = 0;
+    for (BOOL ok = Process32FirstW(snap, &pe); ok && !found; ok = Process32NextW(snap, &pe))
+        found = _wcsnicmp(pe.szExeFile, L"kyty_emulator", 13) == 0;
+    CloseHandle(snap);
+    return found;
+}
+
+static int RunWait(wchar_t *cmd)
+{
+    STARTUPINFOW si; ZeroMemory(&si, sizeof si); si.cb = sizeof si;
+    PROCESS_INFORMATION pi;
+    if (!CreateProcessW(NULL, cmd, NULL, NULL, FALSE, CREATE_NO_WINDOW, NULL, NULL, &si, &pi)) return -1;
+    WaitForSingleObject(pi.hProcess, INFINITE);
+    DWORD code = 1; GetExitCodeProcess(pi.hProcess, &code);
+    CloseHandle(pi.hProcess); CloseHandle(pi.hThread);
+    return (int)code;
+}
+
+static void WriteUtf8(FILE *f, const wchar_t *s)
+{
+    char buf[2048];
+    int m = WideCharToMultiByte(CP_UTF8, 0, s, -1, buf, sizeof buf, NULL, NULL);
+    if (m > 1) fwrite(buf, 1, (size_t)m - 1, f);
+}
+
+/* Downloads and unpacks the release, writes the apply script; WM_UPDATE_READY says whether it worked. */
+static DWORD WINAPI UpdateApplyWorker(LPVOID param)
+{
+    wchar_t tmp[MAX_PATH], work[MAX_PATH], zip[MAX_PATH], url[384], cmd[1024], src[MAX_PATH], dst[MAX_PATH], probe[MAX_PATH];
+    GetTempPathW(MAX_PATH, tmp);
+    _snwprintf(work, MAX_PATH, L"%sUFC6-update", tmp); work[MAX_PATH - 1] = 0;
+    _snwprintf(cmd, 1024, L"cmd.exe /c rd /s /q \"%s\"", work); cmd[1023] = 0;
+    RunWait(cmd);
+    CreateDirectoryW(work, NULL);
+    _snwprintf(g_updZipName, 96, L"UFC6-Kyty-%s%s", g_updTag, g_updAmd ? L"-AMD" : L""); g_updZipName[95] = 0;
+    _snwprintf(zip, MAX_PATH, L"%s\\%s.zip", work, g_updZipName); zip[MAX_PATH - 1] = 0;
+    _snwprintf(url, 384, L"%s/releases/download/%s/%s.zip", UPD_REPO, g_updTag, g_updZipName); url[383] = 0;
+    int ok = SUCCEEDED(URLDownloadToFileW(NULL, url, zip, 0, NULL));
+    if (ok) {
+        _snwprintf(cmd, 1024, L"tar.exe -xf \"%s\" -C \"%s\"", zip, work); cmd[1023] = 0;
+        ok = RunWait(cmd) == 0;
+    }
+    _snwprintf(src, MAX_PATH, L"%s\\%s", work, g_updZipName); src[MAX_PATH - 1] = 0;
+    _snwprintf(probe, MAX_PATH, L"%s\\UFC6-Launcher.exe", src); probe[MAX_PATH - 1] = 0;
+    ok = ok && GetFileAttributesW(probe) != INVALID_FILE_ATTRIBUTES;
+    if (ok) {
+        ExeDir(dst, MAX_PATH);
+        _snwprintf(g_updApply, MAX_PATH, L"%sUFC6-update-apply.cmd", tmp); g_updApply[MAX_PATH - 1] = 0;
+        FILE *f = _wfopen(g_updApply, L"wb");
+        ok = f != NULL;
+        if (f) {
+            wchar_t s[4096];
+            _snwprintf(s, 4096,
+                L"@echo off\r\nchcp 65001 >nul\r\n"
+                L":wait\r\ntasklist /fi \"PID eq %lu\" | find \"%lu\" >nul && (timeout /t 1 /nobreak >nul & goto wait)\r\n"
+                L"robocopy \"%s\" \"%s\" /E /XD shaders /R:5 /W:1 >nul\r\n"
+                L"robocopy \"%s\\shaders\" \"%s\\shaders\" /MIR /R:5 /W:1 >nul\r\n"
+                L"start \"\" \"%s\\UFC6-Launcher.exe\"\r\n"
+                L"rd /s /q \"%s\"\r\n",
+                GetCurrentProcessId(), GetCurrentProcessId(), src, dst, src, dst, dst, work);
+            s[4095] = 0;
+            WriteUtf8(f, s);
+            fclose(f);
+        }
+    }
+    PostMessageW((HWND)param, WM_UPDATE_READY, ok, 0);
+    return 0;
+}
+
+static void StartUpdate(HWND w)
+{
+    if (g_updBusy || !g_updAvail) return;
+    if (GameRunning()) {
+        MessageBoxW(w, L"Close UFC 6 first, then click Update again.", L"UFC 6 Launcher", MB_OK | MB_ICONINFORMATION);
+        return;
+    }
+    g_updBusy = 1;
+    HANDLE th = CreateThread(NULL, 0, UpdateApplyWorker, w, 0, NULL);
+    if (th) CloseHandle(th);
+    else g_updBusy = 0;
+}
+
+/* Release notes are Markdown: drop **, ` and heading #s, and turn "- " bullets into dots, for a plain message box. */
+static void PlainNotes(wchar_t *s)
+{
+    wchar_t *o = s;
+    int lineStart = 1;
+    for (wchar_t *p = s; *p;) {
+        if (lineStart) {
+            wchar_t *q = p;
+            while (*q == L'#') q++;
+            if (q != p && *q == L' ') q++;
+            p = q;
+            if (p[0] == L'-' && p[1] == L' ') { *o++ = 0x2022; *o++ = L' '; p += 2; }
+            lineStart = 0;
+            continue;
+        }
+        if (*p == L'*' && p[1] == L'*') { p += 2; continue; }
+        if (*p == L'`') { p++; continue; }
+        lineStart = *p == L'\n';
+        *o++ = *p++;
+    }
+    *o = 0;
+}
+
+static void OfferUpdate(HWND w)
+{
+    wchar_t skip[32] = { 0 }; DWORD sz = sizeof skip;
+    if (RegGetValueW(HKEY_CURRENT_USER, L"Software\\UFC6-Cheats", L"update.skip", RRF_RT_REG_SZ, NULL, skip, &sz) == ERROR_SUCCESS &&
+        !wcscmp(skip, g_updTag))
+        return;
+    PlainNotes(g_updNotes);
+    static wchar_t text[3072];
+    _snwprintf(text, 3072,
+               L"A new version is available: %s (you have %s).\n\nWhat's new:\n%.1600s%s\n\n"
+               L"Update now? About 100 MB. The launcher closes, copies the new files over this folder and opens again. "
+               L"Your settings, saves, shader cache and DLSS file stay.\n\n"
+               L"Yes = update now     No = remind me next launch     Cancel = skip this version",
+               g_updTag, g_myVer, g_updNotes, wcslen(g_updNotes) > 1600 ? L"\n..." : L"");
+    text[3071] = 0;
+    int r = MessageBoxW(w, text, L"UFC 6 Launcher update", MB_YESNOCANCEL | MB_ICONINFORMATION);
+    if (r == IDYES) StartUpdate(w);
+    else if (r == IDCANCEL)
+        RegSetKeyValueW(HKEY_CURRENT_USER, L"Software\\UFC6-Cheats", L"update.skip", REG_SZ, g_updTag,
+                        (DWORD)((wcslen(g_updTag) + 1) * sizeof(wchar_t)));
+}
+
+/* Downloads NVIDIA's nvngx_dlss.dll (official, signed, from NVIDIA's DLSS SDK repository) into <launcher folder>\dlss.
+   The user starts it with the Download button; it never runs by itself. */
+static DWORD WINAPI DlssDownloadWorker(LPVOID param)
+{
+    HWND wnd = (HWND)param;
+    wchar_t file[MAX_PATH], part[MAX_PATH];
+    CreateDirectoryW(g_dlssTarget, NULL);
+    _snwprintf(file, MAX_PATH, L"%s\\nvngx_dlss.dll", g_dlssTarget); file[MAX_PATH - 1] = 0;
+    _snwprintf(part, MAX_PATH, L"%s\\nvngx_dlss.dll.part", g_dlssTarget); part[MAX_PATH - 1] = 0;
+    HRESULT hr = URLDownloadToFileW(NULL,
+        L"https://raw.githubusercontent.com/NVIDIA/DLSS/main/lib/Windows_x86_64/rel/nvngx_dlss.dll", part, 0, NULL);
+    WIN32_FILE_ATTRIBUTE_DATA fa;
+    int ok = SUCCEEDED(hr) && GetFileAttributesExW(part, GetFileExInfoStandard, &fa) && fa.nFileSizeLow > 10 * 1024 * 1024 &&
+             MoveFileExW(part, file, MOVEFILE_REPLACE_EXISTING);
+    if (!ok) DeleteFileW(part);
+    PostMessageW(wnd, WM_DLSS_DONE, ok, 0);
+    return 0;
+}
+
+static void StartDlssDownload(void)
+{
+    if (g_dlssBusy) return;
+    wchar_t exe[MAX_PATH];
+    GetModuleFileNameW(NULL, exe, MAX_PATH);
+    wchar_t *slash = wcsrchr(exe, L'\\');
+    if (slash) *slash = 0;
+    _snwprintf(g_dlssTarget, MAX_PATH, L"%s\\dlss", exe); g_dlssTarget[MAX_PATH - 1] = 0;
+    g_dlssBusy = 1;
+    HANDLE th = CreateThread(NULL, 0, DlssDownloadWorker, g_wnd, 0, NULL);
+    if (th) CloseHandle(th);
+    else g_dlssBusy = 0;
+}
+
 static void StartBleTestDialog(HWND owner)
 {
     if (g_x20TestBusy) return;
@@ -1692,6 +1986,8 @@ static void Click(const Hot &h, int x)
         break;
     case H_ADV_TOGGLE: g_advOpen = !g_advOpen; break;
     case H_X20_TEST:   StartBleTestDialog(g_wnd); break;
+    case H_DLSS_DOWNLOAD: StartDlssDownload(); break;
+    case H_UPDATE:     StartUpdate(g_wnd); break;
     case H_X20_LOG:    if (!g_demo) X20OpenLog(); break;
     case H_PLAY:
         if (g_demo) break;
@@ -1826,6 +2122,41 @@ static LRESULT CALLBACK Proc(HWND w, UINT m, WPARAM wp, LPARAM lp)
         if (g_dc) { Render(); BitBlt(dc, 0, 0, g_w, g_h, g_dc, 0, 0, SRCCOPY); }
         EndPaint(w, &ps); return 0; }
     case WM_CORE: Pull(); Refresh(); return 0;
+    case WM_UPDATE_FOUND:
+        g_updAvail = 1;
+        Refresh();
+        OfferUpdate(w);
+        return 0;
+    case WM_UPDATE_READY:
+        if (wp) {
+            wchar_t cmd[MAX_PATH + 32];
+            _snwprintf(cmd, MAX_PATH + 32, L"cmd.exe /c \"%s\"", g_updApply); cmd[MAX_PATH + 31] = 0;
+            STARTUPINFOW si; ZeroMemory(&si, sizeof si); si.cb = sizeof si;
+            PROCESS_INFORMATION pi;
+            if (CreateProcessW(NULL, cmd, NULL, NULL, FALSE, CREATE_NO_WINDOW, NULL, NULL, &si, &pi)) {
+                CloseHandle(pi.hProcess); CloseHandle(pi.hThread);
+                PostMessageW(w, WM_CLOSE, 0, 0);
+                return 0;
+            }
+        }
+        g_updBusy = 0;
+        MessageBoxW(w, L"The update could not be downloaded or unpacked. You can get it from "
+                       L"github.com/Womack1127/KytyPS5-UFC6/releases instead.", L"UFC 6 Launcher", MB_OK | MB_ICONWARNING);
+        Refresh();
+        return 0;
+    case WM_DLSS_DONE:
+        g_dlssBusy = 0;
+        if (wp) {
+            lstrcpynW(g_cfg.dlssDir, g_dlssTarget, MAX_PATH);
+            LaunchSavePath(LPATH_DLSS, g_cfg.dlssDir);
+            RefreshPaths();
+        } else {
+            MessageBoxW(w, L"Could not download nvngx_dlss.dll from NVIDIA.\n\nCheck your internet connection and try again, or get it from "
+                           L"github.com/NVIDIA/DLSS (lib\\Windows_x86_64\\rel) and choose its folder with Browse...",
+                        L"UFC 6 Launcher", MB_OK | MB_ICONWARNING);
+        }
+        Refresh();
+        return 0;
     case WM_X20_TEST_DONE:
         g_x20TestBusy = 0;
         if (!g_demo) X20GetStatus(&g_cfg, &g_x20st);
@@ -2000,6 +2331,7 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, LPWSTR cmd, int show)
             X20Start(&g_cfg, NULL, 0);
 
         RefreshPaths();
+        if (!g_ro && !g_scriptMode) StartUpdateCheck();
         SetTimer(g_wnd, 6, 1000, NULL);
         CoreStart(g_wnd, WM_CORE, g_ro);
         CoreGet(&g_s);

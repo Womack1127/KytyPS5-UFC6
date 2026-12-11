@@ -38,9 +38,16 @@ The first launch prepares the game's shaders from your own game files (shader_ma
 it holds no game code) and builds the graphics pipelines as they come up, so it can stutter for a while.
 The picture stays correct. From the second launch on, everything comes from the cache and runs smoothly.
 
+UPDATES
+From v1.3.2 on, the launcher checks GitHub for a newer release when it starts and shows what changed.
+Click Update (or the "Update to ..." button) and it downloads the new version, copies it over this folder and
+opens again. Your settings, saves, shader cache and DLSS file stay.
+
 PS5 PRO + DLSS (optional, NVIDIA RTX)
-PS5 Pro mode upscales with NVIDIA DLSS. Put nvngx_dlss.dll in the "dlss" folder next to the launcher
-(PORTHEON users: it is found automatically). Then turn on Settings > Graphics > Upscaling / PS5 Pro.
+PS5 Pro mode upscales with NVIDIA DLSS, which needs NVIDIA's nvngx_dlss.dll in the "dlss" folder next to the
+launcher. Easiest: Settings > Advanced > Upscaler folder > "Download (NVIDIA)" fetches it from NVIDIA's own
+GitHub (github.com/NVIDIA/DLSS). PORTHEON users: it is found automatically. Then turn on
+Settings > Graphics > Upscaling / PS5 Pro.
 
 PS5 PRO + FSR (optional, any graphics card)
 PS5 Pro mode can upscale with AMD FSR instead: FSR 4 on Radeon RX 9000, FSR 3.1 on other cards. AMD's
@@ -163,7 +170,8 @@ def main():
     for f in spv + sorted(f for f in rep.glob("*.meta") if not skip(f)):
         shutil.copy2(f, out / "shaders" / f.name)
     (out / "dlss" / "PUT nvngx_dlss.dll HERE.txt").write_bytes(
-        b"Copy NVIDIA's nvngx_dlss.dll into this folder to use PS5 Pro + DLSS (RTX graphics cards).\r\n"
+        b"PS5 Pro + DLSS (RTX graphics cards) needs NVIDIA's nvngx_dlss.dll here. The launcher can download it:\r\n"
+        b"Settings > Advanced > Upscaler folder > Download (NVIDIA).\r\n"
         b"NVIDIA frame generation also needs NVIDIA's Streamline files here: see README.txt.\r\n")
     readme = README.format(ver=a.ver, amd_note=AMD_NOTE if a.amd else "")
     if a.amd:   # the AMD set has its own note; the main build's AMD lines do not apply to it
@@ -172,6 +180,8 @@ def main():
         assert main_amd in readme
         readme = readme.replace(main_amd, "")
     (out / "README.txt").write_bytes(readme.replace("\n", "\r\n").encode("utf-8"))
+    # the launcher checks GitHub for a newer release only when this file is present (ui.cpp StartUpdateCheck)
+    (out / "version.txt").write_bytes((a.ver + ("-AMD" if a.amd else "") + "\r\n").encode())
 
     # nothing personal may ship: the user folder name, or the PC name
     bad = re.compile(rb"(?i)[\\/]users[\\/]+" + re.escape(Path.home().name.encode()) + rb"\b|" +

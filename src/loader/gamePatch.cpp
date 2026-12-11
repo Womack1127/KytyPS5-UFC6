@@ -444,6 +444,25 @@ bool DropMismatchedFeatures(Plan* plan, const Program& program) {
 			write.off = write.on;
 			continue;
 		}
+		// Another tool patched this site differently (a dump with "mov eax, 0" over the upscaler
+		// check): every byte the edit keeps still matches and only bytes it overwrites differ, so
+		// the edit still fits. At least 4 kept bytes, so a moved function does not pass.
+		if (inside && i >= hooks && write.on.size() == write.off.size()) {
+			size_t kept = 0;
+			bool   fits = true;
+			for (size_t k = 0; k < write.off.size() && fits; k++) {
+				if (write.on[k] == write.off[k]) {
+					kept++;
+					fits = bytes[k] == write.off[k];
+				}
+			}
+			if (fits && kept >= 4) {
+				::printf("Game cheat: %s at 0x%llx was patched by another tool, overwriting it\n",
+				         write.mod.c_str(), static_cast<unsigned long long>(write.source_address));
+				write.off.assign(bytes, bytes + write.off.size());
+				continue;
+			}
+		}
 		if (i < hooks) {
 			return false;
 		}

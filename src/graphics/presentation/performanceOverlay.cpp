@@ -185,6 +185,38 @@ void EnsureSampler() {
 	std::call_once(once, [] { g_sampler = std::jthread(SamplerThread); });
 }
 
+// KYTY_THREAD_CPU_LOG=1: every 5 s, the process CPU and the busiest threads (percent of one core) to
+// stdout, so a hands-free bench run (KYTY_PAD_PLAY) shows which threads limit the frame rate.
+void EnsureCpuLog() {
+	static std::once_flag once;
+	std::call_once(once, [] {
+		if (KYTY_GETENV("KYTY_THREAD_CPU_LOG") == nullptr) {
+			return;
+		}
+		static std::jthread thread([](const std::stop_token& stop) {
+			Common::HostStatsSampler    sampler;
+			std::mutex                  wait_mutex;
+			std::condition_variable_any wait;
+			(void)sampler.Sample();
+			while (!stop.stop_requested()) {
+				{
+					std::unique_lock lock(wait_mutex);
+					wait.wait_for(lock, stop, std::chrono::seconds(5), [] { return false; });
+				}
+				const auto stats = sampler.Sample();
+				std::string line = "thread-cpu 5s: process=" +
+				                   std::to_string(static_cast<int>(stats.process_cpu_percent.value_or(0.0))) +
+				                   "% |";
+				for (const auto& t: stats.busiest_threads) {
+					line += " " + t.name + "=" + std::to_string(static_cast<int>(t.cpu_percent + 0.5));
+				}
+				std::printf("%s\n", line.c_str());
+				std::fflush(stdout);
+			}
+		});
+	});
+}
+
 ImU32 FrameTimeColor(double ms) {
 	return ms <= FRAME_TIME_GOOD ? GOOD : ms <= FRAME_TIME_MEDIUM ? MEDIUM : BAD;
 }
@@ -1414,6 +1446,7 @@ uint64_t PerformanceOverlayRevision() noexcept {
 
 float DrawPerformanceOverlay(const GraphicContext& graphics, vk::Extent2D extent) {
 	DrawDebugMenu(extent);
+	EnsureCpuLog();
 	// While the panel is shown, draws count their viewport sizes (HudStats) for the render size.
 	g_hud.active.store(PerformanceOverlayEnabled(), std::memory_order_relaxed);
 	if (!PerformanceOverlayEnabled()) {

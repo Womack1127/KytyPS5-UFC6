@@ -1,4 +1,5 @@
 #include "common/hostStats.h"
+#include "common/switches.h"
 
 #include "common/config.h"
 
@@ -644,8 +645,10 @@ HostStats HostStatsSampler::Sample() {
 		}
 		std::sort(stats.busiest_threads.begin(), stats.busiest_threads.end(),
 		          [](const auto& a, const auto& b) { return a.cpu_percent > b.cpu_percent; });
-		if (stats.busiest_threads.size() > BUSIEST_THREADS) {
-			stats.busiest_threads.resize(BUSIEST_THREADS);
+		// KYTY_THREAD_CPU_LOG (performanceOverlay.cpp) logs more threads than the panel shows.
+		static const size_t keep = KYTY_GETENV("KYTY_THREAD_CPU_LOG") != nullptr ? 16 : BUSIEST_THREADS;
+		if (stats.busiest_threads.size() > keep) {
+			stats.busiest_threads.resize(keep);
 		}
 	}
 	m_impl->last     = std::move(now);
