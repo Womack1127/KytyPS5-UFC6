@@ -65,6 +65,9 @@ void Init(const GraphicContext&                            graphics,
 // Returns true if the active GPU is NVIDIA (vendorID == 0x10DE).
 [[nodiscard]] bool IsNvidia() noexcept;
 
+// Returns true on AMD's own Windows driver (not RADV/Mesa).
+[[nodiscard]] bool IsAmdProprietary() noexcept;
+
 // Parses an optional sidecar manifest (<stem>.meta) and checks whether the replacement shader
 // is safe to run on the active GPU. Sets `reason` on rejection.
 [[nodiscard]] bool ParseReplacementMeta(const std::string& meta_path, ReplacementMeta& out);

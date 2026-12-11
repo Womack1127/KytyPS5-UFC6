@@ -16,6 +16,7 @@
 #include "graphics/guest_gpu/hardwareContext.h"
 #include "graphics/guest_gpu/pm4.h"
 #include "graphics/host_gpu/renderer/debug.h"
+#include "graphics/host_gpu/renderer/dlssg.h"
 #include "graphics/host_gpu/renderer/drainStats.h"
 #include "graphics/host_gpu/renderer/pipeline/shaderResourceBarrier.h"
 #include "graphics/host_gpu/renderer/render.h"
@@ -2120,6 +2121,7 @@ bool GuestGpu::Process(Submission& submission) {
 
 	switch (submission.type) {
 		case SubmissionType::Graphics: {
+			Dlssg::OnGpuRenderStart();
 			bool progressed = false;
 			submission.constant_complete |= submission.constant_commands.empty();
 			for (;;) {
@@ -2199,6 +2201,7 @@ bool GuestGpu::Process(Submission& submission) {
 			break;
 		}
 		case SubmissionType::FlipPreparation:
+			Dlssg::OnGpuRenderStart();
 			m_renderer.RunGarbageCollector(true);
 			cp.PrepareCpuFlip(submission.flip_request_id);
 			break;
@@ -4050,6 +4053,7 @@ void CommandProcessor::Flip() {
 	                               m_flip.flip_mode, m_flip.flip_arg, request);
 	m_renderer.TickFrame();
 	GetScheduler().Flush();
+	Dlssg::OnGpuRenderEnd();
 }
 
 void CommandProcessor::Flip(void* dst_gpu_addr, uint32_t value) {
@@ -4072,6 +4076,7 @@ void CommandProcessor::Flip(void* dst_gpu_addr, uint32_t value) {
 	                                 m_flip.flip_arg, request);
 	m_renderer.TickFrame();
 	GetScheduler().Flush();
+	Dlssg::OnGpuRenderEnd();
 }
 
 void CommandProcessor::FlipWithInterrupt(uint32_t eop_event_type, uint32_t cache_action,
@@ -4100,6 +4105,7 @@ void CommandProcessor::FlipWithInterrupt(uint32_t eop_event_type, uint32_t cache
 	    m_flip.index, m_flip.flip_mode, m_flip.flip_arg, request, m_interrupt_event_id);
 	m_renderer.TickFrame();
 	GetScheduler().Flush();
+	Dlssg::OnGpuRenderEnd();
 }
 
 void CommandProcessor::PrepareCpuFlip(uint64_t request_id) {
@@ -4119,6 +4125,7 @@ void CommandProcessor::PrepareCpuFlip(uint64_t request_id) {
 	    [this, request_id] { m_renderer.GetVideoOut().CompleteFlip(request_id); });
 	m_renderer.TickFrame();
 	GetScheduler().Flush();
+	Dlssg::OnGpuRenderEnd();
 }
 
 void CommandProcessor::SynchronizeGpu() {

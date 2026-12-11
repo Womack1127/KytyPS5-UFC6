@@ -557,7 +557,7 @@ static vk::Device VulkanCreateDevice(GraphicContext& graphics, vk::SurfaceKHR su
 		const uint32_t need_compute  = Dlssg::ComputeQueuesRequired();
 		bool           ok            = room(queue_family, game.queueCount, need_graphics);
 		if (ok) {
-			dlssg_queues->graphics_index = game.queueCount;
+			dlssg_queues->graphics_index = need_graphics > 0 ? game.queueCount : 0u;
 			game.queueCount += need_graphics;
 			game.pQueuePriorities = fg_priorities.data();
 		}
@@ -596,7 +596,7 @@ static vk::Device VulkanCreateDevice(GraphicContext& graphics, vk::SurfaceKHR su
 			ok = dlssg_queues->compute_family != static_cast<uint32_t>(-1);
 		} else if (ok) {
 			dlssg_queues->compute_family = queue_family; // none asked for: nothing is created
-			dlssg_queues->compute_index  = game.queueCount;
+			dlssg_queues->compute_index  = 0u;
 		}
 		// Native optical flow queue family: exclusive to graphics/compute/transfer, queue index 0
 		// (ProgrammingGuideManualHooking.md:472-477). If absent, Streamline uses interop mode.
@@ -617,10 +617,12 @@ static vk::Device VulkanCreateDevice(GraphicContext& graphics, vk::SurfaceKHR su
 			}
 		}
 		dlssg_queues->valid = ok;
-		std::printf("DLSSG: queues %s (graphics %u+%u, compute family %u from %u)\n",
-		            ok ? "ready" : "unavailable", dlssg_queues->graphics_index, need_graphics,
-		            dlssg_queues->compute_family, dlssg_queues->compute_index);
-		std::fflush(stdout);
+		if (Dlssg::Requested()) {
+			std::printf("DLSSG: queues %s (graphics %u+%u, compute family %u from %u)\n",
+			            ok ? "ready" : "unavailable", dlssg_queues->graphics_index, need_graphics,
+			            dlssg_queues->compute_family, dlssg_queues->compute_index);
+			std::fflush(stdout);
+		}
 	}
 	if (FrameGen::Loaded() && fg_queues != nullptr && surface != nullptr) {
 		uint32_t family_count = 0;
@@ -2028,9 +2030,11 @@ void WindowContext::CreateVulkan() {
 	graphic_ctx.device = VulkanCreateDevice(graphic_ctx, surface, device_extensions, &fg_queue_plan,
 	                                        &dlssg_queue_plan);
 	if (graphic_ctx.device == nullptr && Dlssg::Loaded()) {
-		std::printf("DLSSG: not loaded: the video driver refused the device with Streamline's "
-		            "extensions/queues\n");
-		std::fflush(stdout);
+		if (Dlssg::Requested()) {
+			std::printf("DLSSG: not loaded: the video driver refused the device with Streamline's "
+			            "extensions/queues\n");
+			std::fflush(stdout);
+		}
 		std::erase_if(device_extensions, [&](const char* name) {
 			return std::find(dlssg_device_extensions.begin(), dlssg_device_extensions.end(), name) !=
 			       dlssg_device_extensions.end();

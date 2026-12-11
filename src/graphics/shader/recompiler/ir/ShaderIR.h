@@ -685,6 +685,8 @@ struct CompiledShaderInfo {
 	uint32_t                      wave_size           = 64;
 	// Host subgroup size a replacement's .meta requires (0 = none); see ApplyShaderReplacement.
 	uint32_t                      required_subgroup   = 0;
+	// Compute: invocations per workgroup of the final SPIR-V (LocalSize x*y*z), 0 = unknown.
+	uint32_t                      local_invocations   = 0;
 	uint32_t                      user_data_base      = 0;
 	uint32_t                      user_data_count     = 64;
 	uint32_t                      scratch_dwords      = 0;
@@ -919,6 +921,7 @@ struct Program: ResourcePlan {
 	BlockList                           blocks;
 	uint32_t                      wave_size      = 64;
 	uint32_t                      required_subgroup = 0;
+	uint32_t                      local_invocations = 0;
 	uint32_t                      scratch_dwords = 0;
 	bool                          dispatcher_fallback = false;
 	CFG::FailureKind              cfg_failure_kind    = CFG::FailureKind::None;

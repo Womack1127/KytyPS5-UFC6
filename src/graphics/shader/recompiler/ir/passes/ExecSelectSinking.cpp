@@ -193,7 +193,13 @@ private:
 		if (m_dfs_depth == 0) {
 			m_used_cycle = false;
 			m_tentative.clear();
+			m_query.clear();
 		}
+		// Results from earlier in this query: without them, once a cycle is seen nothing below is
+		// memoized and shared value graphs are walked once per path (exponential; froze the game
+		// translating big looped compute shaders). A false is exact; a true that leaned on an
+		// in-progress key only matters if the root ends true, when every reachable key is true.
+		if (const auto found = m_query.find(key); found != m_query.end()) return found->second;
 		m_dfs_depth++;
 		m_in_progress.insert(key);
 		bool ok = true;
@@ -205,6 +211,7 @@ private:
 		}
 		m_in_progress.erase(key);
 		m_dfs_depth--;
+		m_query[key] = ok;
 		if (!m_used_cycle) {
 			m_memo[key] = ok;
 		} else if (m_dfs_depth == 0) {
@@ -306,6 +313,7 @@ private:
 	std::vector<uint8_t>                                        m_reach;
 	std::unordered_map<std::pair<Inst*, Inst*>, bool, PairHash> m_memo;
 	std::unordered_set<std::pair<Inst*, Inst*>, PairHash>       m_in_progress;
+	std::unordered_map<std::pair<Inst*, Inst*>, bool, PairHash> m_query;
 	std::vector<std::pair<Inst*, Inst*>>                        m_tentative;
 	uint32_t                                                    m_dfs_depth  = 0;
 	bool                                                        m_used_cycle = false;

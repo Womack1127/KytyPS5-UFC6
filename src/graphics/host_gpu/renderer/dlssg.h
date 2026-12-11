@@ -8,15 +8,18 @@ namespace Libs::Graphics {
 
 struct GraphicContext;
 
-// NVIDIA DLSS Frame Generation via NVIDIA Streamline 2.14.16 (Vulkan, Manual Hooking).
-// Loaded at run time ONLY when KYTY_DLSSG=1 is set. Zero effect when unset or 0.
+// NVIDIA DLSS Frame Generation & Reflex via NVIDIA Streamline 2.14.16 (Vulkan, Manual Hooking).
+// Loaded at run time ONLY when KYTY_DLSSG=1 or KYTY_LOW_LATENCY=1 is set. Zero effect when unset.
 //
 // Switches:
-//   KYTY_DLSSG=1             Enable NVIDIA DLSS-G (default off; takes precedence over KYTY_FRAMEGEN_DIR).
+//   KYTY_DLSSG=1             Enable NVIDIA DLSS-G + Reflex (default off; takes precedence over
+//                            KYTY_FRAMEGEN_DIR).
+//   KYTY_LOW_LATENCY=1       When KYTY_DLSSG is off: enable Low Latency mode (frames-ahead cap,
+//                            default 2, plus Reflex-only Streamline if present on NVIDIA GPUs).
 //   KYTY_DLSSG_DIR=<folder>  Folder holding sl.interposer.dll and Streamline plugins (falls back to
 //                            KYTY_DLSS_DIR if unset).
 //   KYTY_DLSSG_UNLOCKER=<p>  Optional full path to MFGUnlocker.dll for RTX 20/30; loaded via
-//                            LoadLibraryW before slInit and before any Vulkan call.
+//                            LoadLibraryW before slInit and before any Vulkan call (DLSS-G only).
 //   KYTY_DLSSG_LOG=1         Per-second real/generated/presented frame counts + slDLSSGGetState
 //                            (status, frames presented, VRAM) + Streamline log callback.
 namespace Dlssg {
@@ -57,20 +60,38 @@ struct PrepareFrame {
 	bool     reset           = false;
 };
 
-// True when KYTY_DLSSG=1 is set.
+struct ReflexLatencyStats {
+	double   sim_to_present_p50_ms = 0.0;
+	double   sim_to_present_p95_ms = 0.0;
+	double   sim_to_present_max_ms = 0.0;
+	double   sim_to_gpu_end_p50_ms = 0.0;
+	bool     has_gpu_end           = false;
+	uint32_t sample_count          = 0;
+};
+
+// True when KYTY_DLSSG=1 is set (NVIDIA DLSS Frame Generation).
 bool Requested();
 
+// True when KYTY_LOW_LATENCY=1 is set.
+bool LowLatencyRequested();
+
 // Must be called BEFORE any Vulkan instance/device call.
-// Loads KYTY_DLSSG_UNLOCKER (if set), verifies NVIDIA signature on sl.interposer.dll and plugins,
-// calls slInit(eUseManualHooking | eUseFrameBasedResourceTagging | eDisableCLStateTracking), and
-// queries Streamline feature requirements for DLSS-G, Reflex, and PCL.
+// Loads KYTY_DLSSG_UNLOCKER (if KYTY_DLSSG=1 and set), verifies NVIDIA signature on
+// sl.interposer.dll and required plugins, calls slInit(eUseManualHooking | ...), and queries
+// Streamline feature requirements for DLSS-G+Reflex+PCL (or Reflex+PCL in Low Latency mode).
 bool Load();
 
 // True after Load() succeeded and before Shutdown().
 bool Loaded();
 
-// True after Init() succeeded and before Shutdown().
+// True after Init() succeeded and before Shutdown() (either DLSS-G+Reflex or Reflex-only).
 bool Active();
+
+// True when DLSS-G frame generation is active (KYTY_DLSSG=1 and Init() succeeded).
+bool FrameGenActive();
+
+// True when Reflex sleep + PCL markers are active (either DLSS-G or Reflex-only Low Latency).
+bool ReflexActive();
 
 // Extra queues Streamline asked for (slGetFeatureRequirements; 0 when !Loaded()).
 uint32_t GraphicsQueuesRequired();
@@ -90,12 +111,12 @@ void EnableDeviceFeatures(const vk::PhysicalDeviceVulkan12Features& supported12,
                           vk::PhysicalDeviceVulkan12Features&       features12,
                           vk::PhysicalDeviceVulkan13Features&       features13);
 
-// Checks slIsFeatureSupported(kFeatureDLSS_G, adapterInfo) on the chosen physical device.
-// Logs "DLSSG: not loaded: <reason>" and shuts down Streamline if unsupported.
+// Checks slIsFeatureSupported(kFeatureDLSS_G or kFeatureReflex, adapterInfo) on the chosen
+// physical device. Shuts down Streamline if unsupported (silent in Reflex-only mode).
 bool CheckAdapter(vk::PhysicalDevice physical_device);
 
 // Calls slSetVulkanInfo, resolves sl.interposer.dll's Vulkan swapchain proxy functions, resolves
-// DLSS-G / Reflex / PCL feature functions, and enables Reflex Low Latency.
+// DLSS-G / Reflex / PCL feature functions, and enables Reflex Low Latency + Boost.
 bool Init(GraphicContext& graphics, const QueuePlan& queues);
 
 // Creates the swapchain via sl.interposer.dll's vkCreateSwapchainKHR proxy and fetches images.
@@ -112,7 +133,28 @@ void DestroySwapchain(vk::SwapchainKHR swapchain);
 bool CreateSurface(VkInstance instance, void* hwnd, VkSurfaceKHR* out_surface);
 bool DestroySurface(VkInstance instance, VkSurfaceKHR surface);
 
-// Runs slReflexSleep (if active) and acquires the next image via sl.interposer.dll's proxy.
+// Guest-side frame boundary (called from agc.cpp on GPU flips and videoOut.cpp on CPU flips):
+// EndGuestSimulation emits eSimulationEnd and returns the opaque sl::FrameToken* for the frame
+// being submitted; BeginNextGuestFrame allocates the next frame's token, runs slReflexSleep,
+// and emits eSimulationStart right before the guest reads the pad for the next frame.
+void* EndGuestSimulation();
+void  BeginNextGuestFrame();
+
+// Thread_Gpu render-submit markers: OnGpuRenderStart emits eRenderSubmitStart on the first
+// graphics submission of a frame; OnGpuRenderEnd emits eRenderSubmitEnd after the frame's flip
+// flush. CurrentGpuFrameToken returns the active Thread_Gpu token as a fallback.
+void  OnGpuRenderStart();
+void  OnGpuRenderEnd(void* flip_token = nullptr);
+void* CurrentGpuFrameToken();
+
+// Thread_Present scope: binds the FlipQueue request's opaque sl::FrameToken* for Present().
+void SetCurrentPresentToken(void* token);
+
+// Queries slReflexGetState latency report (simStart -> presentEnd / gpuRenderEnd) for
+// KYTY_DEBUG_LATENCY=1. Returns false if Reflex is inactive or no report is available yet.
+bool GetReflexLatencyStats(ReflexLatencyStats& out);
+
+// Acquires the next swapchain image via sl.interposer.dll's vkAcquireNextImageKHR proxy.
 vk::Result AcquireNextImage(vk::SwapchainKHR swapchain, uint64_t timeout, vk::Semaphore semaphore,
                             uint32_t& out_image_index);
 
@@ -127,9 +169,10 @@ void Prepare(vk::CommandBuffer command, const PrepareFrame& frame, const Resourc
 void SetPresentOverlayResources(const Resource* hudless, const Resource* ui_color_alpha,
                                 vk::Rect2D target_rect);
 
-// Configures DLSS-G options (eOn with numFramesToGenerate=1 on PSSR frames, or eOff with
-// eRetainResourcesWhenOff on non-PSSR / repeated frames), submits slSetConstants + overlay tags +
-// PCL markers, presents via sl.interposer.dll's vkQueuePresentKHR proxy, and updates KYTY_DLSSG_LOG.
+// Configures DLSS-G options (when FrameGenActive()), submits slSetConstants + overlay tags +
+// ePresentStart/ePresentEnd markers on the FlipQueue frame's token, presents via
+// sl.interposer.dll's vkQueuePresentKHR proxy, and updates KYTY_DLSSG_LOG.
+// Repeated / overlay-only presents (new_frame == false) do not sleep or start a new token.
 vk::Result Present(vk::SwapchainKHR swapchain, uint32_t image_index, vk::Semaphore wait_semaphore,
                    bool new_frame);
 

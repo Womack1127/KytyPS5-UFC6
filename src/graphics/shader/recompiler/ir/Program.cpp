@@ -140,6 +140,7 @@ CompiledShaderInfo Program::TakeCompiledInfo() && {
 	    .shader_hash     = shader_hash,
 	    .wave_size       = wave_size,
 	    .required_subgroup = required_subgroup,
+	    .local_invocations = local_invocations,
 	    .user_data_base  = user_data_base,
 	    .user_data_count = user_data_count,
 	    .scratch_dwords  = scratch_dwords,

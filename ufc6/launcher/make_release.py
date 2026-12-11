@@ -31,6 +31,7 @@ HOW TO PLAY
 4. Click PLAY.
 
 You need your own legally dumped copy of UFC 6 (PPSA23566, version 01.006.000). No game files are included.
+Your CPU needs AVX2 (Intel Haswell / AMD Ryzen or newer); the launcher tells you if it is missing.
 
 FIRST LAUNCH
 The first launch prepares the game's shaders from your own game files (shader_map.json says where they are;
@@ -70,7 +71,7 @@ the frames shown and the real ones, or that frame generation is not running.
 AMD GPUS
 The optimized shaders now load on AMD GPUs too (tested in replay on RDNA2 integrated graphics only).
 On Radeon RX 6000 cards one of them, which crashed AMD's shader compiler in the intro videos, is left out.
-
+{amd_note}
 PARSECTAGON ONLINE (overlay by thyaguster)
 The Parsectagon overlay is included: Casual, Ranked and Championship online lobbies, blood presets, rulesets
 and more. Press F10 in game (or hold LB + RB + Start). "Online lobby" on the launcher's Home page opens
@@ -99,6 +100,14 @@ CREDITS
 Not affiliated with Sony, EA, PORTHEON or the KytyPS5 developers.
 """
 
+# --amd: the AMD build. Its shaders folder holds AMD versions of the optimized shaders (lab\amd-audit\replace-amd4,
+# Gemini's amd-shaders 01-08: 64-lane rewrites and per-GPU .meta; loaded on AMD through the _iface_ names).
+AMD_NOTE = """This is the AMD build: its optimized shaders were rewritten for AMD GPUs (64-lane waves). In replay on
+RDNA2 integrated graphics it ran about 48% faster than v1.3's shaders. On NVIDIA cards use the main zip.
+Known issue: some Radeon cards still crash in the intro videos; AMD's driver crashes while building one of
+the game's own shaders. We are working on it.
+"""
+
 
 def sha8(p):
     return hashlib.sha256(Path(p).read_bytes()).hexdigest()[:8]
@@ -108,8 +117,9 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--engine", default=str(ROOT / "run" / "kyty_emulator-merge.exe"))
     ap.add_argument("--ver", default="v1.0")
+    ap.add_argument("--amd", action="store_true", help="AMD build: replace-amd4 shaders, -AMD name")
     a = ap.parse_args()
-    name = f"UFC6-Kyty-{a.ver}"
+    name = f"UFC6-Kyty-{a.ver}" + ("-AMD" if a.amd else "")
     out = ROOT / "publish" / "release" / name
     if out.exists() and any(p.name.startswith("_") for p in out.iterdir()):   # someone played from it: keep it
         out.rename(out.with_name(f"{name}-played-{time.strftime('%Y%m%d_%H%M%S')}"))
@@ -145,7 +155,7 @@ def main():
     exe.write_bytes(data)
     print(f"engine: {n} build paths anonymized")
     # study5 set + AMD _iface_ copies with .meta (required_subgroup / wave-agnostic); NVIDIA loads the same 58 as before
-    rep = ROOT / "lab" / "amd-audit" / "replace-amd3"
+    rep = ROOT / "lab" / "amd-audit" / ("replace-amd4" if a.amd else "replace-amd3")
     # 11699e14 (our fight-shorts cloth shader) stays out: it can hang the GPU at random (frame-225 hang, HANDOFF
     # 2026-12-09), with or without OPT3; the game's own translation runs at the same frame rate.
     skip = lambda f: f.name.startswith("11699e14b6c65766")
@@ -155,7 +165,13 @@ def main():
     (out / "dlss" / "PUT nvngx_dlss.dll HERE.txt").write_bytes(
         b"Copy NVIDIA's nvngx_dlss.dll into this folder to use PS5 Pro + DLSS (RTX graphics cards).\r\n"
         b"NVIDIA frame generation also needs NVIDIA's Streamline files here: see README.txt.\r\n")
-    (out / "README.txt").write_bytes(README.format(ver=a.ver).replace("\n", "\r\n").encode("utf-8"))
+    readme = README.format(ver=a.ver, amd_note=AMD_NOTE if a.amd else "")
+    if a.amd:   # the AMD set has its own note; the main build's AMD lines do not apply to it
+        main_amd = ("The optimized shaders now load on AMD GPUs too (tested in replay on RDNA2 integrated graphics only).\n"
+                    "On Radeon RX 6000 cards one of them, which crashed AMD's shader compiler in the intro videos, is left out.\n")
+        assert main_amd in readme
+        readme = readme.replace(main_amd, "")
+    (out / "README.txt").write_bytes(readme.replace("\n", "\r\n").encode("utf-8"))
 
     # nothing personal may ship: the user folder name, or the PC name
     bad = re.compile(rb"(?i)[\\/]users[\\/]+" + re.escape(Path.home().name.encode()) + rb"\b|" +

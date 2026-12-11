@@ -2268,7 +2268,15 @@ bool PipelineCache::StartComputeBuild(const ShaderComputeInputInfo& input_info,
 	                                     m_driver_cache, origin == ComputeOrigin::Prefetch);
 	build.result = m_compute_queue->Post(
 	    program.id,
-	    [this, create = std::move(create), compile_us = build.compile_us, origin]() mutable {
+	    [this, create = std::move(create), compile_us = build.compile_us, origin,
+	     shader_hash = build.shader_hash]() mutable {
+		    // KYTY_DEBUG_LOG_COMPUTE_CREATE=1: names the module before the driver compiles it, so a
+		    // driver compiler crash (AMD proprietary, issue #3) leaves its shader as the last line.
+		    static const bool log_create = KYTY_GETENV("KYTY_DEBUG_LOG_COMPUTE_CREATE") != nullptr;
+		    if (log_create) {
+			    PipelineCacheLog("compute create: shader {:016x} origin {}", shader_hash,
+			                     static_cast<int>(origin));
+		    }
 		    const auto started  = std::chrono::steady_clock::now();
 		    const auto pipeline = create();
 		    const auto elapsed  = std::chrono::duration_cast<std::chrono::microseconds>(

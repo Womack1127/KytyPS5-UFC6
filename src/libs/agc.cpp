@@ -4334,6 +4334,62 @@ struct TessellationDriverState {
 
 static TessellationDriverState g_tessellation_driver_state {};
 
+static bool dcb_contains_flip(const uint32_t* dcb, uint32_t size_in_dwords) {
+	if (dcb == nullptr || size_in_dwords < 2u) {
+		return false;
+	}
+	struct WalkFrame {
+		const uint32_t* data;
+		uint32_t        size_dw;
+		uint32_t        offset_dw;
+	};
+	std::array<WalkFrame, 8> stack {};
+	size_t                   depth = 1;
+	stack[0]                       = {dcb, size_in_dwords, 0u};
+	uint32_t steps                 = 0u;
+	constexpr uint32_t MaxSteps    = 65536u;
+
+	while (depth > 0 && steps < MaxSteps) {
+		auto& cur = stack[depth - 1];
+		if (cur.offset_dw >= cur.size_dw) {
+			depth--;
+			continue;
+		}
+		steps++;
+		const uint32_t  remaining = cur.size_dw - cur.offset_dw;
+		const uint32_t* packet    = cur.data + cur.offset_dw;
+		const uint32_t  header    = packet[0];
+		if (header == 0x80000000u) {
+			cur.offset_dw++;
+			continue;
+		}
+		const uint32_t packet_dw = KYTY_PM4_LEN(header);
+		if ((header >> 30u) != 3u || packet_dw < 2u || packet_dw > remaining) {
+			depth--;
+			continue;
+		}
+		const uint32_t opcode = (header >> 8u) & 0xffu;
+		if (opcode == Pm4::IT_NOP && KYTY_PM4_R(header) == Pm4::R_FLIP) {
+			return true;
+		}
+		cur.offset_dw += packet_dw;
+		if (opcode == Pm4::IT_INDIRECT_BUFFER && packet_dw == 4u) {
+			const auto* target = reinterpret_cast<const uint32_t*>(
+			    static_cast<uint64_t>(packet[1]) | (static_cast<uint64_t>(packet[2]) << 32u));
+			const uint32_t target_dw = packet[3] & 0xfffffu;
+			const bool     chain     = (packet[3] & (1u << 20u)) != 0u;
+			if (target != nullptr && target_dw >= 2u) {
+				if (chain) {
+					stack[depth - 1] = {target, target_dw, 0u};
+				} else if (depth < stack.size()) {
+					stack[depth++] = {target, target_dw, 0u};
+				}
+			}
+		}
+	}
+	return false;
+}
+
 static void submit_dcb(uint32_t* dcb, uint32_t size_in_dwords) {
 	GraphicsDbgDumpDcb("d", size_in_dwords, dcb);
 	EXIT_IF(g_renderer == nullptr);
@@ -4351,7 +4407,15 @@ int KYTY_SYSV_ABI AgcDriverSubmitDcb(const Packet* packet) {
 	     "\t flags  = 0x%02" PRIx8 "\n",
 	     reinterpret_cast<uint64_t>(packet->addr), packet->dw_num, packet->flags);
 
+	const bool has_flip = VideoOut::NeedsGuestFlipBoundary() &&
+	                      dcb_contains_flip(packet->addr, packet->dw_num);
+	if (has_flip) {
+		VideoOut::OnGuestGpuFlipBeforeSubmit();
+	}
 	submit_dcb(packet->addr, packet->dw_num);
+	if (has_flip) {
+		VideoOut::OnGuestGpuFlipAfterSubmit();
+	}
 
 	return OK;
 }
@@ -4370,6 +4434,18 @@ int KYTY_SYSV_ABI AgcDriverSubmitMultiDcbs(uint32_t* const* dcb_gpu_addrs,
 		return LibKernel::KERNEL_ERROR_EINVAL;
 	}
 
+	bool has_flip = false;
+	if (VideoOut::NeedsGuestFlipBoundary()) {
+		for (uint32_t i = 0; i < count; i++) {
+			if (dcb_contains_flip(dcb_gpu_addrs[i], dcb_sizes_in_dwords[i])) {
+				has_flip = true;
+				break;
+			}
+		}
+	}
+	if (has_flip) {
+		VideoOut::OnGuestGpuFlipBeforeSubmit();
+	}
 	for (uint32_t i = 0; i < count; i++) {
 		auto*    dcb            = dcb_gpu_addrs[i];
 		uint32_t size_in_dwords = dcb_sizes_in_dwords[i];
@@ -4381,6 +4457,9 @@ int KYTY_SYSV_ABI AgcDriverSubmitMultiDcbs(uint32_t* const* dcb_gpu_addrs,
 		if (dcb != nullptr) {
 			submit_dcb(dcb, size_in_dwords);
 		}
+	}
+	if (has_flip) {
+		VideoOut::OnGuestGpuFlipAfterSubmit();
 	}
 
 	return OK;
@@ -4438,7 +4517,16 @@ int KYTY_SYSV_ABI AgcDriverSubmitCommandBuffer(void* queue_context, const Packet
 	     "\t flags = 0x%02" PRIx8 "\n",
 	     queue, reinterpret_cast<uint64_t>(packet->addr), packet->dw_num, packet->flags);
 
+	const bool is_gfx   = !(queue >= 0x20 && queue < 0x58);
+	const bool has_flip = is_gfx && VideoOut::NeedsGuestFlipBoundary() &&
+	                      dcb_contains_flip(packet->addr, packet->dw_num);
+	if (has_flip) {
+		VideoOut::OnGuestGpuFlipBeforeSubmit();
+	}
 	submit_command_buffer(queue, packet->addr, packet->dw_num);
+	if (has_flip) {
+		VideoOut::OnGuestGpuFlipAfterSubmit();
+	}
 	return OK;
 }
 
@@ -4460,9 +4548,25 @@ int KYTY_SYSV_ABI AgcDriverSubmitMultiCommandBuffers(void*            queue_cont
 		return LibKernel::KERNEL_ERROR_EINVAL;
 	}
 
-	const uint32_t queue = get_driver_queue(queue_context);
+	const uint32_t queue    = get_driver_queue(queue_context);
+	const bool     is_gfx   = !(queue >= 0x20 && queue < 0x58);
+	bool           has_flip = false;
+	if (is_gfx && VideoOut::NeedsGuestFlipBoundary()) {
+		for (uint32_t i = 0; i < count; i++) {
+			if (dcb_contains_flip(command_buffers[i], sizes_in_dwords[i])) {
+				has_flip = true;
+				break;
+			}
+		}
+	}
+	if (has_flip) {
+		VideoOut::OnGuestGpuFlipBeforeSubmit();
+	}
 	for (uint32_t i = 0; i < count; i++) {
 		submit_command_buffer(queue, command_buffers[i], sizes_in_dwords[i]);
+	}
+	if (has_flip) {
+		VideoOut::OnGuestGpuFlipAfterSubmit();
 	}
 	return OK;
 }

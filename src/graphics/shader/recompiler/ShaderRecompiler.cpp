@@ -1170,6 +1170,18 @@ CompileResult CompileProgram(TranslateResult translated, const CompileOptions& o
 	if (!replaced) {
 		RunLightweightSpirvOpt(spirv, GetSpirvOptMode());
 	}
+	// LocalSize of the module that will run (a replacement may change it); see shaders.cpp.
+	for (size_t word = 5; word < spirv.size();) {
+		const uint32_t count  = spirv[word] >> 16u;
+		const uint32_t opcode = spirv[word] & 0xffffu;
+		if (count == 0u || opcode == 54u /* OpFunction */) break;
+		if (opcode == 16u /* OpExecutionMode */ && count >= 6u && word + 5u < spirv.size() &&
+		    spirv[word + 2u] == 17u /* LocalSize */) {
+			ir.local_invocations = spirv[word + 3u] * spirv[word + 4u] * spirv[word + 5u];
+			break;
+		}
+		word += count;
+	}
 	// KYTY_DEBUG_DUMP_SPIRV: writes the module to spv_<hash>.spv.
 	if (DumpRequested(ir.shader_hash)) {
 		const auto name = fmt::format("spv_{:016x}.spv", ir.shader_hash);

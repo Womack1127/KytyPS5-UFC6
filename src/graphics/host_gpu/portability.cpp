@@ -387,4 +387,9 @@ bool IsNvidia() noexcept {
 	return g_state.vendor_id == kVendorNvidia;
 }
 
+bool IsAmdProprietary() noexcept {
+	return g_state.vendor_id == kVendorAmd &&
+	       g_state.driver.find("AMD proprietary") != std::string::npos;
+}
+
 } // namespace Libs::Graphics::Portability

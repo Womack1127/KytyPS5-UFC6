@@ -1,0 +1,196 @@
+--- a/src/engine_compat.h
++++ b/src/engine_compat.h
+@@ -3,6 +3,7 @@
+ #if defined(UFC6_ENGINE_COMPAT_SHARED) && !defined(UFC6_ENGINE_COMPAT_IMPL)
+ int engine_fingerprint(void);
+ uintptr_t engine_new_button_rva(void);
++void engine_kyty_rvas(uintptr_t *button,uintptr_t *axis,uintptr_t *disconnect);
+ #else
+ #define WIN32_LEAN_AND_MEAN
+ #include <windows.h>
+@@ -15,6 +16,7 @@
+ static INIT_ONCE engine_identity_once=INIT_ONCE_STATIC_INIT;
+ static int engine_identity_profile;
+ static uintptr_t engine_identity_button_rva;
++static uintptr_t engine_identity_axis_rva,engine_identity_disconnect_rva;   /* profile 4: KytyPS5-UFC6 */
+ 
+ static BOOL CALLBACK engine_identity_detect(PINIT_ONCE once,PVOID parameter,PVOID *context){
+     (void)once;(void)parameter;(void)context;
+@@ -45,6 +47,34 @@
+            !memcmp(base+0x126ef60,disconnect,sizeof(disconnect)))engine_identity_profile=2;
+         return TRUE;
+     }
++    if(!lstrcmpiW(name,L"kyty_emulator.exe")){
++        /* KytyPS5-UFC6 change (2026-12): our engine has the same controller functions as "UFC 6.exe"
++         * (GameController::Button/Axis/Disconnect, identical prologues) laid out by another build.
++         * Find the one disconnect-button-axis triple within 0x400 bytes; every hook still checks its bytes. */
++        static const BYTE button[]={0x55,0x41,0x56,0x56,0x57,0x53,0x48,0x81,0xec,0xd0,0,0,0,0x48,0x8d,0xac,0x24,0x80,0,0,0};
++        static const BYTE axis[]={0x55,0x41,0x57,0x41,0x56,0x41,0x54,0x56,0x57,0x53,0x48,0x81,0xec,0xd0,0,0,0,0x48,0x8d,0xac,0x24,0x80,0,0,0};
++        static const BYTE disconnect[]={0x55,0x56,0x57,0x48,0x83,0xec,0x30,0x48,0x8d,0x6c,0x24,0x30,0x48,0xc7,0x45,0xf8,0xfe,0xff,0xff,0xff};
++        const IMAGE_SECTION_HEADER *ks=IMAGE_FIRST_SECTION(nt);
++        uintptr_t kb=0,ka=0,kd=0;unsigned triples=0;
++        for(unsigned section=0;section<nt->FileHeader.NumberOfSections;++section){
++            const IMAGE_SECTION_HEADER *s=ks+section;
++            size_t start=s->VirtualAddress,size=s->Misc.VirtualSize;
++            if(!(s->Characteristics&IMAGE_SCN_MEM_EXECUTE)||start>=image||size>image-start||size<0x1000||size>0x4000000)continue;
++            const BYTE *code=base+start;
++            for(size_t b=0x400;b+0x400+sizeof(axis)<=size;++b){
++                if(code[b]!=0x55||memcmp(code+b,button,sizeof(button)))continue;
++                for(size_t a=b+1;a<=b+0x400;++a){
++                    if(code[a]!=0x55||memcmp(code+a,axis,sizeof(axis)))continue;
++                    for(size_t d=b-0x400;d<b;++d){
++                        if(code[d]!=0x55||memcmp(code+d,disconnect,sizeof(disconnect)))continue;
++                        kb=start+b;ka=start+a;kd=start+d;if(++triples>1)return TRUE;
++                    }
++                }
++            }
++        }
++        if(triples==1){engine_identity_profile=4;engine_identity_button_rva=kb;engine_identity_axis_rva=ka;engine_identity_disconnect_rva=kd;}
++        return TRUE;
++    }
+     if(lstrcmpiW(name,L"UFC 6 novo.exe"))return TRUE;
+     static const BYTE button[]={0x55,0x41,0x57,0x41,0x56,0x56,0x57,0x53,0x48,0x81,0xec,0xc8,0,0,0};
+     static const BYTE axis[]={0x55,0x41,0x57,0x41,0x56,0x41,0x55,0x41,0x54,0x56,0x57,0x53,0x48,0x81,0xec,0xc8,0,0,0};
+@@ -68,9 +98,11 @@
+ #ifdef UFC6_ENGINE_COMPAT_IMPL
+ int engine_fingerprint(void){InitOnceExecuteOnce(&engine_identity_once,engine_identity_detect,NULL,NULL);return engine_identity_profile;}
+ uintptr_t engine_new_button_rva(void){InitOnceExecuteOnce(&engine_identity_once,engine_identity_detect,NULL,NULL);return engine_identity_button_rva;}
++void engine_kyty_rvas(uintptr_t *button,uintptr_t *axis,uintptr_t *disconnect){InitOnceExecuteOnce(&engine_identity_once,engine_identity_detect,NULL,NULL);*button=engine_identity_button_rva;*axis=engine_identity_axis_rva;*disconnect=engine_identity_disconnect_rva;}
+ #else
+ static int engine_fingerprint(void){InitOnceExecuteOnce(&engine_identity_once,engine_identity_detect,NULL,NULL);return engine_identity_profile;}
+ static inline uintptr_t engine_new_button_rva(void){InitOnceExecuteOnce(&engine_identity_once,engine_identity_detect,NULL,NULL);return engine_identity_button_rva;}
++static inline void engine_kyty_rvas(uintptr_t *button,uintptr_t *axis,uintptr_t *disconnect){InitOnceExecuteOnce(&engine_identity_once,engine_identity_detect,NULL,NULL);*button=engine_identity_button_rva;*axis=engine_identity_axis_rva;*disconnect=engine_identity_disconnect_rva;}
+ #endif
+ #endif
+ #endif
+--- a/src/quit_menu.c
++++ b/src/quit_menu.c
+@@ -67,6 +67,7 @@
+ int engine_fingerprint(void){return 0;}
+ #ifdef UFC4_OVERLAY
+ static uintptr_t engine_new_button_rva(void){return 0;}
++static void engine_kyty_rvas(uintptr_t *b,uintptr_t *a,uintptr_t *d){*b=*a=*d=0;}   /* KytyPS5-UFC6 change */
+ #endif
+ #endif
+ #ifdef UFC4_OVERLAY
+@@ -3855,7 +3856,7 @@
+             if(selection==SETTING_HIDE_REFEREE)wcscpy(line,L"Turn the referee invisible during fights (great for FPV/Ref-Cam/Photo).");
+             if(selection==SETTING_AVATAR_REPAIR)wcscpy(line,L"Restart, save Edit Appearance, then restore settings.");
+             if(selection==SETTING_AVATAR_ALWAYS)wcscpy(line,L"Untested long-term. Extra GPU readback may lower FPS.");
+-            if(selection==SETTING_AUDIO_FOCUS)wcscpy(line,engine_profile==3?L"Mute only " OVERLAY_GAME_NAME L" through its Windows audio session.":L"Silence only " OVERLAY_GAME_NAME L" while minimized or in the background.");
++            if(selection==SETTING_AUDIO_FOCUS)wcscpy(line,engine_profile==3||engine_profile==4?L"Mute only " OVERLAY_GAME_NAME L" through its Windows audio session.":L"Silence only " OVERLAY_GAME_NAME L" while minimized or in the background.");
+             if(selection==SETTING_GAME_ICONS)wcscpy(line,L"Patch the game controller icons. Restart required.");
+             if(selection==SETTING_ICONS)wcscpy(line,L"Choose a fixed icon style; automatic detection turns Off.");
+             if(selection==SETTING_AUTO_ICONS)wcscpy(line,L"Off locks the manual style. Virtual Xbox pads may need this.");
+@@ -4595,7 +4596,7 @@
+     if(GetTickCount64()>=next_theme_read){apply_theme();next_theme_read=GetTickCount64()+1000;}
+     int active = test_mode||foreground();
+     EnterCriticalSection(&lock);int mute_background=menu.mute_background;LeaveCriticalSection(&lock);
+-    if(!test_mode){if(engine_profile==3||southpaw_input_is_host())audio_session_mute_poll(mute_background,active&&!IsIconic(game_window));else audio_focus_poll(mute_background,active&&!IsIconic(game_window));}
++    if(!test_mode){if(engine_profile==3||engine_profile==4||southpaw_input_is_host())audio_session_mute_poll(mute_background,active&&!IsIconic(game_window));else audio_focus_poll(mute_background,active&&!IsIconic(game_window));}
+     int controller_active=active&&!input_redirected();
+     if(GetTickCount64()>=next_gamebar_read){refresh_gamebar();next_gamebar_read=GetTickCount64()+1000;}
+     int f10 = (GetAsyncKeyState(VK_F10) & 0x8000) != 0;
+@@ -4894,6 +4895,17 @@
+         if(!install_exact_hooks(hooks,3,&error)){log_line(error);return 0;}
+         log_line("Controller hooks installed for verified PORTHEON new engine.");return 1;
+     }
++    if(profile==4){   /* KytyPS5-UFC6 change: our engine, functions found by engine_compat.h */
++        uintptr_t kb=0,ka=0,kd=0;engine_kyty_rvas(&kb,&ka,&kd);
++        ExactHook hooks[]={
++            {base+kb,hooked_button,(void**)&original_button,button_bytes,sizeof(button_bytes)},
++            {base+ka,hooked_axis,(void**)&original_axis,axis_bytes,sizeof(axis_bytes)},
++            {base+kd,hooked_disconnect,(void**)&original_disconnect,disconnect_bytes,sizeof(disconnect_bytes)}
++        };
++        const char *error;
++        if(!install_exact_hooks(hooks,3,&error)){log_line(error);return 0;}
++        log_line("Controller hooks installed for KytyPS5-UFC6.");return 1;
++    }
+     if(profile==2&&nt->OptionalHeader.SizeOfImage==0x3c05000&&nt->FileHeader.TimeDateStamp==0x6adf7fd0){
+         static const unsigned char pb[]={0xe9,0x56,0x40,0x99,0x02},pa[]={0xe9,0x17,0x3e,0x99,0x02},pd[]={0xe9,0xb0,0x41,0x99,0x02};
+         ExactHook hooks[]={
+@@ -4929,7 +4941,12 @@
+     if(OpenProcessToken(GetCurrentProcess(),TOKEN_QUERY,&token)){if(GetTokenInformation(token,TokenElevation,&elevation,sizeof(elevation),&length))elevated=elevation.TokenIsElevated!=0;CloseHandle(token);}
+     {
+         wchar_t manifest[MAX_PATH];
+-        if(GetModuleFileNameW(instance,manifest,MAX_PATH)){
++        /* KytyPS5-UFC6 change: no implicit-layer registry entry for Kyty hosts. The in-process bootstrap
++         * (VK_ADD_LAYER_PATH + VK_INSTANCE_LAYERS) already loads the layer into the game, and a registry
++         * entry would load it into every Vulkan app and outlive the game folder. */
++        wchar_t host[MAX_PATH];const wchar_t *host_leaf=NULL;
++        if(GetModuleFileNameW(NULL,host,MAX_PATH)){host_leaf=wcsrchr(host,L'\\');host_leaf=host_leaf?host_leaf+1:host;}
++        if(!(host_leaf&&!_wcsicmp(host_leaf,L"kyty_emulator.exe"))&&GetModuleFileNameW(instance,manifest,MAX_PATH)){
+             wchar_t *ms=wcsrchr(manifest,L'\\');
+             if(ms){
+                 lstrcpyW(ms+1,L"ufc6_menu_layer.json");
+--- a/src/photo_mode.c
++++ b/src/photo_mode.c
+@@ -833,7 +833,7 @@
+ #if !defined(NATIVE_CAMERA_TEST) && !defined(QUIT_MENU_TEST)
+  if(InterlockedCompareExchange(&td_hook_installed,0,0))return;
+  int profile=engine_fingerprint();
+- if(profile!=1&&profile!=2&&profile!=3&&!southpaw_input_is_host())return;
++ if(profile!=1&&profile!=2&&profile!=3&&profile!=4&&!southpaw_input_is_host())return;
+  const unsigned char expected[]={0x55,0x48,0x89,0xe5,0x41,0x57,0x41,0x56,0x41,0x55,0x41,0x54,0x53,0x48,0x83,0xec,0x18};
+  if(!readable(0x900663260ULL,sizeof(expected)))return;
+  ExactHook hooks[]={{(unsigned char*)0x900663260ULL,(void*)hooked_td_begin,(void**)&orig_td_begin,expected,sizeof(expected)}};
+@@ -877,7 +877,7 @@
+ static void ensure_fpv_hooks(void){
+ #if !defined(NATIVE_CAMERA_TEST) && !defined(QUIT_MENU_TEST)
+  int profile=engine_fingerprint();
+- if(profile!=1&&profile!=2&&profile!=3&&!southpaw_input_is_host())return;
++ if(profile!=1&&profile!=2&&profile!=3&&profile!=4&&!southpaw_input_is_host())return;
+  if(!InterlockedCompareExchange(&skel_installed,0,0)){
+   set_mode=(Mode)0x902a84520ULL;set_pose=(Pose)0x902b85580ULL;
+   const unsigned char expected[]={0x55,0x48,0x89,0xe5,0x41,0x57,0x41,0x56,0x41,0x55,0x41,0x54,0x53,0x48,0x81,0xec,0x18,0x03,0,0};
+@@ -905,7 +905,7 @@
+ static int ensure_hud_hooks(void){
+ #if !defined(NATIVE_CAMERA_TEST) && !defined(QUIT_MENU_TEST)
+  if(InterlockedCompareExchange(&installed,0,0))return 1;
+- int profile=engine_fingerprint();if(profile!=1&&profile!=2&&profile!=3&&!southpaw_input_is_host())return PHOTO_START_BUILD;
++ int profile=engine_fingerprint();if(profile!=1&&profile!=2&&profile!=3&&profile!=4&&!southpaw_input_is_host())return PHOTO_START_BUILD;
+  set_mode=(Mode)0x902a84520ULL;set_pose=(Pose)0x902b85580ULL;
+  const unsigned char draw_a[]={0x55,0x48,0x89,0xe5,0x41,0x57,0x41,0x56,0x41,0x55,0x41,0x54,0x53,0x48,0x83,0xec,0x68};
+  const unsigned char draw_b[]={0x55,0x48,0x89,0xe5,0x41,0x57,0x41,0x56,0x41,0x55,0x41,0x54,0x53,0x48,0x83,0xec,0x78};
+--- a/src/progression_notice.c
++++ b/src/progression_notice.c
+@@ -39,7 +39,7 @@
+     /* Controller hooks replace the new engine's verified signature. Cache the
+        fingerprint in this translation unit before those hooks are installed. */
+     int profile=engine_fingerprint();
+-    return profile==1||profile==2||profile==3||southpaw_input_is_host();
++    return profile==1||profile==2||profile==3||profile==4||southpaw_input_is_host();
+ }
+ 
+ static void __attribute__((sysv_abi)) progression_status(uintptr_t service,uintptr_t response){
+@@ -62,7 +62,7 @@
+     if(InterlockedCompareExchange(&progression_state,0,0)<0)return 0;
+     if(InterlockedCompareExchange(&progression_state,0,0)>0)return 1;
+     int profile=engine_fingerprint();int southpaw=southpaw_input_is_host();
+-    if(profile!=1&&profile!=2&&profile!=3&&!southpaw){InterlockedExchange(&progression_state,-1);return 0;}
++    if(profile!=1&&profile!=2&&profile!=3&&profile!=4&&!southpaw){InterlockedExchange(&progression_state,-1);return 0;}
+     static const unsigned char head[]={0x55,0x48,0x89,0xe5,0x41,0x57,0x41,0x56,0x41,0x54,0x53,0x48,0x83,0xec,0x10};
+     MEMORY_BASIC_INFORMATION memory;
+     void *target=(void*)(GUEST_BASE+PROGRESSION_STATUS_RVA);
+--- a/src/replay_controls.c
++++ b/src/replay_controls.c
+@@ -112,7 +112,7 @@
+ #if defined(REPLAY_NATIVE_TEST) || defined(QUIT_MENU_TEST)
+  (void)post_create;(void)update;(void)cinematic_update;(void)recording_init;installed=-1;return 0;
+ #else
+- if(!engine_verified){int profile=engine_fingerprint();if(profile!=1&&profile!=2&&profile!=3){installed=-1;return 0;}engine_verified=1;}
++ if(!engine_verified){int profile=engine_fingerprint();if(profile!=1&&profile!=2&&profile!=3&&profile!=4){installed=-1;return 0;}engine_verified=1;}
+  static const unsigned char head[]={0x55,0x48,0x89,0xe5,0x41,0x57,0x41,0x56,0x41,0x55,0x41,0x54,0x53,0x48,0x83,0xec,0x48};
+  static const unsigned char seek_head[]={0x83,0xbf,0xb4,0,0,0,3,0x0f,0x85,0xbc,0,0,0,0x55,0x48,0x89,0xe5,0x53,0x50,0x48,0x8b,7,0x48,0x89,0xfb,0xc5,0xfb,0x11,0x45,0xf0,0xff,0x90};
+  unsigned char bytes[32];if(!read_memory(0x905ac5ed0ULL,bytes,sizeof(head))||memcmp(bytes,head,sizeof(head))||!read_memory(0x905ac4610ULL,bytes,sizeof(seek_head))||memcmp(bytes,seek_head,sizeof(seek_head)))return 0;
+--- a/src/photo_cage.h
++++ b/src/photo_cage.h
+@@ -65,7 +65,7 @@
+ #ifndef QUIT_MENU_TEST
+ static DWORD WINAPI cage_prepare_worker(void *unused){
+  (void)unused;
+- int profile=engine_fingerprint();if(profile!=1&&profile!=2&&profile!=3&&!southpaw_input_is_host()){InterlockedExchange(&cage_installed,-1);return 0;}
++ int profile=engine_fingerprint();if(profile!=1&&profile!=2&&profile!=3&&profile!=4&&!southpaw_input_is_host()){InterlockedExchange(&cage_installed,-1);return 0;}
+  const unsigned char ctor[]={0x55,0x48,0x89,0xe5,0x41,0x57,0x41,0x56,0x41,0x55,0x41,0x54,0x53,0x48,0x83,0xec,0x38};
+  const unsigned char tick[]={0x55,0x48,0x89,0xe5,0x41,0x57,0x41,0x56,0x53,0x48,0x81,0xec,0x98,0,0,0};
+  const unsigned char setter[]={0x48,0x8b,0x3f,0xe9,0x18,0xb3,0xff,0xff};

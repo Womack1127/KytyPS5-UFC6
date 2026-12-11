@@ -7,7 +7,9 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
+#include <deque>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -80,10 +82,11 @@ PFun_slSetConstants           g_slSetConstants           = nullptr;
 PFun_slSetTagForFrame         g_slSetTagForFrame         = nullptr;
 
 // Feature functions resolved via slGetFeatureFunction after slSetVulkanInfo.
-PFun_slDLSSGSetOptions* g_slDLSSGSetOptions = nullptr;
-PFun_slDLSSGGetState*   g_slDLSSGGetState   = nullptr;
+PFun_slDLSSGSetOptions*  g_slDLSSGSetOptions  = nullptr;
+PFun_slDLSSGGetState*    g_slDLSSGGetState    = nullptr;
 PFun_slReflexSetOptions* g_slReflexSetOptions = nullptr;
 PFun_slReflexSleep*      g_slReflexSleep      = nullptr;
+PFun_slReflexGetState*   g_slReflexGetState   = nullptr;
 PFun_slPCLSetMarker*     g_slPCLSetMarker     = nullptr;
 
 // Vulkan swapchain proxy functions from sl.interposer.dll's vkGetDeviceProcAddr.
@@ -94,11 +97,15 @@ PFN_vkGetSwapchainImagesKHR g_sl_get_swapchain_images  = nullptr;
 PFN_vkAcquireNextImageKHR   g_sl_acquire_next_image    = nullptr;
 PFN_vkQueuePresentKHR       g_sl_queue_present         = nullptr;
 
-bool g_loaded      = false;
-bool g_sl_inited   = false;
-bool g_active      = false;
-bool g_log_enabled = false;
-bool g_on_logged   = false;
+bool                  g_loaded        = false;
+bool                  g_sl_inited     = false;
+bool                  g_active        = false;
+bool                  g_dlssg_enabled = false; // true = DLSS-G + Reflex; false = Reflex-only
+bool                  g_log_enabled   = false;
+bool                  g_on_logged     = false;
+std::atomic<bool>     g_reflex_active {false};
+std::atomic<uint32_t> g_sleep_inflight {0};
+Common::Mutex         g_reflex_api_mutex;
 
 GraphicContext* g_graphics = nullptr;
 VkDevice        g_device   = VK_NULL_HANDLE;
@@ -112,14 +119,22 @@ uint32_t                 g_req_graphics_queues     = 0;
 uint32_t                 g_req_compute_queues      = 0;
 uint32_t                 g_req_optical_flow_queues = 0;
 
-// Frame state synchronized between renderPssr.cpp (Prepare) and Swapchain (Present).
-Common::Mutex     g_state_mutex;
-sl::ViewportHandle g_viewport {0};
-sl::FrameToken*   g_frame_token      = nullptr;
-uint32_t          g_frame_index      = 1;
-bool              g_has_pssr_frame   = false;
-PrepareFrame      g_last_pssr_frame {};
-bool              g_dlssg_on_last    = false;
+// Frame state synchronized between guest submit, Thread_Gpu (Prepare), and Thread_Present (Present).
+struct PssrFrameEntry {
+	sl::FrameToken* token = nullptr;
+	PrepareFrame    frame {};
+};
+
+Common::Mutex              g_state_mutex;
+sl::ViewportHandle         g_viewport {0};
+uint32_t                   g_frame_index     = 1;
+sl::FrameToken*            g_sim_token       = nullptr; // token of the currently simulating guest frame
+sl::FrameToken*            g_gpu_token       = nullptr; // token of the frame Thread_Gpu is recording
+bool                       g_gpu_render_open = false;
+std::deque<sl::FrameToken*> g_gpu_token_queue;
+std::deque<PssrFrameEntry> g_pssr_frames;
+bool                       g_dlssg_on_last   = false;
+thread_local sl::FrameToken* t_present_token = nullptr;
 
 // Optional HUD-less & UI overlay resources set in Swapchain::RecordPresentCommands.
 bool       g_has_hudless    = false;
@@ -157,6 +172,11 @@ const char* EnvDir() {
 const char* EnvUnlocker() {
 	const char* text = KYTY_GETENV("KYTY_DLSSG_UNLOCKER");
 	return (text != nullptr && text[0] != '\0') ? text : nullptr;
+}
+
+bool AmdFrameGenEnvSet() {
+	const char* text = KYTY_GETENV("KYTY_FRAMEGEN_DIR");
+	return text != nullptr && text[0] != '\0';
 }
 
 std::string DlssgStatusName(sl::DLSSGStatus status) {
@@ -329,11 +349,16 @@ void FillSlResource(const Resource& src, sl::Resource& dst) {
 	dst.usage        = static_cast<uint32_t>(src.usage);
 }
 
-sl::FrameToken* EnsureFrameTokenLocked() {
-	if (g_frame_token == nullptr && g_slGetNewFrameToken != nullptr) {
-		(void)g_slGetNewFrameToken(g_frame_token, &g_frame_index);
+sl::FrameToken* AllocFrameTokenLocked() {
+	if (g_slGetNewFrameToken == nullptr) {
+		return nullptr;
 	}
-	return g_frame_token;
+	sl::FrameToken* token = nullptr;
+	const uint32_t  idx   = g_frame_index++;
+	if (g_slGetNewFrameToken(token, &idx) != sl::Result::eOk) {
+		return nullptr;
+	}
+	return token;
 }
 
 void UnloadModules() {
@@ -358,6 +383,7 @@ void UnloadModules() {
 	g_slDLSSGGetState          = nullptr;
 	g_slReflexSetOptions       = nullptr;
 	g_slReflexSleep            = nullptr;
+	g_slReflexGetState         = nullptr;
 	g_slPCLSetMarker           = nullptr;
 	g_sl_vkGetDeviceProcAddr   = nullptr;
 	g_sl_create_swapchain      = nullptr;
@@ -368,6 +394,8 @@ void UnloadModules() {
 	g_loaded                   = false;
 	g_sl_inited                = false;
 	g_active                   = false;
+	g_dlssg_enabled            = false;
+	g_reflex_active.store(false, std::memory_order_release);
 }
 
 } // namespace
@@ -380,61 +408,97 @@ bool Requested() {
 	return on;
 }
 
+bool LowLatencyRequested() {
+	static const bool on = [] {
+		const char* text = KYTY_GETENV("KYTY_LOW_LATENCY");
+		return text != nullptr && text[0] == '1' && text[1] == '\0';
+	}();
+	return on;
+}
+
 bool Load() {
-	if (!Requested()) {
+	const bool want_dlssg       = Requested();
+	const bool want_reflex_only = !want_dlssg && LowLatencyRequested() && !AmdFrameGenEnvSet();
+	if (!want_dlssg && !want_reflex_only) {
 		return false;
 	}
-	g_hud.fg_kind.store(2, std::memory_order_relaxed);
+	if (want_dlssg) {
+		g_hud.fg_kind.store(2, std::memory_order_relaxed);
+	}
 	if (g_loaded) {
 		return true;
 	}
 #ifndef _WIN32
-	std::printf("DLSSG: not loaded: NVIDIA Streamline DLSS-G is Windows-only\n");
-	std::fflush(stdout);
+	if (want_dlssg) {
+		std::printf("DLSSG: not loaded: NVIDIA Streamline DLSS-G is Windows-only\n");
+		std::fflush(stdout);
+	}
 	return false;
 #else
-	g_log_enabled = LogEnabled();
+	g_log_enabled   = LogEnabled();
+	g_dlssg_enabled = want_dlssg;
+	const bool verbose_fail = want_dlssg || g_log_enabled;
 
-	// Optional RTX 20/30 MFG Unlocker: must be loaded via LoadLibraryW BEFORE slInit and BEFORE
-	// any Vulkan call (mfg_install.md:51-52).
-	if (const char* unlocker_env = EnvUnlocker(); unlocker_env != nullptr) {
-		const std::filesystem::path unlocker_path(unlocker_env);
-		const std::wstring          wide_unlocker = unlocker_path.wstring();
-		g_unlocker_module = LoadLibraryW(wide_unlocker.c_str());
-		if (g_unlocker_module != nullptr) {
-			std::printf("DLSSG: unlocker %s loaded\n", unlocker_env);
-			std::fflush(stdout);
-		} else {
-			std::printf("DLSSG: unlocker %s failed to load (error %lu)\n", unlocker_env,
-			            static_cast<unsigned long>(GetLastError()));
-			std::fflush(stdout);
+	// Optional RTX 20/30 MFG Unlocker (DLSS-G only): must be loaded via LoadLibraryW BEFORE slInit
+	// and BEFORE any Vulkan call (mfg_install.md:51-52).
+	if (want_dlssg) {
+		if (const char* unlocker_env = EnvUnlocker(); unlocker_env != nullptr) {
+			const std::filesystem::path unlocker_path(unlocker_env);
+			const std::wstring          wide_unlocker = unlocker_path.wstring();
+			g_unlocker_module = LoadLibraryW(wide_unlocker.c_str());
+			if (g_unlocker_module != nullptr) {
+				std::printf("DLSSG: unlocker %s loaded\n", unlocker_env);
+				std::fflush(stdout);
+			} else {
+				std::printf("DLSSG: unlocker %s failed to load (error %lu)\n", unlocker_env,
+				            static_cast<unsigned long>(GetLastError()));
+				std::fflush(stdout);
+			}
 		}
 	}
 
 	const char* dir_env = EnvDir();
 	if (dir_env == nullptr) {
-		std::printf("DLSSG: not loaded: KYTY_DLSSG_DIR (and KYTY_DLSS_DIR) is not set\n");
-		std::fflush(stdout);
+		if (verbose_fail) {
+			std::printf("%s: not loaded: KYTY_DLSSG_DIR (and KYTY_DLSS_DIR) is not set\n",
+			            want_dlssg ? "DLSSG" : "Reflex");
+			std::fflush(stdout);
+		}
+		g_dlssg_enabled = false;
 		return false;
 	}
 
 	const std::filesystem::path dir(dir_env);
-	static constexpr std::array<const char*, 6> kRequiredDlls {
+	static constexpr std::array<const char*, 6> kDlssgDlls {
 	    "sl.interposer.dll", "sl.common.dll", "sl.dlss_g.dll",
 	    "sl.reflex.dll",     "sl.pcl.dll",    "nvngx_dlssg.dll",
 	};
-	std::error_code ec;
-	for (const char* dll_name: kRequiredDlls) {
-		const auto path = dir / dll_name;
+	static constexpr std::array<const char*, 4> kReflexDlls {
+	    "sl.interposer.dll", "sl.common.dll", "sl.reflex.dll", "sl.pcl.dll",
+	};
+	const char* const* req_dlls   = want_dlssg ? kDlssgDlls.data() : kReflexDlls.data();
+	const size_t       req_count  = want_dlssg ? kDlssgDlls.size() : kReflexDlls.size();
+	std::error_code    ec;
+	for (size_t i = 0; i < req_count; ++i) {
+		const char* dll_name = req_dlls[i];
+		const auto  path     = dir / dll_name;
 		if (!std::filesystem::exists(path, ec)) {
-			std::printf("DLSSG: not loaded: missing %s in %s\n", dll_name, dir.string().c_str());
-			std::fflush(stdout);
+			if (verbose_fail) {
+				std::printf("%s: not loaded: missing %s in %s\n",
+				            want_dlssg ? "DLSSG" : "Reflex", dll_name, dir.string().c_str());
+				std::fflush(stdout);
+			}
+			g_dlssg_enabled = false;
 			return false;
 		}
 		std::string sig_why;
 		if (!VerifyNvidiaSignature(path, sig_why)) {
-			std::printf("DLSSG: not loaded: %s\n", sig_why.c_str());
-			std::fflush(stdout);
+			if (verbose_fail) {
+				std::printf("%s: not loaded: %s\n", want_dlssg ? "DLSSG" : "Reflex",
+				            sig_why.c_str());
+				std::fflush(stdout);
+			}
+			g_dlssg_enabled = false;
 			return false;
 		}
 	}
@@ -443,9 +507,13 @@ bool Load() {
 	const std::wstring          wide_interposer = interposer_path.wstring();
 	g_sl_module = LoadLibraryExW(wide_interposer.c_str(), nullptr, LOAD_WITH_ALTERED_SEARCH_PATH);
 	if (g_sl_module == nullptr) {
-		std::printf("DLSSG: not loaded: LoadLibraryExW failed for %s (error %lu)\n",
-		            interposer_path.string().c_str(), static_cast<unsigned long>(GetLastError()));
-		std::fflush(stdout);
+		if (verbose_fail) {
+			std::printf("%s: not loaded: LoadLibraryExW failed for %s (error %lu)\n",
+			            want_dlssg ? "DLSSG" : "Reflex", interposer_path.string().c_str(),
+			            static_cast<unsigned long>(GetLastError()));
+			std::fflush(stdout);
+		}
+		g_dlssg_enabled = false;
 		return false;
 	}
 
@@ -463,22 +531,30 @@ bool Load() {
 	    !bind(g_slSetConstants, "slSetConstants") ||
 	    !bind(g_slSetTagForFrame, "slSetTagForFrame") ||
 	    !bind(g_sl_vkGetDeviceProcAddr, "vkGetDeviceProcAddr")) {
-		std::printf("DLSSG: not loaded: missing Streamline entry points in sl.interposer.dll\n");
-		std::fflush(stdout);
+		if (verbose_fail) {
+			std::printf("%s: not loaded: missing Streamline entry points in sl.interposer.dll\n",
+			            want_dlssg ? "DLSSG" : "Reflex");
+			std::fflush(stdout);
+		}
 		UnloadModules();
 		return false;
 	}
 
-	const std::wstring  wide_dir     = dir.wstring();
-	const wchar_t*      plugin_paths = wide_dir.c_str();
-	const sl::Feature   features[3]  = {sl::kFeatureDLSS_G, sl::kFeatureReflex, sl::kFeaturePCL};
+	const std::wstring wide_dir     = dir.wstring();
+	const wchar_t*     plugin_paths = wide_dir.c_str();
+	const sl::Feature  dlssg_features[3]  = {sl::kFeatureDLSS_G, sl::kFeatureReflex, sl::kFeaturePCL};
+	const sl::Feature  reflex_features[2] = {sl::kFeatureReflex, sl::kFeaturePCL};
+	const sl::Feature* features     = want_dlssg ? dlssg_features : reflex_features;
+	const uint32_t     num_features = want_dlssg ? 3u : 2u;
 
 	sl::Preferences pref {};
-	pref.flags = sl::PreferenceFlags::eUseManualHooking |
-	             sl::PreferenceFlags::eUseFrameBasedResourceTagging |
-	             sl::PreferenceFlags::eDisableCLStateTracking;
+	pref.flags = want_dlssg ? (sl::PreferenceFlags::eUseManualHooking |
+	                           sl::PreferenceFlags::eUseFrameBasedResourceTagging |
+	                           sl::PreferenceFlags::eDisableCLStateTracking)
+	                        : (sl::PreferenceFlags::eUseManualHooking |
+	                           sl::PreferenceFlags::eDisableCLStateTracking);
 	pref.featuresToLoad     = features;
-	pref.numFeaturesToLoad  = 3;
+	pref.numFeaturesToLoad  = num_features;
 	pref.pathsToPlugins     = &plugin_paths;
 	pref.numPathsToPlugins  = 1;
 	pref.renderAPI          = sl::RenderAPI::eVulkan;
@@ -489,14 +565,17 @@ bool Load() {
 
 	const sl::Result init_res = g_slInit(pref, sl::kSDKVersion);
 	if (init_res != sl::Result::eOk) {
-		std::printf("DLSSG: not loaded: slInit failed (%s)\n", sl::getResultAsStr(init_res));
-		std::fflush(stdout);
+		if (verbose_fail) {
+			std::printf("%s: not loaded: slInit failed (%s)\n", want_dlssg ? "DLSSG" : "Reflex",
+			            sl::getResultAsStr(init_res));
+			std::fflush(stdout);
+		}
 		UnloadModules();
 		return false;
 	}
 	g_sl_inited = true;
 
-	// Query Vulkan instance/device extension and feature requirements for DLSS-G, Reflex, and PCL.
+	// Query Vulkan instance/device extension and feature requirements for loaded features.
 	g_inst_ext_storage.clear();
 	g_inst_ext_ptrs.clear();
 	g_dev_ext_storage.clear();
@@ -505,9 +584,9 @@ bool Load() {
 	g_req_compute_queues      = 0;
 	g_req_optical_flow_queues = 0;
 
-	for (const sl::Feature feat: features) {
+	for (uint32_t fi = 0; fi < num_features; ++fi) {
 		sl::FeatureRequirements req {};
-		if (g_slGetFeatureRequirements(feat, req) == sl::Result::eOk) {
+		if (g_slGetFeatureRequirements(features[fi], req) == sl::Result::eOk) {
 			for (uint32_t i = 0; i < req.vkNumInstanceExtensions; ++i) {
 				AddUniqueExt(g_inst_ext_storage, g_inst_ext_ptrs, req.vkInstanceExtensions[i], false);
 			}
@@ -520,9 +599,12 @@ bool Load() {
 		}
 	}
 
-	std::printf("DLSSG: Streamline asks for %u graphics, %u compute, %u optical-flow queues\n",
-	            g_req_graphics_queues, g_req_compute_queues, g_req_optical_flow_queues);
-	std::fflush(stdout);
+	if (want_dlssg || g_log_enabled) {
+		std::printf("%s: Streamline asks for %u graphics, %u compute, %u optical-flow queues\n",
+		            want_dlssg ? "DLSSG" : "Reflex", g_req_graphics_queues, g_req_compute_queues,
+		            g_req_optical_flow_queues);
+		std::fflush(stdout);
+	}
 	g_loaded = true;
 	return true;
 #endif
@@ -581,8 +663,11 @@ bool CreateSurface(VkInstance instance, void* hwnd, VkSurfaceKHR* out_surface) {
 	info.hinstance = GetModuleHandleW(nullptr);
 	info.hwnd      = static_cast<HWND>(hwnd);
 	const VkResult res = GuardedCreateSurface(create, instance, &info, out_surface);
-	std::printf("DLSSG: window surface through Streamline: %d\n", static_cast<int>(res));
-	std::fflush(stdout);
+	if (g_dlssg_enabled || g_log_enabled) {
+		std::printf("%s: window surface through Streamline: %d\n",
+		            g_dlssg_enabled ? "DLSSG" : "Reflex", static_cast<int>(res));
+		std::fflush(stdout);
+	}
 	if (res != VK_SUCCESS) {
 		return false;
 	}
@@ -615,6 +700,14 @@ bool DestroySurface(VkInstance instance, VkSurfaceKHR surface) {
 
 bool Active() {
 	return g_active;
+}
+
+bool FrameGenActive() {
+	return g_active && g_dlssg_enabled;
+}
+
+bool ReflexActive() {
+	return g_reflex_active.load(std::memory_order_acquire);
 }
 
 const std::vector<const char*>& InstanceExtensions() {
@@ -667,34 +760,40 @@ bool CheckAdapter(vk::PhysicalDevice physical_device) {
 	sl::AdapterInfo adapter {};
 	adapter.vkPhysicalDevice = static_cast<VkPhysicalDevice>(physical_device);
 
-	const sl::Result res = g_slIsFeatureSupported(sl::kFeatureDLSS_G, adapter);
+	const sl::Feature feature = g_dlssg_enabled ? sl::kFeatureDLSS_G : sl::kFeatureReflex;
+	const sl::Result  res     = g_slIsFeatureSupported(feature, adapter);
 	if (res == sl::Result::eOk) {
 		return true;
 	}
 
-	const char* reason = sl::getResultAsStr(res);
-	switch (res) {
-		case sl::Result::eErrorDriverOutOfDate:
-			reason = "driver too old (update NVIDIA driver)";
-			break;
-		case sl::Result::eErrorOSOutOfDate:
-			reason = "Windows version too old (Windows 10 2004+ with HAGS required)";
-			break;
-		case sl::Result::eErrorOSDisabledHWS:
-			reason = "Hardware-Accelerated GPU Scheduling (HAGS) is disabled in Windows";
-			break;
-		case sl::Result::eErrorAdapterNotSupported:
-		case sl::Result::eErrorNoSupportedAdapterFound:
-		case sl::Result::eErrorFeatureFailedToLoad:
-			reason = "GPU not supported (RTX 40/50 required; RTX 20/30 need the unlocker via KYTY_DLSSG_UNLOCKER)";
-			break;
-		case sl::Result::eErrorFeatureMissing:
-			reason = "feature plugin missing (sl.dlss_g.dll / nvngx_dlssg.dll)";
-			break;
-		default: break;
+	if (g_dlssg_enabled) {
+		const char* reason = sl::getResultAsStr(res);
+		switch (res) {
+			case sl::Result::eErrorDriverOutOfDate:
+				reason = "driver too old (update NVIDIA driver)";
+				break;
+			case sl::Result::eErrorOSOutOfDate:
+				reason = "Windows version too old (Windows 10 2004+ with HAGS required)";
+				break;
+			case sl::Result::eErrorOSDisabledHWS:
+				reason = "Hardware-Accelerated GPU Scheduling (HAGS) is disabled in Windows";
+				break;
+			case sl::Result::eErrorAdapterNotSupported:
+			case sl::Result::eErrorNoSupportedAdapterFound:
+			case sl::Result::eErrorFeatureFailedToLoad:
+				reason = "GPU not supported (RTX 40/50 required; RTX 20/30 need the unlocker via KYTY_DLSSG_UNLOCKER)";
+				break;
+			case sl::Result::eErrorFeatureMissing:
+				reason = "feature plugin missing (sl.dlss_g.dll / nvngx_dlssg.dll)";
+				break;
+			default: break;
+		}
+		std::printf("DLSSG: not loaded: %s (%s)\n", reason, sl::getResultAsStr(res));
+		std::fflush(stdout);
+	} else if (g_log_enabled) {
+		std::printf("Reflex: not loaded: adapter unsupported (%s)\n", sl::getResultAsStr(res));
+		std::fflush(stdout);
 	}
-	std::printf("DLSSG: not loaded: %s (%s)\n", reason, sl::getResultAsStr(res));
-	std::fflush(stdout);
 	Shutdown();
 	return false;
 }
@@ -704,8 +803,11 @@ bool Init(GraphicContext& graphics, const QueuePlan& queues) {
 		return false;
 	}
 	if (!queues.valid) {
-		std::printf("DLSSG: not loaded: the device has no free queues for Streamline\n");
-		std::fflush(stdout);
+		if (g_dlssg_enabled || g_log_enabled) {
+			std::printf("%s: not loaded: the device has no free queues for Streamline\n",
+			            g_dlssg_enabled ? "DLSSG" : "Reflex");
+			std::fflush(stdout);
+		}
 		Shutdown();
 		return false;
 	}
@@ -735,8 +837,11 @@ bool Init(GraphicContext& graphics, const QueuePlan& queues) {
 
 	const sl::Result info_res = g_slSetVulkanInfo(vk_info);
 	if (info_res != sl::Result::eOk) {
-		std::printf("DLSSG: not loaded: slSetVulkanInfo failed (%s)\n", sl::getResultAsStr(info_res));
-		std::fflush(stdout);
+		if (g_dlssg_enabled || g_log_enabled) {
+			std::printf("%s: not loaded: slSetVulkanInfo failed (%s)\n",
+			            g_dlssg_enabled ? "DLSSG" : "Reflex", sl::getResultAsStr(info_res));
+			std::fflush(stdout);
+		}
 		Shutdown();
 		return false;
 	}
@@ -753,18 +858,23 @@ bool Init(GraphicContext& graphics, const QueuePlan& queues) {
 	    !get_vk(g_sl_get_swapchain_images, "vkGetSwapchainImagesKHR") ||
 	    !get_vk(g_sl_acquire_next_image, "vkAcquireNextImageKHR") ||
 	    !get_vk(g_sl_queue_present, "vkQueuePresentKHR")) {
-		std::printf("DLSSG: not loaded: sl.interposer.dll did not return Vulkan swapchain hooks\n");
-		std::fflush(stdout);
+		if (g_dlssg_enabled || g_log_enabled) {
+			std::printf("%s: not loaded: sl.interposer.dll did not return Vulkan swapchain hooks\n",
+			            g_dlssg_enabled ? "DLSSG" : "Reflex");
+			std::fflush(stdout);
+		}
 		Shutdown();
 		return false;
 	}
 
 	void* fn_ptr = nullptr;
-	if (g_slGetFeatureFunction(sl::kFeatureDLSS_G, "slDLSSGSetOptions", fn_ptr) == sl::Result::eOk) {
-		g_slDLSSGSetOptions = reinterpret_cast<PFun_slDLSSGSetOptions*>(fn_ptr);
-	}
-	if (g_slGetFeatureFunction(sl::kFeatureDLSS_G, "slDLSSGGetState", fn_ptr) == sl::Result::eOk) {
-		g_slDLSSGGetState = reinterpret_cast<PFun_slDLSSGGetState*>(fn_ptr);
+	if (g_dlssg_enabled) {
+		if (g_slGetFeatureFunction(sl::kFeatureDLSS_G, "slDLSSGSetOptions", fn_ptr) == sl::Result::eOk) {
+			g_slDLSSGSetOptions = reinterpret_cast<PFun_slDLSSGSetOptions*>(fn_ptr);
+		}
+		if (g_slGetFeatureFunction(sl::kFeatureDLSS_G, "slDLSSGGetState", fn_ptr) == sl::Result::eOk) {
+			g_slDLSSGGetState = reinterpret_cast<PFun_slDLSSGGetState*>(fn_ptr);
+		}
 	}
 	if (g_slGetFeatureFunction(sl::kFeatureReflex, "slReflexSetOptions", fn_ptr) == sl::Result::eOk) {
 		g_slReflexSetOptions = reinterpret_cast<PFun_slReflexSetOptions*>(fn_ptr);
@@ -772,21 +882,36 @@ bool Init(GraphicContext& graphics, const QueuePlan& queues) {
 	if (g_slGetFeatureFunction(sl::kFeatureReflex, "slReflexSleep", fn_ptr) == sl::Result::eOk) {
 		g_slReflexSleep = reinterpret_cast<PFun_slReflexSleep*>(fn_ptr);
 	}
+	if (g_slGetFeatureFunction(sl::kFeatureReflex, "slReflexGetState", fn_ptr) == sl::Result::eOk) {
+		g_slReflexGetState = reinterpret_cast<PFun_slReflexGetState*>(fn_ptr);
+	}
 	if (g_slGetFeatureFunction(sl::kFeaturePCL, "slPCLSetMarker", fn_ptr) == sl::Result::eOk) {
 		g_slPCLSetMarker = reinterpret_cast<PFun_slPCLSetMarker*>(fn_ptr);
 	}
 
-	if (g_slDLSSGSetOptions == nullptr || g_slDLSSGGetState == nullptr) {
+	if (g_dlssg_enabled && (g_slDLSSGSetOptions == nullptr || g_slDLSSGGetState == nullptr)) {
 		std::printf("DLSSG: not loaded: feature unsupported (slDLSSGSetOptions/GetState unavailable)\n");
 		std::fflush(stdout);
 		Shutdown();
 		return false;
 	}
+	if (!g_dlssg_enabled && (g_slReflexSetOptions == nullptr || g_slReflexSleep == nullptr)) {
+		if (g_log_enabled) {
+			std::printf("Reflex: not loaded: slReflexSetOptions/Sleep unavailable\n");
+			std::fflush(stdout);
+		}
+		Shutdown();
+		return false;
+	}
 
-	// Reflex Low Latency is mandatory for DLSS-G (ProgrammingGuideDLSS_G.md:684).
+	// Enable Reflex Low Latency + Boost: this emulator is CPU-bound on Thread_Gpu (~25-28 ms/frame)
+	// while GPU work is ~10-16 ms, so Boost keeps GPU clocks up across CPU-bound idle gaps and
+	// shortens GPU/DLSS-G tail latency. useMarkersToOptimize stays false to avoid oscillation from
+	// async Thread_Gpu jitter; frameLimitUs=0 defers pacing to VideoOut / KYTY_DEBUG_FRAME_LIMIT_MS.
 	if (g_slReflexSetOptions != nullptr) {
+		Common::LockGuard api_lock(g_reflex_api_mutex);
 		sl::ReflexOptions reflex_opts {};
-		reflex_opts.mode                 = sl::ReflexMode::eLowLatency;
+		reflex_opts.mode                 = sl::ReflexMode::eLowLatencyWithBoost;
 		reflex_opts.frameLimitUs         = 0;
 		reflex_opts.useMarkersToOptimize = false;
 		(void)g_slReflexSetOptions(reflex_opts);
@@ -794,6 +919,7 @@ bool Init(GraphicContext& graphics, const QueuePlan& queues) {
 
 	g_active    = true;
 	g_on_logged = false;
+	g_reflex_active.store(g_slReflexSleep != nullptr, std::memory_order_release);
 	return true;
 }
 
@@ -802,7 +928,7 @@ bool CreateSwapchain(const vk::SwapchainCreateInfoKHR& create_info, bool hdr_act
 	if (!g_active || g_sl_create_swapchain == nullptr || g_sl_get_swapchain_images == nullptr) {
 		return false;
 	}
-	if (hdr_active && create_info.imageFormat == vk::Format::eR16G16B16A16Sfloat) {
+	if (g_dlssg_enabled && hdr_active && create_info.imageFormat == vk::Format::eR16G16B16A16Sfloat) {
 		// DLSS-G supports HDR10/BT.2100 (A2B10G10R10_UNORM), not FP16/scRGB (ProgrammingGuideDLSS_G.md:746-751).
 		std::printf("DLSSG: not loaded: FP16 HDR swapchain format is unsupported by DLSS-G (use HDR10 or SDR)\n");
 		std::fflush(stdout);
@@ -810,14 +936,18 @@ bool CreateSwapchain(const vk::SwapchainCreateInfoKHR& create_info, bool hdr_act
 	}
 
 	VkSwapchainCreateInfoKHR vk_ci = static_cast<VkSwapchainCreateInfoKHR>(create_info);
-	vk_ci.imageUsage |= VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+	if (g_dlssg_enabled) {
+		vk_ci.imageUsage |= VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+	}
 
 	VkSwapchainKHR raw_swap = VK_NULL_HANDLE;
 	const VkResult cr = g_sl_create_swapchain(g_device, &vk_ci, nullptr, &raw_swap);
 	if (cr != VK_SUCCESS || raw_swap == VK_NULL_HANDLE) {
-		std::printf("DLSSG: not loaded: Streamline vkCreateSwapchainKHR failed (%d)\n",
-		            static_cast<int>(cr));
-		std::fflush(stdout);
+		if (g_dlssg_enabled || g_log_enabled) {
+			std::printf("%s: not loaded: Streamline vkCreateSwapchainKHR failed (%d)\n",
+			            g_dlssg_enabled ? "DLSSG" : "Reflex", static_cast<int>(cr));
+			std::fflush(stdout);
+		}
 		return false;
 	}
 
@@ -847,8 +977,14 @@ bool CreateSwapchain(const vk::SwapchainCreateInfoKHR& create_info, bool hdr_act
 	g_log_presented_frames = 0;
 
 	if (!g_on_logged) {
-		std::printf("DLSSG: on, %ux%u, 2x\n", g_swapchain_w, g_swapchain_h);
-		std::fflush(stdout);
+		if (g_dlssg_enabled) {
+			std::printf("DLSSG: on, %ux%u, 2x (Reflex Boost)\n", g_swapchain_w, g_swapchain_h);
+			std::fflush(stdout);
+		} else if (g_log_enabled) {
+			std::printf("Reflex: on, %ux%u (low latency, no frame gen)\n", g_swapchain_w,
+			            g_swapchain_h);
+			std::fflush(stdout);
+		}
 		g_on_logged = true;
 	}
 	return true;
@@ -859,11 +995,181 @@ void DestroySwapchain(vk::SwapchainKHR swapchain) {
 		g_sl_destroy_swapchain(g_device, static_cast<VkSwapchainKHR>(swapchain), nullptr);
 	}
 	Common::LockGuard lock(g_state_mutex);
-	g_has_pssr_frame = false;
-	g_has_hudless    = false;
-	g_has_ui         = false;
-	g_dlssg_on_last  = false;
-	g_frame_token    = nullptr;
+	g_pssr_frames.clear();
+	g_has_hudless   = false;
+	g_has_ui        = false;
+	g_dlssg_on_last = false;
+}
+
+void* EndGuestSimulation() {
+	if (!g_reflex_active.load(std::memory_order_acquire)) {
+		return nullptr;
+	}
+	sl::FrameToken* token = nullptr;
+	{
+		Common::LockGuard lock(g_state_mutex);
+		if (g_sim_token == nullptr) {
+			g_sim_token = AllocFrameTokenLocked();
+			if (g_sim_token != nullptr) {
+				g_gpu_token_queue.push_back(g_sim_token);
+				if (g_gpu_token_queue.size() > 32) {
+					g_gpu_token_queue.pop_front();
+				}
+			}
+		}
+		token       = g_sim_token;
+		g_sim_token = nullptr;
+	}
+	if (token != nullptr && g_slPCLSetMarker != nullptr &&
+	    g_reflex_active.load(std::memory_order_acquire)) {
+		(void)g_slPCLSetMarker(sl::PCLMarker::eSimulationEnd, *token);
+	}
+	return static_cast<void*>(token);
+}
+
+void BeginNextGuestFrame() {
+	if (!g_reflex_active.load(std::memory_order_acquire)) {
+		return;
+	}
+	struct SleepGuard {
+		SleepGuard() { g_sleep_inflight.fetch_add(1, std::memory_order_acq_rel); }
+		~SleepGuard() { g_sleep_inflight.fetch_sub(1, std::memory_order_acq_rel); }
+	} guard;
+	if (!g_reflex_active.load(std::memory_order_acquire)) {
+		return;
+	}
+
+	sl::FrameToken* next_token = nullptr;
+	{
+		Common::LockGuard lock(g_state_mutex);
+		next_token  = AllocFrameTokenLocked();
+		g_sim_token = next_token;
+		if (next_token != nullptr) {
+			g_gpu_token_queue.push_back(next_token);
+			if (g_gpu_token_queue.size() > 32) {
+				g_gpu_token_queue.pop_front();
+			}
+		}
+	}
+	if (next_token == nullptr) {
+		return;
+	}
+	if (g_slReflexSleep != nullptr) {
+		(void)g_slReflexSleep(*next_token);
+	}
+	if (g_slPCLSetMarker != nullptr && g_reflex_active.load(std::memory_order_acquire)) {
+		(void)g_slPCLSetMarker(sl::PCLMarker::eSimulationStart, *next_token);
+	}
+}
+
+void OnGpuRenderStart() {
+	if (!g_reflex_active.load(std::memory_order_acquire)) {
+		return;
+	}
+	sl::FrameToken* token = nullptr;
+	{
+		Common::LockGuard lock(g_state_mutex);
+		if (g_gpu_render_open) {
+			return;
+		}
+		if (!g_gpu_token_queue.empty()) {
+			token = g_gpu_token_queue.front();
+			g_gpu_token_queue.pop_front();
+		} else {
+			// Frame 0 started on Thread_Gpu before the guest's first flip submit.
+			if (g_sim_token == nullptr) {
+				g_sim_token = AllocFrameTokenLocked();
+			}
+			token = g_sim_token;
+		}
+		g_gpu_token       = token;
+		g_gpu_render_open = true;
+	}
+	if (token != nullptr && g_slPCLSetMarker != nullptr &&
+	    g_reflex_active.load(std::memory_order_acquire)) {
+		(void)g_slPCLSetMarker(sl::PCLMarker::eRenderSubmitStart, *token);
+	}
+}
+
+void OnGpuRenderEnd(void* flip_token) {
+	if (!g_reflex_active.load(std::memory_order_acquire)) {
+		return;
+	}
+	sl::FrameToken* token = nullptr;
+	{
+		Common::LockGuard lock(g_state_mutex);
+		if (!g_gpu_render_open && flip_token == nullptr) {
+			return;
+		}
+		token             = g_gpu_token != nullptr ? g_gpu_token : static_cast<sl::FrameToken*>(flip_token);
+		g_gpu_token       = nullptr;
+		g_gpu_render_open = false;
+	}
+	if (token != nullptr && g_slPCLSetMarker != nullptr &&
+	    g_reflex_active.load(std::memory_order_acquire)) {
+		(void)g_slPCLSetMarker(sl::PCLMarker::eRenderSubmitEnd, *token);
+	}
+}
+
+void* CurrentGpuFrameToken() {
+	if (!g_reflex_active.load(std::memory_order_acquire)) {
+		return nullptr;
+	}
+	Common::LockGuard lock(g_state_mutex);
+	return static_cast<void*>(g_gpu_token);
+}
+
+void SetCurrentPresentToken(void* token) {
+	t_present_token = static_cast<sl::FrameToken*>(token);
+}
+
+bool GetReflexLatencyStats(ReflexLatencyStats& out) {
+	out = {};
+	if (!g_reflex_active.load(std::memory_order_acquire) || g_slReflexGetState == nullptr) {
+		return false;
+	}
+	sl::ReflexState state {};
+	sl::Result      res = sl::Result::eErrorNotInitialized;
+	{
+		Common::LockGuard api_lock(g_reflex_api_mutex);
+		if (!g_reflex_active.load(std::memory_order_acquire) || g_slReflexGetState == nullptr) {
+			return false;
+		}
+		res = g_slReflexGetState(state);
+	}
+	if (res != sl::Result::eOk || !state.latencyReportAvailable) {
+		return false;
+	}
+
+	std::vector<double> sim_to_present;
+	std::vector<double> sim_to_gpu_end;
+	sim_to_present.reserve(sl::kReflexFrameReportCount);
+	sim_to_gpu_end.reserve(sl::kReflexFrameReportCount);
+	for (int i = 0; i < sl::kReflexFrameReportCount; ++i) {
+		const auto& r = state.frameReport[i];
+		if (r.simStartTime == 0 || r.presentEndTime < r.simStartTime) {
+			continue;
+		}
+		sim_to_present.push_back(static_cast<double>(r.presentEndTime - r.simStartTime) * 1e-3);
+		if (r.gpuRenderEndTime >= r.simStartTime && r.gpuRenderEndTime != 0) {
+			sim_to_gpu_end.push_back(static_cast<double>(r.gpuRenderEndTime - r.simStartTime) * 1e-3);
+		}
+	}
+	if (sim_to_present.empty()) {
+		return false;
+	}
+	std::sort(sim_to_present.begin(), sim_to_present.end());
+	const size_t n            = sim_to_present.size();
+	out.sim_to_present_p50_ms = sim_to_present[(n - 1) * 50 / 100];
+	out.sim_to_present_p95_ms = sim_to_present[(n - 1) * 95 / 100];
+	out.sim_to_present_max_ms = sim_to_present.back();
+	out.sample_count          = static_cast<uint32_t>(n);
+	if (!sim_to_gpu_end.empty()) {
+		std::sort(sim_to_gpu_end.begin(), sim_to_gpu_end.end());
+		out.sim_to_gpu_end_p50_ms = sim_to_gpu_end[(sim_to_gpu_end.size() - 1) * 50 / 100];
+		out.has_gpu_end           = true;
+	}
+	return true;
 }
 
 vk::Result AcquireNextImage(vk::SwapchainKHR swapchain, uint64_t timeout, vk::Semaphore semaphore,
@@ -871,31 +1177,35 @@ vk::Result AcquireNextImage(vk::SwapchainKHR swapchain, uint64_t timeout, vk::Se
 	if (g_sl_acquire_next_image == nullptr) {
 		return vk::Result::eErrorOutOfDateKHR;
 	}
-	sl::FrameToken* token = nullptr;
-	{
-		Common::LockGuard lock(g_state_mutex);
-		token = EnsureFrameTokenLocked();
-	}
-	if (token != nullptr && g_slReflexSleep != nullptr) {
-		(void)g_slReflexSleep(*token);
-	}
-	if (token != nullptr && g_slPCLSetMarker != nullptr) {
-		(void)g_slPCLSetMarker(sl::PCLMarker::eSimulationStart, *token);
-		(void)g_slPCLSetMarker(sl::PCLMarker::eSimulationEnd, *token);
-		(void)g_slPCLSetMarker(sl::PCLMarker::eRenderSubmitStart, *token);
-	}
-	return static_cast<vk::Result>(g_sl_acquire_next_image(
+	const VkResult res = g_sl_acquire_next_image(
 	    g_device, static_cast<VkSwapchainKHR>(swapchain), timeout,
-	    static_cast<VkSemaphore>(semaphore), VK_NULL_HANDLE, &out_image_index));
+	    static_cast<VkSemaphore>(semaphore), VK_NULL_HANDLE, &out_image_index);
+	if (res == VK_ERROR_DEVICE_LOST) {
+		g_reflex_active.store(false, std::memory_order_release);
+	}
+	return static_cast<vk::Result>(res);
 }
 
 void Prepare(vk::CommandBuffer command, const PrepareFrame& frame, const Resource& depth,
              const Resource& motion) {
-	if (!g_active || g_slSetTagForFrame == nullptr) {
+	if (!g_active || !g_dlssg_enabled || g_slSetTagForFrame == nullptr) {
 		return;
 	}
 	Common::LockGuard lock(g_state_mutex);
-	sl::FrameToken*   token = EnsureFrameTokenLocked();
+	sl::FrameToken*   token = g_gpu_token;
+	if (token == nullptr) {
+		if (!g_gpu_token_queue.empty()) {
+			token = g_gpu_token_queue.front();
+			g_gpu_token_queue.pop_front();
+		} else {
+			if (g_sim_token == nullptr) {
+				g_sim_token = AllocFrameTokenLocked();
+			}
+			token = g_sim_token;
+		}
+		g_gpu_token       = token;
+		g_gpu_render_open = true;
+	}
 	if (token == nullptr) {
 		return;
 	}
@@ -918,13 +1228,21 @@ void Prepare(vk::CommandBuffer command, const PrepareFrame& frame, const Resourc
 	(void)g_slSetTagForFrame(*token, g_viewport, tags, 2,
 	                         static_cast<sl::CommandBuffer*>(static_cast<VkCommandBuffer>(command)));
 
-	g_last_pssr_frame = frame;
-	g_has_pssr_frame  = true;
+	auto it = std::find_if(g_pssr_frames.begin(), g_pssr_frames.end(),
+	                       [token](const PssrFrameEntry& e) { return e.token == token; });
+	if (it != g_pssr_frames.end()) {
+		it->frame = frame;
+	} else {
+		g_pssr_frames.push_back({token, frame});
+		if (g_pssr_frames.size() > 16) {
+			g_pssr_frames.pop_front();
+		}
+	}
 }
 
 void SetPresentOverlayResources(const Resource* hudless, const Resource* ui_color_alpha,
                                 vk::Rect2D target_rect) {
-	if (!g_active) {
+	if (!g_active || !g_dlssg_enabled) {
 		return;
 	}
 	Common::LockGuard lock(g_state_mutex);
@@ -949,53 +1267,64 @@ vk::Result Present(vk::SwapchainKHR swapchain, uint32_t image_index, vk::Semapho
 		return vk::Result::eErrorOutOfDateKHR;
 	}
 
-	sl::FrameToken* token     = nullptr;
+	// Repeated or overlay-only presents (new_frame == false) never sleep, never allocate a new
+	// FrameToken, and never emit PCL markers.
+	sl::FrameToken* token     = new_frame ? t_present_token : nullptr;
 	bool            enable_fg = false;
-	{
+	if (g_dlssg_enabled) {
 		Common::LockGuard lock(g_state_mutex);
-		token     = EnsureFrameTokenLocked();
-		enable_fg = g_has_pssr_frame && new_frame;
+		PrepareFrame      pssr_frame {};
+		bool              has_pssr = false;
+		if (new_frame && token != nullptr) {
+			auto it = std::find_if(g_pssr_frames.begin(), g_pssr_frames.end(),
+			                       [token](const PssrFrameEntry& e) { return e.token == token; });
+			if (it != g_pssr_frames.end()) {
+				pssr_frame = it->frame;
+				has_pssr   = true;
+			}
+		}
+		enable_fg = new_frame && has_pssr && token != nullptr;
+
+		// Fixed 2x (numFramesToGenerate = 1). On frames without a PSSR2 request (menus,
+		// loading screens, paused/repeated frames), set mode = eOff with
+		// eRetainResourcesWhenOff so toggling in and out does not reallocate or stutter
+		// (ProgrammingGuideDLSS_G.md:588-604).
+		sl::DLSSGOptions opts {};
+		opts.mode                = enable_fg ? sl::DLSSGMode::eOn : sl::DLSSGMode::eOff;
+		opts.numFramesToGenerate = 1;
+		opts.flags               = sl::DLSSGFlags::eRetainResourcesWhenOff;
+		if (g_slDLSSGSetOptions != nullptr) {
+			(void)g_slDLSSGSetOptions(g_viewport, opts);
+		}
 
 		if (token != nullptr) {
-			// Fixed 2x (numFramesToGenerate = 1). On frames without a PSSR2 request (menus,
-			// loading screens, paused/repeated frames), set mode = eOff with
-			// eRetainResourcesWhenOff so toggling in and out does not reallocate or stutter
-			// (ProgrammingGuideDLSS_G.md:588-604).
-			sl::DLSSGOptions opts {};
-			opts.mode                = enable_fg ? sl::DLSSGMode::eOn : sl::DLSSGMode::eOff;
-			opts.numFramesToGenerate = 1;
-			opts.flags               = sl::DLSSGFlags::eRetainResourcesWhenOff;
-			if (g_slDLSSGSetOptions != nullptr) {
-				(void)g_slDLSSGSetOptions(g_viewport, opts);
-			}
-
 			if (enable_fg) {
 				// Populate sl::Constants from PSSR2. Camera matrices/basis vectors are not provided
 				// by PSSR2 and remain at Streamline's INVALID_FLOAT / default sentinel values.
 				sl::Constants consts {};
-				consts.jitterOffset = {g_last_pssr_frame.jitter[0], g_last_pssr_frame.jitter[1]};
+				consts.jitterOffset = {pssr_frame.jitter[0], pssr_frame.jitter[1]};
 				// Streamline expects mvecScale to convert stored motion vectors to normalized UV
 				// [-1, 1] / [0, 1] space; PSSR2 motion_scale converts to pixel units.
-				const float inv_w = g_last_pssr_frame.width > 0
-				                        ? (1.0f / static_cast<float>(g_last_pssr_frame.width))
+				const float inv_w = pssr_frame.width > 0
+				                        ? (1.0f / static_cast<float>(pssr_frame.width))
 				                        : 1.0f;
-				const float inv_h = g_last_pssr_frame.height > 0
-				                        ? (1.0f / static_cast<float>(g_last_pssr_frame.height))
+				const float inv_h = pssr_frame.height > 0
+				                        ? (1.0f / static_cast<float>(pssr_frame.height))
 				                        : 1.0f;
-				consts.mvecScale = {g_last_pssr_frame.motion_scale[0] * inv_w,
-				                    g_last_pssr_frame.motion_scale[1] * inv_h};
-				if (g_last_pssr_frame.width > 0 && g_last_pssr_frame.height > 0) {
+				consts.mvecScale = {pssr_frame.motion_scale[0] * inv_w,
+				                    pssr_frame.motion_scale[1] * inv_h};
+				if (pssr_frame.width > 0 && pssr_frame.height > 0) {
 					consts.cameraAspectRatio =
-					    static_cast<float>(g_last_pssr_frame.width) /
-					    static_cast<float>(g_last_pssr_frame.height);
+					    static_cast<float>(pssr_frame.width) /
+					    static_cast<float>(pssr_frame.height);
 				}
-				consts.depthInverted         = g_last_pssr_frame.reverse_depth ? sl::Boolean::eTrue
-				                                                               : sl::Boolean::eFalse;
+				consts.depthInverted         = pssr_frame.reverse_depth ? sl::Boolean::eTrue
+				                                                        : sl::Boolean::eFalse;
 				consts.cameraMotionIncluded  = sl::Boolean::eTrue;
 				consts.motionVectorsJittered = sl::Boolean::eFalse;
 				consts.motionVectors3D       = sl::Boolean::eFalse;
 				consts.motionVectorsDilated  = sl::Boolean::eFalse;
-				consts.reset               = (g_last_pssr_frame.reset || !g_dlssg_on_last)
+				consts.reset               = (pssr_frame.reset || !g_dlssg_on_last)
 				                                 ? sl::Boolean::eTrue
 				                                 : sl::Boolean::eFalse;
 				consts.orthographicProjection = sl::Boolean::eFalse;
@@ -1062,14 +1391,15 @@ vk::Result Present(vk::SwapchainKHR swapchain, uint32_t image_index, vk::Semapho
 			}
 		}
 
-		g_has_pssr_frame = false;
-		g_has_hudless    = false;
-		g_has_ui         = false;
-		g_dlssg_on_last  = enable_fg;
+		g_has_hudless   = false;
+		g_has_ui        = false;
+		g_dlssg_on_last = enable_fg;
 	}
 
-	if (token != nullptr && g_slPCLSetMarker != nullptr) {
-		(void)g_slPCLSetMarker(sl::PCLMarker::eRenderSubmitEnd, *token);
+	const bool emit_present_markers =
+	    new_frame && token != nullptr && g_slPCLSetMarker != nullptr &&
+	    g_reflex_active.load(std::memory_order_acquire);
+	if (emit_present_markers) {
 		(void)g_slPCLSetMarker(sl::PCLMarker::ePresentStart, *token);
 	}
 
@@ -1088,20 +1418,25 @@ vk::Result Present(vk::SwapchainKHR swapchain, uint32_t image_index, vk::Semapho
 		Common::LockGuard q_lock(g_graphics->queue_mutex);
 		res = g_sl_queue_present(static_cast<VkQueue>(g_graphics->queue), &present);
 	}
+	if (res == VK_ERROR_DEVICE_LOST) {
+		g_reflex_active.store(false, std::memory_order_release);
+	}
 
-	if (token != nullptr && g_slPCLSetMarker != nullptr) {
+	if (emit_present_markers && g_reflex_active.load(std::memory_order_acquire)) {
 		(void)g_slPCLSetMarker(sl::PCLMarker::ePresentEnd, *token);
 	}
 
-	// Advance frame token for the next frame.
-	{
+	if (g_dlssg_enabled && res == VK_SUCCESS && token != nullptr) {
 		Common::LockGuard lock(g_state_mutex);
-		g_frame_index++;
-		g_frame_token = nullptr;
+		auto it = std::find_if(g_pssr_frames.begin(), g_pssr_frames.end(),
+		                       [token](const PssrFrameEntry& e) { return e.token == token; });
+		if (it != g_pssr_frames.end()) {
+			g_pssr_frames.erase(g_pssr_frames.begin(), std::next(it));
+		}
 	}
 
 	// Per second: the F3 overlay's frame generation line; with KYTY_DLSSG_LOG=1 also the log line.
-	{
+	if (g_dlssg_enabled && new_frame) {
 		g_log_real_frames++;
 		const uint64_t est_presented = enable_fg ? 2u : 1u;
 		g_log_presented_frames += est_presented;
@@ -1151,6 +1486,17 @@ vk::Result Present(vk::SwapchainKHR swapchain, uint32_t image_index, vk::Semapho
 }
 
 void Shutdown() {
+	g_reflex_active.store(false, std::memory_order_release);
+	if (g_slReflexSetOptions != nullptr) {
+		Common::LockGuard api_lock(g_reflex_api_mutex);
+		sl::ReflexOptions off_opts {};
+		off_opts.mode = sl::ReflexMode::eOff;
+		(void)g_slReflexSetOptions(off_opts);
+	}
+	const auto deadline = Clock::now() + std::chrono::milliseconds(250);
+	while (g_sleep_inflight.load(std::memory_order_acquire) > 0 && Clock::now() < deadline) {
+		Common::Thread::SleepMicro(500);
+	}
 	if (g_sl_inited && g_slShutdown != nullptr) {
 		(void)g_slShutdown();
 		g_sl_inited = false;
@@ -1164,8 +1510,18 @@ void Shutdown() {
 	g_req_graphics_queues     = 0;
 	g_req_compute_queues      = 0;
 	g_req_optical_flow_queues = 0;
-	g_frame_token       = nullptr;
-	g_on_logged         = false;
+	{
+		Common::LockGuard lock(g_state_mutex);
+		g_sim_token       = nullptr;
+		g_gpu_token       = nullptr;
+		g_gpu_render_open = false;
+		g_gpu_token_queue.clear();
+		g_pssr_frames.clear();
+		g_has_hudless     = false;
+		g_has_ui          = false;
+		g_dlssg_on_last   = false;
+	}
+	g_on_logged = false;
 	UnloadModules();
 }
 

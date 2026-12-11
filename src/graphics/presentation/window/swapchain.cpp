@@ -1006,8 +1006,10 @@ void Swapchain::Create() {
 	}
 	EXIT_IF(m_handle == nullptr);
 	LOGF("Vulkan presentation: %s%s\n", m_hdr_active ? "HDR10 (PQ)" : "SDR",
-	     m_dlssg_active ? " (NVIDIA DLSS-G swapchain)"
-	                    : (m_fg_active ? " (AMD FSR FG swapchain)" : ""));
+	     m_dlssg_active
+	         ? (Dlssg::FrameGenActive() ? " (NVIDIA DLSS-G swapchain)"
+	                                    : " (NVIDIA Reflex swapchain)")
+	         : (m_fg_active ? " (AMD FSR FG swapchain)" : ""));
 	EXIT_NOT_IMPLEMENTED(m_images.empty());
 
 	m_image_views.resize(m_images.size());
@@ -1734,20 +1736,22 @@ Swapchain::Status Swapchain::Present(bool new_frame) {
 	vk::Result result;
 	if (m_dlssg_active) {
 		DrainStats::ReasonScope reason(DrainStats::Reason::PresentFrame);
-		Dlssg::Resource         ui_res {};
-		const Dlssg::Resource*  ui_ptr      = nullptr;
-		if (m_fg_ui_has_content && m_fg_ui_image.image != nullptr) {
-			ui_res.image  = static_cast<VkImage>(m_fg_ui_image.image);
-			ui_res.view   = static_cast<VkImageView>(m_fg_ui_view);
-			ui_res.layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-			ui_res.format = static_cast<VkFormat>(m_fg_ui_image.format);
-			ui_res.usage  = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT |
-			                VK_IMAGE_USAGE_SAMPLED_BIT;
-			ui_res.width  = m_fg_ui_image.extent.width;
-			ui_res.height = m_fg_ui_image.extent.height;
-			ui_ptr        = &ui_res;
+		if (Dlssg::FrameGenActive()) {
+			Dlssg::Resource        ui_res {};
+			const Dlssg::Resource* ui_ptr = nullptr;
+			if (m_fg_ui_has_content && m_fg_ui_image.image != nullptr) {
+				ui_res.image  = static_cast<VkImage>(m_fg_ui_image.image);
+				ui_res.view   = static_cast<VkImageView>(m_fg_ui_view);
+				ui_res.layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+				ui_res.format = static_cast<VkFormat>(m_fg_ui_image.format);
+				ui_res.usage  = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT |
+				                VK_IMAGE_USAGE_SAMPLED_BIT;
+				ui_res.width  = m_fg_ui_image.extent.width;
+				ui_res.height = m_fg_ui_image.extent.height;
+				ui_ptr        = &ui_res;
+			}
+			Dlssg::SetPresentOverlayResources(nullptr, ui_ptr, m_fg_target_rect);
 		}
-		Dlssg::SetPresentOverlayResources(nullptr, ui_ptr, m_fg_target_rect);
 		result = Dlssg::Present(m_handle, m_image_index, ready, new_frame);
 	} else if (m_fg_active) {
 		// Do NOT hold graphics.queue_mutex here: AMD's proxy present submits on gameQueue via our

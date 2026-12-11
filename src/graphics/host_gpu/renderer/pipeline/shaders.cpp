@@ -1412,7 +1412,30 @@ Common::UniqueFunction<vk::Pipeline> PrepareComputePipeline(GraphicContext&     
 	// A replacement whose .meta requires a subgroup size (e.g. 32 for NVIDIA-written shaders on
 	// AMD RDNA) gets that size instead of the guest wave size.
 	const auto required          = input_info.stage.program->required_subgroup;
-	const auto wave_size         = required != 0u ? required : input_info.stage.program->wave_size;
+	auto       wave_size         = required != 0u ? required : input_info.stage.program->wave_size;
+	// AMD's proprietary compiler (26.11.2, GitHub issue #3) crashes building some 32-invocation
+	// workgroups as wave64 (null read in amdvlk64, e.g. 94c98dbff3cbab22 / cc675f20baaea91b at the
+	// intro). A workgroup of at most 32 invocations is one subgroup at either size, with the same
+	// lanes, and the translation never reads the subgroup size, so it is built as wave32 there.
+	// KYTY_AMD_SMALL_WG_WAVE32=0 turns this off.
+	static const bool small_wave32 = [] {
+		const char* value = KYTY_GETENV("KYTY_AMD_SMALL_WG_WAVE32");
+		return value == nullptr || value[0] != '0';
+	}();
+	// The precompile replay's input_info has no thread counts; the module's LocalSize is exact.
+	const auto threads = input_info.stage.program->local_invocations;
+	if (small_wave32 && required == 0u && wave_size > 32u && threads != 0u && threads <= 32u &&
+	    graphics.min_subgroup_size <= 32u && Portability::IsAmdProprietary()) {
+		wave_size = 32u;
+	}
+	static const bool log_create = KYTY_GETENV("KYTY_DEBUG_LOG_COMPUTE_CREATE") != nullptr;
+	if (log_create) {
+		Log::WriteToConsoleAndLog(fmt::format(
+		    "compute prepare: shader {:016x} wave {} (program {} required {}) invocations {} "
+		    "min {} amd {}\n",
+		    input_info.stage.program->shader_hash, wave_size, input_info.stage.program->wave_size,
+		    required, threads, graphics.min_subgroup_size, Portability::IsAmdProprietary()));
+	}
 	const bool required_subgroup = graphics.compute_subgroup_size_control_enabled &&
 	                               wave_size >= graphics.min_subgroup_size &&
 	                               wave_size <= graphics.max_subgroup_size;
