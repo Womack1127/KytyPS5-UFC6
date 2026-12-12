@@ -51,12 +51,8 @@ uint32_t EmitDsMaskedLaneRead(EmitterState& state, uint32_t source, uint32_t tar
 	if (state.lane_count == 2 || state.split_wave) {
 		target = Binary(state, spv::OpBitwiseAnd, TypeU32(state), target, ConstantU32(state, 31));
 	}
-	const auto shuffled = state.builder.AllocateId();
-	state.builder.AddFunction(spv::OpGroupNonUniformShuffle, TypeU32(state), shuffled,
-	                          ConstantU32(state, spv::ScopeSubgroup), source, target);
-	const auto source_exec = state.builder.AllocateId();
-	state.builder.AddFunction(spv::OpGroupNonUniformShuffle, TypeBool(state), source_exec,
-	                          ConstantU32(state, spv::ScopeSubgroup), exec, target);
+	const auto shuffled    = EmitSubgroupShuffle(state, TypeU32(state), source, target);
+	const auto source_exec = EmitSubgroupShuffle(state, TypeBool(state), exec, target);
 	const auto source_active =
 	    AndCondition(state, source_exec, EmitSubgroupLaneActiveBool(state, target));
 	return Select(state, TypeU32(state), source_active, shuffled, ConstantU32(state, 0));
@@ -233,6 +229,12 @@ uint32_t LoadCoherentU32(EmitterState& state, uint32_t address) {
 	state.builder.AddFunction(spv::OpAccessChain, TypePhysicalU32Pointer(state), pointer, base,
 	                          ConstantU32(state, 0));
 	const auto value = state.builder.AllocateId();
+	if (AtomicCoherentLoads(state)) {
+		state.builder.AddFunction(spv::OpAtomicLoad, TypeU32(state), value, pointer,
+		                          ConstantU32(state, spv::ScopeDevice),
+		                          ConstantU32(state, spv::MemorySemanticsMaskNone));
+		return value;
+	}
 	state.builder.AddFunction(spv::OpLoad, TypeU32(state), value, pointer,
 	                          spv::MemoryAccessAlignedMask | spv::MemoryAccessVolatileMask,
 	                          uint32_t {4});
@@ -488,12 +490,7 @@ uint32_t LoadWordInBounds(ValueEmitContext& ctx, const MemoryResourceAccess& res
                           uint32_t index) {
 	const auto value   = ctx.state.builder.AllocateId();
 	const auto pointer = EmitMemoryElementPointer(ctx.state, resource, index);
-	if (resource.physical) {
-		EmitBufferElementLoad(ctx.state, TypeU32(ctx.state), value, pointer, resource);
-		return value;
-	}
-	ctx.state.builder.AddFunction(spv::OpLoad, TypeU32(ctx.state), value, pointer,
-	                              resource.memory_access);
+	EmitBufferElementLoad(ctx.state, TypeU32(ctx.state), value, pointer, resource);
 	return value;
 }
 
@@ -3024,10 +3021,7 @@ uint32_t EmitAppendConsume(ValueEmitContext& ctx, const IR::Inst& inst) {
 	if (state.split_wave) {
 		return ExchangeWaveValue(state, atomic, source_lane);
 	}
-	const auto result = state.builder.AllocateId();
-	state.builder.AddFunction(spv::OpGroupNonUniformShuffle, TypeU32(state), result,
-	                          ConstantU32(state, spv::ScopeSubgroup), atomic, source_lane);
-	return result;
+	return EmitSubgroupShuffle(state, TypeU32(state), atomic, source_lane);
 }
 
 uint32_t EmitReadConst(ValueEmitContext& ctx, const IR::Inst& inst) {
@@ -3264,9 +3258,14 @@ uint32_t EmitPermuteU32(ValueEmitContext& ctx, const IR::Inst& inst) {
 	const auto source = Select(state, TypeU32(state), active,
 	                           Binary(state, spv::OpBitwiseOr, TypeU32(state), base,
 	                                  EmitFindUMsb32(state, writers)), lane);
-	const auto result = state.builder.AllocateId();
-	state.builder.AddFunction(spv::OpGroupNonUniformShuffle, TypeU32(state), result,
-	                          ConstantU32(state, spv::ScopeSubgroup), ctx.Arg(inst, 0), source);
+	uint32_t result = 0;
+	if (HideShuffleChains()) {
+		result = EmitSubgroupShuffle(state, TypeU32(state), ctx.Arg(inst, 0), source);
+	} else {
+		result = state.builder.AllocateId();
+		state.builder.AddFunction(spv::OpGroupNonUniformShuffle, TypeU32(state), result,
+		                          ConstantU32(state, spv::ScopeSubgroup), ctx.Arg(inst, 0), source);
+	}
 	return Select(state, TypeU32(state), active, result, ConstantU32(state, 0));
 }
 

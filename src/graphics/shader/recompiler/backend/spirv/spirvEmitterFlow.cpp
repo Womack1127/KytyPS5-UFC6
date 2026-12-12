@@ -2,6 +2,7 @@
 
 #include "common/logging/log.h"
 #include "common/switches.h"
+#include "graphics/host_gpu/portability.h"
 #include "graphics/shader/recompiler/ShaderRecompiler.h"
 
 #include <algorithm>
@@ -695,15 +696,52 @@ uint32_t EmitIdentity(ValueEmitContext&, uint32_t value) {
 
 void EmitVoid(ValueEmitContext&) {}
 
+bool WaveBarriersOnly(const EmitterState& state) {
+	static const bool enabled = [] {
+		const char* text = KYTY_GETENV("KYTY_AMD_WAVE_BARRIERS");
+		return text != nullptr ? text[0] != '0' : Portability::IsAmdProprietary();
+	}();
+	const auto* workgroup = ShaderWorkgroupInput(state.program.stage, state.input_info);
+	if (!enabled || state.program.stage != ShaderType::Compute || workgroup == nullptr) {
+		return false;
+	}
+	// A workgroup of one wave has no s_barrier, and needs the wider scope's wait for its stores (a
+	// store, S_WAITCNT_VSCNT, then an atomic other waves act on: BVH refit cs 011414bb5f37f6bc).
+	return std::max(workgroup->threads_num[0], 1u) * std::max(workgroup->threads_num[1], 1u) *
+	           std::max(workgroup->threads_num[2], 1u) >
+	       state.program.wave_size;
+}
+
+bool AtomicCoherentLoads(const EmitterState& state) {
+	static const bool enabled = [] {
+		const char* text = KYTY_GETENV("KYTY_AMD_ATOMIC_LOADS");
+		return text != nullptr ? text[0] != '0' : Portability::IsAmdProprietary();
+	}();
+	return enabled && state.program.stage == ShaderType::Compute;
+}
+
+void EmitSubgroupBarrier(EmitterState& state, uint32_t memory_scope, uint32_t semantics) {
+	if (WaveBarriersOnly(state)) {
+		state.builder.AddFunction(spv::OpMemoryBarrier, ConstantU32(state, spv::ScopeSubgroup),
+		                          ConstantU32(state, semantics));
+		return;
+	}
+	state.builder.AddFunction(spv::OpControlBarrier, ConstantU32(state, spv::ScopeSubgroup),
+	                          ConstantU32(state, memory_scope), ConstantU32(state, semantics));
+}
+
 void EmitStoreCompletion(EmitterState& state) {
 	// A split wave spans two host subgroups of its workgroup.
 	NoteWaveSync(state);
-	state.builder.AddFunction(
-	    spv::OpControlBarrier,
-	    ConstantU32(state, state.split_wave ? spv::ScopeWorkgroup : spv::ScopeSubgroup),
-	    ConstantU32(state, spv::ScopeDevice),
-	    ConstantU32(state, spv::MemorySemanticsReleaseMask | spv::MemorySemanticsUniformMemoryMask |
-	                          spv::MemorySemanticsImageMemoryMask));
+	const auto semantics = static_cast<uint32_t>(spv::MemorySemanticsReleaseMask |
+	                                             spv::MemorySemanticsUniformMemoryMask |
+	                                             spv::MemorySemanticsImageMemoryMask);
+	if (!state.split_wave) {
+		EmitSubgroupBarrier(state, spv::ScopeDevice, semantics);
+		return;
+	}
+	state.builder.AddFunction(spv::OpControlBarrier, ConstantU32(state, spv::ScopeWorkgroup),
+	                          ConstantU32(state, spv::ScopeDevice), ConstantU32(state, semantics));
 }
 
 // KYTY_LDS_WAIT_BARRIER=1: S_WAITCNT lgkmcnt(0) in a shader that writes LDS waits for the whole
@@ -745,9 +783,8 @@ void EmitLdsSubgroupBarrier(EmitterState& state) {
 	const auto memory = state.lds_storage_class == spv::StorageClassStorageBuffer
 	                        ? spv::MemorySemanticsUniformMemoryMask
 	                        : spv::MemorySemanticsWorkgroupMemoryMask;
-	state.builder.AddFunction(spv::OpControlBarrier, ConstantU32(state, spv::ScopeSubgroup),
-	                          ConstantU32(state, spv::ScopeWorkgroup),
-	                          ConstantU32(state, spv::MemorySemanticsAcquireReleaseMask | memory));
+	EmitSubgroupBarrier(state, spv::ScopeWorkgroup,
+	                    static_cast<uint32_t>(spv::MemorySemanticsAcquireReleaseMask | memory));
 }
 
 void EmitBarrier(EmitterState& state) {
@@ -868,14 +905,51 @@ uint32_t EmitUndefU1(EmitterState& state, const IR::Inst& inst) {
 	return result;
 }
 
+bool HideShuffleChains() {
+	static const bool hide = [] {
+		const char* text = KYTY_GETENV("KYTY_AMD_SHUFFLE_XOR");
+		return text != nullptr ? text[0] != '0' : Portability::IsAmdProprietary();
+	}();
+	return hide;
+}
+
+uint32_t EmitSubgroupShuffle(EmitterState& state, uint32_t type, uint32_t value, uint32_t lane) {
+	const auto shuffle = [&](uint32_t result_type, uint32_t source) {
+		const auto result = state.builder.AllocateId();
+		state.builder.AddFunction(spv::OpGroupNonUniformShuffle, result_type, result,
+		                          ConstantU32(state, spv::ScopeSubgroup), source, lane);
+		return result;
+	};
+	// Before any type lookup: a lookup can allocate an id and change the translation.
+	if (!HideShuffleChains()) {
+		return shuffle(type, value);
+	}
+	const auto u32  = TypeU32(state);
+	const bool cast = type == TypeF32(state) || type == TypeI32(state);
+	if (type != u32 && !cast) {
+		return shuffle(type, value);
+	}
+	const auto hidden = EmitBinaryU32(state, spv::OpBitwiseXor,
+	                                  cast ? Unary(state, spv::OpBitcast, u32, value) : value,
+	                                  EmitHostSubgroupLane(state));
+	const auto restored = EmitBinaryU32(state, spv::OpBitwiseXor, shuffle(u32, hidden), lane);
+	return cast ? Unary(state, spv::OpBitcast, type, restored) : restored;
+}
+
 // Reads `value` from `lane` of a split wave's 32-lane half: within the invocation's own host
 // subgroup, for operations that stay within rows or halves of the wave.
 uint32_t ReadHostSubgroupLane(EmitterState& state, uint32_t type, uint32_t value, uint32_t lane) {
-	const auto result = state.builder.AllocateId();
-	state.builder.AddFunction(spv::OpGroupNonUniformShuffle, type, result,
-	                          ConstantU32(state, spv::ScopeSubgroup), value,
-	                          EmitBinaryU32(state, spv::OpBitwiseAnd, lane, ConstantU32(state, 31)));
-	return result;
+	// The optimized shaders are matched by the exact translation: without the XOR every id keeps its
+	// order (here and at the other callers with this check).
+	if (!HideShuffleChains()) {
+		const auto result = state.builder.AllocateId();
+		state.builder.AddFunction(spv::OpGroupNonUniformShuffle, type, result,
+		                          ConstantU32(state, spv::ScopeSubgroup), value,
+		                          EmitBinaryU32(state, spv::OpBitwiseAnd, lane, ConstantU32(state, 31)));
+		return result;
+	}
+	return EmitSubgroupShuffle(
+	    state, type, value, EmitBinaryU32(state, spv::OpBitwiseAnd, lane, ConstantU32(state, 31)));
 }
 
 uint32_t EmitDppMoveU32(ValueEmitContext& ctx, const IR::Inst& inst) {

@@ -428,6 +428,27 @@ uint32_t OutputVariableForExport(const EmitterState& state, const IR::ExportInfo
 uint32_t ConstantU32(EmitterState& state, uint32_t value);
 
 uint32_t EmitSubgroupLocalInvocationId(EmitterState& state);
+// AMD's proprietary compiler adds a workgroup-wide s_barrier to every release whose memory scope is the
+// workgroup or wider, and to subgroup-scope control barriers. Waves that then leave a loop at different
+// rounds, or skip a branch, fall out of step and hang or read LDS too early (the title's look-back sorts
+// cs d229fdc15cc3565f and 17352139aaa5233c: device lost at the first menu, driver 26.11.2). There, barriers the
+// guest does not have are limited to the subgroup, whose lanes run in lockstep as the guest's do.
+// KYTY_AMD_WAVE_BARRIERS=0 turns that off, =1 does it on every GPU.
+bool WaveBarriersOnly(const EmitterState& state);
+// AMD's proprietary compiler moves a Volatile load out of a loop that only waits for its value to change
+// (the same sorts' look-back: the wave then spins on its first read for ever). An atomic load stays.
+// KYTY_AMD_ATOMIC_LOADS=0 turns that off, =1 does it on every GPU.
+bool AtomicCoherentLoads(const EmitterState& state);
+// Orders one subgroup's memory accesses; also waits for its lanes unless WaveBarriersOnly.
+void EmitSubgroupBarrier(EmitterState& state, uint32_t memory_scope, uint32_t semantics);
+// Every OpGroupNonUniformShuffle goes through here. AMD's proprietary compiler crashes (null read at
+// amdvlk64+0xaff2d7, driver 26.11.2) on a dword shuffle whose value comes from another shuffle through
+// a select, the shape of a wave scan. Each lane XORs its own number into the value and the reader XORs
+// the source lane's back out, which changes no bit but hides the chain from it (inverting the value
+// does not always: the compiler moves that through the select). KYTY_AMD_SHUFFLE_XOR=0 turns that off,
+// =1 does it on every GPU.
+bool     HideShuffleChains();
+uint32_t EmitSubgroupShuffle(EmitterState& state, uint32_t type, uint32_t value, uint32_t lane);
 // Whether a wave32 guest program may run in a 64-lane host subgroup (vertex stages: drivers need
 // not take a required subgroup size there). Host lanes 32-63 are then a second guest wave, so
 // lane choices and ballots stay within the invocation's own 32 lanes.

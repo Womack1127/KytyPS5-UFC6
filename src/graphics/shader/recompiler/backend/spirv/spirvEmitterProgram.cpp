@@ -1340,22 +1340,31 @@ uint32_t ValueEmitContext::Shuffle(const IR::Inst& inst, size_t index, uint32_t 
 		                           ExchangeWaveValue(state, Unary(state, spv::OpBitcast, u32, value),
 		                                             lane));
 	}
+	const bool hide  = HideShuffleChains();
 	const auto scope = ConstantU32(state, spv::ScopeSubgroup);
-	const auto low   = state.builder.AllocateId();
+	auto       low   = hide ? 0u : state.builder.AllocateId();
 	if (other_half == nullptr) {
+		if (hide) {
+			return EmitSubgroupShuffle(state, type, Arg(inst, index), lane);
+		}
 		state.builder.AddFunction(spv::OpGroupNonUniformShuffle, type, low, scope, Arg(inst, index),
 		                          lane);
 		return low;
 	}
 	const auto physical_lane =
 	    EmitBinaryU32(state, spv::OpBitwiseAnd, lane, ConstantU32(state, 31));
-	const auto high    = state.builder.AllocateId();
+	auto       high    = hide ? 0u : state.builder.AllocateId();
 	const auto in_high = state.builder.AllocateId();
 	const auto value   = state.builder.AllocateId();
-	state.builder.AddFunction(spv::OpGroupNonUniformShuffle, type, low, scope,
-	                          HalfArg(inst, index, 0), physical_lane);
-	state.builder.AddFunction(spv::OpGroupNonUniformShuffle, type, high, scope,
-	                          HalfArg(inst, index, 1), physical_lane);
+	if (hide) {
+		low  = EmitSubgroupShuffle(state, type, HalfArg(inst, index, 0), physical_lane);
+		high = EmitSubgroupShuffle(state, type, HalfArg(inst, index, 1), physical_lane);
+	} else {
+		state.builder.AddFunction(spv::OpGroupNonUniformShuffle, type, low, scope,
+		                          HalfArg(inst, index, 0), physical_lane);
+		state.builder.AddFunction(spv::OpGroupNonUniformShuffle, type, high, scope,
+		                          HalfArg(inst, index, 1), physical_lane);
+	}
 	state.builder.AddFunction(spv::OpINotEqual, TypeBool(state), in_high,
 	                          EmitBinaryU32(state, spv::OpBitwiseAnd, lane, ConstantU32(state, 32)),
 	                          ConstantU32(state, 0));

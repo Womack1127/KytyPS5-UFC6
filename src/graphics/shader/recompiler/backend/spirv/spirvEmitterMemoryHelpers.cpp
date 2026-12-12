@@ -354,6 +354,13 @@ uint32_t LoadFlattenedSrtWord(EmitterState& state, uint32_t index) {
 
 void EmitBufferElementLoad(EmitterState& state, uint32_t type, uint32_t result, uint32_t pointer,
                            const MemoryResourceAccess& access) {
+	if ((access.memory_access & spv::MemoryAccessVolatileMask) != spv::MemoryAccessMaskNone && type == TypeU32(state) &&
+	    AtomicCoherentLoads(state)) {
+		state.builder.AddFunction(spv::OpAtomicLoad, type, result, pointer,
+		                          ConstantU32(state, spv::ScopeDevice),
+		                          ConstantU32(state, spv::MemorySemanticsMaskNone));
+		return;
+	}
 	if (access.physical) {
 		state.builder.AddFunction(spv::OpLoad, type, result, pointer,
 		                          static_cast<uint32_t>(access.memory_access | spv::MemoryAccessAlignedMask),
@@ -735,7 +742,9 @@ uint32_t EmitAtomicOperation(ValueEmitContext& ctx, const IR::Inst& inst, uint32
 }
 
 void EmitAtomicMemoryBarrier(EmitterState& state, IR::ResourceKind kind) {
-	const auto scope  = kind == IR::ResourceKind::Lds ? spv::ScopeWorkgroup : spv::ScopeDevice;
+	const auto scope  = WaveBarriersOnly(state)             ? spv::ScopeSubgroup
+	                    : kind == IR::ResourceKind::Lds ? spv::ScopeWorkgroup
+	                                                    : spv::ScopeDevice;
 	const auto memory = [&] {
 		switch (kind) {
 			case IR::ResourceKind::Lds:
