@@ -708,7 +708,149 @@ void Stop() {
 	g_enabled.store(false, std::memory_order_relaxed);
 }
 
+#ifdef _WIN32
+extern "C" __declspec(dllimport) int __stdcall QueryThreadCycleTime(void* thread, unsigned long long* cycles);
+#endif
+
+namespace {
+// What the calling thread recorded since its last "fl" line; only Thread_Gpu prints, so its own.
+thread_local std::array<uint64_t, KindCount> t_frame_log_values {};
+thread_local std::array<uint32_t, KindCount> t_frame_log_counts {};
+std::atomic<uint64_t>                        g_frame_log_other_wait {0};
+std::atomic<uint64_t>                        g_frame_log_frame {1};
+
+// stdout is unbuffered, so a printf in the middle of a frame costs several writes. Lines wait here and
+// go out together about once a second (a killed run loses the last second).
+void FrameLogLine(const std::string& line) {
+	static std::mutex  mutex;
+	static std::string text;
+	static int64_t     written = 0;
+	std::string        out;
+	{
+		std::scoped_lock lock(mutex);
+		text += line;
+		const int64_t now = SteadyNs();
+		if (now - written < 1'000'000'000) {
+			return;
+		}
+		written = now;
+		out.swap(text);
+	}
+	std::fwrite(out.data(), 1, out.size(), stdout);
+}
+} // namespace
+
+bool FrameLogEnabled() noexcept {
+	static const bool enabled = [] {
+		const char* text = std::getenv("KYTY_FRAME_LOG");
+		return text != nullptr && text[0] == '1';
+	}();
+	return enabled && Enabled();
+}
+
+uint64_t FrameLogFrame() noexcept {
+	return g_frame_log_frame.load(std::memory_order_relaxed);
+}
+
+void FrameLogEnd() noexcept {
+	if (!FrameLogEnabled()) {
+		return;
+	}
+	unsigned long long cycles = 0;
+#ifdef _WIN32
+	(void)QueryThreadCycleTime(reinterpret_cast<void*>(static_cast<intptr_t>(-2)), &cycles);
+#endif
+	using Common::DebugCounters::Counter;
+	static constexpr std::array<Counter, 5> Counters {Counter::GpuFaults, Counter::BufferUploadBytes,
+	                                                  Counter::TextureUploadBytes, Counter::ShadersCompiled,
+	                                                  Counter::PipelinesCreated};
+	static std::array<uint64_t, 5> last {};
+	std::array<uint64_t, 5>        delta {};
+	for (size_t i = 0; i < Counters.size(); i++) {
+		const uint64_t now = Common::DebugCounters::Get(Counters[i]);
+		delta[i]           = now - last[i];
+		last[i]            = now;
+	}
+	static unsigned long long last_cycles = 0;
+	static uint64_t           last_tsc    = 0;
+	static uint64_t           last_ns     = 0;
+	const uint64_t            tsc         = __rdtsc();
+	const uint64_t            ns          = static_cast<uint64_t>(SteadyNs());
+	const auto us = [](Kind kind) { return t_frame_log_values[static_cast<size_t>(kind)] / 1000; };
+	const uint64_t join = g_frame_join_ns.exchange(0, std::memory_order_relaxed);
+	// frame, end time, length, cycles used / cycles passed, draws, dispatches, then us Thread_Gpu spent
+	// joining uploads, in full drains, tick waits, priority waits, blocked polls, idle, compiling shaders,
+	// creating pipelines and walking ahead, us other threads waited for the GPU, drains, page faults,
+	// KiB uploaded to buffers and textures, shaders, pipelines.
+	FrameLogLine(fmt::format(
+	    "fl {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {}\n", FrameLogFrame(), ns,
+	    last_ns != 0 ? (ns - last_ns) / 1000 : 0, cycles - last_cycles, tsc - last_tsc,
+	    g_frame_draws.exchange(0, std::memory_order_relaxed),
+	    g_frame_dispatches.exchange(0, std::memory_order_relaxed), join / 1000, us(Kind::FullDrain),
+	    us(Kind::TickWait), us(Kind::PriorityWait), us(Kind::BlockedPoll), us(Kind::GpuThreadIdle),
+	    us(Kind::ShaderCompile), us(Kind::PipelineCreate), us(Kind::Lookahead),
+	    g_frame_log_other_wait.exchange(0, std::memory_order_relaxed) / 1000,
+	    t_frame_log_counts[static_cast<size_t>(Kind::FullDrain)], delta[0], delta[1] / 1024, delta[2] / 1024,
+	    delta[3], delta[4]));
+	t_frame_log_values.fill(0);
+	t_frame_log_counts.fill(0);
+	last_cycles = cycles;
+	last_tsc    = tsc;
+	last_ns     = ns;
+	g_frame_log_frame.fetch_add(1, std::memory_order_relaxed);
+}
+
+void FrameLogGpu(uint64_t frame, uint64_t start_ns, uint64_t end_ns, uint64_t busy_ns) noexcept {
+	// Buffers are read in submission order: a newer frame's buffer closes the one before it.
+	static uint64_t current = 0, first = 0, last = 0, busy = 0, buffers = 0;
+	if (frame > current) {
+		if (buffers != 0) {
+			FrameLogLine(fmt::format("fg {} {} {} {} {}\n", current, busy / 1000, (last - first) / 1000, first, buffers));
+		}
+		current = frame;
+		first   = start_ns;
+		last    = end_ns;
+		busy    = 0;
+		buffers = 0;
+	}
+	first = std::min(first, start_ns);
+	last  = std::max(last, end_ns);
+	busy += busy_ns;
+	buffers++;
+}
+
+void FrameLogZones(uint64_t frame, const ZoneSample* samples, size_t count) noexcept {
+	static uint64_t                                       current = 0;
+	static std::map<std::pair<uint32_t, uint64_t>, uint64_t> sums;
+	if (frame > current) {
+		if (!sums.empty()) {
+			std::vector<std::pair<uint64_t, std::pair<uint32_t, uint64_t>>> top;
+			for (const auto& [key, ns]: sums) {
+				top.push_back({ns, key});
+			}
+			std::sort(top.rbegin(), top.rend());
+			std::string line = fmt::format("fz {}", current);
+			for (size_t i = 0; i < top.size() && i < 40; i++) {
+				line += fmt::format(" {}:{:016x}:{}", top[i].second.first, top[i].second.second, top[i].first / 1000);
+			}
+			FrameLogLine(line + "\n");
+		}
+		sums.clear();
+		current = frame;
+	}
+	for (size_t i = 0; i < count; i++) {
+		sums[{static_cast<uint32_t>(samples[i].zone), samples[i].key}] += samples[i].ns;
+	}
+}
+
 void Record(Kind kind, Reason reason, uint32_t pm4_op, uint64_t value) noexcept {
+	if (FrameLogEnabled()) [[unlikely]] {
+		t_frame_log_values[static_cast<size_t>(kind)] += value;
+		t_frame_log_counts[static_cast<size_t>(kind)]++;
+		if ((kind == Kind::FullDrain || kind == Kind::TickWait || kind == Kind::PriorityWait) && !GuestGpu::IsGpuThread()) {
+			g_frame_log_other_wait.fetch_add(value, std::memory_order_relaxed);
+		}
+	}
 	auto& cell = g_cells[Index(kind, reason, pm4_op)];
 	cell.count.fetch_add(1, std::memory_order_relaxed);
 	cell.value.fetch_add(value, std::memory_order_relaxed);
@@ -1048,6 +1190,10 @@ void CountFrame(bool new_frame) noexcept {
 			g_frame_ms[static_cast<size_t>(std::clamp<int64_t>(ms, 0, FrameBuckets - 1))]
 			    .fetch_add(1, std::memory_order_relaxed);
 			ReportHitch(ms);
+			if (FrameLogEnabled()) [[unlikely]] {
+				FrameLogLine(fmt::format("fp {} {}\n", TimelineNow(),
+				                         std::chrono::duration_cast<std::chrono::microseconds>(now - last).count()));
+			}
 		}
 		last = now;
 	}

@@ -92,7 +92,7 @@ static int Classify(const Cheat *c, const int *ws, int *hookOn)
 }
 static int CheatState(HANDLE h, unsigned long long base, int ci, unsigned value, int *hookOn)
 {
-    const Cheat *c = &CHEATS[ci]; int ws[3];
+    const Cheat *c = &CHEATS[ci]; int ws[NWMAX];
     for (int i = 0; i < c->nwin; i++) {
         unsigned char cur[WMAX]; SIZE_T got = 0; int n = (int)strlen(c->w[i].off) / 2;
         if (n <= 0 || n > WMAX) ws[i] = WS_DIFF;
@@ -164,14 +164,14 @@ enum { SW_OK, SW_DIFF, SW_BUSY, SW_FAIL };
    and nothing is written while a game thread stands inside bytes that would change. */
 static int Switch(HANDLE h, unsigned long long base, int ci, BOOL on, unsigned value)
 {
-    const Cheat *c = &CHEATS[ci]; unsigned char tgt[3][WMAX]; int len[3], use[3], r = SW_FAIL;
+    const Cheat *c = &CHEATS[ci]; unsigned char tgt[NWMAX][WMAX]; int len[NWMAX], use[NWMAX], r = SW_FAIL;
     for (int i = 0; i < c->nwin; i++) {
         use[i] = on || !c->w[i].keep;
         len[i] = on ? OnBytes(&c->w[i], value, tgt[i]) : Hex(c->w[i].off, tgt[i], WMAX);
         if (len[i] <= 0) return SW_DIFF;
     }
     for (int attempt = 0; attempt < 40; attempt++) {
-        unsigned long long span[3][2]; int nspan = 0, skip[3] = { 0, 0, 0 };
+        unsigned long long span[NWMAX][2]; int nspan = 0, skip[NWMAX] = { 0 };
         if (!Freeze(h, TRUE)) return SW_FAIL;
         r = SW_OK;
         for (int i = 0; i < c->nwin && r == SW_OK; i++) {

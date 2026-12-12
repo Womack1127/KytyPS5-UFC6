@@ -410,7 +410,10 @@ void ReserveCoreForCurrentThread(const char* value, const char* label) {
 	const bool process_ok = SetProcessDefaultCpuSets(GetCurrentProcess(), others.data(),
 	                                                static_cast<ULONG>(others.size())) != 0;
 	const bool thread_ok  = SetThreadSelectedCpuSets(GetCurrentThread(), own.data(), 1) != 0;
-	SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
+	// Time-critical (15 in every non-realtime class), not HIGHEST: Process Lasso's ProBalance drops the
+	// process to below normal (HIGHEST = 8), and the launcher's GUI thread (normal + boost = 10) then held
+	// this core for whole 60 ms quanta while the thread waited, unable to run elsewhere (2026-12-11 trace).
+	SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
 	std::printf("%s-core: core %u reserved (cpu set %lu of %zu, others %zu) process=%d thread=%d\n",
 	            label, core, own.front(), own.size(), others.size(), process_ok ? 1 : 0,
 	            thread_ok ? 1 : 0);

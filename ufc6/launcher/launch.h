@@ -53,6 +53,7 @@ enum {
     LO_PRO,
     LO_DLSS,
     LO_FG,
+    LO_LOWLAT,
     LO_SHADOWQ,
     LO_CROWD,
     LO_DOF,
@@ -78,6 +79,7 @@ enum {
     LO_INTRO,
     LO_UNLOCK,
     LO_TROPHY,
+    LO_ONLINE,
     /* Advanced */
     LO_ENGINE,
     LO_OVERLAY,

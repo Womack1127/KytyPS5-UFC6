@@ -32,7 +32,7 @@ using namespace Gdiplus;
 
 #define APP_TITLE L"UFC 6"
 #ifdef UFC6_PUBLIC
-#define APP_VER   L"v1.3.2"
+#define APP_VER   L"v1.3.3"
 #define APP_BUILD L"public"
 #else
 #define APP_VER   L"v10"
@@ -590,7 +590,9 @@ static void PagePlay(int x, int y0, int w)
         int tx = x + S(16) + lg + S(14), bw = S(132), tw = w - (tx - x) - 2 * bw - S(40);
         Text(F_NAME, TXT, tx, y + S(14), tw, S(24), L"Parsectagon Online", 0);
         Text(F_SMALL, TXT2, tx, y + S(40), tw, S(34),
-             L"Casual, Ranked and Championship lobbies. Press F10 in game. Overlay by thyaguster.", DT_WORDBREAK);
+             g_lv[LO_ONLINE] ? L"Online mode is on: press F10 in game for lobbies. Overlay by thyaguster."
+                             : L"Casual, Ranked and Championship lobbies. Turn on Online mode in Settings > Game. Overlay by thyaguster.",
+             DT_WORDBREAK);
         Button(x + w - S(16) - bw, y + (oh - S(32)) / 2, bw, S(32), L"Credits & source", 1, H_PTG_SOURCE, 0);
         Button(x + w - S(24) - 2 * bw, y + (oh - S(32)) / 2, bw, S(32), L"Online lobby", 3, H_PTG_LOBBY, 0);
         y += oh + S(16);
@@ -644,6 +646,7 @@ static void DrawSettingRow(int optIdx, int x, int &y, int w)
     }
     if (optIdx == LO_DLSS && !g_lv[LO_PRO]) { locked = 1; lockNote = L"Turn on PS5 Pro above to choose upscaler quality."; }
     if (optIdx == LO_FG && !g_lv[LO_PRO]) { locked = 1; lockNote = L"Turn on PS5 Pro above to use frame generation."; }
+    if (optIdx == LO_LOWLAT && g_lv[LO_PRO] && g_lv[LO_FG] == 2) { locked = 1; lockNote = L"NVIDIA frame generation already uses Reflex."; }
     int nvfg = optIdx == LO_FG && g_lv[LO_FG] == 2 && !locked;
 
     int h = S(o->kind == LK_COLOR ? 92 : nvfg ? 166 : 70);
@@ -2241,7 +2244,9 @@ static LRESULT CALLBACK Proc(HWND w, UINT m, WPARAM wp, LPARAM lp)
         } else if (wp == 3) { KillTimer(w, 3); Refresh(); }
         else if (wp == 4) { if (g_s.moves != M_SEARCHING) KillTimer(w, 4); Refresh(); }
         else if (wp == 9) { KillTimer(w, 9); ScriptStep(); }
-        else if (wp == 5) { if (!LaunchRunning()) { KillTimer(w, 5); LaunchGetLastSession(&g_sess); } Refresh(); }
+        /* No repaint while the game runs: a full one costs ~90 ms of CPU, and Windows likes to run it on the other half
+           of the emulator's busiest core, which slowed 4-5 frames every second (trace 2026-12-12). */
+        else if (wp == 5) { if (!LaunchRunning()) { KillTimer(w, 5); LaunchGetLastSession(&g_sess); Refresh(); } }
         else if (wp == 6) {
             if (!g_demo) {
                 X20Status prev = g_x20st;

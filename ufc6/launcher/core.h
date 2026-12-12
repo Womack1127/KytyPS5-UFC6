@@ -13,6 +13,7 @@ typedef struct {
     short imm1, imm2;               /* offsets of a 4-byte value filled in at run time, -1 = none */
     unsigned char keep;             /* 1 = a code cave: written when switching on, never restored (nothing reaches it without its hook) */
 } Win;
+#define NWMAX 6                     /* most windows one cheat can have */
 typedef struct {
     const char *id;                 /* the name the setting is saved under: never changes between versions */
     const wchar_t *name, *note;
@@ -22,7 +23,7 @@ typedef struct {
     unsigned char nwin;
     unsigned both, one;             /* param 2: the 4 bytes for "both fighters" and for "only you" */
     unsigned long long flag;        /* param 2: eboot VA of the practice flag object the code holds at 1 (cleared when switched off) */
-    Win w[3];
+    Win w[NWMAX];
 } Cheat;
 typedef struct {
     const wchar_t *label, *sub;

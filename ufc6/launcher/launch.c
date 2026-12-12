@@ -101,6 +101,9 @@ const LaunchOpt LOPTS[NLOPTS] = {
     { "fg", L"Frame generation",
       L"Doubles shown frames (60 to 120). Needs PS5 Pro mode and a 120 Hz+ screen.",
       L"Smoothness: High", LTAB_GRAPHICS, LK_SEG, 0, 0, 0, 0, 0, 3, { L"Off", L"AMD FSR", L"NVIDIA" } },
+    { "lowlat", L"Low latency",
+      L"Less controller lag: the game runs at most 2 frames ahead, plus NVIDIA Reflex. May cost a little FPS.",
+      NULL, LTAB_GRAPHICS, LK_TOGGLE, 0, 0, 0, 1, 1, 0, { 0 } },
     { "shadowq", L"Shadow quality",
       L"Quarter renders shadow maps at 1/4 resolution across all presets for higher FPS.",
       L"Performance: High", LTAB_GRAPHICS, LK_SEG, 1, 1, 0, 0, 0, 2, { L"Full", L"Quarter" } },
@@ -172,6 +175,9 @@ const LaunchOpt LOPTS[NLOPTS] = {
       NULL, LTAB_GAME, LK_TOGGLE, 1, 1, 0, 1, 1, 0, { 0 } },
     { "trophy", L"Trophy notifications",
       L"Show trophy unlock toast banners and play their sound.",
+      NULL, LTAB_GAME, LK_TOGGLE, 0, 0, 0, 1, 1, 0, { 0 } },
+    { "online", L"Online mode (Parsectagon)",
+      L"Turns on the Parsectagon overlay: online lobbies and its in-game menu (F10). Off keeps its menu and hotkeys out of the game.",
       NULL, LTAB_GAME, LK_TOGGLE, 0, 0, 0, 1, 1, 0, { 0 } },
 
     /* ---- Advanced ---- */
@@ -1043,6 +1049,7 @@ int LaunchStart(const int *v, const LaunchConfig *cfg, wchar_t *msg, int n)
 
     /* Exact A/B-measured engine switch set (preserved verbatim from Play-perf.cmd / launch.c) */
     Env(L"KYTY_TRINITY_MODE", v[LO_PRO] ? L"1" : L"0");
+    Env(L"KYTY_PARSECTAGON", v[LO_ONLINE] ? L"1" : NULL);   /* the overlay stays off in the engine without it */
     Env(L"KYTY_DLSS_DIR", v[LO_PRO] == 1 ? cfg->dlssDir : NULL);
     wchar_t fsrDir[MAX_PATH]; LaunchFsrDir(cfg, fsrDir, MAX_PATH);
     Env(L"KYTY_FSR_DIR", v[LO_PRO] == 2 ? fsrDir : NULL);   /* the engine checks AMD's signature itself */
@@ -1054,9 +1061,13 @@ int LaunchStart(const int *v, const LaunchConfig *cfg, wchar_t *msg, int n)
     int nvfg = v[LO_PRO] && v[LO_FG] == 2;
     wchar_t unlocker[MAX_PATH]; JoinPath(unlocker, MAX_PATH, cfg->dlssDir, L"MFGUnlocker.dll");
     Env(L"KYTY_DLSSG", nvfg ? L"1" : NULL);
-    Env(L"KYTY_DLSSG_DIR", nvfg ? cfg->dlssDir : NULL);
+    /* Low latency: the engine caps frames ahead on any card and adds Reflex when NVIDIA's Streamline files are in
+       the dlss folder. NVIDIA frame generation already runs Reflex by itself. */
+    int lowlat = v[LO_LOWLAT] && !nvfg;
+    Env(L"KYTY_LOW_LATENCY", lowlat ? L"1" : NULL);
+    Env(L"KYTY_DLSSG_DIR", nvfg || lowlat ? cfg->dlssDir : NULL);
     Env(L"KYTY_DLSSG_UNLOCKER", nvfg && PathExists(unlocker) ? unlocker : NULL);
-    Env(L"KYTY_DLSSG_LOG", nvfg ? L"1" : NULL);   /* Streamline's own messages in the play log: why it did not start */
+    Env(L"KYTY_DLSSG_LOG", nvfg || lowlat ? L"1" : NULL);   /* Streamline's own messages in the play log: why it did not start */
     Env(L"KYTY_BDA_ZERO_PAGE", L"0");
     Env(L"KYTY_VIDEO_OUT_FHD", L"1");
     Env(L"KYTY_DEBUG_SKIP_SHADERS", L"f09e3f823e353e6f");
@@ -1836,6 +1847,7 @@ int LaunchSelfTest(void)
         LaunchFgDir(&c, d, MAX_PATH);
         if (wcscmp(d, L"C:\\x\\novo\\fsr")) return 9036;
         if (LOPTS[LO_FG].def != 0 || strcmp(LOPTS[LO_FG].id, "fg")) return 9037;
+        if (LOPTS[LO_LOWLAT].def != 0 || strcmp(LOPTS[LO_LOWLAT].id, "lowlat")) return 9041;
         {   /* NVIDIA frame generation: all six NVIDIA files missing, no unlocker, in an empty folder */
             wchar_t miss[160]; int unl = 1;
             if (LOPTS[LO_FG].nvals != 3 || LaunchNvFgStatus(&c, miss, 160, &unl) != 6 || unl ||
@@ -1875,6 +1887,7 @@ int LaunchSelfTest(void)
 
     /* 5b. X20 option defaults, parent-dir derivation, and command-line format (no processes started) */
     if (strcmp(LOPTS[LO_X20].id, "x20") || LOPTS[LO_X20].def != 0) return 9016;
+    if (strcmp(LOPTS[LO_ONLINE].id, "online") || LOPTS[LO_ONLINE].def != 0) return 9040;   /* Online mode starts off */
     {
         LaunchConfig xcfg; ZeroMemory(&xcfg, sizeof xcfg);
         wcscpy(xcfg.runDir, L"C:\\Users\\Demo\\kyty-ufc6\\run");

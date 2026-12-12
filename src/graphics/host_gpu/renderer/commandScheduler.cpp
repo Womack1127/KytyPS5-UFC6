@@ -457,7 +457,9 @@ CommandBuffer& CommandScheduler::BeginCommand() {
 	m_command.Begin();
 	// cloud-21b: no timestamps or zones in an async slice (compute-only queue; keeps gpu-gap linear).
 	if (m_async_submit && DrainStats::Enabled() && !m_command_async) {
-		m_command_frame = m_zone_sample_period != 0 ? DrainStats::FrameCount() : 0;
+		m_command_frame = m_zone_sample_period != 0       ? DrainStats::FrameCount()
+		                  : DrainStats::FrameLogEnabled() ? DrainStats::FrameLogFrame()
+		                                                  : 0;
 		WriteStartTimestamp();
 		if (m_zones && (m_zone_sample_period == 0 || IsZoneSampledFrame(m_command_frame))) {
 			BeginZones();
@@ -940,6 +942,9 @@ void CommandScheduler::ReadZones(uint32_t chunk, const std::vector<ZoneMark>& ma
 		rec.samples.insert(rec.samples.end(), samples.begin(), samples.end());
 	} else {
 		DrainStats::RecordZones(samples.data(), samples.size());
+		if (DrainStats::FrameLogEnabled()) [[unlikely]] {
+			DrainStats::FrameLogZones(frame, samples.data(), samples.size());
+		}
 	}
 	// The buffer's "tl cb" line was printed just before (same tick, queued in that order): its
 	// heaviest zones, as zone:key:us.
@@ -1002,6 +1007,9 @@ void CommandScheduler::ReadTimestamps(uint32_t slot, uint64_t frame) {
 		g_gpu_busy_ns.fetch_add(busy_ns, std::memory_order_relaxed);
 	}
 	m_gpu_last_end = std::max(m_gpu_last_end, end);
+	if (m_zone_sample_period == 0 && DrainStats::FrameLogEnabled()) [[unlikely]] {
+		DrainStats::FrameLogGpu(frame, to_ns(start), to_ns(end), busy_ns);
+	}
 	if (m_zone_sample_period != 0) {
 		auto& rec = FindOrAddFrameRecord(frame);
 		rec.gpu_busy_ns += busy_ns;

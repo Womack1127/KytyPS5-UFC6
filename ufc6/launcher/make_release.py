@@ -53,6 +53,10 @@ PS5 PRO + FSR (optional, any graphics card)
 PS5 Pro mode can upscale with AMD FSR instead: FSR 4 on Radeon RX 9000, FSR 3.1 on other cards. AMD's
 runtime is included in the "fsr" folder. Choose "PS5 Pro + FSR" in Settings > Graphics > Upscaling / PS5 Pro.
 
+LOW LATENCY (optional, experimental)
+Settings > Graphics > Low latency limits how far the game runs ahead of the screen. With NVIDIA's Streamline
+files in the dlss folder (see NVIDIA FRAME GENERATION below) it also uses NVIDIA Reflex.
+
 FRAME GENERATION (optional, needs PS5 Pro mode and a 120 Hz+ screen)
 AMD FSR frame generation adds a generated frame between real ones, e.g. 60 real to 120 shown, on any
 graphics card (FSR 4 frame generation on Radeon RX 9000 with Windows 11, FSR 3.1 on other cards). AMD's
@@ -81,7 +85,8 @@ On Radeon RX 6000 cards one of them, which crashed AMD's shader compiler in the 
 {amd_note}
 PARSECTAGON ONLINE (overlay by thyaguster)
 The Parsectagon overlay is included: Casual, Ranked and Championship online lobbies, blood presets, rulesets
-and more. Press F10 in game (or hold LB + RB + Start). "Online lobby" on the launcher's Home page opens
+and more. It is off until you turn on Settings > Game > Online mode (Parsectagon). Then press F10 in game
+(or hold LB + RB + Start). Its fight speed key is F12 here, because F2 is our fps overlay. "Online lobby" on the launcher's Home page opens
 parsectagon.cc. Source and license (GPL-2.0): https://github.com/thyaguster/ufc6-parsectagon-overlay
 
 CHEATS

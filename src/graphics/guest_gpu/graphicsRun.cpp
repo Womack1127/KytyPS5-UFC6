@@ -4052,6 +4052,7 @@ void CommandProcessor::Flip() {
 	Sync::WriteAtEndOfPipeOnlyFlip(m_submit_id, command, m_flip.handle, m_flip.index,
 	                               m_flip.flip_mode, m_flip.flip_arg, request);
 	m_renderer.TickFrame();
+	DrainStats::FrameLogEnd();
 	GetScheduler().Flush();
 	Dlssg::OnGpuRenderEnd();
 }
@@ -4075,6 +4076,7 @@ void CommandProcessor::Flip(void* dst_gpu_addr, uint32_t value) {
 	                                 value, m_flip.handle, m_flip.index, m_flip.flip_mode,
 	                                 m_flip.flip_arg, request);
 	m_renderer.TickFrame();
+	DrainStats::FrameLogEnd();
 	GetScheduler().Flush();
 	Dlssg::OnGpuRenderEnd();
 }
@@ -4104,6 +4106,7 @@ void CommandProcessor::FlipWithInterrupt(uint32_t eop_event_type, uint32_t cache
 	    m_submit_id, command, static_cast<uint32_t*>(dst_gpu_addr), value, m_flip.handle,
 	    m_flip.index, m_flip.flip_mode, m_flip.flip_arg, request, m_interrupt_event_id);
 	m_renderer.TickFrame();
+	DrainStats::FrameLogEnd();
 	GetScheduler().Flush();
 	Dlssg::OnGpuRenderEnd();
 }
@@ -4124,6 +4127,7 @@ void CommandProcessor::PrepareCpuFlip(uint64_t request_id) {
 	GetScheduler().DeferPriorityOperation(
 	    [this, request_id] { m_renderer.GetVideoOut().CompleteFlip(request_id); });
 	m_renderer.TickFrame();
+	DrainStats::FrameLogEnd();
 	GetScheduler().Flush();
 	Dlssg::OnGpuRenderEnd();
 }

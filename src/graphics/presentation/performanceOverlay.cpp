@@ -167,8 +167,10 @@ void SamplerThread(const std::stop_token& stop) {
 	std::mutex                  wait_mutex;
 	std::condition_variable_any wait;
 	while (!stop.stop_requested()) {
-		auto stats = sampler.Sample();
-		{
+		// Only the detailed view shows these numbers. Listing every thread and the GPU counters takes ~50 ms,
+		// which slowed the frames it hit by ~3.6 ms, once a second.
+		if (g_details.load(std::memory_order_acquire)) {
+			auto stats = sampler.Sample();
 			std::scoped_lock lock(g_host_mutex);
 			g_host_stats = std::move(stats);
 		}

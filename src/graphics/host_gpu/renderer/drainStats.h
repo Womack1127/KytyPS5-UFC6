@@ -129,6 +129,16 @@ inline std::atomic<uint64_t> g_frame_join_ns {0};
 inline std::atomic<uint64_t> g_frame_bda_ns {0};
 inline std::atomic<uint64_t> g_frame_bda_passes {0};
 inline std::atomic<uint64_t> g_frame_upload_bytes {0};
+
+// KYTY_FRAME_LOG=1 (with --drain-stats): one "fl" line per game frame from Thread_Gpu, one "fg" line
+// with the GPU time of that frame's command buffers, one "fp" line per new frame shown, and with
+// KYTY_GPU_ZONES=1 one "fz" line with the frame's most expensive shaders. lab/pgo/frame_report.py reads them.
+[[nodiscard]] bool     FrameLogEnabled() noexcept;
+[[nodiscard]] uint64_t FrameLogFrame() noexcept; // The frame Thread_Gpu is recording.
+void                   FrameLogEnd() noexcept;   // Thread_Gpu reached the end of a frame.
+void                   FrameLogGpu(uint64_t frame, uint64_t start_ns, uint64_t end_ns, uint64_t busy_ns) noexcept;
+struct ZoneSample;
+void                   FrameLogZones(uint64_t frame, const ZoneSample* samples, size_t count) noexcept;
 // KYTY_DEBUG_CP_SPLIT_STATS=1 (with the timeline): TSC ticks Thread_Gpu spent per frame in draw,
 // dispatch and other PM4 handlers and between handlers ("tl cpx" lines; CP split slice S0).
 [[nodiscard]] inline bool CpSplitStatsEnabled() noexcept {
