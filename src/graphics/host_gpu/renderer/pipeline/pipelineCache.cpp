@@ -1,3 +1,4 @@
+#include "graphics/host_gpu/portability.h"
 #include "graphics/host_gpu/renderer/pipeline/pipelineCache.h"
 
 #include "common/assert.h"
@@ -1859,9 +1860,11 @@ void PipelineCache::InitializeShaderPrecompile() {
 	bool carried  = false;
 	bool from_map = false;
 	auto records  = m_program_cache->recording.Open(path, key, carry ? &carried : nullptr);
-	// The shipped map was recorded on NVIDIA: replaying it on AMD (amdvlk 26.11.2) crashes the driver
-	// in compute pipeline creation, so other vendors start empty and record their own journal.
-	const bool map_vendor_ok = m_graphics.GetPhysicalDeviceProperties().vendorID == 0x10DE;
+	// The shipped map was recorded on NVIDIA; the replay adapts it to this GPU's subgroups. AMD's
+	// proprietary driver crashed on three of its shaders until their shuffle chains were hidden
+	// (HideShuffleChains). Others start empty and record their own journal.
+	const bool map_vendor_ok = m_graphics.GetPhysicalDeviceProperties().vendorID == 0x10DE ||
+	                           Portability::IsAmdProprietary();
 	if (records.empty()) {
 		if (const char* map_env = KYTY_GETENV("KYTY_SHADER_MAP");
 		    map_env != nullptr && map_env[0] != '\0' && !map_vendor_ok) {

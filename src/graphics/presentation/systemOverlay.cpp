@@ -41,6 +41,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -499,6 +500,14 @@ PFN_vkVoidFunction LoadVulkanFunction(const char* name, void* user_data) {
 }
 
 void CheckVulkanResult(VkResult result) {
+	if (result != VK_SUCCESS) {
+		std::printf("overlay: Vulkan error %d\n", static_cast<int>(result));
+		std::fflush(stdout);
+	}
+	if (result == VK_ERROR_DEVICE_LOST) {
+		// The submit thread sees the same loss, reports it and ends the process.
+		std::this_thread::sleep_for(std::chrono::seconds(5));
+	}
 	EXIT_IF(result != VK_SUCCESS);
 }
 

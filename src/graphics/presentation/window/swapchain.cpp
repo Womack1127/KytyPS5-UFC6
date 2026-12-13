@@ -976,6 +976,8 @@ void Swapchain::Create() {
 		LOGF("warning: requested present mode is unavailable; falling back to Fifo\n");
 		create_info.presentMode = vk::PresentModeKHR::eFifo;
 	}
+	std::printf("present mode: %s\n", vk::to_string(create_info.presentMode).c_str());
+	std::fflush(stdout);
 	create_info.clipped = VK_TRUE;
 	m_fg_active          = false;
 	m_dlssg_active       = false;
