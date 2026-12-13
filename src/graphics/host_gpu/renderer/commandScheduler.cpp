@@ -1,3 +1,4 @@
+#include "graphics/host_gpu/renderer/passCensus.h"
 #include "graphics/host_gpu/renderer/commandScheduler.h"
 
 #include "graphics/host_gpu/renderer/cache/bufferCache.h"
@@ -26,6 +27,7 @@
 #include <unordered_map>
 #include <unordered_set>
 #include <optional>
+#include <array>
 #include <string>
 #include <system_error>
 #include <utility>
@@ -206,9 +208,9 @@ void CommandScheduler::BeginRendering(const RenderState& state) {
 	Current().BeginRendering(state);
 }
 
-void CommandScheduler::EndRendering() {
+void CommandScheduler::EndRendering(std::source_location from) {
 	if (Active() && !m_command.IsInvalid()) {
-		Current().EndRendering();
+		Current().EndRendering(from);
 	}
 }
 
@@ -223,20 +225,42 @@ void CommandScheduler::Flush(SubmitInfo& submit) {
 }
 
 void CommandScheduler::FlushAndWait() {
+	PassCensus::NoteEnd(PassCensus::EndReason::ForcedGpuWait);
 	DrainStats::WaitTimer timer(DrainStats::Kind::FullDrain);
 	const auto            tick = Submit();
 	m_master.Wait(tick);
 	BeginNext();
 }
 
+// When each tick reached vkQueueSubmit (steady clock ns), for the slow-drain report below.
+static std::array<std::atomic<uint64_t>, 1024> g_tick_submitted_ns {};
+static uint64_t SteadyNs() {
+	return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+	                                 std::chrono::steady_clock::now().time_since_epoch())
+	                                 .count());
+}
+
 void CommandScheduler::Finish() {
 	CheckActive();
 	{
 		DrainStats::WaitTimer timer(DrainStats::Kind::FullDrain);
+		const uint64_t start = SteadyNs();
 		if (!m_command.IsInvalid()) {
 			Submit();
 		}
-		m_master.Wait(CurrentTick() - 1);
+		const uint64_t tick = CurrentTick() - 1;
+		m_master.Wait(tick);
+		// A drain over 20 ms: was the time before vkQueueSubmit (submit thread) or after (GPU)?
+		if (const uint64_t end = SteadyNs(); end - start > 20'000'000 && DrainStats::Enabled()) {
+			const uint64_t submitted = g_tick_submitted_ns[tick & 1023u].load(std::memory_order_relaxed);
+			const bool     known     = submitted >= start && submitted <= end;
+			std::printf("slow-drain: %.1f ms tick=%llu reason=%u: until vkQueueSubmit %s ms, then GPU %s ms\n",
+			            static_cast<double>(end - start) / 1e6, static_cast<unsigned long long>(tick),
+			            static_cast<unsigned>(DrainStats::CurrentReason()),
+			            known ? std::to_string(static_cast<double>(submitted - start) / 1e6).c_str() : "?",
+			            known ? std::to_string(static_cast<double>(end - submitted) / 1e6).c_str() : "?");
+			std::fflush(stdout);
+		}
 		BeginNext();
 	}
 	PopPendingOperations();
@@ -246,6 +270,7 @@ void CommandScheduler::Wait(uint64_t tick) {
 	EXIT_IF(tick > CurrentTick());
 	if (tick == CurrentTick()) {
 		CheckActive();
+		PassCensus::NoteEnd(PassCensus::EndReason::ForcedGpuWait);
 		DrainStats::WaitTimer timer(DrainStats::Kind::FullDrain);
 		// A stream-buffer wrap can wait while a draw is being prepared through a reference to
 		// Current(). The wrapper stays stable while its pooled Vulkan buffer is retired. Deferred
@@ -325,7 +350,10 @@ void CommandScheduler::QueueOperation(Common::UniqueFunction<void>&& operation, 
 		queue.push({std::move(operation), CurrentTick()});
 		lock.unlock();
 		if (priority) {
-			m_operation_available.notify_one();
+			// notify_all: Thread_Gpu can be waiting on the same condition (WaitPriorityOperations).
+			// notify_one could wake it instead of the priority thread, which then slept with work
+			// queued until the next post: 40-60 ms hitches in fights (2026-12-11).
+			m_operation_available.notify_all();
 		}
 		return;
 	}
@@ -594,13 +622,19 @@ void CommandScheduler::CheckpointThunk(void* context, vk::CommandBuffer buffer,
 	buffer.setCheckpointNV(reinterpret_cast<const void*>(static_cast<uintptr_t>(index)));
 }
 
-void CommandScheduler::OpRingThunk(void* context, vk::CommandBuffer /*buffer*/,
+void CommandScheduler::OpRingThunk(void* context, vk::CommandBuffer buffer,
                                    DrainStats::Zone zone, uint64_t key, uint64_t /*pixels*/) {
 	const auto index = GpuZones::g_checkpoint_next.fetch_add(1, std::memory_order_relaxed);
 	GpuZones::g_checkpoints[index % GpuZones::CheckpointRing] = {zone, key, GpuZones::t_detail};
 	GpuZones::g_checkpoint_ticks[index % GpuZones::CheckpointRing] =
 	    static_cast<CommandScheduler*>(context)->CurrentTick();
 	GpuZones::t_detail = {};
+	if (GpuZones::g_op_marker_buffer) {
+		buffer.writeBufferMarkerAMD(vk::PipelineStageFlagBits::eBottomOfPipe, GpuZones::g_op_marker_buffer, 4,
+		                            static_cast<uint32_t>(index));
+		buffer.writeBufferMarkerAMD(vk::PipelineStageFlagBits::eTopOfPipe, GpuZones::g_op_marker_buffer, 0,
+		                            static_cast<uint32_t>(index));
+	}
 }
 
 void CommandScheduler::BeginZones() {
@@ -987,6 +1021,20 @@ void CommandScheduler::ReadTimestamps(uint32_t slot, uint64_t frame) {
 	};
 	// Busy time is the union of command-buffer intervals; a gap is GPU time with no buffer.
 	const auto [start, end] = std::pair {values[0], values[1]};
+	{
+		const auto gpu_start = static_cast<int64_t>(to_ns(start));
+		const auto gpu_end   = static_cast<int64_t>(to_ns(end));
+		if (const auto close = m_slot_close_ns[slot]; close != 0) {
+			m_gpu_cpu_offset = std::min(m_gpu_cpu_offset, gpu_start - static_cast<int64_t>(close));
+		}
+		if (m_gpu_cpu_offset != INT64_MAX) {
+			DrainStats::TraceGpuRun(static_cast<uint64_t>(gpu_start - m_gpu_cpu_offset),
+			                        static_cast<uint64_t>(gpu_end - m_gpu_cpu_offset), m_slot_tick[slot],
+			                        m_timeline_cause[slot], static_cast<uint32_t>(m_slot_calls[slot] >> 32u),
+			                        static_cast<uint32_t>(m_slot_calls[slot]), m_slot_upload[slot],
+			                        m_slot_shaders[slot].data());
+		}
+	}
 	m_timeline_cb           = std::exchange(m_timeline_handover[slot], 0);
 	if (m_timeline_cb != 0) {
 		std::printf("tl cb %" PRIu64 " %" PRIu64 " %" PRIu64 " %u %u\n", m_timeline_cb, to_ns(start),
@@ -1069,6 +1117,15 @@ uint64_t CommandScheduler::SubmitOpen(SubmitInfo submit, bool part) {
 		    DrainStats::TimelineActive() ? DrainStats::TimelineNow() : 0;
 		m_timeline_cause[m_timestamp_slot] =
 		    DrainStats::t_pm4_op | (static_cast<uint32_t>(DrainStats::CurrentReason()) << 16u);
+		m_slot_close_ns[m_timestamp_slot] = SteadyNs();
+		m_slot_tick[m_timestamp_slot]     = CurrentTick();
+		m_slot_calls[m_timestamp_slot] =
+		    (DrainStats::g_buffer_draws.exchange(0, std::memory_order_relaxed) << 32u) |
+		    (DrainStats::g_buffer_dispatches.exchange(0, std::memory_order_relaxed) & 0xffffffffu);
+		m_slot_upload[m_timestamp_slot] = DrainStats::g_buffer_upload_bytes.exchange(0, std::memory_order_relaxed);
+		for (uint32_t i = 0; i < DrainStats::BufferShaderSlots; i++) {
+			m_slot_shaders[m_timestamp_slot][i] = DrainStats::g_buffer_shaders[i].exchange(0, std::memory_order_relaxed);
+		}
 		WriteEndTimestamp();
 	}
 	if (m_cost_map) {
@@ -1185,7 +1242,11 @@ static vk::Result SubmitBatch(vk::Queue queue, const SubmitInfo& submit,
 	submit_info.signalSemaphoreCount = submit.num_signal_semaphores;
 	submit_info.pSignalSemaphores    = submit.signal_semaphores.data();
 
-	return queue.submit(1, &submit_info, nullptr);
+	DrainStats::TraceQueue("submit", reinterpret_cast<uint64_t>(static_cast<VkQueue>(queue)),
+	                       uint64_t {submit.num_wait_semaphores} << 8u | (buffer != nullptr ? 1u : 0u));
+	const auto submitted = queue.submit(1, &submit_info, nullptr);
+	DrainStats::TraceQueue("submitted", reinterpret_cast<uint64_t>(static_cast<VkQueue>(queue)));
+	return submitted;
 }
 
 void CommandScheduler::QueueSubmit(SubmitJob& job) {
@@ -1223,6 +1284,7 @@ void CommandScheduler::QueueSubmit(SubmitJob& job) {
 		DrainStats::Record(DrainStats::Kind::Submit, reason, job.pm4_op, elapsed_ns());
 	}
 	Common::DebugCounters::Add(Common::DebugCounters::Counter::QueueSubmits);
+	g_tick_submitted_ns[job.tick & 1023u].store(SteadyNs(), std::memory_order_relaxed);
 
 	if (result != vk::Result::eSuccess) {
 		ReportVulkanFatal("vkQueueSubmit", result, job.tick, job.debug_op, job.debug_submit,
@@ -1303,6 +1365,26 @@ void CommandScheduler::EnableAsyncSubmit() {
 		GpuZones::g_context = this;
 		GpuZones::g_marker  = &OpRingThunk;
 		GpuZones::g_op_ring = true;
+		if (m_graphics.op_markers_enabled) {
+			vk::BufferCreateInfo buffer_info {};
+			buffer_info.size  = 16;
+			buffer_info.usage = vk::BufferUsageFlagBits::eTransferDst;
+			VmaAllocationCreateInfo allocate {};
+			allocate.usage         = VMA_MEMORY_USAGE_AUTO_PREFER_HOST;
+			allocate.flags         = VMA_ALLOCATION_CREATE_HOST_ACCESS_RANDOM_BIT | VMA_ALLOCATION_CREATE_MAPPED_BIT;
+			allocate.requiredFlags = VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+			const VkBufferCreateInfo raw_info = buffer_info;
+			VkBuffer                 raw      = nullptr;
+			VmaAllocation            memory   = nullptr; // kept until the process ends (debug only)
+			VmaAllocationInfo        mapped {};
+			RequireVulkanSuccess(static_cast<vk::Result>(vmaCreateBuffer(m_graphics.allocator, &raw_info, &allocate,
+			                                                             &raw, &memory, &mapped)),
+			                     "create op marker buffer");
+			std::memset(mapped.pMappedData, 0, 16);
+			GpuZones::g_op_markers       = static_cast<const volatile uint32_t*>(mapped.pMappedData);
+			GpuZones::g_op_marker_buffer = raw;
+			std::printf("GPU op markers: on\n");
+		}
 		std::printf("GPU op ring: on (host-side record of each draw, dispatch and copy)\n");
 	}
 	m_submit_thread = std::jthread([this](std::stop_token stop) { SubmitThread(stop); });

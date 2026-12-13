@@ -11,9 +11,11 @@
 #include <windows.h>
 #include <shellapi.h>
 #include <dxgi.h>
+#include <tlhelp32.h>
 #include <ctype.h>
 #include <stdarg.h>
 #include <stdio.h>
+#include <math.h>
 #include <stdlib.h>
 #include <string.h>
 #include "launch.h"
@@ -79,10 +81,10 @@ const LaunchOpt LOPTS[NLOPTS] = {
       L"Performance: High", LTAB_DISPLAY, LK_SEG, 1, RES_720, 0, 0, 0, 11,
       { L"360p", L"480p", L"540p", L"648p", L"720p", L"810p", L"900p", L"1080p", L"1080p+", L"1296p", L"1440p" } },
     { "fps", L"Frame-rate cap",
-      L"60 FPS keeps frame pacing even on high-refresh displays.",
-      NULL, LTAB_DISPLAY, LK_SEG, 1, 0, 0, 0, 0, 2, { L"60 FPS", L"Off" } },
+      L"60 FPS keeps frame pacing even. If your PC cannot hold 60, a cap it can hold feels smoother.",
+      NULL, LTAB_DISPLAY, LK_SEG, 1, 0, 0, 0, 0, 5, { L"60 FPS", L"Off", L"50", L"40", L"30" } },   /* saved by index: append only */
     { "present", L"VSync / Present mode",
-      L"Mailbox is tested (low latency, tear-free). Fifo is strict VSync; Immediate allows tearing.",
+      L"Mailbox: low latency, tear-free (AMD cards use Fifo). Fifo is strict VSync; Immediate allows tearing.",
       NULL, LTAB_DISPLAY, LK_SEG, 0, 0, 0, 0, 0, 3, { L"Mailbox", L"Fifo", L"Immediate" } },
     { "hdr", L"HDR10 output",
       L"Enable HDR10 presentation when supported by your display and Windows.",
@@ -93,11 +95,14 @@ const LaunchOpt LOPTS[NLOPTS] = {
 
     /* ---- Graphics ---- */
     { "pro", L"Upscaling / PS5 Pro mode",
-      L"Upscaler: DLSS for NVIDIA RTX, FSR for any card (FSR 4 on RX 9000).",
+      L"Upscaler: DLSS for NVIDIA RTX, FSR for any card.",
       L"Performance: High", LTAB_GRAPHICS, LK_SEG, 1, 0, 0, 0, 0, 3, { L"Off", L"PS5 Pro + DLSS", L"PS5 Pro + FSR" } },
     { "dlss", L"Upscaler quality",
       L"Internal render size for DLSS or FSR. DLAA (native AA for FSR) runs at native resolution.",
       L"Performance: High", LTAB_GRAPHICS, LK_SEG, 1, 3, 0, 0, 0, 5, { L"DLAA", L"Quality", L"Balanced", L"Performance", L"Ultra Perf." } },
+    { "fsr_ver", L"FSR version",
+      L"Auto picks the newest for your card. If FSR is slow, try FSR 3.",
+      NULL, LTAB_GRAPHICS, LK_SEG, 0, 0, 0, 0, 0, 2, { L"Auto", L"FSR 3" } },
     { "fg", L"Frame generation",
       L"Doubles shown frames (60 to 120). Needs PS5 Pro mode and a 120 Hz+ screen.",
       L"Smoothness: High", LTAB_GRAPHICS, LK_SEG, 0, 0, 0, 0, 0, 3, { L"Off", L"AMD FSR", L"NVIDIA" } },
@@ -162,6 +167,9 @@ const LaunchOpt LOPTS[NLOPTS] = {
     { "ctrl_color", L"Lightbar color",
       L"Override the DualSense lightbar color (--controller-color #RRGGBB).",
       NULL, LTAB_CONTROLS, LK_COLOR, 0, 0, 0, 0, 0, 0, { 0 } },
+    { "two_players", L"Two players",
+      L"Play on one PC: the second controller is player 2. Connect both first.",
+      NULL, LTAB_CONTROLS, LK_TOGGLE, 0, 0, 0, 1, 1, 0, { 0 } },
 
     /* ---- Game ---- */
     { "lang", L"Console language",
@@ -967,6 +975,14 @@ static void BuildCommandLine(const int *v, const LaunchConfig *cfg, const wchar_
     cmd[cap - 1] = 0;
 }
 
+/* LO_FPS: 60 FPS, Off, 50, 40, 30 */
+static const wchar_t *const FRAME_MS[5] = { L"16.668", NULL, L"20", L"25", L"33.334" };
+static const wchar_t *LaunchFpsLabel(int i)
+{
+    static const wchar_t *const L[5] = { L"60 FPS", L"Uncapped", L"50 FPS", L"40 FPS", L"30 FPS" };
+    return L[i];
+}
+
 void LaunchFormatSummary(const int *v, wchar_t *out, int n)
 {
     int pre = LaunchDetectPreset(v);
@@ -983,7 +999,7 @@ void LaunchFormatSummary(const int *v, wchar_t *out, int n)
     look[63] = 0;
     _snwprintf(out, n, L"%s  \x00B7  %s  \x00B7  %s  \x00B7  %s",
                LPRESET_NAME[pre], look,
-               v[LO_FPS] ? L"Uncapped" : L"60 FPS",
+               LaunchFpsLabel(v[LO_FPS]),
                LOPTS[LO_WINDOW].vals[v[LO_WINDOW]]);
     out[n - 1] = 0;
 }
@@ -992,10 +1008,46 @@ void LaunchFormatSummary(const int *v, wchar_t *out, int n)
 static HANDLE g_game, g_gpuJob;
 int LaunchRunning(void) { return g_game && WaitForSingleObject(g_game, 0) == WAIT_TIMEOUT; }
 
+static int CmpUlong(const void *a, const void *b) { ULONG x = *(const ULONG *)a, y = *(const ULONG *)b; return (x > y) - (x < y); }
+
+/* The engine asks other programs off its cores (KYTY_CORE_KEEP_OTHERS) and undoes that when it closes. After a
+   crash its _core-keep.txt is left with the CPU sets it gave out: take them back from every program that still has
+   exactly those. The file cannot be opened while an engine runs. Returns the number of programs, -1 = nothing to do. */
+int LaunchCoreKeepCleanup(const wchar_t *runDir)
+{
+    wchar_t path[MAX_PATH]; JoinPath(path, MAX_PATH, runDir, L"_core-keep.txt");
+    HANDLE h = CreateFileW(path, GENERIC_READ, 0, NULL, OPEN_EXISTING, 0, NULL);
+    if (h == INVALID_HANDLE_VALUE) return -1;
+    char text[4096]; DWORD got = 0;
+    if (!ReadFile(h, text, sizeof text - 1, &got, NULL)) got = 0;
+    text[got] = 0; CloseHandle(h);
+    ULONG want[512], have[512], n = 0, m; int undone = 0;
+    for (char *t = strtok(text, " "); t && n < 512; t = strtok(NULL, " ")) want[n++] = strtoul(t, NULL, 10);
+    qsort(want, n, sizeof *want, CmpUlong);
+    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    if (snap == INVALID_HANDLE_VALUE) return -1;
+    PROCESSENTRY32W e; e.dwSize = sizeof e;
+    for (BOOL more = n && Process32FirstW(snap, &e); more; more = Process32NextW(snap, &e)) {
+        HANDLE p = OpenProcess(PROCESS_SET_LIMITED_INFORMATION | PROCESS_QUERY_LIMITED_INFORMATION, FALSE, e.th32ProcessID);
+        if (!p) continue;
+        if (GetProcessDefaultCpuSets(p, have, 512, &m) && m == n) {
+            qsort(have, m, sizeof *have, CmpUlong);
+            if (!memcmp(have, want, n * sizeof *want) && SetProcessDefaultCpuSets(p, NULL, 0)) undone++;
+        }
+        CloseHandle(p);
+    }
+    CloseHandle(snap);
+    DeleteFileW(path);
+    return undone;
+}
+
+static wchar_t g_gameRunDir[MAX_PATH];
+
 static DWORD WINAPI Watch(void *arg)
 {
     (void)arg;
     WaitForSingleObject(g_game, INFINITE);
+    LaunchCoreKeepCleanup(g_gameRunDir);
     DWORD code;
     if (GetExitCodeProcess(g_game, &code)) RegWriteDword(L"launch.last_exit", code);   /* 0 = closed normally */
     if (g_gpuJob) { TerminateJobObject(g_gpuJob, 0); CloseHandle(g_gpuJob); g_gpuJob = NULL; }
@@ -1049,6 +1101,7 @@ int LaunchStart(const int *v, const LaunchConfig *cfg, wchar_t *msg, int n)
 
     /* Exact A/B-measured engine switch set (preserved verbatim from Play-perf.cmd / launch.c) */
     Env(L"KYTY_TRINITY_MODE", v[LO_PRO] ? L"1" : L"0");
+    Env(L"KYTY_TWO_PLAYERS", v[LO_TWO_PLAYERS] ? L"1" : NULL);
     Env(L"KYTY_PARSECTAGON", v[LO_ONLINE] ? L"1" : NULL);   /* the overlay stays off in the engine without it */
     Env(L"KYTY_DLSS_DIR", v[LO_PRO] == 1 ? cfg->dlssDir : NULL);
     wchar_t fsrDir[MAX_PATH]; LaunchFsrDir(cfg, fsrDir, MAX_PATH);
@@ -1071,7 +1124,7 @@ int LaunchStart(const int *v, const LaunchConfig *cfg, wchar_t *msg, int n)
     Env(L"KYTY_BDA_ZERO_PAGE", L"0");
     Env(L"KYTY_VIDEO_OUT_FHD", L"1");
     Env(L"KYTY_DEBUG_SKIP_SHADERS", L"f09e3f823e353e6f");
-    Env(L"KYTY_DEBUG_FRAME_LIMIT_MS", v[LO_FPS] ? NULL : L"16.668");
+    Env(L"KYTY_DEBUG_FRAME_LIMIT_MS", FRAME_MS[v[LO_FPS]]);
     static const wchar_t *const ON[] = {
         L"KYTY_READBACK_QUEUE", L"KYTY_UNMAP_SKIP_DRAIN", L"KYTY_STAGING_DEVICE",
         L"KYTY_GLOBAL_BARRIER_LITE", L"KYTY_COMPUTE_CHAIN", L"KYTY_CHAIN_IMAGE_SKIP", L"KYTY_SAMPLE_GENERAL",
@@ -1106,6 +1159,20 @@ int LaunchStart(const int *v, const LaunchConfig *cfg, wchar_t *msg, int n)
     JoinPath(shaderMap, MAX_PATH, cfg->runDir, L"shader_map.json");
     Env(L"KYTY_SHADER_MAP", PathExists(shaderMap) ? shaderMap : NULL);
     Env(L"KYTY_SHADER_MAP_ROOT", cfg->gameDir[0] ? cfg->gameDir : NULL);   /* /app0 is not mounted yet at that point */
+
+    /* 1.3.4: cheaper draws (cloud-46..49, replay +1.26 +-0.88 fps over 1.3.3), shorter waits when the game frees memory
+       and other programs kept off the reserved cores (fight 20261212_214747: p95 -1.4 ms, 6 of 7 stretches) */
+    static const wchar_t *const SET[][2] = {
+        { L"KYTY_SKIP_SAME_REGS", L"1" }, { L"KYTY_REFRESH_ADOPT_FAST", L"1" }, { L"KYTY_COMPUTE_FAST_PATH", L"1" },
+        { L"KYTY_DETILE_DIRECT", L"1" }, { L"KYTY_DESC_POOL_PREALLOC", L"1" }, { L"KYTY_LATE_UPLOAD_JOIN", L"1" },
+        { L"KYTY_PM4_FAST_REGS", L"2" }, { L"KYTY_DRAW_LEAN", L"2" }, { L"KYTY_COMPUTE_ADOPT_FAST", L"2" },
+        { L"KYTY_BIND_PLAN", L"2" }, { L"KYTY_GPU_MARK_SKIP", L"2" }, { L"KYTY_REBIND_TIGHT", L"1" },
+        { L"KYTY_IMAGE_REFRESH_NARROW", L"1" }, { L"KYTY_UNMAP_DRAIN_NEEDED", L"3" }, { L"KYTY_GPU_READ_QUEUE", L"1" },
+        { L"KYTY_CORE_KEEP_OTHERS", L"1" },
+        /* full graphics cards (8 GB): the buffer cleanup waits for the GPU once in 30 frames, not in every frame */
+        { L"KYTY_GC_DIRTY_INTERVAL", L"30" } };
+    for (int i = 0; i < (int)(sizeof SET / sizeof SET[0]); i++) Env(SET[i][0], SET[i][1]);
+    Env(L"KYTY_FSR_VERSION", v[LO_PRO] == 2 && v[LO_FSRVER] ? L"3" : NULL);
 
     /* Test hook for switch bisects: <runDir>\launcher-env.txt, one KYTY_NAME=value per line (# = comment,
        empty value = unset), applied after everything above. */
@@ -1144,6 +1211,7 @@ int LaunchStart(const int *v, const LaunchConfig *cfg, wchar_t *msg, int n)
     if (!ok) { _snwprintf(msg, n, L"Could not start %s (error %lu).", exe, GetLastError()); return 7; }
     if (g_game) CloseHandle(g_game);
     g_game = game;
+    lstrcpynW(g_gameRunDir, cfg->runDir, MAX_PATH);
 
     RegWriteStr(L"launch.last_run", pretty);
     RegWriteStr(L"launch.last_log", log);
@@ -1885,9 +1953,35 @@ int LaunchSelfTest(void)
     LaunchValidatePaths(tv, &cfg, &pst);
     if (pst.ok || pst.itemOk[LPATH_RUN] != 0 || pst.itemOk[LPATH_GAME] != 0 || pst.itemOk[LPATH_X20] != 0) return 9014;
 
+    /* 5a. The frame cap reaches the engine; "Off" sets none (index 1 is what older versions saved for it) */
+    for (int i = 0; i < 5; i++) {
+        wchar_t ms[16]; const double want[5] = { 60, 0, 50, 40, 30 };
+        const wchar_t *t = FRAME_MS[i];
+        if (t ? fabs(1000.0 / _wtof(lstrcpynW(ms, t, 16)) - want[i]) > 0.02 : want[i] != 0) return 9045;
+    }
     /* 5b. X20 option defaults, parent-dir derivation, and command-line format (no processes started) */
     if (strcmp(LOPTS[LO_X20].id, "x20") || LOPTS[LO_X20].def != 0) return 9016;
     if (strcmp(LOPTS[LO_ONLINE].id, "online") || LOPTS[LO_ONLINE].def != 0) return 9040;   /* Online mode starts off */
+    if (strcmp(LOPTS[LO_TWO_PLAYERS].id, "two_players") || LOPTS[LO_TWO_PLAYERS].def != 0 || LOPTS[LO_TWO_PLAYERS].tab != LTAB_CONTROLS) return 9046;
+    if (strcmp(LOPTS[LO_FSRVER].id, "fsr_ver") || LOPTS[LO_FSRVER].def != 0 || LOPTS[LO_FSRVER].nvals != 2) return 9047;
+    {   /* a crashed engine's CPU sets are taken back, others stay; this process plays the other program */
+        wchar_t tmp[MAX_PATH], file[MAX_PATH]; ULONG sz = 0, ids[2], got[8], cnt = 0;
+        GetSystemCpuSetInformation(NULL, 0, &sz, GetCurrentProcess(), 0);
+        BYTE *cs = malloc(sz + 1); ULONG k = 0;
+        if (cs && GetSystemCpuSetInformation((PSYSTEM_CPU_SET_INFORMATION)cs, sz, &sz, GetCurrentProcess(), 0))
+            for (ULONG o = 0; o < sz && k < 2; o += ((PSYSTEM_CPU_SET_INFORMATION)(cs + o))->Size) ids[k++] = ((PSYSTEM_CPU_SET_INFORMATION)(cs + o))->CpuSet.Id;
+        free(cs);
+        GetTempPathW(MAX_PATH, tmp); JoinPath(file, MAX_PATH, tmp, L"_core-keep.txt");
+        for (int round = 0; k == 2 && round < 2; round++) {   /* 0: another set stays, 1: the same set goes */
+            FILE *cf = _wfopen(file, L"wb"); if (!cf) return 9048;
+            fprintf(cf, round ? "%lu %lu " : "%lu ", ids[1], ids[0]); fclose(cf);
+            SetProcessDefaultCpuSets(GetCurrentProcess(), ids, 2);
+            int undone = LaunchCoreKeepCleanup(tmp);
+            if (!GetProcessDefaultCpuSets(GetCurrentProcess(), got, 8, &cnt)) cnt = 99;
+            SetProcessDefaultCpuSets(GetCurrentProcess(), NULL, 0);
+            if (undone != round || cnt != (round ? 0u : 2u) || PathExists(file)) return 9049;
+        }
+    }
     {
         LaunchConfig xcfg; ZeroMemory(&xcfg, sizeof xcfg);
         wcscpy(xcfg.runDir, L"C:\\Users\\Demo\\kyty-ufc6\\run");

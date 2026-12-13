@@ -146,6 +146,9 @@ uint32_t CpOpDmaData(CommandProcessor&, uint32_t, const uint32_t*, uint32_t, uin
 uint32_t CpOpAcquireMem(CommandProcessor&, uint32_t, const uint32_t*, uint32_t, uint32_t);
 uint32_t CpOpSetContextReg(CommandProcessor&, uint32_t, const uint32_t*, uint32_t, uint32_t);
 uint32_t CpOpSetShaderReg(CommandProcessor&, uint32_t, const uint32_t*, uint32_t, uint32_t);
+// CpOpSetShaderReg with KYTY_SKIP_SAME_REGS already read.
+uint32_t CpSetShaderReg(CommandProcessor&, uint32_t, const uint32_t*, uint32_t, uint32_t, bool skip_same);
+[[nodiscard]] bool SkipSameRegsEnabled() noexcept;
 uint32_t CpOpSetUconfigReg(CommandProcessor&, uint32_t, const uint32_t*, uint32_t, uint32_t);
 uint32_t CpOpIndirectCxRegs(CommandProcessor&, uint32_t, const uint32_t*, uint32_t, uint32_t);
 uint32_t CpOpIndirectShRegs(CommandProcessor&, uint32_t, const uint32_t*, uint32_t, uint32_t);

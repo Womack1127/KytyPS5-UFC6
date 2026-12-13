@@ -42,6 +42,9 @@ public:
 	// GPU thread: execution continues at `stack` with `processor`'s register state (a submission
 	// starting or resuming, or a draw past a packet the walk stopped at).
 	void Restart(const CommandProcessor& processor, std::span<const Cursor> stack);
+	// GPU thread, a submission starting at `packet`: whether the walk has already gone on into it
+	// with the numbering the GPU thread has now, so that it needs no Restart (KYTY_SPEC_CARRY=1).
+	[[nodiscard]] bool Continues(const uint32_t* packet);
 	// GPU thread, before each draw packet's handler, in order: the draw's speculation, if ready.
 	[[nodiscard]] SpeculatedDraw* Take(const uint32_t* packet);
 	// GPU thread, after the handler (with Take's result).
@@ -77,14 +80,18 @@ private:
 	void Run(uint32_t worker);
 	// Walks from the current snapshot until it stops, speculating the worker's draws it meets.
 	void Walk(CommandProcessor& shadow, std::vector<Cursor> stack, uint64_t epoch, uint64_t seq,
-	          uint32_t worker);
+	          uint32_t worker, uint64_t submission);
 	// A free slot for draw `seq`, or null when a restart or shutdown interrupted the wait.
 	Slot* AcquireSlot(uint64_t seq, uint64_t epoch, uint32_t worker);
 	// Waits until the GPU thread has finished draw `seq`; false when interrupted.
 	bool  WaitForGpu(uint64_t seq, uint64_t epoch, uint32_t worker);
 	[[nodiscard]] bool Interrupted(uint64_t epoch) const;
-	// GPU thread: whether `draw`'s reads still give what they gave (see Take).
-	[[nodiscard]] bool ReadsCurrent(const SpeculatedDraw& draw);
+	// Worker at the end of a submission: the next one's commands if it is queued already, noted for
+	// Continues. Null ends the walk.
+	std::span<const uint32_t> Carry(uint64_t seq, uint64_t epoch, uint64_t& sequence);
+	// GPU thread: whether `draw`'s stage reads still give what they gave (see Take). Sets
+	// `global_current` when no GPU buffer or image write happened anywhere since `draw.read_after`.
+	[[nodiscard]] bool ReadsCurrent(const SpeculatedDraw& draw, bool& global_current);
 
 	RenderContext& m_renderer;
 	const int      m_interrupt_event_id;
@@ -93,10 +100,11 @@ private:
 	// GPU thread: the next draw's sequence number and the current epoch.
 	uint64_t                   m_gpu_seq = 0;
 	// GPU thread: the buffer cache's and texture cache's GPU-write generations at the last
-	// Release, and the last draw at whose Release either had changed (see Take).
-	uint64_t                   m_seen_buffer_writes = 0;
-	uint64_t                   m_seen_image_writes  = 0;
-	uint64_t                   m_last_write_seq     = 0;
+	// Release, and the last draw at whose Release each had changed (see Take).
+	uint64_t                   m_seen_buffer_writes    = 0;
+	uint64_t                   m_seen_image_writes     = 0;
+	uint64_t                   m_last_buffer_write_seq = 0;
+	uint64_t                   m_last_image_write_seq  = 0;
 	std::atomic<uint64_t>      m_gpu_next {0};
 	std::atomic<uint64_t>      m_epoch {0};
 	// The worker's walk ended before this draw (NotStopped while walking or idle at the end).
@@ -109,6 +117,15 @@ private:
 	uint64_t                   m_restart_count = 0; // Under m_mutex.
 	// m_restart_count, read without the lock: the workers spin on it before sleeping.
 	std::atomic<uint64_t>      m_restart_hint {0};
+	// Submissions the walk has gone on into and the GPU thread has not started, oldest first (under
+	// m_mutex): their first packet and the number of their first draw.
+	struct Carried {
+		const uint32_t* packet = nullptr;
+		uint64_t        seq    = 0;
+	};
+	std::vector<Carried>       m_carried;
+	uint32_t                   m_carries     = 0; // GPU thread: submissions continued since a Restart.
+	uint64_t                   m_start_seq   = 0; // GPU thread: m_gpu_seq at the last submission start.
 	bool                       m_quit    = false;
 	uint32_t                   m_workers = 1;
 	std::array<std::atomic<bool>, MaxWorkers> m_waiting {};
@@ -128,6 +145,8 @@ private:
 		std::atomic<uint64_t> behind {0};
 		std::atomic<uint64_t> taken {0};
 		std::atomic<uint64_t> missed {0};
+		std::atomic<uint64_t> missed_start {0}; // Within 16 draws of a submission's start or a Restart.
+		std::atomic<uint64_t> continued {0};
 		std::atomic<uint64_t> mismatched {0};
 		std::atomic<uint64_t> deferred {0};
 		std::atomic<uint64_t> table_unread {0};

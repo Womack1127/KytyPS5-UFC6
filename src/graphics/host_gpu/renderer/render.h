@@ -13,6 +13,7 @@
 #include "graphics/host_gpu/renderer/renderTarget.h"
 #include "graphics/host_gpu/vulkanCommon.h"
 
+#include <source_location>
 #include <algorithm>
 #include <array>
 #include <cstring>
@@ -162,7 +163,8 @@ public:
 	                  uint32_t arg2 = 0, uint32_t arg3 = 0, uint64_t arg4 = 0);
 	void BeginRendering(const RenderState& state) const;
 	// Ends the rendering instance, then records the barrier of any deferred shader writes.
-	void EndRendering() const;
+	// `from` only names the caller for KYTY_PASS_CENSUS.
+	void EndRendering(std::source_location from = std::source_location::current()) const;
 	[[nodiscard]] bool IsRendering() const noexcept { return m_rendering; }
 	// A draw whose shaders wrote buffers leaves the barrier that makes the writes visible pending
 	// while rendering continues. Every command other than a draw ends rendering before it records,
@@ -886,6 +888,8 @@ private:
 	RenderContext&                        m_context;
 	DrawChain                             m_draw_chain;
 	PipelineChain                         m_pipeline_chain;
+	static constexpr size_t               PipelineTableSize = 256; // KYTY_DRAW_LEAN=2.
+	std::vector<PipelineChain>            m_pipeline_table;
 	std::array<ColorTargetSource, RENDER_COLOR_ATTACHMENTS_MAX> m_color_target_sources;
 	// Colour slots PrepareDrawRenderState may bind: all but one pass of a draw that binds one
 	// surface to several slots (see AliasedColorSlots in renderDraw.cpp).
@@ -897,7 +901,8 @@ private:
 	struct LastStageRecord {
 		const void*                                        program = nullptr;
 		std::vector<ShaderRecompiler::IR::DescriptorValue> images;
-		PreparedBindings*                                  record  = nullptr;
+		uint64_t                                           plan_key = 0; // See ImageGroup::plan_key.
+		PreparedBindings*                                  record   = nullptr;
 	};
 	std::array<LastStageRecord, 3>        m_last_stage_record;
 	PreparedBindings                     m_compute_bindings;

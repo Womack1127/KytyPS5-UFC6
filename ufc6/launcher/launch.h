@@ -52,6 +52,7 @@ enum {
     /* Graphics */
     LO_PRO,
     LO_DLSS,
+    LO_FSRVER,
     LO_FG,
     LO_LOWLAT,
     LO_SHADOWQ,
@@ -74,6 +75,7 @@ enum {
     LO_CTRL_VIB,
     LO_CTRL_VOL,
     LO_CTRL_COLOR,
+    LO_TWO_PLAYERS,
     /* Game */
     LO_LANG,
     LO_INTRO,
@@ -188,6 +190,7 @@ void LaunchEnumGpus(LaunchGpuList *out);
 void LaunchGetLastSession(LaunchSession *out);
 int  LaunchStart(const int *v, const LaunchConfig *cfg, wchar_t *msg, int n);
 int  LaunchRunning(void);
+int  LaunchCoreKeepCleanup(const wchar_t *runDir);   /* after an engine crash, also one with no launcher open */
 void LaunchOpenLogs(const LaunchConfig *cfg);
 void LaunchOpenLastLog(void);
 /* Problem report: _Reports\UFC6-Report-<time>.zip with PC info, settings and the last game's log (user and PC

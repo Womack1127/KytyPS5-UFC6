@@ -918,8 +918,18 @@ static const char* AbOffFile() {
 	return path;
 }
 
+// KYTY_DEBUG_AB_SECONDS=<n>: the engine alternates by itself, on for n seconds of the steady clock, then off
+// for n. Needs no run script, so it also works when the launcher is opened directly.
+static int64_t AbSeconds() {
+	static const int64_t seconds = [] {
+		const char* text = KYTY_GETENV("KYTY_DEBUG_AB_SECONDS");
+		return text == nullptr ? int64_t {0} : static_cast<int64_t>(std::strtoul(text, nullptr, 10));
+	}();
+	return seconds;
+}
+
 static bool AbEnabled() {
-	static const bool enabled = (DrawPhaseTimer::Hash() != 0 || AbOffFile() != nullptr) &&
+	static const bool enabled = (DrawPhaseTimer::Hash() != 0 || AbOffFile() != nullptr || AbSeconds() != 0) &&
 	                            KYTY_GETENV("KYTY_DEBUG_AB") != nullptr;
 	return enabled;
 }
@@ -946,6 +956,10 @@ bool AbSelected(const char* feature) noexcept {
 // (to see a scene without them, e.g. for visual bisection).
 bool AbFeatureOff() noexcept {
 	static const bool forced = KYTY_GETENV("KYTY_DEBUG_AB_OFF") != nullptr;
+	if (AbSeconds() != 0 && !forced) {
+		const auto now = std::chrono::steady_clock::now().time_since_epoch();
+		return (std::chrono::duration_cast<std::chrono::seconds>(now).count() / AbSeconds()) % 2 != 0;
+	}
 	if (AbOffFile() != nullptr && !forced) {
 		static FileSwitch off(AbOffFile(), "debug-ab");
 		return off.Exists();

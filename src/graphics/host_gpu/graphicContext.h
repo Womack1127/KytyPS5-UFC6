@@ -62,6 +62,8 @@ struct GraphicContext {
 	// KYTY_EOP_GPU_LABELS: VK_AMD_buffer_marker is on, labels reach cached buffers as end-of-pipe
 	// marker writes (BufferCache::MirrorLabel). KYTY_EOP_LABEL_MARKERS=0 keeps the fills.
 	bool                               buffer_marker_enabled                 = false;
+	// KYTY_DEBUG_OP_RING=gpu: VK_AMD_buffer_marker is on for GpuZones::g_op_markers.
+	bool                               op_markers_enabled                    = false;
 	// KYTY_AFTERMATH=1 (build with KYTY_AFTERMATH): VK_NV_device_diagnostics_config is on, the GPU debugger
 	// Aftermath collects a GPU crash dump when the device is lost (see aftermath.h).
 	bool                               aftermath_enabled                     = false;

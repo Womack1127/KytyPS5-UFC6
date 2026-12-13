@@ -1,6 +1,7 @@
 #ifndef EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_DRAINSTATS_H_
 #define EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_DRAINSTATS_H_
 
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cstddef>
@@ -91,6 +92,40 @@ struct ZoneSample {
 	uint64_t ns;
 };
 
+// BufferCopy zone keys: 1=download, 2=upload total, 4=fill.
+// Split upload sub-keys (0x20..0x23 single SynchronizeBuffer, 0x30..0x33 batch FlushUploadBatch)
+// are also folded into key 2 in DrainStats so key 2 stays the exact upload total.
+constexpr uint64_t BufferCopyUploadTotalKey   = 2;
+constexpr uint64_t BufferCopyUploadSingleBase = 0x20;
+constexpr uint64_t BufferCopyUploadBatchBase  = 0x30;
+
+[[nodiscard]] inline uint64_t BufferCopyUploadKey(bool batch, uint64_t bytes) noexcept {
+	const uint64_t size_class = bytes <= 4096u           ? 0u
+	                            : bytes <= 65536u        ? 1u
+	                            : bytes <= 1024u * 1024u ? 2u
+	                                                     : 3u;
+	return (batch ? BufferCopyUploadBatchBase : BufferCopyUploadSingleBase) | size_class;
+}
+
+[[nodiscard]] inline bool IsBufferCopyUploadSubKey(uint64_t key) noexcept {
+	return (key >= BufferCopyUploadSingleBase && key < BufferCopyUploadSingleBase + 4u) ||
+	       (key >= BufferCopyUploadBatchBase && key < BufferCopyUploadBatchBase + 4u);
+}
+
+[[nodiscard]] inline const char* BufferCopyUploadSubKeyName(uint64_t key) noexcept {
+	switch (key) {
+		case BufferCopyUploadSingleBase + 0u: return "single <=4K";
+		case BufferCopyUploadSingleBase + 1u: return "single <=64K";
+		case BufferCopyUploadSingleBase + 2u: return "single <=1M";
+		case BufferCopyUploadSingleBase + 3u: return "single >1M";
+		case BufferCopyUploadBatchBase + 0u: return "batch <=4K";
+		case BufferCopyUploadBatchBase + 1u: return "batch <=64K";
+		case BufferCopyUploadBatchBase + 2u: return "batch <=1M";
+		case BufferCopyUploadBatchBase + 3u: return "batch >1M";
+		default: return nullptr;
+	}
+}
+
 // PM4 packets are indexed by opcode; IT_NOP packets carrying a Kyty custom code use 256 + code.
 constexpr uint32_t Pm4OpCount = 256 + 64;
 constexpr uint32_t NoPm4Op    = Pm4OpCount;
@@ -118,9 +153,32 @@ inline thread_local uint64_t    t_fault_pc = 0;
 // lines: whether heavy frames have more calls or more expensive ones).
 inline std::atomic<uint64_t> g_frame_draws {0};
 inline std::atomic<uint64_t> g_frame_dispatches {0};
+// Per command buffer as well (gpu-trace tags: what the buffer held).
+inline std::atomic<uint64_t> g_buffer_draws {0};
+inline std::atomic<uint64_t> g_buffer_dispatches {0};
+inline std::atomic<uint64_t> g_buffer_upload_bytes {0};
+// The last BufferShaderSlots distinct game shaders recorded into the open command buffer (top bit:
+// dispatch), for gpu-trace tags. Only Thread_Gpu records game calls.
+constexpr uint32_t                                       BufferShaderSlots = 6;
+inline std::array<std::atomic<uint64_t>, BufferShaderSlots> g_buffer_shaders {};
+inline std::atomic<uint32_t>                             g_buffer_shader_next {0};
+inline void NoteBufferShader(uint64_t hash, bool dispatch) noexcept {
+	if (!Enabled() || hash == 0) {
+		return;
+	}
+	const uint64_t tagged = (hash & ~(uint64_t {1} << 63u)) | (dispatch ? uint64_t {1} << 63u : 0);
+	for (const auto& s: g_buffer_shaders) {
+		if (s.load(std::memory_order_relaxed) == tagged) {
+			return;
+		}
+	}
+	g_buffer_shaders[g_buffer_shader_next.fetch_add(1, std::memory_order_relaxed) % BufferShaderSlots].store(
+	    tagged, std::memory_order_relaxed);
+}
 inline void NoteCallPacket(bool dispatch) noexcept {
 	if (Enabled()) {
 		(dispatch ? g_frame_dispatches : g_frame_draws).fetch_add(1, std::memory_order_relaxed);
+		(dispatch ? g_buffer_dispatches : g_buffer_draws).fetch_add(1, std::memory_order_relaxed);
 	}
 }
 // Per new frame as well ("tl frx" lines): ns Submit spent joining the upload helper, ns and count of
@@ -152,6 +210,7 @@ inline std::atomic<uint64_t> g_cpx_between {0};
 inline void NoteFrameUpload(uint64_t bytes) noexcept {
 	if (Enabled()) {
 		g_frame_upload_bytes.fetch_add(bytes, std::memory_order_relaxed);
+		g_buffer_upload_bytes.fetch_add(bytes, std::memory_order_relaxed);
 	}
 }
 
@@ -257,6 +316,15 @@ void Start(uint32_t interval_seconds);
 void Stop();
 
 void Record(Kind kind, Reason reason, uint32_t pm4_op, uint64_t value) noexcept;
+// Queue events (submits, acquires, presents) into a ring; a slow GPU wait prints those inside it.
+void TraceQueue(const char* what, uint64_t a = 0, uint64_t b = 0) noexcept;
+// One main-queue command buffer's GPU run, on the steady clock (ns). Slow waits print, shortly
+// after they end, the GPU runs around them: was the GPU busy with our work or idle?
+// Tags: the buffer's tick, the packet and drain reason that closed it (op | reason << 16), and the
+// draws, dispatches and upload bytes recorded into it.
+void TraceGpuRun(uint64_t start_ns, uint64_t end_ns, uint64_t tick = 0, uint32_t cause = 0,
+                 uint32_t draws = 0, uint32_t dispatches = 0, uint64_t upload_bytes = 0,
+                 const uint64_t* shaders = nullptr) noexcept;
 void CountFrame(bool new_frame) noexcept;
 // Number of new game frames presented so far (incremented in CountFrame).
 [[nodiscard]] uint64_t FrameCount() noexcept;

@@ -69,6 +69,10 @@ inline std::atomic<uint64_t>               g_fault_top_checkpoint {0};
 // prints the marks of the submissions the GPU had not completed (see ReportDeviceFault).
 inline std::array<uint64_t, CheckpointRing> g_checkpoint_ticks {};
 inline bool                                 g_op_ring = false;
+// KYTY_DEBUG_OP_RING=gpu (VK_AMD_buffer_marker): the GPU also writes each mark's index to host memory,
+// [0] when it starts the mark and [1] when everything before the mark has finished.
+inline const volatile uint32_t*             g_op_markers       = nullptr;
+inline vk::Buffer                           g_op_marker_buffer = nullptr;
 // KYTY_DEBUG_DEVICE_FAULT: names what a faulting device address belongs to (a live or recently
 // freed game buffer, the page table, the zero page); set by the buffer cache.
 inline void (*g_describe_device_address)(uint64_t address) = nullptr;
@@ -102,6 +106,11 @@ inline bool                                      g_binding_report = false;
 // resolution changes between runs.
 inline void Mark(vk::CommandBuffer buffer, DrainStats::Zone zone, uint64_t key = 0,
                  uint64_t pixels = 0) {
+	if (zone == DrainStats::Zone::GameDraw || zone == DrainStats::Zone::GameDrawPredicated ||
+	    zone == DrainStats::Zone::GameDispatch || zone == DrainStats::Zone::GameDispatchAsync) {
+		DrainStats::NoteBufferShader(key, zone == DrainStats::Zone::GameDispatch ||
+		                                      zone == DrainStats::Zone::GameDispatchAsync);
+	}
 	if (g_marker != nullptr) [[unlikely]] {
 		g_marker(g_context, buffer, zone, key != 0 ? key : t_key, pixels);
 	}

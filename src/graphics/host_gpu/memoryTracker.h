@@ -151,6 +151,42 @@ public:
 		}
 		return true;
 	}
+	// Lock-free (Thread_Gpu only): true when every tracker region the range touches exists and
+	// every page of [vaddr, vaddr + size) is already GPU-dirty, CPU-clean, unarmed, and not
+	// stale-readable (see RegionManager::GpuReadyWord).
+	[[nodiscard]] bool IsRegionGpuWriteReady(uint64_t vaddr, uint64_t size) const noexcept {
+		if (size == 0 || vaddr >= TRACKER_ADDRESS_SIZE || size > TRACKER_ADDRESS_SIZE - vaddr) {
+			return false;
+		}
+		const uint64_t end = vaddr + size;
+		for (uint64_t address = vaddr; address < end;) {
+			const auto  index   = address / TRACKER_REGION_SIZE;
+			const auto* manager = m_regions[index].load(std::memory_order_acquire);
+			if (manager == nullptr) {
+				return false;
+			}
+			const auto region_start = index * TRACKER_REGION_SIZE;
+			const auto region_end   = region_start + TRACKER_REGION_SIZE;
+			const auto begin_off    = address - region_start;
+			const auto end_off      = std::min(end, region_end) - region_start;
+			const auto first        = begin_off / TRACKER_PAGE_SIZE;
+			const auto last         = (end_off - 1) / TRACKER_PAGE_SIZE;
+			for (auto word = first / 64; word <= last / 64; word++) {
+				const auto lo   = word == first / 64 ? first % 64 : 0;
+				const auto hi   = word == last / 64 ? last % 64 : 63;
+				const auto mask = (hi == 63 ? ~uint64_t {0} : (uint64_t {1} << (hi + 1)) - 1) &
+				                  (~uint64_t {0} << lo);
+				if ((manager->GpuReadyWord(word) & mask) != mask) {
+					return false;
+				}
+			}
+			address = region_end;
+		}
+		return true;
+	}
+	// KYTY_VERIFY_GPU_MARK_SKIP=1: locked verification of IsRegionGpuWriteReady; returns 0 if
+	// skipping would change no tracker bits or protection, else a mismatch bitmask.
+	[[nodiscard]] uint32_t VerifyGpuWriteReady(uint64_t vaddr, uint64_t size);
 
 	// One conservative hint per tracker region. CPU-dirty bits remain authoritative.
 	// Dirty transitions, region creation, buffer registration and mapping publish hints.

@@ -4,6 +4,7 @@
 #include "common/threads.h"
 #include "graphics/host_gpu/graphicContext.h"
 #include "graphics/host_gpu/portability.h"
+#include "graphics/host_gpu/renderer/passCensus.h"
 #include "graphics/host_gpu/renderer/colorRenderTarget.h"
 #include "graphics/host_gpu/renderer/debug.h"
 #include "graphics/host_gpu/renderer/depthRenderTarget.h"
@@ -236,6 +237,7 @@ void CommandBuffer::BeginRendering(const RenderState& state) const {
 	}
 	EXIT_IF(state.width == 0 || state.height == 0 || state.num_layers == 0 ||
 	        state.num_color_attachments > RENDER_COLOR_ATTACHMENTS_MAX);
+	PassCensus::NoteEnd(PassCensus::EndReason::NewTargets);
 	EndRendering();
 
 	std::array<vk::RenderingAttachmentInfo, RENDER_COLOR_ATTACHMENTS_MAX> colors {};
@@ -291,8 +293,9 @@ void CommandBuffer::BeginRendering(const RenderState& state) const {
 	m_rendering = true;
 }
 
-void CommandBuffer::EndRendering() const {
+void CommandBuffer::EndRendering(std::source_location from) const {
 	if (m_rendering) {
+		PassCensus::NoteEnd(PassCensus::EndReason::Other, from); // no-op when the caller gave a reason
 		Handle().endRendering();
 		if (g_render_debug_counters.counting.load(std::memory_order_relaxed)) [[unlikely]] {
 			g_render_debug_counters.render_ends.fetch_add(1, std::memory_order_relaxed);

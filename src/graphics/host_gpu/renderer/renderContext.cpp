@@ -1,3 +1,5 @@
+#include "graphics/host_gpu/renderer/hitStats.h"
+#include "graphics/host_gpu/renderer/passCensus.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
 
 #include "common/assert.h"
@@ -185,6 +187,10 @@ static bool UnmapSkipDrainEnabled() {
 	return enabled;
 }
 
+// guest_gpu/graphicsRun.cpp: labels waiting to be written at GPU completion (KYTY_EOP_LABEL_AT_GPU).
+bool EopLabelsPending() noexcept;
+bool EopLabelsPendingIn(uint64_t address, uint64_t size);
+
 void RenderContext::UnmapMemory(uint64_t vaddr, uint64_t size) {
 	if (!GuestRange {vaddr, size}.Valid()) {
 		return;
@@ -220,15 +226,58 @@ void RenderContext::UnmapMemory(uint64_t vaddr, uint64_t size) {
 		// images freed here are destroyed two ticks later (DeleteBuffer, DeleteImage), after that
 		// work. ~40 drains a second at 3-5 ms cost the title fights 3-5 ms a frame (2026-12-04).
 		// KYTY_DEBUG_AB=unmapdrain alternates with the rule above.
-		static const bool needed_rule = [] {
+		// =2: pending priority operations drain only for labels. The others that write guest memory
+		// are downloads, which the buffer and image checks find by address; the rest are flips and
+		// interrupts. The upload helper may still be reading the range, so a skipped drain joins it.
+		// =3: waits only for work that still writes guest bytes of this range. A buffer download in
+		// flight: its own tick. GPU-written buffer bytes: InvalidateMemory downloads them and waits
+		// for that. GPU-written images are dropped without a download, and stay alive for queued work
+		// as any replaced image does (DeleteImage). A label or an image download here: full drain.
+		static const int needed_rule = [] {
 			const char* text = KYTY_GETENV("KYTY_UNMAP_DRAIN_NEEDED");
-			return text != nullptr && std::strcmp(text, "1") == 0;
+			return text == nullptr ? 0 : std::strcmp(text, "1") == 0 ? 1 : std::strcmp(text, "2") == 0 ? 2
+			       : std::strcmp(text, "3") == 0 ? 3 : 0;
 		}();
 		static const bool ab = AbSelected("unmapdrain");
-		if (drain && needed_rule && UnmapSkipDrainEnabled() && !(ab && AbFeatureOff())) {
+		const bool rule_on = needed_rule != 0 && UnmapSkipDrainEnabled() && !(ab && AbFeatureOff());
+		if (drain && rule_on && needed_rule == 3) {
+			const bool image_download = m_texture_cache.HasPendingDownload(
+			    Common::AlignDown(vaddr, TRACKER_PAGE_SIZE),
+			    Common::AlignUp(vaddr + size, TRACKER_PAGE_SIZE) - Common::AlignDown(vaddr, TRACKER_PAGE_SIZE));
+			const bool label = EopLabelsPendingIn(vaddr, size);
+			drain            = image_download || label;
+			const auto tick  = drain ? 0 : m_buffer_cache.InFlightTick(vaddr, size);
+			const bool gpu   = !drain && m_buffer_cache.IsRegionGpuModified(vaddr, size);
+			const bool image = !drain && !m_texture_cache.OnlyCpuWrittenImages(vaddr, size);
+			if (image) {
+				// A target of the open pass may go: end it, as the drain's submission did.
+				m_command_scheduler.EndRendering();
+			}
+			if (tick != 0) {
+				m_command_scheduler.Wait(tick);
+				m_command_scheduler.WaitPriorityOperations(tick);
+			}
+			// One line every 2000 cached unmaps. A range can count as download and as gpu-written.
+			static std::array<uint64_t, 6> counts {}; // GPU thread, and the teardown after it.
+			counts[0]++;
+			counts[1] += image_download ? 1 : 0;
+			counts[2] += label ? 1 : 0;
+			counts[3] += tick != 0 ? 1 : 0;
+			counts[4] += gpu ? 1 : 0;
+			counts[5] += image ? 1 : 0;
+			if (counts[0] % 2000 == 0) {
+				std::printf("unmap-wait: %" PRIu64 " cached unmaps: drained image-download=%" PRIu64 " label=%" PRIu64
+				            ", waited download=%" PRIu64 ", gpu-written bytes=%" PRIu64
+				            ", gpu-written images dropped=%" PRIu64 "\n",
+				            counts[0], counts[1], counts[2], counts[3], counts[4], counts[5]);
+				std::fflush(stdout);
+			}
+		} else if (drain && rule_on) {
 			const bool buffers = m_buffer_cache.UnmapNeedsDrain(vaddr, size);
 			const bool images  = !buffers && !m_texture_cache.OnlyCpuWrittenImages(vaddr, size);
-			const bool pending = !buffers && !images && m_command_scheduler.HasPendingPriorityOperations();
+			const bool pending = !buffers && !images &&
+			                     (needed_rule == 2 ? EopLabelsPending()
+			                                       : m_command_scheduler.HasPendingPriorityOperations());
 			drain              = buffers || images || pending;
 			// One line every 2000 cached unmaps: why they drained.
 			static std::atomic<uint64_t> counts[4] {};
@@ -247,6 +296,8 @@ void RenderContext::UnmapMemory(uint64_t vaddr, uint64_t size) {
 			const auto tick = m_command_scheduler.CurrentTick();
 			m_command_scheduler.Finish();
 			m_command_scheduler.WaitPriorityOperations(tick);
+		} else if (needed_rule >= 2) {
+			JoinAsyncUploads();
 		}
 		m_buffer_cache.InvalidateMemory(vaddr, size);
 		m_texture_cache.UnmapMemory(vaddr, size);
@@ -261,6 +312,75 @@ void RenderContext::UnmapMemory(uint64_t vaddr, uint64_t size) {
 		return;
 	}
 	m_gpu->SendCommandSync(unmap);
+}
+
+void RenderContext::DebugUnmapTest() {
+	static const uint32_t per_frame = [] {
+		const char* text = KYTY_GETENV("KYTY_DEBUG_UNMAP_TEST");
+		return text == nullptr ? 0u : static_cast<uint32_t>(std::strtoul(text, nullptr, 10));
+	}();
+	if (per_frame == 0) [[likely]] {
+		return;
+	}
+	constexpr uint64_t Block = 64ull * 1024ull;
+	static uint64_t    random = 1, tested = 0, changed = 0, gpu_written = 0, ns = 0;
+	static uint32_t    frames = 0;
+	std::vector<std::pair<uint64_t, uint64_t>> ranges;
+	uint64_t                                   blocks = 0;
+	{
+		std::shared_lock lock(m_mapped_ranges_mutex);
+		m_mapped_ranges.ForEach([&](uint64_t begin, uint64_t end) {
+			begin = Common::AlignUp(begin, Block);
+			end   = Common::AlignDown(end, Block);
+			if (begin < end) {
+				ranges.emplace_back(begin, end);
+				blocks += (end - begin) / Block;
+			}
+		});
+	}
+	std::vector<uint8_t> before(Block);
+	for (uint32_t done = 0, tries = 0; blocks != 0 && done < per_frame && tries < 4096; tries++) {
+		random        = random * 6364136223846793005ull + 1442695040888963407ull;
+		uint64_t pick = (random >> 20u) % blocks;
+		uint64_t address = 0;
+		for (const auto& [begin, end]: ranges) {
+			const auto count = (end - begin) / Block;
+			if (pick < count) {
+				address = begin + pick * Block;
+				break;
+			}
+			pick -= count;
+		}
+		const bool gpu = m_buffer_cache.UnmapNeedsDrain(address, Block) ||
+		                 !m_texture_cache.OnlyCpuWrittenImages(address, Block);
+		// Three of four tests take blocks the GPU wrote: the others never had to wait.
+		if (!(gpu || ((random >> 60u) < 4u && m_buffer_cache.IsRegionRegistered(address, Block)))) {
+			continue;
+		}
+		done++;
+		tested++;
+		gpu_written += gpu ? 1 : 0;
+		const auto start = std::chrono::steady_clock::now();
+		UnmapMemory(address, Block);
+		ns += static_cast<uint64_t>(
+		    std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - start).count());
+		// What the caller frees must not be written any more: drain, and look again.
+		std::memcpy(before.data(), reinterpret_cast<const void*>(address), Block);
+		const auto tick = m_command_scheduler.CurrentTick();
+		m_command_scheduler.Finish();
+		m_command_scheduler.WaitPriorityOperations(tick);
+		if (std::memcmp(before.data(), reinterpret_cast<const void*>(address), Block) != 0) {
+			changed++;
+			std::printf("unmap-test: bytes at 0x%016" PRIx64 " changed after the unmap\n", address);
+		}
+		MapMemory(address, Block);
+	}
+	if (++frames % 30 == 0) {
+		std::printf("unmap-test: %u frames, %" PRIu64 " unmaps (%" PRIu64 " GPU-written), %" PRIu64
+		            " changed afterwards, %.1f us each\n",
+		            frames, tested, gpu_written, changed, static_cast<double>(ns) / 1e3 / static_cast<double>(std::max<uint64_t>(tested, 1)));
+		std::fflush(stdout);
+	}
 }
 
 // KYTY_DEBUG_BDA_EPOCH=0 synchronizes before every draw that reads memory through addresses;
@@ -468,6 +588,9 @@ void RenderContext::ReportMipStats(void* dst, uint32_t size, bool reset) {
 }
 
 void RenderContext::TickFrame() {
+	PassCensus::NoteFlip();
+	HitStats::Flip();
+	DebugUnmapTest();
 	FramePassesFlip();
 	FlightRecorderFlip();
 	DrawMemoFlip();

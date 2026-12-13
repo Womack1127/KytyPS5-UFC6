@@ -298,6 +298,29 @@ void MemoryTracker::FinalizeReadback(uint64_t vaddr, uint64_t size, uint64_t tok
 	});
 }
 
+uint32_t MemoryTracker::VerifyGpuWriteReady(uint64_t vaddr, uint64_t size) {
+	CheckNotInUploadCallback();
+	ValidateRange(vaddr, size);
+	uint32_t       flags     = 0;
+	uint64_t       remaining = size;
+	uint64_t       index     = vaddr / TRACKER_REGION_SIZE;
+	uint64_t       offset    = vaddr % TRACKER_REGION_SIZE;
+	while (remaining != 0) {
+		const auto bytes   = std::min(TRACKER_REGION_SIZE - offset, remaining);
+		auto*      manager = m_regions[index].load(std::memory_order_acquire);
+		if (manager == nullptr) {
+			flags |= 32u;
+		} else {
+			std::scoped_lock lock(manager->lock);
+			flags |= manager->GpuWriteReadyMismatch(manager->GetCpuAddr() + offset, bytes);
+		}
+		remaining -= bytes;
+		offset = 0;
+		index++;
+	}
+	return flags;
+}
+
 bool MemoryTracker::HasArmedPages(uint64_t vaddr, uint64_t size) {
 	if (m_armed_pages.load(std::memory_order_relaxed) == 0) {
 		return false;

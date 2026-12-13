@@ -427,9 +427,17 @@ private:
 	BuildTextureTransfer(const Image& image, BindingType binding, TransferDirection direction) const;
 	[[nodiscard]] ImageDownload BuildDownload(const Image& image) const;
 	void UploadImage(Image& image, Buffer& source, uint64_t source_offset);
-	// KYTY_GPU_WRITE_RANGES: the 64 KiB blocks over the image's GPU-written ranges alone; false
-	// (nothing recorded): not such an image, or the ranges cover all of it.
-	[[nodiscard]] bool UploadImageRanges(Image& image);
+	// KYTY_GPU_WRITE_RANGES / KYTY_IMAGE_REFRESH_NARROW: the tile blocks over the image's
+	// GPU-written ranges alone; false (nothing recorded): not such an image, or the ranges cover all of it.
+	struct RangeUploadInfo {
+		uint64_t                         uploaded_bytes    = 0;
+		uint32_t                         bytes_per_element = 0;
+		vk::ImageAspectFlags             aspect            = vk::ImageAspectFlagBits::eColor;
+		bool                             narrowed_by_new   = false;
+		std::vector<vk::BufferImageCopy> written_copies;
+	};
+	[[nodiscard]] bool UploadImageRanges(Image& image, RangeUploadInfo* out_info = nullptr);
+	void               VerifyNarrowRefresh(Image& image, const RangeUploadInfo& range_info);
 	// KYTY_GPU_DIRTY_TRACK: whether the image qualifies for tracked writes (cached in the image),
 	// readies its bitmap for one, and copies its tracked DWORDs (false: upload it otherwise).
 	[[nodiscard]] bool DirtyTarget(Image& image);
@@ -601,6 +609,9 @@ private:
 	// to the slice erases its entry; CPU writes leave the metadata CPU-dirty, which bypasses it.
 	std::mutex                         m_dcc_checked_mutex;
 	std::map<uint64_t, DccCheckedSlice> m_dcc_checked;
+	// Covers every entry (it only grows until the map is empty): writes outside it need no lock.
+	std::atomic<uint64_t>              m_dcc_checked_begin {UINT64_MAX};
+	std::atomic<uint64_t>              m_dcc_checked_end {0};
 	// Bumped whenever m_dcc_checked changes (see ColorClearUnchanged).
 	std::atomic<uint64_t>              m_dcc_checked_generation {0};
 	std::mutex                                        m_pending_download_mutex;

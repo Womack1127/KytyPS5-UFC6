@@ -1,3 +1,4 @@
+#include "graphics/host_gpu/renderer/passCensus.h"
 #include "graphics/host_gpu/renderer/image/image.h"
 
 #include "common/assert.h"
@@ -501,6 +502,7 @@ void Image::TransitSlow(vk::ImageLayout destination_layout, vk::AccessFlags2 des
 	    destination_layout != vk::ImageLayout::eUndefined &&
 	    destination_layout != vk::ImageLayout::eTransferDstOptimal && backing.image &&
 	    zero_new && ZeroNewImages() && vk::blockExtent(info.pixel_format)[0] == 1) {
+		PassCensus::NoteEnd(PassCensus::EndReason::UploadOrBarrier);
 		m_scheduler.EndRendering();
 		ZeroNewImage(backing.image, info, command_buffer);
 		backing.state = {vk::PipelineStageFlagBits2::eTransfer, vk::AccessFlagBits2::eTransferWrite,
@@ -568,6 +570,7 @@ void Image::TransitSlow(vk::ImageLayout destination_layout, vk::AccessFlags2 des
 		            static_cast<unsigned long long>(
 		                static_cast<vk::AccessFlags2::MaskType>(destination_access)));
 	}
+	PassCensus::NoteEnd(PassCensus::EndReason::UploadOrBarrier);
 	m_scheduler.EndRendering();
 	vk::DependencyInfo dependency {};
 	dependency.imageMemoryBarrierCount = static_cast<uint32_t>(barriers.size());
@@ -585,6 +588,7 @@ void Image::Upload(std::span<const vk::BufferImageCopy> copies, vk::Buffer buffe
 	EXIT_IF(copies.empty() || buffer == nullptr || size == 0);
 	std::vector<vk::BufferImageCopy> clamped;
 	copies = ClampCopyRegions(info, backing.format, "upload", copies, offset, size, capacity, clamped);
+	PassCensus::NoteEnd(PassCensus::EndReason::UploadOrBarrier);
 	m_scheduler.EndRendering();
 	// KYTY_IMAGE_UPLOAD_NARROW=1 (cloud-21b rank 4, KYTY_IMAGE_UPLOAD_NARROW_OFF_FILE in-run A/B): the
 	// source buffer barriers name the stages that can touch guest memory (graphics, compute,
@@ -771,6 +775,7 @@ void Image::Download(std::span<const vk::BufferImageCopy> copies, vk::Buffer buf
 	std::vector<vk::BufferImageCopy> clamped;
 	copies = ClampCopyRegions(info, backing.format, "download", copies, offset, size, capacity,
 	                          clamped);
+	PassCensus::NoteEnd(PassCensus::EndReason::Readback);
 	m_scheduler.EndRendering();
 	vk::BufferMemoryBarrier2 buffer_barrier {};
 	buffer_barrier.srcStageMask = vk::PipelineStageFlagBits2::eAllCommands;
@@ -845,6 +850,7 @@ void Image::CopyImage(Image& source, bool stencil) {
 	EXIT_IF(stencil &&
 	        (!(FullAspectMask(source.backing.format) & vk::ImageAspectFlagBits::eStencil) ||
 	         !(FullAspectMask(backing.format) & vk::ImageAspectFlagBits::eStencil)));
+	PassCensus::NoteEnd(PassCensus::EndReason::UploadOrBarrier);
 	m_scheduler.EndRendering();
 	const uint32_t levels     = std::min(source.backing.mip_levels, backing.mip_levels);
 	const uint32_t base_depth = source.backing.image_type == backing.image_type
@@ -936,6 +942,7 @@ void Image::Resolve(Image& source, const ImageSubresourceRange& source_range,
 	const vk::Extent3D resolve_extent {std::min(source_width, destination_width),
 	                                   std::min(source_height, destination_height), 1};
 
+	PassCensus::NoteEnd(PassCensus::EndReason::UploadOrBarrier);
 	m_scheduler.EndRendering();
 	auto command = m_scheduler.Current().Handle();
 	GpuZones::Mark(command, DrainStats::Zone::ImageCopy);
@@ -978,6 +985,7 @@ void Image::CopyImageWithBuffer(Image& source, Buffer& buffer, TileManager& tile
 	NoteNullImage(source, "copy-via-buffer source");
 	NoteNullImage(*this, "copy-via-buffer target");
 	EXIT_IF(buffer.Handle() == nullptr || source.backing.samples != 1 || backing.samples != 1);
+	PassCensus::NoteEnd(PassCensus::EndReason::UploadOrBarrier);
 	m_scheduler.EndRendering();
 	const uint32_t levels = std::min(source.backing.mip_levels, backing.mip_levels);
 	const auto     source_aspect =
@@ -1089,6 +1097,7 @@ void Image::CopyMip(Image& source, uint32_t mip, uint32_t layer) {
 	NoteNullImage(*this, "copy-mip target");
 	EXIT_IF(source.backing.samples != backing.samples || mip >= backing.mip_levels ||
 	        layer >= backing.layers);
+	PassCensus::NoteEnd(PassCensus::EndReason::UploadOrBarrier);
 	m_scheduler.EndRendering();
 	const auto width  = std::max(backing.extent.width >> mip, 1u);
 	const auto height = std::max(backing.extent.height >> mip, 1u);

@@ -154,6 +154,24 @@ inline std::atomic<uint64_t> g_history_demoted {0};      // Hot pages protected 
 inline std::atomic<uint64_t> g_history_window_marked {0}; // Window pages a fault marked.
 inline std::atomic<uint64_t> g_history_window_skipped {0}; // Window pages left protected.
 
+// KYTY_GPU_MARK_SKIP=1: skip redundant GPU-written marking/sync when every page of the range is
+// already GPU-dirty, CPU-clean, unarmed, and not stale-readable.
+[[nodiscard]] inline bool GpuMarkSkipEnabled() noexcept {
+	static const bool enabled = [] {
+		const char* text = KYTY_GETENV("KYTY_GPU_MARK_SKIP");
+		return text != nullptr && (text[0] == '1' || text[0] == '2') && text[1] == '\0';
+	}();
+	return enabled;
+}
+// KYTY_VERIFY_GPU_MARK_SKIP=1: run the full path too and report any state that would have changed.
+[[nodiscard]] inline bool VerifyGpuMarkSkipEnabled() noexcept {
+	static const bool enabled = [] {
+		const char* text = KYTY_GETENV("KYTY_VERIFY_GPU_MARK_SKIP");
+		return text != nullptr && text[0] == '1' && text[1] == '\0';
+	}();
+	return enabled;
+}
+
 class RegionManager final {
 public:
 	RegionManager(PageManager& page_manager, uint64_t cpu_addr,
@@ -200,6 +218,36 @@ public:
 	[[nodiscard]] uint64_t CpuDirtyWord(size_t word) const noexcept {
 		return m_cpu_dirty_words[word].load(std::memory_order_acquire);
 	}
+	// Lock-free (Thread_Gpu only): bit b of word w is set when page 64w+b is GPU-dirty, CPU-clean,
+	// unarmed, and not stale-readable, with its read protection already updated. Once set by
+	// Thread_Gpu, no other thread can clear any of these conditions (CPU write faults skip
+	// GPU-dirty pages; Finalize and GrantStaleRead require armed pages).
+	[[nodiscard]] uint64_t GpuReadyWord(size_t word) const noexcept {
+		return m_gpu_ready_words[word].load(std::memory_order_acquire);
+	}
+	// Caller holds lock (KYTY_VERIFY_GPU_MARK_SKIP=1): bitmask of why [vaddr, vaddr + size) is not
+	// ready to skip GPU marking: 1 CPU-dirty, 2 not all GPU-dirty, 4 armed, 8 stale-readable,
+	// 16 readable protection mismatch.
+	[[nodiscard]] uint32_t GpuWriteReadyMismatch(uint64_t vaddr, uint64_t size) const {
+		const auto [start, end] = GetPageRange(vaddr, size);
+		uint32_t   flags        = 0;
+		if (m_cpu_dirty.AnyInRange(start, end)) {
+			flags |= 1u;
+		}
+		if (!m_gpu_dirty.AllInRange(start, end)) {
+			flags |= 2u;
+		}
+		if (m_arms != nullptr && m_arms->armed.AnyInRange(start, end)) {
+			flags |= 4u;
+		}
+		if (m_stale_readable.AnyInRange(start, end)) {
+			flags |= 8u;
+		}
+		if (!(m_readable ^ (~m_gpu_dirty | m_stale_readable)).None()) {
+			flags |= 16u;
+		}
+		return flags;
+	}
 
 	[[nodiscard]] uint64_t GetCpuAddr() const { return m_cpu_addr; }
 	void                   PublishBdaHint() const noexcept {
@@ -228,6 +276,13 @@ public:
 			}
 		}
 		auto& bits = GetBits<source>();
+		if constexpr (source == DirtySource::Gpu && enable) {
+			if (GpuMarkSkipEnabled() && !VerifyGpuMarkSkipEnabled() &&
+			    bits.AllInRange(start, end) && !m_stale_readable.AnyInRange(start, end) &&
+			    (m_arms == nullptr || !m_arms->armed.AnyInRange(start, end))) {
+				return;
+			}
+		}
 		if constexpr (source == DirtySource::Gpu) {
 			// A new GPU write or an explicit unmark supersedes any recorded download: its
 			// publication must no longer clear these pages.
@@ -251,7 +306,17 @@ public:
 		if constexpr (source == DirtySource::Cpu) {
 			UpdateProtection<!enable, false>();
 		} else {
+			if constexpr (!enable) {
+				if (GpuMarkSkipEnabled() || VerifyGpuMarkSkipEnabled()) {
+					PublishGpuReadyWords(start, end);
+				}
+			}
 			UpdateProtection<enable, true>();
+			if constexpr (enable) {
+				if (GpuMarkSkipEnabled() || VerifyGpuMarkSkipEnabled()) {
+					PublishGpuReadyWords(start, end);
+				}
+			}
 		}
 	}
 
@@ -364,6 +429,9 @@ public:
 				PublishCpuDirtySlices();
 				UpdateProtection<true, false>();
 			} else {
+				if (GpuMarkSkipEnabled() || VerifyGpuMarkSkipEnabled()) {
+					PublishGpuReadyWords(start, end);
+				}
 				UpdateProtection<false, true>();
 			}
 		}
@@ -405,6 +473,9 @@ public:
 			}
 		}
 		m_armed_pages.fetch_add(armed, std::memory_order_relaxed);
+		if (armed != 0 && (GpuMarkSkipEnabled() || VerifyGpuMarkSkipEnabled())) {
+			PublishGpuReadyWords(start, end);
+		}
 	}
 
 	// Publication of `token` finished: pages still armed by it are no longer GPU-dirty. Pages
@@ -425,6 +496,9 @@ public:
 		}
 		if (finalized != 0) {
 			m_armed_pages.fetch_sub(finalized, std::memory_order_relaxed);
+			if (GpuMarkSkipEnabled() || VerifyGpuMarkSkipEnabled()) {
+				PublishGpuReadyWords(start, end);
+			}
 			UpdateProtection<false, true>();
 		}
 	}
@@ -463,6 +537,9 @@ public:
 			for (size_t page = first; page < last; page++) {
 				m_stale_readable.Set(page);
 			}
+		}
+		if (GpuMarkSkipEnabled() || VerifyGpuMarkSkipEnabled()) {
+			PublishGpuReadyWords(start, end);
 		}
 		UpdateProtection<false, true>();
 		return true;
@@ -566,6 +643,23 @@ private:
 		}
 	}
 
+	// Caller holds lock. Publishes exact GPU-write-ready bits for pages [start, end).
+	void PublishGpuReadyWords(size_t start, size_t end) noexcept {
+		if (start >= end || end > TRACKER_REGION_PAGES) {
+			return;
+		}
+		const auto first_word = start / 64;
+		const auto last_word  = (end - 1) / 64;
+		for (auto word = first_word; word <= last_word; word++) {
+			uint64_t ready = m_gpu_dirty.Word(word) & ~m_cpu_dirty.Word(word) &
+			                 ~m_stale_readable.Word(word);
+			if (m_arms != nullptr) {
+				ready &= ~m_arms->armed.Word(word);
+			}
+			m_gpu_ready_words[word].store(ready, std::memory_order_release);
+		}
+	}
+
 	// Caller holds lock, after changing the CPU-dirty bits and before changing the protection.
 	void PublishCpuDirtySlices() noexcept {
 		for (size_t word = 0; word < m_cpu_dirty_words.size(); word++) {
@@ -621,6 +715,8 @@ private:
 	std::atomic<uint64_t> m_cpu_dirty_slices {~uint64_t {0}};
 	// Filled like m_cpu_dirty by the constructor.
 	std::array<std::atomic<uint64_t>, TRACKER_REGION_PAGES / 64> m_cpu_dirty_words {};
+	// Published under lock for KYTY_GPU_MARK_SKIP (starts all 0 since m_gpu_dirty starts 0).
+	std::array<std::atomic<uint64_t>, TRACKER_REGION_PAGES / 64> m_gpu_ready_words {};
 	RegionBits   m_gpu_dirty;
 	RegionBits   m_writable;
 	RegionBits   m_readable;

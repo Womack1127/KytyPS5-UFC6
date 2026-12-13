@@ -61,6 +61,10 @@ public:
 	// Calls `func` under the queue lock with the pending submissions, oldest first (during a hold).
 	void CollectPendingForCapture(const std::function<void(const std::vector<PendingSubmission>&)>& func);
 	void              WakeBlockedForReplay();
+	// Any thread: the graphics queue's first waiting submission after `sequence`, when it is a plain
+	// command buffer (no constant stream) that has not started. Sets `sequence` to its number.
+	// Null: not queued yet, or another kind.
+	[[nodiscard]] std::span<const uint32_t> NextGraphicsCommands(uint64_t& sequence);
 	[[nodiscard]] int GetFrameNum() const;
 
 	[[nodiscard]] static bool IsGpuThread() noexcept;

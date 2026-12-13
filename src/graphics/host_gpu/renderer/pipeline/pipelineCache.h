@@ -223,11 +223,14 @@ public:
 	                    const HW::Context& context, const HW::UserConfig& user_config,
 	                    std::span<const Prospero::ColorComponentMapping, 8> target_export_mapping,
 	                    bool pixel_active, std::array<ShaderVertexInputInfo, 3>& vertex_info,
-	                    ShaderPixelInputInfo& pixel_info, ProgramWait wait = ProgramWait::Wait);
+	                    ShaderPixelInputInfo& pixel_info, ProgramWait wait = ProgramWait::Wait,
+	                    const ShaderVertexInputInfo** in_place_vertex = nullptr,
+	                    const ShaderPixelInputInfo**  in_place_pixel  = nullptr);
 	ShaderProgram GetComputeProgram(const HW::ComputeShaderInfo& regs,
 	                                const HW::ShaderRegisters&   sh,
 	                                ShaderComputeInputInfo&      input_info,
-	                                ProgramWait wait = ProgramWait::Wait, bool* pending = nullptr);
+	                                ProgramWait wait = ProgramWait::Wait, bool* pending = nullptr,
+	                                const uint32_t* initiator = nullptr);
 
 	// With `may_defer` (asynchronous pipelines), a new pipeline whose shader library parts are not
 	// compiled yet is not created: its parts are queued on worker threads and the result is null,
@@ -378,6 +381,8 @@ private:
 	static constexpr size_t ComputePipelineFastSize = 512;
 	std::array<ComputePipelineFastEntry, ComputePipelineFastSize> m_compute_pipeline_fast {};
 	uint64_t  m_last_compute_source_key = 0;
+	// KYTY_COMPUTE_ADOPT_FAST: keys already in m_compute_sources (GPU thread only).
+	std::array<uint64_t, 512> m_seen_compute_sources {};
 	Pipeline* FastComputePipeline(uint64_t id);
 	void      RememberComputePipeline(uint64_t id, Pipeline* pipeline);
 	Common::Mutex m_mutex;

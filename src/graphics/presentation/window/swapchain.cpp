@@ -1157,6 +1157,7 @@ Swapchain::Status Swapchain::AcquireNextImage(CommandScheduler& scheduler) {
 	// Wait for the submission that consumed this slot before signaling it again.
 	scheduler.Wait(m_image_acquired_ticks[m_frame_index]);
 	m_image_index     = static_cast<uint32_t>(-1);
+	DrainStats::TraceQueue("acquire", m_frame_index);
 	const auto result =
 	    m_dlssg_active ? Dlssg::AcquireNextImage(m_handle, std::numeric_limits<uint64_t>::max(),
 	                                             m_image_acquired[m_frame_index], m_image_index)
@@ -1165,6 +1166,7 @@ Swapchain::Status Swapchain::AcquireNextImage(CommandScheduler& scheduler) {
 	                   : m_window.graphic_ctx.device.acquireNextImageKHR(
 	                         m_handle, std::numeric_limits<uint64_t>::max(),
 	                         m_image_acquired[m_frame_index], nullptr, &m_image_index);
+	DrainStats::TraceQueue("acquired", m_image_index, static_cast<uint64_t>(static_cast<int64_t>(result)));
 	switch (result) {
 		case vk::Result::eSuccess: break;
 		case vk::Result::eNotReady:
@@ -1731,6 +1733,7 @@ uint64_t Swapchain::Submit(CommandScheduler& scheduler) {
 	EXIT_IF(m_frame_index >= m_image_acquired.size() || m_image_index >= m_render_complete.size());
 	SubmitInfo submit;
 	submit.AddWait(m_image_acquired[m_frame_index], 1, vk::PipelineStageFlagBits::eTransfer);
+	DrainStats::TraceQueue("swap-submit(waits acquire)", m_frame_index, m_image_index);
 	submit.AddSignal(m_render_complete[m_image_index]);
 	const auto tick                       = scheduler.Submit(submit);
 	m_image_acquired_ticks[m_frame_index] = tick;
@@ -1787,7 +1790,9 @@ Swapchain::Status Swapchain::Present(bool new_frame) {
 		DrainStats::ReasonScope reason(DrainStats::Reason::PresentFrame);
 		DrainStats::WaitTimer   held(DrainStats::Kind::Submit);
 		Common::LockGuard       lock(m_window.graphic_ctx.queue_mutex);
+		DrainStats::TraceQueue("present", m_image_index);
 		result = m_window.graphic_ctx.queue.presentKHR(&present);
+		DrainStats::TraceQueue("presented", m_image_index, static_cast<uint64_t>(static_cast<int64_t>(result)));
 	}
 	switch (result) {
 		case vk::Result::eSuccess: break;

@@ -984,15 +984,17 @@ public:
 	// (g_context_register_writes) changes. Every register's state is a function of the values last
 	// written to its offsets, so equal hashes mean equal decoded state. Push/pop and reset copy or
 	// clear the shadow with the rest. KYTY_DRAW_MEMO keys draws on it.
-	void NoteRawWrite(uint32_t offset, uint32_t value) noexcept {
+	// Returns true if the raw value changed (or the offset was previously unwritten / out of
+	// shadow range), false if the register already held the same raw value.
+	bool NoteRawWrite(uint32_t offset, uint32_t value) noexcept {
 		if (offset >= RawRegisterCount) {
-			return;
+			return true;
 		}
 		auto&          word    = m_raw_written[offset / 64u];
 		const uint64_t bit     = uint64_t {1} << (offset % 64u);
 		const bool     written = (word & bit) != 0;
 		if (written && m_raw_values[offset] == value) {
-			return;
+			return false;
 		}
 		if (written) {
 			m_content_hash ^= MixRaw(offset, m_raw_values[offset]);
@@ -1000,12 +1002,14 @@ public:
 		m_content_hash ^= MixRaw(offset, value);
 		m_raw_values[offset] = value;
 		word |= bit;
+		return true;
 	}
 	[[nodiscard]] uint64_t ContentHash() const noexcept { return m_content_hash; }
 
 	// KYTY_CMD_SPLIT: copy only the fields Thread_Render reads (skips the 4224-byte raw shadow
 	// used solely by NoteRawWrite on Thread_Gpu).
 	void CopyRenderStateFrom(const Context& src) noexcept {
+		m_raw_written.fill(0);
 		m_content_hash          = src.m_content_hash;
 		m_line_width            = src.m_line_width;
 		m_primitive_reset_index = src.m_primitive_reset_index;
@@ -1211,15 +1215,48 @@ public:
 	void SetGraphics(const VertexShaderInfo& vs, const PixelShaderInfo& ps) noexcept {
 		m_vs = vs;
 		m_ps = ps;
+		InvalidateRawShadow();
 	}
-	void SetCs(const ComputeShaderInfo& cs) noexcept { m_cs = cs; }
+	void SetCs(const ComputeShaderInfo& cs) noexcept {
+		m_cs = cs;
+		InvalidateRawShadow();
+	}
+
+	// Raw SH register shadow for KYTY_SKIP_SAME_REGS=1. Also tracks the UserSgprType marker so
+	// user-SGPR writes with the same value but a different marker still run.
+	bool NoteRawWrite(uint32_t offset, uint32_t value, uint8_t marker = 0) noexcept {
+		if (offset >= RawRegisterCount) {
+			return true;
+		}
+		auto&          word    = m_raw_written[offset / 64u];
+		const uint64_t bit     = uint64_t {1} << (offset % 64u);
+		const bool     written = (word & bit) != 0;
+		if (written && m_raw_values[offset] == value && m_raw_marker[offset] == marker) {
+			return false;
+		}
+		m_raw_values[offset] = value;
+		m_raw_marker[offset] = marker;
+		word |= bit;
+		return true;
+	}
+	void InvalidateRaw(uint32_t offset) noexcept {
+		if (offset < RawRegisterCount) {
+			m_raw_written[offset / 64u] &= ~(uint64_t {1} << (offset % 64u));
+		}
+	}
+	void InvalidateRawShadow() noexcept { m_raw_written.fill(0); }
 
 private:
+	static constexpr uint32_t RawRegisterCount = 0x300;
 	static void SetUserDataAddressWord(uint64_t& address, uint32_t word, uint32_t value) {
 		const auto shift = word * 32u;
 		address = (address & ~(uint64_t {0xffffffffu} << shift)) |
 		          (static_cast<uint64_t>(value) << shift);
 	}
+
+	std::array<uint32_t, RawRegisterCount>      m_raw_values {};
+	std::array<uint64_t, RawRegisterCount / 64> m_raw_written {};
+	std::array<uint8_t, RawRegisterCount>       m_raw_marker {};
 
 	VertexShaderInfo  m_vs;
 	PixelShaderInfo   m_ps;

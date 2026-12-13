@@ -50,8 +50,12 @@ GitHub (github.com/NVIDIA/DLSS). PORTHEON users: it is found automatically. Then
 Settings > Graphics > Upscaling / PS5 Pro.
 
 PS5 PRO + FSR (optional, any graphics card)
-PS5 Pro mode can upscale with AMD FSR instead: FSR 4 on Radeon RX 9000, FSR 3.1 on other cards. AMD's
+PS5 Pro mode can upscale with AMD FSR instead. AMD's software picks the newest FSR version for your card (FSR 4
+also on some older Radeon cards). If FSR is slow there, set Settings > Graphics > FSR version to FSR 3. AMD's
 runtime is included in the "fsr" folder. Choose "PS5 Pro + FSR" in Settings > Graphics > Upscaling / PS5 Pro.
+
+TWO PLAYERS ON ONE PC (optional, experimental)
+Connect both controllers, then turn on Settings > Controls > Two players. The second controller is player 2.
 
 LOW LATENCY (optional, experimental)
 Settings > Graphics > Low latency limits how far the game runs ahead of the screen. With NVIDIA's Streamline
@@ -114,10 +118,15 @@ Not affiliated with Sony, EA, PORTHEON or the KytyPS5 developers.
 
 # --amd: the AMD build. Its shaders folder holds AMD versions of the optimized shaders (lab\amd-audit\replace-amd4,
 # Gemini's amd-shaders 01-08: 64-lane rewrites and per-GPU .meta; loaded on AMD through the _iface_ names).
-AMD_NOTE = """This is the AMD build: its optimized shaders were rewritten for AMD GPUs (64-lane waves). In replay on
-RDNA2 integrated graphics it ran about 48% faster than v1.3's shaders. On NVIDIA cards use the main zip.
-Known issue: some Radeon cards still crash in the intro videos; AMD's driver crashes while building one of
-the game's own shaders. We are working on it.
+# Every AMD build is a testing build (the user, 2026-12-12) until real Radeon cards play full sessions with it.
+AMD_NOTE = """THIS IS A TESTING BUILD, like every AMD version for now. It may still crash or freeze.
+Its optimized shaders were rewritten for AMD GPUs (64-lane waves). On NVIDIA cards use the main zip.
+Screen tearing with the Mailbox setting should be gone: on AMD it uses VSync (Fifo).
+Fixed since v1.3.3 (it was already in the AMD testing builds): the crash in AMD's driver (amdvlk64.dll) while shaders are built, in the intro videos or
+while loading the main menu; and two problems that could make the game freeze while loading the first 3D scene.
+Known problem: on an RX 6700 XT the graphics card can still stop responding now and then, which closes the game.
+The cause is not known yet. This build writes more about it to the log, so please send a report if it happens.
+If it crashes or freezes, use "Report a problem" in the launcher and tell us your card and how far you got.
 """
 
 
@@ -130,8 +139,11 @@ def main():
     ap.add_argument("--engine", default=str(ROOT / "run" / "kyty_emulator-merge.exe"))
     ap.add_argument("--ver", default="v1.0")
     ap.add_argument("--amd", action="store_true", help="AMD build: replace-amd4 shaders, -AMD name")
+    ap.add_argument("--testing", type=int, default=0, help="with --amd: test build number, name -AMD-testing<n>")
     a = ap.parse_args()
-    name = f"UFC6-Kyty-{a.ver}" + ("-AMD" if a.amd else "")
+    # version.txt: the launcher compares only the three numbers, so a test build gets the next full release
+    suffix = ("-AMD" + (f"-testing{a.testing}" if a.testing else "")) if a.amd else ""
+    name = f"UFC6-Kyty-{a.ver}" + suffix
     out = ROOT / "publish" / "release" / name
     if out.exists() and any(p.name.startswith("_") for p in out.iterdir()):   # someone played from it: keep it
         out.rename(out.with_name(f"{name}-played-{time.strftime('%Y%m%d_%H%M%S')}"))
@@ -184,9 +196,10 @@ def main():
                     "On Radeon RX 6000 cards one of them, which crashed AMD's shader compiler in the intro videos, is left out.\n")
         assert main_amd in readme
         readme = readme.replace(main_amd, "")
+        readme = "AMD TESTING BUILD - not a finished release, see AMD GPUS below\n\n" + readme
     (out / "README.txt").write_bytes(readme.replace("\n", "\r\n").encode("utf-8"))
     # the launcher checks GitHub for a newer release only when this file is present (ui.cpp StartUpdateCheck)
-    (out / "version.txt").write_bytes((a.ver + ("-AMD" if a.amd else "") + "\r\n").encode())
+    (out / "version.txt").write_bytes((a.ver + suffix + "\r\n").encode())
 
     # nothing personal may ship: the user folder name, or the PC name
     bad = re.compile(rb"(?i)[\\/]users[\\/]+" + re.escape(Path.home().name.encode()) + rb"\b|" +

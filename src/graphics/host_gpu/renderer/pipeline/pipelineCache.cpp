@@ -1,4 +1,5 @@
 #include "graphics/host_gpu/portability.h"
+#include "graphics/host_gpu/renderer/hitStats.h"
 #include "graphics/host_gpu/renderer/pipeline/pipelineCache.h"
 
 #include "common/assert.h"
@@ -268,17 +269,52 @@ bool ReadShaderGuestBlockOnGpuThread(void*, uint64_t address, std::span<uint32_t
 	                                                             values.size_bytes());
 }
 
-// The draw speculation thread's reader for all three kinds of read (userdata: the BufferCache).
-// It reads the backing only, since a guest address can fault, and fails on pages the lock-free
-// hint calls GPU-dirty. Its results only matter when adoption on the GPU thread repeats the read
-// through the readers above and gets the same result.
-bool ReadShaderGuestMemoryAhead(void* userdata, uint64_t address, std::span<uint32_t> values) {
-	const auto* buffers = static_cast<const BufferCache*>(userdata);
-	if (values.empty() || buffers->IsPageGpuDirtyHint(address) ||
-	    buffers->IsPageGpuDirtyHint(address + values.size_bytes() - 1u)) {
+// The draw speculation thread's reader context: BufferCache for GPU-dirty page hints, plus the
+// draw's SpeculatedReadSet so DrawSpeculator::ReadsCurrent can check only the ranges actually read.
+struct AheadReadContext {
+	const BufferCache* buffers  = nullptr;
+	SpeculatedReadSet* read_set = nullptr;
+};
+
+bool ReadShaderGuestMemoryAheadImpl(void* userdata, uint64_t address, std::span<uint32_t> values,
+                                    bool mark_incomplete_on_fail) {
+	const auto*        ctx         = static_cast<const AheadReadContext*>(userdata);
+	constexpr uint64_t MinPageSize = 4096u;
+	bool               page_dirty  = false;
+	if (!values.empty() && values.size_bytes() <= UINT32_MAX) {
+		const uint64_t last_page = (address + values.size_bytes() - 1u) & ~(MinPageSize - 1u);
+		for (uint64_t page_addr = address & ~(MinPageSize - 1u);; page_addr += MinPageSize) {
+			if (ctx->buffers->IsPageGpuDirtyHint(page_addr)) {
+				page_dirty = true;
+				break;
+			}
+			if (page_addr >= last_page) {
+				break;
+			}
+		}
+	}
+	if (values.empty() || values.size_bytes() > UINT32_MAX || page_dirty ||
+	    !Libs::LibKernel::Memory::TryReadBacking(address, values.data(), values.size_bytes())) {
+		if (mark_incomplete_on_fail && ctx->read_set != nullptr) {
+			ctx->read_set->complete = false;
+		}
 		return false;
 	}
-	return Libs::LibKernel::Memory::TryReadBacking(address, values.data(), values.size_bytes());
+	if (ctx->read_set != nullptr) {
+		ctx->read_set->Record(address, static_cast<uint32_t>(values.size_bytes()),
+		                      HashSpeculatedReadDwords(values));
+	}
+	return true;
+}
+
+bool ReadShaderGuestMemoryAhead(void* userdata, uint64_t address, std::span<uint32_t> values) {
+	return ReadShaderGuestMemoryAheadImpl(userdata, address, values, true);
+}
+
+// Block reads fall back to individual ReadShaderGuestMemoryAhead calls on failure, so a failed
+// block read does not mark the read set incomplete.
+bool ReadShaderGuestBlockAhead(void* userdata, uint64_t address, std::span<uint32_t> values) {
+	return ReadShaderGuestMemoryAheadImpl(userdata, address, values, false);
 }
 
 void DumpShaderSpirv(const char* stage_name, uint64_t shader_hash,
@@ -1042,7 +1078,9 @@ struct PipelineCache::ProgramCache {
 		// Refreshes a known source and returns its permutation for the refreshed specialization,
 		// if it has one yet.
 		const auto existing = [&](SourceEntry& source) -> std::optional<ShaderProgram> {
-			if (!AdoptSpeculation(source, stage, user_data, params.Base(), runtime, wait)) {
+			uint32_t pre_resolved_perm = UINT32_MAX;
+			if (!AdoptSpeculation(source, stage, user_data, params.Base(), runtime, wait,
+			                      push_data_cursor, pre_resolved_perm)) {
 				DrawPhaseTimer::ProbeScope probe(g_draw_phases, DrawPhaseTimer::ResourceRefresh);
 				LibKernel::Memory::t_debug_reading_shader = params.hash;
 				LibKernel::Memory::t_debug_reading_stage  = static_cast<uint32_t>(stage);
@@ -1073,10 +1111,12 @@ struct PipelineCache::ProgramCache {
 				return layout.push_data_start_dword == layout.PushStartFor(push_data_cursor) &&
 				       candidate.specialization == source.specialization;
 			};
-			auto index = source.last_permutation;
-			if (index >= source.permutations.size() ||
-			    ((!source.memo.reused || source.last_push_cursor != push_data_cursor) &&
-			     !matches(source.permutations[index]))) {
+			auto index = pre_resolved_perm < source.permutations.size() ? pre_resolved_perm
+			                                                            : source.last_permutation;
+			if (pre_resolved_perm >= source.permutations.size() &&
+			    (index >= source.permutations.size() ||
+			     ((!source.memo.reused || source.last_push_cursor != push_data_cursor) &&
+			      !matches(source.permutations[index])))) {
 				index = static_cast<uint32_t>(
 				    std::ranges::find_if(source.permutations, matches) -
 				    source.permutations.begin());
@@ -1279,8 +1319,12 @@ struct PipelineCache::ProgramCache {
 			EXIT("shader 0x%016llx failed SPIR-V validation (see the warning above)\n",
 			     static_cast<unsigned long long>(params.hash));
 		}
-		source.permutations.push_back(
-		    MakePermutation(options, source.specialization, std::move(*compiled)));
+		auto new_permutation =
+		    MakePermutation(options, source.specialization, std::move(*compiled));
+		{
+			std::unique_lock lock(programs_mutex);
+			source.permutations.push_back(std::move(new_permutation));
+		}
 		Outcomes().Works(params.hash);
 		Common::DebugCounters::Add(Common::DebugCounters::Counter::ShadersCompiled);
 		source.last_permutation = static_cast<uint32_t>(source.permutations.size() - 1u);
@@ -1321,7 +1365,10 @@ struct PipelineCache::ProgramCache {
 	// a GPU-thread refresh succeeded (its plan is compiled), through the caller's plan scratch slot.
 	template <typename InputInfo>
 	bool Speculate(const ShaderParams& params, const InputInfo& input_info, ShaderType stage,
-	               const BufferCache& buffers, SpeculatedStage& out) {
+	               const BufferCache& buffers, SpeculatedReadSet& read_set, SpeculatedStage& out) {
+		out.permutation_index       = UINT32_MAX;
+		out.permutation_push_cursor = 0;
+		out.plan                    = {};
 		thread_local ProgramKey key;
 		key.stage           = stage;
 		key.hash            = params.hash;
@@ -1340,15 +1387,16 @@ struct PipelineCache::ProgramCache {
 			speculation_failures[source == nullptr ? 1 : 2].fetch_add(1, std::memory_order_relaxed);
 			return false;
 		}
-		const auto user_data = std::span(params.user_data).first(params.user_data_count);
+		const auto       user_data = std::span(params.user_data).first(params.user_data_count);
+		AheadReadContext read_ctx {.buffers = &buffers, .read_set = &read_set};
 		ShaderRecompiler::IR::SrtRuntime runtime {
 		    .user_data                  = user_data,
 		    .shader_base                = params.Base(),
 		    .read_memory                = ReadShaderGuestMemoryAhead,
-		    .userdata                   = const_cast<BufferCache*>(&buffers),
+		    .userdata                   = &read_ctx,
 		    .read_specialization_memory = ReadShaderGuestMemoryAhead,
 		    .specialization_block_reads = true,
-		    .read_memory_block          = ReadShaderGuestMemoryAhead,
+		    .read_memory_block          = ReadShaderGuestBlockAhead,
 		};
 		if constexpr (std::is_same_v<InputInfo, ShaderComputeInputInfo>) {
 			runtime.workgroup_counts = input_info.workgroup_counts;
@@ -1366,13 +1414,103 @@ struct PipelineCache::ProgramCache {
 		return true;
 	}
 
+	// On the draw speculation thread: resolves each speculated graphics stage's permutation index
+	// once under programs_mutex (shared). All mutations of SourceEntry::permutations hold
+	// programs_mutex (unique), and a pushed permutation's specialization and bindings layout are
+	// immutable; GPU-thread-only fields (replay_source, unrecorded) are checked on Thread_Gpu.
+	static void FillStagePlan(SpeculatedStage& stage, const void* source,
+	                          int bind_plan_mode) noexcept {
+		if (bind_plan_mode <= 0 || source == nullptr || stage.permutation_index == UINT32_MAX) {
+			stage.plan = {};
+			return;
+		}
+		stage.plan.source      = source;
+		stage.plan.sampler_key = HashPlanDescriptors(stage.snapshot.samplers, PlanSamplerSeed);
+		stage.plan.image_key   = bind_plan_mode >= 2
+		                             ? HashPlanDescriptors(stage.snapshot.images, PlanImageSeed)
+		                             : 0ull;
+	}
+
+	void ResolveSpeculatedPermutations(SpeculatedDraw& draw, bool mesh_active, bool ps_active) {
+		{
+			std::shared_lock lock(programs_mutex);
+			uint32_t         cursor =
+			    mesh_active ? ShaderRecompiler::IR::PushData::MeshDrawDwordCount : 0;
+			const auto find_perm = [&](const SourceEntry& source, SpeculatedStage& stage,
+			                           uint32_t& push_cursor) -> bool {
+				const uint32_t count = static_cast<uint32_t>(source.permutations.size());
+				for (uint32_t i = 0; i < count; i++) {
+					const auto& candidate = source.permutations[i];
+					const auto& layout    = candidate.program.bindings;
+					if (layout.push_data_start_dword == layout.PushStartFor(push_cursor) &&
+					    candidate.specialization == stage.specialization) {
+						stage.permutation_index       = i;
+						stage.permutation_push_cursor = push_cursor;
+						layout.AdvancePushData(push_cursor);
+						return true;
+					}
+				}
+				return false;
+			};
+			if (ps_active) {
+				auto&       ps_stage = draw.stages[SpeculatedDraw::Pixel];
+				const auto* ps       = static_cast<const SourceEntry*>(ps_stage.source);
+				if (ps == nullptr || !find_perm(*ps, ps_stage, cursor)) {
+					return;
+				}
+			}
+			auto&       vs_stage = draw.stages[SpeculatedDraw::Vertex];
+			const auto* vs       = static_cast<const SourceEntry*>(vs_stage.source);
+			if (vs != nullptr) {
+				(void)find_perm(*vs, vs_stage, cursor);
+			}
+		}
+		if (const int mode = BindPlanMode(); mode > 0) {
+			if (ps_active) {
+				auto& ps_stage = draw.stages[SpeculatedDraw::Pixel];
+				FillStagePlan(ps_stage, ps_stage.source, mode);
+			}
+			auto& vs_stage = draw.stages[SpeculatedDraw::Vertex];
+			FillStagePlan(vs_stage, vs_stage.source, mode);
+		}
+	}
+
+	// On the draw speculation thread: resolves a speculated compute dispatch's permutation index
+	// once under programs_mutex (shared) at push cursor 0.
+	void ResolveSpeculatedComputePermutation(SpeculatedDraw& draw) {
+		auto&       cs_stage = draw.stages[SpeculatedDraw::Vertex];
+		const auto* cs       = static_cast<const SourceEntry*>(cs_stage.source);
+		if (cs == nullptr) {
+			return;
+		}
+		{
+			std::shared_lock lock(programs_mutex);
+			uint32_t         cursor = 0;
+			const uint32_t   count  = static_cast<uint32_t>(cs->permutations.size());
+			for (uint32_t i = 0; i < count; i++) {
+				const auto& candidate = cs->permutations[i];
+				const auto& layout    = candidate.program.bindings;
+				if (layout.push_data_start_dword == layout.PushStartFor(cursor) &&
+				    candidate.specialization == cs_stage.specialization) {
+					cs_stage.permutation_index       = i;
+					cs_stage.permutation_push_cursor = cursor;
+					break;
+				}
+			}
+		}
+		if (const int mode = BindPlanMode(); mode > 0) {
+			FillStagePlan(cs_stage, cs_stage.source, mode);
+		}
+	}
+
 	// The GPU thread's current draw was speculated: takes the stage's resources instead of
 	// refreshing when they are what a refresh would produce now. That holds when the source, user
 	// data and shader base are the same and every read the speculation made gives the same result
 	// again. KYTY_DEBUG_AB=specprep refreshes instead in every other window.
 	bool AdoptSpeculation(SourceEntry& source, ShaderType stage, std::span<const uint32_t> user_data,
 	                      uint64_t shader_base, const ShaderRecompiler::IR::SrtRuntime& runtime,
-	                      ProgramWait wait) {
+	                      ProgramWait wait, uint32_t push_data_cursor,
+	                      uint32_t& pre_resolved_perm) {
 		if (wait == ProgramWait::Prefetch ||
 		    (stage == ShaderType::Compute && !SpeculateDispatchesEnabled())) {
 			return false;
@@ -1423,6 +1561,10 @@ struct PipelineCache::ProgramCache {
 				std::swap(source.specialization, stage_result->specialization);
 				source.memo.valid  = false;
 				source.memo.reused = false;
+				if (stage_result->permutation_index < source.permutations.size() &&
+				    stage_result->permutation_push_cursor == push_data_cursor) {
+					pre_resolved_perm = stage_result->permutation_index;
+				}
 				speculation.adopted++;
 				adopted = true;
 				// KYTY_VERIFY_SPEC_COMPUTE=<s>: only dispatches' adoptions, from s seconds after
@@ -2131,14 +2273,18 @@ void PipelineCache::ReplayPrecompiled(std::vector<ShaderPrecompile::PermutationR
 			entry = m_program_cache->programs.try_emplace(std::move(key), std::move(*result.plan))
 			            .first;
 		}
-		entry->second.permutations.push_back(m_program_cache->MakePermutation(
-		    options, record.specialization, std::move(result.compiled)));
-		++compiled;
+		auto new_permutation = m_program_cache->MakePermutation(
+		    options, record.specialization, std::move(result.compiled));
 		if (ReplayVerifyEnabled()) [[unlikely]] {
-			auto& added         = entry->second.permutations.back();
-			added.replay_source = std::make_shared<const ShaderPrecompile::PermutationRecord>(record);
-			added.replay_record = index;
+			new_permutation.replay_source =
+			    std::make_shared<const ShaderPrecompile::PermutationRecord>(record);
+			new_permutation.replay_record = index;
 		}
+		{
+			std::unique_lock insert_lock(m_program_cache->programs_mutex);
+			entry->second.permutations.push_back(std::move(new_permutation));
+		}
+		++compiled;
 		record_ids[index] = entry->second.permutations.back().handle.id;
 		return &entry->second.permutations.back();
 	};
@@ -2521,8 +2667,10 @@ static bool SameGraphicsStageRegisters(
 	    !same(captured.ge, user_config.GetGeControl())) {
 		return false;
 	}
-	if (!pixel_active && RefreshFastEnabled()) {
-		g_refresh_fast_stats.ps_skipped++;
+	if (!pixel_active) {
+		if (RefreshFastEnabled()) {
+			g_refresh_fast_stats.ps_skipped++;
+		}
 		return true;
 	}
 	return captured.rt_half_float_mask == RenderTargetHalfFloatMask(context) &&
@@ -2658,11 +2806,23 @@ PipelineCache::GraphicsPrograms PipelineCache::GetGraphicsPrograms(
     const HW::ShaderRegisters& sh, const HW::Context& context, const HW::UserConfig& user_config,
     std::span<const Prospero::ColorComponentMapping, 8> target_export_mapping, bool pixel_active,
     std::array<ShaderVertexInputInfo, 3>& vertex_info, ShaderPixelInputInfo& pixel_info,
-    ProgramWait wait) {
+    ProgramWait wait, const ShaderVertexInputInfo** in_place_vertex,
+    const ShaderPixelInputInfo** in_place_pixel) {
 	WaitForPrecompile();
-	const bool   tess_active = user_config.GetPrimType() == Prospero::PrimitiveType::kPatch;
-	ShaderParams pixel_params;
-	std::array<ShaderParams, 3> vertex_params;
+	const bool tess_active = user_config.GetPrimType() == Prospero::PrimitiveType::kPatch;
+	// KYTY_REFRESH_INPLACE_INPUTS=0 (default on): read prepared vertex/pixel input info directly
+	// from the taken SpeculatedDraw slot instead of resetting and copying ~2.4 KiB per draw, and
+	// construct stack ShaderParams only on the miss path.
+	static const bool inplace_inputs = [] {
+		const char* text = KYTY_GETENV("KYTY_REFRESH_INPLACE_INPUTS");
+		return text == nullptr || std::strcmp(text, "0") != 0;
+	}();
+	const bool can_inplace =
+	    inplace_inputs && in_place_vertex != nullptr && in_place_pixel != nullptr;
+	// Constructed only when speculation is missing or invalidated (avoids ~900 B stack zeroing
+	// on the common hit path).
+	std::optional<ShaderParams>                miss_pixel_params;
+	std::optional<std::array<ShaderParams, 3>> miss_vertex_params;
 	// The draw speculation's prepared stage inputs, when the registers they were prepared from, the
 	// shader map and the vertex tables are unchanged (see PreparedGraphicsStages).
 	// KYTY_DEBUG_AB=stageinputs prepares them here in every other window.
@@ -2692,7 +2852,10 @@ PipelineCache::GraphicsPrograms PipelineCache::GetGraphicsPrograms(
 			    ShaderMapVersion() != prepared.shader_map_version) {
 				return false;
 			}
-			if (fast_on && draw->reads_current && prepared.vertex_tables.complete) {
+			if (prepared.vertex_tables.count == 0 && prepared.vertex_tables.complete) {
+				return true;
+			}
+			if (fast_on && draw->global_reads_current && prepared.vertex_tables.complete) {
 				g_refresh_fast_stats.vt_skipped++;
 				if (fast_verify && !VertexTableReadsUnchanged(prepared.vertex_tables)) {
 					g_refresh_fast_stats.verify_diff++;
@@ -2711,11 +2874,13 @@ PipelineCache::GraphicsPrograms PipelineCache::GetGraphicsPrograms(
 			m_program_cache->speculation.inputs_changed++;
 			return nullptr;
 		}
-		CopyVertexInputInfo(vertex_info[0], prepared.vertex_info);
-		vertex_params[0] = prepared.vertex_params;
-		if (pixel_active) {
-			pixel_info   = prepared.pixel_info;
-			pixel_params = prepared.pixel_params;
+		if (!can_inplace) {
+			CopyVertexInputInfo(vertex_info[0], prepared.vertex_info);
+			if (pixel_active) {
+				std::construct_at(&pixel_info, prepared.pixel_info);
+			} else {
+				std::construct_at(&pixel_info);
+			}
 		}
 		if (m_program_cache->verify_speculation) {
 			// KYTY_VERIFY_SPEC=1: the taken inputs must equal inputs prepared now.
@@ -2733,10 +2898,12 @@ PipelineCache::GraphicsPrograms PipelineCache::GetGraphicsPrograms(
 				       a.back_code.size() == b.back_code.size() && a.hash == b.hash &&
 				       a.user_data_count == b.user_data_count && a.user_data == b.user_data;
 			};
-			if (!SameVertexInputInfo(vertex_info[0], check_vertex[0]) ||
-			    !same_params(vertex_params[0], check_vertex_params[0]) ||
-			    (pixel_active && (!SamePixelInputInfo(pixel_info, check_pixel) ||
-			                      !same_params(pixel_params, check_pixel_params)))) {
+			const auto& taken_vertex = can_inplace ? prepared.vertex_info : vertex_info[0];
+			const auto& taken_pixel  = can_inplace ? prepared.pixel_info : pixel_info;
+			if (!SameVertexInputInfo(taken_vertex, check_vertex[0]) ||
+			    !same_params(prepared.vertex_params, check_vertex_params[0]) ||
+			    (pixel_active && (!SamePixelInputInfo(taken_pixel, check_pixel) ||
+			                      !same_params(prepared.pixel_params, check_pixel_params)))) {
 				EXIT("draw speculation: prepared stage inputs differ from inputs prepared now\n");
 			}
 		}
@@ -2745,90 +2912,223 @@ PipelineCache::GraphicsPrograms PipelineCache::GetGraphicsPrograms(
 		m_program_cache->speculation.inputs_taken++;
 		return draw;
 	};
-	const auto* prepared = take_prepared();
+	auto* const prepared = take_prepared();
+	const bool  use_inplace = prepared != nullptr && can_inplace;
 	if (prepared == nullptr) {
-		vertex_params = PrepareGraphicsStages(m_graphics, vertex_regs, pixel_regs, sh, context,
-		                                      user_config, target_export_mapping, pixel_active,
-		                                      vertex_info, pixel_info, pixel_params);
+		std::construct_at(&pixel_info);
+		miss_pixel_params.emplace();
+		miss_vertex_params.emplace(PrepareGraphicsStages(
+		    m_graphics, vertex_regs, pixel_regs, sh, context, user_config, target_export_mapping,
+		    pixel_active, vertex_info, pixel_info, *miss_pixel_params));
 	}
+	ShaderVertexInputInfo& active_vertex_info =
+	    use_inplace ? prepared->prepared.vertex_info : vertex_info[0];
+	ShaderPixelInputInfo& active_pixel_info =
+	    use_inplace ? prepared->prepared.pixel_info : pixel_info;
+	if (in_place_vertex != nullptr) {
+		*in_place_vertex = use_inplace ? &prepared->prepared.vertex_info : vertex_info.data();
+	}
+	if (in_place_pixel != nullptr) {
+		*in_place_pixel = use_inplace ? &prepared->prepared.pixel_info : &pixel_info;
+	}
+	const ShaderParams& active_vs_params =
+	    prepared != nullptr ? prepared->prepared.vertex_params : (*miss_vertex_params)[0];
+	const ShaderParams& active_ps_params =
+	    prepared != nullptr ? prepared->prepared.pixel_params : *miss_pixel_params;
 	const void* known_vertex =
 	    prepared != nullptr ? prepared->stages[SpeculatedDraw::Vertex].source : nullptr;
 	const void* known_pixel =
 	    prepared != nullptr ? prepared->stages[SpeculatedDraw::Pixel].source : nullptr;
-	const bool mesh_active = vertex_info[0].logical_stage == ShaderType::Mesh;
-	// KYTY_REFRESH_ADOPT_FAST=1 (cloud-29b): with both stages speculated, their reads current and
-	// each source's last permutation matching, adopt as ProgramCache::Get would (AdoptSpeculation,
-	// then the permutation of the adopted specialization) without m_mutex: after the precompile
-	// replay, only this thread changes the sources and their permutations.
+	const bool mesh_active = active_vertex_info.logical_stage == ShaderType::Mesh;
+	// KYTY_REFRESH_ADOPT_FAST=0 (default on): with both stages speculated and their reads current,
+	// adopt without m_mutex: after the precompile replay, only this thread changes SourceEntry
+	// fields and appends to permutations.
 	static const bool adopt_fast = [] {
 		const char* text = KYTY_GETENV("KYTY_REFRESH_ADOPT_FAST");
-		return text != nullptr && std::strcmp(text, "0") != 0;
+		return text == nullptr || std::strcmp(text, "0") != 0;
+	}();
+	// KYTY_REFRESH_ADOPT_DIRECT=0 (default on): use the speculator's pre-resolved permutation
+	// index and point stage.resources directly at the pinned SpeculatedStage::snapshot instead of
+	// swapping SourceEntry::resources/specialization and invalidating SourceEntry::memo.
+	static const bool adopt_direct = [] {
+		const char* text = KYTY_GETENV("KYTY_REFRESH_ADOPT_DIRECT");
+		return text == nullptr || std::strcmp(text, "0") != 0;
+	}();
+	// KYTY_VERIFY_ADOPT_FAST=1: check every fast-adopted draw against the full locked path.
+	static const bool verify_adopt_fast = [] {
+		const char* text = KYTY_GETENV("KYTY_VERIFY_ADOPT_FAST");
+		return text != nullptr && std::strcmp(text, "1") == 0;
 	}();
 	if (adopt_fast && prepared != nullptr && prepared->reads_current && !tess_active &&
 	    wait != ProgramWait::Prefetch && known_vertex != nullptr &&
 	    (!pixel_active || known_pixel != nullptr) && !m_program_cache->verify_speculation &&
 	    !m_program_cache->verify_speculation_reads && !m_program_cache->stats_enabled) {
-		auto* const draw = const_cast<SpeculatedDraw*>(prepared);
-		using Source     = ProgramCache::SourceEntry;
-		auto* const vs   = static_cast<Source*>(const_cast<void*>(known_vertex));
-		auto* const ps   = pixel_active ? static_cast<Source*>(const_cast<void*>(known_pixel)) : nullptr;
-		auto&       vs_stage = draw->stages[SpeculatedDraw::Vertex];
-		auto&       ps_stage = draw->stages[SpeculatedDraw::Pixel];
-		// AdoptSpeculation's input check, and the permutation Get's match would keep.
-		const auto match = [](Source& source, const SpeculatedStage& stage, const ShaderParams& params,
-		                      uint32_t cursor) -> uint32_t {
-			const auto user_data = std::span(params.user_data).first(params.user_data_count);
-			const auto index     = source.last_permutation;
-			if (source.skip_dispatch || stage.source != &source || stage.shader_base != params.Base() ||
-			    !std::ranges::equal(stage.user_data, user_data) || index >= source.permutations.size()) {
-				return UINT32_MAX;
+		using Source          = ProgramCache::SourceEntry;
+		auto* const vs        = static_cast<Source*>(const_cast<void*>(known_vertex));
+		auto* const ps        = pixel_active ? static_cast<Source*>(const_cast<void*>(known_pixel)) : nullptr;
+		auto&       vs_stage  = prepared->stages[SpeculatedDraw::Vertex];
+		auto&       ps_stage  = prepared->stages[SpeculatedDraw::Pixel];
+		const auto  verify_fast_against_locked = [&](const GraphicsPrograms& fast) {
+			const auto saved_vs_program = active_vertex_info.stage.program;
+			const auto saved_vs_res     = *active_vertex_info.stage.resources;
+			const auto saved_ps_program = pixel_active ? active_pixel_info.stage.program : nullptr;
+			ShaderRecompiler::IR::ResourceSnapshot saved_ps_res;
+			if (pixel_active) {
+				saved_ps_res = *active_pixel_info.stage.resources;
 			}
-			const auto& candidate = source.permutations[index];
-			const auto& layout    = candidate.program.bindings;
-			return !candidate.replay_source && !candidate.unrecorded &&
-			               layout.push_data_start_dword == layout.PushStartFor(cursor) &&
-			               candidate.specialization == stage.specialization
-			           ? index
-			           : UINT32_MAX;
-		};
-		uint32_t cursor   = mesh_active ? ShaderRecompiler::IR::PushData::MeshDrawDwordCount : 0;
-		uint32_t ps_index = UINT32_MAX;
-		bool     ok       = true;
-		if (pixel_active) {
-			ps_index = match(*ps, ps_stage, pixel_params, cursor);
-			ok       = ps_index != UINT32_MAX;
-			if (ok) {
-				ps->permutations[ps_index].program.bindings.AdvancePushData(cursor);
+			Common::LockGuard       lock(m_mutex);
+			SpeculatedDraw* const   saved_spec = t_speculated_draw;
+			t_speculated_draw                  = nullptr;
+			ShaderVertexInputInfo check_vs;
+			CopyVertexInputInfo(check_vs, active_vertex_info);
+			ShaderPixelInputInfo check_ps = active_pixel_info;
+			uint32_t             check_cursor =
+				mesh_active ? ShaderRecompiler::IR::PushData::MeshDrawDwordCount : 0;
+			bool          check_pending = false;
+			ShaderProgram locked_ps {};
+			if (pixel_active) {
+				locked_ps = m_program_cache->Get(active_ps_params, check_ps, check_cursor, wait,
+												 &check_pending, nullptr);
 			}
-		}
-		const uint32_t vs_index = ok ? match(*vs, vs_stage, vertex_params[0], cursor) : UINT32_MAX;
-		if (vs_index != UINT32_MAX) {
-			const auto adopt = [&](Source& source, SpeculatedStage& stage, uint32_t index,
-			                       uint32_t& push_cursor) -> ShaderProgram {
-				stage.source = nullptr;
-				std::swap(source.resources, stage.snapshot);
-				std::swap(source.specialization, stage.specialization);
-				source.memo.valid       = false;
-				source.memo.reused      = false;
-				source.last_permutation = index;
-				source.last_push_cursor = push_cursor;
-				auto& permutation       = source.permutations[index];
-				permutation.program.bindings.AdvancePushData(push_cursor);
+			const ShaderProgram locked_vs = m_program_cache->Get(
+				active_vs_params, check_vs, check_cursor, wait, &check_pending, nullptr);
+			t_speculated_draw = saved_spec;
+			if (check_pending || check_vs.stage.resources == nullptr ||
+				(pixel_active && check_ps.stage.resources == nullptr)) {
+				EXIT("KYTY_VERIFY_ADOPT_FAST: locked path returned pending or null resources\n");
+			}
+			const auto check_stage = [](const char* name, uint64_t hash, ShaderProgram fast_h,
+										ShaderProgram locked_h, const void* fast_prog,
+										const void* locked_prog,
+										const ShaderRecompiler::IR::ResourceSnapshot& fast_r,
+										const ShaderRecompiler::IR::ResourceSnapshot& locked_r) {
+				const char* diff = nullptr;
+				if (fast_h.id != locked_h.id || fast_h.module != locked_h.module) {
+					diff = "handle";
+				} else if (fast_prog != locked_prog) {
+					diff = "program";
+				} else if (fast_r.buffers != locked_r.buffers) {
+					diff = "buffers";
+				} else if (fast_r.images != locked_r.images) {
+					diff = "images";
+				} else if (fast_r.samplers != locked_r.samplers) {
+					diff = "samplers";
+				} else if (fast_r.flattened_srt != locked_r.flattened_srt) {
+					diff = "flattened_srt";
+				} else if (fast_r.user_data != locked_r.user_data) {
+					diff = "user_data";
+				} else if (fast_r.uniform_fill != locked_r.uniform_fill) {
+					diff = "uniform_fill";
+				}
+				if (diff != nullptr) {
+					EXIT("KYTY_VERIFY_ADOPT_FAST: %s mismatch hash=0x%016llx field=%s\n", name,
+						 static_cast<unsigned long long>(hash), diff);
+				}
+			};
+            if (pixel_active) {
+                check_stage("pixel", active_ps_params.hash, fast.pixel, locked_ps, saved_ps_program,
+                            check_ps.stage.program, saved_ps_res, *check_ps.stage.resources);
+            }
+            check_stage("vertex", active_vs_params.hash, fast.vertex[0], locked_vs,
+                        saved_vs_program, check_vs.stage.program, saved_vs_res,
+                        *check_vs.stage.resources);
+        };
+		if (adopt_direct) {
+			const uint32_t ps_index = pixel_active ? ps_stage.permutation_index : 0u;
+			const uint32_t vs_index = vs_stage.permutation_index;
+			const bool     ps_ok    = !pixel_active ||
+			                       (!ps->skip_dispatch && ps_index < ps->permutations.size() &&
+			                        !ps->permutations[ps_index].replay_source &&
+			                        !ps->permutations[ps_index].unrecorded);
+			const bool     vs_ok    = !vs->skip_dispatch && vs_index < vs->permutations.size() &&
+			                       !vs->permutations[vs_index].replay_source &&
+			                       !vs->permutations[vs_index].unrecorded;
+			if (ps_ok && vs_ok) {
+				GraphicsPrograms fast;
+				if (pixel_active) {
+					const auto& ps_perm     = ps->permutations[ps_index];
+					ps_stage.source         = nullptr;
+					active_pixel_info.stage = {.program   = &ps_perm.program,
+					                           .resources = &ps_stage.snapshot};
+					fast.pixel              = ps_perm.handle;
+					m_program_cache->speculation.adopted++;
+					m_program_cache->speculation.reads_kept++;
+				}
+				g_draw_phases.Mark(DrawPhaseTimer::PixelProgram);
+				const auto& vs_perm      = vs->permutations[vs_index];
+				vs_stage.source          = nullptr;
+				active_vertex_info.stage = {.program   = &vs_perm.program,
+				                            .resources = &vs_stage.snapshot};
+				fast.vertex[0]           = vs_perm.handle;
 				m_program_cache->speculation.adopted++;
 				m_program_cache->speculation.reads_kept++;
-				return permutation.handle;
-			};
-			GraphicsPrograms fast;
-			uint32_t         push_cursor = mesh_active ? ShaderRecompiler::IR::PushData::MeshDrawDwordCount : 0;
-			if (pixel_active) {
-				pixel_info.stage = {.program = &ps->permutations[ps_index].program, .resources = &ps->resources};
-				fast.pixel       = adopt(*ps, ps_stage, ps_index, push_cursor);
+				g_draw_phases.Mark(DrawPhaseTimer::VertexProgram);
+				if (verify_adopt_fast) [[unlikely]] {
+					verify_fast_against_locked(fast);
+				}
+				return fast;
 			}
-			g_draw_phases.Mark(DrawPhaseTimer::PixelProgram);
-			vertex_info[0].stage = {.program = &vs->permutations[vs_index].program, .resources = &vs->resources};
-			fast.vertex[0]       = adopt(*vs, vs_stage, vs_index, push_cursor);
-			g_draw_phases.Mark(DrawPhaseTimer::VertexProgram);
-			return fast;
+		} else {
+			// Legacy cloud-29b adopt path (KYTY_REFRESH_ADOPT_DIRECT=0).
+			const auto match = [](Source& source, const SpeculatedStage& stage,
+			                      uint32_t cursor) -> uint32_t {
+				const auto index = source.last_permutation;
+				if (source.skip_dispatch || index >= source.permutations.size()) {
+					return UINT32_MAX;
+				}
+				const auto& candidate = source.permutations[index];
+				const auto& layout    = candidate.program.bindings;
+				return !candidate.replay_source && !candidate.unrecorded &&
+				               layout.push_data_start_dword == layout.PushStartFor(cursor) &&
+				               candidate.specialization == stage.specialization
+				           ? index
+				           : UINT32_MAX;
+			};
+			uint32_t cursor   = mesh_active ? ShaderRecompiler::IR::PushData::MeshDrawDwordCount : 0;
+			uint32_t ps_index = UINT32_MAX;
+			bool     ok       = true;
+			if (pixel_active) {
+				ps_index = match(*ps, ps_stage, cursor);
+				ok       = ps_index != UINT32_MAX;
+				if (ok) {
+					ps->permutations[ps_index].program.bindings.AdvancePushData(cursor);
+				}
+			}
+			const uint32_t vs_index = ok ? match(*vs, vs_stage, cursor) : UINT32_MAX;
+			if (vs_index != UINT32_MAX) {
+				const auto adopt = [&](Source& source, SpeculatedStage& stage, uint32_t index,
+				                       uint32_t& push_cursor) -> ShaderProgram {
+					stage.source = nullptr;
+					std::swap(source.resources, stage.snapshot);
+					std::swap(source.specialization, stage.specialization);
+					source.memo.valid       = false;
+					source.memo.reused      = false;
+					source.last_permutation = index;
+					source.last_push_cursor = push_cursor;
+					auto& permutation       = source.permutations[index];
+					permutation.program.bindings.AdvancePushData(push_cursor);
+					m_program_cache->speculation.adopted++;
+					m_program_cache->speculation.reads_kept++;
+					return permutation.handle;
+				};
+				GraphicsPrograms fast;
+				uint32_t push_cursor =
+				    mesh_active ? ShaderRecompiler::IR::PushData::MeshDrawDwordCount : 0;
+				if (pixel_active) {
+					active_pixel_info.stage = {.program   = &ps->permutations[ps_index].program,
+					                           .resources = &ps->resources};
+					fast.pixel              = adopt(*ps, ps_stage, ps_index, push_cursor);
+				}
+				g_draw_phases.Mark(DrawPhaseTimer::PixelProgram);
+				active_vertex_info.stage = {.program   = &vs->permutations[vs_index].program,
+				                            .resources = &vs->resources};
+				fast.vertex[0]           = adopt(*vs, vs_stage, vs_index, push_cursor);
+				g_draw_phases.Mark(DrawPhaseTimer::VertexProgram);
+				if (verify_adopt_fast) [[unlikely]] {
+					verify_fast_against_locked(fast);
+				}
+				return fast;
+			}
 		}
 	}
 	Common::LockGuard lock(m_mutex);
@@ -2836,9 +3136,12 @@ PipelineCache::GraphicsPrograms PipelineCache::GetGraphicsPrograms(
 	    mesh_active ? ShaderRecompiler::IR::PushData::MeshDrawDwordCount : 0;
 	GraphicsPrograms  result;
 	const auto any_stores_data = [&] {
-		bool stores = pixel_active && m_program_cache->StoresData(ShaderType::Pixel, pixel_params);
+		bool stores =
+		    pixel_active && m_program_cache->StoresData(ShaderType::Pixel, active_ps_params);
 		for (uint32_t i = 0; i < (tess_active ? 3u : 1u) && !stores; i++) {
-			stores = m_program_cache->StoresData(vertex_info[i].logical_stage, vertex_params[i]);
+			const auto& v_info = i == 0 ? active_vertex_info : vertex_info[i];
+			const auto& v_parm = i == 0 ? active_vs_params : (*miss_vertex_params)[i];
+			stores             = m_program_cache->StoresData(v_info.logical_stage, v_parm);
 		}
 		return stores;
 	};
@@ -2855,8 +3158,9 @@ PipelineCache::GraphicsPrograms PipelineCache::GetGraphicsPrograms(
 	const auto translate_rest = [&](uint32_t first_vertex) {
 		if (wait == ProgramWait::Prefetch) {
 			for (uint32_t i = first_vertex; i < (tess_active ? 3u : 1u); i++) {
-				m_program_cache->QueueSourceTranslation(vertex_params[i], vertex_info[i],
-				                                        vertex_info[i].logical_stage);
+				const auto& v_info = i == 0 ? active_vertex_info : vertex_info[i];
+				const auto& v_parm = i == 0 ? active_vs_params : (*miss_vertex_params)[i];
+				m_program_cache->QueueSourceTranslation(v_parm, v_info, v_info.logical_stage);
 			}
 		}
 		return result;
@@ -2865,17 +3169,20 @@ PipelineCache::GraphicsPrograms PipelineCache::GetGraphicsPrograms(
 		push_data_cursor = mesh_active ? ShaderRecompiler::IR::PushData::MeshDrawDwordCount : 0;
 		result           = {};
 		if (pixel_active) {
-			result.pixel = m_program_cache->Get(pixel_params, pixel_info, push_data_cursor,
-			                                    stage_wait, &result.pending, known_pixel);
+			result.pixel = m_program_cache->Get(active_ps_params, active_pixel_info,
+			                                    push_data_cursor, stage_wait, &result.pending,
+			                                    known_pixel);
 			if (result.pending) {
 				return 0u;
 			}
 		}
 		g_draw_phases.Mark(DrawPhaseTimer::PixelProgram);
 		for (uint32_t i = 0; i < (tess_active ? 3u : 1u); i++) {
-			result.vertex[i] = m_program_cache->Get(vertex_params[i], vertex_info[i],
-			                                        push_data_cursor, stage_wait, &result.pending,
-			                                        i == 0 ? known_vertex : nullptr);
+			auto&       v_info = i == 0 ? active_vertex_info : vertex_info[i];
+			const auto& v_parm = i == 0 ? active_vs_params : (*miss_vertex_params)[i];
+			result.vertex[i]   = m_program_cache->Get(v_parm, v_info, push_data_cursor, stage_wait,
+			                                          &result.pending,
+			                                          i == 0 ? known_vertex : nullptr);
 			if (result.pending) {
 				return i + 1u;
 			}
@@ -2898,11 +3205,230 @@ PipelineCache::GraphicsPrograms PipelineCache::GetGraphicsPrograms(
 
 static bool ComputeFastPathEnabled();
 
+// KYTY_COMPUTE_ADOPT_FAST=1: adopt a speculated compute dispatch's prepared inputs and
+// pre-resolved permutation without PrepareProgram or PipelineCache::m_mutex when reads are
+// current and registers, initiator, group counts and shader map version match.
+static bool ComputeAdoptFastEnabled() noexcept {
+	static const bool enabled = [] {
+		const char* text = KYTY_GETENV("KYTY_COMPUTE_ADOPT_FAST");
+		return text != nullptr && (std::strcmp(text, "1") == 0 || std::strcmp(text, "2") == 0);
+	}();
+	return enabled;
+}
+
+// KYTY_COMPUTE_ADOPT_FAST=2: also adopt when the reads may be stale but give the same values again
+// (as AdoptSpeculation does under the lock).
+static bool ComputeAdoptRereadEnabled() noexcept {
+	static const bool enabled = [] {
+		const char* text = KYTY_GETENV("KYTY_COMPUTE_ADOPT_FAST");
+		return text != nullptr && std::strcmp(text, "2") == 0;
+	}();
+	return enabled;
+}
+
+static void CaptureComputeStageRegisters(ComputeStageRegisters&       registers,
+                                         const HW::ComputeShaderInfo& compute_regs,
+                                         const HW::ShaderRegisters&   sh) noexcept {
+	std::memset(&registers, 0, sizeof(registers));
+	std::memcpy(&registers.compute, &compute_regs, sizeof(registers.compute));
+	std::memcpy(&registers.shader, &sh, sizeof(registers.shader));
+}
+
+static bool SameComputeStageRegisters(const ComputeStageRegisters& captured,
+                                      const HW::ComputeShaderInfo& compute_regs,
+                                      const HW::ShaderRegisters&   sh) noexcept {
+	return std::memcmp(&captured.compute, &compute_regs, sizeof(captured.compute)) == 0 &&
+	       std::memcmp(&captured.shader, &sh, sizeof(captured.shader)) == 0;
+}
+
+static bool SameComputeInputInfo(const ShaderComputeInputInfo& a,
+                                 const ShaderComputeInputInfo& b) noexcept {
+	return std::ranges::equal(a.threads_num, b.threads_num) &&
+	       a.lds_size_dwords == b.lds_size_dwords &&
+	       a.scratch_size_dwords == b.scratch_size_dwords &&
+	       a.host_subgroup_size == b.host_subgroup_size && a.wave_size == b.wave_size &&
+	       a.float_mode == b.float_mode &&
+	       std::ranges::equal(a.dispatch_threads_num, b.dispatch_threads_num) &&
+	       std::ranges::equal(a.workgroup_counts, b.workgroup_counts) &&
+	       std::ranges::equal(a.group_id, b.group_id) &&
+	       a.dispatch_thread_dimensions == b.dispatch_thread_dimensions &&
+	       a.lds_storage == b.lds_storage && a.thread_ids_num == b.thread_ids_num &&
+	       a.workgroup_register == b.workgroup_register && a.tg_size_en == b.tg_size_en;
+}
+
 ShaderProgram PipelineCache::GetComputeProgram(const HW::ComputeShaderInfo& regs,
                                                const HW::ShaderRegisters&   sh,
                                                ShaderComputeInputInfo&      input_info,
-                                               ProgramWait wait, bool* pending) {
+                                               ProgramWait wait, bool* pending,
+                                               const uint32_t* initiator) {
 	WaitForPrecompile();
+	if (HitStats::On() && wait != ProgramWait::Prefetch) [[unlikely]] {
+		const auto* slot = t_speculated_draw;
+		HitStats::Add(HitStats::ComputeCalls);
+		if (slot == nullptr) {
+			HitStats::Add(HitStats::ComputeNoSlot);
+			if (DrainStats::t_async_compute) {
+				HitStats::Add(HitStats::AsyncNoSlot);
+			}
+		} else if (!slot->prepared_compute.valid || initiator == nullptr) {
+			HitStats::Add(HitStats::ComputeNoInputs);
+		} else if (!slot->reads_current) {
+			HitStats::Add(HitStats::ComputeStale);
+		}
+	}
+	if (auto* draw = t_speculated_draw;
+	    ComputeAdoptFastEnabled() && draw != nullptr &&
+	    (draw->reads_current || ComputeAdoptRereadEnabled()) &&
+	    draw->prepared_compute.valid && initiator != nullptr && wait != ProgramWait::Prefetch &&
+	    !m_program_cache->verify_speculation && !m_program_cache->verify_speculation_reads &&
+	    !m_program_cache->stats_enabled) {
+		const auto& prepared = draw->prepared_compute;
+		static const Common::Switches::HashList pro_skip_early {KYTY_GETENV("KYTY_PRO_SKIP_SHADERS")};
+		auto&      stage       = draw->stages[SpeculatedDraw::Vertex];
+		const bool same_inputs =
+		    stage.source != nullptr && prepared.initiator == *initiator &&
+		    prepared.shader_map_version == ShaderMapVersion() &&
+		    prepared.input_info.dispatch_thread_dimensions == input_info.dispatch_thread_dimensions &&
+		    std::ranges::equal(prepared.input_info.workgroup_counts, input_info.workgroup_counts) &&
+		    (pro_skip_early.hashes.empty() || !pro_skip_early.Contains(prepared.shader_hash)) &&
+		    SameComputeStageRegisters(prepared.registers, regs, sh);
+		if (!same_inputs) {
+			HitStats::Add(HitStats::ComputeInputs);
+		}
+		if (same_inputs && !draw->reads_current) {
+			// The readers ProgramCache::Get uses on this thread.
+			ShaderRecompiler::IR::SrtRuntime runtime {
+			    .user_data                  = stage.user_data,
+			    .shader_base                = stage.shader_base,
+			    .read_memory                = ReadShaderGuestMemoryOnGpuThread,
+			    .read_specialization_memory = ReadShaderGuestMemory,
+			    .specialization_block_reads = true,
+			    .read_memory_block          = ReadShaderGuestBlockOnGpuThread,
+			};
+			runtime.workgroup_counts = stage.workgroup_counts;
+			if (!ShaderRecompiler::IR::ReadsUnchanged(stage.reads, runtime)) {
+				stage.source = nullptr; // Changed: refresh below without comparing again.
+			}
+		}
+		if (same_inputs && stage.source != nullptr) {
+			using Source            = ProgramCache::SourceEntry;
+			const auto* const cs    = static_cast<const Source*>(stage.source);
+			const uint32_t    index = stage.permutation_index;
+			if (!cs->skip_dispatch && index < cs->permutations.size() &&
+			    stage.permutation_push_cursor == 0u && !cs->permutations[index].replay_source &&
+			    !cs->permutations[index].unrecorded) {
+				const std::array<uint32_t, 3> saved_workgroup_counts {
+				    input_info.workgroup_counts[0], input_info.workgroup_counts[1],
+				    input_info.workgroup_counts[2]};
+				const bool          saved_thread_dims = input_info.dispatch_thread_dimensions;
+				const auto&         perm              = cs->permutations[index];
+				stage.source                          = nullptr;
+				input_info                            = prepared.input_info;
+				input_info.lds_storage                = input_info.lds_size_dwords * 4u >
+				    m_graphics.GetPhysicalDeviceProperties().limits.maxComputeSharedMemorySize;
+				input_info.stage = {.program = &perm.program, .resources = &stage.snapshot};
+				const ShaderProgram fast = perm.handle;
+				m_program_cache->speculation.adopted++;
+				m_program_cache->speculation.reads_kept += draw->reads_current ? 1u : 0u;
+				m_program_cache->compute_adopted++;
+				HitStats::Add(HitStats::ComputeFast);
+				if (fast) {
+					// The set only grows, so a key seen here before is in it.
+					const auto key  = ComputeSourceKey(regs);
+					auto&      seen = m_seen_compute_sources[(key * 0x9e3779b97f4a7c15ull) >> 55u];
+					if (seen != key) {
+						HitStats::Add(HitStats::ComputeLocks);
+						Common::LockGuard lock(m_mutex);
+						m_compute_sources.insert(key);
+						m_last_compute_source_key = key;
+						seen                      = key;
+					}
+				}
+				static const char* verify_compute = KYTY_GETENV("KYTY_VERIFY_SPEC_COMPUTE");
+				if (verify_compute != nullptr) [[unlikely]] {
+					static const auto from =
+					    std::chrono::steady_clock::now() +
+					    std::chrono::seconds(std::strtoul(verify_compute, nullptr, 10));
+					const auto now = std::chrono::steady_clock::now();
+					if (now >= from) {
+						struct VerifyStats {
+							uint64_t                              checked = 0;
+							uint64_t                              diffs   = 0;
+							std::chrono::steady_clock::time_point window  = std::chrono::steady_clock::now();
+						};
+						static VerifyStats stats;
+						stats.checked++;
+						const auto            saved_res  = *input_info.stage.resources;
+						SpeculatedDraw* const saved_spec = t_speculated_draw;
+						t_speculated_draw                = nullptr;
+						ShaderComputeInputInfo locked_info {};
+						locked_info.dispatch_thread_dimensions = saved_thread_dims;
+						std::copy_n(saved_workgroup_counts.begin(), 3, locked_info.workgroup_counts);
+						locked_info.host_subgroup_size =
+						    m_graphics.SupportsComputeWave64() ? 64u : 32u;
+						const auto locked_params = PrepareProgram(regs, sh, locked_info);
+						locked_info.lds_storage  = locked_info.lds_size_dwords * 4u >
+						    m_graphics.GetPhysicalDeviceProperties().limits.maxComputeSharedMemorySize;
+						ShaderProgram locked {};
+						bool          locked_pending = false;
+						{
+							Common::LockGuard lock(m_mutex);
+							uint32_t          locked_cursor = 0;
+							locked = m_program_cache->Get(locked_params, locked_info, locked_cursor,
+							                              wait, &locked_pending);
+						}
+						t_speculated_draw = saved_spec;
+						const char* diff  = nullptr;
+						if (locked_pending || locked_info.stage.program == nullptr ||
+						    locked_info.stage.resources == nullptr) {
+							diff = "locked_pending_or_null";
+						} else if (fast.id != locked.id || fast.module != locked.module) {
+							diff = "handle";
+						} else if (input_info.stage.program != locked_info.stage.program) {
+							diff = "permutation";
+						} else if (!SameComputeInputInfo(input_info, locked_info)) {
+							diff = "input_info";
+						} else {
+							const auto& locked_r = *locked_info.stage.resources;
+							if (saved_res.buffers != locked_r.buffers) {
+								diff = "buffers";
+							} else if (saved_res.images != locked_r.images) {
+								diff = "images";
+							} else if (saved_res.samplers != locked_r.samplers) {
+								diff = "samplers";
+							} else if (saved_res.flattened_srt != locked_r.flattened_srt) {
+								diff = "flattened_srt";
+							} else if (saved_res.user_data != locked_r.user_data) {
+								diff = "user_data";
+							} else if (saved_res.uniform_fill != locked_r.uniform_fill) {
+								diff = "uniform_fill";
+							}
+						}
+						if (diff != nullptr) {
+							stats.diffs++;
+							if (stats.diffs <= 20u) {
+								std::printf("compute-adopt-fast verify diff #%llu: hash=0x%016llx "
+								            "field=%s fast_id=%llu locked_id=%llu\n",
+								            static_cast<unsigned long long>(stats.diffs),
+								            static_cast<unsigned long long>(prepared.shader_hash),
+								            diff, static_cast<unsigned long long>(fast.id),
+								            static_cast<unsigned long long>(locked.id));
+								std::fflush(stdout);
+							}
+						}
+						if (now - stats.window >= std::chrono::seconds(5)) {
+							std::printf("compute-adopt-fast verify: %llu checked, %llu differences\n",
+							            static_cast<unsigned long long>(stats.checked),
+							            static_cast<unsigned long long>(stats.diffs));
+							std::fflush(stdout);
+							stats.window = now;
+						}
+					}
+				}
+				return fast;
+			}
+		}
+	}
 	input_info.host_subgroup_size = m_graphics.SupportsComputeWave64() ? 64u : 32u;
 	const auto        params      = PrepareProgram(regs, sh, input_info);
 	input_info.lds_storage = input_info.lds_size_dwords * 4u >
@@ -3293,9 +3819,13 @@ bool PipelineCache::SpeculateGraphicsPrograms(const HW::Context& ctx, const HW::
                                               const HW::UserConfig& user_config,
                                               const BufferCache& buffers, SpeculatedDraw& draw) {
 	for (auto& stage: draw.stages) {
-		stage.source = nullptr;
+		stage.source            = nullptr;
+		stage.permutation_index = UINT32_MAX;
+		stage.plan              = {};
 	}
-	draw.prepared.valid = false;
+	draw.prepared.valid         = false;
+	draw.prepared_compute.valid = false;
+	draw.read_set.Reset();
 	bool ps_active = false;
 	std::array<Prospero::ColorComponentMapping, RENDER_COLOR_ATTACHMENTS_MAX> export_mapping {};
 	if (user_config.GetPrimType() == Prospero::PrimitiveType::kPatch ||
@@ -3330,12 +3860,42 @@ bool PipelineCache::SpeculateGraphicsPrograms(const HW::Context& ctx, const HW::
 	prepared.valid         = true;
 	bool speculated = m_program_cache->Speculate(vertex_params[0], vertex_info[0],
 	                                             vertex_info[0].logical_stage, buffers,
+	                                             draw.read_set,
 	                                             draw.stages[SpeculatedDraw::Vertex]);
 	if (ps_active) {
 		speculated |= m_program_cache->Speculate(pixel_params, pixel_info, ShaderType::Pixel,
-		                                          buffers, draw.stages[SpeculatedDraw::Pixel]);
+		                                         buffers, draw.read_set,
+		                                         draw.stages[SpeculatedDraw::Pixel]);
+	}
+	if (draw.stages[SpeculatedDraw::Vertex].source != nullptr &&
+	    (!ps_active || draw.stages[SpeculatedDraw::Pixel].source != nullptr)) {
+		m_program_cache->ResolveSpeculatedPermutations(
+		    draw, vertex_info[0].logical_stage == ShaderType::Mesh, ps_active);
 	}
 	return speculated;
+}
+
+uint64_t HashPlanDescriptors(std::span<const ShaderRecompiler::IR::DescriptorValue> values,
+                             uint64_t seed) noexcept {
+	const uint64_t h = XXH3_64bits_withSeed(values.data(), values.size_bytes(), seed);
+	return h != 0 ? h : 1ull;
+}
+
+int BindPlanMode() noexcept {
+	static const int mode = [] {
+		const char* text = KYTY_GETENV("KYTY_BIND_PLAN");
+		if (text == nullptr) {
+			return 0;
+		}
+		if (std::strcmp(text, "2") == 0) {
+			return 2;
+		}
+		if (std::strcmp(text, "1") == 0) {
+			return 1;
+		}
+		return 0;
+	}();
+	return mode;
 }
 
 bool SpeculateDispatchesEnabled() noexcept {
@@ -3355,9 +3915,13 @@ bool PipelineCache::SpeculateComputeProgram(const HW::Context& ctx, const HW::Sh
                                             const uint32_t* groups, uint32_t mode,
                                             const BufferCache& buffers, SpeculatedDraw& draw) {
 	for (auto& stage: draw.stages) {
-		stage.source = nullptr;
+		stage.source            = nullptr;
+		stage.permutation_index = UINT32_MAX;
+		stage.plan              = {};
 	}
-	draw.prepared.valid = false;
+	draw.prepared.valid         = false;
+	draw.prepared_compute.valid = false;
+	draw.read_set.Reset();
 	auto       cs              = sh.GetCs();
 	const bool thread_dimensions =
 	    (mode & Pm4::COMPUTE_DISPATCH_INITIATOR_USE_THREAD_DIMENSIONS) != 0;
@@ -3385,12 +3949,30 @@ bool PipelineCache::SpeculateComputeProgram(const HW::Context& ctx, const HW::Sh
 		}
 	}
 	input_info.host_subgroup_size = m_graphics.SupportsComputeWave64() ? 64u : 32u;
-	auto params = PrepareProgram(cs, ctx.GetShaderRegisters(), input_info);
+	const uint64_t map_version    = ShaderMapVersion();
+	auto           params         = PrepareProgram(cs, ctx.GetShaderRegisters(), input_info);
+	bool           linked_calls   = false;
 	if (ShaderParams linked; LinkShaderCalls(params, linked)) {
-		params = linked;
+		params       = linked;
+		linked_calls = true;
 	}
-	return m_program_cache->Speculate(params, input_info, ShaderType::Compute, buffers,
-	                                  draw.stages[SpeculatedDraw::Vertex]);
+	const bool speculated = m_program_cache->Speculate(
+	    params, input_info, ShaderType::Compute, buffers, draw.read_set,
+	    draw.stages[SpeculatedDraw::Vertex]);
+	if (speculated && ComputeAdoptFastEnabled() && !linked_calls) {
+		static const Common::Switches::HashList pro_skip_early {KYTY_GETENV("KYTY_PRO_SKIP_SHADERS")};
+		if (pro_skip_early.hashes.empty() || !pro_skip_early.Contains(params.hash)) {
+			auto& prepared              = draw.prepared_compute;
+			CaptureComputeStageRegisters(prepared.registers, cs, ctx.GetShaderRegisters());
+			prepared.initiator          = mode;
+			prepared.shader_map_version = map_version;
+			prepared.shader_hash        = params.hash;
+			prepared.input_info         = input_info;
+			prepared.valid              = true;
+			m_program_cache->ResolveSpeculatedComputePermutation(draw);
+		}
+	}
+	return speculated;
 }
 
 std::array<uint64_t, 4> PipelineCache::SpeculationFailures() const noexcept {

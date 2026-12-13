@@ -68,6 +68,9 @@ public:
 	[[nodiscard]] bool IsMapped(uint64_t vaddr, uint64_t size) const noexcept;
 	void               MapMemory(uint64_t vaddr, uint64_t size);
 	void               UnmapMemory(uint64_t vaddr, uint64_t size);
+	// KYTY_DEBUG_UNMAP_TEST=<n>: frees and maps n cached blocks a frame, for replays (which hold no
+	// unmaps), and reports guest bytes that change after the unmap returned. GPU thread.
+	void               DebugUnmapTest();
 	void               PrepareBda();
 	// Starts a new epoch for PrepareBda (see there): the next draw that reads memory through
 	// addresses uploads every CPU write made so far.

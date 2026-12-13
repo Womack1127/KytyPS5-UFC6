@@ -8,6 +8,7 @@
 #include "graphics/host_gpu/renderer/masterSemaphore.h"
 #include "graphics/host_gpu/renderer/render.h"
 
+#include <source_location>
 #include <array>
 #include <atomic>
 #include <chrono>
@@ -30,7 +31,7 @@ public:
 
 	void           Begin(HW::Context& registers, HW::UserConfig& user_config, HW::Shader& shaders);
 	void           BeginRendering(const RenderState& state);
-	void           EndRendering();
+	void           EndRendering(std::source_location from = std::source_location::current());
 	void           Flush();
 	void           Flush(SubmitInfo& submit);
 	void           FlushAndWait();
@@ -240,6 +241,16 @@ private:
 	std::vector<uint64_t>     m_timeline_handover = std::vector<uint64_t>(TimestampSlots);
 	// The PM4 packet (DrainStats::Pm4Op) and drain reason that closed each slot's buffer.
 	std::vector<uint32_t>     m_timeline_cause    = std::vector<uint32_t>(TimestampSlots);
+	// Steady-clock ns when each slot's buffer was closed, and the smallest GPU-start minus close seen:
+	// maps GPU timestamps to the CPU clock (a buffer cannot start before it is handed over).
+	std::vector<uint64_t>     m_slot_close_ns     = std::vector<uint64_t>(TimestampSlots);
+	int64_t                   m_gpu_cpu_offset    = INT64_MAX;
+	// Stall recorder tags per slot: tick, draws << 32 | dispatches, upload bytes.
+	std::vector<uint64_t>     m_slot_tick         = std::vector<uint64_t>(TimestampSlots);
+	std::vector<uint64_t>     m_slot_calls        = std::vector<uint64_t>(TimestampSlots);
+	std::vector<uint64_t>     m_slot_upload       = std::vector<uint64_t>(TimestampSlots);
+	std::vector<std::array<uint64_t, DrainStats::BufferShaderSlots>> m_slot_shaders =
+	    std::vector<std::array<uint64_t, DrainStats::BufferShaderSlots>>(TimestampSlots);
 	uint64_t                  m_timeline_cb       = 0; // Handover of the buffer read last (zones).
 	// KYTY_GPU_ZONES=1 with --drain-stats: a timestamp at each change of zone (gpuZones.h) in
 	// the recording buffer. Each buffer takes one chunk of the pool, reset when it begins, and

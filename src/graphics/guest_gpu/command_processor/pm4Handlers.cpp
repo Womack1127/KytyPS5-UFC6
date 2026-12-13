@@ -95,6 +95,64 @@ void LogUnknownReleaseMemGcr(uint32_t gcr_cntl) {
 
 } // namespace
 
+// KYTY_SKIP_SAME_REGS=1: skip CX/SH register setters when the raw value (and user-SGPR marker,
+// for user-data SH registers) matches the register's current raw shadow.
+bool SkipSameRegsEnabled() noexcept {
+	static const bool enabled = [] {
+		const char* text = KYTY_GETENV("KYTY_SKIP_SAME_REGS");
+		return text != nullptr && std::strcmp(text, "1") == 0;
+	}();
+	return enabled;
+}
+
+namespace {
+
+constexpr bool HwCtxAlwaysRun(uint32_t cmd_offset) noexcept {
+	// HwCtxSetAaSampleControl (16-dword SET_CONTEXT_REG) peeks ahead to consume the trailing
+	// PA_SC_CENTROID_PRIORITY_0/1 packet and writes centroid_priority without NoteRawWrite;
+	// keep both ranges always-run so packet framing and shadow stay exact.
+	// PA_CL_UCP_0_X..PA_CL_UCP_5_W depend on PA_CL_CLIP_CNTL.user_clip_planes in an assertion.
+	return (cmd_offset >= Pm4::PA_SC_AA_SAMPLE_LOCS_PIXEL_X0Y0_0 &&
+	        cmd_offset < Pm4::PA_SC_AA_SAMPLE_LOCS_PIXEL_X0Y0_0 + 16u) ||
+	       cmd_offset == Pm4::PA_SC_CENTROID_PRIORITY_0 ||
+	       cmd_offset == Pm4::PA_SC_CENTROID_PRIORITY_1 ||
+	       (cmd_offset >= Pm4::PA_CL_UCP_0_X && cmd_offset <= Pm4::PA_CL_UCP_5_W);
+}
+
+constexpr bool IsUserSgprShOffset(uint32_t cmd_offset) noexcept {
+	return (cmd_offset >= Pm4::SPI_SHADER_USER_DATA_PS_0 &&
+	        cmd_offset <= Pm4::SPI_SHADER_USER_DATA_PS_31) ||
+	       (cmd_offset >= Pm4::SPI_SHADER_USER_DATA_GS_0 &&
+	        cmd_offset <= Pm4::SPI_SHADER_USER_DATA_GS_31) ||
+	       (cmd_offset >= Pm4::SPI_SHADER_USER_DATA_HS_0 &&
+	        cmd_offset <= Pm4::SPI_SHADER_USER_DATA_HS_31) ||
+	       (cmd_offset >= Pm4::COMPUTE_USER_DATA_0 && cmd_offset <= Pm4::COMPUTE_USER_DATA_15);
+}
+
+constexpr bool UserSgprRunInBounds(uint32_t cmd_offset, uint32_t num_values) noexcept {
+	if (num_values == 0) {
+		return false;
+	}
+	if (cmd_offset >= Pm4::SPI_SHADER_USER_DATA_PS_0 &&
+	    cmd_offset <= Pm4::SPI_SHADER_USER_DATA_PS_31) {
+		return num_values <= 32u - (cmd_offset - Pm4::SPI_SHADER_USER_DATA_PS_0);
+	}
+	if (cmd_offset >= Pm4::SPI_SHADER_USER_DATA_GS_0 &&
+	    cmd_offset <= Pm4::SPI_SHADER_USER_DATA_GS_31) {
+		return num_values <= 32u - (cmd_offset - Pm4::SPI_SHADER_USER_DATA_GS_0);
+	}
+	if (cmd_offset >= Pm4::SPI_SHADER_USER_DATA_HS_0 &&
+	    cmd_offset <= Pm4::SPI_SHADER_USER_DATA_HS_31) {
+		return num_values <= 32u - (cmd_offset - Pm4::SPI_SHADER_USER_DATA_HS_0);
+	}
+	if (cmd_offset >= Pm4::COMPUTE_USER_DATA_0 && cmd_offset <= Pm4::COMPUTE_USER_DATA_15) {
+		return num_values <= 16u - (cmd_offset - Pm4::COMPUTE_USER_DATA_0);
+	}
+	return false;
+}
+
+} // namespace
+
 static HW::BlendControl DecodeBlendControl(uint32_t value) {
 	HW::BlendControl r {};
 
@@ -2067,7 +2125,10 @@ static uint32_t* ReadIndirectPairs(CommandProcessor& cp, uint32_t* pairs, uint32
 
 KYTY_CP_OP_PARSER(CpOpIndirectCxRegs) {
 	KYTY_PROFILER_FUNCTION();
-	HW::g_context_register_writes++;
+	const bool skip_same = SkipSameRegsEnabled();
+	if (!skip_same) {
+		HW::g_context_register_writes++;
+	}
 
 	EXIT_NOT_IMPLEMENTED(((cmd_id >> 8u) & 0xffu) != Pm4::IT_SET_CONTEXT_REG_INDIRECT);
 	EXIT_NOT_IMPLEMENTED(KYTY_PM4_LEN(cmd_id) != 5u);
@@ -2083,15 +2144,17 @@ KYTY_CP_OP_PARSER(CpOpIndirectCxRegs) {
 	if (indirect_buffer == nullptr) {
 		EXIT("indirect CX registers have null address, num_regs = %" PRIu32 "\n", indirect_num_dw);
 	}
-	indirect_buffer = ReadIndirectPairs(cp, indirect_buffer, indirect_num_dw);
+	indirect_buffer  = ReadIndirectPairs(cp, indirect_buffer, indirect_num_dw);
+	bool any_applied = false;
 	for (uint32_t i = 0; i < indirect_num_dw; i++, indirect_buffer += 2) {
 		// Keep the encoded offset for packet control values, and use the normalized offset
 		// only for register dispatch.
 		auto raw_cmd_offset = indirect_buffer[0];
 		auto cmd_offset     = NormalizeRegisterOffset(raw_cmd_offset);
 		auto value          = indirect_buffer[1];
+		bool changed        = true;
 		if (raw_cmd_offset != 0xffffffffu) {
-			cp.GetCtx().NoteRawWrite(cmd_offset, value);
+			changed = cp.GetCtx().NoteRawWrite(cmd_offset, value);
 		}
 
 		if (HW::g_context_write_log.enabled) [[unlikely]] {
@@ -2124,6 +2187,10 @@ KYTY_CP_OP_PARSER(CpOpIndirectCxRegs) {
 			continue;
 		}
 
+		if (skip_same && !changed && !HwCtxAlwaysRun(cmd_offset)) {
+			continue;
+		}
+
 		auto pfunc = g_hw_ctx_indirect_func[cmd_offset & (Pm4::CX_NUM - 1)];
 
 		if (pfunc == nullptr) {
@@ -2138,7 +2205,12 @@ KYTY_CP_OP_PARSER(CpOpIndirectCxRegs) {
 			EXIT("unknown cx reg at %05" PRIx32 ": 0x%" PRIx32 "\n", num_dw - dw, cmd_offset);
 		}
 
+		any_applied = true;
 		pfunc(cp, cmd_offset, value);
+	}
+
+	if (skip_same && any_applied) {
+		HW::g_context_register_writes++;
 	}
 
 	return KYTY_PM4_LEN(cmd_id) - 1u;
@@ -2146,6 +2218,7 @@ KYTY_CP_OP_PARSER(CpOpIndirectCxRegs) {
 
 KYTY_CP_OP_PARSER(CpOpIndirectShRegs) {
 	KYTY_PROFILER_FUNCTION();
+	const bool skip_same = SkipSameRegsEnabled();
 
 	EXIT_NOT_IMPLEMENTED(((cmd_id >> 8u) & 0xffu) != Pm4::IT_SET_SH_REG_INDIRECT);
 	EXIT_NOT_IMPLEMENTED(KYTY_PM4_LEN(cmd_id) != 5u);
@@ -2186,6 +2259,18 @@ KYTY_CP_OP_PARSER(CpOpIndirectShRegs) {
 			EXIT("unsupported indirect SH register offset 0x%08" PRIx32 " (raw 0x%08" PRIx32
 			     "), value = 0x%08" PRIx32 "\n",
 			     cmd_offset, raw_cmd_offset, value);
+		}
+
+		if (skip_same) {
+			const uint8_t marker = IsUserSgprShOffset(cmd_offset)
+			                           ? static_cast<uint8_t>(cp.GetUserDataMarker())
+			                           : 0u;
+			if (!cp.GetShCtx().NoteRawWrite(cmd_offset, value, marker)) {
+				if (marker != 0) {
+					cp.SetUserDataMarker(HW::UserSgprType::Unknown);
+				}
+				continue;
+			}
 		}
 
 		auto pfunc = g_hw_sh_indirect_func[cmd_offset];
@@ -2546,16 +2631,27 @@ KYTY_CP_OP_PARSER(CpOpReleaseMem) {
 
 KYTY_CP_OP_PARSER(CpOpSetContextReg) {
 	KYTY_PROFILER_FUNCTION();
-	HW::g_context_register_writes++;
+	const bool skip_same = SkipSameRegsEnabled();
+	if (!skip_same) {
+		HW::g_context_register_writes++;
+	}
 
-	auto cmd_offset = NormalizeRegisterOffset(buffer[0]);
+	auto           cmd_offset     = NormalizeRegisterOffset(buffer[0]);
+	const uint32_t num_values     = KYTY_PM4_LEN(cmd_id) - 2u;
+	bool           any_changed    = false;
+	bool           any_always_run = false;
 	// Every value of the packet, whichever handler applies it (a superset of what is applied).
-	for (uint32_t i = 0; i + 2u < KYTY_PM4_LEN(cmd_id); i++) {
-		cp.GetCtx().NoteRawWrite(cmd_offset + i, buffer[1 + i]);
+	for (uint32_t i = 0; i < num_values; i++) {
+		if (cp.GetCtx().NoteRawWrite(cmd_offset + i, buffer[1 + i])) {
+			any_changed = true;
+		}
+		if (skip_same && HwCtxAlwaysRun(cmd_offset + i)) {
+			any_always_run = true;
+		}
 	}
 
 	if (HW::g_context_write_log.enabled) [[unlikely]] {
-		for (uint32_t i = 0; i + 2u < KYTY_PM4_LEN(cmd_id); i++) {
+		for (uint32_t i = 0; i < num_values; i++) {
 			HW::g_context_write_log.Note(cmd_offset + i, buffer[1 + i]);
 		}
 	}
@@ -2570,11 +2666,17 @@ KYTY_CP_OP_PARSER(CpOpSetContextReg) {
 		     num_dw - dw, cmd_id, cmd_offset, buffer[1]);
 	}
 
+	if (skip_same) {
+		if (num_values > 0 && !any_changed && !any_always_run) {
+			return num_values + 1u;
+		}
+		HW::g_context_register_writes++;
+	}
+
 	auto pfunc = g_hw_ctx_func[cmd_offset & (Pm4::CX_NUM - 1)];
 
 	if (pfunc == nullptr) {
-		auto num_values = KYTY_PM4_LEN(cmd_id) - 2u;
-		bool handled    = true;
+		bool handled = true;
 		for (uint32_t i = 0; i < num_values; i++) {
 			if (cmd_offset + i >= Pm4::CX_NUM ||
 			    g_hw_ctx_indirect_func[(cmd_offset + i) & (Pm4::CX_NUM - 1)] == nullptr) {
@@ -2602,6 +2704,12 @@ KYTY_CP_OP_PARSER(CpOpSetContextReg) {
 }
 
 KYTY_CP_OP_PARSER(CpOpSetShaderReg) {
+	return CpSetShaderReg(cp, cmd_id, buffer, dw, num_dw, SkipSameRegsEnabled());
+}
+
+uint32_t CpSetShaderReg(CommandProcessor& cp, uint32_t cmd_id, const uint32_t* buffer,
+                        [[maybe_unused]] uint32_t dw, [[maybe_unused]] uint32_t num_dw,
+                        const bool skip_same) {
 	KYTY_PROFILER_FUNCTION();
 
 	auto cmd_offset = buffer[0];
@@ -2611,7 +2719,7 @@ KYTY_CP_OP_PARSER(CpOpSetShaderReg) {
 
 	EXIT_NOT_IMPLEMENTED(cmd_offset >= Pm4::SH_NUM);
 
-	auto pfunc = g_hw_sh_func[cmd_offset];
+	auto       pfunc     = g_hw_sh_func[cmd_offset];
 
 	if (pfunc == nullptr) {
 		auto num_values = KYTY_PM4_LEN(cmd_id) - 2u;
@@ -2624,13 +2732,74 @@ KYTY_CP_OP_PARSER(CpOpSetShaderReg) {
 		}
 		if (handled) {
 			for (uint32_t i = 0; i < num_values; i++) {
-				g_hw_sh_indirect_func[cmd_offset + i](cp, cmd_offset + i, buffer[1 + i]);
+				const auto reg = cmd_offset + i;
+				if (skip_same) {
+					const uint8_t marker = IsUserSgprShOffset(reg)
+					                           ? static_cast<uint8_t>(cp.GetUserDataMarker())
+					                           : 0u;
+					if (!cp.GetShCtx().NoteRawWrite(reg, buffer[1 + i], marker)) {
+						if (marker != 0) {
+							cp.SetUserDataMarker(HW::UserSgprType::Unknown);
+						}
+						continue;
+					}
+				}
+				g_hw_sh_indirect_func[reg](cp, reg, buffer[1 + i]);
 			}
 			return num_values + 1u;
 		}
 		EXIT("unknown shader register\n\t%05" PRIx32 ":\n\tcmd_id = %08" PRIx32
 		     "\n\tcmd_offset = %08" PRIx32 "\n",
 		     num_dw - dw, cmd_id, cmd_offset);
+	}
+
+	if (skip_same) {
+		const auto num_values = KYTY_PM4_LEN(cmd_id) - 2u;
+		if (pfunc == HwShSetRegisters) {
+			EXIT_NOT_IMPLEMENTED(num_values == 0);
+			for (uint32_t i = 0; i < num_values; i++) {
+				const auto reg = cmd_offset + i;
+				EXIT_NOT_IMPLEMENTED(reg >= Pm4::SH_NUM || g_hw_sh_indirect_func[reg] == nullptr);
+				const uint8_t marker = IsUserSgprShOffset(reg)
+				                           ? static_cast<uint8_t>(cp.GetUserDataMarker())
+				                           : 0u;
+				if (!cp.GetShCtx().NoteRawWrite(reg, buffer[1 + i], marker)) {
+					if (marker != 0) {
+						cp.SetUserDataMarker(HW::UserSgprType::Unknown);
+					}
+					continue;
+				}
+				g_hw_sh_indirect_func[reg](cp, reg, buffer[1 + i]);
+			}
+			return num_values + 1u;
+		}
+		if (IsUserSgprShOffset(cmd_offset)) {
+			if (UserSgprRunInBounds(cmd_offset, num_values)) {
+				const auto marker      = static_cast<uint8_t>(cp.GetUserDataMarker());
+				bool       any_changed = false;
+				for (uint32_t i = 0; i < num_values; i++) {
+					if (cp.GetShCtx().NoteRawWrite(cmd_offset + i, buffer[1 + i], marker)) {
+						any_changed = true;
+					}
+				}
+				if (!any_changed) {
+					if (marker != 0) {
+						cp.SetUserDataMarker(HW::UserSgprType::Unknown);
+					}
+					return num_values + 1u;
+				}
+			}
+		} else if (num_values > 0) {
+			bool any_changed = false;
+			for (uint32_t i = 0; i < num_values; i++) {
+				if (cp.GetShCtx().NoteRawWrite(cmd_offset + i, buffer[1 + i])) {
+					any_changed = true;
+				}
+			}
+			if (!any_changed) {
+				return num_values + 1u;
+			}
+		}
 	}
 
 	auto s = pfunc(cp, cmd_id, cmd_offset, buffer + 1, dw);

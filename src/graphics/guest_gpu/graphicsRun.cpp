@@ -1,3 +1,4 @@
+#include "graphics/host_gpu/renderer/hitStats.h"
 #include "graphics/guest_gpu/graphicsRun.h"
 
 #include "common/assert.h"
@@ -621,9 +622,13 @@ struct RecentPm4 {
 static thread_local std::array<RecentPm4, 96> t_recent_pm4 {};
 static thread_local uint32_t                  t_recent_pm4_next = 0;
 
-static void RecordRecentPm4(const uint32_t* packet, uint32_t remaining_dw) {
+static bool RecentPm4Enabled() noexcept {
 	static const bool enabled = KYTY_GETENV("KYTY_DEBUG_MRT_SHADER") != nullptr;
-	if (!enabled) {
+	return enabled;
+}
+
+static void RecordRecentPm4(const uint32_t* packet, uint32_t remaining_dw) {
+	if (!RecentPm4Enabled()) {
 		return;
 	}
 	auto& slot = t_recent_pm4[t_recent_pm4_next++ % t_recent_pm4.size()];
@@ -771,6 +776,7 @@ void GuestGpu::Submit(std::span<const uint32_t> draw_commands,
 		                               reinterpret_cast<uint64_t>(constant_commands.data()),
 		                               static_cast<uint32_t>(constant_commands.size()));
 	}
+	DrainStats::TraceQueue("game-submit", draw_commands.size(), constant_commands.size());
 	Submission submission;
 	submission.type              = SubmissionType::Graphics;
 	submission.queue_id          = 0;
@@ -789,6 +795,7 @@ void GuestGpu::SubmitCompute(uint32_t queue, std::span<const uint32_t> commands)
 	}
 
 	const auto compute_queue = queue - ComputeQueueBase;
+	DrainStats::TraceQueue("game-compute", compute_queue, commands.size());
 	Submission submission;
 	submission.type     = SubmissionType::Compute;
 	submission.queue_id = 1 + compute_queue;
@@ -797,6 +804,7 @@ void GuestGpu::SubmitCompute(uint32_t queue, std::span<const uint32_t> commands)
 }
 
 void GuestGpu::SubmitFlipPreparation(uint64_t request_id) {
+	DrainStats::TraceQueue("game-flip", request_id);
 	Submission submission;
 	submission.type            = SubmissionType::FlipPreparation;
 	submission.queue_id        = 0;
@@ -808,7 +816,9 @@ void GuestGpu::SuspendPoint() {
 	EXIT_IF(IsGpuThread() || CommandScheduler::InDeferredOperation());
 	// Do not hold a queue lock while waiting: asynchronous work may be needed to
 	// finish the preceding graphics frame. The first point returns immediately.
+	DrainStats::TraceQueue("game-suspend");
 	m_suspend_point_ready->acquire();
+	DrainStats::TraceQueue("game-resumed");
 	Submission submission;
 	submission.type = SubmissionType::SuspendPoint;
 	Enqueue(std::move(submission));
@@ -1132,6 +1142,21 @@ struct PendingEopLabel {
 static std::mutex                   g_pending_labels_mutex;
 static std::vector<PendingEopLabel> g_pending_labels;
 static std::atomic<uint32_t>        g_pending_labels_count {0};
+
+bool EopLabelsPending() noexcept {
+	return g_pending_labels_count.load(std::memory_order_acquire) != 0;
+}
+
+// Whether one of them will be written into [address, address + size).
+bool EopLabelsPendingIn(uint64_t address, uint64_t size) {
+	if (!EopLabelsPending()) {
+		return false;
+	}
+	std::lock_guard lock(g_pending_labels_mutex);
+	return std::ranges::any_of(g_pending_labels, [address, size](const PendingEopLabel& label) {
+		return label.address < address + size && address < label.address + label.size;
+	});
+}
 
 // The value a deferred label store will write over [address, address + size), if one is pending.
 static bool PendingEopLabelValue(uint64_t address, uint32_t size, uint64_t& value) {
@@ -1601,6 +1626,22 @@ void GuestGpu::Enqueue(Submission submission) {
 		FrameReplay::SetGpuWaiting(false);
 	}
 	m_work_available.Signal();
+}
+
+std::span<const uint32_t> GuestGpu::NextGraphicsCommands(uint64_t& sequence) {
+	Common::LockGuard lock(m_queue_mutex);
+	for (const auto& submission: m_queues[0]) {
+		if (submission.sequence <= sequence) {
+			continue;
+		}
+		if (submission.type != SubmissionType::Graphics || submission.started ||
+		    !submission.constant_commands.empty()) {
+			return {};
+		}
+		sequence = submission.sequence;
+		return submission.commands;
+	}
+	return {};
 }
 
 void GuestGpu::WakeBlockedForReplay() {
@@ -2246,8 +2287,10 @@ Pm4ProcessResult CommandProcessor::Process(Pm4Execution&             execution,
 			return value == nullptr || std::strcmp(value, "0") != 0;
 		}();
 		const auto& top = execution.m_buffer_stack.back();
+		const bool first_packet = execution.m_buffer_stack.size() == 1 && top.offset_dw == 0;
 		if (!(keep_on_resume && m_spec_execution == &execution &&
-		      m_spec_packet == top.commands.data() + top.offset_dw && !m_speculator->RestartDue())) {
+		      m_spec_packet == top.commands.data() + top.offset_dw && !m_speculator->RestartDue()) &&
+		    !(first_packet && m_speculator->Continues(top.commands.data()))) {
 			RestartSpeculation(execution);
 		}
 	}
@@ -2341,14 +2384,145 @@ static bool IsDispatchOpcode(uint32_t opcode) {
 	return opcode == Pm4::IT_DISPATCH_DIRECT || opcode == Pm4::IT_DISPATCH_INDIRECT;
 }
 
+#if defined(_MSC_VER)
+#define KYTY_PM4_NOINLINE __declspec(noinline)
+#elif defined(__GNUC__) || defined(__clang__)
+#define KYTY_PM4_NOINLINE __attribute__((noinline))
+#else
+#define KYTY_PM4_NOINLINE
+#endif
+
+static bool Pm4FastRegsEnabled() noexcept {
+	static const bool enabled = [] {
+		const char* text = KYTY_GETENV("KYTY_PM4_FAST_REGS");
+		return text != nullptr && (std::strcmp(text, "1") == 0 || std::strcmp(text, "2") == 0);
+	}();
+	return enabled;
+}
+
+// KYTY_PM4_FAST_REGS=2: other packets that only set state also skip the draw, dispatch, suspend and
+// next-buffer handling of the main loop.
+static bool Pm4FastStateEnabled() noexcept {
+	static const bool enabled = [] {
+		const char* text = KYTY_GETENV("KYTY_PM4_FAST_REGS");
+		return text != nullptr && std::strcmp(text, "2") == 0;
+	}();
+	return enabled;
+}
+static constexpr bool IsPlainStateOpcode(uint32_t opcode) noexcept {
+	return opcode == Pm4::IT_SET_CONTEXT_REG_INDIRECT || opcode == Pm4::IT_SET_SH_REG_INDIRECT ||
+	       opcode == Pm4::IT_SET_UCONFIG_REG_INDIRECT || opcode == Pm4::IT_NUM_INSTANCES ||
+	       opcode == Pm4::IT_SET_CONTEXT_REG || opcode == Pm4::IT_SET_UCONFIG_REG;
+}
+
+static bool VerifyPm4FastRegsEnabled() noexcept {
+	static const bool enabled = [] {
+		const char* text = KYTY_GETENV("KYTY_VERIFY_PM4_FAST_REGS");
+		return text != nullptr && std::strcmp(text, "1") == 0;
+	}();
+	return enabled;
+}
+
+KYTY_PM4_NOINLINE static void VerifyPm4FastRegsRun(CommandProcessor& cp, const uint32_t* base,
+                                                   uint32_t run_start, uint32_t run_end,
+                                                   uint32_t total_dw, const HW::Shader& before_sh,
+                                                   HW::UserSgprType before_marker) {
+	static thread_local HW::Shader s_fast_sh;
+	s_fast_sh                              = cp.GetShCtx();
+	const HW::UserSgprType fast_marker     = cp.GetUserDataMarker();
+	const uint32_t         fast_op         = DrainStats::t_pm4_op;
+	const bool             fast_predicated = DrainStats::t_predicated;
+
+	cp.GetShCtx() = before_sh;
+	cp.SetUserDataMarker(before_marker);
+	uint32_t ref_offset = run_start;
+	uint32_t pkt_count  = 0;
+	while (ref_offset < run_end) {
+		const uint32_t* const pkt = base + ref_offset;
+		const uint32_t        rem = total_dw - ref_offset;
+		const uint32_t        hdr = pkt[0];
+		const uint32_t        op  = (hdr >> 8u) & 0xffu;
+		DrainStats::SetPm4Op(DrainStats::Pm4Op(op, KYTY_PM4_R(hdr)));
+		DrainStats::t_predicated = (hdr & 1u) != 0;
+		const uint32_t dw        = g_cp_op_func[op](cp, hdr & ~1u, pkt + 1, rem, total_dw) + 1;
+		ref_offset += dw;
+		pkt_count++;
+	}
+
+	const HW::Shader& ref_sh      = cp.GetShCtx();
+	const bool        sh_same     = std::memcmp(&s_fast_sh, &ref_sh, sizeof(HW::Shader)) == 0;
+	const bool        marker_same = fast_marker == cp.GetUserDataMarker();
+	const bool        offset_same = ref_offset == run_end;
+	const bool        op_same     = fast_op == DrainStats::t_pm4_op &&
+	                            fast_predicated == DrainStats::t_predicated;
+
+	cp.GetShCtx() = s_fast_sh;
+	cp.SetUserDataMarker(fast_marker);
+	DrainStats::SetPm4Op(fast_op);
+	DrainStats::t_predicated = fast_predicated;
+
+	static uint64_t checked  = 0;
+	static uint64_t diffs    = 0;
+	static uint32_t logged   = 0;
+	static auto     last_log = std::chrono::steady_clock::now();
+	checked++;
+	if (!(sh_same && marker_same && offset_same && op_same)) {
+		diffs++;
+		if (logged < 20) {
+			logged++;
+			const bool vs_diff = std::memcmp(&s_fast_sh.GetVs(), &ref_sh.GetVs(),
+			                                 sizeof(HW::VertexShaderInfo)) != 0;
+			const bool ps_diff = std::memcmp(&s_fast_sh.GetPs(), &ref_sh.GetPs(),
+			                                 sizeof(HW::PixelShaderInfo)) != 0;
+			const bool cs_diff = std::memcmp(&s_fast_sh.GetCs(), &ref_sh.GetCs(),
+			                                 sizeof(HW::ComputeShaderInfo)) != 0;
+			const bool raw_diff = !sh_same && !vs_diff && !ps_diff && !cs_diff;
+			std::printf("pm4-fast-regs verify diff #%" PRIu32 ": pkts=%" PRIu32
+			            " run=[%" PRIu32 ",%" PRIu32 ") ref_end=%" PRIu32
+			            " vs=%d ps=%d cs=%d raw_marks=%d marker=%d/%d op=%" PRIu32 "/%" PRIu32
+			            " pred=%d/%d\n",
+			            logged, pkt_count, run_start, run_end, ref_offset, vs_diff ? 1 : 0,
+			            ps_diff ? 1 : 0, cs_diff ? 1 : 0, raw_diff ? 1 : 0,
+			            static_cast<int>(fast_marker), static_cast<int>(cp.GetUserDataMarker()),
+			            fast_op, DrainStats::t_pm4_op, fast_predicated ? 1 : 0,
+			            DrainStats::t_predicated ? 1 : 0);
+			std::fflush(stdout);
+		}
+	}
+	const auto now = std::chrono::steady_clock::now();
+	if (now - last_log >= std::chrono::seconds(5)) {
+		last_log = now;
+		std::printf("pm4-fast-regs verify: %" PRIu64 " checked, %" PRIu64 " differences\n",
+		            checked, diffs);
+		std::fflush(stdout);
+	}
+}
+
 void CommandProcessor::ProcessPm4(Pm4Execution& execution) {
 	// KYTY_DEBUG_DRAW_PHASES: the time in each handler and between them (see Pm4OpTimer).
-	static const bool timed       = DrawPhaseTimer::Hash() != 0;
+	static const bool timed          = DrawPhaseTimer::Hash() != 0;
+	static const bool cpx            = DrainStats::CpSplitStatsEnabled();
+	const bool        fast_regs      = Pm4FastRegsEnabled();
+	const bool        verify_fast    = VerifyPm4FastRegsEnabled();
+	const bool        single_pkt_dbg = timed || cpx || GraphicsRunDebugDumpEnabled() || RecentPm4Enabled();
+	const bool        use_fast_regs  = fast_regs && !single_pkt_dbg;
+	const bool        use_fast_state = use_fast_regs && Pm4FastStateEnabled();
+	const bool        skip_same      = SkipSameRegsEnabled();
+	GuestGpu* const   gpu_state      = g_gpu_state;
+	if (use_fast_regs && gpu_state != nullptr) {
+		EXIT_IF(!g_cp_thread);
+	}
 	uint64_t          handler_end = 0;
 	uint64_t          cpx_end     = 0;
 	while (!execution.m_buffer_stack.empty()) {
-		if (g_gpu_state != nullptr) {
-			g_gpu_state->ProcessCommands();
+		if (gpu_state != nullptr) {
+			if (use_fast_regs) {
+				if (gpu_state->m_pending_commands.load(std::memory_order_acquire) != 0) [[unlikely]] {
+					gpu_state->ProcessCommands();
+				}
+			} else {
+				gpu_state->ProcessCommands();
+			}
 		}
 		auto& cursor = execution.m_buffer_stack.back();
 		EXIT_IF(cursor.offset_dw > cursor.commands.size());
@@ -2363,6 +2537,76 @@ void CommandProcessor::ProcessPm4(Pm4Execution& execution) {
 		const auto        packet_header = packet[0];
 		const auto        opcode        = (packet_header >> 8u) & 0xffu;
 		EXIT_NOT_IMPLEMENTED(remaining_dw > total_dw);
+
+		// KYTY_PM4_FAST_REGS=1: tight inner loop for runs of plain, unpredicated IT_SET_SH_REG
+		// packets when no per-packet debug mode is active.
+		if (use_fast_regs &&
+		    (packet_header & 0xc000ff01u) == (0xc0000000u | (Pm4::IT_SET_SH_REG << 8u)) &&
+		    remaining_dw >= KYTY_PM4_LEN(packet_header)) {
+			const uint32_t* const base      = cursor.commands.data();
+			uint32_t              offset    = cursor.offset_dw;
+			const uint32_t        run_start = offset;
+			static thread_local HW::Shader s_verify_before_sh;
+			HW::UserSgprType               verify_before_marker = HW::UserSgprType::Unknown;
+			if (verify_fast) [[unlikely]] {
+				s_verify_before_sh   = m_sh_ctx;
+				verify_before_marker = m_user_data_marker;
+			}
+			DrainStats::SetPm4Op(Pm4::IT_SET_SH_REG);
+			DrainStats::t_predicated = false;
+			uint32_t packets         = 0;
+			for (;;) {
+				const uint32_t hdr = base[offset];
+				const uint32_t rem = total_dw - offset;
+				const uint32_t packet_dw =
+				    CpSetShaderReg(*this, hdr, base + offset + 1, rem, total_dw, skip_same) + 1;
+				packets++;
+				EXIT_IF(packet_dw > rem);
+				offset += packet_dw;
+				if (offset >= total_dw) {
+					break;
+				}
+				const uint32_t next_hdr = base[offset];
+				if ((next_hdr & 0xc000ff01u) != (0xc0000000u | (Pm4::IT_SET_SH_REG << 8u))) {
+					break;
+				}
+				const uint32_t next_rem = total_dw - offset;
+				if (KYTY_PM4_LEN(next_hdr) > next_rem) [[unlikely]] {
+					break;
+				}
+				if (gpu_state != nullptr &&
+				    gpu_state->m_pending_commands.load(std::memory_order_acquire) != 0) [[unlikely]] {
+					cursor.offset_dw          = offset;
+					execution.m_made_progress = true;
+					gpu_state->ProcessCommands();
+				}
+			}
+			cursor.offset_dw          = offset;
+			execution.m_made_progress = true;
+			HitStats::Add(HitStats::RunCount);
+			HitStats::Add(HitStats::RunPackets, packets);
+			if (verify_fast) [[unlikely]] {
+				VerifyPm4FastRegsRun(*this, base, run_start, offset, total_dw, s_verify_before_sh,
+				                     verify_before_marker);
+			}
+			continue;
+		}
+		if (use_fast_state && IsPlainStateOpcode(opcode) && (packet_header & 0xc0000001u) == 0xc0000000u &&
+		    remaining_dw >= KYTY_PM4_LEN(packet_header)) {
+			DrainStats::SetPm4Op(DrainStats::Pm4Op(opcode, KYTY_PM4_R(packet_header)));
+			DrainStats::t_predicated = false;
+			const uint32_t packet_dw =
+			    g_cp_op_func[opcode](*this, packet_header, packet + 1, remaining_dw, total_dw) + 1;
+			EXIT_IF(packet_dw > remaining_dw || execution.m_suspended ||
+			        !execution.m_next_buffer.empty());
+			cursor.offset_dw += packet_dw;
+			execution.m_made_progress = true;
+			HitStats::Add(HitStats::PlainPackets);
+			continue;
+		}
+		if (HitStats::On()) [[unlikely]] {
+			HitStats::g_ops[opcode]++;
+		}
 		RecordRecentPm4(packet, remaining_dw);
 
 		if (packet_header == 0x80000000u || Pm4::PacketSizeDw(packet_header) == 1u) {
@@ -2468,7 +2712,6 @@ void CommandProcessor::ProcessPm4(Pm4Execution& execution) {
 			g_pm4_ops.outcome = Pm4OpTimer::Drawn;
 		}
 		// KYTY_DEBUG_CP_SPLIT_STATS: per-frame handler classes for the CP split (tl cpx).
-		static const bool cpx       = DrainStats::CpSplitStatsEnabled();
 		uint64_t          cpx_start = 0;
 		if (cpx) [[unlikely]] {
 			cpx_start = __rdtsc();
@@ -3043,6 +3286,7 @@ static void PatchIndirectDrawOffsets(CommandProcessor& cp, IndirectDrawRegisters
 			return;
 		}
 		EXIT_NOT_IMPLEMENTED(location >= Pm4::SH_NUM || g_hw_sh_indirect_func[location] == nullptr);
+		cp.GetShCtx().InvalidateRaw(location);
 		g_hw_sh_indirect_func[location](cp, location, value);
 	};
 	write(registers.vertex_offset, vertex_offset);

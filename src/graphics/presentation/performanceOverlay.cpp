@@ -26,6 +26,8 @@
 #include <cstdarg>
 #include <cstdio>
 #include <cstring>
+#include <functional>
+#include <string>
 #include <mutex>
 #include <optional>
 #include <stop_token>
@@ -189,12 +191,39 @@ void EnsureSampler() {
 
 // KYTY_THREAD_CPU_LOG=1: every 5 s, the process CPU and the busiest threads (percent of one core) to
 // stdout, so a hands-free bench run (KYTY_PAD_PLAY) shows which threads limit the frame rate.
+// Frame times (ms) since the last CPU log line, one per DrawPerformanceOverlay call (= per presented frame).
+std::mutex          g_cpu_log_mutex;
+std::vector<double> g_cpu_log_frames;
+
+// "fps=N low1=N max=Nms": average fps, 1% low (fps over the slowest 1% of frames), longest frame.
+std::string CpuLogFps(std::vector<double> ms) {
+	if (ms.empty()) {
+		return "fps=0";
+	}
+	double total = 0.0;
+	for (double m: ms) {
+		total += m;
+	}
+	std::sort(ms.begin(), ms.end(), std::greater<>());
+	const size_t worst = std::max<size_t>(1, ms.size() / 100);
+	double       slow  = 0.0;
+	for (size_t i = 0; i < worst; i++) {
+		slow += ms[i];
+	}
+	char buf[96];
+	std::snprintf(buf, sizeof buf, "fps=%.1f low1=%.1f max=%.0fms", 1000.0 * static_cast<double>(ms.size()) / total,
+	              1000.0 * static_cast<double>(worst) / slow, ms[0]);
+	return buf;
+}
+
 void EnsureCpuLog() {
 	static std::once_flag once;
+	static bool           enabled = false;
 	std::call_once(once, [] {
 		if (KYTY_GETENV("KYTY_THREAD_CPU_LOG") == nullptr) {
 			return;
 		}
+		enabled = true;
 		static std::jthread thread([](const std::stop_token& stop) {
 			Common::HostStatsSampler    sampler;
 			std::mutex                  wait_mutex;
@@ -206,7 +235,12 @@ void EnsureCpuLog() {
 					wait.wait_for(lock, stop, std::chrono::seconds(5), [] { return false; });
 				}
 				const auto stats = sampler.Sample();
-				std::string line = "thread-cpu 5s: process=" +
+				std::vector<double> frames;
+				{
+					std::scoped_lock lock(g_cpu_log_mutex);
+					frames.swap(g_cpu_log_frames);
+				}
+				std::string line = "thread-cpu 5s: " + CpuLogFps(std::move(frames)) + " process=" +
 				                   std::to_string(static_cast<int>(stats.process_cpu_percent.value_or(0.0))) +
 				                   "% |";
 				for (const auto& t: stats.busiest_threads) {
@@ -217,6 +251,15 @@ void EnsureCpuLog() {
 			}
 		});
 	});
+	if (enabled) {
+		static Clock::time_point last;
+		const auto               now = Clock::now();
+		if (last != Clock::time_point {}) {
+			std::scoped_lock lock(g_cpu_log_mutex);
+			g_cpu_log_frames.push_back(std::chrono::duration<double, std::milli>(now - last).count());
+		}
+		last = now;
+	}
 }
 
 ImU32 FrameTimeColor(double ms) {

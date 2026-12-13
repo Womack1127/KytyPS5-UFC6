@@ -32,7 +32,7 @@ using namespace Gdiplus;
 
 #define APP_TITLE L"UFC 6"
 #ifdef UFC6_PUBLIC
-#define APP_VER   L"v1.3.3"
+#define APP_VER   L"v1.3.4"
 #define APP_BUILD L"public"
 #else
 #define APP_VER   L"v10"
@@ -645,6 +645,7 @@ static void DrawSettingRow(int optIdx, int x, int &y, int w)
         lockNote = L"Set by DLSS quality (PS5 Pro).";
     }
     if (optIdx == LO_DLSS && !g_lv[LO_PRO]) { locked = 1; lockNote = L"Turn on PS5 Pro above to choose upscaler quality."; }
+    if (optIdx == LO_FSRVER && g_lv[LO_PRO] != 2) { locked = 1; lockNote = L"Only for PS5 Pro + FSR."; }
     if (optIdx == LO_FG && !g_lv[LO_PRO]) { locked = 1; lockNote = L"Turn on PS5 Pro above to use frame generation."; }
     if (optIdx == LO_LOWLAT && g_lv[LO_PRO] && g_lv[LO_FG] == 2) { locked = 1; lockNote = L"NVIDIA frame generation already uses Reflex."; }
     int nvfg = optIdx == LO_FG && g_lv[LO_FG] == 2 && !locked;
@@ -2308,6 +2309,7 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, LPWSTR cmd, int show)
     SetWindowPos(g_wnd, NULL, 0, 0, r.right - r.left, r.bottom - r.top, SWP_NOMOVE | SWP_NOZORDER);
 
     LaunchLoad(g_lv, &g_cfg);
+    if (!g_demo) LaunchCoreKeepCleanup(g_cfg.runDir);
     LaunchEnumGpus(&g_gpus);
     LaunchGetLastSession(&g_sess);
     g_page = PAGE_PLAY;

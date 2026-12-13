@@ -1,4 +1,5 @@
 #include "graphics/host_gpu/renderer/drainStats.h"
+#include "graphics/host_gpu/renderer/threadSampler.h"
 
 #include "common/debugCounters.h"
 #include "common/logging/log.h"
@@ -57,6 +58,10 @@ struct Snapshot {
 Cell                  g_cells[CellCount];
 // Everything recorded since the last new game frame, by kind, for the hitch report.
 Cell                  g_frame_cells[KindCount];
+// The longest single wait of the frame (time kinds), for the hitch report: its length, kind/reason/op
+// and the guest pc of the fault that caused it (if one did). Racy by design: debug output.
+std::atomic<uint64_t> g_frame_worst_ns {0};
+std::atomic<uint64_t> g_frame_worst_tag {0};
 std::atomic<uint64_t> g_frames {0};
 std::atomic<uint64_t> g_presents {0};
 // Time between new game frames: one bucket per millisecond, the last collects the rest.
@@ -225,6 +230,10 @@ std::string ZoneSummary(uint64_t frames) {
 	std::array<ZoneCell, static_cast<size_t>(Zone::Count)> totals {};
 	uint64_t                                               all_ns = 0;
 	for (const auto& [key, cell]: zones) {
+		// Split upload sub-keys are already folded into BufferCopy key 2.
+		if (key.first == Zone::BufferCopy && IsBufferCopyUploadSubKey(key.second)) {
+			continue;
+		}
 		auto& total = totals[static_cast<size_t>(key.first)];
 		total.count += cell.count;
 		total.ns += cell.ns;
@@ -273,6 +282,9 @@ std::string ZoneSummary(uint64_t frames) {
 			const auto mpx = static_cast<double>(cell.pixels) / 1e6;
 			text += fmt::format(" area={:.2f}Mpx {:.1f}us/Mpx", mpx / static_cast<double>(cell.count),
 			                    static_cast<double>(cell.ns) / 1e3 / mpx);
+		}
+		if (key.first == Zone::BufferCopy && IsBufferCopyUploadSubKey(key.second)) {
+			text += fmt::format(" [{}]", BufferCopyUploadSubKeyName(key.second));
 		}
 		if (sampled_mode) {
 			text += fmt::format(" samples={}", denom);
@@ -706,6 +718,195 @@ void Stop() {
 		g_reporter.join();
 	}
 	g_enabled.store(false, std::memory_order_relaxed);
+	StopCoreGuards();
+}
+
+
+namespace {
+struct QueueEvent {
+	std::atomic<uint64_t>    ns {0};
+	std::atomic<const char*> what {nullptr};
+	std::atomic<uint64_t>    a {0};
+	std::atomic<uint64_t>    b {0};
+	std::atomic<uint32_t>    tid {0};
+};
+constexpr size_t                    QueueRing = 4096;
+std::array<QueueEvent, QueueRing>   g_queue_events {};
+std::atomic<uint64_t>               g_queue_next {0};
+uint64_t QueueNowNs() noexcept {
+	return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+	                                 std::chrono::steady_clock::now().time_since_epoch())
+	                                 .count());
+}
+
+// Every queue event from `from_ns` on, oldest first: what held the GPU during a slow wait.
+std::string QueueEventsSince(uint64_t wait_start_ns) {
+	const uint64_t from_ns = wait_start_ns - 100'000'000;
+	std::string text;
+	const uint64_t next  = g_queue_next.load(std::memory_order_acquire);
+	const uint64_t first = next > QueueRing ? next - QueueRing : 0;
+	uint64_t       begin = next;
+	while (begin > first && g_queue_events[(begin - 1) % QueueRing].ns.load(std::memory_order_relaxed) >= from_ns) {
+		begin--;
+	}
+	for (uint64_t i = next - begin > 600 ? next - 600 : begin; i < next; i++) {
+		const auto& e = g_queue_events[i % QueueRing];
+		const char*    w = e.what.load(std::memory_order_relaxed);
+		const uint64_t b = e.b.load();
+		const auto     ms = (static_cast<double>(e.ns.load()) - static_cast<double>(wait_start_ns)) / 1e6;
+		if ((b >> 63u) != 0) { // A recorded kind: a = value, b = reason << 16 | packet.
+			text += fmt::format(" | {:+.1f} {} {:x} {}/{} t{}", ms, w != nullptr ? w : "?", e.a.load(),
+			                    ReasonName(static_cast<Reason>((b >> 16u) & 0xffu)), OpName(b & 0xffffu), e.tid.load());
+		} else {
+			text += fmt::format(" | {:+.1f} {} {:x} {:x} t{}", ms, w != nullptr ? w : "?", e.a.load(), b, e.tid.load());
+		}
+	}
+	return text;
+}
+
+std::mutex                                  g_gpu_mutex;
+struct GpuRun {
+	uint64_t start, end, tick, upload;
+	uint32_t cause, draws, dispatches;
+	std::array<uint64_t, BufferShaderSlots> shaders;
+	bool operator<(const GpuRun& o) const { return start < o.start; }
+};
+std::array<GpuRun, 8192> g_gpu_runs {};
+uint64_t                                    g_gpu_next = 0;
+struct PendingWindow {
+	uint64_t    start;
+	uint64_t    end;
+	std::string label;
+};
+std::vector<PendingWindow> g_gpu_windows;
+
+void AddGpuWindow(uint64_t start, uint64_t end, std::string label) {
+	std::scoped_lock lock(g_gpu_mutex);
+	if (g_gpu_windows.size() < 32) {
+		g_gpu_windows.push_back({start, end, std::move(label)});
+	}
+}
+
+// Under g_gpu_mutex: the GPU runs overlapping [start - 100 ms, end], relative to start, and how
+// much of the wait itself the GPU spent on our buffers.
+std::string GpuRunsAround(const PendingWindow& w) {
+	std::vector<GpuRun> runs;
+	const uint64_t from  = w.start - 100'000'000;
+	const uint64_t first = g_gpu_next > g_gpu_runs.size() ? g_gpu_next - g_gpu_runs.size() : 0;
+	for (uint64_t i = first; i < g_gpu_next; i++) {
+		const auto& r = g_gpu_runs[i % g_gpu_runs.size()];
+		if (r.end >= from && r.start <= w.end) {
+			runs.push_back(r);
+		}
+	}
+	std::sort(runs.begin(), runs.end());
+	uint64_t busy = 0;
+	uint64_t cover = w.start;
+	for (const auto& r: runs) {
+		const uint64_t a = std::max(r.start, cover);
+		const uint64_t b = std::min(r.end, w.end);
+		if (b > a) {
+			busy += b - a;
+			cover = b;
+		}
+	}
+	std::string text = fmt::format("gpu-trace {}: GPU busy on our buffers {:.1f} of {:.1f} ms; runs (ms from wait start; tick packet/reason draws dispatches upload-KiB):",
+	                               w.label, static_cast<double>(busy) / 1e6,
+	                               static_cast<double>(w.end - w.start) / 1e6);
+	const size_t skip = runs.size() > 80 ? runs.size() - 80 : 0;
+	for (size_t i = skip; i < runs.size(); i++) {
+		const auto& r = runs[i];
+		text += fmt::format(" [{:+.1f},{:+.1f} #{} {}/{} d{} c{} u{}]",
+		                    (static_cast<double>(r.start) - static_cast<double>(w.start)) / 1e6,
+		                    (static_cast<double>(r.end) - static_cast<double>(w.start)) / 1e6, r.tick,
+		                    OpName(r.cause & 0xffffu), ReasonName(static_cast<Reason>((r.cause >> 16u) & 0xffu)),
+		                    r.draws, r.dispatches, r.upload >> 10u);
+		for (const uint64_t s: r.shaders) {
+			if (s != 0) {
+				text.insert(text.size() - 1, fmt::format(" {}{:x}", (s >> 63u) != 0 ? "cs" : "ps", s & ~(uint64_t {1} << 63u)));
+			}
+		}
+	}
+	return text + "\n";
+}
+
+// Any single wait of 20 ms or more, with the waiting thread and its stack (exe offsets, resolved
+// offline with the PDB by lab\pgo\resolve_slow_waits.py): one bench run names every stall.
+void ReportSlowWait(Kind kind, Reason reason, uint32_t pm4_op, uint64_t ns) noexcept {
+	static std::atomic<uint32_t> printed {0};
+	if (printed.fetch_add(1, std::memory_order_relaxed) >= 3000) {
+		return;
+	}
+	std::string text = fmt::format("slow-wait: {}/{}/{} {:.1f}ms t={:.3f}", KindName(kind), ReasonName(reason),
+	                               OpName(pm4_op), static_cast<double>(ns) / 1e6,
+	                               std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch())
+	                                   .count());
+#ifdef _WIN32
+	wchar_t* name = nullptr;
+	if (GetThreadDescription(GetCurrentThread(), &name) >= 0 && name != nullptr) {
+		std::string narrow;
+		for (const wchar_t* c = name; *c != 0 && narrow.size() < 40; c++) {
+			narrow += static_cast<char>(*c < 128 ? *c : '?');
+		}
+		text += " thread=" + narrow;
+		LocalFree(name);
+	}
+	void*          frames[24] {};
+	const auto     count = RtlCaptureStackBackTrace(2, 24, frames, nullptr);
+	const auto     base  = reinterpret_cast<uintptr_t>(GetModuleHandleW(nullptr));
+	text += " stack:";
+	for (unsigned i = 0; i < count; i++) {
+		const auto a = reinterpret_cast<uintptr_t>(frames[i]);
+		text += a >= base && a - base < 0x10000000u ? fmt::format(" +{:x}", a - base) : std::string(" ?");
+	}
+#endif
+	if (kind == Kind::FullDrain || kind == Kind::TickWait || kind == Kind::PriorityWait) {
+		Log::WriteToConsoleAndLog(text + "\n");
+		text = "queue-trace (ms from wait start, from -100; what a b thread):" + QueueEventsSince(QueueNowNs() - ns);
+		AddGpuWindow(QueueNowNs() - ns, QueueNowNs(),
+		             fmt::format("{} {:.1f}ms t={:.3f}", KindName(kind), static_cast<double>(ns) / 1e6,
+		                         std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count()));
+	}
+	text += "\n";
+	Log::WriteToConsoleAndLog(text);
+}
+} // namespace
+
+void TraceQueue(const char* what, uint64_t a, uint64_t b) noexcept {
+	const uint64_t slot = g_queue_next.fetch_add(1, std::memory_order_acq_rel);
+	auto& s = g_queue_events[slot % QueueRing];
+	s.ns.store(QueueNowNs(), std::memory_order_relaxed);
+	s.what.store(what, std::memory_order_relaxed);
+	s.a.store(a, std::memory_order_relaxed);
+	s.b.store(b, std::memory_order_relaxed);
+#ifdef _WIN32
+	s.tid.store(GetCurrentThreadId(), std::memory_order_relaxed);
+#endif
+}
+
+void TraceGpuRun(uint64_t start_ns, uint64_t end_ns, uint64_t tick, uint32_t cause, uint32_t draws,
+                 uint32_t dispatches, uint64_t upload_bytes, const uint64_t* shaders) noexcept {
+	std::vector<std::string> ready;
+	{
+		std::scoped_lock lock(g_gpu_mutex);
+		auto& run = g_gpu_runs[g_gpu_next++ % g_gpu_runs.size()];
+		run       = {start_ns, end_ns, tick, upload_bytes, cause, draws, dispatches, {}};
+		if (shaders != nullptr) {
+			std::copy_n(shaders, BufferShaderSlots, run.shaders.begin());
+		}
+		// A window is printed once runs past its end (+300 ms) have been read: its own are in.
+		for (size_t i = 0; i < g_gpu_windows.size();) {
+			if (start_ns > g_gpu_windows[i].end + 300'000'000) {
+				ready.push_back(GpuRunsAround(g_gpu_windows[i]));
+				g_gpu_windows.erase(g_gpu_windows.begin() + static_cast<ptrdiff_t>(i));
+			} else {
+				i++;
+			}
+		}
+	}
+	for (const auto& text: ready) {
+		Log::WriteToConsoleAndLog(text);
+	}
 }
 
 #ifdef _WIN32
@@ -840,6 +1041,9 @@ void FrameLogZones(uint64_t frame, const ZoneSample* samples, size_t count) noex
 	}
 	for (size_t i = 0; i < count; i++) {
 		sums[{static_cast<uint32_t>(samples[i].zone), samples[i].key}] += samples[i].ns;
+		if (samples[i].zone == Zone::BufferCopy && IsBufferCopyUploadSubKey(samples[i].key)) {
+			sums[{static_cast<uint32_t>(Zone::BufferCopy), BufferCopyUploadTotalKey}] += samples[i].ns;
+		}
 	}
 }
 
@@ -851,18 +1055,42 @@ void Record(Kind kind, Reason reason, uint32_t pm4_op, uint64_t value) noexcept 
 			g_frame_log_other_wait.fetch_add(value, std::memory_order_relaxed);
 		}
 	}
+	if (value >= 20'000'000 &&
+	    (kind == Kind::FullDrain || kind == Kind::TickWait || kind == Kind::PriorityWait || kind == Kind::BlockedPoll ||
+	     kind == Kind::Submit || kind == Kind::QueueLockWait || kind == Kind::ShaderCompile ||
+	     kind == Kind::PipelineCreate || kind == Kind::GpuThreadIdle)) [[unlikely]] {
+		ReportSlowWait(kind, reason, pm4_op, value);
+	}
+	// Stall recorder: game-side events and every GPU wait of 1 ms or more go into the queue ring.
+	const bool wait = kind == Kind::FullDrain || kind == Kind::TickWait || kind == Kind::PriorityWait ||
+	                  kind == Kind::BlockedPoll;
+	if ((wait && value >= 1'000'000) || kind == Kind::Readback || kind == Kind::OcclusionQuery ||
+	    kind == Kind::OcclusionPredicate || kind == Kind::GpuTimestamp || kind == Kind::ShaderCompile ||
+	    kind == Kind::PipelineCreate || kind == Kind::StaleRead || kind == Kind::IndirectArgsGpu ||
+	    kind == Kind::DccGpuCheck) {
+		TraceQueue(KindName(kind), value,
+		           (uint64_t {1} << 63u) | (static_cast<uint64_t>(reason) << 16u) | (pm4_op & 0xffffu));
+	}
 	auto& cell = g_cells[Index(kind, reason, pm4_op)];
 	cell.count.fetch_add(1, std::memory_order_relaxed);
 	cell.value.fetch_add(value, std::memory_order_relaxed);
 	auto& frame = g_frame_cells[static_cast<size_t>(kind)];
 	frame.count.fetch_add(1, std::memory_order_relaxed);
 	frame.value.fetch_add(value, std::memory_order_relaxed);
+	if ((kind == Kind::FullDrain || kind == Kind::TickWait || kind == Kind::PriorityWait || kind == Kind::BlockedPoll ||
+	     kind == Kind::Submit || kind == Kind::ShaderCompile || kind == Kind::PipelineCreate) &&
+	    value > g_frame_worst_ns.load(std::memory_order_relaxed)) {
+		g_frame_worst_ns.store(value, std::memory_order_relaxed);
+		g_frame_worst_tag.store((static_cast<uint64_t>(kind) << 48u) | (static_cast<uint64_t>(reason) << 32u) | pm4_op,
+		                        std::memory_order_relaxed);
+	}
 }
 
 void RecordFaultSite(uint64_t pc, uint64_t address, bool write, uint64_t ns) noexcept {
 	if (!Enabled()) {
 		return;
 	}
+	TraceQueue(write ? "fault-write" : "fault-read", address, ns);
 	const auto key = (pc & ~(uint64_t {1} << 63u)) | (write ? uint64_t {1} << 63u : 0);
 	GpuWrite   writer;
 	if (!write) {
@@ -927,6 +1155,11 @@ void RecordZones(const ZoneSample* samples, size_t count) noexcept {
 		cell.count++;
 		cell.ns += samples[i].ns;
 		cell.pixels += samples[i].pixels;
+		if (samples[i].zone == Zone::BufferCopy && IsBufferCopyUploadSubKey(samples[i].key)) {
+			auto& total = g_zones[{Zone::BufferCopy, BufferCopyUploadTotalKey}];
+			total.count++;
+			total.ns += samples[i].ns;
+		}
 	}
 }
 
@@ -941,6 +1174,11 @@ void RecordSampledZoneFrame(const ZoneSample* samples, size_t count, uint64_t fr
 		cell.count++;
 		cell.ns += samples[i].ns;
 		cell.pixels += samples[i].pixels;
+		if (samples[i].zone == Zone::BufferCopy && IsBufferCopyUploadSubKey(samples[i].key)) {
+			auto& total = g_zones[{Zone::BufferCopy, BufferCopyUploadTotalKey}];
+			total.count++;
+			total.ns += samples[i].ns;
+		}
 	}
 	g_zone_sample_totals.sampled_frames++;
 	g_zone_sample_totals.frame_gpu_ns += frame_gpu_ns;
@@ -968,6 +1206,26 @@ void ReportHitch(int64_t ms) noexcept {
 		counts[kind] = g_frame_cells[kind].count.exchange(0, std::memory_order_relaxed);
 		values[kind] = g_frame_cells[kind].value.exchange(0, std::memory_order_relaxed);
 	}
+	const uint64_t worst_ns  = g_frame_worst_ns.exchange(0, std::memory_order_relaxed);
+	const uint64_t worst_tag = g_frame_worst_tag.load(std::memory_order_relaxed);
+	// This frame's work, to compare hitch frames with normal ones.
+	using Common::DebugCounters::Counter;
+	static constexpr std::array<Counter, 7> FrameCounters {Counter::Draws, Counter::Dispatches, Counter::GpuFaults,
+	                                                       Counter::BufferUploadBytes, Counter::TextureUploadBytes,
+	                                                       Counter::ShadersCompiled, Counter::PipelinesCreated};
+	static std::array<uint64_t, 7> last {};
+	std::array<uint64_t, 7>        delta {};
+	for (size_t i = 0; i < FrameCounters.size(); i++) {
+		const uint64_t now = Common::DebugCounters::Get(FrameCounters[i]);
+		delta[i]           = now - last[i];
+		last[i]            = now;
+	}
+	// Median of recent frames' draws, dispatches and upload bytes, for scale.
+	static std::array<uint64_t, 4> typical {};
+	for (size_t i = 0; i < 4; i++) {
+		const uint64_t v = delta[i == 2 ? 3 : i == 3 ? 4 : i];
+		typical[i]       = ms < 50 ? (typical[i] * 15 + v) / 16 : typical[i];
+	}
 	if (ms < HitchMs || printed >= MaxHitchLines) {
 		return;
 	}
@@ -985,6 +1243,15 @@ void ReportHitch(int64_t ms) noexcept {
 			text += fmt::format(" {} n={} {:.1f}MiB", KindName(k), counts[kind],
 			                    static_cast<double>(values[kind]) / (1024.0 * 1024.0));
 		}
+	}
+	text += fmt::format(" | frame draws={} (usual {}) dispatches={} (usual {}) faults={} buf-up={}KiB (usual {}) "
+	                    "tex-up={}KiB (usual {}) shaders={} pipelines={}",
+	                    delta[0], typical[0], delta[1], typical[1], delta[2], delta[3] / 1024, typical[2] / 1024,
+	                    delta[4] / 1024, typical[3] / 1024, delta[5], delta[6]);
+	if (worst_ns != 0) {
+		text += fmt::format(" worst={}/{}/{} {:.1f}ms", KindName(static_cast<Kind>(worst_tag >> 48u)),
+		                    ReasonName(static_cast<Reason>((worst_tag >> 32u) & 0xFFu)),
+		                    OpName(static_cast<uint32_t>(worst_tag & 0xFFFFFFFFu)), static_cast<double>(worst_ns) / 1e6);
 	}
 	text += fmt::format(" t={:.3f}\n", std::chrono::duration<double>(
 	                                      std::chrono::steady_clock::now().time_since_epoch())
@@ -1133,6 +1400,7 @@ void NoteQueueReadFault(uint64_t vaddr) noexcept {
 }
 
 void NoteWindowFocus(bool focused) noexcept {
+	CoreGuardNoteWindowFocus(focused);
 	if (!focused) {
 		int64_t expected = 0;
 		g_unfocused_since.compare_exchange_strong(expected, SteadyNs());
@@ -1144,16 +1412,21 @@ void NoteWindowFocus(bool focused) noexcept {
 }
 
 void CountFrame(bool new_frame) noexcept {
+	if (new_frame) {
+		CoreGuardNoteFrame();
+	}
 	if (!Enabled()) {
 		return;
 	}
 	g_presents.fetch_add(1, std::memory_order_relaxed);
+	TraceQueue(new_frame ? "frame" : "frame-repeat");
 	if (new_frame) {
 		g_frames.fetch_add(1, std::memory_order_relaxed);
 		// KYTY_DEBUG_AB with KYTY_DEBUG_AB_OFF_FILE: one line a frame (time, 1 on / 0 off) for
 		// run\ab-summary.ps1, without the whole timeline.
 		static const bool ab_frames = std::getenv("KYTY_DEBUG_AB") != nullptr &&
-		                              std::getenv("KYTY_DEBUG_AB_OFF_FILE") != nullptr;
+		                              (std::getenv("KYTY_DEBUG_AB_OFF_FILE") != nullptr ||
+		                               std::getenv("KYTY_DEBUG_AB_SECONDS") != nullptr);
 		if (ab_frames) {
 			std::printf("ab frame %" PRIu64 " %d\n", TimelineNow(), AbFeatureOff() ? 0 : 1);
 		}

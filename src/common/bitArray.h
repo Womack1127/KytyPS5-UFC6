@@ -188,6 +188,28 @@ public:
 		return combined != 0;
 	}
 
+	// Whether every bit of [start, end) is set; false for an empty or invalid range.
+	[[nodiscard]] constexpr bool AllInRange(size_t start, size_t end) const {
+		if (start >= end || end > N) {
+			return false;
+		}
+		const auto first_word = start / BITS_PER_WORD;
+		const auto last_word  = (end - 1) / BITS_PER_WORD;
+		for (auto word = first_word; word <= last_word; word++) {
+			auto mask = ~uint64_t {0};
+			if (word == first_word) {
+				mask &= ~uint64_t {0} << (start % BITS_PER_WORD);
+			}
+			if (word == last_word) {
+				mask &= ~uint64_t {0} >> (BITS_PER_WORD - 1 - (end - 1) % BITS_PER_WORD);
+			}
+			if ((m_data[word] & mask) != mask) {
+				return false;
+			}
+		}
+		return true;
+	}
+
 	[[nodiscard]] constexpr uint64_t Word(size_t index) const { return m_data[index]; }
 
 	// Splits the bits into 64 equal slices; bit s of the result is set when any bit of slice s

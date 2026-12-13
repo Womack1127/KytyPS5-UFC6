@@ -1,3 +1,4 @@
+#include "graphics/host_gpu/renderer/hitStats.h"
 #include "graphics/host_gpu/renderer/cache/textureCache.h"
 
 #include "common/alignment.h"
@@ -38,6 +39,7 @@
 #include <memory>
 #include <mutex>
 #include <span>
+#include <string_view>
 #include <tuple>
 #include <unordered_set>
 #include <vulkan/vulkan_format_traits.hpp>
@@ -322,6 +324,124 @@ bool GpuWriteRangesEnabled() {
 bool GpuWriteRangesOff() {
 	static FileSwitch off(KYTY_GETENV("KYTY_GPU_WRITE_RANGES_OFF_FILE"), "gpu-write-ranges");
 	return off.Exists();
+}
+
+// KYTY_IMAGE_REFRESH_NARROW=1: extends UploadImageRanges to 2D Standard64KB/Standard4KB/Standard256B
+// images (1-16 B elements, block-independent swizzle) and even block rows of 8/16 B
+// RenderTarget64KB/Depth64KB images. KYTY_VERIFY_IMAGE_REFRESH_NARROW=1 also runs the full reload
+// and compares the resulting image bytes.
+bool ImageRefreshNarrowEnabled() noexcept {
+	static const bool enabled = [] {
+		const char* text = KYTY_GETENV("KYTY_IMAGE_REFRESH_NARROW");
+		return text != nullptr && std::strcmp(text, "1") == 0;
+	}();
+	return enabled;
+}
+
+bool VerifyImageRefreshNarrowEnabled() noexcept {
+	static const bool enabled = [] {
+		const char* text = KYTY_GETENV("KYTY_VERIFY_IMAGE_REFRESH_NARROW");
+		return text != nullptr && std::strcmp(text, "1") == 0;
+	}();
+	return enabled;
+}
+
+// KYTY_DEBUG_REFRESH_STATS=1: prints every 5 s image reloads grouped by (address, cause, next use),
+// comparing bytes written against bytes reloaded and counting full reloads avoided by
+// KYTY_IMAGE_REFRESH_NARROW.
+bool DebugRefreshStatsEnabled() noexcept {
+	static const bool enabled = [] {
+		const char* text = KYTY_GETENV("KYTY_DEBUG_REFRESH_STATS");
+		return text != nullptr && std::strcmp(text, "1") == 0;
+	}();
+	return enabled;
+}
+
+struct RefreshStatsEntry {
+	uint64_t reloads        = 0;
+	uint64_t avoided        = 0;
+	uint64_t bytes_written  = 0;
+	uint64_t bytes_reloaded = 0;
+	uint64_t image_size     = 0;
+	uint32_t width          = 0;
+	uint32_t height         = 0;
+	uint32_t guest_format   = 0;
+	uint32_t tile_mode      = 0;
+};
+
+void RecordRefreshStats(const Image& image, const char* cause, const char* via,
+                        uint64_t bytes_written, uint64_t bytes_reloaded, bool avoided) {
+	using Key = std::tuple<uint64_t, std::string_view, std::string_view>;
+	static std::mutex                              mutex;
+	static std::map<Key, RefreshStatsEntry>        entries;
+	static uint64_t                                total_avoided = 0;
+	static uint64_t                                last_frames   = 0;
+	static std::chrono::steady_clock::time_point   next_print {};
+	const auto& info = image.info;
+	std::scoped_lock lock {mutex};
+	auto& entry = entries[{info.data.address, std::string_view {cause}, std::string_view {via}}];
+	entry.reloads++;
+	if (avoided) {
+		entry.avoided++;
+		total_avoided++;
+	}
+	entry.bytes_written += bytes_written;
+	entry.bytes_reloaded += bytes_reloaded;
+	entry.image_size   = info.data.size;
+	entry.width        = info.extent.width;
+	entry.height       = info.extent.height;
+	entry.guest_format = static_cast<uint32_t>(info.guest_format);
+	entry.tile_mode    = static_cast<uint32_t>(info.tile_mode);
+
+	const auto now = std::chrono::steady_clock::now();
+	if (next_print == std::chrono::steady_clock::time_point {}) {
+		next_print  = now + std::chrono::seconds(5);
+		last_frames = DrainStats::FrameCount();
+		return;
+	}
+	if (now < next_print) {
+		return;
+	}
+	next_print = now + std::chrono::seconds(5);
+	const uint64_t cur_frames   = DrainStats::FrameCount();
+	const uint64_t frame_delta  = cur_frames > last_frames ? cur_frames - last_frames : 1u;
+	last_frames                 = cur_frames;
+	uint64_t win_reloads        = 0;
+	uint64_t win_avoided        = 0;
+	uint64_t win_written        = 0;
+	uint64_t win_reloaded       = 0;
+	std::vector<std::pair<Key, RefreshStatsEntry>> rows;
+	rows.reserve(entries.size());
+	for (const auto& [k, v]: entries) {
+		win_reloads += v.reloads;
+		win_avoided += v.avoided;
+		win_written += v.bytes_written;
+		win_reloaded += v.bytes_reloaded;
+		rows.emplace_back(k, v);
+	}
+	std::sort(rows.begin(), rows.end(), [](const auto& a, const auto& b) {
+		if (a.second.bytes_reloaded != b.second.bytes_reloaded) {
+			return a.second.bytes_reloaded > b.second.bytes_reloaded;
+		}
+		return a.second.reloads > b.second.reloads;
+	});
+	std::printf("refresh-stats (5s, %" PRIu64 " frames): reloads=%" PRIu64 " avoided=%" PRIu64
+	            " (total_avoided=%" PRIu64 ") written=%" PRIu64 "KB reloaded=%" PRIu64 "KB\n",
+	            frame_delta, win_reloads, win_avoided, total_avoided, win_written / 1024u,
+	            win_reloaded / 1024u);
+	for (size_t i = 0; i < rows.size() && i < 20u; ++i) {
+		const auto& [k, v] = rows[i];
+		std::printf("  refresh-stat 0x%016" PRIx64 " %ux%u fmt=%u tile=%u img=%" PRIu64 "KB"
+		            " cause=%.*s via=%.*s n=%" PRIu64 " avoided=%" PRIu64
+		            " written=%" PRIu64 "KB reloaded=%" PRIu64 "KB\n",
+		            std::get<0>(k), v.width, v.height, v.guest_format, v.tile_mode,
+		            v.image_size / 1024u, static_cast<int>(std::get<1>(k).size()),
+		            std::get<1>(k).data(), static_cast<int>(std::get<2>(k).size()),
+		            std::get<2>(k).data(), v.reloads, v.avoided, v.bytes_written / 1024u,
+		            v.bytes_reloaded / 1024u);
+	}
+	std::fflush(stdout);
+	entries.clear();
 }
 
 // KYTY_GPU_DIRTY_TRACK=1: compute shaders mark the DWORDs their storage-buffer stores write in a
@@ -1911,7 +2031,7 @@ void TextureCache::UploadImage(Image& image, Buffer& source, uint64_t source_off
 // in-block swizzle uses only the texel's position in its block for 1-4 byte elements; 8 and 16 byte
 // elements XOR in the block row's parity) and its own copy. A block the ranges cover only in part is
 // taken whole from the buffer, as the whole upload took every block.
-bool TextureCache::UploadImageRanges(Image& image) {
+bool TextureCache::UploadImageRanges(Image& image, RangeUploadInfo* out_info) {
 	const auto& info    = image.info;
 	const auto& backing = image.backing;
 	if (image.depth_id || info.IsVolume() || !info.IsTiled() || info.resources.levels != 1 ||
@@ -1934,14 +2054,23 @@ bool TextureCache::UploadImageRanges(Image& image) {
 	}
 	const auto&     whole = transfer.tiles[0];
 	TileBlockLayout block {};
-	if ((whole.family != TileBlockFamily::RenderTarget64KB &&
-	     whole.family != TileBlockFamily::Depth64KB) ||
+	const bool is_rt_or_depth = whole.family == TileBlockFamily::RenderTarget64KB ||
+	                            whole.family == TileBlockFamily::Depth64KB;
+	const bool is_standard = whole.family == TileBlockFamily::Standard64KB ||
+	                         whole.family == TileBlockFamily::Standard4KB ||
+	                         whole.family == TileBlockFamily::Standard256B;
+	const bool narrow_on = ImageRefreshNarrowEnabled();
+	const bool family_ok = is_rt_or_depth || (narrow_on && is_standard);
+	const bool elem_ok   = std::has_single_bit(whole.bytes_per_element) &&
+	                       (whole.bytes_per_element <= 4 ||
+	                        (narrow_on && whole.bytes_per_element <= 16));
+	if (!family_ok || !elem_ok ||
 	    whole.tail || whole.depth != 1 || whole.surface_z != 0 || whole.tiled_offset != 0 ||
-	    whole.bytes_per_element > 4 ||
 	    !TileGetBlockLayout(whole.family, whole.bytes_per_element, block) ||
 	    block.block_width == 0 || block.block_height == 0 || block.block_depth != 1) {
 		return false;
 	}
+	const bool needs_even_row = is_rt_or_depth && whole.bytes_per_element > 4;
 	const uint64_t block_bytes = block.block_size;
 	const uint64_t columns     = (whole.tiled_width + block.block_width - 1u) / block.block_width;
 	const uint64_t rows        = (whole.tiled_height + block.block_height - 1u) / block.block_height;
@@ -1982,6 +2111,9 @@ bool TextureCache::UploadImageRanges(Image& image) {
 			const uint64_t c0   = at % columns;
 			const uint64_t c1   = std::min<uint64_t>(columns, c0 + (last - at));
 			at += c1 - c0;
+			if (needs_even_row && (row & 1u) != 0) {
+				return false;
+			}
 			const uint64_t x0 = c0 * block.block_width;
 			const uint64_t y0 = row * block.block_height;
 			if (x0 >= whole.width || y0 >= whole.height) {
@@ -2026,8 +2158,114 @@ bool TextureCache::UploadImageRanges(Image& image) {
 		copy.bufferOffset += linear.offset;
 	}
 	image.Upload(copies, linear.buffer, linear.offset, linear.size, linear.capacity, true);
+	if (out_info != nullptr) {
+		out_info->uploaded_bytes    = written_blocks * block_bytes;
+		out_info->bytes_per_element = whole.bytes_per_element;
+		out_info->aspect            = transfer.regions[0].imageSubresource.aspectMask;
+		out_info->narrowed_by_new   = !is_rt_or_depth || whole.bytes_per_element > 4;
+		if (out_info->narrowed_by_new && VerifyImageRefreshNarrowEnabled()) {
+			out_info->written_copies = copies;
+		}
+	}
 	DebugRefresh(image, "upload-ranges", info.data.address + span_begin, written_blocks * block_bytes);
 	return true;
+}
+
+void TextureCache::VerifyNarrowRefresh(Image& image, const RangeUploadInfo& range_info) {
+	const auto&    info         = image.info;
+	const uint32_t host_bpe     = vk::blockSize(image.backing.format);
+	const uint64_t linear_bytes = uint64_t {info.extent.width} * info.extent.height * host_bpe;
+	if (host_bpe == 0 || linear_bytes == 0) {
+		return;
+	}
+	vk::BufferImageCopy full_copy {};
+	full_copy.bufferOffset      = 0;
+	full_copy.bufferRowLength   = info.extent.width;
+	full_copy.bufferImageHeight = info.extent.height;
+	full_copy.imageSubresource  = {range_info.aspect, 0, 0, 1};
+	full_copy.imageOffset       = vk::Offset3D {0, 0, 0};
+	full_copy.imageExtent       = vk::Extent3D {info.extent.width, info.extent.height, 1};
+
+	Buffer narrow_buf(m_graphics, m_scheduler, MemoryUsage::Download, 0,
+	                  vk::BufferUsageFlagBits::eTransferDst, linear_bytes);
+	image.Download(std::span(&full_copy, 1), narrow_buf.Handle(), 0, linear_bytes, narrow_buf.Size());
+
+	const auto [source, source_offset] =
+	    m_buffer_cache.ObtainBufferForImage(info.data.address, info.data.size);
+	if (source == nullptr) {
+		EXIT("TextureCache: failed to obtain image upload source\n");
+	}
+	UploadImage(image, *source, source_offset);
+
+	Buffer full_buf(m_graphics, m_scheduler, MemoryUsage::Download, 0,
+	                vk::BufferUsageFlagBits::eTransferDst, linear_bytes);
+	image.Download(std::span(&full_copy, 1), full_buf.Handle(), 0, linear_bytes, full_buf.Size());
+	m_scheduler.FlushAndWait();
+	narrow_buf.Invalidate(0, linear_bytes);
+	full_buf.Invalidate(0, linear_bytes);
+
+	const auto* a = narrow_buf.Mapped().data();
+	const auto* b = full_buf.Mapped().data();
+	static uint64_t                              checked     = 0;
+	static uint64_t                              differences = 0;
+	static std::chrono::steady_clock::time_point next_print {};
+	checked++;
+	if (std::memcmp(a, b, static_cast<size_t>(linear_bytes)) != 0) {
+		differences++;
+		if (differences <= 20u) {
+			uint64_t diff_written   = 0;
+			uint64_t diff_unwritten = 0;
+			uint32_t first_x        = 0;
+			uint32_t first_y        = 0;
+			bool     have_first     = false;
+			const auto in_written   = [&](uint32_t x, uint32_t y) {
+				for (const auto& c: range_info.written_copies) {
+					if (x >= static_cast<uint32_t>(c.imageOffset.x) &&
+					    x < static_cast<uint32_t>(c.imageOffset.x) + c.imageExtent.width &&
+					    y >= static_cast<uint32_t>(c.imageOffset.y) &&
+					    y < static_cast<uint32_t>(c.imageOffset.y) + c.imageExtent.height) {
+						return true;
+					}
+				}
+				return false;
+			};
+			for (uint32_t y = 0; y < info.extent.height; ++y) {
+				const uint64_t row_off = uint64_t {y} * info.extent.width * host_bpe;
+				if (std::memcmp(a + row_off, b + row_off,
+				                static_cast<size_t>(info.extent.width) * host_bpe) == 0) {
+					continue;
+				}
+				for (uint32_t x = 0; x < info.extent.width; ++x) {
+					const uint64_t off = row_off + uint64_t {x} * host_bpe;
+					if (std::memcmp(a + off, b + off, host_bpe) != 0) {
+						if (!have_first) {
+							first_x    = x;
+							first_y    = y;
+							have_first = true;
+						}
+						(in_written(x, y) ? diff_written : diff_unwritten)++;
+					}
+				}
+			}
+			std::printf("image-refresh-narrow verify diff #%" PRIu64 ": 0x%016" PRIx64 " size=0x%" PRIx64
+			            " %ux%u fmt=%u tile=%u via=%s diff_written=%" PRIu64 " diff_unwritten=%" PRIu64
+			            " first=(%u,%u)\n",
+			            differences, info.data.address, info.data.size, info.extent.width,
+			            info.extent.height, static_cast<uint32_t>(info.guest_format),
+			            static_cast<uint32_t>(info.tile_mode), t_refresh_via, diff_written,
+			            diff_unwritten, first_x, first_y);
+			std::fflush(stdout);
+		}
+	}
+	const auto now = std::chrono::steady_clock::now();
+	if (next_print == std::chrono::steady_clock::time_point {}) {
+		next_print = now + std::chrono::seconds(5);
+	} else if (now >= next_print) {
+		next_print = now + std::chrono::seconds(5);
+		std::printf("image-refresh-narrow verify: %" PRIu64 " checked, %" PRIu64 " differences\n",
+		            checked, differences);
+		std::fflush(stdout);
+	}
 }
 
 bool TextureCache::DirtyTarget(Image& image) {
@@ -2229,17 +2467,49 @@ void TextureCache::InitializeImage(ImageId id) {
 		RecordImageUpload(image.info.data.address, image.info.data.size, image.info.extent.width,
 		                  image.info.extent.height, static_cast<uint32_t>(image.info.guest_format),
 		                  static_cast<uint32_t>(image.info.tile_mode), image.IsBufferModified());
+		const bool refresh_stats = DebugRefreshStatsEnabled();
+		const char* stats_cause  = nullptr;
+		uint64_t    stats_written = 0;
+		if (refresh_stats) [[unlikely]] {
+			if (image.IsCpuDirty()) {
+				stats_cause   = "cpu-write";
+				stats_written = image.info.data.size;
+			} else if (image.IsBufferTrackedOnly()) {
+				stats_cause   = "gpu-buffer-tracked";
+				stats_written = image.info.data.size;
+			} else if (!image.BufferModifiedRanges().empty()) {
+				stats_cause = "gpu-buffer-range";
+				for (const auto& r: image.BufferModifiedRanges()) {
+					stats_written += r.size;
+				}
+			} else {
+				stats_cause   = "gpu-buffer-whole";
+				stats_written = image.info.data.size;
+			}
+		}
+		uint64_t stats_reloaded = image.info.data.size;
+		bool     stats_avoided  = false;
 		// Only DWORDs the GPU marked are newer in the buffer: copy those (KYTY_GPU_DIRTY_TRACK).
 		const bool tracked = image.IsBufferTracked() && !image.IsCpuDirty();
-		if (!(tracked && image.IsBufferTrackedOnly() && RefreshTracked(image))) {
+		if (tracked && image.IsBufferTrackedOnly() && RefreshTracked(image)) {
+			stats_reloaded = 0;
+		} else {
+			RangeUploadInfo range_info {};
+			const bool allow_ranges =
+			    (GpuWriteRangesEnabled() && !GpuWriteRangesOff()) || ImageRefreshNarrowEnabled();
 			bool ranges = !image.IsCpuDirty() && !image.BufferModifiedRanges().empty() &&
-			              GpuWriteRangesEnabled() && !GpuWriteRangesOff() &&
-			              UploadImageRanges(image);
+			              allow_ranges && UploadImageRanges(image, &range_info);
+			if (ranges && range_info.narrowed_by_new && VerifyImageRefreshNarrowEnabled()) [[unlikely]] {
+				VerifyNarrowRefresh(image, range_info);
+			}
 			// Ranges and marks: the marks outside the ranges are copied too, or all is uploaded.
 			if (ranges && tracked && !RefreshTracked(image)) {
 				ranges = false;
 			}
-			if (!ranges) {
+			if (ranges) {
+				stats_reloaded = range_info.uploaded_bytes;
+				stats_avoided  = range_info.narrowed_by_new;
+			} else {
 				const auto [source, source_offset] =
 				    m_buffer_cache.ObtainBufferForImage(image.info.data.address, image.info.data.size);
 				if (source == nullptr) {
@@ -2250,6 +2520,10 @@ void TextureCache::InitializeImage(ImageId id) {
 					g_dirty_stats.big_uploads++;
 				}
 			}
+		}
+		if (refresh_stats) [[unlikely]] {
+			RecordRefreshStats(image, stats_cause, t_refresh_via, stats_written, stats_reloaded,
+			                   stats_avoided);
 		}
 		if (save_cpu_snapshot && !image.IsGpuModified() && !image.IsBufferModified()) {
 			image.CpuUploadSnapshot().assign(dedup_probe.begin(), dedup_probe.end());
@@ -2728,6 +3002,11 @@ void TextureCache::MarkDccSlicesChecked(uint64_t address, uint64_t slice_size, u
 	for (uint32_t slice = 0; slice < count; slice++) {
 		m_dcc_checked[address + slice_size * slice] = {slice_size, code_mask};
 	}
+	m_dcc_checked_begin.store(std::min(m_dcc_checked_begin.load(std::memory_order_relaxed), address),
+	                          std::memory_order_release);
+	m_dcc_checked_end.store(std::max(m_dcc_checked_end.load(std::memory_order_relaxed),
+	                                 address + slice_size * count),
+	                        std::memory_order_release);
 	m_dcc_checked_generation.fetch_add(1, std::memory_order_release);
 }
 
@@ -2741,6 +3020,12 @@ void TextureCache::OnBufferGpuWrite(uint64_t address, uint64_t size) {
 			m_buffer_write_pages[page] = stamp;
 		}
 	}
+	if (address >= m_dcc_checked_end.load(std::memory_order_acquire) ||
+	    address + size <= m_dcc_checked_begin.load(std::memory_order_acquire)) {
+		HitStats::Add(HitStats::DccEmpty);
+		return;
+	}
+	HitStats::Add(HitStats::DccLock);
 	std::scoped_lock lock {m_dcc_checked_mutex};
 	if (m_dcc_checked.empty() || size == 0) {
 		return;
@@ -2755,6 +3040,10 @@ void TextureCache::OnBufferGpuWrite(uint64_t address, uint64_t size) {
 	while (entry != m_dcc_checked.end() && entry->first < address + size) {
 		entry = m_dcc_checked.erase(entry);
 		m_dcc_checked_generation.fetch_add(1, std::memory_order_release);
+	}
+	if (m_dcc_checked.empty()) {
+		m_dcc_checked_begin.store(UINT64_MAX, std::memory_order_release);
+		m_dcc_checked_end.store(0, std::memory_order_release);
 	}
 }
 
@@ -4924,8 +5213,54 @@ void TextureCache::InvalidateMemoryFromGPU(uint64_t address, uint64_t size,
 	if (!GuestRange {address, size}.Valid()) {
 		return;
 	}
+	// KYTY_GPU_MARK_SKIP=2: a write changes only images that start at its address (see marks
+	// below). That none does stays true until an image over the address's region is registered, so
+	// it is remembered per address. KYTY_VERIFY_GPU_MARK_SKIP=1 searches anyway.
+	struct NoImage {
+		uint64_t address    = 0;
+		uint64_t generation = 0;
+	};
+	thread_local std::array<NoImage, 4096> no_images {};
+	static const bool remember = [] {
+		const char* text = KYTY_GETENV("KYTY_GPU_MARK_SKIP");
+		return text != nullptr && std::strcmp(text, "2") == 0;
+	}();
+	static const bool verify = KYTY_GETENV("KYTY_VERIFY_GPU_MARK_SKIP") != nullptr;
+	auto&      none = no_images[(address * 0x9e3779b97f4a7c15ull) >> 52u];
+	const bool known_none =
+	    remember && none.address == address && none.generation == RangeGeneration({address, 1});
+	if (known_none && !verify) {
+		HitStats::Add(HitStats::ImageNone);
+		return;
+	}
+	HitStats::Add(HitStats::ImageSearch);
 	std::scoped_lock lock {m_lock};
 	const auto images = FindImagesInRegion(address, size, true);
+	if (remember) {
+		bool found = false;
+		for (const auto id: images) {
+			found = found || m_slot_images[id].info.data.address == address;
+		}
+		if (verify) [[unlikely]] {
+			static uint64_t checked = 0;
+			static uint64_t differ  = 0;
+			checked += known_none ? 1u : 0u;
+			if (known_none && found) {
+				differ++;
+				std::printf("gpu-write-image verify diff #%" PRIu64 ": 0x%" PRIx64 "+0x%" PRIx64 "\n",
+				            differ, address, size);
+			}
+			if (known_none && checked % 50000u == 0) {
+				std::printf("gpu-write-image verify: %" PRIu64 " checked, %" PRIu64 " differences\n",
+				            checked, differ);
+				std::fflush(stdout);
+			}
+		}
+		if (!found) {
+			none = {address, RangeGeneration({address, 1})};
+			return;
+		}
+	}
 	// A shader writing exactly one image's range as a buffer (Sky Garden writes several tiled
 	// render-target surfaces so, each a few times a frame) changes that image and those inside
 	// the range. An image the range only partly overlaps is another surface using the memory at
@@ -5025,7 +5360,7 @@ void TextureCache::InvalidateMemoryFromGPU(uint64_t address, uint64_t size,
 		if (image.IsGpuModified()) {
 			image.ClearGpuModified();
 		}
-		if (GpuWriteRangesEnabled()) {
+		if (GpuWriteRangesEnabled() || ImageRefreshNarrowEnabled()) {
 			image.MarkBufferModifiedRange(address, std::min(address + size, image.info.data.End()));
 		} else {
 			image.MarkBufferModified();

@@ -1,3 +1,5 @@
+#include "graphics/host_gpu/renderer/hitStats.h"
+#include "graphics/host_gpu/renderer/passCensus.h"
 #include "graphics/host_gpu/renderer/cache/bufferCache.h"
 
 #include "common/alignment.h"
@@ -275,6 +277,7 @@ void BufferCache::WriteDataBuffer(Buffer& buffer, uint64_t address, const void* 
 		const auto offset = m_staging_buffer.Copy(bytes, chunk, 4);
 		const auto destination_offset = buffer.Offset(address);
 		EXIT_IF(destination_offset > buffer.Size() || chunk > buffer.Size() - destination_offset);
+		PassCensus::NoteEnd(PassCensus::EndReason::UploadOrBarrier);
 		m_scheduler.EndRendering();
 		const auto command = m_scheduler.Current().Handle();
 		vk::BufferMemoryBarrier2 before {};
@@ -553,6 +556,7 @@ bool BufferCache::DownloadBufferMemory(Buffer& buffer, uint64_t vaddr, uint64_t 
 			    total_size += Common::AlignUp(end - start, 64);
 		    });
 		    m_gpu_modified_ranges.Subtract(address, bytes);
+		    m_gpu_ranges_subtract_gen++;
 	    });
 	if (pages.empty()) {
 		return false;
@@ -600,6 +604,7 @@ bool BufferCache::DownloadBufferMemory(Buffer& buffer, uint64_t vaddr, uint64_t 
 	}
 
 	auto& command = m_scheduler.Current();
+	PassCensus::NoteEnd(PassCensus::EndReason::Readback);
 	command.EndRendering();
 	const auto              native = command.Handle();
 	GpuZones::Mark(native, DrainStats::Zone::BufferCopy, 1); // key 1: download
@@ -702,6 +707,137 @@ StreamBuffer& BufferCache::UploadStaging(uint64_t size) {
 	}
 	return *m_staging_device;
 }
+
+namespace {
+
+// KYTY_DEBUG_UPLOAD_SOURCES=1: prints every 5 s the 20 guest ranges that uploaded the most bytes,
+// with uploads/frame, single vs batch counts, and a sampled content hash (via TryReadBacking) to
+// show whether the uploaded bytes actually changed.
+bool DebugUploadSourcesEnabled() noexcept {
+	static const bool enabled = [] {
+		const char* text = KYTY_GETENV("KYTY_DEBUG_UPLOAD_SOURCES");
+		return text != nullptr && std::strcmp(text, "1") == 0;
+	}();
+	return enabled;
+}
+
+struct UploadSourceEntry {
+	uint64_t uploads        = 0;
+	uint64_t single_uploads = 0;
+	uint64_t batch_uploads  = 0;
+	uint64_t total_bytes    = 0;
+	uint64_t last_hash      = 0;
+	uint64_t hash_checks    = 0;
+	uint64_t hash_changed   = 0;
+	uint64_t hash_same      = 0;
+	bool     has_hash       = false;
+};
+
+[[nodiscard]] bool SampleRangeHash(uint64_t vaddr, uint64_t size, uint64_t& out_hash) {
+	constexpr uint64_t ChunkBytes = 16384u;
+	thread_local std::array<uint8_t, ChunkBytes> scratch {};
+	uint64_t h = size * 0x9e3779b97f4a7c15ull;
+	const auto mix_slice = [&](uint64_t addr, uint64_t len) -> bool {
+		if (!Libs::LibKernel::Memory::TryReadBacking(addr, scratch.data(), static_cast<size_t>(len))) {
+			return false;
+		}
+		h ^= XXH3_64bits(scratch.data(), static_cast<size_t>(len)) + 0x9e3779b97f4a7c15ull +
+		     (h << 6u) + (h >> 2u);
+		return true;
+	};
+	if (size <= 4u * ChunkBytes) {
+		for (uint64_t off = 0; off < size; off += ChunkBytes) {
+			if (!mix_slice(vaddr + off, std::min<uint64_t>(ChunkBytes, size - off))) {
+				return false;
+			}
+		}
+	} else {
+		if (!mix_slice(vaddr, ChunkBytes) ||
+		    !mix_slice(vaddr + (size - ChunkBytes) / 2u, ChunkBytes) ||
+		    !mix_slice(vaddr + size - ChunkBytes, ChunkBytes)) {
+			return false;
+		}
+	}
+	out_hash = h;
+	return true;
+}
+
+void NoteUploadSource(uint64_t vaddr, uint64_t size, uint64_t uploaded_bytes, bool batched) {
+	using RangeKey = std::pair<uint64_t, uint64_t>;
+	struct RangeHash {
+		size_t operator()(const RangeKey& k) const noexcept {
+			return static_cast<size_t>((k.first * 0x9e3779b97f4a7c15ull) ^ (k.second * 0xbf58476d1ce4e5b9ull));
+		}
+	};
+	static std::mutex                                          mutex;
+	static std::unordered_map<RangeKey, UploadSourceEntry, RangeHash> entries;
+	static uint64_t                                            last_frames = 0;
+	static std::chrono::steady_clock::time_point               next_print {};
+	std::scoped_lock lock {mutex};
+	auto& entry = entries[{vaddr, size}];
+	entry.uploads++;
+	(batched ? entry.batch_uploads : entry.single_uploads)++;
+	entry.total_bytes += uploaded_bytes;
+	// Sampled hash: first upload + every 16th upload of this range.
+	if (entry.uploads == 1u || (entry.uploads & 15u) == 0u) {
+		uint64_t h = 0;
+		if (SampleRangeHash(vaddr, size, h)) {
+			if (!entry.has_hash) {
+				entry.last_hash = h;
+				entry.has_hash  = true;
+			} else {
+				entry.hash_checks++;
+				if (h == entry.last_hash) {
+					entry.hash_same++;
+				} else {
+					entry.hash_changed++;
+					entry.last_hash = h;
+				}
+			}
+		}
+	}
+	const auto now = std::chrono::steady_clock::now();
+	if (next_print == std::chrono::steady_clock::time_point {}) {
+		next_print  = now + std::chrono::seconds(5);
+		last_frames = DrainStats::FrameCount();
+		return;
+	}
+	if (now < next_print) {
+		return;
+	}
+	next_print = now + std::chrono::seconds(5);
+	const uint64_t cur_frames  = DrainStats::FrameCount();
+	const uint64_t frame_delta = cur_frames > last_frames ? cur_frames - last_frames : 1u;
+	last_frames                = cur_frames;
+	uint64_t total_window_bytes = 0;
+	std::vector<std::pair<RangeKey, UploadSourceEntry>> rows;
+	rows.reserve(entries.size());
+	for (const auto& [k, v]: entries) {
+		total_window_bytes += v.total_bytes;
+		rows.emplace_back(k, v);
+	}
+	std::sort(rows.begin(), rows.end(), [](const auto& a, const auto& b) {
+		return a.second.total_bytes > b.second.total_bytes;
+	});
+	std::printf("upload-sources (5s, %" PRIu64 " frames, %.1f KB/frame total, %zu ranges):\n",
+	            frame_delta,
+	            static_cast<double>(total_window_bytes) / 1024.0 / static_cast<double>(frame_delta),
+	            rows.size());
+	for (size_t i = 0; i < rows.size() && i < 20u; ++i) {
+		const auto& [k, v] = rows[i];
+		std::printf("  upload-src #%02zu 0x%016" PRIx64 "+0x%" PRIx64 " %.1fKB/f"
+		            " up/f=%.2f (single=%" PRIu64 " batch=%" PRIu64 ")"
+		            " changed=%" PRIu64 "/%" PRIu64 " same=%" PRIu64 "\n",
+		            i + 1u, k.first, k.second,
+		            static_cast<double>(v.total_bytes) / 1024.0 / static_cast<double>(frame_delta),
+		            static_cast<double>(v.uploads) / static_cast<double>(frame_delta),
+		            v.single_uploads, v.batch_uploads, v.hash_changed, v.hash_checks, v.hash_same);
+	}
+	std::fflush(stdout);
+	entries.clear();
+}
+
+} // namespace
 
 uint64_t BufferCache::StagingCapacity(vk::Buffer source) const {
 	if (source == m_staging_buffer.Handle()) {
@@ -943,7 +1079,8 @@ static bool GpuReadQueueEnabled() {
 
 static bool GpuReadQueueOff() {
 	static FileSwitch off(KYTY_GETENV("KYTY_GPU_READ_QUEUE_OFF_FILE"), "gpu-read-queue");
-	return off.Exists();
+	static const bool ab = AbSelected("readqueue");
+	return off.Exists() || (ab && AbFeatureOff());
 }
 
 static bool VerifyGpuReadQueue() {
@@ -982,7 +1119,8 @@ struct GpuReadQueueStats {
 GpuReadQueueStats g_gpu_read_queue;
 } // namespace
 
-void BufferCache::VerifyQueuedRead(uint64_t vaddr, uint64_t size, uint64_t wait_tick) {
+void BufferCache::VerifyQueuedRead(uint64_t vaddr, uint64_t size, const QueuedReadback& queued) {
+	const uint64_t wait_tick = queued.wait_tick;
 	// KYTY_VERIFY_GPU_READ_QUEUE: the published bytes against a second copy from the GPU buffer, when
 	// nothing newer than the waited tick writes the range.
 	auto& master = m_scheduler.GetMasterSemaphore();
@@ -1004,10 +1142,19 @@ void BufferCache::VerifyQueuedRead(uint64_t vaddr, uint64_t size, uint64_t wait_
 	                                              master.Handle(), wait_tick));
 	check.Invalidate(0, size);
 	g_gpu_read_queue.verified++;
-	if (std::memcmp(fast.data(), check.Mapped().data(), size) != 0) {
-		g_gpu_read_queue.verify_mismatch++;
-		std::printf("gpu-read-queue VERIFY MISMATCH addr=0x%016" PRIx64 "+0x%" PRIx64 "\n", vaddr, size);
-		std::fflush(stdout);
+	// Only the bytes this readback downloaded: elsewhere in the range guest memory can be newer than the
+	// buffer (a CPU write not uploaded yet).
+	for (const auto& part: queued.copies) {
+		const uint64_t begin = std::max(queued.buffer_address + part.srcOffset, vaddr);
+		const uint64_t end   = std::min(queued.buffer_address + part.srcOffset + part.size, vaddr + size);
+		if (begin < end &&
+		    std::memcmp(fast.data() + (begin - vaddr), check.Mapped().data() + (begin - vaddr), end - begin) != 0) {
+			g_gpu_read_queue.verify_mismatch++;
+			std::printf("gpu-read-queue VERIFY MISMATCH addr=0x%016" PRIx64 "+0x%" PRIx64 " in 0x%016" PRIx64
+			            "+0x%" PRIx64 "\n", begin, end - begin, vaddr, size);
+			std::fflush(stdout);
+			break;
+		}
 	}
 }
 
@@ -1038,8 +1185,10 @@ void BufferCache::ReadMemory(uint64_t vaddr, uint64_t size, bool is_write) {
 			stats.queued_ns += static_cast<uint64_t>(
 			    std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - start)
 			        .count());
-			if (VerifyGpuReadQueue() && !is_write && size != 0) [[unlikely]] {
-				VerifyQueuedRead(vaddr, size, queued->wait_tick);
+			// A write's range is checked only for an unmap: its caller does not touch the bytes meanwhile.
+			if (VerifyGpuReadQueue() && size != 0 &&
+			    (!is_write || DrainStats::CurrentReason() == DrainStats::Reason::Unmap)) [[unlikely]] {
+				VerifyQueuedRead(vaddr, size, *queued);
 			}
 			if (is_write) {
 				m_memory_tracker.MarkRegionAsCpuModified(vaddr, size);
@@ -1448,6 +1597,7 @@ std::shared_ptr<BufferCache::QueuedReadback> BufferCache::QueueReadback(uint64_t
 			    request->total_size += Common::AlignUp(end - start, 64);
 		    });
 		    m_gpu_modified_ranges.Subtract(address, bytes);
+		    m_gpu_ranges_subtract_gen++;
 	    });
 	if (request->pages.empty()) {
 		note(4);
@@ -1621,6 +1771,7 @@ void BufferCache::MarkReadbackHot(uint64_t vaddr) {
 		m_hot_pages.erase(oldest);
 	}
 	m_hot_pages.emplace(page, tick);
+	m_hot_pages_gen++;
 	m_memory_tracker.SetReadbackHot(page, TRACKER_PAGE_SIZE, true);
 }
 
@@ -2177,6 +2328,32 @@ void BufferCache::InvalidateUploadShadow(uint64_t vaddr, uint64_t size) {
 	}
 }
 
+bool BufferCache::HasValidUploadShadow(uint64_t vaddr, uint64_t size) const noexcept {
+	if (m_upload_shadow.empty() || size == 0) {
+		return false;
+	}
+	const uint64_t first_page = vaddr & ~(UploadShadowPageSize - 1u);
+	const uint64_t end_addr   = vaddr > UINT64_MAX - size ? UINT64_MAX : vaddr + size;
+	const uint64_t last_page  = (end_addr - 1u) & ~(UploadShadowPageSize - 1u);
+	const uint64_t page_count = (last_page - first_page) / UploadShadowPageSize + 1u;
+	if (page_count >= UploadShadowSlots) {
+		for (const auto& slot: m_upload_shadow) {
+			if (slot.valid) {
+				return true;
+			}
+		}
+		return false;
+	}
+	for (uint64_t i = 0; i < page_count; ++i) {
+		const uint64_t page = first_page + i * UploadShadowPageSize;
+		const auto&    slot = m_upload_shadow[(page >> 12u) % UploadShadowSlots];
+		if (slot.valid && slot.page == page) {
+			return true;
+		}
+	}
+	return false;
+}
+
 void BufferCache::DedupUploadCopies(const Buffer& buffer, std::vector<vk::BufferCopy>& copies,
                                     uint64_t& total_size) {
 	if (copies.empty()) {
@@ -2409,6 +2586,9 @@ bool BufferCache::SynchronizeBuffer(Buffer& buffer, uint64_t vaddr, uint64_t siz
 	}
 	if (source) {
 		DrainStats::NoteFrameUpload(total_size);
+		if (DebugUploadSourcesEnabled()) [[unlikely]] {
+			NoteUploadSource(vaddr, size, total_size, m_upload_batch && !is_written && !is_texel_buffer);
+		}
 	}
 	m_last_sync_uploaded = static_cast<bool>(source);
 	// Only read-only, non-texel uploads may wait for the batch: a written range is written by the
@@ -2421,9 +2601,11 @@ bool BufferCache::SynchronizeBuffer(Buffer& buffer, uint64_t vaddr, uint64_t siz
 		}
 	} else if (source) {
 		auto& command = m_scheduler.Current();
+		PassCensus::NoteEnd(PassCensus::EndReason::UploadOrBarrier);
 		command.EndRendering();
 		const auto native = command.Handle();
-		GpuZones::Mark(native, DrainStats::Zone::BufferCopy, 2); // key 2: upload
+		GpuZones::Mark(native, DrainStats::Zone::BufferCopy,
+		               DrainStats::BufferCopyUploadKey(false, total_size)); // key 2: upload (single)
 		// KYTY_BUFFER_UPLOAD_NARROW=1 (cloud-21b rank 4, KYTY_BUFFER_UPLOAD_NARROW_OFF_FILE in-run A/B):
 		// the same stages, accesses and exact copy span as the batched upload (FlushUploadBatch).
 		static const bool narrow_buf_cfg = [] {
@@ -2661,6 +2843,7 @@ void BufferCache::FlushFillBatch() {
 		return;
 	}
 	auto& command = m_scheduler.Current();
+	PassCensus::NoteEnd(PassCensus::EndReason::UploadOrBarrier);
 	command.EndRendering();
 	const auto native = command.Handle();
 	GpuZones::Mark(native, DrainStats::Zone::BufferCopy, 4); // key 4: fill
@@ -2824,9 +3007,19 @@ void BufferCache::FlushUploadBatch() {
 	if (stats_on) {
 		t_sync_stats.breaks[0] += command.IsRendering() ? 1 : 0;
 	}
+	PassCensus::NoteEnd(PassCensus::EndReason::UploadOrBarrier);
 	command.EndRendering();
 	const auto native = command.Handle();
-	GpuZones::Mark(native, DrainStats::Zone::BufferCopy, 2); // key 2: upload
+	uint64_t batch_bytes = 0;
+	if (GpuZones::Enabled()) [[unlikely]] {
+		for (const auto& upload: m_pending_uploads) {
+			for (const auto& c: upload.copies) {
+				batch_bytes += c.size;
+			}
+		}
+	}
+	GpuZones::Mark(native, DrainStats::Zone::BufferCopy,
+	               DrainStats::BufferCopyUploadKey(true, batch_bytes)); // key 2: upload (batch)
 	static const bool tight_batch = [] {
 		const char* text = KYTY_GETENV("KYTY_UPLOAD_BARRIER_TIGHT");
 		return text != nullptr && text[0] == '1';
@@ -3726,6 +3919,38 @@ struct ObtainStats {
 	}
 };
 ObtainStats g_obtain_stats;
+
+// KYTY_VERIFY_GPU_MARK_SKIP=1: tracks verified skips, describes the first 20 differences, and
+// prints a running summary every 5 s.
+struct GpuMarkSkipVerify {
+	uint64_t                              checked  = 0;
+	uint64_t                              diffs    = 0;
+	uint32_t                              reported = 0;
+	std::chrono::steady_clock::time_point next_print {};
+
+	void ReportDiff(uint64_t vaddr, uint64_t size, const char* what, uint32_t flags) {
+		diffs++;
+		if (reported < 20u) {
+			reported++;
+			std::printf("gpu-mark-skip verify diff #%u: %s [0x%016" PRIx64 "+0x%llx] flags=0x%x\n",
+			            reported, what, vaddr, static_cast<unsigned long long>(size), flags);
+			std::fflush(stdout);
+		}
+	}
+	void NoteChecked() {
+		checked++;
+		const auto now = std::chrono::steady_clock::now();
+		if (next_print == std::chrono::steady_clock::time_point {}) {
+			next_print = now + std::chrono::seconds(5);
+		} else if (now >= next_print) {
+			next_print = now + std::chrono::seconds(5);
+			std::printf("gpu-mark-skip verify: %" PRIu64 " checked, %" PRIu64 " differences\n",
+			            checked, diffs);
+			std::fflush(stdout);
+		}
+	}
+};
+GpuMarkSkipVerify g_gpu_mark_skip_verify;
 } // namespace
 
 // KYTY_DEBUG_LABEL_STATS (see bufferCache.h). GPU thread only.
@@ -3931,9 +4156,30 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainBuffer(uint64_t vaddr, uint64_t 
 	TouchBuffer(buffer);
 	m_last_sync_uploaded = false;
 	m_last_image_found   = false;
-	if (!cpu_clean) {
+	static const bool sync_size_on    = KYTY_GETENV("KYTY_DEBUG_SYNC_SIZE") != nullptr;
+	const bool        gpu_mark_skip   = is_written && GpuMarkSkipEnabled();
+	const bool        gpu_mark_verify = is_written && VerifyGpuMarkSkipEnabled();
+	const bool        gpu_write_ready =
+	    (gpu_mark_skip || gpu_mark_verify) && !sync_size_on &&
+	    m_memory_tracker.IsRegionGpuWriteReady(vaddr, size);
+	if (is_written) {
+		HitStats::Add(HitStats::WrittenCalls);
+		HitStats::Add(HitStats::WrittenReady, gpu_write_ready ? 1u : 0u);
+	}
+	if (gpu_write_ready && gpu_mark_verify) [[unlikely]] {
+		if (const uint32_t flags = m_memory_tracker.VerifyGpuWriteReady(vaddr, size); flags != 0) {
+			g_gpu_mark_skip_verify.ReportDiff(vaddr, size, "tracker-state", flags);
+		}
+		if (HasValidUploadShadow(vaddr, size)) {
+			g_gpu_mark_skip_verify.ReportDiff(vaddr, size, "upload-shadow", 0);
+		}
+	}
+	if (!cpu_clean && !(gpu_write_ready && gpu_mark_skip && !gpu_mark_verify)) {
 		(void)SynchronizeBuffer(buffer, vaddr, size, is_written, is_texel_buffer);
 		stats_scope.path = m_last_sync_uploaded ? ObtainStats::SyncUpload : ObtainStats::SyncNone;
+		if (gpu_write_ready && gpu_mark_verify && m_last_sync_uploaded) [[unlikely]] {
+			g_gpu_mark_skip_verify.ReportDiff(vaddr, size, "sync-uploaded", 0);
+		}
 		if (dynamic_slot != nullptr && m_last_sync_uploaded) {
 			if (dynamic_slot->vaddr == vaddr && dynamic_slot->size == size &&
 			    m_gc_tick - dynamic_slot->last_gc_tick <= 8u) {
@@ -3949,7 +4195,7 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainBuffer(uint64_t vaddr, uint64_t 
 				                 .hits           = 1u};
 			}
 		}
-	} else if (is_texel_buffer) {
+	} else if (is_texel_buffer && !is_written) {
 		// SynchronizeBuffer's image half: the CPU upload has nothing to copy.
 		if (SynchronizeBufferFromImage(buffer, vaddr, size)) {
 			InvalidateUploadShadow(vaddr, size);
@@ -3960,16 +4206,61 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainBuffer(uint64_t vaddr, uint64_t 
 		stats_scope.path = ObtainStats::Written;
 		NoteAddrWatchUpload(vaddr, size, cpu_clean ? "gpu-write-mark(cpu-clean)" : "gpu-write-mark");
 		WatchGpuWrite(vaddr, size);
-		InvalidateUploadShadow(vaddr, size);
-		if (m_gpu_modified_ranges.Add(vaddr, size)) {
-			m_gpu_dirty_generation++;
+		if (!(gpu_write_ready && gpu_mark_skip && !gpu_mark_verify)) {
+			InvalidateUploadShadow(vaddr, size);
 		}
-		m_texture_cache.OnBufferGpuWrite(vaddr, size);
-		if (m_readback_queue != nullptr || ReadbackAgeEnabled()) [[unlikely]] {
-			NoteGpuWrite(vaddr, size);
-		}
-		if (!m_hot_pages.empty()) {
-			QueueEagerReadback(vaddr, size);
+		if (gpu_mark_skip || gpu_mark_verify) {
+			auto& slot =
+			    m_gpu_range_cache[((vaddr >> 4u) ^ (vaddr >> 16u) ^ (size >> 4u) ^ size) %
+			                      GpuRangeCacheSlots];
+			const bool same_range = slot.vaddr == vaddr && slot.size == size;
+			const bool range_hit  = same_range && slot.sub_gen == m_gpu_ranges_subtract_gen;
+			const bool no_hot_hit = same_range && slot.no_hot_gen == m_hot_pages_gen;
+			HitStats::Add(HitStats::WrittenRange, range_hit ? 1u : 0u);
+			if (!range_hit || !gpu_mark_skip || gpu_mark_verify) {
+				const bool added = m_gpu_modified_ranges.Add(vaddr, size);
+				if (added) {
+					m_gpu_dirty_generation++;
+				}
+				if (gpu_mark_verify && range_hit && added) [[unlikely]] {
+					g_gpu_mark_skip_verify.ReportDiff(vaddr, size, "gpu-modified-ranges", 0);
+				}
+				if (!same_range) {
+					slot.no_hot_gen = 0;
+				}
+				slot.vaddr   = vaddr;
+				slot.size    = size;
+				slot.sub_gen = m_gpu_ranges_subtract_gen;
+			}
+			m_texture_cache.OnBufferGpuWrite(vaddr, size);
+			if (m_readback_queue != nullptr || ReadbackAgeEnabled()) [[unlikely]] {
+				NoteGpuWrite(vaddr, size);
+			}
+			if (!m_hot_pages.empty()) {
+				if (!no_hot_hit || !gpu_mark_skip || gpu_mark_verify) {
+					const size_t before = m_eager_pending.size();
+					QueueEagerReadback(vaddr, size);
+					if (m_eager_pending.size() == before) {
+						slot.no_hot_gen = m_hot_pages_gen;
+					} else if (gpu_mark_verify && no_hot_hit) [[unlikely]] {
+						g_gpu_mark_skip_verify.ReportDiff(vaddr, size, "eager-readback", 0);
+					}
+				}
+			}
+			if (gpu_mark_verify) [[unlikely]] {
+				g_gpu_mark_skip_verify.NoteChecked();
+			}
+		} else {
+			if (m_gpu_modified_ranges.Add(vaddr, size)) {
+				m_gpu_dirty_generation++;
+			}
+			m_texture_cache.OnBufferGpuWrite(vaddr, size);
+			if (m_readback_queue != nullptr || ReadbackAgeEnabled()) [[unlikely]] {
+				NoteGpuWrite(vaddr, size);
+			}
+			if (!m_hot_pages.empty()) {
+				QueueEagerReadback(vaddr, size);
+			}
 		}
 		if (DrainStats::Enabled()) {
 			DrainStats::NoteQueueWrite(vaddr, size);
@@ -4196,6 +4487,7 @@ void BufferCache::OverwriteGpuBytes(uint64_t vaddr, const void* data, uint32_t s
 	// Queued upload copies must not see the write (as in WriteBacked).
 	JoinAsyncUploads();
 	m_gpu_modified_ranges.Subtract(vaddr, size);
+	m_gpu_ranges_subtract_gen++;
 	m_gpu_dirty_generation++;
 	LibKernel::Memory::WriteBacking(vaddr, data, size);
 	MirrorLabel(vaddr, data, size);
@@ -4237,6 +4529,7 @@ void BufferCache::CopyBuffer(uint64_t dst_vaddr, uint64_t src_vaddr, uint64_t si
 				}
 				auto& source  = m_slot_buffers[FindBuffer(src_vaddr, 4)];
 				auto& command = m_scheduler.Current();
+				PassCensus::NoteEnd(PassCensus::EndReason::UploadOrBarrier);
 				command.EndRendering();
 				const auto native = command.Handle();
 				vk::MemoryBarrier barrier {};
@@ -4506,7 +4799,21 @@ void BufferCache::RunGarbageCollector() {
 	}
 	DrainStats::ReasonScope reason(DrainStats::Reason::BufferGc);
 
-	const bool     aggressive = over_trigger && m_total_used_memory >= m_critical_gc_memory;
+	// KYTY_GC_DIRTY_INTERVAL=<presented frames> (default 0: every pass): an aggressive pass waits for
+	// the GPU to download the dirty buffers it retires. When memory the cache does not own keeps the
+	// total above the critical limit (8 GB cards in UFC 6), that wait came back almost every frame
+	// (5-7 ms each). Between two such passes only clean buffers are collected, without a wait.
+	static const uint64_t dirty_interval = [] {
+		const char* value = KYTY_GETENV("KYTY_GC_DIRTY_INTERVAL");
+		return value != nullptr ? std::strtoull(value, nullptr, 10) : uint64_t {0};
+	}();
+	static uint64_t last_aggressive = 0;
+	const bool      critical        = over_trigger && m_total_used_memory >= m_critical_gc_memory;
+	const bool      aggressive =
+	    critical && (dirty_interval == 0 || last_aggressive == 0 || tick - last_aggressive >= dirty_interval);
+	if (aggressive) {
+		last_aggressive = tick;
+	}
 	// Ages count presented frames (TickFrame): the former submission ages divided by 8.
 	const uint64_t age        = over_trigger ? std::min<uint64_t>(aggressive ? 10 : 20, tick) : idle_frames;
 	const size_t   limit      = aggressive ? 64 : 32;
@@ -4539,6 +4846,14 @@ void BufferCache::RunGarbageCollector() {
 		return;
 	}
 
+	static uint64_t gc_waits = 0;
+	if ((++gc_waits % 100u) == 0) {
+		std::printf("buffer-gc: %llu waits at frame %llu, this one %zu dirty of %zu, used %llu MiB critical %llu MiB\n",
+		            static_cast<unsigned long long>(gc_waits), static_cast<unsigned long long>(tick),
+		            dirty_buffers.size(), retire_count,
+		            static_cast<unsigned long long>(m_total_used_memory >> 20u),
+		            static_cast<unsigned long long>(m_critical_gc_memory >> 20u));
+	}
 	// Publish all queued downloads before releasing their tracked pages and owners.
 	const auto completion_tick = m_scheduler.CurrentTick();
 	m_scheduler.Wait(completion_tick);

@@ -420,6 +420,13 @@ void BuildGraphicsPipelineState(GraphicsPipelineState& state, GraphicContext& gr
 		        ? ps_input_info->stage.program->required_subgroup
 		        : 0u;
 		const auto wave_size = required != 0u ? required : ps_input_info->wave_size;
+		// KYTY_DEBUG_LOG_COMPUTE_CREATE=1 names pixel shaders too, before the driver compiles them.
+		static const bool log_create = KYTY_GETENV("KYTY_DEBUG_LOG_COMPUTE_CREATE") != nullptr;
+		if (log_create && ps_input_info->stage.program != nullptr) [[unlikely]] {
+			Log::WriteToConsoleAndLog(fmt::format("pixel prepare: shader {:016x} wave {} (guest {}) id {}\n",
+			                                      ps_input_info->stage.program->shader_hash, wave_size,
+			                                      ps_input_info->wave_size, pixel_program.id));
+		}
 		if (graphics.compute_subgroup_size_control_enabled &&
 		    (graphics.required_subgroup_size_stages & vk::ShaderStageFlagBits::eFragment) &&
 		    wave_size >= graphics.min_subgroup_size && wave_size <= graphics.max_subgroup_size) {

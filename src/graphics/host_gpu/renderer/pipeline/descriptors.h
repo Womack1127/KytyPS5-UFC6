@@ -110,6 +110,7 @@ struct PreparedBindings {
 	struct ImageGroup {
 		const void*                                        program = nullptr;
 		std::vector<ShaderRecompiler::IR::DescriptorValue> images;
+		uint64_t                                           plan_key = 0; // Of images (KYTY_BIND_PLAN); 0: unknown.
 		std::vector<uint32_t>                              mip_counters;
 		TextureCache::TargetState                          state {};
 		// g_image_clean_epoch when ImageGroupStands last found every image clean (0: not since
@@ -129,6 +130,7 @@ struct PreparedBindings {
 	struct SamplerGroup {
 		const void*                                        program = nullptr;
 		std::vector<ShaderRecompiler::IR::DescriptorValue> descriptors;
+		uint64_t                                           plan_key = 0; // Of descriptors (KYTY_BIND_PLAN); 0: unknown.
 		std::vector<vk::Sampler>                           samplers;
 	} sampler_group;
 

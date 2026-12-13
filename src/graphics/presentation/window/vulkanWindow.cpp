@@ -1937,6 +1937,14 @@ void WindowContext::CreateVulkan() {
 			device_extensions.push_back(VK_AMD_BUFFER_MARKER_EXTENSION_NAME);
 			graphic_ctx.buffer_marker_enabled = true;
 		}
+		if (const char* ring = KYTY_GETENV("KYTY_DEBUG_OP_RING");
+		    ring != nullptr && std::strcmp(ring, "gpu") == 0 &&
+		    HasExtension(available_extensions, VK_AMD_BUFFER_MARKER_EXTENSION_NAME)) {
+			if (!graphic_ctx.buffer_marker_enabled) {
+				device_extensions.push_back(VK_AMD_BUFFER_MARKER_EXTENSION_NAME);
+			}
+			graphic_ctx.op_markers_enabled = true;
+		}
 		// Debugging aid: the driver's statistics and ISA for chosen pipelines (see shaders.cpp).
 		if (KYTY_GETENV("KYTY_DEBUG_PIPELINE_STATS") != nullptr &&
 		    HasExtension(available_extensions,

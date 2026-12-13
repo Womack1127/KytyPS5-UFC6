@@ -21,6 +21,7 @@
 #include "graphics/host_gpu/graphicContext.h"
 #include "graphics/host_gpu/handleRegistry.h"
 #include "graphics/host_gpu/renderer/debug.h"
+#include "graphics/host_gpu/renderer/drainStats.h"
 
 #include <algorithm>
 #include <array>
@@ -123,12 +124,14 @@ void VKAPI_PTR CountAllocation(VmaAllocator /*allocator*/, uint32_t memory_type,
                                VkDeviceMemory /*memory*/, VkDeviceSize size, void* /*user_data*/) {
 	g_budget_cache.allocated[g_budget_cache.type_heap[memory_type]].fetch_add(
 	    static_cast<int64_t>(size), std::memory_order_relaxed);
+	Libs::Graphics::DrainStats::TraceQueue("vk-alloc", size, memory_type);
 }
 
 void VKAPI_PTR CountFree(VmaAllocator /*allocator*/, uint32_t memory_type, VkDeviceMemory /*memory*/,
                          VkDeviceSize size, void* /*user_data*/) {
 	g_budget_cache.allocated[g_budget_cache.type_heap[memory_type]].fetch_sub(
 	    static_cast<int64_t>(size), std::memory_order_relaxed);
+	Libs::Graphics::DrainStats::TraceQueue("vk-free", size, memory_type);
 }
 
 void VKAPI_PTR CachedMemoryProperties2(VkPhysicalDevice                     physical_device,
@@ -145,7 +148,10 @@ void VKAPI_PTR CachedMemoryProperties2(VkPhysicalDevice                     phys
 	std::scoped_lock lock(cache.mutex);
 	const auto       now = std::chrono::steady_clock::now();
 	if (!cache.valid || now - cache.fetched >= BudgetCache::FetchInterval) {
+		Libs::Graphics::DrainStats::TraceQueue("budget-fetch");
 		cache.fetch(physical_device, properties);
+		Libs::Graphics::DrainStats::TraceQueue("budget-fetched", budget->heapUsage[0] >> 20u,
+		                                       budget->heapBudget[0] >> 20u);
 		cache.memory = properties->memoryProperties;
 		for (uint32_t heap = 0; heap < VK_MAX_MEMORY_HEAPS; heap++) {
 			cache.usage[heap]              = budget->heapUsage[heap];
@@ -320,6 +326,14 @@ uint64_t GraphicContext::GetTotalMemoryBudget() const {
 		}
 	}
 	if (discrete) {
+		// KYTY_DEBUG_VRAM_BUDGET_MIB: the caches' limits as on a card with this budget.
+		static const uint64_t debug_budget = [] {
+			const char* value = KYTY_GETENV("KYTY_DEBUG_VRAM_BUDGET_MIB");
+			return value != nullptr ? std::strtoull(value, nullptr, 10) << 20u : uint64_t {0};
+		}();
+		if (debug_budget != 0) {
+			budget = std::min(budget, debug_budget);
+		}
 		return budget - std::min<uint64_t>(budget / 8, 1024ull * 1024 * 1024);
 	}
 	constexpr uint64_t system_reserve = 8ull * 1024 * 1024 * 1024;

@@ -254,6 +254,8 @@ public:
 	[[nodiscard]] bool IsRegionGpuModified(uint64_t vaddr, uint64_t size);
 	// GPU-written bytes or a download in flight in the range: an unmap must drain the GPU first.
 	[[nodiscard]] bool UnmapNeedsDrain(uint64_t vaddr, uint64_t size);
+	// The latest tick of an unpublished download holding bytes of the range (0: none).
+	uint64_t InFlightTick(uint64_t vaddr, uint64_t size);
 	[[nodiscard]] bool IsPageGpuDirtyHint(uint64_t vaddr) const noexcept {
 		return m_memory_tracker.IsPageGpuDirtyHint(vaddr);
 	}
@@ -397,7 +399,8 @@ private:
 	                 bool gpu_written = true);
 	void DedupUploadCopies(const Buffer& buffer, std::vector<vk::BufferCopy>& copies,
 	                       uint64_t& total_size);
-	void InvalidateUploadShadow(uint64_t vaddr, uint64_t size);
+	void               InvalidateUploadShadow(uint64_t vaddr, uint64_t size);
+	[[nodiscard]] bool HasValidUploadShadow(uint64_t vaddr, uint64_t size) const noexcept;
 	// Records the queued uploads; also runs at the start of every submit
 	// (CommandScheduler::SetPreSubmitHook), possibly inside an upload callback of the memory
 	// tracker: it must never call the tracker or submit.
@@ -430,7 +433,7 @@ private:
 	[[nodiscard]] std::shared_ptr<QueuedReadback> QueueReadback(uint64_t vaddr, uint64_t size,
 	                                                            bool is_write);
 	void PublishQueuedReadback(QueuedReadback& request);
-	void VerifyQueuedRead(uint64_t vaddr, uint64_t size, uint64_t wait_tick);
+	void VerifyQueuedRead(uint64_t vaddr, uint64_t size, const QueuedReadback& queued);
 	void                   NoteGpuWrite(uint64_t vaddr, uint64_t size);
 	[[nodiscard]] uint64_t InflightWriteTick(uint64_t begin, uint64_t end, uint64_t completed);
 	[[nodiscard]] bool     GpuWriteLogComplete(uint64_t completed) const noexcept {
@@ -519,8 +522,6 @@ private:
 	// tick of its download (recorded here, page by page, and submitted when it was in the open
 	// buffer); UINT64_MAX when this way cannot help (image memory, bytes without an owner).
 	uint64_t ArmGpuThreadRead(uint64_t vaddr, uint64_t size);
-	// The latest tick of an unpublished download holding bytes of the range (0: none).
-	uint64_t InFlightTick(uint64_t vaddr, uint64_t size);
 	struct ReadSite {
 		uint64_t shader = 0;
 		uint64_t vaddr  = 0; // ReadSiteBytes-aligned.
@@ -658,6 +659,19 @@ private:
 		uint8_t  hits           = 0;
 	};
 	std::array<DynamicReadSlot, 256> m_dynamic_read_slots {};
+	// KYTY_GPU_MARK_SKIP=1: direct-mapped cache of byte ranges already in m_gpu_modified_ranges
+	// (valid while m_gpu_ranges_subtract_gen is unchanged) and known not to overlap m_hot_pages
+	// (valid while m_hot_pages_gen is unchanged). Thread_Gpu only.
+	struct GpuRangeCacheEntry {
+		uint64_t vaddr      = 0;
+		uint64_t size       = 0;
+		uint64_t sub_gen    = 0;
+		uint64_t no_hot_gen = 0;
+	};
+	static constexpr size_t                           GpuRangeCacheSlots = 1024;
+	std::array<GpuRangeCacheEntry, GpuRangeCacheSlots> m_gpu_range_cache {};
+	uint64_t                                          m_gpu_ranges_subtract_gen = 1;
+	uint64_t                                          m_hot_pages_gen           = 1;
 };
 
 } // namespace Libs::Graphics

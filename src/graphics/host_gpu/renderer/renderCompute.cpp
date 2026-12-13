@@ -15,6 +15,7 @@
 #include "graphics/guest_gpu/hardwareContext.h"
 #include "graphics/guest_gpu/pm4.h"
 #include "graphics/host_gpu/graphicContext.h"
+#include "graphics/host_gpu/renderer/passCensus.h"
 #include "graphics/host_gpu/renderer/cache/faultManager.h"
 #include "graphics/host_gpu/renderer/debug.h"
 #include "graphics/host_gpu/renderer/dispatchThreadGroups.h"
@@ -2314,7 +2315,8 @@ bool RenderExecutor::DispatchDirect(uint64_t submit_id, CommandBuffer& buffer,
 	const BufferCache::ReadSiteScope read_site(may_defer_reads ? cs_regs.cs_regs.data_addr : 0);
 	const auto compute_program = [&] {
 		DrainStats::SlowLookupTimer compile_timer(DrainStats::Kind::ShaderCompile);
-		return m_context.GetPipelineCache().GetComputeProgram(cs_regs, sh_regs, input_info);
+		return m_context.GetPipelineCache().GetComputeProgram(cs_regs, sh_regs, input_info,
+		                                                      ProgramWait::Wait, nullptr, &mode);
 	}();
 	if (!compute_program) {
 		// Temporary until RT is implemented.
@@ -2600,6 +2602,7 @@ bool RenderExecutor::DispatchDirect(uint64_t submit_id, CommandBuffer& buffer,
 		}
 	}
 
+	PassCensus::NoteEnd(PassCensus::EndReason::Dispatch);
 	NoteDispatchPassBreak(buffer.IsRendering());
 	buffer.EndRendering();
 	SyncHtileReads(input_info);
@@ -2986,7 +2989,8 @@ bool RenderExecutor::DispatchIndirect(uint64_t submit_id, CommandBuffer& buffer,
 		KYTY_PROFILER_BLOCK("DispatchIndirect::GetComputeProgram");
 		DrainStats::SlowLookupTimer compile_timer(DrainStats::Kind::ShaderCompile);
 		return m_context.GetPipelineCache().GetComputeProgram(
-		    cs_regs, buffer.GetRegisters().GetShaderRegisters(), input_info);
+		    cs_regs, buffer.GetRegisters().GetShaderRegisters(), input_info, ProgramWait::Wait,
+		    nullptr, thread_dimensions ? nullptr : &mode);
 	}();
 	if (!compute_program) {
 		// Temporary until RT is implemented.
@@ -3020,6 +3024,7 @@ bool RenderExecutor::DispatchIndirect(uint64_t submit_id, CommandBuffer& buffer,
 		}
 	};
 	reserve_groups_slot();
+	PassCensus::NoteEnd(PassCensus::EndReason::Dispatch);
 	NoteDispatchPassBreak(buffer.IsRendering());
 	buffer.EndRendering();
 	SyncHtileReads(input_info);

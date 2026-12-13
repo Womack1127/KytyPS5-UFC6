@@ -15,6 +15,11 @@ void StartThreadSampler(const char* name);
 // `value`: the switch's text (KYTY_GETENV("KYTY_GPU_CORE") etc.; the share build needs the name there).
 void ReserveCoreForCurrentThread(const char* value, const char* label);
 
+// Core guard hooks (off unless KYTY_CORE_GUARD=1 or KYTY_CORE_GUARD=watch).
+void CoreGuardNoteWindowFocus(bool focused) noexcept;
+void CoreGuardNoteFrame() noexcept;
+void StopCoreGuards() noexcept;
+
 // Debugging aid (Windows): with KYTY_DEBUG_DUMP_THREADS=<seconds>, a helper thread writes the call
 // stacks of all the process's threads to thread-dump-<n>.txt every <seconds>, one "# tid=... name=..."
 // line and one sampler-format stack per thread, to see what a stalled game waits on.

@@ -1,5 +1,7 @@
+#include "graphics/host_gpu/renderer/hitStats.h"
 #include "graphics/host_gpu/renderer/cache/faultManager.h"
 #include "graphics/host_gpu/renderer/pipeline/descriptors.h"
+#include "graphics/host_gpu/renderer/pipeline/drawSpeculation.h"
 #include "graphics/host_gpu/handleRegistry.h"
 
 #include "common/alignment.h"
@@ -1681,6 +1683,82 @@ static bool ImageGroupStandsOrRevalidates(TextureCache& cache, PreparedBindings&
 	        (ImageGroupRetick(cache, prepared) || ImageGroupRevalidates(cache, prepared)));
 }
 
+[[nodiscard]] static const StagePlan* FindStagePlan(const ShaderStageRuntime& runtime) noexcept {
+	const auto* draw = t_speculated_draw;
+	if (draw == nullptr) {
+		return nullptr;
+	}
+	for (const auto& stage: draw->stages) {
+		if (runtime.resources == &stage.snapshot) {
+			return stage.plan.source != nullptr ? &stage.plan : nullptr;
+		}
+	}
+	return nullptr;
+}
+
+static bool VerifyBindPlanEnabled() noexcept {
+	static const bool enabled = [] {
+		const char* text = KYTY_GETENV("KYTY_VERIFY_BIND_PLAN");
+		return text != nullptr && std::strcmp(text, "1") == 0;
+	}();
+	return enabled;
+}
+
+static void ReportBindPlanVerify(const char* kind, uint64_t shader_hash, bool plan_equal,
+                                 bool exact_equal, uint64_t plan_key, uint64_t cached_key,
+                                 size_t snap_count, size_t group_count) {
+	struct BindPlanVerifyStats {
+		uint64_t                              checked = 0;
+		uint64_t                              diffs   = 0;
+		std::chrono::steady_clock::time_point window  = std::chrono::steady_clock::now();
+	};
+	static BindPlanVerifyStats stats;
+	stats.checked++;
+	if (plan_equal != exact_equal) {
+		stats.diffs++;
+		if (stats.diffs <= 20u) {
+			std::printf("bind-plan verify diff #%llu: kind=%s hash=0x%016llx plan=%d exact=%d "
+			            "plan_key=0x%016llx cached_key=0x%016llx count=%zu/%zu\n",
+			            static_cast<unsigned long long>(stats.diffs), kind,
+			            static_cast<unsigned long long>(shader_hash), plan_equal ? 1 : 0,
+			            exact_equal ? 1 : 0, static_cast<unsigned long long>(plan_key),
+			            static_cast<unsigned long long>(cached_key), snap_count, group_count);
+			std::fflush(stdout);
+		}
+	}
+	const auto now = std::chrono::steady_clock::now();
+	if (now - stats.window >= std::chrono::seconds(5)) {
+		std::printf("bind-plan verify: %llu checked, %llu differences\n",
+		            static_cast<unsigned long long>(stats.checked),
+		            static_cast<unsigned long long>(stats.diffs));
+		std::fflush(stdout);
+		stats.window = now;
+	}
+}
+
+// KYTY_BIND_PLAN: whether a record holds these descriptors, by the helper thread's key when both
+// sides have one, otherwise by comparing them (and then the record learns the key).
+static bool SamePlanDescriptors(const char* kind, uint64_t shader_hash, uint64_t plan_key,
+                                uint64_t&                                                 known_key,
+                                const std::vector<ShaderRecompiler::IR::DescriptorValue>& values,
+                                const std::vector<ShaderRecompiler::IR::DescriptorValue>& known) {
+	if (plan_key != 0 && known_key != 0) {
+		const bool same = plan_key == known_key;
+		HitStats::Add(HitStats::PlanKey);
+		if (VerifyBindPlanEnabled()) [[unlikely]] {
+			ReportBindPlanVerify(kind, shader_hash, same, std::ranges::equal(values, known), plan_key,
+			                     known_key, values.size(), known.size());
+		}
+		return same;
+	}
+	HitStats::Add(HitStats::PlanExact);
+	const bool same = std::ranges::equal(values, known);
+	if (same && plan_key != 0) {
+		known_key = plan_key;
+	}
+	return same;
+}
+
 // Records the stage's images as RebindImages left them, for the next draw of the same program and
 // image descriptors (see PreparedBindings::ImageGroup). Only sampled textures that a lookup can
 // repeat (or null textures) and that keep their views qualify; ImageGroupStands also asks each
@@ -1730,6 +1808,10 @@ static void RecordImageGroup(RenderContext& context, PreparedBindings& prepared,
 		const auto kind = binding.desc.info.metadata.kind;
 		return kind == ImageMetadataKind::Dcc || kind == ImageMetadataKind::Cmask;
 	});
+	const StagePlan* plan = BindPlanMode() >= 2 && prepared.runtime != nullptr
+	                            ? FindStagePlan(*prepared.runtime)
+	                            : nullptr;
+	group.plan_key        = plan != nullptr ? plan->image_key : 0;
 }
 
 // KYTY_DEBUG_BIND_STATS: counts whether PrepareBindings kept the stage's image group, and if not,
@@ -1945,11 +2027,31 @@ PreparedBindings& RenderExecutor::StageRecord(uint32_t slot, const ShaderStageRu
 	static StageRecordFastStats s_stage_record_stats;
 
 	const auto& images = runtime.resources->images;
+	// KYTY_BIND_PLAN=2: records are found by the helper thread's key of the images; a stage without
+	// one computes the same key here.
+	const bool       plan_on    = BindPlanMode() >= 2;
+	const StagePlan* plan       = plan_on ? FindStagePlan(runtime) : nullptr;
+	uint64_t         plan_key   = plan != nullptr ? plan->image_key : 0;
+	const auto       record_key = [&]() -> uint64_t {
+		if (!plan_on) {
+			return XXH3_64bits_withSeed(images.data(), images.size() * sizeof(images[0]),
+			                            reinterpret_cast<uint64_t>(runtime.program));
+		}
+		if (plan_key == 0) {
+			plan_key = HashPlanDescriptors(images, PlanImageSeed);
+		}
+		uint64_t h = plan_key ^ (reinterpret_cast<uint64_t>(runtime.program) * 0x9e3779b97f4a7c15ull);
+		h ^= h >> 32u;
+		return h * 0xbf58476d1ce4e5b9ull;
+	};
 	if (fast_on && slot < m_last_stage_record.size()) {
 		s_stage_record_stats.calls++;
 		auto& mru = m_last_stage_record[slot];
 		if (mru.record != nullptr && mru.program == runtime.program &&
-		    (images.empty() ? mru.images.empty() : std::ranges::equal(images, mru.images))) {
+		    (images.empty() || mru.images.empty()
+		         ? images.empty() && mru.images.empty()
+		         : SamePlanDescriptors("record", runtime.program->shader_hash, plan_key, mru.plan_key,
+		                               images, mru.images))) {
 			s_stage_record_stats.mru_hits++;
 			if (images.empty()) {
 				s_stage_record_stats.empty_hits++;
@@ -1958,8 +2060,7 @@ PreparedBindings& RenderExecutor::StageRecord(uint32_t slot, const ShaderStageRu
 				const auto check_key =
 				    images.empty()
 				        ? reinterpret_cast<uint64_t>(runtime.program)
-				        : XXH3_64bits_withSeed(images.data(), images.size() * sizeof(images[0]),
-				                               reinterpret_cast<uint64_t>(runtime.program));
+				        : record_key();
 				auto& records = m_graphics_bindings.records[slot];
 				const auto found = records.find(check_key);
 				if (found == records.end() || found->second.get() != mru.record) {
@@ -1977,8 +2078,7 @@ PreparedBindings& RenderExecutor::StageRecord(uint32_t slot, const ShaderStageRu
 	const auto key =
 	    (fast_on && images.empty())
 	        ? reinterpret_cast<uint64_t>(runtime.program)
-	        : XXH3_64bits_withSeed(images.data(), images.size() * sizeof(images[0]),
-	                               reinterpret_cast<uint64_t>(runtime.program));
+	        : record_key();
 	auto& records = m_graphics_bindings.records[slot];
 	PreparedBindings* result = nullptr;
 	if (const auto found = records.find(key); found != records.end()) {
@@ -1996,8 +2096,9 @@ PreparedBindings& RenderExecutor::StageRecord(uint32_t slot, const ShaderStageRu
 	if (fast_on && slot < m_last_stage_record.size()) {
 		auto& mru   = m_last_stage_record[slot];
 		mru.program = runtime.program;
-		mru.images  = images;
-		mru.record  = result;
+		mru.images   = images;
+		mru.plan_key = plan_key;
+		mru.record   = result;
 	}
 	return *result;
 }
@@ -2542,11 +2643,16 @@ void RenderExecutor::PrepareBindings(const ShaderStageRuntime& runtime,
 	uint64_t   stats_start = bind_stats ? DrawPhaseTimer::Now() : 0;
 	// A draw repeating the stage's program and image descriptors binds its last images while they
 	// stand (see ImageGroupStands); RebindImages checks them again.
-	const auto& group = prepared.image_group;
-	prepared.image_group_kept =
+	const int        bind_plan_mode = BindPlanMode();
+	const StagePlan* stage_plan     = bind_plan_mode > 0 ? FindStagePlan(runtime) : nullptr;
+	auto&            group          = prepared.image_group;
+	const bool       images_equal   =
 	    ImageGroupsEnabled() && group.program == &program &&
-	    std::ranges::equal(snapshot.images, group.images) &&
-	    ImageGroupStandsOrRevalidates(texture_cache, prepared);
+	    SamePlanDescriptors("images", program.shader_hash,
+	                        stage_plan != nullptr ? stage_plan->image_key : 0, group.plan_key,
+	                        snapshot.images, group.images);
+	prepared.image_group_kept =
+	    images_equal && ImageGroupStandsOrRevalidates(texture_cache, prepared);
 	if (bind_stats) [[unlikely]] {
 		const auto now = DrawPhaseTimer::Now();
 		NoteImageGroup(texture_cache, prepared, &program, snapshot.images,
@@ -2636,10 +2742,13 @@ void RenderExecutor::PrepareBindings(const ShaderStageRuntime& runtime,
 	KYTY_PROFILER_BLOCK("PrepareBindings::Samplers");
 	if (sampler_group_on && !program.info.samplers.empty()) {
 		s_sampler_group_stats.stages++;
-		auto& sgroup = prepared.sampler_group;
-		if (sgroup.program == &program &&
-		    sgroup.samplers.size() == program.info.samplers.size() &&
-		    std::ranges::equal(snapshot.samplers, sgroup.descriptors)) {
+		auto&          sgroup      = prepared.sampler_group;
+		const uint64_t sampler_key = stage_plan != nullptr ? stage_plan->sampler_key : 0;
+		const bool     samplers_same =
+		    sgroup.program == &program && sgroup.samplers.size() == program.info.samplers.size() &&
+		    SamePlanDescriptors("samplers", program.shader_hash, sampler_key, sgroup.plan_key,
+		                        snapshot.samplers, sgroup.descriptors);
+		if (samplers_same) {
 			s_sampler_group_stats.hits++;
 			prepared.samplers = sgroup.samplers;
 			if (sampler_group_verify) [[unlikely]] {
@@ -2666,6 +2775,7 @@ void RenderExecutor::PrepareBindings(const ShaderStageRuntime& runtime,
 			sgroup.program     = &program;
 			sgroup.descriptors = snapshot.samplers;
 			sgroup.samplers    = prepared.samplers;
+			sgroup.plan_key    = sampler_key;
 		}
 		s_sampler_group_stats.MaybePrint(sampler_throttle);
 	} else {
@@ -3166,6 +3276,21 @@ void RenderExecutor::FindBuffers(PreparedBindings& prepared) {
 	}
 }
 
+// KYTY_REBIND_TIGHT=1: RebindBuffers takes an unchanged read-only buffer from the cross-draw cache
+// first, with only the checks that case needs. KYTY_VERIFY_REBIND_TIGHT=1 also resolves it normally
+// and reports differences (counted with KYTY_DEBUG_HITS=1).
+static bool RebindTightEnabled() noexcept {
+	static const bool enabled = [] {
+		const char* text = KYTY_GETENV("KYTY_REBIND_TIGHT");
+		return text != nullptr && std::strcmp(text, "1") == 0;
+	}();
+	return enabled;
+}
+static bool VerifyRebindTight() noexcept {
+	static const bool enabled = KYTY_GETENV("KYTY_VERIFY_REBIND_TIGHT") != nullptr;
+	return enabled;
+}
+
 void RenderExecutor::RebindBuffers(PreparedBindings& prepared) {
 	KYTY_PROFILER_FUNCTION();
 	EXIT_IF(prepared.runtime == nullptr || !*prepared.runtime);
@@ -3187,9 +3312,6 @@ void RenderExecutor::RebindBuffers(PreparedBindings& prepared) {
 	// Table mode: buffer entries and the flattened SRT go into the draw's block instead
 	// (TableDword: its address).
 	auto& block = m_table_block;
-	if (layout.table) {
-		block.assign(layout.table_srt_dword, 0u);
-	}
 	const bool cross_v2     = CrossBufferCacheV2Enabled();
 	const bool cross        = !cross_v2 && CrossBufferCacheEnabled();
 	const bool cross_any    = cross || cross_v2;
@@ -3205,6 +3327,58 @@ void RenderExecutor::RebindBuffers(PreparedBindings& prepared) {
 	uint64_t   buf_set       = (keep || cross_any) ? cache.BufferSetGeneration() : 0u;
 	uint64_t   cpu_dirty_gen = cross_v2 ? cache.CpuDirtyGeneration() : 0u;
 	const auto gc_tick       = cross_v2 ? cache.GcTick() + 1u : 0u;
+	const bool tight      = RebindTightEnabled() && cross_v2 && !keep && !cross_verify;
+	uint32_t   tight_hits = 0;
+	if (layout.table) {
+		block.assign(layout.table_srt_dword, 0u);
+	}
+	// The cache entry that holds what resolving buffer i would return now, or null. The tests are
+	// those of the loops below; KeepReadBinding looks for CPU writes every time.
+	const auto take_tight = [&](const ShaderRecompiler::IR::BufferResource& resource,
+	                            const PreparedBindings::BufferSource&       source,
+	                            uint32_t                                    i) -> const CrossBufferCacheEntry* {
+		if (resource.written || source.size == 0 || source.cross_index == 0 ||
+		    source.cross_index > m_cross_buffer_cache_v2.size()) {
+			return nullptr;
+		}
+		auto& entry = m_cross_buffer_cache_v2[source.cross_index - 1u];
+		if (!entry.rebind_valid || entry.address != source.address ||
+		    entry.clamped_size != source.size || entry.id != source.id ||
+		    entry.map_generation != cross_map_gen || (layout.table && entry.device_address == 0) ||
+		    (resource.formatted && (!entry.formatted_ok || entry.image_set != image_set))) {
+			return nullptr;
+		}
+		if (entry.buffer_set != buf_set) {
+			if (!cache.IsBufferAlive(entry.id, entry.address, entry.clamped_size)) {
+				return nullptr;
+			}
+			entry.buffer_set = buf_set;
+		}
+		if (!cache.KeepReadBinding(entry.id, entry.address, entry.clamped_size)) {
+			return nullptr;
+		}
+		if (VerifyRebindTight()) [[unlikely]] {
+			const auto taken            = entry;
+			auto       runtime_resource = resource;
+			if (resource.descriptor_format == ShaderRecompiler::IR::GenericBufferFormat) {
+				runtime_resource.descriptor_format = RuntimeBufferFormat(snapshot, i);
+			}
+			uint32_t          offset  = 0;
+			vk::DeviceAddress address = 0;
+			const auto        made    = NativeStorageBuffer(m_context, source, runtime_resource, offset,
+			                                                layout.table ? &address : nullptr);
+			buf_set = cache.BufferSetGeneration();
+			HitStats::Add(HitStats::RebindChecked);
+			if (made.buffer != taken.info.buffer || made.offset != taken.info.offset ||
+			    made.range != taken.info.range || offset != taken.buffer_offset ||
+			    (layout.table && address != taken.device_address)) {
+				HitStats::Add(HitStats::RebindDiffs);
+				ReportCrossBufferCacheDiff("rebind-tight", source.address, source.size);
+			}
+		}
+		tight_hits++;
+		return &entry;
+	};
 	// The buffer set is refreshed after any slow-path NativeStorageBuffer (ObtainBuffer may merge/delete).
 	for (uint32_t i = 0; i < program.info.buffers.size() && layout.table; i++) {
 		uint32_t                 buffer_offset = 0;
@@ -3212,6 +3386,18 @@ void RenderExecutor::RebindBuffers(PreparedBindings& prepared) {
 		vk::DescriptorBufferInfo info {};
 		const auto&              resource      = program.info.buffers[i];
 		const auto&              source        = prepared.buffer_sources[i];
+		if (tight) {
+			if (const auto* hit = take_tight(resource, source, i); hit != nullptr) {
+				const uint64_t bytes = hit->info.buffer ? hit->info.range : 0u;
+				EXIT_IF(bytes > UINT32_MAX);
+				auto* entry = &block[i * ShaderRecompiler::IR::TableBufferEntryDwords];
+				entry[0]    = static_cast<uint32_t>(hit->device_address);
+				entry[1]    = static_cast<uint32_t>(hit->device_address >> 32u);
+				entry[2]    = static_cast<uint32_t>(bytes);
+				entry[3]    = hit->buffer_offset;
+				continue;
+			}
+		}
 		bool                     cross_hit     = false;
 		CrossBufferCacheEntry*   centry        = nullptr;
 		if (cross_v2 && source.size != 0) {
@@ -3325,6 +3511,13 @@ void RenderExecutor::RebindBuffers(PreparedBindings& prepared) {
 		uint32_t buffer_offset = 0;
 		const auto& resource = program.info.buffers[i];
 		auto&       source   = prepared.buffer_sources[i];
+		if (tight) {
+			if (const auto* hit = take_tight(resource, source, i); hit != nullptr) {
+				prepared.buffers.push_back(hit->info);
+				pack_memory_offset(i, hit->buffer_offset);
+				continue;
+			}
+		}
 		bool        kept     = false;
 		if (keep) {
 			auto& stats = g_buffer_keep_stats;
@@ -3496,8 +3689,11 @@ void RenderExecutor::RebindBuffers(PreparedBindings& prepared) {
 		g_buffer_keep_stats.MaybePrint();
 	}
 	if (cross_any) {
+		g_cross_buffer_cache_stats.rebind_total += tight_hits;
+		g_cross_buffer_cache_stats.rebind_hits += tight_hits;
 		g_cross_buffer_cache_stats.MaybePrint();
 	}
+	HitStats::Add(HitStats::RebindHits, tight_hits);
 	if (!m_track_entries.empty()) {
 		auto& ring = m_context.GetBufferCache().GetUtilityBuffer(MemoryUsage::Stream);
 		EXIT_IF(!ring.HasDeviceAddress());

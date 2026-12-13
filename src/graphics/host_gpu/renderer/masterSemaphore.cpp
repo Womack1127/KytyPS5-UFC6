@@ -94,16 +94,26 @@ void ReportOpRing(uint64_t completed) {
 	}
 	std::printf("gpu-op-ring: completed tick %" PRIu64 ", %" PRIu64 " marks in flight\n", completed,
 	            next - begin);
+	uint64_t end = next;
+	if (GpuZones::g_op_markers != nullptr) {
+		// The GPU is in a mark from `finished` (nothing before it is left) to `started`.
+		const uint64_t started  = GpuZones::g_op_markers[0];
+		const uint64_t finished = GpuZones::g_op_markers[1];
+		std::printf("gpu-op-markers: started %" PRIu64 " finished-before %" PRIu64 " newest %" PRIu64 "\n", started,
+		            finished, next - 1);
+		begin = finished > 8 ? finished - 8 : 1;
+		end   = std::min(next, started + 3);
+	}
 	static constexpr const char* ZoneNames[] = {"unmarked",  "draw",     "draw-predicated",
 	                                            "dispatch",  "mesh-args", "tiler",
 	                                            "dcc-clear", "fault-buffer", "blit",
 	                                            "image-copy", "buffer-copy", "dispatch-async"};
-	for (uint64_t index = begin; index < next; index++) {
+	for (uint64_t index = begin; index < end; index++) {
 		const auto& mark = GpuZones::g_checkpoints[index % GpuZones::CheckpointRing];
 		const auto  zone = static_cast<size_t>(mark.zone);
-		std::printf("gpu-op: tick=%" PRIu64 " zone=%s key=%016" PRIx64 " count=%u instances=%u vs=%016" PRIx64
+		std::printf("gpu-op: #%" PRIu64 " tick=%" PRIu64 " zone=%s key=%016" PRIx64 " count=%u instances=%u vs=%016" PRIx64
 		            " indirect=%016" PRIx64 "\n",
-		            GpuZones::g_checkpoint_ticks[index % GpuZones::CheckpointRing],
+		            index, GpuZones::g_checkpoint_ticks[index % GpuZones::CheckpointRing],
 		            zone < std::size(ZoneNames) ? ZoneNames[zone] : "?", mark.key,
 		            static_cast<uint32_t>(mark.detail[0] >> 32u), static_cast<uint32_t>(mark.detail[0]),
 		            mark.detail[1], mark.detail[2]);
