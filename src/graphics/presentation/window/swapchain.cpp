@@ -11,6 +11,7 @@
 #include "gpu_blit_shaders/gpu_video_out_fxaa_spv.h"
 #include "gpu_blit_shaders/gpu_video_out_overlay_spv.h"
 #include "graphics/host_gpu/graphicContext.h"
+#include "graphics/host_gpu/portability.h"
 #include "graphics/host_gpu/renderer/debug.h"
 #include <SDL3/SDL.h>
 
@@ -963,7 +964,9 @@ void Swapchain::Create() {
 	create_info.compositeAlpha   = composite;
 	switch (Config::GetPresentMode()) {
 		case Config::PresentMode::Mailbox:
-			create_info.presentMode = vk::PresentModeKHR::eMailbox;
+			// Tears on AMD's proprietary driver (RX 6700 XT, 26.11.2, player report), where Fifo does not.
+			create_info.presentMode = Portability::IsAmdProprietary() ? vk::PresentModeKHR::eFifo
+			                                                          : vk::PresentModeKHR::eMailbox;
 			break;
 		case Config::PresentMode::Immediate:
 			create_info.presentMode = vk::PresentModeKHR::eImmediate;
@@ -976,7 +979,11 @@ void Swapchain::Create() {
 		LOGF("warning: requested present mode is unavailable; falling back to Fifo\n");
 		create_info.presentMode = vk::PresentModeKHR::eFifo;
 	}
-	std::printf("present mode: %s\n", vk::to_string(create_info.presentMode).c_str());
+	std::string offered;
+	for (const auto mode: surface.present_modes) {
+		offered += " " + vk::to_string(mode);
+	}
+	std::printf("present mode: %s (offered:%s)\n", vk::to_string(create_info.presentMode).c_str(), offered.c_str());
 	std::fflush(stdout);
 	create_info.clipped = VK_TRUE;
 	m_fg_active          = false;
