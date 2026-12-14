@@ -1167,7 +1167,8 @@ int LaunchStart(const int *v, const LaunchConfig *cfg, wchar_t *msg, int n)
         { L"KYTY_DETILE_DIRECT", L"1" }, { L"KYTY_DESC_POOL_PREALLOC", L"1" }, { L"KYTY_LATE_UPLOAD_JOIN", L"1" },
         { L"KYTY_PM4_FAST_REGS", L"2" }, { L"KYTY_DRAW_LEAN", L"2" }, { L"KYTY_COMPUTE_ADOPT_FAST", L"2" },
         { L"KYTY_BIND_PLAN", L"2" }, { L"KYTY_GPU_MARK_SKIP", L"2" }, { L"KYTY_REBIND_TIGHT", L"1" },
-        { L"KYTY_IMAGE_REFRESH_NARROW", L"1" }, { L"KYTY_UNMAP_DRAIN_NEEDED", L"3" }, { L"KYTY_GPU_READ_QUEUE", L"1" },
+        { L"KYTY_IMAGE_REFRESH_NARROW", L"1" }, { L"KYTY_UNMAP_DRAIN_NEEDED", L"3" }, { L"KYTY_GPU_READ_QUEUE", L"0" },
+        /* read queue off: every slow ray-traced menu had it on (8 starts), none of ~85 with it off; it does not know of writes by address */
         { L"KYTY_CORE_KEEP_OTHERS", L"1" },
         /* full graphics cards (8 GB): the buffer cleanup waits for the GPU once in 30 frames, not in every frame */
         { L"KYTY_GC_DIRTY_INTERVAL", L"30" } };

@@ -835,9 +835,10 @@ std::pair<uint32_t, uint32_t> Image::SanitizeCopyLayers(const Image& source,
 	if (source_type == destination_type) {
 		source_layers = destination_layers = std::min(source_layers, destination_layers);
 	} else if (source_type == vk::ImageType::e2D && destination_type == vk::ImageType::e3D) {
-		source_layers = depth;
+		// Never more layers than the 2D image has: AMD's driver crashes on them while recording the copy.
+		source_layers = std::min(source_layers, depth);
 	} else if (source_type == vk::ImageType::e3D && destination_type == vk::ImageType::e2D) {
-		destination_layers = depth;
+		destination_layers = std::min(destination_layers, depth);
 	}
 	return {source_layers, destination_layers};
 }
@@ -899,6 +900,17 @@ void Image::CopyImage(Image& source, bool stencil) {
 	}
 	auto command = m_scheduler.Current().Handle();
 	GpuZones::Mark(command, DrainStats::Zone::ImageCopy);
+	const bool mixed = source.backing.image_type != backing.image_type;
+	if (mixed && copies[0].extent.depth < base_depth) [[unlikely]] {
+		static std::atomic<uint32_t> logs {0};
+		if (logs.fetch_add(1, std::memory_order_relaxed) < 32) {
+			std::printf("copy-image: volume of %u slices against %u layers, %ux%u address=0x%" PRIx64
+			            " fmt=%d/%d: only the shared layers are copied\n",
+			            base_depth, copies[0].extent.depth, copies[0].extent.width,
+			            copies[0].extent.height, info.data.address,
+			            static_cast<int>(source.backing.format), static_cast<int>(backing.format));
+		}
+	}
 	source.Transit(vk::ImageLayout::eTransferSrcOptimal, vk::AccessFlagBits2::eTransferRead, {},
 	               command);
 	Transit(vk::ImageLayout::eTransferDstOptimal, vk::AccessFlagBits2::eTransferWrite, {}, command);

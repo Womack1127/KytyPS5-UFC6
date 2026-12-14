@@ -124,6 +124,7 @@ Its optimized shaders were rewritten for AMD GPUs (64-lane waves). On NVIDIA car
 Screen tearing with the Mailbox setting should be gone: on AMD it uses VSync (Fifo).
 Fixed since v1.3.3 (it was already in the AMD testing builds): the crash in AMD's driver (amdvlk64.dll) while shaders are built, in the intro videos or
 while loading the main menu; and two problems that could make the game freeze while loading the first 3D scene.
+Also fixed, new in this build: a second crash in the same AMD driver file, while the game copies images.
 Known problem: on an RX 6700 XT the graphics card can still stop responding now and then, which closes the game.
 The cause is not known yet. This build writes more about it to the log, so please send a report if it happens.
 If it crashes or freezes, use "Report a problem" in the launcher and tell us your card and how far you got.
