@@ -438,17 +438,27 @@ bool Installed() {
 	return g_installed.load(std::memory_order_acquire);
 }
 
+thread_local bool g_guest_stack = false;
+
+void SetGuestStack(bool guest) {
+	g_guest_stack = guest;
+}
+
+bool OnGuestStack() {
+	return g_guest_stack;
+}
+
 void ReportFirstChance(uint32_t code, uint64_t address, const uint64_t* parameters,
                        uint32_t parameter_count, const void* context) {
 	if (!g_installed.load(std::memory_order_acquire)) {
 		return;
 	}
 	const auto* registers = static_cast<const CONTEXT*>(context);
-	// While guest code runs, the thread's stack bounds are cleared (RunOnGuestStack): Windows
-	// finds no handler for an exception there, and ends the process without the unhandled-
-	// exception filter.
+	// While guest code runs (RunOnGuestStack) Windows finds no handler for an exception there and
+	// ends the process without the unhandled-exception filter. The stack bounds are either cleared
+	// (KYTY_GUEST_STACK_BOUNDS off) or name the guest stack (on), hence the flag as well.
 	const auto* tib         = reinterpret_cast<const NT_TIB*>(NtCurrentTeb());
-	const bool  guest_stack = tib != nullptr && tib->StackBase == nullptr;
+	const bool  guest_stack = g_guest_stack || (tib != nullptr && tib->StackBase == nullptr);
 	// Exceptions the emulator never raises on purpose, on its own stacks: reported at once (a
 	// stack overflow may leave no stack for the unhandled-exception filter).
 	const bool fatal = code == StackOverflowCode || code == 0xC0000094u || code == 0xC0000095u ||
@@ -487,6 +497,12 @@ bool Installed() {
 
 void ReportFirstChance(uint32_t /*code*/, uint64_t /*address*/, const uint64_t* /*parameters*/,
                        uint32_t /*parameter_count*/, const void* /*context*/) {}
+
+void SetGuestStack(bool /*guest*/) {}
+
+bool OnGuestStack() {
+	return false;
+}
 
 } // namespace Common::LastWords
 
