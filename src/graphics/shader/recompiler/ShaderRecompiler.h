@@ -92,6 +92,11 @@ void SetDenormFlushF32(bool enabled);
 // cannot prove them uniform, so it may keep them in uniform registers (spirvEmitterProgram.cpp,
 // SelectUniformPins).
 [[nodiscard]] bool UniformScalars(uint64_t shader_hash, ShaderType stage);
+// KYTY_RELAXED_FLOAT (off by default; values as KYTY_SCALAR_CLAMP): float min, max and med3 run as
+// the host's own instructions and 32-bit denormal inputs are not flushed. NaN results stay the
+// guest's; the sign of a zero and results from denormals may differ. Shader replacements are
+// looked up by the exact translation first, so they keep matching (KytyPS5 8dbee863).
+[[nodiscard]] bool RelaxedFloat(uint64_t shader_hash, ShaderType stage);
 
 // A float bound for a 16-bit float format (half-float render targets, written storage images of
 // 16-bit float formats) is clamped to the half range first, as the guest GPU's conversion (D3D's,

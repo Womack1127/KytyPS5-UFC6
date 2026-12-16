@@ -125,6 +125,7 @@ struct EmitterState {
 	uint32_t                                         tess_patch_base     = 0;
 
 	const SpirvRequirements                          requirements;
+	bool                                             relaxed_float           = false;
 	uint32_t                                         lane_count              = 1;
 	uint32_t                                         lane_half               = 0;
 	// lane_count == 2: values equal in both wave halves, emitted once in half 0.

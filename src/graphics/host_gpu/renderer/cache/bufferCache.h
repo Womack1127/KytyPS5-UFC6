@@ -294,6 +294,9 @@ public:
 	// it they were dated only at the next readback, so every writer looked unsubmitted
 	// (KYTY_CP_QUEUED_READBACK, run cr2, 2026-10-31).
 	void StampGpuWrites() noexcept;
+	// Thread_Gpu: a program that stores by address is recorded (or deferred) now; with
+	// KYTY_GPU_READ_QUEUE it counts as a writer of every range, since nobody knows what it writes.
+	void NoteAddressWrites(uint64_t shader_hash);
 
 	// KYTY_DEFER_DIRTY_READS=1 (the title in Pro mode, 2026-10-31): an asynchronous compute dispatch whose
 	// program lookup faulted on GPU-written bytes before (a read site, learned per shader) has their
@@ -577,18 +580,26 @@ private:
 	struct InFlightDownload {
 		uint64_t                                   tick = 0;
 		std::vector<std::pair<uint64_t, uint64_t>> ranges;
+		// The readback queue's: published on its own, often long before `tick`.
+		std::shared_ptr<QueuedReadback> queued;
 	};
+	[[nodiscard]] static bool    IsPublished(const InFlightDownload& download) noexcept;
 	std::deque<InFlightDownload> m_inflight_downloads;
 	struct GpuWrite {
 		uint64_t begin = 0;
 		uint64_t end   = 0;
 		uint64_t tick  = 0;
+		uint64_t shader = 0; // NoteAddressWrites
 	};
 	std::unique_ptr<ReadbackQueue> m_readback_queue;
 	std::vector<GpuWrite> m_gpu_writes;
 	size_t                m_gpu_writes_head    = 0;
 	size_t                m_gpu_writes_stamped = 0;
 	bool                  m_gpu_writes_on      = false;
+	// InflightWriteTick's last answer came from a store by address, not from a known range.
+	bool                  m_inflight_by_address = false;
+	uint64_t              m_inflight_named      = 0; // The last writer of a known range.
+	uint64_t              m_inflight_shader     = 0; // The last one that stores by address.
 	// Writes before this tick were not logged (the log started or overflowed).
 	uint64_t              m_gpu_writes_from    = UINT64_MAX;
 	// HasGpuDirtyBytes: tracker pages found clean, valid while m_gpu_dirty_generation is

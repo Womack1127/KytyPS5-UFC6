@@ -122,6 +122,7 @@ private:
 	std::unique_ptr<GuestGpu> m_gpu;
 	VideoOut::VideoOutDriver* m_video_out = nullptr;
 	bool                      m_fault_process_pending = false;
+	bool                      m_flip_since_fault_scan = false;
 	// PrepareBda's current epoch and the epoch of its last synchronization (Thread_Gpu only).
 	std::atomic<uint64_t>     m_bda_epoch {1};
 	uint64_t                  m_bda_synced_epoch = 0;

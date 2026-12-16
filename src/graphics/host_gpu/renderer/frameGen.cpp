@@ -94,6 +94,10 @@ VkFormat        g_swapchain_format = VK_FORMAT_UNDEFINED;
 bool            g_swapchain_hdr    = false;
 
 ffxContext      g_fg_ctx           = nullptr;
+// KYTY_FRAMEGEN_RETIRE (on unless =0): a context replaced during play is destroyed some prepared frames later, when no
+// submitted or recorded command buffer can still use it (EnsureFgContextLocked).
+constexpr uint32_t                                  FG_RETIRE_FRAMES = 16;
+std::vector<std::pair<ffxContext, uint32_t>>        g_fg_retired;
 uint32_t        g_fg_width         = 0;
 uint32_t        g_fg_height        = 0;
 uint32_t        g_fg_max_render_w  = 0;
@@ -351,7 +355,20 @@ void ConfigureFgLocked(bool enable, uint64_t frame_id) {
 	g_fg_enabled = enable;
 }
 
-void DestroyFgContextLocked() {
+void DestroyRetiredLocked(bool all) {
+	for (auto it = g_fg_retired.begin(); it != g_fg_retired.end();) {
+		if (!all && --it->second > 0) {
+			++it;
+			continue;
+		}
+		if (g_api.destroy != nullptr) {
+			(void)g_api.destroy(&it->first, nullptr);
+		}
+		it = g_fg_retired.erase(it);
+	}
+}
+
+void DestroyFgContextLocked(bool retire = false) {
 	if (g_fg_ctx == nullptr) {
 		return;
 	}
@@ -359,7 +376,12 @@ void DestroyFgContextLocked() {
 		ConfigureFgLocked(false, ++g_frame_id);
 	}
 	WaitForSwapchainPresentsLocked();
-	if (g_api.destroy != nullptr) {
+	if (retire) {
+		std::printf("FG: context %ux%u replaced, the old one is kept for %u frames\n", g_fg_width, g_fg_height,
+		            FG_RETIRE_FRAMES);
+		std::fflush(stdout);
+		g_fg_retired.emplace_back(g_fg_ctx, FG_RETIRE_FRAMES);
+	} else if (g_api.destroy != nullptr) {
 		(void)g_api.destroy(&g_fg_ctx, nullptr);
 	}
 	g_fg_ctx           = nullptr;
@@ -376,6 +398,7 @@ void DestroyFgContextLocked() {
 }
 
 bool EnsureFgContextLocked(const PrepareFrame& frame) {
+	DestroyRetiredLocked(false);
 	const uint32_t need_render_w = std::max({g_swapchain_width, frame.width, frame.output_width});
 	const uint32_t need_render_h = std::max({g_swapchain_height, frame.height, frame.output_height});
 	if (g_fg_ctx != nullptr && g_fg_width == g_swapchain_width && g_fg_height == g_swapchain_height &&
@@ -384,7 +407,10 @@ bool EnsureFgContextLocked(const PrepareFrame& frame) {
 	    need_render_h <= g_fg_max_render_h) {
 		return true;
 	}
-	DestroyFgContextLocked();
+	// On by default since 1.3.5 (AMD frame-generation crash, hole 1): KYTY_FRAMEGEN_RETIRE=0 destroys at once.
+	static const bool retire = KYTY_GETENV("KYTY_FRAMEGEN_RETIRE") == nullptr ||
+	                           KYTY_GETENV("KYTY_FRAMEGEN_RETIRE")[0] != '0';
+	DestroyFgContextLocked(retire);
 
 	const uint32_t ffx_format = VkFormatToFfxSurfaceFormat(g_swapchain_format);
 	if (ffx_format == FFX_API_SURFACE_FORMAT_UNKNOWN || g_swapchain_width == 0 ||
@@ -767,6 +793,7 @@ void DestroySwapchain() {
 	if (g_swapchain_ctx == nullptr && g_fg_ctx == nullptr) {
 		return;
 	}
+	DestroyRetiredLocked(true); // the caller waited for the game queue (swapchain.cpp)
 	// Follow AMD's shutdown sequence (super-resolution-interpolation.md:504-523):
 	// disable FG, clear UI resource, destroy FG context, then destroy FG swapchain context.
 	DestroyFgContextLocked();

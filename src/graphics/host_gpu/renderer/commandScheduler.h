@@ -261,6 +261,8 @@ private:
 		DrainStats::Zone zone;
 		uint64_t         key;
 		uint64_t         pixels; // Render area of the interval's first draw.
+		uint64_t         order = 0; // KYTY_DEBUG_ZONE_ORDER
+		uint32_t         queue = 0;
 	};
 	static void MarkZoneThunk(void* context, vk::CommandBuffer buffer, DrainStats::Zone zone,
 	                          uint64_t key, uint64_t pixels);

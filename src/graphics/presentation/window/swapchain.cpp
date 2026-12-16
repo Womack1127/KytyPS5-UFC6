@@ -1083,7 +1083,6 @@ void Swapchain::Destroy() {
 	m_overlay_descriptors = nullptr;
 	m_overlay_sampler     = nullptr;
 	m_filter.Release(graphics.device);
-	ReleaseFgUiImage();
 	ReleaseShotBuffer();
 	m_transfer_src = false;
 
@@ -1111,6 +1110,9 @@ void Swapchain::Destroy() {
 			graphics.device.destroySwapchainKHR(m_handle, nullptr);
 		}
 	}
+	// After FrameGen::DestroySwapchain, which waits for AMD's presents on their own queue: they read
+	// this UI image (1.3.5, AMD frame-generation crash, hole 2: it was freed before that wait).
+	ReleaseFgUiImage();
 
 	m_fg_active          = false;
 	m_dlssg_active       = false;

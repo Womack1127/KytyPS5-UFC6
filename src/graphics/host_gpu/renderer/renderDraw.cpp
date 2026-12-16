@@ -4067,6 +4067,31 @@ bool RenderExecutor::PrepareDrawRenderState(CommandBuffer& buffer, const DrawCal
 	if (state.ps_active && !state.programs.pixel) {
 		return false;
 	}
+	// KYTY_SKIP_EMPTY_SCISSOR=1: an empty screen scissor rasterizes nothing in any viewport; only
+	// what the vertex stages write to buffers would remain (KytyPS5 b727a1fa).
+	static const bool skip_empty_scissor = [] {
+		const char* text = KYTY_GETENV("KYTY_SKIP_EMPTY_SCISSOR");
+		return text != nullptr && text[0] == '1';
+	}();
+	if (skip_empty_scissor) {
+		const auto& vp = buffer.GetRegisters().GetScreenViewport();
+		if (vp.screen_scissor_right <= vp.screen_scissor_left ||
+		    vp.screen_scissor_bottom <= vp.screen_scissor_top) [[unlikely]] {
+			bool writes = false;
+			for (uint32_t stage = 0; stage < state.programs.VertexStageCount(); stage++) {
+				writes |= HasShaderBufferWrites(state.VertexInfo(stage).stage) ||
+				          state.VertexInfo(stage).stage.program->has_address_writes;
+			}
+			static std::atomic<uint64_t> skipped {0};
+			if (!writes) {
+				if (const auto n = skipped.fetch_add(1, std::memory_order_relaxed) + 1;
+				    n == 1 || n % 10000 == 0) {
+					std::printf("skip-empty-scissor: %llu draws\n", static_cast<unsigned long long>(n));
+				}
+				return false;
+			}
+		}
+	}
 	if (DebugSkipShader(state.ps_active ? state.PsInputInfo().stage.program->shader_hash : 0,
 	                    DebugShaderKind::Pixel, draw.index_count > 6 || draw.indirect_args != 0) ||
 	    DebugSkipShader(state.VertexInfo(0).stage.program->shader_hash, DebugShaderKind::Vertex))
@@ -6801,6 +6826,11 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
 	}
 	if (state.ps_active && !draw.IsIndexed()) {
 		SetDrawDebugPhase(buffer, submit_id, draw, 0x300u);
+	}
+	for (const auto* stage: stages) {
+		if (stage->runtime->program->has_address_writes) {
+			m_context.GetBufferCache().NoteAddressWrites(stage->runtime->program->shader_hash);
+		}
 	}
 	CommitBindings(buffer, vk::PipelineBindPoint::eGraphics, pipeline, stages);
 	if (!mesh_active) {

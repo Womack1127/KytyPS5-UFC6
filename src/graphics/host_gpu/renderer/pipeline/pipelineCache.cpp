@@ -48,6 +48,8 @@
 #include <cstring>
 #include <filesystem>
 #include <fmt/format.h>
+#include <iterator>
+#include <fstream>
 #include <future>
 #include <limits>
 #include <memory>
@@ -2002,6 +2004,8 @@ void PipelineCache::InitializeShaderPrecompile() {
 	bool carried  = false;
 	bool from_map = false;
 	auto records  = m_program_cache->recording.Open(path, key, carry ? &carried : nullptr);
+	// Records from here on come from the shipped map; records.size() when there are none.
+	size_t map_from = records.size();
 	// The shipped map was recorded on NVIDIA; the replay adapts it to this GPU's subgroups. AMD's
 	// proprietary driver crashed on three of its shaders until their shuffle chains were hidden
 	// (HideShuffleChains). Others start empty and record their own journal.
@@ -2032,7 +2036,45 @@ void PipelineCache::InitializeShaderPrecompile() {
 			if (!records.empty()) {
 				carried  = true;
 				from_map = true;
+				map_from = 0;
 			}
+		}
+	}
+	// KYTY_SHADER_MAP_MERGE=0 (default on): a journal that has records never got the entries of the
+	// shipped map it does not know (an RX 6700 XT waited 31 s for 20 shaders the map held). Read each
+	// map once into it: the file beside the journal names the last one merged.
+	static const bool merge = [] {
+		const char* value = KYTY_GETENV("KYTY_SHADER_MAP_MERGE");
+		return value == nullptr || std::strcmp(value, "0") != 0;
+	}();
+	std::filesystem::path merged_path = path;
+	merged_path.replace_extension(".mapmerged");
+	std::string map_digest;
+	if (const char* map_env = KYTY_GETENV("KYTY_SHADER_MAP");
+	    merge && map_vendor_ok && !records.empty() && map_env != nullptr && map_env[0] != '\0') {
+		std::ifstream     map_file(map_env, std::ios::binary);
+		const std::string map_text((std::istreambuf_iterator<char>(map_file)), {});
+		std::string       merged_digest;
+		std::ifstream(merged_path) >> merged_digest;
+		map_digest = map_text.empty()
+		                 ? std::string {}
+		                 : fmt::format("{:016x}", XXH3_64bits(map_text.data(), map_text.size()));
+		if (map_digest == merged_digest) {
+			map_digest.clear();
+		}
+		if (!map_digest.empty() && !from_map) {
+			const char* root_env  = KYTY_GETENV("KYTY_SHADER_MAP_ROOT");
+			const auto  game_root = root_env != nullptr && root_env[0] != '\0'
+			                            ? std::filesystem::path(root_env)
+			                            : std::filesystem::path(LibKernel::FileSystem::GetRealFilename("/app0"));
+			ShaderPrecompile::MapRebuildStats map_stats {};
+			auto from_shipped = ShaderPrecompile::RebuildJournalFromMap(map_env, game_root, &map_stats);
+			PipelineCacheLog("Shader map: merging {}/{} records into a journal of {}",
+			                 map_stats.rebuilt_records, map_stats.total_records, records.size());
+			if (from_shipped.empty()) {
+				map_digest.clear(); // Game files not readable now: try again at the next start.
+			}
+			std::ranges::move(from_shipped, std::back_inserter(records));
 		}
 	}
 	if (records.empty()) return;
@@ -2042,8 +2084,13 @@ void PipelineCache::InitializeShaderPrecompile() {
 	                           : "");
 	m_precompile_done.store(false, std::memory_order_release);
 	m_precompile_thread =
-	    std::jthread([this, carried, from_map, records = std::move(records)]() mutable {
-		    ReplayPrecompiled(std::move(records), carried, from_map);
+	    std::jthread([this, carried, map_from, records = std::move(records),
+	                  merged_path = std::move(merged_path), map_digest = std::move(map_digest)]() mutable {
+		    ReplayPrecompiled(std::move(records), carried, map_from);
+		    // A failed write closed the journal: the entries are not on disk, so merge again next time.
+		    if (!map_digest.empty() && m_program_cache->recording.IsOpen()) {
+			    std::ofstream(merged_path, std::ios::trunc) << map_digest << "\n";
+		    }
 	    });
 }
 
@@ -2103,7 +2150,7 @@ void PipelineCache::WaitForPrecompile() {
 
 void PipelineCache::ReplayPrecompiled(std::vector<ShaderPrecompile::PermutationRecord> records,
                                       bool                                           carried,
-                                      bool                                           from_map) {
+                                      size_t                                         map_from) {
 	KYTY_PROFILER_THREAD("ShaderPrecompile");
 	// The first draw waits for the replay, so it translates and compiles the records on several
 	// threads without the cache lock, then adds them in order under it.
@@ -2123,12 +2170,12 @@ void PipelineCache::ReplayPrecompiled(std::vector<ShaderPrecompile::PermutationR
 		return on;
 	}();
 	static const bool adapt_gpu_env = PrecompileEnvFlag("KYTY_PRECOMPILE_ADAPT_GPU");
-	const bool        adapt_gpu     = adapt_gpu_env || from_map;
-	if (adapt_gpu) {
+	const size_t      adapt_from    = adapt_gpu_env ? 0 : map_from;
+	if (adapt_from < records.size()) {
 		const uint32_t host_sg  = m_graphics.SupportsComputeWave64() ? 64u : 32u;
 		const uint32_t max_lds  = m_graphics.GetPhysicalDeviceProperties().limits.maxComputeSharedMemorySize;
 		size_t         adapted  = 0;
-		for (auto& record: records) {
+		for (auto& record: std::span(records).subspan(adapt_from)) {
 			if (auto* cs = std::get_if<ShaderComputeInputInfo>(&record.info)) {
 				const bool need_lds_storage = cs->lds_size_dwords * 4u > max_lds;
 				if (cs->host_subgroup_size != host_sg || cs->lds_storage != need_lds_storage) {
@@ -2149,12 +2196,29 @@ void PipelineCache::ReplayPrecompiled(std::vector<ShaderPrecompile::PermutationR
 		                 adapted, host_sg, max_lds);
 	}
 
+	if (map_from != 0 && map_from < records.size()) {
+		// Merged map: keep only the entries the journal does not have, now that both fit this GPU.
+		std::unordered_set<uint64_t> known;
+		std::vector<uint8_t>         encoded;
+		size_t                       index   = 0;
+		const auto                   removed = std::erase_if(records, [&](const auto& record) {
+			const bool from_map = index++ >= map_from;
+			if (!ShaderPrecompile::Encode(record, encoded)) {
+				return from_map;
+			}
+			return !known.insert(XXH3_64bits(encoded.data(), encoded.size())).second && from_map;
+		});
+		PipelineCacheLog("Shader map: {} new records merged, {} known already",
+		                 records.size() - map_from, removed);
+	}
+
 	const auto options_for = ReplayOptions;
 	// An older build's journal goes into the new one whole, as a journal of this build keeps its
 	// records: the ones this mode skips (Pro-only shaders in a base run) must reach the next run.
-	if (carried) {
+	// Records merged from the map are new to it in any case.
+	if (carried || map_from < records.size()) {
 		std::unique_lock append_lock(m_program_cache->programs_mutex);
-		for (const auto& record: records) {
+		for (const auto& record: std::span(records).subspan(carried ? 0 : map_from)) {
 			(void)m_program_cache->recording.Append(record, !precompile_fast);
 		}
 		if (precompile_fast) {

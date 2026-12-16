@@ -86,6 +86,13 @@ the frames shown and the real ones, or that frame generation is not running.
 AMD GPUS
 The optimized shaders now load on AMD GPUs too (tested in replay on RDNA2 integrated graphics only).
 On Radeon RX 6000 cards one of them, which crashed AMD's shader compiler in the intro videos, is left out.
+MORE LOGGING ON AMD CARDS (new in 1.3.5): on AMD graphics cards this version writes much more to the play log than
+earlier versions: how evenly frames reach the screen, how long each step of a frame takes, GPU work that gets stuck,
+and AMD's own error checks in FSR and frame generation. We need it to find and fix the slow-motion fights, the
+flashing and the frame generation crash on AMD cards. It did not lower the frame rate in our tests, but it is heavier
+than before and may cost some FPS on your PC. Please leave it on and send your log with "Report a problem".
+New setting, any card: Settings > Advanced > Crash report mode (off by default). If the game crashes, turn it on, play
+until it crashes and send the log: it then names the exact GPU step. It costs about 13% FPS, so turn it off after.
 {amd_note}
 PARSECTAGON ONLINE (overlay by thyaguster)
 The Parsectagon overlay is included: Casual, Ranked and Championship online lobbies, blood presets, rulesets
@@ -125,6 +132,9 @@ Screen tearing with the Mailbox setting should be gone: on AMD it uses VSync (Fi
 Fixed since v1.3.3 (it was already in the AMD testing builds): the crash in AMD's driver (amdvlk64.dll) while shaders are built, in the intro videos or
 while loading the main menu; and two problems that could make the game freeze while loading the first 3D scene.
 Also fixed, new in this build: a second crash in the same AMD driver file, while the game copies images.
+New in 1.3.5: two places that could crash with AMD FSR frame generation are fixed (when the picture size changes
+during play, and when the window closes or changes size). We are not sure yet that these were the crash players saw:
+if it still crashes, turn on Crash report mode and send the log.
 Known problem: on an RX 6700 XT the graphics card can still stop responding now and then, which closes the game.
 The cause is not known yet. This build writes more about it to the log, so please send a report if it happens.
 If it crashes or freezes, use "Report a problem" in the launcher and tell us your card and how far you got.

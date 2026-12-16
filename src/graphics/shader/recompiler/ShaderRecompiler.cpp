@@ -597,6 +597,15 @@ bool ScalarClampOnly(uint64_t shader_hash, ShaderType stage) {
 	return ShaderSwitchSelects(text, shader_hash, stage);
 }
 
+bool RelaxedFloat(uint64_t shader_hash, ShaderType stage) {
+	static const std::string text = [] {
+		auto value = ShaderSwitchText("KYTY_RELAXED_FLOAT");
+		std::printf("shader-recompiler: KYTY_RELAXED_FLOAT=%s\n", value.empty() ? "0" : value.c_str());
+		return value;
+	}();
+	return ShaderSwitchSelects(text, shader_hash, stage);
+}
+
 bool UniformScalars(uint64_t shader_hash, ShaderType stage) {
 	static const std::string text = [] {
 		auto v = ShaderSwitchText("KYTY_UNIFORM_SCALARS");
@@ -1168,6 +1177,10 @@ CompileResult CompileProgram(TranslateResult translated, const CompileOptions& o
 	                               .count()));
 	const bool replaced = ApplyShaderReplacement(ir, options.input_info, spirv);
 	if (!replaced) {
+		if (RelaxedFloat(ir.shader_hash, ir.stage)) {
+			// Only now: the lookup above goes by the exact translation.
+			spirv = Spirv::EmitProgram(ir, options.input_info, true);
+		}
 		RunLightweightSpirvOpt(spirv, GetSpirvOptMode());
 	}
 	// LocalSize of the module that will run (a replacement may change it); see shaders.cpp.

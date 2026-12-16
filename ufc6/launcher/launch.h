@@ -86,6 +86,7 @@ enum {
     LO_ENGINE,
     LO_OVERLAY,
     LO_DIAG,
+    LO_CRASHREP,
     LO_ASYNC_PIPE,
     LO_SHADER_PRE,
     LO_X20,

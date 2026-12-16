@@ -9,6 +9,11 @@
 #include <cstdlib>
 #include <string>
 #include <type_traits>
+#if defined(_MSC_VER)
+#include <intrin.h>
+#else
+#include <x86intrin.h>
+#endif
 
 // Opt-in accounting of host waits on the GPU (--drain-stats). Wait sites record their kind and
 // duration under the calling thread's innermost reason scope and the PM4 packet it is executing.
@@ -302,6 +307,13 @@ void                   TimelineWait(Kind kind, Reason reason, uint32_t pm4_op,
 [[nodiscard]] bool     QueueSyncActive() noexcept;
 // The guest queue Thread_Gpu processes (see above).
 [[nodiscard]] uint32_t CurrentGuestQueue() noexcept;
+// KYTY_DEBUG_ZONE_ORDER=1: number of the last GPU zone mark, and whether a queue event followed it.
+inline std::atomic<uint64_t> g_zone_order {0};
+inline std::atomic<bool>     g_zone_order_break {false};
+[[nodiscard]] inline bool    ZoneOrderEnabled() noexcept {
+	static const bool enabled = std::getenv("KYTY_DEBUG_ZONE_ORDER") != nullptr;
+	return enabled;
+}
 // Prints "tl qs <what> <ns> <queue> <draws> <dispatches> <text>".
 void                   QueueSyncLine(const char* what, const std::string& text) noexcept;
 // Thread_Gpu finished a draw or dispatch packet of the current queue.
@@ -383,21 +395,21 @@ private:
 };
 
 // Times a lookup that is usually a cache hit and records it only when it took at least 1 ms,
-// i.e. it compiled something. Costs one relaxed load when drain stats are off.
+// i.e. it compiled something. Costs one relaxed load when drain stats are off. It runs for every
+// draw, so it reads the CPU's counter; the system clock (10 times dearer) only converts a slow one.
 class SlowLookupTimer final {
 public:
 	explicit SlowLookupTimer(Kind kind) noexcept: m_kind(kind), m_enabled(Enabled()) {
 		if (m_enabled) {
-			m_start = std::chrono::steady_clock::now();
+			(void)ClockBase();
+			m_start = __rdtsc();
 		}
 	}
 	~SlowLookupTimer() {
 		if (m_enabled) {
-			const auto ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
-			                    std::chrono::steady_clock::now() - m_start)
-			                    .count();
-			if (ns >= 1000000) {
-				Record(m_kind, t_reason, t_pm4_op, static_cast<uint64_t>(ns));
+			// No CPU counts fewer than 500,000 in a millisecond.
+			if (const uint64_t ticks = __rdtsc() - m_start; ticks >= 500000) [[unlikely]] {
+				RecordSlow(ticks);
 			}
 		}
 	}
@@ -405,9 +417,27 @@ public:
 	SlowLookupTimer& operator=(const SlowLookupTimer&) = delete;
 
 private:
-	std::chrono::steady_clock::time_point m_start {};
-	Kind                                  m_kind;
-	bool                                  m_enabled;
+	struct Base {
+		uint64_t                              ticks = __rdtsc();
+		std::chrono::steady_clock::time_point time  = std::chrono::steady_clock::now();
+	};
+	static const Base& ClockBase() {
+		static const Base base;
+		return base;
+	}
+	// The counter's rate comes from the time since the first timer, which a slow lookup is part of.
+	void RecordSlow(uint64_t ticks) const {
+		const auto& base    = ClockBase();
+		const auto  elapsed = std::chrono::duration<double, std::nano>(std::chrono::steady_clock::now() - base.time);
+		const auto  ns      = static_cast<double>(ticks) * elapsed.count() / static_cast<double>(__rdtsc() - base.ticks);
+		if (ns >= 1000000.0) {
+			Record(m_kind, t_reason, t_pm4_op, static_cast<uint64_t>(ns));
+		}
+	}
+
+	uint64_t m_start = 0;
+	Kind     m_kind;
+	bool     m_enabled;
 };
 
 // Times one blocking wait. Construct it only on the path that actually blocks.

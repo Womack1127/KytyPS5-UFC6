@@ -588,6 +588,7 @@ void RenderContext::ReportMipStats(void* dst, uint32_t size, bool reset) {
 }
 
 void RenderContext::TickFrame() {
+	m_flip_since_fault_scan = true;
 	PassCensus::NoteFlip();
 	HitStats::Flip();
 	DebugUnmapTest();
@@ -603,10 +604,21 @@ void RenderContext::RunGarbageCollector(bool on_flip) {
 		const char* text = KYTY_GETENV("KYTY_FAULT_SCAN_ON_FLIP");
 		return text == nullptr || text[0] != '0';
 	}();
+	// KYTY_FAULT_SCAN_GPU_FLIP=1: "on a flip" also means one the guest put in its command buffers
+	// (CommandProcessor::Flip). on_flip is only set for flips submitted by the CPU; UFC 6 makes none,
+	// so its missing pages were never collected.
+	static const bool gpu_flips = [] {
+		const char* text = KYTY_GETENV("KYTY_FAULT_SCAN_GPU_FLIP");
+		return text != nullptr && text[0] == '1';
+	}();
+	if (gpu_flips) {
+		on_flip = m_flip_since_fault_scan;
+	}
 	static const bool ab = AbSelected("faultflip");
 	const bool        coalesce = scan_on_flip && !(ab && AbFeatureOff());
 	if (m_fault_process_pending && (!coalesce || on_flip)) {
 		m_fault_process_pending = false;
+		m_flip_since_fault_scan = false;
 		m_buffer_cache.ProcessFaultBuffer();
 	} else {
 		m_command_scheduler.PopPendingOperations(false);

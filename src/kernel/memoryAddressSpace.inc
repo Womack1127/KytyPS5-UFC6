@@ -1248,6 +1248,7 @@ private:
 #if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
 		constexpr uint64_t MinimumRegionSize = 0x1000000;
 		const auto         process           = GetCurrentProcess();
+		uint32_t           retries           = 0;
 		for (const auto& [guest_start, guest_end]: regions) {
 			auto next_addr = guest_start;
 			while (next_addr < guest_end) {
@@ -1268,6 +1269,14 @@ private:
 					auto* ptr = VirtualAlloc2(
 					    process, reinterpret_cast<void*>(reserve_start), reserve_end - reserve_start,
 					    MEM_RESERVE | MEM_RESERVE_PLACEHOLDER, PAGE_NOACCESS, nullptr, 0);
+					if (ptr == nullptr && retries < 100) {
+						// Another thread (an overlay, a driver) took a piece after the look: look again
+						// and reserve around it, as around anything that was there before.
+						retries++;
+						std::printf("guest address space changed at 0x%016" PRIx64 ", looking again (%u)\n",
+						            reserve_start, retries);
+						continue;
+					}
 					if (reinterpret_cast<uint64_t>(ptr) != reserve_start) {
 						EXIT("failed to reserve guest address space at 0x%016" PRIx64
 						     ", size 0x%016" PRIx64 "\n",

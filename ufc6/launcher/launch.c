@@ -198,6 +198,9 @@ const LaunchOpt LOPTS[NLOPTS] = {
     { "diag", L"Diagnostics log",
       L"Log 30-second GPU drain stats and nvidia-smi clocks/temps to _Logs.",
       NULL, LTAB_ADVANCED, LK_TOGGLE, 1, 1, 0, 1, 1, 0, { 0 } },
+    { "crash_report", L"Crash report mode",
+      L"If the game crashes, the log names the exact GPU step. Costs about 13% FPS: turn it on only to send us a crash log.",
+      NULL, LTAB_ADVANCED, LK_TOGGLE, 1, 0, 0, 1, 1, 0, { 0 } },
     { "async_pipe", L"Async pipelines",
       L"Skip draws whose pipeline is still compiling instead of stalling.",
       L"Performance: High", LTAB_ADVANCED, LK_TOGGLE, 0, 1, 0, 1, 1, 0, { 0 } },
@@ -370,7 +373,7 @@ void LaunchDetectDefaultPaths(LaunchConfig *cfg, int overwriteExisting)
         TrimTrailingSlash(cfg->runDir);
     }
     if (overwriteExisting || !cfg->gameDir[0]) {
-        if (DirExists(L"<game>")) lstrcpynW(cfg->gameDir, L"<game>", MAX_PATH);
+        if (DirExists(L"E:\\Games\\ufc 6 (2)")) lstrcpynW(cfg->gameDir, L"E:\\Games\\ufc 6 (2)", MAX_PATH);
         else _snwprintf(cfg->gameDir, MAX_PATH, L"%s\\Games\\UFC 6", home);
         cfg->gameDir[MAX_PATH - 1] = 0;
         TrimTrailingSlash(cfg->gameDir);
@@ -1167,13 +1170,30 @@ int LaunchStart(const int *v, const LaunchConfig *cfg, wchar_t *msg, int n)
         { L"KYTY_DETILE_DIRECT", L"1" }, { L"KYTY_DESC_POOL_PREALLOC", L"1" }, { L"KYTY_LATE_UPLOAD_JOIN", L"1" },
         { L"KYTY_PM4_FAST_REGS", L"2" }, { L"KYTY_DRAW_LEAN", L"2" }, { L"KYTY_COMPUTE_ADOPT_FAST", L"2" },
         { L"KYTY_BIND_PLAN", L"2" }, { L"KYTY_GPU_MARK_SKIP", L"2" }, { L"KYTY_REBIND_TIGHT", L"1" },
-        { L"KYTY_IMAGE_REFRESH_NARROW", L"1" }, { L"KYTY_UNMAP_DRAIN_NEEDED", L"3" }, { L"KYTY_GPU_READ_QUEUE", L"0" },
-        /* read queue off: every slow ray-traced menu had it on (8 starts), none of ~85 with it off; it does not know of writes by address */
+        { L"KYTY_IMAGE_REFRESH_NARROW", L"1" }, { L"KYTY_UNMAP_DRAIN_NEEDED", L"3" }, { L"KYTY_GPU_READ_QUEUE", L"1" },
+        /* 1.3.5: read queue on again. The slow ray-traced menu it caused is repaired (engine 4577a8fe writers by address,
+           5b10e66c published reads no longer in flight); fights 20261215_224225: 57.2-57.7 fps, p99 22.5-23.0 ms
+           against 49-52 fps, p99 26-34 ms with it off. Untested on AMD. */
         { L"KYTY_CORE_KEEP_OTHERS", L"1" },
         /* full graphics cards (8 GB): the buffer cleanup waits for the GPU once in 30 frames, not in every frame */
-        { L"KYTY_GC_DIRTY_INTERVAL", L"30" } };
+        { L"KYTY_GC_DIRTY_INTERVAL", L"30" },
+        /* 1.3.5: the Pro ray-tracing sort holds its pages before it runs, so no sort waits up to 0.5 s for a lost result
+           (the user's two test sessions 2026-12-15, 28 + 13 min: 0 freezes over 150 ms; 25 of 29 older logs had them) */
+        { L"KYTY_SORT_PREFETCH", L"1" } };
     for (int i = 0; i < (int)(sizeof SET / sizeof SET[0]); i++) Env(SET[i][0], SET[i][1]);
     Env(L"KYTY_FSR_VERSION", v[LO_PRO] == 2 && v[LO_FSRVER] ? L"3" : NULL);
+
+    /* 1.3.5 AMD diagnostics (the user 2026-12-16: slow motion, flashing and the frame-generation crash on AMD cards). Replays
+       on our card: no FPS cost (42.2 / 42.4 against 41.7 / 40.4 fps). Pacing every 120 flips, latency stages and stalled GPU
+       queues every 5 s, AMD's own error checks in FSR and frame generation, the address of a lost device. */
+    LaunchPc pc;
+    LaunchDetectPc(v, cfg, &pc);
+    static const wchar_t *const AMD_DIAG[] = { L"KYTY_DEBUG_PACING", L"KYTY_DEBUG_LATENCY", L"KYTY_DEBUG_QUEUES", L"KYTY_FSR_LOG",
+                                               L"KYTY_FRAMEGEN_LOG", L"KYTY_DEBUG_DEVICE_FAULT_LITE" };
+    for (int i = 0; i < (int)(sizeof AMD_DIAG / sizeof AMD_DIAG[0]); i++) Env(AMD_DIAG[i], pc.vendor == 0x1002 ? L"1" : NULL);
+    /* Crash report mode (any card): the lost device names its draw or dispatch; a marker per draw, about 13% FPS in replays
+       (34.8 / 36.7 against 41.7 / 40.4 fps). */
+    Env(L"KYTY_DEBUG_GPU_CHECKPOINTS", v[LO_CRASHREP] ? L"1" : NULL);
 
     /* Test hook for switch bisects: <runDir>\launcher-env.txt, one KYTY_NAME=value per line (# = comment,
        empty value = unset), applied after everything above. */
@@ -1928,7 +1948,7 @@ int LaunchSelfTest(void)
 
     /* 4. Command-line builder verifies all new emulator flags */
     LaunchConfig cfg; ZeroMemory(&cfg, sizeof cfg);
-    wcscpy(cfg.runDir, L"C:\\kyty\\run"); wcscpy(cfg.gameDir, L"<games>\\UFC6");
+    wcscpy(cfg.runDir, L"C:\\kyty\\run"); wcscpy(cfg.gameDir, L"E:\\Games\\UFC6");
     wcscpy(cfg.userName, L"Champ01");
     for (int i = 0; i < NLOPTS; i++) tv[i] = LOPTS[i].def;
     tv[LO_WINDOW] = 1; tv[LO_WINSIZE] = 3; tv[LO_PRESENT] = 1; tv[LO_HDR] = 1; tv[LO_GPU] = 2;
@@ -1965,6 +1985,7 @@ int LaunchSelfTest(void)
     if (strcmp(LOPTS[LO_ONLINE].id, "online") || LOPTS[LO_ONLINE].def != 0) return 9040;   /* Online mode starts off */
     if (strcmp(LOPTS[LO_TWO_PLAYERS].id, "two_players") || LOPTS[LO_TWO_PLAYERS].def != 0 || LOPTS[LO_TWO_PLAYERS].tab != LTAB_CONTROLS) return 9046;
     if (strcmp(LOPTS[LO_FSRVER].id, "fsr_ver") || LOPTS[LO_FSRVER].def != 0 || LOPTS[LO_FSRVER].nvals != 2) return 9047;
+    if (strcmp(LOPTS[LO_CRASHREP].id, "crash_report") || LOPTS[LO_CRASHREP].def != 0 || LOPTS[LO_CRASHREP].tab != LTAB_ADVANCED) return 9048;   /* costs FPS: off */
     {   /* a crashed engine's CPU sets are taken back, others stay; this process plays the other program */
         wchar_t tmp[MAX_PATH], file[MAX_PATH]; ULONG sz = 0, ids[2], got[8], cnt = 0;
         GetSystemCpuSetInformation(NULL, 0, &sz, GetCurrentProcess(), 0);
@@ -1987,9 +2008,13 @@ int LaunchSelfTest(void)
         LaunchConfig xcfg; ZeroMemory(&xcfg, sizeof xcfg);
         wcscpy(xcfg.runDir, L"C:\\Users\\Demo\\kyty-ufc6\\run");
         LaunchDetectDefaultPaths(&xcfg, 0);
+#ifdef UFC6_PUBLIC
+        if (xcfg.x20Dir[0]) return 9017;   /* the public build has no X20 support: the folder stays empty (LaunchDetectDefaultPaths) */
+#else
         if (wcscmp(xcfg.x20Dir, L"C:\\Users\\Demo\\kyty-ufc6")) return 9017;
+#endif
         wchar_t xcmd[1024];
-        BuildX20CommandLine(xcfg.x20Dir, L"Local\\UFC6-Cheats-x20-stop-1", xcmd, 1024);
+        BuildX20CommandLine(L"C:\\Users\\Demo\\kyty-ufc6", L"Local\\UFC6-Cheats-x20-stop-1", xcmd, 1024);
         if (!wcsstr(xcmd, L"\"C:\\Users\\Demo\\kyty-ufc6\\.venv\\Scripts\\python.exe\" -m x20_daemon --config \"C:\\Users\\Demo\\kyty-ufc6\\config.json\" --stop-event Local\\UFC6-Cheats-x20-stop-1"))
             return 9018;
     }

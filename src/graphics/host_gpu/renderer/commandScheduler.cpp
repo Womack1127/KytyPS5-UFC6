@@ -663,7 +663,9 @@ void CommandScheduler::BeginZones() {
 
 void CommandScheduler::MarkZone(DrainStats::Zone zone, uint64_t key, uint64_t pixels) {
 	if (!m_zone_marks.empty() && m_zone_marks.back().zone == zone &&
-	    m_zone_marks.back().key == key) {
+	    m_zone_marks.back().key == key &&
+	    !(DrainStats::ZoneOrderEnabled() &&
+	      DrainStats::g_zone_order_break.load(std::memory_order_relaxed))) {
 		return;
 	}
 	// The chunk's last query closes the buffer; work past a full chunk joins the current zone.
@@ -676,6 +678,11 @@ void CommandScheduler::MarkZone(DrainStats::Zone zone, uint64_t key, uint64_t pi
 	    m_zone_chunk * ZoneChunkQueries + static_cast<uint32_t>(m_zone_marks.size()));
 	DrainStats::NoteBarrier("timestamp gpu-zone", vk::PipelineStageFlagBits::eBottomOfPipe, 0);
 	m_zone_marks.push_back({zone, key, pixels});
+	if (DrainStats::ZoneOrderEnabled()) {
+		DrainStats::g_zone_order_break.store(false, std::memory_order_relaxed);
+		m_zone_marks.back().order = DrainStats::g_zone_order.fetch_add(1, std::memory_order_relaxed) + 1;
+		m_zone_marks.back().queue = DrainStats::CurrentGuestQueue();
+	}
 }
 
 void CommandScheduler::CostMapThunk(void* context, vk::CommandBuffer buffer,
@@ -967,6 +974,13 @@ void CommandScheduler::ReadZones(uint32_t chunk, const std::vector<ZoneMark>& ma
 		samples.push_back(
 		    {marks[i].zone, marks[i].key, marks[i].pixels,
 		     static_cast<uint64_t>(static_cast<double>(values[i + 1] - values[i]) * period)});
+	}
+	if (DrainStats::ZoneOrderEnabled()) {
+		for (size_t i = 0; i < marks.size(); i++) {
+			std::printf("zo %" PRIu64 " %" PRIu64 " %u %016" PRIx64 " %u %.1f\n", frame, marks[i].order,
+			            static_cast<uint32_t>(marks[i].zone), marks[i].key, marks[i].queue,
+			            static_cast<double>(samples[i].ns) / 1000.0);
+		}
 	}
 	if (m_zone_sample_period != 0) {
 		auto& rec = FindOrAddFrameRecord(frame);

@@ -1063,7 +1063,7 @@ struct BufferCache::QueuedReadback {
 	uint64_t                                   total_size     = 0;
 	uint64_t                                   wait_tick      = 0;
 	uint64_t                                   queue_value    = 0;
-	bool                                       published      = false;
+	std::atomic<bool>                          published      = false; // Set by any thread.
 	std::mutex                                 mutex;
 };
 
@@ -1097,6 +1097,8 @@ struct GpuReadQueueStats {
 	uint32_t skip_inflight   = 0;
 	uint32_t skip_backing    = 0;
 	uint32_t verify_mismatch = 0;
+	uint32_t address_writes  = 0;
+	uint32_t by_address      = 0;
 	uint64_t queued_ns       = 0;
 	std::chrono::steady_clock::time_point next_print {};
 
@@ -1107,9 +1109,10 @@ struct GpuReadQueueStats {
 		}
 		if (next_print != std::chrono::steady_clock::time_point {}) {
 			std::printf("gpu-read-queue 10 s: queued=%u (%.1f ms) fallback=%u off=%u verified=%u "
-			            "verify-mismatch=%u verify-skipped(newer-write=%u backing=%u)\n",
+			            "verify-mismatch=%u verify-skipped(newer-write=%u backing=%u) "
+			            "address-writers=%u reads-held-for-them=%u\n",
 			            queued, static_cast<double>(queued_ns) / 1e6, fallback, off, verified,
-			            verify_mismatch, skip_inflight, skip_backing);
+			            verify_mismatch, skip_inflight, skip_backing, address_writes, by_address);
 			std::fflush(stdout);
 		}
 		*this     = {};
@@ -1122,7 +1125,8 @@ GpuReadQueueStats g_gpu_read_queue;
 void BufferCache::VerifyQueuedRead(uint64_t vaddr, uint64_t size, const QueuedReadback& queued) {
 	const uint64_t wait_tick = queued.wait_tick;
 	// KYTY_VERIFY_GPU_READ_QUEUE: the published bytes against a second copy from the GPU buffer, when
-	// nothing newer than the waited tick writes the range.
+	// nothing newer than the waited tick is known to write the range. The second copy waits for
+	// everything submitted, so a writer the log does not know shows up as a mismatch.
 	auto& master = m_scheduler.GetMasterSemaphore();
 	master.Refresh();
 	if (InflightWriteTick(vaddr, vaddr + size, master.KnownGpuTick()) > wait_tick) {
@@ -1139,7 +1143,8 @@ void BufferCache::VerifyQueuedRead(uint64_t vaddr, uint64_t size, const QueuedRe
 	             size);
 	const vk::BufferCopy copy {vaddr - buffer.CpuAddress(), 0, size};
 	m_readback_queue->Wait(m_readback_queue->Copy(buffer.Handle(), check.Handle(), std::span(&copy, 1),
-	                                              master.Handle(), wait_tick));
+	                                              master.Handle(),
+	                                              std::max(wait_tick, m_scheduler.CurrentTick() - 1)));
 	check.Invalidate(0, size);
 	g_gpu_read_queue.verified++;
 	// Only the bytes this readback downloaded: elsewhere in the range guest memory can be newer than the
@@ -1233,6 +1238,19 @@ void BufferCache::NoteGpuWrite(uint64_t vaddr, uint64_t size) {
 	m_gpu_writes.push_back({vaddr, vaddr + size, 0});
 }
 
+void BufferCache::NoteAddressWrites(uint64_t shader_hash) {
+	// KYTY_GPU_READ_QUEUE_ADDRESS=0: without them again (the slow ray traced menu of 1.3.4's tests).
+	static const bool enabled = [] {
+		const char* text = KYTY_GETENV("KYTY_GPU_READ_QUEUE_ADDRESS");
+		return text == nullptr || text[0] != '0';
+	}();
+	if (enabled && GpuReadQueueEnabled() && m_readback_queue != nullptr) {
+		g_gpu_read_queue.address_writes++;
+		NoteGpuWrite(0, UINT64_MAX);
+		m_gpu_writes.back().shader = shader_hash;
+	}
+}
+
 void BufferCache::StampGpuWrites() noexcept {
 	if (m_gpu_writes_stamped >= m_gpu_writes.size()) {
 		return;
@@ -1315,6 +1333,9 @@ uint64_t BufferCache::InFlightTick(uint64_t vaddr, uint64_t size) {
 	const auto end  = vaddr + size;
 	uint64_t   tick = 0;
 	for (const auto& download: m_inflight_downloads) {
+		if (IsPublished(download)) {
+			continue;
+		}
 		for (const auto& [address, bytes]: download.ranges) {
 			if (address < end && address + bytes > vaddr) {
 				tick = std::max(tick, download.tick);
@@ -1500,14 +1521,22 @@ uint64_t BufferCache::InflightWriteTick(uint64_t begin, uint64_t end, uint64_t c
 		m_gpu_writes_stamped -= m_gpu_writes_head;
 		m_gpu_writes_head = 0;
 	}
-	uint64_t tick = 0;
+	uint64_t tick       = 0;
+	uint64_t by_address = 0;
+	m_inflight_shader   = 0;
 	for (size_t i = m_gpu_writes_head; i < m_gpu_writes.size(); ++i) {
 		const auto& write = m_gpu_writes[i];
 		if (write.begin < end && begin < write.end) {
-			tick = std::max(tick, write.tick);
+			auto& latest = write.end == UINT64_MAX ? by_address : tick; // NoteAddressWrites
+			latest       = std::max(latest, write.tick);
+			if (write.end == UINT64_MAX) {
+				m_inflight_shader = write.shader;
+			}
 		}
 	}
-	return tick;
+	m_inflight_by_address = by_address > tick;
+	m_inflight_named      = tick;
+	return std::max(tick, by_address);
 }
 
 namespace {
@@ -1578,6 +1607,28 @@ std::shared_ptr<BufferCache::QueuedReadback> BufferCache::QueueReadback(uint64_t
 		window_begin = std::max(Common::AlignDown(vaddr, TRACKER_PAGE_SIZE), buffer_begin);
 		window_end   = std::min(Common::AlignUp(vaddr + size, TRACKER_PAGE_SIZE), buffer_end);
 		producer     = InflightWriteTick(window_begin, window_end, completed);
+		// Whole pages the guest frees or overwrites: what a store by address puts there is lost
+		// anyway, so only a writer that is known to write them counts (most reads of a fight).
+		const auto reason = DrainStats::CurrentReason();
+		if (is_write && vaddr % TRACKER_PAGE_SIZE == 0 && size % TRACKER_PAGE_SIZE == 0 &&
+		    (reason == DrainStats::Reason::Unmap || reason == DrainStats::Reason::KernelInvalidate)) {
+			producer = m_inflight_named;
+		} else {
+			g_gpu_read_queue.by_address += m_inflight_by_address ? 1u : 0u;
+		}
+		// KYTY_DEBUG_READ_QUEUE=1: what each read in flight waited for (the first 3000).
+		static const bool trace = EnvOn("KYTY_DEBUG_READ_QUEUE");
+		static uint32_t   traced = 0;
+		if (trace && traced < 3000u) [[unlikely]] {
+			traced++;
+			std::printf("read-queue: t%d 0x%010" PRIx64 "+0x%" PRIx64 " w%d reason=%d site=%010" PRIx64
+			            " known=%" PRId64 " address=%" PRId64 " by %016" PRIx64 " done=%" PRId64 "\n",
+			            GuestGpu::IsGpuThread() ? 1 : 0, vaddr, size, is_write ? 1 : 0,
+			            static_cast<int>(DrainStats::CurrentReason()), t_read_site_shader,
+			            m_inflight_named == 0 ? 0 : static_cast<int64_t>(m_inflight_named - m_scheduler.CurrentTick()),
+			            m_inflight_shader == 0 ? 0 : static_cast<int64_t>(producer - m_scheduler.CurrentTick()),
+			            m_inflight_shader, static_cast<int64_t>(completed - m_scheduler.CurrentTick()));
+		}
 		if (producer >= m_scheduler.CurrentTick()) {
 			note(2);
 			return nullptr;
@@ -1625,6 +1676,7 @@ std::shared_ptr<BufferCache::QueuedReadback> BufferCache::QueueReadback(uint64_t
 	for (const auto& copy: request->copies) {
 		inflight.ranges.emplace_back(buffer_begin + copy.srcOffset, copy.size);
 	}
+	inflight.queued = request;
 	m_scheduler.DeferPriorityOperation([this, request] { PublishQueuedReadback(*request); });
 	return request;
 }
@@ -4680,9 +4732,16 @@ bool BufferCache::HasGpuDirtyBytes(uint64_t vaddr, uint64_t size) {
 	return m_gpu_modified_ranges.Intersects(vaddr, size) || InFlightIntersects(vaddr, size);
 }
 
+// Without this a strict read right after a queued one fails ("guest memory unreadable") and its
+// dispatch is skipped: the ray traced menu's tree was built with holes and slow (2026-12-14).
+bool BufferCache::IsPublished(const InFlightDownload& download) noexcept {
+	return download.queued != nullptr && download.queued->published;
+}
+
 void BufferCache::PruneInFlight() {
 	while (!m_inflight_downloads.empty() &&
-	       m_scheduler.IsPublished(m_inflight_downloads.front().tick)) {
+	       (IsPublished(m_inflight_downloads.front()) ||
+	        m_scheduler.IsPublished(m_inflight_downloads.front().tick))) {
 		m_inflight_downloads.pop_front();
 	}
 }
@@ -4691,6 +4750,9 @@ bool BufferCache::InFlightIntersects(uint64_t vaddr, uint64_t size) {
 	PruneInFlight();
 	const auto end = vaddr + size;
 	for (const auto& download: m_inflight_downloads) {
+		if (IsPublished(download)) {
+			continue;
+		}
 		for (const auto& [address, bytes]: download.ranges) {
 			if (address < end && address + bytes > vaddr) {
 				return true;

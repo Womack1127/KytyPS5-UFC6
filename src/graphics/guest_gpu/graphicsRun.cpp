@@ -1937,6 +1937,20 @@ void GuestGpu::ThreadRun(void* data) {
 		const bool complete = gpu->Process(submission);
 		// The slice stopped at a dispatch waiting for a download (KYTY_DEFER_DIRTY_READS), or not (0).
 		submission.read_tick = gpu->m_renderer.GetBufferCache().TakeDeferredReadTick();
+		if (FrameReplay::IsActive()) [[unlikely]] {
+			uint64_t address = 0;
+			if (!complete && submission.read_tick == 0) {
+				auto p = submission.command_execution.RemainingCommands();
+				if (p.empty()) {
+					p = submission.constant_execution.RemainingCommands();
+				}
+				const auto opcode = p.empty() ? 0u : (p[0] >> 8u) & 0xffu;
+				if (p.size() > 3 && (opcode == Pm4::IT_WAIT_REG_MEM || opcode == Pm4::IT_WAIT_REG_MEM_64)) {
+					address = (p[2] & ~3u) | (static_cast<uint64_t>(p[3] & 0x3ffffu) << 32u);
+				}
+			}
+			FrameReplay::NoteBlockedWait(submission.queue_id, address);
+		}
 		if (debug_queues) {
 			auto& stats = queue_stats[submission.queue_id];
 			if (complete) {

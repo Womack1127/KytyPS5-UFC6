@@ -464,6 +464,17 @@ void ReportFirstChance(uint32_t code, uint64_t address, const uint64_t* paramete
 
 } // namespace Common::LastWords
 
+#if defined(_MSC_VER)
+// In place of the C runtime's own: an overrun stack buffer (the compiler's check at the end of a
+// function) ends the process past every handler, with 0xC0000409 and nothing in the log. The
+// report's stack names the function; the process still ends the same way.
+extern "C" __declspec(noreturn) void __cdecl __report_gsfailure(uintptr_t /*cookie*/) {
+	Common::LastWords::Speak("an overrun stack buffer (the function below this check wrote past one)",
+	                         true, 0, 0, nullptr, 0, nullptr);
+	__fastfail(2); // FAST_FAIL_STACK_COOKIE_CHECK_FAILURE
+}
+#endif
+
 #else
 
 namespace Common::LastWords {
