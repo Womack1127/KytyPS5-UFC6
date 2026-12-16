@@ -39,9 +39,10 @@ exactly what is shared.
 ## Status
 
 Work in progress. On the test PC (RTX 3090, Ryzen 7 7800X3D, 32 GB) fights in Pro mode at native 1440p + DLAA
-with crowd, RT and full shadows run at about 44 to 50 fps, with GPU busy time around 17.5 to 18 ms per frame.
-Menus run at about 32 fps (fighter select at 60). The remaining work is mostly GPU idle gaps between
-submissions and a few heavy shaders.
+with crowd, RT and full shadows run at about 49 to 52 fps. Menus, including the ray-traced main menu, run at
+about 47 to 49 fps (fighter select at 60). Most of a fight frame is now graphics-card work (GPU busy about
+17.5 to 18 ms of a 19 to 20 ms frame), so the remaining work is mostly the heaviest shaders, then the idle gaps
+between submissions.
 
 ## What this fork adds
 
