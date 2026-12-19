@@ -5,6 +5,7 @@
 #include "common/uniqueFunction.h"
 #include "graphics/host_gpu/renderer/commandHooks.h"
 #include "graphics/host_gpu/renderer/drainStats.h"
+#include "graphics/host_gpu/renderer/forkJoin.h"
 #include "graphics/host_gpu/renderer/masterSemaphore.h"
 #include "graphics/host_gpu/renderer/render.h"
 
@@ -16,12 +17,23 @@
 #include <deque>
 #include <mutex>
 
+#include <map>
 #include <queue>
 
 #include <thread>
 #include <vector>
 
 namespace Libs::Graphics {
+
+// KYTY_HAIR_QUEUE (off by default): UFC 6's hair tile binning (cs eaa2e431, ~18 dispatches in a row
+// on a guest compute ring, 2.1 ms a fight frame and 6.7 in the heaviest) runs on the async queue
+// beside the drawing, as on the PS5. Uses KYTY_ASYNC_QUEUE's machinery (commandScheduler.cpp), but
+// joins by the guest's own labels.
+//   dry   no second queue, everything stays in line: only logs where the drawing would wait
+//   join  the second queue with every decision of 1, but the drawing always waits (first proof)
+//   1     the real thing
+enum class HairQueue : uint8_t { Off, Dry, Join, On };
+[[nodiscard]] HairQueue HairQueueMode() noexcept;
 
 class CommandScheduler {
 public:
@@ -59,6 +71,12 @@ public:
 	// Submit() then returns once the tick is allocated. Host waits on the timeline stay valid
 	// before the submission happens. Enable before the first Submit().
 	void EnableAsyncSubmit();
+	// Submits to `queue` (same family as GraphicContext::queue) instead (KYTY_PRESENT_OWN_QUEUE).
+	// Not with EnableAsyncQueue. Set before the first Submit().
+	void UseQueue(vk::Queue queue, Common::Mutex* queue_mutex) noexcept {
+		m_queue       = queue;
+		m_queue_mutex = queue_mutex;
+	}
 	// Runs at the start of every Submit, while the buffer is still open: the buffer cache records
 	// the uploads it batched there (see BufferCache::FlushUploadBatch). One slot: the render
 	// context's buffer cache.
@@ -77,13 +95,38 @@ public:
 	// EndAsyncSlice submits that one and opens a graphics buffer again.
 	void               BeginAsyncSlice();
 	void               EndAsyncSlice();
-	[[nodiscard]] bool RecordingAsync() const noexcept { return m_command_async; }
+	// KYTY_HAIR_BUNDLE (default on): the buffer stays open after a slice, so that a slice directly
+	// after it goes into the same one. Whoever records anything else (CommandBuffer::Handle and its
+	// siblings) or submits closes it first.
+	[[nodiscard]] bool AsyncHeld() const noexcept { return m_async_held; }
+	void               CloseAsyncBundle();
+	[[nodiscard]] bool RecordingAsync() const noexcept { return m_command_async && m_async_slice; }
 	// A buffer range the open async buffer's dispatch binds (`written`: it may write it).
 	void AsyncBindBuffer(VkBuffer buffer, uint64_t offset, uint64_t size, bool written);
 	// Whether graphics work recorded now may still overlap async work (recording thread).
 	[[nodiscard]] bool AsyncOutstanding() const noexcept {
-		return !m_command_async && m_async_recorded > m_gfx_wait_async;
+		return !m_async_slice && m_async_recorded > m_gfx_wait_async;
 	}
+	// The next three: KYTY_HAIR_QUEUE. Whether an outstanding async dispatch writes the range, or
+	// reads it and `write`.
+	[[nodiscard]] bool AsyncOverlaps(VkBuffer buffer, uint64_t offset, uint64_t size,
+	                                 bool write) const noexcept;
+	// An image the open async dispatch samples; graphics work that changes its layout or writes it
+	// (Image::GetBarriers) waits first.
+	void AsyncBindImage(VkImage image) { m_async_open_images.push_back(image); }
+	void AsyncCheckImage(VkImage image, bool changes);
+	// The guest's labels: the CP wrote `value` (on the queue now processed), and the CP waits for
+	// one and read `value`. A wait joins if the label was written by a compute ring after an async
+	// dispatch that is still outstanding, or if nobody knows who wrote the value.
+	static void NoteGuestLabel(uint64_t address, uint64_t size, uint64_t value);
+	void        JoinAsyncForLabel(uint64_t address, uint64_t size, uint64_t value, bool satisfied);
+	// The guest's CPU may order the two as well: it sees a ring's label and only then submits
+	// drawing. A submission takes AsyncStamp (any thread) along when the guest hands it over; a
+	// graphics one that then carries async work a ring has signalled follows that work.
+	[[nodiscard]] static uint64_t AsyncStamp() noexcept {
+		return s_async_stamp.load(std::memory_order_acquire);
+	}
+	void JoinAsyncHandedOver(uint64_t stamp);
 	// Graphics work recorded now accesses this buffer range: it waits for the async queue if an
 	// outstanding async dispatch writes the range, or reads it and `write`.
 	void AsyncCheck(VkBuffer buffer, uint64_t offset, uint64_t size, bool write, const char* reason);
@@ -92,6 +135,23 @@ public:
 	void JoinAsync(const char* reason);
 	// A listed dispatch stays on the graphics queue (`reason` a literal, counted with the shader).
 	void NoteAsyncRefusal(const char* reason, uint64_t shader);
+
+	// KYTY_FORK_DRAWS (see forkJoin.h). GPU thread: whether the open command buffer can take a fork
+	// now (its recording is deferred through the stream, on the graphics queue, nothing async open).
+	[[nodiscard]] bool ForkPossible() const noexcept;
+	// GPU thread, with the fork worker parked: the worker's command buffer object, set up as a copy
+	// of the open one's recording position (same Vulkan buffer and pass, dynamic state unknown) over
+	// the worker's registers. The worker records through it into ForkCapture().
+	CommandBuffer&  PrepareForkCommand(uint32_t lane, HW::Context& registers, HW::UserConfig& user_config,
+	                                   HW::Shader& shaders);
+	[[nodiscard]] CommandCapture& ForkCapture(uint32_t lane = 0) { return *m_fork_capture[lane]; }
+	// GPU thread, with the worker parked: whether the open command buffer is still the one the fork
+	// command was set up from, at the same pass.
+	[[nodiscard]] bool ForkCommandCurrent() const noexcept;
+	// GPU thread, with the worker parked: the commands the worker captured in [from, to) follow
+	// what the GPU thread has recorded so far, and the open command buffer goes on where the
+	// worker's left off (its pass, its pending barriers; pipeline and dynamic state unknown).
+	void            SpliceFork(uint32_t lane, uint64_t from, uint64_t to);
 
 	[[nodiscard]] bool Active() const noexcept { return m_command.m_registers != nullptr; }
 	void                           CheckActive() const;
@@ -166,6 +226,8 @@ private:
 	void RunOperation(Common::UniqueFunction<void>&& operation);
 
 	MasterSemaphore              m_master;
+	vk::Queue                    m_queue = nullptr;
+	Common::Mutex*               m_queue_mutex = nullptr;
 	RenderContext&               m_context;
 	GraphicContext&              m_graphics;
 	void (*m_pre_submit)(void*)  = nullptr;
@@ -188,6 +250,8 @@ private:
 	// Deferred recording: the GPU thread's commands and submits, recorded and submitted in
 	// order by the submit thread (see CommandStream).
 	std::unique_ptr<CommandStream> m_stream;
+	std::array<std::unique_ptr<CommandBuffer>, ForkLanes>  m_fork_command;
+	std::array<std::unique_ptr<CommandCapture>, ForkLanes> m_fork_capture;
 	bool                         m_async_submit = false;
 	// KYTY_ASYNC_QUEUE. Recording thread: the open buffer is a part for the async queue, inside a
 	// slice; async buffers submitted, and the newest one graphics buffers wait for; the ranges the
@@ -207,8 +271,38 @@ private:
 	bool                         m_command_async    = false;
 	uint64_t                     m_async_recorded   = 0;
 	uint64_t                     m_gfx_wait_async   = 0;
-	std::vector<AsyncRange>      m_async_ranges;
+	// Byte ranges of buffers, sorted, without overlaps.
+	struct AsyncSpans {
+		struct Span {
+			VkBuffer buffer;
+			uint64_t begin;
+			uint64_t end;
+		};
+		std::vector<Span> spans;
+
+		void               Add(VkBuffer buffer, uint64_t begin, uint64_t end);
+		[[nodiscard]] bool Hits(VkBuffer buffer, uint64_t begin, uint64_t end) const noexcept;
+	};
+	// Ends a slice's bookkeeping: its buffer counts as recorded, its ranges and images as in use.
+	void                         CountAsyncSlice();
+	bool                         m_async_held    = false;
+	bool                         m_async_counted = false; // The open async buffer is in m_async_recorded.
+	AsyncSpans                   m_async_written;
+	AsyncSpans                   m_async_read;
 	std::vector<AsyncRange>      m_async_open_ranges;
+	// KYTY_HAIR_QUEUE. Dry: the slices are only counted. Labels: the value written and how many
+	// async buffers were recorded before it (0: written by the graphics ring).
+	struct GuestLabel {
+		uint64_t size;
+		uint64_t value;
+		uint64_t async_before;
+	};
+	bool                           m_async_dry = false;
+	std::vector<VkImage>           m_async_images;
+	std::vector<VkImage>           m_async_open_images;
+	std::map<uint64_t, GuestLabel> m_guest_labels;
+	uint64_t                       m_ring_signalled = 0; // Async buffers before a ring's last label.
+	static inline std::atomic<uint64_t> s_async_stamp {0};
 	std::thread::id              m_async_thread;
 	// For the observer on any thread: the open async buffer, whether async work may be
 	// outstanding, a join requested by another thread's command, unexpected async commands.
@@ -221,8 +315,11 @@ private:
 	vk::Semaphore                m_async_semaphore = nullptr;
 	uint64_t                     m_gfx_value       = 0;
 	uint64_t                     m_async_value     = 0;
+	// The last tick the join queue signals, until a graphics submission waited for it.
+	uint64_t                     m_join_tick       = 0;
 	// Counted on the recording thread, printed every 5 s ("async-queue:" lines).
 	uint64_t                                                           m_async_parts = 0;
+	uint64_t                                                           m_async_slices = 0;
 	std::vector<std::pair<std::pair<const char*, uint64_t>, uint64_t>> m_async_refusals;
 	std::vector<std::pair<const char*, uint64_t>>                      m_async_joins;
 	std::chrono::steady_clock::time_point                              m_async_print {};
@@ -261,6 +358,8 @@ private:
 		DrainStats::Zone zone;
 		uint64_t         key;
 		uint64_t         pixels; // Render area of the interval's first draw.
+		uint64_t         order = 0; // KYTY_DEBUG_ZONE_ORDER
+		uint32_t         queue = 0;
 	};
 	static void MarkZoneThunk(void* context, vk::CommandBuffer buffer, DrainStats::Zone zone,
 	                          uint64_t key, uint64_t pixels);

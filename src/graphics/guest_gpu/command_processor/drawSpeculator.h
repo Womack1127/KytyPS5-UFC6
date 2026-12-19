@@ -33,7 +33,10 @@ public:
 		uint32_t                  offset_dw = 0;
 	};
 
-	DrawSpeculator(RenderContext& renderer, int interrupt_event_id);
+	// `workers` 0: from KYTY_SPECULATE_THREADS. A second instance (the fork worker's feed) names
+	// its own count, its first shader-resource scratch slot and the name of its statistics line.
+	DrawSpeculator(RenderContext& renderer, int interrupt_event_id, uint32_t workers = 0,
+	               uint32_t scratch_base = 1, const char* name = "draw-speculator");
 	~DrawSpeculator();
 	KYTY_CLASS_NO_COPY(DrawSpeculator);
 
@@ -55,6 +58,11 @@ public:
 	// GPU thread, after Release: the packet runs again later (its execution was suspended), so
 	// the walk's numbering no longer matches; restart it then.
 	void LoseStep() { m_mismatch = true; }
+	// GPU thread, between draws: the next `draws` draw packets were done elsewhere (KYTY_FORK_DRAWS:
+	// by the fork worker); the walk numbered them, the GPU thread goes on behind them.
+	void Skip(uint64_t draws);
+	// The taking thread leaves the commands it restarted the walk in: the walk ends at its next packet.
+	void Halt();
 
 private:
 	enum SlotState : uint32_t { Free, Writing, Ready, Taken };
@@ -124,10 +132,22 @@ private:
 		uint64_t        seq    = 0;
 	};
 	std::vector<Carried>       m_carried;
+	// KYTY_SPEC_CARRY=2, under m_mutex, since the last Restart: what the first worker at the end of
+	// submission `from` found next (`commands` empty: nothing, the walks end there), for the others.
+	struct CarryNote {
+		uint64_t                  from     = 0;
+		uint64_t                  sequence = 0;
+		uint64_t                  seq      = 0;
+		std::span<const uint32_t> commands;
+	};
+	std::vector<CarryNote>     m_carry_log;
 	uint32_t                   m_carries     = 0; // GPU thread: submissions continued since a Restart.
+	uint64_t                   m_carry_epoch = 0; // GPU thread: the BDA epoch at the last continued start.
 	uint64_t                   m_start_seq   = 0; // GPU thread: m_gpu_seq at the last submission start.
 	bool                       m_quit    = false;
 	uint32_t                   m_workers = 1;
+	const uint32_t             m_scratch_base;
+	const char* const          m_name;
 	std::array<std::atomic<bool>, MaxWorkers> m_waiting {};
 	// While a worker waits: the GPU thread's draw count that wakes it (a waking per draw would
 	// cost the GPU thread a kernel call each).

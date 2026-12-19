@@ -307,7 +307,7 @@ bool FormatsCompatible(vk::Format base, vk::Format view) noexcept {
 
 } // namespace ImageViewOps
 
-vk::ImageView Image::FindView(const ImageViewInfo& view_info) {
+vk::ImageView Image::FindView(const ImageViewInfo& view_info, bool may_create) {
 	const auto& image      = backing;
 	auto        normalized = view_info;
 	const bool  is_storage = static_cast<bool>(normalized.usage & vk::ImageUsageFlagBits::eStorage);
@@ -327,6 +327,9 @@ vk::ImageView Image::FindView(const ImageViewInfo& view_info) {
 		if (cached.info == normalized) {
 			return cached.view;
 		}
+	}
+	if (!may_create) {
+		return nullptr;
 	}
 
 	const bool format_compatible = normalized.format != vk::Format::eUndefined &&

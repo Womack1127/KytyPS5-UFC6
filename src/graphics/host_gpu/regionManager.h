@@ -53,6 +53,13 @@ public:
 		}
 		m_owner.store(thread, std::memory_order_relaxed);
 	}
+	[[nodiscard]] bool try_lock() noexcept {
+		if (m_lock.test_and_set(std::memory_order_acquire)) {
+			return false;
+		}
+		m_owner.store(CurrentThread(), std::memory_order_relaxed);
+		return true;
+	}
 	// Whether the calling thread holds the lock (it may then read what the lock guards).
 	[[nodiscard]] bool HeldByCurrentThread() const noexcept {
 		return m_owner.load(std::memory_order_relaxed) == CurrentThread();

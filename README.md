@@ -15,7 +15,7 @@ Project page: [`docs/index.html`](docs/index.html) (served by GitHub Pages from 
 
 ## Play it
 
-1. Download `UFC6-Kyty-v1.0.zip` from **[Releases](../../releases)** and extract it anywhere.
+1. Download `UFC6-Kyty-v1.3.5.zip` (NVIDIA) or `UFC6-Kyty-v1.3.5-AMD.zip` (AMD, testing build) from **[Releases](../../releases)** and extract it anywhere.
 2. Double-click **`UFC6-Launcher.exe`**.
 3. First time only: click **CHOOSE GAME** and pick your UFC 6 folder (the one with `eboot.bin`).
 4. Click **PLAY**.
@@ -38,11 +38,12 @@ exactly what is shared.
 
 ## Status
 
-Work in progress. On the test PC (RTX 3090, Ryzen 7 7800X3D, 32 GB) fights in Pro mode at native 1440p + DLAA
-with crowd, RT and full shadows run at about 49 to 52 fps. Menus, including the ray-traced main menu, run at
-about 47 to 49 fps (fighter select at 60). Most of a fight frame is now graphics-card work (GPU busy about
-17.5 to 18 ms of a 19 to 20 ms frame), so the remaining work is mostly the heaviest shaders, then the idle gaps
-between submissions.
+Work in progress. v1.3.5 against v1.3.4 on the test PC (RTX 3090, Ryzen 7 7800X3D, 32 GB), both releases as
+downloaded, default settings, the same recorded fight: 56.9 fps against 54.8, frames slower than 20 ms 5.4%
+against 12.9%, hitches over 25 ms 11 against 30. v1.3.5 adds multi-thread rendering (two extra CPU threads
+prepare part of each frame), two optional low-lag settings (faster controller reading, faster screen copy) and
+crash fixes. The limit is now the main graphics thread on the CPU; the graphics card is busy about 14.7 ms of
+each fight frame.
 
 ## What this fork adds
 

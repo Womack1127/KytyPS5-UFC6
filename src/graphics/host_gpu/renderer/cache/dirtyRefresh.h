@@ -51,6 +51,12 @@ public:
 		return m_arena.BufferDeviceAddress() + uint64_t {slot} * sizeof(uint32_t);
 	}
 
+	// The arena bytes of the slot at `address` for `bytes` of image memory.
+	[[nodiscard]] vk::DescriptorBufferInfo SlotRange(vk::DeviceAddress address, uint64_t bytes) const noexcept {
+		return {m_arena.Handle(), address - m_arena.BufferDeviceAddress(),
+		        uint64_t {SlotWords(bytes)} * sizeof(uint32_t)};
+	}
+
 	// Zeroes a slot: the guest's earlier marks are made available first, later marks wait for it.
 	void RecordClear(vk::CommandBuffer command, uint32_t slot, uint32_t words);
 	// Copies the marked words of the slot from `source` (the image's guest bytes at

@@ -6,6 +6,7 @@
 #include "common/slotVector.h"
 #include "common/switches.h"
 #include "graphics/host_gpu/graphicContext.h"
+#include "graphics/host_gpu/renderer/forkJoin.h"
 #include "graphics/host_gpu/renderer/image/imageInfo.h"
 
 #include <algorithm>
@@ -69,6 +70,12 @@ struct ImageUsage {
 	bool video_out     = false;
 };
 
+// KYTY_FORK_DRAWS: which of an image's two sets of per-draw binding state this thread's draws use
+// (0: the GPU thread's own executor; 1: the fork lane's executor, on the fork worker or on the GPU
+// thread while it runs that lane's draws).
+// (Read only behind g_fork_on: with the switch off no draw reads a thread-local for this.)
+inline thread_local uint32_t t_image_lane = 0;
+
 struct ImageBinding {
 	vk::ImageLayout  attachment_layout = vk::ImageLayout::eUndefined;
 	vk::AccessFlags2 attachment_access;
@@ -85,7 +92,8 @@ public:
 	~Image();
 	KYTY_CLASS_NO_COPY(Image);
 
-	[[nodiscard]] vk::ImageView FindView(const ImageViewInfo& view_info);
+	// With may_create false: only a view that exists already (null otherwise); changes nothing.
+	[[nodiscard]] vk::ImageView FindView(const ImageViewInfo& view_info, bool may_create = true);
 	using Barriers = std::vector<vk::ImageMemoryBarrier2>;
 	[[nodiscard]] Barriers GetBarriers(vk::ImageLayout                      destination_layout,
 	                                   vk::AccessFlags2                     destination_access,
@@ -423,7 +431,23 @@ public:
 	VulkanImage      backing;
 	std::vector<CachedImageView> views;
 	ImageUsage       usage;
+	// Per-draw state of the draw being prepared (cleared when it ends). needs_rebind is the cache's
+	// and lives in `binding` only; the other fields are per lane: use Lane().
 	ImageBinding     binding;
+	[[nodiscard]] ImageBinding& Lane() noexcept { return !g_fork_on || t_image_lane == 0 ? binding : binding_lanes[t_image_lane - 1u]; }
+	[[nodiscard]] const ImageBinding& Lane() const noexcept {
+		return !g_fork_on || t_image_lane == 0 ? binding : binding_lanes[t_image_lane - 1u];
+	}
+	void ResetLaneBinding() noexcept {
+		if (!g_fork_on || t_image_lane == 0) {
+			binding = {};
+		} else {
+			binding_lanes[t_image_lane - 1u] = {};
+			if (binding.needs_rebind) {
+				binding.needs_rebind = false;
+			}
+		}
+	}
 	bool             registered     = false;
 	// Referenced by a bindless table slot: the collector keeps it, and unregistering it tells the
 	// table (TextureCache::on_bindless_unregister) to repoint the slot.
@@ -520,6 +544,11 @@ private:
 	bool                    m_buffer_whole = false;
 	std::vector<GuestRange> m_buffer_ranges;
 	std::vector<uint8_t>    m_cpu_upload_snapshot;
+
+public:
+	// KYTY_FORK_DRAWS: the fork lane's binding state (see Lane()). Last: the other fields stay where
+	// they are with the switch off.
+	std::array<ImageBinding, ForkLanes> binding_lanes;
 };
 
 // Debugging aid: GPU work recorded on an image without a VkImage (a stencil association image has

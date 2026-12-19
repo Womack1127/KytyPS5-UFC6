@@ -17,8 +17,9 @@ public:
 	using std::runtime_error::runtime_error;
 };
 
-std::vector<uint32_t> EmitProgram(const IR::Program& program,
-                                  ShaderStageInputInfo input_info);
+// relaxed_float: see ShaderRecompiler::RelaxedFloat.
+std::vector<uint32_t> EmitProgram(const IR::Program& program, ShaderStageInputInfo input_info,
+                                  bool relaxed_float = false);
 
 // Set once at device creation: the device enabled VK_KHR_shader_maximal_reconvergence
 // (KYTY_MAX_RECONVERGENCE). Guest waves leave scalar loops (V_READFIRSTLANE waterfalls,

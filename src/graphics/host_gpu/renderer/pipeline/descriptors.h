@@ -27,6 +27,9 @@ struct TextureBinding {
 	std::vector<vk::ImageView> mip_views;
 };
 
+// The layout a plain sampled image is read in (CommitBindings).
+[[nodiscard]] vk::ImageLayout SampledImageLayout(const Image& image);
+
 struct PreparedBindings {
 	struct BufferSource {
 		uint64_t address = 0;

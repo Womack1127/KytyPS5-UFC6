@@ -53,6 +53,7 @@
 #include <span>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 #include <xxhash.h>
 
@@ -130,6 +131,100 @@ static void PrefetchBvhs(BufferCache& buffers,
 		}
 	}
 }
+
+// KYTY_SORT_PREFETCH=1: the PS5 Pro BVH build's large sort (blocks of 512 entries: counting step
+// 6994d87e15c11062, sort de7aec62a55e1183; blocks of 2048: fdecf3b35cc79655, 0c85ac374f9111e6)
+// writes its second list and its look-back status (256 DWORDs per block) by address. A store to a page missing from the BDA page table is dropped and the group leaves at its
+// next loop: UFC 6's four largest menu objects came out of the sort scrambled. A static object is
+// built once, so a fault pass a frame later is too late: hold the pages before the dispatch.
+static void PrefetchSort(RenderContext& context, uint64_t shader_hash,
+                         const ShaderRecompiler::IR::ResourceSnapshot& resources) {
+	const bool count_step = shader_hash == 0x6994d87e15c11062ull || shader_hash == 0xfdecf3b35cc79655ull;
+	const bool sort_step  = shader_hash == 0xde7aec62a55e1183ull || shader_hash == 0x0c85ac374f9111e6ull;
+	constexpr uint64_t EntrySize   = 16;
+	constexpr uint64_t RowSize     = 256 * sizeof(uint32_t);
+	constexpr uint64_t MaxEntries  = 1u << 22u;
+	if (!count_step && !sort_step) [[likely]] {
+		return;
+	}
+	static const bool enabled = [] {
+		const char* text = KYTY_GETENV("KYTY_SORT_PREFETCH");
+		return text != nullptr && text[0] == '1';
+	}();
+	const auto& user = resources.user_data;
+	if (!enabled || user.size() < 11u) {
+		return;
+	}
+	const auto address = [](uint32_t low, uint32_t high) {
+		return low | (uint64_t {high & 0xffffu} << 32u);
+	};
+	std::array<uint32_t, 2> status_words {};
+	if (!LibKernel::Memory::TryReadBacking(address(user[0], user[1]) + 0x20u, status_words.data(),
+	                                       sizeof(status_words))) {
+		return;
+	}
+	const uint64_t status = address(status_words[0], status_words[1]);
+	const uint64_t group  = user[10] & 0xffffu;
+	// The entry count is in GPU memory. The two lists lie back to back, so the sort gets their
+	// capacity from the distance.
+	// ponytail: the counting step only knows one list and takes 256 blocks (the menu's largest object
+	// needs 42 of 2048 entries); pass the count along if a game sorts more.
+	uint64_t entries = 256u * group;
+	uint64_t wanted  = 0;
+	uint64_t held    = 0;
+	// The sizes are upper bounds and can cover pages the guest never committed: hold every run of
+	// readable pages (asking for one unbroken mapping left the largest object out).
+	const auto hold = [&](uint64_t start, uint64_t size) {
+		constexpr uint64_t PageSize = BufferCache::CACHING_PAGESIZE;
+		const uint64_t     end      = start + size;
+		uint64_t           run      = start;
+		wanted += size;
+		const auto flush = [&](uint64_t run_end) {
+			if (run_end > run) {
+				(void)context.GetBufferCache().FindBuffer(run, run_end - run);
+				held += run_end - run;
+			}
+		};
+		for (uint64_t page = start; page < end;) {
+			const uint64_t next = std::min(end, (page & ~(PageSize - 1u)) + PageSize);
+			uint32_t       word = 0;
+			if (!LibKernel::Memory::TryReadBacking(page & ~uint64_t {3}, &word, sizeof(word))) {
+				flush(page);
+				run = next;
+			}
+			page = next;
+		}
+		flush(end);
+	};
+	uint64_t list = 0;
+	if (sort_step) {
+		const uint64_t first  = address(user[2], user[3]);
+		const uint64_t second = address(user[4], user[5]);
+		list                  = std::min(first, second);
+		const uint64_t bytes  = std::max(first, second) - list;
+		if (bytes != 0 && bytes <= MaxEntries * EntrySize) {
+			entries = bytes / EntrySize;
+			hold(list, bytes * 2u);
+		}
+	}
+	const uint64_t rows = group != 0 ? (entries + group - 1u) / group : 0;
+	if (rows != 0) {
+		hold(status, rows * RowSize);
+	}
+	static uint32_t printed = 0;
+	if (sort_step && entries > 1000u && printed < 200u) {
+		printed++;
+		std::printf("sort-prefetch: cs %016" PRIx64 " lists 0x%" PRIx64 " entries %" PRIu64
+		            " status 0x%" PRIx64 " rows %" PRIu64 " held 0x%" PRIx64 " of 0x%" PRIx64 "%s\n",
+		            shader_hash, list, entries, status, rows, held, wanted,
+		            context.IsMapped(status, std::max<uint64_t>(rows * RowSize, 1u)) &&
+		                    (list == 0 || context.IsMapped(list, entries * EntrySize * 2u))
+		                ? ""
+		                : " (not one mapping)");
+		std::fflush(stdout);
+	}
+}
+
 // Asked per dispatch: reading the environment each time cost about 1% of the GPU thread.
 static bool BvhCheckEnabled() {
 	static const bool enabled = KYTY_GETENV("KYTY_DEBUG_BVH_CHECK") != nullptr;
@@ -776,6 +871,119 @@ static void NoteDispatchRepeat(uint64_t shader_hash, const ShaderRecompiler::IR:
 	}
 }
 
+// KYTY_DEBUG_BVH_DUMP=1 (with KYTY_DEBUG_DISPATCH_INPUTS=5f131363b01fe111 and its _FILE window): the whole
+// ray tracing tree that dispatch reads, walked from the top as a ray would, once per window, to
+// _dispatch_dumps\bvh_<seq>.bin. Records: u64 tree base, u32 node, u32 parent, u32 bytes, bytes.
+// lab\rework\menu\bvhstat.py reads them. Drains the GPU; diagnosis only.
+static void DebugDumpBvh(RenderContext& context, const ShaderRecompiler::IR::ResourceSnapshot& snapshot, uint64_t seq) {
+	static const bool enabled = KYTY_GETENV("KYTY_DEBUG_BVH_DUMP") != nullptr;
+	if (!enabled || snapshot.flattened_srt.size() <= 101) {
+		return;
+	}
+	const auto&    srt  = snapshot.flattened_srt;
+	const uint64_t tlas = ((srt[48] | (uint64_t {srt[49]} << 32u)) + (srt[63] | (uint64_t {srt[64]} << 32u))) & 0xffffffffffffull;
+	const uint32_t root = snapshot.flattened_srt[101];
+	// The card's own bytes: shader writes by address are not in the CPU copy.
+	constexpr uint64_t                                 Page  = BufferCache::CACHING_PAGESIZE;
+	constexpr uint64_t                                 Chunk = 1u << 20u;
+	std::unordered_set<uint64_t>                       chunks;
+	std::unordered_map<uint64_t, std::vector<uint8_t>> pages;
+	const auto read = [&](uint64_t address, void* out, uint64_t size) {
+		for (uint64_t done = 0; done < size;) {
+			const uint64_t at   = address + done;
+			const uint64_t page = at & ~(Page - 1u);
+			if (chunks.insert(at & ~(Chunk - 1u)).second) {
+				const std::array<std::pair<uint64_t, uint64_t>, 1> range {{{at & ~(Chunk - 1u), Chunk}}};
+				const auto           list = context.GetBufferCache().DebugCollectMappedPages(range);
+				std::vector<uint8_t> raw;
+				context.GetBufferCache().DebugReadGuestPages(list, raw);
+				for (size_t k = 0; k < list.size() && (k + 1) * Page <= raw.size(); k++) {
+					pages.emplace(list[k], std::vector<uint8_t>(raw.begin() + static_cast<ptrdiff_t>(k * Page),
+					                                            raw.begin() + static_cast<ptrdiff_t>((k + 1) * Page)));
+				}
+			}
+			const auto found = pages.find(page);
+			if (found == pages.end()) {
+				return false;
+			}
+			const uint64_t part = std::min(size - done, page + Page - at);
+			std::memcpy(static_cast<uint8_t*>(out) + done, found->second.data() + (at - page), part);
+			done += part;
+		}
+		return true;
+	};
+	std::filesystem::create_directories("_dispatch_dumps");
+	std::FILE* file = std::fopen(fmt::format("_dispatch_dumps/bvh_{:05}.bin", seq).c_str(), "wb");
+	if (file == nullptr) {
+		return;
+	}
+	struct Item {
+		uint64_t base;
+		uint32_t node;
+		uint32_t parent;
+	};
+	std::vector<Item>                                work {{tlas, root, 0xffffffffu}};
+	std::unordered_map<uint64_t, std::unordered_set<uint32_t>> seen;
+	uint64_t                                         nodes = 0, unreadable = 0, repeated = 0;
+	constexpr uint64_t                               Limit = 8u << 20u;
+	for (size_t i = 0; i < work.size() && nodes < Limit; i++) {
+		const auto     item = work[i];
+		const uint32_t kind = item.node & 7u;
+		if (item.node == 0xffffffffu || kind == 7u) {
+			continue;
+		}
+		if (!seen[item.base].insert(item.node).second) {
+			repeated++;
+			continue;
+		}
+		const uint32_t          size = kind == 2u ? 256u : (kind == 3u || kind == 5u) ? 128u : 64u;
+		std::array<uint32_t, 64> w {};
+		if (!read(item.base + (uint64_t {item.node >> 3u} << 6u), w.data(), size)) {
+			unreadable++;
+			continue;
+		}
+		nodes++;
+		std::fwrite(&item.base, 8, 1, file);
+		std::fwrite(&item.node, 4, 1, file);
+		std::fwrite(&item.parent, 4, 1, file);
+		std::fwrite(&size, 4, 1, file);
+		std::fwrite(w.data(), 1, size, file);
+		if (kind == 6u) { // instance: the tree below it, unless its mask is empty
+			if ((w[15] >> 24u) != 0u) {
+				const uint64_t base = ((uint64_t {w[13] & 0x3fffffu} << 32u) | w[12]) << 3u;
+				work.push_back({base & 0xffffffffffffull, w[14], item.node});
+			}
+		} else if (kind == 2u || kind == 5u) {
+			for (uint32_t half = 0; half < size / 128u; half++) {
+				for (uint32_t c = 0; c < 4u; c++) {
+					work.push_back({item.base, w[half * 32u + c], item.node});
+				}
+			}
+		} else if (kind == 3u || kind == 4u) {
+			for (uint32_t half = 0; half < size / 64u; half++) {
+				const uint32_t* d    = w.data() + half * 16u;
+				const auto      bits = [d](uint32_t offset, uint32_t width) {
+					const uint64_t pair = d[offset / 32u] | (uint64_t {d[offset / 32u + 1u]} << 32u);
+					return static_cast<uint32_t>(pair >> (offset % 32u)) & ((1u << width) - 1u);
+				};
+				uint32_t next = d[0] & 0x1fffffffu;
+				for (uint32_t c = 0; c < 4u; c++) {
+					const uint32_t child = bits(29u + c * 3u, 3u);
+					const uint32_t flags = bits(41u + c * 4u, c == 3u ? 3u : 4u);
+					if (child != 2u && (flags & 3u) != 3u) {
+						work.push_back({item.base, (next << 3u) | child, item.node});
+					}
+					next += child == 3u || child == 6u ? 2u : 1u;
+				}
+			}
+		}
+	}
+	std::fclose(file);
+	std::printf("bvh-dump: seq=%" PRIu64 " top=0x%" PRIx64 " root=0x%x trees=%zu nodes=%" PRIu64 " repeated=%" PRIu64
+	            " unreadable=%" PRIu64 "\n", seq, tlas, root, seen.size(), nodes, repeated, unreadable);
+	std::fflush(stdout);
+}
+
 static void DebugDumpDispatchInputs(RenderContext& context, const ShaderStageRuntime& stage) {
 	// Several hashes may be given, separated by commas; each has its own count.
 	static const std::vector<uint64_t> hashes = [] {
@@ -839,6 +1047,9 @@ static void DebugDumpDispatchInputs(RenderContext& context, const ShaderStageRun
 	static const bool all = KYTY_GETENV("KYTY_DEBUG_DISPATCH_INPUTS_ALL") != nullptr;
 	if (!all && window_flag == nullptr && index >= 40 && index % 200 != 0) {
 		return;
+	}
+	if (hash == 0x5f131363b01fe111ull && window_flag != nullptr && index % 12 == 0) {
+		DebugDumpBvh(context, *stage.resources, seq);
 	}
 	const auto& snapshot = *stage.resources;
 	const auto& info     = stage.program->info;
@@ -1839,6 +2050,8 @@ static void NoteChainDepsReason(const char* reason, uint64_t shader) {
 
 static void ChainDeps(const CommandBuffer& buffer, const ShaderStageRuntime& runtime,
                       const PreparedBindings& bindings, uint64_t args_addr = 0) {
+	// Opening the graphics buffer later would reset what is noted here (CommandBuffer::Begin).
+	buffer.GetContext().GetCommandScheduler().CloseAsyncBundle();
 	static const bool configured = [] {
 		const char* text = KYTY_GETENV("KYTY_CHAIN_DEPS");
 		return text == nullptr || text[0] != '0';
@@ -2194,11 +2407,62 @@ static void Cloud32MaybeDisableTrack(RenderContext& context,
 	}
 }
 
+// KYTY_HAIR_QUEUE: the hair tile binning, and what its ring runs next on the same buffers (on the
+// graphics queue that would make all drawing wait for the hair).
+static bool HairQueueTakes(const CommandScheduler& scheduler, const ShaderStageRuntime& stage,
+                           const PreparedBindings& bindings, const vk::DescriptorBufferInfo& args) {
+	if (!DrainStats::t_async_compute) {
+		return false;
+	}
+	if (stage.program->shader_hash == 0xeaa2e4314416a692ull) {
+		return true;
+	}
+	const auto& buffers = stage.program->info.buffers;
+	for (size_t i = 0; i < std::min(buffers.size(), bindings.buffers.size()); i++) {
+		const auto& info = bindings.buffers[i];
+		if (scheduler.AsyncOverlaps(info.buffer, info.offset, info.range, buffers[i].written)) {
+			return true;
+		}
+	}
+	return scheduler.AsyncOverlaps(args.buffer, args.offset, args.range, false);
+}
+
+// KYTY_HAIR_QUEUE: the images of a dispatch for the async queue get their layout in the graphics
+// buffer, as CommitBindings would give it. False: one is not a plain sampled image both queue
+// families share, so the dispatch stays.
+static bool PrepareAsyncImages(RenderContext& context, CommandBuffer& buffer,
+                               const PreparedBindings& bindings) {
+	auto&      cache = context.GetTextureCache();
+	const auto fits  = [&](const TextureBinding& binding) {
+		const auto* image = cache.PeekImage(binding.image_id);
+		return image != nullptr && binding.desc.type != TextureCache::BindingType::Storage &&
+		       !image->info.data.Empty() && !image->info.IsDepth() && !image->binding.is_target &&
+		       !image->binding.force_general && !image->binding.shader_write &&
+		       image->backing.subresource_states.empty() &&
+		       (context.GetGraphics().SharesImage(image->backing.format) ||
+		        (HairQueueMode() == HairQueue::Dry && image->backing.format == vk::Format::eR32Sfloat));
+	};
+	if (!bindings.bindless_images.empty() || !std::ranges::all_of(bindings.images, fits)) {
+		return false;
+	}
+	for (const auto& binding: bindings.images) {
+		auto&      image  = cache.GetImage(binding.image_id);
+		const auto layout = SampledImageLayout(image);
+		if (image.NeedsTransit(layout, vk::AccessFlagBits2::eShaderRead, {})) {
+			image.Transit(layout, vk::AccessFlagBits2::eShaderRead, {}, buffer.Handle());
+			if (image.NeedsTransit(layout, vk::AccessFlagBits2::eShaderRead, {})) {
+				return false;
+			}
+		}
+	}
+	return true;
+}
+
 static const char* AsyncQueueRefusal(const ShaderStageRuntime& stage, const PreparedBindings& bindings,
                                      const PipelineCache::Pipeline& pipeline) {
 	const auto& program   = *stage.program;
 	const auto& resources = *stage.resources;
-	if (!program.info.images.empty()) {
+	if (!program.info.images.empty() && HairQueueMode() == HairQueue::Off) {
 		return "images";
 	}
 	if (program.info.uses_dma || program.has_address_writes || pipeline.uses_bindless ||
@@ -2216,7 +2480,8 @@ static const char* AsyncQueueRefusal(const ShaderStageRuntime& stage, const Prep
 		return "gds-or-lds";
 	}
 	// KYTY_GPU_DIRTY_TRACK: a nonzero entry address means the stores mark image bitmaps.
-	if (program.bindings.track) {
+	// KYTY_HAIR_QUEUE names the bitmaps' bytes as written instead (AsyncSlice).
+	if (program.bindings.track && HairQueueMode() == HairQueue::Off) {
 		const auto dword = program.bindings.TrackDword();
 		if (dword + 1 >= bindings.shader_data.size() ||
 		    (bindings.shader_data[dword] | bindings.shader_data[dword + 1]) != 0) {
@@ -2228,6 +2493,64 @@ static const char* AsyncQueueRefusal(const ShaderStageRuntime& stage, const Prep
 	}
 	return nullptr;
 }
+
+// KYTY_ASYNC_QUEUE and KYTY_HAIR_QUEUE: everything the preparation recorded (uploads, copies) stays in
+// the graphics buffer, which the async buffer waits for; the async buffer gets only the bindings and
+// the dispatch. The slice ends with this object.
+struct AsyncSlice {
+	CommandScheduler* scheduler = nullptr;
+
+	AsyncSlice() = default;
+	KYTY_CLASS_NO_COPY(AsyncSlice);
+	~AsyncSlice() {
+		if (scheduler != nullptr) {
+			scheduler->EndAsyncSlice();
+		}
+	}
+
+	// `track`: the entries RebindBuffers made (KYTY_GPU_DIRTY_TRACK); `args`: an indirect dispatch's
+	// group counts.
+	void Begin(RenderContext& context, CommandBuffer& buffer, const ShaderStageRuntime& stage,
+	           const PreparedBindings& bindings, const PipelineCache::Pipeline& pipeline,
+	           std::span<const uint32_t> track, const vk::DescriptorBufferInfo& args = {}) {
+		auto&       target  = context.GetCommandScheduler();
+		const auto& program = *stage.program;
+		const bool  hair    = HairQueueMode() != HairQueue::Off;
+		if (!target.AsyncQueueEnabled() || !(hair ? HairQueueTakes(target, stage, bindings, args)
+		                                          : AsyncQueueListed(program.shader_hash))) [[likely]] {
+			return;
+		}
+		const char* refusal = AsyncQueueRefusal(stage, bindings, pipeline);
+		if (refusal == nullptr && !PrepareAsyncImages(context, buffer, bindings)) {
+			refusal = "image-state";
+		}
+		if (refusal != nullptr) {
+			target.NoteAsyncRefusal(refusal, program.shader_hash);
+			return;
+		}
+		// What earlier dispatches left pending belongs to the graphics buffer.
+		// (Directly after another slice there is nothing pending: the same async buffer goes on.)
+		if (!target.AsyncHeld() || !g_deferred_tc_batch.items.empty()) {
+			(void)buffer.Handle();
+		}
+		target.BeginAsyncSlice();
+		scheduler = &target;
+		for (size_t i = 0; i < bindings.buffers.size(); i++) {
+			const auto& info = bindings.buffers[i];
+			target.AsyncBindBuffer(info.buffer, info.offset, info.range, program.info.buffers[i].written);
+		}
+		target.AsyncBindBuffer(args.buffer, args.offset, args.range, false);
+		for (size_t i = 0; i + 3 < track.size(); i += ShaderRecompiler::IR::TrackEntryDwords) {
+			if (const auto bitmap = track[i] | (uint64_t {track[i + 1]} << 32u); bitmap != 0) {
+				const auto info = context.GetTextureCache().TrackRange(bitmap, track[i + 3]);
+				target.AsyncBindBuffer(info.buffer, info.offset, info.range, true);
+			}
+		}
+		for (const auto& binding: bindings.images) {
+			target.AsyncBindImage(context.GetTextureCache().GetImage(binding.image_id).backing.image);
+		}
+	}
+};
 
 bool RenderExecutor::DispatchDirect(uint64_t submit_id, CommandBuffer& buffer,
                                     uint32_t thread_group_x, uint32_t thread_group_y,
@@ -2786,31 +3109,9 @@ bool RenderExecutor::DispatchDirect(uint64_t submit_id, CommandBuffer& buffer,
 		                  m_context.GetCommandScheduler().CurrentTick());
 	}
 
-	// KYTY_ASYNC_QUEUE: everything the preparation recorded (uploads, copies) stays in the graphics
-	// buffer, which the async buffer waits for; the async buffer gets only the bindings and the
-	// dispatch. The slice ends when this function returns.
-	auto& scheduler = m_context.GetCommandScheduler();
-	struct AsyncSlice {
-		CommandScheduler* scheduler = nullptr;
-		~AsyncSlice() {
-			if (scheduler != nullptr) {
-				scheduler->EndAsyncSlice();
-			}
-		}
-	} async_slice;
-	if (scheduler.AsyncQueueEnabled() && AsyncQueueListed(program.shader_hash)) [[unlikely]] {
-		if (const char* refusal = AsyncQueueRefusal(input_info.stage, bindings, pipeline)) {
-			scheduler.NoteAsyncRefusal(refusal, program.shader_hash);
-		} else {
-			scheduler.BeginAsyncSlice();
-			async_slice.scheduler = &scheduler;
-			for (size_t i = 0; i < bindings.buffers.size(); i++) {
-				const auto& info = bindings.buffers[i];
-				scheduler.AsyncBindBuffer(info.buffer, info.offset, info.range,
-				                          program.info.buffers[i].written);
-			}
-		}
-	}
+	auto&      scheduler = m_context.GetCommandScheduler();
+	AsyncSlice async_slice;
+	async_slice.Begin(m_context, buffer, input_info.stage, bindings, pipeline, m_track_entries);
 	FlushDeferredThreadCountDispatches(buffer, TcFlushReason::Direct);
 	ChainDeps(buffer, input_info.stage, bindings);
 	// The large shared memory buffer is reused by every dispatch: no chaining past one.
@@ -2818,6 +3119,9 @@ bool RenderExecutor::DispatchDirect(uint64_t submit_id, CommandBuffer& buffer,
 	auto              vk_buffer        = chain ? buffer.ChainHandle() : buffer.Handle();
 	PreparedBindings* descriptor_stage = &bindings;
 	t_transit_in_chain = chain && buffer.ComputeChainPending(); // Image::Transit, KYTY_CHAIN_IMAGE_SKIP
+	if (program.has_address_writes) {
+		m_context.GetBufferCache().NoteAddressWrites(program.shader_hash);
+	}
 	CommitBindings(buffer, vk::PipelineBindPoint::eCompute, pipeline,
 	               std::span {&descriptor_stage, 1u}, chain);
 	t_transit_in_chain = false;
@@ -3054,6 +3358,7 @@ bool RenderExecutor::DispatchIndirect(uint64_t submit_id, CommandBuffer& buffer,
 	}
 	if (program.info.uses_dma) {
 		PrefetchBvhs(m_context.GetBufferCache(), *input_info.stage.resources);
+		PrefetchSort(m_context, program.shader_hash, *input_info.stage.resources);
 		m_context.PrepareBda();
 		NoteBdaShader(program.shader_hash);
 	}
@@ -3208,8 +3513,18 @@ bool RenderExecutor::DispatchIndirect(uint64_t submit_id, CommandBuffer& buffer,
 		                cs_regs.cs_regs.num_thread_y, cs_regs.cs_regs.num_thread_z);
 	}
 	auto& dispatch_buf = bda_capture.active ? m_context.GetCommandScheduler().Current() : buffer;
+	// KYTY_HAIR_QUEUE: the last job of the hair stage. (Thread counts need a pass of ours first.)
+	AsyncSlice async_slice;
+	if (HairQueueMode() != HairQueue::Off && !thread_dimensions && !bda_capture.active) [[unlikely]] {
+		async_slice.Begin(m_context, buffer, input_info.stage, bindings, pipeline, m_track_entries,
+		                  {args_buffer->Handle(), args_offset, sizeof(vk::DispatchIndirectCommand)});
+	}
+	const bool recording_async = m_context.GetCommandScheduler().RecordingAsync();
 	ChainDeps(dispatch_buf, input_info.stage, bindings, args_addr);
 	const bool chain = !bda_capture.active && ComputeChainEnabled() && bindings.shared_memory.buffer == nullptr;
+	if (program.has_address_writes) {
+		m_context.GetBufferCache().NoteAddressWrites(program.shader_hash);
+	}
 	// KYTY_THREADCOUNT_BATCH: record this dispatch later, together with the chain's other
 	// thread-count dispatches (FlushDeferredThreadCountDispatches; Handle() flushes first).
 	if (can_defer && chain) {
@@ -3235,8 +3550,11 @@ bool RenderExecutor::DispatchIndirect(uint64_t submit_id, CommandBuffer& buffer,
 		     is_async = DrainStats::t_async_compute]() mutable {
 			    PreparedBindings* stage = &saved->bindings;
 			    t_transit_in_chain      = dispatch_buf.ComputeChainPending();
+			    // It may be flushed while another ring is processed (KYTY_HAIR_QUEUE asks whose it is).
+			    const bool ring = std::exchange(DrainStats::t_async_compute, is_async);
 			    CommitBindings(dispatch_buf, vk::PipelineBindPoint::eCompute, pipeline,
 			                   std::span {&stage, 1u}, true);
+			    DrainStats::t_async_compute = ring;
 			    t_transit_in_chain = false;
 			    const auto vk_buf  = dispatch_buf.ChainHandle();
 			    GpuZones::Mark(vk_buf,
@@ -3275,7 +3593,8 @@ bool RenderExecutor::DispatchIndirect(uint64_t submit_id, CommandBuffer& buffer,
 		    return image.written && image.resource_class ==
 		                                ShaderRecompiler::IR::ImageResourceClass::Storage;
 	    });
-	if (has_storage_writes && !continues_chain && !thread_count_merged) {
+	// In an async buffer the semaphores order the work, the arguments included (see DispatchDirect).
+	if (has_storage_writes && !continues_chain && !thread_count_merged && !recording_async) {
 		DrainStats::NoteBarrier("dispatch write-hazard", vk::PipelineStageFlagBits::eAllCommands,
 		                        vk::PipelineStageFlagBits::eComputeShader);
 		ShaderWriteHazardBarrier(vk_buffer, vk::PipelineStageFlagBits::eComputeShader);
@@ -3297,7 +3616,7 @@ bool RenderExecutor::DispatchIndirect(uint64_t submit_id, CommandBuffer& buffer,
 	                          : InChain::Skipped;
 	const bool args_covered = in_chain == InChain::Skipped;
 	NoteIndirectInChain(in_chain);
-	if (!(thread_dimensions && later) && !args_covered) {
+	if (!(thread_dimensions && later) && !args_covered && !recording_async) {
 		vk::MemoryBarrier barrier {};
 		const bool narrow_args = TcBarrierNarrowOn();
 		constexpr vk::PipelineStageFlags kExactBufferWriteStages =
@@ -3349,7 +3668,8 @@ bool RenderExecutor::DispatchIndirect(uint64_t submit_id, CommandBuffer& buffer,
 		vk_buffer.dispatchIndirect(args_buffer->Handle(), args_offset);
 	}
 	Common::DebugCounters::Add(Common::DebugCounters::Counter::Dispatches);
-	if (chain) {
+	if (recording_async) {
+	} else if (chain) {
 		buffer.ContinueComputeChain();
 		NoteChainWrites(buffer, input_info.stage);
 	} else {

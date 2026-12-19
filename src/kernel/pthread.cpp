@@ -6,10 +6,12 @@
 #include "common/debugCounters.h"
 #include "common/emulatorConfig.h"
 #include "common/hostException.h"
+#include "common/lastWords.h"
 #include "common/logging/log.h"
 #include "common/profiler.h"
 #include "common/singleton.h"
 #include "common/stringUtils.h"
+#include "common/switches.h"
 #include "common/threads.h"
 #include "common/timer.h"
 #include "kernel/memory.h"
@@ -813,13 +815,40 @@ bool TestGuestStackOwnerLifecycle(uint64_t* first_address, uint64_t* second_addr
 }
 #endif
 
-static KYTY_SYSV_ABI void* RunOnGuestStack(void* arg, pthread_entry_func_t func, void* stack_top) {
+static KYTY_SYSV_ABI void* RunOnGuestStack(void* arg, pthread_entry_func_t func, void* stack_top,
+                                           uintptr_t stack_limit) {
 #if defined(__x86_64__) || defined(_M_X64)
+	// KYTY_GUEST_STACK_BOUNDS (default on, 0 = off): while guest code runs, the TEB stack bounds
+	// name the guest stack. Windows 11 26H2 fails a context restore outside them (0xC0000409).
+	static const bool guest_stack_bounds = [] {
+		const char* text = KYTY_GETENV("KYTY_GUEST_STACK_BOUNDS");
+		return text == nullptr || text[0] != '0';
+	}();
+	static const bool verify_guest_stack_bounds = [] {
+		const char* text = KYTY_GETENV("KYTY_VERIFY_GUEST_STACK_BOUNDS");
+		return text != nullptr && text[0] == '1';
+	}();
 	void*      ret = nullptr;
 	const auto aligned_stack_top =
 	    reinterpret_cast<uintptr_t>(stack_top) & ~static_cast<uintptr_t>(0x0f);
 	const auto guest_rsp = aligned_stack_top - 2u * sizeof(uintptr_t);
 	const auto guest_rbp = guest_rsp;
+
+	// StackBase (gs:0x08) is the high end, StackLimit (gs:0x10) the low end of the guest stack.
+	const bool set_bounds = guest_stack_bounds && stack_limit != 0;
+	uintptr_t  guest_gs8  = 0;
+	uintptr_t  guest_gs10 = 0;
+	if (set_bounds) {
+		guest_gs8  = aligned_stack_top;
+		guest_gs10 = stack_limit;
+		if (verify_guest_stack_bounds &&
+		    (guest_gs8 <= guest_gs10 || guest_rsp < guest_gs10 || guest_rsp >= guest_gs8)) {
+			LOGF("guest-stack-bounds: verify wrong: base = 0x%016" PRIx64
+			     ", limit = 0x%016" PRIx64 ", rsp = 0x%016" PRIx64 "\n",
+			     static_cast<uint64_t>(guest_gs8), static_cast<uint64_t>(guest_gs10),
+			     static_cast<uint64_t>(guest_rsp));
+		}
+	}
 
 	auto* guest_root_frame = reinterpret_cast<uintptr_t*>(guest_rbp);
 	guest_root_frame[0]    = 0;
@@ -859,6 +888,9 @@ static KYTY_SYSV_ABI void* RunOnGuestStack(void* arg, pthread_entry_func_t func,
 	}
 
 	// The guest ABI expects the entry argument in rdi and a 16-byte aligned stack before call.
+#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+	Common::LastWords::SetGuestStack(set_bounds);
+#endif
 #if defined(__APPLE__)
 	// Keep inputs out of r12/r13.
 	register uintptr_t guest_rsp_reg asm("r14") = guest_rsp;
@@ -881,21 +913,28 @@ static KYTY_SYSV_ABI void* RunOnGuestStack(void* arg, pthread_entry_func_t func,
 	               "xmm12", "xmm13", "xmm14", "xmm15");
 #else
 	// PthreadExit resumes at this frame, so all four saved registers stay on the host stack.
-	asm volatile("pushq %%r12\n\t"
+	// All inputs are read first, into clobbered registers: r12-r15 are only saved by the pushes
+	// (on Windows never clobbered), so the compiler may put an input there.
+	asm volatile("movq %[guest_rsp], %%r8\n\t"
+	             "movq %[guest_rbp], %%r9\n\t"
+#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+	             "movq %[guest_gs8], %%rcx\n\t"
+	             "movq %[guest_gs10], %%rdx\n\t"
+#endif
+	             "pushq %%r12\n\t"
 	             "pushq %%r13\n\t"
 	             "pushq %%r14\n\t"
 	             "pushq %%r15\n\t"
 #if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
 	             "movq %%gs:0x08, %%r14\n\t"
 	             "movq %%gs:0x10, %%r15\n\t"
-	             "xorq %%rcx, %%rcx\n\t"
 	             "movq %%rcx, %%gs:0x08\n\t"
-	             "movq %%rcx, %%gs:0x10\n\t"
+	             "movq %%rdx, %%gs:0x10\n\t"
 #endif
 	             "movq %%rsp, %%r12\n\t"
 	             "movq %%rbp, %%r13\n\t"
-	             "movq %[guest_rsp], %%rsp\n\t"
-	             "movq %[guest_rbp], %%rbp\n\t"
+	             "movq %%r8, %%rsp\n\t"
+	             "movq %%r9, %%rbp\n\t"
 	             "callq *%%rsi\n\t"
 	             "movq %%r13, %%rbp\n\t"
 	             "movq %%r12, %%rsp\n\t"
@@ -910,6 +949,7 @@ static KYTY_SYSV_ABI void* RunOnGuestStack(void* arg, pthread_entry_func_t func,
 	             : "=a"(ret), "+D"(arg), "+S"(func)
 	             : [guest_rsp] "r"(guest_rsp), [guest_rbp] "r"(guest_rbp)
 #if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+	               , [guest_gs8] "r"(guest_gs8), [guest_gs10] "r"(guest_gs10)
 	             : "cc", "memory", "rcx", "rdx", "r8", "r9", "r10", "r11", "xmm0", "xmm1", "xmm2",
 	               "xmm3", "xmm4", "xmm5", "xmm6", "xmm7", "xmm8", "xmm9", "xmm10", "xmm11",
 	               "xmm12", "xmm13", "xmm14", "xmm15");
@@ -918,6 +958,9 @@ static KYTY_SYSV_ABI void* RunOnGuestStack(void* arg, pthread_entry_func_t func,
 	               "xmm1", "xmm2", "xmm3", "xmm4", "xmm5", "xmm6", "xmm7", "xmm8", "xmm9", "xmm10",
 	               "xmm11", "xmm12", "xmm13", "xmm14", "xmm15");
 #endif
+#endif
+#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+	Common::LastWords::SetGuestStack(false);
 #endif
 
 	g_guest_entry_return_rsp = 0;
@@ -3233,7 +3276,8 @@ static void* RunThread(void* arg) {
 	auto* stack_top = reinterpret_cast<void*>(
 	    (reinterpret_cast<uintptr_t>(thread->attr->stack_addr) + thread->attr->stack_size) &
 	    ~static_cast<uintptr_t>(0x0f));
-	ret = RunOnGuestStack(thread->arg, thread->entry, stack_top);
+	ret = RunOnGuestStack(thread->arg, thread->entry, stack_top,
+	                      reinterpret_cast<uintptr_t>(thread->attr->stack_addr));
 
 	// NOLINTNEXTLINE(cppcoreguidelines-pro-type-cstyle-cast)
 	pthread_cleanup_pop(1);

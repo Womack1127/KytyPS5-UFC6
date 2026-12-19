@@ -5,6 +5,7 @@
 #include "common/common.h"
 #include "common/lruCache.h"
 #include "common/slotVector.h"
+#include "graphics/host_gpu/renderer/forkJoin.h"
 #include "graphics/host_gpu/pageManager.h"
 #include "graphics/host_gpu/rangeSet.h"
 #include "graphics/host_gpu/regionManager.h"
@@ -105,7 +106,9 @@ public:
 	// registered or unregistered since it took the generation (see CurrentTargetState): the slot
 	// still holds the image, and the range's generation needs no lookup.
 	[[nodiscard]] bool          IsTextureClean(ImageId id) const noexcept;
-	[[nodiscard]] bool          IsStencilRecordClean(ImageId depth_id, const Image& depth) const noexcept;
+	// relax: KYTY_STENCIL_RECORD_FAST (see textureCache.cpp).
+	[[nodiscard]] bool          IsStencilRecordClean(ImageId depth_id, const Image& depth,
+	                                                 bool relax = false) const noexcept;
 	// Whether FinishFind's color clear for this request on `id` would do nothing: the surface has
 	// no color metadata, or its last check was for the same request and still holds.
 	[[nodiscard]] bool IsColorClearCurrent(ImageId id, const ImageDesc& desc,
@@ -169,6 +172,10 @@ public:
 	                                                              uint64_t generation,
 	                                                              uint32_t htile_download_gen,
 	                                                              const ImageDesc& desc);
+	// Bumped whenever an image is registered or unregistered.
+	[[nodiscard]] uint64_t ImageSetGeneration() const noexcept {
+		return m_image_set_generation.load(std::memory_order_acquire);
+	}
 	// Bumped whenever an image becomes GPU-modified.
 	[[nodiscard]] uint64_t GpuModifiedGeneration() const noexcept {
 		return m_gpu_modified_generation.load(std::memory_order_acquire);
@@ -217,6 +224,13 @@ public:
 	[[nodiscard]] const Image* PeekImage(ImageId id) const { return m_slot_images.try_get(id); }
 	[[nodiscard]] Image&        GetImage(ImageId id) {
 		auto& image = m_slot_images[id];
+		if (ForkReadOnly()) [[unlikely]] {
+			// The GPU thread ages it at the join (MarkImagesAccessed).
+			if (t_fork->touched_images.empty() || t_fork->touched_images.back() != id) {
+				t_fork->touched_images.push_back(id);
+			}
+			return image;
+		}
 		TouchImage(image);
 		return image;
 	}
@@ -238,6 +252,11 @@ public:
 		uint64_t          image_address = 0;
 		uint64_t          image_size    = 0;
 	};
+	// The buffer bytes a TrackWrite's stores mark.
+	[[nodiscard]] vk::DescriptorBufferInfo TrackRange(vk::DeviceAddress bitmap, uint64_t image_size) const {
+		EXIT_IF(m_dirty_refresh == nullptr);
+		return m_dirty_refresh->SlotRange(bitmap, image_size);
+	}
 	void               InvalidateMemoryFromGPU(uint64_t address, uint64_t size,
 	                                           GpuWriteSource source = GpuWriteSource::Shader,
 	                                           TrackWrite*    track  = nullptr);
@@ -554,7 +573,7 @@ private:
 		uint32_t clear_mask         = 0;
 		bool     found              = false;
 		bool     valid              = false;
-	} m_meta_clear_memo;
+	} m_meta_clear_memo, m_meta_clear_memo_fork[ForkLanes]; // The second: the fork workers'.
 	// Per-HTile-address template validation memo (Thread_Gpu only). Refreshes under m_lock
 	// only when global surface/clear generations moved since the last check for this address.
 	struct {

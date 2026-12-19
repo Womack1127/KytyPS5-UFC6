@@ -1,4 +1,5 @@
 #include "graphics/host_gpu/renderer/hitStats.h"
+#include "graphics/host_gpu/renderer/forkJoin.h"
 #include "graphics/host_gpu/renderer/passCensus.h"
 #include "graphics/host_gpu/renderer/renderDraw.h"
 
@@ -523,6 +524,12 @@ static void HudCountDraw(float width, float height) {
 	static std::map<uint64_t, uint64_t> counts;
 	static uint64_t                     draws        = 0;
 	static auto                         window_start = std::chrono::steady_clock::now();
+	// KYTY_FORK_DRAWS: the fork worker counts its draws here beside the GPU thread.
+	static std::mutex            fork_mutex;
+	std::unique_lock<std::mutex> fork_lock(fork_mutex, std::defer_lock);
+	if (g_fork_on) [[unlikely]] {
+		fork_lock.lock();
+	}
 	const auto w = static_cast<uint32_t>(std::lround(std::fabs(width)));
 	const auto h = static_cast<uint32_t>(std::lround(std::fabs(height)));
 	draws++;
@@ -553,6 +560,9 @@ static void DebugResolution(float width, float height, uint32_t target_width,
 	static const bool enabled = KYTY_GETENV("KYTY_DEBUG_RESOLUTION") != nullptr;
 	if (!enabled) [[likely]] {
 		return;
+	}
+	if (ForkWorker()) [[unlikely]] {
+		return; // The map below is the GPU thread's; the debug line counts its draws only.
 	}
 	static std::map<std::array<uint32_t, 4>, uint64_t> counts;
 	static auto window_start = std::chrono::steady_clock::now();
@@ -987,6 +997,20 @@ static void CheckDepthReuse(TextureCache& cache, const RenderDepthInfo& depth,
 	const auto  metadata        = image.info.metadata;
 	const auto  meta_generation = cache.SurfaceMetaGeneration();
 	const auto  set_generation  = cache.ImageGeneration(depth.image_id);
+	// The stencil record (KYTY_STENCIL_RECORD_FAST): what FindDepthTarget's AssociateStencil and
+	// RefreshImage would change there.
+	const auto  stencil_id      = image.last_stencil_id;
+	const auto  stencil_state   = [&] {
+		const auto* record = depth.desc.info.HasStencil() ? cache.PeekImage(stencil_id)
+		                                                        : nullptr;
+		return record == nullptr
+		           ? std::array<uint64_t, 6> {}
+		           : std::array<uint64_t, 6> {record->IsCpuDirty() ? 1u : 0u,
+		                                      record->IsBufferModified() ? 2u : 0u, record->track_addr,
+		                                      record->track_addr_end, record->alone_generation,
+		                                      record->depth_id.index + 1u};
+	};
+	const auto  stencil_before  = stencil_state();
 	const auto  view            = cache.FindDepthTarget(depth.image_id, depth.desc);
 	const auto& after           = cache.GetImage(depth.image_id);
 	const char* field           = nullptr;
@@ -1001,6 +1025,9 @@ static void CheckDepthReuse(TextureCache& cache, const RenderDepthInfo& depth,
 	} else if (cache.SurfaceMetaGeneration() != meta_generation ||
 	           cache.ImageGeneration(depth.image_id) != set_generation) {
 		field = "surface metadata or image set";
+	} else if (cache.GetImage(depth.image_id).last_stencil_id != stencil_id ||
+	           stencil_state() != stencil_before) {
+		field = "stencil record";
 	}
 	static std::atomic<uint64_t> checked {0};
 	static std::atomic<uint64_t> missed {0};
@@ -1069,12 +1096,12 @@ RenderState RenderExecutor::AcquireRenderTargets(CommandBuffer& buffer, RenderCo
 		auto& image = cache.GetImage(target.image_id);
 		EXIT_IF(image.backing.samples != target.desc.info.samples || image_view == nullptr);
 		const auto& view   = target.desc.view_info;
-		const auto  layout = image.binding.is_bound ? vk::ImageLayout::eGeneral
+		const auto  layout = image.Lane().is_bound ? vk::ImageLayout::eGeneral
 		                                            : vk::ImageLayout::eColorAttachmentOptimal;
-		image.binding.attachment_layout = layout;
-		image.binding.attachment_access =
+		image.Lane().attachment_layout = layout;
+		image.Lane().attachment_access =
 		    vk::AccessFlagBits2::eColorAttachmentRead | vk::AccessFlagBits2::eColorAttachmentWrite;
-		image.Transit(layout, image.binding.attachment_access,
+		image.Transit(layout, image.Lane().attachment_access,
 		              ImageSubresourceRange {view.base_level, view.level_count, view.base_layer,
 		                                     view.layer_count},
 		              buffer.Handle());
@@ -1203,7 +1230,7 @@ RenderState RenderExecutor::AcquireRenderTargets(CommandBuffer& buffer, RenderCo
 		EXIT_IF(image_view == nullptr || image.backing.samples != depth.desc.info.samples);
 		const auto draw_writes = depth.AttachmentWriteAspects();
 		vk::ImageAspectFlags sampled_aspects;
-		if (image.binding.is_bound) {
+		if (image.Lane().is_bound) {
 			for (const auto* stage: stages) {
 				for (const auto& binding: stage->images) {
 					if (binding.image_id != depth.image_id ||
@@ -1238,8 +1265,8 @@ RenderState RenderExecutor::AcquireRenderTargets(CommandBuffer& buffer, RenderCo
 		if (sampled_aspects && !feedback_aspects) {
 			access |= vk::AccessFlagBits2::eShaderRead;
 		}
-		image.binding.attachment_layout = layout;
-		image.binding.attachment_access = access;
+		image.Lane().attachment_layout = layout;
+		image.Lane().attachment_access = access;
 		const auto& view                = depth.desc.view_info;
 		image.Transit(layout, access,
 		              ImageSubresourceRange {view.base_level, view.level_count, view.base_layer,
@@ -1315,7 +1342,7 @@ bool RenderExecutor::TakeChainRenderState(DrawRenderState& state, RenderState& r
 		const auto* image = cache.m_slot_images.try_get(target.image_id);
 		const auto& acquired = m_color_target_sources.at(target.target_slot);
 		if (image == nullptr || !image->registered || image->binding.needs_rebind ||
-		    image->binding.is_bound || image->depth_id ||
+		    image->Lane().is_bound || image->depth_id ||
 		    image->backing.state.layout != chain.color_layouts[i] ||
 		    image->backing.state.access_mask != ColorAccess || !image->backing.subresource_states.empty() ||
 		    acquired.view_image != target.image_id || !(acquired.view_info == target.desc.view_info) ||
@@ -1332,7 +1359,7 @@ bool RenderExecutor::TakeChainRenderState(DrawRenderState& state, RenderState& r
 		const auto& acquired = m_depth_target_source;
 		if (!(depth.desc.view_info == chain.depth.desc.view_info) || depth.depth_clear_enable ||
 		    depth.stencil_clear_enable || (depth_ab && AbFeatureOff()) || image == nullptr ||
-		    !image->registered || image->binding.needs_rebind || image->binding.is_bound ||
+		    !image->registered || image->binding.needs_rebind || image->Lane().is_bound ||
 		    image->backing.state.layout != chain.depth_layout ||
 		    image->backing.state.access_mask != chain.depth_access ||
 		    !image->backing.subresource_states.empty() || acquired.view_image != depth.image_id ||
@@ -1345,13 +1372,13 @@ bool RenderExecutor::TakeChainRenderState(DrawRenderState& state, RenderState& r
 	// What AcquireRenderTargets would set on this path.
 	for (uint32_t i = 0; i < state.color_count; i++) {
 		auto& image                     = cache.GetImage(state.color_info[i].image_id);
-		image.binding.attachment_layout = chain.color_layouts[i];
-		image.binding.attachment_access = ColorAccess;
+		image.Lane().attachment_layout = chain.color_layouts[i];
+		image.Lane().attachment_access = ColorAccess;
 	}
 	if (depth.image_id) {
 		auto& image                     = cache.GetImage(depth.image_id);
-		image.binding.attachment_layout = chain.depth_layout;
-		image.binding.attachment_access = chain.depth_access;
+		image.Lane().attachment_layout = chain.depth_layout;
+		image.Lane().attachment_access = chain.depth_access;
 		depth.depth_load_clear_enable   = false;
 		depth.stencil_load_clear_enable = false;
 	}
@@ -1379,8 +1406,8 @@ void RenderExecutor::RecordChainRenderState(const DrawRenderState& state, const 
 	}
 	if (depth.image_id) {
 		const auto& image  = cache.GetImage(depth.image_id);
-		chain.depth_layout = image.binding.attachment_layout;
-		chain.depth_access = image.binding.attachment_access;
+		chain.depth_layout = image.Lane().attachment_layout;
+		chain.depth_access = image.Lane().attachment_access;
 	}
 	chain.render_state            = rendering;
 	chain.surface_meta_generation = cache.SurfaceMetaGeneration();
@@ -1565,6 +1592,7 @@ struct PreparedIndexBuffer {
 	vk::Buffer     buffer = nullptr;
 	vk::DeviceSize offset = 0;
 	vk::IndexType  type   = vk::IndexType::eUint16;
+	vk::DeviceSize size   = 0;
 };
 
 static uint64_t VertexBufferDescriptorSize(int binding, const ShaderVertexInputInfo& info) {
@@ -1869,6 +1897,10 @@ static bool ResolvePrimitiveRestart(const CommandBuffer& buffer,
 		return true;
 	}
 
+	// The scan below reads guest memory.
+	if (ForkBailHard("restart scan")) [[unlikely]] {
+		return false;
+	}
 	// A game can set a custom reset value without using it in the index buffer.
 	// Keep restart off in that case; fail if we actually find the value.
 	// Scan before preparing draw resources: readback can restart the command buffer.
@@ -3693,13 +3725,13 @@ bool RenderExecutor::DrawTemplateLookup(CommandBuffer& buffer, const DrawCallInf
 	}
 	bool target_sampled = false;
 	for (uint32_t i = 0; i < payload.color_count; i++) {
-		if (cache.GetImage(payload.colors[i].image_id).binding.is_bound) {
+		if (cache.GetImage(payload.colors[i].image_id).Lane().is_bound) {
 			target_sampled = true;
 			break;
 		}
 	}
 	if (!target_sampled && payload.has_depth &&
-	    cache.GetImage(payload.depth_info.image_id).binding.is_bound) {
+	    cache.GetImage(payload.depth_info.image_id).Lane().is_bound) {
 		target_sampled = true;
 	}
 	if (target_sampled) {
@@ -3929,8 +3961,8 @@ void RenderExecutor::DrawTemplateRecord(CommandBuffer& buffer, const DrawRenderS
 		payload.depth_range_gen          = acquired.generation;
 		payload.depth_view_gen           = acquired.view_generation;
 		payload.depth_htile_download_gen = dimg.htile_download_gen;
-		payload.depth_layout             = dimg.binding.attachment_layout;
-		payload.depth_access             = dimg.binding.attachment_access;
+		payload.depth_layout             = dimg.Lane().attachment_layout;
+		payload.depth_access             = dimg.Lane().attachment_access;
 	}
 
 	auto&      buf_cache     = m_context.GetBufferCache();
@@ -4066,6 +4098,31 @@ bool RenderExecutor::PrepareDrawRenderState(CommandBuffer& buffer, const DrawCal
 	}
 	if (state.ps_active && !state.programs.pixel) {
 		return false;
+	}
+	// KYTY_SKIP_EMPTY_SCISSOR=1: an empty screen scissor rasterizes nothing in any viewport; only
+	// what the vertex stages write to buffers would remain (KytyPS5 b727a1fa).
+	static const bool skip_empty_scissor = [] {
+		const char* text = KYTY_GETENV("KYTY_SKIP_EMPTY_SCISSOR");
+		return text != nullptr && text[0] == '1';
+	}();
+	if (skip_empty_scissor) {
+		const auto& vp = buffer.GetRegisters().GetScreenViewport();
+		if (vp.screen_scissor_right <= vp.screen_scissor_left ||
+		    vp.screen_scissor_bottom <= vp.screen_scissor_top) [[unlikely]] {
+			bool writes = false;
+			for (uint32_t stage = 0; stage < state.programs.VertexStageCount(); stage++) {
+				writes |= HasShaderBufferWrites(state.VertexInfo(stage).stage) ||
+				          state.VertexInfo(stage).stage.program->has_address_writes;
+			}
+			static std::atomic<uint64_t> skipped {0};
+			if (!writes) {
+				if (const auto n = skipped.fetch_add(1, std::memory_order_relaxed) + 1;
+				    n == 1 || n % 10000 == 0) {
+					std::printf("skip-empty-scissor: %llu draws\n", static_cast<unsigned long long>(n));
+				}
+				return false;
+			}
+		}
 	}
 	if (DebugSkipShader(state.ps_active ? state.PsInputInfo().stage.program->shader_hash : 0,
 	                    DebugShaderKind::Pixel, draw.index_count > 6 || draw.indirect_args != 0) ||
@@ -4316,6 +4373,7 @@ static PreparedIndexBuffer PrepareIndexBuffer(CommandBuffer&               buffe
 		prepared.buffer = buffer_ptr->Handle();
 		prepared.offset = offset;
 	}
+	prepared.size = source.size;
 	return prepared;
 }
 
@@ -4354,6 +4412,9 @@ static void CommitIndexBuffer(CommandBuffer& buffer, vk::CommandBuffer vk_buffer
 	if (prepared.buffer == nullptr) {
 		return;
 	}
+	// Before the early return: another draw may read more indices from the same start.
+	buffer.GetContext().GetCommandScheduler().AsyncCheck(prepared.buffer, prepared.offset, prepared.size,
+	                                                     false, "index");
 	if ((VbIbCacheEnabled() || VbIbCacheV2Enabled()) && GraphicsStateFilterEnabled()) {
 		auto& known = buffer.GetGraphicsState();
 		if (known.ib_buffer == prepared.buffer && known.ib_offset == prepared.offset &&
@@ -5329,6 +5390,7 @@ void RenderExecutor::RecordPendingWrites(std::span<PreparedBindings* const> stag
 				return other.begin == write.begin && other.end == write.end;
 			});
 			if (same == m_pending_writes.end()) {
+				ForkNote("shader write");
 				m_pending_writes.push_back(write);
 			} else {
 				same->atomic_only = same->atomic_only && write.atomic_only;
@@ -5679,7 +5741,7 @@ bool RenderExecutor::CopyDepthToColor(CommandBuffer& buffer, const DrawCallInfo&
 	vk::ImageAspectFlags feedback;
 	const auto rendering = AcquireRenderTargets(buffer, &color, 1, depth, feedback);
 	if (depth.depth_load_clear_enable) {
-		m_context.GetCommandScheduler().BeginRendering(rendering);
+		buffer.BeginRendering(rendering);
 	}
 	auto& cache = m_context.GetTextureCache();
 	auto& source = cache.GetImage(depth.image_id);
@@ -5697,7 +5759,7 @@ bool RenderExecutor::CopyDepthToColor(CommandBuffer& buffer, const DrawCallInfo&
 		     color.desc.view_info.base_layer, 1}, {rect.left, rect.top, 0},
 		    {static_cast<uint32_t>(rect.right - rect.left),
 		     static_cast<uint32_t>(rect.bottom - rect.top), 1}};
-		m_context.GetCommandScheduler().EndRendering();
+		buffer.EndRendering();
 		const auto command = buffer.Handle();
 		source.Transit(vk::ImageLayout::eTransferSrcOptimal, vk::AccessFlagBits2::eTransferRead,
 		               {}, command);
@@ -5746,8 +5808,8 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
 			for (uint32_t i = 0; i < payload.color_count; i++) {
 				const auto& c   = payload.colors[i];
 				auto&       img = cache.GetImage(c.image_id);
-				img.binding.attachment_layout = c.layout;
-				img.binding.attachment_access = kColorAccess;
+				img.Lane().attachment_layout = c.layout;
+				img.Lane().attachment_access = kColorAccess;
 				if (img.NeedsTransit(c.layout, kColorAccess, c.range)) {
 					self.m_context.GetCommandScheduler().EndRendering();
 					img.Transit(c.layout, kColorAccess, c.range, buffer.Handle());
@@ -5758,8 +5820,8 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
 				const auto&                 dv   = payload.depth_info.desc.view_info;
 				const ImageSubresourceRange drange {dv.base_level, dv.level_count, dv.base_layer,
 				                                    dv.layer_count};
-				dimg.binding.attachment_layout = payload.depth_layout;
-				dimg.binding.attachment_access = payload.depth_access;
+				dimg.Lane().attachment_layout = payload.depth_layout;
+				dimg.Lane().attachment_access = payload.depth_access;
 				if (dimg.NeedsTransit(payload.depth_layout, payload.depth_access, drange)) {
 					self.m_context.GetCommandScheduler().EndRendering();
 					dimg.Transit(payload.depth_layout, payload.depth_access, drange, buffer.Handle());
@@ -6610,7 +6672,7 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
 	static const bool late_clear_drop = KYTY_GETENV("KYTY_HTILE_LATE_CLEAR") != nullptr;
 	if (found_pipeline == nullptr && late_clear_drop && state.depth_info.image_id &&
 	    (state.depth_info.depth_load_clear_enable || state.depth_info.stencil_load_clear_enable)) {
-		m_context.GetCommandScheduler().BeginRendering(rendering);
+		buffer.BeginRendering(rendering);
 	}
 	if (found_pipeline == nullptr) [[unlikely]] {
 		Cold::LogAsyncPipelineSkip(state);
@@ -6628,6 +6690,9 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
 	thread_local std::vector<std::pair<MeshDispatchSlice, vk::DeviceAddress>> mesh_slices;
 	if (mesh_active) [[unlikely]] {
 		mesh_slices.clear();
+	}
+	if (gpu_args || mesh_active) [[unlikely]] {
+		ForkGuard("mesh draw");
 	}
 	auto&                        records       = m_context.GetBufferCache().GetDrawRecordBuffer();
 	uint64_t                     gpu_output    = 0;
@@ -6721,7 +6786,7 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
 		m_pending_writes.clear();
 	} else if (ReadsPendingWrites(stages, state.VertexInfo(0), index_source, draw)) {
 		PassCensus::NoteEnd(PassCensus::EndReason::UploadOrBarrier);
-		m_context.GetCommandScheduler().EndRendering();
+		buffer.EndRendering();
 		m_pending_writes.clear();
 	}
 
@@ -6729,7 +6794,7 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
 	// point onward, every operation targets the current command buffer and cannot touch guest
 	// memory.
 	if (DebugFullBarriers()) [[unlikely]] {
-		m_context.GetCommandScheduler().EndRendering();
+		buffer.EndRendering();
 		RecordFullBarrier(buffer.Handle());
 	}
 	auto vk_buffer = buffer.Handle();
@@ -6738,7 +6803,7 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
 		// Build the draw's command (and for mesh emulation its record) from the GPU-written
 		// arguments. This compute pass and its barriers must precede rendering and the
 		// graphics bindings below.
-		m_context.GetCommandScheduler().EndRendering();
+		buffer.EndRendering();
 		if (!draw.IsIndexed()) {
 			// The guest layout is VkDrawIndirectCommand's; copy it into an indirect-capable slot.
 			vk::MemoryBarrier2 before {};
@@ -6802,6 +6867,11 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
 	if (state.ps_active && !draw.IsIndexed()) {
 		SetDrawDebugPhase(buffer, submit_id, draw, 0x300u);
 	}
+	for (const auto* stage: stages) {
+		if (stage->runtime->program->has_address_writes) {
+			m_context.GetBufferCache().NoteAddressWrites(stage->runtime->program->shader_hash);
+		}
+	}
 	CommitBindings(buffer, vk::PipelineBindPoint::eGraphics, pipeline, stages);
 	if (!mesh_active) {
 		CommitIndexBuffer(buffer, vk_buffer, index_binding);
@@ -6844,7 +6914,7 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
 	if (!draw.IsIndexed()) {
 		SetDrawDebugPhase(buffer, submit_id, draw, 0x400u);
 	}
-	m_context.GetCommandScheduler().BeginRendering(rendering);
+	buffer.BeginRendering(rendering);
 	DrainStats::NoteBufferShader(state.ps_active && state.PsInputInfo().stage.program != nullptr ? state.PsInputInfo().stage.program->shader_hash : (state.VertexInfo(0).stage.program != nullptr ? state.VertexInfo(0).stage.program->shader_hash : 0), false);
 	if (GpuZones::Enabled()) [[unlikely]] {
 		const auto* program =
@@ -6940,7 +7010,7 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
 		RecordPendingWrites(stages);
 		// Bound the per-draw overlap checks.
 		if (m_pending_writes.size() > 64) {
-			m_context.GetCommandScheduler().EndRendering();
+			buffer.EndRendering();
 			m_pending_writes.clear();
 		}
 	}
@@ -7014,15 +7084,20 @@ static bool SkipShadowAtlasDraw(const CommandBuffer& buffer) {
 void RenderExecutor::DrawIndex(uint64_t submit_id, CommandBuffer& buffer,
                                const DrawIndexArgs& args) {
 	KYTY_PROFILER_FUNCTION();
-	g_draw_phases.Begin();
-	m_context.GetBufferCache().StampGpuWrites();
+	// KYTY_FORK_DRAWS: on the fork worker the draw may only read shared state (see forkJoin.h).
+	const bool fork_worker = ForkReadOnly();
+	if (!fork_worker) [[likely]] {
+		g_draw_phases.Begin();
+		m_context.GetBufferCache().StampGpuWrites();
+	}
 	if (HW::g_context_write_log.enabled) [[unlikely]] {
 		TakeContextWrites();
 	}
 
 	EXIT_IF(buffer.IsInvalid());
 	EXIT_IF(args.offset_source == DrawOffsetSource::DrawState && args.first_instance != 0);
-	{
+	// Deferred operations are the GPU thread's (it runs them at its next draw).
+	if (!g_fork_on || (!ForkWorker() && t_fork_quiesce == nullptr)) [[likely]] {
 		DrawPhaseTimer::ProbeScope probe(g_draw_phases, DrawPhaseTimer::PendingOps);
 		m_context.GetCommandScheduler().PopPendingOperations(false);
 	}
@@ -7033,9 +7108,41 @@ void RenderExecutor::DrawIndex(uint64_t submit_id, CommandBuffer& buffer,
 	                    args.index_count, 0, 1, args.instance_count,
 	                    reinterpret_cast<uint64_t>(args.index_addr));
 
-	Common::LockGuard lock(m_context.GetMutex());
+	// The GPU thread holds the lock for the fork worker (it waits for it).
+	struct RenderLock {
+		Common::Mutex* mutex;
+		explicit RenderLock(Common::Mutex* m): mutex(m) {
+			if (mutex != nullptr) [[likely]] {
+				mutex->Lock();
+			}
+		}
+		~RenderLock() {
+			if (mutex != nullptr) [[likely]] {
+				mutex->Unlock();
+			}
+		}
+	} lock {fork_worker || (g_fork_on && t_fork_quiesce != nullptr) ? nullptr : &m_context.GetMutex()};
 	if (args.index_count == 0 || args.instance_count == 0) {
 		g_pm4_ops.outcome = Pm4OpTimer::Empty;
+		return;
+	}
+	if (fork_worker) [[unlikely]] {
+		// Metadata operations, depth copies and resolves, GPU arguments, widened 8-bit indices.
+		const auto& hw       = buffer.GetRegisters();
+		const auto& override = hw.GetDepthRenderOverride();
+		const auto  mode     = hw.GetColorControl().mode;
+		if (mode == static_cast<uint8_t>(CbColorMode::EliminateFastClear) ||
+		    mode == static_cast<uint8_t>(CbColorMode::FmaskDecompress) ||
+		    mode == static_cast<uint8_t>(CbColorMode::DccDecompress) || mode == 3 ||
+		    (mode == 0 && (override.force_z_dirty || override.force_stencil_dirty)) ||
+		    args.indirect_args != 0) {
+			(void)ForkBail("special draw");
+			return;
+		}
+	}
+	// The 8-bit index copy below reads guest memory at its address.
+	if (static_cast<Prospero::IndexType>(args.index_type_and_size) == Prospero::IndexType::kIndex8 &&
+	    ForkBailHard("8-bit indices")) [[unlikely]] {
 		return;
 	}
 	if (SkipShadowAtlasDraw(buffer)) {
@@ -7147,7 +7254,7 @@ void RenderExecutor::DrawIndex(uint64_t submit_id, CommandBuffer& buffer,
 		    PrepareDrawRenderState(buffer, draw, args.render_target_slice_offset, state,
 		                           topology, primitive_restart);
 		m_color_slot_filter = ~0u;
-		if (!prepared) {
+		if (!prepared || ForkBailed()) {
 			g_pm4_ops.outcome = Pm4OpTimer::NotPrepared;
 			ResetBindings();
 			return;
@@ -7182,7 +7289,9 @@ void RenderExecutor::DrawIndex(uint64_t submit_id, CommandBuffer& buffer,
 		ResetBindings();
 		pixel_hash = state.ps_active ? state.PsInputInfo().stage.program->shader_hash : 0;
 	}
-	g_draw_phases.End(pixel_hash);
+	if (!fork_worker) [[likely]] {
+		g_draw_phases.End(pixel_hash);
+	}
 }
 
 // NOLINTNEXTLINE(readability-function-cognitive-complexity)

@@ -5,6 +5,7 @@
 #include "common/common.h"
 #include "common/lruCache.h"
 #include "common/slotVector.h"
+#include "graphics/host_gpu/renderer/forkJoin.h"
 #include "graphics/host_gpu/memoryTracker.h"
 #include "graphics/host_gpu/rangeSet.h"
 #include "graphics/host_gpu/renderer/cache/faultManager.h"
@@ -109,6 +110,19 @@ public:
 		TouchBuffer(m_slot_buffers[id]);
 		return true;
 	}
+	// KYTY_FORK_DRAWS: the GPU thread ages the buffers the worker's draws used.
+	void ApplyForkTouches(std::span<const void* const> buffers) {
+		for (const auto* buffer: buffers) {
+			TouchBuffer(*static_cast<const Buffer*>(buffer));
+		}
+	}
+	// ObtainBuffer on the read-only fork worker: the same binding without changing the cache; it
+	// leaves the draw (ForkGuard) where ObtainBuffer would create, upload or mark anything.
+	// Whether no image backs the texel range, as SynchronizeBufferFromImage finds it (reads only).
+	[[nodiscard]] bool ForkNoImageStable(uint64_t vaddr, uint64_t size);
+	[[nodiscard]] std::pair<Buffer*, uint64_t> ObtainBufferForked(uint64_t vaddr, uint64_t size,
+	                                                              bool is_written, bool is_texel_buffer,
+	                                                              BufferId id);
 	// Same-backing-buffer fast path for draw-template hits when a read-only non-texel V# moved
 	// inside the same live Buffer (e.g. per-draw constant arena): verifies `id` is live, covers
 	// [vaddr, vaddr + size), and is CPU-clean, touches LRU when needed, and returns handle/offset/BDA.
@@ -182,6 +196,7 @@ public:
 	}
 	// The ring that per-draw stream copies go to (see bufferCache.cpp).
 	[[nodiscard]] StreamBuffer& ActiveStream() noexcept;
+	void EnsureForkStream(uint32_t lanes = 1); // KYTY_FORK_DRAWS: the worker's stream ring.
 	// The ring an upload of `size` bytes stages in (KYTY_STAGING_DEVICE, see bufferCache.cpp), and
 	// the size of the staging ring `source` is (0: not a staging ring).
 	[[nodiscard]] StreamBuffer& UploadStaging(uint64_t size);
@@ -271,7 +286,10 @@ public:
 	[[nodiscard]] uint64_t GcTick() const noexcept { return m_gc_tick; }
 	// Whether the last ObtainBuffer of a texel buffer found an image over the range.
 	[[nodiscard]] bool LastImageFound() const noexcept { return m_last_image_found; }
-	[[nodiscard]] bool LastNoImageStable() const noexcept { return m_last_no_image_stable; }
+	[[nodiscard]] bool LastNoImageStable() const noexcept {
+		// The read-only fork worker only gets past ObtainBuffer with no image on the range.
+		return ForkReadOnly() || m_last_no_image_stable;
+	}
 	// Eager readback of hot pages: memory that CPU reads have faulted on. A write recorded to a
 	// hot page is downloaded at the next flush point, so its bytes are usually published before
 	// the CPU reads them again. OnCommandRecorded() marks writes of the bindings obtained so far
@@ -294,6 +312,9 @@ public:
 	// it they were dated only at the next readback, so every writer looked unsubmitted
 	// (KYTY_CP_QUEUED_READBACK, run cr2, 2026-10-31).
 	void StampGpuWrites() noexcept;
+	// Thread_Gpu: a program that stores by address is recorded (or deferred) now; with
+	// KYTY_GPU_READ_QUEUE it counts as a writer of every range, since nobody knows what it writes.
+	void NoteAddressWrites(uint64_t shader_hash);
 
 	// KYTY_DEFER_DIRTY_READS=1 (the title in Pro mode, 2026-10-31): an asynchronous compute dispatch whose
 	// program lookup faulted on GPU-written bytes before (a read site, learned per shader) has their
@@ -577,18 +598,26 @@ private:
 	struct InFlightDownload {
 		uint64_t                                   tick = 0;
 		std::vector<std::pair<uint64_t, uint64_t>> ranges;
+		// The readback queue's: published on its own, often long before `tick`.
+		std::shared_ptr<QueuedReadback> queued;
 	};
+	[[nodiscard]] static bool    IsPublished(const InFlightDownload& download) noexcept;
 	std::deque<InFlightDownload> m_inflight_downloads;
 	struct GpuWrite {
 		uint64_t begin = 0;
 		uint64_t end   = 0;
 		uint64_t tick  = 0;
+		uint64_t shader = 0; // NoteAddressWrites
 	};
 	std::unique_ptr<ReadbackQueue> m_readback_queue;
 	std::vector<GpuWrite> m_gpu_writes;
 	size_t                m_gpu_writes_head    = 0;
 	size_t                m_gpu_writes_stamped = 0;
 	bool                  m_gpu_writes_on      = false;
+	// InflightWriteTick's last answer came from a store by address, not from a known range.
+	bool                  m_inflight_by_address = false;
+	uint64_t              m_inflight_named      = 0; // The last writer of a known range.
+	uint64_t              m_inflight_shader     = 0; // The last one that stores by address.
 	// Writes before this tick were not logged (the log started or overflowed).
 	uint64_t              m_gpu_writes_from    = UINT64_MAX;
 	// HasGpuDirtyBytes: tracker pages found clean, valid while m_gpu_dirty_generation is
@@ -672,6 +701,10 @@ private:
 	std::array<GpuRangeCacheEntry, GpuRangeCacheSlots> m_gpu_range_cache {};
 	uint64_t                                          m_gpu_ranges_subtract_gen = 1;
 	uint64_t                                          m_hot_pages_gen           = 1;
+	// KYTY_FORK_DRAWS (EnsureForkStream): the worker's stream ring and its ForkNoImageStable memo.
+	// Last: nothing else moves with the switch off.
+	std::array<std::unique_ptr<StreamBuffer>, ForkLanes> m_fork_stream;
+	std::array<std::unique_ptr<std::array<NoImageRange, 8192>>, ForkLanes> m_no_image_ranges_fork;
 };
 
 } // namespace Libs::Graphics

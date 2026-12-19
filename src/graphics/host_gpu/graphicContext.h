@@ -93,6 +93,12 @@ struct GraphicContext {
 	Common::Mutex                      queue_mutex;
 	uint32_t                           queue_family = static_cast<uint32_t>(-1);
 	vk::Queue                          queue        = nullptr;
+	// KYTY_PRESENT_OWN_QUEUE=1: a second queue of `queue_family` for the presenter (index 0 = off).
+	uint32_t                           present_queue_index = 0;
+	vk::Queue                          present_queue       = nullptr;
+	// Guards present_queue the way queue_mutex guards queue: a present that blocks (Fifo) holds
+	// only this one, so game submits go on.
+	Common::Mutex                      present_queue_mutex;
 	// KYTY_READBACK_QUEUE=1: a transfer queue of another family for guest readbacks (see
 	// ReadbackQueue). Buffers are then shared by both families (shared_queue_families).
 	uint32_t                           readback_family = static_cast<uint32_t>(-1);
@@ -113,6 +119,13 @@ struct GraphicContext {
 			info.queueFamilyIndexCount = shared_family_count;
 			info.pQueueFamilyIndices   = shared_queue_families.data();
 		}
+	}
+
+	// KYTY_HAIR_QUEUE: the images its dispatches sample (a single-channel float depth) are usable on
+	// the async family too.
+	bool               share_images = false;
+	[[nodiscard]] bool SharesImage(vk::Format format) const noexcept {
+		return share_images && format == vk::Format::eR32Sfloat;
 	}
 
 	[[nodiscard]] const vk::PhysicalDeviceProperties& GetPhysicalDeviceProperties() const {

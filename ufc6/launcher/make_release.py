@@ -31,7 +31,23 @@ HOW TO PLAY
 4. Click PLAY.
 
 You need your own legally dumped copy of UFC 6 (PPSA23566, version 01.006.000). No game files are included.
+Versions 01.004.000 and 01.005.000 now also get the fix that keeps fights at real speed (new in 1.3.5; before,
+fights ran in slow motion on them when below 60 FPS). Other cheats may still be skipped there: 01.006.000 is best.
+Thanks to Danteh3-lab (github.com/Danteh3-lab/kytyps5-2player-patch) for the 01.004/01.005 speed patch addresses.
 Your CPU needs AVX2 (Intel Haswell / AMD Ryzen or newer); the launcher tells you if it is missing.
+
+NEW IN 1.3.5
+- Faster fights: two extra CPU threads now prepare part of each frame (Settings > Graphics > Multi-thread rendering,
+  on by default; needs 6 or more CPU cores), plus many smaller engine speedups. Our test fight, both releases on the
+  same PC: 56.9 FPS against 54.8 in 1.3.4, frames slower than 20 ms down from 13% to 5%, and hitches over 25 ms down
+  from 30 to 11. Turn Multi-thread rendering off if the game crashes.
+- Two new options for less controller lag, both off by default: Settings > Controls > Faster controller reading
+  (game version 01.006 only) and Settings > Graphics > Faster screen copy (may cost up to 0.5 FPS).
+- Crash fixes: a crash on Windows 11 26H2, a crash on 4-core CPUs, a freeze in ray-traced menus, two crashes with
+  AMD FSR frame generation, and game folders without title information now start.
+- If Windows has too little memory left for the game (RAM + paging file), the launcher says so before it starts.
+- Extra logs and Crash report mode (Settings > Advanced): see TROUBLE? below.
+- The first launch after updating builds the shaders again once.
 
 FIRST LAUNCH
 The first launch prepares the game's shaders from your own game files (shader_map.json says where they are;
@@ -86,6 +102,8 @@ the frames shown and the real ones, or that frame generation is not running.
 AMD GPUS
 The optimized shaders now load on AMD GPUs too (tested in replay on RDNA2 integrated graphics only).
 On Radeon RX 6000 cards one of them, which crashed AMD's shader compiler in the intro videos, is left out.
+Multi-thread rendering is new and untested on AMD cards: if the game crashes, turn it off first.
+If your game is stuck at 30 FPS, try Settings > Graphics > Faster screen copy.
 {amd_note}
 PARSECTAGON ONLINE (overlay by thyaguster)
 The Parsectagon overlay is included: Casual, Ranked and Championship online lobbies, blood presets, rulesets
@@ -102,6 +120,11 @@ TROUBLE?
   settings and the last game's log; your user name and PC name are taken out) and opens the GitHub issue
   page with your details filled in. Say what happened and drag the zip into it.
 - Play logs are in the _Logs folder.
+- Settings > Advanced > Extra logs and Crash report mode (both off by default). Extra logs writes much more to the play
+  log (frame pacing, each step of a frame, stuck GPU work, FSR and frame generation checks). Crash report mode makes the
+  log name the exact GPU step of a crash, but costs about a third of the FPS in fights. After a crash the launcher turns
+  both on by itself for the next run only, so that run's log tells us why: send it with "Report a problem". The run
+  after that is back to normal.
 
 Source code, credits and license (GPL-2.0): https://github.com/Womack1127/KytyPS5-UFC6
 
@@ -122,9 +145,11 @@ Not affiliated with Sony, EA, PORTHEON or the KytyPS5 developers.
 AMD_NOTE = """THIS IS A TESTING BUILD, like every AMD version for now. It may still crash or freeze.
 Its optimized shaders were rewritten for AMD GPUs (64-lane waves). On NVIDIA cards use the main zip.
 Screen tearing with the Mailbox setting should be gone: on AMD it uses VSync (Fifo).
-Fixed since v1.3.3 (it was already in the AMD testing builds): the crash in AMD's driver (amdvlk64.dll) while shaders are built, in the intro videos or
-while loading the main menu; and two problems that could make the game freeze while loading the first 3D scene.
-Also fixed, new in this build: a second crash in the same AMD driver file, while the game copies images.
+Fixed in earlier versions: two crashes in AMD's driver (amdvlk64.dll), and two problems that could make the game
+freeze while loading the first 3D scene.
+New in 1.3.5: two places that could crash with AMD FSR frame generation are fixed (when the picture size changes
+during play, and when the window closes or changes size). We are not sure yet that these were the crash players saw:
+if it still crashes, turn on Crash report mode and send the log.
 Known problem: on an RX 6700 XT the graphics card can still stop responding now and then, which closes the game.
 The cause is not known yet. This build writes more about it to the log, so please send a report if it happens.
 If it crashes or freezes, use "Report a problem" in the launcher and tell us your card and how far you got.

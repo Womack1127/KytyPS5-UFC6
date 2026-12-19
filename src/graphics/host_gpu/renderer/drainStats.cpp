@@ -5,6 +5,7 @@
 #include "common/logging/log.h"
 #include "graphics/guest_gpu/graphicsRun.h"
 #include "kernel/pthread.h"
+#include "loader/gamePatch.h"
 
 #include <algorithm>
 #include <array>
@@ -397,7 +398,12 @@ std::string FrameTimeSummary(const Snapshot& before, const Snapshot& after) {
 	};
 	uint64_t long_frames = 0;
 	size_t   worst       = 0;
+	double   real_ms     = 0.0;
+	double   game_ms     = 0.0; // the pace patch moves the game's clock at most 33.3 ms a frame
 	for (size_t i = 0; i < FrameBuckets; i++) {
+		const double ms = static_cast<double>(i) + 0.5;
+		real_ms += static_cast<double>(counts[i]) * ms;
+		game_ms += static_cast<double>(counts[i]) * std::min(ms, 100.0 / 3.0);
 		if (counts[i] != 0) {
 			worst = i;
 		}
@@ -405,9 +411,10 @@ std::string FrameTimeSummary(const Snapshot& before, const Snapshot& after) {
 			long_frames += counts[i];
 		}
 	}
-	return fmt::format("  frame-times    p50={}ms p95={}ms p99={}ms max={}ms >=25ms={} of {} ({:.1f}%)\n",
+	return fmt::format("  frame-times    p50={}ms p95={}ms p99={}ms max={}ms >=25ms={} of {} ({:.1f}%) game-time<={:.0f}%\n",
 	                   percentile(0.5), percentile(0.95), percentile(0.99), worst, long_frames, total,
-	                   100.0 * static_cast<double>(long_frames) / static_cast<double>(total));
+	                   100.0 * static_cast<double>(long_frames) / static_cast<double>(total),
+	                   real_ms > 0.0 ? 100.0 * game_ms / real_ms : 100.0);
 }
 
 // Steady-clock ns when the window lost focus (0 while it has it), and unfocused ns not yet reported.
@@ -453,11 +460,25 @@ std::string WorkloadSummary(uint64_t frames) {
 	localtime_r(&wall, &local);
 #endif
 	constexpr double MiB = 1024.0 * 1024.0;
+	// 1.3.5 diagnostics (slow motion): how far the game's clock (TSC / the frequency measured at start,
+	// pthread.cpp:145) moved against the real clock in this window; 100% when the calibration is right.
+	static uint64_t last_tsc  = 0;
+	static int64_t  last_real = 0;
+	const uint64_t  tsc_now   = Libs::LibKernel::KernelReadTsc();
+	const int64_t   real_now  = SteadyNs();
+	const uint64_t  tsc_freq  = Libs::LibKernel::KernelGetTscFrequency();
+	const double    guest_clock =
+	    last_tsc != 0 && real_now > last_real && tsc_freq != 0
+	        ? 100.0 * (static_cast<double>(tsc_now - last_tsc) / static_cast<double>(tsc_freq)) /
+	              (static_cast<double>(real_now - last_real) / 1e9)
+	        : 100.0;
+	last_tsc  = tsc_now;
+	last_real = real_now;
 	return fmt::format(
 	    "  workload       at={:02}:{:02}:{:02} draws/f={:.0f} dispatches/f={:.0f} submits/f={:.1f} "
 	    "write-faults/f={:.1f} upload={:.2f}MiB/f download={:.2f}MiB/f pipelines={} ({:.0f}ms) "
 	    "shaders={} late-vblanks={} texture-cache={} images {:.0f}MiB buffer-cache={:.0f}MiB "
-	    "unfocused={:.1f}s\n",
+	    "unfocused={:.1f}s vblanks={} guest-clock={:.1f}%\n",
 	    local.tm_hour, local.tm_min, local.tm_sec, per(d(DC::Counter::Draws)),
 	    per(d(DC::Counter::Dispatches)), per(d(DC::Counter::QueueSubmits)),
 	    per(d(DC::Counter::GpuFaults)), per(d(DC::Counter::BufferUploadBytes)) / MiB,
@@ -467,7 +488,7 @@ std::string WorkloadSummary(uint64_t frames) {
 	    DC::Get(DC::Gauge::TextureImages),
 	    static_cast<double>(DC::Get(DC::Gauge::TextureCacheBytes)) / MiB,
 	    static_cast<double>(DC::Get(DC::Gauge::BufferCacheBytes)) / MiB,
-	    static_cast<double>(unfocused) / 1e9);
+	    static_cast<double>(unfocused) / 1e9, d(DC::Counter::Vblanks), guest_clock);
 }
 
 std::string OpName(uint32_t op) {
@@ -597,6 +618,7 @@ void Report(const Snapshot& before, const Snapshot& after, double seconds, bool 
 	// Zones are swapped out per interval, so the session total leaves them out.
 	if (interval) {
 		text += WorkloadSummary(frames);
+		text += Loader::GamePatch::GameSpeedLine();
 		text += ZoneSummary(frames);
 		text += BarrierSummary(frames);
 	}
@@ -1352,6 +1374,13 @@ uint32_t CurrentGuestQueue() noexcept {
 void QueueSyncLine(const char* what, const std::string& text) noexcept {
 	const auto  queue = CurrentGuestQueue();
 	const auto& calls = g_queue_calls[queue % g_queue_calls.size()];
+	if (ZoneOrderEnabled()) {
+		g_zone_order_break.store(true, std::memory_order_relaxed);
+		std::printf("tl qs %s %" PRIu64 " %u %" PRIu64 " %" PRIu64 " %s @%" PRIu64 "\n", what,
+		            TimelineNow(), queue, calls[0], calls[1], text.c_str(),
+		            g_zone_order.load(std::memory_order_relaxed));
+		return;
+	}
 	std::printf("tl qs %s %" PRIu64 " %u %" PRIu64 " %" PRIu64 " %s\n", what, TimelineNow(), queue,
 	            calls[0], calls[1], text.c_str());
 }

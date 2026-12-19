@@ -1,11 +1,13 @@
 #include "graphics/host_gpu/renderer/commandHooks.h"
 
 #include "common/assert.h"
+#include "graphics/host_gpu/renderer/forkJoin.h"
 #include "common/emulatorConfig.h"
 #include "common/profiler.h"
 #include "common/switches.h"
 #include "graphics/host_gpu/handleRegistry.h"
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <chrono>
@@ -51,6 +53,7 @@ namespace {
 	X(vkCmdDraw)                                                                                  \
 	X(vkCmdDrawIndexed)                                                                           \
 	X(vkCmdDrawIndexedIndirect)                                                                   \
+	X(vkCmdDrawIndirect)                                                                          \
 	X(vkCmdDrawMeshTasksEXT)                                                                      \
 	X(vkCmdDrawMeshTasksIndirectEXT)                                                              \
 	X(vkCmdDispatch)                                                                              \
@@ -110,7 +113,6 @@ namespace {
 	X(vkCmdWaitEvents)                                                                            \
 	X(vkCmdSetDepthBounds)                                                                        \
 	X(vkCmdBindVertexBuffers)                                                                     \
-	X(vkCmdDrawIndirect)                                                                          \
 	X(vkCmdBlitImage)                                                                             \
 	X(vkCmdBeginRenderPass)                                                                       \
 	X(vkCmdNextSubpass)                                                                           \
@@ -505,6 +507,16 @@ thread_local CommandStream::Slot* t_home = nullptr;
 // The stream this thread runs, if it is a consumer.
 thread_local CommandStream::Impl* t_consuming = nullptr;
 
+// KYTY_FORK_DRAWS (CommandCapture): this thread's commands into t_capture_buffer, and its descriptor
+// updates, are appended to this private stream instead; the routed stream's consumer runs them
+// later, in the order they are spliced into it.
+thread_local CommandStream::Impl* t_capture        = nullptr;
+thread_local VkCommandBuffer      t_capture_buffer = VK_NULL_HANDLE;
+// (With KYTY_FORK_DRAWS off no recorded call reads the thread-local.)
+[[nodiscard]] static inline CommandStream::Impl* Capture() noexcept {
+	return g_fork_on ? t_capture : nullptr;
+}
+
 // A payload call between ReserveRecordedCall and CommitRecordedCall on this thread.
 struct PendingCall {
 	CommandStream::Impl* stream  = nullptr;
@@ -538,6 +550,11 @@ thread_local PendingCall t_pending_call;
 	// A consumer's calls (a payload call's run, see CommitRecordedCall) are the recording itself.
 	if (t_consuming != nullptr) {
 		return false;
+	}
+	if (Capture() != nullptr) [[unlikely]] {
+		EXIT_IF(buffer != t_capture_buffer);
+		t_stream = Capture();
+		return true;
 	}
 	auto* slot = SlotFor(buffer);
 	if (slot == nullptr) {
@@ -728,13 +745,13 @@ enum class WriteArray { Image, Buffer, TexelBuffer };
 // commands it was told about already).
 void Observe(VkCommandBuffer buffer, AsyncUse use, VkBuffer target = VK_NULL_HANDLE,
              VkDeviceSize offset = 0, VkDeviceSize size = VK_WHOLE_SIZE) {
-	if (g_async_observer != nullptr && t_consuming == nullptr) [[unlikely]] {
+	if (g_async_observer != nullptr && t_consuming == nullptr && Capture() == nullptr) [[unlikely]] {
 		g_async_observer(buffer, use, target, offset, size);
 	}
 }
 
 void ObserveWrites(VkCommandBuffer buffer, uint32_t count, const VkWriteDescriptorSet* writes) {
-	if (g_async_observer == nullptr || t_consuming != nullptr) [[likely]] {
+	if (g_async_observer == nullptr || t_consuming != nullptr || Capture() != nullptr) [[likely]] {
 		return;
 	}
 	for (uint32_t i = 0; i < count; i++) {
@@ -778,10 +795,11 @@ VkResult VKAPI_PTR HookEndCommandBuffer(VkCommandBuffer buffer) {
 void VKAPI_PTR HookUpdateDescriptorSets(VkDevice device, uint32_t write_count,
                                         const VkWriteDescriptorSet* writes, uint32_t copy_count,
                                         const VkCopyDescriptorSet* copies) {
-	if (t_home != nullptr && t_home->buffer.load(std::memory_order_relaxed) != VK_NULL_HANDLE &&
-	    t_home->owner.load(std::memory_order_relaxed) == &t_owner_token) {
+	if (Capture() != nullptr ||
+	    (t_home != nullptr && t_home->buffer.load(std::memory_order_relaxed) != VK_NULL_HANDLE &&
+	     t_home->owner.load(std::memory_order_relaxed) == &t_owner_token)) {
 		// While this thread's stream records: in order with the binds recorded around it.
-		t_stream = t_home->stream.load(std::memory_order_relaxed);
+		t_stream = Capture() != nullptr ? Capture() : t_home->stream.load(std::memory_order_relaxed);
 		// Debugging aid (HandleRegistry::CheckEnabled): the image views and buffers a deferred
 		// descriptor write names are stamped now and checked when it runs; one destroyed or
 		// recreated in between is written as a null descriptor ("deferred-call: stale ...")
@@ -988,7 +1006,7 @@ void VKAPI_PTR HookCmdBindVertexBuffers2(VkCommandBuffer buffer, uint32_t first,
 
 void VKAPI_PTR HookCmdBindIndexBuffer(VkCommandBuffer buffer, VkBuffer index_buffer,
                                       VkDeviceSize offset, VkIndexType type) {
-	Observe(buffer, AsyncUse::Read, index_buffer, offset);
+	// Checked where the draw knows how many indices it reads (CommitIndexBuffer).
 	if (Routed(buffer)) {
 		Emit([=] { g_real.vkCmdBindIndexBuffer(buffer, index_buffer, offset, type); });
 		return;
@@ -1056,13 +1074,26 @@ void VKAPI_PTR HookCmdDrawIndexed(VkCommandBuffer buffer, uint32_t index_count,
 
 void VKAPI_PTR HookCmdDrawIndexedIndirect(VkCommandBuffer buffer, VkBuffer args,
                                           VkDeviceSize offset, uint32_t count, uint32_t stride) {
-	Observe(buffer, AsyncUse::Read, args, offset);
+	Observe(buffer, AsyncUse::Read, args, offset,
+	        VkDeviceSize {count} * std::max<uint32_t>(stride, sizeof(VkDrawIndexedIndirectCommand)));
 	if (Routed(buffer)) {
 		Emit([=] { g_real.vkCmdDrawIndexedIndirect(buffer, args, offset, count, stride); });
 		return;
 	}
 	BeforeDirect();
 	g_real.vkCmdDrawIndexedIndirect(buffer, args, offset, count, stride);
+}
+
+void VKAPI_PTR HookCmdDrawIndirect(VkCommandBuffer buffer, VkBuffer args, VkDeviceSize offset,
+                                   uint32_t count, uint32_t stride) {
+	Observe(buffer, AsyncUse::Read, args, offset,
+	        VkDeviceSize {count} * std::max<uint32_t>(stride, sizeof(VkDrawIndirectCommand)));
+	if (Routed(buffer)) {
+		Emit([=] { g_real.vkCmdDrawIndirect(buffer, args, offset, count, stride); });
+		return;
+	}
+	BeforeDirect();
+	g_real.vkCmdDrawIndirect(buffer, args, offset, count, stride);
 }
 
 void VKAPI_PTR HookCmdDrawMeshTasksEXT(VkCommandBuffer buffer, uint32_t x, uint32_t y, uint32_t z) {
@@ -1077,7 +1108,8 @@ void VKAPI_PTR HookCmdDrawMeshTasksEXT(VkCommandBuffer buffer, uint32_t x, uint3
 void VKAPI_PTR HookCmdDrawMeshTasksIndirectEXT(VkCommandBuffer buffer, VkBuffer args,
                                                VkDeviceSize offset, uint32_t count,
                                                uint32_t stride) {
-	Observe(buffer, AsyncUse::Read, args, offset);
+	Observe(buffer, AsyncUse::Read, args, offset,
+	        VkDeviceSize {count} * std::max<uint32_t>(stride, sizeof(VkDrawMeshTasksIndirectCommandEXT)));
 	if (Routed(buffer)) {
 		Emit([=] { g_real.vkCmdDrawMeshTasksIndirectEXT(buffer, args, offset, count, stride); });
 		return;
@@ -1096,7 +1128,7 @@ void VKAPI_PTR HookCmdDispatch(VkCommandBuffer buffer, uint32_t x, uint32_t y, u
 }
 
 void VKAPI_PTR HookCmdDispatchIndirect(VkCommandBuffer buffer, VkBuffer args, VkDeviceSize offset) {
-	Observe(buffer, AsyncUse::Read, args, offset);
+	Observe(buffer, AsyncUse::Read, args, offset, sizeof(VkDispatchIndirectCommand));
 	if (Routed(buffer)) {
 		Emit([=] { g_real.vkCmdDispatchIndirect(buffer, args, offset); });
 		return;
@@ -1579,6 +1611,11 @@ struct FallbackHook<Tag, R(VKAPI_PTR*)(VkCommandBuffer, A...)> {
 		if (t_consuming != nullptr) {
 			return real(buffer, args...);
 		}
+		// A capturing thread must not record what the capture cannot hold.
+		EXIT_IF(Capture() != nullptr);
+		if (g_async_observer != nullptr) [[unlikely]] {
+			t_async_command = __FUNCSIG__;
+		}
 		Observe(buffer, AsyncUse::Unknown);
 		if (auto* stream = StreamFor(buffer); stream != nullptr) {
 			g_fallback_calls.fetch_add(1, std::memory_order_relaxed);
@@ -1608,6 +1645,7 @@ struct FallbackHook<Tag, R(VKAPI_PTR*)(VkCommandBuffer, A...)> {
 #define KYTY_HOOK_FUNCTION_vkCmdDraw HookCmdDraw
 #define KYTY_HOOK_FUNCTION_vkCmdDrawIndexed HookCmdDrawIndexed
 #define KYTY_HOOK_FUNCTION_vkCmdDrawIndexedIndirect HookCmdDrawIndexedIndirect
+#define KYTY_HOOK_FUNCTION_vkCmdDrawIndirect HookCmdDrawIndirect
 #define KYTY_HOOK_FUNCTION_vkCmdDrawMeshTasksEXT HookCmdDrawMeshTasksEXT
 #define KYTY_HOOK_FUNCTION_vkCmdDrawMeshTasksIndirectEXT HookCmdDrawMeshTasksIndirectEXT
 #define KYTY_HOOK_FUNCTION_vkCmdDispatch HookCmdDispatch
@@ -1719,11 +1757,12 @@ void DrainGpuThreadCommands() {
 uint8_t* ReserveRecordedCall(VkCommandBuffer buffer, size_t bytes) {
 	EXIT_IF(t_pending_call.stream != nullptr);
 	auto* slot = SlotFor(buffer);
-	if (slot == nullptr || t_consuming != nullptr ||
-	    slot->owner.load(std::memory_order_relaxed) != &t_owner_token) {
+	if (Capture() == nullptr && (slot == nullptr || t_consuming != nullptr ||
+	                             slot->owner.load(std::memory_order_relaxed) != &t_owner_token)) {
 		return nullptr;
 	}
-	auto&      stream  = *slot->stream.load(std::memory_order_relaxed);
+	EXIT_IF(Capture() != nullptr && buffer != t_capture_buffer);
+	auto&      stream  = Capture() != nullptr ? *Capture() : *slot->stream.load(std::memory_order_relaxed);
 	const auto payload = (bytes + CommandStream::Impl::Align - 1) & ~(CommandStream::Impl::Align - 1);
 	auto*      start   = stream.Reserve(CommandStream::Impl::HeaderBytes + payload +
 	                                    CommandStream::Impl::ClosureBytes);
@@ -1777,6 +1816,56 @@ void CommandStream::Push(Common::UniqueFunction<void>&& call) {
 	packet.Commit([heap] {
 		(*heap)();
 		delete heap;
+	});
+}
+
+CommandCapture::CommandCapture(): m_impl(new CommandStream::Impl) {}
+
+CommandCapture::~CommandCapture() {
+	delete m_impl;
+}
+
+void CommandCapture::Begin(VkCommandBuffer buffer) {
+	EXIT_IF(t_capture != nullptr || t_consuming != nullptr || buffer == VK_NULL_HANDLE);
+	t_capture        = m_impl;
+	t_capture_buffer = buffer;
+}
+
+void CommandCapture::End() {
+	t_capture        = nullptr;
+	t_capture_buffer = VK_NULL_HANDLE;
+}
+
+uint64_t CommandCapture::Mark() const {
+	return m_impl->pending_write;
+}
+
+void CommandCapture::Rollback(uint64_t mark) {
+	EXIT_IF(mark > m_impl->pending_write || mark < m_impl->read.load(std::memory_order_acquire));
+	m_impl->pending_write = mark;
+	m_impl->wake_mark     = mark;
+	m_impl->write.store(mark, std::memory_order_release);
+}
+
+void CommandCapture::Splice(CommandStream& stream, uint64_t from, uint64_t to) {
+	if (from == to) {
+		return;
+	}
+	auto* impl = m_impl;
+	Packet packet(*stream.m_impl, 0);
+	packet.Commit([impl, from, to] {
+		using Impl = CommandStream::Impl;
+		for (uint64_t position = from; position < to;) {
+			auto* start  = impl->ring.data() + position % Impl::RingBytes;
+			auto* header = reinterpret_cast<Impl::Header*>(start);
+			if (header->run == nullptr) {
+				position += Impl::RingBytes - position % Impl::RingBytes;
+			} else {
+				header->run(start + header->closure_offset);
+				position += header->size;
+			}
+		}
+		impl->read.store(to, std::memory_order_release);
 	});
 }
 

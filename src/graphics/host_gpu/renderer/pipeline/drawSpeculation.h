@@ -181,6 +181,8 @@ struct SpeculatedDraw {
 	// many draws the GPU thread had finished.
 	uint64_t read_epoch = 0;
 	uint64_t read_after = 0;
+	// LibKernel::Memory::BackingWriteGeneration() before the reads (KYTY_SPEC_BACKING_GEN).
+	uint64_t backing_writes = 0;
 	// Set by DrawSpeculator::Take: the epoch is unchanged and either no buffer/image became
 	// GPU-written since the reads (`global_reads_current`) or none of `read_set`'s ranges were
 	// affected by a GPU write or readback publication (KYTY_SPEC_READS_PRECISE).

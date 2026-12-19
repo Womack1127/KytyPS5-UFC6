@@ -17,6 +17,12 @@ void Install();
 // Whether Install succeeded (the fault handler then leaves abort() and std::terminate to it).
 bool Installed();
 
+// While guest code runs on its stack (RunOnGuestStack): with KYTY_GUEST_STACK_BOUNDS the TEB
+// stack bounds name that stack instead of being cleared, so a guest stack can no longer be told
+// by them being zero.
+void SetGuestStack(bool guest);
+bool OnGuestStack();
+
 // From the host fault handler (first chance), with the fault's registers (a CONTEXT): an
 // exception no handler can take on this thread is reported now, as the process will not reach
 // the unhandled-exception filter (a thread running on a guest stack, whose stack bounds are
@@ -24,6 +30,10 @@ bool Installed();
 // four). Windows only.
 void ReportFirstChance(uint32_t code, uint64_t address, const uint64_t* parameters,
                        uint32_t parameter_count, const void* context);
+
+// From the host fault handler: a fault its handler did not resolve (see lastWords.cpp).
+void ReportUnresolvedFault(uint32_t code, uint64_t address, const uint64_t* parameters,
+                           uint32_t parameter_count, const void* context);
 
 } // namespace Common::LastWords
 

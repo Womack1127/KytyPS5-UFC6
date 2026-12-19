@@ -1,3 +1,4 @@
+#include "graphics/host_gpu/renderer/forkJoin.h"
 #include "graphics/host_gpu/renderer/hitStats.h"
 #include "graphics/guest_gpu/graphicsRun.h"
 
@@ -12,6 +13,7 @@
 #include "graphics/frameCapture.h"
 #include "graphics/frameReplay.h"
 #include "graphics/guest_gpu/command_processor/commandProcessor.h"
+#include "graphics/guest_gpu/command_processor/drawForker.h"
 #include "graphics/guest_gpu/command_processor/drawSpeculator.h"
 #include "graphics/guest_gpu/command_processor/pm4Dispatch.h"
 #include "graphics/guest_gpu/hardwareContext.h"
@@ -758,8 +760,16 @@ void GuestGpu::SendCommandSync(Common::UniqueFunction<void>&& command) {
 		return;
 	}
 	std::binary_semaphore done {0};
-	SendCommand([operation = std::move(command), &done]() mutable {
+	const uint32_t        fork_worker = ForkWorker() ? 1u << t_fork->index : 0u;
+	if (fork_worker != 0) [[unlikely]] {
+		g_fork_worker_blocked.fetch_or(fork_worker, std::memory_order_acq_rel);
+	}
+	SendCommand([operation = std::move(command), &done, fork_worker]() mutable {
 		operation();
+		if (fork_worker != 0) [[unlikely]] {
+			// Cleared on the GPU thread: its next guard waits for the worker again.
+			g_fork_worker_blocked.fetch_and(~fork_worker, std::memory_order_acq_rel);
+		}
 		done.release();
 	});
 	done.acquire();
@@ -845,6 +855,105 @@ CommandProcessor::CommandProcessor(RenderContext& renderer, int interrupt_event_
     : m_renderer(renderer), m_interrupt_event_id(interrupt_event_id) {}
 
 CommandProcessor::~CommandProcessor() = default;
+
+// KYTY_FORK_DRAWS=3: the GPU thread reached the worker's part of the run (or left the run).
+void CommandProcessor::JoinForkWindow(Pm4Execution& execution) {
+	const bool in_span = !execution.m_buffer_stack.empty();
+	uint32_t   lane_end = 0;
+	const auto commands = in_span ? execution.m_buffer_stack.back().commands : std::span<const uint32_t> {};
+	const auto offset   = in_span ? execution.m_buffer_stack.back().offset_dw : UINT32_MAX;
+	const auto resume   = m_forker->JoinWindow(*this, commands, static_cast<uint32_t>(offset), lane_end);
+	m_fork_window_begin = nullptr;
+	m_fork_window_end   = nullptr;
+	if (in_span && (resume != offset || lane_end != 0)) {
+		auto& cursor     = execution.m_buffer_stack.back();
+		cursor.offset_dw = resume;
+		if (lane_end != 0) {
+			m_fork_lane_begin = cursor.commands.data() + resume;
+			m_fork_lane_end   = cursor.commands.data() + lane_end;
+			m_forker->BeginLaneTail(*this);
+		}
+		if (m_speculator != nullptr) {
+			// The walk numbered the worker's draws too: it stays in step behind them.
+			m_speculator->Skip(m_forker->TakeJoinedDraws());
+		}
+	}
+	m_fork_busy = m_fork_lane_end != nullptr;
+}
+
+void CommandProcessor::EndForkLane() {
+	m_forker->EndLaneTail(*this);
+	m_fork_lane_begin = nullptr;
+	m_fork_lane_end   = nullptr;
+	m_fork_busy       = m_fork_window_end != nullptr;
+}
+
+// The parts of ProcessPm4's loop that only run with KYTY_FORK_DRAWS on (kept out of the loop's code).
+[[gnu::noinline]] void CommandProcessor::ForkLoopCheck(Pm4Execution& execution, bool commands_pending) {
+	if (m_fork_window_end != nullptr) {
+		const auto&       top = execution.m_buffer_stack.back();
+		const auto* const at  = top.commands.data() + top.offset_dw;
+		if (at < m_fork_window_begin || at >= m_fork_window_end) {
+			JoinForkWindow(execution);
+		} else if (commands_pending) {
+			// A command of another thread may change what the worker reads.
+			ForkNote("gpu command");
+		}
+	}
+	if (m_fork_lane_end != nullptr) {
+		const auto&       top = execution.m_buffer_stack.back();
+		const auto* const at  = top.commands.data() + top.offset_dw;
+		if (at < m_fork_lane_begin || at >= m_fork_lane_end) {
+			EndForkLane();
+		}
+	}
+}
+
+[[gnu::noinline]] void CommandProcessor::ForkLeave(Pm4Execution& execution) {
+	if (m_fork_window_end != nullptr) {
+		JoinForkWindow(execution);
+	}
+	if (m_fork_lane_end != nullptr) {
+		EndForkLane();
+	}
+}
+
+[[gnu::noinline]] void CommandProcessor::ForkAfterDraw(std::span<const uint32_t> commands, uint32_t& offset_dw,
+                                                       bool speculated) {
+	struct {
+		std::span<const uint32_t> commands;
+		uint32_t&                 offset_dw;
+	} cursor {commands, offset_dw};
+	if (!(m_fork_lane_end == nullptr || m_forker->WouldScan(cursor.commands, cursor.offset_dw))) {
+		return;
+	}
+	// (Inside the lane: the draw the worker left is done, the rest may fork again.)
+	const bool from_lane = m_fork_lane_end != nullptr;
+	if (from_lane) {
+		EndForkLane();
+	}
+	uint32_t   lane_end   = 0;
+	uint32_t   window_end = 0;
+	const auto resume     = m_forker->MaybeFork(*this, cursor.commands, cursor.offset_dw, lane_end,
+	                                            from_lane, window_end);
+	if (window_end != 0) {
+		m_fork_window_begin = cursor.commands.data() + cursor.offset_dw;
+		m_fork_window_end   = cursor.commands.data() + window_end;
+	}
+	if (resume != cursor.offset_dw || lane_end != 0) {
+		cursor.offset_dw = resume;
+		if (lane_end != 0) {
+			m_fork_lane_begin = cursor.commands.data() + resume;
+			m_fork_lane_end   = cursor.commands.data() + lane_end;
+			m_forker->BeginLaneTail(*this);
+		}
+		if (speculated) {
+			// The walk numbered the worker's draws too: it stays in step behind them.
+			m_speculator->Skip(m_forker->TakeJoinedDraws());
+		}
+	}
+	m_fork_busy = m_fork_window_end != nullptr || m_fork_lane_end != nullptr;
+}
 
 void CommandProcessor::RestartSpeculation(const Pm4Execution& execution) {
 	thread_local std::vector<DrawSpeculator::Cursor> stack;
@@ -1327,7 +1436,10 @@ void CommandProcessor::WaitRegMem(uint32_t func, const T* addr, T ref, T mask, u
 	// KYTY_ASYNC_QUEUE: the guest's own synchronization between its queues (and with the CPU).
 	// The scheduler's range checks should cover what the guest guards here; a join on every wait
 	// keeps the overlap within one stretch between waits even if they miss something.
-	m_renderer.GetCommandScheduler().JoinAsync("wait-reg-mem");
+	// KYTY_HAIR_QUEUE: below, once the label's value is read, and only for the labels that matter.
+	if (HairQueueMode() == HairQueue::Off) {
+		m_renderer.GetCommandScheduler().JoinAsync("wait-reg-mem");
+	}
 	// The CPU may have written the data this wait guards just before its flag.
 	AdvanceBdaEpoch();
 	T value {};
@@ -1344,6 +1456,10 @@ void CommandProcessor::WaitRegMem(uint32_t func, const T* addr, T ref, T mask, u
 		value = static_cast<T>(pending);
 	}
 	const bool satisfied = TestWaitRegMemValue(value, ref, mask, func);
+	if (HairQueueMode() != HairQueue::Off) [[unlikely]] {
+		m_renderer.GetCommandScheduler().JoinAsyncForLabel(reinterpret_cast<uint64_t>(addr), sizeof(T),
+		                                                   static_cast<uint64_t>(value), satisfied);
+	}
 	if (DrainStats::QueueSyncActive()) [[unlikely]] {
 		// Address, size, compare function, reference, mask, value read, passed, bytes GPU-written.
 		const auto address = reinterpret_cast<uint64_t>(addr);
@@ -1361,6 +1477,7 @@ void CommandProcessor::WaitRegMem(uint32_t func, const T* addr, T ref, T mask, u
 // KYTY_DEBUG_QUEUE_SYNC (DrainStats::QueueSyncActive): a CP write of `size` bytes at `address`
 // whose first bytes are `value`.
 static void QueueSyncWrite(const char* kind, const void* address, uint64_t size, uint64_t value) {
+	CommandScheduler::NoteGuestLabel(reinterpret_cast<uint64_t>(address), size, value);
 	if (FrameCapture::IsActive()) [[unlikely]] {
 		FrameCapture::NoteEopWrite(reinterpret_cast<uint64_t>(address), size, value);
 	}
@@ -1616,6 +1733,7 @@ void GuestGpu::Enqueue(Submission submission) {
 	if (DrainStats::QueueSyncEnabled()) [[unlikely]] {
 		submission.enqueue_ns = DrainStats::TimelineNow();
 	}
+	submission.async_stamp = CommandScheduler::AsyncStamp();
 	Common::LockGuard lock(m_queue_mutex);
 	EXIT_IF(!m_accepting);
 	submission.sequence = m_next_sequence++;
@@ -1937,6 +2055,20 @@ void GuestGpu::ThreadRun(void* data) {
 		const bool complete = gpu->Process(submission);
 		// The slice stopped at a dispatch waiting for a download (KYTY_DEFER_DIRTY_READS), or not (0).
 		submission.read_tick = gpu->m_renderer.GetBufferCache().TakeDeferredReadTick();
+		if (FrameReplay::IsActive()) [[unlikely]] {
+			uint64_t address = 0;
+			if (!complete && submission.read_tick == 0) {
+				auto p = submission.command_execution.RemainingCommands();
+				if (p.empty()) {
+					p = submission.constant_execution.RemainingCommands();
+				}
+				const auto opcode = p.empty() ? 0u : (p[0] >> 8u) & 0xffu;
+				if (p.size() > 3 && (opcode == Pm4::IT_WAIT_REG_MEM || opcode == Pm4::IT_WAIT_REG_MEM_64)) {
+					address = (p[2] & ~3u) | (static_cast<uint64_t>(p[3] & 0x3ffffu) << 32u);
+				}
+			}
+			FrameReplay::NoteBlockedWait(submission.queue_id, address);
+		}
 		if (debug_queues) {
 			auto& stats = queue_stats[submission.queue_id];
 			if (complete) {
@@ -2101,6 +2233,9 @@ bool GuestGpu::Process(Submission& submission) {
 		cp.SetSubmitId(++m_submit_id);
 		cp.ResetDeCe();
 		cp.SetFlip({});
+		if (submission.type == SubmissionType::Graphics) {
+			m_renderer.GetCommandScheduler().JoinAsyncHandedOver(submission.async_stamp);
+		}
 	}
 	// KYTY_DEBUG_QUEUE_SYNC: each slice's start (sequence, when the game submitted it, first slice,
 	// type) and end ("end" complete, "blk" stopped at a wait).
@@ -2277,6 +2412,9 @@ Pm4ProcessResult CommandProcessor::Process(Pm4Execution&             execution,
 	    !m_constant_stream && !execution.m_buffer_stack.empty()) {
 		if (m_speculator == nullptr) {
 			m_speculator = std::make_unique<DrawSpeculator>(m_renderer, m_interrupt_event_id);
+		}
+		if (m_forker == nullptr && DrawForker::Enabled()) [[unlikely]] {
+			m_forker = std::make_unique<DrawForker>(m_renderer, m_interrupt_event_id);
 		}
 		// An execution resuming where this processor last left it continues the stream the walk
 		// is already ahead in: restarting it would throw away the draws it has prepared (a
@@ -2514,7 +2652,30 @@ void CommandProcessor::ProcessPm4(Pm4Execution& execution) {
 	}
 	uint64_t          handler_end = 0;
 	uint64_t          cpx_end     = 0;
+	// KYTY_FORK_DRAWS: the fork lane's packets never outlast this call.
+	struct ForkLaneScope {
+		CommandProcessor& processor;
+		Pm4Execution&     execution;
+		~ForkLaneScope() {
+			if (processor.m_fork_busy) [[unlikely]] {
+				processor.ForkLeave(execution);
+			}
+		}
+	} fork_lane_scope {*this, execution};
+	if (m_forker != nullptr && gpu_state != nullptr) [[unlikely]] {
+		m_forker->SetPump([gpu_state] {
+			if (gpu_state->m_pending_commands.load(std::memory_order_acquire) == 0) {
+				return false;
+			}
+			gpu_state->ProcessCommands();
+			return true;
+		});
+	}
 	while (!execution.m_buffer_stack.empty()) {
+		if (m_fork_busy) [[unlikely]] {
+			ForkLoopCheck(execution, gpu_state != nullptr &&
+			                             gpu_state->m_pending_commands.load(std::memory_order_acquire) != 0);
+		}
 		if (gpu_state != nullptr) {
 			if (use_fast_regs) {
 				if (gpu_state->m_pending_commands.load(std::memory_order_acquire) != 0) [[unlikely]] {
@@ -2578,6 +2739,7 @@ void CommandProcessor::ProcessPm4(Pm4Execution& execution) {
 				    gpu_state->m_pending_commands.load(std::memory_order_acquire) != 0) [[unlikely]] {
 					cursor.offset_dw          = offset;
 					execution.m_made_progress = true;
+					ForkNote("gpu command");
 					gpu_state->ProcessCommands();
 				}
 			}
@@ -2761,6 +2923,11 @@ void CommandProcessor::ProcessPm4(Pm4Execution& execution) {
 		}
 		cursor.offset_dw += packet_dw;
 		execution.m_made_progress = true;
+		// KYTY_FORK_DRAWS: the run of draws that follows this one may go to the fork worker.
+		if (m_forker != nullptr && (opcode == Pm4::IT_DRAW_INDEX_2 || opcode == Pm4::IT_DRAW_INDEX_OFFSET_2) &&
+		    execution.m_next_buffer.empty()) [[unlikely]] {
+			ForkAfterDraw(cursor.commands, cursor.offset_dw, speculated);
+		}
 		if (!execution.m_next_buffer.empty()) {
 			// Chains and taken branches reuse the fetcher; only calls retain a return cursor.
 			if (execution.m_chain) {
@@ -2819,17 +2986,41 @@ void CommandProcessor::RunPipelineLookahead(const Pm4Execution& execution) {
 // walks a frame, ~1.2 ms of Thread_Gpu. After a quiet spell the first new pipeline
 // compiles at its dispatch, and the walks resume with it. Every command processor runs on the GPU
 // thread, so they share the clock.
+// KYTY_LOOKAHEAD_EMPTY_STOP=1 (or =<walks>, default 8): after that many walks in a row prefetch
+// nothing, the walks stop until the next compute pipeline is created. Mid-fight the count still
+// rises 1-2 a second (pipelines the walk cannot prefetch), re-arming the idle time above.
+static uint32_t g_dispatch_lookahead_empty_walks = 0;
+
 bool CommandProcessor::DispatchLookaheadDue(uint64_t compute_pipelines_created) {
 	static const int64_t idle_ms = [] {
 		const char* text = KYTY_GETENV("KYTY_DISPATCH_LOOKAHEAD_IDLE_MS");
 		return text != nullptr ? std::strtoll(text, nullptr, 10) : int64_t {2000};
 	}();
+	static const uint32_t empty_stop = [] {
+		const char* text  = KYTY_GETENV("KYTY_LOOKAHEAD_EMPTY_STOP");
+		const auto  walks = text != nullptr ? std::strtoul(text, nullptr, 10) : 0ul;
+		return static_cast<uint32_t>(walks == 1 ? 8ul : walks);
+	}();
 	static uint64_t last_count  = UINT64_MAX;
 	static auto     last_change = std::chrono::steady_clock::now();
 	const auto      now         = std::chrono::steady_clock::now();
 	if (compute_pipelines_created != last_count) {
-		last_count  = compute_pipelines_created;
-		last_change = now;
+		last_count                       = compute_pipelines_created;
+		last_change                      = now;
+		g_dispatch_lookahead_empty_walks = 0;
+	}
+	if (empty_stop != 0 && g_dispatch_lookahead_empty_walks >= empty_stop) {
+		// Proof line: the first stops, then every 100th.
+		static uint64_t stops = 0;
+		if (g_dispatch_lookahead_empty_walks == empty_stop) {
+			g_dispatch_lookahead_empty_walks++;
+			if (++stops <= 5 || stops % 100 == 0) {
+				std::printf("lookahead-empty-stop: #%llu after %u empty walks (compute pipelines=%llu)\n",
+				            static_cast<unsigned long long>(stops), empty_stop,
+				            static_cast<unsigned long long>(compute_pipelines_created));
+			}
+		}
+		return false;
 	}
 	return idle_ms <= 0 || now - last_change < std::chrono::milliseconds(idle_ms);
 }
@@ -2845,6 +3036,7 @@ void CommandProcessor::RunDispatchLookahead(const Pm4Execution& execution) {
 	uint32_t parts      = 0;
 	bool     pending    = false;
 	LookaheadPass(execution, ProgramWait::Wait, dispatches, parts, pending, true);
+	g_dispatch_lookahead_empty_walks = parts == 0 ? g_dispatch_lookahead_empty_walks + 1 : 0;
 	if (parts != 0) {
 		m_renderer.GetPipelineCache().LogLookahead(dispatches, parts);
 	}

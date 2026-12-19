@@ -34,7 +34,8 @@ void ReportCheckpoints(GraphicContext& graphics) {
 	                                            "dcc-clear", "fault-buffer", "blit",
 	                                            "image-copy", "buffer-copy", "dispatch-async"};
 	for (const auto& [name, queue]: {std::pair {"graphics", graphics.queue},
-	                                  std::pair {"readback", graphics.readback_queue}}) {
+	                                  std::pair {"readback", graphics.readback_queue},
+	                                  std::pair {"async", graphics.async_queue}}) {
 		if (queue == nullptr) {
 			continue;
 		}

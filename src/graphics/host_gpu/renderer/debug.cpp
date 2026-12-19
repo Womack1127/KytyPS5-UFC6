@@ -1356,6 +1356,15 @@ void RecordImageChunks(uint64_t address, uint64_t size) noexcept {
 	previous.hashes = std::move(hashes);
 }
 
+// KYTY_DEBUG_DRAW_PHASES_WINDOW_MS: the window of the draw-phases and stage-tex-split lines (default 5000).
+static std::chrono::milliseconds DrawPhaseWindow() noexcept {
+	static const std::chrono::milliseconds window {[] {
+		const char* text = KYTY_GETENV("KYTY_DEBUG_DRAW_PHASES_WINDOW_MS");
+		return text != nullptr ? std::max(100L, std::strtol(text, nullptr, 10)) : 5000L;
+	}()};
+	return window;
+}
+
 bool BindStatsEnabled() noexcept {
 	static const bool enabled =
 	    DrawPhaseTimer::Hash() != 0 && KYTY_GETENV("KYTY_DEBUG_BIND_STATS") != nullptr;
@@ -1511,7 +1520,7 @@ void DrawPhaseTimer::End(uint64_t pixel_hash) {
 		other_ticks += sum;
 	}
 	const auto now = std::chrono::steady_clock::now();
-	if (now - window_start < std::chrono::seconds(5)) {
+	if (now - window_start < DrawPhaseWindow()) {
 		return;
 	}
 	// The window calibrates the time stamp counter against the steady clock.
@@ -1532,7 +1541,7 @@ void DrawPhaseTimer::End(uint64_t pixel_hash) {
 	for (const auto ticks: totals) {
 		all += ticks;
 	}
-	std::string line = fmt::format("draw-phases: {:.1f}s draws/s={:.0f} us/draw={:.2f} ms/s={:.1f} "
+	std::string line = fmt::format("draw-phases: {:.1f}s draws/s={:.0f} us/draw={:.3f} ms/s={:.1f} "
 	                               "other draws/s={:.0f} other ms/s={:.1f} gpu-ms/s={:.1f}{} |",
 	                               seconds, draws / seconds, draws != 0 ? all * to_us / draws : 0.0,
 	                               all * to_us / 1000.0 / seconds, other_draws / seconds,
@@ -1540,7 +1549,7 @@ void DrawPhaseTimer::End(uint64_t pixel_hash) {
 	                               static_cast<double>(gpu_ns - window_gpu) / 1e6 / seconds,
 	                               !AbEnabled() ? "" : (AbFeatureOff() ? " ab=off" : " ab=on"));
 	for (uint32_t i = 0; i < Count; i++) {
-		line += fmt::format(" {}={:.2f}", Names[i], draws != 0 ? totals[i] * to_us / draws : 0.0);
+		line += fmt::format(" {}={:.3f}", Names[i], draws != 0 ? totals[i] * to_us / draws : 0.0);
 	}
 	const std::array<uint64_t, 5> repeats {
 	    g_binding_repeats.stages.load(std::memory_order_relaxed),
@@ -1564,7 +1573,7 @@ void DrawPhaseTimer::End(uint64_t pixel_hash) {
 	                    per_second(5), per_second(6), per_second(7) / 1e6);
 	line += " | probes:";
 	for (uint32_t i = 0; i < ProbeCount; i++) {
-		line += fmt::format(" {}={:.2f}", ProbeNames[i],
+		line += fmt::format(" {}={:.3f}", ProbeNames[i],
 		                    draws != 0 ? probe_totals[i] * to_us / draws : 0.0);
 	}
 	std::printf("%s\n", line.c_str());

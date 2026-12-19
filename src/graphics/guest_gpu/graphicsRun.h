@@ -92,6 +92,7 @@ private:
 		bool                      constant_complete = false;
 		bool                      blocked           = false;
 		uint64_t                  flip_request_id   = 0;
+		uint64_t                  async_stamp       = 0; // KYTY_HAIR_QUEUE: CommandScheduler::AsyncStamp.
 		uint64_t                  enqueue_ns        = 0; // KYTY_DEBUG_QUEUE_SYNC: when the game submitted it.
 		// KYTY_DEFER_DIRTY_READS: a dispatch waits for the download of this tick; the submission runs
 		// again once the tick is done (or, with every queue waiting, after waiting for it).

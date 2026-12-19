@@ -1,0 +1,797 @@
+#include "graphics/guest_gpu/command_processor/drawSpeculator.h"
+#include "graphics/guest_gpu/command_processor/drawForker.h"
+
+#include "common/assert.h"
+#include "common/profiler.h"
+#include "common/switches.h"
+#include "graphics/guest_gpu/command_processor/commandProcessor.h"
+#include "graphics/guest_gpu/command_processor/pm4Dispatch.h"
+#include "graphics/guest_gpu/pm4.h"
+#include "graphics/host_gpu/renderer/cache/bufferCache.h"
+#include "graphics/host_gpu/renderer/cache/textureCache.h"
+#include "graphics/host_gpu/renderer/commandScheduler.h"
+#include "graphics/host_gpu/renderer/pipeline/pipelineCache.h"
+#include "graphics/host_gpu/renderer/render.h"
+#include "graphics/host_gpu/renderer/renderContext.h"
+#include "graphics/host_gpu/renderer/threadSampler.h"
+#include "graphics/shader/recompiler/ir/ShaderIR.h"
+#include "kernel/memory.h"
+
+#include <chrono>
+#include <cinttypes>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <immintrin.h>
+#include <utility>
+#include <vector>
+
+namespace Libs::Graphics {
+
+namespace {
+
+bool EnvIs(const char* name, const char* value) {
+	const char* text = KYTY_GETENV(name);
+	return text != nullptr && std::strcmp(text, value) == 0;
+}
+
+// KYTY_FORK_MIN_DRAWS=<n>: the shortest run (in draws) that is forked (default 24).
+uint32_t MinDraws() {
+	static const uint32_t value = [] {
+		const char* text = KYTY_GETENV("KYTY_FORK_MIN_DRAWS");
+		const auto  n    = text != nullptr ? std::strtoul(text, nullptr, 10) : 24u;
+		return static_cast<uint32_t>(n < 2 ? 2 : n);
+	}();
+	return value;
+}
+
+// KYTY_FORK_WORKER_PERCENT=<n>: the share of a run's draws the worker gets with KYTY_FORK_DRAWS=3 (default 34).
+uint32_t WorkerPercent() {
+	static const uint32_t value = [] {
+		const char* text = KYTY_GETENV("KYTY_FORK_WORKER_PERCENT");
+		const auto  n    = text != nullptr ? std::strtoul(text, nullptr, 10) : 34u;
+		return static_cast<uint32_t>(n < 5 ? 5 : n > 90 ? 90 : n);
+	}();
+	return value;
+}
+
+// The longest run handed over at once (the present thread waits for the render lock meanwhile).
+constexpr uint32_t MaxDraws = 256;
+
+} // namespace
+
+static DrawForker* g_forker = nullptr;
+
+bool DrawForker::Enabled() {
+	static const bool enabled = [] {
+		if (!EnvIs("KYTY_FORK_DRAWS", "1") && !EnvIs("KYTY_FORK_DRAWS", "2") && !EnvIs("KYTY_FORK_DRAWS", "3")) {
+			return false;
+		}
+		// The worker takes the last shader-resource scratch slot, which a third speculation worker uses.
+		if (const char* threads = KYTY_GETENV("KYTY_SPECULATE_THREADS");
+		    threads != nullptr && std::strtoul(threads, nullptr, 10) >= 3) {
+			std::printf("fork-draws: off, needs KYTY_SPECULATE_THREADS <= 2\n");
+			return false;
+		}
+		return true;
+	}();
+	return enabled;
+}
+
+bool DrawForker::Concurrent() {
+	static const bool enabled = EnvIs("KYTY_FORK_DRAWS", "3");
+	return enabled;
+}
+
+uint32_t DrawForker::WorkerCount() {
+	static const uint32_t count = EnvIs("KYTY_FORK_WORKERS", "2") && EnvIs("KYTY_FORK_DRAWS", "3") ? 2u : 1u;
+	return count;
+}
+
+DrawForker::DrawForker(RenderContext& renderer, int interrupt_event_id)
+    : m_renderer(renderer), m_interrupt_event_id(interrupt_event_id) {
+	if (Enabled()) {
+		g_fork_on        = true;
+		g_fork_read_only = !EnvIs("KYTY_FORK_DRAWS", "1");
+		g_forker         = this;
+		m_count = WorkerCount();
+		m_renderer.EnsureForkResources(m_count);
+		for (uint32_t i = 0; i < m_count; i++) {
+			m_workers[i].index      = i;
+			m_workers[i].lane.index = i;
+			m_workers[i].shadow     = std::make_unique<CommandProcessor>(m_renderer, m_interrupt_event_id);
+		}
+		if (m_count > 1) {
+			std::printf("fork-draws: workers=%u\n", m_count);
+		}
+		// KYTY_FORK_FEED=<1..2> (off by default): the worker takes its draws' shader resources from
+		// speculation workers of its own, as the GPU thread does, and no longer prepares them itself.
+		if (const char* feed = KYTY_GETENV("KYTY_FORK_FEED"); feed != nullptr && g_fork_read_only) {
+			// Scratch slots: the GPU thread 0, its speculation 1..2, the feeds 3..4 (one worker) or 3 and 5
+			// (two workers, one feed thread each), the workers 7 and 6.
+			if (const auto threads = std::min<uint32_t>(static_cast<uint32_t>(std::strtoul(feed, nullptr, 10)),
+			                                            m_count > 1 ? 1u : 2u);
+			    threads != 0) {
+				m_workers[0].feed =
+				    std::make_unique<DrawSpeculator>(m_renderer, m_interrupt_event_id, threads, 3u, "fork-feed");
+				if (m_count > 1) {
+					m_workers[1].feed =
+					    std::make_unique<DrawSpeculator>(m_renderer, m_interrupt_event_id, threads, 5u, "fork-feed2");
+				}
+				std::printf("fork-draws: feed threads=%u\n", threads);
+			}
+		}
+		for (uint32_t i = 0; i < m_count; i++) {
+			m_workers[i].thread = std::thread([this, i] { Work(m_workers[i]); });
+		}
+	}
+}
+
+DrawForker::~DrawForker() {
+	m_quit.store(true, std::memory_order_release);
+	for (auto& worker: m_workers) {
+		if (worker.thread.joinable()) {
+			worker.state.store(Quit, std::memory_order_release);
+			worker.state.notify_all();
+			worker.thread.join();
+		}
+	}
+}
+
+// As ProcessPm4 and the handlers treat the packets. Whatever is not listed ends a run.
+DrawForker::Packet DrawForker::Classify(const uint32_t* packet, uint32_t remaining) noexcept {
+	const auto header = packet[0];
+	if (header == 0x80000000u || Pm4::PacketSizeDw(header) == 1u) {
+		return {Kind::Skip, 1};
+	}
+	const auto dw = KYTY_PM4_LEN(header);
+	// Predicated packets may be skipped; other packet types and broken lengths are not ours.
+	if ((header >> 30u) != 3u || remaining < 2 || dw > remaining || (header & 1u) != 0) {
+		return {};
+	}
+	switch ((header >> 8u) & 0xffu) {
+		case Pm4::IT_SET_CONTEXT_REG:
+		case Pm4::IT_SET_SH_REG:
+		case Pm4::IT_SET_UCONFIG_REG:
+		case Pm4::IT_SET_UCONFIG_REG_INDEX: return {Kind::Register, dw};
+		case Pm4::IT_SET_CONTEXT_REG_INDIRECT:
+		case Pm4::IT_SET_SH_REG_INDIRECT:
+		case Pm4::IT_SET_UCONFIG_REG_INDIRECT: return dw == 5u ? Packet {Kind::RegisterIndirect, dw} : Packet {};
+		case Pm4::IT_INDEX_TYPE: return header == 0xC0002A00u ? Packet {Kind::State, dw} : Packet {};
+		case Pm4::IT_INDEX_BUFFER_SIZE: return header == 0xc0001300u ? Packet {Kind::State, dw} : Packet {};
+		case Pm4::IT_INDEX_BASE: return header == 0xc0012600u ? Packet {Kind::State, dw} : Packet {};
+		case Pm4::IT_NUM_INSTANCES: return header == 0xc0002f00u ? Packet {Kind::State, dw} : Packet {};
+		case Pm4::IT_NOP: {
+			const auto r = KYTY_PM4_R(header);
+			if (r == Pm4::R_ZERO) {
+				if ((packet[1] & 0xffff0000u) != 0x68750000u) {
+					return {Kind::Skip, dw};
+				}
+				// User data markers (see CpOpMarker); the flip markers end a run.
+				const auto id = packet[1] & 0xfffu;
+				return id == 0x4u || id == 0xdu ? Packet {Kind::State, dw}
+				       : id == 0x0u             ? Packet {Kind::Skip, dw}
+				                                : Packet {};
+			}
+			// Debug markers, and ACQUIRE_MEM, which only ends a compute chain (none is open
+			// between two draws of a pass).
+			if (r == Pm4::R_PUSH_MARKER || r == Pm4::R_POP_MARKER ||
+			    (r == Pm4::R_ACQUIRE_MEM && (header == 0xC0055800u || header == 0xc0061050u))) {
+				return {Kind::Skip, dw};
+			}
+			return {};
+		}
+		case Pm4::IT_EVENT_WRITE:
+			// The event types TriggerEvent ignores (it only ends a compute chain for them).
+			switch (packet[1] & 0x3fu) {
+				case 0x0d:
+				case 0x0e:
+				case 0x12:
+				case 0x17:
+				case 0x18:
+				case 0x19:
+				case 0x1a:
+				case 0x1b:
+				case 0x38:
+				case 0x3a: return {Kind::Skip, dw};
+				default: return {};
+			}
+		case Pm4::IT_DRAW_INDEX_2:
+			return header == 0xc0073a00u || header == 0xc0042700u ? Packet {Kind::Draw, dw} : Packet {};
+		case Pm4::IT_DRAW_INDEX_OFFSET_2: return {Kind::Draw, dw};
+		default: return {};
+	}
+}
+
+DrawForker::Run DrawForker::Scan(std::span<const uint32_t> commands, uint32_t offset) noexcept {
+	Run        run;
+	const auto total = static_cast<uint32_t>(commands.size());
+	while (offset < total && run.draws < MaxDraws) {
+		const auto packet = Classify(commands.data() + offset, total - offset);
+		if (packet.kind == Kind::End) {
+			run.end = offset;
+			return run;
+		}
+		run.draws += packet.kind == Kind::Draw ? 1u : 0u;
+		offset += packet.dw;
+	}
+	run.end = offset;
+	return run;
+}
+
+void DrawForker::PrintStats() {
+	const auto now = std::chrono::steady_clock::now();
+	if (now - m_stats.window < std::chrono::seconds(5)) {
+		return;
+	}
+	auto& s = m_stats;
+	if (s.forks != 0) {
+		std::printf("fork-draws: forks=%" PRIu64 " worker-draws=%" PRIu64 " gpu-thread-draws=%" PRIu64 " whole-runs=%" PRIu64
+		            " wait=%.1f ms stamps-moved=%" PRIu64 " dropped-forks=%" PRIu64 " dropped-draws=%" PRIu64 " fed=%" PRIu64 " pumped=%" PRIu64
+		            " forks2=%" PRIu64 " worker2-draws=%" PRIu64 " dropped2=%" PRIu64 " | stops:",
+		            s.forks, s.worker_draws, s.gpu_draws, s.full, static_cast<double>(s.wait_ns) / 1e6, s.stamps_moved,
+		            s.discards, s.discarded_draws, m_fed.load(std::memory_order_relaxed), m_pumped, s.forks2, s.worker2_draws, s.discards2);
+		for (const auto& [reason, count]: s.reasons) {
+			if (reason != nullptr) {
+				std::printf(" %s=%" PRIu64, reason, count);
+			}
+		}
+		std::printf(" | not forked (draws in such runs %" PRIu64 "):", s.skipped_draws);
+		for (const auto& [reason, count]: s.skips) {
+			if (reason != nullptr) {
+				std::printf(" %s=%" PRIu64, reason, count);
+			}
+		}
+		std::printf("\n");
+	}
+	std::fflush(stdout);
+	s        = {};
+	s.window = now;
+}
+
+uint32_t DrawForker::MaybeFork(CommandProcessor& processor, std::span<const uint32_t> commands,
+                               uint32_t offset, uint32_t& lane_end, bool from_lane, uint32_t& window_end) {
+	lane_end   = 0;
+	window_end = 0;
+	// Inside the run scanned last: its start decided already.
+	if (commands.data() == m_scanned_data && offset < m_scanned_end) {
+		m_stats.gpu_draws++;
+		return offset;
+	}
+	m_stats.gpu_draws++;
+	// Right after a draw that changed shared state (a pass's first draws do) the next one often
+	// does too: the run is looked at after the first draw that changed nothing.
+	if (Enabled() && std::exchange(m_guard_hits, t_fork_guard_hits) != t_fork_guard_hits) {
+		NoteSkip(std::exchange(t_fork_first_note, nullptr));
+		return offset;
+	}
+	const auto run = Scan(commands, offset);
+	m_scanned_data = commands.data();
+	m_scanned_end  = run.end;
+	auto& scheduler = m_renderer.GetCommandScheduler();
+	if (!Enabled()) {
+		return offset;
+	}
+	if (run.draws < MinDraws() || processor.m_num_instances_address != 0 || !scheduler.ForkPossible() ||
+	    !scheduler.Current().IsRendering()) {
+		// (A short run counts once per draw it holds, as the others do.)
+		NoteSkip(run.draws < MinDraws() ? "short run" : !scheduler.Current().IsRendering() ? "no pass" : "other");
+		m_stats.skipped_draws += run.draws;
+		return offset;
+	}
+	for (uint32_t i = 0; i < m_count; i++) {
+		EXIT_IF(m_workers[i].state.load(std::memory_order_acquire) != Idle);
+	}
+	if (g_fork_read_only && g_render_lock_waiters.load(std::memory_order_acquire) != 0) {
+		// The presenter first: this draw's lock release let it in, the next draw looks again.
+		NoteSkip("presenter waits");
+		m_scanned_end = offset;
+		return offset;
+	}
+
+	uint32_t skip_draws = 0;
+	uint32_t split      = offset;
+	// Two workers: where the second's part starts, and the draws before it.
+	uint32_t split2      = run.end;
+	uint32_t skip_draws2 = 0;
+	uint32_t workers     = 1;
+	if (Concurrent()) {
+		// The worker's draws cost about twice the GPU thread's (it reads its shaders itself).
+		const auto worker_draws = std::max<uint32_t>(run.draws * WorkerPercent() / 100u, 8u);
+		if (run.draws < worker_draws + 8u) {
+			return offset;
+		}
+		// A second worker takes as many again when that leaves the GPU thread a part of its own.
+		workers    = m_count > 1 && run.draws >= worker_draws * 2u + 8u ? 2u : 1u;
+		skip_draws = run.draws - worker_draws * workers;
+		for (uint32_t draws = 0; draws < skip_draws;) {
+			const auto packet = Classify(commands.data() + split, static_cast<uint32_t>(commands.size()) - split);
+			draws += packet.kind == Kind::Draw ? 1u : 0u;
+			split += packet.dw;
+		}
+		if (workers > 1) {
+			skip_draws2 = skip_draws + worker_draws;
+			split2      = split;
+			for (uint32_t draws = skip_draws; draws < skip_draws2;) {
+				const auto packet = Classify(commands.data() + split2, static_cast<uint32_t>(commands.size()) - split2);
+				draws += packet.kind == Kind::Draw ? 1u : 0u;
+				split2 += packet.dw;
+			}
+		}
+		// Deferred operations run now and after the join, not between.
+		scheduler.PopPendingOperations(false);
+		if (!scheduler.Current().IsRendering()) {
+			return offset;
+		}
+	}
+
+	m_posted = workers;
+	for (uint32_t i = 0; i < workers; i++) {
+	// The worker's registers: the GPU thread's, as they are after the draw it just ran.
+	auto& worker                          = m_workers[i];
+	auto& shadow                          = *worker.shadow;
+	shadow.m_ctx                          = processor.m_ctx;
+	shadow.m_ucfg                         = processor.m_ucfg;
+	shadow.m_sh_ctx                       = processor.m_sh_ctx;
+	shadow.m_user_data_marker             = processor.m_user_data_marker;
+	shadow.m_index_type_and_size          = processor.m_index_type_and_size;
+	shadow.m_index_buffer_size            = processor.m_index_buffer_size;
+	shadow.m_index_base_addr              = processor.m_index_base_addr;
+	shadow.m_draw_indirect_args_base_addr = processor.m_draw_indirect_args_base_addr;
+	shadow.m_num_instances                = processor.m_num_instances;
+	shadow.m_num_instances_address        = 0;
+	shadow.m_submit_id                    = processor.m_submit_id;
+
+	(void)scheduler.PrepareForkCommand(i, shadow.m_ctx, shadow.m_ucfg, shadow.m_sh_ctx);
+	m_renderer.GetForkExecutor(i).TakeStreamState(m_renderer.GetRenderExecutor());
+	if (!(from_lane && i == m_tail_lane)) {
+		// (After a draw on the lane, the lane's own memos are the newer ones.)
+		m_renderer.GetForkExecutor(i).SeedForkTargets(m_renderer.GetRenderExecutor());
+	}
+	// The first of two workers stops where the second's part starts.
+	worker.job = i == 0 ? Job {commands, offset, workers > 1 ? split2 : run.end, worker.lane_cx_writes, skip_draws}
+	                    : Job {commands, offset, run.end, worker.lane_cx_writes, skip_draws2};
+	}
+	m_window = {.open = false, .quiesced = false, .dirty = nullptr, .data = commands.data(), .split = split,
+	            .run_end = run.end, .stamps = Stamps()};
+	g_fork_stop.store(false, std::memory_order_release);
+	// The present thread reads the caches under this lock: the worker's draws do not take it.
+	if (g_fork_read_only) {
+		m_renderer.GetMutex().Lock();
+	}
+	m_wait_start = std::chrono::steady_clock::now();
+	for (uint32_t i = 0; i < workers; i++) {
+		m_workers[i].state.store(Posted, std::memory_order_release);
+		m_workers[i].state.notify_all();
+	}
+	m_stats.forks++;
+	m_stats.forks2 += workers > 1 ? 1u : 0u;
+
+	if (Concurrent()) {
+		m_window.open  = true;
+		t_fork_quiesce = &QuiesceThunk;
+		window_end = split;
+		return offset;
+	}
+
+	WaitWorkers();
+	m_workers[0].state.store(Idle, std::memory_order_release);
+	if (g_fork_read_only) {
+		m_renderer.GetMutex().Unlock();
+		// What the worker must leave alone (a moved stamp is a missing guard).
+		const auto after = Stamps();
+		for (uint32_t i = 0; i < after.size(); i++) {
+			if (m_window.stamps[i] != after[i]) {
+				m_stats.stamps_moved++;
+				static uint32_t printed = 0;
+				if (printed++ < 16) {
+					std::printf("fork-draws verify: the worker moved stamp %u (stop: %s)\n", i,
+					            m_workers[0].stop_reason != nullptr ? m_workers[0].stop_reason : "end");
+				}
+			}
+		}
+	}
+	return Finish(processor, run.end, lane_end);
+}
+
+std::array<uint64_t, 5> DrawForker::Stamps() const {
+	auto& buffers  = m_renderer.GetBufferCache();
+	auto& textures = m_renderer.GetTextureCache();
+	return {m_renderer.GetCommandScheduler().CurrentTick(), buffers.BufferSetGeneration(),
+	        textures.ImageSetGeneration(), buffers.GpuDirtyGeneration(), textures.GpuModifiedGeneration()};
+}
+
+void DrawForker::WaitWorkers(bool pump) {
+	for (uint32_t i = 0; i < m_posted; i++) {
+		WaitWorker(m_workers[i], pump);
+	}
+}
+
+void DrawForker::WaitWorker(Worker& worker, bool pump) {
+	const auto bit = 1u << worker.index;
+	for (uint32_t spins = 1; worker.state.load(std::memory_order_acquire) != Done; spins++) {
+		_mm_pause();
+		if (!pump && (g_fork_worker_blocked.load(std::memory_order_acquire) & bit) != 0) [[unlikely]] {
+			// The worker took a fault and waits for this thread: it reads nothing (see Quiesce).
+			return;
+		}
+		if ((spins & 0xfffu) == 0) {
+			// A guest memory fault on the worker waits for a command of the GPU thread.
+			// Only then: a command run while the worker works changes the caches under it.
+			if (pump && g_fork_worker_blocked.load(std::memory_order_acquire) != 0 && m_pump && m_pump()) {
+				m_pumped++;
+				if (m_window.dirty == nullptr) {
+					m_window.dirty = "gpu command";
+				}
+			}
+			if (std::chrono::steady_clock::now() - m_wait_start > std::chrono::seconds(20)) {
+				EXIT("fork-draws: the worker does not come back (window %s, stopping for: %s)\n",
+				     m_window.open ? "open" : "closed", m_window.dirty != nullptr ? m_window.dirty : "-");
+			}
+		}
+	}
+}
+
+void DrawForker::Quiesce(const char* why) {
+	auto& window = m_window;
+	if (!window.open || window.quiesced) {
+		return;
+	}
+	if (window.dirty == nullptr) {
+		window.dirty = why;
+	}
+	g_fork_stop.store(true, std::memory_order_release);
+	// No command pump here: this runs inside a draw, often under a cache lock, and a command run
+	// now (an unmap, a label write) would change the caches under the draw. (A build that waited
+	// here with the pump ended with a corrupted heap.)
+	// A worker that waits for this thread (a fault) reads nothing; the next guard waits for it.
+	bool quiesced = true;
+	for (uint32_t i = 0; i < m_posted; i++) {
+		WaitWorker(m_workers[i], false);
+		quiesced = quiesced && m_workers[i].state.load(std::memory_order_acquire) == Done;
+	}
+	window.quiesced = quiesced;
+}
+
+void DrawForker::QuiesceThunk(const char* why) {
+	g_forker->Quiesce(why);
+}
+
+void DrawForker::NoteSkip(const char* reason) {
+	for (auto& [name, count]: m_stats.skips) {
+		if (name == nullptr || name == reason) {
+			name = reason;
+			count++;
+			break;
+		}
+	}
+}
+
+void DrawForker::NoteStop(const char* reason) {
+	for (auto& [name, count]: m_stats.reasons) {
+		if (name == nullptr || name == reason) {
+			name = reason;
+			count++;
+			break;
+		}
+	}
+}
+
+uint32_t DrawForker::JoinWindow(CommandProcessor& processor, std::span<const uint32_t> commands,
+                                uint32_t offset, uint32_t& lane_end) {
+	lane_end     = 0;
+	auto& window = m_window;
+	EXIT_IF(!window.open);
+	const auto wait_start = std::chrono::steady_clock::now();
+	WaitWorkers();
+	m_stats.wait_ns += static_cast<uint64_t>(
+	    std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - wait_start).count());
+	for (uint32_t i = 0; i < m_posted; i++) {
+		m_workers[i].state.store(Idle, std::memory_order_release);
+	}
+	window.open    = false;
+	t_fork_quiesce = nullptr;
+	m_renderer.GetMutex().Unlock();
+	if (window.dirty == nullptr && Stamps() != window.stamps) {
+		// A change of the GPU thread's that no guard announced: the worker may have read through it.
+		window.dirty = "unguarded change";
+		static uint32_t printed = 0;
+		if (printed++ < 16) {
+			const auto after = Stamps();
+			std::printf("fork-draws verify: stamps moved without a guard:");
+			for (uint32_t i = 0; i < after.size(); i++) {
+				std::printf(" %u:%s", i, after[i] != window.stamps[i] ? "moved" : "-");
+			}
+			std::printf("\n");
+		}
+	}
+	if (window.dirty == nullptr && !(commands.data() == window.data && offset == window.split)) {
+		window.dirty = "left the run";
+	}
+	auto& scheduler = m_renderer.GetCommandScheduler();
+	if (window.dirty != nullptr) {
+		// The worker's draws do not stand: the GPU thread does them itself.
+		for (uint32_t i = 0; i < m_posted; i++) {
+			Discard(m_workers[i]);
+		}
+		m_stats.discards++;
+		NoteStop(window.dirty);
+		scheduler.PopPendingOperations(false);
+		PrintStats();
+		return offset;
+	}
+	const auto resume = Finish(processor, window.run_end, lane_end);
+	scheduler.PopPendingOperations(false);
+	return resume;
+}
+
+void DrawForker::Discard(Worker& worker) {
+	m_renderer.GetCommandScheduler().ForkCapture(worker.index).Rollback(worker.capture_begin);
+	auto& lane = worker.lane;
+	lane.touched_buffers.clear();
+	lane.touched_images.clear();
+	lane.mip_counters = {};
+	lane.mip_clamped  = {};
+	lane.used_bda     = false;
+	m_stats.discarded_draws += worker.draws_done;
+}
+
+uint32_t DrawForker::Finish(CommandProcessor& processor, uint32_t run_end, uint32_t& lane_end) {
+	auto& scheduler = m_renderer.GetCommandScheduler();
+	if (!Concurrent()) {
+		m_stats.wait_ns += static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+		                                             std::chrono::steady_clock::now() - m_wait_start)
+		                                             .count());
+	}
+	// The workers' commands in the run's order. Behind a worker that stopped early nothing stands:
+	// the GPU thread goes on from there on that worker's lane.
+	uint32_t last = 0;
+	m_joined      = 0;
+	for (uint32_t w = 0; w < m_posted; w++) {
+		auto& worker = m_workers[w];
+		if (w > 0 && m_workers[w - 1u].stop < m_workers[w - 1u].job.end) {
+			Discard(worker);
+			m_stats.discards2++;
+			continue;
+		}
+		last       = w;
+		auto& lane = worker.lane;
+		scheduler.SpliceFork(w, worker.capture_begin, worker.capture_end);
+		m_joined += worker.draws_done;
+		m_renderer.GetBufferCache().ApplyForkTouches(lane.touched_buffers);
+		m_renderer.GetTextureCache().MarkImagesAccessed(lane.touched_images);
+		lane.touched_buffers.clear();
+		lane.touched_images.clear();
+		for (uint32_t i = 0; i < 4; i++) {
+			m_renderer.OrMipStats(i, lane.mip_counters[i], lane.mip_clamped[i]);
+		}
+		lane.mip_counters = {};
+		lane.mip_clamped  = {};
+		if (std::exchange(lane.used_bda, false)) {
+			m_renderer.NoteForkUsedBda();
+		}
+		m_stats.worker_draws += worker.draws_done;
+		m_stats.worker2_draws += w > 0 ? worker.draws_done : 0u;
+	}
+	m_tail_lane                 = last;
+	auto&             shadow    = *m_workers[last].shadow;
+	const auto        m_stop    = m_workers[last].stop;
+	const auto        m_draws_done  = m_workers[last].draws_done;
+	const char* const m_stop_reason = m_workers[last].stop_reason;
+
+	// The worker's registers are the GPU thread's now.
+	processor.m_ctx                          = shadow.m_ctx;
+	processor.m_ucfg                         = shadow.m_ucfg;
+	processor.m_sh_ctx                       = shadow.m_sh_ctx;
+	processor.m_user_data_marker             = shadow.m_user_data_marker;
+	processor.m_index_type_and_size          = shadow.m_index_type_and_size;
+	processor.m_index_buffer_size            = shadow.m_index_buffer_size;
+	processor.m_index_base_addr              = shadow.m_index_base_addr;
+	processor.m_draw_indirect_args_base_addr = shadow.m_draw_indirect_args_base_addr;
+	processor.m_num_instances                = shadow.m_num_instances;
+	HW::g_context_register_writes++;
+
+	m_stats.full += m_stop == run_end ? 1u : 0u;
+	NoteStop(m_stop_reason != nullptr ? m_stop_reason : "end");
+	PrintStats();
+	if (m_stop < run_end) {
+		lane_end = run_end;
+		// The GPU thread does the draw the worker left, then the rest may fork again (not after a
+		// fork that got nowhere: the next draws are likely the same kind).
+		if (m_draws_done >= 4) {
+			m_scanned_end = m_stop;
+		}
+	}
+	return m_stop;
+}
+
+void DrawForker::BeginLaneTail(CommandProcessor& processor) {
+	(void)processor;
+	t_fork_executor   = &m_renderer.GetForkExecutor(m_tail_lane);
+	t_image_lane      = m_tail_lane + 1u;
+	// The lane's executor compares context-write counts across the threads that run it.
+	m_saved_cx_writes = HW::g_context_register_writes;
+	HW::g_context_register_writes = ++m_workers[m_tail_lane].lane_cx_writes;
+}
+
+void DrawForker::EndLaneTail(CommandProcessor& processor) {
+	(void)processor;
+	m_workers[m_tail_lane].lane_cx_writes = HW::g_context_register_writes + 1u;
+	HW::g_context_register_writes         = m_saved_cx_writes + 1u;
+	m_renderer.GetRenderExecutor().TakeStreamState(m_renderer.GetForkExecutor(m_tail_lane));
+	t_fork_executor = nullptr;
+	t_image_lane    = 0;
+}
+
+void DrawForker::Work(Worker& worker) {
+	auto& m_state = worker.state;
+	if (worker.index == 0) {
+		KYTY_PROFILER_THREAD("Thread_ForkWorker");
+		StartThreadSampler("fork");
+		// KYTY_FORK_CORE=<physical core>: the worker gets that core to itself, as Thread_Gpu and the speculator do
+		// (KYTY_GPU_CORE, KYTY_SPEC_CORE). In a fight the game threads share the unreserved cores with the worker and
+		// Thread_Gpu waits at the join for what it lost there (fights 2026-12-18: 51.9 -> 53.7 fps, join wait 85-157
+		// -> 38-51 ms per fight). Default 3 on 8+ physical cores (main.cpp).
+		// Only the first worker: the second reserves no core (5 of 8 are left for the game threads already).
+		ReserveCoreForCurrentThread(KYTY_GETENV("KYTY_FORK_CORE"), "fork");
+	} else {
+		KYTY_PROFILER_THREAD("Thread_ForkWorker2");
+		StartThreadSampler("fork2");
+	}
+	// Thread_Gpu uses slot 0, the speculation workers and the feeds 1..5.
+	ShaderRecompiler::IR::t_resource_scratch_slot = ShaderRecompiler::IR::ResourcePlan::ScratchSlots - 1u - worker.index;
+	for (;;) {
+		// The GPU thread forks every few hundred microseconds inside a pass: spin for the next job.
+		const auto deadline = std::chrono::steady_clock::now() + std::chrono::microseconds(500);
+		for (uint32_t i = 1; m_state.load(std::memory_order_acquire) != Posted &&
+		                     !m_quit.load(std::memory_order_acquire);
+		     i++) {
+			_mm_pause();
+			if ((i & 63u) == 0 && std::chrono::steady_clock::now() >= deadline) {
+				break;
+			}
+		}
+		for (auto state = m_state.load(std::memory_order_acquire); state != Posted;
+		     state      = m_state.load(std::memory_order_acquire)) {
+			if (m_quit.load(std::memory_order_acquire)) {
+				return;
+			}
+			m_state.wait(state, std::memory_order_acquire);
+		}
+		RunJob(worker);
+		m_state.store(Done, std::memory_order_release);
+	}
+}
+
+void DrawForker::RunJob(Worker& worker) {
+	auto&      shadow    = *worker.shadow;
+	auto&      scheduler = m_renderer.GetCommandScheduler();
+	auto&      capture   = scheduler.ForkCapture(worker.index);
+	auto&      pipelines = m_renderer.GetPipelineCache();
+	const auto& buffers  = m_renderer.GetBufferCache();
+	const auto  job      = worker.job;
+	const auto  total    = static_cast<uint32_t>(job.commands.size());
+	auto&       m_lane          = worker.lane;
+	auto&       m_draw          = worker.draw;
+	auto&       m_feed          = worker.feed;
+	auto&       m_stop          = worker.stop;
+	auto&       m_draws_done    = worker.draws_done;
+	auto&       m_capture_begin = worker.capture_begin;
+	auto&       m_capture_end   = worker.capture_end;
+	auto&       m_stop_reason   = worker.stop_reason;
+	auto&       m_lane_cx_writes = worker.lane_cx_writes;
+
+	t_fork          = &m_lane;
+	t_fork_executor = &m_renderer.GetForkExecutor(worker.index);
+	t_image_lane    = worker.index + 1u;
+	HW::g_context_register_writes = job.cx_writes + 1u;
+	m_lane.bail     = nullptr;
+	m_stop_reason   = nullptr;
+	m_draws_done    = 0;
+	capture.Begin(static_cast<VkCommandBuffer>(scheduler.Current().Handle()));
+	m_capture_begin = capture.Mark();
+
+	uint32_t offset     = job.begin;
+	uint32_t skip_draws = job.skip_draws;
+	bool     feeding    = false;
+	while (offset < job.end) {
+		const auto* packet    = job.commands.data() + offset;
+		const auto  remaining = total - offset;
+		const auto  header    = packet[0];
+		const auto  opcode    = (header >> 8u) & 0xffu;
+		const auto  kind      = Classify(packet, remaining);
+		if (kind.kind == Kind::End) {
+			m_stop_reason = "packet";
+			break;
+		}
+		if (kind.kind == Kind::Register || kind.kind == Kind::State) {
+			const auto handled = g_cp_op_func[opcode](shadow, header, packet + 1, remaining, total) + 1;
+			EXIT_IF(handled != kind.dw);
+		} else if (kind.kind == Kind::RegisterIndirect) {
+			// As the speculation walk reads the table: from the backing, never at its guest address
+			// (a fault on this thread would wait for the GPU thread, which waits for this one).
+			const auto address = (static_cast<uint64_t>(packet[1]) & 0xfffffffcu) |
+			                     (static_cast<uint64_t>(packet[2]) << 32u);
+			const auto count   = packet[4] & 0x3fffu;
+			if (count != 0) {
+				thread_local std::vector<uint32_t> pairs;
+				pairs.resize(size_t {count} * 2u);
+				const auto bytes = pairs.size() * sizeof(uint32_t);
+				if (address == 0 || !LibKernel::Memory::TryReadBacking(address, pairs.data(), bytes) ||
+				    !IndirectRegistersKnown(opcode, pairs)) {
+					m_stop_reason = "register table";
+					break;
+				}
+				const auto                    copy = reinterpret_cast<uint64_t>(pairs.data());
+				const std::array<uint32_t, 4> body {static_cast<uint32_t>(copy), static_cast<uint32_t>(copy >> 32u),
+				                                    packet[3], packet[4]};
+				(void)g_cp_op_func[opcode](shadow, header, body.data(), kind.dw, kind.dw);
+			}
+		} else if (kind.kind == Kind::Draw && skip_draws != 0) {
+			skip_draws--;
+		} else if (kind.kind == Kind::Draw) {
+			if (g_fork_stop.load(std::memory_order_acquire)) {
+				m_stop_reason = "stopped";
+				break;
+			}
+			const auto mark = capture.Mark();
+			if (m_feed != nullptr && !feeding) {
+				// The feed walks from this draw to the end of the job, on the registers as they are here.
+				const std::array<DrawSpeculator::Cursor, 1> stack {{{job.commands.first(job.end), offset}}};
+				m_feed->Restart(shadow, stack);
+				feeding = true;
+			}
+			auto* const fed = feeding ? m_feed->Take(packet) : nullptr;
+			if (fed != nullptr) {
+				m_fed.fetch_add(1, std::memory_order_relaxed);
+				t_speculated_draw = fed;
+			} else {
+				m_draw.backing_writes = LibKernel::Memory::BackingWriteGeneration();
+				m_draw.read_epoch     = m_renderer.CurrentBdaEpoch();
+				m_draw.read_after     = 0;
+				if (!pipelines.SpeculateGraphicsPrograms(shadow.m_ctx, shadow.m_sh_ctx, shadow.m_ucfg, buffers,
+				                                         m_draw)) {
+					if (feeding) {
+						m_feed->Release(nullptr);
+					}
+					m_stop_reason = "program not ready";
+					break;
+				}
+				// Read just now, for this very draw.
+				m_draw.reads_current        = true;
+				m_draw.global_reads_current = true;
+				t_speculated_draw           = &m_draw;
+			}
+			try {
+				const auto handled = g_cp_op_func[opcode](shadow, header, packet + 1, remaining, total) + 1;
+				EXIT_IF(handled != kind.dw);
+			} catch (const ForkBailSignal&) {
+				m_renderer.GetForkExecutor(worker.index).AbortForkDraw();
+			}
+			t_speculated_draw = nullptr;
+			if (feeding) {
+				m_feed->Release(fed);
+			}
+			if (m_lane.bail != nullptr) {
+				capture.Rollback(mark);
+				m_stop_reason = m_lane.bail;
+				m_lane.bail   = nullptr;
+				break;
+			}
+			m_draws_done++;
+		}
+		offset += kind.dw;
+	}
+	if (feeding) {
+		m_feed->Halt();
+	}
+	m_stop        = offset;
+	m_capture_end = capture.Mark();
+	capture.End();
+	m_lane_cx_writes = HW::g_context_register_writes + 1u;
+	t_fork          = nullptr;
+	t_fork_executor = nullptr;
+	t_image_lane    = 0;
+}
+
+} // namespace Libs::Graphics

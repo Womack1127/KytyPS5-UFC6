@@ -382,11 +382,18 @@ bool ImageRecyclable(const vk::ImageCreateInfo& info) {
 }
 } // namespace
 
-bool GraphicContext::CreateImage(const vk::ImageCreateInfo& image_info, VulkanImage& image) {
+bool GraphicContext::CreateImage(const vk::ImageCreateInfo& exclusive_info, VulkanImage& image) {
 	KYTY_PROFILER_FUNCTION();
 	EXIT_IF(allocator == nullptr || image.image != nullptr || image.allocation != nullptr);
 
-	image.recyclable = ImageRecyclable(image_info);
+	// The format alone decides the sharing, and a recycled image has the same one.
+	image.recyclable = ImageRecyclable(exclusive_info);
+	auto image_info  = exclusive_info;
+	if (SharesImage(image_info.format)) {
+		image_info.sharingMode           = vk::SharingMode::eConcurrent;
+		image_info.queueFamilyIndexCount = shared_family_count;
+		image_info.pQueueFamilyIndices   = shared_queue_families.data();
+	}
 	if (image.recyclable) {
 		std::scoped_lock lock {g_recycled_mutex};
 		const auto found = std::ranges::find_if(g_recycled, [&](const RecycledImage& r) {

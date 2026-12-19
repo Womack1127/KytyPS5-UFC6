@@ -67,6 +67,7 @@
 
 namespace Libs::Graphics {
 
+
 namespace {
 
 using BindingKind = ShaderRecompiler::IR::DescriptorBindingKind;
@@ -1347,24 +1348,40 @@ void RenderExecutor::BindImage(ImageId id, bool storage) {
 	if (image.info.data.Empty()) {
 		return;
 	}
-	if (image.binding.is_bound) {
-		image.binding.force_general |= image.binding.shader_write != storage;
+	if (image.Lane().is_bound) {
+		image.Lane().force_general |= image.Lane().shader_write != storage;
 	}
-	image.binding.is_bound = true;
-	image.binding.shader_write |= storage;
+	image.Lane().is_bound = true;
+	image.Lane().shader_write |= storage;
 	m_bound_images.push_back(id);
 }
 
 void RenderExecutor::BindRenderTarget(ImageId id) {
 	auto& image             = m_context.GetTextureCache().GetImage(id);
-	image.binding.is_target = true;
+	image.Lane().is_target = true;
 	m_bound_images.push_back(id);
+}
+
+void RenderExecutor::AbortForkDraw() {
+	ResetBindings();
+	m_draw_chain.valid  = false;
+	m_color_slot_filter = ~0u;
+	for (auto& source: m_color_target_sources) {
+		source.generation = 0;
+	}
+	m_depth_target_source.generation = 0;
+	for (auto& last: m_last_stage_record) {
+		if (last.record != nullptr) {
+			last.record->image_group.program = nullptr;
+		}
+		last = {};
+	}
 }
 
 void RenderExecutor::ResetBindings() {
 	for (const auto id: m_bound_images) {
 		if (auto* image = m_context.GetTextureCache().m_slot_images.try_get(id); image != nullptr) {
-			image->binding = {};
+			image->ResetLaneBinding();
 		}
 	}
 	m_bound_images.clear();
@@ -1677,10 +1694,143 @@ static bool ImageGroupRetick(TextureCache& cache, PreparedBindings& prepared) {
 	return true;
 }
 
+// KYTY_SET_RETICK=1: ImageGroupRevalidates in one pass without the lock per image. Each image's
+// lookup repeats while its range generation is unchanged (what RefindImage asks first); RefindImage's
+// tick and LRU stamp is MarkImagesAccessed's, done once for all images after every check passed (the
+// same images in the same order; a failed group touches nothing here and the lookups that follow touch
+// them in the same order); FinishFind does nothing for a texture binding without color metadata, so
+// a group with any other binding revalidates image by image as before.
+static bool SetRetickEnabled() noexcept {
+	static const bool enabled = [] {
+		const char* text = KYTY_GETENV("KYTY_SET_RETICK");
+		return text != nullptr && std::strcmp(text, "0") != 0;
+	}();
+	return enabled;
+}
+
+// Proof that the switches act (no debug switch needed): every 5 s, while any of KYTY_SET_RETICK,
+// KYTY_EMPTY_STAGE_FAST and KYTY_REVALIDATE_EPOCH is on, a "stagetex-switches:" line says how often
+// each one took its path. Thread_Gpu only.
+struct StageTexSwitchCounts {
+	uint64_t set_retick          = 0; // ImageGroupSetRetick answered in one pass.
+	uint64_t set_retick_fallback = 0; // A group with a non-texture or DCC/CMASK binding: image by image.
+	uint64_t empty_skipped       = 0; // Image-less stages whose group PrepareBindings skipped.
+	uint64_t epoch_taken         = 0; // REVALIDATE_EPOCH recorded the clean epoch after a retick/revalidate.
+	uint64_t calls               = 0;
+	std::chrono::steady_clock::time_point window = std::chrono::steady_clock::now();
+};
+static StageTexSwitchCounts g_stagetex_switch_counts;
+static void NoteStageTexSwitches() {
+	auto& counts = g_stagetex_switch_counts;
+	if ((++counts.calls & 4095u) != 0) {
+		return;
+	}
+	const auto now = std::chrono::steady_clock::now();
+	if (now - counts.window < std::chrono::seconds(5)) {
+		return;
+	}
+	std::printf("stagetex-switches: %.0fs set-retick=%" PRIu64 " set-retick-fallback=%" PRIu64
+	            " empty-stage-skipped=%" PRIu64 " revalidate-epoch-taken=%" PRIu64 "\n",
+	            std::chrono::duration<double>(now - counts.window).count(), counts.set_retick,
+	            counts.set_retick_fallback, counts.empty_skipped, counts.epoch_taken);
+	std::fflush(stdout);
+	counts        = {};
+	counts.window = now;
+}
+
+static bool ImageGroupSetRetick(TextureCache& cache, PreparedBindings& prepared) {
+	thread_local std::vector<ImageId> found;
+	found.clear();
+	for (size_t i = 0; i < prepared.images.size(); i++) {
+		const auto& source  = prepared.image_sources[i];
+		const auto& binding = prepared.images[i];
+		if (source.null_image) {
+			continue;
+		}
+		const auto kind = binding.desc.info.metadata.kind;
+		if (binding.desc.type != TextureCache::BindingType::Texture || kind == ImageMetadataKind::Dcc ||
+		    kind == ImageMetadataKind::Cmask) {
+			g_stagetex_switch_counts.set_retick_fallback++;
+			return ImageGroupRevalidates(cache, prepared);
+		}
+	}
+	g_stagetex_switch_counts.set_retick++;
+	for (size_t i = 0; i < prepared.images.size(); i++) {
+		const auto& source  = prepared.image_sources[i];
+		const auto& binding = prepared.images[i];
+		if (source.null_image) {
+			continue;
+		}
+		if (source.generation == 0 || source.generation != cache.RangeGeneration(binding.desc.info.data)) {
+			return false;
+		}
+		const auto* found_image = cache.PeekImage(source.found);
+		if (found_image == nullptr) {
+			return false;
+		}
+		const auto depth = found_image->depth_id;
+		if ((depth ? depth : source.found) != binding.image_id ||
+		    source.view_image != binding.image_id || source.view != binding.image_view ||
+		    !cache.IsTextureCurrent(binding.image_id, source.view_generation)) {
+			return false;
+		}
+		found.push_back(source.found);
+	}
+	cache.MarkImagesAccessed(found);
+	prepared.image_group.state = cache.CurrentTargetState();
+	return true;
+}
+
+static bool ImageGroupRevalidatesOrSetRetick(TextureCache& cache, PreparedBindings& prepared) {
+	if (!SetRetickEnabled()) {
+		return ImageGroupRevalidates(cache, prepared);
+	}
+	return ImageGroupSetRetick(cache, prepared);
+}
+
+// KYTY_EMPTY_STAGE_FAST=1: a stage whose program binds no images skips the image group in
+// PrepareBindings and RebindImages: with no image there is nothing to find, check or bind. The group
+// is dropped (program nullptr) instead of recorded for this program: either way no other program
+// keeps it. Bindings shared by programs (compute's m_compute_bindings, multi-stage vertex bindings)
+// resize images and image_sources for this stage, so a group left standing for the previous
+// program would later bind empty slots (c182: slotVector.h:41 in a dispatch's PrepareBindings).
+static bool EmptyStageFastEnabled() noexcept {
+	static const bool enabled = [] {
+		const char* text = KYTY_GETENV("KYTY_EMPTY_STAGE_FAST");
+		return text != nullptr && std::strcmp(text, "0") != 0;
+	}();
+	return enabled;
+}
+
+// KYTY_REVALIDATE_EPOCH=1: a clear-free group that ImageGroupRetick or ImageGroupRevalidates kept
+// takes the clean epoch read before their checks, as ImageGroupStands does after checking each image
+// clean: both checked what ImageGroupImagesClean checks (each image's bound image, IsTextureClean,
+// IsColorClearCurrent), so the next ImageGroupStands (RebindImages' for this draw, the next draw's)
+// skips that check while the epoch holds. KYTY_VERIFY_CLEAN_EPOCH=1 checks every group the epoch keeps.
+static bool RevalidateEpochEnabled() noexcept {
+	static const bool enabled = [] {
+		const char* text = KYTY_GETENV("KYTY_REVALIDATE_EPOCH");
+		return text != nullptr && std::strcmp(text, "0") != 0;
+	}();
+	return enabled;
+}
+
 static bool ImageGroupStandsOrRevalidates(TextureCache& cache, PreparedBindings& prepared) {
-	return ImageGroupStands(cache, prepared) ||
-	       (StageRecordsEnabled() &&
-	        (ImageGroupRetick(cache, prepared) || ImageGroupRevalidates(cache, prepared)));
+	auto& group = prepared.image_group;
+	bool  kept  = ImageGroupStands(cache, prepared);
+	if (!kept && StageRecordsEnabled()) {
+		const bool     take_epoch = RevalidateEpochEnabled() && group.clear_free && CleanEpochEnabled();
+		const uint64_t epoch = take_epoch ? g_image_clean_epoch.load(std::memory_order_acquire) : 0;
+		kept                 = ImageGroupRetick(cache, prepared);
+		if (!kept) {
+			kept = ImageGroupRevalidatesOrSetRetick(cache, prepared);
+		}
+		if (kept && take_epoch) {
+			group.clean_epoch = epoch;
+			g_stagetex_switch_counts.epoch_taken++;
+		}
+	}
+	return kept;
 }
 
 [[nodiscard]] static const StagePlan* FindStagePlan(const ShaderStageRuntime& runtime) noexcept {
@@ -2646,13 +2796,21 @@ void RenderExecutor::PrepareBindings(const ShaderStageRuntime& runtime,
 	const int        bind_plan_mode = BindPlanMode();
 	const StagePlan* stage_plan     = bind_plan_mode > 0 ? FindStagePlan(runtime) : nullptr;
 	auto&            group          = prepared.image_group;
+	const bool       empty_fast     = program.info.images.empty() && EmptyStageFastEnabled();
 	const bool       images_equal   =
-	    ImageGroupsEnabled() && group.program == &program &&
+	    !empty_fast && ImageGroupsEnabled() && group.program == &program &&
 	    SamePlanDescriptors("images", program.shader_hash,
 	                        stage_plan != nullptr ? stage_plan->image_key : 0, group.plan_key,
 	                        snapshot.images, group.images);
 	prepared.image_group_kept =
 	    images_equal && ImageGroupStandsOrRevalidates(texture_cache, prepared);
+	if (empty_fast) {
+		group.program = nullptr; // See EmptyStageFastEnabled.
+		g_stagetex_switch_counts.empty_skipped++;
+	}
+	if (SetRetickEnabled() || EmptyStageFastEnabled() || RevalidateEpochEnabled()) {
+		NoteStageTexSwitches();
+	}
 	if (bind_stats) [[unlikely]] {
 		const auto now = DrawPhaseTimer::Now();
 		NoteImageGroup(texture_cache, prepared, &program, snapshot.images,
@@ -3291,6 +3449,19 @@ static bool VerifyRebindTight() noexcept {
 	return enabled;
 }
 
+// A cached texel-buffer binding stays valid while no image was registered or unregistered over the
+// buffer's own 2 MiB regions (TextureCache::RangeGeneration) instead of anywhere (the whole image
+// set): only an image over the buffer changes what ObtainBuffer's image check does for it (checked
+// 2026-12-17: 6.8M hits, none with an image at the buffer). KYTY_CROSS_FMT_RANGE=0 restores the
+// image-set rule.
+static bool CrossFmtRangeEnabled() noexcept {
+	static const bool enabled = [] {
+		const char* text = KYTY_GETENV("KYTY_CROSS_FMT_RANGE");
+		return text == nullptr || std::strcmp(text, "0") != 0;
+	}();
+	return enabled;
+}
+
 void RenderExecutor::RebindBuffers(PreparedBindings& prepared) {
 	KYTY_PROFILER_FUNCTION();
 	EXIT_IF(prepared.runtime == nullptr || !*prepared.runtime);
@@ -3323,6 +3494,11 @@ void RenderExecutor::RebindBuffers(PreparedBindings& prepared) {
 	    (keep || cross_any)
 	        ? m_context.GetTextureCache().m_image_set_generation.load(std::memory_order_acquire)
 	        : 0;
+	const bool fmt_range     = CrossFmtRangeEnabled();
+	const auto fmt_gen       = [&](const CrossBufferCacheEntry& e) -> uint64_t {
+		return fmt_range ? m_context.GetTextureCache().RangeGeneration({e.address, e.clamped_size})
+		                 : image_set;
+	};
 	const auto cross_map_gen = cross_any ? Libs::LibKernel::Memory::RangeMapGeneration() + 1u : 0u;
 	uint64_t   buf_set       = (keep || cross_any) ? cache.BufferSetGeneration() : 0u;
 	uint64_t   cpu_dirty_gen = cross_v2 ? cache.CpuDirtyGeneration() : 0u;
@@ -3345,7 +3521,7 @@ void RenderExecutor::RebindBuffers(PreparedBindings& prepared) {
 		if (!entry.rebind_valid || entry.address != source.address ||
 		    entry.clamped_size != source.size || entry.id != source.id ||
 		    entry.map_generation != cross_map_gen || (layout.table && entry.device_address == 0) ||
-		    (resource.formatted && (!entry.formatted_ok || entry.image_set != image_set))) {
+		    (resource.formatted && (!entry.formatted_ok || entry.image_set != fmt_gen(entry)))) {
 			return nullptr;
 		}
 		if (entry.buffer_set != buf_set) {
@@ -3414,7 +3590,7 @@ void RenderExecutor::RebindBuffers(PreparedBindings& prepared) {
 				    (centry->buffer_set == buf_set ||
 				     (cache.IsBufferAlive(centry->id, centry->address, centry->clamped_size) &&
 				      ((centry->buffer_set = buf_set), true))) &&
-				    (!resource.formatted || (centry->formatted_ok && centry->image_set == image_set))) {
+				    (!resource.formatted || (centry->formatted_ok && centry->image_set == fmt_gen(*centry)))) {
 					// Always verify IsRegionCpuCleanHint via KeepReadBinding (exact ObtainBuffer
 					// clean check) instead of a draw-scoped cpu_dirty_gen cache, so concurrent CPU
 					// writes can never skip SynchronizeBuffer.
@@ -3442,7 +3618,7 @@ void RenderExecutor::RebindBuffers(PreparedBindings& prepared) {
 				    centry->map_generation == cross_map_gen && centry->buffer_set == buf_set &&
 				    centry->address == source.address && centry->clamped_size == source.size &&
 				    centry->id == source.id &&
-				    (!resource.formatted || (centry->formatted_ok && centry->image_set == image_set))) {
+				    (!resource.formatted || (centry->formatted_ok && centry->image_set == fmt_gen(*centry)))) {
 					if (cache.KeepReadBinding(centry->id, centry->address, centry->clamped_size)) {
 						cross_hit = true;
 						g_cross_buffer_cache_stats.rebind_hits++;
@@ -3486,7 +3662,7 @@ void RenderExecutor::RebindBuffers(PreparedBindings& prepared) {
 					centry->rebind_valid   = true;
 					// Only a texel read made the image check (ObtainBuffer's SynchronizeBufferFromImage).
 					centry->formatted_ok   = resource.formatted && cache.LastNoImageStable();
-					centry->image_set      = image_set;
+					centry->image_set      = fmt_gen(*centry);
 					centry->buffer_set     = buf_set;
 					if (!cross_hit) {
 						centry->cpu_dirty_gen = 0;
@@ -3559,7 +3735,7 @@ void RenderExecutor::RebindBuffers(PreparedBindings& prepared) {
 				    (centry->buffer_set == buf_set ||
 				     (cache.IsBufferAlive(centry->id, centry->address, centry->clamped_size) &&
 				      ((centry->buffer_set = buf_set), true))) &&
-				    (!resource.formatted || (centry->formatted_ok && centry->image_set == image_set))) {
+				    (!resource.formatted || (centry->formatted_ok && centry->image_set == fmt_gen(*centry)))) {
 					// Always verify IsRegionCpuCleanHint via KeepReadBinding (exact ObtainBuffer
 					// clean check) instead of a draw-scoped cpu_dirty_gen cache, so concurrent CPU
 					// writes can never skip SynchronizeBuffer.
@@ -3588,7 +3764,7 @@ void RenderExecutor::RebindBuffers(PreparedBindings& prepared) {
 				if (centry->rebind_valid && centry->map_generation == cross_map_gen &&
 				    centry->buffer_set == buf_set && centry->address == source.address &&
 				    centry->clamped_size == source.size && centry->id == source.id &&
-				    (!resource.formatted || (centry->formatted_ok && centry->image_set == image_set))) {
+				    (!resource.formatted || (centry->formatted_ok && centry->image_set == fmt_gen(*centry)))) {
 					if (cache.KeepReadBinding(centry->id, centry->address, centry->clamped_size)) {
 						cross_hit = true;
 						g_cross_buffer_cache_stats.rebind_hits++;
@@ -3661,7 +3837,7 @@ void RenderExecutor::RebindBuffers(PreparedBindings& prepared) {
 				centry->rebind_valid  = true;
 				// Only a texel read made the image check (ObtainBuffer's SynchronizeBufferFromImage).
 				centry->formatted_ok  = texel && cache.LastNoImageStable();
-				centry->image_set     = image_set;
+				centry->image_set     = fmt_gen(*centry);
 				centry->buffer_set    = buf_set;
 				if (!cross_hit) {
 					centry->cpu_dirty_gen = 0;
@@ -3848,6 +4024,10 @@ void RenderExecutor::RebindImages(PreparedBindings& prepared) {
 	// PrepareBindings kept the group; BDA synchronization since may have dirtied an image.
 	const bool group_kept     = prepared.image_group_kept;
 	prepared.image_group_kept = false;
+	if (images.empty() && EmptyStageFastEnabled()) {
+		prepared.image_group.program = nullptr; // KYTY_EMPTY_STAGE_FAST: nothing to rebind; no group.
+		return;
+	}
 	// KYTY_DEBUG_BIND_STATS: this call's time, for kept groups and the rest.
 	struct StatsScope {
 		bool     on;
@@ -3882,7 +4062,7 @@ void RenderExecutor::RebindImages(PreparedBindings& prepared) {
 		if (old_image == nullptr || (!old_image->registered && !old_image->info.data.Empty()) ||
 		    old_image->binding.needs_rebind) {
 			if (old_image != nullptr) {
-				old_image->binding = {};
+				old_image->ResetLaneBinding();
 			}
 			ResolveTextureInto(program.info.images[i], snapshot.images[i],
 			                   &prepared.image_sources[i], images[i]);
@@ -4002,7 +4182,7 @@ void RenderExecutor::PrepareGraphicsBindings(std::span<PreparedBindings* const> 
 		if (old_image == nullptr || (!old_image->registered && !old_image->info.data.Empty()) ||
 		    old_image->binding.needs_rebind) {
 			if (old_image != nullptr) {
-				old_image->binding = {};
+				old_image->ResetLaneBinding();
 			}
 			target.desc.view_info.base_level = target.guest_mip_level;
 			target.desc.view_info.base_layer = target.guest_array_layer;
@@ -4880,6 +5060,24 @@ void EmitDescriptorBufferBindings(vk::CommandBuffer vk_buffer, vk::PipelineBindP
 
 } // namespace
 
+vk::ImageLayout SampledImageLayout(const Image& image) {
+	// KYTY_SAMPLE_GENERAL=1 (A/B "samplegeneral"): a colour image that a storage write left in
+	// General is sampled in General instead of moving to ShaderReadOnly and back for the next write
+	// (A/B 2026-12-05: fps even, but slow frames -3.9 points and jitter -0.38 ms, 20 of 29 pairs).
+	// The write -> sample barrier stays (Image::Transit).
+	static const bool sample_general = [] {
+		const char* value = KYTY_GETENV("KYTY_SAMPLE_GENERAL");
+		return value != nullptr && value[0] == '1';
+	}();
+	static const bool sample_general_ab = AbSelected("samplegeneral");
+	if (image.info.IsDepth()) {
+		return vk::ImageLayout::eDepthStencilReadOnlyOptimal;
+	}
+	const bool general = sample_general && image.backing.state.layout == vk::ImageLayout::eGeneral &&
+	                     image.backing.subresource_states.empty() && !(sample_general_ab && AbFeatureOff());
+	return general ? vk::ImageLayout::eGeneral : vk::ImageLayout::eShaderReadOnlyOptimal;
+}
+
 void RenderExecutor::CommitBindings(CommandBuffer&                     buffer,
                                     vk::PipelineBindPoint              pipeline_bind_point,
                                     const PipelineCache::Pipeline&     pipeline,
@@ -4891,12 +5089,15 @@ void RenderExecutor::CommitBindings(CommandBuffer&                     buffer,
 	if (auto& scheduler = m_context.GetCommandScheduler(); scheduler.AsyncOutstanding()) [[unlikely]] {
 		for (const auto* prepared: prepared_bindings) {
 			const auto& program = *prepared->runtime->program;
-			if (pipeline.uses_bindless || program.info.uses_dma || program.has_address_writes ||
+			// KYTY_HAIR_QUEUE: the guest runs its graphics ring beside the async work by design, and
+			// its labels say where not (JoinAsyncForLabel); later work of a ring follows as before.
+			const bool apart = HairQueueMode() != HairQueue::Off && !DrainStats::t_async_compute;
+			if (!apart && (pipeline.uses_bindless || program.info.uses_dma || program.has_address_writes ||
 			    program.bindings.table ||
 			    std::ranges::any_of(program.info.buffers, [](const auto& buffer) {
 				    return buffer.indirect_root !=
 				           ShaderRecompiler::IR::BufferResource::NoIndirectBuffer;
-			    })) {
+			    }))) {
 				scheduler.JoinAsync("by-address");
 				break;
 			}
@@ -4977,7 +5178,7 @@ void RenderExecutor::CommitBindings(CommandBuffer&                     buffer,
 			for (const auto id: m_bound_images) {
 				const auto* image = m_context.GetTextureCache().m_slot_images.try_get(id);
 				if (image == nullptr ||
-				    (!image->binding.shader_write && !image->binding.is_target)) continue;
+				    (!image->Lane().shader_write && !image->Lane().is_target)) continue;
 				for (const auto written: {image->info.data, image->info.stencil,
 				                          image->info.metadata.range}) {
 					if (written.size != 0 && ImageRangeOverlaps(address, size,
@@ -5128,7 +5329,7 @@ void RenderExecutor::CommitBindings(CommandBuffer&                     buffer,
 		// Bindless textures are sampled through set 1 with a read-only layout.
 		for (const auto id: descriptors.bindless_images) {
 			auto* image = m_context.GetTextureCache().m_slot_images.try_get(id);
-			if (image == nullptr || !image->registered || image->binding.is_target ||
+			if (image == nullptr || !image->registered || image->Lane().is_target ||
 			    image->info.data.Empty()) {
 				continue;
 			}
@@ -5151,8 +5352,8 @@ void RenderExecutor::CommitBindings(CommandBuffer&                     buffer,
 				                            vk::AccessFlagBits2::eShaderWrite
 				                      : vk::AccessFlagBits2::eShaderRead,
 				              range, vk_buffer);
-			} else if (image.binding.is_target) {
-				const auto layout = image.binding.attachment_layout;
+			} else if (image.Lane().is_target) {
+				const auto layout = image.Lane().attachment_layout;
 				EXIT_IF(layout == vk::ImageLayout::eUndefined);
 				if (image.info.IsDepth()) {
 					const auto host_view =
@@ -5164,12 +5365,12 @@ void RenderExecutor::CommitBindings(CommandBuffer&                     buffer,
 					}
 				}
 				image.Transit(layout,
-				              image.binding.attachment_access | vk::AccessFlagBits2::eShaderRead |
-				                  (image.binding.shader_write ? vk::AccessFlagBits2::eShaderWrite
+				              image.Lane().attachment_access | vk::AccessFlagBits2::eShaderRead |
+				                  (image.Lane().shader_write ? vk::AccessFlagBits2::eShaderWrite
 				                                              : vk::AccessFlags2 {}),
 				              {}, vk_buffer);
-			} else if (image.binding.force_general && !image.info.IsDepth()) {
-				const vk::AccessFlags2 storage_access = image.binding.shader_write
+			} else if (image.Lane().force_general && !image.info.IsDepth()) {
+				const vk::AccessFlags2 storage_access = image.Lane().shader_write
 				                                            ? vk::AccessFlagBits2::eShaderWrite
 				                                            : vk::AccessFlags2 {};
 				image.Transit(vk::ImageLayout::eGeneral,
@@ -5179,23 +5380,8 @@ void RenderExecutor::CommitBindings(CommandBuffer&                     buffer,
 				              vk::AccessFlagBits2::eShaderRead | vk::AccessFlagBits2::eShaderWrite,
 				              range, vk_buffer);
 			} else {
-				// KYTY_SAMPLE_GENERAL=1 (A/B "samplegeneral"): a colour image that a storage write
-				// left in General is sampled in General instead of moving to ShaderReadOnly and back
-				// for the next write (A/B 2026-12-05: fps even, but slow frames -3.9 points and
-				// jitter -0.38 ms, 20 of 29 pairs). The write -> sample barrier stays (Image::Transit).
-				static const bool sample_general = [] {
-					const char* value = KYTY_GETENV("KYTY_SAMPLE_GENERAL");
-					return value != nullptr && value[0] == '1';
-				}();
-				static const bool sample_general_ab = AbSelected("samplegeneral");
-				const bool general = sample_general && !image.info.IsDepth() &&
-				                     image.backing.state.layout == vk::ImageLayout::eGeneral &&
-				                     image.backing.subresource_states.empty() &&
-				                     !(sample_general_ab && AbFeatureOff());
-				image.Transit(general                ? vk::ImageLayout::eGeneral
-				              : image.info.IsDepth() ? vk::ImageLayout::eDepthStencilReadOnlyOptimal
-				                                     : vk::ImageLayout::eShaderReadOnlyOptimal,
-				              vk::AccessFlagBits2::eShaderRead, range, vk_buffer);
+				image.Transit(SampledImageLayout(image), vk::AccessFlagBits2::eShaderRead, range,
+				              vk_buffer);
 			}
 			binding.layout = image.backing.state.layout;
 		}
@@ -6306,7 +6492,7 @@ void RenderExecutor::CommitTemplateDescriptorBuffer(
 				std::optional<ImageSubresourceRange> dst_range  = timg.range;
 				if ((timg.flags & 0x01u) != 0 || image.info.data.Empty()) {
 					dst_layout = vk::ImageLayout::eGeneral;
-				} else if (image.binding.force_general && !image.info.IsDepth()) {
+				} else if (image.Lane().force_general && !image.info.IsDepth()) {
 					dst_layout = vk::ImageLayout::eGeneral;
 					dst_range  = std::nullopt;
 				} else {

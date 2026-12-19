@@ -394,6 +394,19 @@ static bool BdaEpochEnabled() {
 	return enabled && !(ab && AbFeatureOff());
 }
 
+void RenderContext::EnsureForkResources(uint32_t lanes) {
+	for (uint32_t lane = 0; lane < lanes && lane < ForkLanes; lane++) {
+		if (m_fork_executor[lane] == nullptr) {
+			m_fork_executor[lane] = std::make_unique<RenderExecutor>(*this);
+		}
+		if (m_fork_descriptor_heap[lane] == nullptr) {
+			m_fork_descriptor_heap[lane] = std::make_unique<DescriptorHeap>(
+			    m_graphics, m_command_scheduler.GetMasterSemaphore());
+		}
+	}
+	m_buffer_cache.EnsureForkStream(lanes);
+}
+
 uint64_t RenderContext::CurrentBdaEpoch() const noexcept {
 	return BdaEpochEnabled() ? m_bda_epoch.load(std::memory_order_acquire) : 0;
 }
@@ -415,12 +428,21 @@ void RenderContext::AdvanceBdaEpochForGpuWrite() noexcept {
 // (waits, conditions, predication), new page-table entries (buffer registration), GPU mappings,
 // kernel invalidations and the GPU thread's own writes.
 void RenderContext::PrepareBda() {
+	if (ForkReadOnly()) [[unlikely]] {
+		// The read-only fork worker: only when nothing is to synchronize.
+		if (m_bda_epoch.load(std::memory_order_acquire) != m_bda_synced_epoch || !BdaEpochEnabled()) {
+			ForkGuard("address sync");
+		}
+		t_fork->used_bda = true;
+		return;
+	}
 	RecordUpload(UploadSource::BdaPass, 0, 0);
 	m_fault_process_pending = true;
 	const auto epoch        = m_bda_epoch.load(std::memory_order_acquire);
 	if (epoch == m_bda_synced_epoch && BdaEpochEnabled()) {
 		return;
 	}
+	ForkNote("address sync");
 	// An epoch started during the synchronization below leaves the next call synchronizing.
 	m_bda_synced_epoch = epoch;
 	RecordUpload(UploadSource::BdaSync, 0, 0);
@@ -588,6 +610,7 @@ void RenderContext::ReportMipStats(void* dst, uint32_t size, bool reset) {
 }
 
 void RenderContext::TickFrame() {
+	m_flip_since_fault_scan = true;
 	PassCensus::NoteFlip();
 	HitStats::Flip();
 	DebugUnmapTest();
@@ -603,10 +626,21 @@ void RenderContext::RunGarbageCollector(bool on_flip) {
 		const char* text = KYTY_GETENV("KYTY_FAULT_SCAN_ON_FLIP");
 		return text == nullptr || text[0] != '0';
 	}();
+	// KYTY_FAULT_SCAN_GPU_FLIP=1: "on a flip" also means one the guest put in its command buffers
+	// (CommandProcessor::Flip). on_flip is only set for flips submitted by the CPU; UFC 6 makes none,
+	// so its missing pages were never collected.
+	static const bool gpu_flips = [] {
+		const char* text = KYTY_GETENV("KYTY_FAULT_SCAN_GPU_FLIP");
+		return text != nullptr && text[0] == '1';
+	}();
+	if (gpu_flips) {
+		on_flip = m_flip_since_fault_scan;
+	}
 	static const bool ab = AbSelected("faultflip");
 	const bool        coalesce = scan_on_flip && !(ab && AbFeatureOff());
 	if (m_fault_process_pending && (!coalesce || on_flip)) {
 		m_fault_process_pending = false;
+		m_flip_since_fault_scan = false;
 		m_buffer_cache.ProcessFaultBuffer();
 	} else {
 		m_command_scheduler.PopPendingOperations(false);

@@ -431,11 +431,25 @@ void Install() {
 	std::signal(SIGABRT, OnAbort);
 	_set_invalid_parameter_handler(OnInvalidParameter);
 	_set_purecall_handler(OnPureCall);
+	// exit() from any thread (the log then shows that the process left through it).
+	std::atexit([] {
+		Log::WriteFatal(fmt::format("\nLast words: exit() on thread {}\n", GetCurrentThreadId()));
+	});
 	g_installed.store(true, std::memory_order_release);
 }
 
 bool Installed() {
 	return g_installed.load(std::memory_order_acquire);
+}
+
+thread_local bool g_guest_stack = false;
+
+void SetGuestStack(bool guest) {
+	g_guest_stack = guest;
+}
+
+bool OnGuestStack() {
+	return g_guest_stack;
 }
 
 void ReportFirstChance(uint32_t code, uint64_t address, const uint64_t* parameters,
@@ -444,15 +458,19 @@ void ReportFirstChance(uint32_t code, uint64_t address, const uint64_t* paramete
 		return;
 	}
 	const auto* registers = static_cast<const CONTEXT*>(context);
-	// While guest code runs, the thread's stack bounds are cleared (RunOnGuestStack): Windows
-	// finds no handler for an exception there, and ends the process without the unhandled-
-	// exception filter.
+	// While guest code runs (RunOnGuestStack) Windows finds no handler for an exception there and
+	// ends the process without the unhandled-exception filter. The stack bounds are either cleared
+	// (KYTY_GUEST_STACK_BOUNDS off) or name the guest stack (on), hence the flag as well.
 	const auto* tib         = reinterpret_cast<const NT_TIB*>(NtCurrentTeb());
-	const bool  guest_stack = tib != nullptr && tib->StackBase == nullptr;
+	const bool  guest_stack = g_guest_stack || (tib != nullptr && tib->StackBase == nullptr);
 	// Exceptions the emulator never raises on purpose, on its own stacks: reported at once (a
 	// stack overflow may leave no stack for the unhandled-exception filter).
 	const bool fatal = code == StackOverflowCode || code == 0xC0000094u || code == 0xC0000095u ||
-	                   code == 0xC0000096u || code == 0xC000008Cu || code == 0xC0000006u;
+	                   code == 0xC0000096u || code == 0xC000008Cu || code == 0xC0000006u ||
+	                   // A corrupted heap (it never reaches the unhandled-exception filter), an overrun stack
+	                   // buffer raised as an exception, and failures of the exception dispatch itself.
+	                   code == 0xC0000374u || code == 0xC0000409u || code == 0xC0000026u ||
+	                   code == 0xC0000028u || code == 0xC0000029u || code == 0xC0000420u;
 	// The first 4 (a library that handles its own may raise more).
 	if ((guest_stack || fatal) &&
 	    g_first_chance_reports.fetch_add(1, std::memory_order_relaxed) < 4) {
@@ -462,7 +480,30 @@ void ReportFirstChance(uint32_t code, uint64_t address, const uint64_t* paramete
 	}
 }
 
+// From the host fault handler: an access violation or illegal instruction no handler of the
+// emulator resolved (the first 4). If nothing else takes it the process ends; on a thread whose
+// exception dispatch fails that end leaves nothing else in the log.
+void ReportUnresolvedFault(uint32_t code, uint64_t address, const uint64_t* parameters,
+                           uint32_t parameter_count, const void* context) {
+	static std::atomic<uint32_t> reports {0};
+	if (g_installed.load(std::memory_order_acquire) && reports.fetch_add(1, std::memory_order_relaxed) < 4) {
+		Speak("a fault the emulator's fault handler did not resolve", false, code, address, parameters,
+		      parameter_count, static_cast<const CONTEXT*>(context));
+	}
+}
+
 } // namespace Common::LastWords
+
+#if defined(_MSC_VER)
+// In place of the C runtime's own: an overrun stack buffer (the compiler's check at the end of a
+// function) ends the process past every handler, with 0xC0000409 and nothing in the log. The
+// report's stack names the function; the process still ends the same way.
+extern "C" __declspec(noreturn) void __cdecl __report_gsfailure(uintptr_t /*cookie*/) {
+	Common::LastWords::Speak("an overrun stack buffer (the function below this check wrote past one)",
+	                         true, 0, 0, nullptr, 0, nullptr);
+	__fastfail(2); // FAST_FAIL_STACK_COOKIE_CHECK_FAILURE
+}
+#endif
 
 #else
 
@@ -476,6 +517,15 @@ bool Installed() {
 
 void ReportFirstChance(uint32_t /*code*/, uint64_t /*address*/, const uint64_t* /*parameters*/,
                        uint32_t /*parameter_count*/, const void* /*context*/) {}
+
+void ReportUnresolvedFault(uint32_t /*code*/, uint64_t /*address*/, const uint64_t* /*parameters*/,
+                           uint32_t /*parameter_count*/, const void* /*context*/) {}
+
+void SetGuestStack(bool /*guest*/) {}
+
+bool OnGuestStack() {
+	return false;
+}
 
 } // namespace Common::LastWords
 

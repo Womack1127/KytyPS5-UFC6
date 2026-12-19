@@ -1,3 +1,4 @@
+#include "graphics/host_gpu/renderer/forkJoin.h"
 #include "common/assert.h"
 #include "common/common.h"
 #include "common/profiler.h"
@@ -89,8 +90,19 @@ bool CommandBuffer::IsInvalid() const {
 	return m_buffer == nullptr;
 }
 
+void CommandBuffer::LeaveAsyncBundle() const {
+	if (m_async_held) [[unlikely]] {
+		m_context.GetCommandScheduler().CloseAsyncBundle();
+	}
+}
+
 vk::CommandBuffer CommandBuffer::Handle() const {
 	EXIT_IF(IsInvalid());
+	// The fork worker's buffer has nothing pending (CommandScheduler::PrepareForkCommand).
+	if (ForkReadOnly()) [[unlikely]] {
+		return m_buffer;
+	}
+	LeaveAsyncBundle();
 	FlushDeferredThreadCountDispatches(*this);
 	if (m_compute_access_pending) [[unlikely]] {
 		m_compute_access_pending = false;
@@ -107,11 +119,13 @@ vk::CommandBuffer CommandBuffer::Handle() const {
 
 vk::CommandBuffer CommandBuffer::ChainHandle() const {
 	EXIT_IF(IsInvalid() || m_rendering);
+	LeaveAsyncBundle();
 	return m_buffer;
 }
 
 vk::CommandBuffer CommandBuffer::HandleForFullBarrier() const {
 	EXIT_IF(IsInvalid());
+	LeaveAsyncBundle();
 	FlushDeferredThreadCountDispatches(*this);
 	m_compute_access_pending = false;
 	m_indirect_visible       = false;
@@ -235,6 +249,11 @@ void CommandBuffer::BeginRendering(const RenderState& state) const {
 	if (m_rendering && m_render_state == state) {
 		return;
 	}
+	// The fork worker only continues the pass that was open at the fork.
+	if (ForkBail("new pass")) [[unlikely]] {
+		return;
+	}
+	ForkNote("new pass");
 	EXIT_IF(state.width == 0 || state.height == 0 || state.num_layers == 0 ||
 	        state.num_color_attachments > RENDER_COLOR_ATTACHMENTS_MAX);
 	PassCensus::NoteEnd(PassCensus::EndReason::NewTargets);
@@ -294,7 +313,12 @@ void CommandBuffer::BeginRendering(const RenderState& state) const {
 }
 
 void CommandBuffer::EndRendering(std::source_location from) const {
+	if (ForkReadOnly()) [[unlikely]] {
+		(void)ForkBail("pass end");
+		return;
+	}
 	if (m_rendering) {
+		ForkNote("pass end");
 		PassCensus::NoteEnd(PassCensus::EndReason::Other, from); // no-op when the caller gave a reason
 		Handle().endRendering();
 		if (g_render_debug_counters.counting.load(std::memory_order_relaxed)) [[unlikely]] {

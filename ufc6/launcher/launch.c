@@ -109,6 +109,15 @@ const LaunchOpt LOPTS[NLOPTS] = {
     { "lowlat", L"Low latency",
       L"Less controller lag: the game runs at most 2 frames ahead, plus NVIDIA Reflex. May cost a little FPS.",
       NULL, LTAB_GRAPHICS, LK_TOGGLE, 0, 0, 0, 1, 1, 0, { 0 } },
+    { "fastcopy", L"Faster screen copy",
+      L"Each frame reaches the screen about 2.5 ms sooner (less controller lag). In our tests it cost 0 to 0.5 FPS. On AMD it may also lift a 30 FPS lock (untested). Does nothing with Low latency or frame generation on.",
+      NULL, LTAB_GRAPHICS, LK_TOGGLE, 0, 0, 0, 1, 1, 0, { 0 } },
+    { "multithread", L"Multi-thread rendering",
+      L"Two extra CPU threads prepare part of each frame's draws, so the GPU thread does less: more FPS and steadier frames in fights. Turn it off if the game crashes. Needs 6 or more CPU cores (8 or more threads); untested on AMD graphics cards.",
+      L"Performance: High", LTAB_GRAPHICS, LK_TOGGLE, 0, 1, 0, 1, 1, 0, { 0 } },
+    { "fastpoll", L"Faster controller reading",
+      L"The game reads the controller every 2 ms instead of every 8 ms, so a press reaches the game about 3 ms sooner on average (up to 6 ms). Not yet checked by hand for combo and repeat timing. Game version 01.006 only; skipped on other versions.",
+      NULL, LTAB_CONTROLS, LK_TOGGLE, 0, 0, 0, 1, 1, 0, { 0 } },
     { "shadowq", L"Shadow quality",
       L"Quarter renders shadow maps at 1/4 resolution across all presets for higher FPS.",
       L"Performance: High", LTAB_GRAPHICS, LK_SEG, 1, 1, 0, 0, 0, 2, { L"Full", L"Quarter" } },
@@ -198,6 +207,12 @@ const LaunchOpt LOPTS[NLOPTS] = {
     { "diag", L"Diagnostics log",
       L"Log 30-second GPU drain stats and nvidia-smi clocks/temps to _Logs.",
       NULL, LTAB_ADVANCED, LK_TOGGLE, 1, 1, 0, 1, 1, 0, { 0 } },
+    { "crash_report", L"Crash report mode",
+      L"If the game crashes, the log names the exact GPU step. Costs about a third of the FPS in fights: turn it on only to send us a crash log.",
+      NULL, LTAB_ADVANCED, LK_TOGGLE, 1, 0, 0, 1, 1, 0, { 0 } },
+    { "extra_logs", L"Extra logs",
+      L"Writes much more to the play log (frame pacing, each step of a frame, stuck GPU work, FSR and frame generation checks). Turn it on to send us a log of slow motion, flashing or stutter.",
+      NULL, LTAB_ADVANCED, LK_TOGGLE, 1, 0, 0, 1, 1, 0, { 0 } },
     { "async_pipe", L"Async pipelines",
       L"Skip draws whose pipeline is still compiling instead of stalling.",
       L"Performance: High", LTAB_ADVANCED, LK_TOGGLE, 0, 1, 0, 1, 1, 0, { 0 } },
@@ -370,7 +385,7 @@ void LaunchDetectDefaultPaths(LaunchConfig *cfg, int overwriteExisting)
         TrimTrailingSlash(cfg->runDir);
     }
     if (overwriteExisting || !cfg->gameDir[0]) {
-        if (DirExists(L"<game>")) lstrcpynW(cfg->gameDir, L"<game>", MAX_PATH);
+        if (DirExists(L"E:\\Games\\ufc 6 (2)")) lstrcpynW(cfg->gameDir, L"E:\\Games\\ufc 6 (2)", MAX_PATH);
         else _snwprintf(cfg->gameDir, MAX_PATH, L"%s\\Games\\UFC 6", home);
         cfg->gameDir[MAX_PATH - 1] = 0;
         TrimTrailingSlash(cfg->gameDir);
@@ -873,7 +888,8 @@ static int Keep(const char *line, const int *v)
         { "No crowd", LO_CROWD },
         { "Shadows quarter", LO_SHADOWQ },
         { "Unlock all", LO_UNLOCK },
-        { "Skip intro logos", LO_INTRO }
+        { "Skip intro logos", LO_INTRO },
+        { "Faster controller reading", LO_FASTPOLL }
     };
     const char *n = strstr(line, "{\"name\": \"");
     if (!n) return 1;
@@ -929,6 +945,17 @@ static char *BuildPatch(const wchar_t *path, const int *v, int *nmods)
     char *out = BuildPatchFromBuf(in, v, nmods);
     free(in);
     return out;
+}
+
+/* Physical CPU cores (all groups); 0 if Windows cannot tell. */
+static int PhysicalCores(void)
+{
+    DWORD n = 0; GetLogicalProcessorInformationEx(RelationProcessorCore, NULL, &n);
+    BYTE *b = n ? (BYTE *)malloc(n) : NULL; int cores = 0;
+    if (b && GetLogicalProcessorInformationEx(RelationProcessorCore, (PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX)b, &n))
+        for (DWORD o = 0; o < n; o += ((PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX)(b + o))->Size) cores++;
+    free(b);
+    return cores;
 }
 
 /* ---------------------------------------------------------------- command line & summary */
@@ -1082,6 +1109,18 @@ int LaunchStart(const int *v, const LaunchConfig *cfg, wchar_t *msg, int n)
 {
     if (LaunchRunning()) { _snwprintf(msg, n, L"The game is already running."); return 1; }
     if (!CpuHasAvx2()) { _snwprintf(msg, n, L"This CPU does not support AVX2, which the emulator needs (Intel Haswell / AMD Ryzen or newer)."); return 3; }
+    {   /* the engine commits 13824 MB of guest memory up front: with less commit left it can only exit. Warn once per
+           launcher run, then let PLAY through: a system-managed paging file may still grow enough (GM 2026-12-19). */
+        static int warned;
+        MEMORYSTATUSEX ms; ms.dwLength = sizeof ms;
+        if (!warned && GlobalMemoryStatusEx(&ms) && ms.ullAvailPageFile < 14336ull << 20) {
+            warned = 1;
+            _snwprintf(msg, n, L"Only %.1f GB of memory is left for programs (RAM + paging file); the game needs about 14 GB. "
+                       L"Set a custom paging file of at least 16384 MB (Advanced system settings > Performance > Virtual memory; "
+                       L"System managed is often too small) and restart Windows, or click PLAY again to try anyway.", (double)ms.ullAvailPageFile / (1024.0 * 1024.0 * 1024.0));
+            return 6;
+        }
+    }
     LaunchPathStatus pst;
     LaunchValidatePaths(v, cfg, &pst);
     if (!pst.ok) { lstrcpynW(msg, pst.summary, n); return 2; }
@@ -1167,13 +1206,56 @@ int LaunchStart(const int *v, const LaunchConfig *cfg, wchar_t *msg, int n)
         { L"KYTY_DETILE_DIRECT", L"1" }, { L"KYTY_DESC_POOL_PREALLOC", L"1" }, { L"KYTY_LATE_UPLOAD_JOIN", L"1" },
         { L"KYTY_PM4_FAST_REGS", L"2" }, { L"KYTY_DRAW_LEAN", L"2" }, { L"KYTY_COMPUTE_ADOPT_FAST", L"2" },
         { L"KYTY_BIND_PLAN", L"2" }, { L"KYTY_GPU_MARK_SKIP", L"2" }, { L"KYTY_REBIND_TIGHT", L"1" },
-        { L"KYTY_IMAGE_REFRESH_NARROW", L"1" }, { L"KYTY_UNMAP_DRAIN_NEEDED", L"3" }, { L"KYTY_GPU_READ_QUEUE", L"0" },
-        /* read queue off: every slow ray-traced menu had it on (8 starts), none of ~85 with it off; it does not know of writes by address */
+        { L"KYTY_IMAGE_REFRESH_NARROW", L"1" }, { L"KYTY_UNMAP_DRAIN_NEEDED", L"3" }, { L"KYTY_GPU_READ_QUEUE", L"1" },
+        /* 1.3.5: read queue on again. The slow ray-traced menu it caused is repaired (engine 4577a8fe writers by address,
+           5b10e66c published reads no longer in flight); fights 20261215_224225: 57.2-57.7 fps, p99 22.5-23.0 ms
+           against 49-52 fps, p99 26-34 ms with it off. Untested on AMD. */
         { L"KYTY_CORE_KEEP_OTHERS", L"1" },
         /* full graphics cards (8 GB): the buffer cleanup waits for the GPU once in 30 frames, not in every frame */
-        { L"KYTY_GC_DIRTY_INTERVAL", L"30" } };
+        { L"KYTY_GC_DIRTY_INTERVAL", L"30" },
+        /* 1.3.5: the Pro ray-tracing sort holds its pages before it runs, so no sort waits up to 0.5 s for a lost result
+           (the user's two test sessions 2026-12-15, 28 + 13 min: 0 freezes over 150 ms; 25 of 29 older logs had them) */
+        { L"KYTY_SORT_PREFETCH", L"1" },
+        /* 1.3.5: the draw helpers see unchanged guest memory by one counter instead of re-reading it, with a second
+           helper thread on 8+ thread CPUs (fights 2026-12-17, 3 alternating rounds: 53.5 vs 50.7 fps, input delay same) */
+        { L"KYTY_SPEC_BACKING_GEN", L"1" },
+        /* 1.3.5: dispatch look-ahead stops after 8 empty walks (fights 2026-12-18: 48.1 -> 48.7 fps, 1% low 31 -> 34) */
+        { L"KYTY_LOOKAHEAD_EMPTY_STOP", L"1" },
+        /* 1.3.5: WRITE_DATA waits only for overlapping queued copies (fights 2026-12-18: 47.5 -> 48.7 fps, join 13.8 -> 6.4 ms) */
+        { L"KYTY_UPLOAD_JOIN_RANGE", L"1" },
+        /* 1.3.5: texture staging, with the c182 'slotVector is_allocated' exit fixed (stagetex-fix1: 2 of 2 full fights,
+           were 6 of 6 exits) */
+        { L"KYTY_SET_RETICK", L"1" }, { L"KYTY_EMPTY_STAGE_FAST", L"1" }, { L"KYTY_REVALIDATE_EPOCH", L"1" },
+        /* 1.3.5: stencil copies recorded once while clean (base arm of all multi-thread fights 2026-12-18) */
+        { L"KYTY_STENCIL_RECORD_FAST", L"1" } };
     for (int i = 0; i < (int)(sizeof SET / sizeof SET[0]); i++) Env(SET[i][0], SET[i][1]);
+    Env(L"KYTY_SPECULATE_THREADS", GetActiveProcessorCount(ALL_PROCESSOR_GROUPS) >= 8 ? L"2" : NULL);
+    /* 1.3.5 (off): the frame copy to the screen on its own GPU queue, not behind the next frame's work (fights
+       2026-12-18 on c181, 6 rounds: copy done 3.8-4.8 -> 1.3-1.7 ms, fps -0.5 median, lower in 6 of 6) */
+    Env(L"KYTY_PRESENT_OWN_QUEUE", v[LO_FASTCOPY] ? L"1" : NULL);
+    /* low queue priority: no FPS loss with it (fights 2026-12-18: 47.3 -> 48.3 fps, input delay 29.0 -> 28.3 ms) */
+    Env(L"KYTY_PRESENT_QUEUE_PRIORITY", v[LO_FASTCOPY] ? L"0" : NULL);
+    /* 1.3.5: multi-thread draws, a worker records part of a draw run, fed by its own helper (fj3-test9 fights
+       2026-12-18, 3+3: 47.5 -> 51.4 fps, 1% low 30.9 -> 34.2, 0 crashes). Needs 8+ threads. Untested on AMD. */
+    /* 6+ physical cores too (GM 2026-12-19): on 4-core/8-thread CPUs the engine reserves no cores, and the worker,
+       its feed and 2 speculators would share 8 threads with the game; never tested there. */
+    const int mt = v[LO_MULTITHREAD] && GetActiveProcessorCount(ALL_PROCESSOR_GROUPS) >= 8 && PhysicalCores() >= 6;
+    Env(L"KYTY_FORK_DRAWS", mt ? L"3" : NULL);
+    Env(L"KYTY_FORK_FEED", mt ? L"1" : NULL);
     Env(L"KYTY_FSR_VERSION", v[LO_PRO] == 2 && v[LO_FSRVER] ? L"3" : NULL);
+
+    /* The run after a crash (the last engine exit code was not 0; unknown = launcher closed first, not counted) gets
+       crash report mode and extra logs once, so its log names the crash. A clean run turns them off again. */
+    DWORD lastExit = 0;
+    const int afterCrash = RegReadDword(L"launch.last_exit", &lastExit) && lastExit != 0 && lastExit != STILL_ACTIVE;
+    /* Extra logs (any card, off): pacing every 120 flips, latency stages and stalled GPU queues every 5 s, AMD's own
+       error checks in FSR and frame generation, the address of a lost device. */
+    static const wchar_t *const EXTRA_LOG[] = { L"KYTY_DEBUG_PACING", L"KYTY_DEBUG_LATENCY", L"KYTY_DEBUG_QUEUES", L"KYTY_FSR_LOG",
+                                                L"KYTY_FRAMEGEN_LOG", L"KYTY_DEBUG_DEVICE_FAULT_LITE" };
+    for (int i = 0; i < (int)(sizeof EXTRA_LOG / sizeof EXTRA_LOG[0]); i++) Env(EXTRA_LOG[i], v[LO_EXTRALOG] || afterCrash ? L"1" : NULL);
+    /* Crash report mode (any card): the lost device names its draw or dispatch; a marker per draw, about 13% FPS in replays
+       (34.8 / 36.7 against 41.7 / 40.4 fps). */
+    Env(L"KYTY_DEBUG_GPU_CHECKPOINTS", v[LO_CRASHREP] || afterCrash ? L"1" : NULL);
 
     /* Test hook for switch bisects: <runDir>\launcher-env.txt, one KYTY_NAME=value per line (# = comment,
        empty value = unset), applied after everything above. */
@@ -1232,7 +1314,8 @@ int LaunchStart(const int *v, const LaunchConfig *cfg, wchar_t *msg, int n)
         } else if (job) CloseHandle(job);
     }
     CloseHandle(CreateThread(NULL, 0, Watch, NULL, 0, NULL));
-    _snwprintf(msg, n, L"Started %s with %d patches. Log: _Logs\\%s_play.log", exe, nmods, stamp);
+    _snwprintf(msg, n, L"Started %s with %d patches. Log: _Logs\\%s_play.log%s", exe, nmods, stamp,
+               afterCrash ? L". The last run crashed: crash report mode and extra logs are on for this run" : L"");
     return 0;
 }
 
@@ -1928,7 +2011,7 @@ int LaunchSelfTest(void)
 
     /* 4. Command-line builder verifies all new emulator flags */
     LaunchConfig cfg; ZeroMemory(&cfg, sizeof cfg);
-    wcscpy(cfg.runDir, L"C:\\kyty\\run"); wcscpy(cfg.gameDir, L"<games>\\UFC6");
+    wcscpy(cfg.runDir, L"C:\\kyty\\run"); wcscpy(cfg.gameDir, L"E:\\Games\\UFC6");
     wcscpy(cfg.userName, L"Champ01");
     for (int i = 0; i < NLOPTS; i++) tv[i] = LOPTS[i].def;
     tv[LO_WINDOW] = 1; tv[LO_WINSIZE] = 3; tv[LO_PRESENT] = 1; tv[LO_HDR] = 1; tv[LO_GPU] = 2;
@@ -1965,6 +2048,11 @@ int LaunchSelfTest(void)
     if (strcmp(LOPTS[LO_ONLINE].id, "online") || LOPTS[LO_ONLINE].def != 0) return 9040;   /* Online mode starts off */
     if (strcmp(LOPTS[LO_TWO_PLAYERS].id, "two_players") || LOPTS[LO_TWO_PLAYERS].def != 0 || LOPTS[LO_TWO_PLAYERS].tab != LTAB_CONTROLS) return 9046;
     if (strcmp(LOPTS[LO_FSRVER].id, "fsr_ver") || LOPTS[LO_FSRVER].def != 0 || LOPTS[LO_FSRVER].nvals != 2) return 9047;
+    if (strcmp(LOPTS[LO_CRASHREP].id, "crash_report") || LOPTS[LO_CRASHREP].def != 0 || LOPTS[LO_CRASHREP].tab != LTAB_ADVANCED) return 9048;   /* costs FPS: off */
+    if (strcmp(LOPTS[LO_FASTPOLL].id, "fastpoll") || LOPTS[LO_FASTPOLL].def != 0) return 9093;
+    if (strcmp(LOPTS[LO_MULTITHREAD].id, "multithread") || LOPTS[LO_MULTITHREAD].def != 1) return 9092;
+    if (strcmp(LOPTS[LO_FASTCOPY].id, "fastcopy") || LOPTS[LO_FASTCOPY].def != 0 || LOPTS[LO_FASTCOPY].sure != 0) return 9091;   /* costs FPS: off, Experimental */
+    if (strcmp(LOPTS[LO_EXTRALOG].id, "extra_logs") || LOPTS[LO_EXTRALOG].def != 0 || LOPTS[LO_EXTRALOG].tab != LTAB_ADVANCED) return 9090;   /* heavier logs: off */
     {   /* a crashed engine's CPU sets are taken back, others stay; this process plays the other program */
         wchar_t tmp[MAX_PATH], file[MAX_PATH]; ULONG sz = 0, ids[2], got[8], cnt = 0;
         GetSystemCpuSetInformation(NULL, 0, &sz, GetCurrentProcess(), 0);
@@ -1987,9 +2075,13 @@ int LaunchSelfTest(void)
         LaunchConfig xcfg; ZeroMemory(&xcfg, sizeof xcfg);
         wcscpy(xcfg.runDir, L"C:\\Users\\Demo\\kyty-ufc6\\run");
         LaunchDetectDefaultPaths(&xcfg, 0);
+#ifdef UFC6_PUBLIC
+        if (xcfg.x20Dir[0]) return 9017;   /* the public build has no X20 support: the folder stays empty (LaunchDetectDefaultPaths) */
+#else
         if (wcscmp(xcfg.x20Dir, L"C:\\Users\\Demo\\kyty-ufc6")) return 9017;
+#endif
         wchar_t xcmd[1024];
-        BuildX20CommandLine(xcfg.x20Dir, L"Local\\UFC6-Cheats-x20-stop-1", xcmd, 1024);
+        BuildX20CommandLine(L"C:\\Users\\Demo\\kyty-ufc6", L"Local\\UFC6-Cheats-x20-stop-1", xcmd, 1024);
         if (!wcsstr(xcmd, L"\"C:\\Users\\Demo\\kyty-ufc6\\.venv\\Scripts\\python.exe\" -m x20_daemon --config \"C:\\Users\\Demo\\kyty-ufc6\\config.json\" --stop-event Local\\UFC6-Cheats-x20-stop-1"))
             return 9018;
     }

@@ -1,6 +1,9 @@
 #include "graphics/shader/recompiler/backend/spirv/spirvEmitterInstructions.h"
 
+#include <algorithm>
 #include <array>
+#include <bit>
+#include <cmath>
 
 namespace Libs::Graphics::ShaderRecompiler::Spirv::Emitter {
 namespace {
@@ -213,7 +216,34 @@ uint32_t EmitFPMad32(EmitterState& state, uint32_t a, uint32_t b, uint32_t c) {
 	return sum;
 }
 
-uint32_t EmitFPMedTri32(EmitterState& state, uint32_t a, uint32_t b, uint32_t c) {
+uint32_t EmitFPMedTri32(ValueEmitContext& ctx, const IR::Inst& inst) {
+	auto&      state = ctx.state;
+	const auto a     = ctx.Arg(inst, 0);
+	const auto b     = ctx.Arg(inst, 1);
+	const auto c     = ctx.Arg(inst, 2);
+	if (state.relaxed_float) {
+		// Between two constants: a clamp. A NaN value gives the lower one, as the guest's minimum
+		// of the other two does.
+		for (size_t value = 0; value < 3; value++) {
+			const auto x = inst.Arg((value + 1) % 3);
+			const auto y = inst.Arg((value + 2) % 3);
+			if (!x.IsImmediate() || !y.IsImmediate() || std::isnan(x.F32Value()) ||
+			    std::isnan(y.F32Value())) {
+				continue;
+			}
+			const auto low  = std::bit_cast<uint32_t>(std::min(x.F32Value(), y.F32Value()));
+			const auto high = std::bit_cast<uint32_t>(std::max(x.F32Value(), y.F32Value()));
+			const auto id   = value == 0 ? a : value == 1 ? b : c;
+			return EmitMinMaxF32Value(state,
+			                          EmitMinMaxF32Value(state, id, ConstantF32(state, low), true),
+			                          ConstantF32(state, high), false);
+		}
+		// The smallest of the pairs' maxima; a NaN gives the minimum of the other two.
+		const auto ab = EmitMinMaxF32Value(state, a, b, true);
+		const auto bc = EmitMinMaxF32Value(state, b, c, true);
+		const auto ac = EmitMinMaxF32Value(state, a, c, true);
+		return EmitMinMaxF32Value(state, EmitMinMaxF32Value(state, ab, bc, false), ac, false);
+	}
 	const auto min_ab   = EmitMinMaxF32Value(state, a, b, false);
 	const auto min3     = EmitMinMaxF32Value(state, min_ab, c, false);
 	const auto max_ab   = EmitMinMaxF32Value(state, a, b, true);
@@ -442,6 +472,11 @@ uint32_t EmitFPSaturateF16x2(EmitterState& state, uint32_t value) {
 
 uint32_t EmitFPSaturate32(EmitterState& state, uint32_t arg0) {
 	const auto zero = ConstantF32(state, 0);
+	if (state.relaxed_float) {
+		// NClamp gives 0 for NaN.
+		return EmitExt(state, TypeF32(state), GLSLstd450NClamp,
+		               {arg0, zero, ConstantF32(state, 0x3f800000u)});
+	}
 	const auto clamped = EmitExt(state, TypeF32(state), GLSLstd450FClamp,
 	                             {arg0, zero, ConstantF32(state, 0x3f800000u)});
 	// The accepted VS/PS register contract requires DX10_CLAMP=1 (shader.cpp).

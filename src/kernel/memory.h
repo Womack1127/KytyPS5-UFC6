@@ -135,6 +135,8 @@ int AllocateDirectMemory(int64_t search_start, int64_t search_end, size_t size, 
                          int memory_type, int64_t* phys_addr_out, bool automatic = false);
 int MapAutomaticMemory(uint64_t vaddr, size_t size, int type, int prot);
 bool                   TryWriteBacking(uint64_t vaddr, const void* data, uint64_t size);
+// How many TryWriteBacking calls have finished (acquire): unchanged = no host write since.
+uint64_t               BackingWriteGeneration() noexcept;
 bool                   TryReadBacking(uint64_t vaddr, void* data, uint64_t size);
 // Debug: the guest addresses mapping the same direct memory as [vaddr, +size) ("phys=... va=...").
 std::string            DebugDescribeAliases(uint64_t vaddr, uint64_t size);

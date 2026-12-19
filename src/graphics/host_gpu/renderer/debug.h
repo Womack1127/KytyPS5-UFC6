@@ -327,6 +327,7 @@ private:
 };
 inline thread_local DrawPhaseTimer g_draw_phases;
 
+
 // With KYTY_DEBUG_DRAW_PHASES: the render thread's time in each PM4 packet's handler, by opcode,
 // and in ProcessPm4 between handlers, printed as a "pm4-ops" line after each draw-phases line.
 // Draw handlers include their draw phases; the rest is the time no draw phase covers.

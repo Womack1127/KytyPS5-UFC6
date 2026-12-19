@@ -49,6 +49,8 @@ void CommitRecordedCall(void (*run)(VkCommandBuffer buffer, const uint8_t* paylo
 enum class AsyncUse : uint8_t { Read, Write, Bind, Image, Unknown };
 inline void (*g_async_observer)(VkCommandBuffer buffer, AsyncUse use, VkBuffer target,
                                 VkDeviceSize offset, VkDeviceSize size) = nullptr;
+// For the log: which command the observer could not decode.
+inline thread_local const char* t_async_command = "";
 
 // An ordered stream of recorded Vulkan calls and other work, from the thread that routed it last
 // to one consumer. At most four exist at a time.
@@ -74,8 +76,33 @@ public:
 	struct Slot;
 
 private:
+	friend class CommandCapture;
 	Slot* m_slot = nullptr;
 	Impl* m_impl = nullptr;
+};
+
+// KYTY_FORK_DRAWS: a private stream of one thread's recorded commands, run later by a routed
+// stream's consumer at the place they are spliced in. Needs deferred recording.
+class CommandCapture {
+public:
+	CommandCapture();
+	~CommandCapture();
+	KYTY_CLASS_NO_COPY(CommandCapture);
+
+	// The capturing thread: from now on its commands into `buffer` and its descriptor updates go
+	// into the capture; End stops that. A command without a copying hook ends the program.
+	void Begin(VkCommandBuffer buffer);
+	void End();
+	// The capturing thread (or another while that one is parked): the position after the last
+	// captured command, and dropping everything captured after a position.
+	[[nodiscard]] uint64_t Mark() const;
+	void                   Rollback(uint64_t mark);
+	// The owner of `stream`, while the capturing thread is parked: appends a call to `stream` that
+	// runs the captured commands [from, to) in order. Spliced ranges must be consecutive.
+	void Splice(CommandStream& stream, uint64_t from, uint64_t to);
+
+private:
+	CommandStream::Impl* m_impl = nullptr;
 };
 
 } // namespace Libs::Graphics

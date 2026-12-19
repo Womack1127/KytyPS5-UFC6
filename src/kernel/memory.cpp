@@ -1031,9 +1031,21 @@ static uint64_t FindGuestFreeRange(uint64_t search_addr, uint64_t size, uint64_t
 	return addr;
 }
 
+// Counts host writes into guest memory (GPU results published by downloads and readbacks, the
+// command processor's own label writes): a draw speculation whose reads came after the last one
+// read what guest memory holds now, as far as anything but the guest CPU goes (see
+// DrawSpeculator::ReadsCurrent). Bumped after the bytes are written.
+static std::atomic<uint64_t> g_backing_writes {0};
+
+uint64_t BackingWriteGeneration() noexcept {
+	return g_backing_writes.load(std::memory_order_acquire);
+}
+
 bool TryWriteBacking(uint64_t vaddr, const void* data, uint64_t size) {
-	return g_guest_address_space != nullptr &&
-	       g_guest_address_space->TryWriteBacking(vaddr, data, size);
+	const bool written = g_guest_address_space != nullptr &&
+	                     g_guest_address_space->TryWriteBacking(vaddr, data, size);
+	g_backing_writes.fetch_add(1, std::memory_order_acq_rel);
+	return written;
 }
 
 // Debug: the other guest addresses that map the same direct (physical) memory as [vaddr, +size)

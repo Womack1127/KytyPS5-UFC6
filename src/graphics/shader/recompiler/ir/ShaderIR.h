@@ -895,7 +895,9 @@ struct ResourcePlan {
 		// ResolveInvariantPhi depends only on the immutable plan, so per-draw evaluation reuses it.
 		std::unordered_map<const Inst*, Value>        invariant_phis;
 	};
-	static constexpr uint32_t ScratchSlots = 4;
+	// 0 GPU thread, 1..3 speculation workers, 3..4 the fork worker's feed (KYTY_FORK_FEED), 5 the
+	// fork worker.
+	static constexpr uint32_t ScratchSlots = 8;
 	mutable std::array<Scratch, ScratchSlots> scratch;
 	[[nodiscard]] Scratch& ThreadScratch() const;
 };

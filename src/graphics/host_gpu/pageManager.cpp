@@ -222,6 +222,10 @@ void PageManager::RunDeferredProtects() noexcept {
 	RunDeferredLocked();
 }
 
+bool PageManager::HasDeferredProtects() noexcept {
+	return g_deferred_count.load(std::memory_order_acquire) != 0;
+}
+
 PageManager::ProtectStats PageManager::TakeProtectStats() noexcept {
 	return std::exchange(t_protect_stats, {});
 }

@@ -1,3 +1,4 @@
+#include "graphics/host_gpu/renderer/forkJoin.h"
 #include "graphics/host_gpu/renderer/passCensus.h"
 #include "graphics/host_gpu/renderer/image/image.h"
 
@@ -316,6 +317,19 @@ Image::Barriers Image::GetBarriers(vk::ImageLayout                      destinat
 	              range->base_layer != 0 || range->layer_count != info.resources.layers);
 	const bool has_subresource_states = !subresource_states.empty();
 
+	// (In an async buffer TransitSlow judges by the barriers themselves.)
+	if (HairQueueMode() != HairQueue::Off && !m_scheduler.RecordingAsync()) [[unlikely]] {
+		// Here because uploads and downloads come without Transit. Reading on in the same layout
+		// leaves the async queue's reads alone.
+		constexpr auto writes = vk::AccessFlagBits2::eShaderWrite | vk::AccessFlagBits2::eShaderStorageWrite |
+		                        vk::AccessFlagBits2::eMemoryWrite | vk::AccessFlagBits2::eTransferWrite |
+		                        vk::AccessFlagBits2::eColorAttachmentWrite |
+		                        vk::AccessFlagBits2::eDepthStencilAttachmentWrite;
+		m_scheduler.AsyncCheckImage(backing.image, static_cast<bool>(destination_access & writes) ||
+		                                               has_subresource_states ||
+		                                               state.layout != destination_layout);
+	}
+
 	Barriers barriers;
 	if (partial || has_subresource_states) {
 		if (!has_subresource_states) {
@@ -497,6 +511,7 @@ static void ZeroNewImage(vk::Image image, const ImageInfo& info, vk::CommandBuff
 void Image::TransitSlow(vk::ImageLayout destination_layout, vk::AccessFlags2 destination_access,
                         std::optional<ImageSubresourceRange> range, vk::CommandBuffer command_buffer,
                         bool zero_new) {
+	ForkGuard("image layout");
 	NoteNullImage(*this, "transit");
 	if (backing.state.layout == vk::ImageLayout::eUndefined && backing.subresource_states.empty() &&
 	    destination_layout != vk::ImageLayout::eUndefined &&
@@ -528,6 +543,9 @@ void Image::TransitSlow(vk::ImageLayout destination_layout, vk::AccessFlags2 des
 	const auto old_state = backing.state;
 	const auto barriers =
 	    GetBarriers(destination_layout, destination_access, destination_stage, range);
+	if (m_scheduler.RecordingAsync()) [[unlikely]] {
+		m_scheduler.AsyncCheckImage(backing.image, !barriers.empty());
+	}
 	if (barriers.empty()) {
 		return;
 	}

@@ -1,3 +1,4 @@
+#include "graphics/host_gpu/renderer/forkJoin.h"
 #include "common/assert.h"
 #include "common/common.h"
 #include "common/debugCounters.h"
@@ -803,6 +804,10 @@ struct Presenter::Impl {
 	    : renderer(*owner.render_context), window(owner), swapchain(owner),
 	      present_scheduler(renderer, owner.graphic_ctx), frames(owner, present_scheduler) {
 		EXIT_IF(owner.render_context == nullptr);
+		if (owner.graphic_ctx.present_queue) {
+			present_scheduler.UseQueue(owner.graphic_ctx.present_queue,
+			                           &owner.graphic_ctx.present_queue_mutex);
+		}
 		swapchain.Create();
 		frames.Initialize(swapchain.ImageCount(), swapchain.Format());
 	}
@@ -1071,6 +1076,10 @@ void Swapchain::Destroy() {
 		Common::LockGuard queue_lock(graphics.queue_mutex);
 		RequireVulkanSuccess(graphics.queue.waitIdle(), "wait for swapchain queue");
 	}
+	if (graphics.present_queue) {
+		Common::LockGuard queue_lock(graphics.present_queue_mutex);
+		RequireVulkanSuccess(graphics.present_queue.waitIdle(), "wait for present queue");
+	}
 	if (m_system_overlay != nullptr) {
 		m_system_overlay->ReleaseVulkan();
 	}
@@ -1083,7 +1092,6 @@ void Swapchain::Destroy() {
 	m_overlay_descriptors = nullptr;
 	m_overlay_sampler     = nullptr;
 	m_filter.Release(graphics.device);
-	ReleaseFgUiImage();
 	ReleaseShotBuffer();
 	m_transfer_src = false;
 
@@ -1111,6 +1119,9 @@ void Swapchain::Destroy() {
 			graphics.device.destroySwapchainKHR(m_handle, nullptr);
 		}
 	}
+	// After FrameGen::DestroySwapchain, which waits for AMD's presents on their own queue: they read
+	// this UI image (1.3.5, AMD frame-generation crash, hole 2: it was freed before that wait).
+	ReleaseFgUiImage();
 
 	m_fg_active          = false;
 	m_dlssg_active       = false;
@@ -1735,6 +1746,14 @@ uint64_t Swapchain::Submit(CommandScheduler& scheduler) {
 	submit.AddWait(m_image_acquired[m_frame_index], 1, vk::PipelineStageFlagBits::eTransfer);
 	DrainStats::TraceQueue("swap-submit(waits acquire)", m_frame_index, m_image_index);
 	submit.AddSignal(m_render_complete[m_image_index]);
+	if (m_window.graphic_ctx.present_queue) {
+		// KYTY_PRESENT_OWN_QUEUE: the frames were written on the game queue, and a flip is presented
+		// only once its tick completed; waiting for the completed value makes those writes visible here.
+		auto& game = scheduler.Context().GetCommandScheduler().GetMasterSemaphore();
+		if (const uint64_t done = game.KnownGpuTick(); done != 0) {
+			submit.AddWait(game.Handle(), done);
+		}
+	}
 	const auto tick                       = scheduler.Submit(submit);
 	m_image_acquired_ticks[m_frame_index] = tick;
 	return tick;
@@ -1789,9 +1808,11 @@ Swapchain::Status Swapchain::Present(bool new_frame) {
 		present.waitSemaphoreCount = 1;
 		DrainStats::ReasonScope reason(DrainStats::Reason::PresentFrame);
 		DrainStats::WaitTimer   held(DrainStats::Kind::Submit);
-		Common::LockGuard       lock(m_window.graphic_ctx.queue_mutex);
+		auto& graphics = m_window.graphic_ctx;
+		Common::LockGuard       lock(graphics.present_queue ? graphics.present_queue_mutex
+		                                                    : graphics.queue_mutex);
 		DrainStats::TraceQueue("present", m_image_index);
-		result = m_window.graphic_ctx.queue.presentKHR(&present);
+		result         = (graphics.present_queue ? graphics.present_queue : graphics.queue).presentKHR(&present);
 		DrainStats::TraceQueue("presented", m_image_index, static_cast<uint64_t>(static_cast<int64_t>(result)));
 	}
 	switch (result) {
@@ -1827,6 +1848,8 @@ Presenter::Frame& Presenter::PrepareFrame(CommandBuffer& buffer, const ImageInfo
 	auto* frame = m_impl->frames.Acquire({info.extent.width, info.extent.height}, frame_format);
 	frame->hdr   = hdr;
 	frame->blank = false;
+	// (Counted while it waits and holds: KYTY_FORK_DRAWS opens no window meanwhile.)
+	const RenderLockWaiter render_lock_waiter;
 	Common::LockGuard render_lock(m_impl->renderer.GetMutex());
 	auto&             image = m_impl->ResolveSurface(info);
 	if (image.backing.format == vk::Format::eUndefined) {
@@ -1845,6 +1868,8 @@ Presenter::Frame& Presenter::PrepareBlankFrame(uint32_t width, uint32_t height, 
 	auto*             frame  = m_impl->frames.Acquire({width, height}, format);
 	frame->hdr   = false;
 	frame->blank = true;
+	// (Counted while it waits and holds: KYTY_FORK_DRAWS opens no window meanwhile.)
+	const RenderLockWaiter render_lock_waiter;
 	Common::LockGuard render_lock(m_impl->renderer.GetMutex());
 	frame->Configure(m_impl->window.graphic_ctx, {width, height}, format);
 	vk::ClearColorValue clear {};
@@ -1979,6 +2004,8 @@ void Presenter::Impl::Present(bool new_frame) {
 		}
 		uint64_t shot_tick = 0;
 		{
+			// (Counted while it waits and holds: KYTY_FORK_DRAWS opens no window meanwhile.)
+			const RenderLockWaiter render_lock_waiter;
 			Common::LockGuard render_lock(renderer.GetMutex());
 			auto&             command = present_scheduler.BeginCommand();
 			const bool        draw_system_overlay =

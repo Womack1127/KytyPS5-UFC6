@@ -71,6 +71,7 @@ std::atomic<uint64_t>       g_eop_matched {0};
 std::atomic<uint64_t>       g_eop_mismatched {0};
 std::atomic<uint64_t>       g_first_drift {UINT64_MAX};
 std::atomic<bool>           g_gpu_waiting {false};
+std::array<std::atomic<uint64_t>, 256> g_blocked_waits {};
 std::vector<EopRecord>      g_expected_eops;
 // Per address, the capture's writes to it in order and how many the replay has made: queues interleave
 // their writes differently every run, so only the order at one address is comparable.
@@ -458,6 +459,10 @@ uint32_t MatchJournalShadersInPages(RenderContext* ctx, const std::vector<Snapsh
 
 void Install(RenderContext* context) noexcept {
 	g_context.store(context, std::memory_order_release);
+}
+
+void NoteBlockedWait(uint32_t queue, uint64_t address) noexcept {
+	g_blocked_waits[queue % g_blocked_waits.size()].store(address, std::memory_order_release);
 }
 
 void SetGpuWaiting(bool waiting) noexcept {
@@ -867,6 +872,51 @@ void Run(const std::filesystem::path& dir, uint32_t max_frames, uint32_t warmup_
 		bool stalled = false; // debug: this event went ahead before the GPU reached its recorded progress
 		if (eh.gpu_progress > 0) {
 			stalled = !WaitForGpuProgress(eh.gpu_progress, timeouts);
+			// The recording stores pages when it finds them written, later than the game wrote them:
+			// a GPU wait inside the gap blocks on a page of this very event. Writing the whole event
+			// now would change data the GPU still reads (menu recording 20261213: device loss), so
+			// only the page waited for goes early.
+			std::vector<uint64_t> early;
+			while (stalled && static_cast<EventType>(eh.type) == EventType::CpuWritePages) {
+				bool wrote = false;
+				for (auto& wait: g_blocked_waits) {
+					const auto vpage = wait.load(std::memory_order_acquire) & ~uint64_t {kPageSize - 1};
+					if (vpage == 0 || std::find(early.begin(), early.end(), vpage) != early.end()) {
+						continue;
+					}
+					early.push_back(vpage);
+					for (size_t i = 0; i < eh.payload_bytes / sizeof(CpuWritePageEntry); i++) {
+						CpuWritePageEntry e {};
+						std::memcpy(&e, payload + i * sizeof(e), sizeof(e));
+						if (e.vaddr != vpage) {
+							continue;
+						}
+						const uint8_t* ptr = kZeroPage;
+						if (e.page_id != kZeroPageId && e.page_id < page_offsets.size() &&
+						    page_offsets[e.page_id] != UINT64_MAX) {
+							ptr = page_store.GetPage(page_offsets[e.page_id], scratch);
+						}
+						if (ptr != nullptr) {
+							(void)ctx->InvalidateMemory(vpage, kPageSize);
+							LibKernel::Memory::WriteBacking(vpage, ptr, kPageSize);
+							wrote = true;
+							std::printf("frame-replay: early page seq=%" PRIu64 " 0x%" PRIx64 " eop=%" PRIu64 "\n", eh.seq,
+							            vpage, g_gpu_progress.load(std::memory_order_acquire));
+						}
+						break;
+					}
+				}
+				if (!wrote) {
+					for (uint32_t q = 0; q < g_blocked_waits.size(); q++) {
+						if (const auto at = g_blocked_waits[q].load(std::memory_order_acquire); at != 0) {
+							std::printf("frame-replay: queue %u waits at 0x%" PRIx64 ", not in seq=%" PRIu64 "\n", q, at, eh.seq);
+						}
+					}
+					break;
+				}
+				gpu.WakeBlockedForReplay();
+				stalled = !WaitForGpuProgress(eh.gpu_progress, timeouts);
+			}
 			if (stalled) {
 				std::printf("frame-replay: stall #%" PRIu64 " frame=%u seq=%" PRIu64 " type=%u target_eop=%" PRIu64
 				            " eop=%" PRIu64 " payload=%u\n",

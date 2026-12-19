@@ -499,7 +499,10 @@ static vk::Device VulkanCreateDevice(GraphicContext& graphics, vk::SurfaceKHR su
 	// either the switch stays off.
 	static constexpr std::array<float, 3> async_priorities {1.0f, 1.0f, 1.0f};
 	graphics.async_family = static_cast<uint32_t>(-1);
-	if (const char* async = KYTY_GETENV("KYTY_ASYNC_QUEUE"); async != nullptr && async[0] != '0') {
+	// KYTY_HAIR_QUEUE needs the same queues, except for its dry run.
+	const char* async      = KYTY_GETENV("KYTY_ASYNC_QUEUE");
+	const bool  hair_queue = HairQueueMode() == HairQueue::Join || HairQueueMode() == HairQueue::On;
+	if ((async != nullptr && async[0] != '0' && HairQueueMode() == HairQueue::Off) || hair_queue) {
 		uint32_t family_count = 0;
 		physical_device.getQueueFamilyProperties(&family_count, nullptr);
 		std::vector<vk::QueueFamilyProperties> families(family_count);
@@ -517,7 +520,7 @@ static vk::Device VulkanCreateDevice(GraphicContext& graphics, vk::SurfaceKHR su
 				break;
 			}
 		}
-		if (graphics.async_family == static_cast<uint32_t>(-1) &&
+		if (graphics.async_family == static_cast<uint32_t>(-1) && !hair_queue &&
 		    families[queue_family].queueCount >= 3) {
 			graphics.async_family                  = queue_family;
 			queue_create_infos[0].queueCount       = 3;
@@ -732,6 +735,43 @@ static vk::Device VulkanCreateDevice(GraphicContext& graphics, vk::SurfaceKHR su
 			            "(game + present + acquire)\n");
 			std::fflush(stdout);
 		}
+	}
+
+	// KYTY_PRESENT_OWN_QUEUE=1: one more queue of the graphics family for the presenter's copy and
+	// vkQueuePresentKHR. On the game queue that copy runs only after the next frame's work already
+	// queued there (the GPU's backlog, ~5-7 ms in fights). Not with frame generation (own queues),
+	// and only if the family has a free queue (NVIDIA: 16; AMD 26.11 drivers: several; a driver
+	// with one stays off). The queue has its own lock, so a blocking present (AMD: Fifo) no longer
+	// holds up game submits. KYTY_PRESENT_QUEUE_PRIORITY=<0..1>: its priority (game queue 1.0).
+	graphics.present_queue_index = 0;
+	if (const char* own = KYTY_GETENV("KYTY_PRESENT_OWN_QUEUE");
+	    own != nullptr && own[0] != '\0' && own[0] != '0') {
+		static std::array<float, 8> present_priorities {1.0f, 1.0f, 1.0f, 1.0f,
+		                                                1.0f, 1.0f, 1.0f, 1.0f};
+		float present_priority = 1.0f;
+		if (const char* p = KYTY_GETENV("KYTY_PRESENT_QUEUE_PRIORITY"); p != nullptr && p[0] != '\0') {
+			present_priority = std::clamp(static_cast<float>(std::atof(p)), 0.0f, 1.0f);
+		}
+		uint32_t family_count = 0;
+		physical_device.getQueueFamilyProperties(&family_count, nullptr);
+		std::vector<vk::QueueFamilyProperties> families(family_count);
+		physical_device.getQueueFamilyProperties(&family_count, families.data());
+		auto& game = queue_create_infos[0];
+		if (Dlssg::Loaded() || FrameGen::Loaded()) {
+			std::printf("present queue: off (frame generation presents on its own queues)\n");
+		} else if (game.queueCount < families[queue_family].queueCount &&
+		           game.queueCount < present_priorities.size()) {
+			graphics.present_queue_index = game.queueCount;
+			present_priorities[graphics.present_queue_index] = present_priority;
+			game.queueCount++;
+			game.pQueuePriorities = present_priorities.data();
+			std::printf("present queue: family %u queue %u (of %u, priority %.2f, own lock)\n",
+			            queue_family, graphics.present_queue_index,
+			            families[queue_family].queueCount, present_priority);
+		} else {
+			std::printf("present queue: off, family %u has no free queue\n", queue_family);
+		}
+		std::fflush(stdout);
 	}
 
 	vk::PhysicalDeviceColorWriteEnableFeaturesEXT color_write_ext {};
@@ -2099,6 +2139,11 @@ void WindowContext::CreateVulkan() {
 	VULKAN_HPP_DEFAULT_DISPATCHER.init(graphic_ctx.device);
 	graphic_ctx.device.getQueue(graphic_ctx.queue_family, 0, &graphic_ctx.queue);
 	EXIT_IF(graphic_ctx.queue == nullptr);
+	if (graphic_ctx.present_queue_index != 0) {
+		graphic_ctx.device.getQueue(graphic_ctx.queue_family, graphic_ctx.present_queue_index,
+		                            &graphic_ctx.present_queue);
+		EXIT_IF(graphic_ctx.present_queue == nullptr);
+	}
 	Dlss::Init(graphic_ctx, VULKAN_HPP_DEFAULT_DISPATCHER.vkGetInstanceProcAddr,
 	           VULKAN_HPP_DEFAULT_DISPATCHER.vkGetDeviceProcAddr);
 	// Streamline finds the game window through the surface it created, and its surface hook works
@@ -2140,6 +2185,7 @@ void WindowContext::CreateVulkan() {
 		EXIT_IF(graphic_ctx.async_queue == nullptr || graphic_ctx.join_queue == nullptr);
 		if (family != graphic_ctx.queue_family) {
 			graphic_ctx.shared_queue_families[graphic_ctx.shared_family_count++] = family;
+			graphic_ctx.share_images = HairQueueMode() != HairQueue::Off;
 		}
 	}
 
@@ -2188,6 +2234,7 @@ WindowContext::~WindowContext() {
 		graphic_ctx.device.destroy(nullptr);
 		graphic_ctx.device = nullptr;
 		graphic_ctx.queue  = nullptr;
+		graphic_ctx.present_queue = nullptr;
 	}
 	if (surface != nullptr) {
 		graphic_ctx.instance.destroySurfaceKHR(surface, nullptr);

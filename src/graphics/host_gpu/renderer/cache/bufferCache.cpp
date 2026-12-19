@@ -1,3 +1,4 @@
+#include "graphics/host_gpu/renderer/forkJoin.h"
 #include "graphics/host_gpu/renderer/hitStats.h"
 #include "graphics/host_gpu/renderer/passCensus.h"
 #include "graphics/host_gpu/renderer/cache/bufferCache.h"
@@ -384,6 +385,14 @@ void BufferCache::ChangeRegister(BufferId id) {
 }
 
 void BufferCache::TouchBuffer(const Buffer& buffer) {
+	// The fork worker does not age buffers: the GPU thread does at the join (ApplyForkTouches).
+	if (ForkReadOnly()) [[unlikely]] {
+		auto& touched = t_fork->touched_buffers;
+		if (touched.empty() || touched.back() != &buffer) {
+			touched.push_back(&buffer);
+		}
+		return;
+	}
 	// Draws touch the same buffers many times per GC tick: the LRU holds this tick already.
 	if (!buffer.is_deleted && buffer.lru_tick != m_gc_tick) {
 		buffer.lru_tick = m_gc_tick;
@@ -476,6 +485,7 @@ void BufferCache::DescribeDeviceAddress(uint64_t address) const {
 }
 
 void BufferCache::DeleteBuffer(BufferId id) {
+	ForkGuard("buffer delete");
 	if (IsBufferInvalid(id)) {
 		return;
 	}
@@ -539,6 +549,8 @@ void BufferCache::DeleteBuffer(BufferId id) {
 }
 
 bool BufferCache::DownloadBufferMemory(Buffer& buffer, uint64_t vaddr, uint64_t size) {
+	// (The fork worker reads the written ranges and the tracker: it stops first.)
+	ForkNote("readback");
 	std::vector<vk::BufferCopy>                copies;
 	std::vector<std::pair<uint64_t, uint64_t>> pages;
 	uint64_t                                   total_size     = 0;
@@ -1063,7 +1075,7 @@ struct BufferCache::QueuedReadback {
 	uint64_t                                   total_size     = 0;
 	uint64_t                                   wait_tick      = 0;
 	uint64_t                                   queue_value    = 0;
-	bool                                       published      = false;
+	std::atomic<bool>                          published      = false; // Set by any thread.
 	std::mutex                                 mutex;
 };
 
@@ -1097,6 +1109,8 @@ struct GpuReadQueueStats {
 	uint32_t skip_inflight   = 0;
 	uint32_t skip_backing    = 0;
 	uint32_t verify_mismatch = 0;
+	uint32_t address_writes  = 0;
+	uint32_t by_address      = 0;
 	uint64_t queued_ns       = 0;
 	std::chrono::steady_clock::time_point next_print {};
 
@@ -1107,9 +1121,10 @@ struct GpuReadQueueStats {
 		}
 		if (next_print != std::chrono::steady_clock::time_point {}) {
 			std::printf("gpu-read-queue 10 s: queued=%u (%.1f ms) fallback=%u off=%u verified=%u "
-			            "verify-mismatch=%u verify-skipped(newer-write=%u backing=%u)\n",
+			            "verify-mismatch=%u verify-skipped(newer-write=%u backing=%u) "
+			            "address-writers=%u reads-held-for-them=%u\n",
 			            queued, static_cast<double>(queued_ns) / 1e6, fallback, off, verified,
-			            verify_mismatch, skip_inflight, skip_backing);
+			            verify_mismatch, skip_inflight, skip_backing, address_writes, by_address);
 			std::fflush(stdout);
 		}
 		*this     = {};
@@ -1122,7 +1137,8 @@ GpuReadQueueStats g_gpu_read_queue;
 void BufferCache::VerifyQueuedRead(uint64_t vaddr, uint64_t size, const QueuedReadback& queued) {
 	const uint64_t wait_tick = queued.wait_tick;
 	// KYTY_VERIFY_GPU_READ_QUEUE: the published bytes against a second copy from the GPU buffer, when
-	// nothing newer than the waited tick writes the range.
+	// nothing newer than the waited tick is known to write the range. The second copy waits for
+	// everything submitted, so a writer the log does not know shows up as a mismatch.
 	auto& master = m_scheduler.GetMasterSemaphore();
 	master.Refresh();
 	if (InflightWriteTick(vaddr, vaddr + size, master.KnownGpuTick()) > wait_tick) {
@@ -1139,7 +1155,8 @@ void BufferCache::VerifyQueuedRead(uint64_t vaddr, uint64_t size, const QueuedRe
 	             size);
 	const vk::BufferCopy copy {vaddr - buffer.CpuAddress(), 0, size};
 	m_readback_queue->Wait(m_readback_queue->Copy(buffer.Handle(), check.Handle(), std::span(&copy, 1),
-	                                              master.Handle(), wait_tick));
+	                                              master.Handle(),
+	                                              std::max(wait_tick, m_scheduler.CurrentTick() - 1)));
 	check.Invalidate(0, size);
 	g_gpu_read_queue.verified++;
 	// Only the bytes this readback downloaded: elsewhere in the range guest memory can be newer than the
@@ -1217,6 +1234,7 @@ void BufferCache::ReadMemory(uint64_t vaddr, uint64_t size, bool is_write) {
 }
 
 void BufferCache::NoteGpuWrite(uint64_t vaddr, uint64_t size) {
+	ForkGuard("gpu write");
 	// Starting, or no point between commands for very long: forget what is not stamped and
 	// refuse to answer until everything recorded so far has completed. The log is complete from
 	// the open command buffer's tick on (unlogged writes are in it or earlier). Left unset, only an
@@ -1231,6 +1249,19 @@ void BufferCache::NoteGpuWrite(uint64_t vaddr, uint64_t size) {
 		m_gpu_writes_from = m_scheduler.CurrentTick();
 	}
 	m_gpu_writes.push_back({vaddr, vaddr + size, 0});
+}
+
+void BufferCache::NoteAddressWrites(uint64_t shader_hash) {
+	// KYTY_GPU_READ_QUEUE_ADDRESS=0: without them again (the slow ray traced menu of 1.3.4's tests).
+	static const bool enabled = [] {
+		const char* text = KYTY_GETENV("KYTY_GPU_READ_QUEUE_ADDRESS");
+		return text == nullptr || text[0] != '0';
+	}();
+	if (enabled && GpuReadQueueEnabled() && m_readback_queue != nullptr) {
+		g_gpu_read_queue.address_writes++;
+		NoteGpuWrite(0, UINT64_MAX);
+		m_gpu_writes.back().shader = shader_hash;
+	}
 }
 
 void BufferCache::StampGpuWrites() noexcept {
@@ -1315,6 +1346,9 @@ uint64_t BufferCache::InFlightTick(uint64_t vaddr, uint64_t size) {
 	const auto end  = vaddr + size;
 	uint64_t   tick = 0;
 	for (const auto& download: m_inflight_downloads) {
+		if (IsPublished(download)) {
+			continue;
+		}
 		for (const auto& [address, bytes]: download.ranges) {
 			if (address < end && address + bytes > vaddr) {
 				tick = std::max(tick, download.tick);
@@ -1500,14 +1534,22 @@ uint64_t BufferCache::InflightWriteTick(uint64_t begin, uint64_t end, uint64_t c
 		m_gpu_writes_stamped -= m_gpu_writes_head;
 		m_gpu_writes_head = 0;
 	}
-	uint64_t tick = 0;
+	uint64_t tick       = 0;
+	uint64_t by_address = 0;
+	m_inflight_shader   = 0;
 	for (size_t i = m_gpu_writes_head; i < m_gpu_writes.size(); ++i) {
 		const auto& write = m_gpu_writes[i];
 		if (write.begin < end && begin < write.end) {
-			tick = std::max(tick, write.tick);
+			auto& latest = write.end == UINT64_MAX ? by_address : tick; // NoteAddressWrites
+			latest       = std::max(latest, write.tick);
+			if (write.end == UINT64_MAX) {
+				m_inflight_shader = write.shader;
+			}
 		}
 	}
-	return tick;
+	m_inflight_by_address = by_address > tick;
+	m_inflight_named      = tick;
+	return std::max(tick, by_address);
 }
 
 namespace {
@@ -1541,6 +1583,7 @@ ReadbackAgeStats g_readback_age;
 std::shared_ptr<BufferCache::QueuedReadback> BufferCache::QueueReadback(uint64_t vaddr,
                                                                         uint64_t size,
                                                                         bool     is_write) {
+	ForkNote("readback"); // As DownloadBufferMemory.
 	if (is_write && !IsRegionRegistered(vaddr, size)) {
 		return nullptr;
 	}
@@ -1578,6 +1621,28 @@ std::shared_ptr<BufferCache::QueuedReadback> BufferCache::QueueReadback(uint64_t
 		window_begin = std::max(Common::AlignDown(vaddr, TRACKER_PAGE_SIZE), buffer_begin);
 		window_end   = std::min(Common::AlignUp(vaddr + size, TRACKER_PAGE_SIZE), buffer_end);
 		producer     = InflightWriteTick(window_begin, window_end, completed);
+		// Whole pages the guest frees or overwrites: what a store by address puts there is lost
+		// anyway, so only a writer that is known to write them counts (most reads of a fight).
+		const auto reason = DrainStats::CurrentReason();
+		if (is_write && vaddr % TRACKER_PAGE_SIZE == 0 && size % TRACKER_PAGE_SIZE == 0 &&
+		    (reason == DrainStats::Reason::Unmap || reason == DrainStats::Reason::KernelInvalidate)) {
+			producer = m_inflight_named;
+		} else {
+			g_gpu_read_queue.by_address += m_inflight_by_address ? 1u : 0u;
+		}
+		// KYTY_DEBUG_READ_QUEUE=1: what each read in flight waited for (the first 3000).
+		static const bool trace = EnvOn("KYTY_DEBUG_READ_QUEUE");
+		static uint32_t   traced = 0;
+		if (trace && traced < 3000u) [[unlikely]] {
+			traced++;
+			std::printf("read-queue: t%d 0x%010" PRIx64 "+0x%" PRIx64 " w%d reason=%d site=%010" PRIx64
+			            " known=%" PRId64 " address=%" PRId64 " by %016" PRIx64 " done=%" PRId64 "\n",
+			            GuestGpu::IsGpuThread() ? 1 : 0, vaddr, size, is_write ? 1 : 0,
+			            static_cast<int>(DrainStats::CurrentReason()), t_read_site_shader,
+			            m_inflight_named == 0 ? 0 : static_cast<int64_t>(m_inflight_named - m_scheduler.CurrentTick()),
+			            m_inflight_shader == 0 ? 0 : static_cast<int64_t>(producer - m_scheduler.CurrentTick()),
+			            m_inflight_shader, static_cast<int64_t>(completed - m_scheduler.CurrentTick()));
+		}
 		if (producer >= m_scheduler.CurrentTick()) {
 			note(2);
 			return nullptr;
@@ -1625,6 +1690,7 @@ std::shared_ptr<BufferCache::QueuedReadback> BufferCache::QueueReadback(uint64_t
 	for (const auto& copy: request->copies) {
 		inflight.ranges.emplace_back(buffer_begin + copy.srcOffset, copy.size);
 	}
+	inflight.queued = request;
 	m_scheduler.DeferPriorityOperation([this, request] { PublishQueuedReadback(*request); });
 	return request;
 }
@@ -2039,6 +2105,7 @@ void BufferCache::JoinOverlap(BufferId new_id, BufferId overlap_id, bool accumul
 }
 
 BufferId BufferCache::CreateBuffer(uint64_t vaddr, uint64_t size) {
+	ForkGuard("buffer create");
 	EXIT_IF(m_scheduler.Current().IsInvalid());
 	const auto end = Common::AlignUp(vaddr + size, CACHING_PAGESIZE);
 	vaddr = Common::AlignDown(vaddr, CACHING_PAGESIZE);
@@ -2478,6 +2545,7 @@ void BufferCache::DedupUploadCopies(const Buffer& buffer, std::vector<vk::Buffer
 
 bool BufferCache::SynchronizeBuffer(Buffer& buffer, uint64_t vaddr, uint64_t size, bool is_written,
                                     bool is_texel_buffer) {
+	ForkGuard("buffer upload");
 	std::vector<vk::BufferCopy> copies;
 	uint64_t                    total_size = 0;
 	vk::Buffer                  source;
@@ -3231,6 +3299,27 @@ struct AsyncUploads {
 	std::atomic<bool>       hint {false};
 	std::thread             thread;
 	bool                    started = false;
+	// KYTY_UPLOAD_JOIN_RANGE=1: the items not yet known copied, oldest first, with their tickets
+	// (`pushed` once each is queued), so a CPU write can wait for the copies that read its bytes.
+	struct Range {
+		uint64_t address;
+		uint64_t size;
+		uint64_t ticket;
+	};
+	std::deque<Range> ranges; // Under `mutex`.
+	static bool JoinRange() {
+		static const bool enabled = [] {
+			const char* text = KYTY_GETENV("KYTY_UPLOAD_JOIN_RANGE");
+			return text != nullptr && std::strcmp(text, "0") != 0;
+		}();
+		return enabled;
+	}
+	void PruneRangesLocked() {
+		const auto done = completed.load(std::memory_order_acquire);
+		while (!ranges.empty() && ranges.front().ticket <= done) {
+			ranges.pop_front();
+		}
+	}
 
 	// KYTY_UPLOAD_HELPERS=2 (or more): other threads copy part of a large batch (pieces of at most
 	// ChunkBytes). The GPU thread waits for the batch at its next submit (the title arena: ~7 % of it
@@ -3382,6 +3471,8 @@ struct AsyncUploads {
 		claim.store(next << 32u, std::memory_order_release);
 		if (!assist_started) {
 			assist_started = true;
+			std::printf("upload-assist: first assisted round, %zu pieces, helpers=%u join-assist=%d\n",
+			            chunks.size(), Helpers(), JoinAssist() ? 1 : 0);
 			for (uint32_t i = 1; i < Helpers(); i++) {
 				std::thread([this] { Assist(); }).detach();
 			}
@@ -3406,6 +3497,14 @@ struct AsyncUploads {
 		pending.fetch_add(items.size(), std::memory_order_acq_rel);
 		{
 			std::scoped_lock lock {mutex};
+			if (JoinRange()) {
+				PruneRangesLocked();
+				// Pushes are serialized by the mutex: item i's ticket is pushed + i + 1.
+				auto ticket = pushed.load(std::memory_order_relaxed);
+				for (const auto& item: items) {
+					ranges.push_back({item.address, item.size, ++ticket});
+				}
+			}
 			queue.insert(queue.end(), items.begin(), items.end());
 			pushed.fetch_add(items.size(), std::memory_order_acq_rel);
 			if (!started) {
@@ -3565,6 +3664,55 @@ static bool DeferProtectsEnabled() {
 
 void JoinAsyncUploads() noexcept {
 	g_async_uploads.Join();
+}
+
+// Before a CPU write of [vaddr, vaddr + size) to the backing: queued copies must not see it.
+// KYTY_UPLOAD_JOIN_RANGE=1 waits only up to the last queued item that overlaps the tracker pages of
+// the write (copies of other bytes read the same either way). Page protections still queued for the
+// helper (it makes them before a batch's copies) are made here first, so they still come before
+// both the copies and this write; while another thread is still making some, it waits for all.
+static void JoinAsyncUploadsFor(uint64_t vaddr, uint64_t size) noexcept {
+	auto& uploads = g_async_uploads;
+	if (!AsyncUploads::JoinRange()) {
+		uploads.Join();
+		return;
+	}
+	if (uploads.pending.load(std::memory_order_acquire) == 0) {
+		return;
+	}
+	PageManager::RunDeferredProtects();
+	static uint64_t joins = 0, full = 0;
+	if (++joins % 4096 == 0) {
+		std::printf("upload-join-range: %llu joins with uploads queued, %llu waited for all\n",
+		            static_cast<unsigned long long>(joins), static_cast<unsigned long long>(full));
+	}
+	if (PageManager::HasDeferredProtects()) {
+		full++;
+		uploads.Join();
+		return;
+	}
+	const auto first = vaddr & ~(TRACKER_PAGE_SIZE - 1);
+	const auto last  = (vaddr + size + TRACKER_PAGE_SIZE - 1) & ~(TRACKER_PAGE_SIZE - 1);
+	uint64_t   ticket = 0;
+	{
+		std::scoped_lock lock {uploads.mutex};
+		uploads.PruneRangesLocked();
+		for (const auto& range: uploads.ranges) {
+			if (range.address < last && first < range.address + range.size) {
+				ticket = range.ticket;
+			}
+		}
+	}
+	static uint64_t narrowed = 0;
+	if (uploads.pending.load(std::memory_order_acquire) != 0 && ++narrowed <= 3) {
+		std::printf("upload-join-range: join #%llu waits for ticket %llu of %llu (KYTY_UPLOAD_JOIN_RANGE)\n",
+		            static_cast<unsigned long long>(narrowed), static_cast<unsigned long long>(ticket),
+		            static_cast<unsigned long long>(uploads.pushed.load(std::memory_order_acquire)));
+	}
+	if (ticket == 0) {
+		return;
+	}
+	uploads.Join(ticket);
 }
 
 // KYTY_DEBUG_HOST_IMPORT_TEST=1: once, tries to import 64 KiB of guest memory at `address` as the
@@ -3828,7 +3976,23 @@ vk::Buffer BufferCache::UploadCopies(Buffer& buffer, std::span<vk::BufferCopy> c
 
 // KYTY_DEBUG_AB=streamhost: 'off' windows copy into a second ring in device memory. The tiler keeps
 // the ring it got at startup.
+void BufferCache::EnsureForkStream(uint32_t lanes) {
+	for (uint32_t lane = 0; lane < lanes && lane < ForkLanes; lane++) {
+		if (m_no_image_ranges_fork[lane] == nullptr) {
+			m_no_image_ranges_fork[lane] = std::make_unique<std::array<NoImageRange, 8192>>();
+		}
+		if (m_fork_stream[lane] == nullptr) {
+			m_fork_stream[lane] = std::make_unique<StreamBuffer>(m_graphics, m_scheduler, MemoryUsage::Stream, 32 * MiB,
+			                                                     StreamRingFlags(), StreamRingInHostMemory());
+		}
+	}
+}
+
 StreamBuffer& BufferCache::ActiveStream() noexcept {
+	// The fork worker's draws copy into their own ring.
+	if (ForkWorker()) [[unlikely]] {
+		return *m_fork_stream[t_fork->index];
+	}
 	return m_stream_device != nullptr && AbFeatureOff() ? *m_stream_device : m_stream_buffer;
 }
 
@@ -4013,9 +4177,55 @@ void BufferCache::NoteLabelWrite(uint64_t vaddr, uint32_t size) {
 	stats.labels = std::move(labels);
 }
 
+std::pair<Buffer*, uint64_t> BufferCache::ObtainBufferForked(uint64_t vaddr, uint64_t size,
+                                                             bool is_written, bool is_texel_buffer,
+                                                             BufferId id) {
+	if (is_written) {
+		ForkGuard("written buffer");
+	}
+	if (is_texel_buffer && !ForkNoImageStable(vaddr, size)) {
+		ForkGuard("texel buffer");
+	}
+	EXIT_IF(!(GuestRange {vaddr, size}.Valid()));
+	const bool cpu_clean = m_memory_tracker.IsRegionCpuCleanHint(vaddr, size);
+	if (!cpu_clean && size <= CACHING_PAGESIZE && m_memory_tracker.IsRegionOnlyCpuModified(vaddr, size)) {
+		// As ObtainBuffer's stream copy, without the reuse table. The pages are CPU-dirty only, so
+		// reading them does not fault.
+		const auto alignment = std::max<uint64_t>(
+		    m_graphics.physical_device_properties.limits.minUniformBufferOffsetAlignment, 1);
+		auto& stream          = ActiveStream();
+		auto [mapped, offset] = stream.Map(size, alignment, false);
+		if (mapped == nullptr) {
+			ForkGuard("stream full");
+		}
+		std::memcpy(mapped, reinterpret_cast<const void*>(vaddr), size);
+		stream.Commit();
+		if (!IsBufferInvalid(id) && m_slot_buffers[id].IsInBounds(vaddr, size)) {
+			TouchBuffer(m_slot_buffers[id]);
+		}
+		return {&stream, offset};
+	}
+	if (IsBufferInvalid(id) || !m_slot_buffers[id].IsInBounds(vaddr, size)) {
+		const auto* owner = m_page_table.Find(vaddr >> PageTable::kPageBits);
+		if (owner == nullptr || !*owner || !m_slot_buffers[*owner].IsInBounds(vaddr, size)) {
+			ForkGuard("buffer create");
+		}
+		id = *owner;
+	}
+	if (!cpu_clean && m_memory_tracker.IsRegionCpuModified(vaddr, size)) {
+		ForkGuard("buffer upload");
+	}
+	auto& buffer = m_slot_buffers[id];
+	TouchBuffer(buffer);
+	return {&buffer, buffer.Offset(vaddr)};
+}
+
 std::pair<Buffer*, uint64_t> BufferCache::ObtainBuffer(uint64_t vaddr, uint64_t size,
                                                        bool is_written, bool is_texel_buffer,
                                                        BufferId id) {
+	if (ForkReadOnly()) [[unlikely]] {
+		return ObtainBufferForked(vaddr, size, is_written, is_texel_buffer, id);
+	}
 	m_last_no_image_stable = false;
 	if (LabelStatsEnabled() && !g_label_stats.in_copy && g_label_stats.Overlaps(vaddr, size))
 	    [[unlikely]] {
@@ -4218,6 +4428,8 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainBuffer(uint64_t vaddr, uint64_t 
 			const bool no_hot_hit = same_range && slot.no_hot_gen == m_hot_pages_gen;
 			HitStats::Add(HitStats::WrittenRange, range_hit ? 1u : 0u);
 			if (!range_hit || !gpu_mark_skip || gpu_mark_verify) {
+				// (The fork worker reads the written ranges: it stops first.)
+				ForkNote("written range");
 				const bool added = m_gpu_modified_ranges.Add(vaddr, size);
 				if (added) {
 					m_gpu_dirty_generation++;
@@ -4251,6 +4463,7 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainBuffer(uint64_t vaddr, uint64_t 
 				g_gpu_mark_skip_verify.NoteChecked();
 			}
 		} else {
+			ForkNote("written range");
 			if (m_gpu_modified_ranges.Add(vaddr, size)) {
 				m_gpu_dirty_generation++;
 			}
@@ -4450,7 +4663,7 @@ void BufferCache::WriteBacked(uint64_t vaddr, const void* data, uint32_t size) {
 	NoteAddrWatchUpload(vaddr, size, "write-backed");
 	// Upload copies still queued read the backing later: they belong to commands recorded before
 	// this write and must not see it.
-	JoinAsyncUploads();
+	JoinAsyncUploadsFor(vaddr, size);
 	LibKernel::Memory::WriteBacking(vaddr, data, size);
 	MirrorLabel(vaddr, data, size);
 	// As the fault path's CPU write did: later draws must not reuse reads from before it.
@@ -4485,7 +4698,8 @@ void BufferCache::OverwriteGpuBytes(uint64_t vaddr, const void* data, uint32_t s
 	// follows them behind a barrier. A later download must not bring their value back: the label
 	// bytes leave the GPU-written set (no download of them is in flight, see CanOverwriteGpuBytes).
 	// Queued upload copies must not see the write (as in WriteBacked).
-	JoinAsyncUploads();
+	ForkNote("label write"); // As DownloadBufferMemory.
+	JoinAsyncUploadsFor(vaddr, size);
 	m_gpu_modified_ranges.Subtract(vaddr, size);
 	m_gpu_ranges_subtract_gen++;
 	m_gpu_dirty_generation++;
@@ -4673,16 +4887,35 @@ bool BufferCache::HasGpuDirtyBytes(uint64_t vaddr, uint64_t size) {
 		const auto begin      = page * TRACKER_PAGE_SIZE;
 		if (!m_gpu_modified_ranges.Intersects(begin, TRACKER_PAGE_SIZE) &&
 		    !InFlightIntersects(begin, TRACKER_PAGE_SIZE)) {
-			slot = {page, generation};
+			if (!ForkReadOnly()) { // The memo is the GPU thread's.
+				slot = {page, generation};
+			}
 			return false;
 		}
 	}
 	return m_gpu_modified_ranges.Intersects(vaddr, size) || InFlightIntersects(vaddr, size);
 }
 
+// Without this a strict read right after a queued one fails ("guest memory unreadable") and its
+// dispatch is skipped: the ray traced menu's tree was built with holes and slow (2026-12-14).
+bool BufferCache::IsPublished(const InFlightDownload& download) noexcept {
+	return download.queued != nullptr && download.queued->published;
+}
+
 void BufferCache::PruneInFlight() {
+	// The list is the GPU thread's: the fork worker only reads it (a pop there, beside the GPU
+	// thread's, corrupted the heap in live fights), and the GPU thread stops the worker before a pop.
+	if (ForkReadOnly()) [[unlikely]] {
+		return;
+	}
+	bool noted = false;
 	while (!m_inflight_downloads.empty() &&
-	       m_scheduler.IsPublished(m_inflight_downloads.front().tick)) {
+	       (IsPublished(m_inflight_downloads.front()) ||
+	        m_scheduler.IsPublished(m_inflight_downloads.front().tick))) {
+		if (!noted) {
+			ForkNote("in-flight prune");
+			noted = true;
+		}
 		m_inflight_downloads.pop_front();
 	}
 }
@@ -4691,6 +4924,9 @@ bool BufferCache::InFlightIntersects(uint64_t vaddr, uint64_t size) {
 	PruneInFlight();
 	const auto end = vaddr + size;
 	for (const auto& download: m_inflight_downloads) {
+		if (IsPublished(download)) {
+			continue;
+		}
 		for (const auto& [address, bytes]: download.ranges) {
 			if (address < end && address + bytes > vaddr) {
 				return true;

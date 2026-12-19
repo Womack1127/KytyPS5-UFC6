@@ -460,6 +460,16 @@ static LONG WINAPI ExceptionFilter(PEXCEPTION_POINTERS exception) noexcept {
 	if (handler != nullptr && handler(info)) {
 		return EXCEPTION_CONTINUE_EXECUTION;
 	}
+	{
+		uint64_t   parameters[4] {};
+		const auto count =
+		    exception_record->NumberParameters < 4 ? exception_record->NumberParameters : DWORD {4};
+		for (DWORD i = 0; i < count; i++) {
+			parameters[i] = exception_record->ExceptionInformation[i];
+		}
+		LastWords::ReportUnresolvedFault(exception_record->ExceptionCode, info.exception_address,
+		                                 parameters, count, exception->ContextRecord);
+	}
 	return EXCEPTION_CONTINUE_SEARCH;
 }
 

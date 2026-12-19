@@ -1,7 +1,12 @@
 #ifndef EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_THREADSAMPLER_H_
 #define EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_THREADSAMPLER_H_
 
+#include <cstdint>
+
 namespace Libs::Graphics {
+
+// Number of physical cores (distinct CoreIndex per processor group) of the CPU, 0 when unknown.
+uint32_t PhysicalCoreCount();
 
 // Debugging aid (Windows): with KYTY_DEBUG_SAMPLE_GPU=<period in microseconds> (values below 100
 // select 500), a helper thread samples the calling thread's call stack and writes each 10-second

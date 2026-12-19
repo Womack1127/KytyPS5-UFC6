@@ -597,6 +597,15 @@ bool ScalarClampOnly(uint64_t shader_hash, ShaderType stage) {
 	return ShaderSwitchSelects(text, shader_hash, stage);
 }
 
+bool RelaxedFloat(uint64_t shader_hash, ShaderType stage) {
+	static const std::string text = [] {
+		auto value = ShaderSwitchText("KYTY_RELAXED_FLOAT");
+		std::printf("shader-recompiler: KYTY_RELAXED_FLOAT=%s\n", value.empty() ? "0" : value.c_str());
+		return value;
+	}();
+	return ShaderSwitchSelects(text, shader_hash, stage);
+}
+
 bool UniformScalars(uint64_t shader_hash, ShaderType stage) {
 	static const std::string text = [] {
 		auto v = ShaderSwitchText("KYTY_UNIFORM_SCALARS");
@@ -1057,7 +1066,29 @@ static TranslateResult TranslateProgramChecked(std::span<const uint32_t> code,
 		    fmt::format("Warning: skipping shader with unsupported resources: {}\n", error.what()));
 		return {.skip_dispatch = true};
 	}
-	IR::EliminateDeadCode(ir.blocks, IR::PlanRoots(ir));
+	// The plan is extracted from these values next: a plan value this DCE frees is left as Void in
+	// the plan (the title cs 47e9336d / a8faef16 was skipped for that). Required here only; the
+	// KYTY_DCE_PLAN_ROOTS gate stays for the call inside resource tracking (see PlanRoots).
+	const auto plan_roots = IR::PlanRoots(ir, true);
+	static const bool verify_plan_roots = KYTY_GETENV("KYTY_VERIFY_PLAN_ROOTS") != nullptr;
+	if (verify_plan_roots) {
+		// Roots DCE would drop without the fix (its seed rule; a chain dropped only through
+		// another dead instruction is not counted).
+		uint32_t removed = 0;
+		for (const auto& root: plan_roots) {
+			const auto* inst = root.Resolve().TryInstruction();
+			if (inst != nullptr && inst->Parent() != nullptr && !inst->MayHaveSideEffects() &&
+			    std::ranges::none_of(inst->Uses(), [](const IR::Use& use) {
+				    return use.user->Parent() == nullptr;
+			    })) {
+				removed++;
+			}
+		}
+		LOGF("%s plan-roots: hash=0x%016" PRIx64 " roots=%" PRIu64 " dead=%" PRIu32 "\n",
+		     GetDumpLabel(options), options.shader_hash, static_cast<uint64_t>(plan_roots.size()),
+		     removed);
+	}
+	IR::EliminateDeadCode(ir.blocks, plan_roots);
 	TranslateResult result;
 	result.program = std::move(ir);
 	if (options.dump_ir) {
@@ -1168,6 +1199,10 @@ CompileResult CompileProgram(TranslateResult translated, const CompileOptions& o
 	                               .count()));
 	const bool replaced = ApplyShaderReplacement(ir, options.input_info, spirv);
 	if (!replaced) {
+		if (RelaxedFloat(ir.shader_hash, ir.stage)) {
+			// Only now: the lookup above goes by the exact translation.
+			spirv = Spirv::EmitProgram(ir, options.input_info, true);
+		}
 		RunLightweightSpirvOpt(spirv, GetSpirvOptMode());
 	}
 	// LocalSize of the module that will run (a replacement may change it); see shaders.cpp.

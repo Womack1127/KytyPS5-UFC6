@@ -16,6 +16,7 @@
 namespace Libs::Graphics {
 
 class DrawSpeculator;
+class DrawForker;
 class CmdSplitWorker;
 namespace Pssr {
 struct Request;
@@ -219,6 +220,7 @@ public:
 
 private:
 	friend class DrawSpeculator;
+	friend class DrawForker;
 
 	template <typename T>
 	void WriteAtEndOfPipe(uint32_t cache_policy, uint32_t event_write_dest, uint32_t eop_event_type,
@@ -296,6 +298,19 @@ private:
 	uint64_t  m_last_submission_created     = 0;
 	// Speculates the resources of this queue's draws ahead of it (KYTY_SPECULATE_DRAWS=1).
 	std::unique_ptr<DrawSpeculator> m_speculator;
+	// KYTY_FORK_DRAWS (see DrawForker), and the packets the GPU thread runs
+	// with the fork lane's executor after a fork (null: none).
+	std::unique_ptr<DrawForker> m_forker;
+	const uint32_t*             m_fork_lane_begin = nullptr;
+	const uint32_t*             m_fork_lane_end   = nullptr;
+	const uint32_t*             m_fork_window_end   = nullptr;
+	const uint32_t*             m_fork_window_begin   = nullptr;
+	bool                        m_fork_busy = false; // A window or a lane is open.
+	void                        EndForkLane();
+	void                        ForkLoopCheck(Pm4Execution& execution, bool commands_pending);
+	void                        ForkLeave(Pm4Execution& execution);
+	void                        ForkAfterDraw(std::span<const uint32_t> commands, uint32_t& offset_dw, bool speculated);
+	void JoinForkWindow(Pm4Execution& execution);
 	// Process is running the constant engine's stream, which has no draws to speculate.
 	bool                            m_constant_stream = false;
 	// Non-null while KYTY_CMD_SPLIT is active for this submission.

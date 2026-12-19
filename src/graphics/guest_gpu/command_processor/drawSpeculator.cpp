@@ -33,13 +33,21 @@ namespace {
 
 // KYTY_SPEC_CARRY=1: at a submission's end the walk goes on into the next queued one instead of
 // starting over behind the GPU thread when that one starts. KYTY_DEBUG_AB=speccarry alternates.
-bool CarryEnabled() {
-	static const bool enabled = [] {
+// KYTY_SPEC_CARRY=2: the same with several workers (KYTY_SPECULATE_THREADS > 1), where =1 does
+// nothing: the first worker at a submission's end notes the next one, the others follow it there.
+// KYTY_SPEC_CARRY=3: as 2, and a carried draw's reads stand across its submission's start (see
+// ReadsCurrent); without it every carried draw repeats its reads at adoption.
+int CarryMode() {
+	static const int mode = [] {
 		const char* value = KYTY_GETENV("KYTY_SPEC_CARRY");
-		return value != nullptr && std::strcmp(value, "1") == 0;
+		const int   n     = value == nullptr ? 0 : std::atoi(value);
+		return n >= 1 && n <= 3 ? n : 0;
 	}();
 	static const bool ab = AbSelected("speccarry");
-	return enabled && !(ab && AbFeatureOff());
+	return ab && AbFeatureOff() ? 0 : mode;
+}
+bool CarryEnabled() {
+	return CarryMode() != 0;
 }
 
 bool EnvEnabled(const char* value) {
@@ -113,10 +121,13 @@ struct DrawSpeculator::Snapshot {
 	uint64_t            submission = 0;
 };
 
-DrawSpeculator::DrawSpeculator(RenderContext& renderer, int interrupt_event_id)
+DrawSpeculator::DrawSpeculator(RenderContext& renderer, int interrupt_event_id, uint32_t workers,
+                               uint32_t scratch_base, const char* name)
     : m_renderer(renderer), m_interrupt_event_id(interrupt_event_id),
-      m_snapshot(std::make_unique<Snapshot>()) {
-	if (const char* value = KYTY_GETENV("KYTY_SPECULATE_THREADS"); value != nullptr) {
+      m_snapshot(std::make_unique<Snapshot>()), m_scratch_base(scratch_base), m_name(name) {
+	if (workers != 0) {
+		m_workers = std::min(workers, MaxWorkers);
+	} else if (const char* value = KYTY_GETENV("KYTY_SPECULATE_THREADS"); value != nullptr) {
 		m_workers = std::clamp<uint32_t>(static_cast<uint32_t>(std::strtoul(value, nullptr, 10)), 1u,
 		                                 MaxWorkers);
 	}
@@ -177,6 +188,7 @@ void DrawSpeculator::Restart(const CommandProcessor& processor, std::span<const 
 		snapshot.seq   = m_gpu_seq;
 		snapshot.submission = g_debug_submission_seq.load(std::memory_order_relaxed);
 		m_carried.clear();
+		m_carry_log.clear();
 		m_restart_count++;
 		m_restart_hint.store(m_restart_count, std::memory_order_release);
 	}
@@ -206,25 +218,46 @@ bool DrawSpeculator::Continues(const uint32_t* packet) {
 		m_carried.erase(m_carried.begin());
 	}
 	m_carries++;
+	m_carry_epoch = m_renderer.CurrentBdaEpoch(); // After the submission start's advance.
 	m_start_seq = m_gpu_seq;
 	m_stats.continued.fetch_add(1, std::memory_order_relaxed);
 	return true;
 }
 
 std::span<const uint32_t> DrawSpeculator::Carry(uint64_t seq, uint64_t epoch, uint64_t& sequence) {
-	// With several workers each walks the whole stream; only one may note the submissions.
-	if (!CarryEnabled() || m_workers != 1 || Interrupted(epoch)) {
+	// With several workers each walks the whole stream; only one may note the submissions
+	// (KYTY_SPEC_CARRY=2: the first to arrive, see below).
+	const bool shared = CarryMode() >= 2 && m_workers != 1;
+	if (!CarryEnabled() || (m_workers != 1 && !shared) || Interrupted(epoch)) {
 		return {};
 	}
-	const auto commands = m_renderer.GetGpu().NextGraphicsCommands(sequence);
-	if (commands.empty()) {
-		return {};
-	}
-	// Restart raises the epoch before it clears the list under this lock.
+	const auto from     = sequence;
+	auto       next     = sequence;
+	const auto commands = m_renderer.GetGpu().NextGraphicsCommands(next);
+	// Restart raises the epoch before it clears the lists under this lock.
 	std::scoped_lock lock(m_mutex);
 	if (Interrupted(epoch)) {
 		return {};
 	}
+	if (shared) {
+		// Every worker walks the same packets and counts the same draws, so they reach this end
+		// with the same `from` and `seq`. The first one's answer stands for all: a later worker may
+		// find the submission started already, or one queued that the first did not see.
+		for (const auto& entry: m_carry_log) {
+			if (entry.from == from) {
+				if (entry.seq != seq) {
+					return {};
+				}
+				sequence = entry.sequence;
+				return entry.commands;
+			}
+		}
+		m_carry_log.push_back({from, next, seq, commands});
+	}
+	if (commands.empty()) {
+		return {};
+	}
+	sequence = next;
 	m_carried.push_back({commands.data(), seq});
 	return commands;
 }
@@ -273,7 +306,14 @@ bool DrawSpeculator::ReadsCurrent(const SpeculatedDraw& draw, bool& global_curre
 		return false;
 	}
 	const auto epoch = m_renderer.CurrentBdaEpoch();
-	if (epoch == 0 || draw.read_epoch != epoch) {
+	// KYTY_SPEC_CARRY=3: the walk enters a submission only once it is queued (Carry), so it read this
+	// draw after every CPU write made before the submission, which is all the epoch started at the
+	// submission's start asks for. One epoch behind, with the current epoch still that one, means the
+	// start's advance is the only one since the read: no write by the GPU thread itself in between
+	// (those advance the epoch too). GPU writes are checked below as for any draw.
+	const bool carried = CarryMode() == 3 && epoch != 0 && epoch == m_carry_epoch &&
+	                     draw.read_epoch + 1u == epoch;
+	if (epoch == 0 || (draw.read_epoch != epoch && !carried)) {
 		return false;
 	}
 	auto&      buffers       = m_renderer.GetBufferCache();
@@ -302,6 +342,12 @@ bool DrawSpeculator::ReadsCurrent(const SpeculatedDraw& draw, bool& global_curre
 	if (draw.read_set.count == 0) {
 		return true;
 	}
+	// KYTY_SPEC_BACKING_GEN=1: within the epoch only a host write into guest memory (a published
+	// GPU result) can change what the reads saw, and every one goes through TryWriteBacking. None
+	// since the reads: the overlap checks below stand, the byte comparison is not needed.
+	static const bool backing_gen = EnvEnabled(KYTY_GETENV("KYTY_SPEC_BACKING_GEN"));
+	const bool        no_publish  =
+	    backing_gen && LibKernel::Memory::BackingWriteGeneration() == draw.backing_writes;
 	std::array<uint32_t, 64>           inline_buf;
 	thread_local std::vector<uint32_t> large_buf;
 	for (uint32_t i = 0; i < draw.read_set.count; i++) {
@@ -315,6 +361,9 @@ bool DrawSpeculator::ReadsCurrent(const SpeculatedDraw& draw, bool& global_curre
 		if (any_image_write && (textures.IsRegionGpuModified(r.address, r.size) ||
 		                        textures.HasPendingDownload(r.address, r.size))) {
 			return false;
+		}
+		if (no_publish) {
+			continue;
 		}
 		const uint32_t dwords = r.size / sizeof(uint32_t);
 		uint32_t*      dst    = inline_buf.data();
@@ -359,6 +408,21 @@ void DrawSpeculator::Release(SpeculatedDraw* draw) {
 	}
 }
 
+void DrawSpeculator::Halt() {
+	m_epoch.store(m_epoch.load(std::memory_order_relaxed) + 1u, std::memory_order_release);
+	Signal();
+}
+
+void DrawSpeculator::Skip(uint64_t draws) {
+	if (draws == 0) {
+		return;
+	}
+	// Their slots are behind the GPU thread now: AcquireSlot takes them back.
+	m_gpu_seq += draws;
+	m_gpu_next.store(m_gpu_seq, std::memory_order_release);
+	Signal();
+}
+
 bool DrawSpeculator::RestartDue() const {
 	const auto stopped = m_stopped_seq.load(std::memory_order_acquire);
 	return m_mismatch || (stopped != NotStopped && stopped < m_gpu_seq);
@@ -384,13 +448,13 @@ void DrawSpeculator::PrintStats() {
 		stops += text;
 	}
 	const auto failures = m_renderer.GetPipelineCache().SpeculationFailures();
-	std::printf("draw-speculator: draws=%" PRIu64 " restarts=%" PRIu64 " walked=%" PRIu64
+	std::printf("%s: draws=%" PRIu64 " restarts=%" PRIu64 " walked=%" PRIu64
 	            " speculated=%" PRIu64 " behind=%" PRIu64 " taken=%" PRIu64 " missed=%" PRIu64
 	            " (near a start %" PRIu64 ") continued=%" PRIu64 " mismatched=%" PRIu64 " deferred=%" PRIu64 " (unread %" PRIu64 ", unknown %" PRIu64
 	            ") stops:%s failures: predict=%" PRIu64
 	            " source=%" PRIu64 " unready=%" PRIu64 " refresh=%" PRIu64
 	            " (context %zu, shader %zu bytes)\n",
-	            m_gpu_seq, m_stats.restarts.load(), m_stats.walked.load(),
+	            m_name, m_gpu_seq, m_stats.restarts.load(), m_stats.walked.load(),
 	            m_stats.speculated.load(), m_stats.behind.load(), m_stats.taken.load(),
 	            m_stats.missed.load(), m_stats.missed_start.load(),
 	            m_stats.continued.load(), m_stats.mismatched.load(), m_stats.deferred.load(),
@@ -480,11 +544,11 @@ bool DrawSpeculator::WaitForGpu(uint64_t seq, uint64_t epoch, uint32_t worker) {
 
 void DrawSpeculator::Run(uint32_t worker) {
 	KYTY_PROFILER_THREAD("DrawSpeculator");
-	if (worker == 0) {
+	if (worker == 0 && m_scratch_base == 1) {
 		StartThreadSampler("spec");
 		ReserveCoreForCurrentThread(KYTY_GETENV("KYTY_SPEC_CORE"), "spec");
 	}
-	ShaderRecompiler::IR::t_resource_scratch_slot = 1u + worker;
+	ShaderRecompiler::IR::t_resource_scratch_slot = m_scratch_base + worker;
 	auto     shadow   = std::make_unique<CommandProcessor>(m_renderer, m_interrupt_event_id);
 	auto     mine     = std::make_unique<Snapshot>();
 	uint64_t seen     = 0;
@@ -726,6 +790,7 @@ void DrawSpeculator::Walk(CommandProcessor& shadow, std::vector<Cursor> stack, u
 						}
 						m_stats.walked.fetch_add(1, std::memory_order_relaxed);
 						// Before any read (acquire loads): see ReadsCurrent.
+						slot->draw.backing_writes = LibKernel::Memory::BackingWriteGeneration();
 						slot->draw.read_epoch = m_renderer.CurrentBdaEpoch();
 						slot->draw.read_after = m_gpu_next.load(std::memory_order_acquire);
 						// DISPATCH_DIRECT: x, y, z, initiator. DISPATCH_INDIRECT: address (two

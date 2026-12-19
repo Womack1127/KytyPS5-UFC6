@@ -64,7 +64,7 @@ void EliminateDeadCode(const BlockList& blocks, std::span<const Value> roots) {
 		std::erase_if(block->Instructions(), [](const Inst& inst) { return !inst.live; });
 }
 
-std::vector<Value> PlanRoots(const Program& program) {
+std::vector<Value> PlanRoots(const Program& program, bool required) {
 	static const bool enabled = [] {
 		// Off by default (2026-10-19): with it, the title cs 47e9336d / a8faef16 run instead of being
 		// skipped and the blue haze appears; as roots for every shader it also changed other
@@ -76,7 +76,7 @@ std::vector<Value> PlanRoots(const Program& program) {
 	// formerly removed plan values evaluate wrongly).
 	static const Common::Switches::HashList only {KYTY_GETENV("KYTY_DCE_PLAN_ROOTS_HASHES")};
 	std::vector<Value> roots;
-	if (!enabled || (!only.hashes.empty() && !only.Contains(program.shader_hash))) {
+	if (!required && (!enabled || (!only.hashes.empty() && !only.Contains(program.shader_hash)))) {
 		return roots;
 	}
 	for (const auto& source: program.descriptor_sources) {

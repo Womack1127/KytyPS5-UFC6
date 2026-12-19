@@ -1188,13 +1188,37 @@ void KeepOthersOffReservedCores(const std::vector<ULONG>& allowed) {
 
 } // namespace
 
+uint32_t PhysicalCoreCount() {
+	ULONG size = 0;
+	GetSystemCpuSetInformation(nullptr, 0, &size, GetCurrentProcess(), 0);
+	std::vector<uint8_t> buffer(size);
+	if (size == 0 ||
+	    !GetSystemCpuSetInformation(reinterpret_cast<PSYSTEM_CPU_SET_INFORMATION>(buffer.data()),
+	                                size, &size, GetCurrentProcess(), 0)) {
+		return 0;
+	}
+	std::vector<std::pair<WORD, uint32_t>> cores; // group, CoreIndex (siblings share it).
+	for (ULONG offset = 0; offset < size;) {
+		const auto* info = reinterpret_cast<const SYSTEM_CPU_SET_INFORMATION*>(buffer.data() + offset);
+		if (info->Type == CpuSetInformation) {
+			const std::pair<WORD, uint32_t> key {info->CpuSet.Group, info->CpuSet.CoreIndex};
+			if (std::ranges::find(cores, key) == cores.end()) {
+				cores.push_back(key);
+			}
+		}
+		offset += info->Size;
+	}
+	return static_cast<uint32_t>(cores.size());
+}
+
 // KYTY_GPU_CORE=<physical core>: the calling thread gets that core to itself. The process's other
 // threads are kept off both of its logical processors (CPU sets), so no busy sibling thread shares
 // the core's execution resources, and the thread runs at raised priority. Other threads reserve
 // their own core the same way through their own variable (KYTY_SPEC_CORE: the draw speculator,
 // KYTY_SUBMIT_CORE: the queue submit thread); the process default excludes every reserved core.
+// "off" reserves nothing.
 void ReserveCoreForCurrentThread(const char* value, const char* label) {
-	if (value == nullptr) {
+	if (value == nullptr || _stricmp(value, "off") == 0) {
 		return;
 	}
 	const auto core = static_cast<uint32_t>(std::strtoul(value, nullptr, 10));
@@ -1362,6 +1386,7 @@ namespace Libs::Graphics {
 
 void StartThreadSampler(const char* /*name*/) {}
 void StartThreadDumper() {}
+uint32_t PhysicalCoreCount() { return 0; }
 void CoreGuardNoteWindowFocus(bool /*focused*/) noexcept {}
 void CoreGuardNoteFrame() noexcept {}
 void StopCoreGuards() noexcept {}

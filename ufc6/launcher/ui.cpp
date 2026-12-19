@@ -32,7 +32,7 @@ using namespace Gdiplus;
 
 #define APP_TITLE L"UFC 6"
 #ifdef UFC6_PUBLIC
-#define APP_VER   L"v1.3.4"
+#define APP_VER   L"v1.3.5"
 #define APP_BUILD L"public"
 #else
 #define APP_VER   L"v10"
@@ -1825,7 +1825,7 @@ static void DemoData(void)
     LaunchApplyPreset(LPRE_HIGH, g_lv, 0);
     g_lv[LO_PRO] = 1; g_lv[LO_FG] = 2;   /* demo shows the NVIDIA frame generation setup */
     wcscpy(g_cfg.runDir, L"C:\\Users\\Demo\\kyty-ufc6\\run");
-    wcscpy(g_cfg.gameDir, L"<games>\\UFC 6");
+    wcscpy(g_cfg.gameDir, L"E:\\Games\\UFC 6");
     wcscpy(g_cfg.dlssDir, L"C:\\Users\\Demo\\PORTHEON-5.1.1\\games\\UFC6\\novo\\dlss");
     wcscpy(g_cfg.shaderDir, L"C:\\Users\\Demo\\kyty-ufc6\\lab\\study5\\replace");
     wcscpy(g_cfg.x20Dir, L"C:\\Users\\Demo\\kyty-ufc6");

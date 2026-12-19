@@ -26,6 +26,8 @@ void NoteEopWrite(uint64_t address, uint64_t size, uint64_t value) noexcept;
 // this address and size (timestamps differ every run; the game may act on them), else `live`.
 [[nodiscard]] uint64_t CapturedTimestamp(uint64_t address, uint64_t size, uint64_t live) noexcept;
 void SetGpuWaiting(bool waiting) noexcept;
+// The memory a queue's blocked WAIT_REG_MEM reads; 0: the queue moved on.
+void NoteBlockedWait(uint32_t queue, uint64_t address) noexcept;
 
 // Replays the capture in `dir` on the current thread, prints timing + determinism stats, and
 // requests a clean SDL_EVENT_QUIT when finished. `max_frames == 0` replays all captured frames.

@@ -198,6 +198,9 @@ uint32_t EmitMinMaxF32Value(EmitterState& state, uint32_t lhs, uint32_t rhs, boo
 	const auto native = state.builder.AllocateId();
 	state.builder.AddFunction(spv::OpExtInst, TypeF32(state), native, GlslStd450(state),
 	                          max_value ? GLSLstd450NMax : GLSLstd450NMin, lhs, rhs);
+	if (state.relaxed_float) {
+		return native;
+	}
 	const auto lhs_bits  = EmitBitcastF32ToU32(state, lhs);
 	const auto rhs_bits  = EmitBitcastF32ToU32(state, rhs);
 	const auto both_zero = EmitCompareU32Constant(
@@ -210,6 +213,9 @@ uint32_t EmitMinMaxF32Value(EmitterState& state, uint32_t lhs, uint32_t rhs, boo
 }
 
 uint32_t EmitFlushF32DenormToSignedZero(EmitterState& state, uint32_t value) {
+	if (state.relaxed_float) {
+		return value;
+	}
 	// A zero exponent field means a zero or a denormal. Keeping only the sign bit gives the same
 	// zero for a zero and flushes a denormal to the zero of its sign, so no zero test is needed.
 	const auto bits          = Unary(state, spv::OpBitcast, TypeU32(state), value);
@@ -226,7 +232,7 @@ uint32_t EmitTrigCycleF32(EmitterState& state, uint32_t src, bool preserve_signe
 	const auto reduced = state.builder.AllocateId();
 	state.builder.AddFunction(spv::OpExtInst, TypeF32(state), reduced, GlslStd450(state),
 	                          GLSLstd450Fract, src);
-	if (!preserve_signed_zero) {
+	if (!preserve_signed_zero || state.relaxed_float) {
 		return reduced;
 	}
 	const auto bits = Unary(state, spv::OpBitcast, TypeU32(state), src);

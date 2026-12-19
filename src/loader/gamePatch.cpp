@@ -8,6 +8,7 @@
 #include "kernel/memory.h"
 #include "loader/elf.h"
 #include "loader/modLog.h"
+#include "loader/modLogStub.h"
 #include "loader/patchReloc.h"
 #include "loader/runtimeLinker.h"
 #include "loader/systemContent.h"
@@ -24,6 +25,8 @@
 #include <string>
 #include <utility>
 #include <vector>
+#include <xbyak/xbyak.h>
+#include <xbyak/xbyak_util.h>
 
 namespace Loader::GamePatch {
 
@@ -159,8 +162,13 @@ bool ValidateGame(const Plan& plan, const Program* main_program, std::string* er
 	}
 	std::string title_id;
 	std::string version;
-	if (!SystemContentParamSfoGetString("TITLE_ID", &title_id) ||
-	    !Common::EqualNoCase(title_id, plan.title_id)) {
+	if (!SystemContentParamSfoGetString("TITLE_ID", &title_id) || title_id.empty()) {
+		// A game dump without sce_sys/param.sfo (or param.json) has no title: not fatal (GitHub #13 stopped
+		// here). Every edit is still byte-checked against this eboot, so a different game gets none.
+		::printf("Game cheat: the game's title is unknown (sce_sys/param.sfo or param.json missing?), checking "
+		         "the %s cheat by its bytes only\n",
+		         plan.title_id.c_str());
+	} else if (!Common::EqualNoCase(title_id, plan.title_id)) {
 		return Fail(error, "cheat file is for " + plan.title_id + ", the game is " + title_id);
 	}
 	// Another version or exe name: not fatal. ApplyPending byte-checks every edit and drops the
@@ -263,12 +271,23 @@ std::string FeatureOf(std::string name) {
 	return name;
 }
 
-// The edit's byte check with the 4 displacement bytes of every call/jmp rel32 and jcc rel32 left
-// open (-1): their targets move between game versions by other amounts than the edit. Empty when
-// there is none, when the edit changes such bytes or when fewer than 16 fixed bytes remain.
+// The edit's byte check with the displacements that move between game versions by other amounts
+// than the edit left open (-1): the 4 bytes of every call/jmp rel32 and jcc rel32 (also the part of
+// one cut off by the edit's end, Pace v3 hooks 1) and of every [rip+disp32] (decoded; the data it
+// reads moves on its own, "Fight at the PS5 pace", Pace v3 hooks 2). Empty when there is none, when
+// the edit changes such bytes or when fewer than 16 fixed bytes remain.
 std::vector<int> MaskRelative(const std::vector<uint8_t>& off, const std::vector<uint8_t>& on) {
 	std::vector<int> pattern(off.begin(), off.end());
 	size_t           open = 0;
+	auto             unchanged = [&](size_t from, size_t to) {
+		return std::equal(off.begin() + from, off.begin() + to, on.begin() + from);
+	};
+	auto mask = [&](size_t from, size_t to) {
+		for (size_t k = from; k < to; k++) {
+			open += pattern[k] >= 0 ? 1 : 0;
+			pattern[k] = -1;
+		}
+	};
 	for (size_t i = 0; i < off.size(); i++) {
 		size_t disp = 0;
 		if (off[i] == 0xE8 || off[i] == 0xE9) {
@@ -276,18 +295,60 @@ std::vector<int> MaskRelative(const std::vector<uint8_t>& off, const std::vector
 		} else if (off[i] == 0x0F && i + 1 < off.size() && (off[i + 1] & 0xF0u) == 0x80u) {
 			disp = i + 2;
 		}
-		if (disp == 0 || disp + 4 > off.size()) {
+		if (disp == 0 || disp >= off.size()) {
 			continue;
 		}
-		for (size_t k = disp; k < disp + 4; k++) {
-			if (on[k] != off[k]) {
+		const size_t end = std::min(disp + 4, off.size());
+		if (!unchanged(disp, end)) {
+			if (end == disp + 4) {
 				return {};
 			}
-			open += pattern[k] >= 0 ? 1 : 0;
-			pattern[k] = -1;
+			continue; // cut off and rewritten: a stray 0xE8 in the last bytes, keep them checked
 		}
+		mask(disp, end);
+	}
+	// [rip+disp32], decoded from the first start whose instructions run on to the edit's last 15 bytes.
+	for (size_t s = 0; s < std::min<size_t>(16, off.size()); s++) {
+		const auto starts = Reloc::Starts(off.data(), off.size(), s);
+		if (starts.empty() || starts.back() + 15 < off.size()) {
+			continue;
+		}
+		for (const auto at: starts) {
+			ZydisDecodedInstruction inst;
+			ZydisDecodedOperand     ops[ZYDIS_MAX_OPERAND_COUNT];
+			if (!ZYAN_SUCCESS(ZydisDecoderDecodeFull(&Reloc::Decoder(), off.data() + at, off.size() - at, &inst, ops))) {
+				break;
+			}
+			for (uint8_t k = 0; k < inst.operand_count_visible; k++) {
+				if (ops[k].type != ZYDIS_OPERAND_TYPE_MEMORY || ops[k].mem.base != ZYDIS_REGISTER_RIP ||
+				    inst.raw.disp.size != 32) {
+					continue;
+				}
+				const size_t from = at + inst.raw.disp.offset;
+				if (!unchanged(from, from + 4)) {
+					return {};
+				}
+				mask(from, from + 4);
+			}
+		}
+		break;
 	}
 	return open == 0 || off.size() - open < 16 ? std::vector<int> {} : pattern;
+}
+
+// A code cave: every byte the edit writes is int3 padding (Pace v3 code 1 and 2), so it needs only
+// padding where it writes; the bytes it keeps (a function's tail, 1-byte stubs) may differ.
+bool IsCave(const std::vector<uint8_t>& off, const std::vector<uint8_t>& on) {
+	size_t written = 0;
+	for (size_t k = 0; k < off.size(); k++) {
+		if (on[k] != off[k]) {
+			if (off[k] != 0xCC) {
+				return false;
+			}
+			written++;
+		}
+	}
+	return written >= 16;
 }
 
 // Counts the places (up to 2) in the module's loaded segments that hold these bytes (-1 matches any
@@ -324,12 +385,15 @@ int FindInModule(const Program& program, const std::vector<int>& bytes, uint64_t
 // An edit not found as is may be found with its calls' and jumps' targets left open (MaskRelative):
 // then it must sit at the same shift as one of the feature's exactly found edits, and keeps the
 // game's own bytes where the check was open (01.004: "No crowd animation" starts with a call).
-bool RelocateFeature(Plan* plan, const Program& program, const std::string& name, size_t first) {
+bool RelocateFeature(Plan* plan, const Program& program, const std::string& name, size_t first,
+                     std::vector<int64_t>* shifts) {
 	struct Found {
 		size_t                        index;
 		uint64_t                      rva;
 		std::pair<uint64_t, uint64_t> segment;
 		std::vector<int>              mask; // non-empty: found only with relative targets open
+		int                           count = 0;
+		bool                          cave  = false;
 	};
 	std::vector<Found> found;
 	bool               movable = true;
@@ -343,7 +407,7 @@ bool RelocateFeature(Plan* plan, const Program& program, const std::string& name
 			continue;
 		}
 		// Logged for every edit, so a log from another version is enough to write its patch file.
-		Found f {i, 0, {}, {}};
+		Found f {i, 0, {}, {}, 0, false};
 		int   count = FindInModule(program, std::vector<int>(write.off.begin(), write.off.end()), &f.rva,
 		                           &f.segment);
 		if (count == 0) {
@@ -351,6 +415,9 @@ bool RelocateFeature(Plan* plan, const Program& program, const std::string& name
 			count  = f.mask.empty() ? 0 : FindInModule(program, f.mask, &f.rva, &f.segment);
 		}
 		const auto d = static_cast<int64_t>(f.rva - write.source_address);
+		if (count == 1 && std::find(shifts->begin(), shifts->end(), d) == shifts->end()) {
+			shifts->push_back(d);
+		}
 		::printf("Game cheat scan: %s at 0x%llx: %s\n", write.mod.c_str(),
 		         static_cast<unsigned long long>(write.source_address),
 		         count == 0   ? "not found"
@@ -358,22 +425,109 @@ bool RelocateFeature(Plan* plan, const Program& program, const std::string& name
 		                         ", " + std::to_string(d) + " bytes away")
 		                            .c_str()
 		                      : "found more than once");
-		movable = movable && count == 1;
+		f.count = count;
 		found.push_back(f);
+	}
+	const auto shift = [&](const Found& g) {
+		return static_cast<int64_t>(g.rva) - static_cast<int64_t>(plan->writes[g.index].source_address);
+	};
+	// A cave not found as is goes to the shift of a found edit (exactly found ones first) when there is
+	// padding wherever it writes, else to the padding in that edit's segment nearest to there that no
+	// other edit uses; it keeps the game's own bytes where it does not write.
+	for (auto& f: found) {
+		const auto& w = plan->writes[f.index];
+		if (f.count != 0 || !IsCave(w.off, w.on)) {
+			continue;
+		}
+		const size_t n    = w.off.size();
+		auto         fits = [&](uint64_t rva, const std::pair<uint64_t, uint64_t>& seg) {
+			if (rva < seg.first || rva + n > seg.first + seg.second) {
+				return false;
+			}
+			const auto* here = reinterpret_cast<const uint8_t*>(program.base_vaddr + rva);
+			for (size_t k = 0; k < n; k++) {
+				if (w.on[k] != w.off[k] && here[k] != 0xCC) {
+					return false;
+				}
+			}
+			return true;
+		};
+		auto place = [&](uint64_t rva, const std::pair<uint64_t, uint64_t>& seg) {
+			f.rva     = rva;
+			f.segment = seg;
+			f.count   = 1;
+			f.cave    = true;
+			f.mask.assign(n, 0xCC);
+			for (size_t k = 0; k < n; k++) {
+				f.mask[k] = w.on[k] == w.off[k] ? -1 : 0xCC;
+			}
+		};
+		for (int pass = 0; pass < 2 && f.count == 0; pass++) {
+			for (const auto& g: found) {
+				if (g.count != 1 || g.cave || g.mask.empty() != (pass == 0)) {
+					continue;
+				}
+				const uint64_t rva = static_cast<uint64_t>(static_cast<int64_t>(w.source_address) + shift(g));
+				if (fits(rva, g.segment)) {
+					place(rva, g.segment);
+					::printf("Game cheat scan: %s: padding at the shift of %s, %lld bytes away\n", w.mod.c_str(),
+					         plan->writes[g.index].mod.c_str(), static_cast<long long>(shift(f)));
+					break;
+				}
+			}
+		}
+		const auto g = std::find_if(found.begin(), found.end(),
+		                            [](const Found& x) { return x.count == 1 && !x.cave; });
+		if (f.count != 0 || g == found.end()) {
+			continue;
+		}
+		auto used = [&](uint64_t rva) {
+			for (size_t i = 0; i < plan->writes.size(); i++) {
+				const auto& o  = plan->writes[i];
+				const auto  at = std::find_if(found.begin(), found.end(), [&](const Found& x) { return x.index == i; });
+				const uint64_t start = at != found.end() && at->count == 1 ? at->rva : o.source_address;
+				if (i != f.index && start < rva + n && rva < start + o.on.size()) {
+					return true;
+				}
+			}
+			return false;
+		};
+		const auto     want = static_cast<int64_t>(w.source_address) + shift(*g);
+		uint64_t       best = 0;
+		int64_t        dist = INT64_MAX;
+		for (uint64_t rva = (g->segment.first + 15) & ~uint64_t {15}; rva + n <= g->segment.first + g->segment.second;
+		     rva += 16) {
+			const int64_t d = std::llabs(static_cast<int64_t>(rva) - want);
+			if (d < dist && fits(rva, g->segment) && !used(rva)) {
+				best = rva, dist = d;
+			}
+		}
+		if (dist != INT64_MAX) {
+			place(best, g->segment);
+			::printf("Game cheat scan: %s: padding at 0x%llx, %lld bytes from the shift of %s\n", w.mod.c_str(),
+			         static_cast<unsigned long long>(best), static_cast<long long>(best) - static_cast<long long>(want),
+			         plan->writes[g->index].mod.c_str());
+		}
+	}
+	for (const auto& f: found) {
+		movable = movable && f.count == 1;
 	}
 	if (found.empty() || !movable) {
 		return false;
 	}
 	for (const auto& f: found) {
-		const auto shift = [&](const Found& g) {
-			return static_cast<int64_t>(g.rva) - static_cast<int64_t>(plan->writes[g.index].source_address);
-		};
-		if (!f.mask.empty() && std::none_of(found.begin(), found.end(), [&](const Found& g) {
-			    return g.mask.empty() && shift(g) == shift(f);
+		// Found only with targets open: trusted when another found edit (not a cave placed there)
+		// sits at the same shift, or alone with at least 24 fixed bytes.
+		if (f.mask.empty() || f.cave) {
+			continue;
+		}
+		const auto fixed = std::count_if(f.mask.begin(), f.mask.end(), [](int b) { return b >= 0; });
+		if (fixed < 24 && std::none_of(found.begin(), found.end(), [&](const Found& g) {
+			    return g.index != f.index && !g.cave && shift(g) == shift(f);
 		    })) {
-			::printf("Game cheat not moved: %s (%s found only with call targets open, not at the shift of "
-			         "an exactly found edit)\n",
-			         name.c_str(), plan->writes[f.index].mod.c_str());
+			::printf("Game cheat not moved: %s (%s found only with call targets open, %lld fixed bytes and "
+			         "no other edit at its shift)\n",
+			         name.c_str(), plan->writes[f.index].mod.c_str(), static_cast<long long>(fixed));
 			return false;
 		}
 	}
@@ -425,6 +579,170 @@ bool RelocateFeature(Plan* plan, const Program& program, const std::string& name
 	return true;
 }
 
+// Another game version where a feature could not be moved: for each of its edits that differs, the
+// best partial match of its byte check within 64 KiB of every shift seen on this copy (and 0), with
+// 64 bytes around it; for a cave the bytes at each shift. One player log is then enough to write
+// that version's edits by hand.
+void LogPortHelp(const Program& program, const std::vector<Write>& writes, std::vector<int64_t> shifts) {
+	constexpr int64_t Window = 0x10000;
+	constexpr size_t  Around = 64;
+	if (std::find(shifts.begin(), shifts.end(), 0) == shifts.end()) {
+		shifts.push_back(0);
+	}
+	const auto* ehdr    = program.elf->GetEhdr();
+	const auto* phdr    = program.elf->GetPhdr();
+	auto        segment = [&](int64_t rva, std::pair<uint64_t, uint64_t>* range) {
+		for (Elf64_Half index = 0; index < ehdr->e_phnum; index++) {
+			const auto& s = phdr[index];
+			if (s.p_type == PT_LOAD && rva >= static_cast<int64_t>(s.p_vaddr) &&
+			    rva < static_cast<int64_t>(s.p_vaddr + s.p_filesz)) {
+				*range = {s.p_vaddr, s.p_vaddr + s.p_filesz};
+				return true;
+			}
+		}
+		return false;
+	};
+	auto hex = [&](uint64_t from, uint64_t to) {
+		std::string out;
+		char        b[3];
+		for (const auto* at = reinterpret_cast<const uint8_t*>(program.base_vaddr + from);
+		     at < reinterpret_cast<const uint8_t*>(program.base_vaddr + to); at++) {
+			std::snprintf(b, sizeof(b), "%02X", *at);
+			out += b;
+		}
+		return out;
+	};
+	for (const auto& w: writes) {
+		const uint64_t here = program.base_vaddr + w.source_address;
+		if (IsZero(w.off) || w.off.size() < 8 ||
+		    (IsInsideProgram(program, here, w.off.size()) &&
+		     std::memcmp(reinterpret_cast<const void*>(here), w.off.data(), w.off.size()) == 0)) {
+			continue;
+		}
+		const size_t n = w.off.size();
+		if (IsCave(w.off, w.on)) {
+			for (const auto s: shifts) {
+				std::pair<uint64_t, uint64_t> r;
+				const int64_t                 at = static_cast<int64_t>(w.source_address) + s;
+				if (segment(at, &r) && static_cast<uint64_t>(at) + n <= r.second) {
+					::printf("Game cheat port: %s (cave) at shift %lld holds %s\n", w.mod.c_str(),
+					         static_cast<long long>(s), hex(at, at + n).c_str());
+				}
+			}
+			continue;
+		}
+		auto pattern = MaskRelative(w.off, w.on);
+		if (pattern.empty()) {
+			pattern.assign(w.off.begin(), w.off.end());
+		}
+		const auto fixed = std::count_if(pattern.begin(), pattern.end(), [](int b) { return b >= 0; });
+		int        best  = -1;
+		int        ties  = 0;
+		uint64_t   best_at = 0;
+		for (const auto s: shifts) {
+			std::pair<uint64_t, uint64_t> r;
+			const int64_t                 center = static_cast<int64_t>(w.source_address) + s;
+			if (!segment(center, &r)) {
+				continue;
+			}
+			const uint64_t from = std::max<int64_t>(static_cast<int64_t>(r.first), center - Window);
+			const uint64_t to   = std::min<int64_t>(static_cast<int64_t>(r.second - n), center + Window);
+			for (uint64_t at = from; at <= to; at++) {
+				const auto* b     = reinterpret_cast<const uint8_t*>(program.base_vaddr + at);
+				int         score = 0;
+				for (size_t k = 0; k < n; k++) {
+					score += pattern[k] >= 0 && b[k] == pattern[k] ? 1 : 0;
+				}
+				if (score > best) {
+					best = score, best_at = at, ties = 0;
+				} else if (score == best && at != best_at) {
+					ties++;
+				}
+			}
+		}
+		if (best < 0) {
+			continue;
+		}
+		std::pair<uint64_t, uint64_t> r;
+		segment(static_cast<int64_t>(best_at), &r);
+		const uint64_t from = std::max<uint64_t>(r.first, best_at - std::min<uint64_t>(best_at, Around));
+		const uint64_t to   = std::min<uint64_t>(r.second, best_at + n + Around);
+		::printf("Game cheat port: %s at 0x%llx: best %d of %lld at 0x%llx (%lld bytes away%s), bytes from 0x%llx: %s\n",
+		         w.mod.c_str(), static_cast<unsigned long long>(w.source_address), best,
+		         static_cast<long long>(fixed), static_cast<unsigned long long>(best_at),
+		         static_cast<long long>(best_at) - static_cast<long long>(w.source_address),
+		         ties > 0 ? (", " + std::to_string(ties) + " ties").c_str() : "",
+		         static_cast<unsigned long long>(from), hex(from, to).c_str());
+	}
+}
+
+// Pace v3 for the game versions before 01.006, known to work there: the same clock patch (real frame
+// time, at most 2 steps a frame) with its code in a zero area. From the UFC 6 cheats for 01.004.000
+// and 01.005.000 by github.com/Danteh3-lab/kytyps5-2player-patch. Used when the cheat file's Pace v3
+// does not fit this copy and every byte check of the version's rows matches.
+struct KnownEdit {
+	const char* version;
+	uint64_t    address;
+	const char* off;
+	const char* on;
+};
+constexpr KnownEdit KnownPace[] = {
+	    {"01.004.000", 0x7ED8640, "00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000", "4D89EC4C2B63384C89E0488B4B20488D14094839D0480F4FC24885C0480F4EC1488945C0488D7DC8488945C8E9F8CA15F8"},
+	    {"01.004.000", 0x7ED86C0, "00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000", "488B7B28BE01000000488B07FF10482B4338488B4B20488D14094839D0480F4FC24885C0480F4EC1488945C0C4C17A104704E99ECC15F8"},
+	    {"01.004.000", 0x35156, "488B43204D89EC4C2B6338488D7DC8488945C8", "E9E534EA079090909090909090909090909090"},
+	    {"01.004.000", 0x3517B, "488B4320", "488B45C0"},
+	    {"01.004.000", 0x3538F, "C4C17A104704", "E92C33EA0790"},
+	    {"01.005.000", 0x7EE9D00, "00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000", "4D89EC4C2B63384C89E0488B4B20488D14094839D0480F4FC24885C0480F4EC1488945C0488D7DC8488945C8E938B414F8"},
+	    {"01.005.000", 0x7EE9D80, "00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000", "488B7B28BE01000000488B07FF10482B4338488B4B20488D14094839D0480F4FC24885C0480F4EC1488945C0C4C17A104704E9DEB514F8"},
+	    {"01.005.000", 0x35156, "488B43204D89EC4C2B6338488D7DC8488945C8", "E9A54BEB079090909090909090909090909090"},
+	    {"01.005.000", 0x3517B, "488B4320", "488B45C0"},
+	    {"01.005.000", 0x3538F, "C4C17A104704", "E9EC49EB0790"},
+};
+
+std::vector<uint8_t> FromHex(const char* text) {
+	std::vector<uint8_t> out;
+	for (; text[0] != 0 && text[1] != 0; text += 2) {
+		out.push_back(static_cast<uint8_t>(std::stoi(std::string(text, 2), nullptr, 16)));
+	}
+	return out;
+}
+
+// Puts the known Pace v3 rows for this game version in place of the cheat file's, if they all fit.
+bool UseKnownPace(Plan* plan, const Program& program, size_t first) {
+	std::string version;
+	SystemContentParamSfoGetString("APP_VER", &version);
+	std::vector<Write> rows;
+	for (const auto& k: KnownPace) {
+		if (version != k.version) {
+			continue;
+		}
+		Write w;
+		w.source_address = k.address;
+		w.off            = FromHex(k.off);
+		w.on             = FromHex(k.on);
+		w.mod            = "Pace v3: known " + version;
+		// A zero check past the module's end is a code cave in new memory (AllocateCave).
+		const uint64_t at     = program.base_vaddr + w.source_address;
+		const bool     inside = IsInsideProgram(program, at, w.off.size());
+		if ((inside || !IsZero(w.off)) &&
+		    (!inside || std::memcmp(reinterpret_cast<const void*>(at), w.off.data(), w.off.size()) != 0)) {
+			::printf("Game cheat: known Pace v3 for %s does not fit at 0x%llx\n", version.c_str(),
+			         static_cast<unsigned long long>(k.address));
+			return false;
+		}
+		rows.push_back(std::move(w));
+	}
+	if (rows.empty()) {
+		return false;
+	}
+	plan->writes.erase(std::remove_if(plan->writes.begin() + static_cast<ptrdiff_t>(first), plan->writes.end(),
+	                                  [](const Write& w) { return FeatureOf(w.mod) == "Pace v3"; }),
+	                   plan->writes.end());
+	plan->writes.insert(plan->writes.end(), rows.begin(), rows.end());
+	::printf("Game cheat: Pace v3 from the known %s edits (%zu)\n", version.c_str(), rows.size());
+	return true;
+}
+
 bool DropMismatchedFeatures(Plan* plan, const Program& program) {
 	auto                     feature = FeatureOf;
 	const size_t             hooks = plan->log_hooks.size();
@@ -470,14 +788,32 @@ bool DropMismatchedFeatures(Plan* plan, const Program& program) {
 	}
 	std::sort(bad.begin(), bad.end());
 	bad.erase(std::unique(bad.begin(), bad.end()), bad.end());
+	std::vector<int64_t> shifts;
 	bad.erase(std::remove_if(bad.begin(), bad.end(),
 	                         [&](const std::string& name) {
-		                         return RelocateFeature(plan, program, name, hooks);
+		                         if (name == "Pace v3") {
+			                         // The general move is tried on a copy too, only for the log (a
+			                         // later version has no known rows).
+			                         Plan probe = *plan;
+			                         const bool moved = RelocateFeature(&probe, program, name, hooks, &shifts);
+			                         if (UseKnownPace(plan, program, hooks)) {
+				                         return true;
+			                         }
+			                         if (moved) {
+				                         *plan = std::move(probe);
+			                         }
+			                         return moved;
+		                         }
+		                         return RelocateFeature(plan, program, name, hooks, &shifts);
 	                         }),
 	          bad.end());
 	auto is_bad = [&](const std::string& mod) {
 		return std::find(bad.begin(), bad.end(), feature(mod)) != bad.end();
 	};
+	std::vector<Write> missed;
+	std::copy_if(plan->writes.begin() + static_cast<ptrdiff_t>(hooks), plan->writes.end(),
+	             std::back_inserter(missed), [&](const Write& write) { return is_bad(write.mod); });
+	LogPortHelp(program, missed, shifts);
 	plan->writes.erase(std::remove_if(plan->writes.begin() + static_cast<ptrdiff_t>(hooks),
 	                                  plan->writes.end(),
 	                                  [&](const Write& write) { return is_bad(write.mod); }),
@@ -624,12 +960,258 @@ bool Apply(const std::filesystem::path& plan_path, Program* main_program,
 	return true;
 }
 
+namespace {
+
+// UFC 6 game-speed meter, so a play log shows how fast the game's own time moved (all on by default,
+// KYTY_GAME_SPEED=0: off). Times are ns (the clocks' step is 1e9 / rate: 16666666 at 60).
+//
+// 1. The clock Pace v3 patches (eboot 0x35100, the same in 01.004-01.006) stores the game time it
+// advances this tick at [r14+8] (the fixed step [rbx+0x20] without Pace v3; the guest-clock time
+// since the last tick, at most 2 steps, with it) and the guest-clock time since the last tick
+// ([rbx+0x38] = last tick) beside it. A jump after those stores adds both to counters.
+// 2. The game has more clock classes (0x458e660/760/860: real time, fixed step, paced; 0x2a46810;
+// others) that Pace v3 does not touch. Every one converts its advance with 0x14ff390 (rdi = &time,
+// xmm0 = scale), so a hook on that function's entry sums time x scale per return address: which
+// clock code ran in a window and how much game time it handed out.
+struct GameSpeed {
+	uint64_t advance;  // game time the ticks advanced
+	uint64_t real;     // guest-clock time between the ticks
+	uint64_t ticks;
+	uint64_t clamped;  // ticks that advanced less than the real time (Pace v3: a frame over 2 steps)
+	uint64_t fixed;    // ticks that advanced exactly the fixed step (frame-tied)
+	uint64_t switches; // ticks on another clock object (rbx) than the tick before
+	uint64_t clock;    // the last tick's clock object
+	uint64_t step;     // the last tick's fixed step, [rbx+0x20]
+	uint64_t overflow; // 0x14ff390 calls from more return addresses than Sites has
+	uint64_t pad[7];
+	struct Site {
+		uint64_t ret; // return address, 0 = free
+		uint64_t calls;
+		double   time; // sum of time x scale, ns
+	} sites[32];
+};
+GameSpeed*  g_speed       = nullptr;
+uint64_t    g_speed_base  = 0;
+const char* g_speed_patch = "";
+
+void InstallGameSpeed(const Program* program) {
+	using namespace Xbyak::util;
+	const char* env = KYTY_GETENV("KYTY_GAME_SPEED");
+	if (program == nullptr || program->base_vaddr == 0 || (env != nullptr && std::strcmp(env, "0") == 0)) {
+		return;
+	}
+	const uint64_t base = program->base_vaddr;
+	const auto     is   = [&](uint64_t offset, std::initializer_list<uint8_t> bytes) {
+        return IsInsideProgram(*program, base + offset, bytes.size()) &&
+               std::memcmp(reinterpret_cast<const void*>(base + offset), bytes.begin(), bytes.size()) == 0;
+	};
+	// Mode 0/1 tick: mov [r14+8], rax; mov [r14+0x10], r12; mov [r14+0x18], r12 (rax advance, r12 real).
+	// Mode 2 tick: sub rax, [rbx+0x38]; lea rdi, [rbp-0x38] (then rax real; the advance is at [r14+8]).
+	// 0x14ff390 entry: push rbp; mov rbp, rsp; push r15; push r14.
+	constexpr uint64_t A = 0x3517F, AEnd = 0x3518B, B = 0x353CA, BEnd = 0x353D2, C = 0x14FF390, CEnd = 0x14FF398;
+	if (!is(A, {0x49, 0x89, 0x46, 0x08, 0x4D, 0x89, 0x66, 0x10, 0x4D, 0x89, 0x66, 0x18}) ||
+	    !is(B, {0x48, 0x2B, 0x43, 0x38, 0x48, 0x8D, 0x7D, 0xC8}) ||
+	    !is(C, {0x55, 0x48, 0x89, 0xE5, 0x41, 0x57, 0x41, 0x56})) {
+		std::string title;
+		if (!SystemContentParamSfoGetString("TITLE_ID", &title) || title == "PPSA23566") {
+			::printf("Game speed meter: off (the UFC 6 clock code differs in this game)\n");
+		}
+		return;
+	}
+	// Pace v3's three clock hooks: in place (jmp, mov rax, [rbp-0x40], jmp), or the game's own code.
+	const bool hooked   = is(0x35156, {0xE9}) && is(0x3517B, {0x48, 0x8B, 0x45, 0xC0}) && is(0x3538F, {0xE9});
+	const bool original = is(0x35156, {0x48, 0x8B, 0x43, 0x20}) && is(0x3517B, {0x48, 0x8B, 0x43, 0x20}) &&
+	                      is(0x3538F, {0xC4, 0xC1, 0x7A, 0x10, 0x47, 0x04});
+	g_speed_patch = hooked ? "active" : original ? "missing" : "partial";
+
+	constexpr uint64_t Size = 0x4000;
+	constexpr uint64_t Code = 0x1000; // counters below, code above
+	static_assert(sizeof(GameSpeed) <= Code);
+	const uint64_t memory = Libs::LibKernel::Memory::AllocateRuntimeMemory(
+	    (base + program->mapped_size + Size - 1) & ~(Size - 1), Size,
+	    Common::VirtualMemory::Mode::ExecuteReadWrite, "game_speed_meter");
+	if (memory == 0) {
+		::printf("Game speed meter: off (no memory for its code)\n");
+		return;
+	}
+	auto* speed = reinterpret_cast<GameSpeed*>(memory);
+	*speed      = {};
+	const auto at = [](const void* field) { return qword[rip + field]; };
+	uint64_t   stub_a = 0;
+	uint64_t   stub_b = 0;
+	uint64_t   stub_c = 0;
+	{
+		Xbyak::ClearError();
+		Xbyak::CodeGenerator c(Size - Code, reinterpret_cast<void*>(memory + Code));
+		const auto           count = [&](const Xbyak::Reg64& advance, const Xbyak::Reg64& real) {
+            Xbyak::Label full, moved, same;
+            c.add(at(&speed->advance), advance);
+            c.add(at(&speed->real), real);
+            c.inc(at(&speed->ticks));
+            c.cmp(advance, real);
+            c.jge(full);
+            c.inc(at(&speed->clamped));
+            c.L(full);
+            c.cmp(advance, qword[rbx + 0x20]);
+            c.jne(moved);
+            c.inc(at(&speed->fixed));
+            c.L(moved);
+            c.cmp(at(&speed->clock), rbx);
+            c.je(same);
+            c.mov(at(&speed->clock), rbx);
+            c.inc(at(&speed->switches));
+            c.L(same);
+		};
+		const auto a = c.getCurr<uint64_t>();
+		c.mov(qword[r14 + 8], rax);
+		c.mov(qword[r14 + 0x10], r12);
+		c.mov(qword[r14 + 0x18], r12);
+		count(rax, r12);
+		c.mov(rax, qword[rbx + 0x20]); // rax is dead here (its next use is a load)
+		c.mov(at(&speed->step), rax);
+		c.jmp(reinterpret_cast<const void*>(base + AEnd));
+
+		const auto b = c.getCurr<uint64_t>();
+		c.sub(rax, qword[rbx + 0x38]);
+		c.mov(rdi, qword[r14 + 8]); // rdi is set by the lea below
+		count(rdi, rax);
+		c.mov(rdi, qword[rbx + 0x20]);
+		c.mov(at(&speed->step), rdi);
+		c.lea(rdi, qword[rbp - 0x38]);
+		c.jmp(reinterpret_cast<const void*>(base + BEnd));
+
+		// 0x14ff390 entry (arguments rdi and xmm0 only, so rax, rcx, r10, r11 and xmm1 are free): find or
+		// take the return address's slot, add 1 call and [rdi] x xmm0. ponytail: linear scan of 32
+		// slots, a few ns a call; a hash if the game ever calls this thousands of times a frame.
+		const auto  cc = c.getCurr<uint64_t>();
+		Xbyak::Label scan, next, take, hit, full, done;
+		c.mov(r10, qword[rsp]);
+		c.lea(r11, at(&speed->sites[0]));
+		c.mov(ecx, 32);
+		c.L(scan);
+		c.mov(rax, qword[r11]);
+		c.cmp(rax, r10);
+		c.je(hit);
+		c.test(rax, rax);
+		c.jz(take);
+		c.L(next);
+		c.add(r11, sizeof(GameSpeed::Site));
+		c.dec(ecx);
+		c.jnz(scan);
+		c.L(full);
+		c.inc(at(&speed->overflow));
+		c.jmp(done);
+		c.L(take);
+		c.lock();
+		c.cmpxchg(qword[r11], r10); // rax = 0: claim the free slot; else rax = its new owner
+		c.je(hit);
+		c.cmp(rax, r10);
+		c.jne(next);
+		c.L(hit);
+		c.inc(qword[r11 + 8]);
+		c.vcvtsi2sd(xmm1, xmm1, qword[rdi]);
+		c.vmulsd(xmm1, xmm1, xmm0);
+		c.vaddsd(xmm1, xmm1, qword[r11 + 16]);
+		c.vmovsd(qword[r11 + 16], xmm1);
+		c.L(done);
+		c.push(rbp);
+		c.mov(rbp, rsp);
+		c.push(r15);
+		c.push(r14);
+		c.jmp(reinterpret_cast<const void*>(base + CEnd));
+		stub_a = a;
+		stub_b = b;
+		stub_c = cc;
+	}
+	(void)Common::VirtualMemory::FlushInstructionCache(memory, Size);
+
+	const auto jump_a = ModLog::Stub::Jump(base + A, stub_a, AEnd - A);
+	const auto jump_b = ModLog::Stub::Jump(base + B, stub_b, BEnd - B);
+	const auto jump_c = ModLog::Stub::Jump(base + C, stub_c, CEnd - C);
+	if (Xbyak::GetError() != 0 || stub_c == 0 || jump_a.empty() || jump_b.empty() || jump_c.empty()) {
+		Libs::LibKernel::Memory::FreeGuestMemory(memory, Size);
+		::printf("Game speed meter: off (its code could not be placed)\n");
+		return;
+	}
+	g_speed      = speed;
+	g_speed_base = base;
+	const auto put = [base](uint64_t offset, const std::vector<uint8_t>& jump) {
+		std::memcpy(reinterpret_cast<void*>(base + offset), jump.data(), jump.size());
+		(void)Common::VirtualMemory::FlushInstructionCache(base + offset, jump.size());
+	};
+	put(A, jump_a);
+	put(B, jump_b);
+	put(C, jump_c);
+	::printf("Game speed meter: on (clock pace patch %s)\n", g_speed_patch);
+}
+
+} // namespace
+
+std::string GameSpeedLine() {
+	if (g_speed == nullptr) {
+		return {};
+	}
+	const auto read = [](const uint64_t& field) { return *reinterpret_cast<const volatile uint64_t*>(&field); };
+	constexpr int   N = 6;
+	static uint64_t last[N] {};
+	const uint64_t  now[N] = {read(g_speed->advance), read(g_speed->real),  read(g_speed->ticks),
+	                          read(g_speed->clamped), read(g_speed->fixed), read(g_speed->switches)};
+	uint64_t        d[N];
+	for (int i = 0; i < N; i++) {
+		d[i]    = now[i] - last[i];
+		last[i] = now[i];
+	}
+	char line[320];
+	if (d[2] == 0) {
+		std::snprintf(line, sizeof(line), "  game-speed: no game clock ticks, patch=%s\n", g_speed_patch);
+	} else {
+		const auto advance = static_cast<double>(static_cast<int64_t>(d[0])) / 1e9;
+		const auto real    = static_cast<double>(static_cast<int64_t>(d[1])) / 1e9;
+		std::snprintf(line, sizeof(line),
+		              "  game-speed: game advanced %.1f s in %.1f s real (%.1f%%), ticks=%llu, clamped=%llu, "
+		              "fixed-step=%llu, step=%.2fms, clock-changes=%llu, patch=%s\n",
+		              advance, real, real > 0.0 ? 100.0 * advance / real : 0.0,
+		              static_cast<unsigned long long>(d[2]), static_cast<unsigned long long>(d[3]),
+		              static_cast<unsigned long long>(d[4]), static_cast<double>(read(g_speed->step)) / 1e6,
+		              static_cast<unsigned long long>(d[5]), g_speed_patch);
+	}
+	std::string text = line;
+	// Every clock's conversion call (0x14ff390) in this window: call site, calls, time x scale handed out.
+	static uint64_t last_calls[32] {};
+	static double   last_time[32] {};
+	std::string     sites;
+	for (int i = 0; i < 32; i++) {
+		const auto& site = g_speed->sites[i];
+		const auto  ret  = read(site.ret);
+		if (ret == 0) {
+			break;
+		}
+		const auto   calls = read(site.calls);
+		const double time  = *reinterpret_cast<const volatile double*>(&site.time);
+		if (calls != last_calls[i]) {
+			std::snprintf(line, sizeof(line), " 0x%llx n=%llu %.1fs", static_cast<unsigned long long>(ret - 5 - g_speed_base),
+			              static_cast<unsigned long long>(calls - last_calls[i]), (time - last_time[i]) / 1e9);
+			sites += line;
+		}
+		last_calls[i] = calls;
+		last_time[i]  = time;
+	}
+	if (const auto overflow = read(g_speed->overflow); overflow != 0) {
+		sites += " other-sites-total=" + std::to_string(overflow);
+	}
+	if (!sites.empty()) {
+		text += "  game-clocks:" + sites + "\n";
+	}
+	return text;
+}
+
 // ASTRO BOT 01.007.000 picks its render size from five modes (0: 1920x1080, 1 and 2: 2432x1368,
 // 3: 3328x1872, 4: 3840x2160) by GPU time; two functions take the mode, one for levels and one
 // for the galaxy map. With KYTY_ASTRO_FIXED_RESOLUTION=1 the window size chosen for the game fixes
 // the mode instead: up to 1080 lines 1080p, up to 1440 lines 2432x1368, above 3840x2160. Off by
 // default: the same patch is a cheat file (_Patches/PPSA21564.json, chosen in the launcher).
 void ApplyBuiltIn(Program* main_program) {
+	InstallGameSpeed(main_program);
 	std::string title_id;
 	std::string version;
 	const char* enabled = KYTY_GETENV("KYTY_ASTRO_FIXED_RESOLUTION");
@@ -692,9 +1274,10 @@ bool ApplyPending(Program* program) {
 			return true;
 		}
 	}
-	::printf("Game cheat: matched %s with source base 0x%llx\n",
+	::printf("Game cheat: matched %s with source base 0x%llx (loaded at 0x%llx)\n",
 	         program->file_name.filename().string().c_str(),
-	         static_cast<unsigned long long>(source_base));
+	         static_cast<unsigned long long>(source_base),
+	         static_cast<unsigned long long>(program->base_vaddr));
 
 	std::string error;
 	if (!ApplyWrites(g_pending_plan.get(), *program, &error)) {

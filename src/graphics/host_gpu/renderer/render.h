@@ -126,7 +126,7 @@ struct DrawAutoArgs {
 };
 
 struct SubmitInfo {
-	static constexpr uint32_t MaxSemaphores = 3;
+	static constexpr uint32_t MaxSemaphores = 4;
 
 	std::array<vk::Semaphore, MaxSemaphores>          wait_semaphores {};
 	std::array<uint64_t, MaxSemaphores>               wait_ticks {};
@@ -306,7 +306,10 @@ private:
 
 	void Begin();
 	void End() const;
+	// The open buffer is an async one between two slices: graphics work needs its own first.
+	void LeaveAsyncBundle() const;
 
+	bool                m_async_held = false; // CommandScheduler::AsyncHeld.
 	RenderContext&      m_context;
 	GraphicContext&     m_graphics;
 	vk::CommandBuffer   m_buffer          = nullptr;
@@ -384,7 +387,20 @@ public:
 
 private:
 	friend class CmdSplitWorker;
+	friend class DrawForker;
 	void DrawIndex(uint64_t submit_id, CommandBuffer& buffer, const DrawIndexArgs& args);
+	// KYTY_FORK_DRAWS: the state that follows the command stream rather than this executor, taken
+	// over when the stream's draws move to this executor from `other` (the pending shader writes).
+	void TakeStreamState(const RenderExecutor& other) { m_pending_writes = other.m_pending_writes; }
+	// KYTY_FORK_DRAWS: the read-only fork worker gave a draw up half-way (ForkBailSignal). Forgets
+	// what the draw may have left half-updated in this executor.
+	void AbortForkDraw();
+	// The target memos of the GPU thread's executor, for the fork lane's first draw (they carry
+	// their own generations; the draw chain does not move: it counts on its lane's register clock).
+	void SeedForkTargets(const RenderExecutor& other) {
+		m_color_target_sources = other.m_color_target_sources;
+		m_depth_target_source  = other.m_depth_target_source;
+	}
 	void DrawAuto(uint64_t submit_id, CommandBuffer& buffer, const DrawAutoArgs& args);
 
 	struct GraphicsBindings {

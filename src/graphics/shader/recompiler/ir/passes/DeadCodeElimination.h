@@ -14,8 +14,10 @@ void RemoveIdentities(const BlockList& blocks);
 void EliminateDeadCode(const BlockList& blocks, std::span<const Value> roots = {});
 // The values the resource plan of `program` refers to directly (descriptor dwords, indirect
 // descriptor selectors, scalar reads): roots for EliminateDeadCode while the plan is still
-// extracted from the IR. Off by default: KYTY_DCE_PLAN_ROOTS=1 returns them.
-std::vector<Value> PlanRoots(const Program& program);
+// extracted from the IR. `required`: always return them (the DCE after resource tracking, which
+// must not free a value the plan still reads). Otherwise off by default: KYTY_DCE_PLAN_ROOTS=1
+// returns them; inside resource tracking keeping them alive changes what the tracker collects.
+std::vector<Value> PlanRoots(const Program& program, bool required = false);
 // Replaces selects of a lane's new or old value by the new value where the old one is never
 // needed: every consumer of the result is masked by the select's condition again.
 // Returns how many it replaced.

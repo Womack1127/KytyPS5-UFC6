@@ -16,6 +16,7 @@ void Probe(const char* tag); // graphics/host_gpu/renderer/dlss.h (a test, KYTY_
 } // namespace Libs::Graphics::Dlss
 #include "emulator.h"
 #include "graphics/host_gpu/renderer/pipeline/shaderBench.h"
+#include "graphics/host_gpu/renderer/threadSampler.h"
 #include "kytyGitVersion.h"
 #include "loader/gamePatch.h"
 
@@ -401,8 +402,25 @@ static void ApplyTitleProfile(RunOptions& options, const std::string& title_id) 
 		// a physical core to themselves, sibling idle (host scheduling only): arena -1.3..1.6
 		// ms/frame for Thread_Gpu in two pairs, pictures clean. Core numbers fit
 		// a one-CCD CPU; core 0 stays with the OS.
-		KYTY_SET_DEFAULT_SWITCH("KYTY_GPU_CORE", "1");
-		KYTY_SET_DEFAULT_SWITCH("KYTY_SPEC_CORE", "2");
+		// Two reserved physical cores leave too little on a CPU with fewer than 6 physical cores
+		// (i3-12100F: 2 of 4 left for the game threads, shader compiles and Windows), so the
+		// defaults are not set there. Values the user set himself still apply.
+		const uint32_t physical_cores = Libs::Graphics::PhysicalCoreCount();
+		if (physical_cores != 0 && physical_cores < 6) {
+			::printf("core reserve: %u physical cores, reserved cores off (needs 6+)\n", physical_cores);
+			::fflush(stdout);
+		} else {
+			KYTY_SET_DEFAULT_SWITCH("KYTY_GPU_CORE", "1");
+			KYTY_SET_DEFAULT_SWITCH("KYTY_SPEC_CORE", "2");
+			// The multi-thread draw worker (KYTY_FORK_DRAWS) gets a third core only where 5 stay for the game.
+			// 1.3.5 (6+ cores): a second draw worker (no core of its own, 25% of each run per worker). Live
+			// 2026-12-19, PGO, 8 cores, 4 rounds: 58.1 -> 59.0 fps, p95 19.3 -> 18.7 ms, 1% low 39.9 -> 41.1, mismatch 0.
+			KYTY_SET_DEFAULT_SWITCH("KYTY_FORK_WORKERS", "2");
+			KYTY_SET_DEFAULT_SWITCH("KYTY_FORK_WORKER_PERCENT", "25");
+			if (physical_cores >= 8) {
+				KYTY_SET_DEFAULT_SWITCH("KYTY_FORK_CORE", "3");
+			}
+		}
 		// The opponent's shorts (cloth): the copy cs f00685dcc53ec93e read its record count through
 		// the BDA and got 0 in some frames; validated with the native-CFG address the read is a
 		// flattened slot.

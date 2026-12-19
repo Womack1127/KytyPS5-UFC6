@@ -1,3 +1,4 @@
+#include "graphics/host_gpu/renderer/forkJoin.h"
 #include "graphics/host_gpu/renderer/passCensus.h"
 #include "graphics/host_gpu/renderer/commandScheduler.h"
 
@@ -37,6 +38,20 @@ namespace Libs::Graphics {
 static thread_local CommandScheduler* g_deferred_callback_scheduler = nullptr;
 // KYTY_ASYNC_QUEUE: the scheduler whose async buffers the observer checks (the render one).
 static CommandScheduler* g_async_scheduler = nullptr;
+
+HairQueue HairQueueMode() noexcept {
+	static const HairQueue mode = [] {
+		const char* text = KYTY_GETENV("KYTY_HAIR_QUEUE");
+		if (text == nullptr || text[0] == '\0' || text[0] == '0') {
+			return HairQueue::Off;
+		}
+		return std::strcmp(text, "dry") == 0    ? HairQueue::Dry
+		       : std::strcmp(text, "join") == 0 ? HairQueue::Join
+		       : std::strcmp(text, "1") == 0    ? HairQueue::On
+		                                        : HairQueue::Off;
+	}();
+	return mode;
+}
 
 namespace {
 
@@ -141,9 +156,11 @@ CommandScheduler::~CommandScheduler() {
 	if (m_zone_pool != nullptr) {
 		m_graphics.device.destroyQueryPool(m_zone_pool, nullptr);
 	}
-	if (m_async_queue) {
+	if (g_async_scheduler == this) {
 		g_async_observer  = nullptr;
 		g_async_scheduler = nullptr;
+	}
+	if (m_async_queue) {
 		m_graphics.device.destroySemaphore(m_gfx_semaphore, nullptr);
 		m_graphics.device.destroySemaphore(m_async_semaphore, nullptr);
 	}
@@ -220,6 +237,7 @@ void CommandScheduler::Flush() {
 }
 
 void CommandScheduler::Flush(SubmitInfo& submit) {
+	ForkGuard("submit");
 	Submit(submit);
 	BeginNext();
 }
@@ -241,6 +259,7 @@ static uint64_t SteadyNs() {
 }
 
 void CommandScheduler::Finish() {
+	ForkGuard("submit");
 	CheckActive();
 	{
 		DrainStats::WaitTimer timer(DrainStats::Kind::FullDrain);
@@ -268,7 +287,15 @@ void CommandScheduler::Finish() {
 
 void CommandScheduler::Wait(uint64_t tick) {
 	EXIT_IF(tick > CurrentTick());
+	if (ForkReadOnly()) [[unlikely]] {
+		// The fork worker neither submits nor waits for the GPU.
+		if (!IsFree(tick)) {
+			ForkGuard("tick wait");
+		}
+		return;
+	}
 	if (tick == CurrentTick()) {
+		ForkNote("submit");
 		CheckActive();
 		PassCensus::NoteEnd(PassCensus::EndReason::ForcedGpuWait);
 		DrainStats::WaitTimer timer(DrainStats::Kind::FullDrain);
@@ -288,6 +315,9 @@ void CommandScheduler::Wait(uint64_t tick) {
 }
 
 void CommandScheduler::PopPendingOperations(bool wait_for_priority) {
+	if (ForkWorker()) [[unlikely]] {
+		return;
+	}
 	// KYTY_DEBUG_AB=prioritywait: draw and dispatch entry wait as the draining callers do, in
 	// alternate windows.
 	static const bool wait_ab = AbSelected("prioritywait");
@@ -334,6 +364,12 @@ void CommandScheduler::PopPendingOperations(bool wait_for_priority) {
 }
 
 void CommandScheduler::DeferOperation(Common::UniqueFunction<void>&& operation) {
+	// The queue belongs to the GPU thread: only the worker stops here. (No note on the GPU thread:
+	// it may hold a cache lock here that the worker waits for, and queuing changes nothing the
+	// worker reads. What led to the deferral has its own guard.)
+	if (ForkReadOnly()) [[unlikely]] {
+		ForkGuard("deferred operation");
+	}
 	QueueOperation(std::move(operation), false);
 }
 
@@ -454,11 +490,72 @@ bool CommandScheduler::IsFree(uint64_t tick) {
 	return m_master.IsFree(tick);
 }
 
+bool CommandScheduler::ForkPossible() const noexcept {
+	return m_stream != nullptr && CommandRecordingDeferred() && Active() && !m_command.IsInvalid() &&
+	       !m_command_async && !m_async_slice && !AsyncOutstanding();
+}
+
+CommandBuffer& CommandScheduler::PrepareForkCommand(uint32_t lane, HW::Context& registers,
+                                                    HW::UserConfig& user_config,
+                                                    HW::Shader& shaders) {
+	if (m_fork_command[lane] == nullptr) {
+		m_fork_command[lane].reset(new CommandBuffer(*this));
+		m_fork_capture[lane] = std::make_unique<CommandCapture>();
+	}
+	// Records a pending compute-chain barrier and deferred dispatches now, so that the worker's
+	// Handle() has nothing to record.
+	(void)m_command.Handle();
+	auto& fork = *m_fork_command[lane];
+	fork.Bind(registers, user_config, shaders);
+	fork.m_buffer                 = m_command.m_buffer;
+	fork.m_rendering              = m_command.m_rendering;
+	fork.m_render_state           = m_command.m_render_state;
+	fork.m_compute_access_pending = false;
+	fork.m_indirect_visible       = false;
+	fork.m_chain_writes.clear();
+	fork.ResetChainDeps();
+	fork.m_pending_shader_writes = m_command.m_pending_shader_writes;
+	fork.InvalidateGraphicsState();
+	return fork;
+}
+
+bool CommandScheduler::ForkCommandCurrent() const noexcept {
+	return m_fork_command[0] != nullptr && m_fork_command[0]->m_buffer == m_command.m_buffer &&
+	       m_fork_command[0]->m_rendering == m_command.m_rendering &&
+	       (!m_command.m_rendering || m_fork_command[0]->m_render_state == m_command.m_render_state);
+}
+
+void CommandScheduler::SpliceFork(uint32_t lane, uint64_t from, uint64_t to) {
+	EXIT_IF(m_stream == nullptr);
+	EXIT_IF(m_fork_command[lane]->m_buffer != m_command.m_buffer);
+	m_fork_capture[lane]->Splice(*m_stream, from, to);
+	// One small packet stands for many commands: the consumer may sleep through it otherwise.
+	m_stream->Wake();
+	const auto& fork                  = *m_fork_command[lane];
+	m_command.m_rendering             = fork.m_rendering;
+	m_command.m_render_state          = fork.m_render_state;
+	m_command.m_pending_shader_writes |= fork.m_pending_shader_writes;
+	m_command.m_compute_access_pending = fork.m_compute_access_pending;
+	m_command.m_indirect_visible      = fork.m_indirect_visible;
+	m_command.m_chain_writes          = fork.m_chain_writes;
+	m_command.m_dep_before            = fork.m_dep_before;
+	m_command.m_dep_current           = fork.m_dep_current;
+	m_command.m_dep_unplaced          = fork.m_dep_unplaced;
+	m_command.m_dep_deferred          = fork.m_dep_deferred;
+	m_command.m_dep_fenced            = fork.m_dep_fenced;
+	// The worker's draws left their own pipeline and dynamic state behind.
+	m_command.InvalidateGraphicsState();
+}
+
 void CommandScheduler::CheckActive() const {
 	EXIT_IF(!Active());
 }
 
 CommandBuffer& CommandScheduler::Current() {
+	// The fork worker records through its own command buffer object (PrepareForkCommand).
+	if (ForkWorker()) [[unlikely]] {
+		return *m_fork_command[t_fork->index];
+	}
 	CheckActive();
 	return m_command;
 }
@@ -467,7 +564,7 @@ CommandBuffer& CommandScheduler::BeginCommand() {
 	EXIT_IF(!m_command.IsInvalid());
 	// KYTY_ASYNC_QUEUE: inside a slice the buffer is for the async queue (its own pool: the queue
 	// may be of another family).
-	m_command_async    = m_async_slice;
+	m_command_async    = m_async_slice && !m_async_dry;
 	m_command.m_buffer = m_command_async ? m_async_pool->Commit() : m_command_pool.Commit();
 	if (m_command_async) {
 		m_async_buffer.store(m_command.m_buffer, std::memory_order_relaxed);
@@ -484,12 +581,15 @@ CommandBuffer& CommandScheduler::BeginCommand() {
 	}
 	m_command.Begin();
 	// cloud-21b: no timestamps or zones in an async slice (compute-only queue; keeps gpu-gap linear).
-	if (m_async_submit && DrainStats::Enabled() && !m_command_async) {
+	// KYTY_HAIR_QUEUE: timestamps, or the frame's GPU time would miss what runs there alone.
+	if (m_async_submit && DrainStats::Enabled() &&
+	    (!m_command_async || HairQueueMode() != HairQueue::Off)) {
 		m_command_frame = m_zone_sample_period != 0       ? DrainStats::FrameCount()
 		                  : DrainStats::FrameLogEnabled() ? DrainStats::FrameLogFrame()
 		                                                  : 0;
 		WriteStartTimestamp();
-		if (m_zones && (m_zone_sample_period == 0 || IsZoneSampledFrame(m_command_frame))) {
+		if (m_zones && !m_command_async &&
+		    (m_zone_sample_period == 0 || IsZoneSampledFrame(m_command_frame))) {
 			BeginZones();
 		}
 	}
@@ -663,7 +763,9 @@ void CommandScheduler::BeginZones() {
 
 void CommandScheduler::MarkZone(DrainStats::Zone zone, uint64_t key, uint64_t pixels) {
 	if (!m_zone_marks.empty() && m_zone_marks.back().zone == zone &&
-	    m_zone_marks.back().key == key) {
+	    m_zone_marks.back().key == key &&
+	    !(DrainStats::ZoneOrderEnabled() &&
+	      DrainStats::g_zone_order_break.load(std::memory_order_relaxed))) {
 		return;
 	}
 	// The chunk's last query closes the buffer; work past a full chunk joins the current zone.
@@ -676,6 +778,11 @@ void CommandScheduler::MarkZone(DrainStats::Zone zone, uint64_t key, uint64_t pi
 	    m_zone_chunk * ZoneChunkQueries + static_cast<uint32_t>(m_zone_marks.size()));
 	DrainStats::NoteBarrier("timestamp gpu-zone", vk::PipelineStageFlagBits::eBottomOfPipe, 0);
 	m_zone_marks.push_back({zone, key, pixels});
+	if (DrainStats::ZoneOrderEnabled()) {
+		DrainStats::g_zone_order_break.store(false, std::memory_order_relaxed);
+		m_zone_marks.back().order = DrainStats::g_zone_order.fetch_add(1, std::memory_order_relaxed) + 1;
+		m_zone_marks.back().queue = DrainStats::CurrentGuestQueue();
+	}
 }
 
 void CommandScheduler::CostMapThunk(void* context, vk::CommandBuffer buffer,
@@ -968,6 +1075,13 @@ void CommandScheduler::ReadZones(uint32_t chunk, const std::vector<ZoneMark>& ma
 		    {marks[i].zone, marks[i].key, marks[i].pixels,
 		     static_cast<uint64_t>(static_cast<double>(values[i + 1] - values[i]) * period)});
 	}
+	if (DrainStats::ZoneOrderEnabled()) {
+		for (size_t i = 0; i < marks.size(); i++) {
+			std::printf("zo %" PRIu64 " %" PRIu64 " %u %016" PRIx64 " %u %.1f\n", frame, marks[i].order,
+			            static_cast<uint32_t>(marks[i].zone), marks[i].key, marks[i].queue,
+			            static_cast<double>(samples[i].ns) / 1000.0);
+		}
+	}
 	if (m_zone_sample_period != 0) {
 		auto& rec = FindOrAddFrameRecord(frame);
 		for (const auto& sample: samples) {
@@ -1083,12 +1197,14 @@ static bool LateUploadJoinEnabled() {
 }
 
 uint64_t CommandScheduler::Submit(SubmitInfo submit) {
+	CloseAsyncBundle(); // A tick ends with a graphics buffer.
 	return SubmitOpen(submit, false);
 }
 
 // `part` (KYTY_ASYNC_QUEUE): the buffer is submitted but the tick stays open, so the work recorded
 // next belongs to the same tick; the tick's last buffer ends it (see SubmitToQueues).
 uint64_t CommandScheduler::SubmitOpen(SubmitInfo submit, bool part) {
+	EXIT_IF(ForkWorker()); // A guard is missing on the path that got here.
 	// Records into the open buffer only while a batch is queued, which needs an open buffer.
 	// cloud-21b: never flush graphics-stage upload barriers into a compute-only async slice buffer.
 	if (m_pre_submit != nullptr && !m_command_async) {
@@ -1158,22 +1274,20 @@ uint64_t CommandScheduler::SubmitOpen(SubmitInfo submit, bool part) {
 		if (m_command_async) {
 			m_async_buffer.store(VK_NULL_HANDLE, std::memory_order_relaxed);
 			m_command_async = false;
-			m_async_recorded++;
-			m_async_parts++;
-			m_async_any.store(true, std::memory_order_relaxed);
-			m_async_ranges.insert(m_async_ranges.end(), m_async_open_ranges.begin(),
-			                      m_async_open_ranges.end());
-			m_async_open_ranges.clear();
-			// ponytail: linear range scans; past this many the graphics queue simply waits.
-			if (m_async_ranges.size() > 1024) {
-				JoinAsync("range-cap");
+			if (!m_async_counted) {
+				CountAsyncSlice();
 			}
+			m_async_counted = false;
 		} else {
 			if (m_join_request.exchange(false, std::memory_order_relaxed)) {
 				JoinAsync("other-thread");
 			}
-			job.async_wait = m_gfx_wait_async;
+			// "join" decides everything as "1" does, but the drawing waits whatever was decided.
+			job.async_wait = HairQueueMode() == HairQueue::Join ? m_async_recorded : m_gfx_wait_async;
 		}
+	}
+	if (m_async_dry && m_join_request.exchange(false, std::memory_order_relaxed)) {
+		JoinAsync("other-thread");
 	}
 	if (part) {
 		// Ends no tick: every stage of the tick is still recording into it.
@@ -1266,7 +1380,7 @@ void CommandScheduler::QueueSubmit(SubmitJob& job) {
 		DrainGpuThreadCommands();
 	}
 	{
-		Common::LockGuard lock(graphics.queue_mutex);
+		Common::LockGuard lock(m_queue_mutex != nullptr ? *m_queue_mutex : graphics.queue_mutex);
 		if (stats) {
 			DrainStats::Record(DrainStats::Kind::QueueLockWait, reason, job.pm4_op, elapsed_ns());
 		}
@@ -1277,7 +1391,7 @@ void CommandScheduler::QueueSubmit(SubmitJob& job) {
 		if (m_async_queue) {
 			SubmitToQueues(job, result);
 		} else {
-			result = SubmitBatch(graphics.queue, job.submit, &job.buffer);
+			result = SubmitBatch(m_queue ? m_queue : graphics.queue, job.submit, &job.buffer);
 		}
 	}
 	if (stats) {
@@ -1440,8 +1554,13 @@ void CommandScheduler::StopSubmitThread() {
 //   vertex, index and indirect-argument buffer the command hooks see (ObserveThunk); any command
 //   the hooks cannot decode; programs reading memory by address (DMA, bindless); and every guest
 //   WAIT_REG_MEM (the guest's own cross-queue synchronization, kept as a backstop).
+// - KYTY_HAIR_QUEUE: the guest itself runs that work beside the drawing, so only a WAIT_REG_MEM for
+//   a label its ring wrote afterwards joins (JoinAsyncForLabel), and programs of the graphics ring
+//   that read by address do not: the guest keeps them apart. The bindings and commands above still
+//   join, and so does a layout change or a write of an image the async dispatch samples.
 void CommandScheduler::EnableAsyncQueue() {
-	if (m_graphics.async_queue == nullptr) {
+	const bool dry = HairQueueMode() == HairQueue::Dry;
+	if (m_graphics.async_queue == nullptr && !dry) {
 		return;
 	}
 	// The observer lives in the recording hooks, and parts go through the command stream.
@@ -1450,6 +1569,13 @@ void CommandScheduler::EnableAsyncQueue() {
 		return;
 	}
 	EXIT_IF(CurrentTick() != 1 || g_async_observer != nullptr);
+	if (dry) {
+		g_async_scheduler = this;
+		g_async_observer  = &ObserveThunk;
+		m_async_dry       = true;
+		std::printf("hair queue: dry run, everything stays on one queue\n");
+		return;
+	}
 	for (auto* semaphore: {&m_gfx_semaphore, &m_async_semaphore}) {
 		vk::SemaphoreTypeCreateInfo type_info {};
 		type_info.semaphoreType = vk::SemaphoreType::eTimeline;
@@ -1462,11 +1588,14 @@ void CommandScheduler::EnableAsyncQueue() {
 	g_async_scheduler = this;
 	g_async_observer  = &ObserveThunk;
 	m_async_queue    = true;
-	std::printf("async queue: on (family %u)\n", m_graphics.async_family);
+	std::printf("async queue: on (family %u)%s\n", m_graphics.async_family,
+	            HairQueueMode() == HairQueue::On     ? ", hair queue"
+	            : HairQueueMode() == HairQueue::Join ? ", hair queue, the drawing always waits"
+	                                                 : "");
 }
 
 bool CommandScheduler::AsyncQueueEnabled() const noexcept {
-	if (!m_async_queue) {
+	if (!m_async_queue && !m_async_dry) {
 		return false;
 	}
 	// KYTY_ASYNC_QUEUE_OFF_FILE: in-run A/B (cloud-21b).
@@ -1476,42 +1605,239 @@ bool CommandScheduler::AsyncQueueEnabled() const noexcept {
 }
 
 void CommandScheduler::BeginAsyncSlice() {
-	EXIT_IF(!m_async_queue || m_async_slice || m_command_async);
+	EXIT_IF(!(m_async_queue || m_async_dry) || m_async_slice || (m_command_async && !m_async_held));
 	m_async_thread = std::this_thread::get_id();
+	if (m_async_dry) {
+		m_async_slice = true;
+		return;
+	}
+	if (m_async_held) {
+		// The slice before it, in the same buffer: what separate submissions get from their
+		// semaphores is one full barrier here (compute and indirect arguments, all this queue runs).
+		m_async_held           = false;
+		m_command.m_async_held = false;
+		m_async_slice          = true;
+		vk::MemoryBarrier barrier {};
+		barrier.srcAccessMask = vk::AccessFlagBits::eMemoryWrite;
+		barrier.dstAccessMask = vk::AccessFlagBits::eMemoryRead | vk::AccessFlagBits::eMemoryWrite;
+		m_command.m_buffer.pipelineBarrier(
+		    vk::PipelineStageFlagBits::eComputeShader,
+		    vk::PipelineStageFlagBits::eComputeShader | vk::PipelineStageFlagBits::eDrawIndirect, {}, 1,
+		    &barrier, 0, nullptr, 0, nullptr);
+		return;
+	}
 	SubmitOpen({}, true);
 	m_async_slice = true;
 	BeginCommand();
 }
 
+void CommandScheduler::CloseAsyncBundle() {
+	if (!m_async_held) {
+		return;
+	}
+	m_async_held           = false;
+	m_command.m_async_held = false;
+	SubmitOpen({}, true);
+	BeginCommand();
+}
+
+void CommandScheduler::AsyncSpans::Add(VkBuffer buffer, uint64_t begin, uint64_t end) {
+	if (begin >= end) {
+		return;
+	}
+	// Without overlaps the ends are sorted too: the first span that reaches `begin`.
+	const auto first = std::ranges::lower_bound(spans, std::pair {buffer, begin}, {},
+	                                            [](const Span& span) { return std::pair {span.buffer, span.end}; });
+	auto       last  = first;
+	for (; last != spans.end() && last->buffer == buffer && last->begin <= end; ++last) {
+		begin = std::min(begin, last->begin);
+		end   = std::max(end, last->end);
+	}
+	if (first == last) {
+		spans.insert(first, {buffer, begin, end});
+		return;
+	}
+	*first = {buffer, begin, end};
+	spans.erase(first + 1, last);
+}
+
+bool CommandScheduler::AsyncSpans::Hits(VkBuffer buffer, uint64_t begin, uint64_t end) const noexcept {
+	// The first span that ends behind `begin` is the only candidate.
+	const auto found = std::ranges::upper_bound(spans, std::pair {buffer, begin}, {},
+	                                            [](const Span& span) { return std::pair {span.buffer, span.end}; });
+	return found != spans.end() && found->buffer == buffer && found->begin < end;
+}
+
+void CommandScheduler::CountAsyncSlice() {
+	if (!m_async_counted) {
+		m_async_recorded++;
+		m_async_parts++;
+		m_async_counted = !m_async_dry;
+	}
+	m_async_slices++;
+	m_async_any.store(true, std::memory_order_relaxed);
+	for (const auto& range: m_async_open_ranges) {
+		(range.written ? m_async_written : m_async_read).Add(range.buffer, range.begin, range.end);
+	}
+	m_async_open_ranges.clear();
+	for (const auto image: m_async_open_images) {
+		if (std::ranges::find(m_async_images, image) == m_async_images.end()) {
+			m_async_images.push_back(image);
+		}
+	}
+	m_async_open_images.clear();
+	// ponytail: an insert moves what lies behind it; past this many the graphics queue simply waits.
+	if (m_async_written.spans.size() + m_async_read.spans.size() > 1024) {
+		JoinAsync("range-cap");
+	}
+	// A join while the bundle was open already covers this buffer: nothing to check against.
+	if (m_async_recorded == m_gfx_wait_async) {
+		m_async_written.spans.clear();
+		m_async_read.spans.clear();
+		m_async_images.clear();
+		m_async_any.store(false, std::memory_order_relaxed);
+	}
+}
+
 void CommandScheduler::EndAsyncSlice() {
 	EXIT_IF(!m_async_slice);
 	m_async_slice = false;
-	SubmitOpen({}, true);
-	BeginCommand();
+	if (m_async_dry) {
+		CountAsyncSlice();
+		// As after a new buffer: what the next draws use is bound, and so checked, again.
+		m_command.InvalidateGraphicsState();
+	} else {
+		static const bool bundle = [] {
+			const char* text = KYTY_GETENV("KYTY_HAIR_BUNDLE");
+			return HairQueueMode() != HairQueue::Off && (text == nullptr || text[0] != '0');
+		}();
+		// Not if something inside the slice submitted: then the open buffer is another one.
+		if (bundle && m_command_async) {
+			CountAsyncSlice();
+			m_async_held           = true;
+			m_command.m_async_held = true;
+		} else {
+			SubmitOpen({}, true);
+			BeginCommand();
+		}
+	}
+	// Before any label of the ring: what the guest submits after seeing one carries this count.
+	s_async_stamp.store(m_async_recorded, std::memory_order_release);
 	PrintAsyncStats();
 }
 
 void CommandScheduler::AsyncBindBuffer(VkBuffer buffer, uint64_t offset, uint64_t size,
                                        bool written) {
-	EXIT_IF(!m_command_async);
+	EXIT_IF(!RecordingAsync() && !(m_async_dry && m_async_slice));
 	if (buffer != VK_NULL_HANDLE) {
 		const uint64_t end = size == VK_WHOLE_SIZE ? UINT64_MAX : offset + size;
 		m_async_open_ranges.push_back({buffer, offset, end, written});
 	}
 }
 
-void CommandScheduler::AsyncCheck(VkBuffer buffer, uint64_t offset, uint64_t size, bool write,
-                                  const char* reason) {
+bool CommandScheduler::AsyncOverlaps(VkBuffer buffer, uint64_t offset, uint64_t size,
+                                     bool write) const noexcept {
 	if (!AsyncOutstanding() || buffer == VK_NULL_HANDLE) {
-		return;
+		return false;
 	}
 	const uint64_t end = size == VK_WHOLE_SIZE ? UINT64_MAX : offset + size;
-	for (const auto& range: m_async_ranges) {
-		if (range.buffer == buffer && range.begin < end && offset < range.end &&
-		    (write || range.written)) {
-			JoinAsync(reason);
-			return;
+	return m_async_written.Hits(buffer, offset, end) || (write && m_async_read.Hits(buffer, offset, end));
+}
+
+void CommandScheduler::AsyncCheck(VkBuffer buffer, uint64_t offset, uint64_t size, bool write,
+                                  const char* reason) {
+	if (AsyncOverlaps(buffer, offset, size, write)) {
+		if (DrainStats::ZoneOrderEnabled()) [[unlikely]] {
+			const uint64_t end = size == VK_WHOLE_SIZE ? UINT64_MAX : offset + size;
+			for (const auto* list: {&m_async_written, &m_async_read}) {
+				for (const auto& span: list->spans) {
+					if (span.buffer == buffer && span.begin < end && offset < span.end) {
+						std::printf("hair-range %s %s 0x%" PRIx64 "+0x%" PRIx64 " slices %s 0x%" PRIx64 "+0x%" PRIx64 "\n",
+						            reason, write ? "writes" : "reads", offset, size,
+						            list == &m_async_written ? "wrote" : "read", span.begin, span.end - span.begin);
+					}
+				}
+			}
 		}
+		JoinAsync(reason);
+	}
+}
+
+void CommandScheduler::AsyncCheckImage(VkImage image, bool changes) {
+	if (RecordingAsync() && changes) [[unlikely]] {
+		// The dispatch's images got their layout before the slice (PrepareAsyncImages).
+		EXIT("async queue: an image changes inside an async buffer\n");
+	}
+	if (changes && AsyncOutstanding() && std::ranges::find(m_async_images, image) != m_async_images.end()) {
+		JoinAsync("image");
+	}
+}
+
+void CommandScheduler::NoteGuestLabel(uint64_t address, uint64_t size, uint64_t value) {
+	auto* self = g_async_scheduler;
+	if (self == nullptr || HairQueueMode() == HairQueue::Off) [[likely]] {
+		return;
+	}
+	if (self->m_async_thread != std::thread::id {} && self->m_async_thread != std::this_thread::get_id()) {
+		self->m_join_request.store(true, std::memory_order_relaxed);
+		return;
+	}
+	if (DrainStats::t_async_compute) {
+		self->m_ring_signalled = self->m_async_recorded;
+	}
+	if (size == 0) { // An interrupt.
+		return;
+	}
+	auto& labels = self->m_guest_labels;
+	// Entries that reach into the written bytes are gone; no label is longer than 8.
+	labels.erase(labels.lower_bound(address < 7 ? 0 : address - 7), labels.lower_bound(address + size));
+	// ponytail: past this many the labels are forgotten; a wait for one then joins.
+	if (labels.size() > 4096) {
+		labels.clear();
+	}
+	labels[address] = {size, value, DrainStats::t_async_compute ? self->m_async_recorded : 0};
+}
+
+void CommandScheduler::JoinAsyncHandedOver(uint64_t stamp) {
+	if (AsyncOutstanding() && std::min(stamp, m_ring_signalled) > m_gfx_wait_async) {
+		JoinAsync("handed-over");
+	}
+}
+
+void CommandScheduler::JoinAsyncForLabel(uint64_t address, uint64_t size, uint64_t value,
+                                         bool satisfied) {
+	if (!satisfied) {
+		// Only the write still to come counts: the CP notes its own, the CPU's stays unknown.
+		if (m_async_thread == std::thread::id {} || m_async_thread == std::this_thread::get_id()) {
+			m_guest_labels.erase(address);
+		}
+		return;
+	}
+	if (!AsyncOutstanding()) {
+		return;
+	}
+	// KYTY_HAIR_JOIN_SATISFIED=1: every satisfied wait joins. Closes the known gap (the guest CPU rewrites a
+	// label with the value the CP last wrote, so the wait looks like the CP's) at the price of most of
+	// the overlap. For a live check if hair flickers only with KYTY_HAIR_QUEUE=1.
+	static const bool join_satisfied = KYTY_GETENV("KYTY_HAIR_JOIN_SATISFIED") != nullptr;
+	if (join_satisfied) [[unlikely]] {
+		JoinAsync("label-satisfied");
+		return;
+	}
+	const auto     found = m_guest_labels.find(address);
+	const uint64_t mask  = size >= 8 ? UINT64_MAX : (uint64_t {1} << (size * 8u)) - 1u;
+	if (DrainStats::ZoneOrderEnabled()) [[unlikely]] {
+		std::printf("hair-label wait 0x%" PRIx64 "+%" PRIu64 " value=0x%" PRIx64 " noted=%d size=%" PRIu64 " value=0x%" PRIx64
+		            " before=%" PRIu64 " joined=%" PRIu64 "\n", address, size, value, found != m_guest_labels.end() ? 1 : 0,
+		            found != m_guest_labels.end() ? found->second.size : 0,
+		            found != m_guest_labels.end() ? found->second.value : 0,
+		            found != m_guest_labels.end() ? found->second.async_before : 0, m_gfx_wait_async);
+	}
+	if (std::this_thread::get_id() != m_async_thread || found == m_guest_labels.end() ||
+	    found->second.size < size || (found->second.value & mask) != (value & mask)) {
+		JoinAsync("label-unknown");
+	} else if (found->second.async_before > m_gfx_wait_async) {
+		JoinAsync("label");
 	}
 }
 
@@ -1520,8 +1846,16 @@ void CommandScheduler::JoinAsync(const char* reason) {
 	if (!AsyncOutstanding()) {
 		return;
 	}
+	if (DrainStats::ZoneOrderEnabled()) [[unlikely]] {
+		// With the zones' order: how much drawing ran beside the async work before this wait.
+		std::printf("hair-join %s slices=%" PRIu64 " ring=%d shader=%016" PRIx64 " @%" PRIu64 "\n", reason,
+		            m_async_recorded - m_gfx_wait_async, DrainStats::t_async_compute ? 1 : 0,
+		            DrainStats::t_binding_shader, DrainStats::g_zone_order.load(std::memory_order_relaxed));
+	}
 	m_gfx_wait_async = m_async_recorded;
-	m_async_ranges.clear();
+	m_async_images.clear();
+	m_async_written.spans.clear();
+	m_async_read.spans.clear();
 	m_async_any.store(false, std::memory_order_relaxed);
 	auto it = std::find_if(m_async_joins.begin(), m_async_joins.end(),
 	                       [&](const auto& entry) { return std::strcmp(entry.first, reason) == 0; });
@@ -1552,7 +1886,7 @@ void CommandScheduler::PrintAsyncStats() {
 		return;
 	}
 	m_async_print = now;
-	std::string line = "async-queue: parts=" + std::to_string(m_async_parts) + " joins";
+	std::string line = "async-queue: parts=" + std::to_string(m_async_parts) + " slices=" + std::to_string(m_async_slices) + " joins";
 	for (const auto& [reason, count]: m_async_joins) {
 		line += " " + std::string(reason) + "=" + std::to_string(count);
 	}
@@ -1566,7 +1900,8 @@ void CommandScheduler::PrintAsyncStats() {
 	line += " unexpected=" + std::to_string(m_async_unexpected.load(std::memory_order_relaxed));
 	std::printf("%s\n", line.c_str());
 	std::fflush(stdout);
-	m_async_parts = 0;
+	m_async_parts  = 0;
+	m_async_slices = 0;
 	m_async_joins.clear();
 	m_async_refusals.clear();
 }
@@ -1581,7 +1916,8 @@ void CommandScheduler::ObserveThunk(VkCommandBuffer buffer, AsyncUse use, VkBuff
 		// Only the dispatch's own bindings are expected here (the async queue would run anything
 		// else unordered with the graphics queue). Counted and kept: the buffer is of the async
 		// family, so it cannot move to the graphics queue.
-		if (use != AsyncUse::Bind &&
+		// Read: indirect arguments. Image: a sampled image's descriptor; an image that changes ends the run in AsyncCheckImage.
+		if (use != AsyncUse::Bind && use != AsyncUse::Image && use != AsyncUse::Read &&
 		    self->m_async_unexpected.fetch_add(1, std::memory_order_relaxed) < 8) {
 			std::printf("async-queue: unexpected command (use %d) in an async buffer\n",
 			            static_cast<int>(use));
@@ -1601,7 +1937,12 @@ void CommandScheduler::ObserveThunk(VkCommandBuffer buffer, AsyncUse use, VkBuff
 		case AsyncUse::Read: self->AsyncCheck(target, offset, size, false, "command-read"); break;
 		case AsyncUse::Write: self->AsyncCheck(target, offset, size, true, "command-write"); break;
 		case AsyncUse::Bind: self->AsyncCheck(target, offset, size, true, "helper-binding"); break;
-		default: self->JoinAsync("other-command"); break;
+		default:
+			if (DrainStats::ZoneOrderEnabled()) [[unlikely]] {
+				std::printf("hair-other %s\n", t_async_command);
+			}
+			self->JoinAsync("other-command");
+			break;
 	}
 }
 
@@ -1610,6 +1951,11 @@ void CommandScheduler::SubmitToQueues(SubmitJob& job, vk::Result& result) {
 	auto submit = job.submit;
 	if (job.async) {
 		submit.AddWait(m_gfx_semaphore, m_gfx_value);
+		// And for the async work before it: one queue starts its submissions in order but does not
+		// finish one before the next, and no barrier orders two slices.
+		if (m_async_value != 0) {
+			submit.AddWait(m_async_semaphore, m_async_value);
+		}
 		submit.AddSignal(m_async_semaphore, ++m_async_value);
 	} else {
 		if (job.async_wait != 0) {
@@ -1617,10 +1963,24 @@ void CommandScheduler::SubmitToQueues(SubmitJob& job, vk::Result& result) {
 		}
 		submit.AddSignal(m_gfx_semaphore, ++m_gfx_value);
 	}
+	// KYTY_HAIR_QUEUE: a tick whose last buffer already follows all async work needs no join; it
+	// signals the tick itself, after the last tick the join queue signals (a timeline only grows).
+	// "join" always follows; every other tick takes the join queue there, to prove that path too.
+	const bool ends_tick = !job.async && !job.part && HairQueueMode() != HairQueue::Off &&
+	                       job.async_wait >= m_async_value &&
+	                       !(HairQueueMode() == HairQueue::Join && (job.tick & 1u) != 0);
+	if (ends_tick) {
+		if (m_join_tick != 0) {
+			submit.AddWait(m_master.Handle(), m_join_tick);
+			m_join_tick = 0;
+		}
+		submit.AddSignal(m_master.Handle(), job.tick);
+	}
 	result = SubmitBatch(job.async ? m_graphics.async_queue : m_graphics.queue, submit, &job.buffer);
-	if (result != vk::Result::eSuccess || job.part) {
+	if (result != vk::Result::eSuccess || job.part || ends_tick) {
 		return;
 	}
+	m_join_tick = job.tick;
 	SubmitInfo join;
 	join.AddWait(m_gfx_semaphore, m_gfx_value);
 	join.AddWait(m_async_semaphore, m_async_value);

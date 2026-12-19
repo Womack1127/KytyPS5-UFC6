@@ -4,6 +4,7 @@
 #include "common/common.h"
 
 #include <filesystem>
+#include <string>
 #include <vector>
 
 namespace Loader {
@@ -28,6 +29,9 @@ void              SetPssrQuality(int quality) noexcept;
 // "gpu_timestamp_scale" field, 25-1000), or 0: e.g. a fixed-resolution patch that needs the game's
 // dynamic resolution on its top step. Read before the game starts.
 [[nodiscard]] uint32_t TimestampScale(const std::filesystem::path& plan_path);
+// UFC 6: how far the game's own clock moved since the last call, as a drain-stats line ("  game-speed: ...");
+// empty when the meter is not installed (another game, or KYTY_GAME_SPEED=0).
+[[nodiscard]] std::string GameSpeedLine();
 
 } // namespace GamePatch
 

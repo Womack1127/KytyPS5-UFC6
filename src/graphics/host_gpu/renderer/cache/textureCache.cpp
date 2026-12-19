@@ -1,3 +1,4 @@
+#include "graphics/host_gpu/renderer/forkJoin.h"
 #include "graphics/host_gpu/renderer/hitStats.h"
 #include "graphics/host_gpu/renderer/cache/textureCache.h"
 
@@ -707,6 +708,7 @@ void TextureCache::DescribeRecentImages() const {
 }
 
 ImageId TextureCache::InsertImage(const ImageInfo& info) {
+	ForkGuard("image create");
 	const auto id = m_slot_images.insert(m_graphics, m_scheduler, info);
 	LogImageChurn("new", m_slot_images[id]);
 	NoteRecentImage(m_graphics, m_slot_images[id], false, m_scheduler.CurrentTick());
@@ -1537,7 +1539,7 @@ ImageId TextureCache::ResolveDepthOverlap(const ImageInfo& requested, BindingTyp
 	const auto replacement_id = InsertImage(info);
 	auto&      replacement    = m_slot_images[replacement_id];
 	replacement.usage         = cached.usage;
-	if (cached.binding.is_bound || cached.binding.is_target) {
+	if (cached.Lane().is_bound || cached.Lane().is_target) {
 		cached.binding.needs_rebind = true;
 		BumpImageCleanEpoch();
 	}
@@ -1736,8 +1738,8 @@ TextureCache::OverlapResult TextureCache::ResolveOverlap(const ImageInfo& reques
 		if (!merged_id) {
 			return {ExpandImage(requested, cached_id)};
 		}
-		cached.binding.needs_rebind |= cached.binding.is_bound || cached.binding.is_target;
-		m_slot_images[merged_id].binding.is_target |= cached.binding.is_target;
+		cached.binding.needs_rebind |= cached.Lane().is_bound || cached.Lane().is_target;
+		m_slot_images[merged_id].Lane().is_target |= cached.Lane().is_target;
 		CopyImageMip(merged_id, cached_id, static_cast<uint32_t>(mip),
 		             static_cast<uint32_t>(layer));
 		ChurnReason reason("overlap-merge");
@@ -1756,7 +1758,7 @@ ImageId TextureCache::ExpandImage(const ImageInfo& info, ImageId source_id) {
 	RefreshCopySource(source_id);
 	const auto expanded_id = InsertImage(info);
 	auto&      source      = m_slot_images[source_id];
-	if (source.binding.is_bound || source.binding.is_target) {
+	if (source.Lane().is_bound || source.Lane().is_target) {
 		source.binding.needs_rebind = true;
 		BumpImageCleanEpoch();
 	}
@@ -1870,6 +1872,7 @@ TextureCache::ImageDownload TextureCache::BuildDownload(const Image& image) cons
 }
 
 void TextureCache::UploadImage(Image& image, Buffer& source, uint64_t source_offset) {
+	ForkGuard("image upload");
 	TileManager::ScratchScope scratch_scope(m_tiler);
 	GpuZones::KeyScope zone_key(image.info.data.address);
 	// With --rd the capture also names the other images on the same guest memory and whether a
@@ -2032,6 +2035,7 @@ void TextureCache::UploadImage(Image& image, Buffer& source, uint64_t source_off
 // elements XOR in the block row's parity) and its own copy. A block the ranges cover only in part is
 // taken whole from the buffer, as the whole upload took every block.
 bool TextureCache::UploadImageRanges(Image& image, RangeUploadInfo* out_info) {
+	ForkGuard("image upload");
 	const auto& info    = image.info;
 	const auto& backing = image.backing;
 	if (image.depth_id || info.IsVolume() || !info.IsTiled() || info.resources.levels != 1 ||
@@ -2621,6 +2625,7 @@ void TextureCache::MaterializeColorClear(ImageId id, const ImageDesc& desc,
 		clear_label("memo", -1);
 		return;
 	}
+	ForkGuard("image clear");
 	bool                         changed = false;
 	Image::ColorClearCheck::Keys keys;
 	const auto outcome = MaterializeColorClearNow(id, desc, metadata_base_layer, changed, keys);
@@ -3048,6 +3053,7 @@ void TextureCache::OnBufferGpuWrite(uint64_t address, uint64_t size) {
 }
 
 void TextureCache::RefreshImage(ImageId id) {
+	ForkGuard("image refresh");
 	auto& image = m_slot_images[id];
 	if (image.depth_id &&
 	    (m_slot_images[image.depth_id].info.metadata.stencil_compressed ||
@@ -3208,6 +3214,7 @@ static bool DepthEpochExactEnabled() {
 }
 
 ImageId TextureCache::AssociateStencil(ImageId depth_id, GuestRange stencil, ImageId prefer) {
+	ForkGuard("stencil");
 	if (!stencil.Valid()) {
 		EXIT("TextureCache: invalid stencil association range\n");
 	}
@@ -3226,7 +3233,7 @@ ImageId TextureCache::AssociateStencil(ImageId depth_id, GuestRange stencil, Ima
 		// into its next color bind (the title: "color target requires rediscovery" once a grown
 		// depth target matched the extent of a 64x64 color block on its stencil plane).
 		if (owner != nullptr && !owner->info.IsDepth() && !owner->usage.render_target &&
-		    !owner->binding.is_target && owner->info.data == stencil &&
+		    !owner->Lane().is_target && owner->info.data == stencil &&
 		    owner->info.extent == depth.info.extent) {
 			association = id;
 			if (id == prefer) {
@@ -3313,6 +3320,39 @@ static bool StencilReadAdoptEnabled() {
 }
 
 ImageId TextureCache::FindImage(ImageDesc& desc, bool exact_format, uint64_t* unique_generation) {
+	if (ForkReadOnly()) [[unlikely]] {
+		// The worker: only a texture the lookup memo still holds (nothing is registered, freed or
+		// merged then); the GPU thread ages the image at the join.
+		if (desc.type == BindingType::Texture && !desc.info.data.Empty()) {
+			ValidateImageDesc(desc);
+			ImageId found {};
+			{
+				ForkWorkerLock(m_lock);
+				std::scoped_lock lock {std::adopt_lock, m_lock};
+				const auto* const lookups          = ImageLookupSet(desc.info, exact_format);
+				const auto        range_generation = RangeGeneration(desc.info.data);
+				for (size_t way = 0; way < ImageLookupWays; way++) {
+					if (lookups[way].generation == range_generation &&
+					    lookups[way].Matches(desc.info, exact_format)) {
+						found = lookups[way].id;
+						if (unique_generation != nullptr) {
+							*unique_generation = range_generation;
+						}
+						break;
+					}
+				}
+			}
+			if (found) {
+				t_fork->touched_images.push_back(found);
+				FinishFind(found, desc, desc.view_info.base_layer);
+				return found;
+			}
+		}
+	}
+	ForkGuard(desc.type == BindingType::Texture        ? "image lookup"
+	          : desc.type == BindingType::RenderTarget ? "target lookup"
+	          : desc.type == BindingType::DepthTarget  ? "depth lookup"
+	                                                   : "storage lookup");
 	auto& command = m_scheduler.Current();
 	if (command.IsInvalid()) {
 		EXIT("TextureCache: image lookup requires a valid command buffer\n");
@@ -3369,7 +3409,7 @@ ImageId TextureCache::FindImage(ImageDesc& desc, bool exact_format, uint64_t* un
 						            image.info.data.size, image.info.extent.width,
 						            image.info.extent.height, image.info.resources.levels,
 						            image.IsGpuModified() ? 1 : 0, image.IsBufferModified() ? 1 : 0,
-						            image.binding.is_bound ? 1 : 0);
+						            image.Lane().is_bound ? 1 : 0);
 						std::fflush(stdout);
 					}
 				}
@@ -3753,6 +3793,11 @@ void TextureCache::VerifyOverlapRefind(ImageId id, const ImageDesc& desc, bool e
 }
 
 void TextureCache::MarkImagesAccessed(std::span<const ImageId> ids) {
+	if (ForkReadOnly()) [[unlikely]] {
+		// The GPU thread marks them at the join.
+		t_fork->touched_images.insert(t_fork->touched_images.end(), ids.begin(), ids.end());
+		return;
+	}
 	const auto                       tick = m_scheduler.CurrentTick();
 	std::unique_lock<TrackingSpinLock> lock {m_lock, std::defer_lock};
 	for (const auto id: ids) {
@@ -3773,6 +3818,16 @@ bool TextureCache::RefindImage(ImageId id, uint64_t generation, const ImageDesc&
 	// tick already saw the image, the bookkeeping below would change nothing: skip the lock.
 	if (generation == 0 || generation != RangeGeneration(desc.info.data)) {
 		return false;
+	}
+	if (ForkReadOnly()) [[unlikely]] {
+		// No bookkeeping on the fork worker (the GPU thread does it at the join), and nothing to
+		// apply: a fast clear that is not known to be applied already needs the GPU thread.
+		if (desc.type == BindingType::VideoOut || !IsColorClearCurrent(id, desc, metadata_base_layer)) {
+			(void)ForkBail("image clear state");
+			return false;
+		}
+		t_fork->touched_images.push_back(id);
+		return true;
 	}
 	const auto tick  = m_scheduler.CurrentTick();
 	auto&      image = m_slot_images[id];
@@ -3813,19 +3868,52 @@ static bool SampleDepthCleanEnabled() {
 	return enabled;
 }
 
-bool TextureCache::IsStencilRecordClean(ImageId depth_id, const Image& depth) const noexcept {
+// KYTY_STENCIL_RECORD_FAST=1 (for IsDepthTargetCurrent only): a depth target whose stencil plane
+// is compressed in its HTile, or that is multisampled, has a stencil record FindDepthTarget never
+// refreshes (RefreshImage returns at once for such a record, and AssociateStencil only re-adopts
+// it while the record invariants below hold), so the record's own CPU-dirty, buffer-modified,
+// tracked-range and alias state cannot change what FindDepthTarget would do and does not make
+// the target stale (IsDepthTargetTemplateCurrent already skips them the same way). The title's
+// fight depth targets are such targets: with the checks, ~53% of draws looked their depth target
+// up again. KYTY_VERIFY_DEPTH_REUSE=1 checks every reuse against FindDepthTarget.
+static bool StencilRecordFastEnabled() {
+	static const bool enabled = [] {
+		const char* text = KYTY_GETENV("KYTY_STENCIL_RECORD_FAST");
+		return text != nullptr && std::strcmp(text, "0") != 0;
+	}();
+	return enabled;
+}
+
+
+bool TextureCache::IsStencilRecordClean(ImageId depth_id, const Image& depth,
+                                        bool relax) const noexcept {
 	if (depth.stencil_restored || !depth.last_stencil_id || depth.last_stencil_gen == 0) {
 		return false;
 	}
 	const auto* stencil = m_slot_images.try_get(depth.last_stencil_id);
 	if (stencil == nullptr || !stencil->registered || stencil->depth_id != depth_id ||
 	    stencil->binding.needs_rebind || stencil->info.data != depth.info.stencil ||
-	    stencil->info.extent != depth.info.extent || stencil->IsCpuDirty() ||
-	    stencil->IsBufferModified() || stencil->track_addr != stencil->info.data.address ||
-	    stencil->track_addr_end != stencil->info.data.End()) {
+	    stencil->info.extent != depth.info.extent) {
+		return false;
+	}
+	const bool fixed = relax &&
+	                   (depth.info.metadata.stencil_compressed || depth.info.samples != 1) &&
+	                   !stencil->usage.render_target && !stencil->binding.is_target &&
+	                   stencil->stencil_subresources == depth.stencil_subresources;
+	if (!fixed && (stencil->IsCpuDirty() || stencil->IsBufferModified() ||
+	               stencil->track_addr != stencil->info.data.address ||
+	               stencil->track_addr_end != stencil->info.data.End())) {
 		return false;
 	}
 	const auto range_gen = RangeGeneration(depth.info.stencil);
+	if (fixed && depth.last_stencil_gen == range_gen) {
+		// Proof line for logs: the switch is on and keeps depth targets (first hit, then every 100000).
+		static std::atomic<uint64_t> hits {0};
+		if (const auto n = hits.fetch_add(1, std::memory_order_relaxed) + 1u; n == 1 || n % 100000u == 0) {
+			std::printf("stencil-record-fast: clean-hits=%" PRIu64 "\n", n);
+		}
+		return true;
+	}
 	return depth.last_stencil_gen == range_gen &&
 	       (!AliasSyncEnabled() || stencil->alone_generation == range_gen);
 }
@@ -3844,7 +3932,10 @@ bool TextureCache::IsTextureClean(ImageId id) const noexcept {
 		return false;
 	}
 	if (image.info.HasStencil()) {
-		return SampleDepthCleanEnabled() && IsStencilRecordClean(id, image);
+		if (!SampleDepthCleanEnabled()) {
+			return false;
+		}
+		return IsStencilRecordClean(id, image);
 	}
 	return true;
 }
@@ -3909,7 +4000,8 @@ bool TextureCache::IsDepthTargetCurrent(ImageId id, uint64_t generation, uint64_
 		    image.htile_stale_gen != m_htile_stale_drop_gen) {
 			return false;
 		}
-		return image.last_stencil_gc_tick == m_gc_tick && IsStencilRecordClean(id, image);
+		return image.last_stencil_gc_tick == m_gc_tick &&
+		       IsStencilRecordClean(id, image, StencilRecordFastEnabled());
 	}
 	if (!IsTextureCurrent(id, generation)) {
 		return false;
@@ -4207,6 +4299,7 @@ void TextureCache::FinishFind(ImageId id, const ImageDesc& desc, uint32_t metada
 }
 
 void TextureCache::UpdateImage(ImageId id) {
+	ForkGuard("image update");
 	std::scoped_lock lock {m_lock};
 	auto&            image = m_slot_images[id];
 	TouchImage(image);
@@ -4275,6 +4368,20 @@ bool TextureCache::HasImageStartingAt(uint64_t address, uint64_t size) {
 }
 
 vk::ImageView TextureCache::FindTexture(ImageId id, const ImageDesc& desc) {
+	if (ForkReadOnly() && desc.type == BindingType::Texture) [[unlikely]] {
+		// The worker: a clean texture (IsTextureClean: the refreshes below would do nothing) whose
+		// view exists; the GPU thread ages the image at the join.
+		ForkWorkerLock(m_lock);
+		std::scoped_lock lock {std::adopt_lock, m_lock};
+		auto* const      image = m_slot_images.try_get(id);
+		if (image != nullptr && !image->info.data.Empty() && IsTextureClean(id)) {
+			if (const auto view = image->FindView(desc.view_info, false)) {
+				t_fork->touched_images.push_back(id);
+				return view;
+			}
+		}
+	}
+	ForkGuard("texture view");
 	RefreshVia       via(desc.type == BindingType::Storage ? "storage" : "texture");
 	std::scoped_lock lock {m_lock};
 	auto&            image = m_slot_images[id];
@@ -4317,6 +4424,7 @@ vk::ImageView TextureCache::FindTexture(ImageId id, const ImageDesc& desc) {
 }
 
 vk::ImageView TextureCache::FindRenderTarget(ImageId id, const ImageDesc& desc) {
+	ForkGuard("target view");
 	if (desc.type != BindingType::RenderTarget) {
 		EXIT("TextureCache: invalid color-target binding\n");
 	}
@@ -4336,6 +4444,7 @@ vk::ImageView TextureCache::FindRenderTarget(ImageId id, const ImageDesc& desc) 
 }
 
 vk::ImageView TextureCache::FindDepthTarget(ImageId id, const ImageDesc& desc) {
+	ForkGuard("depth view");
 	if (desc.type != BindingType::DepthTarget) {
 		EXIT("TextureCache: invalid depth-target binding\n");
 	}
@@ -4833,6 +4942,22 @@ static bool TexelWholeFirstEnabled() {
 	return enabled && !(ab && AbFeatureOff());
 }
 
+bool BufferCache::ForkNoImageStable(uint64_t vaddr, uint64_t size) {
+	auto& ranges = *m_no_image_ranges_fork[t_fork != nullptr ? t_fork->index : 0u];
+	auto& memo   = ranges[((vaddr >> 4u) ^ (vaddr >> 20u) ^ size) % ranges.size()];
+	const auto generation = m_texture_cache.RangeGeneration({vaddr, size});
+	if (memo.vaddr == vaddr && memo.size == size && memo.generation == generation) {
+		return true;
+	}
+	bool       starts_here = false;
+	const auto selected    = m_texture_cache.FindImageFromRange(vaddr, size, true, &starts_here);
+	if (selected || starts_here) {
+		return false;
+	}
+	memo = {vaddr, size, generation, 0};
+	return true;
+}
+
 bool BufferCache::SynchronizeBufferFromImage(Buffer& buffer, uint64_t vaddr, uint64_t size) {
 	m_last_image_found     = false;
 	m_last_no_image_stable = true;
@@ -5210,6 +5335,7 @@ bool TextureCache::HasPendingDownload(uint64_t address, uint64_t size) {
 
 void TextureCache::InvalidateMemoryFromGPU(uint64_t address, uint64_t size,
                                            GpuWriteSource source, TrackWrite* track) {
+	ForkGuard("image gpu write");
 	if (!GuestRange {address, size}.Valid()) {
 		return;
 	}
@@ -5658,7 +5784,7 @@ bool TextureCache::IsKnownDccMetadata(uint64_t address, uint64_t size) {
 // KYTY_DEBUG_AB=metamemo looks every answer up in every other window.
 bool TextureCache::IsMetaCleared(uint64_t address, uint32_t slice) {
 	static const bool ab       = AbSelected("metamemo");
-	auto&             memo     = m_meta_clear_memo;
+	auto&             memo     = ForkWorker() ? m_meta_clear_memo_fork[t_fork->index] : m_meta_clear_memo;
 	// Read before the lookup: a change racing with it leaves the memo stale, never wrong.
 	const auto        surfaces = m_surface_meta_generation.load(std::memory_order_acquire);
 	const auto        clears   = m_meta_clear_generation.load(std::memory_order_acquire);
@@ -5678,6 +5804,7 @@ bool TextureCache::IsMetaCleared(uint64_t address, uint32_t slice) {
 }
 
 bool TextureCache::ClearMeta(uint64_t address, bool stencil_cleared) {
+	ForkGuard("meta clear");
 	// KYTY_HTILE_STENCIL_CLEAR=0: an HTile clear leaves the stencil as before (only the late clear of
 	// KYTY_HTILE_LATE_CLEAR cleared it).
 	static const bool stencil_enabled = [] {
@@ -5703,6 +5830,7 @@ bool TextureCache::IsExactHtileRange(uint64_t address, uint64_t size) {
 }
 
 bool TextureCache::TakeMetaStencilClear(uint64_t address, uint32_t slice) {
+	ForkGuard("meta clear");
 	std::scoped_lock lock {m_lock};
 	const auto       found = m_surface_metas.find(address);
 	if (found == m_surface_metas.end() || slice >= 32) {
@@ -5780,6 +5908,7 @@ std::optional<uint32_t> TextureCache::TakePendingHtileFill(uint64_t address, uin
 }
 
 bool TextureCache::TouchMeta(uint64_t address, uint32_t slice, bool is_clear) {
+	ForkGuard("meta touch");
 	std::scoped_lock lock {m_lock};
 	const auto       found = m_surface_metas.find(address);
 	if (found == m_surface_metas.end() || slice >= 32) {
@@ -5835,6 +5964,7 @@ void TextureCache::DescribeImagesIn(uint64_t address, uint64_t size) {
 }
 
 void TextureCache::UnmapMemory(uint64_t address, uint64_t size) {
+	ForkGuard("image unmap");
 	ChurnReason reason("unmap");
 	if (!GuestRange {address, size}.Valid()) {
 		EXIT("TextureCache: invalid unmap range\n");
@@ -6091,6 +6221,7 @@ void TextureCache::RunGarbageCollector() {
 }
 
 bool TextureCache::CollectGarbage(bool pressure_only) {
+	ForkGuard("image gc");
 	ChurnReason reason("gc");
 	std::unique_lock lock {m_lock};
 	// Ages are counted in presented frames (TickFrame); see BufferCache::RunGarbageCollector.

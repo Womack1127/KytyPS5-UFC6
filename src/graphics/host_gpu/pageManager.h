@@ -32,6 +32,8 @@ public:
 	// a write that lands before the protection is in the copy, and every later write faults.
 	static void DeferProtects(bool defer) noexcept;
 	static void RunDeferredProtects() noexcept;
+	// Some thread's queued changes are not made yet (queued or running).
+	[[nodiscard]] static bool HasDeferredProtects() noexcept;
 	// How many changes this thread has queued so far.
 	[[nodiscard]] static uint64_t DeferredPushes() noexcept;
 
