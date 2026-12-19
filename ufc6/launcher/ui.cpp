@@ -32,7 +32,7 @@ using namespace Gdiplus;
 
 #define APP_TITLE L"UFC 6"
 #ifdef UFC6_PUBLIC
-#define APP_VER   L"v1.3.5.1"
+#define APP_VER   L"v1.3.6"
 #define APP_BUILD L"public"
 #else
 #define APP_VER   L"v10"
