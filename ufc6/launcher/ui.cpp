@@ -32,7 +32,7 @@ using namespace Gdiplus;
 
 #define APP_TITLE L"UFC 6"
 #ifdef UFC6_PUBLIC
-#define APP_VER   L"v1.3.5"
+#define APP_VER   L"v1.3.5.1"
 #define APP_BUILD L"public"
 #else
 #define APP_VER   L"v10"
@@ -1471,11 +1471,11 @@ static void ExeDir(wchar_t *out, int n)
     if (slash) *slash = 0;
 }
 
-static void VerNums(const wchar_t *v, int out[3])
+static void VerNums(const wchar_t *v, int out[4])   /* v1.3.5.1: a 4th number since the 1.3.5 hotfix */
 {
-    out[0] = out[1] = out[2] = 0;
+    out[0] = out[1] = out[2] = out[3] = 0;
     if (*v == L'v' || *v == L'V') v++;
-    for (int i = 0; i < 3 && *v; i++) {
+    for (int i = 0; i < 4 && *v; i++) {
         out[i] = _wtoi(v);
         while (*v >= L'0' && *v <= L'9') v++;
         if (*v != L'.') break;
@@ -1485,8 +1485,8 @@ static void VerNums(const wchar_t *v, int out[3])
 
 static int VerNewer(const wchar_t *a, const wchar_t *b)   /* a > b */
 {
-    int x[3], y[3]; VerNums(a, x); VerNums(b, y);
-    for (int i = 0; i < 3; i++) if (x[i] != y[i]) return x[i] > y[i];
+    int x[4], y[4]; VerNums(a, x); VerNums(b, y);
+    for (int i = 0; i < 4; i++) if (x[i] != y[i]) return x[i] > y[i];
     return 0;
 }
 

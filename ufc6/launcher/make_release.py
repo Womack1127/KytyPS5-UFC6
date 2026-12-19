@@ -36,6 +36,11 @@ fights ran in slow motion on them when below 60 FPS). Other cheats may still be 
 Thanks to Danteh3-lab (github.com/Danteh3-lab/kytyps5-2player-patch) for the 01.004/01.005 speed patch addresses.
 Your CPU needs AVX2 (Intel Haswell / AMD Ryzen or newer); the launcher tells you if it is missing.
 
+NEW IN 1.3.5.1
+- Fixed: after one crash, every following start could crash too (the automatic crash report run did not work
+  with Multi-thread rendering). After a crash the launcher now tells you, offers "Report a problem" and asks
+  whether the next run should be a crash report run.
+
 NEW IN 1.3.5
 - Faster fights: two extra CPU threads now prepare part of each frame (Settings > Graphics > Multi-thread rendering,
   on by default; needs 6 or more CPU cores), plus many smaller engine speedups. Our test fight, both releases on the

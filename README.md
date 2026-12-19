@@ -15,7 +15,7 @@ Project page: [`docs/index.html`](docs/index.html) (served by GitHub Pages from 
 
 ## Play it
 
-1. Download `UFC6-Kyty-v1.3.5.zip` (NVIDIA) or `UFC6-Kyty-v1.3.5-AMD.zip` (AMD, testing build) from **[Releases](../../releases)** and extract it anywhere.
+1. Download `UFC6-Kyty-v1.3.5.1.zip` (NVIDIA) or `UFC6-Kyty-v1.3.5.1-AMD.zip` (AMD, testing build) from **[Releases](../../releases)** and extract it anywhere.
 2. Double-click **`UFC6-Launcher.exe`**.
 3. First time only: click **CHOOSE GAME** and pick your UFC 6 folder (the one with `eboot.bin`).
 4. Click **PLAY**.
