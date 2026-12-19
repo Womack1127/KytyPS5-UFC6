@@ -208,7 +208,7 @@ const LaunchOpt LOPTS[NLOPTS] = {
       L"Log 30-second GPU drain stats and nvidia-smi clocks/temps to _Logs.",
       NULL, LTAB_ADVANCED, LK_TOGGLE, 1, 1, 0, 1, 1, 0, { 0 } },
     { "crash_report", L"Crash report mode",
-      L"If the game crashes, the log names the exact GPU step. Costs about a third of the FPS in fights: turn it on only to send us a crash log.",
+      L"If the game crashes, the log names the exact GPU step. Costs about a third of the FPS in fights and turns Multi-thread rendering off for that run: turn it on only to send us a crash log.",
       NULL, LTAB_ADVANCED, LK_TOGGLE, 1, 0, 0, 1, 1, 0, { 0 } },
     { "extra_logs", L"Extra logs",
       L"Writes much more to the play log (frame pacing, each step of a frame, stuck GPU work, FSR and frame generation checks). Turn it on to send us a log of slow motion, flashing or stutter.",
@@ -1105,6 +1105,19 @@ void LaunchGetLastSession(LaunchSession *out)
     else if (!LaunchRunning() && RegReadDword(L"launch.last_exit", &c) && c != STILL_ACTIVE) { out->exitCode = c; out->exitKnown = 1; }
 }
 
+static int g_skipAfterCrash;
+
+/* 1 when the next start would be a crash report run: the last engine exit was a crash and the run before it was not
+   already one. */
+int LaunchAfterCrashPending(void)
+{
+    DWORD lastExit = 0, prev = 0;
+    RegReadDword(L"launch.after_crash", &prev);
+    return RegReadDword(L"launch.last_exit", &lastExit) && lastExit != 0 && lastExit != STILL_ACTIVE && !prev;
+}
+
+void LaunchSkipAfterCrash(void) { g_skipAfterCrash = 1; }
+
 int LaunchStart(const int *v, const LaunchConfig *cfg, wchar_t *msg, int n)
 {
     if (LaunchRunning()) { _snwprintf(msg, n, L"The game is already running."); return 1; }
@@ -1239,15 +1252,20 @@ int LaunchStart(const int *v, const LaunchConfig *cfg, wchar_t *msg, int n)
        2026-12-18, 3+3: 47.5 -> 51.4 fps, 1% low 30.9 -> 34.2, 0 crashes). Needs 8+ threads. Untested on AMD. */
     /* 6+ physical cores too (GM 2026-12-19): on 4-core/8-thread CPUs the engine reserves no cores, and the worker,
        its feed and 2 speculators would share 8 threads with the game; never tested there. */
-    const int mt = v[LO_MULTITHREAD] && GetActiveProcessorCount(ALL_PROCESSOR_GROUPS) >= 8 && PhysicalCores() >= 6;
+    /* The run after a crash (the last engine exit code was not 0; unknown = launcher closed first, not counted) gets
+       crash report mode and extra logs once, so its log names the crash. Never twice in a row: if that run crashes
+       too, the next one is normal (1.3.5 hotfix: before, every run after a crash was a crash report run). */
+    /* The UI asks first (LaunchAfterCrashPending); No = LaunchSkipAfterCrash, this start is a normal one. */
+    const int afterCrash = !g_skipAfterCrash && LaunchAfterCrashPending();
+    g_skipAfterCrash = 0;
+    /* Crash report mode puts a GPU marker on every draw; the multi-thread worker's recording cannot hold it (the engine
+       stops at commandHooks.cpp 'Capture() != nullptr'), so multi-thread is off for that run (1.3.5 hotfix). */
+    const int checkpoints = v[LO_CRASHREP] || afterCrash;
+    const int mt = v[LO_MULTITHREAD] && !checkpoints && GetActiveProcessorCount(ALL_PROCESSOR_GROUPS) >= 8 && PhysicalCores() >= 6;
     Env(L"KYTY_FORK_DRAWS", mt ? L"3" : NULL);
     Env(L"KYTY_FORK_FEED", mt ? L"1" : NULL);
     Env(L"KYTY_FSR_VERSION", v[LO_PRO] == 2 && v[LO_FSRVER] ? L"3" : NULL);
 
-    /* The run after a crash (the last engine exit code was not 0; unknown = launcher closed first, not counted) gets
-       crash report mode and extra logs once, so its log names the crash. A clean run turns them off again. */
-    DWORD lastExit = 0;
-    const int afterCrash = RegReadDword(L"launch.last_exit", &lastExit) && lastExit != 0 && lastExit != STILL_ACTIVE;
     /* Extra logs (any card, off): pacing every 120 flips, latency stages and stalled GPU queues every 5 s, AMD's own
        error checks in FSR and frame generation, the address of a lost device. */
     static const wchar_t *const EXTRA_LOG[] = { L"KYTY_DEBUG_PACING", L"KYTY_DEBUG_LATENCY", L"KYTY_DEBUG_QUEUES", L"KYTY_FSR_LOG",
@@ -1255,7 +1273,7 @@ int LaunchStart(const int *v, const LaunchConfig *cfg, wchar_t *msg, int n)
     for (int i = 0; i < (int)(sizeof EXTRA_LOG / sizeof EXTRA_LOG[0]); i++) Env(EXTRA_LOG[i], v[LO_EXTRALOG] || afterCrash ? L"1" : NULL);
     /* Crash report mode (any card): the lost device names its draw or dispatch; a marker per draw, about 13% FPS in replays
        (34.8 / 36.7 against 41.7 / 40.4 fps). */
-    Env(L"KYTY_DEBUG_GPU_CHECKPOINTS", v[LO_CRASHREP] || afterCrash ? L"1" : NULL);
+    Env(L"KYTY_DEBUG_GPU_CHECKPOINTS", checkpoints ? L"1" : NULL);
 
     /* Test hook for switch bisects: <runDir>\launcher-env.txt, one KYTY_NAME=value per line (# = comment,
        empty value = unset), applied after everything above. */
@@ -1299,6 +1317,7 @@ int LaunchStart(const int *v, const LaunchConfig *cfg, wchar_t *msg, int n)
     RegWriteStr(L"launch.last_run", pretty);
     RegWriteStr(L"launch.last_log", log);
     RegWriteDword(L"launch.last_exit", STILL_ACTIVE);
+    RegWriteDword(L"launch.after_crash", (DWORD)afterCrash);
 
     if (v[LO_DIAG]) {
         static wchar_t smi[1024];
@@ -1315,7 +1334,7 @@ int LaunchStart(const int *v, const LaunchConfig *cfg, wchar_t *msg, int n)
     }
     CloseHandle(CreateThread(NULL, 0, Watch, NULL, 0, NULL));
     _snwprintf(msg, n, L"Started %s with %d patches. Log: _Logs\\%s_play.log%s", exe, nmods, stamp,
-               afterCrash ? L". The last run crashed: crash report mode and extra logs are on for this run" : L"");
+               afterCrash ? L". Crash report run (this run only): slower, Multi-thread rendering off; your settings are unchanged" : L"");
     return 0;
 }
 

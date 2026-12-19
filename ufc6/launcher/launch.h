@@ -197,6 +197,9 @@ int  LaunchStart(const int *v, const LaunchConfig *cfg, wchar_t *msg, int n);
 int  LaunchRunning(void);
 int  LaunchCoreKeepCleanup(const wchar_t *runDir);   /* after an engine crash, also one with no launcher open */
 void LaunchOpenLogs(const LaunchConfig *cfg);
+/* After a crash: 1 if the next start would be a crash report run (the UI asks the player first); Skip = start normally. */
+int  LaunchAfterCrashPending(void);
+void LaunchSkipAfterCrash(void);
 void LaunchOpenLastLog(void);
 /* Problem report: _Reports\UFC6-Report-<time>.zip with PC info, settings and the last game's log (user and PC
    names removed), then opens the GitHub issue form, prefilled. extra = more report lines (launcher version, cheats).

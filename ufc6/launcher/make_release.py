@@ -122,9 +122,9 @@ TROUBLE?
 - Play logs are in the _Logs folder.
 - Settings > Advanced > Extra logs and Crash report mode (both off by default). Extra logs writes much more to the play
   log (frame pacing, each step of a frame, stuck GPU work, FSR and frame generation checks). Crash report mode makes the
-  log name the exact GPU step of a crash, but costs about a third of the FPS in fights. After a crash the launcher turns
-  both on by itself for the next run only, so that run's log tells us why: send it with "Report a problem". The run
-  after that is back to normal.
+  log name the exact GPU step of a crash, but costs about a third of the FPS in fights and turns Multi-thread rendering
+  off. After a crash the launcher tells you, offers "Report a problem", and asks whether the next run should be a
+  crash report run (that run only; your settings stay as they are).
 
 Source code, credits and license (GPL-2.0): https://github.com/Womack1127/KytyPS5-UFC6
 

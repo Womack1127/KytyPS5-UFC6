@@ -523,7 +523,7 @@ static void PagePlay(int x, int y0, int w)
     if (!running && !elsewhere && g_sess.exitKnown && g_sess.exitCode) {
         int eh = S(52);
         wchar_t cm[160];
-        _snwprintf(cm, 160, L"Your last game closed with an error (code 0x%08lX). A report helps us fix it.", g_sess.exitCode); cm[159] = 0;
+        _snwprintf(cm, 160, L"Your last game crashed (code 0x%08lX). Report a problem collects everything for us.", g_sess.exitCode); cm[159] = 0;
         Box(x, y, w, eh, S(8), Mix(SURF, WARN, .12f), Mix(SURF, WARN, .50f));
         Text(F_ICON, WARN, x + S(16), y, S(22), eh, L"\xE7BA", 0);
         Text(F_BODY, TXT, x + S(44), y, w - S(210), eh, cm, 0);
@@ -1995,6 +1995,15 @@ static void Click(const Hot &h, int x)
     case H_X20_LOG:    if (!g_demo) X20OpenLog(); break;
     case H_PLAY:
         if (g_demo) break;
+        /* Never change how the game runs without telling the player: after a crash, ask (1.3.5 hotfix). */
+        if (LaunchAfterCrashPending() && MessageBoxW(g_wnd,
+                L"Your last game crashed.\n\n"
+                L"Start this one as a crash report run? The game then writes extra details, so \"Report a problem\" "
+                L"can show us exactly what went wrong.\n\n"
+                L"This run only: about a third less FPS and Multi-thread rendering off. Your settings stay as they are.\n\n"
+                L"Yes = crash report run\nNo = start normally",
+                L"UFC 6 Kyty", MB_YESNO | MB_ICONQUESTION) == IDNO)
+            LaunchSkipAfterCrash();
         g_launchErr = LaunchStart(g_lv, &g_cfg, g_launchMsg, 300) != 0; g_launchMsg[299] = 0;
         if (!g_launchErr) LaunchGetLastSession(&g_sess);
         SetTimer(g_wnd, 5, 1000, NULL);
@@ -2247,7 +2256,16 @@ static LRESULT CALLBACK Proc(HWND w, UINT m, WPARAM wp, LPARAM lp)
         else if (wp == 9) { KillTimer(w, 9); ScriptStep(); }
         /* No repaint while the game runs: a full one costs ~90 ms of CPU, and Windows likes to run it on the other half
            of the emulator's busiest core, which slowed 4-5 frames every second (trace 2026-12-12). */
-        else if (wp == 5) { if (!LaunchRunning()) { KillTimer(w, 5); LaunchGetLastSession(&g_sess); Refresh(); } }
+        else if (wp == 5) { if (!LaunchRunning()) { KillTimer(w, 5); LaunchGetLastSession(&g_sess); Refresh();
+            /* The game crashed while the launcher was open: say so at once and offer the report (1.3.5 hotfix). */
+            if (g_sess.exitKnown && g_sess.exitCode && MessageBoxW(w,
+                    L"UFC 6 crashed.\n\n"
+                    L"Send us a report? The launcher collects everything we need by itself (your user name and PC name "
+                    L"are taken out) and opens the page to post it.\n\n"
+                    L"Yes = Report a problem\nNo = not now (the button stays on the Home page)",
+                    L"UFC 6 Kyty", MB_YESNO | MB_ICONWARNING | MB_SETFOREGROUND) == IDYES)
+                MakeReport(1);
+        } }
         else if (wp == 6) {
             if (!g_demo) {
                 X20Status prev = g_x20st;
