@@ -45,6 +45,19 @@ private:
 	StallPoint* m_point;
 };
 
+// While this thread holds a lock that others wait for: it must not be held up then, so its waits are
+// not marked (whoever waits for it waits for the lock's end, too).
+class StallPause {
+public:
+	StallPause() noexcept: m_point(std::exchange(t_stall_point, nullptr)) {}
+	~StallPause() { t_stall_point = m_point; }
+	StallPause(const StallPause&)            = delete;
+	StallPause& operator=(const StallPause&) = delete;
+
+private:
+	StallPoint* m_point;
+};
+
 // Takes a lock another thread holds. `lock` waits for it, `unlock` gives it back.
 template <class Lock, class Unlock>
 void LockContended(const char* where, Lock&& lock, Unlock&& unlock) {

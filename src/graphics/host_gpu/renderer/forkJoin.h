@@ -2,6 +2,7 @@
 #define EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_FORKJOIN_H_
 
 #include "common/slotVector.h"
+#include "common/stallPoint.h"
 
 #include <array>
 #include <atomic>
@@ -155,16 +156,23 @@ public:
 					throw ForkBailSignal {t_fork->bail};
 				}
 			}
+			m_point = std::exchange(Common::t_stall_point, nullptr); // As StallPause.
 		} else {
 			m_mutex.Lock();
 		}
 	}
-	~ForkAwareLock() { m_mutex.Unlock(); }
+	~ForkAwareLock() {
+		m_mutex.Unlock();
+		if (m_point != nullptr) [[unlikely]] {
+			Common::t_stall_point = m_point;
+		}
+	}
 	ForkAwareLock(const ForkAwareLock&)            = delete;
 	ForkAwareLock& operator=(const ForkAwareLock&) = delete;
 
 private:
-	Mutex& m_mutex;
+	Mutex&              m_mutex;
+	Common::StallPoint* m_point = nullptr;
 };
 
 // The worker takes a spin lock the GPU thread may hold while it stops the worker: it gives the

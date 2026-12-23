@@ -173,6 +173,30 @@ void NeedsACommand() {
 	CHECK(worker.Join() == Outcome::Finished);
 }
 
+// With a lock in its hands the worker is never held up: the GPU thread waits for the lock's end, then has it.
+void HoldsALockItself() {
+	Libs::Graphics::TrackingSpinLock outer;
+	Libs::Graphics::TrackingSpinLock inner;
+	std::atomic<bool>                started {false};
+	Worker                           worker([&] {
+		const std::scoped_lock   guard(outer);
+		const Common::StallPause no_stall;
+		started = true;
+		const std::scoped_lock second(inner);
+	});
+	for (uint32_t i = 0; i < 100; i++) {
+		started     = false;
+		worker.stop = false;
+		inner.lock();
+		worker.gate.Post();
+		Until([&] { return started.load(); });
+		std::this_thread::sleep_for(200us);
+		inner.unlock();
+		CHECK(worker.Stop() == Outcome::Finished);
+		const std::scoped_lock mine(outer);
+	}
+}
+
 // Stuck without a word: given up after a while, not waited for forever; it still ends in order later.
 void Lost() {
 	std::binary_semaphore never {0};
@@ -304,6 +328,8 @@ int main() {
 		});
 	}
 	std::puts("a lock the GPU thread holds: ok");
+	HoldsALockItself();
+	std::puts("a lock the worker holds: ok");
 	NeedsACommand();
 	std::puts("a command of the GPU thread: ok");
 	Random();

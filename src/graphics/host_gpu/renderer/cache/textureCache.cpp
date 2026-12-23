@@ -3340,7 +3340,8 @@ ImageId TextureCache::FindImage(ImageDesc& desc, bool exact_format, uint64_t* un
 			ImageId found {};
 			{
 				ForkWorkerLock(m_lock);
-				std::scoped_lock lock {std::adopt_lock, m_lock};
+				const Common::StallPause no_stall;
+				std::scoped_lock         lock {std::adopt_lock, m_lock};
 				const auto* const lookups          = ImageLookupSet(desc.info, exact_format);
 				const auto        range_generation = RangeGeneration(desc.info.data);
 				for (size_t way = 0; way < ImageLookupWays; way++) {
@@ -4386,8 +4387,9 @@ vk::ImageView TextureCache::FindTexture(ImageId id, const ImageDesc& desc) {
 		// The worker: a clean texture (IsTextureClean: the refreshes below would do nothing) whose
 		// view exists; the GPU thread ages the image at the join.
 		ForkWorkerLock(m_lock);
-		std::scoped_lock lock {std::adopt_lock, m_lock};
-		auto* const      image = m_slot_images.try_get(id);
+		const Common::StallPause no_stall;
+		std::scoped_lock         lock {std::adopt_lock, m_lock};
+		auto* const              image = m_slot_images.try_get(id);
 		if (image != nullptr && !image->info.data.Empty() && IsTextureClean(id)) {
 			if (const auto view = image->FindView(desc.view_info, false)) {
 				t_fork->touched_images.push_back(id);
