@@ -28,6 +28,7 @@
 #include <condition_variable>
 #include <cstring>
 #include <ctime>
+#include <deque>
 #include <memory>
 #include <mutex>
 #include <new>
@@ -389,17 +390,22 @@ struct PthreadGuestData {
 
 static_assert(sizeof(PthreadGuestData) == 4096);
 
+// Retired: joined (or never started), its native handle is gone. Exiting: the guest code has ended, a join
+// releases the native handle at any moment.
+enum class PthreadState : uint8_t { Retired, Running, Exiting };
+
 struct PthreadPrivate {
 	PthreadGuestData      guest;
 	std::string           name;
 	pthread_t             p;
+	std::mutex            native_mutex; // held while `p` is used or `state` leaves Running
+	std::mutex            join_mutex;
 	PthreadAttr           attr;
 	pthread_entry_func_t  entry;
 	void*                 arg;
 	int                   unique_id;
 	std::atomic_bool      detached;
-	std::atomic_bool      almost_done;
-	std::atomic_bool      free;
+	std::atomic<PthreadState> state {PthreadState::Retired};
 	uint64_t              host_thread_id;
 	uintptr_t             guest_host_rbx;
 	uintptr_t             guest_host_rsp;
@@ -592,11 +598,14 @@ public:
 	KYTY_CLASS_NO_COPY(PthreadPool);
 
 	Pthread Create();
+	void    Retire(Pthread thread);
 
 	void FreeDetachedThreads();
 
 private:
 	std::vector<Pthread> m_threads;
+	std::deque<Pthread>  m_retired;
+	size_t               m_reusable = 0;
 	Common::Mutex        m_mutex;
 };
 
@@ -1056,9 +1065,8 @@ void PthreadInitSelfForMainThread() {
 	g_pthread_self->name            = "MainThread";
 	g_pthread_self->guest.thread_id = ++g_pthread_thread_id;
 	g_pthread_self->unique_id       = Common::Thread::GetThreadIdUnique();
-	g_pthread_self->free            = false;
+	g_pthread_self->state           = PthreadState::Running;
 	g_pthread_self->detached        = false;
-	g_pthread_self->almost_done     = false;
 	g_pthread_self->entry           = nullptr;
 	g_pthread_self->arg             = nullptr;
 
@@ -1544,30 +1552,34 @@ void PthreadStaticObjects::DeleteObjects(Loader::Program* program) {
 Pthread PthreadPool::Create() {
 	Common::LockGuard lock(m_mutex);
 
-	for (auto* p: m_threads) {
-		if (p->free) {
-			p->free = false;
-			return p;
-		}
+	// A game may still use the handle of a thread it has joined (UFC 6 quitting a fight), so a joined
+	// thread's record is not reused at once but in batches, oldest first (upstream f77e3f2 and 34aaa95).
+	constexpr size_t gc_threshold = 5;
+	if (m_reusable == 0 && m_retired.size() >= gc_threshold) {
+		m_reusable = m_retired.size();
+	}
+	if (m_reusable != 0) {
+		auto* thread = m_retired.front();
+		m_retired.pop_front();
+		--m_reusable;
+		return thread;
 	}
 
-	auto* ret = new PthreadPrivate {};
+	auto* thread = new PthreadPrivate {};
+	m_threads.push_back(thread);
+	return thread;
+}
 
-	ret->free        = false;
-	ret->detached    = false;
-	ret->almost_done = false;
-	ret->attr        = nullptr;
-
-	m_threads.push_back(ret);
-
-	return ret;
+void PthreadPool::Retire(Pthread thread) {
+	Common::LockGuard lock(m_mutex);
+	m_retired.push_back(thread);
 }
 
 void PthreadPool::FreeDetachedThreads() {
 	Common::LockGuard lock(m_mutex);
 
 	for (auto* p: m_threads) {
-		if (p->detached && p->almost_done && !p->free) {
+		if (p->state == PthreadState::Exiting && p->detached) {
 			PthreadJoin(p, nullptr);
 		}
 	}
@@ -3131,7 +3143,11 @@ uint64_t PthreadGetHostThreadId(Pthread thread) {
 #if KYTY_PLATFORM != KYTY_PLATFORM_WINDOWS
 // Raise a host signal on another guest thread.
 bool PthreadKillHost(Pthread thread, int host_signal) {
-	if (thread == nullptr || thread->free) {
+	if (thread == nullptr) {
+		return false;
+	}
+	std::lock_guard lock(thread->native_mutex);
+	if (thread->state != PthreadState::Running) {
 		return false;
 	}
 
@@ -3188,6 +3204,11 @@ int PthreadGetPriorityForKernel(Pthread thread) {
 		return 700;
 	}
 
+	std::lock_guard lock(thread->native_mutex);
+	if (thread->state != PthreadState::Running) {
+		return 700;
+	}
+
 	sched_param param {};
 	int         pol = 0;
 
@@ -3225,7 +3246,8 @@ static void CleanupThread(void* arg) {
 	rt->DeleteTlss(thread->unique_id);
 	Common::DebugCounters::Add(Common::DebugCounters::Counter::GuestThreadsExited);
 
-	thread->almost_done = true;
+	std::lock_guard lock(thread->native_mutex);
+	thread->state = PthreadState::Exiting;
 }
 
 static void* RunThread(void* arg) {
@@ -3304,8 +3326,9 @@ int KYTY_SYSV_ABI PthreadCreate(Pthread* thread, const PthreadAttr* attr,
 
 	PRINT_NAME_ENABLE(false);
 
-	auto* created_thread = pthread_pool->Create();
-	*thread              = created_thread;
+	auto*            created_thread = pthread_pool->Create();
+	std::unique_lock native_lock(created_thread->native_mutex);
+	*thread = created_thread;
 
 	if (created_thread->attr != nullptr) {
 		PthreadAttrDestroy(&created_thread->attr);
@@ -3316,8 +3339,6 @@ int KYTY_SYSV_ABI PthreadCreate(Pthread* thread, const PthreadAttr* attr,
 	int result = PthreadAttrCopy(&created_thread->attr, attr);
 
 	if (result == 0) {
-		EXIT_IF(created_thread->free);
-
 		if (created_thread->attr->stack_addr == nullptr) {
 			created_thread->attr->stack_size += PTHREAD_STACK_EXTRA;
 		}
@@ -3330,9 +3351,10 @@ int KYTY_SYSV_ABI PthreadCreate(Pthread* thread, const PthreadAttr* attr,
 		created_thread->entry           = entry;
 		created_thread->arg             = arg;
 		created_thread->guest.thread_id = ++g_pthread_thread_id;
-		created_thread->almost_done     = false;
-		created_thread->detached        = created_thread->attr->detached;
-		created_thread->unique_id       = -1;
+		created_thread->pending_signal_mask.store(0, std::memory_order_relaxed);
+		created_thread->detached  = created_thread->attr->detached;
+		created_thread->unique_id = -1;
+		created_thread->state     = PthreadState::Running;
 
 		result =
 		    pthread_create(&created_thread->p, &created_thread->attr->p, RunThread, created_thread);
@@ -3342,14 +3364,15 @@ int KYTY_SYSV_ABI PthreadCreate(Pthread* thread, const PthreadAttr* attr,
 		}
 	}
 
-	if (result != 0) {
-		created_thread->free = true;
-	}
-
 	LOGF("\tthread create: %s, id = %d, %d\n", created_thread->name.c_str(),
 	     created_thread->unique_id, result);
 
 	PthreadAttrDbgPrint(&created_thread->attr);
+	if (result != 0) {
+		created_thread->state = PthreadState::Retired;
+		native_lock.unlock();
+		pthread_pool->Retire(created_thread);
+	}
 
 	PRINT_NAME_ENABLE(true);
 
@@ -3388,7 +3411,18 @@ int KYTY_SYSV_ABI PthreadJoin(Pthread thread, void** value) {
 		return KERNEL_ERROR_EINVAL;
 	}
 
-	int result = pthread_join(thread->p, value);
+	std::unique_lock joining(thread->join_mutex, std::try_to_lock);
+	if (!joining.owns_lock()) {
+		return KERNEL_ERROR_EOPNOTSUPP;
+	}
+	std::unique_lock native_lock(thread->native_mutex);
+	if (thread->state == PthreadState::Retired) {
+		return KERNEL_ERROR_ESRCH;
+	}
+	const auto native_thread = thread->p;
+	native_lock.unlock();
+
+	int result = pthread_join(native_thread, value);
 
 	if (PRINT_NAME_ENABLED) {
 		LOGF("\tthread join: %s, %d\n", thread->name.c_str(), result);
@@ -3396,9 +3430,10 @@ int KYTY_SYSV_ABI PthreadJoin(Pthread thread, void** value) {
 
 	if (result == 0) {
 		FreeGuestStack(thread->attr);
-
-		thread->almost_done = false;
-		thread->free        = true;
+		thread->pending_signal_mask.store(0, std::memory_order_relaxed);
+		thread->state = PthreadState::Retired;
+		joining.unlock();
+		g_pthread_context->GetPthreadPool()->Retire(thread);
 	}
 
 	switch (result) {
@@ -3415,6 +3450,14 @@ int KYTY_SYSV_ABI PthreadCancel(Pthread thread) {
 
 	if (thread == nullptr) {
 		return KERNEL_ERROR_EINVAL;
+	}
+
+	std::unique_lock lock(thread->native_mutex);
+	if (thread->state != PthreadState::Running) {
+		return KERNEL_ERROR_ESRCH;
+	}
+	if (thread == g_pthread_self) {
+		lock.unlock(); // cancelling itself may not return, and CleanupThread takes the lock
 	}
 
 	int result = pthread_cancel(thread->p);
@@ -3523,7 +3566,7 @@ int KYTY_SYSV_ABI PthreadGetprio(Pthread thread, int* prio) {
 	// The priority is Kyty's own guest value. Don't probe the native handle: pthread_join
 	// releases it, and a guest may read a thread's priority while another thread joins it
 	// (this title quitting a fight, upstream PR 1750).
-	if (thread->free) {
+	if (thread->state == PthreadState::Retired) {
 		return KERNEL_ERROR_ESRCH;
 	}
 
@@ -3536,6 +3579,11 @@ int KYTY_SYSV_ABI PthreadSetprio(Pthread thread, int prio) {
 	PRINT_NAME();
 
 	if (thread == nullptr) {
+		return KERNEL_ERROR_ESRCH;
+	}
+
+	std::lock_guard lock(thread->native_mutex);
+	if (thread->state != PthreadState::Running) {
 		return KERNEL_ERROR_ESRCH;
 	}
 
