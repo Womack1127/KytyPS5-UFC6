@@ -178,7 +178,7 @@ jobs:
           KYTY_TEST_SOFTWARE_GPU: 1
           VK_ICD_FILENAMES: /usr/share/vulkan/icd.d/lvp_icd.json
           SDL_AUDIODRIVER: dummy
-          UBSAN_OPTIONS: print_stacktrace=1
+          UBSAN_OPTIONS: print_stacktrace=0 # the message names file and line; a trace takes seconds per case
           MALLOC_PERTURB_: 165
           CHECKS: >-
             command-stream context-state scheduler suspend-point stream-buffer mapped-range bda-page-table
@@ -195,13 +195,14 @@ jobs:
             else echo "::error::$group failed"; tail -5 "$group.log"; failed=1; fi
           done
           for mode in "" --amd-host; do
-            ./shader_recompiler_compute_tests $mode --each-case > "cases$mode.log" 2>&1 || true
-            tail -1 "cases$mode.log"
+            ./shader_recompiler_compute_tests $mode --each-case > "cases$mode.log" 2>&1 &
           done
+          wait
+          tail -qn 1 cases.log cases--amd-host.log
           if ! diff <(grep "^.failed" cases.log | cut -d'(' -f1) <(grep "^.failed" cases--amd-host.log | cut -d'(' -f1); then
             echo "::error::AMD's translation gives other results"; failed=1
           fi
-          if grep -h -A12 "runtime error:\|Assertion.*failed" *.log | grep -v "^--" | sort | uniq -c | sort -rn | head -200 > found.txt &&
+          if grep -h "runtime error:\|Assertion.*failed" *.log | sort | uniq -c | sort -rn | head -100 > found.txt &&
              [ -s found.txt ]; then echo "::error::checks report errors"; cat found.txt; failed=1; fi
           exit $failed
 
