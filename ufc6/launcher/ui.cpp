@@ -33,7 +33,7 @@ using namespace Gdiplus;
 
 #define APP_TITLE BRAND_NAME
 #ifdef UFC6_PUBLIC
-#define APP_VER   L"v1.3.6"
+#define APP_VER   BRAND_VERSION
 #define APP_BUILD L"public"
 #else
 #define APP_VER   L"v10"
@@ -1524,24 +1524,6 @@ static void ExeDir(wchar_t *out, int n)
     if (slash) *slash = 0;
 }
 
-static void VerNums(const wchar_t *v, int out[4])   /* v1.3.5.1: a 4th number since the 1.3.5 hotfix */
-{
-    out[0] = out[1] = out[2] = out[3] = 0;
-    if (*v == L'v' || *v == L'V') v++;
-    for (int i = 0; i < 4 && *v; i++) {
-        out[i] = _wtoi(v);
-        while (*v >= L'0' && *v <= L'9') v++;
-        if (*v != L'.') break;
-        v++;
-    }
-}
-
-static int VerNewer(const wchar_t *a, const wchar_t *b)   /* a > b */
-{
-    int x[4], y[4]; VerNums(a, x); VerNums(b, y);
-    for (int i = 0; i < 4; i++) if (x[i] != y[i]) return x[i] > y[i];
-    return 0;
-}
 
 /* The string value of "key" in GitHub's JSON, unescaped (\n \r \t \" \\ \/; \uXXXX kept as one char if BMP). */
 static int JsonStr(const char *json, const char *key, wchar_t *out, int n)
@@ -1591,7 +1573,7 @@ static DWORD WINAPI UpdateCheckWorker(LPVOID param)
     fclose(f); DeleteFileW(file);
     (void)got;
     wchar_t tag[32];
-    if (json && JsonStr(json, "tag_name", tag, 32) && VerNewer(tag, g_myVer)) {
+    if (json && JsonStr(json, "tag_name", tag, 32) && LaunchVerNewer(tag, g_myVer)) {
         lstrcpynW(g_updTag, tag, 32);
         _snwprintf(g_updZipName, 96, L"UFC6-Kyty-%s%s", g_updTag, g_updAmd ? L"-AMD" : L""); g_updZipName[95] = 0;
         wchar_t asset[104]; _snwprintf(asset, 104, L"%s.zip", g_updZipName); asset[103] = 0;

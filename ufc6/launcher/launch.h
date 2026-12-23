@@ -166,6 +166,7 @@ typedef struct {
 void LaunchDetectPc(const int *v, const LaunchConfig *cfg, LaunchPc *pc);
 void LaunchAutoSettings(const LaunchPc *pc, int *v);
 int  LaunchUsableUpscaler(const LaunchPc *pc, int pro, int fsrThere);   /* the LO_PRO a start uses */
+int  LaunchVerNewer(const wchar_t *a, const wchar_t *b);     /* version a is newer than b */
 void LaunchLogEnding(const char *log, char *out, int cap);  /* the end of a play log, for the issue form */
 /* why the game ended, in plain words, when the end of its log names a cause we know; else empty */
 void LaunchCrashReason(const char *log, wchar_t *out, int cap);

@@ -13,6 +13,7 @@
 #include <dxgi.h>
 #include <tlhelp32.h>
 #include <ctype.h>
+#include <limits.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <math.h>
@@ -1460,6 +1461,29 @@ void LaunchLogSkipped(const char *log, char *out, int cap)
     }
 }
 
+/* v1.3.5.1 has a 4th number (the 1.3.5 hotfix). The 5th tells a tester version (1, 2, ...) from the release it leads to,
+   which is newer: before, players of "v1.3.5-test3" were never offered v1.3.5. "-AMD" is no version. */
+static void VerNums(const wchar_t *v, int out[5])
+{
+    const wchar_t *test = wcsstr(v, L"-test");
+    ZeroMemory(out, 5 * sizeof *out);
+    out[4] = test ? _wtoi(test + 5) : INT_MAX;                       /* "-testing1" (old AMD builds) reads as 0 */
+    if (*v == L'v' || *v == L'V') v++;
+    for (int i = 0; i < 4 && *v; i++) {
+        out[i] = _wtoi(v);
+        while (*v >= L'0' && *v <= L'9') v++;
+        if (*v != L'.') break;
+        v++;
+    }
+}
+
+int LaunchVerNewer(const wchar_t *a, const wchar_t *b)
+{
+    int x[5], y[5]; VerNums(a, x); VerNums(b, y);
+    for (int i = 0; i < 5; i++) if (x[i] != y[i]) return x[i] > y[i];
+    return 0;
+}
+
 /* The causes players can do something about. Only the engine's last error counts: a warning far up in a long log is not
    why the game ended. */
 void LaunchCrashReason(const char *log, wchar_t *out, int cap)
@@ -2230,6 +2254,12 @@ int LaunchSelfTest(void)
             LaunchLogEnding("first line that is long\nsecond line\nthe end\n", o, sizeof o); if (strcmp(o, "second line\nthe end")) return 9058;
             LaunchLogEnding("", o, sizeof o); if (o[0]) return 9058;
             LaunchLogEnding("Last words: 1234567890\xc3\xa9", o, sizeof o); if (strcmp(o, "Last words: 1234567890")) return 9059;
+        }
+        {   /* newer first: each version is newer than all after it, and not newer than itself */
+            static const wchar_t *const V[] = { L"v1.4", L"v1.3.7", L"v1.3.7-test12-AMD", L"v1.3.7-test2", L"v1.3.7-test1-AMD", L"v1.3.6-AMD", L"v1.3.5.1", L"v1.3.5",
+                                                L"v1.3.5-test3" };
+            for (int i = 0; i < 9; i++) for (int j = 0; j < 9; j++) if (LaunchVerNewer(V[i], V[j]) != (i < j)) return 9066;
+            if (LaunchVerNewer(L"v1.3.6", L"v1.3.6-AMD") || LaunchVerNewer(L"v1.3.6-AMD", L"v1.3.6")) return 9066;
         }
         {   /* the causes in plain words */
             wchar_t w[240];

@@ -12,6 +12,11 @@
 #define BRAND_TAG     L"Launcher for UFC 6"    /* sidebar, second line */
 #define BRAND_OVERLAY L"Womack UFC 6"          /* in-game overlay, first line */
 
+/* The version of the public build: the sidebar, reports, the exe's details, and version.txt and the zip names of test
+   builds. A tester version is "v<next release>-test<n>"; it counts as older than that release (LaunchVerNewer). */
+#define BRAND_VERSION       L"v1.3.7-test1"
+#define BRAND_VERSION_NUMS  1,3,7,0
+
 /* The mark: a tile cut by a slash, red corner left and blue corner right, with a white W (makeicon.py, ui.cpp Mark) */
 #define BRAND_RED  0xE8434B
 #define BRAND_BLUE 0x2F6FED

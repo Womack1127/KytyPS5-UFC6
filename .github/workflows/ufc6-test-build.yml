@@ -6,14 +6,18 @@ name: UFC 6 test build
 #                        with each other
 #   UFC6-Launcher.exe    as ufc6/launcher/build.cmd does (public build), then its --selftest
 #   two complete folders the latest release's zips (NVIDIA and AMD) with these two programs in them: extract and play
-# Runs for pull requests into ufc6 and from the Actions tab ("Run workflow"). It publishes nothing: everything is an
-# artifact of the run, for people signed in to GitHub. A release is still packed by make_release.py, because it needs
+# Runs for pull requests into ufc6 and from the Actions tab ("Run workflow"). There it publishes nothing: everything is
+# an artifact of the run, for people signed in to GitHub. A release is still packed by make_release.py, because it needs
 # files that are not in this repository (AMD's FSR runtime, the overlay, the shaders).
+# A tag like v1.3.7-test1 also makes a DRAFT pre-release with both zips and the text of launcher/TESTERS.md. Only the
+# owner sees a draft; publishing it is a separate step on GitHub. Launchers never offer a pre-release as an update.
 
 on:
   workflow_dispatch:
   pull_request:
     branches: [ ufc6 ]
+  push:
+    tags: [ 'v*-test*' ]
 
 permissions:
   contents: read
@@ -247,6 +251,10 @@ jobs:
             suffix: "-AMD"
 
     steps:
+      - uses: actions/checkout@v4
+        with:
+          path: source
+
       - uses: actions/download-artifact@v4
         with:
           path: built
@@ -269,15 +277,20 @@ jobs:
           test -f "$name/UFC6-Launcher.exe" && test -f "$name/kyty_emulator.exe"
           # only the two programs: the release's libwinpthread-1.dll is the overlay's bridge and must stay
           cp built/UFC6-Launcher-test/UFC6-Launcher.exe built/UFC6-Engine-test/kyty_emulator.exe "$name/"
+          version=$(sed -n 's/^#define BRAND_VERSION  *L"\([^"]*\)".*/\1/p' source/ufc6/launcher/brand.h)
+          [[ $version =~ ^v[0-9.]+(-test[0-9]+)?$ ]] || { echo "No version in brand.h"; exit 1; }
           out="UFC6-Kyty-test-${COMMIT:0:7}$SUFFIX"
+          if [ "$GITHUB_REF_TYPE" = tag ]; then
+            [ "$GITHUB_REF_NAME" = "$version" ] || { echo "Tag $GITHUB_REF_NAME, but brand.h says $version"; exit 1; }
+            out="UFC6-Kyty-$version$SUFFIX"
+          fi
           mkdir package && mv "$name" "package/$out"
-          printf '%s\r\n' "TEST BUILD ${COMMIT:0:7} for $CARD, made from $tag. Not a release." "" \
-            "Extract this folder next to your normal one (do not copy it over it), then start UFC6-Launcher.exe." \
-            "Career and saves: COPY the _SaveData folder from your normal folder into this one. The normal one stays as it is." \
-            "Your launcher settings are shared with it. The first start builds the shaders again and can stutter." \
-            "It is a little slower than a release, because it is built without the release's speed profile." "" \
-            "Something wrong? Click Report a problem in the launcher and write TEST BUILD ${COMMIT:0:7} in the report." \
-            > "package/$out/TEST-BUILD.txt"
+          # the launcher compares this with the latest release: a tester version is offered the release it leads to
+          printf '%s\r\n' "$version$SUFFIX" > "package/$out/version.txt"
+          { echo "UFC 6 Kyty $version for $CARD (build ${COMMIT:0:7}, made from $tag)"; echo
+            sed 's/\*\*//g; s/`//g' source/ufc6/launcher/TESTERS.md; } | sed 's/$/\r/' > "package/$out/README-TESTERS.txt"
+          { printf 'TESTER VERSION %s: read README-TESTERS.txt first. The text below is from %s.\r\n\r\n' "$version" "$tag"
+            cat "package/$out/README.txt"; } > readme.new && mv readme.new "package/$out/README.txt"
           (cd "package/$out" && sha256sum UFC6-Launcher.exe kyty_emulator.exe) | sed 's/^/    /' >> "$GITHUB_STEP_SUMMARY"
 
       - uses: actions/upload-artifact@v4
@@ -286,3 +299,39 @@ jobs:
           path: package
           retention-days: 30
           if-no-files-found: error
+
+  draft:
+    name: Draft pre-release
+    if: github.ref_type == 'tag'
+    needs: [ package, tests ]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: source
+
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: UFC6-Kyty-test-*
+          merge-multiple: true
+          path: package
+
+      - name: Zip both folders and make the draft
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          cd package
+          for suffix in "" "-AMD"; do
+            name="UFC6-Kyty-$TAG$suffix"
+            zip -q -r -9 "../$name.zip" "$name"
+          done
+          cd ..
+          sha256sum UFC6-Kyty-*.zip | tee -a "$GITHUB_STEP_SUMMARY"
+          gh release create "$TAG" UFC6-Kyty-*.zip --repo "$GITHUB_REPOSITORY" --verify-tag --draft --prerelease \
+            --title "UFC 6 Kyty $TAG (tester version)" --notes-file source/ufc6/launcher/TESTERS.md

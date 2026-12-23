@@ -1,0 +1,29 @@
+**This is a tester version, not a finished release.** Nobody has played full fights on it yet. If you just want to play, stay on v1.3.6.
+
+Download the zip for your card: **UFC6-Kyty-v1.3.7-test1.zip** (NVIDIA) or **UFC6-Kyty-v1.3.7-test1-AMD.zip** (AMD).
+
+**How to try it**
+1. Extract it into a new folder. Do not copy it over your normal one.
+2. Copy the `_SaveData` folder from your normal folder into the new one, so your real saves stay safe.
+3. Start `UFC6-Launcher.exe` and play a few fights. The first start builds the shaders again and can stutter.
+
+**New**
+- **Game threads:** signals between the game's threads could get lost, which can freeze a game. In our test the old code missed 295 of 300, the new code none.
+- **Math like the PS5:** the game now runs its math in the console's faster mode.
+- **A crash after fights:** a finished thread's memory was used again too early. It may be behind some crashes at the end of a fight.
+- **AMD:** Radeon RX 5000 cards should be able to start the game now.
+- **Intel CPUs with fast and slow cores:** the graphics threads now stay on the fast ones.
+- **Game versions 01.004 and 01.005:** 16 of 18 cheats and the Moves page now look for the game's code in your version.
+- **Launcher:** new name and look (Womack Launcher). After a crash it says why, when the log shows something you can fix.
+
+**Good to know**
+- It is a little slower than v1.3.6, because test versions are built without the speed profile. Please do not compare its FPS with v1.3.6.
+- Your launcher settings are shared with your normal folder.
+- To go back, start the launcher in your normal folder.
+
+**Please tell us, also when everything works**
+- Did the game freeze or crash? Where: menu, loading, during a fight, or right after it?
+- Are game speed, sound and controls normal?
+- Your graphics card and your game version.
+
+Click **Report a problem** in the launcher and drag the zip it makes into the page that opens.
