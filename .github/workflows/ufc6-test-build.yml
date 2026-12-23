@@ -82,6 +82,10 @@ jobs:
               flags: "-fsanitize=address,undefined -fno-sanitize=vptr,function -fno-omit-frame-pointer -g1" }
           - { name: Linux thread checks, os: ubuntu-24.04, skip: virtual_memory_allocation page_manager,
               flags: "-fsanitize=thread -g1" }
+          # The engine's graphics code on Mesa's software card, with checks for undefined behaviour and for indexes
+          # past the end (see "Graphics checks").
+          - { name: Linux graphics checks, os: ubuntu-24.04, graphics: true,
+              flags: "-fsanitize=undefined -fno-sanitize=vptr,function -D_GLIBCXX_ASSERTIONS -g1" }
     runs-on: ${{ matrix.os }}
     timeout-minutes: 90
     # The programs that test the engine's parts without a game or a graphics card. Left out, because they still
@@ -111,7 +115,7 @@ jobs:
           sudo apt-get install -y --no-install-recommends clang lld ninja-build nasm glslang-tools pkg-config \
             libasound2-dev libdbus-1-dev libgl1-mesa-dev libpulse-dev libudev-dev libwayland-dev libx11-dev \
             libxcursor-dev libxext-dev libxfixes-dev libxi-dev libxkbcommon-dev libxrandr-dev libxss-dev libxtst-dev \
-            wayland-protocols libclang-rt-18-dev
+            wayland-protocols libclang-rt-18-dev mesa-vulkan-drivers
 
       - name: Locate vcpkg
         if: runner.os == 'Windows'
@@ -157,13 +161,52 @@ jobs:
           cmake -S . -B _Build/tests -G Ninja -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON -DKYTY_BUILD_LAUNCHER=OFF \
             "${compiler[@]}" -DCMAKE_C_COMPILER_LAUNCHER=sccache -DCMAKE_CXX_COMPILER_LAUNCHER=sccache
           targets=()
+          if [ -n "${{ matrix.graphics }}" ]; then TESTS=shader_recompiler_compute; fi
           for test in $TESTS; do [[ " ${{ matrix.skip }} " = *" $test "* ]] || targets+=("${test}_tests"); done
           if [ -n "${{ matrix.flags }}" ]; then
             grep -q -- "-fsanitize=" _Build/tests/build.ninja # the checks are really on
           fi
           cmake --build _Build/tests --parallel --target "${targets[@]}" -- -k 0
 
+      # Mesa's software card runs 8 lanes at once, the console 32 or 64, so the cases that depend on that fail there,
+      # and some others still expect upstream behaviour. What counts here: the groups that pass stay that way, and
+      # no check reports an error in the engine's own code.
+      - name: Graphics checks
+        if: matrix.graphics
+        shell: bash
+        env:
+          KYTY_TEST_SOFTWARE_GPU: 1
+          VK_ICD_FILENAMES: /usr/share/vulkan/icd.d/lvp_icd.json
+          SDL_AUDIODRIVER: dummy
+          UBSAN_OPTIONS: print_stacktrace=1
+          MALLOC_PERTURB_: 165
+          CHECKS: >-
+            command-stream context-state scheduler suspend-point stream-buffer mapped-range bda-page-table
+            shader-data-storage push-constant-bank descriptor-heap host-image-allocation image-view-cache
+            image-transition layered-image sampled-depth-resource storage-sampled rt1d dcc-clear depth-feedback
+            depth-readback fmask pm4-wait pm4-draw-multi rewind draw-offset polygon-mode clip-control position-w
+            tessellation present-downscale occlusion-dump reference-clock system-dialog fp32-compare med3-i16
+            image-atomic64 image-cmpswap image-gather-lod
+        run: |
+          failed=0
+          cd _Build/tests
+          for group in $CHECKS; do
+            if timeout 120 ./shader_recompiler_compute_tests --$group-only > "$group.log" 2>&1; then echo "$group ok"
+            else echo "::error::$group failed"; tail -5 "$group.log"; failed=1; fi
+          done
+          for mode in "" --amd-host; do
+            ./shader_recompiler_compute_tests $mode --each-case > "cases$mode.log" 2>&1 || true
+            tail -1 "cases$mode.log"
+          done
+          if ! diff <(grep "^.failed" cases.log | cut -d'(' -f1) <(grep "^.failed" cases--amd-host.log | cut -d'(' -f1); then
+            echo "::error::AMD's translation gives other results"; failed=1
+          fi
+          if grep -h -A12 "runtime error:\|Assertion.*failed" *.log | grep -v "^--" | sort | uniq -c | sort -rn | head -200 > found.txt &&
+             [ -s found.txt ]; then echo "::error::checks report errors"; cat found.txt; failed=1; fi
+          exit $failed
+
       - name: Test
+        if: ${{ !matrix.graphics }}
         shell: bash
         env:
           SDL_AUDIODRIVER: dummy
