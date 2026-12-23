@@ -77,10 +77,11 @@ jobs:
           - { name: Windows, os: windows-2022 }
           - { name: Linux, os: ubuntu-24.04 }
           # The same tests with checks for wrong memory use and undefined behaviour, and for threads that touch the
-          # same data unprotected. The guest memory test needs the address space these checks take.
+          # same data unprotected. The guest memory test needs the address space these checks take, and the thread
+          # checks also take the low addresses the page manager's test maps.
           - { name: Linux memory checks, os: ubuntu-24.04, skip: virtual_memory_allocation,
               flags: "-fsanitize=address,undefined -fno-sanitize=vptr,function -fno-omit-frame-pointer -g1" }
-          - { name: Linux thread checks, os: ubuntu-24.04, skip: virtual_memory_allocation,
+          - { name: Linux thread checks, os: ubuntu-24.04, skip: virtual_memory_allocation page_manager,
               flags: "-fsanitize=thread -g1" }
     runs-on: ${{ matrix.os }}
     timeout-minutes: 90
@@ -157,7 +158,7 @@ jobs:
           cmake -S . -B _Build/tests -G Ninja -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON -DKYTY_BUILD_LAUNCHER=OFF \
             "${compiler[@]}" -DCMAKE_C_COMPILER_LAUNCHER=sccache -DCMAKE_CXX_COMPILER_LAUNCHER=sccache
           targets=()
-          for test in $TESTS; do [ "$test" = "${{ matrix.skip }}" ] || targets+=("${test}_tests"); done
+          for test in $TESTS; do [[ " ${{ matrix.skip }} " = *" $test "* ]] || targets+=("${test}_tests"); done
           if [ -n "${{ matrix.flags }}" ]; then
             grep -q -- "-fsanitize=" _Build/tests/build.ninja # the checks are really on
           fi
@@ -172,7 +173,7 @@ jobs:
           TSAN_OPTIONS: halt_on_error=0
         run: |
           ctest --test-dir _Build/tests --output-on-failure --timeout 300 --no-tests=error \
-            -R "^($(echo $TESTS | tr ' ' '|'))$" -E "^(${{ matrix.skip || '-' }})$"
+            -R "^($(echo $TESTS | tr ' ' '|'))$" -E "^($(echo ${{ matrix.skip || '-' }} | tr ' ' '|'))$"
 
   engine:
     name: Engine
