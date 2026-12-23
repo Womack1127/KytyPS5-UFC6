@@ -1,4 +1,4 @@
-/* UFC 6 Launcher - native Win32 + GDI+ interface.
+/* The UFC 6 launcher (its name: brand.h) - native Win32 + GDI+ interface.
    One portable window, no child controls: drawn into a 32-bit back buffer (GDI ClearType text + GDI+ anti-aliased
    shapes, gradients, and runtime-loaded key art) and blitted to the window.
      UFC6-Cheats.exe                 the launcher & cheats tool
@@ -21,6 +21,7 @@
 #include <tlhelp32.h>
 #include "core.h"
 #include "launch.h"
+#include "brand.h"
 
 #pragma comment(lib, "gdiplus.lib")
 #pragma comment(lib, "dwmapi.lib")
@@ -30,7 +31,7 @@
 
 using namespace Gdiplus;
 
-#define APP_TITLE L"UFC 6"
+#define APP_TITLE BRAND_NAME
 #ifdef UFC6_PUBLIC
 #define APP_VER   L"v1.3.6"
 #define APP_BUILD L"public"
@@ -45,20 +46,22 @@ using namespace Gdiplus;
 #define WM_UPDATE_FOUND  (WM_APP + 5)
 #define WM_UPDATE_READY  (WM_APP + 6)
 
-/* Color palette: deep obsidian surfaces + UFC octagon crimson accent */
+/* Color palette: midnight-blue surfaces; blue corner = what you can press, red corner = the brand's other half
+   (the mark, PLAY's slash, the hero). Red anywhere else means an error or a high cost. */
 enum {
-    BG0      = 0x0B0D11,   /* sidebar & chrome */
-    BG1      = 0x101318,   /* main viewport */
-    SURF     = 0x161A22,   /* card surface */
-    SURF2    = 0x1F2530,   /* hover / secondary control */
-    SURF3    = 0x28303E,   /* active segment */
-    LINE     = 0x232936,   /* hairline border */
-    LINE2    = 0x353E50,   /* highlighted border */
-    TXT      = 0xF0F2F5,   /* primary text */
-    TXT2     = 0x9BA3B2,   /* secondary text */
-    TXT3     = 0x626A7A,   /* muted text */
-    ACC      = 0xE5393F,   /* primary crimson */
-    ACC_HI   = 0xF25258,   /* hover crimson */
+    BG0      = 0x0A0E17,   /* sidebar & chrome */
+    BG1      = 0x0F1420,   /* main viewport */
+    SURF     = 0x161D2C,   /* card surface */
+    SURF2    = 0x1F283A,   /* hover / secondary control */
+    SURF3    = 0x2A354B,   /* active segment */
+    LINE     = 0x222C3F,   /* hairline border */
+    LINE2    = 0x36445F,   /* highlighted border */
+    TXT      = 0xF1F4F9,   /* primary text */
+    TXT2     = 0x9CA8BD,   /* secondary text */
+    TXT3     = 0x74819A,   /* muted text */
+    ACC      = BRAND_BLUE, /* primary: buttons, switches, the open page */
+    ACC_HI   = 0x5B93FF,   /* hover, and the accent as text */
+    RED      = BRAND_RED,  /* brand red */
     OK       = 0x2ED573,   /* emerald connected/valid */
     WARN     = 0xF5A623,   /* amber experimental/warning */
     ERRC     = 0xFF4757,   /* red error */
@@ -381,12 +384,61 @@ static void Button(int x, int y, int w, int h, const wchar_t *s, int style, int 
         FillRR((float)x, (float)y, (float)w, (float)h, (float)S(7), bg);
     } else if (style == 1) {
         Box(x, y, w, h, S(7), over ? SURF3 : SURF2, over ? LINE2 : LINE);
-    } else if (style == 3) { /* subtle crimson outline */
+    } else if (style == 3) { /* subtle accent outline */
         Box(x, y, w, h, S(7), over ? Mix(SURF, ACC, .22f) : Mix(SURF, ACC, .12f), Mix(SURF, ACC, .55f));
     }
     unsigned tc = disabled ? TXT3 : (style == 0 ? WHITE : style == 1 ? TXT : style == 3 ? ACC_HI : (over ? TXT : TXT2));
     Text(F_SMALLB, tc, x, y, w, h, s, DT_CENTER);
     if (!disabled) AddHot(x, y, w, h, kind, a, b);
+}
+
+/* ---- the brand's mark: a tile cut by a slash, red left and blue right, with a white W */
+static const float MARK_W[][2] = {   /* the W's left half in a 1 x 1 tile, the right half mirrors it; makeicon.py reads it */
+    { .10f, .27f }, { .26f, .27f }, { .345f, .555f }, { .425f, .27f }, { .50f, .27f },
+    { .50f, .485f }, { .425f, .74f }, { .265f, .74f }
+};
+enum { NMARK = sizeof MARK_W / sizeof MARK_W[0] };
+
+/* fills the clip's left part up to a slash through (cut, middle), leaning right at the top */
+static void Slash(float x, float y, float cut, float h, float lean, Color c)
+{
+    PointF p[4] = { PointF(x, y), PointF(cut + lean, y), PointF(cut - lean, y + h), PointF(x, y + h) };
+    SolidBrush b(c); g_g->FillPolygon(&b, p, 4);
+}
+
+static void MarkW(float x, float y, float size, Color left, Color right)
+{
+    PointF p[NMARK];
+    for (int side = 0; side < 2; side++) {
+        for (int i = 0; i < NMARK; i++) p[i] = PointF(x + (side ? 1 - MARK_W[i][0] : MARK_W[i][0]) * size, y + MARK_W[i][1] * size);
+        SolidBrush b(side ? right : left); g_g->FillPolygon(&b, p, NMARK);
+    }
+}
+
+static void Mark(int x, int y, int size)
+{
+    GraphicsPath tile; BuildRR(tile, (float)x, (float)y, (float)size, (float)size, size * .22f);
+    SolidBrush blue(Gc(BRAND_BLUE)); g_g->FillPath(&blue, &tile);
+    GraphicsState st = g_g->Save();
+    g_g->SetClip(&tile);
+    Slash((float)x, (float)y, x + size * .5f, (float)size, size * .12f, Gc(RED));
+    MarkW((float)x, (float)y, (float)size, Gc(WHITE), Gc(WHITE));
+    g_g->Restore(st);
+}
+
+/* PLAY and CHOOSE GAME: the icon in the red corner, the word on blue */
+static void PlayButton(int x, int y, int w, int h, const wchar_t *icon, const wchar_t *word, int kind, int a)
+{
+    int over = Over(kind, a, 0);
+    GraphicsPath box; BuildRR(box, (float)x, (float)y, (float)w, (float)h, (float)S(10));
+    SolidBrush blue(Gc(over ? ACC_HI : ACC)); g_g->FillPath(&blue, &box);
+    GraphicsState st = g_g->Save();
+    g_g->SetClip(&box);
+    Slash((float)x, (float)y, (float)(x + S(50)), (float)h, (float)S(8), Gc(over ? Mix(RED, WHITE, .16f) : RED));
+    g_g->Restore(st);
+    Text(F_ICON, WHITE, x, y, S(48), h, icon, DT_CENTER);
+    Text(F_PLAY, WHITE, x + S(54), y, w - S(60), h, word, DT_CENTER);
+    AddHot(x, y, w, h, kind, a, 0);
 }
 
 /* ---- HOME / PLAY HERO SCREEN */
@@ -409,30 +461,18 @@ static void DrawHeroBackdrop(int x, int y, int w, int h)
         LinearGradientBrush side(Point(x, y), Point(x + w, y), Gc(BG0, 210), Gc(BG0, 35));
         g_g->FillRectangle(&side, x, y, w, h);
     } else {
-        /* sleek procedural AAA launcher hero backdrop when game art is absent */
-        LinearGradientBrush bg(Point(x, y), Point(x + w, y + h), Color(255, 22, 26, 36), Color(255, 13, 15, 20));
+        /* no game art: the two corners, red light from the left and blue from the right, and the W large on the right */
+        LinearGradientBrush bg(Point(x, y), Point(x + w, y + h), Gc(SURF), Gc(BG0));
         g_g->FillRectangle(&bg, x, y, w, h);
-
-        /* subtle crimson spotlight glow on left */
-        GraphicsPath gp; gp.AddEllipse(x - w * 0.15f, y - h * 0.35f, w * 0.85f, h * 1.85f);
-        PathGradientBrush glow(&gp);
-        glow.SetCenterColor(Color(72, 229, 57, 63));
-        Color surr(0, 229, 57, 63); int cnt = 1; glow.SetSurroundColors(&surr, &cnt);
-        g_g->FillPath(&glow, &gp);
-
-        /* subtle geometric octagon rings on right */
-        Pen ring1(Color(28, 255, 255, 255), (REAL)S(1));
-        Pen ring2(Color(42, 229, 57, 63), (REAL)S(2));
-        float cx = x + w * 0.78f, cy = y + h * 0.45f;
         for (int k = 0; k < 2; k++) {
-            float rad = (float)S(k == 0 ? 110 : 155);
-            PointF pts[8];
-            for (int i = 0; i < 8; i++) {
-                double a = (i * 45.0 + 22.5) * 3.14159265 / 180.0;
-                pts[i] = PointF(cx + (float)(cos(a) * rad), cy + (float)(sin(a) * rad));
-            }
-            g_g->DrawPolygon(k == 0 ? &ring2 : &ring1, pts, 8);
+            unsigned c = k ? ACC : RED;
+            GraphicsPath gp; gp.AddEllipse(k ? x + w * .42f : x - w * .38f, y - h * .55f, w * .92f, h * 2.1f);
+            PathGradientBrush glow(&gp);
+            glow.SetCenterColor(Gc(c, k ? 74 : 58));
+            Color rim = Gc(c, 0); int cnt = 1; glow.SetSurroundColors(&rim, &cnt);
+            g_g->FillPath(&glow, &gp);
         }
+        MarkW(x + w - h * 1.62f, y - h * .34f, h * 1.62f, Gc(RED, 60), Gc(ACC, 82));
     }
 
     g_g->Restore(st);
@@ -480,20 +520,12 @@ static void PagePlay(int x, int y0, int w)
         Text(F_PLAY, OK, pbx + S(14), pby, pbw - S(14), pbh, L"RUNNING", DT_CENTER);
     } else if (!g_pstat.ok && g_pstat.itemOk[LPATH_RUN] && !g_pstat.itemOk[LPATH_GAME]) {
         /* first start: the one thing missing is the game folder, so the big button asks for it */
-        int over = Over(H_BROWSE_PATH, LPATH_GAME, 0);
-        FillRR((float)pbx, (float)pby, (float)pbw, (float)pbh, (float)S(10), over ? ACC_HI : ACC);
-        Text(F_ICON, WHITE, pbx + S(18), pby, S(22), pbh, L"\xE8B7", 0);
-        Text(F_PLAY, WHITE, pbx + S(30), pby, pbw - S(30), pbh, L"CHOOSE GAME", DT_CENTER);
-        AddHot(pbx, pby, pbw, pbh, H_BROWSE_PATH, LPATH_GAME, 0);
+        PlayButton(pbx, pby, pbw, pbh, L"\xE8B7", L"CHOOSE GAME", H_BROWSE_PATH, LPATH_GAME);
     } else if (!g_pstat.ok) {
         Box(pbx, pby, pbw, pbh, S(10), SURF2, LINE2);
         Text(F_PLAY, TXT3, pbx, pby, pbw, pbh, L"PLAY", DT_CENTER);
     } else {
-        int over = Over(H_PLAY, 0, 0);
-        FillRR((float)pbx, (float)pby, (float)pbw, (float)pbh, (float)S(10), over ? ACC_HI : ACC);
-        Text(F_ICON, WHITE, pbx + S(52), pby, S(22), pbh, L"\xE768", 0);
-        Text(F_PLAY, WHITE, pbx + S(18), pby, pbw - S(18), pbh, L"PLAY", DT_CENTER);
-        AddHot(pbx, pby, pbw, pbh, H_PLAY, 0, 0);
+        PlayButton(pbx, pby, pbw, pbh, L"\xE768", L"PLAY", H_PLAY, 0);
     }
     y += hh + S(16);
 
@@ -664,7 +696,7 @@ static void DrawSettingRow(int optIdx, int x, int &y, int w)
         bx += BadgeL(bx, ty + S(2), L"Experimental", WARN) + S(6);
     }
     if (o->impact && o->impact[0]) {
-        unsigned ic = wcsstr(o->impact, L"Very High") ? ACC_HI : wcsstr(o->impact, L"High") ? WARN : INFO;
+        unsigned ic = wcsstr(o->impact, L"Very High") ? ERRC : wcsstr(o->impact, L"High") ? WARN : INFO;
         BadgeL(bx, ty + S(2), o->impact, ic);
     }
     Text(F_BODY, locked ? TXT3 : TXT2, tx, y + S(37), w - S(340), S(20), locked && lockNote ? lockNote : o->note, 0);
@@ -1115,11 +1147,10 @@ static void Chrome(int W, int H)
     Fill(rail, H - strip, W - rail, strip, BG0);
     Fill(rail, H - strip, W - rail, g_px, LINE);
 
-    /* Brand emblem */
-    FillRR((float)S(20), (float)S(18), (float)S(28), (float)S(28), (float)S(7), ACC);
-    Text(F_PLAY, WHITE, S(20), S(18), S(28), S(28), L"6", DT_CENTER);
-    Text(F_NAME, TXT, S(58), S(16), S(140), S(20), APP_TITLE, 0);
-    Text(F_SMALL, TXT3, S(58), S(34), S(140), S(16), L"PC LAUNCHER", 0);
+    /* Brand: the mark and the name */
+    Mark(S(18), S(16), S(34));
+    Text(F_PLAY, TXT, S(62), S(14), S(150), S(20), BRAND_SHORT, 0);
+    Text(F_SMALL, TXT3, S(62), S(34), S(150), S(16), BRAND_TAG, 0);
 
     static const wchar_t *ico[] = { L"\xE945", L"\xE77B", L"\xE7BF", L"\xE7FC", L"\xE8FD", L"\xE768", L"\xE713" };
     int y = S(72);
@@ -1655,7 +1686,7 @@ static void StartUpdate(HWND w)
 {
     if (g_updBusy || !g_updAvail) return;
     if (GameRunning()) {
-        MessageBoxW(w, L"Close UFC 6 first, then click Update again.", L"UFC 6 Launcher", MB_OK | MB_ICONINFORMATION);
+        MessageBoxW(w, L"Close UFC 6 first, then click Update again.", APP_TITLE, MB_OK | MB_ICONINFORMATION);
         return;
     }
     g_updBusy = 1;
@@ -1702,7 +1733,7 @@ static void OfferUpdate(HWND w)
                L"Yes = update now     No = remind me next launch     Cancel = skip this version",
                g_updTag, g_myVer, g_updNotes, wcslen(g_updNotes) > 1600 ? L"\n..." : L"");
     text[3071] = 0;
-    int r = MessageBoxW(w, text, L"UFC 6 Launcher update", MB_YESNOCANCEL | MB_ICONINFORMATION);
+    int r = MessageBoxW(w, text, APP_TITLE L" update", MB_YESNOCANCEL | MB_ICONINFORMATION);
     if (r == IDYES) StartUpdate(w);
     else if (r == IDCANCEL)
         RegSetKeyValueW(HKEY_CURRENT_USER, L"Software\\UFC6-Cheats", L"update.skip", REG_SZ, g_updTag,
@@ -1840,7 +1871,7 @@ static void DemoData(void)
     g_lv[LO_PRO] = 1; g_lv[LO_FG] = 2;   /* demo shows the NVIDIA frame generation setup */
     wcscpy(g_cfg.runDir, L"C:\\Users\\Demo\\kyty-ufc6\\run");
     wcscpy(g_cfg.gameDir, L"E:\\Games\\UFC 6");
-    wcscpy(g_cfg.dlssDir, L"C:\\Users\\Demo\\PORTHEON-5.1.1\\games\\UFC6\\novo\\dlss");
+    wcscpy(g_cfg.dlssDir, L"E:\\Games\\UFC6-Kyty\\dlss");
     wcscpy(g_cfg.shaderDir, L"C:\\Users\\Demo\\kyty-ufc6\\lab\\study5\\replace");
     wcscpy(g_cfg.x20Dir, L"C:\\Users\\Demo\\kyty-ufc6");
     g_lv[LO_X20] = 1;
@@ -2022,7 +2053,7 @@ static void Click(const Hot &h, int x)
                 L"can show us exactly what went wrong.\n\n"
                 L"This run only: about a third less FPS and Multi-thread rendering off. Your settings stay as they are.\n\n"
                 L"Yes = crash report run\nNo = start normally",
-                L"UFC 6 Kyty", MB_YESNO | MB_ICONQUESTION) == IDNO)
+                APP_TITLE, MB_YESNO | MB_ICONQUESTION) == IDNO)
             LaunchSkipAfterCrash();
         g_launchErr = LaunchStart(g_lv, &g_cfg, g_launchMsg, 300) != 0; g_launchMsg[299] = 0;
         if (!g_launchErr) LaunchGetLastSession(&g_sess);
@@ -2179,7 +2210,7 @@ static LRESULT CALLBACK Proc(HWND w, UINT m, WPARAM wp, LPARAM lp)
                      : lp == 1 ? L"GitHub lists no checksum for this update, so the launcher cannot check it and changed nothing. You can "
                                  L"get it from github.com/Womack1127/KytyPS5-UFC6/releases instead."
                      : L"The update could not be downloaded or unpacked. You can get it from "
-                       L"github.com/Womack1127/KytyPS5-UFC6/releases instead.", L"UFC 6 Launcher", MB_OK | MB_ICONWARNING);
+                       L"github.com/Womack1127/KytyPS5-UFC6/releases instead.", APP_TITLE, MB_OK | MB_ICONWARNING);
         Refresh();
         return 0;
     case WM_DLSS_DONE:
@@ -2191,7 +2222,7 @@ static LRESULT CALLBACK Proc(HWND w, UINT m, WPARAM wp, LPARAM lp)
         } else {
             MessageBoxW(w, L"Could not download nvngx_dlss.dll from NVIDIA.\n\nCheck your internet connection and try again, or get it from "
                            L"github.com/NVIDIA/DLSS (lib\\Windows_x86_64\\rel) and choose its folder with Browse...",
-                        L"UFC 6 Launcher", MB_OK | MB_ICONWARNING);
+                        APP_TITLE, MB_OK | MB_ICONWARNING);
         }
         Refresh();
         return 0;
@@ -2288,7 +2319,7 @@ static LRESULT CALLBACK Proc(HWND w, UINT m, WPARAM wp, LPARAM lp)
                     L"Send us a report? The launcher collects everything we need by itself (your user name and PC name "
                     L"are taken out) and opens the page to post it.\n\n"
                     L"Yes = Report a problem\nNo = not now (the button stays on the Home page)",
-                    L"UFC 6 Kyty", MB_YESNO | MB_ICONWARNING | MB_SETFOREGROUND) == IDYES)
+                    APP_TITLE, MB_YESNO | MB_ICONWARNING | MB_SETFOREGROUND) == IDYES)
                 MakeReport(1);
         } }
         else if (wp == 6) {

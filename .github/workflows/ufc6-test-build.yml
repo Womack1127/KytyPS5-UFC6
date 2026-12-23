@@ -5,9 +5,10 @@ name: UFC 6 test build
 #                        without their PGO profile (lab/pgo): expect fewer FPS than a release, compare test builds
 #                        with each other
 #   UFC6-Launcher.exe    as ufc6/launcher/build.cmd does (public build), then its --selftest
-# Runs for pull requests into ufc6 and from the Actions tab ("Run workflow"). It publishes nothing: the files are
-# an artifact of the run, to copy over an existing UFC6-Kyty folder. A release is still packed by make_release.py,
-# because it needs files that are not in this repository (AMD's FSR runtime, the overlay, the shaders).
+#   two complete folders the latest release's zips (NVIDIA and AMD) with these two programs in them: extract and play
+# Runs for pull requests into ufc6 and from the Actions tab ("Run workflow"). It publishes nothing: everything is an
+# artifact of the run, for people signed in to GitHub. A release is still packed by make_release.py, because it needs
+# files that are not in this repository (AMD's FSR runtime, the overlay, the shaders).
 
 on:
   workflow_dispatch:
@@ -139,4 +140,58 @@ jobs:
           path: |
             _Build/ufc6/kyty_emulator.exe
             _Build/ufc6/libwinpthread-1.dll
+          if-no-files-found: error
+
+  package:
+    name: Ready-to-play ${{ matrix.card }}
+    needs: [ launcher, engine ]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      matrix:
+        include:
+          - card: NVIDIA
+            suffix: ""
+          - card: AMD
+            suffix: "-AMD"
+
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: built
+
+      - name: Put the new programs into the latest release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          SUFFIX: ${{ matrix.suffix }}
+          CARD: ${{ matrix.card }}
+          COMMIT: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          set -euo pipefail
+          tag=$(gh api "repos/$REPO/releases/latest" --jq .tag_name)
+          name="UFC6-Kyty-$tag$SUFFIX"
+          read -r id want < <(gh api "repos/$REPO/releases/latest" --jq ".assets[] | select(.name == \"$name.zip\") | \"\(.id) \(.digest)\"")
+          gh api -H "Accept: application/octet-stream" "repos/$REPO/releases/assets/$id" > "$name.zip"
+          echo "${want#sha256:}  $name.zip" | sha256sum --check
+          unzip -q "$name.zip"
+          test -f "$name/UFC6-Launcher.exe" && test -f "$name/kyty_emulator.exe"
+          # only the two programs: the release's libwinpthread-1.dll is the overlay's bridge and must stay
+          cp built/UFC6-Launcher-test/UFC6-Launcher.exe built/UFC6-Engine-test/kyty_emulator.exe "$name/"
+          out="UFC6-Kyty-test-${COMMIT:0:7}$SUFFIX"
+          mkdir package && mv "$name" "package/$out"
+          printf '%s\r\n' "TEST BUILD ${COMMIT:0:7} for $CARD, made from $tag. Not a release." "" \
+            "Extract this folder next to your normal one (do not copy it over it), then start UFC6-Launcher.exe." \
+            "Career and saves: COPY the _SaveData folder from your normal folder into this one. The normal one stays as it is." \
+            "Your launcher settings are shared with it. The first start builds the shaders again and can stutter." \
+            "It is a little slower than a release, because it is built without the release's speed profile." "" \
+            "Something wrong? Click Report a problem in the launcher and write TEST BUILD ${COMMIT:0:7} in the report." \
+            > "package/$out/TEST-BUILD.txt"
+          (cd "package/$out" && sha256sum UFC6-Launcher.exe kyty_emulator.exe) | sed 's/^/    /' >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: UFC6-Kyty-test-${{ matrix.card }}
+          path: package
+          retention-days: 30
           if-no-files-found: error

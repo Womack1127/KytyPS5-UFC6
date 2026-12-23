@@ -19,6 +19,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include "launch.h"
+#include "brand.h"
 #include <intrin.h>
 
 /* The engine is built with AVX2 (and PGO): on a CPU or OS without AVX2 it would crash at start. */
@@ -1211,6 +1212,7 @@ int LaunchStart(const int *v, const LaunchConfig *cfg, wchar_t *msg, int n)
 
     /* Exact A/B-measured engine switch set (preserved verbatim from Play-perf.cmd / launch.c) */
     Env(L"KYTY_TRINITY_MODE", v[LO_PRO] ? L"1" : L"0");
+    Env(L"KYTY_OVERLAY_NAME", BRAND_OVERLAY);
     Env(L"KYTY_TWO_PLAYERS", v[LO_TWO_PLAYERS] ? L"1" : NULL);
     Env(L"KYTY_PARSECTAGON", v[LO_ONLINE] ? L"1" : NULL);   /* the overlay stays off in the engine without it */
     Env(L"KYTY_DLSS_DIR", v[LO_PRO] == 1 ? cfg->dlssDir : NULL);
@@ -1560,7 +1562,7 @@ int LaunchMakeReport(const int *v, const LaunchConfig *cfg, const wchar_t *extra
         if (!_stricmp(names[i], "user") || !_stricmp(names[i], "admin") || !_stricmp(names[i], "player")) names[i][0] = 0;
 
     Buf r = { 0 };
-    BufF(&r, L"UFC 6 launcher problem report, made %04d-%02d-%02d %02d:%02d\r\n", t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute);
+    BufF(&r, BRAND_NAME L": problem report, made %04d-%02d-%02d %02d:%02d\r\n", t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute);
     BufF(&r, L"This zip holds this file, the log of your last game and your launcher's patch file.\r\n"
              L"Your Windows user name, PC name and player name were replaced by <user>, <pc> and <player>.\r\n\r\n");
     if (extra) BufF(&r, L"%s", extra);

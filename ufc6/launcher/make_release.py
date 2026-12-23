@@ -21,8 +21,8 @@ ROOT = Path(__file__).resolve().parents[1]
 CRT = sorted(glob.glob(r"C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Redist\MSVC\*\x64\Microsoft.VC143.CRT"))
 CRT_DLLS = ["msvcp140.dll", "msvcp140_atomic_wait.dll", "msvcp140_codecvt_ids.dll", "vcruntime140.dll", "vcruntime140_1.dll"]
 
-README = """UFC 6 on PC - KytyPS5-UFC6 {ver}
-=================================
+README = """{brand} - UFC 6 on PC, KytyPS5-UFC6 {ver}
+=====================================================
 
 HOW TO PLAY
 1. Extract this whole folder anywhere (keep the files together).
@@ -136,7 +136,7 @@ Source code, credits and license (GPL-2.0): https://github.com/Womack1127/KytyPS
 CREDITS
 - KytyPS5 developers and contributors, Kyty by InoriRus, and peepoxx's KytyPS5 fork: the emulator.
 - PORTHEON by XAndromedaXR: the UFC 6 game patch set (portheon-patch.json), the PS5 Pro DLSS patches,
-  two fight cheats, and the launcher this one is modelled on. Thank you!
+  two fight cheats, and the launcher design this one started from. Thank you!
 - Gabo-111: Kyty-UFC5-Optimized.
 - thyaguster: the Parsectagon overlay and online lobbies (GPL-2.0, LICENSE-Parsectagon-Overlay.txt).
 - AMD FidelityFX (FSR SDK 2.4.0): the upscaler and frame generation runtime in the fsr folder
@@ -221,7 +221,8 @@ def main():
         b"PS5 Pro + DLSS (RTX graphics cards) needs NVIDIA's nvngx_dlss.dll here. The launcher can download it:\r\n"
         b"Settings > Advanced > Upscaler folder > Download (NVIDIA).\r\n"
         b"NVIDIA frame generation also needs NVIDIA's Streamline files here: see README.txt.\r\n")
-    readme = README.format(ver=a.ver, amd_note=AMD_NOTE if a.amd else "")
+    brand = re.search(r'BRAND_NAME\s+L"([^"]+)"', (ROOT / "launcher" / "brand.h").read_text(encoding="ascii"))[1]
+    readme = README.format(brand=brand, ver=a.ver, amd_note=AMD_NOTE if a.amd else "")
     if a.amd:   # the AMD set has its own note; the main build's AMD lines do not apply to it
         main_amd = ("The optimized shaders now load on AMD GPUs too (tested in replay on RDNA2 integrated graphics only).\n"
                     "On Radeon RX 6000 cards one of them, which crashed AMD's shader compiler in the intro videos, is left out.\n")

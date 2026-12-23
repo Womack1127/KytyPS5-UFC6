@@ -1,7 +1,9 @@
-# UFC 6 Launcher (v10) — Design Note
+# Womack Launcher — Design Note
+
+The name, its short form and the two brand colors are set in `brand.h` (window, dialogs, exe details, in-game overlay, release README). `makeicon.py` draws `app.ico` from the same colors and the W in `ui.cpp`.
 
 ## 1. Screen & Tab Layout
-- **Sidebar (`220px` DPI-scaled):** Brand emblem (`UFC 6 · PC LAUNCHER`), **Launcher** section (`Home`, `Settings` with red alert dot when a required path is missing), **Cheats** section (`Training`, `Career`, `Economy`, `Fight`, `Moves` with live active counts), and version/mode footer.
+- **Sidebar (`220px` DPI-scaled):** Brand mark and name (`WOMACK · Launcher for UFC 6`), **Launcher** section (`Home`, `Settings` with red alert dot when a required path is missing), **Cheats** section (`Training`, `Career`, `Economy`, `Fight`, `Moves` with live active counts), and version/mode footer.
 - **Home (`--demo 5`):**
   - Full-bleed **Hero Banner (`248px`)** loading `<gameDir>\sce_sys\pic1.png` -> `pic0.png` -> `icon0.png` (plus `.jpg` fallbacks) at runtime via GDI+ with a multi-stop dark scrim; falls back to a procedural dark obsidian + crimson octagon backdrop when art is absent. Never embeds game art.
   - Primary **PLAY** CTA button (`196x50px`) paired with the active preset summary line (e.g. `High · PS5 Pro · DLSS Quality · 1440p · 60 FPS · Fullscreen`), live running/connected status pill, and disabled state + inline error banner if a required path is invalid.
@@ -9,11 +11,11 @@
 - **Settings (`--demo 6..12`):** Sticky 6-tab bar (**Display**, **Graphics**, **Audio**, **Controls**, **Game**, **Advanced**) with `Restore tab` and `Restore all` buttons.
   - **Graphics** leads with a **Low / Medium / High / Ultra / Custom** preset bar; editing any preset-controlled option automatically switches the badge to `Custom`. Includes a disabled `FSR 3 (coming)` segment beside `Off` and `PS5 Pro + DLSS`.
   - **Advanced** shows **Installation Paths** (`Emulator run folder`, `Game folder`, `DLSS folder`, `Optimized shaders folder`) with live validation badges, `Browse...` (`IFileOpenDialog`), and `Auto-detect defaults`. Below it, **Engine & Diagnostics** starts **collapsed by default** (`--demo 11` collapsed, `--demo 12` expanded) behind an amber warning banner.
-- **Cheats (`--demo 0..4`):** Restyled to match the new obsidian/crimson palette while leaving `core.c` / `core.h` and `--script` automation completely untouched.
+- **Cheats (`--demo 0..4`):** Same palette while leaving `core.c` / `core.h` and `--script` automation completely untouched.
 
 ## 2. Color & Typography
-- **Surfaces:** `#0B0D11` (chrome/sidebar), `#101318` (viewport), `#161A22` (cards), `#1F2530` (hover), `#28303E` (active segments), `#232936` / `#353E50` (borders).
-- **Accents & Status:** `#E5393F` / `#F25258` (UFC crimson primary CTA & active indicators), `#2ED573` (connected/valid), `#F5A623` (Experimental badge & warnings), `#FF4757` (missing path errors), `#58A6FF` (info / PORTHEON).
+- **Surfaces:** `#0A0E17` (chrome/sidebar), `#0F1420` (viewport), `#161D2C` (cards), `#1F283A` (hover), `#2A354B` (active segments), `#222C3F` / `#36445F` (borders).
+- **Accents & Status:** `#2F6FED` / `#5B93FF` (blue corner: primary buttons & active indicators), `#E8434B` (red corner: only in the mark, the PLAY button's slash and the hero), `#2ED573` (connected/valid), `#F5A623` (Experimental badge & warnings), `#FF4757` (missing path errors), `#58A6FF` (info / PORTHEON).
 - **Typography:** ClearType `Segoe UI` / `Segoe UI Semibold` across 9 DPI-scaled sizes (`32px` Hero, `20px` Title, `15px` Play CTA, `14px` Setting Name, `13px` Body, `12px` Section, `11px` Small/Badges) + `Segoe MDL2 Assets` icons.
 
 ## 3. Setting-to-Backend Mapping

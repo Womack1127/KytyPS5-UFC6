@@ -460,15 +460,22 @@ void DrawBadges(float line_y, float line_height, float right, float scale, bool 
 	ImGui::Dummy({total, sizes[0].y});
 }
 
-// The name on the panel's first line.
-constexpr const char* PANEL_NAME = "UFC 6 Kyty";
+// The name on the panel's first line: the launcher's (KYTY_OVERLAY_NAME, from its brand.h), or a plain one
+// when the engine is started without it.
+const char* PanelName() {
+	static const std::string name = [] {
+		const char* given = KYTY_GETENV("KYTY_OVERLAY_NAME");
+		return std::string(given != nullptr && given[0] != '\0' ? given : "UFC 6 Kyty");
+	}();
+	return name.c_str();
+}
 
 // The panel's first line: its name; the Pro badge ends at `right`.
 void DrawBrand(float right, float scale) {
 	const float line_y = ImGui::GetCursorPosY();
 	ImGui::PushFont(g_font_bold, ImGui::GetFontSize());
 	const float size = ImGui::GetFontSize();
-	ImGui::TextColored(Color(VALUE), "%s", PANEL_NAME);
+	ImGui::TextColored(Color(VALUE), "%s", PanelName());
 	ImGui::PopFont();
 	DrawBadges(line_y, size, right, scale, Gen5::TrinityModeTest(), AbBlindLetter());
 }

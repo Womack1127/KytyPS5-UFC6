@@ -3,12 +3,12 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>KytyPS5-UFC6: UFC 6 on PC at 60 fps, work in progress</title>
+<title>Womack Launcher: UFC 6 on PC at 60 fps, work in progress</title>
 <meta name="description" content="A KytyPS5 fork tuned for EA Sports UFC 6: frame capture and headless replay, hand-written shader replacements, renderer and translator optimizations.">
 <style>
   :root {
-    --bg: #0d0f12; --panel: #15181d; --line: #262b33; --text: #e6e8eb; --muted: #9aa3ad;
-    --accent: #e0383e; --accent2: #f2c94c; --ok: #4cc38a;
+    --bg: #0a0e17; --panel: #161d2c; --line: #26324a; --text: #f1f4f9; --muted: #9ca8bd;
+    --accent: #2f6fed; --accent2: #7fa9ff; --red: #e8434b; --ok: #4cc38a;
     font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
   }
   * { box-sizing: border-box; }
@@ -19,14 +19,15 @@
   pre { background: #1d2128; padding: 1rem; border-radius: 8px; overflow-x: auto; border: 1px solid var(--line); }
   pre code { background: none; padding: 0; }
   .wrap { max-width: 1040px; margin: 0 auto; padding: 0 1.25rem; }
-  header { border-bottom: 1px solid var(--line); background: linear-gradient(180deg, #1a0f11 0%, var(--bg) 100%); }
+  header { border-bottom: 1px solid var(--line); background: radial-gradient(60% 130% at 0% 0%, #e8434b2e, transparent), radial-gradient(60% 130% at 100% 0%, #2f6fed3d, transparent); }
   nav { display: flex; justify-content: space-between; align-items: center; padding: 1rem 0; }
   nav .brand { font-weight: 700; letter-spacing: .02em; }
-  nav .brand span { color: var(--accent); }
+  nav .brand { display: flex; align-items: center; gap: .6rem; }
+  nav .brand svg { width: 2rem; height: 2rem; }
   nav a.btn { text-decoration: none; }
   .hero { padding: 3.5rem 0 3rem; }
   .hero h1 { font-size: clamp(2rem, 5vw, 3.2rem); line-height: 1.1; margin: 0 0 1rem; }
-  .hero h1 em { font-style: normal; color: var(--accent); }
+  .hero h1 em { font-style: normal; color: var(--red); }
   .hero p { color: var(--muted); font-size: 1.15rem; max-width: 46rem; margin: 0 0 1.75rem; }
   .btn { display: inline-block; padding: .65rem 1.1rem; border-radius: 8px; font-weight: 600; color: var(--text);
          border: 1px solid var(--line); background: var(--panel); margin: 0 .5rem .5rem 0; text-decoration: none; }
@@ -59,7 +60,7 @@
 <header>
   <div class="wrap">
     <nav>
-      <div class="brand">KytyPS5-<span>UFC6</span></div>
+      <div class="brand"><svg viewBox="0 0 100 100" aria-hidden="true"><clipPath id="t"><rect width="100" height="100" rx="22"/></clipPath><g clip-path="url(#t)"><path fill="#2f6fed" d="M0 0h100v100H0z"/><path fill="#e8434b" d="M0 0h62L38 100H0z"/><path fill="#fff" d="M10 27h16l8.500 28.500L42.500 27h15l8 28.500L74 27h16L73.500 74h-16L50 48.500 42.500 74h-16z"/></g></svg>Womack Launcher</div>
       <a class="btn repo-link" href="#">Source on GitHub</a>
     </nav>
     <div class="hero">
@@ -176,7 +177,7 @@
   <div class="wrap">
     GPL-2.0. Built on the work of the KytyPS5 developers and contributors and Kyty by InoriRus; peepoxx (the
     KytyPS5 fork this starts from); <b>PORTHEON</b> by XAndromedaXR (the UFC 6 game patch set, the PS5 Pro DLSS
-    patches, two fight cheats, and the launcher this one is modelled on); and Gabo-111 (Kyty-UFC5-Optimized).
+    patches, two fight cheats, and the launcher design this one started from); and Gabo-111 (Kyty-UFC5-Optimized).
     Some code and shader rewrites were written with AI assistance and checked in play-tests and headless replays.
     Not affiliated with Sony, EA, PORTHEON or the KytyPS5 developers.
   </div>

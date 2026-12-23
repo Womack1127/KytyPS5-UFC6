@@ -2,7 +2,7 @@
 
 A fork of [peepoxx/KytyPS5](https://github.com/peepoxx/KytyPS5), itself a modified
 [KytyPS5](https://github.com/KytyPS5/KytyPS5), tuned for **EA Sports UFC 6 (PPSA23566, v01.006.000)** on PC,
-with a launcher in the style of [PORTHEON](#credits-and-license)'s. The goal is a steady 60 fps in fights in
+with its own launcher, **Womack Launcher**. The goal is a steady 60 fps in fights in
 PS5 Pro mode at native 1440p + DLAA, with crowd, ray tracing and full shadows, on NVIDIA, AMD and Intel GPUs.
 Most of the engine work is general and helps other games too.
 
@@ -68,7 +68,7 @@ each fight frame.
   zones, Tracy zones, texture cache mismatch logging, mod logging (`loader/modLog*`).
 - **Input and audio**: DualSense haptics and controller fixes.
 
-**Launcher (`ufc6/launcher/`)**: native Win32 app. Home with PLAY, graphics presets (Low to Ultra, PS5 Pro +
+**Womack Launcher (`ufc6/launcher/`)**: native Win32 app; its name and colors are set in `brand.h`. Home with PLAY, graphics presets (Low to Ultra, PS5 Pro +
 DLSS), display, audio, controller and game settings, last session and logs, and the cheats (training, career,
 economy, fight, moves). It starts the engine with the A/B-tested engine switches and writes the game patch from
 `portheon-patch.json` for the chosen settings. `build.cmd` builds the public `UFC6-Launcher.exe`;
@@ -119,7 +119,7 @@ GPL-2.0, like upstream (`LICENSE`, `LICENSES/`).
 - **peepoxx**: the KytyPS5 fork this one starts from (performance and accuracy changes).
 - **PORTHEON** (XAndromedaXR): the UFC 6 game patch set (`portheon-patch.json`: frame pacing, render scale,
   DLSS / PS5 Pro hooks, crowd and shadow options), the PS5 Pro DLSS patch rows and two fight cheats in the
-  launcher come from PORTHEON's GPL-2.0 launcher, and our launcher follows its design. Thank you.
+  launcher come from PORTHEON's GPL-2.0 launcher, and our launcher started from its design. Thank you.
 - **Gabo-111**: Kyty-UFC5-Optimized (idle buffer cleanup, shadow interval, sampler options).
 - Some of the code and shader rewrites were written with AI assistance (Claude, Gemini) and checked against the
   game in play-tests and headless replays.
