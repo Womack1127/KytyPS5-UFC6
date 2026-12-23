@@ -42,7 +42,7 @@ enum { ST_NOGAME, ST_WAIT, ST_OFF, ST_ON, ST_DIFF, ST_FOREIGN, ST_FAILED, ST_BUS
 /* the game */
 enum { G_NONE, G_STARTING, G_CONNECTED, G_DENIED, G_OTHER_VERSION };
 /* the search for the career's move data */
-enum { M_IDLE, M_SEARCHING, M_FOUND, M_NOTFOUND, M_NOCAREER_VERSION };
+enum { M_IDLE, M_SEARCHING, M_FOUND, M_NOTFOUND };
 
 typedef struct {
     unsigned seq;                   /* goes up whenever anything below changes */

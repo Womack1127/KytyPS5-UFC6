@@ -546,7 +546,7 @@ static void PagePlay(int x, int y0, int w)
         y += eh + S(14);
     }
 
-    /* 2b. An older game version: most crash reports come from these */
+    /* 2b. An older game version: what does not fit it is left out, and we want to hear about it */
     if (g_pstat.ok && !running && !elsewhere && LaunchGameVersionOld(g_gameVer)) {
         int eh = S(58); wchar_t vm[64];
         _snwprintf(vm, 64, L"Your game is version %.6s", g_gameVer); vm[63] = 0;
@@ -554,7 +554,7 @@ static void PagePlay(int x, int y0, int w)
         Text(F_ICON, WARN, x + S(16), y, S(22), eh, L"\xE7BA", 0);
         Text(F_NAME, TXT, x + S(44), y + S(8), w - S(60), S(22), vm, 0);
         Text(F_SMALL, TXT2, x + S(44), y + S(30), w - S(60), S(20),
-             L"This launcher is made for 01.006. On older versions some options are left out, and players report more crashes. Update the game if you can.", 0);
+             L"It should work as well as 01.006, and we are still testing that. If something is missing or it crashes, please click Report a problem.", 0);
         y += eh + S(14);
     }
 
@@ -1103,8 +1103,7 @@ static void PageMoves(int x, int y0, int w)
             int bw = S(280), bx = x + (w - bw) / 2, by = cy + S(70); float t = (GetTickCount() % 1400) / 1400.f;
             FillRR((float)bx, (float)by, (float)bw, (float)S(4), S(2) * 1.f, SURF3);
             FillRR(bx + (bw - S(70)) * t, (float)by, (float)S(70), (float)S(4), S(2) * 1.f, ACC);
-        } else if (g_s.moves == M_NOCAREER_VERSION) CenterNote(x, cy, w, L"Not available for this game version", L"The Moves page is made for game 01.005 and 01.006.", NULL);
-        else if (g_s.game != G_CONNECTED) CenterNote(x, cy, w, L"UFC 6 is not running", L"Start the game and load your career. Then come back here.", NULL);
+        } else if (g_s.game != G_CONNECTED) CenterNote(x, cy, w, L"UFC 6 is not running", L"Start the game and load your career. Then come back here.", NULL);
         else if (g_s.moves == M_NOTFOUND) CenterNote(x, cy, w, L"No career found in the game", L"Load your career and stay in the career menus, then try again.", L"Find again");
         else CenterNote(x, cy, w, L"Set the level of every move", L"Load your career in the game, then press Find.", L"Find");
         return;

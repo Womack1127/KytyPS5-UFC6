@@ -67,7 +67,21 @@ try {
     $s = Status; Check 'ticked and unticked by the user: now off' ($s['stamina'] -match '^on:\d+ off$' -and $s['flag_stamina'] -eq '0 0')
 } finally { $g | Stop-Process -Force -ErrorAction SilentlyContinue }
 
-'--- 7. version 4 ticks are taken over by name'
+'--- 7. an older game version: the same code at other places'
+Remove-Item 'HKCU:\Software\UFC6-Cheats-test' -Recurse -ErrorAction SilentlyContinue
+$g = StartFake 'moved'; $fight = 'stamina','no_damage'
+try {
+    RunTool 'on:all;money:250000;wait:5000;quit'
+    $s = Status
+    Check 'every cheat but the two fight cheats is fully on' (-not ($ids | Where-Object { $_ -notin $fight -and $s[$_] -match 'off|other' }))
+    Check 'the two fight cheats were left alone' (-not ($fight | Where-Object { $s[$_] -match 'on|other' }))
+    RunTool 'wait:1500;find;wait:9000;levels:5;wait:2500;quit'
+    $s = Status; Check 'the move data is found and set to level 5' ($s['levels'] -match 'n5=191 ' -and $s['levels'] -match 'hidden_changed=0')
+    RunTool 'off:all;wait:4000;quit'
+    $s = Status; Check 'opened again, the tool gives back every byte' (-not ($ids | Where-Object { $s[$_] -match 'on|other' }))
+} finally { $g | Stop-Process -Force -ErrorAction SilentlyContinue }
+
+'--- 8. version 4 ticks are taken over by name'
 Remove-Item 'HKCU:\Software\UFC6-Cheats-test' -Recurse -ErrorAction SilentlyContinue
 New-Item 'HKCU:\Software\UFC6-Cheats-test' -Force | Out-Null
 Set-ItemProperty 'HKCU:\Software\UFC6-Cheats-test' -Name On -Value 734 -Type DWord

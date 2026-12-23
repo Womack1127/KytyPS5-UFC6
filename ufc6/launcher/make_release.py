@@ -31,8 +31,8 @@ HOW TO PLAY
 4. Click PLAY.
 
 You need your own legally dumped copy of UFC 6 (PPSA23566, version 01.006.000). No game files are included.
-Versions 01.004.000 and 01.005.000 now also get the fix that keeps fights at real speed (new in 1.3.5; before,
-fights ran in slow motion on them when below 60 FPS). Other cheats may still be skipped there: 01.006.000 is best.
+Versions 01.004.000 and 01.005.000 are meant to work as well: the launcher and the engine look for the game's code
+where it is in your version. What they do not find is left out (so far the cheats Infinite stamina and No damage).
 Thanks to Danteh3-lab (github.com/Danteh3-lab/kytyps5-2player-patch) for the 01.004/01.005 speed patch addresses.
 Your CPU needs AVX2 (Intel Haswell / AMD Ryzen or newer); the launcher tells you if it is missing.
 

@@ -117,7 +117,7 @@ const LaunchOpt LOPTS[NLOPTS] = {
       L"Two extra CPU threads prepare part of each frame's draws, so the GPU thread does less: more FPS and steadier frames in fights. Turn it off if the game crashes. Needs 6 or more CPU cores (8 or more threads); untested on AMD graphics cards.",
       L"Performance: High", LTAB_GRAPHICS, LK_TOGGLE, 0, 1, 0, 1, 1, 0, { 0 } },
     { "fastpoll", L"Faster controller reading",
-      L"The game reads the controller every 2 ms instead of every 8 ms, so a press reaches the game about 3 ms sooner on average (up to 6 ms). Not yet checked by hand for combo and repeat timing. Game version 01.006 only; skipped on other versions.",
+      L"The game reads the controller every 2 ms instead of every 8 ms, so a press reaches the game about 3 ms sooner on average (up to 6 ms). Not yet checked by hand for combo and repeat timing. Made for game version 01.006; on other versions it is used when its code is found there.",
       NULL, LTAB_CONTROLS, LK_TOGGLE, 0, 0, 0, 1, 1, 0, { 0 } },
     { "shadowq", L"Shadow quality",
       L"Quarter renders shadow maps at 1/4 resolution across all presets for higher FPS.",
@@ -1435,6 +1435,23 @@ void LaunchLogEnding(const char *log, char *out, int cap)
     out[k] = 0;
 }
 
+void LaunchLogSkipped(const char *log, char *out, int cap)
+{
+    static const char KEY[] = "Game cheat skipped: ";
+    int k = 0; out[0] = 0;
+    for (const char *p = log; (p = strstr(p, KEY)) != NULL; ) {
+        char name[80]; int n = 0;
+        for (p += sizeof KEY - 1; *p && *p != '(' && *p != ':' && *p != '\r' && *p != '\n' && n < 79; p++) name[n++] = *p;
+        while (n && name[n - 1] == ' ') n--;
+        {   int d = n; while (d && isdigit((unsigned char)name[d - 1])) d--;               /* "No crowd 1" to "4" are one patch, "Pace v3" is a name */
+            if (d && d < n && name[d - 1] == ' ') { n = d; while (n && name[n - 1] == ' ') n--; } }
+        name[n] = 0;
+        if (!n || strstr(out, name)) continue;
+        if (k + n + 3 > cap) break;
+        k += sprintf(out + k, "%s%s", k ? ", " : "", name);
+    }
+}
+
 #define REPO_URL L"https://github.com/Womack1127/KytyPS5-UFC6"
 
 typedef struct { char *p; size_t n, cap; } Buf;
@@ -1690,7 +1707,7 @@ int LaunchMakeReport(const int *v, const LaunchConfig *cfg, const wchar_t *extra
 
     /* the files: report.txt, the last game's log and GPU log, the patch the game ran with */
     int nf = 1;
-    wchar_t ending[420] = L"";
+    wchar_t ending[420] = L"", skipped[240] = L"";
     Redact(&r, names, REPL, 4);
     JoinPath(path, MAX_PATH, rep, L"report.txt"); WriteBuf(path, &r); free(r.p);
     if (s.logFile[0]) {
@@ -1698,6 +1715,9 @@ int LaunchMakeReport(const int *v, const LaunchConfig *cfg, const wchar_t *extra
         if (ReadTrimmed(s.logFile, &lg, 2u << 20, 20u << 20)) {
             Redact(&lg, names, REPL, 4);
             char tail[420]; LaunchLogEnding(lg.p ? lg.p : "", tail, sizeof tail);
+            char skip[200]; LaunchLogSkipped(lg.p ? lg.p : "", skip, sizeof skip);
+            if (skip[0]) _snwprintf(skipped, 240, L" (left out: %S)", skip);
+            skipped[239] = 0;
             MultiByteToWideChar(CP_UTF8, 0, tail, -1, ending, 420); ending[419] = 0;
             JoinPath(path, MAX_PATH, rep, s.logName); WriteBuf(path, &lg); nf++;
         }
@@ -1740,7 +1760,8 @@ int LaunchMakeReport(const int *v, const LaunchConfig *cfg, const wchar_t *extra
     UrlAdd(url, 4096, L"gpu", gpu1);
     UrlAdd(url, 4096, L"cpu", cpu);
     UrlAdd(url, 4096, L"windows", winv);
-    UrlAdd(url, 4096, L"game", game);
+    wchar_t gameUrl[340]; _snwprintf(gameUrl, 340, L"%s%s", game, skipped); gameUrl[339] = 0;
+    UrlAdd(url, 4096, L"game", gameUrl);
     UrlAdd(url, 4096, L"settings", sum);
     if (s.exitKnown && s.exitCode && ending[0]) UrlAdd(url, 2040, L"error", ending);   /* last and cut to fit: Windows opens links up to about 2,080 characters */
     if (open) ShellExecuteW(NULL, L"open", url, NULL, NULL, SW_SHOWNORMAL);
@@ -2187,6 +2208,12 @@ int LaunchSelfTest(void)
             fputs("{\n  \"contentId\": \"X\",\n  \"contentVersion\": \"01.005.000\",\n  \"titleId\": \"PPSA23566\"\n}\n", pf); fclose(pf);
             LaunchGameVersion(dir, ver, 32); DeleteFileW(file); RemoveDirectoryW(sce);
             if (wcscmp(ver, L"01.005.000")) return 9061;
+        }
+        {   char o[40];
+            LaunchLogSkipped("x\nGame cheat skipped: No crowd 1 (its bytes differ in this copy of the game)\nGame cheat skipped: No crowd 2 (its bytes)\r\n"
+                             "Game cheat skipped: Pace v3: code 1 (its bytes)\nGame cheat skipped: A very long name that does not fit (x)\n", o, sizeof o);
+            if (strcmp(o, "No crowd, Pace v3")) return 9062;
+            LaunchLogSkipped("Game cheat moved: No crowd 1\n", o, sizeof o); if (o[0]) return 9062;
         }
         if (LaunchUpscaler(&big) != 1 || LaunchUpscaler(&amd) != 2 || LaunchUpscaler(&gtx) != 2 || LaunchUpscaler(&none) != 1) return 9050;
     }
