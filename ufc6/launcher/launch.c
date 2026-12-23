@@ -109,7 +109,7 @@ const LaunchOpt LOPTS[NLOPTS] = {
       L"Doubles shown frames (60 to 120). Needs PS5 Pro mode and a 120 Hz+ screen.",
       L"Smoothness: High", LTAB_GRAPHICS, LK_SEG, 0, 0, 0, 0, 0, 3, { L"Off", L"AMD FSR", L"NVIDIA" } },
     { "lowlat", L"Low latency",
-      L"Less controller lag: the game runs at most 2 frames ahead, plus NVIDIA Reflex. May cost a little FPS.",
+      L"Less controller lag: the game runs at most 2 frames ahead, plus NVIDIA Reflex (with NVIDIA's files in the dlss folder) or AMD Anti-Lag (new, please tell us how it feels). May cost a little FPS.",
       NULL, LTAB_GRAPHICS, LK_TOGGLE, 0, 0, 0, 1, 1, 0, { 0 } },
     { "fastcopy", L"Faster screen copy",
       L"Each frame reaches the screen about 2.5 ms sooner (less controller lag). In our tests it cost 0 to 0.5 FPS. On AMD it may also lift a 30 FPS lock (untested). Does nothing with Low latency or frame generation on.",
@@ -1244,7 +1244,8 @@ int LaunchStart(const int *v, const LaunchConfig *cfg, wchar_t *msg, int n)
     wchar_t unlocker[MAX_PATH]; JoinPath(unlocker, MAX_PATH, cfg->dlssDir, L"MFGUnlocker.dll");
     Env(L"KYTY_DLSSG", nvfg ? L"1" : NULL);
     /* Low latency: the engine caps frames ahead on any card and adds Reflex when NVIDIA's Streamline files are in
-       the dlss folder. NVIDIA frame generation already runs Reflex by itself. */
+       the dlss folder, or Anti-Lag when AMD's driver offers it (antiLag.h). NVIDIA frame generation already runs
+       Reflex by itself. */
     int lowlat = v[LO_LOWLAT] && !nvfg;
     Env(L"KYTY_LOW_LATENCY", lowlat ? L"1" : NULL);
     Env(L"KYTY_DLSSG_DIR", nvfg || lowlat ? cfg->dlssDir : NULL);

@@ -14,6 +14,7 @@
 #include "graphics/guest_gpu/gpu_defs.h"
 #include "graphics/guest_gpu/graphicsRun.h"
 #include "graphics/guest_gpu/tile.h"
+#include "graphics/host_gpu/renderer/antiLag.h"
 #include "graphics/host_gpu/renderer/dlssg.h"
 #include "graphics/host_gpu/renderer/image/imageInfo.h"
 #include "graphics/host_gpu/renderer/render.h"
@@ -1649,9 +1650,12 @@ bool FlipQueue::Flip(uint32_t micros, bool ignore_flip_rate) {
 				break;
 			}
 		}
-		Graphics::Dlssg::SetCurrentPresentToken(group_token);
+		// The flip's token is Streamline's or Anti-Lag's frame number, never both (different cards).
+		Graphics::Dlssg::SetCurrentPresentToken(Graphics::AntiLag::Active() ? nullptr : group_token);
+		Graphics::AntiLag::SetPresentFrame(group_token);
 		m_presenter.Present(std::span(layers.data(), count));
 		Graphics::Dlssg::SetCurrentPresentToken(nullptr);
+		Graphics::AntiLag::SetPresentFrame(nullptr);
 		if (DebugLatencyEnabled()) [[unlikely]] {
 			const uint64_t present_ns = LatencyNowNs();
 			for (size_t i = 0; i < count; i++) {
@@ -2019,7 +2023,8 @@ KYTY_SYSV_ABI int VideoOutUnregisterBuffers(int handle, int set_index) {
 }
 
 bool NeedsGuestFlipBoundary() noexcept {
-	return DebugLatencyEnabled() || MaxFramesAhead() != 0 || Graphics::Dlssg::ReflexActive();
+	return DebugLatencyEnabled() || MaxFramesAhead() != 0 || Graphics::Dlssg::ReflexActive() ||
+	       Graphics::AntiLag::Active();
 }
 
 void OnGuestGpuFlipBeforeSubmit() {
@@ -2027,6 +2032,9 @@ void OnGuestGpuFlipBeforeSubmit() {
 		return;
 	}
 	void* token = Graphics::Dlssg::EndGuestSimulation();
+	if (token == nullptr) {
+		token = Graphics::AntiLag::EndGuestFrame();
+	}
 	DriverState().GetFlipQueue().NoteGuestGpuFlipSubmit(token);
 }
 
@@ -2038,6 +2046,7 @@ void OnGuestGpuFlipAfterSubmit() {
 		DriverState().GetFlipQueue().WaitForGpuFramesAhead(max_frames);
 	}
 	Graphics::Dlssg::BeginNextGuestFrame();
+	Graphics::AntiLag::BeginNextGuestFrame();
 }
 
 KYTY_SYSV_ABI int VideoOutSubmitFlip(int handle, int index, int flip_mode, int64_t flip_arg) {
@@ -2049,7 +2058,10 @@ KYTY_SYSV_ABI int VideoOutSubmitFlip(int handle, int index, int flip_mode, int64
 	}
 	auto* const cfg       = DriverState().Get(handle);
 	const bool  is_master = cfg != nullptr && cfg->master == nullptr;
-	void* const sl_token  = is_master ? Graphics::Dlssg::EndGuestSimulation() : nullptr;
+	void*       sl_token  = is_master ? Graphics::Dlssg::EndGuestSimulation() : nullptr;
+	if (is_master && sl_token == nullptr) {
+		sl_token = Graphics::AntiLag::EndGuestFrame();
+	}
 
 	uint64_t  request_id = 0;
 	const int result     = ReserveFlipRequest(DriverState(), handle, index, flip_mode, flip_arg,
@@ -2068,6 +2080,7 @@ KYTY_SYSV_ABI int VideoOutSubmitFlip(int handle, int index, int flip_mode, int64
 	}
 	if (is_master) {
 		Graphics::Dlssg::BeginNextGuestFrame();
+		Graphics::AntiLag::BeginNextGuestFrame();
 	}
 
 	return OK;

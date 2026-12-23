@@ -11,9 +11,9 @@ Download the zip for your card: **UFC6-Kyty-v1.3.7-test1.zip** (NVIDIA) or **UFC
 - **Game threads:** signals between the game's threads could get lost, which can freeze a game. In our test the old code missed 295 of 300, the new code none.
 - **Math like the PS5:** the game now runs its math in the console's faster mode.
 - **A crash after fights:** a finished thread's memory was used again too early. It may be behind some crashes at the end of a fight.
-- **AMD:** Radeon RX 5000 cards should be able to start the game now.
+- **AMD:** Radeon RX 5000 cards should be able to start the game now. Some heavy shaders should run faster. *Low latency* (Settings > Graphics) now also uses AMD Anti-Lag when your driver has it.
 - **Intel CPUs with fast and slow cores:** the graphics threads now stay on the fast ones.
-- **Game versions 01.004 and 01.005:** 16 of 18 cheats and the Moves page now look for the game's code in your version.
+- **Game versions 01.004 and 01.005:** PS5 Pro mode with DLSS or FSR, the 3D resolution, other output sizes, 16 of 18 cheats and the Moves page now look for the game's code in your version. Before, most of these did nothing there, or only half of it.
 - **Launcher:** new name and look (Womack Launcher). After a crash it says why, when the log shows something you can fix.
 
 **Good to know**
@@ -25,5 +25,6 @@ Download the zip for your card: **UFC6-Kyty-v1.3.7-test1.zip** (NVIDIA) or **UFC
 - Did the game freeze or crash? Where: menu, loading, during a fight, or right after it?
 - Are game speed, sound and controls normal?
 - Your graphics card and your game version.
+- On 01.004 or 01.005: please send a report even if all is fine. Its log shows what was found in your version.
 
 Click **Report a problem** in the launcher and drag the zip it makes into the page that opens.

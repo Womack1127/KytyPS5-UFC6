@@ -17,6 +17,7 @@
 #include <SDL3/SDL.h>
 
 #include "graphics/host_gpu/renderer/drainStats.h"
+#include "graphics/host_gpu/renderer/antiLag.h"
 #include "graphics/host_gpu/renderer/dlssg.h"
 #include "graphics/host_gpu/renderer/frameGen.h"
 #include "graphics/host_gpu/renderer/render.h"
@@ -1836,6 +1837,7 @@ Swapchain::Status Swapchain::Present(bool new_frame) {
 		DrainStats::ReasonScope reason(DrainStats::Reason::PresentFrame);
 		DrainStats::WaitTimer   held(DrainStats::Kind::Submit);
 		auto& graphics = m_window.graphic_ctx;
+		AntiLag::MarkPresent();
 		Common::LockGuard       lock(graphics.present_queue ? graphics.present_queue_mutex
 		                                                    : graphics.queue_mutex);
 		DrainStats::TraceQueue("present", m_image_index);

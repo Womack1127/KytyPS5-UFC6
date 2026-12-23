@@ -13,6 +13,7 @@
 #include "common/switches.h"
 #include "graphics/host_gpu/aftermath.h"
 #include "graphics/host_gpu/renderer/dlss.h"
+#include "graphics/host_gpu/renderer/antiLag.h"
 #include "graphics/host_gpu/renderer/dlssg.h"
 #include "graphics/host_gpu/renderer/frameGen.h"
 #include "graphics/host_gpu/renderer/fsr.h"
@@ -1213,6 +1214,12 @@ static vk::Device VulkanCreateDevice(GraphicContext& graphics, vk::SurfaceKHR su
 	auto features13 = WindowContext::RequiredVulkan13Features();
 	features13.pNext =
 	    robustness2_ext_enabled ? static_cast<void*>(&robustness2) : features12_chain;
+	vk::PhysicalDeviceAntiLagFeaturesAMD anti_lag {};
+	if (HasExtension(device_extensions, VK_AMD_ANTI_LAG_EXTENSION_NAME)) {
+		anti_lag.antiLag = VK_TRUE;
+		anti_lag.pNext   = features13.pNext;
+		features13.pNext = &anti_lag;
+	}
 	features13.robustImageAccess   = supported_features13.robustImageAccess;
 	features13.pipelineCreationCacheControl = supported_features13.pipelineCreationCacheControl;
 	graphics.pipeline_creation_cache_control =
@@ -2020,6 +2027,10 @@ void WindowContext::CreateVulkan() {
 				device_extensions.push_back(extension);
 			}
 		}
+		if (AntiLag::Wanted() && HasExtension(available_extensions, VK_AMD_ANTI_LAG_EXTENSION_NAME) &&
+		    AntiLag::Supported(graphic_ctx.physical_device)) {
+			device_extensions.push_back(VK_AMD_ANTI_LAG_EXTENSION_NAME);
+		}
 		// Labels written as end-of-pipe markers (see GraphicContext::buffer_marker_enabled).
 		if (const char* labels = KYTY_GETENV("KYTY_EOP_GPU_LABELS"),
 		    *markers           = KYTY_GETENV("KYTY_EOP_LABEL_MARKERS");
@@ -2129,6 +2140,13 @@ void WindowContext::CreateVulkan() {
 	Dlssg::QueuePlan  dlssg_queue_plan {};
 	graphic_ctx.device = VulkanCreateDevice(graphic_ctx, surface, device_extensions, &fg_queue_plan,
 	                                        &dlssg_queue_plan);
+	if (graphic_ctx.device == nullptr &&
+	    std::erase_if(device_extensions,
+	                  [](const char* name) { return std::strcmp(name, VK_AMD_ANTI_LAG_EXTENSION_NAME) == 0; }) != 0) {
+		std::printf("AMD Anti-Lag: off, the video driver refused the device with it\n");
+		graphic_ctx.device = VulkanCreateDevice(graphic_ctx, surface, device_extensions, &fg_queue_plan,
+		                                        &dlssg_queue_plan);
+	}
 	if (graphic_ctx.device == nullptr && Dlssg::Loaded()) {
 		if (Dlssg::Requested()) {
 			std::printf("DLSSG: not loaded: the video driver refused the device with Streamline's "
@@ -2204,6 +2222,9 @@ void WindowContext::CreateVulkan() {
 		RecreateSurface();
 		RefreshSurfaceCapabilities();
 	}
+	if (HasExtension(device_extensions, VK_AMD_ANTI_LAG_EXTENSION_NAME)) {
+		AntiLag::Init(graphic_ctx.device);
+	}
 	Fsr::Init(graphic_ctx, VULKAN_HPP_DEFAULT_DISPATCHER.vkGetDeviceProcAddr);
 	if (FrameGen::Loaded()) {
 		if (fg_queue_plan.Valid()) {
@@ -2278,6 +2299,7 @@ WindowContext::~WindowContext() {
 
 	if (graphic_ctx.device != nullptr) {
 		RequireVulkanSuccess(graphic_ctx.device.waitIdle(), "wait for Vulkan device shutdown");
+		AntiLag::Shutdown();
 		Dlss::Shutdown();
 		Dlssg::Shutdown();
 		Fsr::Shutdown();
