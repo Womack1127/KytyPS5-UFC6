@@ -1300,9 +1300,19 @@ Image::Image(GraphicContext& graphics, CommandScheduler& scheduler, const ImageI
 		       static_cast<bool>(properties.sampleCounts & create.samples);
 	};
 	bool ok = supported();
-	if (!ok && !(create.usage & vk::ImageUsageFlagBits::eStorage)) {
-		// Only storage views need a usage the image's own format lacks; some drivers refuse the flag for
-		// images without storage, e.g. multisampled ones (upstream 8502d8a).
+	if (!ok) {
+		// Rather than ending the game: only storage views need a usage the image's own format lacks, and some
+		// drivers refuse the flag for that (upstream 8502d8a) or storage itself. Such an image can still be
+		// sampled and drawn to; only shaders that write to it will not work.
+		if (create.usage & vk::ImageUsageFlagBits::eStorage) {
+			static std::atomic_flag warned = ATOMIC_FLAG_INIT;
+			if (!warned.test_and_set(std::memory_order_relaxed)) {
+				Log::WriteToConsoleAndLog(
+				    fmt::format("Warning: this graphics card has no storage access for images in format {}\n",
+				                vk::to_string(create.format)));
+			}
+		}
+		create.usage &= ~vk::ImageUsageFlags(vk::ImageUsageFlagBits::eStorage);
 		create.flags &= ~vk::ImageCreateFlags(vk::ImageCreateFlagBits::eExtendedUsage);
 		ok = supported();
 	}
