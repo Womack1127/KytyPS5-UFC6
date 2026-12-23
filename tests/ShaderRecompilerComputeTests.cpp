@@ -41566,7 +41566,7 @@ int main(int argc, char **argv) {
         std::fflush(nullptr);
         const pid_t child = fork();
         if (child == 0) {
-          alarm(60);
+          alarm(15);
           VulkanHarness vulkan;
           run(&vulkan, test);
           std::fflush(nullptr);

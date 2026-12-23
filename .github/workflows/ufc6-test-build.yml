@@ -191,14 +191,17 @@ jobs:
           failed=0
           cd _Build/tests
           for group in $CHECKS; do
-            if timeout 120 ./shader_recompiler_compute_tests --$group-only > "$group.log" 2>&1; then echo "$group ok"
+            if timeout 60 ./shader_recompiler_compute_tests --$group-only > "$group.log" 2>&1; then echo "$group ok"
             else echo "::error::$group failed"; tail -5 "$group.log"; failed=1; fi
           done
           for mode in "" --amd-host; do
-            ./shader_recompiler_compute_tests $mode --each-case > "cases$mode.log" 2>&1 &
+            timeout 1200 ./shader_recompiler_compute_tests $mode --each-case > "cases$mode.log" 2>&1 &
           done
           wait
           tail -qn 1 cases.log cases--amd-host.log
+          grep -c " ok$" cases.log cases--amd-host.log || true
+          echo "Out of time: $(grep -h "status 0xe)" cases.log cases--amd-host.log | sort -u | wc -l)"
+          grep -h "status 0xe)" cases.log | head -20 || true
           if ! diff <(grep "^.failed" cases.log | cut -d'(' -f1) <(grep "^.failed" cases--amd-host.log | cut -d'(' -f1); then
             echo "::error::AMD's translation gives other results"; failed=1
           fi
