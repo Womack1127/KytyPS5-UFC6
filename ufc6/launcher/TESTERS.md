@@ -1,4 +1,4 @@
-**This is a tester version, not a finished release.** Nobody has played full fights on it yet. If you just want to play, stay on v1.3.6.
+**This is an untested test version.** It passes our automatic checks, but nobody has played the game on it yet, on any graphics card. It may crash or run worse than v1.3.6. If you just want to play, stay on v1.3.6.
 
 Download the zip for your card: **UFC6-Kyty-v1.3.7-test1.zip** (NVIDIA) or **UFC6-Kyty-v1.3.7-test1-AMD.zip** (AMD).
 
@@ -27,4 +27,9 @@ Download the zip for your card: **UFC6-Kyty-v1.3.7-test1.zip** (NVIDIA) or **UFC
 - Your graphics card and your game version.
 - On 01.004 or 01.005: please send a report even if all is fine. Its log shows what was found in your version.
 
-Click **Report a problem** in the launcher and drag the zip it makes into the page that opens.
+**How to report**
+1. Click **Report a problem** in the launcher right after it happens. It opens a report on GitHub (you need a free account) and makes a zip.
+2. Drag the zip into the report.
+3. **Please also paste the log as text:** open the zip, open the file that ends in `_play.log`, copy the last 40 lines and paste them into the report. We can often help faster that way. Your Windows, PC and player names are already taken out of that file.
+
+Please report on [GitHub](https://github.com/Womack1127/KytyPS5-UFC6/issues), not only on Discord, so that nothing gets lost.
