@@ -1,7 +1,9 @@
 name: UFC 6 test build
 
 # Builds the two Windows programs of the UFC 6 release, without a PC at hand:
-#   kyty_emulator.exe    as ufc6/build.cmd does (clang-cl, LTO, no Qt launcher)
+#   kyty_emulator.exe    as ufc6/build.cmd does (clang-cl, LTO, no Qt launcher), with AVX2 like the releases but
+#                        without their PGO profile (lab/pgo): expect fewer FPS than a release, compare test builds
+#                        with each other
 #   UFC6-Launcher.exe    as ufc6/launcher/build.cmd does (public build), then its --selftest
 # Runs for pull requests into ufc6 and from the Actions tab ("Run workflow"). It publishes nothing: the files are
 # an artifact of the run, to copy over an existing UFC6-Kyty folder. A release is still packed by make_release.py,
@@ -116,7 +118,9 @@ jobs:
             -DKYTY_BUILD_LAUNCHER=OFF ^
             -DKYTY_BUILD_ORIGIN=Fork ^
             -DKYTY_BUILD_REPOSITORY=${{ github.repository }} ^
-            -DCMAKE_INTERPROCEDURAL_OPTIMIZATION=ON
+            -DCMAKE_INTERPROCEDURAL_OPTIMIZATION=ON ^
+            "-DCMAKE_C_FLAGS=/DWIN32 /D_WINDOWS /arch:AVX2" ^
+            "-DCMAKE_CXX_FLAGS=/DWIN32 /D_WINDOWS /EHsc /arch:AVX2"
 
       - name: Build
         shell: cmd
@@ -127,6 +131,7 @@ jobs:
         run: |
           $hash = (Get-FileHash _Build/ufc6/kyty_emulator.exe -Algorithm SHA256).Hash.ToLowerInvariant()
           "kyty_emulator.exe: ``$hash``" | Out-File $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Append
+          "Built without the release's PGO profile, so it runs somewhat slower than a release." | Out-File $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Append
 
       - uses: actions/upload-artifact@v4
         with:
