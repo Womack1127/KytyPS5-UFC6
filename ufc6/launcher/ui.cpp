@@ -187,7 +187,7 @@ static int Text(HFONT f, unsigned c, int x, int y, int w, int h, const wchar_t *
     RECT r = { x, y, x + w, y + h };
     g_g->Flush(FlushIntentionSync);
     SelectObject(g_dc, f); SetTextColor(g_dc, Rgb(c));
-    DrawTextW(g_dc, s, -1, &r, fl | DT_SINGLELINE | DT_NOPREFIX | DT_VCENTER | DT_END_ELLIPSIS);
+    DrawTextW(g_dc, s, -1, &r, fl | DT_NOPREFIX | DT_END_ELLIPSIS | (fl & DT_WORDBREAK ? 0 : DT_SINGLELINE | DT_VCENTER));
     GdiFlush();
     return TextW(f, s);
 }
@@ -570,13 +570,17 @@ static void PagePlay(int x, int y0, int w)
 
     /* 3b. The last game ended with an error: offer the report */
     if (!running && !elsewhere && g_sess.exitKnown && g_sess.exitCode) {
-        int eh = S(52);
+        int eh = g_sess.why[0] ? S(72) : S(52);
         wchar_t cm[160];
         _snwprintf(cm, 160, L"Your last game crashed (code 0x%08lX). Report a problem collects everything for us.", g_sess.exitCode); cm[159] = 0;
         Box(x, y, w, eh, S(8), Mix(SURF, WARN, .12f), Mix(SURF, WARN, .50f));
         Text(F_ICON, WARN, x + S(16), y, S(22), eh, L"\xE7BA", 0);
-        Text(F_BODY, TXT, x + S(44), y, w - S(210), eh, cm, 0);
-        Button(x + w - S(150), y + S(10), S(136), S(32), L"Report a problem", 3, H_REPORT, 0);
+        if (g_sess.why[0]) {                                             /* a cause we know: say what to do about it */
+            Text(F_NAME, TXT, x + S(44), y + S(7), w - S(210), S(20), L"Why your last game closed", 0);
+            Text(F_SMALL, TXT2, x + S(44), y + S(28), w - S(210), S(38), g_sess.why, DT_WORDBREAK);
+        } else
+            Text(F_BODY, TXT, x + S(44), y, w - S(210), eh, cm, 0);
+        Button(x + w - S(150), y + (eh - S(32)) / 2, S(136), S(32), L"Report a problem", 3, H_REPORT, 0);
         y += eh + S(14);
     }
 
@@ -2331,11 +2335,13 @@ static LRESULT CALLBACK Proc(HWND w, UINT m, WPARAM wp, LPARAM lp)
            of the emulator's busiest core, which slowed 4-5 frames every second (trace 2026-12-12). */
         else if (wp == 5) { if (!LaunchRunning()) { KillTimer(w, 5); LaunchGetLastSession(&g_sess); Refresh();
             /* The game crashed while the launcher was open: say so at once and offer the report (1.3.5 hotfix). */
-            if (g_sess.exitKnown && g_sess.exitCode && MessageBoxW(w,
-                    L"UFC 6 crashed.\n\n"
+            wchar_t ask[640];
+            _snwprintf(ask, 640, L"UFC 6 crashed.\n\n%s%s"
                     L"Send us a report? The launcher collects everything we need by itself (your user name and PC name "
                     L"are taken out) and opens the page to post it.\n\n"
                     L"Yes = Report a problem\nNo = not now (the button stays on the Home page)",
+                    g_sess.why, g_sess.why[0] ? L"\n\n" : L""); ask[639] = 0;
+            if (g_sess.exitKnown && g_sess.exitCode && MessageBoxW(w, ask,
                     APP_TITLE, MB_YESNO | MB_ICONWARNING | MB_SETFOREGROUND) == IDYES)
                 MakeReport(1);
         } }

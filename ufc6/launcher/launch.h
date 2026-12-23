@@ -147,6 +147,7 @@ typedef struct {
     wchar_t logName[96];             /* short filename of last play log */
     int exitKnown;                   /* 1 = the last game has ended and exitCode is its exit code (0 = closed normally) */
     DWORD exitCode;
+    wchar_t why[240];                /* after a crash: the cause in plain words, or empty (LaunchCrashReason) */
 } LaunchSession;
 
 #define MAX_GPUS 4
@@ -166,6 +167,8 @@ void LaunchDetectPc(const int *v, const LaunchConfig *cfg, LaunchPc *pc);
 void LaunchAutoSettings(const LaunchPc *pc, int *v);
 int  LaunchUsableUpscaler(const LaunchPc *pc, int pro, int fsrThere);   /* the LO_PRO a start uses */
 void LaunchLogEnding(const char *log, char *out, int cap);  /* the end of a play log, for the issue form */
+/* why the game ended, in plain words, when the end of its log names a cause we know; else empty */
+void LaunchCrashReason(const char *log, wchar_t *out, int cap);
 void LaunchLogSkipped(const char *log, char *out, int cap); /* the game patches the engine left out on this game version: "No crowd, Pace v3" */
 int  LaunchUpscaler(const LaunchPc *pc);                    /* what the presets upscale with: 1 = DLSS, 2 = FSR */
 double LaunchScreenHz(void);                                /* the primary screen's exact refresh rate, 0 = unknown */

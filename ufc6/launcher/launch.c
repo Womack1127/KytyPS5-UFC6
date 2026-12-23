@@ -1140,6 +1140,9 @@ static BOOL Spawn(wchar_t *cmd, const wchar_t *workDir, HANDLE out, DWORD flags,
     CloseHandle(pi.hThread); *proc = pi.hProcess; return TRUE;
 }
 
+typedef struct { char *p; size_t n, cap; } Buf;
+static int ReadTrimmed(const wchar_t *path, Buf *b, size_t head, size_t tail);
+
 void LaunchGetLastSession(LaunchSession *out)
 {
     ZeroMemory(out, sizeof(*out));
@@ -1152,6 +1155,11 @@ void LaunchGetLastSession(LaunchSession *out)
     DWORD c;
     if (g_game && !LaunchRunning() && GetExitCodeProcess(g_game, &c)) { out->exitCode = c; out->exitKnown = 1; }
     else if (!LaunchRunning() && RegReadDword(L"launch.last_exit", &c) && c != STILL_ACTIVE) { out->exitCode = c; out->exitKnown = 1; }
+    if (out->exitKnown && out->exitCode && out->logFile[0]) {
+        Buf end = { 0 };
+        if (ReadTrimmed(out->logFile, &end, 0, 32768) && end.p) LaunchCrashReason(end.p, out->why, 240);
+        free(end.p);
+    }
 }
 
 static int g_skipAfterCrash;
@@ -1452,9 +1460,35 @@ void LaunchLogSkipped(const char *log, char *out, int cap)
     }
 }
 
-#define REPO_URL L"https://github.com/Womack1127/KytyPS5-UFC6"
+/* The causes players can do something about. Only the engine's last error counts: a warning far up in a long log is not
+   why the game ended. */
+void LaunchCrashReason(const char *log, wchar_t *out, int cap)
+{
+    const char *end = log + strlen(log), *from = end - log > 16384 ? end - 16384 : log;
+    for (const char *p = from; (p = strstr(p, "--- Error ---")) != NULL; p++) from = p;
+    const char *no = strstr(from, "Could not find suitable device:");
+    out[0] = 0;
+    if (no) {                                                        /* one line per card: "name: what it lacks; what else" */
+        char lacks[96]; int n = 0;
+        for (no = strchr(no, ':') + 1; *no && isspace((unsigned char)*no); no++) { }
+        for (; *no && *no != ';' && *no != '\r' && *no != '\n' && n < 95; no++) lacks[n++] = *no;
+        lacks[n] = 0;
+        _snwprintf(out, cap, L"This graphics card cannot run the game (%S). Update its driver first. If that does not help, "
+                   L"the game needs a newer card.", n ? lacks : "it lacks something the game needs");
+    } else if (strstr(from, "Could not load Vulkan") || strstr(from, "Unable to find a compatible Vulkan Driver") ||
+               strstr(from, "but loader supports only") || strstr(from, "Could not query Vulkan loader")) {
+        _snwprintf(out, cap, L"Windows has no working Vulkan driver. Install the newest driver of your graphics card, then restart Windows.");
+    } else if (strstr(from, "ErrorOutOfDeviceMemory")) {
+        _snwprintf(out, cap, L"The graphics card's memory was full. Choose a lower quality or resolution, and close other games and browsers.");
+    } else if (strstr(from, "ErrorDeviceLost")) {
+        _snwprintf(out, cap, L"The graphics driver stopped answering. Update the driver and undo any overclock. If it keeps happening, please report it.");
+    } else if (strstr(from, "Failed to apply game cheat") || strstr(from, "Failed to apply pending game cheat")) {
+        _snwprintf(out, cap, L"A cheat or patch does not fit your game version. Turn the cheats off and start again.");
+    }
+    out[cap - 1] = 0;
+}
 
-typedef struct { char *p; size_t n, cap; } Buf;
+#define REPO_URL L"https://github.com/Womack1127/KytyPS5-UFC6"
 
 static void BufAdd(Buf *b, const char *s, size_t n)
 {
@@ -2196,6 +2230,18 @@ int LaunchSelfTest(void)
             LaunchLogEnding("first line that is long\nsecond line\nthe end\n", o, sizeof o); if (strcmp(o, "second line\nthe end")) return 9058;
             LaunchLogEnding("", o, sizeof o); if (o[0]) return 9058;
             LaunchLogEnding("Last words: 1234567890\xc3\xa9", o, sizeof o); if (strcmp(o, "Last words: 1234567890")) return 9059;
+        }
+        {   /* the causes in plain words */
+            wchar_t w[240];
+            LaunchCrashReason("--- Error ---\nCould not find suitable device:\nNVIDIA GeForce GTX 1060 6GB: meshShader is not supported; depthBounds is not supported\n x.cpp:12\n", w, 240);
+            if (!wcsstr(w, L"(NVIDIA GeForce GTX 1060 6GB: meshShader is not supported)") || !wcsstr(w, L"newer card")) return 9063;
+            LaunchCrashReason("--- Error ---\nCould not find suitable device:", w, 240); if (!wcsstr(w, L"(it lacks something")) return 9063;
+            LaunchCrashReason("--- Error ---\nUnable to find a compatible Vulkan Driver\n", w, 240); if (!wcsstr(w, L"no working Vulkan driver")) return 9064;
+            LaunchCrashReason("--- Error ---\nvkQueueSubmit returned vk::Result::eErrorDeviceLost\n", w, 240); if (!wcsstr(w, L"stopped answering")) return 9064;
+            LaunchCrashReason("--- Error ---\nvkAllocateMemory returned vk::Result::eErrorOutOfDeviceMemory\n", w, 240); if (!wcsstr(w, L"memory was full")) return 9064;
+            /* a retried allocation long before the end is not the cause, nor is anything in a log that ends without an error */
+            LaunchCrashReason("vk::Result::eErrorOutOfDeviceMemory, retrying\n--- Error ---\nNot implemented (x)\n", w, 240); if (w[0]) return 9065;
+            LaunchCrashReason("", w, 240); if (w[0]) return 9065;
         }
         {   /* the game's version from param.json */
             wchar_t dir[MAX_PATH], sce[MAX_PATH], file[MAX_PATH], ver[32];
