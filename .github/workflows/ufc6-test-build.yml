@@ -28,6 +28,8 @@ concurrency:
 
 env:
   SCCACHE_GHA_ENABLED: "true"
+  # A tester version: a tag v*-test*, or a pull request with the label "tester release" (put it on, then push).
+  TESTER: ${{ github.ref_type == 'tag' || contains(github.event.pull_request.labels.*.name, 'tester release') }}
 
 jobs:
   launcher:
@@ -347,8 +349,11 @@ jobs:
           version=$(sed -n 's/^#define BRAND_VERSION  *L"\([^"]*\)".*/\1/p' source/ufc6/launcher/brand.h)
           [[ $version =~ ^v[0-9.]+(-test[0-9]+)?$ ]] || { echo "No version in brand.h"; exit 1; }
           out="UFC6-Kyty-test-${COMMIT:0:7}$SUFFIX"
-          if [ "$GITHUB_REF_TYPE" = tag ]; then
-            [ "$GITHUB_REF_NAME" = "$version" ] || { echo "Tag $GITHUB_REF_NAME, but brand.h says $version"; exit 1; }
+          if [ "$GITHUB_REF_TYPE" = tag ] && [ "$GITHUB_REF_NAME" != "$version" ]; then
+            echo "Tag $GITHUB_REF_NAME, but brand.h says $version"; exit 1
+          fi
+          if [ "$TESTER" = true ]; then
+            [[ $version == *-test* ]] || { echo "brand.h says $version, which is not a tester version"; exit 1; }
             out="UFC6-Kyty-$version$SUFFIX"
           fi
           mkdir package && mv "$name" "package/$out"
@@ -369,7 +374,8 @@ jobs:
 
   draft:
     name: Draft pre-release
-    if: github.ref_type == 'tag'
+    # Makes no tag: GitHub does that when someone publishes the draft.
+    if: github.ref_type == 'tag' || contains(github.event.pull_request.labels.*.name, 'tester release')
     needs: [ package, tests ]
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -390,15 +396,20 @@ jobs:
       - name: Zip both folders and make the draft
         env:
           GH_TOKEN: ${{ github.token }}
-          TAG: ${{ github.ref_name }}
+          COMMIT: ${{ github.event.pull_request.head.sha || github.sha }}
         run: |
           set -euo pipefail
+          tag=$(sed -n 's/^#define BRAND_VERSION  *L"\([^"]*\)".*/\1/p' source/ufc6/launcher/brand.h)
+          while read -r id draft; do
+            [ "$draft" = true ] || { echo "$tag is published already"; exit 0; }
+            gh api -X DELETE "repos/$GITHUB_REPOSITORY/releases/$id"   # an older draft of the same version
+          done < <(gh api "repos/$GITHUB_REPOSITORY/releases" --jq ".[] | select(.tag_name == \"$tag\") | \"\(.id) \(.draft)\"")
           cd package
           for suffix in "" "-AMD"; do
-            name="UFC6-Kyty-$TAG$suffix"
+            name="UFC6-Kyty-$tag$suffix"
             zip -q -r -9 "../$name.zip" "$name"
           done
           cd ..
           sha256sum UFC6-Kyty-*.zip | tee -a "$GITHUB_STEP_SUMMARY"
-          gh release create "$TAG" UFC6-Kyty-*.zip --repo "$GITHUB_REPOSITORY" --verify-tag --draft --prerelease \
-            --title "UFC 6 Kyty $TAG (tester version)" --notes-file source/ufc6/launcher/TESTERS.md
+          gh release create "$tag" UFC6-Kyty-*.zip --repo "$GITHUB_REPOSITORY" --target "$COMMIT" --draft --prerelease \
+            --title "UFC 6 Kyty $tag (untested test version)" --notes-file source/ufc6/launcher/TESTERS.md
