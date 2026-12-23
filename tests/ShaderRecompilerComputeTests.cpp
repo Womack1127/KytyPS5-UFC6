@@ -68,6 +68,11 @@
 #error "classic framebuffer/render-pass cache must remain deleted"
 #endif
 
+#if !defined(_WIN32)
+#include <sys/wait.h>
+#include <unistd.h>
+#endif
+
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -41552,6 +41557,36 @@ int main(int argc, char **argv) {
     ++argv;
     --argc;
   }
+#if KYTY_PLATFORM != KYTY_PLATFORM_WINDOWS
+  // --each-case: every shader case in its own process, so one that fails does not end the run.
+  if (argc == 2 && std::strcmp(argv[1], "--each-case") == 0) {
+    int failed = 0;
+    const auto run_all = [&failed](const auto &cases, const auto &run) {
+      for (const auto &test : cases) {
+        std::fflush(nullptr);
+        const pid_t child = fork();
+        if (child == 0) {
+          alarm(60);
+          VulkanHarness vulkan;
+          run(&vulkan, test);
+          std::fflush(nullptr);
+          _exit(0);
+        }
+        int status = 0;
+        waitpid(child, &status, 0);
+        if (status != 0) {
+          std::printf("[failed]  %s (status 0x%x)\n", test.name, status);
+          failed++;
+        }
+      }
+    };
+    run_all(MakeCases(), [](VulkanHarness *vulkan, const TestCase &test) { RunCase(vulkan, test); });
+    run_all(MakeGraphicsCases(),
+            [](VulkanHarness *vulkan, const auto &test) { RunGraphicsCase(vulkan, test); });
+    std::printf("%d shader cases failed\n", failed);
+    return failed == 0 ? 0 : 1;
+  }
+#endif
   if (argc >= 2 && std::strcmp(argv[1], "--hardware-buffer-bounds") == 0) {
     g_hardware_buffer_bounds_requested = true;
     argv[1] = argv[0];
