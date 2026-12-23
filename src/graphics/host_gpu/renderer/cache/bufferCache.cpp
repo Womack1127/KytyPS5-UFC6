@@ -3722,6 +3722,7 @@ static void JoinAsyncUploadsFor(uint64_t vaddr, uint64_t size) noexcept {
 	uploads.Join(ticket);
 }
 
+#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
 // KYTY_DEBUG_HOST_IMPORT_TEST=1: once, tries to import 64 KiB of guest memory at `address` as the
 // memory of a storage buffer (VK_EXT_external_memory_host), both as a host allocation and as
 // mapped foreign memory, and prints what the driver answers: whether guest memory could back
@@ -3809,6 +3810,9 @@ static void DebugHostImportTest(GraphicContext& graphics, uint64_t address) {
 	}
 	}
 }
+#else
+static void DebugHostImportTest(GraphicContext& /*graphics*/, uint64_t /*address*/) {}
+#endif
 
 // KYTY_DEBUG_UPLOAD_AGE=1: upload bytes per 5 s by source (BDA pass or binding) and by the frames
 // since a draw or dispatch last bound the buffer (bindings touch before they upload: age 0). Large

@@ -3699,6 +3699,20 @@ int DbgNotImplementedHandler(const char *expression, const char *file,
 void DbgExit(int) { throw std::runtime_error("typed IR assertion failed"); }
 } // namespace Common
 
+namespace Libs::Graphics::ShaderRecompiler {
+
+// These switches live in ShaderRecompiler.cpp; the values are its defaults.
+bool FloatStoreClampEnabled() { return true; }
+bool UniformBuffersEnabled() { return false; }
+
+} // namespace Libs::Graphics::ShaderRecompiler
+
+namespace Log {
+
+void WriteToConsoleAndLog(std::string_view text) { std::cerr << text; }
+
+} // namespace Log
+
 // Keep this focused standalone target self-contained by amalgamating its small
 // typed-IR implementation set.
 #include "graphics/shader/recompiler/ir/Block.cpp"

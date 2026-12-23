@@ -1536,6 +1536,14 @@ void TestFaultOnProtectedStack() {
 
 } // namespace
 
+namespace Libs::Graphics {
+
+// The A/B switches live in renderer/debug.cpp; nothing is switched off here.
+bool AbSelected(const char *) noexcept { return false; }
+bool AbFeatureOff() noexcept { return false; }
+
+} // namespace Libs::Graphics
+
 namespace Libs::LibKernel::Memory {
 
 bool ProtectGuestHostMemory(uint64_t vaddr, uint64_t size,
@@ -1548,10 +1556,6 @@ bool ProtectGuestHostMemory(uint64_t vaddr, uint64_t size,
 int main(int argc, char **argv) {
   if (argc == 3 && std::strcmp(argv[1], "--death") == 0) {
     RunDeathCase(argv[2]);
-  }
-  if (argc == 2 && std::strcmp(argv[1], "--benchmark-clean-upload") == 0) {
-    BenchmarkCleanUploads();
-    return 0;
   }
   TestGuestRange();
   TestRangeSet();

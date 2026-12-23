@@ -1387,6 +1387,7 @@ namespace Libs::Graphics {
 void StartThreadSampler(const char* /*name*/) {}
 void StartThreadDumper() {}
 uint32_t PhysicalCoreCount() { return 0; }
+void ReserveCoreForCurrentThread(const char* /*value*/, const char* /*label*/) {}
 void CoreGuardNoteWindowFocus(bool /*focused*/) noexcept {}
 void CoreGuardNoteFrame() noexcept {}
 void StopCoreGuards() noexcept {}

@@ -910,13 +910,18 @@ int main() {
       true);
   TestMappedSrtUsesDirectReaderByDefault();
   TestIntegerRuntimeValueFollowsSrtReads();
+  // The compiled evaluator leaves this read to the reference walker, so the two can't be compared.
+  Libs::Graphics::ShaderRecompiler::IR::SetResourceMaterializationVerification(
+      false);
   TestUniformVectorDescriptorRead();
+  Libs::Graphics::ShaderRecompiler::IR::SetResourceMaterializationVerification(
+      true);
   TestExactReciprocalDescriptorArithmetic();
   TestUnbasedFlatCacheHitMaterializes();
   TestWrittenDescriptorUsesStrictReaderOnce();
   TestFailedMaterializationRejectsStage();
   TestFiniteImageRefreshReusesScalarReads();
-  TestMixedSamplerDuplicatesTheCorrectSnapshot();
+  TestMixedSamplerVariantsShareRuntimeDescriptor();
   TestMemoTracksDescriptorInputs();
   TestMemoTracksActiveSources();
   TestMemoRejectsUntrackedInputs();
@@ -925,6 +930,14 @@ int main() {
   std::puts("ResourceMaterializationTests: all cases passed");
   return 0;
 }
+
+namespace Libs::Graphics::ShaderRecompiler {
+
+// These switches live in ShaderRecompiler.cpp; the values are its defaults.
+bool FloatStoreClampEnabled() { return true; }
+bool UniformBuffersEnabled() { return false; }
+
+} // namespace Libs::Graphics::ShaderRecompiler
 
 // Keep this focused standalone target self-contained by amalgamating its small
 // typed-IR implementation set.

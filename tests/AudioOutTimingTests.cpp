@@ -142,6 +142,15 @@ int GetActiveControllerId() {
 float GetSettingScale(Setting) {
 	return 1.0f;
 }
+bool PadTraceEnabled() {
+	return false;
+}
+void PadTraceAudioPortEvent(int, bool, uint32_t, uint32_t, int) {}
+void PadTraceAudioPortBlock(int, uint32_t, uint32_t, uint32_t, float, int) {}
+bool SubmitAudioHaptics(const void*, uint32_t, uint32_t, bool, uint32_t, const int*, float,
+                        const float*) {
+	return false;
+}
 
 namespace DualSenseHaptics {
 Stream* Open(uint32_t, bool) {
@@ -152,7 +161,8 @@ void     Close(Stream*) {}
 bool UsesBluetooth(const Stream* stream) {
 	return stream != nullptr && pad_bluetooth;
 }
-uint64_t Queue(Stream* stream, int, const void*, uint32_t, uint32_t, bool, const int*, float) {
+uint64_t Queue(Stream* stream, int, const void*, uint32_t, uint32_t, bool, const int*, float,
+               const float*) {
 	return stream != nullptr ? pad_queue_us : 0;
 }
 } // namespace DualSenseHaptics

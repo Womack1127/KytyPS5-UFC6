@@ -327,13 +327,17 @@ static void ApplyTitleProfile(RunOptions& options, const std::string& title_id) 
 		// Gran Turismo 7 (2026-10-23). Same as the title: a job-thread loop keeps its array pointer in the
 		// red zone ([rsp-0x28]); it read 0 after 11 rounds -> null read at 0x90168a7b8 in the World Map
 		// after ~160 s without protection.
+#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
 		options.config.red_zone_protection_enabled = true;
+#endif
 		KYTY_INTERNAL_PRINTF("Title profile %s: red zone protection\n", title_id.c_str());
 	}
 	if (title_id == "PPSA23566") {
 		// The title (2026-10-18). Job threads keep a pointer in the red zone that the emulator's fault
 		// handling overwrites: null write at 0x900e7170d after the first cutscene without protection.
+#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
 		options.config.red_zone_protection_enabled = true;
+#endif
 		// The timestamp scale stays at its configured value (100 by default).
 		// The interim 200 of 2026-10-18 kept the dynamic resolution on one step.
 		// A frame of ~29 ms waited for the second vblank (fixed 30 fps): show it when ready
@@ -893,10 +897,12 @@ static bool ParseArgs(int argc, char* argv[], RunOptions& options, bool& show_he
 				return false;
 			}
 		} else if (arg == "--red-zone-protection") {
+#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
 			if (!ParseBool(value, options.config.red_zone_protection_enabled)) {
 				::printf("invalid boolean for %s: %s\n", arg.c_str(), value.c_str());
 				return false;
 			}
+#endif
 		} else if (arg == "--record-thread") {
 			if (!ParseBool(value, options.config.record_thread_enabled)) {
 				::printf("invalid boolean for %s: %s\n", arg.c_str(), value.c_str());

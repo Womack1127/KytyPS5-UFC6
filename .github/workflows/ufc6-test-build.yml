@@ -64,6 +64,77 @@ jobs:
           path: ufc6/launcher/UFC6-Launcher.exe
           if-no-files-found: error
 
+  tests:
+    name: Tests (${{ matrix.name }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: Windows, os: windows-2022 }
+          - { name: Linux, os: ubuntu-24.04 }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    # The programs that test the engine's parts without a game or a graphics card. Left out, because they still
+    # expect upstream behaviour this fork changed on purpose or need a graphics card: shader_cfg, resource_tracking,
+    # resource_materialization, ngs2_sampler, kernel_file_system, shader_recompiler_compute.
+    env:
+      TESTS: >-
+        kernel_wait virtual_memory_allocation event_queue_lifetime sync_on_address memory_tracker page_manager
+        image_page_table scalar_provenance shader_vertex_metadata shader_precompile_record mesh_dispatch lru_cache
+        bit_array frame_statistics audio_out2_port audio_diag audio_mix audio_out_timing pad_haptics
+        controller_settings archive_file avplayer_file save_data_memory save_data_dialog ime_dialog trophy_system
+        png_enc ces http_uri_parse
+
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Setup Visual Studio environment
+        if: runner.os == 'Windows'
+        uses: ilammy/msvc-dev-cmd@v1
+
+      - name: Install packages
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang lld ninja-build nasm glslang-tools pkg-config \
+            libasound2-dev libdbus-1-dev libgl1-mesa-dev libpulse-dev libudev-dev libwayland-dev libx11-dev \
+            libxcursor-dev libxext-dev libxfixes-dev libxi-dev libxkbcommon-dev libxrandr-dev libxss-dev libxtst-dev \
+            wayland-protocols
+
+      - name: Install glslang
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $vcpkgRoot = Split-Path (Get-Command vcpkg).Source
+          vcpkg install glslang[tools]:x64-windows
+          "$vcpkgRoot\installed\x64-windows\tools\glslang" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+
+      - name: Setup sccache
+        uses: mozilla-actions/sccache-action@v0.0.11
+
+      - name: Configure and build
+        shell: bash
+        run: |
+          compiler=(-DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++)
+          if [ "$RUNNER_OS" = Windows ]; then
+            compiler=(-DCMAKE_C_COMPILER=clang-cl -DCMAKE_CXX_COMPILER=clang-cl -DCMAKE_LINKER=lld-link)
+          fi
+          cmake -S . -B _Build/tests -G Ninja -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON -DKYTY_BUILD_LAUNCHER=OFF \
+            "${compiler[@]}" -DCMAKE_C_COMPILER_LAUNCHER=sccache -DCMAKE_CXX_COMPILER_LAUNCHER=sccache
+          targets=()
+          for test in $TESTS; do targets+=("${test}_tests"); done
+          cmake --build _Build/tests --parallel --target "${targets[@]}"
+
+      - name: Test
+        shell: bash
+        env:
+          SDL_AUDIODRIVER: dummy
+        run: |
+          ctest --test-dir _Build/tests --output-on-failure --timeout 300 --no-tests=error \
+            -R "^($(echo $TESTS | tr ' ' '|'))$"
+
   engine:
     name: Engine
     runs-on: windows-2022

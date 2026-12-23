@@ -1614,7 +1614,11 @@ struct FallbackHook<Tag, R(VKAPI_PTR*)(VkCommandBuffer, A...)> {
 		// A capturing thread must not record what the capture cannot hold.
 		EXIT_IF(Capture() != nullptr);
 		if (g_async_observer != nullptr) [[unlikely]] {
+#ifdef _MSC_VER
 			t_async_command = __FUNCSIG__;
+#else
+			t_async_command = __PRETTY_FUNCTION__;
+#endif
 		}
 		Observe(buffer, AsyncUse::Unknown);
 		if (auto* stream = StreamFor(buffer); stream != nullptr) {

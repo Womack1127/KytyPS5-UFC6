@@ -1211,10 +1211,14 @@ void ReadGuestOnGpuThread(uint64_t vaddr, void* data, uint64_t size) {
 	    GetGpuResources().GetBufferCache().HasGpuDirtyBytes(vaddr, size) &&
 	    dirty_reads_left.fetch_sub(1, std::memory_order_relaxed) > 0) {
 		void*       frames[12] {};
-		const auto  count = dirty_reads_left_init > 0 ? CaptureStackBackTrace(0, 12, frames, nullptr) : 0;
+#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+		const int   count = dirty_reads_left_init > 0 ? CaptureStackBackTrace(0, 12, frames, nullptr) : 0;
+#else
+		const int   count = 0;
+#endif
 		std::string text  = fmt::format("dirty-gpu-read: 0x{:x}+0x{:x} shader={:016x} stage={}\n",
 		                                vaddr, size, t_debug_reading_shader, t_debug_reading_stage);
-		for (USHORT i = 0; i < count; i++) {
+		for (int i = 0; i < count; i++) {
 			text += fmt::format("  #{} {}\n", i,
 			                    Common::HostInlineChain(reinterpret_cast<uint64_t>(frames[i])));
 		}

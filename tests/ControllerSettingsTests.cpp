@@ -111,6 +111,7 @@ struct Controller {
 		haptics_handles_rumble = false;
 		Initialize();
 		Connect(1);
+		Check(PadInit() == 0 && PadOpen(Config::GetPlayerUserId(0), 0, 0, nullptr) == 1, "the controller port did not open");
 		Check(GetSettingScale(Setting::SpeakerVolume) ==
 		              Config::GetControllerSpeakerVolume() / 50.0f &&
 		          GetSettingScale(Setting::VibrationIntensity) ==

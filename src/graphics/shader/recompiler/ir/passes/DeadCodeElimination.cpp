@@ -99,7 +99,7 @@ namespace {
 
 // Whether an instruction computes each lane's result from that lane's operands alone, with no
 // side effects, so its operands matter only in the lanes its result does.
-bool IsLaneLocal(ValueOpcode op) {
+bool IsLaneLocalOp(ValueOpcode op) {
 	switch (op) {
 		case ValueOpcode::Identity:
 		case ValueOpcode::BitCastU16F16:
@@ -356,7 +356,7 @@ uint32_t EliminateMaskedSelects(const BlockList& blocks) {
 				const bool external = std::ranges::any_of(inst->Uses(), [](const Use& use) {
 					return use.user->Parent() == nullptr;
 				});
-				if (IsLaneLocal(op) && !external) {
+				if (IsLaneLocalOp(op) && !external) {
 					const auto found = demands.find(&*inst);
 					if (found == demands.end() || !found->second.reached) {
 						continue;
