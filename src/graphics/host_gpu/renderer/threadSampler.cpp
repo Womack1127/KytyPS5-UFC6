@@ -1,5 +1,7 @@
 #include "graphics/host_gpu/renderer/threadSampler.h"
 
+#include "graphics/host_gpu/renderer/coreRank.h"
+
 #include "common/common.h"
 #include "common/switches.h"
 
@@ -1188,27 +1190,32 @@ void KeepOthersOffReservedCores(const std::vector<ULONG>& allowed) {
 
 } // namespace
 
-uint32_t PhysicalCoreCount() {
+static std::vector<LogicalProcessor> LogicalProcessors(std::span<const uint8_t> cpu_sets) {
+	std::vector<LogicalProcessor> processors;
+	for (size_t offset = 0; offset < cpu_sets.size();) {
+		const auto* info =
+		    reinterpret_cast<const SYSTEM_CPU_SET_INFORMATION*>(cpu_sets.data() + offset);
+		if (info->Type == CpuSetInformation) {
+			processors.push_back({info->CpuSet.Group, info->CpuSet.CoreIndex,
+			                      info->CpuSet.EfficiencyClass, info->CpuSet.Id});
+		}
+		offset += info->Size;
+	}
+	return processors;
+}
+
+HostCores CountHostCores() {
 	ULONG size = 0;
 	GetSystemCpuSetInformation(nullptr, 0, &size, GetCurrentProcess(), 0);
 	std::vector<uint8_t> buffer(size);
 	if (size == 0 ||
 	    !GetSystemCpuSetInformation(reinterpret_cast<PSYSTEM_CPU_SET_INFORMATION>(buffer.data()),
 	                                size, &size, GetCurrentProcess(), 0)) {
-		return 0;
+		return {};
 	}
-	std::vector<std::pair<WORD, uint32_t>> cores; // group, CoreIndex (siblings share it).
-	for (ULONG offset = 0; offset < size;) {
-		const auto* info = reinterpret_cast<const SYSTEM_CPU_SET_INFORMATION*>(buffer.data() + offset);
-		if (info->Type == CpuSetInformation) {
-			const std::pair<WORD, uint32_t> key {info->CpuSet.Group, info->CpuSet.CoreIndex};
-			if (std::ranges::find(cores, key) == cores.end()) {
-				cores.push_back(key);
-			}
-		}
-		offset += info->Size;
-	}
-	return static_cast<uint32_t>(cores.size());
+	const auto cores = RankCores(LogicalProcessors({buffer.data(), size}));
+	return cores.empty() ? HostCores {}
+	                     : HostCores {static_cast<uint32_t>(cores.size()), FastCoreCount(cores)};
 }
 
 // KYTY_GPU_CORE=<physical core>: the calling thread gets that core to itself. The process's other
@@ -1230,39 +1237,28 @@ void ReserveCoreForCurrentThread(const char* value, const char* label) {
 	                                size, &size, GetCurrentProcess(), 0)) {
 		return;
 	}
-	// Logical processors of one core share its CoreIndex.
-	std::vector<std::pair<uint32_t, ULONG>> sets; // CoreIndex, Id.
-	std::vector<uint32_t>                   cores;
-	for (ULONG offset = 0; offset < size;) {
-		const auto* info = reinterpret_cast<const SYSTEM_CPU_SET_INFORMATION*>(buffer.data() + offset);
-		if (info->Type == CpuSetInformation) {
-			sets.emplace_back(info->CpuSet.CoreIndex, info->CpuSet.Id);
-			if (std::ranges::find(cores, uint32_t {info->CpuSet.CoreIndex}) == cores.end()) {
-				cores.push_back(info->CpuSet.CoreIndex);
-			}
-		}
-		offset += info->Size;
-	}
-	std::ranges::sort(cores);
+	const auto processors = LogicalProcessors({buffer.data(), size});
+	const auto cores      = RankCores(processors);
 	if (core >= cores.size()) {
 		return;
 	}
-	static std::mutex            reserved_mutex;
-	static std::vector<uint32_t> reserved; // CoreIndex values of reserved cores.
-	std::scoped_lock             lock {reserved_mutex};
-	if (std::ranges::find(reserved, cores[core]) != reserved.end()) {
+	const auto key = [](const auto& entry) { return std::pair(entry.group, entry.core); };
+	static std::mutex                                 reserved_mutex;
+	static std::vector<std::pair<uint32_t, uint32_t>> reserved; // Group and core of reserved cores.
+	std::scoped_lock                                  lock {reserved_mutex};
+	if (std::ranges::find(reserved, key(cores[core])) != reserved.end()) {
 		std::printf("%s-core: core %u is already reserved, not taken\n", label, core);
 		std::fflush(stdout);
 		return;
 	}
-	reserved.push_back(cores[core]);
+	reserved.push_back(key(cores[core]));
 	std::vector<ULONG> others;
 	std::vector<ULONG> own;
-	for (const auto& [core_index, id]: sets) {
-		if (core_index == cores[core]) {
-			own.push_back(id);
-		} else if (std::ranges::find(reserved, core_index) == reserved.end()) {
-			others.push_back(id);
+	for (const auto& processor: processors) {
+		if (key(processor) == key(cores[core])) {
+			own.push_back(processor.id);
+		} else if (std::ranges::find(reserved, key(processor)) == reserved.end()) {
+			others.push_back(processor.id);
 		}
 	}
 	if (own.empty() || others.empty()) {
@@ -1276,9 +1272,10 @@ void ReserveCoreForCurrentThread(const char* value, const char* label) {
 	// process to below normal (HIGHEST = 8), and the launcher's GUI thread (normal + boost = 10) then held
 	// this core for whole 60 ms quanta while the thread waited, unable to run elsewhere (2026-12-11 trace).
 	SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
-	std::printf("%s-core: core %u reserved (cpu set %lu of %zu, others %zu) process=%d thread=%d\n",
-	            label, core, own.front(), own.size(), others.size(), process_ok ? 1 : 0,
-	            thread_ok ? 1 : 0);
+	std::printf("%s-core: core %u reserved (cpu set %lu of %zu, others %zu, class %u) process=%d "
+	            "thread=%d\n",
+	            label, core, own.front(), own.size(), others.size(), cores[core].efficiency,
+	            process_ok ? 1 : 0, thread_ok ? 1 : 0);
 	std::fflush(stdout);
 	if (thread_ok && GetCoreGuardMode() != CoreGuardMode::Off) {
 		MaybeStartCoreGuard(buffer.data(), size, own.front(), core, label);
@@ -1386,7 +1383,7 @@ namespace Libs::Graphics {
 
 void StartThreadSampler(const char* /*name*/) {}
 void StartThreadDumper() {}
-uint32_t PhysicalCoreCount() { return 0; }
+HostCores CountHostCores() { return {}; }
 void ReserveCoreForCurrentThread(const char* /*value*/, const char* /*label*/) {}
 void CoreGuardNoteWindowFocus(bool /*focused*/) noexcept {}
 void CoreGuardNoteFrame() noexcept {}

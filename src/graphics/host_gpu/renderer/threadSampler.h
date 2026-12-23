@@ -5,8 +5,13 @@
 
 namespace Libs::Graphics {
 
-// Number of physical cores (distinct CoreIndex per processor group) of the CPU, 0 when unknown.
-uint32_t PhysicalCoreCount();
+// Physical cores of the CPU, and how many of them are of its fastest kind (all of them, except on CPUs
+// with efficiency cores). Both 0 when unknown.
+struct HostCores {
+	uint32_t all  = 0;
+	uint32_t fast = 0;
+};
+HostCores CountHostCores();
 
 // Debugging aid (Windows): with KYTY_DEBUG_SAMPLE_GPU=<period in microseconds> (values below 100
 // select 500), a helper thread samples the calling thread's call stack and writes each 10-second
@@ -15,7 +20,8 @@ uint32_t PhysicalCoreCount();
 // registers and the top of its stack are copied. Call it from the thread to sample.
 void StartThreadSampler(const char* name);
 
-// KYTY_GPU_CORE=<physical core>: gives the calling thread that core to itself (Windows). Other
+// KYTY_GPU_CORE=<physical core>: gives the calling thread that core to itself (Windows). The number
+// counts the fast cores first (RankCores). Other
 // threads pass their own variable (KYTY_SPEC_CORE, KYTY_SUBMIT_CORE) and log label.
 // `value`: the switch's text (KYTY_GETENV("KYTY_GPU_CORE") etc.; the share build needs the name there).
 void ReserveCoreForCurrentThread(const char* value, const char* label);

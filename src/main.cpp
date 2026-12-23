@@ -16,6 +16,7 @@ void Probe(const char* tag); // graphics/host_gpu/renderer/dlss.h (a test, KYTY_
 } // namespace Libs::Graphics::Dlss
 #include "emulator.h"
 #include "graphics/host_gpu/renderer/pipeline/shaderBench.h"
+#include "graphics/host_gpu/renderer/coreRank.h"
 #include "graphics/host_gpu/renderer/threadSampler.h"
 #include "kytyGitVersion.h"
 #include "loader/gamePatch.h"
@@ -409,19 +410,25 @@ static void ApplyTitleProfile(RunOptions& options, const std::string& title_id) 
 		// Two reserved physical cores leave too little on a CPU with fewer than 6 physical cores
 		// (i3-12100F: 2 of 4 left for the game threads, shader compiles and Windows), so the
 		// defaults are not set there. Values the user set himself still apply.
-		const uint32_t physical_cores = Libs::Graphics::PhysicalCoreCount();
-		if (physical_cores != 0 && physical_cores < 6) {
-			::printf("core reserve: %u physical cores, reserved cores off (needs 6+)\n", physical_cores);
-			::fflush(stdout);
-		} else {
+		// Efficiency cores do not count as much: on a 4+4 CPU (i5-12450H) three reserved cores left the
+		// game one fast core.
+		const auto host_cores = Libs::Graphics::CountHostCores();
+		const auto core_plan  = Libs::Graphics::PlanReservedCores(host_cores.all, host_cores.fast);
+		::printf("core reserve: %u physical cores, %u fast: gpu=%d spec=%d worker=%d\n", host_cores.all,
+		         host_cores.fast, core_plan.gpu ? 1 : 0, core_plan.speculator ? 1 : 0,
+		         core_plan.worker ? 1 : 0);
+		::fflush(stdout);
+		if (core_plan.gpu) {
 			KYTY_SET_DEFAULT_SWITCH("KYTY_GPU_CORE", "1");
-			KYTY_SET_DEFAULT_SWITCH("KYTY_SPEC_CORE", "2");
+			if (core_plan.speculator) {
+				KYTY_SET_DEFAULT_SWITCH("KYTY_SPEC_CORE", "2");
+			}
 			// The multi-thread draw worker (KYTY_FORK_DRAWS) gets a third core only where 5 stay for the game.
 			// 1.3.5 (6+ cores): a second draw worker (no core of its own, 25% of each run per worker). Live
 			// 2026-12-19, PGO, 8 cores, 4 rounds: 58.1 -> 59.0 fps, p95 19.3 -> 18.7 ms, 1% low 39.9 -> 41.1, mismatch 0.
 			KYTY_SET_DEFAULT_SWITCH("KYTY_FORK_WORKERS", "2");
 			KYTY_SET_DEFAULT_SWITCH("KYTY_FORK_WORKER_PERCENT", "25");
-			if (physical_cores >= 8) {
+			if (core_plan.worker) {
 				KYTY_SET_DEFAULT_SWITCH("KYTY_FORK_CORE", "3");
 			}
 		}
