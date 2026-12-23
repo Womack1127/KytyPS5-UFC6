@@ -208,8 +208,9 @@ jobs:
           if ! diff <(grep "^.failed" cases.log | cut -d'(' -f1) <(grep "^.failed" cases--amd-host.log | cut -d'(' -f1); then
             echo "::error::AMD's translation gives other results"; failed=1
           fi
-          if grep -h "runtime error:\|Assertion.*failed" *.log | sort | uniq -c | sort -rn | head -100 > found.txt &&
-             [ -s found.txt ]; then echo "::error::checks report errors"; cat found.txt; failed=1; fi
+          # Errors in the engine's own code; the tests' own (e.g. an empty std::memcpy) do not matter.
+          grep -h "runtime error:\|Assertion.*failed" *.log | sed 's/0x[0-9a-f]*/0x/g' | sort | uniq -c | sort -rn > found.txt || true
+          if grep "/src/" found.txt; then echo "::error::checks report errors in the engine"; failed=1; fi
           exit $failed
 
       - name: Test

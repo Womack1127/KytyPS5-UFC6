@@ -4933,7 +4933,9 @@ bool RecordPlannedBindings(vk::CommandBuffer buffer, vk::Device device,
 			const auto& plan  = *plans[s];
 			const auto& stage = *stages[s];
 			const auto  bytes = plan.writes.size() * sizeof(RecordedWrite);
-			std::memcpy(writes, plan.writes.data(), bytes);
+			if (bytes != 0) {
+				std::memcpy(writes, plan.writes.data(), bytes);
+			}
 			writes += bytes;
 			infos = fill_stage_infos(plan, stage, infos);
 		}
