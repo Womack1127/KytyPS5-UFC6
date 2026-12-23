@@ -189,6 +189,9 @@ jobs:
             image-atomic64 image-cmpswap image-gather-lod
         run: |
           failed=0
+          # The runner would write a crash dump of the whole guest memory for every case that fails.
+          sudo sysctl -q kernel.core_pattern=core
+          ulimit -c 0
           cd _Build/tests
           for group in $CHECKS; do
             if timeout 60 ./shader_recompiler_compute_tests --$group-only > "$group.log" 2>&1; then echo "$group ok"
