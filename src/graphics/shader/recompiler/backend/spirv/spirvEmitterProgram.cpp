@@ -1291,6 +1291,21 @@ uint32_t ValueEmitContext::Ballot(IR::Value predicate) {
 }
 
 uint32_t ValueEmitContext::FirstLane(uint32_t ballot) {
+	const auto lane = FirstActiveLane(ballot);
+	if (!state.amd_host) {
+		return lane;
+	}
+	const auto word = [&](uint32_t index) {
+		const auto bits = state.builder.AllocateId();
+		state.builder.AddFunction(spv::OpCompositeExtract, TypeU32(state), bits, ballot, index);
+		return bits;
+	};
+	const auto active = Binary(state, spv::OpINotEqual, TypeBool(state),
+	                           EmitOrU32(state, word(0), word(1)), ConstantU32(state, 0));
+	return Select(state, TypeU32(state), active, lane, ConstantU32(state, 0));
+}
+
+uint32_t ValueEmitContext::FirstActiveLane(uint32_t ballot) {
 	if (other_half == nullptr && WaveHalvesInHostSubgroup(state)) {
 		const auto first = state.builder.AllocateId();
 		state.builder.AddFunction(spv::OpExtInst, TypeU32(state), first, GlslStd450(state),

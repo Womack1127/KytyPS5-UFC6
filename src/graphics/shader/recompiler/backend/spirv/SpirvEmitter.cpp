@@ -541,7 +541,7 @@ Emitter::SpirvRequirements Emitter::AnalyzeProgramRequirements(const IR::Program
 }
 
 std::vector<uint32_t> EmitProgram(const IR::Program& program, ShaderStageInputInfo input_info,
-                                  bool relaxed_float) {
+                                  EmitOptions emit_options) {
 	using namespace Emitter;
 
 	if (program.stage != ShaderType::Compute && program.stage != ShaderType::Vertex &&
@@ -558,7 +558,8 @@ std::vector<uint32_t> EmitProgram(const IR::Program& program, ShaderStageInputIn
 	                                   input_info.compute != nullptr && input_info.compute->lds_storage);
 	IR::ValidateProgram(program, true);
 	EmitterState state(program, input_info);
-	state.relaxed_float = relaxed_float;
+	state.relaxed_float = emit_options.relaxed_float;
+	state.amd_host      = emit_options.amd_host;
 	const auto* workgroup = ShaderWorkgroupInput(program.stage, input_info);
 	const bool narrow_host =
 	    workgroup != nullptr && program.wave_size == 64u && workgroup->host_subgroup_size == 32u;
@@ -875,7 +876,8 @@ std::vector<uint32_t> EmitProgram(const IR::Program& program, ShaderStageInputIn
 		std::unordered_set<const IR::Block*> sync_blocks;
 		{
 			EmitterState probe(program, input_info);
-			probe.relaxed_float    = relaxed_float;
+			probe.relaxed_float    = emit_options.relaxed_float;
+			probe.amd_host         = emit_options.amd_host;
 			probe.split_wave       = true;
 			probe.lane_count       = 1;
 			// The probe places every barrier the final emission will: waterfall reads follow the

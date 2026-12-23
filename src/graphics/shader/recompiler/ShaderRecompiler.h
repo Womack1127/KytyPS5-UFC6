@@ -72,6 +72,11 @@ void SetTableMode(bool enabled);
 void SetNativeFloat16(bool enabled);
 [[nodiscard]] bool NativeFloat16();
 
+// The device is an AMD card (see Spirv::EmitOptions::amd_host). Set before any compile;
+// KYTY_AMD_SHADERS=0 keeps the exact translation there too.
+void SetAmdHost(bool enabled);
+[[nodiscard]] bool AmdHost();
+
 // Whether the device has VK_KHR_fragment_shader_barycentric (Radeon RX 5000 does not). Set before
 // any compile; without it, compiling a pixel shader that needs it prints a warning once.
 void SetFragmentBarycentric(bool enabled);

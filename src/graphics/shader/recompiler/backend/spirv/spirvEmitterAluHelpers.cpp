@@ -198,7 +198,7 @@ uint32_t EmitMinMaxF32Value(EmitterState& state, uint32_t lhs, uint32_t rhs, boo
 	const auto native = state.builder.AllocateId();
 	state.builder.AddFunction(spv::OpExtInst, TypeF32(state), native, GlslStd450(state),
 	                          max_value ? GLSLstd450NMax : GLSLstd450NMin, lhs, rhs);
-	if (state.relaxed_float) {
+	if (state.relaxed_float || state.amd_host) {
 		return native;
 	}
 	const auto lhs_bits  = EmitBitcastF32ToU32(state, lhs);

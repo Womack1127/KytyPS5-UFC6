@@ -687,6 +687,18 @@ bool NativeFloat16() {
 	return allowed && g_native_float16.load(std::memory_order_relaxed);
 }
 
+static std::atomic<bool> g_amd_host {false};
+
+void SetAmdHost(bool enabled) {
+	const char* text = KYTY_GETENV("KYTY_AMD_SHADERS");
+	g_amd_host.store(enabled && (text == nullptr || std::strcmp(text, "0") != 0),
+	                 std::memory_order_relaxed);
+}
+
+bool AmdHost() {
+	return g_amd_host.load(std::memory_order_relaxed);
+}
+
 static std::atomic<bool> g_fragment_barycentric {true};
 
 void SetFragmentBarycentric(bool enabled) {
@@ -1209,9 +1221,11 @@ CompileResult CompileProgram(TranslateResult translated, const CompileOptions& o
 	                               .count()));
 	const bool replaced = ApplyShaderReplacement(ir, options.input_info, spirv);
 	if (!replaced) {
-		if (RelaxedFloat(ir.shader_hash, ir.stage)) {
+		const Spirv::EmitOptions emit_options {.relaxed_float = RelaxedFloat(ir.shader_hash, ir.stage),
+		                                       .amd_host      = AmdHost()};
+		if (emit_options.relaxed_float || emit_options.amd_host) {
 			// Only now: the lookup above goes by the exact translation.
-			spirv = Spirv::EmitProgram(ir, options.input_info, true);
+			spirv = Spirv::EmitProgram(ir, options.input_info, emit_options);
 		}
 		RunLightweightSpirvOpt(spirv, GetSpirvOptMode());
 	}

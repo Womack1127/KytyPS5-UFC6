@@ -1333,6 +1333,8 @@ void CheckLeastRecentlyUsedCacheOrdering() {
 bool g_hardware_buffer_bounds_requested = false;
 // --native-fp16: the device enables shaderFloat16 and the recompiler emits packed FP16 arithmetic
 // natively (ShaderRecompiler::SetNativeFloat16).
+// --amd-host: the translation AMD cards get (Spirv::EmitOptions::amd_host).
+bool g_amd_host_requested = false;
 bool g_native_float16_requested = false;
 
 // Payload calls (ReserveRecordedCall/CommitRecordedCall) run on the stream's consumer in order
@@ -1831,8 +1833,8 @@ CompiledShader CompileCase(const TestCase &test, u32 host_subgroup_size = 64) {
                 !result.program.bindings.UsesPushData() &&
                 shader_data != nullptr,
             "oversized shader data did not use its storage fallback");
-    result.spirv = ShaderRecompiler::Spirv::EmitProgram(result.program,
-                                                        options.input_info);
+    result.spirv = ShaderRecompiler::Spirv::EmitProgram(
+        result.program, options.input_info, {.amd_host = g_amd_host_requested});
   }
   Require(test.name, "SPIR-V emit", !result.spirv.empty(),
           "recompiler returned empty SPIR-V");
@@ -41559,6 +41561,12 @@ int main(int argc, char **argv) {
   CheckAttachmentFeedbackPipelineKeys();
   if (argc >= 2 && std::strcmp(argv[1], "--native-fp16") == 0) {
     g_native_float16_requested = true;
+    argv[1] = argv[0];
+    ++argv;
+    --argc;
+  }
+  if (argc >= 2 && std::strcmp(argv[1], "--amd-host") == 0) {
+    g_amd_host_requested = true;
     argv[1] = argv[0];
     ++argv;
     --argc;

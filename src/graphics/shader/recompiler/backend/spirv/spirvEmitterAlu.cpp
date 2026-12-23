@@ -221,7 +221,8 @@ uint32_t EmitFPMedTri32(ValueEmitContext& ctx, const IR::Inst& inst) {
 	const auto a     = ctx.Arg(inst, 0);
 	const auto b     = ctx.Arg(inst, 1);
 	const auto c     = ctx.Arg(inst, 2);
-	if (state.relaxed_float) {
+	// With the guest's own min and max (amd_host) these give its results exactly, NaNs included.
+	if (state.relaxed_float || state.amd_host) {
 		// Between two constants: a clamp. A NaN value gives the lower one, as the guest's minimum
 		// of the other two does.
 		for (size_t value = 0; value < 3; value++) {
@@ -390,6 +391,9 @@ uint32_t MinMaxF16x2Value(EmitterState& state, uint32_t lhs, uint32_t rhs, bool 
 	const auto native = state.builder.AllocateId();
 	state.builder.AddFunction(spv::OpExtInst, f16x2, native, GlslStd450(state),
 	                          max_value ? GLSLstd450NMax : GLSLstd450NMin, lhs, rhs);
+	if (state.amd_host) {
+		return native;
+	}
 	const auto zero      = AsF16x2(state, ConstantU32(state, 0));
 	const auto both_zero = Binary(state, spv::OpLogicalAnd, bool2,
 	                              Binary(state, spv::OpFOrdEqual, bool2, lhs, zero),
@@ -472,7 +476,7 @@ uint32_t EmitFPSaturateF16x2(EmitterState& state, uint32_t value) {
 
 uint32_t EmitFPSaturate32(EmitterState& state, uint32_t arg0) {
 	const auto zero = ConstantF32(state, 0);
-	if (state.relaxed_float) {
+	if (state.relaxed_float || state.amd_host) {
 		// NClamp gives 0 for NaN.
 		return EmitExt(state, TypeF32(state), GLSLstd450NClamp,
 		               {arg0, zero, ConstantF32(state, 0x3f800000u)});

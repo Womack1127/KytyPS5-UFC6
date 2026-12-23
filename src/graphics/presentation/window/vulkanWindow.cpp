@@ -1167,6 +1167,8 @@ static vk::Device VulkanCreateDevice(GraphicContext& graphics, vk::SurfaceKHR su
 		features12.shaderFloat16 = VK_TRUE;
 	}
 	ShaderRecompiler::SetNativeFloat16(native_float16);
+	ShaderRecompiler::SetAmdHost(graphics.physical_device_properties.vendorID == 0x1002u);
+	printf("Vulkan shader min/max: %s\n", ShaderRecompiler::AmdHost() ? "AMD's own" : "exact steps");
 	// DenormFlushToZero for 32-bit floats needs the device to set it apart from the 16-bit
 	// DenormPreserve above (see ShaderRecompiler::DenormFlushF32).
 	{
