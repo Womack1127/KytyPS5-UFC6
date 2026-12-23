@@ -709,13 +709,15 @@ ImU32 ThermalColor(Common::ThermalPressure thermal) {
 	return NEUTRAL;
 }
 
-const char* PresentModeName(Config::PresentMode mode) {
+std::atomic<vk::PresentModeKHR> g_present_mode {vk::PresentModeKHR::eFifo};
+
+const char* PresentModeName(vk::PresentModeKHR mode) {
 	switch (mode) {
-		case Config::PresentMode::Fifo: return "FIFO";
-		case Config::PresentMode::Mailbox: return "Mailbox";
-		case Config::PresentMode::Immediate: return "Immediate";
+		case vk::PresentModeKHR::eFifo: return "FIFO";
+		case vk::PresentModeKHR::eMailbox: return "Mailbox";
+		case vk::PresentModeKHR::eImmediate: return "Immediate";
+		default: return "?";
 	}
-	return "?";
 }
 
 double Rate(const Snapshot& shown, Counter counter) {
@@ -891,7 +893,7 @@ void DrawFramesAndCpu(const Snapshot& shown, vk::Extent2D extent) {
 		                        ? Fmt("%ux%u", shown.guest_width, shown.guest_height)
 		                        : std::string("n/a"));
 		Row("Window", Fmt("%ux%u  %s  %u Hz", extent.width, extent.height,
-		                       PresentModeName(Config::GetPresentMode()),
+		                       PresentModeName(g_present_mode.load(std::memory_order_relaxed)),
 		                       Config::GetVblankFrequency()));
 		Row("Flips", Fmt("%.0f/s requested", Rate(shown, Counter::FlipsRequested)));
 		const auto rejected = Rate(shown, Counter::FlipsRejected);
@@ -1461,6 +1463,10 @@ void PerformanceOverlayRecordFlip(uint32_t guest_width, uint32_t guest_height) n
 	frames.guest_width  = guest_width;
 	frames.guest_height = guest_height;
 	frames.flips++;
+}
+
+void PerformanceOverlaySetPresentMode(vk::PresentModeKHR mode) noexcept {
+	g_present_mode.store(mode, std::memory_order_relaxed);
 }
 
 bool PerformanceOverlayEnabled() noexcept {

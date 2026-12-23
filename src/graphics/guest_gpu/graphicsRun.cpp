@@ -573,7 +573,9 @@ static std::atomic<uint64_t> g_timestamp_anchor {0};
 // Debugging aid: KYTY_DEBUG_FRAME_LIMIT_MS=<ms> makes each flip wait until <ms> have passed since
 // the previous one, as a slow render thread would, to see how the game's timing copes with low
 // frame rates. With KYTY_DEBUG_FRAME_LIMIT_FILE=<path> it applies only while that file exists.
-static void DebugFrameLimit() {
+// Work recorded for this frame goes to the GPU before the wait, so the GPU finishes it meanwhile
+// instead of starting on it afterwards. KYTY_FRAME_LIMIT_SUBMIT=0 waits first, as before (A/B runs).
+static void DebugFrameLimit(CommandScheduler& scheduler) {
 	DebugFrameRepeatFlip();
 	DrawRepeatFlip();
 	DebugWatchTick();
@@ -604,6 +606,15 @@ static void DebugFrameLimit() {
 		// Sleep up to the last millisecond and spin the rest: a late wake-up would otherwise cost
 		// a few percent of the frame rate.
 		const auto target = last + step;
+		static const bool submit_first = [] {
+			const char* value = KYTY_GETENV("KYTY_FRAME_LIMIT_SUBMIT");
+			return value == nullptr || std::strcmp(value, "0") != 0;
+		}();
+		// Not worth an extra submission when the wait is short.
+		if (submit_first &&
+		    target - std::chrono::steady_clock::now() > std::chrono::milliseconds(1)) {
+			scheduler.Flush();
+		}
 		std::this_thread::sleep_until(target - std::chrono::milliseconds(1));
 		while (std::chrono::steady_clock::now() < target) {
 			_mm_pause();
@@ -4474,7 +4485,7 @@ void CommandProcessor::TriggerEvent(uint32_t event_type, uint32_t event_index,
 
 void CommandProcessor::Flip() {
 	DrainSplitBackend();
-	DebugFrameLimit();
+	DebugFrameLimit(GetScheduler());
 	if (GraphicsRunDebugDumpEnabled()) {
 		LOGF("CommandProcessor::Flip()\n");
 	}
@@ -4495,7 +4506,7 @@ void CommandProcessor::Flip() {
 
 void CommandProcessor::Flip(void* dst_gpu_addr, uint32_t value) {
 	DrainSplitBackend();
-	DebugFrameLimit();
+	DebugFrameLimit(GetScheduler());
 	auto& command = CurrentBuffer();
 
 	if (GraphicsRunDebugDumpEnabled()) {
@@ -4520,7 +4531,7 @@ void CommandProcessor::Flip(void* dst_gpu_addr, uint32_t value) {
 void CommandProcessor::FlipWithInterrupt(uint32_t eop_event_type, uint32_t cache_action,
                                          void* dst_gpu_addr, uint32_t value) {
 	DrainSplitBackend();
-	DebugFrameLimit();
+	DebugFrameLimit(GetScheduler());
 	auto& command = CurrentBuffer();
 
 	if (GraphicsRunDebugDumpEnabled()) {

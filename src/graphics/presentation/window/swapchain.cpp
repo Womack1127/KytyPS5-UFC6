@@ -32,6 +32,7 @@
 #include <array>
 #include <atomic>
 #include <bit>
+#include <chrono>
 #include <cinttypes>
 #include <cstdio>
 #include <cstring>
@@ -756,6 +757,7 @@ public:
 
 private:
 	vk::SurfaceFormatKHR SelectFormat();
+	[[nodiscard]] bool SuboptimalNeedsRecreate();
 	void Destroy();
 	void DrawOverlay(vk::CommandBuffer command, const Presenter::Layer& layer, vk::Rect2D target,
 	                 vk::ImageView target_view, vk::AttachmentLoadOp load_op);
@@ -797,6 +799,7 @@ private:
 	vk::Rect2D                     m_fg_target_rect {};
 	uint32_t                       m_image_index         = static_cast<uint32_t>(-1);
 	uint32_t                       m_frame_index         = 0;
+	std::chrono::steady_clock::time_point m_last_suboptimal {};
 };
 
 struct Presenter::Impl {
@@ -990,6 +993,7 @@ void Swapchain::Create() {
 	}
 	std::printf("present mode: %s (offered:%s)\n", vk::to_string(create_info.presentMode).c_str(), offered.c_str());
 	std::fflush(stdout);
+	PerformanceOverlaySetPresentMode(create_info.presentMode);
 	create_info.clipped = VK_TRUE;
 	m_fg_active          = false;
 	m_dlssg_active       = false;
@@ -1162,6 +1166,26 @@ bool Swapchain::NeedsResize() const {
 	       m_window_extent.height != m_window.graphic_ctx.screen_height;
 }
 
+// "Suboptimal" still shows the picture. A rebuild (a visible hitch) helps when the window changed size, or
+// when something else changed once (HDR, the screen). Some drivers keep answering it after the rebuild:
+// rebuilding on every frame would then stutter for good, so repeated answers for the same size are left alone.
+bool Swapchain::SuboptimalNeedsRecreate() {
+	vk::SurfaceCapabilitiesKHR capabilities {};
+	if (m_window.graphic_ctx.physical_device.getSurfaceCapabilitiesKHR(
+	        m_window.surface, &capabilities) != vk::Result::eSuccess) {
+		return true;
+	}
+	const auto now    = std::chrono::steady_clock::now();
+	const bool repeat = m_last_suboptimal != std::chrono::steady_clock::time_point {} &&
+	                    now - m_last_suboptimal < std::chrono::seconds(5);
+	m_last_suboptimal = now;
+	if (capabilities.currentExtent.width != std::numeric_limits<uint32_t>::max() &&
+	    capabilities.currentExtent != m_extent) {
+		return true;
+	}
+	return !repeat;
+}
+
 Swapchain::Status Swapchain::AcquireNextImage(CommandScheduler& scheduler) {
 	EXIT_IF(m_handle == nullptr || m_frame_index >= m_image_acquired.size());
 	// Repeated frames can wrap the semaphore ring without acquiring a new source frame.
@@ -1184,8 +1208,11 @@ Swapchain::Status Swapchain::AcquireNextImage(CommandScheduler& scheduler) {
 			LOGF("vkAcquireNextImageKHR returned vk::Result::eNotReady\n");
 			return Status::Recreate;
 		case vk::Result::eSuboptimalKHR:
-			LOGF("vkAcquireNextImageKHR returned vk::Result::eSuboptimalKHR\n");
-			return Status::Recreate;
+			if (SuboptimalNeedsRecreate()) {
+				LOGF("vkAcquireNextImageKHR returned vk::Result::eSuboptimalKHR\n");
+				return Status::Recreate;
+			}
+			break;
 		case vk::Result::eErrorOutOfDateKHR:
 			LOGF("vkAcquireNextImageKHR returned vk::Result::eErrorOutOfDateKHR\n");
 			return Status::Recreate;
@@ -1818,8 +1845,11 @@ Swapchain::Status Swapchain::Present(bool new_frame) {
 	switch (result) {
 		case vk::Result::eSuccess: break;
 		case vk::Result::eSuboptimalKHR:
-			LOGF("vkQueuePresentKHR returned vk::Result::eSuboptimalKHR\n");
-			return Status::Recreate;
+			if (SuboptimalNeedsRecreate()) {
+				LOGF("vkQueuePresentKHR returned vk::Result::eSuboptimalKHR\n");
+				return Status::Recreate;
+			}
+			break;
 		case vk::Result::eErrorOutOfDateKHR:
 			LOGF("vkQueuePresentKHR returned vk::Result::eErrorOutOfDateKHR\n");
 			return Status::Recreate;

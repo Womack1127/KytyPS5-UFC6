@@ -36,6 +36,10 @@ void PerformanceOverlayRecordPssr(PssrUpscaler upscaler, UpscaleQuality quality,
                                   uint32_t render_height, uint32_t output_width,
                                   uint32_t output_height) noexcept;
 
+// The present mode the swapchain really got: it can differ from the one asked for (Mailbox becomes
+// Fifo on AMD's driver, or when the driver does not offer it).
+void PerformanceOverlaySetPresentMode(vk::PresentModeKHR mode) noexcept;
+
 [[nodiscard]] bool PerformanceOverlayEnabled() noexcept;
 void               TogglePerformanceOverlay() noexcept;
 // Switches between the compact and the detailed panel, showing the panel if it was hidden.

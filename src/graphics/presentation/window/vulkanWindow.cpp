@@ -196,6 +196,8 @@ static void VulkanFindPhysicalDevice(vk::Instance instance, vk::SurfaceKHR surfa
 
 	vk::PhysicalDevice  best_device       = nullptr;
 	uint32_t            best_queue_family = static_cast<uint32_t>(-1);
+	bool                best_discrete     = false;
+	vk::DeviceSize      best_memory       = 0;
 	SurfaceCapabilities best_capabilities;
 
 	for (const auto& device: devices) {
@@ -286,7 +288,11 @@ static void VulkanFindPhysicalDevice(vk::Instance instance, vk::SurfaceKHR surfa
 #endif
 #if !defined(__APPLE__)
 		check_feature(device_features2.features.depthClamp, "depthClamp");
-		check_feature(fragment_barycentric.fragmentShaderBarycentric, "fragmentShaderBarycentric");
+		// Optional: Radeon RX 5000 cards do not have it. Only pixel shaders that read barycentrics or
+		// raw vertex values need it; WindowContext::CreateVulkan turns it on when the card has it.
+		if (fragment_barycentric.fragmentShaderBarycentric != VK_TRUE) {
+			LOGF("fragmentShaderBarycentric is not supported\n");
+		}
 #endif
 
 		check_feature(features12.samplerMirrorClampToEdge, "samplerMirrorClampToEdge",
@@ -415,8 +421,22 @@ static void VulkanFindPhysicalDevice(vk::Instance instance, vk::SurfaceKHR surfa
 			continue;
 		}
 
-		if (best_device == nullptr ||
-		    device_properties.deviceType == vk::PhysicalDeviceType::eDiscreteGpu) {
+		// A graphics card before any built-in graphics, and of two cards the one with more video
+		// memory (as the launcher's "Auto for my PC" picks); --gpu chooses by hand.
+		const bool discrete = device_properties.deviceType == vk::PhysicalDeviceType::eDiscreteGpu;
+		vk::DeviceSize memory = 0;
+		if (discrete) {
+			vk::PhysicalDeviceMemoryProperties memory_properties {};
+			device.getMemoryProperties(&memory_properties);
+			for (uint32_t heap = 0; heap < memory_properties.memoryHeapCount; heap++) {
+				if (memory_properties.memoryHeaps[heap].flags & vk::MemoryHeapFlagBits::eDeviceLocal) {
+					memory = std::max(memory, memory_properties.memoryHeaps[heap].size);
+				}
+			}
+		}
+		if (best_device == nullptr || (discrete && (!best_discrete || memory > best_memory))) {
+			best_discrete     = discrete;
+			best_memory       = memory;
 			best_device       = device;
 			best_queue_family = queue_family;
 			best_capabilities = std::move(candidate_capabilities);
@@ -800,6 +820,15 @@ static vk::Device VulkanCreateDevice(GraphicContext& graphics, vk::SurfaceKHR su
 	supported_features12.pNext = workgroup_layout_extension ? &supported_workgroup_layout : nullptr;
 	vk::PhysicalDeviceVulkan13Features supported_features13 {};
 	supported_features13.pNext = &supported_features12;
+#if !defined(__APPLE__)
+	const bool barycentric_extension =
+	    HasExtension(device_extensions, VK_KHR_FRAGMENT_SHADER_BARYCENTRIC_EXTENSION_NAME);
+	vk::PhysicalDeviceFragmentShaderBarycentricFeaturesKHR supported_barycentric {};
+	if (barycentric_extension) {
+		supported_barycentric.pNext = supported_features13.pNext;
+		supported_features13.pNext  = &supported_barycentric;
+	}
+#endif
 
 	const auto robustness2_ext_enabled =
 	    HasExtension(device_extensions, VK_EXT_ROBUSTNESS_2_EXTENSION_NAME);
@@ -1156,14 +1185,23 @@ static vk::Device VulkanCreateDevice(GraphicContext& graphics, vk::SurfaceKHR su
 	// }
 
 	vk::PhysicalDeviceRobustness2FeaturesEXT robustness2 {};
-#if defined(__APPLE__)
-	robustness2.pNext = &features12;
-#else
+	void*                                    features12_chain = &features12;
+#if !defined(__APPLE__)
+	const bool fragment_barycentric_enabled =
+	    barycentric_extension && supported_barycentric.fragmentShaderBarycentric == VK_TRUE;
 	vk::PhysicalDeviceFragmentShaderBarycentricFeaturesKHR fragment_barycentric {};
-	fragment_barycentric.pNext                     = &features12;
-	fragment_barycentric.fragmentShaderBarycentric = VK_TRUE;
-	robustness2.pNext                              = &fragment_barycentric;
+	if (fragment_barycentric_enabled) {
+		fragment_barycentric.pNext                     = &features12;
+		fragment_barycentric.fragmentShaderBarycentric = VK_TRUE;
+		features12_chain                               = &fragment_barycentric;
+	} else {
+		std::printf("WARNING: this graphics card has no fragment shader barycentrics; pixel shaders "
+		            "that need them may draw wrong or fail\n");
+		std::fflush(stdout);
+	}
+	ShaderRecompiler::SetFragmentBarycentric(fragment_barycentric_enabled);
 #endif
+	robustness2.pNext = features12_chain;
 	if (robustness2_ext_enabled) {
 		robustness2.robustBufferAccess2 = supported_robustness2.robustBufferAccess2;
 		robustness2.robustImageAccess2  = supported_robustness2.robustImageAccess2;
@@ -1171,19 +1209,25 @@ static vk::Device VulkanCreateDevice(GraphicContext& graphics, vk::SurfaceKHR su
 	}
 
 	auto features13 = WindowContext::RequiredVulkan13Features();
-#if defined(__APPLE__)
-	features13.pNext = robustness2_ext_enabled ? static_cast<void*>(&robustness2)
-	                                           : static_cast<void*>(&features12);
-#else
-	features13.pNext = robustness2_ext_enabled ? static_cast<void*>(&robustness2)
-	                                           : static_cast<void*>(&fragment_barycentric);
-#endif
+	features13.pNext =
+	    robustness2_ext_enabled ? static_cast<void*>(&robustness2) : features12_chain;
 	features13.robustImageAccess   = supported_features13.robustImageAccess;
 	features13.pipelineCreationCacheControl = supported_features13.pipelineCreationCacheControl;
 	graphics.pipeline_creation_cache_control =
 	    supported_features13.pipelineCreationCacheControl == VK_TRUE;
 	features13.subgroupSizeControl =
 	    graphics.compute_subgroup_size_control_enabled ? VK_TRUE : VK_FALSE;
+	// The replacement shaders (KYTY_SHADER_REPLACE) declare 16-bit integers, the Vulkan memory
+	// model and demote. Using them without turning them on is undefined, whatever the card.
+	device_features.shaderInt16              = supported_features2.features.shaderInt16;
+	features12.vulkanMemoryModel             = supported_features12.vulkanMemoryModel;
+	features12.vulkanMemoryModelDeviceScope  = supported_features12.vulkanMemoryModelDeviceScope;
+	features13.shaderDemoteToHelperInvocation = supported_features13.shaderDemoteToHelperInvocation;
+	std::printf("Vulkan shader features: shaderInt16 %u vulkanMemoryModel %u "
+	            "shaderDemoteToHelperInvocation %u\n",
+	            static_cast<uint32_t>(device_features.shaderInt16),
+	            static_cast<uint32_t>(features12.vulkanMemoryModel),
+	            static_cast<uint32_t>(features13.shaderDemoteToHelperInvocation));
 	// AMD FSR (KYTY_FSR_DIR, only when AMD's runtime loaded): its backend picks FP16 and wave64
 	// shader variants from what the card supports, so the device enables those features when the
 	// card has them. The engine's own shaders do not change (ShaderRecompiler keeps its settings).
@@ -1193,13 +1237,15 @@ static vk::Device VulkanCreateDevice(GraphicContext& graphics, vk::SurfaceKHR su
 	// products, 8- and 16-bit buffer access. Only what the card supports; none of it is required.
 	if (amd_ffx_features) {
 		features12.shaderFloat16         = supported_features12.shaderFloat16 == VK_TRUE ? VK_TRUE : features12.shaderFloat16;
-		device_features.shaderInt16      = supported_features2.features.shaderInt16;
 		features13.subgroupSizeControl   = supported_features13.subgroupSizeControl == VK_TRUE ? VK_TRUE : features13.subgroupSizeControl;
 		features13.computeFullSubgroups  = supported_features13.computeFullSubgroups;
 		features12.shaderInt8            = supported_features12.shaderInt8;
 		features12.uniformAndStorageBuffer8BitAccess = supported_features12.uniformAndStorageBuffer8BitAccess;
 		features11.uniformAndStorageBuffer16BitAccess = supported_features11.uniformAndStorageBuffer16BitAccess;
 		features13.shaderIntegerDotProduct = supported_features13.shaderIntegerDotProduct;
+		// Some FSR 4 frame generation shaders declare variable pointers.
+		features11.variablePointersStorageBuffer = supported_features11.variablePointersStorageBuffer;
+		features11.variablePointers              = supported_features11.variablePointers;
 	}
 	if (fg_features) {
 		// Required by GL_EXT_shader_image_load_formatted in FSR 3.1 frame interpolation shaders
@@ -1863,7 +1909,6 @@ void WindowContext::CreateVulkan() {
 #else
 	device_extensions.push_back(VK_EXT_DEPTH_CLIP_ENABLE_EXTENSION_NAME);
 	device_extensions.push_back(VK_EXT_COLOR_WRITE_ENABLE_EXTENSION_NAME);
-	device_extensions.push_back(VK_KHR_FRAGMENT_SHADER_BARYCENTRIC_EXTENSION_NAME);
 #endif
 
 #ifdef KYTY_ENABLE_DEBUG_PRINTF
@@ -1950,6 +1995,11 @@ void WindowContext::CreateVulkan() {
 				fg_device_extensions.push_back(VK_EXT_HDR_METADATA_EXTENSION_NAME);
 			}
 		}
+#if !defined(__APPLE__)
+		if (HasExtension(available_extensions, VK_KHR_FRAGMENT_SHADER_BARYCENTRIC_EXTENSION_NAME)) {
+			device_extensions.push_back(VK_KHR_FRAGMENT_SHADER_BARYCENTRIC_EXTENSION_NAME);
+		}
+#endif
 		if (HasExtension(available_extensions, VK_EXT_MEMORY_BUDGET_EXTENSION_NAME)) {
 			device_extensions.push_back(VK_EXT_MEMORY_BUDGET_EXTENSION_NAME);
 			graphic_ctx.memory_budget_ext_enabled = true;

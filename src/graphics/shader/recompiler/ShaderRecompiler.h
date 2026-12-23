@@ -72,6 +72,11 @@ void SetTableMode(bool enabled);
 void SetNativeFloat16(bool enabled);
 [[nodiscard]] bool NativeFloat16();
 
+// Whether the device has VK_KHR_fragment_shader_barycentric (Radeon RX 5000 does not). Set before
+// any compile; without it, compiling a pixel shader that needs it prints a warning once.
+void SetFragmentBarycentric(bool enabled);
+[[nodiscard]] bool FragmentBarycentric();
+
 // A compute shader whose FLOAT_MODE flushes 32-bit denormals in and out (FP_DENORM_32 = 0, as the
 // default 0xc0) declares DenormFlushToZero for 32-bit floats instead of flushing each float input
 // explicitly (usa-ratt's GT7 fork, round 98). Set before any compile, only when the device can

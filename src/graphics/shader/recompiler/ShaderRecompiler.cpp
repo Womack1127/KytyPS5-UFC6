@@ -687,6 +687,16 @@ bool NativeFloat16() {
 	return allowed && g_native_float16.load(std::memory_order_relaxed);
 }
 
+static std::atomic<bool> g_fragment_barycentric {true};
+
+void SetFragmentBarycentric(bool enabled) {
+	g_fragment_barycentric.store(enabled, std::memory_order_relaxed);
+}
+
+bool FragmentBarycentric() {
+	return g_fragment_barycentric.load(std::memory_order_relaxed);
+}
+
 // KYTY_DEBUG_NO_SELECT_SINKING=1: keeps every VGPR write's EXEC select (A/B runs).
 static bool ExecSelectSinkingEnabled() {
 	static const bool enabled = KYTY_GETENV("KYTY_DEBUG_NO_SELECT_SINKING") == nullptr;

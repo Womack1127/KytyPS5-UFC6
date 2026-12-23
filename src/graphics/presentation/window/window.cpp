@@ -293,7 +293,11 @@ static void GameEventFinger([[maybe_unused]] const EventFinger& f) {
 }
 
 static void GameEventController([[maybe_unused]] const EventController& f) {
-	EXIT_NOT_IMPLEMENTED(f.remapped);
+	// Only the button mapping changed (Steam, controller tools): SDL already applies it.
+	if (f.remapped) {
+		LOGF("Controller %d: button mapping changed\n", f.id);
+		return;
+	}
 
 #ifdef KYTY_DBG_INPUT
 	if (f.added || f.removed) {
