@@ -972,7 +972,7 @@ static const wchar_t *StateText(int c, unsigned *col, int *dot)
     *dot = 1;
     switch (st) {
     case ST_ON:      if (want) { *col = OK; return L"Active"; } break;
-    case ST_FOREIGN: *col = INFO; return L"On, set by PORTHEON";
+    case ST_FOREIGN: *col = INFO; return L"On, set by another tool";
     case ST_DIFF:    *col = TXT2; *dot = 0; return L"Not for this game version";
     case ST_FAILED:  *col = WARN; return L"Could not write, retrying";
     case ST_BUSY:    *col = WARN; return L"Applying";

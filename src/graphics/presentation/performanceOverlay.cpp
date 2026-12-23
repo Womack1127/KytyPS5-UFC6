@@ -460,95 +460,20 @@ void DrawBadges(float line_y, float line_height, float right, float scale, bool 
 	ImGui::Dummy({total, sizes[0].y});
 }
 
-constexpr float PI = 3.14159265f;
+// The name on the panel's first line.
+constexpr const char* PANEL_NAME = "UFC 6 Kyty";
 
-// A point on a rounded diamond (a square standing on a corner): centre c, half diagonal r, corner
-// radius rc. u runs clockwise from the top corner: 0 top, 1 right, 2 bottom, 3 left, 4 top again.
-ImVec2 DiamondPoint(ImVec2 c, float r, float rc, float u) {
-	u = std::fmod(u, 4.0f);
-	if (u < 0.0f) {
-		u += 4.0f;
-	}
-	const int   corner = static_cast<int>(u); // the quarter from this corner to the next one
-	const float edge   = r * 1.41421356f - 2.0f * rc; // the straight part of an edge
-	const float arc    = rc * PI * 0.25f;             // half of a corner's arc
-	float       d      = (u - static_cast<float>(corner)) * (2.0f * arc + edge);
-	const auto  on_arc = [&](int i, float offset) {
-		const float a    = (-0.5f + 0.5f * static_cast<float>(i)) * PI; // the corner's direction
-		const float back = r - rc * 1.41421356f;                         // centre to the arc's centre
-		return ImVec2 {c.x + back * std::cos(a) + rc * std::cos(a + offset),
-		               c.y + back * std::sin(a) + rc * std::sin(a + offset)};
-	};
-	if (d < arc) {
-		return on_arc(corner, d / rc);
-	}
-	d -= arc;
-	if (d < edge) {
-		const ImVec2 from = on_arc(corner, PI * 0.25f);
-		const ImVec2 to   = on_arc(corner + 1, -PI * 0.25f);
-		const float  t    = d / edge;
-		return {from.x + (to.x - from.x) * t, from.y + (to.y - from.y) * t};
-	}
-	return on_arc(corner + 1, -PI * 0.25f + (d - edge) / rc);
-}
-
-// The part [u0, u1] of a rounded diamond (see DiamondPoint) as a stroke.
-void DiamondBand(ImDrawList* draw, ImVec2 c, float r, float rc, float u0, float u1, ImU32 color,
-                 float thickness) {
-	std::array<ImVec2, 128> points {};
-	const int count = std::clamp(static_cast<int>((u1 - u0) / 0.02f) + 1, 2, static_cast<int>(points.size()));
-	for (int i = 0; i < count; i++) {
-		points[i] = DiamondPoint(c, r, rc, u0 + (u1 - u0) * static_cast<float>(i) / static_cast<float>(count - 1));
-	}
-	draw->AddPolyline(points.data(), count, color, ImDrawFlags_None, thickness);
-}
-
-// PORTHEON's mark (the launcher's logo.png) in vectors, `size` pixels square from `origin`: a P inside
-// a diamond of two linked bands, each a broad stroke with a thin one inside it. Each band's broad
-// stroke ends just past a corner (the top, the bottom) and the other band's thin stroke runs on under
-// that end, so the two bands read as linked.
-void DrawMark(ImDrawList* draw, ImVec2 origin, float size, ImU32 color) {
-	const ImVec2 c {origin.x + size * 0.5f, origin.y + size * 0.5f};
-	const float  broad = std::max(size * 0.09f, 1.5f);
-	const float  thin  = std::max(size * 0.045f, 1.0f);
-	const float  outer = size * 0.455f;
-	const float  inner = size * 0.335f;
-	DiamondBand(draw, c, outer, size * 0.13f, 0.23f, 2.07f, color, broad); // right band
-	DiamondBand(draw, c, outer, size * 0.13f, 2.23f, 4.07f, color, broad); // left band
-	DiamondBand(draw, c, inner, size * 0.07f, 0.05f, 1.95f, color, thin);
-	DiamondBand(draw, c, inner, size * 0.07f, 2.05f, 3.95f, color, thin);
-	// The P (a box of 0.375..0.62 x 0.33..0.695 of the mark, drawn a little smaller around its middle):
-	// a top bar with its outer corner cut, the bowl's right side and bottom, the stem with a cut foot.
-	const auto at = [&](float x, float y) {
-		constexpr float SHRINK = 0.94f;
-		return ImVec2 {c.x + (x - 0.5f) * SHRINK * size, c.y + (y - 0.5f) * SHRINK * size};
-	};
-	const std::array<ImVec2, 5> bar {at(0.375f, 0.395f), at(0.44f, 0.33f), at(0.62f, 0.33f),
-	                                 at(0.62f, 0.405f), at(0.375f, 0.405f)};
-	const std::array<ImVec2, 5> stem {at(0.375f, 0.395f), at(0.46f, 0.395f), at(0.46f, 0.695f),
-	                                  at(0.41f, 0.695f), at(0.375f, 0.66f)};
-	draw->AddConvexPolyFilled(bar.data(), static_cast<int>(bar.size()), color);
-	draw->AddConvexPolyFilled(stem.data(), static_cast<int>(stem.size()), color);
-	draw->AddRectFilled(at(0.545f, 0.33f), at(0.62f, 0.555f), color);
-	draw->AddRectFilled(at(0.375f, 0.48f), at(0.62f, 0.555f), color);
-}
-
-// The panel's first line: PORTHEON's mark and name; the Pro badge ends at `right`.
+// The panel's first line: its name; the Pro badge ends at `right`.
 void DrawBrand(float right, float scale) {
-	const float  line_y = ImGui::GetCursorPosY();
-	const float  size   = std::round(ImGui::GetFontSize() * 1.3f);
-	const ImVec2 at     = ImGui::GetCursorScreenPos();
-	DrawMark(ImGui::GetWindowDrawList(), {std::round(at.x), std::round(at.y)}, size, ACCENT);
-	ImGui::Dummy({size, size});
-	ImGui::SameLine(0.0f, 6.0f * scale);
+	const float line_y = ImGui::GetCursorPosY();
 	ImGui::PushFont(g_font_bold, ImGui::GetFontSize());
-	ImGui::SetCursorPosY(line_y + std::max((size - ImGui::GetFontSize()) * 0.5f, 0.0f));
-	ImGui::TextColored(Color(VALUE), "Portheon");
+	const float size = ImGui::GetFontSize();
+	ImGui::TextColored(Color(VALUE), "%s", PANEL_NAME);
 	ImGui::PopFont();
 	DrawBadges(line_y, size, right, scale, Gen5::TrinityModeTest(), AbBlindLetter());
 }
 
-// PORTHEON's line, then the large FPS number and the frame time on the same baseline.
+// The name's line, then the large FPS number and the frame time on the same baseline.
 void DrawHeader(const Snapshot& shown, float big_size, float right, float scale) {
 	DrawBrand(right, scale);
 	const float line_y      = ImGui::GetCursorPosY();
