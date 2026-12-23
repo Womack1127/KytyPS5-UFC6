@@ -77,9 +77,8 @@ jobs:
           - { name: Windows, os: windows-2022 }
           - { name: Linux, os: ubuntu-24.04 }
           # The same tests with checks for wrong memory use and undefined behaviour, and for threads that touch the
-          # same data unprotected. The guest memory test needs the address space these checks take, and the thread
-          # checks also take the low addresses the page manager's test maps.
-          - { name: Linux memory checks, os: ubuntu-24.04, skip: virtual_memory_allocation,
+          # same data unprotected. Left out there are the tests that map fixed addresses these checks take.
+          - { name: Linux memory checks, os: ubuntu-24.04, skip: virtual_memory_allocation page_manager memory_tracker,
               flags: "-fsanitize=address,undefined -fno-sanitize=vptr,function -fno-omit-frame-pointer -g1" }
           - { name: Linux thread checks, os: ubuntu-24.04, skip: virtual_memory_allocation page_manager,
               flags: "-fsanitize=thread -g1" }
