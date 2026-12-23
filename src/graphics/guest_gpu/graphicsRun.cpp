@@ -7,6 +7,7 @@
 #include "common/emulatorConfig.h"
 #include "common/logging/log.h"
 #include "common/profiler.h"
+#include "common/stallPoint.h"
 #include "common/stringUtils.h"
 #include "common/threads.h"
 #include "common/switches.h"
@@ -771,16 +772,10 @@ void GuestGpu::SendCommandSync(Common::UniqueFunction<void>&& command) {
 		return;
 	}
 	std::binary_semaphore done {0};
-	const uint32_t        fork_worker = ForkWorker() ? 1u << t_fork->index : 0u;
-	if (fork_worker != 0) [[unlikely]] {
-		g_fork_worker_blocked.fetch_or(fork_worker, std::memory_order_acq_rel);
-	}
-	SendCommand([operation = std::move(command), &done, fork_worker]() mutable {
+	// KYTY_FORK_DRAWS: the GPU thread must not wait for its fork worker meanwhile.
+	const Common::StallScope stall("a command of the GPU thread");
+	SendCommand([operation = std::move(command), &done]() mutable {
 		operation();
-		if (fork_worker != 0) [[unlikely]] {
-			// Cleared on the GPU thread: its next guard waits for the worker again.
-			g_fork_worker_blocked.fetch_and(~fork_worker, std::memory_order_acq_rel);
-		}
 		done.release();
 	});
 	done.acquire();
@@ -1883,6 +1878,7 @@ void GuestGpu::ThreadRun(void* data) {
 	StartThreadSampler("gpu");
 	ReserveCoreForCurrentThread(KYTY_GETENV("KYTY_GPU_CORE"), "gpu");
 	StartThreadDumper();
+	StartFreezeReporter();
 
 	// KYTY_DEBUG_QUEUES=1: every 5 s, for each queue with work, the submissions completed and the
 	// blocked passes in the window, the submissions pending, and the packet the last blocked pass
@@ -2674,12 +2670,8 @@ void CommandProcessor::ProcessPm4(Pm4Execution& execution) {
 		}
 	} fork_lane_scope {*this, execution};
 	if (m_forker != nullptr && gpu_state != nullptr) [[unlikely]] {
-		m_forker->SetPump([gpu_state] {
-			if (gpu_state->m_pending_commands.load(std::memory_order_acquire) == 0) {
-				return false;
-			}
-			gpu_state->ProcessCommands();
-			return true;
+		m_forker->SetCommandsPending([gpu_state] {
+			return gpu_state->m_pending_commands.load(std::memory_order_acquire) != 0;
 		});
 	}
 	while (!execution.m_buffer_stack.empty()) {
@@ -2688,11 +2680,11 @@ void CommandProcessor::ProcessPm4(Pm4Execution& execution) {
 			                             gpu_state->m_pending_commands.load(std::memory_order_acquire) != 0);
 		}
 		if (gpu_state != nullptr) {
-			if (use_fast_regs) {
-				if (gpu_state->m_pending_commands.load(std::memory_order_acquire) != 0) [[unlikely]] {
-					gpu_state->ProcessCommands();
+			if (gpu_state->m_pending_commands.load(std::memory_order_acquire) != 0) [[unlikely]] {
+				if (m_fork_window_end != nullptr) [[unlikely]] {
+					// (Again: it can have come since ForkLoopCheck looked.)
+					ForkNote("gpu command");
 				}
-			} else {
 				gpu_state->ProcessCommands();
 			}
 		}

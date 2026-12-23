@@ -1,6 +1,7 @@
 #ifndef EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_THREADSAMPLER_H_
 #define EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_THREADSAMPLER_H_
 
+#include <atomic>
 #include <cstdint>
 
 namespace Libs::Graphics {
@@ -35,6 +36,17 @@ void StopCoreGuards() noexcept;
 // stacks of all the process's threads to thread-dump-<n>.txt every <seconds>, one "# tid=... name=..."
 // line and one sampler-format stack per thread, to see what a stalled game waits on.
 void StartThreadDumper();
+
+// Prints the call stacks of the emulator's own graphics threads to the log (Windows): for a report of a
+// freeze, which otherwise ends in a log that says nothing. At most four times a session.
+void LogThreadStacks(const char* reason);
+
+// Frames of the game so far (RenderContext::TickFrame).
+inline std::atomic<uint64_t> g_game_frames {0};
+// Watches g_game_frames: when a running game brings no new frame for 12 s, prints one line and
+// LogThreadStacks, so that a frozen game's log says where it stands (Windows). KYTY_FREEZE_REPORT=0
+// turns it off.
+void StartFreezeReporter();
 
 } // namespace Libs::Graphics
 

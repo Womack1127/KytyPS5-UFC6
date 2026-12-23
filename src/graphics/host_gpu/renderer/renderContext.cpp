@@ -6,12 +6,14 @@
 #include "common/emulatorConfig.h"
 #include "common/logging/log.h"
 #include "common/profiler.h"
+#include "common/stallPoint.h"
 #include "common/switches.h"
 #include "graphics/frameCapture.h"
 #include "graphics/frameReplay.h"
 #include "graphics/guest_gpu/graphicsRun.h"
 #include "graphics/host_gpu/renderer/debug.h"
 #include "graphics/host_gpu/renderer/drainStats.h"
+#include "graphics/host_gpu/renderer/threadSampler.h"
 #include "graphics/presentation/videoOut.h"
 #include "libs/errno.h"
 
@@ -84,7 +86,14 @@ VideoOut::VideoOutDriver& RenderContext::GetVideoOut() const {
 	return *m_video_out;
 }
 
+// The context whose m_mapped_ranges_mutex the thread holds (PrepareBda). A fault on the way asks
+// IsMapped again, and taking a shared lock twice waits forever once a writer waits in between.
+static thread_local const RenderContext* t_reads_mapped_ranges = nullptr;
+
 bool RenderContext::HandleFault(PageFaultAccess access, uint64_t fault_vaddr) noexcept {
+	// KYTY_FORK_DRAWS: a fault can need the GPU thread, the GPU, and callbacks behind both, so the
+	// GPU thread must not wait for its fork worker while that one is in here.
+	const Common::StallScope stall("game memory (a page fault)");
 	// The host reports the faulting byte, not the instruction's access width. Both caches
 	// resolve its page; guessing a width can cross the end of a valid guest mapping.
 	constexpr uint64_t fault_size = 1;
@@ -160,6 +169,9 @@ bool RenderContext::InvalidateMemory(uint64_t vaddr, uint64_t size) {
 bool RenderContext::IsMapped(uint64_t vaddr, uint64_t size) const noexcept {
 	if (!GuestRange {vaddr, size}.Valid()) {
 		return false;
+	}
+	if (t_reads_mapped_ranges == this) [[unlikely]] {
+		return m_mapped_ranges.Contains(vaddr, size);
 	}
 	std::shared_lock lock(m_mapped_ranges_mutex);
 	return m_mapped_ranges.Contains(vaddr, size);
@@ -450,6 +462,10 @@ void RenderContext::PrepareBda() {
 	const bool stats = BufferCache::BdaStatsEnabled() || DrainStats::Enabled();
 	const auto start = stats ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point {};
 	std::shared_lock lock(m_mapped_ranges_mutex);
+	struct ReaderScope {
+		explicit ReaderScope(const RenderContext* context) { t_reads_mapped_ranges = context; }
+		~ReaderScope() { t_reads_mapped_ranges = nullptr; }
+	} const reader(this);
 	const auto       mode = Config::GetBdaSyncMode();
 	if (mode == Config::BdaSyncMode::Legacy ||
 	    !m_buffer_cache.SynchronizeBdaSelective(m_mapped_ranges)) {
@@ -611,6 +627,7 @@ void RenderContext::ReportMipStats(void* dst, uint32_t size, bool reset) {
 
 void RenderContext::TickFrame() {
 	m_flip_since_fault_scan = true;
+	g_game_frames.fetch_add(1, std::memory_order_relaxed);
 	PassCensus::NoteFlip();
 	HitStats::Flip();
 	DebugUnmapTest();

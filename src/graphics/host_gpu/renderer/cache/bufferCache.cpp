@@ -4198,8 +4198,11 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainBufferForked(uint64_t vaddr, uin
 		ForkGuard("texel buffer");
 	}
 	EXIT_IF(!(GuestRange {vaddr, size}.Valid()));
-	const bool cpu_clean = m_memory_tracker.IsRegionCpuCleanHint(vaddr, size);
-	if (!cpu_clean && size <= CACHING_PAGESIZE && m_memory_tracker.IsRegionOnlyCpuModified(vaddr, size)) {
+	const bool cpu_clean    = m_memory_tracker.IsRegionCpuCleanHint(vaddr, size);
+	const bool stream_copy  = !cpu_clean && size <= CACHING_PAGESIZE &&
+	                         m_memory_tracker.IsRegionOnlyCpuModified(vaddr, size);
+	ForkCheckpoint(); // Behind the tracker's lock.
+	if (stream_copy) {
 		// As ObtainBuffer's stream copy, without the reuse table. The pages are CPU-dirty only, so
 		// reading them does not fault.
 		const auto alignment = std::max<uint64_t>(
@@ -4210,6 +4213,7 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainBufferForked(uint64_t vaddr, uin
 			ForkGuard("stream full");
 		}
 		std::memcpy(mapped, reinterpret_cast<const void*>(vaddr), size);
+		ForkCheckpoint(); // Behind a read that faulted after all.
 		stream.Commit();
 		if (!IsBufferInvalid(id) && m_slot_buffers[id].IsInBounds(vaddr, size)) {
 			TouchBuffer(m_slot_buffers[id]);
@@ -4226,6 +4230,7 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainBufferForked(uint64_t vaddr, uin
 	if (!cpu_clean && m_memory_tracker.IsRegionCpuModified(vaddr, size)) {
 		ForkGuard("buffer upload");
 	}
+	ForkCheckpoint();
 	auto& buffer = m_slot_buffers[id];
 	TouchBuffer(buffer);
 	return {&buffer, buffer.Offset(vaddr)};

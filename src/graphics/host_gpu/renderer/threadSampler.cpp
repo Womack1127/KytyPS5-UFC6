@@ -3,6 +3,7 @@
 #include "graphics/host_gpu/renderer/coreRank.h"
 
 #include "common/common.h"
+#include "common/hostSymbols.h"
 #include "common/switches.h"
 
 #if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
@@ -265,10 +266,19 @@ private:
 	uint32_t                                     m_window  = 0;
 };
 
-// Writes the call stack of every other thread of the process to thread-dump-<index>.txt: a
-// "# tid=<id> name=<description>" line, then "1 <frames>" in the sampler's format. Guest code has
-// no unwind data, so a stack usually ends at the first guest frame after the emulator's own.
-void DumpThreads(uint32_t index) {
+// One thread of the process: its call stack as it is now. Guest code has no unwind data, so a stack
+// usually ends at the first guest frame after the emulator's own.
+struct ThreadStack {
+	DWORD       id = 0;
+	std::string name;
+	Stack       stack;
+	bool        read = false;
+};
+
+// Every other thread whose name `wanted` takes (it gets "" for a thread without one). Each thread
+// stops only while its registers and the top of its stack are copied.
+template <class Wanted>
+std::vector<ThreadStack> CaptureThreads(Wanted&& wanted) {
 	const auto process = GetCurrentProcessId();
 	const auto self    = GetCurrentThreadId();
 	std::vector<DWORD> ids;
@@ -284,15 +294,8 @@ void DumpThreads(uint32_t index) {
 		}
 		CloseHandle(snapshot);
 	}
-	char path[MAX_PATH];
-	std::snprintf(path, sizeof(path), "thread-dump-%03u.txt", index);
-	FILE* file = std::fopen(path, "w");
-	if (file == nullptr) {
-		return;
-	}
-	std::fprintf(file, "# window=%u seconds=0 samples=%zu lost=0 period_us=0\n", index, ids.size());
-	auto       copy    = std::make_unique<uint8_t[]>(StackCopyBytes);
-	const auto modules = ThreadSampler::Modules();
+	std::vector<ThreadStack> threads;
+	auto                     copy = std::make_unique<uint8_t[]>(StackCopyBytes);
 	for (const auto id: ids) {
 		HANDLE thread = OpenThread(THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT |
 		                               THREAD_QUERY_LIMITED_INFORMATION,
@@ -300,13 +303,18 @@ void DumpThreads(uint32_t index) {
 		if (thread == nullptr) {
 			continue;
 		}
-		std::string name;
-		PWSTR       description = nullptr;
+		ThreadStack result;
+		result.id         = id;
+		PWSTR description = nullptr;
 		if (SUCCEEDED(GetThreadDescription(thread, &description)) && description != nullptr) {
 			for (const auto* c = description; *c != 0; c++) {
-				name.push_back(*c < 128 ? static_cast<char>(*c) : '?');
+				result.name.push_back(*c < 128 ? static_cast<char>(*c) : '?');
 			}
 			LocalFree(description);
+		}
+		if (!wanted(result.name)) {
+			CloseHandle(thread);
+			continue;
 		}
 		// Nothing may allocate or lock while the thread is suspended: it may hold those locks.
 		CONTEXT context {};
@@ -327,31 +335,51 @@ void DumpThreads(uint32_t index) {
 			ResumeThread(thread);
 		}
 		CloseHandle(thread);
-		std::fprintf(file, "# tid=%lu name=%s\n", id, name.empty() ? "-" : name.c_str());
-		if (size == 0) {
+		if (size != 0) {
+			const auto base = reinterpret_cast<uint64_t>(copy.get());
+			RebaseRegisters(context, live, base, size);
+			result.stack.count = UnwindCopy(&context, live, base, size, result.stack.frames.data());
+			result.read        = true;
+		}
+		threads.push_back(std::move(result));
+	}
+	return threads;
+}
+
+// "module+0x<offset>", or "?+0x<address>" outside every module.
+std::string ModuleOffset(const std::vector<ThreadSampler::Module>& modules, uint64_t address) {
+	char text[MAX_PATH + 32];
+	for (const auto& module: modules) {
+		if (address >= module.base && address < module.base + module.size) {
+			std::snprintf(text, sizeof(text), "%s+0x%llx", module.name.c_str(),
+			              static_cast<unsigned long long>(address - module.base));
+			return text;
+		}
+	}
+	std::snprintf(text, sizeof(text), "?+0x%llx", static_cast<unsigned long long>(address));
+	return text;
+}
+
+// Writes the call stack of every other thread of the process to thread-dump-<index>.txt: a
+// "# tid=<id> name=<description>" line, then "1 <frames>" in the sampler's format.
+void DumpThreads(uint32_t index) {
+	const auto threads = CaptureThreads([](const std::string&) { return true; });
+	const auto modules = ThreadSampler::Modules();
+	char       path[MAX_PATH];
+	std::snprintf(path, sizeof(path), "thread-dump-%03u.txt", index);
+	FILE* file = std::fopen(path, "w");
+	if (file == nullptr) {
+		return;
+	}
+	std::fprintf(file, "# window=%u seconds=0 samples=%zu lost=0 period_us=0\n", index, threads.size());
+	for (const auto& thread: threads) {
+		std::fprintf(file, "# tid=%lu name=%s\n", thread.id, thread.name.empty() ? "-" : thread.name.c_str());
+		if (!thread.read) {
 			continue;
 		}
-		Stack      stack;
-		const auto base = reinterpret_cast<uint64_t>(copy.get());
-		RebaseRegisters(context, live, base, size);
-		stack.count = UnwindCopy(&context, live, base, size, stack.frames.data());
 		std::fprintf(file, "1");
-		for (uint32_t i = 0; i < stack.count; i++) {
-			const auto address = stack.frames[i];
-			const ThreadSampler::Module* owner = nullptr;
-			for (const auto& module: modules) {
-				if (address >= module.base && address < module.base + module.size) {
-					owner = &module;
-					break;
-				}
-			}
-			if (owner != nullptr) {
-				std::fprintf(file, "%c%s+0x%llx", i == 0 ? ' ' : ';', owner->name.c_str(),
-				             static_cast<unsigned long long>(address - owner->base));
-			} else {
-				std::fprintf(file, "%c?+0x%llx", i == 0 ? ' ' : ';',
-				             static_cast<unsigned long long>(address));
-			}
+		for (uint32_t i = 0; i < thread.stack.count; i++) {
+			std::fprintf(file, "%c%s", i == 0 ? ' ' : ';', ModuleOffset(modules, thread.stack.frames[i]).c_str());
 		}
 		std::fputc('\n', file);
 	}
@@ -1313,6 +1341,60 @@ void StartThreadSampler(const char* name) {
 	std::printf("thread-sampler: sampling %s every %u us\n", name, period_us);
 }
 
+void LogThreadStacks(const char* reason) {
+	static std::atomic<uint32_t> reports {0};
+	if (reports.fetch_add(1, std::memory_order_relaxed) >= 4u) {
+		return; // The first few say it all; the log stays readable.
+	}
+	// The emulator's own graphics threads (KYTY_PROFILER_THREAD).
+	const auto threads = CaptureThreads([](const std::string& name) {
+		return name.starts_with("Thread_") || name.starts_with("Gpu") || name.starts_with("Draw") ||
+		       name.starts_with("Upload");
+	});
+	const auto  modules = ThreadSampler::Modules();
+	std::string text    = std::string("thread-stacks: ") + reason + "\n";
+	for (const auto& thread: threads) {
+		text += "  " + thread.name + ":";
+		for (uint32_t i = 0; i < std::min<uint32_t>(thread.stack.count, 14u); i++) {
+			const auto symbol = Common::HostSymbol(thread.stack.frames[i]);
+			text += i == 0 ? " " : " < ";
+			text += symbol.empty() ? ModuleOffset(modules, thread.stack.frames[i]) : symbol;
+		}
+		text += "\n";
+	}
+	std::printf("%s", text.c_str());
+	std::fflush(stdout);
+}
+
+void StartFreezeReporter() {
+	if (const char* text = KYTY_GETENV("KYTY_FREEZE_REPORT"); text != nullptr && std::strcmp(text, "0") == 0) {
+		return;
+	}
+	std::thread([] {
+		SetThreadDescription(GetCurrentThread(), L"FreezeReporter");
+		constexpr uint32_t PeriodSeconds = 2;
+		constexpr uint32_t StallSeconds  = 12;
+		constexpr uint64_t FirstFrames   = 600; // Starting up and loading for the first time do not count.
+		uint64_t           last          = 0;
+		uint32_t           still         = 0;
+		for (;;) {
+			std::this_thread::sleep_for(std::chrono::seconds(PeriodSeconds));
+			const auto frames = g_game_frames.load(std::memory_order_relaxed);
+			const auto before = still;
+			still             = frames != last || frames < FirstFrames ? 0 : still + PeriodSeconds;
+			last              = frames;
+			if (before >= StallSeconds && still == 0) {
+				std::printf("freeze: the game goes on after about %u s\n", before);
+				std::fflush(stdout);
+			}
+			if (before < StallSeconds && still >= StallSeconds) {
+				std::printf("freeze: no new frame for %u s (a long loading screen does that, too)\n", still);
+				LogThreadStacks("no new frame");
+			}
+		}
+	}).detach();
+}
+
 void StartThreadDumper() {
 	const char* value = KYTY_GETENV("KYTY_DEBUG_DUMP_THREADS");
 	if (value == nullptr) {
@@ -1383,6 +1465,8 @@ namespace Libs::Graphics {
 
 void StartThreadSampler(const char* /*name*/) {}
 void StartThreadDumper() {}
+void LogThreadStacks(const char* /*reason*/) {}
+void StartFreezeReporter() {}
 HostCores CountHostCores() { return {}; }
 void ReserveCoreForCurrentThread(const char* /*value*/, const char* /*label*/) {}
 void CoreGuardNoteWindowFocus(bool /*focused*/) noexcept {}

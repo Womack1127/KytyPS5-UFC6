@@ -574,7 +574,7 @@ private:
 		bool     found              = false;
 		bool     valid              = false;
 	} m_meta_clear_memo, m_meta_clear_memo_fork[ForkLanes]; // The second: the fork workers'.
-	// Per-HTile-address template validation memo (Thread_Gpu only). Refreshes under m_lock
+	// Per-HTile-address template validation memo (one for each thread that draws). Refreshes under m_lock
 	// only when global surface/clear generations moved since the last check for this address.
 	struct {
 		uint64_t address            = 0;
@@ -586,7 +586,7 @@ private:
 		uint32_t stencil_clear_mask = 0;
 		bool     valid_htile        = false;
 		bool     valid              = false;
-	} m_htile_template_memo;
+	} m_htile_template_memo[1 + ForkLanes]; // The first: the GPU thread's; then the fork workers'.
 	// Bumped when m_surface_metas gains or loses an entry (see ColorClearUnchanged and
 	// IsDepthTargetCurrent).
 	std::atomic<uint64_t>                             m_surface_meta_generation {0};

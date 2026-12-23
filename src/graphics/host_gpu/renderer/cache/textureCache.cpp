@@ -3331,6 +3331,7 @@ static bool StencilReadAdoptEnabled() {
 }
 
 ImageId TextureCache::FindImage(ImageDesc& desc, bool exact_format, uint64_t* unique_generation) {
+	ForkCheckpoint();
 	if (ForkReadOnly()) [[unlikely]] {
 		// The worker: only a texture the lookup memo still holds (nothing is registered, freed or
 		// merged then); the GPU thread ages the image at the join.
@@ -4051,6 +4052,7 @@ TextureCache::IsColorClearTemplateCurrent(ImageId id, const ImageDesc& desc,
 	if (MayBeMeta(meta_addr) && IsMeta(meta_addr)) {
 		return TemplateMetaReason::ColorMeta;
 	}
+	ForkCheckpoint(); // Behind the lock.
 	const auto cur_gpu_dirty = m_buffer_cache.GpuDirtyGeneration();
 	if (check.gpu_checked) {
 		const auto cur_dcc_gen = m_dcc_checked_generation.load(std::memory_order_acquire);
@@ -4259,7 +4261,7 @@ TextureCache::IsDepthTargetTemplateCurrent(ImageId id, uint64_t generation,
 				}
 			}
 		}
-		auto&      memo     = m_htile_template_memo;
+		auto&      memo     = m_htile_template_memo[ForkWorker() ? 1u + t_fork->index : 0u];
 		const auto surfaces = m_surface_meta_generation.load(std::memory_order_acquire);
 		const auto clears   = m_meta_clear_generation.load(std::memory_order_acquire);
 		if (!(memo.valid && memo.address == htile_addr && memo.surface_generation == surfaces &&
@@ -4379,6 +4381,7 @@ bool TextureCache::HasImageStartingAt(uint64_t address, uint64_t size) {
 }
 
 vk::ImageView TextureCache::FindTexture(ImageId id, const ImageDesc& desc) {
+	ForkCheckpoint();
 	if (ForkReadOnly() && desc.type == BindingType::Texture) [[unlikely]] {
 		// The worker: a clean texture (IsTextureClean: the refreshes below would do nothing) whose
 		// view exists; the GPU thread ages the image at the join.
@@ -5811,6 +5814,7 @@ bool TextureCache::IsMetaCleared(uint64_t address, uint32_t slice) {
 		        .found              = found != m_surface_metas.end(),
 		        .valid              = true};
 	}
+	ForkCheckpoint(); // Behind the lock.
 	return memo.found && slice < 32 && (memo.clear_mask & (1u << slice)) != 0;
 }
 

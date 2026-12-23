@@ -2,6 +2,7 @@
 #define EMULATOR_SRC_GRAPHICS_HOST_GPU_REGIONMANAGER_H_
 
 #include "common/assert.h"
+#include "common/stallPoint.h"
 #include "common/switches.h"
 #include "graphics/host_gpu/pageManager.h"
 #include "graphics/host_gpu/regionDefinitions.h"
@@ -41,18 +42,11 @@ class TrackingSpinLock final {
 public:
 	void lock() noexcept {
 		const auto thread = CurrentThread();
-		while (m_lock.test_and_set(std::memory_order_acquire)) {
-			EXIT_NOT_IMPLEMENTED(m_owner.load(std::memory_order_relaxed) == thread);
-			// Wait on reads, so the holder's cache line is not written until the lock is free.
-			while (m_lock.test(std::memory_order_relaxed)) {
-#if defined(__x86_64__) || defined(_M_X64)
-				_mm_pause();
-#elif defined(_M_ARM64)
-				__yield();
-#elif defined(__aarch64__)
-				asm volatile("yield");
-#endif
-			}
+		if (m_lock.test_and_set(std::memory_order_acquire)) {
+			// The holder may be a thread that waits for this one (see StallPoint).
+			Common::LockContended(
+			    "a memory or texture list lock", [this, thread] { Spin(thread); },
+			    [this] { m_lock.clear(std::memory_order_release); });
 		}
 		m_owner.store(thread, std::memory_order_relaxed);
 	}
@@ -74,6 +68,21 @@ public:
 	}
 
 private:
+	void Spin(uint32_t thread) noexcept {
+		while (m_lock.test_and_set(std::memory_order_acquire)) {
+			EXIT_NOT_IMPLEMENTED(m_owner.load(std::memory_order_relaxed) == thread);
+			// Wait on reads, so the holder's cache line is not written until the lock is free.
+			while (m_lock.test(std::memory_order_relaxed)) {
+#if defined(__x86_64__) || defined(_M_X64)
+				_mm_pause();
+#elif defined(_M_ARM64)
+				__yield();
+#elif defined(__aarch64__)
+				asm volatile("yield");
+#endif
+			}
+		}
+	}
 	static uint32_t CurrentThread() noexcept {
 #if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
 		return GetCurrentThreadId();

@@ -3,6 +3,7 @@
 #include "common/assert.h"
 #include "common/hostSymbols.h"
 #include "common/logging/log.h"
+#include "common/stallPoint.h"
 #include "common/stringUtils.h"
 #include "common/threads.h"
 #include "common/virtualMemory.h"

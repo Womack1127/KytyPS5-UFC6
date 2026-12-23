@@ -128,12 +128,15 @@ DrawForker::DrawForker(RenderContext& renderer, int interrupt_event_id)
 }
 
 DrawForker::~DrawForker() {
-	m_quit.store(true, std::memory_order_release);
+	g_fork_stop.store(true, std::memory_order_release);
 	for (auto& worker: m_workers) {
 		if (worker.thread.joinable()) {
-			worker.state.store(Quit, std::memory_order_release);
-			worker.state.notify_all();
-			worker.thread.join();
+			worker.gate.Quit();
+			if (worker.outcome == ForkWorkerGate::Outcome::Lost && worker.away) {
+				worker.thread.detach(); // It would hold up the emulator's end.
+			} else {
+				worker.thread.join();
+			}
 		}
 	}
 }
@@ -227,10 +230,10 @@ void DrawForker::PrintStats() {
 	auto& s = m_stats;
 	if (s.forks != 0) {
 		std::printf("fork-draws: forks=%" PRIu64 " worker-draws=%" PRIu64 " gpu-thread-draws=%" PRIu64 " whole-runs=%" PRIu64
-		            " wait=%.1f ms stamps-moved=%" PRIu64 " dropped-forks=%" PRIu64 " dropped-draws=%" PRIu64 " fed=%" PRIu64 " pumped=%" PRIu64
+		            " wait=%.1f ms stamps-moved=%" PRIu64 " dropped-forks=%" PRIu64 " dropped-draws=%" PRIu64 " fed=%" PRIu64 " left=%" PRIu64 " taken-back=%" PRIu64
 		            " forks2=%" PRIu64 " worker2-draws=%" PRIu64 " dropped2=%" PRIu64 " | stops:",
 		            s.forks, s.worker_draws, s.gpu_draws, s.full, static_cast<double>(s.wait_ns) / 1e6, s.stamps_moved,
-		            s.discards, s.discarded_draws, m_fed.load(std::memory_order_relaxed), m_pumped, s.forks2, s.worker2_draws, s.discards2);
+		            s.discards, s.discarded_draws, m_fed.load(std::memory_order_relaxed), m_left, m_revoked, s.forks2, s.worker2_draws, s.discards2);
 		for (const auto& [reason, count]: s.reasons) {
 			if (reason != nullptr) {
 				std::printf(" %s=%" PRIu64, reason, count);
@@ -279,8 +282,12 @@ uint32_t DrawForker::MaybeFork(CommandProcessor& processor, std::span<const uint
 		m_stats.skipped_draws += run.draws;
 		return offset;
 	}
-	for (uint32_t i = 0; i < m_count; i++) {
-		EXIT_IF(m_workers[i].state.load(std::memory_order_acquire) != Idle);
+	if (m_off || !ReclaimWorkers()) {
+		NoteSkip(m_off ? "off" : "worker still waits");
+		m_stats.skipped_draws += run.draws;
+		// The worker can be back for the rest of this run: looks again a quarter further on.
+		m_scanned_end = m_off ? run.end : offset + (run.end - offset) / 4u;
+		return offset;
 	}
 	if (g_fork_read_only && g_render_lock_waiters.load(std::memory_order_acquire) != 0) {
 		// The presenter first: this draw's lock release let it in, the next draw looks again.
@@ -361,8 +368,7 @@ uint32_t DrawForker::MaybeFork(CommandProcessor& processor, std::span<const uint
 	}
 	m_wait_start = std::chrono::steady_clock::now();
 	for (uint32_t i = 0; i < workers; i++) {
-		m_workers[i].state.store(Posted, std::memory_order_release);
-		m_workers[i].state.notify_all();
+		m_workers[i].gate.Post();
 	}
 	m_stats.forks++;
 	m_stats.forks2 += workers > 1 ? 1u : 0u;
@@ -374,8 +380,14 @@ uint32_t DrawForker::MaybeFork(CommandProcessor& processor, std::span<const uint
 		return offset;
 	}
 
-	WaitWorkers();
-	m_workers[0].state.store(Idle, std::memory_order_release);
+	const bool finished = WaitWorkers(ForkWorkerGate::Wait::Join);
+	if (!finished) {
+		if (g_fork_read_only) {
+			m_renderer.GetMutex().Unlock();
+		}
+		DropFork();
+		return offset;
+	}
 	if (g_fork_read_only) {
 		m_renderer.GetMutex().Unlock();
 		// What the worker must leave alone (a moved stamp is a missing guard).
@@ -401,35 +413,89 @@ std::array<uint64_t, 5> DrawForker::Stamps() const {
 	        textures.ImageSetGeneration(), buffers.GpuDirtyGeneration(), textures.GpuModifiedGeneration()};
 }
 
-void DrawForker::WaitWorkers(bool pump) {
+bool DrawForker::WaitWorkers(ForkWorkerGate::Wait mode) {
+	using Outcome = ForkWorkerGate::Outcome;
+	bool finished = true;
 	for (uint32_t i = 0; i < m_posted; i++) {
-		WaitWorker(m_workers[i], pump);
+		auto& worker   = m_workers[i];
+		worker.outcome = worker.gate.WaitForWorker(mode, g_fork_stop, [this] {
+			// A command of another thread: the worker may be waiting for that thread, or for the
+			// command itself. (None runs here: inside a draw, often under a cache lock, it would
+			// change the caches under the draw. A build that ran them here ended with a corrupted heap.)
+			return m_window.dirty != nullptr || (m_commands_pending && m_commands_pending());
+		});
+		if (worker.outcome == Outcome::Finished) {
+			continue;
+		}
+		finished = false;
+		if (m_window.dirty == nullptr) {
+			m_window.dirty = worker.outcome == Outcome::Revoked ? "worker not started"
+			                 : worker.outcome == Outcome::Left  ? "worker waits"
+			                                                    : "worker lost";
+		}
+		// (Also for the other worker: its draws do not stand either.)
+		g_fork_stop.store(true, std::memory_order_release);
+		if (worker.outcome == Outcome::Revoked) {
+			m_revoked++;
+			continue;
+		}
+		worker.away = true;
+		if (worker.feed != nullptr) {
+			// Its look-ahead must not read on: the game reuses the packets once this thread is past them.
+			worker.feed->Halt();
+		}
+		if (worker.outcome == Outcome::Left) {
+			m_left++;
+		} else {
+			GiveUp(worker);
+		}
 	}
+	return finished;
 }
 
-void DrawForker::WaitWorker(Worker& worker, bool pump) {
-	const auto bit = 1u << worker.index;
-	for (uint32_t spins = 1; worker.state.load(std::memory_order_acquire) != Done; spins++) {
-		_mm_pause();
-		if (!pump && (g_fork_worker_blocked.load(std::memory_order_acquire) & bit) != 0) [[unlikely]] {
-			// The worker took a fault and waits for this thread: it reads nothing (see Quiesce).
-			return;
+bool DrawForker::ReclaimWorkers() {
+	bool free = true;
+	for (uint32_t i = 0; i < m_count; i++) {
+		auto& worker = m_workers[i];
+		if (!worker.away) {
+			EXIT_IF(!worker.gate.Idle());
+			continue;
 		}
-		if ((spins & 0xfffu) == 0) {
-			// A guest memory fault on the worker waits for a command of the GPU thread.
-			// Only then: a command run while the worker works changes the caches under it.
-			if (pump && g_fork_worker_blocked.load(std::memory_order_acquire) != 0 && m_pump && m_pump()) {
-				m_pumped++;
-				if (m_window.dirty == nullptr) {
-					m_window.dirty = "gpu command";
-				}
+		if (const auto outcome = worker.gate.Reclaim(g_fork_stop); outcome != ForkWorkerGate::Outcome::Finished) {
+			free = false;
+			if (outcome == ForkWorkerGate::Outcome::Lost) {
+				worker.outcome = outcome;
+				GiveUp(worker);
 			}
-			if (std::chrono::steady_clock::now() - m_wait_start > std::chrono::seconds(20)) {
-				EXIT("fork-draws: the worker does not come back (window %s, stopping for: %s)\n",
-				     m_window.open ? "open" : "closed", m_window.dirty != nullptr ? m_window.dirty : "-");
-			}
+			continue;
+		}
+		worker.away = false;
+		Discard(worker);
+	}
+	return free;
+}
+
+void DrawForker::GiveUp(const Worker& worker) {
+	g_fork_abandoned.store(true, std::memory_order_release);
+	m_off                   = true;
+	const char* const where = worker.gate.Where();
+	std::printf("fork-draws: the second drawing thread does not come back (stopping for: %s; its last wait: %s). "
+	            "The game goes on without it: Multi-thread rendering is off until the next start.\n",
+	            m_window.dirty != nullptr ? m_window.dirty : "-", where != nullptr ? where : "none");
+	LogThreadStacks("the second drawing thread is stuck");
+	std::fflush(stdout);
+}
+
+void DrawForker::DropFork() {
+	for (uint32_t i = 0; i < m_posted; i++) {
+		if (m_workers[i].outcome == ForkWorkerGate::Outcome::Finished) {
+			Discard(m_workers[i]);
 		}
 	}
+	m_stats.discards++;
+	NoteStop(m_window.dirty);
+	m_renderer.GetCommandScheduler().PopPendingOperations(false);
+	PrintStats();
 }
 
 void DrawForker::Quiesce(const char* why) {
@@ -441,16 +507,10 @@ void DrawForker::Quiesce(const char* why) {
 		window.dirty = why;
 	}
 	g_fork_stop.store(true, std::memory_order_release);
-	// No command pump here: this runs inside a draw, often under a cache lock, and a command run
-	// now (an unmap, a label write) would change the caches under the draw. (A build that waited
-	// here with the pump ended with a corrupted heap.)
-	// A worker that waits for this thread (a fault) reads nothing; the next guard waits for it.
-	bool quiesced = true;
-	for (uint32_t i = 0; i < m_posted; i++) {
-		WaitWorker(m_workers[i], false);
-		quiesced = quiesced && m_workers[i].state.load(std::memory_order_acquire) == Done;
-	}
-	window.quiesced = quiesced;
+	// Never waits for a worker that is waiting itself: what that one waits for can need this thread,
+	// or a lock this thread holds here. From here on no worker touches shared state in this window.
+	(void)WaitWorkers(ForkWorkerGate::Wait::Stop);
+	window.quiesced = true;
 }
 
 void DrawForker::QuiesceThunk(const char* why) {
@@ -483,12 +543,11 @@ uint32_t DrawForker::JoinWindow(CommandProcessor& processor, std::span<const uin
 	auto& window = m_window;
 	EXIT_IF(!window.open);
 	const auto wait_start = std::chrono::steady_clock::now();
-	WaitWorkers();
+	if (!window.quiesced) {
+		(void)WaitWorkers(ForkWorkerGate::Wait::Join);
+	}
 	m_stats.wait_ns += static_cast<uint64_t>(
 	    std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - wait_start).count());
-	for (uint32_t i = 0; i < m_posted; i++) {
-		m_workers[i].state.store(Idle, std::memory_order_release);
-	}
 	window.open    = false;
 	t_fork_quiesce = nullptr;
 	m_renderer.GetMutex().Unlock();
@@ -510,14 +569,7 @@ uint32_t DrawForker::JoinWindow(CommandProcessor& processor, std::span<const uin
 	}
 	auto& scheduler = m_renderer.GetCommandScheduler();
 	if (window.dirty != nullptr) {
-		// The worker's draws do not stand: the GPU thread does them itself.
-		for (uint32_t i = 0; i < m_posted; i++) {
-			Discard(m_workers[i]);
-		}
-		m_stats.discards++;
-		NoteStop(window.dirty);
-		scheduler.PopPendingOperations(false);
-		PrintStats();
+		DropFork();
 		return offset;
 	}
 	const auto resume = Finish(processor, window.run_end, lane_end);
@@ -624,7 +676,6 @@ void DrawForker::EndLaneTail(CommandProcessor& processor) {
 }
 
 void DrawForker::Work(Worker& worker) {
-	auto& m_state = worker.state;
 	if (worker.index == 0) {
 		KYTY_PROFILER_THREAD("Thread_ForkWorker");
 		StartThreadSampler("fork");
@@ -640,26 +691,13 @@ void DrawForker::Work(Worker& worker) {
 	}
 	// Thread_Gpu uses slot 0, the speculation workers and the feeds 1..5.
 	ShaderRecompiler::IR::t_resource_scratch_slot = ShaderRecompiler::IR::ResourcePlan::ScratchSlots - 1u - worker.index;
-	for (;;) {
-		// The GPU thread forks every few hundred microseconds inside a pass: spin for the next job.
-		const auto deadline = std::chrono::steady_clock::now() + std::chrono::microseconds(500);
-		for (uint32_t i = 1; m_state.load(std::memory_order_acquire) != Posted &&
-		                     !m_quit.load(std::memory_order_acquire);
-		     i++) {
-			_mm_pause();
-			if ((i & 63u) == 0 && std::chrono::steady_clock::now() >= deadline) {
-				break;
-			}
-		}
-		for (auto state = m_state.load(std::memory_order_acquire); state != Posted;
-		     state      = m_state.load(std::memory_order_acquire)) {
-			if (m_quit.load(std::memory_order_acquire)) {
-				return;
-			}
-			m_state.wait(state, std::memory_order_acquire);
-		}
+	worker.gate.SetNote(&worker.lane.bail);
+	// The GPU thread forks every few hundred microseconds inside a pass: spin for the next job.
+	while (worker.gate.TakeJob(std::chrono::microseconds(500))) {
+		Common::t_stall_point = &worker.gate;
 		RunJob(worker);
-		m_state.store(Done, std::memory_order_release);
+		Common::t_stall_point = nullptr;
+		worker.gate.FinishJob();
 	}
 }
 
@@ -695,6 +733,11 @@ void DrawForker::RunJob(Worker& worker) {
 	uint32_t skip_draws = job.skip_draws;
 	bool     feeding    = false;
 	while (offset < job.end) {
+		if (m_lane.bail != nullptr) [[unlikely]] {
+			// The GPU thread went on during a wait outside a draw: the packets may be gone, too.
+			m_stop_reason = std::exchange(m_lane.bail, nullptr);
+			break;
+		}
 		const auto* packet    = job.commands.data() + offset;
 		const auto  remaining = total - offset;
 		const auto  header    = packet[0];
@@ -718,8 +761,8 @@ void DrawForker::RunJob(Worker& worker) {
 				pairs.resize(size_t {count} * 2u);
 				const auto bytes = pairs.size() * sizeof(uint32_t);
 				if (address == 0 || !LibKernel::Memory::TryReadBacking(address, pairs.data(), bytes) ||
-				    !IndirectRegistersKnown(opcode, pairs)) {
-					m_stop_reason = "register table";
+				    m_lane.bail != nullptr || !IndirectRegistersKnown(opcode, pairs)) {
+					m_stop_reason = m_lane.bail != nullptr ? std::exchange(m_lane.bail, nullptr) : "register table";
 					break;
 				}
 				const auto                    copy = reinterpret_cast<uint64_t>(pairs.data());

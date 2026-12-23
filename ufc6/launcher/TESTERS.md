@@ -8,6 +8,7 @@ Download the zip for your card: **UFC6-Kyty-v1.3.7-test1.zip** (NVIDIA) or **UFC
 3. Start `UFC6-Launcher.exe` and play a few fights. The first start builds the shaders again and can stutter.
 
 **New**
+- **Freezes with Multi-thread rendering:** the two drawing threads could wait for each other forever. The game then stood still, or closed after about 20 seconds. Now neither waits for the other without a way out. If the second thread still gets stuck, the game should go on without it after about 3 seconds.
 - **Game threads:** signals between the game's threads could get lost, which can freeze a game. In our test the old code missed 295 of 300, the new code none.
 - **Math like the PS5:** the game now runs its math in the console's faster mode.
 - **A crash after fights:** a finished thread's memory was used again too early. It may be behind some crashes at the end of a fight.
@@ -23,6 +24,8 @@ Download the zip for your card: **UFC6-Kyty-v1.3.7-test1.zip** (NVIDIA) or **UFC
 
 **Please tell us, also when everything works**
 - Did the game freeze or crash? Where: menu, loading, during a fight, or right after it?
+- **If it freezes, wait 20 seconds before you close it.** The log then notes where it is stuck.
+- Was *Multi-thread rendering* on? If you turned it off because of freezes, please try it again.
 - Are game speed, sound and controls normal?
 - Your graphics card and your game version.
 - On 01.004 or 01.005: please send a report even if all is fine. Its log shows what was found in your version.

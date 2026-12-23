@@ -214,7 +214,11 @@ public:
 			return true;
 		}
 
-		std::shared_lock lock(m_mutex);
+		std::shared_lock lock(m_mutex, std::try_to_lock);
+		if (!lock.owns_lock()) {
+			// A thread writing the backing or changing the mappings (see StallPoint).
+			Common::LockContended("the game memory lock", [&lock] { lock.lock(); }, [&lock] { lock.unlock(); });
+		}
 #if defined(KYTY_VIRTUAL_MEMORY_ALLOCATION_TESTS)
 		if (g_test_backing_read != nullptr) {
 			g_test_backing_read(vaddr, size);
