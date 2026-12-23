@@ -257,6 +257,7 @@ static int g_autoFind = 0;
 static int g_lv[NLOPTS];
 static LaunchConfig g_cfg;
 static LaunchPathStatus g_pstat;
+static wchar_t g_gameVer[32];   /* the chosen game folder's version, "" = not known */
 static LaunchGpuList g_gpus;
 static LaunchSession g_sess;
 static wchar_t g_launchMsg[300]; static int g_launchErr = 0;
@@ -326,9 +327,11 @@ static void RefreshPaths(void)
         if (!g_lv[LO_PRO]) g_pstat.itemOk[LPATH_DLSS] = 2;
         if (!g_lv[LO_TUNED]) g_pstat.itemOk[LPATH_SHADERS] = 2;
         g_x20st.state = g_lv[LO_X20] ? X20_RUNNING : X20_STOPPED;
+        wcscpy(g_gameVer, L"01.006.000");
         return;
     }
     LaunchValidatePaths(g_lv, &g_cfg, &g_pstat);
+    LaunchGameVersion(g_cfg.gameDir, g_gameVer, 32);
     X20GetStatus(&g_cfg, &g_x20st);
     LoadHeroArt(g_cfg.gameDir);
 }
@@ -492,7 +495,8 @@ static void PagePlay(int x, int y0, int w)
     DrawHeroBackdrop(x, y, w, hh);
 
     /* Top-left tag */
-    const wchar_t *tag = running ? L"RUNNING" : (elsewhere ? L"RUNNING (EXTERNAL)" : L"KYTY PS5  \x00B7  01.006");
+    wchar_t idle[64]; _snwprintf(idle, 64, g_gameVer[0] ? L"KYTY PS5  \x00B7  %.6s" : L"KYTY PS5", g_gameVer); idle[63] = 0;
+    const wchar_t *tag = running ? L"RUNNING" : (elsewhere ? L"RUNNING (EXTERNAL)" : idle);
     unsigned tagCol = (running || elsewhere) ? OK : TXT2;
     int tagW = TextW(F_SMALLB, tag) + S(26);
     FillRR((float)(x + S(24)), (float)(y + S(22)), (float)tagW, (float)S(24), (float)S(12), BG0, 200);
@@ -539,6 +543,18 @@ static void PagePlay(int x, int y0, int w)
             Button(x + w - S(130), y + S(10), S(116), S(32), L"Choose folder", 3, H_BROWSE_PATH, LPATH_GAME);
         else
             Button(x + w - S(130), y + S(10), S(116), S(32), L"Fix paths", 3, H_GOTO_SET, LTAB_ADVANCED);
+        y += eh + S(14);
+    }
+
+    /* 2b. An older game version: most crash reports come from these */
+    if (g_pstat.ok && !running && !elsewhere && LaunchGameVersionOld(g_gameVer)) {
+        int eh = S(58); wchar_t vm[64];
+        _snwprintf(vm, 64, L"Your game is version %.6s", g_gameVer); vm[63] = 0;
+        Box(x, y, w, eh, S(8), Mix(SURF, WARN, .12f), Mix(SURF, WARN, .50f));
+        Text(F_ICON, WARN, x + S(16), y, S(22), eh, L"\xE7BA", 0);
+        Text(F_NAME, TXT, x + S(44), y + S(8), w - S(60), S(22), vm, 0);
+        Text(F_SMALL, TXT2, x + S(44), y + S(30), w - S(60), S(20),
+             L"This launcher is made for 01.006. On older versions some options are left out, and players report more crashes. Update the game if you can.", 0);
         y += eh + S(14);
     }
 
@@ -604,7 +620,8 @@ static void PagePlay(int x, int y0, int w)
     if (g_s.game == G_CONNECTED) _snwprintf(ctitle, 64, L"%d of %d active", on, NCHEATS);
     else _snwprintf(ctitle, 64, L"%d armed for launch", want);
     Text(F_NAME, TXT, x3 + S(18), y + S(40), cw - S(36), S(24), ctitle, 0);
-    const wchar_t *csub = g_s.game == G_CONNECTED ? L"Connected to UFC 6 (01.006)"
+    wchar_t conn[64]; _snwprintf(conn, 64, g_gameVer[0] ? L"Connected to UFC 6 (%.6s)" : L"Connected to UFC 6", g_gameVer); conn[63] = 0;
+    const wchar_t *csub = g_s.game == G_CONNECTED ? conn
                         : g_s.game == G_DENIED ? L"Run as administrator to attach"
                         : L"Waiting for game process";
     Text(F_SMALL, g_s.game == G_CONNECTED ? OK : TXT2, x3 + S(18), y + S(66), cw - S(36), S(20), csub, 0);
@@ -1211,8 +1228,9 @@ static void Chrome(int W, int H)
     else bw = -S(12);
 
     const wchar_t *ct; unsigned cc;
+    wchar_t conn[64]; _snwprintf(conn, 64, g_gameVer[0] ? L"Connected  \x00B7  game %.6s" : L"Connected", g_gameVer); conn[63] = 0;
     switch (g_s.game) {
-    case G_CONNECTED:     ct = L"Connected  \x00B7  game 01.006"; cc = OK; break;
+    case G_CONNECTED:     ct = conn; cc = OK; break;
     case G_STARTING:      ct = L"Game is starting"; cc = WARN; break;
     case G_DENIED:        ct = L"No access  \x00B7  run as administrator"; cc = WARN; break;
     case G_OTHER_VERSION: ct = L"Another game version"; cc = WARN; break;

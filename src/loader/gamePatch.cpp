@@ -792,6 +792,14 @@ bool DropMismatchedFeatures(Plan* plan, const Program& program) {
 	bad.erase(std::remove_if(bad.begin(), bad.end(),
 	                         [&](const std::string& name) {
 		                         if (name == "Pace v3") {
+			                         // KYTY_OLD_VERSION_PACE=0: without the speed fix on another game version,
+			                         // to find out whether it is what crashes or freezes there (fights then
+			                         // run slow below 60 FPS).
+			                         if (const char* env = KYTY_GETENV("KYTY_OLD_VERSION_PACE");
+			                             env != nullptr && std::strcmp(env, "0") == 0) {
+				                         ::printf("Game cheat: Pace v3 left out (KYTY_OLD_VERSION_PACE=0)\n");
+				                         return false;
+			                         }
 			                         // The general move is tried on a copy too, only for the log (a
 			                         // later version has no known rows).
 			                         Plan probe = *plan;

@@ -196,6 +196,11 @@ void LaunchApplyPreset(int preset, int upscaler, int *v, int save);
 void LaunchRestoreTabDefaults(int tab, int *v, LaunchConfig *cfg, int save);
 void LaunchRestoreAllDefaults(int *v, LaunchConfig *cfg, int save);
 
+/* The game's own version ("01.006.000", sce_sys\\param.json), "" when it cannot be read; old = before 01.006, which
+   the game patches are made for (on older versions the engine leaves out the ones that do not fit). */
+void LaunchGameVersion(const wchar_t *gameDir, wchar_t *ver, int n);
+int  LaunchGameVersionOld(const wchar_t *ver);
+
 /* Validation, GPUs, sessions, launching */
 void LaunchValidatePaths(const int *v, const LaunchConfig *cfg, LaunchPathStatus *st);
 void LaunchEnumGpus(LaunchGpuList *out);

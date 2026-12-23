@@ -1536,6 +1536,31 @@ static void ToUtf8(const wchar_t *w, char *out, int cap)
     if (WideCharToMultiByte(CP_UTF8, 0, w, -1, out, cap, NULL, NULL) <= 0) out[0] = 0;
 }
 
+static int GameInfo(const wchar_t *gameDir, wchar_t *title, int nt, wchar_t *ver, int nv)   /* 1 = param.json was read */
+{
+    wchar_t path[MAX_PATH]; Buf pj = { 0 }; int ok = 0;
+    title[0] = ver[0] = 0;
+    JoinPath(path, MAX_PATH, gameDir, L"sce_sys\\param.json");
+    if (gameDir[0] && ReadTrimmed(path, &pj, 65536, 0) && pj.p) {
+        JsonStr(pj.p, "\"titleId\"", title, nt);
+        JsonStr(pj.p, "\"contentVersion\"", ver, nv);
+        ok = 1;
+    }
+    free(pj.p);
+    return ok;
+}
+
+void LaunchGameVersion(const wchar_t *gameDir, wchar_t *ver, int n)
+{
+    wchar_t title[32]; GameInfo(gameDir, title, 32, ver, n);
+}
+
+int LaunchGameVersionOld(const wchar_t *ver)
+{
+    int a, b;
+    return swscanf(ver, L"%d.%d", &a, &b) == 2 && a * 1000 + b < 1006;
+}
+
 int LaunchMakeReport(const int *v, const LaunchConfig *cfg, const wchar_t *extra, int open, wchar_t *msg, int n)
 {
     SYSTEMTIME t; GetLocalTime(&t);
@@ -1613,15 +1638,9 @@ int LaunchMakeReport(const int *v, const LaunchConfig *cfg, const wchar_t *extra
     }
 
     /* game and engine */
-    wchar_t gameVer[64] = L"not found", title[32] = L"";
-    JoinPath(path, MAX_PATH, cfg->gameDir, L"sce_sys\\param.json");
-    Buf pj = { 0 };
-    if (cfg->gameDir[0] && ReadTrimmed(path, &pj, 65536, 0) && pj.p) {
-        JsonStr(pj.p, "\"titleId\"", title, 32);
-        JsonStr(pj.p, "\"contentVersion\"", gameVer, 64);
-        if (!gameVer[0]) lstrcpynW(gameVer, L"unknown", 64);
-    }
-    free(pj.p);
+    wchar_t gameVer[64], title[32];
+    if (!GameInfo(cfg->gameDir, title, 32, gameVer, 64)) lstrcpynW(gameVer, L"not found", 64);
+    else if (!gameVer[0]) lstrcpynW(gameVer, L"unknown", 64);
     wchar_t game[96]; _snwprintf(game, 96, L"%s %s", title, gameVer); game[95] = 0;
     BufF(&r, L"Game:     %s\r\n", game);
     const wchar_t *exe = v[LO_ENGINE] ? L"kyty_emulator-merge.exe" : L"kyty_emulator.exe";
@@ -2156,6 +2175,18 @@ int LaunchSelfTest(void)
             LaunchLogEnding("first line that is long\nsecond line\nthe end\n", o, sizeof o); if (strcmp(o, "second line\nthe end")) return 9058;
             LaunchLogEnding("", o, sizeof o); if (o[0]) return 9058;
             LaunchLogEnding("Last words: 1234567890\xc3\xa9", o, sizeof o); if (strcmp(o, "Last words: 1234567890")) return 9059;
+        }
+        {   /* the game's version from param.json */
+            wchar_t dir[MAX_PATH], sce[MAX_PATH], file[MAX_PATH], ver[32];
+            if (LaunchGameVersionOld(L"") || LaunchGameVersionOld(L"unknown") || LaunchGameVersionOld(L"01.006.000") || LaunchGameVersionOld(L"01.010.000")
+                || LaunchGameVersionOld(L"02.000.000") || !LaunchGameVersionOld(L"01.005.000") || !LaunchGameVersionOld(L"01.004.000")) return 9060;
+            GetTempPathW(MAX_PATH, dir); JoinPath(sce, MAX_PATH, dir, L"sce_sys"); JoinPath(file, MAX_PATH, sce, L"param.json");
+            LaunchGameVersion(L"", ver, 32); if (ver[0]) return 9061;
+            CreateDirectoryW(sce, NULL);
+            FILE *pf = _wfopen(file, L"wb"); if (!pf) return 9061;
+            fputs("{\n  \"contentId\": \"X\",\n  \"contentVersion\": \"01.005.000\",\n  \"titleId\": \"PPSA23566\"\n}\n", pf); fclose(pf);
+            LaunchGameVersion(dir, ver, 32); DeleteFileW(file); RemoveDirectoryW(sce);
+            if (wcscmp(ver, L"01.005.000")) return 9061;
         }
         if (LaunchUpscaler(&big) != 1 || LaunchUpscaler(&amd) != 2 || LaunchUpscaler(&gtx) != 2 || LaunchUpscaler(&none) != 1) return 9050;
     }
