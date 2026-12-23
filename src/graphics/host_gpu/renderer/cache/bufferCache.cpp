@@ -2,6 +2,7 @@
 #include "graphics/host_gpu/renderer/hitStats.h"
 #include "graphics/host_gpu/renderer/passCensus.h"
 #include "graphics/host_gpu/renderer/cache/bufferCache.h"
+#include "graphics/host_gpu/renderer/cache/gcLimits.h"
 
 #include "common/alignment.h"
 #include "common/assert.h"
@@ -971,6 +972,12 @@ BufferCache::BufferCache(GraphicContext& graphics, CommandScheduler& scheduler,
 	const auto critical  = std::min(budget - 2 * threshold / 10, budget - GiB / 2);
 	m_trigger_gc_memory  = static_cast<uint64_t>(std::max<int64_t>(expected, GiB));
 	m_critical_gc_memory = static_cast<uint64_t>(std::max<int64_t>(critical, 2 * GiB));
+	if (NewGcLimitsEnabled()) {
+		// The same total is compared with the texture cache's limits.
+		const auto limits    = CacheGcLimits(static_cast<uint64_t>(budget));
+		m_trigger_gc_memory  = std::max(m_trigger_gc_memory, limits.pressure);
+		m_critical_gc_memory = std::max(m_critical_gc_memory, limits.critical);
+	}
 }
 
 BufferCache::~BufferCache() {

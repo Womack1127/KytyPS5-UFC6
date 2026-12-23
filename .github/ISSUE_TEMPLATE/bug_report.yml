@@ -79,6 +79,15 @@ body:
       placeholder: "High · PS5 Pro · DLSS Quality · 1440p · 60 FPS · Fullscreen"
 
   - type: textarea
+    id: error
+    attributes:
+      label: End of the log
+      description: The launcher fills this in after a crash. It helps even when the zip is missing.
+      render: text
+    validations:
+      required: false
+
+  - type: textarea
     id: report
     attributes:
       label: Report zip

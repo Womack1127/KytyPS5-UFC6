@@ -164,6 +164,8 @@ typedef struct {
 } LaunchPc;
 void LaunchDetectPc(const int *v, const LaunchConfig *cfg, LaunchPc *pc);
 void LaunchAutoSettings(const LaunchPc *pc, int *v);
+int  LaunchUsableUpscaler(const LaunchPc *pc, int pro, int fsrThere);   /* the LO_PRO a start uses */
+void LaunchLogEnding(const char *log, char *out, int cap);  /* the end of a play log, for the issue form */
 int  LaunchUpscaler(const LaunchPc *pc);                    /* what the presets upscale with: 1 = DLSS, 2 = FSR */
 double LaunchScreenHz(void);                                /* the primary screen's exact refresh rate, 0 = unknown */
 void LaunchFrameMs(int opt, double hz, wchar_t *out, int n); /* the engine's frame cap in ms, empty = none */

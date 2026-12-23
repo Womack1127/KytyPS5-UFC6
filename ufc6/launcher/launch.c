@@ -557,6 +557,13 @@ int LaunchUpscaler(const LaunchPc *pc)
     return pc->vendor == 0x10DE && wcsstr(pc->gpu, L"RTX") ? 1 : 2;
 }
 
+/* The LO_PRO to start with: DLSS chosen on a card that cannot run it (a GTX, Radeon or Intel card, or a changed one)
+   would leave PS5 Pro mode with a plain stretch, so it starts with FSR when AMD's files are there. */
+int LaunchUsableUpscaler(const LaunchPc *pc, int pro, int fsrThere)
+{
+    return pro == 1 && fsrThere && LaunchUpscaler(pc) == 2 ? 2 : pro;
+}
+
 void LaunchApplyPreset(int preset, int upscaler, int *v, int save)
 {
     if (preset < 0 || preset >= 4) return;
@@ -1175,6 +1182,16 @@ int LaunchStart(const int *v, const LaunchConfig *cfg, wchar_t *msg, int n)
             return 6;
         }
     }
+    int start[NLOPTS], useFsr = 0;
+    if (v[LO_PRO] == 1) {
+        wchar_t dir[MAX_PATH], loader[MAX_PATH]; LaunchPc pc;
+        LaunchDetectPc(v, cfg, &pc);
+        LaunchFsrDir(cfg, dir, MAX_PATH); JoinPath(loader, MAX_PATH, dir, L"amd_fidelityfx_loader_vk.dll");
+        memcpy(start, v, sizeof start);
+        start[LO_PRO] = LaunchUsableUpscaler(&pc, v[LO_PRO], PathExists(loader));
+        useFsr = start[LO_PRO] != v[LO_PRO];
+        v = start;   /* this start only: the saved choice stays */
+    }
     LaunchPathStatus pst;
     LaunchValidatePaths(v, cfg, &pst);
     if (!pst.ok) { lstrcpynW(msg, pst.summary, n); return 2; }
@@ -1375,7 +1392,8 @@ int LaunchStart(const int *v, const LaunchConfig *cfg, wchar_t *msg, int n)
         } else if (job) CloseHandle(job);
     }
     CloseHandle(CreateThread(NULL, 0, Watch, NULL, 0, NULL));
-    _snwprintf(msg, n, L"Started %s with %d patches. Log: _Logs\\%s_play.log%s", exe, nmods, stamp,
+    _snwprintf(msg, n, L"Started %s with %d patches%s. Log: _Logs\\%s_play.log%s", exe, nmods,
+               useFsr ? L" and FSR (this graphics card cannot run DLSS)" : L"", stamp,
                afterCrash ? L". Crash report run (this run only): slower, Multi-thread rendering off; your settings are unchanged" : L"");
     return 0;
 }
@@ -1397,6 +1415,24 @@ void LaunchOpenLastLog(void)
 }
 
 /* ---------------------------------------------------------------- problem report */
+/* What the log says about the end of the game, for the issue form (many reports come without the zip): from the last
+   "Last words" on, else the end of the log. At most cap - 1 bytes, whole lines at the start. */
+void LaunchLogEnding(const char *log, char *out, int cap)
+{
+    const char *from = NULL, *end = log + strlen(log);
+    for (const char *p = log; (p = strstr(p, "Last words")) != NULL; p++) from = p;
+    while (end > log && isspace((unsigned char)end[-1])) end--;
+    if (!from || from >= end) {
+        from = end - log > cap - 1 ? end - (cap - 1) : log;
+        if (from > log) { const char *nl = memchr(from, '\n', (size_t)(end - from)); if (nl) from = nl + 1; }
+    }
+    int k = 0;
+    for (const char *p = from; p < end && k < cap - 1; p++) if (*p != '\r') out[k++] = *p;
+    while (k > 0 && ((unsigned char)out[k - 1] & 0xC0) == 0x80) k--;   /* no half UTF-8 character at the cut */
+    if (k > 0 && (unsigned char)out[k - 1] >= 0xC0) k--;
+    out[k] = 0;
+}
+
 #define REPO_URL L"https://github.com/Womack1127/KytyPS5-UFC6"
 
 typedef struct { char *p; size_t n, cap; } Buf;
@@ -1483,8 +1519,9 @@ static void UrlAdd(wchar_t *url, int cap, const wchar_t *key, const wchar_t *val
 {
     char u[1024]; wchar_t *o = url + wcslen(url), *end = url + cap - 4;
     int k = WideCharToMultiByte(CP_UTF8, 0, val, -1, u, sizeof u, NULL, NULL);
+    if (end - o < (int)wcslen(key) + 6) return;
     o += _snwprintf(o, end - o, L"&%s=", key);
-    for (int i = 0; i < k - 1 && o < end; i++) {
+    for (int i = 0; i < k - 1 && end - o >= 4; i++) {   /* room for a whole %XX */
         unsigned char c = (unsigned char)u[i];
         if (isalnum(c) || c == '-' || c == '.' || c == '_' || c == '~') *o++ = c;
         else o += _snwprintf(o, end - o, L"%%%02X", c);
@@ -1632,12 +1669,15 @@ int LaunchMakeReport(const int *v, const LaunchConfig *cfg, const wchar_t *extra
 
     /* the files: report.txt, the last game's log and GPU log, the patch the game ran with */
     int nf = 1;
+    wchar_t ending[420] = L"";
     Redact(&r, names, REPL, 4);
     JoinPath(path, MAX_PATH, rep, L"report.txt"); WriteBuf(path, &r); free(r.p);
     if (s.logFile[0]) {
         Buf lg = { 0 };
         if (ReadTrimmed(s.logFile, &lg, 2u << 20, 20u << 20)) {
             Redact(&lg, names, REPL, 4);
+            char tail[420]; LaunchLogEnding(lg.p ? lg.p : "", tail, sizeof tail);
+            MultiByteToWideChar(CP_UTF8, 0, tail, -1, ending, 420); ending[419] = 0;
             JoinPath(path, MAX_PATH, rep, s.logName); WriteBuf(path, &lg); nf++;
         }
         free(lg.p);
@@ -1681,6 +1721,7 @@ int LaunchMakeReport(const int *v, const LaunchConfig *cfg, const wchar_t *extra
     UrlAdd(url, 4096, L"windows", winv);
     UrlAdd(url, 4096, L"game", game);
     UrlAdd(url, 4096, L"settings", sum);
+    if (s.exitKnown && s.exitCode && ending[0]) UrlAdd(url, 2040, L"error", ending);   /* last and cut to fit: Windows opens links up to about 2,080 characters */
     if (open) ShellExecuteW(NULL, L"open", url, NULL, NULL, SW_SHOWNORMAL);
     else {
         Buf u = { 0 }; BufF(&u, L"%s", url);
@@ -2105,6 +2146,15 @@ int LaunchSelfTest(void)
         LaunchAutoSettings(&amd, a);
         if (a[LO_PRO] || a[LO_RES] != RES_810 || a[LO_CROWD] || a[LO_OUTPUT] != OUT_1080) return 9033;
         LaunchPc gtx = { L"NVIDIA GeForce GTX 1080", 0x10DE, 8192, 0, 12, 16, 1920, 1080 }, none; ZeroMemory(&none, sizeof none);
+        if (LaunchUsableUpscaler(&gtx, 1, 1) != 2 || LaunchUsableUpscaler(&amd, 1, 1) != 2 || LaunchUsableUpscaler(&amd, 1, 0) != 1 ||
+            LaunchUsableUpscaler(&big, 1, 1) != 1 || LaunchUsableUpscaler(&amd, 0, 1) != 0 || LaunchUsableUpscaler(&big, 2, 1) != 2) return 9056;
+        {
+            char o[24];
+            LaunchLogEnding("a\nLast words: x\nb\nLast words: y\r\nz\n\n", o, sizeof o); if (strcmp(o, "Last words: y\nz")) return 9057;
+            LaunchLogEnding("first line that is long\nsecond line\nthe end\n", o, sizeof o); if (strcmp(o, "second line\nthe end")) return 9058;
+            LaunchLogEnding("", o, sizeof o); if (o[0]) return 9058;
+            LaunchLogEnding("Last words: 1234567890\xc3\xa9", o, sizeof o); if (strcmp(o, "Last words: 1234567890")) return 9059;
+        }
         if (LaunchUpscaler(&big) != 1 || LaunchUpscaler(&amd) != 2 || LaunchUpscaler(&gtx) != 2 || LaunchUpscaler(&none) != 1) return 9050;
     }
     {   /* PS5 Pro + FSR: summary and the fsr folder beside the dlss folder */

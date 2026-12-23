@@ -1,6 +1,7 @@
 #include "graphics/host_gpu/renderer/forkJoin.h"
 #include "graphics/host_gpu/renderer/hitStats.h"
 #include "graphics/host_gpu/renderer/cache/textureCache.h"
+#include "graphics/host_gpu/renderer/cache/gcLimits.h"
 
 #include "common/alignment.h"
 #include "common/assert.h"
@@ -501,6 +502,14 @@ void SetDirtyTrackPaused(bool paused) noexcept {
 	g_dirty_track_paused.store(paused, std::memory_order_relaxed);
 }
 
+bool NewGcLimitsEnabled() noexcept {
+	static const bool enabled = [] {
+		const char* text = KYTY_GETENV("KYTY_GC_LIMITS");
+		return text == nullptr || std::strcmp(text, "0") != 0;
+	}();
+	return enabled;
+}
+
 TextureCache::TextureCache(GraphicContext& graphics, CommandScheduler& scheduler,
                            PageManager& page_manager, BufferCache& buffer_cache)
     : m_graphics(graphics), m_scheduler(scheduler), m_page_manager(page_manager),
@@ -513,15 +522,17 @@ TextureCache::TextureCache(GraphicContext& graphics, CommandScheduler& scheduler
 		m_dirty_refresh = std::make_unique<DirtyRefresh>(graphics, scheduler);
 	}
 	if (m_graphics.CanReportMemoryUsage()) {
-		constexpr int64_t GiB = 1024ll * 1024 * 1024;
-		const auto        budget =
-		    static_cast<int64_t>(std::min<uint64_t>(m_graphics.GetTotalMemoryBudget(), INT64_MAX));
-		const auto threshold = std::min<int64_t>(budget, 8 * GiB);
-		m_pressure_gc_memory = static_cast<uint64_t>(
-		    std::max<int64_t>(std::min(budget - 6 * threshold / 10, budget - GiB), GiB + GiB / 2));
-		m_critical_gc_memory = static_cast<uint64_t>(
-		    std::max<int64_t>(std::min(budget - 2 * threshold / 10, budget - GiB / 2), 3 * GiB));
-		m_trigger_gc_memory = static_cast<uint64_t>(std::max<int64_t>((budget - threshold) / 2, 0));
+		const auto budget    = m_graphics.GetTotalMemoryBudget();
+		const auto limits    = NewGcLimitsEnabled() ? CacheGcLimits(budget) : OldGcLimits(budget);
+		m_trigger_gc_memory  = limits.trigger;
+		m_pressure_gc_memory = limits.pressure;
+		m_critical_gc_memory = limits.critical;
+		std::printf("texture cache: %s limits, budget %llu MiB, collects from %llu, pressure %llu, critical %llu MiB\n",
+		            NewGcLimitsEnabled() ? "new" : "former", static_cast<unsigned long long>(budget >> 20u),
+		            static_cast<unsigned long long>(limits.trigger >> 20u),
+		            static_cast<unsigned long long>(limits.pressure >> 20u),
+		            static_cast<unsigned long long>(limits.critical >> 20u));
+		std::fflush(stdout);
 	}
 }
 
@@ -6238,7 +6249,9 @@ bool TextureCache::CollectGarbage(bool pressure_only) {
 		bool           pressured  = m_total_used_memory >= m_pressure_gc_memory;
 		bool           aggressive = allow_aggressive && m_total_used_memory >= m_critical_gc_memory;
 		// Ages count presented frames (TickFrame): the former submission ages divided by 8.
-		const uint64_t minimum_age = aggressive ? 20 : pressured ? 10 : 2;
+		// With memory to spare a texture stays for about a second: after 2 frames, what a camera cut
+		// hides was thrown out and uploaded again when it came back.
+		const uint64_t minimum_age = aggressive ? 20 : pressured ? 10 : NewGcLimitsEnabled() ? 60 : 2;
 		if (pressure_only && tick < minimum_age) {
 			return;
 		}
