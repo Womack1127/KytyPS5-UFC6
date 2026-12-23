@@ -30,9 +30,10 @@ void Flush() {}
 } // namespace Loader
 
 namespace Libs::LibKernel::Memory {
-uint64_t AllocateRuntimeMemory(uint64_t /*address*/, uint64_t /*size*/, Common::VirtualMemory::Mode /*mode*/,
+// The made-up game has room for this behind its end.
+uint64_t AllocateRuntimeMemory(uint64_t address, uint64_t /*size*/, Common::VirtualMemory::Mode /*mode*/,
                                const char* /*name*/, bool /*fixed*/) {
-	return 0;
+	return address;
 }
 bool FreeGuestMemory(uint64_t /*address*/, uint64_t /*size*/) { return true; }
 } // namespace Libs::LibKernel::Memory
@@ -107,7 +108,7 @@ class Game {
 public:
 	using Move = std::function<uint64_t(uint64_t)>;
 
-	explicit Game(const Move& move): m_move(move), m_image(new uint8_t[kSize]) {
+	explicit Game(const Move& move): m_move(move), m_image(new uint8_t[kSize + 0x10000]) {
 		std::mt19937_64 random(1234);
 		for (const auto& [from, size, flags]: kPieces) {
 			// Code: "mov rax, <8 random bytes>; mov rcx, [rbp + x]; nop; nop" over and over, so that it decodes.
@@ -147,6 +148,13 @@ public:
 		float value = 0;
 		std::memcpy(&value, At(m_move(kScale) + (kScaleEnd - kScale) + disp), 4);
 		return value;
+	}
+
+	void InstallSpeedMeter() {
+		Loader::Program program;
+		program.base_vaddr  = reinterpret_cast<uint64_t>(m_image.get());
+		program.mapped_size = kSize;
+		Loader::GamePatch::ApplyBuiltIn(&program);
 	}
 
 	// Applies the rows; returns the changed addresses.
@@ -357,6 +365,33 @@ void TwoControllerLoops() {
 	CHECK(game.Scale() == 0.5f);
 }
 
+// The game speed meter hooks the function the game's clock code calls. Another version has it elsewhere, and
+// here another function with the same first instructions at the old address: that one stays as it is.
+void SpeedMeter() {
+	constexpr uint64_t Old      = 0x14FF390;
+	const std::string  prologue = "554889E541574156";
+	const auto         call     = [](uint64_t at, uint64_t to) {
+        Bytes         bytes {0xE8, 0, 0, 0, 0};
+        const int32_t offset = static_cast<int32_t>(static_cast<int64_t>(to) - static_cast<int64_t>(at + 5));
+        std::memcpy(bytes.data() + 1, &offset, 4);
+        return bytes;
+	};
+	for (const uint64_t converter: {Old, Old - 0x3A20}) {
+		Game game([](uint64_t address) { return address; });
+		game.Put(0x35156, Hex("488B4320"));
+		game.Put(0x3517B, Hex("488B4320"));
+		game.Put(0x3517F, Hex("498946084D8966104D896618"));
+		game.Put(0x353CA, Hex("482B4338488D7DC8"));
+		game.Put(0x35173, call(0x35173, converter));
+		game.Put(0x3539D, call(0x3539D, converter));
+		game.Put(Old, Hex(prologue));
+		game.Put(converter, Hex(prologue));
+		game.InstallSpeedMeter();
+		CHECK(!game.Holds(converter, prologue));
+		CHECK(converter == Old || game.Holds(Old, prologue));
+	}
+}
+
 } // namespace
 
 int main() {
@@ -364,7 +399,8 @@ int main() {
 	    {"same version", SameVersion},         {"older version", OlderVersion},
 	    {"grown function", GrownFunction},     {"moved constant", MovedConstant},
 	    {"patched check", PatchedCheck},       {"no constant", NoConstant},
-	    {"half an upscaler", HalfUpscaler},    {"two controller loops", TwoControllerLoops}};
+	    {"half an upscaler", HalfUpscaler},    {"two controller loops", TwoControllerLoops},
+	    {"speed meter", SpeedMeter}};
 	for (const auto& [name, run]: tests) {
 		std::printf("--- %s\n", name);
 		run();

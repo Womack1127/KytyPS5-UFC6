@@ -1259,8 +1259,19 @@ void InstallGameSpeed(const Program* program) {
 	// Mode 0/1 tick: mov [r14+8], rax; mov [r14+0x10], r12; mov [r14+0x18], r12 (rax advance, r12 real).
 	// Mode 2 tick: sub rax, [rbx+0x38]; lea rdi, [rbp-0x38] (then rax real; the advance is at [r14+8]).
 	// 0x14ff390 entry: push rbp; mov rbp, rsp; push r15; push r14.
-	constexpr uint64_t A = 0x3517F, AEnd = 0x3518B, B = 0x353CA, BEnd = 0x353D2, C = 0x14FF390, CEnd = 0x14FF398;
-	if (!is(A, {0x49, 0x89, 0x46, 0x08, 0x4D, 0x89, 0x66, 0x10, 0x4D, 0x89, 0x66, 0x18}) ||
+	constexpr uint64_t A = 0x3517F, AEnd = 0x3518B, B = 0x353CA, BEnd = 0x353D2;
+	// The converter is where the clock code calls it (0x14ff390 in 01.006): in another version another function,
+	// starting with the same common bytes, may lie at that address, and the hook would break it.
+	const auto called = [&](uint64_t at) -> uint64_t {
+		int32_t offset = 0;
+		if (!is(at, {0xE8})) {
+			return 0;
+		}
+		std::memcpy(&offset, reinterpret_cast<const void*>(base + at + 1), 4);
+		return at + 5 + static_cast<int64_t>(offset);
+	};
+	const uint64_t C = called(0x35173), CEnd = C + 8;
+	if (C == 0 || C != called(0x3539D) || !is(A, {0x49, 0x89, 0x46, 0x08, 0x4D, 0x89, 0x66, 0x10, 0x4D, 0x89, 0x66, 0x18}) ||
 	    !is(B, {0x48, 0x2B, 0x43, 0x38, 0x48, 0x8D, 0x7D, 0xC8}) ||
 	    !is(C, {0x55, 0x48, 0x89, 0xE5, 0x41, 0x57, 0x41, 0x56})) {
 		std::string title;
