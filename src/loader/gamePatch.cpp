@@ -557,23 +557,23 @@ bool RelocateFeature(Plan* plan, const Program& program, const std::string& name
 		if (f.count == 1 || IsCave(w.off, w.on)) {
 			continue;
 		}
-		const Found* near = nullptr;
-		auto distance     = [&](const Found& g) {
+		const Found* neighbour = nullptr; // not "near": a macro in Windows' headers
+		auto         distance  = [&](const Found& g) {
 			return std::llabs(static_cast<int64_t>(plan->writes[g.index].source_address) -
 			                  static_cast<int64_t>(w.source_address));
 		};
 		for (const auto& g: found) {
 			if (g.count == 1 && !g.cave && !g.sure && g.mask.empty() && distance(g) <= Reloc::NearBytes &&
-			    (near == nullptr || distance(g) < distance(*near))) {
-				near = &g;
+			    (neighbour == nullptr || distance(g) < distance(*neighbour))) {
+				neighbour = &g;
 			}
 		}
-		if (near == nullptr) {
+		if (neighbour == nullptr) {
 			continue;
 		}
 		const size_t n    = w.off.size();
 		auto         fits = [&](int64_t rva, const std::vector<int>& bytes) {
-			const auto& seg = near->segment;
+			const auto& seg = neighbour->segment;
 			if (rva < static_cast<int64_t>(seg.first) ||
 			    static_cast<uint64_t>(rva) + n > seg.first + seg.second) {
 				return false;
@@ -590,7 +590,7 @@ bool RelocateFeature(Plan* plan, const Program& program, const std::string& name
 			});
 		};
 		// Exactly beside the neighbour, else (longer edits) the only fit within 512 bytes of there.
-		const int64_t want   = static_cast<int64_t>(w.source_address) + shift(*near);
+		const int64_t want   = static_cast<int64_t>(w.source_address) + shift(*neighbour);
 		auto          locate = [&](const std::vector<int>& bytes) -> std::optional<int64_t> {
 			if (fits(want, bytes)) {
 				return want;
@@ -614,11 +614,11 @@ bool RelocateFeature(Plan* plan, const Program& program, const std::string& name
 		}
 		if (at) {
 			f.rva     = static_cast<uint64_t>(*at);
-			f.segment = near->segment;
+			f.segment = neighbour->segment;
 			f.count   = 1;
 			f.sure    = true;
 			::printf("Game cheat scan: %s: beside %s, %lld bytes away\n", w.mod.c_str(),
-			         plan->writes[near->index].mod.c_str(), static_cast<long long>(shift(f)));
+			         plan->writes[neighbour->index].mod.c_str(), static_cast<long long>(shift(f)));
 		}
 	}
 	std::vector<size_t> left_out;

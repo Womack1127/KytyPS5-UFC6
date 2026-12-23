@@ -1293,11 +1293,20 @@ Image::Image(GraphicContext& graphics, CommandScheduler& scheduler, const ImageI
 	create.usage         = ImageUsageFlags(graphics, info);
 	create.samples       = vulkan_sample_count(info.samples);
 
-	vk::ImageFormatProperties properties {};
-	if (graphics.GetImageFormatProperties(create.format, create.imageType, create.tiling,
-	                                      create.usage, create.flags,
-	                                      &properties) != vk::Result::eSuccess ||
-	    !static_cast<bool>(properties.sampleCounts & create.samples)) {
+	const auto supported = [&] {
+		vk::ImageFormatProperties properties {};
+		return graphics.GetImageFormatProperties(create.format, create.imageType, create.tiling, create.usage,
+		                                         create.flags, &properties) == vk::Result::eSuccess &&
+		       static_cast<bool>(properties.sampleCounts & create.samples);
+	};
+	bool ok = supported();
+	if (!ok && !(create.usage & vk::ImageUsageFlagBits::eStorage)) {
+		// Only storage views need a usage the image's own format lacks; some drivers refuse the flag for
+		// images without storage, e.g. multisampled ones (upstream 8502d8a).
+		create.flags &= ~vk::ImageCreateFlags(vk::ImageCreateFlagBits::eExtendedUsage);
+		ok = supported();
+	}
+	if (!ok) {
 		EXIT("image format does not support required usage: format=%d type=%d usage=0x%x "
 		     "flags=0x%x samples=%u\n",
 		     static_cast<int>(create.format), static_cast<int>(create.imageType),
