@@ -467,7 +467,10 @@ void LaunchFirstRun(int *v, const LaunchConfig *cfg)
     if (RegReadDword(L"launch.first_run_done", &done)) return;
     wchar_t probe[MAX_PATH];
     JoinPath(probe, MAX_PATH, cfg->dlssDir, L"nvngx_dlss.dll");
-    if (PathExists(probe)) LaunchApplyPreset(LPRE_HIGH, v, 1);   /* PS5 Pro + DLSS Quality, crowd on */
+    LaunchPc pc; LaunchDetectPc(v, cfg, &pc);
+    int upscaler = LaunchUpscaler(&pc);
+    /* the DLSS file can be there on a card that cannot run it (a copied folder, a changed card) */
+    if (PathExists(probe) && upscaler == 1) LaunchApplyPreset(LPRE_HIGH, upscaler, v, 1);   /* PS5 Pro + DLSS Quality, crowd on */
     else { v[LO_RES] = RES_1080; LaunchSave(LO_RES, RES_1080); }  /* no DLSS: 3D at the output size */
     RegWriteDword(L"launch.first_run_done", 1);
 #else
@@ -518,7 +521,8 @@ void LaunchSaveUserName(const wchar_t *name)
 /* ---------------------------------------------------------------- graphics presets */
 /* Output resolution is not part of a preset: it follows the player's monitor (LaunchFirstRun), not the quality. */
 typedef struct {
-    int pro, dlss, res, shadowq, crowd, dof, blur, grain, filmic, vignette, dirt, fxaa, tuned;
+    int pro;   /* PS5 Pro mode; which upscaler it uses (DLSS or FSR) follows the card, see LaunchUpscaler */
+    int dlss, res, shadowq, crowd, dof, blur, grain, filmic, vignette, dirt, fxaa, tuned;
 } GfxPreset;
 
 static const GfxPreset PRESETS[4] = {
@@ -532,7 +536,7 @@ int LaunchDetectPreset(const int *v)
 {
     for (int p = 0; p < 4; p++) {
         const GfxPreset *g = &PRESETS[p];
-        if (v[LO_PRO] != g->pro) continue;
+        if (!v[LO_PRO] != !g->pro) continue;   /* DLSS and FSR both count */
         if (g->pro && v[LO_DLSS] != g->dlss) continue;
         if (!g->pro && v[LO_RES] != g->res) continue;
         if (v[LO_SHADOWQ] == g->shadowq && v[LO_CROWD] == g->crowd &&
@@ -545,7 +549,15 @@ int LaunchDetectPreset(const int *v)
     return LPRE_CUSTOM;
 }
 
-void LaunchApplyPreset(int preset, int *v, int save)
+/* The upscaler a preset uses, as LO_PRO counts them: 1 = DLSS on NVIDIA RTX cards, 2 = FSR on every other card.
+   1 also when no card was found, as before. */
+int LaunchUpscaler(const LaunchPc *pc)
+{
+    if (!pc->vendor) return 1;
+    return pc->vendor == 0x10DE && wcsstr(pc->gpu, L"RTX") ? 1 : 2;
+}
+
+void LaunchApplyPreset(int preset, int upscaler, int *v, int save)
 {
     if (preset < 0 || preset >= 4) return;
     const GfxPreset *g = &PRESETS[preset];
@@ -555,7 +567,7 @@ void LaunchApplyPreset(int preset, int *v, int save)
         LO_FILM_DIRT, LO_FXAA, LO_TUNED
     };
     int vals[] = {
-        g->pro, g->dlss, g->res, g->shadowq, g->crowd,
+        g->pro ? upscaler : 0, g->dlss, g->res, g->shadowq, g->crowd,
         g->dof, g->blur, g->grain, g->filmic, g->vignette,
         g->dirt, g->fxaa, g->tuned
     };
@@ -1004,6 +1016,35 @@ static void BuildCommandLine(const int *v, const LaunchConfig *cfg, const wchar_
 
 /* LO_FPS: 60 FPS, Off, 50, 40, 30 */
 static const wchar_t *const FRAME_MS[5] = { L"16.668", NULL, L"20", L"25", L"33.334" };
+/* The primary screen's exact refresh rate (59.94 is not 60 here, unlike in EnumDisplaySettings), 0 = unknown. */
+double LaunchScreenHz(void)
+{
+    UINT32 np = 0, nm = 0; double hz = 0;
+    if (GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &np, &nm) != ERROR_SUCCESS || !np || !nm) return 0;
+    DISPLAYCONFIG_PATH_INFO *p = calloc(np, sizeof *p); DISPLAYCONFIG_MODE_INFO *m = calloc(nm, sizeof *m);
+    if (p && m && QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS, &np, p, &nm, m, NULL) == ERROR_SUCCESS)
+        for (UINT32 i = 0; i < np && !hz; i++) {
+            UINT32 s = p[i].sourceInfo.modeInfoIdx;
+            if (s >= nm || m[s].infoType != DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE) continue;
+            if (m[s].sourceMode.position.x || m[s].sourceMode.position.y) continue;   /* the primary is at 0,0 */
+            DISPLAYCONFIG_RATIONAL r = p[i].targetInfo.refreshRate;
+            if (r.Denominator) hz = (double)r.Numerator / r.Denominator;
+        }
+    free(p); free(m);
+    return hz;
+}
+
+/* The engine's frame cap in ms for LO_FPS, empty = none. "60 FPS" is a hair under 60; on a screen just under 60 Hz
+   (59.94, 59.95) that is faster than the screen, and with VSync the frames then queue up and add lag, so there it is
+   a hair under the screen instead. */
+void LaunchFrameMs(int opt, double hz, wchar_t *out, int n)
+{
+    lstrcpynW(out, FRAME_MS[opt] ? FRAME_MS[opt] : L"", n);
+    if (opt != 0 || hz < 58.9 || hz >= 60.0) return;
+    if (hz < 59.5) hz = 60000.0 / 1001.0;   /* some drivers cut 59.94 down to 59 */
+    _snwprintf(out, n, L"%.3f", 1000.0 / hz + 0.0013); out[n - 1] = 0;
+}
+
 static const wchar_t *LaunchFpsLabel(int i)
 {
     static const wchar_t *const L[5] = { L"60 FPS", L"Uncapped", L"50 FPS", L"40 FPS", L"30 FPS" };
@@ -1176,7 +1217,8 @@ int LaunchStart(const int *v, const LaunchConfig *cfg, wchar_t *msg, int n)
     Env(L"KYTY_BDA_ZERO_PAGE", L"0");
     Env(L"KYTY_VIDEO_OUT_FHD", L"1");
     Env(L"KYTY_DEBUG_SKIP_SHADERS", L"f09e3f823e353e6f");
-    Env(L"KYTY_DEBUG_FRAME_LIMIT_MS", FRAME_MS[v[LO_FPS]]);
+    wchar_t frameMs[16]; LaunchFrameMs(v[LO_FPS], LaunchScreenHz(), frameMs, 16);
+    Env(L"KYTY_DEBUG_FRAME_LIMIT_MS", frameMs[0] ? frameMs : NULL);
     static const wchar_t *const ON[] = {
         L"KYTY_READBACK_QUEUE", L"KYTY_UNMAP_SKIP_DRAIN", L"KYTY_STAGING_DEVICE",
         L"KYTY_GLOBAL_BARRIER_LITE", L"KYTY_COMPUTE_CHAIN", L"KYTY_CHAIN_IMAGE_SKIP", L"KYTY_SAMPLE_GENERAL",
@@ -1959,6 +2001,57 @@ int X20RunBleTest(const LaunchConfig *cfg, char *outBuf, int outCap, DWORD *exit
     return 0;
 }
 
+/* ---------------------------------------------------------------- update check */
+/* The SHA-256 GitHub lists for a release file ("digest": "sha256:<64 hex>" after the file's "name") in the JSON of
+   /releases/latest, in lower case. 0 = not listed. Quotes inside the release notes are escaped there, so text in the
+   notes cannot pass for a file entry. */
+int LaunchAssetSha256(const char *json, const wchar_t *file, char hex[65])
+{
+    char want[128];
+    hex[0] = 0;
+    if (!json || WideCharToMultiByte(CP_UTF8, 0, file, -1, want, sizeof want, NULL, NULL) <= 1) return 0;
+    size_t wl = strlen(want);
+    for (const char *p = json; (p = strstr(p, "\"name\"")) != NULL;) {
+        p += 6; p += strspn(p, " \t\r\n:");
+        if (*p != '"' || strncmp(p + 1, want, wl) || p[1 + wl] != '"') continue;
+        const char *end = strstr(p, "\"browser_download_url\""), *d = strstr(p, "\"digest\"");
+        if (!end || !d || d > end) return 0;
+        d += 8; d += strspn(d, " \t\r\n:");
+        if (strncmp(d, "\"sha256:", 8)) return 0;   /* null on files uploaded before mid-2025 */
+        d += 8;
+        for (int i = 0; i < 64; i++) {
+            if (!isxdigit((unsigned char)d[i])) { hex[0] = 0; return 0; }
+            hex[i] = (char)tolower((unsigned char)d[i]);
+        }
+        hex[64] = 0;
+        if (d[64] == '"') return 1;
+        hex[0] = 0; return 0;
+    }
+    return 0;
+}
+
+/* SHA-256 of an open file, from its start, in lower-case hex. 0 = could not read it. */
+int LaunchFileSha256(HANDLE h, char hex[65])
+{
+    HCRYPTPROV prov = 0; HCRYPTHASH hash = 0; int ok = 0;
+    BYTE *buf = malloc(1 << 20);
+    hex[0] = 0;
+    if (buf && SetFilePointer(h, 0, NULL, FILE_BEGIN) != INVALID_SET_FILE_POINTER &&
+        CryptAcquireContextW(&prov, NULL, NULL, PROV_RSA_AES, CRYPT_VERIFYCONTEXT) &&
+        CryptCreateHash(prov, CALG_SHA_256, 0, 0, &hash)) {
+        DWORD got = 0;
+        ok = 1;
+        while (ok && (ok = ReadFile(h, buf, 1 << 20, &got, NULL)) && got) ok = CryptHashData(hash, buf, got, 0);
+        BYTE sum[32]; DWORD len = sizeof sum;
+        ok = ok && CryptGetHashParam(hash, HP_HASHVAL, sum, &len, 0) && len == 32;
+        for (int i = 0; ok && i < 32; i++) sprintf(hex + 2 * i, "%02x", sum[i]);
+    }
+    if (hash) CryptDestroyHash(hash);
+    if (prov) CryptReleaseContext(prov, 0);
+    free(buf);
+    return ok != 0;
+}
+
 /* ---------------------------------------------------------------- self-test */
 int LaunchSelfTest(void)
 {
@@ -1992,9 +2085,12 @@ int LaunchSelfTest(void)
 
     /* 3. Graphics preset apply + detect + Custom fallback */
     for (int pr = 0; pr < 4; pr++) {
-        LaunchApplyPreset(pr, tv, 0);
-        if (LaunchDetectPreset(tv) != pr) return 9011;
+        for (int up = 1; up <= 2; up++) {   /* with DLSS and with FSR */
+            LaunchApplyPreset(pr, up, tv, 0);
+            if (LaunchDetectPreset(tv) != pr || tv[LO_PRO] != (pr == LPRE_LOW ? 0 : up)) return 9011;
+        }
     }
+    LaunchApplyPreset(LPRE_ULTRA, 1, tv, 0);
     tv[LO_CROWD] = !tv[LO_CROWD];
     if (LaunchDetectPreset(tv) != LPRE_CUSTOM) return 9012;
     {   /* Auto for my PC: three PCs */
@@ -2008,6 +2104,8 @@ int LaunchSelfTest(void)
         if (a[LO_OUTPUT] != OUT_1080 || !a[LO_PRO] || a[LO_DLSS] != 3 || !a[LO_CROWD] || !a[LO_SHADOWQ]) return 9032;
         LaunchAutoSettings(&amd, a);
         if (a[LO_PRO] || a[LO_RES] != RES_810 || a[LO_CROWD] || a[LO_OUTPUT] != OUT_1080) return 9033;
+        LaunchPc gtx = { L"NVIDIA GeForce GTX 1080", 0x10DE, 8192, 0, 12, 16, 1920, 1080 }, none; ZeroMemory(&none, sizeof none);
+        if (LaunchUpscaler(&big) != 1 || LaunchUpscaler(&amd) != 2 || LaunchUpscaler(&gtx) != 2 || LaunchUpscaler(&none) != 1) return 9050;
     }
     {   /* PS5 Pro + FSR: summary and the fsr folder beside the dlss folder */
         int a[NLOPTS]; memcpy(a, tv, sizeof a); a[LO_PRO] = 2; a[LO_DLSS] = 1;
@@ -2025,7 +2123,7 @@ int LaunchSelfTest(void)
                 !wcsstr(miss, L"sl.interposer.dll") || !wcsstr(miss, L"nvngx_dlssg.dll")) return 9038;
         }
     }
-    tv[LO_OUTPUT] = OUT_720; LaunchApplyPreset(LPRE_ULTRA, tv, 0);   /* a preset keeps the monitor's output */
+    tv[LO_OUTPUT] = OUT_720; LaunchApplyPreset(LPRE_ULTRA, 1, tv, 0);   /* a preset keeps the monitor's output */
     if (tv[LO_OUTPUT] != OUT_720 || LaunchDetectPreset(tv) != LPRE_ULTRA) return 9030;
 
     /* 4. Command-line builder verifies all new emulator flags */
@@ -2061,6 +2159,29 @@ int LaunchSelfTest(void)
         wchar_t ms[16]; const double want[5] = { 60, 0, 50, 40, 30 };
         const wchar_t *t = FRAME_MS[i];
         if (t ? fabs(1000.0 / _wtof(lstrcpynW(ms, t, 16)) - want[i]) > 0.02 : want[i] != 0) return 9045;
+        /* never faster than a screen just under 60 Hz, never more than 0.02 FPS under it, unchanged on other screens */
+        const double hz[6] = { 60000.0 / 1001.0, 59.951, 59.0, 0, 60.0, 143.98 };
+        for (int k = 0; k < 6; k++) {
+            wchar_t got[16]; LaunchFrameMs(i, hz[k], got, 16);
+            double fps = got[0] ? 1000.0 / _wtof(got) : 0, screen = k == 2 ? hz[0] : hz[k];
+            if (i || k > 2) { if (wcscmp(got, t ? t : L"")) return 9051; }
+            else if (fps >= screen || fps < screen - 0.02) return 9052;
+        }
+    }
+    {   /* the update's checksum: the right file's, not another one's or one quoted in the notes; and the hash itself */
+        static const char J[] = "{\"tag_name\": \"v9.9\", \"name\": \"v9.9\", \"assets\": [{\"name\": \"N.zip\", \"browser_download_url\": \"x\"}, {\"name\": \"A-AMD.zip\", \"size\": 1, \"digest\": "
+            "\"sha256:BA7816BF8F01CFEA414140DE5DAE2223B00361A396177A9CB410FF61F20015AD\", \"browser_download_url\": \"x\"}, "
+            "{\"name\":\"A.zip\",\"digest\":null,\"browser_download_url\":\"x\"}], \"body\": \"\\\"name\\\": \\\"B.zip\\\", \\\"digest\\\"\"}";
+        static const char ABC[] = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+        char hex[65]; wchar_t tmp[MAX_PATH], file[MAX_PATH]; DWORD wrote;
+        if (!LaunchAssetSha256(J, L"A-AMD.zip", hex) || strcmp(hex, ABC)) return 9053;
+        if (LaunchAssetSha256(J, L"N.zip", hex) || LaunchAssetSha256(J, L"A.zip", hex) || hex[0] || LaunchAssetSha256(J, L"B.zip", hex) || LaunchAssetSha256("{}", L"A.zip", hex)) return 9054;
+        GetTempPathW(MAX_PATH, tmp); JoinPath(file, MAX_PATH, tmp, L"_ufc6-sha.txt");
+        HANDLE h = CreateFileW(file, GENERIC_READ | GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_FLAG_DELETE_ON_CLOSE, NULL);
+        if (h == INVALID_HANDLE_VALUE) return 9055;
+        int ok = WriteFile(h, "abc", 3, &wrote, NULL) && LaunchFileSha256(h, hex) && !strcmp(hex, ABC);
+        CloseHandle(h);
+        if (!ok) return 9055;
     }
     /* 5b. X20 option defaults, parent-dir derivation, and command-line format (no processes started) */
     if (strcmp(LOPTS[LO_X20].id, "x20") || LOPTS[LO_X20].def != 0) return 9016;

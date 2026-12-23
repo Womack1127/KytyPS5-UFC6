@@ -266,6 +266,7 @@ static wchar_t g_dlssTarget[MAX_PATH];
 /* Updates: only a release folder (version.txt from make_release.py) checks GitHub for a newer release. */
 static wchar_t g_myVer[32], g_updTag[32], g_updZipName[96], g_updApply[MAX_PATH];
 static wchar_t g_updNotes[2048];
+static char g_updHash[65];   /* the zip's SHA-256 from GitHub's release list; empty = none listed */
 static int g_updAvail = 0, g_updBusy = 0, g_updAmd = 0;
 static HWND g_bleDlg = NULL;
 
@@ -1459,8 +1460,8 @@ static DWORD WINAPI BleTestWorker(void *arg)
 /* ---- Updates ----------------------------------------------------------------------------------------------
    version.txt beside the launcher ("v1.3.2" or "v1.3.2-AMD", written by make_release.py) turns this on; dev folders
    have none. At start a thread reads GitHub's latest release; a newer tag offers its notes once per launch (Cancel
-   skips that version). Update downloads the matching zip, unpacks it with Windows' tar, and a small script copies it
-   over this folder after the launcher exits (user data: settings in the registry, _* folders, dlss are not in the
+   skips that version). Update downloads the matching zip, checks it against the SHA-256 GitHub lists for it (no match
+   or no checksum = no update), unpacks it with Windows' tar, and a small script copies it over this folder after the launcher exits (user data: settings in the registry, _* folders, dlss are not in the
    zip, so they stay), then starts the new launcher. */
 static const wchar_t *UPD_REPO = L"https://github.com/Womack1127/KytyPS5-UFC6";   /* + 19 = owner/repo */
 
@@ -1540,6 +1541,9 @@ static DWORD WINAPI UpdateCheckWorker(LPVOID param)
     wchar_t tag[32];
     if (json && JsonStr(json, "tag_name", tag, 32) && VerNewer(tag, g_myVer)) {
         lstrcpynW(g_updTag, tag, 32);
+        _snwprintf(g_updZipName, 96, L"UFC6-Kyty-%s%s", g_updTag, g_updAmd ? L"-AMD" : L""); g_updZipName[95] = 0;
+        wchar_t asset[104]; _snwprintf(asset, 104, L"%s.zip", g_updZipName); asset[103] = 0;
+        LaunchAssetSha256(json, asset, g_updHash);
         if (!JsonStr(json, "body", g_updNotes, 2048)) g_updNotes[0] = 0;
         PostMessageW((HWND)param, WM_UPDATE_FOUND, 0, 0);
     }
@@ -1593,7 +1597,8 @@ static void WriteUtf8(FILE *f, const wchar_t *s)
     if (m > 1) fwrite(buf, 1, (size_t)m - 1, f);
 }
 
-/* Downloads and unpacks the release, writes the apply script; WM_UPDATE_READY says whether it worked. */
+/* Downloads, checks and unpacks the release, writes the apply script; WM_UPDATE_READY says whether it worked, else why:
+   0 = download or unpacking failed, 1 = GitHub lists no checksum, 2 = the download does not match it. */
 static DWORD WINAPI UpdateApplyWorker(LPVOID param)
 {
     wchar_t tmp[MAX_PATH], work[MAX_PATH], zip[MAX_PATH], url[384], cmd[1024], src[MAX_PATH], dst[MAX_PATH], probe[MAX_PATH];
@@ -1602,13 +1607,22 @@ static DWORD WINAPI UpdateApplyWorker(LPVOID param)
     _snwprintf(cmd, 1024, L"cmd.exe /c rd /s /q \"%s\"", work); cmd[1023] = 0;
     RunWait(cmd);
     CreateDirectoryW(work, NULL);
-    _snwprintf(g_updZipName, 96, L"UFC6-Kyty-%s%s", g_updTag, g_updAmd ? L"-AMD" : L""); g_updZipName[95] = 0;
     _snwprintf(zip, MAX_PATH, L"%s\\%s.zip", work, g_updZipName); zip[MAX_PATH - 1] = 0;
     _snwprintf(url, 384, L"%s/releases/download/%s/%s.zip", UPD_REPO, g_updTag, g_updZipName); url[383] = 0;
-    int ok = SUCCEEDED(URLDownloadToFileW(NULL, url, zip, 0, NULL));
+    int why = g_updHash[0] ? 0 : 1;
+    int ok = !why && SUCCEEDED(URLDownloadToFileW(NULL, url, zip, 0, NULL));
     if (ok) {
-        _snwprintf(cmd, 1024, L"tar.exe -xf \"%s\" -C \"%s\"", zip, work); cmd[1023] = 0;
-        ok = RunWait(cmd) == 0;
+        /* open until it is unpacked: other programs can read the zip but not change it after the check */
+        HANDLE zh = CreateFileW(zip, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
+        char hex[65];
+        ok = zh != INVALID_HANDLE_VALUE && LaunchFileSha256(zh, hex);
+        if (ok && strcmp(hex, g_updHash)) { ok = 0; why = 2; }
+        if (ok) {
+            _snwprintf(cmd, 1024, L"tar.exe -xf \"%s\" -C \"%s\"", zip, work); cmd[1023] = 0;
+            ok = RunWait(cmd) == 0;
+        }
+        if (zh != INVALID_HANDLE_VALUE) CloseHandle(zh);
+        if (why) DeleteFileW(zip);
     }
     _snwprintf(src, MAX_PATH, L"%s\\%s", work, g_updZipName); src[MAX_PATH - 1] = 0;
     _snwprintf(probe, MAX_PATH, L"%s\\UFC6-Launcher.exe", src); probe[MAX_PATH - 1] = 0;
@@ -1633,7 +1647,7 @@ static DWORD WINAPI UpdateApplyWorker(LPVOID param)
             fclose(f);
         }
     }
-    PostMessageW((HWND)param, WM_UPDATE_READY, ok, 0);
+    PostMessageW((HWND)param, WM_UPDATE_READY, ok, why);
     return 0;
 }
 
@@ -1822,7 +1836,7 @@ static void DemoData(void)
         g_tog[c] = (float)g_s.want[c];
     }
     for (int i = 0; i < NMOVES; i++) { g_s.level[i] = (i * 7 + i / 3) % 6; g_s.xp[i] = i * 13 % 900; }
-    LaunchApplyPreset(LPRE_HIGH, g_lv, 0);
+    LaunchApplyPreset(LPRE_HIGH, 1, g_lv, 0);
     g_lv[LO_PRO] = 1; g_lv[LO_FG] = 2;   /* demo shows the NVIDIA frame generation setup */
     wcscpy(g_cfg.runDir, L"C:\\Users\\Demo\\kyty-ufc6\\run");
     wcscpy(g_cfg.gameDir, L"E:\\Games\\UFC 6");
@@ -1898,7 +1912,13 @@ static void Click(const Hot &h, int x)
     case H_GOTO_SET:   g_page = PAGE_SETTINGS; g_setTab = h.a; g_scroll = 0; break;
     case H_GOTO_CHEATS: GoPage(0); break;
     case H_STAB:       g_setTab = h.a; g_scroll = 0; break;
-    case H_PRESET:     if (h.b < 4) { LaunchApplyPreset(h.b, g_lv, !g_demo); RefreshPaths(); } break;
+    case H_PRESET:
+        if (h.b < 4) {
+            LaunchPc pc; ZeroMemory(&pc, sizeof pc);
+            if (!g_demo) LaunchDetectPc(g_lv, &g_cfg, &pc);
+            LaunchApplyPreset(h.b, LaunchUpscaler(&pc), g_lv, !g_demo); RefreshPaths();
+        }
+        break;
     case H_AUTO:       AutoForPc(); break;
     case H_RESTORE_TAB:
         LaunchRestoreTabDefaults(h.a, g_lv, &g_cfg, !g_demo);
@@ -2153,7 +2173,12 @@ static LRESULT CALLBACK Proc(HWND w, UINT m, WPARAM wp, LPARAM lp)
             }
         }
         g_updBusy = 0;
-        MessageBoxW(w, L"The update could not be downloaded or unpacked. You can get it from "
+        MessageBoxW(w, lp == 2 ? L"The downloaded update is not the file that GitHub lists (its checksum is different), so it was "
+                                 L"deleted and nothing was changed. Try again later. If it happens again, please report it on "
+                                 L"github.com/Womack1127/KytyPS5-UFC6."
+                     : lp == 1 ? L"GitHub lists no checksum for this update, so the launcher cannot check it and changed nothing. You can "
+                                 L"get it from github.com/Womack1127/KytyPS5-UFC6/releases instead."
+                     : L"The update could not be downloaded or unpacked. You can get it from "
                        L"github.com/Womack1127/KytyPS5-UFC6/releases instead.", L"UFC 6 Launcher", MB_OK | MB_ICONWARNING);
         Refresh();
         return 0;

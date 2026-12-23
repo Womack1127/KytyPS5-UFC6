@@ -164,6 +164,11 @@ typedef struct {
 } LaunchPc;
 void LaunchDetectPc(const int *v, const LaunchConfig *cfg, LaunchPc *pc);
 void LaunchAutoSettings(const LaunchPc *pc, int *v);
+int  LaunchUpscaler(const LaunchPc *pc);                    /* what the presets upscale with: 1 = DLSS, 2 = FSR */
+double LaunchScreenHz(void);                                /* the primary screen's exact refresh rate, 0 = unknown */
+void LaunchFrameMs(int opt, double hz, wchar_t *out, int n); /* the engine's frame cap in ms, empty = none */
+int  LaunchAssetSha256(const char *json, const wchar_t *file, char hex[65]);   /* from GitHub's release JSON */
+int  LaunchFileSha256(HANDLE h, char hex[65]);
 void LaunchFsrDir(const LaunchConfig *cfg, wchar_t *out, int n);   /* AMD FSR runtime folder */
 void LaunchFgDir(const LaunchConfig *cfg, wchar_t *out, int n);
 /* NVIDIA frame generation files in the dlss folder: returns how many are missing (names in missing),
@@ -185,7 +190,7 @@ void LaunchDetectDefaultPaths(LaunchConfig *cfg, int overwriteExisting);
 
 /* Defaults & graphics presets */
 int  LaunchDetectPreset(const int *v);
-void LaunchApplyPreset(int preset, int *v, int save);
+void LaunchApplyPreset(int preset, int upscaler, int *v, int save);
 void LaunchRestoreTabDefaults(int tab, int *v, LaunchConfig *cfg, int save);
 void LaunchRestoreAllDefaults(int *v, LaunchConfig *cfg, int save);
 
