@@ -89,7 +89,7 @@ jobs:
     # resource_materialization, ngs2_sampler, kernel_file_system, shader_recompiler_compute.
     env:
       TESTS: >-
-        kernel_wait virtual_memory_allocation event_queue_lifetime sync_on_address memory_tracker page_manager
+        kernel_wait game_patch virtual_memory_allocation event_queue_lifetime sync_on_address memory_tracker page_manager
         image_page_table scalar_provenance shader_vertex_metadata shader_precompile_record mesh_dispatch lru_cache
         bit_array core_rank frame_statistics audio_out2_port audio_diag audio_mix audio_out_timing pad_haptics
         controller_settings archive_file avplayer_file save_data_memory save_data_dialog ime_dialog trophy_system
@@ -151,13 +151,16 @@ jobs:
           if [ "$RUNNER_OS" = Windows ]; then
             compiler=(-DCMAKE_C_COMPILER=clang-cl -DCMAKE_CXX_COMPILER=clang-cl -DCMAKE_LINKER=lld-link)
           fi
-          cmake -S . -B _Build/tests -G Ninja -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON -DKYTY_BUILD_LAUNCHER=OFF \
-            "${compiler[@]}" -DCMAKE_C_COMPILER_LAUNCHER=sccache -DCMAKE_CXX_COMPILER_LAUNCHER=sccache
           if [ -n "${{ matrix.flags }}" ]; then
             compiler+=("-DCMAKE_C_FLAGS=${{ matrix.flags }}" "-DCMAKE_CXX_FLAGS=${{ matrix.flags }}")
           fi
+          cmake -S . -B _Build/tests -G Ninja -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON -DKYTY_BUILD_LAUNCHER=OFF \
+            "${compiler[@]}" -DCMAKE_C_COMPILER_LAUNCHER=sccache -DCMAKE_CXX_COMPILER_LAUNCHER=sccache
           targets=()
           for test in $TESTS; do [ "$test" = "${{ matrix.skip }}" ] || targets+=("${test}_tests"); done
+          if [ -n "${{ matrix.flags }}" ]; then
+            grep -q -- "-fsanitize=" _Build/tests/build.ninja # the checks are really on
+          fi
           cmake --build _Build/tests --parallel --target "${targets[@]}" -- -k 0
 
       - name: Test
@@ -165,7 +168,7 @@ jobs:
         env:
           SDL_AUDIODRIVER: dummy
           ASAN_OPTIONS: detect_leaks=0:detect_stack_use_after_return=1
-          UBSAN_OPTIONS: print_stacktrace=1
+          UBSAN_OPTIONS: print_stacktrace=1:halt_on_error=1
           TSAN_OPTIONS: halt_on_error=0
         run: |
           ctest --test-dir _Build/tests --output-on-failure --timeout 300 --no-tests=error \

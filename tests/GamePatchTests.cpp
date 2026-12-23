@@ -1,0 +1,374 @@
+// The cheat file on a made-up copy of another game version: code moved, call targets and data moved by other
+// amounts, some edits' bytes there more than once. Only the edits' own bytes are real (UFC 6 01.006); the rest is noise.
+#include "common/file.h"
+#include "loader/gamePatch.cpp" // NOLINT(bugprone-suspicious-include): its helpers are file-local
+#include "loader/symbolDatabase.h"
+
+#include <functional>
+#include <map>
+#include <random>
+
+namespace Loader {
+
+ThreadLocalStorage::~ThreadLocalStorage() = default;
+Program::Program()              = default;
+Program::~Program()             = default;
+
+bool SystemContentParamSfoGetString(const char* name, std::string* value) {
+	*value = std::strcmp(name, "TITLE_ID") == 0 ? "PPSA23566" : "01.004.000";
+	return true;
+}
+
+namespace ModLog {
+bool Install(std::vector<Hook> /*hooks*/, const std::string& /*file*/, uint64_t /*begin*/, uint64_t /*end*/,
+             std::string* /*error*/) {
+	return true;
+}
+void Flush() {}
+} // namespace ModLog
+
+} // namespace Loader
+
+namespace Libs::LibKernel::Memory {
+uint64_t AllocateRuntimeMemory(uint64_t /*address*/, uint64_t /*size*/, Common::VirtualMemory::Mode /*mode*/,
+                               const char* /*name*/, bool /*fixed*/) {
+	return 0;
+}
+bool FreeGuestMemory(uint64_t /*address*/, uint64_t /*size*/) { return true; }
+} // namespace Libs::LibKernel::Memory
+
+namespace {
+
+int g_failed = 0;
+
+#define CHECK(x)                                                                                                       \
+	do {                                                                                                               \
+		if (!(x)) {                                                                                                    \
+			std::printf("FAILED line %d: %s\n", __LINE__, #x);                                                         \
+			g_failed++;                                                                                                \
+		}                                                                                                              \
+	} while (false)
+
+using Bytes = std::vector<uint8_t>;
+
+Bytes Hex(const std::string& text) {
+	Bytes out;
+	for (size_t i = 0; i + 1 < text.size(); i += 2) {
+		out.push_back(static_cast<uint8_t>(std::stoul(text.substr(i, 2), nullptr, 16)));
+	}
+	return out;
+}
+
+struct Row {
+	std::string name;
+	uint64_t    address;
+	std::string off;
+	std::string on;
+	std::string extra; // more JSON keys
+};
+
+constexpr uint64_t kScale     = 0x1B57C96; // "Render scale (fixed)"
+constexpr uint64_t kScaleEnd  = 0x1B57CA9; // the end of its lea
+constexpr uint64_t kHalf      = 0x94E3B10; // the constant 0.5
+constexpr uint64_t kQuality   = 0x1B58CB2;
+constexpr uint64_t kAvailable = 0x3DCE919;
+constexpr uint64_t kOutput    = 0x3B46914;
+constexpr uint64_t kHeight    = 0x3B4692D;
+constexpr uint64_t kPoll      = 0x2FB2E51;
+
+// As the launcher writes them (launch.c ProMods, NativeRow; 3D resolution 0.5, output 1440p, DLSS quality).
+std::vector<Row> Rows() {
+	std::vector<Row> rows {
+	    {"Render scale (fixed)", kScale, "7829D2E906010000C57828E0498D9680030000C57829F2E9F2000000C57828E0",
+	     "7829D2E906010000C57828E0488D1567BE9807C57829F2E9F2000000C57828E0", ", \"float\": 0.5"},
+	    {"Output 2560x1440 (native 1440p)", kOutput, "BA000F0000B980070000BE70080000",
+	     "BA000F0000B9000A0000BE70080000", ""},
+	    {"Output 2560x1440 (native 1440p)", kHeight, "BA38040000", "BAA0050000", ""},
+	    {"Faster controller reading (2 ms)", kPoll, "8B87800300004C89F7C4E1FB2AC0C5FB5905493B",
+	     "B802000000904C89F7C4E1FB2AC0C5FB5905493B", ""},
+	    {"DLSS: quality mode", kQuality, "498D8EE80300008B09", "B903090000EB02EBF7", ""},
+	    {"DLSS: upscaler available", kAvailable, "E842A5110485C07453", "B80100000085C07453", ", \"optional\": true"},
+	};
+	const std::pair<uint64_t, const char*> upsample[] = {
+	    {0x1B5895E, "44"}, {0x1B5897E, "70"}, {0x1B5899E, "68"}, {0x1B589BE, "3C"}, {0x1B589DE, "54"},
+	    {0x1B589FE, "60"}, {0x1B58A1E, "34"}, {0x1B58A3E, "4C"}, {0x1B58A5E, "6C"}, {0x1B58A7E, "50"},
+	    {0x1B58A9E, "2C"}, {0x1B58ABE, "48"}, {0x1B58ADE, "74"}, {0x1B58AF7, "58"}, {0x1B58B17, "64"},
+	    {0x1B58B37, "5C"}, {0x1B58B57, "28"}, {0x1B58B84, "38"}, {0x1B58BA4, "30"}};
+	int n = 0;
+	for (const auto& [address, field]: upsample) {
+		rows.push_back({"DLSS: temporal upsample " + std::to_string(++n), address,
+		                std::string("418B8E") + field + "0500008988E0010000", "C780E0010000020000000F1F00", ""});
+	}
+	return rows;
+}
+
+// A copy of the game: a few pieces of code and one of read-only data, at their real addresses.
+class Game {
+public:
+	using Move = std::function<uint64_t(uint64_t)>;
+
+	explicit Game(const Move& move): m_move(move), m_image(new uint8_t[kSize]) {
+		std::mt19937_64 random(1234);
+		for (const auto& [from, size, flags]: kPieces) {
+			// Code: "mov rax, <8 random bytes>; mov rcx, [rbp + x]; nop; nop" over and over, so that it decodes.
+			for (uint64_t i = 0; i + 16 <= size; i += 16) {
+				const uint64_t value = random() & 0x7f7f7f7f7f7f7f7fu;
+				const uint64_t head  = 0xB848;
+				const uint64_t tail  = 0x9090004D8B48u | (random() & 0x7fu) << 24u;
+				std::memcpy(m_image.get() + from + i, &head, 2);
+				std::memcpy(m_image.get() + from + i + 2, &value, 8);
+				std::memcpy(m_image.get() + from + i + 10, &tail, 6);
+			}
+		}
+		// The edits start and end between two instructions.
+		for (const auto& row: Rows()) {
+			std::memset(At(move(row.address)) - 16, 0x90, 16 + row.off.size() / 2 + 8);
+		}
+		for (const auto& row: Rows()) {
+			Put(move(row.address), Hex(row.off));
+		}
+		*At(move(kScale) - 1) = 0xC5; // except this one: inside a vmovaps
+		const float half = 0.5f;
+		std::memcpy(At(move(kHalf)), &half, 4);
+	}
+
+	uint8_t* At(uint64_t rva) { return m_image.get() + rva; }
+	uint64_t Now(uint64_t address) const { return m_move(address); }
+	void     Put(uint64_t rva, const Bytes& bytes) { std::memcpy(At(rva), bytes.data(), bytes.size()); }
+	bool     Holds(uint64_t rva, const std::string& hex) {
+        const auto bytes = Hex(hex);
+        return std::memcmp(At(rva), bytes.data(), bytes.size()) == 0;
+	}
+
+	// The float the 3D resolution edit makes the game read.
+	float Scale() {
+		int32_t disp = 0;
+		std::memcpy(&disp, At(m_move(kScale) + 15), 4);
+		float value = 0;
+		std::memcpy(&value, At(m_move(kScale) + (kScaleEnd - kScale) + disp), 4);
+		return value;
+	}
+
+	// Applies the rows; returns the changed addresses.
+	std::vector<uint64_t> Apply() {
+		const auto folder = std::filesystem::temp_directory_path() / "kyty_game_patch_tests";
+		std::filesystem::create_directories(folder);
+		WriteElf(folder / "eboot.bin");
+		WritePlan(folder / "patch.json");
+
+		std::map<uint64_t, Bytes> before;
+		for (const auto& [from, size, flags]: kPieces) {
+			before[from] = Bytes(At(from), At(from) + size);
+		}
+		Loader::Program program;
+		program.file_name   = folder / "eboot.bin";
+		program.elf         = std::make_unique<Loader::Elf64>();
+		program.base_vaddr  = reinterpret_cast<uint64_t>(m_image.get());
+		program.mapped_size = kSize;
+		program.elf->Open(program.file_name);
+		CHECK(program.elf->IsValid());
+		CHECK(Loader::GamePatch::Apply(folder / "patch.json", &program, {&program}));
+		std::vector<uint64_t> changed;
+		for (const auto& [from, bytes]: before) {
+			for (size_t i = 0; i < bytes.size(); i++) {
+				if (At(from)[i] != bytes[i]) {
+					changed.push_back(from + i);
+				}
+			}
+		}
+		return changed;
+	}
+
+private:
+	struct Piece {
+		uint64_t from;
+		uint64_t size;
+		uint32_t flags;
+	};
+	static constexpr uint64_t kSize = 0x9600000;
+	static constexpr uint32_t kCode = Loader::PF_R | Loader::PF_X;
+	static constexpr Piece    kPieces[] = {
+        {0x1B40000, 0x20000, kCode}, {0x2FA0000, 0x18000, kCode}, {0x3B30000, 0x20000, kCode},
+        {0x3DB0000, 0x20000, kCode}, {0x94D0000, 0x20000, Loader::PF_R}};
+
+	static void WriteElf(const std::filesystem::path& path) {
+		Loader::Elf64_Ehdr ehdr {};
+		ehdr.e_ident[0]  = 0x7f;
+		ehdr.e_ident[1]  = 'E';
+		ehdr.e_ident[2]  = 'L';
+		ehdr.e_ident[3]  = 'F';
+		ehdr.e_ident[4]  = Loader::ELFCLASS64;
+		ehdr.e_ident[5]  = Loader::ELFDATA2LSB;
+		ehdr.e_ident[6]  = Loader::EV_CURRENT;
+		ehdr.e_ident[7]  = Loader::ELFOSABI_FREEBSD;
+		ehdr.e_type      = Loader::ET_DYNEXEC;
+		ehdr.e_machine   = Loader::EM_X86_64;
+		ehdr.e_version   = Loader::EV_CURRENT;
+		ehdr.e_phoff     = sizeof(ehdr);
+		ehdr.e_ehsize    = sizeof(ehdr);
+		ehdr.e_phentsize = sizeof(Loader::Elf64_Phdr);
+		ehdr.e_phnum     = static_cast<Loader::Elf64_Half>(std::size(kPieces));
+		std::ofstream file(path, std::ios::binary);
+		file.write(reinterpret_cast<const char*>(&ehdr), sizeof(ehdr));
+		for (const auto& piece: kPieces) {
+			Loader::Elf64_Phdr phdr {};
+			phdr.p_type   = Loader::PT_LOAD;
+			phdr.p_flags  = piece.flags;
+			phdr.p_vaddr  = piece.from;
+			phdr.p_filesz = piece.size;
+			phdr.p_memsz  = piece.size;
+			file.write(reinterpret_cast<const char*>(&phdr), sizeof(phdr));
+		}
+	}
+
+	static void WritePlan(const std::filesystem::path& path) {
+		std::ofstream file(path);
+		file << "{\"id\": \"PPSA23566\", \"version\": \"01.006.000\", \"process\": \"eboot.bin\", \"mods\": [";
+		const char* comma = "";
+		for (const auto& row: Rows()) {
+			file << comma << "{\"name\": \"" << row.name << "\", \"memory\": [{\"offset\": \"0x" << std::hex
+			     << row.address << "\", \"off\": \"" << row.off << "\", \"on\": \"" << row.on << "\"" << row.extra
+			     << "}]}";
+			comma = ",\n";
+		}
+		file << "]}";
+	}
+
+	Move                       m_move;
+	std::unique_ptr<uint8_t[]> m_image;
+};
+
+// 01.004 has the same code lower: by 0 at the start of the file to 0x128C0 in the middle.
+uint64_t Older(uint64_t address) {
+	return address < 0x2000000   ? address - 0x4A40
+	       : address < 0x3000000 ? address - 0x9120
+	       : address < 0x3C00000 ? address - 0xB3E0
+	       : address < 0x5000000 ? address - 0xC510
+	                             : address - 0x7C44;
+}
+
+// The upscaling edits, the output size and the 3D resolution are in, whole.
+void CheckAll(Game& game, bool available) {
+	for (const auto& row: Rows()) {
+		if (row.name == "Render scale (fixed)" || row.name == "DLSS: upscaler available" || row.address == kPoll) {
+			continue;
+		}
+		if (!game.Holds(game.Now(row.address), row.on)) {
+			std::printf("not applied: %s\n", row.name.c_str());
+			g_failed++;
+		}
+	}
+	CHECK(game.Holds(game.Now(kPoll), "B80200000090" "4C89F7C4E1FB2AC0C5FB5905"));
+	CHECK(game.Holds(game.Now(kAvailable), "B80100000085C07453") == available);
+	CHECK(game.Scale() == 0.5f);
+	CHECK(Loader::GamePatch::PssrQuality() == 3);
+}
+
+// What differs between versions around the edits: call targets, the data the code reads.
+void OtherTargets(Game& game) {
+	game.Put(game.Now(kAvailable) + 1, Hex("9187F203"));
+	game.Put(game.Now(kPoll) + 18, Hex("A1C2"));
+}
+
+void SameVersion() {
+	Game       game([](uint64_t address) { return address; });
+	const auto changed = game.Apply();
+	CheckAll(game, true);
+	CHECK(game.Holds(kScale, Rows()[0].on)); // the edit as it is
+	CHECK(!changed.empty());
+}
+
+void OlderVersion() {
+	Game game(Older);
+	OtherTargets(game);
+	// The short edits' bytes are in other places as well, one of them near.
+	game.Put(0x1B42000, Hex("498D8EE80300008B09"));
+	game.Put(0x3B31000, Hex("BA38040000"));
+	game.Put(game.Now(kHeight) + 0x40, Hex("BA38040000"));
+	const auto changed = game.Apply();
+	CheckAll(game, false); // the check itself moved: not needed in PS5 Pro mode, left as it is
+	CHECK(game.Holds(game.Now(kAvailable), "E89187F20385C07453"));
+	CHECK(game.Holds(0x1B42000, "498D8EE80300008B09"));
+	CHECK(game.Holds(0x3B31000, "BA38040000"));
+	CHECK(game.Holds(game.Now(kHeight) + 0x40, "BA38040000"));
+	for (const auto address: changed) {
+		const auto rows = Rows();
+		CHECK(std::any_of(rows.begin(), rows.end(), [&](const Row& row) {
+			return address >= game.Now(row.address) && address < game.Now(row.address) + row.off.size() / 2;
+		}));
+	}
+}
+
+// The function grew a little between two edits: the quality edit is not exactly beside the others.
+void GrownFunction() {
+	Game game([](uint64_t address) { return Older(address) + (address == kQuality ? 0x23 : 0); });
+	OtherTargets(game);
+	game.Put(0x1B42000, Hex("498D8EE80300008B09"));
+	game.Apply();
+	CheckAll(game, false);
+	CHECK(game.Holds(0x1B42000, "498D8EE80300008B09"));
+}
+
+// The code is where it was, the constant is not.
+void MovedConstant() {
+	Game game([](uint64_t address) { return address == kHalf ? address + 0x1234 : address; });
+	game.Apply();
+	CheckAll(game, true);
+	CHECK(!game.Holds(kScale, Rows()[0].on));
+}
+
+// A dump whose upscaler check was made to answer "no".
+void PatchedCheck() {
+	Game game(Older);
+	OtherTargets(game);
+	game.Put(game.Now(kAvailable), Hex("B80000000085C07453"));
+	game.Apply();
+	CheckAll(game, true);
+}
+
+void NoConstant() {
+	Game game(Older);
+	OtherTargets(game);
+	game.Put(game.Now(kHalf), Hex("00000000"));
+	game.Apply();
+	CHECK(game.Holds(game.Now(kScale), Rows()[0].off));
+	CHECK(game.Holds(game.Now(kQuality), "B903090000EB02EBF7"));
+}
+
+// One upscaling edit is not in this copy: none is made.
+void HalfUpscaler() {
+	Game game(Older);
+	OtherTargets(game);
+	game.Put(game.Now(0x1B58A3E), Hex("418B8E4C0600008988E0010000"));
+	game.Apply();
+	CHECK(game.Holds(game.Now(kQuality), "498D8EE80300008B09"));
+	CHECK(game.Holds(game.Now(0x1B5895E), "418B8E440500008988E0010000"));
+	CHECK(game.Scale() == 0.5f);
+}
+
+// Two places look like the controller loop: neither is touched.
+void TwoControllerLoops() {
+	Game game(Older);
+	OtherTargets(game);
+	game.Put(0x2FA1000, Hex("8B87800300004C89F7C4E1FB2AC0C5FB59051111"));
+	game.Apply();
+	CHECK(game.Holds(game.Now(kPoll), "8B8780030000"));
+	CHECK(game.Holds(0x2FA1000, "8B8780030000"));
+	CHECK(game.Scale() == 0.5f);
+}
+
+} // namespace
+
+int main() {
+	const std::pair<const char*, void (*)()> tests[] = {
+	    {"same version", SameVersion},         {"older version", OlderVersion},
+	    {"grown function", GrownFunction},     {"moved constant", MovedConstant},
+	    {"patched check", PatchedCheck},       {"no constant", NoConstant},
+	    {"half an upscaler", HalfUpscaler},    {"two controller loops", TwoControllerLoops}};
+	for (const auto& [name, run]: tests) {
+		std::printf("--- %s\n", name);
+		run();
+	}
+	std::printf("%s\n", g_failed == 0 ? "game patch tests passed" : "game patch tests FAILED");
+	return g_failed == 0 ? 0 : 1;
+}

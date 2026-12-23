@@ -849,7 +849,9 @@ static void DispHex(int res, char out[9])
     sprintf(out, "%02X%02X%02X%02X", d & 255, d >> 8 & 255, d >> 16 & 255, d >> 24 & 255);
 }
 
-/* PS5 Pro mode: PORTHEON's DLSS rows (its ufc6.c for 01.006), byte-exact */
+/* PS5 Pro mode: PORTHEON's DLSS rows (its ufc6.c for 01.006), byte-exact. "upscaler available" is optional: on a PS5
+   Pro, which this mode reports, the game's own check already answers yes, and on another game version the call it
+   replaces is not found (gamePatch.cpp RelocateFeature) */
 static const struct { unsigned off; const char *field; } UPSAMPLE[19] = {
     { 0x1B5895E, "44" }, { 0x1B5897E, "70" }, { 0x1B5899E, "68" }, { 0x1B589BE, "3C" }, { 0x1B589DE, "54" },
     { 0x1B589FE, "60" }, { 0x1B58A1E, "34" }, { 0x1B58A3E, "4C" }, { 0x1B58A5E, "6C" }, { 0x1B58A7E, "50" },
@@ -866,7 +868,7 @@ static char *ProMods(char *o, const int *v)
     o += sprintf(o, ",\n    {\"name\": \"DLSS: quality mode\", \"type\": \"checkbox\", \"memory\": [{\"offset\": \"0x1B58CB2\", "
                  "\"off\": \"498D8EE80300008B09\", \"on\": \"B9%02X090000EB02EBF7\"}]}", DLSS_Q[v[LO_DLSS]]);
     o += sprintf(o, ",\n    {\"name\": \"DLSS: upscaler available\", \"type\": \"checkbox\", \"memory\": [{\"offset\": \"0x3DCE919\", "
-                 "\"off\": \"E842A5110485C07453\", \"on\": \"B80100000085C07453\"}]}");
+                 "\"off\": \"E842A5110485C07453\", \"on\": \"B80100000085C07453\", \"optional\": true}]}");
     return o;
 }
 
@@ -943,6 +945,12 @@ static char *BuildPatchFromBuf(const char *in, const int *v, int *nmods)
                 char *on = strstr(line, "\"on\": \""), *lea = on ? strstr(on, "488D15") : NULL;
                 if (!lea) { free(out); return NULL; }
                 char hex[9]; ScaleHex(v, hex); memcpy(lea + 6, hex, 8); scaled = 1;
+                /* the constant's value: on another game version the engine looks it up (gamePatch.cpp PointAtConstant) */
+                char *at = strstr(line, "\"offset\""), rest[4096];
+                if (!at || strlen(line) + 32 >= sizeof line) { free(out); return NULL; }
+                strcpy(rest, at);
+                int f = v[LO_PRO] ? 1000000 : (int)(SCALE_F[v[LO_RES]] * 1000000.f + 0.5f);   /* no %f: some locales write a comma */
+                sprintf(at, "\"float\": %d.%06d, %s", f / 1000000, f % 1000000, rest);
             }
             if (kept++) { *o++ = ','; *o++ = '\n'; }
             size_t l = strlen(line); memcpy(o, line, l); o += l; (*nmods)++;
@@ -2221,8 +2229,15 @@ int LaunchSelfTest(void)
     tv[LO_FILM_GRAIN] = 1; tv[LO_FILM_FILMIC] = 0; tv[LO_FILM_VIGNETTE] = 1; tv[LO_FILM_DIRT] = 0;
     char *mp = BuildPatchFromBuf(MINI_PATCH, tv, &nm);
     if (!mp || nm != 3 || !strstr(mp, "No film grain") || strstr(mp, "filmic pass") ||
-        !strstr(mp, "vignette") || strstr(mp, "lens dirt") || strstr(mp, "},\n  ]")) { free(mp); return 9010; }
+        !strstr(mp, "vignette") || strstr(mp, "lens dirt") || strstr(mp, "},\n  ]") ||
+        !strstr(mp, "[{\"float\": 0.666667, \"offset\": \"0x1B57C96\"")) { free(mp); return 9010; }
     free(mp);
+    tv[LO_PRO] = 1;
+    mp = BuildPatchFromBuf(MINI_PATCH, tv, &nm);
+    if (!mp || nm != 3 + PRO_MODS || !strstr(mp, "[{\"float\": 1.000000, ") || !strstr(mp, "488D158BB59807") ||
+        !strstr(mp, "\"B80100000085C07453\", \"optional\": true}]}")) { free(mp); return 9010; }
+    free(mp);
+    tv[LO_PRO] = 0;
 
     /* 3. Graphics preset apply + detect + Custom fallback */
     for (int pr = 0; pr < 4; pr++) {
@@ -2423,29 +2438,33 @@ int LaunchSelfTest(void)
     char *p = BuildPatch(tpl, all, &nm);
     FILE *f = _wfopen(tpl, L"rb"); if (!f || !p) { free(p); return 9003; }
     static char t[1 << 20]; size_t n = fread(t, 1, sizeof t - 1, f); fclose(f); t[n] = 0;
-    if (strcmp(p, t) || nm != 34) { free(p); return 9004; }
+    static const char FLOAT[] = "\"float\": 0.666667, ";   /* the only addition */
+    char *fl = strstr(p, FLOAT);
+    if (fl) memmove(fl, fl + sizeof FLOAT - 1, strlen(fl + sizeof FLOAT - 1) + 1);
+    if (!fl || strcmp(p, t) || nm < 34) { free(p); return 9004; }
     free(p);
+    const int mods = nm;   /* 34 in the first releases' file, 35 with "Faster controller reading" */
 
     memcpy(v, all, sizeof v); v[LO_CROWD] = 0; v[LO_RES] = RES_900; v[LO_PRO] = 0;
     p = BuildPatch(tpl, v, &nm);
-    if (!p || nm != 29 || strstr(p, "No crowd") || !strstr(p, "488D159395A007") || strstr(p, "},\n  ]")) { free(p); return 9005; }
+    if (!p || nm != mods - 5 || strstr(p, "No crowd") || !strstr(p, "488D159395A007") || strstr(p, "},\n  ]")) { free(p); return 9005; }
     free(p);
 
     v[LO_PRO] = 1; v[LO_DLSS] = 3;
     p = BuildPatch(tpl, v, &nm);
-    if (!p || nm != 29 + PRO_MODS || !strstr(p, "488D158BB59807") || strstr(p, "488D159395A007") || !strstr(p, "B901090000EB02EBF7")
+    if (!p || nm != mods - 5 + PRO_MODS || !strstr(p, "488D158BB59807") || strstr(p, "488D159395A007") || !strstr(p, "B901090000EB02EBF7")
         || !strstr(p, "upsample 19\", \"type\": \"checkbox\", \"memory\": [{\"offset\": \"0x1B58BA4\"") || strstr(p, "},\n  ]")) { free(p); return 9007; }
     free(p);
 
     v[LO_PRO] = 0; v[LO_OUTPUT] = OUT_1440; v[LO_RES] = RES_1080;
     p = BuildPatch(tpl, v, &nm);
-    if (!p || nm != 30 || !strstr(p, "488D158BB59807") || strstr(p, "488D159395A007") || !strstr(p, "B9000A0000BE70080000")
+    if (!p || nm != mods - 4 || !strstr(p, "488D158BB59807") || strstr(p, "488D159395A007") || !strstr(p, "B9000A0000BE70080000")
         || !strstr(p, "\"on\": \"BAA0050000\"}]}") || strstr(p, "},\n  ]")) { free(p); return 9008; }
     free(p);
 
     v[LO_RES] = RES_810;   /* 1440p output, 3D at 0.75 = 1080p: the scale is free with a native output */
     p = BuildPatch(tpl, v, &nm);
-    if (!p || nm != 30 || !strstr(p, "488D1563CB9807") || !strstr(p, "B9000A0000BE70080000")) { free(p); return 9025; }
+    if (!p || nm != mods - 4 || !strstr(p, "488D1563CB9807") || !strstr(p, "B9000A0000BE70080000")) { free(p); return 9025; }
     free(p);
     {
         wchar_t r[16];
@@ -2457,22 +2476,22 @@ int LaunchSelfTest(void)
 
     v[LO_PRO] = 1;
     p = BuildPatch(tpl, v, &nm);
-    if (!p || nm != 30 + PRO_MODS || !strstr(p, "488D158BB59807") || !strstr(p, "B9000A0000BE70080000") || !strstr(p, "B901090000EB02EBF7")) { free(p); return 9009; }
+    if (!p || nm != mods - 4 + PRO_MODS || !strstr(p, "488D158BB59807") || !strstr(p, "B9000A0000BE70080000") || !strstr(p, "B901090000EB02EBF7")) { free(p); return 9009; }
     free(p);
 
     v[LO_PRO] = 0; v[LO_OUTPUT] = OUT_2160;   /* 4K: 3840x2160 = 0F00h x 0870h */
     p = BuildPatch(tpl, v, &nm);
-    if (!p || nm != 30 || !strstr(p, "B9000F0000BE70080000") || !strstr(p, "\"on\": \"BA70080000\"}]}") || !strstr(p, "Output 3840x2160")) { free(p); return 9020; }
+    if (!p || nm != mods - 4 || !strstr(p, "B9000F0000BE70080000") || !strstr(p, "\"on\": \"BA70080000\"}]}") || !strstr(p, "Output 3840x2160")) { free(p); return 9020; }
     free(p);
     v[LO_OUTPUT] = OUT_720;                    /* 1280x720 = 0500h x 02D0h */
     p = BuildPatch(tpl, v, &nm);
-    if (!p || nm != 30 || !strstr(p, "B900050000BE70080000") || !strstr(p, "\"on\": \"BAD0020000\"}]}")) { free(p); return 9021; }
+    if (!p || nm != mods - 4 || !strstr(p, "B900050000BE70080000") || !strstr(p, "\"on\": \"BAD0020000\"}]}")) { free(p); return 9021; }
     free(p);
 
     /* 7. Individual film-effect toggle on real template: turning off 2 of 4 film mods removes exactly 2 mods */
     memcpy(v, all, sizeof v); v[LO_FILM_GRAIN] = 0; v[LO_FILM_DIRT] = 0;
     p = BuildPatch(tpl, v, &nm);
-    if (!p || nm != 32 || strstr(p, "No film grain") || strstr(p, "lens dirt") ||
+    if (!p || nm != mods - 2 || strstr(p, "No film grain") || strstr(p, "lens dirt") ||
         !strstr(p, "filmic pass") || !strstr(p, "vignette")) { free(p); return 9015; }
     free(p);
 

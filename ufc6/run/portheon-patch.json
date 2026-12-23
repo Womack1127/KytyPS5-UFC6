@@ -5,6 +5,7 @@
   "process": "eboot.bin",
   "credits": ["PORTHEON"],
   "mods": [
+    {"name": "Faster controller reading (2 ms)", "type": "checkbox", "memory": [{"offset": "0x2FB2E51", "off": "8B87800300004C89F7C4E1FB2AC0C5FB5905493B", "on": "B802000000904C89F7C4E1FB2AC0C5FB5905493B"}]},
     {"name": "Fight at the PS5 pace (GameClockUseVBlank kept off)", "type": "checkbox", "memory": [{"offset": "0x47721DC", "off": "4839C87519488B05F8F76C054488B8400200004883C4085B415E415F5DC3488D", "on": "4839C87519488B05F8F76C05C68040020000004883C4085B415E415F5DC3488D"}]},
     {"name": "No audio watchdog thread", "type": "checkbox", "memory": [{"offset": "0xEA9540", "off": "68498987E80500004180BF18010000010F85880000004983BF4001000000757E", "on": "68498987E80500004180BF18010000020F85880000004983BF4001000000757E"}]},
     {"name": "No depth of field", "type": "checkbox", "memory": [{"offset": "0x1B57A43", "off": "106B084839D10F85422A0000418B8E08070000488B156B7D6D08898A08020000", "on": "106B084839D10F85422A0000B9000000006690488B156B7D6D08898A08020000"}]},
