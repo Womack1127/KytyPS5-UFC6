@@ -1,0 +1,137 @@
+name: UFC 6 test build
+
+# Builds the two Windows programs of the UFC 6 release, without a PC at hand:
+#   kyty_emulator.exe    as ufc6/build.cmd does (clang-cl, LTO, no Qt launcher)
+#   UFC6-Launcher.exe    as ufc6/launcher/build.cmd does (public build), then its --selftest
+# Runs for pull requests into ufc6 and from the Actions tab ("Run workflow"). It publishes nothing: the files are
+# an artifact of the run, to copy over an existing UFC6-Kyty folder. A release is still packed by make_release.py,
+# because it needs files that are not in this repository (AMD's FSR runtime, the overlay, the shaders).
+
+on:
+  workflow_dispatch:
+  pull_request:
+    branches: [ ufc6 ]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+env:
+  SCCACHE_GHA_ENABLED: "true"
+
+jobs:
+  launcher:
+    name: Launcher
+    runs-on: windows-2022
+    timeout-minutes: 20
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Visual Studio environment
+        uses: ilammy/msvc-dev-cmd@v1
+
+      - name: Build
+        shell: cmd
+        working-directory: ufc6/launcher
+        run: |
+          rc /nologo app.rc || exit /b 1
+          cl /nologo /O2 /W3 /MT /DUNICODE /D_UNICODE /DUFC6_PUBLIC core.c launch.c ui.cpp app.res /Fe:UFC6-Launcher.exe /link /SUBSYSTEM:WINDOWS /MANIFEST:EMBED user32.lib gdi32.lib advapi32.lib shell32.lib ole32.lib comdlg32.lib dxgi.lib dwmapi.lib gdiplus.lib urlmon.lib || exit /b 1
+
+      - name: Self-test
+        shell: pwsh
+        working-directory: ufc6/launcher
+        run: |
+          $p = Start-Process .\UFC6-Launcher.exe -ArgumentList '--selftest' -PassThru
+          if (-not $p.WaitForExit(120000)) { $p.Kill(); throw "The self-test did not finish in 2 minutes" }
+          if ($p.ExitCode -ne 0) { throw "The self-test failed with code $($p.ExitCode)" }
+
+      - name: SHA-256
+        shell: pwsh
+        run: |
+          $hash = (Get-FileHash ufc6/launcher/UFC6-Launcher.exe -Algorithm SHA256).Hash.ToLowerInvariant()
+          "UFC6-Launcher.exe: ``$hash``" | Out-File $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Append
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: UFC6-Launcher-test
+          path: ufc6/launcher/UFC6-Launcher.exe
+          if-no-files-found: error
+
+  engine:
+    name: Engine
+    runs-on: windows-2022
+    timeout-minutes: 180
+
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Setup Visual Studio environment
+        uses: ilammy/msvc-dev-cmd@v1
+
+      - name: Locate vcpkg
+        id: vcpkg
+        shell: pwsh
+        run: |
+          $vcpkgRoot = Split-Path (Get-Command vcpkg).Source
+          $portHash = (Get-FileHash "$vcpkgRoot\ports\glslang\vcpkg.json" -Algorithm SHA256).Hash
+          "root=$vcpkgRoot" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+          "port_hash=$($portHash.ToLowerInvariant())" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+
+      - name: Cache glslang
+        id: glslang_cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ steps.vcpkg.outputs.root }}\installed\x64-windows
+          key: glslang-${{ runner.os }}-${{ runner.arch }}-${{ steps.vcpkg.outputs.port_hash }}-tools-opt
+
+      - name: Install glslang
+        shell: pwsh
+        run: |
+          $vcpkgRoot = "${{ steps.vcpkg.outputs.root }}"
+          if ("${{ steps.glslang_cache.outputs.cache-hit }}" -ne "true") {
+            vcpkg install glslang[tools,opt]:x64-windows
+          }
+          "$vcpkgRoot\installed\x64-windows\tools\glslang" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+
+      - name: Setup sccache
+        uses: mozilla-actions/sccache-action@v0.0.11
+
+      - name: Configure
+        shell: cmd
+        run: |
+          cmake -S . -B _Build/ufc6 ^
+            -G Ninja ^
+            -DCMAKE_BUILD_TYPE=Release ^
+            -DCMAKE_C_COMPILER=clang-cl ^
+            -DCMAKE_CXX_COMPILER=clang-cl ^
+            -DCMAKE_LINKER=lld-link ^
+            -DCMAKE_C_COMPILER_LAUNCHER=sccache ^
+            -DCMAKE_CXX_COMPILER_LAUNCHER=sccache ^
+            -DKYTY_BUILD_LAUNCHER=OFF ^
+            -DKYTY_BUILD_ORIGIN=Fork ^
+            -DKYTY_BUILD_REPOSITORY=${{ github.repository }} ^
+            -DCMAKE_INTERPROCEDURAL_OPTIMIZATION=ON
+
+      - name: Build
+        shell: cmd
+        run: cmake --build _Build/ufc6 --target kyty_emulator --parallel
+
+      - name: SHA-256
+        shell: pwsh
+        run: |
+          $hash = (Get-FileHash _Build/ufc6/kyty_emulator.exe -Algorithm SHA256).Hash.ToLowerInvariant()
+          "kyty_emulator.exe: ``$hash``" | Out-File $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Append
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: UFC6-Engine-test
+          path: |
+            _Build/ufc6/kyty_emulator.exe
+            _Build/ufc6/libwinpthread-1.dll
+          if-no-files-found: error

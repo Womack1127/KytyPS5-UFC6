@@ -4,7 +4,9 @@ on:
   workflow_dispatch:
   push:
     branches: [ main, master ]
+  # ufc6 has its own job (ufc6-test-build.yml): it builds on Windows only.
   pull_request:
+    branches: [ main, master ]
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
