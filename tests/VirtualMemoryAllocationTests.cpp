@@ -1,6 +1,7 @@
 #include "common/emulatorConfig.h"
 #include "common/file.h"
 #include "common/logging/log.h"
+#include "common/singleton.h"
 #include "common/subsystems.h"
 #include "common/threads.h"
 #include "common/virtualMemory.h"
@@ -4203,6 +4204,8 @@ struct FiberRoundTrip {
 		Libs::Fiber::FiberObject* self = nullptr;
 		data.first_errors |= Libs::Fiber::FiberGetSelf(&self);
 		data.first_errors |= self != data.first;
+		// Fibers start in the console's floating-point mode and keep their own over switches.
+		data.first_errors |= (_mm_getcsr() & 0xffc0u) != 0x9fc0u;
 		data.first_errors |= Libs::Fiber::FiberSwitch(self, 0, nullptr) != FiberErrorState;
 		if (data.first_errors != 0) {
 			__builtin_trap();
@@ -4225,7 +4228,9 @@ struct FiberRoundTrip {
 
 [[noreturn]] void KYTY_SYSV_ABI SecondFiberEntry(uint64_t initial, uint64_t arg) {
 	auto& data = *reinterpret_cast<FiberRoundTrip*>(initial);
+	_mm_setcsr(0x1f80);
 	for (;;) {
+		data.second_errors |= (_mm_getcsr() & 0xffc0u) != 0x1f80u;
 		Libs::Fiber::FiberObject* self = nullptr;
 		data.second_errors |= Libs::Fiber::FiberGetSelf(&self);
 		data.second_errors |= self != data.second;
@@ -4284,7 +4289,10 @@ void TestSmallFiberStacksAndMigration() {
 			      "fiber overwrote the bottom of its stack");
 		};
 		uint64_t returned = 0;
+		const auto thread_mode = _mm_getcsr() & 0xffc0u;
 		CheckOk(test, Libs::Fiber::FiberRun(data.first, 10, &returned), "run first fiber");
+		Check(test, (_mm_getcsr() & 0xffc0u) == thread_mode,
+		      "a fiber left its floating-point mode on the thread");
 		Check(test, returned == 13 && data.first_visits == 1 && data.second_visits == 1 &&
 		                data.first_arg == 10 && data.second_arg == 11,
 		      "switch/return arguments were not preserved");
@@ -4341,6 +4349,106 @@ void TestSmallFiberStacksAndMigration() {
 		std::printf("[host]    %s stack=%zu ok\n", test, stack_size);
 	}
 }
+
+// Guest threads start with the console's floating-point mode: denormals read and written as zero.
+struct GuestThreadData {
+	Libs::LibKernel::PthreadMutex mutex = nullptr;
+	uint32_t                      mxcsr = 0;
+	uint64_t                      count = 0; // Guarded by mutex.
+	int                           rounds = 0;
+	std::atomic<int>              errors {0};
+	std::atomic<int>              running {0};
+};
+
+void* KYTY_SYSV_ABI FloatModeThread(void* arg) {
+	static_cast<GuestThreadData*>(arg)->mxcsr = _mm_getcsr();
+	return nullptr;
+}
+
+void* KYTY_SYSV_ABI CountingThread(void* arg) {
+	auto& data = *static_cast<GuestThreadData*>(arg);
+	data.running.fetch_add(1);
+	while (data.running.load() < 4) {
+		std::this_thread::yield();
+	}
+	for (int i = 0; i < data.rounds; i++) {
+		data.errors += Libs::LibKernel::PthreadMutexLock(&data.mutex) != OK;
+		// Not one instruction, so that two owners at once lose counts.
+		const auto count = data.count;
+		_mm_pause();
+		data.count = count + 1;
+		data.errors += Libs::LibKernel::PthreadMutexUnlock(&data.mutex) != OK;
+	}
+	return nullptr;
+}
+
+// Takes a mutex another thread has just given back, and destroys it at once.
+void* KYTY_SYSV_ABI UnlockingThread(void* arg) {
+	auto& data = *static_cast<GuestThreadData*>(arg);
+	data.errors += Libs::LibKernel::PthreadMutexLock(&data.mutex) != OK;
+	data.running.store(1);
+	for (int i = 0; i < 200; i++) {
+		_mm_pause();
+	}
+	data.errors += Libs::LibKernel::PthreadMutexUnlock(&data.mutex) != OK;
+	return nullptr;
+}
+
+void TestGuestThreads() {
+	const char* test = "GuestThreads";
+	namespace Kernel = Libs::LibKernel;
+	(void)Common::Singleton<Loader::RuntimeLinker>::Instance(); // Made on the main thread.
+	Kernel::Initialize();
+	Kernel::PthreadInitSelfForMainThread();
+	const auto host_mode = _mm_getcsr();
+
+	GuestThreadData data;
+	Kernel::Pthread thread = nullptr;
+	CheckOk(test, Kernel::PthreadCreate(&thread, nullptr, FloatModeThread, &data, "float mode"),
+	        "create thread");
+	CheckOk(test, Kernel::PthreadJoin(thread, nullptr), "join thread");
+	Check(test, (data.mxcsr & 0xffc0u) == 0x9fc0u, "guest thread keeps the host's denormals");
+	Check(test, _mm_getcsr() == host_mode, "the host thread's floating-point mode changed");
+
+	data.rounds = 50000;
+	CheckOk(test, Kernel::PthreadMutexInit(&data.mutex, nullptr, "count"), "create mutex");
+	std::array<Kernel::Pthread, 4> threads {};
+	const auto start = std::chrono::steady_clock::now();
+	for (auto& counting: threads) {
+		CheckOk(test, Kernel::PthreadCreate(&counting, nullptr, CountingThread, &data, "count"),
+		        "create counting thread");
+	}
+	for (auto counting: threads) {
+		CheckOk(test, Kernel::PthreadJoin(counting, nullptr), "join counting thread");
+	}
+	const std::chrono::duration<double, std::nano> elapsed = std::chrono::steady_clock::now() - start;
+	Check(test, data.errors == 0 && data.count == 4u * 50000u, "the mutex let two owners in");
+	std::printf("[host]    %s contended lock %.0f ns\n", test, elapsed.count() / data.count);
+
+	CheckOk(test, Kernel::PthreadMutexDestroy(&data.mutex), "destroy mutex");
+	for (int i = 0; i < 300; i++) {
+		GuestThreadData handoff;
+		CheckOk(test, Kernel::PthreadMutexInit(&handoff.mutex, nullptr, "handoff"), "create mutex");
+		std::array<Kernel::Pthread, 2> pair {};
+		for (auto& unlocking: pair) {
+			CheckOk(test, Kernel::PthreadCreate(&unlocking, nullptr, UnlockingThread, &handoff, "handoff"),
+			        "create handoff thread");
+		}
+		for (auto unlocking: pair) {
+			CheckOk(test, Kernel::PthreadJoin(unlocking, nullptr), "join handoff thread");
+		}
+		Check(test, handoff.errors == 0, "handing the mutex over failed");
+		CheckOk(test, Kernel::PthreadMutexDestroy(&handoff.mutex), "destroy mutex after its last unlock");
+	}
+
+	// A long sleep must not add up the lateness of its 10 ms steps.
+	const auto sleep_start = std::chrono::steady_clock::now();
+	CheckOk(test, Kernel::KernelUsleep(200000), "sleep");
+	const std::chrono::duration<double, std::milli> slept = std::chrono::steady_clock::now() - sleep_start;
+	Check(test, slept.count() >= 200.0, "sleep returned early");
+	std::printf("[host]    %s 200 ms sleep took %.3f ms\n", test, slept.count());
+	std::printf("[host]    %s ok\n", test);
+}
 #endif
 
 } // namespace
@@ -4354,6 +4462,10 @@ int main(int argc, char** argv) {
 	}
 #endif
 #if defined(__x86_64__) || defined(_M_X64)
+	if (argc == 2 && std::strcmp(argv[1], "--threads-only") == 0) {
+		RunTest(TestGuestThreads);
+		return g_failed_tests == 0 ? 0 : 1;
+	}
 	if (argc == 2 && std::strcmp(argv[1], "--fiber-only") == 0) {
 		RunTest(TestSmallFiberStacksAndMigration);
 		return g_failed_tests == 0 ? 0 : 1;
@@ -4453,6 +4565,9 @@ int main(int argc, char** argv) {
 	RunTest(TestMemoryPoolCommitDecommitQueryFlags);
 	RunTest(TestProgramMemoryAllocationAndProtection);
 	RunTest(TestModuleRelocationUsesWritableHostMapping);
+#if defined(__x86_64__) || defined(_M_X64)
+	RunTest(TestGuestThreads); // Last: it starts the thread subsystem.
+#endif
 
 	if (g_failed_tests != 0) {
 		std::printf("VirtualMemoryAllocationTests: %d case(s) failed\n", g_failed_tests);

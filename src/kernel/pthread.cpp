@@ -5,6 +5,7 @@
 #include "common/dateTime.h"
 #include "common/debugCounters.h"
 #include "common/emulatorConfig.h"
+#include "common/fpEnv.h"
 #include "common/hostException.h"
 #include "common/lastWords.h"
 #include "common/logging/log.h"
@@ -35,6 +36,10 @@
 #include <thread>
 #include <utility>
 #include <vector>
+
+#if defined(__x86_64__) || defined(_M_X64)
+#include <immintrin.h>
+#endif
 
 #if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
 #ifndef NOMINMAX
@@ -353,7 +358,9 @@ struct PthreadMutexPrivate {
 	std::string             name;
 	std::mutex              m;
 	std::condition_variable cv;
-	Pthread                 owner     = nullptr;
+	// Both change under m; MutexSpin reads them without it.
+	std::atomic<Pthread>    owner {nullptr};
+	std::atomic<uint32_t>   waiters {0};
 	uint32_t                count     = 0;
 	int                     type      = 1;
 	int                     pprotocol = PTHREAD_PRIO_NONE;
@@ -523,31 +530,21 @@ static void SchedulerBackoffOnce() {
 #endif
 }
 
-static void SleepMicroWithSignalPoll(uint64_t microseconds) {
-	if (microseconds == 0) {
-		KernelDispatchPendingSignalForCurrentThread();
-		return;
-	}
-
-	while (microseconds > 0) {
-		const auto step = std::min<uint64_t>(microseconds, SIGNAL_APC_POLL_MICROS);
-		Common::Thread::SleepMicro(step);
-		microseconds -= step;
-		KernelDispatchPendingSignalForCurrentThread();
-	}
-}
-
 static void SleepNanoWithSignalPoll(uint64_t nanoseconds) {
 	if (nanoseconds == 0) {
 		KernelDispatchPendingSignalForCurrentThread();
 		return;
 	}
 
+	// One deadline for the whole sleep: each 10 ms step ends a little late, and the steps of a
+	// longer sleep used to add that up.
 	constexpr uint64_t poll_nanos = static_cast<uint64_t>(SIGNAL_APC_POLL_MICROS) * 1000ull;
-	while (nanoseconds > 0) {
-		const auto step = std::min<uint64_t>(nanoseconds, poll_nanos);
-		Common::Thread::SleepNano(step);
-		nanoseconds -= step;
+	const auto         start      = std::chrono::steady_clock::now();
+	for (uint64_t slept = 0; slept < nanoseconds;
+	     slept = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+	                                       std::chrono::steady_clock::now() - start)
+	                                       .count())) {
+		Common::Thread::SleepNano(std::min(nanoseconds - slept, poll_nanos));
 		KernelDispatchPendingSignalForCurrentThread();
 	}
 }
@@ -1296,15 +1293,53 @@ static int PthreadRwlockInitNamed(PthreadRwlock* rwlock, const PthreadRwlockattr
                                   const char* name);
 static int PthreadCondInitNamed(PthreadCond* cond, const PthreadCondattr* attr, const char* name);
 
+// Most guest locks are held for well under a microsecond, while putting a thread to sleep and waking
+// it again takes several. So a thread first watches a busy mutex for a moment, as the console's
+// adaptive mutexes do. It goes to sleep at once when others already wait.
+// KYTY_MUTEX_SPIN is the longest watch in nanoseconds (default 2000; 0 turns it off).
+static void MutexSpin(const PthreadMutexPrivate& mutex, Pthread self) {
+	static const uint64_t limit = [] {
+		const char* text = KYTY_GETENV("KYTY_MUTEX_SPIN");
+		return text != nullptr ? std::strtoull(text, nullptr, 10) : 2000ull;
+	}();
+	const auto busy = [&] {
+		const auto* owner = mutex.owner.load(std::memory_order_relaxed);
+		return owner != nullptr && owner != self &&
+		       mutex.waiters.load(std::memory_order_relaxed) == 0;
+	};
+	if (limit == 0 || !busy()) {
+		return;
+	}
+	const auto deadline = std::chrono::steady_clock::now() + std::chrono::nanoseconds(limit);
+	do {
+		for (int i = 0; i < 8 && busy(); i++) {
+#if defined(__x86_64__) || defined(_M_X64)
+			_mm_pause();
+#endif
+		}
+	} while (busy() && std::chrono::steady_clock::now() < deadline);
+}
+
+template <typename Duration>
+static void MutexWait(PthreadMutexPrivate& mutex, std::unique_lock<std::mutex>& lock,
+                      Duration duration) {
+	mutex.waiters.fetch_add(1, std::memory_order_relaxed);
+	mutex.cv.wait_for(lock, duration);
+	mutex.waiters.fetch_sub(1, std::memory_order_relaxed);
+}
+
 static int NativeMutexLock(PthreadMutexPrivate* mutex, KernelUseconds* timeout_us) {
 	EXIT_IF(mutex == nullptr);
 
 	auto* self = g_pthread_self;
 	EXIT_NOT_IMPLEMENTED(self == nullptr);
 
+	if (timeout_us == nullptr || *timeout_us != 0) {
+		MutexSpin(*mutex, self);
+	}
 	std::unique_lock lock(mutex->m);
 
-	if (mutex->owner == self) {
+	if (mutex->owner.load(std::memory_order_relaxed) == self) {
 		if (mutex->type == 2) {
 			if (mutex->count == UINT32_MAX) {
 				return EAGAIN;
@@ -1322,22 +1357,22 @@ static int NativeMutexLock(PthreadMutexPrivate* mutex, KernelUseconds* timeout_u
 	}
 
 	if (timeout_us == nullptr) {
-		while (mutex->owner != nullptr) {
-			mutex->cv.wait_for(lock, std::chrono::microseconds(SIGNAL_APC_POLL_MICROS));
-			if (mutex->owner != nullptr) {
+		while (mutex->owner.load(std::memory_order_relaxed) != nullptr) {
+			MutexWait(*mutex, lock, std::chrono::microseconds(SIGNAL_APC_POLL_MICROS));
+			if (mutex->owner.load(std::memory_order_relaxed) != nullptr) {
 				lock.unlock();
 				KernelDispatchPendingSignalForCurrentThread();
 				lock.lock();
 			}
 		}
 	} else if (*timeout_us == 0) {
-		if (mutex->owner != nullptr) {
+		if (mutex->owner.load(std::memory_order_relaxed) != nullptr) {
 			return ETIMEDOUT;
 		}
 	} else {
 		const auto deadline =
 		    std::chrono::steady_clock::now() + std::chrono::microseconds(*timeout_us);
-		while (mutex->owner != nullptr) {
+		while (mutex->owner.load(std::memory_order_relaxed) != nullptr) {
 			const auto now = std::chrono::steady_clock::now();
 			if (now >= deadline) {
 				return ETIMEDOUT;
@@ -1348,8 +1383,8 @@ static int NativeMutexLock(PthreadMutexPrivate* mutex, KernelUseconds* timeout_u
 			                            ? remaining
 			                            : std::chrono::steady_clock::duration(
 			                                  std::chrono::microseconds(SIGNAL_APC_POLL_MICROS)));
-			mutex->cv.wait_for(lock, poll);
-			if (mutex->owner != nullptr) {
+			MutexWait(*mutex, lock, poll);
+			if (mutex->owner.load(std::memory_order_relaxed) != nullptr) {
 				lock.unlock();
 				KernelDispatchPendingSignalForCurrentThread();
 				lock.lock();
@@ -1357,7 +1392,7 @@ static int NativeMutexLock(PthreadMutexPrivate* mutex, KernelUseconds* timeout_u
 		}
 	}
 
-	mutex->owner = self;
+	mutex->owner.store(self, std::memory_order_relaxed);
 	mutex->count = 1;
 	return OK;
 }
@@ -1370,7 +1405,7 @@ static int NativeMutexTrylock(PthreadMutexPrivate* mutex) {
 
 	std::unique_lock lock(mutex->m);
 
-	if (mutex->owner == self) {
+	if (mutex->owner.load(std::memory_order_relaxed) == self) {
 		if (mutex->type == 2) {
 			if (mutex->count == UINT32_MAX) {
 				return EAGAIN;
@@ -1381,11 +1416,11 @@ static int NativeMutexTrylock(PthreadMutexPrivate* mutex) {
 		return EBUSY;
 	}
 
-	if (mutex->owner != nullptr) {
+	if (mutex->owner.load(std::memory_order_relaxed) != nullptr) {
 		return EBUSY;
 	}
 
-	mutex->owner = self;
+	mutex->owner.store(self, std::memory_order_relaxed);
 	mutex->count = 1;
 	return OK;
 }
@@ -1398,7 +1433,7 @@ static int NativeMutexUnlock(PthreadMutexPrivate* mutex, uint32_t* recurse = nul
 
 	std::unique_lock lock(mutex->m);
 
-	if (mutex->owner != self) {
+	if (mutex->owner.load(std::memory_order_relaxed) != self) {
 		return EPERM;
 	}
 
@@ -1412,10 +1447,15 @@ static int NativeMutexUnlock(PthreadMutexPrivate* mutex, uint32_t* recurse = nul
 		return OK;
 	}
 
-	mutex->owner = nullptr;
+	mutex->owner.store(nullptr, std::memory_order_relaxed);
 	mutex->count = 0;
+	// With nobody waiting, the mutex must not be touched after its lock is released: another thread
+	// may take it, give it back and destroy it at once.
+	const bool wake = mutex->waiters.load(std::memory_order_relaxed) != 0;
 	lock.unlock();
-	mutex->cv.notify_one();
+	if (wake) {
+		mutex->cv.notify_one();
+	}
 
 	return OK;
 }
@@ -1767,7 +1807,12 @@ int KYTY_SYSV_ABI PthreadMutexDestroy(PthreadMutex* mutex) {
 		return KERNEL_ERROR_EINVAL;
 	}
 
-	int result = ((*mutex)->owner == nullptr ? 0 : EBUSY);
+	int result = 0;
+	{
+		// Taking the lock waits for a thread that is still leaving its unlock.
+		std::lock_guard lock((*mutex)->m);
+		result = ((*mutex)->owner.load(std::memory_order_relaxed) == nullptr ? 0 : EBUSY);
+	}
 
 	if (result != 0) {
 		LOGF("\tmutex destroy: %s, %d\n", (*mutex)->name.c_str(), result);
@@ -2912,7 +2957,7 @@ int KYTY_SYSV_ABI PthreadCondTimedwait(PthreadCond* cond, PthreadMutex* mutex,
 	auto* cond_value  = *cond;
 	auto* mutex_value = *mutex;
 
-	if (mutex_value->owner != g_pthread_self) {
+	if (mutex_value->owner.load(std::memory_order_relaxed) != g_pthread_self) {
 		return KERNEL_ERROR_EPERM;
 	}
 
@@ -3002,7 +3047,7 @@ int KYTY_SYSV_ABI PthreadCondTimedwaitAbs(PthreadCond* cond, PthreadMutex* mutex
 		return KERNEL_ERROR_EINVAL;
 	}
 
-	if (mutex_value->owner != g_pthread_self) {
+	if (mutex_value->owner.load(std::memory_order_relaxed) != g_pthread_self) {
 		return KERNEL_ERROR_EPERM;
 	}
 
@@ -3079,7 +3124,7 @@ int KYTY_SYSV_ABI PthreadCondWait(PthreadCond* cond, PthreadMutex* mutex) {
 	auto* cond_value  = *cond;
 	auto* mutex_value = *mutex;
 
-	if (mutex_value->owner != g_pthread_self) {
+	if (mutex_value->owner.load(std::memory_order_relaxed) != g_pthread_self) {
 		return KERNEL_ERROR_EPERM;
 	}
 
@@ -3173,6 +3218,10 @@ bool PthreadHasPendingSignal(Pthread thread, int signum) {
 	return (thread->pending_signal_mask.load(std::memory_order_acquire) & mask) != 0;
 }
 
+bool PthreadHasAnyPendingSignal(Pthread thread) {
+	return thread != nullptr && thread->pending_signal_mask.load(std::memory_order_acquire) != 0;
+}
+
 bool PthreadTakePendingSignal(Pthread thread, int signum) {
 	if (thread == nullptr || signum < 0 || signum >= 64) {
 		return false;
@@ -3251,6 +3300,7 @@ static void CleanupThread(void* arg) {
 }
 
 static void* RunThread(void* arg) {
+	Common::EnterGuestFpEnv();
 
 #if KYTY_PLATFORM == KYTY_PLATFORM_LINUX
 	if (!Common::HostException::InitializeThreadSignalStack()) {
@@ -3952,12 +4002,12 @@ void KYTY_SYSV_ABI KernelSetThreadDtors(thread_dtors_func_t dtors) {
 
 int KYTY_SYSV_ABI KernelUsleep(KernelUseconds microseconds) {
 	COUNT_CALL();
-	SleepMicroWithSignalPoll(microseconds);
+	SleepNanoWithSignalPoll(uint64_t {microseconds} * 1000u);
 	return OK;
 }
 
 unsigned int KYTY_SYSV_ABI KernelSleep(unsigned int seconds) {
-	SleepMicroWithSignalPoll(static_cast<uint64_t>(seconds) * 1000000ull);
+	SleepNanoWithSignalPoll(uint64_t {seconds} * 1000000000u);
 	return OK;
 }
 
