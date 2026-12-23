@@ -732,6 +732,10 @@ add_executable(fork_worker_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/ForkWorkerT
 target_link_libraries(fork_worker_tests common fmt::fmt)
 target_include_directories(fork_worker_tests PRIVATE ${inc_headers})
 
+add_executable(host_launcher_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/HostLauncherTests.cpp")
+target_link_libraries(host_launcher_tests common fmt::fmt)
+target_include_directories(host_launcher_tests PRIVATE ${inc_headers})
+
 add_executable(image_page_table_tests EXCLUDE_FROM_ALL
 	"${KYTY_TESTS_DIR}/ImagePageTableTests.cpp"
 )
@@ -818,6 +822,7 @@ if(BUILD_TESTING)
 	add_test(NAME kernel_wait COMMAND $<TARGET_FILE:kernel_wait_tests>)
 	add_test(NAME game_patch COMMAND $<TARGET_FILE:game_patch_tests>)
 	add_test(NAME fork_worker COMMAND $<TARGET_FILE:fork_worker_tests>)
+	add_test(NAME host_launcher COMMAND $<TARGET_FILE:host_launcher_tests>)
 	add_test(NAME audio_out2_port COMMAND $<TARGET_FILE:audio_out2_port_tests>)
 	add_test(NAME audio_diag COMMAND $<TARGET_FILE:audio_diag_tests>)
 	add_test(NAME audio_mix COMMAND $<TARGET_FILE:audio_mix_tests>)
@@ -914,6 +919,7 @@ if(BUILD_TESTING)
 		kernel_wait_tests
 		game_patch_tests
 		fork_worker_tests
+		host_launcher_tests
 		sync_on_address_tests
 		shader_recompiler_compute_tests
 		virtual_memory_allocation_tests

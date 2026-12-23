@@ -572,7 +572,7 @@ static void PagePlay(int x, int y0, int w)
     if (!running && !elsewhere && g_sess.exitKnown && g_sess.exitCode) {
         int eh = g_sess.why[0] ? S(72) : S(52);
         wchar_t cm[160];
-        _snwprintf(cm, 160, L"Your last game crashed (code 0x%08lX). Report a problem collects everything for us.", g_sess.exitCode); cm[159] = 0;
+        _snwprintf(cm, 160, L"Your last game crashed (code 0x%08lX). Please report it: on GitHub, or on the Dynasty Team Discord server.", g_sess.exitCode); cm[159] = 0;
         Box(x, y, w, eh, S(8), Mix(SURF, WARN, .12f), Mix(SURF, WARN, .50f));
         Text(F_ICON, WARN, x + S(16), y, S(22), eh, L"\xE7BA", 0);
         if (g_sess.why[0]) {                                             /* a cause we know: say what to do about it */
@@ -2320,7 +2320,8 @@ static LRESULT CALLBACK Proc(HWND w, UINT m, WPARAM wp, LPARAM lp)
             wchar_t ask[640];
             _snwprintf(ask, 640, L"UFC 6 crashed.\n\n%s%s"
                     L"Send us a report? The launcher collects everything we need by itself (your user name and PC name "
-                    L"are taken out) and opens the page to post it.\n\n"
+                    L"are taken out) and opens the GitHub page to post it. You can also send it to the Dynasty Team Discord "
+                    L"server.\n\n"
                     L"Yes = Report a problem\nNo = not now (the button stays on the Home page)",
                     g_sess.why, g_sess.why[0] ? L"\n\n" : L""); ask[639] = 0;
             if (g_sess.exitKnown && g_sess.exitCode && MessageBoxW(w, ask,

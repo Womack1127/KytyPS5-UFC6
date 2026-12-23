@@ -6,6 +6,7 @@
 #include "common/emulatorConfig.h"
 #include "common/settingsFile.h"
 #include "common/file.h"
+#include "common/hostLauncher.h"
 #include "common/logging/log.h"
 #include "common/stringUtils.h"
 #include "common/switches.h"
@@ -17,6 +18,7 @@
 #include "imgui.h"
 #include "imgui_internal.h"
 #include "imgui_impl_vulkan.h"
+#include "kytyGitVersion.h"
 #include "libs/controller.h"
 #include "libs/dialog.h"
 #include "libs/ime.h"
@@ -221,6 +223,8 @@ struct TrophyNotification {
 std::mutex                     g_trophy_notification_mutex;
 std::deque<TrophyNotification> g_trophy_notifications;
 std::atomic<bool>              g_trophy_notification_active {false};
+// Waits for its turn or is on screen (see ShowCreditNotice).
+std::atomic<bool>              g_credit_notice_active {false};
 std::array<std::filesystem::path, 2> g_splash_paths;
 std::atomic<bool>                    g_splash_active {false};
 std::atomic<Clock::duration::rep>    g_splash_hidden_at {0};
@@ -587,7 +591,8 @@ SystemOverlayVisualState GetSystemOverlayVisualState() noexcept {
 	const auto core   = CoreIme::GetVisualState();
 	const auto dialog = DialogIme::GetVisualState();
 	const auto system        = SystemDialog::GetVisualState();
-	const bool trophy_active = g_trophy_notification_active.load(std::memory_order_acquire);
+	const bool trophy_active = g_trophy_notification_active.load(std::memory_order_acquire) ||
+	                           g_credit_notice_active.load(std::memory_order_acquire);
 	const bool splash        = g_splash_active.load(std::memory_order_acquire);
 	const bool interactive   = core.active || dialog.active || system.active ||
 	                         g_settings_open.load(std::memory_order_acquire);
@@ -813,12 +818,35 @@ bool ProcessSystemOverlayInput(const SDL_Event& event) {
 	}
 }
 
+// Only a build made by the project's own GitHub workflow can say that nothing was changed in it.
+static std::string CreditTitle() {
+	return std::string_view(KYTY_BUILD_LABEL).find(" Womack1127/") != std::string_view::npos
+	           ? "This looks like Womack1127's build, unchanged."
+	           : "This is based on Womack1127's build.";
+}
+static constexpr char CreditText[] =
+    "Credit for this engine build and its UFC 6 fixes and performance updates goes to Womack1127 and his testers. "
+    "Built on KytyPS5 by peepoxx and others, with UFC 6 patches from PORTHEON. Enjoy the game!";
+
 void NotifyTrophyUnlocked(std::string_view name, int32_t grade,
                           std::span<const std::byte> icon_png) {
 	std::scoped_lock lock(g_trophy_notification_mutex);
 	g_trophy_notifications.push_back(
 	    {std::string(name), grade, std::vector<std::byte>(icon_png.begin(), icon_png.end())});
 	g_trophy_notification_active.store(true, std::memory_order_release);
+}
+
+// PORTHEON's launcher may come with this engine and shows its own name around it. Started by it, the engine
+// says once, at the game's start, whose build this is: text on screen and in the log, nothing else changes.
+// The line names the others whose work is in the engine, too (README, Credits).
+void ShowCreditNotice() {
+	static std::atomic_flag shown = ATOMIC_FLAG_INIT;
+	if (!Common::StartedByPortheon() || shown.test_and_set(std::memory_order_relaxed)) {
+		return;
+	}
+	std::printf("credit: started by PORTHEON's launcher. %s %s\n", CreditTitle().c_str(), CreditText);
+	std::fflush(stdout);
+	g_credit_notice_active.store(true, std::memory_order_release);
 }
 
 struct SystemOverlay::Impl {
@@ -1332,6 +1360,61 @@ struct SystemOverlay::Impl {
 		}
 	}
 
+	// Low in the middle, away from the corners other overlays use.
+	void DrawCreditNotice(vk::Extent2D frame_extent, Clock::time_point now) {
+		constexpr float LIFETIME = 14.0f;
+		if (!g_credit_notice_active.load(std::memory_order_acquire) ||
+		    g_splash_active.load(std::memory_order_acquire)) {
+			return;
+		}
+		if (credit_notice_born == Clock::time_point {}) {
+			credit_notice_born = now;
+		}
+		const float age = std::chrono::duration<float>(now - credit_notice_born).count();
+		if (age >= LIFETIME) {
+			g_credit_notice_active.store(false, std::memory_order_release);
+			return;
+		}
+		const float scale = std::clamp(std::min(static_cast<float>(frame_extent.width) / 1920.0f,
+		                                        static_cast<float>(frame_extent.height) / 1080.0f),
+		                               0.65f, 2.0f);
+		const float width = std::max(0.0f, std::min(760.0f * scale, static_cast<float>(frame_extent.width) - 32.0f));
+		const float pad         = 20.0f * scale;
+		const float title_size  = 26.0f * scale;
+		const float text_size   = 20.0f * scale;
+		const auto  title       = CreditTitle();
+		const auto  title_lines = WrapTrophyTitle(title, title_size, width - 2.0f * pad);
+		const auto  text_lines  = WrapTrophyTitle(CreditText, text_size, width - 2.0f * pad);
+		const float title_step  = 32.0f * scale;
+		const float text_step   = 27.0f * scale;
+		const float gap         = 6.0f * scale;
+		const float height = 2.0f * pad + title_step * static_cast<float>(title_lines.size()) + gap +
+		                     text_step * static_cast<float>(text_lines.size());
+		const float alpha = std::min(std::clamp(age / 0.3f, 0.0f, 1.0f), std::clamp((LIFETIME - age) / 0.6f, 0.0f, 1.0f));
+		const auto  fade  = [alpha](int r, int g, int b, int a) {
+            return IM_COL32(r, g, b, static_cast<int>(static_cast<float>(a) * alpha));
+		};
+		const ImVec2 top_left {(static_cast<float>(frame_extent.width) - width) * 0.5f,
+		                       static_cast<float>(frame_extent.height) - height - 72.0f * scale};
+		const ImVec2 bottom_right {top_left.x + width, top_left.y + height};
+		auto* const  draw = ImGui::GetForegroundDrawList();
+		auto* const  font = ImGui::GetFont();
+		draw->AddRectFilled(top_left, bottom_right, fade(24, 26, 32, 235), 14.0f * scale);
+		draw->AddRect(top_left, bottom_right, fade(255, 255, 255, 28), 14.0f * scale, ImDrawFlags_RoundCornersAll, 1.0f);
+		float      y    = top_left.y + pad;
+		const auto line = [&](std::string_view words, float size, float step, ImU32 color) {
+			draw->AddText(font, size, {top_left.x + pad, y}, color, words.data(), words.data() + words.size());
+			y += step;
+		};
+		for (const auto words: title_lines) {
+			line(words, title_size, title_step, fade(255, 255, 255, 255));
+		}
+		y += gap;
+		for (const auto words: text_lines) {
+			line(words, text_size, text_step, fade(205, 210, 220, 255));
+		}
+	}
+
 	void DrawTrophyNotification(vk::Extent2D frame_extent, Clock::time_point now, float min_top) {
 		std::erase_if(retired_trophy_images, [](const auto& texture) {
 			if (texture->Status != ImTextureStatus_Destroyed) {
@@ -1665,7 +1748,8 @@ struct SystemOverlay::Impl {
 		const bool      hud     = g_hud.active.load(std::memory_order_relaxed);
 		const auto      now     = Clock::now();
 		const bool      trophy  = g_trophy_notification_active.load(std::memory_order_acquire);
-		if (!visible && !hud && !trophy && !g_splash_active.load(std::memory_order_acquire) &&
+		if (!visible && !hud && !trophy && !g_credit_notice_active.load(std::memory_order_acquire) &&
+		    !g_splash_active.load(std::memory_order_acquire) &&
 		    !PerformanceOverlayEnabled() && !DebugMenuOpen()) {
 			return false;
 		}
@@ -1711,6 +1795,7 @@ struct SystemOverlay::Impl {
 		} else {
 			DrawIme(snapshot.ime, frame_extent);
 		}
+		DrawCreditNotice(frame_extent, now);
 		DrawTrophyNotification(frame_extent, now, performance_bottom);
 		ImGui::Render();
 		extent = frame_extent;
@@ -1773,6 +1858,7 @@ struct SystemOverlay::Impl {
 	std::unique_ptr<ImTextureData>              trophy_notification_image;
 	std::optional<TrophyNotification>           trophy_notification;
 	Clock::time_point                           trophy_notification_born;
+	Clock::time_point                           credit_notice_born;
 	std::vector<std::unique_ptr<ImTextureData>> retired_trophy_images;
 	std::array<std::unique_ptr<DdsImage>, 2>      splash_dds;
 	Clock::time_point                             splash_born;

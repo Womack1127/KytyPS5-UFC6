@@ -144,6 +144,7 @@ static void Init(const Config::ConfigOptions& cfg, const std::filesystem::path& 
 	if (cfg.splash_enabled) {
 		Libs::Graphics::InitializeSplashScreen(param_json.parent_path());
 	}
+	Libs::Graphics::ShowCreditNotice();
 
 	// Initialization order is explicit; destruction is automatic and reversed.
 	subsystems.Initialize<Loader::Timer::Lifecycle>();

@@ -6,6 +6,7 @@
 
 #include "common/hostSymbols.h"
 #include "common/logging/log.h"
+#include "common/reportTo.h"
 
 #include <algorithm>
 #include <atomic>
@@ -324,6 +325,7 @@ DWORD WINAPI ReporterMain(LPVOID /*parameter*/) {
 		}
 		text += report.final ? "The process ends now (Windows ends it after this report).\n"
 		                     : "First chance: if nothing handles it, the process ends now.\n";
+		text += ReportTo;
 		Log::WriteFatal(text);
 		SetEvent(g_done);
 	}

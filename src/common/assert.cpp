@@ -1,6 +1,7 @@
 #include "common/assert.h"
 
 #include "common/logging/log.h"
+#include "common/reportTo.h"
 #include "common/subsystems.h"
 #include "kytyGitVersion.h"
 
@@ -40,8 +41,8 @@ static std::string CaptureStack() {
 
 static std::string BuildFatalReport(const char* title, std::string_view text, const char* file,
                                     int line) {
-	return fmt::format("--- Build ---\n{}\n{}\n{} in {}:{}\n{}", KYTY_BUILD_LABEL, title, text, file,
-	                   line, CaptureStack());
+	return fmt::format("--- Build ---\n{}\n{}\n{} in {}:{}\n{}{}", KYTY_BUILD_LABEL, title, text, file,
+	                   line, CaptureStack(), ReportTo);
 }
 
 static int DbgReport(const char* title, std::string_view text, const char* file, int line) {
@@ -71,8 +72,8 @@ int DbgExitHandler(const char* file, int line, fmt::text_style style, std::strin
 
 #if defined(KYTY_SHARE_BUILD) && KYTY_SHARE_BUILD
 int DbgExitSiteHandler(uint32_t code) {
-	Log::WriteFatal(fmt::format("--- Build ---\n{}\n--- Fatal Error ---\nError {:08x}\n{}",
-	                            KYTY_BUILD_LABEL, code, CaptureStack()));
+	Log::WriteFatal(fmt::format("--- Build ---\n{}\n--- Fatal Error ---\nError {:08x}\n{}{}",
+	                            KYTY_BUILD_LABEL, code, CaptureStack(), ReportTo));
 	return 1;
 }
 #endif
