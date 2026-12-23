@@ -145,7 +145,7 @@ jobs:
             "${compiler[@]}" -DCMAKE_C_COMPILER_LAUNCHER=sccache -DCMAKE_CXX_COMPILER_LAUNCHER=sccache
           targets=()
           for test in $TESTS; do targets+=("${test}_tests"); done
-          cmake --build _Build/tests --parallel --target "${targets[@]}"
+          cmake --build _Build/tests --parallel --target "${targets[@]}" -- -k 0
 
       - name: Test
         shell: bash
