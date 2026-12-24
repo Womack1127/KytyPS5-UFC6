@@ -1,3 +1,7 @@
+// Changed in 2026 for KytyPS5-UFC6: https://github.com/Womack1127/KytyPS5-UFC6
+// Changes: Copyright (C) 2026 Womack1127, except where a comment or NOTICE.md names someone else.
+// License: this file's own (GPL-2.0, see LICENSE). This notice has to stay.
+
 #include "emulator.h"
 
 #include "common/abi.h"
@@ -28,6 +32,7 @@
 #include "loader/systemContent.h"
 #include "loader/timer.h"
 
+#include <cstdio>
 #include <cstdlib>
 #include <filesystem>
 #include <thread>
@@ -55,6 +60,10 @@ static void PrintSystemInfo() {
 	     "  threads: %u\n\n",
 	     KYTY_BUILD_LABEL, platform_name, info.ProcessorName.c_str(),
 	     std::thread::hardware_concurrency());
+	// In every play log, whoever starts the engine.
+	std::printf("KytyPS5-UFC6 by Womack1127 (%s). Copyright (C) 2026 Womack1127 and the KytyPS5 contributors, GPL-2.0, "
+	            "no warranty. https://github.com/Womack1127/KytyPS5-UFC6\n",
+	            KYTY_BUILD_LABEL);
 }
 
 static void KytyClose() {

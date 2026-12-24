@@ -1,3 +1,6 @@
+// KytyPS5-UFC6: https://github.com/Womack1127/KytyPS5-UFC6
+// Copyright (C) 2026 Womack1127. License: GPL-2.0, see LICENSE. This notice has to stay.
+
 /* A stand-in for the game, for the end-to-end test only (e2e.ps1). It is built as "UFC 6.exe" in the e2e folder, holds
    the exact bytes the real game holds at every cheat window (from table.inc) at the same addresses, a growth manager
    object like a loaded career's (plus a dead one and an unfinished one that must be refused), the practice-flag

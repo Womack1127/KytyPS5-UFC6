@@ -1,3 +1,6 @@
+# KytyPS5-UFC6: https://github.com/Womack1127/KytyPS5-UFC6
+# Copyright (C) 2026 Womack1127. License: GPL-2.0, see LICENSE. This notice has to stay.
+
 # End-to-end test of UFC6-Cheats.exe against a stand-in game (fakegame.c built as e2e\UFC 6.exe).
 # It exercises the real code path: finding the process, suspending it, reading thread contexts, writing the patches,
 # the search for the move data, setting levels, clearing the practice flags, and leaving PORTHEON's own patch alone.

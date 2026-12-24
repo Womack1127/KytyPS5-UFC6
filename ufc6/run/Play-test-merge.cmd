@@ -1,4 +1,6 @@
 @echo off
+rem KytyPS5-UFC6: https://github.com/Womack1127/KytyPS5-UFC6
+rem Copyright (C) 2026 Womack1127. License: GPL-2.0, see LICENSE. This notice has to stay.
 rem Same as Play-test-switches.cmd (720p, 60 FPS cap), but with the build that adds the UFC 5 fork's
 rem missing changes (idle buffer cleanup; shadow skipping, off) and turns on two Peepo features
 rem the daily launcher leaves off: background pipeline creation and fewer GPU submits.

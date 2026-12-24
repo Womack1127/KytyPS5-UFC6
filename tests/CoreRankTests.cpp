@@ -1,3 +1,6 @@
+// KytyPS5-UFC6: https://github.com/Womack1127/KytyPS5-UFC6
+// Copyright (C) 2026 Womack1127. License: GPL-2.0, see LICENSE. This notice has to stay.
+
 // Which physical cores the graphics threads get, on ordinary CPUs and on ones with efficiency cores.
 #include "graphics/host_gpu/renderer/coreRank.h"
 

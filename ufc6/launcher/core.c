@@ -1,3 +1,6 @@
+// KytyPS5-UFC6: https://github.com/Womack1127/KytyPS5-UFC6
+// Copyright (C) 2026 Womack1127. License: GPL-2.0, see LICENSE. This notice has to stay.
+
 /* UFC 6 Cheats v5 (2026-11-17) - backend. An external trainer for EA SPORTS UFC 6 (PPSA23566). The table is made for
    game 01.006; on 01.004 and 01.005 the same code is looked for in the running game (Locate).
    running in PORTHEON. Career mode, offline.

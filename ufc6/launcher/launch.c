@@ -1,3 +1,7 @@
+// KytyPS5-UFC6: https://github.com/Womack1127/KytyPS5-UFC6
+// Copyright (C) 2026 Womack1127. License: GPL-2.0, see LICENSE. This notice has to stay.
+// Also has code from PORTHEON by XAndromedaXR (GPL-2.0).
+
 /* UFC 6 Launcher - backend implementation.
    Starts our KytyPS5 build of UFC 6 with the A/B-measured engine switch set and the user's chosen settings:
    - BuildPatch() derives _launcher-patch.json from portheon-patch.json (never modified) by filtering disabled mods,

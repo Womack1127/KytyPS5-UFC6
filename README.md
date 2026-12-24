@@ -113,13 +113,17 @@ Developer runs without the launcher: copy the engine to `ufc6\run\kyty_emulator-
 
 ## Credits and license
 
-GPL-2.0, like upstream (`LICENSE`, `LICENSES/`).
+KytyPS5-UFC6 is made by **Womack1127**. Copyright (C) 2026 Womack1127 for the work done here; GPL-2.0, like upstream
+(`LICENSE`, `LICENSES/`). [NOTICE.md](NOTICE.md) says who made what, and what to do if you use this in a project of
+your own.
 
 - **KytyPS5** developers and contributors, and **Kyty** by InoriRus: the emulator this is built on.
 - **peepoxx**: the KytyPS5 fork this one starts from (performance and accuracy changes).
 - **PORTHEON** (XAndromedaXR): the UFC 6 game patch set (`portheon-patch.json`: frame pacing, render scale,
   DLSS / PS5 Pro hooks, crowd and shadow options), the PS5 Pro DLSS patch rows and two fight cheats in the
-  launcher come from PORTHEON's GPL-2.0 launcher, and our launcher started from its design. Thank you.
+  launcher come from PORTHEON's GPL-2.0 launcher, and our launcher started from its design. In the engine, most of
+  the DLSS and AMD FSR upscaling code, the second local player and some PS5 Pro mode fixes come from the PORTHEON
+  7.1 patch. Thank you.
 - **Gabo-111**: Kyty-UFC5-Optimized (idle buffer cleanup, shadow interval, sampler options).
 - Some of the code and shader rewrites were written with AI assistance (Claude, Gemini) and checked against the
   game in play-tests and headless replays.

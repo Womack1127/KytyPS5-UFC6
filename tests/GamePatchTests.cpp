@@ -1,3 +1,6 @@
+// KytyPS5-UFC6: https://github.com/Womack1127/KytyPS5-UFC6
+// Copyright (C) 2026 Womack1127. License: GPL-2.0, see LICENSE. This notice has to stay.
+
 // The cheat file on a made-up copy of another game version: code moved, call targets and data moved by other
 // amounts, some edits' bytes there more than once. Only the edits' own bytes are real (UFC 6 01.006); the rest is noise.
 #include "common/file.h"

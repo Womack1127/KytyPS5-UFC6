@@ -1,3 +1,6 @@
+// KytyPS5-UFC6: https://github.com/Womack1127/KytyPS5-UFC6
+// Copyright (C) 2026 Womack1127. License: GPL-2.0, see LICENSE. This notice has to stay.
+
 /* The launcher's name, in one place. The window, its dialogs, the exe's details in Windows, the in-game overlay
    (F2, through KYTY_OVERLAY_NAME) and the release's README.txt (make_release.py) all take it from here.
    Plain ASCII only: the engine reads the overlay name in the PC's own code page, and rc.exe reads this file too.

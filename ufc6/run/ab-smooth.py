@@ -1,3 +1,6 @@
+# KytyPS5-UFC6: https://github.com/Womack1127/KytyPS5-UFC6
+# Copyright (C) 2026 Womack1127. License: GPL-2.0, see LICENSE. This notice has to stay.
+
 """Paired smoothness of a Play-perf A/B log: each ON phase against the OFF phases beside it.
   python ab-smooth.py <log>
 Prints in how many pairs ON had fewer frames over 20 ms and less frame-to-frame jitter, with medians.

@@ -1,4 +1,6 @@
 @echo off
+rem KytyPS5-UFC6: https://github.com/Womack1127/KytyPS5-UFC6
+rem Copyright (C) 2026 Womack1127. License: GPL-2.0, see LICENSE. This notice has to stay.
 rem Fight profile at native 1080p (Play-perf.cmd 900 for 900p): the launcher's settings (test engine, fullscreen,
 rem speed set, submit interval, async pipelines, no frame cap, GPU profiler) plus what the two heaviest compute
 rem shaders read and write. Play a fight for 2 minutes, then close the game. Log: _Logs\<time>_perf.log

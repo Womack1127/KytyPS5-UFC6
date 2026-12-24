@@ -1,3 +1,6 @@
+// KytyPS5-UFC6: https://github.com/Womack1127/KytyPS5-UFC6
+// Copyright (C) 2026 Womack1127. License: GPL-2.0, see LICENSE. This notice has to stay.
+
 /* The UFC 6 launcher (its name: brand.h) - native Win32 + GDI+ interface.
    One portable window, no child controls: drawn into a 32-bit back buffer (GDI ClearType text + GDI+ anti-aliased
    shapes, gradients, and runtime-loaded key art) and blitted to the window.

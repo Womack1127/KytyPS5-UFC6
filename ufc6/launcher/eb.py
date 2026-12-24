@@ -1,3 +1,6 @@
+# KytyPS5-UFC6: https://github.com/Womack1127/KytyPS5-UFC6
+# Copyright (C) 2026 Womack1127. License: GPL-2.0, see LICENSE. This notice has to stay.
+
 # UFC 6 eboot.bin 01.005/01.006 (PS5 SELF) helpers. The eboot is data: it is only read here.
 # Usage as a module:  import eb; eb.load(path)
 import re, sys, struct

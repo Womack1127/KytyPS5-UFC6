@@ -1,3 +1,6 @@
+# KytyPS5-UFC6: https://github.com/Womack1127/KytyPS5-UFC6
+# Copyright (C) 2026 Womack1127. License: GPL-2.0, see LICENSE. This notice has to stay.
+
 """Draws the program icon into app.ico: the launcher's mark, as in the sidebar (ui.cpp Mark). Needs only Python.
 
 python -I makeicon.py            sizes 16 to 256; 256 is stored as PNG, the small ones as classic 32-bit bitmaps

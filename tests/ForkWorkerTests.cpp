@@ -1,3 +1,6 @@
+// KytyPS5-UFC6: https://github.com/Womack1127/KytyPS5-UFC6
+// Copyright (C) 2026 Womack1127. License: GPL-2.0, see LICENSE. This notice has to stay.
+
 // Multi-thread rendering's handshake (ForkWorkerGate): the GPU thread stops its worker before it changes
 // what both read, and must not wait forever for a worker that is itself waiting - for a lock the GPU thread
 // holds, or for a command only the GPU thread runs. Both once froze the game ("fork-draws: the worker does

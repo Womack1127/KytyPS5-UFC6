@@ -1,3 +1,6 @@
+// KytyPS5-UFC6: https://github.com/Womack1127/KytyPS5-UFC6
+// Copyright (C) 2026 Womack1127. License: GPL-2.0, see LICENSE. This notice has to stay.
+
 /* UFC 6 Cheats v5 - the backend's interface. See core.c for what it does and why. */
 #ifndef UFC6_CORE_H
 #define UFC6_CORE_H

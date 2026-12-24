@@ -1,3 +1,6 @@
+// KytyPS5-UFC6: https://github.com/Womack1127/KytyPS5-UFC6
+// Copyright (C) 2026 Womack1127. License: GPL-2.0, see LICENSE. This notice has to stay.
+
 /* A made-up older game version for the tests (core.c self-test, fakegame.c "moved"): the table's code windows at other
    places, their calls and data loads pointing at moved targets, and decoys of the common function starts. */
 #ifndef MOVED_TEST_H

@@ -1,3 +1,6 @@
+// KytyPS5-UFC6: https://github.com/Womack1127/KytyPS5-UFC6
+// Copyright (C) 2026 Womack1127. License: GPL-2.0, see LICENSE. This notice has to stay.
+
 // Event flags and semaphores: who a set or a signal releases, and that it is not lost.
 #include "common/logging/log.h"
 #include "common/threads.h"

@@ -1,4 +1,6 @@
 @echo off
+rem KytyPS5-UFC6: https://github.com/Womack1127/KytyPS5-UFC6
+rem Copyright (C) 2026 Womack1127. License: GPL-2.0, see LICENSE. This notice has to stay.
 rem Builds the UFC 6 launcher: core.c is the cheat backend (C), launch.c the launcher backend (C),
 rem ui.cpp the native Win32 + GDI+ interface (C++).
 rem   build.cmd           UFC6-Launcher.exe, the public build (files beside it, own settings, cheats start off)

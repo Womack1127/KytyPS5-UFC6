@@ -1,3 +1,6 @@
+# KytyPS5-UFC6: https://github.com/Womack1127/KytyPS5-UFC6
+# Copyright (C) 2026 Womack1127. License: GPL-2.0, see LICENSE. This notice has to stay.
+
 """Packs the extract-and-play release: publish/release/UFC6-Kyty-<ver>/ and its .zip.
 
 python -I launcher/make_release.py [--engine path\\to\\kyty_emulator.exe] [--ver v1.0]
@@ -190,6 +193,7 @@ def main():
         "libwinpthread-1.dll": ROOT / "run" / "libwinpthread-1.dll",
         "portheon-patch.json": ROOT / "run" / "portheon-patch.json",
         "LICENSE.txt": ROOT / "src" / "LICENSE",
+        "NOTICE.txt": ROOT / "src" / "NOTICE.md",   # who made what
         "shader_map.json": ROOT / "lab" / "shadermap" / "shader_map.json",   # code-free: offsets + digests only
     }
     files.update({d: Path(CRT[-1]) / d for d in CRT_DLLS})
