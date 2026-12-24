@@ -1646,6 +1646,12 @@ void LaunchGameVersion(const wchar_t *gameDir, wchar_t *ver, int n)
     wchar_t title[32]; GameInfo(gameDir, title, 32, ver, n);
 }
 
+int LaunchGameInfoMissing(const wchar_t *gameDir)
+{
+    wchar_t title[32], ver[64];
+    return !GameInfo(gameDir, title, 32, ver, 64);
+}
+
 int LaunchGameVersionOld(const wchar_t *ver)
 {
     int a, b;
@@ -2333,9 +2339,12 @@ int LaunchSelfTest(void)
             GetTempPathW(MAX_PATH, dir); JoinPath(sce, MAX_PATH, dir, L"sce_sys"); JoinPath(file, MAX_PATH, sce, L"param.json");
             LaunchGameVersion(L"", ver, 32); if (ver[0]) return 9061;
             CreateDirectoryW(sce, NULL);
+            if (!LaunchGameInfoMissing(L"") || !LaunchGameInfoMissing(dir)) return 9072;   /* the folder alone is not enough */
             FILE *pf = _wfopen(file, L"wb"); if (!pf) return 9061;
             fputs("{\n  \"contentId\": \"X\",\n  \"contentVersion\": \"01.005.000\",\n  \"titleId\": \"PPSA23566\"\n}\n", pf); fclose(pf);
+            const int missing = LaunchGameInfoMissing(dir);
             LaunchGameVersion(dir, ver, 32); DeleteFileW(file); RemoveDirectoryW(sce);
+            if (missing) return 9072;
             if (wcscmp(ver, L"01.005.000")) return 9061;
         }
         {   char o[40];

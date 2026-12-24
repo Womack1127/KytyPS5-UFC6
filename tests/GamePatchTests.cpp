@@ -395,6 +395,32 @@ void SpeedMeter() {
 	}
 }
 
+// The game a cheat file is for, read before the start when the game folder has no param.json.
+void CheatFileTitle() {
+	const auto folder = std::filesystem::temp_directory_path() / "kyty_game_patch_tests";
+	std::filesystem::create_directories(folder);
+	const auto file  = folder / "title.json";
+	const auto title = [&](const char* text) {
+		std::ofstream(file, std::ios::binary) << text;
+		return Loader::GamePatch::TitleId(file);
+	};
+	CHECK(title(R"({"name": "x", "id": "PPSA23566", "version": "01.006.000", "mods": []})") == "PPSA23566");
+	CHECK(title(R"({"name": "x", "mods": []})").empty());
+	CHECK(title(R"({"id": 23566, "mods": []})").empty());
+	CHECK(title(R"(["PPSA23566"])").empty());
+	CHECK(title("{ not json").empty());
+	CHECK(title("").empty());
+	CHECK(Loader::GamePatch::TitleId({}).empty());
+	CHECK(Loader::GamePatch::TitleId(folder / "no such file.json").empty());
+
+	// The scale is read from the same file.
+	CHECK(title(R"({"id": "PPSA23566", "mods": [{"gpu_timestamp_scale": 200}]})") == "PPSA23566");
+	CHECK(Loader::GamePatch::TimestampScale(file) == 200);
+	CHECK(title("{ not json").empty());
+	CHECK(Loader::GamePatch::TimestampScale(file) == 0);
+	CHECK(Loader::GamePatch::TimestampScale({}) == 0);
+}
+
 } // namespace
 
 int main() {
@@ -403,7 +429,7 @@ int main() {
 	    {"grown function", GrownFunction},     {"moved constant", MovedConstant},
 	    {"patched check", PatchedCheck},       {"no constant", NoConstant},
 	    {"half an upscaler", HalfUpscaler},    {"two controller loops", TwoControllerLoops},
-	    {"speed meter", SpeedMeter}};
+	    {"speed meter", SpeedMeter},           {"cheat file title", CheatFileTitle}};
 	for (const auto& [name, run]: tests) {
 		std::printf("--- %s\n", name);
 		run();

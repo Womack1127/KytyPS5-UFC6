@@ -1595,6 +1595,18 @@ void SetPssrQuality(int quality) noexcept {
 	std::fflush(stdout);
 }
 
+// The cheat file as JSON; not an object when there is none or it cannot be read.
+static Json ReadPlanFile(const std::filesystem::path& plan_path) {
+	if (plan_path.empty()) {
+		return {};
+	}
+	std::ifstream file(plan_path, std::ios::binary);
+	if (!file) {
+		return {};
+	}
+	return Json::parse(file, nullptr, false);
+}
+
 void Clear() {
 	ModLog::Flush();
 	if (g_pending_plan != nullptr) {
@@ -1604,15 +1616,16 @@ void Clear() {
 	ReleaseCaves(&g_applied_cave_pages);
 }
 
+std::string TitleId(const std::filesystem::path& plan_path) {
+	const auto root = ReadPlanFile(plan_path);
+	if (!root.is_object() || !root.contains("id") || !root["id"].is_string()) {
+		return {};
+	}
+	return root["id"].get<std::string>();
+}
+
 uint32_t TimestampScale(const std::filesystem::path& plan_path) {
-	if (plan_path.empty()) {
-		return 0;
-	}
-	std::ifstream file(plan_path, std::ios::binary);
-	if (!file) {
-		return 0;
-	}
-	const auto root = Json::parse(file, nullptr, false);
+	const auto root = ReadPlanFile(plan_path);
 	if (!root.is_object() || !root.contains("mods") || !root["mods"].is_array()) {
 		return 0;
 	}

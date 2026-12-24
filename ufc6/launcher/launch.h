@@ -209,6 +209,8 @@ void LaunchRestoreAllDefaults(int *v, LaunchConfig *cfg, int save);
    the game patches are made for (on older versions the engine leaves out the ones that do not fit). */
 void LaunchGameVersion(const wchar_t *gameDir, wchar_t *ver, int n);
 int  LaunchGameVersionOld(const wchar_t *ver);
+int  LaunchGameInfoMissing(const wchar_t *gameDir);   /* 1 = no readable sce_sys\\param.json: the engine then does not learn the
+                                                         game's title, version and memory size (GitHub #13, #14, #36, #38) */
 
 /* Validation, GPUs, sessions, launching */
 void LaunchValidatePaths(const int *v, const LaunchConfig *cfg, LaunchPathStatus *st);

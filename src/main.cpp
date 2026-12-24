@@ -1092,7 +1092,18 @@ static int Main(int argc, char* argv[]) {
 			game_arg = argv[i + 1];
 		}
 	}
-	ApplyTitleProfile(options, DetectTitleId(options, game_arg));
+	auto title_id = DetectTitleId(options, game_arg);
+	if (title_id.empty()) {
+		// A game folder without sce_sys/param.json (GitHub #13, #14, #36, #38) and with no title ID in its path:
+		// the game would run without its title profile. The cheat file names the game it is for.
+		title_id = Loader::GamePatch::TitleId(options.game_patch);
+		if (!title_id.empty()) {
+			::printf("The game folder has no readable sce_sys/param.json: using the settings for %s, the game the cheat "
+			         "file is for\n",
+			         title_id.c_str());
+		}
+	}
+	ApplyTitleProfile(options, title_id);
 	// An enabled cheat that names a timestamp scale (the title's fixed 1080p) wins over the
 	// title profile; the command line still wins over both.
 	if (const auto scale = Loader::GamePatch::TimestampScale(options.game_patch);

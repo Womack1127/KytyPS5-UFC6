@@ -261,6 +261,7 @@ static int g_lv[NLOPTS];
 static LaunchConfig g_cfg;
 static LaunchPathStatus g_pstat;
 static wchar_t g_gameVer[32];   /* the chosen game folder's version, "" = not known */
+static int g_gameNoInfo;        /* 1 = that folder has no readable sce_sys\\param.json */
 static LaunchGpuList g_gpus;
 static LaunchSession g_sess;
 static wchar_t g_launchMsg[300]; static int g_launchErr = 0;
@@ -335,6 +336,7 @@ static void RefreshPaths(void)
     }
     LaunchValidatePaths(g_lv, &g_cfg, &g_pstat);
     LaunchGameVersion(g_cfg.gameDir, g_gameVer, 32);
+    g_gameNoInfo = LaunchGameInfoMissing(g_cfg.gameDir);
     X20GetStatus(&g_cfg, &g_x20st);
     LoadHeroArt(g_cfg.gameDir);
 }
@@ -558,6 +560,20 @@ static void PagePlay(int x, int y0, int w)
         Text(F_NAME, TXT, x + S(44), y + S(8), w - S(60), S(22), vm, 0);
         Text(F_SMALL, TXT2, x + S(44), y + S(30), w - S(60), S(20),
              L"It should work as well as 01.006, and we are still testing that. If something is missing or it crashes, please click Report a problem.", 0);
+        y += eh + S(14);
+    }
+
+    /* 2c. A game folder without its sce_sys files: PLAY still works, but players with such folders reported
+       crashes at the start (GitHub #13, #36, #38) */
+    if (g_pstat.ok && !running && !elsewhere && g_gameNoInfo) {
+        int eh = S(76);
+        Box(x, y, w, eh, S(8), Mix(SURF, WARN, .12f), Mix(SURF, WARN, .50f));
+        Text(F_ICON, WARN, x + S(16), y, S(22), eh, L"\xE7BA", 0);
+        Text(F_NAME, TXT, x + S(44), y + S(8), w - S(190), S(22), L"Your game folder is not complete", 0);
+        Text(F_SMALL, TXT2, x + S(44), y + S(31), w - S(190), S(38),
+             L"The file sce_sys\\param.json is missing, so the game may crash at the start. Copy the whole sce_sys folder from your "
+             L"game dump next to eboot.bin, or choose the complete folder.", DT_WORDBREAK);
+        Button(x + w - S(130), y + (eh - S(32)) / 2, S(116), S(32), L"Choose folder", 3, H_BROWSE_PATH, LPATH_GAME);
         y += eh + S(14);
     }
 

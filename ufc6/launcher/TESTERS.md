@@ -19,6 +19,7 @@ Newer test versions: the launcher offers them when you start it. Coming from tes
 - **Intel CPUs with fast and slow cores:** the graphics threads now stay on the fast ones.
 - **Game versions 01.004 and 01.005:** PS5 Pro mode with DLSS or FSR, the 3D resolution, other output sizes, 16 of 18 cheats and the Moves page now look for the game's code in your version. Before, most of these did nothing there, or only half of it.
 - **Launcher:** new name and look (Womack Launcher). After a crash it says why, when the log shows something you can fix.
+- **Incomplete game folders:** Home warns when `sce_sys\param.json` is missing from your game folder, and the engine then still uses its UFC 6 settings. If you see the warning, please copy the whole `sce_sys` folder from your game dump next to `eboot.bin`.
 - **Crash messages** now say where to send the report.
 
 **Good to know**
