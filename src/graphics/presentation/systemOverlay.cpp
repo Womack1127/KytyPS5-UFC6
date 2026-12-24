@@ -825,8 +825,9 @@ static std::string CreditTitle() {
 	           : "This is based on Womack1127's build.";
 }
 static constexpr char CreditText[] =
-    "Credit for this engine build and its UFC 6 fixes and performance updates goes to Womack1127 and his testers. "
-    "Built on KytyPS5 by peepoxx and others, with UFC 6 patches from PORTHEON. Enjoy the game!";
+    "Credit for this build and its UFC 6 fixes and performance updates goes to Womack1127 and his testers. "
+    "Built on KytyPS5 by peepoxx and others, with UFC 6 patches from PORTHEON. Enjoy the game!\n"
+    "Updates and reports: github.com/Womack1127/KytyPS5-UFC6 or the Dynasty Team Discord server";
 
 void NotifyTrophyUnlocked(std::string_view name, int32_t grade,
                           std::span<const std::byte> icon_png) {

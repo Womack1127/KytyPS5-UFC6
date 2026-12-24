@@ -36,4 +36,4 @@ Download the zip for your card: **UFC6-Kyty-v1.3.7-test1.zip** (NVIDIA) or **UFC
 2. Drag the zip into the report.
 3. **Please also paste the log as text:** open the zip, open the file that ends in `_play.log`, copy the last 40 lines and paste them into the report. We can often help faster that way. Your Windows, PC and player names are already taken out of that file.
 
-Please report on [GitHub](https://github.com/Womack1127/KytyPS5-UFC6/issues), not only on Discord, so that nothing gets lost.
+Please report on [GitHub](https://github.com/Womack1127/KytyPS5-UFC6/issues), not only on Discord, so that nothing gets lost. To talk about it: [Dynasty Team Discord](https://discord.gg/dynasty-team-1471891718155669779).
