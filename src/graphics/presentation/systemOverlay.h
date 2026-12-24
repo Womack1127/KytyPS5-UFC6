@@ -38,7 +38,7 @@ SystemOverlayVisualState GetSystemOverlayVisualState() noexcept;
 void                     NotifyTrophyUnlocked(std::string_view name, int32_t grade,
                                               std::span<const std::byte> icon_png);
 
-// At the game's start (see the .cpp): a line of credit, only when PORTHEON runs the engine.
+// Called at the game's start (see the .cpp): the credit notices, only when PORTHEON runs the engine.
 void                     ShowCreditNotice();
 
 class SystemOverlay final {

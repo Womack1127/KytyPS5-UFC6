@@ -483,6 +483,8 @@ void DrawBrand(float right, float scale) {
 	ImGui::TextColored(Color(VALUE), "%s", PanelName());
 	ImGui::PopFont();
 	DrawBadges(line_y, size, right, scale, Gen5::TrinityModeTest(), AbBlindLetter());
+	// Whichever launcher named the panel, whose engine it is.
+	ImGui::TextDisabled("Engine: KytyPS5-UFC6 by Womack1127");
 }
 
 // The name's line, then the large FPS number and the frame time on the same baseline.

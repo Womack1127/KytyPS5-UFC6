@@ -8,6 +8,7 @@
 #include <filesystem>
 #include <fstream>
 #include <initializer_list>
+#include <string>
 #include <vector>
 
 using Common::HostLauncher;
@@ -63,7 +64,15 @@ bool Folders() {
 	    {"launcher above", {"PORTHEON.exe"}, "games/UFC6/bin/kyty_emulator.exe", true},
 	    {"engine name", {}, "somewhere/UFC 6 novo.exe", true},
 	    {"engine name, other case", {}, "somewhere/ufc 6 PARSEC.exe", true},
+	    // PORTHEON 7.5's files, one at a time.
+	    {"source text", {"SOURCE.txt"}, "engine.exe", true},
+	    {"readme text", {"LEIA-ME.txt"}, "engine.exe", true},
+	    {"its UFC 6 launcher", {"games/UFC6/UFC6.exe"}, "games/UFC6/x/engine.exe", true},
+	    {"its source", {"games/UFC6/src/ufc6.c"}, "games/UFC6/x/engine.exe", true},
+	    {"its script", {"portheon.sh"}, "games/UFC6/x/engine.exe", true},
+	    {"its notice", {"licenses/NOTICE.txt"}, "games/UFC6/x/engine.exe", true},
 	    // This project's release, alone and unpacked into PORTHEON's folder.
+	    {"own with a text", {"UFC6-Launcher.exe", "SOURCE.txt"}, "kyty_emulator.exe", false},
 	    {"own", {"UFC6-Launcher.exe", "portheon-patch.json", "version.dll"}, "kyty_emulator.exe", false},
 	    {"own inside", {"PORTHEON.exe", "games/UFC6/UFC6.ini", "games/UFC6/womack/UFC6-Launcher.exe"},
 	     "games/UFC6/womack/kyty_emulator.exe", false},
@@ -72,13 +81,14 @@ bool Folders() {
 	    {"plain", {"portheon-patch.json", "version.dll"}, "kyty/kyty_emulator.exe", false},
 	    {"other games folder", {}, "games/UFC6/bin/kyty_emulator.exe", false},
 	    {"plain name", {}, "UFC 6/UFC 6.exe", false},
+	    {"their launcher elsewhere", {"UFC6/UFC6.exe", "PORTHEON.exe"}, "UFC6/x/engine.exe", false},
 	};
 	bool ok = !fs::exists(root) || fs::remove_all(root) > 0;
 	for (const auto& test: cases) {
 		const auto base = root / test.name;
 		for (const auto* file: test.files) {
 			fs::create_directories((base / file).parent_path());
-			std::ofstream(base / file) << "x";
+			std::ofstream(base / file) << "made by PORTHEON 7.5\n";
 		}
 		const char* const sign = Common::PortheonFolderSign(base / test.exe);
 		if ((sign != nullptr) != test.portheon) {
@@ -90,10 +100,36 @@ bool Folders() {
 	return ok && Common::PortheonFolderSign({}) == nullptr;
 }
 
+bool Settings() {
+	const struct {
+		const char*              name;
+		std::vector<std::string> settings;
+		bool                     portheon;
+	} cases[] = {
+	    {"nothing", {}, false},
+	    {"others", {"PATH=C:\\PORTHEON", "KYTY_TRINITY_MODE=1", "=C:=C:\\", "novalue"}, false},
+	    {"7.5", {"KYTY_SHADER_REPLACE=D:\\x\\novo\\shaders-nvidia", "KYTY_WINDOW_TITLE=UFC 6"}, true},
+	    {"7.5 AMD", {"KYTY_SHADER_REPLACE=D:\\x\\shaders-amd"}, true},
+	    {"window name", {"KYTY_WINDOW_TITLE=UFC 6"}, true},
+	    {"its own setting", {"PORTHEON_AUMID=1"}, true},
+	    // This project's launcher, also with a window name set by hand.
+	    {"own", {"KYTY_OVERLAY_NAME=WOMACK LAUNCHER", "KYTY_SHADER_REPLACE=D:\\UFC6\\shaders"}, false},
+	    {"own, named", {"KYTY_WINDOW_TITLE=mine", "KYTY_OVERLAY_NAME=WOMACK LAUNCHER"}, false},
+	    {"empty name", {"KYTY_WINDOW_TITLE="}, false},
+	};
+	for (const auto& test: cases) {
+		if ((Common::PortheonSettingSign(test.settings) != nullptr) != test.portheon) {
+			std::fprintf(stderr, "FAILED: settings: %s\n", test.name);
+			return false;
+		}
+	}
+	return true;
+}
+
 } // namespace
 
 int main() {
-	if (!Launchers() || !Folders()) {
+	if (!Launchers() || !Folders() || !Settings()) {
 		return 1;
 	}
 	if (Common::PortheonSign() != nullptr) { // This test itself.

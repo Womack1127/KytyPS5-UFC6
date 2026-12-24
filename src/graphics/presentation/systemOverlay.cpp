@@ -227,8 +227,11 @@ struct TrophyNotification {
 std::mutex                     g_trophy_notification_mutex;
 std::deque<TrophyNotification> g_trophy_notifications;
 std::atomic<bool>              g_trophy_notification_active {false};
-// Waits for its turn or is on screen (see ShowCreditNotice).
-std::atomic<bool>              g_credit_notice_active {false};
+// The credit notices (see ShowCreditNotice): when the first came on screen, and how many are done.
+std::atomic<bool>              g_credit_notices {false};
+std::atomic<Clock::duration::rep> g_credit_first_shown {0};
+std::atomic<uint32_t>          g_credit_done {0};
+[[nodiscard]] bool             CreditNoticeActive() noexcept;
 std::array<std::filesystem::path, 2> g_splash_paths;
 std::atomic<bool>                    g_splash_active {false};
 std::atomic<Clock::duration::rep>    g_splash_hidden_at {0};
@@ -596,7 +599,7 @@ SystemOverlayVisualState GetSystemOverlayVisualState() noexcept {
 	const auto dialog = DialogIme::GetVisualState();
 	const auto system        = SystemDialog::GetVisualState();
 	const bool trophy_active = g_trophy_notification_active.load(std::memory_order_acquire) ||
-	                           g_credit_notice_active.load(std::memory_order_acquire);
+	                           CreditNoticeActive();
 	const bool splash        = g_splash_active.load(std::memory_order_acquire);
 	const bool interactive   = core.active || dialog.active || system.active ||
 	                         g_settings_open.load(std::memory_order_acquire);
@@ -822,16 +825,65 @@ bool ProcessSystemOverlayInput(const SDL_Event& event) {
 	}
 }
 
-// Only a build made by the project's own GitHub workflow can say that nothing was changed in it.
-static std::string CreditTitle() {
-	return std::string_view(KYTY_BUILD_LABEL).find(" Womack1127/") != std::string_view::npos
-	           ? "This looks like Womack1127's build, unchanged."
-	           : "This is based on Womack1127's build.";
+// The credit notices, on screen only when PORTHEON runs the engine (see ShowCreditNotice). Whoever passes this
+// engine on keeps them: they name the license and the missing warranty (GPL-2.0, section 1).
+struct CreditNotice {
+	float       after    = 0.0f; // Seconds since the first one came on screen.
+	float       lifetime = 0.0f;
+	std::string title;
+	std::string text;
+};
+
+static constexpr char CreditLicense[] =
+    "\nCopyright (C) 2026 Womack1127 and the KytyPS5 contributors. Free software under the GPL-2.0 (see LICENSE), "
+    "without any warranty.";
+
+static const std::array<CreditNotice, 2>& CreditNotices() {
+	static const std::array<CreditNotice, 2> notices {{
+	    {.after    = 0.0f,
+	     .lifetime = 14.0f,
+	     // Only a build made by the project's own GitHub workflow can say that nothing was changed in it.
+	     .title = std::string_view(KYTY_BUILD_LABEL).find(" Womack1127/") != std::string_view::npos
+	                  ? "This looks like Womack1127's build, unchanged."
+	                  : "This is based on Womack1127's build.",
+	     .text = std::string("Credit for this build and its UFC 6 fixes and performance updates goes to Womack1127 "
+	                         "and his testers. Built on KytyPS5 by peepoxx and others, with UFC 6 patches from "
+	                         "PORTHEON. Enjoy the game!\nUpdates and reports: github.com/Womack1127/KytyPS5-UFC6 or "
+	                         "the Dynasty Team Discord server") +
+	             CreditLicense},
+	    // Five minutes in, when the menus are done and nobody is busy with starting the game.
+	    {.after    = 300.0f,
+	     .lifetime = 20.0f,
+	     .title    = "Credit to Womack1127 and the other developers for all their hard work",
+	     .text     = std::string("Engine: KytyPS5-UFC6 by Womack1127. Built on the work of InoriRus (Kyty), nmzik and "
+	                             "the KytyPS5 team, peepoxx, Gabo-111, thyaguster, Danteh3-lab and XAndromedaXR "
+	                             "(PORTHEON).\nLatest updates: the Dynasty Team Discord, "
+	                             "discord.gg/dynasty-team-1471891718155669779") +
+	             CreditLicense},
+	}};
+	return notices;
 }
-static constexpr char CreditText[] =
-    "Credit for this build and its UFC 6 fixes and performance updates goes to Womack1127 and his testers. "
-    "Built on KytyPS5 by peepoxx and others, with UFC 6 patches from PORTHEON. Enjoy the game!\n"
-    "Updates and reports: github.com/Womack1127/KytyPS5-UFC6 or the Dynasty Team Discord server";
+
+// The notice that is due or on screen. (Its age is negative while it waits.)
+static const CreditNotice* CurrentCreditNotice(Clock::time_point now, float* age) noexcept {
+	const auto done = g_credit_done.load(std::memory_order_acquire);
+	if (!g_credit_notices.load(std::memory_order_acquire) || done >= CreditNotices().size()) {
+		return nullptr;
+	}
+	const auto& notice = CreditNotices()[done];
+	const auto  first  = g_credit_first_shown.load(std::memory_order_acquire);
+	const float since =
+	    first == 0 ? 0.0f : std::chrono::duration<float>(now.time_since_epoch() - Clock::duration(first)).count();
+	*age = since - notice.after;
+	return *age >= 0.0f ? &notice : nullptr;
+}
+
+namespace {
+bool CreditNoticeActive() noexcept {
+	float age = 0.0f;
+	return CurrentCreditNotice(Clock::now(), &age) != nullptr;
+}
+} // namespace
 
 void NotifyTrophyUnlocked(std::string_view name, int32_t grade,
                           std::span<const std::byte> icon_png) {
@@ -841,18 +893,22 @@ void NotifyTrophyUnlocked(std::string_view name, int32_t grade,
 	g_trophy_notification_active.store(true, std::memory_order_release);
 }
 
-// PORTHEON may come with this engine and shows its own name around it. Run by it (its launcher, or its
-// folders and file names: Common::PortheonSign), the engine says once, at the game's start, whose build this is: text on screen and in the log, nothing else changes.
-// The line names the others whose work is in the engine, too (README, Credits).
+// PORTHEON may come with this engine and shows its own name around it. Run by it (its launcher, its settings or its
+// folders and file names: Common::PortheonSign), the engine says whose build this is, at the game's start and once
+// more after five minutes: text on screen and in the log, nothing else changes. It takes no input and the game goes
+// on. The lines name the others whose work is in the engine, too (NOTICE.md).
 void ShowCreditNotice() {
 	static std::atomic_flag shown = ATOMIC_FLAG_INIT;
 	const char* const sign = Common::PortheonSign();
 	if (sign == nullptr || shown.test_and_set(std::memory_order_relaxed)) {
 		return;
 	}
-	std::printf("credit: run by PORTHEON (seen by %s). %s %s\n", sign, CreditTitle().c_str(), CreditText);
+	std::printf("credit: run by PORTHEON (seen by %s)\n", sign);
+	for (const auto& notice: CreditNotices()) {
+		std::printf("credit: %s %s\n", notice.title.c_str(), notice.text.c_str());
+	}
 	std::fflush(stdout);
-	g_credit_notice_active.store(true, std::memory_order_release);
+	g_credit_notices.store(true, std::memory_order_release);
 }
 
 struct SystemOverlay::Impl {
@@ -1368,17 +1424,17 @@ struct SystemOverlay::Impl {
 
 	// Low in the middle, away from the corners other overlays use.
 	void DrawCreditNotice(vk::Extent2D frame_extent, Clock::time_point now) {
-		constexpr float LIFETIME = 14.0f;
-		if (!g_credit_notice_active.load(std::memory_order_acquire) ||
-		    g_splash_active.load(std::memory_order_acquire)) {
+		float             age    = 0.0f;
+		const auto* const notice = CurrentCreditNotice(now, &age);
+		if (notice == nullptr || g_splash_active.load(std::memory_order_acquire)) {
 			return;
 		}
-		if (credit_notice_born == Clock::time_point {}) {
-			credit_notice_born = now;
+		if (Clock::duration::rep first = 0; age <= 0.0f && notice->after == 0.0f) {
+			g_credit_first_shown.compare_exchange_strong(first, now.time_since_epoch().count(), std::memory_order_acq_rel);
 		}
-		const float age = std::chrono::duration<float>(now - credit_notice_born).count();
+		const float LIFETIME = notice->lifetime;
 		if (age >= LIFETIME) {
-			g_credit_notice_active.store(false, std::memory_order_release);
+			g_credit_done.fetch_add(1, std::memory_order_acq_rel);
 			return;
 		}
 		const float scale = std::clamp(std::min(static_cast<float>(frame_extent.width) / 1920.0f,
@@ -1388,9 +1444,8 @@ struct SystemOverlay::Impl {
 		const float pad         = 20.0f * scale;
 		const float title_size  = 26.0f * scale;
 		const float text_size   = 20.0f * scale;
-		const auto  title       = CreditTitle();
-		const auto  title_lines = WrapTrophyTitle(title, title_size, width - 2.0f * pad);
-		const auto  text_lines  = WrapTrophyTitle(CreditText, text_size, width - 2.0f * pad);
+		const auto  title_lines = WrapTrophyTitle(notice->title, title_size, width - 2.0f * pad);
+		const auto  text_lines  = WrapTrophyTitle(notice->text, text_size, width - 2.0f * pad);
 		const float title_step  = 32.0f * scale;
 		const float text_step   = 27.0f * scale;
 		const float gap         = 6.0f * scale;
@@ -1754,7 +1809,7 @@ struct SystemOverlay::Impl {
 		const bool      hud     = g_hud.active.load(std::memory_order_relaxed);
 		const auto      now     = Clock::now();
 		const bool      trophy  = g_trophy_notification_active.load(std::memory_order_acquire);
-		if (!visible && !hud && !trophy && !g_credit_notice_active.load(std::memory_order_acquire) &&
+		if (!visible && !hud && !trophy && !CreditNoticeActive() &&
 		    !g_splash_active.load(std::memory_order_acquire) &&
 		    !PerformanceOverlayEnabled() && !DebugMenuOpen()) {
 			return false;
@@ -1864,7 +1919,6 @@ struct SystemOverlay::Impl {
 	std::unique_ptr<ImTextureData>              trophy_notification_image;
 	std::optional<TrophyNotification>           trophy_notification;
 	Clock::time_point                           trophy_notification_born;
-	Clock::time_point                           credit_notice_born;
 	std::vector<std::unique_ptr<ImTextureData>> retired_trophy_images;
 	std::array<std::unique_ptr<DdsImage>, 2>      splash_dds;
 	Clock::time_point                             splash_born;

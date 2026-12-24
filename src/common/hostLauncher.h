@@ -24,15 +24,24 @@ enum class HostLauncher : uint8_t { Unknown, Own, Portheon };
 // (PORTHEON*.exe) or this project's (UFC6-Launcher*.exe), whichever is nearer.
 [[nodiscard]] HostLauncher FindLauncher(std::span<const HostProcess> processes, uint32_t id);
 
+// This project's own folder: its launcher lies beside the engine, wherever it was unpacked.
+[[nodiscard]] bool OwnFolder(const std::filesystem::path& exe);
+
 // Whether the engine `exe` lies in PORTHEON's own folders: the sign that says so, or null. PORTHEON
-// keeps an engine in <PORTHEON>\games\UFC6\<bin, novo, ...>, with its settings in games\UFC6\UFC6.ini,
-// and names some of its engines in a way nobody else does. (Not a sign: portheon-patch.json, the menu
+// (as in its 7.5 package) keeps an engine in <PORTHEON>\games\UFC6\<bin, novo, ...>, with its settings and
+// its UFC 6 launcher in games\UFC6, writes about the engine in SOURCE.txt and LEIA-ME.txt beside it, and
+// names some of its engines in a way nobody else does. (Not a sign: portheon-patch.json, the menu
 // overlay's files and version.dll, which come with this project's releases, too.) This project's own
-// folder, with its launcher beside the engine, never counts, wherever it was unpacked.
+// folder never counts.
 [[nodiscard]] const char* PortheonFolderSign(const std::filesystem::path& exe);
 
-// Both for this process, looked up once: how it shows that PORTHEON runs it, or null. Windows only; null
-// elsewhere. For the credit line at the game's start (SystemOverlay): nothing else depends on it.
+// Whether the engine was started with settings only PORTHEON gives it ("NAME=value", the environment): the
+// sign that says so, or null.
+[[nodiscard]] const char* PortheonSettingSign(std::span<const std::string> settings);
+
+// All of them for this process, looked up once: how it shows that PORTHEON runs it, or null. Windows only;
+// null elsewhere. For the credit notices (SystemOverlay): nothing else depends on it, and nothing leaves
+// the PC.
 [[nodiscard]] const char* PortheonSign();
 
 } // namespace Common

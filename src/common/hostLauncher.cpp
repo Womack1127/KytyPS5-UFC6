@@ -7,6 +7,8 @@
 
 #include <algorithm>
 #include <cctype>
+#include <fstream>
+#include <string>
 #include <string_view>
 #include <system_error>
 #include <utility>
@@ -61,13 +63,27 @@ static std::string LowerName(const std::filesystem::path& path) {
 	return result;
 }
 
+static bool FileExists(const std::filesystem::path& path) {
+	std::error_code error;
+	return std::filesystem::is_regular_file(path, error);
+}
+
+// Whether a short text file names PORTHEON.
+static bool NamesPortheon(const std::filesystem::path& path) {
+	std::ifstream in(path, std::ios::binary);
+	std::string   text(16384, '\0');
+	in.read(text.data(), static_cast<std::streamsize>(text.size()));
+	text.resize(static_cast<size_t>(std::max<std::streamsize>(in.gcount(), 0)));
+	return text.find("PORTHEON") != std::string::npos;
+}
+
+bool OwnFolder(const std::filesystem::path& exe) {
+	return FileExists(exe.parent_path() / "UFC6-Launcher.exe");
+}
+
 const char* PortheonFolderSign(const std::filesystem::path& exe) {
-	const auto exists = [](const std::filesystem::path& path) {
-		std::error_code error;
-		return std::filesystem::is_regular_file(path, error);
-	};
 	const auto folder = exe.parent_path();
-	if (exe.empty() || exists(folder / "UFC6-Launcher.exe")) {
+	if (exe.empty() || OwnFolder(exe)) {
 		return nullptr;
 	}
 	for (const std::string_view name: {"ufc 6 novo.exe", "ufc 6 parsec.exe", "ufc 6 compat.exe"}) {
@@ -75,15 +91,48 @@ const char* PortheonFolderSign(const std::filesystem::path& exe) {
 			return "its name for the engine";
 		}
 	}
+	// What it writes about the engine beside it.
+	for (const char* const name: {"SOURCE.txt", "LEIA-ME.txt"}) {
+		if (NamesPortheon(folder / name)) {
+			return "its text beside the engine";
+		}
+	}
 	const auto game  = folder.parent_path(); // games\UFC6
 	const auto games = game.parent_path();
 	if (LowerName(game) != "ufc6" || LowerName(games) != "games") {
 		return nullptr;
 	}
-	if (exists(game / "UFC6.ini")) {
+	if (FileExists(game / "UFC6.ini")) {
 		return "its settings file UFC6.ini";
 	}
-	return exists(games.parent_path() / "PORTHEON.exe") ? "PORTHEON.exe" : nullptr;
+	if (FileExists(game / "UFC6.exe") || FileExists(game / "src" / "ufc6.c")) {
+		return "its UFC 6 launcher";
+	}
+	const auto root = games.parent_path();
+	if (FileExists(root / "PORTHEON.exe") || FileExists(root / "portheon.sh")) {
+		return "PORTHEON.exe";
+	}
+	return NamesPortheon(root / "licenses" / "NOTICE.txt") ? "its NOTICE.txt" : nullptr;
+}
+
+const char* PortheonSettingSign(std::span<const std::string> settings) {
+	bool title   = false;
+	bool overlay = false;
+	for (const std::string_view setting: settings) {
+		const auto name  = setting.substr(0, setting.find('='));
+		const auto value = setting.substr(std::min(name.size() + 1, setting.size()));
+		if (StartsWith(name, "portheon_")) {
+			return "its settings";
+		}
+		title   = title || (name == "KYTY_WINDOW_TITLE" && !value.empty());
+		overlay = overlay || (name == "KYTY_OVERLAY_NAME" && !value.empty());
+		// Its folders for the two sets of faster shaders; this project's releases have one folder, "shaders".
+		if (name == "KYTY_SHADER_REPLACE" && (value.ends_with("shaders-nvidia") || value.ends_with("shaders-amd"))) {
+			return "its shader folders";
+		}
+	}
+	// It names the window itself; this project's launcher names the overlay instead.
+	return title && !overlay ? "its window name" : nullptr;
 }
 
 const char* PortheonSign() {
@@ -110,6 +159,24 @@ const char* PortheonSign() {
 		// The launcher has closed, or something else (a restart, a shortcut) started this copy.
 		std::wstring path(32768, L'\0');
 		path.resize(GetModuleFileNameW(nullptr, path.data(), static_cast<DWORD>(path.size())));
+		if (OwnFolder(path)) {
+			return nullptr;
+		}
+		std::vector<std::string> settings;
+		if (wchar_t* const block = GetEnvironmentStringsW(); block != nullptr) {
+			for (const auto* entry = block; *entry != 0;) {
+				std::string text;
+				for (; *entry != 0; entry++) {
+					text.push_back(*entry < 128 ? static_cast<char>(*entry) : '?');
+				}
+				entry++;
+				settings.push_back(std::move(text));
+			}
+			FreeEnvironmentStringsW(block);
+		}
+		if (const char* const sign = PortheonSettingSign(settings); sign != nullptr) {
+			return sign;
+		}
 		return PortheonFolderSign(path);
 	}();
 	return result;
