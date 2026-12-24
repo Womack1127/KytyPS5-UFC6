@@ -16,7 +16,7 @@ Download the zip for your card: **UFC6-Kyty-v1.3.7-test1.zip** (NVIDIA) or **UFC
 - **Intel CPUs with fast and slow cores:** the graphics threads now stay on the fast ones.
 - **Game versions 01.004 and 01.005:** PS5 Pro mode with DLSS or FSR, the 3D resolution, other output sizes, 16 of 18 cheats and the Moves page now look for the game's code in your version. Before, most of these did nothing there, or only half of it.
 - **Launcher:** new name and look (Womack Launcher). After a crash it says why, when the log shows something you can fix.
-- **Crash messages** now say where to send the report. If PORTHEON's launcher starts this engine, a short credit line shows once at the start.
+- **Crash messages** now say where to send the report. If this engine runs inside PORTHEON, a short credit line shows once at the start.
 
 **Good to know**
 - It is a little slower than v1.3.6, because test versions are built without the speed profile. Please do not compare its FPS with v1.3.6.

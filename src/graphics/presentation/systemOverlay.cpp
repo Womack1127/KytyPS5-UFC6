@@ -837,15 +837,16 @@ void NotifyTrophyUnlocked(std::string_view name, int32_t grade,
 	g_trophy_notification_active.store(true, std::memory_order_release);
 }
 
-// PORTHEON's launcher may come with this engine and shows its own name around it. Started by it, the engine
-// says once, at the game's start, whose build this is: text on screen and in the log, nothing else changes.
+// PORTHEON may come with this engine and shows its own name around it. Run by it (its launcher, or its
+// folders and file names: Common::PortheonSign), the engine says once, at the game's start, whose build this is: text on screen and in the log, nothing else changes.
 // The line names the others whose work is in the engine, too (README, Credits).
 void ShowCreditNotice() {
 	static std::atomic_flag shown = ATOMIC_FLAG_INIT;
-	if (!Common::StartedByPortheon() || shown.test_and_set(std::memory_order_relaxed)) {
+	const char* const sign = Common::PortheonSign();
+	if (sign == nullptr || shown.test_and_set(std::memory_order_relaxed)) {
 		return;
 	}
-	std::printf("credit: started by PORTHEON's launcher. %s %s\n", CreditTitle().c_str(), CreditText);
+	std::printf("credit: run by PORTHEON (seen by %s). %s %s\n", sign, CreditTitle().c_str(), CreditText);
 	std::fflush(stdout);
 	g_credit_notice_active.store(true, std::memory_order_release);
 }
