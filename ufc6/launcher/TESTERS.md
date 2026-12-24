@@ -7,6 +7,8 @@ Download the zip for your card: **UFC6-Kyty-v1.3.7-test1.zip** (NVIDIA) or **UFC
 2. Copy the `_SaveData` folder from your normal folder into the new one, so your real saves stay safe.
 3. Start `UFC6-Launcher.exe` and play a few fights. The first start builds the shaders again and can stutter.
 
+Newer test versions: the launcher offers them when you start it. Coming from test 1, you have to download this one yourself.
+
 **New**
 - **Freezes with Multi-thread rendering:** the two drawing threads could wait for each other forever. The game then stood still, or closed after about 20 seconds. Now neither waits for the other without a way out. If the second thread still gets stuck, the game should go on without it after about 3 seconds.
 - **Game threads:** signals between the game's threads could get lost, which can freeze a game. In our test the old code missed 295 of 300, the new code none.

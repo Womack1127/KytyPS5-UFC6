@@ -272,7 +272,7 @@ static int g_dlssBusy = 0;
 static wchar_t g_dlssTarget[MAX_PATH];
 /* Updates: only a release folder (version.txt from make_release.py) checks GitHub for a newer release. */
 static wchar_t g_myVer[32], g_updTag[32], g_updZipName[96], g_updApply[MAX_PATH];
-static wchar_t g_updNotes[2048];
+static wchar_t g_updNotes[16384];                       /* notes that do not fit are not shown at all: v1.3.6's 2,351 were too long for 2048 */
 static char g_updHash[65];   /* the zip's SHA-256 from GitHub's release list; empty = none listed */
 static int g_updAvail = 0, g_updBusy = 0, g_updAmd = 0;
 static HWND g_bleDlg = NULL;
@@ -1514,7 +1514,7 @@ static DWORD WINAPI BleTestWorker(void *arg)
 
 /* ---- Updates ----------------------------------------------------------------------------------------------
    version.txt beside the launcher ("v1.3.2" or "v1.3.2-AMD", written by make_release.py) turns this on; dev folders
-   have none. At start a thread reads GitHub's latest release; a newer tag offers its notes once per launch (Cancel
+   have none. At start a thread reads GitHub's latest release (a test version: the newest of all, test versions too); a newer tag offers its notes once per launch (Cancel
    skips that version). Update downloads the matching zip, checks it against the SHA-256 GitHub lists for it (no match
    or no checksum = no update), unpacks it with Windows' tar, and a small script copies it over this folder after the launcher exits (user data: settings in the registry, _* folders, dlss are not in the
    zip, so they stay), then starts the new launcher. */
@@ -1565,7 +1565,10 @@ static int JsonStr(const char *json, const char *key, wchar_t *out, int n)
 static DWORD WINAPI UpdateCheckWorker(LPVOID param)
 {
     wchar_t url[256], tmp[MAX_PATH], file[MAX_PATH];
-    _snwprintf(url, 256, L"https://api.github.com/repos/%s/releases/latest?t=%lu", UPD_REPO + 19, GetTickCount()); url[255] = 0;
+    /* a test version is offered newer test versions, too: /releases/latest never names one */
+    const int tester = wcsstr(g_myVer, L"-test") != NULL;
+    _snwprintf(url, 256, L"https://api.github.com/repos/%s/%s&t=%lu", UPD_REPO + 19,
+               tester ? L"releases?per_page=10" : L"releases/latest?", GetTickCount()); url[255] = 0;
     GetTempPathW(MAX_PATH, tmp);
     _snwprintf(file, MAX_PATH, L"%sUFC6-update-check.json", tmp); file[MAX_PATH - 1] = 0;
     if (FAILED(URLDownloadToFileW(NULL, url, file, 0, NULL))) return 0;
@@ -1576,12 +1579,17 @@ static DWORD WINAPI UpdateCheckWorker(LPVOID param)
     fclose(f); DeleteFileW(file);
     (void)got;
     wchar_t tag[32];
+    if (tester) {
+        char *newest = LaunchNewerRelease(json, g_myVer, g_updAmd ? L"-AMD" : L"", tag, 32);
+        free(json);
+        json = newest;
+    }
     if (json && JsonStr(json, "tag_name", tag, 32) && LaunchVerNewer(tag, g_myVer)) {
         lstrcpynW(g_updTag, tag, 32);
         _snwprintf(g_updZipName, 96, L"UFC6-Kyty-%s%s", g_updTag, g_updAmd ? L"-AMD" : L""); g_updZipName[95] = 0;
         wchar_t asset[104]; _snwprintf(asset, 104, L"%s.zip", g_updZipName); asset[103] = 0;
         LaunchAssetSha256(json, asset, g_updHash);
-        if (!JsonStr(json, "body", g_updNotes, 2048)) g_updNotes[0] = 0;
+        if (!JsonStr(json, "body", g_updNotes, 16384)) g_updNotes[0] = 0;
         PostMessageW((HWND)param, WM_UPDATE_FOUND, 0, 0);
     }
     free(json);

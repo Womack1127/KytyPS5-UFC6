@@ -178,6 +178,7 @@ int  LaunchUpscaler(const LaunchPc *pc);                    /* what the presets 
 double LaunchScreenHz(void);                                /* the primary screen's exact refresh rate, 0 = unknown */
 void LaunchFrameMs(int opt, double hz, wchar_t *out, int n); /* the engine's frame cap in ms, empty = none */
 int  LaunchAssetSha256(const char *json, const wchar_t *file, char hex[65]);   /* from GitHub's release JSON */
+char *LaunchNewerRelease(const char *json, const wchar_t *mine, const wchar_t *suffix, wchar_t *tag, int n);   /* from GitHub's list of releases */
 int  LaunchFileSha256(HANDLE h, char hex[65]);
 void LaunchFsrDir(const LaunchConfig *cfg, wchar_t *out, int n);   /* AMD FSR runtime folder */
 void LaunchFgDir(const LaunchConfig *cfg, wchar_t *out, int n);

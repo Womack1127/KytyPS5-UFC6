@@ -2187,6 +2187,33 @@ int LaunchAssetSha256(const char *json, const wchar_t *file, char hex[65])
     return 0;
 }
 
+/* For a tester version: the newest entry of GitHub's list of releases (/releases, test versions included) that is newer
+   than `mine` and has the zip for this card ("UFC6-Kyty-<tag><suffix>.zip") with a checksum. Its part of the JSON, from its
+   tag on (free it), and the tag; NULL = none. The tag becomes part of a file name and an address: only plain ones count. */
+char *LaunchNewerRelease(const char *json, const wchar_t *mine, const wchar_t *suffix, wchar_t *tag, int n)
+{
+    static const char KEY[] = "\"tag_name\"";
+    char *best = NULL;
+    for (const char *p = json ? strstr(json, KEY) : NULL, *next; p; p = next) {
+        next = strstr(p + sizeof KEY - 1, KEY);
+        const char *v = p + sizeof KEY - 1; v += strspn(v, " \t\r\n:");
+        size_t len = *v == '"' ? strspn(v + 1, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789.-_") : 0;
+        if (!len || v[1 + len] != '"' || len >= 32 || (int)len >= n) continue;
+        wchar_t t[32]; char hex[65];
+        for (size_t i = 0; i <= len; i++) t[i] = i < len ? (wchar_t)v[1 + i] : 0;
+        if (!LaunchVerNewer(t, best ? tag : mine)) continue;
+        size_t size = next ? (size_t)(next - p) : strlen(p);
+        char *part = malloc(size + 1);
+        if (!part) break;
+        memcpy(part, p, size); part[size] = 0;
+        wchar_t zip[104]; _snwprintf(zip, 104, L"UFC6-Kyty-%s%s.zip", t, suffix); zip[103] = 0;
+        if (!LaunchAssetSha256(part, zip, hex)) { free(part); continue; }
+        free(best); best = part;
+        lstrcpynW(tag, t, n);
+    }
+    return best;
+}
+
 /* SHA-256 of an open file, from its start, in lower-case hex. 0 = could not read it. */
 int LaunchFileSha256(HANDLE h, char hex[65])
 {
@@ -2379,6 +2406,21 @@ int LaunchSelfTest(void)
             if (i || k > 2) { if (wcscmp(got, t ? t : L"")) return 9051; }
             else if (fps >= screen || fps < screen - 0.02) return 9052;
         }
+    }
+    {   /* what a tester is offered: the newest that has his card's zip, whatever the order; never an older one, one named in
+           the notes, or a tag that is no plain version */
+#define REL(t, z) "{\"tag_name\": \"" t "\", \"draft\": false, \"assets\": [{\"name\": \"UFC6-Kyty-" z ".zip\", \"digest\": \"sha256:" \
+        "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad\", \"browser_download_url\": \"x\"}], \"body\": \"n " t " \\\"tag_name\\\": \\\"v9\\\"\"}"
+        static const char L1[] = "[" REL("v1.3.6", "v1.3.6-AMD") "," REL("v1.3.7-test3", "v1.3.7-test3-AMD") "," REL("v1.3.8-test1", "v1.3.8-test1") ","
+                                 REL("v1.3.7-test2", "v1.3.7-test2-AMD") "," REL("v9 & x", "v9 & x-AMD") "]";
+        static const char L2[] = "[" REL("v1.3.7", "v1.3.7") "," REL("v1.3.7-test4", "v1.3.7-test4") "]";
+#undef REL
+        wchar_t t[32]; char *r = LaunchNewerRelease(L1, L"v1.3.7-test1-AMD", L"-AMD", t, 32);
+        int ok = r && !wcscmp(t, L"v1.3.7-test3") && strstr(r, "n v1.3.7-test3 ") && !strstr(r, "v1.3.8"); free(r);
+        r = LaunchNewerRelease(L1, L"v1.3.7-test1", L"", t, 32); ok = ok && r && !wcscmp(t, L"v1.3.8-test1"); free(r);
+        r = LaunchNewerRelease(L2, L"v1.3.7-test4", L"", t, 32); ok = ok && r && !wcscmp(t, L"v1.3.7"); free(r);
+        if (!ok || LaunchNewerRelease(L1, L"v1.3.7-test3-AMD", L"-AMD", t, 32) || LaunchNewerRelease(L2, L"v1.3.7", L"", t, 32) ||
+            LaunchNewerRelease("{\"message\": \"rate limit\"}", L"v1.0-test1", L"", t, 32) || LaunchNewerRelease(NULL, L"v1.0-test1", L"", t, 32)) return 9067;
     }
     {   /* the update's checksum: the right file's, not another one's or one quoted in the notes; and the hash itself */
         static const char J[] = "{\"tag_name\": \"v9.9\", \"name\": \"v9.9\", \"assets\": [{\"name\": \"N.zip\", \"browser_download_url\": \"x\"}, {\"name\": \"A-AMD.zip\", \"size\": 1, \"digest\": "
