@@ -102,14 +102,25 @@ void               DestroySwapchain();
 // Called from Swapchain::Present() WITHOUT holding graphics.queue_mutex (our gameQueue submitFunc
 // locks graphics.queue_mutex internally for every vkQueueSubmit).
 [[nodiscard]] vk::Result Present(vk::SwapchainKHR swapchain, uint32_t image_index,
-                                 vk::Semaphore wait_semaphore, vk::Rect2D target_rect,
-                                 const Image* ui_image, bool new_frame);
+                                 vk::Semaphore wait_semaphore, const Image* ui_image,
+                                 bool new_frame);
 
-// Dispatches ffxDispatchDescFrameGenerationPrepare on the render command buffer right after the
-// PSSR2 upscale (works with DLSS, FSR, or linear fallback). Depth and motion vectors must be in
-// VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL before this call.
-[[nodiscard]] bool Prepare(vk::CommandBuffer command, const PrepareFrame& frame,
+// The game is usually a frame or two ahead of the screen, and AMD's code holds the depth and motion vectors of one
+// frame only. Handed over when the game made them, they belonged to a later frame than the one on its way to the
+// screen: generated frames up to a whole step out of place, and none at all for the second of two frames made close
+// together (#17: the picture shook). So each frame's are copied when the game makes them (Capture, right after the
+// PSSR2 upscale: DLSS, FSR or the linear fallback), and handed over when that very frame is shown (PrepareShown).
+
+// Records the copies on the render command buffer. Depth and motion vectors must be in
+// VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL.
+[[nodiscard]] bool Capture(vk::CommandBuffer command, const PrepareFrame& frame,
                            const PrepareInputs& inputs, bool reset);
+// The game finished a frame (in the order of its own commands): the number of the capture that goes with it, 0
+// before the first; the number of the frame before when it made no new one.
+[[nodiscard]] uint64_t EndFrame();
+// Before Present(), on the command buffer of the shown frame: the hand-over (ffxDispatchDescFrameGenerationPrepare).
+// capture_id: this frame's EndFrame(). Present() generates a frame only after it.
+void PrepareShown(vk::CommandBuffer command, uint64_t capture_id, vk::Rect2D target_rect, bool new_frame);
 
 } // namespace Libs::Graphics::FrameGen
 

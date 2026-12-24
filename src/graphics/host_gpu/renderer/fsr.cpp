@@ -592,7 +592,7 @@ bool Dispatch(vk::CommandBuffer command, Context* context, const Frame& frame, c
 	dispatch.header.type   = FFX_API_DISPATCH_DESC_TYPE_UPSCALE;
 	dispatch.commandList   = static_cast<VkCommandBuffer>(command);
 	dispatch.color         = Resource(inputs.color, FFX_API_RESOURCE_STATE_COMPUTE_READ, FFX_API_RESOURCE_USAGE_READ_ONLY);
-	// A depth target only when it is one (see FrameGen::Prepare).
+	// A depth target only when it is one (see FrameGen::PrepareShown).
 	dispatch.depth         = Resource(inputs.depth, FFX_API_RESOURCE_STATE_COMPUTE_READ,
 	                                  inputs.depth.depth
 	                                      ? FFX_API_RESOURCE_USAGE_DEPTHTARGET |

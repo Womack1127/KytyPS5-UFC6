@@ -378,8 +378,8 @@ void RenderExecutor::ProcessPssr(uint64_t /*submit_id*/, CommandBuffer& buffer,
 		std::fflush(stdout);
 	}
 
-	// AMD FSR 3.1 Frame Generation (KYTY_FRAMEGEN_DIR, frameGen.cpp): dispatches
-	// ffxDispatchDescFrameGenerationPrepare right after the PSSR2 upscale, regardless of whether
+	// AMD FSR 3.1 Frame Generation (KYTY_FRAMEGEN_DIR, frameGen.cpp): keeps a copy of the frame's depth
+	// and motion vectors (FrameGen::Capture) right after the PSSR2 upscale, regardless of whether
 	// DLSS, FSR, or the linear fallback produced the upscaled frame. Runs on the same render
 	// command buffer so depth and motion vectors are still valid and in-flight.
 	const auto dispatch_frame_gen = [&](bool extra_reset) {
@@ -455,6 +455,18 @@ void RenderExecutor::ProcessPssr(uint64_t /*submit_id*/, CommandBuffer& buffer,
 		}
 		buffer.EndRendering();
 		const auto command        = buffer.Handle();
+		const bool fg_reset       = (p[kReset] & 0xffu) != 0 || extra_reset;
+		if (amd_fg_on) {
+			for (const auto image_id: {depth_binding.image_id, motion_binding.image_id}) {
+				cache.GetImage(image_id).Transit(vk::ImageLayout::eTransferSrcOptimal,
+				                                 vk::AccessFlagBits2::eTransferRead, {}, command);
+			}
+			// Capture records straight into the VkCommandBuffer: flush deferred commands first.
+			DrainGpuThreadCommands();
+			(void)FrameGen::Capture(command, fg_frame, fg_inputs, fg_reset);
+			buffer.InvalidateGraphicsState();
+			return;
+		}
 		const bool merge_barriers = UpscalerBarrierMergeOn();
 		std::array<UpscalerImageRef, 2> fg_refs {};
 		if (merge_barriers) {
@@ -494,10 +506,6 @@ void RenderExecutor::ProcessPssr(uint64_t /*submit_id*/, CommandBuffer& buffer,
 		}
 		// External runtimes record straight into the VkCommandBuffer: flush deferred commands first.
 		DrainGpuThreadCommands();
-		const bool fg_reset = (p[kReset] & 0xffu) != 0 || extra_reset;
-		if (amd_fg_on) {
-			(void)FrameGen::Prepare(command, fg_frame, fg_inputs, fg_reset);
-		}
 		if (dlssg_on) {
 			const auto dlssg_res_of = [&](const TextureBinding& binding, const FrameGen::Image& img) {
 				auto&            host_img = cache.GetImage(binding.image_id);

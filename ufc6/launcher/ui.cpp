@@ -261,7 +261,7 @@ static int g_lv[NLOPTS];
 static LaunchConfig g_cfg;
 static LaunchPathStatus g_pstat;
 static wchar_t g_gameVer[32];   /* the chosen game folder's version, "" = not known */
-static int g_gameNoInfo;        /* 1 = that folder has no readable sce_sys\\param.json */
+static int g_gameNoInfo;        /* that folder has no readable sce_sys\\param.json (LaunchGameInfoMissing) */
 static LaunchGpuList g_gpus;
 static LaunchSession g_sess;
 static wchar_t g_launchMsg[300]; static int g_launchErr = 0;
@@ -569,10 +569,12 @@ static void PagePlay(int x, int y0, int w)
         int eh = S(76);
         Box(x, y, w, eh, S(8), Mix(SURF, WARN, .12f), Mix(SURF, WARN, .50f));
         Text(F_ICON, WARN, x + S(16), y, S(22), eh, L"\xE7BA", 0);
-        Text(F_NAME, TXT, x + S(44), y + S(8), w - S(190), S(22), L"Your game folder is not complete", 0);
+        Text(F_NAME, TXT, x + S(44), y + S(8), w - S(190), S(22), g_gameNoInfo == 1 ? L"One game file is missing" : L"This may not be UFC 6", 0);
         Text(F_SMALL, TXT2, x + S(44), y + S(31), w - S(190), S(38),
-             L"The file sce_sys\\param.json is missing, so the game may crash at the start. Copy the whole sce_sys folder from your "
-             L"game dump next to eboot.bin, or choose the complete folder.", DT_WORDBREAK);
+             g_gameNoInfo == 1 ? L"The game should start without sce_sys\\param.json, too. If it crashes, copy the whole sce_sys folder from your game dump "
+                                 L"next to eboot.bin."
+                               : L"The file sce_sys\\param.json is missing, and eboot.bin is not from a UFC 6 version we know. The game may crash at the "
+                                 L"start. Please check that this is your UFC 6 folder.", DT_WORDBREAK);
         Button(x + w - S(130), y + (eh - S(32)) / 2, S(116), S(32), L"Choose folder", 3, H_BROWSE_PATH, LPATH_GAME);
         y += eh + S(14);
     }

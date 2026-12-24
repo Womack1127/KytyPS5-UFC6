@@ -26,6 +26,7 @@
 #include "launch.h"
 #include "brand.h"
 #include <intrin.h>
+#include "../../src/common/ufc6Code.h"   /* UFC 6 by the code in its eboot.bin */
 
 /* The engine is built with AVX2 (and PGO): on a CPU or OS without AVX2 it would crash at start. */
 static int CpuHasAvx2(void)
@@ -716,12 +717,16 @@ void LaunchFsrDir(const LaunchConfig *cfg, wchar_t *out, int n) { SiblingOfDlss(
 void LaunchFgDir(const LaunchConfig *cfg, wchar_t *out, int n) { SiblingOfDlss(cfg, L"fsr", out, n); }
 
 /* ---------------------------------------------------------------- path validation */
+/* What a game folder holds (GameInfo). GAME_PARAM and GAME_CODE: UFC 6 as far as we can tell */
+enum { GAME_UNKNOWN, GAME_PARAM, GAME_CODE, GAME_OTHER };
+static int GameInfo(const wchar_t *gameDir, wchar_t *title, int nt, wchar_t *ver, int nv);
+
 void LaunchValidatePaths(const int *v, const LaunchConfig *cfg, LaunchPathStatus *st)
 {
     ZeroMemory(st, sizeof(*st));
     st->ok = 1;
     const wchar_t *exe = v[LO_ENGINE] ? L"kyty_emulator-merge.exe" : L"kyty_emulator.exe";
-    wchar_t probe[MAX_PATH], patchProbe[MAX_PATH];
+    wchar_t probe[MAX_PATH], patchProbe[MAX_PATH], other[48] = L"";   /* other: the game that is not UFC 6 */
 
     /* 1. Run folder */
     JoinPath(probe, MAX_PATH, cfg->runDir, exe);
@@ -754,9 +759,22 @@ void LaunchValidatePaths(const int *v, const LaunchConfig *cfg, LaunchPathStatus
         _snwprintf(st->itemMsg[LPATH_GAME], 160, L"No eboot.bin in this folder");
 #endif
     } else {
+        wchar_t title[32], ver[32];
+        const int game = GameInfo(cfg->gameDir, title, 32, ver, 32);
         st->itemOk[LPATH_GAME] = 1;
         JoinPath(probe, MAX_PATH, cfg->gameDir, L"eboot.bin");
-        _snwprintf(st->itemMsg[LPATH_GAME], 160, PathExists(probe) ? L"Ready (eboot.bin found)" : L"Folder found");
+        if (game == GAME_OTHER) {   /* #39, #40: a UFC 5 folder was "Ready", and the engine crashed */
+            st->itemOk[LPATH_GAME] = 0;
+            if (!wcscmp(title, L"PPSA03541")) lstrcpynW(other, L"UFC 5", 48);
+            else _snwprintf(other, 48, L"another game (%s)", title);
+            _snwprintf(st->itemMsg[LPATH_GAME], 160, L"This is %s, not UFC 6", other);
+        } else if (!PathExists(probe)) {
+            _snwprintf(st->itemMsg[LPATH_GAME], 160, L"Folder found");
+        } else if (game == GAME_UNKNOWN) {   /* it still starts: a version that is not known yet */
+            _snwprintf(st->itemMsg[LPATH_GAME], 160, L"eboot.bin found, but it does not look like UFC 6");
+        } else {
+            _snwprintf(st->itemMsg[LPATH_GAME], 160, L"Ready (eboot.bin found)");
+        }
     }
 
     /* 3. DLSS folder (required only when PS5 Pro + DLSS is On): it must hold NVIDIA's nvngx_dlss.dll.
@@ -818,6 +836,8 @@ void LaunchValidatePaths(const int *v, const LaunchConfig *cfg, LaunchPathStatus
 #ifdef UFC6_PUBLIC
         if (!st->itemOk[LPATH_RUN])
             _snwprintf(st->summary, 260, L"Launcher files are incomplete (%s). Extract the whole zip again into one folder.", st->itemMsg[LPATH_RUN]);
+        else if (!st->itemOk[LPATH_GAME] && other[0])
+            _snwprintf(st->summary, 260, L"The folder you chose is %s. Choose your UFC 6 folder (the one with eboot.bin).", other);
         else if (!st->itemOk[LPATH_GAME])
             _snwprintf(st->summary, 260, cfg->gameDir[0] ? L"That folder has no eboot.bin. Choose your UFC 6 folder (the one with eboot.bin)."
                                                           : L"Choose your UFC 6 game folder (the one with eboot.bin) to play.");
@@ -1627,18 +1647,39 @@ static void ToUtf8(const wchar_t *w, char *out, int cap)
     if (WideCharToMultiByte(CP_UTF8, 0, w, -1, out, cap, NULL, NULL) <= 0) out[0] = 0;
 }
 
-static int GameInfo(const wchar_t *gameDir, wchar_t *title, int nt, wchar_t *ver, int nv)   /* 1 = param.json was read */
+static int EbootRead(void *file, uint64_t offset, void *out, uint32_t size)
 {
-    wchar_t path[MAX_PATH]; Buf pj = { 0 }; int ok = 0;
+    LARGE_INTEGER at; DWORD got = 0;
+    at.QuadPart = (LONGLONG)offset;
+    return at.QuadPart >= 0 && SetFilePointerEx((HANDLE)file, at, NULL, FILE_BEGIN) && ReadFile((HANDLE)file, out, size, &got, NULL) && got == size;
+}
+
+/* The game in a folder: its title ID and version from sce_sys\param.json. Some copies of UFC 6 come without that file
+   (#13, #14, #36, #38): then from the code in eboot.bin, as the engine does. */
+static int GameInfo(const wchar_t *gameDir, wchar_t *title, int nt, wchar_t *ver, int nv)
+{
+    wchar_t path[MAX_PATH]; Buf pj = { 0 }; int from = GAME_UNKNOWN;
     title[0] = ver[0] = 0;
+    if (!gameDir[0]) return from;
     JoinPath(path, MAX_PATH, gameDir, L"sce_sys\\param.json");
-    if (gameDir[0] && ReadTrimmed(path, &pj, 65536, 0) && pj.p) {
+    if (ReadTrimmed(path, &pj, 65536, 0) && pj.p) {
         JsonStr(pj.p, "\"titleId\"", title, nt);
         JsonStr(pj.p, "\"contentVersion\"", ver, nv);
-        ok = 1;
+        if (title[0] || ver[0]) from = GAME_PARAM;
     }
     free(pj.p);
-    return ok;
+    if (!wcscmp(title, L"PPSA23566") && ver[0]) return from;
+    JoinPath(path, MAX_PATH, gameDir, L"eboot.bin");
+    HANDLE h = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL, OPEN_EXISTING, 0, NULL);
+    if (h == INVALID_HANDLE_VALUE) return from;
+    const char *code = Ufc6VersionFromCode(EbootRead, h);
+    CloseHandle(h);
+    if (code) {
+        if (!title[0]) lstrcpynW(title, L"PPSA23566", nt);
+        if (!ver[0]) _snwprintf(ver, nv, L"%S", code);
+        return from == GAME_PARAM ? GAME_PARAM : GAME_CODE;
+    }
+    return title[0] && wcscmp(title, L"PPSA23566") ? GAME_OTHER : from;
 }
 
 void LaunchGameVersion(const wchar_t *gameDir, wchar_t *ver, int n)
@@ -1649,7 +1690,11 @@ void LaunchGameVersion(const wchar_t *gameDir, wchar_t *ver, int n)
 int LaunchGameInfoMissing(const wchar_t *gameDir)
 {
     wchar_t title[32], ver[64];
-    return !GameInfo(gameDir, title, 32, ver, 64);
+    switch (GameInfo(gameDir, title, 32, ver, 64)) {
+    case GAME_CODE:    return 1;
+    case GAME_UNKNOWN: return 2;
+    default:           return 0;
+    }
 }
 
 int LaunchGameVersionOld(const wchar_t *ver)
@@ -1736,8 +1781,11 @@ int LaunchMakeReport(const int *v, const LaunchConfig *cfg, const wchar_t *extra
 
     /* game and engine */
     wchar_t gameVer[64], title[32];
-    if (!GameInfo(cfg->gameDir, title, 32, gameVer, 64)) lstrcpynW(gameVer, L"not found", 64);
-    else if (!gameVer[0]) lstrcpynW(gameVer, L"unknown", 64);
+    switch (GameInfo(cfg->gameDir, title, 32, gameVer, 64)) {
+    case GAME_UNKNOWN: lstrcpynW(gameVer, L"not found: no param.json, and eboot.bin is not a known UFC 6", 64); break;
+    case GAME_CODE:    wcsncat(gameVer, L" (by eboot.bin, no param.json)", 63 - wcslen(gameVer)); break;
+    default:           if (!gameVer[0]) lstrcpynW(gameVer, L"unknown", 64);
+    }
     wchar_t game[96]; _snwprintf(game, 96, L"%s %s", title, gameVer); game[95] = 0;
     BufF(&r, L"Game:     %s\r\n", game);
     const wchar_t *exe = v[LO_ENGINE] ? L"kyty_emulator-merge.exe" : L"kyty_emulator.exe";
@@ -2346,6 +2394,34 @@ int LaunchSelfTest(void)
             LaunchGameVersion(dir, ver, 32); DeleteFileW(file); RemoveDirectoryW(sce);
             if (missing) return 9072;
             if (wcscmp(ver, L"01.005.000")) return 9061;
+        }
+        {   /* the game without its param.json, and another game */
+            static const unsigned char CLK[] = { 0x48,0x8B,0x43,0x20,0x4D,0x89,0xEC,0x4C,0x2B,0x63,0x38,0x48,0x8D,0x7D,0xC8,0x48,0x89,0x45,0xC8 },
+                                       CLK3[] = { 0xC4,0xC1,0x7A,0x10,0x47,0x04 };
+            wchar_t tmp[MAX_PATH], dir[MAX_PATH], sce[MAX_PATH], file[MAX_PATH], eboot[MAX_PATH], ver[64], title[32]; int bad = 0;
+            GetTempPathW(MAX_PATH, tmp); JoinPath(dir, MAX_PATH, tmp, L"EA SPORTS\x2122 UFC\xAE 6 selftest"); JoinPath(sce, MAX_PATH, dir, L"sce_sys");
+            JoinPath(file, MAX_PATH, sce, L"param.json"); JoinPath(eboot, MAX_PATH, dir, L"eboot.bin");
+            CreateDirectoryW(dir, NULL); CreateDirectoryW(sce, NULL); DeleteFileW(file);
+            unsigned char *e = (unsigned char *)calloc(1, 0x4000 + 0x36000);
+            if (!e) return 9068;
+            e[0] = 0x7F; e[1] = 'E'; e[2] = 'L'; e[3] = 'F'; e[32] = 64; e[54] = 56; e[56] = 1; e[64] = 1; e[64 + 9] = 0x40; e[64 + 33] = 0x60; e[64 + 34] = 3;
+            for (int pass = 0; pass < 2 && !bad; pass++) {   /* any program, then with UFC 6's clock */
+                if (pass) { memcpy(e + 0x4000 + 0x35156, CLK, 19); memcpy(e + 0x4000 + 0x3517B, CLK, 4); memcpy(e + 0x4000 + 0x3538F, CLK3, 6); }
+                FILE *f = _wfopen(eboot, L"wb"); if (!f) { bad = 9068; break; }
+                fwrite(e, 1, 0x4000 + 0x36000, f); fclose(f);
+                int g = GameInfo(dir, title, 32, ver, 64);
+                if (pass ? g != GAME_CODE || wcscmp(title, L"PPSA23566") || wcscmp(ver, L"01.004.000") : g != GAME_UNKNOWN || title[0] || ver[0]) bad = 9069;
+                f = _wfopen(file, L"wb"); if (!f) { bad = 9068; break; }
+                fputs("{\"titleId\": \"PPSA03541\", \"contentVersion\": \"01.031.000\"}", f); fclose(f);
+                g = GameInfo(dir, title, 32, ver, 64);   /* UFC 5; with UFC 6's code: another region's title ID */
+                if (g != (pass ? GAME_PARAM : GAME_OTHER) || wcscmp(title, L"PPSA03541")) bad = 9070;
+                LaunchConfig gc = { 0 }; int gv[NLOPTS] = { 0 }; LaunchPathStatus gs;
+                lstrcpynW(gc.gameDir, dir, MAX_PATH); LaunchValidatePaths(gv, &gc, &gs);
+                if (gs.itemOk[LPATH_GAME] != pass || (!pass && wcscmp(gs.itemMsg[LPATH_GAME], L"This is UFC 5, not UFC 6"))) bad = 9071;
+                DeleteFileW(file);
+            }
+            free(e); DeleteFileW(eboot); RemoveDirectoryW(sce); RemoveDirectoryW(dir);
+            if (bad) return bad;
         }
         {   char o[40];
             LaunchLogSkipped("x\nGame cheat skipped: No crowd 1 (its bytes differ in this copy of the game)\nGame cheat skipped: No crowd 2 (its bytes)\r\n"

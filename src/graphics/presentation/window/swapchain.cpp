@@ -64,6 +64,7 @@ struct Presenter::Frame {
 	bool          busy         = false;
 	bool          hdr          = false;
 	bool          blank        = false;
+	uint64_t      capture_id   = 0; // FrameGen::EndFrame(): the motion data that goes with it
 
 	void Configure(GraphicContext& graphics, vk::Extent2D extent, vk::Format format);
 	void Transit(vk::CommandBuffer command, vk::ImageLayout layout, vk::AccessFlags2 access);
@@ -744,7 +745,7 @@ public:
 	[[nodiscard]] bool   PrepareSystemOverlay();
 	void     RecordPresentCommands(CommandBuffer& command, Presenter::Frame* source,
 	                               const Presenter::Layer& overlay, bool draw_system_overlay,
-	                               bool capture_shot = false);
+	                               bool capture_shot, bool new_frame);
 	void     SaveCapturedShot(const std::string& path);
 	uint64_t Submit(CommandScheduler& scheduler);
 	[[nodiscard]] Status Present(bool new_frame = true);
@@ -1462,7 +1463,7 @@ void Swapchain::SaveCapturedShot(const std::string& path) {
 
 void Swapchain::RecordPresentCommands(CommandBuffer& command, Presenter::Frame* source,
                                       const Presenter::Layer& overlay, bool draw_system_overlay,
-                                      bool capture_shot) {
+                                      bool capture_shot, bool new_frame) {
 	EXIT_IF(m_image_index >= m_images.size());
 	auto       vk_command      = command.Handle();
 	// The overlays bind their own graphics pipelines and dynamic state.
@@ -1503,6 +1504,9 @@ void Swapchain::RecordPresentCommands(CommandBuffer& command, Presenter::Frame* 
 		    {overlay.frame->image.extent.width, overlay.frame->image.extent.height}, m_extent);
 	}
 	m_fg_target_rect          = target;
+	if (m_fg_active) {
+		FrameGen::PrepareShown(vk_command, source != nullptr ? source->capture_id : 0, target, new_frame);
+	}
 	const bool   bars         = target.offset.x != 0 || target.offset.y != 0;
 	// One log line per change of the shown rectangle (window resized, frame size changed).
 	static vk::Rect2D   logged_target {};
@@ -1836,7 +1840,7 @@ Swapchain::Status Swapchain::Present(bool new_frame) {
 			ui_image.height = m_fg_ui_image.extent.height;
 			ui_ptr          = &ui_image;
 		}
-		result = FrameGen::Present(m_handle, m_image_index, ready, m_fg_target_rect, ui_ptr, new_frame);
+		result = FrameGen::Present(m_handle, m_image_index, ready, ui_ptr, new_frame);
 	} else {
 		vk::PresentInfoKHR present {};
 		present.sType              = vk::StructureType::ePresentInfoKHR;
@@ -1891,6 +1895,7 @@ Presenter::Frame& Presenter::PrepareFrame(CommandBuffer& buffer, const ImageInfo
 	auto* frame = m_impl->frames.Acquire({info.extent.width, info.extent.height}, frame_format);
 	frame->hdr   = hdr;
 	frame->blank = false;
+	frame->capture_id = FrameGen::EndFrame();
 	// (Counted while it waits and holds: KYTY_FORK_DRAWS opens no window meanwhile.)
 	const RenderLockWaiter render_lock_waiter;
 	Common::LockGuard render_lock(m_impl->renderer.GetMutex());
@@ -1911,6 +1916,7 @@ Presenter::Frame& Presenter::PrepareBlankFrame(uint32_t width, uint32_t height, 
 	auto*             frame  = m_impl->frames.Acquire({width, height}, format);
 	frame->hdr   = false;
 	frame->blank = true;
+	frame->capture_id = 0;
 	// (Counted while it waits and holds: KYTY_FORK_DRAWS opens no window meanwhile.)
 	const RenderLockWaiter render_lock_waiter;
 	Common::LockGuard render_lock(m_impl->renderer.GetMutex());
@@ -2055,7 +2061,7 @@ void Presenter::Impl::Present(bool new_frame) {
 			    (overlay_visual.active || PerformanceOverlayEnabled() || DebugMenuOpen()) &&
 			    swapchain.PrepareSystemOverlay();
 			swapchain.RecordPresentCommands(command, layers[0].frame, layers[1],
-			                                draw_system_overlay, capture_shot);
+			                                draw_system_overlay, capture_shot, new_frame);
 			const auto tick = swapchain.Submit(present_scheduler);
 			shot_tick       = tick;
 			for (const auto& layer: layers) {

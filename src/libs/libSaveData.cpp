@@ -298,6 +298,14 @@ static std::string get_title_id() {
 	    !valid_path_component(title_id)) {
 		title_id = "UNKNOWN";
 	}
+	// Before the game was known without its param.json (SystemContentLoadParamSfo), its saves went to "UNKNOWN".
+	static const bool moved = [&] {
+		const auto old_root = std::filesystem::path(SAVE_DATA_DIR) / "UNKNOWN";
+		const auto root     = std::filesystem::path(SAVE_DATA_DIR) / title_id;
+		return Loader::SystemContentFromCode() && Common::File::IsDirectoryExisting(old_root) &&
+		       !Common::File::IsDirectoryExisting(root) && Common::File::RenameFile(old_root, root);
+	}();
+	(void)moved;
 
 	return title_id;
 }

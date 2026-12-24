@@ -25,6 +25,7 @@ void Probe(const char* tag); // graphics/host_gpu/renderer/dlss.h (a test, KYTY_
 #include "graphics/host_gpu/renderer/threadSampler.h"
 #include "kytyGitVersion.h"
 #include "loader/gamePatch.h"
+#include "loader/systemContent.h"
 
 #include <algorithm>
 #include <charconv>
@@ -274,8 +275,8 @@ static bool ParseUserId(const std::string& value, int32_t& out) {
 static bool g_dualsense_fix         = false;
 static bool g_timestamp_scale_given = false;
 
-// The game's title ID: from sce_sys/param.json of a game folder, else the first PPSA/CUSA ID in
-// the game path.
+// The game's title ID: from sce_sys/param.json of a game folder, else UFC 6's if its eboot.bin is that
+// game's, else the first PPSA/CUSA ID in the game path.
 static std::string DetectTitleId(const RunOptions& options, const std::string& game_arg) {
 	if (!options.app0_dir.empty()) {
 		const auto json = options.app0_dir / "sce_sys" / "param.json";
@@ -298,6 +299,9 @@ static std::string DetectTitleId(const RunOptions& options, const std::string& g
 					return text.substr(open + 1, close - open - 1);
 				}
 			}
+		}
+		if (!Loader::SystemContentUfc6Version(options.app0_dir).empty()) {
+			return Loader::UFC6_TITLE_ID;
 		}
 	}
 	for (const char* prefix: {"PPSA", "CUSA"}) {

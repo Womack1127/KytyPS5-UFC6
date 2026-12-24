@@ -4,6 +4,7 @@
 // The cheat file on a made-up copy of another game version: code moved, call targets and data moved by other
 // amounts, some edits' bytes there more than once. Only the edits' own bytes are real (UFC 6 01.006); the rest is noise.
 #include "common/file.h"
+#include "common/ufc6Code.h"
 #include "loader/gamePatch.cpp" // NOLINT(bugprone-suspicious-include): its helpers are file-local
 #include "loader/symbolDatabase.h"
 
@@ -423,8 +424,100 @@ void CheatFileTitle() {
 
 } // namespace
 
+// eboot.bin files made up here: an ELF or a SELF with UFC 6's code at its addresses, and what is told from it.
+struct Eboot {
+	std::vector<uint8_t> bytes;
+	uint64_t             code = 0; // where address 0 is in the file
+
+	Eboot(bool self, uint64_t size, uint64_t packed = 0) {
+		const uint64_t elf = self ? 32 + 32 * 3 : 0;
+		code               = elf + 0x4000;
+		bytes.assign(code + size, 0x90);
+		std::fill_n(bytes.begin(), code, uint8_t {0});
+		const auto put = [&](uint64_t at, uint64_t value, int count) { std::memcpy(&bytes[at], &value, count); };
+		if (self) {
+			put(0, 0x1D3D154F, 4), put(24, 3, 2);
+			put(32, 1u << 20u, 8);          // a table entry that is not a segment's data
+			put(64, 0x800u | 1u << 20u, 8), put(72, code, 8), put(80, size - packed, 8), put(88, size, 8);
+		}
+		put(elf, 0x464C457F, 4), put(elf + 32, 64, 8), put(elf + 54, 56, 2), put(elf + 56, 2, 2);
+		put(elf + 64, 6, 4), put(elf + 64 + 32, 112, 8); // PT_PHDR
+		const uint64_t load = elf + 64 + 56;
+		put(load, 1, 4), put(load + 8, 0x4000, 8), put(load + 32, size, 8);
+	}
+	void Put(uint64_t address, const char* hex) {
+		const auto data = Hex(hex);
+		std::copy(data.begin(), data.end(), bytes.begin() + static_cast<int64_t>(code + address));
+	}
+	std::string Version() {
+		const auto read = [](void* context, uint64_t offset, void* out, uint32_t size) {
+			const auto& b = *static_cast<std::vector<uint8_t>*>(context);
+			if (offset > b.size() || b.size() - offset < size) {
+				return 0;
+			}
+			std::memcpy(out, b.data() + offset, size);
+			return 1;
+		};
+		const char* version = Ufc6VersionFromCode(read, &bytes);
+		return version != nullptr ? version : "none";
+	}
+};
+
+void Check(bool ok, const std::string& what) {
+	if (!ok) {
+		std::printf("FAILED: %s\n", what.c_str());
+		g_failed++;
+	}
+}
+
+void KnownByCode() {
+	const auto clock = [](Eboot& e) {
+		e.Put(0x35156, "488B43204D89EC4C2B6338488D7DC8488945C8"), e.Put(0x3517B, "488B4320"), e.Put(0x3538F, "C4C17A104704");
+	};
+	const auto newer = [](Eboot& e) {
+		e.Put(kOutput, "BA000F0000B9000A0000BE70080000"); // with another output size in the file
+		e.Put(kPoll, "B802000000904C89F7C4E1FB2AC0C5FB5905493B");
+	};
+	for (const bool self: {false, true}) {
+		const std::string kind = self ? "SELF " : "ELF ";
+		Eboot             v6(self, 0x3C00000);
+		Check(v6.Version() == "none", kind + "another game");
+		clock(v6);
+		Check(v6.Version() == "01.004.000", kind + "01.004");
+		newer(v6);
+		Check(v6.Version() == "01.006.000", kind + "01.006");
+		v6.Put(0x35156, "E9A54BEB079090909090909090909090909090"), v6.Put(0x3517B, "488B45C0"), v6.Put(0x3538F, "E9EC49EB0790");
+		Check(v6.Version() == "01.006.000", kind + "01.006 with a speed mod in the file");
+		Eboot v4(self, 0x3C00000);
+		v4.Put(0x35156, "E9E534EA079090909090909090909090909090"), v4.Put(0x3517B, "488B45C0"), v4.Put(0x3538F, "E92C33EA0790");
+		Check(v4.Version() == "01.004.000", kind + "01.004 with a speed mod in the file");
+		Eboot small(self, 0x30000);
+		Check(small.Version() == "none", kind + "a small program");
+		for (const size_t cut: {size_t {0}, size_t {10}, size_t {40}, size_t {100}, size_t {200}, size_t {0x4100}}) {
+			Eboot e = v6;
+			e.bytes.resize(cut);
+			Check(e.Version() == "none", kind + "cut off after " + std::to_string(cut));
+		}
+	}
+	Eboot packed(true, 0x3C00000, 16);
+	clock(packed), newer(packed);
+	Check(packed.Version() == "none", "a packed SELF");
+	// Numbers from a broken file must not lead anywhere.
+	std::mt19937 random(7);
+	for (int i = 0; i < 20000; i++) {
+		static Eboot e(true, 0x36000);
+		auto         saved = e.bytes;
+		for (int k = 0; k < 6; k++) {
+			e.bytes[random() % 0x180] = static_cast<uint8_t>(random());
+		}
+		(void)e.Version();
+		std::copy_n(saved.begin(), 0x180, e.bytes.begin());
+	}
+}
+
 int main() {
 	const std::pair<const char*, void (*)()> tests[] = {
+	    {"known by its code", KnownByCode},
 	    {"same version", SameVersion},         {"older version", OlderVersion},
 	    {"grown function", GrownFunction},     {"moved constant", MovedConstant},
 	    {"patched check", PatchedCheck},       {"no constant", NoConstant},

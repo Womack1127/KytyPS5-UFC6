@@ -143,7 +143,7 @@ static void Init(const Config::ConfigOptions& cfg, const std::filesystem::path& 
 	Config::Load(cfg);
 	subsystems.Initialize<Log::Lifecycle>();
 
-	if (Common::File::IsFileExisting(param_json)) {
+	if (!param_json.empty()) {
 		Loader::SystemContentLoadParamSfo(param_json);
 		if (const auto flexible_memory_size = Loader::SystemContentGetFlexibleMemorySize();
 		    flexible_memory_size != 0) {

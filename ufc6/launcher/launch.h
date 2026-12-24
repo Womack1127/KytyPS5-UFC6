@@ -205,12 +205,13 @@ void LaunchApplyPreset(int preset, int upscaler, int *v, int save);
 void LaunchRestoreTabDefaults(int tab, int *v, LaunchConfig *cfg, int save);
 void LaunchRestoreAllDefaults(int *v, LaunchConfig *cfg, int save);
 
-/* The game's own version ("01.006.000", sce_sys\\param.json), "" when it cannot be read; old = before 01.006, which
+/* The game's own version ("01.006.000", sce_sys\\param.json, else by the code in eboot.bin), "" when it cannot be read; old = before 01.006, which
    the game patches are made for (on older versions the engine leaves out the ones that do not fit). */
 void LaunchGameVersion(const wchar_t *gameDir, wchar_t *ver, int n);
 int  LaunchGameVersionOld(const wchar_t *ver);
-int  LaunchGameInfoMissing(const wchar_t *gameDir);   /* 1 = no readable sce_sys\\param.json: the engine then does not learn the
-                                                         game's title, version and memory size (GitHub #13, #14, #36, #38) */
+int  LaunchGameInfoMissing(const wchar_t *gameDir);   /* no readable sce_sys\\param.json (GitHub #13, #14, #36, #38): 1 = but UFC 6
+                                                         by its eboot.bin, where the engine gets title and version, too (only
+                                                         a memory size is missing, if the file names one); 2 = not that either */
 
 /* Validation, GPUs, sessions, launching */
 void LaunchValidatePaths(const int *v, const LaunchConfig *cfg, LaunchPathStatus *st);

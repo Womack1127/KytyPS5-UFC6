@@ -11,6 +11,7 @@
 #include "graphics/host_gpu/renderer/fsr.h"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cmath>
@@ -18,8 +19,10 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <memory>
 #include <mutex>
 #include <string>
+#include <utility>
 #include <vector>
 
 #ifdef _WIN32
@@ -114,10 +117,30 @@ bool            g_fg_enabled       = false;
 bool            g_force_reset      = true;
 bool            g_pending_reset    = true;
 uint64_t        g_frame_id         = 0;
-uint64_t        g_prepared_id      = 0;
-uint64_t        g_presented_id     = 0;
-uint32_t        g_non_pssr_streak  = 0;
+uint64_t        g_shown_id         = 0;     // the last capture handed to AMD's code
+bool            g_shown_ready      = false; // PrepareShown() did it for the frame about to be presented
 FfxApiRect2D    g_generation_rect {};
+
+// One frame's depth and motion vectors, copied when the game made them (Capture).
+struct Captured {
+	uint64_t                     id       = 0;
+	uint64_t                     follows  = 0; // the capture of the game's frame before (EndFrame)
+	PrepareFrame                 frame;
+	float                        frame_ms = 16.7f;
+	bool                         reset    = false;
+	Image                        depth;
+	Image                        motion;
+	std::unique_ptr<VulkanImage> depth_copy;
+	std::unique_ptr<VulkanImage> motion_copy;
+};
+// The game can be as many frames ahead as there are frames to show (FramePool: the swapchain's images, 3).
+constexpr uint64_t CAPTURES = 4;
+// Guards the captures and what follows, so that the game's graphics thread never waits for a present (g_mutex).
+std::mutex                                                      g_capture_mutex;
+std::array<Captured, CAPTURES>                                  g_captures;
+std::vector<std::pair<std::unique_ptr<VulkanImage>, uint32_t>> g_old_copies; // until no command buffer uses them
+uint64_t                                                        g_captured_id = 0;
+uint64_t                                                        g_finished_id = 0;
 
 // Previous PSSR2 frame state for camera-cut / discontinuity reset heuristics.
 uint32_t                             g_last_render_w     = 0;
@@ -660,6 +683,24 @@ void Shutdown() {
 		std::scoped_lock lock(g_mutex);
 		DestroySwapchain();
 	}
+	{
+		std::scoped_lock lock(g_capture_mutex);
+		if (g_graphics != nullptr) {
+			for (auto& slot: g_captures) {
+				for (auto* copy: {&slot.depth_copy, &slot.motion_copy}) {
+					if (*copy != nullptr) {
+						g_graphics->DeleteImage(**copy);
+						copy->reset();
+					}
+				}
+				slot.id = 0;
+			}
+			for (auto& [copy, frames]: g_old_copies) {
+				g_graphics->DeleteImage(*copy);
+			}
+			g_old_copies.clear();
+		}
+	}
 	Unload();
 }
 
@@ -847,7 +888,7 @@ vk::Result AcquireNextImage(vk::SwapchainKHR swapchain, uint64_t timeout, vk::Se
 }
 
 vk::Result Present(vk::SwapchainKHR swapchain, uint32_t image_index, vk::Semaphore wait_semaphore,
-                   vk::Rect2D target_rect, const Image* ui_image, bool new_frame) {
+                   const Image* ui_image, bool new_frame) {
 	std::scoped_lock lock(g_mutex);
 	if (g_swapchain_fns.queue_present == nullptr || g_swapchain_ctx == nullptr) {
 		return vk::Result::eErrorSurfaceLostKHR;
@@ -871,33 +912,11 @@ vk::Result Present(vk::SwapchainKHR swapchain, uint32_t image_index, vk::Semapho
 		(void)g_api.configure(&g_swapchain_ctx, &ui_cfg.header);
 	}
 
-	const FfxApiRect2D rect {target_rect.offset.x, target_rect.offset.y,
-	                         static_cast<int32_t>(target_rect.extent.width),
-	                         static_cast<int32_t>(target_rect.extent.height)};
-	const bool rect_changed = rect.left != g_generation_rect.left ||
-	                          rect.top != g_generation_rect.top ||
-	                          rect.width != g_generation_rect.width ||
-	                          rect.height != g_generation_rect.height;
-	if (rect.width > 0 && rect.height > 0) {
-		g_generation_rect = rect;
-	}
-
-	const bool has_fresh_pssr = new_frame && g_fg_ctx != nullptr && g_prepared_id != g_presented_id;
-	if (has_fresh_pssr) {
-		g_presented_id    = g_prepared_id;
-		g_non_pssr_streak = 0;
-		if (!g_fg_enabled || rect_changed) {
-			ConfigureFgLocked(true, g_prepared_id);
-		}
-	} else {
-		// Menus, loading screens, or PresentLastFrame() while paused: no PSSR2 prepare ran for
-		// this present. Switch to passthrough (no generated frames) on the same swapchain.
-		g_non_pssr_streak++;
-		if (g_fg_enabled) {
-			ConfigureFgLocked(false, ++g_frame_id);
-			g_force_reset   = true;
-			g_pending_reset = true;
-		}
+	// Menus, loading screens, or PresentLastFrame() while paused: no motion data goes with this present. Switch
+	// to passthrough (no generated frames) on the same swapchain.
+	if (!std::exchange(g_shown_ready, false) && g_fg_enabled) {
+		ConfigureFgLocked(false, ++g_frame_id);
+		g_force_reset = true;
 	}
 
 	VkSwapchainKHR   vk_swapchain = static_cast<VkSwapchainKHR>(swapchain);
@@ -918,22 +937,113 @@ vk::Result Present(vk::SwapchainKHR swapchain, uint32_t image_index, vk::Semapho
 	return static_cast<vk::Result>(res);
 }
 
-bool Prepare(vk::CommandBuffer command, const PrepareFrame& frame, const PrepareInputs& inputs,
-             bool reset) {
-	std::scoped_lock lock(g_mutex);
-	if (!Active() || g_swapchain_ctx == nullptr || g_swapchain_handle == VK_NULL_HANDLE ||
-	    g_api.dispatch == nullptr) {
+static vk::ImageAspectFlags CopyAspects(const Image& image) {
+	return image.depth ? (image.stencil ? vk::ImageAspectFlagBits::eDepth | vk::ImageAspectFlagBits::eStencil
+	                                    : vk::ImageAspectFlags {vk::ImageAspectFlagBits::eDepth})
+	                   : vk::ImageAspectFlags {vk::ImageAspectFlagBits::eColor};
+}
+
+// An image like the game's to copy it into; one that no longer fits is kept until no command buffer uses it.
+static bool EnsureCopyLocked(const Image& source, std::unique_ptr<VulkanImage>& copy) {
+	const auto format = static_cast<vk::Format>(source.format);
+	if (copy != nullptr && copy->format == format && copy->extent.width == source.width &&
+	    copy->extent.height == source.height) {
+		return true;
+	}
+	if (copy != nullptr) {
+		g_old_copies.emplace_back(std::move(copy), FG_RETIRE_FRAMES);
+	}
+	vk::ImageCreateInfo create {};
+	create.imageType     = vk::ImageType::e2D;
+	create.extent        = vk::Extent3D {source.width, source.height, 1};
+	create.mipLevels     = 1;
+	create.arrayLayers   = 1;
+	create.format        = format;
+	create.tiling        = vk::ImageTiling::eOptimal;
+	create.initialLayout = vk::ImageLayout::eUndefined;
+	create.usage         = vk::ImageUsageFlagBits::eSampled | vk::ImageUsageFlagBits::eTransferDst;
+	if (source.depth) {
+		create.usage |= vk::ImageUsageFlagBits::eDepthStencilAttachment; // AMD's code is told it is one
+	}
+	create.sharingMode = vk::SharingMode::eExclusive;
+	create.samples     = vk::SampleCountFlagBits::e1;
+	copy               = std::make_unique<VulkanImage>();
+	if (!g_graphics->CreateImage(create, *copy)) {
+		copy.reset();
+		static bool warned = false;
+		if (!std::exchange(warned, true)) {
+			Say("WARNING: FG: no memory for a frame's motion data, no frames are generated");
+		}
+		return false;
+	}
+	return true;
+}
+
+bool Capture(vk::CommandBuffer command, const PrepareFrame& frame, const PrepareInputs& inputs, bool reset) {
+	if (!Active() || g_graphics == nullptr) {
 		return false;
 	}
 	if (inputs.depth.image == VK_NULL_HANDLE || inputs.motion.image == VK_NULL_HANDLE ||
 	    VkFormatToFfxSurfaceFormat(inputs.depth.format) == FFX_API_SURFACE_FORMAT_UNKNOWN ||
 	    VkFormatToFfxSurfaceFormat(inputs.motion.format) == FFX_API_SURFACE_FORMAT_UNKNOWN ||
-	    frame.width == 0 || frame.height == 0) {
+	    frame.width == 0 || frame.height == 0 || frame.width > inputs.depth.width ||
+	    frame.height > inputs.depth.height || frame.width > inputs.motion.width ||
+	    frame.height > inputs.motion.height) {
 		return false;
 	}
-	if (!EnsureFgContextLocked(frame)) {
+	std::scoped_lock lock(g_capture_mutex);
+	for (auto it = g_old_copies.begin(); it != g_old_copies.end();) {
+		if (--it->second != 0) {
+			++it;
+			continue;
+		}
+		g_graphics->DeleteImage(*it->first);
+		it = g_old_copies.erase(it);
+	}
+	const uint64_t id   = g_captured_id + 1;
+	auto&          slot = g_captures[id % CAPTURES];
+	slot.id             = 0; // a frame that was never shown gives way
+	if (!EnsureCopyLocked(inputs.depth, slot.depth_copy) || !EnsureCopyLocked(inputs.motion, slot.motion_copy)) {
 		return false;
 	}
+	slot.depth        = inputs.depth;
+	slot.depth.image  = static_cast<VkImage>(slot.depth_copy->image);
+	slot.motion       = inputs.motion;
+	slot.motion.image = static_cast<VkImage>(slot.motion_copy->image);
+
+	const std::array<const Image*, 2>      from {&inputs.depth, &inputs.motion};
+	const std::array<const Image*, 2>      to {&slot.depth, &slot.motion};
+	std::array<vk::ImageMemoryBarrier, 2> barriers {};
+	for (size_t i = 0; i < to.size(); i++) {
+		auto& barrier               = barriers[i];
+		barrier.dstAccessMask       = vk::AccessFlagBits::eTransferWrite;
+		barrier.oldLayout           = vk::ImageLayout::eUndefined;
+		barrier.newLayout           = vk::ImageLayout::eTransferDstOptimal;
+		barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+		barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+		barrier.image               = vk::Image {to[i]->image};
+		barrier.subresourceRange    = vk::ImageSubresourceRange {CopyAspects(*to[i]), 0, 1, 0, 1};
+	}
+	// After the last present that read this copy (AMD's code reads it in compute).
+	command.pipelineBarrier(vk::PipelineStageFlagBits::eComputeShader | vk::PipelineStageFlagBits::eTransfer,
+	                        vk::PipelineStageFlagBits::eTransfer, {}, 0, nullptr, 0, nullptr,
+	                        static_cast<uint32_t>(barriers.size()), barriers.data());
+	for (size_t i = 0; i < to.size(); i++) {
+		vk::ImageCopy region {};
+		region.srcSubresource.aspectMask =
+		    to[i]->depth ? vk::ImageAspectFlagBits::eDepth : vk::ImageAspectFlagBits::eColor;
+		region.srcSubresource.layerCount = 1;
+		region.dstSubresource            = region.srcSubresource;
+		region.extent                    = vk::Extent3D {frame.width, frame.height, 1};
+		command.copyImage(vk::Image {from[i]->image}, vk::ImageLayout::eTransferSrcOptimal,
+		                  vk::Image {to[i]->image}, vk::ImageLayout::eTransferDstOptimal, 1, &region);
+		barriers[i].srcAccessMask = vk::AccessFlagBits::eTransferWrite;
+		barriers[i].dstAccessMask = vk::AccessFlagBits::eShaderRead;
+		barriers[i].oldLayout     = vk::ImageLayout::eTransferDstOptimal;
+		barriers[i].newLayout     = vk::ImageLayout::eShaderReadOnlyOptimal;
+	}
+	command.pipelineBarrier(vk::PipelineStageFlagBits::eTransfer, vk::PipelineStageFlagBits::eComputeShader, {}, 0,
+	                        nullptr, 0, nullptr, static_cast<uint32_t>(barriers.size()), barriers.data());
 
 	const auto now = std::chrono::steady_clock::now();
 	const float raw_ms =
@@ -941,11 +1051,10 @@ bool Prepare(vk::CommandBuffer command, const PrepareFrame& frame, const Prepare
 	        ? 16.7f
 	        : std::chrono::duration<float, std::milli>(now - g_last_prepare_time).count();
 	g_last_prepare_time = now;
-	const float frame_ms = std::clamp(raw_ms, 1.0f, 100.0f);
 
 	// Reset on PSSR2's own reset flag, first frame, render-size switch (e.g. 640x360 <-> 2560x1440),
 	// long hitch (> 150 ms), or abrupt clip-plane / exposure jumps typical of replay camera cuts.
-	bool do_reset = reset || g_force_reset;
+	bool do_reset = reset;
 	if (frame.width != g_last_render_w || frame.height != g_last_render_h) {
 		do_reset = true;
 	}
@@ -970,6 +1079,48 @@ bool Prepare(vk::CommandBuffer command, const PrepareFrame& frame, const Prepare
 	g_last_far          = frame.far_plane;
 	g_last_pre_exposure = frame.pre_exposure;
 
+	slot.frame    = frame;
+	slot.frame_ms = std::clamp(raw_ms, 1.0f, 100.0f);
+	slot.reset    = do_reset;
+	slot.id       = id;
+	slot.follows  = g_finished_id;
+	g_captured_id = id;
+	return true;
+}
+
+uint64_t EndFrame() {
+	if (!Active()) {
+		return 0;
+	}
+	std::scoped_lock lock(g_capture_mutex);
+	g_finished_id = g_captured_id;
+	return g_finished_id;
+}
+
+void PrepareShown(vk::CommandBuffer command, uint64_t capture_id, vk::Rect2D target_rect, bool new_frame) {
+	std::scoped_lock lock(g_mutex);
+	g_shown_ready = false;
+	if (target_rect.extent.width > 0 && target_rect.extent.height > 0) {
+		g_generation_rect = {target_rect.offset.x, target_rect.offset.y, static_cast<int32_t>(target_rect.extent.width),
+		                     static_cast<int32_t>(target_rect.extent.height)};
+	}
+	if (!Active() || !new_frame || capture_id <= g_shown_id || g_swapchain_ctx == nullptr ||
+	    g_swapchain_handle == VK_NULL_HANDLE || g_api.dispatch == nullptr) {
+		return;
+	}
+	std::scoped_lock capture_lock(g_capture_mutex);
+	const auto&      slot = g_captures[capture_id % CAPTURES];
+	if (slot.id != capture_id) {
+		return; // the game made more frames than there are copies before this one came to the screen
+	}
+	const auto& frame = slot.frame;
+	if (!EnsureFgContextLocked(frame)) {
+		return;
+	}
+	// A frame that was not shown in between: its step is missing from the motion vectors.
+	const bool do_reset = slot.reset || g_force_reset || slot.follows != g_shown_id;
+	g_shown_id          = capture_id;
+
 	const uint64_t fid = ++g_frame_id;
 	// Configure before Prepare with the matching frameID (super-resolution-interpolation.md:494-498).
 	ConfigureFgLocked(true, fid);
@@ -992,7 +1143,7 @@ bool Prepare(vk::CommandBuffer command, const PrepareFrame& frame, const Prepare
 	prepare.renderSize              = {frame.width, frame.height};
 	prepare.jitterOffset            = {frame.jitter[0], frame.jitter[1]};
 	prepare.motionVectorScale       = {frame.motion_scale[0], frame.motion_scale[1]};
-	prepare.frameTimeDelta          = frame_ms;
+	prepare.frameTimeDelta          = slot.frame_ms;
 	prepare.unused_reset            = do_reset;
 	prepare.cameraNear              = swap ? frame.far_plane : frame.near_plane;
 	prepare.cameraFar               = swap ? frame.near_plane : frame.far_plane;
@@ -1000,12 +1151,12 @@ bool Prepare(vk::CommandBuffer command, const PrepareFrame& frame, const Prepare
 	prepare.viewSpaceToMetersFactor = 1.0f;
 	// Only a depth image is a depth target: AMD's runtime makes a D32 view of one that says so, which a
 	// colour image that holds depth (R32_SFLOAT) does not allow.
-	prepare.depth = MakeResource(inputs.depth, FFX_API_RESOURCE_STATE_COMPUTE_READ,
-	                             inputs.depth.depth
+	prepare.depth = MakeResource(slot.depth, FFX_API_RESOURCE_STATE_COMPUTE_READ,
+	                             slot.depth.depth
 	                                 ? FFX_API_RESOURCE_USAGE_DEPTHTARGET |
-	                                       (inputs.depth.stencil ? FFX_API_RESOURCE_USAGE_STENCILTARGET : 0u)
+	                                       (slot.depth.stencil ? FFX_API_RESOURCE_USAGE_STENCILTARGET : 0u)
 	                                 : FFX_API_RESOURCE_USAGE_READ_ONLY);
-	prepare.motionVectors = MakeResource(inputs.motion, FFX_API_RESOURCE_STATE_COMPUTE_READ,
+	prepare.motionVectors = MakeResource(slot.motion, FFX_API_RESOURCE_STATE_COMPUTE_READ,
 	                                     FFX_API_RESOURCE_USAGE_READ_ONLY);
 
 	const auto result = g_api.dispatch(&g_fg_ctx, &prepare.header);
@@ -1016,14 +1167,13 @@ bool Prepare(vk::CommandBuffer command, const PrepareFrame& frame, const Prepare
 			            static_cast<uint32_t>(result));
 			std::fflush(stdout);
 		}
-		return false;
+		return;
 	}
 	g_force_reset = false;
 	if (do_reset) {
 		g_pending_reset = true;
 	}
-	g_prepared_id = fid;
-	return true;
+	g_shown_ready = true;
 }
 
 } // namespace Libs::Graphics::FrameGen
