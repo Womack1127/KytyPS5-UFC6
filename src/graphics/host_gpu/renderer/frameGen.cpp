@@ -6,6 +6,7 @@
 #include "common/switches.h"
 #include "common/threads.h"
 #include "graphics/host_gpu/graphicContext.h"
+#include "graphics/host_gpu/portability.h"
 #include "graphics/host_gpu/renderer/debug.h"
 #include "graphics/host_gpu/renderer/fsr.h"
 
@@ -666,6 +667,14 @@ bool Active() {
 	return g_active.load(std::memory_order_acquire);
 }
 
+bool SeparateOverlay() {
+	static const bool separate = [] {
+		const char* text = KYTY_GETENV("KYTY_FRAMEGEN_UI");
+		return text != nullptr && text[0] != 0 ? text[0] != '0' : !Portability::IsAmdProprietary();
+	}();
+	return separate;
+}
+
 bool CreateSwapchain(const vk::SwapchainCreateInfoKHR& create_info, bool hdr_active,
                      float display_refresh_hz, vk::SwapchainKHR& out_swapchain,
                      std::vector<vk::Image>& out_images) {
@@ -989,10 +998,13 @@ bool Prepare(vk::CommandBuffer command, const PrepareFrame& frame, const Prepare
 	prepare.cameraFar               = swap ? frame.near_plane : frame.far_plane;
 	prepare.cameraFovAngleVertical  = fov;
 	prepare.viewSpaceToMetersFactor = 1.0f;
+	// Only a depth image is a depth target: AMD's runtime makes a D32 view of one that says so, which a
+	// colour image that holds depth (R32_SFLOAT) does not allow.
 	prepare.depth = MakeResource(inputs.depth, FFX_API_RESOURCE_STATE_COMPUTE_READ,
-	                             FFX_API_RESOURCE_USAGE_DEPTHTARGET |
-	                                 (inputs.depth.stencil ? FFX_API_RESOURCE_USAGE_STENCILTARGET
-	                                                       : 0u));
+	                             inputs.depth.depth
+	                                 ? FFX_API_RESOURCE_USAGE_DEPTHTARGET |
+	                                       (inputs.depth.stencil ? FFX_API_RESOURCE_USAGE_STENCILTARGET : 0u)
+	                                 : FFX_API_RESOURCE_USAGE_READ_ONLY);
 	prepare.motionVectors = MakeResource(inputs.motion, FFX_API_RESOURCE_STATE_COMPUTE_READ,
 	                                     FFX_API_RESOURCE_USAGE_READ_ONLY);
 

@@ -943,6 +943,14 @@ static vk::Device VulkanCreateDevice(GraphicContext& graphics, vk::SurfaceKHR su
 	vk::PhysicalDeviceVulkan11Features             supported_features11 {};
 	vk::PhysicalDeviceCooperativeMatrixFeaturesKHR fsr_cooperative_matrix {};
 	vk::PhysicalDeviceShaderFloat8FeaturesEXT      fsr_float8 {};
+	// Some shaders of FSR 3.1 and of frame generation declare SPV_KHR_compute_shader_derivatives.
+	const bool fsr_derivatives_extension =
+	    amd_ffx_features && HasExtension(device_extensions, VK_KHR_COMPUTE_SHADER_DERIVATIVES_EXTENSION_NAME);
+	vk::PhysicalDeviceComputeShaderDerivativesFeaturesKHR fsr_derivatives {};
+	if (fsr_derivatives_extension) {
+		fsr_derivatives.pNext     = supported_features2.pNext;
+		supported_features2.pNext = &fsr_derivatives;
+	}
 	if (amd_ffx_features) {
 		supported_features11.pNext = supported_features2.pNext;
 		supported_features2.pNext  = &supported_features11;
@@ -1260,6 +1268,11 @@ static vk::Device VulkanCreateDevice(GraphicContext& graphics, vk::SurfaceKHR su
 		// Some FSR 4 frame generation shaders declare variable pointers.
 		features11.variablePointersStorageBuffer = supported_features11.variablePointersStorageBuffer;
 		features11.variablePointers              = supported_features11.variablePointers;
+		// 44 of its 487 frame generation shaders use the extended storage formats, and its barriers name the
+		// depth plane of a depth-stencil image alone.
+		device_features.shaderStorageImageExtendedFormats =
+		    supported_features2.features.shaderStorageImageExtendedFormats;
+		features12.separateDepthStencilLayouts = supported_features12.separateDepthStencilLayouts;
 	}
 	if (fg_features) {
 		// Required by GL_EXT_shader_image_load_formatted in FSR 3.1 frame interpolation shaders
@@ -1297,7 +1310,8 @@ static vk::Device VulkanCreateDevice(GraphicContext& graphics, vk::SurfaceKHR su
 		            "subgroupSizeControl %u computeFullSubgroups %u shaderInt8 %u "
 		            "shaderIntegerDotProduct %u uniformAndStorageBuffer8BitAccess %u "
 		            "uniformAndStorageBuffer16BitAccess %u cooperativeMatrix %u shaderFloat8 %u "
-		            "shaderFloat8CooperativeMatrix %u\n",
+		            "shaderFloat8CooperativeMatrix %u computeDerivativeGroupLinear %u "
+		            "shaderStorageImageExtendedFormats %u separateDepthStencilLayouts %u\n",
 		            static_cast<uint32_t>(features12.shaderFloat16), static_cast<uint32_t>(device_features.shaderInt16),
 		            static_cast<uint32_t>(features13.subgroupSizeControl),
 		            static_cast<uint32_t>(features13.computeFullSubgroups),
@@ -1307,7 +1321,10 @@ static vk::Device VulkanCreateDevice(GraphicContext& graphics, vk::SurfaceKHR su
 		            static_cast<uint32_t>(features11.uniformAndStorageBuffer16BitAccess),
 		            static_cast<uint32_t>(fsr_cooperative_matrix.cooperativeMatrix),
 		            static_cast<uint32_t>(fsr_float8.shaderFloat8),
-		            static_cast<uint32_t>(fsr_float8.shaderFloat8CooperativeMatrix));
+		            static_cast<uint32_t>(fsr_float8.shaderFloat8CooperativeMatrix),
+		            static_cast<uint32_t>(fsr_derivatives.computeDerivativeGroupLinear),
+		            static_cast<uint32_t>(device_features.shaderStorageImageExtendedFormats),
+		            static_cast<uint32_t>(features12.separateDepthStencilLayouts));
 	}
 
 	// Storage buffer range checks can be left to the device when out-of-range dword accesses are
@@ -1440,6 +1457,10 @@ static vk::Device VulkanCreateDevice(GraphicContext& graphics, vk::SurfaceKHR su
 	if (fsr_float8_extension) {
 		fsr_float8.pNext  = const_cast<void*>(create_info.pNext);
 		create_info.pNext = &fsr_float8;
+	}
+	if (fsr_derivatives_extension) {
+		fsr_derivatives.pNext = const_cast<void*>(create_info.pNext);
+		create_info.pNext     = &fsr_derivatives;
 	}
 	create_info.pQueueCreateInfos       = queue_create_infos.data();
 	create_info.queueCreateInfoCount    = queue_create_count;
@@ -1992,7 +2013,8 @@ void WindowContext::CreateVulkan() {
 		}
 		if (Fsr::Loaded() || FrameGen::Loaded()) {
 			for (const auto* extension:
-			     {VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME, VK_EXT_SHADER_FLOAT8_EXTENSION_NAME}) {
+			     {VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME, VK_EXT_SHADER_FLOAT8_EXTENSION_NAME,
+			      VK_KHR_COMPUTE_SHADER_DERIVATIVES_EXTENSION_NAME}) {
 				if (HasExtension(available_extensions, extension) &&
 				    !HasExtension(device_extensions, extension)) {
 					device_extensions.push_back(extension);

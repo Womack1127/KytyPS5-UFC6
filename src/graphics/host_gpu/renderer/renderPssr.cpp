@@ -435,7 +435,8 @@ void RenderExecutor::ProcessPssr(uint64_t /*submit_id*/, CommandBuffer& buffer,
 		const auto fg_image_of    = [&](const TextureBinding& binding, const PssrSlot& slot) {
 			auto&       image = cache.GetImage(binding.image_id);
 			const auto& view  = binding.desc.view_info;
-			whole             = whole && view.base_level == 0 && view.base_layer == 0;
+			whole = whole && view.base_level == 0 && view.base_layer == 0 && image.info.samples <= 1 &&
+			        image.info.extent.width >= slot.width && image.info.extent.height >= slot.height;
 			FrameGen::Image out {};
 			out.image   = static_cast<VkImage>(image.backing.image);
 			out.depth   = image.info.IsDepth();
@@ -884,7 +885,9 @@ void RenderExecutor::ProcessPssr(uint64_t /*submit_id*/, CommandBuffer& buffer,
 				const auto image_of = [&](const TextureBinding& binding, const PssrSlot& slot) {
 					auto&       image = cache.GetImage(binding.image_id);
 					const auto& view  = binding.desc.view_info;
-					whole             = whole && view.base_level == 0 && view.base_layer == 0;
+					// (An image smaller than the request says would be read past its end.)
+					whole = whole && view.base_level == 0 && view.base_layer == 0 && image.info.samples <= 1 &&
+					        image.info.extent.width >= slot.width && image.info.extent.height >= slot.height;
 					Fsr::Image out {};
 					out.image   = static_cast<VkImage>(image.backing.image);
 					out.depth   = image.info.IsDepth();
@@ -915,7 +918,7 @@ void RenderExecutor::ProcessPssr(uint64_t /*submit_id*/, CommandBuffer& buffer,
 					            inputs.motion.width, inputs.motion.height,
 					            with_exposure ? name(exposure.format).c_str() : "none (FSR's own)",
 					            name(inputs.output.format).c_str(), inputs.output.width, inputs.output.height,
-					            whole ? "" : " (not mip 0 / layer 0: linear)");
+					            whole ? "" : " (not a whole image: linear)");
 					std::fflush(stdout);
 				}
 				if (!whole) {

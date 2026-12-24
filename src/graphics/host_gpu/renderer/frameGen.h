@@ -29,6 +29,7 @@ struct GraphicContext;
 //   KYTY_FRAMEGEN_LOG=1          Per-second stats (real, generated, presented, resets) + FFX debug
 //                                messages.
 //   KYTY_FRAMEGEN_FOV=<radians>  Override vertical FOV in radians (default: KYTY_FSR_FOV or 1.0).
+//   KYTY_FRAMEGEN_UI=0|1         The overlays in the game's picture, or drawn by AMD's code (SeparateOverlay).
 //   KYTY_FRAMEGEN_DEBUG=<flags>  Optional FFX debug overlay: "tear", "reset", "pacing", "view".
 namespace Libs::Graphics::FrameGen {
 
@@ -82,6 +83,12 @@ void Init(GraphicContext& graphics, PFN_vkGetDeviceProcAddr get_device_proc_addr
 void Shutdown();
 // True when FG is loaded, initialized, and ready to wrap the swapchain.
 [[nodiscard]] bool Active();
+
+// Whether the overlays (the F2 panel, trophies) go to AMD's code as a picture of their own, which it draws over
+// every shown frame, or into the game's picture. Off on AMD's own driver, on others on; KYTY_FRAMEGEN_UI=0 or 1
+// chooses. On an RX 6700 XT the driver crashed in that very draw at the first frame (#17: vkCmdDraw in
+// amd_fidelityfx_framegeneration_vk.dll 0xfe378, the overlay's composition; without a picture it copies instead).
+[[nodiscard]] bool SeparateOverlay();
 
 // Swapchain lifecycle wrappers (called by Swapchain only when Active()).
 [[nodiscard]] bool CreateSwapchain(const vk::SwapchainCreateInfoKHR& create_info, bool hdr_active,

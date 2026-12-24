@@ -13,10 +13,11 @@ Download the zip for your card: **UFC6-Kyty-v1.3.7-test1.zip** (NVIDIA) or **UFC
 - **Math like the PS5:** the game now runs its math in the console's faster mode.
 - **A crash after fights:** a finished thread's memory was used again too early. It may be behind some crashes at the end of a fight.
 - **AMD:** Radeon RX 5000 cards should be able to start the game now. Some heavy shaders should run faster. *Low latency* (Settings > Graphics) now also uses AMD Anti-Lag when your driver has it.
+- **AMD FSR frame generation:** the finished picture went to AMD's code in the wrong state, and on AMD cards the F2 panel is no longer drawn by AMD's code, which is where a player's RX 6700 XT crashed at the start. If it crashed for you, please try it again.
 - **Intel CPUs with fast and slow cores:** the graphics threads now stay on the fast ones.
 - **Game versions 01.004 and 01.005:** PS5 Pro mode with DLSS or FSR, the 3D resolution, other output sizes, 16 of 18 cheats and the Moves page now look for the game's code in your version. Before, most of these did nothing there, or only half of it.
 - **Launcher:** new name and look (Womack Launcher). After a crash it says why, when the log shows something you can fix.
-- **Crash messages** now say where to send the report. If this engine runs inside PORTHEON, a short credit line shows once at the start.
+- **Crash messages** now say where to send the report.
 
 **Good to know**
 - It is a little slower than v1.3.6, because test versions are built without the speed profile. Please do not compare its FPS with v1.3.6.

@@ -1469,7 +1469,14 @@ void Swapchain::RecordPresentCommands(CommandBuffer& command, Presenter::Frame* 
 	command.InvalidateGraphicsState();
 	const bool draw_overlay      = overlay.frame != nullptr;
 	const bool draw_attachment   = draw_overlay || draw_system_overlay;
-	const bool fg_separate_ui    = (m_fg_active || m_dlssg_active) && draw_attachment && EnsureFgUiImage();
+	const bool fg_separate_ui    = ((m_fg_active && FrameGen::SeparateOverlay()) || m_dlssg_active) &&
+	                            draw_attachment && EnsureFgUiImage();
+	// AMD's frame generation swapchain hands out images of its own, not the screen's: they go to it to be read
+	// by shaders (gpuopen.com, FfxSwapchainReplacementFunctions: queuePresentKHR), never in the present layout.
+	const auto present_layout =
+	    m_fg_active ? vk::ImageLayout::eShaderReadOnlyOptimal : vk::ImageLayout::ePresentSrcKHR;
+	const auto present_access = m_fg_active ? vk::AccessFlagBits::eShaderRead | vk::AccessFlagBits::eTransferRead
+	                                        : vk::AccessFlags {vk::AccessFlagBits::eMemoryRead};
 	// AMD FG composites uiResource onto both real and generated frames; NVIDIA DLSS-G expects the
 	// real swapchain backbuffer to carry the final composited UI while also receiving the UI
 	// Color&Alpha tag for generated frames (ProgrammingGuideDLSS_G.md:268-269). The optional
@@ -1620,12 +1627,12 @@ void Swapchain::RecordPresentCommands(CommandBuffer& command, Presenter::Frame* 
 	to_present.dstAccessMask =
 	    draw_on_swapchain
 	        ? (vk::AccessFlagBits::eColorAttachmentRead | vk::AccessFlagBits::eColorAttachmentWrite)
-	        : (do_capture ? vk::AccessFlagBits::eTransferRead : vk::AccessFlagBits::eMemoryRead);
+	        : (do_capture ? vk::AccessFlags {vk::AccessFlagBits::eTransferRead} : present_access);
 	to_present.oldLayout = to_transfer.newLayout;
 	to_present.newLayout =
 	    draw_on_swapchain
 	        ? vk::ImageLayout::eColorAttachmentOptimal
-	        : (do_capture ? vk::ImageLayout::eTransferSrcOptimal : vk::ImageLayout::ePresentSrcKHR);
+	        : (do_capture ? vk::ImageLayout::eTransferSrcOptimal : present_layout);
 	to_present.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
 	to_present.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
 	to_present.image               = m_images[m_image_index];
@@ -1662,10 +1669,10 @@ void Swapchain::RecordPresentCommands(CommandBuffer& command, Presenter::Frame* 
 		}
 		to_present.srcAccessMask = vk::AccessFlagBits::eColorAttachmentWrite;
 		to_present.dstAccessMask =
-		    do_capture ? vk::AccessFlagBits::eTransferRead : vk::AccessFlagBits::eMemoryRead;
+		    do_capture ? vk::AccessFlags {vk::AccessFlagBits::eTransferRead} : present_access;
 		to_present.oldLayout = vk::ImageLayout::eColorAttachmentOptimal;
 		to_present.newLayout =
-		    do_capture ? vk::ImageLayout::eTransferSrcOptimal : vk::ImageLayout::ePresentSrcKHR;
+		    do_capture ? vk::ImageLayout::eTransferSrcOptimal : present_layout;
 		const auto post_draw_stage =
 		    do_capture ? vk::PipelineStageFlagBits::eTransfer
 		               : vk::PipelineStageFlagBits::eAllCommands;
@@ -1755,9 +1762,9 @@ void Swapchain::RecordPresentCommands(CommandBuffer& command, Presenter::Frame* 
 		                             vk::ImageLayout::eTransferSrcOptimal, m_shot_buffer, 1,
 		                             &region);
 		to_present.srcAccessMask = vk::AccessFlagBits::eTransferRead;
-		to_present.dstAccessMask = vk::AccessFlagBits::eMemoryRead;
+		to_present.dstAccessMask = present_access;
 		to_present.oldLayout     = vk::ImageLayout::eTransferSrcOptimal;
-		to_present.newLayout     = vk::ImageLayout::ePresentSrcKHR;
+		to_present.newLayout     = present_layout;
 		vk::BufferMemoryBarrier host_barrier {};
 		host_barrier.srcAccessMask       = vk::AccessFlagBits::eTransferWrite;
 		host_barrier.dstAccessMask       = vk::AccessFlagBits::eHostRead;
