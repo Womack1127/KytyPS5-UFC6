@@ -346,6 +346,7 @@ void TestSynchronousDevicePushBypassesModelledQueue() {
 	ResetOutputCalls();
 
 	Check(AudioOut2::AudioOut2ContextPush(context, 1) == OK, "first sync push failed");
+	SetPcm(port, pcm);
 	Check(AudioOut2::AudioOut2ContextPush(context, 1) == OK,
 	      "device-paced sync push was blocked by modelled queue");
 	const auto calls = OutputCalls();
@@ -420,6 +421,49 @@ void TestHandleWithoutPcmDoesNotBypassQueue() {
 	Check(AudioOut2::AudioOut2ContextPush(context, 0) != OK,
 	      "handle without PCM bypassed queue backpressure");
 	Check(OutputCalls().empty(), "empty push reached the device backend");
+
+	AudioOut2::AudioOut2PortDestroy(port);
+	AudioOut2::AudioOut2ContextDestroy(context);
+}
+
+// One push plays a port's PCM once: a port that the game stops feeding is silent, not a buzz.
+void TestPushConsumesPcm() {
+	const auto context = CreateContext();
+	const auto param   = MakeParam();
+	AudioOut2::AudioOut2PortHandle port = 0;
+	Check(AudioOut2::AudioOut2PortCreate(context, AsParam(&param), &port) == OK, "device port create failed");
+	uint32_t pcm[1024] {};
+	SetPcm(port, pcm);
+	ResetOutputCalls();
+	Check(AudioOut2::AudioOut2ContextPush(context, 1) == OK, "push with PCM failed");
+	Check(AudioOut2::AudioOut2ContextPush(context, 1) == OK, "push without new PCM failed");
+	Check(OutputCalls().size() == 1, "a push replayed PCM the game did not set again");
+	SetPcm(port, pcm);
+	Check(AudioOut2::AudioOut2ContextPush(context, 1) == OK, "push with new PCM failed");
+	Check(OutputCalls().size() == 2, "new PCM did not reach the device");
+
+	AudioOut2::AudioOut2PortDestroy(port);
+	AudioOut2::AudioOut2ContextDestroy(context);
+}
+
+// A queue of 8 grains of 512 samples plays for 85.3 ms.
+void TestQueueDrainsAtSampleRate() {
+	const auto context = CreateContext(8);
+	const auto param   = MakeParam();
+	AudioOut2::AudioOut2PortHandle port = 0;
+	Check(AudioOut2::AudioOut2PortCreate(context, AsParam(&param), &port) == OK, "device port create failed");
+	for (int i = 0; i < 8; i++) {
+		Check(AudioOut2::AudioOut2ContextPush(context, 0) == OK, "a free queue refused a push");
+	}
+	uint32_t queued = 0, available = 0;
+	const auto start = std::chrono::steady_clock::now();
+	do {
+		std::this_thread::sleep_for(std::chrono::milliseconds(1));
+		Check(AudioOut2::AudioOut2ContextGetQueueLevel(context, &queued, &available) == OK, "queue level failed");
+	} while (queued != 0 && std::chrono::steady_clock::now() - start < std::chrono::seconds(5));
+	const auto took = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+	Check(queued == 0, "the queue never drained");
+	Check(took >= 8 * 512 / 48.0 - 1.0, "the queue drained faster than the sound plays");
 
 	AudioOut2::AudioOut2PortDestroy(port);
 	AudioOut2::AudioOut2ContextDestroy(context);
@@ -604,6 +648,8 @@ int main() {
 	TestFloat12ChannelPortOutputsPcm();
 	TestAsynchronousDevicePushKeepsQueueBounded();
 	TestHandleWithoutPcmDoesNotBypassQueue();
+	TestPushConsumesPcm();
+	TestQueueDrainsAtSampleRate();
 	TestPcmCopiedBeforeScratchBufferReuse();
 	TestOutputDoesNotHoldStateLock();
 	Check(AudioOut2::AudioOut2UserDestroy(g_user_handle) == OK, "test user destroy failed");
