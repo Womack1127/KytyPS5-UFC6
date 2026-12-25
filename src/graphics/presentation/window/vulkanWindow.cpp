@@ -1482,6 +1482,8 @@ static vk::Device VulkanCreateDevice(GraphicContext& graphics, vk::SurfaceKHR su
 			result = vk::Result::eErrorInitializationFailed;
 			device = nullptr;
 			std::printf("WARNING: the video driver crashed while it made the device: %s\n", fault.Text().c_str());
+			std::fflush(stdout);
+			Dlss::EndIfStuck();
 		}
 	} else {
 		create();

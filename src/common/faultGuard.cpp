@@ -130,6 +130,22 @@ std::string Fault::Text() const {
 	return text;
 }
 
+bool LoaderWorks([[maybe_unused]] uint32_t wait_ms) noexcept {
+#ifdef _WIN32
+	// A new thread runs its function only after the loader has told every file about it.
+	HANDLE thread = CreateThread(
+	    nullptr, 0, [](LPVOID) -> DWORD { return 0; }, nullptr, 0, nullptr);
+	if (thread == nullptr) {
+		return false;
+	}
+	const bool done = WaitForSingleObject(thread, wait_ms) == WAIT_OBJECT_0;
+	CloseHandle(thread);
+	return done;
+#else
+	return true;
+#endif
+}
+
 bool Active() noexcept {
 	return t_depth != 0;
 }

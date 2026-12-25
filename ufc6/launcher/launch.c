@@ -1530,7 +1530,7 @@ static int DiedStartingDlss(const char *log)
         for (const char *p = log; (p = strstr(p, STEP[i].start)) != NULL; p++) last = p;
         if (last && !strstr(last, STEP[i].good) && !strstr(last, STEP[i].bad)) return 1;
     }
-    return 0;
+    return strstr(log, "DLSS: Windows cannot load files") != NULL;
 }
 
 /* The causes players can do something about. Only the engine's last error counts: a warning far up in a long log is not
@@ -2401,6 +2401,7 @@ int LaunchSelfTest(void)
             LaunchCrashReason("DLSS: graphics device ready\nDLSS: starting NVIDIA's DLSS\nDLSS start: thread 1: exception\n", w, 240); if (!w[0]) return 9069;
             LaunchCrashReason("DLSS: starting NVIDIA's DLSS\nDLSS: on, model folder x\nDLSS: creating 1x1 to 2x2\n", w, 240); if (!w[0]) return 9069;
             LaunchCrashReason("DLSS: starting NVIDIA's DLSS\nWARNING: DLSS: NVIDIA's DLSS crashed\nx\n", w, 240); if (w[0]) return 9069;
+            LaunchCrashReason("DLSS: starting NVIDIA's DLSS\nWARNING: DLSS: x\nDLSS: Windows cannot load files or start\n", w, 240); if (!w[0]) return 9069;
             LaunchCrashReason("DLSS: on, model folder x\nDLSS: creating 1x1 to 2x2\nDLSS: feature DLSS quality\nx\n", w, 240); if (w[0]) return 9069;
             LaunchCrashReason("fork-draws: the second drawing thread does not come back (x)\nfps\n--- Error ---\nNot implemented (x)\n", w, 240);
             if (!wcsstr(w, L"Multi-thread rendering off")) return 9064;
