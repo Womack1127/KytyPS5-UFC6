@@ -955,7 +955,8 @@ std::atomic<uint32_t> g_off_notices {0};
 std::atomic<uint32_t> g_off_shown {0}; // each once per session
 
 bool NoticeActive() noexcept {
-	return g_off_notices.load(std::memory_order_acquire) != 0 || CreditNoticeActive() || IntroActive();
+	return g_off_notices.load(std::memory_order_acquire) != 0 || CreditNoticeActive() || IntroActive() ||
+	       g_credit_notices.load(std::memory_order_acquire) || Common::PortheonSign() != nullptr;
 }
 } // namespace
 
@@ -1002,7 +1003,7 @@ void ShowIntro() {
 }
 
 struct SystemOverlay::Impl {
-	explicit Impl(GraphicContext& context): graphics(context) {}
+	explicit Impl(GraphicContext& context): graphics(context) { ShowCreditNotice(); }
 
 	~Impl() {
 		SDL_DestroyAudioStream(trophy_sound_stream);
@@ -1512,6 +1513,38 @@ struct SystemOverlay::Impl {
 		}
 	}
 
+	// Bottom-right, every frame, only on a PORTHEON build. Its own detection (PortheonSign) so it survives even if the
+	// notices' trigger is cut. It names the build as an uncredited copy and where the free, credited one is: it then
+	// rides along in every screenshot and stream of that build.
+	void DrawPortheonWatermark(vk::Extent2D frame_extent) {
+		if ((!g_credit_notices.load(std::memory_order_acquire) && Common::PortheonSign() == nullptr) ||
+		    g_splash_active.load(std::memory_order_acquire)) {
+			return;
+		}
+		const float scale = std::clamp(std::min(static_cast<float>(frame_extent.width) / 1920.0f,
+		                                        static_cast<float>(frame_extent.height) / 1080.0f),
+		                               0.65f, 2.0f);
+		const char* const l1   = "Uncredited copy of Womack1127's UFC 6 build";
+		const char* const l2   = "Free, credited version: Dynasty Team Discord  github.com/Womack1127/KytyPS5-UFC6";
+		const float       s1   = 19.0f * scale;
+		const float       s2   = 15.0f * scale;
+		auto* const       font = ImGui::GetFont();
+		const float       w1   = font->CalcTextSizeA(s1, 1.0e30f, 0.0f, l1).x;
+		const float       w2   = font->CalcTextSizeA(s2, 1.0e30f, 0.0f, l2).x;
+		const float       pad  = 10.0f * scale;
+		const float       gap  = 4.0f * scale;
+		const float       bw   = std::max(w1, w2) + 2.0f * pad;
+		const float       bh   = s1 + gap + s2 + 2.0f * pad;
+		const float       m    = 14.0f * scale;
+		const ImVec2      br {static_cast<float>(frame_extent.width) - m, static_cast<float>(frame_extent.height) - m};
+		const ImVec2      tl {br.x - bw, br.y - bh};
+		auto* const       draw = ImGui::GetForegroundDrawList();
+		draw->AddRectFilled(tl, br, IM_COL32(14, 16, 22, 180), 8.0f * scale);
+		draw->AddRect(tl, br, IM_COL32(255, 168, 38, 90), 8.0f * scale, ImDrawFlags_RoundCornersAll, 1.0f);
+		draw->AddText(font, s1, {tl.x + pad, tl.y + pad}, IM_COL32(255, 168, 38, 255), l1);
+		draw->AddText(font, s2, {tl.x + pad, tl.y + pad + s1 + gap}, IM_COL32(232, 234, 240, 235), l2);
+	}
+
 	void DrawIntroNotice(vk::Extent2D frame_extent, Clock::time_point now) {
 		if (!g_intro_active.load(std::memory_order_acquire) || g_splash_active.load(std::memory_order_acquire)) {
 			return;
@@ -1997,6 +2030,7 @@ struct SystemOverlay::Impl {
 		DrawIntroNotice(frame_extent, now);
 		DrawCreditNotice(frame_extent, now);
 		DrawOffNotice(frame_extent, now);
+		DrawPortheonWatermark(frame_extent);
 		DrawTrophyNotification(frame_extent, now, performance_bottom);
 		ImGui::Render();
 		extent = frame_extent;
