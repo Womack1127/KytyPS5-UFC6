@@ -1172,7 +1172,7 @@ void ChangeRow(MenuRow row, int delta) {
 			std::fflush(stdout);
 			break;
 		}
-		case MenuRow::Credits: ShowIntro(); break;
+		case MenuRow::Credits: ShowIntro(true); break;
 		case MenuRow::TcBatch: SetThreadCountBatchMenuOn(!ThreadCountBatchMenuOn()); break;
 		case MenuRow::Crowd:
 			Crowd::SetReduced(!Crowd::Reduced());

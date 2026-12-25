@@ -105,7 +105,7 @@ const LaunchOpt LOPTS[NLOPTS] = {
       L"Upscaler: DLSS for NVIDIA RTX, FSR for any card.",
       L"Performance: High", LTAB_GRAPHICS, LK_SEG, 1, 0, 0, 0, 0, 3, { L"Off", L"PS5 Pro + DLSS", L"PS5 Pro + FSR" } },
     { "dlss", L"Upscaler quality",
-      L"Internal render size for DLSS or FSR. DLAA (native AA for FSR) runs at native resolution.",
+      L"Internal render size for DLSS or FSR. DLAA (native AA for FSR) runs at native resolution. With FSR at 1080p or less, choose Quality or DLAA: lower ones look unsteady.",
       L"Performance: High", LTAB_GRAPHICS, LK_SEG, 1, 3, 0, 0, 0, 5, { L"DLAA", L"Quality", L"Balanced", L"Performance", L"Ultra Perf." } },
     { "fsr_ver", L"FSR version",
       L"Auto picks the newest for your card. If FSR is slow, try FSR 3.",
