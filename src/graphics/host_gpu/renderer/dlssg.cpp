@@ -3,6 +3,7 @@
 
 #include "graphics/host_gpu/renderer/dlssg.h"
 
+#include "common/faultGuard.h"
 #include "common/switches.h"
 #include "common/threads.h"
 #include "graphics/host_gpu/graphicContext.h"
@@ -566,7 +567,11 @@ bool Load() {
 	pref.logLevel           = g_log_enabled ? sl::LogLevel::eVerbose : sl::LogLevel::eDefault;
 	pref.logMessageCallback = g_log_enabled ? &StreamlineLogCallback : nullptr;
 
-	const sl::Result init_res = g_slInit(pref, sl::kSDKVersion);
+	const sl::Result init_res = [&] {
+		// #41: four of Streamline's files failed to start, and Windows does not say why.
+		const Common::FaultGuard::Watch watch("Streamline start");
+		return g_slInit(pref, sl::kSDKVersion);
+	}();
 	if (init_res != sl::Result::eOk) {
 		if (verbose_fail) {
 			std::printf("%s: not loaded: slInit failed (%s)\n", want_dlssg ? "DLSSG" : "Reflex",

@@ -9,13 +9,14 @@
 #include "common/assert.h"
 #include "common/common.h"
 #include "common/emulatorConfig.h"
+#include "common/faultGuard.h"
 #include "common/file.h"
 #include "common/logging/log.h"
 #include "common/profiler.h"
 #include "common/stringUtils.h"
+#include "common/switches.h"
 #include "common/threads.h"
 #include "common/timer.h"
-#include "common/switches.h"
 #include "graphics/host_gpu/aftermath.h"
 #include "graphics/host_gpu/renderer/dlss.h"
 #include "graphics/host_gpu/renderer/antiLag.h"
@@ -1470,8 +1471,21 @@ static vk::Device VulkanCreateDevice(GraphicContext& graphics, vk::SurfaceKHR su
 
 	vk::Device device = nullptr;
 
-	Dlss::NoteDeviceStart();
-	auto result = physical_device.createDevice(&create_info, nullptr, &device);
+	auto       result = vk::Result::eErrorInitializationFailed;
+	const auto create = [&] { result = physical_device.createDevice(&create_info, nullptr, &device); };
+	if (Dlss::Wanted()) {
+		// A driver that crashes on DLSS's extensions counts as one that refuses them: the caller tries without.
+		Dlss::NoteDeviceStart();
+		const Common::FaultGuard::Watch watch("Vulkan device");
+		Common::FaultGuard::Fault       fault;
+		if (!Common::FaultGuard::Run(create, fault)) {
+			result = vk::Result::eErrorInitializationFailed;
+			device = nullptr;
+			std::printf("WARNING: the video driver crashed while it made the device: %s\n", fault.Text().c_str());
+		}
+	} else {
+		create();
+	}
 	if (result == vk::Result::eSuccess) {
 		Dlss::NoteDeviceReady();
 	} else {
@@ -2246,6 +2260,9 @@ void WindowContext::CreateVulkan() {
 	}
 	Dlss::Init(graphic_ctx, VULKAN_HPP_DEFAULT_DISPATCHER.vkGetInstanceProcAddr,
 	           VULKAN_HPP_DEFAULT_DISPATCHER.vkGetDeviceProcAddr);
+	if (Dlss::Wanted() && Dlss::Capabilities() == nullptr) {
+		ShowDlssOffNotice();
+	}
 	// Streamline finds the game window through the surface it created, and its surface hook works
 	// only after Init (slSetVulkanInfo): the startup surface is SDL's, made again here through it.
 	if (Dlssg::Loaded() && Dlssg::Init(graphic_ctx, dlssg_queue_plan)) {

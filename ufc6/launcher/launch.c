@@ -1517,13 +1517,20 @@ int LaunchVerNewer(const wchar_t *a, const wchar_t *b)
     return 0;
 }
 
-/* The log ends while the video driver made the graphics device for DLSS: the driver ended the game (report #41). */
+/* The log ends inside a step that belongs to NVIDIA: the driver's device for DLSS, DLSS's own start, or the making of
+   the upscaler (report #41). The engine says when each begins and how it went. */
 static int DiedStartingDlss(const char *log)
 {
-    static const char START[] = "DLSS: asking the video driver";
-    const char *last = NULL;
-    for (const char *p = log; (p = strstr(p, START)) != NULL; p += sizeof START - 1) last = p;
-    return last && !strstr(last, "DLSS: graphics device ready") && !strstr(last, "vkCreateDevice failed");
+    static const struct { const char *start, *good, *bad; } STEP[] = {
+        { "DLSS: asking the video driver", "DLSS: graphics device ready", "vkCreateDevice failed" },
+        { "DLSS: starting NVIDIA's DLSS", "DLSS: on, ", "WARNING: DLSS: " },
+        { "DLSS: creating ", "DLSS: feature ", "WARNING: DLSS: " } };
+    for (int i = 0; i < 3; i++) {
+        const char *last = NULL;
+        for (const char *p = log; (p = strstr(p, STEP[i].start)) != NULL; p++) last = p;
+        if (last && !strstr(last, STEP[i].good) && !strstr(last, STEP[i].bad)) return 1;
+    }
+    return 0;
 }
 
 /* The causes players can do something about. Only the engine's last error counts: a warning far up in a long log is not
@@ -2391,6 +2398,10 @@ int LaunchSelfTest(void)
             LaunchCrashReason("DLSS: asking the video driver for the graphics device; 1.0 of 20.0 GB left\n", w, 240);
             if (!wcsstr(w, L"started DLSS") || !wcsstr(w, L"help too.")) return 9069;   /* whole, not cut */
             LaunchCrashReason("DLSS: asking the video driver for the graphics device\nDLSS: graphics device ready\nx\n", w, 240); if (w[0]) return 9069;
+            LaunchCrashReason("DLSS: graphics device ready\nDLSS: starting NVIDIA's DLSS\nDLSS start: thread 1: exception\n", w, 240); if (!w[0]) return 9069;
+            LaunchCrashReason("DLSS: starting NVIDIA's DLSS\nDLSS: on, model folder x\nDLSS: creating 1x1 to 2x2\n", w, 240); if (!w[0]) return 9069;
+            LaunchCrashReason("DLSS: starting NVIDIA's DLSS\nWARNING: DLSS: NVIDIA's DLSS crashed\nx\n", w, 240); if (w[0]) return 9069;
+            LaunchCrashReason("DLSS: on, model folder x\nDLSS: creating 1x1 to 2x2\nDLSS: feature DLSS quality\nx\n", w, 240); if (w[0]) return 9069;
             LaunchCrashReason("fork-draws: the second drawing thread does not come back (x)\nfps\n--- Error ---\nNot implemented (x)\n", w, 240);
             if (!wcsstr(w, L"Multi-thread rendering off")) return 9064;
             LaunchCrashReason("fork-draws: forks=1 dropped-forks=0\n--- Error ---\nNot implemented (x)\n", w, 240); if (w[0]) return 9065;

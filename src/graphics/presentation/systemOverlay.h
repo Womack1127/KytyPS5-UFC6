@@ -41,6 +41,9 @@ void                     NotifyTrophyUnlocked(std::string_view name, int32_t gra
 // Called at the game's start (see the .cpp): the credit notices, only when PORTHEON runs the engine.
 void                     ShowCreditNotice();
 
+// The player chose DLSS and it did not start: says so on screen for a moment, and what to choose instead.
+void                     ShowDlssOffNotice();
+
 class SystemOverlay final {
 public:
 	explicit SystemOverlay(GraphicContext& graphics);

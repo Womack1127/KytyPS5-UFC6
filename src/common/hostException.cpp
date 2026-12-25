@@ -4,6 +4,7 @@
 
 #include "common/hostException.h"
 
+#include "common/faultGuard.h"
 #include "common/lastWords.h"
 
 #include <atomic>
@@ -463,6 +464,9 @@ static LONG WINAPI ExceptionFilter(PEXCEPTION_POINTERS exception) noexcept {
 	const auto handler = g_handler.load(std::memory_order_acquire);
 	if (handler != nullptr && handler(info)) {
 		return EXCEPTION_CONTINUE_EXECUTION;
+	}
+	if (FaultGuard::Active()) {
+		return EXCEPTION_CONTINUE_SEARCH; // the guarded call ends, not the game
 	}
 	{
 		uint64_t   parameters[4] {};

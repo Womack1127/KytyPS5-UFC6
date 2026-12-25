@@ -108,6 +108,9 @@ void Probe(const char* tag);
 // launcher reads both lines.
 void NoteDeviceStart();
 void NoteDeviceReady();
+
+// The player chose DLSS, whether or not it can start.
+[[nodiscard]] bool Wanted();
 // Loads the driver's NGX library when KYTY_DLSS_DIR is set. Call before the instance.
 void Load();
 // Adds the instance or device extensions DLSS needs that `available` has.

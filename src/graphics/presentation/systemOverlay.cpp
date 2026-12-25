@@ -232,6 +232,7 @@ std::atomic<bool>              g_credit_notices {false};
 std::atomic<Clock::duration::rep> g_credit_first_shown {0};
 std::atomic<uint32_t>          g_credit_done {0};
 [[nodiscard]] bool             CreditNoticeActive() noexcept;
+[[nodiscard]] bool             NoticeActive() noexcept;
 std::array<std::filesystem::path, 2> g_splash_paths;
 std::atomic<bool>                    g_splash_active {false};
 std::atomic<Clock::duration::rep>    g_splash_hidden_at {0};
@@ -599,7 +600,7 @@ SystemOverlayVisualState GetSystemOverlayVisualState() noexcept {
 	const auto dialog = DialogIme::GetVisualState();
 	const auto system        = SystemDialog::GetVisualState();
 	const bool trophy_active = g_trophy_notification_active.load(std::memory_order_acquire) ||
-	                           CreditNoticeActive();
+	                           NoticeActive();
 	const bool splash        = g_splash_active.load(std::memory_order_acquire);
 	const bool interactive   = core.active || dialog.active || system.active ||
 	                         g_settings_open.load(std::memory_order_acquire);
@@ -898,7 +899,25 @@ bool CreditNoticeActive() noexcept {
 	float age = 0.0f;
 	return CurrentCreditNotice(Clock::now(), &age) != nullptr;
 }
+
+constexpr float DLSS_OFF_LIFETIME = 14.0f;
+constexpr char  DlssOffTitle[]    = "DLSS could not start";
+constexpr char  DlssOffText[] =
+    "The game goes on without it, and the picture can look softer. For a sharper one, quit the game and choose "
+    "PS5 Pro + FSR in the launcher (Settings > Graphics).";
+// 0 = nothing to say, 1 = waits for the screen, 2 = on screen since g_dlss_off_since.
+std::atomic<int>                  g_dlss_off {0};
+std::atomic<Clock::duration::rep> g_dlss_off_since {0};
+
+bool NoticeActive() noexcept {
+	return g_dlss_off.load(std::memory_order_acquire) != 0 || CreditNoticeActive();
+}
 } // namespace
+
+void ShowDlssOffNotice() {
+	int nothing = 0;
+	g_dlss_off.compare_exchange_strong(nothing, 1, std::memory_order_acq_rel);
+}
 
 void NotifyTrophyUnlocked(std::string_view name, int32_t grade,
                           std::span<const std::byte> icon_png) {
@@ -1437,7 +1456,6 @@ struct SystemOverlay::Impl {
 		}
 	}
 
-	// Low in the middle, away from the corners other overlays use.
 	void DrawCreditNotice(vk::Extent2D frame_extent, Clock::time_point now) {
 		float             age    = 0.0f;
 		const auto* const notice = CurrentCreditNotice(now, &age);
@@ -1447,11 +1465,34 @@ struct SystemOverlay::Impl {
 		if (Clock::duration::rep first = 0; age <= 0.0f && notice->after == 0.0f) {
 			g_credit_first_shown.compare_exchange_strong(first, now.time_since_epoch().count(), std::memory_order_acq_rel);
 		}
-		const float LIFETIME = notice->lifetime;
-		if (age >= LIFETIME) {
+		if (age >= notice->lifetime) {
 			g_credit_done.fetch_add(1, std::memory_order_acq_rel);
 			return;
 		}
+		DrawNotice(frame_extent, notice->title, notice->text, age, notice->lifetime);
+	}
+
+	void DrawDlssOffNotice(vk::Extent2D frame_extent, Clock::time_point now) {
+		if (g_dlss_off.load(std::memory_order_acquire) == 0 || CreditNoticeActive() ||
+		    g_splash_active.load(std::memory_order_acquire)) {
+			return;
+		}
+		if (g_dlss_off.load(std::memory_order_acquire) == 1) {
+			g_dlss_off_since.store(now.time_since_epoch().count(), std::memory_order_release);
+			g_dlss_off.store(2, std::memory_order_release);
+		}
+		const auto  since = Clock::duration(g_dlss_off_since.load(std::memory_order_acquire));
+		const float age   = std::chrono::duration<float>(now.time_since_epoch() - since).count();
+		if (age >= DLSS_OFF_LIFETIME) {
+			g_dlss_off.store(0, std::memory_order_release);
+			return;
+		}
+		DrawNotice(frame_extent, DlssOffTitle, DlssOffText, age, DLSS_OFF_LIFETIME);
+	}
+
+	// Low in the middle, away from the corners other overlays use.
+	void DrawNotice(vk::Extent2D frame_extent, const std::string& title, const std::string& text, float age,
+	                const float LIFETIME) {
 		const float scale = std::clamp(std::min(static_cast<float>(frame_extent.width) / 1920.0f,
 		                                        static_cast<float>(frame_extent.height) / 1080.0f),
 		                               0.65f, 2.0f);
@@ -1459,8 +1500,8 @@ struct SystemOverlay::Impl {
 		const float pad         = 20.0f * scale;
 		const float title_size  = 26.0f * scale;
 		const float text_size   = 20.0f * scale;
-		const auto  title_lines = WrapTrophyTitle(notice->title, title_size, width - 2.0f * pad);
-		const auto  text_lines  = WrapTrophyTitle(notice->text, text_size, width - 2.0f * pad);
+		const auto  title_lines = WrapTrophyTitle(title, title_size, width - 2.0f * pad);
+		const auto  text_lines  = WrapTrophyTitle(text, text_size, width - 2.0f * pad);
 		const float title_step  = 32.0f * scale;
 		const float text_step   = 27.0f * scale;
 		const float gap         = 6.0f * scale;
@@ -1824,7 +1865,7 @@ struct SystemOverlay::Impl {
 		const bool      hud     = g_hud.active.load(std::memory_order_relaxed);
 		const auto      now     = Clock::now();
 		const bool      trophy  = g_trophy_notification_active.load(std::memory_order_acquire);
-		if (!visible && !hud && !trophy && !CreditNoticeActive() &&
+		if (!visible && !hud && !trophy && !NoticeActive() &&
 		    !g_splash_active.load(std::memory_order_acquire) &&
 		    !PerformanceOverlayEnabled() && !DebugMenuOpen() && !MenuButtonVisible()) {
 			return false;
@@ -1872,6 +1913,7 @@ struct SystemOverlay::Impl {
 			DrawIme(snapshot.ime, frame_extent);
 		}
 		DrawCreditNotice(frame_extent, now);
+		DrawDlssOffNotice(frame_extent, now);
 		DrawTrophyNotification(frame_extent, now, performance_bottom);
 		ImGui::Render();
 		extent = frame_extent;

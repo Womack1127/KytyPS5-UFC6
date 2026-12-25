@@ -5,6 +5,7 @@
 #include "loader/runtimeLinker.h"
 
 #include "common/closing.h"
+#include "common/faultGuard.h"
 #include "common/assert.h"
 #include "common/common.h"
 #include "common/debugCounters.h"
@@ -698,6 +699,9 @@ static bool KytyExceptionHandler(const Common::HostException::ExceptionInfo& exc
 			Common::DebugCounters::Add(Common::DebugCounters::Counter::GpuFaults);
 			return true;
 		}
+	}
+	if (Common::FaultGuard::Active()) {
+		return false; // caught by the guarded call
 	}
 	// Not while the player closes the game: its files are closed under its running threads then.
 	Common::Closing::StopThread();
