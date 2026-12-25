@@ -631,7 +631,7 @@ static void PagePlay(int x, int y0, int w)
     Text(F_NAME, TXT, x2 + S(18), y + S(40), cw - S(36), S(24), ptitle, 0);
     wchar_t ginfo[96];
     _snwprintf(ginfo, 96, L"Shadows: %s  \x00B7  Crowd: %s",
-               LOPTS[LO_SHADOWQ].vals[g_lv[LO_SHADOWQ]], g_lv[LO_CROWD] ? L"Off" : L"On");
+               LOPTS[LO_SHADOWQ].vals[g_lv[LO_SHADOWQ]], LOPTS[LO_CROWD].vals[g_lv[LO_CROWD]]);
     Text(F_SMALL, TXT2, x2 + S(18), y + S(66), cw - S(36), S(20), ginfo, 0);
     Button(x2 + S(18), y + ch - S(42), cw - S(36), S(28), L"Graphics settings", 1, H_GOTO_SET, LTAB_GRAPHICS);
 

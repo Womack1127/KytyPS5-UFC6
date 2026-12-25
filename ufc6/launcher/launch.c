@@ -91,7 +91,7 @@ const LaunchOpt LOPTS[NLOPTS] = {
       L"60 FPS keeps frame pacing even. If your PC cannot hold 60, a cap it can hold feels smoother.",
       NULL, LTAB_DISPLAY, LK_SEG, 1, 0, 0, 0, 0, 5, { L"60 FPS", L"Off", L"50", L"40", L"30" } },   /* saved by index: append only */
     { "present", L"VSync / Present mode",
-      L"Mailbox: low latency, tear-free (AMD cards use Fifo). Fifo is strict VSync; Immediate allows tearing.",
+      L"Mailbox: low lag, no tearing (older AMD drivers: like Fifo). Fifo: strict VSync. Immediate: can tear.",
       NULL, LTAB_DISPLAY, LK_SEG, 0, 0, 0, 0, 0, 3, { L"Mailbox", L"Fifo", L"Immediate" } },
     { "hdr", L"HDR10 output",
       L"Enable HDR10 presentation when supported by your display and Windows.",
@@ -129,8 +129,8 @@ const LaunchOpt LOPTS[NLOPTS] = {
       L"Quarter renders shadow maps at 1/4 resolution across all presets for higher FPS.",
       L"Performance: High", LTAB_GRAPHICS, LK_SEG, 1, 1, 0, 0, 0, 2, { L"Full", L"Quarter" } },
     { "crowd", L"Crowd",
-      L"Off removes the arena crowd and its animation for a major GPU saving.",
-      L"Performance: Very High", LTAB_GRAPHICS, LK_TOGGLE_INV, 1, 1, 0, 1, 1, 0, { 0 } },
+      L"Off: no arena crowd, a major saving. Reduced: fewer people (new, a test: tell us how it looks).",
+      L"Performance: Very High", LTAB_GRAPHICS, LK_SEG, 1, 1, 0, 0, 0, 3, { L"On", L"Off", L"Reduced" } },   /* saved by index: 1 = off since it was a switch */
     { "dof", L"Depth of field",
       L"Background blur during fights, walkouts, and replays.",
       L"Performance: Low", LTAB_GRAPHICS, LK_TOGGLE_INV, 1, 1, 0, 1, 1, 0, { 0 } },
@@ -942,7 +942,7 @@ static int Keep(const char *line, const int *v)
     if (!n) return 1;
     n += 10;
     for (int i = 0; i < (int)(sizeof MAP / sizeof MAP[0]); i++)
-        if (!strncmp(n, MAP[i].prefix, strlen(MAP[i].prefix))) return v[MAP[i].opt];
+        if (!strncmp(n, MAP[i].prefix, strlen(MAP[i].prefix))) return MAP[i].opt == LO_CROWD ? v[LO_CROWD] == 1 : v[MAP[i].opt];
     return 1;
 }
 
@@ -1307,6 +1307,7 @@ int LaunchStart(const int *v, const LaunchConfig *cfg, wchar_t *msg, int n)
     Env(L"KYTY_WAVE64_WARPS", NULL);
     Env(L"KYTY_WAVE64_WARPS_ONLY", NULL);
     Env(L"KYTY_SHADER_REPLACE", v[LO_TUNED] ? cfg->shaderDir : NULL);
+    Env(L"KYTY_CROWD_REDUCED", v[LO_CROWD] == 2 ? L"1" : NULL);   /* the crowd stays on in the game, the engine draws fewer */
     Env(L"KYTY_GPU_ZONES", NULL);
     /* Code-free shader map (offsets + digests into the user's own game files): an empty journal
        (first launch) is rebuilt from it, so the shaders translate before the first draw. */
@@ -1517,20 +1518,32 @@ int LaunchVerNewer(const wchar_t *a, const wchar_t *b)
     return 0;
 }
 
-/* The log ends inside a step that belongs to NVIDIA: the driver's device for DLSS, DLSS's own start, or the making of
-   the upscaler (report #41). The engine says when each begins and how it went. */
-static int DiedStartingDlss(const char *log)
+/* The log ends inside a step that belongs to NVIDIA or AMD: DLSS, FSR or frame generation starting (report #41). The
+   engine says when each begins and how it went, and it says so when a crash there left Windows stuck. */
+enum { DIED_NO, DIED_DLSS, DIED_FSR, DIED_FG, DIED_STREAMLINE };
+static int DiedStarting(const char *log)
 {
-    static const struct { const char *start, *good, *bad; } STEP[] = {
-        { "DLSS: asking the video driver", "DLSS: graphics device ready", "vkCreateDevice failed" },
-        { "DLSS: starting NVIDIA's DLSS", "DLSS: on, ", "WARNING: DLSS: " },
-        { "DLSS: creating ", "DLSS: feature ", "WARNING: DLSS: " } };
-    for (int i = 0; i < 3; i++) {
+    static const struct { int what; const char *start, *good, *bad; } STEP[] = {
+        { DIED_DLSS, "DLSS: asking the video driver", "DLSS: graphics device ready", "vkCreateDevice failed" },
+        { DIED_DLSS, "DLSS: starting NVIDIA's DLSS", "DLSS: on, ", "WARNING: DLSS: " },
+        { DIED_DLSS, "DLSS: creating ", "DLSS: feature ", "WARNING: DLSS: " },
+        { DIED_FSR, "FSR: starting AMD's FSR", "FSR: on, ", "FSR: not loaded" },
+        { DIED_FSR, "FSR: creating ", "FSR: context ", "WARNING: FSR: " },
+        { DIED_FG, "FG: starting AMD's", "FG: ready", "FG: not loaded" },
+        { DIED_FG, "FG: making AMD's", "FG: on, ", "FG: not loaded" },
+        { DIED_FG, "FG: creating ", "FG: context ", "WARNING: FG: " },
+        { DIED_STREAMLINE, "Streamline: starting", "Streamline: Result", "not loaded: slInit failed" } };
+    static const struct { int what; const char *line; } STUCK[] = {
+        { DIED_DLSS, "WARNING: DLSS: NVIDIA's DLSS crashed" }, { DIED_DLSS, "WARNING: the video driver crashed" },
+        { DIED_FSR, "WARNING: FSR: AMD's code crashed" }, { DIED_FG, "WARNING: FG: AMD's code crashed" } };
+    for (int i = 0; i < (int)(sizeof STEP / sizeof STEP[0]); i++) {
         const char *last = NULL;
         for (const char *p = log; (p = strstr(p, STEP[i].start)) != NULL; p++) last = p;
-        if (last && !strstr(last, STEP[i].good) && !strstr(last, STEP[i].bad)) return 1;
+        if (last && !strstr(last, STEP[i].good) && !strstr(last, STEP[i].bad)) return STEP[i].what;
     }
-    return strstr(log, "DLSS: Windows cannot load files") != NULL;
+    if (strstr(log, "Windows cannot load files or start threads"))
+        for (int i = 0; i < (int)(sizeof STUCK / sizeof STUCK[0]); i++) if (strstr(log, STUCK[i].line)) return STUCK[i].what;
+    return DIED_NO;
 }
 
 /* The causes players can do something about. Only the engine's last error counts: a warning far up in a long log is not
@@ -1540,6 +1553,7 @@ void LaunchCrashReason(const char *log, wchar_t *out, int cap)
     const char *end = log + strlen(log), *from = end - log > 16384 ? end - 16384 : log;
     for (const char *p = from; (p = strstr(p, "--- Error ---")) != NULL; p++) from = p;
     const char *no = strstr(from, "Could not find suitable device:");
+    int died;
     out[0] = 0;
     if (no) {                                                        /* one line per card: "name: what it lacks; what else" */
         char lacks[96]; int n = 0;
@@ -1557,9 +1571,18 @@ void LaunchCrashReason(const char *log, wchar_t *out, int cap)
         _snwprintf(out, cap, L"The graphics driver stopped answering. Update the driver and undo any overclock. If it keeps happening, please report it.");
     } else if (strstr(from, "Failed to apply game cheat") || strstr(from, "Failed to apply pending game cheat")) {
         _snwprintf(out, cap, L"A cheat or patch does not fit your game version. Turn the cheats off and start again.");
-    } else if (DiedStartingDlss(log)) {
-        _snwprintf(out, cap, L"The NVIDIA driver closed the game while it started DLSS. Choose PS5 Pro + FSR or Off under "
-                   L"Settings > Graphics. With 16 GB of RAM or less, a larger Windows paging file may help too.");
+    } else if ((died = DiedStarting(log)) == DIED_DLSS) {
+        _snwprintf(out, cap, L"The game closed while NVIDIA's DLSS started. Choose PS5 Pro + FSR or Off under Settings > Graphics. "
+                   L"Please report it with the log.");
+    } else if (died == DIED_FSR) {
+        _snwprintf(out, cap, L"The game closed while AMD's FSR started. Turn PS5 Pro mode off under Settings > Graphics. "
+                   L"Please report it with the log.");
+    } else if (died == DIED_FG) {
+        _snwprintf(out, cap, L"The game closed while frame generation started. Turn Frame generation off under Settings > Graphics. "
+                   L"Please report it with the log.");
+    } else if (died == DIED_STREAMLINE) {
+        _snwprintf(out, cap, L"The game closed while NVIDIA's Streamline started. Turn Low latency and Frame generation off under "
+                   L"Settings > Graphics. Please report it with the log.");
     } else if (strstr(log, "fork-draws: the ") && strstr(log, " does not come back")) {   /* in play or at the end */
         _snwprintf(out, cap, L"Multi-thread rendering got stuck. Please report it with the log, and turn Multi-thread rendering off "
                    L"under Settings until then.");
@@ -2395,14 +2418,28 @@ int LaunchSelfTest(void)
             /* a retried allocation long before the end is not the cause, nor is anything in a log that ends without an error */
             LaunchCrashReason("vk::Result::eErrorOutOfDeviceMemory, retrying\n--- Error ---\nNot implemented (x)\n", w, 240); if (w[0]) return 9065;
             LaunchCrashReason("", w, 240); if (w[0]) return 9065;
-            LaunchCrashReason("DLSS: asking the video driver for the graphics device; 1.0 of 20.0 GB left\n", w, 240);
-            if (!wcsstr(w, L"started DLSS") || !wcsstr(w, L"help too.")) return 9069;   /* whole, not cut */
-            LaunchCrashReason("DLSS: asking the video driver for the graphics device\nDLSS: graphics device ready\nx\n", w, 240); if (w[0]) return 9069;
-            LaunchCrashReason("DLSS: graphics device ready\nDLSS: starting NVIDIA's DLSS\nDLSS start: thread 1: exception\n", w, 240); if (!w[0]) return 9069;
-            LaunchCrashReason("DLSS: starting NVIDIA's DLSS\nDLSS: on, model folder x\nDLSS: creating 1x1 to 2x2\n", w, 240); if (!w[0]) return 9069;
-            LaunchCrashReason("DLSS: starting NVIDIA's DLSS\nWARNING: DLSS: NVIDIA's DLSS crashed\nx\n", w, 240); if (w[0]) return 9069;
-            LaunchCrashReason("DLSS: starting NVIDIA's DLSS\nWARNING: DLSS: x\nDLSS: Windows cannot load files or start\n", w, 240); if (!w[0]) return 9069;
-            LaunchCrashReason("DLSS: on, model folder x\nDLSS: creating 1x1 to 2x2\nDLSS: feature DLSS quality\nx\n", w, 240); if (w[0]) return 9069;
+            {   static const struct { const char *log; const wchar_t *want; } DIED[] = {
+                    { "DLSS: asking the video driver for the graphics device; 1.0 of 20.0 GB left\n", L"DLSS started" },
+                    { "DLSS: asking the video driver for the graphics device\nDLSS: graphics device ready\nx\n", NULL },
+                    { "DLSS: graphics device ready\nDLSS: starting NVIDIA's DLSS\nDLSS start: thread 1: exception\n", L"DLSS started" },
+                    { "DLSS: starting NVIDIA's DLSS\nDLSS: on, model folder x\nDLSS: creating 1x1 to 2x2\n", L"DLSS started" },
+                    { "DLSS: starting NVIDIA's DLSS\nWARNING: DLSS: NVIDIA's DLSS crashed\nx\n", NULL },
+                    { "DLSS: starting NVIDIA's DLSS\nWARNING: DLSS: NVIDIA's DLSS crashed\nWindows cannot load files or start threads\n", L"DLSS started" },
+                    { "DLSS: on, model folder x\nDLSS: creating 1x1 to 2x2\nDLSS: feature DLSS quality\nx\n", NULL },
+                    { "FSR: starting AMD's FSR\nFSR: upscalers on this device: 3.1.6\n", L"FSR started" },
+                    { "FSR: starting AMD's FSR\nFSR: on, sharpness 0.30\nFG: starting AMD's frame generation\n", L"frame generation started" },
+                    { "FG: starting AMD's frame generation\nFG: ready\nFG: making AMD's frame-generation swapchain\n", L"frame generation started" },
+                    { "FG: making AMD's frame-generation swapchain\nFG: on, 1x1\nFG: creating 1x1\n", L"frame generation started" },
+                    { "FG: making AMD's frame-generation swapchain\nFG: on, 1x1\nFG: creating 1x1\nFG: context 3.1 1x1\n", NULL },
+                    { "FG: creating 1x1\nWARNING: FG: AMD's code crashed (create)\nx\n", NULL },
+                    { "FG: creating 1x1\nWARNING: FG: AMD's code crashed (create)\nWindows cannot load files or start threads\n", L"frame generation started" },
+                    { "Streamline: starting\nStreamline start: thread 1\n", L"Streamline started" },
+                    { "Streamline: starting\nStreamline: Result::eErrorNoPlugins\nReflex: not loaded: slInit failed\n", NULL } };
+                for (int i = 0; i < (int)(sizeof DIED / sizeof DIED[0]); i++) {
+                    LaunchCrashReason(DIED[i].log, w, 240);
+                    if (DIED[i].want ? !wcsstr(w, DIED[i].want) || !wcsstr(w, L"with the log.") : w[0]) return 9069;   /* whole, not cut */
+                }
+            }
             LaunchCrashReason("fork-draws: the second drawing thread does not come back (x)\nfps\n--- Error ---\nNot implemented (x)\n", w, 240);
             if (!wcsstr(w, L"Multi-thread rendering off")) return 9064;
             LaunchCrashReason("fork-draws: forks=1 dropped-forks=0\n--- Error ---\nNot implemented (x)\n", w, 240); if (w[0]) return 9065;
@@ -2614,6 +2651,12 @@ int LaunchSelfTest(void)
     p = BuildPatch(tpl, v, &nm);
     if (!p || nm != mods - 5 || strstr(p, "No crowd") || !strstr(p, "488D159395A007") || strstr(p, "},\n  ]")) { free(p); return 9005; }
     free(p);
+
+    v[LO_CROWD] = 2;   /* Reduced: the game keeps its crowd */
+    p = BuildPatch(tpl, v, &nm);
+    if (!p || nm != mods - 5 || strstr(p, "No crowd")) { free(p); return 9005; }
+    free(p);
+    v[LO_CROWD] = 0;
 
     v[LO_PRO] = 1; v[LO_DLSS] = 3;
     p = BuildPatch(tpl, v, &nm);

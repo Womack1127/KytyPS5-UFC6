@@ -157,7 +157,8 @@ Not affiliated with Sony, EA, PORTHEON or the KytyPS5 developers.
 # Every AMD build is a testing build (the user, 2026-12-12) until real Radeon cards play full sessions with it.
 AMD_NOTE = """THIS IS A TESTING BUILD, like every AMD version for now. It may still crash or freeze.
 Its optimized shaders were rewritten for AMD GPUs (64-lane waves). On NVIDIA cards use the main zip.
-Screen tearing with the Mailbox setting should be gone: on AMD it uses VSync (Fifo).
+The Mailbox setting (low lag, no tearing) needs a newer AMD driver on Radeon cards. With an older one it works like
+VSync (Fifo).
 Fixed in earlier versions: two crashes in AMD's driver (amdvlk64.dll), and two problems that could make the game
 freeze while loading the first 3D scene.
 New in 1.3.5: two places that could crash with AMD FSR frame generation are fixed (when the picture size changes
