@@ -50,13 +50,20 @@ void               TogglePerformanceOverlay() noexcept;
 // Switches between the compact and the detailed panel, showing the panel if it was hidden.
 void TogglePerformanceOverlayDetails() noexcept;
 
-// F9 menu: exact image refresh, the panel, diagnostic captures.
+// The menu over the game (Esc, F9, LB+RB+Start on the pad, or its button with the mouse): back to the game, a few
+// settings, diagnostic captures, quit.
 // While it is open the keys go to it (systemOverlay.cpp): Up/Down choose a row, Left/Right change
 // it, Enter changes it or runs it, F9 or Esc close the menu.
 enum class DebugMenuKey { Up, Down, Left, Right, Enter, Close };
 [[nodiscard]] bool DebugMenuOpen() noexcept;
-void               ToggleDebugMenu() noexcept;
+void               ToggleDebugMenu(bool all = false) noexcept; // all: with the rows that are for tests only
 void               PressDebugMenuKey(DebugMenuKey key) noexcept;
+// The mouse moved to, or was clicked at, this place of the picture (0..1). True: it was meant for the menu.
+bool               MenuPointer(float x, float y, bool click) noexcept;
+// The menu's button is shown (while the mouse moves, and at the start), or the line that says that the game closes.
+[[nodiscard]] bool MenuButtonVisible() noexcept;
+// From now until the program ends (window.cpp).
+void               ShowClosing() noexcept;
 
 // Changes when the panel needs a repaint without a guest flip (toggled, or the guest stalled).
 [[nodiscard]] uint64_t PerformanceOverlayRevision() noexcept;

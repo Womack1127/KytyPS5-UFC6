@@ -4,6 +4,7 @@
 #ifndef EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_FRAMEGEN_H_
 #define EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_FRAMEGEN_H_
 
+#include "graphics/host_gpu/renderer/uiKeep.h"
 #include "graphics/host_gpu/vulkanCommon.h"
 
 #include <cstdint>
@@ -111,6 +112,10 @@ void               DestroySwapchain();
 // together (#17: the picture shook). So each frame's are copied when the game makes them (Capture, right after the
 // PSSR2 upscale: DLSS, FSR or the linear fallback), and handed over when that very frame is shown (PrepareShown).
 
+// Init() starts it; for NVIDIA's DLSS-G, which gets both in its own way, CaptureFor() does, and only the motion
+// vectors are kept (no depth image), for UiKeep.
+void CaptureFor(GraphicContext& graphics);
+void ReleaseCaptures(); // Shutdown() does it too
 // Records the copies on the render command buffer. Depth and motion vectors must be in
 // VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL.
 [[nodiscard]] bool Capture(vk::CommandBuffer command, const PrepareFrame& frame,
@@ -121,6 +126,8 @@ void               DestroySwapchain();
 // Before Present(), on the command buffer of the shown frame: the hand-over (ffxDispatchDescFrameGenerationPrepare).
 // capture_id: this frame's EndFrame(). Present() generates a frame only after it.
 void PrepareShown(vk::CommandBuffer command, uint64_t capture_id, vk::Rect2D target_rect, bool new_frame);
+// The motion vectors of the frame that is shown now, once per frame; none (no view) when there are none.
+[[nodiscard]] UiKeep::Motion ShownMotion(uint64_t capture_id);
 
 } // namespace Libs::Graphics::FrameGen
 

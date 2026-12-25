@@ -3,6 +3,7 @@
 // License: this file's own (GPL-2.0, see LICENSE). This notice has to stay.
 // Also has code from PORTHEON by XAndromedaXR (GPL-2.0).
 
+#include "common/closing.h"
 #include "common/abi.h"
 #include "common/assert.h"
 #include "common/common.h"
@@ -363,6 +364,7 @@ static bool valid_memory_range(const SaveDataMemoryData& data, size_t size) {
 // Replacing a flushed temporary file protects the
 // previous save if writing fails or the emulator exits partway through an update.
 static int write_save_file(const std::filesystem::path& path, const void* data, uint32_t size) {
+	Common::Closing::NoteWrite();
 	const auto   temporary = std::filesystem::path(path.string() + ".tmp");
 	Common::File file;
 	if (!file.Create(temporary)) {

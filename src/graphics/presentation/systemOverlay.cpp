@@ -644,12 +644,27 @@ bool ProcessSystemOverlayInput(const SDL_Event& event) {
 		}
 		return false;
 	}
-	// F9 opens the menu (performanceOverlay.cpp; its Capture row creates the trigger files of
+	// F9 or Esc open the menu (performanceOverlay.cpp; its Capture row creates the trigger files of
 	// KYTY_DEBUG_FRAME_PASSES and KYTY_DEBUG_DUMP_IMAGES_FILE). While it is open it takes the arrow
 	// keys, Enter and Esc; everything else still reaches the game.
-	if (event.type == SDL_EVENT_KEY_DOWN && !event.key.repeat && event.key.key == SDLK_F9) {
-		ToggleDebugMenu();
+	if (event.type == SDL_EVENT_KEY_DOWN && !event.key.repeat &&
+	    (event.key.key == SDLK_F9 || (event.key.key == SDLK_ESCAPE && !g_input_active && !DebugMenuOpen()))) {
+		ToggleDebugMenu(event.key.key == SDLK_F9);
 		return true;
+	}
+	// The mouse shows the menu's button, and works in the menu. Not while it is the right stick (F7).
+	if ((event.type == SDL_EVENT_MOUSE_MOTION || event.type == SDL_EVENT_MOUSE_BUTTON_DOWN) && !g_input_active) {
+		const bool click = event.type == SDL_EVENT_MOUSE_BUTTON_DOWN;
+		SDL_Window* const window = SDL_GetWindowFromEvent(&event);
+		int               width  = 0;
+		int               height = 0;
+		if (window != nullptr && !SDL_GetWindowRelativeMouseMode(window) &&
+		    SDL_GetWindowSize(window, &width, &height) && width > 0 && height > 0 &&
+		    (!click || event.button.button == SDL_BUTTON_LEFT) &&
+		    MenuPointer((click ? event.button.x : event.motion.x) / static_cast<float>(width),
+		                (click ? event.button.y : event.motion.y) / static_cast<float>(height), click)) {
+			return true;
+		}
 	}
 	// LB+RB+Start (Start pressed while both shoulders are held) opens and closes the same menu
 	// from the pad. While it is open the d-pad moves, Cross changes and Circle closes; those
@@ -1811,7 +1826,7 @@ struct SystemOverlay::Impl {
 		const bool      trophy  = g_trophy_notification_active.load(std::memory_order_acquire);
 		if (!visible && !hud && !trophy && !CreditNoticeActive() &&
 		    !g_splash_active.load(std::memory_order_acquire) &&
-		    !PerformanceOverlayEnabled() && !DebugMenuOpen()) {
+		    !PerformanceOverlayEnabled() && !DebugMenuOpen() && !MenuButtonVisible()) {
 			return false;
 		}
 		const auto prepared_session = snapshot.session;

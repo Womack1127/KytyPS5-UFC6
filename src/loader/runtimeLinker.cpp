@@ -4,6 +4,7 @@
 
 #include "loader/runtimeLinker.h"
 
+#include "common/closing.h"
 #include "common/assert.h"
 #include "common/common.h"
 #include "common/debugCounters.h"
@@ -698,6 +699,8 @@ static bool KytyExceptionHandler(const Common::HostException::ExceptionInfo& exc
 			return true;
 		}
 	}
+	// Not while the player closes the game: its files are closed under its running threads then.
+	Common::Closing::StopThread();
 	// Report whatever guest context can be read safely before terminating: which guest thread
 	// faulted, the register file, the faulting code bytes and the top of its stack.
 	{

@@ -8,6 +8,7 @@
 #include <SDL3/SDL.h>
 
 
+#include "common/closing.h"
 #include "common/assert.h"
 #include "common/common.h"
 #include "common/emulatorConfig.h"
@@ -177,7 +178,14 @@ static void SetPause(WindowLoopState& game, bool flag) {
 static void GameEventQuit(WindowLoopState& game) {
 	LOGF("Event: quit\n");
 
-	game.need_exit = true;
+	// A save that is being written is waited for (Run); asking again closes at once.
+	const auto now = SDL_GetTicks();
+	if (game.closing == 0) {
+		game.closing = std::max<uint64_t>(now, 1);
+		ShowClosing();
+	} else if (now - game.closing > 1000) {
+		game.need_exit = true;
+	}
 }
 
 static void GameEventTerminate(WindowLoopState& game) {
@@ -804,11 +812,18 @@ void WindowContext::Run() {
 
 	loop.event     = {};
 	loop.need_exit = false;
+	loop.closing   = 0;
 	loop.paused.store(false, std::memory_order_release);
 
 	constexpr uint64_t title_interval_ms = 1000;
 
+	constexpr uint64_t closing_limit_ms = 5000;
+
 	while (!loop.need_exit) {
+		if (loop.closing != 0 &&
+		    (Common::Closing::WritesSettled() || SDL_GetTicks() - loop.closing > closing_limit_ms)) {
+			break;
+		}
 		if (loop.paused.load(std::memory_order_acquire)) {
 			if (!timer.IsPaused()) {
 				timer.Pause();

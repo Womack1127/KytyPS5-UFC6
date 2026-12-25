@@ -24,6 +24,7 @@
 #include "graphics/host_gpu/renderer/pipeline/shaderResourceBarrier.h"
 #include "graphics/host_gpu/renderer/render.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
+#include "graphics/host_gpu/renderer/uiKeep.h"
 #include "graphics/presentation/performanceOverlay.h"
 #include "graphics/shader/shaderBindings.h"
 
@@ -466,6 +467,13 @@ void RenderExecutor::ProcessPssr(uint64_t /*submit_id*/, CommandBuffer& buffer,
 			(void)FrameGen::Capture(command, fg_frame, fg_inputs, fg_reset);
 			buffer.InvalidateGraphicsState();
 			return;
+		}
+		if (Dlssg::FrameGenActive() && UiKeep::Enabled()) {
+			// DLSS-G takes the depth and the motion vectors itself, below; UiKeep needs the latter as well.
+			cache.GetImage(motion_binding.image_id)
+			    .Transit(vk::ImageLayout::eTransferSrcOptimal, vk::AccessFlagBits2::eTransferRead, {}, command);
+			DrainGpuThreadCommands();
+			(void)FrameGen::Capture(command, fg_frame, {{}, fg_inputs.motion}, fg_reset);
 		}
 		const bool merge_barriers = UpscalerBarrierMergeOn();
 		std::array<UpscalerImageRef, 2> fg_refs {};

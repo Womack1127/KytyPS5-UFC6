@@ -80,6 +80,7 @@ struct FrameWindow {
 	size_t                           next         = 0;
 	size_t                           count        = 0;
 	uint32_t                         flips        = 0;
+	uint64_t                         total        = 0; // since the start
 	float                            max_ms       = 0.0f;
 	uint32_t                         guest_width  = 0;
 	uint32_t                         guest_height = 0;
@@ -1038,12 +1039,28 @@ void DrawMemoryAndIo(const Snapshot& shown) {
 
 namespace {
 
-// The menu's rows (F9, or LB+RB+Start on the pad); a row shows only where it does something.
-enum class MenuRow { Resolution, Haze, DlssPreset, TcBatch, ImageRefresh, Timestamp, Panel, Capture, FrameCapture, Quit };
+// The menu's rows (Esc or F9, LB+RB+Start on the pad, or the mouse); a row shows only where it does something.
+enum class MenuRow { Resume, Resolution, DlssPreset, Haze, Panel, TcBatch, ImageRefresh, Timestamp, Capture, FrameCapture, Quit };
 
 std::atomic<bool>    g_menu_open {false};
+std::atomic<bool>    g_menu_all {false}; // F9: also the rows that are for tests only
 std::atomic<int>     g_menu_row {0};
 std::atomic<int64_t> g_quit_armed_until {0}; // steady_clock ms: a second press before it quits
+std::atomic<bool>    g_closing {false};      // the game closes as soon as its save is written
+// The button that opens the menu with the mouse: shown while the mouse moves, and for a while at the start, so that
+// players learn how to get here. steady_clock ms.
+std::atomic<int64_t> g_button_until {0};
+constexpr int64_t    BUTTON_MOUSE_MS = 3000;
+constexpr int64_t    BUTTON_START_MS = 12000;
+
+// Where the rows (or the button: row -1) were drawn last, as parts of the picture, for the mouse.
+struct MenuSpot {
+	float left = 0.0f, top = 0.0f, right = 0.0f, bottom = 0.0f;
+	int   row = 0;
+};
+std::mutex            g_spots_mutex;
+std::vector<MenuSpot> g_spots;
+MenuSpot              g_menu_area {}; // the whole panel
 
 int64_t NowMs() {
 	return std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -1079,22 +1096,25 @@ const char* PssrModeName(int mode) {
 }
 
 std::vector<MenuRow> MenuRows() {
-	std::vector<MenuRow> rows;
+	std::vector<MenuRow> rows {MenuRow::Resume};
 	if (Loader::GamePatch::PssrQuality() >= 0) {
 		rows.push_back(MenuRow::Resolution);
 	}
-	rows.push_back(MenuRow::Haze);
 	if (Dlss::Capabilities() != nullptr) {
 		rows.push_back(MenuRow::DlssPreset);
 	}
-	if (ThreadCountBatchAvailable()) {
+	rows.push_back(MenuRow::Haze);
+	rows.push_back(MenuRow::Panel);
+	const bool all = g_menu_all.load(std::memory_order_acquire);
+	if (all && ThreadCountBatchAvailable()) {
 		rows.push_back(MenuRow::TcBatch);
 	}
-	if (DirtyTrackAvailable()) {
+	if (all && DirtyTrackAvailable()) {
 		rows.push_back(MenuRow::ImageRefresh);
 	}
-	rows.push_back(MenuRow::Timestamp);
-	rows.push_back(MenuRow::Panel);
+	if (all) {
+		rows.push_back(MenuRow::Timestamp);
+	}
 	const char* passes = KYTY_GETENV("KYTY_DEBUG_FRAME_PASSES");
 	const char* images = KYTY_GETENV("KYTY_DEBUG_DUMP_IMAGES_FILE");
 	if ((passes != nullptr && *passes != '\0') || (images != nullptr && *images != '\0')) {
@@ -1129,6 +1149,11 @@ const char* PanelState() {
 
 void ChangeRow(MenuRow row, int delta) {
 	switch (row) {
+		case MenuRow::Resume:
+			if (delta == 0) {
+				g_menu_open.store(false, std::memory_order_release);
+			}
+			break;
 		case MenuRow::Resolution: {
 			const auto current = std::ranges::find(PSSR_MODES, Loader::GamePatch::PssrQuality());
 			const int  index   = current == PSSR_MODES.end() ? 0 : static_cast<int>(current - PSSR_MODES.begin());
@@ -1205,8 +1230,67 @@ void ChangeRow(MenuRow row, int delta) {
 	}
 }
 
+MenuSpot SpotOf(ImVec2 low, ImVec2 high, vk::Extent2D extent, int row) {
+	const auto width  = static_cast<float>(std::max(extent.width, 1u));
+	const auto height = static_cast<float>(std::max(extent.height, 1u));
+	return {low.x / width, low.y / height, high.x / width, high.y / height, row};
+}
+
+constexpr ImGuiWindowFlags MENU_WINDOW_FLAGS =
+    ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoInputs | ImGuiWindowFlags_NoNav | ImGuiWindowFlags_NoMove |
+    ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoFocusOnAppearing |
+    ImGuiWindowFlags_NoBringToFrontOnFocus | ImGuiWindowFlags_AlwaysAutoResize;
+
+float MenuScale(vk::Extent2D extent) {
+	return std::clamp(std::min(static_cast<float>(extent.width) / 1920.0f, static_cast<float>(extent.height) / 1080.0f),
+	                  0.75f, 1.5f);
+}
+
+// The button and the line that says that the game closes: a small panel where the menu opens.
+void DrawMenuLabel(vk::Extent2D extent, const char* title, const char* hint, bool button) {
+	const float scale = MenuScale(extent);
+	ImGui::SetNextWindowPos({static_cast<float>(extent.width) - 12.0f * scale, 12.0f * scale}, ImGuiCond_Always,
+	                        {1.0f, 0.0f});
+	ImGui::SetNextWindowBgAlpha(0.0f);
+	ImGui::PushFont(g_font_bold, 18.0f * scale);
+	ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 0.0f);
+	ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 0.0f);
+	ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, {14.0f * scale, 8.0f * scale});
+	ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, {8.0f * scale, 2.0f * scale});
+	std::vector<MenuSpot> spots;
+	if (ImGui::Begin("##kyty_menu_button", nullptr, MENU_WINDOW_FLAGS)) {
+		DrawPanelBackground(ACCENT, true, scale);
+		ImGui::TextColored(Color(VALUE), "%s", title);
+		ImGui::PushFont(g_font_regular, 14.0f * scale);
+		ImGui::TextColored(Color(LABEL), "%s", hint);
+		ImGui::PopFont();
+		if (button) {
+			const auto low  = ImGui::GetWindowPos();
+			const auto size = ImGui::GetWindowSize();
+			spots.push_back(SpotOf(low, {low.x + size.x, low.y + size.y}, extent, -1));
+		}
+	}
+	ImGui::End();
+	ImGui::PopStyleVar(4);
+	ImGui::PopFont();
+	std::scoped_lock lock(g_spots_mutex);
+	g_menu_area = spots.empty() ? MenuSpot {} : spots.front();
+	g_spots     = std::move(spots);
+}
+
 void DrawDebugMenu(vk::Extent2D extent) {
+	if (g_closing.load(std::memory_order_acquire)) {
+		DrawMenuLabel(extent, "Closing the game", "Waiting for the save to be written", false);
+		return;
+	}
 	if (!g_menu_open.load(std::memory_order_acquire)) {
+		if (MenuButtonVisible()) {
+			DrawMenuLabel(extent, "Menu / Quit game", "Esc   Pad: hold LB + RB, press Start", true);
+		} else {
+			std::scoped_lock lock(g_spots_mutex);
+			g_spots.clear();
+			g_menu_area = {};
+		}
 		return;
 	}
 	const float scale = std::clamp(std::min(static_cast<float>(extent.width) / 1920.0f,
@@ -1217,16 +1301,15 @@ void DrawDebugMenu(vk::Extent2D extent) {
 	ImGui::SetNextWindowPos({static_cast<float>(extent.width) - 12.0f * scale, 12.0f * scale},
 	                        ImGuiCond_Always, {1.0f, 0.0f});
 	ImGui::SetNextWindowBgAlpha(0.0f);
-	constexpr ImGuiWindowFlags FLAGS =
-	    ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoInputs | ImGuiWindowFlags_NoNav |
-	    ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoFocusOnAppearing |
-	    ImGuiWindowFlags_NoBringToFrontOnFocus | ImGuiWindowFlags_AlwaysAutoResize;
-	ImGui::PushFont(g_font_regular, 16.0f * scale);
+	ImGui::PushFont(g_font_regular, 20.0f * scale);
 	ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 0.0f);
 	ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 0.0f);
-	ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, {12.0f * scale, 8.0f * scale});
+	ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, {14.0f * scale, 10.0f * scale});
 	ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, {8.0f * scale, 3.0f * scale});
-	if (ImGui::Begin("##kyty_debug_menu", nullptr, FLAGS)) {
+	ImGui::PushStyleVar(ImGuiStyleVar_CellPadding, {6.0f * scale, 5.0f * scale});
+	std::vector<MenuSpot> spots;
+	MenuSpot              area {};
+	if (ImGui::Begin("##kyty_debug_menu", nullptr, MENU_WINDOW_FLAGS)) {
 		DrawPanelBackground(ACCENT, true, scale);
 		SectionTitle("Menu");
 		if (ImGui::BeginTable("##menu", 2, TABLE_FLAGS)) {
@@ -1234,6 +1317,10 @@ void DrawDebugMenu(vk::Extent2D extent) {
 				const char* label = "";
 				std::string value;
 				switch (rows[i]) {
+					case MenuRow::Resume:
+						label = "Resume";
+						value = "Esc";
+						break;
 					case MenuRow::ImageRefresh:
 						label = "Exact image refresh";
 						value = DirtyTrackPaused() ? "Paused" : "On";
@@ -1243,7 +1330,7 @@ void DrawDebugMenu(vk::Extent2D extent) {
 						value = Fmt("%u%%", Config::GetGpuTimestampScalePercent());
 						break;
 					case MenuRow::Panel:
-						label = "Panel";
+						label = "FPS panel (F2)";
 						value = PanelState();
 						break;
 					case MenuRow::Capture:
@@ -1272,25 +1359,38 @@ void DrawDebugMenu(vk::Extent2D extent) {
 						break;
 					case MenuRow::Quit:
 						label = "Quit game";
-						value = NowMs() < g_quit_armed_until.load(std::memory_order_acquire) ? "Press again to quit"
-						                                                                     : "Enter / Cross";
+						value = NowMs() < g_quit_armed_until.load(std::memory_order_acquire) ? "Once more to quit" : "";
 						break;
 				}
 				ImGui::TableNextRow();
 				ImGui::TableNextColumn();
-				ImGui::TextColored(Color(i == selected ? ACCENT : LABEL), "%s %s", i == selected ? ">" : " ", label);
+				const float top = ImGui::GetCursorScreenPos().y - ImGui::GetStyle().CellPadding.y;
+				ImGui::TextColored(Color(i == selected ? ACCENT : VALUE), "%s %s", i == selected ? ">" : " ", label);
 				ImGui::TableNextColumn();
 				ImGui::TextColored(Color(i == selected ? VALUE : NEUTRAL), "%s", value.c_str());
+				const float left = ImGui::GetWindowPos().x;
+				spots.push_back(SpotOf({left, top},
+				                       {left + ImGui::GetWindowSize().x,
+				                        top + ImGui::GetTextLineHeight() + 2.0f * ImGui::GetStyle().CellPadding.y},
+				                       extent, i));
 			}
 			ImGui::EndTable();
 		}
 		ImGui::Spacing();
-		ImGui::TextColored(Color(HINT), "Up/Down choose   Left/Right/Enter change   F9 close");
-		ImGui::TextColored(Color(HINT), "Pad: D-pad   Cross change   Circle or LB+RB+Start close");
+		ImGui::PushFont(g_font_regular, 14.0f * scale);
+		ImGui::TextColored(Color(HINT), "Mouse, or Up/Down and Enter   Esc: back to the game");
+		ImGui::TextColored(Color(HINT), "Pad: D-pad, A / Cross   B / Circle: back to the game");
+		ImGui::PopFont();
+		const auto low  = ImGui::GetWindowPos();
+		const auto size = ImGui::GetWindowSize();
+		area            = SpotOf(low, {low.x + size.x, low.y + size.y}, extent, 0);
 	}
 	ImGui::End();
-	ImGui::PopStyleVar(4);
+	ImGui::PopStyleVar(5);
 	ImGui::PopFont();
+	std::scoped_lock lock(g_spots_mutex);
+	g_spots     = std::move(spots);
+	g_menu_area = area;
 }
 
 } // namespace
@@ -1299,10 +1399,70 @@ bool DebugMenuOpen() noexcept {
 	return g_menu_open.load(std::memory_order_acquire);
 }
 
-void ToggleDebugMenu() noexcept {
+bool MenuButtonVisible() noexcept {
+	return g_closing.load(std::memory_order_acquire) || NowMs() < g_button_until.load(std::memory_order_relaxed);
+}
+
+void ShowClosing() noexcept {
 	EnsureEnabledLoaded();
-	g_menu_open.store(!g_menu_open.load(std::memory_order_acquire), std::memory_order_release);
+	g_menu_open.store(false, std::memory_order_release);
+	g_closing.store(true, std::memory_order_release);
 	g_revision.fetch_add(1, std::memory_order_acq_rel);
+}
+
+void ToggleDebugMenu(bool all) noexcept {
+	EnsureEnabledLoaded();
+	const bool open = !g_menu_open.load(std::memory_order_acquire);
+	if (open) {
+		g_menu_all.store(all, std::memory_order_release);
+		g_menu_row.store(0, std::memory_order_release);
+		g_quit_armed_until.store(0, std::memory_order_release);
+	}
+	g_button_until.store(0, std::memory_order_relaxed);
+	g_menu_open.store(open, std::memory_order_release);
+	g_revision.fetch_add(1, std::memory_order_acq_rel);
+}
+
+bool MenuPointer(float x, float y, bool click) noexcept {
+	const auto inside = [&](const MenuSpot& spot) {
+		return x >= spot.left && x < spot.right && y >= spot.top && y < spot.bottom;
+	};
+	const bool open = DebugMenuOpen();
+	int        row  = -2;
+	bool       over = false;
+	{
+		std::scoped_lock lock(g_spots_mutex);
+		for (const auto& spot: g_spots) {
+			if (inside(spot)) {
+				row = spot.row;
+				break;
+			}
+		}
+		over = inside(g_menu_area);
+	}
+	if (!open) {
+		if (click && row == -1 && MenuButtonVisible()) {
+			ToggleDebugMenu();
+			return true;
+		}
+		if (!click) {
+			g_button_until.store(NowMs() + BUTTON_MOUSE_MS, std::memory_order_relaxed);
+		}
+		return false;
+	}
+	if (row >= 0 && row != g_menu_row.load(std::memory_order_acquire)) {
+		g_menu_row.store(row, std::memory_order_release);
+		g_revision.fetch_add(1, std::memory_order_acq_rel);
+	}
+	if (click) {
+		// Beside the menu: back to the game, without the click going there too.
+		if (row >= 0) {
+			PressDebugMenuKey(DebugMenuKey::Enter);
+		} else if (!over) {
+			PressDebugMenuKey(DebugMenuKey::Close);
+		}
+	}
+	return click || over;
 }
 
 void PressDebugMenuKey(DebugMenuKey key) noexcept {
@@ -1319,7 +1479,10 @@ void PressDebugMenuKey(DebugMenuKey key) noexcept {
 			}
 			break;
 		case DebugMenuKey::Enter:
-			ChangeRow(rows[row], rows[row] == MenuRow::Capture || rows[row] == MenuRow::FrameCapture || rows[row] == MenuRow::Quit ? 0 : 1);
+			ChangeRow(rows[row], rows[row] == MenuRow::Resume || rows[row] == MenuRow::Capture ||
+			                             rows[row] == MenuRow::FrameCapture || rows[row] == MenuRow::Quit
+			                         ? 0
+			                         : 1);
 			break;
 		case DebugMenuKey::Close: g_menu_open.store(false, std::memory_order_release); break;
 	}
@@ -1401,6 +1564,9 @@ void PerformanceOverlayRecordFlip(uint32_t guest_width, uint32_t guest_height) n
 	frames.last_flip    = now;
 	frames.guest_width  = guest_width;
 	frames.guest_height = guest_height;
+	if (frames.total++ == 0) {
+		g_button_until.store(NowMs() + BUTTON_START_MS, std::memory_order_relaxed);
+	}
 	frames.flips++;
 }
 

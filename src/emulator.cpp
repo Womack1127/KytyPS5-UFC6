@@ -4,6 +4,7 @@
 
 #include "emulator.h"
 
+#include "common/closing.h"
 #include "common/abi.h"
 #include "common/assert.h"
 #include "common/emulatorConfig.h"
@@ -192,6 +193,9 @@ static void Execute(const std::filesystem::path& game_patch) {
 	    },
 	    &patch_path);
 	Libs::Graphics::WindowRun();
+	Common::Closing::Begin();
+	std::printf("Closed by the player\n");
+	std::fflush(stdout);
 	std::quick_exit(0);
 }
 

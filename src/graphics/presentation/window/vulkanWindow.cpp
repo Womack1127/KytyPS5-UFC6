@@ -2248,6 +2248,9 @@ void WindowContext::CreateVulkan() {
 	if (Dlssg::Loaded() && Dlssg::Init(graphic_ctx, dlssg_queue_plan)) {
 		RecreateSurface();
 		RefreshSurfaceCapabilities();
+		if (Dlssg::FrameGenActive()) {
+			FrameGen::CaptureFor(graphic_ctx); // the motion vectors, for UiKeep
+		}
 	}
 	if (HasExtension(device_extensions, VK_AMD_ANTI_LAG_EXTENSION_NAME)) {
 		AntiLag::Init(graphic_ctx.device);

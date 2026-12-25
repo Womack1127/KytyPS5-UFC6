@@ -9,6 +9,7 @@
 #include "graphics/host_gpu/portability.h"
 #include "graphics/host_gpu/renderer/debug.h"
 #include "graphics/host_gpu/renderer/fsr.h"
+#include "graphics/host_gpu/renderer/uiKeep.h"
 
 #include <algorithm>
 #include <array>
@@ -132,15 +133,23 @@ struct Captured {
 	Image                        motion;
 	std::unique_ptr<VulkanImage> depth_copy;
 	std::unique_ptr<VulkanImage> motion_copy;
+	vk::ImageView                motion_view = nullptr; // for UiKeep
+};
+struct OldCopy {
+	std::unique_ptr<VulkanImage> image;
+	vk::ImageView                view   = nullptr;
+	uint32_t                     frames = 0;
 };
 // The game can be as many frames ahead as there are frames to show (FramePool: the swapchain's images, 3).
 constexpr uint64_t CAPTURES = 4;
 // Guards the captures and what follows, so that the game's graphics thread never waits for a present (g_mutex).
 std::mutex                                                      g_capture_mutex;
 std::array<Captured, CAPTURES>                                  g_captures;
-std::vector<std::pair<std::unique_ptr<VulkanImage>, uint32_t>> g_old_copies; // until no command buffer uses them
+std::vector<OldCopy>                                            g_old_copies; // until no command buffer uses them
 uint64_t                                                        g_captured_id = 0;
 uint64_t                                                        g_finished_id = 0;
+uint64_t                                                        g_motion_shown_id  = 0; // ShownMotion()
+GraphicContext*                                                 g_capture_graphics = nullptr;
 
 // Previous PSSR2 frame state for camera-cut / discontinuity reset heuristics.
 uint32_t                             g_last_render_w     = 0;
@@ -331,6 +340,14 @@ ffxReturnCode_t FrameGenDispatchCallback(ffxDispatchDescFrameGeneration* params,
 	const ffxReturnCode_t result = g_api.dispatch(&g_fg_ctx, &params->header);
 	if (result == FFX_API_RETURN_OK) {
 		g_stat_generated += params->numGeneratedFrames;
+		// The game's menus and HUD, which AMD's code moved along with the scene behind them (uiKeep.h). It leaves
+		// its image as it was handed in, for shaders to write to.
+		if (!params->reset && params->numGeneratedFrames == 1 && UiKeep::Enabled() &&
+		    params->outputs[0].state == FFX_API_RESOURCE_STATE_UNORDERED_ACCESS) {
+			UiKeep::Restore(vk::CommandBuffer {static_cast<VkCommandBuffer>(params->commandList)},
+			                vk::Image {reinterpret_cast<VkImage>(params->outputs[0].resource)},
+			                static_cast<vk::Format>(g_swapchain_format));
+		}
 	} else {
 		static uint32_t warned = 0;
 		if (warned++ < 4) {
@@ -649,6 +666,7 @@ void Init(GraphicContext& graphics, PFN_vkGetDeviceProcAddr get_device_proc_addr
 	g_present_family     = queues.present_family;
 	g_acquire_queue      = static_cast<VkQueue>(queues.acquire_queue);
 	g_acquire_family     = queues.acquire_family;
+	CaptureFor(graphics);
 
 	if (g_log) {
 		ffx::ConfigureDescGlobalDebug1 debug {};
@@ -683,25 +701,37 @@ void Shutdown() {
 		std::scoped_lock lock(g_mutex);
 		DestroySwapchain();
 	}
-	{
-		std::scoped_lock lock(g_capture_mutex);
-		if (g_graphics != nullptr) {
-			for (auto& slot: g_captures) {
-				for (auto* copy: {&slot.depth_copy, &slot.motion_copy}) {
-					if (*copy != nullptr) {
-						g_graphics->DeleteImage(**copy);
-						copy->reset();
-					}
-				}
-				slot.id = 0;
-			}
-			for (auto& [copy, frames]: g_old_copies) {
-				g_graphics->DeleteImage(*copy);
-			}
-			g_old_copies.clear();
-		}
-	}
+	ReleaseCaptures();
 	Unload();
+}
+
+void CaptureFor(GraphicContext& graphics) {
+	std::scoped_lock lock(g_capture_mutex);
+	g_capture_graphics = &graphics;
+}
+
+void ReleaseCaptures() {
+	std::scoped_lock lock(g_capture_mutex);
+	if (g_capture_graphics == nullptr) {
+		return;
+	}
+	for (auto& slot: g_captures) {
+		g_capture_graphics->device.destroyImageView(slot.motion_view, nullptr);
+		slot.motion_view = nullptr;
+		for (auto* copy: {&slot.depth_copy, &slot.motion_copy}) {
+			if (*copy != nullptr) {
+				g_capture_graphics->DeleteImage(**copy);
+				copy->reset();
+			}
+		}
+		slot.id = 0;
+	}
+	for (auto& old: g_old_copies) {
+		g_capture_graphics->device.destroyImageView(old.view, nullptr);
+		g_capture_graphics->DeleteImage(*old.image);
+	}
+	g_old_copies.clear();
+	g_capture_graphics = nullptr;
 }
 
 bool Active() {
@@ -847,6 +877,8 @@ void DestroySwapchain() {
 		return;
 	}
 	DestroyRetiredLocked(true); // the caller waited for the game queue (swapchain.cpp)
+	WaitForSwapchainPresentsLocked();
+	UiKeep::Release(); // it has views of the images AMD's code generates into
 	// Follow AMD's shutdown sequence (super-resolution-interpolation.md:504-523):
 	// disable FG, clear UI resource, destroy FG context, then destroy FG swapchain context.
 	DestroyFgContextLocked();
@@ -944,14 +976,14 @@ static vk::ImageAspectFlags CopyAspects(const Image& image) {
 }
 
 // An image like the game's to copy it into; one that no longer fits is kept until no command buffer uses it.
-static bool EnsureCopyLocked(const Image& source, std::unique_ptr<VulkanImage>& copy) {
+static bool EnsureCopyLocked(const Image& source, std::unique_ptr<VulkanImage>& copy, vk::ImageView* view = nullptr) {
 	const auto format = static_cast<vk::Format>(source.format);
 	if (copy != nullptr && copy->format == format && copy->extent.width == source.width &&
 	    copy->extent.height == source.height) {
 		return true;
 	}
 	if (copy != nullptr) {
-		g_old_copies.emplace_back(std::move(copy), FG_RETIRE_FRAMES);
+		g_old_copies.push_back({std::move(copy), view != nullptr ? std::exchange(*view, nullptr) : nullptr, FG_RETIRE_FRAMES});
 	}
 	vk::ImageCreateInfo create {};
 	create.imageType     = vk::ImageType::e2D;
@@ -968,7 +1000,7 @@ static bool EnsureCopyLocked(const Image& source, std::unique_ptr<VulkanImage>& 
 	create.sharingMode = vk::SharingMode::eExclusive;
 	create.samples     = vk::SampleCountFlagBits::e1;
 	copy               = std::make_unique<VulkanImage>();
-	if (!g_graphics->CreateImage(create, *copy)) {
+	if (!g_capture_graphics->CreateImage(create, *copy)) {
 		copy.reset();
 		static bool warned = false;
 		if (!std::exchange(warned, true)) {
@@ -976,45 +1008,64 @@ static bool EnsureCopyLocked(const Image& source, std::unique_ptr<VulkanImage>& 
 		}
 		return false;
 	}
+	if (view != nullptr) {
+		vk::ImageViewCreateInfo look {};
+		look.image            = copy->image;
+		look.viewType         = vk::ImageViewType::e2D;
+		look.format           = format;
+		look.subresourceRange = vk::ImageSubresourceRange {vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1};
+		if (g_capture_graphics->device.createImageView(&look, nullptr, view) != vk::Result::eSuccess) {
+			*view = nullptr; // UiKeep then has nothing to go by
+		}
+	}
 	return true;
 }
 
 bool Capture(vk::CommandBuffer command, const PrepareFrame& frame, const PrepareInputs& inputs, bool reset) {
-	if (!Active() || g_graphics == nullptr) {
+	// NVIDIA's code takes both by itself (Dlssg::Prepare); there only the motion vectors are kept, for UiKeep.
+	const bool with_depth = inputs.depth.image != VK_NULL_HANDLE;
+	if (Active() && !with_depth) {
 		return false;
 	}
-	if (inputs.depth.image == VK_NULL_HANDLE || inputs.motion.image == VK_NULL_HANDLE ||
-	    VkFormatToFfxSurfaceFormat(inputs.depth.format) == FFX_API_SURFACE_FORMAT_UNKNOWN ||
-	    VkFormatToFfxSurfaceFormat(inputs.motion.format) == FFX_API_SURFACE_FORMAT_UNKNOWN ||
-	    frame.width == 0 || frame.height == 0 || frame.width > inputs.depth.width ||
-	    frame.height > inputs.depth.height || frame.width > inputs.motion.width ||
-	    frame.height > inputs.motion.height) {
+	if (inputs.motion.image == VK_NULL_HANDLE ||
+	    VkFormatToFfxSurfaceFormat(inputs.motion.format) == FFX_API_SURFACE_FORMAT_UNKNOWN || frame.width == 0 ||
+	    frame.height == 0 || frame.width > inputs.motion.width || frame.height > inputs.motion.height ||
+	    (with_depth && (VkFormatToFfxSurfaceFormat(inputs.depth.format) == FFX_API_SURFACE_FORMAT_UNKNOWN ||
+	                    frame.width > inputs.depth.width || frame.height > inputs.depth.height))) {
 		return false;
 	}
 	std::scoped_lock lock(g_capture_mutex);
+	if (g_capture_graphics == nullptr) {
+		return false;
+	}
 	for (auto it = g_old_copies.begin(); it != g_old_copies.end();) {
-		if (--it->second != 0) {
+		if (--it->frames != 0) {
 			++it;
 			continue;
 		}
-		g_graphics->DeleteImage(*it->first);
+		g_capture_graphics->device.destroyImageView(it->view, nullptr);
+		g_capture_graphics->DeleteImage(*it->image);
 		it = g_old_copies.erase(it);
 	}
 	const uint64_t id   = g_captured_id + 1;
 	auto&          slot = g_captures[id % CAPTURES];
 	slot.id             = 0; // a frame that was never shown gives way
-	if (!EnsureCopyLocked(inputs.depth, slot.depth_copy) || !EnsureCopyLocked(inputs.motion, slot.motion_copy)) {
+	if ((with_depth && !EnsureCopyLocked(inputs.depth, slot.depth_copy)) ||
+	    !EnsureCopyLocked(inputs.motion, slot.motion_copy, &slot.motion_view)) {
 		return false;
 	}
-	slot.depth        = inputs.depth;
-	slot.depth.image  = static_cast<VkImage>(slot.depth_copy->image);
+	slot.depth = inputs.depth;
+	if (with_depth) {
+		slot.depth.image = static_cast<VkImage>(slot.depth_copy->image);
+	}
 	slot.motion       = inputs.motion;
 	slot.motion.image = static_cast<VkImage>(slot.motion_copy->image);
 
-	const std::array<const Image*, 2>      from {&inputs.depth, &inputs.motion};
-	const std::array<const Image*, 2>      to {&slot.depth, &slot.motion};
+	const uint32_t                         count = with_depth ? 2 : 1;
+	const std::array<const Image*, 2>      from {&inputs.motion, &inputs.depth};
+	const std::array<const Image*, 2>      to {&slot.motion, &slot.depth};
 	std::array<vk::ImageMemoryBarrier, 2> barriers {};
-	for (size_t i = 0; i < to.size(); i++) {
+	for (uint32_t i = 0; i < count; i++) {
 		auto& barrier               = barriers[i];
 		barrier.dstAccessMask       = vk::AccessFlagBits::eTransferWrite;
 		barrier.oldLayout           = vk::ImageLayout::eUndefined;
@@ -1024,11 +1075,10 @@ bool Capture(vk::CommandBuffer command, const PrepareFrame& frame, const Prepare
 		barrier.image               = vk::Image {to[i]->image};
 		barrier.subresourceRange    = vk::ImageSubresourceRange {CopyAspects(*to[i]), 0, 1, 0, 1};
 	}
-	// After the last present that read this copy (AMD's code reads it in compute).
+	// After the last present that read this copy (AMD's code and UiKeep read it in compute).
 	command.pipelineBarrier(vk::PipelineStageFlagBits::eComputeShader | vk::PipelineStageFlagBits::eTransfer,
-	                        vk::PipelineStageFlagBits::eTransfer, {}, 0, nullptr, 0, nullptr,
-	                        static_cast<uint32_t>(barriers.size()), barriers.data());
-	for (size_t i = 0; i < to.size(); i++) {
+	                        vk::PipelineStageFlagBits::eTransfer, {}, 0, nullptr, 0, nullptr, count, barriers.data());
+	for (uint32_t i = 0; i < count; i++) {
 		vk::ImageCopy region {};
 		region.srcSubresource.aspectMask =
 		    to[i]->depth ? vk::ImageAspectFlagBits::eDepth : vk::ImageAspectFlagBits::eColor;
@@ -1043,7 +1093,7 @@ bool Capture(vk::CommandBuffer command, const PrepareFrame& frame, const Prepare
 		barriers[i].newLayout     = vk::ImageLayout::eShaderReadOnlyOptimal;
 	}
 	command.pipelineBarrier(vk::PipelineStageFlagBits::eTransfer, vk::PipelineStageFlagBits::eComputeShader, {}, 0,
-	                        nullptr, 0, nullptr, static_cast<uint32_t>(barriers.size()), barriers.data());
+	                        nullptr, 0, nullptr, count, barriers.data());
 
 	const auto now = std::chrono::steady_clock::now();
 	const float raw_ms =
@@ -1089,12 +1139,26 @@ bool Capture(vk::CommandBuffer command, const PrepareFrame& frame, const Prepare
 }
 
 uint64_t EndFrame() {
-	if (!Active()) {
-		return 0;
-	}
 	std::scoped_lock lock(g_capture_mutex);
 	g_finished_id = g_captured_id;
 	return g_finished_id;
+}
+
+UiKeep::Motion ShownMotion(uint64_t capture_id) {
+	std::scoped_lock lock(g_capture_mutex);
+	const auto&      slot = g_captures[capture_id % CAPTURES];
+	if (capture_id == 0 || slot.id != capture_id || capture_id <= g_motion_shown_id) {
+		return {};
+	}
+	UiKeep::Motion motion;
+	motion.view       = slot.motion_view;
+	motion.width      = slot.frame.width;
+	motion.height     = slot.frame.height;
+	motion.scale[0]   = slot.frame.motion_scale[0];
+	motion.scale[1]   = slot.frame.motion_scale[1];
+	motion.step       = !slot.reset && slot.follows == g_motion_shown_id;
+	g_motion_shown_id = capture_id;
+	return motion;
 }
 
 void PrepareShown(vk::CommandBuffer command, uint64_t capture_id, vk::Rect2D target_rect, bool new_frame) {

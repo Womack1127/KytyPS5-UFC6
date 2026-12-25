@@ -442,6 +442,12 @@ add_gpu_blit_shader(gpu_video_out_overlay gpu_video_out_overlay.frag)
 add_gpu_blit_shader(gpu_imgui_hdr gpu_video_out_overlay.frag -DIMGUI_HDR=1)
 add_gpu_blit_shader(gpu_video_out_downscale gpu_video_out_downscale.frag)
 add_gpu_blit_shader(gpu_video_out_fxaa gpu_video_out_fxaa.frag)
+foreach(ui_keep_shader find.comp restore.comp layer.frag)
+	string(REGEX REPLACE "\\..*" "" ui_keep_name "ui_keep_${ui_keep_shader}")
+	add_gpu_blit_shader(${ui_keep_name} "ui_keep_${ui_keep_shader}")
+	add_custom_command(OUTPUT "${gpu_blit_generated_dir}/${ui_keep_name}_spv.h" APPEND
+	                   DEPENDS "${gpu_tiler_shader_dir}/ui_keep.inc")
+endforeach()
 list(APPEND kyty_emulator_src ${gpu_blit_shader_headers})
 
 list(APPEND kyty_emulator_src
