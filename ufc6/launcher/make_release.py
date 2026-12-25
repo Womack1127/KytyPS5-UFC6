@@ -62,6 +62,11 @@ The first launch prepares the game's shaders from your own game files (shader_ma
 it holds no game code) and builds the graphics pipelines as they come up, so it can stutter for a while.
 The picture stays correct. From the second launch on, everything comes from the cache and runs smoothly.
 
+IN THE GAME
+Esc opens a small menu over the game: back to the game, a few settings, and Quit game. Move the mouse and its
+button shows at the top right; on a controller, hold LB + RB and press Start. Quit game, Alt+F4 and the
+window's X all close the game cleanly, after a save that is being written. F2 shows the FPS, F11 is fullscreen.
+
 UPDATES
 From v1.3.2 on, the launcher checks GitHub for a newer release when it starts and shows what changed.
 Click Update (or the "Update to ..." button) and it downloads the new version, copies it over this folder and
@@ -89,7 +94,7 @@ FRAME GENERATION (optional, needs PS5 Pro mode and a 120 Hz+ screen)
 AMD FSR frame generation adds a generated frame between real ones, e.g. 60 real to 120 shown, on any
 graphics card (FSR 4 frame generation on Radeon RX 9000 with Windows 11, FSR 3.1 on other cards). AMD's
 runtime is included in the "fsr" folder. Turn on Settings > Graphics > Frame
-generation and pick "AMD FSR". Fast camera moves can show slight ghosting around the fight HUD.
+generation and pick "AMD FSR". Menus, HUD and text that stand still are kept out of the generated frames.
 
 NVIDIA FRAME GENERATION (optional, RTX 40/50; RTX 20/30 experimental with MFG Unlocker)
 NVIDIA DLSS frame generation runs through NVIDIA Streamline. NVIDIA's files are not included:
@@ -115,8 +120,8 @@ If your game is stuck at 30 FPS, try Settings > Graphics > Faster screen copy.
 {amd_note}
 PARSECTAGON ONLINE (overlay by thyaguster)
 The Parsectagon overlay is included: Casual, Ranked and Championship online lobbies, blood presets, rulesets
-and more. It is off until you turn on Settings > Game > Online mode (Parsectagon). Then press F10 in game
-(or hold LB + RB + Start). Its fight speed key is F12 here, because F2 is our fps overlay. "Online lobby" on the launcher's Home page opens
+and more. It is off until you turn on Settings > Game > Online mode (Parsectagon). Then press F10 in game.
+Its fight speed key is F12 here, because F2 is our fps overlay. "Online lobby" on the launcher's Home page opens
 parsectagon.cc. Source and license (GPL-2.0): https://github.com/thyaguster/ufc6-parsectagon-overlay
 
 CHEATS

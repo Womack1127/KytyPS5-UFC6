@@ -17,7 +17,7 @@
 
 /* The version of the public build: the sidebar, reports, the exe's details, and version.txt and the zip names of test
    builds. A tester version is "v<next release>-test<n>"; it counts as older than that release (LaunchVerNewer). */
-#define BRAND_VERSION       L"v1.3.7-test2"
+#define BRAND_VERSION       L"v1.3.7-test3"
 #define BRAND_VERSION_NUMS  1,3,7,0
 
 /* The mark: a tile cut by a slash, red corner left and blue corner right, with a white W (makeicon.py, ui.cpp Mark) */

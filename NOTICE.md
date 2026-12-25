@@ -9,7 +9,8 @@ licenses.
 ## By Womack1127
 
 - **Multi-thread rendering** and the other per-draw speedups, frame capture and replay, crash and freeze reports.
-- **NVIDIA DLSS frame generation and Reflex, AMD FSR frame generation**, the low latency mode, the faster screen copy.
+- **NVIDIA DLSS frame generation and Reflex, AMD FSR frame generation**, menus and HUD that stay sharp with either, the
+  low latency mode, the faster screen copy, the menu in the game.
 - **UFC 6 fixes** for crashes, freezes, pictures and older game versions, and the AMD fixes.
 - **The faster shaders** (`shaders` in a release, for NVIDIA and AMD) and the shader map.
 - **The launcher**: settings for each PC, updates, problem reports, controller options, cheats table and its tools.
@@ -20,7 +21,8 @@ covered by this list.
 
 ## By others
 
-- **KytyPS5** and its contributors: the emulator. **Kyty** by InoriRus (MIT, `LICENSES/Kyty-MIT.txt`): where it began.
+- **KytyPS5** and its contributors: the emulator; some of its later fixes, by nmzik and Senaxx, were brought over (each
+  names its commit in the code). **Kyty** by InoriRus (MIT, `LICENSES/Kyty-MIT.txt`): where it began.
 - **peepoxx**: the KytyPS5 fork this one starts from.
 - **PORTHEON** by XAndromedaXR (GPL-2.0): in the engine, most of the DLSS and AMD FSR upscaling code (`dlss.*`, `fsr.*`,
   parts of `renderPssr.cpp`), the second local player and some PS5 Pro mode fixes, from the PORTHEON 7.1 patch; in the

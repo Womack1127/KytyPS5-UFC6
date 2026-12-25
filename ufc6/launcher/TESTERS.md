@@ -1,26 +1,27 @@
 **This is an untested test version.** It passes our automatic checks, but nobody has played the game on this exact version yet. It may crash or run worse than v1.3.6. If you just want to play, stay on v1.3.6.
 
-Download the zip for your card: **UFC6-Kyty-v1.3.7-test2.zip** (NVIDIA) or **UFC6-Kyty-v1.3.7-test2-AMD.zip** (AMD).
+Download the zip for your card: **UFC6-Kyty-v1.3.7-test3.zip** (NVIDIA) or **UFC6-Kyty-v1.3.7-test3-AMD.zip** (AMD).
 
 **How to try it**
 1. Extract it into a new folder. Do not copy it over your normal one.
 2. Copy the `_SaveData` folder from your normal folder into the new one, so your real saves stay safe.
 3. Start `UFC6-Launcher.exe` and play a few fights. The first start builds the shaders again and can stutter.
 
-**From test 1:** please download this one yourself. After that, the launcher offers newer test versions when you start it.
+**From test 2:** the launcher offers this one when you start it. **From test 1:** please download it yourself.
 
-**New since test 1**
-- **AMD FSR frame generation:** it crashed at the start on a player's RX 6700 XT. With this fix, the game runs for them with frame generation on.
-- **Frame generation, shaking picture:** the made-up frames used the motion of the wrong frame, or were missing. In our test, 5 of 7 were in the wrong place and one was missing; now all are where they belong. **Please tell us how it looks for you.**
-- **Copies of the game without `param.json`:** the engine and the launcher now recognize UFC 6 by its `eboot.bin`. Without that file, the shader cache was not kept and saves went into a folder called "UNKNOWN". Home tells you when the file is missing. If the game still crashes, copy the whole `sce_sys` folder from your game dump next to `eboot.bin`.
-- **Wrong game folder:** the launcher now says so when you pick UFC 5 or another game.
-- **What's new** in the launcher's update window was empty for long release notes.
+**New since test 2**
+- **Frame generation, menus and text:** the made-up frames dragged menus, HUD and text along with the picture behind them, on AMD's code for certain. Anything that stands still now stays out of the made-up frames, with AMD FSR and with NVIDIA. In our test, letters were off by 87 to 110 of 255 brightness steps before, and by 0 to 6 now. A menu that slides or fades can still smear until it stands still. **Please tell us how menus look for you.** If something looks wrong, put `KYTY_FRAMEGEN_KEEP_UI=0` into a file called `launcher-env.txt` next to the launcher, and tell us whether that helps.
+- **A menu in the game with Quit game:** press **Esc**, click the button that shows when you move the mouse, or hold LB + RB and press Start on a controller.
+- **Clean exit:** Quit game, Alt+F4 and the window's X wait for a save that is being written. The log no longer ends with "Unhandled host exception" after a normal exit.
+- **Fixes from the original KytyPS5** (by nmzik and Senaxx): two for calls that could end the game or return a wrong answer (sound, voice chat, fonts, clock), five for pictures that could show old or wrong contents. If something looks wrong that was fine in test 2, try `KYTY_PICTURE_FIXES=0` in `launcher-env.txt`.
 
 **Known problems**
-- With AMD FSR frame generation on, menu text can look smeared while the picture behind it moves. If it bothers you, turn *Frame generation* off.
 - Radeon RX 5000 cards: one RX 5500 XT still crashed on test 1. If you have such a card, please send a report with the log.
 
-**New since v1.3.6 (already in test 1)**
+**New since v1.3.6 (already in test 2)**
+- **AMD FSR frame generation:** it crashed at the start on a player's RX 6700 XT. With this fix, the game runs for them with frame generation on.
+- **Frame generation, shaking picture:** the made-up frames used the motion of the wrong frame, or were missing. In our test, 5 of 7 were in the wrong place and one was missing; now all are where they belong.
+- **Copies of the game without `param.json`** are recognized by their `eboot.bin`, and the launcher says so when you pick UFC 5 or another game.
 - **Freezes with Multi-thread rendering:** the two drawing threads could wait for each other forever. The game then stood still, or closed after about 20 seconds. Now neither waits for the other without a way out. If the second thread still gets stuck, the game should go on without it after about 3 seconds.
 - **Game threads:** signals between the game's threads could get lost, which can freeze a game. In our test the old code missed 295 of 300, the new code none.
 - **Math like the PS5:** the game now runs its math in the console's faster mode.
