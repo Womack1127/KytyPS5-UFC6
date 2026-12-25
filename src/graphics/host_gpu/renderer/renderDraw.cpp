@@ -23,6 +23,7 @@
 #include "graphics/guest_gpu/tile.h"
 #include "graphics/host_gpu/graphicContext.h"
 #include "graphics/host_gpu/renderer/colorRenderTarget.h"
+#include "graphics/host_gpu/renderer/crowd.h"
 #include "graphics/host_gpu/renderer/debug.h"
 #include "graphics/host_gpu/renderer/depthRenderTarget.h"
 #include "graphics/host_gpu/handleRegistry.h"
@@ -4139,6 +4140,12 @@ bool RenderExecutor::PrepareDrawRenderState(CommandBuffer& buffer, const DrawCal
 	    [[unlikely]] {
 		return false;
 	}
+	const auto& depth_control = buffer.GetRegisters().GetDepthControl();
+	if (Crowd::Skip(state.VertexInfo(0).stage.program->shader_hash,
+	                state.ps_active ? state.PsInputInfo().stage.program->shader_hash : 0,
+	                depth_control.z_enable && depth_control.z_write_enable)) [[unlikely]] {
+		return false;
+	}
 	uint32_t mrt_mask = 0;
 	if (state.ps_active) {
 		for (const auto& output: state.PsInputInfo().stage.program->info.outputs) {
@@ -4466,7 +4473,8 @@ static void LogDrawStateIfNeeded(const CommandBuffer& buffer, const DrawCallInfo
 }
 
 static void EmitDrawPrimitives(const HW::UserConfig& ucfg, vk::CommandBuffer vk_buffer,
-                               const DrawCallInfo& draw, const DrawEmitInfo& emit) {
+                               const DrawCallInfo& draw, const DrawEmitInfo& emit, uint64_t vertex_hash) {
+	const uint32_t instances = Crowd::Instances(vertex_hash, draw.instance_count);
 	switch (ucfg.GetPrimType()) {
 		case Prospero::PrimitiveType::kPointList:
 		case Prospero::PrimitiveType::kLineList:
@@ -4479,10 +4487,10 @@ static void EmitDrawPrimitives(const HW::UserConfig& ucfg, vk::CommandBuffer vk_
 		case Prospero::PrimitiveType::kRectListLegacy:
 		case Prospero::PrimitiveType::kPatch:
 			if (draw.IsIndexed()) {
-				vk_buffer.drawIndexed(draw.index_count, draw.instance_count, 0, emit.vertex_offset,
+				vk_buffer.drawIndexed(draw.index_count, instances, 0, emit.vertex_offset,
 				                      emit.first_instance);
 			} else {
-				vk_buffer.draw(draw.index_count, draw.instance_count, emit.first_vertex,
+				vk_buffer.draw(draw.index_count, instances, emit.first_vertex,
 				               emit.first_instance);
 			}
 			break;
@@ -4490,10 +4498,10 @@ static void EmitDrawPrimitives(const HW::UserConfig& ucfg, vk::CommandBuffer vk_
 			EXIT_NOT_IMPLEMENTED((draw.index_count & 0x3u) != 0);
 			for (uint32_t i = 0; i < draw.index_count; i += 4) {
 				if (draw.IsIndexed()) {
-					vk_buffer.drawIndexed(4, draw.instance_count, i, emit.vertex_offset,
+					vk_buffer.drawIndexed(4, instances, i, emit.vertex_offset,
 					                      emit.first_instance);
 				} else {
-					vk_buffer.draw(4, draw.instance_count, i + emit.first_vertex,
+					vk_buffer.draw(4, instances, i + emit.first_vertex,
 					               emit.first_instance);
 				}
 			}
@@ -5916,7 +5924,7 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
 					vk_buffer.bindPipeline(vk::PipelineBindPoint::eGraphics, pipeline.pipeline);
 					recorded_state.pipeline = pipeline.pipeline;
 				}
-				EmitDrawPrimitives(ucfg, vk_buffer, draw, emit);
+				EmitDrawPrimitives(ucfg, vk_buffer, draw, emit, state.VertexInfo(0).stage.program->shader_hash);
 				Common::DebugCounters::Add(Common::DebugCounters::Counter::Draws);
 				Common::DebugCounters::Add(Common::DebugCounters::Counter::DrawInstances,
 				                           draw.instance_count);
@@ -6985,7 +6993,7 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
 			vk_buffer.drawIndexedIndirect(records.Handle(), gpu_output + MeshIndirectArgs::RecordOffset, 1,
 			                              sizeof(vk::DrawIndexedIndirectCommand));
 		} else {
-			EmitDrawPrimitives(ucfg, vk_buffer, draw, emit);
+			EmitDrawPrimitives(ucfg, vk_buffer, draw, emit, state.VertexInfo(0).stage.program->shader_hash);
 		}
 	}
 	Common::DebugCounters::Add(Common::DebugCounters::Counter::Draws);

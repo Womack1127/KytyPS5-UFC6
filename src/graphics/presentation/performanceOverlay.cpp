@@ -12,6 +12,7 @@
 #include "graphics/frameCapture.h"
 #include "graphics/host_gpu/graphicContext.h"
 #include "graphics/host_gpu/renderer/cache/dirtyRefresh.h"
+#include "graphics/host_gpu/renderer/crowd.h"
 #include "graphics/host_gpu/renderer/debug.h"
 #include "graphics/host_gpu/renderer/dlss.h"
 #include "imgui.h"
@@ -656,6 +657,7 @@ const char* PresentModeName(vk::PresentModeKHR mode) {
 		case vk::PresentModeKHR::eFifo: return "FIFO";
 		case vk::PresentModeKHR::eMailbox: return "Mailbox";
 		case vk::PresentModeKHR::eImmediate: return "Immediate";
+		case vk::PresentModeKHR::eFifoLatestReady: return "FIFO latest";
 		default: return "?";
 	}
 }
@@ -1040,7 +1042,7 @@ void DrawMemoryAndIo(const Snapshot& shown) {
 namespace {
 
 // The menu's rows (Esc or F9, LB+RB+Start on the pad, or the mouse); a row shows only where it does something.
-enum class MenuRow { Resume, Resolution, DlssPreset, Haze, Panel, TcBatch, ImageRefresh, Timestamp, Capture, FrameCapture, Quit };
+enum class MenuRow { Resume, Resolution, DlssPreset, Crowd, Haze, Panel, TcBatch, ImageRefresh, Timestamp, Capture, FrameCapture, Quit };
 
 std::atomic<bool>    g_menu_open {false};
 std::atomic<bool>    g_menu_all {false}; // F9: also the rows that are for tests only
@@ -1102,6 +1104,9 @@ std::vector<MenuRow> MenuRows() {
 	}
 	if (Dlss::Capabilities() != nullptr) {
 		rows.push_back(MenuRow::DlssPreset);
+	}
+	if (Crowd::Seen()) {
+		rows.push_back(MenuRow::Crowd);
 	}
 	rows.push_back(MenuRow::Haze);
 	rows.push_back(MenuRow::Panel);
@@ -1165,6 +1170,11 @@ void ChangeRow(MenuRow row, int delta) {
 			break;
 		}
 		case MenuRow::TcBatch: SetThreadCountBatchMenuOn(!ThreadCountBatchMenuOn()); break;
+		case MenuRow::Crowd:
+			Crowd::SetReduced(!Crowd::Reduced());
+			std::printf("menu: crowd %s\n", Crowd::Reduced() ? "reduced" : "full");
+			std::fflush(stdout);
+			break;
 		case MenuRow::Haze:
 			SetDebugHazeHidden(!DebugHazeHidden());
 			std::printf("menu: arena haze %s\n", DebugHazeHidden() ? "off" : "on");
@@ -1348,6 +1358,10 @@ void DrawDebugMenu(vk::Extent2D extent) {
 					case MenuRow::TcBatch:
 						label = "Thread-count batch";
 						value = ThreadCountBatchMenuOn() ? "On" : "Off";
+						break;
+					case MenuRow::Crowd:
+						label = "Crowd";
+						value = Crowd::Reduced() ? "Reduced (test)" : "Full";
 						break;
 					case MenuRow::Haze:
 						label = "Arena haze";
