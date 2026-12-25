@@ -1517,6 +1517,15 @@ int LaunchVerNewer(const wchar_t *a, const wchar_t *b)
     return 0;
 }
 
+/* The log ends while the video driver made the graphics device for DLSS: the driver ended the game (report #41). */
+static int DiedStartingDlss(const char *log)
+{
+    static const char START[] = "DLSS: asking the video driver";
+    const char *last = NULL;
+    for (const char *p = log; (p = strstr(p, START)) != NULL; p += sizeof START - 1) last = p;
+    return last && !strstr(last, "DLSS: graphics device ready") && !strstr(last, "vkCreateDevice failed");
+}
+
 /* The causes players can do something about. Only the engine's last error counts: a warning far up in a long log is not
    why the game ended. */
 void LaunchCrashReason(const char *log, wchar_t *out, int cap)
@@ -1541,6 +1550,9 @@ void LaunchCrashReason(const char *log, wchar_t *out, int cap)
         _snwprintf(out, cap, L"The graphics driver stopped answering. Update the driver and undo any overclock. If it keeps happening, please report it.");
     } else if (strstr(from, "Failed to apply game cheat") || strstr(from, "Failed to apply pending game cheat")) {
         _snwprintf(out, cap, L"A cheat or patch does not fit your game version. Turn the cheats off and start again.");
+    } else if (DiedStartingDlss(log)) {
+        _snwprintf(out, cap, L"The NVIDIA driver closed the game while it started DLSS. Choose PS5 Pro + FSR or Off under "
+                   L"Settings > Graphics. With 16 GB of RAM or less, a larger Windows paging file may help too.");
     } else if (strstr(log, "fork-draws: the ") && strstr(log, " does not come back")) {   /* in play or at the end */
         _snwprintf(out, cap, L"Multi-thread rendering got stuck. Please report it with the log, and turn Multi-thread rendering off "
                    L"under Settings until then.");
@@ -2376,6 +2388,9 @@ int LaunchSelfTest(void)
             /* a retried allocation long before the end is not the cause, nor is anything in a log that ends without an error */
             LaunchCrashReason("vk::Result::eErrorOutOfDeviceMemory, retrying\n--- Error ---\nNot implemented (x)\n", w, 240); if (w[0]) return 9065;
             LaunchCrashReason("", w, 240); if (w[0]) return 9065;
+            LaunchCrashReason("DLSS: asking the video driver for the graphics device; 1.0 of 20.0 GB left\n", w, 240);
+            if (!wcsstr(w, L"started DLSS") || !wcsstr(w, L"help too.")) return 9069;   /* whole, not cut */
+            LaunchCrashReason("DLSS: asking the video driver for the graphics device\nDLSS: graphics device ready\nx\n", w, 240); if (w[0]) return 9069;
             LaunchCrashReason("fork-draws: the second drawing thread does not come back (x)\nfps\n--- Error ---\nNot implemented (x)\n", w, 240);
             if (!wcsstr(w, L"Multi-thread rendering off")) return 9064;
             LaunchCrashReason("fork-draws: forks=1 dropped-forks=0\n--- Error ---\nNot implemented (x)\n", w, 240); if (w[0]) return 9065;

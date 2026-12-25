@@ -16,6 +16,7 @@ Download the zip for your card: **UFC6-Kyty-v1.3.7-test3.zip** (NVIDIA) or **UFC
 - **Fixes from the original KytyPS5** (by nmzik and Senaxx): two for calls that could end the game or return a wrong answer (sound, voice chat, fonts, clock), five for pictures that could show old or wrong contents. If something looks wrong that was fine in test 2, try `KYTY_PICTURE_FIXES=0` in `launcher-env.txt`.
 
 **Known problems**
+- NVIDIA: on one RTX 5060 with v1.3.6, the game closed while the video driver started DLSS. We don't know the cause yet. If that happens to you, choose PS5 Pro + FSR or Off, and send the log: it now says how much memory was left.
 - Radeon RX 5000 cards: one RX 5500 XT still crashed on test 1. If you have such a card, please send a report with the log.
 
 **New since v1.3.6 (already in test 2)**

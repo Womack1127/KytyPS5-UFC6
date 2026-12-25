@@ -1470,8 +1470,11 @@ static vk::Device VulkanCreateDevice(GraphicContext& graphics, vk::SurfaceKHR su
 
 	vk::Device device = nullptr;
 
+	Dlss::NoteDeviceStart();
 	auto result = physical_device.createDevice(&create_info, nullptr, &device);
-	if (result != vk::Result::eSuccess) {
+	if (result == vk::Result::eSuccess) {
+		Dlss::NoteDeviceReady();
+	} else {
 		LOGF("vkCreateDevice failed: %s\n", vk::to_string(result).c_str());
 		std::printf("vkCreateDevice failed: %s; extensions:", vk::to_string(result).c_str());
 		for (const char* extension: device_extensions) {

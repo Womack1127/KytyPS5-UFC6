@@ -142,7 +142,40 @@ bool Bind(Function& function, const char* name) {
 	return function != nullptr;
 }
 
+bool Wanted() {
+	const char* folder = KYTY_GETENV("KYTY_DLSS_DIR");
+	return folder != nullptr && folder[0] != 0;
+}
+
 } // namespace
+
+void NoteDeviceStart() {
+	if (!Wanted()) {
+		return;
+	}
+	std::printf("DLSS: asking the video driver for the graphics device");
+#ifdef _WIN32
+	MEMORYSTATUSEX memory {};
+	memory.dwLength = sizeof(memory);
+	if (GlobalMemoryStatusEx(&memory) != 0) {
+		constexpr double GB = 1024.0 * 1024.0 * 1024.0;
+		std::printf("; %.1f of %.1f GB left for programs (RAM and paging file), %.1f of %.1f GB RAM free",
+		            static_cast<double>(memory.ullAvailPageFile) / GB,
+		            static_cast<double>(memory.ullTotalPageFile) / GB,
+		            static_cast<double>(memory.ullAvailPhys) / GB,
+		            static_cast<double>(memory.ullTotalPhys) / GB);
+	}
+#endif
+	std::printf("\n");
+	std::fflush(stdout);
+}
+
+void NoteDeviceReady() {
+	if (Wanted()) {
+		std::printf("DLSS: graphics device ready\n");
+		std::fflush(stdout);
+	}
+}
 
 // KYTY_DLSS_PROBE=1 (a test): a bare instance and device with VK_NVX_binary_import, made and
 // destroyed at the point named by tag. Tells at which step of the start the driver begins to

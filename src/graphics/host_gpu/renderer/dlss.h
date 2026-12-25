@@ -102,6 +102,12 @@ struct Creation {
 
 // KYTY_DLSS_PROBE=1: a test device with DLSS's extension, made and destroyed at the named point.
 void Probe(const char* tag);
+
+// The driver can end the program while it makes the graphics device with what DLSS needs (report #41: the log
+// stopped there). Says in the log that this begins, with the memory that is left, and that it went well. The
+// launcher reads both lines.
+void NoteDeviceStart();
+void NoteDeviceReady();
 // Loads the driver's NGX library when KYTY_DLSS_DIR is set. Call before the instance.
 void Load();
 // Adds the instance or device extensions DLSS needs that `available` has.
