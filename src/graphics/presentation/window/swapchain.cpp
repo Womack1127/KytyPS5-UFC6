@@ -979,9 +979,11 @@ void Swapchain::Create() {
 	create_info.compositeAlpha   = composite;
 	switch (Config::GetPresentMode()) {
 		case Config::PresentMode::Mailbox:
-			// Tears on AMD's proprietary driver (RX 6700 XT, 26.11.2, player report), where Fifo does not.
-			create_info.presentMode = Portability::IsAmdProprietary() ? vk::PresentModeKHR::eFifo
-			                                                          : vk::PresentModeKHR::eMailbox;
+			// Tears on AMD's proprietary driver (RX 6700 XT, 26.11.2, player report), where Fifo does not. Its newer
+			// versions have a mode that does the same without tearing (vulkanWindow.cpp, LatestReadyExtension).
+			create_info.presentMode = graphics.fifo_latest_ready_enabled ? vk::PresentModeKHR::eFifoLatestReady
+			                          : Portability::IsAmdProprietary()  ? vk::PresentModeKHR::eFifo
+			                                                             : vk::PresentModeKHR::eMailbox;
 			break;
 		case Config::PresentMode::Immediate:
 			create_info.presentMode = vk::PresentModeKHR::eImmediate;
@@ -1019,6 +1021,9 @@ void Swapchain::Create() {
 		}
 		m_fg_active = FrameGen::CreateSwapchain(create_info, m_hdr_active, display_refresh_hz,
 		                                        m_handle, m_images);
+		if (!m_fg_active) {
+			ShowOffNotice(SwitchedOff::FrameGeneration);
+		}
 	}
 	if (!m_fg_active && !m_dlssg_active) {
 		RequireVulkanSuccess(graphics.device.createSwapchainKHR(&create_info, nullptr, &m_handle),

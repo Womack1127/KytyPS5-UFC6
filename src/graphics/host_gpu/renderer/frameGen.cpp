@@ -6,10 +6,11 @@
 #include "common/switches.h"
 #include "common/threads.h"
 #include "graphics/host_gpu/graphicContext.h"
-#include "graphics/host_gpu/portability.h"
 #include "graphics/host_gpu/renderer/debug.h"
+#include "graphics/host_gpu/renderer/ffxGuard.h"
 #include "graphics/host_gpu/renderer/fsr.h"
 #include "graphics/host_gpu/renderer/uiKeep.h"
+#include "graphics/presentation/systemOverlay.h"
 
 #include <algorithm>
 #include <array>
@@ -22,6 +23,7 @@
 #include <cstring>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -71,6 +73,7 @@ HMODULE g_module = nullptr;
 #else
 void* g_module = nullptr;
 #endif
+FfxGuard g_guard {"FG", [] { ShowOffNotice(SwitchedOff::FrameGeneration); }};
 
 Api                     g_api {};
 std::atomic_bool        g_active {false};
@@ -337,7 +340,7 @@ ffxReturnCode_t FrameGenDispatchCallback(ffxDispatchDescFrameGeneration* params,
 	if (params->reset) {
 		g_stat_resets++;
 	}
-	const ffxReturnCode_t result = g_api.dispatch(&g_fg_ctx, &params->header);
+	const ffxReturnCode_t result = g_guard("dispatch", g_api.dispatch, &g_fg_ctx, &params->header);
 	if (result == FFX_API_RETURN_OK) {
 		g_stat_generated += params->numGeneratedFrames;
 		// The game's menus and HUD, which AMD's code moved along with the scene behind them (uiKeep.h). It leaves
@@ -364,7 +367,7 @@ void WaitForSwapchainPresentsLocked() {
 		return;
 	}
 	ffx::DispatchDescFrameGenerationSwapChainWaitForPresentsVK wait {};
-	(void)g_api.dispatch(&g_swapchain_ctx, &wait.header);
+	(void)g_guard("dispatch", g_api.dispatch, &g_swapchain_ctx, &wait.header);
 }
 
 void ConfigureFgLocked(bool enable, uint64_t frame_id) {
@@ -386,7 +389,7 @@ void ConfigureFgLocked(bool enable, uint64_t frame_id) {
 	cfg.onlyPresentGenerated               = false;
 	cfg.generationRect                     = g_generation_rect;
 	cfg.frameID                            = frame_id;
-	const auto result                      = g_api.configure(&g_fg_ctx, &cfg.header);
+	const auto result                      = g_guard("configure", g_api.configure, &g_fg_ctx, &cfg.header);
 	if (result != FFX_API_RETURN_OK) {
 		static uint32_t warned = 0;
 		if (warned++ < 4) {
@@ -406,7 +409,7 @@ void DestroyRetiredLocked(bool all) {
 			continue;
 		}
 		if (g_api.destroy != nullptr) {
-			(void)g_api.destroy(&it->first, nullptr);
+			(void)g_guard("destroy", g_api.destroy, &it->first, nullptr);
 		}
 		it = g_fg_retired.erase(it);
 	}
@@ -426,7 +429,7 @@ void DestroyFgContextLocked(bool retire = false) {
 		std::fflush(stdout);
 		g_fg_retired.emplace_back(g_fg_ctx, FG_RETIRE_FRAMES);
 	} else if (g_api.destroy != nullptr) {
-		(void)g_api.destroy(&g_fg_ctx, nullptr);
+		(void)g_guard("destroy", g_api.destroy, &g_fg_ctx, nullptr);
 	}
 	g_fg_ctx           = nullptr;
 	g_fg_width         = 0;
@@ -478,7 +481,10 @@ bool EnsureFgContextLocked(const PrepareFrame& frame) {
 	fg_desc.header.pNext = &backend.header;
 	backend.header.pNext = nullptr;
 
-	const auto result = g_api.create(&g_fg_ctx, &fg_desc.header, nullptr);
+	std::printf("FG: creating %ux%u (max render %ux%u)\n", g_swapchain_width, g_swapchain_height, need_render_w,
+	            need_render_h);
+	std::fflush(stdout);
+	const auto result = g_guard("create", g_api.create, &g_fg_ctx, &fg_desc.header, nullptr);
 	if (result != FFX_API_RETURN_OK || g_fg_ctx == nullptr) {
 		std::printf("WARNING: FG: creating frame generation context (%ux%u, max render %ux%u, "
 		            "format %u) failed (%u)\n",
@@ -501,7 +507,7 @@ bool EnsureFgContextLocked(const PrepareFrame& frame) {
 	ffxQueryGetProviderVersion provider {};
 	provider.header.type = FFX_API_QUERY_DESC_TYPE_GET_PROVIDER_VERSION;
 	const char*                  ver = "3.1";
-	if (g_api.query(&g_fg_ctx, &provider.header) == FFX_API_RETURN_OK &&
+	if (g_guard("query", g_api.query, &g_fg_ctx, &provider.header) == FFX_API_RETURN_OK &&
 	    provider.versionName != nullptr) {
 		ver = provider.versionName;
 	}
@@ -513,7 +519,7 @@ bool EnsureFgContextLocked(const PrepareFrame& frame) {
 
 void Unload() {
 #ifdef _WIN32
-	if (g_module != nullptr) {
+	if (g_module != nullptr && !g_guard.Crashed()) {
 		FreeLibrary(g_module);
 	}
 #endif
@@ -672,13 +678,15 @@ void Init(GraphicContext& graphics, PFN_vkGetDeviceProcAddr get_device_proc_addr
 		ffx::ConfigureDescGlobalDebug1 debug {};
 		debug.fpMessage  = &Message;
 		debug.debugLevel = FFX_API_CONFIGURE_GLOBALDEBUG_LEVEL_VERBOSE;
-		if (const auto result = g_api.configure(nullptr, &debug.header);
+		if (const auto result = g_guard("configure", g_api.configure, nullptr, &debug.header);
 		    result != FFX_API_RETURN_OK) {
 			std::printf("FG: global debug callback not taken (%u)\n", static_cast<uint32_t>(result));
 			std::fflush(stdout);
 		}
 	}
 
+	std::printf("FG: starting AMD's frame generation\n");
+	const Common::FaultGuard::Watch watch("FG start");
 	// Verify the runtime provides frame generation on this device.
 	uint64_t               count = 0;
 	ffx::QueryDescGetVersions versions {};
@@ -687,12 +695,14 @@ void Init(GraphicContext& graphics, PFN_vkGetDeviceProcAddr get_device_proc_addr
 	VkDeviceContext device_context {g_vk_device, g_vk_physical_device, g_vk_get_device_proc};
 	versions.device         = &device_context;
 	versions.outputCount    = &count;
-	const auto result       = g_api.query(nullptr, &versions.header);
+	const auto result       = g_guard("query", g_api.query, nullptr, &versions.header);
 	if (result != FFX_API_RETURN_OK || count == 0) {
 		NotLoaded("AMD's runtime offers no frame generation provider (" + std::to_string(result) + ")");
 		Unload();
 		return;
 	}
+	std::printf("FG: ready\n");
+	std::fflush(stdout);
 	g_active.store(true, std::memory_order_release);
 }
 
@@ -735,13 +745,13 @@ void ReleaseCaptures() {
 }
 
 bool Active() {
-	return g_active.load(std::memory_order_acquire);
+	return g_active.load(std::memory_order_acquire) && !g_guard.Crashed();
 }
 
 bool SeparateOverlay() {
 	static const bool separate = [] {
 		const char* text = KYTY_GETENV("KYTY_FRAMEGEN_UI");
-		return text != nullptr && text[0] != 0 ? text[0] != '0' : !Portability::IsAmdProprietary();
+		return text != nullptr && text[0] == '1';
 	}();
 	return separate;
 }
@@ -754,6 +764,14 @@ bool CreateSwapchain(const vk::SwapchainCreateInfoKHR& create_info, bool hdr_act
 		return false;
 	}
 	DestroySwapchain();
+	std::printf("FG: making AMD's frame-generation swapchain\n");
+	std::fflush(stdout);
+	// Only the first one is made before the game runs (see FaultGuard::Watch).
+	static std::atomic_flag                          first = ATOMIC_FLAG_INIT;
+	std::optional<const Common::FaultGuard::Watch> watch;
+	if (!first.test_and_set()) {
+		watch.emplace("FG start");
+	}
 
 	// AMD's FrameInterpolationSwapChainVK caps gameBufferCount at 6
 	// (FrameInterpolationSwapchainVK.h:47, FrameInterpolationSwapchainVK.cpp:1655).
@@ -782,7 +800,7 @@ bool CreateSwapchain(const vk::SwapchainCreateInfoKHR& create_info, bool hdr_act
 	desc.imageAcquireQueue.familyIndex = g_acquire_family;
 	desc.imageAcquireQueue.submitFunc  = nullptr;
 
-	auto result = g_api.create(&g_swapchain_ctx, &desc.header, nullptr);
+	auto result = g_guard("create", g_api.create, &g_swapchain_ctx, &desc.header, nullptr);
 	if (result != FFX_API_RETURN_OK || g_swapchain_ctx == nullptr || swapchain == VK_NULL_HANDLE) {
 		std::printf("FG: not loaded: creating AMD frame-generation swapchain failed (%u)\n",
 		            static_cast<uint32_t>(result));
@@ -792,13 +810,13 @@ bool CreateSwapchain(const vk::SwapchainCreateInfoKHR& create_info, bool hdr_act
 	}
 
 	ffx::QueryDescSwapchainReplacementFunctionsVK fns {};
-	result = g_api.query(&g_swapchain_ctx, &fns.header);
+	result = g_guard("query", g_api.query, &g_swapchain_ctx, &fns.header);
 	if (result != FFX_API_RETURN_OK || fns.pOutGetSwapchainImagesKHR == nullptr ||
 	    fns.pOutAcquireNextImageKHR == nullptr || fns.pOutQueuePresentKHR == nullptr) {
 		std::printf("FG: not loaded: querying AMD swapchain replacement functions failed (%u)\n",
 		            static_cast<uint32_t>(result));
 		std::fflush(stdout);
-		(void)g_api.destroy(&g_swapchain_ctx, nullptr);
+		(void)g_guard("destroy", g_api.destroy, &g_swapchain_ctx, nullptr);
 		g_swapchain_ctx = nullptr;
 		return false;
 	}
@@ -813,28 +831,28 @@ bool CreateSwapchain(const vk::SwapchainCreateInfoKHR& create_info, bool hdr_act
 
 	uint32_t image_count = 0;
 	VkResult vk_res =
-	    g_swapchain_fns.get_images(g_vk_device, swapchain, &image_count, nullptr);
+	    g_guard("get_images", g_swapchain_fns.get_images, g_vk_device, swapchain, &image_count, nullptr);
 	if (vk_res != VK_SUCCESS || image_count == 0) {
 		std::printf("FG: not loaded: vkGetSwapchainImagesFFX count failed (%d)\n",
 		            static_cast<int>(vk_res));
 		std::fflush(stdout);
-		(void)g_api.destroy(&g_swapchain_ctx, nullptr);
+		(void)g_guard("destroy", g_api.destroy, &g_swapchain_ctx, nullptr);
 		if (g_swapchain_fns.destroy != nullptr) {
-			g_swapchain_fns.destroy(g_vk_device, swapchain, nullptr, nullptr);
+			g_guard("destroy", g_swapchain_fns.destroy, g_vk_device, swapchain, nullptr, nullptr);
 		}
 		g_swapchain_ctx = nullptr;
 		g_swapchain_fns = {};
 		return false;
 	}
 	std::vector<VkImage> raw_images(image_count, VK_NULL_HANDLE);
-	vk_res = g_swapchain_fns.get_images(g_vk_device, swapchain, &image_count, raw_images.data());
+	vk_res = g_guard("get_images", g_swapchain_fns.get_images, g_vk_device, swapchain, &image_count, raw_images.data());
 	if (vk_res != VK_SUCCESS) {
 		std::printf("FG: not loaded: vkGetSwapchainImagesFFX failed (%d)\n",
 		            static_cast<int>(vk_res));
 		std::fflush(stdout);
-		(void)g_api.destroy(&g_swapchain_ctx, nullptr);
+		(void)g_guard("destroy", g_api.destroy, &g_swapchain_ctx, nullptr);
 		if (g_swapchain_fns.destroy != nullptr) {
-			g_swapchain_fns.destroy(g_vk_device, swapchain, nullptr, nullptr);
+			g_guard("destroy", g_swapchain_fns.destroy, g_vk_device, swapchain, nullptr, nullptr);
 		}
 		g_swapchain_ctx = nullptr;
 		g_swapchain_fns = {};
@@ -886,16 +904,16 @@ void DestroySwapchain() {
 		ffx::ConfigureDescFrameGenerationSwapChainRegisterUiResourceVK ui_clear {};
 		ui_clear.uiResource = {};
 		ui_clear.flags      = 0;
-		(void)g_api.configure(&g_swapchain_ctx, &ui_clear.header);
+		(void)g_guard("configure", g_api.configure, &g_swapchain_ctx, &ui_clear.header);
 	}
 	WaitForSwapchainPresentsLocked();
 	if (g_swapchain_ctx != nullptr && g_api.destroy != nullptr) {
-		(void)g_api.destroy(&g_swapchain_ctx, nullptr);
+		(void)g_guard("destroy", g_api.destroy, &g_swapchain_ctx, nullptr);
 	}
 	// SDK 2.4.0: the swapchain outlives its context and is destroyed through AMD's replacement
 	// function afterwards (frame-interpolation-swap-chain.md:393-420).
 	if (g_swapchain_handle != VK_NULL_HANDLE && g_swapchain_fns.destroy != nullptr) {
-		g_swapchain_fns.destroy(g_vk_device, g_swapchain_handle, nullptr, nullptr);
+		g_guard("destroy", g_swapchain_fns.destroy, g_vk_device, g_swapchain_handle, nullptr, nullptr);
 	}
 	g_swapchain_ctx    = nullptr;
 	g_swapchain_handle = VK_NULL_HANDLE;
@@ -941,7 +959,7 @@ vk::Result Present(vk::SwapchainKHR swapchain, uint32_t image_index, vk::Semapho
 			ui_cfg.uiResource = {};
 			ui_cfg.flags      = 0;
 		}
-		(void)g_api.configure(&g_swapchain_ctx, &ui_cfg.header);
+		(void)g_guard("configure", g_api.configure, &g_swapchain_ctx, &ui_cfg.header);
 	}
 
 	// Menus, loading screens, or PresentLastFrame() while paused: no motion data goes with this present. Switch
@@ -1223,7 +1241,7 @@ void PrepareShown(vk::CommandBuffer command, uint64_t capture_id, vk::Rect2D tar
 	prepare.motionVectors = MakeResource(slot.motion, FFX_API_RESOURCE_STATE_COMPUTE_READ,
 	                                     FFX_API_RESOURCE_USAGE_READ_ONLY);
 
-	const auto result = g_api.dispatch(&g_fg_ctx, &prepare.header);
+	const auto result = g_guard("dispatch", g_api.dispatch, &g_fg_ctx, &prepare.header);
 	if (result != FFX_API_RETURN_OK) {
 		static uint32_t warned = 0;
 		if (warned++ < 4) {

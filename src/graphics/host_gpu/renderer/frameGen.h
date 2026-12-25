@@ -20,9 +20,8 @@ struct GraphicContext;
 // swapchain path runs untouched.
 //
 // Works on any GPU (AMD, NVIDIA, Intel) and with any PS5 Pro upscaler route (DLSS, FSR 3.1/4, or
-// linear fallback). Uses AMD's proxy FrameInterpolationSwapChainVK and registers our VideoOut
-// overlay layer + SystemOverlay as a double-buffered premultiplied-alpha UI texture so overlays do
-// not smear.
+// linear fallback). Uses AMD's proxy FrameInterpolationSwapChainVK. Our VideoOut overlay layer and
+// SystemOverlay go into the game's picture (SeparateOverlay), where UiKeep keeps them from smearing.
 //
 // Switches:
 //   KYTY_FRAMEGEN_DIR=<folder>   Folder holding AMD's loader + framegeneration DLLs (enables FG;
@@ -86,9 +85,10 @@ void Shutdown();
 [[nodiscard]] bool Active();
 
 // Whether the overlays (the F2 panel, trophies) go to AMD's code as a picture of their own, which it draws over
-// every shown frame, or into the game's picture. Off on AMD's own driver, on others on; KYTY_FRAMEGEN_UI=0 or 1
-// chooses. On an RX 6700 XT the driver crashed in that very draw at the first frame (#17: vkCmdDraw in
-// amd_fidelityfx_framegeneration_vk.dll 0xfe378, the overlay's composition; without a picture it copies instead).
+// every shown frame, or into the game's picture. Off unless KYTY_FRAMEGEN_UI=1. On an RX 6700 XT the driver crashed
+// in that very draw at the first frame (#17: vkCmdDraw in amd_fidelityfx_framegeneration_vk.dll 0xfe378, the overlay's
+// composition; without a picture it copies instead), and an RTX 5060 was lost at the first frames (#41). In the game's
+// picture the overlays stay sharp through UiKeep.
 [[nodiscard]] bool SeparateOverlay();
 
 // Swapchain lifecycle wrappers (called by Swapchain only when Active()).

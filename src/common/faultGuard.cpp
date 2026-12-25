@@ -146,6 +146,18 @@ bool LoaderWorks([[maybe_unused]] uint32_t wait_ms) noexcept {
 #endif
 }
 
+void EndIfStuck() {
+	if (LoaderWorks()) {
+		return;
+	}
+	std::printf("Windows cannot load files or start threads after this crash, so the game ends here\n");
+	std::fflush(stdout);
+#ifdef _WIN32
+	// Not through exit(): it would wait for the loader as well.
+	TerminateProcess(GetCurrentProcess(), EXCEPTION_ACCESS_VIOLATION);
+#endif
+}
+
 bool Active() noexcept {
 	return t_depth != 0;
 }

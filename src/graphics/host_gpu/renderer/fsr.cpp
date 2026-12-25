@@ -7,6 +7,8 @@
 
 #include "common/switches.h"
 #include "graphics/host_gpu/graphicContext.h"
+#include "graphics/host_gpu/renderer/ffxGuard.h"
+#include "graphics/presentation/systemOverlay.h"
 
 #include <algorithm>
 #include <chrono>
@@ -64,6 +66,7 @@ HMODULE g_module = nullptr;
 #else
 void* g_module = nullptr;
 #endif
+FfxGuard g_guard {"FSR", [] { ShowOffNotice(SwitchedOff::Fsr); }};
 Api                   g_api {};
 bool                  g_active      = false;
 VkDeviceContext       g_device      = {};
@@ -228,7 +231,7 @@ bool Bind(Function& function, const char* name) {
 
 void Unload() {
 #ifdef _WIN32
-	if (g_module != nullptr) {
+	if (g_module != nullptr && !g_guard.Crashed()) {
 		FreeLibrary(g_module);
 	}
 #endif
@@ -401,6 +404,8 @@ void Init(const GraphicContext& graphics, PFN_vkGetDeviceProcAddr get_device_pro
 	if (g_module == nullptr) {
 		return;
 	}
+	std::printf("FSR: starting AMD's FSR\n");
+	const Common::FaultGuard::Watch watch("FSR start");
 	g_device.vkDevice         = static_cast<VkDevice>(graphics.device);
 	g_device.vkPhysicalDevice = static_cast<VkPhysicalDevice>(graphics.physical_device);
 	g_device.vkDeviceProcAddr = get_device_proc_addr;
@@ -411,7 +416,7 @@ void Init(const GraphicContext& graphics, PFN_vkGetDeviceProcAddr get_device_pro
 		debug.effectId    = FFX_API_EFFECT_ID_UPSCALE;
 		debug.fpMessage   = &Message;
 		debug.debugLevel  = FFX_API_CONFIGURE_GLOBALDEBUG_LEVEL_VERBOSE;
-		if (const auto result = g_api.configure(nullptr, &debug.header); result != FFX_API_RETURN_OK) {
+		if (const auto result = g_guard("configure", g_api.configure, nullptr, &debug.header); result != FFX_API_RETURN_OK) {
 			std::printf("FSR: global debug level not taken (%u)\n", static_cast<uint32_t>(result));
 		}
 	}
@@ -422,7 +427,7 @@ void Init(const GraphicContext& graphics, PFN_vkGetDeviceProcAddr get_device_pro
 	versions.createDescType = FFX_API_CREATE_CONTEXT_DESC_TYPE_UPSCALE;
 	versions.device         = &g_device;
 	versions.outputCount    = &count;
-	auto result             = g_api.query(nullptr, &versions.header);
+	auto result             = g_guard("query", g_api.query, nullptr, &versions.header);
 	if (result != FFX_API_RETURN_OK || count == 0) {
 		NotLoaded("AMD's runtime offers no upscaler for this device (" + std::to_string(result) + ")");
 		Unload();
@@ -433,7 +438,7 @@ void Init(const GraphicContext& graphics, PFN_vkGetDeviceProcAddr get_device_pro
 	std::vector<const char*> names(count);
 	versions.versionIds   = ids.data();
 	versions.versionNames = names.data();
-	result                = g_api.query(nullptr, &versions.header);
+	result                = g_guard("query", g_api.query, nullptr, &versions.header);
 	if (result != FFX_API_RETURN_OK) {
 		NotLoaded("AMD's runtime did not list its upscalers (" + std::to_string(result) + ")");
 		Unload();
@@ -470,7 +475,7 @@ void Shutdown() {
 		std::scoped_lock lock(g_contexts_mutex);
 		for (Context* context: g_contexts) {
 			if (g_api.destroy != nullptr && context->ffx != nullptr) {
-				g_api.destroy(&context->ffx, nullptr);
+				g_guard("destroy", g_api.destroy, &context->ffx, nullptr);
 			}
 			delete context;
 		}
@@ -520,13 +525,15 @@ Context* Create(uint32_t render_width, uint32_t render_height, uint32_t output_w
 		backend.header.pNext = g_override_id != 0 ? &override_version.header : nullptr;
 	};
 	chain(true);
-	auto result = g_api.create(&context->ffx, &upscale.header, nullptr);
+	std::printf("FSR: creating %ux%u to %ux%u\n", render_width, render_height, output_width, output_height);
+	std::fflush(stdout);
+	auto result = g_guard("create", g_api.create, &context->ffx, &upscale.header, nullptr);
 	if (result == FFX_API_RETURN_ERROR_UNKNOWN_DESCTYPE ||
 	    result == FFX_API_RETURN_PROVIDER_NO_SUPPORT_NEW_DESCTYPE) {
 		// An older provider that does not know the version descriptor.
 		context->ffx = nullptr;
 		chain(false);
-		result = g_api.create(&context->ffx, &upscale.header, nullptr);
+		result = g_guard("create", g_api.create, &context->ffx, &upscale.header, nullptr);
 	}
 	if (result != FFX_API_RETURN_OK || context->ffx == nullptr) {
 		std::printf("WARNING: FSR: creating a context for %ux%u failed (%u); the upscale stays linear.\n",
@@ -537,7 +544,7 @@ Context* Create(uint32_t render_width, uint32_t render_height, uint32_t output_w
 	}
 	ffxQueryGetProviderVersion provider {};
 	provider.header.type = FFX_API_QUERY_DESC_TYPE_GET_PROVIDER_VERSION;
-	if (g_api.query(&context->ffx, &provider.header) == FFX_API_RETURN_OK && provider.versionName != nullptr) {
+	if (g_guard("query", g_api.query, &context->ffx, &provider.header) == FFX_API_RETURN_OK && provider.versionName != nullptr) {
 		context->name = provider.versionName;
 	} else {
 		context->name = "FSR";
@@ -619,7 +626,7 @@ bool Dispatch(vk::CommandBuffer command, Context* context, const Frame& frame, c
 	dispatch.cameraFovAngleVertical  = fov;
 	dispatch.viewSpaceToMetersFactor = 1.0f;
 	dispatch.flags                   = 0;
-	if (const auto result = g_api.dispatch(&context->ffx, &dispatch.header); result != FFX_API_RETURN_OK) {
+	if (const auto result = g_guard("dispatch", g_api.dispatch, &context->ffx, &dispatch.header); result != FFX_API_RETURN_OK) {
 		Warn("the upscale was refused", static_cast<uint32_t>(result));
 		return false;
 	}
@@ -640,7 +647,7 @@ void Release(Context* context) {
 		g_contexts.erase(found);
 	}
 	if (g_api.destroy != nullptr && context->ffx != nullptr) {
-		g_api.destroy(&context->ffx, nullptr);
+		g_guard("destroy", g_api.destroy, &context->ffx, nullptr);
 	}
 	delete context;
 }

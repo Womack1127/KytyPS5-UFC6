@@ -109,10 +109,6 @@ void Probe(const char* tag);
 void NoteDeviceStart();
 void NoteDeviceReady();
 
-// After a crash in NVIDIA's code was caught: ends the program when Windows cannot go on after it (see
-// FaultGuard::LoaderWorks), with a line that the launcher explains. Otherwise returns.
-void EndIfStuck();
-
 // The player chose DLSS, whether or not it can start.
 [[nodiscard]] bool Wanted();
 // Loads the driver's NGX library when KYTY_DLSS_DIR is set. Call before the instance.

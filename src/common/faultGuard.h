@@ -39,6 +39,8 @@ bool Run(Call&& call, Fault& fault) {
 // After a fault: whether Windows can still load files and start threads. A call that failed while it loaded a file
 // can leave the loader locked for good; the program would stand still at its next thread instead of ending.
 [[nodiscard]] bool LoaderWorks(uint32_t wait_ms = 3000) noexcept;
+// Ends the program when that is so, with a line that the launcher explains. Otherwise returns.
+void EndIfStuck();
 
 // This thread is in a guarded call: a fault is not the end of the game and gets no crash report.
 [[nodiscard]] bool Active() noexcept;

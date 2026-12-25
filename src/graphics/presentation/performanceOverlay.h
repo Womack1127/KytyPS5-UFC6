@@ -42,7 +42,7 @@ void PerformanceOverlayRecordPssr(PssrUpscaler upscaler, UpscaleQuality quality,
                                   uint32_t output_height) noexcept;
 
 // The present mode the swapchain really got: it can differ from the one asked for (Mailbox becomes
-// Fifo on AMD's driver, or when the driver does not offer it).
+// FIFO latest ready or Fifo on AMD's driver, or when the driver does not offer it).
 void PerformanceOverlaySetPresentMode(vk::PresentModeKHR mode) noexcept;
 
 [[nodiscard]] bool PerformanceOverlayEnabled() noexcept;

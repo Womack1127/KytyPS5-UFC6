@@ -33,6 +33,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <bit>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -900,23 +901,33 @@ bool CreditNoticeActive() noexcept {
 	return CurrentCreditNotice(Clock::now(), &age) != nullptr;
 }
 
-constexpr float DLSS_OFF_LIFETIME = 14.0f;
-constexpr char  DlssOffTitle[]    = "DLSS could not start";
-constexpr char  DlssOffText[] =
-    "The game goes on without it, and the picture can look softer. For a sharper one, quit the game and choose "
-    "PS5 Pro + FSR in the launcher (Settings > Graphics).";
-// 0 = nothing to say, 1 = waits for the screen, 2 = on screen since g_dlss_off_since.
-std::atomic<int>                  g_dlss_off {0};
-std::atomic<Clock::duration::rep> g_dlss_off_since {0};
+constexpr float OFF_LIFETIME = 14.0f;
+struct OffNotice {
+	const char* title;
+	const char* text;
+};
+constexpr std::array<OffNotice, 3> OFF_NOTICES {{
+    {"DLSS could not start", "The game goes on without it, and the picture can look softer. For a sharper one, quit the "
+                             "game and choose PS5 Pro + FSR in the launcher (Settings > Graphics)."},
+    {"AMD FSR could not start", "The game goes on without it, and the picture can look softer. Please send us a report: "
+                                "\"Report a problem\" in the launcher."},
+    {"Frame generation could not start", "The game goes on without it. Please send us a report: \"Report a problem\" in "
+                                         "the launcher. You can turn frame generation off there, too."},
+}};
+// One bit for each that waits or is on screen.
+std::atomic<uint32_t> g_off_notices {0};
+std::atomic<uint32_t> g_off_shown {0}; // each once per session
 
 bool NoticeActive() noexcept {
-	return g_dlss_off.load(std::memory_order_acquire) != 0 || CreditNoticeActive();
+	return g_off_notices.load(std::memory_order_acquire) != 0 || CreditNoticeActive();
 }
 } // namespace
 
-void ShowDlssOffNotice() {
-	int nothing = 0;
-	g_dlss_off.compare_exchange_strong(nothing, 1, std::memory_order_acq_rel);
+void ShowOffNotice(SwitchedOff what) {
+	const uint32_t bit = 1u << static_cast<uint32_t>(what);
+	if ((g_off_shown.fetch_or(bit, std::memory_order_acq_rel) & bit) == 0) {
+		g_off_notices.fetch_or(bit, std::memory_order_acq_rel);
+	}
 }
 
 void NotifyTrophyUnlocked(std::string_view name, int32_t grade,
@@ -1472,23 +1483,26 @@ struct SystemOverlay::Impl {
 		DrawNotice(frame_extent, notice->title, notice->text, age, notice->lifetime);
 	}
 
-	void DrawDlssOffNotice(vk::Extent2D frame_extent, Clock::time_point now) {
-		if (g_dlss_off.load(std::memory_order_acquire) == 0 || CreditNoticeActive() ||
-		    g_splash_active.load(std::memory_order_acquire)) {
+	void DrawOffNotice(vk::Extent2D frame_extent, Clock::time_point now) {
+		const uint32_t waiting = g_off_notices.load(std::memory_order_acquire);
+		if (waiting == 0 || CreditNoticeActive() || g_splash_active.load(std::memory_order_acquire)) {
 			return;
 		}
-		if (g_dlss_off.load(std::memory_order_acquire) == 1) {
-			g_dlss_off_since.store(now.time_since_epoch().count(), std::memory_order_release);
-			g_dlss_off.store(2, std::memory_order_release);
+		if (off_notice >= OFF_NOTICES.size() || (waiting & (1u << off_notice)) == 0) {
+			off_notice = static_cast<uint32_t>(std::countr_zero(waiting));
+			off_since  = now;
 		}
-		const auto  since = Clock::duration(g_dlss_off_since.load(std::memory_order_acquire));
-		const float age   = std::chrono::duration<float>(now.time_since_epoch() - since).count();
-		if (age >= DLSS_OFF_LIFETIME) {
-			g_dlss_off.store(0, std::memory_order_release);
+		const float age = std::chrono::duration<float>(now - off_since).count();
+		if (age >= OFF_LIFETIME) {
+			g_off_notices.fetch_and(~(1u << off_notice), std::memory_order_acq_rel);
+			off_notice = UINT32_MAX;
 			return;
 		}
-		DrawNotice(frame_extent, DlssOffTitle, DlssOffText, age, DLSS_OFF_LIFETIME);
+		DrawNotice(frame_extent, OFF_NOTICES[off_notice].title, OFF_NOTICES[off_notice].text, age, OFF_LIFETIME);
 	}
+
+	uint32_t          off_notice = UINT32_MAX; // the one on screen
+	Clock::time_point off_since {};
 
 	// Low in the middle, away from the corners other overlays use.
 	void DrawNotice(vk::Extent2D frame_extent, const std::string& title, const std::string& text, float age,
@@ -1913,7 +1927,7 @@ struct SystemOverlay::Impl {
 			DrawIme(snapshot.ime, frame_extent);
 		}
 		DrawCreditNotice(frame_extent, now);
-		DrawDlssOffNotice(frame_extent, now);
+		DrawOffNotice(frame_extent, now);
 		DrawTrophyNotification(frame_extent, now, performance_bottom);
 		ImGui::Render();
 		extent = frame_extent;

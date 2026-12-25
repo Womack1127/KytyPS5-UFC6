@@ -145,18 +145,6 @@ bool Bind(Function& function, const char* name) {
 
 } // namespace
 
-void EndIfStuck() {
-	if (Common::FaultGuard::LoaderWorks()) {
-		return;
-	}
-	std::printf("DLSS: Windows cannot load files or start threads after this crash, so the game ends here\n");
-	std::fflush(stdout);
-#ifdef _WIN32
-	// Not through exit(): it would wait for the loader as well.
-	TerminateProcess(GetCurrentProcess(), 0xc0000005u);
-#endif
-}
-
 bool Wanted() {
 	const char* folder = KYTY_GETENV("KYTY_DLSS_DIR");
 	return folder != nullptr && folder[0] != 0;
@@ -581,7 +569,7 @@ void Init(const GraphicContext& graphics, PFN_vkGetInstanceProcAddr get_instance
 		std::printf("WARNING: DLSS: NVIDIA's DLSS crashed at its start (%s): %s; DLSS is off this session\n", step,
 		            fault.Text().c_str());
 		std::fflush(stdout);
-		EndIfStuck();
+		Common::FaultGuard::EndIfStuck();
 		g_module       = nullptr;
 		g_device       = nullptr;
 		g_capabilities = nullptr;
@@ -703,7 +691,7 @@ Feature* CreateFeature(vk::CommandBuffer command, const Creation& creation) {
 	        fault)) {
 		std::printf("WARNING: DLSS: NVIDIA's DLSS crashed while it was created: %s\n", fault.Text().c_str());
 		std::fflush(stdout);
-		EndIfStuck();
+		Common::FaultGuard::EndIfStuck();
 		return nullptr;
 	}
 	if (!Succeeded(result)) {

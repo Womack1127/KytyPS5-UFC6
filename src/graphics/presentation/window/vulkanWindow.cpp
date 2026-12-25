@@ -468,6 +468,45 @@ struct FrameGenQueuePlan {
 	}
 };
 
+// "Mailbox" where the driver has none. AMD's Windows driver never had it (or tears with it, RX 6700 XT, 26.11.2), and
+// from Adrenalin 25.10.2 on offers FIFO_LATEST_READY: at every refresh of the screen the newest finished picture is
+// shown and older ones are dropped, so it does not tear and nothing queues up as with plain Fifo. The extension to turn
+// on for it, or nullptr. Not with AMD's frame generation, whose pictures are all meant to be seen.
+// KYTY_FIFO_LATEST_READY=0: never, =1: on any card that has it (a test).
+static const char* LatestReadyExtension(vk::PhysicalDevice                          physical_device,
+                                        const std::vector<vk::ExtensionProperties>& available,
+                                        const SurfaceCapabilities&                  surface) {
+	const char* text   = KYTY_GETENV("KYTY_FIFO_LATEST_READY");
+	const bool  forced = text != nullptr && text[0] == '1';
+	const auto  offers = [&](vk::PresentModeKHR mode) {
+		return std::find(surface.present_modes.begin(), surface.present_modes.end(), mode) !=
+		       surface.present_modes.end();
+	};
+	if ((text != nullptr && text[0] == '0') || Config::GetPresentMode() != Config::PresentMode::Mailbox ||
+	    FrameGen::Requested() || !offers(vk::PresentModeKHR::eFifoLatestReady)) {
+		return nullptr;
+	}
+	vk::PhysicalDevicePresentModeFifoLatestReadyFeaturesKHR latest_ready {};
+	vk::PhysicalDeviceVulkan12Properties                    driver {};
+	vk::PhysicalDeviceFeatures2                             features {};
+	vk::PhysicalDeviceProperties2                           properties {};
+	features.pNext   = &latest_ready;
+	properties.pNext = &driver;
+	physical_device.getFeatures2(&features);
+	physical_device.getProperties2(&properties);
+	if (latest_ready.presentModeFifoLatestReady != VK_TRUE ||
+	    (!forced && driver.driverID != vk::DriverId::eAmdProprietary && offers(vk::PresentModeKHR::eMailbox))) {
+		return nullptr;
+	}
+	for (const char* extension: {VK_KHR_PRESENT_MODE_FIFO_LATEST_READY_EXTENSION_NAME,
+	                             VK_EXT_PRESENT_MODE_FIFO_LATEST_READY_EXTENSION_NAME}) {
+		if (HasExtension(available, extension)) {
+			return extension;
+		}
+	}
+	return nullptr;
+}
+
 static vk::Device VulkanCreateDevice(GraphicContext& graphics, vk::SurfaceKHR surface,
 	                                 const std::vector<const char*>& device_extensions,
 	                                 FrameGenQueuePlan* fg_queues = nullptr,
@@ -1228,6 +1267,12 @@ static vk::Device VulkanCreateDevice(GraphicContext& graphics, vk::SurfaceKHR su
 	auto features13 = WindowContext::RequiredVulkan13Features();
 	features13.pNext =
 	    robustness2_ext_enabled ? static_cast<void*>(&robustness2) : features12_chain;
+	vk::PhysicalDevicePresentModeFifoLatestReadyFeaturesKHR latest_ready {};
+	if (graphics.fifo_latest_ready_enabled) {
+		latest_ready.presentModeFifoLatestReady = VK_TRUE;
+		latest_ready.pNext                      = features13.pNext;
+		features13.pNext                        = &latest_ready;
+	}
 	vk::PhysicalDeviceAntiLagFeaturesAMD anti_lag {};
 	if (HasExtension(device_extensions, VK_AMD_ANTI_LAG_EXTENSION_NAME)) {
 		anti_lag.antiLag = VK_TRUE;
@@ -1483,7 +1528,7 @@ static vk::Device VulkanCreateDevice(GraphicContext& graphics, vk::SurfaceKHR su
 			device = nullptr;
 			std::printf("WARNING: the video driver crashed while it made the device: %s\n", fault.Text().c_str());
 			std::fflush(stdout);
-			Dlss::EndIfStuck();
+			Common::FaultGuard::EndIfStuck();
 		}
 	} else {
 		create();
@@ -2055,6 +2100,11 @@ void WindowContext::CreateVulkan() {
 			device_extensions.push_back(VK_KHR_FRAGMENT_SHADER_BARYCENTRIC_EXTENSION_NAME);
 		}
 #endif
+		if (const char* extension = LatestReadyExtension(graphic_ctx.physical_device, available_extensions,
+		                                                 surface_capabilities)) {
+			device_extensions.push_back(extension);
+			graphic_ctx.fifo_latest_ready_enabled = true;
+		}
 		if (HasExtension(available_extensions, VK_EXT_MEMORY_BUDGET_EXTENSION_NAME)) {
 			device_extensions.push_back(VK_EXT_MEMORY_BUDGET_EXTENSION_NAME);
 			graphic_ctx.memory_budget_ext_enabled = true;
@@ -2263,7 +2313,7 @@ void WindowContext::CreateVulkan() {
 	Dlss::Init(graphic_ctx, VULKAN_HPP_DEFAULT_DISPATCHER.vkGetInstanceProcAddr,
 	           VULKAN_HPP_DEFAULT_DISPATCHER.vkGetDeviceProcAddr);
 	if (Dlss::Wanted() && Dlss::Capabilities() == nullptr) {
-		ShowDlssOffNotice();
+		ShowOffNotice(SwitchedOff::Dlss);
 	}
 	// Streamline finds the game window through the surface it created, and its surface hook works
 	// only after Init (slSetVulkanInfo): the startup surface is SDL's, made again here through it.
@@ -2291,6 +2341,12 @@ void WindowContext::CreateVulkan() {
 		} else {
 			FrameGen::Shutdown();
 		}
+	}
+	if (Fsr::Requested() && !Fsr::Active()) {
+		ShowOffNotice(SwitchedOff::Fsr);
+	}
+	if (Dlssg::Requested() ? !Dlssg::FrameGenActive() : FrameGen::Requested() && !FrameGen::Active()) {
+		ShowOffNotice(SwitchedOff::FrameGeneration);
 	}
 	if (graphic_ctx.readback_family != static_cast<uint32_t>(-1)) {
 		graphic_ctx.device.getQueue(graphic_ctx.readback_family, 0, &graphic_ctx.readback_queue);
