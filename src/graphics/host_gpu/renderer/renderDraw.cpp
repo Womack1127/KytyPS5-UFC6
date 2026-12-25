@@ -1123,6 +1123,11 @@ RenderState RenderExecutor::AcquireRenderTargets(CommandBuffer& buffer, RenderCo
 		if (owner == nullptr || !owner->registered || owner->binding.needs_rebind) {
 			EXIT("depth target changed after render-state discovery\n");
 		}
+		// The value a clear pending in the HTile stands for, for TextureCache::ResolveDepthOverlap.
+		auto clear_value = std::atomic_ref(cache.GetImage(depth.image_id).htile_clear_value);
+		if (clear_value.load(std::memory_order_relaxed) != depth.depth_clear_value) {
+			clear_value.store(depth.depth_clear_value, std::memory_order_relaxed);
+		}
 		// A clean depth target the previous draw acquired keeps its view (see
 		// IsDepthTargetCurrent). KYTY_DEBUG_AB=depthreuse acquires it every draw in every other
 		// window.

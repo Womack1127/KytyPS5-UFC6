@@ -793,7 +793,9 @@ static uint64_t ComputeInterfaceFingerprint(const IR::Program& ir, ShaderStageIn
 	}
 	if (portable_v2 && ir.stage == ShaderType::Pixel && input.pixel != nullptr) {
 		std::vector<uint32_t> pixel_key;
-		BuildStageStaticKey(*input.pixel, pixel_key);
+		auto                  pixel = *input.pixel;
+		pixel.ps_early_z_forced     = false; // added after the replacement (ForceEarlyFragmentTests)
+		BuildStageStaticKey(pixel, pixel_key);
 		words.push_back(static_cast<uint32_t>(pixel_key.size()));
 		words.insert(words.end(), pixel_key.begin(), pixel_key.end());
 	}
@@ -885,6 +887,31 @@ static bool ApplyShaderReplacement(IR::Program& ir, ShaderStageInputInfo input,
 		    shader_hash, translated, iface));
 	}
 	return false;
+}
+
+// ps_early_z_forced: the execution mode goes behind the module's entry point, whichever module it is.
+static void ForceEarlyFragmentTests(std::vector<uint32_t>& spirv) {
+	size_t   behind = 0;
+	uint32_t main   = 0;
+	for (size_t word = 5; word < spirv.size();) {
+		const uint32_t count  = spirv[word] >> 16u;
+		const uint32_t opcode = spirv[word] & 0xffffu;
+		if (count == 0u || word + count > spirv.size() || opcode == 54u /* OpFunction */) {
+			break;
+		}
+		if (opcode == 15u /* OpEntryPoint */ && count >= 3u) {
+			main   = spirv[word + 2u];
+			behind = word + count;
+		} else if (opcode == 16u /* OpExecutionMode */ && count >= 3u &&
+		           spirv[word + 2u] == 9u /* EarlyFragmentTests */) {
+			return;
+		}
+		word += count;
+	}
+	if (behind != 0) {
+		const std::array<uint32_t, 3> mode {(3u << 16u) | 16u, main, 9u};
+		spirv.insert(spirv.begin() + static_cast<std::ptrdiff_t>(behind), mode.begin(), mode.end());
+	}
 }
 
 static TranslateResult TranslateProgramChecked(std::span<const uint32_t> code,
@@ -1233,6 +1260,10 @@ CompileResult CompileProgram(TranslateResult translated, const CompileOptions& o
 			spirv = Spirv::EmitProgram(ir, options.input_info, emit_options);
 		}
 		RunLightweightSpirvOpt(spirv, GetSpirvOptMode());
+	}
+	if (ir.stage == ShaderType::Pixel && options.input_info.pixel != nullptr &&
+	    options.input_info.pixel->ps_early_z_forced) {
+		ForceEarlyFragmentTests(spirv);
 	}
 	// LocalSize of the module that will run (a replacement may change it); see shaders.cpp.
 	for (size_t word = 5; word < spirv.size();) {

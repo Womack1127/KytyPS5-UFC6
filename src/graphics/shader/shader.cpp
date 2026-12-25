@@ -1,9 +1,14 @@
+// Changed in 2026 for KytyPS5-UFC6: https://github.com/Womack1127/KytyPS5-UFC6
+// Changes: Copyright (C) 2026 Womack1127, except where a comment or NOTICE.md names someone else.
+// License: this file's own (GPL-2.0, see LICENSE). This notice has to stay.
+
 #include "graphics/shader/shader.h"
 
 #include "common/assert.h"
 #include "common/common.h"
 #include "common/emulatorConfig.h"
 #include "common/logging/log.h"
+#include "common/pictureFixes.h"
 #include "common/profiler.h"
 #include "common/stringUtils.h"
 #include "common/switches.h"
@@ -694,6 +699,8 @@ static void ShaderGetStaticInputInfoPS(
 	    (sh.db_shader_control.shader_z_behavior == 1 && !sh.db_shader_control.shader_kill_enable &&
 	     !sh.db_shader_control.shader_z_export_enable &&
 	     !sh.db_shader_control.shader_mask_export_enable && !sh.AlphaToMask());
+	ps_info.ps_early_z_forced =
+	    sh.db_shader_control.depth_before_shader && !ps_info.ps_early_z && Common::PictureFixesEnabled();
 	ps_info.ps_execute_on_noop = sh.db_shader_control.shader_execute_on_noop;
 
 	for (uint32_t i = 0; i < ps_info.input_num; i++) {
@@ -820,6 +827,9 @@ void BuildStageStaticKey(const ShaderPixelInputInfo& info, std::vector<uint32_t>
 	}
 	key.insert(key.end(), std::begin(info.interpolator_settings),
 	           std::begin(info.interpolator_settings) + info.input_num);
+	if (info.ps_early_z_forced) {
+		key.push_back(0x455a4621u); // only then: every other key stays what it was (stored caches, replacements)
+	}
 }
 
 void BuildStageStaticKey(const ShaderComputeInputInfo& info, std::vector<uint32_t>& key) {
@@ -1116,6 +1126,7 @@ bool SamePixelInputInfo(const ShaderPixelInputInfo& a, const ShaderPixelInputInf
 	       a.ps_sample_mask_export_enable == b.ps_sample_mask_export_enable &&
 	       a.ps_sample_shading == b.ps_sample_shading &&
 	       a.dual_source_blending == b.dual_source_blending && a.ps_early_z == b.ps_early_z &&
+	       a.ps_early_z_forced == b.ps_early_z_forced &&
 	       a.ps_execute_on_noop == b.ps_execute_on_noop &&
 	       a.alpha_blend_source == b.alpha_blend_source;
 }

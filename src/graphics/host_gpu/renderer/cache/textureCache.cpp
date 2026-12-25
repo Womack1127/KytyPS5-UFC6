@@ -12,6 +12,7 @@
 #include "common/debugCounters.h"
 #include "common/emulatorConfig.h"
 #include "common/logging/log.h"
+#include "common/pictureFixes.h"
 #include "common/profiler.h"
 #include "common/switches.h"
 #include "graphics/guest_gpu/gpu_format.h"
@@ -33,6 +34,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <bit>
 #include <chrono>
 #include <cinttypes>
@@ -49,6 +51,7 @@
 #include <tuple>
 #include <unordered_set>
 #include <vulkan/vulkan_format_traits.hpp>
+#include <xxhash.h>
 
 namespace Libs::Graphics {
 
@@ -585,6 +588,39 @@ bool TextureCache::SameBacking(const ImageInfo& cached, const ImageInfo& request
 	return true;
 }
 
+// The level at which an image's mip tail starts: from there on several levels share one tile.
+static uint32_t FirstTailLevel(const ImageInfo& info) {
+	if (info.tile_mode == Prospero::TileMode::kLinear) {
+		return info.resources.levels;
+	}
+	const bool        volume = info.IsVolume();
+	TileSurfaceLayout surface {};
+	return TileGetTiledTextureLayout({.format    = info.guest_format,
+	                                  .tile_mode = info.tile_mode,
+	                                  .dimension = volume ? TileSurfaceDimension::Dim3D
+	                                                      : TileSurfaceDimension::Dim2D,
+	                                  .width     = info.extent.width,
+	                                  .height    = info.extent.height,
+	                                  .depth     = volume ? info.extent.depth : 1,
+	                                  .levels    = info.resources.levels},
+	                                 surface)
+	           ? surface.first_tail_level
+	           : info.resources.levels;
+}
+
+// Two mip chains with a different number of levels, of which those that both have lie in different places: even
+// allocations of one size can place them so, within one tail tile (nmzik, KytyPS5 410d387). The level list has the
+// tile only, so the start of the tail is compared too.
+static bool LevelsElsewhere(const ImageInfo& cached, const ImageInfo& requested) {
+	if (cached.resources.levels == requested.resources.levels || !Common::PictureFixesEnabled()) {
+		return false;
+	}
+	const auto shared = std::min(cached.resources.levels, requested.resources.levels);
+	return !std::equal(requested.mip_layout.begin(), requested.mip_layout.begin() + shared,
+	                   cached.mip_layout.begin()) ||
+	       std::min(FirstTailLevel(cached), shared) != std::min(FirstTailLevel(requested), shared);
+}
+
 TextureCache::BindingType TextureCache::UploadBinding(const Image& image) {
 	if (image.info.IsDepth()) {
 		if (image.info.tile_mode == Prospero::TileMode::kDepth ||
@@ -1094,14 +1130,49 @@ void TextureCache::TrackImage(ImageId id) {
 		image.track_addr_end = image_end;
 		BumpImageCleanEpoch();
 		m_page_manager.UpdatePageWatchers<true>(image_begin, image.info.data.size);
+	} else {
+		if (image_begin < image.track_addr) {
+			TrackImageHead(id);
+		}
+		if (image.track_addr_end < image_end) {
+			TrackImageTail(id);
+		}
+	}
+	RefreshRewrittenEdges(image);
+}
+
+// The bytes of an image on its first or last page are not watched while something beside it on that page is written
+// (UntrackImageHead, UntrackImageTail). Whether the game wrote them meanwhile shows when they are watched again
+// (nmzik, KytyPS5 37122fc). An image the GPU wrote keeps its contents: the emulator's own copies back to guest
+// memory change those bytes as well.
+static uint64_t HashEdge(uint64_t address, uint64_t size) {
+	std::array<uint8_t, TRACKER_PAGE_SIZE> bytes;
+	if (size == 0 || size > bytes.size() || !Common::PictureFixesEnabled() ||
+	    !LibKernel::Memory::TryReadBacking(address, bytes.data(), size)) {
+		return 0;
+	}
+	return XXH3_64bits(bytes.data(), size);
+}
+
+void TextureCache::RefreshRewrittenEdges(Image& image) {
+	if (image.head_hash == 0 && image.tail_hash == 0) [[likely]] {
 		return;
 	}
-	if (image_begin < image.track_addr) {
-		TrackImageHead(id);
+	const auto begin    = image.info.data.address;
+	const auto end      = image.info.data.End();
+	const auto head_end = Common::AlignDown(begin + TRACKER_PAGE_SIZE, TRACKER_PAGE_SIZE);
+	const auto tail     = Common::AlignDown(end, TRACKER_PAGE_SIZE);
+	const auto written  = [](uint64_t hash, uint64_t address, uint64_t size) {
+		const auto now = hash != 0 ? HashEdge(address, size) : 0;
+		return now != 0 && now != hash;
+	};
+	if (!image.IsGpuModified() && !image.IsDefinitelyCpuDirty() &&
+	    (written(image.head_hash, begin, head_end - begin) || written(image.tail_hash, tail, end - tail))) {
+		DebugRefresh(image, "edge-write");
+		image.InvalidateCpuWrite(begin, image.info.data.size);
 	}
-	if (image.track_addr_end < image_end) {
-		TrackImageTail(id);
-	}
+	image.head_hash = 0;
+	image.tail_hash = 0;
 }
 
 void TextureCache::TrackImageHead(ImageId id) {
@@ -1164,6 +1235,7 @@ void TextureCache::UntrackImageHead(ImageId id) {
 	}
 	const auto address = Common::AlignDown(begin + TRACKER_PAGE_SIZE, TRACKER_PAGE_SIZE);
 	const auto size    = address - begin;
+	image.head_hash    = image.IsGpuModified() ? 0 : HashEdge(begin, size);
 	image.track_addr   = address;
 	BumpImageCleanEpoch();
 	if (image.track_addr == image.track_addr_end) {
@@ -1182,6 +1254,7 @@ void TextureCache::UntrackImageTail(ImageId id) {
 	}
 	const auto address   = Common::AlignDown(end, TRACKER_PAGE_SIZE);
 	const auto size      = end - address;
+	image.tail_hash      = image.IsGpuModified() ? 0 : HashEdge(address, size);
 	image.track_addr_end = address;
 	BumpImageCleanEpoch();
 	if (image.track_addr == image.track_addr_end) {
@@ -1544,6 +1617,21 @@ ImageId TextureCache::ResolveDepthOverlap(const ImageInfo& requested, BindingTyp
 		return cached_id;
 	}
 	RefreshImage(cached_id);
+	// A clear that the game wrote into the HTile and that no depth bind has loaded yet. The color image that takes
+	// over has no HTile, and a shader may write only some of its tiles: the others would keep the depth from before
+	// the clear (nmzik, KytyPS5 0f5133f). Array clears may be stale or outside the HTile, so one slice only.
+	if (!requested.IsDepth() && cached.info.metadata.kind == ImageMetadataKind::Htile &&
+	    cached.info.resources == ImageSubresources {} && Common::PictureFixesEnabled()) {
+		const auto metadata = m_surface_metas.find(cached.info.metadata.range.address);
+		if (metadata != m_surface_metas.end() && metadata->second.type == MetaDataInfo::Type::HTile &&
+		    metadata->second.depth_address == cached.info.data.address && (metadata->second.clear_mask & 1u) != 0 &&
+		    (ImageViewOps::DepthAspectMask(cached.backing.format) & vk::ImageAspectFlagBits::eDepth)) {
+			vk::ClearValue clear {};
+			clear.depthStencil.depth = std::atomic_ref(cached.htile_clear_value).load(std::memory_order_relaxed);
+			ClearImage(m_scheduler.Current(), cached_id, cached.backing.format,
+			           {vk::ImageAspectFlagBits::eDepth, 0, 1, 0, 1}, clear);
+		}
+	}
 	auto info = requested;
 	if (retain_cached_layout) {
 		info.data       = cached.info.data;
@@ -1610,7 +1698,7 @@ ImageId TextureCache::ResolveDepthOverlap(const ImageInfo& requested, BindingTyp
 
 TextureCache::OverlapResult TextureCache::ResolveOverlap(const ImageInfo& requested,
                                                          BindingType binding, ImageId cached_id,
-                                                         ImageId merged_id) {
+                                                         ImageId merged_id, bool exact_format) {
 	auto owner = m_slot_images.try_get(cached_id);
 	if (owner == nullptr) {
 		return {merged_id};
@@ -1641,7 +1729,13 @@ TextureCache::OverlapResult TextureCache::ResolveOverlap(const ImageInfo& reques
 		}
 		// Equal pitch does not imply equal mip placement: a changed extent can move
 		// a level into or out of the mip tail. These are separate guest layouts.
-		if (requested.tile_mode != cached.info.tile_mode ||
+		// So is a new texture at a recycled address with the same extent and pitch, whose level zero lies behind
+		// another mip tail: the levels both store are compared (nmzik, KytyPS5 410d387).
+		const bool guest_texture = binding == BindingType::Texture &&
+		                           (!cached.IsGpuModified() || cached.IsDefinitelyCpuDirty() ||
+		                            cached.IsBufferModified());
+		const bool moved_levels = guest_texture && LevelsElsewhere(cached.info, requested);
+		if (requested.tile_mode != cached.info.tile_mode || moved_levels ||
 		    (requested.resources == cached.info.resources &&
 		     requested.mip_layout != cached.info.mip_layout)) {
 			if (safe_to_delete) {
@@ -1681,8 +1775,15 @@ TextureCache::OverlapResult TextureCache::ResolveOverlap(const ImageInfo& reques
 			}
 			return {ExpandImage(requested, cached_id)};
 		}
+		// Raw writes to one face can come before the first view of the whole floating-point cube, whose format
+		// differs then: the face stays in the larger image instead of getting lost (nmzik, KytyPS5 eedc0f7).
+		const bool compatible_array =
+		    !exact_format && !cached.info.IsBlock() && requested.extent == cached.info.extent &&
+		    requested.resources.levels == cached.info.resources.levels &&
+		    ImageViewOps::FormatsCompatible(cached.info.pixel_format, requested.pixel_format) &&
+		    Common::PictureFixesEnabled();
 		// PS5 mip tails can expose more levels without increasing the guest allocation.
-		if (requested.pixel_format == cached.info.pixel_format &&
+		if ((requested.pixel_format == cached.info.pixel_format || compatible_array) &&
 		    requested.type == cached.info.type && requested.resources > cached.info.resources &&
 		    (requested.data.size > cached.info.data.size ||
 		     (requested.data.size == cached.info.data.size &&
@@ -3406,7 +3507,7 @@ ImageId TextureCache::FindImage(ImageDesc& desc, bool exact_format, uint64_t* un
 			static const bool bc_alias_log = KYTY_GETENV("KYTY_DEBUG_BC_ALIAS") != nullptr;
 			for (const auto id: candidates) {
 				const auto& image = m_slot_images[id];
-				if (SameBacking(image.info, desc.info, exact_format)) {
+				if (SameBacking(image.info, desc.info, exact_format) && !LevelsElsewhere(image.info, desc.info)) {
 					result = id;
 					backing_matches++;
 				} else if (bc_alias_log && image.info.IsBlock() != desc.info.IsBlock() &&
@@ -3436,7 +3537,8 @@ ImageId TextureCache::FindImage(ImageDesc& desc, bool exact_format, uint64_t* un
 					view_mip                = -1;
 					view_layer              = -1;
 					const auto& merged_info = result ? m_slot_images[result].info : desc.info;
-					const auto  overlap = ResolveOverlap(merged_info, desc.type, candidate, result);
+					const auto  overlap =
+					    ResolveOverlap(merged_info, desc.type, candidate, result, exact_format);
 					if (overlap.image) {
 						result     = overlap.image;
 						view_mip   = overlap.mip;

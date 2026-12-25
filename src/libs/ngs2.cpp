@@ -1,3 +1,7 @@
+// Changed in 2026 for KytyPS5-UFC6: https://github.com/Womack1127/KytyPS5-UFC6
+// Changes: Copyright (C) 2026 Womack1127, except where a comment or NOTICE.md names someone else.
+// License: this file's own (GPL-2.0, see LICENSE). This notice has to stay.
+
 #include "libs/ngs2.h"
 
 #include "common/assert.h"
@@ -34,6 +38,10 @@ constexpr int32_t NGS2_ERROR_INVALID_NUM_WAVEFORM_BLOCKS =
     static_cast<int32_t>(0x804a8053u);
 constexpr int32_t NGS2_ERROR_FULL_WAVEFORM_BLOCKS =
     static_cast<int32_t>(0x804a8054u);
+constexpr int32_t NGS2_ERROR_INVALID_VOICE_MATRIX_INDEX =
+    static_cast<int32_t>(0x804a8355u);
+constexpr int32_t NGS2_ERROR_INVALID_VOICE_OUTPUT_INDEX =
+    static_cast<int32_t>(0x804a8357u);
 constexpr int32_t NGS2_ERROR_INVALID_WAVEFORM_DATA =
     static_cast<int32_t>(0x804a8430u);
 constexpr int32_t NGS2_ERROR_INVALID_WAVEFORM_FORMAT =
@@ -692,17 +700,19 @@ struct Ngs2VoiceInternal {
 		return OK;
 	}
 
+	// Matrix levels select one of the voice's matrices and port commands one of its ports; an index out of range is
+	// the game's to handle, as on the console, and does not end it (nmzik, KytyPS5 a25757a).
+	[[nodiscard]] int32_t CheckIndex(uint32_t command, uint32_t index) const {
+		switch (command) {
+			case 5: return index < matrices.size() ? OK : NGS2_ERROR_INVALID_VOICE_MATRIX_INDEX;
+			case 6:
+			case 7:
+			case 9: return index < ports.size() ? OK : NGS2_ERROR_INVALID_VOICE_OUTPUT_INDEX;
+			default: return OK;
+		}
+	}
 	void SetMatrix(uint32_t index, const float* levels, uint32_t count) {
-		EXIT_NOT_IMPLEMENTED(index >= matrices.size());
 		matrices[index].assign(levels, levels + count);
-	}
-	void SetVolume(uint32_t index, float volume) {
-		EXIT_NOT_IMPLEMENTED(index >= ports.size());
-		ports[index].volume = volume;
-	}
-	void SetPortMatrix(uint32_t index, int32_t matrix) {
-		EXIT_NOT_IMPLEMENTED(index >= ports.size());
-		ports[index].matrix = matrix;
 	}
 	void SetEvent(uint32_t id) {
 		switch (id) {
@@ -2280,6 +2290,9 @@ int KYTY_SYSV_ABI Ngs2VoiceControl(uintptr_t voice_handle, const Ngs2VoiceParamH
 					case 0x0001: {
 						EXIT_NOT_IMPLEMENTED(param->size != sizeof(Ngs2VoiceMatrixLevelsParam));
 						const auto* ml = reinterpret_cast<const Ngs2VoiceMatrixLevelsParam*>(param);
+						if (const auto result = voice->CheckIndex(5, ml->matrix_id); result != OK) {
+							return result;
+						}
 						voice->SetMatrix(ml->matrix_id, ml->levels, ml->num_levels);
 						LOGF("\t matrix_id  = %u\n"
 						     "\t num_levels = %u\n"
@@ -2291,7 +2304,10 @@ int KYTY_SYSV_ABI Ngs2VoiceControl(uintptr_t voice_handle, const Ngs2VoiceParamH
 						EXIT_NOT_IMPLEMENTED(param->size != sizeof(Ngs2VoicePortVolumeParam));
 						const auto* volume =
 						    reinterpret_cast<const Ngs2VoicePortVolumeParam*>(param);
-						voice->SetVolume(volume->port, volume->level);
+						if (const auto result = voice->CheckIndex(6, volume->port); result != OK) {
+							return result;
+						}
+						voice->ports[volume->port].volume = volume->level;
 						LOGF("\t port  = %u\n"
 						     "\t level = %f\n",
 						     volume->port, volume->level);
@@ -2300,7 +2316,10 @@ int KYTY_SYSV_ABI Ngs2VoiceControl(uintptr_t voice_handle, const Ngs2VoiceParamH
 					case 0x0003: {
 						EXIT_NOT_IMPLEMENTED(param->size != sizeof(Ngs2VoicePortMatrixParam));
 						const auto* pm = reinterpret_cast<const Ngs2VoicePortMatrixParam*>(param);
-						voice->SetPortMatrix(pm->port, pm->matrix_id);
+						if (const auto result = voice->CheckIndex(7, pm->port); result != OK) {
+							return result;
+						}
+						voice->ports[pm->port].matrix = pm->matrix_id;
 						LOGF("\t port      = %u\n"
 						     "\t matrix_id = %d\n",
 						     pm->port, pm->matrix_id);
@@ -2317,7 +2336,9 @@ int KYTY_SYSV_ABI Ngs2VoiceControl(uintptr_t voice_handle, const Ngs2VoiceParamH
 					case 0x0005: {
 						EXIT_NOT_IMPLEMENTED(param->size != sizeof(Ngs2VoicePatchParam));
 						const auto* patch = reinterpret_cast<const Ngs2VoicePatchParam*>(param);
-						EXIT_NOT_IMPLEMENTED(patch->port >= voice->ports.size());
+						if (const auto result = voice->CheckIndex(9, patch->port); result != OK) {
+							return result;
+						}
 						voice->ports[patch->port].dest =
 						    reinterpret_cast<Ngs2VoiceInternal*>(patch->dest_handle);
 						voice->ports[patch->port].input = patch->dest_input_id;
@@ -2502,22 +2523,29 @@ int KYTY_SYSV_ABI Ngs2VoiceControl(uintptr_t voice_handle, const Ngs2VoiceParamH
 	return OK;
 }
 
+struct Ngs2VoiceCommand {
+	uint32_t id;
+	uint8_t  flags, type;
+	uint16_t count;
+	union {
+		uint32_t     u;
+		int32_t      i;
+		float        f;
+		const float* levels;
+	} value;
+};
+
 int KYTY_SYSV_ABI Ngs2VoiceRunCommands(uintptr_t voice_handle, const void* commands,
                                        size_t num_commands) {
-	struct Command {
-		uint32_t id;
-		uint8_t  flags, type;
-		uint16_t count;
-		union {
-			uint32_t     u;
-			int32_t      i;
-			float        f;
-			const float* levels;
-		} value;
-	};
 	auto*             voice = reinterpret_cast<Ngs2VoiceInternal*>(voice_handle);
 	Common::LockGuard lock(voice->rack->ngs->mutex);
-	const auto*       params = static_cast<const Command*>(commands);
+	const auto*       params = static_cast<const Ngs2VoiceCommand*>(commands);
+	// No command applies unless all of them pass.
+	for (size_t i = 0; i < num_commands; ++i) {
+		if (const auto result = voice->CheckIndex(params[i].id & 0xffffffu, params[i].id >> 24); result != OK) {
+			return result;
+		}
+	}
 	for (size_t i = 0; i < num_commands; ++i) {
 		const auto& p     = params[i];
 		const auto  index = p.id >> 24;
@@ -2532,11 +2560,11 @@ int KYTY_SYSV_ABI Ngs2VoiceRunCommands(uintptr_t voice_handle, const void* comma
 				break;
 			case 6:
 				EXIT_NOT_IMPLEMENTED(p.type != 1);
-				voice->SetVolume(index, p.value.f);
+				voice->ports[index].volume = p.value.f;
 				break;
 			case 7:
 				EXIT_NOT_IMPLEMENTED(p.type != 3);
-				voice->SetPortMatrix(index, p.value.i);
+				voice->ports[index].matrix = p.value.i;
 				break;
 			default: EXIT("unknown command: 0x%08" PRIx32 "\n", p.id);
 		}

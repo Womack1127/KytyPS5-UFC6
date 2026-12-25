@@ -191,7 +191,7 @@ jobs:
             image-transition layered-image sampled-depth-resource storage-sampled rt1d dcc-clear depth-feedback
             depth-readback fmask pm4-wait pm4-draw-multi rewind draw-offset polygon-mode clip-control position-w
             tessellation present-downscale occlusion-dump reference-clock system-dialog fp32-compare med3-i16
-            image-atomic64 image-cmpswap image-gather-lod
+            image-atomic64 image-cmpswap image-gather-lod picture-fixes
         run: |
           failed=0
           # The runner would write a crash dump of the whole guest memory for every case that fails.

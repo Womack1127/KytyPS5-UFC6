@@ -1915,6 +1915,54 @@ std::string StorageUint2DImageBindingName(bool atomic) {
   return "image_" + std::to_string(static_cast<uint32_t>(*binding));
 }
 
+// DB_SHADER_CONTROL.DEPTH_BEFORE_SHADER (8f2b10b): the depth is tested before a shader that discards pixels, too.
+void CheckForcedDepthOrder() {
+  constexpr const char *name = "ForcedDepthOrder";
+  alignas(256) static const uint32_t code[] = {EncodeExp0(0x00, 0xf, true, false, true), EncodeExp1(0, 1, 2, 3),
+                                               0xbf810000u};
+  const auto has = [](const std::vector<u32> &spirv, u32 opcode, u32 second) {
+    for (size_t word = 5; word < spirv.size(); word += std::max(spirv[word] >> 16u, 1u)) {
+      if ((spirv[word] & 0xffffu) == opcode && (second == 0 || spirv[word + 2] == second)) {
+        return true;
+      }
+    }
+    return false;
+  };
+  std::vector<u32> plain;
+  std::vector<uint32_t> plain_key;
+  for (const bool forced : {false, true}) {
+    ShaderPixelInputInfo pixel{};
+    pixel.ps_pixel_kill_enable = true;
+    pixel.ps_early_z_forced = forced;
+    ShaderRecompiler::CompileOptions options;
+    options.stage = ShaderType::Pixel;
+    options.input_info.pixel = &pixel;
+    options.user_data = MakeNativeUserData(nullptr);
+    auto translated = ShaderRecompiler::TranslateProgram(code, options);
+    auto plan = ShaderRecompiler::IR::ExtractResourcePlan(translated.program);
+    ShaderRecompiler::IR::ResourceSnapshot resources;
+    ShaderRecompiler::IR::ResourceSpecialization specialization;
+    const ShaderRecompiler::IR::SrtRuntime runtime{.user_data = options.user_data,
+                                                   .shader_base = reinterpret_cast<uint64_t>(code)};
+    Require(name, "resources", ShaderRecompiler::IR::MaterializeResources(plan, runtime, resources, specialization),
+            "the shader's resources could not be set up");
+    const auto spirv = ShaderRecompiler::CompileProgram(std::move(translated), options, specialization).spirv;
+    Require(name, "discard", has(spirv, 252 /* OpKill */, 0), "the shader lost its discard");
+    Require(name, "early tests", has(spirv, 16 /* OpExecutionMode */, 9 /* EarlyFragmentTests */) == forced,
+            "the order of the depth test does not follow the register");
+    std::vector<uint32_t> key;
+    BuildStageStaticKey(pixel, key);
+    if (!forced) {
+      plain = spirv;
+      plain_key = key;
+    } else {
+      Require(name, "nothing else", spirv.size() == plain.size() + 3, "the translation itself changed");
+      Require(name, "shader key", key != plain_key, "both forms share one shader");
+    }
+  }
+  std::printf("[host]    %-32s ok\n", name);
+}
+
 CompiledShader CompileFragmentCase(const GraphicsCase &test) {
   const auto user_data =
       MakeNativeUserData(test.has_user_data ? &test.user_data : nullptr);
@@ -10216,6 +10264,186 @@ public:
             "metadata write is outside the mapped allocation");
     const std::vector<uint32_t> words(size / sizeof(value), value);
     LibKernel::Memory::WriteBacking(address, words.data(), size);
+  }
+
+  // The fixes from the original KytyPS5 (common/pictureFixes.h), each with what it changes and what it must leave
+  // alone.
+  void CheckPictureFixes() {
+    constexpr const char *name = "PictureFixes";
+    constexpr uintptr_t base = 0x0000000206000000ull;
+    constexpr uint64_t allocation_size = 0x40000;
+    EnsureRuntimeContext();
+    uint32_t wrong = 0;
+    const auto Check = [&](bool good, const char *part, const char *message) {
+      if (!good) {
+        wrong++;
+        std::printf("[wrong]   %s: %s: %s\n", name, part, message);
+      }
+    };
+    int64_t direct_offset = -1;
+    void *mapped = reinterpret_cast<void *>(base);
+    Require(name, "direct mapping",
+            Libs::LibKernel::Memory::KernelAllocateDirectMemory(
+                0, Libs::LibKernel::Memory::KernelGetDirectMemorySize(), allocation_size, 0x10000, 0,
+                &direct_offset) == 0 &&
+                Libs::LibKernel::Memory::KernelMapDirectMemory(&mapped, allocation_size, 0x3, 0x10, direct_offset,
+                                                               0x10000) == 0 &&
+                mapped == reinterpret_cast<void *>(base),
+            "allocation failed");
+    std::memset(mapped, 0, allocation_size);
+    {
+      RenderContext context(m_runtime_context);
+      HW::Context registers{};
+      HW::UserConfig user_config{};
+      HW::Shader shaders{};
+      auto &scheduler = context.GetCommandScheduler();
+      scheduler.Begin(registers, user_config, shaders);
+      context.MapMemory(base, allocation_size);
+      auto &textures = context.GetTextureCache();
+      const auto color_clear = [&](ImageId id, u32 texel) {
+        vk::ClearValue clear{};
+        clear.color.uint32[0] = texel;
+        TextureCacheTestAccess::ClearImage(textures, scheduler.Current(), id,
+                                           {vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1}, clear);
+      };
+
+      // A clear pending in the HTile, and a shader that takes the depth over as a color image (0f5133f).
+      constexpr uint64_t htile = base + 0x11000;
+      auto depth = MakeLinearDesc(base + 0x10000, 2 * sizeof(float), vk::Format::eD32Sfloat,
+                                  Prospero::BufferFormat::k32Float, Prospero::ImageType::kColor2D, {2, 1, 1}, 1,
+                                  sizeof(float), 1);
+      depth.type = TextureCache::BindingType::DepthTarget;
+      depth.info.metadata.kind = ImageMetadataKind::Htile;
+      depth.info.metadata.range = {htile, 0x200};
+      depth.view_info.aspect = vk::ImageAspectFlagBits::eDepth;
+      depth.view_info.usage = vk::ImageUsageFlagBits::eDepthStencilAttachment;
+      auto as_color = depth;
+      as_color.type = TextureCache::BindingType::Storage;
+      as_color.info.pixel_format = vk::Format::eR32Sfloat;
+      as_color.info.metadata = {};
+      as_color.view_info.format = vk::Format::eR32Sfloat;
+      as_color.view_info.aspect = vk::ImageAspectFlagBits::eColor;
+      as_color.view_info.usage = vk::ImageUsageFlagBits::eStorage;
+      for (const bool pending : {false, true}) {
+        auto desc = depth;
+        const auto id = textures.FindImage(desc);
+        (void)textures.FindDepthTarget(id, desc);
+        vk::ClearValue old{};
+        old.depthStencil.depth = 0.5f;
+        TextureCacheTestAccess::ClearImage(textures, scheduler.Current(), id,
+                                           {vk::ImageAspectFlagBits::eDepth, 0, 1, 0, 1}, old);
+        textures.GetImage(id).htile_clear_value = 0.75f;
+        (void)textures.TouchMeta(htile, 0, false);
+        if (pending) {
+          Require(name, "HTile clear", textures.ClearMeta(htile), "the depth target did not register its HTile");
+        }
+        auto color = as_color;
+        const auto alias = textures.FindImage(color);
+        Check(                alias && alias != id &&
+                    ReadCachedTexel(name, context, alias, {}, {2, 1, 1}) ==
+                        std::vector<u32>(2, std::bit_cast<u32>(pending ? 0.75f : 0.5f)),
+                pending ? "HTile clear before a color image takes over" : "no HTile clear pending",
+                pending ? "the pending clear was dropped" : "a depth without a pending clear was cleared");
+      }
+
+      // One face written through a raw format, then the whole floating-point array (eedc0f7).
+      auto face = MakeLinearDesc(base + 0x20000, 0x1000, vk::Format::eR32Uint, Prospero::BufferFormat::k32UInt,
+                                 Prospero::ImageType::kColor2D, {32, 32, 1}, 1, 4, 1);
+      const auto face_id = textures.FindImage(face);
+      (void)textures.FindTexture(face_id, face);
+      color_clear(face_id, 0x781c03c0u);
+      auto array = MakeLinearDesc(base + 0x20000, 6 * 0x1000, vk::Format::eB10G11R11UfloatPack32,
+                                  Prospero::BufferFormat::k11_11_10Float, Prospero::ImageType::kColor2D, {32, 32, 1},
+                                  6, 4, 1);
+      array.info.mip_layout[0].size = 0x1000 * 6;
+      const auto array_id = textures.FindImage(array);
+      (void)textures.FindTexture(array_id, array);
+      Check(textures.GetImage(array_id).backing.layers == 6 &&
+                  ReadCachedTexel(name, context, array_id) == std::vector<u32>{0x781c03c0u} &&
+                  ReadCachedTexel(name, context, array_id, {}, {1, 1, 1}, 5) == std::vector<u32>{0u},
+              "face kept in the array",
+              "the array lost the face that the GPU wrote");
+
+      // A texture with another number of levels at the same address, size and pitch: its level zero lies elsewhere,
+      // behind another mip tail (410d387).
+      constexpr uint64_t mips = base + 0x30000;
+      std::vector<u32> guest(0x2000 / sizeof(u32));
+      std::iota(guest.begin(), guest.end(), 0x51000000u);
+      Libs::LibKernel::Memory::WriteBacking(mips, guest.data(), guest.size() * sizeof(u32));
+      for (const auto [width, levels] : {std::pair{32u, 7u}, {32u, 1u}, {64u, 7u}, {64u, 1u}, {64u, 7u}}) {
+        TileSurfaceLayout surface{};
+        Require(name, "mip layout",
+                TileGetTiledTextureLayout({.format = Prospero::BufferFormat::kBc3Srgb,
+                                           .tile_mode = Prospero::TileMode::kStandard4KB,
+                                           .width = width, .height = 64, .levels = levels}, surface),
+                "no layout for the texture");
+        TextureCache::ImageDesc bc3{};
+        bc3.type = TextureCache::BindingType::Texture;
+        bc3.info.data = {mips, surface.total_size};
+        bc3.info.pixel_format = vk::Format::eBc3SrgbBlock;
+        bc3.info.guest_format = Prospero::BufferFormat::kBc3Srgb;
+        bc3.info.extent = {width, 64, 1};
+        bc3.info.resources = {levels, 1};
+        bc3.info.pitch = 64;
+        bc3.info.bytes_per_block = 16;
+        bc3.info.tile_mode = Prospero::TileMode::kStandard4KB;
+        bc3.view_info.format = bc3.info.pixel_format;
+        bc3.view_info.type = vk::ImageViewType::e2D;
+        bc3.view_info.level_count = levels;
+        bc3.view_info.aspect = vk::ImageAspectFlagBits::eColor;
+        bc3.view_info.usage = vk::ImageUsageFlagBits::eSampled;
+        for (uint32_t level = 0; level < levels; level++) {
+          const auto &layout = surface.mips[level];
+          bc3.info.mip_layout[level] = {layout.offset, layout.size, layout.padded_width, layout.padded_height};
+        }
+        const auto mip_id = textures.FindImage(bc3);
+        (void)textures.FindTexture(mip_id, bc3);
+        uint32_t block = 0;
+        const auto &zero = surface.mips[0];
+        Require(name, "address of level zero",
+                TileGetBlockOffset(surface.texture.block, zero.tail_x, zero.tail_y, 0, block), "no block address");
+        const auto word = (zero.offset + block) / sizeof(u32);
+        auto first_block = ReadCachedTexel(name, context, mip_id, {}, {4, 4, 1});
+        first_block.resize(4); // it counts a block for every texel
+        Check(first_block == std::vector<u32>(guest.begin() + word, guest.begin() + word + 4),
+              "level zero after a change of levels", "a texture with another mip layout was reused");
+      }
+
+      // The game writes the image's bytes on a page that is not watched, because something beside it was written
+      // first (37122fc).
+      auto desc = MakeLinearDesc(base + 0x800, 0x1000, vk::Format::eR32Uint, Prospero::BufferFormat::k32UInt,
+                                 Prospero::ImageType::kColor2D, {1024, 1, 1}, 1, 4, 1);
+      const auto id = textures.FindImage(desc);
+      (void)textures.FindTexture(id, desc);
+      for (const bool head : {true, false}) {
+        const uint64_t beside = head ? base + 0x10 : base + 0x1ff0;
+        const uint64_t texel = head ? base + 0x800 : base + 0x17fc;
+        const vk::Offset3D offset = head ? vk::Offset3D{0, 0, 0} : vk::Offset3D{1023, 0, 0};
+        const u32 value = head ? 0x11111111u : 0x22222222u;
+        textures.InvalidateMemory(beside, sizeof(u32));
+        Libs::LibKernel::Memory::WriteBacking(texel, &value, sizeof(value));
+        textures.UpdateImage(id);
+        Check(ReadCachedTexel(name, context, id, offset) == std::vector<u32>{value},
+              head ? "write to the first page" : "write to the last page",
+                "the image missed what the game wrote to a page that was not watched");
+      }
+      // What the GPU wrote stays, also when guest memory differs.
+      color_clear(id, 7u);
+      textures.InvalidateMemory(base + 0x10, sizeof(u32));
+      constexpr u32 other = 0x33333333u;
+      Libs::LibKernel::Memory::WriteBacking(base + 0x800, &other, sizeof(other));
+      textures.UpdateImage(id);
+      Check(ReadCachedTexel(name, context, id) == std::vector<u32>{7u}, "contents from the GPU",
+              "an image the GPU wrote was loaded from guest memory again");
+      context.UnmapMemory(base, allocation_size);
+      scheduler.Finish();
+    }
+    Require(name, "release",
+            Libs::LibKernel::Memory::KernelMunmap(base, allocation_size) == 0 &&
+                Libs::LibKernel::Memory::KernelReleaseDirectMemory(direct_offset, allocation_size) == 0,
+            "release failed");
+    Require(name, "all parts", wrong == 0, std::to_string(wrong) + " wrong");
+    std::printf("[gpu]     %-32s ok\n", name);
   }
 
   static TextureCache::ImageDesc MakeLinearDesc(
@@ -42268,6 +42496,12 @@ int main(int argc, char **argv) {
     vulkan.CheckRasterization(false);
     vulkan.CheckRasterization(false, Prospero::BufferFormat::k11_11_10Float);
     vulkan.CheckRasterization(false, Prospero::BufferFormat::k10_10_10_2UScaled);
+    return 0;
+  }
+  if (argc == 2 && std::strcmp(argv[1], "--picture-fixes-only") == 0) {
+    CheckForcedDepthOrder();
+    VulkanHarness vulkan;
+    vulkan.CheckPictureFixes();
     return 0;
   }
   if (argc == 2 && std::strcmp(argv[1], "--htile-clear-only") == 0) {

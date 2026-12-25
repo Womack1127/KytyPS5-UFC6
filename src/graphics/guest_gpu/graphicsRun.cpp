@@ -832,6 +832,17 @@ void GuestGpu::SubmitFlipPreparation(uint64_t request_id) {
 	Enqueue(std::move(submission));
 }
 
+// KYTY_SUSPEND_POINT_AHEAD=1 (nmzik, KytyPS5 cc817b6): the game goes on with its next frame once its commands were
+// handed to the graphics card, not once the card finished them. It can be a frame further ahead then: more frames
+// where the card is the limit, and more time between a button and the picture. Off, because of the latter.
+static bool SuspendPointAhead() {
+	static const bool ahead = [] {
+		const char* text = KYTY_GETENV("KYTY_SUSPEND_POINT_AHEAD");
+		return text != nullptr && text[0] == '1';
+	}();
+	return ahead;
+}
+
 void GuestGpu::SuspendPoint() {
 	EXIT_IF(IsGpuThread() || CommandScheduler::InDeferredOperation());
 	// Do not hold a queue lock while waiting: asynchronous work may be needed to
@@ -2394,10 +2405,15 @@ bool GuestGpu::Process(Submission& submission) {
 			break;
 		case SubmissionType::SuspendPoint:
 			cp.EmitGlobalBarrier();
-			m_renderer.GetCommandScheduler().DeferPriorityOperation(
-			    [ready = m_suspend_point_ready] { ready->release(); });
+			if (!SuspendPointAhead()) {
+				m_renderer.GetCommandScheduler().DeferPriorityOperation(
+				    [ready = m_suspend_point_ready] { ready->release(); });
+			}
 			cp.BufferFlush();
 			cp.Reset();
+			if (SuspendPointAhead()) {
+				m_suspend_point_ready->release();
+			}
 			break;
 	}
 

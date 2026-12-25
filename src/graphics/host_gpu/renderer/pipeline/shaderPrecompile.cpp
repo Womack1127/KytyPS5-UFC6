@@ -179,8 +179,13 @@ void Fields(Archive& a, ShaderPixelInputInfo& i) {
 		a(mapping.packed);
 	a(i.scratch_size_dwords, i.ps_pos_x, i.ps_pos_y, i.ps_pos_z, i.ps_pos_w, i.ps_front_face,
 	  i.ps_ancillary, i.ps_no_perspective, i.ps_pixel_kill_enable, i.ps_depth_export_enable,
-	  i.ps_sample_mask_export_enable, i.ps_sample_shading, i.dual_source_blending, i.ps_early_z,
-	  i.ps_execute_on_noop, i.alpha_blend_source, i.id_buffer_slot, i.target_half_float_mask);
+	  i.ps_sample_mask_export_enable, i.ps_sample_shading, i.dual_source_blending);
+	// One value for both, as records made before ps_early_z_forced have it.
+	uint32_t early_z = (i.ps_early_z ? 1u : 0u) | (i.ps_early_z_forced ? 2u : 0u);
+	a(early_z);
+	i.ps_early_z        = (early_z & 1u) != 0;
+	i.ps_early_z_forced = (early_z & 2u) != 0;
+	a(i.ps_execute_on_noop, i.alpha_blend_source, i.id_buffer_slot, i.target_half_float_mask);
 	// Both are part of the program key; without them a replayed module never matches a live lookup.
 	a(i.ps_perspective_sample_vgpr, i.ps_front_face_all_bits);
 }
