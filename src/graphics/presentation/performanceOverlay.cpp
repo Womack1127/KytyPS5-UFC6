@@ -5,6 +5,8 @@
 
 #include "graphics/presentation/performanceOverlay.h"
 
+#include "graphics/presentation/systemOverlay.h"
+
 #include "common/debugCounters.h"
 #include "common/emulatorConfig.h"
 #include "common/hostStats.h"
@@ -1042,7 +1044,7 @@ void DrawMemoryAndIo(const Snapshot& shown) {
 namespace {
 
 // The menu's rows (Esc or F9, LB+RB+Start on the pad, or the mouse); a row shows only where it does something.
-enum class MenuRow { Resume, Resolution, DlssPreset, Crowd, Haze, Panel, TcBatch, ImageRefresh, Timestamp, Capture, FrameCapture, Quit };
+enum class MenuRow { Resume, Credits, Resolution, DlssPreset, Crowd, Haze, Panel, TcBatch, ImageRefresh, Timestamp, Capture, FrameCapture, Quit };
 
 std::atomic<bool>    g_menu_open {false};
 std::atomic<bool>    g_menu_all {false}; // F9: also the rows that are for tests only
@@ -1099,6 +1101,7 @@ const char* PssrModeName(int mode) {
 
 std::vector<MenuRow> MenuRows() {
 	std::vector<MenuRow> rows {MenuRow::Resume};
+	rows.push_back(MenuRow::Credits);
 	if (Loader::GamePatch::PssrQuality() >= 0) {
 		rows.push_back(MenuRow::Resolution);
 	}
@@ -1169,6 +1172,7 @@ void ChangeRow(MenuRow row, int delta) {
 			std::fflush(stdout);
 			break;
 		}
+		case MenuRow::Credits: ShowIntro(); break;
 		case MenuRow::TcBatch: SetThreadCountBatchMenuOn(!ThreadCountBatchMenuOn()); break;
 		case MenuRow::Crowd:
 			Crowd::SetReduced(!Crowd::Reduced());
@@ -1330,6 +1334,10 @@ void DrawDebugMenu(vk::Extent2D extent) {
 					case MenuRow::Resume:
 						label = "Resume";
 						value = "Esc";
+						break;
+					case MenuRow::Credits:
+						label = "Credits";
+						value = "Enter";
 						break;
 					case MenuRow::ImageRefresh:
 						label = "Exact image refresh";
@@ -1493,7 +1501,8 @@ void PressDebugMenuKey(DebugMenuKey key) noexcept {
 			}
 			break;
 		case DebugMenuKey::Enter:
-			ChangeRow(rows[row], rows[row] == MenuRow::Resume || rows[row] == MenuRow::Capture ||
+			ChangeRow(rows[row], rows[row] == MenuRow::Resume || rows[row] == MenuRow::Credits ||
+			                             rows[row] == MenuRow::Capture ||
 			                             rows[row] == MenuRow::FrameCapture || rows[row] == MenuRow::Quit
 			                         ? 0
 			                         : 1);

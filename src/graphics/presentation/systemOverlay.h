@@ -41,6 +41,9 @@ void                     NotifyTrophyUnlocked(std::string_view name, int32_t gra
 // Called at the game's start (see the .cpp): the credit notices, only when PORTHEON runs the engine.
 void                     ShowCreditNotice();
 
+// The always-on intro/credit card at the game's start (every build), and re-shown from the menu's Credits row.
+void                     ShowIntro();
+
 // Something the player chose did not start, or stopped: says so on screen for a moment, and what helps. Any thread.
 enum class SwitchedOff : uint32_t { Dlss, Fsr, FrameGeneration };
 void                     ShowOffNotice(SwitchedOff what);

@@ -232,6 +232,10 @@ std::atomic<bool>              g_trophy_notification_active {false};
 std::atomic<bool>              g_credit_notices {false};
 std::atomic<Clock::duration::rep> g_credit_first_shown {0};
 std::atomic<uint32_t>          g_credit_done {0};
+// The always-on intro/credit card (ShowIntro): shown once at startup on every build, and again when the player picks
+// Credits in the menu. Not gated on PORTHEON: it is the credit that survives even if the PORTHEON notice is stripped.
+std::atomic<bool>                 g_intro_active {false};
+std::atomic<Clock::duration::rep> g_intro_first_shown {0};
 [[nodiscard]] bool             CreditNoticeActive() noexcept;
 [[nodiscard]] bool             NoticeActive() noexcept;
 std::array<std::filesystem::path, 2> g_splash_paths;
@@ -863,22 +867,41 @@ static const std::array<CreditNotice, 2>& CreditNotices() {
 	     .title = std::string_view(KYTY_BUILD_LABEL).find(" Womack1127/") != std::string_view::npos
 	                  ? "This looks like Womack1127's build, unchanged."
 	                  : "This is based on Womack1127's build.",
-	     .text = std::string("Credit for this build and its UFC 6 fixes and performance updates goes to Womack1127 "
-	                         "and his testers. Built on KytyPS5 by peepoxx and others, with UFC 6 patches from "
-	                         "PORTHEON. Enjoy the game!\nUpdates and reports: github.com/Womack1127/KytyPS5-UFC6 or "
-	                         "the Dynasty Team Discord server") +
+	     .text = std::string("You are playing the UFC 6 build by Womack1127 and his testers, built on KytyPS5 "
+	                         "(peepoxx and others). It was passed on to you without crediting the people who made it. The real, "
+	                         "free version is open at github.com/Womack1127/KytyPS5-UFC6 or "
+	                         "the Dynasty Team Discord. Enjoy the game!") +
 	             CreditLicense},
 	    // Five minutes in, when the menus are done and nobody is busy with starting the game.
 	    {.after    = 300.0f,
 	     .lifetime = 20.0f,
-	     .title    = "Credit to Womack1127 and the other developers for all their hard work",
+	     .title    = "Credit to the developers who actually made this",
 	     .text     = std::string("Engine: KytyPS5-UFC6 by Womack1127. Built on the work of InoriRus (Kyty), nmzik and "
 	                             "the KytyPS5 team, peepoxx, Gabo-111, thyaguster, Danteh3-lab and XAndromedaXR "
-	                             "(PORTHEON).\nLatest updates: the Dynasty Team Discord, "
+	                             "(PORTHEON).\nWhen a build strips their credit, the people doing the real work stop sharing it. "
+	                             "Latest updates: the Dynasty Team Discord, "
 	                             "discord.gg/dynasty-team-1471891718155669779") +
 	             CreditLicense},
 	}};
 	return notices;
+}
+
+// The always-on intro card: branding and credit, shown on every build (ShowIntro). Neutral on purpose, so it is fine
+// on this project's own build too; the pointed notices above stay PORTHEON-only.
+struct IntroCard {
+	float       lifetime;
+	std::string title;
+	std::string text;
+};
+static const IntroCard& Intro() {
+	static const IntroCard card {
+	    .lifetime = 5.0f,
+	    .title    = "Womack1127 UFC 6 - Kyty build",
+	    .text     = std::string("Based on KytyPS5 by InoriRus, nmzik, peepoxx and the KytyPS5 team. Free and "
+	                            "open-source. Updates and reports: the Dynasty Team Discord, or "
+	                            "github.com/Womack1127/KytyPS5-UFC6") +
+	                CreditLicense};
+	return card;
 }
 
 // The notice that is due or on screen. (Its age is negative while it waits.)
@@ -901,6 +924,19 @@ bool CreditNoticeActive() noexcept {
 	return CurrentCreditNotice(Clock::now(), &age) != nullptr;
 }
 
+bool IntroActive() noexcept {
+	if (!g_intro_active.load(std::memory_order_acquire)) {
+		return false;
+	}
+	const auto first = g_intro_first_shown.load(std::memory_order_acquire);
+	if (first == 0) {
+		return true; // waiting for its first frame
+	}
+	const float age =
+	    std::chrono::duration<float>(Clock::now().time_since_epoch() - Clock::duration(first)).count();
+	return age < Intro().lifetime;
+}
+
 constexpr float OFF_LIFETIME = 14.0f;
 struct OffNotice {
 	const char* title;
@@ -919,7 +955,7 @@ std::atomic<uint32_t> g_off_notices {0};
 std::atomic<uint32_t> g_off_shown {0}; // each once per session
 
 bool NoticeActive() noexcept {
-	return g_off_notices.load(std::memory_order_acquire) != 0 || CreditNoticeActive();
+	return g_off_notices.load(std::memory_order_acquire) != 0 || CreditNoticeActive() || IntroActive();
 }
 } // namespace
 
@@ -954,6 +990,15 @@ void ShowCreditNotice() {
 	}
 	std::fflush(stdout);
 	g_credit_notices.store(true, std::memory_order_release);
+}
+
+// The always-on intro/credit card: at the game's start on every build, and again when the player opens Credits in the
+// menu. It is not gated on PORTHEON, so it still shows if the pointed notices above are ever removed.
+void ShowIntro() {
+	std::printf("intro: %s | %s\n", Intro().title.c_str(), Intro().text.c_str());
+	std::fflush(stdout);
+	g_intro_first_shown.store(0, std::memory_order_release);
+	g_intro_active.store(true, std::memory_order_release);
 }
 
 struct SystemOverlay::Impl {
@@ -1467,6 +1512,29 @@ struct SystemOverlay::Impl {
 		}
 	}
 
+	void DrawIntroNotice(vk::Extent2D frame_extent, Clock::time_point now) {
+		if (!g_intro_active.load(std::memory_order_acquire) || g_splash_active.load(std::memory_order_acquire)) {
+			return;
+		}
+		// On a PORTHEON build its own notices do the crediting; don't stack a second card on top.
+		if (g_credit_notices.load(std::memory_order_acquire)) {
+			return;
+		}
+		auto first = g_intro_first_shown.load(std::memory_order_acquire);
+		if (first == 0) {
+			g_intro_first_shown.compare_exchange_strong(first, now.time_since_epoch().count(),
+			                                            std::memory_order_acq_rel);
+			first = g_intro_first_shown.load(std::memory_order_acquire);
+		}
+		const float age =
+		    std::chrono::duration<float>(now.time_since_epoch() - Clock::duration(first)).count();
+		if (age >= Intro().lifetime) {
+			g_intro_active.store(false, std::memory_order_release);
+			return;
+		}
+		DrawNotice(frame_extent, Intro().title, Intro().text, age, Intro().lifetime);
+	}
+
 	void DrawCreditNotice(vk::Extent2D frame_extent, Clock::time_point now) {
 		float             age    = 0.0f;
 		const auto* const notice = CurrentCreditNotice(now, &age);
@@ -1926,6 +1994,7 @@ struct SystemOverlay::Impl {
 		} else {
 			DrawIme(snapshot.ime, frame_extent);
 		}
+		DrawIntroNotice(frame_extent, now);
 		DrawCreditNotice(frame_extent, now);
 		DrawOffNotice(frame_extent, now);
 		DrawTrophyNotification(frame_extent, now, performance_bottom);

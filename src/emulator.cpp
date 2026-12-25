@@ -155,6 +155,7 @@ static void Init(const Config::ConfigOptions& cfg, const std::filesystem::path& 
 		Libs::Graphics::InitializeSplashScreen(param_json.parent_path());
 	}
 	Libs::Graphics::ShowCreditNotice();
+	Libs::Graphics::ShowIntro();
 
 	// Initialization order is explicit; destruction is automatic and reversed.
 	subsystems.Initialize<Loader::Timer::Lifecycle>();
