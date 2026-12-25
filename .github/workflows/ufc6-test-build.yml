@@ -51,7 +51,7 @@ jobs:
         working-directory: ufc6/launcher
         run: |
           rc /nologo app.rc || exit /b 1
-          cl /nologo /O2 /W3 /MT /DUNICODE /D_UNICODE /DUFC6_PUBLIC core.c launch.c ui.cpp app.res /Fe:UFC6-Launcher.exe /link /SUBSYSTEM:WINDOWS /MANIFEST:EMBED user32.lib gdi32.lib advapi32.lib shell32.lib ole32.lib comdlg32.lib dxgi.lib dwmapi.lib gdiplus.lib urlmon.lib || exit /b 1
+          cl /nologo /O2 /W3 /MT /DUNICODE /D_UNICODE /DUFC6_PUBLIC core.c launch.c ui.cpp app.res /Fe:UFC6-Launcher.exe /link /SUBSYSTEM:WINDOWS /MANIFEST:EMBED /DEPENDENTLOADFLAG:0x800 user32.lib gdi32.lib advapi32.lib shell32.lib ole32.lib comdlg32.lib dxgi.lib dwmapi.lib gdiplus.lib urlmon.lib || exit /b 1
 
       - name: Self-test
         shell: pwsh
@@ -73,6 +73,40 @@ jobs:
           if (-not $p.WaitForExit(420000)) { $p.Kill(); Write-Output "::warning::Fetching NVIDIA's files did not finish in 7 minutes"; exit 1 }
           if ($p.ExitCode -ne 0) { Write-Output "::warning::The launcher could not fetch NVIDIA's files (code $($p.ExitCode): 20+ the Streamline package, 30+ nvngx_dlss.dll; 1 = not NVIDIA's package, 2 or 3 = unpacking, 4 = writing, 5 = download)"; exit 1 }
           "NVIDIA's files: the launcher fetched and unpacked them on this machine (Streamline package and nvngx_dlss.dll)" | Out-File $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Append
+
+      # The launcher's folder also holds the overlay's version.dll and winmm.dll (made for the engine), and players put
+      # mod DLLs like dxgi.dll there. The launcher must not load any of them (ui.cpp, wWinMain, and /DEPENDENTLOADFLAG).
+      # This puts copies of Windows' own DLLs beside it under those names and looks at what the running launcher has
+      # loaded. A second launcher, built without the guard, shows what the guard changes; that part only reports.
+      - name: The launcher loads no DLLs from its own folder
+        shell: pwsh
+        working-directory: ufc6/launcher
+        run: |
+          New-Item -ItemType Directory -Force plain | Out-Null
+          cmd /c "cl /nologo /O2 /W3 /MT /DUNICODE /D_UNICODE /DUFC6_PUBLIC /DUFC6_NO_DLL_GUARD core.c launch.c ui.cpp app.res /Foplain\ /Feplain\UFC6-Launcher.exe /link /SUBSYSTEM:WINDOWS /MANIFEST:EMBED user32.lib gdi32.lib advapi32.lib shell32.lib ole32.lib comdlg32.lib dxgi.lib dwmapi.lib gdiplus.lib urlmon.lib"
+          if ($LASTEXITCODE) { throw "The launcher without the guard did not build" }
+          function Probe($exe, $names) {
+            $dir = Join-Path $env:RUNNER_TEMP ("dllguard-" + [guid]::NewGuid().ToString('N'))
+            New-Item -ItemType Directory $dir | Out-Null
+            Copy-Item $exe (Join-Path $dir 'UFC6-Launcher.exe')
+            foreach ($n in $names) { Copy-Item (Join-Path $env:SystemRoot "System32\$n") (Join-Path $dir $n) }
+            $p = Start-Process (Join-Path $dir 'UFC6-Launcher.exe') -ArgumentList '--demo' -WorkingDirectory $dir -PassThru
+            Start-Sleep -Seconds 8
+            $alive = -not $p.HasExited
+            $own = @()
+            if ($alive) {
+              $own = @(Get-Process -Id $p.Id -Module | Where-Object { $_.FileName -like "$dir*" -and $_.ModuleName -notlike '*.exe' } | ForEach-Object { $_.ModuleName })
+              $p.Kill()
+            }
+            [pscustomobject]@{ Alive = $alive; Own = $own }
+          }
+          $plain = Probe 'plain\UFC6-Launcher.exe' @('version.dll', 'winmm.dll')
+          $guard = Probe 'UFC6-Launcher.exe' @('version.dll', 'winmm.dll', 'dxgi.dll', 'dwmapi.dll')
+          $line = "DLLs beside the launcher. Without the guard: ran=$($plain.Alive), loaded from its folder: [$($plain.Own -join ', ')]. With the guard: ran=$($guard.Alive), loaded from its folder: [$($guard.Own -join ', ')]"
+          Write-Output $line
+          $line | Out-File $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Append
+          if ($guard.Own.Count) { throw "The launcher loaded DLLs from its own folder: $($guard.Own -join ', ')" }
+          if (-not $guard.Alive) { Write-Output "::warning::The launcher's window did not stay open on this machine, so the DLL check saw nothing" }
 
       - name: SHA-256
         shell: pwsh

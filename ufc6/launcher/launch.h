@@ -177,6 +177,8 @@ int  LaunchVerNewer(const wchar_t *a, const wchar_t *b);     /* version a is new
 void LaunchLogEnding(const char *log, char *out, int cap);  /* the end of a play log, for the issue form */
 /* why the game ended, in plain words, when the end of its log names a cause we know; else empty */
 void LaunchCrashReason(const char *log, wchar_t *out, int cap);
+/* The same from the exit code alone, for a game that never started: Windows could not load one of its files. */
+void LaunchExitReason(unsigned long code, wchar_t *out, int cap);
 void LaunchLogSkipped(const char *log, char *out, int cap); /* the game patches the engine left out on this game version: "No crowd, Pace v3" */
 int  LaunchUpscaler(const LaunchPc *pc);                    /* what the presets upscale with: 1 = DLSS, 2 = FSR */
 double LaunchScreenHz(void);                                /* the primary screen's exact refresh rate, 0 = unknown */

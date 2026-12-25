@@ -16,7 +16,7 @@ if /i "%1"=="private" (set DEF=& set OUT=UFC6-Cheats.exe)
 if /i "%1"=="local" set DEF=/DUFC6_PUBLIC /DUFC6_LOCAL
 rem app.ico comes from makeicon.py (python -I makeicon.py; rerun only to change the icon), the name from brand.h
 rc /nologo app.rc || exit /b 1
-cl /nologo /O2 /W3 /MT /DUNICODE /D_UNICODE %DEF% core.c launch.c ui.cpp app.res /Fe:%OUT% /link /SUBSYSTEM:WINDOWS /MANIFEST:EMBED user32.lib gdi32.lib advapi32.lib shell32.lib ole32.lib comdlg32.lib dxgi.lib dwmapi.lib gdiplus.lib urlmon.lib || exit /b 1
+cl /nologo /O2 /W3 /MT /DUNICODE /D_UNICODE %DEF% core.c launch.c ui.cpp app.res /Fe:%OUT% /link /SUBSYSTEM:WINDOWS /MANIFEST:EMBED /DEPENDENTLOADFLAG:0x800 user32.lib gdi32.lib advapi32.lib shell32.lib ole32.lib comdlg32.lib dxgi.lib dwmapi.lib gdiplus.lib urlmon.lib || exit /b 1
 if not "%1"=="test" exit /b 0
 if not exist e2e mkdir e2e
 cl /nologo /O1 /W3 /MT /DUNICODE /D_UNICODE fakegame.c /Fo:e2e\fakegame.obj /Fe:"e2e\UFC 6.exe" || exit /b 1

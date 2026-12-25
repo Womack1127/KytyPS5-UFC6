@@ -1280,6 +1280,7 @@ void LaunchGetLastSession(LaunchSession *out)
         if (ReadTrimmed(out->logFile, &end, 0, 32768) && end.p) LaunchCrashReason(end.p, out->why, 240);
         free(end.p);
     }
+    if (out->exitKnown && !out->why[0]) LaunchExitReason(out->exitCode, out->why, 240);
 }
 
 static int g_skipAfterCrash;
@@ -1631,6 +1632,17 @@ static int DiedStarting(const char *log)
     if (strstr(log, "Windows cannot load files or start threads"))
         for (int i = 0; i < (int)(sizeof STUCK / sizeof STUCK[0]); i++) if (strstr(log, STUCK[i].line)) return STUCK[i].what;
     return DIED_NO;
+}
+
+/* Windows' codes for "a DLL of this program is missing, damaged, blocked or the wrong kind". The engine needs the files
+   beside it (the overlay's version.dll and winmm.dll among them), and antivirus programs are known to take such files. */
+void LaunchExitReason(unsigned long code, wchar_t *out, int cap)
+{
+    out[0] = 0;
+    if (code == 0xC0000135ul || code == 0xC0000139ul || code == 0xC000007Bul || code == 0xC0000142ul || code == 0xC000012Ful)
+        _snwprintf(out, cap, L"Windows could not load one of the game's files, so it never started. An antivirus may have removed or "
+                   L"blocked one (version.dll, winmm.dll). Extract the zip again into a new folder and allow that folder in your antivirus.");
+    out[cap - 1] = 0;
 }
 
 /* The causes players can do something about. Only the engine's last error counts: a warning far up in a long log is not
@@ -2570,6 +2582,10 @@ int LaunchSelfTest(void)
             /* a retried allocation long before the end is not the cause, nor is anything in a log that ends without an error */
             LaunchCrashReason("vk::Result::eErrorOutOfDeviceMemory, retrying\n--- Error ---\nNot implemented (x)\n", w, 240); if (w[0]) return 9065;
             LaunchCrashReason("", w, 240); if (w[0]) return 9065;
+            LaunchExitReason(0xC0000135ul, w, 240); if (!wcsstr(w, L"never started") || wcslen(w) > 238) return 9102;   /* a DLL is missing */
+            LaunchExitReason(0xC0000139ul, w, 240); if (!wcsstr(w, L"never started")) return 9102;
+            LaunchExitReason(0xC0000005ul, w, 240); if (w[0]) return 9102;                    /* a plain crash says nothing here */
+            LaunchExitReason(1, w, 240); if (w[0]) return 9102;
             {   static const struct { const char *log; const wchar_t *want; } DIED[] = {
                     { "DLSS: asking the video driver for the graphics device; 1.0 of 20.0 GB left\n", L"DLSS started" },
                     { "DLSS: asking the video driver for the graphics device\nDLSS: graphics device ready\nx\n", NULL },

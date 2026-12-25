@@ -2615,6 +2615,17 @@ static LRESULT CALLBACK Proc(HWND w, UINT m, WPARAM wp, LPARAM lp)
 
 int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, LPWSTR cmd, int show)
 {
+#ifndef UFC6_NO_DLL_GUARD   /* the build's test also makes a launcher without it, to show what it changes */
+    /* From here on, Windows looks for system DLLs only in its own folder. The launcher's folder also holds the
+       overlay's version.dll and winmm.dll, which are made for the engine, and players put mod DLLs (dxgi.dll) there.
+       None of them belongs in the launcher: one that does not load on a PC must not keep the launcher from starting.
+       The DLLs the launcher names itself are kept to Windows' folder by the linker (/DEPENDENTLOADFLAG:0x800). */
+    {
+        typedef BOOL (WINAPI *SetDirs)(DWORD);
+        SetDirs setDirs = (SetDirs)(void *)GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "SetDefaultDllDirectories");
+        if (setDirs) setDirs(0x00000800);   /* LOAD_LIBRARY_SEARCH_SYSTEM32 */
+    }
+#endif
     if (cmd && wcsstr(cmd, L"--nvidia-fetch-test")) return NvFetchTest();
     if (cmd && wcsstr(cmd, L"--selftest")) { int r = CoreSelfTest(); return r ? r : LaunchSelfTest(); }
     g_ro = cmd && wcsstr(cmd, L"--readonly");
