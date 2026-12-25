@@ -7,7 +7,8 @@
      UFC6-Cheats.exe                 the launcher & cheats tool
      UFC6-Cheats.exe --selftest      backend self-check, exit code 0 = passed
      UFC6-Cheats.exe --readonly      shows everything, writes nothing into the game
-     UFC6-Cheats.exe --demo [page]   demo data (0-4 cheats, 5 home, 6-12 settings tabs) */
+     UFC6-Cheats.exe --demo [page]   demo data (0-4 cheats, 5 home, 6-12 settings tabs)
+     UFC6-Cheats.exe --nvidia-fetch-test   fetches NVIDIA's files from NVIDIA into a temporary folder, exit code 0 = they arrived */
 #define _CRT_SECURE_NO_WARNINGS
 #include <windows.h>
 #include <windowsx.h>
@@ -48,6 +49,7 @@ using namespace Gdiplus;
 #define WM_DLSS_DONE     (WM_APP + 4)
 #define WM_UPDATE_FOUND  (WM_APP + 5)
 #define WM_UPDATE_READY  (WM_APP + 6)
+#define WM_NV_PROGRESS   (WM_APP + 7)
 
 /* Color palette: midnight-blue surfaces; blue corner = what you can press, red corner = the brand's other half
    (the mark, PLAY's slash, the hero). Red anywhere else means an error or a high cost. */
@@ -269,8 +271,11 @@ static int g_editName = 0;
 static wchar_t g_nameBuf[32];
 static X20Status g_x20st;
 static int g_x20TestBusy = 0;
-static int g_dlssBusy = 0;
+static int g_dlssBusy = 0;             /* NVIDIA's files are being fetched: 1 = nvngx_dlss.dll, 2 = the Streamline package */
 static wchar_t g_dlssTarget[MAX_PATH];
+static volatile LONG g_nvPct = -1;     /* how far the download is, in percent; -1 = not known */
+static volatile LONG g_nvStep = 0;     /* 0 = downloading, 1 = checking and unpacking */
+static int g_nvNeed = 0;               /* LaunchNvNeed for the chosen options, as of RefreshPaths */
 /* Updates: only a release folder (version.txt from make_release.py) checks GitHub for a newer release. */
 static wchar_t g_myVer[32], g_updTag[32], g_updZipName[96], g_updApply[MAX_PATH];
 static wchar_t g_updNotes[16384];                       /* notes that do not fit are not shown at all: v1.3.6's 2,351 were too long for 2048 */
@@ -287,7 +292,7 @@ enum {
     H_COLOR_SWATCH, H_COLOR_PICK, H_NAME_BOX,
     H_BROWSE_PATH, H_DETECT_PATHS, H_ADV_TOGGLE,
     H_X20_TEST, H_X20_LOG, H_DLSS_DOWNLOAD, H_UPDATE, H_CHEATS_FOLDER, H_REPORT, H_AUTO, H_PTG_LOBBY, H_PTG_SOURCE,
-    H_NVFG_SL, H_NVFG_UNLOCK, H_NVFG_DIR
+    H_NVFG_SL, H_NVFG_UNLOCK, H_NVFG_DIR, H_NVFG_GET
 };
 static int g_cheatsOpen = 0;   /* the sidebar's Cheats folder starts closed */
 
@@ -335,10 +340,32 @@ static void RefreshPaths(void)
         return;
     }
     LaunchValidatePaths(g_lv, &g_cfg, &g_pstat);
+    {
+        LaunchPc pc; LaunchDetectPc(g_lv, &g_cfg, &pc);
+        g_nvNeed = LaunchNvNeed(g_lv, &g_cfg, &pc);
+    }
     LaunchGameVersion(g_cfg.gameDir, g_gameVer, 32);
     g_gameNoInfo = LaunchGameInfoMissing(g_cfg.gameDir);
     X20GetStatus(&g_cfg, &g_x20st);
     LoadHeroArt(g_cfg.gameDir);
+}
+
+/* PS5 Pro + DLSS is chosen on a card that can run it, and the only thing in the way is NVIDIA's nvngx_dlss.dll */
+static int NvDlssOnlyMissing(void)
+{
+    return !g_demo && !g_pstat.ok && (g_nvNeed & LNV_DLSS) && g_pstat.itemOk[LPATH_RUN] && g_pstat.itemOk[LPATH_GAME] &&
+           !g_pstat.itemOk[LPATH_DLSS] && g_pstat.itemOk[LPATH_SHADERS];
+}
+
+/* What a button says while NVIDIA's files are fetched */
+static const wchar_t *NvBusyText(wchar_t *buf, int n)
+{
+    LONG pct = g_nvPct;
+    if (g_nvStep) lstrcpynW(buf, L"Unpacking...", n);
+    else if (pct >= 0) _snwprintf(buf, n, L"Downloading %ld%%", pct);
+    else lstrcpynW(buf, L"Downloading...", n);
+    buf[n - 1] = 0;
+    return buf;
 }
 
 /* ---- reusable UI components */
@@ -517,9 +544,12 @@ static void PagePlay(int x, int y0, int w)
                        : elsewhere ? L"Game detected in memory. Cheats are connected and live."
                        : !g_pstat.ok && g_pstat.itemOk[LPATH_RUN] && !g_pstat.itemOk[LPATH_GAME]
                            ? L"Choose your UFC 6 game folder once (the folder with eboot.bin), then press PLAY."
+                       : g_dlssBusy == 2 ? L"Getting NVIDIA's frame generation files. PLAY comes back when it is done."
+                       : g_dlssBusy ? L"Getting NVIDIA's DLSS file. PLAY comes back when it is done."
+                       : NvDlssOnlyMissing() ? L"One download is missing: NVIDIA's DLSS file. Press GET DLSS."
                        : !g_pstat.ok ? L"One or more required paths need attention before launching."
                        : L"Ready to launch with tuned engine switches and active patches.";
-    Text(F_BODY, !g_pstat.ok && !running && !elsewhere ? WARN : TXT2, x + S(24), y + hh - S(38), w - S(260), S(22), sub, 0);
+    Text(F_BODY, (!g_pstat.ok || g_dlssBusy) && !running && !elsewhere ? WARN : TXT2, x + S(24), y + hh - S(38), w - S(260), S(22), sub, 0);
 
     /* Bottom-right big Play CTA */
     int pbw = S(196), pbh = S(50), pbx = x + w - S(24) - pbw, pby = y + hh - S(24) - pbh;
@@ -530,6 +560,14 @@ static void PagePlay(int x, int y0, int w)
     } else if (!g_pstat.ok && g_pstat.itemOk[LPATH_RUN] && !g_pstat.itemOk[LPATH_GAME]) {
         /* first start: the one thing missing is the game folder, so the big button asks for it */
         PlayButton(pbx, pby, pbw, pbh, L"\xE8B7", L"CHOOSE GAME", H_BROWSE_PATH, LPATH_GAME);
+    } else if (g_dlssBusy) {
+        /* NVIDIA's files are on their way: how far, where PLAY is */
+        wchar_t busy[32];
+        Box(pbx, pby, pbw, pbh, S(10), SURF2, LINE2);
+        Text(F_NAME, TXT2, pbx, pby, pbw, pbh, NvBusyText(busy, 32), DT_CENTER);
+    } else if (NvDlssOnlyMissing()) {
+        /* PS5 Pro + DLSS on an RTX card and only NVIDIA's file is missing: the big button gets it */
+        PlayButton(pbx, pby, pbw, pbh, L"\xE896", L"GET DLSS", H_DLSS_DOWNLOAD, 0);
     } else if (!g_pstat.ok) {
         Box(pbx, pby, pbw, pbh, S(10), SURF2, LINE2);
         Text(F_PLAY, TXT3, pbx, pby, pbw, pbh, L"PLAY", DT_CENTER);
@@ -543,10 +581,15 @@ static void PagePlay(int x, int y0, int w)
         int eh = S(52);
         Box(x, y, w, eh, S(8), Mix(SURF, ERRC, .14f), Mix(SURF, ERRC, .55f));
         Text(F_ICON, ERRC, x + S(16), y, S(22), eh, L"\xE7BA", 0);
-        Text(F_BODY, TXT, x + S(44), y, w - S(190), eh, g_pstat.summary, 0);
+        Text(F_BODY, TXT, x + S(44), y, w - S(190), eh,
+             NvDlssOnlyMissing() ? L"PS5 Pro + DLSS needs NVIDIA's DLSS file (about 60 MB). Download it, or turn off PS5 Pro."
+                                 : g_pstat.summary, 0);
         if (g_pstat.itemOk[LPATH_RUN] && !g_pstat.itemOk[LPATH_GAME])
             Button(x + w - S(130), y + S(10), S(116), S(32), L"Choose folder", 3, H_BROWSE_PATH, LPATH_GAME);
-        else
+        else if (NvDlssOnlyMissing()) {
+            wchar_t busy[32];
+            Button(x + w - S(130), y + S(10), S(116), S(32), g_dlssBusy ? NvBusyText(busy, 32) : L"Download", 3, H_DLSS_DOWNLOAD, 0, 0, g_dlssBusy);
+        } else
             Button(x + w - S(130), y + S(10), S(116), S(32), L"Fix paths", 3, H_GOTO_SET, LTAB_ADVANCED);
         y += eh + S(14);
     }
@@ -833,9 +876,10 @@ static void DrawSettingRow(int optIdx, int x, int &y, int w)
     if (nvfg) {
         /* NVIDIA DLSS frame generation: NVIDIA's Streamline files go in the dlss folder (players get them
            from NVIDIA); RTX 20/30 also need MFG Unlocker by dashdogy. Neither ships with this release. */
-        wchar_t miss[160], line[260]; int unl = 0;
+        wchar_t miss[160], line[260], busy[32]; int unl = 0;
         int nmiss = LaunchNvFgStatus(&g_cfg, miss, 160, &unl);
-        if (nmiss) _snwprintf(line, 260, L"Missing in the dlss folder: %s. Get them from NVIDIA's Streamline SDK (bin\\x64).", miss);
+        if (nmiss == 6) wcscpy(line, L"NVIDIA's frame generation files are not in the dlss folder yet. Download gets them from NVIDIA (about 280 MB).");
+        else if (nmiss) _snwprintf(line, 260, L"Missing in the dlss folder: %s. Download gets them from NVIDIA (about 280 MB).", miss);
         else wcscpy(line, L"NVIDIA frame generation files found in the dlss folder.");
         line[259] = 0;
         Text(F_SMALL, nmiss ? WARN : OK, tx, y + S(64), w - S(32), S(20), line, 0);
@@ -843,7 +887,9 @@ static void DrawSettingRow(int optIdx, int x, int &y, int w)
              unl ? L"MFG Unlocker found: RTX 20/30 path on (experimental; turn on Hardware-accelerated GPU scheduling)."
                  : L"RTX 40/50 need nothing more. RTX 20/30 (experimental): add MFGUnlocker.dll to the dlss folder.", 0);
         int bw = S(170), by = y + S(118);
-        Button(tx, by, bw, S(32), L"Get Streamline (NVIDIA)", 1, H_NVFG_SL, 0);
+        /* missing: the launcher fetches and unpacks NVIDIA's package itself; there: NVIDIA's page, as before */
+        if (nmiss && !g_demo) Button(tx, by, bw, S(32), g_dlssBusy ? NvBusyText(busy, 32) : L"Download (NVIDIA)", 3, H_NVFG_GET, 0, 0, g_dlssBusy);
+        else Button(tx, by, bw, S(32), L"Streamline (NVIDIA's page)", 1, H_NVFG_SL, 0);
         Button(tx + bw + S(10), by, bw, S(32), L"Get MFG Unlocker", 1, H_NVFG_UNLOCK, 0);
         Button(tx + 2 * (bw + S(10)), by, bw, S(32), L"Open dlss folder", 1, H_NVFG_DIR, 0);
     }
@@ -911,9 +957,10 @@ static void PageSettings(int x, int y0, int w)
             /* No nvngx_dlss.dll: offer NVIDIA's own copy (github.com/NVIDIA/DLSS) into a dlss folder beside the launcher. */
             int dlBtn = i == LPATH_DLSS && st == 0 && g_lv[LO_PRO] == 1 && !g_demo;
             int dlW = S(150);
+            wchar_t busy[32];
             Text(F_SMALL, TXT2, x + S(16), ly + S(38), w - S(136) - (dlBtn ? dlW + S(8) : 0), S(22), pvals[i][0] ? pvals[i] : L"(not set)", 0);
             if (dlBtn)
-                Button(x + w - S(108) - S(8) - dlW, ly + S(20), dlW, S(30), g_dlssBusy ? L"Downloading..." : L"Download (NVIDIA)",
+                Button(x + w - S(108) - S(8) - dlW, ly + S(20), dlW, S(30), g_dlssBusy ? NvBusyText(busy, 32) : L"Download (NVIDIA)",
                        3, H_DLSS_DOWNLOAD, 0, 0, g_dlssBusy);
             Button(x + w - S(108), ly + S(20), S(92), S(30), L"Browse...", 1, H_BROWSE_PATH, i);
             ly += ph + S(8);
@@ -1772,37 +1819,180 @@ static void OfferUpdate(HWND w)
                         (DWORD)((wcslen(g_updTag) + 1) * sizeof(wchar_t)));
 }
 
-/* Downloads NVIDIA's nvngx_dlss.dll (official, signed, from NVIDIA's DLSS SDK repository) into <launcher folder>\dlss.
-   The user starts it with the Download button; it never runs by itself. */
+/* URLDownloadToFile tells this how far it is, and the window shows the percent. */
+struct NvProgress : IBindStatusCallback {
+    HWND wnd; LONG last;
+    explicit NvProgress(HWND w) : wnd(w), last(-2) {}
+    STDMETHODIMP QueryInterface(REFIID riid, void **out)
+    {
+        if (!out) return E_POINTER;
+        if (IsEqualIID(riid, __uuidof(IUnknown)) || IsEqualIID(riid, __uuidof(IBindStatusCallback))) { *out = this; return S_OK; }
+        *out = NULL;
+        return E_NOINTERFACE;
+    }
+    STDMETHODIMP_(ULONG) AddRef() { return 1; }    /* lives on the worker's stack for the whole download */
+    STDMETHODIMP_(ULONG) Release() { return 1; }
+    STDMETHODIMP OnStartBinding(DWORD, IBinding *) { return S_OK; }
+    STDMETHODIMP GetPriority(LONG *) { return E_NOTIMPL; }
+    STDMETHODIMP OnLowResource(DWORD) { return S_OK; }
+    STDMETHODIMP OnProgress(ULONG done, ULONG total, ULONG, LPCWSTR)
+    {
+        LONG pct = total ? (LONG)((ULONGLONG)done * 100 / total) : -1;
+        if (pct != last) {
+            last = pct;
+            InterlockedExchange(&g_nvPct, pct);
+            if (wnd) PostMessageW(wnd, WM_NV_PROGRESS, 0, 0);
+        }
+        return S_OK;
+    }
+    STDMETHODIMP OnStopBinding(HRESULT, LPCWSTR) { return S_OK; }
+    STDMETHODIMP GetBindInfo(DWORD *, BINDINFO *) { return E_NOTIMPL; }
+    STDMETHODIMP OnDataAvailable(DWORD, DWORD, FORMATETC *, STGMEDIUM *) { return S_OK; }
+    STDMETHODIMP OnObjectAvailable(REFIID, IUnknown *) { return S_OK; }
+};
+
+/* Fetches NVIDIA's files into <launcher folder>\dlss, from NVIDIA's own GitHub (official and signed; never shipped
+   here). g_dlssBusy 1: nvngx_dlss.dll alone, from NVIDIA's DLSS repository. 2: the Streamline SDK package for NVIDIA
+   frame generation, from which LaunchNvUnpack takes the files after checking that it is NVIDIA's package (and
+   nvngx_dlss.dll with them, when the folder has none). The player starts it: with a Download button, or by saying yes
+   when an option they chose needs the files (OfferNvFiles). It never runs by itself.
+   Returns 0 when the files are there, else why: 5 = the download failed, 1 to 4 = LaunchNvUnpack's answer. */
+static int NvFetch(HWND wnd, int what)
+{
+    wchar_t file[MAX_PATH], part[MAX_PATH], url[400];
+    NvProgress progress(wnd);
+    int why = 5;
+    const DWORD fresh = GetTickCount();   /* ?t=: never Windows' stored copy of an earlier, maybe damaged, download */
+    CreateDirectoryW(g_dlssTarget, NULL);
+    _snwprintf(file, MAX_PATH, L"%s\\nvngx_dlss.dll", g_dlssTarget); file[MAX_PATH - 1] = 0;
+    if (what == 2) {
+        wchar_t tmp[MAX_PATH], base[MAX_PATH], work[MAX_PATH], zip[MAX_PATH], cmd[1024];
+        GetTempPathW(MAX_PATH, tmp);
+        _snwprintf(base, MAX_PATH, L"%sUFC6-nvidia", tmp); base[MAX_PATH - 1] = 0;
+        _snwprintf(work, MAX_PATH, L"%s\\files", base); work[MAX_PATH - 1] = 0;
+        _snwprintf(zip, MAX_PATH, L"%s\\streamline-sdk.zip", base); zip[MAX_PATH - 1] = 0;
+        _snwprintf(cmd, 1024, L"cmd.exe /c rd /s /q \"%s\"", work); cmd[1023] = 0;
+        RunWait(cmd);
+        CreateDirectoryW(base, NULL);
+        CreateDirectoryW(work, NULL);
+        /* a whole package from an earlier try that could not be unpacked is not fetched again */
+        WIN32_FILE_ATTRIBUTE_DATA fa;
+        int have = GetFileAttributesExW(zip, GetFileExInfoStandard, &fa) && !fa.nFileSizeHigh && fa.nFileSizeLow == LAUNCH_SL_BYTES;
+        if (!have) {
+            DeleteFileW(zip);
+            _snwprintf(url, 400, L"%s?t=%lu", LAUNCH_SL_URL, fresh); url[399] = 0;
+            /* an error page or half a package has another size: that is a failed download, not a wrong package */
+            have = SUCCEEDED(URLDownloadToFileW(NULL, url, zip, 0, &progress)) && GetFileAttributesExW(zip, GetFileExInfoStandard, &fa) &&
+                   !fa.nFileSizeHigh && fa.nFileSizeLow == LAUNCH_SL_BYTES;
+        }
+        if (have) {
+            InterlockedExchange(&g_nvStep, 1);
+            if (wnd) PostMessageW(wnd, WM_NV_PROGRESS, 0, 0);
+            why = LaunchNvUnpack(zip, LAUNCH_SL_SHA256, work, g_dlssTarget,
+                                 GetFileAttributesW(file) == INVALID_FILE_ATTRIBUTES, RunWait);
+        }
+        if (why != 4) {   /* 4 = could not write into the dlss folder: the package stays for the next try */
+            _snwprintf(cmd, 1024, L"cmd.exe /c rd /s /q \"%s\"", base); cmd[1023] = 0;
+            RunWait(cmd);
+        }
+    } else {
+        _snwprintf(part, MAX_PATH, L"%s\\nvngx_dlss.dll.part", g_dlssTarget); part[MAX_PATH - 1] = 0;
+        _snwprintf(url, 400, L"%s?t=%lu", L"https://raw.githubusercontent.com/NVIDIA/DLSS/main/lib/Windows_x86_64/rel/nvngx_dlss.dll", fresh); url[399] = 0;
+        HRESULT hr = URLDownloadToFileW(NULL, url, part, 0, &progress);
+        WIN32_FILE_ATTRIBUTE_DATA fa;
+        int ok = SUCCEEDED(hr) && GetFileAttributesExW(part, GetFileExInfoStandard, &fa) && fa.nFileSizeLow > 10 * 1024 * 1024 &&
+                 MoveFileExW(part, file, MOVEFILE_REPLACE_EXISTING);
+        if (!ok) DeleteFileW(part);
+        else why = 0;
+    }
+    return why;
+}
+
+/* WM_DLSS_DONE says whether it worked, and in its second number what was fetched (low) and why not (high). */
 static DWORD WINAPI DlssDownloadWorker(LPVOID param)
 {
     HWND wnd = (HWND)param;
-    wchar_t file[MAX_PATH], part[MAX_PATH];
-    CreateDirectoryW(g_dlssTarget, NULL);
-    _snwprintf(file, MAX_PATH, L"%s\\nvngx_dlss.dll", g_dlssTarget); file[MAX_PATH - 1] = 0;
-    _snwprintf(part, MAX_PATH, L"%s\\nvngx_dlss.dll.part", g_dlssTarget); part[MAX_PATH - 1] = 0;
-    HRESULT hr = URLDownloadToFileW(NULL,
-        L"https://raw.githubusercontent.com/NVIDIA/DLSS/main/lib/Windows_x86_64/rel/nvngx_dlss.dll", part, 0, NULL);
-    WIN32_FILE_ATTRIBUTE_DATA fa;
-    int ok = SUCCEEDED(hr) && GetFileAttributesExW(part, GetFileExInfoStandard, &fa) && fa.nFileSizeLow > 10 * 1024 * 1024 &&
-             MoveFileExW(part, file, MOVEFILE_REPLACE_EXISTING);
-    if (!ok) DeleteFileW(part);
-    PostMessageW(wnd, WM_DLSS_DONE, ok, 0);
+    const int what = g_dlssBusy;
+    const int why = NvFetch(wnd, what);
+    PostMessageW(wnd, WM_DLSS_DONE, why == 0, MAKELPARAM(what, why));
     return 0;
 }
 
-static void StartDlssDownload(void)
+/* --nvidia-fetch-test, for the build machine: the real thing. Fetches NVIDIA's package and then nvngx_dlss.dll alone
+   from NVIDIA's GitHub into a temporary folder, with Windows' own tar, and answers 0 when every file is there.
+   20 + why: the package failed, 30 + why: nvngx_dlss.dll alone failed (why as NvFetch), 27/28/38: a file is missing. */
+static int NvFetchTest(void)
 {
-    if (g_dlssBusy) return;
+    wchar_t tmp[MAX_PATH], cmd[1024], dll[MAX_PATH];
+    GetTempPathW(MAX_PATH, tmp);
+    _snwprintf(g_dlssTarget, MAX_PATH, L"%sUFC6-nvidia-fetch-test", tmp); g_dlssTarget[MAX_PATH - 1] = 0;
+    _snwprintf(cmd, 1024, L"cmd.exe /c rd /s /q \"%s\"", g_dlssTarget); cmd[1023] = 0;
+    RunWait(cmd);
+    _snwprintf(dll, MAX_PATH, L"%s\\nvngx_dlss.dll", g_dlssTarget); dll[MAX_PATH - 1] = 0;
+    int why = NvFetch(NULL, 2);   /* the folder has no nvngx_dlss.dll, so the package brings it */
+    if (why) return 20 + why;
+    LaunchConfig c; ZeroMemory(&c, sizeof c); lstrcpynW(c.dlssDir, g_dlssTarget, MAX_PATH);
+    if (LaunchNvFgStatus(&c, NULL, 0, NULL) != 0) return 27;
+    if (GetFileAttributesW(dll) == INVALID_FILE_ATTRIBUTES || !DeleteFileW(dll)) return 28;
+    why = NvFetch(NULL, 1);
+    if (why) return 30 + why;
+    if (GetFileAttributesW(dll) == INVALID_FILE_ATTRIBUTES) return 38;
+    RunWait(cmd);
+    return 0;
+}
+
+static void StartNvDownload(int what)   /* 1 = nvngx_dlss.dll, 2 = the Streamline package */
+{
+    if (g_dlssBusy || g_demo) return;
     wchar_t exe[MAX_PATH];
     GetModuleFileNameW(NULL, exe, MAX_PATH);
     wchar_t *slash = wcsrchr(exe, L'\\');
     if (slash) *slash = 0;
     _snwprintf(g_dlssTarget, MAX_PATH, L"%s\\dlss", exe); g_dlssTarget[MAX_PATH - 1] = 0;
-    g_dlssBusy = 1;
+    InterlockedExchange(&g_nvPct, -1);
+    InterlockedExchange(&g_nvStep, 0);
+    g_dlssBusy = what;
     HANDLE th = CreateThread(NULL, 0, DlssDownloadWorker, g_wnd, 0, NULL);
     if (th) CloseHandle(th);
     else g_dlssBusy = 0;
+}
+
+/* An option the player chose needs NVIDIA's files and the dlss folder lacks them: offers to fetch them, one question.
+   ask: which of LNV_DLSS and LNV_STREAMLINE to ask about. atPlay: PLAY asks (frame generation only; without the DLSS
+   file PLAY cannot be pressed), and No starts the game without frame generation, once asked per launcher run.
+   Returns 1 = go on (with the start), 0 = not now. */
+static int OfferNvFiles(int atPlay, int ask)
+{
+    static int declined;
+    if (g_demo || g_ro || g_scriptMode) return 1;
+    LaunchPc pc; LaunchDetectPc(g_lv, &g_cfg, &pc);
+    const int need = LaunchNvNeed(g_lv, &g_cfg, &pc) & ask;
+    if (!need) return 1;
+    if (g_dlssBusy) {
+        if (atPlay) MessageBoxW(g_wnd, L"NVIDIA's files are still being downloaded. Press PLAY again when it is done.", APP_TITLE, MB_OK | MB_ICONINFORMATION);
+        return !atPlay;
+    }
+    if (atPlay && declined) return 1;
+    wchar_t text[900];
+    if (need & LNV_STREAMLINE)
+        _snwprintf(text, 900,
+                   L"NVIDIA frame generation needs NVIDIA's Streamline files, and they are not in the dlss folder yet.\n\n"
+                   L"Download them now? The launcher gets NVIDIA's package (about 280 MB) from NVIDIA's GitHub, checks it and "
+                   L"puts the files in the dlss folder beside the launcher. They are NVIDIA's software, under NVIDIA's license.\n\n"
+                   L"RTX 40 and 50 cards need nothing more. RTX 20 and 30 cards also need the MFG Unlocker (Settings > Graphics).%s",
+                   atPlay ? L"\n\nYes = download now, then press PLAY again\nNo = start without frame generation" : L"");
+    else
+        _snwprintf(text, 900,
+                   L"PS5 Pro + DLSS needs NVIDIA's DLSS file (nvngx_dlss.dll), and it is not in the dlss folder yet.\n\n"
+                   L"Download it now? The launcher gets it (about 60 MB) from NVIDIA's GitHub and puts it in the dlss folder "
+                   L"beside the launcher. It is NVIDIA's software, under NVIDIA's license.");
+    text[899] = 0;
+    if (MessageBoxW(g_wnd, text, APP_TITLE, MB_YESNO | MB_ICONQUESTION) != IDYES) {
+        if (atPlay) declined = 1;
+        return 1;
+    }
+    StartNvDownload(need & LNV_STREAMLINE ? 2 : 1);
+    return !atPlay;
 }
 
 static void StartBleTestDialog(HWND owner)
@@ -2042,6 +2232,9 @@ static void Click(const Hot &h, int x)
         g_lv[h.a] = h.b;
         if (!g_demo) LaunchSave(h.a, h.b);
         if (h.a == LO_PRO || h.a == LO_ENGINE) RefreshPaths();
+        /* the option just chosen needs NVIDIA's files: offer to fetch them right here */
+        if (h.a == LO_PRO && h.b) OfferNvFiles(0, (h.b == 1 ? LNV_DLSS : 0) | LNV_STREAMLINE);
+        else if (h.a == LO_FG && h.b == 2) OfferNvFiles(0, LNV_STREAMLINE);
         break;
     case H_LSLIDER: {
         const LaunchOpt *o = &LOPTS[h.a];
@@ -2091,11 +2284,13 @@ static void Click(const Hot &h, int x)
         break;
     case H_ADV_TOGGLE: g_advOpen = !g_advOpen; break;
     case H_X20_TEST:   StartBleTestDialog(g_wnd); break;
-    case H_DLSS_DOWNLOAD: StartDlssDownload(); break;
+    case H_DLSS_DOWNLOAD: StartNvDownload(1); break;
+    case H_NVFG_GET:   StartNvDownload(2); break;
     case H_UPDATE:     StartUpdate(g_wnd); break;
     case H_X20_LOG:    if (!g_demo) X20OpenLog(); break;
     case H_PLAY:
         if (g_demo) break;
+        if (!OfferNvFiles(1, LNV_STREAMLINE)) break;   /* NVIDIA frame generation without NVIDIA's files: fetch them first? */
         /* Never change how the game runs without telling the player: after a crash, ask (1.3.5 hotfix). */
         if (LaunchAfterCrashPending() && MessageBoxW(g_wnd,
                 L"Your last game crashed.\n\n"
@@ -2264,12 +2459,31 @@ static LRESULT CALLBACK Proc(HWND w, UINT m, WPARAM wp, LPARAM lp)
                        L"github.com/Womack1127/KytyPS5-UFC6/releases instead.", APP_TITLE, MB_OK | MB_ICONWARNING);
         Refresh();
         return 0;
+    case WM_NV_PROGRESS:
+        Refresh();
+        return 0;
     case WM_DLSS_DONE:
         g_dlssBusy = 0;
+        Refresh();   /* the page behind a message below shows the end as well */
         if (wp) {
             lstrcpynW(g_cfg.dlssDir, g_dlssTarget, MAX_PATH);
             LaunchSavePath(LPATH_DLSS, g_cfg.dlssDir);
             RefreshPaths();
+            lstrcpynW(g_toast, LOWORD(lp) == 2 ? L"NVIDIA's frame generation files are in the dlss folder. Ready to play."
+                                               : L"NVIDIA's DLSS file is in the dlss folder. Ready to play.", 240);
+            g_toastUntil = GetTickCount() + 5000; SetTimer(w, 3, 5100, NULL);
+        } else if (LOWORD(lp) == 2) {
+            static const wchar_t *const WHY[6] = {
+                L"", L"The download is not NVIDIA's package: it is damaged, or NVIDIA changed it.",
+                L"Windows could not unpack NVIDIA's package.", L"A file in NVIDIA's package is missing or not as expected.",
+                L"Could not write into the dlss folder beside the launcher. Put the launcher in a folder you can write to (not Program Files).",
+                L"Could not download NVIDIA's Streamline package. Check your internet connection." };
+            wchar_t text[700];
+            _snwprintf(text, 700, L"%s\n\nYou can try again, or get the package yourself from github.com/NVIDIA-RTX/Streamline/releases "
+                                  L"(version 2.14.16) and copy the sl.*.dll files and nvngx_dlssg.dll from its bin\\x64 folder into the dlss folder.",
+                       WHY[HIWORD(lp) <= 5 ? HIWORD(lp) : 5]);
+            text[699] = 0;
+            MessageBoxW(w, text, APP_TITLE, MB_OK | MB_ICONWARNING);
         } else {
             MessageBoxW(w, L"Could not download nvngx_dlss.dll from NVIDIA.\n\nCheck your internet connection and try again, or get it from "
                            L"github.com/NVIDIA/DLSS (lib\\Windows_x86_64\\rel) and choose its folder with Browse...",
@@ -2401,6 +2615,7 @@ static LRESULT CALLBACK Proc(HWND w, UINT m, WPARAM wp, LPARAM lp)
 
 int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, LPWSTR cmd, int show)
 {
+    if (cmd && wcsstr(cmd, L"--nvidia-fetch-test")) return NvFetchTest();
     if (cmd && wcsstr(cmd, L"--selftest")) { int r = CoreSelfTest(); return r ? r : LaunchSelfTest(); }
     g_ro = cmd && wcsstr(cmd, L"--readonly");
     g_demo = cmd && wcsstr(cmd, L"--demo");

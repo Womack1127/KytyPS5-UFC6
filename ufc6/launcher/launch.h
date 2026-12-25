@@ -188,7 +188,26 @@ void LaunchFsrDir(const LaunchConfig *cfg, wchar_t *out, int n);   /* AMD FSR ru
 void LaunchFgDir(const LaunchConfig *cfg, wchar_t *out, int n);
 /* NVIDIA frame generation files in the dlss folder: returns how many are missing (names in missing),
    *unlocker = 1 when MFGUnlocker.dll is there too. */
-int  LaunchNvFgStatus(const LaunchConfig *cfg, wchar_t *missing, int n, int *unlocker);    /* AMD frame generation runtime folder */   /* sets the hardware-dependent options in v (no save) */
+int  LaunchNvFgStatus(const LaunchConfig *cfg, wchar_t *missing, int n, int *unlocker);
+/* NVIDIA's files that the chosen options need and the dlss folder lacks, on a card that can use them (an RTX card):
+   LNV_DLSS = nvngx_dlss.dll for PS5 Pro + DLSS, LNV_STREAMLINE = the Streamline files for NVIDIA frame generation.
+   The launcher fetches them on the player's PC from NVIDIA's own GitHub; they are never shipped here. */
+#define LNV_DLSS       1
+#define LNV_STREAMLINE 2
+int  LaunchNvNeed(const int *v, const LaunchConfig *cfg, const LaunchPc *pc);
+/* NVIDIA's Streamline SDK package, the version the engine is built for (3rdparty/Streamline/include/sl_version.h):
+   where it is, its SHA-256 as GitHub lists it, and its size in bytes. */
+extern const wchar_t *const LAUNCH_SL_URL;
+extern const char *const LAUNCH_SL_SHA256;
+#define LAUNCH_SL_BYTES 276016170u
+/* Takes NVIDIA's files out of the downloaded package zip into dir (the dlss folder): the zip must have the SHA-256
+   sha, run starts Windows' tar on it (0 = it worked) to unpack bin\x64 into the empty folder work, and every file
+   must have the size NVIDIA's has before any of them moves into dir. Reflex's NvLowLatencyVk.dll and NVIDIA's license
+   texts come with them. withDlss: nvngx_dlss.dll as well.
+   0 = done, 1 = not NVIDIA's package (damaged or changed), 2 = could not unpack it, 3 = a file is missing or has
+   another size, 4 = could not write into dir. */
+int  LaunchNvUnpack(const wchar_t *zip, const char *sha, const wchar_t *work, const wchar_t *dir, int withDlss,
+                    int (*run)(wchar_t *cmd));    /* AMD frame generation runtime folder */   /* sets the hardware-dependent options in v (no save) */
 
 extern const LaunchOpt LOPTS[NLOPTS];
 extern const wchar_t *LTAB_NAME[NLTABS];

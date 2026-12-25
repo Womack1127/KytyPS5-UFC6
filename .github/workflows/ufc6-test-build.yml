@@ -61,6 +61,19 @@ jobs:
           if (-not $p.WaitForExit(120000)) { $p.Kill(); throw "The self-test did not finish in 2 minutes" }
           if ($p.ExitCode -ne 0) { throw "The self-test failed with code $($p.ExitCode)" }
 
+      # The launcher gets NVIDIA's DLSS and frame generation files on the player's PC (launch.c, LaunchNvUnpack). This
+      # does it for real, on Windows: NVIDIA's package from NVIDIA's GitHub, its checksum, Windows' own tar. It may
+      # fail without stopping the build, because it needs NVIDIA's download to be there; a warning says so.
+      - name: NVIDIA files (real download, checksum and Windows tar)
+        shell: pwsh
+        working-directory: ufc6/launcher
+        continue-on-error: true
+        run: |
+          $p = Start-Process .\UFC6-Launcher.exe -ArgumentList '--nvidia-fetch-test' -PassThru
+          if (-not $p.WaitForExit(420000)) { $p.Kill(); Write-Output "::warning::Fetching NVIDIA's files did not finish in 7 minutes"; exit 1 }
+          if ($p.ExitCode -ne 0) { Write-Output "::warning::The launcher could not fetch NVIDIA's files (code $($p.ExitCode): 20+ the Streamline package, 30+ nvngx_dlss.dll; 1 = not NVIDIA's package, 2 or 3 = unpacking, 4 = writing, 5 = download)"; exit 1 }
+          "NVIDIA's files: the launcher fetched and unpacked them on this machine (Streamline package and nvngx_dlss.dll)" | Out-File $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Append
+
       - name: SHA-256
         shell: pwsh
         run: |

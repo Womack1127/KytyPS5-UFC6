@@ -105,7 +105,7 @@ const LaunchOpt LOPTS[NLOPTS] = {
       L"Upscaler: DLSS for NVIDIA RTX, FSR for any card.",
       L"Performance: High", LTAB_GRAPHICS, LK_SEG, 1, 0, 0, 0, 0, 3, { L"Off", L"PS5 Pro + DLSS", L"PS5 Pro + FSR" } },
     { "dlss", L"Upscaler quality",
-      L"Internal render size for DLSS or FSR. DLAA (native AA for FSR) runs at native resolution. With FSR at 1080p or less, choose Quality or DLAA: lower ones look unsteady.",
+      L"Size drawn inside (DLAA = full size). FSR up to 1080p: use Quality or DLAA.",
       L"Performance: High", LTAB_GRAPHICS, LK_SEG, 1, 3, 0, 0, 0, 5, { L"DLAA", L"Quality", L"Balanced", L"Performance", L"Ultra Perf." } },
     { "fsr_ver", L"FSR version",
       L"Auto picks the newest for your card. If FSR is slow, try FSR 3.",
@@ -335,6 +335,62 @@ int LaunchNvFgStatus(const LaunchConfig *cfg, wchar_t *missing, int n, int *unlo
     JoinPath(p, MAX_PATH, cfg->dlssDir, L"MFGUnlocker.dll");
     if (unlocker) *unlocker = PathExists(p);
     return count;
+}
+
+/* NVIDIA's files in bin\x64 of the Streamline SDK 2.14.16 package, with their sizes there. The first six are the
+   ones LaunchNvFgStatus asks for. Then what Reflex needs on Vulkan, NVIDIA's license texts for these files, and last
+   the same nvngx_dlss.dll that NVIDIA's DLSS repository has (only when the dlss folder has none). */
+const wchar_t *const LAUNCH_SL_URL =
+    L"https://github.com/NVIDIA-RTX/Streamline/releases/download/v2.14.16/streamline-sdk-v2.14.16.zip";
+const char *const LAUNCH_SL_SHA256 = "32041e51db0cab709a271b72a352281b690c2abbd669a827809401a5dd23956b";
+#define SL_NFILES 10
+static const struct { const wchar_t *name; unsigned size; } SL_FILES[SL_NFILES] = {
+    { L"sl.interposer.dll", 652928 }, { L"sl.common.dll", 843904 },       { L"sl.dlss_g.dll", 637056 },
+    { L"sl.reflex.dll", 388736 },     { L"sl.pcl.dll", 360064 },          { L"nvngx_dlssg.dll", 7506544 },
+    { L"NvLowLatencyVk.dll", 57840 }, { L"reflex.license.txt", 20504 },   { L"nvngx_dlss.license.txt", 26727 },
+    { L"nvngx_dlss.dll", 58956912 } };
+
+int LaunchNvNeed(const int *v, const LaunchConfig *cfg, const LaunchPc *pc)
+{
+    if (!v[LO_PRO] || LaunchUpscaler(pc) != 1) return 0;   /* a GTX, Radeon or Intel card can use neither */
+    int need = 0;
+    wchar_t probe[MAX_PATH];
+    JoinPath(probe, MAX_PATH, cfg->dlssDir, L"nvngx_dlss.dll");
+    if (v[LO_PRO] == 1 && !PathExists(probe)) need |= LNV_DLSS;
+    if (v[LO_FG] == 2 && LaunchNvFgStatus(cfg, NULL, 0, NULL) > 0) need |= LNV_STREAMLINE;
+    return need;
+}
+
+int LaunchNvUnpack(const wchar_t *zip, const char *sha, const wchar_t *work, const wchar_t *dir, int withDlss,
+                   int (*run)(wchar_t *cmd))
+{
+    const int count = withDlss ? SL_NFILES : SL_NFILES - 1;
+    char hex[65];
+    wchar_t cmd[1400], from[MAX_PATH], to[MAX_PATH];
+    /* open until it is unpacked: other programs can read the zip but not change it after the check */
+    HANDLE zh = CreateFileW(zip, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
+    if (zh == INVALID_HANDLE_VALUE) return 1;
+    int why = LaunchFileSha256(zh, hex) && !strcmp(hex, sha) ? 0 : 1;
+    if (!why) {
+        int len = _snwprintf(cmd, 1400, L"tar.exe -xf \"%s\" -C \"%s\"", zip, work);
+        for (int i = 0; i < count && len > 0 && len < 1300; i++)
+            len += _snwprintf(cmd + len, 1400 - len, L" bin/x64/%s", SL_FILES[i].name);
+        cmd[1399] = 0;
+        if (len <= 0 || len >= 1300 || run(cmd) != 0) why = 2;
+    }
+    CloseHandle(zh);
+    for (int i = 0; i < count && !why; i++) {
+        WIN32_FILE_ATTRIBUTE_DATA fa;
+        _snwprintf(from, MAX_PATH, L"%s\\bin\\x64\\%s", work, SL_FILES[i].name); from[MAX_PATH - 1] = 0;
+        if (!GetFileAttributesExW(from, GetFileExInfoStandard, &fa) || fa.nFileSizeHigh || fa.nFileSizeLow != SL_FILES[i].size) why = 3;
+    }
+    if (!why) CreateDirectoryW(dir, NULL);
+    for (int i = 0; i < count && !why; i++) {
+        _snwprintf(from, MAX_PATH, L"%s\\bin\\x64\\%s", work, SL_FILES[i].name); from[MAX_PATH - 1] = 0;
+        JoinPath(to, MAX_PATH, dir, SL_FILES[i].name);
+        if (!MoveFileExW(from, to, MOVEFILE_REPLACE_EXISTING | MOVEFILE_COPY_ALLOWED)) why = 4;
+    }
+    return why;
 }
 
 static void ParentDir(const wchar_t *dir, wchar_t *out, int cap)
@@ -2369,6 +2425,49 @@ int LaunchFileSha256(HANDLE h, char hex[65])
 }
 
 /* ---------------------------------------------------------------- self-test */
+/* Self-test stand-in for Windows' tar: makes the files that the command names, in the folder after -C, with the sizes
+   NVIDIA's have (g_fakeTarShort: the last one a byte short). g_fakeTarCode is what it answers. */
+static int g_fakeTarCode, g_fakeTarShort, g_fakeTarCalls;
+static int FakeTar(wchar_t *cmd)
+{
+    wchar_t work[MAX_PATH], path[MAX_PATH];
+    g_fakeTarCalls++;
+    if (g_fakeTarCode) return g_fakeTarCode;
+    const wchar_t *c = wcsstr(cmd, L" -C \"");
+    if (!c || wcsncmp(cmd, L"tar.exe -xf \"", 13)) return 99;
+    lstrcpynW(work, c + 5, MAX_PATH);
+    wchar_t *q = wcschr(work, L'"');
+    if (!q) return 99;
+    *q = 0;
+    JoinPath(path, MAX_PATH, work, L"bin"); CreateDirectoryW(path, NULL);
+    JoinPath(path, MAX_PATH, work, L"bin\\x64"); CreateDirectoryW(path, NULL);
+    for (int i = 0; i < SL_NFILES; i++) {
+        wchar_t member[64]; _snwprintf(member, 64, L" bin/x64/%s", SL_FILES[i].name); member[63] = 0;
+        const wchar_t *m = wcsstr(cmd, member);
+        if (!m || (m[wcslen(member)] != 0 && m[wcslen(member)] != L' ')) continue;
+        wchar_t rel[96]; _snwprintf(rel, 96, L"bin\\x64\\%s", SL_FILES[i].name); rel[95] = 0;
+        JoinPath(path, MAX_PATH, work, rel);
+        HANDLE h = CreateFileW(path, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL);
+        if (h == INVALID_HANDLE_VALUE) return 98;
+        SetFilePointer(h, (LONG)SL_FILES[i].size - (g_fakeTarShort && i == 5 ? 1 : 0), NULL, FILE_BEGIN);
+        SetEndOfFile(h); CloseHandle(h);
+    }
+    return 0;
+}
+
+static void SelfTestWipe(const wchar_t *dir)   /* a test folder with NVIDIA's file names in it, and its bin\x64 */
+{
+    static const wchar_t *const sub[] = { L"bin\\x64", L"" };
+    wchar_t d[MAX_PATH], f[MAX_PATH];
+    for (int k = 0; k < 2; k++) {
+        JoinPath(d, MAX_PATH, dir, sub[k]);
+        for (int i = 0; i < SL_NFILES; i++) { JoinPath(f, MAX_PATH, d, SL_FILES[i].name); DeleteFileW(f); }
+        if (k == 0) { RemoveDirectoryW(d); JoinPath(d, MAX_PATH, dir, L"bin"); RemoveDirectoryW(d); }
+    }
+    JoinPath(f, MAX_PATH, dir, L"package.zip"); DeleteFileW(f);
+    RemoveDirectoryW(dir);
+}
+
 int LaunchSelfTest(void)
 {
     /* 1. Render-scale displacement hex bytes (byte-exact with original checks 9001, 9002, 9006) */
@@ -2638,6 +2737,50 @@ int LaunchSelfTest(void)
         int ok = WriteFile(h, "abc", 3, &wrote, NULL) && LaunchFileSha256(h, hex) && !strcmp(hex, ABC);
         CloseHandle(h);
         if (!ok) return 9055;
+    }
+    {   /* NVIDIA's files: what is asked for, and the unpack step with a stand-in for tar */
+        LaunchPc rtx, amd; ZeroMemory(&rtx, sizeof rtx); ZeroMemory(&amd, sizeof amd);
+        rtx.vendor = 0x10DE; wcscpy(rtx.gpu, L"NVIDIA GeForce RTX 4070"); amd.vendor = 0x1002; wcscpy(amd.gpu, L"AMD Radeon RX 6700 XT");
+        wchar_t tmp[MAX_PATH], work[MAX_PATH], dest[MAX_PATH], zip[MAX_PATH], probe[MAX_PATH]; char hex[65]; DWORD wrote;
+        GetTempPathW(MAX_PATH, tmp); JoinPath(work, MAX_PATH, tmp, L"_ufc6-nv-work"); JoinPath(dest, MAX_PATH, tmp, L"_ufc6-nv-dlss");
+        SelfTestWipe(work); SelfTestWipe(dest);
+        CreateDirectoryW(work, NULL);
+        LaunchConfig c; ZeroMemory(&c, sizeof c); lstrcpynW(c.dlssDir, dest, MAX_PATH);
+        int a[NLOPTS]; ZeroMemory(a, sizeof a);
+        if (LaunchNvNeed(a, &c, &rtx)) return 9094;                                   /* PS5 Pro off: nothing */
+        a[LO_PRO] = 1;
+        if (LaunchNvNeed(a, &c, &rtx) != LNV_DLSS || LaunchNvNeed(a, &c, &amd)) return 9094;
+        a[LO_FG] = 2;
+        if (LaunchNvNeed(a, &c, &rtx) != (LNV_DLSS | LNV_STREAMLINE)) return 9094;
+        a[LO_PRO] = 2;                                                              /* FSR with NVIDIA frame generation */
+        if (LaunchNvNeed(a, &c, &rtx) != LNV_STREAMLINE || LaunchNvNeed(a, &c, &amd)) return 9094;
+        a[LO_FG] = 1;
+        if (LaunchNvNeed(a, &c, &rtx)) return 9094;
+        if (strlen(LAUNCH_SL_SHA256) != 64 || !wcsstr(LAUNCH_SL_URL, L"/v2.14.16/")) return 9095;
+
+        JoinPath(zip, MAX_PATH, work, L"package.zip");
+        HANDLE h = CreateFileW(zip, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ, NULL, CREATE_ALWAYS, 0, NULL);
+        if (h == INVALID_HANDLE_VALUE) return 9096;
+        int ok = WriteFile(h, "not a real zip", 14, &wrote, NULL) && LaunchFileSha256(h, hex);
+        CloseHandle(h);
+        if (!ok) return 9096;
+        g_fakeTarCalls = 0; g_fakeTarCode = 0; g_fakeTarShort = 0;
+        if (LaunchNvUnpack(zip, LAUNCH_SL_SHA256, work, dest, 0, FakeTar) != 1 || g_fakeTarCalls) return 9097;   /* not NVIDIA's package: tar never runs */
+        g_fakeTarCode = 1;
+        if (LaunchNvUnpack(zip, hex, work, dest, 0, FakeTar) != 2 || g_fakeTarCalls != 1) return 9098;
+        g_fakeTarCode = 0; g_fakeTarShort = 1;
+        if (LaunchNvUnpack(zip, hex, work, dest, 0, FakeTar) != 3) return 9099;
+        JoinPath(probe, MAX_PATH, dest, L"sl.interposer.dll");
+        if (PathExists(probe)) return 9099;                                         /* one wrong file: none of them moves */
+        g_fakeTarShort = 0;
+        if (LaunchNvUnpack(zip, hex, work, dest, 0, FakeTar) != 0 || LaunchNvFgStatus(&c, NULL, 0, NULL) != 0) return 9100;
+        JoinPath(probe, MAX_PATH, dest, L"NvLowLatencyVk.dll");
+        if (!PathExists(probe)) return 9100;                                        /* Reflex's file comes with them */
+        JoinPath(probe, MAX_PATH, dest, L"nvngx_dlss.dll");
+        a[LO_PRO] = 1; a[LO_FG] = 2;
+        if (PathExists(probe) || LaunchNvNeed(a, &c, &rtx) != LNV_DLSS) return 9100;   /* without withDlss the DLSS file stays out */
+        if (LaunchNvUnpack(zip, hex, work, dest, 1, FakeTar) != 0 || !PathExists(probe) || LaunchNvNeed(a, &c, &rtx)) return 9101;
+        SelfTestWipe(work); SelfTestWipe(dest);
     }
     /* 5b. X20 option defaults, parent-dir derivation, and command-line format (no processes started) */
     if (strcmp(LOPTS[LO_X20].id, "x20") || LOPTS[LO_X20].def != 0) return 9016;

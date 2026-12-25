@@ -74,9 +74,9 @@ opens again. Your settings, saves, shader cache and DLSS file stay.
 
 PS5 PRO + DLSS (optional, NVIDIA RTX)
 PS5 Pro mode upscales with NVIDIA DLSS, which needs NVIDIA's nvngx_dlss.dll in the "dlss" folder next to the
-launcher. Easiest: Settings > Advanced > Upscaler folder > "Download (NVIDIA)" fetches it from NVIDIA's own
-GitHub (github.com/NVIDIA/DLSS). PORTHEON users: it is found automatically. Then turn on
-Settings > Graphics > Upscaling / PS5 Pro.
+launcher. The launcher gets it for you: choose "PS5 Pro + DLSS" in Settings > Graphics > Upscaling / PS5 Pro
+and say Yes, or press GET DLSS on the Home page. It comes from NVIDIA's own GitHub (github.com/NVIDIA/DLSS,
+about 60 MB) and is not included here, because it is NVIDIA's file. PORTHEON users: it is found automatically.
 
 PS5 PRO + FSR (optional, any graphics card)
 PS5 Pro mode can upscale with AMD FSR instead. AMD's software picks the newest FSR version for your card (FSR 4
@@ -97,10 +97,14 @@ runtime is included in the "fsr" folder. Turn on Settings > Graphics > Frame
 generation and pick "AMD FSR". Menus, HUD and text that stand still are kept out of the generated frames.
 
 NVIDIA FRAME GENERATION (optional, RTX 40/50; RTX 20/30 experimental with MFG Unlocker)
-NVIDIA DLSS frame generation runs through NVIDIA Streamline. NVIDIA's files are not included:
+NVIDIA DLSS frame generation runs through NVIDIA Streamline. NVIDIA's files are not included, and the
+launcher gets them for you:
 1. In Settings > Graphics > Frame generation, pick "NVIDIA" (PS5 Pro mode must be on).
-2. Click "Get Streamline (NVIDIA)" and download streamline-sdk-v2.x.x.zip (not the arm64 ones).
-3. Click "Open dlss folder" and copy these files from the zip's bin\\x64 folder into it:
+2. Say Yes when the launcher asks, or click "Download (NVIDIA)" there. It downloads NVIDIA's Streamline
+   package 2.14.16 from NVIDIA's own GitHub (about 280 MB, once), checks that it is NVIDIA's, and puts the
+   files it needs into the dlss folder, with NVIDIA's license texts.
+3. By hand instead: get streamline-sdk-v2.14.16.zip from github.com/NVIDIA-RTX/Streamline/releases (not the
+   arm64 ones) and copy these files from its bin\\x64 folder into the dlss folder:
    sl.interposer.dll, sl.common.dll, sl.dlss_g.dll, sl.reflex.dll, sl.pcl.dll, nvngx_dlssg.dll,
    NvLowLatencyVk.dll (nvngx_dlss.dll from the same folder also gives you the DLSS upscaler).
 4. RTX 20/30 only (experimental): click "Get MFG Unlocker", download MFGUnlocker-vX.Y.Z.zip and copy
@@ -228,9 +232,10 @@ def main():
     for f in spv + sorted(f for f in rep.glob("*.meta") if not skip(f)):
         shutil.copy2(f, out / "shaders" / f.name)
     (out / "dlss" / "PUT nvngx_dlss.dll HERE.txt").write_bytes(
-        b"PS5 Pro + DLSS (RTX graphics cards) needs NVIDIA's nvngx_dlss.dll here. The launcher can download it:\r\n"
-        b"Settings > Advanced > Upscaler folder > Download (NVIDIA).\r\n"
-        b"NVIDIA frame generation also needs NVIDIA's Streamline files here: see README.txt.\r\n")
+        b"PS5 Pro + DLSS (RTX graphics cards) needs NVIDIA's nvngx_dlss.dll here. The launcher gets it for you:\r\n"
+        b"choose PS5 Pro + DLSS in Settings > Graphics and say Yes, or press GET DLSS on the Home page.\r\n"
+        b"NVIDIA frame generation also needs NVIDIA's Streamline files here. The launcher gets those too, when\r\n"
+        b"you choose NVIDIA under Settings > Graphics > Frame generation. See README.txt.\r\n")
     brand = re.search(r'BRAND_NAME\s+L"([^"]+)"', (ROOT / "launcher" / "brand.h").read_text(encoding="ascii"))[1]
     readme = README.format(brand=brand, ver=a.ver, amd_note=AMD_NOTE if a.amd else "")
     if a.amd:   # the AMD set has its own note; the main build's AMD lines do not apply to it

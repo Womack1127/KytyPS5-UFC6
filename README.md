@@ -24,8 +24,10 @@ The launcher picks good graphics settings on its first start and remembers your 
 (resolution, PS5 Pro + DLSS, shadows, crowd, audio, controller, cheats) is in its menus. Cheats sit in one
 **Cheats** folder in the left menu and are all off until you turn them on.
 
-PS5 Pro mode upscales with NVIDIA DLSS (RTX cards): put `nvngx_dlss.dll` in the `dlss` folder next to the
-launcher (found automatically if PORTHEON is installed). Not shipped here: it is NVIDIA's file.
+PS5 Pro mode upscales with NVIDIA DLSS (RTX cards), which needs NVIDIA's `nvngx_dlss.dll` in the `dlss` folder
+next to the launcher. The launcher downloads it from NVIDIA's own GitHub when you choose PS5 Pro + DLSS (found
+automatically if PORTHEON is installed). The same goes for NVIDIA's Streamline files for NVIDIA frame generation.
+Not shipped here: they are NVIDIA's files.
 
 ### Report a problem
 
