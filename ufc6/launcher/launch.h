@@ -168,6 +168,10 @@ typedef struct {
 } LaunchPc;
 void LaunchDetectPc(const int *v, const LaunchConfig *cfg, LaunchPc *pc);
 void LaunchAutoSettings(const LaunchPc *pc, int *v);
+/* Whether the PC is below what the game needs: 0 = no, 1 = expect a bad time, 2 = expect it not to be playable.
+   what lists the parts that are too small, one per line. */
+int  LaunchWeakPc(const LaunchPc *pc, wchar_t *what, int n);
+int  LaunchWeakPcNew(const LaunchPc *pc);                   /* 1 = the player was not told about this hardware yet; remembers it */
 int  LaunchUsableUpscaler(const LaunchPc *pc, int pro, int fsrThere);   /* the LO_PRO a start uses */
 int  LaunchVerNewer(const wchar_t *a, const wchar_t *b);     /* version a is newer than b */
 void LaunchLogEnding(const char *log, char *out, int cap);  /* the end of a play log, for the issue form */

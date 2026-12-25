@@ -1963,6 +1963,24 @@ static void GoPage(int p)
     if (p == PAGE_MOVES && !g_demo && g_s.game == G_CONNECTED && (g_s.moves == M_IDLE || g_s.moves == M_NOTFOUND)) { g_autoFind = 1; CoreFind(); }
 }
 
+/* PLAY on a PC below what the game needs: say so before the first start, once for this hardware. 0 = the player chose
+   not to start. */
+static int WarnWeakPc(void)
+{
+    LaunchPc pc; wchar_t what[512], msg[1400];
+    LaunchDetectPc(g_lv, &g_cfg, &pc);
+    int weak = LaunchWeakPc(&pc, what, 512);
+    if (!weak || !LaunchWeakPcNew(&pc)) return 1;
+    _snwprintf(msg, 1400, weak == 2
+                   ? L"This PC is too weak for UFC 6.\n\n%s\nExpect it to be unplayable: very low FPS, crashes, or it may not start at all. "
+                     L"That is the hardware, so there is nothing we can do about it.\n\nTry it anyway?"
+                   : L"This PC is below what UFC 6 needs.\n\n%s\nExpect low FPS, stutter and maybe crashes, even on the lowest settings. "
+                     L"\"Auto for my PC\" in Settings picks the best ones for it.\n\nStart the game?",
+               what);
+    msg[1399] = 0;
+    return MessageBoxW(g_wnd, msg, APP_TITLE, MB_YESNO | MB_ICONWARNING) == IDYES;
+}
+
 static void Click(const Hot &h, int x)
 {
     if (h.kind != H_NAME_BOX) CommitUserName();
@@ -2087,6 +2105,7 @@ static void Click(const Hot &h, int x)
                 L"Yes = crash report run\nNo = start normally",
                 APP_TITLE, MB_YESNO | MB_ICONQUESTION) == IDNO)
             LaunchSkipAfterCrash();
+        if (!WarnWeakPc()) break;
         g_launchErr = LaunchStart(g_lv, &g_cfg, g_launchMsg, 300) != 0; g_launchMsg[299] = 0;
         if (!g_launchErr) LaunchGetLastSession(&g_sess);
         SetTimer(g_wnd, 5, 1000, NULL);

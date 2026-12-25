@@ -702,6 +702,37 @@ void LaunchAutoSettings(const LaunchPc *pc, int *v)
     v[LO_ENGINE] = 0; v[LO_ASYNC_PIPE] = 1; v[LO_SHADER_PRE] = 1;
 }
 
+/* The limits go by the problem reports: the three from cards with 4 GB are all about the game closing (#16, #27, #33),
+   the two with 6 GB about it not starting (#31) or lag and a crash (#25); the engine alone asks Windows for 13.5 GB of
+   memory. The limits for the processor are an estimate. The age of a card is not judged: an RX 580 with 8 GB reached
+   60 FPS (#43). */
+int LaunchWeakPc(const LaunchPc *pc, wchar_t *what, int n)
+{
+    int level = 0, k = 0;
+    if (n > 0) what[0] = 0;
+#define WEAK(l, ...) do { if ((l) > level) level = (l); \
+        if (k >= 0 && k < n - 1) { int w = _snwprintf(what + k, n - k - 1, __VA_ARGS__); k = w < 0 ? n - 1 : k + w; what[k] = 0; } } while (0)
+    if (!pc->gpu[0] || pc->vramMb < 1024)
+        WEAK(2, L"  Graphics: %s. The game needs a real graphics card with 8 GB or more.\n", pc->gpu[0] ? pc->gpu : L"only built-in graphics found");
+    else if (pc->vramMb < 7500)
+        WEAK(pc->vramMb < 5500 ? 2 : 1, L"  Graphics: %s with %d GB of video memory. 8 GB or more is recommended.\n", pc->gpu, (pc->vramMb + 512) / 1024);
+    if (pc->ramGb > 0 && pc->ramGb < 14)
+        WEAK(pc->ramGb < 10 ? 2 : 1, L"  Memory: %d GB of RAM. 16 GB or more is recommended.\n", pc->ramGb);
+    if (pc->threads > 0 && pc->threads < 8)
+        WEAK(pc->threads < 6 ? 2 : 1, L"  Processor: %d threads. 8 or more is recommended.\n", pc->threads);
+#undef WEAK
+    return level;
+}
+
+int LaunchWeakPcNew(const LaunchPc *pc)
+{
+    wchar_t now[192], told[192] = L"";
+    _snwprintf(now, 192, L"%s|%d|%d|%d", pc->gpu, pc->vramMb, pc->ramGb, pc->threads); now[191] = 0;
+    if (RegReadStr(L"launch.weak_pc_told", told, 192) && !wcscmp(told, now)) return 0;
+    RegWriteStr(L"launch.weak_pc_told", now);
+    return 1;
+}
+
 /* AMD's FSR runtime (amd_fidelityfx_loader_vk.dll + amd_fidelityfx_upscaler_vk.dll): the fsr folder beside
    the dlss folder (the launcher's own, or PORTHEON's novo\fsr beside novo\dlss). */
 static void SiblingOfDlss(const LaunchConfig *cfg, const wchar_t *name, wchar_t *out, int n)
@@ -1791,6 +1822,11 @@ int LaunchMakeReport(const int *v, const LaunchConfig *cfg, const wchar_t *extra
     MEMORYSTATUSEX ms; ms.dwLength = sizeof ms; GlobalMemoryStatusEx(&ms);
     wchar_t cpuLine[160]; _snwprintf(cpuLine, 160, L"%s (%lu threads)", cpu, si.dwNumberOfProcessors); cpuLine[159] = 0;
     BufF(&r, L"Windows:  %s\r\nCPU:      %s\r\nRAM:      %.0f GB\r\n", winv, cpuLine, ms.ullTotalPhys / 1073741824.0);
+    {
+        LaunchPc pc; wchar_t what[512]; LaunchDetectPc(v, cfg, &pc);
+        int weak = LaunchWeakPc(&pc, what, 512);
+        if (weak) BufF(&r, L"PC check: %s\r\n%s", weak == 2 ? L"far below what the game needs" : L"below what the game needs", what);
+    }
     DEVMODEW dm; ZeroMemory(&dm, sizeof dm); dm.dmSize = sizeof dm;
     if (EnumDisplaySettingsW(NULL, ENUM_CURRENT_SETTINGS, &dm))
         BufF(&r, L"Screen:   %lux%lu @ %lu Hz\r\n", dm.dmPelsWidth, dm.dmPelsHeight, dm.dmDisplayFrequency);
@@ -2392,6 +2428,23 @@ int LaunchSelfTest(void)
         LaunchAutoSettings(&amd, a);
         if (a[LO_PRO] || a[LO_RES] != RES_810 || a[LO_CROWD] || a[LO_OUTPUT] != OUT_1080) return 9033;
         LaunchPc gtx = { L"NVIDIA GeForce GTX 1080", 0x10DE, 8192, 0, 12, 16, 1920, 1080 }, none; ZeroMemory(&none, sizeof none);
+        {   /* the message for PCs that are too weak */
+            struct { const wchar_t *gpu; int mb, ram, threads, level; const wchar_t *says; } weak[] = {
+                { L"NVIDIA GeForce RTX 3090", 24340, 32, 24, 0, L"" },       { L"NVIDIA GeForce RTX 5060", 7957, 16, 12, 0, L"" },
+                { L"AMD Radeon RX 580", 8148, 32, 12, 0, L"" },              { L"NVIDIA GeForce RTX 3060 Ti", 8018, 15, 8, 0, L"" },
+                { L"NVIDIA GeForce GTX 1060 6GB", 6052, 16, 12, 1, L"with 6 GB of video memory" },
+                { L"NVIDIA GeForce GTX 1650", 3964, 16, 8, 2, L"with 4 GB of video memory" },
+                { L"Intel(R) UHD Graphics", 128, 16, 12, 2, L"real graphics card" }, { L"", 0, 16, 12, 2, L"only built-in graphics found" },
+                { L"NVIDIA GeForce RTX 4070", 11994, 12, 12, 1, L"12 GB of RAM" }, { L"NVIDIA GeForce RTX 4070", 11994, 8, 12, 2, L"8 GB of RAM" },
+                { L"AMD Radeon RX 6750 XT", 12272, 16, 6, 1, L"6 threads" },  { L"AMD Radeon RX 6750 XT", 12272, 16, 4, 2, L"4 threads" } };
+            for (int i = 0; i < (int)(sizeof weak / sizeof weak[0]); i++) {
+                LaunchPc w; wchar_t what[512], tiny[8];
+                ZeroMemory(&w, sizeof w); lstrcpynW(w.gpu, weak[i].gpu, 128);
+                w.vramMb = weak[i].mb; w.ramGb = weak[i].ram; w.threads = weak[i].threads;
+                if (LaunchWeakPc(&w, what, 512) != weak[i].level || (weak[i].level && !wcsstr(what, weak[i].says)) || (!weak[i].level && what[0])) return 9090 + i;
+                if (LaunchWeakPc(&w, tiny, 8) != weak[i].level || wcslen(tiny) > 7) return 9089;
+            }
+        }
         if (LaunchUsableUpscaler(&gtx, 1, 1) != 2 || LaunchUsableUpscaler(&amd, 1, 1) != 2 || LaunchUsableUpscaler(&amd, 1, 0) != 1 ||
             LaunchUsableUpscaler(&big, 1, 1) != 1 || LaunchUsableUpscaler(&amd, 0, 1) != 0 || LaunchUsableUpscaler(&big, 2, 1) != 2) return 9056;
         {
