@@ -37,6 +37,8 @@ bool                              g_block_opens    = false;
 int                               g_output_waiters = 0;
 bool                              g_block_outputs  = false;
 
+std::atomic_uint64_t g_process_time {0}; // microseconds, see KernelGetProcessTime below
+
 void Check(bool value, const char* text) {
 	if (!value) {
 		std::fprintf(stderr, "AudioOut2PortTests: failed: %s\n", text);
@@ -446,24 +448,27 @@ void TestPushConsumesPcm() {
 	AudioOut2::AudioOut2ContextDestroy(context);
 }
 
-// A queue of 8 grains of 512 samples plays for 85.3 ms.
+// 6000 grains of 512 samples play for exactly 64 s. Measured with the tests' own clock (KernelGetProcessTime below: 1 ms
+// further with every call), which is the one the queue goes by; a grain rounded down to whole microseconds would be
+// 4 ms short.
 void TestQueueDrainsAtSampleRate() {
 	const auto context = CreateContext(8);
 	const auto param   = MakeParam();
 	AudioOut2::AudioOut2PortHandle port = 0;
 	Check(AudioOut2::AudioOut2PortCreate(context, AsParam(&param), &port) == OK, "device port create failed");
-	for (int i = 0; i < 8; i++) {
-		Check(AudioOut2::AudioOut2ContextPush(context, 0) == OK, "a free queue refused a push");
+	constexpr uint64_t Second = 1000000;
+	const uint64_t     start  = g_process_time;
+	const auto         took   = [&] { return g_process_time - start; };
+	for (int pushed = 0; pushed < 6000 && took() < 70 * Second;) {
+		pushed += AudioOut2::AudioOut2ContextPush(context, 0) == OK ? 1 : 0; // refused while the queue is full
 	}
 	uint32_t queued = 0, available = 0;
-	const auto start = std::chrono::steady_clock::now();
 	do {
-		std::this_thread::sleep_for(std::chrono::milliseconds(1));
 		Check(AudioOut2::AudioOut2ContextGetQueueLevel(context, &queued, &available) == OK, "queue level failed");
-	} while (queued != 0 && std::chrono::steady_clock::now() - start < std::chrono::seconds(5));
-	const auto took = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+	} while (queued != 0 && took() < 70 * Second);
 	Check(queued == 0, "the queue never drained");
-	Check(took >= 8 * 512 / 48.0 - 1.0, "the queue drained faster than the sound plays");
+	Check(took() >= 64 * Second, "the queue drained faster than the sound plays");
+	Check(took() <= 64 * Second + 5000, "the queue drained slower than the sound plays");
 
 	AudioOut2::AudioOut2PortDestroy(port);
 	AudioOut2::AudioOut2ContextDestroy(context);
@@ -623,8 +628,7 @@ uint32_t AudioOutOutputs(const OutputParam* params, uint32_t num, bool blocking)
 namespace Libs::LibKernel {
 
 uint64_t KYTY_SYSV_ABI KernelGetProcessTime() {
-	static std::atomic_uint64_t now {0};
-	return now.fetch_add(1000);
+	return g_process_time.fetch_add(1000);
 }
 
 } // namespace Libs::LibKernel
