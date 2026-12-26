@@ -541,6 +541,11 @@ void TestStreams(const std::vector<Stream>& streams, const std::vector<uint32_t>
 				std::copy(commands.begin(), commands.end(), buffer.begin());
 				commands = std::span<const uint32_t>(buffer).first(commands.size());
 			}
+			if (p == &player) {
+				// The counters start anew every 5 seconds (TestInterval). Compare wants them for all of the streams, which
+				// take longer than that where a sleep of microseconds lasts milliseconds (Windows).
+				player.cp.m_forker->m_stats.window = std::chrono::steady_clock::now();
+			}
 			p->Play(commands, streams[i].truth);
 		}
 	}
@@ -842,7 +847,9 @@ void TestRandom(uint32_t rounds, bool calm) {
 			}
 		});
 	}
-	for (uint32_t round = 0; round < rounds; round++) {
+	// (The rounds with sleeps take 2 s in all, and minutes where each sleep lasts 16 ms: there, as many as fit in one.)
+	const auto start = std::chrono::steady_clock::now();
+	for (uint32_t round = 0; round < rounds && (calm || std::chrono::steady_clock::now() - start < std::chrono::minutes(1)); round++) {
 		std::mt19937        random(round);
 		std::vector<Stream> streams(1 + random() % 3);
 		for (auto& s: streams) {
