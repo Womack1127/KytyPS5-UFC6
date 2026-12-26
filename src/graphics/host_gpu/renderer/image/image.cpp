@@ -1329,7 +1329,10 @@ Image::Image(GraphicContext& graphics, CommandScheduler& scheduler, const ImageI
 	}
 
 	if (!graphics.CreateImage(create, backing)) {
-		EXIT("failed to create image: extent=%ux%ux%u format=%d layers=%u levels=%u\n",
+		// The reason first: the launcher reads "ErrorOutOfDeviceMemory" here and tells the player that the
+		// card's memory was full, and which settings free some.
+		EXIT("failed to create image: %s, extent=%ux%ux%u format=%d layers=%u levels=%u\n",
+		     vk::to_string(GraphicContext::LastCreateImageError()).c_str(),
 		     create.extent.width, create.extent.height, create.extent.depth,
 		     static_cast<int>(create.format), create.arrayLayers, create.mipLevels);
 	}

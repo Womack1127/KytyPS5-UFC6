@@ -386,6 +386,14 @@ bool ImageRecyclable(const vk::ImageCreateInfo& info) {
 }
 } // namespace
 
+namespace {
+thread_local vk::Result t_last_create_image_error = vk::Result::eSuccess;
+} // namespace
+
+vk::Result GraphicContext::LastCreateImageError() noexcept {
+	return t_last_create_image_error;
+}
+
 bool GraphicContext::CreateImage(const vk::ImageCreateInfo& exclusive_info, VulkanImage& image) {
 	KYTY_PROFILER_FUNCTION();
 	EXIT_IF(allocator == nullptr || image.image != nullptr || image.allocation != nullptr);
@@ -455,6 +463,7 @@ bool GraphicContext::CreateImage(const vk::ImageCreateInfo& exclusive_info, Vulk
 	}
 	image.image = native_image;
 	if (result != vk::Result::eSuccess) {
+		t_last_create_image_error = result;
 		LogMemoryBudget();
 		return false;
 	}

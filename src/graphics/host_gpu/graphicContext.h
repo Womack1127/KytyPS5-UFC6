@@ -197,6 +197,9 @@ struct GraphicContext {
 	};
 	[[nodiscard]] std::vector<HeapUsage> GetHeapUsage() const;
 	[[nodiscard]] bool     CreateImage(const vk::ImageCreateInfo& info, VulkanImage& image);
+	// Why this thread's last CreateImage returned false (eSuccess when it never did), for the message of
+	// the caller that ends the game: a full card (#53) read "failed to create image" without a reason.
+	[[nodiscard]] static vk::Result LastCreateImageError() noexcept;
 	void                   DeleteImage(VulkanImage& image);
 
 	uint32_t screen_width  = 0;

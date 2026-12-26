@@ -719,6 +719,17 @@ void LaunchEnumGpus(LaunchGpuList *out)
     fac->lpVtbl->Release(fac);
 }
 
+/* Which of the PC's graphics cards the game uses, as far as the launcher can tell: the one picked in GPU adapter
+   (picked = that setting: 0 = automatic), else the one with the most video memory. Asked once per card in DXGI's
+   order: n = how many came before, mb = this one's video memory, bestMb = the most so far (the report starts at -1
+   and so names a chip without memory of its own when there is nothing else). On a
+   laptop DXGI lists the built-in chip first, and the report named that one (#51, #53: "Intel(R) UHD Graphics, 0 GB"
+   for a game that ran on an RTX 3050). */
+static int GpuIsUsed(int picked, int n, int mb, int bestMb)
+{
+    return picked > 0 ? n == picked - 1 : mb > bestMb;
+}
+
 /* ---------------------------------------------------------------- "Auto for my PC" (only on the player's click) */
 void LaunchDetectPc(const int *v, const LaunchConfig *cfg, LaunchPc *pc)
 {
@@ -734,7 +745,7 @@ void LaunchDetectPc(const int *v, const LaunchConfig *cfg, LaunchPc *pc)
             DXGI_ADAPTER_DESC1 d;
             if (SUCCEEDED(ad->lpVtbl->GetDesc1(ad, &d)) && !(d.Flags & DXGI_ADAPTER_FLAG_SOFTWARE)) {
                 int mb = (int)(d.DedicatedVideoMemory >> 20);
-                if (v[LO_GPU] > 0 ? n == v[LO_GPU] - 1 : mb > pc->vramMb) {
+                if (GpuIsUsed(v[LO_GPU], n, mb, pc->vramMb)) {   /* vramMb starts at 0: a chip without memory of its own is no card */
                     pc->vramMb = mb; pc->vendor = d.VendorId; lstrcpynW(pc->gpu, d.Description, 128);
                 }
                 n++;
@@ -2054,7 +2065,7 @@ int LaunchCrashReason(const char *log, wchar_t *out, int cap)
     } else if (strstr(from, "Could not load Vulkan") || strstr(from, "Unable to find a compatible Vulkan Driver") ||
                strstr(from, "but loader supports only") || strstr(from, "Could not query Vulkan loader")) {
         _snwprintf(out, cap, L"Windows has no working Vulkan driver. Install the newest driver of your graphics card, then restart Windows.");
-    } else if (strstr(from, "ErrorOutOfDeviceMemory")) {
+    } else if (strstr(from, "ErrorOutOfDeviceMemory") || strstr(from, "ErrorOutOfHostMemory")) {
         _snwprintf(out, cap, L"The graphics card's memory was full. Choose a lower quality or resolution, and close other games and browsers.");
         hint = LHINT_VRAM;
     } else if (strstr(from, "ErrorDeviceLost")) {
@@ -2400,7 +2411,7 @@ int LaunchMakeReport(const int *v, const LaunchConfig *cfg, const wchar_t *extra
         BufF(&r, L"Screen:   %lux%lu @ %lu Hz\r\n", dm.dmPelsWidth, dm.dmPelsHeight, dm.dmDisplayFrequency);
 
     /* graphics cards with their driver versions */
-    wchar_t gpu1[192] = L"";
+    wchar_t gpu1[192] = L""; int gpuN = 0, gpuBestMb = -1;   /* gpu1: the card the game uses, for the issue form */
     IDXGIFactory1 *fac = NULL;
     static const GUID kFac1 = { 0x770aae78, 0xf26f, 0x4dba, { 0xa8, 0x29, 0x25, 0x3c, 0x83, 0xd1, 0xb3, 0x87 } };
     static const GUID kDev = { 0x54ec77fa, 0x1377, 0x44e6, { 0x8c, 0x32, 0x88, 0xfd, 0x5f, 0x44, 0xc8, 0x4c } };   /* IDXGIDevice */
@@ -2418,7 +2429,9 @@ int LaunchMakeReport(const int *v, const LaunchConfig *cfg, const wchar_t *extra
                 }
                 _snwprintf(line, 192, L"%s, %.0f GB, driver %s", d.Description, d.DedicatedVideoMemory / 1073741824.0, drv); line[191] = 0;
                 BufF(&r, L"GPU %u:    %s\r\n", i + 1, line);
-                if (!gpu1[0]) lstrcpynW(gpu1, line, 192);
+                {   int mb = (int)(d.DedicatedVideoMemory >> 20);
+                    if (GpuIsUsed(v[LO_GPU], gpuN, mb, gpuBestMb)) { gpuBestMb = mb; lstrcpynW(gpu1, line, 192); }
+                    gpuN++; }
             }
             ad->lpVtbl->Release(ad); ad = NULL;
         }
@@ -3096,6 +3109,17 @@ int LaunchSelfTest(void)
             if (strcmp(o, "gpu-checkpoint: a\nvkQueueSubmit failed: ErrorDeviceLost (-4), tick=7\n--- Fatal Error ---\nstack: 0x1")) return 9123;   /* nothing twice */
             LaunchLogEnding("\r\n\r\nPlease send this report\r\n", o, sizeof o); if (o[0]) return 9123;
         }
+        {   /* the card the game uses: a laptop lists its built-in chip first */
+            static const int gpusLaptop[] = { 128, 6052 }, gpusDesktop[] = { 24135 }, gpusTwo[] = { 8031, 11994 }, gpusNone[] = { 0, 0 };
+            static const struct { const int *mb; int n, picked, want; } gpuCases[] = {
+                { gpusLaptop, 2, 0, 1 }, { gpusLaptop, 2, 1, 0 }, { gpusLaptop, 2, 2, 1 }, { gpusDesktop, 1, 0, 0 }, { gpusTwo, 2, 0, 1 }, { gpusTwo, 2, 1, 0 },
+                { gpusNone, 2, 0, 0 }, { gpusLaptop, 2, 5, -1 } };                /* a pick that is not there: no card, as before */
+            for (int t = 0; t < (int)(sizeof gpuCases / sizeof gpuCases[0]); t++) {
+                int used = -1, best = -1;
+                for (int i = 0; i < gpuCases[t].n; i++) if (GpuIsUsed(gpuCases[t].picked, i, gpuCases[t].mb[i], best)) { used = i; best = gpuCases[t].mb[i]; }
+                if (used != gpuCases[t].want) return 9125;
+            }
+        }
         {   /* the issue form's settings line names the cheats that are on */
             wchar_t w[420], many[400] = L"Launcher: x\r\nCheats on: "; int k = (int)wcslen(many);
             SettingsWithCheats(L"High", L"Launcher: v1 (public)\r\nCheats on: none\r\n", w, 420); if (wcscmp(w, L"High")) return 9124;
@@ -3374,6 +3398,9 @@ int LaunchSelfTest(void)
         if (LaunchCrashReason("frame 1\nsomething we never saw\n", w, 240) != LHINT_LADDER || w[0]) return 9111;
         if (LaunchCrashReason("--- Error ---\nvk::Queue::submit: ErrorDeviceLost\n", w, 240) != LHINT_DRIVER || !w[0]) return 9111;
         if (LaunchCrashReason("--- Error ---\nErrorOutOfDeviceMemory\n", w, 240) != LHINT_VRAM || !w[0]) return 9111;
+        if (LaunchCrashReason("--- Error ---\nfailed to create image: ErrorOutOfDeviceMemory, extent=1024x1024x1 format=141 layers=1 levels=11\n in src\\x.cpp:1\n", w, 240) != LHINT_VRAM ||
+            !wcsstr(w, L"memory was full")) return 9111;
+        if (LaunchCrashReason("--- Error ---\nfailed to create image: ErrorOutOfHostMemory, extent=1x1x1 format=37 layers=1 levels=1\n", w, 240) != LHINT_VRAM) return 9111;
         if (LaunchCrashReason("--- Error ---\nFailed to apply game cheat x\n", w, 240) != LHINT_SAID || !w[0]) return 9111;
         if (LaunchCrashReason("draw-packet: cmd=0xc0042700 flags=0x3f800000 known=0x20 count=9 max=6 thread=second\n--- Error ---\n"
                               "Not implemented ((flags & ~0x20u) != 0) in pm4Handlers.cpp:1740\n", w, 240) != LHINT_SAID ||
