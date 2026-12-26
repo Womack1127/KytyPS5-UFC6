@@ -114,7 +114,7 @@ const LaunchOpt LOPTS[NLOPTS] = {
       L"Doubles shown frames (60 to 120). Needs PS5 Pro mode and a 120 Hz+ screen.",
       L"Smoothness: High", LTAB_GRAPHICS, LK_SEG, 0, 0, 0, 0, 0, 3, { L"Off", L"AMD FSR", L"NVIDIA" } },
     { "lowlat", L"Low latency",
-      L"Less controller lag: the game runs at most 2 frames ahead, plus NVIDIA Reflex (with NVIDIA's files in the dlss folder) or AMD Anti-Lag (new, please tell us how it feels). May cost a little FPS.",
+      L"Less controller lag: the game runs at most 2 frames ahead, plus AMD Anti-Lag where the driver has it (new, please tell us how it feels). May cost a little FPS. NVIDIA Reflex is left out for now: with it the game closed while starting on some PCs.",
       NULL, LTAB_GRAPHICS, LK_TOGGLE, 0, 0, 0, 1, 1, 0, { 0 } },
     { "fastcopy", L"Faster screen copy",
       L"Each frame reaches the screen about 2.5 ms sooner (less controller lag). In our tests it cost 0 to 0.5 FPS. On AMD it may also lift a 30 FPS lock (untested). Does nothing with Low latency or frame generation on.",
@@ -1639,11 +1639,14 @@ int LaunchStart(const int *v, const LaunchConfig *cfg, wchar_t *msg, int n)
     int nvfg = v[LO_PRO] && v[LO_FG] == 2;
     wchar_t unlocker[MAX_PATH]; JoinPath(unlocker, MAX_PATH, cfg->dlssDir, L"MFGUnlocker.dll");
     Env(L"KYTY_DLSSG", nvfg ? L"1" : NULL);
-    /* Low latency: the engine caps frames ahead on any card and adds Reflex when NVIDIA's Streamline files are in
-       the dlss folder, or Anti-Lag when AMD's driver offers it (antiLag.h). NVIDIA frame generation already runs
-       Reflex by itself. */
+    /* Low latency: the engine caps frames ahead on any card and adds Anti-Lag when AMD's driver offers it
+       (antiLag.h). NVIDIA frame generation already runs Reflex by itself. Reflex without frame generation is left
+       out (KYTY_REFLEX=0): with it the game closed while starting on two RTX 4090 PCs (#50). Until v1.3.7-test4 its
+       mode never reached the driver either (dlssg.cpp, ApplyReflexMode). A tester turns it on with KYTY_REFLEX=1 in
+       launcher-env.txt, which is applied last; the dlss folder is passed for that. */
     int lowlat = v[LO_LOWLAT] && !nvfg;
     Env(L"KYTY_LOW_LATENCY", lowlat ? L"1" : NULL);
+    Env(L"KYTY_REFLEX", lowlat ? L"0" : NULL);
     Env(L"KYTY_DLSSG_DIR", nvfg || lowlat ? cfg->dlssDir : NULL);
     Env(L"KYTY_DLSSG_UNLOCKER", nvfg && PathExists(unlocker) ? unlocker : NULL);
     Env(L"KYTY_DLSSG_LOG", nvfg || lowlat ? L"1" : NULL);   /* Streamline's own messages in the play log: why it did not start */
@@ -1985,8 +1988,8 @@ int LaunchCrashReason(const char *log, wchar_t *out, int cap)
         _snwprintf(out, cap, L"The game closed while frame generation started. Turn Frame generation off under Settings > Graphics. "
                    L"Please report it with the log.");
     } else if (died == DIED_STREAMLINE) {
-        _snwprintf(out, cap, L"The game closed while NVIDIA's Streamline started. Turn Low latency and Frame generation off under "
-                   L"Settings > Graphics. Please report it with the log.");
+        _snwprintf(out, cap, L"The game closed while NVIDIA's Streamline started. Turn Frame generation off under "
+                   L"Settings > Graphics (and take KYTY_REFLEX=1 out of launcher-env.txt if you added it). Please report it with the log.");
     } else if (strstr(log, "fork-draws: the ") && strstr(log, " does not come back")) {   /* in play or at the end */
         _snwprintf(out, cap, L"Multi-thread rendering got stuck. Please report it with the log, and turn Multi-thread rendering off "
                    L"under Settings until then.");

@@ -19,6 +19,8 @@ struct GraphicContext;
 //                            KYTY_FRAMEGEN_DIR).
 //   KYTY_LOW_LATENCY=1       When KYTY_DLSSG is off: enable Low Latency mode (frames-ahead cap,
 //                            default 2, plus Reflex-only Streamline if present on NVIDIA GPUs).
+//   KYTY_REFLEX=0            With KYTY_LOW_LATENCY: no Reflex (Streamline is not loaded), only the
+//                            frames-ahead cap. The launcher sets it since v1.3.7-test5 (#50).
 //   KYTY_DLSSG_DIR=<folder>  Folder holding sl.interposer.dll and Streamline plugins (falls back to
 //                            KYTY_DLSS_DIR if unset).
 //   KYTY_DLSSG_UNLOCKER=<p>  Optional full path to MFGUnlocker.dll for RTX 20/30; loaded via
