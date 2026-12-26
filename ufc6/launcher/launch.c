@@ -3069,7 +3069,7 @@ int LaunchSelfTest(void)
             LaunchLogEnding("Last words: 1234567890\xc3\xa9", o, sizeof o); if (strcmp(o, "Last words: 1234567890")) return 9059;
         }
         {   /* the end of a real crash: the reason line arrives, the two idle lines do not, and what the card was doing comes first */
-            static char lg[6000], o[800], small[300]; int k = 0;
+            static char lg[6000], o[800], little[300]; int k = 0;
             k += sprintf(lg + k, "gpu-checkpoints: graphics queue, 3 entries (newest checkpoint 9)\r\n"
                                  "gpu-checkpoint: stage=TopOfPipe checkpoint=8 zone=draw key=00000000deadbeef\r\n"
                                  "gpu-checkpoint: stage=BottomOfPipe checkpoint=7 zone=dispatch key=0000000000000001\r\n"
@@ -3089,9 +3089,9 @@ int LaunchSelfTest(void)
             if (!fatal || !draw || !addr || draw != o || addr > fatal || !strstr(o, "Fork build Womack1127/KytyPS5-UFC6 d9196d9\n--- Fatal")) return 9121;
             if (strstr(o, "Please send") || strstr(o, "--- Build ---") || strstr(o, "D:\\a") || strstr(o, "zone=blit") || strchr(o, '\r')) return 9121;
             if (!strstr(o, "ring line 149 of the report\nFork build") || strlen(o) > 799 || o[strlen(o) - 1] != 'c') return 9121;
-            LaunchLogEnding(lg, small, sizeof small);                    /* little room: the end keeps its lines whole */
-            if (!strstr(small, "masterSemaphore.cpp:402\nstack: 0x1410b64a2") || strstr(small, "Please send") || strlen(small) > 299 || small[strlen(small) - 1] != 'c') return 9122;
-            if (strncmp(small, "gpu-checkpoint: stage=TopOfPipe checkpoint=8", 44) || strstr(small, "device-fault")) return 9122;
+            LaunchLogEnding(lg, little, sizeof little);                  /* little room: the end keeps its lines whole */
+            if (!strstr(little, "masterSemaphore.cpp:402\nstack: 0x1410b64a2") || strstr(little, "Please send") || strlen(little) > 299 || little[strlen(little) - 1] != 'c') return 9122;
+            if (strncmp(little, "gpu-checkpoint: stage=TopOfPipe checkpoint=8", 44) || strstr(little, "device-fault")) return 9122;
             LaunchLogEnding("gpu-checkpoint: a\nvkQueueSubmit failed: ErrorDeviceLost (-4), tick=7\n--- Fatal Error ---\nstack: 0x1\n", o, sizeof o);
             if (strcmp(o, "gpu-checkpoint: a\nvkQueueSubmit failed: ErrorDeviceLost (-4), tick=7\n--- Fatal Error ---\nstack: 0x1")) return 9123;   /* nothing twice */
             LaunchLogEnding("\r\n\r\nPlease send this report\r\n", o, sizeof o); if (o[0]) return 9123;
