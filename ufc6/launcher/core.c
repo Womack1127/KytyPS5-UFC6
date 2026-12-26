@@ -27,6 +27,7 @@
    Self-check: UFC6-Cheats.exe --selftest (exit code 0 = passed; else step*100 + cheat index). */
 #define _CRT_SECURE_NO_WARNINGS
 #include "core.h"
+#include "launch.h"   /* LAUNCH_GEAR_CHEAT_ID and _NAME, for the self-test */
 #include <tlhelp32.h>
 #include <psapi.h>
 #include <stdio.h>
@@ -859,6 +860,11 @@ int CoreSelfTest(void)
 {
     unsigned long long lo = ~0ULL, hi = 0; HANDLE me = GetCurrentProcess();
     NtInit();
+    {   /* the cheat the crash advice names is in the table under that id and that name (launch.h) */
+        int at = -1;
+        for (int c = 0; c < NCHEATS; c++) if (!strcmp(CHEATS[c].id, LAUNCH_GEAR_CHEAT_ID)) at = c;
+        if (at < 0 || wcscmp(CHEATS[at].name, LAUNCH_GEAR_CHEAT_NAME)) return FAILCODE(60, at < 0 ? 0 : at);
+    }
     for (int c = 0; c < NCHEATS; c++) for (int i = 0; i < CHEATS[c].nwin; i++) {
         const Win *w = &CHEATS[c].w[i]; int n = (int)strlen(w->off) / 2;
         if (n <= 0 || n > WMAX || strlen(w->on) != strlen(w->off) || (w->alt[0] && strlen(w->alt) != strlen(w->off))) return FAILCODE(1, c);

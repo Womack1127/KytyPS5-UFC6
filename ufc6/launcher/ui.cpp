@@ -522,7 +522,7 @@ static void DrawHeroBackdrop(int x, int y, int w, int h)
 static unsigned RiskNow(void)
 {
     unsigned b = LaunchRiskBits(g_lv);
-    for (int c = 0; c < NCHEATS; c++) if (g_s.want[c]) { b |= LRISK_CHEATS; break; }
+    for (int c = 0; c < NCHEATS; c++) if (g_s.want[c]) b |= strcmp(CHEATS[c].id, LAUNCH_GEAR_CHEAT_ID) ? LRISK_CHEATS : LRISK_CHEATS | LRISK_GEAR;
     return b;
 }
 

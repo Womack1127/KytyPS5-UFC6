@@ -2050,6 +2050,15 @@ void LaunchCrashAdvice(const LaunchSession *s, unsigned now, wchar_t *out, int c
         out[cap - 1] = 0;
         return;
     }
+    /* Before every setting. A tester on game 01.005 (RTX 4090, test 4, #52): the game closed when he changed menu tabs,
+       after fights and on loading screens for as long as this cheat was on, and not once in the hour after he turned it
+       off. The launcher had named Multi-thread rendering. Turning a cheat off costs no FPS, so it is the cheapest try. */
+    if (now & LRISK_GEAR) {
+        _snwprintf(out, cap, L"Try this: turn the cheat \"%s\" off (Cheats page), then play again. "
+                   L"If it still crashes, the launcher names the next thing to try.", LAUNCH_GEAR_CHEAT_NAME);
+        out[cap - 1] = 0;
+        return;
+    }
     int pick = -1;
     /* the driver stopped answering: frame generation hands frames to the driver itself, so that one first */
     if (s->hint == LHINT_DRIVER && (ran & LRISK_FG)) pick = 1;
@@ -3196,13 +3205,21 @@ int LaunchSelfTest(void)
         if (!wcsstr(a, L"turn Upscaling / PS5 Pro mode off")) return 9109;
         s.ran = LRISK_SAVED; LaunchCrashAdvice(&s, LRISK_CHEATS, a, 280);
         if (!wcsstr(a, L"turn the cheats off")) return 9109;
-        LaunchCrashAdvice(&s, 0, a, 280);
+        s.ran = LRISK_SAVED | LRISK_MT | LRISK_FG | LRISK_DLSS;                  /* the gear cheat: before every setting */
+        LaunchCrashAdvice(&s, s.ran | LRISK_CHEATS | LRISK_GEAR, a, 280);
+        if (!wcsstr(a, L"turn the cheat \"Unlock all gear, emotes and taunts\" off (Cheats page)") || wcsstr(a, L"Multi-thread") ||
+            !wcsstr(a, L"next thing to try") || wcslen(a) > 200) return 9109;
+        LaunchCrashAdvice(&s, s.ran | LRISK_CHEATS, a, 280);                     /* another cheat: the settings first, as before */
+        if (!wcsstr(a, L"turn Multi-thread rendering off")) return 9109;
+        s.ran = LRISK_SAVED; LaunchCrashAdvice(&s, 0, a, 280);
         if (!wcsstr(a, L"nothing to turn off")) return 9109;
         s.ran = 0; LaunchCrashAdvice(&s, LRISK_MT, a, 280);                      /* started by an older launcher */
         if (!wcsstr(a, L"turn Multi-thread rendering off")) return 9109;
         s.ran = LRISK_SAVED | LRISK_MT | LRISK_FG | LRISK_DLSS; s.hint = LHINT_DRIVER;
         LaunchCrashAdvice(&s, s.ran, a, 280);                                    /* the driver stopped answering: frame generation first */
         if (!wcsstr(a, L"turn Frame generation off")) return 9110;
+        LaunchCrashAdvice(&s, s.ran | LRISK_GEAR, a, 280);                       /* and the gear cheat before that */
+        if (!wcsstr(a, L"Unlock all gear") || wcsstr(a, L"Frame generation")) return 9110;
         s.ran = LRISK_SAVED | LRISK_MT; LaunchCrashAdvice(&s, LRISK_MT, a, 280);
         if (!wcsstr(a, L"turn Multi-thread rendering off")) return 9110;
         s.ran = LRISK_SAVED | LRISK_MT | LRISK_FG | LRISK_FSR; s.hint = LHINT_VRAM; LaunchCrashAdvice(&s, s.ran, a, 280);

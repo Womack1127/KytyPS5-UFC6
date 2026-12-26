@@ -159,7 +159,10 @@ typedef struct {
 /* The settings a crash is most often cured by turning off, as bits. Saved when a game starts, so that the advice after
    a crash goes by what that run used and not by what the player has changed since. */
 enum { LRISK_MT = 1, LRISK_FG = 2, LRISK_DLSS = 4, LRISK_FSR = 8, LRISK_LOWLAT = 16, LRISK_ONLINE = 32, LRISK_FASTCOPY = 64,
-       LRISK_FASTPOLL = 128, LRISK_HDR = 256, LRISK_CHEATS = 512, LRISK_SAVED = 0x40000000 };
+       LRISK_FASTPOLL = 128, LRISK_HDR = 256, LRISK_CHEATS = 512, LRISK_GEAR = 1024, LRISK_SAVED = 0x40000000 };
+/* The one cheat that has closed a tester's game (see LaunchCrashAdvice): its id and name in table.inc. */
+#define LAUNCH_GEAR_CHEAT_ID   "gpp_unlock"
+#define LAUNCH_GEAR_CHEAT_NAME L"Unlock all gear, emotes and taunts"
 /* What LaunchCrashReason leaves to say: LADDER = cause unknown, name the next setting to turn off; SAID = the reason
    already says what to do; VRAM = the card's memory was full; DRIVER = the graphics driver stopped answering. */
 enum { LHINT_LADDER, LHINT_SAID, LHINT_VRAM, LHINT_DRIVER };
@@ -190,7 +193,7 @@ void LaunchLogEnding(const char *log, char *out, int cap);  /* the end of a play
 int  LaunchCrashReason(const char *log, wchar_t *out, int cap);   /* returns an LHINT_ */
 unsigned LaunchRiskBits(const int *v);                      /* the LRISK_ bits of these settings (never LRISK_CHEATS) */
 /* After a crash: which setting to turn off or change next, in one or two sentences, or empty. now = the settings as
-   they are (LaunchRiskBits, plus LRISK_CHEATS when a cheat is on). */
+   they are (LaunchRiskBits, plus LRISK_CHEATS when a cheat is on and LRISK_GEAR when LAUNCH_GEAR_CHEAT_ID is). */
 void LaunchCrashAdvice(const LaunchSession *s, unsigned now, wchar_t *out, int cap);
 /* The game ended itself: what to tell the player. infoMissing = LaunchGameInfoMissing of the game folder. */
 void LaunchSelfExitText(int infoMissing, wchar_t *out, int cap);
