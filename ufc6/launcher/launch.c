@@ -1849,21 +1849,108 @@ void LaunchOpenLastLog(void)
 }
 
 /* ---------------------------------------------------------------- problem report */
-/* What the log says about the end of the game, for the issue form (many reports come without the zip): from the last
-   "Last words" on, else the end of the log. At most cap - 1 bytes, whole lines at the start. */
+/* A line of the play log that says nothing about why the game ended: empty, or one of the two fixed lines. */
+static int LogLineIdle(const char *l, int n)
+{
+    static const char *const DROP[] = { "Please send this report", "--- Build ---" };
+    int blank = 1;
+    for (int i = 0; i < n && blank; i++) blank = isspace((unsigned char)l[i]) != 0;
+    if (blank) return 1;
+    for (int i = 0; i < 2; i++) { int k = (int)strlen(DROP[i]); if (n >= k && !memcmp(l, DROP[i], (size_t)k)) return 1; }
+    return 0;
+}
+/* Copies one log line without '\r' and without the build machine's folder in a file path
+   ("D:\a\KytyPS5-UFC6\KytyPS5-UFC6\src\x.cpp:402" to "src\x.cpp:402"). At most max bytes; returns how many. */
+static int LogLineCopy(const char *l, int n, char *out, int max)
+{
+    int k = 0, cutFrom = -1, cutTo = -1;
+    for (int i = 1; i + 1 < n; i++) if (l[i] == ':' && l[i + 1] == '\\' && isalpha((unsigned char)l[i - 1]) && (i == 1 || !isalnum((unsigned char)l[i - 2]))) {
+        for (int j = i + 1; j + 5 <= n; j++) if (!memcmp(l + j, "\\src\\", 5)) { cutFrom = i - 1; cutTo = j + 1; break; }
+        break;
+    }
+    for (int i = 0; i < n && k < max; i++) if ((i < cutFrom || i >= cutTo) && l[i] != '\r') out[k++] = l[i];
+    return k;
+}
+static int NoHalfUtf8(const char *out, int k)
+{
+    while (k > 0 && ((unsigned char)out[k - 1] & 0xC0) == 0x80) k--;
+    if (k > 0 && (unsigned char)out[k - 1] >= 0xC0) k--;
+    return k;
+}
+/* What the log says about the end of the game, for the issue form (many reports come without the zip, and the form's
+   text is all that everyone who answers can read): from the last "Last words" on, else the end of the log, as many whole
+   lines as fit. Lines that say nothing about the cause are left out and the build machine's folder is cut from file
+   paths: with the "Please send this report" line at the end, #52 arrived with the stack alone, without the line that
+   says what failed. When the graphics card stopped, the lines that name what it was doing come first (crash report
+   mode's checkpoints, the driver's fault report): they stand far above the end. At most cap - 1 bytes. */
 void LaunchLogEnding(const char *log, char *out, int cap)
 {
-    const char *from = NULL, *end = log + strlen(log);
+    static const struct { const char *start; int most; } CAUSE[] = {
+        { "vkQueueSubmit failed", 1 }, { "gpu-checkpoint: ", 2 }, { "device-fault-address: ", 1 }, { "device-fault: ", 1 }, { "gpu-wait: ", 1 } };
+    enum { NCAUSE = 5, MAXC = 6, LINEMAX = 160 };
+    const char *from = NULL, *end = log + strlen(log), *cl[MAXC], *ts; char tmp[1024];
+    int cn[MAXC], cw[MAXC], got[NCAUSE] = { 0 }, nc = 0, causeLen = 0, need = 0, tooLong = 0, k = 0;
+    out[0] = 0;
+    if (cap < 2) return;
     for (const char *p = log; (p = strstr(p, "Last words")) != NULL; p++) from = p;
     while (end > log && isspace((unsigned char)end[-1])) end--;
-    if (!from || from >= end) {
-        from = end - log > cap - 1 ? end - (cap - 1) : log;
-        if (from > log) { const char *nl = memchr(from, '\n', (size_t)(end - from)); if (nl) from = nl + 1; }
+    if (from && from < end) {                                           /* the engine's own summary, from its start */
+        for (const char *l = from; l < end && k < cap - 1; ) {
+            const char *nl = (const char *)memchr(l, '\n', (size_t)(end - l)); int n = (int)((nl ? nl : end) - l);
+            if (!LogLineIdle(l, n)) {
+                if (k) out[k++] = '\n';
+                k += LogLineCopy(l, n, out + k, cap - 1 - k);
+            }
+            l = nl ? nl + 1 : end;
+        }
+        k = NoHalfUtf8(out, k); out[k] = 0;
+        return;
     }
-    int k = 0;
-    for (const char *p = from; p < end && k < cap - 1; p++) if (*p != '\r') out[k++] = *p;
-    while (k > 0 && ((unsigned char)out[k - 1] & 0xC0) == 0x80) k--;   /* no half UTF-8 character at the cut */
-    if (k > 0 && (unsigned char)out[k - 1] >= 0xC0) k--;
+    for (const char *l = log; l < end; ) {                              /* what the graphics card was doing: once per log */
+        const char *nl = (const char *)memchr(l, '\n', (size_t)(end - l)); int n = (int)((nl ? nl : end) - l);
+        if (*l == 'v' || *l == 'g' || *l == 'd') for (int c = 0; c < NCAUSE && nc < MAXC; c++) {
+            int m = (int)strlen(CAUSE[c].start);
+            if (n >= m && got[c] < CAUSE[c].most && !memcmp(l, CAUSE[c].start, (size_t)m)) {
+                int w = LogLineCopy(l, n, tmp, LINEMAX);
+                got[c]++; cl[nc] = l; cn[nc] = n; cw[nc++] = w; causeLen += w + 1;
+                break;
+            }
+        }
+        l = nl ? nl + 1 : end;
+    }
+    while (nc && causeLen > (cap - 1) / 2) causeLen -= cw[--nc] + 1;       /* the end of the log keeps at least half */
+    ts = end;
+    for (const char *stop = end; stop > log; ) {                         /* the end: whole lines, the newest last */
+        const char *l = stop; int n, w;
+        while (l > log && l[-1] != '\n') l--;
+        n = (int)(stop - l);
+        if (!LogLineIdle(l, n)) {
+            w = LogLineCopy(l, n, tmp, sizeof tmp);
+            if (w >= (int)sizeof tmp || need + w + (need ? 1 : 0) > cap - 1 - causeLen) { tooLong = !need; break; }
+            need += w + (need ? 1 : 0);
+        }
+        ts = l;
+        stop = l > log ? l - 1 : log;
+    }
+    if (tooLong) {                                                       /* the last line is longer than everything: its end */
+        const char *f = end - log > cap - 1 ? end - (cap - 1) : log;
+        for (const char *p = f; p < end && k < cap - 1; p++) if (*p != '\r') out[k++] = *p;
+        k = NoHalfUtf8(out, k); out[k] = 0;
+        return;
+    }
+    for (int c = 0; c < nc; c++) if (cl[c] < ts) {                       /* else it stands in the end already */
+        k += LogLineCopy(cl[c], cn[c], out + k, LINEMAX < cap - 2 - k ? LINEMAX : cap - 2 - k);
+        k = NoHalfUtf8(out, k); out[k++] = '\n';
+    }
+    for (const char *l = ts; l < end && k < cap - 1; ) {
+        const char *nl = (const char *)memchr(l, '\n', (size_t)(end - l)); int n = (int)((nl ? nl : end) - l);
+        if (!LogLineIdle(l, n)) {
+            k += LogLineCopy(l, n, out + k, cap - 1 - k);
+            if (k < cap - 1) out[k++] = '\n';
+        }
+        l = nl ? nl + 1 : end;
+    }
+    while (k > 0 && out[k - 1] == '\n') k--;
     out[k] = 0;
 }
 
@@ -2243,6 +2330,20 @@ int LaunchGameVersionOld(const wchar_t *ver)
     return swscanf(ver, L"%d.%d", &a, &b) == 2 && a * 1000 + b < 1006;
 }
 
+/* The settings line of the issue form, with the cheats that are on (extra's "Cheats on: " line) at its end. They stood
+   only in the zip, and one of them was what closed a tester's game (#52). */
+static void SettingsWithCheats(const wchar_t *sum, const wchar_t *extra, wchar_t *out, int cap)
+{
+    const wchar_t *ch = extra ? wcsstr(extra, L"Cheats on: ") : NULL;
+    lstrcpynW(out, sum, cap);
+    if (ch && wcsncmp(ch + 11, L"none", 4)) {
+        int at = (int)wcslen(out), nch = 0;
+        for (ch += 11; ch[nch] && ch[nch] != L'\r' && ch[nch] != L'\n'; nch++) { }
+        if (nch && at < cap - 1) _snwprintf(out + at, cap - at, L"  \x00B7  Cheats: %.*s%s", nch > 150 ? 150 : nch, ch, nch > 150 ? L"..." : L"");
+        out[cap - 1] = 0;
+    }
+}
+
 int LaunchMakeReport(const int *v, const LaunchConfig *cfg, const wchar_t *extra, int open, wchar_t *msg, int n)
 {
     SYSTEMTIME t; GetLocalTime(&t);
@@ -2381,18 +2482,19 @@ int LaunchMakeReport(const int *v, const LaunchConfig *cfg, const wchar_t *extra
 
     /* the files: report.txt, the last game's log and GPU log, the patch the game ran with */
     int nf = 1;
-    wchar_t ending[420] = L"", skipped[240] = L"";
+    static wchar_t ending[800]; wchar_t skipped[240] = L"";
+    ending[0] = 0;
     Redact(&r, names, REPL, 4);
     JoinPath(path, MAX_PATH, rep, L"report.txt"); WriteBuf(path, &r); free(r.p);
     if (s.logFile[0]) {
         Buf lg = { 0 };
         if (ReadTrimmed(s.logFile, &lg, 2u << 20, 20u << 20)) {
             Redact(&lg, names, REPL, 4);
-            char tail[420]; LaunchLogEnding(lg.p ? lg.p : "", tail, sizeof tail);
+            static char tail[800]; LaunchLogEnding(lg.p ? lg.p : "", tail, sizeof tail);
             char skip[200]; LaunchLogSkipped(lg.p ? lg.p : "", skip, sizeof skip);
             if (skip[0]) _snwprintf(skipped, 240, L" (left out: %S)", skip);
             skipped[239] = 0;
-            MultiByteToWideChar(CP_UTF8, 0, tail, -1, ending, 420); ending[419] = 0;
+            MultiByteToWideChar(CP_UTF8, 0, tail, -1, ending, 800); ending[799] = 0;
             JoinPath(path, MAX_PATH, rep, s.logName); WriteBuf(path, &lg); nf++;
         }
         free(lg.p);
@@ -2436,7 +2538,8 @@ int LaunchMakeReport(const int *v, const LaunchConfig *cfg, const wchar_t *extra
     UrlAdd(url, 4096, L"windows", winv);
     wchar_t gameUrl[340]; _snwprintf(gameUrl, 340, L"%s%s", game, skipped); gameUrl[339] = 0;
     UrlAdd(url, 4096, L"game", gameUrl);
-    UrlAdd(url, 4096, L"settings", sum);
+    static wchar_t setUrl[420]; SettingsWithCheats(sum, extra, setUrl, 420);
+    UrlAdd(url, 4096, L"settings", setUrl);
     if (s.exitKnown && s.exitCode && ending[0]) UrlAdd(url, 2040, L"error", ending);   /* last and cut to fit: Windows opens links up to about 2,080 characters */
     if (open) ShellExecuteW(NULL, L"open", url, NULL, NULL, SW_SHOWNORMAL);
     else {
@@ -2964,6 +3067,44 @@ int LaunchSelfTest(void)
             LaunchLogEnding("first line that is long\nsecond line\nthe end\n", o, sizeof o); if (strcmp(o, "second line\nthe end")) return 9058;
             LaunchLogEnding("", o, sizeof o); if (o[0]) return 9058;
             LaunchLogEnding("Last words: 1234567890\xc3\xa9", o, sizeof o); if (strcmp(o, "Last words: 1234567890")) return 9059;
+        }
+        {   /* the end of a real crash: the reason line arrives, the two idle lines do not, and what the card was doing comes first */
+            static char lg[6000], o[800], small[300]; int k = 0;
+            k += sprintf(lg + k, "gpu-checkpoints: graphics queue, 3 entries (newest checkpoint 9)\r\n"
+                                 "gpu-checkpoint: stage=TopOfPipe checkpoint=8 zone=draw key=00000000deadbeef\r\n"
+                                 "gpu-checkpoint: stage=BottomOfPipe checkpoint=7 zone=dispatch key=0000000000000001\r\n"
+                                 "gpu-checkpoint: stage=TopOfPipe checkpoint=3 zone=blit key=0000000000000002\r\n"
+                                 "device-fault: result=0 addresses=1 vendors=0 description=x\r\n"
+                                 "device-fault-address: type=ReadInvalid address=0x0000000000001000 precision=0x1000\r\n");
+            for (int i = 0; i < 150; i++) k += sprintf(lg + k, "ring line %d of the report\r\n", i);
+            k += sprintf(lg + k, "--- Build ---\r\nFork build Womack1127/KytyPS5-UFC6 d9196d9\r\n--- Fatal Error ---\r\n"
+                                 "Not implemented (result != vk::Result::eSuccess) in D:\\a\\KytyPS5-UFC6\\KytyPS5-UFC6\\src\\graphics\\host_gpu\\renderer\\masterSemaphore.cpp:402\r\n"
+                                 "stack: 0x1410b64a2 0x1409aac89 0x140840838 0x1407f918f 0x14081443c 0x7ff85db8cd30 0x7ff85f20dda7 0x7ff860979c6c\r\n"
+                                 "Please send this report, with the log, to the Dynasty Team Discord server (https://discord.gg/dynasty-team-1471891718155669779) "
+                                 "or to https://github.com/Womack1127/KytyPS5-UFC6/issues\r\n");
+            LaunchLogEnding(lg, o, sizeof o);
+            const char *fatal = strstr(o, "--- Fatal Error ---\nNot implemented (result != vk::Result::eSuccess) in src\\graphics\\host_gpu\\renderer\\masterSemaphore.cpp:402\nstack: 0x1410b64a2");
+            const char *draw = strstr(o, "gpu-checkpoint: stage=TopOfPipe checkpoint=8 zone=draw key=00000000deadbeef\ngpu-checkpoint: stage=BottomOfPipe");
+            const char *addr = strstr(o, "device-fault-address: type=ReadInvalid address=0x0000000000001000");
+            if (!fatal || !draw || !addr || draw != o || addr > fatal || !strstr(o, "Fork build Womack1127/KytyPS5-UFC6 d9196d9\n--- Fatal")) return 9121;
+            if (strstr(o, "Please send") || strstr(o, "--- Build ---") || strstr(o, "D:\\a") || strstr(o, "zone=blit") || strchr(o, '\r')) return 9121;
+            if (!strstr(o, "ring line 149 of the report\nFork build") || strlen(o) > 799 || o[strlen(o) - 1] != 'c') return 9121;
+            LaunchLogEnding(lg, small, sizeof small);                    /* little room: the end keeps its lines whole */
+            if (!strstr(small, "masterSemaphore.cpp:402\nstack: 0x1410b64a2") || strstr(small, "Please send") || strlen(small) > 299 || small[strlen(small) - 1] != 'c') return 9122;
+            if (strncmp(small, "gpu-checkpoint: stage=TopOfPipe checkpoint=8", 44) || strstr(small, "device-fault")) return 9122;
+            LaunchLogEnding("gpu-checkpoint: a\nvkQueueSubmit failed: ErrorDeviceLost (-4), tick=7\n--- Fatal Error ---\nstack: 0x1\n", o, sizeof o);
+            if (strcmp(o, "gpu-checkpoint: a\nvkQueueSubmit failed: ErrorDeviceLost (-4), tick=7\n--- Fatal Error ---\nstack: 0x1")) return 9123;   /* nothing twice */
+            LaunchLogEnding("\r\n\r\nPlease send this report\r\n", o, sizeof o); if (o[0]) return 9123;
+        }
+        {   /* the issue form's settings line names the cheats that are on */
+            wchar_t w[420], many[400] = L"Launcher: x\r\nCheats on: "; int k = (int)wcslen(many);
+            SettingsWithCheats(L"High", L"Launcher: v1 (public)\r\nCheats on: none\r\n", w, 420); if (wcscmp(w, L"High")) return 9124;
+            SettingsWithCheats(L"High", NULL, w, 420); if (wcscmp(w, L"High")) return 9124;
+            SettingsWithCheats(L"High", L"Launcher: v1 (public)\r\nCheats on: Unlock all gear, emotes and taunts, No injuries\r\nmore", w, 420);
+            if (wcscmp(w, L"High  \x00B7  Cheats: Unlock all gear, emotes and taunts, No injuries")) return 9124;
+            for (int i = 0; i < 300; i++) many[k++] = L'a' + i % 26;
+            many[k] = 0; SettingsWithCheats(L"High", many, w, 420);
+            if (wcslen(w) != 4 + 13 + 150 + 3 || wcscmp(w + wcslen(w) - 3, L"...")) return 9124;
         }
         {   /* newer first: each version is newer than all after it, and not newer than itself */
             static const wchar_t *const V[] = { L"v1.4", L"v1.3.7", L"v1.3.7-test12-AMD", L"v1.3.7-test2", L"v1.3.7-test1-AMD", L"v1.3.6-AMD", L"v1.3.5.1", L"v1.3.5",
