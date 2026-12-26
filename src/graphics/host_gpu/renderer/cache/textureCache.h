@@ -337,6 +337,8 @@ public:
 	// KYTY_DEBUG_DUMP_AT_CS=<hash>: the listed images right after that compute shader's dispatch, in the
 	// frames the film dumps (images the game keeps in memory it reuses within the frame).
 	void DebugDumpListedNow(std::span<const ImageId> bound = {});
+	// KYTY_DEBUG_CS_PICTURES: saves the images a compute dispatch had bound as PNG files in _Pictures.
+	void DebugSavePictures(std::span<const ImageId> bound, uint64_t shader_hash);
 	// On a device fault: the last images created and freed (guest range, extent, format, the
 	// VkImage handle and its memory block), to see whether a dispatch or a bindless slot still
 	// pointed at an image that was retired or recreated.

@@ -6,6 +6,7 @@
 #include "graphics/host_gpu/renderer/hitStats.h"
 #include "graphics/host_gpu/renderer/cache/textureCache.h"
 #include "graphics/host_gpu/renderer/cache/gcLimits.h"
+#include "graphics/host_gpu/renderer/cache/debugPictures.h"
 
 #include "common/alignment.h"
 #include "common/assert.h"
@@ -6228,6 +6229,79 @@ void TextureCache::DebugDumpListedNow(std::span<const ImageId> bound) {
 		}
 		std::printf("image-dump-at-cs: %s\n", path.c_str());
 	}
+	std::fflush(stdout);
+}
+
+// KYTY_DEBUG_CS_PICTURES (renderCompute.cpp): mip 0, layer 0 of every image the dispatch had bound, as PNG files in
+// _Pictures beside the launcher, numbered in binding order: <number>_<address>_<width>x<height>_<format>.png.
+// What went into a compute step and what came out, as pictures a player can attach to a report. GPU thread only.
+void TextureCache::DebugSavePictures(std::span<const ImageId> bound, uint64_t shader_hash) {
+	std::error_code error;
+	std::filesystem::create_directories("_Pictures", error);
+	std::printf("cs-pictures: compute shader %016" PRIx64 " had %zu images bound; saving them in %s\n", shader_hash,
+	            bound.size(), std::filesystem::absolute("_Pictures", error).string().c_str());
+	std::vector<ImageId> done;
+	uint32_t             number = 0;
+	for (const auto id: bound) {
+		const uint32_t slot = number++;
+		if (!id || m_slot_images.try_get(id) == nullptr || std::ranges::find(done, id) != done.end()) {
+			continue;
+		}
+		done.push_back(id);
+		auto&      image  = m_slot_images[id];
+		const auto format = image.backing.format;
+		const bool depth  = image.info.IsDepth();
+		const auto width  = image.info.extent.width;
+		const auto height = image.info.extent.height;
+		auto       layout = DebugPictures::Layout::None;
+		switch (format) {
+			case vk::Format::eR8G8B8A8Unorm:
+			case vk::Format::eR8G8B8A8Srgb: layout = DebugPictures::Layout::Rgba8; break;
+			case vk::Format::eB8G8R8A8Unorm:
+			case vk::Format::eB8G8R8A8Srgb: layout = DebugPictures::Layout::Bgra8; break;
+			case vk::Format::eA2B10G10R10UnormPack32: layout = DebugPictures::Layout::A2B10G10R10; break;
+			case vk::Format::eA2R10G10B10UnormPack32: layout = DebugPictures::Layout::A2R10G10B10; break;
+			case vk::Format::eB10G11R11UfloatPack32: layout = DebugPictures::Layout::B10G11R11Float; break;
+			case vk::Format::eR16G16B16A16Unorm:
+			case vk::Format::eR16G16B16A16Uint: layout = DebugPictures::Layout::Rgba16; break;
+			case vk::Format::eR16G16B16A16Sfloat: layout = DebugPictures::Layout::Rgba16Float; break;
+			case vk::Format::eR8Unorm:
+			case vk::Format::eR8Uint: layout = DebugPictures::Layout::R8; break;
+			case vk::Format::eR8G8Unorm: layout = DebugPictures::Layout::Rg8; break;
+			case vk::Format::eR16Unorm:
+			case vk::Format::eR16Uint: layout = DebugPictures::Layout::R16; break;
+			case vk::Format::eR16Sfloat: layout = DebugPictures::Layout::R16Float; break;
+			case vk::Format::eR16G16Unorm: layout = DebugPictures::Layout::Rg16; break;
+			case vk::Format::eR16G16Sfloat: layout = DebugPictures::Layout::Rg16Float; break;
+			case vk::Format::eR32Sfloat:
+			case vk::Format::eD32Sfloat:
+			case vk::Format::eD32SfloatS8Uint: layout = DebugPictures::Layout::R32Float; break;
+			case vk::Format::eR32Uint: layout = DebugPictures::Layout::R32Uint; break;
+			default: break;
+		}
+		const auto bytes = DebugPictures::BytesPerPixel(layout);
+		if (bytes == 0 || image.backing.image == nullptr || width == 0 || height == 0 ||
+		    (depth && layout != DebugPictures::Layout::R32Float)) {
+			std::printf("cs-pictures: %02u 0x%" PRIx64 " %ux%u %s: not saved (a format without a picture)\n", slot,
+			            image.info.data.address, width, height, vk::to_string(format).c_str());
+			continue;
+		}
+		const uint64_t size = static_cast<uint64_t>(width) * height * bytes;
+		Buffer         buffer(m_graphics, m_scheduler, MemoryUsage::Download, 0, AllFlags, size);
+		vk::BufferImageCopy copy {};
+		copy.imageSubresource = {depth ? vk::ImageAspectFlagBits::eDepth : vk::ImageAspectFlagBits::eColor, 0, 0, 1};
+		copy.imageExtent      = vk::Extent3D {width, height, 1};
+		image.Download(std::span(&copy, 1), buffer.Handle(), 0, size, buffer.Size());
+		m_scheduler.FlushAndWait();
+		buffer.Invalidate(0, size);
+		const auto rgb  = DebugPictures::ToRgb(layout, width, height, buffer.Mapped().first(size));
+		const auto path = fmt::format("_Pictures/{:02}_{:x}_{}x{}_{}.png", slot, image.info.data.address, width, height,
+		                              depth ? std::string("Depth") : vk::to_string(format));
+		const bool saved = !rgb.empty() && DebugPictures::WritePng(path, width, height, rgb);
+		std::printf("cs-pictures: %02u 0x%" PRIx64 " %ux%u %s: %s\n", slot, image.info.data.address, width, height,
+		            vk::to_string(format).c_str(), saved ? path.c_str() : "could not be written");
+	}
+	std::printf("cs-pictures: done\n");
 	std::fflush(stdout);
 }
 
