@@ -579,6 +579,9 @@ add_executable(pad_map_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/PadMapTests.cpp
 add_executable(key_names_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/KeyNamesTests.cpp")
 target_link_libraries(key_names_tests SDL3::SDL3-static)
 target_include_directories(pad_map_tests PRIVATE ${inc_headers})
+add_executable(coord_fix_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/CoordFixTests.cpp"
+	src/graphics/shader/recompiler/backend/spirv/spirvCoordFix.cpp)
+target_include_directories(coord_fix_tests PRIVATE ${inc_headers})
 add_executable(debug_pictures_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/DebugPicturesTests.cpp"
 	src/graphics/host_gpu/renderer/cache/debugPictures.cpp)
 target_include_directories(debug_pictures_tests PRIVATE ${inc_headers} ${KYTY_THIRD_PARTY_DIR}/stb)
@@ -842,6 +845,7 @@ if(BUILD_TESTING)
 	add_test(NAME crowd COMMAND $<TARGET_FILE:crowd_tests>)
 	add_test(NAME debug_pictures COMMAND $<TARGET_FILE:debug_pictures_tests>)
 	add_test(NAME pad_map COMMAND $<TARGET_FILE:pad_map_tests>)
+	add_test(NAME coord_fix COMMAND $<TARGET_FILE:coord_fix_tests>)
 	add_test(NAME key_names COMMAND $<TARGET_FILE:key_names_tests>)
 	add_test(NAME frame_statistics COMMAND $<TARGET_FILE:frame_statistics_tests>)
 	add_test(NAME mesh_dispatch COMMAND $<TARGET_FILE:mesh_dispatch_tests>)
@@ -945,6 +949,7 @@ if(BUILD_TESTING)
 		crowd_tests
 		debug_pictures_tests
 		pad_map_tests
+		coord_fix_tests
 		key_names_tests
 		frame_statistics_tests
 		mesh_dispatch_tests

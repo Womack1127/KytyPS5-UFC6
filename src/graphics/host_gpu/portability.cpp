@@ -395,4 +395,9 @@ bool IsAmdProprietary() noexcept {
 	       g_state.driver.find("AMD proprietary") != std::string::npos;
 }
 
+bool IsAmdFixedWave64() noexcept {
+	return IsAmdProprietary() && g_state.subgroup_size == 64u && g_state.min_subgroup_size == 64u &&
+	       g_state.max_subgroup_size == 64u;
+}
+
 } // namespace Libs::Graphics::Portability

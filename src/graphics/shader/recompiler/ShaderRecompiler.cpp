@@ -11,6 +11,7 @@
 #include "common/switches.h"
 #include "graphics/host_gpu/portability.h"
 #include "graphics/shader/recompiler/backend/spirv/SpirvEmitter.h"
+#include "graphics/shader/recompiler/backend/spirv/spirvCoordFix.h"
 #include "graphics/shader/recompiler/frontend/cfg/ShaderCFG.h"
 #include "graphics/shader/recompiler/frontend/decode/ShaderDecoder.h"
 #include "graphics/shader/recompiler/frontend/translate/Translate.h"
@@ -889,6 +890,24 @@ static bool ApplyShaderReplacement(IR::Program& ir, ShaderStageInputInfo input,
 	return false;
 }
 
+// The picture-coordinate fix of spirvCoordFix.h (issue #43: on a Radeon RX 580 the last compute step of the frame
+// drew one diagonal line; a player's card showed the full picture with exactly this change).
+// KYTY_PACKED_COORD_FIX unset: that one program, on Radeon cards from before the RX 5000 series with AMD's driver.
+// =all: every program on every card (to try it on another card or another program). =0: never.
+// It runs behind the replacement lookup, which goes by the plain translation, so no replacement file changes its name.
+static bool PackedCoordFixWanted(uint64_t shader_hash, ShaderType stage) {
+	static const int mode = [] {
+		const char* text = KYTY_GETENV("KYTY_PACKED_COORD_FIX");
+		if (text == nullptr || text[0] == '\0') return 1;
+		if (std::strcmp(text, "0") == 0) return 0;
+		return std::strcmp(text, "all") == 0 ? 2 : 1;
+	}();
+	if (mode != 1) {
+		return mode == 2;
+	}
+	return stage == ShaderType::Compute && shader_hash == 0x1959d76251878d1dull && Portability::IsAmdFixedWave64();
+}
+
 // ps_early_z_forced: the execution mode goes behind the module's entry point, whichever module it is.
 static void ForceEarlyFragmentTests(std::vector<uint32_t>& spirv) {
 	size_t   behind = 0;
@@ -1260,6 +1279,12 @@ CompileResult CompileProgram(TranslateResult translated, const CompileOptions& o
 			spirv = Spirv::EmitProgram(ir, options.input_info, emit_options);
 		}
 		RunLightweightSpirvOpt(spirv, GetSpirvOptMode());
+		if (PackedCoordFixWanted(ir.shader_hash, ir.stage)) {
+			if (const uint32_t changed = Spirv::UnpackPackedImageCoords(spirv); changed != 0u) {
+				Log::WriteToConsoleAndLog(fmt::format(
+				    "coord-fix: {:016x} picture coordinates rebuilt in {} image instruction(s)\n", ir.shader_hash, changed));
+			}
+		}
 	}
 	if (ir.stage == ShaderType::Pixel && options.input_info.pixel != nullptr &&
 	    options.input_info.pixel->ps_early_z_forced) {
