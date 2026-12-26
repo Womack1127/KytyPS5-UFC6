@@ -129,7 +129,7 @@ const LaunchOpt LOPTS[NLOPTS] = {
       L"Quarter renders shadow maps at 1/4 resolution across all presets for higher FPS.",
       L"Performance: High", LTAB_GRAPHICS, LK_SEG, 1, 1, 0, 0, 0, 2, { L"Full", L"Quarter" } },
     { "crowd", L"Crowd",
-      L"Off: no arena crowd, a major saving. Reduced: fewer people (new, a test: tell us how it looks).",
+      L"Off saves the most FPS. Reduced: same people, a small saving.",
       L"Performance: Very High", LTAB_GRAPHICS, LK_SEG, 1, 1, 0, 0, 0, 3, { L"On", L"Off", L"Reduced" } },   /* saved by index: 1 = off since it was a switch */
     { "dof", L"Depth of field",
       L"Background blur during fights, walkouts, and replays.",
@@ -1428,7 +1428,7 @@ int LaunchStart(const int *v, const LaunchConfig *cfg, wchar_t *msg, int n)
     Env(L"KYTY_WAVE64_WARPS", NULL);
     Env(L"KYTY_WAVE64_WARPS_ONLY", NULL);
     Env(L"KYTY_SHADER_REPLACE", v[LO_TUNED] ? cfg->shaderDir : NULL);
-    Env(L"KYTY_CROWD_REDUCED", v[LO_CROWD] == 2 ? L"1" : NULL);   /* the crowd stays on in the game, the engine draws fewer */
+    Env(L"KYTY_CROWD_REDUCED", v[LO_CROWD] == 2 ? L"1" : NULL);   /* the crowd stays on in the game, the engine leaves a pass out (crowd.h) */
     Env(L"KYTY_GPU_ZONES", NULL);
     /* Code-free shader map (offsets + digests into the user's own game files): an empty journal
        (first launch) is rebuilt from it, so the shaders translate before the first draw. */

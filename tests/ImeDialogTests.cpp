@@ -1,9 +1,12 @@
 #include "libs/imeDialog.h"
 
 #include <array>
+#include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <thread>
 #include <utility>
 
 namespace Ime = Libs::Dialog::ImeDialog;
@@ -304,6 +307,82 @@ void TestFilteredCursorBoundary() {
   CHECK(Ime::ImeDialogTerm() == 0);
 }
 
+void PauseGame(bool on) {
+#ifdef _WIN32
+  _putenv_s("KYTY_KEYBOARD_PAUSES_GAME", on ? "1" : "0");
+#else
+  setenv("KYTY_KEYBOARD_PAUSES_GAME", on ? "1" : "0", 1);
+#endif
+}
+
+// KYTY_KEYBOARD_PAUSES_GAME=1: the call that opens the keyboard returns when
+// the player closes it, and the game finds the text at its first look.
+void TestGameWaitsForKeyboard() {
+  PauseGame(true);
+  for (const bool accept : {true, false}) {
+    std::array<char16_t, 16> text{u'A', u'l'};
+    auto param = MakeParam(text.data());
+    param.filter = CopyFilter;
+    Ime::ExtendedParam extended{};
+    extended.ext_keyboard_filter = KeyboardFilter;
+    g_block_keyboard = false;
+    g_remap_keyboard = 0;
+    const int filter_calls = g_filter_calls;
+    const int keyboard_calls = g_keyboard_filter_calls;
+    std::atomic<bool> returned{false};
+    std::thread game([&] {
+      CHECK(Ime::ImeDialogInit(&param, &extended) == 0);
+      returned = true;
+    });
+    Ime::HostSnapshot snapshot;
+    while (!Ime::GetHostSnapshot(&snapshot)) {
+      std::this_thread::yield();
+    }
+    CHECK(Ime::HostInsertText(snapshot.generation, u"i"));
+    Ime::ExternalInput key{};
+    key.key.status = 3;
+    key.key.keycode = 4;
+    key.action = Ime::ExternalAction::Text;
+    key.text = u"x";
+    CHECK(Ime::HostQueueExternalInput(snapshot.generation, std::move(key)));
+    // A real keyboard's keys and the game's filters are handled while it waits.
+    const auto start = std::chrono::steady_clock::now();
+    do {
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+      CHECK(Ime::GetHostSnapshot(&snapshot));
+      CHECK(std::chrono::steady_clock::now() - start < std::chrono::seconds(20));
+    } while (snapshot.text != u"Alix");
+    CHECK(!returned);
+    CHECK(accept ? Ime::HostAccept(snapshot.generation)
+                 : Ime::HostCancel(snapshot.generation));
+    game.join();
+    CHECK(g_filter_calls > filter_calls);
+    CHECK(g_keyboard_filter_calls == keyboard_calls + 1);
+    CHECK(Ime::ImeDialogGetStatus() ==
+          static_cast<int>(Ime::Status::Finished));
+    CHECK(std::u16string_view(text.data()) == (accept ? u"Alix" : u"Al"));
+    Ime::Result result{};
+    CHECK(Ime::ImeDialogGetResult(&result) == 0);
+    CHECK(result.endstatus ==
+          (accept ? Ime::EndStatus::Ok : Ime::EndStatus::UserCanceled));
+    CHECK(Ime::ImeDialogTerm() == 0);
+  }
+
+  // Another thread of the game may end it.
+  std::array<char16_t, 16> text{};
+  auto param = MakeParam(text.data());
+  std::thread game([&] { CHECK(Ime::ImeDialogInit(&param, nullptr) == 0); });
+  while (Ime::ImeDialogAbort() != 0) {
+    std::this_thread::yield();
+  }
+  game.join();
+  CHECK(Ime::ImeDialogTerm() == 0);
+  // What cannot open returns at once.
+  param.max_text_length = 0;
+  CHECK(Ime::ImeDialogInit(&param, nullptr) != 0);
+  PauseGame(false);
+}
+
 } // namespace
 
 int main() {
@@ -314,5 +393,6 @@ int main() {
   TestFilteringAndInputPolicy();
   TestExternalKeyboardFilter();
   TestFilteredCursorBoundary();
+  TestGameWaitsForKeyboard();
   return 0;
 }

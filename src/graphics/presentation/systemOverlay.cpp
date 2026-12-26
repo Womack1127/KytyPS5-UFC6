@@ -1216,7 +1216,9 @@ struct SystemOverlay::Impl {
 		info.Queue                        = static_cast<VkQueue>(graphics.queue);
 		info.DescriptorPoolSize           = IMGUI_IMPL_VULKAN_MINIMUM_SAMPLED_IMAGE_POOL_SIZE;
 		info.MinImageCount                = image_count;
-		info.ImageCount                   = image_count;
+		// One set of vertex buffers per draw of the overlay that the card may still read. With NVIDIA's frame
+		// generation it is drawn twice a frame (into the picture and into the UI layer).
+		info.ImageCount                   = image_count * 2;
 		info.UseDynamicRendering          = true;
 		info.PipelineInfoMain.MSAASamples = VK_SAMPLE_COUNT_1_BIT;
 		info.PipelineInfoMain.PipelineRenderingCreateInfo.sType =

@@ -24,6 +24,7 @@
 #include "graphics/host_gpu/graphicContext.h"
 #include "graphics/host_gpu/renderer/colorRenderTarget.h"
 #include "graphics/host_gpu/renderer/crowd.h"
+#include "graphics/host_gpu/renderer/threadSampler.h"
 #include "graphics/host_gpu/renderer/debug.h"
 #include "graphics/host_gpu/renderer/depthRenderTarget.h"
 #include "graphics/host_gpu/handleRegistry.h"
@@ -4075,6 +4076,28 @@ static void StructRepeatOnFlip() noexcept {
 	}
 }
 
+static void NoteCrowd(const DrawCallInfo& draw, const DrawRenderState& state) {
+	const auto&                        stage = state.VertexInfo(0).stage;
+	std::vector<Crowd::People::Buffer> buffers;
+	for (const auto& descriptor: stage.resources->buffers) {
+		const auto& words = descriptor.dwords; // a V#: base (48 bits), stride (14 bits), records
+		buffers.push_back({.address = words[0] | (uint64_t {words[1] & 0xffffu} << 32u),
+		                   .stride  = (words[1] >> 16u) & 0x3fffu,
+		                   .records = words[2]});
+	}
+	Crowd::Note({.vertex_hash    = stage.program->shader_hash,
+	             .pixel_hash     = state.ps_active ? state.PsInputInfo().stage.program->shader_hash : 0,
+	             .index_count    = draw.index_count,
+	             .instances      = draw.instance_count,
+	             .first_instance = ResolveDrawOffsets(0, state.VertexInfo(0)).second,
+	             .buffers        = buffers},
+	            g_game_frames.load(std::memory_order_relaxed), [](uint64_t address, void* data, uint64_t size) {
+		            // (What the card wrote is known on its own thread only.)
+		            return GuestGpu::IsGpuThread() ? LibKernel::Memory::TryReadGpuCleanBacking(address, data, size)
+		                                           : LibKernel::Memory::TryReadBacking(address, data, size);
+	            });
+}
+
 bool RenderExecutor::PrepareDrawRenderState(CommandBuffer& buffer, const DrawCallInfo& draw,
                                             uint32_t            render_target_slice_offset,
                                             DrawRenderState&    state,
@@ -4139,6 +4162,9 @@ bool RenderExecutor::PrepareDrawRenderState(CommandBuffer& buffer, const DrawCal
 	    DebugSkipShader(state.VertexInfo(0).stage.program->shader_hash, DebugShaderKind::Vertex))
 	    [[unlikely]] {
 		return false;
+	}
+	if (Crowd::WantsNote(state.VertexInfo(0).stage.program->shader_hash)) [[unlikely]] {
+		NoteCrowd(draw, state);
 	}
 	const auto& depth_control = buffer.GetRegisters().GetDepthControl();
 	if (Crowd::Skip(state.VertexInfo(0).stage.program->shader_hash,

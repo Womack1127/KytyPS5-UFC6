@@ -16,6 +16,7 @@
 #include "graphics/host_gpu/renderer/coreGuardWait.h"
 #include "graphics/host_gpu/renderer/debug.h"
 #include "graphics/host_gpu/renderer/drainStats.h"
+#include "libs/imeDialog.h"
 
 #include <algorithm>
 #include <array>
@@ -1386,7 +1387,9 @@ void StartFreezeReporter() {
 			std::this_thread::sleep_for(std::chrono::seconds(PeriodSeconds));
 			const auto frames = g_game_frames.load(std::memory_order_relaxed);
 			const auto before = still;
-			still             = frames != last || frames < FirstFrames ? 0 : still + PeriodSeconds;
+			// (The game may wait for its open text keyboard, KYTY_KEYBOARD_PAUSES_GAME.)
+			const bool typing = Dialog::ImeDialog::GetVisualState().active;
+			still             = frames != last || frames < FirstFrames || typing ? 0 : still + PeriodSeconds;
 			last              = frames;
 			if (before >= StallSeconds && still == 0) {
 				std::printf("freeze: the game goes on after about %u s\n", before);

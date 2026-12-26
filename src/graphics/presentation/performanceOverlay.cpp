@@ -1099,6 +1099,14 @@ const char* PssrModeName(int mode) {
 	}
 }
 
+const char* CrowdName(Crowd::Level level) {
+	switch (level) {
+		case Crowd::Level::Reduced: return "Reduced";
+		case Crowd::Level::Half: return "Half (test)";
+		default: return "Full";
+	}
+}
+
 std::vector<MenuRow> MenuRows() {
 	std::vector<MenuRow> rows {MenuRow::Resume};
 	rows.push_back(MenuRow::Credits);
@@ -1175,8 +1183,8 @@ void ChangeRow(MenuRow row, int delta) {
 		case MenuRow::Credits: ShowIntro(true); break;
 		case MenuRow::TcBatch: SetThreadCountBatchMenuOn(!ThreadCountBatchMenuOn()); break;
 		case MenuRow::Crowd:
-			Crowd::SetReduced(!Crowd::Reduced());
-			std::printf("menu: crowd %s\n", Crowd::Reduced() ? "reduced" : "full");
+			Crowd::Set(static_cast<Crowd::Level>((static_cast<int>(Crowd::Get()) + (delta < 0 ? 2 : 1)) % 3));
+			std::printf("menu: crowd %s\n", CrowdName(Crowd::Get()));
 			std::fflush(stdout);
 			break;
 		case MenuRow::Haze:
@@ -1369,7 +1377,7 @@ void DrawDebugMenu(vk::Extent2D extent) {
 						break;
 					case MenuRow::Crowd:
 						label = "Crowd";
-						value = Crowd::Reduced() ? "Reduced (test)" : "Full";
+						value = CrowdName(Crowd::Get());
 						break;
 					case MenuRow::Haze:
 						label = "Arena haze";

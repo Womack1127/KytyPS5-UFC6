@@ -454,6 +454,8 @@ static void ApplyTitleProfile(RunOptions& options, const std::string& title_id) 
 		// with it, 3 of 4 without; the haze is the old race, independent of this switch).
 		// KYTY_EOP_IRQ_AT_CP=0 turns it off.
 		KYTY_SET_DEFAULT_SWITCH("KYTY_EOP_IRQ_AT_CP", "1");
+		// The game stands still while its text keyboard is open (imeDialog.cpp: the graphics card was lost just then).
+		KYTY_SET_DEFAULT_SWITCH("KYTY_KEYBOARD_PAUSES_GAME", "1");
 		// PS5 Pro is on by default in this fork (KYTY_TRINITY_MODE=0: base PS5), with the switches it is
 		// tested with. Everything here can be overridden from the environment.
 		KYTY_SET_DEFAULT_SWITCH("KYTY_TRINITY_MODE", "1");
