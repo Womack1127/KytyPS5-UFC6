@@ -80,7 +80,8 @@ enum {
     STRIP         = 34,
     PAGE_MOVES    = NGROUPS,
     PAGE_PLAY     = NGROUPS + 1,
-    PAGE_SETTINGS = NGROUPS + 2
+    PAGE_SETTINGS = NGROUPS + 2,
+    PAGE_CONTROLS = NGROUPS + 3
 };
 
 /* ---- device & typography */
@@ -292,7 +293,8 @@ enum {
     H_COLOR_SWATCH, H_COLOR_PICK, H_NAME_BOX,
     H_BROWSE_PATH, H_DETECT_PATHS, H_ADV_TOGGLE,
     H_X20_TEST, H_X20_LOG, H_DLSS_DOWNLOAD, H_UPDATE, H_CHEATS_FOLDER, H_REPORT, H_AUTO, H_PTG_LOBBY, H_PTG_SOURCE,
-    H_NVFG_SL, H_NVFG_UNLOCK, H_NVFG_DIR, H_NVFG_GET, H_BROWSE_ZAR
+    H_NVFG_SL, H_NVFG_UNLOCK, H_NVFG_DIR, H_NVFG_GET, H_BROWSE_ZAR,
+    H_CTL_TAB, H_CTL_KEY, H_CTL_PAD, H_CTL_RESET, H_CTL_SPEED
 };
 static int g_cheatsOpen = 0;   /* the sidebar's Cheats folder starts closed */
 
@@ -1126,6 +1128,200 @@ static const wchar_t *StateText(int c, unsigned *col, int *dot)
     return NULL;
 }
 
+/* ---- Controls page: which key, mouse button or controller button presses which button of the PS5 pad */
+static LaunchControls g_ctl;
+static int g_ctlTab = 0;        /* 0 = keyboard and mouse, 1 = controller */
+static int g_capture = -1;      /* the control that waits for a key, -1 = none */
+static wchar_t g_ctlNote[200];  /* why the last key was not taken */
+
+static void CtlArrow(float cx, float cy, float r, int dir, unsigned c)   /* 0 up, 1 down, 2 left, 3 right */
+{
+    static const float D[4][2] = { { 0, -1 }, { 0, 1 }, { -1, 0 }, { 1, 0 } };
+    float dx = D[dir][0], dy = D[dir][1];
+    PointF pts[3] = { PointF(cx + dx * r, cy + dy * r),
+                      PointF(cx - dx * r * .6f - dy * r, cy - dy * r * .6f - dx * r),
+                      PointF(cx - dx * r * .6f + dy * r, cy - dy * r * .6f + dx * r) };
+    SolidBrush b(Gc(c)); g_g->FillPolygon(&b, pts, 3);
+}
+
+/* A small picture of the PS5 button, 44 x 30: the four shapes in their colours, a labelled key for the rest. */
+static void CtlGlyph(int ctl, int x, int y)
+{
+    const LaunchCtl &c = LCTLS[ctl];
+    int w = S(44), h = S(30);
+    float cx = x + w / 2.f, cy = y + h / 2.f, r = (float)S(7);
+    if (c.group == LCG_FACE) {
+        static const unsigned COL[4] = { 0x7CB2E8, 0xFF6666, 0xE38CD0, 0x40E2A0 };   /* cross, circle, square, triangle */
+        Dot(cx, cy, (float)S(15), LINE2); Dot(cx, cy, (float)S(15) - g_px, BG0);
+        Pen pen(Gc(COL[ctl]), (float)S(2));
+        if (ctl == 0) { g_g->DrawLine(&pen, cx - r * .8f, cy - r * .8f, cx + r * .8f, cy + r * .8f);
+                        g_g->DrawLine(&pen, cx - r * .8f, cy + r * .8f, cx + r * .8f, cy - r * .8f); }
+        else if (ctl == 1) g_g->DrawEllipse(&pen, cx - r, cy - r, 2 * r, 2 * r);
+        else if (ctl == 2) g_g->DrawRectangle(&pen, cx - r * .85f, cy - r * .85f, r * 1.7f, r * 1.7f);
+        else { PointF t[3] = { PointF(cx, cy - r), PointF(cx + r, cy + r * .75f), PointF(cx - r, cy + r * .75f) };
+               g_g->DrawPolygon(&pen, t, 3); }
+        return;
+    }
+    Box(x, y + S(2), w, h - S(4), S(6), SURF2, LINE2);
+    if (c.group == LCG_DPAD || c.group == LCG_LSTICK || c.group == LCG_RSTICK) {
+        int dir = !strcmp(c.id + strlen(c.id) - 2, "Up") ? 0 : !strcmp(c.id + strlen(c.id) - 4, "Down") ? 1
+                : !strcmp(c.id + strlen(c.id) - 4, "Left") ? 2 : 3;
+        if (c.group == LCG_DPAD) CtlArrow(cx, cy, (float)S(6), dir, TXT2);
+        else { Text(F_SMALLB, TXT3, x + S(4), y + S(2), S(14), h - S(4), c.group == LCG_LSTICK ? L"L" : L"R", DT_CENTER);
+               CtlArrow(cx + S(7), cy, (float)S(5), dir, TXT2); }
+        return;
+    }
+    const wchar_t *t = !strcmp(c.id, "Options") ? L"OPT" : !strcmp(c.id, "TouchPad") ? L"PAD" : !strcmp(c.id, "TouchPadRight") ? L"PAD" : NULL;
+    wchar_t id[8]; _snwprintf(id, 8, L"%S", c.id); id[7] = 0;
+    Text(F_SMALLB, TXT2, x, y + S(2), w, h - S(4), t ? t : id, DT_CENTER);
+}
+
+static void CtlRow(int ctl, int x, int y, int w, int pad)
+{
+    int rh = S(44), cw = S(176), ch = S(30), kind = pad ? H_CTL_PAD : H_CTL_KEY;
+    int over = Over(kind, ctl, 0), waiting = !pad && g_capture == ctl;
+    if (over || waiting) FillRR((float)(x + S(8)), (float)(y + S(2)), (float)(w - S(16)), (float)(rh - S(4)), (float)S(8), SURF2);
+    CtlGlyph(ctl, x + S(18), y + (rh - S(30)) / 2);
+    Text(F_BODY, TXT, x + S(76), y, w - cw - S(110), rh,
+         pad && !strcmp(LCTLS[ctl].id, "TouchPad") ? L"Touchpad click" : !pad && !strcmp(LCTLS[ctl].id, "TouchPad") ? L"Touchpad, left half" : LCTLS[ctl].label, 0);
+
+    wchar_t txt[40];
+    int changed;
+    if (pad) {
+        const LaunchPadIn *in = LaunchPadInput(g_ctl.pad[ctl]);
+        lstrcpynW(txt, in ? in->chip : L"Not set", 40);
+        changed = strcmp(g_ctl.pad[ctl], LCTLS[ctl].defPad) != 0;
+    } else {
+        if (waiting) wcscpy(txt, L"Press a key...");
+        else LaunchKeyLabel(g_ctl.key[ctl], txt, 40);
+        changed = wcscmp(g_ctl.key[ctl], LCTLS[ctl].defKey) != 0;
+    }
+    int bx = x + w - cw - S(18), by = y + (rh - ch) / 2;
+    unsigned fill = waiting ? Mix(SURF, ACC, .28f) : over ? SURF3 : BG0;
+    unsigned edge = waiting ? ACC : changed ? Mix(SURF, ACC, .70f) : LINE2;
+    Box(bx, by, cw, ch, S(7), fill, edge);
+    Text(F_SMALLB, waiting ? WHITE : changed ? ACC_HI : TXT, bx + S(8), by, cw - S(16) - (pad ? S(14) : 0), ch, txt, DT_CENTER);
+    if (pad) CtlArrow((float)(bx + cw - S(16)), by + ch / 2.f + S(1), (float)S(4), 1, over ? TXT : TXT3);   /* it opens a list */
+    AddHot(x + S(8), y + S(2), w - S(16), rh - S(4), kind, ctl, 0);
+}
+
+/* One group as a card; returns its height. */
+static int CtlCard(int group, int x, int y, int w, int pad)
+{
+    int n = 0, rh = S(44), top = S(44);
+    for (int i = 0; i < NLCTLS; i++) if (LCTLS[i].group == group && (!pad || LCTLS[i].defPad)) n++;
+    int h = top + n * rh + S(10);
+    Box(x, y, w, h, S(10), SURF, LINE);
+    wchar_t title[40]; lstrcpynW(title, LCGROUP_NAME[group], 40); CharUpperW(title);
+    Text(F_SECT, TXT3, x + S(18), y + S(14), w - S(36), S(20), title, 0);
+    int ry = y + top;
+    for (int i = 0; i < NLCTLS; i++)
+        if (LCTLS[i].group == group && (!pad || LCTLS[i].defPad)) { CtlRow(i, x, ry, w, pad); ry += rh; }
+    return h;
+}
+
+static void PageControls(int x, int y0, int w)
+{
+    int y = y0 - g_scroll, pad = g_ctlTab == 1;
+    static const wchar_t *tabs[2] = { L"Keyboard and mouse", L"Controller" };
+    Segmented(x, y, tabs, 2, g_ctlTab, S(176), H_CTL_TAB, 0);
+    int custom = pad ? LaunchPadCustom(&g_ctl) : (LaunchKeysCustom(&g_ctl) || g_ctl.mouseSpeed != 2);
+    Button(x + w - S(150), y, S(150), S(30), L"Reset to default", 1, H_CTL_RESET, g_ctlTab, 0, !custom);
+    {   /* which layout is in use, at a glance */
+        const wchar_t *t = custom ? L"Your own layout" : L"Default layout";
+        unsigned cc = custom ? ACC_HI : TXT2;
+        int tw = TextW(F_SMALLB, t), pw = tw + S(34), px = x + w - S(150) - S(12) - pw;
+        Box(px, y + S(2), pw, S(26), S(13), Mix(BG1, cc, .10f), Mix(BG1, cc, .38f));
+        Dot((float)(px + S(13)), (float)(y + S(15)), (float)S(4), cc);
+        Text(F_SMALLB, cc, px + S(23), y + S(2), tw + S(4), S(26), t, 0);
+    }
+    y += S(44);
+    Text(F_BODY, TXT2, x, y, w, S(40),
+         pad ? L"Click a control and choose which button of your controller presses it. If another control already has that button, "
+               L"the two swap. The sticks stay as they are."
+             : L"Click a control, then press the key you want for it. A mouse button works too (for the left one, click the same "
+               L"row again). If another control already has that key, the two swap. Esc cancels.", DT_WORDBREAK);
+    y += S(48);
+    if (g_ctlNote[0]) {
+        Box(x, y, w, S(36), S(8), Mix(SURF, WARN, .12f), Mix(SURF, WARN, .50f));
+        Text(F_SMALL, TXT, x + S(16), y, w - S(32), S(36), g_ctlNote, 0);
+        y += S(46);
+    }
+
+    int gap = S(14), cw = (w - gap) / 2, ly = y, ry = y;
+    if (pad) {
+        ly += CtlCard(LCG_FACE, x, ly, cw, 1) + gap;       ry += CtlCard(LCG_SHOULDER, x + cw + gap, ry, cw, 1) + gap;
+        ly += CtlCard(LCG_DPAD, x, ly, cw, 1) + gap;       ry += CtlCard(LCG_OTHER, x + cw + gap, ry, cw, 1) + gap;
+    } else {
+        ly += CtlCard(LCG_FACE, x, ly, cw, 0) + gap;       ry += CtlCard(LCG_SHOULDER, x + cw + gap, ry, cw, 0) + gap;
+        ly += CtlCard(LCG_LSTICK, x, ly, cw, 0) + gap;     ry += CtlCard(LCG_RSTICK, x + cw + gap, ry, cw, 0) + gap;
+        ly += CtlCard(LCG_DPAD, x, ly, cw, 0) + gap;       ry += CtlCard(LCG_OTHER, x + cw + gap, ry, cw, 0) + gap;
+    }
+    y = ly > ry ? ly : ry;
+
+    if (pad) {
+        int h = S(118);
+        Box(x, y, w, h, S(10), SURF, LINE);
+        Text(F_SECT, TXT3, x + S(18), y + S(14), w - S(36), S(20), L"GOOD TO KNOW", 0);
+        Text(F_SMALL, TXT2, x + S(18), y + S(40), w - S(36), h - S(48),
+             L"\x2022  This works with every controller the game sees: Xbox, DualSense, DualShock, Switch Pro and others.\n"
+             L"\x2022  A trigger can press a normal button, and a normal button can pull a trigger all the way.\n"
+             L"\x2022  On a controller without a touchpad, Back / View clicks the touchpad, unless you give Back another job here.\n"
+             L"\x2022  The keyboard keeps working next to a controller.", DT_WORDBREAK);
+        y += h + gap;
+    } else {
+        int h = S(124);
+        Box(x, y, w, h, S(10), SURF, LINE);
+        Text(F_SECT, TXT3, x + S(18), y + S(14), w - S(36), S(20), L"MOUSE AS THE RIGHT STICK", 0);
+        Text(F_SMALL, TXT2, x + S(18), y + S(38), w - S(36), S(34),
+             L"In the game, F7 lets the mouse move the right stick, and F7 again gives the mouse back. "
+             L"Esc, F1, F2, F3, F7, F9 and F11 belong to the engine and cannot be used above.", DT_WORDBREAK);
+        Text(F_BODY, TXT, x + S(18), y + S(80), S(120), S(30), L"Mouse speed", 0);
+        Segmented(x + S(140), y + S(80), (const wchar_t **)LMOUSESPEED_NAME, NLMOUSESPEED, g_ctl.mouseSpeed, S(92), H_CTL_SPEED, 0);
+        y += h + gap;
+    }
+    g_contentH = y + g_scroll - y0;
+}
+
+static void CtlSave(void) { if (!g_demo) LaunchControlsSave(&g_ctl); }
+
+/* The key or mouse button for the control that waits. */
+static void CtlBind(const wchar_t *name)
+{
+    if (g_capture < 0) return;
+    LaunchKeyAssign(&g_ctl, g_capture, name);
+    g_capture = -1; g_ctlNote[0] = 0;
+    CtlSave();
+}
+
+static void CtlKeyDown(WPARAM vk, LPARAM lp)
+{
+    wchar_t name[24];
+    if (vk == VK_ESCAPE) { g_capture = -1; g_ctlNote[0] = 0; return; }
+    int r = LaunchKeyName((unsigned)vk, (unsigned long)lp, name, 24);
+    if (r == 1) CtlBind(name);
+    else wcscpy(g_ctlNote, r < 0 ? L"F1, F2, F3, F7, F9 and F11 belong to the engine. Press another key, or Esc to cancel."
+                                 : L"The game cannot use this key. Press another one, or Esc to cancel.");
+}
+
+/* The controller buttons as a list: the one in use is ticked, and each says which control has it now. */
+static void ShowPadMenu(HWND owner, int ctl)
+{
+    HMENU m = CreatePopupMenu();
+    for (int i = 0; i < NLPADIN; i++) {
+        wchar_t item[120]; const wchar_t *user = NULL;
+        for (int k = 0; k < NLCTLS; k++) if (k != ctl && LCTLS[k].defPad && !strcmp(g_ctl.pad[k], LPADIN[i].id)) user = LCTLS[k].label;
+        if (user) _snwprintf(item, 120, L"%s\tnow: %s", LPADIN[i].label, user); else lstrcpynW(item, LPADIN[i].label, 120);
+        item[119] = 0;
+        if (i == 16) AppendMenuW(m, MF_SEPARATOR, 0, NULL);   /* below: buttons that have no job by default */
+        AppendMenuW(m, MF_STRING | (!strcmp(g_ctl.pad[ctl], LPADIN[i].id) ? MF_CHECKED : 0), 3000 + i, item);
+    }
+    POINT pt; GetCursorPos(&pt);
+    int cmd = TrackPopupMenu(m, TPM_RETURNCMD | TPM_RIGHTBUTTON, pt.x, pt.y, 0, owner, NULL);
+    DestroyMenu(m);
+    if (cmd >= 3000 && cmd < 3000 + NLPADIN) { LaunchPadAssign(&g_ctl, ctl, LPADIN[cmd - 3000].id); CtlSave(); }
+}
+
 static void PageCheats(int group, int x, int y0, int w)
 {
     int y = y0 - g_scroll;
@@ -1263,7 +1459,7 @@ static void Chrome(int W, int H)
     Text(F_PLAY, TXT, S(62), S(14), S(150), S(20), BRAND_SHORT, 0);
     Text(F_SMALL, TXT3, S(62), S(34), S(150), S(16), BRAND_TAG, 0);
 
-    static const wchar_t *ico[] = { L"\xE945", L"\xE77B", L"\xE7BF", L"\xE7FC", L"\xE8FD", L"\xE768", L"\xE713" };
+    static const wchar_t *ico[] = { L"\xE945", L"\xE77B", L"\xE7BF", L"\xE7FC", L"\xE8FD", L"\xE768", L"\xE713", L"\xE765" };
     int y = S(72);
     auto badge = [&](int n, int yy, int right = 0) {   /* green count of cheats that are on; right = room kept free */
         if (!n) return;
@@ -1287,6 +1483,7 @@ static void Chrome(int W, int H)
     Text(F_SMALLB, TXT3, S(22), y - S(4), S(160), S(20), L"LAUNCHER", 0); y += S(22);
     nav(PAGE_PLAY, L"Home");
     nav(PAGE_SETTINGS, L"Settings", !g_pstat.ok);
+    nav(PAGE_CONTROLS, L"Controls");
 
     /* Cheats: one folder row; its pages (Training, Career, Economy, Fight, Moves) show only when it is open */
     {
@@ -1313,7 +1510,7 @@ static void Chrome(int W, int H)
          g_ro ? APP_VER L"  \x00B7  read-only" : g_demo ? APP_VER L"  \x00B7  demo data" : APP_VER, 0);
 
     /* Top header title */
-    const wchar_t *ht = g_page == PAGE_PLAY ? L"Home" : g_page == PAGE_SETTINGS ? L"Settings"
+    const wchar_t *ht = g_page == PAGE_PLAY ? L"Home" : g_page == PAGE_SETTINGS ? L"Settings" : g_page == PAGE_CONTROLS ? L"Controls"
                       : g_page < NGROUPS ? CGROUP_NAME[g_page] : L"Moves";
     Text(F_TITLE, TXT, rail + S(24), 0, S(300), head, ht, 0);
 
@@ -1341,6 +1538,8 @@ static void Chrome(int W, int H)
         wcscpy(st, L"Test BLE runs x20_daemon --test-ble (buzzes the pad for 0.4 s, reads it over BLE, writes and restores its motor-strength setting; 30 s timeout). Pauses the daemon while testing.");
     else if (g_page == PAGE_SETTINGS)
         wcscpy(st, L"Changes are saved immediately and apply at the next launch. Experimental settings have not been verified in-game.");
+    else if (g_page == PAGE_CONTROLS)
+        wcscpy(st, L"Changes are saved at once and apply at the next start of the game.");
     else if (g_page == PAGE_PLAY)
         wcscpy(st, L"A/B-tested engine switches stay locked on. Cheats attach automatically once UFC 6 starts.");
     else if (g_page == PAGE_MOVES && g_s.moves == M_FOUND)
@@ -1370,6 +1569,7 @@ static void Render(void)
     int first = g_nhot;
     if (g_page == PAGE_PLAY) PagePlay(x, y0, w);
     else if (g_page == PAGE_SETTINGS) PageSettings(x, y0, w);
+    else if (g_page == PAGE_CONTROLS) PageControls(x, y0, w);
     else if (g_page == PAGE_MOVES) PageMoves(x, y0, w);
     else PageCheats(g_page, x, y0, w);
 
@@ -2199,6 +2399,7 @@ static void AutoForPc(void);
 static void GoPage(int p)
 {
     CommitUserName();
+    g_capture = -1; g_ctlNote[0] = 0;
     g_page = p; g_scroll = 0; g_autoFind = 0;
     if (p < PAGE_PLAY) g_cheatsOpen = 1;   /* e.g. "Manage cheats" on Home: show where you are */
     if (p == PAGE_MOVES && !g_demo && g_s.game == G_CONNECTED && (g_s.moves == M_IDLE || g_s.moves == M_NOTFOUND)) { g_autoFind = 1; CoreFind(); }
@@ -2227,6 +2428,20 @@ static void Click(const Hot &h, int x)
     if (h.kind != H_NAME_BOX) CommitUserName();
     switch (h.kind) {
     case H_NAV:        GoPage(h.a); break;
+    case H_CTL_TAB:    g_ctlTab = h.b; g_capture = -1; g_ctlNote[0] = 0; g_scroll = 0; break;
+    case H_CTL_KEY:    g_capture = h.a; g_ctlNote[0] = 0; SetFocus(g_wnd); break;
+    case H_CTL_PAD:    ShowPadMenu(g_wnd, h.a); break;
+    case H_CTL_SPEED:  g_ctl.mouseSpeed = h.b; CtlSave(); break;
+    case H_CTL_RESET:
+        if (MessageBoxW(g_wnd, h.a ? L"Put the controller's buttons back to the default layout?"
+                                   : L"Put the keyboard and mouse back to the default layout?",
+                        APP_TITLE, MB_YESNO | MB_ICONQUESTION) == IDYES) {
+            LaunchControls d; LaunchControlsDefault(&d);
+            if (h.a) memcpy(g_ctl.pad, d.pad, sizeof g_ctl.pad);
+            else { memcpy(g_ctl.key, d.key, sizeof g_ctl.key); g_ctl.mouseSpeed = d.mouseSpeed; }
+            CtlSave();
+        }
+        break;
     case H_CHEATS_FOLDER:
         g_cheatsOpen = !g_cheatsOpen;
         if (!g_cheatsOpen && g_page < PAGE_PLAY) GoPage(PAGE_PLAY);   /* closing the folder leaves its pages */
@@ -2578,9 +2793,30 @@ static LRESULT CALLBACK Proc(HWND w, UINT m, WPARAM wp, LPARAM lp)
     case WM_MOUSELEAVE:
         if (g_over >= 0 && !g_dragThumb && g_dragOpt < 0) { g_over = -1; Refresh(); }
         return 0;
+    case WM_RBUTTONDOWN: case WM_MBUTTONDOWN: case WM_XBUTTONDOWN:
+        if (g_capture >= 0) {   /* Controls page: a mouse button for the control that waits */
+            CtlBind(m == WM_RBUTTONDOWN ? L"Mouse:Right" : m == WM_MBUTTONDOWN ? L"Mouse:Middle"
+                    : GET_XBUTTON_WPARAM(wp) == XBUTTON1 ? L"Mouse:X1" : L"Mouse:X2");
+            Refresh();
+            return m == WM_XBUTTONDOWN ? TRUE : 0;
+        }
+        break;
+    case WM_KILLFOCUS:
+        if (g_capture >= 0) { g_capture = -1; g_ctlNote[0] = 0; Refresh(); }
+        break;
+    case WM_SYSKEYDOWN:   /* Alt and F10 come this way */
+        if (g_capture >= 0) { CtlKeyDown(wp, lp); Refresh(); return 0; }
+        break;
     case WM_LBUTTONDOWN: case WM_LBUTTONDBLCLK: {
         POINT p = { GET_X_LPARAM(lp), GET_Y_LPARAM(lp) };
         int hit = 0;
+        if (g_capture >= 0) {   /* Controls page: the same row again is the left mouse button, anywhere else lets go */
+            int same = 0;
+            for (int i = g_nhot - 1; i >= 0; i--) if (PtInRect(&g_hot[i].r, p)) {
+                same = g_hot[i].kind == H_CTL_KEY && g_hot[i].a == g_capture; break; }
+            if (same) { CtlBind(L"Mouse:Left"); Refresh(); return 0; }
+            g_capture = -1; g_ctlNote[0] = 0;
+        }
         for (int i = g_nhot - 1; i >= 0; i--) if (PtInRect(&g_hot[i].r, p)) {
             Hot h = g_hot[i]; hit = 1;
             if (h.kind == H_THUMB) { g_dragThumb = 1; g_dragY0 = p.y; g_dragS0 = g_scroll; g_dragTrack = h.a; g_dragMax = h.b; SetCapture(w); }
@@ -2615,6 +2851,7 @@ static LRESULT CALLBACK Proc(HWND w, UINT m, WPARAM wp, LPARAM lp)
         }
         break;
     case WM_KEYDOWN:
+        if (g_capture >= 0) { CtlKeyDown(wp, lp); Refresh(); return 0; }
         if (g_editName) {
             if (wp == VK_RETURN) { CommitUserName(); Refresh(); }
             else if (wp == VK_ESCAPE) { g_editName = 0; Refresh(); }
@@ -2724,6 +2961,7 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, LPWSTR cmd, int show)
     SetWindowPos(g_wnd, NULL, 0, 0, r.right - r.left, r.bottom - r.top, SWP_NOMOVE | SWP_NOZORDER);
 
     LaunchLoad(g_lv, &g_cfg);
+    if (g_demo) LaunchControlsDefault(&g_ctl); else LaunchControlsLoad(&g_ctl);
     if (!g_demo) LaunchCoreKeepCleanup(g_cfg.runDir);
     LaunchEnumGpus(&g_gpus);
     ReadSession();
@@ -2738,6 +2976,11 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, LPWSTR cmd, int show)
             else if (pg == 5) g_page = PAGE_PLAY;
             else if (pg >= 6 && pg <= 11) { g_page = PAGE_SETTINGS; g_setTab = pg - 6; g_advOpen = 0; }
             else if (pg == 12) { g_page = PAGE_SETTINGS; g_setTab = LTAB_ADVANCED; g_advOpen = 1; }
+            else if (pg >= 13 && pg <= 15) {   /* Controls: 13 keyboard, 14 controller, 15 keyboard with changes and a waiting row */
+                g_page = PAGE_CONTROLS; g_ctlTab = pg == 14;
+                if (pg == 14) { LaunchPadAssign(&g_ctl, 0, "East"); LaunchPadAssign(&g_ctl, 4, "Paddle2"); }
+                if (pg == 15) { LaunchKeyAssign(&g_ctl, 0, L"Space"); LaunchKeyAssign(&g_ctl, 6, L"Mouse:Right"); g_capture = 2; g_ctl.mouseSpeed = 3; }
+            }
         }
     } else {
         LaunchFirstRun(g_lv, &g_cfg);

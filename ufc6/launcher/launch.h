@@ -258,6 +258,46 @@ int  LaunchGameInfoMissing(const wchar_t *gameDir);   /* no readable sce_sys\\pa
                                                          by its eboot.bin, where the engine gets title and version, too (only
                                                          a memory size is missing, if the file names one); 2 = not that either */
 
+/* ---- Controls page: which key, mouse button or controller button presses which button of the PS5 pad.
+   Keys are saved by SDL's key names, which the engine reads (--keymap); "Mouse:Left" and so on are mouse buttons.
+   Controller buttons are saved by their place on the pad (--padmap, the engine's common/padMap.h). */
+enum { LCG_FACE, LCG_SHOULDER, LCG_DPAD, LCG_LSTICK, LCG_RSTICK, LCG_OTHER, NLCGROUPS };
+typedef struct {
+    const char *id;          /* the engine's name of the control */
+    const wchar_t *label;    /* on the page */
+    int group;               /* LCG_ */
+    const wchar_t *defKey;   /* the engine's own keyboard layout */
+    const char *defPad;      /* the controller button that presses it, NULL = a stick direction (not remapped) */
+} LaunchCtl;
+#define NLCTLS 25
+extern const LaunchCtl LCTLS[NLCTLS];
+extern const wchar_t *const LCGROUP_NAME[NLCGROUPS];
+typedef struct { const char *id; const wchar_t *label, *chip; } LaunchPadIn;   /* a controller button: menu text, short text */
+#define NLPADIN 22
+extern const LaunchPadIn LPADIN[NLPADIN];
+#define NLMOUSESPEED 5
+extern const wchar_t *const LMOUSESPEED_NAME[NLMOUSESPEED];
+typedef struct {
+    wchar_t key[NLCTLS][24];   /* "" = no key */
+    char pad[NLCTLS][16];      /* "" = no button (always for the stick directions) */
+    int mouseSpeed;            /* 0..NLMOUSESPEED-1, 2 = normal: how fast the mouse moves the right stick (F7 in the game) */
+} LaunchControls;
+void LaunchControlsDefault(LaunchControls *c);
+void LaunchControlsLoad(LaunchControls *c);
+void LaunchControlsSave(const LaunchControls *c);
+int  LaunchKeysCustom(const LaunchControls *c);    /* the keyboard differs from the engine's own layout */
+int  LaunchPadCustom(const LaunchControls *c);
+/* Give a control a key or button. Whatever control had it gets this control's old one, so nothing is lost. */
+void LaunchKeyAssign(LaunchControls *c, int ctl, const wchar_t *key);
+void LaunchPadAssign(LaunchControls *c, int ctl, const char *input);
+/* A Windows key (wParam and lParam of WM_KEYDOWN) as SDL's key name: 1 = ok, 0 = not a key the game can use,
+   -1 = the engine keeps this key for itself (Esc, F1, F2, F3, F7, F9, F11). */
+int  LaunchKeyName(unsigned vk, unsigned long lparam, wchar_t *out, int cap);
+void LaunchKeyLabel(const wchar_t *key, wchar_t *out, int cap);   /* how the page shows a key: "Enter", "Left click", "Not set" */
+const LaunchPadIn *LaunchPadInput(const char *id);              /* NULL = unknown or "" */
+/* The game's arguments for all of it: "" while everything is as the engine has it. 0 = did not fit in cap. */
+int  LaunchControlsArgs(const LaunchControls *c, wchar_t *out, int cap);
+
 /* Validation, GPUs, sessions, launching */
 void LaunchValidatePaths(const int *v, const LaunchConfig *cfg, LaunchPathStatus *st);
 void LaunchEnumGpus(LaunchGpuList *out);

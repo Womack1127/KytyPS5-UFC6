@@ -70,6 +70,13 @@ Esc opens a small menu over the game: back to the game, a few settings, and Quit
 button shows at the top right; on a controller, hold LB + RB and press Start. Quit game, Alt+F4 and the
 window's X all close the game cleanly, after a save that is being written. F2 shows the FPS, F11 is fullscreen.
 
+CONTROLS
+The launcher's Controls page shows which key, mouse button or controller button presses which button of the
+PS5 pad, and lets you change each one: click a row and press the key, or pick the controller button from the
+list. If another control already has it, the two swap. "Reset to default" brings the usual layout back.
+Changes apply at the next start of the game. Not changeable: Esc, F1, F2, F3, F7, F9 and F11 (the engine's own
+keys) and the controller's sticks. F7 in the game lets the mouse move the right stick.
+
 UPDATES
 From v1.3.2 on, the launcher checks GitHub for a newer release when it starts and shows what changed.
 Click Update (or the "Update to ..." button) and it downloads the new version, copies it over this folder and

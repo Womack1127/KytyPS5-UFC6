@@ -1225,6 +1225,257 @@ void LaunchFormatSummary(const int *v, wchar_t *out, int n)
     out[n - 1] = 0;
 }
 
+/* ---------------------------------------------------------------- controls */
+const wchar_t *const LCGROUP_NAME[NLCGROUPS] = {
+    L"Face buttons", L"Shoulders and triggers", L"D-pad", L"Left stick", L"Right stick", L"Other"
+};
+/* The keys are the engine's own layout (hostInput.cpp, DefaultKeyboardInput): with nothing changed no --keymap is
+   passed and that layout is used as it is. */
+const LaunchCtl LCTLS[NLCTLS] = {
+    { "Cross",           L"Cross",                 LCG_FACE,     L"J",          "South" },
+    { "Circle",          L"Circle",                LCG_FACE,     L"L",          "East" },
+    { "Square",          L"Square",                LCG_FACE,     L"K",          "West" },
+    { "Triangle",        L"Triangle",              LCG_FACE,     L"I",          "North" },
+    { "L1",              L"L1",                    LCG_SHOULDER, L"Q",          "LeftShoulder" },
+    { "R1",              L"R1",                    LCG_SHOULDER, L"E",          "RightShoulder" },
+    { "L2",              L"L2",                    LCG_SHOULDER, L"Z",          "LeftTrigger" },
+    { "R2",              L"R2",                    LCG_SHOULDER, L"C",          "RightTrigger" },
+    { "Up",              L"Up",                    LCG_DPAD,     L"Up",         "DpadUp" },
+    { "Down",            L"Down",                  LCG_DPAD,     L"Down",       "DpadDown" },
+    { "Left",            L"Left",                  LCG_DPAD,     L"Left",       "DpadLeft" },
+    { "Right",           L"Right",                 LCG_DPAD,     L"Right",      "DpadRight" },
+    { "LeftStickUp",     L"Up",                    LCG_LSTICK,   L"W",          NULL },
+    { "LeftStickDown",   L"Down",                  LCG_LSTICK,   L"S",          NULL },
+    { "LeftStickLeft",   L"Left",                  LCG_LSTICK,   L"A",          NULL },
+    { "LeftStickRight",  L"Right",                 LCG_LSTICK,   L"D",          NULL },
+    { "RightStickUp",    L"Up",                    LCG_RSTICK,   L"T",          NULL },
+    { "RightStickDown",  L"Down",                  LCG_RSTICK,   L"G",          NULL },
+    { "RightStickLeft",  L"Left",                  LCG_RSTICK,   L"F",          NULL },
+    { "RightStickRight", L"Right",                 LCG_RSTICK,   L"H",          NULL },
+    { "L3",              L"L3 (left stick click)", LCG_OTHER,    L"Left Shift", "LeftStick" },
+    { "R3",              L"R3 (right stick click)", LCG_OTHER,   L"Left Ctrl",  "RightStick" },
+    { "Options",         L"Options",               LCG_OTHER,    L"Return",     "Start" },
+    { "TouchPad",        L"Touchpad",              LCG_OTHER,    L"Backspace",  "Touchpad" },
+    { "TouchPadRight",   L"Touchpad, right half",  LCG_OTHER,    L"Tab",        NULL },
+};
+/* By their place on the pad, with the names both kinds of pad print on them. */
+const LaunchPadIn LPADIN[NLPADIN] = {
+    { "South",         L"A  /  Cross   (bottom button)",      L"A / Cross" },
+    { "East",          L"B  /  Circle   (right button)",      L"B / Circle" },
+    { "West",          L"X  /  Square   (left button)",       L"X / Square" },
+    { "North",         L"Y  /  Triangle   (top button)",      L"Y / Triangle" },
+    { "LeftShoulder",  L"LB  /  L1",                          L"LB / L1" },
+    { "RightShoulder", L"RB  /  R1",                          L"RB / R1" },
+    { "LeftTrigger",   L"LT  /  L2",                          L"LT / L2" },
+    { "RightTrigger",  L"RT  /  R2",                          L"RT / R2" },
+    { "DpadUp",        L"D-pad up",                           L"D-pad up" },
+    { "DpadDown",      L"D-pad down",                         L"D-pad down" },
+    { "DpadLeft",      L"D-pad left",                         L"D-pad left" },
+    { "DpadRight",     L"D-pad right",                        L"D-pad right" },
+    { "LeftStick",     L"Left stick click",                   L"Left stick click" },
+    { "RightStick",    L"Right stick click",                  L"Right stick click" },
+    { "Start",         L"Start  /  Menu  /  Options",         L"Start / Options" },
+    { "Touchpad",      L"Touchpad click",                     L"Touchpad click" },
+    { "Back",          L"Back  /  View  /  Create",           L"Back / Create" },
+    { "Paddle1",       L"Paddle, upper right",                L"Paddle upper right" },
+    { "Paddle2",       L"Paddle, upper left",                 L"Paddle upper left" },
+    { "Paddle3",       L"Paddle, lower right",                L"Paddle lower right" },
+    { "Paddle4",       L"Paddle, lower left",                 L"Paddle lower left" },
+    { "Misc",          L"Extra button (mic or capture)",      L"Extra button" },
+};
+const wchar_t *const LMOUSESPEED_NAME[NLMOUSESPEED] = { L"Slowest", L"Slow", L"Normal", L"Fast", L"Fastest" };
+static const wchar_t *const MOUSE_SPEED_ARG[NLMOUSESPEED] = { L"0.5", L"0.75", L"1", L"1.5", L"2" };
+
+void LaunchControlsDefault(LaunchControls *c)
+{
+    ZeroMemory(c, sizeof *c);
+    for (int i = 0; i < NLCTLS; i++) {
+        lstrcpynW(c->key[i], LCTLS[i].defKey, 24);
+        if (LCTLS[i].defPad) lstrcpynA(c->pad[i], LCTLS[i].defPad, 16);
+    }
+    c->mouseSpeed = 2;
+}
+
+const LaunchPadIn *LaunchPadInput(const char *id)
+{
+    for (int i = 0; id && id[0] && i < NLPADIN; i++) if (!strcmp(LPADIN[i].id, id)) return &LPADIN[i];
+    return NULL;
+}
+
+/* Saved as one line each: "Cross=J;Circle=L;" (a control that is not named keeps its default, an empty value means
+   no key). A key name never has a ';' beside it but the ';' key itself, which is written as "Semicolon". */
+static int CtlById(const wchar_t *id, int n)
+{
+    for (int i = 0; i < NLCTLS; i++) {
+        wchar_t w[24]; _snwprintf(w, 24, L"%S", LCTLS[i].id); w[23] = 0;
+        if ((int)wcslen(w) == n && !wcsncmp(w, id, n)) return i;
+    }
+    return -1;
+}
+
+void LaunchControlsLoad(LaunchControls *c)
+{
+    static wchar_t line[1400];
+    LaunchControlsDefault(c);
+    for (int what = 0; what < 2; what++) {
+        if (!RegReadStr(what ? L"launch.pad" : L"launch.keys", line, 1400)) continue;
+        for (wchar_t *p = line; *p; ) {
+            wchar_t *eq = wcschr(p, L'='), *end = wcschr(p, L';');
+            if (!end) end = p + wcslen(p);
+            if (eq && eq < end) {
+                int ctl = CtlById(p, (int)(eq - p)), n = (int)(end - eq - 1);
+                wchar_t val[24]; if (n > 23) n = 23;
+                memcpy(val, eq + 1, n * sizeof(wchar_t)); val[n] = 0;
+                if (ctl >= 0 && !what) lstrcpynW(c->key[ctl], !wcscmp(val, L"Semicolon") ? L";" : val, 24);
+                else if (ctl >= 0 && LCTLS[ctl].defPad) {
+                    char id[16]; _snprintf(id, 16, "%S", val); id[15] = 0;
+                    if (LaunchPadInput(id)) lstrcpynA(c->pad[ctl], id, 16);   /* a name from a newer launcher: the default stays */
+                }
+            }
+            p = *end ? end + 1 : end;
+        }
+    }
+    DWORD d;
+    if (RegReadDword(L"launch.mouse_speed", &d) && d < NLMOUSESPEED) c->mouseSpeed = (int)d;
+}
+
+void LaunchControlsSave(const LaunchControls *c)
+{
+    static wchar_t line[1400];
+    int k = 0;
+    for (int i = 0; i < NLCTLS && k < 1300; i++)
+        k += _snwprintf(line + k, 1400 - k, L"%S=%s;", LCTLS[i].id, !wcscmp(c->key[i], L";") ? L"Semicolon" : c->key[i]);
+    line[k] = 0; RegWriteStr(L"launch.keys", line);
+    k = 0;
+    for (int i = 0; i < NLCTLS && k < 1300; i++)
+        if (LCTLS[i].defPad) k += _snwprintf(line + k, 1400 - k, L"%S=%S;", LCTLS[i].id, c->pad[i]);
+    line[k] = 0; RegWriteStr(L"launch.pad", line);
+    RegWriteDword(L"launch.mouse_speed", (DWORD)c->mouseSpeed);
+}
+
+int LaunchKeysCustom(const LaunchControls *c)
+{
+    for (int i = 0; i < NLCTLS; i++) if (wcscmp(c->key[i], LCTLS[i].defKey)) return 1;
+    return 0;
+}
+
+int LaunchPadCustom(const LaunchControls *c)
+{
+    for (int i = 0; i < NLCTLS; i++) if (LCTLS[i].defPad && strcmp(c->pad[i], LCTLS[i].defPad)) return 1;
+    return 0;
+}
+
+void LaunchKeyAssign(LaunchControls *c, int ctl, const wchar_t *key)
+{
+    if (ctl < 0 || ctl >= NLCTLS || !wcscmp(c->key[ctl], key)) return;
+    for (int i = 0; key[0] && i < NLCTLS; i++)
+        if (i != ctl && !wcscmp(c->key[i], key)) { lstrcpynW(c->key[i], c->key[ctl], 24); break; }
+    lstrcpynW(c->key[ctl], key, 24);
+}
+
+void LaunchPadAssign(LaunchControls *c, int ctl, const char *input)
+{
+    if (ctl < 0 || ctl >= NLCTLS || !LCTLS[ctl].defPad || !LaunchPadInput(input) || !strcmp(c->pad[ctl], input)) return;
+    for (int i = 0; i < NLCTLS; i++)
+        if (i != ctl && !strcmp(c->pad[i], input)) { lstrcpynA(c->pad[i], c->pad[ctl], 16); break; }
+    lstrcpynA(c->pad[ctl], input, 16);
+}
+
+int LaunchKeyName(unsigned vk, unsigned long lparam, wchar_t *out, int cap)
+{
+    static const struct { unsigned vk; const wchar_t *name; } NAMED[] = {
+        { VK_SPACE, L"Space" }, { VK_BACK, L"Backspace" }, { VK_TAB, L"Tab" }, { VK_CAPITAL, L"CapsLock" },
+        { VK_SHIFT, L"Left Shift" }, { VK_LSHIFT, L"Left Shift" }, { VK_RSHIFT, L"Left Shift" },   /* the engine reads both sides as one */
+        { VK_CONTROL, L"Left Ctrl" }, { VK_LCONTROL, L"Left Ctrl" }, { VK_RCONTROL, L"Left Ctrl" },
+        { VK_MENU, L"Left Alt" }, { VK_LMENU, L"Left Alt" }, { VK_RMENU, L"Left Alt" },
+        { VK_UP, L"Up" }, { VK_DOWN, L"Down" }, { VK_LEFT, L"Left" }, { VK_RIGHT, L"Right" },
+        { VK_INSERT, L"Insert" }, { VK_DELETE, L"Delete" }, { VK_HOME, L"Home" }, { VK_END, L"End" },
+        { VK_PRIOR, L"PageUp" }, { VK_NEXT, L"PageDown" },
+        { VK_MULTIPLY, L"Keypad *" }, { VK_ADD, L"Keypad +" }, { VK_SUBTRACT, L"Keypad -" }, { VK_DIVIDE, L"Keypad /" },
+        { VK_DECIMAL, L"Keypad ." },
+    };
+    out[0] = 0;
+    if (vk == VK_ESCAPE || vk == VK_F1 || vk == VK_F2 || vk == VK_F3 || vk == VK_F7 || vk == VK_F9 || vk == VK_F11) return -1;
+    if (vk >= 'A' && vk <= 'Z') _snwprintf(out, cap, L"%c", (wchar_t)vk);
+    else if (vk >= VK_F1 && vk <= VK_F12) _snwprintf(out, cap, L"F%u", vk - VK_F1 + 1);
+    else if (vk >= VK_NUMPAD0 && vk <= VK_NUMPAD9) _snwprintf(out, cap, L"Keypad %u", vk - VK_NUMPAD0);
+    else if (vk == VK_RETURN) lstrcpynW(out, lparam & 0x01000000ul ? L"Keypad Enter" : L"Return", cap);   /* bit 24: the keypad's */
+    else {
+        for (int i = 0; i < (int)(sizeof NAMED / sizeof NAMED[0]); i++)
+            if (NAMED[i].vk == vk) { lstrcpynW(out, NAMED[i].name, cap); break; }
+        if (!out[0]) {   /* digits and punctuation, by what this keyboard layout gives without Shift: SDL knows the key by that */
+            unsigned ch = MapVirtualKeyW(vk, MAPVK_VK_TO_CHAR) & 0x7FFFu;
+            if (!ch && vk >= '0' && vk <= '9') ch = vk;
+            if (ch >= 'a' && ch <= 'z') ch -= 32;
+            if (ch > 32 && ch < 127) _snwprintf(out, cap, L"%c", (wchar_t)ch);
+        }
+    }
+    out[cap - 1] = 0;
+    return out[0] != 0;
+}
+
+void LaunchKeyLabel(const wchar_t *key, wchar_t *out, int cap)
+{
+    static const wchar_t *const NICE[][2] = {
+        { L"", L"Not set" }, { L"Return", L"Enter" }, { L"Left Shift", L"Shift" }, { L"Left Ctrl", L"Ctrl" },
+        { L"Left Alt", L"Alt" }, { L"Up", L"Arrow up" }, { L"Down", L"Arrow down" }, { L"Left", L"Arrow left" },
+        { L"Right", L"Arrow right" }, { L"Mouse:Left", L"Left click" }, { L"Mouse:Right", L"Right click" },
+        { L"Mouse:Middle", L"Middle click" }, { L"Mouse:X1", L"Mouse back" }, { L"Mouse:X2", L"Mouse forward" },
+        { L"CapsLock", L"Caps Lock" }, { L"PageUp", L"Page Up" }, { L"PageDown", L"Page Down" },
+    };
+    for (int i = 0; i < (int)(sizeof NICE / sizeof NICE[0]); i++)
+        if (!wcscmp(key, NICE[i][0])) { lstrcpynW(out, NICE[i][1], cap); return; }
+    if (!wcsncmp(key, L"Keypad ", 7)) _snwprintf(out, cap, L"Num %s", key + 7);
+    else lstrcpynW(out, key, cap);
+    out[cap - 1] = 0;
+}
+
+/* One " --keymap "Control=Key"" (or --padmap). The quotes are for names with a space. On Windows' command line a
+   backslash in front of the closing quote would swallow it, so that key is doubled, and the quote key gets one. */
+static int ControlsArg(wchar_t *out, int cap, int k, const wchar_t *opt, const wchar_t *control, const wchar_t *value)
+{
+    if (k < 0) return k;
+    const wchar_t *safe = !wcscmp(value, L"\\") ? L"\\\\" : !wcscmp(value, L"\"") ? L"\\\"" : value;   /* \ and " alone */
+    int n = _snwprintf(out + k, cap - k, L" %s \"%s=%s\"", opt, control, safe);
+    return n < 0 || k + n >= cap ? -1 : k + n;
+}
+
+int LaunchControlsArgs(const LaunchControls *c, wchar_t *out, int cap)
+{
+    /* the engine's three keys that step through the pad's speaker, vibration and trigger strength: one custom key
+       replaces its whole layout, so they go along while their keys are free */
+    static const wchar_t *const EXTRA[3][2] = { { L"SpeakerVolume", L"1" }, { L"VibrationIntensity", L"2" },
+                                                { L"TriggerEffectIntensity", L"3" } };
+    int k = 0;
+    wchar_t id[24];
+    out[0] = 0;
+    if (LaunchKeysCustom(c)) {
+        for (int i = 0; i < NLCTLS; i++) {
+            if (!c->key[i][0]) continue;
+            _snwprintf(id, 24, L"%S", LCTLS[i].id); id[23] = 0;
+            k = ControlsArg(out, cap, k, L"--keymap", id, c->key[i]);
+        }
+        for (int e = 0; e < 3; e++) {
+            int taken = 0;
+            for (int i = 0; i < NLCTLS; i++) if (!wcscmp(c->key[i], EXTRA[e][1])) taken = 1;
+            if (!taken) k = ControlsArg(out, cap, k, L"--keymap", EXTRA[e][0], EXTRA[e][1]);
+        }
+    }
+    if (c->mouseSpeed != 2 && c->mouseSpeed >= 0 && c->mouseSpeed < NLMOUSESPEED)
+        k = ControlsArg(out, cap, k, L"--keymap", L"MouseSensitivity", MOUSE_SPEED_ARG[c->mouseSpeed]);
+    if (LaunchPadCustom(c))
+        for (int i = 0; i < NLCTLS; i++) {
+            if (!LCTLS[i].defPad || !c->pad[i][0]) continue;
+            wchar_t in[24];
+            _snwprintf(id, 24, L"%S", LCTLS[i].id); id[23] = 0;
+            _snwprintf(in, 24, L"%S", c->pad[i]); in[23] = 0;
+            k = ControlsArg(out, cap, k, L"--padmap", id, in);
+        }
+    if (k < 0) { out[0] = 0; return 0; }
+    out[k] = 0;
+    return 1;
+}
+
 /* ---------------------------------------------------------------- sessions & starting */
 static HANDLE g_game, g_gpuJob;
 int LaunchRunning(void) { return g_game && WaitForSingleObject(g_game, 0) == WAIT_TIMEOUT; }
@@ -1533,6 +1784,12 @@ int LaunchStart(const int *v, const LaunchConfig *cfg, wchar_t *msg, int n)
 
     static wchar_t cmd[4096];
     BuildCommandLine(v, cfg, exePath, outPatch, GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN), cmd, 4096);
+    {   /* the Controls page: nothing is added while keyboard and controller are as the engine has them */
+        static wchar_t ctlArgs[2400];
+        LaunchControls lc; LaunchControlsLoad(&lc);
+        size_t have = wcslen(cmd);
+        if (LaunchControlsArgs(&lc, ctlArgs, 2400) && have + wcslen(ctlArgs) < 4095) wcscpy(cmd + have, ctlArgs);
+    }
     HANDLE game;
     BOOL ok = Spawn(cmd, cfg->runDir, out, CREATE_NO_WINDOW, &game);
     CloseHandle(out);
@@ -2965,6 +3222,71 @@ int LaunchSelfTest(void)
             !wcsstr(w, L"No setting changes that") || wcsstr(w, L"Multi-thread")) return 9112;
         LaunchSelfExitText(1, w, 240); if (!wcsstr(w, L"sce_sys\\param.json") || !wcsstr(w, L"Settings > Advanced") || wcslen(w) > 238) return 9113;
         LaunchSelfExitText(0, w, 240); if (wcsstr(w, L"param.json") || !wcsstr(w, L"closed by itself") || wcslen(w) > 238) return 9113;
+    }
+    {   /* Controls page: defaults, swaps, the game's arguments, key names */
+        static LaunchControls lc; static wchar_t a[2400]; wchar_t k[24], lab[40]; int n;
+        LaunchControlsDefault(&lc);
+        if (LaunchKeysCustom(&lc) || LaunchPadCustom(&lc) || lc.mouseSpeed != 2) return 9114;
+        if (!LaunchControlsArgs(&lc, a, 2400) || a[0]) return 9114;                 /* nothing changed: nothing is passed */
+        if (wcscmp(lc.key[0], L"J") || strcmp(lc.pad[0], "South") || lc.pad[12][0]) return 9114;   /* Cross; a stick direction has no button */
+        for (int i = 0; i < NLCTLS; i++) {
+            if (!LCTLS[i].defKey[0] || (LCTLS[i].defPad && !LaunchPadInput(LCTLS[i].defPad))) return 9114;
+            for (int j = 0; j < i; j++)
+                if (!wcscmp(LCTLS[i].defKey, LCTLS[j].defKey) || !strcmp(LCTLS[i].id, LCTLS[j].id) ||
+                    (LCTLS[i].defPad && LCTLS[j].defPad && !strcmp(LCTLS[i].defPad, LCTLS[j].defPad))) return 9114;
+        }
+        for (int i = 0; i < NLPADIN; i++) for (int j = 0; j < i; j++) if (!strcmp(LPADIN[i].id, LPADIN[j].id)) return 9114;
+        if (strcmp(LPADIN[16].id, "Back")) return 9114;                             /* the menu's line is drawn above it */
+
+        LaunchKeyAssign(&lc, 0, L"Space");                                          /* a free key */
+        if (wcscmp(lc.key[0], L"Space") || !LaunchKeysCustom(&lc) || LaunchPadCustom(&lc)) return 9115;
+        LaunchKeyAssign(&lc, 1, L"Space");                                          /* Circle takes it: Cross gets Circle's L */
+        if (wcscmp(lc.key[1], L"Space") || wcscmp(lc.key[0], L"L")) return 9115;
+        if (!LaunchControlsArgs(&lc, a, 2400)) return 9116;
+        if (!wcsstr(a, L" --keymap \"Cross=L\"") || !wcsstr(a, L" --keymap \"Circle=Space\"") ||
+            !wcsstr(a, L" --keymap \"L3=Left Shift\"") || !wcsstr(a, L" --keymap \"LeftStickUp=W\"") ||
+            !wcsstr(a, L" --keymap \"SpeakerVolume=1\"") || !wcsstr(a, L" --keymap \"TriggerEffectIntensity=3\"") ||
+            wcsstr(a, L"--padmap") || wcsstr(a, L"MouseSensitivity")) return 9116;
+        n = 0; for (const wchar_t *p = a; (p = wcsstr(p, L"--keymap")) != NULL; p++) n++;
+        if (n != NLCTLS + 3) return 9116;                                           /* the whole layout, as the engine needs it */
+        LaunchKeyAssign(&lc, 2, L"1"); LaunchKeyAssign(&lc, 3, L"\\"); LaunchKeyAssign(&lc, 4, L"\""); LaunchKeyAssign(&lc, 5, L"Mouse:Left");
+        LaunchKeyAssign(&lc, 6, L"");                                               /* and a control without a key */
+        if (!LaunchControlsArgs(&lc, a, 2400)) return 9117;
+        if (wcsstr(a, L"SpeakerVolume") || !wcsstr(a, L"VibrationIntensity=2") || !wcsstr(a, L" --keymap \"Square=1\"") ||
+            !wcsstr(a, L" --keymap \"Triangle=\\\\\"") || !wcsstr(a, L" --keymap \"L1=\\\"\"") ||
+            !wcsstr(a, L" --keymap \"R1=Mouse:Left\"") || wcsstr(a, L"\"L2=")) return 9117;
+        if (LaunchControlsArgs(&lc, a, 40) || a[0]) return 9117;                    /* too little room: nothing, not half */
+        LaunchControlsDefault(&lc); lc.mouseSpeed = 4;
+        if (!LaunchControlsArgs(&lc, a, 2400) || wcscmp(a, L" --keymap \"MouseSensitivity=2\"")) return 9117;
+
+        LaunchControlsDefault(&lc);
+        LaunchPadAssign(&lc, 0, "East");                                            /* Cross on B: Circle gets A */
+        if (strcmp(lc.pad[0], "East") || strcmp(lc.pad[1], "South") || !LaunchPadCustom(&lc) || LaunchKeysCustom(&lc)) return 9118;
+        LaunchPadAssign(&lc, 4, "Paddle2");                                         /* L1 on a paddle: LB is free then */
+        LaunchPadAssign(&lc, 12, "North"); LaunchPadAssign(&lc, 0, "Elbow"); LaunchPadAssign(&lc, 0, "");   /* none of these does anything */
+        if (strcmp(lc.pad[4], "Paddle2") || lc.pad[12][0] || strcmp(lc.pad[0], "East") || strcmp(lc.pad[3], "North")) return 9118;
+        if (!LaunchControlsArgs(&lc, a, 2400)) return 9118;
+        if (!wcsstr(a, L" --padmap \"Cross=East\"") || !wcsstr(a, L" --padmap \"Circle=South\"") ||
+            !wcsstr(a, L" --padmap \"L1=Paddle2\"") || !wcsstr(a, L" --padmap \"R2=RightTrigger\"") ||
+            !wcsstr(a, L" --padmap \"TouchPad=Touchpad\"") || wcsstr(a, L"--keymap") || wcsstr(a, L"LeftShoulder")) return 9118;
+        n = 0; for (const wchar_t *p = a; (p = wcsstr(p, L"--padmap")) != NULL; p++) n++;
+        if (n != 16) return 9118;
+
+        if (LaunchKeyName('A', 0, k, 24) != 1 || wcscmp(k, L"A")) return 9119;
+        if (LaunchKeyName(VK_RETURN, 0, k, 24) != 1 || wcscmp(k, L"Return")) return 9119;
+        if (LaunchKeyName(VK_RETURN, 0x01000000ul, k, 24) != 1 || wcscmp(k, L"Keypad Enter")) return 9119;
+        if (LaunchKeyName(VK_F5, 0, k, 24) != 1 || wcscmp(k, L"F5")) return 9119;
+        if (LaunchKeyName(VK_NUMPAD3, 0, k, 24) != 1 || wcscmp(k, L"Keypad 3")) return 9119;
+        if (LaunchKeyName(VK_RSHIFT, 0, k, 24) != 1 || wcscmp(k, L"Left Shift")) return 9119;
+        if (LaunchKeyName(VK_SPACE, 0, k, 24) != 1 || wcscmp(k, L"Space")) return 9119;
+        if (LaunchKeyName('7', 0, k, 24) != 1 || !k[0] || k[1]) return 9119;        /* one character, whatever the layout prints */
+        if (LaunchKeyName(VK_F7, 0, k, 24) != -1 || LaunchKeyName(VK_ESCAPE, 0, k, 24) != -1 || LaunchKeyName(VK_F11, 0, k, 24) != -1) return 9119;
+        if (LaunchKeyName(VK_SNAPSHOT, 0, k, 24) != 0 || LaunchKeyName(VK_LWIN, 0, k, 24) != 0 || k[0]) return 9119;
+        LaunchKeyLabel(L"Return", lab, 40); if (wcscmp(lab, L"Enter")) return 9120;
+        LaunchKeyLabel(L"", lab, 40); if (wcscmp(lab, L"Not set")) return 9120;
+        LaunchKeyLabel(L"Keypad 3", lab, 40); if (wcscmp(lab, L"Num 3")) return 9120;
+        LaunchKeyLabel(L"Mouse:X1", lab, 40); if (wcscmp(lab, L"Mouse back")) return 9120;
+        LaunchKeyLabel(L"Q", lab, 40); if (wcscmp(lab, L"Q")) return 9120;
     }
     {   /* NVIDIA's files: what is asked for, and the unpack step with a stand-in for tar */
         LaunchPc rtx, amd; ZeroMemory(&rtx, sizeof rtx); ZeroMemory(&amd, sizeof amd);
