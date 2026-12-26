@@ -1,3 +1,7 @@
+// Changed in 2026 for KytyPS5-UFC6: https://github.com/Womack1127/KytyPS5-UFC6
+// Changes: Copyright (C) 2026 Womack1127, except where a comment or NOTICE.md names someone else.
+// License: this file's own (GPL-2.0, see LICENSE). This notice has to stay.
+
 #ifndef KYTY_LOADER_GAME_PATCH_H_
 #define KYTY_LOADER_GAME_PATCH_H_
 
@@ -29,6 +33,9 @@ void              SetPssrQuality(int quality) noexcept;
 // "gpu_timestamp_scale" field, 25-1000), or 0: e.g. a fixed-resolution patch that needs the game's
 // dynamic resolution on its top step. Read before the game starts.
 [[nodiscard]] uint32_t TimestampScale(const std::filesystem::path& plan_path);
+// The title ID the cheat file is made for (its "id"), or "" without a readable cheat file. Read before the game
+// starts, to know the game when its folder has no sce_sys/param.json.
+[[nodiscard]] std::string TitleId(const std::filesystem::path& plan_path);
 // UFC 6: how far the game's own clock moved since the last call, as a drain-stats line ("  game-speed: ...");
 // empty when the meter is not installed (another game, or KYTY_GAME_SPEED=0).
 [[nodiscard]] std::string GameSpeedLine();

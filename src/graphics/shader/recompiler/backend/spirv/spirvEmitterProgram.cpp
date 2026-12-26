@@ -1,3 +1,7 @@
+// Changed in 2026 for KytyPS5-UFC6: https://github.com/Womack1127/KytyPS5-UFC6
+// Changes: Copyright (C) 2026 Womack1127, except where a comment or NOTICE.md names someone else.
+// License: this file's own (GPL-2.0, see LICENSE). This notice has to stay.
+
 #include "common/assert.h"
 #include "common/switches.h"
 #include "graphics/shader/recompiler/ShaderRecompiler.h"
@@ -1291,6 +1295,21 @@ uint32_t ValueEmitContext::Ballot(IR::Value predicate) {
 }
 
 uint32_t ValueEmitContext::FirstLane(uint32_t ballot) {
+	const auto lane = FirstActiveLane(ballot);
+	if (!state.amd_host) {
+		return lane;
+	}
+	const auto word = [&](uint32_t index) {
+		const auto bits = state.builder.AllocateId();
+		state.builder.AddFunction(spv::OpCompositeExtract, TypeU32(state), bits, ballot, index);
+		return bits;
+	};
+	const auto active = Binary(state, spv::OpINotEqual, TypeBool(state),
+	                           EmitOrU32(state, word(0), word(1)), ConstantU32(state, 0));
+	return Select(state, TypeU32(state), active, lane, ConstantU32(state, 0));
+}
+
+uint32_t ValueEmitContext::FirstActiveLane(uint32_t ballot) {
 	if (other_half == nullptr && WaveHalvesInHostSubgroup(state)) {
 		const auto first = state.builder.AllocateId();
 		state.builder.AddFunction(spv::OpExtInst, TypeU32(state), first, GlslStd450(state),

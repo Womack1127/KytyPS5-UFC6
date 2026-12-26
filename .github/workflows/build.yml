@@ -1,10 +1,16 @@
+# Changed in 2026 for KytyPS5-UFC6: https://github.com/Womack1127/KytyPS5-UFC6
+# Changes: Copyright (C) 2026 Womack1127, except where a comment or NOTICE.md names someone else.
+# License: this file's own (GPL-2.0, see LICENSE). This notice has to stay.
+
 name: Build and Release KytyPS5
 
 on:
   workflow_dispatch:
   push:
     branches: [ main, master ]
+  # ufc6 has its own job (ufc6-test-build.yml): it builds on Windows only.
   pull_request:
+    branches: [ main, master ]
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}

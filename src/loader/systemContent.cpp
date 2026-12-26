@@ -6,10 +6,12 @@
 #include "common/logging/log.h"
 #include "common/singleton.h"
 #include "common/threads.h"
+#include "common/ufc6Code.h"
 
 #include <algorithm>
 #include <charconv>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <filesystem>
 #include <nlohmann/json.hpp>
@@ -28,6 +30,8 @@ public:
 
 	void Open(const std::filesystem::path& file_name);
 	void OpenChunkDefs(const std::filesystem::path& file_name);
+	// Without a file.
+	void Set(const std::string& title_id, const std::string& version, const std::string& title);
 	void Close();
 
 	bool IsValid();
@@ -95,6 +99,7 @@ struct SystemContent {
 	std::filesystem::path playgo_path;
 	PlayGo                playgo;
 	std::filesystem::path icon_path;
+	bool                  from_code = false;
 };
 
 Psf::~Psf() {
@@ -107,6 +112,17 @@ void Psf::Open(const std::filesystem::path& file_name) {
 	Close();
 
 	OpenJson(file_name);
+}
+
+void Psf::Set(const std::string& title_id, const std::string& version, const std::string& title) {
+	Common::LockGuard lock(m_mutex);
+
+	Close();
+
+	AddParamString("TITLE_ID", title_id);
+	AddParamString("APP_VER", version);
+	AddParamString("TITLE", title);
+	m_opened = true;
 }
 
 void Psf::OpenJson(const std::filesystem::path& file_name) {
@@ -578,17 +594,57 @@ void PlayGo::DbgPrint() {
 	LOGF("PlayGo: chunks num = %" PRIu16 "\n", m_chunks_num);
 }
 
+std::string SystemContentUfc6Version(const std::filesystem::path& game_folder) {
+	const auto   path = game_folder / "eboot.bin";
+	Common::File file;
+	if (!Common::File::IsFileExisting(path) || !file.Open(path, Common::File::Mode::Read)) {
+		return {};
+	}
+	const auto read = [](void* context, uint64_t offset, void* out, uint32_t size) {
+		auto&      f    = *static_cast<Common::File*>(context);
+		const auto full = f.Size();
+		if (offset > full || full - offset < size) {
+			return 0;
+		}
+		uint32_t got = 0;
+		f.Seek(offset);
+		f.Read(out, size, &got);
+		return got == size ? 1 : 0;
+	};
+	const char* version = Ufc6VersionFromCode(read, &file);
+	file.Close();
+	return version != nullptr ? version : "";
+}
+
+bool SystemContentFromCode() {
+	return Common::Singleton<SystemContent>::Instance()->from_code;
+}
+
 void SystemContentLoadParamSfo(const std::filesystem::path& file_name) {
 	auto* sc = Common::Singleton<SystemContent>::Instance();
 
-	if (!Common::File::IsFileExisting(file_name)) {
-		EXIT("Can't find file: %s\n", Common::PathToString(file_name).c_str());
+	const bool exists = Common::File::IsFileExisting(file_name);
+	if (exists) {
+		sc->psf.Open(file_name);
 	}
 
-	sc->psf.Open(file_name);
-
 	if (!sc->psf.IsValid()) {
-		EXIT("invalid file: %s\n", Common::PathToString(file_name).c_str());
+		// Some copies of UFC 6 come without this file (GitHub #13, #14, #36, #38). The game went without a title
+		// then: no saved shader cache, saves under "UNKNOWN", no list of its installed parts.
+		const auto version = SystemContentUfc6Version(file_name.parent_path().parent_path());
+		if (version.empty()) {
+			if (exists) {
+				EXIT("invalid file: %s\n", Common::PathToString(file_name).c_str());
+			}
+			::printf("Game: no sce_sys/param.json in the game folder, and its eboot.bin is not a known UFC 6\n");
+			std::fflush(stdout);
+			return;
+		}
+		::printf("Game: sce_sys/param.json is %s; UFC 6 %s by the code in eboot.bin\n", exists ? "broken" : "missing",
+		         version.c_str());
+		std::fflush(stdout);
+		sc->psf.Set(UFC6_TITLE_ID, version, "UFC 6");
+		sc->from_code = true;
 	}
 
 	sc->psf_path = file_name;

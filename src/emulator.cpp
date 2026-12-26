@@ -1,5 +1,10 @@
+// Changed in 2026 for KytyPS5-UFC6: https://github.com/Womack1127/KytyPS5-UFC6
+// Changes: Copyright (C) 2026 Womack1127, except where a comment or NOTICE.md names someone else.
+// License: this file's own (GPL-2.0, see LICENSE). This notice has to stay.
+
 #include "emulator.h"
 
+#include "common/closing.h"
 #include "common/abi.h"
 #include "common/assert.h"
 #include "common/emulatorConfig.h"
@@ -28,6 +33,7 @@
 #include "loader/systemContent.h"
 #include "loader/timer.h"
 
+#include <cstdio>
 #include <cstdlib>
 #include <filesystem>
 #include <thread>
@@ -55,6 +61,10 @@ static void PrintSystemInfo() {
 	     "  threads: %u\n\n",
 	     KYTY_BUILD_LABEL, platform_name, info.ProcessorName.c_str(),
 	     std::thread::hardware_concurrency());
+	// In every play log, whoever starts the engine.
+	std::printf("KytyPS5-UFC6 by Womack1127 (%s). Copyright (C) 2026 Womack1127 and the KytyPS5 contributors, GPL-2.0, "
+	            "no warranty. https://github.com/Womack1127/KytyPS5-UFC6\n",
+	            KYTY_BUILD_LABEL);
 }
 
 static void KytyClose() {
@@ -134,7 +144,7 @@ static void Init(const Config::ConfigOptions& cfg, const std::filesystem::path& 
 	Config::Load(cfg);
 	subsystems.Initialize<Log::Lifecycle>();
 
-	if (Common::File::IsFileExisting(param_json)) {
+	if (!param_json.empty()) {
 		Loader::SystemContentLoadParamSfo(param_json);
 		if (const auto flexible_memory_size = Loader::SystemContentGetFlexibleMemorySize();
 		    flexible_memory_size != 0) {
@@ -144,6 +154,8 @@ static void Init(const Config::ConfigOptions& cfg, const std::filesystem::path& 
 	if (cfg.splash_enabled) {
 		Libs::Graphics::InitializeSplashScreen(param_json.parent_path());
 	}
+	Libs::Graphics::ShowCreditNotice();
+	Libs::Graphics::ShowIntro();
 
 	// Initialization order is explicit; destruction is automatic and reversed.
 	subsystems.Initialize<Loader::Timer::Lifecycle>();
@@ -182,6 +194,9 @@ static void Execute(const std::filesystem::path& game_patch) {
 	    },
 	    &patch_path);
 	Libs::Graphics::WindowRun();
+	Common::Closing::Begin();
+	std::printf("Closed by the player\n");
+	std::fflush(stdout);
 	std::quick_exit(0);
 }
 

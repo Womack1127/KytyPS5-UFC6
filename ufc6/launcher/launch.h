@@ -1,3 +1,6 @@
+// KytyPS5-UFC6: https://github.com/Womack1127/KytyPS5-UFC6
+// Copyright (C) 2026 Womack1127. License: GPL-2.0, see LICENSE. This notice has to stay.
+
 /* UFC 6 Launcher - backend interface. See launch.c. */
 #ifndef UFC6_LAUNCH_H
 #define UFC6_LAUNCH_H
@@ -147,7 +150,19 @@ typedef struct {
     wchar_t logName[96];             /* short filename of last play log */
     int exitKnown;                   /* 1 = the last game has ended and exitCode is its exit code (0 = closed normally) */
     DWORD exitCode;
+    wchar_t why[240];                /* after a crash: the cause in plain words, or empty (LaunchCrashReason) */
+    unsigned ran;                    /* LRISK_ bits: what that run really used. Without LRISK_SAVED: not known */
+    int hint;                        /* LHINT_: which advice fits the crash (LaunchCrashAdvice) */
+    int selfExit;                    /* 1 = the game's own code ended the game ("return from main"), no crash and no quit */
 } LaunchSession;
+
+/* The settings a crash is most often cured by turning off, as bits. Saved when a game starts, so that the advice after
+   a crash goes by what that run used and not by what the player has changed since. */
+enum { LRISK_MT = 1, LRISK_FG = 2, LRISK_DLSS = 4, LRISK_FSR = 8, LRISK_LOWLAT = 16, LRISK_ONLINE = 32, LRISK_FASTCOPY = 64,
+       LRISK_FASTPOLL = 128, LRISK_HDR = 256, LRISK_CHEATS = 512, LRISK_SAVED = 0x40000000 };
+/* What LaunchCrashReason leaves to say: LADDER = cause unknown, name the next setting to turn off; SAID = the reason
+   already says what to do; VRAM = the card's memory was full; DRIVER = the graphics driver stopped answering. */
+enum { LHINT_LADDER, LHINT_SAID, LHINT_VRAM, LHINT_DRIVER };
 
 #define MAX_GPUS 4
 typedef struct {
@@ -164,11 +179,54 @@ typedef struct {
 } LaunchPc;
 void LaunchDetectPc(const int *v, const LaunchConfig *cfg, LaunchPc *pc);
 void LaunchAutoSettings(const LaunchPc *pc, int *v);
+/* Whether the PC is below what the game needs: 0 = no, 1 = expect a bad time, 2 = expect it not to be playable.
+   what lists the parts that are too small, one per line. */
+int  LaunchWeakPc(const LaunchPc *pc, wchar_t *what, int n);
+int  LaunchWeakPcNew(const LaunchPc *pc);                   /* 1 = the player was not told about this hardware yet; remembers it */
+int  LaunchUsableUpscaler(const LaunchPc *pc, int pro, int fsrThere);   /* the LO_PRO a start uses */
+int  LaunchVerNewer(const wchar_t *a, const wchar_t *b);     /* version a is newer than b */
+void LaunchLogEnding(const char *log, char *out, int cap);  /* the end of a play log, for the issue form */
+/* why the game ended, in plain words, when the end of its log names a cause we know; else empty */
+int  LaunchCrashReason(const char *log, wchar_t *out, int cap);   /* returns an LHINT_ */
+unsigned LaunchRiskBits(const int *v);                      /* the LRISK_ bits of these settings (never LRISK_CHEATS) */
+/* After a crash: which setting to turn off or change next, in one or two sentences, or empty. now = the settings as
+   they are (LaunchRiskBits, plus LRISK_CHEATS when a cheat is on). */
+void LaunchCrashAdvice(const LaunchSession *s, unsigned now, wchar_t *out, int cap);
+/* The game ended itself: what to tell the player. infoMissing = LaunchGameInfoMissing of the game folder. */
+void LaunchSelfExitText(int infoMissing, wchar_t *out, int cap);
+/* The same from the exit code alone, for a game that never started: Windows could not load one of its files. */
+void LaunchExitReason(unsigned long code, wchar_t *out, int cap);
+void LaunchLogSkipped(const char *log, char *out, int cap); /* the game patches the engine left out on this game version: "No crowd, Pace v3" */
+int  LaunchUpscaler(const LaunchPc *pc);                    /* what the presets upscale with: 1 = DLSS, 2 = FSR */
+double LaunchScreenHz(void);                                /* the primary screen's exact refresh rate, 0 = unknown */
+void LaunchFrameMs(int opt, double hz, wchar_t *out, int n); /* the engine's frame cap in ms, empty = none */
+int  LaunchAssetSha256(const char *json, const wchar_t *file, char hex[65]);   /* from GitHub's release JSON */
+char *LaunchNewerRelease(const char *json, const wchar_t *mine, const wchar_t *suffix, wchar_t *tag, int n);   /* from GitHub's list of releases */
+int  LaunchFileSha256(HANDLE h, char hex[65]);
 void LaunchFsrDir(const LaunchConfig *cfg, wchar_t *out, int n);   /* AMD FSR runtime folder */
 void LaunchFgDir(const LaunchConfig *cfg, wchar_t *out, int n);
 /* NVIDIA frame generation files in the dlss folder: returns how many are missing (names in missing),
    *unlocker = 1 when MFGUnlocker.dll is there too. */
-int  LaunchNvFgStatus(const LaunchConfig *cfg, wchar_t *missing, int n, int *unlocker);    /* AMD frame generation runtime folder */   /* sets the hardware-dependent options in v (no save) */
+int  LaunchNvFgStatus(const LaunchConfig *cfg, wchar_t *missing, int n, int *unlocker);
+/* NVIDIA's files that the chosen options need and the dlss folder lacks, on a card that can use them (an RTX card):
+   LNV_DLSS = nvngx_dlss.dll for PS5 Pro + DLSS, LNV_STREAMLINE = the Streamline files for NVIDIA frame generation.
+   The launcher fetches them on the player's PC from NVIDIA's own GitHub; they are never shipped here. */
+#define LNV_DLSS       1
+#define LNV_STREAMLINE 2
+int  LaunchNvNeed(const int *v, const LaunchConfig *cfg, const LaunchPc *pc);
+/* NVIDIA's Streamline SDK package, the version the engine is built for (3rdparty/Streamline/include/sl_version.h):
+   where it is, its SHA-256 as GitHub lists it, and its size in bytes. */
+extern const wchar_t *const LAUNCH_SL_URL;
+extern const char *const LAUNCH_SL_SHA256;
+#define LAUNCH_SL_BYTES 276016170u
+/* Takes NVIDIA's files out of the downloaded package zip into dir (the dlss folder): the zip must have the SHA-256
+   sha, run starts Windows' tar on it (0 = it worked) to unpack bin\x64 into the empty folder work, and every file
+   must have the size NVIDIA's has before any of them moves into dir. Reflex's NvLowLatencyVk.dll and NVIDIA's license
+   texts come with them. withDlss: nvngx_dlss.dll as well.
+   0 = done, 1 = not NVIDIA's package (damaged or changed), 2 = could not unpack it, 3 = a file is missing or has
+   another size, 4 = could not write into dir. */
+int  LaunchNvUnpack(const wchar_t *zip, const char *sha, const wchar_t *work, const wchar_t *dir, int withDlss,
+                    int (*run)(wchar_t *cmd));    /* AMD frame generation runtime folder */   /* sets the hardware-dependent options in v (no save) */
 
 extern const LaunchOpt LOPTS[NLOPTS];
 extern const wchar_t *LTAB_NAME[NLTABS];
@@ -185,9 +243,60 @@ void LaunchDetectDefaultPaths(LaunchConfig *cfg, int overwriteExisting);
 
 /* Defaults & graphics presets */
 int  LaunchDetectPreset(const int *v);
-void LaunchApplyPreset(int preset, int *v, int save);
+void LaunchApplyPreset(int preset, int upscaler, int *v, int save);
 void LaunchRestoreTabDefaults(int tab, int *v, LaunchConfig *cfg, int save);
 void LaunchRestoreAllDefaults(int *v, LaunchConfig *cfg, int save);
+
+/* The game's own version ("01.006.000", sce_sys\\param.json, else by the code in eboot.bin), "" when it cannot be read; old = before 01.006, which
+   the game patches are made for (on older versions the engine leaves out the ones that do not fit). */
+/* The game as one packed .zar file (a ZArchive) instead of a folder: 0 = not named .zar, 1 = a .zar file,
+   -1 = named .zar but missing or not a ZArchive. gameDir holds the file's path then. */
+int  LaunchZarFile(const wchar_t *path);
+void LaunchGameVersion(const wchar_t *gameDir, wchar_t *ver, int n);
+int  LaunchGameVersionOld(const wchar_t *ver);
+int  LaunchGameInfoMissing(const wchar_t *gameDir);   /* no readable sce_sys\\param.json (GitHub #13, #14, #36, #38): 1 = but UFC 6
+                                                         by its eboot.bin, where the engine gets title and version, too (only
+                                                         a memory size is missing, if the file names one); 2 = not that either */
+
+/* ---- Controls page: which key, mouse button or controller button presses which button of the PS5 pad.
+   Keys are saved by SDL's key names, which the engine reads (--keymap); "Mouse:Left" and so on are mouse buttons.
+   Controller buttons are saved by their place on the pad (--padmap, the engine's common/padMap.h). */
+enum { LCG_FACE, LCG_SHOULDER, LCG_DPAD, LCG_LSTICK, LCG_RSTICK, LCG_OTHER, NLCGROUPS };
+typedef struct {
+    const char *id;          /* the engine's name of the control */
+    const wchar_t *label;    /* on the page */
+    int group;               /* LCG_ */
+    const wchar_t *defKey;   /* the engine's own keyboard layout */
+    const char *defPad;      /* the controller button that presses it, NULL = a stick direction (not remapped) */
+} LaunchCtl;
+#define NLCTLS 25
+extern const LaunchCtl LCTLS[NLCTLS];
+extern const wchar_t *const LCGROUP_NAME[NLCGROUPS];
+typedef struct { const char *id; const wchar_t *label, *chip; } LaunchPadIn;   /* a controller button: menu text, short text */
+#define NLPADIN 22
+extern const LaunchPadIn LPADIN[NLPADIN];
+#define NLMOUSESPEED 5
+extern const wchar_t *const LMOUSESPEED_NAME[NLMOUSESPEED];
+typedef struct {
+    wchar_t key[NLCTLS][24];   /* "" = no key */
+    char pad[NLCTLS][16];      /* "" = no button (always for the stick directions) */
+    int mouseSpeed;            /* 0..NLMOUSESPEED-1, 2 = normal: how fast the mouse moves the right stick (F7 in the game) */
+} LaunchControls;
+void LaunchControlsDefault(LaunchControls *c);
+void LaunchControlsLoad(LaunchControls *c);
+void LaunchControlsSave(const LaunchControls *c);
+int  LaunchKeysCustom(const LaunchControls *c);    /* the keyboard differs from the engine's own layout */
+int  LaunchPadCustom(const LaunchControls *c);
+/* Give a control a key or button. Whatever control had it gets this control's old one, so nothing is lost. */
+void LaunchKeyAssign(LaunchControls *c, int ctl, const wchar_t *key);
+void LaunchPadAssign(LaunchControls *c, int ctl, const char *input);
+/* A Windows key (wParam and lParam of WM_KEYDOWN) as SDL's key name: 1 = ok, 0 = not a key the game can use,
+   -1 = the engine keeps this key for itself (Esc, F1, F2, F3, F7, F9, F11). */
+int  LaunchKeyName(unsigned vk, unsigned long lparam, wchar_t *out, int cap);
+void LaunchKeyLabel(const wchar_t *key, wchar_t *out, int cap);   /* how the page shows a key: "Enter", "Left click", "Not set" */
+const LaunchPadIn *LaunchPadInput(const char *id);              /* NULL = unknown or "" */
+/* The game's arguments for all of it: "" while everything is as the engine has it. 0 = did not fit in cap. */
+int  LaunchControlsArgs(const LaunchControls *c, wchar_t *out, int cap);
 
 /* Validation, GPUs, sessions, launching */
 void LaunchValidatePaths(const int *v, const LaunchConfig *cfg, LaunchPathStatus *st);

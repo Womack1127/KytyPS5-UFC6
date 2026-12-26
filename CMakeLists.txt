@@ -1,3 +1,8 @@
+# Changed in 2026 for KytyPS5-UFC6: https://github.com/Womack1127/KytyPS5-UFC6
+# Changes: Copyright (C) 2026 Womack1127, except where a comment or NOTICE.md names someone else.
+# License: this file's own (GPL-2.0, see LICENSE). This notice has to stay.
+# Also has code from PORTHEON by XAndromedaXR (GPL-2.0).
+
 cmake_minimum_required(VERSION 3.19...4.3)
 
 if(CMAKE_VERSION VERSION_GREATER_EQUAL 4.0)
@@ -437,6 +442,12 @@ add_gpu_blit_shader(gpu_video_out_overlay gpu_video_out_overlay.frag)
 add_gpu_blit_shader(gpu_imgui_hdr gpu_video_out_overlay.frag -DIMGUI_HDR=1)
 add_gpu_blit_shader(gpu_video_out_downscale gpu_video_out_downscale.frag)
 add_gpu_blit_shader(gpu_video_out_fxaa gpu_video_out_fxaa.frag)
+foreach(ui_keep_shader find.comp restore.comp layer.frag)
+	string(REGEX REPLACE "\\..*" "" ui_keep_name "ui_keep_${ui_keep_shader}")
+	add_gpu_blit_shader(${ui_keep_name} "ui_keep_${ui_keep_shader}")
+	add_custom_command(OUTPUT "${gpu_blit_generated_dir}/${ui_keep_name}_spv.h" APPEND
+	                   DEPENDS "${gpu_tiler_shader_dir}/ui_keep.inc")
+endforeach()
 list(APPEND kyty_emulator_src ${gpu_blit_shader_headers})
 
 list(APPEND kyty_emulator_src
@@ -447,6 +458,12 @@ list(REMOVE_DUPLICATES kyty_emulator_src)
 
 if (KYTY_CLANG_CL)
 	set_source_files_properties(${kyty_emulator_src} PROPERTIES COMPILE_FLAGS "-Wno-pragma-pack -Wno-deprecated-declarations -D_TIMESPEC_DEFINED")
+elseif(NOT MSVC AND CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+	# AMD's FidelityFX headers declare their exports with __declspec on every platform.
+	set_source_files_properties(
+		"${KYTY_SOURCE_DIR}/graphics/host_gpu/renderer/fsr.cpp"
+		"${KYTY_SOURCE_DIR}/graphics/host_gpu/renderer/frameGen.cpp"
+		PROPERTIES COMPILE_OPTIONS "-fdeclspec")
 endif()
 
 set(kyty_emulator_link_libraries common Vulkan::Headers spirv-tools-opt spirv-tools SDL3::SDL3-static imgui xxhash FFmpeg::ffmpeg fmt::fmt nlohmann_json::nlohmann_json LibAtrac9 kyty_git_version Zydis::Zydis xbyak::xbyak opus)
@@ -485,7 +502,7 @@ function(add_kyty_full_emulator_test target source)
 	target_link_libraries(${target} ${kyty_emulator_link_libraries})
 	target_include_directories(${target} PRIVATE ${inc_headers})
 	if (WIN32)
-		target_link_libraries(${target} iphlpapi)
+		target_link_libraries(${target} iphlpapi pdh)
 	endif()
 	if (KYTY_CLANG_CL)
 		target_link_libraries(${target} onecore)
@@ -513,6 +530,7 @@ add_executable(scalar_provenance_tests EXCLUDE_FROM_ALL
 	"${KYTY_SOURCE_DIR}/graphics/guest_gpu/gpu_format.cpp"
 	"${KYTY_SOURCE_DIR}/graphics/host_gpu/hostMemory.cpp"
 	"${KYTY_SOURCE_DIR}/graphics/shader/recompiler/ir/passes/ReadLaneElimination.cpp"
+	"${KYTY_SOURCE_DIR}/graphics/shader/recompiler/ir/passes/BindingLayout.cpp"
 	"${KYTY_SOURCE_DIR}/graphics/shader/recompiler/ir/passes/ResourceMaterialization.cpp"
 	"${KYTY_SOURCE_DIR}/graphics/shader/recompiler/ir/passes/SrtWalker.cpp"
 )
@@ -545,6 +563,29 @@ add_executable(avplayer_file_tests EXCLUDE_FROM_ALL
 target_link_libraries(avplayer_file_tests common FFmpeg::ffmpeg ZArchive::zarchive)
 target_include_directories(avplayer_file_tests PRIVATE ${inc_headers})
 
+add_executable(core_rank_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/CoreRankTests.cpp")
+target_include_directories(core_rank_tests PRIVATE ${inc_headers})
+
+add_executable(fault_guard_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/FaultGuardTests.cpp" src/common/faultGuard.cpp)
+target_include_directories(fault_guard_tests PRIVATE ${inc_headers})
+find_package(Threads)
+target_link_libraries(fault_guard_tests PRIVATE Threads::Threads)
+
+add_executable(crowd_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/CrowdTests.cpp"
+	src/graphics/host_gpu/renderer/crowd.cpp src/common/switches.cpp)
+target_include_directories(crowd_tests PRIVATE ${inc_headers})
+
+add_executable(pad_map_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/PadMapTests.cpp")
+add_executable(key_names_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/KeyNamesTests.cpp")
+target_link_libraries(key_names_tests SDL3::SDL3-static)
+target_include_directories(pad_map_tests PRIVATE ${inc_headers})
+add_executable(coord_fix_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/CoordFixTests.cpp"
+	src/graphics/shader/recompiler/backend/spirv/spirvCoordFix.cpp)
+target_include_directories(coord_fix_tests PRIVATE ${inc_headers})
+add_executable(debug_pictures_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/DebugPicturesTests.cpp"
+	src/graphics/host_gpu/renderer/cache/debugPictures.cpp)
+target_include_directories(debug_pictures_tests PRIVATE ${inc_headers} ${KYTY_THIRD_PARTY_DIR}/stb)
+
 add_executable(bit_array_tests EXCLUDE_FROM_ALL
 	"${KYTY_TESTS_DIR}/BitArrayTests.cpp"
 )
@@ -564,7 +605,7 @@ add_executable(shader_precompile_record_tests EXCLUDE_FROM_ALL
 	"${KYTY_TESTS_DIR}/ShaderPrecompileRecordTests.cpp"
 	"${KYTY_SOURCE_DIR}/graphics/host_gpu/renderer/pipeline/shaderPrecompile.cpp"
 )
-target_link_libraries(shader_precompile_record_tests PRIVATE fmt::fmt xxhash)
+target_link_libraries(shader_precompile_record_tests PRIVATE common fmt::fmt xxhash)
 target_include_directories(shader_precompile_record_tests PRIVATE ${inc_headers})
 
 add_executable(lru_cache_tests EXCLUDE_FROM_ALL
@@ -576,6 +617,7 @@ add_executable(ime_dialog_tests EXCLUDE_FROM_ALL
 	"${KYTY_TESTS_DIR}/ImeDialogTests.cpp"
 	"${KYTY_SOURCE_DIR}/libs/imeCommon.cpp"
 	"${KYTY_SOURCE_DIR}/libs/imeDialog.cpp"
+	"${KYTY_SOURCE_DIR}/common/switches.cpp"
 )
 target_include_directories(ime_dialog_tests PRIVATE ${inc_headers})
 
@@ -598,6 +640,7 @@ add_executable(resource_materialization_tests EXCLUDE_FROM_ALL
 	"${KYTY_TESTS_DIR}/ResourceMaterializationTests.cpp"
 	"${KYTY_SOURCE_DIR}/graphics/guest_gpu/gpu_format.cpp"
 	"${KYTY_SOURCE_DIR}/graphics/host_gpu/hostMemory.cpp"
+	"${KYTY_SOURCE_DIR}/graphics/shader/recompiler/ir/passes/BindingLayout.cpp"
 	"${KYTY_SOURCE_DIR}/graphics/shader/recompiler/ir/passes/ResourceMaterialization.cpp"
 	"${KYTY_SOURCE_DIR}/graphics/shader/recompiler/ir/passes/SrtWalker.cpp"
 )
@@ -611,6 +654,7 @@ add_executable(resource_tracking_tests EXCLUDE_FROM_ALL
 	"${KYTY_SOURCE_DIR}/graphics/shader/shaderPixelParameter.cpp"
 	"${KYTY_SOURCE_DIR}/graphics/shader/recompiler/ir/passes/SrtWalker.cpp"
 	"${KYTY_SOURCE_DIR}/graphics/shader/recompiler/ir/passes/ResourceTracking.cpp"
+	"${KYTY_SOURCE_DIR}/graphics/shader/recompiler/ir/passes/BindingLayout.cpp"
 	"${KYTY_SOURCE_DIR}/graphics/shader/recompiler/ir/passes/ResourceMaterialization.cpp"
 	"${KYTY_SOURCE_DIR}/graphics/shader/recompiler/ir/passes/ShaderInfoCollection.cpp"
 )
@@ -700,6 +744,49 @@ if(WIN32)
 endif()
 target_include_directories(sync_on_address_tests PRIVATE ${inc_headers})
 
+add_executable(kernel_wait_tests EXCLUDE_FROM_ALL
+	"${KYTY_TESTS_DIR}/KernelWaitTests.cpp"
+	"${KYTY_SOURCE_DIR}/kernel/eventFlag.cpp"
+	"${KYTY_SOURCE_DIR}/kernel/semaphore.cpp"
+	"${KYTY_SOURCE_DIR}/loader/timer.cpp"
+)
+target_link_libraries(kernel_wait_tests common fmt::fmt)
+target_include_directories(kernel_wait_tests PRIVATE ${inc_headers})
+
+add_executable(game_patch_tests EXCLUDE_FROM_ALL
+	"${KYTY_TESTS_DIR}/GamePatchTests.cpp"
+	"${KYTY_SOURCE_DIR}/loader/elf.cpp"
+)
+target_link_libraries(game_patch_tests common fmt::fmt Zydis::Zydis nlohmann_json::nlohmann_json xbyak::xbyak)
+target_include_directories(game_patch_tests PRIVATE ${inc_headers})
+
+add_executable(fork_worker_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/ForkWorkerTests.cpp")
+target_link_libraries(fork_worker_tests common fmt::fmt)
+target_include_directories(fork_worker_tests PRIVATE ${inc_headers})
+
+# fork_repeat_tests compiles drawForker.cpp in, and the fork functions of graphicsRun.cpp as they are there.
+set(KYTY_GRAPHICS_RUN_CPP "${KYTY_SOURCE_DIR}/graphics/guest_gpu/graphicsRun.cpp")
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${KYTY_GRAPHICS_RUN_CPP}")
+file(READ "${KYTY_GRAPHICS_RUN_CPP}" kyty_fork_functions)
+string(FIND "${kyty_fork_functions}" "void CommandProcessor::JoinForkWindow(" kyty_fork_begin)
+string(FIND "${kyty_fork_functions}" "void CommandProcessor::RestartSpeculation(" kyty_fork_end)
+if(kyty_fork_begin EQUAL -1 OR NOT kyty_fork_end GREATER kyty_fork_begin)
+	# Only this test stops then (it is not part of a normal build); the engine still builds.
+	message(WARNING "fork_repeat_tests: the fork functions are not where they were in graphicsRun.cpp")
+	set(kyty_fork_functions "#error \"fork_repeat_tests: update the two function names in CMakeLists.txt\"\n")
+else()
+	math(EXPR kyty_fork_length "${kyty_fork_end} - ${kyty_fork_begin}")
+	string(SUBSTRING "${kyty_fork_functions}" ${kyty_fork_begin} ${kyty_fork_length} kyty_fork_functions)
+endif()
+file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/fork_repeat/fork_functions.inc" "${kyty_fork_functions}")
+add_executable(fork_repeat_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/ForkRepeatTests.cpp")
+target_link_libraries(fork_repeat_tests common fmt::fmt)
+target_include_directories(fork_repeat_tests PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/fork_repeat" ${inc_headers})
+
+add_executable(host_launcher_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/HostLauncherTests.cpp")
+target_link_libraries(host_launcher_tests common fmt::fmt)
+target_include_directories(host_launcher_tests PRIVATE ${inc_headers})
+
 add_executable(image_page_table_tests EXCLUDE_FROM_ALL
 	"${KYTY_TESTS_DIR}/ImagePageTableTests.cpp"
 )
@@ -772,6 +859,13 @@ if(BUILD_TESTING)
 	add_test(NAME trophy_system COMMAND $<TARGET_FILE:trophy_system_tests>)
 	add_test(NAME avplayer_file COMMAND $<TARGET_FILE:avplayer_file_tests>)
 	add_test(NAME bit_array COMMAND $<TARGET_FILE:bit_array_tests>)
+	add_test(NAME core_rank COMMAND $<TARGET_FILE:core_rank_tests>)
+	add_test(NAME fault_guard COMMAND $<TARGET_FILE:fault_guard_tests>)
+	add_test(NAME crowd COMMAND $<TARGET_FILE:crowd_tests>)
+	add_test(NAME debug_pictures COMMAND $<TARGET_FILE:debug_pictures_tests>)
+	add_test(NAME pad_map COMMAND $<TARGET_FILE:pad_map_tests>)
+	add_test(NAME coord_fix COMMAND $<TARGET_FILE:coord_fix_tests>)
+	add_test(NAME key_names COMMAND $<TARGET_FILE:key_names_tests>)
 	add_test(NAME frame_statistics COMMAND $<TARGET_FILE:frame_statistics_tests>)
 	add_test(NAME mesh_dispatch COMMAND $<TARGET_FILE:mesh_dispatch_tests>)
 	add_test(NAME shader_precompile_record COMMAND $<TARGET_FILE:shader_precompile_record_tests>)
@@ -782,6 +876,11 @@ if(BUILD_TESTING)
 	add_test(NAME event_queue_lifetime COMMAND $<TARGET_FILE:event_queue_lifetime_tests>)
 	add_test(NAME kernel_file_system COMMAND $<TARGET_FILE:kernel_file_system_tests>)
 	add_test(NAME sync_on_address COMMAND $<TARGET_FILE:sync_on_address_tests>)
+	add_test(NAME kernel_wait COMMAND $<TARGET_FILE:kernel_wait_tests>)
+	add_test(NAME game_patch COMMAND $<TARGET_FILE:game_patch_tests>)
+	add_test(NAME fork_worker COMMAND $<TARGET_FILE:fork_worker_tests>)
+	add_test(NAME fork_repeat COMMAND $<TARGET_FILE:fork_repeat_tests>)
+	add_test(NAME host_launcher COMMAND $<TARGET_FILE:host_launcher_tests>)
 	add_test(NAME audio_out2_port COMMAND $<TARGET_FILE:audio_out2_port_tests>)
 	add_test(NAME audio_diag COMMAND $<TARGET_FILE:audio_diag_tests>)
 	add_test(NAME audio_mix COMMAND $<TARGET_FILE:audio_mix_tests>)
@@ -865,6 +964,13 @@ if(BUILD_TESTING)
 		trophy_system_tests
 		avplayer_file_tests
 		bit_array_tests
+		core_rank_tests
+		fault_guard_tests
+		crowd_tests
+		debug_pictures_tests
+		pad_map_tests
+		coord_fix_tests
+		key_names_tests
 		frame_statistics_tests
 		mesh_dispatch_tests
 		shader_precompile_record_tests
@@ -874,6 +980,11 @@ if(BUILD_TESTING)
 		resource_tracking_tests
 		event_queue_lifetime_tests
 		kernel_file_system_tests
+		kernel_wait_tests
+		game_patch_tests
+		fork_worker_tests
+		fork_repeat_tests
+		host_launcher_tests
 		sync_on_address_tests
 		shader_recompiler_compute_tests
 		virtual_memory_allocation_tests

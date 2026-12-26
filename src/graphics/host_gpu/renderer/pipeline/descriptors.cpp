@@ -1,3 +1,7 @@
+// Changed in 2026 for KytyPS5-UFC6: https://github.com/Womack1127/KytyPS5-UFC6
+// Changes: Copyright (C) 2026 Womack1127, except where a comment or NOTICE.md names someone else.
+// License: this file's own (GPL-2.0, see LICENSE). This notice has to stay.
+
 #include "graphics/host_gpu/renderer/hitStats.h"
 #include "graphics/host_gpu/renderer/cache/faultManager.h"
 #include "graphics/host_gpu/renderer/pipeline/descriptors.h"
@@ -4933,7 +4937,9 @@ bool RecordPlannedBindings(vk::CommandBuffer buffer, vk::Device device,
 			const auto& plan  = *plans[s];
 			const auto& stage = *stages[s];
 			const auto  bytes = plan.writes.size() * sizeof(RecordedWrite);
-			std::memcpy(writes, plan.writes.data(), bytes);
+			if (bytes != 0) {
+				std::memcpy(writes, plan.writes.data(), bytes);
+			}
 			writes += bytes;
 			infos = fill_stage_infos(plan, stage, infos);
 		}

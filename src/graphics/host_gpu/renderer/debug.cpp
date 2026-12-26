@@ -1,3 +1,7 @@
+// Changed in 2026 for KytyPS5-UFC6: https://github.com/Womack1127/KytyPS5-UFC6
+// Changes: Copyright (C) 2026 Womack1127, except where a comment or NOTICE.md names someone else.
+// License: this file's own (GPL-2.0, see LICENSE). This notice has to stay.
+
 #include "graphics/host_gpu/portability.h"
 #include "graphics/host_gpu/renderer/debug.h"
 
@@ -630,7 +634,7 @@ static void AaCheck(const HW::AaSampleControl& c, const HW::AaConfig& cf) {
 }
 
 uint64_t DrawPhaseTimer::Hash() {
-	static const uint64_t hash = [] {
+	static const uint64_t hash = []() -> uint64_t {
 		const char* text = KYTY_GETENV("KYTY_DEBUG_DRAW_PHASES");
 		if (text == nullptr) {
 			return uint64_t {0};

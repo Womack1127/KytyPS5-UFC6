@@ -1,3 +1,7 @@
+// Changed in 2026 for KytyPS5-UFC6: https://github.com/Womack1127/KytyPS5-UFC6
+// Changes: Copyright (C) 2026 Womack1127, except where a comment or NOTICE.md names someone else.
+// License: this file's own (GPL-2.0, see LICENSE). This notice has to stay.
+
 #include "loader/gamePatch.h"
 
 #include "common/assert.h"
@@ -15,6 +19,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -40,6 +45,12 @@ struct Write {
 	std::vector<uint8_t> off;
 	std::vector<uint8_t> on;
 	std::string          mod; // the mod this write belongs to, for the mismatch log
+	// "optional": true: the feature works without this edit, so on another game version it is left out
+	// when it is not found, instead of taking the feature with it.
+	bool optional = false;
+	// "float": x: the edit's [rip+disp32] points at a read-only float of about this value. It moves on
+	// its own between game versions, so it is checked, and looked up there (PointAtFloat). 0: none.
+	float constant = 0.0f;
 };
 
 struct Plan {
@@ -144,7 +155,9 @@ bool LoadPlan(const std::filesystem::path& path, Plan* plan, std::string* error)
 			    write.off.size() != write.on.size()) {
 				return Fail(error, "invalid mod memory bytes");
 			}
-			write.mod = name;
+			write.optional = entry.value("optional", false);
+			write.constant = entry.value("float", 0.0f);
+			write.mod      = name;
 			plan->writes.push_back(std::move(write));
 		}
 	}
@@ -308,15 +321,19 @@ std::vector<int> MaskRelative(const std::vector<uint8_t>& off, const std::vector
 		mask(disp, end);
 	}
 	// [rip+disp32], decoded from the first start whose instructions run on to the edit's last 15 bytes.
+	// Zeros after the edit let the instruction it cuts off decode as well (the controller reading edit
+	// ends 2 bytes into such a displacement).
+	std::vector<uint8_t> padded(off);
+	padded.resize(off.size() + 15, 0);
 	for (size_t s = 0; s < std::min<size_t>(16, off.size()); s++) {
 		const auto starts = Reloc::Starts(off.data(), off.size(), s);
 		if (starts.empty() || starts.back() + 15 < off.size()) {
 			continue;
 		}
-		for (const auto at: starts) {
+		for (size_t at = starts.front(); at < off.size();) {
 			ZydisDecodedInstruction inst;
 			ZydisDecodedOperand     ops[ZYDIS_MAX_OPERAND_COUNT];
-			if (!ZYAN_SUCCESS(ZydisDecoderDecodeFull(&Reloc::Decoder(), off.data() + at, off.size() - at, &inst, ops))) {
+			if (!ZYAN_SUCCESS(ZydisDecoderDecodeFull(&Reloc::Decoder(), padded.data() + at, padded.size() - at, &inst, ops))) {
 				break;
 			}
 			for (uint8_t k = 0; k < inst.operand_count_visible; k++) {
@@ -324,12 +341,17 @@ std::vector<int> MaskRelative(const std::vector<uint8_t>& off, const std::vector
 				    inst.raw.disp.size != 32) {
 					continue;
 				}
-				const size_t from = at + inst.raw.disp.offset;
-				if (!unchanged(from, from + 4)) {
-					return {};
+				const size_t from = std::min(at + inst.raw.disp.offset, off.size());
+				const size_t to   = std::min(from + 4, off.size());
+				if (!unchanged(from, to)) {
+					if (to == from + 4) {
+						return {};
+					}
+					continue; // cut off and rewritten: keep its bytes checked
 				}
-				mask(from, from + 4);
+				mask(from, to);
 			}
+			at += inst.length;
 		}
 		break;
 	}
@@ -378,6 +400,100 @@ int FindInModule(const Program& program, const std::vector<int>& bytes, uint64_t
 	return count;
 }
 
+// The changed instruction in `on` that reads far away through [rip+disp32] (an edit that points the game
+// at a data constant): where its displacement is and where the instruction ends. The edit may start in the
+// middle of an instruction, so the first start that decodes there counts.
+struct FarOperand {
+	size_t disp;
+	size_t end;
+};
+std::optional<FarOperand> FindFarOperand(const std::vector<uint8_t>& off, const std::vector<uint8_t>& on) {
+	for (size_t s = 0; s < std::min<size_t>(16, on.size()); s++) {
+		for (const auto at: Reloc::Starts(on.data(), on.size(), s)) {
+			ZydisDecodedInstruction inst;
+			ZydisDecodedOperand     ops[ZYDIS_MAX_OPERAND_COUNT];
+			if (!ZYAN_SUCCESS(ZydisDecoderDecodeFull(&Reloc::Decoder(), on.data() + at, on.size() - at, &inst, ops))) {
+				break;
+			}
+			const size_t disp = at + inst.raw.disp.offset;
+			for (uint8_t k = 0; k < inst.operand_count_visible; k++) {
+				if (ops[k].type == ZYDIS_OPERAND_TYPE_MEMORY && ops[k].mem.base == ZYDIS_REGISTER_RIP &&
+				    inst.raw.disp.size == 32 && std::llabs(inst.raw.disp.value) > Reloc::NearBytes &&
+				    !std::equal(on.begin() + disp, on.begin() + disp + 4, off.begin() + disp)) {
+					return FarOperand {disp, at + inst.length};
+				}
+			}
+		}
+	}
+	return std::nullopt;
+}
+
+bool SameConstant(float value, float want) {
+	return std::fabs(value - want) <= std::fabs(want) * 0.001f;
+}
+
+// Where the module's data that is never written (loaded, neither writable nor code) holds a float of about
+// this value: the closest value, then the one nearest to `hint`. Which constant it is does not matter.
+std::optional<uint64_t> FindConstant(const Program& program, float want, uint64_t hint) {
+	std::optional<uint64_t> best;
+	float                   error = 0.0f;
+	const auto*             ehdr  = program.elf->GetEhdr();
+	const auto*             phdr  = program.elf->GetPhdr();
+	for (Elf64_Half index = 0; index < ehdr->e_phnum; index++) {
+		const auto& s = phdr[index];
+		if (s.p_type != PT_LOAD || (s.p_flags & PF_R) == 0 || (s.p_flags & (PF_W | PF_X)) != 0) {
+			continue;
+		}
+		const auto distance = [&](uint64_t rva) {
+			return std::llabs(static_cast<int64_t>(rva) - static_cast<int64_t>(hint));
+		};
+		for (uint64_t rva = (s.p_vaddr + 3) & ~uint64_t {3}; rva + 4 <= s.p_vaddr + s.p_filesz; rva += 4) {
+			float value = 0.0f;
+			std::memcpy(&value, reinterpret_cast<const void*>(program.base_vaddr + rva), 4);
+			if (!SameConstant(value, want)) {
+				continue;
+			}
+			const float e = std::fabs(value - want);
+			if (!best || e < error || (e == error && distance(rva) < distance(*best))) {
+				best  = rva;
+				error = e;
+			}
+		}
+	}
+	return best;
+}
+
+// An edit with a "float" (3D resolution): the constant it points at must be there. On another game version the
+// code can sit where it was while the data moved, so the displacement is corrected when it reads something else.
+// False when this copy has no such constant.
+bool PointAtConstant(Write* write, const Program& program) {
+	const auto at = FindFarOperand(write->off, write->on);
+	if (!at) {
+		return true;
+	}
+	int32_t disp = 0;
+	std::memcpy(&disp, write->on.data() + at->disp, 4);
+	const uint64_t end    = write->target_address + at->end;
+	const uint64_t target = end + static_cast<int64_t>(disp);
+	float          value  = 0.0f;
+	if (IsInsideProgram(program, target, 4)) {
+		std::memcpy(&value, reinterpret_cast<const void*>(target), 4);
+		if (SameConstant(value, write->constant)) {
+			return true;
+		}
+	}
+	const auto rva = FindConstant(program, write->constant, target - program.base_vaddr);
+	if (!rva) {
+		::printf("Game cheat: %s: no constant %g in this copy of the game\n", write->mod.c_str(), write->constant);
+		return false;
+	}
+	disp = static_cast<int32_t>(static_cast<int64_t>(program.base_vaddr + *rva) - static_cast<int64_t>(end));
+	std::memcpy(write->on.data() + at->disp, &disp, 4);
+	::printf("Game cheat: %s: constant %g read at 0x%llx instead of 0x%llx\n", write->mod.c_str(), write->constant,
+	         static_cast<unsigned long long>(*rva), static_cast<unsigned long long>(target - program.base_vaddr));
+	return true;
+}
+
 // Another game version: a feature whose code moved is applied at the new place when every one of
 // its byte checks is found exactly once (each edit may have moved by its own amount) and every new
 // relative operand still lands right (patchReloc.h: decoded with Zydis; jumps between the feature's
@@ -385,6 +501,9 @@ int FindInModule(const Program& program, const std::vector<int>& bytes, uint64_t
 // An edit not found as is may be found with its calls' and jumps' targets left open (MaskRelative):
 // then it must sit at the same shift as one of the feature's exactly found edits, and keeps the
 // game's own bytes where the check was open (01.004: "No crowd animation" starts with a call).
+// An edit too short to look for, or found more than once, is taken where its nearest exactly found
+// neighbour in the feature (within 64 KiB) says, if its bytes are there. An "optional" one that is still
+// missing is left out; it takes nothing else with it.
 bool RelocateFeature(Plan* plan, const Program& program, const std::string& name, size_t first,
                      std::vector<int64_t>* shifts) {
 	struct Found {
@@ -394,7 +513,9 @@ bool RelocateFeature(Plan* plan, const Program& program, const std::string& name
 		std::vector<int>              mask; // non-empty: found only with relative targets open
 		int                           count = 0;
 		bool                          cave  = false;
+		bool                          sure  = false; // placed by a neighbour or by bytes no compiler makes
 	};
+	constexpr size_t   MinSearched = 8; // shorter edits are only taken beside a neighbour
 	std::vector<Found> found;
 	bool               movable = true;
 	for (size_t i = first; i < plan->writes.size(); i++) {
@@ -402,12 +523,16 @@ bool RelocateFeature(Plan* plan, const Program& program, const std::string& name
 		if (FeatureOf(write.mod) != name) {
 			continue;
 		}
-		if (IsZero(write.off) || write.off.size() < 8) {
+		if (IsZero(write.off) || write.off.size() < 4) {
 			movable = false;
 			continue;
 		}
 		// Logged for every edit, so a log from another version is enough to write its patch file.
-		Found f {i, 0, {}, {}, 0, false};
+		Found f {i, 0, {}, {}, 0, false, false};
+		if (write.off.size() < MinSearched) {
+			found.push_back(f);
+			continue;
+		}
 		int   count = FindInModule(program, std::vector<int>(write.off.begin(), write.off.end()), &f.rva,
 		                           &f.segment);
 		if (count == 0) {
@@ -431,6 +556,104 @@ bool RelocateFeature(Plan* plan, const Program& program, const std::string& name
 	const auto shift = [&](const Found& g) {
 		return static_cast<int64_t>(g.rva) - static_cast<int64_t>(plan->writes[g.index].source_address);
 	};
+	for (auto& f: found) {
+		const auto& w = plan->writes[f.index];
+		if (f.count == 1 || IsCave(w.off, w.on)) {
+			continue;
+		}
+		const Found* neighbour = nullptr; // not "near": a macro in Windows' headers
+		auto         distance  = [&](const Found& g) {
+			return std::llabs(static_cast<int64_t>(plan->writes[g.index].source_address) -
+			                  static_cast<int64_t>(w.source_address));
+		};
+		for (const auto& g: found) {
+			if (g.count == 1 && !g.cave && !g.sure && g.mask.empty() && distance(g) <= Reloc::NearBytes &&
+			    (neighbour == nullptr || distance(g) < distance(*neighbour))) {
+				neighbour = &g;
+			}
+		}
+		if (neighbour == nullptr) {
+			continue;
+		}
+		const size_t n    = w.off.size();
+		auto         fits = [&](int64_t rva, const std::vector<int>& bytes) {
+			const auto& seg = neighbour->segment;
+			if (rva < static_cast<int64_t>(seg.first) ||
+			    static_cast<uint64_t>(rva) + n > seg.first + seg.second) {
+				return false;
+			}
+			const auto* here = reinterpret_cast<const uint8_t*>(program.base_vaddr + static_cast<uint64_t>(rva));
+			for (size_t k = 0; k < n; k++) {
+				if (bytes[k] >= 0 && here[k] != bytes[k]) {
+					return false;
+				}
+			}
+			return std::none_of(found.begin(), found.end(), [&](const Found& g) {
+				return g.count == 1 && g.rva < static_cast<uint64_t>(rva) + n &&
+				       static_cast<uint64_t>(rva) < g.rva + plan->writes[g.index].off.size();
+			});
+		};
+		// Exactly beside the neighbour, else (longer edits) the only fit within 512 bytes of there.
+		const int64_t want   = static_cast<int64_t>(w.source_address) + shift(*neighbour);
+		auto          locate = [&](const std::vector<int>& bytes) -> std::optional<int64_t> {
+			if (fits(want, bytes)) {
+				return want;
+			}
+			std::optional<int64_t> only;
+			for (int64_t d = -512; d <= 512 && n >= MinSearched; d++) {
+				if (fits(want + d, bytes)) {
+					if (only) {
+						return std::nullopt;
+					}
+					only = want + d;
+				}
+			}
+			return only;
+		};
+		auto at = locate(std::vector<int>(w.off.begin(), w.off.end()));
+		f.mask.clear();
+		if (!at) {
+			f.mask = MaskRelative(w.off, w.on);
+			at     = f.mask.empty() ? std::nullopt : locate(f.mask);
+		}
+		if (at) {
+			f.rva     = static_cast<uint64_t>(*at);
+			f.segment = neighbour->segment;
+			f.count   = 1;
+			f.sure    = true;
+			::printf("Game cheat scan: %s: beside %s, %lld bytes away\n", w.mod.c_str(),
+			         plan->writes[neighbour->index].mod.c_str(), static_cast<long long>(shift(f)));
+		}
+	}
+	std::vector<size_t> left_out;
+	for (auto& f: found) {
+		const auto& w = plan->writes[f.index];
+		if (f.count == 1 || !w.optional) {
+			continue;
+		}
+		// "call check; test eax, eax" that some dumps have as "mov eax, 0; test eax, eax": no compiler
+		// writes that, so one such place in the whole game is the one.
+		if (w.off.size() >= MinSearched && w.off[0] == 0xE8 && w.on[0] == 0xB8) {
+			std::vector<int> stub(w.off.begin(), w.off.end());
+			stub[0] = 0xB8;
+			std::fill(stub.begin() + 1, stub.begin() + 5, 0);
+			if (FindInModule(program, stub, &f.rva, &f.segment) == 1) {
+				f.mask  = stub;
+				f.count = 1;
+				f.sure  = true;
+				::printf("Game cheat scan: %s: patched by another tool at 0x%llx\n", w.mod.c_str(),
+				         static_cast<unsigned long long>(f.rva));
+				continue;
+			}
+		}
+		::printf("Game cheat: %s is not in this copy of the game, the rest works without it\n", w.mod.c_str());
+		left_out.push_back(f.index);
+	}
+	found.erase(std::remove_if(found.begin(), found.end(),
+	                           [&](const Found& f) {
+		                           return std::find(left_out.begin(), left_out.end(), f.index) != left_out.end();
+	                           }),
+	            found.end());
 	// A cave not found as is goes to the shift of a found edit (exactly found ones first) when there is
 	// padding wherever it writes, else to the padding in that edit's segment nearest to there that no
 	// other edit uses; it keeps the game's own bytes where it does not write.
@@ -517,8 +740,10 @@ bool RelocateFeature(Plan* plan, const Program& program, const std::string& name
 	}
 	for (const auto& f: found) {
 		// Found only with targets open: trusted when another found edit (not a cave placed there)
-		// sits at the same shift, or alone with at least 24 fixed bytes.
-		if (f.mask.empty() || f.cave) {
+		// sits at the same shift, or alone with at least 24 fixed bytes, or alone within the distance
+		// code moves between this game's versions (at most 0x128C0 from 01.004 to 01.006).
+		constexpr int64_t UsualShift = 0x20000;
+		if (f.mask.empty() || f.cave || f.sure || std::llabs(shift(f)) <= UsualShift) {
 			continue;
 		}
 		const auto fixed = std::count_if(f.mask.begin(), f.mask.end(), [](int b) { return b >= 0; });
@@ -540,6 +765,16 @@ bool RelocateFeature(Plan* plan, const Program& program, const std::string& name
 		}
 		return std::nullopt;
 	};
+	// The constant an edit points at moved on its own ("float").
+	auto target_delta = [&](const Write& w, uint64_t old) -> std::optional<int64_t> {
+		if (const auto d = delta_at(old); d || w.constant == 0.0f ||
+		                                  std::llabs(static_cast<int64_t>(old) -
+		                                             static_cast<int64_t>(w.source_address)) <= Reloc::NearBytes) {
+			return d;
+		}
+		const auto now = FindConstant(program, w.constant, old);
+		return now ? std::optional<int64_t>(static_cast<int64_t>(*now) - static_cast<int64_t>(old)) : std::nullopt;
+	};
 	std::vector<std::vector<uint8_t>> fixed;
 	std::vector<std::vector<uint8_t>> checks; // the bytes now expected at the new place
 	for (const auto& f: found) {
@@ -557,7 +792,7 @@ bool RelocateFeature(Plan* plan, const Program& program, const std::string& name
 		}
 		checks.push_back(off);
 		if (!Reloc::Fix(on, off, w.source_address, f.rva, seg, f.segment.first, f.segment.second,
-		                delta_at, &why)) {
+		                [&](uint64_t old) { return target_delta(w, old); }, &why)) {
 			::printf("Game cheat not moved: %s (%s at 0x%llx)\n", name.c_str(), why.c_str(),
 			         static_cast<unsigned long long>(w.source_address));
 			return false;
@@ -575,6 +810,13 @@ bool RelocateFeature(Plan* plan, const Program& program, const std::string& name
 		w.source_address = found[k].rva;
 		w.on             = std::move(fixed[k]);
 		w.off            = std::move(checks[k]);
+	}
+	for (const auto i: left_out) {
+		auto& w = plan->writes[i];
+		plan->mod_names.erase(std::remove(plan->mod_names.begin(), plan->mod_names.end(), w.mod),
+		                      plan->mod_names.end());
+		w.off.clear(); // DropMismatchedFeatures takes it out (the loop there holds indexes)
+		w.on.clear();
 	}
 	return true;
 }
@@ -792,6 +1034,14 @@ bool DropMismatchedFeatures(Plan* plan, const Program& program) {
 	bad.erase(std::remove_if(bad.begin(), bad.end(),
 	                         [&](const std::string& name) {
 		                         if (name == "Pace v3") {
+			                         // KYTY_OLD_VERSION_PACE=0: without the speed fix on another game version,
+			                         // to find out whether it is what crashes or freezes there (fights then
+			                         // run slow below 60 FPS).
+			                         if (const char* env = KYTY_GETENV("KYTY_OLD_VERSION_PACE");
+			                             env != nullptr && std::strcmp(env, "0") == 0) {
+				                         ::printf("Game cheat: Pace v3 left out (KYTY_OLD_VERSION_PACE=0)\n");
+				                         return false;
+			                         }
 			                         // The general move is tried on a copy too, only for the log (a
 			                         // later version has no known rows).
 			                         Plan probe = *plan;
@@ -816,13 +1066,18 @@ bool DropMismatchedFeatures(Plan* plan, const Program& program) {
 	LogPortHelp(program, missed, shifts);
 	plan->writes.erase(std::remove_if(plan->writes.begin() + static_cast<ptrdiff_t>(hooks),
 	                                  plan->writes.end(),
-	                                  [&](const Write& write) { return is_bad(write.mod); }),
+	                                  [&](const Write& write) { return is_bad(write.mod) || write.off.empty(); }),
 	                   plan->writes.end());
 	for (const auto& name: plan->mod_names) {
 		if (is_bad(name)) {
 			::printf("Game cheat skipped: %s (its bytes differ in this copy of the game)\n",
 			         name.c_str());
 		}
+	}
+	if (is_bad("DLSS")) {
+		// make_pro_patch.py: in PS5 Pro mode without these edits the game crashed in its own code.
+		::printf("Game cheat: the PS5 Pro upscaling edits do not fit this copy of the game: PS5 Pro mode may "
+		         "crash, turn it off if it does\n");
 	}
 	plan->mod_names.erase(
 	    std::remove_if(plan->mod_names.begin(), plan->mod_names.end(), is_bad),
@@ -1008,8 +1263,19 @@ void InstallGameSpeed(const Program* program) {
 	// Mode 0/1 tick: mov [r14+8], rax; mov [r14+0x10], r12; mov [r14+0x18], r12 (rax advance, r12 real).
 	// Mode 2 tick: sub rax, [rbx+0x38]; lea rdi, [rbp-0x38] (then rax real; the advance is at [r14+8]).
 	// 0x14ff390 entry: push rbp; mov rbp, rsp; push r15; push r14.
-	constexpr uint64_t A = 0x3517F, AEnd = 0x3518B, B = 0x353CA, BEnd = 0x353D2, C = 0x14FF390, CEnd = 0x14FF398;
-	if (!is(A, {0x49, 0x89, 0x46, 0x08, 0x4D, 0x89, 0x66, 0x10, 0x4D, 0x89, 0x66, 0x18}) ||
+	constexpr uint64_t A = 0x3517F, AEnd = 0x3518B, B = 0x353CA, BEnd = 0x353D2;
+	// The converter is where the clock code calls it (0x14ff390 in 01.006): in another version another function,
+	// starting with the same common bytes, may lie at that address, and the hook would break it.
+	const auto called = [&](uint64_t at) -> uint64_t {
+		int32_t offset = 0;
+		if (!is(at, {0xE8})) {
+			return 0;
+		}
+		std::memcpy(&offset, reinterpret_cast<const void*>(base + at + 1), 4);
+		return at + 5 + static_cast<int64_t>(offset);
+	};
+	const uint64_t C = called(0x35173), CEnd = C + 8;
+	if (C == 0 || C != called(0x3539D) || !is(A, {0x49, 0x89, 0x46, 0x08, 0x4D, 0x89, 0x66, 0x10, 0x4D, 0x89, 0x66, 0x18}) ||
 	    !is(B, {0x48, 0x2B, 0x43, 0x38, 0x48, 0x8D, 0x7D, 0xC8}) ||
 	    !is(C, {0x55, 0x48, 0x89, 0xE5, 0x41, 0x57, 0x41, 0x56})) {
 		std::string title;
@@ -1273,11 +1539,19 @@ bool ApplyPending(Program* program) {
 			::printf("Game cheat: no mods applied\n");
 			return true;
 		}
+		source_base = 0;
 	}
 	::printf("Game cheat: matched %s with source base 0x%llx (loaded at 0x%llx)\n",
 	         program->file_name.filename().string().c_str(),
 	         static_cast<unsigned long long>(source_base),
 	         static_cast<unsigned long long>(program->base_vaddr));
+
+	auto& writes = g_pending_plan->writes;
+	writes.erase(std::remove_if(writes.begin(), writes.end(),
+	                            [&](Write& write) {
+		                            return write.constant != 0.0f && !PointAtConstant(&write, *program);
+	                            }),
+	             writes.end());
 
 	std::string error;
 	if (!ApplyWrites(g_pending_plan.get(), *program, &error)) {
@@ -1321,6 +1595,18 @@ void SetPssrQuality(int quality) noexcept {
 	std::fflush(stdout);
 }
 
+// The cheat file as JSON; not an object when there is none or it cannot be read.
+static Json ReadPlanFile(const std::filesystem::path& plan_path) {
+	if (plan_path.empty()) {
+		return {};
+	}
+	std::ifstream file(plan_path, std::ios::binary);
+	if (!file) {
+		return {};
+	}
+	return Json::parse(file, nullptr, false);
+}
+
 void Clear() {
 	ModLog::Flush();
 	if (g_pending_plan != nullptr) {
@@ -1330,15 +1616,16 @@ void Clear() {
 	ReleaseCaves(&g_applied_cave_pages);
 }
 
+std::string TitleId(const std::filesystem::path& plan_path) {
+	const auto root = ReadPlanFile(plan_path);
+	if (!root.is_object() || !root.contains("id") || !root["id"].is_string()) {
+		return {};
+	}
+	return root["id"].get<std::string>();
+}
+
 uint32_t TimestampScale(const std::filesystem::path& plan_path) {
-	if (plan_path.empty()) {
-		return 0;
-	}
-	std::ifstream file(plan_path, std::ios::binary);
-	if (!file) {
-		return 0;
-	}
-	const auto root = Json::parse(file, nullptr, false);
+	const auto root = ReadPlanFile(plan_path);
 	if (!root.is_object() || !root.contains("mods") || !root["mods"].is_array()) {
 		return 0;
 	}

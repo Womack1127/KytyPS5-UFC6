@@ -1,3 +1,7 @@
+// Changed in 2026 for KytyPS5-UFC6: https://github.com/Womack1127/KytyPS5-UFC6
+// Changes: Copyright (C) 2026 Womack1127, except where a comment or NOTICE.md names someone else.
+// License: this file's own (GPL-2.0, see LICENSE). This notice has to stay.
+
 #ifndef EMULATOR_INCLUDE_EMULATOR_GRAPHICS_SHADER_RECOMPILER_SHADERRECOMPILER_H_
 #define EMULATOR_INCLUDE_EMULATOR_GRAPHICS_SHADER_RECOMPILER_SHADERRECOMPILER_H_
 
@@ -71,6 +75,16 @@ void SetTableMode(bool enabled);
 // device enables those; KYTY_NATIVE_FP16=0 turns it off.
 void SetNativeFloat16(bool enabled);
 [[nodiscard]] bool NativeFloat16();
+
+// The device is an AMD card (see Spirv::EmitOptions::amd_host). Set before any compile;
+// KYTY_AMD_SHADERS=0 keeps the exact translation there too.
+void SetAmdHost(bool enabled);
+[[nodiscard]] bool AmdHost();
+
+// Whether the device has VK_KHR_fragment_shader_barycentric (Radeon RX 5000 does not). Set before
+// any compile; without it, compiling a pixel shader that needs it prints a warning once.
+void SetFragmentBarycentric(bool enabled);
+[[nodiscard]] bool FragmentBarycentric();
 
 // A compute shader whose FLOAT_MODE flushes 32-bit denormals in and out (FP_DENORM_32 = 0, as the
 // default 0xc0) declares DenormFlushToZero for 32-bit floats instead of flushing each float input

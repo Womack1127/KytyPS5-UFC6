@@ -1,3 +1,7 @@
+// Changed in 2026 for KytyPS5-UFC6: https://github.com/Womack1127/KytyPS5-UFC6
+// Changes: Copyright (C) 2026 Womack1127, except where a comment or NOTICE.md names someone else.
+// License: this file's own (GPL-2.0, see LICENSE). This notice has to stay.
+
 // Exercise the production module with real SDL streams and fake USB endpoints.
 #include <SDL3/SDL.h>
 #include <opus.h>
@@ -328,6 +332,15 @@ int GetActiveControllerId() {
 }
 float GetSettingScale(Setting setting) {
 	return setting == Setting::SpeakerVolume ? speaker_scale : vibration_scale;
+}
+bool PadTraceEnabled() {
+	return false;
+}
+void PadTraceAudioPortEvent(int, bool, uint32_t, uint32_t, int) {}
+void PadTraceAudioPortBlock(int, uint32_t, uint32_t, uint32_t, float, int) {}
+bool SubmitAudioHaptics(const void*, uint32_t, uint32_t, bool, uint32_t, const int*, float,
+                        const float*) {
+	return false;
 }
 } // namespace Libs::Controller
 

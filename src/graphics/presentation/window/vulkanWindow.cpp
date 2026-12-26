@@ -1,18 +1,25 @@
+// Changed in 2026 for KytyPS5-UFC6: https://github.com/Womack1127/KytyPS5-UFC6
+// Changes: Copyright (C) 2026 Womack1127, except where a comment or NOTICE.md names someone else.
+// License: this file's own (GPL-2.0, see LICENSE). This notice has to stay.
+// Also has code from PORTHEON by XAndromedaXR (GPL-2.0).
+
 #include <SDL3/SDL.h>
 #include <SDL3/SDL_vulkan.h>
 
 #include "common/assert.h"
 #include "common/common.h"
 #include "common/emulatorConfig.h"
+#include "common/faultGuard.h"
 #include "common/file.h"
 #include "common/logging/log.h"
 #include "common/profiler.h"
 #include "common/stringUtils.h"
+#include "common/switches.h"
 #include "common/threads.h"
 #include "common/timer.h"
-#include "common/switches.h"
 #include "graphics/host_gpu/aftermath.h"
 #include "graphics/host_gpu/renderer/dlss.h"
+#include "graphics/host_gpu/renderer/antiLag.h"
 #include "graphics/host_gpu/renderer/dlssg.h"
 #include "graphics/host_gpu/renderer/frameGen.h"
 #include "graphics/host_gpu/renderer/fsr.h"
@@ -196,6 +203,8 @@ static void VulkanFindPhysicalDevice(vk::Instance instance, vk::SurfaceKHR surfa
 
 	vk::PhysicalDevice  best_device       = nullptr;
 	uint32_t            best_queue_family = static_cast<uint32_t>(-1);
+	bool                best_discrete     = false;
+	vk::DeviceSize      best_memory       = 0;
 	SurfaceCapabilities best_capabilities;
 
 	for (const auto& device: devices) {
@@ -286,7 +295,11 @@ static void VulkanFindPhysicalDevice(vk::Instance instance, vk::SurfaceKHR surfa
 #endif
 #if !defined(__APPLE__)
 		check_feature(device_features2.features.depthClamp, "depthClamp");
-		check_feature(fragment_barycentric.fragmentShaderBarycentric, "fragmentShaderBarycentric");
+		// Optional: Radeon RX 5000 cards do not have it. Only pixel shaders that read barycentrics or
+		// raw vertex values need it; WindowContext::CreateVulkan turns it on when the card has it.
+		if (fragment_barycentric.fragmentShaderBarycentric != VK_TRUE) {
+			LOGF("fragmentShaderBarycentric is not supported\n");
+		}
 #endif
 
 		check_feature(features12.samplerMirrorClampToEdge, "samplerMirrorClampToEdge",
@@ -415,8 +428,22 @@ static void VulkanFindPhysicalDevice(vk::Instance instance, vk::SurfaceKHR surfa
 			continue;
 		}
 
-		if (best_device == nullptr ||
-		    device_properties.deviceType == vk::PhysicalDeviceType::eDiscreteGpu) {
+		// A graphics card before any built-in graphics, and of two cards the one with more video
+		// memory (as the launcher's "Auto for my PC" picks); --gpu chooses by hand.
+		const bool discrete = device_properties.deviceType == vk::PhysicalDeviceType::eDiscreteGpu;
+		vk::DeviceSize memory = 0;
+		if (discrete) {
+			vk::PhysicalDeviceMemoryProperties memory_properties {};
+			device.getMemoryProperties(&memory_properties);
+			for (uint32_t heap = 0; heap < memory_properties.memoryHeapCount; heap++) {
+				if (memory_properties.memoryHeaps[heap].flags & vk::MemoryHeapFlagBits::eDeviceLocal) {
+					memory = std::max(memory, memory_properties.memoryHeaps[heap].size);
+				}
+			}
+		}
+		if (best_device == nullptr || (discrete && (!best_discrete || memory > best_memory))) {
+			best_discrete     = discrete;
+			best_memory       = memory;
 			best_device       = device;
 			best_queue_family = queue_family;
 			best_capabilities = std::move(candidate_capabilities);
@@ -440,6 +467,45 @@ struct FrameGenQueuePlan {
 		       acquire_family != static_cast<uint32_t>(-1);
 	}
 };
+
+// "Mailbox" where the driver has none. AMD's Windows driver never had it (or tears with it, RX 6700 XT, 26.11.2), and
+// from Adrenalin 25.10.2 on offers FIFO_LATEST_READY: at every refresh of the screen the newest finished picture is
+// shown and older ones are dropped, so it does not tear and nothing queues up as with plain Fifo. The extension to turn
+// on for it, or nullptr. Not with AMD's frame generation, whose pictures are all meant to be seen.
+// KYTY_FIFO_LATEST_READY=0: never, =1: on any card that has it (a test).
+static const char* LatestReadyExtension(vk::PhysicalDevice                          physical_device,
+                                        const std::vector<vk::ExtensionProperties>& available,
+                                        const SurfaceCapabilities&                  surface) {
+	const char* text   = KYTY_GETENV("KYTY_FIFO_LATEST_READY");
+	const bool  forced = text != nullptr && text[0] == '1';
+	const auto  offers = [&](vk::PresentModeKHR mode) {
+		return std::find(surface.present_modes.begin(), surface.present_modes.end(), mode) !=
+		       surface.present_modes.end();
+	};
+	if ((text != nullptr && text[0] == '0') || Config::GetPresentMode() != Config::PresentMode::Mailbox ||
+	    FrameGen::Requested() || !offers(vk::PresentModeKHR::eFifoLatestReady)) {
+		return nullptr;
+	}
+	vk::PhysicalDevicePresentModeFifoLatestReadyFeaturesKHR latest_ready {};
+	vk::PhysicalDeviceVulkan12Properties                    driver {};
+	vk::PhysicalDeviceFeatures2                             features {};
+	vk::PhysicalDeviceProperties2                           properties {};
+	features.pNext   = &latest_ready;
+	properties.pNext = &driver;
+	physical_device.getFeatures2(&features);
+	physical_device.getProperties2(&properties);
+	if (latest_ready.presentModeFifoLatestReady != VK_TRUE ||
+	    (!forced && driver.driverID != vk::DriverId::eAmdProprietary && offers(vk::PresentModeKHR::eMailbox))) {
+		return nullptr;
+	}
+	for (const char* extension: {VK_KHR_PRESENT_MODE_FIFO_LATEST_READY_EXTENSION_NAME,
+	                             VK_EXT_PRESENT_MODE_FIFO_LATEST_READY_EXTENSION_NAME}) {
+		if (HasExtension(available, extension)) {
+			return extension;
+		}
+	}
+	return nullptr;
+}
 
 static vk::Device VulkanCreateDevice(GraphicContext& graphics, vk::SurfaceKHR surface,
 	                                 const std::vector<const char*>& device_extensions,
@@ -800,6 +866,15 @@ static vk::Device VulkanCreateDevice(GraphicContext& graphics, vk::SurfaceKHR su
 	supported_features12.pNext = workgroup_layout_extension ? &supported_workgroup_layout : nullptr;
 	vk::PhysicalDeviceVulkan13Features supported_features13 {};
 	supported_features13.pNext = &supported_features12;
+#if !defined(__APPLE__)
+	const bool barycentric_extension =
+	    HasExtension(device_extensions, VK_KHR_FRAGMENT_SHADER_BARYCENTRIC_EXTENSION_NAME);
+	vk::PhysicalDeviceFragmentShaderBarycentricFeaturesKHR supported_barycentric {};
+	if (barycentric_extension) {
+		supported_barycentric.pNext = supported_features13.pNext;
+		supported_features13.pNext  = &supported_barycentric;
+	}
+#endif
 
 	const auto robustness2_ext_enabled =
 	    HasExtension(device_extensions, VK_EXT_ROBUSTNESS_2_EXTENSION_NAME);
@@ -908,6 +983,14 @@ static vk::Device VulkanCreateDevice(GraphicContext& graphics, vk::SurfaceKHR su
 	vk::PhysicalDeviceVulkan11Features             supported_features11 {};
 	vk::PhysicalDeviceCooperativeMatrixFeaturesKHR fsr_cooperative_matrix {};
 	vk::PhysicalDeviceShaderFloat8FeaturesEXT      fsr_float8 {};
+	// Some shaders of FSR 3.1 and of frame generation declare SPV_KHR_compute_shader_derivatives.
+	const bool fsr_derivatives_extension =
+	    amd_ffx_features && HasExtension(device_extensions, VK_KHR_COMPUTE_SHADER_DERIVATIVES_EXTENSION_NAME);
+	vk::PhysicalDeviceComputeShaderDerivativesFeaturesKHR fsr_derivatives {};
+	if (fsr_derivatives_extension) {
+		fsr_derivatives.pNext     = supported_features2.pNext;
+		supported_features2.pNext = &fsr_derivatives;
+	}
 	if (amd_ffx_features) {
 		supported_features11.pNext = supported_features2.pNext;
 		supported_features2.pNext  = &supported_features11;
@@ -1138,6 +1221,8 @@ static vk::Device VulkanCreateDevice(GraphicContext& graphics, vk::SurfaceKHR su
 		features12.shaderFloat16 = VK_TRUE;
 	}
 	ShaderRecompiler::SetNativeFloat16(native_float16);
+	ShaderRecompiler::SetAmdHost(graphics.physical_device_properties.vendorID == 0x1002u);
+	printf("Vulkan shader min/max: %s\n", ShaderRecompiler::AmdHost() ? "AMD's own" : "exact steps");
 	// DenormFlushToZero for 32-bit floats needs the device to set it apart from the 16-bit
 	// DenormPreserve above (see ShaderRecompiler::DenormFlushF32).
 	{
@@ -1156,14 +1241,23 @@ static vk::Device VulkanCreateDevice(GraphicContext& graphics, vk::SurfaceKHR su
 	// }
 
 	vk::PhysicalDeviceRobustness2FeaturesEXT robustness2 {};
-#if defined(__APPLE__)
-	robustness2.pNext = &features12;
-#else
+	void*                                    features12_chain = &features12;
+#if !defined(__APPLE__)
+	const bool fragment_barycentric_enabled =
+	    barycentric_extension && supported_barycentric.fragmentShaderBarycentric == VK_TRUE;
 	vk::PhysicalDeviceFragmentShaderBarycentricFeaturesKHR fragment_barycentric {};
-	fragment_barycentric.pNext                     = &features12;
-	fragment_barycentric.fragmentShaderBarycentric = VK_TRUE;
-	robustness2.pNext                              = &fragment_barycentric;
+	if (fragment_barycentric_enabled) {
+		fragment_barycentric.pNext                     = &features12;
+		fragment_barycentric.fragmentShaderBarycentric = VK_TRUE;
+		features12_chain                               = &fragment_barycentric;
+	} else {
+		std::printf("WARNING: this graphics card has no fragment shader barycentrics; pixel shaders "
+		            "that need them may draw wrong or fail\n");
+		std::fflush(stdout);
+	}
+	ShaderRecompiler::SetFragmentBarycentric(fragment_barycentric_enabled);
 #endif
+	robustness2.pNext = features12_chain;
 	if (robustness2_ext_enabled) {
 		robustness2.robustBufferAccess2 = supported_robustness2.robustBufferAccess2;
 		robustness2.robustImageAccess2  = supported_robustness2.robustImageAccess2;
@@ -1171,19 +1265,37 @@ static vk::Device VulkanCreateDevice(GraphicContext& graphics, vk::SurfaceKHR su
 	}
 
 	auto features13 = WindowContext::RequiredVulkan13Features();
-#if defined(__APPLE__)
-	features13.pNext = robustness2_ext_enabled ? static_cast<void*>(&robustness2)
-	                                           : static_cast<void*>(&features12);
-#else
-	features13.pNext = robustness2_ext_enabled ? static_cast<void*>(&robustness2)
-	                                           : static_cast<void*>(&fragment_barycentric);
-#endif
+	features13.pNext =
+	    robustness2_ext_enabled ? static_cast<void*>(&robustness2) : features12_chain;
+	vk::PhysicalDevicePresentModeFifoLatestReadyFeaturesKHR latest_ready {};
+	if (graphics.fifo_latest_ready_enabled) {
+		latest_ready.presentModeFifoLatestReady = VK_TRUE;
+		latest_ready.pNext                      = features13.pNext;
+		features13.pNext                        = &latest_ready;
+	}
+	vk::PhysicalDeviceAntiLagFeaturesAMD anti_lag {};
+	if (HasExtension(device_extensions, VK_AMD_ANTI_LAG_EXTENSION_NAME)) {
+		anti_lag.antiLag = VK_TRUE;
+		anti_lag.pNext   = features13.pNext;
+		features13.pNext = &anti_lag;
+	}
 	features13.robustImageAccess   = supported_features13.robustImageAccess;
 	features13.pipelineCreationCacheControl = supported_features13.pipelineCreationCacheControl;
 	graphics.pipeline_creation_cache_control =
 	    supported_features13.pipelineCreationCacheControl == VK_TRUE;
 	features13.subgroupSizeControl =
 	    graphics.compute_subgroup_size_control_enabled ? VK_TRUE : VK_FALSE;
+	// The replacement shaders (KYTY_SHADER_REPLACE) declare 16-bit integers, the Vulkan memory
+	// model and demote. Using them without turning them on is undefined, whatever the card.
+	device_features.shaderInt16              = supported_features2.features.shaderInt16;
+	features12.vulkanMemoryModel             = supported_features12.vulkanMemoryModel;
+	features12.vulkanMemoryModelDeviceScope  = supported_features12.vulkanMemoryModelDeviceScope;
+	features13.shaderDemoteToHelperInvocation = supported_features13.shaderDemoteToHelperInvocation;
+	std::printf("Vulkan shader features: shaderInt16 %u vulkanMemoryModel %u "
+	            "shaderDemoteToHelperInvocation %u\n",
+	            static_cast<uint32_t>(device_features.shaderInt16),
+	            static_cast<uint32_t>(features12.vulkanMemoryModel),
+	            static_cast<uint32_t>(features13.shaderDemoteToHelperInvocation));
 	// AMD FSR (KYTY_FSR_DIR, only when AMD's runtime loaded): its backend picks FP16 and wave64
 	// shader variants from what the card supports, so the device enables those features when the
 	// card has them. The engine's own shaders do not change (ShaderRecompiler keeps its settings).
@@ -1193,13 +1305,20 @@ static vk::Device VulkanCreateDevice(GraphicContext& graphics, vk::SurfaceKHR su
 	// products, 8- and 16-bit buffer access. Only what the card supports; none of it is required.
 	if (amd_ffx_features) {
 		features12.shaderFloat16         = supported_features12.shaderFloat16 == VK_TRUE ? VK_TRUE : features12.shaderFloat16;
-		device_features.shaderInt16      = supported_features2.features.shaderInt16;
 		features13.subgroupSizeControl   = supported_features13.subgroupSizeControl == VK_TRUE ? VK_TRUE : features13.subgroupSizeControl;
 		features13.computeFullSubgroups  = supported_features13.computeFullSubgroups;
 		features12.shaderInt8            = supported_features12.shaderInt8;
 		features12.uniformAndStorageBuffer8BitAccess = supported_features12.uniformAndStorageBuffer8BitAccess;
 		features11.uniformAndStorageBuffer16BitAccess = supported_features11.uniformAndStorageBuffer16BitAccess;
 		features13.shaderIntegerDotProduct = supported_features13.shaderIntegerDotProduct;
+		// Some FSR 4 frame generation shaders declare variable pointers.
+		features11.variablePointersStorageBuffer = supported_features11.variablePointersStorageBuffer;
+		features11.variablePointers              = supported_features11.variablePointers;
+		// 44 of its 487 frame generation shaders use the extended storage formats, and its barriers name the
+		// depth plane of a depth-stencil image alone.
+		device_features.shaderStorageImageExtendedFormats =
+		    supported_features2.features.shaderStorageImageExtendedFormats;
+		features12.separateDepthStencilLayouts = supported_features12.separateDepthStencilLayouts;
 	}
 	if (fg_features) {
 		// Required by GL_EXT_shader_image_load_formatted in FSR 3.1 frame interpolation shaders
@@ -1237,7 +1356,8 @@ static vk::Device VulkanCreateDevice(GraphicContext& graphics, vk::SurfaceKHR su
 		            "subgroupSizeControl %u computeFullSubgroups %u shaderInt8 %u "
 		            "shaderIntegerDotProduct %u uniformAndStorageBuffer8BitAccess %u "
 		            "uniformAndStorageBuffer16BitAccess %u cooperativeMatrix %u shaderFloat8 %u "
-		            "shaderFloat8CooperativeMatrix %u\n",
+		            "shaderFloat8CooperativeMatrix %u computeDerivativeGroupLinear %u "
+		            "shaderStorageImageExtendedFormats %u separateDepthStencilLayouts %u\n",
 		            static_cast<uint32_t>(features12.shaderFloat16), static_cast<uint32_t>(device_features.shaderInt16),
 		            static_cast<uint32_t>(features13.subgroupSizeControl),
 		            static_cast<uint32_t>(features13.computeFullSubgroups),
@@ -1247,7 +1367,10 @@ static vk::Device VulkanCreateDevice(GraphicContext& graphics, vk::SurfaceKHR su
 		            static_cast<uint32_t>(features11.uniformAndStorageBuffer16BitAccess),
 		            static_cast<uint32_t>(fsr_cooperative_matrix.cooperativeMatrix),
 		            static_cast<uint32_t>(fsr_float8.shaderFloat8),
-		            static_cast<uint32_t>(fsr_float8.shaderFloat8CooperativeMatrix));
+		            static_cast<uint32_t>(fsr_float8.shaderFloat8CooperativeMatrix),
+		            static_cast<uint32_t>(fsr_derivatives.computeDerivativeGroupLinear),
+		            static_cast<uint32_t>(device_features.shaderStorageImageExtendedFormats),
+		            static_cast<uint32_t>(features12.separateDepthStencilLayouts));
 	}
 
 	// Storage buffer range checks can be left to the device when out-of-range dword accesses are
@@ -1381,6 +1504,10 @@ static vk::Device VulkanCreateDevice(GraphicContext& graphics, vk::SurfaceKHR su
 		fsr_float8.pNext  = const_cast<void*>(create_info.pNext);
 		create_info.pNext = &fsr_float8;
 	}
+	if (fsr_derivatives_extension) {
+		fsr_derivatives.pNext = const_cast<void*>(create_info.pNext);
+		create_info.pNext     = &fsr_derivatives;
+	}
 	create_info.pQueueCreateInfos       = queue_create_infos.data();
 	create_info.queueCreateInfoCount    = queue_create_count;
 	create_info.enabledExtensionCount   = static_cast<uint32_t>(device_extensions.size());
@@ -1389,8 +1516,26 @@ static vk::Device VulkanCreateDevice(GraphicContext& graphics, vk::SurfaceKHR su
 
 	vk::Device device = nullptr;
 
-	auto result = physical_device.createDevice(&create_info, nullptr, &device);
-	if (result != vk::Result::eSuccess) {
+	auto       result = vk::Result::eErrorInitializationFailed;
+	const auto create = [&] { result = physical_device.createDevice(&create_info, nullptr, &device); };
+	if (Dlss::Wanted()) {
+		// A driver that crashes on DLSS's extensions counts as one that refuses them: the caller tries without.
+		Dlss::NoteDeviceStart();
+		const Common::FaultGuard::Watch watch("Vulkan device");
+		Common::FaultGuard::Fault       fault;
+		if (!Common::FaultGuard::Run(create, fault)) {
+			result = vk::Result::eErrorInitializationFailed;
+			device = nullptr;
+			std::printf("WARNING: the video driver crashed while it made the device: %s\n", fault.Text().c_str());
+			std::fflush(stdout);
+			Common::FaultGuard::EndIfStuck();
+		}
+	} else {
+		create();
+	}
+	if (result == vk::Result::eSuccess) {
+		Dlss::NoteDeviceReady();
+	} else {
 		LOGF("vkCreateDevice failed: %s\n", vk::to_string(result).c_str());
 		std::printf("vkCreateDevice failed: %s; extensions:", vk::to_string(result).c_str());
 		for (const char* extension: device_extensions) {
@@ -1863,7 +2008,6 @@ void WindowContext::CreateVulkan() {
 #else
 	device_extensions.push_back(VK_EXT_DEPTH_CLIP_ENABLE_EXTENSION_NAME);
 	device_extensions.push_back(VK_EXT_COLOR_WRITE_ENABLE_EXTENSION_NAME);
-	device_extensions.push_back(VK_KHR_FRAGMENT_SHADER_BARYCENTRIC_EXTENSION_NAME);
 #endif
 
 #ifdef KYTY_ENABLE_DEBUG_PRINTF
@@ -1933,7 +2077,8 @@ void WindowContext::CreateVulkan() {
 		}
 		if (Fsr::Loaded() || FrameGen::Loaded()) {
 			for (const auto* extension:
-			     {VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME, VK_EXT_SHADER_FLOAT8_EXTENSION_NAME}) {
+			     {VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME, VK_EXT_SHADER_FLOAT8_EXTENSION_NAME,
+			      VK_KHR_COMPUTE_SHADER_DERIVATIVES_EXTENSION_NAME}) {
 				if (HasExtension(available_extensions, extension) &&
 				    !HasExtension(device_extensions, extension)) {
 					device_extensions.push_back(extension);
@@ -1949,6 +2094,16 @@ void WindowContext::CreateVulkan() {
 				device_extensions.push_back(VK_EXT_HDR_METADATA_EXTENSION_NAME);
 				fg_device_extensions.push_back(VK_EXT_HDR_METADATA_EXTENSION_NAME);
 			}
+		}
+#if !defined(__APPLE__)
+		if (HasExtension(available_extensions, VK_KHR_FRAGMENT_SHADER_BARYCENTRIC_EXTENSION_NAME)) {
+			device_extensions.push_back(VK_KHR_FRAGMENT_SHADER_BARYCENTRIC_EXTENSION_NAME);
+		}
+#endif
+		if (const char* extension = LatestReadyExtension(graphic_ctx.physical_device, available_extensions,
+		                                                 surface_capabilities)) {
+			device_extensions.push_back(extension);
+			graphic_ctx.fifo_latest_ready_enabled = true;
 		}
 		if (HasExtension(available_extensions, VK_EXT_MEMORY_BUDGET_EXTENSION_NAME)) {
 			device_extensions.push_back(VK_EXT_MEMORY_BUDGET_EXTENSION_NAME);
@@ -1967,6 +2122,10 @@ void WindowContext::CreateVulkan() {
 			if (HasExtension(available_extensions, extension)) {
 				device_extensions.push_back(extension);
 			}
+		}
+		if (AntiLag::Wanted() && HasExtension(available_extensions, VK_AMD_ANTI_LAG_EXTENSION_NAME) &&
+		    AntiLag::Supported(graphic_ctx.physical_device)) {
+			device_extensions.push_back(VK_AMD_ANTI_LAG_EXTENSION_NAME);
 		}
 		// Labels written as end-of-pipe markers (see GraphicContext::buffer_marker_enabled).
 		if (const char* labels = KYTY_GETENV("KYTY_EOP_GPU_LABELS"),
@@ -2077,6 +2236,13 @@ void WindowContext::CreateVulkan() {
 	Dlssg::QueuePlan  dlssg_queue_plan {};
 	graphic_ctx.device = VulkanCreateDevice(graphic_ctx, surface, device_extensions, &fg_queue_plan,
 	                                        &dlssg_queue_plan);
+	if (graphic_ctx.device == nullptr &&
+	    std::erase_if(device_extensions,
+	                  [](const char* name) { return std::strcmp(name, VK_AMD_ANTI_LAG_EXTENSION_NAME) == 0; }) != 0) {
+		std::printf("AMD Anti-Lag: off, the video driver refused the device with it\n");
+		graphic_ctx.device = VulkanCreateDevice(graphic_ctx, surface, device_extensions, &fg_queue_plan,
+		                                        &dlssg_queue_plan);
+	}
 	if (graphic_ctx.device == nullptr && Dlssg::Loaded()) {
 		if (Dlssg::Requested()) {
 			std::printf("DLSSG: not loaded: the video driver refused the device with Streamline's "
@@ -2146,11 +2312,20 @@ void WindowContext::CreateVulkan() {
 	}
 	Dlss::Init(graphic_ctx, VULKAN_HPP_DEFAULT_DISPATCHER.vkGetInstanceProcAddr,
 	           VULKAN_HPP_DEFAULT_DISPATCHER.vkGetDeviceProcAddr);
+	if (Dlss::Wanted() && Dlss::Capabilities() == nullptr) {
+		ShowOffNotice(SwitchedOff::Dlss);
+	}
 	// Streamline finds the game window through the surface it created, and its surface hook works
 	// only after Init (slSetVulkanInfo): the startup surface is SDL's, made again here through it.
 	if (Dlssg::Loaded() && Dlssg::Init(graphic_ctx, dlssg_queue_plan)) {
 		RecreateSurface();
 		RefreshSurfaceCapabilities();
+		if (Dlssg::FrameGenActive()) {
+			FrameGen::CaptureFor(graphic_ctx); // the motion vectors, for UiKeep
+		}
+	}
+	if (HasExtension(device_extensions, VK_AMD_ANTI_LAG_EXTENSION_NAME)) {
+		AntiLag::Init(graphic_ctx.device);
 	}
 	Fsr::Init(graphic_ctx, VULKAN_HPP_DEFAULT_DISPATCHER.vkGetDeviceProcAddr);
 	if (FrameGen::Loaded()) {
@@ -2166,6 +2341,12 @@ void WindowContext::CreateVulkan() {
 		} else {
 			FrameGen::Shutdown();
 		}
+	}
+	if (Fsr::Requested() && !Fsr::Active()) {
+		ShowOffNotice(SwitchedOff::Fsr);
+	}
+	if (Dlssg::Requested() ? !Dlssg::FrameGenActive() : FrameGen::Requested() && !FrameGen::Active()) {
+		ShowOffNotice(SwitchedOff::FrameGeneration);
 	}
 	if (graphic_ctx.readback_family != static_cast<uint32_t>(-1)) {
 		graphic_ctx.device.getQueue(graphic_ctx.readback_family, 0, &graphic_ctx.readback_queue);
@@ -2226,6 +2407,7 @@ WindowContext::~WindowContext() {
 
 	if (graphic_ctx.device != nullptr) {
 		RequireVulkanSuccess(graphic_ctx.device.waitIdle(), "wait for Vulkan device shutdown");
+		AntiLag::Shutdown();
 		Dlss::Shutdown();
 		Dlssg::Shutdown();
 		Fsr::Shutdown();

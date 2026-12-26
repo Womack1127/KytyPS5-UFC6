@@ -1,10 +1,17 @@
+// Changed in 2026 for KytyPS5-UFC6: https://github.com/Womack1127/KytyPS5-UFC6
+// Changes: Copyright (C) 2026 Womack1127, except where a comment or NOTICE.md names someone else.
+// License: this file's own (GPL-2.0, see LICENSE). This notice has to stay.
+
 #include "loader/runtimeLinker.h"
 
+#include "common/closing.h"
+#include "common/faultGuard.h"
 #include "common/assert.h"
 #include "common/common.h"
 #include "common/debugCounters.h"
 #include "common/emulatorConfig.h"
 #include "common/file.h"
+#include "common/fpEnv.h"
 #include "common/hostException.h"
 #include "common/logging/log.h"
 #include "common/platform/sysDbg.h"
@@ -693,6 +700,11 @@ static bool KytyExceptionHandler(const Common::HostException::ExceptionInfo& exc
 			return true;
 		}
 	}
+	if (Common::FaultGuard::Active()) {
+		return false; // caught by the guarded call
+	}
+	// Not while the player closes the game: its files are closed under its running threads then.
+	Common::Closing::StopThread();
 	// Report whatever guest context can be read safely before terminating: which guest thread
 	// faulted, the register file, the faulting code bytes and the top of its stack.
 	{
@@ -1354,6 +1366,7 @@ void RuntimeLinker::Execute(const std::filesystem::path& game_patch) {
 		}
 	}
 	GamePatch::ApplyBuiltIn(m_programs.empty() ? nullptr : m_programs.front());
+	Common::EnterGuestFpEnv();
 	if (libc != nullptr && libc->dynamic_info->init_vaddr != 0) {
 		StartModule(libc, 0, nullptr, nullptr);
 	}

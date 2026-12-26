@@ -1,7 +1,11 @@
+// KytyPS5-UFC6: https://github.com/Womack1127/KytyPS5-UFC6
+// Copyright (C) 2026 Womack1127. License: GPL-2.0, see LICENSE. This notice has to stay.
+
 #ifndef EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_FORKJOIN_H_
 #define EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_FORKJOIN_H_
 
 #include "common/slotVector.h"
+#include "common/stallPoint.h"
 
 #include <array>
 #include <atomic>
@@ -77,12 +81,11 @@ struct ForkBailSignal {
 	const char* why;
 };
 
-// The GPU thread asks the worker to stop at its next draw (or at a lock it waits for).
+// The GPU thread asks the worker to stop at its next draw or checkpoint (or at a lock it waits for).
+// How it waits for that, and what happens when the worker is itself waiting: ForkWorkerGate.
 inline std::atomic<bool> g_fork_stop {false};
-// The worker waits for a command of the GPU thread (a guest memory fault: GuestGpu::SendCommandSync).
-// It reads nothing meanwhile: the GPU thread does not wait for it, and runs commands at a join.
-// One bit per worker (1 << ForkLane::index).
-inline std::atomic<uint32_t> g_fork_worker_blocked {0};
+// The GPU thread gave a worker up (ForkWorkerGate::Outcome::Lost): what it does now reads caches in use.
+inline std::atomic<bool> g_fork_abandoned {false};
 
 // KYTY_FORK_DRAWS=3: set on the GPU thread while the worker runs draws beside it (a "window").
 // Called before the GPU thread changes shared state: stops the worker and drops what it did.
@@ -93,6 +96,20 @@ inline thread_local uint64_t    t_fork_guard_hits = 0;
 inline thread_local const char* t_fork_last_note  = nullptr;
 // The first guard passed since DrawForker::MaybeFork looked last (it resets this).
 inline thread_local const char* t_fork_first_note = nullptr;
+
+// On the read-only worker, behind anything that can wait (a lock, a read of guest memory): leaves the
+// draw when the GPU thread went on meanwhile (ForkWorkerGate). Buffers and images looked up before
+// may be gone then.
+inline void ForkCheckpoint() {
+	if (g_fork_read_only && t_fork != nullptr) [[unlikely]] {
+		if (t_fork->bail == nullptr && g_fork_abandoned.load(std::memory_order_acquire)) {
+			t_fork->bail = "given up";
+		}
+		if (t_fork->bail != nullptr) {
+			throw ForkBailSignal {t_fork->bail};
+		}
+	}
+}
 
 // The GPU thread's half of a guard: what the worker saw is about to change.
 inline void ForkNote(const char* why) {
@@ -142,16 +159,23 @@ public:
 					throw ForkBailSignal {t_fork->bail};
 				}
 			}
+			m_point = std::exchange(Common::t_stall_point, nullptr); // As StallPause.
 		} else {
 			m_mutex.Lock();
 		}
 	}
-	~ForkAwareLock() { m_mutex.Unlock(); }
+	~ForkAwareLock() {
+		m_mutex.Unlock();
+		if (m_point != nullptr) [[unlikely]] {
+			Common::t_stall_point = m_point;
+		}
+	}
 	ForkAwareLock(const ForkAwareLock&)            = delete;
 	ForkAwareLock& operator=(const ForkAwareLock&) = delete;
 
 private:
-	Mutex& m_mutex;
+	Mutex&              m_mutex;
+	Common::StallPoint* m_point = nullptr;
 };
 
 // The worker takes a spin lock the GPU thread may hold while it stops the worker: it gives the

@@ -1,3 +1,7 @@
+// Changed in 2026 for KytyPS5-UFC6: https://github.com/Womack1127/KytyPS5-UFC6
+// Changes: Copyright (C) 2026 Womack1127, except where a comment or NOTICE.md names someone else.
+// License: this file's own (GPL-2.0, see LICENSE). This notice has to stay.
+
 #ifndef EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_IMAGE_H_
 #define EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_IMAGE_H_
 
@@ -455,6 +459,11 @@ public:
 	mutable uint32_t query_epoch    = 0;
 	uint64_t         track_addr     = 0;
 	uint64_t         track_addr_end = 0;
+	// Hashes of the image's bytes on its first and last page while those are not watched; 0: watched, or unknown.
+	uint64_t         head_hash      = 0;
+	uint64_t         tail_hash      = 0;
+	// The depth a clear pending in the HTile stands for, from the last draw that had this image as its depth target.
+	float            htile_clear_value = 0.0f;
 	// KYTY_GPU_DIRTY_TRACK (TextureCache): the image's bitmap slot, its words, whether its bits may
 	// be spent (zeroed before the next tracked write), and the refresh target from the first check
 	// (dirty_texel_words 0: the image does not qualify).

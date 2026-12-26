@@ -1,4 +1,11 @@
+// Changed in 2026 for KytyPS5-UFC6: https://github.com/Womack1127/KytyPS5-UFC6
+// Changes: Copyright (C) 2026 Womack1127, except where a comment or NOTICE.md names someone else.
+// License: this file's own (GPL-2.0, see LICENSE). This notice has to stay.
+// Also has code from PORTHEON by XAndromedaXR (GPL-2.0).
+
 #include "graphics/presentation/performanceOverlay.h"
+
+#include "graphics/presentation/systemOverlay.h"
 
 #include "common/debugCounters.h"
 #include "common/emulatorConfig.h"
@@ -7,6 +14,7 @@
 #include "graphics/frameCapture.h"
 #include "graphics/host_gpu/graphicContext.h"
 #include "graphics/host_gpu/renderer/cache/dirtyRefresh.h"
+#include "graphics/host_gpu/renderer/crowd.h"
 #include "graphics/host_gpu/renderer/debug.h"
 #include "graphics/host_gpu/renderer/dlss.h"
 #include "imgui.h"
@@ -75,6 +83,7 @@ struct FrameWindow {
 	size_t                           next         = 0;
 	size_t                           count        = 0;
 	uint32_t                         flips        = 0;
+	uint64_t                         total        = 0; // since the start
 	float                            max_ms       = 0.0f;
 	uint32_t                         guest_width  = 0;
 	uint32_t                         guest_height = 0;
@@ -460,95 +469,29 @@ void DrawBadges(float line_y, float line_height, float right, float scale, bool 
 	ImGui::Dummy({total, sizes[0].y});
 }
 
-constexpr float PI = 3.14159265f;
-
-// A point on a rounded diamond (a square standing on a corner): centre c, half diagonal r, corner
-// radius rc. u runs clockwise from the top corner: 0 top, 1 right, 2 bottom, 3 left, 4 top again.
-ImVec2 DiamondPoint(ImVec2 c, float r, float rc, float u) {
-	u = std::fmod(u, 4.0f);
-	if (u < 0.0f) {
-		u += 4.0f;
-	}
-	const int   corner = static_cast<int>(u); // the quarter from this corner to the next one
-	const float edge   = r * 1.41421356f - 2.0f * rc; // the straight part of an edge
-	const float arc    = rc * PI * 0.25f;             // half of a corner's arc
-	float       d      = (u - static_cast<float>(corner)) * (2.0f * arc + edge);
-	const auto  on_arc = [&](int i, float offset) {
-		const float a    = (-0.5f + 0.5f * static_cast<float>(i)) * PI; // the corner's direction
-		const float back = r - rc * 1.41421356f;                         // centre to the arc's centre
-		return ImVec2 {c.x + back * std::cos(a) + rc * std::cos(a + offset),
-		               c.y + back * std::sin(a) + rc * std::sin(a + offset)};
-	};
-	if (d < arc) {
-		return on_arc(corner, d / rc);
-	}
-	d -= arc;
-	if (d < edge) {
-		const ImVec2 from = on_arc(corner, PI * 0.25f);
-		const ImVec2 to   = on_arc(corner + 1, -PI * 0.25f);
-		const float  t    = d / edge;
-		return {from.x + (to.x - from.x) * t, from.y + (to.y - from.y) * t};
-	}
-	return on_arc(corner + 1, -PI * 0.25f + (d - edge) / rc);
+// The name on the panel's first line: the launcher's (KYTY_OVERLAY_NAME, from its brand.h), or a plain one
+// when the engine is started without it.
+const char* PanelName() {
+	static const std::string name = [] {
+		const char* given = KYTY_GETENV("KYTY_OVERLAY_NAME");
+		return std::string(given != nullptr && given[0] != '\0' ? given : "UFC 6 Kyty");
+	}();
+	return name.c_str();
 }
 
-// The part [u0, u1] of a rounded diamond (see DiamondPoint) as a stroke.
-void DiamondBand(ImDrawList* draw, ImVec2 c, float r, float rc, float u0, float u1, ImU32 color,
-                 float thickness) {
-	std::array<ImVec2, 128> points {};
-	const int count = std::clamp(static_cast<int>((u1 - u0) / 0.02f) + 1, 2, static_cast<int>(points.size()));
-	for (int i = 0; i < count; i++) {
-		points[i] = DiamondPoint(c, r, rc, u0 + (u1 - u0) * static_cast<float>(i) / static_cast<float>(count - 1));
-	}
-	draw->AddPolyline(points.data(), count, color, ImDrawFlags_None, thickness);
-}
-
-// PORTHEON's mark (the launcher's logo.png) in vectors, `size` pixels square from `origin`: a P inside
-// a diamond of two linked bands, each a broad stroke with a thin one inside it. Each band's broad
-// stroke ends just past a corner (the top, the bottom) and the other band's thin stroke runs on under
-// that end, so the two bands read as linked.
-void DrawMark(ImDrawList* draw, ImVec2 origin, float size, ImU32 color) {
-	const ImVec2 c {origin.x + size * 0.5f, origin.y + size * 0.5f};
-	const float  broad = std::max(size * 0.09f, 1.5f);
-	const float  thin  = std::max(size * 0.045f, 1.0f);
-	const float  outer = size * 0.455f;
-	const float  inner = size * 0.335f;
-	DiamondBand(draw, c, outer, size * 0.13f, 0.23f, 2.07f, color, broad); // right band
-	DiamondBand(draw, c, outer, size * 0.13f, 2.23f, 4.07f, color, broad); // left band
-	DiamondBand(draw, c, inner, size * 0.07f, 0.05f, 1.95f, color, thin);
-	DiamondBand(draw, c, inner, size * 0.07f, 2.05f, 3.95f, color, thin);
-	// The P (a box of 0.375..0.62 x 0.33..0.695 of the mark, drawn a little smaller around its middle):
-	// a top bar with its outer corner cut, the bowl's right side and bottom, the stem with a cut foot.
-	const auto at = [&](float x, float y) {
-		constexpr float SHRINK = 0.94f;
-		return ImVec2 {c.x + (x - 0.5f) * SHRINK * size, c.y + (y - 0.5f) * SHRINK * size};
-	};
-	const std::array<ImVec2, 5> bar {at(0.375f, 0.395f), at(0.44f, 0.33f), at(0.62f, 0.33f),
-	                                 at(0.62f, 0.405f), at(0.375f, 0.405f)};
-	const std::array<ImVec2, 5> stem {at(0.375f, 0.395f), at(0.46f, 0.395f), at(0.46f, 0.695f),
-	                                  at(0.41f, 0.695f), at(0.375f, 0.66f)};
-	draw->AddConvexPolyFilled(bar.data(), static_cast<int>(bar.size()), color);
-	draw->AddConvexPolyFilled(stem.data(), static_cast<int>(stem.size()), color);
-	draw->AddRectFilled(at(0.545f, 0.33f), at(0.62f, 0.555f), color);
-	draw->AddRectFilled(at(0.375f, 0.48f), at(0.62f, 0.555f), color);
-}
-
-// The panel's first line: PORTHEON's mark and name; the Pro badge ends at `right`.
+// The panel's first line: its name; the Pro badge ends at `right`.
 void DrawBrand(float right, float scale) {
-	const float  line_y = ImGui::GetCursorPosY();
-	const float  size   = std::round(ImGui::GetFontSize() * 1.3f);
-	const ImVec2 at     = ImGui::GetCursorScreenPos();
-	DrawMark(ImGui::GetWindowDrawList(), {std::round(at.x), std::round(at.y)}, size, ACCENT);
-	ImGui::Dummy({size, size});
-	ImGui::SameLine(0.0f, 6.0f * scale);
+	const float line_y = ImGui::GetCursorPosY();
 	ImGui::PushFont(g_font_bold, ImGui::GetFontSize());
-	ImGui::SetCursorPosY(line_y + std::max((size - ImGui::GetFontSize()) * 0.5f, 0.0f));
-	ImGui::TextColored(Color(VALUE), "Portheon");
+	const float size = ImGui::GetFontSize();
+	ImGui::TextColored(Color(VALUE), "%s", PanelName());
 	ImGui::PopFont();
 	DrawBadges(line_y, size, right, scale, Gen5::TrinityModeTest(), AbBlindLetter());
+	// Whichever launcher named the panel, whose engine it is.
+	ImGui::TextDisabled("Engine: KytyPS5-UFC6 by Womack1127");
 }
 
-// PORTHEON's line, then the large FPS number and the frame time on the same baseline.
+// The name's line, then the large FPS number and the frame time on the same baseline.
 void DrawHeader(const Snapshot& shown, float big_size, float right, float scale) {
 	DrawBrand(right, scale);
 	const float line_y      = ImGui::GetCursorPosY();
@@ -709,13 +652,16 @@ ImU32 ThermalColor(Common::ThermalPressure thermal) {
 	return NEUTRAL;
 }
 
-const char* PresentModeName(Config::PresentMode mode) {
+std::atomic<vk::PresentModeKHR> g_present_mode {vk::PresentModeKHR::eFifo};
+
+const char* PresentModeName(vk::PresentModeKHR mode) {
 	switch (mode) {
-		case Config::PresentMode::Fifo: return "FIFO";
-		case Config::PresentMode::Mailbox: return "Mailbox";
-		case Config::PresentMode::Immediate: return "Immediate";
+		case vk::PresentModeKHR::eFifo: return "FIFO";
+		case vk::PresentModeKHR::eMailbox: return "Mailbox";
+		case vk::PresentModeKHR::eImmediate: return "Immediate";
+		case vk::PresentModeKHR::eFifoLatestReady: return "FIFO latest";
+		default: return "?";
 	}
-	return "?";
 }
 
 double Rate(const Snapshot& shown, Counter counter) {
@@ -891,7 +837,7 @@ void DrawFramesAndCpu(const Snapshot& shown, vk::Extent2D extent) {
 		                        ? Fmt("%ux%u", shown.guest_width, shown.guest_height)
 		                        : std::string("n/a"));
 		Row("Window", Fmt("%ux%u  %s  %u Hz", extent.width, extent.height,
-		                       PresentModeName(Config::GetPresentMode()),
+		                       PresentModeName(g_present_mode.load(std::memory_order_relaxed)),
 		                       Config::GetVblankFrequency()));
 		Row("Flips", Fmt("%.0f/s requested", Rate(shown, Counter::FlipsRequested)));
 		const auto rejected = Rate(shown, Counter::FlipsRejected);
@@ -1097,12 +1043,28 @@ void DrawMemoryAndIo(const Snapshot& shown) {
 
 namespace {
 
-// The menu's rows (F9, or LB+RB+Start on the pad); a row shows only where it does something.
-enum class MenuRow { Resolution, Haze, DlssPreset, TcBatch, ImageRefresh, Timestamp, Panel, Capture, FrameCapture, Quit };
+// The menu's rows (Esc or F9, LB+RB+Start on the pad, or the mouse); a row shows only where it does something.
+enum class MenuRow { Resume, Credits, Resolution, DlssPreset, Crowd, Haze, Panel, TcBatch, ImageRefresh, Timestamp, Capture, FrameCapture, Quit };
 
 std::atomic<bool>    g_menu_open {false};
+std::atomic<bool>    g_menu_all {false}; // F9: also the rows that are for tests only
 std::atomic<int>     g_menu_row {0};
 std::atomic<int64_t> g_quit_armed_until {0}; // steady_clock ms: a second press before it quits
+std::atomic<bool>    g_closing {false};      // the game closes as soon as its save is written
+// The button that opens the menu with the mouse: shown while the mouse moves, and for a while at the start, so that
+// players learn how to get here. steady_clock ms.
+std::atomic<int64_t> g_button_until {0};
+constexpr int64_t    BUTTON_MOUSE_MS = 3000;
+constexpr int64_t    BUTTON_START_MS = 12000;
+
+// Where the rows (or the button: row -1) were drawn last, as parts of the picture, for the mouse.
+struct MenuSpot {
+	float left = 0.0f, top = 0.0f, right = 0.0f, bottom = 0.0f;
+	int   row = 0;
+};
+std::mutex            g_spots_mutex;
+std::vector<MenuSpot> g_spots;
+MenuSpot              g_menu_area {}; // the whole panel
 
 int64_t NowMs() {
 	return std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -1137,23 +1099,38 @@ const char* PssrModeName(int mode) {
 	}
 }
 
+const char* CrowdName(Crowd::Level level) {
+	switch (level) {
+		case Crowd::Level::Reduced: return "Reduced";
+		case Crowd::Level::Half: return "Half (test)";
+		default: return "Full";
+	}
+}
+
 std::vector<MenuRow> MenuRows() {
-	std::vector<MenuRow> rows;
+	std::vector<MenuRow> rows {MenuRow::Resume};
+	rows.push_back(MenuRow::Credits);
 	if (Loader::GamePatch::PssrQuality() >= 0) {
 		rows.push_back(MenuRow::Resolution);
 	}
-	rows.push_back(MenuRow::Haze);
 	if (Dlss::Capabilities() != nullptr) {
 		rows.push_back(MenuRow::DlssPreset);
 	}
-	if (ThreadCountBatchAvailable()) {
+	if (Crowd::Seen()) {
+		rows.push_back(MenuRow::Crowd);
+	}
+	rows.push_back(MenuRow::Haze);
+	rows.push_back(MenuRow::Panel);
+	const bool all = g_menu_all.load(std::memory_order_acquire);
+	if (all && ThreadCountBatchAvailable()) {
 		rows.push_back(MenuRow::TcBatch);
 	}
-	if (DirtyTrackAvailable()) {
+	if (all && DirtyTrackAvailable()) {
 		rows.push_back(MenuRow::ImageRefresh);
 	}
-	rows.push_back(MenuRow::Timestamp);
-	rows.push_back(MenuRow::Panel);
+	if (all) {
+		rows.push_back(MenuRow::Timestamp);
+	}
 	const char* passes = KYTY_GETENV("KYTY_DEBUG_FRAME_PASSES");
 	const char* images = KYTY_GETENV("KYTY_DEBUG_DUMP_IMAGES_FILE");
 	if ((passes != nullptr && *passes != '\0') || (images != nullptr && *images != '\0')) {
@@ -1188,6 +1165,11 @@ const char* PanelState() {
 
 void ChangeRow(MenuRow row, int delta) {
 	switch (row) {
+		case MenuRow::Resume:
+			if (delta == 0) {
+				g_menu_open.store(false, std::memory_order_release);
+			}
+			break;
 		case MenuRow::Resolution: {
 			const auto current = std::ranges::find(PSSR_MODES, Loader::GamePatch::PssrQuality());
 			const int  index   = current == PSSR_MODES.end() ? 0 : static_cast<int>(current - PSSR_MODES.begin());
@@ -1198,7 +1180,13 @@ void ChangeRow(MenuRow row, int delta) {
 			std::fflush(stdout);
 			break;
 		}
+		case MenuRow::Credits: ShowIntro(true); break;
 		case MenuRow::TcBatch: SetThreadCountBatchMenuOn(!ThreadCountBatchMenuOn()); break;
+		case MenuRow::Crowd:
+			Crowd::Set(static_cast<Crowd::Level>((static_cast<int>(Crowd::Get()) + (delta < 0 ? 2 : 1)) % 3));
+			std::printf("menu: crowd %s\n", CrowdName(Crowd::Get()));
+			std::fflush(stdout);
+			break;
 		case MenuRow::Haze:
 			SetDebugHazeHidden(!DebugHazeHidden());
 			std::printf("menu: arena haze %s\n", DebugHazeHidden() ? "off" : "on");
@@ -1264,8 +1252,67 @@ void ChangeRow(MenuRow row, int delta) {
 	}
 }
 
+MenuSpot SpotOf(ImVec2 low, ImVec2 high, vk::Extent2D extent, int row) {
+	const auto width  = static_cast<float>(std::max(extent.width, 1u));
+	const auto height = static_cast<float>(std::max(extent.height, 1u));
+	return {low.x / width, low.y / height, high.x / width, high.y / height, row};
+}
+
+constexpr ImGuiWindowFlags MENU_WINDOW_FLAGS =
+    ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoInputs | ImGuiWindowFlags_NoNav | ImGuiWindowFlags_NoMove |
+    ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoFocusOnAppearing |
+    ImGuiWindowFlags_NoBringToFrontOnFocus | ImGuiWindowFlags_AlwaysAutoResize;
+
+float MenuScale(vk::Extent2D extent) {
+	return std::clamp(std::min(static_cast<float>(extent.width) / 1920.0f, static_cast<float>(extent.height) / 1080.0f),
+	                  0.75f, 1.5f);
+}
+
+// The button and the line that says that the game closes: a small panel where the menu opens.
+void DrawMenuLabel(vk::Extent2D extent, const char* title, const char* hint, bool button) {
+	const float scale = MenuScale(extent);
+	ImGui::SetNextWindowPos({static_cast<float>(extent.width) - 12.0f * scale, 12.0f * scale}, ImGuiCond_Always,
+	                        {1.0f, 0.0f});
+	ImGui::SetNextWindowBgAlpha(0.0f);
+	ImGui::PushFont(g_font_bold, 18.0f * scale);
+	ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 0.0f);
+	ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 0.0f);
+	ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, {14.0f * scale, 8.0f * scale});
+	ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, {8.0f * scale, 2.0f * scale});
+	std::vector<MenuSpot> spots;
+	if (ImGui::Begin("##kyty_menu_button", nullptr, MENU_WINDOW_FLAGS)) {
+		DrawPanelBackground(ACCENT, true, scale);
+		ImGui::TextColored(Color(VALUE), "%s", title);
+		ImGui::PushFont(g_font_regular, 14.0f * scale);
+		ImGui::TextColored(Color(LABEL), "%s", hint);
+		ImGui::PopFont();
+		if (button) {
+			const auto low  = ImGui::GetWindowPos();
+			const auto size = ImGui::GetWindowSize();
+			spots.push_back(SpotOf(low, {low.x + size.x, low.y + size.y}, extent, -1));
+		}
+	}
+	ImGui::End();
+	ImGui::PopStyleVar(4);
+	ImGui::PopFont();
+	std::scoped_lock lock(g_spots_mutex);
+	g_menu_area = spots.empty() ? MenuSpot {} : spots.front();
+	g_spots     = std::move(spots);
+}
+
 void DrawDebugMenu(vk::Extent2D extent) {
+	if (g_closing.load(std::memory_order_acquire)) {
+		DrawMenuLabel(extent, "Closing the game", "Waiting for the save to be written", false);
+		return;
+	}
 	if (!g_menu_open.load(std::memory_order_acquire)) {
+		if (MenuButtonVisible()) {
+			DrawMenuLabel(extent, "Menu / Quit game", "Esc   Pad: hold LB + RB, press Start", true);
+		} else {
+			std::scoped_lock lock(g_spots_mutex);
+			g_spots.clear();
+			g_menu_area = {};
+		}
 		return;
 	}
 	const float scale = std::clamp(std::min(static_cast<float>(extent.width) / 1920.0f,
@@ -1276,16 +1323,15 @@ void DrawDebugMenu(vk::Extent2D extent) {
 	ImGui::SetNextWindowPos({static_cast<float>(extent.width) - 12.0f * scale, 12.0f * scale},
 	                        ImGuiCond_Always, {1.0f, 0.0f});
 	ImGui::SetNextWindowBgAlpha(0.0f);
-	constexpr ImGuiWindowFlags FLAGS =
-	    ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoInputs | ImGuiWindowFlags_NoNav |
-	    ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoFocusOnAppearing |
-	    ImGuiWindowFlags_NoBringToFrontOnFocus | ImGuiWindowFlags_AlwaysAutoResize;
-	ImGui::PushFont(g_font_regular, 16.0f * scale);
+	ImGui::PushFont(g_font_regular, 20.0f * scale);
 	ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 0.0f);
 	ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 0.0f);
-	ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, {12.0f * scale, 8.0f * scale});
+	ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, {14.0f * scale, 10.0f * scale});
 	ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, {8.0f * scale, 3.0f * scale});
-	if (ImGui::Begin("##kyty_debug_menu", nullptr, FLAGS)) {
+	ImGui::PushStyleVar(ImGuiStyleVar_CellPadding, {6.0f * scale, 5.0f * scale});
+	std::vector<MenuSpot> spots;
+	MenuSpot              area {};
+	if (ImGui::Begin("##kyty_debug_menu", nullptr, MENU_WINDOW_FLAGS)) {
 		DrawPanelBackground(ACCENT, true, scale);
 		SectionTitle("Menu");
 		if (ImGui::BeginTable("##menu", 2, TABLE_FLAGS)) {
@@ -1293,6 +1339,14 @@ void DrawDebugMenu(vk::Extent2D extent) {
 				const char* label = "";
 				std::string value;
 				switch (rows[i]) {
+					case MenuRow::Resume:
+						label = "Resume";
+						value = "Esc";
+						break;
+					case MenuRow::Credits:
+						label = "Credits";
+						value = "Enter";
+						break;
 					case MenuRow::ImageRefresh:
 						label = "Exact image refresh";
 						value = DirtyTrackPaused() ? "Paused" : "On";
@@ -1302,7 +1356,7 @@ void DrawDebugMenu(vk::Extent2D extent) {
 						value = Fmt("%u%%", Config::GetGpuTimestampScalePercent());
 						break;
 					case MenuRow::Panel:
-						label = "Panel";
+						label = "FPS panel (F2)";
 						value = PanelState();
 						break;
 					case MenuRow::Capture:
@@ -1321,6 +1375,10 @@ void DrawDebugMenu(vk::Extent2D extent) {
 						label = "Thread-count batch";
 						value = ThreadCountBatchMenuOn() ? "On" : "Off";
 						break;
+					case MenuRow::Crowd:
+						label = "Crowd";
+						value = CrowdName(Crowd::Get());
+						break;
 					case MenuRow::Haze:
 						label = "Arena haze";
 						value = DebugHazeHidden() ? "Off" : "On";
@@ -1331,25 +1389,38 @@ void DrawDebugMenu(vk::Extent2D extent) {
 						break;
 					case MenuRow::Quit:
 						label = "Quit game";
-						value = NowMs() < g_quit_armed_until.load(std::memory_order_acquire) ? "Press again to quit"
-						                                                                     : "Enter / Cross";
+						value = NowMs() < g_quit_armed_until.load(std::memory_order_acquire) ? "Once more to quit" : "";
 						break;
 				}
 				ImGui::TableNextRow();
 				ImGui::TableNextColumn();
-				ImGui::TextColored(Color(i == selected ? ACCENT : LABEL), "%s %s", i == selected ? ">" : " ", label);
+				const float top = ImGui::GetCursorScreenPos().y - ImGui::GetStyle().CellPadding.y;
+				ImGui::TextColored(Color(i == selected ? ACCENT : VALUE), "%s %s", i == selected ? ">" : " ", label);
 				ImGui::TableNextColumn();
 				ImGui::TextColored(Color(i == selected ? VALUE : NEUTRAL), "%s", value.c_str());
+				const float left = ImGui::GetWindowPos().x;
+				spots.push_back(SpotOf({left, top},
+				                       {left + ImGui::GetWindowSize().x,
+				                        top + ImGui::GetTextLineHeight() + 2.0f * ImGui::GetStyle().CellPadding.y},
+				                       extent, i));
 			}
 			ImGui::EndTable();
 		}
 		ImGui::Spacing();
-		ImGui::TextColored(Color(HINT), "Up/Down choose   Left/Right/Enter change   F9 close");
-		ImGui::TextColored(Color(HINT), "Pad: D-pad   Cross change   Circle or LB+RB+Start close");
+		ImGui::PushFont(g_font_regular, 14.0f * scale);
+		ImGui::TextColored(Color(HINT), "Mouse, or Up/Down and Enter   Esc: back to the game");
+		ImGui::TextColored(Color(HINT), "Pad: D-pad, A / Cross   B / Circle: back to the game");
+		ImGui::PopFont();
+		const auto low  = ImGui::GetWindowPos();
+		const auto size = ImGui::GetWindowSize();
+		area            = SpotOf(low, {low.x + size.x, low.y + size.y}, extent, 0);
 	}
 	ImGui::End();
-	ImGui::PopStyleVar(4);
+	ImGui::PopStyleVar(5);
 	ImGui::PopFont();
+	std::scoped_lock lock(g_spots_mutex);
+	g_spots     = std::move(spots);
+	g_menu_area = area;
 }
 
 } // namespace
@@ -1358,10 +1429,70 @@ bool DebugMenuOpen() noexcept {
 	return g_menu_open.load(std::memory_order_acquire);
 }
 
-void ToggleDebugMenu() noexcept {
+bool MenuButtonVisible() noexcept {
+	return g_closing.load(std::memory_order_acquire) || NowMs() < g_button_until.load(std::memory_order_relaxed);
+}
+
+void ShowClosing() noexcept {
 	EnsureEnabledLoaded();
-	g_menu_open.store(!g_menu_open.load(std::memory_order_acquire), std::memory_order_release);
+	g_menu_open.store(false, std::memory_order_release);
+	g_closing.store(true, std::memory_order_release);
 	g_revision.fetch_add(1, std::memory_order_acq_rel);
+}
+
+void ToggleDebugMenu(bool all) noexcept {
+	EnsureEnabledLoaded();
+	const bool open = !g_menu_open.load(std::memory_order_acquire);
+	if (open) {
+		g_menu_all.store(all, std::memory_order_release);
+		g_menu_row.store(0, std::memory_order_release);
+		g_quit_armed_until.store(0, std::memory_order_release);
+	}
+	g_button_until.store(0, std::memory_order_relaxed);
+	g_menu_open.store(open, std::memory_order_release);
+	g_revision.fetch_add(1, std::memory_order_acq_rel);
+}
+
+bool MenuPointer(float x, float y, bool click) noexcept {
+	const auto inside = [&](const MenuSpot& spot) {
+		return x >= spot.left && x < spot.right && y >= spot.top && y < spot.bottom;
+	};
+	const bool open = DebugMenuOpen();
+	int        row  = -2;
+	bool       over = false;
+	{
+		std::scoped_lock lock(g_spots_mutex);
+		for (const auto& spot: g_spots) {
+			if (inside(spot)) {
+				row = spot.row;
+				break;
+			}
+		}
+		over = inside(g_menu_area);
+	}
+	if (!open) {
+		if (click && row == -1 && MenuButtonVisible()) {
+			ToggleDebugMenu();
+			return true;
+		}
+		if (!click) {
+			g_button_until.store(NowMs() + BUTTON_MOUSE_MS, std::memory_order_relaxed);
+		}
+		return false;
+	}
+	if (row >= 0 && row != g_menu_row.load(std::memory_order_acquire)) {
+		g_menu_row.store(row, std::memory_order_release);
+		g_revision.fetch_add(1, std::memory_order_acq_rel);
+	}
+	if (click) {
+		// Beside the menu: back to the game, without the click going there too.
+		if (row >= 0) {
+			PressDebugMenuKey(DebugMenuKey::Enter);
+		} else if (!over) {
+			PressDebugMenuKey(DebugMenuKey::Close);
+		}
+	}
+	return click || over;
 }
 
 void PressDebugMenuKey(DebugMenuKey key) noexcept {
@@ -1378,7 +1509,11 @@ void PressDebugMenuKey(DebugMenuKey key) noexcept {
 			}
 			break;
 		case DebugMenuKey::Enter:
-			ChangeRow(rows[row], rows[row] == MenuRow::Capture || rows[row] == MenuRow::FrameCapture || rows[row] == MenuRow::Quit ? 0 : 1);
+			ChangeRow(rows[row], rows[row] == MenuRow::Resume || rows[row] == MenuRow::Credits ||
+			                             rows[row] == MenuRow::Capture ||
+			                             rows[row] == MenuRow::FrameCapture || rows[row] == MenuRow::Quit
+			                         ? 0
+			                         : 1);
 			break;
 		case DebugMenuKey::Close: g_menu_open.store(false, std::memory_order_release); break;
 	}
@@ -1460,7 +1595,14 @@ void PerformanceOverlayRecordFlip(uint32_t guest_width, uint32_t guest_height) n
 	frames.last_flip    = now;
 	frames.guest_width  = guest_width;
 	frames.guest_height = guest_height;
+	if (frames.total++ == 0) {
+		g_button_until.store(NowMs() + BUTTON_START_MS, std::memory_order_relaxed);
+	}
 	frames.flips++;
+}
+
+void PerformanceOverlaySetPresentMode(vk::PresentModeKHR mode) noexcept {
+	g_present_mode.store(mode, std::memory_order_relaxed);
 }
 
 bool PerformanceOverlayEnabled() noexcept {

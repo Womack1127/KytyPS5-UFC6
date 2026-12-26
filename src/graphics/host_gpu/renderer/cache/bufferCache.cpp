@@ -1,7 +1,13 @@
+// Changed in 2026 for KytyPS5-UFC6: https://github.com/Womack1127/KytyPS5-UFC6
+// Changes: Copyright (C) 2026 Womack1127, except where a comment or NOTICE.md names someone else.
+// License: this file's own (GPL-2.0, see LICENSE). This notice has to stay.
+// Also has code from PORTHEON by XAndromedaXR (GPL-2.0).
+
 #include "graphics/host_gpu/renderer/forkJoin.h"
 #include "graphics/host_gpu/renderer/hitStats.h"
 #include "graphics/host_gpu/renderer/passCensus.h"
 #include "graphics/host_gpu/renderer/cache/bufferCache.h"
+#include "graphics/host_gpu/renderer/cache/gcLimits.h"
 
 #include "common/alignment.h"
 #include "common/assert.h"
@@ -971,6 +977,12 @@ BufferCache::BufferCache(GraphicContext& graphics, CommandScheduler& scheduler,
 	const auto critical  = std::min(budget - 2 * threshold / 10, budget - GiB / 2);
 	m_trigger_gc_memory  = static_cast<uint64_t>(std::max<int64_t>(expected, GiB));
 	m_critical_gc_memory = static_cast<uint64_t>(std::max<int64_t>(critical, 2 * GiB));
+	if (NewGcLimitsEnabled()) {
+		// The same total is compared with the texture cache's limits.
+		const auto limits    = CacheGcLimits(static_cast<uint64_t>(budget));
+		m_trigger_gc_memory  = std::max(m_trigger_gc_memory, limits.pressure);
+		m_critical_gc_memory = std::max(m_critical_gc_memory, limits.critical);
+	}
 }
 
 BufferCache::~BufferCache() {
@@ -3715,6 +3727,7 @@ static void JoinAsyncUploadsFor(uint64_t vaddr, uint64_t size) noexcept {
 	uploads.Join(ticket);
 }
 
+#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
 // KYTY_DEBUG_HOST_IMPORT_TEST=1: once, tries to import 64 KiB of guest memory at `address` as the
 // memory of a storage buffer (VK_EXT_external_memory_host), both as a host allocation and as
 // mapped foreign memory, and prints what the driver answers: whether guest memory could back
@@ -3802,6 +3815,9 @@ static void DebugHostImportTest(GraphicContext& graphics, uint64_t address) {
 	}
 	}
 }
+#else
+static void DebugHostImportTest(GraphicContext& /*graphics*/, uint64_t /*address*/) {}
+#endif
 
 // KYTY_DEBUG_UPLOAD_AGE=1: upload bytes per 5 s by source (BDA pass or binding) and by the frames
 // since a draw or dispatch last bound the buffer (bindings touch before they upload: age 0). Large
@@ -4187,8 +4203,11 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainBufferForked(uint64_t vaddr, uin
 		ForkGuard("texel buffer");
 	}
 	EXIT_IF(!(GuestRange {vaddr, size}.Valid()));
-	const bool cpu_clean = m_memory_tracker.IsRegionCpuCleanHint(vaddr, size);
-	if (!cpu_clean && size <= CACHING_PAGESIZE && m_memory_tracker.IsRegionOnlyCpuModified(vaddr, size)) {
+	const bool cpu_clean    = m_memory_tracker.IsRegionCpuCleanHint(vaddr, size);
+	const bool stream_copy  = !cpu_clean && size <= CACHING_PAGESIZE &&
+	                         m_memory_tracker.IsRegionOnlyCpuModified(vaddr, size);
+	ForkCheckpoint(); // Behind the tracker's lock.
+	if (stream_copy) {
 		// As ObtainBuffer's stream copy, without the reuse table. The pages are CPU-dirty only, so
 		// reading them does not fault.
 		const auto alignment = std::max<uint64_t>(
@@ -4199,6 +4218,7 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainBufferForked(uint64_t vaddr, uin
 			ForkGuard("stream full");
 		}
 		std::memcpy(mapped, reinterpret_cast<const void*>(vaddr), size);
+		ForkCheckpoint(); // Behind a read that faulted after all.
 		stream.Commit();
 		if (!IsBufferInvalid(id) && m_slot_buffers[id].IsInBounds(vaddr, size)) {
 			TouchBuffer(m_slot_buffers[id]);
@@ -4215,6 +4235,7 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainBufferForked(uint64_t vaddr, uin
 	if (!cpu_clean && m_memory_tracker.IsRegionCpuModified(vaddr, size)) {
 		ForkGuard("buffer upload");
 	}
+	ForkCheckpoint();
 	auto& buffer = m_slot_buffers[id];
 	TouchBuffer(buffer);
 	return {&buffer, buffer.Offset(vaddr)};

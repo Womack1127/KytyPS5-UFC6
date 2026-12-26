@@ -1,3 +1,6 @@
+// KytyPS5-UFC6: https://github.com/Womack1127/KytyPS5-UFC6
+// Copyright (C) 2026 Womack1127. License: GPL-2.0, see LICENSE. This notice has to stay.
+
 #include "graphics/host_gpu/portability.h"
 
 #include "common/logging/log.h"
@@ -390,6 +393,11 @@ bool IsNvidia() noexcept {
 bool IsAmdProprietary() noexcept {
 	return g_state.vendor_id == kVendorAmd &&
 	       g_state.driver.find("AMD proprietary") != std::string::npos;
+}
+
+bool IsAmdFixedWave64() noexcept {
+	return IsAmdProprietary() && g_state.subgroup_size == 64u && g_state.min_subgroup_size == 64u &&
+	       g_state.max_subgroup_size == 64u;
 }
 
 } // namespace Libs::Graphics::Portability

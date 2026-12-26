@@ -1,0 +1,50 @@
+// KytyPS5-UFC6: https://github.com/Womack1127/KytyPS5-UFC6
+// Copyright (C) 2026 Womack1127. License: GPL-2.0, see LICENSE. This notice has to stay.
+#version 450
+#extension GL_GOOGLE_include_directive : require
+
+// Puts the menus, the HUD and the text back into a generated frame (uiKeep.h), which moved them along with the
+// scene behind them: they stay where both real frames have them, and what was dragged out of them goes.
+
+#include "ui_keep.inc"
+
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(binding = 4) uniform writeonly image2D generated;
+
+// Kept, or right beside something kept: the soft edges of letters.
+bool Kept(vec2 at) {
+	const vec2 texel = 1.0 / vec2(k.extent);
+	const vec2 uv    = Uv(at);
+	const float value = max(max(textureLod(mask, uv + vec2(texel.x, 0.0), 0.0).r, textureLod(mask, uv - vec2(texel.x, 0.0), 0.0).r),
+	                        max(textureLod(mask, uv + vec2(0.0, texel.y), 0.0).r, textureLod(mask, uv - vec2(0.0, texel.y), 0.0).r));
+	return value >= KEEP;
+}
+
+void main() {
+	const ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+	if (any(greaterThanEqual(p, ivec2(k.extent))) || !InPicture(p)) {
+		return;
+	}
+	const vec3 now = texelFetch(picture, p, 0).rgb;
+	const vec3 was = texelFetch(before, p, 0).rgb;
+	if (texelFetch(mask, p, 0).r >= KEEP) {
+		// A glass panel shows the scene through it: half of each frame. A digit that changed: the new one.
+		const vec3 d = abs(now - was);
+		imageStore(generated, p, vec4(max(d.r, max(d.g, d.b)) < 24.0 / 255.0 ? 0.5 * (now + was) : now, 1.0));
+		return;
+	}
+	// The scene halfway between the two frames, unless one of the two places it comes from is under a menu.
+	const vec2 half_step = 0.5 * MotionAt(vec2(p));
+	const vec2 earlier   = vec2(p) + half_step;
+	const vec2 later     = vec2(p) - half_step;
+	const bool under_earlier = Kept(earlier);
+	const bool under_later   = Kept(later);
+	if (under_earlier && under_later) {
+		imageStore(generated, p, vec4(0.5 * (now + was), 1.0));
+	} else if (under_earlier) {
+		imageStore(generated, p, vec4(Picture(later), 1.0));
+	} else if (under_later) {
+		imageStore(generated, p, vec4(Before(earlier), 1.0));
+	}
+}

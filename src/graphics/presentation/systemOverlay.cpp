@@ -1,3 +1,7 @@
+// Changed in 2026 for KytyPS5-UFC6: https://github.com/Womack1127/KytyPS5-UFC6
+// Changes: Copyright (C) 2026 Womack1127, except where a comment or NOTICE.md names someone else.
+// License: this file's own (GPL-2.0, see LICENSE). This notice has to stay.
+
 #include "graphics/presentation/systemOverlay.h"
 
 #include <SDL3/SDL.h>
@@ -6,6 +10,7 @@
 #include "common/emulatorConfig.h"
 #include "common/settingsFile.h"
 #include "common/file.h"
+#include "common/hostLauncher.h"
 #include "common/logging/log.h"
 #include "common/stringUtils.h"
 #include "common/switches.h"
@@ -17,6 +22,7 @@
 #include "imgui.h"
 #include "imgui_internal.h"
 #include "imgui_impl_vulkan.h"
+#include "kytyGitVersion.h"
 #include "libs/controller.h"
 #include "libs/dialog.h"
 #include "libs/ime.h"
@@ -27,6 +33,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <bit>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -221,6 +228,17 @@ struct TrophyNotification {
 std::mutex                     g_trophy_notification_mutex;
 std::deque<TrophyNotification> g_trophy_notifications;
 std::atomic<bool>              g_trophy_notification_active {false};
+// The credit notices (see ShowCreditNotice): when the first came on screen, and how many are done.
+std::atomic<bool>              g_credit_notices {false};
+std::atomic<Clock::duration::rep> g_credit_first_shown {0};
+std::atomic<uint32_t>          g_credit_done {0};
+// The intro card with the credits (ShowIntro): once at the start on every build, and again when the player picks
+// Credits in the menu. It does not ask whether PORTHEON runs the engine.
+std::atomic<bool>                 g_intro_active {false};
+std::atomic<bool>                 g_intro_asked {false}; // from the menu's Credits row, not the one at the start
+std::atomic<Clock::duration::rep> g_intro_first_shown {0};
+[[nodiscard]] bool             CreditNoticeActive() noexcept;
+[[nodiscard]] bool             NoticeActive() noexcept;
 std::array<std::filesystem::path, 2> g_splash_paths;
 std::atomic<bool>                    g_splash_active {false};
 std::atomic<Clock::duration::rep>    g_splash_hidden_at {0};
@@ -587,7 +605,8 @@ SystemOverlayVisualState GetSystemOverlayVisualState() noexcept {
 	const auto core   = CoreIme::GetVisualState();
 	const auto dialog = DialogIme::GetVisualState();
 	const auto system        = SystemDialog::GetVisualState();
-	const bool trophy_active = g_trophy_notification_active.load(std::memory_order_acquire);
+	const bool trophy_active = g_trophy_notification_active.load(std::memory_order_acquire) ||
+	                           NoticeActive();
 	const bool splash        = g_splash_active.load(std::memory_order_acquire);
 	const bool interactive   = core.active || dialog.active || system.active ||
 	                         g_settings_open.load(std::memory_order_acquire);
@@ -632,12 +651,27 @@ bool ProcessSystemOverlayInput(const SDL_Event& event) {
 		}
 		return false;
 	}
-	// F9 opens the menu (performanceOverlay.cpp; its Capture row creates the trigger files of
+	// F9 or Esc open the menu (performanceOverlay.cpp; its Capture row creates the trigger files of
 	// KYTY_DEBUG_FRAME_PASSES and KYTY_DEBUG_DUMP_IMAGES_FILE). While it is open it takes the arrow
 	// keys, Enter and Esc; everything else still reaches the game.
-	if (event.type == SDL_EVENT_KEY_DOWN && !event.key.repeat && event.key.key == SDLK_F9) {
-		ToggleDebugMenu();
+	if (event.type == SDL_EVENT_KEY_DOWN && !event.key.repeat &&
+	    (event.key.key == SDLK_F9 || (event.key.key == SDLK_ESCAPE && !g_input_active && !DebugMenuOpen()))) {
+		ToggleDebugMenu(event.key.key == SDLK_F9);
 		return true;
+	}
+	// The mouse shows the menu's button, and works in the menu. Not while it is the right stick (F7).
+	if ((event.type == SDL_EVENT_MOUSE_MOTION || event.type == SDL_EVENT_MOUSE_BUTTON_DOWN) && !g_input_active) {
+		const bool click = event.type == SDL_EVENT_MOUSE_BUTTON_DOWN;
+		SDL_Window* const window = SDL_GetWindowFromEvent(&event);
+		int               width  = 0;
+		int               height = 0;
+		if (window != nullptr && !SDL_GetWindowRelativeMouseMode(window) &&
+		    SDL_GetWindowSize(window, &width, &height) && width > 0 && height > 0 &&
+		    (!click || event.button.button == SDL_BUTTON_LEFT) &&
+		    MenuPointer((click ? event.button.x : event.motion.x) / static_cast<float>(width),
+		                (click ? event.button.y : event.motion.y) / static_cast<float>(height), click)) {
+			return true;
+		}
 	}
 	// LB+RB+Start (Start pressed while both shoulders are held) opens and closes the same menu
 	// from the pad. While it is open the d-pad moves, Cross changes and Circle closes; those
@@ -813,6 +847,140 @@ bool ProcessSystemOverlayInput(const SDL_Event& event) {
 	}
 }
 
+// How it shows that PORTHEON runs this engine (Common::PortheonSign), or null.
+// KYTY_CREDIT_PREVIEW=1: the same credit on any build, to look at it (the notices and the line in the corner).
+static const char* CreditSign() noexcept {
+	static const char* const sign = []() -> const char* {
+		const char* const text = KYTY_GETENV("KYTY_CREDIT_PREVIEW");
+		return text != nullptr && text[0] == '1' ? "KYTY_CREDIT_PREVIEW" : Common::PortheonSign();
+	}();
+	return sign;
+}
+
+// The credit notices, on screen only when PORTHEON runs the engine (see ShowCreditNotice). Whoever passes this
+// engine on keeps them: they name the license and the missing warranty (GPL-2.0, section 1).
+struct CreditNotice {
+	float       after    = 0.0f; // Seconds since the first one came on screen.
+	float       lifetime = 0.0f;
+	std::string title;
+	std::string text;
+};
+
+static constexpr char CreditLicense[] =
+    "\nCopyright (C) 2026 Womack1127 and the KytyPS5 contributors. Free software under the GPL-2.0 (see LICENSE), "
+    "without any warranty.";
+
+static const std::array<CreditNotice, 2>& CreditNotices() {
+	static const std::array<CreditNotice, 2> notices {{
+	    {.after    = 0.0f,
+	     .lifetime = 14.0f,
+	     // Only a build made by the project's own GitHub workflow can say that nothing was changed in it.
+	     .title = std::string_view(KYTY_BUILD_LABEL).find(" Womack1127/") != std::string_view::npos
+	                  ? "This looks like Womack1127's build, unchanged."
+	                  : "This is based on Womack1127's build.",
+	     // Only what stays true however a launcher credits the engine: PORTHEON 7.5 names this project in two texts
+	     // beside the engine (SOURCE.txt, LEIA-ME.txt), so the notices do not say that it is not credited.
+	     .text = std::string("The engine you are playing on is KytyPS5-UFC6 by Womack1127 and his testers, built on "
+	                         "KytyPS5 by peepoxx and others, with UFC 6 patches from PORTHEON. It is free: the "
+	                         "original, with the newest fixes, is at github.com/Womack1127/KytyPS5-UFC6 and on the "
+	                         "Dynasty Team Discord. Enjoy the game!") +
+	             CreditLicense},
+	    // Five minutes in, when the menus are done and nobody is busy with starting the game.
+	    {.after    = 300.0f,
+	     .lifetime = 20.0f,
+	     .title    = "Credit to Womack1127 and the other developers for all their hard work",
+	     .text     = std::string("Engine: KytyPS5-UFC6 by Womack1127. Built on the work of InoriRus (Kyty), nmzik and "
+	                             "the KytyPS5 team, peepoxx, Gabo-111, thyaguster, Danteh3-lab and XAndromedaXR "
+	                             "(PORTHEON).\nIt is free, and getting it from the people who make it is what keeps "
+	                             "them going. Latest updates: the Dynasty Team Discord, "
+	                             "discord.gg/dynasty-team-1471891718155669779") +
+	             CreditLicense},
+	}};
+	return notices;
+}
+
+// The always-on intro card: branding and credit, shown on every build (ShowIntro). Neutral on purpose, so it is fine
+// on this project's own build too; the pointed notices above stay PORTHEON-only.
+struct IntroCard {
+	float       lifetime;
+	std::string title;
+	std::string text;
+};
+static const IntroCard& Intro() {
+	static const IntroCard card {
+	    .lifetime = 5.0f,
+	    .title    = "KytyPS5-UFC6 by Womack1127",
+	    .text     = std::string("Built on KytyPS5 by InoriRus, nmzik, peepoxx, the KytyPS5 team and others (NOTICE.txt). "
+	                            "Free and open source. Updates and reports: the Dynasty Team Discord, or "
+	                            "github.com/Womack1127/KytyPS5-UFC6") +
+	                CreditLicense};
+	return card;
+}
+
+// The notice that is due or on screen. (Its age is negative while it waits.)
+static const CreditNotice* CurrentCreditNotice(Clock::time_point now, float* age) noexcept {
+	const auto done = g_credit_done.load(std::memory_order_acquire);
+	if (!g_credit_notices.load(std::memory_order_acquire) || done >= CreditNotices().size()) {
+		return nullptr;
+	}
+	const auto& notice = CreditNotices()[done];
+	const auto  first  = g_credit_first_shown.load(std::memory_order_acquire);
+	const float since =
+	    first == 0 ? 0.0f : std::chrono::duration<float>(now.time_since_epoch() - Clock::duration(first)).count();
+	*age = since - notice.after;
+	return *age >= 0.0f ? &notice : nullptr;
+}
+
+namespace {
+bool CreditNoticeActive() noexcept {
+	float age = 0.0f;
+	return CurrentCreditNotice(Clock::now(), &age) != nullptr;
+}
+
+bool IntroActive() noexcept {
+	if (!g_intro_active.load(std::memory_order_acquire)) {
+		return false;
+	}
+	const auto first = g_intro_first_shown.load(std::memory_order_acquire);
+	if (first == 0) {
+		return true; // waiting for its first frame
+	}
+	const float age =
+	    std::chrono::duration<float>(Clock::now().time_since_epoch() - Clock::duration(first)).count();
+	return age < Intro().lifetime;
+}
+
+constexpr float OFF_LIFETIME = 14.0f;
+struct OffNotice {
+	const char* title;
+	const char* text;
+};
+constexpr std::array<OffNotice, 3> OFF_NOTICES {{
+    {"DLSS could not start", "The game goes on without it, and the picture can look softer. For a sharper one, quit the "
+                             "game and choose PS5 Pro + FSR in the launcher (Settings > Graphics)."},
+    {"AMD FSR could not start", "The game goes on without it, and the picture can look softer. Please send us a report: "
+                                "\"Report a problem\" in the launcher."},
+    {"Frame generation could not start", "The game goes on without it. Please send us a report: \"Report a problem\" in "
+                                         "the launcher. You can turn frame generation off there, too."},
+}};
+// One bit for each that waits or is on screen.
+std::atomic<uint32_t> g_off_notices {0};
+std::atomic<uint32_t> g_off_shown {0}; // each once per session
+
+bool NoticeActive() noexcept {
+	// (The line in the corner is drawn in every frame, so with it the overlay is.)
+	return g_off_notices.load(std::memory_order_acquire) != 0 || CreditNoticeActive() || IntroActive() ||
+	       CreditSign() != nullptr;
+}
+} // namespace
+
+void ShowOffNotice(SwitchedOff what) {
+	const uint32_t bit = 1u << static_cast<uint32_t>(what);
+	if ((g_off_shown.fetch_or(bit, std::memory_order_acq_rel) & bit) == 0) {
+		g_off_notices.fetch_or(bit, std::memory_order_acq_rel);
+	}
+}
+
 void NotifyTrophyUnlocked(std::string_view name, int32_t grade,
                           std::span<const std::byte> icon_png) {
 	std::scoped_lock lock(g_trophy_notification_mutex);
@@ -821,8 +989,38 @@ void NotifyTrophyUnlocked(std::string_view name, int32_t grade,
 	g_trophy_notification_active.store(true, std::memory_order_release);
 }
 
+// PORTHEON may come with this engine and shows its own name around it. Run by it (its launcher, its settings or its
+// folders and file names: Common::PortheonSign), the engine says whose build this is, at the game's start and once
+// more after five minutes: text on screen and in the log, nothing else changes. It takes no input and the game goes
+// on. The lines name the others whose work is in the engine, too (NOTICE.md).
+void ShowCreditNotice() {
+	static std::atomic_flag shown = ATOMIC_FLAG_INIT;
+	const char* const sign = CreditSign();
+	if (sign == nullptr || shown.test_and_set(std::memory_order_relaxed)) {
+		return;
+	}
+	std::printf("credit: run by PORTHEON (seen by %s)\n", sign);
+	for (const auto& notice: CreditNotices()) {
+		std::printf("credit: %s %s\n", notice.title.c_str(), notice.text.c_str());
+	}
+	std::fflush(stdout);
+	g_credit_notices.store(true, std::memory_order_release);
+}
+
+// The intro card: at the game's start on every build (written to the log there), and again when the player opens
+// Credits in the menu (asked). It names the copyright, the license and the missing warranty, as the notices above.
+void ShowIntro(bool asked) {
+	if (!asked) {
+		std::printf("intro: %s | %s\n", Intro().title.c_str(), Intro().text.c_str());
+		std::fflush(stdout);
+	}
+	g_intro_asked.store(asked, std::memory_order_release);
+	g_intro_first_shown.store(0, std::memory_order_release);
+	g_intro_active.store(true, std::memory_order_release);
+}
+
 struct SystemOverlay::Impl {
-	explicit Impl(GraphicContext& context): graphics(context) {}
+	explicit Impl(GraphicContext& context): graphics(context) { ShowCreditNotice(); }
 
 	~Impl() {
 		SDL_DestroyAudioStream(trophy_sound_stream);
@@ -1018,7 +1216,9 @@ struct SystemOverlay::Impl {
 		info.Queue                        = static_cast<VkQueue>(graphics.queue);
 		info.DescriptorPoolSize           = IMGUI_IMPL_VULKAN_MINIMUM_SAMPLED_IMAGE_POOL_SIZE;
 		info.MinImageCount                = image_count;
-		info.ImageCount                   = image_count;
+		// One set of vertex buffers per draw of the overlay that the card may still read. With NVIDIA's frame
+		// generation it is drawn twice a frame (into the picture and into the UI layer).
+		info.ImageCount                   = image_count * 2;
 		info.UseDynamicRendering          = true;
 		info.PipelineInfoMain.MSAASamples = VK_SAMPLE_COUNT_1_BIT;
 		info.PipelineInfoMain.PipelineRenderingCreateInfo.sType =
@@ -1329,6 +1529,141 @@ struct SystemOverlay::Impl {
 		ImGui::PopStyleVar(2);
 		if (accepted) {
 			SystemDialog::HostClose(snapshot.generation);
+		}
+	}
+
+	// Bottom right, in every frame, only when PORTHEON runs the engine (CreditSign): who made the engine and where it
+	// is free. One thin line in the outer edge of the picture, which games keep their own displays out of (the
+	// title-safe margin), so it should cover nothing of the game's. It asks CreditSign itself, so it does not depend on
+	// ShowCreditNotice having been called. It then rides along in every screenshot and stream.
+	void DrawPortheonWatermark(vk::Extent2D frame_extent) {
+		if (CreditSign() == nullptr || g_splash_active.load(std::memory_order_acquire)) {
+			return;
+		}
+		static constexpr char TEXT[] = "UFC 6 engine by Womack1127  -  free at github.com/Womack1127/KytyPS5-UFC6";
+		const float scale = std::clamp(static_cast<float>(frame_extent.height) / 1080.0f, 0.65f, 2.0f);
+		const float size  = std::max(12.0f, 14.0f * scale); // still readable in a 720p window
+		const float pad_x = 8.0f * scale;
+		const float pad_y = 4.0f * scale;
+		const float edge  = 4.0f * scale;
+		auto* const font  = ImGui::GetFont();
+		const float width = font->CalcTextSizeA(size, 1.0e30f, 0.0f, TEXT).x;
+		const ImVec2 bottom_right {static_cast<float>(frame_extent.width) - edge,
+		                           static_cast<float>(frame_extent.height) - edge};
+		const ImVec2 top_left {bottom_right.x - width - 2.0f * pad_x, bottom_right.y - size - 2.0f * pad_y};
+		auto* const  draw = ImGui::GetForegroundDrawList();
+		draw->AddRectFilled(top_left, bottom_right, IM_COL32(14, 16, 22, 170), 5.0f * scale);
+		draw->AddText(font, size, {top_left.x + pad_x, top_left.y + pad_y}, IM_COL32(255, 190, 90, 240), TEXT);
+	}
+
+	// The intro card: at the start on every build, and from the menu's Credits row. Where PORTHEON runs the engine its
+	// own notices do the crediting at the start. One notice at a time: it waits for another one that is on screen.
+	void DrawIntroNotice(vk::Extent2D frame_extent, Clock::time_point now) {
+		if (!g_intro_active.load(std::memory_order_acquire) || g_splash_active.load(std::memory_order_acquire)) {
+			return;
+		}
+		auto first = g_intro_first_shown.load(std::memory_order_acquire);
+		if (first == 0) {
+			if (g_credit_notices.load(std::memory_order_acquire) && !g_intro_asked.load(std::memory_order_acquire)) {
+				g_intro_active.store(false, std::memory_order_release);
+				return;
+			}
+			if (CreditNoticeActive() || off_notice != UINT32_MAX) {
+				return;
+			}
+			g_intro_first_shown.compare_exchange_strong(first, now.time_since_epoch().count(),
+			                                            std::memory_order_acq_rel);
+			first = g_intro_first_shown.load(std::memory_order_acquire);
+		}
+		const float age =
+		    std::chrono::duration<float>(now.time_since_epoch() - Clock::duration(first)).count();
+		if (age >= Intro().lifetime) {
+			g_intro_active.store(false, std::memory_order_release);
+			return;
+		}
+		DrawNotice(frame_extent, Intro().title, Intro().text, age, Intro().lifetime);
+	}
+
+	void DrawCreditNotice(vk::Extent2D frame_extent, Clock::time_point now) {
+		float             age    = 0.0f;
+		const auto* const notice = CurrentCreditNotice(now, &age);
+		if (notice == nullptr || g_splash_active.load(std::memory_order_acquire)) {
+			return;
+		}
+		if (Clock::duration::rep first = 0; age <= 0.0f && notice->after == 0.0f) {
+			g_credit_first_shown.compare_exchange_strong(first, now.time_since_epoch().count(), std::memory_order_acq_rel);
+		}
+		if (age >= notice->lifetime) {
+			g_credit_done.fetch_add(1, std::memory_order_acq_rel);
+			return;
+		}
+		DrawNotice(frame_extent, notice->title, notice->text, age, notice->lifetime);
+	}
+
+	void DrawOffNotice(vk::Extent2D frame_extent, Clock::time_point now) {
+		const uint32_t waiting = g_off_notices.load(std::memory_order_acquire);
+		if (waiting == 0 || CreditNoticeActive() || g_splash_active.load(std::memory_order_acquire)) {
+			return;
+		}
+		if (off_notice == UINT32_MAX && g_intro_active.load(std::memory_order_acquire) &&
+		    g_intro_first_shown.load(std::memory_order_acquire) != 0) {
+			return; // the intro card is on screen
+		}
+		if (off_notice >= OFF_NOTICES.size() || (waiting & (1u << off_notice)) == 0) {
+			off_notice = static_cast<uint32_t>(std::countr_zero(waiting));
+			off_since  = now;
+		}
+		const float age = std::chrono::duration<float>(now - off_since).count();
+		if (age >= OFF_LIFETIME) {
+			g_off_notices.fetch_and(~(1u << off_notice), std::memory_order_acq_rel);
+			off_notice = UINT32_MAX;
+			return;
+		}
+		DrawNotice(frame_extent, OFF_NOTICES[off_notice].title, OFF_NOTICES[off_notice].text, age, OFF_LIFETIME);
+	}
+
+	uint32_t          off_notice = UINT32_MAX; // the one on screen
+	Clock::time_point off_since {};
+
+	// Low in the middle, away from the corners other overlays use.
+	void DrawNotice(vk::Extent2D frame_extent, const std::string& title, const std::string& text, float age,
+	                const float LIFETIME) {
+		const float scale = std::clamp(std::min(static_cast<float>(frame_extent.width) / 1920.0f,
+		                                        static_cast<float>(frame_extent.height) / 1080.0f),
+		                               0.65f, 2.0f);
+		const float width = std::max(0.0f, std::min(760.0f * scale, static_cast<float>(frame_extent.width) - 32.0f));
+		const float pad         = 20.0f * scale;
+		const float title_size  = 26.0f * scale;
+		const float text_size   = 20.0f * scale;
+		const auto  title_lines = WrapTrophyTitle(title, title_size, width - 2.0f * pad);
+		const auto  text_lines  = WrapTrophyTitle(text, text_size, width - 2.0f * pad);
+		const float title_step  = 32.0f * scale;
+		const float text_step   = 27.0f * scale;
+		const float gap         = 6.0f * scale;
+		const float height = 2.0f * pad + title_step * static_cast<float>(title_lines.size()) + gap +
+		                     text_step * static_cast<float>(text_lines.size());
+		const float alpha = std::min(std::clamp(age / 0.3f, 0.0f, 1.0f), std::clamp((LIFETIME - age) / 0.6f, 0.0f, 1.0f));
+		const auto  fade  = [alpha](int r, int g, int b, int a) {
+            return IM_COL32(r, g, b, static_cast<int>(static_cast<float>(a) * alpha));
+		};
+		const ImVec2 top_left {(static_cast<float>(frame_extent.width) - width) * 0.5f,
+		                       static_cast<float>(frame_extent.height) - height - 72.0f * scale};
+		const ImVec2 bottom_right {top_left.x + width, top_left.y + height};
+		auto* const  draw = ImGui::GetForegroundDrawList();
+		auto* const  font = ImGui::GetFont();
+		draw->AddRectFilled(top_left, bottom_right, fade(24, 26, 32, 235), 14.0f * scale);
+		draw->AddRect(top_left, bottom_right, fade(255, 255, 255, 28), 14.0f * scale, ImDrawFlags_RoundCornersAll, 1.0f);
+		float      y    = top_left.y + pad;
+		const auto line = [&](std::string_view words, float size, float step, ImU32 color) {
+			draw->AddText(font, size, {top_left.x + pad, y}, color, words.data(), words.data() + words.size());
+			y += step;
+		};
+		for (const auto words: title_lines) {
+			line(words, title_size, title_step, fade(255, 255, 255, 255));
+		}
+		y += gap;
+		for (const auto words: text_lines) {
+			line(words, text_size, text_step, fade(205, 210, 220, 255));
 		}
 	}
 
@@ -1665,8 +2000,9 @@ struct SystemOverlay::Impl {
 		const bool      hud     = g_hud.active.load(std::memory_order_relaxed);
 		const auto      now     = Clock::now();
 		const bool      trophy  = g_trophy_notification_active.load(std::memory_order_acquire);
-		if (!visible && !hud && !trophy && !g_splash_active.load(std::memory_order_acquire) &&
-		    !PerformanceOverlayEnabled() && !DebugMenuOpen()) {
+		if (!visible && !hud && !trophy && !NoticeActive() &&
+		    !g_splash_active.load(std::memory_order_acquire) &&
+		    !PerformanceOverlayEnabled() && !DebugMenuOpen() && !MenuButtonVisible()) {
 			return false;
 		}
 		const auto prepared_session = snapshot.session;
@@ -1711,6 +2047,10 @@ struct SystemOverlay::Impl {
 		} else {
 			DrawIme(snapshot.ime, frame_extent);
 		}
+		DrawIntroNotice(frame_extent, now);
+		DrawCreditNotice(frame_extent, now);
+		DrawOffNotice(frame_extent, now);
+		DrawPortheonWatermark(frame_extent);
 		DrawTrophyNotification(frame_extent, now, performance_bottom);
 		ImGui::Render();
 		extent = frame_extent;

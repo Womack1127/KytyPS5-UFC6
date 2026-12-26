@@ -1,3 +1,6 @@
+# KytyPS5-UFC6: https://github.com/Womack1127/KytyPS5-UFC6
+# Copyright (C) 2026 Womack1127. License: GPL-2.0, see LICENSE. This notice has to stay.
+
 r"""Builds the PS5 Pro (PSSR -> DLSS) game patch from the base one.
 
   python make_pro_patch.py <base patch.json> <out.json> <ultraperf|perf|balanced|quality|dlaa>

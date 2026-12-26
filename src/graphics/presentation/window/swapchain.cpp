@@ -1,3 +1,7 @@
+// Changed in 2026 for KytyPS5-UFC6: https://github.com/Womack1127/KytyPS5-UFC6
+// Changes: Copyright (C) 2026 Womack1127, except where a comment or NOTICE.md names someone else.
+// License: this file's own (GPL-2.0, see LICENSE). This notice has to stay.
+
 #include "graphics/host_gpu/renderer/forkJoin.h"
 #include "common/assert.h"
 #include "common/common.h"
@@ -17,6 +21,7 @@
 #include <SDL3/SDL.h>
 
 #include "graphics/host_gpu/renderer/drainStats.h"
+#include "graphics/host_gpu/renderer/antiLag.h"
 #include "graphics/host_gpu/renderer/dlssg.h"
 #include "graphics/host_gpu/renderer/frameGen.h"
 #include "graphics/host_gpu/renderer/render.h"
@@ -32,6 +37,7 @@
 #include <array>
 #include <atomic>
 #include <bit>
+#include <chrono>
 #include <cinttypes>
 #include <cstdio>
 #include <cstring>
@@ -58,6 +64,7 @@ struct Presenter::Frame {
 	bool          busy         = false;
 	bool          hdr          = false;
 	bool          blank        = false;
+	uint64_t      capture_id   = 0; // FrameGen::EndFrame(): the motion data that goes with it
 
 	void Configure(GraphicContext& graphics, vk::Extent2D extent, vk::Format format);
 	void Transit(vk::CommandBuffer command, vk::ImageLayout layout, vk::AccessFlags2 access);
@@ -738,7 +745,7 @@ public:
 	[[nodiscard]] bool   PrepareSystemOverlay();
 	void     RecordPresentCommands(CommandBuffer& command, Presenter::Frame* source,
 	                               const Presenter::Layer& overlay, bool draw_system_overlay,
-	                               bool capture_shot = false);
+	                               bool capture_shot, bool new_frame);
 	void     SaveCapturedShot(const std::string& path);
 	uint64_t Submit(CommandScheduler& scheduler);
 	[[nodiscard]] Status Present(bool new_frame = true);
@@ -756,6 +763,7 @@ public:
 
 private:
 	vk::SurfaceFormatKHR SelectFormat();
+	[[nodiscard]] bool SuboptimalNeedsRecreate();
 	void Destroy();
 	void DrawOverlay(vk::CommandBuffer command, const Presenter::Layer& layer, vk::Rect2D target,
 	                 vk::ImageView target_view, vk::AttachmentLoadOp load_op);
@@ -797,6 +805,7 @@ private:
 	vk::Rect2D                     m_fg_target_rect {};
 	uint32_t                       m_image_index         = static_cast<uint32_t>(-1);
 	uint32_t                       m_frame_index         = 0;
+	std::chrono::steady_clock::time_point m_last_suboptimal {};
 };
 
 struct Presenter::Impl {
@@ -958,7 +967,8 @@ void Swapchain::Create() {
 	create_info.imageUsage =
 	    vk::ImageUsageFlagBits::eColorAttachment | vk::ImageUsageFlagBits::eTransferDst;
 	m_transfer_src = false;
-	if (AbShotsEnabled() &&
+	// The second for UiKeep, which reads the finished picture back from the screen's image.
+	if ((AbShotsEnabled() || ((FrameGen::Active() || Dlssg::FrameGenActive()) && UiKeep::Enabled())) &&
 	    static_cast<bool>(surface.capabilities.supportedUsageFlags &
 	                      vk::ImageUsageFlagBits::eTransferSrc)) {
 		create_info.imageUsage |= vk::ImageUsageFlagBits::eTransferSrc;
@@ -969,9 +979,11 @@ void Swapchain::Create() {
 	create_info.compositeAlpha   = composite;
 	switch (Config::GetPresentMode()) {
 		case Config::PresentMode::Mailbox:
-			// Tears on AMD's proprietary driver (RX 6700 XT, 26.11.2, player report), where Fifo does not.
-			create_info.presentMode = Portability::IsAmdProprietary() ? vk::PresentModeKHR::eFifo
-			                                                          : vk::PresentModeKHR::eMailbox;
+			// Tears on AMD's proprietary driver (RX 6700 XT, 26.11.2, player report), where Fifo does not. Its newer
+			// versions have a mode that does the same without tearing (vulkanWindow.cpp, LatestReadyExtension).
+			create_info.presentMode = graphics.fifo_latest_ready_enabled ? vk::PresentModeKHR::eFifoLatestReady
+			                          : Portability::IsAmdProprietary()  ? vk::PresentModeKHR::eFifo
+			                                                             : vk::PresentModeKHR::eMailbox;
 			break;
 		case Config::PresentMode::Immediate:
 			create_info.presentMode = vk::PresentModeKHR::eImmediate;
@@ -990,6 +1002,7 @@ void Swapchain::Create() {
 	}
 	std::printf("present mode: %s (offered:%s)\n", vk::to_string(create_info.presentMode).c_str(), offered.c_str());
 	std::fflush(stdout);
+	PerformanceOverlaySetPresentMode(create_info.presentMode);
 	create_info.clipped = VK_TRUE;
 	m_fg_active          = false;
 	m_dlssg_active       = false;
@@ -1008,6 +1021,9 @@ void Swapchain::Create() {
 		}
 		m_fg_active = FrameGen::CreateSwapchain(create_info, m_hdr_active, display_refresh_hz,
 		                                        m_handle, m_images);
+		if (!m_fg_active) {
+			ShowOffNotice(SwitchedOff::FrameGeneration);
+		}
 	}
 	if (!m_fg_active && !m_dlssg_active) {
 		RequireVulkanSuccess(graphics.device.createSwapchainKHR(&create_info, nullptr, &m_handle),
@@ -1119,6 +1135,7 @@ void Swapchain::Destroy() {
 			graphics.device.destroySwapchainKHR(m_handle, nullptr);
 		}
 	}
+	UiKeep::Release();
 	// After FrameGen::DestroySwapchain, which waits for AMD's presents on their own queue: they read
 	// this UI image (1.3.5, AMD frame-generation crash, hole 2: it was freed before that wait).
 	ReleaseFgUiImage();
@@ -1162,6 +1179,26 @@ bool Swapchain::NeedsResize() const {
 	       m_window_extent.height != m_window.graphic_ctx.screen_height;
 }
 
+// "Suboptimal" still shows the picture. A rebuild (a visible hitch) helps when the window changed size, or
+// when something else changed once (HDR, the screen). Some drivers keep answering it after the rebuild:
+// rebuilding on every frame would then stutter for good, so repeated answers for the same size are left alone.
+bool Swapchain::SuboptimalNeedsRecreate() {
+	vk::SurfaceCapabilitiesKHR capabilities {};
+	if (m_window.graphic_ctx.physical_device.getSurfaceCapabilitiesKHR(
+	        m_window.surface, &capabilities) != vk::Result::eSuccess) {
+		return true;
+	}
+	const auto now    = std::chrono::steady_clock::now();
+	const bool repeat = m_last_suboptimal != std::chrono::steady_clock::time_point {} &&
+	                    now - m_last_suboptimal < std::chrono::seconds(5);
+	m_last_suboptimal = now;
+	if (capabilities.currentExtent.width != std::numeric_limits<uint32_t>::max() &&
+	    capabilities.currentExtent != m_extent) {
+		return true;
+	}
+	return !repeat;
+}
+
 Swapchain::Status Swapchain::AcquireNextImage(CommandScheduler& scheduler) {
 	EXIT_IF(m_handle == nullptr || m_frame_index >= m_image_acquired.size());
 	// Repeated frames can wrap the semaphore ring without acquiring a new source frame.
@@ -1184,8 +1221,11 @@ Swapchain::Status Swapchain::AcquireNextImage(CommandScheduler& scheduler) {
 			LOGF("vkAcquireNextImageKHR returned vk::Result::eNotReady\n");
 			return Status::Recreate;
 		case vk::Result::eSuboptimalKHR:
-			LOGF("vkAcquireNextImageKHR returned vk::Result::eSuboptimalKHR\n");
-			return Status::Recreate;
+			if (SuboptimalNeedsRecreate()) {
+				LOGF("vkAcquireNextImageKHR returned vk::Result::eSuboptimalKHR\n");
+				return Status::Recreate;
+			}
+			break;
 		case vk::Result::eErrorOutOfDateKHR:
 			LOGF("vkAcquireNextImageKHR returned vk::Result::eErrorOutOfDateKHR\n");
 			return Status::Recreate;
@@ -1430,14 +1470,21 @@ void Swapchain::SaveCapturedShot(const std::string& path) {
 
 void Swapchain::RecordPresentCommands(CommandBuffer& command, Presenter::Frame* source,
                                       const Presenter::Layer& overlay, bool draw_system_overlay,
-                                      bool capture_shot) {
+                                      bool capture_shot, bool new_frame) {
 	EXIT_IF(m_image_index >= m_images.size());
 	auto       vk_command      = command.Handle();
 	// The overlays bind their own graphics pipelines and dynamic state.
 	command.InvalidateGraphicsState();
 	const bool draw_overlay      = overlay.frame != nullptr;
 	const bool draw_attachment   = draw_overlay || draw_system_overlay;
-	const bool fg_separate_ui    = (m_fg_active || m_dlssg_active) && draw_attachment && EnsureFgUiImage();
+	const bool fg_separate_ui    = ((m_fg_active && FrameGen::SeparateOverlay()) || m_dlssg_active) &&
+	                            draw_attachment && EnsureFgUiImage();
+	// AMD's frame generation swapchain hands out images of its own, not the screen's: they go to it to be read
+	// by shaders (gpuopen.com, FfxSwapchainReplacementFunctions: queuePresentKHR), never in the present layout.
+	const auto present_layout =
+	    m_fg_active ? vk::ImageLayout::eShaderReadOnlyOptimal : vk::ImageLayout::ePresentSrcKHR;
+	const auto present_access = m_fg_active ? vk::AccessFlagBits::eShaderRead | vk::AccessFlagBits::eTransferRead
+	                                        : vk::AccessFlags {vk::AccessFlagBits::eMemoryRead};
 	// AMD FG composites uiResource onto both real and generated frames; NVIDIA DLSS-G expects the
 	// real swapchain backbuffer to carry the final composited UI while also receiving the UI
 	// Color&Alpha tag for generated frames (ProgrammingGuideDLSS_G.md:268-269). The optional
@@ -1464,6 +1511,9 @@ void Swapchain::RecordPresentCommands(CommandBuffer& command, Presenter::Frame* 
 		    {overlay.frame->image.extent.width, overlay.frame->image.extent.height}, m_extent);
 	}
 	m_fg_target_rect          = target;
+	if (m_fg_active) {
+		FrameGen::PrepareShown(vk_command, source != nullptr ? source->capture_id : 0, target, new_frame);
+	}
 	const bool   bars         = target.offset.x != 0 || target.offset.y != 0;
 	// One log line per change of the shown rectangle (window resized, frame size changed).
 	static vk::Rect2D   logged_target {};
@@ -1581,19 +1631,52 @@ void Swapchain::RecordPresentCommands(CommandBuffer& command, Presenter::Frame* 
 		                           &black, 1, &to_transfer.subresourceRange);
 	}
 
+	auto picture_stage  = write_stage;
+	auto picture_access = filtered ? vk::AccessFlagBits::eColorAttachmentWrite : vk::AccessFlagBits::eTransferWrite;
+	auto picture_layout = to_transfer.newLayout;
+	// The menus and the HUD stay out of the frame that frame generation makes next (uiKeep.h). They are looked for
+	// in the screen's image, which is in eTransferSrcOptimal afterwards.
+	const bool keep_ui = (m_fg_active || (m_dlssg_active && Dlssg::FrameGenActive())) && new_frame;
+	const auto motion  = keep_ui && source != nullptr && m_transfer_src && UiKeep::Enabled()
+	                         ? FrameGen::ShownMotion(source->capture_id)
+	                         : UiKeep::Motion {};
+	if (keep_ui && motion.view == nullptr) {
+		UiKeep::Forget();
+	}
+	const auto find_ui = [&](vk::PipelineStageFlags stage, vk::AccessFlags access, vk::ImageLayout layout) {
+		vk::ImageMemoryBarrier to_read = to_transfer;
+		to_read.srcAccessMask          = access;
+		to_read.dstAccessMask          = vk::AccessFlagBits::eTransferRead;
+		to_read.oldLayout              = layout;
+		to_read.newLayout              = vk::ImageLayout::eTransferSrcOptimal;
+		DrainStats::NoteBarrier("present swapchain", stage, vk::PipelineStageFlagBits::eTransfer);
+		vk_command.pipelineBarrier(stage, vk::PipelineStageFlagBits::eTransfer, vk::DependencyFlags {}, 0, nullptr, 0,
+		                           nullptr, 1, &to_read);
+		return UiKeep::Find(m_window.graphic_ctx, vk_command, m_images[m_image_index], m_format, m_extent, target,
+		                    motion);
+	};
+	// NVIDIA's code gets our own overlays by themselves, so there the game's picture is searched before they come
+	// over it. For AMD they are part of the picture, and it is searched at the end.
+	bool ui_layer = false;
+	if (m_dlssg_active && motion.view != nullptr) {
+		ui_layer       = find_ui(picture_stage, picture_access, picture_layout) && EnsureFgUiImage();
+		picture_stage  = vk::PipelineStageFlagBits::eTransfer;
+		picture_access = vk::AccessFlagBits::eTransferRead;
+		picture_layout = vk::ImageLayout::eTransferSrcOptimal;
+	}
+
 	vk::ImageMemoryBarrier to_present {};
 	to_present.sType               = vk::StructureType::eImageMemoryBarrier;
-	to_present.srcAccessMask =
-	    filtered ? vk::AccessFlagBits::eColorAttachmentWrite : vk::AccessFlagBits::eTransferWrite;
+	to_present.srcAccessMask       = picture_access;
 	to_present.dstAccessMask =
 	    draw_on_swapchain
 	        ? (vk::AccessFlagBits::eColorAttachmentRead | vk::AccessFlagBits::eColorAttachmentWrite)
-	        : (do_capture ? vk::AccessFlagBits::eTransferRead : vk::AccessFlagBits::eMemoryRead);
-	to_present.oldLayout = to_transfer.newLayout;
+	        : (do_capture ? vk::AccessFlags {vk::AccessFlagBits::eTransferRead} : present_access);
+	to_present.oldLayout = picture_layout;
 	to_present.newLayout =
 	    draw_on_swapchain
 	        ? vk::ImageLayout::eColorAttachmentOptimal
-	        : (do_capture ? vk::ImageLayout::eTransferSrcOptimal : vk::ImageLayout::ePresentSrcKHR);
+	        : (do_capture ? vk::ImageLayout::eTransferSrcOptimal : present_layout);
 	to_present.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
 	to_present.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
 	to_present.image               = m_images[m_image_index];
@@ -1607,8 +1690,8 @@ void Swapchain::RecordPresentCommands(CommandBuffer& command, Presenter::Frame* 
 	        ? vk::PipelineStageFlagBits::eColorAttachmentOutput
 	        : (do_capture ? vk::PipelineStageFlagBits::eTransfer
 	                      : vk::PipelineStageFlagBits::eAllCommands);
-	DrainStats::NoteBarrier("present swapchain", write_stage, next_stage);
-	vk_command.pipelineBarrier(write_stage, next_stage, vk::DependencyFlagBits::eByRegion, 0,
+	DrainStats::NoteBarrier("present swapchain", picture_stage, next_stage);
+	vk_command.pipelineBarrier(picture_stage, next_stage, vk::DependencyFlagBits::eByRegion, 0,
 	                           nullptr, 0, nullptr, 1, &to_present);
 	if (draw_on_swapchain) {
 		if (draw_overlay) {
@@ -1630,10 +1713,10 @@ void Swapchain::RecordPresentCommands(CommandBuffer& command, Presenter::Frame* 
 		}
 		to_present.srcAccessMask = vk::AccessFlagBits::eColorAttachmentWrite;
 		to_present.dstAccessMask =
-		    do_capture ? vk::AccessFlagBits::eTransferRead : vk::AccessFlagBits::eMemoryRead;
+		    do_capture ? vk::AccessFlags {vk::AccessFlagBits::eTransferRead} : present_access;
 		to_present.oldLayout = vk::ImageLayout::eColorAttachmentOptimal;
 		to_present.newLayout =
-		    do_capture ? vk::ImageLayout::eTransferSrcOptimal : vk::ImageLayout::ePresentSrcKHR;
+		    do_capture ? vk::ImageLayout::eTransferSrcOptimal : present_layout;
 		const auto post_draw_stage =
 		    do_capture ? vk::PipelineStageFlagBits::eTransfer
 		               : vk::PipelineStageFlagBits::eAllCommands;
@@ -1646,8 +1729,8 @@ void Swapchain::RecordPresentCommands(CommandBuffer& command, Presenter::Frame* 
 	// When FSR 3.1 Frame Generation is active, composite VideoOut overlay (layers[1]) and
 	// SystemOverlay into a dedicated premultiplied-alpha UI texture cleared to {0,0,0,0},
 	// then pass it to AMD's swapchain via RegisterUiResourceVK so overlays stay sharp on both
-	// real and generated frames.
-	if (fg_separate_ui) {
+	// real and generated frames. For NVIDIA the game's own menus and HUD come first in it (ui_layer).
+	if (fg_separate_ui || ui_layer) {
 		vk::ImageMemoryBarrier ui_barrier {};
 		ui_barrier.sType                           = vk::StructureType::eImageMemoryBarrier;
 		ui_barrier.srcQueueFamilyIndex             = VK_QUEUE_FAMILY_IGNORED;
@@ -1658,7 +1741,36 @@ void Swapchain::RecordPresentCommands(CommandBuffer& command, Presenter::Frame* 
 		ui_barrier.subresourceRange.levelCount     = 1;
 		ui_barrier.subresourceRange.baseArrayLayer = 0;
 		ui_barrier.subresourceRange.layerCount     = 1;
-		if (draw_overlay) {
+		if (ui_layer) {
+			ui_barrier.srcAccessMask = {};
+			ui_barrier.dstAccessMask = vk::AccessFlagBits::eColorAttachmentWrite;
+			ui_barrier.oldLayout     = vk::ImageLayout::eUndefined;
+			ui_barrier.newLayout     = vk::ImageLayout::eColorAttachmentOptimal;
+			vk_command.pipelineBarrier(vk::PipelineStageFlagBits::eTopOfPipe,
+			                           vk::PipelineStageFlagBits::eColorAttachmentOutput, {}, 0, nullptr, 0, nullptr,
+			                           1, &ui_barrier);
+			ui_layer = UiKeep::Layer(vk_command, m_fg_ui_view, m_format);
+		}
+		if (ui_layer) {
+			const auto over = [&] {
+				ui_barrier.srcAccessMask = vk::AccessFlagBits::eColorAttachmentWrite;
+				ui_barrier.dstAccessMask =
+				    vk::AccessFlagBits::eColorAttachmentRead | vk::AccessFlagBits::eColorAttachmentWrite;
+				ui_barrier.oldLayout = vk::ImageLayout::eColorAttachmentOptimal;
+				ui_barrier.newLayout = vk::ImageLayout::eColorAttachmentOptimal;
+				vk_command.pipelineBarrier(vk::PipelineStageFlagBits::eColorAttachmentOutput,
+				                           vk::PipelineStageFlagBits::eColorAttachmentOutput,
+				                           vk::DependencyFlagBits::eByRegion, 0, nullptr, 0, nullptr, 1, &ui_barrier);
+			};
+			if (draw_overlay) {
+				over();
+				DrawOverlay(vk_command, overlay, target, m_fg_ui_view, vk::AttachmentLoadOp::eLoad);
+			}
+			if (draw_system_overlay) {
+				over();
+				m_system_overlay->Record(vk_command, m_fg_ui_view);
+			}
+		} else if (draw_overlay) {
 			ui_barrier.srcAccessMask = {};
 			ui_barrier.dstAccessMask = vk::AccessFlagBits::eColorAttachmentWrite;
 			ui_barrier.oldLayout     = vk::ImageLayout::eUndefined;
@@ -1723,9 +1835,9 @@ void Swapchain::RecordPresentCommands(CommandBuffer& command, Presenter::Frame* 
 		                             vk::ImageLayout::eTransferSrcOptimal, m_shot_buffer, 1,
 		                             &region);
 		to_present.srcAccessMask = vk::AccessFlagBits::eTransferRead;
-		to_present.dstAccessMask = vk::AccessFlagBits::eMemoryRead;
+		to_present.dstAccessMask = present_access;
 		to_present.oldLayout     = vk::ImageLayout::eTransferSrcOptimal;
-		to_present.newLayout     = vk::ImageLayout::ePresentSrcKHR;
+		to_present.newLayout     = present_layout;
 		vk::BufferMemoryBarrier host_barrier {};
 		host_barrier.srcAccessMask       = vk::AccessFlagBits::eTransferWrite;
 		host_barrier.dstAccessMask       = vk::AccessFlagBits::eHostRead;
@@ -1737,6 +1849,16 @@ void Swapchain::RecordPresentCommands(CommandBuffer& command, Presenter::Frame* 
 		    vk::PipelineStageFlagBits::eTransfer,
 		    vk::PipelineStageFlagBits::eAllCommands | vk::PipelineStageFlagBits::eHost, {}, 0,
 		    nullptr, 1, &host_barrier, 1, &to_present);
+	}
+	if (m_fg_active && motion.view != nullptr) {
+		(void)find_ui(vk::PipelineStageFlagBits::eAllCommands, vk::AccessFlagBits::eMemoryWrite, present_layout);
+		vk::ImageMemoryBarrier back = to_transfer;
+		back.srcAccessMask          = {};
+		back.dstAccessMask          = present_access;
+		back.oldLayout              = vk::ImageLayout::eTransferSrcOptimal;
+		back.newLayout              = present_layout;
+		vk_command.pipelineBarrier(vk::PipelineStageFlagBits::eTransfer, vk::PipelineStageFlagBits::eAllCommands,
+		                           vk::DependencyFlags {}, 0, nullptr, 0, nullptr, 1, &back);
 	}
 }
 
@@ -1797,7 +1919,7 @@ Swapchain::Status Swapchain::Present(bool new_frame) {
 			ui_image.height = m_fg_ui_image.extent.height;
 			ui_ptr          = &ui_image;
 		}
-		result = FrameGen::Present(m_handle, m_image_index, ready, m_fg_target_rect, ui_ptr, new_frame);
+		result = FrameGen::Present(m_handle, m_image_index, ready, ui_ptr, new_frame);
 	} else {
 		vk::PresentInfoKHR present {};
 		present.sType              = vk::StructureType::ePresentInfoKHR;
@@ -1809,6 +1931,7 @@ Swapchain::Status Swapchain::Present(bool new_frame) {
 		DrainStats::ReasonScope reason(DrainStats::Reason::PresentFrame);
 		DrainStats::WaitTimer   held(DrainStats::Kind::Submit);
 		auto& graphics = m_window.graphic_ctx;
+		AntiLag::MarkPresent();
 		Common::LockGuard       lock(graphics.present_queue ? graphics.present_queue_mutex
 		                                                    : graphics.queue_mutex);
 		DrainStats::TraceQueue("present", m_image_index);
@@ -1818,8 +1941,11 @@ Swapchain::Status Swapchain::Present(bool new_frame) {
 	switch (result) {
 		case vk::Result::eSuccess: break;
 		case vk::Result::eSuboptimalKHR:
-			LOGF("vkQueuePresentKHR returned vk::Result::eSuboptimalKHR\n");
-			return Status::Recreate;
+			if (SuboptimalNeedsRecreate()) {
+				LOGF("vkQueuePresentKHR returned vk::Result::eSuboptimalKHR\n");
+				return Status::Recreate;
+			}
+			break;
 		case vk::Result::eErrorOutOfDateKHR:
 			LOGF("vkQueuePresentKHR returned vk::Result::eErrorOutOfDateKHR\n");
 			return Status::Recreate;
@@ -1848,6 +1974,7 @@ Presenter::Frame& Presenter::PrepareFrame(CommandBuffer& buffer, const ImageInfo
 	auto* frame = m_impl->frames.Acquire({info.extent.width, info.extent.height}, frame_format);
 	frame->hdr   = hdr;
 	frame->blank = false;
+	frame->capture_id = FrameGen::EndFrame();
 	// (Counted while it waits and holds: KYTY_FORK_DRAWS opens no window meanwhile.)
 	const RenderLockWaiter render_lock_waiter;
 	Common::LockGuard render_lock(m_impl->renderer.GetMutex());
@@ -1868,6 +1995,7 @@ Presenter::Frame& Presenter::PrepareBlankFrame(uint32_t width, uint32_t height, 
 	auto*             frame  = m_impl->frames.Acquire({width, height}, format);
 	frame->hdr   = false;
 	frame->blank = true;
+	frame->capture_id = 0;
 	// (Counted while it waits and holds: KYTY_FORK_DRAWS opens no window meanwhile.)
 	const RenderLockWaiter render_lock_waiter;
 	Common::LockGuard render_lock(m_impl->renderer.GetMutex());
@@ -2009,10 +2137,10 @@ void Presenter::Impl::Present(bool new_frame) {
 			Common::LockGuard render_lock(renderer.GetMutex());
 			auto&             command = present_scheduler.BeginCommand();
 			const bool        draw_system_overlay =
-			    (overlay_visual.active || PerformanceOverlayEnabled() || DebugMenuOpen()) &&
+			    (overlay_visual.active || PerformanceOverlayEnabled() || DebugMenuOpen() || MenuButtonVisible()) &&
 			    swapchain.PrepareSystemOverlay();
 			swapchain.RecordPresentCommands(command, layers[0].frame, layers[1],
-			                                draw_system_overlay, capture_shot);
+			                                draw_system_overlay, capture_shot, new_frame);
 			const auto tick = swapchain.Submit(present_scheduler);
 			shot_tick       = tick;
 			for (const auto& layer: layers) {

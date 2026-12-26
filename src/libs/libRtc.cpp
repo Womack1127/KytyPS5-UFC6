@@ -1,3 +1,7 @@
+// Changed in 2026 for KytyPS5-UFC6: https://github.com/Womack1127/KytyPS5-UFC6
+// Changes: Copyright (C) 2026 Womack1127, except where a comment or NOTICE.md names someone else.
+// License: this file's own (GPL-2.0, see LICENSE). This notice has to stay.
+
 #include "common/abi.h"
 #include "common/dateTime.h"
 #include "libs/errno.h"
@@ -17,7 +21,6 @@ LIB_VERSION("Rtc", 1, "Rtc", 1, 1);
 
 namespace Rtc {
 
-constexpr int RTC_ERROR_DATETIME_UNINITIALIZED = 0x7ffef9fe;
 constexpr int RTC_ERROR_INVALID_POINTER        = -2135621630; /* 0x80B50002 */
 constexpr int RTC_ERROR_INVALID_VALUE          = -2135621629; /* 0x80B50003 */
 constexpr int RTC_ERROR_INVALID_YEAR           = -2135621624; /* 0x80B50008 */
@@ -134,7 +137,7 @@ static int KYTY_SYSV_ABI RtcGetCurrentClockLocalTime(RtcDateTime* time) {
 	PRINT_NAME();
 
 	if (time == nullptr) {
-		return RTC_ERROR_DATETIME_UNINITIALIZED;
+		return RTC_ERROR_INVALID_POINTER;
 	}
 
 	const auto now  = Common::DateTime::FromSystem();
@@ -245,7 +248,7 @@ static int KYTY_SYSV_ABI RtcGetCurrentTick(RtcTick* tick) {
 	PRINT_NAME();
 
 	if (tick == nullptr) {
-		return RTC_ERROR_DATETIME_UNINITIALIZED;
+		return RTC_ERROR_INVALID_POINTER;
 	}
 
 	const auto now_us =
@@ -267,15 +270,11 @@ static int KYTY_SYSV_ABI RtcGetCurrentClock(RtcDateTime* time, int time_zone_min
 	PRINT_NAME();
 
 	if (time == nullptr) {
-		return RTC_ERROR_DATETIME_UNINITIALIZED;
+		return RTC_ERROR_INVALID_POINTER;
 	}
 
 	RtcTick tick {};
-	auto    ret = RtcGetCurrentTick(&tick);
-	if (ret != OK) {
-		return ret;
-	}
-
+	RtcGetCurrentTick(&tick);
 	tick.tick += static_cast<int64_t>(time_zone_minutes) * 60000000ll;
 
 	return RtcSetTick(time, &tick);
@@ -317,10 +316,7 @@ static int KYTY_SYSV_ABI RtcFormatRFC3339(char* date_time, const RtcTick* utc,
 
 	RtcTick tick {};
 	if (utc == nullptr) {
-		auto ret = RtcGetCurrentTick(&tick);
-		if (ret != OK) {
-			return ret;
-		}
+		RtcGetCurrentTick(&tick);
 	} else {
 		tick = *utc;
 	}

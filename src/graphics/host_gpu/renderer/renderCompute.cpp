@@ -1,3 +1,7 @@
+// Changed in 2026 for KytyPS5-UFC6: https://github.com/Womack1127/KytyPS5-UFC6
+// Changes: Copyright (C) 2026 Womack1127, except where a comment or NOTICE.md names someone else.
+// License: this file's own (GPL-2.0, see LICENSE). This notice has to stay.
+
 #include "common/assert.h"
 #include "common/common.h"
 #include "common/debugCounters.h"
@@ -3238,6 +3242,36 @@ bool RenderExecutor::DispatchDirect(uint64_t submit_id, CommandBuffer& buffer,
 				bound.push_back(b.image_id);
 			}
 			m_context.GetTextureCache().DebugDumpListedNow(bound);
+		}
+	}
+	// KYTY_DEBUG_CS_PICTURES=<hash>[:<n>] (issue #43: a card on which the last compute step of the frame writes one
+	// diagonal line): at that compute shader's n-th dispatch (default 300, some seconds after it first runs) the
+	// images it had bound are saved once as PNG files in _Pictures: what went into the step and what came out.
+	// A player can attach them to a report like any picture; the log lists them (cs-pictures:).
+	struct CsPictures {
+		uint64_t hash = 0;
+		uint32_t nth  = 300;
+	};
+	static const CsPictures cs_pictures = [] {
+		CsPictures  result;
+		const char* text = KYTY_GETENV("KYTY_DEBUG_CS_PICTURES");
+		if (text != nullptr && *text != '\0') {
+			char* end   = nullptr;
+			result.hash = std::strtoull(text, &end, 16);
+			if (end != nullptr && *end == ':') {
+				result.nth = std::max<uint32_t>(static_cast<uint32_t>(std::strtoul(end + 1, nullptr, 10)), 1u);
+			}
+		}
+		return result;
+	}();
+	if (cs_pictures.hash != 0 && input_info.stage.program->shader_hash == cs_pictures.hash) [[unlikely]] {
+		static std::atomic<uint32_t> dispatches {0};
+		if (dispatches.fetch_add(1, std::memory_order_relaxed) + 1 == cs_pictures.nth) {
+			std::vector<ImageId> bound;
+			for (const auto& b: bindings.images) {
+				bound.push_back(b.image_id);
+			}
+			m_context.GetTextureCache().DebugSavePictures(bound, cs_pictures.hash);
 		}
 	}
 	ResetBindings();

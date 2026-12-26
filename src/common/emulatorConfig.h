@@ -1,3 +1,8 @@
+// Changed in 2026 for KytyPS5-UFC6: https://github.com/Womack1127/KytyPS5-UFC6
+// Changes: Copyright (C) 2026 Womack1127, except where a comment or NOTICE.md names someone else.
+// License: this file's own (GPL-2.0, see LICENSE). This notice has to stay.
+// Also has code from PORTHEON by XAndromedaXR (GPL-2.0).
+
 #ifndef KYTY_COMMON_EMULATOR_CONFIG_H_
 #define KYTY_COMMON_EMULATOR_CONFIG_H_
 
@@ -126,6 +131,8 @@ struct ConfigOptions {
 	bool red_zone_protection_enabled = false;
 #endif
 	Keymap keymap;
+	// --padmap: which controller button presses which PS5 button (common/padMap.h).
+	Keymap padmap;
 	// Ordinary boots need a non-null argv[0]; --guest-exec supplies the caller's arguments.
 	std::vector<std::string> guest_arguments {""};
 };
@@ -261,6 +268,7 @@ bool RedZoneProtectionEnabled();
 #endif
 
 const Keymap& GetKeymap();
+const Keymap& GetPadmap();
 const std::vector<std::string>& GetGuestArguments();
 
 } // namespace Config

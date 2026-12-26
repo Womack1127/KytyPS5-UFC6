@@ -1,3 +1,7 @@
+// Changed in 2026 for KytyPS5-UFC6: https://github.com/Womack1127/KytyPS5-UFC6
+// Changes: Copyright (C) 2026 Womack1127, except where a comment or NOTICE.md names someone else.
+// License: this file's own (GPL-2.0, see LICENSE). This notice has to stay.
+
 // Include at global scope after ShaderRecompilerComputeTests.cpp's helpers,
 // before main. Requires ShaderPrecompileGpuTests.inc (shaderPrecompile.h).
 //
@@ -145,9 +149,9 @@ SrtPlanShape AnalyzeSrtPlan(const ShaderRecompiler::IR::ResourcePlan &plan) {
     for (uint32_t i = 0; i < source.dword_count; ++i) {
       pending.push_back(source.dwords[i]);
     }
-    if (source.indirect_image) {
-      pending.push_back(source.indirect_image->key_count);
-      pending.push_back(source.indirect_image->selector_mask);
+    if (source.indirect_descriptor) {
+      pending.push_back(source.indirect_descriptor->key_count);
+      pending.push_back(source.indirect_descriptor->selector_mask);
     }
   }
   for (const auto &block : plan.control_flow) {

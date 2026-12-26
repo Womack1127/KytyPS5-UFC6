@@ -1,3 +1,7 @@
+// Changed in 2026 for KytyPS5-UFC6: https://github.com/Womack1127/KytyPS5-UFC6
+// Changes: Copyright (C) 2026 Womack1127, except where a comment or NOTICE.md names someone else.
+// License: this file's own (GPL-2.0, see LICENSE). This notice has to stay.
+
 #include "common/lastWords.h"
 
 #include "common/common.h"
@@ -6,6 +10,7 @@
 
 #include "common/hostSymbols.h"
 #include "common/logging/log.h"
+#include "common/reportTo.h"
 
 #include <algorithm>
 #include <atomic>
@@ -324,6 +329,7 @@ DWORD WINAPI ReporterMain(LPVOID /*parameter*/) {
 		}
 		text += report.final ? "The process ends now (Windows ends it after this report).\n"
 		                     : "First chance: if nothing handles it, the process ends now.\n";
+		text += ReportTo;
 		Log::WriteFatal(text);
 		SetEvent(g_done);
 	}

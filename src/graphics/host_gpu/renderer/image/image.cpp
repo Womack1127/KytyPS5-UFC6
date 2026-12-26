@@ -1,3 +1,7 @@
+// Changed in 2026 for KytyPS5-UFC6: https://github.com/Womack1127/KytyPS5-UFC6
+// Changes: Copyright (C) 2026 Womack1127, except where a comment or NOTICE.md names someone else.
+// License: this file's own (GPL-2.0, see LICENSE). This notice has to stay.
+
 #include "graphics/host_gpu/renderer/forkJoin.h"
 #include "graphics/host_gpu/renderer/passCensus.h"
 #include "graphics/host_gpu/renderer/image/image.h"
@@ -1293,11 +1297,30 @@ Image::Image(GraphicContext& graphics, CommandScheduler& scheduler, const ImageI
 	create.usage         = ImageUsageFlags(graphics, info);
 	create.samples       = vulkan_sample_count(info.samples);
 
-	vk::ImageFormatProperties properties {};
-	if (graphics.GetImageFormatProperties(create.format, create.imageType, create.tiling,
-	                                      create.usage, create.flags,
-	                                      &properties) != vk::Result::eSuccess ||
-	    !static_cast<bool>(properties.sampleCounts & create.samples)) {
+	const auto supported = [&] {
+		vk::ImageFormatProperties properties {};
+		return graphics.GetImageFormatProperties(create.format, create.imageType, create.tiling, create.usage,
+		                                         create.flags, &properties) == vk::Result::eSuccess &&
+		       static_cast<bool>(properties.sampleCounts & create.samples);
+	};
+	bool ok = supported();
+	if (!ok) {
+		// Rather than ending the game: only storage views need a usage the image's own format lacks, and some
+		// drivers refuse the flag for that (upstream 8502d8a) or storage itself. Such an image can still be
+		// sampled and drawn to; only shaders that write to it will not work.
+		if (create.usage & vk::ImageUsageFlagBits::eStorage) {
+			static std::atomic_flag warned = ATOMIC_FLAG_INIT;
+			if (!warned.test_and_set(std::memory_order_relaxed)) {
+				Log::WriteToConsoleAndLog(
+				    fmt::format("Warning: this graphics card has no storage access for images in format {}\n",
+				                vk::to_string(create.format)));
+			}
+		}
+		create.usage &= ~vk::ImageUsageFlags(vk::ImageUsageFlagBits::eStorage);
+		create.flags &= ~vk::ImageCreateFlags(vk::ImageCreateFlagBits::eExtendedUsage);
+		ok = supported();
+	}
+	if (!ok) {
 		EXIT("image format does not support required usage: format=%d type=%d usage=0x%x "
 		     "flags=0x%x samples=%u\n",
 		     static_cast<int>(create.format), static_cast<int>(create.imageType),

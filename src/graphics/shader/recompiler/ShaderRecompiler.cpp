@@ -1,3 +1,8 @@
+// Changed in 2026 for KytyPS5-UFC6: https://github.com/Womack1127/KytyPS5-UFC6
+// Changes: Copyright (C) 2026 Womack1127, except where a comment or NOTICE.md names someone else.
+// License: this file's own (GPL-2.0, see LICENSE). This notice has to stay.
+// Also has code from PORTHEON by XAndromedaXR (GPL-2.0).
+
 #include "graphics/shader/recompiler/ShaderRecompiler.h"
 #include "graphics/shader/recompiler/Tessellation.h"
 
@@ -6,6 +11,7 @@
 #include "common/switches.h"
 #include "graphics/host_gpu/portability.h"
 #include "graphics/shader/recompiler/backend/spirv/SpirvEmitter.h"
+#include "graphics/shader/recompiler/backend/spirv/spirvCoordFix.h"
 #include "graphics/shader/recompiler/frontend/cfg/ShaderCFG.h"
 #include "graphics/shader/recompiler/frontend/decode/ShaderDecoder.h"
 #include "graphics/shader/recompiler/frontend/translate/Translate.h"
@@ -687,6 +693,28 @@ bool NativeFloat16() {
 	return allowed && g_native_float16.load(std::memory_order_relaxed);
 }
 
+static std::atomic<bool> g_amd_host {false};
+
+void SetAmdHost(bool enabled) {
+	const char* text = KYTY_GETENV("KYTY_AMD_SHADERS");
+	g_amd_host.store(enabled && (text == nullptr || std::strcmp(text, "0") != 0),
+	                 std::memory_order_relaxed);
+}
+
+bool AmdHost() {
+	return g_amd_host.load(std::memory_order_relaxed);
+}
+
+static std::atomic<bool> g_fragment_barycentric {true};
+
+void SetFragmentBarycentric(bool enabled) {
+	g_fragment_barycentric.store(enabled, std::memory_order_relaxed);
+}
+
+bool FragmentBarycentric() {
+	return g_fragment_barycentric.load(std::memory_order_relaxed);
+}
+
 // KYTY_DEBUG_NO_SELECT_SINKING=1: keeps every VGPR write's EXEC select (A/B runs).
 static bool ExecSelectSinkingEnabled() {
 	static const bool enabled = KYTY_GETENV("KYTY_DEBUG_NO_SELECT_SINKING") == nullptr;
@@ -766,7 +794,9 @@ static uint64_t ComputeInterfaceFingerprint(const IR::Program& ir, ShaderStageIn
 	}
 	if (portable_v2 && ir.stage == ShaderType::Pixel && input.pixel != nullptr) {
 		std::vector<uint32_t> pixel_key;
-		BuildStageStaticKey(*input.pixel, pixel_key);
+		auto                  pixel = *input.pixel;
+		pixel.ps_early_z_forced     = false; // added after the replacement (ForceEarlyFragmentTests)
+		BuildStageStaticKey(pixel, pixel_key);
 		words.push_back(static_cast<uint32_t>(pixel_key.size()));
 		words.insert(words.end(), pixel_key.begin(), pixel_key.end());
 	}
@@ -858,6 +888,49 @@ static bool ApplyShaderReplacement(IR::Program& ir, ShaderStageInputInfo input,
 		    shader_hash, translated, iface));
 	}
 	return false;
+}
+
+// The picture-coordinate fix of spirvCoordFix.h (issue #43: on a Radeon RX 580 the last compute step of the frame
+// drew one diagonal line; a player's card showed the full picture with exactly this change).
+// KYTY_PACKED_COORD_FIX unset: that one program, on Radeon cards from before the RX 5000 series with AMD's driver.
+// =all: every program on every card (to try it on another card or another program). =0: never.
+// It runs behind the replacement lookup, which goes by the plain translation, so no replacement file changes its name.
+static bool PackedCoordFixWanted(uint64_t shader_hash, ShaderType stage) {
+	static const int mode = [] {
+		const char* text = KYTY_GETENV("KYTY_PACKED_COORD_FIX");
+		if (text == nullptr || text[0] == '\0') return 1;
+		if (std::strcmp(text, "0") == 0) return 0;
+		return std::strcmp(text, "all") == 0 ? 2 : 1;
+	}();
+	if (mode != 1) {
+		return mode == 2;
+	}
+	return stage == ShaderType::Compute && shader_hash == 0x1959d76251878d1dull && Portability::IsAmdFixedWave64();
+}
+
+// ps_early_z_forced: the execution mode goes behind the module's entry point, whichever module it is.
+static void ForceEarlyFragmentTests(std::vector<uint32_t>& spirv) {
+	size_t   behind = 0;
+	uint32_t main   = 0;
+	for (size_t word = 5; word < spirv.size();) {
+		const uint32_t count  = spirv[word] >> 16u;
+		const uint32_t opcode = spirv[word] & 0xffffu;
+		if (count == 0u || word + count > spirv.size() || opcode == 54u /* OpFunction */) {
+			break;
+		}
+		if (opcode == 15u /* OpEntryPoint */ && count >= 3u) {
+			main   = spirv[word + 2u];
+			behind = word + count;
+		} else if (opcode == 16u /* OpExecutionMode */ && count >= 3u &&
+		           spirv[word + 2u] == 9u /* EarlyFragmentTests */) {
+			return;
+		}
+		word += count;
+	}
+	if (behind != 0) {
+		const std::array<uint32_t, 3> mode {(3u << 16u) | 16u, main, 9u};
+		spirv.insert(spirv.begin() + static_cast<std::ptrdiff_t>(behind), mode.begin(), mode.end());
+	}
 }
 
 static TranslateResult TranslateProgramChecked(std::span<const uint32_t> code,
@@ -1199,11 +1272,23 @@ CompileResult CompileProgram(TranslateResult translated, const CompileOptions& o
 	                               .count()));
 	const bool replaced = ApplyShaderReplacement(ir, options.input_info, spirv);
 	if (!replaced) {
-		if (RelaxedFloat(ir.shader_hash, ir.stage)) {
+		const Spirv::EmitOptions emit_options {.relaxed_float = RelaxedFloat(ir.shader_hash, ir.stage),
+		                                       .amd_host      = AmdHost()};
+		if (emit_options.relaxed_float || emit_options.amd_host) {
 			// Only now: the lookup above goes by the exact translation.
-			spirv = Spirv::EmitProgram(ir, options.input_info, true);
+			spirv = Spirv::EmitProgram(ir, options.input_info, emit_options);
 		}
 		RunLightweightSpirvOpt(spirv, GetSpirvOptMode());
+		if (PackedCoordFixWanted(ir.shader_hash, ir.stage)) {
+			if (const uint32_t changed = Spirv::UnpackPackedImageCoords(spirv); changed != 0u) {
+				Log::WriteToConsoleAndLog(fmt::format(
+				    "coord-fix: {:016x} picture coordinates rebuilt in {} image instruction(s)\n", ir.shader_hash, changed));
+			}
+		}
+	}
+	if (ir.stage == ShaderType::Pixel && options.input_info.pixel != nullptr &&
+	    options.input_info.pixel->ps_early_z_forced) {
+		ForceEarlyFragmentTests(spirv);
 	}
 	// LocalSize of the module that will run (a replacement may change it); see shaders.cpp.
 	for (size_t word = 5; word < spirv.size();) {

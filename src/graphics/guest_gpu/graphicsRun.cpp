@@ -1,3 +1,7 @@
+// Changed in 2026 for KytyPS5-UFC6: https://github.com/Womack1127/KytyPS5-UFC6
+// Changes: Copyright (C) 2026 Womack1127, except where a comment or NOTICE.md names someone else.
+// License: this file's own (GPL-2.0, see LICENSE). This notice has to stay.
+
 #include "graphics/host_gpu/renderer/forkJoin.h"
 #include "graphics/host_gpu/renderer/hitStats.h"
 #include "graphics/guest_gpu/graphicsRun.h"
@@ -7,6 +11,7 @@
 #include "common/emulatorConfig.h"
 #include "common/logging/log.h"
 #include "common/profiler.h"
+#include "common/stallPoint.h"
 #include "common/stringUtils.h"
 #include "common/threads.h"
 #include "common/switches.h"
@@ -573,7 +578,9 @@ static std::atomic<uint64_t> g_timestamp_anchor {0};
 // Debugging aid: KYTY_DEBUG_FRAME_LIMIT_MS=<ms> makes each flip wait until <ms> have passed since
 // the previous one, as a slow render thread would, to see how the game's timing copes with low
 // frame rates. With KYTY_DEBUG_FRAME_LIMIT_FILE=<path> it applies only while that file exists.
-static void DebugFrameLimit() {
+// Work recorded for this frame goes to the GPU before the wait, so the GPU finishes it meanwhile
+// instead of starting on it afterwards. KYTY_FRAME_LIMIT_SUBMIT=0 waits first, as before (A/B runs).
+static void DebugFrameLimit(CommandScheduler& scheduler) {
 	DebugFrameRepeatFlip();
 	DrawRepeatFlip();
 	DebugWatchTick();
@@ -604,6 +611,15 @@ static void DebugFrameLimit() {
 		// Sleep up to the last millisecond and spin the rest: a late wake-up would otherwise cost
 		// a few percent of the frame rate.
 		const auto target = last + step;
+		static const bool submit_first = [] {
+			const char* value = KYTY_GETENV("KYTY_FRAME_LIMIT_SUBMIT");
+			return value == nullptr || std::strcmp(value, "0") != 0;
+		}();
+		// Not worth an extra submission when the wait is short.
+		if (submit_first &&
+		    target - std::chrono::steady_clock::now() > std::chrono::milliseconds(1)) {
+			scheduler.Flush();
+		}
 		std::this_thread::sleep_until(target - std::chrono::milliseconds(1));
 		while (std::chrono::steady_clock::now() < target) {
 			_mm_pause();
@@ -760,16 +776,10 @@ void GuestGpu::SendCommandSync(Common::UniqueFunction<void>&& command) {
 		return;
 	}
 	std::binary_semaphore done {0};
-	const uint32_t        fork_worker = ForkWorker() ? 1u << t_fork->index : 0u;
-	if (fork_worker != 0) [[unlikely]] {
-		g_fork_worker_blocked.fetch_or(fork_worker, std::memory_order_acq_rel);
-	}
-	SendCommand([operation = std::move(command), &done, fork_worker]() mutable {
+	// KYTY_FORK_DRAWS: the GPU thread must not wait for its fork worker meanwhile.
+	const Common::StallScope stall("a command of the GPU thread");
+	SendCommand([operation = std::move(command), &done]() mutable {
 		operation();
-		if (fork_worker != 0) [[unlikely]] {
-			// Cleared on the GPU thread: its next guard waits for the worker again.
-			g_fork_worker_blocked.fetch_and(~fork_worker, std::memory_order_acq_rel);
-		}
 		done.release();
 	});
 	done.acquire();
@@ -820,6 +830,17 @@ void GuestGpu::SubmitFlipPreparation(uint64_t request_id) {
 	submission.queue_id        = 0;
 	submission.flip_request_id = request_id;
 	Enqueue(std::move(submission));
+}
+
+// KYTY_SUSPEND_POINT_AHEAD=1 (nmzik, KytyPS5 cc817b6): the game goes on with its next frame once its commands were
+// handed to the graphics card, not once the card finished them. It can be a frame further ahead then: more frames
+// where the card is the limit, and more time between a button and the picture. Off, because of the latter.
+static bool SuspendPointAhead() {
+	static const bool ahead = [] {
+		const char* text = KYTY_GETENV("KYTY_SUSPEND_POINT_AHEAD");
+		return text != nullptr && text[0] == '1';
+	}();
+	return ahead;
 }
 
 void GuestGpu::SuspendPoint() {
@@ -1872,6 +1893,7 @@ void GuestGpu::ThreadRun(void* data) {
 	StartThreadSampler("gpu");
 	ReserveCoreForCurrentThread(KYTY_GETENV("KYTY_GPU_CORE"), "gpu");
 	StartThreadDumper();
+	StartFreezeReporter();
 
 	// KYTY_DEBUG_QUEUES=1: every 5 s, for each queue with work, the submissions completed and the
 	// blocked passes in the window, the submissions pending, and the packet the last blocked pass
@@ -2383,10 +2405,15 @@ bool GuestGpu::Process(Submission& submission) {
 			break;
 		case SubmissionType::SuspendPoint:
 			cp.EmitGlobalBarrier();
-			m_renderer.GetCommandScheduler().DeferPriorityOperation(
-			    [ready = m_suspend_point_ready] { ready->release(); });
+			if (!SuspendPointAhead()) {
+				m_renderer.GetCommandScheduler().DeferPriorityOperation(
+				    [ready = m_suspend_point_ready] { ready->release(); });
+			}
 			cp.BufferFlush();
 			cp.Reset();
+			if (SuspendPointAhead()) {
+				m_suspend_point_ready->release();
+			}
 			break;
 	}
 
@@ -2663,12 +2690,8 @@ void CommandProcessor::ProcessPm4(Pm4Execution& execution) {
 		}
 	} fork_lane_scope {*this, execution};
 	if (m_forker != nullptr && gpu_state != nullptr) [[unlikely]] {
-		m_forker->SetPump([gpu_state] {
-			if (gpu_state->m_pending_commands.load(std::memory_order_acquire) == 0) {
-				return false;
-			}
-			gpu_state->ProcessCommands();
-			return true;
+		m_forker->SetCommandsPending([gpu_state] {
+			return gpu_state->m_pending_commands.load(std::memory_order_acquire) != 0;
 		});
 	}
 	while (!execution.m_buffer_stack.empty()) {
@@ -2677,11 +2700,11 @@ void CommandProcessor::ProcessPm4(Pm4Execution& execution) {
 			                             gpu_state->m_pending_commands.load(std::memory_order_acquire) != 0);
 		}
 		if (gpu_state != nullptr) {
-			if (use_fast_regs) {
-				if (gpu_state->m_pending_commands.load(std::memory_order_acquire) != 0) [[unlikely]] {
-					gpu_state->ProcessCommands();
+			if (gpu_state->m_pending_commands.load(std::memory_order_acquire) != 0) [[unlikely]] {
+				if (m_fork_window_end != nullptr) [[unlikely]] {
+					// (Again: it can have come since ForkLoopCheck looked.)
+					ForkNote("gpu command");
 				}
-			} else {
 				gpu_state->ProcessCommands();
 			}
 		}
@@ -4474,7 +4497,7 @@ void CommandProcessor::TriggerEvent(uint32_t event_type, uint32_t event_index,
 
 void CommandProcessor::Flip() {
 	DrainSplitBackend();
-	DebugFrameLimit();
+	DebugFrameLimit(GetScheduler());
 	if (GraphicsRunDebugDumpEnabled()) {
 		LOGF("CommandProcessor::Flip()\n");
 	}
@@ -4495,7 +4518,7 @@ void CommandProcessor::Flip() {
 
 void CommandProcessor::Flip(void* dst_gpu_addr, uint32_t value) {
 	DrainSplitBackend();
-	DebugFrameLimit();
+	DebugFrameLimit(GetScheduler());
 	auto& command = CurrentBuffer();
 
 	if (GraphicsRunDebugDumpEnabled()) {
@@ -4520,7 +4543,7 @@ void CommandProcessor::Flip(void* dst_gpu_addr, uint32_t value) {
 void CommandProcessor::FlipWithInterrupt(uint32_t eop_event_type, uint32_t cache_action,
                                          void* dst_gpu_addr, uint32_t value) {
 	DrainSplitBackend();
-	DebugFrameLimit();
+	DebugFrameLimit(GetScheduler());
 	auto& command = CurrentBuffer();
 
 	if (GraphicsRunDebugDumpEnabled()) {

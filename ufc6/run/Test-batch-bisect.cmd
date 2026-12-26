@@ -1,4 +1,6 @@
 @echo off
+rem KytyPS5-UFC6: https://github.com/Womack1127/KytyPS5-UFC6
+rem Copyright (C) 2026 Womack1127. License: GPL-2.0, see LICENSE. This notice has to stay.
 rem Test-batch-bisect (12-07): which new shader stalls the GPU together with tcbatch?
 rem All three are blind A/B runs of tcbatch (A/B badge next to PRO, flips every 10 s). Only the shader set changes.
 rem S skips a test, Q stops the batch. No Nsight, so a normal PowerShell is fine.

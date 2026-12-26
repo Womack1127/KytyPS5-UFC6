@@ -1,3 +1,6 @@
+# KytyPS5-UFC6: https://github.com/Womack1127/KytyPS5-UFC6
+# Copyright (C) 2026 Womack1127. License: GPL-2.0, see LICENSE. This notice has to stay.
+
 # Waits 75 s, captures the game window (or the primary screen), saves it, prints the share of near-white pixels
 # in the window's right half, where the main menu's 3D background is. Used by Verify-white.cmd.
 param([string]$Out)

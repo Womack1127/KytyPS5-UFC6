@@ -270,6 +270,12 @@ static AudioOut2ContextState* audioout2_find_context_locked(AudioOut2ContextHand
 	return nullptr;
 }
 
+// Ticks of a sixth of a microsecond: one 48 kHz sample lasts exactly 125 of them, so a grain is not rounded down to
+// whole microseconds and the queue drains at the pace the sound plays (nmzik, KytyPS5 7ff8aff).
+static uint64_t audioout2_clock() {
+	return LibKernel::KernelGetProcessTime() * 6;
+}
+
 static uint32_t audioout2_grain_micros(uint32_t grains) {
 	const auto sample_count = (grains == 0 ? 512u : grains);
 	return std::max<uint32_t>((sample_count * 1000000u) / 48000u, 1000u);
@@ -339,25 +345,23 @@ static void audioout2_update_context_locked(AudioOut2ContextState* state) {
 		return;
 	}
 
-	const auto now = LibKernel::KernelGetProcessTime();
+	const auto now = audioout2_clock();
 	if (state->last_update == 0 || state->queued == 0) {
 		state->last_update = now;
 		return;
 	}
-
-	const auto grain_micros = static_cast<uint64_t>(audioout2_grain_micros(state->num_grains));
-	if (now <= state->last_update || grain_micros == 0) {
+	const auto grain = uint64_t {state->num_grains} * 125;
+	if (now <= state->last_update || grain == 0) {
 		return;
 	}
 
-	const auto elapsed = now - state->last_update;
-	const auto drained = std::min<uint64_t>(state->queued, elapsed / grain_micros);
+	const auto drained = std::min<uint64_t>(state->queued, (now - state->last_update) / grain);
 	if (drained == 0) {
 		return;
 	}
 
 	state->queued -= static_cast<uint32_t>(drained);
-	state->last_update += drained * grain_micros;
+	state->last_update += drained * grain;
 	if (state->queued == 0) {
 		state->last_update = now;
 	}
@@ -433,12 +437,16 @@ static void audioout2_mix_object(std::vector<float>& mix, uint32_t num_grains,
 	}
 }
 
-// Copies the context's PCM, gains and audio handles into out; returns the number of params.
+// Takes the context's PCM, gains and audio handles into out; returns the number of params. A port's PCM is one grain
+// and this push uses it up: a port that the game stops feeding falls silent instead of repeating its last few
+// milliseconds as a buzz (nmzik, KytyPS5 64a554d; lost here in an earlier rework). KYTY_AUDIOOUT2_REPEAT=1: repeats.
 static uint32_t audioout2_copy_output_locked(const AudioOut2ContextState& context,
                                              AudioOut2Output*             out) {
 	uint32_t params_num = 0;
+	static const bool repeat = KYTY_GETENV("KYTY_AUDIOOUT2_REPEAT") != nullptr &&
+	                           std::strcmp(KYTY_GETENV("KYTY_AUDIOOUT2_REPEAT"), "1") == 0;
 	out->object_mix.clear();
-	for (const auto& state: g_audioout2_ports) {
+	for (auto& state: g_audioout2_ports) {
 		if (!state.used || state.context != context.handle || state.pcm_data.empty()) {
 			continue;
 		}
@@ -450,6 +458,9 @@ static uint32_t audioout2_copy_output_locked(const AudioOut2ContextState& contex
 			out->params[params_num] = {state.audio_handle, out->pcm[params_num].data(),
 			                           out->gains[params_num].data()};
 			params_num++;
+		}
+		if (!repeat) {
+			state.pcm_data.clear();
 		}
 	}
 	if (!out->object_mix.empty() && params_num < AudioInternal::OUT_PORTS_MAX) {
@@ -573,7 +584,7 @@ int KYTY_SYSV_ABI AudioOut2ContextCreate(const AudioOut2ContextParam* params, vo
 	state->handle              = *ctx;
 	state->queue_depth         = params->queue_depth == 0 ? 4u : params->queue_depth;
 	state->num_grains          = num_grains;
-	state->last_update         = LibKernel::KernelGetProcessTime();
+	state->last_update         = audioout2_clock();
 	state->object_audio_handle = object_audio_handle;
 	g_audioout2_state_mutex.Unlock();
 
@@ -654,7 +665,7 @@ int KYTY_SYSV_ABI AudioOut2ContextPush(AudioOut2ContextHandle ctx, uint32_t bloc
 			sleep_micros = audioout2_grain_micros(state->num_grains);
 			if (state->queued < state->queue_depth || use_device_clock) {
 				if (state->queued == 0) {
-					state->last_update = LibKernel::KernelGetProcessTime();
+					state->last_update = audioout2_clock();
 				}
 				if (state->queued < state->queue_depth) {
 					state->queued++;

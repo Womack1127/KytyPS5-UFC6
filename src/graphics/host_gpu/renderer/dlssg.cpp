@@ -1,5 +1,9 @@
+// KytyPS5-UFC6: https://github.com/Womack1127/KytyPS5-UFC6
+// Copyright (C) 2026 Womack1127. License: GPL-2.0, see LICENSE. This notice has to stay.
+
 #include "graphics/host_gpu/renderer/dlssg.h"
 
+#include "common/faultGuard.h"
 #include "common/switches.h"
 #include "common/threads.h"
 #include "graphics/host_gpu/graphicContext.h"
@@ -563,7 +567,14 @@ bool Load() {
 	pref.logLevel           = g_log_enabled ? sl::LogLevel::eVerbose : sl::LogLevel::eDefault;
 	pref.logMessageCallback = g_log_enabled ? &StreamlineLogCallback : nullptr;
 
-	const sl::Result init_res = g_slInit(pref, sl::kSDKVersion);
+	const sl::Result init_res = [&] {
+		// #41: four of Streamline's files failed to start, and Windows does not say why.
+		std::printf("Streamline: starting\n");
+		const Common::FaultGuard::Watch watch("Streamline start");
+		return g_slInit(pref, sl::kSDKVersion);
+	}();
+	std::printf("Streamline: %s\n", sl::getResultAsStr(init_res));
+	std::fflush(stdout);
 	if (init_res != sl::Result::eOk) {
 		if (verbose_fail) {
 			std::printf("%s: not loaded: slInit failed (%s)\n", want_dlssg ? "DLSSG" : "Reflex",

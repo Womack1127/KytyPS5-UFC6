@@ -1,3 +1,7 @@
+// Changed in 2026 for KytyPS5-UFC6: https://github.com/Womack1127/KytyPS5-UFC6
+// Changes: Copyright (C) 2026 Womack1127, except where a comment or NOTICE.md names someone else.
+// License: this file's own (GPL-2.0, see LICENSE). This notice has to stay.
+
 #include "graphics/host_gpu/renderer/forkJoin.h"
 #include "common/assert.h"
 #include "common/common.h"
@@ -26,9 +30,11 @@
 #include <utility>
 #include <vector>
 
+#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
 extern "C" char __ImageBase;
 extern "C" __declspec(dllimport) unsigned short __stdcall RtlCaptureStackBackTrace(unsigned long, unsigned long,
                                                                                     void**, unsigned long*);
+#endif
 
 namespace Libs::Graphics {
 
@@ -40,6 +46,7 @@ void FlushDeferredThreadCountDispatches(const CommandBuffer& buffer);
 // Every 20000 flushes prints the 12 most common as image offsets, 4 frames from Handle() up
 // (resolve: llvm-symbolizer --obj=kyty_emulator.exe with 0x140000000 + offset). Nsight 2026-12-05:
 // the front end waits for idle 36% of a fight frame, ~157 chains a frame.
+#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
 __declspec(noinline) static void NoteChainBreaker() {
 	static const bool enabled = KYTY_GETENV("KYTY_DEBUG_CHAIN_BREAKERS") != nullptr;
 	if (!enabled) [[likely]] {
@@ -82,6 +89,9 @@ __declspec(noinline) static void NoteChainBreaker() {
 	}
 	std::fflush(stdout);
 }
+#else
+static void NoteChainBreaker() {}
+#endif
 
 CommandBuffer::CommandBuffer(CommandScheduler& scheduler)
     : m_context(scheduler.Context()), m_graphics(scheduler.Graphics()) {}

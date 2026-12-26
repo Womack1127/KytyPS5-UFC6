@@ -1,0 +1,466 @@
+# KytyPS5-UFC6: https://github.com/Womack1127/KytyPS5-UFC6
+# Copyright (C) 2026 Womack1127. License: GPL-2.0, see LICENSE. This notice has to stay.
+
+name: UFC 6 test build
+
+# Builds the two Windows programs of the UFC 6 release, without a PC at hand:
+#   kyty_emulator.exe    as ufc6/build.cmd does (clang-cl, LTO, no Qt launcher), with AVX2 like the releases but
+#                        without their PGO profile (lab/pgo): expect fewer FPS than a release, compare test builds
+#                        with each other
+#   UFC6-Launcher.exe    as ufc6/launcher/build.cmd does (public build), then its --selftest
+#   two complete folders the latest release's zips (NVIDIA and AMD) with these two programs in them: extract and play
+# Runs for pull requests into ufc6 and from the Actions tab ("Run workflow"). There it publishes nothing: everything is
+# an artifact of the run, for people signed in to GitHub. A release is still packed by make_release.py, because it needs
+# files that are not in this repository (AMD's FSR runtime, the overlay, the shaders).
+# A tag like v1.3.7-test1 also makes a DRAFT pre-release with both zips and the text of launcher/TESTERS.md. Only the
+# owner sees a draft; publishing it is a separate step on GitHub. Launchers never offer a pre-release as an update.
+
+on:
+  workflow_dispatch:
+  pull_request:
+    branches: [ ufc6 ]
+  push:
+    tags: [ 'v*-test*' ]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+env:
+  SCCACHE_GHA_ENABLED: "true"
+  # A tester version: a tag v*-test*, or a pull request with the label "tester release" (put it on, then push).
+  TESTER: ${{ github.ref_type == 'tag' || contains(github.event.pull_request.labels.*.name, 'tester release') }}
+
+jobs:
+  launcher:
+    name: Launcher
+    runs-on: windows-2022
+    timeout-minutes: 20
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Visual Studio environment
+        uses: ilammy/msvc-dev-cmd@v1
+
+      - name: Build
+        shell: cmd
+        working-directory: ufc6/launcher
+        run: |
+          rc /nologo app.rc || exit /b 1
+          cl /nologo /O2 /W3 /MT /DUNICODE /D_UNICODE /DUFC6_PUBLIC core.c launch.c ui.cpp app.res /Fe:UFC6-Launcher.exe /link /SUBSYSTEM:WINDOWS /MANIFEST:EMBED /DEPENDENTLOADFLAG:0x800 user32.lib gdi32.lib advapi32.lib shell32.lib ole32.lib comdlg32.lib dxgi.lib dwmapi.lib gdiplus.lib urlmon.lib || exit /b 1
+
+      - name: Self-test
+        shell: pwsh
+        working-directory: ufc6/launcher
+        run: |
+          $p = Start-Process .\UFC6-Launcher.exe -ArgumentList '--selftest' -PassThru
+          if (-not $p.WaitForExit(120000)) { $p.Kill(); throw "The self-test did not finish in 2 minutes" }
+          if ($p.ExitCode -ne 0) { throw "The self-test failed with code $($p.ExitCode)" }
+
+      # The launcher gets NVIDIA's DLSS and frame generation files on the player's PC (launch.c, LaunchNvUnpack). This
+      # does it for real, on Windows: NVIDIA's package from NVIDIA's GitHub, its checksum, Windows' own tar. It may
+      # fail without stopping the build, because it needs NVIDIA's download to be there; a warning says so.
+      - name: NVIDIA files (real download, checksum and Windows tar)
+        shell: pwsh
+        working-directory: ufc6/launcher
+        continue-on-error: true
+        run: |
+          $p = Start-Process .\UFC6-Launcher.exe -ArgumentList '--nvidia-fetch-test' -PassThru
+          if (-not $p.WaitForExit(420000)) { $p.Kill(); Write-Output "::warning::Fetching NVIDIA's files did not finish in 7 minutes"; exit 1 }
+          if ($p.ExitCode -ne 0) { Write-Output "::warning::The launcher could not fetch NVIDIA's files (code $($p.ExitCode): 20+ the Streamline package, 30+ nvngx_dlss.dll; 1 = not NVIDIA's package, 2 or 3 = unpacking, 4 = writing, 5 = download)"; exit 1 }
+          "NVIDIA's files: the launcher fetched and unpacked them on this machine (Streamline package and nvngx_dlss.dll)" | Out-File $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Append
+
+      # The launcher's folder also holds the overlay's version.dll and winmm.dll (made for the engine), and players put
+      # mod DLLs like dxgi.dll there. The launcher must not load any of them (ui.cpp, wWinMain, and /DEPENDENTLOADFLAG).
+      # This puts copies of Windows' own DLLs beside it under those names and looks at what the running launcher has
+      # loaded. A second launcher, built without the guard, shows what the guard changes; that part only reports.
+      - name: The launcher loads no DLLs from its own folder
+        shell: pwsh
+        working-directory: ufc6/launcher
+        run: |
+          New-Item -ItemType Directory -Force plain | Out-Null
+          cmd /c "cl /nologo /O2 /W3 /MT /DUNICODE /D_UNICODE /DUFC6_PUBLIC /DUFC6_NO_DLL_GUARD core.c launch.c ui.cpp app.res /Foplain\ /Feplain\UFC6-Launcher.exe /link /SUBSYSTEM:WINDOWS /MANIFEST:EMBED user32.lib gdi32.lib advapi32.lib shell32.lib ole32.lib comdlg32.lib dxgi.lib dwmapi.lib gdiplus.lib urlmon.lib"
+          if ($LASTEXITCODE) { throw "The launcher without the guard did not build" }
+          function Probe($exe, $names) {
+            $dir = Join-Path $env:RUNNER_TEMP ("dllguard-" + [guid]::NewGuid().ToString('N'))
+            New-Item -ItemType Directory $dir | Out-Null
+            Copy-Item $exe (Join-Path $dir 'UFC6-Launcher.exe')
+            foreach ($n in $names) { Copy-Item (Join-Path $env:SystemRoot "System32\$n") (Join-Path $dir $n) }
+            $p = Start-Process (Join-Path $dir 'UFC6-Launcher.exe') -ArgumentList '--demo' -WorkingDirectory $dir -PassThru
+            Start-Sleep -Seconds 8
+            $alive = -not $p.HasExited
+            $own = @()
+            if ($alive) {
+              $own = @(Get-Process -Id $p.Id -Module | Where-Object { $_.FileName -like "$dir*" -and $_.ModuleName -notlike '*.exe' } | ForEach-Object { $_.ModuleName })
+              $p.Kill()
+            }
+            [pscustomobject]@{ Alive = $alive; Own = $own }
+          }
+          $plain = Probe 'plain\UFC6-Launcher.exe' @('version.dll', 'winmm.dll')
+          $guard = Probe 'UFC6-Launcher.exe' @('version.dll', 'winmm.dll', 'dxgi.dll', 'dwmapi.dll')
+          $line = "DLLs beside the launcher. Without the guard: ran=$($plain.Alive), loaded from its folder: [$($plain.Own -join ', ')]. With the guard: ran=$($guard.Alive), loaded from its folder: [$($guard.Own -join ', ')]"
+          Write-Output $line
+          $line | Out-File $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Append
+          if ($guard.Own.Count) { throw "The launcher loaded DLLs from its own folder: $($guard.Own -join ', ')" }
+          if (-not $guard.Alive) { Write-Output "::warning::The launcher's window did not stay open on this machine, so the DLL check saw nothing" }
+
+      - name: SHA-256
+        shell: pwsh
+        run: |
+          $hash = (Get-FileHash ufc6/launcher/UFC6-Launcher.exe -Algorithm SHA256).Hash.ToLowerInvariant()
+          "UFC6-Launcher.exe: ``$hash``" | Out-File $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Append
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: UFC6-Launcher-test
+          path: ufc6/launcher/UFC6-Launcher.exe
+          if-no-files-found: error
+
+  tests:
+    name: Tests (${{ matrix.name }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: Windows, os: windows-2022 }
+          - { name: Linux, os: ubuntu-24.04 }
+          # The same tests with checks for wrong memory use and undefined behaviour, and for threads that touch the
+          # same data unprotected. Left out there are the tests that map fixed addresses these checks take.
+          - { name: Linux memory checks, os: ubuntu-24.04, skip: virtual_memory_allocation page_manager memory_tracker,
+              flags: "-fsanitize=address,undefined -fno-sanitize=vptr,function -fno-omit-frame-pointer -g1" }
+          - { name: Linux thread checks, os: ubuntu-24.04, skip: virtual_memory_allocation page_manager,
+              flags: "-fsanitize=thread -g1" }
+          # The engine's graphics code on Mesa's software card, with checks for undefined behaviour and for indexes
+          # past the end (see "Graphics checks").
+          - { name: Linux graphics checks, os: ubuntu-24.04, graphics: true,
+              flags: "-fsanitize=undefined -fno-sanitize=vptr,function -D_GLIBCXX_ASSERTIONS -g1" }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    # The programs that test the engine's parts without a game or a graphics card. Left out, because they still
+    # expect upstream behaviour this fork changed on purpose or need a graphics card: shader_cfg, resource_tracking,
+    # resource_materialization, ngs2_sampler, kernel_file_system, shader_recompiler_compute.
+    env:
+      TESTS: >-
+        kernel_wait game_patch fork_worker fork_repeat host_launcher virtual_memory_allocation event_queue_lifetime sync_on_address memory_tracker page_manager
+        image_page_table scalar_provenance shader_vertex_metadata shader_precompile_record mesh_dispatch lru_cache
+        bit_array core_rank fault_guard crowd debug_pictures pad_map coord_fix key_names frame_statistics audio_out2_port audio_diag audio_mix audio_out_timing pad_haptics
+        controller_settings archive_file avplayer_file save_data_memory save_data_dialog ime_dialog trophy_system
+        png_enc ces http_uri_parse
+
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Setup Visual Studio environment
+        if: runner.os == 'Windows'
+        uses: ilammy/msvc-dev-cmd@v1
+
+      - name: Install packages
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang lld ninja-build nasm glslang-tools pkg-config \
+            libasound2-dev libdbus-1-dev libgl1-mesa-dev libpulse-dev libudev-dev libwayland-dev libx11-dev \
+            libxcursor-dev libxext-dev libxfixes-dev libxi-dev libxkbcommon-dev libxrandr-dev libxss-dev libxtst-dev \
+            wayland-protocols libclang-rt-18-dev mesa-vulkan-drivers
+
+      - name: Locate vcpkg
+        if: runner.os == 'Windows'
+        id: vcpkg
+        shell: pwsh
+        run: |
+          $vcpkgRoot = Split-Path (Get-Command vcpkg).Source
+          $portHash = (Get-FileHash "$vcpkgRoot\ports\glslang\vcpkg.json" -Algorithm SHA256).Hash
+          "root=$vcpkgRoot" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+          "port_hash=$($portHash.ToLowerInvariant())" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+
+      - name: Cache glslang
+        if: runner.os == 'Windows'
+        id: glslang_cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ steps.vcpkg.outputs.root }}\installed\x64-windows
+          key: glslang-${{ runner.os }}-${{ runner.arch }}-${{ steps.vcpkg.outputs.port_hash }}-tools-opt
+
+      - name: Install glslang
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $vcpkgRoot = "${{ steps.vcpkg.outputs.root }}"
+          if ("${{ steps.glslang_cache.outputs.cache-hit }}" -ne "true") {
+            vcpkg install glslang[tools,opt]:x64-windows
+          }
+          "$vcpkgRoot\installed\x64-windows\tools\glslang" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+
+      - name: Setup sccache
+        uses: mozilla-actions/sccache-action@v0.0.11
+
+      - name: Configure and build
+        shell: bash
+        run: |
+          compiler=(-DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++)
+          if [ "$RUNNER_OS" = Windows ]; then
+            compiler=(-DCMAKE_C_COMPILER=clang-cl -DCMAKE_CXX_COMPILER=clang-cl -DCMAKE_LINKER=lld-link)
+          fi
+          if [ -n "${{ matrix.flags }}" ]; then
+            compiler+=("-DCMAKE_C_FLAGS=${{ matrix.flags }}" "-DCMAKE_CXX_FLAGS=${{ matrix.flags }}")
+          fi
+          cmake -S . -B _Build/tests -G Ninja -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON -DKYTY_BUILD_LAUNCHER=OFF \
+            "${compiler[@]}" -DCMAKE_C_COMPILER_LAUNCHER=sccache -DCMAKE_CXX_COMPILER_LAUNCHER=sccache
+          targets=()
+          if [ -n "${{ matrix.graphics }}" ]; then TESTS=shader_recompiler_compute; fi
+          for test in $TESTS; do [[ " ${{ matrix.skip }} " = *" $test "* ]] || targets+=("${test}_tests"); done
+          if [ -n "${{ matrix.flags }}" ]; then
+            grep -q -- "-fsanitize=" _Build/tests/build.ninja # the checks are really on
+          fi
+          cmake --build _Build/tests --parallel --target "${targets[@]}" -- -k 0
+
+      # Mesa's software card runs 8 lanes at once, the console 32 or 64, so the cases that depend on that fail there,
+      # and some others still expect upstream behaviour. What counts here: the groups that pass stay that way, and
+      # no check reports an error in the engine's own code.
+      - name: Graphics checks
+        if: matrix.graphics
+        shell: bash
+        env:
+          KYTY_TEST_SOFTWARE_GPU: 1
+          VK_ICD_FILENAMES: /usr/share/vulkan/icd.d/lvp_icd.json
+          SDL_AUDIODRIVER: dummy
+          UBSAN_OPTIONS: print_stacktrace=0 # the message names file and line; a trace takes seconds per case
+          MALLOC_PERTURB_: 165
+          CHECKS: >-
+            command-stream context-state scheduler suspend-point stream-buffer mapped-range bda-page-table
+            shader-data-storage push-constant-bank descriptor-heap host-image-allocation image-view-cache
+            image-transition layered-image sampled-depth-resource storage-sampled rt1d dcc-clear depth-feedback
+            depth-readback fmask pm4-wait pm4-draw-multi rewind draw-offset polygon-mode clip-control position-w
+            tessellation present-downscale occlusion-dump reference-clock system-dialog fp32-compare med3-i16
+            image-atomic64 image-cmpswap image-gather-lod picture-fixes
+        run: |
+          failed=0
+          # The runner would write a crash dump of the whole guest memory for every case that fails.
+          sudo sysctl -q kernel.core_pattern=core
+          ulimit -c 0
+          cd _Build/tests
+          for group in $CHECKS; do
+            if timeout 60 ./shader_recompiler_compute_tests --$group-only > "$group.log" 2>&1; then echo "$group ok"
+            else echo "::error::$group failed"; tail -5 "$group.log"; failed=1; fi
+          done
+          for mode in "" --amd-host; do
+            timeout 1200 ./shader_recompiler_compute_tests $mode --each-case > "cases$mode.log" 2>&1 &
+          done
+          wait
+          tail -qn 1 cases.log cases--amd-host.log
+          grep -c " ok$" cases.log cases--amd-host.log || true
+          echo "Out of time: $(grep -h "status 0xe)" cases.log cases--amd-host.log | sort -u | wc -l)"
+          grep -h "status 0xe)" cases.log | head -20 || true
+          if ! diff <(grep "^.failed" cases.log | cut -d'(' -f1) <(grep "^.failed" cases--amd-host.log | cut -d'(' -f1); then
+            echo "::error::AMD's translation gives other results"; failed=1
+          fi
+          # Errors in the engine's own code; the tests' own (e.g. an empty std::memcpy) do not matter, nor do
+          # unaligned fields (packed cache keys), which x86 reads as well.
+          grep -h "runtime error:\|Assertion.*failed" *.log | sed 's/0x[0-9a-f]*/0x/g' | sort | uniq -c | sort -rn > found.txt || true
+          if grep "/src/" found.txt | grep -v "misaligned address"; then echo "::error::checks report errors in the engine"; failed=1; fi
+          exit $failed
+
+      - name: Test
+        if: ${{ !matrix.graphics }}
+        shell: bash
+        env:
+          SDL_AUDIODRIVER: dummy
+          ASAN_OPTIONS: detect_leaks=0:detect_stack_use_after_return=1
+          UBSAN_OPTIONS: print_stacktrace=1:halt_on_error=1
+          TSAN_OPTIONS: halt_on_error=0
+        run: |
+          ctest --test-dir _Build/tests --output-on-failure --timeout 300 --no-tests=error \
+            -R "^($(echo $TESTS | tr ' ' '|'))$" -E "^($(echo ${{ matrix.skip || '-' }} | tr ' ' '|'))$"
+
+  engine:
+    name: Engine
+    runs-on: windows-2022
+    timeout-minutes: 180
+
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Setup Visual Studio environment
+        uses: ilammy/msvc-dev-cmd@v1
+
+      - name: Locate vcpkg
+        id: vcpkg
+        shell: pwsh
+        run: |
+          $vcpkgRoot = Split-Path (Get-Command vcpkg).Source
+          $portHash = (Get-FileHash "$vcpkgRoot\ports\glslang\vcpkg.json" -Algorithm SHA256).Hash
+          "root=$vcpkgRoot" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+          "port_hash=$($portHash.ToLowerInvariant())" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+
+      - name: Cache glslang
+        id: glslang_cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ steps.vcpkg.outputs.root }}\installed\x64-windows
+          key: glslang-${{ runner.os }}-${{ runner.arch }}-${{ steps.vcpkg.outputs.port_hash }}-tools-opt
+
+      - name: Install glslang
+        shell: pwsh
+        run: |
+          $vcpkgRoot = "${{ steps.vcpkg.outputs.root }}"
+          if ("${{ steps.glslang_cache.outputs.cache-hit }}" -ne "true") {
+            vcpkg install glslang[tools,opt]:x64-windows
+          }
+          "$vcpkgRoot\installed\x64-windows\tools\glslang" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+
+      - name: Setup sccache
+        uses: mozilla-actions/sccache-action@v0.0.11
+
+      - name: Configure
+        shell: cmd
+        run: |
+          cmake -S . -B _Build/ufc6 ^
+            -G Ninja ^
+            -DCMAKE_BUILD_TYPE=Release ^
+            -DCMAKE_C_COMPILER=clang-cl ^
+            -DCMAKE_CXX_COMPILER=clang-cl ^
+            -DCMAKE_LINKER=lld-link ^
+            -DCMAKE_C_COMPILER_LAUNCHER=sccache ^
+            -DCMAKE_CXX_COMPILER_LAUNCHER=sccache ^
+            -DKYTY_BUILD_LAUNCHER=OFF ^
+            -DKYTY_BUILD_ORIGIN=Fork ^
+            -DKYTY_BUILD_REPOSITORY=${{ github.repository }} ^
+            -DCMAKE_INTERPROCEDURAL_OPTIMIZATION=ON ^
+            "-DCMAKE_C_FLAGS=/DWIN32 /D_WINDOWS /arch:AVX2" ^
+            "-DCMAKE_CXX_FLAGS=/DWIN32 /D_WINDOWS /EHsc /arch:AVX2"
+
+      - name: Build
+        shell: cmd
+        run: cmake --build _Build/ufc6 --target kyty_emulator --parallel
+
+      - name: SHA-256
+        shell: pwsh
+        run: |
+          $hash = (Get-FileHash _Build/ufc6/kyty_emulator.exe -Algorithm SHA256).Hash.ToLowerInvariant()
+          "kyty_emulator.exe: ``$hash``" | Out-File $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Append
+          "Built without the release's PGO profile, so it runs somewhat slower than a release." | Out-File $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Append
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: UFC6-Engine-test
+          path: |
+            _Build/ufc6/kyty_emulator.exe
+            _Build/ufc6/libwinpthread-1.dll
+          if-no-files-found: error
+
+  package:
+    name: Ready-to-play ${{ matrix.card }}
+    needs: [ launcher, engine ]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      matrix:
+        include:
+          - card: NVIDIA
+            suffix: ""
+          - card: AMD
+            suffix: "-AMD"
+
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: source
+
+      - uses: actions/download-artifact@v4
+        with:
+          path: built
+
+      - name: Put the new programs into the latest release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          SUFFIX: ${{ matrix.suffix }}
+          CARD: ${{ matrix.card }}
+          COMMIT: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          set -euo pipefail
+          tag=$(gh api "repos/$REPO/releases/latest" --jq .tag_name)
+          name="UFC6-Kyty-$tag$SUFFIX"
+          read -r id want < <(gh api "repos/$REPO/releases/latest" --jq ".assets[] | select(.name == \"$name.zip\") | \"\(.id) \(.digest)\"")
+          gh api -H "Accept: application/octet-stream" "repos/$REPO/releases/assets/$id" > "$name.zip"
+          echo "${want#sha256:}  $name.zip" | sha256sum --check
+          unzip -q "$name.zip"
+          test -f "$name/UFC6-Launcher.exe" && test -f "$name/kyty_emulator.exe"
+          # only the two programs: the release's libwinpthread-1.dll is the overlay's bridge and must stay
+          cp built/UFC6-Launcher-test/UFC6-Launcher.exe built/UFC6-Engine-test/kyty_emulator.exe "$name/"
+          version=$(sed -n 's/^#define BRAND_VERSION  *L"\([^"]*\)".*/\1/p' source/ufc6/launcher/brand.h)
+          [[ $version =~ ^v[0-9.]+(-test[0-9]+)?$ ]] || { echo "No version in brand.h"; exit 1; }
+          out="UFC6-Kyty-test-${COMMIT:0:7}$SUFFIX"
+          if [ "$GITHUB_REF_TYPE" = tag ] && [ "$GITHUB_REF_NAME" != "$version" ]; then
+            echo "Tag $GITHUB_REF_NAME, but brand.h says $version"; exit 1
+          fi
+          if [ "$TESTER" = true ]; then
+            [[ $version == *-test* ]] || { echo "brand.h says $version, which is not a tester version"; exit 1; }
+            out="UFC6-Kyty-$version$SUFFIX"
+          fi
+          mkdir package && mv "$name" "package/$out"
+          sed 's/$/\r/' source/NOTICE.md > "package/$out/NOTICE.txt"   # who made what
+          # the launcher compares this with the latest release: a tester version is offered the release it leads to
+          printf '%s\r\n' "$version$SUFFIX" > "package/$out/version.txt"
+          { echo "UFC 6 Kyty $version for $CARD (build ${COMMIT:0:7}, made from $tag)"; echo
+            sed 's/\*\*//g; s/`//g' source/ufc6/launcher/TESTERS.md; } | sed 's/$/\r/' > "package/$out/README-TESTERS.txt"
+          { printf 'TESTER VERSION %s: read README-TESTERS.txt first. The text below is from %s.\r\n\r\n' "$version" "$tag"
+            cat "package/$out/README.txt"; } > readme.new && mv readme.new "package/$out/README.txt"
+          (cd "package/$out" && sha256sum UFC6-Launcher.exe kyty_emulator.exe) | sed 's/^/    /' >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: UFC6-Kyty-test-${{ matrix.card }}
+          path: package
+          retention-days: 30
+          if-no-files-found: error
+
+  draft:
+    name: Draft pre-release
+    # Makes no tag: GitHub does that when someone publishes the draft.
+    if: github.ref_type == 'tag' || contains(github.event.pull_request.labels.*.name, 'tester release')
+    needs: [ package, tests ]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: source
+
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: UFC6-Kyty-test-*
+          merge-multiple: true
+          path: package
+
+      - name: Zip both folders and make the draft
+        env:
+          GH_TOKEN: ${{ github.token }}
+          COMMIT: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          set -euo pipefail
+          tag=$(sed -n 's/^#define BRAND_VERSION  *L"\([^"]*\)".*/\1/p' source/ufc6/launcher/brand.h)
+          while read -r id draft; do
+            [ "$draft" = true ] || { echo "$tag is published already"; exit 0; }
+            gh api -X DELETE "repos/$GITHUB_REPOSITORY/releases/$id"   # an older draft of the same version
+          done < <(gh api "repos/$GITHUB_REPOSITORY/releases" --jq ".[] | select(.tag_name == \"$tag\") | \"\(.id) \(.draft)\"")
+          cd package
+          for suffix in "" "-AMD"; do
+            name="UFC6-Kyty-$tag$suffix"
+            zip -q -r -9 "../$name.zip" "$name"
+          done
+          cd ..
+          sha256sum UFC6-Kyty-*.zip | tee -a "$GITHUB_STEP_SUMMARY"
+          gh release create "$tag" UFC6-Kyty-*.zip --repo "$GITHUB_REPOSITORY" --target "$COMMIT" --draft --prerelease \
+            --title "UFC 6 Kyty $tag (untested test version)" --notes-file source/ufc6/launcher/TESTERS.md

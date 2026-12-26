@@ -1,4 +1,8 @@
-/* UFC 6 Cheats v5 (2026-11-17) - backend. An external trainer for EA SPORTS UFC 6 (PPSA23566, game 01.005 / 01.006)
+// KytyPS5-UFC6: https://github.com/Womack1127/KytyPS5-UFC6
+// Copyright (C) 2026 Womack1127. License: GPL-2.0, see LICENSE. This notice has to stay.
+
+/* UFC 6 Cheats v5 (2026-11-17) - backend. An external trainer for EA SPORTS UFC 6 (PPSA23566). The table is made for
+   game 01.006; on 01.004 and 01.005 the same code is looked for in the running game (Locate).
    running in PORTHEON. Career mode, offline.
 
    Nothing of PORTHEON or the game is touched on disk. While the game's engine process runs, one worker thread here
@@ -26,6 +30,7 @@
 #include <tlhelp32.h>
 #include <psapi.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <stdarg.h>
 #include <string.h>
 
@@ -56,12 +61,33 @@ static int OnBytes(const Win *w, unsigned value, unsigned char *b)
     if (n > 0 && w->imm2 >= 0) memcpy(b + w->imm2, &value, 4);
     return n;
 }
+#include "reloc.inc"
+typedef char assert_reloc_fits[sizeof RELOC / sizeof RELOC[0] == NCHEATS ? 1 : -1];   /* else: python -I gen_reloc.py */
+/* where a cheat's windows are in the running game and what they hold there, when that is not what the table says */
+typedef struct { unsigned long long va; unsigned char off[WMAX], on[WMAX]; } Place;
+static Place g_place[NCHEATS][NWMAX]; static unsigned char g_moved[NCHEATS];
+static unsigned long long VaOf(int c, int i) { return g_moved[c] ? g_place[c][i].va : CHEATS[c].w[i].va; }
+static int LenOf(int c, int i) { return (int)strlen(CHEATS[c].w[i].off) / 2; }
+static int OffOf(int c, int i, unsigned char *b)
+{
+    if (!g_moved[c]) return Hex(CHEATS[c].w[i].off, b, WMAX);
+    memcpy(b, g_place[c][i].off, WMAX); return LenOf(c, i);
+}
+static int OnOf(int c, int i, unsigned value, unsigned char *b)
+{
+    const Win *w = &CHEATS[c].w[i];
+    if (!g_moved[c]) return OnBytes(w, value, b);
+    memcpy(b, g_place[c][i].on, WMAX);
+    if (w->imm1 >= 0) memcpy(b + w->imm1, &value, 4);
+    if (w->imm2 >= 0) memcpy(b + w->imm2, &value, 4);
+    return LenOf(c, i);
+}
 enum { WS_OFF, WS_ON, WS_ONOTHER, WS_ALT, WS_DIFF, WS_UNREAD };
 /* what the n bytes read from one window are: the game's, ours, ours with another amount, an older version's, or neither */
-static int WinState(const unsigned char *cur, int n, const Win *w, unsigned value)
+static int WinState(const unsigned char *cur, int n, int c, int i, unsigned value)
 {
-    unsigned char a[WMAX], b[WMAX], m[WMAX];
-    if (Hex(w->off, a, WMAX) != n || OnBytes(w, value, b) != n) return WS_DIFF;
+    unsigned char a[WMAX], b[WMAX], m[WMAX]; const Win *w = &CHEATS[c].w[i];
+    if (OffOf(c, i, a) != n || OnOf(c, i, value, b) != n) return WS_DIFF;
     if (!memcmp(cur, a, n)) return WS_OFF;
     if (!memcmp(cur, b, n)) return WS_ON;
     if (w->imm1 >= 0 || w->imm2 >= 0) {
@@ -70,7 +96,7 @@ static int WinState(const unsigned char *cur, int n, const Win *w, unsigned valu
         if (w->imm2 >= 0) memcpy(m + w->imm2, b + w->imm2, 4);
         if (!memcmp(m, b, n)) return WS_ONOTHER;
     }
-    if (w->alt[0] && Hex(w->alt, a, WMAX) == n && !memcmp(cur, a, n)) return WS_ALT;
+    if (w->alt[0] && !g_moved[c] && Hex(w->alt, a, WMAX) == n && !memcmp(cur, a, n)) return WS_ALT;
     return WS_DIFF;
 }
 /* the cheat's state from its windows' states. *hookOn: every window that is not a kept cave holds some form of our bytes */
@@ -94,10 +120,10 @@ static int CheatState(HANDLE h, unsigned long long base, int ci, unsigned value,
 {
     const Cheat *c = &CHEATS[ci]; int ws[NWMAX];
     for (int i = 0; i < c->nwin; i++) {
-        unsigned char cur[WMAX]; SIZE_T got = 0; int n = (int)strlen(c->w[i].off) / 2;
+        unsigned char cur[WMAX]; SIZE_T got = 0; int n = LenOf(ci, i);
         if (n <= 0 || n > WMAX) ws[i] = WS_DIFF;
-        else if (!ReadProcessMemory(h, (LPCVOID)(ULONG_PTR)(base + c->w[i].va), cur, n, &got) || got != (SIZE_T)n) ws[i] = WS_UNREAD;
-        else ws[i] = WinState(cur, n, &c->w[i], value);
+        else if (!ReadProcessMemory(h, (LPCVOID)(ULONG_PTR)(base + VaOf(ci, i)), cur, n, &got) || got != (SIZE_T)n) ws[i] = WS_UNREAD;
+        else ws[i] = WinState(cur, n, ci, i, value);
     }
     return Classify(c, ws, hookOn);
 }
@@ -167,7 +193,7 @@ static int Switch(HANDLE h, unsigned long long base, int ci, BOOL on, unsigned v
     const Cheat *c = &CHEATS[ci]; unsigned char tgt[NWMAX][WMAX]; int len[NWMAX], use[NWMAX], r = SW_FAIL;
     for (int i = 0; i < c->nwin; i++) {
         use[i] = on || !c->w[i].keep;
-        len[i] = on ? OnBytes(&c->w[i], value, tgt[i]) : Hex(c->w[i].off, tgt[i], WMAX);
+        len[i] = on ? OnOf(ci, i, value, tgt[i]) : OffOf(ci, i, tgt[i]);
         if (len[i] <= 0) return SW_DIFF;
     }
     for (int attempt = 0; attempt < 40; attempt++) {
@@ -177,15 +203,15 @@ static int Switch(HANDLE h, unsigned long long base, int ci, BOOL on, unsigned v
         for (int i = 0; i < c->nwin && r == SW_OK; i++) {
             unsigned char cur[WMAX]; SIZE_T got = 0; int f, l;
             if (!use[i]) { skip[i] = 1; continue; }
-            if (!ReadProcessMemory(h, (LPCVOID)(ULONG_PTR)(base + c->w[i].va), cur, len[i], &got) || got != (SIZE_T)len[i]) { r = SW_FAIL; break; }
-            if (WinState(cur, len[i], &c->w[i], value) == WS_DIFF) { r = SW_DIFF; break; }
+            if (!ReadProcessMemory(h, (LPCVOID)(ULONG_PTR)(base + VaOf(ci, i)), cur, len[i], &got) || got != (SIZE_T)len[i]) { r = SW_FAIL; break; }
+            if (WinState(cur, len[i], ci, i, value) == WS_DIFF) { r = SW_DIFF; break; }
             if (!DiffSpan(cur, tgt[i], len[i], &f, &l)) { skip[i] = 1; continue; }
-            span[nspan][0] = base + c->w[i].va + f; span[nspan][1] = base + c->w[i].va + l; nspan++;
+            span[nspan][0] = base + VaOf(ci, i) + f; span[nspan][1] = base + VaOf(ci, i) + l; nspan++;
         }
         if (r == SW_OK && ThreadInside(h, span, nspan)) r = SW_BUSY;
         for (int k = 0; k < c->nwin && r == SW_OK; k++) {
             int i = on ? k : c->nwin - 1 - k;
-            if (!skip[i] && !Poke(h, base + c->w[i].va, tgt[i], len[i])) r = SW_FAIL;
+            if (!skip[i] && !Poke(h, base + VaOf(ci, i), tgt[i], len[i])) r = SW_FAIL;
         }
         Freeze(h, FALSE);
         if (r != SW_BUSY) break;
@@ -209,16 +235,203 @@ static void ClearFlag(HANDLE h, unsigned long long base, unsigned long long flag
     if (second && Rd(h, q + o + 8, &v, 4) && v == 1) WriteProcessMemory(h, (LPVOID)(ULONG_PTR)(q + o + 8), &zero, 4, &put);
 }
 
+/* ---------------------------------------------------------------- another game version: the same code elsewhere
+   Between versions the game's code moves by a distance that changes slowly along the file (01.004 to 01.006: 128C0h at
+   4A27305h, 107F0h at 5F0A3A0h). A window's bytes are compared with the calls', jumps' and data loads' displacements left
+   open (reloc.inc). A cheat is used only when every one of its windows is certain:
+   - sure: at least 20 compared bytes, found exactly once, moved about as far as the others and in the same order;
+   - else it must lie at the distance of its sure neighbours: of both when they agree, or of one of them when it has 20
+     compared bytes (the code is there more than once) or when at least two windows of the cheat fit there together;
+   - two windows that name the same function or data must agree on where it is now.
+   Displacements in our own bytes are recomputed from the game's own references to the same target; a target that nothing
+   refers to (the practice flags of the two fight cheats) leaves the cheat unavailable. */
+#define LOC_SPAN  0x800000ULL          /* searched before the first and after the last window */
+#define LOC_CHUNK 0x100000             /* read at once, plus WMAX on both sides */
+#define LOC_SURE  20
+#define LOC_WINS  (NCHEATS * NWMAX)
+typedef struct {
+    int c, i, n, fixed, count, sure, ok, anchor; unsigned key;
+    unsigned long long old, at; unsigned char off[WMAX], cmp[WMAX], cur[WMAX];
+} Loc;
+static long long Moved(const Loc *l) { return (long long)(l->at - l->old); }
+static BOOL Same(const Loc *l, const unsigned char *p)
+{
+    for (int k = 0; k < l->n; k++) if (l->cmp[k] && p[k] != l->off[k]) return FALSE;
+    return TRUE;
+}
+static BOOL FitsAt(HANDLE h, unsigned long long base, Loc *l, unsigned long long at)
+{
+    unsigned char b[WMAX];
+    if (!Rd(h, base + at, b, l->n) || !Same(l, b)) return FALSE;
+    l->at = at; memcpy(l->cur, b, WMAX);
+    return TRUE;
+}
+static int Disp(const unsigned char *p) { int v; memcpy(&v, p, 4); return v; }
+/* where what the table's window l names at place p (offset, instruction end) is now, by the game's own bytes */
+static void Target(const Loc *l, const unsigned char p[2], unsigned long long *was, unsigned long long *now)
+{
+    *was = l->old + p[1] + (long long)Disp(l->off + p[0]); *now = l->at + p[1] + (long long)Disp(l->cur + p[0]);
+}
+static BOOL FindTarget(const Loc *l, int n, unsigned long long was, unsigned long long *now)
+{
+    for (int k = 0; k < n; k++) if (l[k].ok) for (int p = 0; p < 4; p++) {
+        const unsigned char *r = RELOC[l[k].c][l[k].i].off[p]; unsigned long long w, t;
+        if (!r[0]) break;
+        Target(&l[k], r, &w, &t);
+        if (w == was) { *now = t; return TRUE; }
+    }
+    return FALSE;
+}
+static BOOL Rebuild(const Loc *all, int n, const Loc *l, Place *out)   /* the window's bytes at its new place */
+{
+    const Rel *r = &RELOC[l->c][l->i];
+    memset(out, 0, sizeof *out); out->va = l->at; memcpy(out->off, l->cur, l->n);
+    if (Hex(CHEATS[l->c].w[l->i].on, out->on, WMAX) != l->n) return FALSE;
+    for (int p = 0; p < 4 && r->off[p][0]; p++) {                       /* an instruction of the game that our bytes keep */
+        int d = r->off[p][0];
+        if (!memcmp(out->on + d - 1, l->off + d - 1, 5)) memcpy(out->on + d, l->cur + d, 4);
+    }
+    for (int k = r->cmp; k < l->n; k++) out->on[k] = l->cur[k];         /* cut off by the window's end: never ours */
+    for (int p = 0; p < 4 && r->on[p][0]; p++) {
+        int d = r->on[p][0], e = r->on[p][1], v; unsigned char orig[WMAX]; unsigned long long now; long long rel;
+        Hex(CHEATS[l->c].w[l->i].on, orig, WMAX);
+        if (!FindTarget(all, n, l->old + e + (long long)Disp(orig + d), &now)) return FALSE;
+        rel = (long long)(now - (l->at + e)); v = (int)rel;
+        if (v != rel) return FALSE;
+        memcpy(out->on + d, &v, 4);
+    }
+    return TRUE;
+}
+static int ByOld(const void *a, const void *b) { unsigned long long x = ((const Loc *)a)->old, y = ((const Loc *)b)->old; return x < y ? -1 : x > y; }
+static int ByShift(const void *a, const void *b) { long long x = *(const long long *)a, y = *(const long long *)b; return x < y ? -1 : x > y; }
+/* fills g_place for every cheat in `need` whose code is found elsewhere; *sure = how many windows were certain by themselves
+   (few = the game is not fully loaded yet). Returns how many cheats that gave. */
+static int Locate(HANDLE h, unsigned long long base, const unsigned char *need, int *sure)
+{
+    static Loc l[LOC_WINS]; static unsigned char hot[65536]; int n = 0, got = 0, ns = 0; long long sh[LOC_WINS], mid;
+    unsigned long long lo = ~0ULL, hi = 0; unsigned char *buf = (unsigned char *)malloc(LOC_CHUNK + 2 * WMAX);
+    *sure = 0;
+    if (!buf) return 0;
+    memset(hot, 0, sizeof hot);
+    for (int c = 0; c < NCHEATS; c++) for (int i = 0; i < CHEATS[c].nwin; i++) {
+        Loc *x = &l[n++]; int best = -1;
+        memset(x, 0, sizeof *x); x->c = c; x->i = i; x->old = CHEATS[c].w[i].va; x->n = Hex(CHEATS[c].w[i].off, x->off, WMAX);
+        for (int k = 0; k < x->n; k++) x->cmp[k] = k < RELOC[c][i].cmp;
+        for (int p = 0; p < 4 && RELOC[c][i].off[p][0]; p++) memset(x->cmp + RELOC[c][i].off[p][0], 0, 4);
+        for (int k = 0; k < x->n; k++) x->fixed += x->cmp[k];
+        for (int k = 0; k + 4 <= x->n; k++) {                              /* the 4 bytes to search by: the least common ones */
+            int score = 1;
+            if (!x->cmp[k] || !x->cmp[k + 1] || !x->cmp[k + 2] || !x->cmp[k + 3]) continue;
+            for (int q = 0; q < 4; q++) score += !memchr("\0\xcc\x48\x89\x8b\x55\xe5\x41", x->off[k + q], 8);
+            if (score > best) { best = score; x->anchor = k; }
+        }
+        if (best < 0) { free(buf); return 0; }
+        memcpy(&x->key, x->off + x->anchor, 4); hot[x->key & 0xffff] = 1;
+        if (x->old < lo) lo = x->old;
+        if (x->old > hi) hi = x->old;
+    }
+    qsort(l, n, sizeof *l, ByOld);
+    for (unsigned long long at = (lo - LOC_SPAN) & ~0xFFFULL; at < hi + LOC_SPAN; at += LOC_CHUNK) {
+        if (!Rd(h, base + at - WMAX, buf, LOC_CHUNK + 2 * WMAX)) {         /* a hole: page by page, zeros where there is nothing */
+            memset(buf, 0, LOC_CHUNK + 2 * WMAX);
+            Rd(h, base + at - WMAX, buf, WMAX);
+            for (int k = 0; k < LOC_CHUNK; k += 4096) Rd(h, base + at + k, buf + WMAX + k, 4096);
+            Rd(h, base + at + LOC_CHUNK, buf + WMAX + LOC_CHUNK, WMAX);
+        }
+        for (int p = WMAX; p < WMAX + LOC_CHUNK; p++) {
+            unsigned v; unsigned short s; memcpy(&s, buf + p, 2);
+            if (!hot[s]) continue;
+            memcpy(&v, buf + p, 4);
+            for (int k = 0; k < n; k++) if (l[k].key == v && Same(&l[k], buf + p - l[k].anchor)) {
+                if (!l[k].count++) { l[k].at = at + (p - WMAX) - l[k].anchor; memcpy(l[k].cur, buf + p - l[k].anchor, l[k].n); }
+            }
+        }
+    }
+    free(buf);
+    for (int k = 0; k < n; k++) if (l[k].count == 1 && l[k].fixed >= LOC_SURE) sh[ns++] = Moved(&l[k]);
+    if (!ns) return 0;
+    qsort(sh, ns, sizeof *sh, ByShift); mid = sh[ns / 2];
+    for (int k = 0; k < n; k++) l[k].sure = l[k].count == 1 && l[k].fixed >= LOC_SURE && _abs64(Moved(&l[k]) - mid) <= 0x40000;
+    for (int k = 0, last = -1; k < n; k++) if (l[k].sure) {                 /* two that swapped places: neither is certain */
+        if (last >= 0 && l[k].at < l[last].at + l[last].n) l[k].sure = l[last].sure = 0;
+        else last = k;
+    }
+    for (int k = 0; k < n; k++) { l[k].ok = l[k].sure; *sure += l[k].sure; }
+    for (int k = 0; k < n; k++) if (!l[k].sure && !l[k].ok) {
+        int a = k, b = k; long long s[2]; int ns2 = 0;
+        while (a >= 0 && !l[a].sure) a--;
+        while (b < n && !l[b].sure) b++;
+        if (a >= 0 && b < n && Moved(&l[a]) == Moved(&l[b])) { l[k].ok = FitsAt(h, base, &l[k], l[k].old + Moved(&l[a])); continue; }
+        if (a >= 0) s[ns2++] = Moved(&l[a]);
+        if (b < n) s[ns2++] = Moved(&l[b]);
+        for (int q = 0; q < ns2 && !l[k].ok; q++) {                          /* the cheat's other unsure windows between the same two */
+            int with = 0, all = 1;
+            for (int j = a + 1; j < b; j++) if (l[j].c == l[k].c) { if (FitsAt(h, base, &l[j], l[j].old + s[q])) with++; else all = 0; }
+            if (all && (with >= 2 || l[k].fixed >= LOC_SURE)) for (int j = a + 1; j < b; j++) if (l[j].c == l[k].c) l[j].ok = 1;
+        }
+    }
+    for (int again = 1; again; ) {                                         /* the same target at two places: the smaller side is wrong */
+        again = 0;
+        for (int k = 0; k < n; k++) if (l[k].ok) for (int p = 0; p < 4 && RELOC[l[k].c][l[k].i].off[p][0]; p++) {
+            unsigned long long w, t, w2, t2; int with = 0, against = 0;
+            Target(&l[k], RELOC[l[k].c][l[k].i].off[p], &w, &t);
+            for (int j = 0; j < n; j++) if (j != k && l[j].ok) for (int q = 0; q < 4 && RELOC[l[j].c][l[j].i].off[q][0]; q++) {
+                Target(&l[j], RELOC[l[j].c][l[j].i].off[q], &w2, &t2);
+                if (w2 == w) { if (t2 == t) with++; else against++; }
+            }
+            if (against > with) { l[k].ok = 0; again = 1; break; }
+        }
+    }
+    for (int c = 0; c < NCHEATS; c++) {
+        int ok = need[c] && !g_moved[c]; Place at[NWMAX];
+        for (int k = 0; k < n && ok; k++) if (l[k].c == c) ok = l[k].ok && Rebuild(l, n, &l[k], &at[l[k].i]);
+        if (ok) { memcpy(g_place[c], at, sizeof(Place) * CHEATS[c].nwin); g_moved[c] = 1; got++; }
+    }
+    return got;
+}
+/* The game's own bytes at a moved cheat are only known from the first look, before anything is switched on. They are kept
+   for as long as that game runs, so a launcher opened again can still switch the cheats off. */
+typedef struct { char magic[8]; DWORD pid; FILETIME start; unsigned sum; } KeepHead;
+static BOOL KeepPath(wchar_t *p) { DWORD n = GetTempPathW(MAX_PATH - 32, p); if (!n || n > MAX_PATH - 32) return FALSE; wcscat(p, L"ufc6-moved-cheats.bin"); return TRUE; }
+static BOOL KeepNow(HANDLE h, KeepHead *k)
+{
+    FILETIME a, b, c; memset(k, 0, sizeof *k); memcpy(k->magic, "UFC6MV1", 8); k->pid = GetProcessId(h);
+    for (int i = 0; i < NCHEATS; i++) for (int w = 0; w < CHEATS[i].nwin; w++) for (const char *s = CHEATS[i].w[w].on; *s; s++) k->sum = k->sum * 31 + (unsigned char)*s;
+    return GetProcessTimes(h, &k->start, &a, &b, &c);
+}
+static void KeepSave(HANDLE h)
+{
+    wchar_t p[MAX_PATH]; KeepHead k; FILE *f;
+    if (!KeepNow(h, &k) || !KeepPath(p) || !(f = _wfopen(p, L"wb"))) return;
+    fwrite(&k, sizeof k, 1, f); fwrite(g_moved, sizeof g_moved, 1, f); fwrite(g_place, sizeof g_place, 1, f); fclose(f);
+}
+static BOOL KeepLoad(HANDLE h)
+{
+    wchar_t p[MAX_PATH]; KeepHead k, was; FILE *f; BOOL ok;
+    memset(g_moved, 0, sizeof g_moved);
+    if (!KeepNow(h, &k) || !KeepPath(p) || !(f = _wfopen(p, L"rb"))) return FALSE;
+    ok = fread(&was, sizeof was, 1, f) == 1 && !memcmp(&k, &was, sizeof k) && fread(g_moved, sizeof g_moved, 1, f) == 1 && fread(g_place, sizeof g_place, 1, f) == 1;
+    fclose(f);
+    if (!ok) memset(g_moved, 0, sizeof g_moved);
+    return ok;
+}
+
 /* ---------------------------------------------------------------- the career's move data */
 #define GROWTH_SIZE 0x840              /* through the end of xp[195] */
 #define OFF_VEC     0x1F0              /* mPropIdxBySlotIds: begin, end (int[182] once a career is loaded) */
 #define OFF_LEVEL   0x224
 #define OFF_XP      0x530
+/* On another game version the object's vtable is elsewhere. g_vt = 0 then means "any address in the game's data": the
+   object is known by its shape alone (two arrays of 195 in range, a slot table of 182 whose anchors hold), and the first
+   one found tells the vtable. */
+static unsigned long long g_vt = GUEST_BASE + GROWTH_VTABLE;
+static BOOL IsVt(unsigned long long q) { return g_vt ? q == g_vt : q >= GUEST_BASE + 0x8000000 && q < GUEST_BASE + 0xC000000 && !(q & 7); }
 static BOOL GrowthFieldsOk(const unsigned char *p)
 {
-    unsigned long long vt = GUEST_BASE + GROWTH_VTABLE;
+    unsigned long long vt;
     const int *lv = (const int *)(p + OFF_LEVEL), *xp = (const int *)(p + OFF_XP);
-    if (memcmp(p, &vt, 8)) return FALSE;
+    memcpy(&vt, p, 8);
+    if (!IsVt(vt)) return FALSE;
     for (int i = 0; i < NMOVES; i++) if (lv[i] < 0 || lv[i] > 5 || xp[i] < 0 || xp[i] > 1000000) return FALSE;
     return TRUE;
 }
@@ -233,7 +446,7 @@ static BOOL VecOk(const int *vec, BOOL *named)
     if (named) *named = ok;
     return TRUE;
 }
-typedef struct { unsigned long long at, vec; int score; int lv[NMOVES], xp[NMOVES]; BOOL named; } Hit;
+typedef struct { unsigned long long at, vec, vt; int score; int lv[NMOVES], xp[NMOVES]; BOOL named; } Hit;
 #define MAXHITS 48
 /* reads and checks the object at addr; fills x. The object of a closed career has an empty slot table (its destructor
    empties it), and a freshly built one has it all zero: both are refused. */
@@ -243,6 +456,8 @@ static BOOL GrowthRead(HANDLE h, unsigned long long addr, Hit *x)
     if (!Rd(h, addr, g, GROWTH_SIZE) || !GrowthFieldsOk(g)) return FALSE;
     memcpy(&b, g + OFF_VEC, 8); memcpy(&e, g + OFF_VEC + 8, 8);
     if (e - b != NSLOTTYPES * 4ull || !Rd(h, b, vec, sizeof vec) || !VecOk(vec, &x->named)) return FALSE;
+    if (!g_vt && !x->named) return FALSE;
+    memcpy(&x->vt, g, 8);
     x->at = addr; x->vec = b; x->score = 0;
     memcpy(x->lv, g + OFF_LEVEL, sizeof x->lv); memcpy(x->xp, g + OFF_XP, sizeof x->xp);
     for (int i = 0; i < NMOVES; i++) x->score += x->lv[i] + (x->xp[i] != 0);
@@ -312,6 +527,7 @@ static int g_reqFind, g_reqLevels, g_reqLevel; static unsigned char g_reqTake[NM
 static HANDLE g_game; static DWORD g_pid;
 static int g_seen[32], g_foreign[32], g_fail[32], g_shown[32]; static DWORD g_next_try[32];
 static unsigned long long g_gaddr[4]; static int g_gn, g_gmiss;
+static int g_located, g_locTries, g_diffTicks; static DWORD g_locNext;
 static int g_scan; static unsigned long long g_cursor, g_scanned; static Hit g_hits[MAXHITS]; static int g_nhits; static DWORD g_scanEnd;
 
 static void Toast(const wchar_t *fmt, ...)
@@ -337,6 +553,7 @@ static void DropGame(void)
 {
     if (g_game) CloseHandle(g_game);
     g_game = NULL; g_pid = 0; g_gn = 0; g_gmiss = 0; g_scan = M_IDLE;
+    g_located = g_locTries = g_diffTicks = 0; g_locNext = 0; g_vt = GUEST_BASE + GROWTH_VTABLE; memset(g_moved, 0, sizeof g_moved);
     memset(g_seen, 0, sizeof g_seen); memset(g_foreign, 0, sizeof g_foreign); memset(g_fail, 0, sizeof g_fail); memset(g_next_try, 0, sizeof g_next_try);
 }
 static unsigned ParamVal(const Snap *s, int c)
@@ -353,6 +570,7 @@ static void ScanFinish(void)
     for (int i = 0; i < g_nhits; i++) if (GrowthRead(g_game, g_hits[i].at, &keep)) g_hits[n++] = keep;   /* the short-lived ones are gone by now */
     g_gn = PickBest(g_hits, n, g_gaddr, 4); g_gmiss = 0; g_scanEnd = GetTickCount();
     g_scan = g_gn ? M_FOUND : M_NOTFOUND;
+    for (int i = 0; i < n && g_gn; i++) if (g_hits[i].at == g_gaddr[0]) g_vt = g_hits[i].vt;
     if (g_gn) Toast(L"Found your career's move data.");
     else Toast(L"No career found in the game. Load your career (be in the career menus), then press Find.");
 }
@@ -361,9 +579,7 @@ static void ScanStart(void)
     unsigned char b[16], want[16]; int n = Hex(GROWTH_CTOR_BYTES, want, 16);
     if (!g_game) { Toast(L"UFC 6 is not running. Start it and load your career first."); return; }
     if (g_scan == M_SEARCHING) return;
-    if (n <= 0 || !Rd(g_game, GUEST_BASE + GROWTH_CTOR_VA, b, n) || memcmp(b, want, n)) {   /* the object's address is version-bound */
-        g_scan = M_NOCAREER_VERSION; Toast(L"The Moves page is made for game 01.005 / 01.006: this game is another version."); return;
-    }
+    g_vt = n > 0 && Rd(g_game, GUEST_BASE + GROWTH_CTOR_VA, b, n) && !memcmp(b, want, n) ? GUEST_BASE + GROWTH_VTABLE : 0;   /* another version: by shape */
     if (!g_buf) g_buf = (unsigned char *)VirtualAlloc(NULL, SLICE_PAGES * 4096, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
     if (!g_ws) g_ws = (PSAPI_WORKING_SET_EX_INFORMATION *)VirtualAlloc(NULL, SLICE_PAGES * sizeof *g_ws, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
     if (!g_buf || !g_ws) return;
@@ -371,10 +587,12 @@ static void ScanStart(void)
 }
 static void ScanRun(unsigned long long at, SIZE_T len)   /* one run of pages that are in memory */
 {
-    SIZE_T got = 0; unsigned long long want = GUEST_BASE + GROWTH_VTABLE;
+    SIZE_T got = 0;
     if (!ReadProcessMemory(g_game, (LPCVOID)(ULONG_PTR)at, g_buf, len, &got) || got < 8) return;
     const unsigned long long *q = (const unsigned long long *)g_buf;
-    for (SIZE_T i = 0; i < got / 8; i++) if (q[i] == want && g_nhits < MAXHITS && GrowthRead(g_game, at + i * 8, &g_hits[g_nhits])) g_nhits++;
+    for (SIZE_T i = 0; i < got / 8; i++) if (IsVt(q[i]) && g_nhits < MAXHITS
+        && (g_vt || i + OFF_VEC / 8 + 1 >= got / 8 || q[i + OFF_VEC / 8 + 1] - q[i + OFF_VEC / 8] == NSLOTTYPES * 4ull)   /* the cheap look first */
+        && GrowthRead(g_game, at + i * 8, &g_hits[g_nhits])) g_nhits++;
     g_scanned += got;
 }
 static void ScanSlice(void)
@@ -447,6 +665,7 @@ static void Tick(void)
             if (pid != g_pid) { DropGame(); g_pid = pid; }
             g_game = OpenProcess(PROCESS_VM_READ | PROCESS_VM_WRITE | PROCESS_VM_OPERATION | PROCESS_QUERY_INFORMATION | PROCESS_SUSPEND_RESUME | SYNCHRONIZE, FALSE, pid);
             if (!g_game) game = G_DENIED;
+            else g_located = KeepLoad(g_game);
         } else g_pid = 0;
     }
     for (int c = 0; c < NCHEATS; c++) {
@@ -475,6 +694,13 @@ static void Tick(void)
             g_next_try[c] = now + (1000u << g_fail[c]);        /* 2 s, 4 s ... 32 s */
             if (g_fail[c] == 1) Toast(L"\"%s\" could not be written into the game. Trying again; if it stays, start this tool as administrator.", CHEATS[c].name);
         }
+    }
+    if (g_game && diff && !wait && !g_located && ++g_diffTicks >= 2 && (int)(now - g_locNext) >= 0) {   /* the code is loaded and is not 01.006's */
+        unsigned char need[NCHEATS]; int sure, n;
+        for (int c = 0; c < NCHEATS; c++) need[c] = st[c] == ST_DIFF;
+        n = Locate(g_game, GUEST_BASE, need, &sure);
+        g_located = sure >= 8 || ++g_locTries >= 20; g_locNext = GetTickCount() + 2000;      /* else it is still loading */
+        if (n) { KeepSave(g_game); Toast(L"Your game is another version: %d more %s found in it and can be used.", n, n == 1 ? L"cheat was" : L"cheats were"); SetEvent(g_wake); }
     }
     if (g_game) game = wait == NCHEATS ? G_STARTING : diff == NCHEATS ? G_OTHER_VERSION : G_CONNECTED;
 
@@ -562,6 +788,73 @@ void CoreSetLevels(const unsigned char *take, int level)
 
 /* ---------------------------------------------------------------- self-check: the same code on our own memory */
 #define FAILCODE(step, c) ((step) * 100 + (c))
+#include "moved_test.h"
+/* another game version: every cheat whose code is there is found at its new place, works and gives back the game's exact
+   bytes; one that is damaged, or whose data cannot be known, stays unavailable */
+static int MovedSelfTest(void)
+{
+    HANDLE me = GetCurrentProcess(); unsigned long long lo = ~0ULL, hi = 0; int sure, r = 0, want = 0, bad = -1; unsigned char need[NCHEATS], a[WMAX], b[WMAX];
+    for (int c = 0; c < NCHEATS; c++) { need[c] = 1; want += !CHEATS[c].flag; for (int i = 0; i < CHEATS[c].nwin; i++) { if (CHEATS[c].w[i].va < lo) lo = CHEATS[c].w[i].va; if (CHEATS[c].w[i].va > hi) hi = CHEATS[c].w[i].va; } }
+    lo = (lo - LOC_SPAN - 0x2000) & ~0xFFFULL; hi += LOC_SPAN + LOC_CHUNK + 0x2000;
+    unsigned char *mem = (unsigned char *)VirtualAlloc(NULL, (SIZE_T)(hi - lo), MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    if (!mem) return FAILCODE(40, 0);
+    unsigned long long base = (unsigned long long)(ULONG_PTR)mem - lo;
+#define AT(va) (mem + ((va) - lo))
+    memset(g_moved, 0, sizeof g_moved);
+    if (Locate(me, base, need, &sure) || sure) r = FAILCODE(41, 0);                          /* nothing loaded yet */
+    for (int round = 0; round < 4 && !r; round++) {
+        memset(g_moved, 0, sizeof g_moved); memset(mem, 0xCC, (SIZE_T)(hi - lo));
+        for (unsigned long long va = lo + 0x100; va + 64 < hi; va += 0x3B0) {                /* the same function start all over the place */
+            Hex("554889e54157415641554154534883ec18488b07", AT(va), 32); if ((va / 0x3B0) % 3 == 0) Hex("81ec", AT(va) + 14, 4);
+        }
+        for (int c = 0; c < NCHEATS; c++) for (int i = 0; i < CHEATS[c].nwin; i++) { int n = MovedWindow(c, i, a, Hex); memcpy(AT(MovedVa(CHEATS[c].w[i].va)), a, n); }
+        bad = -1;
+        for (int c = 0; c < NCHEATS; c++) {
+            if (round == 1 && !strcmp(CHEATS[c].id, "hype100")) { bad = c; AT(MovedVa(CHEATS[c].w[0].va))[9] ^= 1; }           /* other code there */
+            if (round == 2 && !strcmp(CHEATS[c].id, "sim_sparring")) { bad = c; AT(MovedVa(CHEATS[c].w[0].va))[RELOC[c][0].off[0][0]] ^= 1; }   /* calls something else */
+            if (round == 3 && !strcmp(CHEATS[c].id, "fans_x10")) { MovedWindow(c, 0, a, Hex); memcpy(AT(CHEATS[c].w[0].va + 0x9000), a, 42); }   /* a second copy elsewhere */
+        }
+        int got = Locate(me, base, need, &sure);
+        if (got != want - (bad >= 0) || sure < 8) r = FAILCODE(42 + round, got);
+        for (int c = 0; c < NCHEATS && !r; c++) {
+            const Cheat *ch = &CHEATS[c]; unsigned v = ch->param == 1 ? 1234567u : 0; int hook;
+            if (g_moved[c] != (!ch->flag && c != bad)) { r = FAILCODE(46, c); break; }
+            if (!g_moved[c]) { if (CheatState(me, base, c, v, NULL) != ST_DIFF) r = FAILCODE(47, c); continue; }
+            for (int i = 0; i < ch->nwin && !r; i++) {
+                int n = MovedWindow(c, i, a, Hex);
+                if (VaOf(c, i) != MovedVa(ch->w[i].va) || OffOf(c, i, b) != n || memcmp(a, b, n)) r = FAILCODE(48, c);
+                Hex(ch->w[i].on, a, WMAX); OnOf(c, i, v, b);
+                for (int p = 0; p < 4 && RELOC[c][i].off[p][0]; p++) {                       /* the game's own calls that we keep, too */
+                    int d = RELOC[c][i].off[p][0]; unsigned char t[WMAX], m[WMAX]; Hex(ch->w[i].off, t, WMAX); MovedWindow(c, i, m, Hex);
+                    if (!memcmp(a + d - 1, t + d - 1, 5) && memcmp(b + d, m + d, 4)) r = FAILCODE(55, c);
+                }
+                for (int p = 0; p < 4 && RELOC[c][i].on[p][0]; p++) {                        /* our own calls reach the moved function */
+                    int d = RELOC[c][i].on[p][0], e = RELOC[c][i].on[p][1];
+                    if (VaOf(c, i) + e + (long long)Disp(b + d) != MovedTarget(ch->w[i].va + e + (long long)Disp(a + d))) r = FAILCODE(49, c);
+                }
+            }
+            if (r) break;
+            if (CheatState(me, base, c, v, &hook) != ST_OFF || hook) r = FAILCODE(50, c);
+            else if (Switch(me, base, c, TRUE, v) != SW_OK || CheatState(me, base, c, v, &hook) != ST_ON || !hook) r = FAILCODE(51, c);
+            else if (!round && c == 0) {                                                     /* the launcher is opened again while a cheat is on */
+                static unsigned char was[sizeof g_place]; unsigned char m[sizeof g_moved]; wchar_t p[MAX_PATH]; FILE *f;
+                memcpy(was, g_place, sizeof was); memcpy(m, g_moved, sizeof m); KeepSave(me);
+                memset(g_place, 0, sizeof g_place); memset(g_moved, 0, sizeof g_moved);
+                if (!KeepLoad(me) || memcmp(was, g_place, sizeof was) || memcmp(m, g_moved, sizeof m)) r = FAILCODE(52, 0);
+                if (!r && KeepPath(p) && (f = _wfopen(p, L"r+b")) != NULL) {                    /* another game process: not used */
+                    fseek(f, 8, SEEK_SET); fputc(0xEE, f); fputc(0xEE, f); fclose(f);
+                    if (KeepLoad(me) || g_moved[0]) r = FAILCODE(52, 1);
+                    memcpy(g_moved, m, sizeof m); memcpy(g_place, was, sizeof was); DeleteFileW(p);
+                }
+            }
+            if (!r && (Switch(me, base, c, FALSE, v) != SW_OK || CheatState(me, base, c, v, &hook) != ST_OFF || hook)) r = FAILCODE(53, c);
+            for (int i = 0; i < ch->nwin && !r; i++) { int n = MovedWindow(c, i, a, Hex); if (memcmp(AT(MovedVa(ch->w[i].va)), a, n)) r = FAILCODE(54, c); }
+        }
+    }
+#undef AT
+    memset(g_moved, 0, sizeof g_moved); VirtualFree(mem, 0, MEM_RELEASE);
+    return r;
+}
 int CoreSelfTest(void)
 {
     unsigned long long lo = ~0ULL, hi = 0; HANDLE me = GetCurrentProcess();
@@ -650,7 +943,15 @@ int CoreSelfTest(void)
         hs[2] = hs[1]; hs[2].at = 0x3000;
         if (PickBest(hs, 3, out, 4) != 2 || out[0] != hs[1].at || out[1] != 0x3000) return FAILCODE(35, 0);
         if (PickBest(hs, 1, out, 4) != 1 || PickBest(hs, 0, out, 4) != 0) return FAILCODE(36, 0);
+        /* another game version: the vtable is not known, so the shape and all anchors must hold */
+        g_vt = 0; vt = GUEST_BASE + GROWTH_VTABLE - 0x21000; memcpy(g, &vt, 8); memcpy(g + OFF_VEC, &b, 8); memcpy(g + OFF_VEC + 8, &e, 8);
+        if (!GrowthRead(me, (unsigned long long)(ULONG_PTR)g, &x) || x.vt != vt || x.lv[7] != 5) return FAILCODE(37, 0);
+        vec[SLOT_ANCHOR[1][0]] = 5; if (GrowthRead(me, (unsigned long long)(ULONG_PTR)g, &x)) return FAILCODE(37, 1);
+        vec[SLOT_ANCHOR[1][0]] = SLOT_ANCHOR[1][1]; vt = GUEST_BASE + 0x100000; memcpy(g, &vt, 8);
+        if (GrowthRead(me, (unsigned long long)(ULONG_PTR)g, &x)) return FAILCODE(37, 2);
+        g_vt = GUEST_BASE + GROWTH_VTABLE;
     }
+    {   int r = MovedSelfTest(); if (r) return r; }
     return 0;
 }
 

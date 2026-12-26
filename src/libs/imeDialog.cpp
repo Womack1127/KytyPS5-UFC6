@@ -1,13 +1,17 @@
 #include "libs/imeDialog.h"
 
+#include "common/switches.h"
 #include "libs/errno.h"
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <mutex>
+#include <thread>
 #include <vector>
 
 namespace Libs::Dialog::ImeDialog {
@@ -338,6 +342,25 @@ void ApplyExternalInputs() {
 	}
 }
 
+// KYTY_KEYBOARD_PAUSES_GAME=1 (UFC 6's title profile): the call that opens the keyboard returns when the player closes
+// it. The game asks for the state once a frame until then, so it finds the finished text at its first look, and it
+// draws nothing while the keyboard is up: on two PCs the graphics card was lost just then, at the First name field of
+// the career (GitHub #41; #32 closed at the nickname). The keyboard itself runs clean under the Vulkan error checker.
+// Keys and filters are handled here meanwhile, which ImeDialogGetStatus does otherwise.
+void WaitUntilClosed(uint64_t generation) {
+	for (;;) {
+		ApplyExternalInputs();
+		ApplyFilterAndCommit();
+		{
+			std::scoped_lock lock(g_mutex);
+			if (!MatchRunningGeneration(generation)) {
+				return;
+			}
+		}
+		std::this_thread::sleep_for(std::chrono::milliseconds(5));
+	}
+}
+
 } // namespace
 
 int KYTY_SYSV_ABI ImeDialogGetPanelSize(const Param* param, uint32_t* width, uint32_t* height) {
@@ -405,7 +428,16 @@ int KYTY_SYSV_ABI ImeDialogInit(const Param* param, const ExtendedParam* extende
 		g_status.store(Status::Running, std::memory_order_release);
 		g_revision.store(g_state.revision, std::memory_order_release);
 	}
+	const char* pauses = KYTY_GETENV("KYTY_KEYBOARD_PAUSES_GAME");
+	const bool  wait   = pauses != nullptr && pauses[0] == '1';
+	std::printf("text keyboard: open%s\n", wait ? ", the game waits for it" : "");
+	std::fflush(stdout);
 	NotifyVisibility(true, generation);
+	if (wait) {
+		WaitUntilClosed(generation);
+		std::printf("text keyboard: closed, the game goes on\n");
+		std::fflush(stdout);
+	}
 	return OK;
 }
 

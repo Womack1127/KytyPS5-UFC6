@@ -1,10 +1,14 @@
-/* UFC 6 Launcher - native Win32 + GDI+ interface.
+// KytyPS5-UFC6: https://github.com/Womack1127/KytyPS5-UFC6
+// Copyright (C) 2026 Womack1127. License: GPL-2.0, see LICENSE. This notice has to stay.
+
+/* The UFC 6 launcher (its name: brand.h) - native Win32 + GDI+ interface.
    One portable window, no child controls: drawn into a 32-bit back buffer (GDI ClearType text + GDI+ anti-aliased
    shapes, gradients, and runtime-loaded key art) and blitted to the window.
      UFC6-Cheats.exe                 the launcher & cheats tool
      UFC6-Cheats.exe --selftest      backend self-check, exit code 0 = passed
      UFC6-Cheats.exe --readonly      shows everything, writes nothing into the game
-     UFC6-Cheats.exe --demo [page]   demo data (0-4 cheats, 5 home, 6-12 settings tabs) */
+     UFC6-Cheats.exe --demo [page]   demo data (0-4 cheats, 5 home, 6-12 settings tabs)
+     UFC6-Cheats.exe --nvidia-fetch-test   fetches NVIDIA's files from NVIDIA into a temporary folder, exit code 0 = they arrived */
 #define _CRT_SECURE_NO_WARNINGS
 #include <windows.h>
 #include <windowsx.h>
@@ -21,6 +25,7 @@
 #include <tlhelp32.h>
 #include "core.h"
 #include "launch.h"
+#include "brand.h"
 
 #pragma comment(lib, "gdiplus.lib")
 #pragma comment(lib, "dwmapi.lib")
@@ -30,9 +35,9 @@
 
 using namespace Gdiplus;
 
-#define APP_TITLE L"UFC 6"
+#define APP_TITLE BRAND_NAME
 #ifdef UFC6_PUBLIC
-#define APP_VER   L"v1.3.6"
+#define APP_VER   BRAND_VERSION
 #define APP_BUILD L"public"
 #else
 #define APP_VER   L"v10"
@@ -44,21 +49,24 @@ using namespace Gdiplus;
 #define WM_DLSS_DONE     (WM_APP + 4)
 #define WM_UPDATE_FOUND  (WM_APP + 5)
 #define WM_UPDATE_READY  (WM_APP + 6)
+#define WM_NV_PROGRESS   (WM_APP + 7)
 
-/* Color palette: deep obsidian surfaces + UFC octagon crimson accent */
+/* Color palette: midnight-blue surfaces; blue corner = what you can press, red corner = the brand's other half
+   (the mark, PLAY's slash, the hero). Red anywhere else means an error or a high cost. */
 enum {
-    BG0      = 0x0B0D11,   /* sidebar & chrome */
-    BG1      = 0x101318,   /* main viewport */
-    SURF     = 0x161A22,   /* card surface */
-    SURF2    = 0x1F2530,   /* hover / secondary control */
-    SURF3    = 0x28303E,   /* active segment */
-    LINE     = 0x232936,   /* hairline border */
-    LINE2    = 0x353E50,   /* highlighted border */
-    TXT      = 0xF0F2F5,   /* primary text */
-    TXT2     = 0x9BA3B2,   /* secondary text */
-    TXT3     = 0x626A7A,   /* muted text */
-    ACC      = 0xE5393F,   /* primary crimson */
-    ACC_HI   = 0xF25258,   /* hover crimson */
+    BG0      = 0x0A0E17,   /* sidebar & chrome */
+    BG1      = 0x0F1420,   /* main viewport */
+    SURF     = 0x161D2C,   /* card surface */
+    SURF2    = 0x1F283A,   /* hover / secondary control */
+    SURF3    = 0x2A354B,   /* active segment */
+    LINE     = 0x222C3F,   /* hairline border */
+    LINE2    = 0x36445F,   /* highlighted border */
+    TXT      = 0xF1F4F9,   /* primary text */
+    TXT2     = 0x9CA8BD,   /* secondary text */
+    TXT3     = 0x74819A,   /* muted text */
+    ACC      = BRAND_BLUE, /* primary: buttons, switches, the open page */
+    ACC_HI   = 0x5B93FF,   /* hover, and the accent as text */
+    RED      = BRAND_RED,  /* brand red */
     OK       = 0x2ED573,   /* emerald connected/valid */
     WARN     = 0xF5A623,   /* amber experimental/warning */
     ERRC     = 0xFF4757,   /* red error */
@@ -72,7 +80,8 @@ enum {
     STRIP         = 34,
     PAGE_MOVES    = NGROUPS,
     PAGE_PLAY     = NGROUPS + 1,
-    PAGE_SETTINGS = NGROUPS + 2
+    PAGE_SETTINGS = NGROUPS + 2,
+    PAGE_CONTROLS = NGROUPS + 3
 };
 
 /* ---- device & typography */
@@ -184,7 +193,7 @@ static int Text(HFONT f, unsigned c, int x, int y, int w, int h, const wchar_t *
     RECT r = { x, y, x + w, y + h };
     g_g->Flush(FlushIntentionSync);
     SelectObject(g_dc, f); SetTextColor(g_dc, Rgb(c));
-    DrawTextW(g_dc, s, -1, &r, fl | DT_SINGLELINE | DT_NOPREFIX | DT_VCENTER | DT_END_ELLIPSIS);
+    DrawTextW(g_dc, s, -1, &r, fl | DT_NOPREFIX | DT_END_ELLIPSIS | (fl & DT_WORDBREAK ? 0 : DT_SINGLELINE | DT_VCENTER));
     GdiFlush();
     return TextW(f, s);
 }
@@ -254,6 +263,8 @@ static int g_autoFind = 0;
 static int g_lv[NLOPTS];
 static LaunchConfig g_cfg;
 static LaunchPathStatus g_pstat;
+static wchar_t g_gameVer[32];   /* the chosen game folder's version, "" = not known */
+static int g_gameNoInfo;        /* that folder has no readable sce_sys\\param.json (LaunchGameInfoMissing) */
 static LaunchGpuList g_gpus;
 static LaunchSession g_sess;
 static wchar_t g_launchMsg[300]; static int g_launchErr = 0;
@@ -261,11 +272,15 @@ static int g_editName = 0;
 static wchar_t g_nameBuf[32];
 static X20Status g_x20st;
 static int g_x20TestBusy = 0;
-static int g_dlssBusy = 0;
+static int g_dlssBusy = 0;             /* NVIDIA's files are being fetched: 1 = nvngx_dlss.dll, 2 = the Streamline package */
 static wchar_t g_dlssTarget[MAX_PATH];
+static volatile LONG g_nvPct = -1;     /* how far the download is, in percent; -1 = not known */
+static volatile LONG g_nvStep = 0;     /* 0 = downloading, 1 = checking and unpacking */
+static int g_nvNeed = 0;               /* LaunchNvNeed for the chosen options, as of RefreshPaths */
 /* Updates: only a release folder (version.txt from make_release.py) checks GitHub for a newer release. */
 static wchar_t g_myVer[32], g_updTag[32], g_updZipName[96], g_updApply[MAX_PATH];
-static wchar_t g_updNotes[2048];
+static wchar_t g_updNotes[16384];                       /* notes that do not fit are not shown at all: v1.3.6's 2,351 were too long for 2048 */
+static char g_updHash[65];   /* the zip's SHA-256 from GitHub's release list; empty = none listed */
 static int g_updAvail = 0, g_updBusy = 0, g_updAmd = 0;
 static HWND g_bleDlg = NULL;
 
@@ -278,7 +293,8 @@ enum {
     H_COLOR_SWATCH, H_COLOR_PICK, H_NAME_BOX,
     H_BROWSE_PATH, H_DETECT_PATHS, H_ADV_TOGGLE,
     H_X20_TEST, H_X20_LOG, H_DLSS_DOWNLOAD, H_UPDATE, H_CHEATS_FOLDER, H_REPORT, H_AUTO, H_PTG_LOBBY, H_PTG_SOURCE,
-    H_NVFG_SL, H_NVFG_UNLOCK, H_NVFG_DIR
+    H_NVFG_SL, H_NVFG_UNLOCK, H_NVFG_DIR, H_NVFG_GET, H_BROWSE_ZAR,
+    H_CTL_TAB, H_CTL_KEY, H_CTL_PAD, H_CTL_RESET, H_CTL_SPEED
 };
 static int g_cheatsOpen = 0;   /* the sidebar's Cheats folder starts closed */
 
@@ -322,11 +338,36 @@ static void RefreshPaths(void)
         if (!g_lv[LO_PRO]) g_pstat.itemOk[LPATH_DLSS] = 2;
         if (!g_lv[LO_TUNED]) g_pstat.itemOk[LPATH_SHADERS] = 2;
         g_x20st.state = g_lv[LO_X20] ? X20_RUNNING : X20_STOPPED;
+        wcscpy(g_gameVer, L"01.006.000");
         return;
     }
     LaunchValidatePaths(g_lv, &g_cfg, &g_pstat);
+    {
+        LaunchPc pc; LaunchDetectPc(g_lv, &g_cfg, &pc);
+        g_nvNeed = LaunchNvNeed(g_lv, &g_cfg, &pc);
+    }
+    LaunchGameVersion(g_cfg.gameDir, g_gameVer, 32);
+    g_gameNoInfo = LaunchGameInfoMissing(g_cfg.gameDir);
     X20GetStatus(&g_cfg, &g_x20st);
     LoadHeroArt(g_cfg.gameDir);
+}
+
+/* PS5 Pro + DLSS is chosen on a card that can run it, and the only thing in the way is NVIDIA's nvngx_dlss.dll */
+static int NvDlssOnlyMissing(void)
+{
+    return !g_demo && !g_pstat.ok && (g_nvNeed & LNV_DLSS) && g_pstat.itemOk[LPATH_RUN] && g_pstat.itemOk[LPATH_GAME] &&
+           !g_pstat.itemOk[LPATH_DLSS] && g_pstat.itemOk[LPATH_SHADERS];
+}
+
+/* What a button says while NVIDIA's files are fetched */
+static const wchar_t *NvBusyText(wchar_t *buf, int n)
+{
+    LONG pct = g_nvPct;
+    if (g_nvStep) lstrcpynW(buf, L"Unpacking...", n);
+    else if (pct >= 0) _snwprintf(buf, n, L"Downloading %ld%%", pct);
+    else lstrcpynW(buf, L"Downloading...", n);
+    buf[n - 1] = 0;
+    return buf;
 }
 
 /* ---- reusable UI components */
@@ -380,12 +421,61 @@ static void Button(int x, int y, int w, int h, const wchar_t *s, int style, int 
         FillRR((float)x, (float)y, (float)w, (float)h, (float)S(7), bg);
     } else if (style == 1) {
         Box(x, y, w, h, S(7), over ? SURF3 : SURF2, over ? LINE2 : LINE);
-    } else if (style == 3) { /* subtle crimson outline */
+    } else if (style == 3) { /* subtle accent outline */
         Box(x, y, w, h, S(7), over ? Mix(SURF, ACC, .22f) : Mix(SURF, ACC, .12f), Mix(SURF, ACC, .55f));
     }
     unsigned tc = disabled ? TXT3 : (style == 0 ? WHITE : style == 1 ? TXT : style == 3 ? ACC_HI : (over ? TXT : TXT2));
     Text(F_SMALLB, tc, x, y, w, h, s, DT_CENTER);
     if (!disabled) AddHot(x, y, w, h, kind, a, b);
+}
+
+/* ---- the brand's mark: a tile cut by a slash, red left and blue right, with a white W */
+static const float MARK_W[][2] = {   /* the W's left half in a 1 x 1 tile, the right half mirrors it; makeicon.py reads it */
+    { .10f, .27f }, { .26f, .27f }, { .345f, .555f }, { .425f, .27f }, { .50f, .27f },
+    { .50f, .485f }, { .425f, .74f }, { .265f, .74f }
+};
+enum { NMARK = sizeof MARK_W / sizeof MARK_W[0] };
+
+/* fills the clip's left part up to a slash through (cut, middle), leaning right at the top */
+static void Slash(float x, float y, float cut, float h, float lean, Color c)
+{
+    PointF p[4] = { PointF(x, y), PointF(cut + lean, y), PointF(cut - lean, y + h), PointF(x, y + h) };
+    SolidBrush b(c); g_g->FillPolygon(&b, p, 4);
+}
+
+static void MarkW(float x, float y, float size, Color left, Color right)
+{
+    PointF p[NMARK];
+    for (int side = 0; side < 2; side++) {
+        for (int i = 0; i < NMARK; i++) p[i] = PointF(x + (side ? 1 - MARK_W[i][0] : MARK_W[i][0]) * size, y + MARK_W[i][1] * size);
+        SolidBrush b(side ? right : left); g_g->FillPolygon(&b, p, NMARK);
+    }
+}
+
+static void Mark(int x, int y, int size)
+{
+    GraphicsPath tile; BuildRR(tile, (float)x, (float)y, (float)size, (float)size, size * .22f);
+    SolidBrush blue(Gc(BRAND_BLUE)); g_g->FillPath(&blue, &tile);
+    GraphicsState st = g_g->Save();
+    g_g->SetClip(&tile);
+    Slash((float)x, (float)y, x + size * .5f, (float)size, size * .12f, Gc(RED));
+    MarkW((float)x, (float)y, (float)size, Gc(WHITE), Gc(WHITE));
+    g_g->Restore(st);
+}
+
+/* PLAY and CHOOSE GAME: the icon in the red corner, the word on blue */
+static void PlayButton(int x, int y, int w, int h, const wchar_t *icon, const wchar_t *word, int kind, int a)
+{
+    int over = Over(kind, a, 0);
+    GraphicsPath box; BuildRR(box, (float)x, (float)y, (float)w, (float)h, (float)S(10));
+    SolidBrush blue(Gc(over ? ACC_HI : ACC)); g_g->FillPath(&blue, &box);
+    GraphicsState st = g_g->Save();
+    g_g->SetClip(&box);
+    Slash((float)x, (float)y, (float)(x + S(50)), (float)h, (float)S(8), Gc(over ? Mix(RED, WHITE, .16f) : RED));
+    g_g->Restore(st);
+    Text(F_ICON, WHITE, x, y, S(48), h, icon, DT_CENTER);
+    Text(F_PLAY, WHITE, x + S(54), y, w - S(60), h, word, DT_CENTER);
+    AddHot(x, y, w, h, kind, a, 0);
 }
 
 /* ---- HOME / PLAY HERO SCREEN */
@@ -408,36 +498,39 @@ static void DrawHeroBackdrop(int x, int y, int w, int h)
         LinearGradientBrush side(Point(x, y), Point(x + w, y), Gc(BG0, 210), Gc(BG0, 35));
         g_g->FillRectangle(&side, x, y, w, h);
     } else {
-        /* sleek procedural AAA launcher hero backdrop when game art is absent */
-        LinearGradientBrush bg(Point(x, y), Point(x + w, y + h), Color(255, 22, 26, 36), Color(255, 13, 15, 20));
+        /* no game art: the two corners, red light from the left and blue from the right, and the W large on the right */
+        LinearGradientBrush bg(Point(x, y), Point(x + w, y + h), Gc(SURF), Gc(BG0));
         g_g->FillRectangle(&bg, x, y, w, h);
-
-        /* subtle crimson spotlight glow on left */
-        GraphicsPath gp; gp.AddEllipse(x - w * 0.15f, y - h * 0.35f, w * 0.85f, h * 1.85f);
-        PathGradientBrush glow(&gp);
-        glow.SetCenterColor(Color(72, 229, 57, 63));
-        Color surr(0, 229, 57, 63); int cnt = 1; glow.SetSurroundColors(&surr, &cnt);
-        g_g->FillPath(&glow, &gp);
-
-        /* subtle geometric octagon rings on right */
-        Pen ring1(Color(28, 255, 255, 255), (REAL)S(1));
-        Pen ring2(Color(42, 229, 57, 63), (REAL)S(2));
-        float cx = x + w * 0.78f, cy = y + h * 0.45f;
         for (int k = 0; k < 2; k++) {
-            float rad = (float)S(k == 0 ? 110 : 155);
-            PointF pts[8];
-            for (int i = 0; i < 8; i++) {
-                double a = (i * 45.0 + 22.5) * 3.14159265 / 180.0;
-                pts[i] = PointF(cx + (float)(cos(a) * rad), cy + (float)(sin(a) * rad));
-            }
-            g_g->DrawPolygon(k == 0 ? &ring2 : &ring1, pts, 8);
+            unsigned c = k ? ACC : RED;
+            GraphicsPath gp; gp.AddEllipse(k ? x + w * .42f : x - w * .38f, y - h * .55f, w * .92f, h * 2.1f);
+            PathGradientBrush glow(&gp);
+            glow.SetCenterColor(Gc(c, k ? 74 : 58));
+            Color rim = Gc(c, 0); int cnt = 1; glow.SetSurroundColors(&rim, &cnt);
+            g_g->FillPath(&glow, &gp);
         }
+        MarkW(x + w - h * 1.62f, y - h * .34f, h * 1.62f, Gc(RED, 60), Gc(ACC, 82));
     }
 
     g_g->Restore(st);
     /* crisp 1px outer border */
     Pen border(Gc(LINE2, 160), (REAL)g_px);
     g_g->DrawPath(&border, &clip);
+}
+
+/* The settings as they are, for the advice after a crash. */
+static unsigned RiskNow(void)
+{
+    unsigned b = LaunchRiskBits(g_lv);
+    for (int c = 0; c < NCHEATS; c++) if (g_s.want[c]) { b |= LRISK_CHEATS; break; }
+    return b;
+}
+
+/* The last game, with the one cause that needs the game folder: the game ended itself. */
+static void ReadSession(void)
+{
+    LaunchGetLastSession(&g_sess);
+    if (g_sess.selfExit && !g_sess.why[0]) LaunchSelfExitText(LaunchGameInfoMissing(g_cfg.gameDir), g_sess.why, 240);
 }
 
 static void PagePlay(int x, int y0, int w)
@@ -451,7 +544,8 @@ static void PagePlay(int x, int y0, int w)
     DrawHeroBackdrop(x, y, w, hh);
 
     /* Top-left tag */
-    const wchar_t *tag = running ? L"RUNNING" : (elsewhere ? L"RUNNING (EXTERNAL)" : L"KYTY PS5  \x00B7  01.006");
+    wchar_t idle[64]; _snwprintf(idle, 64, g_gameVer[0] ? L"KYTY PS5  \x00B7  %.6s" : L"KYTY PS5", g_gameVer); idle[63] = 0;
+    const wchar_t *tag = running ? L"RUNNING" : (elsewhere ? L"RUNNING (EXTERNAL)" : idle);
     unsigned tagCol = (running || elsewhere) ? OK : TXT2;
     int tagW = TextW(F_SMALLB, tag) + S(26);
     FillRR((float)(x + S(24)), (float)(y + S(22)), (float)tagW, (float)S(24), (float)S(12), BG0, 200);
@@ -467,9 +561,12 @@ static void PagePlay(int x, int y0, int w)
                        : elsewhere ? L"Game detected in memory. Cheats are connected and live."
                        : !g_pstat.ok && g_pstat.itemOk[LPATH_RUN] && !g_pstat.itemOk[LPATH_GAME]
                            ? L"Choose your UFC 6 game folder once (the folder with eboot.bin), then press PLAY."
+                       : g_dlssBusy == 2 ? L"Getting NVIDIA's frame generation files. PLAY comes back when it is done."
+                       : g_dlssBusy ? L"Getting NVIDIA's DLSS file. PLAY comes back when it is done."
+                       : NvDlssOnlyMissing() ? L"One download is missing: NVIDIA's DLSS file. Press GET DLSS."
                        : !g_pstat.ok ? L"One or more required paths need attention before launching."
                        : L"Ready to launch with tuned engine switches and active patches.";
-    Text(F_BODY, !g_pstat.ok && !running && !elsewhere ? WARN : TXT2, x + S(24), y + hh - S(38), w - S(260), S(22), sub, 0);
+    Text(F_BODY, (!g_pstat.ok || g_dlssBusy) && !running && !elsewhere ? WARN : TXT2, x + S(24), y + hh - S(38), w - S(260), S(22), sub, 0);
 
     /* Bottom-right big Play CTA */
     int pbw = S(196), pbh = S(50), pbx = x + w - S(24) - pbw, pby = y + hh - S(24) - pbh;
@@ -479,20 +576,20 @@ static void PagePlay(int x, int y0, int w)
         Text(F_PLAY, OK, pbx + S(14), pby, pbw - S(14), pbh, L"RUNNING", DT_CENTER);
     } else if (!g_pstat.ok && g_pstat.itemOk[LPATH_RUN] && !g_pstat.itemOk[LPATH_GAME]) {
         /* first start: the one thing missing is the game folder, so the big button asks for it */
-        int over = Over(H_BROWSE_PATH, LPATH_GAME, 0);
-        FillRR((float)pbx, (float)pby, (float)pbw, (float)pbh, (float)S(10), over ? ACC_HI : ACC);
-        Text(F_ICON, WHITE, pbx + S(18), pby, S(22), pbh, L"\xE8B7", 0);
-        Text(F_PLAY, WHITE, pbx + S(30), pby, pbw - S(30), pbh, L"CHOOSE GAME", DT_CENTER);
-        AddHot(pbx, pby, pbw, pbh, H_BROWSE_PATH, LPATH_GAME, 0);
+        PlayButton(pbx, pby, pbw, pbh, L"\xE8B7", L"CHOOSE GAME", H_BROWSE_PATH, LPATH_GAME);
+    } else if (g_dlssBusy) {
+        /* NVIDIA's files are on their way: how far, where PLAY is */
+        wchar_t busy[32];
+        Box(pbx, pby, pbw, pbh, S(10), SURF2, LINE2);
+        Text(F_NAME, TXT2, pbx, pby, pbw, pbh, NvBusyText(busy, 32), DT_CENTER);
+    } else if (NvDlssOnlyMissing()) {
+        /* PS5 Pro + DLSS on an RTX card and only NVIDIA's file is missing: the big button gets it */
+        PlayButton(pbx, pby, pbw, pbh, L"\xE896", L"GET DLSS", H_DLSS_DOWNLOAD, 0);
     } else if (!g_pstat.ok) {
         Box(pbx, pby, pbw, pbh, S(10), SURF2, LINE2);
         Text(F_PLAY, TXT3, pbx, pby, pbw, pbh, L"PLAY", DT_CENTER);
     } else {
-        int over = Over(H_PLAY, 0, 0);
-        FillRR((float)pbx, (float)pby, (float)pbw, (float)pbh, (float)S(10), over ? ACC_HI : ACC);
-        Text(F_ICON, WHITE, pbx + S(52), pby, S(22), pbh, L"\xE768", 0);
-        Text(F_PLAY, WHITE, pbx + S(18), pby, pbw - S(18), pbh, L"PLAY", DT_CENTER);
-        AddHot(pbx, pby, pbw, pbh, H_PLAY, 0, 0);
+        PlayButton(pbx, pby, pbw, pbh, L"\xE768", L"PLAY", H_PLAY, 0);
     }
     y += hh + S(16);
 
@@ -501,11 +598,44 @@ static void PagePlay(int x, int y0, int w)
         int eh = S(52);
         Box(x, y, w, eh, S(8), Mix(SURF, ERRC, .14f), Mix(SURF, ERRC, .55f));
         Text(F_ICON, ERRC, x + S(16), y, S(22), eh, L"\xE7BA", 0);
-        Text(F_BODY, TXT, x + S(44), y, w - S(190), eh, g_pstat.summary, 0);
+        Text(F_BODY, TXT, x + S(44), y, w - S(190), eh,
+             NvDlssOnlyMissing() ? L"PS5 Pro + DLSS needs NVIDIA's DLSS file (about 60 MB). Download it, or turn off PS5 Pro."
+                                 : g_pstat.summary, 0);
         if (g_pstat.itemOk[LPATH_RUN] && !g_pstat.itemOk[LPATH_GAME])
             Button(x + w - S(130), y + S(10), S(116), S(32), L"Choose folder", 3, H_BROWSE_PATH, LPATH_GAME);
-        else
+        else if (NvDlssOnlyMissing()) {
+            wchar_t busy[32];
+            Button(x + w - S(130), y + S(10), S(116), S(32), g_dlssBusy ? NvBusyText(busy, 32) : L"Download", 3, H_DLSS_DOWNLOAD, 0, 0, g_dlssBusy);
+        } else
             Button(x + w - S(130), y + S(10), S(116), S(32), L"Fix paths", 3, H_GOTO_SET, LTAB_ADVANCED);
+        y += eh + S(14);
+    }
+
+    /* 2b. An older game version: what does not fit it is left out, and we want to hear about it */
+    if (g_pstat.ok && !running && !elsewhere && LaunchGameVersionOld(g_gameVer)) {
+        int eh = S(58); wchar_t vm[64];
+        _snwprintf(vm, 64, L"Your game is version %.6s", g_gameVer); vm[63] = 0;
+        Box(x, y, w, eh, S(8), Mix(SURF, WARN, .12f), Mix(SURF, WARN, .50f));
+        Text(F_ICON, WARN, x + S(16), y, S(22), eh, L"\xE7BA", 0);
+        Text(F_NAME, TXT, x + S(44), y + S(8), w - S(60), S(22), vm, 0);
+        Text(F_SMALL, TXT2, x + S(44), y + S(30), w - S(60), S(20),
+             L"It should work as well as 01.006, and we are still testing that. If something is missing or it crashes, please click Report a problem.", 0);
+        y += eh + S(14);
+    }
+
+    /* 2c. A game folder without its sce_sys files: PLAY still works, but players with such folders reported
+       crashes at the start (GitHub #13, #36, #38) */
+    if (g_pstat.ok && !running && !elsewhere && g_gameNoInfo) {
+        int eh = S(76);
+        Box(x, y, w, eh, S(8), Mix(SURF, WARN, .12f), Mix(SURF, WARN, .50f));
+        Text(F_ICON, WARN, x + S(16), y, S(22), eh, L"\xE7BA", 0);
+        Text(F_NAME, TXT, x + S(44), y + S(8), w - S(190), S(22), g_gameNoInfo == 1 ? L"One game file is missing" : L"This may not be UFC 6", 0);
+        Text(F_SMALL, TXT2, x + S(44), y + S(31), w - S(190), S(38),
+             g_gameNoInfo == 1 ? L"The game should start without sce_sys\\param.json, too. If it crashes, copy the whole sce_sys folder from your game dump "
+                                 L"next to eboot.bin."
+                               : L"The file sce_sys\\param.json is missing, and eboot.bin is not from a UFC 6 version we know. The game may crash at the "
+                                 L"start. Please check that this is your UFC 6 folder.", DT_WORDBREAK);
+        Button(x + w - S(130), y + (eh - S(32)) / 2, S(116), S(32), L"Choose folder", 3, H_BROWSE_PATH, LPATH_GAME);
         y += eh + S(14);
     }
 
@@ -520,14 +650,24 @@ static void PagePlay(int x, int y0, int w)
     }
 
     /* 3b. The last game ended with an error: offer the report */
-    if (!running && !elsewhere && g_sess.exitKnown && g_sess.exitCode) {
-        int eh = S(52);
-        wchar_t cm[160];
-        _snwprintf(cm, 160, L"Your last game crashed (code 0x%08lX). Report a problem collects everything for us.", g_sess.exitCode); cm[159] = 0;
+    if (!running && !elsewhere && g_sess.exitKnown && (g_sess.exitCode || g_sess.selfExit)) {
+        wchar_t cm[160], adv[280];
+        LaunchCrashAdvice(&g_sess, RiskNow(), adv, 280);                 /* which setting to turn off next, or empty */
+        int eh = (g_sess.why[0] ? S(72) : adv[0] ? S(36) : S(52)) + (adv[0] ? S(38) : 0);
+        _snwprintf(cm, 160, L"Your last game crashed (code 0x%08lX). Please report it: on GitHub, or on the Dynasty Team Discord server.", g_sess.exitCode); cm[159] = 0;
         Box(x, y, w, eh, S(8), Mix(SURF, WARN, .12f), Mix(SURF, WARN, .50f));
         Text(F_ICON, WARN, x + S(16), y, S(22), eh, L"\xE7BA", 0);
-        Text(F_BODY, TXT, x + S(44), y, w - S(210), eh, cm, 0);
-        Button(x + w - S(150), y + S(10), S(136), S(32), L"Report a problem", 3, H_REPORT, 0);
+        int ay = y + S(30);
+        if (g_sess.why[0]) {                                             /* a cause we know: say what to do about it */
+            Text(F_NAME, TXT, x + S(44), y + S(7), w - S(210), S(20), L"Why your last game closed", 0);
+            Text(F_SMALL, TXT2, x + S(44), y + S(28), w - S(210), S(38), g_sess.why, DT_WORDBREAK);
+            ay = y + S(68);
+        } else if (adv[0])
+            Text(F_SMALL, TXT2, x + S(44), y + S(8), w - S(210), S(20), cm, 0);
+        else
+            Text(F_BODY, TXT, x + S(44), y, w - S(210), eh, cm, 0);
+        if (adv[0]) Text(F_SMALL, TXT, x + S(44), ay, w - S(210), S(38), adv, DT_WORDBREAK);
+        Button(x + w - S(150), y + (eh - S(32)) / 2, S(136), S(32), L"Report a problem", 3, H_REPORT, 0);
         y += eh + S(14);
     }
 
@@ -557,7 +697,7 @@ static void PagePlay(int x, int y0, int w)
     Text(F_NAME, TXT, x2 + S(18), y + S(40), cw - S(36), S(24), ptitle, 0);
     wchar_t ginfo[96];
     _snwprintf(ginfo, 96, L"Shadows: %s  \x00B7  Crowd: %s",
-               LOPTS[LO_SHADOWQ].vals[g_lv[LO_SHADOWQ]], g_lv[LO_CROWD] ? L"Off" : L"On");
+               LOPTS[LO_SHADOWQ].vals[g_lv[LO_SHADOWQ]], LOPTS[LO_CROWD].vals[g_lv[LO_CROWD]]);
     Text(F_SMALL, TXT2, x2 + S(18), y + S(66), cw - S(36), S(20), ginfo, 0);
     Button(x2 + S(18), y + ch - S(42), cw - S(36), S(28), L"Graphics settings", 1, H_GOTO_SET, LTAB_GRAPHICS);
 
@@ -571,7 +711,8 @@ static void PagePlay(int x, int y0, int w)
     if (g_s.game == G_CONNECTED) _snwprintf(ctitle, 64, L"%d of %d active", on, NCHEATS);
     else _snwprintf(ctitle, 64, L"%d armed for launch", want);
     Text(F_NAME, TXT, x3 + S(18), y + S(40), cw - S(36), S(24), ctitle, 0);
-    const wchar_t *csub = g_s.game == G_CONNECTED ? L"Connected to UFC 6 (01.006)"
+    wchar_t conn[64]; _snwprintf(conn, 64, g_gameVer[0] ? L"Connected to UFC 6 (%.6s)" : L"Connected to UFC 6", g_gameVer); conn[63] = 0;
+    const wchar_t *csub = g_s.game == G_CONNECTED ? conn
                         : g_s.game == G_DENIED ? L"Run as administrator to attach"
                         : L"Waiting for game process";
     Text(F_SMALL, g_s.game == G_CONNECTED ? OK : TXT2, x3 + S(18), y + S(66), cw - S(36), S(20), csub, 0);
@@ -663,7 +804,7 @@ static void DrawSettingRow(int optIdx, int x, int &y, int w)
         bx += BadgeL(bx, ty + S(2), L"Experimental", WARN) + S(6);
     }
     if (o->impact && o->impact[0]) {
-        unsigned ic = wcsstr(o->impact, L"Very High") ? ACC_HI : wcsstr(o->impact, L"High") ? WARN : INFO;
+        unsigned ic = wcsstr(o->impact, L"Very High") ? ERRC : wcsstr(o->impact, L"High") ? WARN : INFO;
         BadgeL(bx, ty + S(2), o->impact, ic);
     }
     Text(F_BODY, locked ? TXT3 : TXT2, tx, y + S(37), w - S(340), S(20), locked && lockNote ? lockNote : o->note, 0);
@@ -758,9 +899,10 @@ static void DrawSettingRow(int optIdx, int x, int &y, int w)
     if (nvfg) {
         /* NVIDIA DLSS frame generation: NVIDIA's Streamline files go in the dlss folder (players get them
            from NVIDIA); RTX 20/30 also need MFG Unlocker by dashdogy. Neither ships with this release. */
-        wchar_t miss[160], line[260]; int unl = 0;
+        wchar_t miss[160], line[260], busy[32]; int unl = 0;
         int nmiss = LaunchNvFgStatus(&g_cfg, miss, 160, &unl);
-        if (nmiss) _snwprintf(line, 260, L"Missing in the dlss folder: %s. Get them from NVIDIA's Streamline SDK (bin\\x64).", miss);
+        if (nmiss == 6) wcscpy(line, L"NVIDIA's frame generation files are not in the dlss folder yet. Download gets them from NVIDIA (about 280 MB).");
+        else if (nmiss) _snwprintf(line, 260, L"Missing in the dlss folder: %s. Download gets them from NVIDIA (about 280 MB).", miss);
         else wcscpy(line, L"NVIDIA frame generation files found in the dlss folder.");
         line[259] = 0;
         Text(F_SMALL, nmiss ? WARN : OK, tx, y + S(64), w - S(32), S(20), line, 0);
@@ -768,7 +910,9 @@ static void DrawSettingRow(int optIdx, int x, int &y, int w)
              unl ? L"MFG Unlocker found: RTX 20/30 path on (experimental; turn on Hardware-accelerated GPU scheduling)."
                  : L"RTX 40/50 need nothing more. RTX 20/30 (experimental): add MFGUnlocker.dll to the dlss folder.", 0);
         int bw = S(170), by = y + S(118);
-        Button(tx, by, bw, S(32), L"Get Streamline (NVIDIA)", 1, H_NVFG_SL, 0);
+        /* missing: the launcher fetches and unpacks NVIDIA's package itself; there: NVIDIA's page, as before */
+        if (nmiss && !g_demo) Button(tx, by, bw, S(32), g_dlssBusy ? NvBusyText(busy, 32) : L"Download (NVIDIA)", 3, H_NVFG_GET, 0, 0, g_dlssBusy);
+        else Button(tx, by, bw, S(32), L"Streamline (NVIDIA's page)", 1, H_NVFG_SL, 0);
         Button(tx + bw + S(10), by, bw, S(32), L"Get MFG Unlocker", 1, H_NVFG_UNLOCK, 0);
         Button(tx + 2 * (bw + S(10)), by, bw, S(32), L"Open dlss folder", 1, H_NVFG_DIR, 0);
     }
@@ -835,10 +979,13 @@ static void PageSettings(int x, int y0, int w)
             BadgeL(x + S(16) + nw + S(10), ly + S(14), g_pstat.itemMsg[i], sc);
             /* No nvngx_dlss.dll: offer NVIDIA's own copy (github.com/NVIDIA/DLSS) into a dlss folder beside the launcher. */
             int dlBtn = i == LPATH_DLSS && st == 0 && g_lv[LO_PRO] == 1 && !g_demo;
-            int dlW = S(150);
-            Text(F_SMALL, TXT2, x + S(16), ly + S(38), w - S(136) - (dlBtn ? dlW + S(8) : 0), S(22), pvals[i][0] ? pvals[i] : L"(not set)", 0);
+            int zarBtn = i == LPATH_GAME;   /* the game as one packed .zar file instead of a folder (experimental) */
+            int dlW = zarBtn ? S(104) : S(150);
+            wchar_t busy[32];
+            Text(F_SMALL, TXT2, x + S(16), ly + S(38), w - S(136) - (dlBtn || zarBtn ? dlW + S(8) : 0), S(22), pvals[i][0] ? pvals[i] : L"(not set)", 0);
+            if (zarBtn) Button(x + w - S(108) - S(8) - dlW, ly + S(20), dlW, S(30), L".zar file...", 1, H_BROWSE_ZAR, 0);
             if (dlBtn)
-                Button(x + w - S(108) - S(8) - dlW, ly + S(20), dlW, S(30), g_dlssBusy ? L"Downloading..." : L"Download (NVIDIA)",
+                Button(x + w - S(108) - S(8) - dlW, ly + S(20), dlW, S(30), g_dlssBusy ? NvBusyText(busy, 32) : L"Download (NVIDIA)",
                        3, H_DLSS_DOWNLOAD, 0, 0, g_dlssBusy);
             Button(x + w - S(108), ly + S(20), S(92), S(30), L"Browse...", 1, H_BROWSE_PATH, i);
             ly += ph + S(8);
@@ -971,7 +1118,7 @@ static const wchar_t *StateText(int c, unsigned *col, int *dot)
     *dot = 1;
     switch (st) {
     case ST_ON:      if (want) { *col = OK; return L"Active"; } break;
-    case ST_FOREIGN: *col = INFO; return L"On, set by PORTHEON";
+    case ST_FOREIGN: *col = INFO; return L"On, set by another tool";
     case ST_DIFF:    *col = TXT2; *dot = 0; return L"Not for this game version";
     case ST_FAILED:  *col = WARN; return L"Could not write, retrying";
     case ST_BUSY:    *col = WARN; return L"Applying";
@@ -979,6 +1126,200 @@ static const wchar_t *StateText(int c, unsigned *col, int *dot)
     case ST_NOGAME:  if (want) { *col = TXT2; *dot = 0; return L"Starts with the game"; } break;
     }
     return NULL;
+}
+
+/* ---- Controls page: which key, mouse button or controller button presses which button of the PS5 pad */
+static LaunchControls g_ctl;
+static int g_ctlTab = 0;        /* 0 = keyboard and mouse, 1 = controller */
+static int g_capture = -1;      /* the control that waits for a key, -1 = none */
+static wchar_t g_ctlNote[200];  /* why the last key was not taken */
+
+static void CtlArrow(float cx, float cy, float r, int dir, unsigned c)   /* 0 up, 1 down, 2 left, 3 right */
+{
+    static const float D[4][2] = { { 0, -1 }, { 0, 1 }, { -1, 0 }, { 1, 0 } };
+    float dx = D[dir][0], dy = D[dir][1];
+    PointF pts[3] = { PointF(cx + dx * r, cy + dy * r),
+                      PointF(cx - dx * r * .6f - dy * r, cy - dy * r * .6f - dx * r),
+                      PointF(cx - dx * r * .6f + dy * r, cy - dy * r * .6f + dx * r) };
+    SolidBrush b(Gc(c)); g_g->FillPolygon(&b, pts, 3);
+}
+
+/* A small picture of the PS5 button, 44 x 30: the four shapes in their colours, a labelled key for the rest. */
+static void CtlGlyph(int ctl, int x, int y)
+{
+    const LaunchCtl &c = LCTLS[ctl];
+    int w = S(44), h = S(30);
+    float cx = x + w / 2.f, cy = y + h / 2.f, r = (float)S(7);
+    if (c.group == LCG_FACE) {
+        static const unsigned COL[4] = { 0x7CB2E8, 0xFF6666, 0xE38CD0, 0x40E2A0 };   /* cross, circle, square, triangle */
+        Dot(cx, cy, (float)S(15), LINE2); Dot(cx, cy, (float)S(15) - g_px, BG0);
+        Pen pen(Gc(COL[ctl]), (float)S(2));
+        if (ctl == 0) { g_g->DrawLine(&pen, cx - r * .8f, cy - r * .8f, cx + r * .8f, cy + r * .8f);
+                        g_g->DrawLine(&pen, cx - r * .8f, cy + r * .8f, cx + r * .8f, cy - r * .8f); }
+        else if (ctl == 1) g_g->DrawEllipse(&pen, cx - r, cy - r, 2 * r, 2 * r);
+        else if (ctl == 2) g_g->DrawRectangle(&pen, cx - r * .85f, cy - r * .85f, r * 1.7f, r * 1.7f);
+        else { PointF t[3] = { PointF(cx, cy - r), PointF(cx + r, cy + r * .75f), PointF(cx - r, cy + r * .75f) };
+               g_g->DrawPolygon(&pen, t, 3); }
+        return;
+    }
+    Box(x, y + S(2), w, h - S(4), S(6), SURF2, LINE2);
+    if (c.group == LCG_DPAD || c.group == LCG_LSTICK || c.group == LCG_RSTICK) {
+        int dir = !strcmp(c.id + strlen(c.id) - 2, "Up") ? 0 : !strcmp(c.id + strlen(c.id) - 4, "Down") ? 1
+                : !strcmp(c.id + strlen(c.id) - 4, "Left") ? 2 : 3;
+        if (c.group == LCG_DPAD) CtlArrow(cx, cy, (float)S(6), dir, TXT2);
+        else { Text(F_SMALLB, TXT3, x + S(4), y + S(2), S(14), h - S(4), c.group == LCG_LSTICK ? L"L" : L"R", DT_CENTER);
+               CtlArrow(cx + S(7), cy, (float)S(5), dir, TXT2); }
+        return;
+    }
+    const wchar_t *t = !strcmp(c.id, "Options") ? L"OPT" : !strcmp(c.id, "TouchPad") ? L"PAD" : !strcmp(c.id, "TouchPadRight") ? L"PAD" : NULL;
+    wchar_t id[8]; _snwprintf(id, 8, L"%S", c.id); id[7] = 0;
+    Text(F_SMALLB, TXT2, x, y + S(2), w, h - S(4), t ? t : id, DT_CENTER);
+}
+
+static void CtlRow(int ctl, int x, int y, int w, int pad)
+{
+    int rh = S(44), cw = S(176), ch = S(30), kind = pad ? H_CTL_PAD : H_CTL_KEY;
+    int over = Over(kind, ctl, 0), waiting = !pad && g_capture == ctl;
+    if (over || waiting) FillRR((float)(x + S(8)), (float)(y + S(2)), (float)(w - S(16)), (float)(rh - S(4)), (float)S(8), SURF2);
+    CtlGlyph(ctl, x + S(18), y + (rh - S(30)) / 2);
+    Text(F_BODY, TXT, x + S(76), y, w - cw - S(110), rh,
+         pad && !strcmp(LCTLS[ctl].id, "TouchPad") ? L"Touchpad click" : !pad && !strcmp(LCTLS[ctl].id, "TouchPad") ? L"Touchpad, left half" : LCTLS[ctl].label, 0);
+
+    wchar_t txt[40];
+    int changed;
+    if (pad) {
+        const LaunchPadIn *in = LaunchPadInput(g_ctl.pad[ctl]);
+        lstrcpynW(txt, in ? in->chip : L"Not set", 40);
+        changed = strcmp(g_ctl.pad[ctl], LCTLS[ctl].defPad) != 0;
+    } else {
+        if (waiting) wcscpy(txt, L"Press a key...");
+        else LaunchKeyLabel(g_ctl.key[ctl], txt, 40);
+        changed = wcscmp(g_ctl.key[ctl], LCTLS[ctl].defKey) != 0;
+    }
+    int bx = x + w - cw - S(18), by = y + (rh - ch) / 2;
+    unsigned fill = waiting ? Mix(SURF, ACC, .28f) : over ? SURF3 : BG0;
+    unsigned edge = waiting ? ACC : changed ? Mix(SURF, ACC, .70f) : LINE2;
+    Box(bx, by, cw, ch, S(7), fill, edge);
+    Text(F_SMALLB, waiting ? WHITE : changed ? ACC_HI : TXT, bx + S(8), by, cw - S(16) - (pad ? S(14) : 0), ch, txt, DT_CENTER);
+    if (pad) CtlArrow((float)(bx + cw - S(16)), by + ch / 2.f + S(1), (float)S(4), 1, over ? TXT : TXT3);   /* it opens a list */
+    AddHot(x + S(8), y + S(2), w - S(16), rh - S(4), kind, ctl, 0);
+}
+
+/* One group as a card; returns its height. */
+static int CtlCard(int group, int x, int y, int w, int pad)
+{
+    int n = 0, rh = S(44), top = S(44);
+    for (int i = 0; i < NLCTLS; i++) if (LCTLS[i].group == group && (!pad || LCTLS[i].defPad)) n++;
+    int h = top + n * rh + S(10);
+    Box(x, y, w, h, S(10), SURF, LINE);
+    wchar_t title[40]; lstrcpynW(title, LCGROUP_NAME[group], 40); CharUpperW(title);
+    Text(F_SECT, TXT3, x + S(18), y + S(14), w - S(36), S(20), title, 0);
+    int ry = y + top;
+    for (int i = 0; i < NLCTLS; i++)
+        if (LCTLS[i].group == group && (!pad || LCTLS[i].defPad)) { CtlRow(i, x, ry, w, pad); ry += rh; }
+    return h;
+}
+
+static void PageControls(int x, int y0, int w)
+{
+    int y = y0 - g_scroll, pad = g_ctlTab == 1;
+    static const wchar_t *tabs[2] = { L"Keyboard and mouse", L"Controller" };
+    Segmented(x, y, tabs, 2, g_ctlTab, S(176), H_CTL_TAB, 0);
+    int custom = pad ? LaunchPadCustom(&g_ctl) : (LaunchKeysCustom(&g_ctl) || g_ctl.mouseSpeed != 2);
+    Button(x + w - S(150), y, S(150), S(30), L"Reset to default", 1, H_CTL_RESET, g_ctlTab, 0, !custom);
+    {   /* which layout is in use, at a glance */
+        const wchar_t *t = custom ? L"Your own layout" : L"Default layout";
+        unsigned cc = custom ? ACC_HI : TXT2;
+        int tw = TextW(F_SMALLB, t), pw = tw + S(34), px = x + w - S(150) - S(12) - pw;
+        Box(px, y + S(2), pw, S(26), S(13), Mix(BG1, cc, .10f), Mix(BG1, cc, .38f));
+        Dot((float)(px + S(13)), (float)(y + S(15)), (float)S(4), cc);
+        Text(F_SMALLB, cc, px + S(23), y + S(2), tw + S(4), S(26), t, 0);
+    }
+    y += S(44);
+    Text(F_BODY, TXT2, x, y, w, S(40),
+         pad ? L"Click a control and choose which button of your controller presses it. If another control already has that button, "
+               L"the two swap. The sticks stay as they are."
+             : L"Click a control, then press the key you want for it. A mouse button works too (for the left one, click the same "
+               L"row again). If another control already has that key, the two swap. Esc cancels.", DT_WORDBREAK);
+    y += S(48);
+    if (g_ctlNote[0]) {
+        Box(x, y, w, S(36), S(8), Mix(SURF, WARN, .12f), Mix(SURF, WARN, .50f));
+        Text(F_SMALL, TXT, x + S(16), y, w - S(32), S(36), g_ctlNote, 0);
+        y += S(46);
+    }
+
+    int gap = S(14), cw = (w - gap) / 2, ly = y, ry = y;
+    if (pad) {
+        ly += CtlCard(LCG_FACE, x, ly, cw, 1) + gap;       ry += CtlCard(LCG_SHOULDER, x + cw + gap, ry, cw, 1) + gap;
+        ly += CtlCard(LCG_DPAD, x, ly, cw, 1) + gap;       ry += CtlCard(LCG_OTHER, x + cw + gap, ry, cw, 1) + gap;
+    } else {
+        ly += CtlCard(LCG_FACE, x, ly, cw, 0) + gap;       ry += CtlCard(LCG_SHOULDER, x + cw + gap, ry, cw, 0) + gap;
+        ly += CtlCard(LCG_LSTICK, x, ly, cw, 0) + gap;     ry += CtlCard(LCG_RSTICK, x + cw + gap, ry, cw, 0) + gap;
+        ly += CtlCard(LCG_DPAD, x, ly, cw, 0) + gap;       ry += CtlCard(LCG_OTHER, x + cw + gap, ry, cw, 0) + gap;
+    }
+    y = ly > ry ? ly : ry;
+
+    if (pad) {
+        int h = S(118);
+        Box(x, y, w, h, S(10), SURF, LINE);
+        Text(F_SECT, TXT3, x + S(18), y + S(14), w - S(36), S(20), L"GOOD TO KNOW", 0);
+        Text(F_SMALL, TXT2, x + S(18), y + S(40), w - S(36), h - S(48),
+             L"\x2022  This works with every controller the game sees: Xbox, DualSense, DualShock, Switch Pro and others.\n"
+             L"\x2022  A trigger can press a normal button, and a normal button can pull a trigger all the way.\n"
+             L"\x2022  On a controller without a touchpad, Back / View clicks the touchpad, unless you give Back another job here.\n"
+             L"\x2022  The keyboard keeps working next to a controller.", DT_WORDBREAK);
+        y += h + gap;
+    } else {
+        int h = S(124);
+        Box(x, y, w, h, S(10), SURF, LINE);
+        Text(F_SECT, TXT3, x + S(18), y + S(14), w - S(36), S(20), L"MOUSE AS THE RIGHT STICK", 0);
+        Text(F_SMALL, TXT2, x + S(18), y + S(38), w - S(36), S(34),
+             L"In the game, F7 lets the mouse move the right stick, and F7 again gives the mouse back. "
+             L"Esc, F1, F2, F3, F7, F9 and F11 belong to the engine and cannot be used above.", DT_WORDBREAK);
+        Text(F_BODY, TXT, x + S(18), y + S(80), S(120), S(30), L"Mouse speed", 0);
+        Segmented(x + S(140), y + S(80), (const wchar_t **)LMOUSESPEED_NAME, NLMOUSESPEED, g_ctl.mouseSpeed, S(92), H_CTL_SPEED, 0);
+        y += h + gap;
+    }
+    g_contentH = y + g_scroll - y0;
+}
+
+static void CtlSave(void) { if (!g_demo) LaunchControlsSave(&g_ctl); }
+
+/* The key or mouse button for the control that waits. */
+static void CtlBind(const wchar_t *name)
+{
+    if (g_capture < 0) return;
+    LaunchKeyAssign(&g_ctl, g_capture, name);
+    g_capture = -1; g_ctlNote[0] = 0;
+    CtlSave();
+}
+
+static void CtlKeyDown(WPARAM vk, LPARAM lp)
+{
+    wchar_t name[24];
+    if (vk == VK_ESCAPE) { g_capture = -1; g_ctlNote[0] = 0; return; }
+    int r = LaunchKeyName((unsigned)vk, (unsigned long)lp, name, 24);
+    if (r == 1) CtlBind(name);
+    else wcscpy(g_ctlNote, r < 0 ? L"F1, F2, F3, F7, F9 and F11 belong to the engine. Press another key, or Esc to cancel."
+                                 : L"The game cannot use this key. Press another one, or Esc to cancel.");
+}
+
+/* The controller buttons as a list: the one in use is ticked, and each says which control has it now. */
+static void ShowPadMenu(HWND owner, int ctl)
+{
+    HMENU m = CreatePopupMenu();
+    for (int i = 0; i < NLPADIN; i++) {
+        wchar_t item[120]; const wchar_t *user = NULL;
+        for (int k = 0; k < NLCTLS; k++) if (k != ctl && LCTLS[k].defPad && !strcmp(g_ctl.pad[k], LPADIN[i].id)) user = LCTLS[k].label;
+        if (user) _snwprintf(item, 120, L"%s\tnow: %s", LPADIN[i].label, user); else lstrcpynW(item, LPADIN[i].label, 120);
+        item[119] = 0;
+        if (i == 16) AppendMenuW(m, MF_SEPARATOR, 0, NULL);   /* below: buttons that have no job by default */
+        AppendMenuW(m, MF_STRING | (!strcmp(g_ctl.pad[ctl], LPADIN[i].id) ? MF_CHECKED : 0), 3000 + i, item);
+    }
+    POINT pt; GetCursorPos(&pt);
+    int cmd = TrackPopupMenu(m, TPM_RETURNCMD | TPM_RIGHTBUTTON, pt.x, pt.y, 0, owner, NULL);
+    DestroyMenu(m);
+    if (cmd >= 3000 && cmd < 3000 + NLPADIN) { LaunchPadAssign(&g_ctl, ctl, LPADIN[cmd - 3000].id); CtlSave(); }
 }
 
 static void PageCheats(int group, int x, int y0, int w)
@@ -1053,8 +1394,7 @@ static void PageMoves(int x, int y0, int w)
             int bw = S(280), bx = x + (w - bw) / 2, by = cy + S(70); float t = (GetTickCount() % 1400) / 1400.f;
             FillRR((float)bx, (float)by, (float)bw, (float)S(4), S(2) * 1.f, SURF3);
             FillRR(bx + (bw - S(70)) * t, (float)by, (float)S(70), (float)S(4), S(2) * 1.f, ACC);
-        } else if (g_s.moves == M_NOCAREER_VERSION) CenterNote(x, cy, w, L"Not available for this game version", L"The Moves page is made for game 01.005 and 01.006.", NULL);
-        else if (g_s.game != G_CONNECTED) CenterNote(x, cy, w, L"UFC 6 is not running", L"Start the game and load your career. Then come back here.", NULL);
+        } else if (g_s.game != G_CONNECTED) CenterNote(x, cy, w, L"UFC 6 is not running", L"Start the game and load your career. Then come back here.", NULL);
         else if (g_s.moves == M_NOTFOUND) CenterNote(x, cy, w, L"No career found in the game", L"Load your career and stay in the career menus, then try again.", L"Find again");
         else CenterNote(x, cy, w, L"Set the level of every move", L"Load your career in the game, then press Find.", L"Find");
         return;
@@ -1114,13 +1454,12 @@ static void Chrome(int W, int H)
     Fill(rail, H - strip, W - rail, strip, BG0);
     Fill(rail, H - strip, W - rail, g_px, LINE);
 
-    /* Brand emblem */
-    FillRR((float)S(20), (float)S(18), (float)S(28), (float)S(28), (float)S(7), ACC);
-    Text(F_PLAY, WHITE, S(20), S(18), S(28), S(28), L"6", DT_CENTER);
-    Text(F_NAME, TXT, S(58), S(16), S(140), S(20), APP_TITLE, 0);
-    Text(F_SMALL, TXT3, S(58), S(34), S(140), S(16), L"PC LAUNCHER", 0);
+    /* Brand: the mark and the name */
+    Mark(S(18), S(16), S(34));
+    Text(F_PLAY, TXT, S(62), S(14), S(150), S(20), BRAND_SHORT, 0);
+    Text(F_SMALL, TXT3, S(62), S(34), S(150), S(16), BRAND_TAG, 0);
 
-    static const wchar_t *ico[] = { L"\xE945", L"\xE77B", L"\xE7BF", L"\xE7FC", L"\xE8FD", L"\xE768", L"\xE713" };
+    static const wchar_t *ico[] = { L"\xE945", L"\xE77B", L"\xE7BF", L"\xE7FC", L"\xE8FD", L"\xE768", L"\xE713", L"\xE765" };
     int y = S(72);
     auto badge = [&](int n, int yy, int right = 0) {   /* green count of cheats that are on; right = room kept free */
         if (!n) return;
@@ -1144,6 +1483,7 @@ static void Chrome(int W, int H)
     Text(F_SMALLB, TXT3, S(22), y - S(4), S(160), S(20), L"LAUNCHER", 0); y += S(22);
     nav(PAGE_PLAY, L"Home");
     nav(PAGE_SETTINGS, L"Settings", !g_pstat.ok);
+    nav(PAGE_CONTROLS, L"Controls");
 
     /* Cheats: one folder row; its pages (Training, Career, Economy, Fight, Moves) show only when it is open */
     {
@@ -1170,7 +1510,7 @@ static void Chrome(int W, int H)
          g_ro ? APP_VER L"  \x00B7  read-only" : g_demo ? APP_VER L"  \x00B7  demo data" : APP_VER, 0);
 
     /* Top header title */
-    const wchar_t *ht = g_page == PAGE_PLAY ? L"Home" : g_page == PAGE_SETTINGS ? L"Settings"
+    const wchar_t *ht = g_page == PAGE_PLAY ? L"Home" : g_page == PAGE_SETTINGS ? L"Settings" : g_page == PAGE_CONTROLS ? L"Controls"
                       : g_page < NGROUPS ? CGROUP_NAME[g_page] : L"Moves";
     Text(F_TITLE, TXT, rail + S(24), 0, S(300), head, ht, 0);
 
@@ -1179,8 +1519,9 @@ static void Chrome(int W, int H)
     else bw = -S(12);
 
     const wchar_t *ct; unsigned cc;
+    wchar_t conn[64]; _snwprintf(conn, 64, g_gameVer[0] ? L"Connected  \x00B7  game %.6s" : L"Connected", g_gameVer); conn[63] = 0;
     switch (g_s.game) {
-    case G_CONNECTED:     ct = L"Connected  \x00B7  game 01.006"; cc = OK; break;
+    case G_CONNECTED:     ct = conn; cc = OK; break;
     case G_STARTING:      ct = L"Game is starting"; cc = WARN; break;
     case G_DENIED:        ct = L"No access  \x00B7  run as administrator"; cc = WARN; break;
     case G_OTHER_VERSION: ct = L"Another game version"; cc = WARN; break;
@@ -1197,6 +1538,8 @@ static void Chrome(int W, int H)
         wcscpy(st, L"Test BLE runs x20_daemon --test-ble (buzzes the pad for 0.4 s, reads it over BLE, writes and restores its motor-strength setting; 30 s timeout). Pauses the daemon while testing.");
     else if (g_page == PAGE_SETTINGS)
         wcscpy(st, L"Changes are saved immediately and apply at the next launch. Experimental settings have not been verified in-game.");
+    else if (g_page == PAGE_CONTROLS)
+        wcscpy(st, L"Changes are saved at once and apply at the next start of the game.");
     else if (g_page == PAGE_PLAY)
         wcscpy(st, L"A/B-tested engine switches stay locked on. Cheats attach automatically once UFC 6 starts.");
     else if (g_page == PAGE_MOVES && g_s.moves == M_FOUND)
@@ -1226,6 +1569,7 @@ static void Render(void)
     int first = g_nhot;
     if (g_page == PAGE_PLAY) PagePlay(x, y0, w);
     else if (g_page == PAGE_SETTINGS) PageSettings(x, y0, w);
+    else if (g_page == PAGE_CONTROLS) PageControls(x, y0, w);
     else if (g_page == PAGE_MOVES) PageMoves(x, y0, w);
     else PageCheats(g_page, x, y0, w);
 
@@ -1266,6 +1610,34 @@ static int PickFolder(HWND owner, const wchar_t *title, wchar_t *out, int cap)
     dlg->GetOptions(&opts);
     dlg->SetOptions(opts | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST);
     dlg->SetTitle(title);
+    int ok = 0;
+    if (SUCCEEDED(dlg->Show(owner))) {
+        IShellItem *it = NULL;
+        if (SUCCEEDED(dlg->GetResult(&it))) {
+            PWSTR p = NULL;
+            if (SUCCEEDED(it->GetDisplayName(SIGDN_FILESYSPATH, &p))) {
+                lstrcpynW(out, p, cap);
+                CoTaskMemFree(p);
+                ok = 1;
+            }
+            it->Release();
+        }
+    }
+    dlg->Release();
+    return ok;
+}
+
+/* The game as one packed file: picks a .zar (see LaunchZarFile) */
+static int PickZarFile(HWND owner, wchar_t *out, int cap)
+{
+    static const COMDLG_FILTERSPEC TYPES[1] = { { L"Packed game (*.zar)", L"*.zar" } };
+    IFileOpenDialog *dlg = NULL;
+    if (FAILED(CoCreateInstance(CLSID_FileOpenDialog, NULL, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&dlg)))) return 0;
+    DWORD opts = 0;
+    dlg->GetOptions(&opts);
+    dlg->SetOptions(opts | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST | FOS_FILEMUSTEXIST);
+    dlg->SetFileTypes(1, TYPES);
+    dlg->SetTitle(L"Select UFC 6 Game File (.zar)");
     int ok = 0;
     if (SUCCEEDED(dlg->Show(owner))) {
         IShellItem *it = NULL;
@@ -1458,9 +1830,9 @@ static DWORD WINAPI BleTestWorker(void *arg)
 
 /* ---- Updates ----------------------------------------------------------------------------------------------
    version.txt beside the launcher ("v1.3.2" or "v1.3.2-AMD", written by make_release.py) turns this on; dev folders
-   have none. At start a thread reads GitHub's latest release; a newer tag offers its notes once per launch (Cancel
-   skips that version). Update downloads the matching zip, unpacks it with Windows' tar, and a small script copies it
-   over this folder after the launcher exits (user data: settings in the registry, _* folders, dlss are not in the
+   have none. At start a thread reads GitHub's latest release (a test version: the newest of all, test versions too); a newer tag offers its notes once per launch (Cancel
+   skips that version). Update downloads the matching zip, checks it against the SHA-256 GitHub lists for it (no match
+   or no checksum = no update), unpacks it with Windows' tar, and a small script copies it over this folder after the launcher exits (user data: settings in the registry, _* folders, dlss are not in the
    zip, so they stay), then starts the new launcher. */
 static const wchar_t *UPD_REPO = L"https://github.com/Womack1127/KytyPS5-UFC6";   /* + 19 = owner/repo */
 
@@ -1471,24 +1843,6 @@ static void ExeDir(wchar_t *out, int n)
     if (slash) *slash = 0;
 }
 
-static void VerNums(const wchar_t *v, int out[4])   /* v1.3.5.1: a 4th number since the 1.3.5 hotfix */
-{
-    out[0] = out[1] = out[2] = out[3] = 0;
-    if (*v == L'v' || *v == L'V') v++;
-    for (int i = 0; i < 4 && *v; i++) {
-        out[i] = _wtoi(v);
-        while (*v >= L'0' && *v <= L'9') v++;
-        if (*v != L'.') break;
-        v++;
-    }
-}
-
-static int VerNewer(const wchar_t *a, const wchar_t *b)   /* a > b */
-{
-    int x[4], y[4]; VerNums(a, x); VerNums(b, y);
-    for (int i = 0; i < 4; i++) if (x[i] != y[i]) return x[i] > y[i];
-    return 0;
-}
 
 /* The string value of "key" in GitHub's JSON, unescaped (\n \r \t \" \\ \/; \uXXXX kept as one char if BMP). */
 static int JsonStr(const char *json, const char *key, wchar_t *out, int n)
@@ -1527,7 +1881,10 @@ static int JsonStr(const char *json, const char *key, wchar_t *out, int n)
 static DWORD WINAPI UpdateCheckWorker(LPVOID param)
 {
     wchar_t url[256], tmp[MAX_PATH], file[MAX_PATH];
-    _snwprintf(url, 256, L"https://api.github.com/repos/%s/releases/latest?t=%lu", UPD_REPO + 19, GetTickCount()); url[255] = 0;
+    /* a test version is offered newer test versions, too: /releases/latest never names one */
+    const int tester = wcsstr(g_myVer, L"-test") != NULL;
+    _snwprintf(url, 256, L"https://api.github.com/repos/%s/%s&t=%lu", UPD_REPO + 19,
+               tester ? L"releases?per_page=10" : L"releases/latest?", GetTickCount()); url[255] = 0;
     GetTempPathW(MAX_PATH, tmp);
     _snwprintf(file, MAX_PATH, L"%sUFC6-update-check.json", tmp); file[MAX_PATH - 1] = 0;
     if (FAILED(URLDownloadToFileW(NULL, url, file, 0, NULL))) return 0;
@@ -1538,9 +1895,17 @@ static DWORD WINAPI UpdateCheckWorker(LPVOID param)
     fclose(f); DeleteFileW(file);
     (void)got;
     wchar_t tag[32];
-    if (json && JsonStr(json, "tag_name", tag, 32) && VerNewer(tag, g_myVer)) {
+    if (tester) {
+        char *newest = LaunchNewerRelease(json, g_myVer, g_updAmd ? L"-AMD" : L"", tag, 32);
+        free(json);
+        json = newest;
+    }
+    if (json && JsonStr(json, "tag_name", tag, 32) && LaunchVerNewer(tag, g_myVer)) {
         lstrcpynW(g_updTag, tag, 32);
-        if (!JsonStr(json, "body", g_updNotes, 2048)) g_updNotes[0] = 0;
+        _snwprintf(g_updZipName, 96, L"UFC6-Kyty-%s%s", g_updTag, g_updAmd ? L"-AMD" : L""); g_updZipName[95] = 0;
+        wchar_t asset[104]; _snwprintf(asset, 104, L"%s.zip", g_updZipName); asset[103] = 0;
+        LaunchAssetSha256(json, asset, g_updHash);
+        if (!JsonStr(json, "body", g_updNotes, 16384)) g_updNotes[0] = 0;
         PostMessageW((HWND)param, WM_UPDATE_FOUND, 0, 0);
     }
     free(json);
@@ -1593,7 +1958,8 @@ static void WriteUtf8(FILE *f, const wchar_t *s)
     if (m > 1) fwrite(buf, 1, (size_t)m - 1, f);
 }
 
-/* Downloads and unpacks the release, writes the apply script; WM_UPDATE_READY says whether it worked. */
+/* Downloads, checks and unpacks the release, writes the apply script; WM_UPDATE_READY says whether it worked, else why:
+   0 = download or unpacking failed, 1 = GitHub lists no checksum, 2 = the download does not match it. */
 static DWORD WINAPI UpdateApplyWorker(LPVOID param)
 {
     wchar_t tmp[MAX_PATH], work[MAX_PATH], zip[MAX_PATH], url[384], cmd[1024], src[MAX_PATH], dst[MAX_PATH], probe[MAX_PATH];
@@ -1602,13 +1968,22 @@ static DWORD WINAPI UpdateApplyWorker(LPVOID param)
     _snwprintf(cmd, 1024, L"cmd.exe /c rd /s /q \"%s\"", work); cmd[1023] = 0;
     RunWait(cmd);
     CreateDirectoryW(work, NULL);
-    _snwprintf(g_updZipName, 96, L"UFC6-Kyty-%s%s", g_updTag, g_updAmd ? L"-AMD" : L""); g_updZipName[95] = 0;
     _snwprintf(zip, MAX_PATH, L"%s\\%s.zip", work, g_updZipName); zip[MAX_PATH - 1] = 0;
     _snwprintf(url, 384, L"%s/releases/download/%s/%s.zip", UPD_REPO, g_updTag, g_updZipName); url[383] = 0;
-    int ok = SUCCEEDED(URLDownloadToFileW(NULL, url, zip, 0, NULL));
+    int why = g_updHash[0] ? 0 : 1;
+    int ok = !why && SUCCEEDED(URLDownloadToFileW(NULL, url, zip, 0, NULL));
     if (ok) {
-        _snwprintf(cmd, 1024, L"tar.exe -xf \"%s\" -C \"%s\"", zip, work); cmd[1023] = 0;
-        ok = RunWait(cmd) == 0;
+        /* open until it is unpacked: other programs can read the zip but not change it after the check */
+        HANDLE zh = CreateFileW(zip, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
+        char hex[65];
+        ok = zh != INVALID_HANDLE_VALUE && LaunchFileSha256(zh, hex);
+        if (ok && strcmp(hex, g_updHash)) { ok = 0; why = 2; }
+        if (ok) {
+            _snwprintf(cmd, 1024, L"tar.exe -xf \"%s\" -C \"%s\"", zip, work); cmd[1023] = 0;
+            ok = RunWait(cmd) == 0;
+        }
+        if (zh != INVALID_HANDLE_VALUE) CloseHandle(zh);
+        if (why) DeleteFileW(zip);
     }
     _snwprintf(src, MAX_PATH, L"%s\\%s", work, g_updZipName); src[MAX_PATH - 1] = 0;
     _snwprintf(probe, MAX_PATH, L"%s\\UFC6-Launcher.exe", src); probe[MAX_PATH - 1] = 0;
@@ -1633,7 +2008,7 @@ static DWORD WINAPI UpdateApplyWorker(LPVOID param)
             fclose(f);
         }
     }
-    PostMessageW((HWND)param, WM_UPDATE_READY, ok, 0);
+    PostMessageW((HWND)param, WM_UPDATE_READY, ok, why);
     return 0;
 }
 
@@ -1641,7 +2016,7 @@ static void StartUpdate(HWND w)
 {
     if (g_updBusy || !g_updAvail) return;
     if (GameRunning()) {
-        MessageBoxW(w, L"Close UFC 6 first, then click Update again.", L"UFC 6 Launcher", MB_OK | MB_ICONINFORMATION);
+        MessageBoxW(w, L"Close UFC 6 first, then click Update again.", APP_TITLE, MB_OK | MB_ICONINFORMATION);
         return;
     }
     g_updBusy = 1;
@@ -1688,44 +2063,187 @@ static void OfferUpdate(HWND w)
                L"Yes = update now     No = remind me next launch     Cancel = skip this version",
                g_updTag, g_myVer, g_updNotes, wcslen(g_updNotes) > 1600 ? L"\n..." : L"");
     text[3071] = 0;
-    int r = MessageBoxW(w, text, L"UFC 6 Launcher update", MB_YESNOCANCEL | MB_ICONINFORMATION);
+    int r = MessageBoxW(w, text, APP_TITLE L" update", MB_YESNOCANCEL | MB_ICONINFORMATION);
     if (r == IDYES) StartUpdate(w);
     else if (r == IDCANCEL)
         RegSetKeyValueW(HKEY_CURRENT_USER, L"Software\\UFC6-Cheats", L"update.skip", REG_SZ, g_updTag,
                         (DWORD)((wcslen(g_updTag) + 1) * sizeof(wchar_t)));
 }
 
-/* Downloads NVIDIA's nvngx_dlss.dll (official, signed, from NVIDIA's DLSS SDK repository) into <launcher folder>\dlss.
-   The user starts it with the Download button; it never runs by itself. */
+/* URLDownloadToFile tells this how far it is, and the window shows the percent. */
+struct NvProgress : IBindStatusCallback {
+    HWND wnd; LONG last;
+    explicit NvProgress(HWND w) : wnd(w), last(-2) {}
+    STDMETHODIMP QueryInterface(REFIID riid, void **out)
+    {
+        if (!out) return E_POINTER;
+        if (IsEqualIID(riid, __uuidof(IUnknown)) || IsEqualIID(riid, __uuidof(IBindStatusCallback))) { *out = this; return S_OK; }
+        *out = NULL;
+        return E_NOINTERFACE;
+    }
+    STDMETHODIMP_(ULONG) AddRef() { return 1; }    /* lives on the worker's stack for the whole download */
+    STDMETHODIMP_(ULONG) Release() { return 1; }
+    STDMETHODIMP OnStartBinding(DWORD, IBinding *) { return S_OK; }
+    STDMETHODIMP GetPriority(LONG *) { return E_NOTIMPL; }
+    STDMETHODIMP OnLowResource(DWORD) { return S_OK; }
+    STDMETHODIMP OnProgress(ULONG done, ULONG total, ULONG, LPCWSTR)
+    {
+        LONG pct = total ? (LONG)((ULONGLONG)done * 100 / total) : -1;
+        if (pct != last) {
+            last = pct;
+            InterlockedExchange(&g_nvPct, pct);
+            if (wnd) PostMessageW(wnd, WM_NV_PROGRESS, 0, 0);
+        }
+        return S_OK;
+    }
+    STDMETHODIMP OnStopBinding(HRESULT, LPCWSTR) { return S_OK; }
+    STDMETHODIMP GetBindInfo(DWORD *, BINDINFO *) { return E_NOTIMPL; }
+    STDMETHODIMP OnDataAvailable(DWORD, DWORD, FORMATETC *, STGMEDIUM *) { return S_OK; }
+    STDMETHODIMP OnObjectAvailable(REFIID, IUnknown *) { return S_OK; }
+};
+
+/* Fetches NVIDIA's files into <launcher folder>\dlss, from NVIDIA's own GitHub (official and signed; never shipped
+   here). g_dlssBusy 1: nvngx_dlss.dll alone, from NVIDIA's DLSS repository. 2: the Streamline SDK package for NVIDIA
+   frame generation, from which LaunchNvUnpack takes the files after checking that it is NVIDIA's package (and
+   nvngx_dlss.dll with them, when the folder has none). The player starts it: with a Download button, or by saying yes
+   when an option they chose needs the files (OfferNvFiles). It never runs by itself.
+   Returns 0 when the files are there, else why: 5 = the download failed, 1 to 4 = LaunchNvUnpack's answer. */
+static int NvFetch(HWND wnd, int what)
+{
+    wchar_t file[MAX_PATH], part[MAX_PATH], url[400];
+    NvProgress progress(wnd);
+    int why = 5;
+    const DWORD fresh = GetTickCount();   /* ?t=: never Windows' stored copy of an earlier, maybe damaged, download */
+    CreateDirectoryW(g_dlssTarget, NULL);
+    _snwprintf(file, MAX_PATH, L"%s\\nvngx_dlss.dll", g_dlssTarget); file[MAX_PATH - 1] = 0;
+    if (what == 2) {
+        wchar_t tmp[MAX_PATH], base[MAX_PATH], work[MAX_PATH], zip[MAX_PATH], cmd[1024];
+        GetTempPathW(MAX_PATH, tmp);
+        _snwprintf(base, MAX_PATH, L"%sUFC6-nvidia", tmp); base[MAX_PATH - 1] = 0;
+        _snwprintf(work, MAX_PATH, L"%s\\files", base); work[MAX_PATH - 1] = 0;
+        _snwprintf(zip, MAX_PATH, L"%s\\streamline-sdk.zip", base); zip[MAX_PATH - 1] = 0;
+        _snwprintf(cmd, 1024, L"cmd.exe /c rd /s /q \"%s\"", work); cmd[1023] = 0;
+        RunWait(cmd);
+        CreateDirectoryW(base, NULL);
+        CreateDirectoryW(work, NULL);
+        /* a whole package from an earlier try that could not be unpacked is not fetched again */
+        WIN32_FILE_ATTRIBUTE_DATA fa;
+        int have = GetFileAttributesExW(zip, GetFileExInfoStandard, &fa) && !fa.nFileSizeHigh && fa.nFileSizeLow == LAUNCH_SL_BYTES;
+        if (!have) {
+            DeleteFileW(zip);
+            _snwprintf(url, 400, L"%s?t=%lu", LAUNCH_SL_URL, fresh); url[399] = 0;
+            /* an error page or half a package has another size: that is a failed download, not a wrong package */
+            have = SUCCEEDED(URLDownloadToFileW(NULL, url, zip, 0, &progress)) && GetFileAttributesExW(zip, GetFileExInfoStandard, &fa) &&
+                   !fa.nFileSizeHigh && fa.nFileSizeLow == LAUNCH_SL_BYTES;
+        }
+        if (have) {
+            InterlockedExchange(&g_nvStep, 1);
+            if (wnd) PostMessageW(wnd, WM_NV_PROGRESS, 0, 0);
+            why = LaunchNvUnpack(zip, LAUNCH_SL_SHA256, work, g_dlssTarget,
+                                 GetFileAttributesW(file) == INVALID_FILE_ATTRIBUTES, RunWait);
+        }
+        if (why != 4) {   /* 4 = could not write into the dlss folder: the package stays for the next try */
+            _snwprintf(cmd, 1024, L"cmd.exe /c rd /s /q \"%s\"", base); cmd[1023] = 0;
+            RunWait(cmd);
+        }
+    } else {
+        _snwprintf(part, MAX_PATH, L"%s\\nvngx_dlss.dll.part", g_dlssTarget); part[MAX_PATH - 1] = 0;
+        _snwprintf(url, 400, L"%s?t=%lu", L"https://raw.githubusercontent.com/NVIDIA/DLSS/main/lib/Windows_x86_64/rel/nvngx_dlss.dll", fresh); url[399] = 0;
+        HRESULT hr = URLDownloadToFileW(NULL, url, part, 0, &progress);
+        WIN32_FILE_ATTRIBUTE_DATA fa;
+        int ok = SUCCEEDED(hr) && GetFileAttributesExW(part, GetFileExInfoStandard, &fa) && fa.nFileSizeLow > 10 * 1024 * 1024 &&
+                 MoveFileExW(part, file, MOVEFILE_REPLACE_EXISTING);
+        if (!ok) DeleteFileW(part);
+        else why = 0;
+    }
+    return why;
+}
+
+/* WM_DLSS_DONE says whether it worked, and in its second number what was fetched (low) and why not (high). */
 static DWORD WINAPI DlssDownloadWorker(LPVOID param)
 {
     HWND wnd = (HWND)param;
-    wchar_t file[MAX_PATH], part[MAX_PATH];
-    CreateDirectoryW(g_dlssTarget, NULL);
-    _snwprintf(file, MAX_PATH, L"%s\\nvngx_dlss.dll", g_dlssTarget); file[MAX_PATH - 1] = 0;
-    _snwprintf(part, MAX_PATH, L"%s\\nvngx_dlss.dll.part", g_dlssTarget); part[MAX_PATH - 1] = 0;
-    HRESULT hr = URLDownloadToFileW(NULL,
-        L"https://raw.githubusercontent.com/NVIDIA/DLSS/main/lib/Windows_x86_64/rel/nvngx_dlss.dll", part, 0, NULL);
-    WIN32_FILE_ATTRIBUTE_DATA fa;
-    int ok = SUCCEEDED(hr) && GetFileAttributesExW(part, GetFileExInfoStandard, &fa) && fa.nFileSizeLow > 10 * 1024 * 1024 &&
-             MoveFileExW(part, file, MOVEFILE_REPLACE_EXISTING);
-    if (!ok) DeleteFileW(part);
-    PostMessageW(wnd, WM_DLSS_DONE, ok, 0);
+    const int what = g_dlssBusy;
+    const int why = NvFetch(wnd, what);
+    PostMessageW(wnd, WM_DLSS_DONE, why == 0, MAKELPARAM(what, why));
     return 0;
 }
 
-static void StartDlssDownload(void)
+/* --nvidia-fetch-test, for the build machine: the real thing. Fetches NVIDIA's package and then nvngx_dlss.dll alone
+   from NVIDIA's GitHub into a temporary folder, with Windows' own tar, and answers 0 when every file is there.
+   20 + why: the package failed, 30 + why: nvngx_dlss.dll alone failed (why as NvFetch), 27/28/38: a file is missing. */
+static int NvFetchTest(void)
 {
-    if (g_dlssBusy) return;
+    wchar_t tmp[MAX_PATH], cmd[1024], dll[MAX_PATH];
+    GetTempPathW(MAX_PATH, tmp);
+    _snwprintf(g_dlssTarget, MAX_PATH, L"%sUFC6-nvidia-fetch-test", tmp); g_dlssTarget[MAX_PATH - 1] = 0;
+    _snwprintf(cmd, 1024, L"cmd.exe /c rd /s /q \"%s\"", g_dlssTarget); cmd[1023] = 0;
+    RunWait(cmd);
+    _snwprintf(dll, MAX_PATH, L"%s\\nvngx_dlss.dll", g_dlssTarget); dll[MAX_PATH - 1] = 0;
+    int why = NvFetch(NULL, 2);   /* the folder has no nvngx_dlss.dll, so the package brings it */
+    if (why) return 20 + why;
+    LaunchConfig c; ZeroMemory(&c, sizeof c); lstrcpynW(c.dlssDir, g_dlssTarget, MAX_PATH);
+    if (LaunchNvFgStatus(&c, NULL, 0, NULL) != 0) return 27;
+    if (GetFileAttributesW(dll) == INVALID_FILE_ATTRIBUTES || !DeleteFileW(dll)) return 28;
+    why = NvFetch(NULL, 1);
+    if (why) return 30 + why;
+    if (GetFileAttributesW(dll) == INVALID_FILE_ATTRIBUTES) return 38;
+    RunWait(cmd);
+    return 0;
+}
+
+static void StartNvDownload(int what)   /* 1 = nvngx_dlss.dll, 2 = the Streamline package */
+{
+    if (g_dlssBusy || g_demo) return;
     wchar_t exe[MAX_PATH];
     GetModuleFileNameW(NULL, exe, MAX_PATH);
     wchar_t *slash = wcsrchr(exe, L'\\');
     if (slash) *slash = 0;
     _snwprintf(g_dlssTarget, MAX_PATH, L"%s\\dlss", exe); g_dlssTarget[MAX_PATH - 1] = 0;
-    g_dlssBusy = 1;
+    InterlockedExchange(&g_nvPct, -1);
+    InterlockedExchange(&g_nvStep, 0);
+    g_dlssBusy = what;
     HANDLE th = CreateThread(NULL, 0, DlssDownloadWorker, g_wnd, 0, NULL);
     if (th) CloseHandle(th);
     else g_dlssBusy = 0;
+}
+
+/* An option the player chose needs NVIDIA's files and the dlss folder lacks them: offers to fetch them, one question.
+   ask: which of LNV_DLSS and LNV_STREAMLINE to ask about. atPlay: PLAY asks (frame generation only; without the DLSS
+   file PLAY cannot be pressed), and No starts the game without frame generation, once asked per launcher run.
+   Returns 1 = go on (with the start), 0 = not now. */
+static int OfferNvFiles(int atPlay, int ask)
+{
+    static int declined;
+    if (g_demo || g_ro || g_scriptMode) return 1;
+    LaunchPc pc; LaunchDetectPc(g_lv, &g_cfg, &pc);
+    const int need = LaunchNvNeed(g_lv, &g_cfg, &pc) & ask;
+    if (!need) return 1;
+    if (g_dlssBusy) {
+        if (atPlay) MessageBoxW(g_wnd, L"NVIDIA's files are still being downloaded. Press PLAY again when it is done.", APP_TITLE, MB_OK | MB_ICONINFORMATION);
+        return !atPlay;
+    }
+    if (atPlay && declined) return 1;
+    wchar_t text[900];
+    if (need & LNV_STREAMLINE)
+        _snwprintf(text, 900,
+                   L"NVIDIA frame generation needs NVIDIA's Streamline files, and they are not in the dlss folder yet.\n\n"
+                   L"Download them now? The launcher gets NVIDIA's package (about 280 MB) from NVIDIA's GitHub, checks it and "
+                   L"puts the files in the dlss folder beside the launcher. They are NVIDIA's software, under NVIDIA's license.\n\n"
+                   L"RTX 40 and 50 cards need nothing more. RTX 20 and 30 cards also need the MFG Unlocker (Settings > Graphics).%s",
+                   atPlay ? L"\n\nYes = download now, then press PLAY again\nNo = start without frame generation" : L"");
+    else
+        _snwprintf(text, 900,
+                   L"PS5 Pro + DLSS needs NVIDIA's DLSS file (nvngx_dlss.dll), and it is not in the dlss folder yet.\n\n"
+                   L"Download it now? The launcher gets it (about 60 MB) from NVIDIA's GitHub and puts it in the dlss folder "
+                   L"beside the launcher. It is NVIDIA's software, under NVIDIA's license.");
+    text[899] = 0;
+    if (MessageBoxW(g_wnd, text, APP_TITLE, MB_YESNO | MB_ICONQUESTION) != IDYES) {
+        if (atPlay) declined = 1;
+        return 1;
+    }
+    StartNvDownload(need & LNV_STREAMLINE ? 2 : 1);
+    return !atPlay;
 }
 
 static void StartBleTestDialog(HWND owner)
@@ -1822,11 +2340,11 @@ static void DemoData(void)
         g_tog[c] = (float)g_s.want[c];
     }
     for (int i = 0; i < NMOVES; i++) { g_s.level[i] = (i * 7 + i / 3) % 6; g_s.xp[i] = i * 13 % 900; }
-    LaunchApplyPreset(LPRE_HIGH, g_lv, 0);
+    LaunchApplyPreset(LPRE_HIGH, 1, g_lv, 0);
     g_lv[LO_PRO] = 1; g_lv[LO_FG] = 2;   /* demo shows the NVIDIA frame generation setup */
     wcscpy(g_cfg.runDir, L"C:\\Users\\Demo\\kyty-ufc6\\run");
     wcscpy(g_cfg.gameDir, L"E:\\Games\\UFC 6");
-    wcscpy(g_cfg.dlssDir, L"C:\\Users\\Demo\\PORTHEON-5.1.1\\games\\UFC6\\novo\\dlss");
+    wcscpy(g_cfg.dlssDir, L"E:\\Games\\UFC6-Kyty\\dlss");
     wcscpy(g_cfg.shaderDir, L"C:\\Users\\Demo\\kyty-ufc6\\lab\\study5\\replace");
     wcscpy(g_cfg.x20Dir, L"C:\\Users\\Demo\\kyty-ufc6");
     g_lv[LO_X20] = 1;
@@ -1881,9 +2399,28 @@ static void AutoForPc(void);
 static void GoPage(int p)
 {
     CommitUserName();
+    g_capture = -1; g_ctlNote[0] = 0;
     g_page = p; g_scroll = 0; g_autoFind = 0;
     if (p < PAGE_PLAY) g_cheatsOpen = 1;   /* e.g. "Manage cheats" on Home: show where you are */
     if (p == PAGE_MOVES && !g_demo && g_s.game == G_CONNECTED && (g_s.moves == M_IDLE || g_s.moves == M_NOTFOUND)) { g_autoFind = 1; CoreFind(); }
+}
+
+/* PLAY on a PC below what the game needs: say so before the first start, once for this hardware. 0 = the player chose
+   not to start. */
+static int WarnWeakPc(void)
+{
+    LaunchPc pc; wchar_t what[512], msg[1400];
+    LaunchDetectPc(g_lv, &g_cfg, &pc);
+    int weak = LaunchWeakPc(&pc, what, 512);
+    if (!weak || !LaunchWeakPcNew(&pc)) return 1;
+    _snwprintf(msg, 1400, weak == 2
+                   ? L"This PC is too weak for UFC 6.\n\n%s\nExpect it to be unplayable: very low FPS, crashes, or it may not start at all. "
+                     L"That is the hardware, so there is nothing we can do about it.\n\nTry it anyway?"
+                   : L"This PC is below what UFC 6 needs.\n\n%s\nExpect low FPS, stutter and maybe crashes, even on the lowest settings. "
+                     L"\"Auto for my PC\" in Settings picks the best ones for it.\n\nStart the game?",
+               what);
+    msg[1399] = 0;
+    return MessageBoxW(g_wnd, msg, APP_TITLE, MB_YESNO | MB_ICONWARNING) == IDYES;
 }
 
 static void Click(const Hot &h, int x)
@@ -1891,6 +2428,20 @@ static void Click(const Hot &h, int x)
     if (h.kind != H_NAME_BOX) CommitUserName();
     switch (h.kind) {
     case H_NAV:        GoPage(h.a); break;
+    case H_CTL_TAB:    g_ctlTab = h.b; g_capture = -1; g_ctlNote[0] = 0; g_scroll = 0; break;
+    case H_CTL_KEY:    g_capture = h.a; g_ctlNote[0] = 0; SetFocus(g_wnd); break;
+    case H_CTL_PAD:    ShowPadMenu(g_wnd, h.a); break;
+    case H_CTL_SPEED:  g_ctl.mouseSpeed = h.b; CtlSave(); break;
+    case H_CTL_RESET:
+        if (MessageBoxW(g_wnd, h.a ? L"Put the controller's buttons back to the default layout?"
+                                   : L"Put the keyboard and mouse back to the default layout?",
+                        APP_TITLE, MB_YESNO | MB_ICONQUESTION) == IDYES) {
+            LaunchControls d; LaunchControlsDefault(&d);
+            if (h.a) memcpy(g_ctl.pad, d.pad, sizeof g_ctl.pad);
+            else { memcpy(g_ctl.key, d.key, sizeof g_ctl.key); g_ctl.mouseSpeed = d.mouseSpeed; }
+            CtlSave();
+        }
+        break;
     case H_CHEATS_FOLDER:
         g_cheatsOpen = !g_cheatsOpen;
         if (!g_cheatsOpen && g_page < PAGE_PLAY) GoPage(PAGE_PLAY);   /* closing the folder leaves its pages */
@@ -1898,7 +2449,13 @@ static void Click(const Hot &h, int x)
     case H_GOTO_SET:   g_page = PAGE_SETTINGS; g_setTab = h.a; g_scroll = 0; break;
     case H_GOTO_CHEATS: GoPage(0); break;
     case H_STAB:       g_setTab = h.a; g_scroll = 0; break;
-    case H_PRESET:     if (h.b < 4) { LaunchApplyPreset(h.b, g_lv, !g_demo); RefreshPaths(); } break;
+    case H_PRESET:
+        if (h.b < 4) {
+            LaunchPc pc; ZeroMemory(&pc, sizeof pc);
+            if (!g_demo) LaunchDetectPc(g_lv, &g_cfg, &pc);
+            LaunchApplyPreset(h.b, LaunchUpscaler(&pc), g_lv, !g_demo); RefreshPaths();
+        }
+        break;
     case H_AUTO:       AutoForPc(); break;
     case H_RESTORE_TAB:
         LaunchRestoreTabDefaults(h.a, g_lv, &g_cfg, !g_demo);
@@ -1941,6 +2498,9 @@ static void Click(const Hot &h, int x)
         g_lv[h.a] = h.b;
         if (!g_demo) LaunchSave(h.a, h.b);
         if (h.a == LO_PRO || h.a == LO_ENGINE) RefreshPaths();
+        /* the option just chosen needs NVIDIA's files: offer to fetch them right here */
+        if (h.a == LO_PRO && h.b) OfferNvFiles(0, (h.b == 1 ? LNV_DLSS : 0) | LNV_STREAMLINE);
+        else if (h.a == LO_FG && h.b == 2) OfferNvFiles(0, LNV_STREAMLINE);
         break;
     case H_LSLIDER: {
         const LaunchOpt *o = &LOPTS[h.a];
@@ -1959,6 +2519,15 @@ static void Click(const Hot &h, int x)
         g_editName = 1;
         lstrcpynW(g_nameBuf, g_cfg.userName, 32);
         break;
+    case H_BROWSE_ZAR: {
+        wchar_t picked[MAX_PATH];
+        if (PickZarFile(g_wnd, picked, MAX_PATH)) {
+            lstrcpynW(g_cfg.gameDir, picked, MAX_PATH);
+            if (!g_demo) LaunchSavePath(LPATH_GAME, picked);
+            RefreshPaths();
+        }
+        break;
+    }
     case H_BROWSE_PATH: {
         static const wchar_t *TITLES[NLPATHS] = {
             L"Select Emulator Run Folder", L"Select UFC 6 Game Folder",
@@ -1990,11 +2559,13 @@ static void Click(const Hot &h, int x)
         break;
     case H_ADV_TOGGLE: g_advOpen = !g_advOpen; break;
     case H_X20_TEST:   StartBleTestDialog(g_wnd); break;
-    case H_DLSS_DOWNLOAD: StartDlssDownload(); break;
+    case H_DLSS_DOWNLOAD: StartNvDownload(1); break;
+    case H_NVFG_GET:   StartNvDownload(2); break;
     case H_UPDATE:     StartUpdate(g_wnd); break;
     case H_X20_LOG:    if (!g_demo) X20OpenLog(); break;
     case H_PLAY:
         if (g_demo) break;
+        if (!OfferNvFiles(1, LNV_STREAMLINE)) break;   /* NVIDIA frame generation without NVIDIA's files: fetch them first? */
         /* Never change how the game runs without telling the player: after a crash, ask (1.3.5 hotfix). */
         if (LaunchAfterCrashPending() && MessageBoxW(g_wnd,
                 L"Your last game crashed.\n\n"
@@ -2002,10 +2573,11 @@ static void Click(const Hot &h, int x)
                 L"can show us exactly what went wrong.\n\n"
                 L"This run only: about a third less FPS and Multi-thread rendering off. Your settings stay as they are.\n\n"
                 L"Yes = crash report run\nNo = start normally",
-                L"UFC 6 Kyty", MB_YESNO | MB_ICONQUESTION) == IDNO)
+                APP_TITLE, MB_YESNO | MB_ICONQUESTION) == IDNO)
             LaunchSkipAfterCrash();
+        if (!WarnWeakPc()) break;
         g_launchErr = LaunchStart(g_lv, &g_cfg, g_launchMsg, 300) != 0; g_launchMsg[299] = 0;
-        if (!g_launchErr) LaunchGetLastSession(&g_sess);
+        if (!g_launchErr) ReadSession();
         SetTimer(g_wnd, 5, 1000, NULL);
         break;
     case H_LOGS:       LaunchOpenLogs(&g_cfg); break;
@@ -2153,20 +2725,44 @@ static LRESULT CALLBACK Proc(HWND w, UINT m, WPARAM wp, LPARAM lp)
             }
         }
         g_updBusy = 0;
-        MessageBoxW(w, L"The update could not be downloaded or unpacked. You can get it from "
-                       L"github.com/Womack1127/KytyPS5-UFC6/releases instead.", L"UFC 6 Launcher", MB_OK | MB_ICONWARNING);
+        MessageBoxW(w, lp == 2 ? L"The downloaded update is not the file that GitHub lists (its checksum is different), so it was "
+                                 L"deleted and nothing was changed. Try again later. If it happens again, please report it on "
+                                 L"github.com/Womack1127/KytyPS5-UFC6."
+                     : lp == 1 ? L"GitHub lists no checksum for this update, so the launcher cannot check it and changed nothing. You can "
+                                 L"get it from github.com/Womack1127/KytyPS5-UFC6/releases instead."
+                     : L"The update could not be downloaded or unpacked. You can get it from "
+                       L"github.com/Womack1127/KytyPS5-UFC6/releases instead.", APP_TITLE, MB_OK | MB_ICONWARNING);
+        Refresh();
+        return 0;
+    case WM_NV_PROGRESS:
         Refresh();
         return 0;
     case WM_DLSS_DONE:
         g_dlssBusy = 0;
+        Refresh();   /* the page behind a message below shows the end as well */
         if (wp) {
             lstrcpynW(g_cfg.dlssDir, g_dlssTarget, MAX_PATH);
             LaunchSavePath(LPATH_DLSS, g_cfg.dlssDir);
             RefreshPaths();
+            lstrcpynW(g_toast, LOWORD(lp) == 2 ? L"NVIDIA's frame generation files are in the dlss folder. Ready to play."
+                                               : L"NVIDIA's DLSS file is in the dlss folder. Ready to play.", 240);
+            g_toastUntil = GetTickCount() + 5000; SetTimer(w, 3, 5100, NULL);
+        } else if (LOWORD(lp) == 2) {
+            static const wchar_t *const WHY[6] = {
+                L"", L"The download is not NVIDIA's package: it is damaged, or NVIDIA changed it.",
+                L"Windows could not unpack NVIDIA's package.", L"A file in NVIDIA's package is missing or not as expected.",
+                L"Could not write into the dlss folder beside the launcher. Put the launcher in a folder you can write to (not Program Files).",
+                L"Could not download NVIDIA's Streamline package. Check your internet connection." };
+            wchar_t text[700];
+            _snwprintf(text, 700, L"%s\n\nYou can try again, or get the package yourself from github.com/NVIDIA-RTX/Streamline/releases "
+                                  L"(version 2.14.16) and copy the sl.*.dll files and nvngx_dlssg.dll from its bin\\x64 folder into the dlss folder.",
+                       WHY[HIWORD(lp) <= 5 ? HIWORD(lp) : 5]);
+            text[699] = 0;
+            MessageBoxW(w, text, APP_TITLE, MB_OK | MB_ICONWARNING);
         } else {
             MessageBoxW(w, L"Could not download nvngx_dlss.dll from NVIDIA.\n\nCheck your internet connection and try again, or get it from "
                            L"github.com/NVIDIA/DLSS (lib\\Windows_x86_64\\rel) and choose its folder with Browse...",
-                        L"UFC 6 Launcher", MB_OK | MB_ICONWARNING);
+                        APP_TITLE, MB_OK | MB_ICONWARNING);
         }
         Refresh();
         return 0;
@@ -2197,9 +2793,30 @@ static LRESULT CALLBACK Proc(HWND w, UINT m, WPARAM wp, LPARAM lp)
     case WM_MOUSELEAVE:
         if (g_over >= 0 && !g_dragThumb && g_dragOpt < 0) { g_over = -1; Refresh(); }
         return 0;
+    case WM_RBUTTONDOWN: case WM_MBUTTONDOWN: case WM_XBUTTONDOWN:
+        if (g_capture >= 0) {   /* Controls page: a mouse button for the control that waits */
+            CtlBind(m == WM_RBUTTONDOWN ? L"Mouse:Right" : m == WM_MBUTTONDOWN ? L"Mouse:Middle"
+                    : GET_XBUTTON_WPARAM(wp) == XBUTTON1 ? L"Mouse:X1" : L"Mouse:X2");
+            Refresh();
+            return m == WM_XBUTTONDOWN ? TRUE : 0;
+        }
+        break;
+    case WM_KILLFOCUS:
+        if (g_capture >= 0) { g_capture = -1; g_ctlNote[0] = 0; Refresh(); }
+        break;
+    case WM_SYSKEYDOWN:   /* Alt and F10 come this way */
+        if (g_capture >= 0) { CtlKeyDown(wp, lp); Refresh(); return 0; }
+        break;
     case WM_LBUTTONDOWN: case WM_LBUTTONDBLCLK: {
         POINT p = { GET_X_LPARAM(lp), GET_Y_LPARAM(lp) };
         int hit = 0;
+        if (g_capture >= 0) {   /* Controls page: the same row again is the left mouse button, anywhere else lets go */
+            int same = 0;
+            for (int i = g_nhot - 1; i >= 0; i--) if (PtInRect(&g_hot[i].r, p)) {
+                same = g_hot[i].kind == H_CTL_KEY && g_hot[i].a == g_capture; break; }
+            if (same) { CtlBind(L"Mouse:Left"); Refresh(); return 0; }
+            g_capture = -1; g_ctlNote[0] = 0;
+        }
         for (int i = g_nhot - 1; i >= 0; i--) if (PtInRect(&g_hot[i].r, p)) {
             Hot h = g_hot[i]; hit = 1;
             if (h.kind == H_THUMB) { g_dragThumb = 1; g_dragY0 = p.y; g_dragS0 = g_scroll; g_dragTrack = h.a; g_dragMax = h.b; SetCapture(w); }
@@ -2234,6 +2851,7 @@ static LRESULT CALLBACK Proc(HWND w, UINT m, WPARAM wp, LPARAM lp)
         }
         break;
     case WM_KEYDOWN:
+        if (g_capture >= 0) { CtlKeyDown(wp, lp); Refresh(); return 0; }
         if (g_editName) {
             if (wp == VK_RETURN) { CommitUserName(); Refresh(); }
             else if (wp == VK_ESCAPE) { g_editName = 0; Refresh(); }
@@ -2256,14 +2874,18 @@ static LRESULT CALLBACK Proc(HWND w, UINT m, WPARAM wp, LPARAM lp)
         else if (wp == 9) { KillTimer(w, 9); ScriptStep(); }
         /* No repaint while the game runs: a full one costs ~90 ms of CPU, and Windows likes to run it on the other half
            of the emulator's busiest core, which slowed 4-5 frames every second (trace 2026-12-12). */
-        else if (wp == 5) { if (!LaunchRunning()) { KillTimer(w, 5); LaunchGetLastSession(&g_sess); Refresh();
+        else if (wp == 5) { if (!LaunchRunning()) { KillTimer(w, 5); ReadSession(); Refresh();
             /* The game crashed while the launcher was open: say so at once and offer the report (1.3.5 hotfix). */
-            if (g_sess.exitKnown && g_sess.exitCode && MessageBoxW(w,
-                    L"UFC 6 crashed.\n\n"
+            wchar_t ask[1024], adv[280];
+            LaunchCrashAdvice(&g_sess, RiskNow(), adv, 280);             /* which setting to turn off next, or empty */
+            _snwprintf(ask, 1024, L"UFC 6 crashed.\n\n%s%s%s%s"
                     L"Send us a report? The launcher collects everything we need by itself (your user name and PC name "
-                    L"are taken out) and opens the page to post it.\n\n"
+                    L"are taken out) and opens the GitHub page to post it. You can also send it to the Dynasty Team Discord "
+                    L"server.\n\n"
                     L"Yes = Report a problem\nNo = not now (the button stays on the Home page)",
-                    L"UFC 6 Kyty", MB_YESNO | MB_ICONWARNING | MB_SETFOREGROUND) == IDYES)
+                    g_sess.why, g_sess.why[0] ? L"\n\n" : L"", adv, adv[0] ? L"\n\n" : L""); ask[1023] = 0;
+            if (g_sess.exitKnown && g_sess.exitCode && MessageBoxW(w, ask,
+                    APP_TITLE, MB_YESNO | MB_ICONWARNING | MB_SETFOREGROUND) == IDYES)
                 MakeReport(1);
         } }
         else if (wp == 6) {
@@ -2291,6 +2913,18 @@ static LRESULT CALLBACK Proc(HWND w, UINT m, WPARAM wp, LPARAM lp)
 
 int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, LPWSTR cmd, int show)
 {
+#ifndef UFC6_NO_DLL_GUARD   /* the build's test also makes a launcher without it, to show what it changes */
+    /* From here on, Windows looks for system DLLs only in its own folder. The launcher's folder also holds the
+       overlay's version.dll and winmm.dll, which are made for the engine, and players put mod DLLs (dxgi.dll) there.
+       None of them belongs in the launcher: one that does not load on a PC must not keep the launcher from starting.
+       The DLLs the launcher names itself are kept to Windows' folder by the linker (/DEPENDENTLOADFLAG:0x800). */
+    {
+        typedef BOOL (WINAPI *SetDirs)(DWORD);
+        SetDirs setDirs = (SetDirs)(void *)GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "SetDefaultDllDirectories");
+        if (setDirs) setDirs(0x00000800);   /* LOAD_LIBRARY_SEARCH_SYSTEM32 */
+    }
+#endif
+    if (cmd && wcsstr(cmd, L"--nvidia-fetch-test")) return NvFetchTest();
     if (cmd && wcsstr(cmd, L"--selftest")) { int r = CoreSelfTest(); return r ? r : LaunchSelfTest(); }
     g_ro = cmd && wcsstr(cmd, L"--readonly");
     g_demo = cmd && wcsstr(cmd, L"--demo");
@@ -2327,9 +2961,10 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, LPWSTR cmd, int show)
     SetWindowPos(g_wnd, NULL, 0, 0, r.right - r.left, r.bottom - r.top, SWP_NOMOVE | SWP_NOZORDER);
 
     LaunchLoad(g_lv, &g_cfg);
+    if (g_demo) LaunchControlsDefault(&g_ctl); else LaunchControlsLoad(&g_ctl);
     if (!g_demo) LaunchCoreKeepCleanup(g_cfg.runDir);
     LaunchEnumGpus(&g_gpus);
-    LaunchGetLastSession(&g_sess);
+    ReadSession();
     g_page = PAGE_PLAY;
 
     if (g_demo) {
@@ -2341,6 +2976,11 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, LPWSTR cmd, int show)
             else if (pg == 5) g_page = PAGE_PLAY;
             else if (pg >= 6 && pg <= 11) { g_page = PAGE_SETTINGS; g_setTab = pg - 6; g_advOpen = 0; }
             else if (pg == 12) { g_page = PAGE_SETTINGS; g_setTab = LTAB_ADVANCED; g_advOpen = 1; }
+            else if (pg >= 13 && pg <= 15) {   /* Controls: 13 keyboard, 14 controller, 15 keyboard with changes and a waiting row */
+                g_page = PAGE_CONTROLS; g_ctlTab = pg == 14;
+                if (pg == 14) { LaunchPadAssign(&g_ctl, 0, "East"); LaunchPadAssign(&g_ctl, 4, "Paddle2"); }
+                if (pg == 15) { LaunchKeyAssign(&g_ctl, 0, L"Space"); LaunchKeyAssign(&g_ctl, 6, L"Mouse:Right"); g_capture = 2; g_ctl.mouseSpeed = 3; }
+            }
         }
     } else {
         LaunchFirstRun(g_lv, &g_cfg);

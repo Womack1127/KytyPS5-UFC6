@@ -1,3 +1,7 @@
+// Changed in 2026 for KytyPS5-UFC6: https://github.com/Womack1127/KytyPS5-UFC6
+// Changes: Copyright (C) 2026 Womack1127, except where a comment or NOTICE.md names someone else.
+// License: this file's own (GPL-2.0, see LICENSE). This notice has to stay.
+
 #ifndef EMULATOR_SRC_GRAPHICS_PRESENTATION_WINDOW_WINDOWINTERNAL_H_
 #define EMULATOR_SRC_GRAPHICS_PRESENTATION_WINDOW_WINDOWINTERNAL_H_
 
@@ -75,6 +79,7 @@ private:
 struct WindowLoopState {
 	SDL_Event        event {};
 	bool             need_exit = false;
+	uint64_t         closing   = 0; // SDL_GetTicks() when the player asked for it; 0: not yet
 	std::atomic_bool paused    = false;
 	std::atomic<uint64_t> presented_frames {0};
 };

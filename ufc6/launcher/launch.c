@@ -1,3 +1,7 @@
+// KytyPS5-UFC6: https://github.com/Womack1127/KytyPS5-UFC6
+// Copyright (C) 2026 Womack1127. License: GPL-2.0, see LICENSE. This notice has to stay.
+// Also has code from PORTHEON by XAndromedaXR (GPL-2.0).
+
 /* UFC 6 Launcher - backend implementation.
    Starts our KytyPS5 build of UFC 6 with the A/B-measured engine switch set and the user's chosen settings:
    - BuildPatch() derives _launcher-patch.json from portheon-patch.json (never modified) by filtering disabled mods,
@@ -13,13 +17,16 @@
 #include <dxgi.h>
 #include <tlhelp32.h>
 #include <ctype.h>
+#include <limits.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
 #include "launch.h"
+#include "brand.h"
 #include <intrin.h>
+#include "../../src/common/ufc6Code.h"   /* UFC 6 by the code in its eboot.bin */
 
 /* The engine is built with AVX2 (and PGO): on a CPU or OS without AVX2 it would crash at start. */
 static int CpuHasAvx2(void)
@@ -84,7 +91,7 @@ const LaunchOpt LOPTS[NLOPTS] = {
       L"60 FPS keeps frame pacing even. If your PC cannot hold 60, a cap it can hold feels smoother.",
       NULL, LTAB_DISPLAY, LK_SEG, 1, 0, 0, 0, 0, 5, { L"60 FPS", L"Off", L"50", L"40", L"30" } },   /* saved by index: append only */
     { "present", L"VSync / Present mode",
-      L"Mailbox: low latency, tear-free (AMD cards use Fifo). Fifo is strict VSync; Immediate allows tearing.",
+      L"Mailbox: low lag, no tearing (older AMD drivers: like Fifo). Fifo: strict VSync. Immediate: can tear.",
       NULL, LTAB_DISPLAY, LK_SEG, 0, 0, 0, 0, 0, 3, { L"Mailbox", L"Fifo", L"Immediate" } },
     { "hdr", L"HDR10 output",
       L"Enable HDR10 presentation when supported by your display and Windows.",
@@ -98,7 +105,7 @@ const LaunchOpt LOPTS[NLOPTS] = {
       L"Upscaler: DLSS for NVIDIA RTX, FSR for any card.",
       L"Performance: High", LTAB_GRAPHICS, LK_SEG, 1, 0, 0, 0, 0, 3, { L"Off", L"PS5 Pro + DLSS", L"PS5 Pro + FSR" } },
     { "dlss", L"Upscaler quality",
-      L"Internal render size for DLSS or FSR. DLAA (native AA for FSR) runs at native resolution.",
+      L"Size drawn inside (DLAA = full size). FSR up to 1080p: use Quality or DLAA.",
       L"Performance: High", LTAB_GRAPHICS, LK_SEG, 1, 3, 0, 0, 0, 5, { L"DLAA", L"Quality", L"Balanced", L"Performance", L"Ultra Perf." } },
     { "fsr_ver", L"FSR version",
       L"Auto picks the newest for your card. If FSR is slow, try FSR 3.",
@@ -107,7 +114,7 @@ const LaunchOpt LOPTS[NLOPTS] = {
       L"Doubles shown frames (60 to 120). Needs PS5 Pro mode and a 120 Hz+ screen.",
       L"Smoothness: High", LTAB_GRAPHICS, LK_SEG, 0, 0, 0, 0, 0, 3, { L"Off", L"AMD FSR", L"NVIDIA" } },
     { "lowlat", L"Low latency",
-      L"Less controller lag: the game runs at most 2 frames ahead, plus NVIDIA Reflex. May cost a little FPS.",
+      L"Less controller lag: the game runs at most 2 frames ahead, plus NVIDIA Reflex (with NVIDIA's files in the dlss folder) or AMD Anti-Lag (new, please tell us how it feels). May cost a little FPS.",
       NULL, LTAB_GRAPHICS, LK_TOGGLE, 0, 0, 0, 1, 1, 0, { 0 } },
     { "fastcopy", L"Faster screen copy",
       L"Each frame reaches the screen about 2.5 ms sooner (less controller lag). In our tests it cost 0 to 0.5 FPS. On AMD it may also lift a 30 FPS lock (untested). Does nothing with Low latency or frame generation on.",
@@ -116,14 +123,14 @@ const LaunchOpt LOPTS[NLOPTS] = {
       L"Two extra CPU threads prepare part of each frame's draws, so the GPU thread does less: more FPS and steadier frames in fights. Turn it off if the game crashes. Needs 6 or more CPU cores (8 or more threads); untested on AMD graphics cards.",
       L"Performance: High", LTAB_GRAPHICS, LK_TOGGLE, 0, 1, 0, 1, 1, 0, { 0 } },
     { "fastpoll", L"Faster controller reading",
-      L"The game reads the controller every 2 ms instead of every 8 ms, so a press reaches the game about 3 ms sooner on average (up to 6 ms). Not yet checked by hand for combo and repeat timing. Game version 01.006 only; skipped on other versions.",
+      L"The game reads the controller every 2 ms instead of every 8 ms, so a press reaches the game about 3 ms sooner on average (up to 6 ms). Not yet checked by hand for combo and repeat timing. Made for game version 01.006; on other versions it is used when its code is found there.",
       NULL, LTAB_CONTROLS, LK_TOGGLE, 0, 0, 0, 1, 1, 0, { 0 } },
     { "shadowq", L"Shadow quality",
       L"Quarter renders shadow maps at 1/4 resolution across all presets for higher FPS.",
       L"Performance: High", LTAB_GRAPHICS, LK_SEG, 1, 1, 0, 0, 0, 2, { L"Full", L"Quarter" } },
     { "crowd", L"Crowd",
-      L"Off removes the arena crowd and its animation for a major GPU saving.",
-      L"Performance: Very High", LTAB_GRAPHICS, LK_TOGGLE_INV, 1, 1, 0, 1, 1, 0, { 0 } },
+      L"Off saves the most FPS. Reduced: same people, a small saving.",
+      L"Performance: Very High", LTAB_GRAPHICS, LK_SEG, 1, 1, 0, 0, 0, 3, { L"On", L"Off", L"Reduced" } },   /* saved by index: 1 = off since it was a switch */
     { "dof", L"Depth of field",
       L"Background blur during fights, walkouts, and replays.",
       L"Performance: Low", LTAB_GRAPHICS, LK_TOGGLE_INV, 1, 1, 0, 1, 1, 0, { 0 } },
@@ -298,6 +305,24 @@ static int DirExists(const wchar_t *p)
     return a != INVALID_FILE_ATTRIBUTES && (a & FILE_ATTRIBUTE_DIRECTORY) != 0;
 }
 
+/* The game as one packed file instead of a folder: a ZArchive (.zar), which the engine reads in place
+   (kyty_emulator --game file.zar). 0 = the path is not named .zar, 1 = a .zar file that ends as a ZArchive does
+   (version 0x61bf3a01 and magic 0x169f52d6, big-endian), -1 = named .zar, but missing or not a ZArchive.
+   The launcher does not look inside: that takes the engine's unpacking code. */
+int LaunchZarFile(const wchar_t *p)
+{
+    static const unsigned char END[8] = { 0x61, 0xbf, 0x3a, 0x01, 0x16, 0x9f, 0x52, 0xd6 };
+    unsigned char tail[8]; DWORD got = 0; LARGE_INTEGER at;
+    const size_t n = p ? wcslen(p) : 0;
+    if (n < 5 || _wcsicmp(p + n - 4, L".zar")) return 0;
+    HANDLE h = CreateFileW(p, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL, OPEN_EXISTING, 0, NULL);
+    if (h == INVALID_HANDLE_VALUE) return -1;
+    at.QuadPart = -8;
+    const int ok = SetFilePointerEx(h, at, NULL, FILE_END) && ReadFile(h, tail, 8, &got, NULL) && got == 8 && !memcmp(tail, END, 8);
+    CloseHandle(h);
+    return ok ? 1 : -1;
+}
+
 static void JoinPath(wchar_t *out, int cap, const wchar_t *a, const wchar_t *b)
 {
     size_t la = wcslen(a);
@@ -328,6 +353,62 @@ int LaunchNvFgStatus(const LaunchConfig *cfg, wchar_t *missing, int n, int *unlo
     JoinPath(p, MAX_PATH, cfg->dlssDir, L"MFGUnlocker.dll");
     if (unlocker) *unlocker = PathExists(p);
     return count;
+}
+
+/* NVIDIA's files in bin\x64 of the Streamline SDK 2.14.16 package, with their sizes there. The first six are the
+   ones LaunchNvFgStatus asks for. Then what Reflex needs on Vulkan, NVIDIA's license texts for these files, and last
+   the same nvngx_dlss.dll that NVIDIA's DLSS repository has (only when the dlss folder has none). */
+const wchar_t *const LAUNCH_SL_URL =
+    L"https://github.com/NVIDIA-RTX/Streamline/releases/download/v2.14.16/streamline-sdk-v2.14.16.zip";
+const char *const LAUNCH_SL_SHA256 = "32041e51db0cab709a271b72a352281b690c2abbd669a827809401a5dd23956b";
+#define SL_NFILES 10
+static const struct { const wchar_t *name; unsigned size; } SL_FILES[SL_NFILES] = {
+    { L"sl.interposer.dll", 652928 }, { L"sl.common.dll", 843904 },       { L"sl.dlss_g.dll", 637056 },
+    { L"sl.reflex.dll", 388736 },     { L"sl.pcl.dll", 360064 },          { L"nvngx_dlssg.dll", 7506544 },
+    { L"NvLowLatencyVk.dll", 57840 }, { L"reflex.license.txt", 20504 },   { L"nvngx_dlss.license.txt", 26727 },
+    { L"nvngx_dlss.dll", 58956912 } };
+
+int LaunchNvNeed(const int *v, const LaunchConfig *cfg, const LaunchPc *pc)
+{
+    if (!v[LO_PRO] || LaunchUpscaler(pc) != 1) return 0;   /* a GTX, Radeon or Intel card can use neither */
+    int need = 0;
+    wchar_t probe[MAX_PATH];
+    JoinPath(probe, MAX_PATH, cfg->dlssDir, L"nvngx_dlss.dll");
+    if (v[LO_PRO] == 1 && !PathExists(probe)) need |= LNV_DLSS;
+    if (v[LO_FG] == 2 && LaunchNvFgStatus(cfg, NULL, 0, NULL) > 0) need |= LNV_STREAMLINE;
+    return need;
+}
+
+int LaunchNvUnpack(const wchar_t *zip, const char *sha, const wchar_t *work, const wchar_t *dir, int withDlss,
+                   int (*run)(wchar_t *cmd))
+{
+    const int count = withDlss ? SL_NFILES : SL_NFILES - 1;
+    char hex[65];
+    wchar_t cmd[1400], from[MAX_PATH], to[MAX_PATH];
+    /* open until it is unpacked: other programs can read the zip but not change it after the check */
+    HANDLE zh = CreateFileW(zip, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
+    if (zh == INVALID_HANDLE_VALUE) return 1;
+    int why = LaunchFileSha256(zh, hex) && !strcmp(hex, sha) ? 0 : 1;
+    if (!why) {
+        int len = _snwprintf(cmd, 1400, L"tar.exe -xf \"%s\" -C \"%s\"", zip, work);
+        for (int i = 0; i < count && len > 0 && len < 1300; i++)
+            len += _snwprintf(cmd + len, 1400 - len, L" bin/x64/%s", SL_FILES[i].name);
+        cmd[1399] = 0;
+        if (len <= 0 || len >= 1300 || run(cmd) != 0) why = 2;
+    }
+    CloseHandle(zh);
+    for (int i = 0; i < count && !why; i++) {
+        WIN32_FILE_ATTRIBUTE_DATA fa;
+        _snwprintf(from, MAX_PATH, L"%s\\bin\\x64\\%s", work, SL_FILES[i].name); from[MAX_PATH - 1] = 0;
+        if (!GetFileAttributesExW(from, GetFileExInfoStandard, &fa) || fa.nFileSizeHigh || fa.nFileSizeLow != SL_FILES[i].size) why = 3;
+    }
+    if (!why) CreateDirectoryW(dir, NULL);
+    for (int i = 0; i < count && !why; i++) {
+        _snwprintf(from, MAX_PATH, L"%s\\bin\\x64\\%s", work, SL_FILES[i].name); from[MAX_PATH - 1] = 0;
+        JoinPath(to, MAX_PATH, dir, SL_FILES[i].name);
+        if (!MoveFileExW(from, to, MOVEFILE_REPLACE_EXISTING | MOVEFILE_COPY_ALLOWED)) why = 4;
+    }
+    return why;
 }
 
 static void ParentDir(const wchar_t *dir, wchar_t *out, int cap)
@@ -370,7 +451,7 @@ void LaunchDetectDefaultPaths(LaunchConfig *cfg, int overwriteExisting)
     if (overwriteExisting) {
         wchar_t probe[MAX_PATH];
         JoinPath(probe, MAX_PATH, cfg->gameDir, L"eboot.bin");
-        if (!PathExists(probe)) cfg->gameDir[0] = 0;   /* no guessing: Home asks for the folder */
+        if (!PathExists(probe) && LaunchZarFile(cfg->gameDir) != 1) cfg->gameDir[0] = 0;   /* no guessing: Home asks for the folder */
     }
     cfg->x20Dir[0] = 0;
     if (overwriteExisting || !cfg->userName[0]) lstrcpynW(cfg->userName, L"Player", 32);
@@ -467,7 +548,10 @@ void LaunchFirstRun(int *v, const LaunchConfig *cfg)
     if (RegReadDword(L"launch.first_run_done", &done)) return;
     wchar_t probe[MAX_PATH];
     JoinPath(probe, MAX_PATH, cfg->dlssDir, L"nvngx_dlss.dll");
-    if (PathExists(probe)) LaunchApplyPreset(LPRE_HIGH, v, 1);   /* PS5 Pro + DLSS Quality, crowd on */
+    LaunchPc pc; LaunchDetectPc(v, cfg, &pc);
+    int upscaler = LaunchUpscaler(&pc);
+    /* the DLSS file can be there on a card that cannot run it (a copied folder, a changed card) */
+    if (PathExists(probe) && upscaler == 1) LaunchApplyPreset(LPRE_HIGH, upscaler, v, 1);   /* PS5 Pro + DLSS Quality, crowd on */
     else { v[LO_RES] = RES_1080; LaunchSave(LO_RES, RES_1080); }  /* no DLSS: 3D at the output size */
     RegWriteDword(L"launch.first_run_done", 1);
 #else
@@ -518,7 +602,8 @@ void LaunchSaveUserName(const wchar_t *name)
 /* ---------------------------------------------------------------- graphics presets */
 /* Output resolution is not part of a preset: it follows the player's monitor (LaunchFirstRun), not the quality. */
 typedef struct {
-    int pro, dlss, res, shadowq, crowd, dof, blur, grain, filmic, vignette, dirt, fxaa, tuned;
+    int pro;   /* PS5 Pro mode; which upscaler it uses (DLSS or FSR) follows the card, see LaunchUpscaler */
+    int dlss, res, shadowq, crowd, dof, blur, grain, filmic, vignette, dirt, fxaa, tuned;
 } GfxPreset;
 
 static const GfxPreset PRESETS[4] = {
@@ -532,7 +617,7 @@ int LaunchDetectPreset(const int *v)
 {
     for (int p = 0; p < 4; p++) {
         const GfxPreset *g = &PRESETS[p];
-        if (v[LO_PRO] != g->pro) continue;
+        if (!v[LO_PRO] != !g->pro) continue;   /* DLSS and FSR both count */
         if (g->pro && v[LO_DLSS] != g->dlss) continue;
         if (!g->pro && v[LO_RES] != g->res) continue;
         if (v[LO_SHADOWQ] == g->shadowq && v[LO_CROWD] == g->crowd &&
@@ -545,7 +630,22 @@ int LaunchDetectPreset(const int *v)
     return LPRE_CUSTOM;
 }
 
-void LaunchApplyPreset(int preset, int *v, int save)
+/* The upscaler a preset uses, as LO_PRO counts them: 1 = DLSS on NVIDIA RTX cards, 2 = FSR on every other card.
+   1 also when no card was found, as before. */
+int LaunchUpscaler(const LaunchPc *pc)
+{
+    if (!pc->vendor) return 1;
+    return pc->vendor == 0x10DE && wcsstr(pc->gpu, L"RTX") ? 1 : 2;
+}
+
+/* The LO_PRO to start with: DLSS chosen on a card that cannot run it (a GTX, Radeon or Intel card, or a changed one)
+   would leave PS5 Pro mode with a plain stretch, so it starts with FSR when AMD's files are there. */
+int LaunchUsableUpscaler(const LaunchPc *pc, int pro, int fsrThere)
+{
+    return pro == 1 && fsrThere && LaunchUpscaler(pc) == 2 ? 2 : pro;
+}
+
+void LaunchApplyPreset(int preset, int upscaler, int *v, int save)
 {
     if (preset < 0 || preset >= 4) return;
     const GfxPreset *g = &PRESETS[preset];
@@ -555,7 +655,7 @@ void LaunchApplyPreset(int preset, int *v, int save)
         LO_FILM_DIRT, LO_FXAA, LO_TUNED
     };
     int vals[] = {
-        g->pro, g->dlss, g->res, g->shadowq, g->crowd,
+        g->pro ? upscaler : 0, g->dlss, g->res, g->shadowq, g->crowd,
         g->dof, g->blur, g->grain, g->filmic, g->vignette,
         g->dirt, g->fxaa, g->tuned
     };
@@ -676,6 +776,37 @@ void LaunchAutoSettings(const LaunchPc *pc, int *v)
     v[LO_ENGINE] = 0; v[LO_ASYNC_PIPE] = 1; v[LO_SHADER_PRE] = 1;
 }
 
+/* The limits go by the problem reports: the three from cards with 4 GB are all about the game closing (#16, #27, #33),
+   the two with 6 GB about it not starting (#31) or lag and a crash (#25); the engine alone asks Windows for 13.5 GB of
+   memory. The limits for the processor are an estimate. The age of a card is not judged: an RX 580 with 8 GB reached
+   60 FPS (#43). */
+int LaunchWeakPc(const LaunchPc *pc, wchar_t *what, int n)
+{
+    int level = 0, k = 0;
+    if (n > 0) what[0] = 0;
+#define WEAK(l, ...) do { if ((l) > level) level = (l); \
+        if (k >= 0 && k < n - 1) { int w = _snwprintf(what + k, n - k - 1, __VA_ARGS__); k = w < 0 ? n - 1 : k + w; what[k] = 0; } } while (0)
+    if (!pc->gpu[0] || pc->vramMb < 1024)
+        WEAK(2, L"  Graphics: %s. The game needs a real graphics card with 8 GB or more.\n", pc->gpu[0] ? pc->gpu : L"only built-in graphics found");
+    else if (pc->vramMb < 7500)
+        WEAK(pc->vramMb < 5500 ? 2 : 1, L"  Graphics: %s with %d GB of video memory. 8 GB or more is recommended.\n", pc->gpu, (pc->vramMb + 512) / 1024);
+    if (pc->ramGb > 0 && pc->ramGb < 14)
+        WEAK(pc->ramGb < 10 ? 2 : 1, L"  Memory: %d GB of RAM. 16 GB or more is recommended.\n", pc->ramGb);
+    if (pc->threads > 0 && pc->threads < 8)
+        WEAK(pc->threads < 6 ? 2 : 1, L"  Processor: %d threads. 8 or more is recommended.\n", pc->threads);
+#undef WEAK
+    return level;
+}
+
+int LaunchWeakPcNew(const LaunchPc *pc)
+{
+    wchar_t now[192], told[192] = L"";
+    _snwprintf(now, 192, L"%s|%d|%d|%d", pc->gpu, pc->vramMb, pc->ramGb, pc->threads); now[191] = 0;
+    if (RegReadStr(L"launch.weak_pc_told", told, 192) && !wcscmp(told, now)) return 0;
+    RegWriteStr(L"launch.weak_pc_told", now);
+    return 1;
+}
+
 /* AMD's FSR runtime (amd_fidelityfx_loader_vk.dll + amd_fidelityfx_upscaler_vk.dll): the fsr folder beside
    the dlss folder (the launcher's own, or PORTHEON's novo\fsr beside novo\dlss). */
 static void SiblingOfDlss(const LaunchConfig *cfg, const wchar_t *name, wchar_t *out, int n)
@@ -691,12 +822,16 @@ void LaunchFsrDir(const LaunchConfig *cfg, wchar_t *out, int n) { SiblingOfDlss(
 void LaunchFgDir(const LaunchConfig *cfg, wchar_t *out, int n) { SiblingOfDlss(cfg, L"fsr", out, n); }
 
 /* ---------------------------------------------------------------- path validation */
+/* What a game folder holds (GameInfo). GAME_PARAM and GAME_CODE: UFC 6 as far as we can tell */
+enum { GAME_UNKNOWN, GAME_PARAM, GAME_CODE, GAME_OTHER, GAME_ZAR };   /* GAME_ZAR: a .zar file, not looked into */
+static int GameInfo(const wchar_t *gameDir, wchar_t *title, int nt, wchar_t *ver, int nv);
+
 void LaunchValidatePaths(const int *v, const LaunchConfig *cfg, LaunchPathStatus *st)
 {
     ZeroMemory(st, sizeof(*st));
     st->ok = 1;
     const wchar_t *exe = v[LO_ENGINE] ? L"kyty_emulator-merge.exe" : L"kyty_emulator.exe";
-    wchar_t probe[MAX_PATH], patchProbe[MAX_PATH];
+    wchar_t probe[MAX_PATH], patchProbe[MAX_PATH], other[48] = L"";   /* other: the game that is not UFC 6 */
 
     /* 1. Run folder */
     JoinPath(probe, MAX_PATH, cfg->runDir, exe);
@@ -720,6 +855,12 @@ void LaunchValidatePaths(const int *v, const LaunchConfig *cfg, LaunchPathStatus
     if (!cfg->gameDir[0]) {
         st->itemOk[LPATH_GAME] = 0;
         _snwprintf(st->itemMsg[LPATH_GAME], 160, L"Not chosen yet");
+    } else if (LaunchZarFile(cfg->gameDir) == 1) {   /* one packed file: the engine reads it in place */
+        st->itemOk[LPATH_GAME] = 1;
+        _snwprintf(st->itemMsg[LPATH_GAME], 160, L"Ready (.zar file, experimental)");
+    } else if (LaunchZarFile(cfg->gameDir) == -1) {
+        st->itemOk[LPATH_GAME] = 0;
+        _snwprintf(st->itemMsg[LPATH_GAME], 160, PathExists(cfg->gameDir) ? L"Not a .zar game file" : L"Game file not found");
     } else if (!DirExists(cfg->gameDir)) {
         st->itemOk[LPATH_GAME] = 0;
         _snwprintf(st->itemMsg[LPATH_GAME], 160, L"Game folder not found");
@@ -729,9 +870,22 @@ void LaunchValidatePaths(const int *v, const LaunchConfig *cfg, LaunchPathStatus
         _snwprintf(st->itemMsg[LPATH_GAME], 160, L"No eboot.bin in this folder");
 #endif
     } else {
+        wchar_t title[32], ver[32];
+        const int game = GameInfo(cfg->gameDir, title, 32, ver, 32);
         st->itemOk[LPATH_GAME] = 1;
         JoinPath(probe, MAX_PATH, cfg->gameDir, L"eboot.bin");
-        _snwprintf(st->itemMsg[LPATH_GAME], 160, PathExists(probe) ? L"Ready (eboot.bin found)" : L"Folder found");
+        if (game == GAME_OTHER) {   /* #39, #40: a UFC 5 folder was "Ready", and the engine crashed */
+            st->itemOk[LPATH_GAME] = 0;
+            if (!wcscmp(title, L"PPSA03541")) lstrcpynW(other, L"UFC 5", 48);
+            else _snwprintf(other, 48, L"another game (%s)", title);
+            _snwprintf(st->itemMsg[LPATH_GAME], 160, L"This is %s, not UFC 6", other);
+        } else if (!PathExists(probe)) {
+            _snwprintf(st->itemMsg[LPATH_GAME], 160, L"Folder found");
+        } else if (game == GAME_UNKNOWN) {   /* it still starts: a version that is not known yet */
+            _snwprintf(st->itemMsg[LPATH_GAME], 160, L"eboot.bin found, but it does not look like UFC 6");
+        } else {
+            _snwprintf(st->itemMsg[LPATH_GAME], 160, L"Ready (eboot.bin found)");
+        }
     }
 
     /* 3. DLSS folder (required only when PS5 Pro + DLSS is On): it must hold NVIDIA's nvngx_dlss.dll.
@@ -793,8 +947,11 @@ void LaunchValidatePaths(const int *v, const LaunchConfig *cfg, LaunchPathStatus
 #ifdef UFC6_PUBLIC
         if (!st->itemOk[LPATH_RUN])
             _snwprintf(st->summary, 260, L"Launcher files are incomplete (%s). Extract the whole zip again into one folder.", st->itemMsg[LPATH_RUN]);
+        else if (!st->itemOk[LPATH_GAME] && other[0])
+            _snwprintf(st->summary, 260, L"The folder you chose is %s. Choose your UFC 6 folder (the one with eboot.bin).", other);
         else if (!st->itemOk[LPATH_GAME])
-            _snwprintf(st->summary, 260, cfg->gameDir[0] ? L"That folder has no eboot.bin. Choose your UFC 6 folder (the one with eboot.bin)."
+            _snwprintf(st->summary, 260, LaunchZarFile(cfg->gameDir) == -1 ? L"That .zar file is missing or is not a game archive. Choose your UFC 6 folder or .zar file again."
+                                         : cfg->gameDir[0] ? L"That folder has no eboot.bin. Choose your UFC 6 folder (the one with eboot.bin)."
                                                           : L"Choose your UFC 6 game folder (the one with eboot.bin) to play.");
         else if (!st->itemOk[LPATH_DLSS])
             _snwprintf(st->summary, 260, v[LO_PRO] == 2 ? L"PS5 Pro + FSR needs AMD's FSR files in the fsr folder beside the launcher. Extract the zip again or turn off PS5 Pro."
@@ -828,7 +985,9 @@ static void DispHex(int res, char out[9])
     sprintf(out, "%02X%02X%02X%02X", d & 255, d >> 8 & 255, d >> 16 & 255, d >> 24 & 255);
 }
 
-/* PS5 Pro mode: PORTHEON's DLSS rows (its ufc6.c for 01.006), byte-exact */
+/* PS5 Pro mode: PORTHEON's DLSS rows (its ufc6.c for 01.006), byte-exact. "upscaler available" is optional: on a PS5
+   Pro, which this mode reports, the game's own check already answers yes, and on another game version the call it
+   replaces is not found (gamePatch.cpp RelocateFeature) */
 static const struct { unsigned off; const char *field; } UPSAMPLE[19] = {
     { 0x1B5895E, "44" }, { 0x1B5897E, "70" }, { 0x1B5899E, "68" }, { 0x1B589BE, "3C" }, { 0x1B589DE, "54" },
     { 0x1B589FE, "60" }, { 0x1B58A1E, "34" }, { 0x1B58A3E, "4C" }, { 0x1B58A5E, "6C" }, { 0x1B58A7E, "50" },
@@ -845,7 +1004,7 @@ static char *ProMods(char *o, const int *v)
     o += sprintf(o, ",\n    {\"name\": \"DLSS: quality mode\", \"type\": \"checkbox\", \"memory\": [{\"offset\": \"0x1B58CB2\", "
                  "\"off\": \"498D8EE80300008B09\", \"on\": \"B9%02X090000EB02EBF7\"}]}", DLSS_Q[v[LO_DLSS]]);
     o += sprintf(o, ",\n    {\"name\": \"DLSS: upscaler available\", \"type\": \"checkbox\", \"memory\": [{\"offset\": \"0x3DCE919\", "
-                 "\"off\": \"E842A5110485C07453\", \"on\": \"B80100000085C07453\"}]}");
+                 "\"off\": \"E842A5110485C07453\", \"on\": \"B80100000085C07453\", \"optional\": true}]}");
     return o;
 }
 
@@ -895,7 +1054,7 @@ static int Keep(const char *line, const int *v)
     if (!n) return 1;
     n += 10;
     for (int i = 0; i < (int)(sizeof MAP / sizeof MAP[0]); i++)
-        if (!strncmp(n, MAP[i].prefix, strlen(MAP[i].prefix))) return v[MAP[i].opt];
+        if (!strncmp(n, MAP[i].prefix, strlen(MAP[i].prefix))) return MAP[i].opt == LO_CROWD ? v[LO_CROWD] == 1 : v[MAP[i].opt];
     return 1;
 }
 
@@ -922,6 +1081,12 @@ static char *BuildPatchFromBuf(const char *in, const int *v, int *nmods)
                 char *on = strstr(line, "\"on\": \""), *lea = on ? strstr(on, "488D15") : NULL;
                 if (!lea) { free(out); return NULL; }
                 char hex[9]; ScaleHex(v, hex); memcpy(lea + 6, hex, 8); scaled = 1;
+                /* the constant's value: on another game version the engine looks it up (gamePatch.cpp PointAtConstant) */
+                char *at = strstr(line, "\"offset\""), rest[4096];
+                if (!at || strlen(line) + 32 >= sizeof line) { free(out); return NULL; }
+                strcpy(rest, at);
+                int f = v[LO_PRO] ? 1000000 : (int)(SCALE_F[v[LO_RES]] * 1000000.f + 0.5f);   /* no %f: some locales write a comma */
+                sprintf(at, "\"float\": %d.%06d, %s", f / 1000000, f % 1000000, rest);
             }
             if (kept++) { *o++ = ','; *o++ = '\n'; }
             size_t l = strlen(line); memcpy(o, line, l); o += l; (*nmods)++;
@@ -1004,6 +1169,35 @@ static void BuildCommandLine(const int *v, const LaunchConfig *cfg, const wchar_
 
 /* LO_FPS: 60 FPS, Off, 50, 40, 30 */
 static const wchar_t *const FRAME_MS[5] = { L"16.668", NULL, L"20", L"25", L"33.334" };
+/* The primary screen's exact refresh rate (59.94 is not 60 here, unlike in EnumDisplaySettings), 0 = unknown. */
+double LaunchScreenHz(void)
+{
+    UINT32 np = 0, nm = 0; double hz = 0;
+    if (GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &np, &nm) != ERROR_SUCCESS || !np || !nm) return 0;
+    DISPLAYCONFIG_PATH_INFO *p = calloc(np, sizeof *p); DISPLAYCONFIG_MODE_INFO *m = calloc(nm, sizeof *m);
+    if (p && m && QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS, &np, p, &nm, m, NULL) == ERROR_SUCCESS)
+        for (UINT32 i = 0; i < np && !hz; i++) {
+            UINT32 s = p[i].sourceInfo.modeInfoIdx;
+            if (s >= nm || m[s].infoType != DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE) continue;
+            if (m[s].sourceMode.position.x || m[s].sourceMode.position.y) continue;   /* the primary is at 0,0 */
+            DISPLAYCONFIG_RATIONAL r = p[i].targetInfo.refreshRate;
+            if (r.Denominator) hz = (double)r.Numerator / r.Denominator;
+        }
+    free(p); free(m);
+    return hz;
+}
+
+/* The engine's frame cap in ms for LO_FPS, empty = none. "60 FPS" is a hair under 60; on a screen just under 60 Hz
+   (59.94, 59.95) that is faster than the screen, and with VSync the frames then queue up and add lag, so there it is
+   a hair under the screen instead. */
+void LaunchFrameMs(int opt, double hz, wchar_t *out, int n)
+{
+    lstrcpynW(out, FRAME_MS[opt] ? FRAME_MS[opt] : L"", n);
+    if (opt != 0 || hz < 58.9 || hz >= 60.0) return;
+    if (hz < 59.5) hz = 60000.0 / 1001.0;   /* some drivers cut 59.94 down to 59 */
+    _snwprintf(out, n, L"%.3f", 1000.0 / hz + 0.0013); out[n - 1] = 0;
+}
+
 static const wchar_t *LaunchFpsLabel(int i)
 {
     static const wchar_t *const L[5] = { L"60 FPS", L"Uncapped", L"50 FPS", L"40 FPS", L"30 FPS" };
@@ -1029,6 +1223,257 @@ void LaunchFormatSummary(const int *v, wchar_t *out, int n)
                LaunchFpsLabel(v[LO_FPS]),
                LOPTS[LO_WINDOW].vals[v[LO_WINDOW]]);
     out[n - 1] = 0;
+}
+
+/* ---------------------------------------------------------------- controls */
+const wchar_t *const LCGROUP_NAME[NLCGROUPS] = {
+    L"Face buttons", L"Shoulders and triggers", L"D-pad", L"Left stick", L"Right stick", L"Other"
+};
+/* The keys are the engine's own layout (hostInput.cpp, DefaultKeyboardInput): with nothing changed no --keymap is
+   passed and that layout is used as it is. */
+const LaunchCtl LCTLS[NLCTLS] = {
+    { "Cross",           L"Cross",                 LCG_FACE,     L"J",          "South" },
+    { "Circle",          L"Circle",                LCG_FACE,     L"L",          "East" },
+    { "Square",          L"Square",                LCG_FACE,     L"K",          "West" },
+    { "Triangle",        L"Triangle",              LCG_FACE,     L"I",          "North" },
+    { "L1",              L"L1",                    LCG_SHOULDER, L"Q",          "LeftShoulder" },
+    { "R1",              L"R1",                    LCG_SHOULDER, L"E",          "RightShoulder" },
+    { "L2",              L"L2",                    LCG_SHOULDER, L"Z",          "LeftTrigger" },
+    { "R2",              L"R2",                    LCG_SHOULDER, L"C",          "RightTrigger" },
+    { "Up",              L"Up",                    LCG_DPAD,     L"Up",         "DpadUp" },
+    { "Down",            L"Down",                  LCG_DPAD,     L"Down",       "DpadDown" },
+    { "Left",            L"Left",                  LCG_DPAD,     L"Left",       "DpadLeft" },
+    { "Right",           L"Right",                 LCG_DPAD,     L"Right",      "DpadRight" },
+    { "LeftStickUp",     L"Up",                    LCG_LSTICK,   L"W",          NULL },
+    { "LeftStickDown",   L"Down",                  LCG_LSTICK,   L"S",          NULL },
+    { "LeftStickLeft",   L"Left",                  LCG_LSTICK,   L"A",          NULL },
+    { "LeftStickRight",  L"Right",                 LCG_LSTICK,   L"D",          NULL },
+    { "RightStickUp",    L"Up",                    LCG_RSTICK,   L"T",          NULL },
+    { "RightStickDown",  L"Down",                  LCG_RSTICK,   L"G",          NULL },
+    { "RightStickLeft",  L"Left",                  LCG_RSTICK,   L"F",          NULL },
+    { "RightStickRight", L"Right",                 LCG_RSTICK,   L"H",          NULL },
+    { "L3",              L"L3 (left stick click)", LCG_OTHER,    L"Left Shift", "LeftStick" },
+    { "R3",              L"R3 (right stick click)", LCG_OTHER,   L"Left Ctrl",  "RightStick" },
+    { "Options",         L"Options",               LCG_OTHER,    L"Return",     "Start" },
+    { "TouchPad",        L"Touchpad",              LCG_OTHER,    L"Backspace",  "Touchpad" },
+    { "TouchPadRight",   L"Touchpad, right half",  LCG_OTHER,    L"Tab",        NULL },
+};
+/* By their place on the pad, with the names both kinds of pad print on them. */
+const LaunchPadIn LPADIN[NLPADIN] = {
+    { "South",         L"A  /  Cross   (bottom button)",      L"A / Cross" },
+    { "East",          L"B  /  Circle   (right button)",      L"B / Circle" },
+    { "West",          L"X  /  Square   (left button)",       L"X / Square" },
+    { "North",         L"Y  /  Triangle   (top button)",      L"Y / Triangle" },
+    { "LeftShoulder",  L"LB  /  L1",                          L"LB / L1" },
+    { "RightShoulder", L"RB  /  R1",                          L"RB / R1" },
+    { "LeftTrigger",   L"LT  /  L2",                          L"LT / L2" },
+    { "RightTrigger",  L"RT  /  R2",                          L"RT / R2" },
+    { "DpadUp",        L"D-pad up",                           L"D-pad up" },
+    { "DpadDown",      L"D-pad down",                         L"D-pad down" },
+    { "DpadLeft",      L"D-pad left",                         L"D-pad left" },
+    { "DpadRight",     L"D-pad right",                        L"D-pad right" },
+    { "LeftStick",     L"Left stick click",                   L"Left stick click" },
+    { "RightStick",    L"Right stick click",                  L"Right stick click" },
+    { "Start",         L"Start  /  Menu  /  Options",         L"Start / Options" },
+    { "Touchpad",      L"Touchpad click",                     L"Touchpad click" },
+    { "Back",          L"Back  /  View  /  Create",           L"Back / Create" },
+    { "Paddle1",       L"Paddle, upper right",                L"Paddle upper right" },
+    { "Paddle2",       L"Paddle, upper left",                 L"Paddle upper left" },
+    { "Paddle3",       L"Paddle, lower right",                L"Paddle lower right" },
+    { "Paddle4",       L"Paddle, lower left",                 L"Paddle lower left" },
+    { "Misc",          L"Extra button (mic or capture)",      L"Extra button" },
+};
+const wchar_t *const LMOUSESPEED_NAME[NLMOUSESPEED] = { L"Slowest", L"Slow", L"Normal", L"Fast", L"Fastest" };
+static const wchar_t *const MOUSE_SPEED_ARG[NLMOUSESPEED] = { L"0.5", L"0.75", L"1", L"1.5", L"2" };
+
+void LaunchControlsDefault(LaunchControls *c)
+{
+    ZeroMemory(c, sizeof *c);
+    for (int i = 0; i < NLCTLS; i++) {
+        lstrcpynW(c->key[i], LCTLS[i].defKey, 24);
+        if (LCTLS[i].defPad) lstrcpynA(c->pad[i], LCTLS[i].defPad, 16);
+    }
+    c->mouseSpeed = 2;
+}
+
+const LaunchPadIn *LaunchPadInput(const char *id)
+{
+    for (int i = 0; id && id[0] && i < NLPADIN; i++) if (!strcmp(LPADIN[i].id, id)) return &LPADIN[i];
+    return NULL;
+}
+
+/* Saved as one line each: "Cross=J;Circle=L;" (a control that is not named keeps its default, an empty value means
+   no key). A key name never has a ';' beside it but the ';' key itself, which is written as "Semicolon". */
+static int CtlById(const wchar_t *id, int n)
+{
+    for (int i = 0; i < NLCTLS; i++) {
+        wchar_t w[24]; _snwprintf(w, 24, L"%S", LCTLS[i].id); w[23] = 0;
+        if ((int)wcslen(w) == n && !wcsncmp(w, id, n)) return i;
+    }
+    return -1;
+}
+
+void LaunchControlsLoad(LaunchControls *c)
+{
+    static wchar_t line[1400];
+    LaunchControlsDefault(c);
+    for (int what = 0; what < 2; what++) {
+        if (!RegReadStr(what ? L"launch.pad" : L"launch.keys", line, 1400)) continue;
+        for (wchar_t *p = line; *p; ) {
+            wchar_t *eq = wcschr(p, L'='), *end = wcschr(p, L';');
+            if (!end) end = p + wcslen(p);
+            if (eq && eq < end) {
+                int ctl = CtlById(p, (int)(eq - p)), n = (int)(end - eq - 1);
+                wchar_t val[24]; if (n > 23) n = 23;
+                memcpy(val, eq + 1, n * sizeof(wchar_t)); val[n] = 0;
+                if (ctl >= 0 && !what) lstrcpynW(c->key[ctl], !wcscmp(val, L"Semicolon") ? L";" : val, 24);
+                else if (ctl >= 0 && LCTLS[ctl].defPad) {
+                    char id[16]; _snprintf(id, 16, "%S", val); id[15] = 0;
+                    if (LaunchPadInput(id)) lstrcpynA(c->pad[ctl], id, 16);   /* a name from a newer launcher: the default stays */
+                }
+            }
+            p = *end ? end + 1 : end;
+        }
+    }
+    DWORD d;
+    if (RegReadDword(L"launch.mouse_speed", &d) && d < NLMOUSESPEED) c->mouseSpeed = (int)d;
+}
+
+void LaunchControlsSave(const LaunchControls *c)
+{
+    static wchar_t line[1400];
+    int k = 0;
+    for (int i = 0; i < NLCTLS && k < 1300; i++)
+        k += _snwprintf(line + k, 1400 - k, L"%S=%s;", LCTLS[i].id, !wcscmp(c->key[i], L";") ? L"Semicolon" : c->key[i]);
+    line[k] = 0; RegWriteStr(L"launch.keys", line);
+    k = 0;
+    for (int i = 0; i < NLCTLS && k < 1300; i++)
+        if (LCTLS[i].defPad) k += _snwprintf(line + k, 1400 - k, L"%S=%S;", LCTLS[i].id, c->pad[i]);
+    line[k] = 0; RegWriteStr(L"launch.pad", line);
+    RegWriteDword(L"launch.mouse_speed", (DWORD)c->mouseSpeed);
+}
+
+int LaunchKeysCustom(const LaunchControls *c)
+{
+    for (int i = 0; i < NLCTLS; i++) if (wcscmp(c->key[i], LCTLS[i].defKey)) return 1;
+    return 0;
+}
+
+int LaunchPadCustom(const LaunchControls *c)
+{
+    for (int i = 0; i < NLCTLS; i++) if (LCTLS[i].defPad && strcmp(c->pad[i], LCTLS[i].defPad)) return 1;
+    return 0;
+}
+
+void LaunchKeyAssign(LaunchControls *c, int ctl, const wchar_t *key)
+{
+    if (ctl < 0 || ctl >= NLCTLS || !wcscmp(c->key[ctl], key)) return;
+    for (int i = 0; key[0] && i < NLCTLS; i++)
+        if (i != ctl && !wcscmp(c->key[i], key)) { lstrcpynW(c->key[i], c->key[ctl], 24); break; }
+    lstrcpynW(c->key[ctl], key, 24);
+}
+
+void LaunchPadAssign(LaunchControls *c, int ctl, const char *input)
+{
+    if (ctl < 0 || ctl >= NLCTLS || !LCTLS[ctl].defPad || !LaunchPadInput(input) || !strcmp(c->pad[ctl], input)) return;
+    for (int i = 0; i < NLCTLS; i++)
+        if (i != ctl && !strcmp(c->pad[i], input)) { lstrcpynA(c->pad[i], c->pad[ctl], 16); break; }
+    lstrcpynA(c->pad[ctl], input, 16);
+}
+
+int LaunchKeyName(unsigned vk, unsigned long lparam, wchar_t *out, int cap)
+{
+    static const struct { unsigned vk; const wchar_t *name; } NAMED[] = {
+        { VK_SPACE, L"Space" }, { VK_BACK, L"Backspace" }, { VK_TAB, L"Tab" }, { VK_CAPITAL, L"CapsLock" },
+        { VK_SHIFT, L"Left Shift" }, { VK_LSHIFT, L"Left Shift" }, { VK_RSHIFT, L"Left Shift" },   /* the engine reads both sides as one */
+        { VK_CONTROL, L"Left Ctrl" }, { VK_LCONTROL, L"Left Ctrl" }, { VK_RCONTROL, L"Left Ctrl" },
+        { VK_MENU, L"Left Alt" }, { VK_LMENU, L"Left Alt" }, { VK_RMENU, L"Left Alt" },
+        { VK_UP, L"Up" }, { VK_DOWN, L"Down" }, { VK_LEFT, L"Left" }, { VK_RIGHT, L"Right" },
+        { VK_INSERT, L"Insert" }, { VK_DELETE, L"Delete" }, { VK_HOME, L"Home" }, { VK_END, L"End" },
+        { VK_PRIOR, L"PageUp" }, { VK_NEXT, L"PageDown" },
+        { VK_MULTIPLY, L"Keypad *" }, { VK_ADD, L"Keypad +" }, { VK_SUBTRACT, L"Keypad -" }, { VK_DIVIDE, L"Keypad /" },
+        { VK_DECIMAL, L"Keypad ." },
+    };
+    out[0] = 0;
+    if (vk == VK_ESCAPE || vk == VK_F1 || vk == VK_F2 || vk == VK_F3 || vk == VK_F7 || vk == VK_F9 || vk == VK_F11) return -1;
+    if (vk >= 'A' && vk <= 'Z') _snwprintf(out, cap, L"%c", (wchar_t)vk);
+    else if (vk >= VK_F1 && vk <= VK_F12) _snwprintf(out, cap, L"F%u", vk - VK_F1 + 1);
+    else if (vk >= VK_NUMPAD0 && vk <= VK_NUMPAD9) _snwprintf(out, cap, L"Keypad %u", vk - VK_NUMPAD0);
+    else if (vk == VK_RETURN) lstrcpynW(out, lparam & 0x01000000ul ? L"Keypad Enter" : L"Return", cap);   /* bit 24: the keypad's */
+    else {
+        for (int i = 0; i < (int)(sizeof NAMED / sizeof NAMED[0]); i++)
+            if (NAMED[i].vk == vk) { lstrcpynW(out, NAMED[i].name, cap); break; }
+        if (!out[0]) {   /* digits and punctuation, by what this keyboard layout gives without Shift: SDL knows the key by that */
+            unsigned ch = MapVirtualKeyW(vk, MAPVK_VK_TO_CHAR) & 0x7FFFu;
+            if (!ch && vk >= '0' && vk <= '9') ch = vk;
+            if (ch >= 'a' && ch <= 'z') ch -= 32;
+            if (ch > 32 && ch < 127) _snwprintf(out, cap, L"%c", (wchar_t)ch);
+        }
+    }
+    out[cap - 1] = 0;
+    return out[0] != 0;
+}
+
+void LaunchKeyLabel(const wchar_t *key, wchar_t *out, int cap)
+{
+    static const wchar_t *const NICE[][2] = {
+        { L"", L"Not set" }, { L"Return", L"Enter" }, { L"Left Shift", L"Shift" }, { L"Left Ctrl", L"Ctrl" },
+        { L"Left Alt", L"Alt" }, { L"Up", L"Arrow up" }, { L"Down", L"Arrow down" }, { L"Left", L"Arrow left" },
+        { L"Right", L"Arrow right" }, { L"Mouse:Left", L"Left click" }, { L"Mouse:Right", L"Right click" },
+        { L"Mouse:Middle", L"Middle click" }, { L"Mouse:X1", L"Mouse back" }, { L"Mouse:X2", L"Mouse forward" },
+        { L"CapsLock", L"Caps Lock" }, { L"PageUp", L"Page Up" }, { L"PageDown", L"Page Down" },
+    };
+    for (int i = 0; i < (int)(sizeof NICE / sizeof NICE[0]); i++)
+        if (!wcscmp(key, NICE[i][0])) { lstrcpynW(out, NICE[i][1], cap); return; }
+    if (!wcsncmp(key, L"Keypad ", 7)) _snwprintf(out, cap, L"Num %s", key + 7);
+    else lstrcpynW(out, key, cap);
+    out[cap - 1] = 0;
+}
+
+/* One " --keymap "Control=Key"" (or --padmap). The quotes are for names with a space. On Windows' command line a
+   backslash in front of the closing quote would swallow it, so that key is doubled, and the quote key gets one. */
+static int ControlsArg(wchar_t *out, int cap, int k, const wchar_t *opt, const wchar_t *control, const wchar_t *value)
+{
+    if (k < 0) return k;
+    const wchar_t *safe = !wcscmp(value, L"\\") ? L"\\\\" : !wcscmp(value, L"\"") ? L"\\\"" : value;   /* \ and " alone */
+    int n = _snwprintf(out + k, cap - k, L" %s \"%s=%s\"", opt, control, safe);
+    return n < 0 || k + n >= cap ? -1 : k + n;
+}
+
+int LaunchControlsArgs(const LaunchControls *c, wchar_t *out, int cap)
+{
+    /* the engine's three keys that step through the pad's speaker, vibration and trigger strength: one custom key
+       replaces its whole layout, so they go along while their keys are free */
+    static const wchar_t *const EXTRA[3][2] = { { L"SpeakerVolume", L"1" }, { L"VibrationIntensity", L"2" },
+                                                { L"TriggerEffectIntensity", L"3" } };
+    int k = 0;
+    wchar_t id[24];
+    out[0] = 0;
+    if (LaunchKeysCustom(c)) {
+        for (int i = 0; i < NLCTLS; i++) {
+            if (!c->key[i][0]) continue;
+            _snwprintf(id, 24, L"%S", LCTLS[i].id); id[23] = 0;
+            k = ControlsArg(out, cap, k, L"--keymap", id, c->key[i]);
+        }
+        for (int e = 0; e < 3; e++) {
+            int taken = 0;
+            for (int i = 0; i < NLCTLS; i++) if (!wcscmp(c->key[i], EXTRA[e][1])) taken = 1;
+            if (!taken) k = ControlsArg(out, cap, k, L"--keymap", EXTRA[e][0], EXTRA[e][1]);
+        }
+    }
+    if (c->mouseSpeed != 2 && c->mouseSpeed >= 0 && c->mouseSpeed < NLMOUSESPEED)
+        k = ControlsArg(out, cap, k, L"--keymap", L"MouseSensitivity", MOUSE_SPEED_ARG[c->mouseSpeed]);
+    if (LaunchPadCustom(c))
+        for (int i = 0; i < NLCTLS; i++) {
+            if (!LCTLS[i].defPad || !c->pad[i][0]) continue;
+            wchar_t in[24];
+            _snwprintf(id, 24, L"%S", LCTLS[i].id); id[23] = 0;
+            _snwprintf(in, 24, L"%S", c->pad[i]); in[23] = 0;
+            k = ControlsArg(out, cap, k, L"--padmap", id, in);
+        }
+    if (k < 0) { out[0] = 0; return 0; }
+    out[k] = 0;
+    return 1;
 }
 
 /* ---------------------------------------------------------------- sessions & starting */
@@ -1091,6 +1536,9 @@ static BOOL Spawn(wchar_t *cmd, const wchar_t *workDir, HANDLE out, DWORD flags,
     CloseHandle(pi.hThread); *proc = pi.hProcess; return TRUE;
 }
 
+typedef struct { char *p; size_t n, cap; } Buf;
+static int ReadTrimmed(const wchar_t *path, Buf *b, size_t head, size_t tail);
+
 void LaunchGetLastSession(LaunchSession *out)
 {
     ZeroMemory(out, sizeof(*out));
@@ -1103,6 +1551,20 @@ void LaunchGetLastSession(LaunchSession *out)
     DWORD c;
     if (g_game && !LaunchRunning() && GetExitCodeProcess(g_game, &c)) { out->exitCode = c; out->exitKnown = 1; }
     else if (!LaunchRunning() && RegReadDword(L"launch.last_exit", &c) && c != STILL_ACTIVE) { out->exitCode = c; out->exitKnown = 1; }
+    if (RegReadDword(L"launch.last_risk", &c)) out->ran = c;
+    if (out->exitKnown && out->logFile[0]) {
+        Buf end = { 0 };
+        if (ReadTrimmed(out->logFile, &end, 0, 32768) && end.p) {
+            if (out->exitCode) out->hint = LaunchCrashReason(end.p, out->why, 240);
+            /* The game's own main() came back: the game gave up by itself. The engine ends as it would after a quit. */
+            out->selfExit = !out->why[0] && strstr(end.p, "return from main =") != NULL;
+        }
+        free(end.p);
+    }
+    if (out->exitKnown && !out->why[0]) {
+        LaunchExitReason(out->exitCode, out->why, 240);
+        if (out->why[0]) out->hint = LHINT_SAID;
+    }
 }
 
 static int g_skipAfterCrash;
@@ -1134,6 +1596,16 @@ int LaunchStart(const int *v, const LaunchConfig *cfg, wchar_t *msg, int n)
             return 6;
         }
     }
+    int start[NLOPTS], useFsr = 0;
+    if (v[LO_PRO] == 1) {
+        wchar_t dir[MAX_PATH], loader[MAX_PATH]; LaunchPc pc;
+        LaunchDetectPc(v, cfg, &pc);
+        LaunchFsrDir(cfg, dir, MAX_PATH); JoinPath(loader, MAX_PATH, dir, L"amd_fidelityfx_loader_vk.dll");
+        memcpy(start, v, sizeof start);
+        start[LO_PRO] = LaunchUsableUpscaler(&pc, v[LO_PRO], PathExists(loader));
+        useFsr = start[LO_PRO] != v[LO_PRO];
+        v = start;   /* this start only: the saved choice stays */
+    }
     LaunchPathStatus pst;
     LaunchValidatePaths(v, cfg, &pst);
     if (!pst.ok) { lstrcpynW(msg, pst.summary, n); return 2; }
@@ -1153,6 +1625,7 @@ int LaunchStart(const int *v, const LaunchConfig *cfg, wchar_t *msg, int n)
 
     /* Exact A/B-measured engine switch set (preserved verbatim from Play-perf.cmd / launch.c) */
     Env(L"KYTY_TRINITY_MODE", v[LO_PRO] ? L"1" : L"0");
+    Env(L"KYTY_OVERLAY_NAME", BRAND_OVERLAY);
     Env(L"KYTY_TWO_PLAYERS", v[LO_TWO_PLAYERS] ? L"1" : NULL);
     Env(L"KYTY_PARSECTAGON", v[LO_ONLINE] ? L"1" : NULL);   /* the overlay stays off in the engine without it */
     Env(L"KYTY_DLSS_DIR", v[LO_PRO] == 1 ? cfg->dlssDir : NULL);
@@ -1167,7 +1640,8 @@ int LaunchStart(const int *v, const LaunchConfig *cfg, wchar_t *msg, int n)
     wchar_t unlocker[MAX_PATH]; JoinPath(unlocker, MAX_PATH, cfg->dlssDir, L"MFGUnlocker.dll");
     Env(L"KYTY_DLSSG", nvfg ? L"1" : NULL);
     /* Low latency: the engine caps frames ahead on any card and adds Reflex when NVIDIA's Streamline files are in
-       the dlss folder. NVIDIA frame generation already runs Reflex by itself. */
+       the dlss folder, or Anti-Lag when AMD's driver offers it (antiLag.h). NVIDIA frame generation already runs
+       Reflex by itself. */
     int lowlat = v[LO_LOWLAT] && !nvfg;
     Env(L"KYTY_LOW_LATENCY", lowlat ? L"1" : NULL);
     Env(L"KYTY_DLSSG_DIR", nvfg || lowlat ? cfg->dlssDir : NULL);
@@ -1176,7 +1650,8 @@ int LaunchStart(const int *v, const LaunchConfig *cfg, wchar_t *msg, int n)
     Env(L"KYTY_BDA_ZERO_PAGE", L"0");
     Env(L"KYTY_VIDEO_OUT_FHD", L"1");
     Env(L"KYTY_DEBUG_SKIP_SHADERS", L"f09e3f823e353e6f");
-    Env(L"KYTY_DEBUG_FRAME_LIMIT_MS", FRAME_MS[v[LO_FPS]]);
+    wchar_t frameMs[16]; LaunchFrameMs(v[LO_FPS], LaunchScreenHz(), frameMs, 16);
+    Env(L"KYTY_DEBUG_FRAME_LIMIT_MS", frameMs[0] ? frameMs : NULL);
     static const wchar_t *const ON[] = {
         L"KYTY_READBACK_QUEUE", L"KYTY_UNMAP_SKIP_DRAIN", L"KYTY_STAGING_DEVICE",
         L"KYTY_GLOBAL_BARRIER_LITE", L"KYTY_COMPUTE_CHAIN", L"KYTY_CHAIN_IMAGE_SKIP", L"KYTY_SAMPLE_GENERAL",
@@ -1204,13 +1679,16 @@ int LaunchStart(const int *v, const LaunchConfig *cfg, wchar_t *msg, int n)
     Env(L"KYTY_WAVE64_WARPS", NULL);
     Env(L"KYTY_WAVE64_WARPS_ONLY", NULL);
     Env(L"KYTY_SHADER_REPLACE", v[LO_TUNED] ? cfg->shaderDir : NULL);
+    Env(L"KYTY_CROWD_REDUCED", v[LO_CROWD] == 2 ? L"1" : NULL);   /* the crowd stays on in the game, the engine leaves a pass out (crowd.h) */
     Env(L"KYTY_GPU_ZONES", NULL);
     /* Code-free shader map (offsets + digests into the user's own game files): an empty journal
        (first launch) is rebuilt from it, so the shaders translate before the first draw. */
     wchar_t shaderMap[MAX_PATH];
     JoinPath(shaderMap, MAX_PATH, cfg->runDir, L"shader_map.json");
     Env(L"KYTY_SHADER_MAP", PathExists(shaderMap) ? shaderMap : NULL);
-    Env(L"KYTY_SHADER_MAP_ROOT", cfg->gameDir[0] ? cfg->gameDir : NULL);   /* /app0 is not mounted yet at that point */
+    wchar_t mapRoot[MAX_PATH + 2];   /* /app0 is not mounted yet at that point. A .zar: its root is "file.zar!" */
+    _snwprintf(mapRoot, MAX_PATH + 2, LaunchZarFile(cfg->gameDir) == 1 ? L"%s!" : L"%s", cfg->gameDir); mapRoot[MAX_PATH + 1] = 0;
+    Env(L"KYTY_SHADER_MAP_ROOT", cfg->gameDir[0] ? mapRoot : NULL);
 
     /* 1.3.4: cheaper draws (cloud-46..49, replay +1.26 +-0.88 fps over 1.3.3), shorter waits when the game frees memory
        and other programs kept off the reserved cores (fight 20261212_214747: p95 -1.4 ms, 6 of 7 stretches) */
@@ -1306,6 +1784,12 @@ int LaunchStart(const int *v, const LaunchConfig *cfg, wchar_t *msg, int n)
 
     static wchar_t cmd[4096];
     BuildCommandLine(v, cfg, exePath, outPatch, GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN), cmd, 4096);
+    {   /* the Controls page: nothing is added while keyboard and controller are as the engine has them */
+        static wchar_t ctlArgs[2400];
+        LaunchControls lc; LaunchControlsLoad(&lc);
+        size_t have = wcslen(cmd);
+        if (LaunchControlsArgs(&lc, ctlArgs, 2400) && have + wcslen(ctlArgs) < 4095) wcscpy(cmd + have, ctlArgs);
+    }
     HANDLE game;
     BOOL ok = Spawn(cmd, cfg->runDir, out, CREATE_NO_WINDOW, &game);
     CloseHandle(out);
@@ -1318,6 +1802,12 @@ int LaunchStart(const int *v, const LaunchConfig *cfg, wchar_t *msg, int n)
     RegWriteStr(L"launch.last_log", log);
     RegWriteDword(L"launch.last_exit", STILL_ACTIVE);
     RegWriteDword(L"launch.after_crash", (DWORD)afterCrash);
+    {   /* what this run really uses (v is this start's: DLSS may have become FSR), for the advice after a crash */
+        unsigned ran = LaunchRiskBits(v) | LRISK_SAVED;
+        if (!mt) ran &= ~(unsigned)LRISK_MT;
+        if (!lowlat) ran &= ~(unsigned)LRISK_LOWLAT;
+        RegWriteDword(L"launch.last_risk", ran);
+    }
 
     if (v[LO_DIAG]) {
         static wchar_t smi[1024];
@@ -1333,7 +1823,8 @@ int LaunchStart(const int *v, const LaunchConfig *cfg, wchar_t *msg, int n)
         } else if (job) CloseHandle(job);
     }
     CloseHandle(CreateThread(NULL, 0, Watch, NULL, 0, NULL));
-    _snwprintf(msg, n, L"Started %s with %d patches. Log: _Logs\\%s_play.log%s", exe, nmods, stamp,
+    _snwprintf(msg, n, L"Started %s with %d patches%s. Log: _Logs\\%s_play.log%s", exe, nmods,
+               useFsr ? L" and FSR (this graphics card cannot run DLSS)" : L"", stamp,
                afterCrash ? L". Crash report run (this run only): slower, Multi-thread rendering off; your settings are unchanged" : L"");
     return 0;
 }
@@ -1355,9 +1846,236 @@ void LaunchOpenLastLog(void)
 }
 
 /* ---------------------------------------------------------------- problem report */
-#define REPO_URL L"https://github.com/Womack1127/KytyPS5-UFC6"
+/* What the log says about the end of the game, for the issue form (many reports come without the zip): from the last
+   "Last words" on, else the end of the log. At most cap - 1 bytes, whole lines at the start. */
+void LaunchLogEnding(const char *log, char *out, int cap)
+{
+    const char *from = NULL, *end = log + strlen(log);
+    for (const char *p = log; (p = strstr(p, "Last words")) != NULL; p++) from = p;
+    while (end > log && isspace((unsigned char)end[-1])) end--;
+    if (!from || from >= end) {
+        from = end - log > cap - 1 ? end - (cap - 1) : log;
+        if (from > log) { const char *nl = memchr(from, '\n', (size_t)(end - from)); if (nl) from = nl + 1; }
+    }
+    int k = 0;
+    for (const char *p = from; p < end && k < cap - 1; p++) if (*p != '\r') out[k++] = *p;
+    while (k > 0 && ((unsigned char)out[k - 1] & 0xC0) == 0x80) k--;   /* no half UTF-8 character at the cut */
+    if (k > 0 && (unsigned char)out[k - 1] >= 0xC0) k--;
+    out[k] = 0;
+}
 
-typedef struct { char *p; size_t n, cap; } Buf;
+void LaunchLogSkipped(const char *log, char *out, int cap)
+{
+    static const char KEY[] = "Game cheat skipped: ";
+    int k = 0; out[0] = 0;
+    for (const char *p = log; (p = strstr(p, KEY)) != NULL; ) {
+        char name[80]; int n = 0;
+        for (p += sizeof KEY - 1; *p && *p != '(' && *p != ':' && *p != '\r' && *p != '\n' && n < 79; p++) name[n++] = *p;
+        while (n && name[n - 1] == ' ') n--;
+        {   int d = n; while (d && isdigit((unsigned char)name[d - 1])) d--;               /* "No crowd 1" to "4" are one patch, "Pace v3" is a name */
+            if (d && d < n && name[d - 1] == ' ') { n = d; while (n && name[n - 1] == ' ') n--; } }
+        name[n] = 0;
+        if (!n || strstr(out, name)) continue;
+        if (k + n + 3 > cap) break;
+        k += sprintf(out + k, "%s%s", k ? ", " : "", name);
+    }
+}
+
+/* v1.3.5.1 has a 4th number (the 1.3.5 hotfix). The 5th tells a tester version (1, 2, ...) from the release it leads to,
+   which is newer: before, players of "v1.3.5-test3" were never offered v1.3.5. "-AMD" is no version. */
+static void VerNums(const wchar_t *v, int out[5])
+{
+    const wchar_t *test = wcsstr(v, L"-test");
+    ZeroMemory(out, 5 * sizeof *out);
+    out[4] = test ? _wtoi(test + 5) : INT_MAX;                       /* "-testing1" (old AMD builds) reads as 0 */
+    if (*v == L'v' || *v == L'V') v++;
+    for (int i = 0; i < 4 && *v; i++) {
+        out[i] = _wtoi(v);
+        while (*v >= L'0' && *v <= L'9') v++;
+        if (*v != L'.') break;
+        v++;
+    }
+}
+
+int LaunchVerNewer(const wchar_t *a, const wchar_t *b)
+{
+    int x[5], y[5]; VerNums(a, x); VerNums(b, y);
+    for (int i = 0; i < 5; i++) if (x[i] != y[i]) return x[i] > y[i];
+    return 0;
+}
+
+/* The log ends inside a step that belongs to NVIDIA or AMD: DLSS, FSR or frame generation starting (report #41). The
+   engine says when each begins and how it went, and it says so when a crash there left Windows stuck. */
+enum { DIED_NO, DIED_DLSS, DIED_FSR, DIED_FG, DIED_STREAMLINE };
+static int DiedStarting(const char *log)
+{
+    static const struct { int what; const char *start, *good, *bad; } STEP[] = {
+        { DIED_DLSS, "DLSS: asking the video driver", "DLSS: graphics device ready", "vkCreateDevice failed" },
+        { DIED_DLSS, "DLSS: starting NVIDIA's DLSS", "DLSS: on, ", "WARNING: DLSS: " },
+        { DIED_DLSS, "DLSS: creating ", "DLSS: feature ", "WARNING: DLSS: " },
+        { DIED_FSR, "FSR: starting AMD's FSR", "FSR: on, ", "FSR: not loaded" },
+        { DIED_FSR, "FSR: creating ", "FSR: context ", "WARNING: FSR: " },
+        { DIED_FG, "FG: starting AMD's", "FG: ready", "FG: not loaded" },
+        { DIED_FG, "FG: making AMD's", "FG: on, ", "FG: not loaded" },
+        { DIED_FG, "FG: creating ", "FG: context ", "WARNING: FG: " },
+        { DIED_STREAMLINE, "Streamline: starting", "Streamline: Result", "not loaded: slInit failed" } };
+    static const struct { int what; const char *line; } STUCK[] = {
+        { DIED_DLSS, "WARNING: DLSS: NVIDIA's DLSS crashed" }, { DIED_DLSS, "WARNING: the video driver crashed" },
+        { DIED_FSR, "WARNING: FSR: AMD's code crashed" }, { DIED_FG, "WARNING: FG: AMD's code crashed" } };
+    for (int i = 0; i < (int)(sizeof STEP / sizeof STEP[0]); i++) {
+        const char *last = NULL;
+        for (const char *p = log; (p = strstr(p, STEP[i].start)) != NULL; p++) last = p;
+        if (last && !strstr(last, STEP[i].good) && !strstr(last, STEP[i].bad)) return STEP[i].what;
+    }
+    if (strstr(log, "Windows cannot load files or start threads"))
+        for (int i = 0; i < (int)(sizeof STUCK / sizeof STUCK[0]); i++) if (strstr(log, STUCK[i].line)) return STUCK[i].what;
+    return DIED_NO;
+}
+
+/* Windows' codes for "a DLL of this program is missing, damaged, blocked or the wrong kind". The engine needs the files
+   beside it (the overlay's version.dll and winmm.dll among them), and antivirus programs are known to take such files. */
+void LaunchExitReason(unsigned long code, wchar_t *out, int cap)
+{
+    out[0] = 0;
+    if (code == 0xC0000135ul || code == 0xC0000139ul || code == 0xC000007Bul || code == 0xC0000142ul || code == 0xC000012Ful)
+        _snwprintf(out, cap, L"Windows could not load one of the game's files, so it never started. An antivirus may have removed or "
+                   L"blocked one (version.dll, winmm.dll). Extract the zip again into a new folder and allow that folder in your antivirus.");
+    out[cap - 1] = 0;
+}
+
+/* The causes players can do something about. Only the engine's last error counts: a warning far up in a long log is not
+   why the game ended. */
+int LaunchCrashReason(const char *log, wchar_t *out, int cap)
+{
+    const char *end = log + strlen(log), *from = end - log > 16384 ? end - 16384 : log;
+    for (const char *p = from; (p = strstr(p, "--- Error ---")) != NULL; p++) from = p;
+    const char *no = strstr(from, "Could not find suitable device:");
+    const char *pkt = NULL;
+    int died, hint = LHINT_SAID;   /* every cause below says itself what to do, but for the three that set another hint */
+    out[0] = 0;
+    for (const char *p = end - log > 16384 ? end - 16384 : log; (p = strstr(p, "draw-packet: ")) != NULL; p++) pkt = p;
+    if (no) {                                                        /* one line per card: "name: what it lacks; what else" */
+        char lacks[96]; int n = 0;
+        for (no = strchr(no, ':') + 1; *no && isspace((unsigned char)*no); no++) { }
+        for (; *no && *no != ';' && *no != '\r' && *no != '\n' && n < 95; no++) lacks[n++] = *no;
+        lacks[n] = 0;
+        _snwprintf(out, cap, L"This graphics card cannot run the game (%S). Update its driver first. If that does not help, "
+                   L"the game needs a newer card.", n ? lacks : "it lacks something the game needs");
+    } else if (strstr(from, "Could not load Vulkan") || strstr(from, "Unable to find a compatible Vulkan Driver") ||
+               strstr(from, "but loader supports only") || strstr(from, "Could not query Vulkan loader")) {
+        _snwprintf(out, cap, L"Windows has no working Vulkan driver. Install the newest driver of your graphics card, then restart Windows.");
+    } else if (strstr(from, "ErrorOutOfDeviceMemory")) {
+        _snwprintf(out, cap, L"The graphics card's memory was full. Choose a lower quality or resolution, and close other games and browsers.");
+        hint = LHINT_VRAM;
+    } else if (strstr(from, "ErrorDeviceLost")) {
+        _snwprintf(out, cap, L"The graphics driver stopped answering. Update the driver and undo any overclock. If it keeps happening, please report it.");
+        hint = LHINT_DRIVER;
+    } else if (strstr(log, "Archive does not contain eboot.bin")) {
+        _snwprintf(out, cap, L"This .zar file has no eboot.bin at its top. Pack the game's own folder (the one with eboot.bin), "
+                   L"not a folder around it, or choose the game folder instead.");
+    } else if (strstr(from, "Failed to apply game cheat") || strstr(from, "Failed to apply pending game cheat")) {
+        _snwprintf(out, cap, L"A cheat or patch does not fit your game version. Turn the cheats off and start again.");
+    } else if ((died = DiedStarting(log)) == DIED_DLSS) {
+        _snwprintf(out, cap, L"The game closed while NVIDIA's DLSS started. Choose PS5 Pro + FSR or Off under Settings > Graphics. "
+                   L"Please report it with the log.");
+    } else if (died == DIED_FSR) {
+        _snwprintf(out, cap, L"The game closed while AMD's FSR started. Turn PS5 Pro mode off under Settings > Graphics. "
+                   L"Please report it with the log.");
+    } else if (died == DIED_FG) {
+        _snwprintf(out, cap, L"The game closed while frame generation started. Turn Frame generation off under Settings > Graphics. "
+                   L"Please report it with the log.");
+    } else if (died == DIED_STREAMLINE) {
+        _snwprintf(out, cap, L"The game closed while NVIDIA's Streamline started. Turn Low latency and Frame generation off under "
+                   L"Settings > Graphics. Please report it with the log.");
+    } else if (strstr(log, "fork-draws: the ") && strstr(log, " does not come back")) {   /* in play or at the end */
+        _snwprintf(out, cap, L"Multi-thread rendering got stuck. Please report it with the log, and turn Multi-thread rendering off "
+                   L"under Settings until then.");
+    } else if (pkt) {   /* the engine's line in front of a draw command it then stops on (pm4Handlers.cpp) */
+        const char *eol = strchr(pkt, '\n'), *second = strstr(pkt, "thread=second");
+        if (second && (!eol || second < eol))
+            _snwprintf(out, cap, L"Multi-thread rendering read a draw command that the game had already replaced. Turn Multi-thread "
+                       L"rendering off under Settings > Graphics, and please report it with the log.");
+        else
+            _snwprintf(out, cap, L"The game used a draw command in a way this engine does not know yet. No setting changes that: "
+                       L"please report it with the log.");
+    } else hint = LHINT_LADDER;
+    out[cap - 1] = 0;
+    return hint;
+}
+
+unsigned LaunchRiskBits(const int *v)
+{
+    unsigned b = 0;
+    if (v[LO_MULTITHREAD]) b |= LRISK_MT;
+    if (v[LO_PRO] && v[LO_FG]) b |= LRISK_FG;
+    if (v[LO_PRO] == 1) b |= LRISK_DLSS;
+    if (v[LO_PRO] == 2) b |= LRISK_FSR;
+    if (v[LO_LOWLAT]) b |= LRISK_LOWLAT;
+    if (v[LO_ONLINE]) b |= LRISK_ONLINE;
+    if (v[LO_FASTCOPY]) b |= LRISK_FASTCOPY;
+    if (v[LO_FASTPOLL]) b |= LRISK_FASTPOLL;
+    if (v[LO_HDR]) b |= LRISK_HDR;
+    return b;
+}
+
+/* In the order to try them: what has ended the most games in the reports comes first (Multi-thread rendering: #50 and
+   the test 1 freezes; frame generation and DLSS: #40, #41), then the newer extras. Every one is off by default but
+   Multi-thread rendering. */
+static const struct { unsigned bit; const wchar_t *off, *isOff; } RISK_STEPS[] = {
+    { LRISK_MT,       L"turn Multi-thread rendering off (Settings > Graphics)",          L"Multi-thread rendering is off now" },
+    { LRISK_FG,       L"turn Frame generation off (Settings > Graphics)",                L"Frame generation is off now" },
+    { LRISK_DLSS,     L"choose PS5 Pro + FSR in place of DLSS (Settings > Graphics)",    L"DLSS is off now" },
+    { LRISK_FSR,      L"turn Upscaling / PS5 Pro mode off (Settings > Graphics)",        L"FSR is off now" },
+    { LRISK_LOWLAT,   L"turn Low latency off (Settings > Graphics)",                     L"Low latency is off now" },
+    { LRISK_ONLINE,   L"turn Online mode (Parsectagon) off (Settings > Game)",           L"Online mode is off now" },
+    { LRISK_FASTCOPY, L"turn Faster screen copy off (Settings > Graphics)",              L"Faster screen copy is off now" },
+    { LRISK_FASTPOLL, L"turn Faster controller reading off (Settings > Controls)",       L"Faster controller reading is off now" },
+    { LRISK_HDR,      L"turn HDR10 output off (Settings > Display)",                     L"HDR10 output is off now" },
+};
+#define N_RISK_STEPS ((int)(sizeof RISK_STEPS / sizeof RISK_STEPS[0]))
+
+void LaunchCrashAdvice(const LaunchSession *s, unsigned now, wchar_t *out, int cap)
+{
+    out[0] = 0;
+    if (!s->exitKnown || !s->exitCode || s->selfExit || s->hint == LHINT_SAID) return;
+    /* a run an older launcher started: go by the settings as they are */
+    unsigned ran = s->ran & LRISK_SAVED ? s->ran : now;
+    if (s->hint == LHINT_VRAM) {
+        _snwprintf(out, cap, L"Settings that free memory: %sa lower Output resolution (Settings > Display)%s.",
+                   ran & LRISK_FG ? L"Frame generation off, " : L"",
+                   ran & (LRISK_DLSS | LRISK_FSR) ? L", an Upscaler quality further right" : L", a lower Render resolution");
+        out[cap - 1] = 0;
+        return;
+    }
+    int pick = -1;
+    /* the driver stopped answering: frame generation hands frames to the driver itself, so that one first */
+    if (s->hint == LHINT_DRIVER && (ran & LRISK_FG)) pick = 1;
+    for (int i = 0; i < N_RISK_STEPS && pick < 0; i++) if (ran & RISK_STEPS[i].bit) pick = i;
+    if (pick >= 0 && !(now & RISK_STEPS[pick].bit))
+        _snwprintf(out, cap, L"%s. Play again: if the crash is gone, that was the cause.", RISK_STEPS[pick].isOff);
+    else if (pick >= 0)
+        _snwprintf(out, cap, L"Try this: %s, then play again. If it still crashes, the launcher names the next thing to try.",
+                   RISK_STEPS[pick].off);
+    else if (now & LRISK_CHEATS)
+        _snwprintf(out, cap, L"Try this: turn the cheats off, then play again.");
+    else
+        _snwprintf(out, cap, L"None of the settings known to cause crashes was on, so there is nothing to turn off. The report is what helps here.");
+    out[cap - 1] = 0;
+}
+
+void LaunchSelfExitText(int infoMissing, wchar_t *out, int cap)
+{
+    if (infoMissing)
+        _snwprintf(out, cap, L"The game closed by itself. Its folder has no sce_sys\\param.json, so this copy of the game is probably "
+                   L"not complete. Choose the folder with the complete game under Settings > Advanced.");
+    else
+        _snwprintf(out, cap, L"The game closed by itself, and the engine saw no error. If you did not get to play, the game's files "
+                   L"may be incomplete. Please report it.");
+    out[cap - 1] = 0;
+}
+
+
+#define REPO_URL L"https://github.com/Womack1127/KytyPS5-UFC6"
 
 static void BufAdd(Buf *b, const char *s, size_t n)
 {
@@ -1441,8 +2159,9 @@ static void UrlAdd(wchar_t *url, int cap, const wchar_t *key, const wchar_t *val
 {
     char u[1024]; wchar_t *o = url + wcslen(url), *end = url + cap - 4;
     int k = WideCharToMultiByte(CP_UTF8, 0, val, -1, u, sizeof u, NULL, NULL);
+    if (end - o < (int)wcslen(key) + 6) return;
     o += _snwprintf(o, end - o, L"&%s=", key);
-    for (int i = 0; i < k - 1 && o < end; i++) {
+    for (int i = 0; i < k - 1 && end - o >= 4; i++) {   /* room for a whole %XX */
         unsigned char c = (unsigned char)u[i];
         if (isalnum(c) || c == '-' || c == '.' || c == '_' || c == '~') *o++ = c;
         else o += _snwprintf(o, end - o, L"%%%02X", c);
@@ -1453,6 +2172,63 @@ static void UrlAdd(wchar_t *url, int cap, const wchar_t *key, const wchar_t *val
 static void ToUtf8(const wchar_t *w, char *out, int cap)
 {
     if (WideCharToMultiByte(CP_UTF8, 0, w, -1, out, cap, NULL, NULL) <= 0) out[0] = 0;
+}
+
+static int EbootRead(void *file, uint64_t offset, void *out, uint32_t size)
+{
+    LARGE_INTEGER at; DWORD got = 0;
+    at.QuadPart = (LONGLONG)offset;
+    return at.QuadPart >= 0 && SetFilePointerEx((HANDLE)file, at, NULL, FILE_BEGIN) && ReadFile((HANDLE)file, out, size, &got, NULL) && got == size;
+}
+
+/* The game in a folder: its title ID and version from sce_sys\param.json. Some copies of UFC 6 come without that file
+   (#13, #14, #36, #38): then from the code in eboot.bin, as the engine does. */
+static int GameInfo(const wchar_t *gameDir, wchar_t *title, int nt, wchar_t *ver, int nv)
+{
+    wchar_t path[MAX_PATH]; Buf pj = { 0 }; int from = GAME_UNKNOWN;
+    title[0] = ver[0] = 0;
+    if (!gameDir[0]) return from;
+    if (LaunchZarFile(gameDir) == 1) return GAME_ZAR;   /* title and version are inside; the engine's log has them */
+    JoinPath(path, MAX_PATH, gameDir, L"sce_sys\\param.json");
+    if (ReadTrimmed(path, &pj, 65536, 0) && pj.p) {
+        JsonStr(pj.p, "\"titleId\"", title, nt);
+        JsonStr(pj.p, "\"contentVersion\"", ver, nv);
+        if (title[0] || ver[0]) from = GAME_PARAM;
+    }
+    free(pj.p);
+    if (!wcscmp(title, L"PPSA23566") && ver[0]) return from;
+    JoinPath(path, MAX_PATH, gameDir, L"eboot.bin");
+    HANDLE h = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL, OPEN_EXISTING, 0, NULL);
+    if (h == INVALID_HANDLE_VALUE) return from;
+    const char *code = Ufc6VersionFromCode(EbootRead, h);
+    CloseHandle(h);
+    if (code) {
+        if (!title[0]) lstrcpynW(title, L"PPSA23566", nt);
+        if (!ver[0]) _snwprintf(ver, nv, L"%S", code);
+        return from == GAME_PARAM ? GAME_PARAM : GAME_CODE;
+    }
+    return title[0] && wcscmp(title, L"PPSA23566") ? GAME_OTHER : from;
+}
+
+void LaunchGameVersion(const wchar_t *gameDir, wchar_t *ver, int n)
+{
+    wchar_t title[32]; GameInfo(gameDir, title, 32, ver, n);
+}
+
+int LaunchGameInfoMissing(const wchar_t *gameDir)
+{
+    wchar_t title[32], ver[64];
+    switch (GameInfo(gameDir, title, 32, ver, 64)) {
+    case GAME_CODE:    return 1;
+    case GAME_UNKNOWN: return 2;
+    default:           return 0;
+    }
+}
+
+int LaunchGameVersionOld(const wchar_t *ver)
+{
+    int a, b;
+    return swscanf(ver, L"%d.%d", &a, &b) == 2 && a * 1000 + b < 1006;
 }
 
 int LaunchMakeReport(const int *v, const LaunchConfig *cfg, const wchar_t *extra, int open, wchar_t *msg, int n)
@@ -1481,7 +2257,7 @@ int LaunchMakeReport(const int *v, const LaunchConfig *cfg, const wchar_t *extra
         if (!_stricmp(names[i], "user") || !_stricmp(names[i], "admin") || !_stricmp(names[i], "player")) names[i][0] = 0;
 
     Buf r = { 0 };
-    BufF(&r, L"UFC 6 launcher problem report, made %04d-%02d-%02d %02d:%02d\r\n", t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute);
+    BufF(&r, BRAND_NAME L": problem report, made %04d-%02d-%02d %02d:%02d\r\n", t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute);
     BufF(&r, L"This zip holds this file, the log of your last game and your launcher's patch file.\r\n"
              L"Your Windows user name, PC name and player name were replaced by <user>, <pc> and <player>.\r\n\r\n");
     if (extra) BufF(&r, L"%s", extra);
@@ -1501,6 +2277,11 @@ int LaunchMakeReport(const int *v, const LaunchConfig *cfg, const wchar_t *extra
     MEMORYSTATUSEX ms; ms.dwLength = sizeof ms; GlobalMemoryStatusEx(&ms);
     wchar_t cpuLine[160]; _snwprintf(cpuLine, 160, L"%s (%lu threads)", cpu, si.dwNumberOfProcessors); cpuLine[159] = 0;
     BufF(&r, L"Windows:  %s\r\nCPU:      %s\r\nRAM:      %.0f GB\r\n", winv, cpuLine, ms.ullTotalPhys / 1073741824.0);
+    {
+        LaunchPc pc; wchar_t what[512]; LaunchDetectPc(v, cfg, &pc);
+        int weak = LaunchWeakPc(&pc, what, 512);
+        if (weak) BufF(&r, L"PC check: %s\r\n%s", weak == 2 ? L"far below what the game needs" : L"below what the game needs", what);
+    }
     DEVMODEW dm; ZeroMemory(&dm, sizeof dm); dm.dmSize = sizeof dm;
     if (EnumDisplaySettingsW(NULL, ENUM_CURRENT_SETTINGS, &dm))
         BufF(&r, L"Screen:   %lux%lu @ %lu Hz\r\n", dm.dmPelsWidth, dm.dmPelsHeight, dm.dmDisplayFrequency);
@@ -1532,15 +2313,13 @@ int LaunchMakeReport(const int *v, const LaunchConfig *cfg, const wchar_t *extra
     }
 
     /* game and engine */
-    wchar_t gameVer[64] = L"not found", title[32] = L"";
-    JoinPath(path, MAX_PATH, cfg->gameDir, L"sce_sys\\param.json");
-    Buf pj = { 0 };
-    if (cfg->gameDir[0] && ReadTrimmed(path, &pj, 65536, 0) && pj.p) {
-        JsonStr(pj.p, "\"titleId\"", title, 32);
-        JsonStr(pj.p, "\"contentVersion\"", gameVer, 64);
-        if (!gameVer[0]) lstrcpynW(gameVer, L"unknown", 64);
+    wchar_t gameVer[64], title[32];
+    switch (GameInfo(cfg->gameDir, title, 32, gameVer, 64)) {
+    case GAME_UNKNOWN: lstrcpynW(gameVer, L"not found: no param.json, and eboot.bin is not a known UFC 6", 64); break;
+    case GAME_ZAR:     lstrcpynW(gameVer, L"in a .zar file (see the log for title and version)", 64); break;
+    case GAME_CODE:    wcsncat(gameVer, L" (by eboot.bin, no param.json)", 63 - wcslen(gameVer)); break;
+    default:           if (!gameVer[0]) lstrcpynW(gameVer, L"unknown", 64);
     }
-    free(pj.p);
     wchar_t game[96]; _snwprintf(game, 96, L"%s %s", title, gameVer); game[95] = 0;
     BufF(&r, L"Game:     %s\r\n", game);
     const wchar_t *exe = v[LO_ENGINE] ? L"kyty_emulator-merge.exe" : L"kyty_emulator.exe";
@@ -1590,12 +2369,18 @@ int LaunchMakeReport(const int *v, const LaunchConfig *cfg, const wchar_t *extra
 
     /* the files: report.txt, the last game's log and GPU log, the patch the game ran with */
     int nf = 1;
+    wchar_t ending[420] = L"", skipped[240] = L"";
     Redact(&r, names, REPL, 4);
     JoinPath(path, MAX_PATH, rep, L"report.txt"); WriteBuf(path, &r); free(r.p);
     if (s.logFile[0]) {
         Buf lg = { 0 };
         if (ReadTrimmed(s.logFile, &lg, 2u << 20, 20u << 20)) {
             Redact(&lg, names, REPL, 4);
+            char tail[420]; LaunchLogEnding(lg.p ? lg.p : "", tail, sizeof tail);
+            char skip[200]; LaunchLogSkipped(lg.p ? lg.p : "", skip, sizeof skip);
+            if (skip[0]) _snwprintf(skipped, 240, L" (left out: %S)", skip);
+            skipped[239] = 0;
+            MultiByteToWideChar(CP_UTF8, 0, tail, -1, ending, 420); ending[419] = 0;
             JoinPath(path, MAX_PATH, rep, s.logName); WriteBuf(path, &lg); nf++;
         }
         free(lg.p);
@@ -1637,8 +2422,10 @@ int LaunchMakeReport(const int *v, const LaunchConfig *cfg, const wchar_t *extra
     UrlAdd(url, 4096, L"gpu", gpu1);
     UrlAdd(url, 4096, L"cpu", cpu);
     UrlAdd(url, 4096, L"windows", winv);
-    UrlAdd(url, 4096, L"game", game);
+    wchar_t gameUrl[340]; _snwprintf(gameUrl, 340, L"%s%s", game, skipped); gameUrl[339] = 0;
+    UrlAdd(url, 4096, L"game", gameUrl);
     UrlAdd(url, 4096, L"settings", sum);
+    if (s.exitKnown && s.exitCode && ending[0]) UrlAdd(url, 2040, L"error", ending);   /* last and cut to fit: Windows opens links up to about 2,080 characters */
     if (open) ShellExecuteW(NULL, L"open", url, NULL, NULL, SW_SHOWNORMAL);
     else {
         Buf u = { 0 }; BufF(&u, L"%s", url);
@@ -1959,7 +2746,128 @@ int X20RunBleTest(const LaunchConfig *cfg, char *outBuf, int outCap, DWORD *exit
     return 0;
 }
 
+/* ---------------------------------------------------------------- update check */
+/* The SHA-256 GitHub lists for a release file ("digest": "sha256:<64 hex>" after the file's "name") in the JSON of
+   /releases/latest, in lower case. 0 = not listed. Quotes inside the release notes are escaped there, so text in the
+   notes cannot pass for a file entry. */
+int LaunchAssetSha256(const char *json, const wchar_t *file, char hex[65])
+{
+    char want[128];
+    hex[0] = 0;
+    if (!json || WideCharToMultiByte(CP_UTF8, 0, file, -1, want, sizeof want, NULL, NULL) <= 1) return 0;
+    size_t wl = strlen(want);
+    for (const char *p = json; (p = strstr(p, "\"name\"")) != NULL;) {
+        p += 6; p += strspn(p, " \t\r\n:");
+        if (*p != '"' || strncmp(p + 1, want, wl) || p[1 + wl] != '"') continue;
+        const char *end = strstr(p, "\"browser_download_url\""), *d = strstr(p, "\"digest\"");
+        if (!end || !d || d > end) return 0;
+        d += 8; d += strspn(d, " \t\r\n:");
+        if (strncmp(d, "\"sha256:", 8)) return 0;   /* null on files uploaded before mid-2025 */
+        d += 8;
+        for (int i = 0; i < 64; i++) {
+            if (!isxdigit((unsigned char)d[i])) { hex[0] = 0; return 0; }
+            hex[i] = (char)tolower((unsigned char)d[i]);
+        }
+        hex[64] = 0;
+        if (d[64] == '"') return 1;
+        hex[0] = 0; return 0;
+    }
+    return 0;
+}
+
+/* For a tester version: the newest entry of GitHub's list of releases (/releases, test versions included) that is newer
+   than `mine` and has the zip for this card ("UFC6-Kyty-<tag><suffix>.zip") with a checksum. Its part of the JSON, from its
+   tag on (free it), and the tag; NULL = none. The tag becomes part of a file name and an address: only plain ones count. */
+char *LaunchNewerRelease(const char *json, const wchar_t *mine, const wchar_t *suffix, wchar_t *tag, int n)
+{
+    static const char KEY[] = "\"tag_name\"";
+    char *best = NULL;
+    for (const char *p = json ? strstr(json, KEY) : NULL, *next; p; p = next) {
+        next = strstr(p + sizeof KEY - 1, KEY);
+        const char *v = p + sizeof KEY - 1; v += strspn(v, " \t\r\n:");
+        size_t len = *v == '"' ? strspn(v + 1, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789.-_") : 0;
+        if (!len || v[1 + len] != '"' || len >= 32 || (int)len >= n) continue;
+        wchar_t t[32]; char hex[65];
+        for (size_t i = 0; i <= len; i++) t[i] = i < len ? (wchar_t)v[1 + i] : 0;
+        if (!LaunchVerNewer(t, best ? tag : mine)) continue;
+        size_t size = next ? (size_t)(next - p) : strlen(p);
+        char *part = malloc(size + 1);
+        if (!part) break;
+        memcpy(part, p, size); part[size] = 0;
+        wchar_t zip[104]; _snwprintf(zip, 104, L"UFC6-Kyty-%s%s.zip", t, suffix); zip[103] = 0;
+        if (!LaunchAssetSha256(part, zip, hex)) { free(part); continue; }
+        free(best); best = part;
+        lstrcpynW(tag, t, n);
+    }
+    return best;
+}
+
+/* SHA-256 of an open file, from its start, in lower-case hex. 0 = could not read it. */
+int LaunchFileSha256(HANDLE h, char hex[65])
+{
+    HCRYPTPROV prov = 0; HCRYPTHASH hash = 0; int ok = 0;
+    BYTE *buf = malloc(1 << 20);
+    hex[0] = 0;
+    if (buf && SetFilePointer(h, 0, NULL, FILE_BEGIN) != INVALID_SET_FILE_POINTER &&
+        CryptAcquireContextW(&prov, NULL, NULL, PROV_RSA_AES, CRYPT_VERIFYCONTEXT) &&
+        CryptCreateHash(prov, CALG_SHA_256, 0, 0, &hash)) {
+        DWORD got = 0;
+        ok = 1;
+        while (ok && (ok = ReadFile(h, buf, 1 << 20, &got, NULL)) && got) ok = CryptHashData(hash, buf, got, 0);
+        BYTE sum[32]; DWORD len = sizeof sum;
+        ok = ok && CryptGetHashParam(hash, HP_HASHVAL, sum, &len, 0) && len == 32;
+        for (int i = 0; ok && i < 32; i++) sprintf(hex + 2 * i, "%02x", sum[i]);
+    }
+    if (hash) CryptDestroyHash(hash);
+    if (prov) CryptReleaseContext(prov, 0);
+    free(buf);
+    return ok != 0;
+}
+
 /* ---------------------------------------------------------------- self-test */
+/* Self-test stand-in for Windows' tar: makes the files that the command names, in the folder after -C, with the sizes
+   NVIDIA's have (g_fakeTarShort: the last one a byte short). g_fakeTarCode is what it answers. */
+static int g_fakeTarCode, g_fakeTarShort, g_fakeTarCalls;
+static int FakeTar(wchar_t *cmd)
+{
+    wchar_t work[MAX_PATH], path[MAX_PATH];
+    g_fakeTarCalls++;
+    if (g_fakeTarCode) return g_fakeTarCode;
+    const wchar_t *c = wcsstr(cmd, L" -C \"");
+    if (!c || wcsncmp(cmd, L"tar.exe -xf \"", 13)) return 99;
+    lstrcpynW(work, c + 5, MAX_PATH);
+    wchar_t *q = wcschr(work, L'"');
+    if (!q) return 99;
+    *q = 0;
+    JoinPath(path, MAX_PATH, work, L"bin"); CreateDirectoryW(path, NULL);
+    JoinPath(path, MAX_PATH, work, L"bin\\x64"); CreateDirectoryW(path, NULL);
+    for (int i = 0; i < SL_NFILES; i++) {
+        wchar_t member[64]; _snwprintf(member, 64, L" bin/x64/%s", SL_FILES[i].name); member[63] = 0;
+        const wchar_t *m = wcsstr(cmd, member);
+        if (!m || (m[wcslen(member)] != 0 && m[wcslen(member)] != L' ')) continue;
+        wchar_t rel[96]; _snwprintf(rel, 96, L"bin\\x64\\%s", SL_FILES[i].name); rel[95] = 0;
+        JoinPath(path, MAX_PATH, work, rel);
+        HANDLE h = CreateFileW(path, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL);
+        if (h == INVALID_HANDLE_VALUE) return 98;
+        SetFilePointer(h, (LONG)SL_FILES[i].size - (g_fakeTarShort && i == 5 ? 1 : 0), NULL, FILE_BEGIN);
+        SetEndOfFile(h); CloseHandle(h);
+    }
+    return 0;
+}
+
+static void SelfTestWipe(const wchar_t *dir)   /* a test folder with NVIDIA's file names in it, and its bin\x64 */
+{
+    static const wchar_t *const sub[] = { L"bin\\x64", L"" };
+    wchar_t d[MAX_PATH], f[MAX_PATH];
+    for (int k = 0; k < 2; k++) {
+        JoinPath(d, MAX_PATH, dir, sub[k]);
+        for (int i = 0; i < SL_NFILES; i++) { JoinPath(f, MAX_PATH, d, SL_FILES[i].name); DeleteFileW(f); }
+        if (k == 0) { RemoveDirectoryW(d); JoinPath(d, MAX_PATH, dir, L"bin"); RemoveDirectoryW(d); }
+    }
+    JoinPath(f, MAX_PATH, dir, L"package.zip"); DeleteFileW(f);
+    RemoveDirectoryW(dir);
+}
+
 int LaunchSelfTest(void)
 {
     /* 1. Render-scale displacement hex bytes (byte-exact with original checks 9001, 9002, 9006) */
@@ -1987,14 +2895,24 @@ int LaunchSelfTest(void)
     tv[LO_FILM_GRAIN] = 1; tv[LO_FILM_FILMIC] = 0; tv[LO_FILM_VIGNETTE] = 1; tv[LO_FILM_DIRT] = 0;
     char *mp = BuildPatchFromBuf(MINI_PATCH, tv, &nm);
     if (!mp || nm != 3 || !strstr(mp, "No film grain") || strstr(mp, "filmic pass") ||
-        !strstr(mp, "vignette") || strstr(mp, "lens dirt") || strstr(mp, "},\n  ]")) { free(mp); return 9010; }
+        !strstr(mp, "vignette") || strstr(mp, "lens dirt") || strstr(mp, "},\n  ]") ||
+        !strstr(mp, "[{\"float\": 0.666667, \"offset\": \"0x1B57C96\"")) { free(mp); return 9010; }
     free(mp);
+    tv[LO_PRO] = 1;
+    mp = BuildPatchFromBuf(MINI_PATCH, tv, &nm);
+    if (!mp || nm != 3 + PRO_MODS || !strstr(mp, "[{\"float\": 1.000000, ") || !strstr(mp, "488D158BB59807") ||
+        !strstr(mp, "\"B80100000085C07453\", \"optional\": true}]}")) { free(mp); return 9010; }
+    free(mp);
+    tv[LO_PRO] = 0;
 
     /* 3. Graphics preset apply + detect + Custom fallback */
     for (int pr = 0; pr < 4; pr++) {
-        LaunchApplyPreset(pr, tv, 0);
-        if (LaunchDetectPreset(tv) != pr) return 9011;
+        for (int up = 1; up <= 2; up++) {   /* with DLSS and with FSR */
+            LaunchApplyPreset(pr, up, tv, 0);
+            if (LaunchDetectPreset(tv) != pr || tv[LO_PRO] != (pr == LPRE_LOW ? 0 : up)) return 9011;
+        }
     }
+    LaunchApplyPreset(LPRE_ULTRA, 1, tv, 0);
     tv[LO_CROWD] = !tv[LO_CROWD];
     if (LaunchDetectPreset(tv) != LPRE_CUSTOM) return 9012;
     {   /* Auto for my PC: three PCs */
@@ -2008,6 +2926,130 @@ int LaunchSelfTest(void)
         if (a[LO_OUTPUT] != OUT_1080 || !a[LO_PRO] || a[LO_DLSS] != 3 || !a[LO_CROWD] || !a[LO_SHADOWQ]) return 9032;
         LaunchAutoSettings(&amd, a);
         if (a[LO_PRO] || a[LO_RES] != RES_810 || a[LO_CROWD] || a[LO_OUTPUT] != OUT_1080) return 9033;
+        LaunchPc gtx = { L"NVIDIA GeForce GTX 1080", 0x10DE, 8192, 0, 12, 16, 1920, 1080 }, none; ZeroMemory(&none, sizeof none);
+        {   /* the message for PCs that are too weak */
+            struct { const wchar_t *gpu; int mb, ram, threads, level; const wchar_t *says; } weak[] = {
+                { L"NVIDIA GeForce RTX 3090", 24340, 32, 24, 0, L"" },       { L"NVIDIA GeForce RTX 5060", 7957, 16, 12, 0, L"" },
+                { L"AMD Radeon RX 580", 8148, 32, 12, 0, L"" },              { L"NVIDIA GeForce RTX 3060 Ti", 8018, 15, 8, 0, L"" },
+                { L"NVIDIA GeForce GTX 1060 6GB", 6052, 16, 12, 1, L"with 6 GB of video memory" },
+                { L"NVIDIA GeForce GTX 1650", 3964, 16, 8, 2, L"with 4 GB of video memory" },
+                { L"Intel(R) UHD Graphics", 128, 16, 12, 2, L"real graphics card" }, { L"", 0, 16, 12, 2, L"only built-in graphics found" },
+                { L"NVIDIA GeForce RTX 4070", 11994, 12, 12, 1, L"12 GB of RAM" }, { L"NVIDIA GeForce RTX 4070", 11994, 8, 12, 2, L"8 GB of RAM" },
+                { L"AMD Radeon RX 6750 XT", 12272, 16, 6, 1, L"6 threads" },  { L"AMD Radeon RX 6750 XT", 12272, 16, 4, 2, L"4 threads" } };
+            for (int i = 0; i < (int)(sizeof weak / sizeof weak[0]); i++) {
+                LaunchPc w; wchar_t what[512], tiny[8];
+                ZeroMemory(&w, sizeof w); lstrcpynW(w.gpu, weak[i].gpu, 128);
+                w.vramMb = weak[i].mb; w.ramGb = weak[i].ram; w.threads = weak[i].threads;
+                if (LaunchWeakPc(&w, what, 512) != weak[i].level || (weak[i].level && !wcsstr(what, weak[i].says)) || (!weak[i].level && what[0])) return 9090 + i;
+                if (LaunchWeakPc(&w, tiny, 8) != weak[i].level || wcslen(tiny) > 7) return 9089;
+            }
+        }
+        if (LaunchUsableUpscaler(&gtx, 1, 1) != 2 || LaunchUsableUpscaler(&amd, 1, 1) != 2 || LaunchUsableUpscaler(&amd, 1, 0) != 1 ||
+            LaunchUsableUpscaler(&big, 1, 1) != 1 || LaunchUsableUpscaler(&amd, 0, 1) != 0 || LaunchUsableUpscaler(&big, 2, 1) != 2) return 9056;
+        {
+            char o[24];
+            LaunchLogEnding("a\nLast words: x\nb\nLast words: y\r\nz\n\n", o, sizeof o); if (strcmp(o, "Last words: y\nz")) return 9057;
+            LaunchLogEnding("first line that is long\nsecond line\nthe end\n", o, sizeof o); if (strcmp(o, "second line\nthe end")) return 9058;
+            LaunchLogEnding("", o, sizeof o); if (o[0]) return 9058;
+            LaunchLogEnding("Last words: 1234567890\xc3\xa9", o, sizeof o); if (strcmp(o, "Last words: 1234567890")) return 9059;
+        }
+        {   /* newer first: each version is newer than all after it, and not newer than itself */
+            static const wchar_t *const V[] = { L"v1.4", L"v1.3.7", L"v1.3.7-test12-AMD", L"v1.3.7-test2", L"v1.3.7-test1-AMD", L"v1.3.6-AMD", L"v1.3.5.1", L"v1.3.5",
+                                                L"v1.3.5-test3" };
+            for (int i = 0; i < 9; i++) for (int j = 0; j < 9; j++) if (LaunchVerNewer(V[i], V[j]) != (i < j)) return 9066;
+            if (LaunchVerNewer(L"v1.3.6", L"v1.3.6-AMD") || LaunchVerNewer(L"v1.3.6-AMD", L"v1.3.6")) return 9066;
+        }
+        {   /* the causes in plain words */
+            wchar_t w[240];
+            LaunchCrashReason("--- Error ---\nCould not find suitable device:\nNVIDIA GeForce GTX 1060 6GB: meshShader is not supported; depthBounds is not supported\n x.cpp:12\n", w, 240);
+            if (!wcsstr(w, L"(NVIDIA GeForce GTX 1060 6GB: meshShader is not supported)") || !wcsstr(w, L"newer card")) return 9063;
+            LaunchCrashReason("--- Error ---\nCould not find suitable device:", w, 240); if (!wcsstr(w, L"(it lacks something")) return 9063;
+            LaunchCrashReason("--- Error ---\nUnable to find a compatible Vulkan Driver\n", w, 240); if (!wcsstr(w, L"no working Vulkan driver")) return 9064;
+            LaunchCrashReason("--- Error ---\nvkQueueSubmit returned vk::Result::eErrorDeviceLost\n", w, 240); if (!wcsstr(w, L"stopped answering")) return 9064;
+            LaunchCrashReason("--- Error ---\nvkAllocateMemory returned vk::Result::eErrorOutOfDeviceMemory\n", w, 240); if (!wcsstr(w, L"memory was full")) return 9064;
+            /* a retried allocation long before the end is not the cause, nor is anything in a log that ends without an error */
+            LaunchCrashReason("vk::Result::eErrorOutOfDeviceMemory, retrying\n--- Error ---\nNot implemented (x)\n", w, 240); if (w[0]) return 9065;
+            LaunchCrashReason("", w, 240); if (w[0]) return 9065;
+            LaunchExitReason(0xC0000135ul, w, 240); if (!wcsstr(w, L"never started") || wcslen(w) > 238) return 9102;   /* a DLL is missing */
+            LaunchExitReason(0xC0000139ul, w, 240); if (!wcsstr(w, L"never started")) return 9102;
+            LaunchExitReason(0xC0000005ul, w, 240); if (w[0]) return 9102;                    /* a plain crash says nothing here */
+            LaunchExitReason(1, w, 240); if (w[0]) return 9102;
+            {   static const struct { const char *log; const wchar_t *want; } DIED[] = {
+                    { "DLSS: asking the video driver for the graphics device; 1.0 of 20.0 GB left\n", L"DLSS started" },
+                    { "DLSS: asking the video driver for the graphics device\nDLSS: graphics device ready\nx\n", NULL },
+                    { "DLSS: graphics device ready\nDLSS: starting NVIDIA's DLSS\nDLSS start: thread 1: exception\n", L"DLSS started" },
+                    { "DLSS: starting NVIDIA's DLSS\nDLSS: on, model folder x\nDLSS: creating 1x1 to 2x2\n", L"DLSS started" },
+                    { "DLSS: starting NVIDIA's DLSS\nWARNING: DLSS: NVIDIA's DLSS crashed\nx\n", NULL },
+                    { "DLSS: starting NVIDIA's DLSS\nWARNING: DLSS: NVIDIA's DLSS crashed\nWindows cannot load files or start threads\n", L"DLSS started" },
+                    { "DLSS: on, model folder x\nDLSS: creating 1x1 to 2x2\nDLSS: feature DLSS quality\nx\n", NULL },
+                    { "FSR: starting AMD's FSR\nFSR: upscalers on this device: 3.1.6\n", L"FSR started" },
+                    { "FSR: starting AMD's FSR\nFSR: on, sharpness 0.30\nFG: starting AMD's frame generation\n", L"frame generation started" },
+                    { "FG: starting AMD's frame generation\nFG: ready\nFG: making AMD's frame-generation swapchain\n", L"frame generation started" },
+                    { "FG: making AMD's frame-generation swapchain\nFG: on, 1x1\nFG: creating 1x1\n", L"frame generation started" },
+                    { "FG: making AMD's frame-generation swapchain\nFG: on, 1x1\nFG: creating 1x1\nFG: context 3.1 1x1\n", NULL },
+                    { "FG: creating 1x1\nWARNING: FG: AMD's code crashed (create)\nx\n", NULL },
+                    { "FG: creating 1x1\nWARNING: FG: AMD's code crashed (create)\nWindows cannot load files or start threads\n", L"frame generation started" },
+                    { "Streamline: starting\nStreamline start: thread 1\n", L"Streamline started" },
+                    { "Streamline: starting\nStreamline: Result::eErrorNoPlugins\nReflex: not loaded: slInit failed\n", NULL } };
+                for (int i = 0; i < (int)(sizeof DIED / sizeof DIED[0]); i++) {
+                    LaunchCrashReason(DIED[i].log, w, 240);
+                    if (DIED[i].want ? !wcsstr(w, DIED[i].want) || !wcsstr(w, L"with the log.") : w[0]) return 9069;   /* whole, not cut */
+                }
+            }
+            LaunchCrashReason("fork-draws: the second drawing thread does not come back (x)\nfps\n--- Error ---\nNot implemented (x)\n", w, 240);
+            if (!wcsstr(w, L"Multi-thread rendering off")) return 9064;
+            LaunchCrashReason("fork-draws: forks=1 dropped-forks=0\n--- Error ---\nNot implemented (x)\n", w, 240); if (w[0]) return 9065;
+        }
+        {   /* the game's version from param.json */
+            wchar_t dir[MAX_PATH], sce[MAX_PATH], file[MAX_PATH], ver[32];
+            if (LaunchGameVersionOld(L"") || LaunchGameVersionOld(L"unknown") || LaunchGameVersionOld(L"01.006.000") || LaunchGameVersionOld(L"01.010.000")
+                || LaunchGameVersionOld(L"02.000.000") || !LaunchGameVersionOld(L"01.005.000") || !LaunchGameVersionOld(L"01.004.000")) return 9060;
+            GetTempPathW(MAX_PATH, dir); JoinPath(sce, MAX_PATH, dir, L"sce_sys"); JoinPath(file, MAX_PATH, sce, L"param.json");
+            LaunchGameVersion(L"", ver, 32); if (ver[0]) return 9061;
+            CreateDirectoryW(sce, NULL);
+            if (!LaunchGameInfoMissing(L"") || !LaunchGameInfoMissing(dir)) return 9072;   /* the folder alone is not enough */
+            FILE *pf = _wfopen(file, L"wb"); if (!pf) return 9061;
+            fputs("{\n  \"contentId\": \"X\",\n  \"contentVersion\": \"01.005.000\",\n  \"titleId\": \"PPSA23566\"\n}\n", pf); fclose(pf);
+            const int missing = LaunchGameInfoMissing(dir);
+            LaunchGameVersion(dir, ver, 32); DeleteFileW(file); RemoveDirectoryW(sce);
+            if (missing) return 9072;
+            if (wcscmp(ver, L"01.005.000")) return 9061;
+        }
+        {   /* the game without its param.json, and another game */
+            static const unsigned char CLK[] = { 0x48,0x8B,0x43,0x20,0x4D,0x89,0xEC,0x4C,0x2B,0x63,0x38,0x48,0x8D,0x7D,0xC8,0x48,0x89,0x45,0xC8 },
+                                       CLK3[] = { 0xC4,0xC1,0x7A,0x10,0x47,0x04 };
+            wchar_t tmp[MAX_PATH], dir[MAX_PATH], sce[MAX_PATH], file[MAX_PATH], eboot[MAX_PATH], ver[64], title[32]; int bad = 0;
+            GetTempPathW(MAX_PATH, tmp); JoinPath(dir, MAX_PATH, tmp, L"EA SPORTS\x2122 UFC\xAE 6 selftest"); JoinPath(sce, MAX_PATH, dir, L"sce_sys");
+            JoinPath(file, MAX_PATH, sce, L"param.json"); JoinPath(eboot, MAX_PATH, dir, L"eboot.bin");
+            CreateDirectoryW(dir, NULL); CreateDirectoryW(sce, NULL); DeleteFileW(file);
+            unsigned char *e = (unsigned char *)calloc(1, 0x4000 + 0x36000);
+            if (!e) return 9068;
+            e[0] = 0x7F; e[1] = 'E'; e[2] = 'L'; e[3] = 'F'; e[32] = 64; e[54] = 56; e[56] = 1; e[64] = 1; e[64 + 9] = 0x40; e[64 + 33] = 0x60; e[64 + 34] = 3;
+            for (int pass = 0; pass < 2 && !bad; pass++) {   /* any program, then with UFC 6's clock */
+                if (pass) { memcpy(e + 0x4000 + 0x35156, CLK, 19); memcpy(e + 0x4000 + 0x3517B, CLK, 4); memcpy(e + 0x4000 + 0x3538F, CLK3, 6); }
+                FILE *f = _wfopen(eboot, L"wb"); if (!f) { bad = 9068; break; }
+                fwrite(e, 1, 0x4000 + 0x36000, f); fclose(f);
+                int g = GameInfo(dir, title, 32, ver, 64);
+                if (pass ? g != GAME_CODE || wcscmp(title, L"PPSA23566") || wcscmp(ver, L"01.004.000") : g != GAME_UNKNOWN || title[0] || ver[0]) bad = 9069;
+                f = _wfopen(file, L"wb"); if (!f) { bad = 9068; break; }
+                fputs("{\"titleId\": \"PPSA03541\", \"contentVersion\": \"01.031.000\"}", f); fclose(f);
+                g = GameInfo(dir, title, 32, ver, 64);   /* UFC 5; with UFC 6's code: another region's title ID */
+                if (g != (pass ? GAME_PARAM : GAME_OTHER) || wcscmp(title, L"PPSA03541")) bad = 9070;
+                LaunchConfig gc = { 0 }; int gv[NLOPTS] = { 0 }; LaunchPathStatus gs;
+                lstrcpynW(gc.gameDir, dir, MAX_PATH); LaunchValidatePaths(gv, &gc, &gs);
+                if (gs.itemOk[LPATH_GAME] != pass || (!pass && wcscmp(gs.itemMsg[LPATH_GAME], L"This is UFC 5, not UFC 6"))) bad = 9071;
+                DeleteFileW(file);
+            }
+            free(e); DeleteFileW(eboot); RemoveDirectoryW(sce); RemoveDirectoryW(dir);
+            if (bad) return bad;
+        }
+        {   char o[40];
+            LaunchLogSkipped("x\nGame cheat skipped: No crowd 1 (its bytes differ in this copy of the game)\nGame cheat skipped: No crowd 2 (its bytes)\r\n"
+                             "Game cheat skipped: Pace v3: code 1 (its bytes)\nGame cheat skipped: A very long name that does not fit (x)\n", o, sizeof o);
+            if (strcmp(o, "No crowd, Pace v3")) return 9062;
+            LaunchLogSkipped("Game cheat moved: No crowd 1\n", o, sizeof o); if (o[0]) return 9062;
+        }
+        if (LaunchUpscaler(&big) != 1 || LaunchUpscaler(&amd) != 2 || LaunchUpscaler(&gtx) != 2 || LaunchUpscaler(&none) != 1) return 9050;
     }
     {   /* PS5 Pro + FSR: summary and the fsr folder beside the dlss folder */
         int a[NLOPTS]; memcpy(a, tv, sizeof a); a[LO_PRO] = 2; a[LO_DLSS] = 1;
@@ -2025,7 +3067,7 @@ int LaunchSelfTest(void)
                 !wcsstr(miss, L"sl.interposer.dll") || !wcsstr(miss, L"nvngx_dlssg.dll")) return 9038;
         }
     }
-    tv[LO_OUTPUT] = OUT_720; LaunchApplyPreset(LPRE_ULTRA, tv, 0);   /* a preset keeps the monitor's output */
+    tv[LO_OUTPUT] = OUT_720; LaunchApplyPreset(LPRE_ULTRA, 1, tv, 0);   /* a preset keeps the monitor's output */
     if (tv[LO_OUTPUT] != OUT_720 || LaunchDetectPreset(tv) != LPRE_ULTRA) return 9030;
 
     /* 4. Command-line builder verifies all new emulator flags */
@@ -2061,6 +3103,234 @@ int LaunchSelfTest(void)
         wchar_t ms[16]; const double want[5] = { 60, 0, 50, 40, 30 };
         const wchar_t *t = FRAME_MS[i];
         if (t ? fabs(1000.0 / _wtof(lstrcpynW(ms, t, 16)) - want[i]) > 0.02 : want[i] != 0) return 9045;
+        /* never faster than a screen just under 60 Hz, never more than 0.02 FPS under it, unchanged on other screens */
+        const double hz[6] = { 60000.0 / 1001.0, 59.951, 59.0, 0, 60.0, 143.98 };
+        for (int k = 0; k < 6; k++) {
+            wchar_t got[16]; LaunchFrameMs(i, hz[k], got, 16);
+            double fps = got[0] ? 1000.0 / _wtof(got) : 0, screen = k == 2 ? hz[0] : hz[k];
+            if (i || k > 2) { if (wcscmp(got, t ? t : L"")) return 9051; }
+            else if (fps >= screen || fps < screen - 0.02) return 9052;
+        }
+    }
+    {   /* what a tester is offered: the newest that has his card's zip, whatever the order; never an older one, one named in
+           the notes, or a tag that is no plain version */
+#define REL(t, z) "{\"tag_name\": \"" t "\", \"draft\": false, \"assets\": [{\"name\": \"UFC6-Kyty-" z ".zip\", \"digest\": \"sha256:" \
+        "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad\", \"browser_download_url\": \"x\"}], \"body\": \"n " t " \\\"tag_name\\\": \\\"v9\\\"\"}"
+        static const char L1[] = "[" REL("v1.3.6", "v1.3.6-AMD") "," REL("v1.3.7-test3", "v1.3.7-test3-AMD") "," REL("v1.3.8-test1", "v1.3.8-test1") ","
+                                 REL("v1.3.7-test2", "v1.3.7-test2-AMD") "," REL("v9 & x", "v9 & x-AMD") "]";
+        static const char L2[] = "[" REL("v1.3.7", "v1.3.7") "," REL("v1.3.7-test4", "v1.3.7-test4") "]";
+#undef REL
+        wchar_t t[32]; char *r = LaunchNewerRelease(L1, L"v1.3.7-test1-AMD", L"-AMD", t, 32);
+        int ok = r && !wcscmp(t, L"v1.3.7-test3") && strstr(r, "n v1.3.7-test3 ") && !strstr(r, "v1.3.8"); free(r);
+        r = LaunchNewerRelease(L1, L"v1.3.7-test1", L"", t, 32); ok = ok && r && !wcscmp(t, L"v1.3.8-test1"); free(r);
+        r = LaunchNewerRelease(L2, L"v1.3.7-test4", L"", t, 32); ok = ok && r && !wcscmp(t, L"v1.3.7"); free(r);
+        if (!ok || LaunchNewerRelease(L1, L"v1.3.7-test3-AMD", L"-AMD", t, 32) || LaunchNewerRelease(L2, L"v1.3.7", L"", t, 32) ||
+            LaunchNewerRelease("{\"message\": \"rate limit\"}", L"v1.0-test1", L"", t, 32) || LaunchNewerRelease(NULL, L"v1.0-test1", L"", t, 32)) return 9067;
+    }
+    {   /* the update's checksum: the right file's, not another one's or one quoted in the notes; and the hash itself */
+        static const char J[] = "{\"tag_name\": \"v9.9\", \"name\": \"v9.9\", \"assets\": [{\"name\": \"N.zip\", \"browser_download_url\": \"x\"}, {\"name\": \"A-AMD.zip\", \"size\": 1, \"digest\": "
+            "\"sha256:BA7816BF8F01CFEA414140DE5DAE2223B00361A396177A9CB410FF61F20015AD\", \"browser_download_url\": \"x\"}, "
+            "{\"name\":\"A.zip\",\"digest\":null,\"browser_download_url\":\"x\"}], \"body\": \"\\\"name\\\": \\\"B.zip\\\", \\\"digest\\\"\"}";
+        static const char ABC[] = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+        char hex[65]; wchar_t tmp[MAX_PATH], file[MAX_PATH]; DWORD wrote;
+        if (!LaunchAssetSha256(J, L"A-AMD.zip", hex) || strcmp(hex, ABC)) return 9053;
+        if (LaunchAssetSha256(J, L"N.zip", hex) || LaunchAssetSha256(J, L"A.zip", hex) || hex[0] || LaunchAssetSha256(J, L"B.zip", hex) || LaunchAssetSha256("{}", L"A.zip", hex)) return 9054;
+        GetTempPathW(MAX_PATH, tmp); JoinPath(file, MAX_PATH, tmp, L"_ufc6-sha.txt");
+        HANDLE h = CreateFileW(file, GENERIC_READ | GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_FLAG_DELETE_ON_CLOSE, NULL);
+        if (h == INVALID_HANDLE_VALUE) return 9055;
+        int ok = WriteFile(h, "abc", 3, &wrote, NULL) && LaunchFileSha256(h, hex) && !strcmp(hex, ABC);
+        CloseHandle(h);
+        if (!ok) return 9055;
+    }
+    {   /* the game as one .zar file: told apart by its name and its last eight bytes */
+        static const unsigned char END[8] = { 0x61, 0xbf, 0x3a, 0x01, 0x16, 0x9f, 0x52, 0xd6 };
+        wchar_t tmp[MAX_PATH], good[MAX_PATH], bad[MAX_PATH], gone[MAX_PATH], title[32], ver[32]; DWORD wrote;
+        GetTempPathW(MAX_PATH, tmp);
+        JoinPath(good, MAX_PATH, tmp, L"_ufc6-selftest-game.ZAR"); JoinPath(bad, MAX_PATH, tmp, L"_ufc6-selftest-bad.zar");
+        JoinPath(gone, MAX_PATH, tmp, L"_ufc6-selftest-gone.zar"); DeleteFileW(gone);
+        HANDLE h = CreateFileW(good, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL);
+        if (h == INVALID_HANDLE_VALUE) return 9103;
+        WriteFile(h, "packed game data", 16, &wrote, NULL); WriteFile(h, END, 8, &wrote, NULL); CloseHandle(h);
+        h = CreateFileW(bad, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL);
+        if (h == INVALID_HANDLE_VALUE) return 9103;
+        WriteFile(h, "a zip named zar", 15, &wrote, NULL); CloseHandle(h);
+        if (LaunchZarFile(good) != 1 || LaunchZarFile(bad) != -1 || LaunchZarFile(gone) != -1 || LaunchZarFile(tmp) != 0 ||
+            LaunchZarFile(L"") != 0 || LaunchZarFile(L".zar") != 0 || LaunchZarFile(L"C:\\Games\\UFC 6") != 0) return 9104;
+        if (GameInfo(good, title, 32, ver, 32) != GAME_ZAR || title[0] || ver[0] || LaunchGameInfoMissing(good)) return 9105;
+        LaunchConfig zc = { 0 }; LaunchPathStatus zs; int zv[NLOPTS] = { 0 };
+        lstrcpynW(zc.gameDir, good, MAX_PATH); LaunchValidatePaths(zv, &zc, &zs);
+        if (zs.itemOk[LPATH_GAME] != 1 || !wcsstr(zs.itemMsg[LPATH_GAME], L".zar")) return 9106;
+        lstrcpynW(zc.gameDir, bad, MAX_PATH); LaunchValidatePaths(zv, &zc, &zs);
+        if (zs.itemOk[LPATH_GAME] != 0 || wcscmp(zs.itemMsg[LPATH_GAME], L"Not a .zar game file")) return 9106;
+        lstrcpynW(zc.gameDir, gone, MAX_PATH); LaunchValidatePaths(zv, &zc, &zs);
+        if (zs.itemOk[LPATH_GAME] != 0 || wcscmp(zs.itemMsg[LPATH_GAME], L"Game file not found")) return 9106;
+        wchar_t w[240];
+        LaunchCrashReason("Archive does not contain eboot.bin: D:/games/ufc.zar\n", w, 240);
+        if (!wcsstr(w, L"no eboot.bin at its top") || wcslen(w) > 238) return 9107;
+        DeleteFileW(good); DeleteFileW(bad);
+    }
+    {   /* after a crash: which setting to turn off next */
+        int rv[NLOPTS]; LaunchSession s; wchar_t a[280], w[240];
+        for (int i = 0; i < NLOPTS; i++) rv[i] = LOPTS[i].def;
+        if (LaunchRiskBits(rv) != LRISK_MT) return 9108;                          /* the defaults: only Multi-thread rendering */
+        rv[LO_PRO] = 1; rv[LO_FG] = 2; rv[LO_LOWLAT] = 1; rv[LO_HDR] = 1;
+        if (LaunchRiskBits(rv) != (LRISK_MT | LRISK_FG | LRISK_DLSS | LRISK_LOWLAT | LRISK_HDR)) return 9108;
+        rv[LO_PRO] = 0;                                                          /* frame generation needs PS5 Pro mode */
+        if (LaunchRiskBits(rv) != (LRISK_MT | LRISK_LOWLAT | LRISK_HDR)) return 9108;
+        if (RISK_STEPS[1].bit != LRISK_FG) return 9108;
+        ZeroMemory(&s, sizeof s); s.exitKnown = 1; s.exitCode = 0xC0000005ul;
+        s.ran = LRISK_SAVED | LRISK_MT | LRISK_FG | LRISK_DLSS;
+        LaunchCrashAdvice(&s, LRISK_MT | LRISK_FG | LRISK_DLSS, a, 280);         /* unknown cause: the first step */
+        if (!wcsstr(a, L"turn Multi-thread rendering off") || !wcsstr(a, L"next thing to try") || wcslen(a) > 200) return 9109;
+        LaunchCrashAdvice(&s, LRISK_FG | LRISK_DLSS, a, 280);                    /* the player did it: say so, not the next step */
+        if (!wcsstr(a, L"Multi-thread rendering is off now") || wcsstr(a, L"Frame generation")) return 9109;
+        s.ran = LRISK_SAVED | LRISK_FG | LRISK_DLSS;                             /* it crashed again without it */
+        LaunchCrashAdvice(&s, LRISK_FG | LRISK_DLSS, a, 280);
+        if (!wcsstr(a, L"turn Frame generation off")) return 9109;
+        s.ran = LRISK_SAVED | LRISK_DLSS; LaunchCrashAdvice(&s, LRISK_DLSS, a, 280);
+        if (!wcsstr(a, L"PS5 Pro + FSR in place of DLSS")) return 9109;
+        s.ran = LRISK_SAVED | LRISK_FSR; LaunchCrashAdvice(&s, LRISK_FSR, a, 280);
+        if (!wcsstr(a, L"turn Upscaling / PS5 Pro mode off")) return 9109;
+        s.ran = LRISK_SAVED; LaunchCrashAdvice(&s, LRISK_CHEATS, a, 280);
+        if (!wcsstr(a, L"turn the cheats off")) return 9109;
+        LaunchCrashAdvice(&s, 0, a, 280);
+        if (!wcsstr(a, L"nothing to turn off")) return 9109;
+        s.ran = 0; LaunchCrashAdvice(&s, LRISK_MT, a, 280);                      /* started by an older launcher */
+        if (!wcsstr(a, L"turn Multi-thread rendering off")) return 9109;
+        s.ran = LRISK_SAVED | LRISK_MT | LRISK_FG | LRISK_DLSS; s.hint = LHINT_DRIVER;
+        LaunchCrashAdvice(&s, s.ran, a, 280);                                    /* the driver stopped answering: frame generation first */
+        if (!wcsstr(a, L"turn Frame generation off")) return 9110;
+        s.ran = LRISK_SAVED | LRISK_MT; LaunchCrashAdvice(&s, LRISK_MT, a, 280);
+        if (!wcsstr(a, L"turn Multi-thread rendering off")) return 9110;
+        s.ran = LRISK_SAVED | LRISK_MT | LRISK_FG | LRISK_FSR; s.hint = LHINT_VRAM; LaunchCrashAdvice(&s, s.ran, a, 280);
+        if (!wcsstr(a, L"Frame generation off, a lower Output resolution") || !wcsstr(a, L"Upscaler quality")) return 9110;
+        s.ran = LRISK_SAVED | LRISK_MT; LaunchCrashAdvice(&s, s.ran, a, 280);
+        if (wcsstr(a, L"Frame generation") || !wcsstr(a, L"Render resolution")) return 9110;
+        s.hint = LHINT_SAID; LaunchCrashAdvice(&s, LRISK_MT, a, 280); if (a[0]) return 9110;   /* the reason said it already */
+        s.hint = LHINT_LADDER; s.exitCode = 0; LaunchCrashAdvice(&s, LRISK_MT, a, 280); if (a[0]) return 9110;   /* no crash */
+        s.exitCode = 1; s.selfExit = 1; LaunchCrashAdvice(&s, LRISK_MT, a, 280); if (a[0]) return 9110;
+        /* the hints of the reasons */
+        if (LaunchCrashReason("frame 1\nsomething we never saw\n", w, 240) != LHINT_LADDER || w[0]) return 9111;
+        if (LaunchCrashReason("--- Error ---\nvk::Queue::submit: ErrorDeviceLost\n", w, 240) != LHINT_DRIVER || !w[0]) return 9111;
+        if (LaunchCrashReason("--- Error ---\nErrorOutOfDeviceMemory\n", w, 240) != LHINT_VRAM || !w[0]) return 9111;
+        if (LaunchCrashReason("--- Error ---\nFailed to apply game cheat x\n", w, 240) != LHINT_SAID || !w[0]) return 9111;
+        if (LaunchCrashReason("draw-packet: cmd=0xc0042700 flags=0x3f800000 known=0x20 count=9 max=6 thread=second\n--- Error ---\n"
+                              "Not implemented ((flags & ~0x20u) != 0) in pm4Handlers.cpp:1740\n", w, 240) != LHINT_SAID ||
+            !wcsstr(w, L"Turn Multi-thread rendering off") || wcslen(w) > 238) return 9112;
+        if (LaunchCrashReason("draw-packet: cmd=0xc0042700 flags=0x00000040 known=0x20 count=6 max=6 thread=gpu\nlater: thread=second\n"
+                              "--- Error ---\nNot implemented\n", w, 240) != LHINT_SAID ||
+            !wcsstr(w, L"No setting changes that") || wcsstr(w, L"Multi-thread")) return 9112;
+        LaunchSelfExitText(1, w, 240); if (!wcsstr(w, L"sce_sys\\param.json") || !wcsstr(w, L"Settings > Advanced") || wcslen(w) > 238) return 9113;
+        LaunchSelfExitText(0, w, 240); if (wcsstr(w, L"param.json") || !wcsstr(w, L"closed by itself") || wcslen(w) > 238) return 9113;
+    }
+    {   /* Controls page: defaults, swaps, the game's arguments, key names */
+        static LaunchControls lc; static wchar_t a[2400]; wchar_t k[24], lab[40]; int n;
+        LaunchControlsDefault(&lc);
+        if (LaunchKeysCustom(&lc) || LaunchPadCustom(&lc) || lc.mouseSpeed != 2) return 9114;
+        if (!LaunchControlsArgs(&lc, a, 2400) || a[0]) return 9114;                 /* nothing changed: nothing is passed */
+        if (wcscmp(lc.key[0], L"J") || strcmp(lc.pad[0], "South") || lc.pad[12][0]) return 9114;   /* Cross; a stick direction has no button */
+        for (int i = 0; i < NLCTLS; i++) {
+            if (!LCTLS[i].defKey[0] || (LCTLS[i].defPad && !LaunchPadInput(LCTLS[i].defPad))) return 9114;
+            for (int j = 0; j < i; j++)
+                if (!wcscmp(LCTLS[i].defKey, LCTLS[j].defKey) || !strcmp(LCTLS[i].id, LCTLS[j].id) ||
+                    (LCTLS[i].defPad && LCTLS[j].defPad && !strcmp(LCTLS[i].defPad, LCTLS[j].defPad))) return 9114;
+        }
+        for (int i = 0; i < NLPADIN; i++) for (int j = 0; j < i; j++) if (!strcmp(LPADIN[i].id, LPADIN[j].id)) return 9114;
+        if (strcmp(LPADIN[16].id, "Back")) return 9114;                             /* the menu's line is drawn above it */
+
+        LaunchKeyAssign(&lc, 0, L"Space");                                          /* a free key */
+        if (wcscmp(lc.key[0], L"Space") || !LaunchKeysCustom(&lc) || LaunchPadCustom(&lc)) return 9115;
+        LaunchKeyAssign(&lc, 1, L"Space");                                          /* Circle takes it: Cross gets Circle's L */
+        if (wcscmp(lc.key[1], L"Space") || wcscmp(lc.key[0], L"L")) return 9115;
+        if (!LaunchControlsArgs(&lc, a, 2400)) return 9116;
+        if (!wcsstr(a, L" --keymap \"Cross=L\"") || !wcsstr(a, L" --keymap \"Circle=Space\"") ||
+            !wcsstr(a, L" --keymap \"L3=Left Shift\"") || !wcsstr(a, L" --keymap \"LeftStickUp=W\"") ||
+            !wcsstr(a, L" --keymap \"SpeakerVolume=1\"") || !wcsstr(a, L" --keymap \"TriggerEffectIntensity=3\"") ||
+            wcsstr(a, L"--padmap") || wcsstr(a, L"MouseSensitivity")) return 9116;
+        n = 0; for (const wchar_t *p = a; (p = wcsstr(p, L"--keymap")) != NULL; p++) n++;
+        if (n != NLCTLS + 3) return 9116;                                           /* the whole layout, as the engine needs it */
+        LaunchKeyAssign(&lc, 2, L"1"); LaunchKeyAssign(&lc, 3, L"\\"); LaunchKeyAssign(&lc, 4, L"\""); LaunchKeyAssign(&lc, 5, L"Mouse:Left");
+        LaunchKeyAssign(&lc, 6, L"");                                               /* and a control without a key */
+        if (!LaunchControlsArgs(&lc, a, 2400)) return 9117;
+        if (wcsstr(a, L"SpeakerVolume") || !wcsstr(a, L"VibrationIntensity=2") || !wcsstr(a, L" --keymap \"Square=1\"") ||
+            !wcsstr(a, L" --keymap \"Triangle=\\\\\"") || !wcsstr(a, L" --keymap \"L1=\\\"\"") ||
+            !wcsstr(a, L" --keymap \"R1=Mouse:Left\"") || wcsstr(a, L"\"L2=")) return 9117;
+        if (LaunchControlsArgs(&lc, a, 40) || a[0]) return 9117;                    /* too little room: nothing, not half */
+        LaunchControlsDefault(&lc); lc.mouseSpeed = 4;
+        if (!LaunchControlsArgs(&lc, a, 2400) || wcscmp(a, L" --keymap \"MouseSensitivity=2\"")) return 9117;
+
+        LaunchControlsDefault(&lc);
+        LaunchPadAssign(&lc, 0, "East");                                            /* Cross on B: Circle gets A */
+        if (strcmp(lc.pad[0], "East") || strcmp(lc.pad[1], "South") || !LaunchPadCustom(&lc) || LaunchKeysCustom(&lc)) return 9118;
+        LaunchPadAssign(&lc, 4, "Paddle2");                                         /* L1 on a paddle: LB is free then */
+        LaunchPadAssign(&lc, 12, "North"); LaunchPadAssign(&lc, 0, "Elbow"); LaunchPadAssign(&lc, 0, "");   /* none of these does anything */
+        if (strcmp(lc.pad[4], "Paddle2") || lc.pad[12][0] || strcmp(lc.pad[0], "East") || strcmp(lc.pad[3], "North")) return 9118;
+        if (!LaunchControlsArgs(&lc, a, 2400)) return 9118;
+        if (!wcsstr(a, L" --padmap \"Cross=East\"") || !wcsstr(a, L" --padmap \"Circle=South\"") ||
+            !wcsstr(a, L" --padmap \"L1=Paddle2\"") || !wcsstr(a, L" --padmap \"R2=RightTrigger\"") ||
+            !wcsstr(a, L" --padmap \"TouchPad=Touchpad\"") || wcsstr(a, L"--keymap") || wcsstr(a, L"LeftShoulder")) return 9118;
+        n = 0; for (const wchar_t *p = a; (p = wcsstr(p, L"--padmap")) != NULL; p++) n++;
+        if (n != 16) return 9118;
+
+        if (LaunchKeyName('A', 0, k, 24) != 1 || wcscmp(k, L"A")) return 9119;
+        if (LaunchKeyName(VK_RETURN, 0, k, 24) != 1 || wcscmp(k, L"Return")) return 9119;
+        if (LaunchKeyName(VK_RETURN, 0x01000000ul, k, 24) != 1 || wcscmp(k, L"Keypad Enter")) return 9119;
+        if (LaunchKeyName(VK_F5, 0, k, 24) != 1 || wcscmp(k, L"F5")) return 9119;
+        if (LaunchKeyName(VK_NUMPAD3, 0, k, 24) != 1 || wcscmp(k, L"Keypad 3")) return 9119;
+        if (LaunchKeyName(VK_RSHIFT, 0, k, 24) != 1 || wcscmp(k, L"Left Shift")) return 9119;
+        if (LaunchKeyName(VK_SPACE, 0, k, 24) != 1 || wcscmp(k, L"Space")) return 9119;
+        if (LaunchKeyName('7', 0, k, 24) != 1 || !k[0] || k[1]) return 9119;        /* one character, whatever the layout prints */
+        if (LaunchKeyName(VK_F7, 0, k, 24) != -1 || LaunchKeyName(VK_ESCAPE, 0, k, 24) != -1 || LaunchKeyName(VK_F11, 0, k, 24) != -1) return 9119;
+        if (LaunchKeyName(VK_SNAPSHOT, 0, k, 24) != 0 || LaunchKeyName(VK_LWIN, 0, k, 24) != 0 || k[0]) return 9119;
+        LaunchKeyLabel(L"Return", lab, 40); if (wcscmp(lab, L"Enter")) return 9120;
+        LaunchKeyLabel(L"", lab, 40); if (wcscmp(lab, L"Not set")) return 9120;
+        LaunchKeyLabel(L"Keypad 3", lab, 40); if (wcscmp(lab, L"Num 3")) return 9120;
+        LaunchKeyLabel(L"Mouse:X1", lab, 40); if (wcscmp(lab, L"Mouse back")) return 9120;
+        LaunchKeyLabel(L"Q", lab, 40); if (wcscmp(lab, L"Q")) return 9120;
+    }
+    {   /* NVIDIA's files: what is asked for, and the unpack step with a stand-in for tar */
+        LaunchPc rtx, amd; ZeroMemory(&rtx, sizeof rtx); ZeroMemory(&amd, sizeof amd);
+        rtx.vendor = 0x10DE; wcscpy(rtx.gpu, L"NVIDIA GeForce RTX 4070"); amd.vendor = 0x1002; wcscpy(amd.gpu, L"AMD Radeon RX 6700 XT");
+        wchar_t tmp[MAX_PATH], work[MAX_PATH], dest[MAX_PATH], zip[MAX_PATH], probe[MAX_PATH]; char hex[65]; DWORD wrote;
+        GetTempPathW(MAX_PATH, tmp); JoinPath(work, MAX_PATH, tmp, L"_ufc6-nv-work"); JoinPath(dest, MAX_PATH, tmp, L"_ufc6-nv-dlss");
+        SelfTestWipe(work); SelfTestWipe(dest);
+        CreateDirectoryW(work, NULL);
+        LaunchConfig c; ZeroMemory(&c, sizeof c); lstrcpynW(c.dlssDir, dest, MAX_PATH);
+        int a[NLOPTS]; ZeroMemory(a, sizeof a);
+        if (LaunchNvNeed(a, &c, &rtx)) return 9094;                                   /* PS5 Pro off: nothing */
+        a[LO_PRO] = 1;
+        if (LaunchNvNeed(a, &c, &rtx) != LNV_DLSS || LaunchNvNeed(a, &c, &amd)) return 9094;
+        a[LO_FG] = 2;
+        if (LaunchNvNeed(a, &c, &rtx) != (LNV_DLSS | LNV_STREAMLINE)) return 9094;
+        a[LO_PRO] = 2;                                                              /* FSR with NVIDIA frame generation */
+        if (LaunchNvNeed(a, &c, &rtx) != LNV_STREAMLINE || LaunchNvNeed(a, &c, &amd)) return 9094;
+        a[LO_FG] = 1;
+        if (LaunchNvNeed(a, &c, &rtx)) return 9094;
+        if (strlen(LAUNCH_SL_SHA256) != 64 || !wcsstr(LAUNCH_SL_URL, L"/v2.14.16/")) return 9095;
+
+        JoinPath(zip, MAX_PATH, work, L"package.zip");
+        HANDLE h = CreateFileW(zip, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ, NULL, CREATE_ALWAYS, 0, NULL);
+        if (h == INVALID_HANDLE_VALUE) return 9096;
+        int ok = WriteFile(h, "not a real zip", 14, &wrote, NULL) && LaunchFileSha256(h, hex);
+        CloseHandle(h);
+        if (!ok) return 9096;
+        g_fakeTarCalls = 0; g_fakeTarCode = 0; g_fakeTarShort = 0;
+        if (LaunchNvUnpack(zip, LAUNCH_SL_SHA256, work, dest, 0, FakeTar) != 1 || g_fakeTarCalls) return 9097;   /* not NVIDIA's package: tar never runs */
+        g_fakeTarCode = 1;
+        if (LaunchNvUnpack(zip, hex, work, dest, 0, FakeTar) != 2 || g_fakeTarCalls != 1) return 9098;
+        g_fakeTarCode = 0; g_fakeTarShort = 1;
+        if (LaunchNvUnpack(zip, hex, work, dest, 0, FakeTar) != 3) return 9099;
+        JoinPath(probe, MAX_PATH, dest, L"sl.interposer.dll");
+        if (PathExists(probe)) return 9099;                                         /* one wrong file: none of them moves */
+        g_fakeTarShort = 0;
+        if (LaunchNvUnpack(zip, hex, work, dest, 0, FakeTar) != 0 || LaunchNvFgStatus(&c, NULL, 0, NULL) != 0) return 9100;
+        JoinPath(probe, MAX_PATH, dest, L"NvLowLatencyVk.dll");
+        if (!PathExists(probe)) return 9100;                                        /* Reflex's file comes with them */
+        JoinPath(probe, MAX_PATH, dest, L"nvngx_dlss.dll");
+        a[LO_PRO] = 1; a[LO_FG] = 2;
+        if (PathExists(probe) || LaunchNvNeed(a, &c, &rtx) != LNV_DLSS) return 9100;   /* without withDlss the DLSS file stays out */
+        if (LaunchNvUnpack(zip, hex, work, dest, 1, FakeTar) != 0 || !PathExists(probe) || LaunchNvNeed(a, &c, &rtx)) return 9101;
+        SelfTestWipe(work); SelfTestWipe(dest);
     }
     /* 5b. X20 option defaults, parent-dir derivation, and command-line format (no processes started) */
     if (strcmp(LOPTS[LO_X20].id, "x20") || LOPTS[LO_X20].def != 0) return 9016;
@@ -2116,29 +3386,39 @@ int LaunchSelfTest(void)
     char *p = BuildPatch(tpl, all, &nm);
     FILE *f = _wfopen(tpl, L"rb"); if (!f || !p) { free(p); return 9003; }
     static char t[1 << 20]; size_t n = fread(t, 1, sizeof t - 1, f); fclose(f); t[n] = 0;
-    if (strcmp(p, t) || nm != 34) { free(p); return 9004; }
+    static const char FLOAT[] = "\"float\": 0.666667, ";   /* the only addition */
+    char *fl = strstr(p, FLOAT);
+    if (fl) memmove(fl, fl + sizeof FLOAT - 1, strlen(fl + sizeof FLOAT - 1) + 1);
+    if (!fl || strcmp(p, t) || nm < 34) { free(p); return 9004; }
     free(p);
+    const int mods = nm;   /* 34 in the first releases' file, 35 with "Faster controller reading" */
 
     memcpy(v, all, sizeof v); v[LO_CROWD] = 0; v[LO_RES] = RES_900; v[LO_PRO] = 0;
     p = BuildPatch(tpl, v, &nm);
-    if (!p || nm != 29 || strstr(p, "No crowd") || !strstr(p, "488D159395A007") || strstr(p, "},\n  ]")) { free(p); return 9005; }
+    if (!p || nm != mods - 5 || strstr(p, "No crowd") || !strstr(p, "488D159395A007") || strstr(p, "},\n  ]")) { free(p); return 9005; }
     free(p);
+
+    v[LO_CROWD] = 2;   /* Reduced: the game keeps its crowd */
+    p = BuildPatch(tpl, v, &nm);
+    if (!p || nm != mods - 5 || strstr(p, "No crowd")) { free(p); return 9005; }
+    free(p);
+    v[LO_CROWD] = 0;
 
     v[LO_PRO] = 1; v[LO_DLSS] = 3;
     p = BuildPatch(tpl, v, &nm);
-    if (!p || nm != 29 + PRO_MODS || !strstr(p, "488D158BB59807") || strstr(p, "488D159395A007") || !strstr(p, "B901090000EB02EBF7")
+    if (!p || nm != mods - 5 + PRO_MODS || !strstr(p, "488D158BB59807") || strstr(p, "488D159395A007") || !strstr(p, "B901090000EB02EBF7")
         || !strstr(p, "upsample 19\", \"type\": \"checkbox\", \"memory\": [{\"offset\": \"0x1B58BA4\"") || strstr(p, "},\n  ]")) { free(p); return 9007; }
     free(p);
 
     v[LO_PRO] = 0; v[LO_OUTPUT] = OUT_1440; v[LO_RES] = RES_1080;
     p = BuildPatch(tpl, v, &nm);
-    if (!p || nm != 30 || !strstr(p, "488D158BB59807") || strstr(p, "488D159395A007") || !strstr(p, "B9000A0000BE70080000")
+    if (!p || nm != mods - 4 || !strstr(p, "488D158BB59807") || strstr(p, "488D159395A007") || !strstr(p, "B9000A0000BE70080000")
         || !strstr(p, "\"on\": \"BAA0050000\"}]}") || strstr(p, "},\n  ]")) { free(p); return 9008; }
     free(p);
 
     v[LO_RES] = RES_810;   /* 1440p output, 3D at 0.75 = 1080p: the scale is free with a native output */
     p = BuildPatch(tpl, v, &nm);
-    if (!p || nm != 30 || !strstr(p, "488D1563CB9807") || !strstr(p, "B9000A0000BE70080000")) { free(p); return 9025; }
+    if (!p || nm != mods - 4 || !strstr(p, "488D1563CB9807") || !strstr(p, "B9000A0000BE70080000")) { free(p); return 9025; }
     free(p);
     {
         wchar_t r[16];
@@ -2150,22 +3430,22 @@ int LaunchSelfTest(void)
 
     v[LO_PRO] = 1;
     p = BuildPatch(tpl, v, &nm);
-    if (!p || nm != 30 + PRO_MODS || !strstr(p, "488D158BB59807") || !strstr(p, "B9000A0000BE70080000") || !strstr(p, "B901090000EB02EBF7")) { free(p); return 9009; }
+    if (!p || nm != mods - 4 + PRO_MODS || !strstr(p, "488D158BB59807") || !strstr(p, "B9000A0000BE70080000") || !strstr(p, "B901090000EB02EBF7")) { free(p); return 9009; }
     free(p);
 
     v[LO_PRO] = 0; v[LO_OUTPUT] = OUT_2160;   /* 4K: 3840x2160 = 0F00h x 0870h */
     p = BuildPatch(tpl, v, &nm);
-    if (!p || nm != 30 || !strstr(p, "B9000F0000BE70080000") || !strstr(p, "\"on\": \"BA70080000\"}]}") || !strstr(p, "Output 3840x2160")) { free(p); return 9020; }
+    if (!p || nm != mods - 4 || !strstr(p, "B9000F0000BE70080000") || !strstr(p, "\"on\": \"BA70080000\"}]}") || !strstr(p, "Output 3840x2160")) { free(p); return 9020; }
     free(p);
     v[LO_OUTPUT] = OUT_720;                    /* 1280x720 = 0500h x 02D0h */
     p = BuildPatch(tpl, v, &nm);
-    if (!p || nm != 30 || !strstr(p, "B900050000BE70080000") || !strstr(p, "\"on\": \"BAD0020000\"}]}")) { free(p); return 9021; }
+    if (!p || nm != mods - 4 || !strstr(p, "B900050000BE70080000") || !strstr(p, "\"on\": \"BAD0020000\"}]}")) { free(p); return 9021; }
     free(p);
 
     /* 7. Individual film-effect toggle on real template: turning off 2 of 4 film mods removes exactly 2 mods */
     memcpy(v, all, sizeof v); v[LO_FILM_GRAIN] = 0; v[LO_FILM_DIRT] = 0;
     p = BuildPatch(tpl, v, &nm);
-    if (!p || nm != 32 || strstr(p, "No film grain") || strstr(p, "lens dirt") ||
+    if (!p || nm != mods - 2 || strstr(p, "No film grain") || strstr(p, "lens dirt") ||
         !strstr(p, "filmic pass") || !strstr(p, "vignette")) { free(p); return 9015; }
     free(p);
 

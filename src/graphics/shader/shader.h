@@ -1,3 +1,7 @@
+// Changed in 2026 for KytyPS5-UFC6: https://github.com/Womack1127/KytyPS5-UFC6
+// Changes: Copyright (C) 2026 Womack1127, except where a comment or NOTICE.md names someone else.
+// License: this file's own (GPL-2.0, see LICENSE). This notice has to stay.
+
 #ifndef EMULATOR_INCLUDE_EMULATOR_GRAPHICS_SHADER_H_
 #define EMULATOR_INCLUDE_EMULATOR_GRAPHICS_SHADER_H_
 
@@ -193,6 +197,10 @@ struct ShaderPixelInputInfo {
 	// Color slot the hardware ID buffer writes (object id | primitive id), UINT32_MAX: none.
 	uint32_t                                       id_buffer_slot               = UINT32_MAX;
 	bool                                           ps_early_z                   = false;
+	// DB_SHADER_CONTROL.DEPTH_BEFORE_SHADER on a shader that ps_early_z leaves out, one that discards pixels for
+	// example: the depth is tested and written before it runs all the same (nmzik, KytyPS5 8f2b10b). Added to the
+	// finished module (ForceEarlyFragmentTests), so that the replacement shaders still find their translation.
+	bool                                           ps_early_z_forced            = false;
 	bool                                           ps_execute_on_noop           = false;
 	ShaderStageRuntime                             stage;
 

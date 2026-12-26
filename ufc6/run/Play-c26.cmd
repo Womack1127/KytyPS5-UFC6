@@ -1,3 +1,5 @@
+rem KytyPS5-UFC6: https://github.com/Womack1127/KytyPS5-UFC6
+rem Copyright (C) 2026 Womack1127. License: GPL-2.0, see LICENSE. This notice has to stay.
 @rem Play-c26: Play-perf with the cloud-26 test engine (lab\gemini-return\cloud-26). Set the cloud-26 switches in the calling shell. Daily Play-perf is untouched.
 @echo off
 rem Fight profile at native 1080p (Play-perf.cmd 900 for 900p): the launcher's settings (test engine, fullscreen,

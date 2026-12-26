@@ -1,3 +1,7 @@
+// Changed in 2026 for KytyPS5-UFC6: https://github.com/Womack1127/KytyPS5-UFC6
+// Changes: Copyright (C) 2026 Womack1127, except where a comment or NOTICE.md names someone else.
+// License: this file's own (GPL-2.0, see LICENSE). This notice has to stay.
+
 #include "graphics/host_gpu/renderer/hitStats.h"
 #include "graphics/host_gpu/renderer/forkJoin.h"
 #include "graphics/host_gpu/renderer/passCensus.h"
@@ -19,6 +23,8 @@
 #include "graphics/guest_gpu/tile.h"
 #include "graphics/host_gpu/graphicContext.h"
 #include "graphics/host_gpu/renderer/colorRenderTarget.h"
+#include "graphics/host_gpu/renderer/crowd.h"
+#include "graphics/host_gpu/renderer/threadSampler.h"
 #include "graphics/host_gpu/renderer/debug.h"
 #include "graphics/host_gpu/renderer/depthRenderTarget.h"
 #include "graphics/host_gpu/handleRegistry.h"
@@ -1118,6 +1124,11 @@ RenderState RenderExecutor::AcquireRenderTargets(CommandBuffer& buffer, RenderCo
 		const auto owner = cache.m_slot_images.try_get(depth.image_id);
 		if (owner == nullptr || !owner->registered || owner->binding.needs_rebind) {
 			EXIT("depth target changed after render-state discovery\n");
+		}
+		// The value a clear pending in the HTile stands for, for TextureCache::ResolveDepthOverlap.
+		auto clear_value = std::atomic_ref(cache.GetImage(depth.image_id).htile_clear_value);
+		if (clear_value.load(std::memory_order_relaxed) != depth.depth_clear_value) {
+			clear_value.store(depth.depth_clear_value, std::memory_order_relaxed);
 		}
 		// A clean depth target the previous draw acquired keeps its view (see
 		// IsDepthTargetCurrent). KYTY_DEBUG_AB=depthreuse acquires it every draw in every other
@@ -4065,6 +4076,28 @@ static void StructRepeatOnFlip() noexcept {
 	}
 }
 
+static void NoteCrowd(const DrawCallInfo& draw, const DrawRenderState& state) {
+	const auto&                        stage = state.VertexInfo(0).stage;
+	std::vector<Crowd::People::Buffer> buffers;
+	for (const auto& descriptor: stage.resources->buffers) {
+		const auto& words = descriptor.dwords; // a V#: base (48 bits), stride (14 bits), records
+		buffers.push_back({.address = words[0] | (uint64_t {words[1] & 0xffffu} << 32u),
+		                   .stride  = (words[1] >> 16u) & 0x3fffu,
+		                   .records = words[2]});
+	}
+	Crowd::Note({.vertex_hash    = stage.program->shader_hash,
+	             .pixel_hash     = state.ps_active ? state.PsInputInfo().stage.program->shader_hash : 0,
+	             .index_count    = draw.index_count,
+	             .instances      = draw.instance_count,
+	             .first_instance = ResolveDrawOffsets(0, state.VertexInfo(0)).second,
+	             .buffers        = buffers},
+	            g_game_frames.load(std::memory_order_relaxed), [](uint64_t address, void* data, uint64_t size) {
+		            // (What the card wrote is known on its own thread only.)
+		            return GuestGpu::IsGpuThread() ? LibKernel::Memory::TryReadGpuCleanBacking(address, data, size)
+		                                           : LibKernel::Memory::TryReadBacking(address, data, size);
+	            });
+}
+
 bool RenderExecutor::PrepareDrawRenderState(CommandBuffer& buffer, const DrawCallInfo& draw,
                                             uint32_t            render_target_slice_offset,
                                             DrawRenderState&    state,
@@ -4128,6 +4161,15 @@ bool RenderExecutor::PrepareDrawRenderState(CommandBuffer& buffer, const DrawCal
 	                    DebugShaderKind::Pixel, draw.index_count > 6 || draw.indirect_args != 0) ||
 	    DebugSkipShader(state.VertexInfo(0).stage.program->shader_hash, DebugShaderKind::Vertex))
 	    [[unlikely]] {
+		return false;
+	}
+	if (Crowd::WantsNote(state.VertexInfo(0).stage.program->shader_hash)) [[unlikely]] {
+		NoteCrowd(draw, state);
+	}
+	const auto& depth_control = buffer.GetRegisters().GetDepthControl();
+	if (Crowd::Skip(state.VertexInfo(0).stage.program->shader_hash,
+	                state.ps_active ? state.PsInputInfo().stage.program->shader_hash : 0,
+	                depth_control.z_enable && depth_control.z_write_enable)) [[unlikely]] {
 		return false;
 	}
 	uint32_t mrt_mask = 0;
@@ -4457,7 +4499,8 @@ static void LogDrawStateIfNeeded(const CommandBuffer& buffer, const DrawCallInfo
 }
 
 static void EmitDrawPrimitives(const HW::UserConfig& ucfg, vk::CommandBuffer vk_buffer,
-                               const DrawCallInfo& draw, const DrawEmitInfo& emit) {
+                               const DrawCallInfo& draw, const DrawEmitInfo& emit, uint64_t vertex_hash) {
+	const uint32_t instances = Crowd::Instances(vertex_hash, draw.instance_count);
 	switch (ucfg.GetPrimType()) {
 		case Prospero::PrimitiveType::kPointList:
 		case Prospero::PrimitiveType::kLineList:
@@ -4470,10 +4513,10 @@ static void EmitDrawPrimitives(const HW::UserConfig& ucfg, vk::CommandBuffer vk_
 		case Prospero::PrimitiveType::kRectListLegacy:
 		case Prospero::PrimitiveType::kPatch:
 			if (draw.IsIndexed()) {
-				vk_buffer.drawIndexed(draw.index_count, draw.instance_count, 0, emit.vertex_offset,
+				vk_buffer.drawIndexed(draw.index_count, instances, 0, emit.vertex_offset,
 				                      emit.first_instance);
 			} else {
-				vk_buffer.draw(draw.index_count, draw.instance_count, emit.first_vertex,
+				vk_buffer.draw(draw.index_count, instances, emit.first_vertex,
 				               emit.first_instance);
 			}
 			break;
@@ -4481,10 +4524,10 @@ static void EmitDrawPrimitives(const HW::UserConfig& ucfg, vk::CommandBuffer vk_
 			EXIT_NOT_IMPLEMENTED((draw.index_count & 0x3u) != 0);
 			for (uint32_t i = 0; i < draw.index_count; i += 4) {
 				if (draw.IsIndexed()) {
-					vk_buffer.drawIndexed(4, draw.instance_count, i, emit.vertex_offset,
+					vk_buffer.drawIndexed(4, instances, i, emit.vertex_offset,
 					                      emit.first_instance);
 				} else {
-					vk_buffer.draw(4, draw.instance_count, i + emit.first_vertex,
+					vk_buffer.draw(4, instances, i + emit.first_vertex,
 					               emit.first_instance);
 				}
 			}
@@ -5907,7 +5950,7 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
 					vk_buffer.bindPipeline(vk::PipelineBindPoint::eGraphics, pipeline.pipeline);
 					recorded_state.pipeline = pipeline.pipeline;
 				}
-				EmitDrawPrimitives(ucfg, vk_buffer, draw, emit);
+				EmitDrawPrimitives(ucfg, vk_buffer, draw, emit, state.VertexInfo(0).stage.program->shader_hash);
 				Common::DebugCounters::Add(Common::DebugCounters::Counter::Draws);
 				Common::DebugCounters::Add(Common::DebugCounters::Counter::DrawInstances,
 				                           draw.instance_count);
@@ -6976,7 +7019,7 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
 			vk_buffer.drawIndexedIndirect(records.Handle(), gpu_output + MeshIndirectArgs::RecordOffset, 1,
 			                              sizeof(vk::DrawIndexedIndirectCommand));
 		} else {
-			EmitDrawPrimitives(ucfg, vk_buffer, draw, emit);
+			EmitDrawPrimitives(ucfg, vk_buffer, draw, emit, state.VertexInfo(0).stage.program->shader_hash);
 		}
 	}
 	Common::DebugCounters::Add(Common::DebugCounters::Counter::Draws);

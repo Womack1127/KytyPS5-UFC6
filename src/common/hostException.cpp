@@ -1,5 +1,10 @@
+// Changed in 2026 for KytyPS5-UFC6: https://github.com/Womack1127/KytyPS5-UFC6
+// Changes: Copyright (C) 2026 Womack1127, except where a comment or NOTICE.md names someone else.
+// License: this file's own (GPL-2.0, see LICENSE). This notice has to stay.
+
 #include "common/hostException.h"
 
+#include "common/faultGuard.h"
 #include "common/lastWords.h"
 
 #include <atomic>
@@ -459,6 +464,9 @@ static LONG WINAPI ExceptionFilter(PEXCEPTION_POINTERS exception) noexcept {
 	const auto handler = g_handler.load(std::memory_order_acquire);
 	if (handler != nullptr && handler(info)) {
 		return EXCEPTION_CONTINUE_EXECUTION;
+	}
+	if (FaultGuard::Active()) {
+		return EXCEPTION_CONTINUE_SEARCH; // the guarded call ends, not the game
 	}
 	{
 		uint64_t   parameters[4] {};

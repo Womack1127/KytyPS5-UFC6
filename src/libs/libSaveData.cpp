@@ -1,3 +1,9 @@
+// Changed in 2026 for KytyPS5-UFC6: https://github.com/Womack1127/KytyPS5-UFC6
+// Changes: Copyright (C) 2026 Womack1127, except where a comment or NOTICE.md names someone else.
+// License: this file's own (GPL-2.0, see LICENSE). This notice has to stay.
+// Also has code from PORTHEON by XAndromedaXR (GPL-2.0).
+
+#include "common/closing.h"
 #include "common/abi.h"
 #include "common/assert.h"
 #include "common/common.h"
@@ -293,6 +299,14 @@ static std::string get_title_id() {
 	    !valid_path_component(title_id)) {
 		title_id = "UNKNOWN";
 	}
+	// Before the game was known without its param.json (SystemContentLoadParamSfo), its saves went to "UNKNOWN".
+	static const bool moved = [&] {
+		const auto old_root = std::filesystem::path(SAVE_DATA_DIR) / "UNKNOWN";
+		const auto root     = std::filesystem::path(SAVE_DATA_DIR) / title_id;
+		return Loader::SystemContentFromCode() && Common::File::IsDirectoryExisting(old_root) &&
+		       !Common::File::IsDirectoryExisting(root) && Common::File::RenameFile(old_root, root);
+	}();
+	(void)moved;
 
 	return title_id;
 }
@@ -350,6 +364,7 @@ static bool valid_memory_range(const SaveDataMemoryData& data, size_t size) {
 // Replacing a flushed temporary file protects the
 // previous save if writing fails or the emulator exits partway through an update.
 static int write_save_file(const std::filesystem::path& path, const void* data, uint32_t size) {
+	Common::Closing::NoteWrite();
 	const auto   temporary = std::filesystem::path(path.string() + ".tmp");
 	Common::File file;
 	if (!file.Create(temporary)) {

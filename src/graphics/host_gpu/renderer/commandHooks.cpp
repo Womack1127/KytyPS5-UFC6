@@ -1,3 +1,7 @@
+// Changed in 2026 for KytyPS5-UFC6: https://github.com/Womack1127/KytyPS5-UFC6
+// Changes: Copyright (C) 2026 Womack1127, except where a comment or NOTICE.md names someone else.
+// License: this file's own (GPL-2.0, see LICENSE). This notice has to stay.
+
 #include "graphics/host_gpu/renderer/commandHooks.h"
 
 #include "common/assert.h"
@@ -1614,7 +1618,11 @@ struct FallbackHook<Tag, R(VKAPI_PTR*)(VkCommandBuffer, A...)> {
 		// A capturing thread must not record what the capture cannot hold.
 		EXIT_IF(Capture() != nullptr);
 		if (g_async_observer != nullptr) [[unlikely]] {
+#ifdef _MSC_VER
 			t_async_command = __FUNCSIG__;
+#else
+			t_async_command = __PRETTY_FUNCTION__;
+#endif
 		}
 		Observe(buffer, AsyncUse::Unknown);
 		if (auto* stream = StreamFor(buffer); stream != nullptr) {
