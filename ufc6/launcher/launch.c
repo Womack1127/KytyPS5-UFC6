@@ -305,6 +305,24 @@ static int DirExists(const wchar_t *p)
     return a != INVALID_FILE_ATTRIBUTES && (a & FILE_ATTRIBUTE_DIRECTORY) != 0;
 }
 
+/* The game as one packed file instead of a folder: a ZArchive (.zar), which the engine reads in place
+   (kyty_emulator --game file.zar). 0 = the path is not named .zar, 1 = a .zar file that ends as a ZArchive does
+   (version 0x61bf3a01 and magic 0x169f52d6, big-endian), -1 = named .zar, but missing or not a ZArchive.
+   The launcher does not look inside: that takes the engine's unpacking code. */
+int LaunchZarFile(const wchar_t *p)
+{
+    static const unsigned char END[8] = { 0x61, 0xbf, 0x3a, 0x01, 0x16, 0x9f, 0x52, 0xd6 };
+    unsigned char tail[8]; DWORD got = 0; LARGE_INTEGER at;
+    const size_t n = p ? wcslen(p) : 0;
+    if (n < 5 || _wcsicmp(p + n - 4, L".zar")) return 0;
+    HANDLE h = CreateFileW(p, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL, OPEN_EXISTING, 0, NULL);
+    if (h == INVALID_HANDLE_VALUE) return -1;
+    at.QuadPart = -8;
+    const int ok = SetFilePointerEx(h, at, NULL, FILE_END) && ReadFile(h, tail, 8, &got, NULL) && got == 8 && !memcmp(tail, END, 8);
+    CloseHandle(h);
+    return ok ? 1 : -1;
+}
+
 static void JoinPath(wchar_t *out, int cap, const wchar_t *a, const wchar_t *b)
 {
     size_t la = wcslen(a);
@@ -433,7 +451,7 @@ void LaunchDetectDefaultPaths(LaunchConfig *cfg, int overwriteExisting)
     if (overwriteExisting) {
         wchar_t probe[MAX_PATH];
         JoinPath(probe, MAX_PATH, cfg->gameDir, L"eboot.bin");
-        if (!PathExists(probe)) cfg->gameDir[0] = 0;   /* no guessing: Home asks for the folder */
+        if (!PathExists(probe) && LaunchZarFile(cfg->gameDir) != 1) cfg->gameDir[0] = 0;   /* no guessing: Home asks for the folder */
     }
     cfg->x20Dir[0] = 0;
     if (overwriteExisting || !cfg->userName[0]) lstrcpynW(cfg->userName, L"Player", 32);
@@ -805,7 +823,7 @@ void LaunchFgDir(const LaunchConfig *cfg, wchar_t *out, int n) { SiblingOfDlss(c
 
 /* ---------------------------------------------------------------- path validation */
 /* What a game folder holds (GameInfo). GAME_PARAM and GAME_CODE: UFC 6 as far as we can tell */
-enum { GAME_UNKNOWN, GAME_PARAM, GAME_CODE, GAME_OTHER };
+enum { GAME_UNKNOWN, GAME_PARAM, GAME_CODE, GAME_OTHER, GAME_ZAR };   /* GAME_ZAR: a .zar file, not looked into */
 static int GameInfo(const wchar_t *gameDir, wchar_t *title, int nt, wchar_t *ver, int nv);
 
 void LaunchValidatePaths(const int *v, const LaunchConfig *cfg, LaunchPathStatus *st)
@@ -837,6 +855,12 @@ void LaunchValidatePaths(const int *v, const LaunchConfig *cfg, LaunchPathStatus
     if (!cfg->gameDir[0]) {
         st->itemOk[LPATH_GAME] = 0;
         _snwprintf(st->itemMsg[LPATH_GAME], 160, L"Not chosen yet");
+    } else if (LaunchZarFile(cfg->gameDir) == 1) {   /* one packed file: the engine reads it in place */
+        st->itemOk[LPATH_GAME] = 1;
+        _snwprintf(st->itemMsg[LPATH_GAME], 160, L"Ready (.zar file, experimental)");
+    } else if (LaunchZarFile(cfg->gameDir) == -1) {
+        st->itemOk[LPATH_GAME] = 0;
+        _snwprintf(st->itemMsg[LPATH_GAME], 160, PathExists(cfg->gameDir) ? L"Not a .zar game file" : L"Game file not found");
     } else if (!DirExists(cfg->gameDir)) {
         st->itemOk[LPATH_GAME] = 0;
         _snwprintf(st->itemMsg[LPATH_GAME], 160, L"Game folder not found");
@@ -926,7 +950,8 @@ void LaunchValidatePaths(const int *v, const LaunchConfig *cfg, LaunchPathStatus
         else if (!st->itemOk[LPATH_GAME] && other[0])
             _snwprintf(st->summary, 260, L"The folder you chose is %s. Choose your UFC 6 folder (the one with eboot.bin).", other);
         else if (!st->itemOk[LPATH_GAME])
-            _snwprintf(st->summary, 260, cfg->gameDir[0] ? L"That folder has no eboot.bin. Choose your UFC 6 folder (the one with eboot.bin)."
+            _snwprintf(st->summary, 260, LaunchZarFile(cfg->gameDir) == -1 ? L"That .zar file is missing or is not a game archive. Choose your UFC 6 folder or .zar file again."
+                                         : cfg->gameDir[0] ? L"That folder has no eboot.bin. Choose your UFC 6 folder (the one with eboot.bin)."
                                                           : L"Choose your UFC 6 game folder (the one with eboot.bin) to play.");
         else if (!st->itemOk[LPATH_DLSS])
             _snwprintf(st->summary, 260, v[LO_PRO] == 2 ? L"PS5 Pro + FSR needs AMD's FSR files in the fsr folder beside the launcher. Extract the zip again or turn off PS5 Pro."
@@ -1402,7 +1427,9 @@ int LaunchStart(const int *v, const LaunchConfig *cfg, wchar_t *msg, int n)
     wchar_t shaderMap[MAX_PATH];
     JoinPath(shaderMap, MAX_PATH, cfg->runDir, L"shader_map.json");
     Env(L"KYTY_SHADER_MAP", PathExists(shaderMap) ? shaderMap : NULL);
-    Env(L"KYTY_SHADER_MAP_ROOT", cfg->gameDir[0] ? cfg->gameDir : NULL);   /* /app0 is not mounted yet at that point */
+    wchar_t mapRoot[MAX_PATH + 2];   /* /app0 is not mounted yet at that point. A .zar: its root is "file.zar!" */
+    _snwprintf(mapRoot, MAX_PATH + 2, LaunchZarFile(cfg->gameDir) == 1 ? L"%s!" : L"%s", cfg->gameDir); mapRoot[MAX_PATH + 1] = 0;
+    Env(L"KYTY_SHADER_MAP_ROOT", cfg->gameDir[0] ? mapRoot : NULL);
 
     /* 1.3.4: cheaper draws (cloud-46..49, replay +1.26 +-0.88 fps over 1.3.3), shorter waits when the game frees memory
        and other programs kept off the reserved cores (fight 20261212_214747: p95 -1.4 ms, 6 of 7 stretches) */
@@ -1668,6 +1695,9 @@ void LaunchCrashReason(const char *log, wchar_t *out, int cap)
         _snwprintf(out, cap, L"The graphics card's memory was full. Choose a lower quality or resolution, and close other games and browsers.");
     } else if (strstr(from, "ErrorDeviceLost")) {
         _snwprintf(out, cap, L"The graphics driver stopped answering. Update the driver and undo any overclock. If it keeps happening, please report it.");
+    } else if (strstr(log, "Archive does not contain eboot.bin")) {
+        _snwprintf(out, cap, L"This .zar file has no eboot.bin at its top. Pack the game's own folder (the one with eboot.bin), "
+                   L"not a folder around it, or choose the game folder instead.");
     } else if (strstr(from, "Failed to apply game cheat") || strstr(from, "Failed to apply pending game cheat")) {
         _snwprintf(out, cap, L"A cheat or patch does not fit your game version. Turn the cheats off and start again.");
     } else if ((died = DiedStarting(log)) == DIED_DLSS) {
@@ -1802,6 +1832,7 @@ static int GameInfo(const wchar_t *gameDir, wchar_t *title, int nt, wchar_t *ver
     wchar_t path[MAX_PATH]; Buf pj = { 0 }; int from = GAME_UNKNOWN;
     title[0] = ver[0] = 0;
     if (!gameDir[0]) return from;
+    if (LaunchZarFile(gameDir) == 1) return GAME_ZAR;   /* title and version are inside; the engine's log has them */
     JoinPath(path, MAX_PATH, gameDir, L"sce_sys\\param.json");
     if (ReadTrimmed(path, &pj, 65536, 0) && pj.p) {
         JsonStr(pj.p, "\"titleId\"", title, nt);
@@ -1929,6 +1960,7 @@ int LaunchMakeReport(const int *v, const LaunchConfig *cfg, const wchar_t *extra
     wchar_t gameVer[64], title[32];
     switch (GameInfo(cfg->gameDir, title, 32, gameVer, 64)) {
     case GAME_UNKNOWN: lstrcpynW(gameVer, L"not found: no param.json, and eboot.bin is not a known UFC 6", 64); break;
+    case GAME_ZAR:     lstrcpynW(gameVer, L"in a .zar file (see the log for title and version)", 64); break;
     case GAME_CODE:    wcsncat(gameVer, L" (by eboot.bin, no param.json)", 63 - wcslen(gameVer)); break;
     default:           if (!gameVer[0]) lstrcpynW(gameVer, L"unknown", 64);
     }
@@ -2753,6 +2785,33 @@ int LaunchSelfTest(void)
         int ok = WriteFile(h, "abc", 3, &wrote, NULL) && LaunchFileSha256(h, hex) && !strcmp(hex, ABC);
         CloseHandle(h);
         if (!ok) return 9055;
+    }
+    {   /* the game as one .zar file: told apart by its name and its last eight bytes */
+        static const unsigned char END[8] = { 0x61, 0xbf, 0x3a, 0x01, 0x16, 0x9f, 0x52, 0xd6 };
+        wchar_t tmp[MAX_PATH], good[MAX_PATH], bad[MAX_PATH], gone[MAX_PATH], title[32], ver[32]; DWORD wrote;
+        GetTempPathW(MAX_PATH, tmp);
+        JoinPath(good, MAX_PATH, tmp, L"_ufc6-selftest-game.ZAR"); JoinPath(bad, MAX_PATH, tmp, L"_ufc6-selftest-bad.zar");
+        JoinPath(gone, MAX_PATH, tmp, L"_ufc6-selftest-gone.zar"); DeleteFileW(gone);
+        HANDLE h = CreateFileW(good, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL);
+        if (h == INVALID_HANDLE_VALUE) return 9103;
+        WriteFile(h, "packed game data", 16, &wrote, NULL); WriteFile(h, END, 8, &wrote, NULL); CloseHandle(h);
+        h = CreateFileW(bad, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL);
+        if (h == INVALID_HANDLE_VALUE) return 9103;
+        WriteFile(h, "a zip named zar", 15, &wrote, NULL); CloseHandle(h);
+        if (LaunchZarFile(good) != 1 || LaunchZarFile(bad) != -1 || LaunchZarFile(gone) != -1 || LaunchZarFile(tmp) != 0 ||
+            LaunchZarFile(L"") != 0 || LaunchZarFile(L".zar") != 0 || LaunchZarFile(L"C:\\Games\\UFC 6") != 0) return 9104;
+        if (GameInfo(good, title, 32, ver, 32) != GAME_ZAR || title[0] || ver[0] || LaunchGameInfoMissing(good)) return 9105;
+        LaunchConfig zc = { 0 }; LaunchPathStatus zs; int zv[NLOPTS] = { 0 };
+        lstrcpynW(zc.gameDir, good, MAX_PATH); LaunchValidatePaths(zv, &zc, &zs);
+        if (zs.itemOk[LPATH_GAME] != 1 || !wcsstr(zs.itemMsg[LPATH_GAME], L".zar")) return 9106;
+        lstrcpynW(zc.gameDir, bad, MAX_PATH); LaunchValidatePaths(zv, &zc, &zs);
+        if (zs.itemOk[LPATH_GAME] != 0 || wcscmp(zs.itemMsg[LPATH_GAME], L"Not a .zar game file")) return 9106;
+        lstrcpynW(zc.gameDir, gone, MAX_PATH); LaunchValidatePaths(zv, &zc, &zs);
+        if (zs.itemOk[LPATH_GAME] != 0 || wcscmp(zs.itemMsg[LPATH_GAME], L"Game file not found")) return 9106;
+        wchar_t w[240];
+        LaunchCrashReason("Archive does not contain eboot.bin: D:/games/ufc.zar\n", w, 240);
+        if (!wcsstr(w, L"no eboot.bin at its top") || wcslen(w) > 238) return 9107;
+        DeleteFileW(good); DeleteFileW(bad);
     }
     {   /* NVIDIA's files: what is asked for, and the unpack step with a stand-in for tar */
         LaunchPc rtx, amd; ZeroMemory(&rtx, sizeof rtx); ZeroMemory(&amd, sizeof amd);

@@ -594,7 +594,7 @@ add_executable(shader_precompile_record_tests EXCLUDE_FROM_ALL
 	"${KYTY_TESTS_DIR}/ShaderPrecompileRecordTests.cpp"
 	"${KYTY_SOURCE_DIR}/graphics/host_gpu/renderer/pipeline/shaderPrecompile.cpp"
 )
-target_link_libraries(shader_precompile_record_tests PRIVATE fmt::fmt xxhash)
+target_link_libraries(shader_precompile_record_tests PRIVATE common fmt::fmt xxhash)
 target_include_directories(shader_precompile_record_tests PRIVATE ${inc_headers})
 
 add_executable(lru_cache_tests EXCLUDE_FROM_ALL

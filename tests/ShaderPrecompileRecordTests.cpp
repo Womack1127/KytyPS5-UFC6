@@ -3,6 +3,7 @@
 // License: this file's own (GPL-2.0, see LICENSE). This notice has to stay.
 
 #include "graphics/host_gpu/renderer/pipeline/shaderPrecompile.h"
+#include "common/archive.h"
 
 #include <bit>
 #include <chrono>
@@ -11,6 +12,7 @@
 #include <filesystem>
 #include <fstream>
 #include <string>
+#include <vector>
 
 using namespace Libs::Graphics;
 using namespace Libs::Graphics::ShaderPrecompile;
@@ -354,7 +356,47 @@ void TestGenericBufferKeysRoundTrip() {
 
 } // namespace
 
+// The shipped shader map names code by file and offset in the player's game files. Those files are
+// read the same from a game folder and from a game archive (.zar), which the engine mounts in place.
+void TestMapBlobsFromFolderAndArchive() {
+  namespace fs = std::filesystem;
+  const auto root = fs::temp_directory_path() / "kyty_shader_map_archive_test";
+  fs::remove_all(root);
+  fs::create_directories(root / "game" / "data");
+  std::vector<uint8_t> file(4096);
+  for (size_t i = 0; i < file.size(); i++) file[i] = static_cast<uint8_t>(i * 7u + (i >> 8u));
+  {
+    std::ofstream out(root / "game" / "data" / "code.bin", std::ios::binary);
+    out.write(reinterpret_cast<const char *>(file.data()), static_cast<std::streamsize>(file.size()));
+  }
+  // One blob in two pieces, as the map stores code that the game keeps apart.
+  std::vector<uint8_t> blob(file.begin() + 512, file.begin() + 512 + 64);
+  blob.insert(blob.end(), file.begin() + 2048, file.begin() + 2048 + 32);
+  const auto digest = ShaderPrecompile::Digest128Hex(blob);
+  {
+    std::ofstream map(root / "map.json", std::ios::binary);
+    map << "{\"format_version\":1,\"journal_version\":" << ShaderPrecompile::JournalFormatVersion()
+        << ",\"blobs\":{\"" << digest << "\":{\"file\":\"data/code.bin\",\"size\":96,"
+        << "\"segments\":[[512,64],[2048,32]]},\"00000000000000000000000000000000\":{\"file\":"
+        << "\"data/code.bin\",\"size\":8,\"segments\":[[4092,8]]}},\"records\":[]}";
+  }
+  ShaderPrecompile::MapRebuildStats folder {};
+  (void)ShaderPrecompile::RebuildJournalFromMap(root / "map.json", root / "game", &folder);
+  Check(folder.total_blobs == 2 && folder.verified_blobs == 1 && folder.failed_blobs == 1,
+          "the shader map reads its blobs from a game folder");
+
+  const auto archive = root / "game.zar";
+  Check(Common::PackArchive(root / "game", archive, [](uint64_t, uint64_t) { return true; }),
+          "the test game packs into an archive");
+  ShaderPrecompile::MapRebuildStats packed {};
+  (void)ShaderPrecompile::RebuildJournalFromMap(root / "map.json", Common::MakeArchivePath(archive), &packed);
+  Check(packed.total_blobs == 2 && packed.verified_blobs == 1 && packed.failed_blobs == 1,
+          "the shader map reads its blobs from a game archive");
+  fs::remove_all(root);
+}
+
 int main() {
+  TestMapBlobsFromFolderAndArchive();
   TestAllStagesRoundTrip();
   TestRuntimeInputsDoNotChangeRecords();
   TestInvalidRecords();

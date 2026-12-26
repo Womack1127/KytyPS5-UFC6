@@ -232,6 +232,9 @@ void LaunchRestoreAllDefaults(int *v, LaunchConfig *cfg, int save);
 
 /* The game's own version ("01.006.000", sce_sys\\param.json, else by the code in eboot.bin), "" when it cannot be read; old = before 01.006, which
    the game patches are made for (on older versions the engine leaves out the ones that do not fit). */
+/* The game as one packed .zar file (a ZArchive) instead of a folder: 0 = not named .zar, 1 = a .zar file,
+   -1 = named .zar but missing or not a ZArchive. gameDir holds the file's path then. */
+int  LaunchZarFile(const wchar_t *path);
 void LaunchGameVersion(const wchar_t *gameDir, wchar_t *ver, int n);
 int  LaunchGameVersionOld(const wchar_t *ver);
 int  LaunchGameInfoMissing(const wchar_t *gameDir);   /* no readable sce_sys\\param.json (GitHub #13, #14, #36, #38): 1 = but UFC 6

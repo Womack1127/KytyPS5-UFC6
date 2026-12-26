@@ -292,7 +292,7 @@ enum {
     H_COLOR_SWATCH, H_COLOR_PICK, H_NAME_BOX,
     H_BROWSE_PATH, H_DETECT_PATHS, H_ADV_TOGGLE,
     H_X20_TEST, H_X20_LOG, H_DLSS_DOWNLOAD, H_UPDATE, H_CHEATS_FOLDER, H_REPORT, H_AUTO, H_PTG_LOBBY, H_PTG_SOURCE,
-    H_NVFG_SL, H_NVFG_UNLOCK, H_NVFG_DIR, H_NVFG_GET
+    H_NVFG_SL, H_NVFG_UNLOCK, H_NVFG_DIR, H_NVFG_GET, H_BROWSE_ZAR
 };
 static int g_cheatsOpen = 0;   /* the sidebar's Cheats folder starts closed */
 
@@ -956,9 +956,11 @@ static void PageSettings(int x, int y0, int w)
             BadgeL(x + S(16) + nw + S(10), ly + S(14), g_pstat.itemMsg[i], sc);
             /* No nvngx_dlss.dll: offer NVIDIA's own copy (github.com/NVIDIA/DLSS) into a dlss folder beside the launcher. */
             int dlBtn = i == LPATH_DLSS && st == 0 && g_lv[LO_PRO] == 1 && !g_demo;
-            int dlW = S(150);
+            int zarBtn = i == LPATH_GAME;   /* the game as one packed .zar file instead of a folder (experimental) */
+            int dlW = zarBtn ? S(104) : S(150);
             wchar_t busy[32];
-            Text(F_SMALL, TXT2, x + S(16), ly + S(38), w - S(136) - (dlBtn ? dlW + S(8) : 0), S(22), pvals[i][0] ? pvals[i] : L"(not set)", 0);
+            Text(F_SMALL, TXT2, x + S(16), ly + S(38), w - S(136) - (dlBtn || zarBtn ? dlW + S(8) : 0), S(22), pvals[i][0] ? pvals[i] : L"(not set)", 0);
+            if (zarBtn) Button(x + w - S(108) - S(8) - dlW, ly + S(20), dlW, S(30), L".zar file...", 1, H_BROWSE_ZAR, 0);
             if (dlBtn)
                 Button(x + w - S(108) - S(8) - dlW, ly + S(20), dlW, S(30), g_dlssBusy ? NvBusyText(busy, 32) : L"Download (NVIDIA)",
                        3, H_DLSS_DOWNLOAD, 0, 0, g_dlssBusy);
@@ -1387,6 +1389,34 @@ static int PickFolder(HWND owner, const wchar_t *title, wchar_t *out, int cap)
     dlg->GetOptions(&opts);
     dlg->SetOptions(opts | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST);
     dlg->SetTitle(title);
+    int ok = 0;
+    if (SUCCEEDED(dlg->Show(owner))) {
+        IShellItem *it = NULL;
+        if (SUCCEEDED(dlg->GetResult(&it))) {
+            PWSTR p = NULL;
+            if (SUCCEEDED(it->GetDisplayName(SIGDN_FILESYSPATH, &p))) {
+                lstrcpynW(out, p, cap);
+                CoTaskMemFree(p);
+                ok = 1;
+            }
+            it->Release();
+        }
+    }
+    dlg->Release();
+    return ok;
+}
+
+/* The game as one packed file: picks a .zar (see LaunchZarFile) */
+static int PickZarFile(HWND owner, wchar_t *out, int cap)
+{
+    static const COMDLG_FILTERSPEC TYPES[1] = { { L"Packed game (*.zar)", L"*.zar" } };
+    IFileOpenDialog *dlg = NULL;
+    if (FAILED(CoCreateInstance(CLSID_FileOpenDialog, NULL, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&dlg)))) return 0;
+    DWORD opts = 0;
+    dlg->GetOptions(&opts);
+    dlg->SetOptions(opts | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST | FOS_FILEMUSTEXIST);
+    dlg->SetFileTypes(1, TYPES);
+    dlg->SetTitle(L"Select UFC 6 Game File (.zar)");
     int ok = 0;
     if (SUCCEEDED(dlg->Show(owner))) {
         IShellItem *it = NULL;
@@ -2253,6 +2283,15 @@ static void Click(const Hot &h, int x)
         g_editName = 1;
         lstrcpynW(g_nameBuf, g_cfg.userName, 32);
         break;
+    case H_BROWSE_ZAR: {
+        wchar_t picked[MAX_PATH];
+        if (PickZarFile(g_wnd, picked, MAX_PATH)) {
+            lstrcpynW(g_cfg.gameDir, picked, MAX_PATH);
+            if (!g_demo) LaunchSavePath(LPATH_GAME, picked);
+            RefreshPaths();
+        }
+        break;
+    }
     case H_BROWSE_PATH: {
         static const wchar_t *TITLES[NLPATHS] = {
             L"Select Emulator Run Folder", L"Select UFC 6 Game Folder",

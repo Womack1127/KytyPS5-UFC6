@@ -31,6 +31,9 @@ HOW TO PLAY
 1. Extract this whole folder anywhere (keep the files together).
 2. Double-click UFC6-Launcher.exe
 3. First time only: click CHOOSE GAME and pick your UFC 6 folder (the one that has eboot.bin).
+   Experimental: if your game is one packed .zar file (ZArchive) instead of a folder, choose it under
+   Settings > Advanced > ".zar file...". The game then runs straight from that file, without unpacking it.
+   Nobody has played UFC 6 this way yet, so please tell us how it goes.
 4. Click PLAY.
 
 You need your own legally dumped copy of UFC 6 (PPSA23566, version 01.006.000). No game files are included.

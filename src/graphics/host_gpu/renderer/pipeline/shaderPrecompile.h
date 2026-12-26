@@ -75,6 +75,9 @@ struct MapRebuildStats {
 // Deterministic 128-bit hex digest matching tools/shader-map/build_map.py:blob_digest128.
 [[nodiscard]] std::string Digest128Hex(std::span<const uint8_t> data);
 
+// The journal version a shader_map.json has to name (its "journal_version").
+[[nodiscard]] uint32_t JournalFormatVersion();
+
 // Rebuilds v10 PermutationRecords from a code-free shader_map.json and the user's own game
 // files under `game_root`, verifying every 128-bit blob digest before use.
 std::vector<PermutationRecord> RebuildJournalFromMap(const std::filesystem::path& map_path,

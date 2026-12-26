@@ -4,6 +4,8 @@
 
 #include "graphics/host_gpu/renderer/pipeline/shaderPrecompile.h"
 
+#include "common/file.h"
+
 #include <algorithm>
 #include <array>
 #include <bit>
@@ -501,6 +503,10 @@ void Journal::Close() {
 	}
 }
 
+uint32_t JournalFormatVersion() {
+	return FormatVersion;
+}
+
 std::string Digest128Hex(std::span<const uint8_t> data) {
 	uint64_t h1 = 0xCBF29CE484222325ull;
 	uint64_t h2 = 0x9E3779B97F4A7C15ull ^ static_cast<uint64_t>(data.size());
@@ -786,7 +792,8 @@ std::vector<PermutationRecord> RebuildJournalFromMap(const std::filesystem::path
 	// Read and digest-verify every unique blob once from the user's own game files.
 	std::unordered_map<std::string, std::vector<uint8_t>> verified;
 	verified.reserve(blob_locs.size());
-	std::unordered_map<std::string, std::ifstream> open_files;
+	// Through Common::File, which also reads members of a game archive (game_root "game.zar!").
+	std::unordered_map<std::string, Common::File> open_files;
 	for (const auto& [digest, loc]: blob_locs) {
 		if (loc.size == 0 || (loc.size % 4u) != 0 || loc.size > uint64_t {MaxCodeWords} * 4u ||
 		    loc.segments.empty() || !IsSafeRelativePath(loc.file)) {
@@ -794,13 +801,14 @@ std::vector<PermutationRecord> RebuildJournalFromMap(const std::filesystem::path
 			continue;
 		}
 		auto& f = open_files[loc.file];
-		if (!f.is_open()) {
-			f.open(game_root / std::filesystem::path(loc.file), std::ios::binary);
+		if (f.IsInvalid()) {
+			f.Open(game_root / std::filesystem::path(loc.file), Common::File::Mode::Read);
 		}
-		if (!f.is_open()) {
+		if (f.IsInvalid()) {
 			++local_stats.failed_blobs;
 			continue;
 		}
+		const auto file_size = f.Size();
 		std::vector<uint8_t> buf;
 		buf.reserve(static_cast<size_t>(loc.size));
 		bool seg_ok = true;
@@ -808,10 +816,10 @@ std::vector<PermutationRecord> RebuildJournalFromMap(const std::filesystem::path
 			if (len == 0 || buf.size() + len > loc.size) { seg_ok = false; break; }
 			const size_t prev = buf.size();
 			buf.resize(prev + static_cast<size_t>(len));
-			f.clear();
-			f.seekg(static_cast<std::streamoff>(off), std::ios::beg);
-			f.read(reinterpret_cast<char*>(buf.data() + prev), static_cast<std::streamsize>(len));
-			if (!f || static_cast<uint64_t>(f.gcount()) != len) { seg_ok = false; break; }
+			uint32_t got = 0;
+			if (off > file_size || len > file_size - off || !f.Seek(off)) { seg_ok = false; break; }
+			f.Read(buf.data() + prev, static_cast<uint32_t>(len), &got);
+			if (got != len) { seg_ok = false; break; }
 		}
 		if (!seg_ok || buf.size() != loc.size || Digest128Hex(buf) != digest) {
 			++local_stats.failed_blobs;
