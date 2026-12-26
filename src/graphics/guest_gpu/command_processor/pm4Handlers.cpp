@@ -2430,6 +2430,7 @@ KYTY_CP_OP_PARSER(CpOpMarker) {
 		case 0x4: cp.SetUserDataMarker(HW::UserSgprType::Vsharp); break;
 		case 0xd: cp.SetUserDataMarker(HW::UserSgprType::Region); break;
 		case 0x777: {
+			MeetsRun(cp, buffer - 1, dw);
 			cp.Flip();
 			break;
 		}
@@ -2437,6 +2438,7 @@ KYTY_CP_OP_PARSER(CpOpMarker) {
 			auto* addr =
 			    reinterpret_cast<void*>(buffer[1] | (static_cast<uint64_t>(buffer[2]) << 32u));
 			uint32_t value = buffer[3];
+			MeetsRun(cp, buffer - 1, dw);
 			cp.Flip(addr, value);
 			break;
 		}
@@ -2446,6 +2448,7 @@ KYTY_CP_OP_PARSER(CpOpMarker) {
 			uint32_t value          = buffer[3];
 			uint32_t eop_event_type = buffer[4];
 			uint32_t cache_action   = buffer[5];
+			MeetsRun(cp, buffer - 1, dw);
 			cp.FlipWithInterrupt(eop_event_type, cache_action, addr, value);
 			break;
 		}
@@ -2453,6 +2456,7 @@ KYTY_CP_OP_PARSER(CpOpMarker) {
 			// PORTHEON 7.1: an unknown marker id is skipped, as real hardware skips a NOP's payload. It
 			// ended the session after up to an hour (ids 0x10, 0x11 and 0x1e8 in players' logs of
 			// 2026-11-10..14, on every card). Printed once per id.
+			MeetsRun(cp, buffer - 1, dw);
 			static std::array<std::atomic<uint64_t>, 64> seen {};
 			const uint64_t bit = uint64_t {1} << (id & 63u);
 			if ((seen[(id >> 6u) & 63u].fetch_or(bit, std::memory_order_relaxed) & bit) == 0) {

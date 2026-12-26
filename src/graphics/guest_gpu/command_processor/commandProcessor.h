@@ -214,6 +214,8 @@ public:
 	[[nodiscard]] uint64_t GetSubmitId() const { return m_submit_id; }
 	void                   SetSubmitId(uint64_t submit_id) { m_submit_id = submit_id; }
 	[[nodiscard]] bool     IsAsyncComputeQueue() const { return m_interrupt_event_id >= 0x20; }
+	// Null for every processor but the graphics queue's own.
+	[[nodiscard]] DrawForker* GetForker() const noexcept { return m_forker.get(); }
 	// Process is about to run the constant engine's stream (no draws to speculate) or not.
 	void SetConstantStream(bool constant) { m_constant_stream = constant; }
 	void SetSplitWorker(CmdSplitWorker* worker) noexcept { m_split_worker = worker; }

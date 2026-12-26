@@ -777,6 +777,10 @@ def parse_log(
         for line_no, raw_line in enumerate(fh, start=1):
             line = raw_line.rstrip("\r\n")
 
+            # Of another thread than the blocks below, so they can stand inside one (forkread.py reads them).
+            if line.startswith(("fork-draws", "fork-runs:")):
+                continue
+
             # --- Crash block state machine ---
             if expecting_build_line:
                 pending_build = line.strip()

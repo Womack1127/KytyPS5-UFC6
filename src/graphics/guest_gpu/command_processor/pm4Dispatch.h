@@ -40,6 +40,9 @@ extern const std::array<cp_op_parser_func_t, Pm4::R_NUM>   g_cp_op_custom_func;
 // in `pairs` without exiting (the draw speculation walk replays them on a copy).
 bool IndirectRegistersKnown(uint32_t opcode, std::span<const uint32_t> pairs);
 
+// In front of a packet that ends a run of draws (see EndsRun in pm4Dispatch.cpp).
+void MeetsRun(CommandProcessor& cp, const uint32_t* packet, uint32_t remaining);
+
 void GraphicsInitJmpTables();
 void GraphicsInitJmpTablesCxIndirect();
 void GraphicsInitJmpTablesShIndirect();

@@ -138,6 +138,7 @@ struct SpeculatedDraw {
 	bool     reads_current = false, global_reads_current = false;
 };
 inline thread_local SpeculatedDraw* t_speculated_draw = nullptr;
+static std::atomic<uint64_t>        g_game_frames {0};
 static void                         StartThreadSampler(const char*) {}
 static void                         LogThreadStacks(const char*) {}
 static void                         ReserveCoreForCurrentThread(const char*, const char*) {}

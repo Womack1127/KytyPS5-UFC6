@@ -790,6 +790,22 @@ set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${KYTY_LOCK_DIET_
 add_executable(lock_diet_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/LockDietTests.cpp")
 target_link_libraries(lock_diet_tests common fmt::fmt)
 target_include_directories(lock_diet_tests PRIVATE "${KYTY_LOCK_DIET_DIR}" ${inc_headers})
+add_executable(fork_runs_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/ForkRunsTests.cpp")
+target_include_directories(fork_runs_tests PRIVATE ${inc_headers})
+# Runs drawForker.cpp and functions cut out of the engine's files on each build, with stubs for the renderer around them.
+# (A function that is not found there leaves an #error in the cut file: only this test stops.)
+set(fork_hooks_cut "${CMAKE_CURRENT_BINARY_DIR}/fork_hooks/fork_hooks_cut.inc")
+add_custom_command(OUTPUT "${fork_hooks_cut}"
+	COMMAND ${CMAKE_COMMAND} "-DSOURCE=${KYTY_SOURCE_DIR}" "-DOUT=${fork_hooks_cut}" -P "${KYTY_TESTS_DIR}/forkHooks/cut.cmake"
+	DEPENDS "${KYTY_TESTS_DIR}/forkHooks/cut.cmake" "${KYTY_SOURCE_DIR}/graphics/guest_gpu/graphicsRun.cpp"
+		"${KYTY_SOURCE_DIR}/graphics/guest_gpu/command_processor/pm4Handlers.cpp"
+		"${KYTY_SOURCE_DIR}/graphics/guest_gpu/command_processor/pm4Dispatch.cpp"
+	VERBATIM)
+add_executable(fork_hooks_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/ForkHooksTests.cpp" "${fork_hooks_cut}")
+target_include_directories(fork_hooks_tests BEFORE PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/fork_hooks"
+	"${KYTY_TESTS_DIR}/forkHooks" "${KYTY_TESTS_DIR}/forkHooks/stubs" ${inc_headers})
+target_link_libraries(fork_hooks_tests Threads::Threads)
+add_custom_target(fork_hooks_more_tests DEPENDS fork_hooks_tests) # (The same program, other arguments: see add_test.)
 
 add_executable(host_launcher_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/HostLauncherTests.cpp")
 target_link_libraries(host_launcher_tests common fmt::fmt)
@@ -889,6 +905,9 @@ if(BUILD_TESTING)
 	add_test(NAME fork_worker COMMAND $<TARGET_FILE:fork_worker_tests>)
 	add_test(NAME fork_repeat COMMAND $<TARGET_FILE:fork_repeat_tests>)
 	add_test(NAME lock_diet COMMAND $<TARGET_FILE:lock_diet_tests>)
+	add_test(NAME fork_runs COMMAND $<TARGET_FILE:fork_runs_tests>)
+	add_test(NAME fork_hooks COMMAND $<TARGET_FILE:fork_hooks_tests>)
+	add_test(NAME fork_hooks_more COMMAND $<TARGET_FILE:fork_hooks_tests> 3 100 3)
 	add_test(NAME host_launcher COMMAND $<TARGET_FILE:host_launcher_tests>)
 	add_test(NAME audio_out2_port COMMAND $<TARGET_FILE:audio_out2_port_tests>)
 	add_test(NAME audio_diag COMMAND $<TARGET_FILE:audio_diag_tests>)
@@ -994,6 +1013,8 @@ if(BUILD_TESTING)
 		fork_worker_tests
 		fork_repeat_tests
 		lock_diet_tests
+		fork_runs_tests
+		fork_hooks_tests
 		host_launcher_tests
 		sync_on_address_tests
 		shader_recompiler_compute_tests

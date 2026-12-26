@@ -5,6 +5,7 @@
 #define GRAPHICS_GUEST_GPU_COMMAND_PROCESSOR_DRAW_FORKER_H
 
 #include "common/common.h"
+#include "graphics/guest_gpu/command_processor/forkRuns.h"
 #include "graphics/guest_gpu/command_processor/forkWorkerGate.h"
 #include "graphics/host_gpu/renderer/forkJoin.h"
 #include "graphics/host_gpu/renderer/pipeline/drawSpeculation.h"
@@ -69,18 +70,44 @@ public:
 	void BeginLaneTail(CommandProcessor& processor);
 	void EndLaneTail(CommandProcessor& processor);
 
+	// The log's "fork-runs:" line (see ForkRuns): counters of the GPU thread's own, on by default, off with
+	// KYTY_FORK_RUNS=0. CountDraw stands behind each draw of a run. The other calls stand only where a packet can end
+	// a run: in the handler table (EndsRun, pm4Dispatch.cpp), so that packets which never do cost nothing.
+	void CountDraw() noexcept {
+		if (m_count_runs) {
+			m_runs.Draw();
+		}
+	}
+	// In front of a packet that ends a run, or can, and of a draw of a kind that runs are not made of.
+	void Meets(const uint32_t* packet, uint32_t remaining) noexcept {
+		if (m_runs.Open()) {
+			m_runs.Next(packet, remaining);
+		}
+	}
+	void MeetsOtherDraw(const uint32_t* packet, uint32_t remaining) noexcept {
+		Meets(packet, remaining);
+		if (const auto opcode = (packet[0] >> 8u) & 0xffu; m_count_runs && !ForkRuns::RunDraw(opcode)) {
+			m_runs.OtherDraw(opcode);
+		}
+	}
+	void BufferEnds(bool nested) noexcept {
+		if (m_runs.Open()) {
+			m_runs.BufferEnds(nested);
+		}
+	}
+	[[nodiscard]] bool RunOpen() const noexcept { return m_runs.Open(); }
+	void Tick();
+
 private:
-	enum class Kind : uint8_t { End, Skip, Register, RegisterIndirect, State, Draw };
-	struct Packet {
-		Kind     kind = Kind::End;
-		uint32_t dw   = 0;
-	};
-	[[nodiscard]] static Packet Classify(const uint32_t* packet, uint32_t remaining) noexcept;
-	struct Run {
-		uint32_t end   = 0; // Offset of the first packet that is not part of the run.
-		uint32_t draws = 0;
-	};
-	[[nodiscard]] static Run Scan(std::span<const uint32_t> commands, uint32_t offset) noexcept;
+	using Kind   = ForkRuns::Kind;
+	using Packet = ForkRuns::Packet;
+	using Run    = ForkRuns::Run;
+	[[nodiscard]] static Packet Classify(const uint32_t* packet, uint32_t remaining) noexcept {
+		return ForkRuns::Classify(packet, remaining);
+	}
+	[[nodiscard]] static Run Scan(std::span<const uint32_t> commands, uint32_t offset) noexcept {
+		return ForkRuns::Scan(commands, offset);
+	}
 	[[nodiscard]] static bool Concurrent();
 	[[nodiscard]] std::array<uint64_t, 5> Stamps() const;
 	struct Worker;
@@ -176,6 +203,12 @@ private:
 		std::chrono::steady_clock::time_point window = std::chrono::steady_clock::now();
 	};
 	Stats m_stats;
+
+	// "fork-runs:". GPU thread only; behind m_stats, so no line of it is one a worker writes.
+	const bool m_count_runs;
+	uint64_t   m_tick_frame = 0; // g_game_frames at the last Tick,
+	uint64_t   m_runs_frame = 0; // and at the start of the interval.
+	ForkRuns   m_runs;
 };
 
 } // namespace Libs::Graphics

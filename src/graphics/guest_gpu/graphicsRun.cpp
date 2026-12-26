@@ -945,6 +945,7 @@ void CommandProcessor::EndForkLane() {
 		std::span<const uint32_t> commands;
 		uint32_t&                 offset_dw;
 	} cursor {commands, offset_dw};
+	m_forker->CountDraw();
 	if (!(m_fork_lane_end == nullptr || m_forker->WouldScan(cursor.commands, cursor.offset_dw))) {
 		return;
 	}
@@ -2693,6 +2694,7 @@ void CommandProcessor::ProcessPm4(Pm4Execution& execution) {
 		m_forker->SetCommandsPending([gpu_state] {
 			return gpu_state->m_pending_commands.load(std::memory_order_acquire) != 0;
 		});
+		m_forker->Tick();
 	}
 	while (!execution.m_buffer_stack.empty()) {
 		if (m_fork_busy) [[unlikely]] {
@@ -2711,6 +2713,9 @@ void CommandProcessor::ProcessPm4(Pm4Execution& execution) {
 		auto& cursor = execution.m_buffer_stack.back();
 		EXIT_IF(cursor.offset_dw > cursor.commands.size());
 		if (cursor.offset_dw == cursor.commands.size()) {
+			if (m_forker != nullptr) {
+				m_forker->BufferEnds(execution.m_buffer_stack.size() > 1);
+			}
 			execution.m_buffer_stack.pop_back();
 			continue;
 		}
@@ -2827,6 +2832,9 @@ void CommandProcessor::ProcessPm4(Pm4Execution& execution) {
 				std::fflush(stdout);
 				counts = {};
 			}
+		}
+		if ((packet_header & 1u) != 0 && m_forker != nullptr) [[unlikely]] {
+			m_forker->Meets(packet, remaining_dw); // (Skipped or not, it ends a run.)
 		}
 		if ((packet_header & 1u) != 0 && ShouldSkipPredicatedPackets()) {
 			auto packet_dw = KYTY_PM4_LEN(packet_header);
@@ -2947,7 +2955,7 @@ void CommandProcessor::ProcessPm4(Pm4Execution& execution) {
 		cursor.offset_dw += packet_dw;
 		execution.m_made_progress = true;
 		// KYTY_FORK_DRAWS: the run of draws that follows this one may go to the fork worker.
-		if (m_forker != nullptr && (opcode == Pm4::IT_DRAW_INDEX_2 || opcode == Pm4::IT_DRAW_INDEX_OFFSET_2) &&
+		if (m_forker != nullptr && ForkRuns::RunDraw(opcode) &&
 		    execution.m_next_buffer.empty()) [[unlikely]] {
 			ForkAfterDraw(cursor.commands, cursor.offset_dw, speculated);
 		}

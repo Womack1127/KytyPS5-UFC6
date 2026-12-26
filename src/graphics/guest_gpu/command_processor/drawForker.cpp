@@ -58,9 +58,6 @@ uint32_t WorkerPercent() {
 	return value;
 }
 
-// The longest run handed over at once (the present thread waits for the render lock meanwhile).
-constexpr uint32_t MaxDraws = 256;
-
 } // namespace
 
 static DrawForker* g_forker = nullptr;
@@ -92,7 +89,8 @@ uint32_t DrawForker::WorkerCount() {
 }
 
 DrawForker::DrawForker(RenderContext& renderer, int interrupt_event_id)
-    : m_renderer(renderer), m_interrupt_event_id(interrupt_event_id) {
+    : m_renderer(renderer), m_interrupt_event_id(interrupt_event_id), m_count_runs(!EnvIs("KYTY_FORK_RUNS", "0")),
+      m_tick_frame(g_game_frames.load(std::memory_order_relaxed)), m_runs_frame(m_tick_frame), m_runs(MinDraws()) {
 	if (Enabled()) {
 		g_fork_on        = true;
 		g_fork_read_only = !EnvIs("KYTY_FORK_DRAWS", "1");
@@ -106,6 +104,10 @@ DrawForker::DrawForker(RenderContext& renderer, int interrupt_event_id)
 		}
 		if (m_count > 1) {
 			std::printf("fork-draws: workers=%u\n", m_count);
+		}
+		if (const char* more = KYTY_GETENV("KYTY_FORK_MORE_PACKETS"); more != nullptr) {
+			ForkRuns::s_more = static_cast<uint32_t>(std::strtoul(more, nullptr, 10)) & 3u;
+			std::printf("fork-draws: more packets in a run=%u\n", ForkRuns::s_more);
 		}
 		// KYTY_FORK_FEED=<1..2> (off by default): the worker takes its draws' shader resources from
 		// speculation workers of its own, as the GPU thread does, and no longer prepares them itself.
@@ -144,87 +146,6 @@ DrawForker::~DrawForker() {
 	}
 }
 
-// As ProcessPm4 and the handlers treat the packets. Whatever is not listed ends a run.
-DrawForker::Packet DrawForker::Classify(const uint32_t* packet, uint32_t remaining) noexcept {
-	const auto header = packet[0];
-	if (header == 0x80000000u || Pm4::PacketSizeDw(header) == 1u) {
-		return {Kind::Skip, 1};
-	}
-	const auto dw = KYTY_PM4_LEN(header);
-	// Predicated packets may be skipped; other packet types and broken lengths are not ours.
-	if ((header >> 30u) != 3u || remaining < 2 || dw > remaining || (header & 1u) != 0) {
-		return {};
-	}
-	switch ((header >> 8u) & 0xffu) {
-		case Pm4::IT_SET_CONTEXT_REG:
-		case Pm4::IT_SET_SH_REG:
-		case Pm4::IT_SET_UCONFIG_REG:
-		case Pm4::IT_SET_UCONFIG_REG_INDEX: return {Kind::Register, dw};
-		case Pm4::IT_SET_CONTEXT_REG_INDIRECT:
-		case Pm4::IT_SET_SH_REG_INDIRECT:
-		case Pm4::IT_SET_UCONFIG_REG_INDIRECT: return dw == 5u ? Packet {Kind::RegisterIndirect, dw} : Packet {};
-		case Pm4::IT_INDEX_TYPE: return header == 0xC0002A00u ? Packet {Kind::State, dw} : Packet {};
-		case Pm4::IT_INDEX_BUFFER_SIZE: return header == 0xc0001300u ? Packet {Kind::State, dw} : Packet {};
-		case Pm4::IT_INDEX_BASE: return header == 0xc0012600u ? Packet {Kind::State, dw} : Packet {};
-		case Pm4::IT_NUM_INSTANCES: return header == 0xc0002f00u ? Packet {Kind::State, dw} : Packet {};
-		case Pm4::IT_NOP: {
-			const auto r = KYTY_PM4_R(header);
-			if (r == Pm4::R_ZERO) {
-				if ((packet[1] & 0xffff0000u) != 0x68750000u) {
-					return {Kind::Skip, dw};
-				}
-				// User data markers (see CpOpMarker); the flip markers end a run.
-				const auto id = packet[1] & 0xfffu;
-				return id == 0x4u || id == 0xdu ? Packet {Kind::State, dw}
-				       : id == 0x0u             ? Packet {Kind::Skip, dw}
-				                                : Packet {};
-			}
-			// Debug markers, and ACQUIRE_MEM, which only ends a compute chain (none is open
-			// between two draws of a pass).
-			if (r == Pm4::R_PUSH_MARKER || r == Pm4::R_POP_MARKER ||
-			    (r == Pm4::R_ACQUIRE_MEM && (header == 0xC0055800u || header == 0xc0061050u))) {
-				return {Kind::Skip, dw};
-			}
-			return {};
-		}
-		case Pm4::IT_EVENT_WRITE:
-			// The event types TriggerEvent ignores (it only ends a compute chain for them).
-			switch (packet[1] & 0x3fu) {
-				case 0x0d:
-				case 0x0e:
-				case 0x12:
-				case 0x17:
-				case 0x18:
-				case 0x19:
-				case 0x1a:
-				case 0x1b:
-				case 0x38:
-				case 0x3a: return {Kind::Skip, dw};
-				default: return {};
-			}
-		case Pm4::IT_DRAW_INDEX_2:
-			return header == 0xc0073a00u || header == 0xc0042700u ? Packet {Kind::Draw, dw} : Packet {};
-		case Pm4::IT_DRAW_INDEX_OFFSET_2: return {Kind::Draw, dw};
-		default: return {};
-	}
-}
-
-DrawForker::Run DrawForker::Scan(std::span<const uint32_t> commands, uint32_t offset) noexcept {
-	Run        run;
-	const auto total = static_cast<uint32_t>(commands.size());
-	while (offset < total && run.draws < MaxDraws) {
-		const auto packet = Classify(commands.data() + offset, total - offset);
-		if (packet.kind == Kind::End) {
-			run.end = offset;
-			return run;
-		}
-		run.draws += packet.kind == Kind::Draw ? 1u : 0u;
-		offset += packet.dw;
-	}
-	run.end = offset;
-	return run;
-}
-
 void DrawForker::PrintStats() {
 	const auto now = std::chrono::steady_clock::now();
 	if (now - m_stats.window < std::chrono::seconds(5)) {
@@ -250,9 +171,34 @@ void DrawForker::PrintStats() {
 		}
 		std::printf("\n");
 	}
+	if (m_count_runs) {
+		const auto frames = g_game_frames.load(std::memory_order_relaxed);
+		const auto line   = ForkRuns::Line(
+            m_runs.Get(),
+            {.seconds = std::chrono::duration<double>(now - s.window).count(),
+		       .frames  = frames - m_runs_frame,
+		       .thrown  = s.discarded_draws,
+		       .skips   = s.forks == 0 ? std::span<const std::pair<const char*, uint64_t>>(s.skips)
+		                               : std::span<const std::pair<const char*, uint64_t>>()},
+            MinDraws());
+		// Alone in the file's buffer, so that it goes out as one write (stderr shares the log and is not buffered).
+		std::fflush(stdout);
+		std::fwrite(line.data(), 1, line.size(), stdout);
+		m_runs_frame = frames;
+		m_runs.Reset();
+	}
 	std::fflush(stdout);
 	s        = {};
 	s.window = now;
+}
+
+// GPU thread, at the start of each piece of a submission: the interval also ends when nothing is forked.
+void DrawForker::Tick() {
+	const auto frames = g_game_frames.load(std::memory_order_relaxed);
+	if (m_count_runs && frames != m_tick_frame) {
+		m_tick_frame = frames;
+		PrintStats();
+	}
 }
 
 uint32_t DrawForker::MaybeFork(CommandProcessor& processor, std::span<const uint32_t> commands,
@@ -274,6 +220,9 @@ uint32_t DrawForker::MaybeFork(CommandProcessor& processor, std::span<const uint
 	const auto run = Scan(commands, offset);
 	m_scanned_data = commands.data();
 	m_scanned_end  = run.end;
+	if (m_count_runs) {
+		m_runs.Looked(run.draws, ForkRuns::Share(run.draws, MinDraws(), WorkerPercent(), m_count, Concurrent()));
+	}
 	auto& scheduler = m_renderer.GetCommandScheduler();
 	if (!Enabled()) {
 		return offset;
@@ -643,6 +592,9 @@ uint32_t DrawForker::Finish(CommandProcessor& processor, uint32_t run_end, uint3
 	const auto        m_stop    = m_workers[last].stop;
 	const auto        m_draws_done  = m_workers[last].draws_done;
 	const char* const m_stop_reason = cut_reason != nullptr ? cut_reason : m_workers[last].stop_reason;
+	if (m_count_runs) {
+		m_runs.Joined(m_joined);
+	}
 
 	// The worker's registers are the GPU thread's now.
 	processor.m_ctx                          = shadow.m_ctx;

@@ -1,0 +1,65 @@
+Interval 1 (text line 6)
+  5.0 s, 57.0 fps, 4135 draws a frame
+  Draws done by the extra threads:             18.7 %
+  At the very most, by the runs' length alone: 21.0 %  (pass changes, drops, a waiting picture: not taken off)
+  Draws in runs long enough to share:          43.6 %
+  In other runs of 25 or more:                  0.1 %  (no look found enough draws ahead; the line does not say why)
+  Done by them, thrown away and done again:     0.4 %  (not in the first line)
+  Draws of a kind that is never shared out:     1.2 %  (draw-multi-instanced 6899, draw-auto 6843)
+  Runs by length, and their share of the draws: 1: 14433 (1.2 %), 2-7: 86365 (33.0 %), 8-23: 29086 (21.0 %), 24-31: 476 (1.1 %), 32-63: 2236 (9.0 %), 64+: 4204 (33.5 %)
+  What cuts runs short, the worst first (only the first thing behind each run is known):
+    dispatch: a compute dispatch; ended 54852 runs, 239790 draws (20.3 %) sit in the short ones
+    cs-flush: a wait for compute work (event 07); ended 47603 runs, 237795 draws (20.2 %) sit in the short ones
+    ps-flush: a wait for pixel work (event 10); ended 13877 runs, 69725 draws (5.9 %) sit in the short ones
+Interval 2 (text line 10)
+  5.0 s, 57.0 fps, 2454 draws a frame
+  Draws done by the extra threads:              0.0 %
+  At the very most, by the runs' length alone:  0.0 %  (pass changes, drops, a waiting picture: not taken off)
+  Draws in runs long enough to share:           0.0 %
+  Draws of a kind that is never shared out:     2.0 %  (draw-multi-instanced 7008, draw-auto 6831)
+  Runs by length, and their share of the draws: 1: 15088 (2.2 %), 2-7: 90980 (58.5 %), 8-23: 30732 (37.3 %)
+  What cuts runs short, the worst first (only the first thing behind each run is known):
+    dispatch: a compute dispatch; ended 54600 runs, 273224 draws (39.1 %) sit in the short ones
+    cs-flush: a wait for compute work (event 07); ended 47708 runs, 239702 draws (34.3 %) sit in the short ones
+    ps-flush: a wait for pixel work (event 10); ended 13768 runs, 69081 draws (9.9 %) sit in the short ones
+  Nothing was shared out. Why, by looks at a run: short run 95000, no pass 4300
+Interval 3 (text line 11)
+  5.0 s, 57.0 fps, 4077 draws a frame
+  Draws done by the extra threads:              0.0 %
+  At the very most, by the runs' length alone: 20.7 %  (pass changes, drops, a waiting picture: not taken off)
+  Draws in runs long enough to share:          42.8 %
+  In other runs of 25 or more:                  0.1 %  (no look found enough draws ahead; the line does not say why)
+  Draws of a kind that is never shared out:     1.2 %  (draw-multi-instanced 6760, draw-auto 6704)
+  Runs by length, and their share of the draws: 1: 14424 (1.2 %), 2-7: 86925 (33.6 %), 8-23: 28799 (21.1 %), 24-31: 445 (1.1 %), 32-63: 2099 (8.6 %), 64+: 4108 (33.2 %)
+  What cuts runs short, the worst first (only the first thing behind each run is known):
+    cs-flush: a wait for compute work (event 07); ended 48200 runs, 240545 draws (20.7 %) sit in the short ones
+    dispatch: a compute dispatch; ended 54297 runs, 238262 draws (20.5 %) sit in the short ones
+    ps-flush: a wait for pixel work (event 10); ended 13861 runs, 69018 draws (5.9 %) sit in the short ones
+  Nothing was shared out. Why, by looks at a run: short run 95000, no pass 4300
+Text line 16: a fork-runs line that is not counted (cut off).
+Text line 18: a fork-runs line that is not counted (the numbers do not add up).
+
+All 3 intervals together
+  15.0 s, 57.0 fps, 3555 draws a frame
+  Draws done by the extra threads:              7.3 %
+  At the very most, by the runs' length alone: 16.1 %  (pass changes, drops, a waiting picture: not taken off)
+  Draws in runs long enough to share:          33.3 %
+  In other runs of 25 or more:                  0.1 %  (no look found enough draws ahead; the line does not say why)
+  Done by them, thrown away and done again:     0.1 %  (not in the first line)
+  Draws of a kind that is never shared out:     1.4 %  (draw-multi-instanced 20667, draw-auto 20378)
+  Runs by length, and their share of the draws: 1: 43945 (1.4 %), 2-7: 264270 (39.1 %), 8-23: 88617 (24.8 %), 24-31: 921 (0.8 %), 32-63: 4335 (6.8 %), 64+: 8312 (25.7 %)
+  What cuts runs short, the worst first (only the first thing behind each run is known):
+    dispatch: a compute dispatch; ended 163749 runs, 751276 draws (24.7 %) sit in the short ones
+    cs-flush: a wait for compute work (event 07); ended 143511 runs, 718042 draws (23.6 %) sit in the short ones
+    ps-flush: a wait for pixel work (event 10); ended 41506 runs, 207824 draws (6.8 %) sit in the short ones
+  In some intervals nothing was shared out. Why, by looks at a run: short run 190000, no pass 8600
+  (The intervals differ, 2454 to 4135 draws a frame: a menu may be among them. --min-draws N leaves
+  intervals with fewer than N out.)
+  (Taking one of these away makes runs longer only where nothing else that ends a run stands right behind it.)
+
+fork-draws lines: 1
+  Shared out 6100 times, 41 of them for nothing; 4411 draws thrown away (done again, already counted).
+  fed, left and taken-back count since the game started: one line alone says nothing about its interval.
+  Why they stopped early: image upload 310, view does not exist yet 49, worker waits 41
+
+Pasted twice, counted once: 1
