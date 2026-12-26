@@ -6,6 +6,7 @@
 #define EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_COMMANDSCHEDULER_H_
 
 #include "common/common.h"
+#include "common/tickQueue.h"
 #include "common/uniqueFunction.h"
 #include "graphics/host_gpu/renderer/commandHooks.h"
 #include "graphics/host_gpu/renderer/drainStats.h"
@@ -238,8 +239,8 @@ private:
 	void*                        m_pre_submit_context = nullptr;
 	CommandPool                  m_command_pool;
 	CommandBuffer                m_command;
-	std::queue<PendingOperation> m_pending_operations;
-	std::queue<PendingOperation> m_priority_operations;
+	Common::TickQueue<PendingOperation> m_pending_operations;
+	Common::TickQueue<PendingOperation> m_priority_operations;
 	std::mutex                   m_operation_mutex;
 	std::condition_variable      m_operation_available;
 	std::jthread                 m_priority_thread;

@@ -25,6 +25,7 @@
 #include "graphics/host_gpu/renderer/debug.h"
 #include "graphics/host_gpu/renderer/drainStats.h"
 #include "graphics/host_gpu/renderer/gpuZones.h"
+#include "graphics/host_gpu/renderer/hotPathLocks.h"
 #include "graphics/host_gpu/renderer/render.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
 #include "graphics/host_gpu/vulkanCommon.h"
@@ -4440,10 +4441,12 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainBuffer(uint64_t vaddr, uint64_t 
 		if (!(gpu_write_ready && gpu_mark_skip && !gpu_mark_verify)) {
 			InvalidateUploadShadow(vaddr, size);
 		}
+		GpuRangeCacheEntry* range_slot = nullptr; // The range's own entry of m_gpu_range_cache.
 		if (gpu_mark_skip || gpu_mark_verify) {
 			auto& slot =
 			    m_gpu_range_cache[((vaddr >> 4u) ^ (vaddr >> 16u) ^ (size >> 4u) ^ size) %
 			                      GpuRangeCacheSlots];
+			range_slot = &slot;
 			const bool same_range = slot.vaddr == vaddr && slot.size == size;
 			const bool range_hit  = same_range && slot.sub_gen == m_gpu_ranges_subtract_gen;
 			const bool no_hot_hit = same_range && slot.no_hot_gen == m_hot_pages_gen;
@@ -4460,6 +4463,7 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainBuffer(uint64_t vaddr, uint64_t 
 				}
 				if (!same_range) {
 					slot.no_hot_gen = 0;
+					slot.dcc_seen   = 0;
 				}
 				slot.vaddr   = vaddr;
 				slot.size    = size;
@@ -4499,7 +4503,12 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainBuffer(uint64_t vaddr, uint64_t 
 		if (DrainStats::Enabled()) {
 			DrainStats::NoteQueueWrite(vaddr, size);
 			DrainStats::RecordGpuWrite(vaddr, size);
-			if (m_texture_cache.IsKnownDccMetadata(vaddr, size)) {
+			// Mostly the same ranges, and known DCC metadata rarely grows: ask the texture cache (its lock
+			// and a search) only when either is new.
+			const auto known_dcc = [&] { return m_texture_cache.IsKnownDccMetadata(vaddr, size); };
+			if (range_slot != nullptr && !LockedHotPath()
+			        ? AnswerFor(m_texture_cache.DccMetadataGeneration(), range_slot->dcc_seen, known_dcc)
+			        : known_dcc()) {
 				DrainStats::Record(DrainStats::Kind::DccMetaWrite, size);
 			}
 		}

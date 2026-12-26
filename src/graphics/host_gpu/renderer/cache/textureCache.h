@@ -279,6 +279,10 @@ public:
 	[[nodiscard]] bool IsHtileMeta(uint64_t address);
 	// Drain statistics only: native DCC metadata ranges seen by image lookups.
 	[[nodiscard]] bool IsKnownDccMetadata(uint64_t address, uint64_t size);
+	// IsKnownDccMetadata's answers hold until this changes (never 0).
+	[[nodiscard]] uint64_t DccMetadataGeneration() const noexcept {
+		return m_dcc_metadata_generation.load(std::memory_order_acquire);
+	}
 	// A GPU write was recorded to guest memory. DCC slices checked on the GPU before it must be
 	// checked again.
 	void OnBufferGpuWrite(uint64_t address, uint64_t size);
@@ -599,6 +603,7 @@ private:
 	// IsDepthTargetCurrent).
 	std::atomic<uint64_t>                             m_surface_meta_generation {0};
 	RangeSet                                          m_dcc_metadata_seen;
+	std::atomic<uint64_t>                             m_dcc_metadata_generation {1}; // Changed under m_lock.
 	struct DccCheckedSlice {
 		uint64_t size      = 0;
 		uint32_t code_mask = 0;

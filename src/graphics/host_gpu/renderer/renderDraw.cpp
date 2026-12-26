@@ -29,6 +29,8 @@
 #include "graphics/host_gpu/renderer/depthRenderTarget.h"
 #include "graphics/host_gpu/handleRegistry.h"
 #include "graphics/host_gpu/renderer/gpuZones.h"
+#include "graphics/host_gpu/renderer/hotPathLocks.h"
+#include "graphics/host_gpu/renderer/hudDrawCounts.h"
 #include "graphics/host_gpu/renderer/image/textureCommon.h"
 #include "graphics/host_gpu/renderer/meshDispatch.h"
 #include "graphics/host_gpu/renderer/dispatchThreadGroups.h"
@@ -526,7 +528,8 @@ static void LogDrawInputState(const CommandBuffer& buffer, const RenderColorInfo
 // resolution picks.
 // The info display's counts (see HudStats): draws, and the viewport size drawn most often in the
 // last second that is not square (shadow maps are).
-static void HudCountDraw(float width, float height) {
+// HudCountDrawLocked: every drawing thread under one lock (KYTY_LOCKED_HOT_PATH=1).
+static void HudCountDrawLocked(float width, float height) {
 	static std::map<uint64_t, uint64_t> counts;
 	static uint64_t                     draws        = 0;
 	static auto                         window_start = std::chrono::steady_clock::now();
@@ -555,6 +558,38 @@ static void HudCountDraw(float width, float height) {
 	                             std::memory_order_relaxed);
 	counts.clear();
 	draws        = 0;
+	window_start = now;
+}
+
+static HudDrawCounts<ForkLanes> g_hud_draws;
+static void HudCountDraw(float width, float height) {
+	if (LockedHotPath()) [[unlikely]] {
+		HudCountDrawLocked(width, height);
+		return;
+	}
+	const auto w = static_cast<uint32_t>(std::lround(std::fabs(width)));
+	const auto h = static_cast<uint32_t>(std::lround(std::fabs(height)));
+	// KYTY_FORK_DRAWS: the fork workers count their draws here beside the GPU thread.
+	const uint32_t lane = ForkWorker() ? 1u + t_fork->index : 0u;
+	g_hud_draws.Count(lane, w >= 640 && h >= 360 && w != h ? uint64_t {w} << 32u | h : 0u);
+	if (lane != 0) {
+		return; // The GPU thread ends the second.
+	}
+	static auto     window_start = std::chrono::steady_clock::now();
+	static uint32_t calls        = 0;
+	if ((++calls & 15u) != 0) {
+		return; // The clock costs as much as the counting: once in 16 of its draws is soon enough.
+	}
+	const auto now = std::chrono::steady_clock::now();
+	if (now - window_start < std::chrono::seconds(1)) {
+		return;
+	}
+	const auto window = g_hud_draws.Take();
+	g_hud.render_size.store(window.size, std::memory_order_relaxed);
+	g_hud.draws_per_second.store(static_cast<uint64_t>(
+	                                 static_cast<double>(window.draws) /
+	                                 std::chrono::duration<double>(now - window_start).count()),
+	                             std::memory_order_relaxed);
 	window_start = now;
 }
 

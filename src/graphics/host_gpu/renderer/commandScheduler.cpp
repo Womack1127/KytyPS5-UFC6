@@ -19,6 +19,7 @@
 #include "graphics/host_gpu/renderer/debug.h"
 #include "graphics/host_gpu/renderer/drainStats.h"
 #include "graphics/host_gpu/renderer/gpuZones.h"
+#include "graphics/host_gpu/renderer/hotPathLocks.h"
 #include "graphics/host_gpu/vulkanCommon.h"
 
 #include <algorithm>
@@ -343,6 +344,10 @@ void CommandScheduler::PopPendingOperations(bool wait_for_priority) {
 		}
 	}
 	for (;;) {
+		// Mostly nothing is queued or its tick still runs: no lock for that answer.
+		if (!LockedHotPath() && !m_master.IsFree(m_pending_operations.FrontTick())) {
+			return;
+		}
 		PendingOperation operation;
 		{
 			std::lock_guard lock(m_operation_mutex);

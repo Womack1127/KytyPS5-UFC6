@@ -695,12 +695,14 @@ private:
 	std::array<DynamicReadSlot, 256> m_dynamic_read_slots {};
 	// KYTY_GPU_MARK_SKIP=1: direct-mapped cache of byte ranges already in m_gpu_modified_ranges
 	// (valid while m_gpu_ranges_subtract_gen is unchanged) and known not to overlap m_hot_pages
-	// (valid while m_hot_pages_gen is unchanged). Thread_Gpu only.
+	// (valid while m_hot_pages_gen is unchanged). Thread_Gpu only. dcc_seen: --drain-stats' last answer to
+	// "does the range hold known DCC metadata?" (AnswerFor with TextureCache::DccMetadataGeneration).
 	struct GpuRangeCacheEntry {
 		uint64_t vaddr      = 0;
 		uint64_t size       = 0;
 		uint64_t sub_gen    = 0;
 		uint64_t no_hot_gen = 0;
+		uint64_t dcc_seen   = 0;
 	};
 	static constexpr size_t                           GpuRangeCacheSlots = 1024;
 	std::array<GpuRangeCacheEntry, GpuRangeCacheSlots> m_gpu_range_cache {};

@@ -2820,8 +2820,8 @@ TextureCache::MaterializeColorClearNow(ImageId id, const ImageDesc& desc,
 			RebuildMetaBloom();
 			m_surface_meta_generation.fetch_add(1, std::memory_order_release);
 		}
-		if (DrainStats::Enabled() && range.Valid()) {
-			m_dcc_metadata_seen.Add(range.address, range.size);
+		if (DrainStats::Enabled() && range.Valid() && m_dcc_metadata_seen.Add(range.address, range.size)) {
+			m_dcc_metadata_generation.fetch_add(1, std::memory_order_release);
 		}
 		if (range.size == 0 || desc.info.resources.levels != 1) {
 			return ColorClearOutcome::NoSlices;

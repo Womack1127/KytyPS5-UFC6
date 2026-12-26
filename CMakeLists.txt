@@ -783,6 +783,14 @@ add_executable(fork_repeat_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/ForkRepeatT
 target_link_libraries(fork_repeat_tests common fmt::fmt)
 target_include_directories(fork_repeat_tests PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/fork_repeat" ${inc_headers})
 
+# lock_diet_tests compiles the functions it tests as they are in the engine's files (see lockDietSources.cmake).
+set(KYTY_LOCK_DIET_DIR "${CMAKE_CURRENT_BINARY_DIR}/lock_diet")
+include("${KYTY_TESTS_DIR}/lockDietSources.cmake")
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${KYTY_LOCK_DIET_SOURCES})
+add_executable(lock_diet_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/LockDietTests.cpp")
+target_link_libraries(lock_diet_tests common fmt::fmt)
+target_include_directories(lock_diet_tests PRIVATE "${KYTY_LOCK_DIET_DIR}" ${inc_headers})
+
 add_executable(host_launcher_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/HostLauncherTests.cpp")
 target_link_libraries(host_launcher_tests common fmt::fmt)
 target_include_directories(host_launcher_tests PRIVATE ${inc_headers})
@@ -880,6 +888,7 @@ if(BUILD_TESTING)
 	add_test(NAME game_patch COMMAND $<TARGET_FILE:game_patch_tests>)
 	add_test(NAME fork_worker COMMAND $<TARGET_FILE:fork_worker_tests>)
 	add_test(NAME fork_repeat COMMAND $<TARGET_FILE:fork_repeat_tests>)
+	add_test(NAME lock_diet COMMAND $<TARGET_FILE:lock_diet_tests>)
 	add_test(NAME host_launcher COMMAND $<TARGET_FILE:host_launcher_tests>)
 	add_test(NAME audio_out2_port COMMAND $<TARGET_FILE:audio_out2_port_tests>)
 	add_test(NAME audio_diag COMMAND $<TARGET_FILE:audio_diag_tests>)
@@ -984,6 +993,7 @@ if(BUILD_TESTING)
 		game_patch_tests
 		fork_worker_tests
 		fork_repeat_tests
+		lock_diet_tests
 		host_launcher_tests
 		sync_on_address_tests
 		shader_recompiler_compute_tests
