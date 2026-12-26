@@ -764,6 +764,25 @@ add_executable(fork_worker_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/ForkWorkerT
 target_link_libraries(fork_worker_tests common fmt::fmt)
 target_include_directories(fork_worker_tests PRIVATE ${inc_headers})
 
+# fork_repeat_tests compiles drawForker.cpp in, and the fork functions of graphicsRun.cpp as they are there.
+set(KYTY_GRAPHICS_RUN_CPP "${KYTY_SOURCE_DIR}/graphics/guest_gpu/graphicsRun.cpp")
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${KYTY_GRAPHICS_RUN_CPP}")
+file(READ "${KYTY_GRAPHICS_RUN_CPP}" kyty_fork_functions)
+string(FIND "${kyty_fork_functions}" "void CommandProcessor::JoinForkWindow(" kyty_fork_begin)
+string(FIND "${kyty_fork_functions}" "void CommandProcessor::RestartSpeculation(" kyty_fork_end)
+if(kyty_fork_begin EQUAL -1 OR NOT kyty_fork_end GREATER kyty_fork_begin)
+	# Only this test stops then (it is not part of a normal build); the engine still builds.
+	message(WARNING "fork_repeat_tests: the fork functions are not where they were in graphicsRun.cpp")
+	set(kyty_fork_functions "#error \"fork_repeat_tests: update the two function names in CMakeLists.txt\"\n")
+else()
+	math(EXPR kyty_fork_length "${kyty_fork_end} - ${kyty_fork_begin}")
+	string(SUBSTRING "${kyty_fork_functions}" ${kyty_fork_begin} ${kyty_fork_length} kyty_fork_functions)
+endif()
+file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/fork_repeat/fork_functions.inc" "${kyty_fork_functions}")
+add_executable(fork_repeat_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/ForkRepeatTests.cpp")
+target_link_libraries(fork_repeat_tests common fmt::fmt)
+target_include_directories(fork_repeat_tests PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/fork_repeat" ${inc_headers})
+
 add_executable(host_launcher_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/HostLauncherTests.cpp")
 target_link_libraries(host_launcher_tests common fmt::fmt)
 target_include_directories(host_launcher_tests PRIVATE ${inc_headers})
@@ -860,6 +879,7 @@ if(BUILD_TESTING)
 	add_test(NAME kernel_wait COMMAND $<TARGET_FILE:kernel_wait_tests>)
 	add_test(NAME game_patch COMMAND $<TARGET_FILE:game_patch_tests>)
 	add_test(NAME fork_worker COMMAND $<TARGET_FILE:fork_worker_tests>)
+	add_test(NAME fork_repeat COMMAND $<TARGET_FILE:fork_repeat_tests>)
 	add_test(NAME host_launcher COMMAND $<TARGET_FILE:host_launcher_tests>)
 	add_test(NAME audio_out2_port COMMAND $<TARGET_FILE:audio_out2_port_tests>)
 	add_test(NAME audio_diag COMMAND $<TARGET_FILE:audio_diag_tests>)
@@ -963,6 +983,7 @@ if(BUILD_TESTING)
 		kernel_wait_tests
 		game_patch_tests
 		fork_worker_tests
+		fork_repeat_tests
 		host_launcher_tests
 		sync_on_address_tests
 		shader_recompiler_compute_tests

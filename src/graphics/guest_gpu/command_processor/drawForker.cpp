@@ -570,6 +570,12 @@ uint32_t DrawForker::JoinWindow(CommandProcessor& processor, std::span<const uin
 	if (window.dirty == nullptr && !(commands.data() == window.data && offset == window.split)) {
 		window.dirty = "left the run";
 	}
+	if (const auto& first = m_workers[0]; window.dirty == nullptr && first.stop < window.split) {
+		// The first worker stopped while it walked this thread's own part of the run (a register table it
+		// cannot read, although this thread can). This thread is at the split: going on where the worker
+		// stopped would record its draws in between a second time. The registers here are its own.
+		window.dirty = first.stop_reason;
+	}
 	auto& scheduler = m_renderer.GetCommandScheduler();
 	if (window.dirty != nullptr) {
 		DropFork();
@@ -600,11 +606,15 @@ uint32_t DrawForker::Finish(CommandProcessor& processor, uint32_t run_end, uint3
 	}
 	// The workers' commands in the run's order. Behind a worker that stopped early nothing stands:
 	// the GPU thread goes on from there on that worker's lane.
-	uint32_t last = 0;
-	m_joined      = 0;
+	uint32_t    last       = 0;
+	const char* cut_reason = nullptr;
+	m_joined               = 0;
 	for (uint32_t w = 0; w < m_posted; w++) {
 		auto& worker = m_workers[w];
-		if (w > 0 && m_workers[w - 1u].stop < m_workers[w - 1u].job.end) {
+		// (A second worker that stopped before its own part has only the first one's draws in front of it: they
+		// are recorded already, and this thread goes on behind them.)
+		if (w > 0 && std::min(m_workers[w - 1u].stop, worker.stop) < m_workers[w - 1u].job.end) {
+			cut_reason = m_workers[w - 1u].stop < m_workers[w - 1u].job.end ? nullptr : worker.stop_reason;
 			Discard(worker);
 			m_stats.discards2++;
 			continue;
@@ -632,7 +642,7 @@ uint32_t DrawForker::Finish(CommandProcessor& processor, uint32_t run_end, uint3
 	auto&             shadow    = *m_workers[last].shadow;
 	const auto        m_stop    = m_workers[last].stop;
 	const auto        m_draws_done  = m_workers[last].draws_done;
-	const char* const m_stop_reason = m_workers[last].stop_reason;
+	const char* const m_stop_reason = cut_reason != nullptr ? cut_reason : m_workers[last].stop_reason;
 
 	// The worker's registers are the GPU thread's now.
 	processor.m_ctx                          = shadow.m_ctx;
@@ -748,7 +758,7 @@ void DrawForker::RunJob(Worker& worker) {
 		const auto  opcode    = (header >> 8u) & 0xffu;
 		const auto  kind      = Classify(packet, remaining);
 		if (kind.kind == Kind::End) {
-			m_stop_reason = "packet";
+			m_stop_reason = skip_draws != 0 ? "packet before its part" : "packet";
 			break;
 		}
 		if (kind.kind == Kind::Register || kind.kind == Kind::State) {
@@ -766,7 +776,9 @@ void DrawForker::RunJob(Worker& worker) {
 				const auto bytes = pairs.size() * sizeof(uint32_t);
 				if (address == 0 || !LibKernel::Memory::TryReadBacking(address, pairs.data(), bytes) ||
 				    m_lane.bail != nullptr || !IndirectRegistersKnown(opcode, pairs)) {
-					m_stop_reason = m_lane.bail != nullptr ? std::exchange(m_lane.bail, nullptr) : "register table";
+					m_stop_reason = m_lane.bail != nullptr ? std::exchange(m_lane.bail, nullptr)
+					                : skip_draws != 0      ? "register table before its part"
+					                                       : "register table";
 					break;
 				}
 				const auto                    copy = reinterpret_cast<uint64_t>(pairs.data());
