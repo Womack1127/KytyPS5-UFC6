@@ -147,7 +147,7 @@ jobs:
       TESTS: >-
         kernel_wait game_patch fork_worker host_launcher virtual_memory_allocation event_queue_lifetime sync_on_address memory_tracker page_manager
         image_page_table scalar_provenance shader_vertex_metadata shader_precompile_record mesh_dispatch lru_cache
-        bit_array core_rank fault_guard crowd debug_pictures frame_statistics audio_out2_port audio_diag audio_mix audio_out_timing pad_haptics
+        bit_array core_rank fault_guard crowd debug_pictures pad_map key_names frame_statistics audio_out2_port audio_diag audio_mix audio_out_timing pad_haptics
         controller_settings archive_file avplayer_file save_data_memory save_data_dialog ime_dialog trophy_system
         png_enc ces http_uri_parse
 

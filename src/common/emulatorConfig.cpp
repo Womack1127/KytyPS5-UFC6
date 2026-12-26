@@ -375,6 +375,10 @@ const Keymap& GetKeymap() {
 	return g_config->keymap;
 }
 
+const Keymap& GetPadmap() {
+	return g_config->padmap;
+}
+
 const std::vector<std::string>& GetGuestArguments() {
 	return g_config->guest_arguments;
 }

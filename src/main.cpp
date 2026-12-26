@@ -176,6 +176,7 @@ static void PrintUsage() {
 	         "saves it. Default: false.\n");
 #endif
 	::printf("  --keymap <Control=Input>             DualSense mapping; may be repeated.\n");
+	::printf("  --padmap <Control=Button>            Controller button for a PS5 button; may be repeated.\n");
 	::printf("  --rd                                 Enable RenderDoc capture.\n");
 }
 
@@ -996,6 +997,9 @@ static bool ParseArgs(int argc, char* argv[], RunOptions& options, bool& show_he
 				return false;
 			}
 			options.config.keymap.push_back(value);
+		} else if (arg == "--padmap") {
+			// A wrong name only costs that one entry (the window code says so in the log): never the start.
+			options.config.padmap.push_back(value);
 		} else {
 			::printf("unknown option: %s\n", arg.c_str());
 			return false;

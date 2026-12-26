@@ -11,6 +11,7 @@
 #include <array>
 #include <cmath>
 #include <cstddef>
+#include <cstdio>
 #include <cstdlib>
 #include <string>
 #include <string_view>
@@ -156,7 +157,10 @@ public:
 			}
 			if (binding.control == INVALID_CONTROL || reserved ||
 			    (binding.key == SDLK_UNKNOWN && binding.mouse_button == 0)) {
-				EXIT("Invalid input mapping: %s\n", value.c_str());
+				// A name this build does not know (the launcher's Controls page writes these) costs that one entry,
+				// never the start of the game.
+				std::printf("Input mapping ignored: %s\n", value.c_str());
+				continue;
 			}
 			Add(binding);
 		}

@@ -15,6 +15,7 @@
 #include "common/file.h"
 #include "common/hostException.h"
 #include "common/logging/log.h"
+#include "common/padMap.h"
 #include "common/profiler.h"
 #include "common/systemInfo.h"
 #include "common/threads.h"
@@ -36,10 +37,12 @@
 #include "libs/controller.h"
 #include "loader/systemContent.h"
 
+#include <array>
 #include <cstdlib>
 #include <fmt/format.h>
 #include <memory>
 #include <string>
+#include <unordered_map>
 #include <vector>
 #include <vulkan/vk_platform.h>
 #include <filesystem>
@@ -83,6 +86,76 @@ static uint32_t ControllerButtonToPadButton(int button) {
 		case SDL_GAMEPAD_BUTTON_DPAD_RIGHT: return Controller::PAD_BUTTON_RIGHT;
 		case SDL_GAMEPAD_BUTTON_TOUCHPAD: return Controller::PAD_BUTTON_TOUCH_PAD;
 		default: return 0;
+	}
+}
+
+// The launcher's Controls page (--padmap). Read once; without an entry the controller code below is the old one.
+static const Common::PadMap::Map& GetPadMap() {
+	static const Common::PadMap::Map map = [] {
+		auto   loaded = Common::PadMap::Default();
+		size_t taken  = 0;
+		for (const auto& entry: Config::GetPadmap()) {
+			if (Common::PadMap::Apply(loaded, entry)) {
+				taken++;
+			} else {
+				std::printf("Controller mapping ignored (unknown name): %s\n", entry.c_str());
+			}
+		}
+		Common::PadMap::Finish(loaded);
+		if (loaded.custom) {
+			std::printf("Controller mapping: custom (%zu entries)\n", taken);
+		}
+		return loaded;
+	}();
+	return map;
+}
+
+static uint32_t PadButtonOfControl(Common::PadMap::Control control) {
+	using Common::PadMap::Control;
+	switch (control) {
+		case Control::Cross: return Controller::PAD_BUTTON_CROSS;
+		case Control::Circle: return Controller::PAD_BUTTON_CIRCLE;
+		case Control::Square: return Controller::PAD_BUTTON_SQUARE;
+		case Control::Triangle: return Controller::PAD_BUTTON_TRIANGLE;
+		case Control::L1: return Controller::PAD_BUTTON_L1;
+		case Control::R1: return Controller::PAD_BUTTON_R1;
+		case Control::L3: return Controller::PAD_BUTTON_L3;
+		case Control::R3: return Controller::PAD_BUTTON_R3;
+		case Control::Options: return Controller::PAD_BUTTON_OPTIONS;
+		case Control::Up: return Controller::PAD_BUTTON_UP;
+		case Control::Down: return Controller::PAD_BUTTON_DOWN;
+		case Control::Left: return Controller::PAD_BUTTON_LEFT;
+		case Control::Right: return Controller::PAD_BUTTON_RIGHT;
+		default: return 0;
+	}
+}
+
+// A click in the middle of the touchpad, for a button that is not the touchpad itself.
+static void ControllerTouchPadClick(int id, bool down) {
+	if (down) {
+		Controller::SetTouchPad(id, 0, true, 0.5f, 0.5f);
+	}
+	Controller::SetButton(id, Controller::PAD_BUTTON_TOUCH_PAD, down);
+	if (!down) {
+		Controller::SetTouchPad(id, 0, false, 0.5f, 0.5f);
+	}
+}
+
+// One button, or a trigger used as a button, of a controller with a custom map.
+static void ControllerPressMapped(int id, Common::PadMap::Input input, bool down) {
+	using Common::PadMap::Control;
+	const auto control = GetPadMap().Target(input);
+	if (control == Control::L2 || control == Control::R2) {
+		Controller::SetAxis(id, control == Control::L2 ? Controller::Axis::TriggerLeft : Controller::Axis::TriggerRight,
+		                    down ? 255 : 0);
+	} else if (control == Control::TouchPad) {
+		if (input == Common::PadMap::Input::Touchpad) {
+			Controller::SetButton(id, Controller::PAD_BUTTON_TOUCH_PAD, down); // its place comes from the pad itself
+		} else {
+			ControllerTouchPadClick(id, down);
+		}
+	} else if (const auto button = PadButtonOfControl(control); button != 0) {
+		Controller::SetButton(id, button, down);
 	}
 }
 
@@ -345,7 +418,14 @@ static void GameEventController([[maybe_unused]] const EventController& f) {
 		}
 	}
 
-	if (f.down || f.up) {
+	const auto& pad_map = GetPadMap();
+	// With a custom map, every button but a Back that has no entry goes through the map.
+	const bool mapped_button = pad_map.custom && f.button >= 0 &&
+	                           f.button < static_cast<int>(Common::PadMap::Input::LeftTrigger) &&
+	                           !(f.button == SDL_GAMEPAD_BUTTON_BACK && !pad_map.Named(Common::PadMap::Input::Back));
+	if ((f.down || f.up) && mapped_button) {
+		ControllerPressMapped(f.id, static_cast<Common::PadMap::Input>(f.button), f.down);
+	} else if (f.down || f.up) {
 		const auto button = ControllerButtonToPadButton(f.button);
 		if (button != 0) {
 			Controller::SetButton(f.id, button, f.down);
@@ -365,7 +445,26 @@ static void GameEventController([[maybe_unused]] const EventController& f) {
 		}
 	}
 
-	if (f.axis) {
+	if (f.axis && pad_map.custom && ControllerAxisIsTrigger(f.axis_id)) {
+		using Common::PadMap::Control;
+		const bool left    = f.axis_id == SDL_GAMEPAD_AXIS_LEFT_TRIGGER;
+		const auto input   = left ? Common::PadMap::Input::LeftTrigger : Common::PadMap::Input::RightTrigger;
+		const auto control = pad_map.Target(input);
+		const int  value   = ControllerAxisValueFromSdl(f.axis_id, f.axis_value);
+		if (control == Control::L2 || control == Control::R2) {
+			Controller::SetAxis(f.id,
+			                    control == Control::L2 ? Controller::Axis::TriggerLeft : Controller::Axis::TriggerRight,
+			                    value);
+		} else if (control != Control::None) {
+			// A trigger that presses a button. Only this (the window's) thread gets here.
+			static std::unordered_map<int, std::array<bool, 2>> held_by_pad;
+			bool&                                               held = held_by_pad[f.id][left ? 0 : 1];
+			if (const bool now = Common::PadMap::TriggerHeld(value, held); now != held) {
+				held = now;
+				ControllerPressMapped(f.id, input, now);
+			}
+		}
+	} else if (f.axis) {
 		const auto axis = ControllerAxisFromSdl(f.axis_id);
 		if (axis != Controller::Axis::AxisMax) {
 			Controller::SetAxis(f.id, axis,
@@ -910,6 +1009,7 @@ static void WindowCreate(WindowContext& context) {
 		SDL_SetWindowPosition(context.window, SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED);
 	}
 	HostInputInit(context.window);
+	(void)GetPadMap(); // the controller map, read now so that the log says at the start what is in use
 	InitializeSystemOverlayInput(context.window);
 	context.UpdateIcon();
 }
