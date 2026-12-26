@@ -736,9 +736,10 @@ void DrawForker::RunJob(Worker& worker) {
 	uint32_t skip_draws = job.skip_draws;
 	bool     feeding    = false;
 	while (offset < job.end) {
-		if (m_lane.bail != nullptr) [[unlikely]] {
-			// The GPU thread went on during a wait outside a draw: the packets may be gone, too.
-			m_stop_reason = std::exchange(m_lane.bail, nullptr);
+		if (m_lane.bail != nullptr || g_fork_abandoned.load(std::memory_order_acquire)) [[unlikely]] {
+			// The GPU thread went on during a wait outside a draw, or gave this worker up: the packets may be
+			// gone, too.
+			m_stop_reason = m_lane.bail != nullptr ? std::exchange(m_lane.bail, nullptr) : "given up";
 			break;
 		}
 		const auto* packet    = job.commands.data() + offset;
@@ -807,6 +808,19 @@ void DrawForker::RunJob(Worker& worker) {
 				m_draw.reads_current        = true;
 				m_draw.global_reads_current = true;
 				t_speculated_draw           = &m_draw;
+			}
+			if (m_lane.bail != nullptr || g_fork_abandoned.load(std::memory_order_acquire)) [[unlikely]] {
+				// The GPU thread went on while this draw's programs were looked up. That lookup reads guest
+				// memory and takes locks, so it can wait, and it runs before the draw's own guards. The game may
+				// have reused the packet since: the handler below would read and check whatever is there now
+				// (#50, test 3: "Not implemented ((flags & ~0x20u) != 0)" on this thread after a fight).
+				t_speculated_draw = nullptr;
+				if (feeding) {
+					m_feed->Release(fed);
+				}
+				capture.Rollback(mark);
+				m_stop_reason = m_lane.bail != nullptr ? std::exchange(m_lane.bail, nullptr) : "given up";
+				break;
 			}
 			try {
 				const auto handled = g_cp_op_func[opcode](shadow, header, packet + 1, remaining, total) + 1;
