@@ -1691,6 +1691,18 @@ KYTY_CP_OP_PARSER(CpOpDmaData) {
 	return 6;
 }
 
+// A draw packet that fails one of the checks below ends the game on that check. This line says first what was read
+// and on which thread: a wild value on the second drawing thread means the game had replaced the packet by then
+// (#50), one unknown bit on the GPU thread means a feature this engine lacks.
+static void NoteBadDrawPacket(uint32_t cmd_id, uint32_t flags, uint32_t known_flags, uint32_t count,
+                              uint32_t max_count) noexcept {
+	std::printf("draw-packet: cmd=0x%08" PRIx32 " flags=0x%08" PRIx32 " known=0x%02" PRIx32 " count=%" PRIu32
+	            " max=%" PRIu32 " thread=%s\n",
+	            cmd_id, flags, known_flags, count, max_count,
+	            ForkWorker() ? "second" : (GuestGpu::IsGpuThread() ? "gpu" : "other"));
+	std::fflush(stdout);
+}
+
 KYTY_CP_OP_PARSER(CpOpDrawIndex) {
 	KYTY_PROFILER_FUNCTION();
 	if (GuestGpu::IsGpuThread()) {
@@ -1707,6 +1719,9 @@ KYTY_CP_OP_PARSER(CpOpDrawIndex) {
 		uint32_t instance_count     = buffer[6];
 		uint32_t flags              = buffer[7];
 
+		if (instance_count > max_instance_count || (flags & ~0xa0u) != 0) [[unlikely]] {
+			NoteBadDrawPacket(cmd_id, flags, 0xa0u, instance_count, max_instance_count);
+		}
 		EXIT_NOT_IMPLEMENTED(instance_count > max_instance_count);
 		EXIT_NOT_IMPLEMENTED((flags & ~0xa0u) != 0);
 
@@ -1724,6 +1739,9 @@ KYTY_CP_OP_PARSER(CpOpDrawIndex) {
 		uint32_t index_count = buffer[3];
 		uint32_t flags       = buffer[4];
 
+		if (index_count > max_index_count || (flags & ~0x20u) != 0) [[unlikely]] {
+			NoteBadDrawPacket(cmd_id, flags, 0x20u, index_count, max_index_count);
+		}
 		EXIT_NOT_IMPLEMENTED(index_count > max_index_count);
 		EXIT_NOT_IMPLEMENTED((flags & ~0x20u) != 0);
 
@@ -1796,6 +1814,9 @@ KYTY_CP_OP_PARSER(CpOpDrawIndexOffset) {
 	uint32_t index_count    = buffer[2];
 	uint32_t flags          = buffer[3];
 
+	if (index_count > max_index_size || (flags & ~0x20u) != 0) [[unlikely]] {
+		NoteBadDrawPacket(cmd_id, flags, 0x20u, index_count, max_index_size);
+	}
 	EXIT_NOT_IMPLEMENTED(index_count > max_index_size);
 	EXIT_NOT_IMPLEMENTED((flags & ~0x20u) != 0);
 
@@ -1815,6 +1836,9 @@ KYTY_CP_OP_PARSER(CpOpDrawIndexAuto) {
 	uint32_t index_count = buffer[0];
 	uint32_t flags       = buffer[1];
 
+	if ((flags & ~0x22u) != 0) [[unlikely]] {
+		NoteBadDrawPacket(cmd_id, flags, 0x22u, index_count, index_count);
+	}
 	EXIT_NOT_IMPLEMENTED((flags & ~0x22u) != 0);
 
 	cp.DrawIndexAuto({.vertex_count = index_count});

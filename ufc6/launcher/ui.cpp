@@ -516,6 +516,21 @@ static void DrawHeroBackdrop(int x, int y, int w, int h)
     g_g->DrawPath(&border, &clip);
 }
 
+/* The settings as they are, for the advice after a crash. */
+static unsigned RiskNow(void)
+{
+    unsigned b = LaunchRiskBits(g_lv);
+    for (int c = 0; c < NCHEATS; c++) if (g_s.want[c]) { b |= LRISK_CHEATS; break; }
+    return b;
+}
+
+/* The last game, with the one cause that needs the game folder: the game ended itself. */
+static void ReadSession(void)
+{
+    LaunchGetLastSession(&g_sess);
+    if (g_sess.selfExit && !g_sess.why[0]) LaunchSelfExitText(LaunchGameInfoMissing(g_cfg.gameDir), g_sess.why, 240);
+}
+
 static void PagePlay(int x, int y0, int w)
 {
     int y = y0 - g_scroll;
@@ -633,17 +648,23 @@ static void PagePlay(int x, int y0, int w)
     }
 
     /* 3b. The last game ended with an error: offer the report */
-    if (!running && !elsewhere && g_sess.exitKnown && g_sess.exitCode) {
-        int eh = g_sess.why[0] ? S(72) : S(52);
-        wchar_t cm[160];
+    if (!running && !elsewhere && g_sess.exitKnown && (g_sess.exitCode || g_sess.selfExit)) {
+        wchar_t cm[160], adv[280];
+        LaunchCrashAdvice(&g_sess, RiskNow(), adv, 280);                 /* which setting to turn off next, or empty */
+        int eh = (g_sess.why[0] ? S(72) : adv[0] ? S(36) : S(52)) + (adv[0] ? S(38) : 0);
         _snwprintf(cm, 160, L"Your last game crashed (code 0x%08lX). Please report it: on GitHub, or on the Dynasty Team Discord server.", g_sess.exitCode); cm[159] = 0;
         Box(x, y, w, eh, S(8), Mix(SURF, WARN, .12f), Mix(SURF, WARN, .50f));
         Text(F_ICON, WARN, x + S(16), y, S(22), eh, L"\xE7BA", 0);
+        int ay = y + S(30);
         if (g_sess.why[0]) {                                             /* a cause we know: say what to do about it */
             Text(F_NAME, TXT, x + S(44), y + S(7), w - S(210), S(20), L"Why your last game closed", 0);
             Text(F_SMALL, TXT2, x + S(44), y + S(28), w - S(210), S(38), g_sess.why, DT_WORDBREAK);
-        } else
+            ay = y + S(68);
+        } else if (adv[0])
+            Text(F_SMALL, TXT2, x + S(44), y + S(8), w - S(210), S(20), cm, 0);
+        else
             Text(F_BODY, TXT, x + S(44), y, w - S(210), eh, cm, 0);
+        if (adv[0]) Text(F_SMALL, TXT, x + S(44), ay, w - S(210), S(38), adv, DT_WORDBREAK);
         Button(x + w - S(150), y + (eh - S(32)) / 2, S(136), S(32), L"Report a problem", 3, H_REPORT, 0);
         y += eh + S(14);
     }
@@ -2341,7 +2362,7 @@ static void Click(const Hot &h, int x)
             LaunchSkipAfterCrash();
         if (!WarnWeakPc()) break;
         g_launchErr = LaunchStart(g_lv, &g_cfg, g_launchMsg, 300) != 0; g_launchMsg[299] = 0;
-        if (!g_launchErr) LaunchGetLastSession(&g_sess);
+        if (!g_launchErr) ReadSession();
         SetTimer(g_wnd, 5, 1000, NULL);
         break;
     case H_LOGS:       LaunchOpenLogs(&g_cfg); break;
@@ -2616,15 +2637,16 @@ static LRESULT CALLBACK Proc(HWND w, UINT m, WPARAM wp, LPARAM lp)
         else if (wp == 9) { KillTimer(w, 9); ScriptStep(); }
         /* No repaint while the game runs: a full one costs ~90 ms of CPU, and Windows likes to run it on the other half
            of the emulator's busiest core, which slowed 4-5 frames every second (trace 2026-12-12). */
-        else if (wp == 5) { if (!LaunchRunning()) { KillTimer(w, 5); LaunchGetLastSession(&g_sess); Refresh();
+        else if (wp == 5) { if (!LaunchRunning()) { KillTimer(w, 5); ReadSession(); Refresh();
             /* The game crashed while the launcher was open: say so at once and offer the report (1.3.5 hotfix). */
-            wchar_t ask[640];
-            _snwprintf(ask, 640, L"UFC 6 crashed.\n\n%s%s"
+            wchar_t ask[1024], adv[280];
+            LaunchCrashAdvice(&g_sess, RiskNow(), adv, 280);             /* which setting to turn off next, or empty */
+            _snwprintf(ask, 1024, L"UFC 6 crashed.\n\n%s%s%s%s"
                     L"Send us a report? The launcher collects everything we need by itself (your user name and PC name "
                     L"are taken out) and opens the GitHub page to post it. You can also send it to the Dynasty Team Discord "
                     L"server.\n\n"
                     L"Yes = Report a problem\nNo = not now (the button stays on the Home page)",
-                    g_sess.why, g_sess.why[0] ? L"\n\n" : L""); ask[639] = 0;
+                    g_sess.why, g_sess.why[0] ? L"\n\n" : L"", adv, adv[0] ? L"\n\n" : L""); ask[1023] = 0;
             if (g_sess.exitKnown && g_sess.exitCode && MessageBoxW(w, ask,
                     APP_TITLE, MB_YESNO | MB_ICONWARNING | MB_SETFOREGROUND) == IDYES)
                 MakeReport(1);
@@ -2704,7 +2726,7 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, LPWSTR cmd, int show)
     LaunchLoad(g_lv, &g_cfg);
     if (!g_demo) LaunchCoreKeepCleanup(g_cfg.runDir);
     LaunchEnumGpus(&g_gpus);
-    LaunchGetLastSession(&g_sess);
+    ReadSession();
     g_page = PAGE_PLAY;
 
     if (g_demo) {

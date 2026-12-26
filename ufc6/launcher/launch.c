@@ -1300,12 +1300,20 @@ void LaunchGetLastSession(LaunchSession *out)
     DWORD c;
     if (g_game && !LaunchRunning() && GetExitCodeProcess(g_game, &c)) { out->exitCode = c; out->exitKnown = 1; }
     else if (!LaunchRunning() && RegReadDword(L"launch.last_exit", &c) && c != STILL_ACTIVE) { out->exitCode = c; out->exitKnown = 1; }
-    if (out->exitKnown && out->exitCode && out->logFile[0]) {
+    if (RegReadDword(L"launch.last_risk", &c)) out->ran = c;
+    if (out->exitKnown && out->logFile[0]) {
         Buf end = { 0 };
-        if (ReadTrimmed(out->logFile, &end, 0, 32768) && end.p) LaunchCrashReason(end.p, out->why, 240);
+        if (ReadTrimmed(out->logFile, &end, 0, 32768) && end.p) {
+            if (out->exitCode) out->hint = LaunchCrashReason(end.p, out->why, 240);
+            /* The game's own main() came back: the game gave up by itself. The engine ends as it would after a quit. */
+            out->selfExit = !out->why[0] && strstr(end.p, "return from main =") != NULL;
+        }
         free(end.p);
     }
-    if (out->exitKnown && !out->why[0]) LaunchExitReason(out->exitCode, out->why, 240);
+    if (out->exitKnown && !out->why[0]) {
+        LaunchExitReason(out->exitCode, out->why, 240);
+        if (out->why[0]) out->hint = LHINT_SAID;
+    }
 }
 
 static int g_skipAfterCrash;
@@ -1537,6 +1545,12 @@ int LaunchStart(const int *v, const LaunchConfig *cfg, wchar_t *msg, int n)
     RegWriteStr(L"launch.last_log", log);
     RegWriteDword(L"launch.last_exit", STILL_ACTIVE);
     RegWriteDword(L"launch.after_crash", (DWORD)afterCrash);
+    {   /* what this run really uses (v is this start's: DLSS may have become FSR), for the advice after a crash */
+        unsigned ran = LaunchRiskBits(v) | LRISK_SAVED;
+        if (!mt) ran &= ~(unsigned)LRISK_MT;
+        if (!lowlat) ran &= ~(unsigned)LRISK_LOWLAT;
+        RegWriteDword(L"launch.last_risk", ran);
+    }
 
     if (v[LO_DIAG]) {
         static wchar_t smi[1024];
@@ -1674,13 +1688,15 @@ void LaunchExitReason(unsigned long code, wchar_t *out, int cap)
 
 /* The causes players can do something about. Only the engine's last error counts: a warning far up in a long log is not
    why the game ended. */
-void LaunchCrashReason(const char *log, wchar_t *out, int cap)
+int LaunchCrashReason(const char *log, wchar_t *out, int cap)
 {
     const char *end = log + strlen(log), *from = end - log > 16384 ? end - 16384 : log;
     for (const char *p = from; (p = strstr(p, "--- Error ---")) != NULL; p++) from = p;
     const char *no = strstr(from, "Could not find suitable device:");
-    int died;
+    const char *pkt = NULL;
+    int died, hint = LHINT_SAID;   /* every cause below says itself what to do, but for the three that set another hint */
     out[0] = 0;
+    for (const char *p = end - log > 16384 ? end - 16384 : log; (p = strstr(p, "draw-packet: ")) != NULL; p++) pkt = p;
     if (no) {                                                        /* one line per card: "name: what it lacks; what else" */
         char lacks[96]; int n = 0;
         for (no = strchr(no, ':') + 1; *no && isspace((unsigned char)*no); no++) { }
@@ -1693,8 +1709,10 @@ void LaunchCrashReason(const char *log, wchar_t *out, int cap)
         _snwprintf(out, cap, L"Windows has no working Vulkan driver. Install the newest driver of your graphics card, then restart Windows.");
     } else if (strstr(from, "ErrorOutOfDeviceMemory")) {
         _snwprintf(out, cap, L"The graphics card's memory was full. Choose a lower quality or resolution, and close other games and browsers.");
+        hint = LHINT_VRAM;
     } else if (strstr(from, "ErrorDeviceLost")) {
         _snwprintf(out, cap, L"The graphics driver stopped answering. Update the driver and undo any overclock. If it keeps happening, please report it.");
+        hint = LHINT_DRIVER;
     } else if (strstr(log, "Archive does not contain eboot.bin")) {
         _snwprintf(out, cap, L"This .zar file has no eboot.bin at its top. Pack the game's own folder (the one with eboot.bin), "
                    L"not a folder around it, or choose the game folder instead.");
@@ -1715,9 +1733,90 @@ void LaunchCrashReason(const char *log, wchar_t *out, int cap)
     } else if (strstr(log, "fork-draws: the ") && strstr(log, " does not come back")) {   /* in play or at the end */
         _snwprintf(out, cap, L"Multi-thread rendering got stuck. Please report it with the log, and turn Multi-thread rendering off "
                    L"under Settings until then.");
+    } else if (pkt) {   /* the engine's line in front of a draw command it then stops on (pm4Handlers.cpp) */
+        const char *eol = strchr(pkt, '\n'), *second = strstr(pkt, "thread=second");
+        if (second && (!eol || second < eol))
+            _snwprintf(out, cap, L"Multi-thread rendering read a draw command that the game had already replaced. Turn Multi-thread "
+                       L"rendering off under Settings > Graphics, and please report it with the log.");
+        else
+            _snwprintf(out, cap, L"The game used a draw command in a way this engine does not know yet. No setting changes that: "
+                       L"please report it with the log.");
+    } else hint = LHINT_LADDER;
+    out[cap - 1] = 0;
+    return hint;
+}
+
+unsigned LaunchRiskBits(const int *v)
+{
+    unsigned b = 0;
+    if (v[LO_MULTITHREAD]) b |= LRISK_MT;
+    if (v[LO_PRO] && v[LO_FG]) b |= LRISK_FG;
+    if (v[LO_PRO] == 1) b |= LRISK_DLSS;
+    if (v[LO_PRO] == 2) b |= LRISK_FSR;
+    if (v[LO_LOWLAT]) b |= LRISK_LOWLAT;
+    if (v[LO_ONLINE]) b |= LRISK_ONLINE;
+    if (v[LO_FASTCOPY]) b |= LRISK_FASTCOPY;
+    if (v[LO_FASTPOLL]) b |= LRISK_FASTPOLL;
+    if (v[LO_HDR]) b |= LRISK_HDR;
+    return b;
+}
+
+/* In the order to try them: what has ended the most games in the reports comes first (Multi-thread rendering: #50 and
+   the test 1 freezes; frame generation and DLSS: #40, #41), then the newer extras. Every one is off by default but
+   Multi-thread rendering. */
+static const struct { unsigned bit; const wchar_t *off, *isOff; } RISK_STEPS[] = {
+    { LRISK_MT,       L"turn Multi-thread rendering off (Settings > Graphics)",          L"Multi-thread rendering is off now" },
+    { LRISK_FG,       L"turn Frame generation off (Settings > Graphics)",                L"Frame generation is off now" },
+    { LRISK_DLSS,     L"choose PS5 Pro + FSR in place of DLSS (Settings > Graphics)",    L"DLSS is off now" },
+    { LRISK_FSR,      L"turn Upscaling / PS5 Pro mode off (Settings > Graphics)",        L"FSR is off now" },
+    { LRISK_LOWLAT,   L"turn Low latency off (Settings > Graphics)",                     L"Low latency is off now" },
+    { LRISK_ONLINE,   L"turn Online mode (Parsectagon) off (Settings > Game)",           L"Online mode is off now" },
+    { LRISK_FASTCOPY, L"turn Faster screen copy off (Settings > Graphics)",              L"Faster screen copy is off now" },
+    { LRISK_FASTPOLL, L"turn Faster controller reading off (Settings > Controls)",       L"Faster controller reading is off now" },
+    { LRISK_HDR,      L"turn HDR10 output off (Settings > Display)",                     L"HDR10 output is off now" },
+};
+#define N_RISK_STEPS ((int)(sizeof RISK_STEPS / sizeof RISK_STEPS[0]))
+
+void LaunchCrashAdvice(const LaunchSession *s, unsigned now, wchar_t *out, int cap)
+{
+    out[0] = 0;
+    if (!s->exitKnown || !s->exitCode || s->selfExit || s->hint == LHINT_SAID) return;
+    /* a run an older launcher started: go by the settings as they are */
+    unsigned ran = s->ran & LRISK_SAVED ? s->ran : now;
+    if (s->hint == LHINT_VRAM) {
+        _snwprintf(out, cap, L"Settings that free memory: %sa lower Output resolution (Settings > Display)%s.",
+                   ran & LRISK_FG ? L"Frame generation off, " : L"",
+                   ran & (LRISK_DLSS | LRISK_FSR) ? L", an Upscaler quality further right" : L", a lower Render resolution");
+        out[cap - 1] = 0;
+        return;
     }
+    int pick = -1;
+    /* the driver stopped answering: frame generation hands frames to the driver itself, so that one first */
+    if (s->hint == LHINT_DRIVER && (ran & LRISK_FG)) pick = 1;
+    for (int i = 0; i < N_RISK_STEPS && pick < 0; i++) if (ran & RISK_STEPS[i].bit) pick = i;
+    if (pick >= 0 && !(now & RISK_STEPS[pick].bit))
+        _snwprintf(out, cap, L"%s. Play again: if the crash is gone, that was the cause.", RISK_STEPS[pick].isOff);
+    else if (pick >= 0)
+        _snwprintf(out, cap, L"Try this: %s, then play again. If it still crashes, the launcher names the next thing to try.",
+                   RISK_STEPS[pick].off);
+    else if (now & LRISK_CHEATS)
+        _snwprintf(out, cap, L"Try this: turn the cheats off, then play again.");
+    else
+        _snwprintf(out, cap, L"None of the settings known to cause crashes was on, so there is nothing to turn off. The report is what helps here.");
     out[cap - 1] = 0;
 }
+
+void LaunchSelfExitText(int infoMissing, wchar_t *out, int cap)
+{
+    if (infoMissing)
+        _snwprintf(out, cap, L"The game closed by itself. Its folder has no sce_sys\\param.json, so this copy of the game is probably "
+                   L"not complete. Choose the folder with the complete game under Settings > Advanced.");
+    else
+        _snwprintf(out, cap, L"The game closed by itself, and the engine saw no error. If you did not get to play, the game's files "
+                   L"may be incomplete. Please report it.");
+    out[cap - 1] = 0;
+}
+
 
 #define REPO_URL L"https://github.com/Womack1127/KytyPS5-UFC6"
 
@@ -2812,6 +2911,60 @@ int LaunchSelfTest(void)
         LaunchCrashReason("Archive does not contain eboot.bin: D:/games/ufc.zar\n", w, 240);
         if (!wcsstr(w, L"no eboot.bin at its top") || wcslen(w) > 238) return 9107;
         DeleteFileW(good); DeleteFileW(bad);
+    }
+    {   /* after a crash: which setting to turn off next */
+        int rv[NLOPTS]; LaunchSession s; wchar_t a[280], w[240];
+        for (int i = 0; i < NLOPTS; i++) rv[i] = LOPTS[i].def;
+        if (LaunchRiskBits(rv) != LRISK_MT) return 9108;                          /* the defaults: only Multi-thread rendering */
+        rv[LO_PRO] = 1; rv[LO_FG] = 2; rv[LO_LOWLAT] = 1; rv[LO_HDR] = 1;
+        if (LaunchRiskBits(rv) != (LRISK_MT | LRISK_FG | LRISK_DLSS | LRISK_LOWLAT | LRISK_HDR)) return 9108;
+        rv[LO_PRO] = 0;                                                          /* frame generation needs PS5 Pro mode */
+        if (LaunchRiskBits(rv) != (LRISK_MT | LRISK_LOWLAT | LRISK_HDR)) return 9108;
+        if (RISK_STEPS[1].bit != LRISK_FG) return 9108;
+        ZeroMemory(&s, sizeof s); s.exitKnown = 1; s.exitCode = 0xC0000005ul;
+        s.ran = LRISK_SAVED | LRISK_MT | LRISK_FG | LRISK_DLSS;
+        LaunchCrashAdvice(&s, LRISK_MT | LRISK_FG | LRISK_DLSS, a, 280);         /* unknown cause: the first step */
+        if (!wcsstr(a, L"turn Multi-thread rendering off") || !wcsstr(a, L"next thing to try") || wcslen(a) > 200) return 9109;
+        LaunchCrashAdvice(&s, LRISK_FG | LRISK_DLSS, a, 280);                    /* the player did it: say so, not the next step */
+        if (!wcsstr(a, L"Multi-thread rendering is off now") || wcsstr(a, L"Frame generation")) return 9109;
+        s.ran = LRISK_SAVED | LRISK_FG | LRISK_DLSS;                             /* it crashed again without it */
+        LaunchCrashAdvice(&s, LRISK_FG | LRISK_DLSS, a, 280);
+        if (!wcsstr(a, L"turn Frame generation off")) return 9109;
+        s.ran = LRISK_SAVED | LRISK_DLSS; LaunchCrashAdvice(&s, LRISK_DLSS, a, 280);
+        if (!wcsstr(a, L"PS5 Pro + FSR in place of DLSS")) return 9109;
+        s.ran = LRISK_SAVED | LRISK_FSR; LaunchCrashAdvice(&s, LRISK_FSR, a, 280);
+        if (!wcsstr(a, L"turn Upscaling / PS5 Pro mode off")) return 9109;
+        s.ran = LRISK_SAVED; LaunchCrashAdvice(&s, LRISK_CHEATS, a, 280);
+        if (!wcsstr(a, L"turn the cheats off")) return 9109;
+        LaunchCrashAdvice(&s, 0, a, 280);
+        if (!wcsstr(a, L"nothing to turn off")) return 9109;
+        s.ran = 0; LaunchCrashAdvice(&s, LRISK_MT, a, 280);                      /* started by an older launcher */
+        if (!wcsstr(a, L"turn Multi-thread rendering off")) return 9109;
+        s.ran = LRISK_SAVED | LRISK_MT | LRISK_FG | LRISK_DLSS; s.hint = LHINT_DRIVER;
+        LaunchCrashAdvice(&s, s.ran, a, 280);                                    /* the driver stopped answering: frame generation first */
+        if (!wcsstr(a, L"turn Frame generation off")) return 9110;
+        s.ran = LRISK_SAVED | LRISK_MT; LaunchCrashAdvice(&s, LRISK_MT, a, 280);
+        if (!wcsstr(a, L"turn Multi-thread rendering off")) return 9110;
+        s.ran = LRISK_SAVED | LRISK_MT | LRISK_FG | LRISK_FSR; s.hint = LHINT_VRAM; LaunchCrashAdvice(&s, s.ran, a, 280);
+        if (!wcsstr(a, L"Frame generation off, a lower Output resolution") || !wcsstr(a, L"Upscaler quality")) return 9110;
+        s.ran = LRISK_SAVED | LRISK_MT; LaunchCrashAdvice(&s, s.ran, a, 280);
+        if (wcsstr(a, L"Frame generation") || !wcsstr(a, L"Render resolution")) return 9110;
+        s.hint = LHINT_SAID; LaunchCrashAdvice(&s, LRISK_MT, a, 280); if (a[0]) return 9110;   /* the reason said it already */
+        s.hint = LHINT_LADDER; s.exitCode = 0; LaunchCrashAdvice(&s, LRISK_MT, a, 280); if (a[0]) return 9110;   /* no crash */
+        s.exitCode = 1; s.selfExit = 1; LaunchCrashAdvice(&s, LRISK_MT, a, 280); if (a[0]) return 9110;
+        /* the hints of the reasons */
+        if (LaunchCrashReason("frame 1\nsomething we never saw\n", w, 240) != LHINT_LADDER || w[0]) return 9111;
+        if (LaunchCrashReason("--- Error ---\nvk::Queue::submit: ErrorDeviceLost\n", w, 240) != LHINT_DRIVER || !w[0]) return 9111;
+        if (LaunchCrashReason("--- Error ---\nErrorOutOfDeviceMemory\n", w, 240) != LHINT_VRAM || !w[0]) return 9111;
+        if (LaunchCrashReason("--- Error ---\nFailed to apply game cheat x\n", w, 240) != LHINT_SAID || !w[0]) return 9111;
+        if (LaunchCrashReason("draw-packet: cmd=0xc0042700 flags=0x3f800000 known=0x20 count=9 max=6 thread=second\n--- Error ---\n"
+                              "Not implemented ((flags & ~0x20u) != 0) in pm4Handlers.cpp:1740\n", w, 240) != LHINT_SAID ||
+            !wcsstr(w, L"Turn Multi-thread rendering off") || wcslen(w) > 238) return 9112;
+        if (LaunchCrashReason("draw-packet: cmd=0xc0042700 flags=0x00000040 known=0x20 count=6 max=6 thread=gpu\nlater: thread=second\n"
+                              "--- Error ---\nNot implemented\n", w, 240) != LHINT_SAID ||
+            !wcsstr(w, L"No setting changes that") || wcsstr(w, L"Multi-thread")) return 9112;
+        LaunchSelfExitText(1, w, 240); if (!wcsstr(w, L"sce_sys\\param.json") || !wcsstr(w, L"Settings > Advanced") || wcslen(w) > 238) return 9113;
+        LaunchSelfExitText(0, w, 240); if (wcsstr(w, L"param.json") || !wcsstr(w, L"closed by itself") || wcslen(w) > 238) return 9113;
     }
     {   /* NVIDIA's files: what is asked for, and the unpack step with a stand-in for tar */
         LaunchPc rtx, amd; ZeroMemory(&rtx, sizeof rtx); ZeroMemory(&amd, sizeof amd);

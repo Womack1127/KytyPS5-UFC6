@@ -151,7 +151,18 @@ typedef struct {
     int exitKnown;                   /* 1 = the last game has ended and exitCode is its exit code (0 = closed normally) */
     DWORD exitCode;
     wchar_t why[240];                /* after a crash: the cause in plain words, or empty (LaunchCrashReason) */
+    unsigned ran;                    /* LRISK_ bits: what that run really used. Without LRISK_SAVED: not known */
+    int hint;                        /* LHINT_: which advice fits the crash (LaunchCrashAdvice) */
+    int selfExit;                    /* 1 = the game's own code ended the game ("return from main"), no crash and no quit */
 } LaunchSession;
+
+/* The settings a crash is most often cured by turning off, as bits. Saved when a game starts, so that the advice after
+   a crash goes by what that run used and not by what the player has changed since. */
+enum { LRISK_MT = 1, LRISK_FG = 2, LRISK_DLSS = 4, LRISK_FSR = 8, LRISK_LOWLAT = 16, LRISK_ONLINE = 32, LRISK_FASTCOPY = 64,
+       LRISK_FASTPOLL = 128, LRISK_HDR = 256, LRISK_CHEATS = 512, LRISK_SAVED = 0x40000000 };
+/* What LaunchCrashReason leaves to say: LADDER = cause unknown, name the next setting to turn off; SAID = the reason
+   already says what to do; VRAM = the card's memory was full; DRIVER = the graphics driver stopped answering. */
+enum { LHINT_LADDER, LHINT_SAID, LHINT_VRAM, LHINT_DRIVER };
 
 #define MAX_GPUS 4
 typedef struct {
@@ -176,7 +187,13 @@ int  LaunchUsableUpscaler(const LaunchPc *pc, int pro, int fsrThere);   /* the L
 int  LaunchVerNewer(const wchar_t *a, const wchar_t *b);     /* version a is newer than b */
 void LaunchLogEnding(const char *log, char *out, int cap);  /* the end of a play log, for the issue form */
 /* why the game ended, in plain words, when the end of its log names a cause we know; else empty */
-void LaunchCrashReason(const char *log, wchar_t *out, int cap);
+int  LaunchCrashReason(const char *log, wchar_t *out, int cap);   /* returns an LHINT_ */
+unsigned LaunchRiskBits(const int *v);                      /* the LRISK_ bits of these settings (never LRISK_CHEATS) */
+/* After a crash: which setting to turn off or change next, in one or two sentences, or empty. now = the settings as
+   they are (LaunchRiskBits, plus LRISK_CHEATS when a cheat is on). */
+void LaunchCrashAdvice(const LaunchSession *s, unsigned now, wchar_t *out, int cap);
+/* The game ended itself: what to tell the player. infoMissing = LaunchGameInfoMissing of the game folder. */
+void LaunchSelfExitText(int infoMissing, wchar_t *out, int cap);
 /* The same from the exit code alone, for a game that never started: Windows could not load one of its files. */
 void LaunchExitReason(unsigned long code, wchar_t *out, int cap);
 void LaunchLogSkipped(const char *log, char *out, int cap); /* the game patches the engine left out on this game version: "No crowd, Pace v3" */

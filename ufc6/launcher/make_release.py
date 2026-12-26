@@ -139,6 +139,8 @@ TROUBLE?
 - Click "Report a problem" (bottom left of the launcher). It saves a zip in the _Reports folder (PC specs,
   settings and the last game's log; your user name and PC name are taken out) and opens the GitHub issue
   page with your details filled in. Say what happened and drag the zip into it.
+- After a crash the launcher's Home page says which setting to turn off next (first Multi-thread rendering, then
+  frame generation, then the upscaler, and so on). Change one thing at a time and play again.
 - Play logs are in the _Logs folder.
 - Settings > Advanced > Extra logs and Crash report mode (both off by default). Extra logs writes much more to the play
   log (frame pacing, each step of a frame, stuck GPU work, FSR and frame generation checks). Crash report mode makes the
