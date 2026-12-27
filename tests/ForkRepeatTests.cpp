@@ -138,6 +138,25 @@ inline thread_local RenderExecutor* t_fork_executor = nullptr;
 struct SpeculatedDraw {
 	uint64_t backing_writes = 0, read_epoch = 0, read_after = 0;
 	bool     reads_current = false, global_reads_current = false;
+	// What KYTY_GT_WHERE's dry run reads of a worker's draw (drawForker.cpp); never filled here.
+	struct {
+		struct {
+			struct Read {
+				uint64_t address = 0;
+				uint32_t dwords  = 0;
+			};
+			uint32_t            count = 0;
+			std::array<Read, 2> reads;
+		} vertex_tables;
+	} prepared;
+	struct {
+		struct Range {
+			uint64_t address = 0;
+			uint32_t size    = 0;
+		};
+		std::array<Range, 32> ranges;
+		uint32_t              count = 0;
+	} read_set;
 };
 inline thread_local SpeculatedDraw* t_speculated_draw = nullptr;
 static std::atomic<uint64_t>        g_game_frames {0};
@@ -222,6 +241,17 @@ struct BufferCache {
         return tables;
 	}
 	void                   ApplyForkTouches(const std::vector<const void*>&) {}
+	// KYTY_GT_WHERE's dry run (off here): the write log is empty and nothing is looked for.
+	struct WriteLog {
+		struct Write {
+			uint64_t begin = 0, end = 0;
+		};
+		uint64_t From() const { return 0; }
+		uint64_t End() const { return 0; }
+		Write    At(uint64_t) const { return {}; }
+	};
+	WriteLog GetWriteLog() const { return {}; }
+	void     LookForStop(GtStops::Table, uint64_t, uint64_t, uint64_t, const GtWaitedReads* = nullptr) const {}
 };
 struct TextureCache {
 	[[nodiscard]] uint64_t ImageSetGeneration() const { return 0; }
