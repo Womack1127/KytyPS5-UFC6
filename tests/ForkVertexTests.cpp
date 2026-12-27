@@ -64,6 +64,8 @@ bool                     IsGpuAddressRange(uint64_t, uint64_t) { return true; }
 void                     NoteFieldReader(uint64_t, uint64_t) {}
 thread_local uint64_t    t_debug_reading_shader = 0;
 thread_local uint32_t    t_debug_reading_stage  = 0;
+// Windows' function, for a debug switch of ReadGuestOnGpuThread that this test never sets.
+[[maybe_unused]] int CaptureStackBackTrace(uint32_t, uint32_t, void**, void*) { return 0; }
 // A read at a guest address. On a held page it faults: the graphics thread then downloads the page and waits.
 void CopyFromGuest(void* data, const void* from, uint64_t size) {
 	const auto address = reinterpret_cast<uint64_t>(from);
