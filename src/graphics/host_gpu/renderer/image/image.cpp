@@ -1328,7 +1328,7 @@ Image::Image(GraphicContext& graphics, CommandScheduler& scheduler, const ImageI
 		     static_cast<vk::ImageCreateFlags::MaskType>(create.flags), info.samples);
 	}
 
-	if (!graphics.CreateImage(create, backing)) {
+	if (!graphics.CreateImage(create, backing, CardMemory::Group::Textures)) {
 		// The reason first: the launcher reads "ErrorOutOfDeviceMemory" here and tells the player that the
 		// card's memory was full, and which settings free some.
 		EXIT("failed to create image: %s, extent=%ux%ux%u format=%d layers=%u levels=%u\n",

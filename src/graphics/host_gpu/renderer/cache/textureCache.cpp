@@ -4,6 +4,7 @@
 
 #include "graphics/host_gpu/renderer/forkJoin.h"
 #include "graphics/host_gpu/renderer/hitStats.h"
+#include "graphics/host_gpu/cardMemory.h"
 #include "graphics/host_gpu/renderer/cache/textureCache.h"
 #include "graphics/host_gpu/renderer/cache/gcLimits.h"
 #include "graphics/host_gpu/renderer/cache/debugPictures.h"
@@ -535,6 +536,7 @@ TextureCache::TextureCache(GraphicContext& graphics, CommandScheduler& scheduler
 		m_trigger_gc_memory  = limits.trigger;
 		m_pressure_gc_memory = limits.pressure;
 		m_critical_gc_memory = limits.critical;
+		CardMemory::SetLimit(m_critical_gc_memory);
 		std::printf("texture cache: %s limits, budget %llu MiB, collects from %llu, pressure %llu, critical %llu MiB\n",
 		            NewGcLimitsEnabled() ? "new" : "former", static_cast<unsigned long long>(budget >> 20u),
 		            static_cast<unsigned long long>(limits.trigger >> 20u),
@@ -4546,6 +4548,17 @@ vk::ImageView TextureCache::FindTexture(ImageId id, const ImageDesc& desc) {
 	return image.FindView(desc.view_info);
 }
 
+// `target` is the image's flag for a color or a depth target. The first time, its memory moves from the textures to the
+// targets of the log's "card-memory: " line.
+static void NoteTarget(const GraphicContext& graphics, Image& image, bool& target) {
+	if (!target) [[unlikely]] {
+		target = true;
+		if (image.backing.allocation != nullptr) {
+			CardMemory::Move(CardMemory::Group::Targets, graphics.allocator, image.backing.allocation);
+		}
+	}
+}
+
 vk::ImageView TextureCache::FindRenderTarget(ImageId id, const ImageDesc& desc) {
 	ForkGuard("target view");
 	if (desc.type != BindingType::RenderTarget) {
@@ -4559,7 +4572,7 @@ vk::ImageView TextureCache::FindRenderTarget(ImageId id, const ImageDesc& desc) 
 	}
 	TouchImage(image);
 	MarkGpuModified(image);
-	image.usage.render_target = true;
+	NoteTarget(m_graphics, image, image.usage.render_target);
 	RefreshImage(id);
 	CommitGpuWrite(image);
 	TrackImageDownload(id, image);
@@ -4579,7 +4592,7 @@ vk::ImageView TextureCache::FindDepthTarget(ImageId id, const ImageDesc& desc) {
 	}
 	TouchImage(image);
 	MarkGpuModified(image);
-	image.usage.depth_target = true;
+	NoteTarget(m_graphics, image, image.usage.depth_target);
 	// KYTY_DEPTH_EPOCH_EXACT=1: bump the clean epoch only when the stencil or metadata description
 	// changes (IsTextureClean reads HasStencil; the views follow both).
 	const bool epoch_change = !DepthEpochExactEnabled() ||
@@ -6426,6 +6439,8 @@ bool TextureCache::CollectGarbage(bool pressure_only) {
 	if (m_graphics.CanReportMemoryUsage()) {
 		m_total_used_memory = m_graphics.GetDeviceMemoryUsage();
 	}
+	static bool was_critical = false;
+	CardMemory::NoteCollector(m_total_used_memory >= m_critical_gc_memory, was_critical);
 	if (m_total_used_memory < (pressure_only ? m_pressure_gc_memory : m_trigger_gc_memory)) {
 		return false;
 	}

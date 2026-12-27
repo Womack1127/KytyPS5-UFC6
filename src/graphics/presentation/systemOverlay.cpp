@@ -15,6 +15,7 @@
 #include "common/stringUtils.h"
 #include "common/switches.h"
 #include "gpu_blit_shaders/gpu_imgui_hdr_spv.h"
+#include "graphics/host_gpu/cardMemory.h"
 #include "graphics/host_gpu/graphicContext.h"
 #include "graphics/host_gpu/renderer/debug.h"
 #include "graphics/presentation/ddsImage.h"
@@ -514,7 +515,7 @@ ImGuiKey ControllerButtonToKey(int button) {
 
 PFN_vkVoidFunction LoadVulkanFunction(const char* name, void* user_data) {
 	auto& graphics = *static_cast<GraphicContext*>(user_data);
-	return graphics.instance.getProcAddr(name);
+	return CardMemory::CountedFunction(name, graphics.instance.getProcAddr(name));
 }
 
 void CheckVulkanResult(VkResult result) {

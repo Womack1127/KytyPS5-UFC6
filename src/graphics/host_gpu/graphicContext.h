@@ -8,6 +8,7 @@
 #include "common/abi.h"
 #include "common/common.h"
 #include "common/threads.h"
+#include "graphics/host_gpu/cardMemoryLine.h"
 #include "graphics/host_gpu/vulkanCommon.h" // IWYU pragma: export
 
 #include <array>
@@ -196,7 +197,9 @@ struct GraphicContext {
 		bool     device_local     = false;
 	};
 	[[nodiscard]] std::vector<HeapUsage> GetHeapUsage() const;
-	[[nodiscard]] bool     CreateImage(const vk::ImageCreateInfo& info, VulkanImage& image);
+	// `group`: whose memory it is, for the log's "card-memory: " line.
+	[[nodiscard]] bool     CreateImage(const vk::ImageCreateInfo& info, VulkanImage& image,
+	                                   CardMemory::Group group = CardMemory::Group::Other);
 	// Why this thread's last CreateImage returned false (eSuccess when it never did), for the message of
 	// the caller that ends the game: a full card (#53) read "failed to create image" without a reason.
 	[[nodiscard]] static vk::Result LastCreateImageError() noexcept;

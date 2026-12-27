@@ -8,6 +8,7 @@
 #include "common/switches.h"
 #include "graphics/guest_gpu/gpu_defs.h"
 #include "graphics/host_gpu/aftermath.h"
+#include "graphics/host_gpu/cardMemory.h"
 #include "graphics/host_gpu/portability.h"
 
 #include <array>
@@ -175,6 +176,9 @@ vk::Format VulkanFormat(Prospero::BufferFormat guest_format) {
 
 void RequireVulkanSuccess(vk::Result result, const char* operation) {
 	if (result != vk::Result::eSuccess) {
+		if (result == vk::Result::eErrorOutOfDeviceMemory || result == vk::Result::eErrorOutOfHostMemory) {
+			CardMemory::Failed();
+		}
 		EXIT("%s failed: %s (%d)\n", operation, vk::to_string(result).c_str(),
 		     static_cast<int>(result));
 	}

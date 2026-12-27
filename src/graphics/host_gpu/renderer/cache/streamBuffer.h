@@ -7,6 +7,7 @@
 
 #include "common/abi.h"
 #include "common/common.h"
+#include "graphics/host_gpu/cardMemoryLine.h"
 #include "graphics/host_gpu/vulkanCommon.h"
 
 #include <cstdint>
@@ -52,7 +53,8 @@ inline constexpr vk::BufferUsageFlags AllFlags =
 class Buffer {
 public:
 	Buffer(GraphicContext& graphics, CommandScheduler& scheduler, MemoryUsage usage,
-	       uint64_t cpu_address, vk::BufferUsageFlags flags, uint64_t size, bool host_cached = false);
+	       uint64_t cpu_address, vk::BufferUsageFlags flags, uint64_t size, bool host_cached = false,
+	       CardMemory::Group group = CardMemory::Group::Copies);
 	~Buffer();
 	KYTY_CLASS_NO_COPY(Buffer);
 
@@ -126,7 +128,7 @@ class StreamBuffer final: public Buffer {
 public:
 	StreamBuffer(GraphicContext& graphics, CommandScheduler& scheduler, MemoryUsage usage,
 	             uint64_t size, vk::BufferUsageFlags extra_flags = {},
-	             bool host_cached = false);
+	             bool host_cached = false, CardMemory::Group group = CardMemory::Group::Copies);
 
 	[[nodiscard]] std::pair<uint8_t*, uint64_t> Map(uint64_t size, uint64_t alignment = 0,
 	                                                bool allow_wait = true);

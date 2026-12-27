@@ -235,7 +235,7 @@ void Presenter::Frame::Configure(GraphicContext& graphics, vk::Extent2D extent, 
 	               vk::ImageUsageFlagBits::eSampled;
 	create.sharingMode = vk::SharingMode::eExclusive;
 	create.samples     = vk::SampleCountFlagBits::e1;
-	if (!graphics.CreateImage(create, dst)) {
+	if (!graphics.CreateImage(create, dst, CardMemory::Group::Screen)) {
 		EXIT("failed to allocate prepared presentation image, extent=%ux%u format=%d\n",
 		     extent.width, extent.height, static_cast<int>(format));
 	}
@@ -1352,7 +1352,7 @@ bool Swapchain::EnsureFgUiImage() {
 	                       vk::ImageUsageFlagBits::eTransferSrc | vk::ImageUsageFlagBits::eTransferDst;
 	create.sharingMode   = vk::SharingMode::eExclusive;
 	create.samples       = vk::SampleCountFlagBits::e1;
-	if (!graphics.CreateImage(create, m_fg_ui_image)) {
+	if (!graphics.CreateImage(create, m_fg_ui_image, CardMemory::Group::FrameGen)) {
 		std::printf("FG: warning: could not allocate %ux%u UI texture; overlays will composite onto "
 		            "the backbuffer\n",
 		            m_extent.width, m_extent.height);

@@ -22,6 +22,7 @@
 #include "common/logging/log.h"
 #include "common/profiler.h"
 #include "common/switches.h"
+#include "graphics/host_gpu/cardMemory.h"
 #include "graphics/host_gpu/graphicContext.h"
 #include "graphics/host_gpu/handleRegistry.h"
 #include "graphics/host_gpu/renderer/debug.h"
@@ -231,6 +232,7 @@ bool GraphicContext::CreateAllocator() {
 		LOGF("vmaCreateAllocator failed: %s\n", vk::to_string(result).c_str());
 		return false;
 	}
+	CardMemory::Start(*this);
 	return true;
 }
 
@@ -238,6 +240,7 @@ void GraphicContext::DestroyAllocator() {
 	if (allocator == nullptr) {
 		return;
 	}
+	CardMemory::Stop();
 	{
 		std::scoped_lock lock(g_small_image_pool.mutex);
 		if (g_small_image_pool.pool != VK_NULL_HANDLE) {
@@ -247,6 +250,56 @@ void GraphicContext::DestroyAllocator() {
 	}
 	vmaDestroyAllocator(allocator);
 	allocator = nullptr;
+}
+
+uint32_t CardMemory::CardHeaps(const GraphicContext& graphics) noexcept {
+	const bool  discrete   = graphics.physical_device_properties.deviceType == vk::PhysicalDeviceType::eDiscreteGpu;
+	const auto& properties = graphics.physical_device_memory_properties;
+	uint32_t    heaps      = 0;
+	for (uint32_t heap = 0; heap < properties.memoryHeapCount; heap++) {
+		if (!discrete || static_cast<bool>(properties.memoryHeaps[heap].flags & vk::MemoryHeapFlagBits::eDeviceLocal)) {
+			heaps |= 1u << heap;
+		}
+	}
+	return heaps;
+}
+
+// Without the allocator's locks and without the cached budget's: vmaGetHeapBudgets may hold both while it asks the driver,
+// and the graphics thread takes them, too. The allocator's own counters are atomic.
+CardMemory::Totals CardMemory::ReadTotals(const GraphicContext& graphics) noexcept {
+	Totals totals;
+	if (graphics.allocator == nullptr) {
+		return totals;
+	}
+	const auto  card       = CardHeaps(graphics);
+	const auto& properties = graphics.physical_device_memory_properties;
+	const auto& counts     = graphics.allocator->m_Budget;
+	for (uint32_t heap = 0; heap < properties.memoryHeapCount; heap++) {
+		const auto allocated = static_cast<int64_t>(counts.m_AllocationBytes[heap].load(std::memory_order_relaxed));
+		if ((card >> heap & 1u) == 0) {
+			totals.pc += allocated;
+			continue;
+		}
+		totals.allocated += allocated;
+		totals.blocks += static_cast<int64_t>(counts.m_BlockBytes[heap].load(std::memory_order_relaxed));
+		totals.budget += static_cast<int64_t>(properties.memoryHeaps[heap].size);
+	}
+	if (graphics.memory_budget_ext_enabled && g_budget_cache.fetch != nullptr) {
+		VkPhysicalDeviceMemoryBudgetPropertiesEXT budget {};
+		budget.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT;
+		VkPhysicalDeviceMemoryProperties2 asked {};
+		asked.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_PROPERTIES_2;
+		asked.pNext = &budget;
+		g_budget_cache.fetch(graphics.physical_device, &asked);
+		totals.used = totals.budget = 0;
+		for (uint32_t heap = 0; heap < properties.memoryHeapCount; heap++) {
+			if ((card >> heap & 1u) != 0) {
+				totals.used += static_cast<int64_t>(budget.heapUsage[heap]);
+				totals.budget += static_cast<int64_t>(budget.heapBudget[heap]);
+			}
+		}
+	}
+	return totals;
 }
 
 void GraphicContext::LogMemoryBudget() const {
@@ -394,7 +447,7 @@ vk::Result GraphicContext::LastCreateImageError() noexcept {
 	return t_last_create_image_error;
 }
 
-bool GraphicContext::CreateImage(const vk::ImageCreateInfo& exclusive_info, VulkanImage& image) {
+bool GraphicContext::CreateImage(const vk::ImageCreateInfo& exclusive_info, VulkanImage& image, CardMemory::Group group) {
 	KYTY_PROFILER_FUNCTION();
 	EXIT_IF(allocator == nullptr || image.image != nullptr || image.allocation != nullptr);
 
@@ -419,6 +472,7 @@ bool GraphicContext::CreateImage(const vk::ImageCreateInfo& exclusive_info, Vulk
 			image.image      = found->image;
 			image.allocation = found->allocation;
 			g_recycled.erase(found);
+			CardMemory::Move(group, allocator, image.allocation);
 			image.format     = image_info.format;
 			image.image_type = image_info.imageType;
 			image.extent     = image_info.extent;
@@ -446,9 +500,9 @@ bool GraphicContext::CreateImage(const vk::ImageCreateInfo& exclusive_info, Vulk
 		    pool != VK_NULL_HANDLE) {
 			auto pooled = alloc_info;
 			pooled.pool = pool;
-			result      = static_cast<vk::Result>(vmaCreateImage(
-			         allocator, static_cast<const vk::ImageCreateInfo::NativeType*>(image_info),
-			         &pooled, &native_image, &image.allocation, nullptr));
+			result      = static_cast<vk::Result>(CardMemory::CreateImage(
+			         group, allocator, static_cast<const vk::ImageCreateInfo::NativeType*>(image_info),
+			         &pooled, &native_image, &image.allocation));
 			if (result != vk::Result::eSuccess) {
 				// Another memory type, or the pool is out of memory: allocate as before.
 				native_image     = VK_NULL_HANDLE;
@@ -458,13 +512,14 @@ bool GraphicContext::CreateImage(const vk::ImageCreateInfo& exclusive_info, Vulk
 	}
 	if (native_image == VK_NULL_HANDLE) {
 		result = static_cast<vk::Result>(
-		    vmaCreateImage(allocator, static_cast<const vk::ImageCreateInfo::NativeType*>(image_info),
-		                   &alloc_info, &native_image, &image.allocation, nullptr));
+		    CardMemory::CreateImage(group, allocator, static_cast<const vk::ImageCreateInfo::NativeType*>(image_info),
+		                            &alloc_info, &native_image, &image.allocation));
 	}
 	image.image = native_image;
 	if (result != vk::Result::eSuccess) {
 		t_last_create_image_error = result;
 		LogMemoryBudget();
+		CardMemory::Failed();
 		return false;
 	}
 
@@ -493,6 +548,7 @@ void GraphicContext::DeleteImage(VulkanImage& image) {
 	HandleRegistry::Unregister(reinterpret_cast<uint64_t>(static_cast<VkImage>(image.image)));
 	if (image.recyclable) {
 		std::scoped_lock lock {g_recycled_mutex};
+		CardMemory::Move(CardMemory::Group::Kept, allocator, image.allocation);
 		g_recycled.push_back({image.image, image.allocation, image.format, image.image_type,
 		                      image.extent, image.layers, image.mip_levels, image.samples,
 		                      image.usage, image.flags, ++g_recycled_serial});
@@ -506,7 +562,7 @@ void GraphicContext::DeleteImage(VulkanImage& image) {
 		}
 	}
 	if (destroy_image) {
-		vmaDestroyImage(allocator, destroy_image, destroy_allocation);
+		CardMemory::DestroyImage(allocator, destroy_image, destroy_allocation);
 	}
 	image.image      = nullptr;
 	image.allocation = nullptr;

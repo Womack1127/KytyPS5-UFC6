@@ -145,7 +145,7 @@ jobs:
     # resource_materialization, ngs2_sampler, kernel_file_system, shader_recompiler_compute.
     env:
       TESTS: >-
-        kernel_wait game_patch fork_worker fork_repeat fork_runs hitch_line last_work fork_hooks fork_hooks_more fork_tables fork_tables_off fork_vertex fork_vertex_off fork_vertex_workers fork_vertex_ahead chain_order lock_diet fork_draw_counts host_launcher virtual_memory_allocation event_queue_lifetime sync_on_address memory_tracker page_manager
+        kernel_wait game_patch fork_worker fork_repeat fork_runs hitch_line last_work fork_hooks fork_hooks_more fork_tables fork_tables_off fork_vertex fork_vertex_off fork_vertex_workers fork_vertex_ahead chain_order lock_diet fork_draw_counts card_memory host_launcher virtual_memory_allocation event_queue_lifetime sync_on_address memory_tracker page_manager
         image_page_table scalar_provenance shader_vertex_metadata shader_precompile_record mesh_dispatch lru_cache
         bit_array core_rank fault_guard windows_schedule crowd debug_pictures pad_map coord_fix key_names frame_statistics latency_meter latency_meter_off audio_out2_port audio_diag audio_mix audio_out_timing pad_haptics
         controller_settings archive_file avplayer_file save_data_memory save_data_dialog ime_dialog trophy_system
@@ -234,7 +234,7 @@ jobs:
           MALLOC_PERTURB_: 165
           CHECKS: >-
             command-stream context-state scheduler suspend-point stream-buffer mapped-range bda-page-table
-            shader-data-storage push-constant-bank descriptor-heap host-image-allocation image-view-cache
+            shader-data-storage push-constant-bank descriptor-heap host-image-allocation card-memory image-view-cache
             image-transition layered-image sampled-depth-resource storage-sampled rt1d dcc-clear depth-feedback
             depth-readback fmask pm4-wait pm4-draw-multi rewind draw-offset polygon-mode clip-control position-w
             tessellation present-downscale occlusion-dump reference-clock system-dialog fp32-compare med3-i16

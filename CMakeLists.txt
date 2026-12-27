@@ -892,6 +892,11 @@ add_custom_target(fork_vertex_off_tests DEPENDS fork_vertex_tests) # (The same p
 add_custom_target(fork_vertex_workers_tests DEPENDS fork_vertex_tests)
 add_custom_target(fork_vertex_ahead_tests DEPENDS fork_vertex_tests)
 
+# The log's "card-memory: " line; against a real allocator: shader_recompiler_compute_tests --card-memory-only.
+add_executable(card_memory_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/CardMemoryTests.cpp")
+target_include_directories(card_memory_tests PRIVATE ${inc_headers})
+target_link_libraries(card_memory_tests Threads::Threads)
+
 add_executable(host_launcher_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/HostLauncherTests.cpp")
 target_link_libraries(host_launcher_tests common fmt::fmt)
 target_include_directories(host_launcher_tests PRIVATE ${inc_headers})
@@ -1007,6 +1012,7 @@ if(BUILD_TESTING)
 	add_test(NAME fork_vertex_off COMMAND $<TARGET_FILE:fork_vertex_tests> off)
 	add_test(NAME fork_vertex_workers COMMAND $<TARGET_FILE:fork_vertex_tests> workers)
 	add_test(NAME fork_vertex_ahead COMMAND $<TARGET_FILE:fork_vertex_tests> ahead)
+	add_test(NAME card_memory COMMAND $<TARGET_FILE:card_memory_tests>)
 	add_test(NAME host_launcher COMMAND $<TARGET_FILE:host_launcher_tests>)
 	add_test(NAME audio_out2_port COMMAND $<TARGET_FILE:audio_out2_port_tests>)
 	add_test(NAME audio_diag COMMAND $<TARGET_FILE:audio_diag_tests>)
@@ -1023,6 +1029,8 @@ if(BUILD_TESTING)
 	add_test(NAME shader_recompiler_compute COMMAND $<TARGET_FILE:shader_recompiler_compute_tests>)
 	add_test(NAME performance_memory
 	         COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --performance-memory-only)
+	add_test(NAME card_memory_gpu
+	         COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --card-memory-only)
 	add_test(NAME shader_precompile_gpu
 	         COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --shader-precompile-only)
 	add_test(NAME shader_recompiler_helper_quad
@@ -1122,6 +1130,7 @@ if(BUILD_TESTING)
 		chain_order_tests
 		fork_tables_tests
 		fork_vertex_tests
+		card_memory_tests
 		host_launcher_tests
 		sync_on_address_tests
 		shader_recompiler_compute_tests

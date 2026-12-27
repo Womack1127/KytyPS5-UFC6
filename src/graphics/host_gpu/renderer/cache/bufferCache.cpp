@@ -6,6 +6,7 @@
 #include "graphics/host_gpu/renderer/forkJoin.h"
 #include "graphics/host_gpu/renderer/hitStats.h"
 #include "graphics/host_gpu/renderer/passCensus.h"
+#include "graphics/host_gpu/cardMemory.h"
 #include "graphics/host_gpu/renderer/cache/bufferCache.h"
 #include "graphics/host_gpu/renderer/cache/gcLimits.h"
 
@@ -889,7 +890,7 @@ BufferCache::BufferCache(GraphicContext& graphics, CommandScheduler& scheduler,
     : m_graphics(graphics), m_scheduler(scheduler), m_fault_manager(graphics, scheduler, *this),
       m_gds_buffer(graphics, scheduler, MemoryUsage::Stream, 0, AllFlags, GdsBufferSize),
       m_bda_pagetable_buffer(graphics, scheduler, MemoryUsage::DeviceLocal, 0, AllFlags,
-                             BDA_PAGETABLE_SIZE),
+                             BDA_PAGETABLE_SIZE, false, CardMemory::Group::Table),
       m_bda_zero_page(graphics, scheduler, MemoryUsage::DeviceLocal, 0,
                       AllFlags | vk::BufferUsageFlagBits::eShaderDeviceAddress, CACHING_PAGESIZE),
       m_memory_tracker(page_manager),
@@ -986,6 +987,7 @@ BufferCache::BufferCache(GraphicContext& graphics, CommandScheduler& scheduler,
 		m_trigger_gc_memory  = std::max(m_trigger_gc_memory, limits.pressure);
 		m_critical_gc_memory = std::max(m_critical_gc_memory, limits.critical);
 	}
+	CardMemory::SetLimit(m_critical_gc_memory);
 }
 
 BufferCache::~BufferCache() {
@@ -2149,7 +2151,8 @@ BufferId BufferCache::CreateBuffer(uint64_t vaddr, uint64_t size) {
 
 	const auto id = m_slot_buffers.insert(
 	    m_graphics, m_scheduler, MemoryUsage::DeviceLocal, overlap.begin,
-	    AllFlags | vk::BufferUsageFlagBits::eShaderDeviceAddress, overlap.end - overlap.begin);
+	    AllFlags | vk::BufferUsageFlagBits::eShaderDeviceAddress, overlap.end - overlap.begin, false,
+	    CardMemory::Group::Buffers);
 	const auto& buffer = m_slot_buffers[id];
 	SetVulkanObjectNameF(m_graphics.device, buffer.Handle(),
 	                     "Kyty.GameBuffer[guest=0x{:016x} size=0x{:x}]", overlap.begin,
@@ -4033,7 +4036,8 @@ void BufferCache::EnsureForkStream(uint32_t lanes) {
 		}
 		if (m_fork_stream[lane] == nullptr) {
 			m_fork_stream[lane] = std::make_unique<StreamBuffer>(m_graphics, m_scheduler, MemoryUsage::Stream, 32 * MiB,
-			                                                     StreamRingFlags(), StreamRingInHostMemory());
+			                                                     StreamRingFlags(), StreamRingInHostMemory(),
+			                                                     CardMemory::Group::Threads);
 		}
 	}
 }
@@ -5343,6 +5347,8 @@ void BufferCache::RunGarbageCollector() {
 		return value != nullptr ? std::strtoull(value, nullptr, 10) : uint64_t {60};
 	}();
 	const bool over_trigger = m_total_used_memory >= m_trigger_gc_memory;
+	static bool was_critical = false;
+	CardMemory::NoteCollector(over_trigger && m_total_used_memory >= m_critical_gc_memory, was_critical);
 	if (!over_trigger && (idle_frames == 0 || tick <= idle_frames)) {
 		return;
 	}

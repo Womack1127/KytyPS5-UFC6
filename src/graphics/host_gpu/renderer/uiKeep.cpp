@@ -96,7 +96,7 @@ bool MakePicture(Picture& picture, vk::Format format, vk::Extent2D extent, vk::I
 	create.usage         = usage;
 	create.sharingMode   = vk::SharingMode::eExclusive;
 	create.samples       = vk::SampleCountFlagBits::e1;
-	if (!g_graphics->CreateImage(create, picture.image)) {
+	if (!g_graphics->CreateImage(create, picture.image, CardMemory::Group::FrameGen)) {
 		return false;
 	}
 	picture.view = MakeView(picture.image.image, format, usage & ~vk::ImageUsageFlagBits::eTransferDst);

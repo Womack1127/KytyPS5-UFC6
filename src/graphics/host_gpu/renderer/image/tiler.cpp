@@ -8,6 +8,7 @@
 #include "common/assert.h"
 #include "common/switches.h"
 #include "gpu_tiler_shaders/gpu_tiler_demote_d16_spv.h"
+#include "graphics/host_gpu/cardMemory.h"
 #include "graphics/host_gpu/handleRegistry.h"
 #include "graphics/host_gpu/portability.h"
 #include "gpu_tiler_shaders/gpu_tiler_depth_spv.h"
@@ -167,8 +168,9 @@ struct TileManager::ScratchPool {
 	~ScratchPool() {
 		for (const auto& scratch: idle) {
 			HandleRegistry::Unregister(reinterpret_cast<uint64_t>(static_cast<VkBuffer>(scratch.buffer)));
-			vmaDestroyBuffer(allocator, scratch.buffer, scratch.allocation);
+			CardMemory::DestroyBuffer(allocator, scratch.buffer, scratch.allocation);
 		}
+		CardMemory::NoteIdleScratch(0);
 	}
 	KYTY_CLASS_NO_COPY(ScratchPool);
 
@@ -188,6 +190,7 @@ struct TileManager::ScratchPool {
 		out = *best;
 		idle_bytes -= best->capacity;
 		idle.erase(best);
+		CardMemory::NoteIdleScratch(idle_bytes);
 		return true;
 	}
 
@@ -203,10 +206,11 @@ struct TileManager::ScratchPool {
 				idle_bytes -= idle.front().capacity;
 				idle.erase(idle.begin());
 			}
+			CardMemory::NoteIdleScratch(idle_bytes);
 		}
 		for (const auto& old: evicted) {
 			HandleRegistry::Unregister(reinterpret_cast<uint64_t>(static_cast<VkBuffer>(old.buffer)));
-			vmaDestroyBuffer(allocator, old.buffer, old.allocation);
+			CardMemory::DestroyBuffer(allocator, old.buffer, old.allocation);
 		}
 	}
 
@@ -323,8 +327,8 @@ TileManager::Scratch TileManager::AllocateScratch(uint64_t size) {
 	VkBuffer      buffer = VK_NULL_HANDLE;
 	VmaAllocation memory = nullptr;
 	const auto    raw    = static_cast<VkBufferCreateInfo>(create);
-	RequireVulkanSuccess(static_cast<vk::Result>(vmaCreateBuffer(
-	                         m_graphics.allocator, &raw, &allocate, &buffer, &memory, nullptr)),
+	RequireVulkanSuccess(static_cast<vk::Result>(CardMemory::CreateBuffer(
+	                         CardMemory::Group::Scratch, m_graphics.allocator, &raw, &allocate, &buffer, &memory, nullptr)),
 	                     "allocate TileManager scratch buffer");
 	HandleRegistry::Register(reinterpret_cast<uint64_t>(buffer), HandleRegistry::Kind::Buffer,
 	                         "TileManager scratch");
@@ -369,7 +373,7 @@ TileManager::ScratchScope::~ScratchScope() {
 			for (const auto& scratch: scratches) {
 				HandleRegistry::Unregister(
 				    reinterpret_cast<uint64_t>(static_cast<VkBuffer>(scratch.buffer)));
-				vmaDestroyBuffer(allocator, scratch.buffer, scratch.allocation);
+				CardMemory::DestroyBuffer(allocator, scratch.buffer, scratch.allocation);
 			}
 		});
 	} else {
@@ -394,7 +398,7 @@ void TileManager::DeferRelease(Scratch scratch) {
 			scheduler->DeferOperation([allocator, scratch] {
 				HandleRegistry::Unregister(
 				    reinterpret_cast<uint64_t>(static_cast<VkBuffer>(scratch.buffer)));
-				vmaDestroyBuffer(allocator, scratch.buffer, scratch.allocation);
+				CardMemory::DestroyBuffer(allocator, scratch.buffer, scratch.allocation);
 			});
 		});
 		return;

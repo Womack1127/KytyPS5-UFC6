@@ -41,6 +41,10 @@ Every 5 seconds the log now gets two lines, `latency:` and right below it `laten
 
 `KYTY_LATENCY_OVERLAY=1` in `launcher-env.txt` also shows the estimate in the overlay. `KYTY_LATENCY=0` turns all of it off.
 
+**Graphics cards with 6 or 8 GB: what to paste (for testers)**
+- Play two or three fights. Then click **Open log**, search for `card-memory:` and paste the **last three lines** that start with it, together with your card and your settings for resolution, upscaling and frame generation. These lines say, in MiB, what is on your card: what we *keep* of the game's pictures and buffers (we only throw things out when room gets short, so this is more than the game needs), and what our engine adds. `tight` means the card is short of room.
+- If the game closed because memory was full, click **Report a problem** right after it. The form then has such a line in it already; please leave it there.
+
 **The report that helps most after a crash**
 1. After a crash, press PLAY. The launcher asks *"Start this one as a crash report run?"* Choose **Yes**. That run is slower and has Multi-thread rendering off; your settings stay as they are.
 2. Make the crash happen again.

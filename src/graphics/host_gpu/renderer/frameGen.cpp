@@ -1021,7 +1021,7 @@ static bool EnsureCopyLocked(const Image& source, std::unique_ptr<VulkanImage>& 
 	create.sharingMode = vk::SharingMode::eExclusive;
 	create.samples     = vk::SampleCountFlagBits::e1;
 	copy               = std::make_unique<VulkanImage>();
-	if (!g_capture_graphics->CreateImage(create, *copy)) {
+	if (!g_capture_graphics->CreateImage(create, *copy, CardMemory::Group::FrameGen)) {
 		copy.reset();
 		static bool warned = false;
 		if (!std::exchange(warned, true)) {

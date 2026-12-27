@@ -2204,6 +2204,13 @@ public:
     EnsureRuntimeContext();
     return Renderer();
   }
+  // A context of its own, with the engine's allocator (GraphicContext::CreateAllocator).
+  void OwnContext(GraphicContext &context) {
+    DescribeCard(context);
+    context.memory_budget_ext_enabled = true;
+    Require("VulkanHarness", "own context", context.CreateAllocator(),
+            "the engine's allocator was not created");
+  }
 
   void CheckHostImageAllocation() {
     constexpr const char *name = "HostImageAllocation";
@@ -18688,10 +18695,8 @@ private:
     return *m_renderer;
   }
 
-  void EnsureRuntimeContext() {
-    if (m_runtime_context.allocator != nullptr) {
-      return;
-    }
+  // What the engine's window code would have found out about this card.
+  void DescribeCard(GraphicContext &context) {
     namespace Exception = Common::HostException;
     Require("VulkanHarness", "guest fault handler",
             Exception::InstallHandler([](const Exception::ExceptionInfo &info) {
@@ -18706,23 +18711,23 @@ private:
               return LibKernel::Memory::HandleGpuFault(access, info.access_violation_vaddr);
             }),
             "failed to install the production guest-memory fault route");
-    m_runtime_context.instance = m_instance;
-    m_runtime_context.physical_device = m_physical_device;
-    m_runtime_context.device = m_device;
+    context.instance = m_instance;
+    context.physical_device = m_physical_device;
+    context.device = m_device;
     m_physical_device.getProperties(
-        &m_runtime_context.physical_device_properties);
-    m_runtime_context.physical_device_memory_properties = m_memory_properties;
-    m_runtime_context.queue_family = m_queue_family;
-    m_runtime_context.queue = m_queue;
-    m_runtime_context.attachment_feedback_loop_enabled =
+        &context.physical_device_properties);
+    context.physical_device_memory_properties = m_memory_properties;
+    context.queue_family = m_queue_family;
+    context.queue = m_queue;
+    context.attachment_feedback_loop_enabled =
         m_feedback_loop_supported;
-    m_runtime_context.attachment_feedback_loop_dynamic_enabled =
+    context.attachment_feedback_loop_dynamic_enabled =
         m_feedback_dynamic_supported;
-    m_runtime_context.provoking_vertex_last_enabled =
+    context.provoking_vertex_last_enabled =
         m_provoking_vertex_supported;
-    m_runtime_context.conditional_rendering_enabled =
+    context.conditional_rendering_enabled =
         m_conditional_rendering_supported;
-    m_runtime_context.hardware_storage_buffer_bounds =
+    context.hardware_storage_buffer_bounds =
         g_hardware_buffer_bounds_requested && m_hardware_buffer_bounds_supported;
     const vk::PhysicalDeviceImageFormatInfo2 block_texel_view_info{
         .format = vk::Format::eBc1RgbaUnormBlock,
@@ -18733,8 +18738,15 @@ private:
     };
     const auto block_texel_view_props =
         m_physical_device.getImageFormatProperties2(block_texel_view_info);
-    m_runtime_context.supports_block_texel_view =
+    context.supports_block_texel_view =
         block_texel_view_props.result == vk::Result::eSuccess;
+  }
+
+  void EnsureRuntimeContext() {
+    if (m_runtime_context.allocator != nullptr) {
+      return;
+    }
+    DescribeCard(m_runtime_context);
 
     VmaVulkanFunctions functions{};
     functions.vkGetInstanceProcAddr =
@@ -41769,6 +41781,7 @@ void CheckPm4CeCompletion(RenderContext &renderer) {
 
 #include "AttachmentFeedbackTests.inc"
 #include "PerformanceMemoryTests.inc"
+#include "CardMemoryGpuTests.inc"
 #include "ShaderPrecompileGpuTests.inc"
 #include "SrtMaterializationBenchmark.inc"
 
@@ -41834,6 +41847,11 @@ int main(int argc, char **argv) {
   if (argc == 2 && std::strcmp(argv[1], "--shader-precompile-only") == 0) {
     VulkanHarness vulkan;
     CheckShaderPrecompileGpu(vulkan);
+    return 0;
+  }
+  if (argc == 2 && std::strcmp(argv[1], "--card-memory-only") == 0) {
+    VulkanHarness vulkan;
+    CheckCardMemory(vulkan);
     return 0;
   }
   if (argc == 2 && std::strcmp(argv[1], "--performance-memory-only") == 0) {

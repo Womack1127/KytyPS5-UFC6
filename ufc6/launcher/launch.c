@@ -1930,7 +1930,7 @@ void LaunchOpenLastLog(void)
    lines that come every few seconds with a measurement (they would push out what stands before them). */
 static int LogLineIdle(const char *l, int n)
 {
-    static const char *const DROP[] = { "Please send this report", "--- Build ---", "hitch-detail: ", "latency: ", "latency-order: " };
+    static const char *const DROP[] = { "Please send this report", "--- Build ---", "hitch-detail: ", "latency: ", "latency-order: ", "card-memory: " };
     int blank = 1;
     for (int i = 0; i < n && blank; i++) blank = isspace((unsigned char)l[i]) != 0;
     if (blank) return 1;
@@ -1982,6 +1982,9 @@ static int LogLineCost(const char *l, int n, int lineMax, int left)
      2. the first 12 calls of the "stack:" line (an engine stack has up to 48);
      3. what the graphics card was doing: CAUSE, in its order. They stand far above the end. The "gpu-last" lines come best
         clue first: when one does not fit, it loses the shaders at its end, and the ones behind it stay out;
+        Last among them, how the graphics card's memory splits, and only when what failed says that memory was full, or
+        when nothing says what failed: the last request that found no memory, else the newest line of a card that is over
+        the engine's limit. (After any other crash it would only take room from the engine's last work.)
      4. the lines in front of what failed, from the build's name upwards, then what came behind the stack.
    The form has them in the order of the log. A log without 1 keeps at least half of the room for its end.
    At most cap - 1 bytes. */
@@ -1989,10 +1992,10 @@ void LaunchLogEnding(const char *log, char *out, int cap)
 {
     static const struct { const char *start; int most; } CAUSE[] = {
         { "vkQueueSubmit failed", 1 }, { "gpu-checkpoint: ", 2 }, { "device-fault-address: ", 1 }, { "gpu-last: ", 6 },
-        { "device-fault: ", 1 }, { "gpu-wait: ", 1 } };
-    enum { NCAUSE = 6, GPULAST = 3, MAXC = 12, LINEMAX = 160, FRAMES = 12 };
+        { "device-fault: ", 1 }, { "gpu-wait: ", 1 }, { "card-memory: ", 1 } };
+    enum { NCAUSE = 7, GPULAST = 3, CARDMEM = 6, MAXC = 13, LINEMAX = 160, CARDMAX = 200, FRAMES = 12 };
     const char *from = NULL, *end = log + strlen(log), *why = NULL, *stack = NULL, *behind, *fill, *tail, *cl[MAXC];
-    int cn[MAXC], ck[MAXC], cw[MAXC], got[NCAUSE] = { 0 }, nc = 0, k = 0, n, left, took = 0, stackN = 0, stackCut = 0;
+    int cn[MAXC], ck[MAXC], cw[MAXC], got[NCAUSE] = { 0 }, nc = 0, k = 0, n, left, took = 0, stackN = 0, stackCut = 0, noMemory = 0;
     out[0] = 0;
     if (cap < 2) return;
     for (const char *p = log; (p = strstr(p, "Last words")) != NULL; p++) from = p;
@@ -2015,11 +2018,18 @@ void LaunchLogEnding(const char *log, char *out, int cap)
             stack = l; stackN = n;
             for (int i = 0, words = 0; i < n; i++) if (l[i] == ' ' && ++words > FRAMES) { stackN = i; stackCut = l[i + 1] != '\r' && i + 1 < n; break; }
         }
-        else if (*l == 'v' || *l == 'g' || *l == 'd') for (int c = 0; c < NCAUSE && nc < MAXC; c++) if (LogStarts(l, n, CAUSE[c].start)) {
+        else if (*l == 'v' || *l == 'g' || *l == 'd' || *l == 'c') for (int c = 0; c < NCAUSE && nc < MAXC; c++) if (LogStarts(l, n, CAUSE[c].start)) {
+            if (c == CARDMEM) {                                         /* the newest one counts, "now" never does */
+                int failed = LogStarts(l, n, "card-memory: failed ");
+                if (why || (!failed && (noMemory || !LogStarts(l, n, "card-memory: tight ")))) break;
+                noMemory |= failed;
+                for (int i = 0; i < nc; i++) if (ck[i] == c) { cl[i] = l; cn[i] = n; }
+            }
             if (got[c] < CAUSE[c].most) { got[c]++; cl[nc] = l; cn[nc] = n; ck[nc] = c; cw[nc++] = 0; }
             break;
         }
     }
+    if (why && !strstr(why, "OutOfDeviceMemory") && !strstr(why, "OutOfHostMemory")) for (int i = 0; i < nc; i++) if (ck[i] == CARDMEM) ck[i] = NCAUSE;
     left = cap;                                                         /* every line with its line break, which the last one has not */
     behind = end;
     if (why) {                                                          /* 1 and 2 */
@@ -2030,7 +2040,7 @@ void LaunchLogEnding(const char *log, char *out, int cap)
         if (stack) { behind = LogNextLine(stack, end, &n); left -= stackN + (stackCut ? 4 : 0) + 1; }
     } else left = cap / 2;
     for (int c = 0; c < NCAUSE; c++) for (int i = 0; i < nc; i++) if (ck[i] == c && (!why || cl[i] < why)) {        /* 3 */
-        cw[i] = LogLineCost(cl[i], cn[i], LINEMAX, left);
+        cw[i] = LogLineCost(cl[i], cn[i], c == CARDMEM ? CARDMAX : LINEMAX, left);
         if (!cw[i] && c == GPULAST) {                                   /* its first shaders alone */
             int m = cn[i];
             while (m > 0 && !cw[i]) {
@@ -2078,7 +2088,8 @@ void LaunchLogEnding(const char *log, char *out, int cap)
         int c = -1, max = cap - 1 - k, dots = 0;
         next = LogNextLine(l, end, &n);
         for (int i = 0; i < nc; i++) if (cl[i] == l && cw[i]) c = i;
-        if (c >= 0 && l < fill) { if (cn[c] < 0) { n = -cn[c]; dots = 1; } if (max > LINEMAX) max = LINEMAX; }
+        if (c >= 0 && ck[c] == CARDMEM) { if (max > CARDMAX) max = CARDMAX; }
+        else if (c >= 0 && l < fill) { if (cn[c] < 0) { n = -cn[c]; dots = 1; } if (max > LINEMAX) max = LINEMAX; }
         else if (l < fill || l >= tail || LogLineIdle(l, n)) continue;
         else if (l == stack) { n = stackN; dots = stackCut; }
         k += LogLineCopy(l, n, out + k, max);
@@ -2275,6 +2286,11 @@ static int CrashReason(const char *log, int up, wchar_t *out, int cap)
     } else if (strstr(from, "Could not load Vulkan") || strstr(from, "Unable to find a compatible Vulkan Driver") ||
                strstr(from, "but loader supports only") || strstr(from, "Could not query Vulkan loader")) {
         _snwprintf(out, cap, L"Windows has no working Vulkan driver. Install the newest driver of your graphics card, then restart Windows.");
+    } else if (strstr(from, "failed to create buffer in the PC's memory: ErrorOutOf")) {   /* the driver says "device" for that, too */
+        _snwprintf(out, cap, L"The PC's memory was full. Close other programs and browsers, then start the game again.");
+    } else if (strstr(from, "failed to create buffer: ErrorOutOf")) {          /* the engine cannot tell which of the two */
+        _snwprintf(out, cap, L"The memory was full. Close other games and browsers, or choose a lower quality or resolution.");
+        hint = LHINT_VRAM;
     } else if (strstr(from, "ErrorOutOfDeviceMemory") || strstr(from, "ErrorOutOfHostMemory")) {
         _snwprintf(out, cap, L"The graphics card's memory was full. Choose a lower quality or resolution, and close other games and browsers.");
         hint = LHINT_VRAM;
@@ -3903,6 +3919,41 @@ int LaunchSelfTest(void)
             if (strcmp(o, "gpu-last: 1\ngpu-last: 2\ngpu-last: 3\n--- Error ---\nit failed\nin two lines in x.cpp:1\nstack: 0x1")) return 9126;
         }
         {   int bad = SelfTestHitches(2000); if (bad) return bad; }
+        {   /* a card that is short of room: the form gets the newest split, however far above, and only when memory was the end of it */
+            static char lg[16000], plain[8000], o[800], p[800]; wchar_t w[240]; int k, m = 0;
+            static const char NOW[] = "card-memory: now at 30s, 5120 of 7168 MiB, limit 5760: cached buffers 512 textures 1800 targets 900 engine copies 676 table 780 driver 452; PC 640\r\n";
+            static const char LAST[] = "card-memory: tight at 1830s, 5990 of 7168 MiB, limit 5760: cached buffers 812 textures 2210 targets 1030 engine copies 676 table 780 scratch 112 idle 100 kept 123 other 36 gaps 41 driver 70; spilled 9";
+            static const char FAIL[] = "card-memory: failed at 1500s, 7101 of 7168 MiB, limit 5760: cached buffers 9 driver 7092";
+            static const char ENDS[2][300] = { "--- Error ---\r\nfailed to create buffer on the graphics card: ErrorOutOfDeviceMemory, size=0x4000000 usage=0\n in D:\\a\\x\\src\\y.cpp:130\r\nstack:",
+                                               "--- Fatal Error ---\r\nNot implemented (x) in D:\\a\\x\\src\\pm4.cpp:77\r\nstack:" };
+            for (int t = 0; t < 3; t++) {                                /* 0: tight, 1: and one that failed, 2: another crash */
+                k = sprintf(lg, "card-memory: tight at 30s, 5800 of 7168 MiB, limit 5760: cached buffers 1\r\n%s%s", t == 1 ? FAIL : "", t == 1 ? "\r\n" : "");
+                k += sprintf(lg + k, "card-memory: tight at 60s, 5800 of 7168 MiB, limit 5760: cached buffers 2\r\n%s\r\n", LAST);
+                for (int i = 0; i < 40; i++) k += sprintf(lg + k, "%sring line %d of the report\r\n", i % 3 ? "" : NOW, i);
+                k += sprintf(lg + k, "--- Build ---\r\nFork build x 1\r\n%s", ENDS[t == 2]);
+                for (int i = 0; i < 40; i++) k += sprintf(lg + k, " 0x7ff85db8%04x", i);
+                LaunchLogEnding(lg, o, sizeof o);
+                if (strlen(o) > 799 || !strstr(o, "ring line 39 of the report\nFork build x 1\n---") || strstr(o, "now at") || strstr(o, "at 30s") || strstr(o, "at 60s")) return 9180;
+                if (t == 0 && (strncmp(o, LAST, sizeof LAST - 1) || o[sizeof LAST - 1] != '\n')) return 9180;
+                if (t == 1 && (strncmp(o, FAIL, sizeof FAIL - 1) || o[sizeof FAIL - 1] != '\n' || strstr(o, "tight"))) return 9180;
+                if (t < 2 && (LaunchCrashReason(lg, w, 240) != LHINT_VRAM || !wcsstr(w, L"graphics card's memory was full"))) return 9181;
+                if (t < 2) continue;
+                for (int i = m = 0; i < 40; i++) m += sprintf(plain + m, "ring line %d of the report\r\n", i);     /* as if the lines did not exist */
+                m += sprintf(plain + m, "%s", strstr(lg, "--- Build ---"));
+                LaunchLogEnding(plain, p, sizeof p); if (strcmp(o, p)) return 9182;
+            }
+            for (int i = k = m = 0; i < 40; i++) { k += sprintf(lg + k, "%squiet line %d\r\n", NOW, i); m += sprintf(plain + m, "quiet line %d\r\n", i); }
+            LaunchLogEnding(lg, o, sizeof o); LaunchLogEnding(plain, p, sizeof p); if (strcmp(o, p) || !strstr(o, "quiet line 39")) return 9183;   /* a silent end */
+            sprintf(lg + k, "%s\r\nthe end\r\n", LAST); LaunchLogEnding(lg, o, sizeof o); if (!strstr(o, LAST) || !strstr(o, "quiet line 39\ncard-memory: tight at 1830s") || strcmp(o + strlen(o) - 8, "\nthe end")) return 9183;
+            k = sprintf(lg, "vkQueueSubmit failed: a\ngpu-checkpoint: 1\ngpu-checkpoint: 2\ndevice-fault-address: a\ngpu-last: 1\ngpu-last: 2\ngpu-last: 3\ngpu-last: 4\n"
+                            "gpu-last: 5\ngpu-last: 6\ndevice-fault: a\ngpu-wait: a\ncard-memory: tight 1\n");
+            for (int i = 0; i < 60; i++) k += sprintf(lg + k, "ring line %d of the report\n", i);
+            sprintf(lg + k, "--- Error ---\nErrorOutOfDeviceMemory\n"); LaunchLogEnding(lg, o, sizeof o); if (!strstr(o, "gpu-wait: a\ncard-memory: tight 1\nring line ")) return 9184;   /* with every other cause */
+            if (LaunchCrashReason("--- Error ---\nfailed to create buffer in the PC's memory: ErrorOutOfDeviceMemory, size=0x20000000 usage=1\n", w, 240) != LHINT_SAID ||
+                !wcsstr(w, L"The PC's memory was full") || wcsstr(w, L"graphics card")) return 9185;
+            if (LaunchCrashReason("--- Error ---\nfailed to create buffer: ErrorOutOfDeviceMemory, size=0x2000000 usage=3\n", w, 240) != LHINT_VRAM ||
+                !wcsstr(w, L"The memory was full") || wcsstr(w, L"graphics card")) return 9185;
+        }
         {   /* the card the game uses: a laptop lists its built-in chip first */
             static const int gpusLaptop[] = { 128, 6052 }, gpusDesktop[] = { 24135 }, gpusTwo[] = { 8031, 11994 }, gpusNone[] = { 0, 0 };
             static const struct { const int *mb; int n, picked, want; } gpuCases[] = {
