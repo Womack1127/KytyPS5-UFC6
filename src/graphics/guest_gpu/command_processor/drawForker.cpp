@@ -14,6 +14,7 @@
 #include "graphics/host_gpu/renderer/cache/bufferCache.h"
 #include "graphics/host_gpu/renderer/cache/textureCache.h"
 #include "graphics/host_gpu/renderer/commandScheduler.h"
+#include "graphics/host_gpu/renderer/lastWork.h"
 #include "graphics/host_gpu/renderer/hudDrawCounts.h"
 #include "graphics/host_gpu/renderer/pipeline/pipelineCache.h"
 #include "graphics/host_gpu/renderer/render.h"
@@ -587,6 +588,7 @@ uint32_t DrawForker::Finish(CommandProcessor& processor, uint32_t run_end, uint3
 		last       = w;
 		auto& lane = worker.lane;
 		scheduler.SpliceFork(w, worker.capture_begin, worker.capture_end);
+		LastWork::Splice(w, worker.noted_begin, worker.noted_end);
 		m_joined += worker.draws_done;
 		m_renderer.GetBufferCache().ApplyForkTouches(lane.touched_buffers);
 		m_renderer.GetTextureCache().MarkImagesAccessed(lane.touched_images);
@@ -657,6 +659,8 @@ void DrawForker::EndLaneTail(CommandProcessor& processor) {
 	t_image_lane    = 0;
 }
 
+static_assert(LastWork::Workers >= ForkLanes);
+
 void DrawForker::Work(Worker& worker) {
 	if (worker.index == 0) {
 		KYTY_PROFILER_THREAD("Thread_ForkWorker");
@@ -673,6 +677,7 @@ void DrawForker::Work(Worker& worker) {
 	}
 	// Thread_Gpu uses slot 0, the speculation workers and the feeds 1..5.
 	ShaderRecompiler::IR::t_resource_scratch_slot = ShaderRecompiler::IR::ResourcePlan::ScratchSlots - 1u - worker.index;
+	LastWork::Attach(1u + worker.index);
 	worker.gate.SetNote(&worker.lane.bail);
 	// The GPU thread forks every few hundred microseconds inside a pass: spin for the next job.
 	while (worker.gate.TakeJob(std::chrono::microseconds(500))) {
@@ -710,6 +715,7 @@ void DrawForker::RunJob(Worker& worker) {
 	m_draws_done    = 0;
 	capture.Begin(static_cast<VkCommandBuffer>(scheduler.Current().Handle()));
 	m_capture_begin = capture.Mark();
+	worker.noted_begin = worker.noted_end = LastWork::Position();
 
 	uint32_t offset     = job.begin;
 	uint32_t skip_draws = job.skip_draws;
@@ -822,6 +828,8 @@ void DrawForker::RunJob(Worker& worker) {
 				break;
 			}
 			m_draws_done++;
+			// (A draw given up above has left its note behind: the part ends before it.)
+			worker.noted_end = LastWork::Position();
 		}
 		offset += kind.dw;
 	}

@@ -20,6 +20,7 @@
 #include "graphics/host_gpu/renderer/drainStats.h"
 #include "graphics/host_gpu/renderer/gpuZones.h"
 #include "graphics/host_gpu/renderer/hotPathLocks.h"
+#include "graphics/host_gpu/renderer/lastWork.h"
 #include "graphics/host_gpu/vulkanCommon.h"
 
 #include <algorithm>
@@ -147,6 +148,7 @@ CommandScheduler::CommandScheduler(RenderContext& context, GraphicContext& graph
 
 CommandScheduler::~CommandScheduler() {
 	Shutdown();
+	LastWork::Stop(m_master.CurrentTickCell());
 	if (m_cost_map && !m_cost_map_flushed) {
 		FlushCostMapCsv();
 	}
@@ -580,6 +582,7 @@ CommandBuffer& CommandScheduler::BeginCommand() {
 	}
 	if (m_async_submit) {
 		MarkCommandHookThread();
+		LastWork::Attach(0);
 	}
 	if (m_stream != nullptr) {
 		// Its Begin and every command the GPU thread records into it go through the stream.
@@ -1416,12 +1419,18 @@ void CommandScheduler::QueueSubmit(SubmitJob& job) {
 		m_master.ReportFault(result);
 	}
 	EXIT_NOT_IMPLEMENTED(result != vk::Result::eSuccess);
+	if (m_async_submit && !job.part) {
+		LastWork::Submitted(job.tick);
+	}
 }
 
 void CommandScheduler::EnableAsyncSubmit() {
 	// Switching needs no other submitter running; the owner enables it during construction.
 	EXIT_IF(m_async_submit);
 	m_async_submit  = true;
+	// What the card was given last, for the report of a lost device. (Only the render scheduler submits
+	// asynchronously; the presenter's ticks are others.)
+	LastWork::Start(m_master.CurrentTickCell(), m_master.BelievedGpuTickCell(), &m_master.RefusedGpuTickCell());
 	InstallCommandHooks();
 	if (CommandRecordingDeferred()) {
 		m_stream = std::make_unique<CommandStream>();

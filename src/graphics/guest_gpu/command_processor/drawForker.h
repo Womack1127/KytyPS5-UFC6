@@ -173,6 +173,8 @@ private:
 		uint32_t    draws_done    = 0;
 		uint64_t    capture_begin = 0;
 		uint64_t    capture_end   = 0;
+		uint64_t    noted_begin   = 0; // The same two in the lane's notes (LastWork).
+		uint64_t    noted_end     = 0;
 		const char* stop_reason   = nullptr;
 		uint64_t    lane_cx_writes = 1; // The lane's context-write clock (see BeginLaneTail).
 		ForkWorkerGate        gate;

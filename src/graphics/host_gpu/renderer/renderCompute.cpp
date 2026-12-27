@@ -2938,6 +2938,7 @@ bool RenderExecutor::DispatchDirect(uint64_t submit_id, CommandBuffer& buffer,
 		DrainStats::SlowLookupTimer create_timer(DrainStats::Kind::PipelineCreate);
 		return m_context.GetPipelineCache().GetComputePipeline(input_info, compute_program);
 	}();
+	LastWork::FirstUse(pipeline.used, LastWork::Dispatch, input_info.stage.program->shader_hash);
 	static const bool compute_stage_records = [] {
 		const char* text = KYTY_GETENV("KYTY_COMPUTE_STAGE_RECORDS");
 		return text != nullptr && std::strcmp(text, "0") != 0;
@@ -3383,6 +3384,7 @@ bool RenderExecutor::DispatchIndirect(uint64_t submit_id, CommandBuffer& buffer,
 		DrainStats::SlowLookupTimer create_timer(DrainStats::Kind::PipelineCreate);
 		return m_context.GetPipelineCache().GetComputePipeline(input_info, compute_program);
 	}();
+	LastWork::FirstUse(pipeline.used, LastWork::Dispatch, input_info.stage.program->shader_hash);
 	static const bool compute_stage_records = [] {
 		const char* text = KYTY_GETENV("KYTY_COMPUTE_STAGE_RECORDS");
 		return text != nullptr && std::strcmp(text, "0") != 0;

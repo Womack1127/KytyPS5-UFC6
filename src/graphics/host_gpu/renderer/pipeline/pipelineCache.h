@@ -206,6 +206,8 @@ public:
 		bool                    optimize_pending      = false;
 		// Samples bindless images: descriptor set 2 is the bindless table.
 		bool                    uses_bindless         = false;
+		// A draw or dispatch has taken it (LastWork::FirstUse). Beside uses_bindless, which each of them reads anyway.
+		std::atomic<bool>       used {false};
 		// KYTY_DESCRIPTOR_BUFFER: per-set layout sizes and binding offsets.
 		DescriptorBufferSetLayout db_set0_layout;
 		DescriptorBufferSetLayout db_set1_layout;

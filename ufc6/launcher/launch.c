@@ -1888,78 +1888,136 @@ static int NoHalfUtf8(const char *out, int k)
     if (k > 0 && (unsigned char)out[k - 1] >= 0xC0) k--;
     return k;
 }
+/* The first line behind l, or end; *n: the length of l without its line break. */
+static const char *LogNextLine(const char *l, const char *end, int *n)
+{
+    const char *nl = (const char *)memchr(l, '\n', (size_t)(end - l));
+    *n = (int)((nl ? nl : end) - l);
+    return nl ? nl + 1 : end;
+}
+static int LogStarts(const char *l, int n, const char *start)
+{
+    int k = (int)strlen(start);
+    return n >= k && !memcmp(l, start, (size_t)k);
+}
+/* What a line takes in the form (its line break included) when at most max bytes are left, 0: it does not fit. */
+static int LogLineCost(const char *l, int n, int lineMax, int left)
+{
+    char tmp[1024];
+    int w = LogLineCopy(l, n, tmp, lineMax < (int)sizeof tmp ? lineMax : (int)sizeof tmp) + 1;
+    return w <= left && w <= (int)sizeof tmp ? w : 0;
+}
 /* What the log says about the end of the game, for the issue form (many reports come without the zip, and the form's
-   text is all that everyone who answers can read): from the last "Last words" on, else the end of the log, as many whole
+   text is all that everyone who answers can read): from the last "Last words" on, else what matters most, as many whole
    lines as fit. Lines that say nothing about the cause are left out and the build machine's folder is cut from file
-   paths: with the "Please send this report" line at the end, #52 arrived with the stack alone, without the line that
-   says what failed. When the graphics card stopped, the lines that name what it was doing come first (crash report
-   mode's checkpoints, the driver's fault report): they stand far above the end. At most cap - 1 bytes. */
+   paths. The room goes to, in this order:
+     1. what failed: the last "--- Error ---" or "--- Fatal Error ---" and the lines behind it (#52 arrived without them);
+     2. the first 12 calls of the "stack:" line (an engine stack has up to 48);
+     3. what the graphics card was doing: CAUSE, in its order. They stand far above the end. The "gpu-last" lines come best
+        clue first: when one does not fit, it loses the shaders at its end, and the ones behind it stay out;
+     4. the lines in front of what failed, from the build's name upwards, then what came behind the stack.
+   The form has them in the order of the log. A log without 1 keeps at least half of the room for its end.
+   At most cap - 1 bytes. */
 void LaunchLogEnding(const char *log, char *out, int cap)
 {
     static const struct { const char *start; int most; } CAUSE[] = {
-        { "vkQueueSubmit failed", 1 }, { "gpu-checkpoint: ", 2 }, { "device-fault-address: ", 1 }, { "device-fault: ", 1 }, { "gpu-wait: ", 1 } };
-    enum { NCAUSE = 5, MAXC = 6, LINEMAX = 160 };
-    const char *from = NULL, *end = log + strlen(log), *cl[MAXC], *ts; char tmp[1024];
-    int cn[MAXC], cw[MAXC], got[NCAUSE] = { 0 }, nc = 0, causeLen = 0, need = 0, tooLong = 0, k = 0;
+        { "vkQueueSubmit failed", 1 }, { "gpu-checkpoint: ", 2 }, { "device-fault-address: ", 1 }, { "gpu-last: ", 6 },
+        { "device-fault: ", 1 }, { "gpu-wait: ", 1 } };
+    enum { NCAUSE = 6, GPULAST = 3, MAXC = 12, LINEMAX = 160, FRAMES = 12 };
+    const char *from = NULL, *end = log + strlen(log), *why = NULL, *stack = NULL, *behind, *fill, *tail, *cl[MAXC];
+    int cn[MAXC], ck[MAXC], cw[MAXC], got[NCAUSE] = { 0 }, nc = 0, k = 0, n, left, took = 0, stackN = 0, stackCut = 0;
     out[0] = 0;
     if (cap < 2) return;
     for (const char *p = log; (p = strstr(p, "Last words")) != NULL; p++) from = p;
     while (end > log && isspace((unsigned char)end[-1])) end--;
     if (from && from < end) {                                           /* the engine's own summary, from its start */
-        for (const char *l = from; l < end && k < cap - 1; ) {
-            const char *nl = (const char *)memchr(l, '\n', (size_t)(end - l)); int n = (int)((nl ? nl : end) - l);
+        for (const char *l = from, *next; l < end && k < cap - 1; l = next) {
+            next = LogNextLine(l, end, &n);
             if (!LogLineIdle(l, n)) {
                 if (k) out[k++] = '\n';
                 k += LogLineCopy(l, n, out + k, cap - 1 - k);
             }
-            l = nl ? nl + 1 : end;
         }
         k = NoHalfUtf8(out, k); out[k] = 0;
         return;
     }
-    for (const char *l = log; l < end; ) {                              /* what the graphics card was doing: once per log */
-        const char *nl = (const char *)memchr(l, '\n', (size_t)(end - l)); int n = (int)((nl ? nl : end) - l);
-        if (*l == 'v' || *l == 'g' || *l == 'd') for (int c = 0; c < NCAUSE && nc < MAXC; c++) {
-            int m = (int)strlen(CAUSE[c].start);
-            if (n >= m && got[c] < CAUSE[c].most && !memcmp(l, CAUSE[c].start, (size_t)m)) {
-                int w = LogLineCopy(l, n, tmp, LINEMAX);
-                got[c]++; cl[nc] = l; cn[nc] = n; cw[nc++] = w; causeLen += w + 1;
+    for (const char *l = log, *next; l < end; l = next) {
+        next = LogNextLine(l, end, &n);
+        if (LogStarts(l, n, "--- Error ---") || LogStarts(l, n, "--- Fatal Error ---")) { why = l; stack = NULL; }
+        else if (why && !stack && LogStarts(l, n, "stack:")) {
+            stack = l; stackN = n;
+            for (int i = 0, words = 0; i < n; i++) if (l[i] == ' ' && ++words > FRAMES) { stackN = i; stackCut = l[i + 1] != '\r' && i + 1 < n; break; }
+        }
+        else if (*l == 'v' || *l == 'g' || *l == 'd') for (int c = 0; c < NCAUSE && nc < MAXC; c++) if (LogStarts(l, n, CAUSE[c].start)) {
+            if (got[c] < CAUSE[c].most) { got[c]++; cl[nc] = l; cn[nc] = n; ck[nc] = c; cw[nc++] = 0; }
+            break;
+        }
+    }
+    left = cap;                                                         /* every line with its line break, which the last one has not */
+    behind = end;
+    if (why) {                                                          /* 1 and 2 */
+        for (const char *l = why, *next; l < end && l != stack; l = next) {
+            next = LogNextLine(l, end, &n);
+            if (!LogLineIdle(l, n)) left -= LogLineCopy(l, n, out, cap - 1) + 1;
+        }
+        if (stack) { behind = LogNextLine(stack, end, &n); left -= stackN + (stackCut ? 4 : 0) + 1; }
+    } else left = cap / 2;
+    for (int c = 0; c < NCAUSE; c++) for (int i = 0; i < nc; i++) if (ck[i] == c && (!why || cl[i] < why)) {        /* 3 */
+        cw[i] = LogLineCost(cl[i], cn[i], LINEMAX, left);
+        if (!cw[i] && c == GPULAST) {                                   /* its first shaders alone */
+            int m = cn[i];
+            while (m > 0 && !cw[i]) {
+                do m--; while (m > 0 && (cl[i][m] != ',' || cl[i][m + 1] != ' '));
+                if (m > 0 && !memchr(cl[i], '=', (size_t)m)) m = 0;      /* no shader left */
+                if (m > 0) cw[i] = LogLineCost(cl[i], m, LINEMAX, left - 4);
+            }
+            if (cw[i]) { cn[i] = -m; left -= cw[i] + 4; }
+            break;
+        }
+        left -= cw[i];
+    }
+    if (!why) left += cap - cap / 2;
+    fill = tail = why ? why : end;                                      /* 4: whole lines, up to the first that does not fit */
+    for (const char *stop = fill; stop > log; stop = fill) {
+        const char *l = stop - (stop[-1] == '\n');
+        const char *lineEnd = l;
+        int have = 0, w = 0;
+        while (l > log && l[-1] != '\n') l--;
+        n = (int)(lineEnd - l);
+        for (int i = 0; i < nc; i++) if (cl[i] == l && cw[i]) have = 1;
+        if (!have && !LogLineIdle(l, n)) {
+            w = LogLineCost(l, n, cap, left);
+            if (!w) {
+                if (!why && !took) {                                    /* the last line is longer than everything: its end */
+                    const char *f = end - log > cap - 1 ? end - (cap - 1) : log;
+                    for (const char *p = f; p < end && k < cap - 1; p++) if (*p != '\r') out[k++] = *p;
+                    k = NoHalfUtf8(out, k); out[k] = 0;
+                    return;
+                }
                 break;
             }
         }
-        l = nl ? nl + 1 : end;
+        left -= w; took |= w; fill = l;
     }
-    while (nc && causeLen > (cap - 1) / 2) causeLen -= cw[--nc] + 1;       /* the end of the log keeps at least half */
-    ts = end;
-    for (const char *stop = end; stop > log; ) {                         /* the end: whole lines, the newest last */
-        const char *l = stop; int n, w;
-        while (l > log && l[-1] != '\n') l--;
-        n = (int)(stop - l);
-        if (!LogLineIdle(l, n)) {
-            w = LogLineCopy(l, n, tmp, sizeof tmp);
-            if (w >= (int)sizeof tmp || need + w + (need ? 1 : 0) > cap - 1 - causeLen) { tooLong = !need; break; }
-            need += w + (need ? 1 : 0);
-        }
-        ts = l;
-        stop = l > log ? l - 1 : log;
+    tail = behind;
+    for (const char *l = behind, *next; l < end; l = next) {
+        int w;
+        next = LogNextLine(l, end, &n);
+        w = LogLineIdle(l, n) ? 0 : LogLineCost(l, n, cap, left);
+        if (!w && !LogLineIdle(l, n)) break;
+        left -= w; tail = next;
     }
-    if (tooLong) {                                                       /* the last line is longer than everything: its end */
-        const char *f = end - log > cap - 1 ? end - (cap - 1) : log;
-        for (const char *p = f; p < end && k < cap - 1; p++) if (*p != '\r') out[k++] = *p;
-        k = NoHalfUtf8(out, k); out[k] = 0;
-        return;
-    }
-    for (int c = 0; c < nc; c++) if (cl[c] < ts) {                       /* else it stands in the end already */
-        k += LogLineCopy(cl[c], cn[c], out + k, LINEMAX < cap - 2 - k ? LINEMAX : cap - 2 - k);
-        k = NoHalfUtf8(out, k); out[k++] = '\n';
-    }
-    for (const char *l = ts; l < end && k < cap - 1; ) {
-        const char *nl = (const char *)memchr(l, '\n', (size_t)(end - l)); int n = (int)((nl ? nl : end) - l);
-        if (!LogLineIdle(l, n)) {
-            k += LogLineCopy(l, n, out + k, cap - 1 - k);
-            if (k < cap - 1) out[k++] = '\n';
-        }
-        l = nl ? nl + 1 : end;
+    for (const char *l = log, *next; l < end && k < cap - 1; l = next) {   /* in the order of the log */
+        int c = -1, max = cap - 1 - k, dots = 0;
+        next = LogNextLine(l, end, &n);
+        for (int i = 0; i < nc; i++) if (cl[i] == l && cw[i]) c = i;
+        if (c >= 0 && l < fill) { if (cn[c] < 0) { n = -cn[c]; dots = 1; } if (max > LINEMAX) max = LINEMAX; }
+        else if (l < fill || l >= tail || LogLineIdle(l, n)) continue;
+        else if (l == stack) { n = stackN; dots = stackCut; }
+        k += LogLineCopy(l, n, out + k, max);
+        k = NoHalfUtf8(out, k);
+        if (dots && k + 4 < cap) { memcpy(out + k, " ...", 4); k += 4; }
+        if (k < cap - 1) out[k++] = '\n';
     }
     while (k > 0 && out[k - 1] == '\n') k--;
     out[k] = 0;
@@ -3104,10 +3162,49 @@ int LaunchSelfTest(void)
             if (!strstr(o, "ring line 149 of the report\nFork build") || strlen(o) > 799 || o[strlen(o) - 1] != 'c') return 9121;
             LaunchLogEnding(lg, little, sizeof little);                  /* little room: the end keeps its lines whole */
             if (!strstr(little, "masterSemaphore.cpp:402\nstack: 0x1410b64a2") || strstr(little, "Please send") || strlen(little) > 299 || little[strlen(little) - 1] != 'c') return 9122;
-            if (strncmp(little, "gpu-checkpoint: stage=TopOfPipe checkpoint=8", 44) || strstr(little, "device-fault")) return 9122;
+            if (strstr(little, "device-fault: result=0 addresses=1 vendors=0 description=x\n--- Fatal Error ---\nNot implemented") != little) return 9122;   /* the one cause that fits */
             LaunchLogEnding("gpu-checkpoint: a\nvkQueueSubmit failed: ErrorDeviceLost (-4), tick=7\n--- Fatal Error ---\nstack: 0x1\n", o, sizeof o);
             if (strcmp(o, "gpu-checkpoint: a\nvkQueueSubmit failed: ErrorDeviceLost (-4), tick=7\n--- Fatal Error ---\nstack: 0x1")) return 9123;   /* nothing twice */
             LaunchLogEnding("\r\n\r\nPlease send this report\r\n", o, sizeof o); if (o[0]) return 9123;
+        }
+        {   /* a long stack: what failed stays, then 12 calls, then what the card was doing in the order of CAUSE */
+            static char lg[12000], o[800]; int k, head;
+            static const char SUBMIT[] = "vkQueueSubmit failed: ErrorDeviceLost (-4), tick=1204 debug_op=5 debug_submit=77 args=0,0,0,0,0x0000000000000000";
+            static const char FIRST[] = "gpu-last: new shaders, oldest first: draw ps=badbadbadbadbad0 vs=1111222233334444";
+            static const char WHY[] = "--- Fatal Error ---\nNot implemented (result != vk::Result::eSuccess) in src\\graphics\\host_gpu\\renderer\\masterSemaphore.cpp:410\nstack: 0x7ff85db80000";
+            for (int all = 0; all < 2; all++) for (int frames = 8; frames <= 48; frames++) {
+                k = sprintf(lg, "%s\r\n", SUBMIT);
+                if (all) k += sprintf(lg + k, "gpu-checkpoint: stage=TopOfPipe checkpoint=1234567 zone=draw key=00000000deadbeef\r\n"
+                                              "gpu-checkpoint: stage=BottomOfPipe checkpoint=1234567 zone=dispatch key=0000000000000001\r\n");
+                k += sprintf(lg + k, "%s n=5120, draw ps=600d000000000000 vs=1111222233334444 n=36\r\ngpu-last: oldest: draw ps=9e3779b97f4a7c15 vs=a6eaf652ba3f2e1d x3 n=36\r\n"
+                                     "gpu-last: finished tick 1201, submitted 1203: 523 draws, 90 dispatches, 41 other unfinished\r\n"
+                                     "gpu-last: newest: dispatch cs=3f91ba716ed23ce2 x3, dispatch cs=a15a40b7ef87c0cd x3 +343 more\r\ngpu-last-more: x\r\n", FIRST);
+                if (all) k += sprintf(lg + k, "device-fault: result=0 addresses=1 vendors=0 description=x\r\ngpu-wait: tick 7 not reached after 5000 ms\r\n"
+                                              "device-fault-address: type=ReadInvalid address=0x0000000000001000 precision=0x1000\r\n");
+                k += sprintf(lg + k, "--- Build ---\r\nFork build Womack1127/KytyPS5-UFC6 fbf8d0d9\r\n--- Fatal Error ---\r\n"
+                                     "Not implemented (result != vk::Result::eSuccess) in D:\\a\\KytyPS5-UFC6\\KytyPS5-UFC6\\src\\graphics\\host_gpu\\renderer\\masterSemaphore.cpp:410\r\nstack:");
+                for (int i = 0; i < frames; i++) k += sprintf(lg + k, " 0x7ff85db8%04x", i);
+                sprintf(lg + k, "\r\nPlease send this report, with the log\r\n");
+                LaunchLogEnding(lg, o, sizeof o);
+                if (!strstr(o, WHY) || !strstr(o, FIRST) || strlen(o) > 799 || strstr(o, "Please")) return 9126;
+                if (frames > 12 ? strcmp(o + strlen(o) - 19, " 0x7ff85db8000b ...") : !strstr(o, "0007") || strstr(o, "...\n--- Build")) return 9126;
+                if (strncmp(o, SUBMIT, sizeof SUBMIT - 1)) return 9126;
+                if (all && (!strstr(o, "gpu-checkpoint: stage=Top") || !strstr(o, "gpu-checkpoint: stage=Bottom") || !strstr(o, "device-fault-address: ") || strstr(o, "gpu-last: newest"))) return 9126;
+                if (all && frames > 12 && !strstr(o, " n=5120 ...\n")) return 9126;
+                if (!all && (!strstr(o, "gpu-last: oldest: draw ps=9e3779b97f4a7c15 vs=a6eaf652ba3f2e1d x3 n=36\n") || strstr(o, "gpu-last-more: x\nFork build"))) return 9126;
+            }
+            head = sprintf(lg, "gpu-wait: a\ndevice-fault: b\ngpu-last: 1\ngpu-last: 2\ngpu-last: 3\ngpu-last: 4\ngpu-last: 5\ngpu-last: 6\ngpu-last: 7\ngpu-last-more: 8\n");
+            for (k = head; k < 4000; ) k += sprintf(lg + k, "ring line %d of the report\n", k);
+            sprintf(lg + k, "--- Error ---\nit failed\nin two lines in x.cpp:1\nstack: 0x1\nbehind it\n");
+            LaunchLogEnding(lg, o, sizeof o);                            /* the order of the log, and the room behind that for its end */
+            if (strstr(o, "gpu-wait: a\ndevice-fault: b\ngpu-last: 1\ngpu-last: 2\ngpu-last: 3\ngpu-last: 4\ngpu-last: 5\ngpu-last: 6\nring line ") != o) return 9126;
+            if (!strstr(o, " of the report\n--- Error ---\nit failed\nin two lines in x.cpp:1\nstack: 0x1") || strlen(o) > 799 || strlen(o) < 760) return 9126;
+            LaunchLogEnding("--- Error ---\nold\nstack: 0x9\nx\n--- Error ---\nnew\nstack: 0x1\n", o, 34); if (strcmp(o, "x\n--- Error ---\nnew\nstack: 0x1")) return 9126;   /* the last one */
+            LaunchLogEnding("y\ngpu-last: 1\nx\n--- Error ---\nw\n", o, 32); if (strcmp(o, "y\ngpu-last: 1\nx\n--- Error ---\nw")) return 9126;   /* no line counts twice */
+            LaunchLogEnding("gpu-last: 1\ngpu-last: 2\ngpu-last: 3\nb\na\nthe very end\n", o, 30); if (strcmp(o, "gpu-last: 1\nb\na\nthe very end")) return 9126;   /* nothing failed: half for the end */
+            LaunchLogEnding("one\n--- Error ---\nit failed\nstack: 0x1\nbehind it\n", o, sizeof o); if (strcmp(o, "one\n--- Error ---\nit failed\nstack: 0x1\nbehind it")) return 9126;
+            LaunchLogEnding(lg, o, 100);                                 /* gpu-last before device-fault before gpu-wait */
+            if (strcmp(o, "gpu-last: 1\ngpu-last: 2\ngpu-last: 3\n--- Error ---\nit failed\nin two lines in x.cpp:1\nstack: 0x1")) return 9126;
         }
         {   /* the card the game uses: a laptop lists its built-in chip first */
             static const int gpusLaptop[] = { 128, 6052 }, gpusDesktop[] = { 24135 }, gpusTwo[] = { 8031, 11994 }, gpusNone[] = { 0, 0 };

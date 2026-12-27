@@ -801,6 +801,10 @@ target_include_directories(fork_draw_counts_tests BEFORE PRIVATE "${KYTY_FORK_CO
 target_link_libraries(fork_draw_counts_tests Threads::Threads)
 add_executable(fork_runs_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/ForkRunsTests.cpp")
 target_include_directories(fork_runs_tests PRIVATE ${inc_headers})
+add_executable(last_work_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/LastWorkTests.cpp"
+	src/graphics/host_gpu/renderer/lastWork.cpp)
+target_include_directories(last_work_tests PRIVATE ${inc_headers})
+target_link_libraries(last_work_tests Threads::Threads)
 # Runs drawForker.cpp and functions cut out of the engine's files on each build, with stubs for the renderer around them.
 # (A function that is not found there leaves an #error in the cut file: only this test stops.)
 set(fork_hooks_cut "${CMAKE_CURRENT_BINARY_DIR}/fork_hooks/fork_hooks_cut.inc")
@@ -942,6 +946,7 @@ if(BUILD_TESTING)
 	add_test(NAME lock_diet COMMAND $<TARGET_FILE:lock_diet_tests>)
 	add_test(NAME fork_draw_counts COMMAND $<TARGET_FILE:fork_draw_counts_tests>)
 	add_test(NAME fork_runs COMMAND $<TARGET_FILE:fork_runs_tests>)
+	add_test(NAME last_work COMMAND $<TARGET_FILE:last_work_tests>)
 	add_test(NAME fork_hooks COMMAND $<TARGET_FILE:fork_hooks_tests>)
 	add_test(NAME fork_hooks_more COMMAND $<TARGET_FILE:fork_hooks_tests> 3 100 3)
 	add_test(NAME chain_order COMMAND $<TARGET_FILE:chain_order_tests>)
@@ -1052,6 +1057,7 @@ if(BUILD_TESTING)
 		lock_diet_tests
 		fork_draw_counts_tests
 		fork_runs_tests
+		last_work_tests
 		fork_hooks_tests
 		chain_order_tests
 		host_launcher_tests

@@ -5979,10 +5979,14 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
 				}
 				self.m_context.GetCommandScheduler().BeginRendering(rendering);
 				DrainStats::NoteBufferShader(state.ps_active && state.PsInputInfo().stage.program != nullptr ? state.PsInputInfo().stage.program->shader_hash : (state.VertexInfo(0).stage.program != nullptr ? state.VertexInfo(0).stage.program->shader_hash : 0), false);
+				const auto* const program = state.ps_active ? state.PsInputInfo().stage.program
+				                                            : state.VertexInfo(0).stage.program;
+				const auto* const vertex  = state.VertexInfo(0).stage.program;
+				const uint64_t    noted_key = program != nullptr ? program->shader_hash : 0;
+				const uint64_t    noted_vs  = vertex != nullptr ? vertex->shader_hash : 0;
+				LastWork::Add(LastWork::Draw, noted_key, noted_vs, draw.index_count);
+				LastWork::FirstUse(pipeline.used, LastWork::Draw, noted_key, noted_vs);
 				if (GpuZones::Enabled()) [[unlikely]] {
-					const auto* program = state.ps_active ? state.PsInputInfo().stage.program
-					                                      : state.VertexInfo(0).stage.program;
-					const auto* vertex  = state.VertexInfo(0).stage.program;
 					GpuZones::t_detail  = {(uint64_t {draw.index_count} << 32u) | draw.instance_count,
 					                       vertex != nullptr ? vertex->shader_hash : 0, draw.indirect_args};
 					GpuZones::Mark(vk_buffer,
@@ -7002,6 +7006,15 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
 	}
 	buffer.BeginRendering(rendering);
 	DrainStats::NoteBufferShader(state.ps_active && state.PsInputInfo().stage.program != nullptr ? state.PsInputInfo().stage.program->shader_hash : (state.VertexInfo(0).stage.program != nullptr ? state.VertexInfo(0).stage.program->shader_hash : 0), false);
+	{
+		const auto* const program =
+		    state.ps_active ? state.PsInputInfo().stage.program : state.VertexInfo(0).stage.program;
+		const auto* const vertex = state.VertexInfo(0).stage.program;
+		const uint64_t    noted_key = program != nullptr ? program->shader_hash : 0;
+		const uint64_t    noted_vs  = vertex != nullptr ? vertex->shader_hash : 0;
+		LastWork::Add(LastWork::Draw, noted_key, noted_vs, draw.index_count);
+		LastWork::FirstUse(pipeline.used, LastWork::Draw, noted_key, noted_vs);
+	}
 	if (GpuZones::Enabled()) [[unlikely]] {
 		const auto* program =
 		    state.ps_active ? state.PsInputInfo().stage.program : state.VertexInfo(0).stage.program;

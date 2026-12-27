@@ -5,7 +5,8 @@
 // loop, the fork's part of it, TriggerEvent, the table of the packet handlers and the handlers of indexed draws, NOPs and
 // events cut out of graphicsRun.cpp, pm4Dispatch.cpp and pm4Handlers.cpp at build time (forkHooks/cut.cmake). Around them stands forkHooks/engine.h in place of the renderer. Each stream is
 // run without the fork first: the same draws must come out, with the same arguments and registers, in the same order.
-// The counters behind the log's "fork-runs:" line are held against what the stream was made of.
+// The counters behind the log's "fork-runs:" line are held against what the stream was made of, and the notes of the last
+// work (lastWork.h) against the draws that came out: each once, in the card's order, and none that a worker did for nothing.
 //   fork_hooks_tests [<KYTY_FORK_DRAWS value, default 3>] [<random streams, default 150>] [<KYTY_FORK_MORE_PACKETS value>]
 //   fork_hooks_tests bench <draws a run> <register packets a draw> <0: only the first draw changes state, 1: every one,
 //                          2: as 1, and each draw has a debug marker and an event the engine ignores in front>
@@ -201,6 +202,8 @@ void RenderExecutor::DrawIndex(uint64_t submit_id, CommandBuffer& buffer, const 
 		std::this_thread::sleep_for(std::chrono::microseconds(worker ? args.index_count % 40u : args.index_count % 9u));
 	}
 	const auto     address = reinterpret_cast<uint64_t>(args.index_addr);
+	// (In front of every place where a worker gives a draw up: the note is there then and the draw is not.)
+	LastWork::Add(LastWork::Draw, args.index_count, address);
 	const uint32_t slot    = (address >> 8u) & 63u;
 	const auto*    why     = Reasons[(address >> 16u) & 3u];
 	const uint32_t arg     = (address >> 18u) & 0x3fffu;
@@ -253,6 +256,40 @@ void GuestGpu::ProcessCommands() {
 }
 
 namespace {
+
+// The newest draws of the card's command stream are the newest notes, as far back as both go.
+uint64_t g_notes_compared = 0, g_notes_of_workers = 0;
+void CompareNotes(const std::vector<Recorded>& stream) {
+	const auto& lane  = LastWork::g_lanes[0];
+	const auto  next  = lane.next.load(std::memory_order_relaxed);
+	size_t      left  = stream.size();
+	const auto  equal = [&](const LastWork::Note& note) {
+        const auto& draw = stream[--left];
+        Same(note.key.load(std::memory_order_relaxed), draw.args.index_count, "the note of another draw");
+        Same(note.vertex.load(std::memory_order_relaxed), reinterpret_cast<uint64_t>(draw.args.index_addr), "a note's second key");
+        Same(note.what.load(std::memory_order_relaxed), LastWork::Draw, "a note's kind");
+        g_notes_compared++;
+	};
+	for (auto i = next; i-- > 0 && i + LastWork::RingSize > next && left != 0;) {
+		const auto& note = lane.notes[i % LastWork::RingSize];
+		if ((note.what.load(std::memory_order_relaxed) & 0xffu) != LastWork::Spliced) {
+			equal(note);
+			continue;
+		}
+		const auto  part   = note.vertex.load(std::memory_order_relaxed);
+		const auto& worker = LastWork::g_lanes[1u + (part >> 32u)];
+		for (auto k = static_cast<uint32_t>(part); k-- > 0;) {
+			const auto at = note.key.load(std::memory_order_relaxed) + k;
+			if (at + LastWork::RingSize <= worker.next.load(std::memory_order_relaxed)) {
+				return; // Written over since.
+			}
+			Check(left != 0, "more notes than draws");
+			equal(worker.notes[at % LastWork::RingSize]);
+			g_notes_of_workers++;
+		}
+	}
+	Check(left == 0 || next >= LastWork::RingSize, "draws without a note", left);
+}
 
 // What a stream was made of.
 struct Truth {
@@ -558,6 +595,7 @@ void TestStreams(const std::vector<Stream>& streams, const std::vector<uint32_t>
 		Check(a[i] == b[i], "a draw differs from the run without the fork", b[i].args.index_count, a[i].args.index_count);
 	}
 	Same(b.size(), a.size(), "draws recorded");
+	CompareNotes(b);
 	player.Compare(gpu_draws);
 }
 
@@ -580,6 +618,7 @@ void TestOne(const Stream& s, Expected want, const char* text, uint32_t again = 
 	player.cp.m_forker->m_guard_hits       = t_fork_guard_hits;
 	g_gpu_draws                            = 0;
 	player.Play(s.w, s.truth);
+	CompareNotes(player.context.scheduler.stream);
 	player.Compare(g_gpu_draws);
 	const auto& c = player.cp.m_forker->m_runs.Get();
 	Same(c.long_draws, want.long_enough, text);
@@ -972,6 +1011,8 @@ int main(int argc, char** argv) {
 		Bench(static_cast<uint32_t>(std::atoi(argv[2])), static_cast<uint32_t>(std::atoi(argv[3])), std::atoi(argv[4]), argc > 5 ? argv[5] : nullptr);
 		return 0;
 	}
+	LastWork::g_on = true; // (As Start: without the report, which this test does not hold.)
+	LastWork::Attach(0);
 	const auto rounds = static_cast<uint32_t>(argc > 2 ? std::atoi(argv[2]) : 150);
 	if (argc > 3) {
 		set("KYTY_FORK_MORE_PACKETS", argv[3]);
@@ -996,5 +1037,6 @@ int main(int argc, char** argv) {
 		TestRandom(rounds / 3u, false);
 	}
 	Check(((g_more & 1u) != 0) == (g_worker_multi != 0), "draws with object ids done by workers", g_worker_multi);
+	Check(g_notes_compared > 1000 && g_notes_of_workers > 100, "hardly any note was compared", g_notes_of_workers);
 	return 0;
 }
