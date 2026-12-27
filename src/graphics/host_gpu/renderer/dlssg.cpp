@@ -1529,6 +1529,9 @@ vk::Result Present(vk::SwapchainKHR swapchain, uint32_t image_index, vk::Semapho
 			    static_cast<double>(state.estimatedVRAMUsageInBytes) / (1024.0 * 1024.0);
 			// Shown = real frames times what the last present actually showed (2 with one generated frame).
 			const uint32_t shown_per_real = state.numFramesActuallyPresented;
+			if (shown_per_real > 1u) {
+				g_hud.fg_generated.fetch_add(static_cast<uint32_t>(g_log_generated_frames), std::memory_order_relaxed);
+			}
 			g_hud.fg_shown_x10.store(enable_fg && shown_per_real > 1u
 			                             ? static_cast<uint32_t>(static_cast<double>(g_log_real_frames) * shown_per_real * 10.0 / sec)
 			                             : 0u,

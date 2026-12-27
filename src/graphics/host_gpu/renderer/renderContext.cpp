@@ -7,6 +7,7 @@
 #include "graphics/host_gpu/renderer/renderContext.h"
 
 #include "common/assert.h"
+#include "common/latencyMeter.h"
 #include "common/emulatorConfig.h"
 #include "common/logging/log.h"
 #include "common/profiler.h"
@@ -701,6 +702,9 @@ void RenderContext::DeleteInterruptEq(LibKernel::EventQueue::KernelEqueue eq, in
 
 void RenderContext::TriggerInterrupt(int event_id, uint32_t context_id) {
 	KYTY_PROFILER_BLOCK("TriggerInterrupt");
+	if (event_id == 0 && Common::Latency::Enabled()) { // The graphics queue's.
+		Common::Latency::g_game.NoteInterrupt(Common::Latency::NowNs());
+	}
 	std::vector<InterruptEqRegistration> registrations;
 	{
 		Common::LockGuard lock(m_interrupt_mutex);

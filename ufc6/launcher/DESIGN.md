@@ -56,7 +56,6 @@ The name, its short form and the two brand colors are set in `brand.h` (window, 
 | Advanced | Performance overlay | `overlay` | `--perf-overlay true\|false` | No | `[verified]` `launch.c:217`, `emulator_help.txt:58` |
 | Advanced | Diagnostics log | `diag` | `--drain-stats 30` + `nvidia-smi` CSV job | No | `[verified]` `launch.c:220,229-241`, `emulator_help.txt:60` |
 | Advanced | Async pipelines | `async_pipe` | `--async-pipelines true\|false` | **Yes** | `[verified]` `launch.c:218`, `emulator_help.txt:68` |
-| Advanced | GPU frames ahead | `frames_ahead` | `--gpu-frames-ahead <0-3>` | **Yes** | `[verified]` `launch.c:218`, `emulator_help.txt:64` |
 | Advanced | Shader precompile | `shader_pre` | `--shader-precompile true\|false` | **Yes** | `[verified]` `emulator_help.txt:42` |
 | Advanced | Paths (4 folders) | `path_run`, `path_game`, `path_dlss`, `path_shaders` | `RUN_DIR`, `--game`, `KYTY_DLSS_DIR`, `KYTY_SHADER_REPLACE` | No | `[verified]` `launch.c:17-21,188,203` |
 
@@ -65,5 +64,5 @@ The name, its short form and the two brand colors are set in `brand.h` (window, 
 - **Runtime behavior on Windows 10/11**:
   - `sce_sys\pic1.png` / `pic0.png` / `icon0.png` hero art loading and aspect-fill crop against the real UFC 6 game folder.
   - DXGI adapter order vs. Kyty's Vulkan physical device index (`--gpu`) on multi-GPU systems (`[guess]` that single-GPU index 0 matches; `Auto` omits `--gpu`).
-  - Newly exposed Experimental flags (`--hdr`, `--present-mode Fifo|Immediate`, `--fxaa`, `--audio-*`, `--controller-*`, `--trophy-notifications true`, `--async-pipelines false`, `--gpu-frames-ahead 0|2|3`, `--shader-precompile false`) in UFC 6.
+  - Newly exposed Experimental flags (`--hdr`, `--present-mode Fifo|Immediate`, `--fxaa`, `--audio-*`, `--controller-*`, `--trophy-notifications true`, `--async-pipelines false`, `--shader-precompile false`) in UFC 6.
   - Non-1 / non-18 `--console-language` IDs (`[guess]` based on standard PS4/PS5 `SceSystemParamLang` numbering).

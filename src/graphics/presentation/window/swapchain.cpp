@@ -7,6 +7,7 @@
 #include "common/common.h"
 #include "common/debugCounters.h"
 #include "common/emulatorConfig.h"
+#include "common/latencyMeter.h"
 #include "common/logging/log.h"
 #include "common/profiler.h"
 #include "common/switches.h"
@@ -750,6 +751,8 @@ public:
 	void     SaveCapturedShot(const std::string& path);
 	uint64_t Submit(CommandScheduler& scheduler);
 	[[nodiscard]] Status Present(bool new_frame = true);
+	// The new picture that Present handed to Windows last: when. Reset before each picture.
+	Common::Latency::FirstShown shown;
 
 	[[nodiscard]] uint32_t ImageCount() const noexcept {
 		return static_cast<uint32_t>(m_images.size());
@@ -1941,6 +1944,10 @@ Swapchain::Status Swapchain::Present(bool new_frame) {
 		result         = (graphics.present_queue ? graphics.present_queue : graphics.queue).presentKHR(&present);
 		DrainStats::TraceQueue("presented", m_image_index, static_cast<uint64_t>(static_cast<int64_t>(result)));
 	}
+	if (new_frame && Common::Latency::Enabled()) {
+		// (Suboptimal: the picture was taken, also where the swapchain is made anew below and gets it again.)
+		shown.Presented(result == vk::Result::eSuccess || result == vk::Result::eSuboptimalKHR);
+	}
 	switch (result) {
 		case vk::Result::eSuccess: break;
 		case vk::Result::eSuboptimalKHR:
@@ -2050,7 +2057,7 @@ void Presenter::Present(Frame& frame) {
 	Present(std::span(&layer, 1));
 }
 
-void Presenter::Present(std::span<const Layer> layers) {
+uint64_t Presenter::Present(std::span<const Layer> layers) {
 	Common::LockGuard lock(m_impl->present_mutex);
 	for (const auto& layer: layers) {
 		EXIT_IF(layer.bus < 0 || layer.bus >= static_cast<int>(m_impl->layers.size()));
@@ -2061,7 +2068,9 @@ void Presenter::Present(std::span<const Layer> layers) {
 		}
 		previous = layer;
 	}
+	m_impl->swapchain.shown.Reset();
 	m_impl->Present();
+	return m_impl->swapchain.shown.Ns();
 }
 
 void Presenter::ClearLayer(int bus) {

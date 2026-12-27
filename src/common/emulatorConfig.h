@@ -206,7 +206,7 @@ bool DccGpuClearEnabled();
 bool AsyncSubmitEnabled();
 // Build mesh-emulated indirect draws with GPU-written arguments on the GPU.
 bool GpuMeshIndirectEnabled();
-// Frames the game may build ahead of Thread_Gpu at sceAgcSuspendPoint; 0 waits for idle.
+// --gpu-frames-ahead. Nobody reads it: sceAgcSuspendPoint always lets the game run one frame ahead (GuestGpu::SuspendPoint).
 uint32_t GetGpuFramesAhead();
 // Minimum time between submits made at plain RELEASE_MEM labels; 0 submits at every idle label.
 uint32_t GetLabelFlushIntervalUs();

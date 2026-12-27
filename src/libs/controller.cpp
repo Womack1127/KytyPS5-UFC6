@@ -9,6 +9,7 @@
 #include "common/assert.h"
 #include "common/common.h"
 #include "common/emulatorConfig.h"
+#include "common/latencyMeter.h"
 #include "common/logging/log.h"
 #include "common/stringUtils.h"
 #include "common/threads.h"
@@ -1873,8 +1874,6 @@ int KYTY_SYSV_ABI PadIsRemoteController(int handle, bool* is_remote) {
 	return OK;
 }
 
-static std::atomic<uint64_t> g_last_pad_read_ns {0};
-
 static bool DebugLatencyEnabled() noexcept {
 	static const bool enabled = [] {
 		const char* text = KYTY_GETENV("KYTY_DEBUG_LATENCY");
@@ -1883,15 +1882,15 @@ static bool DebugLatencyEnabled() noexcept {
 	return enabled;
 }
 
-static uint64_t LatencyNowNs() noexcept {
-	return static_cast<uint64_t>(
-	    std::chrono::duration_cast<std::chrono::nanoseconds>(
-	        std::chrono::steady_clock::now().time_since_epoch())
-	        .count());
+// Any controller: the game has just been given its state (latencyMeter.h).
+static void NoteLatencyRead() noexcept {
+	if (Common::Latency::Enabled() || DebugLatencyEnabled()) {
+		Common::Latency::g_game.NoteRead(Common::Latency::NowNs());
+	}
 }
 
 uint64_t LastPadReadNs() noexcept {
-	return g_last_pad_read_ns.load(std::memory_order_acquire);
+	return Common::Latency::g_game.LastRead();
 }
 
 // KYTY_PAD_RECORD=<file>: writes the first player's buttons and sticks whenever they change, one line
@@ -2027,9 +2026,7 @@ int KYTY_SYSV_ABI PadReadState(int handle, PadData* data) {
 	PadScript::Apply(handle, &state, 1, &connected, &connected_count);
 
 	pad_fill_data(data, state, connected, connected_count, handle == PAD_HANDLE ? 0 : 1);
-	if (DebugLatencyEnabled()) [[unlikely]] {
-		g_last_pad_read_ns.store(LatencyNowNs(), std::memory_order_release);
-	}
+	NoteLatencyRead();
 
 	return OK;
 }
@@ -2065,9 +2062,7 @@ int KYTY_SYSV_ABI PadRead(int handle, PadData* data, int num) {
 	for (int i = 0; i < ret_num; i++) {
 		pad_fill_data(&data[i], states[i], connected, connected_count, handle == PAD_HANDLE ? 0 : 1);
 	}
-	if (DebugLatencyEnabled()) [[unlikely]] {
-		g_last_pad_read_ns.store(LatencyNowNs(), std::memory_order_release);
-	}
+	NoteLatencyRead();
 
 	return ret_num;
 }

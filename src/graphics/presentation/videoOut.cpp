@@ -9,6 +9,7 @@
 #include "common/common.h"
 #include "common/debugCounters.h"
 #include "common/emulatorConfig.h"
+#include "common/latencyMeter.h"
 #include "common/logging/log.h"
 #include "common/profiler.h"
 #include "common/stringUtils.h"
@@ -19,6 +20,7 @@
 #include "graphics/guest_gpu/graphicsRun.h"
 #include "graphics/guest_gpu/tile.h"
 #include "graphics/host_gpu/renderer/antiLag.h"
+#include "graphics/host_gpu/renderer/debug.h"
 #include "graphics/host_gpu/renderer/dlssg.h"
 #include "graphics/host_gpu/renderer/image/imageInfo.h"
 #include "graphics/host_gpu/renderer/render.h"
@@ -269,6 +271,7 @@ private:
 		uint64_t                    gpu_thread_ns;
 		uint64_t                    gpu_done_ns;
 		uint32_t                    queued_ahead;
+		Common::Latency::FrameTimes latency; // latencyMeter.h
 		// Opaque sl::FrameToken* carried from guest frame boundary to Dlssg::Present.
 		void*                       sl_token;
 	};
@@ -1225,6 +1228,9 @@ void FlipQueue::Prepare(uint64_t request_id, Graphics::CommandBuffer& buffer) {
 					EXIT("cannot prepare video-out request id=%" PRIu64 "\n", request_id);
 				}
 				cancelled->state = RequestState::Recording;
+				if (cancelled->master == nullptr) {
+					(void)Common::Latency::g_cutter.Flip();
+				}
 				return;
 			}
 			request = m_requests.insert(m_requests.end(), *pending);
@@ -1236,6 +1242,10 @@ void FlipQueue::Prepare(uint64_t request_id, Graphics::CommandBuffer& buffer) {
 		request->state = RequestState::Recording;
 		if (DebugLatencyEnabled() && request->submit_ns != 0) [[unlikely]] {
 			request->gpu_thread_ns = LatencyNowNs();
+		}
+		if (request->master == nullptr) {
+			// This thread's commands since the last flip were this frame (nothing noted with KYTY_LATENCY=0).
+			request->latency = Common::Latency::g_cutter.Flip();
 		}
 		cfg            = request->cfg;
 		generation     = request->generation;
@@ -1322,6 +1332,7 @@ void FlipQueue::Prepare(uint64_t request_id, Graphics::CommandBuffer& buffer) {
 }
 
 void FlipQueue::Complete(uint64_t request_id) {
+	const uint64_t done_ns = Common::Latency::Enabled() ? Common::Latency::NowNs() : 0;
 	m_mutex.Lock();
 	auto request = std::find_if(m_requests.begin(), m_requests.end(),
 	                            [request_id](const auto& r) { return r.id == request_id; });
@@ -1338,6 +1349,7 @@ void FlipQueue::Complete(uint64_t request_id) {
 		if (DebugLatencyEnabled() && request->submit_ns != 0) [[unlikely]] {
 			request->gpu_done_ns = LatencyNowNs();
 		}
+		request->latency.done_ns = done_ns;
 		m_submit_cond_var.Signal();
 		m_frames_ahead_cond_var.SignalAll();
 		m_mutex.Unlock();
@@ -1565,7 +1577,7 @@ static void DebugLatencyRecord(uint64_t pad_read_ns, uint64_t submit_ns, uint64_
 		}
 	}
 	std::printf(
-	    "latency (%.1fs, n=%zu): pad->submit %s | submit->gpu %s | gpu->done %s | "
+	    "latency-debug (%.1fs, n=%zu): pad->submit %s | submit->gpu %s | gpu->done %s | "
 	    "done->present %s | pad->present %s | queued p50=%u max=%u%s\n",
 	    elapsed_s, queued.size(), fmt_stage(pad_to_submit).c_str(),
 	    fmt_stage(submit_to_gpu).c_str(), fmt_stage(gpu_to_done).c_str(),
@@ -1579,6 +1591,28 @@ static void DebugLatencyRecord(uint64_t pad_read_ns, uint64_t submit_ns, uint64_
 	pad_to_present.clear();
 	queued.clear();
 	window_start = now;
+}
+
+// The present thread, after every frame of the game and outside every lock: the log's lines every 5 s.
+static void NoteLatency(const Common::Latency::FrameTimes& frame, uint64_t shown_ns) {
+	const auto&                   game = Common::Latency::g_game;
+	const Common::Latency::Totals totals {game.Reads(), game.Interrupts(), Graphics::g_hud.fg_generated.load(std::memory_order_relaxed),
+	                                      Common::DebugCounters::Get(Common::DebugCounters::Counter::Draws)};
+	Common::Latency::Summary      summary;
+	if (!Common::Latency::g_statistics.Add(frame, shown_ns, shown_ns != 0 ? shown_ns : Common::Latency::NowNs(), summary, totals,
+	                                       Common::Latency::OverlayWanted())) {
+		return;
+	}
+	char line[Common::Latency::LineMax + 1];
+	if (summary.frames != 0) {
+		Common::Latency::WriteLine(line, summary);
+		std::printf("%s\n", line);
+	}
+	if (summary.order.frames != 0) {
+		Common::Latency::WriteOrderLine(line, summary.order);
+		std::printf("%s\n", line);
+	}
+	std::fflush(stdout);
 }
 
 // True when the oldest flip group has every frame recorded and could be presented now.
@@ -1635,7 +1669,8 @@ bool FlipQueue::Flip(uint32_t micros, bool ignore_flip_rate) {
 	// Lock each port in bus order, then present and complete the whole group at one Vblank.
 	std::sort(requests.begin(), requests.begin() + count,
 	          [](const auto& a, const auto& b) { return a.cfg->bus < b.cfg->bus; });
-	bool due = true;
+	bool     due      = true;
+	uint64_t shown_ns = 0;
 	std::array<Graphics::Presenter::Layer, VideoOutDriver::Impl::VIDEO_OUT_BUSES.size()> layers {};
 	for (size_t i = 0; i < count; i++) {
 		auto& r = requests[i];
@@ -1657,7 +1692,7 @@ bool FlipQueue::Flip(uint32_t micros, bool ignore_flip_rate) {
 		// The flip's token is Streamline's or Anti-Lag's frame number, never both (different cards).
 		Graphics::Dlssg::SetCurrentPresentToken(Graphics::AntiLag::Active() ? nullptr : group_token);
 		Graphics::AntiLag::SetPresentFrame(group_token);
-		m_presenter.Present(std::span(layers.data(), count));
+		shown_ns = m_presenter.Present(std::span(layers.data(), count));
 		Graphics::Dlssg::SetCurrentPresentToken(nullptr);
 		Graphics::AntiLag::SetPresentFrame(nullptr);
 		if (DebugLatencyEnabled()) [[unlikely]] {
@@ -1703,6 +1738,14 @@ bool FlipQueue::Flip(uint32_t micros, bool ignore_flip_rate) {
 	m_mutex.Unlock();
 	for (size_t i = count; i != 0; i--) {
 		requests[i - 1].cfg->mutex.Unlock();
+	}
+	if (due && Common::Latency::Enabled()) {
+		for (size_t i = 0; i < count; i++) {
+			if (requests[i].id == group) {
+				NoteLatency(requests[i].latency, shown_ns);
+				break;
+			}
+		}
 	}
 	if (due) {
 		Graphics::RenderDocOnGuestFlip(m_presenter.Renderer());
@@ -2051,6 +2094,9 @@ void OnGuestGpuFlipAfterSubmit() {
 	}
 	Graphics::Dlssg::BeginNextGuestFrame();
 	Graphics::AntiLag::BeginNextGuestFrame();
+	if (Common::Latency::Enabled()) {
+		Common::Latency::g_game.NoteResumed();
+	}
 }
 
 KYTY_SYSV_ABI int VideoOutSubmitFlip(int handle, int index, int flip_mode, int64_t flip_arg) {
@@ -2085,6 +2131,9 @@ KYTY_SYSV_ABI int VideoOutSubmitFlip(int handle, int index, int flip_mode, int64
 	if (is_master) {
 		Graphics::Dlssg::BeginNextGuestFrame();
 		Graphics::AntiLag::BeginNextGuestFrame();
+		if (Common::Latency::Enabled()) {
+			Common::Latency::g_game.NoteResumed();
+		}
 	}
 
 	return OK;

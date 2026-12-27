@@ -11,6 +11,7 @@
 #include "common/debugCounters.h"
 #include "common/emulatorConfig.h"
 #include "common/hostStats.h"
+#include "common/latencyMeter.h"
 #include "common/switches.h"
 #include "graphics/frameCapture.h"
 #include "graphics/host_gpu/graphicContext.h"
@@ -99,6 +100,8 @@ struct Snapshot {
 	double                                   max_frame_ms = 0.0;
 	double                                   low_fps      = 0.0; // From the 99th percentile.
 	double                                   stalled_s    = 0.0;
+	double                                   latency_ms       = 0.0; // Middle of the last second, 0 = none.
+	double                                   latency_worst_ms = 0.0;
 	uint32_t                                 guest_width  = 0;
 	uint32_t                                 guest_height = 0;
 	std::array<double, COUNTER_COUNT>        rates {};
@@ -525,6 +528,12 @@ void DrawHeader(const Snapshot& shown, float big_size, float right, float scale)
 			ImGui::TextColored(Color(BAD), "Frame gen %s: not running (see the play log)", name);
 		}
 	}
+	// For testers (KYTY_LATENCY_OVERLAY=1): an estimate over the last second that can be a frame out (latencyMeter.h).
+	if (shown.latency_ms > 0.0) {
+		ImGui::TextColored(Color(LABEL), "Lag estimate: %.0f ms (worst %.0f)%s", shown.latency_ms, shown.latency_worst_ms,
+		                   g_hud.fg_shown_x10.load(std::memory_order_relaxed) != 0 ? " + frame gen" : "");
+		ImGui::TextDisabled("pad read to present, can be 1 frame off");
+	}
 	(void)line_height;
 	(void)right;
 }
@@ -733,6 +742,11 @@ void Refresh(Snapshot& shown, const GraphicContext& graphics, Clock::time_point 
 			shown.pssr_share    = 100;
 		}
 	}
+	uint32_t   latency_us = 0, latency_worst_us = 0;
+	const bool latency     = Common::Latency::OverlayWanted() &&
+	                     Common::Latency::g_statistics.LastSecond(Common::Latency::NowNs(), latency_us, latency_worst_us);
+	shown.latency_ms       = latency ? latency_us / 1000.0 : 0.0;
+	shown.latency_worst_ms = latency_worst_us / 1000.0;
 	shown.texture_cache_bytes = Common::DebugCounters::Get(Gauge::TextureCacheBytes);
 	shown.texture_images      = Common::DebugCounters::Get(Gauge::TextureImages);
 	shown.buffer_cache_bytes  = Common::DebugCounters::Get(Gauge::BufferCacheBytes);

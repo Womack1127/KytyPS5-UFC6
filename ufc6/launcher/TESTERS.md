@@ -30,6 +30,17 @@ Download the zip for your card: **UFC6-Kyty-v1.3.7-test5.zip** (NVIDIA) or **UFC
 **The paste that helps us most**
 Play one fight with *Multi-thread rendering* on. Then click **Open log**, search for `fork-draws: forks=` and paste the **last three lines** that start with it, the last three that start with `fork-runs:`, and your CPU, into a GitHub report. These lines show how much of the drawing the extra threads take. That is where we are looking for more FPS.
 
+**Controller lag: two new lines in the play log (for testers)**
+Every 5 seconds the log now gets two lines, `latency:` and right below it `latency-order:`. The first one estimates the time from the game's reading of the controller until the picture is handed to Windows, in ms. It can be about one frame too low or too high. The second one says what the game waits for. That helps us find out how good the estimate is, so **please always send both**.
+**What to paste:** start a fight and play for a minute. Then quit the game **in the middle of a round** (Esc, *Quit game*), so that no menu comes after it. Click **Open log**, search for the last `latency-order:` and paste the **last three pairs of lines**. In a fight, `draws` in the first line is usually around 4000. If it is far lower, the line is probably from a menu. Tell us your card and what these are set to: *Frame-rate cap*, *Low latency*, *Faster controller reading*, *Faster screen copy*, *Frame generation* and *VSync / Present mode*. To compare two settings, do this once with each and change nothing else.
+- **Not in the number:** your controller's own delay, your screen's delay, and pictures that wait in Windows' queue (*Fifo*).
+- **Faster screen copy:** its gain comes after the picture is handed over. The number cannot show it, so please do not turn the option off because of the number.
+- **Mailbox and Immediate** give the same number, because they differ only after that point.
+- **Frame generation:** please do not compare a line that has `fg` in it with a line without it. The real picture also has to wait for the made-up one, and the number does not show that.
+- **Low latency on AMD:** Anti-Lag only works if the log says `AMD Anti-Lag: on`. Without that, the option only sets the limit of 2 frames, as on NVIDIA cards.
+
+`KYTY_LATENCY_OVERLAY=1` in `launcher-env.txt` also shows the estimate in the overlay. `KYTY_LATENCY=0` turns all of it off.
+
 **The report that helps most after a crash**
 1. After a crash, press PLAY. The launcher asks *"Start this one as a crash report run?"* Choose **Yes**. That run is slower and has Multi-thread rendering off; your settings stay as they are.
 2. Make the crash happen again.

@@ -117,7 +117,7 @@ const LaunchOpt LOPTS[NLOPTS] = {
       L"Less controller lag: the game runs at most 2 frames ahead, plus AMD Anti-Lag where the driver has it (new, please tell us how it feels). May cost a little FPS. NVIDIA Reflex is left out for now: with it the game closed while starting on a tester's PC.",
       NULL, LTAB_GRAPHICS, LK_TOGGLE, 0, 0, 0, 1, 1, 0, { 0 } },
     { "fastcopy", L"Faster screen copy",
-      L"Each frame reaches the screen about 2.5 ms sooner (less controller lag). In our tests it cost 0 to 0.5 FPS. On AMD it may also lift a 30 FPS lock (untested). Does nothing with Low latency or frame generation on.",
+      L"Each frame reaches the screen about 2.5 ms sooner (less controller lag). In our tests it cost 0 to 0.5 FPS. On AMD it may also lift a 30 FPS lock (untested). Does nothing with frame generation on.",
       NULL, LTAB_GRAPHICS, LK_TOGGLE, 0, 0, 0, 1, 1, 0, { 0 } },
     { "multithread", L"Multi-thread rendering",
       L"Two extra CPU threads prepare part of each frame's draws, so the GPU thread does less: more FPS and steadier frames in fights. Turn it off if the game crashes. Needs 6 or more CPU cores (8 or more threads); untested on AMD graphics cards.",
@@ -1191,7 +1191,7 @@ static void BuildCommandLine(const int *v, const LaunchConfig *cfg, const wchar_
         L"%s --controller-vibration %d --controller-volume %d%s"
         L" --console-language %d --user-name \"%s\" --trophy-notifications %s"
         L" --redzone --hide-cursor --no-splash"
-        L" --perf-overlay %s --gpu-timestamp-scale 100 --gpu-frames-ahead 1"
+        L" --perf-overlay %s --gpu-timestamp-scale 100"
         L" --async-pipelines %s --shader-precompile %s"
         L" --game-patch \"%s\" --vblank-frequency 120%s",
         exePath, cfg->gameDir, w, h, v[LO_WINDOW] ? L"" : L" --fullscreen",
@@ -1920,15 +1920,16 @@ void LaunchOpenLastLog(void)
 }
 
 /* ---------------------------------------------------------------- problem report */
-/* A line of the play log that says nothing about why the game ended: empty, one of the two fixed lines, or the counts
-   behind a "hitch:" line (the long frames have a field of their own in the form, see LaunchWorstHitches). */
+/* A line of the play log that says nothing about why the game ended: empty, one of the two fixed lines, the counts
+   behind a "hitch:" line (the long frames have a field of their own in the form, see LaunchWorstHitches), or one of the
+   lines that come every few seconds with a measurement (they would push out what stands before them). */
 static int LogLineIdle(const char *l, int n)
 {
-    static const char *const DROP[] = { "Please send this report", "--- Build ---", "hitch-detail: " };
+    static const char *const DROP[] = { "Please send this report", "--- Build ---", "hitch-detail: ", "latency: ", "latency-order: " };
     int blank = 1;
     for (int i = 0; i < n && blank; i++) blank = isspace((unsigned char)l[i]) != 0;
     if (blank) return 1;
-    for (int i = 0; i < 3; i++) { int k = (int)strlen(DROP[i]); if (n >= k && !memcmp(l, DROP[i], (size_t)k)) return 1; }
+    for (int i = 0; i < (int)(sizeof DROP / sizeof DROP[0]); i++) { int k = (int)strlen(DROP[i]); if (n >= k && !memcmp(l, DROP[i], (size_t)k)) return 1; }
     return 0;
 }
 /* Copies one log line without '\r' and without the build machine's folder in a file path
@@ -3792,6 +3793,19 @@ int LaunchSelfTest(void)
             if (strcmp(o, "gpu-checkpoint: a\nvkQueueSubmit failed: ErrorDeviceLost (-4), tick=7\n--- Fatal Error ---\nstack: 0x1")) return 9123;   /* nothing twice */
             LaunchLogEnding("\r\n\r\nPlease send this report\r\n", o, sizeof o); if (o[0]) return 9123;
         }
+        {   /* a silent end: the controller lag's lines every 5 seconds take no room from the others */
+            static char lg[8000], plain[8000], o[800], p[800]; int k = 0, m = 0;
+            for (int i = 0; i < 12; i++) {
+                k += sprintf(lg + k, "latency: n 285, out 3, fg 240, draws 4012, all 62/81/140, pad 4.0/7.6/8.0, game 20/25/99, wait 0.0/1.0/100, card 30/40/50, show 5.0/9.0/20, ahead 1/1/2\r\n"
+                                     "latency-order: n 285, sp 285/0/0/0 t285, irq 280/0/0/5 t280 early 0, vo 0/0/0/285 t0, pad 3/0/277/0/5 t0, reads 610, irqs 285\r\n"
+                                     "flips: %d a second\r\n", 60 - i);
+                m += sprintf(plain + m, "flips: %d a second\r\n", 60 - i);
+            }
+            LaunchLogEnding(lg, o, sizeof o); LaunchLogEnding(plain, p, sizeof p);
+            if (strcmp(o, p) || !strstr(o, "flips: 60 a second") || !strstr(o, "flips: 49 a second") || strstr(o, "latency")) return 9160;
+            LaunchLogEnding("Last words: x\nlatency: n 1\nlatency-order: n 1\ny\n", o, sizeof o); if (strcmp(o, "Last words: x\ny")) return 9160;
+            LaunchLogEnding("latency-debug (5.0s\nhigh latency: x\n", o, sizeof o); if (strcmp(o, "latency-debug (5.0s\nhigh latency: x")) return 9160;   /* only these two, only at the start */
+        }
         {   /* a long stack: what failed stays, then 12 calls, then what the card was doing in the order of CAUSE */
             static char lg[12000], o[800]; int k, head;
             static const char SUBMIT[] = "vkQueueSubmit failed: ErrorDeviceLost (-4), tick=1204 debug_op=5 debug_submit=77 args=0,0,0,0,0x0000000000000000";
@@ -3989,7 +4003,7 @@ int LaunchSelfTest(void)
         !wcsstr(cmd, L"--controller-vibration 75") || !wcsstr(cmd, L"--controller-volume 60") ||
         !wcsstr(cmd, L"--controller-color #E5393F") || !wcsstr(cmd, L"--console-language 1") ||
         !wcsstr(cmd, L"--user-name \"Champ01\"") || !wcsstr(cmd, L"--trophy-notifications true") ||
-        !wcsstr(cmd, L"--async-pipelines false") || !wcsstr(cmd, L"--gpu-frames-ahead 1") ||
+        !wcsstr(cmd, L"--async-pipelines false") || wcsstr(cmd, L"--gpu-frames-ahead") ||
         !wcsstr(cmd, L"--shader-precompile false"))
         return 9013;
 
@@ -4252,6 +4266,7 @@ int LaunchSelfTest(void)
     if (strcmp(LOPTS[LO_FASTPOLL].id, "fastpoll") || LOPTS[LO_FASTPOLL].def != 0) return 9093;
     if (strcmp(LOPTS[LO_MULTITHREAD].id, "multithread") || LOPTS[LO_MULTITHREAD].def != 1) return 9092;
     if (strcmp(LOPTS[LO_FASTCOPY].id, "fastcopy") || LOPTS[LO_FASTCOPY].def != 0 || LOPTS[LO_FASTCOPY].sure != 0) return 9091;   /* costs FPS: off, Experimental */
+    if (wcsstr(LOPTS[LO_FASTCOPY].note, L"Low latency") || !wcsstr(LOPTS[LO_FASTCOPY].note, L"frame generation")) return 9161;   /* it works with Low latency (KYTY_REFLEX=0) */
     if (strcmp(LOPTS[LO_EXTRALOG].id, "extra_logs") || LOPTS[LO_EXTRALOG].def != 0 || LOPTS[LO_EXTRALOG].tab != LTAB_ADVANCED) return 9090;   /* heavier logs: off */
     {   /* a crashed engine's CPU sets are taken back, others stay; this process plays the other program */
         wchar_t tmp[MAX_PATH], file[MAX_PATH]; ULONG sz = 0, ids[2], got[8], cnt = 0;

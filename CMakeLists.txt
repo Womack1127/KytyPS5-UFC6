@@ -596,6 +596,10 @@ add_executable(frame_statistics_tests EXCLUDE_FROM_ALL
 )
 target_include_directories(frame_statistics_tests PRIVATE ${inc_headers})
 
+add_executable(latency_meter_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/LatencyMeterTests.cpp")
+target_include_directories(latency_meter_tests PRIVATE ${inc_headers})
+add_custom_target(latency_meter_off_tests DEPENDS latency_meter_tests) # (The same program, another argument: see add_test.)
+
 add_executable(mesh_dispatch_tests EXCLUDE_FROM_ALL
 	"${KYTY_TESTS_DIR}/MeshDispatchTests.cpp"
 )
@@ -965,6 +969,9 @@ if(BUILD_TESTING)
 	add_test(NAME coord_fix COMMAND $<TARGET_FILE:coord_fix_tests>)
 	add_test(NAME key_names COMMAND $<TARGET_FILE:key_names_tests>)
 	add_test(NAME frame_statistics COMMAND $<TARGET_FILE:frame_statistics_tests>)
+	add_test(NAME latency_meter COMMAND $<TARGET_FILE:latency_meter_tests>)
+	add_test(NAME latency_meter_off COMMAND $<TARGET_FILE:latency_meter_tests> off)
+	set_tests_properties(latency_meter_off PROPERTIES ENVIRONMENT "KYTY_LATENCY=0")
 	add_test(NAME mesh_dispatch COMMAND $<TARGET_FILE:mesh_dispatch_tests>)
 	add_test(NAME shader_precompile_record COMMAND $<TARGET_FILE:shader_precompile_record_tests>)
 	add_test(NAME lru_cache COMMAND $<TARGET_FILE:lru_cache_tests>)
@@ -1084,6 +1091,7 @@ if(BUILD_TESTING)
 		coord_fix_tests
 		key_names_tests
 		frame_statistics_tests
+		latency_meter_tests
 		mesh_dispatch_tests
 		shader_precompile_record_tests
 		lru_cache_tests

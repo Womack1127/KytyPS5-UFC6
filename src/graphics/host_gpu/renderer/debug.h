@@ -151,6 +151,8 @@ struct HudStats {
 	// per second times 10 while it generates frames, 0 while it does not.
 	std::atomic<uint32_t> fg_kind {0};
 	std::atomic<uint32_t> fg_shown_x10 {0};
+	// Generated pictures that were shown since the start, added to once a second.
+	std::atomic<uint32_t> fg_generated {0};
 };
 inline HudStats g_hud;
 

@@ -562,6 +562,9 @@ void MaybeLogStatsLocked() {
 	// The F3 overlay's frame generation line.
 	g_hud.fg_shown_x10.store(g_fg_enabled ? static_cast<uint32_t>(presented * 10000u / static_cast<uint64_t>(elapsed_ms)) : 0u,
 	                         std::memory_order_relaxed);
+	// (`presented` also has real pictures shown again: never more than were made.)
+	g_hud.fg_generated.fetch_add(static_cast<uint32_t>(std::min(presented - std::min(presented, g_stat_real), g_stat_generated)),
+	                             std::memory_order_relaxed);
 	if (g_log) {
 		std::printf("FG: stats: real %" PRIu64 ", generated %" PRIu64 ", presented %" PRIu64
 		            ", resets %" PRIu64 " (%s)\n",

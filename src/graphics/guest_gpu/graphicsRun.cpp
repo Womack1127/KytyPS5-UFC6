@@ -582,6 +582,9 @@ static std::atomic<uint64_t> g_timestamp_anchor {0};
 // Work recorded for this frame goes to the GPU before the wait, so the GPU finishes it meanwhile
 // instead of starting on it afterwards. KYTY_FRAME_LIMIT_SUBMIT=0 waits first, as before (A/B runs).
 static void DebugFrameLimit(CommandScheduler& scheduler) {
+	if (Common::Latency::Enabled()) {
+		Common::Latency::g_cutter.ReachedFlip();
+	}
 	DebugFrameRepeatFlip();
 	DrawRepeatFlip();
 	DebugWatchTick();
@@ -849,7 +852,11 @@ void GuestGpu::SuspendPoint() {
 	// Do not hold a queue lock while waiting: asynchronous work may be needed to
 	// finish the preceding graphics frame. The first point returns immediately.
 	DrainStats::TraceQueue("game-suspend");
+	const uint64_t from_ns = Common::Latency::Enabled() ? Common::Latency::NowNs() : 0;
 	m_suspend_point_ready->acquire();
+	if (from_ns != 0) {
+		Common::Latency::g_game.NoteWait(Common::Latency::Suspend, from_ns, Common::Latency::NowNs());
+	}
 	DrainStats::TraceQueue("game-resumed");
 	Submission submission;
 	submission.type = SubmissionType::SuspendPoint;
@@ -1760,6 +1767,9 @@ void GuestGpu::Enqueue(Submission submission) {
 		Hitch::t_sends_work = true; // The graphics thread can wait for this one ("hitch:" line).
 	}
 	submission.async_stamp = CommandScheduler::AsyncStamp();
+	if (submission.queue_id == 0 && Common::Latency::Enabled()) {
+		submission.latency = Common::Latency::g_game.Take();
+	}
 	Common::LockGuard lock(m_queue_mutex);
 	EXIT_IF(!m_accepting);
 	submission.sequence = m_next_sequence++;
@@ -2260,6 +2270,13 @@ bool GuestGpu::Process(Submission& submission) {
 		cp.SetSubmitId(++m_submit_id);
 		cp.ResetDeCe();
 		cp.SetFlip({});
+		if (submission.queue_id == 0 && Common::Latency::Enabled()) {
+			if (submission.type == SubmissionType::SuspendPoint) {
+				Common::Latency::g_cutter.SuspendPoint(submission.latency);
+			} else {
+				Common::Latency::g_cutter.Commands(submission.latency);
+			}
+		}
 		if (submission.type == SubmissionType::Graphics) {
 			m_renderer.GetCommandScheduler().JoinAsyncHandedOver(submission.async_stamp);
 		}
