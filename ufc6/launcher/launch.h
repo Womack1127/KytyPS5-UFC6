@@ -97,6 +97,7 @@ enum {
     LO_ASYNC_PIPE,
     LO_SHADER_PRE,
     LO_X20,
+    LO_BASEUP,   /* Graphics tab: DLSS or FSR without PS5 Pro mode */
     NLOPTS
 };
 
@@ -153,13 +154,15 @@ typedef struct {
     wchar_t why[240];                /* after a crash: the cause in plain words, or empty (LaunchCrashReason) */
     unsigned ran;                    /* LRISK_ bits: what that run really used. Without LRISK_SAVED: not known */
     int hint;                        /* LHINT_: which advice fits the crash (LaunchCrashAdvice) */
+    int upMode;                      /* LUP_: whether that run had DLSS or FSR without PS5 Pro mode */
     int selfExit;                    /* 1 = the game's own code ended the game ("return from main"), no crash and no quit */
 } LaunchSession;
 
 /* The settings a crash is most often cured by turning off, as bits. Saved when a game starts, so that the advice after
    a crash goes by what that run used and not by what the player has changed since. */
 enum { LRISK_MT = 1, LRISK_FG = 2, LRISK_DLSS = 4, LRISK_FSR = 8, LRISK_LOWLAT = 16, LRISK_ONLINE = 32, LRISK_FASTCOPY = 64,
-       LRISK_FASTPOLL = 128, LRISK_HDR = 256, LRISK_CHEATS = 512, LRISK_GEAR = 1024, LRISK_SAVED = 0x40000000 };
+       LRISK_FASTPOLL = 128, LRISK_HDR = 256, LRISK_CHEATS = 512, LRISK_GEAR = 1024,
+       LRISK_BASEUP = 2048, LRISK_SAVED = 0x40000000 };
 /* The one cheat that has closed a tester's game (see LaunchCrashAdvice): its id and name in table.inc. */
 #define LAUNCH_GEAR_CHEAT_ID   "gpp_unlock"
 #define LAUNCH_GEAR_CHEAT_NAME L"Unlock all gear, emotes and taunts"
@@ -187,6 +190,16 @@ void LaunchAutoSettings(const LaunchPc *pc, int *v);
 int  LaunchWeakPc(const LaunchPc *pc, wchar_t *what, int n);
 int  LaunchWeakPcNew(const LaunchPc *pc);                   /* 1 = the player was not told about this hardware yet; remembers it */
 int  LaunchUsableUpscaler(const LaunchPc *pc, int pro, int fsrThere);   /* the LO_PRO a start uses */
+/* 1 = the settings ask for DLSS or FSR without PS5 Pro mode. Whether a start really runs so, the engine decides: it looks
+   for the game's own code first, and keeps PS5 Pro mode when that is not found (gamePatch.cpp, DecideUpscalerMode). */
+int  LaunchBaseUpscale(const int *v);
+/* What the engine's log says it did about that. */
+enum { LUP_UNKNOWN, LUP_BASE, LUP_KEPT };
+int  LaunchUpscalerMode(const char *log);
+void LaunchLastStartText(const LaunchSession *s, wchar_t *out, int n);   /* Home: what the last start did about it, or empty */
+/* The picker's text for the chosen value of LO_PRO, which is not "PS5 Pro + ..." without PS5 Pro mode. */
+const wchar_t *LaunchUpscalerName(const int *v, int value);
+void LaunchFormatSummaryRan(const int *v, int mode, wchar_t *out, int n);   /* mode: LUP_ of the run it is about */
 int  LaunchVerNewer(const wchar_t *a, const wchar_t *b);     /* version a is newer than b */
 void LaunchLogEnding(const char *log, char *out, int cap);  /* the end of a play log, for the issue form */
 /* why the game ended, in plain words, when the end of its log names a cause we know; else empty */

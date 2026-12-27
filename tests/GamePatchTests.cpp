@@ -80,6 +80,8 @@ constexpr uint64_t kAvailable = 0x3DCE919;
 constexpr uint64_t kOutput    = 0x3B46914;
 constexpr uint64_t kHeight    = 0x3B4692D;
 constexpr uint64_t kPoll      = 0x2FB2E51;
+constexpr uint64_t kImport    = 0x7EE8E60; // what kAvailable calls: a stub near the end of the code, where the imports are
+constexpr uint64_t kSlot      = 0x97B0100; // the import's place in the import table (made up)
 
 // As the launcher writes them (launch.c ProMods, NativeRow; 3D resolution 0.5, output 1440p, DLSS quality).
 std::vector<Row> Rows() {
@@ -135,6 +137,30 @@ public:
 		*At(move(kScale) - 1) = 0xC5; // except this one: inside a vmovaps
 		const float half = 0.5f;
 		std::memcpy(At(move(kHalf)), &half, 4);
+		Import(kImport);
+	}
+
+	// An import stub, "jmp [rip+x]".
+	void Import(uint64_t rva) {
+		const auto disp = static_cast<int32_t>(static_cast<int64_t>(kSlot) - static_cast<int64_t>(rva + 6));
+		Put(rva, Hex("FF25"));
+		std::memcpy(At(rva + 2), &disp, 4);
+	}
+
+	// "call <to>; test eax, eax; je +0x53", as the game asks for an upscaler.
+	void Check(uint64_t rva, uint64_t to) {
+		const auto disp = static_cast<int32_t>(static_cast<int64_t>(to) - static_cast<int64_t>(rva + 5));
+		Put(rva, Hex("E80000000085C07453"));
+		std::memcpy(At(rva + 1), &disp, 4);
+	}
+
+	// The game and the edits as files, for what is asked before the start.
+	std::filesystem::path Folder(bool upscaler = true) {
+		const auto folder = std::filesystem::temp_directory_path() / "kyty_game_patch_tests";
+		std::filesystem::create_directories(folder);
+		WriteElf(folder / "eboot.bin");
+		WritePlan(folder / "patch.json", upscaler);
+		return folder;
 	}
 
 	uint8_t* At(uint64_t rva) { return m_image.get() + rva; }
@@ -163,10 +189,7 @@ public:
 
 	// Applies the rows; returns the changed addresses.
 	std::vector<uint64_t> Apply() {
-		const auto folder = std::filesystem::temp_directory_path() / "kyty_game_patch_tests";
-		std::filesystem::create_directories(folder);
-		WriteElf(folder / "eboot.bin");
-		WritePlan(folder / "patch.json");
+		const auto folder = Folder();
 
 		std::map<uint64_t, Bytes> before;
 		for (const auto& [from, size, flags]: kPieces) {
@@ -201,9 +224,10 @@ private:
 	static constexpr uint32_t kCode = Loader::PF_R | Loader::PF_X;
 	static constexpr Piece    kPieces[] = {
         {0x1B40000, 0x20000, kCode}, {0x2FA0000, 0x18000, kCode}, {0x3B30000, 0x20000, kCode},
-        {0x3DB0000, 0x20000, kCode}, {0x94D0000, 0x20000, Loader::PF_R}};
+        {0x3DB0000, 0x20000, kCode}, {0x94D0000, 0x20000, Loader::PF_R},
+        {0x7EE0000, 0x9000, kCode}};
 
-	static void WriteElf(const std::filesystem::path& path) {
+	void WriteElf(const std::filesystem::path& path) {
 		Loader::Elf64_Ehdr ehdr {};
 		ehdr.e_ident[0]  = 0x7f;
 		ehdr.e_ident[1]  = 'E';
@@ -219,25 +243,57 @@ private:
 		ehdr.e_phoff     = sizeof(ehdr);
 		ehdr.e_ehsize    = sizeof(ehdr);
 		ehdr.e_phentsize = sizeof(Loader::Elf64_Phdr);
-		ehdr.e_phnum     = static_cast<Loader::Elf64_Half>(std::size(kPieces));
+		ehdr.e_phnum     = static_cast<Loader::Elf64_Half>(std::size(kPieces) + 2);
 		std::ofstream file(path, std::ios::binary);
 		file.write(reinterpret_cast<const char*>(&ehdr), sizeof(ehdr));
-		for (const auto& piece: kPieces) {
+		// The import table: its names, two symbols, one entry.
+		struct {
+			char               names[32] = "\0tU5e3f9gSiU#A#B";
+			Loader::Elf64_Sym  symbols[2] {};
+			Loader::Elf64_Rela rela {};
+		} imports;
+		imports.symbols[1].st_name = 1;
+		imports.rela.r_offset      = kSlot;
+		imports.rela.r_info        = uint64_t {1} << 32u | Loader::R_X86_64_JUMP_SLOT;
+		const Loader::Elf64_Dyn dynamic[] = {
+		    {Loader::DT_OS_STRTAB, {offsetof(decltype(imports), names)}},
+		    {Loader::DT_OS_SYMTAB, {offsetof(decltype(imports), symbols)}},
+		    {Loader::DT_OS_JMPREL, {offsetof(decltype(imports), rela)}},
+		    {Loader::DT_OS_PLTRELSZ, {sizeof(imports.rela)}},
+		    {Loader::DT_NULL, {0}}};
+		uint64_t   offset = 0x1000;
+		const auto header = [&](uint32_t type, uint32_t flags, uint64_t address, uint64_t size) {
 			Loader::Elf64_Phdr phdr {};
-			phdr.p_type   = Loader::PT_LOAD;
-			phdr.p_flags  = piece.flags;
-			phdr.p_vaddr  = piece.from;
-			phdr.p_filesz = piece.size;
-			phdr.p_memsz  = piece.size;
+			phdr.p_type   = type;
+			phdr.p_flags  = flags;
+			phdr.p_offset = offset;
+			phdr.p_vaddr  = address;
+			phdr.p_filesz = size;
+			phdr.p_memsz  = size;
 			file.write(reinterpret_cast<const char*>(&phdr), sizeof(phdr));
+			offset += size;
+		};
+		for (const auto& piece: kPieces) {
+			header(Loader::PT_LOAD, piece.flags, piece.from, piece.size);
 		}
+		header(Loader::PT_DYNAMIC, 0, 0, sizeof(dynamic));
+		header(Loader::PT_OS_DYNLIBDATA, 0, 0, sizeof(imports));
+		file.seekp(0x1000);
+		for (const auto& piece: kPieces) {
+			file.write(reinterpret_cast<const char*>(At(piece.from)), static_cast<std::streamsize>(piece.size));
+		}
+		file.write(reinterpret_cast<const char*>(dynamic), sizeof(dynamic));
+		file.write(reinterpret_cast<const char*>(&imports), sizeof(imports));
 	}
 
-	static void WritePlan(const std::filesystem::path& path) {
+	static void WritePlan(const std::filesystem::path& path, bool upscaler) {
 		std::ofstream file(path);
 		file << "{\"id\": \"PPSA23566\", \"version\": \"01.006.000\", \"process\": \"eboot.bin\", \"mods\": [";
 		const char* comma = "";
 		for (const auto& row: Rows()) {
+			if (!upscaler && row.name.starts_with("DLSS")) {
+				continue;
+			}
 			file << comma << "{\"name\": \"" << row.name << "\", \"memory\": [{\"offset\": \"0x" << std::hex
 			     << row.address << "\", \"off\": \"" << row.off << "\", \"on\": \"" << row.on << "\"" << row.extra
 			     << "}]}";
@@ -336,6 +392,174 @@ void PatchedCheck() {
 	game.Put(game.Now(kAvailable), Hex("B80000000085C07453"));
 	game.Apply();
 	CheckAll(game, true);
+}
+
+void SetSwitch(const char* name, const char* value) {
+#ifdef _WIN32
+	_putenv_s(name, value != nullptr ? value : "");
+#else
+	value != nullptr ? setenv(name, value, 1) : unsetenv(name);
+#endif
+}
+
+bool SwitchIs(const char* name, const char* value) {
+	const char* now = std::getenv(name);
+	return value == nullptr ? now == nullptr : now != nullptr && std::strcmp(now, value) == 0;
+}
+
+// The upscaler without the PS5 Pro mode (KYTY_TRINITY_MODE=0): the game's own check can say "no upscaler" there, so the
+// edit that answers for it is needed. Asked before the start, on the files (which decides the mode), and then as applied:
+// all of the upscaling edits or none. `check` is where the check is, 0 = it must not be found.
+void BaseModeGame(const char* what, Game& game, uint64_t check, const std::vector<uint64_t>& untouched = {}) {
+	using Loader::GamePatch::UpscalerEdits;
+	const int failed = g_failed;
+	SetSwitch("KYTY_TRINITY_MODE", "0");
+	const auto folder = game.Folder();
+	CHECK(Loader::GamePatch::FindUpscalerEdits(folder / "patch.json", folder / "eboot.bin") ==
+	      (check != 0 ? UpscalerEdits::Fit : UpscalerEdits::Missing));
+	Loader::GamePatch::DecideUpscalerMode(folder / "patch.json", folder / "eboot.bin");
+	CHECK(SwitchIs("KYTY_TRINITY_MODE", check != 0 ? "0" : "1"));
+	// Applied without the PS5 Pro mode also where the start above has just kept it.
+	SetSwitch("KYTY_TRINITY_MODE", "0");
+	std::map<uint64_t, Bytes> before;
+	for (const auto at: untouched) {
+		before[at] = Bytes(game.At(at), game.At(at) + 9);
+	}
+	game.Apply();
+	for (const auto& [at, bytes]: before) {
+		CHECK(std::memcmp(game.At(at), bytes.data(), bytes.size()) == 0);
+	}
+	for (const auto& row: Rows()) {
+		if (row.name.starts_with("DLSS: temporal upsample") || row.name == "DLSS: quality mode") {
+			CHECK(game.Holds(game.Now(row.address), check != 0 ? row.on : row.off) ||
+			      (check == 0 && !game.Holds(game.Now(row.address), row.on)));
+		}
+	}
+	if (check != 0) {
+		CHECK(game.Holds(check, "B80100000085C07453"));
+	}
+	// Every other edit is made, as always.
+	CHECK(game.Scale() == 0.5f);
+	CHECK(game.Holds(game.Now(kOutput), "BA000F0000B9000A0000BE70080000"));
+	CHECK(game.Holds(game.Now(kPoll), "B80200000090" "4C89F7C4E1FB2AC0C5FB5905"));
+	SetSwitch("KYTY_TRINITY_MODE", nullptr);
+	std::printf("base mode, %s: %s\n", what, g_failed == failed ? "ok" : "FAILED");
+}
+
+void BaseMode() {
+	const uint64_t at = Older(kAvailable);
+	{
+		Game game([](uint64_t address) { return address; });
+		BaseModeGame("01.006", game, kAvailable);
+	}
+	// An older copy: what stands at the check's place, and what else.
+	constexpr uint64_t kFunction = 0x3DB9000; // of the game's own
+	const uint64_t     wrong     = at + 0x3000;
+	const uint64_t     far_away  = 0x1B42000;
+	const char* const  other     = "E89187F20385C07457"; // the check compiled a little differently
+	const auto         older     = [&](const char* what, const std::function<void(Game&)>& setup, uint64_t check,
+                             const std::vector<uint64_t>& untouched = {}) {
+        Game game(Older);
+        setup(game);
+        BaseModeGame(what, game, check, untouched);
+	};
+	const auto place = [](Game& game, uint64_t where, uint64_t to) { // between two instructions
+		std::memset(game.At(where) - 80, 0x90, 80 + 9 + 24);
+		game.Check(where, to);
+	};
+	older("older, another import", [&](Game& g) { g.Import(kImport - 0x40), g.Check(at, kImport - 0x40); }, at);
+	older("one far away as well", [&](Game& g) { g.Check(at, kImport), place(g, far_away, kImport); }, at, {far_away});
+	older("alone, calls no import", [&](Game& g) { g.Check(at, kFunction); }, 0, {at});
+	older("not there", [&](Game& g) { g.Put(at, Hex(other)); }, 0, {at});
+	older("only one far away", [&](Game& g) { g.Put(at, Hex(other)), place(g, far_away, kImport); }, 0, {at, far_away});
+	older("answered no", [&](Game& g) { g.Put(at, Hex("B80000000085C07453")); }, at);
+	older("answered no, a wrong import near", [&](Game& g) { g.Put(at, Hex("B80000000085C07453")), place(g, wrong, kImport); }, at, {wrong});
+	older("answered twice", [&](Game& g) { g.Put(at, Hex("B80100000085C07453")), g.Put(wrong, Hex("B80000000085C07453")); }, 0, {at, wrong});
+	older("answered twice, an import near", [&](Game& g) { g.Put(at, Hex("B80100000085C07453")), g.Put(wrong, Hex("B80000000085C07453")), place(g, wrong + 0x1000, kImport); }, 0,
+	      {at, wrong, wrong + 0x1000});
+	older("answered only far away", [&](Game& g) { g.Put(at, Hex(other)), g.Put(far_away, Hex("B80000000085C07453")); }, 0, {at, far_away});
+	// The layouts of a review, A to H.
+	older("A two near, both imports", [&](Game& g) { g.Check(at, kImport), place(g, wrong, kImport); }, 0, {at, wrong});
+	older("B a wrong one near, no import", [&](Game& g) { g.Check(at, kImport), g.Check(at + 0x10, kFunction); }, 0, {at, at + 0x10});
+	older("D the check no import, a wrong import near", [&](Game& g) { g.Check(at, kFunction), place(g, wrong, kImport); }, 0, {at, wrong});
+	older("E answered yes, a wrong import near", [&](Game& g) { g.Put(at, Hex("B80100000085C07453")), place(g, wrong, kImport); }, at, {wrong});
+	older("F not there, one near, no import", [&](Game& g) { g.Put(at, Hex(other)), place(g, wrong, kFunction); }, 0, {at, wrong});
+	older("G answered yes", [&](Game& g) { g.Put(at, Hex("B80100000085C07453")); }, at);
+	older("H answered yes with other bytes", [&](Game& g) { g.Put(at, Hex("31C0FFC09085C07453")); }, 0, {at});
+	// C is the one that stays open: the check compiled differently and one wrong place near that calls an import. The wrong
+	// one is taken. When the import's name is known and compared, this expects 0 and {at, wrong}.
+	older("C (still open) not there, a wrong import near", [&](Game& g) { g.Put(at, Hex(other)), place(g, wrong, kImport); }, wrong, {at});
+	{
+		Game game(Older);
+		OtherTargets(game);
+		game.Put(game.Now(0x1B58A3E), Hex("418B8E4C0600008988E0010000"));
+		BaseModeGame("older, another upscaling edit not there", game, 0, {at});
+	}
+	{ // The PS5 Pro mode by name, and nothing said (the title profile then turns it on): as before.
+		for (const char* mode: {"1", static_cast<const char*>(nullptr)}) {
+			SetSwitch("KYTY_TRINITY_MODE", mode);
+			Game game(Older);
+			OtherTargets(game);
+			game.Apply();
+			CheckAll(game, false);
+			CHECK(game.Holds(at, "E89187F20385C07453"));
+		}
+		SetSwitch("KYTY_TRINITY_MODE", nullptr);
+	}
+	{ // Files that say nothing.
+		using Loader::GamePatch::FindUpscalerEdits;
+		using Loader::GamePatch::UpscalerEdits;
+		SetSwitch("KYTY_TRINITY_MODE", "0");
+		Game       game([](uint64_t address) { return address; });
+		const auto folder = game.Folder(false);
+		CHECK(FindUpscalerEdits(folder / "patch.json", folder / "eboot.bin") == UpscalerEdits::None);
+		CHECK(FindUpscalerEdits({}, folder / "eboot.bin") == UpscalerEdits::None);
+		(void)game.Folder();
+		CHECK(FindUpscalerEdits(folder / "patch.json", folder / "no eboot.bin") == UpscalerEdits::Missing);
+		CHECK(FindUpscalerEdits(folder / "patch.json", folder / "patch.json") == UpscalerEdits::Missing);
+		SetSwitch("KYTY_TRINITY_MODE", nullptr);
+		Game older(Older); // one edit less is not "all", also where the check may be left out
+		OtherTargets(older);
+		(void)older.Folder();
+		CHECK(FindUpscalerEdits(folder / "patch.json", folder / "eboot.bin") == UpscalerEdits::Missing);
+	}
+}
+
+// What the PS5 Pro mode has against a lost card comes with the upscaler without it, and with nothing else.
+void BaseModeProtection() {
+	const char* const names[] = {"KYTY_TRINITY_MODE", "KYTY_DLSS_DIR", "KYTY_FSR_DIR", "KYTY_DEBUG_LOOP_GUARD",
+	                             "KYTY_DEBUG_LOOP_GUARD_TIGHT", "KYTY_SKIP_UNTRANSLATABLE", "KYTY_HTILE_LATE_CLEAR"};
+	const auto        start   = [&](const char* mode, const char* dlss, const char* fsr) { // as main.cpp does
+		for (const char* name: names) {
+			SetSwitch(name, nullptr);
+		}
+		SetSwitch("KYTY_TRINITY_MODE", mode), SetSwitch("KYTY_DLSS_DIR", dlss), SetSwitch("KYTY_FSR_DIR", fsr);
+		if (Common::UpscalerWithoutPro()) {
+			Common::ProtectUpscalerWithoutPro();
+		}
+		return Common::UpscalerWithoutPro();
+	};
+	for (const bool fsr: {false, true}) {
+		CHECK(start("0", fsr ? nullptr : "dlss", fsr ? "fsr" : nullptr));
+		CHECK(SwitchIs("KYTY_DEBUG_LOOP_GUARD", "1000000"));
+		const char* tight = std::getenv("KYTY_DEBUG_LOOP_GUARD_TIGHT");
+		CHECK(tight != nullptr && std::strncmp(tight, "256:", 4) == 0);
+		const Common::Switches::HashList list(tight != nullptr ? tight + 4 : nullptr);
+		CHECK(list.hashes.size() == 7 && list.Contains(0xe8c00dcb6eb206a2) && list.Contains(0x5f131363b01fe111));
+		CHECK(SwitchIs("KYTY_SKIP_UNTRANSLATABLE", "1"));
+		CHECK(SwitchIs("KYTY_HTILE_LATE_CLEAR", nullptr));
+	}
+	const char* const off[][3] = {{"0", nullptr, nullptr}, {"0", "", ""}, {"1", "dlss", nullptr}, {"1", nullptr, "fsr"},
+	                              {nullptr, "dlss", nullptr}, {nullptr, nullptr, nullptr}};
+	for (const auto& [mode, dlss, fsr]: off) {
+		CHECK(!start(mode, dlss, fsr));
+		for (const char* name: {"KYTY_DEBUG_LOOP_GUARD", "KYTY_DEBUG_LOOP_GUARD_TIGHT", "KYTY_SKIP_UNTRANSLATABLE"}) {
+			CHECK(SwitchIs(name, nullptr));
+		}
+	}
+	for (const char* name: names) {
+		SetSwitch(name, nullptr);
+	}
 }
 
 void NoConstant() {
@@ -520,7 +744,9 @@ int main() {
 	    {"known by its code", KnownByCode},
 	    {"same version", SameVersion},         {"older version", OlderVersion},
 	    {"grown function", GrownFunction},     {"moved constant", MovedConstant},
-	    {"patched check", PatchedCheck},       {"no constant", NoConstant},
+	    {"patched check", PatchedCheck},       {"without the PS5 Pro mode", BaseMode},
+	    {"protection without the PS5 Pro mode", BaseModeProtection},
+	    {"no constant", NoConstant},
 	    {"half an upscaler", HalfUpscaler},    {"two controller loops", TwoControllerLoops},
 	    {"speed meter", SpeedMeter},           {"cheat file title", CheatFileTitle}};
 	for (const auto& [name, run]: tests) {

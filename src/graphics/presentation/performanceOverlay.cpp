@@ -7,6 +7,7 @@
 
 #include "graphics/presentation/systemOverlay.h"
 
+#include "common/baseUpscaler.h"
 #include "common/debugCounters.h"
 #include "common/emulatorConfig.h"
 #include "common/hostStats.h"
@@ -601,6 +602,9 @@ void DrawRender(const Snapshot& shown) {
 			// Pro mode and no request in the last 2 s (also every "PS5 Pro only" session: without an
 			// upscaler the game sends none).
 			Row("Upscaler", "idle (no PSSR request)", NEUTRAL);
+		} else if (static const bool asked = Common::UpscalerWithoutPro(); asked) {
+			// DLSS or FSR without the Pro mode: whether the game asks for it there is what a player has to see.
+			Row("Upscaler", "idle (no request)", MEDIUM);
 		}
 		if (shown.render_size != 0) {
 			Row("Render size", Fmt("%ux%u", static_cast<uint32_t>(shown.render_size >> 32u),

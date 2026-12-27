@@ -557,6 +557,7 @@ static void PagePlay(int x, int y0, int w)
     LaunchFormatSummary(g_lv, sum, 220);
     Text(F_HERO, WHITE, x + S(24), y + hh - S(112), w - S(260), S(42), L"UFC 6", 0);
     Text(F_NAME, TXT, x + S(24), y + hh - S(64), w - S(260), S(24), sum, 0);
+    wchar_t last[100]; LaunchLastStartText(&g_sess, last, 100);
     const wchar_t *sub = running ? L"Game launched from this launcher. Cheats apply automatically."
                        : elsewhere ? L"Game detected in memory. Cheats are connected and live."
                        : !g_pstat.ok && g_pstat.itemOk[LPATH_RUN] && !g_pstat.itemOk[LPATH_GAME]
@@ -565,6 +566,7 @@ static void PagePlay(int x, int y0, int w)
                        : g_dlssBusy ? L"Getting NVIDIA's DLSS file. PLAY comes back when it is done."
                        : NvDlssOnlyMissing() ? L"One download is missing: NVIDIA's DLSS file. Press GET DLSS."
                        : !g_pstat.ok ? L"One or more required paths need attention before launching."
+                       : last[0] ? last
                        : L"Ready to launch with tuned engine switches and active patches.";
     Text(F_BODY, (!g_pstat.ok || g_dlssBusy) && !running && !elsewhere ? WARN : TXT2, x + S(24), y + hh - S(38), w - S(260), S(22), sub, 0);
 
@@ -599,7 +601,8 @@ static void PagePlay(int x, int y0, int w)
         Box(x, y, w, eh, S(8), Mix(SURF, ERRC, .14f), Mix(SURF, ERRC, .55f));
         Text(F_ICON, ERRC, x + S(16), y, S(22), eh, L"\xE7BA", 0);
         Text(F_BODY, TXT, x + S(44), y, w - S(190), eh,
-             NvDlssOnlyMissing() ? L"PS5 Pro + DLSS needs NVIDIA's DLSS file (about 60 MB). Download it, or turn off PS5 Pro."
+             NvDlssOnlyMissing() && LaunchBaseUpscale(g_lv) ? L"DLSS needs NVIDIA's file (about 60 MB). Download it, or turn Upscaling off."
+             : NvDlssOnlyMissing() ? L"PS5 Pro + DLSS needs NVIDIA's DLSS file (about 60 MB). Download it, or turn off PS5 Pro."
                                  : g_pstat.summary, 0);
         if (g_pstat.itemOk[LPATH_RUN] && !g_pstat.itemOk[LPATH_GAME])
             Button(x + w - S(130), y + S(10), S(116), S(32), L"Choose folder", 3, H_BROWSE_PATH, LPATH_GAME);
@@ -783,12 +786,13 @@ static void DrawSettingRow(int optIdx, int x, int &y, int w)
     if (optIdx == LO_WINSIZE && !g_lv[LO_WINDOW]) { locked = 1; lockNote = L"Active only in Windowed mode."; }
     if (optIdx == LO_RES && g_lv[LO_PRO]) {
         locked = 1;
-        lockNote = L"Set by DLSS quality (PS5 Pro).";
+        lockNote = LaunchBaseUpscale(g_lv) ? L"Set by Upscaler quality." : L"Set by DLSS quality (PS5 Pro).";
     }
-    if (optIdx == LO_DLSS && !g_lv[LO_PRO]) { locked = 1; lockNote = L"Turn on PS5 Pro above to choose upscaler quality."; }
-    if (optIdx == LO_FSRVER && g_lv[LO_PRO] != 2) { locked = 1; lockNote = L"Only for PS5 Pro + FSR."; }
-    if (optIdx == LO_FG && !g_lv[LO_PRO]) { locked = 1; lockNote = L"Turn on PS5 Pro above to use frame generation."; }
+    if (optIdx == LO_DLSS && !g_lv[LO_PRO]) { locked = 1; lockNote = g_lv[LO_BASEUP] ? L"Choose DLSS or FSR above first." : L"Turn on PS5 Pro above to choose upscaler quality."; }
+    if (optIdx == LO_FSRVER && g_lv[LO_PRO] != 2) { locked = 1; lockNote = g_lv[LO_BASEUP] ? L"Only for FSR." : L"Only for PS5 Pro + FSR."; }
+    if (optIdx == LO_FG && !g_lv[LO_PRO]) { locked = 1; lockNote = g_lv[LO_BASEUP] ? L"Choose DLSS or FSR above first." : L"Turn on PS5 Pro above to use frame generation."; }
     if (optIdx == LO_LOWLAT && g_lv[LO_PRO] && g_lv[LO_FG] == 2) { locked = 1; lockNote = L"NVIDIA frame generation already uses Reflex."; }
+    if (optIdx == LO_BASEUP && !g_lv[LO_PRO]) { locked = 1; lockNote = L"Choose DLSS or FSR above first."; }
     int nvfg = optIdx == LO_FG && g_lv[LO_FG] == 2 && !locked;
 
     int h = S(o->kind == LK_COLOR ? 92 : nvfg ? 166 : 70);
@@ -807,7 +811,11 @@ static void DrawSettingRow(int optIdx, int x, int &y, int w)
         unsigned ic = wcsstr(o->impact, L"Very High") ? ERRC : wcsstr(o->impact, L"High") ? WARN : INFO;
         BadgeL(bx, ty + S(2), o->impact, ic);
     }
-    Text(F_BODY, locked ? TXT3 : TXT2, tx, y + S(37), w - S(340), S(20), locked && lockNote ? lockNote : o->note, 0);
+    const wchar_t *note = o->note;
+    if (optIdx == LO_BASEUP && g_lv[LO_BASEUP] && g_sess.upMode == LUP_KEPT)
+        note = L"Your last start kept PS5 Pro mode: that copy of the game does not take this.";
+    if (optIdx == LO_FG && LaunchBaseUpscale(g_lv)) note = L"Doubles shown frames (60 to 120). Needs DLSS or FSR and a 120 Hz+ screen.";
+    Text(F_BODY, locked ? TXT3 : TXT2, tx, y + S(37), w - S(340), S(20), locked && lockNote ? lockNote : note, 0);
 
     /* Right-side control */
     int xr = x + w - S(16);
@@ -821,7 +829,7 @@ static void DrawSettingRow(int optIdx, int x, int &y, int w)
         int sw1 = S(64), sw2 = S(126), sw3 = S(112), totalW = sw1 + sw2 + sw3 + S(4);
         int sx0 = xr - totalW, sy = y + S(20), sh = S(30);
         Box(sx0, sy, totalW, sh, S(7), BG0, LINE);
-        const wchar_t *labs[3] = { L"Off", L"PS5 Pro + DLSS", L"PS5 Pro + FSR" };
+        const wchar_t *labs[3] = { LaunchUpscalerName(g_lv, 0), LaunchUpscalerName(g_lv, 1), LaunchUpscalerName(g_lv, 2) };
         int ws[3] = { sw1, sw2, sw3 };
         int cx = sx0 + S(2);
         for (int i = 0; i < 3; i++) {
@@ -2234,9 +2242,9 @@ static int OfferNvFiles(int atPlay, int ask)
                    atPlay ? L"\n\nYes = download now, then press PLAY again\nNo = start without frame generation" : L"");
     else
         _snwprintf(text, 900,
-                   L"PS5 Pro + DLSS needs NVIDIA's DLSS file (nvngx_dlss.dll), and it is not in the dlss folder yet.\n\n"
+                   L"%s needs NVIDIA's DLSS file (nvngx_dlss.dll), and it is not in the dlss folder yet.\n\n"
                    L"Download it now? The launcher gets it (about 60 MB) from NVIDIA's GitHub and puts it in the dlss folder "
-                   L"beside the launcher. It is NVIDIA's software, under NVIDIA's license.");
+                   L"beside the launcher. It is NVIDIA's software, under NVIDIA's license.", LaunchUpscalerName(g_lv, 1));
     text[899] = 0;
     if (MessageBoxW(g_wnd, text, APP_TITLE, MB_YESNO | MB_ICONQUESTION) != IDYES) {
         if (atPlay) declined = 1;
@@ -2603,6 +2611,7 @@ static void OptText(int i, const int *v, wchar_t *b, int n)
 {
     const LaunchOpt *o = &LOPTS[i];
     if (i == LO_RES) LaunchResLabel(v[i], v[LO_OUTPUT], b, n);
+    else if (i == LO_PRO) lstrcpynW(b, LaunchUpscalerName(v, v[i]), n);
     else if (o->kind == LK_SEG) lstrcpynW(b, o->vals[v[i]], n);
     else if (o->kind == LK_TOGGLE_INV) lstrcpynW(b, v[i] ? L"Off" : L"On", n);
     else lstrcpynW(b, v[i] ? L"On" : L"Off", n);

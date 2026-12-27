@@ -4,6 +4,7 @@
 // Also has code from PORTHEON by XAndromedaXR (GPL-2.0).
 
 #include "common/archive.h"
+#include "common/baseUpscaler.h"
 #include "common/common.h"
 #include "common/consoleColors.h"
 #include "common/dateTime.h"
@@ -459,6 +460,9 @@ static void ApplyTitleProfile(RunOptions& options, const std::string& title_id) 
 		KYTY_SET_DEFAULT_SWITCH("KYTY_KEYBOARD_PAUSES_GAME", "1");
 		// PS5 Pro is on by default in this fork (KYTY_TRINITY_MODE=0: base PS5), with the switches it is
 		// tested with. Everything here can be overridden from the environment.
+		if (Common::UpscalerWithoutPro()) {
+			Loader::GamePatch::DecideUpscalerMode(options.game_patch, options.app0_dir / options.elf.filename());
+		}
 		KYTY_SET_DEFAULT_SWITCH("KYTY_TRINITY_MODE", "1");
 		const char* trinity = KYTY_GETENV("KYTY_TRINITY_MODE");
 		if (trinity != nullptr && trinity[0] == '1') {
@@ -468,7 +472,7 @@ static void ApplyTitleProfile(RunOptions& options, const std::string& title_id) 
 			// the other call site.
 			KYTY_SET_DEFAULT_SWITCH("KYTY_PRO_SWAPPC_SKIP", "1");
 			KYTY_SET_DEFAULT_SWITCH("KYTY_PRO_SWAPPC_LINK", "1");
-			KYTY_SET_DEFAULT_SWITCH("KYTY_DEBUG_LOOP_GUARD", "1000000");
+			KYTY_SET_DEFAULT_SWITCH("KYTY_DEBUG_LOOP_GUARD", Common::PRO_LOOP_GUARD);
 			// GPU-driven ray-tracing chain: indirect sizes on the GPU, command-processor writes
 			// without waits, own loop limit for the shaders with data-bounded loops.
 			KYTY_SET_DEFAULT_SWITCH("KYTY_INDIRECT_THREADS_GPU", "1");
@@ -488,17 +492,7 @@ static void ApplyTitleProfile(RunOptions& options, const std::string& title_id) 
 			    "c393c7631d5779aa,7845ca4c02ae22ad,c86bedeacb4837be,04f19f80a909b1d5,15f2973b84e41c6a,"
 			    "17a4b810f2137f7d,fd114615c62d2f26,329f5331d8c2c733,d0f76103e045d1fd,a43eef93bbb8230a,"
 			    "1df15270c9e3607b,91fa31099c1e67f7");
-			KYTY_SET_DEFAULT_SWITCH("KYTY_DEBUG_LOOP_GUARD_TIGHT",
-			                        // PORTHEON 2026-11-12 (RTX 4060 8 GB, NVIDIA 621.14): at 65536 the main
-			                        // menu hung the GPU (Windows event Display 4101, device lost) in 9 of 9
-			                        // starts; cs e8c00dcb6eb206a2 was the one spinning. With it in the list
-			                        // 2048 rounds still left a 1.6 s GPU frame at the menu's load (1 of 3
-			                        // starts lost); 256 rounds: 5 of 5 starts, fight picture correct.
-			                        // Later the same day 2-3 of 7 starts still lost the device at the
-			                        // menu's load, the GPU checkpoint on cs 5f131363b01fe111 each time;
-			                        // with it in the list: 0 of 13 lost.
-			                        "256:17a4b810f2137f7d,d0f76103e045d1fd,a43eef93bbb8230a,"
-			                        "1df15270c9e3607b,91fa31099c1e67f7,e8c00dcb6eb206a2,5f131363b01fe111");
+			KYTY_SET_DEFAULT_SWITCH("KYTY_DEBUG_LOOP_GUARD_TIGHT", Common::PRO_LOOP_GUARD_TIGHT);
 			// GPU-result reads deferred while graphics is recorded, partial image reloads after GPU
 			// writes, barriers without indirect-argument reads, staging ring in device memory, chained
 			// indirect dispatches, labels joined with the upload helper.
@@ -512,6 +506,9 @@ static void ApplyTitleProfile(RunOptions& options, const std::string& title_id) 
 			KYTY_SET_DEFAULT_SWITCH("KYTY_HALF_UNIFORM", "1");
 			KYTY_SET_DEFAULT_SWITCH("KYTY_GPU_DIRTY_TRACK", "1");
 			KYTY_INTERNAL_PRINTF("Title profile %s: PS5 Pro switches\n", title_id.c_str());
+		}
+		if (Common::UpscalerWithoutPro()) {
+			Common::ProtectUpscalerWithoutPro();
 		}
 		KYTY_INTERNAL_PRINTF("Title profile %s: red zone protection, present when ready, compute chain, "
 		                     "LDS wait barrier, labels without drains, content chains, native SRT reads, "

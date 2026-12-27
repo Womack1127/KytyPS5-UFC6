@@ -228,7 +228,12 @@ const LaunchOpt LOPTS[NLOPTS] = {
       L"Performance: Medium", LTAB_ADVANCED, LK_TOGGLE, 0, 1, 0, 1, 1, 0, { 0 } },
     { "x20", L"EasySMX X20 enhancement daemon",
       L"Starts the X20 helper in the background, reads the controller passively, and changes nothing about how the game gets input.",
-      NULL, LTAB_ADVANCED, LK_TOGGLE, 1, 0, 0, 1, 1, 0, { 0 } }
+      NULL, LTAB_ADVANCED, LK_TOGGLE, 1, 0, 0, 1, 1, 0, { 0 } },
+
+    /* ---- Graphics, added later: new options go at the end ---- */
+    { "baseup", L"Upscaler without PS5 Pro mode",
+      L"Only helps if your graphics card is the limit. No ray-traced shadows. Its test crashed.",
+      NULL, LTAB_GRAPHICS, LK_TOGGLE, 0, 0, 0, 1, 1, 0, { 0 } }
 };
 
 /* ---------------------------------------------------------------- registry & paths */
@@ -645,6 +650,25 @@ int LaunchUsableUpscaler(const LaunchPc *pc, int pro, int fsrThere)
     return pro == 1 && fsrThere && LaunchUpscaler(pc) == 2 ? 2 : pro;
 }
 
+/* DLSS or FSR without PS5 Pro mode. The patch rows and everything else stay as they are with PS5 Pro mode: only
+   KYTY_TRINITY_MODE says 0, so the game draws its base PS5 picture and the upscaler still gets it. */
+int LaunchBaseUpscale(const int *v) { return v[LO_PRO] && v[LO_BASEUP]; }
+
+int LaunchUpscalerMode(const char *log)
+{
+    static const char LINE[] = "Upscaler without PS5 Pro mode: ";   /* gamePatch.cpp, DecideUpscalerMode */
+    const char *p = strstr(log, LINE);
+    if (!p) return LUP_UNKNOWN;
+    p += sizeof LINE - 1;
+    return !strncmp(p, "on", 2) ? LUP_BASE : !strncmp(p, "not found", 9) ? LUP_KEPT : LUP_UNKNOWN;
+}
+
+const wchar_t *LaunchUpscalerName(const int *v, int value)
+{
+    static const wchar_t *const PLAIN[3] = { L"Off", L"DLSS", L"FSR" };
+    return v[LO_BASEUP] ? PLAIN[value] : LOPTS[LO_PRO].vals[value];
+}
+
 void LaunchApplyPreset(int preset, int upscaler, int *v, int save)
 {
     if (preset < 0 || preset >= 4) return;
@@ -913,7 +937,8 @@ void LaunchValidatePaths(const int *v, const LaunchConfig *cfg, LaunchPathStatus
         _snwprintf(st->itemMsg[LPATH_DLSS], 160, dlssOk ? L"Ready" : L"Not needed (PS5 Pro is Off)");
     } else if (!dlssOk) {
         st->itemOk[LPATH_DLSS] = 0;
-        _snwprintf(st->itemMsg[LPATH_DLSS], 160, DirExists(cfg->dlssDir) ? L"No nvngx_dlss.dll in this folder" : L"Missing (required for PS5 Pro + DLSS)");
+        _snwprintf(st->itemMsg[LPATH_DLSS], 160, DirExists(cfg->dlssDir) ? L"No nvngx_dlss.dll in this folder"
+                                                  : LaunchBaseUpscale(v) ? L"Missing (required for DLSS)" : L"Missing (required for PS5 Pro + DLSS)");
     } else {
         st->itemOk[LPATH_DLSS] = 1;
         _snwprintf(st->itemMsg[LPATH_DLSS], 160, L"Ready");
@@ -965,7 +990,9 @@ void LaunchValidatePaths(const int *v, const LaunchConfig *cfg, LaunchPathStatus
                                          : cfg->gameDir[0] ? L"That folder has no eboot.bin. Choose your UFC 6 folder (the one with eboot.bin)."
                                                           : L"Choose your UFC 6 game folder (the one with eboot.bin) to play.");
         else if (!st->itemOk[LPATH_DLSS])
-            _snwprintf(st->summary, 260, v[LO_PRO] == 2 ? L"PS5 Pro + FSR needs AMD's FSR files in the fsr folder beside the launcher. Extract the zip again or turn off PS5 Pro."
+            _snwprintf(st->summary, 260, LaunchBaseUpscale(v) ? (v[LO_PRO] == 2 ? L"FSR needs AMD's files in the fsr folder beside the launcher. Extract the zip again or turn Upscaling off."
+                                                                              : L"DLSS needs nvngx_dlss.dll in the dlss folder beside the launcher. Add it or turn Upscaling off.")
+                                         : v[LO_PRO] == 2 ? L"PS5 Pro + FSR needs AMD's FSR files in the fsr folder beside the launcher. Extract the zip again or turn off PS5 Pro."
                                                         : L"PS5 Pro + DLSS needs nvngx_dlss.dll in the dlss folder beside the launcher. Add it or turn off PS5 Pro.");
         else
             _snwprintf(st->summary, 260, L"The shaders folder beside the launcher is missing. Extract the zip again or turn off Optimized shaders.");
@@ -975,7 +1002,8 @@ void LaunchValidatePaths(const int *v, const LaunchConfig *cfg, LaunchPathStatus
         else if (!st->itemOk[LPATH_GAME])
             _snwprintf(st->summary, 260, L"Game folder is missing. Open Settings > Advanced to set the UFC 6 folder.");
         else if (!st->itemOk[LPATH_DLSS])
-            _snwprintf(st->summary, 260, L"DLSS folder is missing while PS5 Pro mode is enabled. Fix path or turn off PS5 Pro.");
+            _snwprintf(st->summary, 260, LaunchBaseUpscale(v) ? L"DLSS folder is missing. Fix path or turn Upscaling off."
+                                                                   : L"DLSS folder is missing while PS5 Pro mode is enabled. Fix path or turn off PS5 Pro.");
         else
             _snwprintf(st->summary, 260, L"Optimized shaders folder is missing. Fix path or turn off Optimized shaders.");
 #endif
@@ -998,7 +1026,7 @@ static void DispHex(int res, char out[9])
 
 /* PS5 Pro mode: PORTHEON's DLSS rows (its ufc6.c for 01.006), byte-exact. "upscaler available" is optional: on a PS5
    Pro, which this mode reports, the game's own check already answers yes, and on another game version the call it
-   replaces is not found (gamePatch.cpp RelocateFeature) */
+   replaces is not found (gamePatch.cpp RelocateFeature). Without PS5 Pro mode the engine takes it as needed. */
 static const struct { unsigned off; const char *field; } UPSAMPLE[19] = {
     { 0x1B5895E, "44" }, { 0x1B5897E, "70" }, { 0x1B5899E, "68" }, { 0x1B589BE, "3C" }, { 0x1B589DE, "54" },
     { 0x1B589FE, "60" }, { 0x1B58A1E, "34" }, { 0x1B58A3E, "4C" }, { 0x1B58A5E, "6C" }, { 0x1B58A7E, "50" },
@@ -1215,12 +1243,17 @@ static const wchar_t *LaunchFpsLabel(int i)
     return L[i];
 }
 
-void LaunchFormatSummary(const int *v, wchar_t *out, int n)
+void LaunchFormatSummary(const int *v, wchar_t *out, int n) { LaunchFormatSummaryRan(v, LUP_UNKNOWN, out, n); }
+
+void LaunchFormatSummaryRan(const int *v, int mode, wchar_t *out, int n)
 {
     int pre = LaunchDetectPreset(v);
-    wchar_t look[64];
-    if (v[LO_PRO])
-        _snwprintf(look, 64, L"PS5 Pro \x00B7 %s %s \x00B7 %s", v[LO_PRO] == 2 ? L"FSR" : L"DLSS",
+    wchar_t look[96];
+    if (LaunchBaseUpscale(v) && mode != LUP_KEPT)   /* before a start nobody knows whether the game takes it */
+        _snwprintf(look, 96, mode == LUP_BASE ? L"Base PS5 \x00B7 %s %s \x00B7 %s" : L"%s %s \x00B7 %s \x00B7 without PS5 Pro if possible",
+                   v[LO_PRO] == 2 ? L"FSR" : L"DLSS", LOPTS[LO_DLSS].vals[v[LO_DLSS]], LOPTS[LO_OUTPUT].vals[v[LO_OUTPUT]]);
+    else if (v[LO_PRO])
+        _snwprintf(look, 96, L"PS5 Pro \x00B7 %s %s \x00B7 %s", v[LO_PRO] == 2 ? L"FSR" : L"DLSS",
                    LOPTS[LO_DLSS].vals[v[LO_DLSS]], LOPTS[LO_OUTPUT].vals[v[LO_OUTPUT]]);
     else
     {
@@ -1228,7 +1261,7 @@ void LaunchFormatSummary(const int *v, wchar_t *out, int n)
         if (v[LO_OUTPUT] == OUT_1080) _snwprintf(look, 64, L"%s", r);
         else _snwprintf(look, 64, L"%s native \x00B7 %s 3D", LOPTS[LO_OUTPUT].vals[v[LO_OUTPUT]], r);
     }
-    look[63] = 0;
+    look[95] = 0;
     _snwprintf(out, n, L"%s  \x00B7  %s  \x00B7  %s  \x00B7  %s",
                LPRESET_NAME[pre], look,
                LaunchFpsLabel(v[LO_FPS]),
@@ -1550,6 +1583,29 @@ static BOOL Spawn(wchar_t *cmd, const wchar_t *workDir, HANDLE out, DWORD flags,
 typedef struct { char *p; size_t n, cap; } Buf;
 static int ReadTrimmed(const wchar_t *path, Buf *b, size_t head, size_t tail);
 
+static int CrashReason(const char *log, int up, wchar_t *out, int cap);
+enum { ASKED_NOT, ASKED_BASE, ASKED_KEPT };   /* CrashReason's up: Upscaler without PS5 Pro mode was off, on, on without effect */
+
+/* The engine says near the top of its log whether the run had DLSS or FSR without PS5 Pro mode. A run that kept PS5 Pro
+   mode did not use the option, whatever was asked for. */
+static void ReadUpscalerMode(LaunchSession *s)
+{
+    Buf top = { 0 };
+    if (!(s->ran & LRISK_BASEUP) || !s->logFile[0]) return;
+    if (ReadTrimmed(s->logFile, &top, 131072, 0) && top.p) s->upMode = LaunchUpscalerMode(top.p);
+    free(top.p);
+    if (s->upMode == LUP_KEPT) s->ran &= ~(unsigned)LRISK_BASEUP;
+}
+
+/* A game that ends while the video driver is asked ends before the engine's line: the option counts as used then. */
+static int SessionAsked(const LaunchSession *s) { return s->upMode == LUP_KEPT ? ASKED_KEPT : s->ran & LRISK_BASEUP ? ASKED_BASE : ASKED_NOT; }
+
+void LaunchLastStartText(const LaunchSession *s, wchar_t *out, int n)
+{
+    lstrcpynW(out, s->upMode == LUP_KEPT ? L"Last start: PS5 Pro mode kept, this game's code was not recognised." :
+                   s->upMode != LUP_BASE ? L"" : s->ran & LRISK_FSR ? L"Last start: FSR on base PS5." : L"Last start: DLSS on base PS5.", n);
+}
+
 void LaunchGetLastSession(LaunchSession *out)
 {
     ZeroMemory(out, sizeof(*out));
@@ -1563,10 +1619,11 @@ void LaunchGetLastSession(LaunchSession *out)
     if (g_game && !LaunchRunning() && GetExitCodeProcess(g_game, &c)) { out->exitCode = c; out->exitKnown = 1; }
     else if (!LaunchRunning() && RegReadDword(L"launch.last_exit", &c) && c != STILL_ACTIVE) { out->exitCode = c; out->exitKnown = 1; }
     if (RegReadDword(L"launch.last_risk", &c)) out->ran = c;
+    ReadUpscalerMode(out);
     if (out->exitKnown && out->logFile[0]) {
         Buf end = { 0 };
         if (ReadTrimmed(out->logFile, &end, 0, 32768) && end.p) {
-            if (out->exitCode) out->hint = LaunchCrashReason(end.p, out->why, 240);
+            if (out->exitCode) out->hint = CrashReason(end.p, SessionAsked(out), out->why, 240);
             /* The game's own main() came back: the game gave up by itself. The engine ends as it would after a quit. */
             out->selfExit = !out->why[0] && strstr(end.p, "return from main =") != NULL;
         }
@@ -1579,6 +1636,7 @@ void LaunchGetLastSession(LaunchSession *out)
 }
 
 static int g_skipAfterCrash;
+static int g_dryStart;   /* the self-test: LaunchStart writes the patch file, sets the environment and stops there */
 
 /* 1 when the next start would be a crash report run: the last engine exit was a crash and the run before it was not
    already one. */
@@ -1594,12 +1652,12 @@ void LaunchSkipAfterCrash(void) { g_skipAfterCrash = 1; }
 int LaunchStart(const int *v, const LaunchConfig *cfg, wchar_t *msg, int n)
 {
     if (LaunchRunning()) { _snwprintf(msg, n, L"The game is already running."); return 1; }
-    if (!CpuHasAvx2()) { _snwprintf(msg, n, L"This CPU does not support AVX2, which the emulator needs (Intel Haswell / AMD Ryzen or newer)."); return 3; }
+    if (!g_dryStart && !CpuHasAvx2()) { _snwprintf(msg, n, L"This CPU does not support AVX2, which the emulator needs (Intel Haswell / AMD Ryzen or newer)."); return 3; }
     {   /* the engine commits 13824 MB of guest memory up front: with less commit left it can only exit. Warn once per
            launcher run, then let PLAY through: a system-managed paging file may still grow enough (GM 2026-12-19). */
         static int warned;
         MEMORYSTATUSEX ms; ms.dwLength = sizeof ms;
-        if (!warned && GlobalMemoryStatusEx(&ms) && ms.ullAvailPageFile < 14336ull << 20) {
+        if (!warned && !g_dryStart && GlobalMemoryStatusEx(&ms) && ms.ullAvailPageFile < 14336ull << 20) {
             warned = 1;
             _snwprintf(msg, n, L"Only %.1f GB of memory is left for programs (RAM + paging file); the game needs about 14 GB. "
                        L"Set a custom paging file of at least 16384 MB (Advanced system settings > Performance > Virtual memory; "
@@ -1635,14 +1693,14 @@ int LaunchStart(const int *v, const LaunchConfig *cfg, wchar_t *msg, int n)
     fwrite(patch, 1, strlen(patch), f); fclose(f); free(patch);
 
     /* Exact A/B-measured engine switch set (preserved verbatim from Play-perf.cmd / launch.c) */
-    Env(L"KYTY_TRINITY_MODE", v[LO_PRO] ? L"1" : L"0");
+    Env(L"KYTY_TRINITY_MODE", v[LO_PRO] && !LaunchBaseUpscale(v) ? L"1" : L"0");   /* a tester: KYTY_TRINITY_MODE=0 in launcher-env.txt does the same */
     Env(L"KYTY_OVERLAY_NAME", BRAND_OVERLAY);
     Env(L"KYTY_TWO_PLAYERS", v[LO_TWO_PLAYERS] ? L"1" : NULL);
     Env(L"KYTY_PARSECTAGON", v[LO_ONLINE] ? L"1" : NULL);   /* the overlay stays off in the engine without it */
     Env(L"KYTY_DLSS_DIR", v[LO_PRO] == 1 ? cfg->dlssDir : NULL);
     wchar_t fsrDir[MAX_PATH]; LaunchFsrDir(cfg, fsrDir, MAX_PATH);
     Env(L"KYTY_FSR_DIR", v[LO_PRO] == 2 ? fsrDir : NULL);   /* the engine checks AMD's signature itself */
-    /* Frame generation takes its inputs from the PS5 Pro upscale request, so only with PS5 Pro on. */
+    /* Frame generation takes its inputs from the game's upscale request, so only with an upscaler chosen. */
     wchar_t fgDir[MAX_PATH]; LaunchFgDir(cfg, fgDir, MAX_PATH);
     Env(L"KYTY_FRAMEGEN_DIR", v[LO_PRO] && v[LO_FG] == 1 ? fgDir : NULL);
     /* NVIDIA DLSS frame generation (Streamline): the player puts NVIDIA's files in the dlss folder. RTX 20/30
@@ -1785,6 +1843,8 @@ int LaunchStart(const int *v, const LaunchConfig *cfg, wchar_t *msg, int n)
         }
         fclose(ef);
     }
+
+    if (g_dryStart) return 0;
 
     SYSTEMTIME t; GetLocalTime(&t);
     wchar_t stamp[32], pretty[64];
@@ -2106,6 +2166,12 @@ void LaunchExitReason(unsigned long code, wchar_t *out, int cap)
    why the game ended. */
 int LaunchCrashReason(const char *log, wchar_t *out, int cap)
 {
+    const int mode = LaunchUpscalerMode(log);
+    return CrashReason(log, mode == LUP_BASE ? ASKED_BASE : mode == LUP_KEPT ? ASKED_KEPT : ASKED_NOT, out, cap);
+}
+
+static int CrashReason(const char *log, int up, wchar_t *out, int cap)
+{
     const char *end = log + strlen(log), *from = end - log > 16384 ? end - 16384 : log;
     for (const char *p = from; (p = strstr(p, "--- Error ---")) != NULL; p++) from = p;
     const char *no = strstr(from, "Could not find suitable device:");
@@ -2134,7 +2200,14 @@ int LaunchCrashReason(const char *log, wchar_t *out, int cap)
                    L"not a folder around it, or choose the game folder instead.");
     } else if (strstr(from, "Failed to apply game cheat") || strstr(from, "Failed to apply pending game cheat")) {
         _snwprintf(out, cap, L"A cheat or patch does not fit your game version. Turn the cheats off and start again.");
-    } else if ((died = DiedStarting(log)) == DIED_DLSS) {
+    } else if (((died = DiedStarting(log)) == DIED_DLSS || died == DIED_FSR) && up == ASKED_BASE) {
+        _snwprintf(out, cap, L"The game closed while %s started. Turn Upscaler without PS5 Pro mode off under Settings > Graphics. "
+                   L"If it closes again, choose %s under Upscaling. Please report it with the log.",
+                   died == DIED_DLSS ? L"NVIDIA's DLSS" : L"AMD's FSR", died == DIED_DLSS ? L"FSR or Off" : L"Off");
+    } else if ((died == DIED_DLSS || died == DIED_FSR) && up == ASKED_KEPT) {   /* the picker's names while the option is on */
+        _snwprintf(out, cap, L"The game closed while %s started. Choose %s under Settings > Graphics > Upscaling. Please report it with the log.",
+                   died == DIED_DLSS ? L"NVIDIA's DLSS" : L"AMD's FSR", died == DIED_DLSS ? L"FSR or Off" : L"Off");
+    } else if (died == DIED_DLSS) {
         _snwprintf(out, cap, L"The game closed while NVIDIA's DLSS started. Choose PS5 Pro + FSR or Off under Settings > Graphics. "
                    L"Please report it with the log.");
     } else if (died == DIED_FSR) {
@@ -2165,6 +2238,7 @@ int LaunchCrashReason(const char *log, wchar_t *out, int cap)
 unsigned LaunchRiskBits(const int *v)
 {
     unsigned b = 0;
+    if (LaunchBaseUpscale(v)) b |= LRISK_BASEUP;
     if (v[LO_MULTITHREAD]) b |= LRISK_MT;
     if (v[LO_PRO] && v[LO_FG]) b |= LRISK_FG;
     if (v[LO_PRO] == 1) b |= LRISK_DLSS;
@@ -2179,8 +2253,11 @@ unsigned LaunchRiskBits(const int *v)
 
 /* In the order to try them: what has ended the most games in the reports comes first (Multi-thread rendering: #50 and
    the test 1 freezes; frame generation and DLSS: #40, #41), then the newer extras. Every one is off by default but
-   Multi-thread rendering. */
+   Multi-thread rendering. The upscaler without PS5 Pro mode stands before all of them (only the gear cheat comes first):
+   its only fight so far ended with the graphics card lost, and turning it off gives back PS5 Pro mode, which players have
+   used all along. */
 static const struct { unsigned bit; const wchar_t *off, *isOff; } RISK_STEPS[] = {
+    { LRISK_BASEUP,   L"turn Upscaler without PS5 Pro mode off (Settings > Graphics)",   L"Upscaler without PS5 Pro mode is off now" },
     { LRISK_MT,       L"turn Multi-thread rendering off (Settings > Graphics)",          L"Multi-thread rendering is off now" },
     { LRISK_FG,       L"turn Frame generation off (Settings > Graphics)",                L"Frame generation is off now" },
     { LRISK_DLSS,     L"choose PS5 Pro + FSR in place of DLSS (Settings > Graphics)",    L"DLSS is off now" },
@@ -2191,6 +2268,7 @@ static const struct { unsigned bit; const wchar_t *off, *isOff; } RISK_STEPS[] =
     { LRISK_FASTPOLL, L"turn Faster controller reading off (Settings > Controls)",       L"Faster controller reading is off now" },
     { LRISK_HDR,      L"turn HDR10 output off (Settings > Display)",                     L"HDR10 output is off now" },
 };
+#define RISK_STEP_FG 2   /* its place in the list */
 #define N_RISK_STEPS ((int)(sizeof RISK_STEPS / sizeof RISK_STEPS[0]))
 
 void LaunchCrashAdvice(const LaunchSession *s, unsigned now, wchar_t *out, int cap)
@@ -2217,13 +2295,13 @@ void LaunchCrashAdvice(const LaunchSession *s, unsigned now, wchar_t *out, int c
     }
     int pick = -1;
     /* the driver stopped answering: frame generation hands frames to the driver itself, so that one first */
-    if (s->hint == LHINT_DRIVER && (ran & LRISK_FG)) pick = 1;
+    if (s->hint == LHINT_DRIVER && (ran & LRISK_FG) && !(ran & LRISK_BASEUP)) pick = RISK_STEP_FG;
     for (int i = 0; i < N_RISK_STEPS && pick < 0; i++) if (ran & RISK_STEPS[i].bit) pick = i;
     if (pick >= 0 && !(now & RISK_STEPS[pick].bit))
         _snwprintf(out, cap, L"%s. Play again: if the crash is gone, that was the cause.", RISK_STEPS[pick].isOff);
     else if (pick >= 0)
         _snwprintf(out, cap, L"Try this: %s, then play again. If it still crashes, the launcher names the next thing to try.",
-                   RISK_STEPS[pick].off);
+                   RISK_STEPS[pick].bit == LRISK_DLSS && now & LRISK_BASEUP ? L"choose FSR in place of DLSS (Settings > Graphics)" : RISK_STEPS[pick].off);
     else if (now & LRISK_CHEATS)
         _snwprintf(out, cap, L"Try this: turn the cheats off, then play again.");
     else
@@ -2522,7 +2600,7 @@ int LaunchMakeReport(const int *v, const LaunchConfig *cfg, const wchar_t *extra
     else _snwprintf(ended, 96, L"closed with an error, exit code 0x%08lX", s.exitCode);
     ended[95] = 0;
     BufF(&r, L"Last game: %s, %s, %s\r\n", s.timestamp[0] ? s.timestamp : L"none", s.logName[0] ? s.logName : L"no log", ended);
-    wchar_t sum[220]; LaunchFormatSummary(v, sum, 220);
+    wchar_t sum[220]; LaunchFormatSummaryRan(v, s.upMode, sum, 220);   /* as that game ran */
     BufF(&r, L"Summary:  %s\r\n\r\nFOLDERS\r\n", sum);
 
     LaunchPathStatus pst; LaunchValidatePaths(v, cfg, &pst);
@@ -2547,6 +2625,8 @@ int LaunchMakeReport(const int *v, const LaunchConfig *cfg, const wchar_t *extra
         case LK_GPU:        if (x) _snwprintf(val, 64, L"GPU %d", x); else lstrcpynW(val, L"Auto", 64); break;
         default:            _snwprintf(val, 64, L"%d", x); break;
         }
+        if (i == LO_PRO && x >= 0 && x < o->nvals) lstrcpynW(val, LaunchUpscalerName(v, x), 64);
+        if (i == LO_BASEUP && x && s.upMode == LUP_KEPT) lstrcpynW(val, L"On (not found in this game: PS5 Pro mode kept)", 64);
         val[63] = 0;
         BufF(&r, L"  %-28s %s\r\n", o->name, val);
     }
@@ -3054,6 +3134,214 @@ static void SelfTestWipe(const wchar_t *dir)   /* a test folder with NVIDIA's fi
     RemoveDirectoryW(dir);
 }
 
+/* What a start would hand to the engine: every KYTY_ variable, sorted, one per line. */
+static int CmpWs(const void *a, const void *b) { return wcscmp(*(wchar_t *const *)a, *(wchar_t *const *)b); }
+static void KytyEnv(wchar_t *out, int cap)
+{
+    wchar_t *e = GetEnvironmentStringsW(), *v[512]; int n = 0, k = 0;
+    out[0] = 0;
+    if (!e) return;
+    for (wchar_t *p = e; *p; p += wcslen(p) + 1) if (!wcsncmp(p, L"KYTY_", 5) && n < 512) v[n++] = p;
+    qsort(v, n, sizeof v[0], CmpWs);
+    for (int i = 0; i < n && k + (int)wcslen(v[i]) + 2 < cap; i++) k += _snwprintf(out + k, cap - k, L"%s\n", v[i]);
+    out[k] = 0;
+    FreeEnvironmentStringsW(e);
+}
+/* The variable's value in KytyEnv's text is exactly this one (NULL: the variable is not there). */
+static int EnvIs(const wchar_t *env, const wchar_t *name, const wchar_t *value)
+{
+    wchar_t line[700]; const size_t k = wcslen(name);
+    for (const wchar_t *p = env; *p; p = wcschr(p, L'\n') + 1)
+        if (!wcsncmp(p, name, k) && p[k] == L'=') {
+            if (!value) return 0;
+            _snwprintf(line, 700, L"%s=%s\n", name, value); line[699] = 0;
+            return !wcsncmp(p, line, wcslen(line));
+        }
+    return !value;
+}
+static int PutText(const wchar_t *path, const char *text)
+{
+    FILE *f = _wfopen(path, L"wb"); if (!f) return 0;
+    fputs(text, f); fclose(f); return 1;
+}
+static int CountOf(const char *t, const char *what)
+{
+    int n = 0;
+    for (const char *p = t; (p = strstr(p, what)) != NULL; p++) n++;
+    return n;
+}
+/* Folders of this run's own (two self-tests can run at once), and how they go again. */
+static const wchar_t *const BASEUP_MADE[] = {
+    L"run\\portheon-patch.json", L"run\\kyty_emulator.exe", L"run\\_launcher-patch.json", L"run\\launcher-env.txt", L"run\\play.log",
+    L"game\\eboot.bin", L"dlss\\nvngx_dlss.dll", L"fsr\\amd_fidelityfx_loader_vk.dll", L"run", L"game", L"dlss", L"fsr", L"shaders" };
+#define BASEUP_FILES 8
+static void BaseUpscaleFolders(const wchar_t *root, int make)
+{
+    const int all = (int)(sizeof BASEUP_MADE / sizeof BASEUP_MADE[0]); wchar_t p[MAX_PATH];
+    if (make) CreateDirectoryW(root, NULL);
+    for (int i = make ? BASEUP_FILES : 0; i < all; i++) {
+        JoinPath(p, MAX_PATH, root, BASEUP_MADE[i]);
+        if (make) CreateDirectoryW(p, NULL); else if (i < BASEUP_FILES) DeleteFileW(p); else RemoveDirectoryW(p);
+    }
+    if (!make) RemoveDirectoryW(root);
+}
+
+/* Real starts, up to the start itself: what the option changes in the environment and in the patch file. */
+static int BaseUpscaleStarts(const wchar_t *root, const char *miniPatch)
+{
+    static wchar_t env[2][32768]; static char patch[2][32768];
+    wchar_t p[MAX_PATH], loader[MAX_PATH], envTxt[MAX_PATH], fsrDir[MAX_PATH], msg[300];
+    LaunchConfig c; ZeroMemory(&c, sizeof c);
+    JoinPath(c.runDir, MAX_PATH, root, L"run"); JoinPath(c.gameDir, MAX_PATH, root, L"game"); JoinPath(c.dlssDir, MAX_PATH, root, L"dlss");
+    JoinPath(c.shaderDir, MAX_PATH, root, L"shaders"); wcscpy(c.userName, L"Player");
+    LaunchFsrDir(&c, fsrDir, MAX_PATH);
+    JoinPath(loader, MAX_PATH, fsrDir, L"amd_fidelityfx_loader_vk.dll"); JoinPath(envTxt, MAX_PATH, c.runDir, L"launcher-env.txt");
+    JoinPath(p, MAX_PATH, c.runDir, L"portheon-patch.json");  if (!PutText(p, miniPatch)) return 9131;
+    JoinPath(p, MAX_PATH, c.runDir, L"kyty_emulator.exe");    if (!PutText(p, "x")) return 9131;
+    JoinPath(p, MAX_PATH, c.gameDir, L"eboot.bin");           if (!PutText(p, "x")) return 9131;
+    JoinPath(p, MAX_PATH, c.dlssDir, L"nvngx_dlss.dll");      if (!PutText(p, "x")) return 9131;
+    JoinPath(p, MAX_PATH, c.runDir, L"_launcher-patch.json");
+    for (int up = 0; up < 3; up++) for (int fg = 0; fg < 3; fg++) for (int low = 0; low < 2; low++) {
+        /* without AMD's file a card that cannot run DLSS (the build machine's) does not turn DLSS into FSR */
+        if (up == 2) { if (!PutText(loader, "x")) return 9131; } else DeleteFileW(loader);
+        for (int on = 0; on < 2; on++) {
+            int v[NLOPTS]; for (int i = 0; i < NLOPTS; i++) v[i] = LOPTS[i].def;
+            v[LO_PRO] = up; v[LO_FG] = fg; v[LO_LOWLAT] = low; v[LO_FSRVER] = 0; v[LO_BASEUP] = on;
+            if (LaunchStart(v, &c, msg, 300)) return 9131;
+            FILE *f = _wfopen(p, L"rb"); if (!f) return 9131;
+            patch[on][fread(patch[on], 1, sizeof patch[on] - 1, f)] = 0; fclose(f);
+            KytyEnv(env[on], 32768);
+            const wchar_t *e = env[on];
+            const int nv = up && fg == 2;
+            /* one table for all: what each choice sets, and that nothing else of the upscaler's is there */
+            if (!EnvIs(e, L"KYTY_TRINITY_MODE", up && !on ? L"1" : L"0") ||
+                !EnvIs(e, L"KYTY_DLSS_DIR", up == 1 ? c.dlssDir : NULL) || !EnvIs(e, L"KYTY_FSR_DIR", up == 2 ? fsrDir : NULL) ||
+                !EnvIs(e, L"KYTY_FRAMEGEN_DIR", up && fg == 1 ? fsrDir : NULL) || !EnvIs(e, L"KYTY_DLSSG", nv ? L"1" : NULL) ||
+                !EnvIs(e, L"KYTY_DLSSG_DIR", nv || low ? c.dlssDir : NULL) || !EnvIs(e, L"KYTY_LOW_LATENCY", low && !nv ? L"1" : NULL) ||
+                !EnvIs(e, L"KYTY_FSR_VERSION", NULL) || !EnvIs(e, L"KYTY_VIDEO_OUT_FHD", L"1")) return on ? 9134 : 9132;
+            /* the upscaler's rows: all with an upscaler, none without */
+            if (CountOf(patch[on], "{\"name\": \"DLSS: ") != (up ? PRO_MODS : 0)) return on ? 9135 : 9132;
+        }
+        if (strcmp(patch[0], patch[1])) return 9135;                         /* the option never touches the patch file */
+        wchar_t *a = wcsstr(env[0], L"KYTY_TRINITY_MODE=1\n");
+        if (a) a[wcslen(L"KYTY_TRINITY_MODE=")] = L'0';                      /* the one difference it makes, */
+        if (wcscmp(env[0], env[1])) return up ? 9134 : 9133;                 /* and none without an upscaler */
+    }
+    /* the switch: the same start from launcher-env.txt with the option off */
+    int v[NLOPTS]; for (int i = 0; i < NLOPTS; i++) v[i] = LOPTS[i].def;
+    DeleteFileW(loader);
+    v[LO_PRO] = 1; v[LO_BASEUP] = 1; if (LaunchStart(v, &c, msg, 300)) return 9137;
+    KytyEnv(env[1], 32768);
+    v[LO_BASEUP] = 0; if (!PutText(envTxt, "KYTY_TRINITY_MODE=0\n") || LaunchStart(v, &c, msg, 300)) return 9137;
+    KytyEnv(env[0], 32768);
+    return wcscmp(env[0], env[1]) ? 9137 : 0;
+}
+
+/* What the engine's log says a run did (gamePatch.cpp, DecideUpscalerMode), and what the launcher makes of it. */
+static int BaseUpscaleLog(const wchar_t *root)
+{
+    static const struct { const char *log; int mode; } LOGS[] = {
+        { "Settings: x\nUpscaler without PS5 Pro mode: on (the game's check at 0x3dce919 calls import x)\nTitle profile\n", LUP_BASE },
+        { "Game cheat scan: x\nUpscaler without PS5 Pro mode: not found, PS5 Pro mode kept (this copy of the game does not take all of the upscaler's edits)\n", LUP_KEPT },
+        { "Title profile PPSA23566: PS5 Pro switches\n", LUP_UNKNOWN } };
+    int v[NLOPTS]; wchar_t sum[220];
+    for (int i = 0; i < NLOPTS; i++) v[i] = LOPTS[i].def;
+    v[LO_PRO] = 1; v[LO_DLSS] = 3; v[LO_OUTPUT] = OUT_1080; v[LO_BASEUP] = 1;
+    for (int k = 0; k < 3; k++) {
+        LaunchSession s; ZeroMemory(&s, sizeof s);
+        JoinPath(s.logFile, MAX_PATH, root, L"run\\play.log"); if (!PutText(s.logFile, LOGS[k].log)) return 9131;
+        s.ran = LRISK_SAVED | LRISK_DLSS | LRISK_BASEUP;
+        ReadUpscalerMode(&s);
+        if (LaunchUpscalerMode(LOGS[k].log) != LOGS[k].mode || s.upMode != LOGS[k].mode) return 9136;
+        if (s.ran != (LRISK_SAVED | LRISK_DLSS | (unsigned)(LOGS[k].mode == LUP_KEPT ? 0 : LRISK_BASEUP))) return 9136;   /* a run that kept PS5 Pro mode did not use it */
+        LaunchLastStartText(&s, sum, 220);
+        if (wcscmp(sum, LOGS[k].mode == LUP_BASE ? L"Last start: DLSS on base PS5." : LOGS[k].mode == LUP_KEPT ? L"Last start: PS5 Pro mode kept, this game's code was not recognised." : L"")) return 9136;
+        LaunchFormatSummaryRan(v, s.upMode, sum, 220);
+        if (!wcsstr(sum, LOGS[k].mode == LUP_BASE ? L"  \x00B7  Base PS5 \x00B7 DLSS Performance" : LOGS[k].mode == LUP_KEPT ? L"  \x00B7  PS5 Pro \x00B7 DLSS Performance"
+                                                  : L"  \x00B7  DLSS Performance \x00B7 1080p \x00B7 without PS5 Pro if possible")) return 9136;
+    }
+    v[LO_BASEUP] = 0;
+    LaunchFormatSummaryRan(v, LUP_BASE, sum, 220); if (!wcsstr(sum, L"PS5 Pro \x00B7 DLSS")) return 9136;   /* the option is off now */
+
+    /* DLSS or FSR ended the game while it started: the option is named, and nobody who had PS5 Pro mode off is told to turn it off */
+    for (int fsr = 0; fsr < 2; fsr++) for (int k = 0; k < 3; k++) {
+        char log[600]; wchar_t w[240];
+        sprintf(log, "%s%s", LOGS[k].log, fsr ? "FSR: starting AMD's FSR\n" : "DLSS: starting NVIDIA's DLSS\n");
+        if (LaunchCrashReason(log, w, 240) != LHINT_SAID || wcslen(w) > 238 || !wcsstr(w, L"report it with the log.")) return 9138;
+        if (!wcsstr(w, L"Turn Upscaler without PS5 Pro mode off") != (LOGS[k].mode != LUP_BASE)) return 9138;
+        if (LOGS[k].mode == LUP_UNKNOWN ? !wcsstr(w, fsr ? L"Turn PS5 Pro mode off under" : L"Choose PS5 Pro + FSR or Off under")
+                                        : wcsstr(w, L"Turn PS5 Pro mode off") || wcsstr(w, L"PS5 Pro + ") || !wcsstr(w, fsr ? L"hoose Off" : L"hoose FSR or Off")) return 9138;
+    }
+    {   /* the video driver is asked before the engine's line: what the start asked for counts */
+        LaunchSession s; wchar_t w[240], a[280]; ZeroMemory(&s, sizeof s); s.exitKnown = 1; s.exitCode = 1;
+        s.ran = LRISK_SAVED | LRISK_DLSS | LRISK_BASEUP;
+        if (CrashReason("DLSS: asking the video driver for the graphics device\n", SessionAsked(&s), w, 240) != LHINT_SAID ||
+            !wcsstr(w, L"Turn Upscaler without PS5 Pro mode off") || wcsstr(w, L"PS5 Pro + ")) return 9138;
+        s.ran = LRISK_SAVED | LRISK_DLSS;
+        CrashReason("DLSS: asking the video driver for the graphics device\n", SessionAsked(&s), w, 240); if (!wcsstr(w, L"Choose PS5 Pro + FSR or Off")) return 9138;
+        LaunchCrashAdvice(&s, LRISK_DLSS | LRISK_BASEUP, a, 280); if (!wcsstr(a, L"choose FSR in place of DLSS") || wcsstr(a, L"PS5 Pro +")) return 9138;   /* a kept start, the option still on */
+        LaunchCrashAdvice(&s, LRISK_DLSS, a, 280); if (!wcsstr(a, L"choose PS5 Pro + FSR in place of DLSS")) return 9138;
+    }
+    return 0;
+}
+
+static int SelfTestBaseUpscale(const char *miniPatch)
+{
+    const LaunchOpt *o = &LOPTS[LO_BASEUP];
+    if (strcmp(o->id, "baseup") || o->def != 0 || o->tab != LTAB_GRAPHICS || o->kind != LK_TOGGLE || o->sure != 0 || LO_BASEUP <= LO_X20) return 9130;
+
+    static wchar_t before[32768], after[32768];
+    wchar_t tmp[MAX_PATH], name[64], root[MAX_PATH]; int bad;
+    GetTempPathW(MAX_PATH, tmp); _snwprintf(name, 64, L"_ufc6-baseup-%lu", GetCurrentProcessId()); name[63] = 0;
+    JoinPath(root, MAX_PATH, tmp, name);
+    BaseUpscaleFolders(root, 1);
+    KytyEnv(before, 32768);
+    g_dryStart = 1; bad = BaseUpscaleStarts(root, miniPatch); g_dryStart = 0;
+    KytyEnv(after, 32768);                                                   /* this process gets its own variables back */
+    for (int back = 0; back < 2; back++)
+        for (wchar_t *l = back ? before : after; *l; ) {
+            wchar_t *nl = wcschr(l, L'\n'), *eq = wcschr(l, L'='); *nl = 0;
+            if (eq && eq < nl) { *eq = 0; Env(l, back ? eq + 1 : NULL); }
+            l = nl + 1;
+        }
+    if (!bad) bad = BaseUpscaleLog(root);
+    BaseUpscaleFolders(root, 0);
+    if (bad) return bad;
+
+    /* the advice after a crash: the gear cheat first where it is on, then this option, then everything else that was on */
+    LaunchSession s; wchar_t a[280]; ZeroMemory(&s, sizeof s); s.exitKnown = 1; s.exitCode = 0xC0000005ul;
+    const unsigned all = LRISK_BASEUP | LRISK_MT | LRISK_FG | LRISK_DLSS | LRISK_LOWLAT | LRISK_FASTPOLL;
+    static const wchar_t OFF[] = L"Try this: turn Upscaler without PS5 Pro mode off (Settings > Graphics), then play again.";
+    for (int hint = 0; hint < 2; hint++) {
+        s.hint = hint ? LHINT_DRIVER : LHINT_LADDER; s.ran = LRISK_SAVED | all;
+        LaunchCrashAdvice(&s, all, a, 280);              if (wcsncmp(a, OFF, wcslen(OFF)) || wcslen(a) > 200) return 9138;
+        LaunchCrashAdvice(&s, all | LRISK_CHEATS, a, 280); if (wcsncmp(a, OFF, wcslen(OFF))) return 9138;
+        LaunchCrashAdvice(&s, all | LRISK_GEAR | LRISK_CHEATS, a, 280); if (!wcsstr(a, L"Unlock all gear") || wcsstr(a, L"Upscaler")) return 9138;
+        LaunchCrashAdvice(&s, all & ~(unsigned)LRISK_BASEUP, a, 280);
+        if (!wcsstr(a, L"Upscaler without PS5 Pro mode is off now") || wcsstr(a, L"Multi-thread")) return 9138;
+        s.ran &= ~(unsigned)LRISK_BASEUP;                                    /* it crashed without it as well: as before */
+        LaunchCrashAdvice(&s, all, a, 280);              if (!wcsstr(a, hint ? L"turn Frame generation off" : L"turn Multi-thread rendering off")) return 9138;
+    }
+    /* what counts as on, the words on the page, and that presets and "Auto for my PC" leave the player's choice alone */
+    int v[NLOPTS]; for (int i = 0; i < NLOPTS; i++) v[i] = LOPTS[i].def;
+    v[LO_PRO] = 0; v[LO_DLSS] = 3; v[LO_OUTPUT] = OUT_1080; v[LO_BASEUP] = 1;
+    LaunchFormatSummary(v, a, 280);
+    if (LaunchBaseUpscale(v) || LaunchRiskBits(v) & LRISK_BASEUP || wcsstr(a, L"PS5 Pro")) return 9139;
+    v[LO_PRO] = 2; LaunchFormatSummary(v, a, 280);
+    if (!LaunchBaseUpscale(v) || !(LaunchRiskBits(v) & LRISK_BASEUP) || !wcsstr(a, L"FSR Performance \x00B7 1080p \x00B7 without PS5 Pro if possible")) return 9139;
+    for (int x = 1; x < 3; x++) if (wcsstr(LaunchUpscalerName(v, x), L"PS5 Pro")) return 9139;
+    v[LO_BASEUP] = 0;
+    if (wcscmp(LaunchUpscalerName(v, 1), L"PS5 Pro + DLSS") || wcscmp(LaunchUpscalerName(v, 2), L"PS5 Pro + FSR")) return 9139;
+    LaunchPc pc; ZeroMemory(&pc, sizeof pc); pc.vramMb = 24000; pc.dlss = 1; pc.threads = 16; pc.ramGb = 32; pc.monH = 1440;
+    for (int on = 0; on < 2; on++) {
+        v[LO_BASEUP] = on;
+        for (int pr = 0; pr < 4; pr++) { LaunchApplyPreset(pr, 1, v, 0); if (v[LO_BASEUP] != on || LaunchDetectPreset(v) != pr) return 9139; }
+        LaunchAutoSettings(&pc, v); if (v[LO_BASEUP] != on) return 9139;
+    }
+    LaunchRestoreTabDefaults(LTAB_GRAPHICS, v, NULL, 0); if (v[LO_BASEUP]) return 9139;
+    return 0;
+}
+
 int LaunchSelfTest(void)
 {
     /* 1. Render-scale displacement hex bytes (byte-exact with original checks 9001, 9002, 9006) */
@@ -3451,7 +3739,7 @@ int LaunchSelfTest(void)
         if (LaunchRiskBits(rv) != (LRISK_MT | LRISK_FG | LRISK_DLSS | LRISK_LOWLAT | LRISK_HDR)) return 9108;
         rv[LO_PRO] = 0;                                                          /* frame generation needs PS5 Pro mode */
         if (LaunchRiskBits(rv) != (LRISK_MT | LRISK_LOWLAT | LRISK_HDR)) return 9108;
-        if (RISK_STEPS[1].bit != LRISK_FG) return 9108;
+        if (RISK_STEPS[RISK_STEP_FG].bit != LRISK_FG) return 9108;
         ZeroMemory(&s, sizeof s); s.exitKnown = 1; s.exitCode = 0xC0000005ul;
         s.ran = LRISK_SAVED | LRISK_MT | LRISK_FG | LRISK_DLSS;
         LaunchCrashAdvice(&s, LRISK_MT | LRISK_FG | LRISK_DLSS, a, 280);         /* unknown cause: the first step */
@@ -3658,6 +3946,11 @@ int LaunchSelfTest(void)
         BuildX20CommandLine(L"C:\\Users\\Demo\\kyty-ufc6", L"Local\\UFC6-Cheats-x20-stop-1", xcmd, 1024);
         if (!wcsstr(xcmd, L"\"C:\\Users\\Demo\\kyty-ufc6\\.venv\\Scripts\\python.exe\" -m x20_daemon --config \"C:\\Users\\Demo\\kyty-ufc6\\config.json\" --stop-event Local\\UFC6-Cheats-x20-stop-1"))
             return 9018;
+    }
+
+    {
+        const int bu = SelfTestBaseUpscale(MINI_PATCH);
+        if (bu) return bu;
     }
 
     /* 6. Real portheon-patch.json byte-for-byte check (if present on this PC) */

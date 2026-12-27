@@ -98,6 +98,20 @@ void SetDefault(uint64_t hash, const char* value) {
 	table.defaults.push_back({hash, value});
 }
 
+void Force(uint64_t hash, const char* value) {
+	auto& table = GetTable();
+	std::lock_guard lock(table.mutex);
+	for (auto* entries: {&table.environment, &table.defaults}) {
+		for (auto& entry: *entries) {
+			if (entry.hash == hash) {
+				entry.value = value;
+				return;
+			}
+		}
+	}
+	table.defaults.push_back({hash, value});
+}
+
 #else
 
 const char* Get(uint64_t /*hash*/) {
@@ -105,6 +119,16 @@ const char* Get(uint64_t /*hash*/) {
 }
 
 void SetDefault(uint64_t /*hash*/, const char* /*value*/) {}
+
+void Force(uint64_t /*hash*/, const char* /*value*/) {}
+
+void ForceByName(const char* name, const char* value) {
+#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+	_putenv_s(name, value);
+#else
+	setenv(name, value, 1);
+#endif
+}
 
 void SetDefaultByName(const char* name, const char* value) {
 	if (std::getenv(name) == nullptr) {

@@ -5,7 +5,9 @@
 #include "loader/gamePatch.h"
 
 #include "common/assert.h"
+#include "common/baseUpscaler.h"
 #include "common/emulatorConfig.h"
+#include "common/file.h"
 #include "common/stringUtils.h"
 #include "common/virtualMemory.h"
 #include "common/switches.h"
@@ -20,6 +22,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cmath>
+#include <cstdarg>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -494,6 +497,138 @@ bool PointAtConstant(Write* write, const Program& program) {
 	return true;
 }
 
+// Whether an import stub ("jmp [rip+x]" through the import table) stands at `rva`; `name` gets the import's coded name.
+bool IsImportStub(const Program& program, uint64_t rva, std::string* name) {
+	if (!IsInsideProgram(program, program.base_vaddr + rva, 6)) {
+		return false;
+	}
+	const auto* code = reinterpret_cast<const uint8_t*>(program.base_vaddr + rva);
+	if (code[0] != 0xFF || code[1] != 0x25) {
+		return false;
+	}
+	int32_t disp = 0;
+	std::memcpy(&disp, code + 2, 4);
+	const uint64_t slot = rva + 6 + static_cast<uint64_t>(static_cast<int64_t>(disp));
+	name->clear();
+	const auto& elf = *program.elf;
+	if (elf.GetDynamic() == nullptr) {
+		return true;
+	}
+	const auto* rela    = elf.GetDynValue(DT_OS_JMPREL);
+	const auto* size    = elf.GetDynValue(DT_OS_PLTRELSZ);
+	const auto* symbols = elf.GetDynValue(DT_OS_SYMTAB);
+	const auto* strings = elf.GetDynValue(DT_OS_STRTAB);
+	if (rela == nullptr || size == nullptr || symbols == nullptr || strings == nullptr) {
+		return true;
+	}
+	const auto* table = elf.GetDynamicData<const Elf64_Rela*>(rela->d_un.d_ptr);
+	const auto* names = elf.GetDynamicData<const char*>(strings->d_un.d_ptr);
+	const auto* list  = elf.GetDynamicData<const Elf64_Sym*>(symbols->d_un.d_ptr);
+	if (table == nullptr || names == nullptr || list == nullptr) {
+		return true;
+	}
+	for (uint64_t i = 0; i < size->d_un.d_val / sizeof(Elf64_Rela); i++) {
+		if (table[i].r_offset == slot) {
+			*name = std::string(names + list[table[i].GetSymbol()].st_name).substr(0, 11);
+			break;
+		}
+	}
+	return true;
+}
+
+// What the last search said about the upscaler check, for the one line that DecideUpscalerMode prints.
+std::string g_upscaler_check;
+
+std::string Format(const char* format, ...) {
+	char    text[256];
+	va_list args;
+	va_start(args, format);
+	std::vsnprintf(text, sizeof(text), format, args);
+	va_end(args);
+	return text;
+}
+
+// The import that the call at `rva` leads to, in words; `is_import` says whether it is one at all.
+std::string CallsWhat(const Program& program, uint64_t rva, bool* is_import) {
+	int32_t disp = 0;
+	std::memcpy(&disp, reinterpret_cast<const uint8_t*>(program.base_vaddr + rva + 1), 4);
+	std::string name;
+	*is_import = IsImportStub(program, rva + 5 + static_cast<uint64_t>(static_cast<int64_t>(disp)), &name);
+	return !*is_import ? "no import" : name.empty() ? "an import without a name" : "import " + name;
+}
+
+// The game's "is there an upscaler" check, "call <import>; test eax, eax; je +0x53", in a copy where it is not found as it
+// is. Only near its 01.006 place (code moves by at most 0x128C0 between the versions), and in this order:
+// 1. "mov eax, 0" or "mov eax, 1" before the same four bytes: another tool has answered it. No compiler writes that.
+// 2. The call with its target open. That leaves 5 bytes to look for, and other code has such places by chance (about one in
+//    5 MB), so it counts only as the single one near there, and only when it leads to an import as the 01.006 one does.
+// Anything else: not found, nothing is changed. What stays open: when the game's own check was compiled differently and one
+// other place near it calls some import, that one is taken. The import's name would tell; 01.006's is not known yet.
+bool FindUpscalerCheck(const Program& program, const Write& w, uint64_t* rva,
+                       std::pair<uint64_t, uint64_t>* segment_range) {
+	constexpr uint64_t UsualShift = 0x20000;
+	if (w.off.size() != 9 || w.off[0] != 0xE8) {
+		return false;
+	}
+	struct Place {
+		uint64_t                      rva;
+		std::pair<uint64_t, uint64_t> segment;
+	};
+	std::vector<Place> answered;
+	std::vector<Place> calls;
+	const auto*        ehdr = program.elf->GetEhdr();
+	const auto*        phdr = program.elf->GetPhdr();
+	for (Elf64_Half index = 0; index < ehdr->e_phnum; index++) {
+		const auto& s = phdr[index];
+		if (s.p_type != PT_LOAD || (s.p_flags & PF_X) == 0) {
+			continue;
+		}
+		const uint64_t from = std::max(s.p_vaddr, w.source_address - std::min(w.source_address, UsualShift));
+		const uint64_t to   = std::min(s.p_vaddr + s.p_filesz, w.source_address + UsualShift + w.off.size());
+		for (uint64_t at = from; at + w.off.size() <= to; at++) {
+			const auto* here = reinterpret_cast<const uint8_t*>(program.base_vaddr + at);
+			if (std::memcmp(here + 5, w.off.data() + 5, 4) != 0) {
+				continue;
+			}
+			if (here[0] == 0xB8 && here[1] <= 1 && here[2] == 0 && here[3] == 0 && here[4] == 0) {
+				answered.push_back({at, {s.p_vaddr, s.p_filesz}});
+			} else if (here[0] == 0xE8) {
+				calls.push_back({at, {s.p_vaddr, s.p_filesz}});
+			}
+		}
+	}
+	const Place* it = nullptr;
+	if (answered.size() == 1) {
+		it               = &answered[0];
+		g_upscaler_check = Format("the game's check at 0x%llx was answered by another tool", static_cast<unsigned long long>(it->rva));
+	} else if (!answered.empty()) {
+		g_upscaler_check = Format("%zu places near the game's check were answered by another tool", answered.size());
+	} else {
+		size_t imports = 0;
+		for (const auto& place: calls) {
+			bool       is_import = false;
+			const auto what      = CallsWhat(program, place.rva, &is_import);
+			imports += is_import ? 1 : 0;
+			::printf("Game cheat scan: %s: a place like it at 0x%llx, %lld bytes away, calls %s\n", w.mod.c_str(),
+			         static_cast<unsigned long long>(place.rva),
+			         static_cast<long long>(place.rva) - static_cast<long long>(w.source_address), what.c_str());
+			if (calls.size() == 1 && is_import) {
+				it               = &place;
+				g_upscaler_check = Format("the game's check at 0x%llx calls %s", static_cast<unsigned long long>(place.rva), what.c_str());
+			}
+		}
+		if (it == nullptr) {
+			g_upscaler_check = Format("%zu places like the game's check, %zu of them call an import", calls.size(), imports);
+		}
+	}
+	if (it == nullptr) {
+		return false;
+	}
+	*rva           = it->rva;
+	*segment_range = it->segment;
+	return true;
+}
+
 // Another game version: a feature whose code moved is applied at the new place when every one of
 // its byte checks is found exactly once (each edit may have moved by its own amount) and every new
 // relative operand still lands right (patchReloc.h: decoded with Zydis; jumps between the feature's
@@ -504,6 +639,9 @@ bool PointAtConstant(Write* write, const Program& program) {
 // An edit too short to look for, or found more than once, is taken where its nearest exactly found
 // neighbour in the feature (within 64 KiB) says, if its bytes are there. An "optional" one that is still
 // missing is left out; it takes nothing else with it.
+// Not so the game's "is there an upscaler" check without the PS5 Pro mode: on a base PS5 the game's own answer
+// can be no, and the other upscaling edits would then send its picture to an upscaler it never set up. All of
+// them or none there, and the check has a search of its own (FindUpscalerCheck).
 bool RelocateFeature(Plan* plan, const Program& program, const std::string& name, size_t first,
                      std::vector<int64_t>* shifts) {
 	struct Found {
@@ -630,6 +768,15 @@ bool RelocateFeature(Plan* plan, const Program& program, const std::string& name
 		const auto& w = plan->writes[f.index];
 		if (f.count == 1 || !w.optional) {
 			continue;
+		}
+		if (name == "DLSS" && Common::BaseModeChosen()) {
+			if (FindUpscalerCheck(program, w, &f.rva, &f.segment)) {
+				const auto* here = reinterpret_cast<const uint8_t*>(program.base_vaddr + f.rva);
+				f.mask.assign(here, here + w.off.size()); // the bytes expected there: all of this call
+				f.count = 1;
+				f.sure  = true;
+			}
+			continue; // not found: the whole feature is left out
 		}
 		// "call check; test eax, eax" that some dumps have as "mov eax, 0; test eax, eax": no compiler
 		// writes that, so one such place in the whole game is the one.
@@ -1074,7 +1221,10 @@ bool DropMismatchedFeatures(Plan* plan, const Program& program) {
 			         name.c_str());
 		}
 	}
-	if (is_bad("DLSS")) {
+	if (is_bad("DLSS") && Common::BaseModeChosen()) {
+		// main.cpp asks FindUpscalerEdits first and keeps the PS5 Pro mode then, so a start does not get here.
+		::printf("Game cheat: the upscaling edits do not fit this copy of the game without the PS5 Pro mode\n");
+	} else if (is_bad("DLSS")) {
 		// make_pro_patch.py: in PS5 Pro mode without these edits the game crashed in its own code.
 		::printf("Game cheat: the PS5 Pro upscaling edits do not fit this copy of the game: PS5 Pro mode may "
 		         "crash, turn it off if it does\n");
@@ -1592,6 +1742,86 @@ void SetPssrQuality(int quality) noexcept {
 	*reinterpret_cast<volatile uint8_t*>(site + 1) = static_cast<uint8_t>(quality);
 	(void)Common::VirtualMemory::FlushInstructionCache(site + 1, 1);
 	::printf("Game patch: PSSR quality mode %d\n", quality);
+	std::fflush(stdout);
+}
+
+UpscalerEdits FindUpscalerEdits(const std::filesystem::path& plan_path, const std::filesystem::path& eboot) {
+	Plan        plan;
+	std::string error;
+	g_upscaler_check = "the patch file has no upscaler edits";
+	if (plan_path.empty() || !LoadPlan(plan_path, &plan, &error)) {
+		return UpscalerEdits::None;
+	}
+	plan.log_hooks.clear();
+	plan.writes.erase(std::remove_if(plan.writes.begin(), plan.writes.end(),
+	                                 [](const Write& w) { return FeatureOf(w.mod) != "DLSS"; }),
+	                  plan.writes.end());
+	plan.mod_names.erase(std::remove_if(plan.mod_names.begin(), plan.mod_names.end(),
+	                                    [](const std::string& mod) { return FeatureOf(mod) != "DLSS"; }),
+	                     plan.mod_names.end());
+	const size_t edits = plan.writes.size();
+	if (edits == 0) {
+		return UpscalerEdits::None;
+	}
+	g_upscaler_check = "the game's eboot.bin cannot be read";
+	if (!Common::File::IsFileExisting(eboot)) {
+		return UpscalerEdits::Missing;
+	}
+	Program program;
+	program.file_name = eboot;
+	program.elf       = std::make_unique<Elf64>();
+	program.elf->Open(eboot);
+	if (!program.elf->IsValid()) {
+		return UpscalerEdits::Missing;
+	}
+	const auto* ehdr = program.elf->GetEhdr();
+	const auto* phdr = program.elf->GetPhdr();
+	uint64_t    size = 0;
+	for (Elf64_Half i = 0; i < ehdr->e_phnum; i++) {
+		if (phdr[i].p_type == PT_LOAD || phdr[i].p_type == PT_OS_RELRO) {
+			size = std::max(size, phdr[i].p_vaddr + phdr[i].p_filesz);
+		}
+	}
+	constexpr uint64_t MostCode = uint64_t {1} << 30u; // UFC 6 has 0.16 GiB
+	if (size == 0 || size > MostCode) {
+		return UpscalerEdits::Missing;
+	}
+	const auto image = std::make_unique<uint8_t[]>(size);
+	for (Elf64_Half i = 0; i < ehdr->e_phnum; i++) {
+		if ((phdr[i].p_type == PT_LOAD || phdr[i].p_type == PT_OS_RELRO) && phdr[i].p_filesz != 0) {
+			program.elf->LoadSegment(reinterpret_cast<uint64_t>(image.get()) + phdr[i].p_vaddr, phdr[i].p_offset,
+			                         phdr[i].p_filesz);
+		}
+	}
+	program.base_vaddr  = reinterpret_cast<uint64_t>(image.get());
+	program.mapped_size = size;
+	uint64_t source_base = 0;
+	g_upscaler_check     = "the game's check is as in 01.006";
+	const bool fit = Matches(&plan, program, &source_base) ||
+	                 (DropMismatchedFeatures(&plan, program) && plan.writes.size() == edits &&
+	                  TranslateAndValidate(&plan, program, 0));
+	for (const auto& w: plan.writes) { // the import it asks, on every start: known then, the next build can compare it
+		if (fit && w.off.size() == 9 && w.off[0] == 0xE8) {
+			const uint64_t at        = w.target_address - program.base_vaddr;
+			bool           is_import = false;
+			const auto     what      = CallsWhat(program, at, &is_import);
+			g_upscaler_check = Format("the game's check at 0x%llx calls %s", static_cast<unsigned long long>(at), what.c_str());
+		} else if (fit && w.off.size() == 9 && w.on[0] == 0xB8) {
+			g_upscaler_check = Format("the game's check at 0x%llx was answered by another tool",
+			                          static_cast<unsigned long long>(w.target_address - program.base_vaddr));
+		}
+	}
+	return fit ? UpscalerEdits::Fit : UpscalerEdits::Missing;
+}
+
+void DecideUpscalerMode(const std::filesystem::path& plan_path, const std::filesystem::path& eboot) {
+	if (FindUpscalerEdits(plan_path, eboot) != UpscalerEdits::Missing) {
+		::printf("Upscaler without PS5 Pro mode: on (%s)\n", g_upscaler_check.c_str());
+	} else {
+		KYTY_FORCE_SWITCH("KYTY_TRINITY_MODE", "1");
+		::printf("Upscaler without PS5 Pro mode: not found, PS5 Pro mode kept (not all of the upscaler's edits fit this copy of the "
+		         "game; %s)\n", g_upscaler_check.c_str());
+	}
 	std::fflush(stdout);
 }
 
