@@ -15,6 +15,7 @@
 #include "graphics/host_gpu/renderer/cache/textureCache.h"
 #include "graphics/host_gpu/renderer/commandScheduler.h"
 #include "graphics/host_gpu/renderer/lastWork.h"
+#include "graphics/host_gpu/renderer/hitchLine.h"
 #include "graphics/host_gpu/renderer/hudDrawCounts.h"
 #include "graphics/host_gpu/renderer/pipeline/pipelineCache.h"
 #include "graphics/host_gpu/renderer/render.h"
@@ -492,6 +493,9 @@ void DrawForker::DropFork() {
 		}
 	}
 	m_stats.discards++;
+	if (Hitch::g_on.load(std::memory_order_relaxed)) {
+		Hitch::g_ledger.ForkDrop();
+	}
 	NoteStop(m_window.dirty);
 	m_renderer.GetCommandScheduler().PopPendingOperations(false);
 	PrintStats();
@@ -545,8 +549,16 @@ uint32_t DrawForker::JoinWindow(CommandProcessor& processor, std::span<const uin
 	if (!window.quiesced) {
 		(void)WaitWorkers(ForkWorkerGate::Wait::Join);
 	}
-	m_stats.wait_ns += static_cast<uint64_t>(
-	    std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - wait_start).count());
+	const auto wait_end = std::chrono::steady_clock::now();
+	const auto waited   = static_cast<uint64_t>(
+        std::chrono::duration_cast<std::chrono::nanoseconds>(wait_end - wait_start).count());
+	m_stats.wait_ns += waited;
+	if (waited >= 1'000'000 && Hitch::g_on.load(std::memory_order_relaxed)) [[unlikely]] { // For the log's "hitch:" line.
+		Hitch::g_ledger.OnGraphicsThread(
+		    Hitch::Part::Worker, waited,
+		    static_cast<uint64_t>(
+		        std::chrono::duration_cast<std::chrono::nanoseconds>(wait_end.time_since_epoch()).count()));
+	}
 	window.open    = false;
 	t_fork_quiesce = nullptr;
 	m_renderer.GetMutex().Unlock();

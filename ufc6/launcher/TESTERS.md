@@ -64,6 +64,7 @@ Play one fight with *Multi-thread rendering* on. Then click **Open log**, search
 **Please tell us, also when everything works**
 - Did the game freeze or crash? Where: menu, loading, during a fight, or right after it?
 - **If it freezes, wait 20 seconds before you close it.** The log then notes where it is stuck.
+- **If the game stutters in a fight, click *Report a problem* right after it.** The form then says how many long frames there were, and shows the three longest ones in play and what they were busy with. Loading screens are counted, but not shown.
 - Which cheats were on?
 - Are game speed, sound and controls normal?
 - Your graphics card and your game version.

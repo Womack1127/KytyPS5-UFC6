@@ -801,6 +801,10 @@ target_include_directories(fork_draw_counts_tests BEFORE PRIVATE "${KYTY_FORK_CO
 target_link_libraries(fork_draw_counts_tests Threads::Threads)
 add_executable(fork_runs_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/ForkRunsTests.cpp")
 target_include_directories(fork_runs_tests PRIVATE ${inc_headers})
+add_executable(hitch_line_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/HitchLineTests.cpp"
+	src/graphics/host_gpu/renderer/drainStats.cpp)
+target_include_directories(hitch_line_tests PRIVATE ${inc_headers})
+target_link_libraries(hitch_line_tests Vulkan::Headers fmt::fmt Threads::Threads)
 add_executable(last_work_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/LastWorkTests.cpp"
 	src/graphics/host_gpu/renderer/lastWork.cpp)
 target_include_directories(last_work_tests PRIVATE ${inc_headers})
@@ -977,6 +981,7 @@ if(BUILD_TESTING)
 	add_test(NAME lock_diet COMMAND $<TARGET_FILE:lock_diet_tests>)
 	add_test(NAME fork_draw_counts COMMAND $<TARGET_FILE:fork_draw_counts_tests>)
 	add_test(NAME fork_runs COMMAND $<TARGET_FILE:fork_runs_tests>)
+	add_test(NAME hitch_line COMMAND $<TARGET_FILE:hitch_line_tests>)
 	add_test(NAME last_work COMMAND $<TARGET_FILE:last_work_tests>)
 	add_test(NAME fork_hooks COMMAND $<TARGET_FILE:fork_hooks_tests>)
 	add_test(NAME fork_hooks_more COMMAND $<TARGET_FILE:fork_hooks_tests> 3 100 3)
@@ -1094,6 +1099,7 @@ if(BUILD_TESTING)
 		lock_diet_tests
 		fork_draw_counts_tests
 		fork_runs_tests
+		hitch_line_tests
 		last_work_tests
 		fork_hooks_tests
 		chain_order_tests

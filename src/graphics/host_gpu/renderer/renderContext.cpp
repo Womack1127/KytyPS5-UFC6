@@ -122,11 +122,13 @@ bool RenderContext::HandleFault(PageFaultAccess access, uint64_t fault_vaddr) no
 		std::chrono::steady_clock::time_point start;
 		~SiteTimer() {
 			if (enabled) {
-				const auto elapsed = std::chrono::steady_clock::now() - start;
+				const auto end     = std::chrono::steady_clock::now();
+				const auto elapsed = end - start;
 				DrainStats::RecordFaultSite(
 				    DrainStats::t_fault_pc, address, write,
 				    static_cast<uint64_t>(
-				        std::chrono::duration_cast<std::chrono::nanoseconds>(elapsed).count()));
+				        std::chrono::duration_cast<std::chrono::nanoseconds>(elapsed).count()),
+				    DrainStats::SteadyTime(end));
 			}
 		}
 	} site_timer {DrainStats::Enabled(), access == PageFaultAccess::Write, fault_vaddr,

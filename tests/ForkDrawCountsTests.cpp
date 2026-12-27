@@ -67,6 +67,7 @@ enum Action : uint32_t {
 	Waits,    // a worker waits for it,
 	DropWaiting, // the graphics thread: as Drop, but one worker waits for the lock,
 	GiveLock, // and it gives the lock back.
+	Slow,     // A worker: takes `arg` milliseconds for this draw.
 	Actions
 };
 constexpr std::array<std::array<uint32_t, 2>, 4> Sizes {{{1920, 1080}, {1280, 720}, {4096, 4096}, {2560, 1440}}};
@@ -105,6 +106,8 @@ uint32_t Draw(CommandProcessor& cp, uint32_t header, const uint32_t* body, uint3
 		}
 	} else if (action == Cannot && ForkBailHard("8-bit indices")) {
 		return length;
+	} else if (action == Slow) {
+		std::this_thread::sleep_for(std::chrono::milliseconds(arg));
 	}
 	HudCountDraw(static_cast<float>(Sizes[size][0]), -static_cast<float>(Sizes[size][1]));
 	if (worker && action == Waits) {
@@ -187,6 +190,7 @@ Outcome Play(const std::string& part, const Stream& stream) {
 	using Common::DebugCounters::Counter;
 	g_part = part;
 	(void)g_hud_draws.Take();
+	(void)Hitch::g_ledger.Take();
 	const auto       draws     = Common::DebugCounters::Get(Counter::Draws);
 	const auto       instances = Common::DebugCounters::Get(Counter::DrawInstances);
 	auto             renderer  = std::make_unique<RenderContext>();
@@ -224,6 +228,12 @@ Outcome Play(const std::string& part, const Stream& stream) {
 	}
 	const auto&   stats = cp.m_forker->m_stats;
 	const Outcome outcome {stats.worker_draws, stats.discarded_draws, stats.discards, stats.discards2};
+	// What the log's "hitch:" line gets of it: each dropped window, and each wait for the workers of 1 ms or more.
+	const auto hitch  = Hitch::g_ledger.Take();
+	const auto waited = hitch.ns[static_cast<size_t>(Hitch::Part::Worker)];
+	Same(hitch.fork_drops, stats.discards, "dropped windows in the hitch line");
+	Check(waited <= stats.wait_ns && stats.wait_ns - waited < stats.forks * 1'000'000u + 1u, "waits for workers in the hitch line",
+	      waited, stats.wait_ns);
 	cp.m_forker.reset();
 	const auto& recorded = renderer->scheduler.stream;
 	Same(recorded.size(), stream.draws, "draws the card got");
@@ -294,6 +304,14 @@ void OneLeft() {
 	Same(o.thrown, 6 + 25, "worker draws thrown away");
 }
 
+// The graphics thread is done with its part long before a worker is.
+void OneSlow() {
+	Stream s;
+	s.Run({{First + 3, {Slow, 30}}});
+	const auto o = Play("a slow worker", s);
+	Same(o.kept, 50, "worker draws kept");
+}
+
 // Anything, anywhere: how much is thrown away depends on the threads here, the counts do not.
 void Anything(uint32_t seed) {
 	std::mt19937 random(seed);
@@ -327,6 +345,7 @@ int main() {
 	Switch("KYTY_FORK_WORKERS", "2");
 	Switch("KYTY_FORK_WORKER_PERCENT", "25");
 	Switch("KYTY_FORK_RUNS", "0");
+	Hitch::g_on = true;
 	std::printf("ForkDrawCountsTests\n"); // (The forker prints its own lines below.)
 	AllStand();
 	AllThrownAway();
@@ -334,6 +353,7 @@ int main() {
 	OneGivenUp(Cannot, "a worker leaves a draw before it counts");
 	OneGivenUp(GivesUp, "a worker leaves a draw after it counted");
 	OneLeft();
+	OneSlow();
 	for (uint32_t seed = 0; seed < 60; seed++) {
 		Anything(seed);
 	}

@@ -38,6 +38,7 @@ Every line in the log is treated strictly as data (UTF-8 with `errors="replace"`
 | Chain-flush (5 s) | `^chain-flush\s+\d+\s*s:\s+(.+)$` | `chain-flush 5 s: deferred=30814 no-chain=0 off=458 not-fenced=0 unplaced=1938 ranges=0` |
 | Defer-reads (10 s) | `^defer-reads\s+\d+\s*s:\s+checks=(\d+)\s+deferred=(\d+)\s+flushes=(\d+)\s+unsupported=(\d+)\s+gave-up=(\d+)\s+off=(\d+)\s+fallback=(\d+)\s+([\d.]+)\s*ms,\s*interrupts while deferred=(\d+),\s*sites=(\d+)` | `defer-reads 10 s: checks=38634 deferred=2077 flushes=2275 unsupported=0 gave-up=0 off=0 fallback=2066 3376.3 ms, interrupts while deferred=0, sites=57 (learned 57, expired 0)` |
 | Hitches | `^hitch:\s+frame\s+(\d+)\s+took\s+([\d.]+)\s*ms:\s*(.+)$` | `hitch: frame 8341 took 53 ms: full-drain n=2 21.9ms tick-wait n=1 0.2ms readback n=10 0.9MiB ... gpu-busy n=34 21.3ms gpu-gap n=34 32.4ms ...` |
+| Hitches, newer logs | the same line; parts by `hitch_causes()` | `hitch: frame 8341 took 61 ms: draws=4100 shader 31.9ms n=2 other 24.1ms card-busy 14.0ms mostly: building a shader` (`hitch-detail:` behind it has the old counts) |
 
 ### Crash & Stack
 

@@ -3626,8 +3626,29 @@ struct AsyncUploads {
 	// every 256 calls, which inside the spin loop slowed every join (run uh1).
 	static bool AssistJoin() { return JoinAssist() && !(JoinAssistAb() && AbFeatureOff()); }
 
+	// The graphics thread waits here for copies that are still under way ("upload-wait" in the "hitch:" line).
+	struct WaitNote {
+		uint64_t start = 0;
+		WaitNote() noexcept {
+			if (DrainStats::Enabled() && GuestGpu::IsGpuThread()) {
+				start = DrainStats::SteadyTime(std::chrono::steady_clock::now());
+			}
+		}
+		~WaitNote() {
+			if (start != 0) {
+				DrainStats::NoteUploadWait(start);
+			}
+		}
+		WaitNote(const WaitNote&)            = delete;
+		WaitNote& operator=(const WaitNote&) = delete;
+	};
+
 	void Join() noexcept {
 		const bool assist = AssistJoin();
+		if (pending.load(std::memory_order_acquire) == 0) {
+			return;
+		}
+		const WaitNote note;
 		for (uint32_t i = 1; pending.load(std::memory_order_acquire) != 0; i++) {
 			if (assist) {
 				AssistIfOpen();
@@ -3641,6 +3662,10 @@ struct AsyncUploads {
 
 	void Join(uint64_t ticket) noexcept {
 		const bool assist = AssistJoin();
+		if (completed.load(std::memory_order_acquire) >= ticket) {
+			return;
+		}
+		const WaitNote note;
 		for (uint32_t i = 1; completed.load(std::memory_order_acquire) < ticket; i++) {
 			if (assist) {
 				AssistIfOpen();

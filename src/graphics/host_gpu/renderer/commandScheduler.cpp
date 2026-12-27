@@ -1177,7 +1177,10 @@ void CommandScheduler::ReadTimestamps(uint32_t slot, uint64_t frame) {
 	const auto     from    = std::max(start, m_gpu_last_end);
 	const uint64_t busy_ns = end > from ? to_ns(end - from) : 0;
 	if (busy_ns != 0) {
-		DrainStats::Record(DrainStats::Kind::GpuBusy, cause_reason, cause_op, busy_ns);
+		// (When it ended, so that the "hitch:" line does not charge an earlier frame's work to this one. 0: now.)
+		const auto on_cpu = static_cast<int64_t>(to_ns(end)) - (m_gpu_cpu_offset != INT64_MAX ? m_gpu_cpu_offset : 0);
+		DrainStats::RecordUntil(DrainStats::Kind::GpuBusy, cause_reason, cause_op, busy_ns,
+		                        m_gpu_cpu_offset != INT64_MAX && on_cpu > 0 ? static_cast<uint64_t>(on_cpu) : 0u);
 		g_gpu_busy_ns.fetch_add(busy_ns, std::memory_order_relaxed);
 	}
 	m_gpu_last_end = std::max(m_gpu_last_end, end);

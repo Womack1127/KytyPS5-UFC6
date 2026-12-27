@@ -93,7 +93,24 @@ RE_DEFER_READS = re.compile(
     r"interrupts while deferred=(\d+),\s*sites=(\d+)"
 )
 RE_HITCH = re.compile(r"^hitch:\s+frame\s+(\d+)\s+took\s+([\d.]+)\s*ms:\s*(.+)$")
+# Logs up to v1.3.7-test5: "full-drain n=2 21.9ms readback n=10 0.9MiB ...".
 RE_HITCH_CAUSE = re.compile(r"([a-z][a-z0-9-]+)\s+n=(\d+)\s+([\d.]+)(ms|MiB)")
+# Newer ones: "draws=4100 shader 31.9ms n=2 other 24.1ms card-busy 14.0ms mostly: building a shader" ("+" behind a time: it
+# began before the frame). "card-busy" is the card's work beside the parts, not one of them.
+RE_HITCH_WORDS = re.compile(r"\s(?:mostly|largest): .*$")
+RE_HITCH_PART = re.compile(r"(?<!\S)([a-z][a-z-]*) ([\d.]+)ms\+?(?!\S)")
+
+
+def hitch_causes(text: str) -> list[tuple[str, float, str]]:
+    """The parts of a "hitch:" line behind "took X ms:", as (name, value, unit)."""
+    words = RE_HITCH_WORDS.search(text)
+    if words is None:
+        return [(m.group(1), float(m.group(3)), m.group(4)) for m in RE_HITCH_CAUSE.finditer(text)]
+    return [
+        (m.group(1), float(m.group(2)), "ms")
+        for m in RE_HITCH_PART.finditer(text[: words.start()])
+        if m.group(1) != "card-busy"
+    ]
 
 RE_BUILD_HEADER = re.compile(r"^---\s*Build\s*---$")
 RE_FATAL_HEADER = re.compile(r"^---\s*Fatal Error\s*---$")
@@ -1010,10 +1027,7 @@ def parse_log(
             if m_h:
                 frame_num = int(m_h.group(1))
                 took_ms = float(m_h.group(2))
-                causes = [
-                    (cm.group(1), float(cm.group(3)), cm.group(4))
-                    for cm in RE_HITCH_CAUSE.finditer(m_h.group(3))
-                ]
+                causes = hitch_causes(m_h.group(3))
                 hitches.append((line_no, frame_num, took_ms, causes))
                 continue
 

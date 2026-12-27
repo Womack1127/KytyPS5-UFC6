@@ -26,6 +26,7 @@
 #include "graphics/host_gpu/renderer/debug.h"
 #include "graphics/host_gpu/renderer/dlssg.h"
 #include "graphics/host_gpu/renderer/drainStats.h"
+#include "graphics/host_gpu/renderer/hitchLine.h"
 #include "graphics/host_gpu/renderer/pipeline/shaderResourceBarrier.h"
 #include "graphics/host_gpu/renderer/render.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
@@ -1754,6 +1755,9 @@ void GuestGpu::Enqueue(Submission submission) {
 	EXIT_IF(submission.queue_id >= QueueCount);
 	if (DrainStats::QueueSyncEnabled()) [[unlikely]] {
 		submission.enqueue_ns = DrainStats::TimelineNow();
+	}
+	if (DrainStats::Enabled()) {
+		Hitch::t_sends_work = true; // The graphics thread can wait for this one ("hitch:" line).
 	}
 	submission.async_stamp = CommandScheduler::AsyncStamp();
 	Common::LockGuard lock(m_queue_mutex);

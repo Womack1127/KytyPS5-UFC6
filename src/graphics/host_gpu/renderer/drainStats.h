@@ -332,6 +332,15 @@ void Start(uint32_t interval_seconds);
 void Stop();
 
 void Record(Kind kind, Reason reason, uint32_t pm4_op, uint64_t value) noexcept;
+// The same for a time that ended at `end_ns` on the steady clock (a caller that has just read it).
+void RecordUntil(Kind kind, Reason reason, uint32_t pm4_op, uint64_t value, uint64_t end_ns) noexcept;
+// The graphics thread begins a wait: a frame that ends meanwhile counts it up to there ("hitch:" line). Returns what CloseWait
+// wants when it is over, before the time is recorded. NoOpenWait: nothing was noted (another thread).
+inline constexpr uint64_t NoOpenWait = ~uint64_t {0};
+[[nodiscard]] uint64_t    OpenWait(Kind kind, Reason reason, uint64_t start_ns) noexcept;
+void                      CloseWait(uint64_t outer) noexcept;
+// The graphics thread waited for the upload helper since `start_ns`, until now.
+void NoteUploadWait(uint64_t start_ns) noexcept;
 // Queue events (submits, acquires, presents) into a ring; a slow GPU wait prints those inside it.
 void TraceQueue(const char* what, uint64_t a = 0, uint64_t b = 0) noexcept;
 // One main-queue command buffer's GPU run, on the steady clock (ns). Slow waits print, shortly
@@ -346,8 +355,8 @@ void CountFrame(bool new_frame) noexcept;
 [[nodiscard]] uint64_t FrameCount() noexcept;
 // The game window gained or lost keyboard focus (alt-tab); each interval reports the time without it.
 void NoteWindowFocus(bool focused) noexcept;
-// A GPU-memory fault stalled the faulting thread for `ns`; keyed by the faulting instruction.
-void RecordFaultSite(uint64_t pc, uint64_t address, bool write, uint64_t ns) noexcept;
+// A GPU-memory fault stalled the faulting thread for `ns`, until `end_ns` (steady clock); keyed by the faulting instruction.
+void RecordFaultSite(uint64_t pc, uint64_t address, bool write, uint64_t ns, uint64_t end_ns) noexcept;
 // A recorded GPU command writes [vaddr, vaddr+size). Read fault sites report the newest such
 // writer of their address and how many frames ago it was recorded.
 void RecordGpuWrite(uint64_t vaddr, uint64_t size) noexcept;
@@ -374,6 +383,11 @@ inline void Record(Kind kind, uint64_t value) noexcept {
 
 inline void SetPm4Op(uint32_t op) noexcept {
 	t_pm4_op = op;
+}
+
+[[nodiscard]] inline uint64_t SteadyTime(std::chrono::steady_clock::time_point time) noexcept {
+	return static_cast<uint64_t>(
+	    std::chrono::duration_cast<std::chrono::nanoseconds>(time.time_since_epoch()).count());
 }
 
 class ReasonScope final {
@@ -432,10 +446,11 @@ private:
 	// The counter's rate comes from the time since the first timer, which a slow lookup is part of.
 	void RecordSlow(uint64_t ticks) const {
 		const auto& base    = ClockBase();
-		const auto  elapsed = std::chrono::duration<double, std::nano>(std::chrono::steady_clock::now() - base.time);
+		const auto  now     = std::chrono::steady_clock::now();
+		const auto  elapsed = std::chrono::duration<double, std::nano>(now - base.time);
 		const auto  ns      = static_cast<double>(ticks) * elapsed.count() / static_cast<double>(__rdtsc() - base.ticks);
 		if (ns >= 1000000.0) {
-			Record(m_kind, t_reason, t_pm4_op, static_cast<uint64_t>(ns));
+			RecordUntil(m_kind, t_reason, t_pm4_op, static_cast<uint64_t>(ns), SteadyTime(now));
 		}
 	}
 
@@ -450,15 +465,20 @@ public:
 	explicit WaitTimer(Kind kind) noexcept: m_kind(kind), m_enabled(Enabled()) {
 		if (m_enabled) {
 			m_start = std::chrono::steady_clock::now();
+			m_outer = OpenWait(m_kind, t_reason, SteadyTime(m_start));
 		}
 	}
 	~WaitTimer() {
 		if (m_enabled) {
 			const auto end     = std::chrono::steady_clock::now();
 			const auto elapsed = end - m_start;
-			Record(m_kind, t_reason, t_pm4_op,
-			       static_cast<uint64_t>(
-			           std::chrono::duration_cast<std::chrono::nanoseconds>(elapsed).count()));
+			if (m_outer != NoOpenWait) {
+				CloseWait(m_outer);
+			}
+			RecordUntil(m_kind, t_reason, t_pm4_op,
+			            static_cast<uint64_t>(
+			                std::chrono::duration_cast<std::chrono::nanoseconds>(elapsed).count()),
+			            SteadyTime(end));
 			if (m_kind == Kind::FullDrain || m_kind == Kind::TickWait ||
 			    m_kind == Kind::PriorityWait) {
 				TimelineWait(m_kind, t_reason, t_pm4_op, m_start, end);
@@ -470,6 +490,7 @@ public:
 
 private:
 	std::chrono::steady_clock::time_point m_start {};
+	uint64_t                              m_outer = NoOpenWait;
 	Kind                                  m_kind;
 	bool                                  m_enabled;
 };

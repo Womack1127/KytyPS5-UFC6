@@ -88,6 +88,15 @@ body:
       required: false
 
   - type: textarea
+    id: hitches
+    attributes:
+      label: Longest frames
+      description: The launcher fills this in with how many long frames your last game had, and the longest ones in play. Does the game stutter? Click **Report a problem** right after it.
+      render: text
+    validations:
+      required: false
+
+  - type: textarea
     id: report
     attributes:
       label: Report zip

@@ -1920,14 +1920,15 @@ void LaunchOpenLastLog(void)
 }
 
 /* ---------------------------------------------------------------- problem report */
-/* A line of the play log that says nothing about why the game ended: empty, or one of the two fixed lines. */
+/* A line of the play log that says nothing about why the game ended: empty, one of the two fixed lines, or the counts
+   behind a "hitch:" line (the long frames have a field of their own in the form, see LaunchWorstHitches). */
 static int LogLineIdle(const char *l, int n)
 {
-    static const char *const DROP[] = { "Please send this report", "--- Build ---" };
+    static const char *const DROP[] = { "Please send this report", "--- Build ---", "hitch-detail: " };
     int blank = 1;
     for (int i = 0; i < n && blank; i++) blank = isspace((unsigned char)l[i]) != 0;
     if (blank) return 1;
-    for (int i = 0; i < 2; i++) { int k = (int)strlen(DROP[i]); if (n >= k && !memcmp(l, DROP[i], (size_t)k)) return 1; }
+    for (int i = 0; i < 3; i++) { int k = (int)strlen(DROP[i]); if (n >= k && !memcmp(l, DROP[i], (size_t)k)) return 1; }
     return 0;
 }
 /* Copies one log line without '\r' and without the build machine's folder in a file path
@@ -2081,6 +2082,83 @@ void LaunchLogEnding(const char *log, char *out, int cap)
     }
     while (k > 0 && out[k - 1] == '\n') k--;
     out[k] = 0;
+}
+
+/* The length in ms of the long frame that a log line tells about ("hitch: frame 8341 took 61 ms: ..."), -1: no such line. */
+static long HitchMs(const char *l, int n)
+{
+    static const char FRAME[] = "hitch: frame ", TOOK[] = " took ";
+    int i = sizeof FRAME - 1, digits = 0; long ms = 0;
+    if (!LogStarts(l, n, FRAME)) return -1;
+    for (; i < n && isdigit((unsigned char)l[i]); i++) digits++;
+    if (!digits || digits > 20 || !LogStarts(l + i, n - i, TOOK)) return -1;
+    for (i += sizeof TOOK - 1, digits = 0; i < n && isdigit((unsigned char)l[i]) && digits < 10; i++, digits++) ms = digits < 9 ? ms * 10 + l[i] - '0' : 999999999;
+    return digits && LogStarts(l + i, n - i, " ms:") ? ms : -1;
+}
+/* A long frame with at least this many draws was in play; one with fewer was a loading screen, which is always longer than
+   any stutter in a fight. A fight frame has about 2,400 to 3,600. What a menu has is not known: this number needs a real
+   log to confirm it. */
+enum { HITCHDRAWS = 1000 };
+/* The draws of a long frame's line ("... ms: draws=4100 ...", also in the longer lines of older engines), 0: it does not say. */
+static long HitchDraws(const char *l, int n)
+{
+    static const char KEY[] = " draws=";
+    for (int i = 0; i + (int)sizeof KEY - 1 < n; i++) if (l[i] == ' ' && !memcmp(l + i, KEY, sizeof KEY - 1)) {
+        long v = 0;
+        for (i += sizeof KEY - 1; i < n && isdigit((unsigned char)l[i]) && v < 100000000; i++) v = v * 10 + l[i] - '0';
+        return v;
+    }
+    return 0;
+}
+/* The longest frames of a play log, longest first (of two that are as long, the earlier one), for the issue form: the
+   longest in play, or, when none was in play, the longest of all. count[0]: how many long frames were in play, count[1]: how
+   many were not. A line over HITCHLINE characters loses its middle: its start has the draws, and its end says what the frame
+   was busy with. Returns how many lines. */
+enum { NHITCH = 3, HITCHLINE = 150 };
+static int LaunchWorstHitches(const char *log, char out[NHITCH][HITCHLINE + 1], int counted[2])
+{
+    static const char *const LAST[] = { " mostly: ", " largest: " };
+    const char *end = log + strlen(log), *at[NHITCH] = { NULL };
+    long ms[NHITCH] = { 0 };
+    int len[NHITCH] = { 0 }, count = 0, n;
+    counted[0] = counted[1] = 0;
+    for (const char *l = log, *next; l < end; l = next) {
+        next = LogNextLine(l, end, &n);
+        long t = *l == 'h' ? HitchMs(l, n) : -1;
+        if (t < 0) continue;
+        int play = HitchDraws(l, n) >= HITCHDRAWS;
+        if (!counted[!play]++ && play) count = 0;                        /* the first one in play: what was there is loading */
+        if (!play && counted[0]) continue;
+        int i = count;
+        while (i > 0 && ms[i - 1] < t) i--;
+        if (i == NHITCH) continue;
+        if (count < NHITCH) count++;
+        for (int j = count - 1; j > i; j--) { at[j] = at[j - 1]; len[j] = len[j - 1]; ms[j] = ms[j - 1]; }
+        at[i] = l; len[i] = n; ms[i] = t;
+    }
+    for (int i = 0; i < count; i++) {
+        const char *l = at[i];
+        int k = 0, head, tail;
+        n = len[i];
+        while (n > 0 && isspace((unsigned char)l[n - 1])) n--;
+        head = tail = n;
+        if (n > HITCHLINE) {
+            for (int j = 0; j < n; j++) if (l[j] == ' ' && (LogStarts(l + j, n - j, LAST[0]) || LogStarts(l + j, n - j, LAST[1]))) tail = j;
+            if (n - tail > 80) tail = n;                                 /* (the engine's own are shorter) */
+            for (head = HITCHLINE - 4 - (n - tail); l[head] != ' '; head--) { }     /* whole words ("hitch: frame ..." has some) */
+            for (int names = 0; names < 2; names++) {                    /* and no name without its number */
+                int j = head - 1, number = 0;
+                for (; l[j] != ' '; j--) number |= isdigit((unsigned char)l[j]) || l[j] == ':';
+                if (number) break;
+                head = j;
+            }
+        }
+        for (int j = 0; j < head; j++) out[i][k++] = (unsigned char)l[j] < ' ' ? ' ' : l[j];
+        if (n > HITCHLINE) { memcpy(out[i] + k, " ...", 4); k += 4; }
+        for (int j = tail; j < n; j++) out[i][k++] = (unsigned char)l[j] < ' ' ? ' ' : l[j];
+        out[i][k] = 0;
+    }
+    return count;
 }
 
 void LaunchLogSkipped(const char *log, char *out, int cap)
@@ -2401,18 +2479,82 @@ static void JsonStr(const char *s, const char *key, wchar_t *out, int cap)   /* 
     if (e) { int k = MultiByteToWideChar(CP_UTF8, 0, p, (int)(e - p), out, cap - 1); out[k > 0 ? k : 0] = 0; }
 }
 
-static void UrlAdd(wchar_t *url, int cap, const wchar_t *key, const wchar_t *val)
+/* val as a link has it, at most max characters, cut between two characters of the text. Returns the length; out can be NULL. */
+static int UrlText(const wchar_t *val, wchar_t *out, int max)
 {
-    char u[1024]; wchar_t *o = url + wcslen(url), *end = url + cap - 4;
-    int k = WideCharToMultiByte(CP_UTF8, 0, val, -1, u, sizeof u, NULL, NULL);
-    if (end - o < (int)wcslen(key) + 6) return;
-    o += _snwprintf(o, end - o, L"&%s=", key);
-    for (int i = 0; i < k - 1 && end - o >= 4; i++) {   /* room for a whole %XX */
-        unsigned char c = (unsigned char)u[i];
-        if (isalnum(c) || c == '-' || c == '.' || c == '_' || c == '~') *o++ = c;
-        else o += _snwprintf(o, end - o, L"%%%02X", c);
+    static const char HEX[] = "0123456789ABCDEF";
+    static char u[4096]; int k = 0;
+    if (WideCharToMultiByte(CP_UTF8, 0, val, -1, u, sizeof u, NULL, NULL) <= 0) u[0] = 0;
+    for (const unsigned char *c = (const unsigned char *)u; *c; ) {
+        int n = 1, w = 0;
+        while ((c[n] & 0xC0) == 0x80) n++;
+        for (int i = 0; i < n; i++) w += isalnum(c[i]) || c[i] == '-' || c[i] == '.' || c[i] == '_' || c[i] == '~' ? 1 : 3;
+        if (k + w > max) break;
+        if (out && w == 1) out[k] = *c;
+        else if (out) for (int i = 0; i < n; i++) { out[k + 3 * i] = '%'; out[k + 3 * i + 1] = HEX[c[i] >> 4]; out[k + 3 * i + 2] = HEX[c[i] & 15]; }
+        c += n; k += w;
     }
-    *o = 0;
+    if (out) out[k] = 0;
+    return k;
+}
+
+/* What the form says about long frames: how many there were, then the first n lines. Returns 0 when there was none. */
+static int HitchText(char lines[NHITCH][HITCHLINE + 1], int n, const int counted[2], wchar_t *out, int cap)
+{
+    char text[NHITCH * (HITCHLINE + 2) + 120];
+    if (!counted[0] && !counted[1]) return 0;
+    int t = sprintf(text, "Long frames: %d in play, %d while loading%s", counted[0], counted[1], counted[0] ? "" : " (none in play, so these are probably loading)");
+    for (int i = 0; i < n; i++) t += sprintf(text + t, "\n%s", lines[i]);
+    out[MultiByteToWideChar(CP_UTF8, 0, text, t, out, cap - 1)] = 0;
+    return 1;
+}
+
+/* Windows opens links up to about 2,080 characters; a longer one opens nothing. */
+enum { LINKMAX = 2040, LINKLOG = 790, NLINKFIELDS = 6 };
+/* The link to the issue form with what we know filled in, at most LINKMAX characters. val: the values of LINK, in its order.
+   Everything whole, when it fits. Else the room is shared:
+     1. the PC and the settings. When less than LINKLOG would be left, each is cut to its `most` (together 1,242 with the address);
+     2. after a crash the end of the log. It is made for the room there is (LaunchLogEnding), so what failed is always in it,
+        whole, however long the rest is;
+     3. how many long frames there were, and the longest, as many whole lines as still fit. Without a crash all three do. */
+static void IssueUrl(wchar_t url[LINKMAX + 1], const wchar_t *const val[NLINKFIELDS], const char *log, int crashed)
+{
+    static const struct { const wchar_t *key; int most; } LINK[NLINKFIELDS] = {
+        { L"&launcher=", 70 }, { L"&gpu=", 180 }, { L"&cpu=", 130 }, { L"&windows=", 90 }, { L"&game=", 250 }, { L"&settings=", 400 } };
+    static const wchar_t ERR[] = L"&error=", HITCHES[] = L"&hitches=";
+    static char text[800]; static wchar_t w[800];
+    char hitch[NHITCH][HITCHLINE + 1]; int counted[2], n = LaunchWorstHitches(log, hitch, counted);
+    int k = _snwprintf(url, LINKMAX, L"%s/issues/new?template=bug_report.yml", REPO_URL), all = k, room;
+    for (int i = 0; i < NLINKFIELDS; i++) all += (int)wcslen(LINK[i].key) + UrlText(val[i], NULL, LINKMAX);
+    int cut = all > LINKMAX - LINKLOG;
+    if (cut) {                                                           /* less than the log may need: how much does it need? */
+        int need = HitchText(hitch, n, counted, w, 800) ? (int)wcslen(HITCHES) + UrlText(w, NULL, INT_MAX) : 0;
+        if (crashed) {
+            LaunchLogEnding(log, text, sizeof text);
+            w[MultiByteToWideChar(CP_UTF8, 0, text, (int)strlen(text), w, 799)] = 0;
+            need += (int)wcslen(ERR) + UrlText(w, NULL, INT_MAX);
+        }
+        cut = all + need > LINKMAX;
+    }
+    for (int i = 0; i < NLINKFIELDS; i++) {
+        wcscpy(url + k, LINK[i].key); k += (int)wcslen(LINK[i].key);
+        k += UrlText(val[i], url + k, cut ? LINK[i].most : LINKMAX);
+    }
+    room = LINKMAX - k - (int)wcslen(ERR);
+    for (int cap = sizeof text; crashed && cap > 1; ) {
+        LaunchLogEnding(log, text, cap);
+        w[MultiByteToWideChar(CP_UTF8, 0, text, (int)strlen(text), w, 799)] = 0;     /* (half a character at the end would take the 0 with it) */
+        int need = UrlText(w, NULL, INT_MAX);
+        if (!need) break;
+        if (need <= room) { wcscpy(url + k, ERR); k += (int)wcslen(ERR); k += UrlText(w, url + k, room); break; }
+        cap = (int)(strlen(text) + 1) * room / need;                      /* less each time: room < need */
+    }
+    room = LINKMAX - k - (int)wcslen(HITCHES);
+    for (; n >= 0 && HitchText(hitch, n, counted, w, 800); n--) {
+        if (UrlText(w, NULL, INT_MAX) > room) continue;
+        wcscpy(url + k, HITCHES); UrlText(w, url + k + wcslen(HITCHES), room);
+        break;
+    }
 }
 
 static void ToUtf8(const wchar_t *w, char *out, int cap)
@@ -2633,22 +2775,17 @@ int LaunchMakeReport(const int *v, const LaunchConfig *cfg, const wchar_t *extra
 
     /* the files: report.txt, the last game's log and GPU log, the patch the game ran with */
     int nf = 1;
-    static wchar_t ending[800]; wchar_t skipped[240] = L"";
-    ending[0] = 0;
+    Buf lg = { 0 }; wchar_t skipped[240] = L"";
     Redact(&r, names, REPL, 4);
     JoinPath(path, MAX_PATH, rep, L"report.txt"); WriteBuf(path, &r); free(r.p);
     if (s.logFile[0]) {
-        Buf lg = { 0 };
         if (ReadTrimmed(s.logFile, &lg, 2u << 20, 20u << 20)) {
             Redact(&lg, names, REPL, 4);
-            static char tail[800]; LaunchLogEnding(lg.p ? lg.p : "", tail, sizeof tail);
             char skip[200]; LaunchLogSkipped(lg.p ? lg.p : "", skip, sizeof skip);
             if (skip[0]) _snwprintf(skipped, 240, L" (left out: %S)", skip);
             skipped[239] = 0;
-            MultiByteToWideChar(CP_UTF8, 0, tail, -1, ending, 800); ending[799] = 0;
             JoinPath(path, MAX_PATH, rep, s.logName); WriteBuf(path, &lg); nf++;
         }
-        free(lg.p);
         wchar_t csv[MAX_PATH]; lstrcpynW(csv, s.logFile, MAX_PATH);
         wchar_t *p = wcsstr(csv, L"_play.log");
         if (p && p - csv + 9 < MAX_PATH - 1) {
@@ -2680,18 +2817,13 @@ int LaunchMakeReport(const int *v, const LaunchConfig *cfg, const wchar_t *extra
     } else ShellExecuteW(NULL, L"open", rep, NULL, NULL, SW_SHOWNORMAL);
 
     /* the issue form, with what we know filled in */
-    static wchar_t url[4096];
-    _snwprintf(url, 4096, L"%s/issues/new?template=bug_report.yml", REPO_URL);
+    static wchar_t url[LINKMAX + 1];
     wchar_t lv[64] = L""; if (extra) { const wchar_t *e = wcschr(extra, L'\r'); lstrcpynW(lv, extra, e && e - extra < 63 ? (int)(e - extra) + 1 : 64); }
-    UrlAdd(url, 4096, L"launcher", lv);
-    UrlAdd(url, 4096, L"gpu", gpu1);
-    UrlAdd(url, 4096, L"cpu", cpu);
-    UrlAdd(url, 4096, L"windows", winv);
     wchar_t gameUrl[340]; _snwprintf(gameUrl, 340, L"%s%s", game, skipped); gameUrl[339] = 0;
-    UrlAdd(url, 4096, L"game", gameUrl);
     static wchar_t setUrl[420]; SettingsWithCheats(sum, extra, setUrl, 420);
-    UrlAdd(url, 4096, L"settings", setUrl);
-    if (s.exitKnown && s.exitCode && ending[0]) UrlAdd(url, 2040, L"error", ending);   /* last and cut to fit: Windows opens links up to about 2,080 characters */
+    const wchar_t *const val[NLINKFIELDS] = { lv, gpu1, cpu, winv, gameUrl, setUrl };
+    IssueUrl(url, val, lg.p ? lg.p : "", s.exitKnown && s.exitCode);
+    free(lg.p);
     if (open) ShellExecuteW(NULL, L"open", url, NULL, NULL, SW_SHOWNORMAL);
     else {
         Buf u = { 0 }; BufF(&u, L"%s", url);
@@ -3121,6 +3253,211 @@ static int FakeTar(wchar_t *cmd)
     return 0;
 }
 
+/* A field of the issue form's link, decoded to UTF-8 (the tests). Returns its length, -1: not in the link, -2: no such text can be sent. */
+static int SelfTestLink(const wchar_t *url, const wchar_t *key, char *out, int cap)
+{
+    const wchar_t *p = wcsstr(url, key); int k = 0; wchar_t wide[1200];
+    out[0] = 0;
+    if (!p) return -1;
+    for (p += wcslen(key); *p && *p != L'&'; p++) {
+        int hi = 0, lo = 0;
+        if (k + 1 >= cap || *p > 126) return -2;
+        if (*p != L'%') { if (!isalnum(*p) && !wcschr(L"-._~", *p)) return -2; out[k++] = (char)*p; continue; }
+        if (!isxdigit(p[1]) || !isxdigit(p[2]) || p[1] > 126 || p[2] > 126) return -2;
+        hi = isdigit(p[1]) ? p[1] - '0' : toupper(p[1]) - 'A' + 10; lo = isdigit(p[2]) ? p[2] - '0' : toupper(p[2]) - 'A' + 10;
+        out[k++] = (char)(hi * 16 + lo); p += 2;
+    }
+    out[k] = 0;
+    return !k || MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, out, k, wide, 1200) > 0 ? k : -2;
+}
+
+static int SelfTestNext(int below)   /* the same numbers in every run */
+{
+    static unsigned seed = 20261227;
+    seed = seed * 1103515245u + 12345u;
+    return (int)(seed >> 16) % below;
+}
+
+/* The long frames in the problem report (9140 to 9149). rounds: how many made-up logs. 0 = all fine. */
+static int SelfTestHitches(int rounds)
+{
+    static char lg[16000], got[2100], ending[800], h[NHITCH][HITCHLINE + 1]; int count[2]; static wchar_t url[LINKMAX + 2], big[NLINKFIELDS][420];
+    static const wchar_t *const PLAIN[NLINKFIELDS] = { L"Launcher: v1.4 (public)", L"NVIDIA GeForce RTX 3090, 24 GB, driver 566.36 (32.0.15.6636)", L"AMD Ryzen 7 7800X3D 8-Core Processor",
+        L"Windows 11 24H2 (build 26100)", L"PPSA23566 01.006.000", L"High  \x00B7  PS5 Pro \x00B7 DLSS Quality \x00B7 1440p  \x00B7  60 FPS  \x00B7  Fullscreen" };
+    const wchar_t *full[NLINKFIELDS];
+    static const char CRASH[] = "gpu-last: newest: dispatch cs=3f91ba716ed23ce2 x3, dispatch cs=a15a40b7ef87c0cd x3 +343 more\r\n--- Fatal Error ---\r\n"
+        "Not implemented (result != vk::Result::eSuccess) in D:\\a\\KytyPS5-UFC6\\KytyPS5-UFC6\\src\\graphics\\host_gpu\\renderer\\masterSemaphore.cpp:410\r\n"
+        "stack: 0x7ff85db80000 0x7ff85db80001 0x7ff85db80002 0x7ff85db80003 0x7ff85db80004 0x7ff85db80005 0x7ff85db80006 0x7ff85db80007 0x7ff85db80008 "
+        "0x7ff85db80009 0x7ff85db8000a 0x7ff85db8000b 0x7ff85db8000c\r\nPlease send this report\r\n";
+    static const char WHY[] = "--- Fatal Error ---\nNot implemented (result != vk::Result::eSuccess) in src\\graphics\\host_gpu\\renderer\\masterSemaphore.cpp:410\nstack: 0x7ff85db80000 0x7ff85db80001";
+    /* the longest the engine writes, and what is left of it */
+    static const char LONGEST[] = "hitch: frame 99999999 took 999999 ms: draws=99999 write-faults 99999.9ms+ n=99999 no-work 99999.9ms+ n=99999 "
+        "largest: the game writing to watched memory, waiting for the card or the game";
+    static const char LONGCUT[] = "hitch: frame 99999999 took 999999 ms: draws=99999 ... largest: the game writing to watched memory, waiting for the card or the game";
+    int k, n;
+
+    /* no long frame, and lines that only look like one */
+    if (LaunchWorstHitches("", h, count) || LaunchWorstHitches("Fork build x\nhitch-detail: frame 5 took 80 ms: x\n hitch: frame 5 took 80 ms: x\nhitch: frame  took 80 ms: x\nhitch: frame 5 took ms: x\n"
+        "hitch: frame 5 took 80 s: x\nhitch: frame 5 took 80 ms\nhitch: frame 123456789012345678901 took 80 ms: x\nhitch: frame 5 took -8 ms: x\nhitch: fram", h, count)) return 9140;
+    IssueUrl(url, PLAIN, "nothing long here\n", 0);
+    if (wcsstr(url, L"&hitches=") || wcsstr(url, L"&error=") || wcslen(url) > LINKMAX) return 9140;
+    if (SelfTestLink(url, L"&settings=", got, sizeof got) < 0 || strcmp(got, "High  \xC2\xB7  PS5 Pro \xC2\xB7 DLSS Quality \xC2\xB7 1440p  \xC2\xB7  60 FPS  \xC2\xB7  Fullscreen")) return 9140;
+    if (SelfTestLink(url, L"&gpu=", got, sizeof got) < 0 || strcmp(got, "NVIDIA GeForce RTX 3090, 24 GB, driver 566.36 (32.0.15.6636)")) return 9140;
+
+    /* many: the three longest, longest first; the earlier of two that are as long */
+    k = 0;
+    for (int i = 0; i < 200; i++) k += sprintf(lg + k, "hitch: frame %d took %d ms: other 50.0ms mostly: x\r\nhitch-detail: frame %d: y\r\n", i, 50 + i * 37 % 101, i);
+    n = LaunchWorstHitches(lg, h, count);                                       /* 150 ms: i * 37 % 101 is 100 at 30 and 131 */
+    if (n != 3 || strcmp(h[0], "hitch: frame 30 took 150 ms: other 50.0ms mostly: x") || strcmp(h[1], "hitch: frame 131 took 150 ms: other 50.0ms mostly: x") || strncmp(h[2], "hitch: frame 60 took 149 ms:", 28)) return 9141;
+    n = LaunchWorstHitches("x\nhitch: frame 1 took 50 ms: a\nhitch: frame 2 took 4000000000 ms: b\nhitch: frame 3 took 1000 ms: c", h, count);
+    if (n != 3 || strcmp(h[0], "hitch: frame 2 took 4000000000 ms: b") || strcmp(h[1], "hitch: frame 3 took 1000 ms: c") || strcmp(h[2], "hitch: frame 1 took 50 ms: a")) return 9141;
+
+    /* loading screens are longer than every stutter in a fight: a frame in play goes first, whatever its length */
+    k = 0;
+    for (int i = 0; i < 6; i++) k += sprintf(lg + k, "hitch: frame %d took %d ms: draws=%d no-work 900.0ms mostly: x\r\n", i, 9000 - i, i * 199 + 4);
+    n = LaunchWorstHitches(lg, h, count);                                /* 999 draws are not enough */
+    if (n != 3 || count[0] || count[1] != 6 || strncmp(h[0], "hitch: frame 0 took 9000 ms:", 28)) return 9141;
+    IssueUrl(url, PLAIN, lg, 0);
+    if (SelfTestLink(url, L"&hitches=", got, sizeof got) < 0 || strncmp(got, "Long frames: 0 in play, 6 while loading (none in play, so these are probably loading)\nhitch: frame 0 took 9000 ms:", 114)) return 9141;
+    k += sprintf(lg + k, "hitch: frame 60 took 60 ms: draws=1000 shader 40.0ms n=1 mostly: a\nhitch: frame 61 took 70 ms: draws=4100 b\nhitch: frame 62 took 7000 ms: draws=12 c\n");
+    n = LaunchWorstHitches(lg, h, count);
+    if (n != 2 || count[0] != 2 || count[1] != 7 || strcmp(h[0], "hitch: frame 61 took 70 ms: draws=4100 b") || strcmp(h[1], "hitch: frame 60 took 60 ms: draws=1000 shader 40.0ms n=1 mostly: a")) return 9141;
+    IssueUrl(url, PLAIN, lg, 0);
+    if (SelfTestLink(url, L"&hitches=", got, sizeof got) < 0 || strncmp(got, "Long frames: 2 in play, 7 while loading\nhitch: frame 61 took 70 ms: draws=4100 b\nhitch: frame 60", 96)) return 9141;
+    n = LaunchWorstHitches("hitch: frame 1 took 90 ms: full-drain n=2 21.9ms | frame draws=4100 (usual 3900) dispatches=1\nhitch: frame 2 took 95 ms: draws= x\n", h, count);   /* an older engine's line */
+    if (n != 1 || count[0] != 1 || count[1] != 1 || strncmp(h[0], "hitch: frame 1 ", 15)) return 9141;
+
+    /* a line over the cut keeps its start and its last words; 150 characters stay as they are */
+    if (LaunchWorstHitches(LONGEST, h, count) != 1 || strcmp(h[0], LONGCUT) || strlen(LONGCUT) > HITCHLINE) return 9142;
+    k = sprintf(lg, "hitch: frame 1 took 50 ms:"); while (k < HITCHLINE) { lg[k] = k % 9 ? 'x' : ' '; k++; }
+    strcpy(lg + k, "\r\n"); if (LaunchWorstHitches(lg, h, count) != 1 || strlen(h[0]) != HITCHLINE || strncmp(h[0], lg, HITCHLINE)) return 9142;
+    strcpy(lg + k, "y\r\n"); if (LaunchWorstHitches(lg, h, count) != 1 || strcmp(h[0] + strlen(h[0]) - 5, "x ...") || strlen(h[0]) > HITCHLINE || strlen(h[0]) < HITCHLINE - 30) return 9142;   /* (engines before this one had no last words) */
+    k = sprintf(lg, "hitch: frame 1 took 50 ms: a 1.0ms n=1"); while (k < 114) lg[k++] = 'x';
+    strcpy(lg + k, " gc-wait 99999.9ms n=12345 cards other parts 1234567890 mostly: building a shader");
+    if (LaunchWorstHitches(lg, h, count) != 1 || strcmp(h[0] + 114, " ... mostly: building a shader")) return 9142;                              /* no name without its time */
+    k = sprintf(lg, "hitch: frame 1 took 50 ms: mostly: "); while (k < 400) lg[k++] = 'x';
+    lg[k] = 0; if (LaunchWorstHitches(lg, h, count) != 1 || strcmp(h[0], "hitch: frame 1 took 50 ms: mostly: ...")) return 9142;                /* last words without an end */
+
+    /* the link without a crash: all three, whole */
+    k = sprintf(lg, "a\r\n%s\r\nhitch: frame 7 took 90 ms: draws=4100 shader 61.0ms n=2 mostly: building a shader\r\n%s", LONGEST, CRASH);
+    IssueUrl(url, PLAIN, lg, 0);
+    sprintf(ending, "Long frames: 2 in play, 0 while loading\n%s\nhitch: frame 7 took 90 ms: draws=4100 shader 61.0ms n=2 mostly: building a shader", LONGCUT);
+    if (SelfTestLink(url, L"&hitches=", got, sizeof got) < 0 || strcmp(got, ending) || wcsstr(url, L"&error=")) return 9143;
+
+    /* a crash and long frames: the end of the log has its room first, and it is all there; what is left is for the frames */
+    IssueUrl(url, PLAIN, lg, 1);
+    LaunchLogEnding(lg, ending, sizeof ending);
+    if (SelfTestLink(url, L"&error=", got, sizeof got) < 0 || strcmp(got, ending) || !strstr(got, WHY) || !strstr(got, "gpu-last: newest") || wcslen(url) > LINKMAX) return 9144;
+    k = sprintf(lg, "hitch: frame 7 took 90 ms: shader n=2 61.0ms mostly: building a shader\nhitch: frame 9 took 80 ms: x\n--- Error ---\nit failed\n");
+    IssueUrl(url, PLAIN, lg, 1);
+    if (SelfTestLink(url, L"&hitches=", got, sizeof got) < 0 || strcmp(got, "Long frames: 0 in play, 2 while loading (none in play, so these are probably loading)\nhitch: frame 7 took 90 ms: shader n=2 61.0ms mostly: building a shader\nhitch: frame 9 took 80 ms: x")) return 9144;
+    if (SelfTestLink(url, L"&error=", got, sizeof got) < 0 || !strstr(got, "--- Error ---\nit failed")) return 9144;
+
+    int seen = 0;
+    for (int pad = 0; pad < 40; pad++) {                                 /* less and less room: as many lines as fit, the longest frame first */
+        k = sprintf(lg, "%s\n%s\n%s\n--- Error ---\nit failed\n", LONGEST, LONGEST, LONGEST);
+        for (int i = 0; i < pad; i++) k += sprintf(lg + k, "a line of the report\n");
+        IssueUrl(url, PLAIN, lg, 1);
+        int f = SelfTestLink(url, L"&hitches=", got, sizeof got), sent = f < 0 ? -1 : (f - 39) / (int)(sizeof LONGCUT);
+        if (wcslen(url) > LINKMAX || (sent >= 0 && strncmp(got, "Long frames: 3 in play, 0 while loading", 39)) || (sent > 0 && strncmp(got + 40, LONGCUT, sizeof LONGCUT - 1))) return 9144;
+        wchar_t line[HITCHLINE + 1]; line[MultiByteToWideChar(CP_UTF8, 0, LONGCUT, -1, line, HITCHLINE)] = 0;
+        if (sent >= 0 && sent < 3 && (int)wcslen(url) + 3 + UrlText(line, NULL, INT_MAX) <= LINKMAX) return 9144;
+        if (sent >= 0) seen |= 1 << sent;
+    }
+    if (seen < 6 || !(seen & 2) || !(seen & 4)) return 9144;             /* one line and two lines were among them */
+    IssueUrl(url, PLAIN, "x\xE2\xE2", 1);                                  /* half a character at the end: nothing of the log before is left behind it */
+    n = SelfTestLink(url, L"&error=", got, sizeof got); if (n < 1 || n > 8 || got[0] != 'x') return 9144;
+
+    /* the longest value of every field, in letters that take 1, 3, 6 and 9 characters in a link */
+    for (int letter = 0; letter < 4; letter++) for (int crashed = 0; crashed < 2; crashed++) {
+        static const int CAP[NLINKFIELDS] = { 64, 192, 128, 96, 340, 420 };    /* as in LaunchMakeReport */
+        for (int i = 0; i < NLINKFIELDS; i++) { for (n = 0; n < CAP[i] - 1; n++) big[i][n] = L"a(\x00B7\x2122"[letter]; big[i][n] = 0; full[i] = big[i]; }
+        k = 0;
+        for (int i = 0; i < 3; i++) k += sprintf(lg + k, "%s\r\n", LONGEST);
+        for (int i = 0; i < 100; i++) k += sprintf(lg + k, "ring line %d of the report\r\n", i);
+        strcpy(lg + k, CRASH);
+        IssueUrl(url, full, lg, crashed);
+        if (wcslen(url) > LINKMAX) return 9145;
+        if (crashed && (SelfTestLink(url, L"&error=", got, sizeof got) < 0 || !strstr(got, WHY))) return 9145;
+        if (!crashed && (SelfTestLink(url, L"&hitches=", got, sizeof got) != 3 * (int)sizeof LONGCUT + 39 || strncmp(got + 40, LONGCUT, strlen(LONGCUT)))) return 9146;
+        if (SelfTestLink(url, L"&launcher=", got, sizeof got) < 8 || SelfTestLink(url, L"&gpu=", got, sizeof got) < 40 || SelfTestLink(url, L"&cpu=", got, sizeof got) < 40 ||
+            SelfTestLink(url, L"&windows=", got, sizeof got) < 30 || SelfTestLink(url, L"&game=", got, sizeof got) < 80 || SelfTestLink(url, L"&settings=", got, sizeof got) < 130) return 9146;
+    }
+
+    /* no field is cut when everything fits, and none more than it has to when it does not: fields of 1,300 characters */
+    for (int i = 0; i < NLINKFIELDS; i++) full[i] = PLAIN[i];
+    for (n = 0; n < 419; n++) { big[4][n] = n < 339 ? L'g' : 0; big[5][n] = L'(';  }
+    big[4][339] = 0; big[5][270] = 0; full[4] = big[4]; full[5] = big[5];
+    IssueUrl(url, full, "hitch: frame 1 took 90 ms: draws=4100 other 90.0ms mostly: x\n--- Error ---\nit failed\n", 1);
+    if (SelfTestLink(url, L"&game=", got, sizeof got) != 339 || SelfTestLink(url, L"&settings=", got, sizeof got) != 270 || SelfTestLink(url, L"&error=", got, sizeof got) < 23 ||
+        SelfTestLink(url, L"&hitches=", got, sizeof got) < 90 || wcslen(url) < LINKMAX - LINKLOG || wcslen(url) > LINKMAX) return 9146;
+    k = 0; for (int i = 0; i < 100; i++) k += sprintf(lg + k, "ring line %d of the report\n", i);
+    strcpy(lg + k, CRASH);
+    IssueUrl(url, full, lg, 1); LaunchLogEnding(lg, ending, sizeof ending);  /* the end of this log does not: the fields give way */
+    if (SelfTestLink(url, L"&game=", got, sizeof got) >= 339 || SelfTestLink(url, L"&error=", got, sizeof got) < 600 || !strstr(got, WHY) || wcslen(url) > LINKMAX) return 9146;
+
+    /* the counts behind a long frame's line are not what a crash report is about */
+    LaunchLogEnding("gpu-last: 1\nhitch: frame 1 took 50 ms: x\nhitch-detail: frame 1: y\n--- Error ---\nit failed\n", ending, sizeof ending);
+    if (strcmp(ending, "gpu-last: 1\nhitch: frame 1 took 50 ms: x\n--- Error ---\nit failed")) return 9148;
+
+    /* made-up logs against a slow way that is easy to check: take the longest that is left, three times */
+#define NEXT(m) SelfTestNext(m)
+    for (int r = 0; r < rounds; r++) {
+        static const char *const PART[] = { "hitch: frame 12 took 61 ms:", " mostly: building a shader", " shader n=2 31.9ms", "hitch: ", "hitch-detail: frame 12:", "\r", "\xC3\xA9", "%&=#", " ",
+                                            "--- Error ---", "stack: 0x1 0x2", "hitch: frame 3 took 5", "0 ms:", "Please send this report", "Last words", "\x01", "\xE2", " draws=999 ", " draws=4100 ", " draws=" };
+        int crashed = NEXT(2), lines = NEXT(30), used[NHITCH] = { -1, -1, -1 };
+        for (k = 0; lines > 0; lines--) {
+            if (NEXT(3) == 0) k += sprintf(lg + k, "hitch: frame %d took %d ms:", NEXT(9999), NEXT(6) ? NEXT(300) : NEXT(4));
+            for (int i = NEXT(NEXT(8) ? 8 : 40); i > 0; i--) k += sprintf(lg + k, "%s", PART[NEXT(20)]);
+            if (lines > 1 || NEXT(2)) k += sprintf(lg + k, "%s", NEXT(2) ? "\n" : "\r\n");
+        }
+        lg[k] = 0;
+        n = LaunchWorstHitches(lg, h, count);
+        int play = 0, all[2] = { 0, 0 };                                 /* a first look for a frame in play, then only those count */
+        for (int i = -1; i <= NHITCH; i++) {
+            int best = -1; unsigned long bestMs = 0; const char *l = lg;
+            for (int at = 0; *l; at++) {
+                unsigned frame, ms; int len = 0;
+                const char *nl = strchr(l, '\n');
+                if (!strncmp(l, "hitch: frame ", 13) && isdigit((unsigned char)l[13]) && sscanf(l, "hitch: frame %u took %u ms:%n", &frame, &ms, &len) == 2 && len > 0 &&
+                    (!nl || l + len <= nl)) {
+                    char one[1200]; int m = nl ? (int)(nl - l) : (int)strlen(l); memcpy(one, l, (size_t)m); one[m] = 0;
+                    const char *d = strstr(one, " draws="); int in = d && atol(d + 7) >= 1000;
+                    if (i < 0) { play |= in; all[!in]++; }
+                    else if ((in || !play) && at != used[0] && at != used[1] && at != used[2] && (best < 0 || ms > bestMs)) { best = at; bestMs = ms; }
+                }
+                if (!nl) break;
+                l = nl + 1;
+            }
+            if (i < 0 && (all[0] != count[0] || all[1] != count[1])) return 9147;
+            if (i < 0) continue;
+            if (i == NHITCH) break;
+            if ((best >= 0) != (i < n)) return 9147;
+            if (best < 0) break;
+            used[i] = best; l = lg;
+            for (int at = 0; at < best; at++) l = strchr(l, '\n') + 1;
+            int len = (int)strcspn(l, "\n"), same = 0;
+            while (len > 0 && isspace((unsigned char)l[len - 1])) len--;
+            if (strlen(h[i]) > HITCHLINE || (int)strlen(h[i]) > len) return 9147;
+            while (h[i][same] && (h[i][same] == l[same] || ((unsigned char)l[same] < ' ' && h[i][same] == ' '))) same++;
+            if (len <= HITCHLINE ? same != len || h[i][same] : !strstr(h[i], " ...") || same < (int)(strstr(l, " ms:") + 4 - l)) return 9147;   /* whole, or its start */
+        }
+        IssueUrl(url, r % 7 ? PLAIN : full, lg, crashed);
+        if (wcslen(url) > LINKMAX) return 9149;
+        LaunchLogEnding(lg, ending, sizeof ending);
+        int e = SelfTestLink(url, L"&error=", got, sizeof got), f = SelfTestLink(url, L"&hitches=", got, sizeof got);
+        if (e == -2 || f == -2 || (!crashed && e != -1) || (crashed && ending[0] && e <= 0) || (!n && f != -1) || (n && !crashed && f <= 0)) return 9149;
+        int sent = 0; for (int i = 0; i < f; i++) sent += got[i] == '\n';
+        if (sent < n && !crashed && r % 7) return 9149;                  /* as many lines as fit: the next one does not */
+        if (f > 0 && sent < n && !strchr(lg, '\xE2')) {                           /* (half characters are as long as their neighbours make them) */
+            wchar_t line[HITCHLINE + 1]; line[MultiByteToWideChar(CP_UTF8, 0, h[sent], (int)strlen(h[sent]), line, HITCHLINE)] = 0;
+            if ((int)wcslen(url) + 3 + UrlText(line, NULL, INT_MAX) <= LINKMAX) return 9149;
+        }
+    }
+#undef NEXT
+    return 0;
+}
+
 static void SelfTestWipe(const wchar_t *dir)   /* a test folder with NVIDIA's file names in it, and its bin\x64 */
 {
     static const wchar_t *const sub[] = { L"bin\\x64", L"" };
@@ -3494,6 +3831,7 @@ int LaunchSelfTest(void)
             LaunchLogEnding(lg, o, 100);                                 /* gpu-last before device-fault before gpu-wait */
             if (strcmp(o, "gpu-last: 1\ngpu-last: 2\ngpu-last: 3\n--- Error ---\nit failed\nin two lines in x.cpp:1\nstack: 0x1")) return 9126;
         }
+        {   int bad = SelfTestHitches(2000); if (bad) return bad; }
         {   /* the card the game uses: a laptop lists its built-in chip first */
             static const int gpusLaptop[] = { 128, 6052 }, gpusDesktop[] = { 24135 }, gpusTwo[] = { 8031, 11994 }, gpusNone[] = { 0, 0 };
             static const struct { const int *mb; int n, picked, want; } gpuCases[] = {
