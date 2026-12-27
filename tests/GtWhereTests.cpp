@@ -682,6 +682,14 @@ size_t Threads() {
 	return n;
 }
 
+// Waits until so many are left: Linux still lists a thread for a moment after its join.
+bool ThreadsBecome(size_t n) {
+	for (uint32_t i = 0; i < 10'000 && Threads() != n; i++) {
+		std::this_thread::sleep_for(std::chrono::milliseconds(1));
+	}
+	return Threads() == n;
+}
+
 void TestOff() {
 	const auto threads = Threads();
 	GtWhere::t_on      = false;
@@ -718,7 +726,16 @@ int TestOn(const char* self) {
 		}
 		Check(lines().size() >= n, "the lines do not come", static_cast<double>(lines().size()), static_cast<double>(n));
 	};
-	std::thread([] {}).join(); // (A checker may start a thread of its own with the first one.)
+	// (A checker may start a thread of its own with the first one. The count is taken once that first one is off the list.)
+	std::string first;
+	std::thread([&first] {
+#ifdef __linux__
+		first = std::filesystem::read_symlink("/proc/thread-self").filename().string();
+#endif
+	}).join();
+	for (uint32_t i = 0; i < 10'000 && !first.empty() && std::filesystem::exists("/proc/self/task/" + first); i++) {
+		std::this_thread::sleep_for(std::chrono::milliseconds(1));
+	}
 	const auto threads       = Threads();
 	GtWhere::g_line_every_ns = UINT64_MAX;
 	GtWhere::Attach();
@@ -760,7 +777,7 @@ int TestOn(const char* self) {
 		g_gt_stops.HasLog((i & 1u) != 0);
 	}
 	GtWhere::Detach();
-	Check(!GtWhere::t_on && (threads == 0 || Threads() == threads), "the thread did not end");
+	Check(!GtWhere::t_on && (threads == 0 || ThreadsBecome(threads)), "the thread did not end");
 	// With phases timed as well (KYTY_DEBUG_DRAW_PHASES) the places are the same.
 	g_hash        = DrawPhaseTimer::AllDraws;
 	GtWhere::t_on = true;
