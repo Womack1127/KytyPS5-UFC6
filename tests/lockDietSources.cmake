@@ -27,7 +27,8 @@ endfunction()
 kyty_lock_diet_cut(pending_operations commandScheduler.cpp
 	"void CommandScheduler::PopPendingOperations(" "bool CommandScheduler::HasPendingPriorityOperations(")
 # HudCountDrawLocked, HudCountDraw
-kyty_lock_diet_cut(hud_count renderDraw.cpp "static void HudCountDrawLocked(" "static void DebugResolution(")
+kyty_lock_diet_cut(hud_count renderDraw.cpp
+	"static void HudCountDrawLocked(" "// A draw command for the card was recorded.")
 # ObtainBuffer: the rest of its block for a written buffer
 kyty_lock_diet_cut(written_buffer cache/bufferCache.cpp
 	"		GpuRangeCacheEntry* range_slot = nullptr;" "	return {&buffer, buffer.Offset(vaddr)};")

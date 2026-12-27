@@ -459,6 +459,13 @@ void CountAs(uint32_t lane, uint32_t width, uint32_t height) {
 	HudCountDraw(static_cast<float>(width), -static_cast<float>(height)); // (Viewports are often upside down.)
 	t_fork = nullptr;
 }
+// Without the common lock a worker's draws come in when they stand (as DrawForker::Finish does it, see ForkDrawCountsTests).
+void Stand(uint32_t lane) {
+	for (const auto& [size, draws]: g_lanes[lane - 1u].draw_counts.Sizes()) {
+		g_hud_draws.Count(size, draws);
+	}
+	g_lanes[lane - 1u].draw_counts.Clear();
+}
 
 constexpr std::array<std::array<uint32_t, 2>, 6> Sizes {
     {{1920, 1080}, {2560, 1440}, {1280, 720}, {4096, 4096}, {320, 180}, {3840, 2160}}};
@@ -497,6 +504,10 @@ void HudCountsEverySecond() {
 		const auto                   draw = [&](uint32_t lane, uint32_t kinds) {
             const auto [w, h] = Sizes[random() % kinds];
             CountAs(lane, w, h);
+            if (lane != 0 && !g_locked_hot_path) {
+                Check(g_lanes[lane - 1u].draw_counts.Sizes().size() == 1, "a worker's draw is not kept back");
+                Stand(lane);
+            }
             draws++;
             if (w != h && w >= 640) {
                 sizes[uint64_t {w} << 32u | h]++;
@@ -579,28 +590,13 @@ void HudCountsWithThreads() {
 	}
 	threads[0].join();
 	threads[1].join();
+	Stand(1);
+	Stand(2);
 	second(0); // What is left. (The locked count ended with a worker's draw perhaps: once more.)
 	second(0);
 	stop = true;
 	display.join();
 	Check(g_hud.draws_per_second.sum.load() - before == uint64_t {2} * Draws + own, "draws were lost or counted twice");
-}
-
-// Who takes which lock: the graphics thread none for a draw, a worker its own, the end of a second each worker's.
-void HudLocks() {
-	static std::atomic<uint32_t> taken {0};
-	struct Counted {
-		void lock() { taken++; }
-		void unlock() {}
-	};
-	HudDrawCounts<2, Counted> counts;
-	counts.Count(0, 7);
-	Check(taken == 0, "the graphics thread takes a lock for a draw");
-	counts.Count(1, 7);
-	Check(taken == 1, "a worker counts without its lock");
-	counts.Count(2, 7);
-	Check(taken == 2, "a worker counts without its lock");
-	Check(counts.Take().draws == 3 && taken == 4, "a worker's counts are read without its lock");
 }
 
 // ---- The DCC question -------------------------------------------------------------------------------------------------
@@ -733,7 +729,6 @@ int main() {
 		DccAnswersAfterAnAdd();
 		DccAnswersWithThreads();
 	}
-	HudLocks();
 	std::printf("LockDietTests: ok\n");
 	return 0;
 }

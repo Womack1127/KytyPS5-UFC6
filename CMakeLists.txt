@@ -790,6 +790,15 @@ set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${KYTY_LOCK_DIET_
 add_executable(lock_diet_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/LockDietTests.cpp")
 target_link_libraries(lock_diet_tests common fmt::fmt)
 target_include_directories(lock_diet_tests PRIVATE "${KYTY_LOCK_DIET_DIR}" ${inc_headers})
+# fork_draw_counts_tests does the same (see forkCountsSources.cmake) and also compiles drawForker.cpp in, with the stubs
+# of fork_hooks_tests around it.
+set(KYTY_FORK_COUNTS_DIR "${CMAKE_CURRENT_BINARY_DIR}/fork_counts")
+include("${KYTY_TESTS_DIR}/forkCountsSources.cmake")
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${KYTY_FORK_COUNTS_SOURCES})
+add_executable(fork_draw_counts_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/ForkDrawCountsTests.cpp")
+target_include_directories(fork_draw_counts_tests BEFORE PRIVATE "${KYTY_FORK_COUNTS_DIR}"
+	"${KYTY_TESTS_DIR}/forkHooks" "${KYTY_TESTS_DIR}/forkHooks/stubs" ${inc_headers})
+target_link_libraries(fork_draw_counts_tests Threads::Threads)
 add_executable(fork_runs_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/ForkRunsTests.cpp")
 target_include_directories(fork_runs_tests PRIVATE ${inc_headers})
 # Runs drawForker.cpp and functions cut out of the engine's files on each build, with stubs for the renderer around them.
@@ -931,6 +940,7 @@ if(BUILD_TESTING)
 	add_test(NAME fork_worker COMMAND $<TARGET_FILE:fork_worker_tests>)
 	add_test(NAME fork_repeat COMMAND $<TARGET_FILE:fork_repeat_tests>)
 	add_test(NAME lock_diet COMMAND $<TARGET_FILE:lock_diet_tests>)
+	add_test(NAME fork_draw_counts COMMAND $<TARGET_FILE:fork_draw_counts_tests>)
 	add_test(NAME fork_runs COMMAND $<TARGET_FILE:fork_runs_tests>)
 	add_test(NAME fork_hooks COMMAND $<TARGET_FILE:fork_hooks_tests>)
 	add_test(NAME fork_hooks_more COMMAND $<TARGET_FILE:fork_hooks_tests> 3 100 3)
@@ -1040,6 +1050,7 @@ if(BUILD_TESTING)
 		fork_worker_tests
 		fork_repeat_tests
 		lock_diet_tests
+		fork_draw_counts_tests
 		fork_runs_tests
 		fork_hooks_tests
 		chain_order_tests

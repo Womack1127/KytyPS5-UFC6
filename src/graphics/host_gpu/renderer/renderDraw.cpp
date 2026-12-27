@@ -561,7 +561,6 @@ static void HudCountDrawLocked(float width, float height) {
 	window_start = now;
 }
 
-static HudDrawCounts<ForkLanes> g_hud_draws;
 static void HudCountDraw(float width, float height) {
 	if (LockedHotPath()) [[unlikely]] {
 		HudCountDrawLocked(width, height);
@@ -569,12 +568,12 @@ static void HudCountDraw(float width, float height) {
 	}
 	const auto w = static_cast<uint32_t>(std::lround(std::fabs(width)));
 	const auto h = static_cast<uint32_t>(std::lround(std::fabs(height)));
-	// KYTY_FORK_DRAWS: the fork workers count their draws here beside the GPU thread.
-	const uint32_t lane = ForkWorker() ? 1u + t_fork->index : 0u;
-	g_hud_draws.Count(lane, w >= 640 && h >= 360 && w != h ? uint64_t {w} << 32u | h : 0u);
-	if (lane != 0) {
-		return; // The GPU thread ends the second.
+	const uint64_t size = w >= 640 && h >= 360 && w != h ? uint64_t {w} << 32u | h : 0u;
+	if (ForkWorker()) [[unlikely]] {
+		t_fork->draw_counts.Viewport(size); // Counts when the draw stands (DrawForker::Finish).
+		return;
 	}
+	g_hud_draws.Count(size);
 	static auto     window_start = std::chrono::steady_clock::now();
 	static uint32_t calls        = 0;
 	if ((++calls & 15u) != 0) {
@@ -591,6 +590,17 @@ static void HudCountDraw(float width, float height) {
 	                                 std::chrono::duration<double>(now - window_start).count()),
 	                             std::memory_order_relaxed);
 	window_start = now;
+}
+
+// A draw command for the card was recorded. One of a fork worker counts when it stands (DrawForker::Finish): the ones
+// thrown away are done, and counted, by the graphics thread.
+static void CountCardDraw(uint32_t instances) {
+	if (ForkWorker()) [[unlikely]] {
+		t_fork->draw_counts.Draw(instances);
+		return;
+	}
+	Common::DebugCounters::Add(Common::DebugCounters::Counter::Draws);
+	Common::DebugCounters::Add(Common::DebugCounters::Counter::DrawInstances, instances);
 }
 
 static void DebugResolution(float width, float height, uint32_t target_width,
@@ -5986,9 +5996,7 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
 					recorded_state.pipeline = pipeline.pipeline;
 				}
 				EmitDrawPrimitives(ucfg, vk_buffer, draw, emit, state.VertexInfo(0).stage.program->shader_hash);
-				Common::DebugCounters::Add(Common::DebugCounters::Counter::Draws);
-				Common::DebugCounters::Add(Common::DebugCounters::Counter::DrawInstances,
-				                           draw.instance_count);
+				CountCardDraw(draw.instance_count);
 				if (payload.has_shader_write) {
 					buffer.DeferShaderWriteBarrier(payload.write_stages);
 					self.m_context.GetCommandScheduler().EndRendering();
@@ -7057,8 +7065,7 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
 			EmitDrawPrimitives(ucfg, vk_buffer, draw, emit, state.VertexInfo(0).stage.program->shader_hash);
 		}
 	}
-	Common::DebugCounters::Add(Common::DebugCounters::Counter::Draws);
-	Common::DebugCounters::Add(Common::DebugCounters::Counter::DrawInstances, draw.instance_count);
+	CountCardDraw(draw.instance_count);
 
 	PassCensus::NoteDraw(rendering, m_context.GetBufferCache().BufferSetGeneration(),
 	                     m_context.GetPipelineCache().GraphicsPipelinesCreated());

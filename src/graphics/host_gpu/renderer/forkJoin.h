@@ -6,6 +6,7 @@
 
 #include "common/slotVector.h"
 #include "common/stallPoint.h"
+#include "graphics/host_gpu/renderer/forkDrawCounts.h"
 
 #include <array>
 #include <atomic>
@@ -36,6 +37,8 @@ struct ForkLane {
 	std::array<uint64_t, 4> mip_clamped {};
 	// A draw used addresses shader-side (RenderContext::PrepareBda): the GPU thread notes it.
 	bool used_bda = false;
+	// How many draws they were, for the counts of draws the card got: the join adds or drops them.
+	ForkDrawCounts draw_counts;
 };
 
 // Set on the fork worker thread while it runs draws; null on every other thread.

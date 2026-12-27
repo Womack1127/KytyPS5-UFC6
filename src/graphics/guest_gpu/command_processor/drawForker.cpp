@@ -5,6 +5,7 @@
 #include "graphics/guest_gpu/command_processor/drawForker.h"
 
 #include "common/assert.h"
+#include "common/debugCounters.h"
 #include "common/profiler.h"
 #include "common/switches.h"
 #include "graphics/guest_gpu/command_processor/commandProcessor.h"
@@ -13,6 +14,7 @@
 #include "graphics/host_gpu/renderer/cache/bufferCache.h"
 #include "graphics/host_gpu/renderer/cache/textureCache.h"
 #include "graphics/host_gpu/renderer/commandScheduler.h"
+#include "graphics/host_gpu/renderer/hudDrawCounts.h"
 #include "graphics/host_gpu/renderer/pipeline/pipelineCache.h"
 #include "graphics/host_gpu/renderer/render.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
@@ -56,6 +58,19 @@ uint32_t WorkerPercent() {
 		return static_cast<uint32_t>(n < 5 ? 5 : n > 90 ? 90 : n);
 	}();
 	return value;
+}
+
+// Graphics thread: a worker's draws stand, so they count as the ones it does itself (CountCardDraw, HudCountDraw in
+// renderDraw.cpp).
+void CountKeptDraws(ForkDrawCounts& counts) {
+	if (counts.Draws() != 0) {
+		Common::DebugCounters::Add(Common::DebugCounters::Counter::Draws, counts.Draws());
+		Common::DebugCounters::Add(Common::DebugCounters::Counter::DrawInstances, counts.Instances());
+	}
+	for (const auto& [size, draws]: counts.Sizes()) {
+		g_hud_draws.Count(size, draws);
+	}
+	counts.Clear();
 }
 
 } // namespace
@@ -543,6 +558,7 @@ void DrawForker::Discard(Worker& worker) {
 	lane.mip_counters = {};
 	lane.mip_clamped  = {};
 	lane.used_bda     = false;
+	lane.draw_counts.Clear(); // The graphics thread does these draws, and counts them then.
 	m_stats.discarded_draws += worker.draws_done;
 }
 
@@ -584,6 +600,7 @@ uint32_t DrawForker::Finish(CommandProcessor& processor, uint32_t run_end, uint3
 		if (std::exchange(lane.used_bda, false)) {
 			m_renderer.NoteForkUsedBda();
 		}
+		CountKeptDraws(lane.draw_counts);
 		m_stats.worker_draws += worker.draws_done;
 		m_stats.worker2_draws += w > 0 ? worker.draws_done : 0u;
 	}
@@ -745,7 +762,8 @@ void DrawForker::RunJob(Worker& worker) {
 				m_stop_reason = "stopped";
 				break;
 			}
-			const auto mark = capture.Mark();
+			const auto mark       = capture.Mark();
+			const auto count_mark = m_lane.draw_counts.Here();
 			if (m_feed != nullptr && !feeding) {
 				// The feed walks from this draw to the end of the job, on the registers as they are here.
 				const std::array<DrawSpeculator::Cursor, 1> stack {{{job.commands.first(job.end), offset}}};
@@ -798,6 +816,7 @@ void DrawForker::RunJob(Worker& worker) {
 			}
 			if (m_lane.bail != nullptr) {
 				capture.Rollback(mark);
+				m_lane.draw_counts.Rollback(count_mark);
 				m_stop_reason = m_lane.bail;
 				m_lane.bail   = nullptr;
 				break;

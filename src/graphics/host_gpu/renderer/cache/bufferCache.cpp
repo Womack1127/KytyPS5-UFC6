@@ -1271,8 +1271,8 @@ void BufferCache::NoteAddressWrites(uint64_t shader_hash) {
 		return text == nullptr || text[0] != '0';
 	}();
 	if (enabled && GpuReadQueueEnabled() && m_readback_queue != nullptr) {
-		g_gpu_read_queue.address_writes++;
 		NoteGpuWrite(0, UINT64_MAX);
+		g_gpu_read_queue.address_writes++; // (Behind the guard in there: a fork worker leaves the draw before it counts.)
 		m_gpu_writes.back().shader = shader_hash;
 	}
 }
