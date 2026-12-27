@@ -4324,6 +4324,7 @@ static void ExecuteEmitGlobalBarrier(RenderContext& renderer, uint32_t source) {
 		// the game orders dispatches, so the chain's pending access barrier is recorded here (advisor
 		// review 2026-10-22; without it dispatches ran unordered across CS partial flushes).
 		auto& buffer = scheduler.Current();
+		buffer.NoteGameOrder();
 		if (scheduler.Active() && !buffer.IsInvalid() && buffer.ComputeChainPending()) {
 			// KYTY_CHAIN_DEPS: a CS partial flush between placed-buffer dispatches waits only if a
 			// later dispatch needs it (CommandBuffer::DeferGuestFlush, ChainDeps in renderCompute.cpp).
@@ -4331,7 +4332,7 @@ static void ExecuteEmitGlobalBarrier(RenderContext& renderer, uint32_t source) {
 				DrainStats::NoteBarrier("compute-chain flush deferred (skipped)");
 				return;
 			}
-			(void)buffer.Handle();
+			buffer.FlushChain();
 		}
 		return;
 	}
@@ -4368,8 +4369,9 @@ static void ExecuteBreakComputeChain(RenderContext& renderer) {
 	}
 	Common::LockGuard lock(renderer.GetMutex());
 	auto&             buffer = scheduler.Current();
+	buffer.NoteGameOrder();
 	if (!buffer.IsInvalid() && buffer.ComputeChainPending()) {
-		(void)buffer.Handle();
+		buffer.FlushChain();
 	}
 }
 

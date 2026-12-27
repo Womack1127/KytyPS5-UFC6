@@ -19,6 +19,7 @@
 #include "graphics/guest_gpu/hardwareContext.h"
 #include "graphics/guest_gpu/pm4.h"
 #include "graphics/host_gpu/graphicContext.h"
+#include "graphics/host_gpu/renderer/chainOrder.h"
 #include "graphics/host_gpu/renderer/passCensus.h"
 #include "graphics/host_gpu/renderer/cache/faultManager.h"
 #include "graphics/host_gpu/renderer/debug.h"
@@ -2067,7 +2068,7 @@ static void ChainDeps(const CommandBuffer& buffer, const ShaderStageRuntime& run
 		// The in-run A/B is off: a flush deferred before the switch is recorded now, and the chain
 		// is not tracked (no deferral until the next one).
 		if (buffer.ChainDeferred()) {
-			(void)buffer.Handle();
+			buffer.FlushChain();
 		}
 		buffer.NoteChainAccesses({}, true);
 		return;
@@ -2164,7 +2165,7 @@ static void ChainDeps(const CommandBuffer& buffer, const ShaderStageRuntime& run
 	if (buffer.ChainDeferred() && (unplaced || buffer.ChainDepsConflict(ranges))) {
 		DrainStats::NoteBarrier(unplaced ? "compute-chain flush after deferral (unplaced)"
 		                                 : "compute-chain flush after deferral (overlap)");
-		(void)buffer.Handle();
+		buffer.FlushChain();
 	}
 	buffer.NoteChainAccesses(ranges, unplaced);
 }
@@ -3182,13 +3183,25 @@ bool RenderExecutor::DispatchDirect(uint64_t submit_id, CommandBuffer& buffer,
 	// semaphores already order the work; graphics-stage barriers there are invalid
 	// (VUID-vkCmdPipelineBarrier-srcStageMask-04094 / dstStageMask-04095).
 	const bool recording_async = scheduler.RecordingAsync();
-	if (has_storage_writes && !continues_chain && !recording_async) {
+	// The barrier of a GDS binding (CommitBindings) also waits for all earlier graphics, copy and compute work.
+	if (bindings.gds.buffer != nullptr && !recording_async) {
+		buffer.NoteEarlierWorkOrdered();
+	}
+	// Inside a chain only when the game's order before it has no barrier yet (chainOrder.h).
+	const bool order_owed = continues_chain && buffer.GameOrderOwed() && ChainFlushOrderOn();
+	if (has_storage_writes && (!continues_chain || order_owed) && !recording_async) {
 		// A host fence used to serialize every dispatch. Preserve its read-before-write ordering
 		// while allowing the queue to execute asynchronously.
-		DrainStats::NoteBarrier("dispatch write-hazard", vk::PipelineStageFlagBits::eAllCommands,
+		DrainStats::NoteBarrier(order_owed ? "dispatch write-hazard in chain" : "dispatch write-hazard",
+		                        vk::PipelineStageFlagBits::eAllCommands,
 		                        vk::PipelineStageFlagBits::eComputeShader);
 		ShaderWriteHazardBarrier(vk_buffer, vk::PipelineStageFlagBits::eComputeShader);
-		buffer.MarkChainFenced();
+		buffer.NoteEarlierWorkOrdered();
+		if (order_owed) {
+			g_chain_order_counts.barriers_added++; // Later flushes of the chain are recorded as before.
+		} else {
+			buffer.MarkChainFenced();
+		}
 	}
 	if (DebugFullBarriers() ||
 	    (Cloud32Debug().barrier && program.shader_hash == Cloud32DebugConfig::TargetShader))
@@ -3496,6 +3509,7 @@ bool RenderExecutor::DispatchIndirect(uint64_t submit_id, CommandBuffer& buffer,
 	const bool will_defer = can_defer && !capture_bda && ComputeChainEnabled() &&
 	                        bindings.shared_memory.buffer == nullptr;
 	const bool coalesce_tc = will_defer && ThreadCountBarrierCoalesceOn();
+	bool       tc_fences   = false; // Its first barrier waits for every stage before compute goes on.
 	if (thread_dimensions) {
 		// The pass also writes the thread counts into the uploaded shader data, as DispatchDirect
 		// fills the dispatch thread extent (shader data with an extent is never push data).
@@ -3525,6 +3539,11 @@ bool RenderExecutor::DispatchIndirect(uint64_t submit_id, CommandBuffer& buffer,
 		                          with_extent ? bindings.shader_data_buffer : vk::DescriptorBufferInfo {},
 		                          extent_dword, LdsGroups(input_info, bindings), program.shader_hash,
 		                          thread_count_merged, emit_before, emit_after);
+		// (KYTY_TC_BARRIER_NARROW leaves the render target stages out.)
+		if (emit_before && !TcBarrierNarrowOn()) {
+			buffer.NoteEarlierWorkOrdered();
+			tc_fences = thread_count_merged;
+		}
 		if (tc_in_chain_on && emit_before && thread_count_merged && chain_candidate) {
 			buffer.SetIndirectArgsVisible();
 			t_tc_args_visible_buf = &buffer;
@@ -3556,6 +3575,12 @@ bool RenderExecutor::DispatchIndirect(uint64_t submit_id, CommandBuffer& buffer,
 	const bool recording_async = m_context.GetCommandScheduler().RecordingAsync();
 	ChainDeps(dispatch_buf, input_info.stage, bindings, args_addr);
 	const bool chain = !bda_capture.active && ComputeChainEnabled() && bindings.shared_memory.buffer == nullptr;
+	// After ChainDeps, which forgets the mark when it starts a chain. Only a chain flush can have been recorded since
+	// that barrier.
+	if (tc_fences && chain && ThreadCountFenceOn() && !dispatch_buf.ChainFenced()) {
+		dispatch_buf.MarkChainFenced();
+		g_chain_order_counts.thread_count_fence++;
+	}
 	if (program.has_address_writes) {
 		m_context.GetBufferCache().NoteAddressWrites(program.shader_hash);
 	}
@@ -3627,11 +3652,17 @@ bool RenderExecutor::DispatchIndirect(uint64_t submit_id, CommandBuffer& buffer,
 		    return image.written && image.resource_class ==
 		                                ShaderRecompiler::IR::ImageResourceClass::Storage;
 	    });
+	// The barrier of a GDS binding (CommitBindings) also waits for all earlier graphics, copy and compute work.
+	if (bindings.gds.buffer != nullptr && !recording_async) {
+		buffer.NoteEarlierWorkOrdered();
+	}
 	// In an async buffer the semaphores order the work, the arguments included (see DispatchDirect).
+	// (Inside a chain nothing is owed here: the arguments' or the thread-count pass's barrier waits for earlier work.)
 	if (has_storage_writes && !continues_chain && !thread_count_merged && !recording_async) {
 		DrainStats::NoteBarrier("dispatch write-hazard", vk::PipelineStageFlagBits::eAllCommands,
 		                        vk::PipelineStageFlagBits::eComputeShader);
 		ShaderWriteHazardBarrier(vk_buffer, vk::PipelineStageFlagBits::eComputeShader);
+		buffer.NoteEarlierWorkOrdered();
 		buffer.MarkChainFenced();
 	}
 	// The dispatch reads its group counts from the conversion pass's slot when the arguments are
@@ -3678,6 +3709,10 @@ bool RenderExecutor::DispatchIndirect(uint64_t submit_id, CommandBuffer& buffer,
 		                        vk::PipelineStageFlagBits::eDrawIndirect);
 		vk_buffer.pipelineBarrier(source_stages, vk::PipelineStageFlagBits::eDrawIndirect, {}, 1,
 		                          &barrier, 0, nullptr, 0, nullptr);
+		// A wait before the draw-indirect stage is one before the compute stage of later dispatches as well.
+		if (!narrow_args) {
+			buffer.NoteEarlierWorkOrdered();
+		}
 		// Only a chain keeps the mark: a dispatch outside it leaves no pending barrier, so the
 		// game's next flush point would not end the mark.
 		if (chain) {

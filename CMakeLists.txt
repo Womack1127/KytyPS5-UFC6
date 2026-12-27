@@ -806,6 +806,32 @@ target_include_directories(fork_hooks_tests BEFORE PRIVATE "${CMAKE_CURRENT_BINA
 	"${KYTY_TESTS_DIR}/forkHooks" "${KYTY_TESTS_DIR}/forkHooks/stubs" ${inc_headers})
 target_link_libraries(fork_hooks_tests Threads::Threads)
 add_custom_target(fork_hooks_more_tests DEPENDS fork_hooks_tests) # (The same program, other arguments: see add_test.)
+# Runs the engine's barrier code around compute dispatches, cut out of its files on each build as above.
+set(chain_order_dir "${CMAKE_CURRENT_BINARY_DIR}/chain_order")
+add_custom_command(OUTPUT "${chain_order_dir}/dispatch_direct.inc"
+	COMMAND ${CMAKE_COMMAND} "-DSOURCE=${KYTY_SOURCE_DIR}" "-DOUT=${chain_order_dir}" -P "${KYTY_TESTS_DIR}/chainOrder/cut.cmake"
+	DEPENDS "${KYTY_TESTS_DIR}/chainOrder/cut.cmake" "${KYTY_SOURCE_DIR}/graphics/guest_gpu/graphicsRun.cpp"
+		"${KYTY_SOURCE_DIR}/graphics/host_gpu/vulkanCommon.h" "${KYTY_SOURCE_DIR}/graphics/host_gpu/vulkanCommon.cpp"
+		"${KYTY_SOURCE_DIR}/graphics/host_gpu/renderer/render.h" "${KYTY_SOURCE_DIR}/graphics/host_gpu/renderer/context.cpp"
+		"${KYTY_SOURCE_DIR}/graphics/host_gpu/renderer/renderCompute.cpp"
+		"${KYTY_SOURCE_DIR}/graphics/host_gpu/renderer/dispatchThreadGroups.cpp"
+		"${KYTY_SOURCE_DIR}/graphics/host_gpu/renderer/pipeline/shaderResourceBarrier.cpp"
+		"${KYTY_SOURCE_DIR}/graphics/host_gpu/renderer/pipeline/descriptors.cpp"
+		"${KYTY_SOURCE_DIR}/graphics/host_gpu/renderer/image/image.cpp"
+	VERBATIM)
+add_executable(chain_order_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/ChainOrderTests.cpp" "${chain_order_dir}/dispatch_direct.inc")
+target_include_directories(chain_order_tests PRIVATE "${chain_order_dir}" ${inc_headers})
+target_link_libraries(chain_order_tests Vulkan::Headers fmt::fmt)
+if(UNIX AND NOT APPLE)
+	# The same code on a graphics card, watched by the Khronos validation layer. Not part of the tests: it needs the layer.
+	file(GLOB chain_order_shaders CONFIGURE_DEPENDS "${KYTY_TESTS_DIR}/chainOrder/shaders/*")
+	add_custom_command(OUTPUT "${chain_order_dir}/draw_vert.h"
+		COMMAND ${CMAKE_COMMAND} "-DOUT=${chain_order_dir}" -P "${KYTY_TESTS_DIR}/chainOrder/shaders.cmake"
+		DEPENDS "${KYTY_TESTS_DIR}/chainOrder/shaders.cmake" ${chain_order_shaders} "${chain_order_dir}/dispatch_direct.inc" VERBATIM)
+	add_executable(chain_order_vulkan EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/ChainOrderVulkan.cpp" "${chain_order_dir}/draw_vert.h")
+	target_include_directories(chain_order_vulkan PRIVATE "${chain_order_dir}" ${inc_headers})
+	target_link_libraries(chain_order_vulkan Vulkan::Headers fmt::fmt ${CMAKE_DL_LIBS})
+endif()
 
 add_executable(host_launcher_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/HostLauncherTests.cpp")
 target_link_libraries(host_launcher_tests common fmt::fmt)
@@ -908,6 +934,7 @@ if(BUILD_TESTING)
 	add_test(NAME fork_runs COMMAND $<TARGET_FILE:fork_runs_tests>)
 	add_test(NAME fork_hooks COMMAND $<TARGET_FILE:fork_hooks_tests>)
 	add_test(NAME fork_hooks_more COMMAND $<TARGET_FILE:fork_hooks_tests> 3 100 3)
+	add_test(NAME chain_order COMMAND $<TARGET_FILE:chain_order_tests>)
 	add_test(NAME host_launcher COMMAND $<TARGET_FILE:host_launcher_tests>)
 	add_test(NAME audio_out2_port COMMAND $<TARGET_FILE:audio_out2_port_tests>)
 	add_test(NAME audio_diag COMMAND $<TARGET_FILE:audio_diag_tests>)
@@ -1015,6 +1042,7 @@ if(BUILD_TESTING)
 		lock_diet_tests
 		fork_runs_tests
 		fork_hooks_tests
+		chain_order_tests
 		host_launcher_tests
 		sync_on_address_tests
 		shader_recompiler_compute_tests

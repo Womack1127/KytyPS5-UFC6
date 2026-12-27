@@ -124,7 +124,14 @@ vk::CommandBuffer CommandBuffer::Handle() const {
 	}
 	// Whatever is recorded now may write indirect arguments (see IndirectArgsVisible).
 	m_indirect_visible = false;
+	m_work_unordered   = true;
 	return m_buffer;
+}
+
+void CommandBuffer::FlushChain() const {
+	const bool unordered = m_work_unordered;
+	(void)Handle();
+	m_work_unordered = unordered;
 }
 
 vk::CommandBuffer CommandBuffer::ChainHandle() const {
@@ -140,6 +147,7 @@ vk::CommandBuffer CommandBuffer::HandleForFullBarrier() const {
 	m_compute_access_pending = false;
 	m_indirect_visible       = false;
 	ResetChainDeps();
+	NoteEarlierWorkOrdered(); // The caller's barrier waits for everything before it.
 	// Conservatively force re-binding descriptor buffers + offsets after any full barrier /
 	// helper pass synchronization point.
 	m_graphics_state.db_bound_cmd = VK_NULL_HANDLE;
@@ -223,7 +231,8 @@ void CommandBuffer::Begin() {
 	EXIT_IF(m_rendering || m_pending_shader_writes || IsInvalid());
 	m_compute_access_pending = false;
 	ResetChainDeps();
-	auto buffer = Handle();
+	FlushChain();
+	auto buffer = m_buffer;
 
 	vk::CommandBufferBeginInfo begin_info {};
 	begin_info.flags = vk::CommandBufferUsageFlagBits::eOneTimeSubmit;
@@ -237,7 +246,8 @@ void CommandBuffer::Begin() {
 
 void CommandBuffer::End() const {
 	EndRendering();
-	auto buffer = Handle();
+	FlushChain();
+	auto buffer = m_buffer;
 
 	auto result = buffer.end();
 

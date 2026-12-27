@@ -4,6 +4,7 @@
 
 #include "graphics/host_gpu/portability.h"
 #include "graphics/host_gpu/renderer/debug.h"
+#include "graphics/host_gpu/renderer/chainOrder.h"
 
 #include "common/assert.h"
 #include "common/common.h"
@@ -701,9 +702,11 @@ void NoteComputeChain(bool continued) noexcept {
 	if (total % 50000u == 0u) {
 		std::printf("compute chain: %" PRIu64 " of %" PRIu64
 		            " dispatches without barriers before them (%.1f%%), %" PRIu64
-		            " ended a rendering instance\n",
+		            " ended a rendering instance; order: %" PRIu64 " barriers added before a write (%s), %" PRIu64
+		            " thread-count chains fenced (%s)\n",
 		            chained, total, 100.0 * static_cast<double>(chained) / static_cast<double>(total),
-		            g_dispatch_pass_breaks);
+		            g_dispatch_pass_breaks, g_chain_order_counts.barriers_added, ChainFlushOrderOn() ? "on" : "off",
+		            g_chain_order_counts.thread_count_fence, ThreadCountFenceOn() ? "on" : "off");
 		std::fflush(stdout);
 	}
 }

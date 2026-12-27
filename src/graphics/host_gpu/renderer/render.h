@@ -294,6 +294,16 @@ public:
 	[[nodiscard]] bool        ChainDepsConflict(std::span<const ChainRange> next) const noexcept;
 	void NoteChainAccesses(std::span<const ChainRange> next, bool unplaced) const;
 	void MarkChainFenced() const noexcept { m_dep_fenced = true; }
+	[[nodiscard]] bool ChainFenced() const noexcept { return m_dep_fenced; }
+	// Handle() for a caller that records nothing itself: only what the chain left pending is recorded.
+	void FlushChain() const;
+	// KYTY_CHAIN_FLUSH_ORDER (chainOrder.h): what is recorded through Handle() (draws, copies) may read memory that
+	// a later dispatch writes. The game asked for order between the two (NoteGameOrder: a flush, a wait, an
+	// end-of-pipe event) and no barrier from everything before it to compute has been recorded since
+	// (NoteEarlierWorkOrdered): the next writing dispatch owes it, also inside a chain.
+	void NoteGameOrder() const noexcept { m_order_owed = m_order_owed || m_work_unordered; }
+	void NoteEarlierWorkOrdered() const noexcept { m_work_unordered = m_order_owed = false; }
+	[[nodiscard]] bool GameOrderOwed() const noexcept { return m_order_owed; }
 	[[nodiscard]] GraphicContext&   GetGraphics() const noexcept { return m_graphics; }
 	[[nodiscard]] RenderContext&    GetContext() const noexcept { return m_context; }
 	[[nodiscard]] HW::Context&      GetRegisters() const noexcept { return *m_registers; }
@@ -341,6 +351,9 @@ private:
 	mutable bool m_dep_unplaced = false; // The chain accessed memory the host cannot place.
 	mutable bool m_dep_deferred = false; // A guest flush is deferred into the pending barrier.
 	mutable bool m_dep_fenced   = false; // The chain began with a write-hazard barrier.
+	// Not part of the chain and not reset with it or with the command buffer: draws of an earlier buffer count too.
+	mutable bool m_work_unordered = false; // Recorded through Handle() since the last barrier to compute.
+	mutable bool m_order_owed     = false; // The game's order after such work has no barrier yet.
 	mutable vk::PipelineStageFlags m_pending_shader_writes;
 	mutable GraphicsState          m_graphics_state;
 	HW::Context*        m_registers   = nullptr;
