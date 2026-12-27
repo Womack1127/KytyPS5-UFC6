@@ -845,6 +845,37 @@ if(UNIX AND NOT APPLE)
 	target_include_directories(chain_order_vulkan PRIVATE "${chain_order_dir}" ${inc_headers})
 	target_link_libraries(chain_order_vulkan Vulkan::Headers fmt::fmt ${CMAKE_DL_LIBS})
 endif()
+# The same for the workers' register tables: drawForker.cpp and what it asks of BufferCache, around a model of guest memory.
+set(fork_tables_cut "${CMAKE_CURRENT_BINARY_DIR}/fork_tables/fork_tables_cut.inc")
+add_custom_command(OUTPUT "${fork_tables_cut}"
+	COMMAND ${CMAKE_COMMAND} "-DSOURCE=${KYTY_SOURCE_DIR}" "-DOUT=${fork_tables_cut}" -P "${KYTY_TESTS_DIR}/forkTables/cut.cmake"
+	DEPENDS "${KYTY_TESTS_DIR}/forkTables/cut.cmake" "${KYTY_SOURCE_DIR}/graphics/guest_gpu/graphicsRun.cpp"
+		"${KYTY_SOURCE_DIR}/graphics/host_gpu/renderer/cache/bufferCache.cpp"
+		"${KYTY_SOURCE_DIR}/graphics/host_gpu/renderer/cache/bufferCache.h"
+	VERBATIM)
+add_executable(fork_tables_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/ForkTablesTests.cpp" "${fork_tables_cut}")
+target_include_directories(fork_tables_tests BEFORE PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/fork_tables"
+	"${KYTY_TESTS_DIR}/forkTables" "${KYTY_TESTS_DIR}/forkHooks" "${KYTY_TESTS_DIR}/forkHooks/stubs" ${inc_headers})
+target_link_libraries(fork_tables_tests Threads::Threads)
+add_custom_target(fork_tables_off_tests DEPENDS fork_tables_tests) # (The same program, another argument: see add_test.)
+# The same for the vertex tables of the workers' draws.
+set(fork_vertex_cut "${CMAKE_CURRENT_BINARY_DIR}/fork_vertex/fork_vertex_cut.inc")
+add_custom_command(OUTPUT "${fork_vertex_cut}"
+	COMMAND ${CMAKE_COMMAND} "-DSOURCE=${KYTY_SOURCE_DIR}" "-DOUT=${fork_vertex_cut}" -P "${KYTY_TESTS_DIR}/forkVertex/cut.cmake"
+	DEPENDS "${KYTY_TESTS_DIR}/forkVertex/cut.cmake" "${KYTY_SOURCE_DIR}/kernel/memory.cpp" "${KYTY_SOURCE_DIR}/kernel/memory.h"
+		"${KYTY_SOURCE_DIR}/graphics/shader/shader.cpp" "${KYTY_SOURCE_DIR}/graphics/shader/shader.h"
+		"${KYTY_SOURCE_DIR}/graphics/guest_gpu/command_processor/drawSpeculator.cpp"
+		"${KYTY_SOURCE_DIR}/graphics/host_gpu/renderer/pipeline/drawSpeculation.h"
+		"${KYTY_SOURCE_DIR}/graphics/host_gpu/renderer/pipeline/pipelineCache.cpp"
+		"${KYTY_SOURCE_DIR}/graphics/host_gpu/renderer/pipeline/pipelineCache.h"
+	VERBATIM)
+add_executable(fork_vertex_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/ForkVertexTests.cpp" "${fork_vertex_cut}" "${fork_tables_cut}")
+target_include_directories(fork_vertex_tests BEFORE PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/fork_vertex" "${CMAKE_CURRENT_BINARY_DIR}/fork_tables"
+	"${KYTY_TESTS_DIR}/forkVertex" "${KYTY_TESTS_DIR}/forkTables" "${KYTY_TESTS_DIR}/forkHooks" "${KYTY_TESTS_DIR}/forkHooks/stubs" ${inc_headers})
+target_link_libraries(fork_vertex_tests Threads::Threads)
+add_custom_target(fork_vertex_off_tests DEPENDS fork_vertex_tests) # (The same program, other arguments.)
+add_custom_target(fork_vertex_workers_tests DEPENDS fork_vertex_tests)
+add_custom_target(fork_vertex_ahead_tests DEPENDS fork_vertex_tests)
 
 add_executable(host_launcher_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/HostLauncherTests.cpp")
 target_link_libraries(host_launcher_tests common fmt::fmt)
@@ -950,6 +981,12 @@ if(BUILD_TESTING)
 	add_test(NAME fork_hooks COMMAND $<TARGET_FILE:fork_hooks_tests>)
 	add_test(NAME fork_hooks_more COMMAND $<TARGET_FILE:fork_hooks_tests> 3 100 3)
 	add_test(NAME chain_order COMMAND $<TARGET_FILE:chain_order_tests>)
+	add_test(NAME fork_tables COMMAND $<TARGET_FILE:fork_tables_tests>)
+	add_test(NAME fork_tables_off COMMAND $<TARGET_FILE:fork_tables_tests> off)
+	add_test(NAME fork_vertex COMMAND $<TARGET_FILE:fork_vertex_tests>)
+	add_test(NAME fork_vertex_off COMMAND $<TARGET_FILE:fork_vertex_tests> off)
+	add_test(NAME fork_vertex_workers COMMAND $<TARGET_FILE:fork_vertex_tests> workers)
+	add_test(NAME fork_vertex_ahead COMMAND $<TARGET_FILE:fork_vertex_tests> ahead)
 	add_test(NAME host_launcher COMMAND $<TARGET_FILE:host_launcher_tests>)
 	add_test(NAME audio_out2_port COMMAND $<TARGET_FILE:audio_out2_port_tests>)
 	add_test(NAME audio_diag COMMAND $<TARGET_FILE:audio_diag_tests>)
@@ -1060,6 +1097,8 @@ if(BUILD_TESTING)
 		last_work_tests
 		fork_hooks_tests
 		chain_order_tests
+		fork_tables_tests
+		fork_vertex_tests
 		host_launcher_tests
 		sync_on_address_tests
 		shader_recompiler_compute_tests

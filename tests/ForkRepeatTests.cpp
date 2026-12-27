@@ -95,6 +95,8 @@ static bool     TryReadBacking(uint64_t address, void* data, uint64_t size) {
 	}
 	return true;
 }
+// (Memory a worker can read at its address is fork_tables_tests' case: here a table no worker can read stays one.)
+[[maybe_unused]] static bool TryReadUnbacked(uint64_t, void*, uint64_t) { return false; }
 } // namespace Libs::LibKernel::Memory
 
 // --- The renderer, as far as DrawForker sees it. What draws read is plain memory, for the thread checker. ---------
@@ -210,6 +212,15 @@ struct BufferCache {
 	uint64_t               generation = 1;
 	[[nodiscard]] uint64_t BufferSetGeneration() const { return generation; }
 	[[nodiscard]] uint64_t GpuDirtyGeneration() const { return 0; }
+	enum class NewestBytes { InMemory, OnHeldPage, OnTheCard }; // (The card writes none here: see fork_tables_tests.)
+	NewestBytes FindNewestBytesForked(uint64_t, uint64_t) const { return NewestBytes::InMemory; }
+	NewestBytes LookAtTable(OldTables::Kind, OldTables::Lane*, std::span<const OldTables::Read>) const { return NewestBytes::InMemory; }
+	void        KeepOldTable(const OldTables::Use&, OldTables::Lane*) const {}
+	void        CommitOldTables(OldTables::Lane&, bool) {}
+	OldTables&  GetOldTables() const {
+        static OldTables tables;
+        return tables;
+	}
 	void                   ApplyForkTouches(const std::vector<const void*>&) {}
 };
 struct TextureCache {
@@ -218,6 +229,8 @@ struct TextureCache {
 	void                   MarkImagesAccessed(const std::vector<Common::SlotId>&) {}
 };
 struct PipelineCache {
+	static bool VertexTableCheck() { return false; }
+	static bool HasOldVertexTables(const SpeculatedDraw&) { return false; } // (See fork_vertex_tests.)
 	bool SpeculateGraphicsPrograms(HW::Context&, HW::Shader&, HW::UserConfig&, const BufferCache&, SpeculatedDraw&) {
 		return true;
 	}

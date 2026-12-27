@@ -424,6 +424,37 @@ void TestGuestAddressSpaceOwnsReservationsBeforeBacking() {
 	std::printf("[host]    %-48s ok\n", test);
 }
 
+// What a fork worker reads a register table with that has no backing (DrawForker::RunJob).
+void TestUnbackedRead() {
+	const char* test = "UnbackedRead";
+	namespace Memory = Libs::LibKernel::Memory;
+	const auto program =
+	    Memory::AllocateProgramMemory(0, SceKernelPageSize * 2, Common::VirtualMemory::Mode::ReadWrite, "unbacked_read");
+	Check(test, program != 0, "AllocateProgramMemory");
+	const uint64_t written = 0x1122334455667788ull;
+	const uint64_t middle  = program + SceKernelPageSize - 4u; // Over a page's end.
+	std::memcpy(reinterpret_cast<void*>(middle), &written, sizeof(written));
+	uint64_t read = 0;
+	Check(test, !Memory::TryReadBacking(middle, &read, sizeof(read)) && read == 0, "program memory has a backing");
+	Check(test, Memory::TryReadUnbacked(middle, &read, sizeof(read)) && read == written,
+	      "program memory was not read at its address");
+	read = 0;
+	Check(test, !Memory::TryReadUnbacked(program + SceKernelPageSize * 2 - 4u, &read, sizeof(read)) && read == 0,
+	      "a read over the end of program memory was accepted");
+	void* flexible = nullptr;
+	CheckOk(test,
+	        Memory::KernelMapNamedFlexibleMemory(&flexible, SceKernelPageSize, SceKernelProtCpuRw, 0, "backed_read"),
+	        "KernelMapNamedFlexibleMemory");
+	const auto backed = reinterpret_cast<uint64_t>(flexible);
+	Check(test, !Memory::TryReadUnbacked(backed, &read, sizeof(read)) && read == 0, "memory with a backing was accepted");
+	CheckOk(test, Memory::KernelMunmap(backed, SceKernelPageSize), "KernelMunmap");
+	Check(test, !Memory::TryReadUnbacked(backed, &read, sizeof(read)) && !Memory::TryReadUnbacked(0, &read, sizeof(read)) &&
+	                !Memory::TryReadUnbacked(UINT64_MAX - 3u, &read, sizeof(read)) && read == 0,
+	      "memory that is not mapped was accepted");
+	Check(test, Memory::FreeGuestMemory(program, SceKernelPageSize * 2), "FreeGuestMemory");
+	Check(test, !Memory::TryReadUnbacked(middle, &read, sizeof(read)) && read == 0, "freed program memory was accepted");
+}
+
 void TestSparseBackingReadPreservesResidency() {
 	const char*        test        = "SparseBackingReadPreservesResidency";
 	constexpr uint64_t commit_size = SceKernelMemoryPoolCommitLen;
@@ -4511,6 +4542,7 @@ int main(int argc, char** argv) {
 	RunTest(TestGuestAddressSpaceOwnsReservationsBeforeBacking);
 	RunTest(TestSparseBackingReadPreservesResidency);
 	RunTest(TestSparseReadDuringDirectCommit);
+	RunTest(TestUnbackedRead);
 	RunTest(TestGuestAddressSpaceHasNoFixedFallback);
 	RunTest(TestGuestFreeRangeSearchDoesNotUnderflow);
 	RunTest(TestFlexibleMemoryCapacityIsBootFixed);

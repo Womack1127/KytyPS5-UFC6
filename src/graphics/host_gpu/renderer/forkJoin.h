@@ -7,6 +7,7 @@
 #include "common/slotVector.h"
 #include "common/stallPoint.h"
 #include "graphics/host_gpu/renderer/forkDrawCounts.h"
+#include "graphics/host_gpu/renderer/oldTables.h"
 
 #include <array>
 #include <atomic>
@@ -39,6 +40,8 @@ struct ForkLane {
 	bool used_bda = false;
 	// How many draws they were, for the counts of draws the card got: the join adds or drops them.
 	ForkDrawCounts draw_counts;
+	// Tables they used while newer bytes were on the card: compared behind the join, or forgotten.
+	OldTables::Lane old_tables;
 };
 
 // Set on the fork worker thread while it runs draws; null on every other thread.

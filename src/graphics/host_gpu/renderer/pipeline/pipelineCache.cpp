@@ -3896,6 +3896,114 @@ static bool PredictGraphicsDraw(
 	return true;
 }
 
+bool PipelineCache::VertexTableCheck() noexcept {
+	static const bool enabled = [] {
+		const char* text = KYTY_GETENV("KYTY_FORK_VERTEX_CHECK");
+		return text != nullptr && std::strcmp(text, "1") == 0;
+	}();
+	return enabled;
+}
+
+bool PipelineCache::OwnVertexTableCheck() noexcept {
+	static const bool enabled = [] {
+		const char* text = KYTY_GETENV("KYTY_AHEAD_VERTEX_CHECK");
+		return text != nullptr && std::strcmp(text, "1") == 0;
+	}();
+	return enabled;
+}
+
+bool PipelineCache::HasOldVertexTables(const SpeculatedDraw& draw) {
+	const auto& tables = draw.prepared.vertex_tables;
+	// Without a held page the read had everything.
+	if (tables.held_by == nullptr || !draw.prepared.valid) {
+		return false;
+	}
+	for (uint32_t i = 0; i < tables.count; i++) {
+		const auto& read = tables.reads[i];
+		if (tables.held_by->FindNewestBytesForked(read.address, read.dwords * sizeof(uint32_t)) ==
+		    BufferCache::NewestBytes::OnTheCard) {
+			return true;
+		}
+	}
+	// All of it is in guest memory now. It may have got there after the read.
+	return !VertexTablesReadAgain(tables);
+}
+
+// Whoever prepares a draw ahead read its vertex tables from a held page: whether the draw is to be asked about when it is
+// made. With a check on, always. Else for the counts alone, and then for 64 draws of a thread and frame: all others take the
+// same way as draws whose pages are not held, so that the GPU thread does no more for them than before.
+static bool AskAboutHeldTables(const BufferCache& buffers) {
+	// Scratch slots from 3 on belong to the fork workers and their look-ahead (DrawForker).
+	const bool worker = ShaderRecompiler::IR::t_resource_scratch_slot >= 3u;
+	if (worker ? PipelineCache::VertexTableCheck() : PipelineCache::OwnVertexTableCheck()) {
+		return true;
+	}
+	static const std::array<bool, 2> counted = [] {
+		const char* own    = KYTY_GETENV("KYTY_AHEAD_VERTEX_CHECK");
+		const char* forked = KYTY_GETENV("KYTY_FORK_VERTEX_CHECK");
+		return std::array {own == nullptr || std::strcmp(own, "0") != 0, forked == nullptr || std::strcmp(forked, "0") != 0};
+	}();
+	if (!counted[worker ? 1 : 0]) {
+		return false;
+	}
+	thread_local OldTables::Budget budget;
+	auto&                          old = buffers.GetOldTables();
+	if (budget.Next(old.Frame())) {
+		budget.Spend(OldTables::Budget::FrameNs / 64);
+		return true;
+	}
+	old.Count(worker ? OldTables::WorkerVertices : OldTables::AheadVertices, OldTables::NotLookedAt);
+	return false;
+}
+
+// A draw is made from vertex tables read ahead that may lack the card's bytes: for the log's "old-bytes:" line.
+static void NoteOldVertexTables(const SpeculatedDraw& draw) {
+	const auto& tables = draw.prepared.vertex_tables;
+	const auto  kind   = t_fork != nullptr ? OldTables::WorkerVertices : OldTables::AheadVertices;
+	if (draw.prepared.vertex_info.resources_num <= 0) {
+		return;
+	}
+	auto* const    lane = t_fork != nullptr ? &t_fork->old_tables : nullptr;
+	OldTables::Use use {.kind = kind, .count = tables.count, .words = tables.words.data(), .backing_writes = draw.backing_writes};
+	for (uint32_t i = 0; i < tables.count; i++) {
+		use.reads[i] = {tables.reads[i].address, tables.reads[i].dwords, tables.reads[i].first};
+	}
+	const auto newest = tables.held_by->LookAtTable(kind, lane, std::span(use.reads).first(use.count));
+	if (newest != BufferCache::NewestBytes::OnTheCard &&
+	    (LibKernel::Memory::BackingWriteGeneration() == draw.backing_writes || tables.held_by->SameInMemory(use, lane))) {
+		return; // No newer bytes on the card, and none that have got into guest memory since the read.
+	}
+	const auto used  = std::span(draw.prepared.vertex_info.resources_dst).first(static_cast<size_t>(draw.prepared.vertex_info.resources_num));
+	int        first = used[0].attr_id;
+	for (const auto& attribute: used) {
+		first = std::min(first, attribute.attr_id);
+	}
+	for (const auto& attribute: used) {
+		if (use.semantics_num < use.semantics.size()) {
+			use.semantics[use.semantics_num] = static_cast<uint8_t>(attribute.attr_id - first);
+		}
+		use.semantics_num++;
+	}
+	tables.held_by->KeepOldTable(use, lane);
+}
+
+// (Called by VertexTableReadsUnchanged for a draw that was read ahead from a held page.)
+bool HeldVertexTablesUnchanged(const VertexTableReads& tables) {
+	const auto* const draw  = t_speculated_draw;
+	const bool        check = t_fork != nullptr ? PipelineCache::VertexTableCheck() : PipelineCache::OwnVertexTableCheck();
+	if (!check && RefreshFastEnabled() && draw != nullptr && draw->global_reads_current) {
+		// As take_prepared does for every draw whose reads are current: they are not made again.
+		g_refresh_fast_stats.vt_skipped++;
+		NoteOldVertexTables(*draw);
+		return true;
+	}
+	const bool same = VertexTablesReadAgain(tables);
+	if (same && !check && t_fork != nullptr && draw != nullptr) {
+		NoteOldVertexTables(*draw); // (A worker reads the same old bytes again: held pages from the backing.)
+	}
+	return same;
+}
+
 bool PipelineCache::SpeculateGraphicsPrograms(const HW::Context& ctx, const HW::Shader& sh,
                                               const HW::UserConfig& user_config,
                                               const BufferCache& buffers, SpeculatedDraw& draw) {
@@ -3925,12 +4033,18 @@ bool PipelineCache::SpeculateGraphicsPrograms(const HW::Context& ctx, const HW::
 	prepared.vertex_tables.count    = 0;
 	prepared.vertex_tables.complete = true;
 	t_vertex_table_reads            = &prepared.vertex_tables;
+	LibKernel::Memory::t_read_held_page = false;
 	ShaderParams pixel_params;
 	const auto   vertex_params =
 	    PrepareGraphicsStages(m_graphics, sh.GetVs(), sh.GetPs(), ctx.GetShaderRegisters(), ctx,
 	                          user_config, export_mapping, ps_active, vertex_info, pixel_info,
 	                          pixel_params);
 	t_vertex_table_reads = nullptr;
+	prepared.vertex_tables.held_by = nullptr;
+	if (LibKernel::Memory::t_read_held_page && prepared.vertex_tables.complete && AskAboutHeldTables(buffers)) [[unlikely]] {
+		prepared.vertex_tables.held_by  = &buffers;
+		prepared.vertex_tables.complete = false; // Whoever takes the draw asks HeldVertexTablesUnchanged.
+	}
 	CaptureGraphicsStageRegisters(prepared.registers, sh.GetVs(), sh.GetPs(),
 	                              ctx.GetShaderRegisters(), ctx, user_config, export_mapping,
 	                              ps_active);

@@ -852,6 +852,13 @@ public:
 		return m_backing->TryReadSparseBacking(vaddr, data, size);
 	}
 
+	// Whether the range is committed memory without a backing. False, too, while a thread changes the mappings: a
+	// view that is just being unmapped in part is in neither table then, and its guest address cannot be read.
+	[[nodiscard]] bool TryIsPrivate(uint64_t vaddr, uint64_t size) {
+		std::shared_lock lock(m_mutex, std::try_to_lock);
+		return lock.owns_lock() && ContainsMappedUnlocked(vaddr, size, MappingType::Private);
+	}
+
 	bool BackingContains(uint64_t vaddr, uint64_t size) { return m_backing->Contains(vaddr, size); }
 
 	bool Protect(uint64_t vaddr, uint64_t size, VirtualMemory::Mode mode) {

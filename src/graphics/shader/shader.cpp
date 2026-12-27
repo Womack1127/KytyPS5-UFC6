@@ -1013,10 +1013,7 @@ ShaderParams PrepareProgram(const HW::ComputeShaderInfo& regs, const HW::ShaderR
 	    std::span<const uint32_t>(regs.cs_user_sgpr.value, regs.cs_regs.user_sgpr), data);
 }
 
-bool VertexTableReadsUnchanged(const VertexTableReads& reads) {
-	if (!reads.complete) {
-		return false;
-	}
+static inline bool SameVertexTables(const VertexTableReads& reads) {
 	std::array<uint32_t, 256> words;
 	for (uint32_t i = 0; i < reads.count; i++) {
 		const auto& read = reads.reads[i];
@@ -1029,6 +1026,17 @@ bool VertexTableReadsUnchanged(const VertexTableReads& reads) {
 		}
 	}
 	return true;
+}
+
+bool VertexTableReadsUnchanged(const VertexTableReads& reads) {
+	if (!reads.complete) {
+		return reads.held_by != nullptr && HeldVertexTablesUnchanged(reads);
+	}
+	return SameVertexTables(reads);
+}
+
+bool VertexTablesReadAgain(const VertexTableReads& reads) {
+	return SameVertexTables(reads);
 }
 
 void CopyVertexInputInfo(ShaderVertexInputInfo& target, const ShaderVertexInputInfo& source) {

@@ -74,6 +74,37 @@ void CountKeptDraws(ForkDrawCounts& counts) {
 	counts.Clear();
 }
 
+// KYTY_FORK_TABLE_CHECK=1 (off by default): a worker stops at a register table the card wrote and that is not in guest
+// memory yet, so that the GPU thread reads it (and waits for it, as without workers), and it reads tables without a
+// backing itself. Without the switch it uses the old bytes, and the log's "old-bytes:" line says how often that changed a
+// draw (OldTables); with 0 it does not even ask.
+bool TableCheck() {
+	static const bool enabled = EnvIs("KYTY_FORK_TABLE_CHECK", "1");
+	return enabled;
+}
+bool TableCount() {
+	static const bool enabled = !EnvIs("KYTY_FORK_TABLE_CHECK", "0");
+	return enabled;
+}
+
+// For the tables kept in OldTables: which registers a packet writes.
+OldTables::Space SpaceOf(uint32_t opcode) {
+	switch (opcode) {
+		case Pm4::IT_SET_CONTEXT_REG:
+		case Pm4::IT_SET_CONTEXT_REG_INDIRECT: return OldTables::Space::Context;
+		case Pm4::IT_SET_SH_REG:
+		case Pm4::IT_SET_SH_REG_INDIRECT: return OldTables::Space::Shader;
+		default: return OldTables::Space::User; // (INDEX_TYPE and the like: some of them are user registers, too.)
+	}
+}
+void NoteRegisters(OldTables::Lane& lane, uint32_t opcode, const uint32_t* packet, uint32_t dwords) {
+	if (const auto space = SpaceOf(opcode); space == OldTables::Space::User) {
+		lane.Doubt(space);
+	} else {
+		lane.Overwritten(space, packet[1] & 0xffffu, dwords - 2u);
+	}
+}
+
 } // namespace
 
 static DrawForker* g_forker = nullptr;
@@ -560,6 +591,7 @@ void DrawForker::Discard(Worker& worker) {
 	lane.mip_clamped  = {};
 	lane.used_bda     = false;
 	lane.draw_counts.Clear(); // The graphics thread does these draws, and counts them then.
+	lane.old_tables.Clear();  // It reads their tables itself, too.
 	m_stats.discarded_draws += worker.draws_done;
 }
 
@@ -605,6 +637,9 @@ uint32_t DrawForker::Finish(CommandProcessor& processor, uint32_t run_end, uint3
 		CountKeptDraws(lane.draw_counts);
 		m_stats.worker_draws += worker.draws_done;
 		m_stats.worker2_draws += w > 0 ? worker.draws_done : 0u;
+	}
+	for (uint32_t w = 0; w <= last; w++) {
+		m_renderer.GetBufferCache().CommitOldTables(m_workers[w].lane.old_tables, w == last);
 	}
 	m_tail_lane                 = last;
 	auto&             shadow    = *m_workers[last].shadow;
@@ -693,7 +728,8 @@ void DrawForker::RunJob(Worker& worker) {
 	auto&      scheduler = m_renderer.GetCommandScheduler();
 	auto&      capture   = scheduler.ForkCapture(worker.index);
 	auto&      pipelines = m_renderer.GetPipelineCache();
-	const auto& buffers  = m_renderer.GetBufferCache();
+	auto&       tables   = m_renderer.GetBufferCache();
+	const auto& buffers  = tables;
 	const auto  job      = worker.job;
 	const auto  total    = static_cast<uint32_t>(job.commands.size());
 	auto&       m_lane          = worker.lane;
@@ -739,9 +775,14 @@ void DrawForker::RunJob(Worker& worker) {
 		if (kind.kind == Kind::Register || kind.kind == Kind::State) {
 			const auto handled = g_cp_op_func[opcode](shadow, header, packet + 1, remaining, total) + 1;
 			EXIT_IF(handled != kind.dw);
+			if (m_lane.old_tables.Undrawn()) [[unlikely]] {
+				NoteRegisters(m_lane.old_tables, opcode, packet, kind.dw);
+			}
 		} else if (kind.kind == Kind::RegisterIndirect) {
-			// As the speculation walk reads the table: from the backing, never at its guest address
-			// (a fault on this thread would wait for the GPU thread, which waits for this one).
+			// As the speculation walk reads the table: from the backing, and at its guest address only in memory
+			// that has none and that the card does not hold (a fault on this thread would wait for the GPU thread,
+			// which waits for this one). Bytes the card wrote are not in the backing yet: nothing else notices
+			// the old ones, and they become the GPU thread's registers at the join (see TableCheck).
 			const auto address = (static_cast<uint64_t>(packet[1]) & 0xfffffffcu) |
 			                     (static_cast<uint64_t>(packet[2]) << 32u);
 			const auto count   = packet[4] & 0x3fffu;
@@ -749,12 +790,35 @@ void DrawForker::RunJob(Worker& worker) {
 				thread_local std::vector<uint32_t> pairs;
 				pairs.resize(size_t {count} * 2u);
 				const auto bytes = pairs.size() * sizeof(uint32_t);
-				if (address == 0 || !LibKernel::Memory::TryReadBacking(address, pairs.data(), bytes) ||
-				    m_lane.bail != nullptr || !IndirectRegistersKnown(opcode, pairs)) {
+				using Newest     = BufferCache::NewestBytes;
+				auto       newest = Newest::InMemory;
+				OldTables::Use use {.kind = OldTables::Registers, .space = SpaceOf(opcode), .words = pairs.data(),
+				                    .backing_writes = LibKernel::Memory::BackingWriteGeneration()};
+				use.reads[0] = {address, static_cast<uint32_t>(pairs.size()), 0};
+				if (address != 0 && TableCheck()) {
+					newest = tables.FindNewestBytesForked(address, bytes);
+				} else if (address != 0 && TableCount()) {
+					newest = tables.LookAtTable(OldTables::Registers, &m_lane.old_tables, std::span(use.reads).first(1));
+				}
+				if (newest == Newest::OnTheCard && TableCheck()) {
+					m_stop_reason = skip_draws != 0 ? "card-written table before its part" : "card-written table";
+					break;
+				}
+				bool read = address != 0 && LibKernel::Memory::TryReadBacking(address, pairs.data(), bytes);
+				if (!read && address != 0 && TableCheck() && newest == Newest::InMemory && m_lane.bail == nullptr &&
+				    LibKernel::Memory::TryReadUnbacked(address, pairs.data(), bytes)) {
+					tables.GetOldTables().Count(OldTables::Registers, OldTables::Unbacked);
+					read = true;
+				}
+				if (!read || m_lane.bail != nullptr || !IndirectRegistersKnown(opcode, pairs)) {
 					m_stop_reason = m_lane.bail != nullptr ? std::exchange(m_lane.bail, nullptr)
 					                : skip_draws != 0      ? "register table before its part"
 					                                       : "register table";
 					break;
+				}
+				m_lane.old_tables.Overwritten(use.space, pairs);
+				if (newest == Newest::OnTheCard) [[unlikely]] {
+					tables.KeepOldTable(use, &m_lane.old_tables);
 				}
 				const auto                    copy = reinterpret_cast<uint64_t>(pairs.data());
 				const std::array<uint32_t, 4> body {static_cast<uint32_t>(copy), static_cast<uint32_t>(copy >> 32u),
@@ -770,6 +834,7 @@ void DrawForker::RunJob(Worker& worker) {
 			}
 			const auto mark       = capture.Mark();
 			const auto count_mark = m_lane.draw_counts.Here();
+			const auto old_mark   = m_lane.old_tables.Here();
 			if (m_feed != nullptr && !feeding) {
 				// The feed walks from this draw to the end of the job, on the registers as they are here.
 				const std::array<DrawSpeculator::Cursor, 1> stack {{{job.commands.first(job.end), offset}}};
@@ -797,7 +862,13 @@ void DrawForker::RunJob(Worker& worker) {
 				m_draw.global_reads_current = true;
 				t_speculated_draw           = &m_draw;
 			}
-			if (m_lane.bail != nullptr || g_fork_abandoned.load(std::memory_order_acquire)) [[unlikely]] {
+			const auto left = [&m_lane] {
+				return m_lane.bail != nullptr || g_fork_abandoned.load(std::memory_order_acquire);
+			};
+			// Were its vertex tables read without the card's bytes, the draw would show wrong triangles: the GPU
+			// thread, which reads them once the card is done, makes it (KYTY_FORK_VERTEX_CHECK=1).
+			const bool old_tables = !left() && PipelineCache::VertexTableCheck() && PipelineCache::HasOldVertexTables(*t_speculated_draw);
+			if (left() || old_tables) [[unlikely]] {
 				// The GPU thread went on while this draw's programs were looked up. That lookup reads guest
 				// memory and takes locks, so it can wait, and it runs before the draw's own guards. The game may
 				// have reused the packet since: the handler below would read and check whatever is there now
@@ -807,7 +878,9 @@ void DrawForker::RunJob(Worker& worker) {
 					m_feed->Release(fed);
 				}
 				capture.Rollback(mark);
-				m_stop_reason = m_lane.bail != nullptr ? std::exchange(m_lane.bail, nullptr) : "given up";
+				m_stop_reason = m_lane.bail != nullptr ? std::exchange(m_lane.bail, nullptr)
+				                : old_tables           ? "card-written vertex table"
+				                                       : "given up";
 				break;
 			}
 			try {
@@ -823,11 +896,13 @@ void DrawForker::RunJob(Worker& worker) {
 			if (m_lane.bail != nullptr) {
 				capture.Rollback(mark);
 				m_lane.draw_counts.Rollback(count_mark);
+				m_lane.old_tables.Rollback(old_mark);
 				m_stop_reason = m_lane.bail;
 				m_lane.bail   = nullptr;
 				break;
 			}
 			m_draws_done++;
+			m_lane.old_tables.Drawn();
 			// (A draw given up above has left its note behind: the part ends before it.)
 			worker.noted_end = LastWork::Position();
 		}

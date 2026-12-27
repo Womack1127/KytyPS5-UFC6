@@ -11,6 +11,9 @@
 #include "common/switches.h"
 #include "graphics/guest_gpu/pm4.h"
 #include "graphics/host_gpu/renderer/forkJoin.h"
+#ifdef FORK_HOOKS_OWN_DRAWS
+#include "graphics/shader/shaderBindings.h"
+#endif
 
 #include <algorithm>
 #include <array>
@@ -53,6 +56,9 @@ std::string format(const char*, T&&...) {
 }
 } // namespace fmt
 
+#ifdef FORK_HOOKS_OWN_MEMORY
+#include FORK_HOOKS_OWN_MEMORY // A test's own guest memory (BufferCache and the functions of kernel/memory.h).
+#else
 namespace Libs::LibKernel::Memory {
 inline uint64_t          BackingWriteGeneration() { return 0; }
 inline std::atomic<bool> g_readable {true};
@@ -63,7 +69,9 @@ inline bool              TryReadBacking(uint64_t address, void* data, size_t siz
 	std::memcpy(data, reinterpret_cast<const void*>(address), size);
 	return true;
 }
+inline bool TryReadUnbacked(uint64_t, void*, size_t) { return false; }
 } // namespace Libs::LibKernel::Memory
+#endif
 
 namespace Libs::Graphics::ShaderRecompiler::IR {
 struct ResourcePlan {
@@ -75,12 +83,16 @@ inline thread_local uint32_t t_resource_scratch_slot = 0;
 namespace Libs::Graphics {
 
 namespace HW {
-struct VertexShaderInfo {};
+struct VertexShaderInfo {
+	std::array<uint32_t, 4> user {}; // Its user registers.
+};
 struct PixelShaderInfo {};
+struct ShaderRegisters {};
 struct ComputeShaderInfo {};
 struct Context {
 	std::array<uint32_t, 8> reg {};
 	void                    CopyRenderStateFrom(const Context& other) { *this = other; }
+	ShaderRegisters         GetShaderRegisters() const { return {}; }
 };
 struct Shader {
 	std::array<uint32_t, 8> reg {};
@@ -91,6 +103,9 @@ struct Shader {
 };
 struct UserConfig {
 	uint32_t value = 0;
+#ifdef FORK_HOOKS_OWN_DRAWS
+	Prospero::PrimitiveType GetPrimType() const { return Prospero::PrimitiveType::kTriList; }
+#endif
 };
 enum class UserSgprType { Unknown, Vsharp, Region };
 inline thread_local uint64_t g_context_register_writes = 0;
@@ -119,9 +134,15 @@ inline bool                      On() { return false; }
 inline void                      Add(Id, uint64_t = 1) {}
 } // namespace HitStats
 struct DrawPhaseTimer {
+	enum Phase { InputsCheck, VertexParams, PixelParams };
+	struct ProbeScope {
+		ProbeScope(DrawPhaseTimer&, Phase) {}
+	};
+	void            Mark(Phase) {}
 	static uint64_t Hash() { return 0; }
 	static uint64_t Now() { return 0; }
 };
+inline DrawPhaseTimer g_draw_phases;
 struct Pm4OpTimer {
 	enum Outcome : uint8_t { Drawn };
 	std::array<uint64_t, 256>               ticks {}, counts {};
@@ -144,10 +165,14 @@ inline void                  ReserveCoreForCurrentThread(const char*, const char
 inline thread_local uint32_t t_image_lane = 0;
 struct RenderExecutor;
 inline thread_local RenderExecutor* t_fork_executor = nullptr;
+#ifdef FORK_HOOKS_OWN_DRAWS
+#include FORK_HOOKS_OWN_DRAWS // A test's own preparation of draws (SpeculatedDraw, PipelineCache).
+#else
 struct SpeculatedDraw {
 	uint64_t backing_writes = 0, read_epoch = 0, read_after = 0;
 	bool     reads_current = false, global_reads_current = false;
 };
+#endif
 inline thread_local SpeculatedDraw* t_speculated_draw = nullptr;
 
 enum class DrawOffsetSource : uint8_t { DrawState, IndirectArgs };
@@ -266,23 +291,41 @@ struct Shared { // What draws read.
 	std::array<uint64_t, 64> value {};
 	uint64_t                 other = 0;
 };
+#ifndef FORK_HOOKS_OWN_MEMORY
 struct BufferCache {
 	uint64_t BufferSetGeneration() const { return 0; }
 	uint64_t GpuDirtyGeneration() const { return 0; }
+	enum class NewestBytes { InMemory, OnHeldPage, OnTheCard };
+	NewestBytes FindNewestBytesForked(uint64_t, uint64_t) const { return NewestBytes::InMemory; }
+	NewestBytes LookAtTable(OldTables::Kind, OldTables::Lane*, std::span<const OldTables::Read>) const { return NewestBytes::InMemory; }
+	void        KeepOldTable(const OldTables::Use&, OldTables::Lane*) const {}
+	void        CommitOldTables(OldTables::Lane&, bool) {}
+	OldTables&  GetOldTables() const {
+        static OldTables tables;
+        return tables;
+	}
 	void     ApplyForkTouches(const std::vector<const void*>&) {}
 };
+#endif
 struct TextureCache {
 	uint64_t ImageSetGeneration() const { return 0; }
 	uint64_t GpuModifiedGeneration() const { return 0; }
+	bool     IsRegionGpuModified(uint64_t, uint64_t) const { return false; }
+	bool     HasPendingDownload(uint64_t, uint64_t) const { return false; }
 	void     MarkImagesAccessed(const std::vector<Common::SlotId>&) {}
 };
+#ifndef FORK_HOOKS_OWN_DRAWS
 struct PipelineCache {
 	bool SpeculateGraphicsPrograms(HW::Context&, HW::Shader&, HW::UserConfig&, const BufferCache&, SpeculatedDraw&) {
 		return true;
 	}
+	static bool VertexTableCheck() { return false; }
+	static bool HasOldVertexTables(const SpeculatedDraw&) { return false; }
 	uint64_t GraphicsPipelinesCreated() const { return 0; }
 	uint64_t ComputePipelinesCreated() const { return 0; }
 };
+#endif
+inline uint64_t g_bda_epoch = 0;
 class RenderContext {
 public:
 	Shared                        shared;
@@ -301,12 +344,15 @@ public:
 	PipelineCache&                GetPipelineCache() { return pipelines; }
 	RenderExecutor&               GetForkExecutor(uint32_t i) { return fork[i]; }
 	RenderExecutor&               GetRenderExecutor() { return t_fork_executor != nullptr ? *t_fork_executor : executor; }
-	uint64_t                      CurrentBdaEpoch() const { return 0; }
+	uint64_t                      CurrentBdaEpoch() const { return g_bda_epoch; }
 	void                          OrMipStats(uint32_t, uint64_t, uint64_t) {}
 	void                          NoteForkUsedBda() {}
 };
 
 class CommandProcessor;
+#ifdef FORK_HOOKS_OWN_SPECULATOR
+#include FORK_HOOKS_OWN_SPECULATOR // A test's own DrawSpeculator.
+#else
 // Only the numbering of the GPU thread's draws: `number` is the place each packet has in the stream, as the look-ahead
 // walk counts them, and a draw that takes another one's place stops the test.
 class DrawSpeculator {
@@ -331,6 +377,7 @@ public:
 	uint64_t                            next = 0;
 	std::map<const uint32_t*, uint64_t> number;
 };
+#endif
 struct Pm4Execution {
 	std::vector<DrawSpeculator::Cursor> m_buffer_stack;
 	std::span<const uint32_t>           m_next_buffer;
@@ -409,9 +456,10 @@ public:
 	uint64_t                        m_chains_broken = 0; // Counts ACQUIRE_MEM packets and harmless events.
 	uint64_t                        m_synthetic_occlusion_counter = 0;
 };
+inline thread_local bool t_look_ahead = false; // A thread that prepares draws ahead (neither the GPU thread nor a worker).
 class GuestGpu {
 public:
-	static bool IsGpuThread() { return t_fork == nullptr; }
+	static bool IsGpuThread() { return t_fork == nullptr && !t_look_ahead; }
 	void        ProcessCommands();
 	std::atomic<uint32_t>          m_pending_commands {0};
 	RenderContext*                 context = nullptr;

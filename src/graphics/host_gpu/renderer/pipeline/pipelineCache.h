@@ -275,6 +275,17 @@ public:
 	bool SpeculateGraphicsPrograms(const HW::Context& ctx, const HW::Shader& sh,
 	                               const HW::UserConfig& user_config, const BufferCache& buffers,
 	                               SpeculatedDraw& draw);
+	// KYTY_FORK_VERTEX_CHECK=1 (off by default). A draw prepared ahead can hold vertex tables (attributes; buffer
+	// addresses, strides, counts) read without the bytes the card wrote. On: a fork worker stops at such a draw, and the
+	// GPU thread makes it. Without the switch the worker makes the draw from the old bytes, as before, and the log's
+	// "old-bytes:" line says how often that changed a draw; with 0 nobody asks.
+	[[nodiscard]] static bool VertexTableCheck() noexcept;
+	// KYTY_AHEAD_VERTEX_CHECK=1 (off by default), the same for the GPU thread and its own look-ahead: it reads such tables
+	// again when it gets to the draw, and waits for the card if it must (with the render lock held, as for any draw that is
+	// not prepared ahead).
+	[[nodiscard]] static bool OwnVertexTableCheck() noexcept;
+	// Fork worker: whether the draw's vertex tables were read without bytes that the card had written.
+	[[nodiscard]] static bool HasOldVertexTables(const SpeculatedDraw& draw);
 	// The same for a dispatch's compute stage (`groups`: DISPATCH_DIRECT's x, y, z, or null for
 	// DISPATCH_INDIRECT; `mode`: the initiator), into draw.stages[SpeculatedDraw::Vertex] (see
 	// SpeculateDispatchesEnabled).

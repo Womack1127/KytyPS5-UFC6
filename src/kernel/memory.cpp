@@ -1089,6 +1089,14 @@ bool TryReadBacking(uint64_t vaddr, void* data, uint64_t size) {
 	       g_guest_address_space->TryReadBacking(vaddr, data, size);
 }
 
+bool TryReadUnbacked(uint64_t vaddr, void* data, uint64_t size) {
+	if (g_guest_address_space == nullptr || !g_guest_address_space->TryIsPrivate(vaddr, size)) {
+		return false;
+	}
+	std::memcpy(data, reinterpret_cast<const void*>(vaddr), size);
+	return true;
+}
+
 // Reads the backing only when no byte of the range is GPU-written (and not on another thread):
 // shader specialization reads never wait for a GPU readback.
 bool TryReadGpuCleanBacking(uint64_t vaddr, void* data, uint64_t size) {
@@ -1188,7 +1196,8 @@ void ReadGuestOnGpuThread(uint64_t vaddr, void* data, uint64_t size) {
 	// the walk stood still for that long (several times a frame in ASTRO BOT's Sky Garden, each
 	// time losing its lead, so that the GPU thread prepared one draw in ten itself) and the
 	// readback was forced early. The GPU thread repeats these reads before it adopts a prepared
-	// draw, so stale backing bytes only cost that draw's adoption.
+	// draw, so stale backing bytes only cost that draw's adoption. (Not always: see
+	// PipelineCache::VertexTableCheck, for which t_read_held_page is.)
 	// KYTY_SPEC_BACKING_READS=0 reads the guest address as before.
 	if (size != 0 && g_gpu_resources != nullptr && !Graphics::GuestGpu::IsGpuThread()) {
 		static const bool enabled = [] {
@@ -1199,6 +1208,7 @@ void ReadGuestOnGpuThread(uint64_t vaddr, void* data, uint64_t size) {
 		if (enabled &&
 		    (buffers.IsPageGpuDirtyHint(vaddr) || buffers.IsPageGpuDirtyHint(vaddr + size - 1)) &&
 		    TryReadBacking(vaddr, data, size)) {
+			t_read_held_page = true;
 			return;
 		}
 	}

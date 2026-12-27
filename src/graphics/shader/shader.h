@@ -334,6 +334,7 @@ void ShaderMapUserData(uint64_t addr, const ShaderMappedData& data);
 
 // The guest reads a vertex stage's input preparation makes of its attribute and buffer tables (see
 // ShaderApplyAttribSemantics), recorded on a thread while t_vertex_table_reads points here.
+class BufferCache;
 struct VertexTableReads {
 	struct Read {
 		uint64_t address = 0;
@@ -342,12 +343,17 @@ struct VertexTableReads {
 	};
 	uint32_t                                                        count    = 0;
 	bool                                                            complete = true; // All fit.
+	// All fit, but they were read ahead while the card held a page of them, in this cache: bytes it wrote may be missing.
+	const BufferCache*                                              held_by  = nullptr;
 	std::array<Read, 2>                                             reads;
 	std::array<uint32_t, 256 + 4 * ShaderVertexInputInfo::RES_MAX> words;
 };
 inline thread_local VertexTableReads* t_vertex_table_reads = nullptr;
 // GPU thread: whether each recorded read, made again, gives the same words.
 [[nodiscard]] bool VertexTableReadsUnchanged(const VertexTableReads& reads);
+// The same whether or not they are complete, and for tables with `held_by` (pipelineCache.cpp).
+[[nodiscard]] bool VertexTablesReadAgain(const VertexTableReads& reads);
+[[nodiscard]] bool HeldVertexTablesUnchanged(const VertexTableReads& reads);
 
 // Copies the parts of a prepared vertex stage input that are read: the fields, and the resource and
 // buffer entries up to their counts. `target` may be unconstructed.
