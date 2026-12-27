@@ -12,6 +12,7 @@
 #include "graphics/host_gpu/graphicContext.h"
 #include "graphics/host_gpu/renderer/cache/bufferCache.h"
 #include "graphics/host_gpu/renderer/drainStats.h"
+#include "graphics/host_gpu/renderer/gtWhere.h"
 #include "graphics/host_gpu/renderer/render.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
 #include "graphics/presentation/videoOut.h"
@@ -182,7 +183,10 @@ uint64_t PrepareVideoOutFlip(CommandBuffer& buffer, int handle, int index, int f
 		// timeline that is idle time of Thread_Gpu, not command-processor work (a vblank-capped
 		// frame otherwise looked fully CP-busy).
 		const uint64_t idle_begin = DrainStats::TimelineActive() ? DrainStats::TimelineNow() : 0;
-		video_out.WaitForSubmitSlot(handle);
+		{
+			const GtWhere::Scope place(GtWhere::Cap); // The screen is the limit.
+			video_out.WaitForSubmitSlot(handle);
+		}
 		if (idle_begin != 0) {
 			std::printf("tl idle %" PRIu64 " %" PRIu64 "\n", idle_begin, DrainStats::TimelineNow());
 		}

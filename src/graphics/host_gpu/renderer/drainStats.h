@@ -5,6 +5,8 @@
 #ifndef EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_DRAINSTATS_H_
 #define EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_DRAINSTATS_H_
 
+#include "graphics/host_gpu/renderer/gtWhere.h"
+
 #include <array>
 #include <atomic>
 #include <chrono>
@@ -459,10 +461,18 @@ private:
 	bool     m_enabled;
 };
 
+// KYTY_GT_WHERE: where the GPU thread is in a timed wait. Two kinds of these timers are around work, not a wait.
+[[nodiscard]] constexpr GtWhere::Kind WaitPlace(Kind kind) noexcept {
+	return kind == Kind::GpuThreadIdle || kind == Kind::BlockedPoll ? GtWhere::Idle
+	       : kind == Kind::Lookahead                                ? GtWhere::LookUp
+	       : kind == Kind::Submit                                   ? GtWhere::Record
+	                                                                : GtWhere::Card;
+}
+
 // Times one blocking wait. Construct it only on the path that actually blocks.
 class WaitTimer final {
 public:
-	explicit WaitTimer(Kind kind) noexcept: m_kind(kind), m_enabled(Enabled()) {
+	explicit WaitTimer(Kind kind) noexcept: m_place(WaitPlace(kind)), m_kind(kind), m_enabled(Enabled()) {
 		if (m_enabled) {
 			m_start = std::chrono::steady_clock::now();
 			m_outer = OpenWait(m_kind, t_reason, SteadyTime(m_start));
@@ -489,6 +499,7 @@ public:
 	WaitTimer& operator=(const WaitTimer&) = delete;
 
 private:
+	GtWhere::Scope                        m_place;
 	std::chrono::steady_clock::time_point m_start {};
 	uint64_t                              m_outer = NoOpenWait;
 	Kind                                  m_kind;

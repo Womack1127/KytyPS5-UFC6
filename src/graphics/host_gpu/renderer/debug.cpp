@@ -645,8 +645,19 @@ uint64_t DrawPhaseTimer::Hash() {
 	return hash;
 }
 
+uint8_t DrawPhaseTimer::Wanted() {
+	static const auto wanted = static_cast<uint8_t>((Hash() != 0 ? Timed : 0) | (GtWhere::On() ? Placed : 0));
+	return wanted;
+}
+
 uint64_t DrawPhaseTimer::Now() {
 	return __rdtsc();
+}
+
+uint64_t DrawPhaseTimer::NowBehind(GtWhere::Kind place) {
+	const auto& timer = g_draw_phases;
+	GtWhere::Mark(place);
+	return timer.active ? Now() : timer.last;
 }
 
 // KYTY_DEBUG_FULL_BARRIERS_FILE=<path> turns them on only while that file exists (checked twice a
@@ -1451,6 +1462,10 @@ static void PrintBindStats(double seconds, double to_us) {
 }
 
 void DrawPhaseTimer::End(uint64_t pixel_hash) {
+	if (marks == 0) {
+		return;
+	}
+	marks = 0;
 	if (!active) {
 		return;
 	}

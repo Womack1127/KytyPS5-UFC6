@@ -25,6 +25,7 @@
 #include "graphics/host_gpu/renderer/antiLag.h"
 #include "graphics/host_gpu/renderer/dlssg.h"
 #include "graphics/host_gpu/renderer/frameGen.h"
+#include "graphics/host_gpu/renderer/gtWhere.h"
 #include "graphics/host_gpu/renderer/masterSemaphore.h"
 #include "graphics/host_gpu/renderer/render.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
@@ -1990,6 +1991,7 @@ Presenter::Frame& Presenter::PrepareFrame(CommandBuffer& buffer, const ImageInfo
 	// (Counted while it waits and holds: KYTY_FORK_DRAWS opens no window meanwhile.)
 	const RenderLockWaiter render_lock_waiter;
 	Common::LockGuard render_lock(m_impl->renderer.GetMutex());
+	const GtWhere::RenderLockTaken render_lock_taken;
 	auto&             image = m_impl->ResolveSurface(info);
 	if (image.backing.format == vk::Format::eUndefined) {
 		EXIT("unsupported presentation source, image=%p\n", static_cast<const void*>(&image));
@@ -2011,6 +2013,7 @@ Presenter::Frame& Presenter::PrepareBlankFrame(uint32_t width, uint32_t height, 
 	// (Counted while it waits and holds: KYTY_FORK_DRAWS opens no window meanwhile.)
 	const RenderLockWaiter render_lock_waiter;
 	Common::LockGuard render_lock(m_impl->renderer.GetMutex());
+	const GtWhere::RenderLockTaken render_lock_taken;
 	frame->Configure(m_impl->window.graphic_ctx, {width, height}, format);
 	vk::ClearColorValue clear {};
 	clear.float32[3] = opaque ? 1.0f : 0.0f;
@@ -2149,6 +2152,7 @@ void Presenter::Impl::Present(bool new_frame) {
 			// (Counted while it waits and holds: KYTY_FORK_DRAWS opens no window meanwhile.)
 			const RenderLockWaiter render_lock_waiter;
 			Common::LockGuard render_lock(renderer.GetMutex());
+			const GtWhere::RenderLockTaken render_lock_taken;
 			auto&             command = present_scheduler.BeginCommand();
 			const bool        draw_system_overlay =
 			    (overlay_visual.active || PerformanceOverlayEnabled() || DebugMenuOpen() || MenuButtonVisible()) &&

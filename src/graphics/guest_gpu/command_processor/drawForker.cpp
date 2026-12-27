@@ -14,6 +14,7 @@
 #include "graphics/host_gpu/renderer/cache/bufferCache.h"
 #include "graphics/host_gpu/renderer/cache/textureCache.h"
 #include "graphics/host_gpu/renderer/commandScheduler.h"
+#include "graphics/host_gpu/renderer/gtWhere.h"
 #include "graphics/host_gpu/renderer/lastWork.h"
 #include "graphics/host_gpu/renderer/hitchLine.h"
 #include "graphics/host_gpu/renderer/hudDrawCounts.h"
@@ -265,6 +266,7 @@ uint32_t DrawForker::MaybeFork(CommandProcessor& processor, std::span<const uint
 		NoteSkip(std::exchange(t_fork_first_note, nullptr));
 		return offset;
 	}
+	const GtWhere::Scope place(GtWhere::Fork);
 	const auto run = Scan(commands, offset);
 	m_scanned_data = commands.data();
 	m_scanned_end  = run.end;
@@ -350,6 +352,7 @@ uint32_t DrawForker::MaybeFork(CommandProcessor& processor, std::span<const uint
 	shadow.m_submit_id                    = processor.m_submit_id;
 
 	(void)scheduler.PrepareForkCommand(i, shadow.m_ctx, shadow.m_ucfg, shadow.m_sh_ctx);
+	worker.lane.gt_tables.Begin(g_gt_stops);
 	m_renderer.GetForkExecutor(i).TakeStreamState(m_renderer.GetRenderExecutor());
 	if (!(from_lane && i == m_tail_lane)) {
 		// (After a draw on the lane, the lane's own memos are the newer ones.)
@@ -415,6 +418,7 @@ std::array<uint64_t, 5> DrawForker::Stamps() const {
 
 bool DrawForker::WaitWorkers(ForkWorkerGate::Wait mode) {
 	using Outcome = ForkWorkerGate::Outcome;
+	const GtWhere::Scope place(GtWhere::Workers);
 	bool finished = true;
 	for (uint32_t i = 0; i < m_posted; i++) {
 		auto& worker   = m_workers[i];
@@ -545,6 +549,7 @@ uint32_t DrawForker::JoinWindow(CommandProcessor& processor, std::span<const uin
 	lane_end     = 0;
 	auto& window = m_window;
 	EXIT_IF(!window.open);
+	const GtWhere::Scope place(GtWhere::Fork);
 	const auto wait_start = std::chrono::steady_clock::now();
 	if (!window.quiesced) {
 		(void)WaitWorkers(ForkWorkerGate::Wait::Join);
@@ -604,6 +609,7 @@ void DrawForker::Discard(Worker& worker) {
 	lane.used_bda     = false;
 	lane.draw_counts.Clear(); // The graphics thread does these draws, and counts them then.
 	lane.old_tables.Clear();  // It reads their tables itself, too.
+	lane.gt_tables.Clear();
 	m_stats.discarded_draws += worker.draws_done;
 }
 
@@ -652,6 +658,20 @@ uint32_t DrawForker::Finish(CommandProcessor& processor, uint32_t run_end, uint3
 	}
 	for (uint32_t w = 0; w <= last; w++) {
 		m_renderer.GetBufferCache().CommitOldTables(m_workers[w].lane.old_tables, w == last);
+	}
+	if (GtWhere::t_on) [[unlikely]] {
+		// KYTY_GT_WHERE: the workers' draws are items like all others, and their tables tables.
+		const auto& buffers = m_renderer.GetBufferCache();
+		uint64_t    begun   = 0;
+		for (uint32_t w = 0; w <= last; w++) {
+			g_gt_stops.Commit(m_workers[w].lane.gt_tables, begun, [&buffers](auto table, uint64_t address, uint64_t bytes, uint64_t item) {
+				buffers.LookForStop(table, address, bytes, item);
+			});
+			begun += m_workers[w].draws_done;
+		}
+		if (g_gt_stops.Due(begun)) {
+			g_gt_stops.Items(buffers.GetWriteLog(), begun);
+		}
 	}
 	m_tail_lane                 = last;
 	auto&             shadow    = *m_workers[last].shadow;
@@ -802,6 +822,11 @@ void DrawForker::RunJob(Worker& worker) {
 				thread_local std::vector<uint32_t> pairs;
 				pairs.resize(size_t {count} * 2u);
 				const auto bytes = pairs.size() * sizeof(uint32_t);
+				// (In front of the worker's own part the GPU thread reads these tables, and counts them.)
+				const auto gt_place = m_lane.gt_tables.Here();
+				if (m_lane.gt_tables.On() && skip_draws == 0) [[unlikely]] {
+					m_lane.gt_tables.Note(GtStops::Registers, address, bytes, m_draws_done);
+				}
 				using Newest     = BufferCache::NewestBytes;
 				auto       newest = Newest::InMemory;
 				OldTables::Use use {.kind = OldTables::Registers, .space = SpaceOf(opcode), .words = pairs.data(),
@@ -814,6 +839,7 @@ void DrawForker::RunJob(Worker& worker) {
 				}
 				if (newest == Newest::OnTheCard && TableCheck()) {
 					m_stop_reason = skip_draws != 0 ? "card-written table before its part" : "card-written table";
+					m_lane.gt_tables.Rollback(gt_place); // (The GPU thread reads it.)
 					break;
 				}
 				bool read = address != 0 && LibKernel::Memory::TryReadBacking(address, pairs.data(), bytes);
@@ -826,6 +852,7 @@ void DrawForker::RunJob(Worker& worker) {
 					m_stop_reason = m_lane.bail != nullptr ? std::exchange(m_lane.bail, nullptr)
 					                : skip_draws != 0      ? "register table before its part"
 					                                       : "register table";
+					m_lane.gt_tables.Rollback(gt_place);
 					break;
 				}
 				m_lane.old_tables.Overwritten(use.space, pairs);
@@ -847,6 +874,7 @@ void DrawForker::RunJob(Worker& worker) {
 			const auto mark       = capture.Mark();
 			const auto count_mark = m_lane.draw_counts.Here();
 			const auto old_mark   = m_lane.old_tables.Here();
+			const auto gt_mark    = m_lane.gt_tables.Here();
 			if (m_feed != nullptr && !feeding) {
 				// The feed walks from this draw to the end of the job, on the registers as they are here.
 				const std::array<DrawSpeculator::Cursor, 1> stack {{{job.commands.first(job.end), offset}}};
@@ -895,6 +923,16 @@ void DrawForker::RunJob(Worker& worker) {
 				                                       : "given up";
 				break;
 			}
+			if (m_lane.gt_tables.On()) [[unlikely]] {
+				const auto& read = t_speculated_draw->prepared.vertex_tables;
+				for (uint32_t i = 0; i < read.count; i++) {
+					m_lane.gt_tables.Note(GtStops::Vertices, read.reads[i].address, read.reads[i].dwords * sizeof(uint32_t), m_draws_done);
+				}
+				const auto& shader = t_speculated_draw->read_set;
+				for (uint32_t i = 0; i < shader.count; i++) {
+					m_lane.gt_tables.Note(GtStops::Shaders, shader.ranges[i].address, shader.ranges[i].size, m_draws_done);
+				}
+			}
 			try {
 				const auto handled = g_cp_op_func[opcode](shadow, header, packet + 1, remaining, total) + 1;
 				EXIT_IF(handled != kind.dw);
@@ -909,6 +947,7 @@ void DrawForker::RunJob(Worker& worker) {
 				capture.Rollback(mark);
 				m_lane.draw_counts.Rollback(count_mark);
 				m_lane.old_tables.Rollback(old_mark);
+				m_lane.gt_tables.Rollback(gt_mark);
 				m_stop_reason = m_lane.bail;
 				m_lane.bail   = nullptr;
 				break;

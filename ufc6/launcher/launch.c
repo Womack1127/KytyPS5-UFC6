@@ -1572,6 +1572,28 @@ static DWORD WINAPI Watch(void *arg)
 
 static void Env(const wchar_t *name, const wchar_t *value) { SetEnvironmentVariableW(name, value); }
 
+/* Test versions tell in the log where the main graphics thread's time goes ("gt-where:" and "gt-stops:", engine gtWhere.h), so
+   that every tester's log has it. A release does not: it costs that thread a little. launcher-env.txt can set it either way. */
+static void EnvGtWhere(const wchar_t *version) { Env(L"KYTY_GT_WHERE", LaunchVerTest(version) ? L"1" : NULL); }
+
+/* A file of KYTY_NAME=value lines (# = comment, empty value = unset). */
+static void EnvFile(const wchar_t *path)
+{
+    FILE *ef = _wfopen(path, L"rt");
+    if (!ef) return;
+    char line[512];
+    while (fgets(line, sizeof line, ef)) {
+        line[strcspn(line, "\r\n")] = 0;
+        char *eq = strchr(line, '=');
+        if (!eq || line[0] == '#') continue;
+        *eq = 0;
+        wchar_t wn[128], wv[384];
+        if (!MultiByteToWideChar(CP_UTF8, 0, line, -1, wn, 128) || !MultiByteToWideChar(CP_UTF8, 0, eq + 1, -1, wv, 384)) continue;
+        Env(wn, wv[0] ? wv : NULL);
+    }
+    fclose(ef);
+}
+
 static BOOL Spawn(wchar_t *cmd, const wchar_t *workDir, HANDLE out, DWORD flags, HANDLE *proc)
 {
     STARTUPINFOW si; PROCESS_INFORMATION pi; ZeroMemory(&si, sizeof si); si.cb = sizeof si;
@@ -1826,6 +1848,7 @@ int LaunchStart(const int *v, const LaunchConfig *cfg, wchar_t *msg, int n)
        (34.8 / 36.7 against 41.7 / 40.4 fps). */
     Env(L"KYTY_DEBUG_GPU_CHECKPOINTS", checkpoints ? L"1" : NULL);
 
+    EnvGtWhere(BRAND_VERSION);
     /* Test versions only: Windows is asked not to save power on the game (src/common/windowsSchedule.h). Nobody has seen
        Windows' answer yet; the log's "windows-sched:" line brings it. KYTY_WIN_POWER=0 in launcher-env.txt turns it off. */
     Env(L"KYTY_WIN_POWER", LaunchVerTest(g_ownVer) ? L"1" : NULL);
@@ -1834,20 +1857,7 @@ int LaunchStart(const int *v, const LaunchConfig *cfg, wchar_t *msg, int n)
        empty value = unset), applied after everything above. */
     wchar_t envFile[MAX_PATH];
     JoinPath(envFile, MAX_PATH, cfg->runDir, L"launcher-env.txt");
-    FILE *ef = _wfopen(envFile, L"rt");
-    if (ef) {
-        char line[512];
-        while (fgets(line, sizeof line, ef)) {
-            line[strcspn(line, "\r\n")] = 0;
-            char *eq = strchr(line, '=');
-            if (!eq || line[0] == '#') continue;
-            *eq = 0;
-            wchar_t wn[128], wv[384];
-            if (!MultiByteToWideChar(CP_UTF8, 0, line, -1, wn, 128) || !MultiByteToWideChar(CP_UTF8, 0, eq + 1, -1, wv, 384)) continue;
-            Env(wn, wv[0] ? wv : NULL);
-        }
-        fclose(ef);
-    }
+    EnvFile(envFile);
 
     if (g_dryStart) return 0;
 
@@ -1927,10 +1937,11 @@ void LaunchOpenLastLog(void)
 /* ---------------------------------------------------------------- problem report */
 /* A line of the play log that says nothing about why the game ended: empty, one of the two fixed lines, the counts
    behind a "hitch:" line (the long frames have a field of their own in the form, see LaunchWorstHitches), or one of the
-   lines that come every few seconds with a measurement (they would push out what stands before them). */
+   lines that come every few seconds with a measurement (they would push out what stands before them, also behind a freeze:
+   "gt-where:" and "gt-stops:" come every 30 seconds, see EnvGtWhere). */
 static int LogLineIdle(const char *l, int n)
 {
-    static const char *const DROP[] = { "Please send this report", "--- Build ---", "hitch-detail: ", "latency: ", "latency-order: ", "card-memory: " };
+    static const char *const DROP[] = { "Please send this report", "--- Build ---", "hitch-detail: ", "latency: ", "latency-order: ", "card-memory: ", "gt-where:", "gt-stops:" };
     int blank = 1;
     for (int i = 0; i < n && blank; i++) blank = isspace((unsigned char)l[i]) != 0;
     if (blank) return 1;
@@ -3980,6 +3991,41 @@ int LaunchSelfTest(void)
                                                 L"v1.3.5-test3" };
             for (int i = 0; i < 9; i++) for (int j = 0; j < 9; j++) if (LaunchVerNewer(V[i], V[j]) != (i < j)) return 9066;
             if (LaunchVerNewer(L"v1.3.6", L"v1.3.6-AMD") || LaunchVerNewer(L"v1.3.6-AMD", L"v1.3.6")) return 9066;
+        }
+        {   /* test versions say where the main graphics thread's time goes, a release does not, and launcher-env.txt has the last word */
+            static const wchar_t *const ON_[] = { L"v1.3.7-test5", L"v1.3.7-test6-AMD", L"v2.0-test1" }, *const OFF_[] = { L"v1.3.7", L"v1.3.7-AMD", L"v1.4", L"" };
+            wchar_t w[MAX_PATH], envPath[MAX_PATH], was[32]; DWORD had = GetEnvironmentVariableW(L"KYTY_GT_WHERE", was, 32);
+            for (int i = 0; i < 3; i++) { EnvGtWhere(ON_[i]); if (GetEnvironmentVariableW(L"KYTY_GT_WHERE", w, 32) != 1 || w[0] != L'1') return 9190; }
+            for (int i = 0; i < 4; i++) { Env(L"KYTY_GT_WHERE", L"1"); EnvGtWhere(OFF_[i]); if (GetEnvironmentVariableW(L"KYTY_GT_WHERE", w, 32)) return 9191; }
+            EnvGtWhere(BRAND_VERSION);                                                    /* this very launcher */
+            if ((GetEnvironmentVariableW(L"KYTY_GT_WHERE", w, 32) != 0) != (wcsstr(BRAND_VERSION, L"-test") != NULL)) return 9192;
+            GetTempPathW(MAX_PATH, w); JoinPath(envPath, MAX_PATH, w, L"_ufc6-selftest-env.txt");
+            static const struct { const char *text; const wchar_t *version, *want; } FILES[] = {
+                { "KYTY_GT_WHERE=0\r\n", L"v1.3.7-test5", L"0" }, { "# x\nKYTY_GT_WHERE=\n", L"v1.3.7-test5", L"" }, { "#KYTY_GT_WHERE=0\n", L"v1.3.7-test5", L"1" },
+                { "KYTY_GT_WHERE=1", L"v1.3.7", L"1" }, { "KYTY_GT_WHERE=2\n", L"v1.3.7-test5", L"2" }, { "KYTY_GT_WHERE\n", L"v1.3.7", L"" } };
+            for (int i = 0; i < 6; i++) {
+                FILE *f = _wfopen(envPath, L"wb"); if (!f) return 9193;
+                fputs(FILES[i].text, f); fclose(f);
+                EnvGtWhere(FILES[i].version); EnvFile(envPath);
+                w[0] = 0; GetEnvironmentVariableW(L"KYTY_GT_WHERE", w, 32); if (wcscmp(w, FILES[i].want)) return 9194;
+            }
+            DeleteFileW(envPath); EnvGtWhere(L"v1.3.7-test5"); EnvFile(envPath);           /* no file: the rule stands */
+            if (GetEnvironmentVariableW(L"KYTY_GT_WHERE", w, 32) != 1 || w[0] != L'1') return 9195;
+            Env(L"KYTY_GT_WHERE", had ? was : NULL);
+        }
+        {   /* the numbers of test versions stay out of the issue form: behind a freeze it holds the freeze and the stacks, as without them */
+            static const char GT[] = "gt-where: first=31.7 wait=4.2 cpu=93 | regs=5.5 tests=2.0 find=6.9 start=4.4 cache=41 record=5.1 events=2.6 fork=1.7 | idle=0.3 card=2.0 "
+                "upload=0.9 join=0.9 cap=0.0 other=0.1 | draws=3884 disp=820 fps=57 looks=2914\r\ngt-stops: stops=212 | regs=8901 stops=12 queue=12/340 card=3.0/77 | vertex=7600 "
+                "stops=3.1 queue=3.1/20 card=0.0/5.5 | shader=52000 stops=197 queue=190/2100 card=60/900 | writes=1640 by-address=1.2 looked=1.9\r\n";
+            static const char FREEZE[] = "freeze: no new frame for 12 s (a long loading screen does that, too)\r\nthread-stacks: no new frame\r\n  Thread_Gpu: MasterSemaphore::Wait < "
+                "CommandScheduler::Finish\r\n  Thread_Present: vkQueuePresentKHR\r\n", CRASH[] = "--- Error ---\r\nvkQueueSubmit failed\r\nstack: 0x1 0x2\r\n";
+            static char lg[8192]; char want[800], o[800];
+            for (int crash = 0; crash < 2; crash++) {
+                sprintf(lg, "GPU: a card\r\nfight: loading arena 14\r\n%s", crash ? CRASH : FREEZE); LaunchLogEnding(lg, want, sizeof want);
+                if (!strstr(want, "fight: loading arena 14\n") || !strstr(want, crash ? "stack: 0x1 0x2" : "freeze: no new frame for 12 s") || (!crash && !strstr(want, "  Thread_Present: vkQueuePresentKHR"))) return 9196;
+                sprintf(lg, "gt-where: on, a line every 30 seconds (KYTY_GT_WHERE)\r\nGPU: a card\r\n%sfight: loading arena 14\r\n%s%s%s%s%s", GT, GT, GT, crash ? CRASH : FREEZE, GT, GT);
+                LaunchLogEnding(lg, o, sizeof o); if (strcmp(o, want)) return 9197;
+            }
         }
         {   /* the causes in plain words */
             wchar_t w[240];

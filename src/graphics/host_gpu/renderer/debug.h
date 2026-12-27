@@ -5,6 +5,7 @@
 #ifndef EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_DEBUG_H_
 #define EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_DEBUG_H_
 
+#include "graphics/host_gpu/renderer/gtWhere.h"
 #include "graphics/host_gpu/vulkanCommon.h"
 
 #include <array>
@@ -287,11 +288,26 @@ struct DrawPhaseTimer {
 		uint64_t        m_start;
 	};
 	static uint64_t Hash();
+	// What the marks of a draw are for: phases are timed (Hash), or KYTY_GT_WHERE is on, or both. 0: nothing.
+	static constexpr uint8_t Timed = 1, Placed = 2;
+	static uint8_t           Wanted();
 	// The time stamp counter the phases are measured in.
 	static uint64_t Now();
+	// Behind a mark with a place: stores it, if the draw is to. The time, if phases are timed; else `last` again.
+	static uint64_t NowBehind(GtWhere::Kind place);
+	// KYTY_GT_WHERE: the kind of work behind a mark (GtWhere::Kinds: the same as in front of it). Few of them, since each is a
+	// store: Start, Tests, LookUp, Caches and Record for a draw, and Registers behind it (ProcessPm4).
+	static constexpr GtWhere::Kind PlaceBehind(Phase phase) {
+		return phase == Setup ? GtWhere::LookUp : phase == VertexProgram ? GtWhere::Caches : phase == Records ? GtWhere::Record : GtWhere::Kinds;
+	}
 	// auto_draw: a DRAW_INDEX_AUTO packet's draw, also accounted on its own line.
-	void            Begin(bool auto_draw = false) {
-		if (Hash() != 0) [[unlikely]] {
+	void Begin(bool auto_draw = false) {
+		if (const uint8_t wanted = Wanted(); wanted != 0) [[unlikely]] {
+			marks = wanted;
+			GtWhere::Mark(GtWhere::Start);
+			if ((wanted & Timed) == 0) {
+				return;
+			}
 			active    = true;
 			auto_kind = auto_draw;
 			depth_kind = false;
@@ -301,9 +317,19 @@ struct DrawPhaseTimer {
 		}
 	}
 	void Mark(Phase phase) {
-		if (active) [[unlikely]] {
-			const auto now = Now();
+		// One test, whichever it is: marks that store no place keep out of the way of KYTY_GT_WHERE. (NowBehind stores the place.
+		// The code behind the test is what it was, a call and two additions: the compiler then leaves the code around it as it is.)
+		if (PlaceBehind(phase) == GtWhere::Kinds ? active : marks != 0) [[unlikely]] {
+			const auto now = PlaceBehind(phase) == GtWhere::Kinds ? Now() : NowBehind(PlaceBehind(phase));
 			current[phase] += now - last;
+			last = now;
+		}
+	}
+	// Mark(charged) and then marks up to `last_one`, with nothing in between: one test for all of them.
+	void MarkThrough(Phase charged, Phase last_one) {
+		if (marks != 0) [[unlikely]] {
+			const auto now = NowBehind(PlaceBehind(last_one));
+			current[charged] += now - last;
 			last = now;
 		}
 	}
@@ -327,6 +353,7 @@ private:
 	bool                             active    = false;
 	bool                             auto_kind = false;
 	bool                             depth_kind = false;
+	uint8_t                          marks     = 0; // Wanted, between Begin and End.
 	uint64_t                         last      = 0;
 	std::array<uint64_t, Count>      current {};
 	std::array<uint64_t, ProbeCount> probes {};

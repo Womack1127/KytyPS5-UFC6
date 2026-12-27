@@ -8,6 +8,7 @@
 #include "common/logging/log.h"
 #include "common/profiler.h"
 #include "graphics/host_gpu/graphicContext.h"
+#include "graphics/host_gpu/renderer/gtWhere.h"
 
 #include <algorithm>
 #include <chrono>
@@ -80,6 +81,7 @@ PipelineLibraryCache::Found PipelineLibraryCache::Find(const std::string& key) {
 	auto& entry = iter->second;
 	if (entry.pending.valid()) {
 		KYTY_PROFILER_BLOCK("PipelineLibraryCache::WaitForPrefetch");
+		const GtWhere::Scope place(GtWhere::Compile);
 		entry.pipeline = entry.pending.get();
 		entry.pending  = {};
 		if (entry.pipeline == nullptr) {

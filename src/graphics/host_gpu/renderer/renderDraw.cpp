@@ -896,6 +896,11 @@ static bool DrawRepeatEnabled() {
 	static const bool enabled = KYTY_GETENV("KYTY_DEBUG_DRAW_REPEAT") != nullptr;
 	return enabled;
 }
+// Whether anybody wants to know that a draw is behind the caches' tests: it, or KYTY_GT_WHERE.
+static bool DrawTestsWatched() {
+	static const bool watched = DrawRepeatEnabled() || GtWhere::On();
+	return watched;
+}
 
 struct DrawRepeat {
 	static constexpr size_t Frames = 4;
@@ -949,6 +954,14 @@ static void NoteDrawRepeat(const HW::Shader& sh_ctx) {
 	state.shaders_only += state.shaders[last].contains(shader_key) ? 1 : 0;
 	state.keys[state.current].insert(key);
 	state.shaders[state.current].insert(shader_key);
+}
+
+// A draw is behind the caches' tests. (From the render lock to here they were asked; up to the program look-up only registers are.)
+static void NoteDrawTests(const HW::Shader& sh_ctx) {
+	GtWhere::Mark(GtWhere::Tests);
+	if (DrawRepeatEnabled()) {
+		NoteDrawRepeat(sh_ctx); // A lock and hash sets: for its own switch only, never for KYTY_GT_WHERE.
+	}
 }
 
 void DrawRepeatFlip() {
@@ -5916,9 +5929,7 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
 				}
 			}
 			const auto& rendering = payload.render_state;
-			g_draw_phases.Mark(DrawPhaseTimer::RenderTargets);
-			g_draw_phases.Mark(DrawPhaseTimer::Pipeline);
-			g_draw_phases.Mark(DrawPhaseTimer::Records);
+			g_draw_phases.MarkThrough(DrawPhaseTimer::RenderTargets, DrawPhaseTimer::Records);
 
 			// Pending shader write barriers (conservative end-rendering if any earlier write is pending).
 			if (!buffer.HasPendingShaderWrites()) {
@@ -7265,8 +7276,8 @@ void RenderExecutor::DrawIndex(uint64_t submit_id, CommandBuffer& buffer,
 		g_pm4_ops.outcome = Pm4OpTimer::NoShader;
 		return;
 	}
-	if (DrawRepeatEnabled()) [[unlikely]] {
-		NoteDrawRepeat(sh_ctx);
+	if (DrawTestsWatched()) [[unlikely]] {
+		NoteDrawTests(sh_ctx);
 	}
 
 	if (graphics_debug_dump_enabled()) {
@@ -7438,8 +7449,8 @@ void RenderExecutor::DrawAuto(uint64_t submit_id, CommandBuffer& buffer, const D
 		g_pm4_ops.outcome = Pm4OpTimer::NoShader;
 		return;
 	}
-	if (DrawRepeatEnabled()) [[unlikely]] {
-		NoteDrawRepeat(sh_ctx);
+	if (DrawTestsWatched()) [[unlikely]] {
+		NoteDrawTests(sh_ctx);
 	}
 
 	if (graphics_debug_dump_enabled()) {

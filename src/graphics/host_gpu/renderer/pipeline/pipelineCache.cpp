@@ -276,6 +276,30 @@ bool ReadShaderGuestBlockOnGpuThread(void*, uint64_t address, std::span<uint32_t
 	                                                             values.size_bytes());
 }
 
+// KYTY_GT_WHERE, for a draw or compute step that is looked at (GtStops): the readers above, with a look at each table.
+void GtLookAtShaderRead(uint64_t address, uint64_t bytes) {
+	if (address >= NullGuestRegionEnd && GuestRangeMapped(address, bytes) && t_gt_shader_reads->First(address, bytes)) {
+		t_gt_shader_reads->buffers->LookForStop(GtStops::Shaders, address, bytes, g_gt_stops.NextItem() - 1u);
+	}
+}
+void GtWatchShaderReads(ShaderRecompiler::IR::SrtRuntime& runtime) {
+	runtime.read_memory = [](void* data, uint64_t address, std::span<uint32_t> values) {
+		GtLookAtShaderRead(address, values.size_bytes());
+		return ReadShaderGuestMemoryOnGpuThread(data, address, values);
+	};
+	runtime.read_specialization_memory = [](void* data, uint64_t address, std::span<uint32_t> values) {
+		GtLookAtShaderRead(address, values.size_bytes());
+		return ReadShaderGuestMemory(data, address, values);
+	};
+	runtime.read_memory_block = [](void* data, uint64_t address, std::span<uint32_t> values) {
+		const bool read = ReadShaderGuestBlockOnGpuThread(data, address, values);
+		if (read) { // (Else its words are read one by one. A plain copy waits for nothing and changes nothing.)
+			GtLookAtShaderRead(address, values.size_bytes());
+		}
+		return read;
+	};
+}
+
 // The draw speculation thread's reader context: BufferCache for GPU-dirty page hints, plus the
 // draw's SpeculatedReadSet so DrawSpeculator::ReadsCurrent can check only the ranges actually read.
 struct AheadReadContext {
@@ -949,6 +973,7 @@ struct PipelineCache::ProgramCache {
 	// Null when the job was dropped (the worker threads stopped) or failed.
 	template <typename T>
 	[[nodiscard]] static std::optional<T> TakeResult(std::future<T>& future) {
+		const GtWhere::Scope place(GtWhere::Compile); // (Of no length when it is ready.)
 		try {
 			return future.get();
 		} catch (const std::exception&) {
@@ -1081,6 +1106,9 @@ struct PipelineCache::ProgramCache {
 		};
 		if constexpr (std::is_same_v<InputInfo, ShaderComputeInputInfo>) {
 			runtime.workgroup_counts = input_info.workgroup_counts;
+		}
+		if (t_gt_shader_reads != nullptr && wait != ProgramWait::Prefetch && !t_speculative_lookup) [[unlikely]] {
+			GtWatchShaderReads(runtime);
 		}
 		// Refreshes a known source and returns its permutation for the refreshed specialization,
 		// if it has one yet.
@@ -3210,7 +3238,7 @@ PipelineCache::GraphicsPrograms PipelineCache::GetGraphicsPrograms(
 	if (ForkBailHard("program lookup")) [[unlikely]] {
 		return {};
 	}
-	Common::LockGuard lock(m_mutex);
+	GtWhere::LockGuard lock(m_mutex);
 	uint32_t          push_data_cursor =
 	    mesh_active ? ShaderRecompiler::IR::PushData::MeshDrawDwordCount : 0;
 	GraphicsPrograms  result;
@@ -3385,6 +3413,9 @@ ShaderProgram PipelineCache::GetComputeProgram(const HW::ComputeShaderInfo& regs
 			    .read_memory_block          = ReadShaderGuestBlockOnGpuThread,
 			};
 			runtime.workgroup_counts = stage.workgroup_counts;
+			if (t_gt_shader_reads != nullptr) [[unlikely]] {
+				GtWatchShaderReads(runtime);
+			}
 			if (!ShaderRecompiler::IR::ReadsUnchanged(stage.reads, runtime)) {
 				stage.source = nullptr; // Changed: refresh below without comparing again.
 			}
@@ -3417,7 +3448,7 @@ ShaderProgram PipelineCache::GetComputeProgram(const HW::ComputeShaderInfo& regs
 					auto&      seen = m_seen_compute_sources[(key * 0x9e3779b97f4a7c15ull) >> 55u];
 					if (seen != key) {
 						HitStats::Add(HitStats::ComputeLocks);
-						Common::LockGuard lock(m_mutex);
+						GtWhere::LockGuard lock(m_mutex);
 						m_compute_sources.insert(key);
 						m_last_compute_source_key = key;
 						seen                      = key;
@@ -3512,7 +3543,7 @@ ShaderProgram PipelineCache::GetComputeProgram(const HW::ComputeShaderInfo& regs
 	const auto        params      = PrepareProgram(regs, sh, input_info);
 	input_info.lds_storage = input_info.lds_size_dwords * 4u >
 	    m_graphics.GetPhysicalDeviceProperties().limits.maxComputeSharedMemorySize;
-	Common::LockGuard lock(m_mutex);
+	GtWhere::LockGuard lock(m_mutex);
 	uint32_t          push_data_cursor = 0;
 	const auto program = m_program_cache->Get(params, input_info, push_data_cursor, wait, pending);
 	if (program) {
@@ -4511,7 +4542,7 @@ bool PipelineCache::ComputePipelineReady(const ShaderComputeInputInfo& input_inf
 	if (FastComputePipeline(compute_program.id) != nullptr) {
 		return true;
 	}
-	Common::LockGuard lock(m_mutex);
+	GtWhere::LockGuard lock(m_mutex);
 	if (auto iter = m_compute_pipelines.find(compute_program.id); iter != m_compute_pipelines.end()) {
 		RememberComputePipeline(compute_program.id, iter->second.get());
 		return true;
@@ -4545,7 +4576,7 @@ PipelineCache::GetComputePipeline(const ShaderComputeInputInfo& input_info,
 	std::shared_ptr<std::atomic<int64_t>> compile_us;
 	ComputeOrigin                         origin_waited = ComputeOrigin::Sync;
 	{
-		Common::LockGuard lock(m_mutex);
+		GtWhere::LockGuard lock(m_mutex);
 		if (auto iter = m_compute_pipelines.find(compute_program.id);
 		    iter != m_compute_pipelines.end()) {
 			RememberComputePipeline(compute_program.id, iter->second.get());
@@ -4577,12 +4608,14 @@ PipelineCache::GetComputePipeline(const ShaderComputeInputInfo& input_info,
 			                 origin_waited == ComputeOrigin::Replay     ? "replay"
 			                 : origin_waited == ComputeOrigin::Prefetch ? "prefetch"
 			                                                            : "sync");
+			const GtWhere::Scope place(GtWhere::Compile);
+			result.wait();
 		}
 		pipeline = result.get();
 	}
 	const auto waited = std::chrono::steady_clock::now() - wait_start;
 
-	Common::LockGuard lock(m_mutex);
+	GtWhere::LockGuard lock(m_mutex);
 	auto              build  = m_compute_builds.find(compute_program.id);
 	EXIT_IF(build == m_compute_builds.end());
 	auto              cached = std::move(build->second.pipeline);

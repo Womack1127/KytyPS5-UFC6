@@ -26,6 +26,7 @@
 #include "graphics/host_gpu/renderer/debug.h"
 #include "graphics/host_gpu/renderer/drainStats.h"
 #include "graphics/host_gpu/renderer/gpuZones.h"
+#include "graphics/host_gpu/renderer/gtWhere.h"
 #include "graphics/host_gpu/renderer/hotPathLocks.h"
 #include "graphics/host_gpu/renderer/render.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
@@ -3651,7 +3652,8 @@ struct AsyncUploads {
 		if (pending.load(std::memory_order_acquire) == 0) {
 			return;
 		}
-		const WaitNote note;
+		const WaitNote       note;
+		const GtWhere::Scope place(GtWhere::Uploads);
 		for (uint32_t i = 1; pending.load(std::memory_order_acquire) != 0; i++) {
 			if (assist) {
 				AssistIfOpen();
@@ -3668,7 +3670,8 @@ struct AsyncUploads {
 		if (completed.load(std::memory_order_acquire) >= ticket) {
 			return;
 		}
-		const WaitNote note;
+		const WaitNote       note;
+		const GtWhere::Scope place(GtWhere::Uploads);
 		for (uint32_t i = 1; completed.load(std::memory_order_acquire) < ticket; i++) {
 			if (assist) {
 				AssistIfOpen();
@@ -5249,6 +5252,19 @@ void BufferCache::TellOldTables(uint64_t token, const Copies& copies, uint64_t s
 	});
 }
 
+// (`waited`: this table was read a moment ago. What that read had to wait for is in memory now.)
+void BufferCache::LookForStop(GtStops::Table table, uint64_t vaddr, uint64_t size, uint64_t item, const GtWaitedReads* waited) const {
+	static_assert(static_cast<uint32_t>(NewestBytes::OnTheCard) == static_cast<uint32_t>(GtStops::Card::OnTheCard) &&
+	              static_cast<uint32_t>(NewestBytes::OnHeldPage) == static_cast<uint32_t>(GtStops::Card::OnHeldPage));
+	g_gt_stops.Look(table, vaddr, size, item, GetWriteLog(), [&] {
+		// (What this draw itself has written since says nothing about what it found.)
+		const auto now = waited != nullptr && g_gt_stops.WrittenSince(vaddr, size, item, GetWriteLog())
+		                     ? GtStops::Card::InMemory
+		                     : static_cast<GtStops::Card>(FindNewestBytesForked(vaddr, size));
+		return waited != nullptr ? std::max(now, waited->Where(vaddr, size)) : now;
+	});
+}
+
 bool BufferCache::IsRegionCpuModified(uint64_t vaddr, uint64_t size) {
 	return m_memory_tracker.IsRegionCpuModified(vaddr, size);
 }
@@ -5260,6 +5276,10 @@ void BufferCache::TickFrame() {
 		(void)FollowOldTables();
 	}
 	m_old_tables.Tick();
+	if (GtWhere::t_on) [[unlikely]] {
+		g_gt_stops.HasLog(m_readback_queue != nullptr);
+		g_gt_stops.NextFrame();
+	}
 }
 
 void BufferCache::SetPageTableProbe(uint64_t entry, uint64_t expected) {

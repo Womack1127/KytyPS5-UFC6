@@ -6,6 +6,7 @@
 
 #include "common/assert.h"
 #include "graphics/host_gpu/renderer/forkJoin.h"
+#include "graphics/host_gpu/renderer/gtWhere.h"
 #include "common/emulatorConfig.h"
 #include "common/profiler.h"
 #include "common/switches.h"
@@ -448,8 +449,13 @@ struct CommandStream::Impl {
 			if (sleeping.load(std::memory_order_seq_cst)) {
 				Signal();
 			}
-			std::this_thread::yield();
+			YieldWhileFull();
 		}
+	}
+	// (Apart from the loop, so that a call that finds room is the same as without KYTY_GT_WHERE.)
+	[[gnu::noinline]] static void YieldWhileFull() {
+		const GtWhere::Scope place(GtWhere::Stream);
+		std::this_thread::yield();
 	}
 	void Publish(uint8_t* start, size_t bytes) {
 		bytes = (bytes + Align - 1) & ~(Align - 1);
@@ -598,6 +604,7 @@ void CommandStream::Impl::Drain() {
 	if (t_consuming == this || read.load(std::memory_order_acquire) >= target) {
 		return;
 	}
+	const GtWhere::Scope place(GtWhere::Stream);
 	drains.fetch_add(1, std::memory_order_relaxed);
 	WakeIfSleeping();
 	// The consumer takes a while to wake: waking it again on every spin would cost a kernel

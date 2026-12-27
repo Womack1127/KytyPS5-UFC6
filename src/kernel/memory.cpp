@@ -1104,6 +1104,7 @@ bool TryReadGpuCleanBacking(uint64_t vaddr, void* data, uint64_t size) {
 		if (!Graphics::GuestGpu::IsGpuThread() ||
 		    GetGpuResources().GetBufferCache().HasGpuDirtyBytes(vaddr, size) ||
 		    GetGpuResources().GetTextureCache().IsRegionGpuModified(vaddr, size)) {
+			Graphics::NoteWaitedRead(vaddr, size); // KYTY_GT_WHERE: ReadGuestOnGpuThread waits for the card now.
 			return false;
 		}
 	}

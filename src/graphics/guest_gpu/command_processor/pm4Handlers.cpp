@@ -14,6 +14,8 @@
 #include "graphics/guest_gpu/pssr.h"
 #include "graphics/host_gpu/graphicContext.h"
 #include "graphics/host_gpu/renderer/drainStats.h"
+#include "graphics/host_gpu/renderer/gtStops.h"
+#include "graphics/host_gpu/renderer/gtWhere.h"
 #include "graphics/host_gpu/renderer/render.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
 #include "graphics/presentation/videoOut.h"
@@ -2130,11 +2132,18 @@ static uint32_t* ReadIndirectPairs(CommandProcessor& cp, uint32_t* pairs, uint32
 	copy.resize(static_cast<size_t>(num_pairs) * 2);
 	// KYTY_DEBUG_INDIRECT_PAIRS=1: every pair list whose read takes over 1 ms (a fault that drained
 	// the GPU) with its address, length and first pairs (the title: one ~8 ms drain a frame at op 0x64).
-	static const bool debug = KYTY_GETENV("KYTY_DEBUG_INDIRECT_PAIRS") != nullptr;
-	const auto        begin = debug ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point {};
+	// 2: that. 1: KYTY_GT_WHERE only.
+	static const int watched = KYTY_GETENV("KYTY_DEBUG_INDIRECT_PAIRS") != nullptr ? 2 : GtWhere::On() ? 1 : 0;
+	std::chrono::steady_clock::time_point begin {};
+	if (watched != 0) [[unlikely]] {
+		if (t_gt_looking) { // KYTY_GT_WHERE: would a first stage have to stop at this table (GtStops)?
+			cp.LookForStop(reinterpret_cast<uint64_t>(pairs), static_cast<uint64_t>(num_pairs) * 2u * sizeof(uint32_t));
+		}
+		begin = watched == 2 ? std::chrono::steady_clock::now() : begin;
+	}
 	LibKernel::Memory::ReadGuestOnGpuThread(reinterpret_cast<uint64_t>(pairs), copy.data(),
 	                                        copy.size() * sizeof(uint32_t));
-	if (debug) {
+	if (watched == 2) {
 		const auto us = std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - begin).count();
 		static std::atomic<uint32_t> logs {0};
 		if (us > 1000 && logs.fetch_add(1, std::memory_order_relaxed) < 200) {

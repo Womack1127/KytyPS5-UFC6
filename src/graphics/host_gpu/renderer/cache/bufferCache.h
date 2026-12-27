@@ -11,6 +11,7 @@
 #include "common/lruCache.h"
 #include "common/slotVector.h"
 #include "graphics/host_gpu/renderer/forkJoin.h"
+#include "graphics/host_gpu/renderer/gtStops.h"
 #include "graphics/host_gpu/renderer/oldTables.h"
 #include "graphics/host_gpu/memoryTracker.h"
 #include "graphics/host_gpu/rangeSet.h"
@@ -308,6 +309,16 @@ public:
 	// GPU thread, at the join: a worker's draws stand (see OldTables::Commit).
 	void                     CommitOldTables(OldTables::Lane& lane, bool last);
 	[[nodiscard]] OldTables& GetOldTables() const noexcept { return m_old_tables; }
+	// GPU thread, KYTY_GT_WHERE (see GtStops): the card's writes so far, for it to look at; looks at a table that `item` reads
+	// or is about to read, and changes nothing.
+	struct WriteLog {
+		const BufferCache&     cache;
+		[[nodiscard]] uint64_t From() const noexcept { return cache.m_gpu_writes_gone; }
+		[[nodiscard]] uint64_t End() const noexcept { return cache.m_gpu_writes_gone + cache.m_gpu_writes.size(); }
+		[[nodiscard]] const auto& At(uint64_t i) const noexcept { return cache.m_gpu_writes[i - cache.m_gpu_writes_gone]; }
+	};
+	[[nodiscard]] WriteLog GetWriteLog() const noexcept { return {*this}; }
+	void                   LookForStop(GtStops::Table table, uint64_t vaddr, uint64_t size, uint64_t item, const GtWaitedReads* waited = nullptr) const;
 	// Changes whenever bytes become GPU-dirty or a download starts, which is also the only way a
 	// GPU-dirty range can become clean again (see m_clean_pages). GPU thread only.
 	[[nodiscard]] uint64_t GpuDirtyGeneration() const noexcept { return m_gpu_dirty_generation; }

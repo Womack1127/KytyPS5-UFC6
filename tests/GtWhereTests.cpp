@@ -1,0 +1,808 @@
+// KytyPS5-UFC6: https://github.com/Womack1127/KytyPS5-UFC6
+// Copyright (C) 2026 Womack1127. License: GPL-2.0, see LICENSE. This notice has to stay.
+
+// The log's "gt-where:" line (gtWhere.h): a thread that says what it does, and one that looks now and then.
+//   gt_where_tests       Time is a number here, so nothing depends on the computer's load. The moments to look at are the
+//                        engine's (Moments). What says where the thread is are the engine's own marks and waits: DrawPhaseTimer,
+//                        WaitTimer, and the functions that wait, cut out of their files at build time (gtWhere/cut.cmake).
+//   gt_where_tests off   The same without KYTY_GT_WHERE: no byte is written, no thread is started.
+//   gt_where_tests on    KYTY_GT_WHERE=1 as in the engine: a real thread looks at this one, and the lines come out.
+#include "common/debugCounters.h"
+#include "common/latencyMeter.h"
+#include "common/switches.h"
+#include "graphics/host_gpu/renderer/debug.h"
+#include "graphics/host_gpu/renderer/drainStats.h"
+#include "graphics/host_gpu/renderer/gtStops.h"
+#include "graphics/host_gpu/renderer/gtWhere.h"
+#include "graphics/host_gpu/renderer/threadSampler.h"
+
+#include <array>
+#include <chrono>
+#include <cinttypes>
+#include <cmath>
+#include <cstdarg>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <functional>
+#include <future>
+#include <map>
+#include <memory>
+#include <optional>
+#include <semaphore>
+#include <string>
+#include <thread>
+#include <vector>
+
+#undef EXIT
+#undef EXIT_IF
+#undef EXIT_NOT_IMPLEMENTED
+#define EXIT(...) (std::fprintf(stderr, __VA_ARGS__), std::abort())
+#define EXIT_IF(x) ((x) ? (std::fprintf(stderr, "EXIT_IF(%s) %s:%d\n", #x, __FILE__, __LINE__), std::abort()) : (void)0)
+#define EXIT_NOT_IMPLEMENTED(x) EXIT_IF(x)
+#undef KYTY_PROFILER_BLOCK
+#define KYTY_PROFILER_BLOCK(name) ((void)0)
+
+namespace {
+
+void Check(bool condition, const std::string& text, double got = 0, double want = 0) {
+	if (!condition) {
+		std::fprintf(stderr, "GtWhereTests: %s (got %g, want %g)\n", text.c_str(), got, want);
+		std::fflush(stderr);
+		std::_Exit(1);
+	}
+}
+
+using namespace Libs::Graphics;
+
+// --- Time ----------------------------------------------------------------------------------------------------------
+
+// The busy thread is this program: it lets time pass with Spend. The looking thread is a thread of its own that only runs
+// when its moment has come, while this one stands still. `grid`: its timed waits end on whole steps of so many ns.
+class Time {
+public:
+	uint64_t now = 1'000'000'000;
+
+	void Start(uint64_t grid, uint64_t seed) {
+		m_grid   = grid;
+		m_quit   = false;
+		m_look   = std::thread([this, seed] {
+            m_turn.acquire();
+            GtWhere::Moments moments(seed);
+            while (!m_quit) {
+                moments.Round(*this, [this] {
+                    if (!m_quit) {
+                        interval.Count(GtWhere::Look());
+                    }
+                });
+            }
+            m_back.release();
+		});
+		Turn();
+	}
+	void Stop() {
+		m_quit = true;
+		Turn();
+		m_look.join();
+	}
+	// The busy thread.
+	void Pass(uint64_t ns) {
+		const auto to = now + ns;
+		while (m_look.joinable() && m_due <= to) {
+			now = std::max(now, m_due);
+			Turn();
+		}
+		now = to;
+	}
+	// The looking thread's clock.
+	void Sleep(uint64_t ns) {
+		auto at = now + ns;
+		if (m_grid != 0) {
+			at = (at + m_grid - 1u) / m_grid * m_grid;
+		}
+		WaitUntil(at);
+	}
+	[[nodiscard]] uint64_t Now() const { return now; }
+	void                   SpinUntil(uint64_t at) { WaitUntil(std::max(at, now)); }
+
+	GtWhere::Interval interval;
+
+private:
+	void Turn() {
+		m_turn.release();
+		m_back.acquire();
+	}
+	void WaitUntil(uint64_t at) {
+		if (m_quit) {
+			return;
+		}
+		m_due = at;
+		m_back.release();
+		m_turn.acquire();
+	}
+	std::thread           m_look;
+	std::binary_semaphore m_turn {0}, m_back {0};
+	uint64_t              m_grid = 0, m_due = UINT64_MAX;
+	bool                  m_quit = false; // (Changed while the other one waits.)
+};
+Time g_time;
+
+struct TestClock {
+	using duration   = std::chrono::nanoseconds;
+	using time_point = std::chrono::time_point<TestClock, duration>;
+	using rep        = duration::rep;
+	using period     = duration::period;
+	static time_point     now() { return time_point(duration(g_time.now)); }
+};
+
+// What really was, in ns, by kind.
+std::array<uint64_t, GtWhere::Kinds> g_truth {};
+bool                                 g_on = true;
+constexpr uint8_t                    Untouched = 77;
+// The thread is in this kind of work for so long.
+void Spend(GtWhere::Kind kind, uint64_t ns) {
+	if (g_on) {
+		Check(GtWhere::Look() == kind, "a wrong place", GtWhere::Look(), kind);
+	} else {
+		Check(GtWhere::g_place.kind.load() == Untouched, "the byte was written", GtWhere::g_place.kind.load(), Untouched);
+	}
+	g_truth[kind] += ns;
+	g_time.Pass(ns);
+}
+// What a wait does while it waits: time passes in this kind, and at its end something happens.
+GtWhere::Kind         g_pause_kind = GtWhere::Kinds;
+uint64_t              g_pause_until = 0;
+std::function<void()> g_pause_end;
+void                  Wait(GtWhere::Kind kind, uint64_t ns, std::function<void()> end) {
+    g_pause_kind  = kind;
+    g_pause_until = g_time.now + ns;
+    g_pause_end   = std::move(end);
+}
+void Pause() {
+	Spend(g_pause_kind, 7'000);
+	if (g_pause_end && g_time.now >= g_pause_until) {
+		std::exchange(g_pause_end, nullptr)();
+	}
+}
+void SleepUntil(TestClock::time_point at) {
+	if (const auto to = static_cast<uint64_t>(at.time_since_epoch().count()); to > g_time.now) {
+		Spend(g_pause_kind, to - g_time.now);
+	}
+}
+
+} // namespace
+
+// --- What stands around the engine's functions ---------------------------------------------------------------------
+
+namespace Libs::Graphics {
+
+static uint64_t g_hash = 0; // KYTY_DEBUG_DRAW_PHASES
+uint64_t        DrawPhaseTimer::Hash() { return g_hash; }
+
+namespace DrainStats {
+void     Record(Kind, Reason, uint32_t, uint64_t) noexcept {}
+bool     TimelineActive() noexcept { return false; }
+uint64_t TimelineNow() noexcept { return 0; }
+void     TimelineWait(Kind, Reason, uint32_t, std::chrono::steady_clock::time_point, std::chrono::steady_clock::time_point) noexcept {}
+} // namespace DrainStats
+namespace DrainStats { // (Asked by the timers above and by what waits, for the log's "hitch:" line.)
+void     RecordUntil(Kind, Reason, uint32_t, uint64_t, uint64_t) noexcept {}
+uint64_t OpenWait(Kind, Reason, uint64_t) noexcept { return NoOpenWait; }
+void     CloseWait(uint64_t) noexcept {}
+void     NoteUploadWait(uint64_t) noexcept {}
+} // namespace DrainStats
+static uint64_t TestTime(TestClock::time_point time) { return static_cast<uint64_t>(time.time_since_epoch().count()); }
+struct GuestGpu {
+	static bool IsGpuThread() { return true; }
+};
+namespace GpuZones {
+static bool g_op_ring = false;
+}
+
+class CommandStream {
+public:
+	struct Impl;
+};
+static thread_local CommandStream::Impl* t_consuming = nullptr;
+#define GT_WHERE_STREAM
+#include "gt_where_cut.inc"
+#undef GT_WHERE_STREAM
+
+struct AsyncUploads {
+	std::atomic<uint64_t> pending {0}, completed {0};
+	static bool           JoinAssist() { return true; }
+	static bool           JoinAssistAb() { return false; }
+	void                  AssistIfOpen() {}
+#define GT_WHERE_JOIN
+#include "gt_where_cut.inc"
+#undef GT_WHERE_JOIN
+};
+bool AbFeatureOff() noexcept { return false; }
+
+struct TestDevice {
+	bool timeout = false;
+	vk::Result waitSemaphores(const vk::SemaphoreWaitInfo*, uint64_t) const {
+		Spend(GtWhere::Card, 900'000);
+		return vk::Result::eSuccess;
+	}
+	vk::Result getSemaphoreCounterValue(vk::Semaphore, uint64_t*) const { return vk::Result::eSuccess; }
+};
+struct MasterSemaphore {
+	struct {
+		TestDevice device;
+		bool       checkpoints_enabled = false;
+	} m_graphics;
+	vk::Semaphore                       m_semaphore;
+	std::atomic<uint64_t>               m_believed_tick {0};
+	bool                                IsFree(uint64_t tick) const { return tick == 0; }
+	void                                Refresh() {}
+	uint64_t                            CurrentTick() const { return 1; }
+	void                                Wait(uint64_t tick);
+};
+static void ReportOpRing(uint64_t) {}
+template <class T>
+static void ReportCheckpoints(T&) {}
+template <class T>
+static void ReportDeviceFault(T&, vk::Result, uint64_t) {}
+
+struct CommandScheduler {
+	uint32_t flushed = 0;
+	void     Flush() {
+        flushed++;
+        Spend(GtWhere::Events, 60'000);
+	}
+};
+void DebugFrameRepeatFlip() {}
+void DrawRepeatFlip() {}
+void DebugWatchTick() {}
+bool StampTraceEnabled() noexcept { return false; }
+void StampTraceFrame() noexcept {}
+
+namespace VideoOut {
+constexpr int VIDEO_OUT_ERROR_FLIP_QUEUE_FULL = -7;
+}
+constexpr int OK = 0;
+struct TestVideoOut {
+	int full = 0; // How often there is no slot.
+	template <class Buffer>
+	int SubmitFlipFromGpu(Buffer&, int, int, int, int64_t, uint64_t& id) {
+		id = 1;
+		return full-- > 0 ? VideoOut::VIDEO_OUT_ERROR_FLIP_QUEUE_FULL : OK;
+	}
+	void WaitForSubmitSlot(int) { Spend(GtWhere::Cap, 300'000); }
+};
+class CommandBuffer {
+public:
+	TestVideoOut   video_out;
+	CommandBuffer& GetContext() { return *this; }
+	TestVideoOut&  GetVideoOut() { return video_out; }
+};
+
+struct TestFuture {
+	bool        ready = false, there = true;
+	std::future_status wait_for(std::chrono::seconds) const { return ready ? std::future_status::ready : std::future_status::timeout; }
+	void        wait() {
+        if (!ready) {
+            Spend(GtWhere::Compile, 200'000);
+        }
+        ready = true;
+	}
+	bool         valid() const { return there; }
+	vk::Pipeline get() {
+		wait();
+		return vk::Pipeline(reinterpret_cast<VkPipeline>(uintptr_t {16}));
+	}
+};
+struct PipelineLibraryCache {
+	struct Found {
+		vk::Pipeline pipeline;
+		bool         prefetched = false;
+	};
+	struct Entry {
+		vk::Pipeline pipeline;
+		bool         prefetched = true;
+		TestFuture   pending;
+	};
+	std::map<std::string, Entry> m_libraries;
+	Found                        Find(const std::string& key);
+};
+#include "gt_where_cut.inc"
+
+enum class ComputeOrigin { Replay, Prefetch, Sync };
+template <class... T>
+static void PipelineCacheLog(const char*, T&&...) {}
+static vk::Pipeline ComputePipeline(TestFuture result) {
+	struct {
+		bool RunHere(uint64_t) { return false; }
+	} queue;
+	auto* const m_compute_queue = &queue;
+	struct {
+		uint64_t id = 1;
+	} compute_program;
+	const auto origin_waited = ComputeOrigin::Prefetch;
+#define GT_WHERE_COMPUTE
+#include "gt_where_cut.inc"
+#undef GT_WHERE_COMPUTE
+	return pipeline;
+}
+
+} // namespace Libs::Graphics
+
+namespace {
+
+using GtWhere::Kind;
+
+// --- The moments ---------------------------------------------------------------------------------------------------
+
+// A share of 30% in each frame, in so many pieces, looked at for 30 seconds: what comes out. `once`: one look for a wait of 4
+// to 5 ms, as the study of this had it.
+double Share(uint64_t frame, uint64_t grid, uint64_t pieces, uint64_t phase, uint64_t seed, bool once = false) {
+	struct Clock {
+		uint64_t now = 0, grid = 0;
+		void     Sleep(uint64_t ns) {
+            now += ns;
+            now = grid != 0 ? (now / grid + 1u) * grid : now;
+		}
+		[[nodiscard]] uint64_t Now() const { return now; }
+		void                   SpinUntil(uint64_t at) { now = std::max(now, at); }
+	} clock {.now = 0, .grid = grid};
+	GtWhere::Moments moments(seed);
+	uint64_t         looks = 0, hits = 0;
+	const auto       look = [&] {
+        // (In units of a frame's thousandth of a piece: 300 of 1000.)
+        hits += (clock.now + phase) % frame * pieces % frame < frame * 3u / 10u ? 1u : 0u;
+        looks++;
+	};
+	uint64_t state = seed;
+	while (clock.now < 30'000'000'000) {
+		if (once) {
+			state = state * 6364136223846793005ull + 1442695040888963407ull;
+			clock.Sleep(4'000'000 + (state >> 33u) % 1'000'000);
+			look();
+		} else {
+			moments.Round(clock, look);
+		}
+	}
+	return 100.0 * static_cast<double>(hits) / static_cast<double>(looks);
+}
+
+void TestMoments() {
+	uint32_t runs = 0;
+	double   worst = 0, worst_once = 0;
+	double   sum = 0;
+	for (const uint64_t frame: {20'000'000ull, 16'667'000ull, 33'333'000ull, 16'500'000ull, 33'500'000ull, 10'000'000ull}) { // (Three on a grid of 0.5 ms.)
+		for (const uint64_t grid: {0ull, 500'000ull, 1'000'000ull, 15'625'000ull}) {
+			for (const uint64_t pieces: {1ull, 40ull, 4000ull}) {
+				double here = 0;
+				for (uint64_t phase = 0; phase < 8; phase++) {
+					for (uint64_t seed = 1; seed <= 5; seed++) {
+						const auto share = Share(frame, grid, pieces, phase * frame / 8u / pieces, seed * 77u);
+						here             = std::max(here, std::abs(share - 30.0));
+						sum += (share - 30.0) * (share - 30.0);
+						runs++;
+					}
+					if (grid == 1'000'000) {
+						worst_once = std::max(worst_once, std::abs(Share(frame, grid, pieces, phase * frame / 8u / pieces, 5, true) - 30.0));
+					}
+				}
+				worst = std::max(worst, here);
+				std::fprintf(stderr, "  frame %6.3f ms, timer %6.3f ms, %4d pieces: at most %.2f points off\n", static_cast<double>(frame) / 1e6,
+				             static_cast<double>(grid) / 1e6, static_cast<int>(pieces), here);
+				// Four standard deviations. (A timer of 15.6 ms has fewer looks, and work in step with it is seen worse. The engine's is not that.)
+				const double limit = grid > 1'000'000 ? 5.0 : 3.4;
+				Check(here <= limit, "a share of 30% comes out as something else", here, limit);
+			}
+		}
+	}
+	const auto deviation = std::sqrt(sum / runs);
+	Check(deviation <= 0.95, "one standard deviation of a share of 30%", deviation, 0.95); // sqrt(0.3 * 0.7 / 2900) = 0.85 points.
+	Check(worst_once > 20.0, "this test does not see the fault it is for", worst_once, 20.0);
+	std::fprintf(stderr, "GtWhereTests: %u times 30 seconds: one standard deviation %.2f points, at most %.2f off (one look for 4 to 5 ms on a 1 ms timer: %.1f)\n", runs,
+	             deviation, worst, worst_once);
+	// The waits themselves: 5 to 15 ms, evenly, and at most half a millisecond of spinning.
+	struct Clock {
+		std::array<uint32_t, 10> waits {};
+		double                  spun = 0;
+		uint64_t                now = 0;
+		void                    Sleep(uint64_t ns) {
+            Check(ns >= 5'000'000 && ns < 15'000'000, "a wait", static_cast<double>(ns), 5e6);
+            waits[(ns - 5'000'000) / 1'000'000]++;
+            now += ns;
+		}
+		[[nodiscard]] uint64_t Now() const { return now; }
+		void                   SpinUntil(uint64_t at) {
+            Check(at - now < 500'000, "a look", static_cast<double>(at - now), 5e5);
+            spun += static_cast<double>(at - now);
+            now = at;
+		}
+	} clock;
+	GtWhere::Moments moments(3);
+	uint32_t         looks = 0;
+	for (uint32_t i = 0; i < 10000; i++) {
+		moments.Round(clock, [&] { looks++; });
+	}
+	Check(looks == 10000, "looks for a wait", looks, 10000);
+	const auto spin = 100.0 * clock.spun / static_cast<double>(clock.now);
+	Check(spin > 2.0 && spin < 3.0, "percent of the time spent spinning", spin, 2.4);
+	for (const auto n: clock.waits) {
+		Check(n > 850 && n < 1150, "waits of one length", n, 1000);
+	}
+}
+
+// --- A frame -------------------------------------------------------------------------------------------------------
+
+MasterSemaphore                            g_semaphore;
+CommandScheduler                           g_scheduler;
+CommandBuffer                              g_buffer;
+AsyncUploads                               g_uploads;
+std::unique_ptr<CommandStream::Impl>       g_stream;
+PipelineLibraryCache                       g_library;
+
+void OneDraw(uint32_t i) {
+	Spend(GtWhere::Registers, 20'000);
+	g_draw_phases.Begin(i % 7u == 0);
+	Spend(GtWhere::Start, 11'000);
+	if (i % 9u == 0) { // At the render lock, which the present thread has.
+		const GtWhere::RenderLockTaken taken;
+		Spend(g_on ? GtWhere::Lock : GtWhere::Start, 70'000);
+	}
+	Spend(GtWhere::Start, 5'000);
+	if (i % 11u == 0) { // (Something else than a draw: it leaves without End.)
+		GtWhere::Mark(GtWhere::Registers);
+		return;
+	}
+	GtWhere::Mark(GtWhere::Tests);
+	Spend(GtWhere::Tests, 9'000);
+	g_draw_phases.Mark(DrawPhaseTimer::Setup);
+	Spend(GtWhere::LookUp, 13'000);
+	g_draw_phases.Mark(DrawPhaseTimer::VertexParams);
+	g_draw_phases.Mark(DrawPhaseTimer::PixelParams);
+	g_draw_phases.Mark(DrawPhaseTimer::PixelProgram);
+	Spend(GtWhere::LookUp, 13'000);
+	g_draw_phases.Mark(DrawPhaseTimer::VertexProgram);
+	for (const auto phase: {DrawPhaseTimer::Targets, DrawPhaseTimer::StageTextures, DrawPhaseTimer::StageSamplers, DrawPhaseTimer::StageBindings,
+	                        DrawPhaseTimer::FindBuffers, DrawPhaseTimer::RebindImages, DrawPhaseTimer::BufferViews, DrawPhaseTimer::GraphicsBindings}) {
+		Spend(GtWhere::Caches, 8'000);
+		g_draw_phases.Mark(phase);
+	}
+	if (i % 2u == 0) {
+		g_draw_phases.Mark(DrawPhaseTimer::RenderTargets);
+		g_draw_phases.Mark(DrawPhaseTimer::Pipeline);
+		Spend(GtWhere::Caches, 8'000);
+		g_draw_phases.Mark(DrawPhaseTimer::Records);
+	} else {
+		g_draw_phases.MarkThrough(DrawPhaseTimer::RenderTargets, DrawPhaseTimer::Records);
+	}
+	Spend(GtWhere::Record, 10'000);
+	g_draw_phases.Mark(DrawPhaseTimer::Commit);
+	Spend(GtWhere::Record, 10'000);
+	g_draw_phases.Mark(DrawPhaseTimer::Record);
+	g_draw_phases.End(1);
+	g_draw_phases.Mark(DrawPhaseTimer::Setup); // (Behind End a mark is nobody's: a look-ahead asks for programs, too.)
+	Spend(GtWhere::Record, 1'000);
+	GtWhere::Mark(GtWhere::Registers); // As ProcessPm4 behind the handler.
+}
+
+void OneFrame() {
+	{ // GuestGpu::ThreadRun
+		const DrainStats::WaitTimer idle(DrainStats::Kind::GpuThreadIdle);
+		Spend(GtWhere::Idle, 600'000);
+	}
+	Spend(GtWhere::Events, 100'000);
+	{
+		const GtWhere::Scope process(GtWhere::Registers);
+		for (uint32_t i = 0; i < 60; i++) {
+			OneDraw(i);
+		}
+		for (uint32_t i = 0; i < 12; i++) { // As RenderExecutor::DispatchDirect.
+			GtWhere::Mark(GtWhere::Start);
+			Spend(GtWhere::Start, 6'000);
+			GtWhere::Mark(GtWhere::LookUp);
+			Spend(GtWhere::LookUp, 12'000);
+			GtWhere::Mark(GtWhere::Caches);
+			Spend(GtWhere::Caches, 40'000);
+			if (i == 3) {
+				Check(static_cast<bool>(ComputePipeline({})), "a pipeline");
+				Spend(GtWhere::Caches, 5'000);
+				g_library.m_libraries["a"] = {};
+				Check(static_cast<bool>(g_library.Find("a").pipeline), "a part of a pipeline");
+				Spend(GtWhere::Caches, 5'000);
+			}
+			GtWhere::Mark(GtWhere::Record);
+			Spend(GtWhere::Record, 9'000);
+			GtWhere::Mark(GtWhere::Registers);
+		}
+		{ // DrawForker::MaybeFork, JoinWindow
+			const GtWhere::Scope fork(GtWhere::Fork);
+			Spend(GtWhere::Fork, 400'000);
+			const GtWhere::Scope join(GtWhere::Workers);
+			Spend(GtWhere::Workers, 500'000);
+		}
+		GtWhere::Mark(GtWhere::Events);
+		// The waits that no timer stands around.
+		g_uploads.pending = 3;
+		Wait(GtWhere::Uploads, 1'100'000, [] { g_uploads.pending = 0; });
+		g_uploads.Join();
+		Spend(GtWhere::Events, 50'000);
+		Wait(GtWhere::Uploads, 700'000, [] { g_uploads.completed += 5; });
+		g_uploads.Join(g_uploads.completed + 5u);
+		Spend(GtWhere::Events, 50'000);
+		g_uploads.Join(g_uploads.completed); // (Nothing to wait for.)
+		auto& stream = *g_stream;
+		stream.write = stream.read.load() + 100u;
+		Wait(GtWhere::Stream, 500'000, [] { g_stream->read = g_stream->write.load(); });
+		stream.Drain();
+		Spend(GtWhere::Events, 50'000);
+		stream.Drain();
+		stream.pending_write = stream.read + CommandStream::Impl::RingBytes;
+		Wait(GtWhere::Stream, 400'000, [] { g_stream->read = g_stream->pending_write; });
+		stream.WaitForSpace(64);
+		stream.WaitForSpace(64);
+		Spend(GtWhere::Events, 50'000);
+		g_semaphore.Wait(1);
+		g_semaphore.Wait(0);
+		{
+			const DrainStats::WaitTimer tick(DrainStats::Kind::TickWait);
+			Spend(GtWhere::Card, 300'000);
+			g_semaphore.Wait(1); // (One in the other.)
+			Spend(GtWhere::Card, 50'000);
+		}
+		Spend(GtWhere::Events, 50'000);
+		g_buffer.video_out.full = 2;
+		Check(PrepareVideoOutFlip(g_buffer, 0, 0, 0, 0) == 1, "a flip");
+		Spend(GtWhere::Events, 50'000);
+		g_pause_kind = GtWhere::Cap;
+		DebugFrameLimit(g_scheduler);
+		Spend(GtWhere::Events, 50'000);
+		{
+			const DrainStats::WaitTimer walk(DrainStats::Kind::Lookahead); // (A timer, but no wait.)
+			Spend(GtWhere::LookUp, 80'000);
+		}
+		{ // The program cache's lock, free and then taken: PipelineCache::GetGraphicsPrograms.
+			GtWhere::Mark(GtWhere::LookUp);
+			struct {
+				bool taken = false;
+				bool held  = false;
+				bool TryLock() { return !taken && (held = true); }
+				void Lock() {
+					Check(taken || !g_on, "a free lock was taken for a wait");
+					if (taken) {
+						Spend(g_on ? GtWhere::Lock : GtWhere::LookUp, 500'000);
+					}
+					held = true;
+				}
+				void Unlock() { held = false; }
+			} mutex;
+			for (const bool taken: {false, true}) {
+				mutex.taken = taken;
+				const GtWhere::LockGuard lock(mutex);
+				Check(mutex.held, "a lock that is not taken");
+				Spend(GtWhere::LookUp, 40'000);
+			}
+			Check(!mutex.held, "a lock that is not given back");
+		}
+		GtWhere::Mark(GtWhere::Registers);
+		Spend(GtWhere::Registers, 100'000);
+	}
+	Spend(GtWhere::Events, 100'000);
+}
+
+double TruePercent(uint32_t from, uint32_t to) {
+	uint64_t part = 0, all = 0;
+	for (uint32_t kind = 0; kind < GtWhere::Kinds; kind++) {
+		all += g_truth[kind];
+		part += kind >= from && kind < to ? g_truth[kind] : 0u;
+	}
+	return 100.0 * static_cast<double>(part) / static_cast<double>(all);
+}
+
+void TestPlanted(uint64_t grid, uint64_t seed) {
+	g_truth         = {};
+	g_time.interval = {};
+	GtWhere::Set(GtWhere::Events);
+	const auto from = g_time.now;
+	g_time.Start(grid, seed);
+	uint32_t frames = 0;
+	for (; g_time.now - from < 30'000'000'000; frames++) {
+		OneFrame();
+	}
+	g_time.Stop();
+	const auto& seen  = g_time.interval;
+	const auto  looks = seen.Sum(0, GtWhere::Kinds);
+	Check(looks > (grid > 9'000'000 ? 1200u : 2700u) && looks < 3100, "looks in 30 seconds", static_cast<double>(looks), 2900);
+	// 2 points, or three standard deviations of so many looks where that is more: 2.5 at 30%.
+	const auto Points = [looks](double percent) { return std::max(2.0, 300.0 * std::sqrt(percent / 100.0 * (1.0 - percent / 100.0) / static_cast<double>(looks))); };
+	double     worst  = 0;
+	for (uint32_t kind = 0; kind < GtWhere::Kinds; kind++) {
+		const auto want = TruePercent(kind, kind + 1u), got = seen.Percent(seen.looks[kind], looks);
+		Check(want > 0.5, "a kind that this frame does not have", kind);
+		Check(std::abs(got - want) <= Points(want), "the share of kind " + std::to_string(kind), got, want);
+		worst = std::max(worst, std::abs(got - want));
+	}
+	// What a first stage could take: regs, tests and find, of what is no wait.
+	const auto first = 100.0 * TruePercent(GtWhere::Registers, GtWhere::Start) / TruePercent(0, GtWhere::FirstWait);
+	Check(std::abs(seen.First() - first) <= Points(first) + 0.5, "first=", seen.First(), first);
+	Check(std::abs(seen.Wait() - TruePercent(GtWhere::FirstWait, GtWhere::Kinds)) <= Points(TruePercent(GtWhere::FirstWait, GtWhere::Kinds)), "wait=", seen.Wait(), TruePercent(GtWhere::FirstWait, GtWhere::Kinds));
+	std::fprintf(stderr, "GtWhereTests: planted, timer of %.1f ms: at most %.2f points off in %u kinds, first=%.1f (%.1f), wait=%.1f (%.1f)\n",
+	             static_cast<double>(grid) / 1e6, worst, unsigned {GtWhere::Kinds}, seen.First(), first, seen.Wait(),
+	             TruePercent(GtWhere::FirstWait, GtWhere::Kinds));
+	auto line     = seen;
+	line.wall_ns  = g_time.now - from;
+	line.cpu_ns   = static_cast<int64_t>(line.wall_ns * 93u / 100u);
+	line.frames   = frames;
+	line.draws    = frames * 60u;
+	line.dispatches = frames * 12u;
+	std::fprintf(stderr, "  %s", line.Line().c_str());
+	Check(line.Line().find(" cpu=93 | regs=") != std::string::npos && line.Line().find(" draws=60 disp=12 ") != std::string::npos, "the line: " + line.Line());
+	Check(line.Line().starts_with("gt-where: first="), "the line's start");
+}
+
+// --- The line ------------------------------------------------------------------------------------------------------
+
+void TestLine() {
+	using GtWhere::Interval;
+	size_t longest = 0;
+	for (uint32_t many = 0; many <= GtWhere::Kinds; many++) { // Sums of 100 in many ways, the largest other numbers.
+		Interval i {.wall_ns = 30'000'000'000, .cpu_ns = 30'100'000'000, .draws = 99'999'000, .dispatches = 9'999'000, .frames = 1000};
+		for (uint32_t kind = 0; kind < GtWhere::Kinds; kind++) {
+			i.looks[(kind * 7u + many) % GtWhere::Kinds] = many == 0 ? (kind == 0 ? 99'999u : 0u) : kind < many ? 99'900u / many : 1u;
+		}
+		const auto line = i.Line();
+		longest         = std::max(longest, line.size() - 1u);
+		Check(line.size() - 1u <= 220u && line.back() == '\n', "a line of more than 220 characters: " + line, static_cast<double>(line.size()), 220);
+	}
+	Interval i {.wall_ns = 30'000'000'000, .draws = 0};
+	Check(i.Line().find(" cpu=? ") != std::string::npos && i.Line().find("first=0.0 wait=0.0") != std::string::npos, "an empty line: " + i.Line());
+	i.looks[GtWhere::Registers] = 10;
+	i.looks[GtWhere::Tests]     = 20;
+	i.looks[GtWhere::LookUp]    = 30;
+	i.looks[GtWhere::Start]     = 40;
+	i.looks[GtWhere::Caches]    = 100;
+	i.looks[GtWhere::Card]      = 50;
+	i.looks[GtWhere::Lock]      = 25;
+	i.looks[GtWhere::Compile]   = 25;
+	i.cpu_ns                    = 15'000'000'000;
+	Check(i.Line() == "gt-where: first=30.0 wait=33.3 cpu=50 | regs=3.3 tests=6.7 find=10 start=13 cache=33 record=0.0 events=0.0 fork=0.0 | idle=0.0 "
+	                  "card=17 upload=0.0 join=0.0 cap=0.0 other=17 | draws=0 disp=0 fps=0.0 looks=300\n",
+	      "a line by hand: " + i.Line());
+	std::fprintf(stderr, "GtWhereTests: lines of at most %zu characters\n", longest);
+}
+
+// --- Off, and on for real ------------------------------------------------------------------------------------------
+
+size_t Threads() {
+	size_t n = 0; // (0: this system does not say.)
+#ifdef __linux__
+	std::error_code error;
+	for (auto it = std::filesystem::directory_iterator("/proc/self/task", error); !error && it != std::filesystem::directory_iterator(); it.increment(error)) {
+		n++;
+	}
+#endif
+	return n;
+}
+
+void TestOff() {
+	const auto threads = Threads();
+	GtWhere::t_on      = false;
+	GtWhere::g_place.kind = Untouched;
+	GtWhere::Attach();
+	Check(!GtWhere::On() && !GtWhere::t_on, "on without the switch");
+	Check(Threads() == threads, "a thread was started", static_cast<double>(Threads()), static_cast<double>(threads));
+	g_on = false;
+	for (uint32_t i = 0; i < 20; i++) {
+		OneFrame();
+	}
+	Check(GtWhere::g_place.kind == Untouched, "the byte was written");
+	Check(!g_gt_stops.Logging(), "something is noted");
+	GtWhere::Detach();
+}
+
+int TestOn(const char* self) {
+	const auto file = std::filesystem::path(self).concat(".lines.txt").string();
+	Check(std::freopen(file.c_str(), "w", stdout) != nullptr, "no file for the lines");
+	const auto lines = [&file] {
+		std::vector<std::string> all;
+		if (FILE* f = std::fopen(file.c_str(), "r"); f != nullptr) {
+			char text[512];
+			while (std::fgets(text, sizeof(text), f) != nullptr) {
+				all.emplace_back(text);
+			}
+			std::fclose(f);
+		}
+		return all;
+	};
+	const auto until = [&lines](size_t n) {
+		for (uint32_t i = 0; i < 6000 && lines().size() < n; i++) {
+			std::this_thread::sleep_for(std::chrono::milliseconds(10));
+		}
+		Check(lines().size() >= n, "the lines do not come", static_cast<double>(lines().size()), static_cast<double>(n));
+	};
+	std::thread([] {}).join(); // (A checker may start a thread of its own with the first one.)
+	const auto threads       = Threads();
+	GtWhere::g_line_every_ns = UINT64_MAX;
+	GtWhere::Attach();
+	Check(GtWhere::t_on, "off with the switch");
+	Check(threads == 0 || Threads() == threads + 1u, "one thread looks", static_cast<double>(Threads()), static_cast<double>(threads + 1u));
+	// A thread that has work and does not run: Windows took its core. It must not look busy.
+	GtWhere::Set(GtWhere::Registers);
+	Common::DebugCounters::Add(Common::DebugCounters::Counter::Draws, 5000);
+	Common::DebugCounters::Add(Common::DebugCounters::Counter::Dispatches, 1000);
+	g_game_frames.fetch_add(1);
+	GtWhere::g_line_every_ns = 100'000'000;
+	until(3); // "on", and the first pair.
+	std::this_thread::sleep_for(std::chrono::milliseconds(500));
+	Check(lines().size() == 3, "a line for a time without a frame", static_cast<double>(lines().size()), 3);
+	for (uint32_t i = 0; i < 100; i++) { // Frames, on and on.
+		g_game_frames.fetch_add(1);
+		std::this_thread::sleep_for(std::chrono::milliseconds(5));
+	}
+	until(7); // "on", then three pairs. (This thread sleeps meanwhile.)
+	GtWhere::Detach();
+	const auto all = lines();
+	Check(all[0].starts_with("gt-where: on"), "the first line: " + all[0]);
+	for (size_t i = 1; i + 1u < all.size(); i += 2u) {
+		Check(all[i].starts_with("gt-where: first=100 wait=0.0 cpu=") && all[i].find(" regs=100 ") != std::string::npos, "a line: " + all[i]);
+		Check(all[i + 1u].starts_with("gt-stops: stops="), "a line behind it: " + all[i + 1u]);
+#if defined(__linux__) || defined(_WIN32)
+		double cpu = -1;
+		Check(std::sscanf(all[i].c_str(), "gt-where: first=100 wait=0.0 cpu=%lf", &cpu) == 1 && cpu < 50.0, "a thread without a core looks busy: " + all[i], cpu, 0);
+#endif
+	}
+	Check(all[1].find(" draws=5000 disp=1000 ") != std::string::npos, "what a frame had: " + all[1]);
+	Check(all[3].find(" draws=0 disp=0 ") != std::string::npos, "the next line counts from the first: " + all[3]);
+	std::fprintf(stderr, "GtWhereTests: %s", all[1].c_str());
+	// A few thousand stores while the other thread looks (for the thread checker), then the end.
+	GtWhere::Attach();
+	for (uint32_t i = 0; i < 200'000; i++) {
+		const GtWhere::Scope place(static_cast<Kind>(i % GtWhere::Kinds));
+		const GtWhere::RenderLockTaken taken;
+		g_gt_stops.HasLog((i & 1u) != 0);
+	}
+	GtWhere::Detach();
+	Check(!GtWhere::t_on && (threads == 0 || Threads() == threads), "the thread did not end");
+	// With phases timed as well (KYTY_DEBUG_DRAW_PHASES) the places are the same.
+	g_hash        = DrawPhaseTimer::AllDraws;
+	GtWhere::t_on = true;
+	Check(DrawPhaseTimer::Wanted() == (DrawPhaseTimer::Timed | DrawPhaseTimer::Placed), "timed and placed", DrawPhaseTimer::Wanted());
+	g_stream = std::make_unique<CommandStream::Impl>();
+	GtWhere::Set(GtWhere::Events);
+	OneFrame();
+	Check(g_truth[GtWhere::Record] != 0 && g_draw_phases.Active(), "no draw was timed");
+	return 0;
+}
+
+} // namespace
+
+int main(int argc, char** argv) {
+	for (const auto& [part, right]: InOrder) {
+		Check(right, std::string("the places of ") + part + " are not where the engine's work is (gtWhere/cut.cmake)");
+	}
+	const auto set = [](const char* name, const char* value) {
+#ifdef _WIN32
+		_putenv_s(name, value);
+#else
+		setenv(name, value, 1);
+#endif
+	};
+	const std::string mode = argc > 1 ? argv[1] : "";
+	set("KYTY_GT_WHERE", mode == "off" ? "0" : "1");
+	set("KYTY_DEBUG_FRAME_LIMIT_MS", "24");
+	if (mode == "on") {
+		return TestOn(argv[0]);
+	}
+	g_stream = std::make_unique<CommandStream::Impl>();
+	if (mode == "off") {
+		TestOff();
+		std::fprintf(stderr, "GtWhereTests: ok (off)\n");
+		return 0;
+	}
+	GtWhere::t_on = true; // (As Attach, but with this test's own looking thread.)
+	TestPlanted(0, 11);
+	TestPlanted(500'000, 12);
+	TestPlanted(15'625'000, 13);
+	TestLine();
+	TestMoments();
+	std::fprintf(stderr, "GtWhereTests: ok\n");
+	return 0;
+}

@@ -223,6 +223,8 @@ public:
 	void DrainSplitBackend(const char* reason = "other");
 	void RebindSchedulerRegisters() { GetScheduler().Begin(m_ctx, m_ucfg, m_sh_ctx); }
 	[[nodiscard]] bool IsRangeGpuDirtyHint(uint64_t vaddr, uint64_t size) const noexcept;
+	// KYTY_GT_WHERE, GPU thread: a register table is about to be read (GtStops).
+	void LookForStop(uint64_t vaddr, uint64_t size) const;
 
 private:
 	friend class DrawSpeculator;

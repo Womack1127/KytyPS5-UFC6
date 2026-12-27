@@ -10,6 +10,7 @@
 #include "graphics/host_gpu/graphicContext.h"
 #include "graphics/host_gpu/handleRegistry.h"
 #include "graphics/host_gpu/renderer/gpuZones.h"
+#include "graphics/host_gpu/renderer/gtWhere.h"
 #include "graphics/host_gpu/renderer/lastWork.h"
 #include "graphics/host_gpu/renderer/render.h"
 
@@ -399,8 +400,9 @@ void MasterSemaphore::Wait(uint64_t tick) {
 		const char* value = KYTY_GETENV("KYTY_DEBUG_WAIT_TIMEOUT");
 		return value != nullptr ? std::strtoull(value, nullptr, 0) * 1000000ull : UINT64_MAX;
 	}();
-	const auto wait_begin = std::chrono::steady_clock::now();
-	auto       result     = m_graphics.device.waitSemaphores(&wait_info, timeout_ns);
+	const GtWhere::Scope place(GtWhere::Card);
+	const auto           wait_begin = std::chrono::steady_clock::now();
+	auto                 result     = m_graphics.device.waitSemaphores(&wait_info, timeout_ns);
 	if (result == vk::Result::eTimeout) {
 		uint64_t counter = 0;
 		(void)m_graphics.device.getSemaphoreCounterValue(m_semaphore, &counter);

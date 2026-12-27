@@ -11,6 +11,8 @@
 #include "common/switches.h"
 #include "graphics/guest_gpu/pm4.h"
 #include "graphics/host_gpu/renderer/forkJoin.h"
+#include "graphics/host_gpu/renderer/gtStops.h"
+#include "graphics/host_gpu/renderer/gtWhere.h"
 #ifdef FORK_HOOKS_OWN_DRAWS
 #include "graphics/shader/shaderBindings.h"
 #endif
@@ -140,6 +142,7 @@ struct DrawPhaseTimer {
 	};
 	void            Mark(Phase) {}
 	static uint64_t Hash() { return 0; }
+	static bool     Wanted() { return GtWhere::t_on; } // (Asked once, by the packet loop.)
 	static uint64_t Now() { return 0; }
 };
 inline DrawPhaseTimer g_draw_phases;
@@ -168,9 +171,30 @@ inline thread_local RenderExecutor* t_fork_executor = nullptr;
 #ifdef FORK_HOOKS_OWN_DRAWS
 #include FORK_HOOKS_OWN_DRAWS // A test's own preparation of draws (SpeculatedDraw, PipelineCache).
 #else
+struct VertexTableReads { // (As the engine's, without the words.)
+	struct Read {
+		uint64_t address = 0;
+		uint32_t dwords  = 0;
+	};
+	uint32_t            count    = 0;
+	bool                complete = true;
+	std::array<Read, 2> reads;
+};
 struct SpeculatedDraw {
 	uint64_t backing_writes = 0, read_epoch = 0, read_after = 0;
 	bool     reads_current = false, global_reads_current = false;
+	struct {
+		VertexTableReads vertex_tables;
+		bool             valid = false;
+	} prepared;
+	struct { // SpeculatedReadSet, without its hashes.
+		struct Range {
+			uint64_t address = 0;
+			uint32_t size    = 0;
+		};
+		std::array<Range, 32> ranges;
+		uint32_t              count = 0;
+	} read_set;
 };
 #endif
 inline thread_local SpeculatedDraw* t_speculated_draw = nullptr;
@@ -305,6 +329,16 @@ struct BufferCache {
         return tables;
 	}
 	void     ApplyForkTouches(const std::vector<const void*>&) {}
+	struct WriteLog {
+		struct Write {
+			uint64_t begin = 0, end = 0;
+		};
+		uint64_t From() const { return 0; }
+		uint64_t End() const { return 0; }
+		Write    At(uint64_t) const { return {}; }
+	};
+	WriteLog GetWriteLog() const { return {}; }
+	void     LookForStop(GtStops::Table, uint64_t, uint64_t, uint64_t, const GtWaitedReads* = nullptr) const {}
 };
 #endif
 struct TextureCache {
@@ -316,7 +350,11 @@ struct TextureCache {
 };
 #ifndef FORK_HOOKS_OWN_DRAWS
 struct PipelineCache {
-	bool SpeculateGraphicsPrograms(HW::Context&, HW::Shader&, HW::UserConfig&, const BufferCache&, SpeculatedDraw&) {
+	static inline void (*s_prepare)(const HW::Shader&, SpeculatedDraw&) = nullptr; // (A test's.)
+	bool SpeculateGraphicsPrograms(HW::Context&, HW::Shader& sh, HW::UserConfig&, const BufferCache&, SpeculatedDraw& draw) {
+		if (s_prepare != nullptr) {
+			s_prepare(sh, draw);
+		}
 		return true;
 	}
 	static bool VertexTableCheck() { return false; }
@@ -367,8 +405,9 @@ public:
 	void            Restart(CommandProcessor&, std::span<const Cursor>) {}
 	SpeculatedDraw* Take(const uint32_t* packet) {
 		EXIT_IF(!number.empty() && number.at(packet) != next);
-		return nullptr;
+		return s_take != nullptr ? s_take(packet) : nullptr;
 	}
+	static inline SpeculatedDraw* (*s_take)(const uint32_t* packet) = nullptr; // (A test's.)
 	void                                Release(SpeculatedDraw*) { next++; }
 	void                                Halt() {}
 	void                                LoseStep() {}
@@ -434,6 +473,7 @@ public:
 	DrawForker*    GetForker() const noexcept { return m_forker.get(); }
 	HW::Shader&    GetShCtx() { return m_sh_ctx; }
 	HW::UserSgprType GetUserDataMarker() const { return m_user_data_marker; }
+	void             LookForStop(uint64_t vaddr, uint64_t size) const;
 
 	RenderContext&                  m_renderer;
 	HW::Context                     m_ctx;
@@ -478,6 +518,11 @@ inline bool GraphicsRunDebugDumpEnabled() { return false; }
 inline bool RecentPm4Enabled() { return false; }
 inline void RecordRecentPm4(const uint32_t*, uint32_t) {}
 inline bool VerifyPm4FastRegsEnabled() { return false; }
+#ifndef FORK_HOOKS_OWN_GT_WHERE
+constexpr std::array<uint8_t, 256> GtPlaces {};
+inline uint8_t GtEnterPacket(const BufferCache&, uint8_t, uint32_t) { return 0; } // (KYTY_GT_WHERE is off here: see gt_stops_tests.)
+inline void GtLeavePacket(const BufferCache&) {}
+#endif
 inline void VerifyPm4FastRegsRun(CommandProcessor&, const uint32_t*, uint32_t, uint32_t, uint32_t, const HW::Shader&,
                                  HW::UserSgprType) {}
 

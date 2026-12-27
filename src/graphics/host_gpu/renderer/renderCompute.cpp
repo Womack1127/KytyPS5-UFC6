@@ -2588,6 +2588,7 @@ bool RenderExecutor::DispatchDirect(uint64_t submit_id, CommandBuffer& buffer,
 	}
 
 	Common::LockGuard lock(m_context.GetMutex());
+	GtWhere::Mark(GtWhere::LookUp); // KYTY_GT_WHERE. (Up to here: Start, see ProcessPm4.)
 	if (sh_ctx.GetCs().cs_regs.data_addr == 0) {
 		LOGF("GraphicsRenderDispatchDirect: temporary: ignoring dispatch with null CS shader, "
 		     "groups=%ux%ux%u mode=%u\n",
@@ -2646,6 +2647,7 @@ bool RenderExecutor::DispatchDirect(uint64_t submit_id, CommandBuffer& buffer,
 		return m_context.GetPipelineCache().GetComputeProgram(cs_regs, sh_regs, input_info,
 		                                                      ProgramWait::Wait, nullptr, &mode);
 	}();
+	GtWhere::Mark(GtWhere::Caches);
 	if (!compute_program) {
 		// Temporary until RT is implemented.
 		return true;
@@ -3115,6 +3117,7 @@ bool RenderExecutor::DispatchDirect(uint64_t submit_id, CommandBuffer& buffer,
 		                  m_context.GetCommandScheduler().CurrentTick());
 	}
 
+	GtWhere::Mark(GtWhere::Record);
 	auto&      scheduler = m_context.GetCommandScheduler();
 	AsyncSlice async_slice;
 	async_slice.Begin(m_context, buffer, input_info.stage, bindings, pipeline, m_track_entries);
@@ -3310,6 +3313,7 @@ bool RenderExecutor::DispatchIndirect(uint64_t submit_id, CommandBuffer& buffer,
 		KYTY_PROFILER_BLOCK("DispatchIndirect::Lock");
 		return Common::LockGuard(m_context.GetMutex());
 	}();
+	GtWhere::Mark(GtWhere::LookUp);
 	// KYTY_SKIP_EMPTY_INDIRECT=1: arguments the CPU wrote (no GPU-written byte) that ask for no
 	// groups run nothing, so neither the program nor its bindings are prepared (upstream
 	// be5915c24). Off by default: it trusts the GPU-written tracking of the arguments, and the
@@ -3344,6 +3348,7 @@ bool RenderExecutor::DispatchIndirect(uint64_t submit_id, CommandBuffer& buffer,
 		    cs_regs, buffer.GetRegisters().GetShaderRegisters(), input_info, ProgramWait::Wait,
 		    nullptr, thread_dimensions ? nullptr : &mode);
 	}();
+	GtWhere::Mark(GtWhere::Caches);
 	if (!compute_program) {
 		// Temporary until RT is implemented.
 		return true;
@@ -3568,6 +3573,7 @@ bool RenderExecutor::DispatchIndirect(uint64_t submit_id, CommandBuffer& buffer,
 		                cs_regs.cs_regs.num_thread_y, cs_regs.cs_regs.num_thread_z);
 	}
 	auto& dispatch_buf = bda_capture.active ? m_context.GetCommandScheduler().Current() : buffer;
+	GtWhere::Mark(GtWhere::Record);
 	// KYTY_HAIR_QUEUE: the last job of the hair stage. (Thread counts need a pass of ours first.)
 	AsyncSlice async_slice;
 	if (HairQueueMode() != HairQueue::Off && !thread_dimensions && !bda_capture.active) [[unlikely]] {

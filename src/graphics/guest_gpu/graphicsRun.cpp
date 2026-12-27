@@ -26,6 +26,8 @@
 #include "graphics/host_gpu/renderer/debug.h"
 #include "graphics/host_gpu/renderer/dlssg.h"
 #include "graphics/host_gpu/renderer/drainStats.h"
+#include "graphics/host_gpu/renderer/gtStops.h"
+#include "graphics/host_gpu/renderer/gtWhere.h"
 #include "graphics/host_gpu/renderer/hitchLine.h"
 #include "graphics/host_gpu/renderer/pipeline/shaderResourceBarrier.h"
 #include "graphics/host_gpu/renderer/render.h"
@@ -517,6 +519,10 @@ void CommandProcessor::DrainSplitBackend(const char* reason) {
 	}
 }
 
+void CommandProcessor::LookForStop(uint64_t vaddr, uint64_t size) const {
+	m_renderer.GetBufferCache().LookForStop(GtStops::Registers, vaddr, size, g_gt_stops.NextItem());
+}
+
 bool CommandProcessor::IsRangeGpuDirtyHint(uint64_t vaddr, uint64_t size) const noexcept {
 	if (size == 0) {
 		return false;
@@ -624,6 +630,7 @@ static void DebugFrameLimit(CommandScheduler& scheduler) {
 		    target - std::chrono::steady_clock::now() > std::chrono::milliseconds(1)) {
 			scheduler.Flush();
 		}
+		const GtWhere::Scope place(GtWhere::Cap);
 		std::this_thread::sleep_until(target - std::chrono::milliseconds(1));
 		while (std::chrono::steady_clock::now() < target) {
 			_mm_pause();
@@ -769,6 +776,7 @@ void GuestGpu::ProcessCommands() {
 		}
 		// Commands run between packets on behalf of other threads.
 		DrainStats::Pm4OpScope op(DrainStats::NoPm4Op);
+		const GtWhere::Scope   place(GtWhere::Events);
 		command();
 	}
 }
@@ -1508,6 +1516,9 @@ void CommandProcessor::WaitRegMem(uint32_t func, const T* addr, T ref, T mask, u
 // whose first bytes are `value`.
 static void QueueSyncWrite(const char* kind, const void* address, uint64_t size, uint64_t value) {
 	CommandScheduler::NoteGuestLabel(reinterpret_cast<uint64_t>(address), size, value);
+	if (GtWhere::t_on) [[unlikely]] {
+		g_gt_stops.OwnWrite(reinterpret_cast<uint64_t>(address), address != nullptr ? size : 0u);
+	}
 	if (FrameCapture::IsActive()) [[unlikely]] {
 		FrameCapture::NoteEopWrite(reinterpret_cast<uint64_t>(address), size, value);
 	}
@@ -1909,6 +1920,10 @@ void GuestGpu::ThreadRun(void* data) {
 	ReserveCoreForCurrentThread(KYTY_GETENV("KYTY_GPU_CORE"), "gpu");
 	StartThreadDumper();
 	StartFreezeReporter();
+	GtWhere::Attach(); // KYTY_GT_WHERE
+	struct GtWhereEnd {
+		~GtWhereEnd() { GtWhere::Detach(); }
+	} gt_where_end;
 
 	// KYTY_DEBUG_QUEUES=1: every 5 s, for each queue with work, the submissions completed and the
 	// blocked passes in the window, the submissions pending, and the packet the last blocked pass
@@ -2530,7 +2545,10 @@ Pm4ProcessResult CommandProcessor::Process(Pm4Execution&             execution,
 		m_submission_created_start = created;
 	}
 
-	ProcessPm4(execution);
+	{
+		const GtWhere::Scope place(GtWhere::Registers); // (In between: Events.)
+		ProcessPm4(execution);
+	}
 	DrainStats::SetPm4Op(DrainStats::NoPm4Op);
 	if (execution.m_buffer_stack.empty()) {
 		m_last_submission_created = pipelines.GraphicsPipelinesCreated() +
@@ -2685,9 +2703,111 @@ KYTY_PM4_NOINLINE static void VerifyPm4FastRegsRun(CommandProcessor& cp, const u
 	}
 }
 
+// KYTY_GT_WHERE, around each packet's handler: this thread's place, and the dry run's items and vertex tables (GtStops).
+namespace {
+constinit VertexTableReads g_gt_vertex_reads {}; // Of a draw that nobody prepared ahead.
+constinit GtWaitedReads    g_gt_waited_reads {};
+constinit GtShaderReads    g_gt_shader_reads {};
+} // namespace
+
+// By opcode: where this thread is in the packet's handler. 0, for most packets: they are no items, and nothing changes.
+constexpr uint8_t GtDraw = 0x80; // (In Registers until DrawPhaseTimer::Begin.)
+constexpr uint8_t GtNop  = 0x40; // (Its custom code says what it is.)
+static_assert(GtWhere::Registers == 0 && GtWhere::Kinds <= GtNop);
+static constexpr auto GtPlaces = [] {
+	std::array<uint8_t, 256> places {};
+	places[Pm4::IT_DISPATCH_DIRECT] = places[Pm4::IT_DISPATCH_INDIRECT] = GtWhere::Start; // Its next places: RenderExecutor::DispatchDirect.
+	for (const auto opcode: {Pm4::IT_EVENT_WRITE, Pm4::IT_EVENT_WRITE_EOP, Pm4::IT_EVENT_WRITE_EOS, Pm4::IT_RELEASE_MEM, Pm4::IT_ACQUIRE_MEM,
+	                         Pm4::IT_WRITE_DATA, Pm4::IT_DMA_DATA, Pm4::IT_COPY_DATA, Pm4::IT_WAIT_REG_MEM, Pm4::IT_WAIT_REG_MEM_64,
+	                         Pm4::IT_PFP_SYNC_ME, Pm4::IT_REWIND, Pm4::IT_SET_PREDICATION, Pm4::IT_COND_EXEC, Pm4::IT_GET_LOD_STATS}) {
+		places[opcode] = GtWhere::Events;
+	}
+	for (const auto opcode: {Pm4::IT_DRAW_INDEX_2, Pm4::IT_DRAW_INDEX_OFFSET_2, Pm4::IT_DRAW_INDEX_AUTO, Pm4::IT_DRAW_INDIRECT,
+	                         Pm4::IT_DRAW_INDEX_INDIRECT, Pm4::IT_DRAW_INDIRECT_MULTI, Pm4::IT_DRAW_INDEX_INDIRECT_MULTI,
+	                         Pm4::IT_DISPATCH_DRAW_PREAMBLE}) {
+		places[opcode] = GtDraw; // (IsDrawOpcode.)
+	}
+	places[Pm4::IT_NOP] = GtNop;
+	return places;
+}();
+static uint8_t GtNopPlace(uint32_t custom) {
+	return custom == Pm4::R_ZERO || custom == Pm4::R_PUSH_MARKER || custom == Pm4::R_POP_MARKER || custom == Pm4::R_CONTEXT_STATE ? GtWhere::Registers : GtWhere::Events;
+}
+
+static void GtLookAtVertexTables(const BufferCache& buffers, const VertexTableReads& tables, const GtWaitedReads* waited) {
+	for (uint32_t i = 0; i < tables.count; i++) {
+		const auto address = tables.reads[i].address;
+		const auto bytes   = tables.reads[i].dwords * sizeof(uint32_t);
+		buffers.LookForStop(GtStops::Vertices, address, bytes, g_gt_stops.NextItem() - 1u, waited);
+	}
+}
+
+// An item begins that the dry run wants to know of. A draw's or compute step's shader tables: those that were read ahead, and
+// those that this thread reads itself (GtWatchShaderReads, pipelineCache.cpp).
+KYTY_PM4_NOINLINE static void GtNoteItem(const BufferCache& buffers, uint8_t place) {
+	g_gt_stops.Items(buffers.GetWriteLog());
+	if (!g_gt_stops.Looking() || (place != GtDraw && place != GtWhere::Start)) {
+		return;
+	}
+	const auto* draw          = t_speculated_draw;
+	g_gt_shader_reads.buffers = &buffers;
+	g_gt_shader_reads.count   = 0;
+	t_gt_shader_reads         = &g_gt_shader_reads;
+	for (uint32_t i = 0; draw != nullptr && i < draw->read_set.count; i++) {
+		if (const auto& read = draw->read_set.ranges[i]; g_gt_shader_reads.First(read.address, read.size)) {
+			buffers.LookForStop(GtStops::Shaders, read.address, read.size, g_gt_stops.NextItem() - 1u);
+		}
+	}
+	if (place == GtWhere::Start) {
+		return;
+	}
+	if (draw != nullptr && draw->prepared.valid && draw->prepared.vertex_tables.complete) {
+		GtLookAtVertexTables(buffers, draw->prepared.vertex_tables, nullptr);
+	} else {
+		g_gt_vertex_reads.count    = 0;
+		g_gt_vertex_reads.complete = true;
+		g_gt_waited_reads.count    = 0;
+		t_vertex_table_reads       = &g_gt_vertex_reads;
+		t_gt_waited_reads          = &g_gt_waited_reads;
+	}
+}
+
+KYTY_PM4_NOINLINE static void GtLookBehindPacket(const BufferCache& buffers) {
+	t_vertex_table_reads = nullptr;
+	t_gt_shader_reads    = nullptr;
+	if (std::exchange(t_gt_waited_reads, nullptr) != nullptr) {
+		GtLookAtVertexTables(buffers, g_gt_vertex_reads, &g_gt_waited_reads);
+	}
+}
+
+// (On the GPU thread, with the switch on, for a packet that GtPlaces has.) If this is not 0, GtLeavePacket has to follow.
+static uint8_t GtEnterPacket(const BufferCache& buffers, uint8_t place, uint32_t custom) {
+	if (place != GtDraw) {
+		if (place == GtNop) {
+			place = GtNopPlace(custom);
+			if (place == 0) {
+				return 0;
+			}
+		}
+		GtWhere::Set(static_cast<GtWhere::Kind>(place));
+	}
+	if (g_gt_stops.Due()) [[unlikely]] {
+		GtNoteItem(buffers, place);
+	}
+	return place;
+}
+static void GtLeavePacket(const BufferCache& buffers) {
+	GtWhere::Set(GtWhere::Registers);
+	if (t_gt_shader_reads != nullptr) [[unlikely]] {
+		GtLookBehindPacket(buffers);
+	}
+}
+
 void CommandProcessor::ProcessPm4(Pm4Execution& execution) {
 	// KYTY_DEBUG_DRAW_PHASES: the time in each handler and between them (see Pm4OpTimer).
 	static const bool timed          = DrawPhaseTimer::Hash() != 0;
+	// That, or KYTY_GT_WHERE: something is to be done around each handler.
+	static const bool watched        = DrawPhaseTimer::Wanted() != 0;
 	static const bool cpx            = DrainStats::CpSplitStatsEnabled();
 	const bool        fast_regs      = Pm4FastRegsEnabled();
 	const bool        verify_fast    = VerifyPm4FastRegsEnabled();
@@ -2918,12 +3038,21 @@ void CommandProcessor::ProcessPm4(Pm4Execution& execution) {
 			t_speculated_draw = m_speculator->Take(packet);
 		}
 		uint64_t handler_start = 0;
-		if (timed) [[unlikely]] {
-			handler_start = DrawPhaseTimer::Now();
-			if (handler_end != 0) {
-				g_pm4_ops.between += handler_start - handler_end;
+		uint8_t  gt_place      = 0;
+		if (watched) [[unlikely]] {
+			if (GtWhere::t_on) {
+				gt_place = GtPlaces[opcode & 0xffu];
+				if (gt_place != 0) {
+					gt_place = GtEnterPacket(m_renderer.GetBufferCache(), gt_place, KYTY_PM4_R(packet_header));
+				}
 			}
-			g_pm4_ops.outcome = Pm4OpTimer::Drawn;
+			if (timed) {
+				handler_start = DrawPhaseTimer::Now();
+				if (handler_end != 0) {
+					g_pm4_ops.between += handler_start - handler_end;
+				}
+				g_pm4_ops.outcome = Pm4OpTimer::Drawn;
+			}
 		}
 		// KYTY_DEBUG_CP_SPLIT_STATS: per-frame handler classes for the CP split (tl cpx).
 		uint64_t          cpx_start = 0;
@@ -2942,20 +3071,25 @@ void CommandProcessor::ProcessPm4(Pm4Execution& execution) {
 			                            : DrainStats::g_cpx_other)
 			    .fetch_add(cpx_end - cpx_start, std::memory_order_relaxed);
 		}
-		if (timed) [[unlikely]] {
-			handler_end       = DrawPhaseTimer::Now();
-			const auto ticks = handler_end - handler_start;
-			g_pm4_ops.ticks[opcode] += ticks;
-			g_pm4_ops.counts[opcode]++;
-			if (opcode == Pm4::IT_NOP) {
-				const auto r = KYTY_PM4_R(packet_header) & 63u;
-				g_pm4_ops.nop_ticks[r] += ticks;
-				g_pm4_ops.nop_counts[r]++;
+		if (watched) [[unlikely]] {
+			if (gt_place != 0) {
+				GtLeavePacket(m_renderer.GetBufferCache());
 			}
-			if (IsDrawOpcode(opcode)) {
-				const auto kind = opcode == Pm4::IT_DRAW_INDEX_AUTO ? 1u : 0u;
-				g_pm4_ops.outcome_ticks[kind][g_pm4_ops.outcome] += ticks;
-				g_pm4_ops.outcome_counts[kind][g_pm4_ops.outcome]++;
+			if (timed) {
+				handler_end       = DrawPhaseTimer::Now();
+				const auto ticks = handler_end - handler_start;
+				g_pm4_ops.ticks[opcode] += ticks;
+				g_pm4_ops.counts[opcode]++;
+				if (opcode == Pm4::IT_NOP) {
+					const auto r = KYTY_PM4_R(packet_header) & 63u;
+					g_pm4_ops.nop_ticks[r] += ticks;
+					g_pm4_ops.nop_counts[r]++;
+				}
+				if (IsDrawOpcode(opcode)) {
+					const auto kind = opcode == Pm4::IT_DRAW_INDEX_AUTO ? 1u : 0u;
+					g_pm4_ops.outcome_ticks[kind][g_pm4_ops.outcome] += ticks;
+					g_pm4_ops.outcome_counts[kind][g_pm4_ops.outcome]++;
+				}
 			}
 		}
 		if (speculated) {

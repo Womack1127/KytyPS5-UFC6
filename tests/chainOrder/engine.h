@@ -19,6 +19,7 @@
 // Absent in an engine from before KYTY_CHAIN_FLUSH_ORDER: the test then shows what that one records.
 #if __has_include("graphics/host_gpu/renderer/chainOrder.h")
 #include "graphics/host_gpu/renderer/chainOrder.h"
+#include "graphics/host_gpu/renderer/gtWhere.h" // (Its marks are off here.)
 #define CHAIN_ORDER_KNOWN 1
 #else
 #define CHAIN_ORDER_KNOWN 0
