@@ -200,6 +200,7 @@ void LaunchLastStartText(const LaunchSession *s, wchar_t *out, int n);   /* Home
 /* The picker's text for the chosen value of LO_PRO, which is not "PS5 Pro + ..." without PS5 Pro mode. */
 const wchar_t *LaunchUpscalerName(const int *v, int value);
 void LaunchFormatSummaryRan(const int *v, int mode, wchar_t *out, int n);   /* mode: LUP_ of the run it is about */
+const wchar_t *LaunchVerTest(const wchar_t *v);              /* the "-test<n>" in a tester version's name, NULL in a release's */
 int  LaunchVerNewer(const wchar_t *a, const wchar_t *b);     /* version a is newer than b */
 void LaunchLogEnding(const char *log, char *out, int cap);  /* the end of a play log, for the issue form */
 /* why the game ended, in plain words, when the end of its log names a cause we know; else empty */

@@ -571,6 +571,13 @@ target_include_directories(fault_guard_tests PRIVATE ${inc_headers})
 find_package(Threads)
 target_link_libraries(fault_guard_tests PRIVATE Threads::Threads)
 
+add_executable(windows_schedule_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/WindowsScheduleTests.cpp"
+	src/common/windowsSchedule.cpp src/common/switches.cpp)
+target_include_directories(windows_schedule_tests PRIVATE ${inc_headers})
+if(NOT WIN32)
+	target_include_directories(windows_schedule_tests PRIVATE "${KYTY_TESTS_DIR}/windowsSchedule/stubs")
+endif()
+
 add_executable(crowd_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/CrowdTests.cpp"
 	src/graphics/host_gpu/renderer/crowd.cpp src/common/switches.cpp)
 target_include_directories(crowd_tests PRIVATE ${inc_headers})
@@ -963,6 +970,7 @@ if(BUILD_TESTING)
 	add_test(NAME bit_array COMMAND $<TARGET_FILE:bit_array_tests>)
 	add_test(NAME core_rank COMMAND $<TARGET_FILE:core_rank_tests>)
 	add_test(NAME fault_guard COMMAND $<TARGET_FILE:fault_guard_tests>)
+	add_test(NAME windows_schedule COMMAND $<TARGET_FILE:windows_schedule_tests>)
 	add_test(NAME crowd COMMAND $<TARGET_FILE:crowd_tests>)
 	add_test(NAME debug_pictures COMMAND $<TARGET_FILE:debug_pictures_tests>)
 	add_test(NAME pad_map COMMAND $<TARGET_FILE:pad_map_tests>)
@@ -1085,6 +1093,7 @@ if(BUILD_TESTING)
 		bit_array_tests
 		core_rank_tests
 		fault_guard_tests
+		windows_schedule_tests
 		crowd_tests
 		debug_pictures_tests
 		pad_map_tests

@@ -16,6 +16,7 @@
 #include "common/threads.h"
 #include "common/virtualMemory.h"
 #include "common/switches.h"
+#include "common/windowsSchedule.h"
 
 namespace Libs::Graphics::Dlss {
 void Probe(const char* tag); // graphics/host_gpu/renderer/dlss.h (a test, KYTY_DLSS_PROBE=1)
@@ -1119,6 +1120,9 @@ static int Main(int argc, char* argv[]) {
 		KYTY_INTERNAL_PRINTF("Cheat file sets gpu-timestamp-scale %u\n", scale);
 	}
 	std::fflush(stdout);
+	// What the engine asks of Windows' scheduler (KYTY_WIN_*). Before Run, so that a start that fails has the line, too.
+	const auto cores = Libs::Graphics::CountHostCores();
+	Common::WindowsSchedule::Begin(Libs::Graphics::PlanReservedCores(cores.all, cores.fast).gpu);
 
 	Libs::Graphics::Dlss::Probe("before Run");
 	Run(options);

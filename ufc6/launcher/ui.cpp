@@ -1890,7 +1890,7 @@ static DWORD WINAPI UpdateCheckWorker(LPVOID param)
 {
     wchar_t url[256], tmp[MAX_PATH], file[MAX_PATH];
     /* a test version is offered newer test versions, too: /releases/latest never names one */
-    const int tester = wcsstr(g_myVer, L"-test") != NULL;
+    const int tester = LaunchVerTest(g_myVer) != NULL;
     _snwprintf(url, 256, L"https://api.github.com/repos/%s/%s&t=%lu", UPD_REPO + 19,
                tester ? L"releases?per_page=10" : L"releases/latest?", GetTickCount()); url[255] = 0;
     GetTempPathW(MAX_PATH, tmp);

@@ -1636,6 +1636,7 @@ void LaunchGetLastSession(LaunchSession *out)
 }
 
 static int g_skipAfterCrash;
+static const wchar_t *g_ownVer = BRAND_VERSION;   /* the self-test puts other names here */
 static int g_dryStart;   /* the self-test: LaunchStart writes the patch file, sets the environment and stops there */
 
 /* 1 when the next start would be a crash report run: the last engine exit was a crash and the run before it was not
@@ -1824,6 +1825,10 @@ int LaunchStart(const int *v, const LaunchConfig *cfg, wchar_t *msg, int n)
     /* Crash report mode (any card): the lost device names its draw or dispatch; a marker per draw, about 13% FPS in replays
        (34.8 / 36.7 against 41.7 / 40.4 fps). */
     Env(L"KYTY_DEBUG_GPU_CHECKPOINTS", checkpoints ? L"1" : NULL);
+
+    /* Test versions only: Windows is asked not to save power on the game (src/common/windowsSchedule.h). Nobody has seen
+       Windows' answer yet; the log's "windows-sched:" line brings it. KYTY_WIN_POWER=0 in launcher-env.txt turns it off. */
+    Env(L"KYTY_WIN_POWER", LaunchVerTest(g_ownVer) ? L"1" : NULL);
 
     /* Test hook for switch bisects: <runDir>\launcher-env.txt, one KYTY_NAME=value per line (# = comment,
        empty value = unset), applied after everything above. */
@@ -2179,11 +2184,13 @@ void LaunchLogSkipped(const char *log, char *out, int cap)
     }
 }
 
+const wchar_t *LaunchVerTest(const wchar_t *v) { return wcsstr(v, L"-test"); }
+
 /* v1.3.5.1 has a 4th number (the 1.3.5 hotfix). The 5th tells a tester version (1, 2, ...) from the release it leads to,
    which is newer: before, players of "v1.3.5-test3" were never offered v1.3.5. "-AMD" is no version. */
 static void VerNums(const wchar_t *v, int out[5])
 {
-    const wchar_t *test = wcsstr(v, L"-test");
+    const wchar_t *test = LaunchVerTest(v);
     ZeroMemory(out, 5 * sizeof *out);
     out[4] = test ? _wtoi(test + 5) : INT_MAX;                       /* "-testing1" (old AMD builds) reads as 0 */
     if (*v == L'v' || *v == L'V') v++;
@@ -3623,6 +3630,62 @@ static int BaseUpscaleLog(const wchar_t *root)
     return 0;
 }
 
+/* this process gets its own variables back (both texts are used up) */
+static void KytyEnvBack(wchar_t *before, wchar_t *after)
+{
+    for (int back = 0; back < 2; back++)
+        for (wchar_t *l = back ? before : after; *l; ) {
+            wchar_t *nl = wcschr(l, L'\n'), *eq = wcschr(l, L'='); *nl = 0;
+            if (eq && eq < nl) { *eq = 0; Env(l, back ? eq + 1 : NULL); }
+            l = nl + 1;
+        }
+}
+
+/* Real starts, up to the start itself: a test version asks Windows not to save power, a release does not, and
+   launcher-env.txt has the last word in both. */
+static int WinPowerStarts(const wchar_t *root, const char *miniPatch)
+{
+    static const struct { const wchar_t *ver; const char *file; const wchar_t *power; int code; } STARTS[] = {
+        { L"v1.3.7-test5", "", L"1", 9171 }, { L"v1.3.7-test12-AMD", "", L"1", 9171 },
+        { L"v1.3.7", "", NULL, 9172 }, { L"v1.3.7-AMD", "", NULL, 9172 }, { L"v1.3.5.1", "", NULL, 9172 },
+        { L"v1.3.7-test5", "KYTY_WIN_POWER=0\n", L"0", 9173 }, { L"v1.3.7-test5", "KYTY_WIN_POWER=\n", NULL, 9173 },
+        { L"v1.3.7", "KYTY_WIN_POWER=1\n", L"1", 9174 } };
+    static wchar_t env[32768];
+    wchar_t p[MAX_PATH], envTxt[MAX_PATH], msg[300];
+    LaunchConfig c; ZeroMemory(&c, sizeof c);
+    JoinPath(c.runDir, MAX_PATH, root, L"run"); JoinPath(c.gameDir, MAX_PATH, root, L"game"); JoinPath(c.dlssDir, MAX_PATH, root, L"dlss");
+    JoinPath(c.shaderDir, MAX_PATH, root, L"shaders"); wcscpy(c.userName, L"Player");
+    JoinPath(envTxt, MAX_PATH, c.runDir, L"launcher-env.txt");
+    JoinPath(p, MAX_PATH, c.runDir, L"portheon-patch.json"); if (!PutText(p, miniPatch)) return 9170;
+    JoinPath(p, MAX_PATH, c.runDir, L"kyty_emulator.exe");   if (!PutText(p, "x")) return 9170;
+    JoinPath(p, MAX_PATH, c.gameDir, L"eboot.bin");          if (!PutText(p, "x")) return 9170;
+    int v[NLOPTS]; for (int i = 0; i < NLOPTS; i++) v[i] = LOPTS[i].def;
+    v[LO_PRO] = 0;
+    for (int i = 0; i < (int)(sizeof STARTS / sizeof STARTS[0]); i++) {
+        g_ownVer = STARTS[i].ver;
+        Env(L"KYTY_WIN_POWER", i & 1 ? L"1" : NULL);         /* left from outside: a release does not pass it on */
+        if (!PutText(envTxt, STARTS[i].file) || LaunchStart(v, &c, msg, 300)) return 9170;
+        KytyEnv(env, 32768);
+        if (!EnvIs(env, L"KYTY_WIN_POWER", STARTS[i].power)) return STARTS[i].code;
+        if (!EnvIs(env, L"KYTY_WIN_PRIORITY", NULL)) return 9175;                /* only by hand */
+    }
+    return 0;
+}
+
+static int SelfTestWinPower(const char *miniPatch)
+{
+    static wchar_t before[32768], after[32768];
+    wchar_t tmp[MAX_PATH], name[64], root[MAX_PATH]; int bad;
+    if (wcscmp(g_ownVer, BRAND_VERSION)) return 9176;                          /* a real start goes by this launcher's own name */
+    GetTempPathW(MAX_PATH, tmp); _snwprintf(name, 64, L"_ufc6-winpower-%lu", GetCurrentProcessId()); name[63] = 0;
+    JoinPath(root, MAX_PATH, tmp, name);
+    BaseUpscaleFolders(root, 1); KytyEnv(before, 32768);
+    g_dryStart = 1; bad = WinPowerStarts(root, miniPatch); g_dryStart = 0; g_ownVer = BRAND_VERSION;
+    KytyEnv(after, 32768); KytyEnvBack(before, after);
+    BaseUpscaleFolders(root, 0);
+    return bad;
+}
+
 static int SelfTestBaseUpscale(const char *miniPatch)
 {
     const LaunchOpt *o = &LOPTS[LO_BASEUP];
@@ -3635,13 +3698,7 @@ static int SelfTestBaseUpscale(const char *miniPatch)
     BaseUpscaleFolders(root, 1);
     KytyEnv(before, 32768);
     g_dryStart = 1; bad = BaseUpscaleStarts(root, miniPatch); g_dryStart = 0;
-    KytyEnv(after, 32768);                                                   /* this process gets its own variables back */
-    for (int back = 0; back < 2; back++)
-        for (wchar_t *l = back ? before : after; *l; ) {
-            wchar_t *nl = wcschr(l, L'\n'), *eq = wcschr(l, L'='); *nl = 0;
-            if (eq && eq < nl) { *eq = 0; Env(l, back ? eq + 1 : NULL); }
-            l = nl + 1;
-        }
+    KytyEnv(after, 32768); KytyEnvBack(before, after);
     if (!bad) bad = BaseUpscaleLog(root);
     BaseUpscaleFolders(root, 0);
     if (bad) return bad;
@@ -4304,6 +4361,8 @@ int LaunchSelfTest(void)
     {
         const int bu = SelfTestBaseUpscale(MINI_PATCH);
         if (bu) return bu;
+        const int wp = SelfTestWinPower(MINI_PATCH);
+        if (wp) return wp;
     }
 
     /* 6. Real portheon-patch.json byte-for-byte check (if present on this PC) */
