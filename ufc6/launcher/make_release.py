@@ -132,6 +132,13 @@ On Radeon RX 6000 cards one of them, which crashed AMD's shader compiler in the 
 Multi-thread rendering is new and untested on AMD cards: if the game crashes, turn it off first.
 If your game is stuck at 30 FPS, try Settings > Graphics > Faster screen copy.
 {amd_note}
+G-SYNC AND FREESYNC SCREENS
+There is nothing to turn on in the launcher. Its defaults already fit such a screen: the game is capped at 60 FPS and
+each finished picture is shown at once (Settings > Display: 60 FPS, Mailbox, Fullscreen). What you have to do:
+turn G-Sync or FreeSync on in your graphics driver and in the screen's own menu, and set the screen's high refresh
+rate in Windows. We could not check this on such a screen yet. If the picture tears or stutters, try Fifo in place of
+Mailbox and tell us which one was better.
+
 PARSECTAGON ONLINE (overlay by thyaguster)
 The Parsectagon overlay is included: Casual, Ranked and Championship online lobbies, blood presets, rulesets
 and more. It is off until you turn on Settings > Game > Online mode (Parsectagon). Then press F10 in game.

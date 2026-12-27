@@ -91,7 +91,7 @@ const LaunchOpt LOPTS[NLOPTS] = {
       L"60 FPS keeps frame pacing even. If your PC cannot hold 60, a cap it can hold feels smoother.",
       NULL, LTAB_DISPLAY, LK_SEG, 1, 0, 0, 0, 0, 5, { L"60 FPS", L"Off", L"50", L"40", L"30" } },   /* saved by index: append only */
     { "present", L"VSync / Present mode",
-      L"Mailbox: low lag, no tearing (older AMD drivers: like Fifo). Fifo: strict VSync. Immediate: can tear.",
+      L"Mailbox: low lag, no tearing. Fifo: strict VSync. Immediate: can tear.",   /* (longer was cut off on the page) */
       NULL, LTAB_DISPLAY, LK_SEG, 0, 0, 0, 0, 0, 3, { L"Mailbox", L"Fifo", L"Immediate" } },
     { "hdr", L"HDR10 output",
       L"Enable HDR10 presentation when supported by your display and Windows.",
