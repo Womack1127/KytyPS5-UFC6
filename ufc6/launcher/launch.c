@@ -2787,10 +2787,10 @@ static int UrlMeasure(const char *s, wchar_t *out)
      1. the PC and the settings. When less than LINKLOG would be left, each is cut to its `most` (together 1,242 with the address);
      2. after a crash the end of the log. It is made for the room there is (LaunchLogEnding), so what failed is always in it,
         whole, however long the rest is. m never changes it: it says why the game ended, and m only how fast it was;
-     3. how many long frames there were, and the longest, as many whole lines as still fit. Without a crash all three do;
-     4. m, in what is left, at most LINKMEASURE: whole lines, the most important ones. After a crash only when the three that
-        belong together (MW_NEED) are among them; the second and the third long frame give way when that is enough for them.
-        Else one line says where they are, when there is room for that. */
+     3. how many long frames there were, and the longest, as many whole lines as still fit. Without a crash all three do. With m
+        the third and then the second give way when that is enough for the three lines of m that belong together (MW_NEED);
+     4. m, in what is left, at most LINKMEASURE: whole lines, the most important ones. After a crash only when those three are
+        among them, else one line says where they are, when there is room for that. */
 static void IssueUrl(wchar_t url[LINKMAX + 1], const wchar_t *const val[NLINKFIELDS], const char *log, int crashed, const Measure *m)
 {
     static const struct { const wchar_t *key; int most; } LINK[NLINKFIELDS] = {
@@ -2827,7 +2827,7 @@ static void IssueUrl(wchar_t url[LINKMAX + 1], const wchar_t *const val[NLINKFIE
     room = LINKMAX - k - (int)wcslen(HITCHES);
     while (n >= 0 && HitchText(hitch, n, counted, w, 800) && UrlText(w, NULL, INT_MAX) > room) n--;
     const int whole = m && m->l[MW_WHERE] && m->l[MW_CACHE] && m->l[MW_BUFFERS];
-    if (crashed && whole) {
+    if (whole) {
         int need, frames = n;
         MeasureText(m, MW_NEED, 0, lines); need = (int)wcslen(MEASURE) + UrlMeasure(lines, NULL);
         while (frames > 1 && HitchText(hitch, frames, counted, w, 800) && UrlText(w, NULL, INT_MAX) + need > room) frames--;
@@ -3783,6 +3783,34 @@ static int SelfTestTake(char *out, const char *from, const char *start)   /* the
 }
 static int SelfTestRow(const char *name) { int i = 0; while (i < NML && strcmp(MEASURES[i].name, name)) i++; return i; }
 
+/* "Longest frames" of a link with measuring lines against the link without them (plain): the count and the longest frame stay; the
+   others go only for the three lines, and no more of them than it takes; without the three they could not have made room. 1 = some
+   went, 0 = none, -1 = wrong. */
+static int SelfTestFrames(const wchar_t *url, const wchar_t *plain, const Measure *m, int three)
+{
+    static char now[2100], was[2100], text[MTEXT]; static wchar_t w[800];
+    const wchar_t *h = wcsstr(plain, L"&hitches="), *u = wcsstr(url, L"&hitches="), *me = wcsstr(url, L"&measure=");
+    const int whole = m->l[MW_WHERE] && m->l[MW_CACHE] && m->l[MW_BUFFERS];
+    size_t a = u ? (me ? (size_t)(me - u) : wcslen(u)) : 0, b = h ? wcslen(h) : 0;
+    if ((h != NULL) != (u != NULL) || a > b || (u && wcsncmp(u, h, a))) return -1;
+    MeasureText(m, MW_NEED, 0, text);
+    const int need = 9 + UrlMeasure(text, NULL);
+    if (!u) return three || !whole || (int)wcslen(plain) + need > LINKMAX ? 0 : -1;
+    SelfTestLink(url, L"&hitches=", now, sizeof now); SelfTestLink(plain, L"&hitches=", was, sizeof was);
+    char *next = strchr(was, '\n');                                      /* behind the count and the longest frame */
+    next = next ? strchr(next + 1, '\n') : NULL;
+    if (a == b) {
+        if (three || !whole) return 0;
+        if (next) *next = 0;
+        w[MultiByteToWideChar(CP_UTF8, 0, was, (int)strlen(was), w, 799)] = 0;
+        return (int)(h - plain) + 9 + UrlText(w, NULL, INT_MAX) + need > LINKMAX ? 0 : -1;
+    }
+    if (!three || !next || (int)strlen(now) < (int)(next - was)) return -1;
+    next = strchr(was + strlen(now) + 1, '\n'); if (next) *next = 0;     /* with one frame more */
+    w[MultiByteToWideChar(CP_UTF8, 0, was, (int)strlen(was), w, 799)] = 0;
+    return (int)(h - plain) + 9 + UrlText(w, NULL, INT_MAX) + need > LINKMAX ? 1 : -1;
+}
+
 /* The measuring lines in the problem report (9240 to 9249). 0 = all fine. */
 static int SelfTestMeasure(int rounds)
 {
@@ -3876,31 +3904,46 @@ static int SelfTestMeasure(int rounds)
         memset(&m, 0x7F, sizeof m); if (snprintf(NULL, 0, "%s lines in this run: %d tight, %d failed", "launcher: card-memory", INT_MIN, INT_MIN) >= (int)sizeof m.cards) return 9244;
     }
 
-    /* less and less room, without a crash: "Longest frames" is as it is without the field; whole lines, the last one goes first */
-    for (int pad = 0, seen = 0; pad < 420; pad++) {
+    /* less and less room, without a crash: the third and the second long frame give way to the three lines; whole lines, the last one goes first */
+    for (int pad = 0, seen = 0, given = 0; pad < 420; pad++) {
         for (n = 0; n < NLINKFIELDS; n++) full[n] = FIELDS[n];
         for (n = 0; n < pad; n++) big[n] = L'('; big[n] = 0; full[5] = big;
         k = sprintf(lg, "%s", HEAD);
-        for (int i = 0; i < 4; i++) k += sprintf(lg + k, "hitch: frame %d took 90 ms: draws=4100 other 61.0ms mostly: x\r\n", i);
+        for (int i = 0; i < 4; i++) k += sprintf(lg + k, "hitch: frame %d took 90 ms: draws=4100 shader 61.0ms n=2 no-work 11.0ms n=2 mostly: building a shader\r\n", i);
         k += SelfTestWindow(lg + k, 1890, 89, "15.3", 15); k += sprintf(lg + k, LAT, 3); sprintf(lg + k, CARD, "now", 120);
         SelfTestFind(lg, &m); IssueUrl(url, full, lg, 0, &m); IssueUrl(plain, full, lg, 0, NULL);
-        if (wcslen(url) > LINKMAX || wcsstr(plain, L"&measure=") || wcsncmp(url, plain, wcslen(plain))) return 9245;
+        if (wcslen(url) > LINKMAX || wcsstr(plain, L"&measure=") || wcsncmp(url, plain, (size_t)(wcsstr(plain, L"&hitches=") - plain) + 9)) return 9245;
         n = SelfTestLink(url, L"&measure=", got, sizeof got);
         if (n == -2) return 9247;
+        const int given1 = SelfTestFrames(url, plain, &m, n > 0 && strstr(got, "\ngt-buffers: ") != NULL), base = (int)(n >= 0 ? wcsstr(url, L"&measure=") - url : (int)wcslen(url));
+        if (given1 < 0) return 9247;
+        given += given1;
         for (all = NML; all >= 0; all--) {                                /* the most that fits, and nothing else */
             if (all && !m.l[all - 1]) continue;
             MeasureText(&m, all, 1, text);
             if (n >= 0 && !strcmp(text, got)) break;
-            if ((int)wcslen(plain) + UrlMeasure(text, NULL) + 9 <= LINKMAX && UrlMeasure(text, NULL) + 9 <= LINKMEASURE) return 9247;
+            if (base + UrlMeasure(text, NULL) + 9 <= LINKMAX && UrlMeasure(text, NULL) + 9 <= LINKMEASURE) return 9247;
             if (all != MW_NEED) continue;
             MeasureText(&m, all, 0, text);                                /* the three, and only how many are left out */
             if (n >= 0 && !strcmp(text, got) && strstr(got, "\nlauncher: 7 more in report.txt")) { seen |= 1 << NML; break; }
-            if ((int)wcslen(plain) + UrlMeasure(text, NULL) + 9 <= LINKMAX) return 9247;
+            if (base + UrlMeasure(text, NULL) + 9 <= LINKMAX) return 9247;
         }
         if (n >= 0 && all < 0) return 9247;
         if (n >= 0) seen |= 1 << all;
         if (pad == 0 && !(n > 0 && !strncmp(got, "gt-where: ", 10) && strstr(got, "\ngt-buffers: "))) return 9247;
-        if (pad == 419 && (!(seen & (seen - 1)) || !(seen & 1 << NML))) return 9247;              /* there were several lengths */
+        if (pad == 419 && (!(seen & (seen - 1)) || !(seen & 1 << NML) || !given)) return 9247;              /* there were several lengths */
+    }
+    /* the same with a real PC, 3 long frames, a short and a long list of cheats: the three lines are there, and the longest frame */
+    for (int cheats = 0; cheats < 2; cheats++) {
+        static const wchar_t *const PC[NLINKFIELDS] = { L"Launcher: v1.4-test1 (public)", L"NVIDIA GeForce RTX 5060, 8 GB, driver 566.36 (32.0.15.6636)", L"AMD Ryzen 5 1600 Six-Core Processor (12 threads)",
+            L"Windows 11 24H2 (build 26100)", L"PPSA23566 01.006.000", L"High  \x00B7  PS5 Pro \x00B7 DLSS Quality \x00B7 1440p  \x00B7  60 FPS  \x00B7  Fullscreen  \x00B7  Cheats: Money" };
+        for (n = 0; n < NLINKFIELDS; n++) full[n] = PC[n];
+        if (cheats) { _snwprintf(big, 420, L"%s, Weekly points, No injuries, Unlock everything, Gear for everyone, No crowd, Pace, Longer fights, Max stamina for both fighters", PC[5]); full[5] = big; }
+        k = sprintf(lg, "%s", HEAD); k += SelfTestWindow(lg + k, 1890, 89, "15.3", 15); k += sprintf(lg + k, LAT, 3); k += sprintf(lg + k, FORK, 1);
+        for (int i = 0; i < 3; i++) k += sprintf(lg + k, "hitch: frame 895%d took 92 ms: draws=1846 other 91.0ms card-busy 17.5ms write-faults 1.2ms n=56 upload-wait 0.7ms n=2 no-work 0.1ms n=2 upload=5MiB mostly: drawing and other work\r\n", i);
+        SelfTestFind(lg, &m); IssueUrl(url, full, lg, 0, &m); IssueUrl(plain, full, lg, 0, NULL);
+        if (SelfTestLink(url, L"&measure=", got, sizeof got) < 0 || strncmp(got, "gt-where: ", 10) || !strstr(got, "\ngt-cache: ") || !strstr(got, "\ngt-buffers: ") || wcslen(url) > LINKMAX) return 9249;
+        if (SelfTestLink(url, L"&hitches=", got, sizeof got) < 0 || strncmp(got, "Long frames: 3 in play, 0 while loading\nhitch: frame 8950 ", 58) || SelfTestFrames(url, plain, &m, 1) != 1) return 9249;
     }
 
     /* after a crash "End of the log" is the one without the field, letter for letter. The endings are as the engine writes them */
@@ -3939,14 +3982,14 @@ static int SelfTestMeasure(int rounds)
             k += sprintf(lg + k, "%s%s%s", END[c].text, END[c].more, END[c].stack ? STACK : ""); if (fill == 2) SelfTestWindow(lg + k, 200, 89, "15.3", PARTS[parts]);
             SelfTestFind(lg, &m); IssueUrl(url, full, lg, 1, &m); IssueUrl(plain, full, lg, 1, NULL);
             if (wcslen(url) > LINKMAX) return 9245;
-            const wchar_t *e = wcsstr(plain, L"&error="), *h = wcsstr(plain, L"&hitches="), *u = wcsstr(url, L"&hitches="), *me = wcsstr(url, L"&measure=");
+            const wchar_t *e = wcsstr(plain, L"&error="), *h = wcsstr(plain, L"&hitches=");
             n = (int)(h ? h - plain : (int)wcslen(plain));
             if (!e || wcsncmp(url, plain, (size_t)n)) return 9246;        /* everything up to "Longest frames" */
             if (wcslen(url) > (size_t)n && url[n] != L'&') return 9246;
             if (SelfTestLink(url, L"&error=", got, sizeof got) < 0 || strstr(got, "gt-")) return 9246;
             for (int i = 0; i < 3 && pad == 0 && END[c].see[i]; i++) if (!strstr(got, END[c].see[i])) return 9246;
             n = SelfTestLink(url, L"&measure=", got, sizeof got);
-            if (n == -2 || (h != NULL) != (u != NULL)) return 9246;
+            if (n == -2) return 9246;
             const int three = n > 0 && strstr(got, "gt-where: ") && strstr(got, "\ngt-cache: ") && strstr(got, "\ngt-buffers: ");
             const int more = (int)wcslen(plain) + 9 + UrlMeasure("launcher: the measurements are in report.txt", NULL);
             if (three) { with++; if (strncmp(got, "gt-where: ", 10) || (parts == 2)) return 9246; }
@@ -3954,17 +3997,8 @@ static int SelfTestMeasure(int rounds)
                 if (wcsncmp(url, plain, wcslen(plain)) || (n >= 0 && strcmp(got, "launcher: the measurements are in report.txt")) || (n >= 0) != (more <= LINKMAX)) return 9246;
                 if (n >= 0) elsewhere++;
             }
-            if (u) {                                                      /* the count and the longest frame stay; the others go only for the three lines, and no more of them than it takes */
-                const size_t was = wcslen(h), is = me ? (size_t)(me - u) : wcslen(u);
-                if (is > was || wcsncmp(u, h, is)) return 9246;
-                if (is < was) {
-                    given++;
-                    SelfTestLink(url, L"&hitches=", got, sizeof got); if (!three || !strstr(got, "\nhitch: frame 890 ")) return 9246;
-                    MeasureText(&m, MW_NEED, 0, text); SelfTestLink(plain, L"&hitches=", other, sizeof other);
-                    const char *next = other + strlen(got); all = 1 + (int)strcspn(next + 1, "\n"); memmove(other, next, (size_t)all); other[all] = 0;
-                    if ((int)(wcslen(url) - (me ? wcslen(me) : 0)) + UrlMeasure(other, NULL) + 9 + UrlMeasure(text, NULL) <= LINKMAX) return 9246;
-                }
-            }
+            n = SelfTestFrames(url, plain, &m, three); if (n < 0) return 9246;
+            given += n;
         }
         if (!with || !elsewhere || !given) return 9246;                  /* all three happened */
     }
