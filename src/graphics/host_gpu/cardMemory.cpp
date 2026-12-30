@@ -104,8 +104,27 @@ int64_t NowMs() noexcept {
 std::atomic<int64_t> g_start_ms {0};
 std::atomic<int64_t> g_limit {0};
 
-void Print(Why why, const Snapshot& snapshot) noexcept {
+// What was given back since the start, and what the last line told of it. A lock, because the numbers belong together; it is
+// taken at most once a frame, and nothing is taken behind it.
+struct FreedTotals {
+	std::mutex mutex;
+	Freed      idle, kept;
+	int64_t    told = 0;
+};
+FreedTotals                    g_freed;
+std::atomic<EmptyIdleFunction> g_empty_idle {nullptr};
+FailureRule                    g_failure_rule;
+FailureRule                    g_rescue_rule; // of its own: a rescue takes no line from a failure
+
+void Print(Why why, Snapshot snapshot) noexcept {
 	try {
+		if (snapshot.gives) {
+			std::scoped_lock lock(g_freed.mutex);
+			const auto       bytes = g_freed.idle.bytes + g_freed.kept.bytes;
+			snapshot.freed_idle    = g_freed.idle;
+			snapshot.freed_kept    = g_freed.kept;
+			snapshot.freed_new     = bytes - std::exchange(g_freed.told, bytes);
+		}
 		std::printf("%s\n", Line(why, snapshot).c_str());
 		std::fflush(stdout);
 	} catch (const std::bad_alloc&) {
@@ -269,6 +288,7 @@ Snapshot Read() {
 	snapshot.budget    = totals.budget;
 	snapshot.spilled   = g_counters.Of(Group::Buffers, false);
 	snapshot.limit     = g_limit.load(std::memory_order_relaxed);
+	snapshot.gives     = GiveBack::Enabled();
 	snapshot.seconds   = (NowMs() - g_start_ms.load(std::memory_order_relaxed)) / 1000;
 	return snapshot;
 }
@@ -294,8 +314,7 @@ void Stop() {
 }
 
 void Failed() noexcept {
-	static FailureRule rule;
-	if (g_graphics.load(std::memory_order_acquire) != nullptr && Interval() > 0 && rule.Print(NowMs())) {
+	if (g_graphics.load(std::memory_order_acquire) != nullptr && Interval() > 0 && g_failure_rule.Print(NowMs())) {
 		Print(Why::Failed, Read());
 	}
 }
@@ -306,6 +325,41 @@ void SetLimit(uint64_t bytes) noexcept {
 	while ((lowest == 0 || limit < lowest) &&
 	       !g_limit.compare_exchange_weak(lowest, limit, std::memory_order_relaxed)) {
 	}
+}
+
+void NoteFreed(const Freed& idle, const Freed& kept) noexcept {
+	if (idle.entries + kept.entries == 0) {
+		return;
+	}
+	std::scoped_lock lock(g_freed.mutex);
+	g_freed.idle.entries += idle.entries;
+	g_freed.idle.bytes += idle.bytes;
+	g_freed.kept.entries += kept.entries;
+	g_freed.kept.bytes += kept.bytes;
+}
+
+void SetEmptyIdle(EmptyIdleFunction function) noexcept {
+	g_empty_idle.store(function, std::memory_order_release);
+}
+
+VkResult EmptyAndTryAgain(VmaAllocator allocator, const std::function<VkResult()>& again) {
+	const bool tell       = g_graphics.load(std::memory_order_acquire) != nullptr && Interval() > 0;
+	auto       snapshot   = tell ? Read() : Snapshot {}; // from before: what filled the card
+	const auto empty_idle = g_empty_idle.load(std::memory_order_acquire);
+	const auto idle       = empty_idle != nullptr ? empty_idle() : Freed {};
+	const auto kept       = EmptyKept(allocator);
+	NoteFreed(idle, kept);
+	const auto result = again();
+	const bool rescued = result == VK_SUCCESS;
+	if (tell && (!rescued || g_rescue_rule.Print(NowMs()))) {
+		snapshot.emptied_idle = idle.entries;
+		snapshot.emptied_kept = kept.entries;
+		Print(rescued ? Why::Rescued : Why::FailedTwice, snapshot);
+		if (!rescued) { // Always told, and the caller's own "failed" line, right after it, would say less.
+			g_failure_rule.Told(NowMs());
+		}
+	}
+	return result;
 }
 
 void NoteTight() noexcept {

@@ -31,6 +31,7 @@
 #include "graphics/host_gpu/renderer/image/tiler.h"
 #include "graphics/host_gpu/renderer/render.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
+#include "graphics/host_gpu/renderer/threadSampler.h"
 #include "graphics/shader/recompiler/ir/ShaderIR.h"
 #include "kernel/memory.h"
 
@@ -6430,6 +6431,30 @@ void TextureCache::RunGarbageCollector() {
 	(void)CollectGarbage(false);
 }
 
+// What the engine only keeps for later goes before pictures of the game do. Not under m_lock: freeing can be a call into the
+// driver, and a thread of the game that writes to a watched page waits for that lock (with a spin). So the two lists' own locks
+// are taken with none of the cache's held, and no order of locks is added. The caller has not looked at the cache yet.
+void TextureCache::GiveBackUnused(std::unique_lock<TrackingSpinLock>& lock) {
+	const auto order = GiveBack::For(m_total_used_memory, m_pressure_gc_memory, m_critical_gc_memory);
+	const auto frame = g_game_frames.load(std::memory_order_relaxed);
+	if (order.most == 0 || m_last_give_back_frame == frame) {
+		return;
+	}
+	lock.unlock();
+	const auto idle = m_tiler.GiveBackIdle(order, frame);
+	const auto kept = CardMemory::GiveBackKept(m_graphics.allocator, order, frame);
+	CardMemory::NoteFreed(idle, kept);
+	lock.lock();
+	if (idle.entries + kept.entries == 0) {
+		return; // The next cleanup of this frame can look again: until then, more may have come back from the card.
+	}
+	m_last_give_back_frame = frame;
+	// The allocator counts at once what the driver got back: when that was enough, fewer pictures go, or none.
+	if (m_graphics.CanReportMemoryUsage()) {
+		m_total_used_memory = m_graphics.GetDeviceMemoryUsage();
+	}
+}
+
 bool TextureCache::CollectGarbage(bool pressure_only) {
 	ForkGuard("image gc");
 	ChurnReason reason("gc");
@@ -6441,6 +6466,9 @@ bool TextureCache::CollectGarbage(bool pressure_only) {
 	}
 	static bool was_critical = false;
 	CardMemory::NoteCollector(m_total_used_memory >= m_critical_gc_memory, was_critical);
+	if (GiveBack::Enabled()) {
+		GiveBackUnused(lock);
+	}
 	if (m_total_used_memory < (pressure_only ? m_pressure_gc_memory : m_trigger_gc_memory)) {
 		return false;
 	}

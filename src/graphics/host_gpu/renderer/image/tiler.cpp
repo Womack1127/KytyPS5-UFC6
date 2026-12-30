@@ -32,6 +32,7 @@
 #include "graphics/host_gpu/renderer/gpuZones.h"
 #include "graphics/host_gpu/renderer/image/image.h"
 #include "graphics/host_gpu/renderer/image/imageView.h"
+#include "graphics/host_gpu/renderer/threadSampler.h"
 
 #include <algorithm>
 #include <array>
@@ -44,6 +45,7 @@
 #include <limits>
 #include <memory>
 #include <mutex>
+#include <span>
 #include <vector>
 
 namespace Libs::Graphics {
@@ -155,7 +157,8 @@ void NoteDetileNoClear(bool skipped, uint64_t bytes) {
 // that was about 1% of the render thread. Buffers the GPU is done with wait here for reuse.
 // At 4K (a 3840x2160 RGBA16F target is 64 MiB) 256 MiB of idle buffers no longer held a frame's
 // set, and freeing and recreating them cost about 3% of the render thread in Sky Garden.
-// KYTY_SCRATCH_IDLE_MB sets the limit (default 1024).
+// KYTY_SCRATCH_IDLE_MB sets the limit (default 1024). With KYTY_CARD_GIVE_BACK they are also freed while
+// the card is short of room (see GiveBackIdle).
 struct TileManager::ScratchPool {
 	static constexpr uint64_t Granularity = 64ull * 1024;
 	const uint64_t            MaxIdleBytes = [] {
@@ -174,20 +177,37 @@ struct TileManager::ScratchPool {
 	}
 	KYTY_CLASS_NO_COPY(ScratchPool);
 
-	// The smallest idle buffer holding size bytes, unless it is more than twice as large.
+	// The smallest idle buffer holding size bytes, unless it is more than twice as large. Of equal ones the one that
+	// waits longest; with KYTY_CARD_GIVE_BACK the one that came back last, or a few uses in a frame would go round
+	// among all of one size and none would ever be old.
 	bool Take(uint64_t size, Scratch& out) {
+		const bool       give_back = GiveBack::Enabled();
 		std::scoped_lock lock {mutex};
 		auto             best = idle.end();
 		for (auto it = idle.begin(); it != idle.end(); ++it) {
 			if (it->capacity >= size && it->capacity <= std::max(size * 2, Granularity) &&
-			    (best == idle.end() || it->capacity < best->capacity)) {
+			    (best == idle.end() || it->capacity < best->capacity ||
+			     (give_back && it->capacity == best->capacity))) {
 				best = it;
 			}
 		}
+		const auto frame = give_back ? g_game_frames.load(std::memory_order_relaxed) : 0;
 		if (best == idle.end()) {
+			if (give_back) {
+				const auto made = Common::AlignUp(size, Granularity); // (The caller makes one of this size.)
+				need.Take(frame, made);
+				out_bytes += made;
+			}
 			return false;
 		}
-		out = *best;
+		if (give_back) {
+			out_bytes += best->capacity;
+			if (best->taken != frame) {
+				need.Take(frame, best->capacity);
+			}
+		}
+		out       = *best;
+		out.taken = frame;
 		idle_bytes -= best->capacity;
 		idle.erase(best);
 		CardMemory::NoteIdleScratch(idle_bytes);
@@ -200,6 +220,10 @@ struct TileManager::ScratchPool {
 		{
 			std::scoped_lock lock {mutex};
 			idle.push_back(scratch);
+			if (GiveBack::Enabled()) {
+				idle.back().returned = g_game_frames.load(std::memory_order_relaxed);
+				out_bytes -= std::min(out_bytes, scratch.capacity); // (KYTY_DEBUG_AB=scratch makes some past the pool.)
+			}
 			idle_bytes += scratch.capacity;
 			while (idle_bytes > MaxIdleBytes) {
 				evicted.push_back(idle.front());
@@ -214,16 +238,100 @@ struct TileManager::ScratchPool {
 		}
 	}
 
+	// Up to order.most of the buffers idle longest, if they wait for order.age frames, and only while the pool, with what
+	// is handed out, stays above what one frame needed lately. (Buffers the card still uses at that moment are
+	// part of it: they come back.) Return appends, so the front has waited longest. The lock is held for the list
+	// alone, as in Return.
+	CardMemory::Freed GiveBackIdle(const GiveBack::Order& order, uint64_t frame) {
+		std::array<Scratch, GiveBack::Most> old {};
+		uint32_t                            count = 0;
+		{
+			std::scoped_lock lock {mutex};
+			const auto       stays = need.Bytes(frame);
+			while (count < std::min<uint32_t>(order.most, GiveBack::Most) && !idle.empty() &&
+			       GiveBack::Old(idle.front().returned, frame, order.age) &&
+			       idle_bytes + out_bytes - idle.front().capacity >= stays) {
+				old[count++] = idle.front();
+				idle_bytes -= idle.front().capacity;
+				idle.erase(idle.begin());
+			}
+			CardMemory::NoteIdleScratch(idle_bytes);
+		}
+		return Destroy(std::span(old).first(count));
+	}
+
+	// Every idle buffer, for a request that found no memory.
+	CardMemory::Freed Empty() {
+		std::vector<Scratch> all;
+		{
+			std::scoped_lock lock {mutex};
+			all.swap(idle);
+			idle_bytes = 0;
+			CardMemory::NoteIdleScratch(0);
+		}
+		return Destroy(all);
+	}
+
+	CardMemory::Freed Destroy(std::span<const Scratch> buffers) const {
+		CardMemory::Freed freed;
+		for (const auto& scratch: buffers) {
+			HandleRegistry::Unregister(reinterpret_cast<uint64_t>(static_cast<VkBuffer>(scratch.buffer)));
+			CardMemory::DestroyBuffer(allocator, scratch.buffer, scratch.allocation);
+			freed.entries++;
+			freed.bytes += static_cast<int64_t>(scratch.capacity);
+		}
+		return freed;
+	}
+
+	// With KYTY_CARD_GIVE_BACK: the pools that exist, for EmptyAll. No other lock is taken behind this one.
+	static inline std::mutex                              pools_mutex;
+	static inline std::vector<std::weak_ptr<ScratchPool>> pools;
+
+	static CardMemory::Freed EmptyAll() {
+		std::vector<std::shared_ptr<ScratchPool>> alive;
+		{
+			std::scoped_lock lock {pools_mutex};
+			for (const auto& pool: pools) {
+				if (auto shared = pool.lock(); shared != nullptr) {
+					alive.push_back(std::move(shared));
+				}
+			}
+		}
+		CardMemory::Freed freed;
+		for (const auto& pool: alive) {
+			const auto of_pool = pool->Empty();
+			freed.entries += of_pool.entries;
+			freed.bytes += of_pool.bytes;
+		}
+		return freed;
+	}
+	static std::shared_ptr<ScratchPool> Make(VmaAllocator allocator) {
+		auto pool = std::make_shared<ScratchPool>(allocator);
+		if (GiveBack::Enabled()) {
+			std::scoped_lock lock {pools_mutex};
+			std::erase_if(pools, [](const auto& gone) { return gone.expired(); });
+			pools.push_back(pool);
+			CardMemory::SetEmptyIdle(&EmptyAll);
+		}
+		return pool;
+	}
+
 	VmaAllocator         allocator;
 	std::mutex           mutex;
 	std::vector<Scratch> idle;
 	uint64_t             idle_bytes = 0;
+	uint64_t             out_bytes  = 0; // handed out, with KYTY_CARD_GIVE_BACK
+	GiveBack::RecentNeed need;
 };
+
+CardMemory::Freed TileManager::GiveBackIdle(const GiveBack::Order& order, uint64_t frame) {
+	return m_scratch_pool->GiveBackIdle(order, frame);
+}
 
 TileManager::TileManager(GraphicContext& graphics, CommandScheduler& scheduler,
                          StreamBuffer& stream_buffer)
     : m_graphics(graphics), m_scheduler(scheduler), m_stream_buffer(stream_buffer),
-      m_scratch_pool(std::make_shared<ScratchPool>(graphics.allocator)) {
+      m_scratch_pool(ScratchPool::Make(graphics.allocator)) {
 	static_assert(FamilyCount == 9);
 	static_assert(sizeof(Push) == 60);
 	std::array<vk::DescriptorSetLayoutBinding, 3> bindings {};
@@ -327,12 +435,14 @@ TileManager::Scratch TileManager::AllocateScratch(uint64_t size) {
 	VkBuffer      buffer = VK_NULL_HANDLE;
 	VmaAllocation memory = nullptr;
 	const auto    raw    = static_cast<VkBufferCreateInfo>(create);
-	RequireVulkanSuccess(static_cast<vk::Result>(CardMemory::CreateBuffer(
-	                         CardMemory::Group::Scratch, m_graphics.allocator, &raw, &allocate, &buffer, &memory, nullptr)),
+	RequireVulkanSuccess(static_cast<vk::Result>(CardMemory::TryTwice(CardMemory::Group::Scratch, m_graphics.allocator, [&] {
+		                     return CardMemory::CreateBuffer(CardMemory::Group::Scratch, m_graphics.allocator, &raw, &allocate,
+		                                                     &buffer, &memory, nullptr);
+	                     })),
 	                     "allocate TileManager scratch buffer");
 	HandleRegistry::Register(reinterpret_cast<uint64_t>(buffer), HandleRegistry::Kind::Buffer,
 	                         "TileManager scratch");
-	return {buffer, memory, size, create.size};
+	return {buffer, memory, size, create.size, GiveBack::Enabled() ? g_game_frames.load(std::memory_order_relaxed) : 0};
 }
 
 // A scratch buffer is released when it is handed out, before the commands that use it are

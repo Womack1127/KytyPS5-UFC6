@@ -930,7 +930,8 @@ add_executable(memroutes_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/MemRoutesTest
 target_include_directories(memroutes_tests PRIVATE "${mem_routes_dir}")
 target_link_libraries(memroutes_tests Vulkan::Headers fmt::fmt ${CMAKE_DL_LIBS})
 
-# The log's "card-memory: " line; against a real allocator: shader_recompiler_compute_tests --card-memory-only.
+# The log's "card-memory: " line and the rule of KYTY_CARD_GIVE_BACK; against a real allocator: shader_recompiler_compute_tests
+# --card-memory-only and --card-give-back-only.
 add_executable(card_memory_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/CardMemoryTests.cpp")
 target_include_directories(card_memory_tests PRIVATE ${inc_headers})
 target_link_libraries(card_memory_tests Threads::Threads)
@@ -1076,6 +1077,8 @@ if(BUILD_TESTING)
 	         COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --performance-memory-only)
 	add_test(NAME card_memory_gpu
 	         COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --card-memory-only)
+	add_test(NAME card_give_back_gpu
+	         COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --card-give-back-only)
 	add_test(NAME shader_precompile_gpu
 	         COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --shader-precompile-only)
 	add_test(NAME shader_recompiler_helper_quad

@@ -531,6 +531,8 @@ private:
 	void               RetireStencilBuffer(std::unique_ptr<Buffer> buffer);
 	[[nodiscard]] bool RestoreStencil(Image& image, bool stencil_aspect);
 	[[nodiscard]] bool CollectGarbage(bool pressure_only);
+	// KYTY_CARD_GIVE_BACK, the first step of a cleanup: see giveBack.h.
+	void GiveBackUnused(std::unique_lock<TrackingSpinLock>& lock);
 
 	GraphicContext&                                   m_graphics;
 	CommandScheduler&                                 m_scheduler;
@@ -654,6 +656,7 @@ private:
 	uint64_t         m_critical_gc_memory     = 3ull * 1024 * 1024 * 1024;
 	uint64_t         m_gc_tick                = 0;
 	uint64_t                                          m_last_pressure_gc_tick  = UINT64_MAX;
+	uint64_t                                          m_last_give_back_frame   = UINT64_MAX; // g_game_frames
 	mutable uint32_t m_image_query_epoch      = 0;
 	bool             m_readback_linear_images = false;
 

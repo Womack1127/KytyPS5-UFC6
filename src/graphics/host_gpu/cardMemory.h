@@ -5,9 +5,11 @@
 #define EMULATOR_SRC_GRAPHICS_HOST_GPU_CARDMEMORY_H_
 
 #include "graphics/host_gpu/cardMemoryLine.h"
+#include "graphics/host_gpu/giveBack.h"
 #include "graphics/host_gpu/vulkanCommon.h"
 
 #include <atomic>
+#include <functional>
 #include <vk_mem_alloc.h>
 
 namespace Libs::Graphics {
@@ -46,6 +48,32 @@ void Move(Group group, VmaAllocator allocator, VmaAllocation allocation);
 inline std::atomic<uint64_t> g_idle_scratch {0};
 inline void                  NoteIdleScratch(uint64_t bytes) noexcept {
 	g_idle_scratch.store(bytes, std::memory_order_relaxed);
+}
+
+// KYTY_CARD_GIVE_BACK (giveBack.h). Frees deleted pictures that are kept for reuse, the ones that wait longest first. Only what the
+// list holds. Any thread (vma.cpp; the tiler's part: TileManager::GiveBackIdle).
+[[nodiscard]] Freed GiveBackKept(VmaAllocator allocator, const GiveBack::Order& order, uint64_t frame);
+// All of them, whatever their age.
+[[nodiscard]] Freed EmptyKept(VmaAllocator allocator);
+// The same for the idle working buffers: the tiler tells how, when there is a pool.
+using EmptyIdleFunction = Freed (*)();
+void SetEmptyIdle(EmptyIdleFunction function) noexcept;
+// For the next line.
+void NoteFreed(const Freed& idle, const Freed& kept) noexcept;
+
+// There was no memory for a picture or a working buffer: empties both lists, asks `again` once more and writes a "rescued" or a
+// "failed" line. On the thread that asked, whatever locks it holds: the lists' own locks are taken after any other and with
+// nothing taken behind them.
+[[nodiscard]] VkResult EmptyAndTryAgain(VmaAllocator allocator, const std::function<VkResult()>& again);
+// Only for a request whose failure ends the game or that is not repeated. The game goes on without frame generation's pictures, and
+// two of them (FrameGen::Capture, Swapchain::EnsureFgUiImage) are asked for again in every frame: that would empty the lists in every frame.
+template <typename Make>
+[[nodiscard]] VkResult TryTwice(Group group, VmaAllocator allocator, const Make& make) {
+	const VkResult result = make();
+	if (GiveBack::Enabled() && result == VK_ERROR_OUT_OF_DEVICE_MEMORY && group != Group::FrameGen) [[unlikely]] {
+		return EmptyAndTryAgain(allocator, make);
+	}
+	return result;
 }
 
 // While the allocator exists.

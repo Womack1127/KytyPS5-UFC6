@@ -37,6 +37,15 @@ struct PerformanceMemoryTestAccess {
     cache.m_critical_gc_memory = 0;
   }
 
+  static void SetLimits(TextureCache &cache, uint64_t trigger, uint64_t pressure, uint64_t critical) {
+    std::lock_guard lock(cache.m_lock);
+    cache.m_trigger_gc_memory = trigger;
+    cache.m_pressure_gc_memory = pressure;
+    cache.m_critical_gc_memory = critical;
+  }
+
+  static bool LockHeld(TextureCache &cache) { return cache.m_lock.HeldByCurrentThread(); }
+
   static bool CollectOnMiss(TextureCache &cache) {
     return cache.CollectGarbage(true);
   }

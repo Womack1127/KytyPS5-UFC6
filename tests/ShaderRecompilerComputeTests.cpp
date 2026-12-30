@@ -41854,6 +41854,11 @@ int main(int argc, char **argv) {
     CheckCardMemory(vulkan);
     return 0;
   }
+  if (argc == 2 && std::strcmp(argv[1], "--card-give-back-only") == 0) {
+    VulkanHarness vulkan;
+    CheckCardGiveBack(vulkan);
+    return 0;
+  }
   if (argc == 2 && std::strcmp(argv[1], "--performance-memory-only") == 0) {
     VulkanHarness vulkan;
     CheckPerformanceMemory(vulkan);

@@ -1875,6 +1875,9 @@ int LaunchStart(const int *v, const LaunchConfig *cfg, wchar_t *msg, int n)
     /* Test versions only: Windows is asked not to save power on the game (src/common/windowsSchedule.h). Nobody has seen
        Windows' answer yet; the log's "windows-sched:" line brings it. KYTY_WIN_POWER=0 in launcher-env.txt turns it off. */
     Env(L"KYTY_WIN_POWER", LaunchVerTest(g_ownVer) ? L"1" : NULL);
+    /* Test versions only: a graphics card that is short of room gets back what the engine only keeps for later (src/graphics/host_gpu/giveBack.h).
+       The log's "card-memory:" lines say how much ("freed"). KYTY_CARD_GIVE_BACK=0 in launcher-env.txt turns it off. */
+    Env(L"KYTY_CARD_GIVE_BACK", LaunchVerTest(g_ownVer) ? L"1" : NULL);
 
     /* Test hook for switch bisects: <runDir>\launcher-env.txt, one KYTY_NAME=value per line (# = comment,
        empty value = unset), applied after everything above. */
@@ -3901,6 +3904,9 @@ static int SelfTestMeasure(int rounds)
         if (!MeasureFind(lg, (size_t)k, &m) || !strstr(m.l[MW_WHERE], "draws=2100")) return 9244;
         for (k = n = 0; n < 1100; n++) k += sprintf(lg + k, "card-memory: tight at 1\r\ncard-memory: failed at 1\r\n");                       /* many: the text has room */
         if (!SelfTestFind(lg, &m) || strcmp(m.cards, "launcher: card-memory lines in this run: 1100 tight, 1100 failed")) return 9244;
+        /* a request that was rescued is no failure */
+        if (!SelfTestFind("card-memory: rescued at 20s, 5990 of 7168 MiB, emptied 12 idle, 3 kept, retry ok: cached buffers 812; freed 1576\r\ncard-memory: tight at 1\r\n", &m) ||
+            strcmp(m.cards, "launcher: card-memory lines in this run: 1 tight, 0 failed")) return 9244;
         memset(&m, 0x7F, sizeof m); if (snprintf(NULL, 0, "%s lines in this run: %d tight, %d failed", "launcher: card-memory", INT_MIN, INT_MIN) >= (int)sizeof m.cards) return 9244;
     }
 
@@ -4233,6 +4239,7 @@ static int WinPowerStarts(const wchar_t *root, const char *miniPatch)
         KytyEnv(env, 32768);
         if (!EnvIs(env, L"KYTY_WIN_POWER", STARTS[i].power)) return STARTS[i].code;
         if (!EnvIs(env, L"KYTY_WIN_PRIORITY", NULL)) return 9175;                /* only by hand */
+        if (!EnvIs(env, L"KYTY_CARD_GIVE_BACK", LaunchVerTest(STARTS[i].ver) ? L"1" : NULL)) return 9177;   /* test versions only */
     }
     return 0;
 }
@@ -4495,6 +4502,9 @@ int LaunchSelfTest(void)
             for (int i = k = m = 0; i < 40; i++) { k += sprintf(lg + k, "%squiet line %d\r\n", NOW, i); m += sprintf(plain + m, "quiet line %d\r\n", i); }
             LaunchLogEnding(lg, o, sizeof o); LaunchLogEnding(plain, p, sizeof p); if (strcmp(o, p) || !strstr(o, "quiet line 39")) return 9183;   /* a silent end */
             sprintf(lg + k, "%s\r\nthe end\r\n", LAST); LaunchLogEnding(lg, o, sizeof o); if (!strstr(o, LAST) || !strstr(o, "quiet line 39\ncard-memory: tight at 1830s") || strcmp(o + strlen(o) - 8, "\nthe end")) return 9183;
+            static const char SAVED[] = "card-memory: rescued at 1900s, 5990 of 7168 MiB, emptied 12 idle, 3 kept, retry ok: cached buffers 812; freed 1576\r\n";
+            sprintf(lg + k, "%s%s\r\n%sthe end\r\n", SAVED, LAST, SAVED);
+            LaunchLogEnding(lg, p, sizeof p); if (strcmp(o, p)) return 9186;   /* a rescued request, before or after it, does not take the place of a "tight" line */
             k = sprintf(lg, "vkQueueSubmit failed: a\ngpu-checkpoint: 1\ngpu-checkpoint: 2\ndevice-fault-address: a\ngpu-last: 1\ngpu-last: 2\ngpu-last: 3\ngpu-last: 4\n"
                             "gpu-last: 5\ngpu-last: 6\ndevice-fault: a\ngpu-wait: a\ncard-memory: tight 1\n");
             for (int i = 0; i < 60; i++) k += sprintf(lg + k, "ring line %d of the report\n", i);

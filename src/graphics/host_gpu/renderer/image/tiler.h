@@ -7,6 +7,7 @@
 
 #include "common/common.h"
 #include "graphics/guest_gpu/tile.h"
+#include "graphics/host_gpu/cardMemory.h"
 #include "graphics/host_gpu/renderer/image/imageInfo.h"
 #include "graphics/host_gpu/vulkanCommon.h"
 
@@ -107,6 +108,9 @@ public:
 	                                const D16Layout& layout);
 	[[nodiscard]] Result TransformColor(Result input, ColorTransform transform, bool to_host);
 	void TransformColor(Result input, Result output, ColorTransform transform, bool to_host);
+	// Frees idle scratch buffers, the ones that wait longest first (giveBack.h). Only what the pool's list holds: a buffer
+	// that was handed out gets there when its deferred release has run, so the GPU is done with it. Any thread.
+	[[nodiscard]] CardMemory::Freed GiveBackIdle(const GiveBack::Order& order, uint64_t frame);
 
 private:
 	friend struct TileManagerTestAccess;
@@ -143,6 +147,9 @@ private:
 		VmaAllocation allocation = nullptr;
 		uint64_t      size       = 0; // Bytes requested.
 		uint64_t      capacity   = 0; // Bytes allocated.
+		// Frames (KYTY_CARD_GIVE_BACK; else 0): when it was last handed out, and when it came back.
+		uint64_t      taken      = 0;
+		uint64_t      returned   = 0;
 	};
 	// Scratch buffers the GPU is done with, for reuse (see AllocateScratch).
 	struct ScratchPool;

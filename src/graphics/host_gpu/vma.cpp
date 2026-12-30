@@ -27,6 +27,7 @@
 #include "graphics/host_gpu/handleRegistry.h"
 #include "graphics/host_gpu/renderer/debug.h"
 #include "graphics/host_gpu/renderer/drainStats.h"
+#include "graphics/host_gpu/renderer/threadSampler.h"
 
 #include <algorithm>
 #include <array>
@@ -37,6 +38,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <mutex>
+#include <span>
 #include <vulkan/vulkan_format_traits.hpp>
 
 namespace Libs::Graphics {
@@ -403,7 +405,7 @@ uint64_t GraphicContext::GetTotalMemoryBudget() const {
 // uses one 960x540 surface as depth target and as R32 texture in turn, which replaced its image
 // three times a frame (create, destroy and the driver's kernel calls: about 4% of the GPU
 // thread). A recycled image has undefined contents, as a new one. KYTY_IMAGE_RECYCLE=0 turns it
-// off.
+// off. With KYTY_CARD_GIVE_BACK they are also freed while the card is short of room (GiveBackKept).
 namespace {
 struct RecycledImage {
 	vk::Image     image;
@@ -417,6 +419,7 @@ struct RecycledImage {
 	vk::ImageUsageFlags  usage {};
 	vk::ImageCreateFlags flags {};
 	uint64_t             serial = 0;
+	uint64_t             frame  = 0; // when it was deleted (KYTY_CARD_GIVE_BACK; else 0)
 };
 constexpr size_t           RecycledImagesMax = 24;
 std::mutex                 g_recycled_mutex;
@@ -494,27 +497,30 @@ bool GraphicContext::CreateImage(const vk::ImageCreateInfo& exclusive_info, Vulk
 	alloc_info.requiredFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
 
 	vk::Image::CType native_image = VK_NULL_HANDLE;
-	vk::Result       result       = vk::Result::eErrorUnknown;
-	if (SmallImagePoolEnabled() && EstimateImageBytes(image_info) <= SmallImageBytes) {
-		if (const auto pool = GetSmallImagePool(allocator, image_info, alloc_info);
-		    pool != VK_NULL_HANDLE) {
-			auto pooled = alloc_info;
-			pooled.pool = pool;
-			result      = static_cast<vk::Result>(CardMemory::CreateImage(
-			         group, allocator, static_cast<const vk::ImageCreateInfo::NativeType*>(image_info),
-			         &pooled, &native_image, &image.allocation));
-			if (result != vk::Result::eSuccess) {
-				// Another memory type, or the pool is out of memory: allocate as before.
-				native_image     = VK_NULL_HANDLE;
-				image.allocation = nullptr;
+	const auto       make         = [&] {
+		VkResult made = VK_ERROR_UNKNOWN;
+		if (SmallImagePoolEnabled() && EstimateImageBytes(image_info) <= SmallImageBytes) {
+			if (const auto pool = GetSmallImagePool(allocator, image_info, alloc_info);
+			    pool != VK_NULL_HANDLE) {
+				auto pooled = alloc_info;
+				pooled.pool = pool;
+				made        = CardMemory::CreateImage(
+				           group, allocator, static_cast<const vk::ImageCreateInfo::NativeType*>(image_info),
+				           &pooled, &native_image, &image.allocation);
+				if (made != VK_SUCCESS) {
+					// Another memory type, or the pool is out of memory: allocate as before.
+					native_image     = VK_NULL_HANDLE;
+					image.allocation = nullptr;
+				}
 			}
 		}
-	}
-	if (native_image == VK_NULL_HANDLE) {
-		result = static_cast<vk::Result>(
-		    CardMemory::CreateImage(group, allocator, static_cast<const vk::ImageCreateInfo::NativeType*>(image_info),
-		                            &alloc_info, &native_image, &image.allocation));
-	}
+		if (native_image == VK_NULL_HANDLE) {
+			made = CardMemory::CreateImage(group, allocator, static_cast<const vk::ImageCreateInfo::NativeType*>(image_info),
+			                               &alloc_info, &native_image, &image.allocation);
+		}
+		return made;
+	};
+	const auto result = static_cast<vk::Result>(CardMemory::TryTwice(group, allocator, make));
 	image.image = native_image;
 	if (result != vk::Result::eSuccess) {
 		t_last_create_image_error = result;
@@ -551,7 +557,8 @@ void GraphicContext::DeleteImage(VulkanImage& image) {
 		CardMemory::Move(CardMemory::Group::Kept, allocator, image.allocation);
 		g_recycled.push_back({image.image, image.allocation, image.format, image.image_type,
 		                      image.extent, image.layers, image.mip_levels, image.samples,
-		                      image.usage, image.flags, ++g_recycled_serial});
+		                      image.usage, image.flags, ++g_recycled_serial,
+		                      GiveBack::Enabled() ? g_game_frames.load(std::memory_order_relaxed) : 0});
 		destroy_image      = nullptr;
 		destroy_allocation = nullptr;
 		if (g_recycled.size() > RecycledImagesMax) {
@@ -566,6 +573,48 @@ void GraphicContext::DeleteImage(VulkanImage& image) {
 	}
 	image.image      = nullptr;
 	image.allocation = nullptr;
+}
+
+// The lock is held for the list alone, as in DeleteImage. Who deleted a picture was done with it, and its views are gone:
+// the same images go today when a 25th comes, at any moment.
+namespace {
+CardMemory::Freed DestroyRecycled(VmaAllocator allocator, std::span<const RecycledImage> images) {
+	CardMemory::Freed freed;
+	for (const auto& image: images) {
+		VmaAllocationInfo info {};
+		vmaGetAllocationInfo(allocator, image.allocation, &info);
+		freed.entries++;
+		freed.bytes += static_cast<int64_t>(info.size);
+		CardMemory::DestroyImage(allocator, image.image, image.allocation);
+	}
+	return freed;
+}
+} // namespace
+
+CardMemory::Freed CardMemory::GiveBackKept(VmaAllocator allocator, const GiveBack::Order& order, uint64_t frame) {
+	std::array<RecycledImage, GiveBack::Most> old {};
+	uint32_t                                  count = 0;
+	{
+		std::scoped_lock lock {g_recycled_mutex};
+		while (count < std::min<uint32_t>(order.most, GiveBack::Most) && !g_recycled.empty()) {
+			const auto oldest = std::ranges::min_element(g_recycled, {}, &RecycledImage::serial);
+			if (!GiveBack::Old(oldest->frame, frame, order.age)) {
+				break;
+			}
+			old[count++] = *oldest;
+			g_recycled.erase(oldest);
+		}
+	}
+	return DestroyRecycled(allocator, std::span(old).first(count));
+}
+
+CardMemory::Freed CardMemory::EmptyKept(VmaAllocator allocator) {
+	std::vector<RecycledImage> all;
+	{
+		std::scoped_lock lock {g_recycled_mutex};
+		all.swap(g_recycled);
+	}
+	return DestroyRecycled(allocator, all);
 }
 
 } // namespace Libs::Graphics
