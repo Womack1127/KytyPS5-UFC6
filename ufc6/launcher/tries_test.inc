@@ -115,7 +115,7 @@ static int TtStates(void)
 
     /* what is stored is broken: from the start, never an arm out of the blue */
     static const wchar_t *const BROKEN[] = { L"", L"v1.4-test1", L"v1.4-test1|", L"v1.4-test1|2|1|1|0,0,0,0|1,1,1", L"v1.4-test1|3|0|1|0,0,0,0|1,1,1,1", L"v1.4-test1|2|3|1|0,0,0,0|1,1,1,1", L"v1.4-test1|2|1|1|0,0,0,9|1,1,1,1", L"v1.4-test1|2|1|1|1,0,0,0|1,1,1,1",
-        L"v1.4-test1|2|1|1|0,0,0,0|1,1,1,1x", L"v1.4-test1|2|1|1|0,0,0,0|1,1,1,99999999999", L"v1.4-test|2|1|1|0,0,0,0|1,1,1,1", L"v1.4-test1|-1|1|1|0,0,0,0|1,1,1,1" };
+        L"v1.4-test1|2|1|1|0,0,0,0|1,1,1,1x", L"v1.4-test1|2|1|1|0,0,0,0|1,1,1,99999999999", L"v1.4-test|2|1|1|0,0,0,0|1,1,1,1", L"v1.4-test1|-1|1|1|0,0,0,0|1,1,1,1", L"v1.4-test10|2|1|1|0,0,0,0|1,1,1,1" };
     for (int i = 0; i < (int)(sizeof BROKEN / sizeof BROKEN[0]); i++) { TtNew(); RegWriteStr(L"launch.try_state", BROKEN[i]); if (!TtRun("nb nd")) return 9271; }
     TtNew(); RegWriteStr(L"launch.try_state", L"v1.4-test1|2|1|1|0,0,0,0|1,1,1,1"); if (!TtRun("nw nd")) return 9271;
     TtNew(); RegWriteStr(L"launch.try_state", L"v1.4-test1|2|1|0|0,0,0,0|1,1,1,1"); if (!TtRun("nd nb")) return 9271;      /* "draw" never without a check that was fine */

@@ -1308,7 +1308,7 @@ static void TryRow(int x, int &y, int w)
 {
     const int there = LaunchAutoReportOn(), on = there && LaunchTriesOn();
     const wchar_t *name = Tr(L"Try speed-ups by itself");
-    const wchar_t *note = there ? Tr(L"In some games, this test version switches on a speed-up that we are still testing, and the report says which one. The first games with it can stutter. If such a game crashes, that speed-up stays off on this PC until the next version.")
+    const wchar_t *note = there ? Tr(L"In some games, this test version switches on a speed-up that we are still testing, and the report says which one. The first games with it can stutter or run slower. If such a game crashes, that speed-up stays off on this PC until the next version.")
                                 : Tr(L"Only while the launcher sends reports by itself: without them nobody sees what a speed-up does.");
     const int tw = w - S(32) - S(112), noteH = WrapH(F_BODY, note, tw), nameH = Flex() ? Max(S(22), WrapH(F_NAME, name, tw) + S(3)) : S(22);
     const int h = S(12) + nameH + S(3) + noteH + S(13), over = there && Over(H_TRIES, 0, 0), xr = x + w - S(16);
@@ -4087,7 +4087,7 @@ static int TryScreenTest(void)
         TourPage(42, &over); LaunchAutoReportTest(g_tourAuto = 6); g_ask = 0; lstrcpynW(g_sess.logFile, L"test", MAX_PATH); g_sess.exitKnown = 1; g_sess.exitCode = 5;
         const int script = g_scriptMode;
         g_demo = k == 2; g_ro = k == 1; g_scriptMode = k == 3;
-        AutoStart(k == 4);
+        AutoStart(k == 4); TryEnded();                                   /* (the second one: as when a game ends while the launcher is open) */
         g_demo = 1; g_ro = 0; g_scriptMode = script;
         if (g_sess.tryOff != (k == 0 || k == 4)) return 9281;
     }
