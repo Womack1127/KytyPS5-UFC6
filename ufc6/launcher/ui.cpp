@@ -3714,15 +3714,21 @@ static int MakePages(const wchar_t *folder, int width)
 /* ---- the report is English in every language: the self-test writes real ones, as the button does, and compares them */
 static char *ReadAll(const wchar_t *path)
 {
-    FILE *f = _wfopen(path, L"rb"); char *b = f ? (char *)calloc(1, 1 << 18) : NULL;
+    FILE *f = NULL;
+    for (int i = 0; i < 20 && !(f = _wfopen(path, L"rb")) && GetFileAttributesW(path) != INVALID_FILE_ATTRIBUTES; i++) Sleep(100);   /* a virus scanner may hold a new file */
+    char *b = f ? (char *)calloc(1, 1 << 18) : NULL;
     if (b) fread(b, 1, (1 << 18) - 1, f);
     if (f) fclose(f);
     return b;
 }
-/* One report into dir: its report.txt without the time in the first line, and the address of the form. 0 = not written. */
-static int OneReport(const wchar_t *dir, char **report, char **address)
+/* Report n into a folder of its own (root and a letter): Windows can remove a folder late, and a report's folder is named by the
+   second, so two in the same place could meet. Gives its report.txt without the time in the first line and with the same letter
+   for every n, and the address of the form. 0 = not written. */
+static int OneReport(const wchar_t *root, int n, char **report, char **address)
 {
-    wchar_t p[MAX_PATH], sub[MAX_PATH]; WIN32_FIND_DATAW fd;
+    wchar_t dir[MAX_PATH], p[MAX_PATH], sub[MAX_PATH]; char mark[64]; WIN32_FIND_DATAW fd;
+    _snwprintf(dir, MAX_PATH, L"%s%c", root, L'a' + n); dir[MAX_PATH - 1] = 0;
+    CreateDirectoryW(dir, NULL);
     TourStart(); lstrcpynW(g_cfg.runDir, dir, MAX_PATH);
     MakeReport(0);
     *report = *address = NULL;
@@ -3738,26 +3744,31 @@ static int OneReport(const wchar_t *dir, char **report, char **address)
         _snwprintf(p, MAX_PATH, L"%s\\play.log", sub); p[MAX_PATH - 1] = 0; DeleteFileW(p);
         RemoveDirectoryW(sub);
     }
-    if (*report) for (char *c = *report; *c && *c != '\n'; c++) if (*c >= '0' && *c <= '9') *c = '0';
+    _snwprintf(p, MAX_PATH, L"%s\\_Reports", dir); p[MAX_PATH - 1] = 0; RemoveDirectoryW(p); RemoveDirectoryW(dir);   /* one that stays harms nobody */
+    if (*report) {
+        for (char *c = *report; *c && *c != '\n'; c++) if (*c >= '0' && *c <= '9') *c = '0';
+        _snprintf(mark, 64, "%S", wcsrchr(root, L'\\') + 1); mark[63] = 0;
+        for (char *c = *report; (c = strstr(c, mark)) != NULL; ) { c += strlen(mark); if (*c) *c = '#'; }
+    }
     return *report && *address && strstr(*report, "SETTINGS") && strstr(*address, "&settings=") && strstr(*address, "&error=");
 }
 /* 9225 = a report or the address of the GitHub form is not letter for letter the English one (the line is in
    %TEMP%\ufc6-lang-selftest.txt), 9226 = after a report the launcher stays English, 9227 = no report could be written. */
 static int ReportScreenTest(void)
 {
-    wchar_t tmp[MAX_PATH], dir[MAX_PATH], log[MAX_PATH], p[MAX_PATH];
+    wchar_t tmp[MAX_PATH], root[MAX_PATH], log[MAX_PATH], p[MAX_PATH];
     char *en[2] = { NULL, NULL }, *now[2]; int bad = 0;
-    GetTempPathW(MAX_PATH, tmp); _snwprintf(dir, MAX_PATH, L"%s_ufc6-report-%lu", tmp, GetCurrentProcessId()); dir[MAX_PATH - 1] = 0;
-    CreateDirectoryW(dir, NULL);
-    _snwprintf(log, MAX_PATH, L"%s\\play.log", dir); log[MAX_PATH - 1] = 0;
+    GetTempPathW(MAX_PATH, tmp); _snwprintf(root, MAX_PATH - 1, L"%s_ufc6-report-%lu-%lu-", tmp, GetCurrentProcessId(), GetTickCount()); root[MAX_PATH - 2] = 0;
+    _snwprintf(p, MAX_PATH, L"%slog", root); p[MAX_PATH - 1] = 0; CreateDirectoryW(p, NULL);
+    _snwprintf(log, MAX_PATH, L"%slog\\play.log", root); log[MAX_PATH - 1] = 0;
     FILE *f = _wfopen(log, L"wb");
     if (f) { fputs("hitch: frame 900 took 90 ms: draws=4100 mostly: x\nGame cheat skipped: No crowd 1 (x)\n--- Error ---\nvkQueueSubmit returned vk::Result::eErrorDeviceLost\n", f); fclose(f); }
     LaunchReportTest(log);
     UiLangSet(UILANG_EN);
-    if (!OneReport(dir, &en[0], &en[1])) bad = 9227;
+    if (!OneReport(root, 0, &en[0], &en[1])) bad = 9227;
     for (int l = 0; l < UiLangCount() && !bad; l++) {   /* the test language, then every real one */
         UiLangSet(l ? l : UILANG_TEST);
-        if (!OneReport(dir, &now[0], &now[1])) bad = 9227;
+        if (!OneReport(root, l + 1, &now[0], &now[1])) bad = 9227;
         for (int k = 0; k < 2 && !bad; k++) {
             const char *a = en[k], *b = now[k]; int at = 0;
             while (a[at] && a[at] == b[at]) at++;
@@ -3774,7 +3785,7 @@ static int ReportScreenTest(void)
     free(en[0]); free(en[1]);
     LaunchReportTest(NULL);
     DeleteFileW(log);
-    _snwprintf(p, MAX_PATH, L"%s\\_Reports", dir); p[MAX_PATH - 1] = 0; RemoveDirectoryW(p); RemoveDirectoryW(dir);
+    _snwprintf(p, MAX_PATH, L"%slog", root); p[MAX_PATH - 1] = 0; RemoveDirectoryW(p);
     TourStart();
     return bad;
 }
@@ -3841,12 +3852,12 @@ static int UiLangScreenTest(void)
         static wchar_t msg[8192];
         for (int mb = 4096; mb <= 24576 && !bad; mb += 4096) {
             int want = 0; pc.vramMb = mb;
-            for (int l = 0; l < UiLangCount(); l++) {
+            for (int l = 0; l <= UiLangCount(); l++) {   /* the last one: UILANG_SAME, where all choices have the same word */
                 UiLangSet(UILANG_EN); TourStart();
                 int a[NLOPTS]; memcpy(a, g_lv, sizeof a); LaunchAutoSettings(&pc, a);
-                UiLangSet(l);
+                UiLangSet(l < UiLangCount() ? l : UILANG_SAME);
                 const int n = AutoText(&pc, a, msg, 8192);
-                if (!l) want = n; else if (n != want) bad = 9229;
+                if (!l) want = n; else if (n != want || !n) bad = 9229;
             }
         }
     }

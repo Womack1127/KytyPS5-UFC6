@@ -20,6 +20,7 @@ extern "C" {
 #define UILANG_EN      0          /* English: the default, and what a missing translation shows */
 #define UILANG_TEST    (-1)       /* a made-up language for tests: marked and about 40 % longer, never in the player's list */
 #define UILANG_UNKNOWN (-2)
+#define UILANG_SAME    (-3)       /* for one test in the program, no switch gives it: every text without a % is the same word */
 
 const wchar_t *Tr(const wchar_t *english);
 

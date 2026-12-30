@@ -42,9 +42,15 @@ def read(name, folder=SRC):
 
 def macros():
     out = {}
-    for name in ('brand.h', 'launch.h', 'ui.cpp'):
-        for m in re.finditer(r'^#define\s+(\w+)\s+L"((?:\\.|[^"\\])*)"\s*(?:/\*.*)?$', read(name), re.M): out[m.group(1)] = unescape(m.group(2))
+    for name in ('brand.h', 'launch.h', 'core.h', 'lang.h', 'core.c', 'launch.c', 'ui.cpp'):
+        for m in re.finditer(r'^[ \t]*#[ \t]*define[ \t]+(\w+)((?:\\\n|[^\n])*)', read(name), re.M):   # also with arguments, several pieces, several lines
+            text = re.findall(r'L"((?:\\.|[^"\\])*)"', re.sub(r'/\*.*?\*/', '', m.group(2)))
+            if text: out[m.group(1)] = unescape(''.join(text))
     return out
+
+# functions that put a text on the screen or together for it, and Windows' functions for narrow (8-bit) texts of the same kind
+SHOWS = set('Text Para Button PlayButton Pill BadgeL Segmented CenterNote Say Toast MenuAdd Tr _snwprintf swprintf wsprintfW lstrcpynW WEAK'.split())
+NARROW = re.compile(r'(MessageBox(Ex|Indirect)?|SetWindowText|SetDlgItemText|DrawText(Ex)?|(Ext|Tabbed|Poly)?TextOut|AppendMenu|InsertMenu(Item)?|ModifyMenu|CreateWindow(Ex)?|CreateDialog\w*|wsprintf)A$')
 
 class Lit:   # one wide text in the source, literals that follow each other joined
     def __init__(s, file, line, func, var, table, calls, path, text): s.file, s.line, s.func, s.var, s.table, s.calls, s.path, s.text = file, line, func, var, table, calls, path, text
@@ -66,6 +72,11 @@ def literals(name, macro):
                            [e[3] for e in stack if e[0] == '{'], text)
                 out.append(last)
             prev = 'literal'; continue
+        calls = [e[1] for e in stack if e[0] == '(' and e[1]]
+        # a text behind a name (#define) counts where the name is used; a narrow text or function cannot show another language
+        shown = macro[t] if t in macro else 'narrow text: ' + unescape(t[1:-1]) if t[0] == '"' and calls and calls[-1] in SHOWS else \
+                'narrow function: ' + t if NARROW.match(t) else None
+        if shown: out.append(Lit(name, at, func, '', '', calls, [], shown))
         if t in '({':
             call = prev if t == '(' and NAME.match(prev) and prev not in ('if', 'while', 'for', 'return', 'switch', 'sizeof') else ''
             if t == '{':
@@ -254,11 +265,13 @@ def edges(s): return re.match(r'\s*', s).group(0), re.search(r'\s*$', s).group(0
 def cells(s): return sum(2 if unicodedata.east_asian_width(c) in 'WF' else 1 for c in s)
 def units(s): b = s.encode('utf-16-le', 'surrogatepass'); return [b[i] | b[i + 1] << 8 for i in range(0, len(b), 2)]
 
-def write(path, text, check):
+def write(path, text, check, notes=False):
+    """notes = the notes and places in this file are copies: when only they are old, --verify has nothing to complain about"""
     old = None
     if os.path.exists(path):
         with open(path, encoding='utf-8') as f: old = f.read()
     if old == text: return False
+    if check and notes and old and [re.sub(r'^# (at|note):.*\n', '', x, flags=re.M) for x in (old, text)] == [re.sub(r'^# (at|note):.*\n', '', text, flags=re.M)] * 2: return False
     if not check:
         with open(path, 'w', encoding='utf-8', newline='\n') as f: f.write(text)
     return True
@@ -360,7 +373,7 @@ def update(check):
             if not head.get(k): sys.exit('%s.txt: no "%s:" line at the top' % (code, k))
         bad += ['%s.txt: %s' % (code, w) for w in wrong]
         bad += ['%s.txt: %s\n    en: %s\n    to: %s' % (code, why, quote(en), quote(v[0])) for en, v in have.items() if v[0] for why in [broken(en, v[0])] if why]
-        if write(path, lang_text(code, head, have, texts, notes, read(code + '.txt', HERE)), check): changed.append(code + '.txt')
+        if write(path, lang_text(code, head, have, texts, notes, read(code + '.txt', HERE)), check, True): changed.append(code + '.txt')
         if write(os.path.join(HERE, code + '.inc'), lang_table(code, head, have, texts), check): changed.append(code + '.inc')
     for b in bad: print(b)
     if check and changed: print('Not up to date: %s. Run: python3 -I lang.py --update' % ', '.join(changed))

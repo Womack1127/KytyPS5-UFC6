@@ -39,16 +39,17 @@ static const wchar_t *LangFind(const LangText *t, int n, const wchar_t *en)
     return NULL;
 }
 
-int UiLangHasText(const wchar_t *en)
+static const wchar_t *LangEntry(const wchar_t *en)       /* the same text in LANG_TEXTS, NULL = not there */
 {
     int lo = 0, hi = NTEXTS - 1;
     while (lo <= hi) {
         int mid = (lo + hi) / 2, c = wcscmp(en, LANG_TEXTS[mid]);
-        if (!c) return 1;
+        if (!c) return LANG_TEXTS[mid];
         if (c < 0) hi = mid - 1; else lo = mid + 1;
     }
-    return 0;
+    return NULL;
 }
+int UiLangHasText(const wchar_t *en) { return LangEntry(en) != NULL; }
 
 const wchar_t *UiLangKept(int i) { return i >= 0 && i < NKEPT ? LANG_KEPT[i] : NULL; }
 
@@ -103,7 +104,8 @@ static const wchar_t *LangTest(const wchar_t *en)
     for (const wchar_t *p = en; *p; p++) h = h * 31 + *p;
     LangMade *volatile *slot = &made[h & 1023];
     for (LangMade *m = *slot; m; m = m->next) if (!wcscmp(m->en, en)) return m->to;
-    if (!UiLangHasText(en)) return en;                     /* no translator ever sees this text: it stays unmarked and is found */
+    const wchar_t *own = LangEntry(en);
+    if (!own) return en;                                   /* no translator ever sees this text: it stays unmarked and is found */
     LangMade *m = (LangMade *)malloc(sizeof *m + (2 * (size_t)n + 16) * sizeof(wchar_t));
     if (!m) return en;
     int lead = 0, tail = n;                                /* spaces and line breaks at the ends stay at the ends */
@@ -121,7 +123,7 @@ static const wchar_t *LangTest(const wchar_t *en)
     for (int i = 0; i < words; i++) m->to[k++] = i % 6 ? 0xF8 : L' ';
     m->to[k++] = 0xBB;
     for (int i = tail; i < n; i++) m->to[k++] = en[i];
-    m->to[k] = 0; m->en = en;
+    m->to[k] = 0; m->en = own;                             /* not en: the caller's text may be gone later */
     for (;;) {
         LangMade *head = *slot; m->next = head;
         if (InterlockedCompareExchangePointer((PVOID volatile *)slot, m, head) == head) return m->to;
@@ -133,13 +135,14 @@ const wchar_t *Tr(const wchar_t *en)
     const int lang = (int)g_uiLang;
     if (lang == UILANG_EN || !en || !en[0] || (DWORD)g_uiLangReport == GetCurrentThreadId()) return en;
     if (lang == UILANG_TEST) return LangTest(en);
+    if (lang == UILANG_SAME) return wcschr(en, L'%') ? en : L"\xAB\xBB";
     const wchar_t *to = LangFind(LANGS[lang].text, LANGS[lang].count, en);
     return to && to[0] ? to : en;
 }
 
 int UiLangCount(void) { return NLANGS; }
 int UiLangGet(void) { return (int)g_uiLang; }
-void UiLangSet(int lang) { InterlockedExchange(&g_uiLang, lang == UILANG_TEST || (lang >= 0 && lang < NLANGS) ? lang : UILANG_EN); }
+void UiLangSet(int lang) { InterlockedExchange(&g_uiLang, lang == UILANG_TEST || lang == UILANG_SAME || (lang >= 0 && lang < NLANGS) ? lang : UILANG_EN); }
 void UiLangReport(int on) { InterlockedExchange(&g_uiLangReport, on ? (LONG)GetCurrentThreadId() : 0); }
 const wchar_t *UiLangName(int lang) { return lang >= 0 && lang < NLANGS ? LANGS[lang].name : L"(test)"; }
 const wchar_t *UiLangCode(int lang) { return lang >= 0 && lang < NLANGS ? LANGS[lang].code : L"test"; }

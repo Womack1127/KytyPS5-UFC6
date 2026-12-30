@@ -86,4 +86,4 @@ plain English word on a page then is a text that does not go through `Tr()`.
 - A new line of the report: `BufF(&r, L"...")` needs nothing. Any other text that only the report gets: add it to `kept.txt`.
   The self-test writes a report in every language and fails (9225) when it is not the English one.
 - Then `python3 -I lang.py --update`. `--sources` lists texts that are neither translatable nor known to stay English
-  (`kept.txt`), and the self-test fails (9220) when one reaches the screen; `%TEMP%\ufc6-lang-selftest.txt` names it.
+  (`kept.txt`), also behind a `#define` and in narrow functions like `MessageBoxA`, and the self-test fails (9220) when one reaches the screen; `%TEMP%\ufc6-lang-selftest.txt` names it.
