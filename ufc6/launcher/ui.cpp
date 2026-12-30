@@ -263,16 +263,69 @@ struct Control {
     ~Control() { g_owner = was; }
 };
 
+/* Korean: lines end between words. DrawText with DT_WORDBREAK also ends them between two syllables, in the middle of a word. Its flag
+   against that (DT_NOFULLWIDTHCHARBREAK) does nothing in wine, so nobody could see here what it does; and measuring and drawing must
+   agree to the letter. So the launcher ends the lines itself, for both: a space becomes a line break where the next word does not
+   fit. The result has as many letters as the text, and no DT_WORDBREAK is used on it. */
+static int SpaceWrap(void) { return UiLangGet() > UILANG_EN && !wcscmp(UiLangCode(UiLangGet()), L"ko"); }
+
+static const wchar_t *WordLines(HFONT f, const wchar_t *s, int w)   /* valid until the next call */
+{
+    static wchar_t out[8192];
+    lstrcpynW(out, s, 8192);
+    SelectObject(g_dc, f);
+    for (wchar_t *line = out; *line; ) {
+        wchar_t *end = line, *fits = NULL;                 /* fits: the space behind the last word that fits */
+        for (;;) {
+            while (*end && *end != L' ' && *end != L'\n') end++;
+            SIZE z = { 0, 0 }; GetTextExtentPoint32W(g_dc, line, (int)(end - line), &z);
+            if (z.cx > w && fits) { *fits = L'\n'; end = fits; break; }
+            if (*end != L' ') break;                       /* the end of the text or a line break of its own */
+            if (end > line) fits = end;                    /* also a word too wide for w: it gets a line of its own */
+            while (*end == L' ') end++;
+        }
+        if (!*end) break;
+        line = end + 1;
+    }
+    return out;
+}
+/* The same, made to fit a place for good: a line that is still too wide, and the last line that there is room for, end with "...". */
+static const wchar_t *WordLinesCut(HFONT f, const wchar_t *s, int w, int h)
+{
+    static wchar_t out[8192]; int k = 0, room;
+    TEXTMETRICW tm; SelectObject(g_dc, f); GetTextMetricsW(g_dc, &tm);
+    room = h / tm.tmHeight > 1 ? h / tm.tmHeight : 1;
+    for (const wchar_t *line = WordLines(f, s, w); *line && k < 8000; ) {
+        const wchar_t *end = wcschr(line, L'\n'); int n = end ? (int)(end - line) : lstrlenW(line);
+        const int more = end && !--room;                   /* no room for the next line */
+        if (n > 8000 - k) n = 8000 - k;
+        memcpy(out + k, line, n * sizeof *out); out[k + n] = 0;
+        SIZE z = { 0, 0 }; GetTextExtentPoint32W(g_dc, out + k, n, &z);
+        for (int cut = more || z.cx > w; cut && n >= 0; n--) {
+            wcscpy(out + k + n, L"...");
+            GetTextExtentPoint32W(g_dc, out + k, n + 3, &z);
+            if (z.cx <= w || !n) { n += 3; break; }
+        }
+        k += n;
+        if (!end || more) break;
+        out[k++] = L'\n'; line = end + 1;
+    }
+    out[k] = 0;
+    return out;
+}
+
 static int WrapH(HFONT f, const wchar_t *s, int w)   /* how high a text is when it wraps at w */
 {
     RECT r = { 0, 0, w, 0 };
     if (!s || !s[0]) return 0;
+    if (SpaceWrap()) { s = WordLines(f, s, w); DrawTextW(g_dc, s, -1, &r, DT_NOPREFIX | DT_CALCRECT); return r.bottom; }
     SelectObject(g_dc, f); DrawTextW(g_dc, s, -1, &r, DT_NOPREFIX | DT_WORDBREAK | DT_CALCRECT);
     return r.bottom;
 }
 static int WrapW(HFONT f, const wchar_t *s, int w)   /* and how wide its longest line is: a long word can be wider than w */
 {
     RECT r = { 0, 0, w, 0 };
+    if (SpaceWrap()) { s = WordLines(f, s, w); DrawTextW(g_dc, s, -1, &r, DT_NOPREFIX | DT_CALCRECT); return r.right; }
     SelectObject(g_dc, f); DrawTextW(g_dc, s, -1, &r, DT_NOPREFIX | DT_WORDBREAK | DT_CALCRECT);
     return r.right;
 }
@@ -295,7 +348,8 @@ static int Text(HFONT f, unsigned c, int x, int y, int w, int h, const wchar_t *
     }
     g_g->Flush(FlushIntentionSync);
     SelectObject(g_dc, f); SetTextColor(g_dc, Rgb(c));
-    DrawTextW(g_dc, s, -1, &r, how);
+    if (fl & DT_WORDBREAK && SpaceWrap()) DrawTextW(g_dc, cut ? WordLinesCut(f, s, w, h) : WordLines(f, s, w), -1, &r, (fl & ~DT_WORDBREAK) | DT_NOPREFIX);
+    else DrawTextW(g_dc, s, -1, &r, how);
     GdiFlush();
     const int tw = TextW(f, s);
     if (g_seen) {
@@ -3790,11 +3844,42 @@ static int ReportScreenTest(void)
     return bad;
 }
 
+/* 9230: Korean lines end between words, a word that is too wide ends with "...", and what is measured is what is drawn. */
+static int KoreanLinesTest(void)
+{
+    const int ko = UiLangByCode(L"ko"); int bad = 0;
+    if (ko < 0) return 0;
+    UiLangSet(ko); MakeFonts();
+    static const wchar_t WORDS[] = L"\xBA40\xD2F0\xC2A4\xB808\xB4DC \xB80C\xB354\xB9C1\xC744 \xB044\xACE0 FPS\xAC00 60\xC744 \xC720\xC9C0\xD558\xB294\xC9C0\n\xD655\xC778\xD558\xC138\xC694. \xB2E4\xC74C";
+    for (int i = -1; i < NLOPTS && !bad; i++) for (int w = 40; w <= 600 && !bad; w += 7) {
+        const wchar_t *s = i < 0 ? WORDS : Tr(LOPTS[i].note), *t = WordLines(F_BODY, s, w); int widest = 0, lines = 1;
+        for (int k = 0; !bad && (s[k] || t[k]); k++) {
+            if (t[k] != s[k] && !(s[k] == L' ' && t[k] == L'\n')) bad = 9230;      /* only a space may become a line break */
+            if (t[k] == L'\n') lines++;
+        }
+        for (const wchar_t *p = t; !bad && *p; ) {   /* a line is only too wide when it is one word */
+            const wchar_t *e = wcschr(p, L'\n'); const int n = e ? (int)(e - p) : lstrlenW(p);
+            SIZE z; SelectObject(g_dc, F_BODY); GetTextExtentPoint32W(g_dc, p, n, &z); widest = Max(widest, z.cx);
+            const wchar_t *sp = wcschr(p, L' ');
+            if (z.cx > w && sp && sp < p + n && sp[1] != L' ') bad = 9230;
+            p += e ? n + 1 : n;
+        }
+        const int one = WrapH(F_BODY, L"X", 600);
+        if (!bad && (WrapH(F_BODY, s, w) != lines * one || abs(WrapW(F_BODY, s, w) - widest) > 2)) bad = 9230;
+        const wchar_t *c = WordLinesCut(F_BODY, s, w, 2 * one); lines = 1;
+        for (const wchar_t *p = c; *p; p++) lines += *p == L'\n';
+        RECT r = { 0, 0, 0, 0 }; DrawTextW(g_dc, c, -1, &r, DT_NOPREFIX | DT_CALCRECT);
+        if (!bad && (lines > 2 || r.right > w + 2 || !c[0] || (WrapH(F_BODY, s, w) > 2 * one && wcscmp(c + lstrlenW(c) - 3, L"...")))) bad = 9230;
+    }
+    return bad;
+}
+
 /* The screen's part of the self-test. 0 = passed; 9220 = a text on screen or in a message box did not come through Tr()
    (in the test language it is still plain English; %TEMP%\ufc6-lang-selftest.txt names it), 9221 = a language's letters
    do not arrive on screen as they are in its file, 9222 = the name of a move is put together wrongly, 9223 = English is not
    the English of the source, 9224 to 9227 = the report (ReportScreenTest), 9228 = WriteUtf8 loses
-   text, 9229 = "Auto for my PC" lists other changes than in English. */
+   text, 9229 = "Auto for my PC" lists other changes than in English, 9230 = Korean
+   lines end in the middle of a word. */
 static int UiLangScreenTest(void)
 {
     wchar_t path[MAX_PATH], name[160];
@@ -3839,6 +3924,7 @@ static int UiLangScreenTest(void)
         UiLangReport(0);
         LaunchWeakPc(&pc, b, 1000); if (!wcschr(b, 0xAB)) bad = 9224;
     }
+    if (!bad) bad = KoreanLinesTest();
     if (!bad) bad = ReportScreenTest();
     /* a long text arrives whole in a file (Korean: three bytes a letter) */
     if (!bad) {
