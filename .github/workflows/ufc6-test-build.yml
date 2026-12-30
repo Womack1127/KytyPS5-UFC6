@@ -80,6 +80,20 @@ jobs:
           if (-not $p.WaitForExit(120000)) { $p.Kill(); throw "The self-test did not finish in 2 minutes" }
           if ($p.ExitCode -ne 0) { throw "The self-test failed with code $($p.ExitCode)" }
 
+      # A test version can send a report to the project's Google form by itself (autoreport.inc). Nothing but a real Windows
+      # can show that the sending works: this sends ONE report of made-up lines ("TEST ...", nothing of this machine) for
+      # a tester version. It may fail without stopping the build; a warning says so, and testers' reports then will not arrive.
+      - name: One made-up test report to the form (tester versions)
+        if: env.TESTER == 'true'
+        shell: pwsh
+        working-directory: ufc6/launcher
+        continue-on-error: true
+        run: |
+          $p = Start-Process .\UFC6-Launcher.exe -ArgumentList '--send-test' -PassThru
+          if (-not $p.WaitForExit(90000)) { $p.Kill(); Write-Output "::warning::--send-test did not finish in 90 seconds"; exit 0 }
+          Write-Output "--send-test gave $($p.ExitCode) (0 = the form took the report)"
+          if ($p.ExitCode -ne 0) { Write-Output "::warning::The test report was not taken by the form (code $($p.ExitCode))" }
+
       # The launcher gets NVIDIA's DLSS and frame generation files on the player's PC (launch.c, LaunchNvUnpack). This
       # does it for real, on Windows: NVIDIA's package from NVIDIA's GitHub, its checksum, Windows' own tar. It may
       # fail without stopping the build, because it needs NVIDIA's download to be there; a warning says so.
