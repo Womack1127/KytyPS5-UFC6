@@ -204,6 +204,12 @@ struct BufferCacheTestAccess {
   static bool IsBufferAllocated(const BufferCache &cache, BufferId id) {
     return cache.m_slot_buffers.is_allocated(id);
   }
+
+  // What the card has written there stays on the card.
+  static void ForgetGpuWrites(BufferCache &cache, uint64_t address, uint64_t size) {
+    cache.m_gpu_modified_ranges.Subtract(address, size);
+    cache.m_memory_tracker.UnmarkRegionAsGpuModified(address, size);
+  }
 };
 
 struct StreamBufferTestAccess {
@@ -1347,6 +1353,7 @@ bool g_hardware_buffer_bounds_requested = false;
 // --amd-host: the translation AMD cards get (Spirv::EmitOptions::amd_host).
 bool g_amd_host_requested = false;
 bool g_native_float16_requested = false;
+bool g_descriptor_buffer_requested = false; // As KYTY_DESCRIPTOR_BUFFER=1.
 
 // Payload calls (ReserveRecordedCall/CommitRecordedCall) run on the stream's consumer in order
 // with pushed work, with the routed buffer and their whole payload; other threads and buffers
@@ -18688,6 +18695,7 @@ public:
 
 private:
   bool m_rasterization_supported = true;
+  bool m_descriptor_buffer_layout_ignored = false;
   u32   m_skipped_cases          = 0;
 
   RenderContext &Renderer() {
@@ -18729,6 +18737,14 @@ private:
         m_conditional_rendering_supported;
     context.hardware_storage_buffer_bounds =
         g_hardware_buffer_bounds_requested && m_hardware_buffer_bounds_supported;
+    if (g_descriptor_buffer_requested) {
+      vk::PhysicalDeviceProperties2 properties2{};
+      properties2.pNext = &context.descriptor_buffer_properties;
+      m_physical_device.getProperties2(&properties2);
+      context.descriptor_buffer_properties.pNext = nullptr;
+      context.descriptor_buffer_enabled = true;
+      context.descriptor_buffer_image_layout_ignored = m_descriptor_buffer_layout_ignored;
+    }
     const vk::PhysicalDeviceImageFormatInfo2 block_texel_view_info{
         .format = vk::Format::eBc1RgbaUnormBlock,
         .type = vk::ImageType::e2D,
@@ -19104,6 +19120,7 @@ private:
     device_features.dualSrcBlend = available_features.dualSrcBlend;
     device_features.depthBounds = available_features.depthBounds;
     device_features.depthClamp = available_features.depthClamp;
+    device_features.depthBiasClamp = available_features.depthBiasClamp;
     device_info.pEnabledFeatures = &device_features;
     std::vector<const char *> device_extensions = {
         VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME,
@@ -19150,6 +19167,24 @@ private:
       robustness2.pNext = const_cast<void *>(device_info.pNext);
       device_info.pNext = &robustness2;
       device_extensions.push_back(VK_EXT_ROBUSTNESS_2_EXTENSION_NAME);
+    }
+    vk::PhysicalDeviceDescriptorBufferFeaturesEXT descriptor_buffer{};
+    if (g_descriptor_buffer_requested) {
+      vk::PhysicalDeviceFeatures2 features2{};
+      features2.pNext = &descriptor_buffer;
+      if (has_extension(VK_EXT_DESCRIPTOR_BUFFER_EXTENSION_NAME)) {
+        m_physical_device.getFeatures2(&features2);
+      }
+      if (descriptor_buffer.descriptorBuffer != true) {
+        std::printf("[host] descriptor buffers are not supported; skipped\n");
+        std::exit(0);
+      }
+      m_descriptor_buffer_layout_ignored = descriptor_buffer.descriptorBufferImageLayoutIgnored == true;
+      descriptor_buffer = vk::PhysicalDeviceDescriptorBufferFeaturesEXT{};
+      descriptor_buffer.descriptorBuffer = true;
+      descriptor_buffer.pNext = const_cast<void *>(device_info.pNext);
+      device_info.pNext = &descriptor_buffer;
+      device_extensions.push_back(VK_EXT_DESCRIPTOR_BUFFER_EXTENSION_NAME);
     }
     device_info.enabledExtensionCount =
         static_cast<uint32_t>(device_extensions.size());
@@ -41782,6 +41817,7 @@ void CheckPm4CeCompletion(RenderContext &renderer) {
 #include "AttachmentFeedbackTests.inc"
 #include "PerformanceMemoryTests.inc"
 #include "CardMemoryGpuTests.inc"
+#include "DrawTemplateGpuTests.inc"
 #include "ShaderPrecompileGpuTests.inc"
 #include "SrtMaterializationBenchmark.inc"
 
@@ -41857,6 +41893,31 @@ int main(int argc, char **argv) {
   if (argc == 2 && std::strcmp(argv[1], "--card-give-back-only") == 0) {
     VulkanHarness vulkan;
     CheckCardGiveBack(vulkan);
+    return 0;
+  }
+  if (argc == 2 && (std::strcmp(argv[1], "--draw-template-only") == 0 ||
+                    std::strcmp(argv[1], "--draw-template-hit-only") == 0)) {
+    const bool check = std::strcmp(argv[1], "--draw-template-only") == 0;
+    // With what the launcher sets for draws (launch.c), so that the normal way is the one that players have.
+    // (Without the upload helper: its thread never ends, and a program that ends in the normal way would wait for it.)
+    for (const auto &[name, value] : std::initializer_list<std::pair<const char *, const char *>>{
+             {"KYTY_DRAW_TEMPLATE", "1"}, {"KYTY_VERIFY_DRAW_TEMPLATE", check ? "1" : "0"}, {"KYTY_VB_IB_CACHE", "1"},
+             {"KYTY_VB_IB_CACHE_V2", "1"}, {"KYTY_DYNAMIC_STATE_CHAIN", "1"}, {"KYTY_CROSS_BUFFER_CACHE", "1"},
+             {"KYTY_CROSS_BUFFER_CACHE_V2", "1"}, {"KYTY_REFRESH_FAST", "1"}, {"KYTY_SAMPLER_GROUP", "1"},
+             {"KYTY_STAGE_RECORD_FAST", "1"}, {"KYTY_DEPTH_STENCIL_REUSE", "1"}, {"KYTY_SAMPLE_DEPTH_CLEAN", "1"},
+             {"KYTY_DEPTH_EPOCH_EXACT", "1"}, {"KYTY_TRANSIT_INLINE", "1"}, {"KYTY_REBIND_TIGHT", "1"},
+             {"KYTY_DRAW_LEAN", "2"}, {"KYTY_BIND_PLAN", "2"}, {"KYTY_GPU_MARK_SKIP", "2"}, {"KYTY_SET_RETICK", "1"},
+             {"KYTY_EMPTY_STAGE_FAST", "1"}, {"KYTY_REVALIDATE_EPOCH", "1"}, {"KYTY_STENCIL_RECORD_FAST", "1"},
+             {"KYTY_ASYNC_UPLOADS", "0"}}) {
+#if defined(_WIN32)
+      _putenv_s(name, value);
+#else
+      setenv(name, value, 1);
+#endif
+    }
+    g_descriptor_buffer_requested = true;
+    VulkanHarness vulkan;
+    check ? CheckDrawTemplate(vulkan) : CheckDrawTemplateHit(vulkan);
     return 0;
   }
   if (argc == 2 && std::strcmp(argv[1], "--performance-memory-only") == 0) {

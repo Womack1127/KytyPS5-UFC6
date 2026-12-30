@@ -54,6 +54,10 @@ struct DrawRenderState;
 class RenderContext;
 class CommandScheduler;
 struct RenderExecutorTestAccess;
+struct DrawTemplateTestAccess;
+namespace DrawTemplateCounts {
+struct Thread;
+}
 
 // KYTY_DEBUG_IMAGE_USERS=<guest address> (see renderDraw.cpp): whether it is set, and a draw's or
 // dispatch's bindings to count (pixel_hash 0 and no targets for a dispatch).
@@ -851,9 +855,7 @@ public: // the template types are used by file-local helpers in renderDraw.cpp
 			Clamped0,
 			Count
 		};
-		static constexpr std::array<const char*, Count> ResolveNames {
-		    "vsharp", "written", "formatted", "no-rebind",
-		    "map-gen", "buf-alive", "cpu-dirty", "clamped0"};
+		// (Their names in the log: DrawTemplateCounts::BufReasonNames.)
 		uint32_t                    patched_buffers = 0;
 		uint32_t                    patched_images  = 0;
 		uint32_t                    kept_clean      = 0;
@@ -887,6 +889,31 @@ public: // the template types are used by file-local helpers in renderDraw.cpp
 		// (path 1 = kept clamped0, 2 = kept gen-equal, 3 = kept KeepReadBinding, 4 = resolved, 5 = same-buf-fast).
 		std::array<std::array<uint32_t, DrawTemplateMaxBuffers>, DrawTemplateMaxStages>              dbg_buf {};
 		std::array<std::array<DrawTemplateVerifyBuf, DrawTemplateMaxBuffers>, DrawTemplateMaxStages> verify_buf {};
+		// What a hit would ask Image::Transit for (no range: the whole image), and what it would push.
+		std::array<std::array<vk::ImageLayout, DrawTemplateMaxImages>, DrawTemplateMaxStages> image_asked {};
+		std::array<std::array<std::optional<ImageSubresourceRange>, DrawTemplateMaxImages>, DrawTemplateMaxStages>
+		                               image_ranges {};
+		ShaderRecompiler::IR::PushData push_data {};
+
+		// One bit for each buffer that a hit would have looked up anew when the normal way began (VerifyTemplateBuffersPreSync).
+		std::array<uint16_t, DrawTemplateMaxStages> looked_up {};
+
+		// Whether a hit looks this buffer up anew. The normal way may have bound a copy of the same bytes, elsewhere and with
+		// an offset of its own: FinishDrawTemplate compares what the shader reaches ("resolved-buf-range"), not where it is.
+		[[nodiscard]] bool LookedUp(size_t stage, size_t resource) const noexcept {
+			return verify_buf[stage][resource].path == 4u || ((looked_up[stage] >> resource) & 1u) != 0;
+		}
+		// The bits of a stage's shader data that are the offset of such a buffer.
+		[[nodiscard]] uint32_t ResolvedOffsetBits(size_t stage, uint32_t memory_offset_dword, size_t dword) const noexcept {
+			uint32_t bits = 0;
+			for (uint32_t i = 0; dword >= memory_offset_dword && i < 4u; i++) {
+				const size_t resource = (dword - memory_offset_dword) * 4u + i;
+				if (resource < DrawTemplateMaxBuffers && LookedUp(stage, resource)) {
+					bits |= 0xffu << (i * 8u);
+				}
+			}
+			return bits;
+		}
 	};
 
 private:
@@ -917,6 +944,12 @@ private:
 	std::vector<DrawTemplatePayload>  m_draw_template_payloads;
 	std::vector<DrawTemplateSighting> m_draw_template_sightings;
 	DrawTemplateActive                m_draw_template_active;
+	std::array<uint16_t, DrawTemplateMaxStages> m_draw_template_looked_up {}; // Check mode: see DrawTemplateCommitResult.
+	// The counts of this table: made with it, owned by DrawTemplateCounts::TheBook().
+	struct DrawTemplateCountsCloser {
+		void operator()(DrawTemplateCounts::Thread* counts) const noexcept;
+	};
+	std::unique_ptr<DrawTemplateCounts::Thread, DrawTemplateCountsCloser> m_draw_template_counts;
 
 	RenderContext&                        m_context;
 	DrawChain                             m_draw_chain;
@@ -996,6 +1029,7 @@ private:
 
 	friend class CommandProcessor;
 	friend struct RenderExecutorTestAccess;
+	friend struct DrawTemplateTestAccess;
 };
 
 [[nodiscard]] bool ResolveComputeBufferFill(const ShaderComputeInputInfo& input, uint32_t group_x,
