@@ -63,7 +63,7 @@ jobs:
         working-directory: ufc6/launcher
         run: |
           rc /nologo app.rc || exit /b 1
-          cl /nologo /O2 /W3 /MT /DUNICODE /D_UNICODE /DUFC6_PUBLIC core.c launch.c ui.cpp app.res /Fe:UFC6-Launcher.exe /link /SUBSYSTEM:WINDOWS /MANIFEST:EMBED /DEPENDENTLOADFLAG:0x800 user32.lib gdi32.lib advapi32.lib shell32.lib ole32.lib comdlg32.lib dxgi.lib dwmapi.lib gdiplus.lib urlmon.lib || exit /b 1
+          cl /nologo /O2 /W3 /MT /DUNICODE /D_UNICODE /DUFC6_PUBLIC core.c launch.c ui.cpp app.res /Fe:UFC6-Launcher.exe /link /SUBSYSTEM:WINDOWS /MANIFEST:EMBED /DEPENDENTLOADFLAG:0x800 user32.lib gdi32.lib advapi32.lib shell32.lib ole32.lib comdlg32.lib dxgi.lib dwmapi.lib gdiplus.lib urlmon.lib winhttp.lib || exit /b 1
 
       - name: Self-test
         shell: pwsh
@@ -95,7 +95,7 @@ jobs:
         working-directory: ufc6/launcher
         run: |
           New-Item -ItemType Directory -Force plain | Out-Null
-          cmd /c "cl /nologo /O2 /W3 /MT /DUNICODE /D_UNICODE /DUFC6_PUBLIC /DUFC6_NO_DLL_GUARD core.c launch.c ui.cpp app.res /Foplain\ /Feplain\UFC6-Launcher.exe /link /SUBSYSTEM:WINDOWS /MANIFEST:EMBED user32.lib gdi32.lib advapi32.lib shell32.lib ole32.lib comdlg32.lib dxgi.lib dwmapi.lib gdiplus.lib urlmon.lib"
+          cmd /c "cl /nologo /O2 /W3 /MT /DUNICODE /D_UNICODE /DUFC6_PUBLIC /DUFC6_NO_DLL_GUARD core.c launch.c ui.cpp app.res /Foplain\ /Feplain\UFC6-Launcher.exe /link /SUBSYSTEM:WINDOWS /MANIFEST:EMBED user32.lib gdi32.lib advapi32.lib shell32.lib ole32.lib comdlg32.lib dxgi.lib dwmapi.lib gdiplus.lib urlmon.lib winhttp.lib"
           if ($LASTEXITCODE) { throw "The launcher without the guard did not build" }
           function Probe($exe, $names) {
             $dir = Join-Path $env:RUNNER_TEMP ("dllguard-" + [guid]::NewGuid().ToString('N'))

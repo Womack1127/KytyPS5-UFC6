@@ -10,6 +10,7 @@
      UFC6-Cheats.exe --demo [page]   demo data (0-4 cheats, 5 home, 6-12 settings tabs)
      UFC6-Cheats.exe --lang <code>   in this language, this time only (pt-BR, es, ru, ko, tr, en; test = the marked test language)
      UFC6-Cheats.exe --pages <folder> [--lang <code>] [--width <n>] [--dpi <n>]   every page as a PNG file, no window
+     UFC6-Cheats.exe --send-test     sends one test report of made-up lines to the form in brand.h, exit code 0 = it was taken (LaunchSendTest)
      UFC6-Cheats.exe --nvidia-fetch-test   fetches NVIDIA's files from NVIDIA into a temporary folder, exit code 0 = they arrived */
 #define _CRT_SECURE_NO_WARNINGS
 #include <windows.h>
@@ -54,6 +55,7 @@ using namespace Gdiplus;
 #define WM_UPDATE_FOUND  (WM_APP + 5)
 #define WM_UPDATE_READY  (WM_APP + 6)
 #define WM_NV_PROGRESS   (WM_APP + 7)
+#define WM_AUTO_REPORT   (WM_APP + 8)
 
 /* Color palette: midnight-blue surfaces; blue corner = what you can press, red corner = the brand's other half
    (the mark, PLAY's slash, the hero). Red anywhere else means an error or a high cost. */
@@ -473,9 +475,13 @@ enum {
     H_BROWSE_PATH, H_DETECT_PATHS, H_ADV_TOGGLE,
     H_X20_TEST, H_X20_LOG, H_DLSS_DOWNLOAD, H_UPDATE, H_CHEATS_FOLDER, H_REPORT, H_AUTO, H_PTG_LOBBY, H_PTG_SOURCE,
     H_NVFG_SL, H_NVFG_UNLOCK, H_NVFG_DIR, H_NVFG_GET, H_BROWSE_ZAR,
-    H_CTL_TAB, H_CTL_KEY, H_CTL_PAD, H_CTL_RESET, H_CTL_SPEED, H_UILANG_MENU
+    H_CTL_TAB, H_CTL_KEY, H_CTL_PAD, H_CTL_RESET, H_CTL_SPEED, H_UILANG_MENU,
+    H_ASK, H_AUTOREP, H_AUTOREP_OPEN
 };
 static int g_cheatsOpen = 0;   /* the sidebar's Cheats folder starts closed */
+/* Test versions: the question whether reports may be sent after each game (LaunchAutoReport). 1 = it lies over the page and
+   nothing else can be pressed. g_askKey: the button that Tab or an arrow key went to, -1 = none, so Enter alone answers nothing. */
+static int g_ask = 0, g_askKey = -1, g_askUpdate = 0;
 
 struct Hot { RECT r; int kind, a, b; };
 static Hot g_hot[1600]; static int g_nhot = 0, g_over = -1;
@@ -1258,6 +1264,67 @@ static void LangRow(int x, int &y, int w)
     y += h + S(8);
 }
 
+/* Test versions with a form (brand.h): whether reports are sent, how the last one went, and its copy. Not one of LOPTS: "Restore
+   defaults" leaves it alone and reports do not list it. */
+static void AutoReportRow(int x, int &y, int w)
+{
+    wchar_t when[40], state[200] = L"";
+    const int on = LaunchAutoReportOn(), sent = LaunchAutoReportState(when, 40), copy = LaunchAutoReportCopy(&g_cfg, 0);
+    const wchar_t *name = Tr(L"Send reports by itself"), *open = Tr(L"Open the last report");
+    const wchar_t *note = Tr(L"After each game, this test version sends us a report. It takes out your names and folder paths first. If the launcher was closed when the game ended, the report goes out at its next start.");
+    if (sent == 1) _snwprintf(state, 200, Tr(L"Last report: sent %s"), when);
+    else if (!sent) _snwprintf(state, 200, Tr(L"Last report: could not be sent (%s)"), when);
+    state[199] = 0;
+    const int bw = FitW(open, S(150), S(240)), tw = w - S(32) - bw - S(112), noteH = WrapH(F_BODY, note, tw), nameH = Flex() ? Max(S(22), WrapH(F_NAME, name, tw) + S(3)) : S(22);
+    const int h = S(12) + nameH + S(3) + noteH + (state[0] ? S(24) : 0) + S(13), over = Over(H_AUTOREP, 0, 0), xr = x + w - S(16);
+    Box(x, y, w, h, S(8), over ? SURF2 : SURF, over ? LINE2 : LINE);
+    if (Flex()) Para(F_NAME, TXT, x + S(16), y + S(14), tw, name); else Text(F_NAME, TXT, x + S(16), y + S(12), tw, S(22), name, 0);
+    Para(F_BODY, TXT2, x + S(16), y + S(15) + nameH, tw, note);
+    if (state[0]) Text(F_SMALL, TXT3, x + S(16), y + S(19) + nameH + noteH, tw, S(20), state, 0);
+    Toggle(xr - S(42), y + (h - S(22)) / 2, (float)on, 0);
+    Text(F_SMALLB, on ? OK : TXT3, xr - S(48) - S(38), y + (h - S(22)) / 2, S(38), S(22), on ? Tr(L"On") : Tr(L"Off"), DT_RIGHT);
+    AddHot(x, y, w, h, H_AUTOREP, 0, 0);
+    Button(xr - S(96) - bw, y + (h - S(30)) / 2, bw, S(30), open, 1, H_AUTOREP_OPEN, 0, 0, !copy);
+    y += h + S(8);
+}
+
+/* The question itself: a card over the dimmed page. */
+static const wchar_t *AskText(void)
+{
+    return Tr(L"This is a test version. After each game it can send us a report by itself, so that we see what to fix. May it?\n\n"
+              L"What is sent, as text:\n"
+              L"  - the parts of your PC: CPU, graphics card and driver, memory, Windows version, screen\n"
+              L"  - the launcher's version, language and settings, and the cheats that are on\n"
+              L"  - the game's version, how long it ran and how it ended\n"
+              L"  - the start and the end of the game's log, and its speed measurements\n"
+              L"  - a random number, so that we can tell which reports come from the same launcher\n\n"
+              L"Before that, the launcher takes out your Windows user name, your PC's name, your player name and all folder paths. "
+              L"Nothing else from your PC is sent: no saves, no pictures, no other files.\n\n"
+              L"The reports go to a Google form that belongs to this project. As with any website, Google's servers see the internet address of your PC. We do not get it.\n\n"
+              L"You can switch this off at any time under Settings > Advanced. There you can also read the last report that was sent.");
+}
+static int g_askH; static int AskHeight(void) { return g_askH; }
+static void AskCard(int W, int H)
+{
+    const wchar_t *head = Tr(L"Send reports by itself"), *text = AskText(), *label[2] = { Tr(L"Yes, send reports"), Tr(L"No") };
+    const int cw = Min(S(760), W - S(32)), tw = cw - S(56), bw = Max(S(200), Min(Max(TextW(F_SMALLB, label[0]), TextW(F_SMALLB, label[1])) + S(28), (tw - S(12)) / 2));
+    HFONT f = F_BODY;                                                    /* a long language in a low window: smaller letters, never a cut text */
+    int th = WrapH(f, text, tw);
+    for (int step = 1; step <= 3 && S(20) + S(34) + th + S(18) + S(36) + S(20) > H - S(16); step++) { HFONT less = Smaller(F_BODY, step); if (!less) break; f = less; th = WrapH(f, text, tw); }
+    const int ch = S(20) + S(34) + th + S(18) + S(36) + S(20), x = (W - cw) / 2, y = Max(S(4), (H - ch) / 2), by = y + ch - S(56);
+    Control own(x, y, cw, ch);
+    FillRR(0, 0, (float)W, (float)H, 0, BG0, 205);
+    Box(x, y, cw, ch, S(12), SURF, LINE2);
+    Text(F_TITLE, TXT, x + S(28), y + S(18), tw, S(30), head, 0);
+    Text(f, TXT, x + S(28), y + S(54), tw, th + S(1), text, DT_WORDBREAK);
+    for (int i = 0; i < 2; i++) {                                        /* the same look and size for both */
+        const int bx = x + S(28) + i * (bw + S(12));
+        if (g_askKey == i) FillRR((float)(bx - S(3)), (float)(by - S(3)), (float)(bw + S(6)), (float)S(42), (float)S(9), ACC_HI);
+        Button(bx, by, bw, S(36), label[i], 1, H_ASK, i == 0);
+    }
+    g_askH = ch;
+}
+
 static void PageSettings(int x, int y0, int w)
 {
     /* Sticky tab bar at top of viewport */
@@ -1357,6 +1424,7 @@ static void PageSettings(int x, int y0, int w)
             Button(x + w - S(16) - brw, ly + S(20), brw, S(30), Tr(L"Browse..."), 1, H_BROWSE_PATH, i);
             ly += ph + S(8);
         }
+        if (LaunchAutoReportThere()) AutoReportRow(x, ly, w);
         ly += S(10);
 
         /* Section B: Collapsible Engine & Diagnostics with warning banner */
@@ -2053,6 +2121,8 @@ static void Render(void)
         if (Flex()) Para(F_BODY, TXT, tx + S(40), ty + S(13), tw - S(56), g_toast);
         else Text(F_BODY, TXT, tx + S(40), ty, tw - S(48), S(44), g_toast, 0);
     }
+
+    if (g_ask) { g_nhot = 0; g_ntip = 0; AskCard(W, H); }                /* over everything, and only its buttons can be pressed */
 
     /* the whole of a shortened text, while the mouse is over it */
     int tip = TipAt(g_mx, g_my);
@@ -2975,6 +3045,32 @@ static const wchar_t *AfterCrashText(wchar_t *out, int n)
     return out;
 }
 
+static void OfferUpdate(HWND w);
+static void AskAnswer(int yes)
+{
+    if (!g_ask) return;
+    g_ask = 0; g_askKey = -1;
+    LaunchAutoReportSet(yes);
+    Refresh();
+    if (g_askUpdate) { g_askUpdate = 0; OfferUpdate(g_wnd); }
+}
+/* What cheats are on, and the launcher's version: goes into reports, English in every language, so no Tr() here. */
+static void ReportExtra(wchar_t *extra)   /* 2048 */
+{
+    int k = _snwprintf(extra, 2048, L"Launcher: %s (%s)\r\nCheats on: ", APP_VER, APP_BUILD), any = 0;
+    for (int c = 0; c < NCHEATS && k > 0 && k < 1900; c++)
+        if (g_s.want[c]) k += _snwprintf(extra + k, 2048 - k, L"%s%s", any++ ? L", " : L"", CHEATS[c].name);
+    if (k > 0 && k < 1990) _snwprintf(extra + k, 2048 - k, L"%s\r\n", any ? L"" : L"none");
+    extra[2047] = 0;
+}
+static void AutoReport(void)              /* the last game has ended: its report goes out by itself, if the player wants that */
+{
+    static wchar_t extra[2048];
+    if (g_demo || g_ro || g_scriptMode || !LaunchAutoReportOn()) return;
+    ReportExtra(extra);
+    LaunchAutoReport(g_lv, &g_cfg, extra, &g_sess, g_wnd, WM_AUTO_REPORT);
+}
+
 static void Click(const Hot &h, int x)
 {
     if (h.kind != H_NAME_BOX) CommitUserName();
@@ -3063,6 +3159,9 @@ static void Click(const Hot &h, int x)
     case H_LANG_MENU:  ShowLangMenu(g_wnd); break;
     case H_GPU_MENU:   ShowGpuMenu(g_wnd); break;
     case H_UILANG_MENU: ShowUiLangMenu(g_wnd); break;
+    case H_ASK:        AskAnswer(h.a); break;
+    case H_AUTOREP:    if (!g_demo && !g_ro) LaunchAutoReportSet(!LaunchAutoReportOn()); break;
+    case H_AUTOREP_OPEN: if (!g_demo) LaunchAutoReportCopy(&g_cfg, 1); break;
     case H_COLOR_SWATCH:
         g_lv[LO_CTRL_COLOR] = h.a == 0 ? 0 : (int)(0x01000000u | COLOR_SWATCHES[h.a]);
         if (!g_demo) LaunchSave(LO_CTRL_COLOR, g_lv[LO_CTRL_COLOR]);
@@ -3217,12 +3316,7 @@ static void MakeReport(int ask)
         ReportAskText(BRAND_VERSION, text, 4096);
         if (Say(g_wnd, text, Tr(L"Report a problem"), MB_YESNO | MB_ICONINFORMATION) != IDYES) return;
     }
-    static wchar_t extra[2048];   /* goes into the report: English in every language, so no Tr() here */
-    int k = _snwprintf(extra, 2048, L"Launcher: %s (%s)\r\nCheats on: ", APP_VER, APP_BUILD), any = 0;
-    for (int c = 0; c < NCHEATS && k > 0 && k < 1900; c++)
-        if (g_s.want[c]) k += _snwprintf(extra + k, 2048 - k, L"%s%s", any++ ? L", " : L"", CHEATS[c].name);
-    if (k > 0 && k < 1990) _snwprintf(extra + k, 2048 - k, L"%s\r\n", any ? L"" : L"none");
-    extra[2047] = 0;
+    static wchar_t extra[2048]; ReportExtra(extra);
     g_launchErr = LaunchMakeReport(g_lv, &g_cfg, extra, ask, g_launchMsg, LLAUNCHMSG) != 0; g_launchMsg[LLAUNCHMSG - 1] = 0;
     GoPage(PAGE_PLAY);
 }
@@ -3316,7 +3410,7 @@ static LRESULT CALLBACK Proc(HWND w, UINT m, WPARAM wp, LPARAM lp)
     case WM_UPDATE_FOUND:
         g_updAvail = 1;
         Refresh();
-        OfferUpdate(w);
+        if (g_ask) g_askUpdate = 1; else OfferUpdate(w);                 /* one question after the other */
         return 0;
     case WM_UPDATE_READY:
         if (wp) {
@@ -3340,6 +3434,12 @@ static LRESULT CALLBACK Proc(HWND w, UINT m, WPARAM wp, LPARAM lp)
                        L"github.com/Womack1127/KytyPS5-UFC6/releases instead."), APP_TITLE, MB_OK | MB_ICONWARNING);
         Refresh();
         return 0;
+    case WM_AUTO_REPORT:
+        if (!LaunchRunning()) Refresh();                                 /* how it went stands in Settings; no repaint beside a game (WM_TIMER 5) */
+        return 0;
+    case WM_CLOSE:
+        g_askUpdate = 0; AskAnswer(0);                                   /* the window closed without an answer: no */
+        break;
     case WM_NV_PROGRESS:
         Refresh();
         return 0;
@@ -3439,6 +3539,7 @@ static LRESULT CALLBACK Proc(HWND w, UINT m, WPARAM wp, LPARAM lp)
         if (g_dragThumb) { g_dragThumb = 0; ReleaseCapture(); Refresh(); }
         return 0;
     case WM_MOUSEWHEEL: {
+        if (g_ask) return 0;
         int maxS = g_contentH - g_viewH; if (maxS < 0) maxS = 0;
         g_scroll -= GET_WHEEL_DELTA_WPARAM(wp) * S(90) / WHEEL_DELTA;
         if (g_scroll < 0) g_scroll = 0; if (g_scroll > maxS) g_scroll = maxS;
@@ -3459,6 +3560,12 @@ static LRESULT CALLBACK Proc(HWND w, UINT m, WPARAM wp, LPARAM lp)
         }
         break;
     case WM_KEYDOWN:
+        if (g_ask) {                                                     /* Esc = no. Enter and Space only press the button that Tab went to */
+            if (wp == VK_ESCAPE) AskAnswer(0);
+            else if (wp == VK_TAB || wp == VK_LEFT || wp == VK_RIGHT || wp == VK_UP || wp == VK_DOWN) { g_askKey = g_askKey < 0 ? (wp == VK_LEFT || wp == VK_UP || (wp == VK_TAB && GetKeyState(VK_SHIFT) < 0)) : !g_askKey; Refresh(); }
+            else if ((wp == VK_RETURN || wp == VK_SPACE) && g_askKey >= 0 && !(lp & (1 << 30))) AskAnswer(g_askKey == 0);
+            return 0;
+        }
         if (g_capture >= 0) { CtlKeyDown(wp, lp); Refresh(); return 0; }
         if (g_editName) {
             if (wp == VK_RETURN) { CommitUserName(); Refresh(); }
@@ -3482,7 +3589,7 @@ static LRESULT CALLBACK Proc(HWND w, UINT m, WPARAM wp, LPARAM lp)
         else if (wp == 9) { KillTimer(w, 9); ScriptStep(); }
         /* No repaint while the game runs: a full one costs ~90 ms of CPU, and Windows likes to run it on the other half
            of the emulator's busiest core, which slowed 4-5 frames every second (trace 2026-12-12). */
-        else if (wp == 5) { if (!LaunchRunning()) { KillTimer(w, 5); ReadSession(); Refresh();
+        else if (wp == 5) { if (!LaunchRunning()) { KillTimer(w, 5); ReadSession(); Refresh(); AutoReport();
             /* The game crashed while the launcher was open: say so at once and offer the report (1.3.5 hotfix). */
             wchar_t ask[4096]; CrashText(ask, 4096);
             if (g_sess.exitKnown && g_sess.exitCode && Say(w, ask,
@@ -3514,8 +3621,11 @@ static LRESULT CALLBACK Proc(HWND w, UINT m, WPARAM wp, LPARAM lp)
 
 /* ---- every page without a window: --pages makes pictures of them, the self-test reads their texts
    Made-up data as in --demo, plus the states a player meets: first start, a crash, missing files, an update ... */
+static int g_tourAuto;   /* LaunchAutoReportTest is on */
 static void TourStart(void)
 {
+    if (g_tourAuto) LaunchAutoReportTest(g_tourAuto = 0);
+    g_ask = 0; g_askKey = -1; g_askUpdate = 0;
     ZeroMemory(&g_s, sizeof g_s); ZeroMemory(&g_sess, sizeof g_sess);
     for (int i = 0; i < NLOPTS; i++) g_lv[i] = LOPTS[i].def;
     g_demo = 1; g_ro = 0; g_scroll = 0; g_over = -1; g_advOpen = 0; g_cheatsOpen = 0; g_editName = 0; g_dlssBusy = 0; g_nvPct = -1; g_nvStep = 0; g_nvNeed = 0;
@@ -3598,6 +3708,9 @@ static const char *TourPage(int i, int *over)
     case 39: g_page = PAGE_MOVES; g_cheatsOpen = 1; g_s.moves = M_IDLE; g_s.game = G_NONE; return "moves-no-game";
     case 40: g_page = PAGE_MOVES; g_s.namesVerified = 0; return "moves-guessed";
     case 41: g_ro = 1; g_setTab = LTAB_DISPLAY; return "settings-read-only";
+    case 42: g_page = PAGE_PLAY; *over = 1; LaunchAutoReportTest(g_tourAuto = 3); g_ask = 1; return "home-question-reports";
+    case 43: g_setTab = LTAB_ADVANCED; LaunchAutoReportTest(g_tourAuto = 1); return "settings-advanced-reports-on";
+    case 44: g_setTab = LTAB_ADVANCED; LaunchAutoReportTest(g_tourAuto = 2); return "settings-advanced-reports-off";
     }
     TourStart();
     return NULL;
@@ -3913,12 +4026,54 @@ static int KoreanLinesTest(void)
     return bad;
 }
 
+/* The question about reports: 9231 = it does not come when it should, or does when it should not, 9232 = a key or a closed window
+   answers wrongly, 9233 = something else than its two buttons can be pressed, or they are not alike, 9234 = it is higher than the smallest window. */
+static int AskScreenTest(void)
+{
+    static const struct { UINT m; WPARAM key[3]; int answer; } HOW[] = {  /* answer: -1 = none yet, 0 = no, 1 = yes */
+        { WM_KEYDOWN, { VK_RETURN, VK_SPACE, '2' }, -1 }, { WM_KEYDOWN, { VK_RETURN, VK_ESCAPE }, 0 }, { WM_CLOSE, { 1 }, 0 }, { WM_KEYDOWN, { VK_TAB, VK_RETURN }, 1 }, { WM_KEYDOWN, { VK_TAB, VK_TAB, VK_RETURN }, 0 },
+        { WM_KEYDOWN, { VK_LEFT, VK_ESCAPE }, 0 }, { WM_LBUTTONDOWN, { 1 }, 1 }, { WM_LBUTTONDOWN, { 2 }, 0 } };
+    int over = 0, bad = 0;
+    for (int what = 4; what <= 5 && !bad; what++) {                      /* a release, and no form: neither the question nor the row */
+        TourPage(23, &over); LaunchAutoReportTest(g_tourAuto = what);
+        if (LaunchAutoReportAsk() || LaunchAutoReportThere()) bad = 9231;
+        LaunchAutoReportSet(1);                                          /* whatever is stored */
+        if (LaunchAutoReportOn()) bad = 9231;
+        TourDraw(S(1120));
+        for (int i = 0; i < g_nhot; i++) if (g_hot[i].kind == H_AUTOREP || g_hot[i].kind == H_AUTOREP_OPEN || g_hot[i].kind == H_ASK) bad = 9231;
+    }
+    TourPage(43, &over); TourDraw(S(1120)); int rows = 0;
+    for (int i = 0; i < g_nhot; i++) rows += g_hot[i].kind == H_AUTOREP;
+    if (!bad && rows != 1) bad = 9231;
+    for (int k = 0; k < (int)(sizeof HOW / sizeof HOW[0]) && !bad; k++) {
+        TourPage(42, &over); g_ask = LaunchAutoReportAsk();
+        if (!g_ask) return 9231;
+        TourDraw(S(1120));
+        if (g_nhot != 2 || g_hot[0].kind != H_ASK || g_hot[1].kind != H_ASK || g_hot[0].a == g_hot[1].a || g_hot[0].r.right - g_hot[0].r.left != g_hot[1].r.right - g_hot[1].r.left ||
+            g_hot[0].r.bottom - g_hot[0].r.top != g_hot[1].r.bottom - g_hot[1].r.top) return 9233;
+        for (int i = 0; i < 3 && HOW[k].key[i]; i++) {
+            const RECT &r = g_hot[HOW[k].key[i] == 2].r;
+            Proc(NULL, HOW[k].m, HOW[k].m == WM_KEYDOWN ? HOW[k].key[i] : 0, HOW[k].m == WM_LBUTTONDOWN ? MAKELPARAM((r.left + r.right) / 2, (r.top + r.bottom) / 2) : 0);
+        }
+        const int now = LaunchAutoReportAsk() ? -1 : LaunchAutoReportOn();
+        if (now != HOW[k].answer || g_ask != (now < 0) || g_page != PAGE_PLAY) bad = 9232;
+    }
+    for (int l = -1; l < UiLangCount() && !bad; l++) {
+        UiLangSet(l < 0 ? UILANG_TEST : l); MakeFonts(); TourPage(42, &over);
+        MakeBuffer(S(960), S(620)); Render();
+        if (AskHeight() > S(620) || g_nhot != 2 || g_hot[1].r.bottom > S(620)) bad = 9234;
+    }
+    UiLangSet(UILANG_EN); MakeFonts();
+    TourStart();
+    return bad;
+}
+
 /* The screen's part of the self-test. 0 = passed; 9220 = a text on screen or in a message box did not come through Tr()
    (in the test language it is still plain English; %TEMP%\ufc6-lang-selftest.txt names it), 9221 = a language's letters
    do not arrive on screen as they are in its file, 9222 = the name of a move is put together wrongly, 9223 = English is not
    the English of the source, 9216 to 9219, 9224 to 9227 = the report (ReportScreenTest), 9228 = WriteUtf8 loses
    text, 9229 = "Auto for my PC" lists other changes than in English, 9230 = Korean
-   lines end in the middle of a word. */
+   lines end in the middle of a word, 9231 to 9234 = the question about reports (AskScreenTest). */
 static int UiLangScreenTest(void)
 {
     wchar_t path[MAX_PATH], name[160];
@@ -3964,6 +4119,7 @@ static int UiLangScreenTest(void)
         LaunchWeakPc(&pc, b, 1000); if (!wcschr(b, 0xAB)) bad = 9224;
     }
     if (!bad) bad = KoreanLinesTest();
+    if (!bad) bad = AskScreenTest();
     if (!bad) bad = ReportScreenTest();
     /* a long text arrives whole in a file (Korean: three bytes a letter) */
     if (!bad) {
@@ -4019,6 +4175,7 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, LPWSTR cmd, int show)
     }
 #endif
     if (cmd && wcsstr(cmd, L"--nvidia-fetch-test")) return NvFetchTest();
+    if (cmd && wcsstr(cmd, L"--send-test")) return LaunchSendTest();
     if (cmd && wcsstr(cmd, L"--selftest")) { int r = CoreSelfTest(); if (!r) r = LaunchSelfTest(); if (!r) r = UiLangSelfTest(); return r ? r : UiLangScreenTest(); }
     /* the launcher's language: --lang for this time only, else the chosen one, else the one of Windows */
     int argn = 0, lang = UILANG_UNKNOWN, pagesW = 1120, pagesDpi = 96; const wchar_t *pages = NULL;
@@ -4112,10 +4269,12 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, LPWSTR cmd, int show)
 
         RefreshPaths();
         if (!g_ro && !g_scriptMode) StartUpdateCheck();
+        if (!g_ro && !g_scriptMode) g_ask = LaunchAutoReportAsk();
         SetTimer(g_wnd, 6, 1000, NULL);
         CoreStart(g_wnd, WM_CORE, g_ro);
         CoreGet(&g_s);
         for (int c = 0; c < NCHEATS; c++) g_tog[c] = (float)g_s.want[c];
+        if (!GameRunning()) AutoReport();   /* a game that ended while the launcher was closed */
     }
 
     ShowWindow(g_wnd, show);

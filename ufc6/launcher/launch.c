@@ -243,8 +243,10 @@ const LaunchOpt LOPTS[NLOPTS] = {   /*tr*/
 #else
 #define LAUNCH_KEY L"Software\\UFC6-Cheats"
 #endif
+static int g_testKey;   /* the self-test of the reports that go by themselves: settings of its own, never the player's */
 static const wchar_t *Key(void)
 {
+    if (g_testKey) return LAUNCH_KEY L"-selftest";
     return GetEnvironmentVariableW(L"UFC6CHEATS_TESTKEY", NULL, 0)
         ? LAUNCH_KEY L"-test" : LAUNCH_KEY;
 }
@@ -1571,6 +1573,7 @@ int LaunchCoreKeepCleanup(const wchar_t *runDir)
 }
 
 static wchar_t g_gameRunDir[MAX_PATH];
+static int g_playV[NLOPTS];   /* the settings the last game was started with, as the player had them (autoreport.inc) */
 
 static DWORD WINAPI Watch(void *arg)
 {
@@ -1711,7 +1714,7 @@ int LaunchStart(const int *v, const LaunchConfig *cfg, wchar_t *msg, int n)
             return 6;
         }
     }
-    int start[NLOPTS], useFsr = 0;
+    int start[NLOPTS], useFsr = 0; const int *const asked = v;
     if (v[LO_PRO] == 1) {
         wchar_t dir[MAX_PATH], loader[MAX_PATH]; LaunchPc pc;
         LaunchDetectPc(v, cfg, &pc);
@@ -1912,6 +1915,8 @@ int LaunchStart(const int *v, const LaunchConfig *cfg, wchar_t *msg, int n)
 
     RegWriteStr(L"launch.last_run", pretty);
     RegWriteStr(L"launch.last_log", log);
+    memcpy(g_playV, asked, sizeof g_playV);
+    RegWriteStr(L"launch.report_due", LaunchAutoReportOn() ? log : L"");   /* a report goes out when this game has ended (autoreport.inc) */
     RegWriteDword(L"launch.last_exit", STILL_ACTIVE);
     RegWriteDword(L"launch.after_crash", (DWORD)afterCrash);
     {   /* what this run really uses (v is this start's: DLSS may have become FSR), for the advice after a crash */
@@ -2924,6 +2929,96 @@ static void SettingsWithCheats(const wchar_t *sum, const wchar_t *extra, wchar_t
     }
 }
 
+/* The parts of a report that the one a player makes and the one a test version sends by itself (autoreport.inc) have in common.
+   ReportPc also gives the PC for the issue form: cpu, winv, and gpu1 = the card that the game uses. */
+static void ReportPc(Buf *r, const int *v, const LaunchConfig *cfg, wchar_t cpu[128], wchar_t winv[96], wchar_t gpu1[192])
+{
+    cpu[0] = winv[0] = gpu1[0] = 0;
+    /* Windows, CPU, RAM, screen */
+    OSVERSIONINFOW os; ZeroMemory(&os, sizeof os); os.dwOSVersionInfoSize = sizeof os;
+    typedef LONG (WINAPI *RtlGetVersionFn)(OSVERSIONINFOW *);
+    RtlGetVersionFn rgv = (RtlGetVersionFn)(void *)GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "RtlGetVersion");
+    if (rgv) rgv(&os);
+    wchar_t disp[32] = L"";
+    DWORD cb = sizeof disp;
+    RegGetValueW(HKEY_LOCAL_MACHINE, L"SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion", L"DisplayVersion", RRF_RT_REG_SZ, NULL, disp, &cb);
+    cb = 128 * sizeof *cpu;
+    RegGetValueW(HKEY_LOCAL_MACHINE, L"HARDWARE\\DESCRIPTION\\System\\CentralProcessor\\0", L"ProcessorNameString", RRF_RT_REG_SZ, NULL, cpu, &cb);
+    _snwprintf(winv, 96, L"Windows %s %s (build %lu)", os.dwBuildNumber >= 22000 ? L"11" : L"10", disp, os.dwBuildNumber); winv[95] = 0;
+    SYSTEM_INFO si; GetSystemInfo(&si);
+    MEMORYSTATUSEX ms; ms.dwLength = sizeof ms; GlobalMemoryStatusEx(&ms);
+    wchar_t cpuLine[160]; _snwprintf(cpuLine, 160, L"%s (%lu threads)", cpu, si.dwNumberOfProcessors); cpuLine[159] = 0;
+    BufF(r, L"Windows:  %s\r\nCPU:      %s\r\nRAM:      %.0f GB\r\n", winv, cpuLine, ms.ullTotalPhys / 1073741824.0);
+    {
+        LaunchPc pc; wchar_t what[512]; LaunchDetectPc(v, cfg, &pc);
+        int weak = LaunchWeakPc(&pc, what, 512);
+        if (weak) BufF(r, L"PC check: %s\r\n%s", weak == 2 ? L"far below what the game needs" : L"below what the game needs", what);
+    }
+    DEVMODEW dm; ZeroMemory(&dm, sizeof dm); dm.dmSize = sizeof dm;
+    if (EnumDisplaySettingsW(NULL, ENUM_CURRENT_SETTINGS, &dm))
+        BufF(r, L"Screen:   %lux%lu @ %lu Hz\r\n", dm.dmPelsWidth, dm.dmPelsHeight, dm.dmDisplayFrequency);
+
+    /* graphics cards with their driver versions */
+    int gpuN = 0, gpuBestMb = -1;
+    IDXGIFactory1 *fac = NULL;
+    static const GUID kFac1 = { 0x770aae78, 0xf26f, 0x4dba, { 0xa8, 0x29, 0x25, 0x3c, 0x83, 0xd1, 0xb3, 0x87 } };
+    static const GUID kDev = { 0x54ec77fa, 0x1377, 0x44e6, { 0x8c, 0x32, 0x88, 0xfd, 0x5f, 0x44, 0xc8, 0x4c } };   /* IDXGIDevice */
+    if (SUCCEEDED(CreateDXGIFactory1(&kFac1, (void **)&fac)) && fac) {
+        IDXGIAdapter1 *ad = NULL;
+        for (UINT i = 0; fac->lpVtbl->EnumAdapters1(fac, i, &ad) != DXGI_ERROR_NOT_FOUND && ad; i++) {
+            DXGI_ADAPTER_DESC1 d; LARGE_INTEGER umd; wchar_t drv[64] = L"unknown", line[192];
+            if (SUCCEEDED(ad->lpVtbl->GetDesc1(ad, &d)) && !(d.Flags & DXGI_ADAPTER_FLAG_SOFTWARE)) {
+                if (SUCCEEDED(ad->lpVtbl->CheckInterfaceSupport(ad, &kDev, &umd))) {
+                    unsigned a = HIWORD(umd.HighPart), b = LOWORD(umd.HighPart), c = HIWORD(umd.LowPart), e = LOWORD(umd.LowPart);
+                    if (d.VendorId == 0x10DE)   /* NVIDIA: 32.0.15.6094 is driver 560.94 */
+                        _snwprintf(drv, 64, L"%u.%02u (%u.%u.%u.%u)", (c % 10 * 10000 + e) / 100, (c % 10 * 10000 + e) % 100, a, b, c, e);
+                    else _snwprintf(drv, 64, L"%u.%u.%u.%u", a, b, c, e);
+                    drv[63] = 0;
+                }
+                _snwprintf(line, 192, L"%s, %.0f GB, driver %s", d.Description, d.DedicatedVideoMemory / 1073741824.0, drv); line[191] = 0;
+                BufF(r, L"GPU %u:    %s\r\n", i + 1, line);
+                {   int mb = (int)(d.DedicatedVideoMemory >> 20);
+                    if (GpuIsUsed(v[LO_GPU], gpuN, mb, gpuBestMb)) { gpuBestMb = mb; lstrcpynW(gpu1, line, 192); }
+                    gpuN++; }
+            }
+            ad->lpVtbl->Release(ad); ad = NULL;
+        }
+        fac->lpVtbl->Release(fac);
+    }
+}
+static void ReportGame(const LaunchConfig *cfg, wchar_t game[96])
+{
+    wchar_t gameVer[64], title[32];
+    switch (GameInfo(cfg->gameDir, title, 32, gameVer, 64)) {
+    case GAME_UNKNOWN: lstrcpynW(gameVer, L"not found: no param.json, and eboot.bin is not a known UFC 6", 64); break;
+    case GAME_ZAR:     lstrcpynW(gameVer, L"in a .zar file (see the log for title and version)", 64); break;
+    case GAME_CODE:    wcsncat(gameVer, L" (by eboot.bin, no param.json)", 63 - wcslen(gameVer)); break;
+    default:           if (!gameVer[0]) lstrcpynW(gameVer, L"unknown", 64);
+    }
+    _snwprintf(game, 96, L"%s %s", title, gameVer); game[95] = 0;
+}
+static void ReportSettings(Buf *r, const int *v, int upMode)
+{
+    BufF(r, L"\r\nSETTINGS\r\n");
+    for (int i = 0; i < NLOPTS; i++) {
+        if (LaunchOptHidden(i)) continue;
+        const LaunchOpt *o = &LOPTS[i]; int x = v[i]; wchar_t val[64];
+        switch (o->kind) {
+        case LK_TOGGLE:     lstrcpynW(val, x ? L"On" : L"Off", 64); break;
+        case LK_TOGGLE_INV: lstrcpynW(val, x ? L"Off" : L"On", 64); break;
+        case LK_SEG:        lstrcpynW(val, x >= 0 && x < o->nvals ? o->vals[x] : L"?", 64); break;
+        case LK_LANG:       lstrcpynW(val, x >= 0 && x < 30 ? LLANG_NAME[x] : L"?", 64); break;
+        case LK_COLOR:      if (x) _snwprintf(val, 64, L"#%06X", x & 0xFFFFFF); else lstrcpynW(val, L"Default", 64); break;
+        case LK_GPU:        if (x) _snwprintf(val, 64, L"GPU %d", x); else lstrcpynW(val, L"Auto", 64); break;
+        default:            _snwprintf(val, 64, L"%d", x); break;
+        }
+        if (i == LO_PRO && x >= 0 && x < o->nvals) lstrcpynW(val, LaunchUpscalerName(v, x), 64);
+        if (i == LO_BASEUP && x && upMode == LUP_KEPT) lstrcpynW(val, L"On (not found in this game: PS5 Pro mode kept)", 64);
+        val[63] = 0;
+        BufF(r, L"  %-28s %s\r\n", o->name, val);
+    }
+}
+
 int LaunchMakeReport(const int *v, const LaunchConfig *cfg, const wchar_t *extra, int open, wchar_t *msg, int n)
 {
     SYSTEMTIME t; GetLocalTime(&t);
@@ -2956,67 +3051,11 @@ int LaunchMakeReport(const int *v, const LaunchConfig *cfg, const wchar_t *extra
              L"Your Windows user name, PC name and player name were replaced by <user>, <pc> and <player>.\r\n\r\n");
     if (extra) BufF(&r, L"%s", extra);
 
-    /* Windows, CPU, RAM, screen */
-    OSVERSIONINFOW os; ZeroMemory(&os, sizeof os); os.dwOSVersionInfoSize = sizeof os;
-    typedef LONG (WINAPI *RtlGetVersionFn)(OSVERSIONINFOW *);
-    RtlGetVersionFn rgv = (RtlGetVersionFn)(void *)GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "RtlGetVersion");
-    if (rgv) rgv(&os);
-    wchar_t disp[32] = L"", cpu[128] = L"", winv[96];
-    DWORD cb = sizeof disp;
-    RegGetValueW(HKEY_LOCAL_MACHINE, L"SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion", L"DisplayVersion", RRF_RT_REG_SZ, NULL, disp, &cb);
-    cb = sizeof cpu;
-    RegGetValueW(HKEY_LOCAL_MACHINE, L"HARDWARE\\DESCRIPTION\\System\\CentralProcessor\\0", L"ProcessorNameString", RRF_RT_REG_SZ, NULL, cpu, &cb);
-    _snwprintf(winv, 96, L"Windows %s %s (build %lu)", os.dwBuildNumber >= 22000 ? L"11" : L"10", disp, os.dwBuildNumber); winv[95] = 0;
-    SYSTEM_INFO si; GetSystemInfo(&si);
-    MEMORYSTATUSEX ms; ms.dwLength = sizeof ms; GlobalMemoryStatusEx(&ms);
-    wchar_t cpuLine[160]; _snwprintf(cpuLine, 160, L"%s (%lu threads)", cpu, si.dwNumberOfProcessors); cpuLine[159] = 0;
-    BufF(&r, L"Windows:  %s\r\nCPU:      %s\r\nRAM:      %.0f GB\r\n", winv, cpuLine, ms.ullTotalPhys / 1073741824.0);
-    {
-        LaunchPc pc; wchar_t what[512]; LaunchDetectPc(v, cfg, &pc);
-        int weak = LaunchWeakPc(&pc, what, 512);
-        if (weak) BufF(&r, L"PC check: %s\r\n%s", weak == 2 ? L"far below what the game needs" : L"below what the game needs", what);
-    }
-    DEVMODEW dm; ZeroMemory(&dm, sizeof dm); dm.dmSize = sizeof dm;
-    if (EnumDisplaySettingsW(NULL, ENUM_CURRENT_SETTINGS, &dm))
-        BufF(&r, L"Screen:   %lux%lu @ %lu Hz\r\n", dm.dmPelsWidth, dm.dmPelsHeight, dm.dmDisplayFrequency);
-
-    /* graphics cards with their driver versions */
-    wchar_t gpu1[192] = L""; int gpuN = 0, gpuBestMb = -1;   /* gpu1: the card the game uses, for the issue form */
-    IDXGIFactory1 *fac = NULL;
-    static const GUID kFac1 = { 0x770aae78, 0xf26f, 0x4dba, { 0xa8, 0x29, 0x25, 0x3c, 0x83, 0xd1, 0xb3, 0x87 } };
-    static const GUID kDev = { 0x54ec77fa, 0x1377, 0x44e6, { 0x8c, 0x32, 0x88, 0xfd, 0x5f, 0x44, 0xc8, 0x4c } };   /* IDXGIDevice */
-    if (SUCCEEDED(CreateDXGIFactory1(&kFac1, (void **)&fac)) && fac) {
-        IDXGIAdapter1 *ad = NULL;
-        for (UINT i = 0; fac->lpVtbl->EnumAdapters1(fac, i, &ad) != DXGI_ERROR_NOT_FOUND && ad; i++) {
-            DXGI_ADAPTER_DESC1 d; LARGE_INTEGER umd; wchar_t drv[64] = L"unknown", line[192];
-            if (SUCCEEDED(ad->lpVtbl->GetDesc1(ad, &d)) && !(d.Flags & DXGI_ADAPTER_FLAG_SOFTWARE)) {
-                if (SUCCEEDED(ad->lpVtbl->CheckInterfaceSupport(ad, &kDev, &umd))) {
-                    unsigned a = HIWORD(umd.HighPart), b = LOWORD(umd.HighPart), c = HIWORD(umd.LowPart), e = LOWORD(umd.LowPart);
-                    if (d.VendorId == 0x10DE)   /* NVIDIA: 32.0.15.6094 is driver 560.94 */
-                        _snwprintf(drv, 64, L"%u.%02u (%u.%u.%u.%u)", (c % 10 * 10000 + e) / 100, (c % 10 * 10000 + e) % 100, a, b, c, e);
-                    else _snwprintf(drv, 64, L"%u.%u.%u.%u", a, b, c, e);
-                    drv[63] = 0;
-                }
-                _snwprintf(line, 192, L"%s, %.0f GB, driver %s", d.Description, d.DedicatedVideoMemory / 1073741824.0, drv); line[191] = 0;
-                BufF(&r, L"GPU %u:    %s\r\n", i + 1, line);
-                {   int mb = (int)(d.DedicatedVideoMemory >> 20);
-                    if (GpuIsUsed(v[LO_GPU], gpuN, mb, gpuBestMb)) { gpuBestMb = mb; lstrcpynW(gpu1, line, 192); }
-                    gpuN++; }
-            }
-            ad->lpVtbl->Release(ad); ad = NULL;
-        }
-        fac->lpVtbl->Release(fac);
-    }
+    wchar_t cpu[128], winv[96], gpu1[192], game[96];
+    ReportPc(&r, v, cfg, cpu, winv, gpu1);
 
     /* game and engine */
-    wchar_t gameVer[64], title[32];
-    switch (GameInfo(cfg->gameDir, title, 32, gameVer, 64)) {
-    case GAME_UNKNOWN: lstrcpynW(gameVer, L"not found: no param.json, and eboot.bin is not a known UFC 6", 64); break;
-    case GAME_ZAR:     lstrcpynW(gameVer, L"in a .zar file (see the log for title and version)", 64); break;
-    case GAME_CODE:    wcsncat(gameVer, L" (by eboot.bin, no param.json)", 63 - wcslen(gameVer)); break;
-    default:           if (!gameVer[0]) lstrcpynW(gameVer, L"unknown", 64);
-    }
-    wchar_t game[96]; _snwprintf(game, 96, L"%s %s", title, gameVer); game[95] = 0;
+    ReportGame(cfg, game);
     BufF(&r, L"Game:     %s\r\n", game);
     const wchar_t *exe = v[LO_ENGINE] ? L"kyty_emulator-merge.exe" : L"kyty_emulator.exe";
     WIN32_FILE_ATTRIBUTE_DATA fa; SYSTEMTIME ft;
@@ -3046,24 +3085,7 @@ int LaunchMakeReport(const int *v, const LaunchConfig *cfg, const wchar_t *extra
              pv[i][0] ? pv[i] : L"-", pst.itemMsg[i]);
     }
 
-    BufF(&r, L"\r\nSETTINGS\r\n");
-    for (int i = 0; i < NLOPTS; i++) {
-        if (LaunchOptHidden(i)) continue;
-        const LaunchOpt *o = &LOPTS[i]; int x = v[i]; wchar_t val[64];
-        switch (o->kind) {
-        case LK_TOGGLE:     lstrcpynW(val, x ? L"On" : L"Off", 64); break;
-        case LK_TOGGLE_INV: lstrcpynW(val, x ? L"Off" : L"On", 64); break;
-        case LK_SEG:        lstrcpynW(val, x >= 0 && x < o->nvals ? o->vals[x] : L"?", 64); break;
-        case LK_LANG:       lstrcpynW(val, x >= 0 && x < 30 ? LLANG_NAME[x] : L"?", 64); break;
-        case LK_COLOR:      if (x) _snwprintf(val, 64, L"#%06X", x & 0xFFFFFF); else lstrcpynW(val, L"Default", 64); break;
-        case LK_GPU:        if (x) _snwprintf(val, 64, L"GPU %d", x); else lstrcpynW(val, L"Auto", 64); break;
-        default:            _snwprintf(val, 64, L"%d", x); break;
-        }
-        if (i == LO_PRO && x >= 0 && x < o->nvals) lstrcpynW(val, LaunchUpscalerName(v, x), 64);
-        if (i == LO_BASEUP && x && s.upMode == LUP_KEPT) lstrcpynW(val, L"On (not found in this game: PS5 Pro mode kept)", 64);
-        val[63] = 0;
-        BufF(&r, L"  %-28s %s\r\n", o->name, val);
-    }
+    ReportSettings(&r, v, s.upMode);
 
     /* the files: report.txt, the last game's log and GPU log, the patch the game ran with */
     int nf = 1;
@@ -3138,6 +3160,8 @@ int LaunchMakeReport(const int *v, const LaunchConfig *cfg, const wchar_t *extra
     msg[n - 1] = 0;
     return 0;
 }
+
+#include "autoreport.inc"   /* reports that a test version sends by itself */
 
 /* ---------------------------------------------------------------- EasySMX X20 daemon */
 static INIT_ONCE g_x20CsOnce = INIT_ONCE_STATIC_INIT;
@@ -4302,8 +4326,11 @@ static int SelfTestBaseUpscale(const char *miniPatch)
     return 0;
 }
 
+#include "autoreport_test.inc"   /* SelfTestAutoReport */
+
 int LaunchSelfTest(void)
 {
+    g_autoNever = 1;   /* no report is sent from here on (autoreport.inc) */
     /* 1. Render-scale displacement hex bytes (byte-exact with original checks 9001, 9002, 9006) */
     char hex[9];
     DispHex(RES_720, hex); if (strcmp(hex, "AFBF9807")) return 9001;
@@ -5000,6 +5027,8 @@ int LaunchSelfTest(void)
         if (bu) return bu;
         const int wp = SelfTestWinPower(MINI_PATCH);
         if (wp) return wp;
+        const int ar = SelfTestAutoReport();
+        if (ar) return ar;
     }
 
     /* 6. Real portheon-patch.json byte-for-byte check (if present on this PC) */

@@ -26,7 +26,8 @@ static const LangDef LANGS[] = {
 #define NKEPT    ((int)(sizeof LANG_KEPT / sizeof LANG_KEPT[0]))
 
 static volatile LONG g_uiLang = UILANG_EN;
-static volatile LONG g_uiLangReport;                       /* the thread that writes a report: it gets English */
+static volatile LONG g_uiLangReport[4];                    /* the threads that write a report just now: they get English */
+static int LangReports(void) { const LONG me = (LONG)GetCurrentThreadId(); for (int i = 0; i < 4; i++) if (g_uiLangReport[i] == me) return 1; return 0; }
 
 static const wchar_t *LangFind(const LangText *t, int n, const wchar_t *en)
 {
@@ -133,7 +134,7 @@ static const wchar_t *LangTest(const wchar_t *en)
 const wchar_t *Tr(const wchar_t *en)
 {
     const int lang = (int)g_uiLang;
-    if (lang == UILANG_EN || !en || !en[0] || (DWORD)g_uiLangReport == GetCurrentThreadId()) return en;
+    if (lang == UILANG_EN || !en || !en[0] || LangReports()) return en;
     if (lang == UILANG_TEST) return LangTest(en);
     if (lang == UILANG_SAME) return wcschr(en, L'%') ? en : L"\xAB\xBB";
     const wchar_t *to = LangFind(LANGS[lang].text, LANGS[lang].count, en);
@@ -143,7 +144,12 @@ const wchar_t *Tr(const wchar_t *en)
 int UiLangCount(void) { return NLANGS; }
 int UiLangGet(void) { return (int)g_uiLang; }
 void UiLangSet(int lang) { InterlockedExchange(&g_uiLang, lang == UILANG_TEST || lang == UILANG_SAME || (lang >= 0 && lang < NLANGS) ? lang : UILANG_EN); }
-void UiLangReport(int on) { InterlockedExchange(&g_uiLangReport, on ? (LONG)GetCurrentThreadId() : 0); }
+void UiLangReport(int on)                                  /* two at a time at most: the player's button and the report that goes by itself */
+{
+    const LONG me = (LONG)GetCurrentThreadId();
+    if (on && LangReports()) return;
+    for (int i = 0; i < 4; i++) if (InterlockedCompareExchange(&g_uiLangReport[i], on ? me : 0, on ? 0 : me) == (on ? 0 : me)) return;
+}
 const wchar_t *UiLangName(int lang) { return lang >= 0 && lang < NLANGS ? LANGS[lang].name : L"(test)"; }
 const wchar_t *UiLangCode(int lang) { return lang >= 0 && lang < NLANGS ? LANGS[lang].code : L"test"; }
 const wchar_t *UiLangFont(int lang) { return lang >= 0 && lang < NLANGS ? LANGS[lang].font : L""; }
