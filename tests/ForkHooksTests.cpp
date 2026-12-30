@@ -195,7 +195,7 @@ uint64_t         g_gpu_draws = 0; // Draws the GPU thread itself did.
 bool             g_measure = false; // KYTY_GT_WHERE
 
 // What a draw does to the state all draws share. Its number is its index count, all else is in its index address.
-enum Action : uint32_t { Plain, FirstUse, Write, WorkerCannot, Waits, Actions, Finds = Actions, Searches }; // (The last two: TestGains.)
+enum Action : uint32_t { Plain, FirstUse, Write, WorkerCannot, Waits, Actions, Finds = Actions, Searches, Slow }; // (The last three: TestGains.)
 constexpr uint64_t Address(uint32_t action, uint32_t slot, uint32_t reason, uint32_t arg) {
 	return (uint64_t {arg} << 18u) | (uint64_t {reason} << 16u) | (uint64_t {slot} << 8u) | (uint64_t {action} << 4u);
 }
@@ -256,6 +256,11 @@ void RenderExecutor::DrawIndex(uint64_t submit_id, CommandBuffer& buffer, const 
 				Common::LockContended("game lock", [] { g_game_lock.lock(); }, [] { g_game_lock.unlock(); });
 				g_game_lock.unlock();
 				ForkCheckpoint();
+			}
+			break;
+		case Slow:
+			if (worker) {
+				std::this_thread::sleep_for(std::chrono::milliseconds(5));
 			}
 			break;
 		case Finds:
@@ -861,21 +866,25 @@ void TestGains() {
 		Same(player.Gained(G::Copied), Bytes * 6, "copied to two workers and back, twice");
 		break;
 	}
-	// Who was last, where this thread had to wait: by the times that the two have left behind.
-	uint32_t waits = 0;
-	for (uint32_t i = 0; i < 200 && waits < 5; i++) {
-		const Stream s = Single(100, {}, dispatch);
-		Player       player(true);
+	// Who was last, where this thread had to wait: the last draw of the first worker (76) or of the second (100) takes 5 ms.
+	for (uint32_t last = 0, again = 0; last < 2;) {
+		Stream s;
+		for (uint32_t i = 1; i <= 100; i++) {
+			s.Draw(i == (last == 0 ? 76 : 100) ? Slow : Plain, 1, 0, 1);
+		}
+		PutEnder(s, dispatch);
+		Player player(true);
 		start(player);
 		player.Play(s.w, s.truth);
 		player.Compare(g_gpu_draws);
-		const auto& workers = player.cp.m_forker->m_workers;
-		if (const uint64_t first = player.Gained(G::LastWorker), second = player.Gained(G::LastWorker, 1); first + second != 0) {
-			Check(first + second == 1 && (second != 0) == (workers[1].times.ended > workers[0].times.ended), "who was last", first, second);
-			waits++;
+		if (player.Gained(G::LastWorker, last) != 1 && again++ < 20) { // (See TestOne.)
+			continue;
 		}
+		Same(player.Gained(G::LastWorker, last), 1, "who was last");
+		Same(player.Gained(G::LastWorker, 1 - last), 0, "who was not last");
+		Check(player.Gained(G::JoinKept) > 1'000'000, "the wait for it", player.Gained(G::JoinKept));
+		last++;
 	}
-	Check(waits != 0, "this thread never had to wait");
 	// A worker that has not started when this thread needs its draws: here one that is gone.
 	for (uint32_t gone = 1; gone < 4; gone++) {
 		const Stream s = Single(100, {}, dispatch);
