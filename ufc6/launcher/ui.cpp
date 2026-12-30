@@ -476,7 +476,7 @@ enum {
     H_X20_TEST, H_X20_LOG, H_DLSS_DOWNLOAD, H_UPDATE, H_CHEATS_FOLDER, H_REPORT, H_AUTO, H_PTG_LOBBY, H_PTG_SOURCE,
     H_NVFG_SL, H_NVFG_UNLOCK, H_NVFG_DIR, H_NVFG_GET, H_BROWSE_ZAR,
     H_CTL_TAB, H_CTL_KEY, H_CTL_PAD, H_CTL_RESET, H_CTL_SPEED, H_UILANG_MENU,
-    H_ASK, H_AUTOREP, H_AUTOREP_OPEN, H_TRIES
+    H_ASK, H_AUTOREP, H_AUTOREP_OPEN, H_TRIES, H_LOOK
 };
 static int g_cheatsOpen = 0;   /* the sidebar's Cheats folder starts closed */
 /* Test versions: the question whether reports may be sent after a game (LaunchAutoReport). 1 = it lies over the page and
@@ -803,6 +803,19 @@ static void PagePlay(int x, int y0, int w)
         Text(F_BODY, subCol, x + S(24), y + hh - S(38), w - S(260), S(22), sub, 0);
     Text(F_HERO, WHITE, x + S(24), y + hh - S(112) - more, w - S(260), S(42), L"UFC 6", 0);
     Text(F_NAME, TXT, x + S(24), y + hh - S(64) - more, w - S(260), S(24), sum, 0);
+
+    /* After a normal game with a speed-up in testing: the player can say that its picture was wrong. In the banner's empty middle, between the
+       tag and the title, so nothing else on the page is covered or moves. */
+    if (g_sess.tryLook && !running && !elsewhere) {
+        const wchar_t *text = g_sess.tryLook == 1 ? Tr(L"Your last game ran with a speed-up that we are still testing.") :
+                              Tr(L"Something went wrong in your last game, and a speed-up that we are still testing was on in it. The speed-up is off on this PC now: play again before you change a setting."), *label = Tr(L"The picture looked wrong");
+        const int bw = g_sess.tryLook == 1 ? FitW(label, S(176), S(230)) : 0, most = w - S(48) - S(24) - (bw ? bw + S(12) : 0);
+        const int tw = Min(most, WrapW(F_SMALL, text, most) + S(12)), th = WrapH(F_SMALL, text, tw), h = Max(bw ? S(36) : 0, th + S(10));
+        const int ly = y + S(52), lw = tw + S(24) + (bw ? bw + S(8) : 0);
+        FillRR((float)(x + S(24)), (float)ly, (float)lw, (float)h, (float)S(8), BG0, 215);
+        Para(F_SMALL, TXT, x + S(36), ly + (h - th) / 2, tw, text);
+        if (bw) Button(x + S(24) + lw - S(4) - bw, ly + (h - S(28)) / 2, bw, S(28), label, 1, H_LOOK, 0, 0, g_ro);
+    }
 
     /* Bottom-right big Play CTA */
     int pbw = S(196), pbh = S(50), pbx = x + w - S(24) - pbw, pby = y + hh - S(24) - pbh;
@@ -3213,6 +3226,7 @@ static void Click(const Hot &h, int x)
         if (LaunchAutoReportOn()) LaunchAutoReportSet(0); else { g_ask = 1; g_askKey = -1; }
         break;
     case H_TRIES:      if (!g_demo && !g_ro && LaunchAutoReportOn()) LaunchTriesSet(!LaunchTriesOn()); break;
+    case H_LOOK:       if (!g_demo && !g_ro) LaunchTryLooked(&g_sess); break;
     case H_AUTOREP_OPEN: if (!g_demo) LaunchAutoReportCopy(&g_cfg, 1); break;
     case H_COLOR_SWATCH:
         g_lv[LO_CTRL_COLOR] = h.a == 0 ? 0 : (int)(0x01000000u | COLOR_SWATCHES[h.a]);
@@ -3768,6 +3782,8 @@ static const char *TourPage(int i, int *over)
     case 46: g_page = PAGE_PLAY; TourCrash("", LRISK_MT, 0xC0000005); g_sess.tryOff = 1; return "home-crash-try";
     case 47: g_page = PAGE_PLAY; TourCrash("fork-draws: the second drawing thread does not come back (x)\n--- Error ---\nx\n", LRISK_MT, 5); g_sess.tryOff = 1; return "home-crash-try-cause";
     case 48: g_page = PAGE_PLAY; g_s.game = G_NONE; g_sess.tryOff = 1; return "home-try-end-not-seen";
+    case 49: g_page = PAGE_PLAY; g_s.game = G_NONE; g_sess.upMode = LUP_KEPT; g_sess.tryLook = 1; return "home-try-picture";
+    case 50: g_page = PAGE_PLAY; g_s.game = G_NONE; g_sess.upMode = LUP_KEPT; g_sess.tryLook = 2; return "home-try-picture-wrong";
     }
     TourStart();
     return NULL;
@@ -4054,7 +4070,7 @@ static int ReportScreenTest(void)
 }
 
 /* Speed-ups in testing: 9280 = the row in Settings is there when it must not be, does something else than it says, or can be pressed without the
-   reports; 9281 = after a bad end a setting of the player's comes before the speed-up, or a launcher that only looks (--readonly, --demo, --script)
+   reports; 9282 = "The picture looked wrong" is there when it must not be, moves or covers something of the page, or does not lock; 9281 = after a bad end a setting of the player's comes before the speed-up, or a launcher that only looks (--readonly, --demo, --script)
    decides something about it. */
 static int SeenAt(const wchar_t *what) { for (int i = 0; i < g_nseen; i++) if (g_seen[i].text && wcsstr(g_seen[i].text, what)) return i; return -1; }
 static int TryRowPress(void)                                             /* presses the row; returns how many there are */
@@ -4067,7 +4083,7 @@ static int TryRowPress(void)                                             /* pres
 }
 static int TryScreenTest(void)
 {
-    static const wchar_t NAME[] = L"Try speed-ups by itself", WHY[] = L"Only while the launcher sends reports", TESTED[] = L"A speed-up that we are still testing";
+    static const wchar_t NAME[] = L"Try speed-ups by itself", WHY[] = L"Only while the launcher sends reports", TESTED[] = L"a speed-up that we are still testing was on";
     static wchar_t text[4096]; int over = 0;
     for (int what = 4; what <= 5; what++) { TourPage(23, &over); LaunchAutoReportTest(g_tourAuto = what); if (TryRowPress() || SeenAt(NAME) >= 0) return 9280; }      /* a release, and no form */
     TourPage(43, &over); g_demo = 0;
@@ -4087,9 +4103,39 @@ static int TryScreenTest(void)
         TourPage(42, &over); LaunchAutoReportTest(g_tourAuto = 6); g_ask = 0; lstrcpynW(g_sess.logFile, L"test", MAX_PATH); g_sess.exitKnown = 1; g_sess.exitCode = 5;
         const int script = g_scriptMode;
         g_demo = k == 2; g_ro = k == 1; g_scriptMode = k == 3;
-        AutoStart(k == 4); TryEnded();                                   /* (the second one: as when a game ends while the launcher is open) */
+        AutoStart(k == 4); const int start = g_sess.tryOff; TryEnded();                                   /* (the second one: as when a game ends while the launcher is open) */
         g_demo = 1; g_ro = 0; g_scriptMode = script;
-        if (g_sess.tryOff != (k == 0 || k == 4)) return 9281;
+        if (start != (k == 0 || k == 4) || g_sess.tryOff != start) return 9281;
+    }
+
+    /* the line about the picture: the page has everything where it was, in English and in a longer language, and the line is on nothing */
+    static Seen was[600]; static wchar_t texts[600][400];
+    for (int l = 0; l < 2; l++) for (int with = 1; with < 3; with++) {
+        int n = 0, bad = 0;
+        UiLangSet(l ? UILANG_TEST : UILANG_EN); MakeFonts();
+        TourPage(48 + with, &over); g_sess.tryLook = 0; TourDraw(S(960));
+        for (int i = 0; i < g_nseen && n < 600; i++, n++) { was[n] = g_seen[i]; lstrcpynW(texts[n], g_seen[i].text ? g_seen[i].text : L"", 400); }
+        const int high = g_contentH;
+        TourPage(48 + with, &over); TourDraw(S(960));
+        bad = g_contentH != high || g_nseen != n + (with == 1 ? 3 : 1);      /* the line; the button and its text */
+        for (int i = 0, k = 0; i < g_nseen && !bad; i++) {
+            RECT r;
+            if (k < n && EqualRect(&g_seen[i].r, &was[k].r) && !wcsncmp(g_seen[i].text ? g_seen[i].text : L"", texts[k], 399)) { k++; continue; }
+            if (g_seen[i].cut) bad = 1;
+            for (int q = 0; q < n; q++) bad |= IntersectRect(&r, &g_seen[i].r, &was[q].r) != 0;
+        }
+        UiLangSet(UILANG_EN); MakeFonts();
+        if (bad) return 9282;
+    }
+    for (int k = 0; k < 4; k++) {                                        /* pressed after a normal game; --readonly; the game crashed; a game runs */
+        TourPage(49, &over); LaunchAutoReportTest(g_tourAuto = 6); lstrcpynW(g_sess.logFile, L"test", MAX_PATH); g_sess.exitKnown = 1; g_sess.exitCode = k == 2 ? 5 : 0; g_sess.tryLook = 0;
+        g_demo = 0; TryEnded(); if (g_sess.tryLook != (k != 2)) return 9282;
+        g_demo = 1; g_ro = k == 1; g_s.game = k == 3 ? G_CONNECTED : G_NONE; TourDraw(S(960)); g_demo = 0;
+        int hot = -1; for (int i = 0; i < g_nhot; i++) if (g_hot[i].kind == H_LOOK) hot = i;
+        if ((hot >= 0) != (k == 0) || (SeenAt(L"The picture looked wrong") >= 0) != (k < 2)) return 9282;
+        if (hot >= 0) Proc(NULL, WM_LBUTTONDOWN, 0, MAKELPARAM((g_hot[hot].r.left + g_hot[hot].r.right) / 2, (g_hot[hot].r.top + g_hot[hot].r.bottom) / 2));
+        g_ro = 0; LaunchTryEnded(&g_sess); if (g_sess.tryLook != (k == 0 ? 2 : k == 2 ? 0 : 1)) return 9282;      /* as it is stored */
+        g_demo = 1;
     }
     TourStart();
     return 0;
@@ -4188,7 +4234,7 @@ static int AskScreenTest(void)
    do not arrive on screen as they are in its file, 9222 = the name of a move is put together wrongly, 9223 = English is not
    the English of the source, 9216 to 9219, 9224 to 9227 = the report (ReportScreenTest), 9228 = WriteUtf8 loses
    text, 9229 = "Auto for my PC" lists other changes than in English, 9230 = Korean
-   lines end in the middle of a word, 9231 to 9234 = the question about reports (AskScreenTest), 9280 and 9281 = the
+   lines end in the middle of a word, 9231 to 9234 = the question about reports (AskScreenTest), 9280 to 9282 = the
    speed-ups in testing (TryScreenTest). */
 static int UiLangScreenTest(void)
 {

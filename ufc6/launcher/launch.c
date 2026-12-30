@@ -1577,7 +1577,7 @@ static void AutoReportDue(const wchar_t *log);   /* autoreport.inc */
 static int TryPick(const wchar_t *envFile, int crashRun);   /* tries.inc: a speed-up in testing for this game, its switches, that it has started, and whether it ended the last game */
 static void TryEnv(int arm);
 static void TryStarted(int arm, const wchar_t *log);
-static int TryWasOff(const wchar_t *log);
+static void TrySession(LaunchSession *s);
 static int g_playV[NLOPTS];   /* the settings the last game was started with, as the player had them (autoreport.inc) */
 
 static DWORD WINAPI Watch(void *arg)
@@ -1677,7 +1677,7 @@ void LaunchGetLastSession(LaunchSession *out)
     else if (!LaunchRunning() && RegReadDword(L"launch.last_exit", &c) && c != STILL_ACTIVE) { out->exitCode = c; out->exitKnown = 1; }
     if (g_testLog) out->ran = LRISK_SAVED | LRISK_MT;
     else if (RegReadDword(L"launch.last_risk", &c)) out->ran = c;
-    out->tryOff = TryWasOff(out->logFile);
+    TrySession(out);
     ReadUpscalerMode(out);
     if (out->exitKnown && out->logFile[0]) {
         Buf end = { 0 };
@@ -2644,7 +2644,7 @@ void LaunchCrashAdvice(const LaunchSession *s, unsigned now, wchar_t *out, int c
 {
     out[0] = 0;
     if (s->tryOff) {                                                     /* before every setting of the player's: this one he did not switch on himself, and it is off already */
-        lstrcpynW(out, Tr(L"A speed-up that we are still testing was on in your last game, which did not end normally. The speed-up is off on this PC now: play again before you change a setting."), cap);
+        lstrcpynW(out, Tr(L"Something went wrong in your last game, and a speed-up that we are still testing was on in it. The speed-up is off on this PC now: play again before you change a setting."), cap);
         return;
     }
     if (!s->exitKnown || !s->exitCode || s->selfExit || s->hint == LHINT_SAID) return;

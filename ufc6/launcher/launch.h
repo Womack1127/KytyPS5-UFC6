@@ -160,6 +160,7 @@ typedef struct {
     int hint;                        /* LHINT_: which advice fits the crash (LaunchCrashAdvice) */
     int upMode;                      /* LUP_: whether that run had DLSS or FSR without PS5 Pro mode */
     int tryOff;                      /* 1 = that game ran with a speed-up in testing, ended badly, and it is off on this PC now (tries.inc) */
+    int tryLook;                     /* 1 = it ran with one, ended normally, and the player can say that the picture was wrong; 2 = he did, and it is off now */
     int selfExit;                    /* 1 = the game's own code ended the game ("return from main"), no crash and no quit */
 } LaunchSession;
 
@@ -356,7 +357,8 @@ int  LaunchAutoReportStarted(void);  /* how many LaunchAutoReport has started: f
 int  LaunchTriesOn(void);            /* the row in Settings: on until the player switches it off */
 void LaunchTriesSet(int on);
 void LaunchTriesAllow(int yes);      /* before LaunchStart: 0 = never in this start (as it is until somebody says 1) */
-void LaunchTryEnded(LaunchSession *s);   /* the last game has ended, or a launcher starts: what that game says of the speed-up is remembered; sets s->tryOff */
+void LaunchTryEnded(LaunchSession *s);   /* the last game has ended, or a launcher starts: what that game says of the speed-up is remembered; sets s->tryOff and s->tryLook */
+void LaunchTryLooked(LaunchSession *s);  /* tryLook was 1: the picture looked wrong, that speed-up is off from now on */
 int  LaunchSendTest(void);           /* --send-test: 0 = the form took a test report */
 void LaunchAutoReportTest(int what); /* self-test and pictures of the pages: as if a form was filled in, with settings of its own; sends nothing. 0 = back to normal */
 void LaunchFormatSummary(const int *v, wchar_t *out, int n);

@@ -5,8 +5,8 @@
    9270 a start gives the game other switches than its arm has, or launcher-env.txt has not the last word     9271 the order of the games
    9272 what a check game is taken for                    9273 how a game is taken to have ended           9274 what a bad end locks, or the page after it
    9275 there is a try where there must be none           9276 a release sets a switch, or stores something
-   9277 the first field of the report that goes by itself 9278 its measurements: the two lines, and that the others stay as they are
-   9279 the report that a player makes                    (9280, 9281: the row in Settings and the card after a crash, ui.cpp) */
+   9277 the first field of the report that goes by itself, and how many go in a day     9278 its measurements: the two lines, and that the others stay as they are
+   9279 the report that a player makes                    (9280 to 9282: the row in Settings, the card after a crash and "The picture looked wrong", ui.cpp) */
 #define TT_LINE "draw-template: hits=61234/80123 (76.4%%) entries=1812 us/hit=1.31 us/miss=4.02 submits/f=12.3 patch-buf=1.75 patch-img=12 verify-diff=%s | miss: not-indexed=3 stages=812 unsupported=1 too-large=2 no-entry=1201 pipeline=4 rt-meta=5 rt-dirty=6 img-dirty=7 feedback=8 | " \
     "buf: kept=120345 same=20456 full=9034 (vsharp=4000 written=2034 formatted=1 no-rebind=2 map-gen=3 buf-alive=4 cpu-dirty=3000 clamped0=5) | rt-meta: c-valid=1 c-desc=2 c-meta=3 c-gpudirty=4 c-dcc=5 c-keys=6 d-dlgen=7 d-gen=8 d-stale=9 | new: cx=60.1%% prog=2.0%% topo=0.0%% vtx=1.2%% img=30.4%% smp=0.5%% combo=5.0%%"
 static const char TT_HEAPS[] = "descriptor-buffer: blocks=160246 reuse=83.1% written=5.21MiB | cache(buf=99.1% img=99.9% smp=100.0%) getDesc=812 | offsets(emit=61234 skip=22.0%) grows=0 verify-diff=0";
@@ -53,16 +53,20 @@ static int TtGame(const char *log, DWORD code, double ran)
 static int TtFirst(const wchar_t *want) { if (wcscmp(g_tt.first, want)) { if (g_tt.dump) printf("%ls\n  not %ls\n", g_tt.first, want); return 0; } return 1; }
 
 /* Many games in a row. what: how each one ends; the letter behind it: the arm it must have had.
+   (a check game has 4 windows of 30 seconds in a fight if nothing else is said)
    n normal, c crash with a code, f a fatal error in the log and code 0, s ended itself, u nobody saw it, but the log has a normal end, g nobody saw it and the log just stops,
-   F a check game that is fine, D one with a difference, M a menu: too few draws, T too short, A no line, O the engine stays off, L a difference only behind the last line, X nobody saw it and the log is gone
+   F a check game that is fine, D one with a difference, M too few comparisons, T only 3 windows of a fight, W ten minutes in menus, Z no gt-where lines at all, A no line, O the engine stays off, L a difference only behind the last line, X nobody saw it and the log is gone
+   P normal, and the player says that the picture was wrong
    arms: b d c w (draw) m (manual) - (none) */
 static int TtRun(const char *what)
 {
-    char log[3000], line[1200];
+    static char log[8000]; char line[1200];
     for (int i = 0; what[i]; i += 3) {
-        const char w = what[i]; const char *pair = w == 'D' ? "3/250000" : w == 'M' ? "0/99999" : w == 'T' || w == 'L' ? "0/250000" : "0/100000"; int k = sprintf(log, "Fork build x\n"), arm;
+        const char w = what[i]; const char *pair = w == 'D' ? "3/250000" : w == 'M' ? "0/99999" : w == 'T' || w == 'L' ? "0/250000" : w == 'W' || w == 'Z' ? "0/90000000" : "0/100000"; int k = sprintf(log, "Fork build x\n"), arm;
         if (w != 'O') k += sprintf(log + k, "%s\n", TT_HEAPS);
         if (w == 'O') k += sprintf(log + k, "%s\n", TT_OFF); else if (w != 'A') { sprintf(line, TT_LINE "\n", "0/7"); k += sprintf(log + k, "%s", line); sprintf(line, TT_LINE "\n", pair); k += sprintf(log + k, "%s", line); }
+        for (int x = 0; x < (w == 'Z' ? 0 : w == 'W' ? 20 : 6); x++)     /* two of these six are menus */
+            k += sprintf(log + k, "gt-where: first=21.9 wait=18.8 cpu=89 | regs=8.1 | draws=%d disp=322 fps=54 looks=2670\n", w == 'W' ? 310 + x : x == 1 || x == 4 ? 999 : x == 5 && w == 'T' ? 400 : 1000 + 416 * x);
         if (w == 'L') k += sprintf(log + k, "draw-template verify-diff #1: bias: depth bias (tmpl=0x1 vs full=0x2)\n");
         if (w == 'f') k += sprintf(log + k, "--- Error ---\nsomething failed\n");
         if (w == 's') k += sprintf(log + k, "return from main = 0\n");
@@ -72,7 +76,8 @@ static int TtRun(const char *what)
             const int pick = TryPick(g_tt.envTxt, 0);
             TryStarted(pick, L"Z:\\no such folder\\x_play.log"); RegWriteStr(L"launch.last_log", L"Z:\\no such folder\\x_play.log"); RegWriteDword(L"launch.last_exit", STILL_ACTIVE);
             LaunchGetLastSession(&g_tt.s); LaunchTryEnded(&g_tt.s); arm = pick;
-        } else arm = TtGame(log, w == 'c' ? 0xC0000005u : strchr("ugX", w) ? STILL_ACTIVE : 0, w == 'T' ? 119 : 120);
+        } else arm = TtGame(log, w == 'c' ? 0xC0000005u : strchr("ugX", w) ? STILL_ACTIVE : 0, w == 'W' || w == 'Z' ? 600 : 120);
+        if (w == 'P') { LaunchTryLooked(&g_tt.s); LaunchTryLooked(&g_tt.s); TrySummary(g_tt.log, g_tt.first); }
         if (arm < 0 || "bdcw-m"[arm] != what[i + 1]) { if (g_tt.dump) printf("%s\n  game %d (%c%c): arm %d\n", what, i / 3, w, what[i + 1], arm); return 0; }
         if (!what[i + 2]) break;
     }
@@ -87,6 +92,9 @@ static int TtStates(void)
         { "nb", L"try=base | try-n=1", 9271 }, { "nb nd nd", L"try=desc | try-n=2", 9271 },
         { "nb nd nd Fc nb nw nd nb nw nd nb", L"try=base | try-n=4", 9271 },
         { "nb nd nd Mc", L"try=check | try-n=1", 9272 }, { "nb nd nd Mc nb nd Tc nb nd Fc nb nw", L"try=draw | try-n=1", 9272 },      /* not enough: again, not in every game */
+        { "nb nd nd Wc nb nd Wc nb nd Zc nb nd Wc", L"try=check | try-n=4", 9272 }, { "nb nd nd Wc nb nd Fc nb nw", L"try=draw | try-n=1", 9272 },      /* menus never unlock it, however long and however much is compared */
+        { "nb nd nd Fc nb Pw nb nd nb nd", L"try=desc | try-n=4 | try-locked=draw:look", 9274 }, { "nb Pd nb nb", L"try=base | try-n=3 | try-locked=desc:look", 9274 }, { "nb nd nd Fc nb nw Pd nb nb", L"try=base | try-n=4 | try-locked=desc:look", 9274 },
+        { "nb nd nd Fc nb cw nb Pd nb", L"try=base | try-n=4 | try-locked=desc:look,draw:crash", 9274 }, { "Pb nd nd Pc nb nw", L"try=draw | try-n=1", 9274 },      /* not in a game without one, nor in a check game, whose picture is made the normal way */
         { "nb nd nd Dc nb nd nb nd", L"try=desc | try-n=4 | try-locked=draw:diff", 9272 }, { "nb nd nd Lc nb nd", L"try=desc | try-n=3 | try-locked=draw:diff", 9272 },
         { "nb nd nd Ac nb nd", L"try=desc | try-n=3 | try-locked=check:absent", 9272 }, { "nb nd nd Oc nb nb", L"try=base | try-n=3 | try-locked=desc:absent", 9272 },
         { "cb cb nb cd nb nb nb", L"try=base | try-n=6 | try-locked=desc:crash", 9274 },                 /* a crash in a game without a try: the same again */
@@ -104,6 +112,15 @@ static int TtStates(void)
         LaunchGetLastSession(&g_tt.s); if (!g_tt.s.tryOff || g_tt.s.exitCode != 0xC0000005u) return 9274;      /* also when the launcher starts again */
         if (!TtRun("cb") || g_tt.s.tryOff) return 9274;                  /* without a try it is the setting again */
         LaunchCrashAdvice(&g_tt.s, LRISK_MT, a, LADVICE); if (wcsstr(a, L"speed-up")) return 9274; }
+
+    /* "The picture looked wrong": to be said only of the last game, and of one with another picture that ended normally */
+    {   static const struct { const char *games; int look; } LOOK[] = { { "nb", 0 }, { "nb nd", 1 }, { "nb ud", 1 }, { "nb Pd", 2 }, { "nb cd", 0 }, { "nb gd", 0 }, { "nb nd nd Fc", 0 }, { "nb nd nd Fc nb nw", 1 }, { "nb nd nd Fc nb Pw", 2 }, { "nb nd nd Fc nb nw nd nb", 0 } };
+        for (int i = 0; i < (int)(sizeof LOOK / sizeof LOOK[0]); i++) {
+            TtNew(); if (!TtRun(LOOK[i].games) || g_tt.s.tryLook != LOOK[i].look) return 9274;
+            LaunchGetLastSession(&g_tt.s); if (g_tt.s.tryLook != LOOK[i].look) return 9274;                /* also when the launcher starts again */
+            RegWriteStr(L"launch.last_log", L"a game after it"); LaunchGetLastSession(&g_tt.s); LaunchTryLooked(&g_tt.s); if (g_tt.s.tryLook) return 9274; }
+        TtNew(); if (!TtRun("nb nd")) return 9274;
+        g_ownVer = L"v1.4-test2"; LaunchGetLastSession(&g_tt.s); LaunchTryLooked(&g_tt.s); if (g_tt.s.tryLook) return 9274; }      /* another version's game */
 
     /* a next version starts from the beginning; the last game of the old one says nothing about it */
     TtNew(); if (!TtRun("nb nd nd Dc cb")) return 9271;
@@ -125,17 +142,22 @@ static int TtStates(void)
 /* The lines of a check game, by themselves. */
 static int TtChecks(void)
 {
-    static const struct { const char *end; double ran; int is; } CHECKS[] = {
-        { "0/100000", 120, TC_FINE }, { "0/99999", 5000, TC_MORE }, { "0/100000", 119.9, TC_MORE }, { "0/100000", -1, TC_MORE }, { "1/100000", 120, TC_DIFF }, { "1/7", 5, TC_DIFF }, { "0/18000000000000000000", 120, TC_FINE },
-        { "0/100000 | diff: none | tables=3 MiB=178.4", 120, TC_FINE }, { "9/100000 | diff: bias=2 push=7 | tables=3 MiB=178.4", 120, TC_DIFF }, { "0/", 120, TC_MORE }, { "/100000", 120, TC_MORE }, { "0", 120, TC_MORE }, { "?/?", 120, TC_MORE } };
-    char t[4000]; Buf b = { t, 0, 0 }; int k;
+    static const struct { const char *end; int windows; const char *draws; int is; } CHECKS[] = {
+        { "0/100000", 4, "1000", TC_FINE }, { "0/99999", 40, "1500", TC_MORE }, { "0/100000", 3, "1500", TC_MORE }, { "0/100000", 4, "999", TC_MORE }, { "0/90000000", 20, "310", TC_MORE }, { "0/90000000", 0, "", TC_MORE }, { "0/90000000", 20, "?", TC_MORE },
+        { "1/100000", 4, "1500", TC_DIFF }, { "1/7", 0, "", TC_DIFF }, { "0/18000000000000000000", 4, "1500", TC_FINE },
+        { "0/100000 | diff: none | tables=3 MiB=178.4", 4, "1500", TC_FINE }, { "9/100000 | diff: bias=2 push=7 | tables=3 MiB=178.4", 4, "1500", TC_DIFF }, { "0/", 4, "1500", TC_MORE }, { "/100000", 4, "1500", TC_MORE }, { "0", 4, "1500", TC_MORE }, { "?/?", 4, "1500", TC_MORE } };
+#define TT_WHERE "gt-where: first=1 | draws=1500 looks=1\n"
+#define TT_FIGHT TT_WHERE TT_WHERE TT_WHERE TT_WHERE
+    static char t[8000]; Buf b = { t, 0, 0 }; int k;
     for (int i = 0; i < (int)(sizeof CHECKS / sizeof CHECKS[0]); i++) {
-        k = sprintf(t, TT_LINE "\r\n", "0/9"); k += sprintf(t + k, TT_LINE "\r\nx\r\n", CHECKS[i].end); b.n = (size_t)k;
-        if (TryCheck(&b, CHECKS[i].ran) != CHECKS[i].is) { if (g_tt.dump) printf("check %d\n", i); return 9272; }
+        k = sprintf(t, "gt-where: on, a line every 30 seconds (KYTY_GT_WHERE)\r\n" TT_LINE "\r\n", "0/9"); k += sprintf(t + k, TT_LINE "\r\nx\r\n", CHECKS[i].end);
+        for (int x = 0; x < CHECKS[i].windows; x++) k += sprintf(t + k, "gt-where: first=1 | draws=%s disp=1500 looks=1\r\n", CHECKS[i].draws);
+        b.n = (size_t)k;
+        if (TryCheck(&b, 600) != CHECKS[i].is) { if (g_tt.dump) printf("check %d\n", i); return 9272; }
     }
 #define TT(text) (b.n = (size_t)sprintf(t, "%s", text), &b)
-    k = sprintf(t, "draw-template: new=5 verify-diff=0/123456 hits=1/2\n"); b.n = (size_t)k; if (TryCheck(&b, 120) != TC_FINE) return 9272;            /* the names count, not the order */
-    k = sprintf(t, "draw-template: a=1 verify-diff=0/200000\ndraw-template: a=1 verify-diff=2/2000"); b.n = (size_t)k; if (TryCheck(&b, 120) != TC_FINE) return 9272;      /* a line that is not finished */
+    k = sprintf(t, TT_FIGHT "draw-template: new=5 verify-diff=0/123456 hits=1/2\n"); b.n = (size_t)k; if (TryCheck(&b, 120) != TC_FINE) return 9272;            /* the names count, not the order */
+    k = sprintf(t, TT_FIGHT "draw-template: a=1 verify-diff=0/200000\ndraw-template: a=1 verify-diff=2/2000"); b.n = (size_t)k; if (TryCheck(&b, 120) != TC_FINE) return 9272;      /* a line that is not finished */
     k = sprintf(t, "descriptor-buffer: x verify-diff=0/200000\nx draw-template: verify-diff=0/200000\n"); b.n = (size_t)k; if (TryCheck(&b, 120) != TC_ABSENT) return 9272;      /* not its line */
     if (TryCheck(TT("x\n"), 119) != TC_MORE || TryCheck(TT("x\n"), 120) != TC_NOTHING || TryCheck(TT("descriptor-buffer: x\n"), 120) != TC_ABSENT) return 9272;
     k = sprintf(t, "%s\n", TT_OFF); b.n = (size_t)k; if (TryCheck(&b, 5) != TC_NOTHING) return 9272;
@@ -223,6 +245,27 @@ static int TtReports(const wchar_t *run)
     free(g_atPost.last.p); ZeroMemory(&g_atPost, sizeof g_atPost);
     if (bad) { free(j); return bad; }
 
+    /* every arm reaches us: on one day one report of each after a normal end, three in all, two of games without an arm */
+    static const struct { const char *games; const wchar_t *state; const char *sent; } DAY[] = {
+        { "nb nw nd nb", L"2|0|1|0,0,0,0", "1110" }, { "nb nb nb", L"2|0|1|0,1,1,1", "100" }, { "nb nd nd Fc nb nw", L"0|0|0|0,0,0,0", "110100" }, { "n- n- n-", L"2|0|1|0,0,0,0", "110" }, { "n- n- nb nw", L"2|0|1|0,0,0,0", "1110" },
+        { "nb nw n- n-", L"2|0|1|0,0,0,0", "1110" }, { "nb nw cd cb fb fb nb", L"2|0|1|0,0,0,0", "1110100" } };      /* the last one: the same crash goes once, two after a bad end */
+    for (int i = 0; i < (int)(sizeof DAY / sizeof DAY[0]) && !bad; i++) {
+        wchar_t w[200];
+        TtNew(); g_autoPost = AtPost; ZeroMemory(&g_atPost, sizeof g_atPost); g_atPost.answer = 200; g_atPost.cfg = g_tt.c;
+        _snwprintf(w, 200, L"v1.4-test1|%s|1,1,1,1", DAY[i].state); w[199] = 0; RegWriteStr(L"launch.try_state", w);
+        for (int x = 0; DAY[i].sent[x] && !bad; x++) {
+            const char one[3] = { DAY[i].games[3 * x], DAY[i].games[3 * x + 1], 0 }; const int was = g_atPost.calls;
+            LaunchTriesSet(one[1] != '-'); if (!TtRun(one)) bad = 9277;
+            g_ttRan = 600; LaunchAutoReport(j->v, &g_tt.c, j->extra, &g_tt.s, NULL, 0);
+            for (int q = 0; q < 300 && (!RegReadStr(L"launch.report_due", w, 200) || w[0]); q++) Sleep(10);
+            AcquireSRWLockExclusive(&g_autoLock); ReleaseSRWLockExclusive(&g_autoLock);
+            const int out = g_atPost.calls - was;
+            if (out != DAY[i].sent[x] - '0') { bad = 9277; if (g_tt.dump) printf("day %d, game %d: %d sent\n", i, x, out); }
+        }
+        free(g_atPost.last.p); ZeroMemory(&g_atPost, sizeof g_atPost);
+    }
+    if (bad) { free(j); return bad; }
+
     /* field 4: a run with two windows; the two lines among them change none of the others, and of each the last one is there, letter by letter behind the sweep */
     for (int with = 0; with < 2; with++) {
         k = sprintf(lg, "memroutes: v=1 sparse=1/1 spq=1 spspace=1048576MiB\r\n");
@@ -279,14 +322,14 @@ static int SelfTestTries(const char *miniPatch)
     JoinPath(p, MAX_PATH, c->runDir, L"portheon-patch.json"); bad = !PutText(p, miniPatch);
     JoinPath(p, MAX_PATH, c->runDir, L"kyty_emulator.exe");   bad |= !PutText(p, "x");
     JoinPath(p, MAX_PATH, c->gameDir, L"eboot.bin");          bad |= !PutText(p, "x");
-    g_dryStart = 1; g_tryRan = &g_ttRan; g_skipAfterCrash = 0;
+    g_dryStart = 1; g_autoRan = &g_ttRan; g_skipAfterCrash = 0;
     bad = bad ? 9270 : TtChecks();
     if (!bad) bad = TtStates();
     if (!bad) bad = TtNone();
     if (!bad) bad = TtReports(c->runDir);
     if (g_tt.log[0]) DeleteFileW(g_tt.log);
     JoinPath(p, MAX_PATH, c->runDir, L"_Reports\\last-sent-report.txt"); DeleteFileW(p); JoinPath(p, MAX_PATH, c->runDir, L"_Reports"); RemoveDirectoryW(p);
-    g_dryStart = 0; g_tryRan = NULL; g_skipAfterCrash = 0; LaunchTriesAllow(0); LaunchAutoReportTest(0);
+    g_dryStart = 0; g_autoRan = NULL; g_skipAfterCrash = 0; LaunchTriesAllow(0); LaunchAutoReportTest(0);
     KytyEnv(after, 32768); KytyEnvBack(before, after);
     BaseUpscaleFolders(root, 0);
     return bad;

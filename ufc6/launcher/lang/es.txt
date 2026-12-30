@@ -600,6 +600,22 @@ to: Hay que revisar una o más rutas necesarias antes de jugar.
 en: Ready to launch with tuned engine switches and active patches.
 to: Todo listo para jugar, con las opciones del motor ajustadas y los parches activos.
 
+# at: Home page
+# note: Small line in the banner of the Home page after a normal game, left of the button "The picture looked wrong". Short: it has about half of the banner
+en: Your last game ran with a speed-up that we are still testing.
+to:
+
+# at: Home page
+# at: After a crash: what to try next
+# note: On the Home page and in the message after a crash, alone or beside the cause; also when the player said that the picture was wrong. So it must fit both: no "crash". The player did not switch the speed-up on himself: no blame. About 170 letters, two lines
+en: Something went wrong in your last game, and a speed-up that we are still testing was on in it. The speed-up is off on this PC now: play again before you change a setting.
+to:
+
+# at: Home page
+# note: Button behind that line, up to about 25 letters. The player says that things were drawn wrongly, not that he did not like it
+en: The picture looked wrong
+to:
+
 # at: Home page, big button
 # note: Big button: choose the folder of the game. About 14 letters
 en: CHOOSE GAME
@@ -2407,11 +2423,6 @@ to: desactiva "Salida HDR10" (Ajustes > Pantalla)
 # note: Goes in front of ". Play again: if the crash is gone, that was the cause."
 en: HDR10 output is off now
 to: "Salida HDR10" ahora está desactivada
-
-# at: After a crash: what to try next
-# note: On the Home page and in the message after a crash, alone or beside the cause. The player did not switch the speed-up on himself: no blame. About 170 letters, two lines
-en: A speed-up that we are still testing was on in your last game, which did not end normally. The speed-up is off on this PC now: play again before you change a setting.
-to:
 
 # at: After a crash: what to try next
 # note: 1st %s = "Frame generation off, " or nothing, 2nd %s = ", an Upscaler quality further right" or ", a lower Render resolution": together a list
