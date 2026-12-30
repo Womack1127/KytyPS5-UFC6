@@ -42,42 +42,42 @@ to: Avanzado
 
 # at: Settings > Display, name of a setting
 en: Display mode
-to:
+to: Modo de pantalla
 
 # at: Settings > Display > Display mode, help text
 en: Borderless fullscreen matches your desktop; windowed uses the size below.
-to:
+to: La pantalla completa sin bordes se adapta a tu escritorio; en ventana se usa el tamaño de abajo.
 
 # at: Settings > Display > Display mode, a choice (button; 2 share the row)
 en: Fullscreen
-to:
+to: Pantalla completa
 
 # at: Settings > Display > Display mode, a choice (button; 2 share the row)
 en: Windowed
-to:
+to: Ventana
 
 # at: Settings > Display, name of a setting
 en: Window size
-to:
+to: Tamaño de la ventana
 
 # at: Settings > Display > Window size, help text
 en: Window dimensions when running in Windowed mode.
-to:
+to: Medidas de la ventana cuando el juego está en modo Ventana.
 
 # at: Settings > Display, name of a setting
 en: Output resolution
-to:
+to: Resolución de salida
 
 # at: Settings > Display > Output resolution, help text
 en: Picture and menu size; pick your monitor's. 720p, 900p, 4K untested.
-to:
+to: Tamaño de la imagen y los menús; elige la resolución de tu monitor. 720p, 900p y 4K sin probar.
 
 # at: Settings > Display > Output resolution, badge
 # at: Settings > Advanced > Shader precompile, badge
 # note: Badge beside the name of a setting: how much this setting changes the FPS (its weight), up or down. NOT "the game runs fast".
 # note: Medium = it matters somewhat. Say it like "Effect on FPS: medium"
 en: Performance: Medium
-to:
+to: Efecto en los FPS: medio
 
 # at: Settings > Display, name of a setting
 en: Render resolution
@@ -85,7 +85,7 @@ to: Resolución de renderizado
 
 # at: Settings > Display > Render resolution, help text
 en: 3D detail; menus stay sharp. Lower is faster.
-to: Detalle del 3D; los menús siguen nítidos. Más bajo = más rápido.
+to: Detalle del 3D; los menús siguen nítidos. Cuanto más baja, más rápido va el juego.
 
 # at: Settings > Display > Render resolution, badge
 # at: Settings > Graphics > Upscaling / PS5 Pro mode, badge
@@ -94,15 +94,15 @@ to: Detalle del 3D; los menús siguen nítidos. Más bajo = más rápido.
 # note: Badge beside the name of a setting: how much this setting changes the FPS (its weight), up or down. NOT "the game runs fast".
 # note: High = it changes the FPS a lot, so it is one of the first to try. Say it like "Effect on FPS: high"
 en: Performance: High
-to:
+to: Efecto en los FPS: alto
 
 # at: Settings > Display, name of a setting
 en: Frame-rate cap
-to:
+to: Límite de FPS
 
 # at: Settings > Display > Frame-rate cap, help text
 en: 60 FPS keeps frame pacing even. If your PC cannot hold 60, a cap it can hold feels smoother.
-to:
+to: Con 60 FPS, los fotogramas llegan a un ritmo constante. Si tu PC no puede mantener 60, el juego se verá más fluido con un límite que sí pueda mantener.
 
 # at: Settings > Display > Frame-rate cap, a choice (button; 5 share the row)
 # at: Settings > Graphics > Upscaling / PS5 Pro mode, a choice (button; 3 share the row)
@@ -114,74 +114,74 @@ to: Desactivado
 
 # at: Settings > Display, name of a setting
 en: VSync / Present mode
-to:
+to: VSync / Modo de presentación
 
 # at: Settings > Display > VSync / Present mode, help text
 en: Mailbox: low lag, no tearing. Fifo: strict VSync. Immediate: can tear.
-to:
+to: Mailbox: poco retraso y sin tearing (imagen cortada). Fifo: VSync estricto. Immediate: puede haber tearing.
 
 # at: Settings > Display, name of a setting
 en: HDR10 output
-to:
+to: Salida HDR10
 
 # at: Settings > Display > HDR10 output, help text
 en: Enable HDR10 presentation when supported by your display and Windows.
-to:
+to: Activa la imagen HDR10 si tu pantalla y Windows son compatibles.
 
 # at: Settings > Display, name of a setting
 en: GPU adapter
-to:
+to: Tarjeta gráfica (GPU)
 
 # at: Settings > Display > GPU adapter, help text
 en: Vulkan physical device index (--gpu). Auto lets Kyty choose the default adapter.
-to:
+to: Índice del dispositivo físico de Vulkan (--gpu). Con Auto, Kyty elige la tarjeta predeterminada.
 
 # at: Settings > Graphics, name of a setting
 en: Upscaling / PS5 Pro mode
-to:
+to: Reescalado / Modo PS5 Pro
 
 # at: Settings > Graphics > Upscaling / PS5 Pro mode, help text
 en: Upscaler: DLSS for NVIDIA RTX, FSR for any card.
-to:
+to: Tipo de reescalado: DLSS para NVIDIA RTX, FSR para cualquier tarjeta.
 
 # at: Settings > Graphics, name of a setting
 en: Upscaler quality
-to:
+to: Calidad del reescalado
 
 # at: Settings > Graphics > Upscaler quality, help text
 en: Size drawn inside (DLAA = full size). FSR up to 1080p: use Quality or DLAA.
-to:
+to: Tamaño interno de la imagen (DLAA = tamaño completo). Con FSR hasta 1080p: usa Calidad o DLAA.
 
 # at: Settings > Graphics > Upscaler quality, a choice (button; 5 share the row)
 # note: Upscaler quality: the best picture of the four
 en: Quality
-to:
+to: Calidad
 
 # at: Settings > Graphics > Upscaler quality, a choice (button; 5 share the row)
 en: Balanced
-to:
+to: Equilibrado
 
 # at: Settings > Graphics > Upscaler quality, a choice (button; 5 share the row)
 en: Performance
-to:
+to: Rendimiento
 
 # at: Settings > Graphics > Upscaler quality, a choice (button; 5 share the row)
 # note: Short for ultra performance: the fastest, the worst picture
 en: Ultra Perf.
-to:
+to: Ultra rend.
 
 # at: Settings > Graphics, name of a setting
 en: FSR version
-to:
+to: Versión de FSR
 
 # at: Settings > Graphics > FSR version, help text
 en: Auto picks the newest for your card. If FSR is slow, try FSR 3.
-to:
+to: Auto elige la más nueva para tu tarjeta. Si FSR va lento, prueba FSR 3.
 
 # at: Settings > Graphics > FSR version, a choice (button; 2 share the row)
 # note: The launcher or the driver decides
 en: Auto
-to:
+to: =
 
 # at: Settings > Graphics, name of a setting
 en: Frame generation
@@ -189,28 +189,28 @@ to: Generación de fotogramas
 
 # at: Settings > Graphics > Frame generation, help text
 en: Doubles shown frames (60 to 120). Needs PS5 Pro mode and a 120 Hz+ screen.
-to:
+to: Duplica los fotogramas mostrados (de 60 a 120). Necesita el modo PS5 Pro y una pantalla de 120 Hz o más.
 
 # at: Settings > Graphics > Frame generation, badge
 # note: Badge beside the name of a setting: how much this setting changes how smooth the picture looks. High = a lot. Say it like "Effect on smoothness: high"
 en: Smoothness: High
-to:
+to: Efecto en la fluidez: alto
 
 # at: Settings > Graphics, name of a setting
 en: Low latency
-to:
+to: Baja latencia
 
 # at: Settings > Graphics > Low latency, help text
 en: Less controller lag: the game runs at most 2 frames ahead, plus AMD Anti-Lag where the driver has it (new, please tell us how it feels). May cost a little FPS. NVIDIA Reflex is left out for now: with it the game closed while starting on a tester's PC.
-to:
+to: Menos retraso del control: el juego se adelanta 2 fotogramas como máximo y, si el driver lo tiene, también se usa AMD Anti-Lag (es nuevo, cuéntanos cómo se siente). Puede costar unos pocos FPS. Por ahora no incluye NVIDIA Reflex: con él, el juego se cerró al iniciar en la PC de un tester.
 
 # at: Settings > Graphics, name of a setting
 en: Faster screen copy
-to:
+to: Copia a pantalla más rápida
 
 # at: Settings > Graphics > Faster screen copy, help text
 en: Each frame reaches the screen about 2.5 ms sooner (less controller lag). In our tests it cost 0 to 0.5 FPS. On AMD it may also lift a 30 FPS lock (untested). Does nothing with frame generation on.
-to:
+to: Cada fotograma llega a la pantalla unos 2.5 ms antes (menos retraso del control). En nuestras pruebas costó entre 0 y 0.5 FPS. En AMD también podría quitar un bloqueo a 30 FPS (sin probar). No hace nada con la generación de fotogramas activada.
 
 # at: Settings > Graphics, name of a setting
 en: Multi-thread rendering
@@ -218,47 +218,47 @@ to: Renderizado multihilo
 
 # at: Settings > Graphics > Multi-thread rendering, help text
 en: Two extra CPU threads prepare part of each frame's draws, so the GPU thread does less: more FPS and steadier frames in fights. Turn it off if the game crashes. Needs 6 or more CPU cores (8 or more threads); untested on AMD graphics cards.
-to:
+to: Dos hilos más de la CPU preparan parte de lo que se dibuja en cada fotograma, así que el hilo de la GPU trabaja menos: más FPS y fotogramas más estables en las peleas. Desactívalo si el juego se cierra por un error. Necesita 6 o más núcleos de CPU (8 o más hilos); sin probar en tarjetas gráficas AMD.
 
 # at: Settings > Controls, name of a setting
 en: Faster controller reading
-to:
+to: Lectura del control más rápida
 
 # at: Settings > Controls > Faster controller reading, help text
 en: The game reads the controller every 2 ms instead of every 8 ms, so a press reaches the game about 3 ms sooner on average (up to 6 ms). Not yet checked by hand for combo and repeat timing. Made for game version 01.006; on other versions it is used when its code is found there.
-to:
+to: El juego lee el control cada 2 ms en lugar de cada 8 ms, así que cada pulsación le llega unos 3 ms antes en promedio (hasta 6 ms). Aún no se ha comprobado a mano si cambia el ritmo de los combos y las repeticiones. Hecho para la versión 01.006 del juego; en otras versiones se usa si se encuentra allí su código.
 
 # at: Settings > Graphics, name of a setting
 en: Shadow quality
-to:
+to: Calidad de las sombras
 
 # at: Settings > Graphics > Shadow quality, help text
 en: Quarter renders shadow maps at 1/4 resolution across all presets for higher FPS.
-to:
+to: "Un cuarto" dibuja los mapas de sombras a 1/4 de la resolución en todos los niveles de sombras del juego, para tener más FPS.
 
 # at: Settings > Graphics > Shadow quality, a choice (button; 2 share the row)
 # note: Shadow quality: all of it
 en: Full
-to:
+to: Completa
 
 # at: Settings > Graphics > Shadow quality, a choice (button; 2 share the row)
 # note: Shadow quality: a quarter of it
 en: Quarter
-to:
+to: Un cuarto
 
 # at: Settings > Graphics, name of a setting
 en: Crowd
-to:
+to: Público
 
 # at: Settings > Graphics > Crowd, help text
 en: Off saves the most FPS. Reduced: same people, a small saving.
-to:
+to: Desactivado es lo que más FPS da. Reducido: las mismas personas, una mejora pequeña.
 
 # at: Settings > Graphics > Crowd, badge
 # note: Badge beside the name of a setting: how much this setting changes the FPS (its weight), up or down. NOT "the game runs fast".
 # note: Very High = it changes the FPS most of all (the crowd costs the most). Say it like "Effect on FPS: very high"
 en: Performance: Very High
-to:
+to: Efecto en los FPS: muy alto
 
 # at: Settings > Graphics > Crowd, a choice (button; 3 share the row)
 # at: Settings, a row
@@ -270,15 +270,15 @@ to: Activado
 # at: Settings > Graphics > Crowd, a choice (button; 3 share the row)
 # note: Crowd: fewer details, the same people
 en: Reduced
-to:
+to: Reducido
 
 # at: Settings > Graphics, name of a setting
 en: Depth of field
-to:
+to: Profundidad de campo
 
 # at: Settings > Graphics > Depth of field, help text
 en: Background blur during fights, walkouts, and replays.
-to:
+to: Desenfoque del fondo en peleas, entradas de peleadores y repeticiones.
 
 # at: Settings > Graphics > Depth of field, badge
 # at: Settings > Graphics > Motion blur, badge
@@ -286,328 +286,328 @@ to:
 # note: Badge beside the name of a setting: how much this setting changes the FPS (its weight), up or down. NOT "the game runs fast".
 # note: Low = it hardly matters for the FPS. Say it like "Effect on FPS: low"
 en: Performance: Low
-to:
+to: Efecto en los FPS: bajo
 
 # at: Settings > Graphics, name of a setting
 en: Motion blur
-to:
+to: Desenfoque de movimiento
 
 # at: Settings > Graphics > Motion blur, help text
 en: Per-object and camera motion blur during fast strikes.
-to:
+to: Desenfoque de los objetos y de la cámara en los golpes rápidos.
 
 # at: Settings > Graphics, name of a setting
 en: Film grain
-to:
+to: Grano de película
 
 # at: Settings > Graphics > Film grain, help text
 en: Broadcast film grain noise overlay.
-to:
+to: Capa de ruido con grano de película, como en una transmisión de TV.
 
 # at: Settings > Graphics, name of a setting
 # note: A setting of the picture: film-like colours
 en: Filmic pass
-to:
+to: Filtro cinematográfico
 
 # at: Settings > Graphics > Filmic pass, help text
 en: Cinematic tone-mapping post-process pass.
-to:
+to: Posprocesado que ajusta los tonos de la imagen (tone mapping) como en el cine.
 
 # at: Settings > Graphics, name of a setting
 en: Vignette
-to:
+to: Viñeta
 
 # at: Settings > Graphics > Vignette, help text
 en: Darkened edges around the screen corners.
-to:
+to: Bordes oscurecidos en las esquinas de la pantalla.
 
 # at: Settings > Graphics, name of a setting
 # note: Dirt on the camera lens, as on TV
 en: Lens dirt
-to:
+to: Suciedad de la lente
 
 # at: Settings > Graphics > Lens dirt, help text
 en: Broadcast camera lens dirt and bloom smudges.
-to:
+to: Suciedad en la lente y manchas de luz (bloom), como en una cámara de TV.
 
 # at: Settings > Graphics, name of a setting
 en: FXAA (post)
-to:
+to: FXAA (posprocesado)
 
 # at: Settings > Graphics > FXAA (post), help text
 en: Emulator-level post-process anti-aliasing on the presented frame.
-to:
+to: Antialiasing que el emulador aplica como posprocesado al fotograma que se muestra.
 
 # at: Settings > Graphics, name of a setting
 en: Optimized shaders
-to:
+to: Shaders optimizados
 
 # at: Settings > Graphics > Optimized shaders, help text
 en: Hand-tuned faster rewrites of heavy shadows, anti-aliasing, and cloth shaders.
-to:
+to: Versiones más rápidas, reescritas a mano, de los shaders pesados de sombras, antialiasing y ropa.
 
 # at: Settings > Audio, name of a setting
 en: Master volume
-to:
+to: Volumen general
 
 # at: Settings > Audio > Master volume, help text
 en: Overall volume on the main PC output (0-200%).
-to:
+to: Volumen total de la salida de audio principal de tu PC (0-200%).
 
 # at: Settings > Audio, name of a setting
 en: Game sound
-to:
+to: Sonido del juego
 
 # at: Settings > Audio > Game sound, help text
 en: Main game effects and commentary volume (0-200%).
-to:
+to: Volumen de los efectos principales y de los comentaristas (0-200%).
 
 # at: Settings > Audio, name of a setting
 en: Music (BGM)
-to:
+to: Música (BGM)
 
 # at: Settings > Audio > Music (BGM), help text
 en: Menu and walkout music volume on BGM ports (0-200%).
-to:
+to: Volumen de la música de los menús y de las entradas de peleadores, por los puertos BGM (0-200%).
 
 # at: Settings > Audio, name of a setting
 en: Controller speaker on PC
-to:
+to: Altavoz del control en PC
 
 # at: Settings > Audio > Controller speaker on PC, help text
 en: Controller-speaker audio routed to PC speakers when no DualSense handles it (0-200%).
-to:
+to: El sonido del altavoz del control sale por los altavoces de tu PC cuando ningún DualSense lo reproduce (0-200%).
 
 # at: Settings > Controls, name of a setting
 en: DualSense features
-to:
+to: Funciones del DualSense
 
 # at: Settings > Controls > DualSense features, help text
 en: Enable native DualSense vibration, adaptive triggers, and controller speaker (--dualsense-fix).
-to:
+to: Activa la vibración, los gatillos adaptativos y el altavoz nativos del DualSense (--dualsense-fix).
 
 # at: Settings > Controls, name of a setting
 en: Vibration intensity
-to:
+to: Intensidad de la vibración
 
 # at: Settings > Controls > Vibration intensity, help text
 en: DualSense rumble strength (0-100%).
-to:
+to: Fuerza de la vibración del DualSense (0-100%).
 
 # at: Settings > Controls, name of a setting
 en: Controller speaker volume
-to:
+to: Volumen del altavoz del control
 
 # at: Settings > Controls > Controller speaker volume, help text
 en: Built-in DualSense speaker volume (0-100%).
-to:
+to: Volumen del altavoz integrado del DualSense (0-100%).
 
 # at: Settings > Controls, name of a setting
 en: Lightbar color
-to:
+to: Color de la barra de luz
 
 # at: Settings > Controls > Lightbar color, help text
 en: Override the DualSense lightbar color (--controller-color #RRGGBB).
-to:
+to: Cambia el color de la barra de luz del DualSense (--controller-color #RRGGBB).
 
 # at: Settings > Controls, name of a setting
 en: Two players
-to:
+to: Dos jugadores
 
 # at: Settings > Controls > Two players, help text
 en: Play on one PC: the second controller is player 2. Connect both first.
-to:
+to: Para que dos personas jueguen juntas en tu PC: el segundo control es el jugador 2. Conecta primero los dos controles.
 
 # at: Settings > Game, name of a setting
 # note: The language the game speaks, not the launcher's
 en: Console language
-to:
+to: Idioma de la consola
 
 # at: Settings > Game > Console language, help text
 en: System language reported to the game (18 = English UK is our tested default).
-to:
+to: Idioma del sistema que recibe el juego (18 = inglés del Reino Unido, el valor predeterminado que probamos).
 
 # at: Settings > Game, name of a setting
 en: Skip intro logos
-to:
+to: Omitir los logos del inicio
 
 # at: Settings > Game > Skip intro logos, help text
 en: Shortens startup legal timers and intro movies.
-to:
+to: Acorta las esperas de los avisos legales y los videos del inicio.
 
 # at: Settings > Game, name of a setting
 en: Unlock all fighters and skins
-to:
+to: Desbloquear todos los peleadores y skins
 
 # at: Settings > Game > Unlock all fighters and skins, help text
 en: Unlocks all roster fighters and cosmetic skins in-game.
-to:
+to: Desbloquea en el juego todos los peleadores del plantel y las skins cosméticas.
 
 # at: Settings > Game, name of a setting
 en: Trophy notifications
-to:
+to: Notificaciones de trofeos
 
 # at: Settings > Game > Trophy notifications, help text
 en: Show trophy unlock toast banners and play their sound.
-to:
+to: Muestra un aviso al desbloquear un trofeo y reproduce su sonido.
 
 # at: Settings > Game, name of a setting
 en: Online mode (Parsectagon)
-to:
+to: Modo en línea (Parsectagon)
 
 # at: Settings > Game > Online mode (Parsectagon), help text
 en: Turns on the Parsectagon overlay: online lobbies and its in-game menu (F10). Off keeps its menu and hotkeys out of the game.
-to:
+to: Activa el overlay de Parsectagon: salas en línea y su menú dentro del juego (F10). Si está desactivado, su menú y sus atajos de teclado no aparecen en el juego.
 
 # at: Settings > Advanced, name of a setting
 en: Performance overlay
-to:
+to: Overlay de rendimiento
 
 # at: Settings > Advanced > Performance overlay, help text
 en: Show FPS and frame-time telemetry in a corner of the game (F2).
-to:
+to: Muestra los FPS y los tiempos de fotograma en una esquina del juego (F2).
 
 # at: Settings > Advanced, name of a setting
 en: Diagnostics log
-to:
+to: Registro de diagnóstico
 
 # at: Settings > Advanced > Diagnostics log, help text
 en: Log 30-second GPU drain stats and nvidia-smi clocks/temps to _Logs.
-to:
+to: Cada 30 segundos guarda en _Logs estadísticas de las esperas de la GPU; aparte, las frecuencias y temperaturas de nvidia-smi.
 
 # at: Settings > Advanced, name of a setting
 en: Crash report mode
-to:
+to: Modo de diagnóstico de cierres
 
 # at: Settings > Advanced > Crash report mode, help text
 en: If the game crashes, the log names the exact GPU step. Costs about a third of the FPS in fights and turns Multi-thread rendering off for that run: turn it on only to send us a crash log.
-to:
+to: Si el juego se cierra por un error, el registro indica el paso exacto de la GPU. Cuesta alrededor de un tercio de los FPS en las peleas y desactiva "Renderizado multihilo" en esa ejecución: actívalo solo para enviarnos el registro de un cierre.
 
 # at: Settings > Advanced, name of a setting
 en: Extra logs
-to:
+to: Registros adicionales
 
 # at: Settings > Advanced > Extra logs, help text
 en: Writes much more to the play log (frame pacing, each step of a frame, stuck GPU work, FSR and frame generation checks). Turn it on to send us a log of slow motion, flashing or stutter.
-to:
+to: Escribe mucho más en el registro de la partida (ritmo de los fotogramas, cada paso de un fotograma, trabajo atascado de la GPU, comprobaciones de FSR y de la generación de fotogramas). Actívalo para enviarnos un registro de cámara lenta, parpadeos o tirones.
 
 # at: Settings > Advanced, name of a setting
 en: Async pipelines
-to:
+to: Pipelines asíncronos
 
 # at: Settings > Advanced > Async pipelines, help text
 en: Skip draws whose pipeline is still compiling instead of stalling.
-to:
+to: Omite lo que se iba a dibujar si su pipeline aún se está compilando, en lugar de detener la imagen.
 
 # at: Settings > Advanced, name of a setting
 en: Shader precompile
-to:
+to: Precompilación de shaders
 
 # at: Settings > Advanced > Shader precompile, help text
 en: Replay recorded shaders before drawing to reduce in-fight stutter.
-to:
+to: Prepara los shaders ya guardados antes de dibujar, para reducir los tirones en las peleas.
 
 # at: Settings > Graphics, name of a setting
 en: Upscaler without PS5 Pro mode
-to:
+to: Reescalado sin modo PS5 Pro
 
 # at: Settings > Graphics > Upscaler without PS5 Pro mode, help text
 en: Only helps if your graphics card is the limit. No ray-traced shadows. Its test crashed.
-to:
+to: Solo ayuda si lo que limita es tu tarjeta gráfica. Sin sombras con trazado de rayos. En su única prueba, el juego se cerró por un error.
 
 # at: Demo only
 en: Ready (kyty_emulator.exe)
-to:
+to: Listo (kyty_emulator.exe)
 
 # at: Demo only
 # at: Settings > Advanced (badge beside a folder) and Home page (red box)
 en: Ready (eboot.bin found)
-to:
+to: Listo (eboot.bin encontrado)
 
 # at: Demo only
 # at: Settings > Advanced (badge beside a folder) and Home page (red box)
 en: Ready (AMD FSR)
-to:
+to: Listo (AMD FSR)
 
 # at: Demo only
 # at: Settings > Advanced (badge beside a folder) and Home page (red box)
 en: Ready
-to:
+to: Listo
 
 # at: Demo only
 # at: Settings > Advanced (badge beside a folder) and Home page (red box)
 en: Not needed (PS5 Pro is Off)
-to:
+to: No hace falta (PS5 Pro desactivado)
 
 # at: Demo only
 # at: Settings > Advanced (badge beside a folder) and Home page (red box)
 en: Not needed (Optimized shaders is Off)
-to:
+to: No hace falta (Shaders optimizados desactivado)
 
 # at: Button while NVIDIA files are fetched
 en: Unpacking...
-to:
+to: Extrayendo...
 
 # at: Button while NVIDIA files are fetched
 # note: %ld = a number, 0 to 100; %% shows one % sign. Button, about 18 letters
 en: Downloading %ld%%
-to:
+to: Descargando %ld%%
 
 # at: Button while NVIDIA files are fetched
 en: Downloading...
-to:
+to: Descargando...
 
 # at: Home page
 # note: The game is running. About 14 letters
 en: RUNNING
-to:
+to: EN EJECUCIÓN
 
 # at: Home page
 # note: The game is running, but this launcher did not start it
 en: RUNNING (EXTERNAL)
-to:
+to: EN EJECUCIÓN (EXTERNO)
 
 # at: Home page
 en: Game launched from this launcher. Cheats apply automatically.
-to:
+to: Juego iniciado desde este launcher. Los trucos se aplican solos.
 
 # at: Home page
 en: Game detected in memory. Cheats are connected and live.
-to:
+to: Juego detectado en la memoria. Los trucos están conectados y funcionando.
 
 # at: Home page
 en: Choose your UFC 6 game folder once (the folder with eboot.bin), then press PLAY.
-to:
+to: Elige una vez la carpeta de tu juego UFC 6 (la que contiene eboot.bin) y luego presiona JUGAR.
 
 # at: Home page
 en: Getting NVIDIA's frame generation files. PLAY comes back when it is done.
-to:
+to: Descargando los archivos de generación de fotogramas de NVIDIA. El botón JUGAR volverá cuando termine.
 
 # at: Home page
 en: Getting NVIDIA's DLSS file. PLAY comes back when it is done.
-to:
+to: Descargando el archivo de DLSS de NVIDIA. El botón JUGAR volverá cuando termine.
 
 # at: Home page
 en: One download is missing: NVIDIA's DLSS file. Press GET DLSS.
-to:
+to: Falta una descarga: el archivo de DLSS de NVIDIA. Presiona OBTENER DLSS.
 
 # at: Home page
 en: One or more required paths need attention before launching.
-to:
+to: Hay que revisar una o más rutas necesarias antes de jugar.
 
 # at: Home page
 en: Ready to launch with tuned engine switches and active patches.
-to:
+to: Todo listo para jugar, con las opciones del motor ajustadas y los parches activos.
 
 # at: Home page, big button
 # note: Big button: choose the folder of the game. About 14 letters
 en: CHOOSE GAME
-to:
+to: ELEGIR JUEGO
 
 # at: Home page, big button
 # note: Big button: download NVIDIA's DLSS file. About 14 letters
 en: GET DLSS
-to:
+to: OBTENER DLSS
 
 # at: Home page
 # at: Home page, big button
@@ -617,123 +617,123 @@ to: JUGAR
 
 # at: Home page
 en: DLSS needs NVIDIA's file (about 60 MB). Download it, or turn Upscaling off.
-to:
+to: DLSS necesita el archivo de NVIDIA (unos 60 MB). Descárgalo o desactiva el reescalado.
 
 # at: Home page
 en: PS5 Pro + DLSS needs NVIDIA's DLSS file (about 60 MB). Download it, or turn off PS5 Pro.
-to:
+to: PS5 Pro + DLSS necesita el archivo de DLSS de NVIDIA (unos 60 MB). Descárgalo o desactiva PS5 Pro.
 
 # at: Home page
 # at: Home page, button
 # note: Button
 en: Choose folder
-to:
+to: Elegir carpeta
 
 # at: Home page
 # note: Button
 en: Download
-to:
+to: Descargar
 
 # at: Home page
 # note: Button
 en: Fix paths
-to:
+to: Corregir rutas
 
 # at: Home page
 en: It should work as well as 01.006, and we are still testing that. If something is missing or it crashes, please click Report a problem.
-to:
+to: Debería funcionar tan bien como 01.006, y todavía lo estamos probando. Si falta algo o el juego se cierra por un error, haz clic en "Reportar un problema".
 
 # at: Home page
 # note: %.6s = a version number like 01.004
 en: Your game is version %.6s
-to:
+to: Tu juego es la versión %.6s
 
 # at: Home page
 en: The game should start without sce_sys\\param.json, too. If it crashes, copy the whole sce_sys folder from your game dump next to eboot.bin.
-to:
+to: El juego también debería iniciarse sin sce_sys\\param.json. Si se cierra por un error, copia la carpeta sce_sys completa del dump de tu juego junto a eboot.bin.
 
 # at: Home page
 en: The file sce_sys\\param.json is missing, and eboot.bin is not from a UFC 6 version we know. The game may crash at the start. Please check that this is your UFC 6 folder.
-to:
+to: Falta el archivo sce_sys\\param.json, y eboot.bin no es de una versión de UFC 6 que conozcamos. Es posible que el juego se cierre por un error al iniciar. Comprueba que esta sea tu carpeta de UFC 6.
 
 # at: Home page
 en: One game file is missing
-to:
+to: Falta un archivo del juego
 
 # at: Home page
 en: This may not be UFC 6
-to:
+to: Es posible que esto no sea UFC 6
 
 # at: Home page
 # note: 0x%08lX = the error code, leave these characters exactly as they are
 en: Your last game crashed (code 0x%08lX). Please report it: on GitHub, or on the Dynasty Team Discord server.
-to:
+to: Tu última partida se cerró por un error (código 0x%08lX). Por favor, repórtalo en GitHub o en el servidor de Discord de Dynasty Team.
 
 # at: Home page
 # at: Home page, button
 # at: Frame of the window (sidebar, top, bottom line), button
 # at: Message box: Report a problem
 en: Report a problem
-to: Informar de un problema
+to: Reportar un problema
 
 # at: Home page
 en: Why your last game closed
-to:
+to: Por qué se cerró tu última partida
 
 # at: Home page
 # note: Title in capitals
 en: LAST SESSION
-to:
+to: ÚLTIMA SESIÓN
 
 # at: Home page
 en: No sessions yet
-to:
+to: Aún no hay sesiones
 
 # at: Home page
 en: Logs save to _Logs\\<time>_play.log
-to:
+to: Los registros van a _Logs\\<hora>_play.log
 
 # at: Home page, button
 # note: Button, about 15 letters
 en: Open log
-to:
+to: Abrir registro
 
 # at: Home page, button
 # note: Button, about 15 letters
 en: Logs folder
-to:
+to: Ver carpeta
 
 # at: Home page, button
 # at: Settings page
 # at: Settings page, button
 # note: Button
 en: Open logs folder
-to:
+to: Abrir carpeta de registros
 
 # at: Home page
 # note: Title in capitals
 en: GRAPHICS PROFILE
-to:
+to: GRÁFICOS
 
 # at: Home page
 # note: %s = the name of the preset (Low, Medium, High, Ultra, Custom), translated
 en: %s Preset
-to:
+to: Perfil: %s
 
 # at: Home page
 # note: 1st %s = the value of Shadow quality (Full, Quarter), 2nd %s = the value of Crowd (On, Off, Reduced), both translated. Two short lines fit
 en: Shadows: %s  ·  Crowd: %s
-to:
+to: Sombras: %s  ·  Público: %s
 
 # at: Home page, button
 # note: Button
 en: Graphics settings
-to:
+to: Ajustes de gráficos
 
 # at: Home page
 # note: Title in capitals
 en: CHEATS
-to:
+to: TRUCOS
 
 # at: Home page
 # note: cheats: the 1st number is on, the 2nd is how many there are
@@ -743,164 +743,164 @@ to: %d de %d activos
 # at: Home page
 # note: %d = how many cheats are switched on and wait for the game. About 26 letters
 en: %d armed for launch
-to:
+to: Se activarán al jugar: %d
 
 # at: Home page
 # note: %.6s = a version number like 01.006. About 34 letters
 en: Connected to UFC 6 (%.6s)
-to:
+to: Conectado a UFC 6 (%.6s)
 
 # at: Home page
 en: Connected to UFC 6
-to:
+to: Conectado a UFC 6
 
 # at: Home page
 # note: The launcher may not reach into the running game; started as administrator it may. "Attach" = connect to the game
 en: Run as administrator to attach
-to:
+to: Ejecuta como administrador para conectar
 
 # at: Home page
 en: Waiting for game process
-to:
+to: Esperando a que se inicie el juego
 
 # at: Home page, button
 # note: Button
 en: Manage cheats
-to:
+to: Administrar trucos
 
 # at: Home page
 en: Online mode is on: press F10 in game for lobbies. Overlay by thyaguster.
-to:
+to: El modo en línea está activado: presiona F10 en el juego para ver las salas. Overlay de thyaguster.
 
 # at: Home page
 en: Casual, Ranked and Championship lobbies. Turn on Online mode in Settings > Game. Overlay by thyaguster.
-to:
+to: Salas casuales, clasificatorias y de campeonato. Activa "Modo en línea" en Ajustes > Juego. Overlay de thyaguster.
 
 # at: Home page
 # note: Button
 en: Credits & source
-to:
+to: Créditos y código
 
 # at: Home page
 # note: Button
 en: Online lobby
-to:
+to: Sala en línea
 
 # at: Home page
 en: Parsectagon Online
-to:
+to: =
 
 # at: Home page
 en: Quick Settings
-to:
+to: Ajustes rápidos
 
 # at: Settings, a row
 en: Active only in Windowed mode.
-to:
+to: Solo se usa en modo Ventana.
 
 # at: Settings, a row
 en: Set by Upscaler quality.
-to:
+to: Depende de "Calidad del reescalado".
 
 # at: Settings, a row
 en: Set by DLSS quality (PS5 Pro).
-to:
+to: Depende de "Calidad del reescalado" (PS5 Pro).
 
 # at: Settings, a row
 en: Choose DLSS or FSR above first.
-to:
+to: Primero elige DLSS o FSR arriba.
 
 # at: Settings, a row
 en: Turn on PS5 Pro above to choose upscaler quality.
-to:
+to: Activa PS5 Pro arriba para elegir la calidad del reescalado.
 
 # at: Settings, a row
 en: Only for FSR.
-to:
+to: Solo para FSR.
 
 # at: Settings, a row
 en: Only for PS5 Pro + FSR.
-to:
+to: Solo para PS5 Pro + FSR.
 
 # at: Settings, a row
 en: Turn on PS5 Pro above to use frame generation.
-to:
+to: Activa PS5 Pro arriba para usar la generación de fotogramas.
 
 # at: Settings, a row
 en: NVIDIA frame generation already uses Reflex.
-to:
+to: La generación de fotogramas de NVIDIA ya usa Reflex.
 
 # at: Settings, a row
 en: Your last start kept PS5 Pro mode: that copy of the game does not take this.
-to:
+to: En el último inicio se mantuvo el modo PS5 Pro: esa copia del juego no admite esta opción.
 
 # at: Settings, a row
 en: Doubles shown frames (60 to 120). Needs DLSS or FSR and a 120 Hz+ screen.
-to:
+to: Duplica los fotogramas mostrados (de 60 a 120). Necesita DLSS o FSR y una pantalla de 120 Hz o más.
 
 # at: Settings, a row
 # at: Cheats pages
 # at: Cheats pages, badge
 # note: Badge: new, not tested enough
 en: Experimental
-to:
+to: =
 
 # at: Settings, a row
 # at: Settings, a row, button
 # note: Button
 en: Custom...
-to:
+to: Personalizar...
 
 # at: Settings, a row
 en: NVIDIA's frame generation files are not in the dlss folder yet. Download gets them from NVIDIA (about 280 MB).
-to:
+to: Los archivos de generación de fotogramas de NVIDIA aún no están en la carpeta dlss. "Descargar" los obtiene de NVIDIA (unos 280 MB).
 
 # at: Settings, a row
 # note: %s = file names
 en: Missing in the dlss folder: %s. Download gets them from NVIDIA (about 280 MB).
-to:
+to: Falta en la carpeta dlss: %s. "Descargar" lo obtiene de NVIDIA (unos 280 MB).
 
 # at: Settings, a row
 en: NVIDIA frame generation files found in the dlss folder.
-to:
+to: Los archivos de generación de fotogramas de NVIDIA están en la carpeta dlss.
 
 # at: Settings, a row
 en: MFG Unlocker found: RTX 20/30 path on (experimental; turn on Hardware-accelerated GPU scheduling).
-to:
+to: MFG Unlocker encontrado: modo para RTX 20/30 activado (experimental; activa en Windows "Programación de GPU acelerada por hardware").
 
 # at: Settings, a row
 en: RTX 40/50 need nothing more. RTX 20/30 (experimental): add MFGUnlocker.dll to the dlss folder.
-to:
+to: Las RTX 40/50 no necesitan nada más. RTX 20/30 (experimental): agrega MFGUnlocker.dll a la carpeta dlss.
 
 # at: Settings, a row
 # at: Settings page
 # note: Button
 en: Download (NVIDIA)
-to:
+to: Descargar (NVIDIA)
 
 # at: Settings, a row
 # note: Button: opens the web page of NVIDIA where the Streamline files are
 en: Streamline (NVIDIA's page)
-to:
+to: Streamline (web de NVIDIA)
 
 # at: Settings, a row
 # note: Button
 en: Get MFG Unlocker
-to:
+to: Obtener MFG Unlocker
 
 # at: Settings, a row
 # note: Button
 en: Open dlss folder
-to:
+to: Abrir carpeta dlss
 
 # at: Settings, a row
 # at: Settings > Display > GPU adapter
 en: Auto (default)
-to:
+to: Auto (predeterminado)
 
 # at: Settings, a row
 en: Default
-to:
+to: Predeterminado
 
 # at: Settings > Display, first row
 # note: The language of this window, not of the game
@@ -909,343 +909,343 @@ to: Idioma del launcher
 
 # at: Settings > Display, first row
 en: Only this window. The game's own language is on the Game tab.
-to: Solo de esta ventana. El idioma del juego está en la pestaña Juego.
+to: Solo cambia esta ventana. El idioma del juego está en la pestaña Juego.
 
 # at: Settings page
 # at: Settings page, button
 # note: Button: puts all settings back to the defaults. About 16 letters
 en: Restore all
-to:
+to: Restaurar todo
 
 # at: Settings page
 # at: Settings page, button
 # note: Button: puts the settings of this tab back to the defaults. About 16 letters
 en: Restore tab
-to:
+to: Restaurar pestaña
 
 # at: Settings page
 en: Quality options in one click.
-to:
+to: Opciones de calidad en un clic.
 
 # at: Settings page
 # note: Button
 en: Auto for my PC...
-to:
+to: Auto para mi PC...
 
 # at: Settings page
 en: Graphics preset
-to:
+to: Perfil gráfico
 
 # at: Settings page
 en: Local profile name passed to --user-name (1-16 bytes).
-to:
+to: Nombre del perfil local que se pasa a --user-name (1-16 bytes).
 
 # at: Settings page
 en: Player name
-to:
+to: Nombre del jugador
 
 # at: Settings page
 # note: Title in capitals: where the files are
 en: INSTALLATION PATHS
-to:
+to: RUTAS DE INSTALACIÓN
 
 # at: Settings page
 # at: Settings page, button
 # note: Button
 en: Auto-detect defaults
-to:
+to: Detectar automáticamente
 
 # at: Settings > Advanced, name of a folder
 en: Emulator run folder
-to:
+to: Carpeta del emulador
 
 # at: Settings > Advanced, name of a folder
 en: Game folder (UFC 6)
-to:
+to: Carpeta del juego (UFC 6)
 
 # at: Settings > Advanced, name of a folder
 en: Upscaler folder (PS5 Pro)
-to:
+to: Carpeta del reescalado (PS5 Pro)
 
 # at: Settings > Advanced, name of a folder
 en: Optimized shaders folder
-to:
+to: Carpeta de shaders optimizados
 
 # at: Settings page
 # note: Button
 en: .zar file...
-to:
+to: Archivo .zar...
 
 # at: Settings page
 # at: Settings page, button
 # note: Button
 en: Browse...
-to:
+to: Examinar...
 
 # at: Settings page
 en: (not set)
-to:
+to: (sin elegir)
 
 # at: Settings page
 en: Warning: changing engine or pipeline flags can affect stability or frame pacing.
-to:
+to: Advertencia: cambiar las opciones del motor o de los pipelines puede afectar la estabilidad o el ritmo de los fotogramas.
 
 # at: Settings page
 # note: Button
 en: Collapse
-to:
+to: Contraer
 
 # at: Settings page
 # note: Button
 en: Expand
-to:
+to: Expandir
 
 # at: Settings page
 en: Engine & Diagnostics (Advanced)
-to:
+to: Motor y diagnóstico (avanzado)
 
 # at: Settings page
 en: Open <runDir>\\_Logs in Explorer.
-to:
+to: Abre <runDir>\\_Logs en el Explorador de archivos.
 
 # at: Settings page
 en: Session & GPU logs
-to:
+to: Registros de sesión y de GPU
 
 # at: Cheats pages, state of a cheat
 # note: The cheat is on in the game
 en: Active
-to:
+to: Activo
 
 # at: Cheats pages, state of a cheat
 en: On, set by another tool
-to:
+to: Activado por otra herramienta
 
 # at: Cheats pages, state of a cheat
 en: Not for this game version
-to:
+to: No es para esta versión del juego
 
 # at: Cheats pages, state of a cheat
 en: Could not write, retrying
-to:
+to: No se pudo escribir, reintentando
 
 # at: Cheats pages, state of a cheat
 # note: The cheat is being switched on
 en: Applying
-to:
+to: Aplicando
 
 # at: Cheats pages, state of a cheat
 # at: Frame of the window (sidebar, top, bottom line)
 en: Game is starting
-to:
+to: El juego se está iniciando
 
 # at: Cheats pages, state of a cheat
 # note: This cheat is switched on as soon as the game runs
 en: Starts with the game
-to:
+to: Se activa con el juego
 
 # at: Controls page, a row
 # at: Controls page, a button of the player's controller
 en: Touchpad click
-to:
+to: Clic panel táctil
 
 # at: Controls page, a row
 en: Touchpad, left half
-to:
+to: Panel táctil, mitad izquierda
 
 # at: Controls page, a row
 # at: Controls page, name of a key
 en: Not set
-to:
+to: Sin asignar
 
 # at: Controls page, a row
 en: Press a key...
-to:
+to: Presiona una tecla...
 
 # at: Controls page
 en: Keyboard and mouse
-to:
+to: Teclado y mouse
 
 # at: Controls page
 en: Controller
-to:
+to: Control
 
 # at: Controls page
 # note: Button
 en: Reset to default
-to:
+to: Restablecer
 
 # at: Controls page
 en: Your own layout
-to:
+to: Tu configuración
 
 # at: Controls page
 en: Default layout
-to:
+to: Configuración predeterminada
 
 # at: Controls page
 en: Click a control and choose which button of your controller presses it. If another control already has that button, the two swap. The sticks stay as they are.
-to:
+to: Haz clic en una fila y elige qué botón de tu control la activa. Si otra fila ya tiene ese botón, las dos se intercambian. Los sticks se quedan como están.
 
 # at: Controls page
 en: Click a control, then press the key you want for it. A mouse button works too (for the left one, click the same row again). If another control already has that key, the two swap. Esc cancels.
-to:
+to: Haz clic en una fila y luego presiona la tecla que quieres para ella. También sirve un botón del mouse (para el izquierdo, haz clic otra vez en la misma fila). Si otra fila ya tiene esa tecla, las dos se intercambian. Esc cancela.
 
 # at: Controls page
 en: •  This works with every controller the game sees: Xbox, DualSense, DualShock, Switch Pro and others.\n•  A trigger can press a normal button, and a normal button can pull a trigger all the way.\n•  On a controller without a touchpad, Back / View clicks the touchpad, unless you give Back another job here.\n•  The keyboard keeps working next to a controller.
-to:
+to: •  Funciona con todos los controles que el juego detecta: Xbox, DualSense, DualShock, Switch Pro y otros.\n•  Un gatillo puede hacer de botón normal, y un botón normal puede apretar un gatillo hasta el fondo.\n•  En un control sin panel táctil, Back / View hace clic en el panel táctil, a menos que aquí le des otra función a Back.\n•  El teclado sigue funcionando junto con el control.
 
 # at: Controls page
 # note: Title in capitals
 en: GOOD TO KNOW
-to:
+to: CONVIENE SABER
 
 # at: Controls page
 en: In the game, F7 lets the mouse move the right stick, and F7 again gives the mouse back. Esc, F1, F2, F3, F7, F9 and F11 belong to the engine and cannot be used above.
-to:
+to: En el juego, con F7 el mouse mueve el stick derecho, y con F7 otra vez se libera el mouse. Esc, F1, F2, F3, F7, F9 y F11 son del motor y no se pueden usar arriba.
 
 # at: Controls page
 en: Mouse speed
-to:
+to: Velocidad del mouse
 
 # at: Controls page
 en: MOUSE AS THE RIGHT STICK
-to:
+to: EL MOUSE COMO STICK DERECHO
 
 # at: Controls page, message after a wrong key
 en: F1, F2, F3, F7, F9 and F11 belong to the engine. Press another key, or Esc to cancel.
-to:
+to: F1, F2, F3, F7, F9 y F11 son del motor. Presiona otra tecla, o Esc para cancelar.
 
 # at: Controls page, message after a wrong key
 en: The game cannot use this key. Press another one, or Esc to cancel.
-to:
+to: El juego no puede usar esta tecla. Presiona otra, o Esc para cancelar.
 
 # at: Controls page, list of controller buttons
 # note: %s = the PS5 button that uses this controller button now. Small text on the right side of a menu
 en: now: %s
-to:
+to: ahora: %s
 
 # at: Cheats pages
 en: Amount
-to:
+to: Cantidad
 
 # at: Cheats pages
 en: Only you
-to:
+to: Solo tú
 
 # at: Cheats pages
 en: Both fighters
-to:
+to: Ambos peleadores
 
 # at: Cheats pages
 # note: Whom the cheat helps
 en: Who
-to:
+to: Para quién
 
 # at: Cheats > Moves page, name of a move
 # note: %s = a number. RT is printed on the controller. A strike whose name is not known
 en: Strike RT input slot %s
-to:
+to: Golpe RT, ranura %s
 
 # at: Cheats > Moves page, name of a move
 # note: %s = a number. RT is printed on the controller
 en: Submission RT input slot %s
-to:
+to: Sumisión RT, ranura %s
 
 # at: Cheats > Moves page, name of a move
 # note: %s = buttons, for example LT+X. A strike (punch or kick)
 en: Strike %s
-to:
+to: Golpe %s
 
 # at: Cheats > Moves page, name of a move
 # note: %s = buttons, for example LT+Y+B
 en: Takedown %s
-to:
+to: Derribo %s
 
 # at: Cheats > Moves page, name of a move
 # note: %s = buttons, for example X+A
 en: Clinch entry %s
-to:
+to: Entrada al clinch %s
 
 # at: Cheats > Moves page, name of a move
 # note: %s = the name of a move; "hold" = the button is held down, not tapped
 en: %s (hold)
-to:
+to: %s (mantener)
 
 # at: Cheats > Moves page
 # note: %d = a number of megabytes that goes up
 en: %d MB of the game's memory checked so far
-to:
+to: %d MB de la memoria del juego revisados hasta ahora
 
 # at: Cheats > Moves page, message on the page
 en: Looking for your career in the game
-to:
+to: Buscando tu carrera en el juego
 
 # at: Cheats > Moves page, message on the page
 en: UFC 6 is not running
-to:
+to: UFC 6 no se está ejecutando
 
 # at: Cheats > Moves page, message on the page
 en: Start the game and load your career. Then come back here.
-to:
+to: Inicia el juego y carga tu carrera. Luego vuelve aquí.
 
 # at: Cheats > Moves page, message on the page
 en: No career found in the game
-to:
+to: No se encontró ninguna carrera en el juego
 
 # at: Cheats > Moves page, message on the page
 en: Load your career and stay in the career menus, then try again.
-to:
+to: Carga tu carrera, quédate en los menús de la carrera y vuelve a intentarlo.
 
 # at: Cheats > Moves page, message on the page
 # at: Cheats > Moves page
 # at: Cheats > Moves page, button
 # note: Button
 en: Find again
-to:
+to: Buscar otra vez
 
 # at: Cheats > Moves page, message on the page
 en: Set the level of every move
-to:
+to: Define el nivel de cada movimiento
 
 # at: Cheats > Moves page, message on the page
 en: Load your career in the game, then press Find.
-to:
+to: Carga tu carrera en el juego y luego presiona "Buscar".
 
 # at: Cheats > Moves page, message on the page
 # note: Button: looks for the career in the game's memory
 en: Find
-to:
+to: Buscar
 
 # at: Cheats > Moves page
 # note: %d = how many moves this group has. Small text
 en: %d moves
-to:
+to: %d movimientos
 
 # at: Cheats > Moves page
 # note: %s = the name of the group (Strikes, Takedowns ...), %d = the level 0 to 5. Click to use
 en: Set all %s to %d
-to:
+to: %s: todo al nivel %d
 
 # at: Cheats > Moves page
 # note: The level of a move, 0 to 5
 en: Level
-to:
+to: Nivel
 
 # at: Cheats > Moves page
 # note: %d = the level 0 to 5. Button, about 20 letters
 en: Set all moves to %d
-to:
+to: Todo al nivel %d
 
 # at: Frame of the window (sidebar, top, bottom line)
 # note: Small line under the name, about 28 letters
 en: Launcher for UFC 6
-to:
+to: Launcher para UFC 6
 
 # at: Frame of the window (sidebar, top, bottom line)
 # note: Small title over the menu
 en: LAUNCHER
-to:
+to: =
 
 # at: Frame of the window (sidebar, top, bottom line)
 # note: The first page
@@ -1259,582 +1259,582 @@ to: Ajustes
 
 # at: Frame of the window (sidebar, top, bottom line)
 en: Cheats
-to:
+to: Trucos
 
 # at: Frame of the window (sidebar, top, bottom line)
 # note: The moves a fighter knows
 en: Moves
-to:
+to: Movimientos
 
 # at: Frame of the window (sidebar, top, bottom line)
 en: Updating...
-to:
+to: Actualizando...
 
 # at: Frame of the window (sidebar, top, bottom line)
 # note: %s = a version like v1.3.8. Button, about 24 letters
 en: Update to %s
-to:
+to: Actualizar a %s
 
 # at: Frame of the window (sidebar, top, bottom line)
 # note: For tests only
 en: read-only
-to:
+to: solo lectura
 
 # at: Frame of the window (sidebar, top, bottom line)
 # note: For tests only
 en: demo data
-to:
+to: datos de prueba
 
 # at: Frame of the window (sidebar, top, bottom line)
 # at: Frame of the window (sidebar, top, bottom line), button
 # note: Button: switches every cheat off
 en: All off
-to:
+to: Desactivar todo
 
 # at: Frame of the window (sidebar, top, bottom line)
 # note: %.6s = the version of the game, like 01.006. Badge at the top right, keep it short
 en: Connected  ·  game %.6s
-to:
+to: Conectado  ·  juego %.6s
 
 # at: Frame of the window (sidebar, top, bottom line)
 en: Connected
-to:
+to: Conectado
 
 # at: Frame of the window (sidebar, top, bottom line)
 en: No access  ·  run as administrator
-to:
+to: Sin acceso  ·  ejecuta como administrador
 
 # at: Frame of the window (sidebar, top, bottom line)
 en: Another game version
-to:
+to: Otra versión del juego
 
 # at: Frame of the window (sidebar, top, bottom line)
 en: Game not running
-to:
+to: Juego cerrado
 
 # at: Frame of the window (sidebar, top, bottom line)
 en: Test BLE runs x20_daemon --test-ble (buzzes the pad for 0.4 s, reads it over BLE, writes and restores its motor-strength setting; 30 s timeout). Pauses the daemon while testing.
-to:
+to: "Test BLE" ejecuta x20_daemon --test-ble (hace vibrar el control 0.4 s, lo lee por BLE, escribe y restaura su ajuste de fuerza de los motores; límite de 30 s). El daemon queda en pausa durante la prueba.
 
 # at: Frame of the window (sidebar, top, bottom line)
 en: Changes are saved immediately and apply at the next launch. Experimental settings have not been verified in-game.
-to:
+to: Los cambios se guardan al momento y se aplican la próxima vez que inicies el juego. Los ajustes experimentales no se han comprobado dentro del juego.
 
 # at: Frame of the window (sidebar, top, bottom line)
 en: Changes are saved at once and apply at the next start of the game.
-to:
+to: Los cambios se guardan al momento y se aplican la próxima vez que inicies el juego.
 
 # at: Frame of the window (sidebar, top, bottom line)
 en: A/B-tested engine switches stay locked on. Cheats attach automatically once UFC 6 starts.
-to:
+to: Las opciones del motor comprobadas con pruebas A/B quedan siempre activadas. Los trucos se conectan solos cuando se inicia UFC 6.
 
 # at: Frame of the window (sidebar, top, bottom line)
 en: Buttons as the game names them: X Y A B = Square Triangle Cross Circle, LB RB = L1 R1, LT RT = L2 R2. A ? marks a guessed name.
-to:
+to: Botones según los nombra el juego: X Y A B = Cuadrado Triángulo Cruz Círculo, LB RB = L1 R1, LT RT = L2 R2. Un ? indica un nombre supuesto.
 
 # at: Frame of the window (sidebar, top, bottom line)
 en: Move names could not be confirmed against this career: check a move's level in-game before trusting its name.
-to:
+to: No se pudieron confirmar los nombres de los movimientos con esta carrera: mira el nivel de un movimiento en el juego antes de confiar en su nombre.
 
 # at: Frame of the window (sidebar, top, bottom line)
 # note: the 1st number is on, the 2nd is how many there are
 en: UFC 6 is running. %d of %d cheats are active.
-to:
+to: UFC 6 se está ejecutando. Trucos activos: %d de %d.
 
 # at: Frame of the window (sidebar, top, bottom line)
 en: Start UFC 6: enabled cheats apply automatically.
-to:
+to: Inicia UFC 6: los trucos activados se aplican solos.
 
 # at: Windows file window
 en: Packed game (*.zar)
-to:
+to: Juego empaquetado (*.zar)
 
 # at: Windows file window
 en: Select UFC 6 Game File (.zar)
-to:
+to: Selecciona el archivo del juego UFC 6 (.zar)
 
 # at: Message box: update
 en: Close UFC 6 first, then click Update again.
-to:
+to: Primero cierra UFC 6 y luego haz clic otra vez en "Actualizar".
 
 # at: Message box: a new version is there
 # note: 1st %s = the new version, 2nd %s = the version the player has, %.1600s = what is new (always English), 3rd %s = "..." when that is cut
 # note: The buttons of the box are Yes, No and Cancel in the language of Windows: name them as Windows does in your language
 en: A new version is available: %s (you have %s).\n\nWhat's new:\n%.1600s%s\n\nUpdate now? About 100 MB. The launcher closes, copies the new files over this folder and opens again. Your settings, saves, shader cache and DLSS file stay.\n\nYes = update now     No = remind me next launch     Cancel = skip this version
-to:
+to: Hay una nueva versión disponible: %s (tienes la %s).\n\nNovedades:\n%.1600s%s\n\n¿Actualizar ahora? Son unos 100 MB. El launcher se cierra, copia los archivos nuevos sobre esta carpeta y se vuelve a abrir. Se conservan tus ajustes, tus partidas guardadas, la caché de shaders y el archivo de DLSS.\n\nSí = actualizar ahora     No = recordármelo la próxima vez     Cancelar = omitir esta versión
 
 # at: Title of the message box: a new version is there
 # note: %s = Womack Launcher. Title of the box
 en: %s update
-to:
+to: Actualización de %s
 
 # at: Message box: NVIDIA's files are missing
 # note: %s = nothing, or the next text (Yes = download now ...)
 en: NVIDIA frame generation needs NVIDIA's Streamline files, and they are not in the dlss folder yet.\n\nDownload them now? The launcher gets NVIDIA's package (about 280 MB) from NVIDIA's GitHub, checks it and puts the files in the dlss folder beside the launcher. They are NVIDIA's software, under NVIDIA's license.\n\nRTX 40 and 50 cards need nothing more. RTX 20 and 30 cards also need the MFG Unlocker (Settings > Graphics).%s
-to:
+to: La generación de fotogramas de NVIDIA necesita los archivos de Streamline de NVIDIA, y aún no están en la carpeta dlss.\n\n¿Descargarlos ahora? El launcher obtiene el paquete de NVIDIA (unos 280 MB) del GitHub de NVIDIA, lo comprueba y pone los archivos en la carpeta dlss que está junto al launcher. Son software de NVIDIA, bajo la licencia de NVIDIA.\n\nLas tarjetas RTX 40 y 50 no necesitan nada más. Las RTX 20 y 30 también necesitan MFG Unlocker (Ajustes > Gráficos).%s
 
 # at: Message box: NVIDIA's files are missing
 # note: The buttons Yes and No are in the language of Windows: name them as Windows does in your language
 en: \n\nYes = download now, then press PLAY again\nNo = start without frame generation
-to:
+to: \n\nSí = descargar ahora y luego presionar JUGAR otra vez\nNo = iniciar sin generación de fotogramas
 
 # at: Message box: NVIDIA's files are missing
 # note: %s = "DLSS" or "PS5 Pro + DLSS"
 en: %s needs NVIDIA's DLSS file (nvngx_dlss.dll), and it is not in the dlss folder yet.\n\nDownload it now? The launcher gets it (about 60 MB) from NVIDIA's GitHub and puts it in the dlss folder beside the launcher. It is NVIDIA's software, under NVIDIA's license.
-to:
+to: %s necesita el archivo de DLSS de NVIDIA (nvngx_dlss.dll), y aún no está en la carpeta dlss.\n\n¿Descargarlo ahora? El launcher lo obtiene (unos 60 MB) del GitHub de NVIDIA y lo pone en la carpeta dlss que está junto al launcher. Es software de NVIDIA, bajo la licencia de NVIDIA.
 
 # at: Message box: NVIDIA's files are still coming
 en: NVIDIA's files are still being downloaded. Press PLAY again when it is done.
-to:
+to: Los archivos de NVIDIA aún se están descargando. Presiona JUGAR otra vez cuando termine.
 
 # at: Message box at PLAY: the PC is too weak
 # note: %s = a list, one line for each part that is too weak
 en: This PC is too weak for UFC 6.\n\n%s\nExpect it to be unplayable: very low FPS, crashes, or it may not start at all. That is the hardware, so there is nothing we can do about it.\n\nTry it anyway?
-to:
+to: Tu PC no tiene la potencia necesaria para UFC 6.\n\n%s\nLo más probable es que no se pueda jugar: muy pocos FPS, cierres por errores, o puede que ni siquiera se inicie. Es por el hardware, así que no podemos hacer nada al respecto.\n\n¿Quieres intentarlo de todos modos?
 
 # at: Message box at PLAY: the PC is too weak
 # note: %s = a list, one line for each part that is too weak
 # note: "Auto for my PC" is the button in Settings > Graphics: the same words as there
 en: This PC is below what UFC 6 needs.\n\n%s\nExpect low FPS, stutter and maybe crashes, even on the lowest settings. "Auto for my PC" in Settings picks the best ones for it.\n\nStart the game?
-to:
+to: Tu PC está por debajo de lo que UFC 6 necesita.\n\n%s\nLo normal será tener pocos FPS, tirones y quizás cierres por errores, incluso con los ajustes más bajos. "Auto para mi PC", en Ajustes, elige los mejores para tu PC.\n\n¿Iniciar el juego?
 
 # at: Message box at PLAY after a crash
 # note: The buttons Yes and No are in the language of Windows: name them as Windows does in your language
 en: Your last game crashed.\n\nStart this one as a crash report run? The game then writes extra details, so "Report a problem" can show us exactly what went wrong.\n\nThis run only: about a third less FPS and Multi-thread rendering off. Your settings stay as they are.\n\nYes = crash report run\nNo = start normally
-to:
+to: Tu última partida se cerró por un error.\n\n¿Iniciar esta como ejecución de diagnóstico? El juego escribe entonces más detalles, y "Reportar un problema" puede mostrarnos exactamente qué falló.\n\nSolo en esta ejecución: alrededor de un tercio menos de FPS y "Renderizado multihilo" desactivado. Tus ajustes quedan como están.\n\nSí = ejecución de diagnóstico\nNo = iniciar normalmente
 
 # at: Message box
 en: Put the controller's buttons back to the default layout?
-to:
+to: ¿Volver a la configuración predeterminada de los botones del control?
 
 # at: Message box
 en: Put the keyboard and mouse back to the default layout?
-to:
+to: ¿Volver a la configuración predeterminada del teclado y el mouse?
 
 # at: Title of a Windows folder window
 en: Select Emulator Run Folder
-to:
+to: Selecciona la carpeta del emulador
 
 # at: Title of a Windows folder window
 en: Select UFC 6 Game Folder
-to:
+to: Selecciona la carpeta del juego UFC 6
 
 # at: Title of a Windows folder window
 en: Select DLSS Folder
-to:
+to: Selecciona la carpeta de DLSS
 
 # at: Title of a Windows folder window
 en: Select Optimized Shaders Folder
-to:
+to: Selecciona la carpeta de shaders optimizados
 
 # at: Title of a Windows folder window
 en: Select EasySMX X20 Suite Folder
-to:
+to: Selecciona la carpeta de EasySMX X20 Suite
 
 # at: Message box: Auto for my PC
 # note: in this order: name of the graphics card, its memory in MB, ", DLSS" or nothing, number of CPU threads, memory of the PC in GB, width and height of the screen
 # note: Keep the line breaks and the two spaces in front of the lines
 en: This PC:\n  %s, %d MB video memory%s\n  %d CPU threads, %d GB RAM, screen %dx%d\n\n
-to:
+to: Tu PC:\n  %s, %d MB de memoria de video%s\n  %d hilos de CPU, %d GB de RAM, pantalla %dx%d\n\n
 
 # at: Message box: Auto for my PC
 en: graphics card not found
-to:
+to: tarjeta gráfica no encontrada
 
 # at: Message box: Auto for my PC
 en: Your settings already match this PC.\n
-to:
+to: Tus ajustes ya son los adecuados para tu PC.\n
 
 # at: Message box: Auto for my PC
 # note: %d = how many settings would change
 en: \nApply these %d changes? Audio, controls, language and game options stay as they are.
-to:
+to: \n¿Aplicar estos cambios (%d)? El audio, los controles, el idioma y las opciones del juego quedan como están.
 
 # at: Title of the message box Auto for my PC
 en: Auto for my PC
-to:
+to: Auto para mi PC
 
 # at: Message box: Report a problem
 en: This saves a zip in the _Reports folder with:\n  - your PC: Windows version, CPU, RAM, graphics card and driver, screen\n  - your launcher settings and folders\n  - the log of your last game\n\nYour Windows user name, PC name and player name are taken out.\n\nThen the GitHub issue page opens in your browser: say what happened and drag the zip into it. (A free GitHub account is needed to post.)\n\nMake the report?
-to:
+to: Esto guarda un zip en la carpeta _Reports con:\n  - tu PC: versión de Windows, CPU, RAM, tarjeta gráfica y driver, pantalla\n  - los ajustes y las carpetas de tu launcher\n  - el registro de tu última partida\n\nSe quitan tu nombre de usuario de Windows, el nombre de tu PC y el nombre del jugador.\n\nLuego se abre en tu navegador la página de reportes de GitHub: cuenta qué pasó y arrastra el zip a ella. (Para publicar hace falta una cuenta gratuita de GitHub.)\n\n¿Crear el reporte?
 
 # at: Message box after a crash
 # note: the four %s = why it closed and what to try, each with an empty line behind it, or nothing. Keep them together
 # note: The buttons Yes and No are in the language of Windows: name them as Windows does in your language
 en: UFC 6 crashed.\n\n%s%s%s%sSend us a report? The launcher collects everything we need by itself (your user name and PC name are taken out) and opens the GitHub page to post it. You can also send it to the Dynasty Team Discord server.\n\nYes = Report a problem\nNo = not now (the button stays on the Home page)
-to:
+to: UFC 6 se cerró por un error.\n\n%s%s%s%s¿Nos envías un reporte? El launcher reúne por su cuenta todo lo que necesitamos (se quitan tu nombre de usuario y el nombre de tu PC) y abre la página de GitHub para publicarlo. También puedes enviarlo al servidor de Discord de Dynasty Team.\n\nSí = Reportar un problema\nNo = ahora no (el botón sigue en la página Inicio)
 
 # at: Message box
 en: The downloaded update is not the file that GitHub lists (its checksum is different), so it was deleted and nothing was changed. Try again later. If it happens again, please report it on github.com/Womack1127/KytyPS5-UFC6.
-to:
+to: La actualización descargada no es el archivo que aparece en GitHub (su suma de comprobación es diferente), así que se eliminó y no se cambió nada. Inténtalo más tarde. Si vuelve a pasar, por favor, repórtalo en github.com/Womack1127/KytyPS5-UFC6.
 
 # at: Message box
 en: GitHub lists no checksum for this update, so the launcher cannot check it and changed nothing. You can get it from github.com/Womack1127/KytyPS5-UFC6/releases instead.
-to:
+to: GitHub no indica una suma de comprobación para esta actualización, así que el launcher no puede comprobarla y no cambió nada. Puedes obtenerla en github.com/Womack1127/KytyPS5-UFC6/releases.
 
 # at: Message box
 en: The update could not be downloaded or unpacked. You can get it from github.com/Womack1127/KytyPS5-UFC6/releases instead.
-to:
+to: No se pudo descargar o extraer la actualización. Puedes obtenerla en github.com/Womack1127/KytyPS5-UFC6/releases.
 
 # at: Message box
 en: NVIDIA's frame generation files are in the dlss folder. Ready to play.
-to:
+to: Los archivos de generación de fotogramas de NVIDIA están en la carpeta dlss. Todo listo para jugar.
 
 # at: Message box
 en: NVIDIA's DLSS file is in the dlss folder. Ready to play.
-to:
+to: El archivo de DLSS de NVIDIA está en la carpeta dlss. Todo listo para jugar.
 
 # at: Message box: NVIDIA's files could not be fetched, the reason
 en: The download is not NVIDIA's package: it is damaged, or NVIDIA changed it.
-to:
+to: Lo descargado no es el paquete de NVIDIA: está dañado o NVIDIA lo cambió.
 
 # at: Message box: NVIDIA's files could not be fetched, the reason
 en: Windows could not unpack NVIDIA's package.
-to:
+to: Windows no pudo extraer el paquete de NVIDIA.
 
 # at: Message box: NVIDIA's files could not be fetched, the reason
 en: A file in NVIDIA's package is missing or not as expected.
-to:
+to: Un archivo del paquete de NVIDIA falta o no es como se esperaba.
 
 # at: Message box: NVIDIA's files could not be fetched, the reason
 en: Could not write into the dlss folder beside the launcher. Put the launcher in a folder you can write to (not Program Files).
-to:
+to: No se pudo escribir en la carpeta dlss que está junto al launcher. Pon el launcher en una carpeta donde puedas escribir (no en Archivos de programa).
 
 # at: Message box: NVIDIA's files could not be fetched, the reason
 en: Could not download NVIDIA's Streamline package. Check your internet connection.
-to:
+to: No se pudo descargar el paquete Streamline de NVIDIA. Revisa tu conexión a internet.
 
 # at: Message box
 # note: %s = why it did not work, a whole sentence
 en: %s\n\nYou can try again, or get the package yourself from github.com/NVIDIA-RTX/Streamline/releases (version 2.14.16) and copy the sl.*.dll files and nvngx_dlssg.dll from its bin\\x64 folder into the dlss folder.
-to:
+to: %s\n\nPuedes intentarlo otra vez u obtener tú mismo el paquete en github.com/NVIDIA-RTX/Streamline/releases (versión 2.14.16) y copiar los archivos sl.*.dll y nvngx_dlssg.dll de su carpeta bin\\x64 a la carpeta dlss.
 
 # at: Message box
 en: Could not download nvngx_dlss.dll from NVIDIA.\n\nCheck your internet connection and try again, or get it from github.com/NVIDIA/DLSS (lib\\Windows_x86_64\\rel) and choose its folder with Browse...
-to:
+to: No se pudo descargar nvngx_dlss.dll de NVIDIA.\n\nRevisa tu conexión a internet e inténtalo otra vez, u obtén el archivo en github.com/NVIDIA/DLSS (lib\\Windows_x86_64\\rel) y elige su carpeta con "Examinar...".
 
 # at: Name of a graphics preset (button)
 # note: Preset: low quality, runs best
 en: Low
-to:
+to: Bajo
 
 # at: Name of a graphics preset (button)
 # note: Preset: medium quality
 en: Medium
-to:
+to: Medio
 
 # at: Name of a graphics preset (button)
 # note: Preset: high quality
 en: High
-to:
+to: Alto
 
 # at: Name of a graphics preset (button)
 # note: Preset: the best quality
 en: Ultra
-to:
+to: =
 
 # at: Name of a graphics preset (button)
 # note: Preset: the player's own mix
 en: Custom
-to:
+to: Personalizado
 
 # at: Settings > Game > Console language, a language of the game. Keep the number
 en: Japanese (0)
-to:
+to: Japonés (0)
 
 # at: Settings > Game > Console language, a language of the game. Keep the number
 en: English - US (1)
-to:
+to: Inglés - EE. UU. (1)
 
 # at: Settings > Game > Console language, a language of the game. Keep the number
 en: French (2)
-to:
+to: Francés (2)
 
 # at: Settings > Game > Console language, a language of the game. Keep the number
 en: Spanish - Spain (3)
-to:
+to: Español - España (3)
 
 # at: Settings > Game > Console language, a language of the game. Keep the number
 en: German (4)
-to:
+to: Alemán (4)
 
 # at: Settings > Game > Console language, a language of the game. Keep the number
 en: Italian (5)
-to:
+to: Italiano (5)
 
 # at: Settings > Game > Console language, a language of the game. Keep the number
 en: Dutch (6)
-to:
+to: Neerlandés (6)
 
 # at: Settings > Game > Console language, a language of the game. Keep the number
 en: Portuguese - PT (7)
-to:
+to: Portugués - Portugal (7)
 
 # at: Settings > Game > Console language, a language of the game. Keep the number
 en: Russian (8)
-to:
+to: Ruso (8)
 
 # at: Settings > Game > Console language, a language of the game. Keep the number
 en: Korean (9)
-to:
+to: Coreano (9)
 
 # at: Settings > Game > Console language, a language of the game. Keep the number
 en: Chinese - Trad (10)
-to:
+to: Chino - trad. (10)
 
 # at: Settings > Game > Console language, a language of the game. Keep the number
 en: Chinese - Simp (11)
-to:
+to: Chino - simpl. (11)
 
 # at: Settings > Game > Console language, a language of the game. Keep the number
 en: Finnish (12)
-to:
+to: Finés (12)
 
 # at: Settings > Game > Console language, a language of the game. Keep the number
 en: Swedish (13)
-to:
+to: Sueco (13)
 
 # at: Settings > Game > Console language, a language of the game. Keep the number
 en: Danish (14)
-to:
+to: Danés (14)
 
 # at: Settings > Game > Console language, a language of the game. Keep the number
 en: Norwegian (15)
-to:
+to: Noruego (15)
 
 # at: Settings > Game > Console language, a language of the game. Keep the number
 en: Polish (16)
-to:
+to: Polaco (16)
 
 # at: Settings > Game > Console language, a language of the game. Keep the number
 en: Portuguese - BR (17)
-to:
+to: Portugués - Brasil (17)
 
 # at: Settings > Game > Console language, a language of the game. Keep the number
 en: English - UK (18)
-to:
+to: Inglés - Reino Unido (18)
 
 # at: Settings > Game > Console language, a language of the game. Keep the number
 en: Turkish (19)
-to:
+to: Turco (19)
 
 # at: Settings > Game > Console language, a language of the game. Keep the number
 en: Spanish - LatAm (20)
-to:
+to: Español - Latinoamérica (20)
 
 # at: Settings > Game > Console language, a language of the game. Keep the number
 en: Arabic (21)
-to:
+to: Árabe (21)
 
 # at: Settings > Game > Console language, a language of the game. Keep the number
 en: French - Canada (22)
-to:
+to: Francés - Canadá (22)
 
 # at: Settings > Game > Console language, a language of the game. Keep the number
 en: Czech (23)
-to:
+to: Checo (23)
 
 # at: Settings > Game > Console language, a language of the game. Keep the number
 en: Hungarian (24)
-to:
+to: Húngaro (24)
 
 # at: Settings > Game > Console language, a language of the game. Keep the number
 en: Greek (25)
-to:
+to: Griego (25)
 
 # at: Settings > Game > Console language, a language of the game. Keep the number
 en: Romanian (26)
-to:
+to: Rumano (26)
 
 # at: Settings > Game > Console language, a language of the game. Keep the number
 en: Thai (27)
-to:
+to: Tailandés (27)
 
 # at: Settings > Game > Console language, a language of the game. Keep the number
 en: Vietnamese (28)
-to:
+to: Vietnamita (28)
 
 # at: Settings > Game > Console language, a language of the game. Keep the number
 en: Indonesian (29)
-to:
+to: Indonesio (29)
 
 # at: Message box at PLAY, one line of the list of weak parts
 # note: %s = the name of the graphics card, or the text "only built-in graphics found"
 en: "  Graphics: %s. The game needs a real graphics card with 8 GB or more.\n"
-to:
+to: "  Gráficos: %s. El juego necesita una tarjeta gráfica dedicada con 8 GB o más.\n"
 
 # at: Message box at PLAY, one line of the list of weak parts
 en: only built-in graphics found
-to:
+to: solo se encontraron gráficos integrados
 
 # at: Message box at PLAY, one line of the list of weak parts
 # note: %s = the name of the graphics card, %d = its memory
 en: "  Graphics: %s with %d GB of video memory. 8 GB or more is recommended.\n"
-to:
+to: "  Gráficos: %s con %d GB de memoria de video. Se recomiendan 8 GB o más.\n"
 
 # at: Message box at PLAY, one line of the list of weak parts
 # note: %d = the memory of the PC
 en: "  Memory: %d GB of RAM. 16 GB or more is recommended.\n"
-to:
+to: "  Memoria: %d GB de RAM. Se recomiendan 16 GB o más.\n"
 
 # at: Message box at PLAY, one line of the list of weak parts
 # note: %d = the number of threads
 en: "  Processor: %d threads. 8 or more is recommended.\n"
-to:
+to: "  Procesador: %d hilos. Se recomiendan 8 o más.\n"
 
 # at: Settings > Advanced (badge beside a folder) and Home page (red box)
 en: Folder not found
-to:
+to: Carpeta no encontrada
 
 # at: Settings > Advanced (badge beside a folder) and Home page (red box)
 # note: %s = a file name
 en: Missing %s
-to:
+to: Falta %s
 
 # at: Settings > Advanced (badge beside a folder) and Home page (red box)
 en: Missing portheon-patch.json
-to:
+to: Falta portheon-patch.json
 
 # at: Settings > Advanced (badge beside a folder) and Home page (red box)
 # note: %s = a file name
 en: Ready (%s)
-to:
+to: Listo (%s)
 
 # at: Settings > Advanced (badge beside a folder) and Home page (red box)
 en: Not chosen yet
-to:
+to: Aún sin elegir
 
 # at: Settings > Advanced (badge beside a folder) and Home page (red box)
 en: Ready (.zar file, experimental)
-to:
+to: Listo (archivo .zar, experimental)
 
 # at: Settings > Advanced (badge beside a folder) and Home page (red box)
 en: Not a .zar game file
-to:
+to: No es un archivo de juego .zar
 
 # at: Settings > Advanced (badge beside a folder) and Home page (red box)
 en: Game file not found
-to:
+to: Archivo del juego no encontrado
 
 # at: Settings > Advanced (badge beside a folder) and Home page (red box)
 en: Game folder not found
-to:
+to: Carpeta del juego no encontrada
 
 # at: Settings > Advanced (badge beside a folder) and Home page (red box)
 en: No eboot.bin in this folder
-to:
+to: No hay eboot.bin en esta carpeta
 
 # at: Settings > Advanced (badge beside a folder) and Home page (red box)
 # note: %s = the number of the game on the PlayStation Store. Used inside "This is %s, not UFC 6" and "The folder you chose is %s."
 en: another game (%s)
-to:
+to: otro juego (%s)
 
 # at: Settings > Advanced (badge beside a folder) and Home page (red box)
 # note: %s = "UFC 5" or "another game (...)"
 en: This is %s, not UFC 6
-to:
+to: Esto es %s, no UFC 6
 
 # at: Settings > Advanced (badge beside a folder) and Home page (red box)
 en: Folder found
-to:
+to: Carpeta encontrada
 
 # at: Settings > Advanced (badge beside a folder) and Home page (red box)
 en: eboot.bin found, but it does not look like UFC 6
-to:
+to: eboot.bin encontrado, pero no parece ser de UFC 6
 
 # at: Settings > Advanced (badge beside a folder) and Home page (red box)
 en: No AMD FSR files in the fsr folder
-to:
+to: No hay archivos de AMD FSR en la carpeta fsr
 
 # at: Settings > Advanced (badge beside a folder) and Home page (red box)
 en: No nvngx_dlss.dll in this folder
-to:
+to: No hay nvngx_dlss.dll en esta carpeta
 
 # at: Settings > Advanced (badge beside a folder) and Home page (red box)
 en: Missing (required for DLSS)
-to:
+to: Falta (necesario para DLSS)
 
 # at: Settings > Advanced (badge beside a folder) and Home page (red box)
 en: Missing (required for PS5 Pro + DLSS)
-to:
+to: Falta (necesario para PS5 Pro + DLSS)
 
 # at: Settings > Advanced (badge beside a folder) and Home page (red box)
 en: Missing (required for Optimized shaders)
-to:
+to: Falta (necesaria para Shaders optimizados)
 
 # at: Settings > Advanced (badge beside a folder) and Home page (red box)
 # note: %s = what is missing, for example "Missing kyty_emulator.exe"
 en: Launcher files are incomplete (%s). Extract the whole zip again into one folder.
-to:
+to: Los archivos del launcher están incompletos (%s). Extrae otra vez el zip completo en una sola carpeta.
 
 # at: Settings > Advanced (badge beside a folder) and Home page (red box)
 # note: %s = "UFC 5" or "another game (...)"
 en: The folder you chose is %s. Choose your UFC 6 folder (the one with eboot.bin).
-to:
+to: La carpeta que elegiste es de %s. Elige tu carpeta de UFC 6 (la que contiene eboot.bin).
 
 # at: Settings > Advanced (badge beside a folder) and Home page (red box)
 en: That .zar file is missing or is not a game archive. Choose your UFC 6 folder or .zar file again.
-to:
+to: Ese archivo .zar no existe o no es un archivo de juego. Elige otra vez tu carpeta de UFC 6 o tu archivo .zar.
 
 # at: Settings > Advanced (badge beside a folder) and Home page (red box)
 en: That folder has no eboot.bin. Choose your UFC 6 folder (the one with eboot.bin).
-to:
+to: En esa carpeta no hay eboot.bin. Elige tu carpeta de UFC 6 (la que contiene eboot.bin).
 
 # at: Settings > Advanced (badge beside a folder) and Home page (red box)
 en: Choose your UFC 6 game folder (the one with eboot.bin) to play.
-to:
+to: Para jugar, elige la carpeta de tu juego UFC 6 (la que contiene eboot.bin).
 
 # at: Settings > Advanced (badge beside a folder) and Home page (red box)
 en: FSR needs AMD's files in the fsr folder beside the launcher. Extract the zip again or turn Upscaling off.
-to:
+to: FSR necesita los archivos de AMD en la carpeta fsr que está junto al launcher. Extrae otra vez el zip o desactiva el reescalado.
 
 # at: Settings > Advanced (badge beside a folder) and Home page (red box)
 en: DLSS needs nvngx_dlss.dll in the dlss folder beside the launcher. Add it or turn Upscaling off.
-to:
+to: DLSS necesita nvngx_dlss.dll en la carpeta dlss que está junto al launcher. Agrégalo o desactiva el reescalado.
 
 # at: Settings > Advanced (badge beside a folder) and Home page (red box)
 en: PS5 Pro + FSR needs AMD's FSR files in the fsr folder beside the launcher. Extract the zip again or turn off PS5 Pro.
-to:
+to: PS5 Pro + FSR necesita los archivos de FSR de AMD en la carpeta fsr que está junto al launcher. Extrae otra vez el zip o desactiva PS5 Pro.
 
 # at: Settings > Advanced (badge beside a folder) and Home page (red box)
 en: PS5 Pro + DLSS needs nvngx_dlss.dll in the dlss folder beside the launcher. Add it or turn off PS5 Pro.
-to:
+to: PS5 Pro + DLSS necesita nvngx_dlss.dll en la carpeta dlss que está junto al launcher. Agrégalo o desactiva PS5 Pro.
 
 # at: Settings > Advanced (badge beside a folder) and Home page (red box)
 en: The shaders folder beside the launcher is missing. Extract the zip again or turn off Optimized shaders.
-to:
+to: Falta la carpeta shaders que va junto al launcher. Extrae otra vez el zip o desactiva "Shaders optimizados".
 
 # at: Home page, the line under UFC 6
 # note: No frame-rate cap
 en: Uncapped
-to:
+to: FPS sin límite
 
 # at: Home page, the line under UFC 6
 # note: 1st %s = DLSS or FSR, 2nd %s = the Upscaler quality (translated), 3rd %s = 1080p and so on. Base PS5 = the picture of the normal PS5, not of the PS5 Pro
 en: Base PS5 · %s %s · %s
-to:
+to: PS5 base · %s %s · %s
 
 # at: Home page, the line under UFC 6
 # note: 1st %s = DLSS or FSR, 2nd %s = the Upscaler quality (translated), 3rd %s = 1080p and so on
 en: %s %s · %s · without PS5 Pro if possible
-to:
+to: %s %s · %s · sin PS5 Pro si es posible
 
 # at: Home page, the line under UFC 6
 # note: 1st %s = the size of the picture (1440p), 2nd %s = the size the 3D is drawn in
 en: %s native · %s 3D
-to:
+to: %s nativo · 3D a %s
 
 # at: Controls page, title of a group
 en: Face buttons
-to:
+to: Botones de acción
 
 # at: Controls page, title of a group
 en: Shoulders and triggers
-to:
+to: Botones superiores y gatillos
 
 # at: Controls page, title of a group
 en: D-pad
-to:
+to: Cruceta
 
 # at: Controls page, title of a group
 en: Left stick
@@ -1842,1057 +1842,1057 @@ to: Stick izquierdo
 
 # at: Controls page, title of a group
 en: Right stick
-to:
+to: Stick derecho
 
 # at: Controls page, title of a group
 en: Other
-to:
+to: Otros
 
 # at: Controls page, a button of the PS5 controller
 # note: The PS5 button
 en: Cross
-to:
+to: Cruz
 
 # at: Controls page, a button of the PS5 controller
 # note: The PS5 button
 en: Circle
-to:
+to: Círculo
 
 # at: Controls page, a button of the PS5 controller
 # note: The PS5 button
 en: Square
-to:
+to: Cuadrado
 
 # at: Controls page, a button of the PS5 controller
 # note: The PS5 button
 en: Triangle
-to:
+to: Triángulo
 
 # at: Controls page, a button of the PS5 controller
 # note: A direction of a stick or of the D-pad
 en: Up
-to:
+to: Arriba
 
 # at: Controls page, a button of the PS5 controller
 # note: A direction
 en: Down
-to:
+to: Abajo
 
 # at: Controls page, a button of the PS5 controller
 # note: A direction
 en: Left
-to:
+to: Izquierda
 
 # at: Controls page, a button of the PS5 controller
 # note: A direction
 en: Right
-to:
+to: Derecha
 
 # at: Controls page, a button of the PS5 controller
 en: L3 (left stick click)
-to:
+to: L3 (clic del stick izquierdo)
 
 # at: Controls page, a button of the PS5 controller
 en: R3 (right stick click)
-to:
+to: R3 (clic del stick derecho)
 
 # at: Controls page, a button of the PS5 controller
 # note: The PS5 button, printed so on the controller
 en: Options
-to:
+to: =
 
 # at: Controls page, a button of the PS5 controller
 en: Touchpad
-to:
+to: Panel táctil
 
 # at: Controls page, a button of the PS5 controller
 en: Touchpad, right half
-to:
+to: Panel táctil, mitad derecha
 
 # at: Controls page, a button of the player's controller
 en: A  /  Cross   (bottom button)
-to:
+to: A  /  Cruz   (botón de abajo)
 
 # at: Controls page, a button of the player's controller
 en: A / Cross
-to:
+to: A / Cruz
 
 # at: Controls page, a button of the player's controller
 en: B  /  Circle   (right button)
-to:
+to: B  /  Círculo   (botón derecho)
 
 # at: Controls page, a button of the player's controller
 en: B / Circle
-to:
+to: B / Círculo
 
 # at: Controls page, a button of the player's controller
 en: X  /  Square   (left button)
-to:
+to: X  /  Cuadrado   (botón izquierdo)
 
 # at: Controls page, a button of the player's controller
 en: X / Square
-to:
+to: X / Cuadrado
 
 # at: Controls page, a button of the player's controller
 en: Y  /  Triangle   (top button)
-to:
+to: Y  /  Triángulo   (botón de arriba)
 
 # at: Controls page, a button of the player's controller
 en: Y / Triangle
-to:
+to: Y / Triángulo
 
 # at: Controls page, a button of the player's controller
 en: D-pad up
-to:
+to: Cruceta arriba
 
 # at: Controls page, a button of the player's controller
 en: D-pad down
-to:
+to: Cruceta abajo
 
 # at: Controls page, a button of the player's controller
 en: D-pad left
-to:
+to: Cruceta izq.
 
 # at: Controls page, a button of the player's controller
 en: D-pad right
-to:
+to: Cruceta der.
 
 # at: Controls page, a button of the player's controller
 en: Left stick click
-to:
+to: Clic stick izq.
 
 # at: Controls page, a button of the player's controller
 en: Right stick click
-to:
+to: Clic stick der.
 
 # at: Controls page, a button of the player's controller
 en: Start  /  Menu  /  Options
-to:
+to: =
 
 # at: Controls page, a button of the player's controller
 en: Start / Options
-to:
+to: =
 
 # at: Controls page, a button of the player's controller
 en: Back  /  View  /  Create
-to:
+to: =
 
 # at: Controls page, a button of the player's controller
 en: Back / Create
-to:
+to: =
 
 # at: Controls page, a button of the player's controller
 en: Paddle, upper right
-to:
+to: Paleta superior derecha
 
 # at: Controls page, a button of the player's controller
 en: Paddle upper right
-to:
+to: Paleta sup. der.
 
 # at: Controls page, a button of the player's controller
 en: Paddle, upper left
-to:
+to: Paleta superior izquierda
 
 # at: Controls page, a button of the player's controller
 en: Paddle upper left
-to:
+to: Paleta sup. izq.
 
 # at: Controls page, a button of the player's controller
 en: Paddle, lower right
-to:
+to: Paleta inferior derecha
 
 # at: Controls page, a button of the player's controller
 en: Paddle lower right
-to:
+to: Paleta inf. der.
 
 # at: Controls page, a button of the player's controller
 en: Paddle, lower left
-to:
+to: Paleta inferior izquierda
 
 # at: Controls page, a button of the player's controller
 en: Paddle lower left
-to:
+to: Paleta inf. izq.
 
 # at: Controls page, a button of the player's controller
 en: Extra button (mic or capture)
-to:
+to: Botón extra (micrófono o captura)
 
 # at: Controls page, a button of the player's controller
 en: Extra button
-to:
+to: Botón extra
 
 # at: Controls page, mouse speed (button)
 en: Slowest
-to:
+to: Muy lenta
 
 # at: Controls page, mouse speed (button)
 en: Slow
-to:
+to: Lenta
 
 # at: Controls page, mouse speed (button)
 en: Normal
-to:
+to: =
 
 # at: Controls page, mouse speed (button)
 en: Fast
-to:
+to: Rápida
 
 # at: Controls page, mouse speed (button)
 en: Fastest
-to:
+to: Muy rápida
 
 # at: Controls page, name of a key
 en: Arrow up
-to:
+to: Flecha arriba
 
 # at: Controls page, name of a key
 en: Arrow down
-to:
+to: Flecha abajo
 
 # at: Controls page, name of a key
 en: Arrow left
-to:
+to: Flecha izquierda
 
 # at: Controls page, name of a key
 en: Arrow right
-to:
+to: Flecha derecha
 
 # at: Controls page, name of a key
 en: Left click
-to:
+to: Clic izquierdo
 
 # at: Controls page, name of a key
 en: Right click
-to:
+to: Clic derecho
 
 # at: Controls page, name of a key
 en: Middle click
-to:
+to: Clic central
 
 # at: Controls page, name of a key
 en: Mouse back
-to:
+to: Mouse: atrás
 
 # at: Controls page, name of a key
 en: Mouse forward
-to:
+to: Mouse: adelante
 
 # at: Controls page, name of a key
 # note: The space bar
 en: Space
-to:
+to: Espacio
 
 # at: Controls page, name of a key
 # note: a key of the number pad, %s = 7, +, Enter and so on
 en: Num %s
-to:
+to: =
 
 # at: Home page, small line in the big picture
 en: Last start: PS5 Pro mode kept, this game's code was not recognised.
-to:
+to: Último inicio: se mantuvo el modo PS5 Pro, no se reconoció el código de este juego.
 
 # at: Home page, small line in the big picture
 en: Last start: FSR on base PS5.
-to:
+to: Último inicio: FSR en PS5 base.
 
 # at: Home page, small line in the big picture
 en: Last start: DLSS on base PS5.
-to:
+to: Último inicio: DLSS en PS5 base.
 
 # at: Home page, message after PLAY
 en: The game is already running.
-to:
+to: El juego ya se está ejecutando.
 
 # at: Home page, message after PLAY
 en: This CPU does not support AVX2, which the emulator needs (Intel Haswell / AMD Ryzen or newer).
-to:
+to: Esta CPU no es compatible con AVX2, que el emulador necesita (Intel Haswell / AMD Ryzen o más nueva).
 
 # at: Home page, message after PLAY
 # note: %.1f = a number like 9.5
 # note: The names of the Windows settings are what Windows calls them in your language
 en: Only %.1f GB of memory is left for programs (RAM + paging file); the game needs about 14 GB. Set a custom paging file of at least 16384 MB (Advanced system settings > Performance > Virtual memory; System managed is often too small) and restart Windows, or click PLAY again to try anyway.
-to:
+to: Solo quedan %.1f GB de memoria para los programas (RAM + archivo de paginación); el juego necesita unos 14 GB. Define un archivo de paginación personalizado de al menos 16384 MB (Configuración avanzada del sistema > Rendimiento > Memoria virtual; el tamaño administrado por el sistema suele ser demasiado pequeño) y reinicia Windows, o haz clic otra vez en JUGAR para intentarlo de todos modos.
 
 # at: Home page, message after PLAY
 # note: %s = a file
 en: Could not read the patch file %s
-to:
+to: No se pudo leer el archivo de parches %s
 
 # at: Home page, message after PLAY
 # note: %s = a file
 en: Could not write %s
-to:
+to: No se pudo escribir %s
 
 # at: Home page, message after PLAY
 # note: %s = a file
 en: Could not create the log %s
-to:
+to: No se pudo crear el registro %s
 
 # at: Home page, message after PLAY
 # note: %s = a file, %lu = the error number of Windows
 en: Could not start %s (error %lu).
-to:
+to: No se pudo iniciar %s (error %lu).
 
 # at: Home page, message after PLAY
 # note: in this order: file name, number of patches, " and FSR ..." or nothing, the time as a number, ". Crash report run ..." or nothing
 en: Started %s with %d patches%s. Log: _Logs\\%s_play.log%s
-to:
+to: Se inició %s con %d parches%s. Registro: _Logs\\%s_play.log%s
 
 # at: Home page, message after PLAY
 # note: Goes into "Started %s with %d patches%s": begins with a space
 en: " and FSR (this graphics card cannot run DLSS)"
-to:
+to: " y FSR (esta tarjeta gráfica no puede usar DLSS)"
 
 # at: Home page, message after PLAY
 # note: Goes to the end of "Started %s with ...": begins with a full stop
 en: . Crash report run (this run only): slower, Multi-thread rendering off; your settings are unchanged
-to:
+to: . Ejecución de diagnóstico (solo esta vez): más lenta y con "Renderizado multihilo" desactivado; tus ajustes no cambian
 
 # at: After a crash: why the game closed
 en: Windows could not load one of the game's files, so it never started. An antivirus may have removed or blocked one (version.dll, winmm.dll). Extract the zip again into a new folder and allow that folder in your antivirus.
-to:
+to: Windows no pudo cargar uno de los archivos del juego, así que no llegó a iniciarse. Es posible que un antivirus haya eliminado o bloqueado alguno (version.dll, winmm.dll). Extrae otra vez el zip en una carpeta nueva y permite esa carpeta en tu antivirus.
 
 # at: After a crash: why the game closed
 # note: %s = English text of the engine: the card and what it lacks
 en: This graphics card cannot run the game (%s). Update its driver first. If that does not help, the game needs a newer card.
-to:
+to: Esta tarjeta gráfica no puede ejecutar el juego (%s). Primero actualiza su driver. Si eso no ayuda, el juego necesita una tarjeta más nueva.
 
 # at: After a crash: why the game closed
 # note: Goes into "This graphics card cannot run the game (%s)"
 en: it lacks something the game needs
-to:
+to: le falta algo que el juego necesita
 
 # at: After a crash: why the game closed
 en: Windows has no working Vulkan driver. Install the newest driver of your graphics card, then restart Windows.
-to:
+to: Windows no tiene un driver de Vulkan que funcione. Instala el driver más nuevo de tu tarjeta gráfica y luego reinicia Windows.
 
 # at: After a crash: why the game closed
 en: The PC's memory was full. Close other programs and browsers, then start the game again.
-to:
+to: La memoria de tu PC estaba llena. Cierra otros programas y navegadores, y luego inicia el juego otra vez.
 
 # at: After a crash: why the game closed
 en: The memory was full. Close other games and browsers, or choose a lower quality or resolution.
-to:
+to: La memoria estaba llena. Cierra otros juegos y navegadores, o elige una calidad o resolución más baja.
 
 # at: After a crash: why the game closed
 en: The graphics card's memory was full. Choose a lower quality or resolution, and close other games and browsers.
-to:
+to: La memoria de la tarjeta gráfica estaba llena. Elige una calidad o resolución más baja, y cierra otros juegos y navegadores.
 
 # at: After a crash: why the game closed
 en: The graphics driver stopped answering. Update the driver and undo any overclock. If it keeps happening, please report it.
-to:
+to: El driver gráfico dejó de responder. Actualiza el driver y quita cualquier overclock. Si sigue pasando, por favor, repórtalo.
 
 # at: After a crash: why the game closed
 en: This .zar file has no eboot.bin at its top. Pack the game's own folder (the one with eboot.bin), not a folder around it, or choose the game folder instead.
-to:
+to: Este archivo .zar no tiene eboot.bin en su nivel principal. Empaqueta la carpeta del propio juego (la que contiene eboot.bin), no una carpeta que la contenga, o elige en su lugar la carpeta del juego.
 
 # at: After a crash: why the game closed
 en: A cheat or patch does not fit your game version. Turn the cheats off and start again.
-to:
+to: Un truco o parche no es compatible con la versión de tu juego. Desactiva los trucos e inicia el juego otra vez.
 
 # at: After a crash: why the game closed
 # note: 1st %s = "NVIDIA's DLSS" or "AMD's FSR", 2nd %s = "FSR or Off" or "Off" (choices of the setting Upscaling)
 en: The game closed while %s started. Turn Upscaler without PS5 Pro mode off under Settings > Graphics. If it closes again, choose %s under Upscaling. Please report it with the log.
-to:
+to: El juego se cerró mientras se iniciaba %s. Desactiva "Reescalado sin modo PS5 Pro" en Ajustes > Gráficos. Si se cierra otra vez, elige %s en Reescalado. Por favor, repórtalo con el registro.
 
 # at: After a crash: why the game closed
 # note: Goes into "The game closed while %s started"
 en: NVIDIA's DLSS
-to:
+to: DLSS de NVIDIA
 
 # at: After a crash: why the game closed
 # note: Goes into "The game closed while %s started"
 en: AMD's FSR
-to:
+to: FSR de AMD
 
 # at: After a crash: why the game closed
 # note: Goes into "choose %s under Upscaling": Off is the choice of that setting, the same word
 en: FSR or Off
-to:
+to: FSR o Desactivado
 
 # at: After a crash: why the game closed
 # note: 1st %s = "NVIDIA's DLSS" or "AMD's FSR", 2nd %s = "FSR or Off" or "Off" (choices of the setting Upscaling)
 en: The game closed while %s started. Choose %s under Settings > Graphics > Upscaling. Please report it with the log.
-to:
+to: El juego se cerró mientras se iniciaba %s. Elige %s en Ajustes > Gráficos > Reescalado. Por favor, repórtalo con el registro.
 
 # at: After a crash: why the game closed
 en: The game closed while NVIDIA's DLSS started. Choose PS5 Pro + FSR or Off under Settings > Graphics. Please report it with the log.
-to:
+to: El juego se cerró mientras se iniciaba DLSS de NVIDIA. Elige PS5 Pro + FSR o Desactivado en Ajustes > Gráficos. Por favor, repórtalo con el registro.
 
 # at: After a crash: why the game closed
 en: The game closed while AMD's FSR started. Turn PS5 Pro mode off under Settings > Graphics. Please report it with the log.
-to:
+to: El juego se cerró mientras se iniciaba FSR de AMD. Desactiva el modo PS5 Pro en Ajustes > Gráficos. Por favor, repórtalo con el registro.
 
 # at: After a crash: why the game closed
 en: The game closed while frame generation started. Turn Frame generation off under Settings > Graphics. Please report it with the log.
-to:
+to: El juego se cerró mientras se iniciaba la generación de fotogramas. Desactiva "Generación de fotogramas" en Ajustes > Gráficos. Por favor, repórtalo con el registro.
 
 # at: After a crash: why the game closed
 en: The game closed while NVIDIA's Streamline started. Turn Frame generation off under Settings > Graphics (and take KYTY_REFLEX=1 out of launcher-env.txt if you added it). Please report it with the log.
-to:
+to: El juego se cerró mientras se iniciaba Streamline de NVIDIA. Desactiva "Generación de fotogramas" en Ajustes > Gráficos (y quita KYTY_REFLEX=1 de launcher-env.txt si lo agregaste). Por favor, repórtalo con el registro.
 
 # at: After a crash: why the game closed
 en: Multi-thread rendering got stuck. Please report it with the log, and turn Multi-thread rendering off under Settings until then.
-to:
+to: El renderizado multihilo se quedó atascado. Por favor, repórtalo con el registro, y mientras tanto desactiva "Renderizado multihilo" en Ajustes.
 
 # at: After a crash: why the game closed
 en: Multi-thread rendering read a draw command that the game had already replaced. Turn Multi-thread rendering off under Settings > Graphics, and please report it with the log.
-to:
+to: El renderizado multihilo leyó un comando de dibujo que el juego ya había reemplazado. Desactiva "Renderizado multihilo" en Ajustes > Gráficos y, por favor, repórtalo con el registro.
 
 # at: After a crash: why the game closed
 en: The game used a draw command in a way this engine does not know yet. No setting changes that: please report it with the log.
-to:
+to: El juego usó un comando de dibujo de una forma que este motor aún no conoce. Ningún ajuste cambia eso: por favor, repórtalo con el registro.
 
 # at: After a crash: what to try next
 # note: Goes into "Try this: %s, then play again."
 en: turn Upscaler without PS5 Pro mode off (Settings > Graphics)
-to:
+to: desactiva "Reescalado sin modo PS5 Pro" (Ajustes > Gráficos)
 
 # at: After a crash: what to try next
 # note: Goes in front of ". Play again: if the crash is gone, that was the cause."
 en: Upscaler without PS5 Pro mode is off now
-to:
+to: "Reescalado sin modo PS5 Pro" ahora está desactivado
 
 # at: After a crash: what to try next
 # note: Goes into "Try this: %s, then play again."
 en: turn Multi-thread rendering off (Settings > Graphics)
-to:
+to: desactiva "Renderizado multihilo" (Ajustes > Gráficos)
 
 # at: After a crash: what to try next
 # note: Goes in front of ". Play again: if the crash is gone, that was the cause."
 en: Multi-thread rendering is off now
-to:
+to: "Renderizado multihilo" ahora está desactivado
 
 # at: After a crash: what to try next
 # note: Goes into "Try this: %s, then play again."
 en: turn Frame generation off (Settings > Graphics)
-to:
+to: desactiva "Generación de fotogramas" (Ajustes > Gráficos)
 
 # at: After a crash: what to try next
 # note: Goes in front of ". Play again: if the crash is gone, that was the cause."
 en: Frame generation is off now
-to:
+to: "Generación de fotogramas" ahora está desactivada
 
 # at: After a crash: what to try next
 # note: Goes into "Try this: %s, then play again."
 en: choose PS5 Pro + FSR in place of DLSS (Settings > Graphics)
-to:
+to: elige PS5 Pro + FSR en lugar de DLSS (Ajustes > Gráficos)
 
 # at: After a crash: what to try next
 # note: Goes in front of ". Play again: if the crash is gone, that was the cause."
 en: DLSS is off now
-to:
+to: DLSS ahora está desactivado
 
 # at: After a crash: what to try next
 # note: Goes into "Try this: %s, then play again."
 en: turn Upscaling / PS5 Pro mode off (Settings > Graphics)
-to:
+to: desactiva "Reescalado / Modo PS5 Pro" (Ajustes > Gráficos)
 
 # at: After a crash: what to try next
 # note: Goes in front of ". Play again: if the crash is gone, that was the cause."
 en: FSR is off now
-to:
+to: FSR ahora está desactivado
 
 # at: After a crash: what to try next
 # note: Goes into "Try this: %s, then play again."
 en: turn Low latency off (Settings > Graphics)
-to:
+to: desactiva "Baja latencia" (Ajustes > Gráficos)
 
 # at: After a crash: what to try next
 # note: Goes in front of ". Play again: if the crash is gone, that was the cause."
 en: Low latency is off now
-to:
+to: "Baja latencia" ahora está desactivada
 
 # at: After a crash: what to try next
 # note: Goes into "Try this: %s, then play again."
 en: turn Online mode (Parsectagon) off (Settings > Game)
-to:
+to: desactiva "Modo en línea (Parsectagon)" (Ajustes > Juego)
 
 # at: After a crash: what to try next
 # note: Goes in front of ". Play again: if the crash is gone, that was the cause."
 en: Online mode is off now
-to:
+to: "Modo en línea" ahora está desactivado
 
 # at: After a crash: what to try next
 # note: Goes into "Try this: %s, then play again."
 en: turn Faster screen copy off (Settings > Graphics)
-to:
+to: desactiva "Copia a pantalla más rápida" (Ajustes > Gráficos)
 
 # at: After a crash: what to try next
 # note: Goes in front of ". Play again: if the crash is gone, that was the cause."
 en: Faster screen copy is off now
-to:
+to: "Copia a pantalla más rápida" ahora está desactivada
 
 # at: After a crash: what to try next
 # note: Goes into "Try this: %s, then play again."
 en: turn Faster controller reading off (Settings > Controls)
-to:
+to: desactiva "Lectura del control más rápida" (Ajustes > Controles)
 
 # at: After a crash: what to try next
 # note: Goes in front of ". Play again: if the crash is gone, that was the cause."
 en: Faster controller reading is off now
-to:
+to: "Lectura del control más rápida" ahora está desactivada
 
 # at: After a crash: what to try next
 # note: Goes into "Try this: %s, then play again."
 en: turn HDR10 output off (Settings > Display)
-to:
+to: desactiva "Salida HDR10" (Ajustes > Pantalla)
 
 # at: After a crash: what to try next
 # note: Goes in front of ". Play again: if the crash is gone, that was the cause."
 en: HDR10 output is off now
-to:
+to: "Salida HDR10" ahora está desactivada
 
 # at: After a crash: what to try next
 # note: 1st %s = "Frame generation off, " or nothing, 2nd %s = ", an Upscaler quality further right" or ", a lower Render resolution": together a list
 en: Settings that free memory: %sa lower Output resolution (Settings > Display)%s.
-to:
+to: Ajustes que liberan memoria: %suna "Resolución de salida" más baja (Ajustes > Pantalla)%s.
 
 # at: After a crash: what to try next
 # note: Goes into "Settings that free memory": ends with a comma and a space
 en: "Frame generation off, "
-to:
+to: ""Generación de fotogramas" desactivada, "
 
 # at: After a crash: what to try next
 # note: Goes to the end of "Settings that free memory". Further right = further right in the row of choices
 en: , an Upscaler quality further right
-to:
+to: , una "Calidad del reescalado" más a la derecha
 
 # at: After a crash: what to try next
 # note: Goes to the end of "Settings that free memory"
 en: , a lower Render resolution
-to:
+to: , una "Resolución de renderizado" más baja
 
 # at: After a crash: what to try next
 # note: %s = the name of the cheat, translated
 en: Try this: turn the cheat "%s" off (Cheats page), then play again. If it still crashes, the launcher names the next thing to try.
-to:
+to: Prueba esto: desactiva el truco "%s" (página Trucos) y vuelve a jugar. Si el juego se sigue cerrando, el launcher te dirá qué probar después.
 
 # at: After a crash: what to try next
 # at: Cheats > Economy, name of a cheat
 en: Unlock all gear, emotes and taunts
-to:
+to: Desbloquear todo el equipamiento, emotes y burlas
 
 # at: After a crash: what to try next
 # note: %s = "... is off now", for example "Frame generation is off now"
 en: %s. Play again: if the crash is gone, that was the cause.
-to:
+to: %s. Vuelve a jugar: si el juego ya no se cierra por un error, esa era la causa.
 
 # at: After a crash: what to try next
 # note: %s = what to do, for example "turn Frame generation off (Settings > Graphics)"
 en: Try this: %s, then play again. If it still crashes, the launcher names the next thing to try.
-to:
+to: Prueba esto: %s y vuelve a jugar. Si el juego se sigue cerrando, el launcher te dirá qué probar después.
 
 # at: After a crash: what to try next
 # note: Goes into "Try this: %s, then play again."
 en: choose FSR in place of DLSS (Settings > Graphics)
-to:
+to: elige FSR en lugar de DLSS (Ajustes > Gráficos)
 
 # at: After a crash: what to try next
 en: Try this: turn the cheats off, then play again.
-to:
+to: Prueba esto: desactiva los trucos y vuelve a jugar.
 
 # at: After a crash: what to try next
 en: None of the settings known to cause crashes was on, so there is nothing to turn off. The report is what helps here.
-to:
+to: No estaba activado ninguno de los ajustes que se sabe que causan estos cierres, así que no hay nada que desactivar. Lo que ayuda en este caso es el reporte.
 
 # at: Home page: why the game closed
 en: The game closed by itself. Its folder has no sce_sys\\param.json, so this copy of the game is probably not complete. Choose the folder with the complete game under Settings > Advanced.
-to:
+to: El juego se cerró solo. En su carpeta no está sce_sys\\param.json, así que esta copia del juego probablemente no está completa. Elige la carpeta con el juego completo en Ajustes > Avanzado.
 
 # at: Home page: why the game closed
 en: The game closed by itself, and the engine saw no error. If you did not get to play, the game's files may be incomplete. Please report it.
-to:
+to: El juego se cerró solo y el motor no detectó ningún error. Si no llegaste a jugar, es posible que los archivos del juego estén incompletos. Por favor, repórtalo.
 
 # at: Home page, message after Report a problem
 # note: %s = a folder
 en: Could not create %s
-to:
+to: No se pudo crear %s
 
 # at: Home page, message after Report a problem
 # note: %s = the time as a number, %d = how many files are in it
 en: Report saved: _Reports\\UFC6-Report-%s.zip (%d files). Describe the problem in the GitHub page that opened and drag the zip into it.
-to:
+to: Reporte guardado: _Reports\\UFC6-Report-%s.zip (%d archivos). Describe el problema en la página de GitHub que se abrió y arrastra el zip a ella.
 
 # at: Home page, message after Report a problem
 # note: %s = the time as a number
 en: Report saved in _Reports\\UFC6-Report-%s. Zip that folder and attach it to the GitHub page that opened.
-to:
+to: Reporte guardado en _Reports\\UFC6-Report-%s. Comprime esa carpeta en un zip y adjúntalo en la página de GitHub que se abrió.
 
 # at: Short message at the bottom right
 en: Found your career's move data.
-to:
+to: Se encontraron los datos de movimientos de tu carrera.
 
 # at: Short message at the bottom right
 en: No career found in the game. Load your career (be in the career menus), then press Find.
-to:
+to: No se encontró ninguna carrera en el juego. Carga tu carrera (quédate en los menús de la carrera) y luego presiona "Buscar".
 
 # at: Short message at the bottom right
 en: UFC 6 is not running. Start it and load your career first.
-to:
+to: UFC 6 no se está ejecutando. Primero inícialo y carga tu carrera.
 
 # at: Short message at the bottom right
 en: The career's move data is gone (career or game closed). Load your career and press Find.
-to:
+to: Los datos de movimientos de la carrera ya no están (se cerró la carrera o el juego). Carga tu carrera y presiona "Buscar".
 
 # at: Short message at the bottom right
 en: Read-only mode: nothing is written.
-to:
+to: Modo de solo lectura: no se escribe nada.
 
 # at: Short message at the bottom right
 en: Press Find first, with your career loaded in the game.
-to:
+to: Primero presiona "Buscar", con tu carrera cargada en el juego.
 
 # at: Short message at the bottom right
 en: The game could not be paused for the write. Nothing was changed.
-to:
+to: No se pudo pausar el juego para escribir. No se cambió nada.
 
 # at: Short message at the bottom right
 en: The move data could not be written. Press Find and try again.
-to:
+to: No se pudieron escribir los datos de movimientos. Presiona "Buscar" e inténtalo otra vez.
 
 # at: Short message at the bottom right
 # note: %d = the level 0 to 5
 en: Those moves already are level %d.
-to:
+to: Esos movimientos ya están en el nivel %d.
 
 # at: Short message at the bottom right
 # note: 1st %d = 1, 2nd %d = the level. Used only for one move
 en: %d move set to level %d. Save the career to keep it.
-to:
+to: %d movimiento cambiado al nivel %d. Guarda la carrera para conservar el cambio.
 
 # at: Short message at the bottom right
 # note: 1st %d = how many moves (any number but 1), 2nd %d = the level. Where the word depends on the number, write "Moves changed: %d. New level: %d."
 en: %d moves set to level %d. Save the career to keep it.
-to:
+to: %d movimientos cambiados al nivel %d. Guarda la carrera para conservar los cambios.
 
 # at: Short message at the bottom right
 # note: %s = the name of a cheat, translated
 en: "%s" could not be written into the game. Trying again; if it stays, start this tool as administrator.
-to:
+to: No se pudo escribir "%s" en el juego. Se está intentando otra vez; si el problema sigue, abre este programa como administrador.
 
 # at: Short message at the bottom right
 # note: %d = 1
 en: Your game is another version: %d more cheat was found in it and can be used.
-to:
+to: Tu juego es de otra versión: en ella se encontró %d truco más, que se puede usar.
 
 # at: Short message at the bottom right
 # note: %d = any number but 1. Where the word depends on the number, write "Cheats also found: %d."
 en: Your game is another version: %d more cheats were found in it and can be used.
-to:
+to: Tu juego es de otra versión: en ella se encontraron %d trucos más, que se pueden usar.
 
 # at: Sidebar and page title, a group of cheats
 # note: Training camp in the career
 en: Training
-to:
+to: Entrenamiento
 
 # at: Sidebar and page title, a group of cheats
 # note: The career mode of the game: the word the game uses
 en: Career
-to:
+to: Carrera
 
 # at: Sidebar and page title, a group of cheats
 # note: Money in the career
 en: Economy
-to:
+to: Economía
 
 # at: Sidebar and page title, a group of cheats
 # note: A group of cheats: for the fight
 en: Fight
-to:
+to: Pelea
 
 # at: Cheats > Training, name of a cheat
 # note: Career mode: the points for training that a week gives
 en: Infinite weekly points
-to:
+to: Puntos semanales infinitos
 
 # at: Cheats > Training > Infinite weekly points, help text
 en: Camp points are not used up, also for simulated training.
-to:
+to: Los puntos del campamento no se gastan, tampoco al simular el entrenamiento.
 
 # at: Cheats > Training, name of a cheat
 en: Always peak fitness
-to:
+to: Forma física siempre al máximo
 
 # at: Cheats > Training > Always peak fitness, help text
 en: Fitness goes to the top at the next week advance, training or sparring.
-to:
+to: La forma física sube al máximo la próxima vez que avances de semana, entrenes o hagas sparring.
 
 # at: Cheats > Training, name of a cheat
 en: Training always gets rating A
-to:
+to: Entrenamientos siempre con nota A
 
 # at: Cheats > Training > Training always gets rating A, help text
 en: Every played drill is stored as the best result, however it went.
-to:
+to: Cada ejercicio que juegues se guarda con el mejor resultado, sin importar cómo te fue.
 
 # at: Cheats > Training, name of a cheat
 en: Sparring can always be simulated
-to:
+to: El sparring siempre se puede simular
 
 # at: Cheats > Training > Sparring can always be simulated, help text
 # note: "Simulate" is a button in the game: use the word the game has in your language
 en: Simulate is offered for every session and pays the grade A reward.
-to:
+to: "Simular" aparece en todas las sesiones y da la recompensa de la nota A.
 
 # at: Cheats > Training, name of a cheat
 en: Moves level up instantly
-to:
+to: Los movimientos suben de nivel al instante
 
 # at: Cheats > Training > Moves level up instantly, help text
 en: A move jumps to level 5 the first time you land it in training, sparring or a fight.
-to:
+to: Un movimiento salta al nivel 5 la primera vez que lo conectas en un entrenamiento, un sparring o una pelea.
 
 # at: Cheats > Career, name of a cheat
 en: Free attribute upgrades
-to:
+to: Mejoras de atributos gratis
 
 # at: Cheats > Career > Free attribute upgrades, help text
 en: Upgrading an attribute does not use evolution points.
-to:
+to: Mejorar un atributo no gasta puntos de evolución.
 
 # at: Cheats > Career, name of a cheat
 en: Free skill purchases
-to:
+to: Habilidades gratis
 
 # at: Cheats > Career > Free skill purchases, help text
 en: Buying a skill does not use evolution points.
-to:
+to: Comprar una habilidad no gasta puntos de evolución.
 
 # at: Cheats > Career, name of a cheat
 en: No injuries
-to:
+to: Sin lesiones
 
 # at: Cheats > Career > No injuries, help text
 en: Fights, sparring, training and social media can no longer injure your fighter.
-to:
+to: Las peleas, el sparring, los entrenamientos y las redes sociales ya no pueden lesionar a tu peleador.
 
 # at: Cheats > Career, name of a cheat
 en: Longevity never wears
-to:
+to: La longevidad no se desgasta
 
 # at: Cheats > Career > Longevity never wears, help text
 en: Fights and injuries no longer take longevity away.
-to:
+to: Las peleas y las lesiones ya no quitan longevidad.
 
 # at: Cheats > Economy, name of a cheat
 en: Money held at an amount
-to:
+to: Dinero en una cantidad fija
 
 # at: Cheats > Economy > Money held at an amount, help text
 en: Buy or earn anything once: your cash becomes this amount and stays there.
-to:
+to: Compra o gana algo una vez: tu dinero pasa a ser esta cantidad y se queda ahí.
 
 # at: Cheats > Economy, name of a cheat
 en: Fight hype always 100
-to:
+to: Expectación de la pelea siempre en 100
 
 # at: Cheats > Economy > Fight hype always 100, help text
 en: Hype jumps to 100 the next time anything changes it.
-to:
+to: La expectación (hype) salta a 100 la próxima vez que algo la cambie.
 
 # at: Cheats > Economy, name of a cheat
 en: Fan gains x10
-to:
+to: Fans ganados x10
 
 # at: Cheats > Economy > Fan gains x10, help text
 en: Every gain of fans is ten times bigger. Losses stay as they are.
-to:
+to: Cada aumento de fans es diez veces mayor. Las pérdidas quedan como están.
 
 # at: Cheats > Economy, name of a cheat
 en: Training camp hype x5
-to:
+to: Expectación del campamento x5
 
 # at: Cheats > Economy > Training camp hype x5, help text
 en: Hype earned in a training camp counts five times.
-to:
+to: La expectación (hype) ganada en un campamento de entrenamiento cuenta cinco veces.
 
 # at: Cheats > Fight, name of a cheat
 en: Infinite stamina
-to:
+to: Resistencia infinita
 
 # at: Cheats > Fight > Infinite stamina, help text
 en: Stamina does not drain in fights.
-to:
+to: La resistencia no baja en las peleas.
 
 # at: Cheats > Fight, name of a cheat
 en: No damage
-to:
+to: Sin daño
 
 # at: Cheats > Fight > No damage, help text
 en: Health does not drop in fights (no knockouts from strikes).
-to:
+to: La salud no baja en las peleas (sin nocauts por golpes).
 
 # at: Cheats > Economy > Unlock all gear, emotes and taunts, help text
 en: Every lockable customization item, emote and taunt counts as owned.
-to:
+to: Todos los artículos de personalización, emotes y burlas desbloqueables cuentan como tuyos.
 
 # at: Cheats > Economy, name of a cheat
 en: Show embargoed fighters
-to:
+to: Mostrar peleadores aún no disponibles
 
 # at: Cheats > Economy > Show embargoed fighters, help text
 en: Fighters held back for later release appear in fighter select. Switch on before starting the game.
-to:
+to: Los peleadores reservados para más adelante aparecen en la selección de peleador. Actívalo antes de iniciar el juego.
 
 # at: Cheats > Economy, name of a cheat
 en: PRIDE match types
-to:
+to: Tipos de pelea PRIDE
 
 # at: Cheats > Economy > PRIDE match types, help text
 en: Adds PRIDE, Vale Tudo and Kickboxing to the match type setting.
-to:
+to: Agrega PRIDE, Vale Tudo y Kickboxing al ajuste de tipo de pelea.
 
 # at: Cheats > Moves page, a group of moves
 # note: Punches and kicks
 en: Strikes
-to:
+to: Golpes
 
 # at: Cheats > Moves page, a group of moves
 en: Takedowns
-to:
+to: Derribos
 
 # at: Cheats > Moves page, a group of moves
 en: Submissions
-to:
+to: Sumisiones
 
 # at: Cheats > Moves page, a group of moves
 # at: Cheats > Moves page, kind of a move (small, beside its name)
 en: Clinch
-to:
+to: =
 
 # at: Cheats > Moves page, a group of moves
 # note: Fighting on the ground
 en: Ground
-to:
+to: Suelo
 
 # at: Cheats > Moves page, a group of moves
 # note: Strikes in a row
 en: Combos
-to:
+to: =
 
 # at: Cheats > Moves page, name of a move
 en: Clinch Grapple Core
-to:
+to: Clinch: agarres básicos
 
 # at: Cheats > Moves page, name of a move
 en: Combos Boxing
-to:
+to: Combos: boxeo
 
 # at: Cheats > Moves page, name of a move
 en: Combos Kickboxing
-to:
+to: Combos: kickboxing
 
 # at: Cheats > Moves page, name of a move
 en: Combos Muaythai
-to:
+to: Combos: muay thai
 
 # at: Cheats > Moves page, name of a move
 en: Combos Traditional
-to:
+to: Combos: tradicional
 
 # at: Cheats > Moves page, name of a move
 en: Ground Bjj Get Ups
-to:
+to: Suelo (BJJ): levantamientos
 
 # at: Cheats > Moves page, kind of a move (small, beside its name)
 # note: Getting up from the ground
 en: Get-up
-to:
+to: Levantamiento
 
 # at: Cheats > Moves page, name of a move
 en: Ground Bjj Reversals
-to:
+to: Suelo (BJJ): reversiones
 
 # at: Cheats > Moves page, kind of a move (small, beside its name)
 en: Reversal
-to:
+to: Reversión
 
 # at: Cheats > Moves page, name of a move
 en: Ground Bjj Sweeps
-to:
+to: Suelo (BJJ): raspados
 
 # at: Cheats > Moves page, kind of a move (small, beside its name)
 # note: Turning the opponent over from below, a wrestling and jiu-jitsu word
 en: Sweep
-to:
+to: Raspado
 
 # at: Cheats > Moves page, name of a move
 en: Ground Bjj Transitions
-to:
+to: Suelo (BJJ): transiciones
 
 # at: Cheats > Moves page, kind of a move (small, beside its name)
 en: Transition
-to:
+to: Transición
 
 # at: Cheats > Moves page, name of a move
 en: Ground Wrestling Get Ups
-to:
+to: Suelo (lucha): levantamientos
 
 # at: Cheats > Moves page, name of a move
 en: Ground Wrestling Reversals
-to:
+to: Suelo (lucha): reversiones
 
 # at: Cheats > Moves page, name of a move
 en: Ground Wrestling Sweeps
-to:
+to: Suelo (lucha): raspados
 
 # at: Cheats > Moves page, name of a move
 en: Ground Wrestling Transitions
-to:
+to: Suelo (lucha): transiciones
 
 # at: Cheats > Moves page, name of a move
 en: Submission Armbar
-to:
+to: Sumisión: llave de brazo
 
 # at: Cheats > Moves page, name of a move
 en: Submission Arm Triangle
-to:
+to: Sumisión: triángulo de brazo
 
 # at: Cheats > Moves page, name of a move
 en: Submission DArce Choke
-to:
+to: Sumisión: D'Arce
 
 # at: Cheats > Moves page, name of a move
 en: Submission Guillotine
-to:
+to: Sumisión: guillotina
 
 # at: Cheats > Moves page, name of a move
 en: Submission Heel Hook
-to:
+to: Sumisión: llave de talón
 
 # at: Cheats > Moves page, name of a move
 en: Submission Kimura
-to:
+to: Sumisión: kimura
 
 # at: Cheats > Moves page, name of a move
 en: Submission Rnc
-to:
+to: Sumisión: mataleón (RNC)
 
 # at: Cheats > Moves page, name of a move
 en: Submission Triangle
-to:
+to: Sumisión: triángulo
 
 # at: Cheats > Moves page, name of a move
 en: Clinch Strikes Hook Head
-to:
+to: Clinch: gancho a la cabeza
 
 # at: Cheats > Moves page, kind of a move (small, beside its name)
 en: Clinch strike
-to:
+to: Golpe en clinch
 
 # at: Cheats > Moves page, name of a move
 en: Clinch Strikes Hook Body
-to:
+to: Clinch: gancho al cuerpo
 
 # at: Cheats > Moves page, name of a move
 en: Clinch Strikes Uppercut Body
-to:
+to: Clinch: uppercut al cuerpo
 
 # at: Cheats > Moves page, name of a move
 en: Clinch Strikes Elbow Head
-to:
+to: Clinch: codazo a la cabeza
 
 # at: Cheats > Moves page, name of a move
 en: Clinch Strikes Knee Head
-to:
+to: Clinch: rodillazo a la cabeza
 
 # at: Cheats > Moves page, name of a move
 en: Clinch Strikes Knee Body
-to:
+to: Clinch: rodillazo al cuerpo
 
 # at: Cheats > Moves page, name of a move
 en: Clinch Strikes Knee Legs
-to:
+to: Clinch: rodillazo a las piernas
 
 # at: Cheats > Moves page, name of a move
 en: Clinch Strikes Uppercut Head
-to:
+to: Clinch: uppercut a la cabeza
 
 # at: Cheats > Moves page, name of a move
 en: Grapple Strikes Straight Head
-to:
+to: Suelo: recto a la cabeza
 
 # at: Cheats > Moves page, kind of a move (small, beside its name)
 en: Ground strike
-to:
+to: Golpe en suelo
 
 # at: Cheats > Moves page, name of a move
 en: Grapple Strikes Straight Body
-to:
+to: Suelo: recto al cuerpo
 
 # at: Cheats > Moves page, name of a move
 en: Grapple Strikes Hook Head
-to:
+to: Suelo: gancho a la cabeza
 
 # at: Cheats > Moves page, name of a move
 en: Grapple Strikes Hook Body
-to:
+to: Suelo: gancho al cuerpo
 
 # at: Cheats > Moves page, name of a move
 en: Grapple Strikes Elbow Head
-to:
+to: Suelo: codazo a la cabeza
 
 # at: Cheats > Moves page, name of a move
 en: Grapple Strikes Hammer Head
-to:
+to: Suelo: martillazo a la cabeza
 
 # at: Cheats > Moves page, name of a move
 en: Grapple Strikes Knee Body
-to:
+to: Suelo: rodillazo al cuerpo
 
 # at: Cheats > Moves page, name of a move
 en: Shoots Singleleg
-to:
+to: Derribo a una pierna
 
 # at: Cheats > Moves page, name of a move
 en: Shoots Doubleleg
-to:
+to: Derribo a dos piernas
 
 # at: Cheats > Moves page, name of a move
 en: Shoots Doublelegcage
-to:
+to: Derribo a dos piernas (jaula)
 
 # at: Cheats > Moves page, name of a move
 en: Shoots Singlelegcage
-to:
+to: Derribo a una pierna (jaula)
 
 # at: Cheats > Moves page, name of a move
 en: Shoots Backclinch
-to:
+to: Derribo: clinch por la espalda
 
 # at: Cheats > Moves page, name of a move
 en: Shoots Spear
-to:
+to: Derribo: embestida (spear)
 
 # at: Cheats > Moves page, name of a move
 en: Shoots Shove
-to:
+to: Derribo: empujón
 
 # at: Cheats > Moves page, name of a move
 en: Wrestling Greco Takedowns
-to:
+to: Derribos: lucha y grecorromana
 
 # at: Cheats > Moves page, name of a move
 en: Bjj Judo Takedowns
-to:
+to: Derribos: BJJ y judo
 
 # at: Cheats > Moves page, name of a move
 en: Defensive
-to:
+to: Defensa
 
 # at: Cheats > Moves page, name of a move
 en: Grapple Strikes Uppercut Head
-to:
+to: Suelo: uppercut a la cabeza
 
 # at: Cheats > Moves page, name of a move
 en: Grapple Strikes Front Kick
-to:
+to: Suelo: patada frontal
 
 # at: Cheats > Moves page, name of a move
 en: Submission Von Flue
-to:
+to: Sumisión: Von Flue
 
 # at: Cheats > Moves page, name of a move
 en: Submission Imanari
-to:
+to: Sumisión: Imanari
