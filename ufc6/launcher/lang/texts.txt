@@ -86,6 +86,7 @@ at: Settings > Graphics > Frame generation, a choice (button; 3 share the row)
 at: Settings > Graphics > Crowd, a choice (button; 3 share the row)
 at: Settings, a row
 at: Settings > Advanced, the row about reports (test versions)
+at: Settings > Advanced, the row about speed-ups in testing (test versions)
 at: Values in the "Auto for my PC" message
 at: Settings > Graphics > Upscaling, when PS5 Pro mode is not used
 at: After a crash: why the game closed
@@ -208,6 +209,7 @@ en: Performance: Very High
 at: Settings > Graphics > Crowd, a choice (button; 3 share the row)
 at: Settings, a row
 at: Settings > Advanced, the row about reports (test versions)
+at: Settings > Advanced, the row about speed-ups in testing (test versions)
 at: Values in the "Auto for my PC" message
 note: A switch is on. Stands beside the switch and in rows of choices: one word, up to about 11 letters
 en: On
@@ -732,10 +734,23 @@ at: Settings > Advanced, the row about reports (test versions)
 note: Small line under that setting. %s = date and time, "2026-12-30 14:02"
 en: Last report: could not be sent (%s)
 
+at: Settings > Advanced, the row about speed-ups in testing (test versions)
+note: Name of a setting. The launcher tries them, not the player: "by itself" as in "Send reports by itself"
+en: Try speed-ups by itself
+
+at: Settings > Advanced, the row about speed-ups in testing (test versions)
+note: Help text of that setting. It must stay true: not in every game, still being tested, the report names it, a crash switches it off on this PC. "Version" = of this launcher and engine
+en: In some games, this test version switches on a speed-up that we are still testing, and the report says which one. The first games with it can stutter. If such a game crashes, that speed-up stays off on this PC until the next version.
+
+at: Settings > Advanced, the row about speed-ups in testing (test versions)
+note: Help text of that setting in place of the other one, when "Send reports by itself" is off: why the switch is grey
+en: Only while the launcher sends reports by itself: without them nobody sees what a speed-up does.
+
 at: Question of a test version (first start, or the row in Settings): may it send reports? The whole text
 note: The player decides by this text, so every sentence has to say exactly what the English says: nothing more, nothing less, no new promise
 note: Keep the empty lines and the lines that start with "  - ". "Settings > Advanced" = the words of the sidebar and the tab in your language
-en: This is a test version. After a game it can send us a report by itself (at most five a day), so that we see what to fix. May it?\n\nWhat is sent, as text:\n  - the parts of your PC: CPU, graphics card and driver, memory, Windows version, screen\n  - the launcher's version, language and settings, and the cheats that are on\n  - the game's version, how long it ran and how it ended\n  - the start and the end of the game's log, and its speed measurements\n  - a random number, so that we can tell which reports come from the same launcher, and how many reports were left out\n\nBefore that, the launcher takes out your Windows user name, your PC's name, your player name and all folder paths. Nothing else from your PC is sent: no saves, no pictures, no other files.\n\nThe reports go to a Google form that belongs to this project, and the project's developers read them. As with any website, Google's servers see the internet address of your PC. We do not get it. Google also stores the time of each report.\n\nIf the launcher was closed when the game ended, the report goes out at the launcher's next start.\n\nYou can switch this off at any time under Settings > Advanced. There you can also read the last report that was sent.
+note: New since the last translation: the paragraph "In some games this test version also ...". The old translation stands at the end of your file
+en: This is a test version. After a game it can send us a report by itself (at most five a day), so that we see what to fix. May it?\n\nWhat is sent, as text:\n  - the parts of your PC: CPU, graphics card and driver, memory, Windows version, screen\n  - the launcher's version, language and settings, and the cheats that are on\n  - the game's version, how long it ran and how it ended\n  - the start and the end of the game's log, and its speed measurements\n  - a random number, so that we can tell which reports come from the same launcher, and how many reports were left out\n\nBefore that, the launcher takes out your Windows user name, your PC's name, your player name and all folder paths. Nothing else from your PC is sent: no saves, no pictures, no other files.\n\nThe reports go to a Google form that belongs to this project, and the project's developers read them. As with any website, Google's servers see the internet address of your PC. We do not get it. Google also stores the time of each report.\n\nIf the launcher was closed when the game ended, the report goes out at the launcher's next start.\n\nIn some games this test version also switches on a speed-up that is still being tested; the report says which one. You can switch that off on its own under Settings > Advanced.\n\nYou can switch this off at any time under Settings > Advanced. There you can also read the last report that was sent.
 
 at: Question of a test version (first start, or the row in Settings): may it send reports?
 note: Button under that question. As plain as the other one: no praise, no "recommended"
@@ -1855,6 +1870,10 @@ en: turn HDR10 output off (Settings > Display)
 at: After a crash: what to try next
 note: Goes in front of ". Play again: if the crash is gone, that was the cause."
 en: HDR10 output is off now
+
+at: After a crash: what to try next
+note: On the Home page and in the message after a crash, alone or beside the cause. The player did not switch the speed-up on himself: no blame. About 170 letters, two lines
+en: A speed-up that we are still testing was on in your last game, which did not end normally. The speed-up is off on this PC now: play again before you change a setting.
 
 at: After a crash: what to try next
 note: 1st %s = "Frame generation off, " or nothing, 2nd %s = ", an Upscaler quality further right" or ", a lower Render resolution": together a list

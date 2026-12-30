@@ -109,6 +109,7 @@ PLACES = {
     'WeakPcText': 'Message box at PLAY: the PC is too weak', 'Click': 'Message box', 'AutoText': 'Message box: Auto for my PC', 'AutoForPc': 'Title of the message box Auto for my PC',
     'UpdateText': 'Message box: a new version is there', 'NvFilesText': "Message box: NVIDIA's files are missing", 'AfterCrashText': 'Message box at PLAY after a crash',
     'MakeReport': 'Message box: Report a problem', 'ReportAskText': 'Message box: Report a problem', 'Proc': 'Message box', 'CrashText': 'Message box after a crash',
+    'TryRow': 'Settings > Advanced, the row about speed-ups in testing (test versions)',
     'ShowGpuMenu': 'Settings > Display > GPU adapter', 'AutoReportRow': 'Settings > Advanced, the row about reports (test versions)',
     'AskText': 'Question of a test version (first start, or the row in Settings): may it send reports? The whole text', 'AskCard': 'Question of a test version (first start, or the row in Settings): may it send reports?', 'LaunchWeakPc': 'Message box at PLAY, one line of the list of weak parts',
     'LaunchValidatePaths': 'Settings > Advanced (badge beside a folder) and Home page (red box)', 'LaunchFormatSummaryRan': 'Home page, the line under UFC 6',
@@ -210,7 +211,7 @@ INSIDE = set('''Env RegReadDword RegReadStr RegWriteDword RegWriteStr RegGetValu
     CreateMutexW FindWindowW SiblingOfDlss SetEnvironmentVariableW'''.split())
 # Whole functions: only the tests, and what the developer build alone shows. Everything else is sorted text by text (kept.txt), so that a
 # message for the player is found in any function, also in one that otherwise has file names or report lines.
-INSIDE_FUNC = set('''LaunchSelfTest CoreSelfTest UiLangScreenTest AskScreenTest UiLangSelfTest KoreanLinesTest ReportScreenTest OneReport ReadAll Unmarked MakePages FakeTar SelfTestHitches SelfTestMeasure SelfTestFrames SelfTestWipe
+INSIDE_FUNC = set('''LaunchSelfTest CoreSelfTest UiLangScreenTest AskScreenTest TryScreenTest UiLangSelfTest KoreanLinesTest ReportScreenTest OneReport ReadAll Unmarked MakePages FakeTar SelfTestHitches SelfTestMeasure SelfTestFrames SelfTestWipe
     BaseUpscaleStarts WinPowerStarts SelfTestWinPower SelfTestBaseUpscale DemoData
     BleTestWorker StartBleTestDialog BuildX20CommandLine X20Start X20RunBleTest X20GetStatus'''.split())
 INSIDE_TABLE = set('g_type PATH_REG_KEYS SL_FILES PRESENT_NAMES ON SET EXTRA_LOG TOUR_DATA'.split())

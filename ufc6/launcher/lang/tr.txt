@@ -263,7 +263,7 @@ to: FPS etkisi: çok yüksek
 # at: Settings > Graphics > Crowd, a choice (button; 3 share the row)
 # at: Settings, a row
 # at: Settings > Advanced, the row about reports (test versions)
-# at: Values in the "Auto for my PC" message
+# at: Settings > Advanced, the row about speed-ups in testing (test versions)
 # note: A switch is on. Stands beside the switch and in rows of choices: one word, up to about 11 letters
 en: On
 to: Açık
@@ -939,11 +939,27 @@ to: Son rapor: %s tarihinde gönderildi
 en: Last report: could not be sent (%s)
 to: Son rapor: gönderilemedi (%s)
 
+# at: Settings > Advanced, the row about speed-ups in testing (test versions)
+# note: Name of a setting. The launcher tries them, not the player: "by itself" as in "Send reports by itself"
+en: Try speed-ups by itself
+to:
+
+# at: Settings > Advanced, the row about speed-ups in testing (test versions)
+# note: Help text of that setting. It must stay true: not in every game, still being tested, the report names it, a crash switches it off on this PC. "Version" = of this launcher and engine
+en: In some games, this test version switches on a speed-up that we are still testing, and the report says which one. The first games with it can stutter. If such a game crashes, that speed-up stays off on this PC until the next version.
+to:
+
+# at: Settings > Advanced, the row about speed-ups in testing (test versions)
+# note: Help text of that setting in place of the other one, when "Send reports by itself" is off: why the switch is grey
+en: Only while the launcher sends reports by itself: without them nobody sees what a speed-up does.
+to:
+
 # at: Question of a test version (first start, or the row in Settings): may it send reports? The whole text
 # note: The player decides by this text, so every sentence has to say exactly what the English says: nothing more, nothing less, no new promise
 # note: Keep the empty lines and the lines that start with "  - ". "Settings > Advanced" = the words of the sidebar and the tab in your language
-en: This is a test version. After a game it can send us a report by itself (at most five a day), so that we see what to fix. May it?\n\nWhat is sent, as text:\n  - the parts of your PC: CPU, graphics card and driver, memory, Windows version, screen\n  - the launcher's version, language and settings, and the cheats that are on\n  - the game's version, how long it ran and how it ended\n  - the start and the end of the game's log, and its speed measurements\n  - a random number, so that we can tell which reports come from the same launcher, and how many reports were left out\n\nBefore that, the launcher takes out your Windows user name, your PC's name, your player name and all folder paths. Nothing else from your PC is sent: no saves, no pictures, no other files.\n\nThe reports go to a Google form that belongs to this project, and the project's developers read them. As with any website, Google's servers see the internet address of your PC. We do not get it. Google also stores the time of each report.\n\nIf the launcher was closed when the game ended, the report goes out at the launcher's next start.\n\nYou can switch this off at any time under Settings > Advanced. There you can also read the last report that was sent.
-to: Bu bir test sürümüdür. Bir oyundan sonra, neyi düzeltmemiz gerektiğini görebilmemiz için bize kendiliğinden bir rapor gönderebilir (günde en fazla beş). Göndersin mi?\n\nMetin olarak gönderilenler:\n  - bilgisayarınızın parçaları: CPU, ekran kartı ve sürücüsü, bellek, Windows sürümü, ekran\n  - launcher'ın sürümü, dili ve ayarları ile açık olan hileler\n  - oyunun sürümü, ne kadar süre çalıştığı ve nasıl sona erdiği\n  - oyun günlüğünün başı ve sonu ile hız ölçümleri\n  - hangi raporların aynı launcher'dan geldiğini anlayabilmemiz için rastgele bir sayı ve kaç raporun gönderilmeden atlandığı\n\nBundan önce launcher, Windows kullanıcı adınızı, bilgisayar adınızı, oyuncu adınızı ve tüm klasör yollarını çıkarır. Bilgisayarınızdan başka hiçbir şey gönderilmez: kayıtlı oyunlar, resimler veya başka dosyalar gönderilmez.\n\nRaporlar bu projeye ait bir Google formuna gider ve onları projenin geliştiricileri okur. Her web sitesinde olduğu gibi, Google'ın sunucuları bilgisayarınızın internet adresini görür. Biz bu adresi almayız. Google ayrıca her raporun saatini kaydeder.\n\nOyun sona erdiğinde launcher kapalıysa rapor, launcher'ın bir sonraki açılışında gönderilir.\n\nBunu istediğiniz zaman Ayarlar > Gelişmiş bölümünden kapatabilirsiniz. Son gönderilen raporu da orada okuyabilirsiniz.
+# note: New since the last translation: the paragraph "In some games this test version also ...". The old translation stands at the end of your file
+en: This is a test version. After a game it can send us a report by itself (at most five a day), so that we see what to fix. May it?\n\nWhat is sent, as text:\n  - the parts of your PC: CPU, graphics card and driver, memory, Windows version, screen\n  - the launcher's version, language and settings, and the cheats that are on\n  - the game's version, how long it ran and how it ended\n  - the start and the end of the game's log, and its speed measurements\n  - a random number, so that we can tell which reports come from the same launcher, and how many reports were left out\n\nBefore that, the launcher takes out your Windows user name, your PC's name, your player name and all folder paths. Nothing else from your PC is sent: no saves, no pictures, no other files.\n\nThe reports go to a Google form that belongs to this project, and the project's developers read them. As with any website, Google's servers see the internet address of your PC. We do not get it. Google also stores the time of each report.\n\nIf the launcher was closed when the game ended, the report goes out at the launcher's next start.\n\nIn some games this test version also switches on a speed-up that is still being tested; the report says which one. You can switch that off on its own under Settings > Advanced.\n\nYou can switch this off at any time under Settings > Advanced. There you can also read the last report that was sent.
+to:
 
 # at: Question of a test version (first start, or the row in Settings): may it send reports?
 # note: Button under that question. As plain as the other one: no praise, no "recommended"
@@ -2393,6 +2409,11 @@ en: HDR10 output is off now
 to: "HDR10 çıkışı" artık kapalı
 
 # at: After a crash: what to try next
+# note: On the Home page and in the message after a crash, alone or beside the cause. The player did not switch the speed-up on himself: no blame. About 170 letters, two lines
+en: A speed-up that we are still testing was on in your last game, which did not end normally. The speed-up is off on this PC now: play again before you change a setting.
+to:
+
+# at: After a crash: what to try next
 # note: 1st %s = "Frame generation off, " or nothing, 2nd %s = ", an Upscaler quality further right" or ", a lower Render resolution": together a list
 en: Settings that free memory: %sa lower Output resolution (Settings > Display)%s.
 to: Şunlar bellekte yer açar: %s"Çıkış çözünürlüğü" ayarını düşürmek (Ayarlar > Ekran)%s.
@@ -2945,3 +2966,8 @@ to: Von Flue boğması
 # at: Cheats > Moves page, name of a move
 en: Submission Imanari
 to: Imanari
+
+# ---- No longer in the launcher. Perhaps a text above is one of these, slightly changed. Delete them when done.
+#
+#   was en: This is a test version. After a game it can send us a report by itself (at most five a day), so that we see what to fix. May it?\n\nWhat is sent, as text:\n  - the parts of your PC: CPU, graphics card and driver, memory, Windows version, screen\n  - the launcher's version, language and settings, and the cheats that are on\n  - the game's version, how long it ran and how it ended\n  - the start and the end of the game's log, and its speed measurements\n  - a random number, so that we can tell which reports come from the same launcher, and how many reports were left out\n\nBefore that, the launcher takes out your Windows user name, your PC's name, your player name and all folder paths. Nothing else from your PC is sent: no saves, no pictures, no other files.\n\nThe reports go to a Google form that belongs to this project, and the project's developers read them. As with any website, Google's servers see the internet address of your PC. We do not get it. Google also stores the time of each report.\n\nIf the launcher was closed when the game ended, the report goes out at the launcher's next start.\n\nYou can switch this off at any time under Settings > Advanced. There you can also read the last report that was sent.
+#   was to: Bu bir test sürümüdür. Bir oyundan sonra, neyi düzeltmemiz gerektiğini görebilmemiz için bize kendiliğinden bir rapor gönderebilir (günde en fazla beş). Göndersin mi?\n\nMetin olarak gönderilenler:\n  - bilgisayarınızın parçaları: CPU, ekran kartı ve sürücüsü, bellek, Windows sürümü, ekran\n  - launcher'ın sürümü, dili ve ayarları ile açık olan hileler\n  - oyunun sürümü, ne kadar süre çalıştığı ve nasıl sona erdiği\n  - oyun günlüğünün başı ve sonu ile hız ölçümleri\n  - hangi raporların aynı launcher'dan geldiğini anlayabilmemiz için rastgele bir sayı ve kaç raporun gönderilmeden atlandığı\n\nBundan önce launcher, Windows kullanıcı adınızı, bilgisayar adınızı, oyuncu adınızı ve tüm klasör yollarını çıkarır. Bilgisayarınızdan başka hiçbir şey gönderilmez: kayıtlı oyunlar, resimler veya başka dosyalar gönderilmez.\n\nRaporlar bu projeye ait bir Google formuna gider ve onları projenin geliştiricileri okur. Her web sitesinde olduğu gibi, Google'ın sunucuları bilgisayarınızın internet adresini görür. Biz bu adresi almayız. Google ayrıca her raporun saatini kaydeder.\n\nOyun sona erdiğinde launcher kapalıysa rapor, launcher'ın bir sonraki açılışında gönderilir.\n\nBunu istediğiniz zaman Ayarlar > Gelişmiş bölümünden kapatabilirsiniz. Son gönderilen raporu da orada okuyabilirsiniz.

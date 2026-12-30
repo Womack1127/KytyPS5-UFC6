@@ -1574,6 +1574,10 @@ int LaunchCoreKeepCleanup(const wchar_t *runDir)
 
 static wchar_t g_gameRunDir[MAX_PATH];
 static void AutoReportDue(const wchar_t *log);   /* autoreport.inc */
+static int TryPick(const wchar_t *envFile, int crashRun);   /* tries.inc: a speed-up in testing for this game, its switches, that it has started, and whether it ended the last game */
+static void TryEnv(int arm);
+static void TryStarted(int arm, const wchar_t *log);
+static int TryWasOff(const wchar_t *log);
 static int g_playV[NLOPTS];   /* the settings the last game was started with, as the player had them (autoreport.inc) */
 
 static DWORD WINAPI Watch(void *arg)
@@ -1594,20 +1598,23 @@ static void Env(const wchar_t *name, const wchar_t *value) { SetEnvironmentVaria
 static void EnvGtWhere(const wchar_t *version) { Env(L"KYTY_GT_WHERE", LaunchVerTest(version) ? L"1" : NULL); }
 
 /* A file of KYTY_NAME=value lines (# = comment, empty value = unset). */
-static void EnvFile(const wchar_t *path)
+static int EnvFileNext(FILE *ef, wchar_t wn[128], wchar_t wv[384])      /* 0 = no more */
 {
-    FILE *ef = _wfopen(path, L"rt");
-    if (!ef) return;
     char line[512];
     while (fgets(line, sizeof line, ef)) {
         line[strcspn(line, "\r\n")] = 0;
         char *eq = strchr(line, '=');
         if (!eq || line[0] == '#') continue;
         *eq = 0;
-        wchar_t wn[128], wv[384];
-        if (!MultiByteToWideChar(CP_UTF8, 0, line, -1, wn, 128) || !MultiByteToWideChar(CP_UTF8, 0, eq + 1, -1, wv, 384)) continue;
-        Env(wn, wv[0] ? wv : NULL);
+        if (MultiByteToWideChar(CP_UTF8, 0, line, -1, wn, 128) && MultiByteToWideChar(CP_UTF8, 0, eq + 1, -1, wv, 384)) return 1;
     }
+    return 0;
+}
+static void EnvFile(const wchar_t *path)
+{
+    FILE *ef = _wfopen(path, L"rt"); wchar_t wn[128], wv[384];
+    if (!ef) return;
+    while (EnvFileNext(ef, wn, wv)) Env(wn, wv[0] ? wv : NULL);
     fclose(ef);
 }
 
@@ -1622,6 +1629,7 @@ static BOOL Spawn(wchar_t *cmd, const wchar_t *workDir, HANDLE out, DWORD flags,
 typedef struct { char *p; size_t n, cap; } Buf;
 static int ReadTrimmed(const wchar_t *path, Buf *b, size_t head, size_t tail);
 
+static void TryReportLine(Buf *r, const wchar_t *log);   /* tries.inc */
 static int CrashReason(const char *log, int up, wchar_t *out, int cap);
 enum { ASKED_NOT, ASKED_BASE, ASKED_KEPT };   /* CrashReason's up: Upscaler without PS5 Pro mode was off, on, on without effect */
 
@@ -1669,6 +1677,7 @@ void LaunchGetLastSession(LaunchSession *out)
     else if (!LaunchRunning() && RegReadDword(L"launch.last_exit", &c) && c != STILL_ACTIVE) { out->exitCode = c; out->exitKnown = 1; }
     if (g_testLog) out->ran = LRISK_SAVED | LRISK_MT;
     else if (RegReadDword(L"launch.last_risk", &c)) out->ran = c;
+    out->tryOff = TryWasOff(out->logFile);
     ReadUpscalerMode(out);
     if (out->exitKnown && out->logFile[0]) {
         Buf end = { 0 };
@@ -1887,6 +1896,8 @@ int LaunchStart(const int *v, const LaunchConfig *cfg, wchar_t *msg, int n)
        empty value = unset), applied after everything above. */
     wchar_t envFile[MAX_PATH];
     JoinPath(envFile, MAX_PATH, cfg->runDir, L"launcher-env.txt");
+    const int tryArm = TryPick(envFile, afterCrash);   /* test versions: a speed-up in testing, in some games (tries.inc); that file has the last word */
+    TryEnv(tryArm);
     EnvFile(envFile);
 
     if (g_dryStart) return 0;
@@ -1921,6 +1932,7 @@ int LaunchStart(const int *v, const LaunchConfig *cfg, wchar_t *msg, int n)
     RegWriteStr(L"launch.last_log", log);
     memcpy(g_playV, asked, sizeof g_playV);
     AutoReportDue(log);   /* a report goes out when this game has ended (autoreport.inc) */
+    TryStarted(tryArm, log);
     RegWriteDword(L"launch.last_exit", STILL_ACTIVE);
     RegWriteDword(L"launch.after_crash", (DWORD)afterCrash);
     {   /* what this run really uses (v is this start's: DLSS may have become FSR), for the advice after a crash */
@@ -1975,8 +1987,9 @@ void LaunchOpenLastLog(void)
                 "name=number" and "|" and nothing else; NULL = only its letters are looked at (MeasurePlain)
      MK_NEWEST  the newest line that starts like this
      MK_BEFORE  the newest one in front of the 30 seconds; `last` = how it ends
-     MK_COUNT   the launcher's own line: how many card-memory lines said "tight" and "failed" */
-enum { MK_WINDOW, MK_NEWEST, MK_BEFORE, MK_COUNT };
+     MK_COUNT   the launcher's own line: how many card-memory lines said "tight" and "failed"
+     MK_PERCENT as MK_NEWEST, for a line that can have "76.4%" and the name of a switch in it */
+enum { MK_WINDOW, MK_NEWEST, MK_BEFORE, MK_COUNT, MK_PERCENT };
 enum { MW_WHERE, MW_CACHE, MW_BUFFERS, MW_NEED };                         /* the first three rows */
 static const struct { const char *start, *name; int kind; const char *last; } MEASURES[] = {
     { "gt-where:",             "gt-where",          MK_WINDOW, "looks" },
@@ -1990,6 +2003,8 @@ static const struct { const char *start, *name; int kind; const char *last; } ME
     { "gt-draw:",              "gt-draw",           MK_WINDOW, NULL },
     { "windows-sched: ",       "windows-sched",     MK_NEWEST, NULL },
     { "fork-runs: s=",         "fork-runs",         MK_BEFORE, "| end" },
+    { "draw-template: ",       "draw-template",     MK_PERCENT, NULL },   /* only with the switches of tries.inc */
+    { "descriptor-buffer: ",   "descriptor-buffer", MK_PERCENT, NULL },
 };
 enum { NML = sizeof MEASURES / sizeof MEASURES[0] };
 
@@ -2307,6 +2322,13 @@ static int MeasurePlain(const char *l, int n)
     for (int i = 0; i + 1 < n; i++) if (l[i] == ':' && l[i + 1] == '/') return 0;
     return n <= MLINE;
 }
+static int MeasurePercent(const char *l, int n)   /* the same, with "KYTY_DRAW_TEMPLATE", and with "%" behind a number and a blank, a bracket or nothing behind it */
+{
+    char t[MLINE + 1];
+    if (n > MLINE) return 0;
+    for (int i = 0; i < n; i++) t[i] = l[i] == '_' || (l[i] == '%' && i && isdigit((unsigned char)l[i - 1]) && (i + 1 == n || l[i + 1] == ' ' || l[i + 1] == ')')) ? '.' : l[i];
+    return MeasurePlain(t, n);
+}
 /* Which 30 seconds count as evidence (ufc6/lab/tools/gtdecide.py, refusal() and contradiction(), has the same rules): -1, or
    the first MR_ that speaks against them. A line that this run never has is not missed: older engines do not write it
    (has[]; MeasureFind sets it, too, when the log ends inside the write).
@@ -2380,8 +2402,8 @@ static int MeasureFind(const char *log, size_t size, Measure *m)
         cards |= LogStarts(l, n, "card-memory: now at ") && MeasurePlain(l, n);
         for (int i = 0; i < NML; i++) {
             const int kind = MEASURES[i].kind, tail = kind == MK_BEFORE ? (int)strlen(MEASURES[i].last) : 0;
-            if ((kind != MK_NEWEST && kind != MK_BEFORE) || !LogStarts(l, n, MEASURES[i].start) || n < tail || !MeasurePlain(l, n)) continue;
-            if (kind == MK_NEWEST) { m->l[i] = l; m->n[i] = n; }
+            if ((kind != MK_NEWEST && kind != MK_BEFORE && kind != MK_PERCENT) || !LogStarts(l, n, MEASURES[i].start) || n < tail || !(kind == MK_PERCENT ? MeasurePercent(l, n) : MeasurePlain(l, n))) continue;
+            if (kind != MK_BEFORE) { m->l[i] = l; m->n[i] = n; }
             else if (!memcmp(l + n - tail, MEASURES[i].last, (size_t)tail)) { fork[i] = l; forkN[i] = n; }
         }
     }
@@ -2621,6 +2643,10 @@ static const struct { unsigned bit; const wchar_t *off, *isOff; } RISK_STEPS[] =
 void LaunchCrashAdvice(const LaunchSession *s, unsigned now, wchar_t *out, int cap)
 {
     out[0] = 0;
+    if (s->tryOff) {                                                     /* before every setting of the player's: this one he did not switch on himself, and it is off already */
+        lstrcpynW(out, Tr(L"A speed-up that we are still testing was on in your last game, which did not end normally. The speed-up is off on this PC now: play again before you change a setting."), cap);
+        return;
+    }
     if (!s->exitKnown || !s->exitCode || s->selfExit || s->hint == LHINT_SAID) return;
     /* a run an older launcher started: go by the settings as they are */
     unsigned ran = s->ran & LRISK_SAVED ? s->ran : now;
@@ -3090,6 +3116,7 @@ int LaunchMakeReport(const int *v, const LaunchConfig *cfg, const wchar_t *extra
     }
 
     ReportSettings(&r, v, s.upMode);
+    TryReportLine(&r, s.logFile);
 
     /* the files: report.txt, the last game's log and GPU log, the patch the game ran with */
     int nf = 1;
@@ -3166,6 +3193,7 @@ int LaunchMakeReport(const int *v, const LaunchConfig *cfg, const wchar_t *extra
 }
 
 #include "autoreport.inc"   /* reports that a test version sends by itself */
+#include "tries.inc"        /* a speed-up in testing that a test version switches on in some games, and what the reports say of it */
 
 /* ---------------------------------------------------------------- EasySMX X20 daemon */
 static INIT_ONCE g_x20CsOnce = INIT_ONCE_STATIC_INIT;
@@ -3867,7 +3895,7 @@ static int SelfTestMeasure(int rounds)
     n += SelfTestTake(want + n, strstr(lg, "now at 120s") - 13, "card-memory: "); n += SelfTestTake(want + n, lg, "latency: n 3,"); n += SelfTestTake(want + n, text, "gt-stops: ");
     n += SelfTestTake(want + n, text, "gt-draw: "); n += SelfTestTake(want + n, HEAD, "windows-sched: "); n += SelfTestTake(want + n, lg, "fork-runs: s=5.0 frames=3 ");
     want[n - 1] = 0;
-    if (SelfTestFind(lg, &m) != NML || m.none) return 9240;
+    if (SelfTestFind(lg, &m) != NML - 2 || m.none) return 9240;           /* all kinds but the two of a speed-up in testing (tries_test.inc) */
     if (MeasureText(&m, NML, 1, text) != (int)strlen(want) || strcmp(text, want)) return 9240;
     IssueUrl(url, FIELDS, lg, 0, &m);                                     /* all of it is over LINKMEASURE: the last lines went */
     if ((n = SelfTestLink(url, L"&measure=", got, sizeof got)) < 0 || wcslen(url) > LINKMAX || UrlMeasure(got, NULL) + 9 > LINKMEASURE) return 9241;
@@ -4335,6 +4363,7 @@ static int SelfTestBaseUpscale(const char *miniPatch)
 }
 
 #include "autoreport_test.inc"   /* SelfTestAutoReport */
+#include "tries_test.inc"        /* SelfTestTries */
 
 int LaunchSelfTest(void)
 {
@@ -5040,6 +5069,8 @@ int LaunchSelfTest(void)
         if (wp) return wp;
         const int ar = SelfTestAutoReport();
         if (ar) return ar;
+        const int tr = SelfTestTries(MINI_PATCH);
+        if (tr) return tr;
     }
 
     /* 6. Real portheon-patch.json byte-for-byte check (if present on this PC) */
