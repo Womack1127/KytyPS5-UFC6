@@ -1374,7 +1374,7 @@ static void PageSettings(int x, int y0, int w)
 
     if (g_setTab == LTAB_GAME) {
         /* Player name text box card */
-        const wchar_t *about = Tr(L"Your name in the game, up to 16 letters. Letters with accents and Cyrillic letters count as 2, Korean letters as 3.");
+        const wchar_t *about = Tr(L"Your name in the game has 16 places. A to Z, digits and spaces take 1, most other letters 2, Korean, Japanese and Chinese letters 3, emoji 4.");
         int nh = Max(S(70), S(50) + WrapH(F_BODY, about, w - S(300)));
         Box(x, ly, w, nh, S(8), SURF, g_editName ? ACC : LINE);
         Text(F_NAME, TXT, x + S(16), ly + S(12), S(220), S(22), Tr(L"Player name"), 0);
@@ -4148,6 +4148,13 @@ static int NameScreenTest(void)
     NameClick(); for (int i = 0; i < 4; i++) NameKeys(L"\b");
     Proc(NULL, WM_KEYDOWN, VK_RETURN, 0); if (lstrlenW(g_cfg.userName) != 7) bad = 9236;   /* an empty box keeps the name there was */
     wcscpy(g_cfg.userName, L"ABCDEFGHIJKLMNOP"); if (!NameShows(L"16/16", 0)) bad = 9237;   /* a full one says so without a click, too */
+    {   /* a typed name is there at the next start. In the tests' own key: LaunchAutoReportTest chooses it, and TourStart deletes it */
+        static LaunchConfig next; int v[NLOPTS];
+        LaunchAutoReportTest(g_tourAuto = 1); wcscpy(g_cfg.userName, L"Old"); TourDraw(S(1120));
+        NameClick(); NameKeys(L"\b\b\bNew"); g_demo = 0; Proc(NULL, WM_KEYDOWN, VK_RETURN, 0); g_demo = 1;
+        LaunchLoad(v, &next); if (wcscmp(next.userName, L"New")) bad = 9236;
+        TourStart();
+    }
     const int dpi = g_dpi;
     for (int l = -1; l < UiLangCount() && !bad; l++) for (int d = 96; d <= 144 && !bad; d += 48) {
         UiLangSet(l < 0 ? UILANG_TEST : l); g_dpi = d; MakeFonts(); TourPage(45, &over); TourDraw(S(960));

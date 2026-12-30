@@ -539,7 +539,7 @@ void LaunchLoad(int *v, LaunchConfig *cfg)
         RegReadStr(L"launch.path_dlss", cfg->dlssDir, MAX_PATH);
         RegReadStr(L"launch.path_shaders", cfg->shaderDir, MAX_PATH);
         RegReadStr(L"launch.path_x20", cfg->x20Dir, MAX_PATH);
-        wchar_t name[512];                               /* one that an older launcher or a hand wrote can be too long, or hold half a letter */
+        wchar_t name[512] = L"";                         /* (a value of no bytes at all is read, but writes nothing) one that an older launcher or a hand wrote can be too long, or hold half a letter */
         if (RegReadStr(L"launch.user_name", name, 512)) LaunchNameCut(name, cfg->userName);
         LaunchDetectDefaultPaths(cfg, 0);
     }
@@ -4438,6 +4438,9 @@ static int SelfTestName(void)
     wcscpy(s, KOR CYR L"a"); LaunchNameBack(s, &half); LaunchNameBack(s, &half); if (!NameIs(s, KOR, L"3/16")) return 9153;
     LaunchNameBack(s, &half); LaunchNameBack(s, &half); if (!NameIs(s, L"", L"0/16")) return 9153;
     if (NameTyped(s, BIGB) != 1 || NameTyped(s, BIGA L"a") || NameTyped(s, L"\"") != 1 || !NameIs(s, L"a", L"1/16")) return 9153;   /* a half alone and a quote are none */
+    if (NameTyped(s, BIGA L"b" BIGB) != 1 || !NameIs(s, L"ab", L"2/16")) return 9153;   /* a first half does not wait behind another letter or a Backspace */
+    if (!LaunchNameType(s, &half, BIGA[0])) return 9153;
+    LaunchNameBack(s, &half); if (LaunchNameType(s, &half, BIGB[0]) || !NameIs(s, L"a", L"1/16")) return 9153;
     static const struct { const wchar_t *stored, *name, *count; } OLD[] = {
         { L"ABCDE" KOR KOR KOR KOR KOR, L"ABCDE" KOR KOR KOR, L"14/16" },                          /* 20 bytes, the 16th is in the middle of a letter */
         { L"AB" CYR CYR CYR CYR CYR CYR CYR CYR CYR, L"AB" CYR CYR CYR CYR CYR CYR CYR, L"16/16" }, /* 20 bytes, the 16th ends one */
@@ -4445,6 +4448,10 @@ static int SelfTestName(void)
         { L"ABCDEFGHIJKLM" BIGA, L"ABCDEFGHIJKLM", L"13/16" },                                     /* what older launchers kept of that sign */
         { BIGB L"A\"B\x7F\tC", L"ABC", L"3/16" }, { L" A B ", L" A B ", L"5/16" }, { L"ABCDEFGHIJKLMNOPQRSTUVWXYZABCDEFGHIJKLMNOPQRSTUVWXYZ", L"ABCDEFGHIJKLMNOP", L"16/16" } };
     for (int i = 0; i < (int)(sizeof OLD / sizeof OLD[0]); i++) if (LaunchNameCut(OLD[i].stored, t) != LaunchNameBytes(t) || !NameIs(t, OLD[i].name, OLD[i].count)) return 9154;
+    /* what the help text under "Player name" says of each group */
+    static const struct { const wchar_t *text; int bytes; } GROUP[] = { { L"A", 1 }, { L"z", 1 }, { L"7", 1 }, { L" ", 1 },
+        { L"\xE9", 2 }, { L"\x0131", 2 }, { L"\x03A9", 2 }, { CYR, 2 }, { KOR, 3 }, { L"\x3042", 3 }, { L"\x30AB", 3 }, { L"\x4E2D", 3 }, { BIGA BIGB, 4 } };
+    for (int i = 0; i < (int)(sizeof GROUP / sizeof GROUP[0]); i++) if (LaunchNameBytes(GROUP[i].text) != GROUP[i].bytes) return 9154;
     int bad = 0, v[NLOPTS]; static LaunchConfig c;
     g_testKey = 1; RegDeleteKeyW(HKEY_CURRENT_USER, Key());              /* the same names in the registry (its own key), as the launcher starts */
     for (int i = 0; i < (int)(sizeof OLD / sizeof OLD[0]) && !bad; i++) {
@@ -4454,11 +4461,15 @@ static int SelfTestName(void)
         if (!RegReadStr(L"launch.user_name", t, 32) || wcscmp(t, OLD[i].name)) bad = 9155;
     }
     RegWriteStr(L"launch.user_name", L""); LaunchLoad(v, &c); wcscpy(s, c.userName);   /* no name, or nothing that can be one: as ever */
-    RegWriteStr(L"launch.user_name", BIGA L"\""); LaunchLoad(v, &c);
+    RegWriteStr(L"launch.user_name", BIGA L"\""); LaunchLoad(v, &c); wcscpy(t, c.userName);
+    HKEY hk;                                                             /* and a value of no bytes at all, which RegWriteStr cannot write */
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, Key(), 0, KEY_SET_VALUE, &hk) || RegSetValueExW(hk, L"launch.user_name", 0, REG_SZ, (const BYTE *)L"", 0)) bad = 9155;
+    else RegCloseKey(hk);
+    LaunchLoad(v, &c);
 #ifdef UFC6_PUBLIC
-    if (!bad && (wcscmp(s, L"Player") || wcscmp(c.userName, L"Player"))) bad = 9155;
+    if (!bad && (wcscmp(s, L"Player") || wcscmp(t, L"Player") || wcscmp(c.userName, L"Player"))) bad = 9155;
 #else
-    if (!bad && (wcscmp(s, L"Kyty") || wcscmp(c.userName, L"Kyty"))) bad = 9155;
+    if (!bad && (wcscmp(s, L"Kyty") || wcscmp(t, L"Kyty") || wcscmp(c.userName, L"Kyty"))) bad = 9155;
 #endif
     RegDeleteKeyW(HKEY_CURRENT_USER, Key()); g_testKey = 0;
     if (bad) return bad;

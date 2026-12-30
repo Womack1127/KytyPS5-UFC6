@@ -981,8 +981,8 @@ en: Graphics preset
 to: 그래픽 프리셋
 
 # at: Settings page
-# note: The number at the box counts the same way, like 15/16. Any letter that is not one of A to Z counts as 2, so also ñ, ç, ğ, ı, ş
-en: Your name in the game, up to 16 letters. Letters with accents and Cyrillic letters count as 2, Korean letters as 3.
+# note: "places" = what the number at the box counts, like 15/16. Do not write "bytes"
+en: Your name in the game has 16 places. A to Z, digits and spaces take 1, most other letters 2, Korean, Japanese and Chinese letters 3, emoji 4.
 to:
 
 # at: Settings page

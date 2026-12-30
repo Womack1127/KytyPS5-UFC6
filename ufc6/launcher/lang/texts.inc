@@ -648,7 +648,7 @@ static const wchar_t *const LANG_TEXTS[] = {   /* every translatable text, sorte
     L"Your last game crashed (code 0x%08lX). Please report it: on GitHub, or on the Dynasty Team Discord server.",
     L"Your last game crashed.\n\nStart this one as a crash report run\? The game then writes extra details, so \"Report a problem\" can show us exactly what went wrong.\n\nThis run only: about a third less FPS and Multi-thread rendering off. Your settings stay as they are.\n\nYes = crash report run\nNo = start normally",
     L"Your last start kept PS5 Pro mode: that copy of the game does not take this.",
-    L"Your name in the game, up to 16 letters. Letters with accents and Cyrillic letters count as 2, Korean letters as 3.",
+    L"Your name in the game has 16 places. A to Z, digits and spaces take 1, most other letters 2, Korean, Japanese and Chinese letters 3, emoji 4.",
     L"Your own layout",
     L"Your settings already match this PC.\n",
     L"another game (%s)",
