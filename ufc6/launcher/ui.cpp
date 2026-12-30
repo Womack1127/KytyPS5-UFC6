@@ -8,6 +8,8 @@
      UFC6-Cheats.exe --selftest      backend self-check, exit code 0 = passed
      UFC6-Cheats.exe --readonly      shows everything, writes nothing into the game
      UFC6-Cheats.exe --demo [page]   demo data (0-4 cheats, 5 home, 6-12 settings tabs)
+     UFC6-Cheats.exe --lang <code>   in this language, this time only (pt-BR, es, ru, ko, tr, en; test = the marked test language)
+     UFC6-Cheats.exe --pages <folder> [--lang <code>] [--width <n>] [--dpi <n>]   every page as a PNG file, no window
      UFC6-Cheats.exe --nvidia-fetch-test   fetches NVIDIA's files from NVIDIA into a temporary folder, exit code 0 = they arrived */
 #define _CRT_SECURE_NO_WARNINGS
 #include <windows.h>
@@ -20,11 +22,13 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <wctype.h>
 #include <math.h>
 #include <urlmon.h>
 #include <tlhelp32.h>
 #include "core.h"
 #include "launch.h"
+#include "lang.h"
 #include "brand.h"
 
 #pragma comment(lib, "gdiplus.lib")
@@ -111,21 +115,49 @@ static HFONT MkFont(int px, int weight, const wchar_t *face)
                        CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH, face);
 }
 
+/* The fonts for text. In English they are Segoe UI, as ever. Another language can name the family its letters need
+   (lang\\ko.txt: Malgun Gothic, which every Windows 10 and 11 has): then nothing depends on how Windows replaces letters
+   that a font does not have. When the PC lacks that family it is Segoe UI again, and Windows replaces them. */
+static struct { HFONT *f; int px, weight; const wchar_t *face; HFONT smaller[3]; } g_type[] = {
+    { &F_HERO, 32, 700, L"Segoe UI" }, { &F_PLAY, 15, 700, L"Segoe UI" }, { &F_TITLE, 20, 600, L"Segoe UI Semibold" },
+    { &F_SECT, 12, 600, L"Segoe UI Semibold" }, { &F_NAME, 14, 600, L"Segoe UI Semibold" }, { &F_BODY, 13, 400, L"Segoe UI" },
+    { &F_SMALL, 11, 400, L"Segoe UI" }, { &F_SMALLB, 11, 600, L"Segoe UI Semibold" }, { &F_ICON, 15, 400, L"Segoe MDL2 Assets" },
+    { &F_NUM, 13, 600, L"Segoe UI Semibold" } };
+enum { NTYPE = sizeof g_type / sizeof g_type[0] };
+
+static int CALLBACK FamilySeen(const LOGFONTW *, const TEXTMETRICW *, DWORD, LPARAM seen) { *(int *)seen = 1; return 0; }
+static const wchar_t *FaceOf(int lang)   /* the family that language names, when this PC has it; NULL = the launcher's own */
+{
+    const wchar_t *want = UiLangFont(lang);
+    if (!want[0]) return NULL;
+    LOGFONTW lf; ZeroMemory(&lf, sizeof lf); lf.lfCharSet = DEFAULT_CHARSET; lstrcpynW(lf.lfFaceName, want, LF_FACESIZE);
+    int seen = 0; HDC dc = CreateCompatibleDC(NULL);
+    if (dc) { EnumFontFamiliesExW(dc, &lf, FamilySeen, (LPARAM)&seen, 0); DeleteDC(dc); }
+    return seen ? want : NULL;
+}
+static const wchar_t *LangFace(void) { return FaceOf(UiLangGet()); }
+
 static void MakeFonts(void)
 {
-    HFONT *f[] = { &F_HERO, &F_PLAY, &F_TITLE, &F_SECT, &F_NAME, &F_BODY, &F_SMALL, &F_SMALLB, &F_ICON, &F_NUM };
-    for (int i = 0; i < 10; i++) if (*f[i]) DeleteObject(*f[i]);
-    F_HERO   = MkFont(32, 700, L"Segoe UI");
-    F_PLAY   = MkFont(15, 700, L"Segoe UI");
-    F_TITLE  = MkFont(20, 600, L"Segoe UI Semibold");
-    F_SECT   = MkFont(12, 600, L"Segoe UI Semibold");
-    F_NAME   = MkFont(14, 600, L"Segoe UI Semibold");
-    F_BODY   = MkFont(13, 400, L"Segoe UI");
-    F_SMALL  = MkFont(11, 400, L"Segoe UI");
-    F_SMALLB = MkFont(11, 600, L"Segoe UI Semibold");
-    F_ICON   = MkFont(15, 400, L"Segoe MDL2 Assets");
-    F_NUM    = MkFont(13, 600, L"Segoe UI Semibold");
+    const wchar_t *own = LangFace();
+    for (int i = 0; i < NTYPE; i++) {
+        if (*g_type[i].f) DeleteObject(*g_type[i].f);
+        for (int k = 0; k < 3; k++) if (g_type[i].smaller[k]) { DeleteObject(g_type[i].smaller[k]); g_type[i].smaller[k] = NULL; }
+        *g_type[i].f = MkFont(g_type[i].px, g_type[i].weight, own && g_type[i].f != &F_ICON ? own : g_type[i].face);
+    }
     g_px = g_dpi >= 144 ? 2 : 1;
+}
+
+/* The same font one, two or three pixels smaller, never under 9: for a longer language in a place that cannot grow. */
+static HFONT Smaller(HFONT f, int step)
+{
+    for (int i = 0; i < NTYPE; i++) if (*g_type[i].f == f) {
+        if (f == F_ICON || g_type[i].px - step < 9) return NULL;
+        HFONT &h = g_type[i].smaller[step - 1];
+        if (!h) { const wchar_t *own = LangFace(); h = MkFont(g_type[i].px - step, g_type[i].weight, own ? own : g_type[i].face); }
+        return h;
+    }
+    return NULL;
 }
 
 static void MakeBuffer(int w, int h)
@@ -187,16 +219,109 @@ static int TextW(HFONT f, const wchar_t *s)
     SIZE z = { 0, 0 }; SelectObject(g_dc, f); GetTextExtentPoint32W(g_dc, s, lstrlenW(s), &z); return z.cx;
 }
 
+/* ---- longer languages
+   English is drawn exactly as before there were languages. In another one (Flex) a text can be longer than its place:
+   rows and boxes grow with it, buttons get wider where there is room, and where neither is possible Text() takes a
+   smaller font, then ends the text with "..." and shows all of it when the mouse is over it (g_tip). */
+static int Flex(void) { return UiLangGet() != UILANG_EN; }
+
+struct Tip { RECT r; const wchar_t *text; };
+static Tip g_tip[128]; static int g_ntip;
+static wchar_t g_tipText[32768]; static int g_tipUsed;
+static int g_mx = -1, g_my = -1;   /* the mouse, -1 = not over the window */
+
+static void AddTip(int x, int y, int w, int h, const wchar_t *s)
+{
+    int n = lstrlenW(s) + 1;
+    if (g_ntip >= (int)(sizeof g_tip / sizeof g_tip[0]) || g_tipUsed + n > (int)(sizeof g_tipText / sizeof g_tipText[0])) return;
+    Tip &t = g_tip[g_ntip++];
+    SetRect(&t.r, x, y, x + w, y + h);
+    t.text = (const wchar_t *)memcpy(g_tipText + g_tipUsed, s, n * sizeof(wchar_t)); g_tipUsed += n;
+}
+static int TipAt(int x, int y)
+{
+    POINT p = { x, y };
+    for (int i = g_ntip - 1; i >= 0; i--) if (PtInRect(&g_tip[i].r, p)) return i;
+    return -1;
+}
+
+/* What a page put on the screen, for the tests and --pages: every text with the place it really takes (NULL = not asked for).
+   owner: texts of one control (a button, a picker) belong together; a control without a text has its place in here too. */
+struct Seen { RECT r; int owner, cut; wchar_t *text; };
+static Seen *g_seen; static int g_nseen, g_owner, g_owners;
+enum { MAXSEEN = 4000 };
+static void See(int x, int y, int w, int h, const wchar_t *text, int cut)
+{
+    if (!g_seen || g_nseen >= MAXSEEN) return;
+    Seen &e = g_seen[g_nseen++];
+    SetRect(&e.r, x, y, x + w, y + h); e.owner = g_owner ? g_owner : -++g_owners; e.cut = cut; e.text = text ? _wcsdup(text) : NULL;
+}
+/* One control: what is drawn while this exists belongs to it. */
+struct Control {
+    int was;
+    Control(int x, int y, int w, int h) : was(g_owner) { if (!g_owner) { g_owner = ++g_owners; See(x, y, w, h, NULL, 0); } }
+    ~Control() { g_owner = was; }
+};
+
+static int WrapH(HFONT f, const wchar_t *s, int w)   /* how high a text is when it wraps at w */
+{
+    RECT r = { 0, 0, w, 0 };
+    if (!s || !s[0]) return 0;
+    SelectObject(g_dc, f); DrawTextW(g_dc, s, -1, &r, DT_NOPREFIX | DT_WORDBREAK | DT_CALCRECT);
+    return r.bottom;
+}
+static int WrapW(HFONT f, const wchar_t *s, int w)   /* and how wide its longest line is: a long word can be wider than w */
+{
+    RECT r = { 0, 0, w, 0 };
+    SelectObject(g_dc, f); DrawTextW(g_dc, s, -1, &r, DT_NOPREFIX | DT_WORDBREAK | DT_CALCRECT);
+    return r.right;
+}
+
 static int Text(HFONT f, unsigned c, int x, int y, int w, int h, const wchar_t *s, UINT fl)
 {
     if (w <= 0 || h <= 0 || !s || !s[0]) return 0;
     RECT r = { x, y, x + w, y + h };
+    UINT how = fl | DT_NOPREFIX | DT_END_ELLIPSIS | (fl & DT_WORDBREAK ? 0 : DT_SINGLELINE | DT_VCENTER);
+    int cut = 0;
+    if (Flex() && f != F_ICON) {
+        const HFONT full = f;
+        for (int step = 0; ; step++) {
+            HFONT t = step ? Smaller(full, step) : full;
+            cut = !t || (fl & DT_WORDBREAK ? WrapH(t, s, w) > h || WrapW(t, s, w) > w : TextW(t, s) > w);
+            if (t) f = t;
+            if (!cut || !t || step == 3) break;
+        }
+        if (cut) { AddTip(x, y, w, h, s); if (fl & DT_WORDBREAK) how |= DT_EDITCONTROL | DT_WORD_ELLIPSIS; }
+    }
     g_g->Flush(FlushIntentionSync);
     SelectObject(g_dc, f); SetTextColor(g_dc, Rgb(c));
-    DrawTextW(g_dc, s, -1, &r, fl | DT_NOPREFIX | DT_END_ELLIPSIS | (fl & DT_WORDBREAK ? 0 : DT_SINGLELINE | DT_VCENTER));
+    DrawTextW(g_dc, s, -1, &r, how);
     GdiFlush();
-    return TextW(f, s);
+    const int tw = TextW(f, s);
+    if (g_seen) {
+        int sw = fl & DT_WORDBREAK ? WrapW(f, s, w) : tw, sh = fl & DT_WORDBREAK ? WrapH(f, s, w) : WrapH(f, L"X", 1000);
+        int cw = sw > w ? w : sw, ch = sh > h ? h : sh, up = fl & DT_WORDBREAK ? 0 : (h - ch) / 2;
+        See(fl & DT_RIGHT ? x + w - cw : fl & DT_CENTER ? x + (w - cw) / 2 : x, y + up, cw, ch, s, fl & DT_WORDBREAK ? (sw > w || sh > h ? (cut ? 1 : 2) : 0) : sw > w);   /* one line that is too long ends with "..." */
+    }
+    return Flex() && tw > w ? w : tw;
 }
+
+/* A text of any length: wraps, and takes as much height as it needs. Only for longer languages. Returns that height. */
+static int Para(HFONT f, unsigned c, int x, int y, int w, const wchar_t *s, UINT fl = 0)
+{
+    int h = WrapH(f, s, w);
+    Text(f, c, x, y, w, h + S(1), s, fl | DT_WORDBREAK);
+    return h;
+}
+/* The width of a button: what it has in English, more in a language that needs more, at most most. */
+static int FitW(const wchar_t *s, int w, int most)
+{
+    if (!Flex()) return w;
+    int need = TextW(F_SMALLB, s) + S(22);
+    return need <= w ? w : need > most ? most : need;
+}
+static int Max(int a, int b) { return a > b ? a : b; }
+static int Min(int a, int b) { return a < b ? a : b; }
 
 /* ---- runtime key art (loaded from <gameDir>\sce_sys\, never embedded) */
 static Image *g_heroImg = NULL;
@@ -256,7 +381,7 @@ static int g_lvlSel = 5;
 static int g_dragMoney = -1, g_dragOpt = -1;
 static int g_sliderX = 0, g_sliderW = 0;
 static int g_dragThumb = 0, g_dragY0 = 0, g_dragS0 = 0, g_dragTrack = 0, g_dragMax = 0;
-static wchar_t g_toast[240]; static unsigned g_toastSeq; static DWORD g_toastUntil;
+static wchar_t g_toast[TOASTMAX]; static unsigned g_toastSeq; static DWORD g_toastUntil;
 static int g_autoFind = 0;
 
 /* launcher state */
@@ -267,7 +392,7 @@ static wchar_t g_gameVer[32];   /* the chosen game folder's version, "" = not kn
 static int g_gameNoInfo;        /* that folder has no readable sce_sys\\param.json (LaunchGameInfoMissing) */
 static LaunchGpuList g_gpus;
 static LaunchSession g_sess;
-static wchar_t g_launchMsg[300]; static int g_launchErr = 0;
+static wchar_t g_launchMsg[LLAUNCHMSG]; static int g_launchErr = 0;
 static int g_editName = 0;
 static wchar_t g_nameBuf[32];
 static X20Status g_x20st;
@@ -294,7 +419,7 @@ enum {
     H_BROWSE_PATH, H_DETECT_PATHS, H_ADV_TOGGLE,
     H_X20_TEST, H_X20_LOG, H_DLSS_DOWNLOAD, H_UPDATE, H_CHEATS_FOLDER, H_REPORT, H_AUTO, H_PTG_LOBBY, H_PTG_SOURCE,
     H_NVFG_SL, H_NVFG_UNLOCK, H_NVFG_DIR, H_NVFG_GET, H_BROWSE_ZAR,
-    H_CTL_TAB, H_CTL_KEY, H_CTL_PAD, H_CTL_RESET, H_CTL_SPEED
+    H_CTL_TAB, H_CTL_KEY, H_CTL_PAD, H_CTL_RESET, H_CTL_SPEED, H_UILANG_MENU
 };
 static int g_cheatsOpen = 0;   /* the sidebar's Cheats folder starts closed */
 
@@ -324,17 +449,25 @@ static void Money(wchar_t *out, int v)
     out[len] = 0;
 }
 
+/* Every message box goes through here. The tests read the text and answer No; nobody sees a box then. */
+static void (*g_say)(const wchar_t *text, const wchar_t *title);
+static int Say(HWND w, const wchar_t *text, const wchar_t *title, UINT how)
+{
+    if (g_say) { g_say(text, title); return IDNO; }
+    return MessageBoxW(w, text, title, how);
+}
+
 static void RefreshPaths(void)
 {
     if (g_demo) {
         ZeroMemory(&g_pstat, sizeof g_pstat);
         g_pstat.ok = 1;
         for (int i = 0; i < NLPATHS; i++) g_pstat.itemOk[i] = 1;
-        wcscpy(g_pstat.itemMsg[LPATH_RUN], L"Ready (kyty_emulator.exe)");
-        wcscpy(g_pstat.itemMsg[LPATH_GAME], L"Ready (eboot.bin found)");
-        wcscpy(g_pstat.itemMsg[LPATH_DLSS], g_lv[LO_PRO] == 2 ? L"Ready (AMD FSR)" : g_lv[LO_PRO] ? L"Ready" : L"Not needed (PS5 Pro is Off)");
-        wcscpy(g_pstat.itemMsg[LPATH_SHADERS], g_lv[LO_TUNED] ? L"Ready" : L"Not needed (Optimized shaders is Off)");
-        wcscpy(g_pstat.itemMsg[LPATH_X20], L"Ready");
+        wcscpy(g_pstat.itemMsg[LPATH_RUN], Tr(L"Ready (kyty_emulator.exe)"));
+        wcscpy(g_pstat.itemMsg[LPATH_GAME], Tr(L"Ready (eboot.bin found)"));
+        wcscpy(g_pstat.itemMsg[LPATH_DLSS], g_lv[LO_PRO] == 2 ? Tr(L"Ready (AMD FSR)") : g_lv[LO_PRO] ? Tr(L"Ready") : Tr(L"Not needed (PS5 Pro is Off)"));
+        wcscpy(g_pstat.itemMsg[LPATH_SHADERS], g_lv[LO_TUNED] ? Tr(L"Ready") : Tr(L"Not needed (Optimized shaders is Off)"));
+        wcscpy(g_pstat.itemMsg[LPATH_X20], Tr(L"Ready"));
         if (!g_lv[LO_PRO]) g_pstat.itemOk[LPATH_DLSS] = 2;
         if (!g_lv[LO_TUNED]) g_pstat.itemOk[LPATH_SHADERS] = 2;
         g_x20st.state = g_lv[LO_X20] ? X20_RUNNING : X20_STOPPED;
@@ -363,9 +496,9 @@ static int NvDlssOnlyMissing(void)
 static const wchar_t *NvBusyText(wchar_t *buf, int n)
 {
     LONG pct = g_nvPct;
-    if (g_nvStep) lstrcpynW(buf, L"Unpacking...", n);
-    else if (pct >= 0) _snwprintf(buf, n, L"Downloading %ld%%", pct);
-    else lstrcpynW(buf, L"Downloading...", n);
+    if (g_nvStep) lstrcpynW(buf, Tr(L"Unpacking..."), n);
+    else if (pct >= 0) _snwprintf(buf, n, Tr(L"Downloading %ld%%"), pct);
+    else lstrcpynW(buf, Tr(L"Downloading..."), n);
     buf[n - 1] = 0;
     return buf;
 }
@@ -373,6 +506,7 @@ static const wchar_t *NvBusyText(wchar_t *buf, int n)
 /* ---- reusable UI components */
 static void Toggle(int x, int y, float v, int dim)
 {
+    Control own(x, y, S(42), S(22));
     int w = S(42), h = S(22); float k = (float)S(16), in = (h - k) / 2.f;
     unsigned on = dim ? Mix(SURF, ACC, .45f) : ACC, track = Mix(SURF2, on, v), knob = Mix(TXT2, WHITE, v);
     FillRR((float)x, (float)y, (float)w, (float)h, h / 2.f, Mix(LINE2, on, v));
@@ -380,26 +514,45 @@ static void Toggle(int x, int y, float v, int dim)
     Dot(x + in + k / 2 + (w - 2 * in - k) * v, y + h / 2.f, k / 2, knob);
 }
 
-static int Pill(int xr, int y, const wchar_t *s, unsigned col, int dot)
+/* most: the room there is (0 = enough), for a longer language */
+static int Pill(int xr, int y, const wchar_t *s, unsigned col, int dot, int most = 0)
 {
-    int tw = TextW(F_SMALLB, s), h = S(22), w = tw + S(16) + (dot ? S(12) : 0), x = xr - w;
+    int tw = TextW(F_SMALLB, s), h = S(22), extra = S(16) + (dot ? S(12) : 0);
+    if (most && Flex() && tw + extra > most) tw = most - extra;
+    int w = tw + extra, x = xr - w;
+    if (tw <= 0) return 0;
+    Control own(x, y, w, h);
     FillRR((float)x, (float)y, (float)w, (float)h, h / 2.f, Mix(SURF, col, .16f));
     if (dot) Dot((float)(x + S(8) + S(3)), y + h / 2.f, (float)S(3), col);
     Text(F_SMALLB, col, x + S(8) + (dot ? S(12) : 0), y, tw + S(4), h, s, 0);
     return w;
 }
 
-static int BadgeL(int x, int y, const wchar_t *s, unsigned col)
+static int BadgeL(int x, int y, const wchar_t *s, unsigned col, int most = 0)
 {
     int tw = TextW(F_SMALLB, s) + S(14), h = S(19);
+    if (most && Flex() && tw > most) tw = most;
+    if (tw <= S(14)) return 0;
+    Control own(x, y, tw, h);
     Box(x, y, tw, h, S(9), Mix(SURF, col, .10f), Mix(SURF, col, .55f));
-    Text(F_SMALLB, col, x, y, tw, h, s, DT_CENTER);
+    if (Flex()) Text(F_SMALLB, col, x + S(5), y, tw - S(10), h, s, DT_CENTER);
+    else Text(F_SMALLB, col, x, y, tw, h, s, DT_CENTER);
     return tw;
 }
 
-static void Segmented(int x, int y, const wchar_t **items, int n, int sel, int segw, int kind, int a, int disabled = 0)
+/* The width of one choice of a picker: what it has in English; wider for a longer language, as far as most (all of them) allows. */
+static int SegW(const wchar_t *const *items, int n, int segw, int most)
+{
+    if (!Flex()) return segw;
+    int need = segw;
+    for (int i = 0; i < n; i++) need = Max(need, TextW(F_SMALLB, items[i]) + S(14));
+    return n * need + 2 * S(2) > most ? Max((most - 2 * S(2)) / n, S(20)) : need;
+}
+
+static void Segmented(int x, int y, const wchar_t *const *items, int n, int sel, int segw, int kind, int a, int disabled = 0)
 {
     int h = S(30);
+    Control own(x, y, n * segw + 2 * S(2), h);
     Box(x, y, n * segw + 2 * S(2), h, S(7), BG0, disabled ? LINE : LINE);
     for (int i = 0; i < n; i++) {
         int sx = x + S(2) + i * segw;
@@ -408,13 +561,15 @@ static void Segmented(int x, int y, const wchar_t **items, int n, int sel, int s
         else if (!disabled && Over(kind, a, i))
             FillRR((float)sx, (float)(y + S(2)), (float)segw, (float)(h - 2 * S(2)), (float)S(5), SURF2);
         unsigned tc = disabled ? TXT3 : (i == sel ? TXT : TXT2);
-        Text(i == sel && !disabled ? F_SMALLB : F_SMALL, tc, sx, y, segw, h, items[i], DT_CENTER);
+        int in = Flex() ? S(3) : 0;
+        Text(i == sel && !disabled ? F_SMALLB : F_SMALL, tc, sx + in, y, segw - 2 * in, h, items[i], DT_CENTER);
         if (!disabled) AddHot(sx, y, segw, h, kind, a, i);
     }
 }
 
 static void Button(int x, int y, int w, int h, const wchar_t *s, int style, int kind, int a, int b = 0, int disabled = 0)
 {
+    Control own(x, y, w, h);
     int over = !disabled && Over(kind, a, b);
     if (style == 0) {
         unsigned bg = disabled ? SURF2 : (over ? ACC_HI : ACC);
@@ -425,7 +580,8 @@ static void Button(int x, int y, int w, int h, const wchar_t *s, int style, int 
         Box(x, y, w, h, S(7), over ? Mix(SURF, ACC, .22f) : Mix(SURF, ACC, .12f), Mix(SURF, ACC, .55f));
     }
     unsigned tc = disabled ? TXT3 : (style == 0 ? WHITE : style == 1 ? TXT : style == 3 ? ACC_HI : (over ? TXT : TXT2));
-    Text(F_SMALLB, tc, x, y, w, h, s, DT_CENTER);
+    int in = Flex() ? S(6) : 0;
+    Text(F_SMALLB, tc, x + in, y, w - 2 * in, h, s, DT_CENTER);
     if (!disabled) AddHot(x, y, w, h, kind, a, b);
 }
 
@@ -467,6 +623,7 @@ static void Mark(int x, int y, int size)
 static void PlayButton(int x, int y, int w, int h, const wchar_t *icon, const wchar_t *word, int kind, int a)
 {
     int over = Over(kind, a, 0);
+    Control own(x, y, w, h);
     GraphicsPath box; BuildRR(box, (float)x, (float)y, (float)w, (float)h, (float)S(10));
     SolidBrush blue(Gc(over ? ACC_HI : ACC)); g_g->FillPath(&blue, &box);
     GraphicsState st = g_g->Save();
@@ -530,7 +687,7 @@ static unsigned RiskNow(void)
 static void ReadSession(void)
 {
     LaunchGetLastSession(&g_sess);
-    if (g_sess.selfExit && !g_sess.why[0]) LaunchSelfExitText(LaunchGameInfoMissing(g_cfg.gameDir), g_sess.why, 240);
+    if (g_sess.selfExit && !g_sess.why[0]) LaunchSelfExitText(LaunchGameInfoMissing(g_cfg.gameDir), g_sess.why, LWHY);
 }
 
 static void PagePlay(int x, int y0, int w)
@@ -545,7 +702,7 @@ static void PagePlay(int x, int y0, int w)
 
     /* Top-left tag */
     wchar_t idle[64]; _snwprintf(idle, 64, g_gameVer[0] ? L"KYTY PS5  \x00B7  %.6s" : L"KYTY PS5", g_gameVer); idle[63] = 0;
-    const wchar_t *tag = running ? L"RUNNING" : (elsewhere ? L"RUNNING (EXTERNAL)" : idle);
+    const wchar_t *tag = running ? Tr(L"RUNNING") : (elsewhere ? Tr(L"RUNNING (EXTERNAL)") : idle);
     unsigned tagCol = (running || elsewhere) ? OK : TXT2;
     int tagW = TextW(F_SMALLB, tag) + S(26);
     FillRR((float)(x + S(24)), (float)(y + S(22)), (float)tagW, (float)S(24), (float)S(12), BG0, 200);
@@ -553,124 +710,155 @@ static void PagePlay(int x, int y0, int w)
     Text(F_SMALLB, tagCol, x + S(44), y + S(22), tagW - S(20), S(24), tag, 0);
 
     /* Bottom-left title + active preset summary */
-    wchar_t sum[220];
-    LaunchFormatSummary(g_lv, sum, 220);
-    Text(F_HERO, WHITE, x + S(24), y + hh - S(112), w - S(260), S(42), L"UFC 6", 0);
-    Text(F_NAME, TXT, x + S(24), y + hh - S(64), w - S(260), S(24), sum, 0);
-    wchar_t last[100]; LaunchLastStartText(&g_sess, last, 100);
-    const wchar_t *sub = running ? L"Game launched from this launcher. Cheats apply automatically."
-                       : elsewhere ? L"Game detected in memory. Cheats are connected and live."
+    wchar_t sum[LSUMMARY];
+    LaunchFormatSummary(g_lv, sum, LSUMMARY);
+    wchar_t last[200]; LaunchLastStartText(&g_sess, last, 200);
+    const wchar_t *sub = running ? Tr(L"Game launched from this launcher. Cheats apply automatically.")
+                       : elsewhere ? Tr(L"Game detected in memory. Cheats are connected and live.")
                        : !g_pstat.ok && g_pstat.itemOk[LPATH_RUN] && !g_pstat.itemOk[LPATH_GAME]
-                           ? L"Choose your UFC 6 game folder once (the folder with eboot.bin), then press PLAY."
-                       : g_dlssBusy == 2 ? L"Getting NVIDIA's frame generation files. PLAY comes back when it is done."
-                       : g_dlssBusy ? L"Getting NVIDIA's DLSS file. PLAY comes back when it is done."
-                       : NvDlssOnlyMissing() ? L"One download is missing: NVIDIA's DLSS file. Press GET DLSS."
-                       : !g_pstat.ok ? L"One or more required paths need attention before launching."
+                           ? Tr(L"Choose your UFC 6 game folder once (the folder with eboot.bin), then press PLAY.")
+                       : g_dlssBusy == 2 ? Tr(L"Getting NVIDIA's frame generation files. PLAY comes back when it is done.")
+                       : g_dlssBusy ? Tr(L"Getting NVIDIA's DLSS file. PLAY comes back when it is done.")
+                       : NvDlssOnlyMissing() ? Tr(L"One download is missing: NVIDIA's DLSS file. Press GET DLSS.")
+                       : !g_pstat.ok ? Tr(L"One or more required paths need attention before launching.")
                        : last[0] ? last
-                       : L"Ready to launch with tuned engine switches and active patches.";
-    Text(F_BODY, (!g_pstat.ok || g_dlssBusy) && !running && !elsewhere ? WARN : TXT2, x + S(24), y + hh - S(38), w - S(260), S(22), sub, 0);
+                       : Tr(L"Ready to launch with tuned engine switches and active patches.");
+    unsigned subCol = (!g_pstat.ok || g_dlssBusy) && !running && !elsewhere ? WARN : TXT2;
+    int more = 0;   /* a longer language: the line below wraps, and what is above it moves up */
+    if (Flex() && TextW(F_BODY, sub) > w - S(260)) {
+        int sh = WrapH(F_BODY, sub, w - S(260));
+        more = Max(sh - S(18), 0);
+        Para(F_BODY, subCol, x + S(24), y + hh - S(18) - sh, w - S(260), sub);
+    } else
+        Text(F_BODY, subCol, x + S(24), y + hh - S(38), w - S(260), S(22), sub, 0);
+    Text(F_HERO, WHITE, x + S(24), y + hh - S(112) - more, w - S(260), S(42), L"UFC 6", 0);
+    Text(F_NAME, TXT, x + S(24), y + hh - S(64) - more, w - S(260), S(24), sum, 0);
 
     /* Bottom-right big Play CTA */
     int pbw = S(196), pbh = S(50), pbx = x + w - S(24) - pbw, pby = y + hh - S(24) - pbh;
     if (running || elsewhere) {
         Box(pbx, pby, pbw, pbh, S(10), Mix(BG0, OK, .16f), Mix(BG0, OK, .55f));
-        Dot((float)(pbx + S(52)), pby + pbh / 2.f, (float)S(5), OK);
-        Text(F_PLAY, OK, pbx + S(14), pby, pbw - S(14), pbh, L"RUNNING", DT_CENTER);
+        Control own(pbx, pby, pbw, pbh);
+        Dot((float)(Flex() ? pbx + S(20) : pbx + S(52)), pby + pbh / 2.f, (float)S(5), OK);
+        Text(F_PLAY, OK, pbx + S(14), pby, pbw - S(14), pbh, Tr(L"RUNNING"), DT_CENTER);
     } else if (!g_pstat.ok && g_pstat.itemOk[LPATH_RUN] && !g_pstat.itemOk[LPATH_GAME]) {
         /* first start: the one thing missing is the game folder, so the big button asks for it */
-        PlayButton(pbx, pby, pbw, pbh, L"\xE8B7", L"CHOOSE GAME", H_BROWSE_PATH, LPATH_GAME);
+        PlayButton(pbx, pby, pbw, pbh, L"\xE8B7", Tr(L"CHOOSE GAME"), H_BROWSE_PATH, LPATH_GAME);
     } else if (g_dlssBusy) {
         /* NVIDIA's files are on their way: how far, where PLAY is */
-        wchar_t busy[32];
+        wchar_t busy[96];
         Box(pbx, pby, pbw, pbh, S(10), SURF2, LINE2);
-        Text(F_NAME, TXT2, pbx, pby, pbw, pbh, NvBusyText(busy, 32), DT_CENTER);
+        Text(F_NAME, TXT2, pbx, pby, pbw, pbh, NvBusyText(busy, 96), DT_CENTER);
     } else if (NvDlssOnlyMissing()) {
         /* PS5 Pro + DLSS on an RTX card and only NVIDIA's file is missing: the big button gets it */
-        PlayButton(pbx, pby, pbw, pbh, L"\xE896", L"GET DLSS", H_DLSS_DOWNLOAD, 0);
+        PlayButton(pbx, pby, pbw, pbh, L"\xE896", Tr(L"GET DLSS"), H_DLSS_DOWNLOAD, 0);
     } else if (!g_pstat.ok) {
         Box(pbx, pby, pbw, pbh, S(10), SURF2, LINE2);
-        Text(F_PLAY, TXT3, pbx, pby, pbw, pbh, L"PLAY", DT_CENTER);
+        Text(F_PLAY, TXT3, pbx, pby, pbw, pbh, Tr(L"PLAY"), DT_CENTER);
     } else {
-        PlayButton(pbx, pby, pbw, pbh, L"\xE768", L"PLAY", H_PLAY, 0);
+        PlayButton(pbx, pby, pbw, pbh, L"\xE768", Tr(L"PLAY"), H_PLAY, 0);
     }
     y += hh + S(16);
 
     /* 2. Path error banner if any required path is missing */
     if (!g_pstat.ok) {
-        int eh = S(52);
+        const wchar_t *text = NvDlssOnlyMissing() && LaunchBaseUpscale(g_lv) ? Tr(L"DLSS needs NVIDIA's file (about 60 MB). Download it, or turn Upscaling off.")
+             : NvDlssOnlyMissing() ? Tr(L"PS5 Pro + DLSS needs NVIDIA's DLSS file (about 60 MB). Download it, or turn off PS5 Pro.")
+                                 : g_pstat.summary;
+        wchar_t busy[96];
+        const int choose = g_pstat.itemOk[LPATH_RUN] && !g_pstat.itemOk[LPATH_GAME];
+        const wchar_t *label = choose ? Tr(L"Choose folder") : NvDlssOnlyMissing() ? (g_dlssBusy ? NvBusyText(busy, 96) : Tr(L"Download")) : Tr(L"Fix paths");
+        int bw = FitW(label, S(116), S(200)), tw = w - bw - S(74), eh = S(52);
+        if (Flex()) eh = Max(eh, WrapH(F_BODY, text, tw) + S(22));
         Box(x, y, w, eh, S(8), Mix(SURF, ERRC, .14f), Mix(SURF, ERRC, .55f));
         Text(F_ICON, ERRC, x + S(16), y, S(22), eh, L"\xE7BA", 0);
-        Text(F_BODY, TXT, x + S(44), y, w - S(190), eh,
-             NvDlssOnlyMissing() && LaunchBaseUpscale(g_lv) ? L"DLSS needs NVIDIA's file (about 60 MB). Download it, or turn Upscaling off."
-             : NvDlssOnlyMissing() ? L"PS5 Pro + DLSS needs NVIDIA's DLSS file (about 60 MB). Download it, or turn off PS5 Pro."
-                                 : g_pstat.summary, 0);
-        if (g_pstat.itemOk[LPATH_RUN] && !g_pstat.itemOk[LPATH_GAME])
-            Button(x + w - S(130), y + S(10), S(116), S(32), L"Choose folder", 3, H_BROWSE_PATH, LPATH_GAME);
-        else if (NvDlssOnlyMissing()) {
-            wchar_t busy[32];
-            Button(x + w - S(130), y + S(10), S(116), S(32), g_dlssBusy ? NvBusyText(busy, 32) : L"Download", 3, H_DLSS_DOWNLOAD, 0, 0, g_dlssBusy);
-        } else
-            Button(x + w - S(130), y + S(10), S(116), S(32), L"Fix paths", 3, H_GOTO_SET, LTAB_ADVANCED);
+        if (Flex()) Para(F_BODY, TXT, x + S(44), y + (eh - WrapH(F_BODY, text, tw)) / 2, tw, text);
+        else Text(F_BODY, TXT, x + S(44), y, tw, eh, text, 0);
+        const int by = Flex() ? y + (eh - S(32)) / 2 : y + S(10);
+        if (choose)
+            Button(x + w - S(14) - bw, by, bw, S(32), label, 3, H_BROWSE_PATH, LPATH_GAME);
+        else if (NvDlssOnlyMissing())
+            Button(x + w - S(14) - bw, by, bw, S(32), label, 3, H_DLSS_DOWNLOAD, 0, 0, g_dlssBusy);
+        else
+            Button(x + w - S(14) - bw, by, bw, S(32), label, 3, H_GOTO_SET, LTAB_ADVANCED);
         y += eh + S(14);
     }
 
     /* 2b. An older game version: what does not fit it is left out, and we want to hear about it */
     if (g_pstat.ok && !running && !elsewhere && LaunchGameVersionOld(g_gameVer)) {
-        int eh = S(58); wchar_t vm[64];
-        _snwprintf(vm, 64, L"Your game is version %.6s", g_gameVer); vm[63] = 0;
+        const wchar_t *text = Tr(L"It should work as well as 01.006, and we are still testing that. If something is missing or it crashes, please click Report a problem.");
+        int eh = Flex() ? S(42) + WrapH(F_SMALL, text, w - S(60)) : S(58); wchar_t vm[160];
+        _snwprintf(vm, 160, Tr(L"Your game is version %.6s"), g_gameVer); vm[159] = 0;
         Box(x, y, w, eh, S(8), Mix(SURF, WARN, .12f), Mix(SURF, WARN, .50f));
         Text(F_ICON, WARN, x + S(16), y, S(22), eh, L"\xE7BA", 0);
         Text(F_NAME, TXT, x + S(44), y + S(8), w - S(60), S(22), vm, 0);
-        Text(F_SMALL, TXT2, x + S(44), y + S(30), w - S(60), S(20),
-             L"It should work as well as 01.006, and we are still testing that. If something is missing or it crashes, please click Report a problem.", 0);
+        if (Flex()) Para(F_SMALL, TXT2, x + S(44), y + S(32), w - S(60), text);
+        else Text(F_SMALL, TXT2, x + S(44), y + S(30), w - S(60), S(20), text, 0);
         y += eh + S(14);
     }
 
     /* 2c. A game folder without its sce_sys files: PLAY still works, but players with such folders reported
        crashes at the start (GitHub #13, #36, #38) */
     if (g_pstat.ok && !running && !elsewhere && g_gameNoInfo) {
-        int eh = S(76);
+        const wchar_t *text = g_gameNoInfo == 1 ? Tr(L"The game should start without sce_sys\\param.json, too. If it crashes, copy the whole sce_sys folder from your game dump "
+                                 L"next to eboot.bin.")
+                               : Tr(L"The file sce_sys\\param.json is missing, and eboot.bin is not from a UFC 6 version we know. The game may crash at the "
+                                 L"start. Please check that this is your UFC 6 folder.");
+        int bw = FitW(Tr(L"Choose folder"), S(116), S(200)), tw = w - bw - S(74), eh = Flex() ? Max(S(76), S(44) + WrapH(F_SMALL, text, tw)) : S(76);
         Box(x, y, w, eh, S(8), Mix(SURF, WARN, .12f), Mix(SURF, WARN, .50f));
         Text(F_ICON, WARN, x + S(16), y, S(22), eh, L"\xE7BA", 0);
-        Text(F_NAME, TXT, x + S(44), y + S(8), w - S(190), S(22), g_gameNoInfo == 1 ? L"One game file is missing" : L"This may not be UFC 6", 0);
-        Text(F_SMALL, TXT2, x + S(44), y + S(31), w - S(190), S(38),
-             g_gameNoInfo == 1 ? L"The game should start without sce_sys\\param.json, too. If it crashes, copy the whole sce_sys folder from your game dump "
-                                 L"next to eboot.bin."
-                               : L"The file sce_sys\\param.json is missing, and eboot.bin is not from a UFC 6 version we know. The game may crash at the "
-                                 L"start. Please check that this is your UFC 6 folder.", DT_WORDBREAK);
-        Button(x + w - S(130), y + (eh - S(32)) / 2, S(116), S(32), L"Choose folder", 3, H_BROWSE_PATH, LPATH_GAME);
+        Text(F_NAME, TXT, x + S(44), y + S(8), tw, S(22), g_gameNoInfo == 1 ? Tr(L"One game file is missing") : Tr(L"This may not be UFC 6"), 0);
+        if (Flex()) Para(F_SMALL, TXT2, x + S(44), y + S(31), tw, text);
+        else Text(F_SMALL, TXT2, x + S(44), y + S(31), tw, S(38), text, DT_WORDBREAK);
+        Button(x + w - S(14) - bw, y + (eh - S(32)) / 2, bw, S(32), Tr(L"Choose folder"), 3, H_BROWSE_PATH, LPATH_GAME);
         y += eh + S(14);
     }
 
     /* 3. Launch result message (if any) */
     if (g_launchMsg[0]) {
-        int mh = S(42);
+        int mh = Flex() ? Max(S(42), WrapH(F_SMALL, g_launchMsg, w - S(56)) + S(18)) : S(42);
         unsigned mc = g_launchErr ? WARN : OK;
         Box(x, y, w, mh, S(8), Mix(SURF, mc, .10f), Mix(SURF, mc, .45f));
         Text(F_ICON, mc, x + S(14), y, S(20), mh, g_launchErr ? L"\xE7BA" : L"\xE73E", 0);
-        Text(F_SMALL, TXT, x + S(40), y, w - S(56), mh, g_launchMsg, 0);
+        if (Flex()) Para(F_SMALL, TXT, x + S(40), y + (mh - WrapH(F_SMALL, g_launchMsg, w - S(56))) / 2, w - S(56), g_launchMsg);
+        else Text(F_SMALL, TXT, x + S(40), y, w - S(56), mh, g_launchMsg, 0);
         y += mh + S(14);
     }
 
     /* 3b. The last game ended with an error: offer the report */
     if (!running && !elsewhere && g_sess.exitKnown && (g_sess.exitCode || g_sess.selfExit)) {
-        wchar_t cm[160], adv[280];
-        LaunchCrashAdvice(&g_sess, RiskNow(), adv, 280);                 /* which setting to turn off next, or empty */
+        wchar_t cm[360], adv[LADVICE];
+        LaunchCrashAdvice(&g_sess, RiskNow(), adv, LADVICE);             /* which setting to turn off next, or empty */
         int eh = (g_sess.why[0] ? S(72) : adv[0] ? S(36) : S(52)) + (adv[0] ? S(38) : 0);
-        _snwprintf(cm, 160, L"Your last game crashed (code 0x%08lX). Please report it: on GitHub, or on the Dynasty Team Discord server.", g_sess.exitCode); cm[159] = 0;
+        _snwprintf(cm, 360, Tr(L"Your last game crashed (code 0x%08lX). Please report it: on GitHub, or on the Dynasty Team Discord server."), g_sess.exitCode); cm[359] = 0;
+        int bw = FitW(Tr(L"Report a problem"), S(136), S(220)), tw = w - bw - S(74);
+        const wchar_t *what = g_sess.why[0] ? g_sess.why : cm;
+        int wh = 0, ah = 0;
+        if (Flex()) {   /* as high as its texts */
+            wh = WrapH(F_SMALL, what, tw); ah = WrapH(F_SMALL, adv, tw);
+            eh = Max(S(52), S(20) + (g_sess.why[0] ? S(21) : 0) + wh + (adv[0] ? ah + S(6) : 0));
+        }
         Box(x, y, w, eh, S(8), Mix(SURF, WARN, .12f), Mix(SURF, WARN, .50f));
         Text(F_ICON, WARN, x + S(16), y, S(22), eh, L"\xE7BA", 0);
-        int ay = y + S(30);
-        if (g_sess.why[0]) {                                             /* a cause we know: say what to do about it */
-            Text(F_NAME, TXT, x + S(44), y + S(7), w - S(210), S(20), L"Why your last game closed", 0);
-            Text(F_SMALL, TXT2, x + S(44), y + S(28), w - S(210), S(38), g_sess.why, DT_WORDBREAK);
-            ay = y + S(68);
-        } else if (adv[0])
-            Text(F_SMALL, TXT2, x + S(44), y + S(8), w - S(210), S(20), cm, 0);
-        else
-            Text(F_BODY, TXT, x + S(44), y, w - S(210), eh, cm, 0);
-        if (adv[0]) Text(F_SMALL, TXT, x + S(44), ay, w - S(210), S(38), adv, DT_WORDBREAK);
-        Button(x + w - S(150), y + (eh - S(32)) / 2, S(136), S(32), L"Report a problem", 3, H_REPORT, 0);
+        if (Flex()) {
+            int ty = y + S(9);
+            if (g_sess.why[0]) { Text(F_NAME, TXT, x + S(44), ty - S(2), tw, S(20), Tr(L"Why your last game closed"), 0); ty += S(21); }
+            else if (!adv[0]) ty = y + (eh - wh) / 2;
+            ty += Para(F_SMALL, TXT2, x + S(44), ty, tw, what) + S(6);
+            if (adv[0]) Para(F_SMALL, TXT, x + S(44), ty, tw, adv);
+        } else {
+            int ay = y + S(30);
+            if (g_sess.why[0]) {                                         /* a cause we know: say what to do about it */
+                Text(F_NAME, TXT, x + S(44), y + S(7), tw, S(20), Tr(L"Why your last game closed"), 0);
+                Text(F_SMALL, TXT2, x + S(44), y + S(28), tw, S(38), g_sess.why, DT_WORDBREAK);
+                ay = y + S(68);
+            } else if (adv[0])
+                Text(F_SMALL, TXT2, x + S(44), y + S(8), tw, S(20), cm, 0);
+            else
+                Text(F_BODY, TXT, x + S(44), y, tw, eh, cm, 0);
+            if (adv[0]) Text(F_SMALL, TXT, x + S(44), ay, tw, S(38), adv, DT_WORDBREAK);
+        }
+        Button(x + w - S(14) - bw, y + (eh - S(32)) / 2, bw, S(32), Tr(L"Report a problem"), 3, H_REPORT, 0);
         y += eh + S(14);
     }
 
@@ -679,47 +867,48 @@ static void PagePlay(int x, int y0, int w)
 
     /* Card 1: Last Session */
     Box(x, y, cw, ch, S(10), SURF, LINE);
-    Text(F_SECT, TXT3, x + S(18), y + S(14), cw - S(36), S(20), L"LAST SESSION", 0);
-    const wchar_t *ts = g_sess.timestamp[0] ? g_sess.timestamp : L"No sessions yet";
+    Text(F_SECT, TXT3, x + S(18), y + S(14), cw - S(36), S(20), Tr(L"LAST SESSION"), 0);
+    const wchar_t *ts = g_sess.timestamp[0] ? g_sess.timestamp : Tr(L"No sessions yet");
     Text(F_NAME, TXT, x + S(18), y + S(40), cw - S(36), S(24), ts, 0);
     Text(F_SMALL, TXT2, x + S(18), y + S(66), cw - S(36), S(20),
-         g_sess.logName[0] ? g_sess.logName : L"Logs save to _Logs\\<time>_play.log", 0);
+         g_sess.logName[0] ? g_sess.logName : Tr(L"Logs save to _Logs\\<time>_play.log"), 0);
     if (g_sess.logFile[0]) {
-        Button(x + S(18), y + ch - S(42), (cw - S(44)) / 2, S(28), L"Open log", 1, H_LASTLOG, 0);
-        Button(x + S(26) + (cw - S(44)) / 2, y + ch - S(42), (cw - S(44)) / 2, S(28), L"Logs folder", 1, H_LOGS, 0);
+        Button(x + S(18), y + ch - S(42), (cw - S(44)) / 2, S(28), Tr(L"Open log"), 1, H_LASTLOG, 0);
+        Button(x + S(26) + (cw - S(44)) / 2, y + ch - S(42), (cw - S(44)) / 2, S(28), Tr(L"Logs folder"), 1, H_LOGS, 0);
     } else {
-        Button(x + S(18), y + ch - S(42), cw - S(36), S(28), L"Open logs folder", 1, H_LOGS, 0);
+        Button(x + S(18), y + ch - S(42), cw - S(36), S(28), Tr(L"Open logs folder"), 1, H_LOGS, 0);
     }
 
     /* Card 2: Graphics Profile */
     int x2 = x + cw + gap;
     Box(x2, y, cw, ch, S(10), SURF, LINE);
-    Text(F_SECT, TXT3, x2 + S(18), y + S(14), cw - S(36), S(20), L"GRAPHICS PROFILE", 0);
+    Text(F_SECT, TXT3, x2 + S(18), y + S(14), cw - S(36), S(20), Tr(L"GRAPHICS PROFILE"), 0);
     int pre = LaunchDetectPreset(g_lv);
-    wchar_t ptitle[64]; _snwprintf(ptitle, 64, L"%s Preset", LPRESET_NAME[pre]);
+    wchar_t ptitle[160]; ptitle[159] = 0; _snwprintf(ptitle, 159, Tr(L"%s Preset"), Tr(LPRESET_NAME[pre]));
     Text(F_NAME, TXT, x2 + S(18), y + S(40), cw - S(36), S(24), ptitle, 0);
-    wchar_t ginfo[96];
-    _snwprintf(ginfo, 96, L"Shadows: %s  \x00B7  Crowd: %s",
-               LOPTS[LO_SHADOWQ].vals[g_lv[LO_SHADOWQ]], LOPTS[LO_CROWD].vals[g_lv[LO_CROWD]]);
-    Text(F_SMALL, TXT2, x2 + S(18), y + S(66), cw - S(36), S(20), ginfo, 0);
-    Button(x2 + S(18), y + ch - S(42), cw - S(36), S(28), L"Graphics settings", 1, H_GOTO_SET, LTAB_GRAPHICS);
+    wchar_t ginfo[240]; ginfo[239] = 0;
+    _snwprintf(ginfo, 239, Tr(L"Shadows: %s  \x00B7  Crowd: %s"),
+               Tr(LOPTS[LO_SHADOWQ].vals[g_lv[LO_SHADOWQ]]), Tr(LOPTS[LO_CROWD].vals[g_lv[LO_CROWD]]));
+    if (Flex() && TextW(F_SMALL, ginfo) > cw - S(36)) Text(F_SMALL, TXT2, x2 + S(18), y + S(66), cw - S(36), S(34), ginfo, DT_WORDBREAK);   /* two lines */
+    else Text(F_SMALL, TXT2, x2 + S(18), y + S(66), cw - S(36), S(20), ginfo, 0);
+    Button(x2 + S(18), y + ch - S(42), cw - S(36), S(28), Tr(L"Graphics settings"), 1, H_GOTO_SET, LTAB_GRAPHICS);
 
     /* Card 3: Cheats & Memory */
     int x3 = x2 + cw + gap;
     Box(x3, y, cw, ch, S(10), SURF, LINE);
-    Text(F_SECT, TXT3, x3 + S(18), y + S(14), cw - S(36), S(20), L"CHEATS", 0);
+    Text(F_SECT, TXT3, x3 + S(18), y + S(14), cw - S(36), S(20), Tr(L"CHEATS"), 0);
     int on = 0, want = 0;
     for (int c = 0; c < NCHEATS; c++) { if (g_s.state[c] == ST_ON) on++; if (g_s.want[c]) want++; }
-    wchar_t ctitle[64];
-    if (g_s.game == G_CONNECTED) _snwprintf(ctitle, 64, L"%d of %d active", on, NCHEATS);
-    else _snwprintf(ctitle, 64, L"%d armed for launch", want);
+    wchar_t ctitle[160]; ctitle[159] = 0;
+    if (g_s.game == G_CONNECTED) _snwprintf(ctitle, 159, Tr(L"%d of %d active"), on, NCHEATS);
+    else _snwprintf(ctitle, 159, Tr(L"%d armed for launch"), want);
     Text(F_NAME, TXT, x3 + S(18), y + S(40), cw - S(36), S(24), ctitle, 0);
-    wchar_t conn[64]; _snwprintf(conn, 64, g_gameVer[0] ? L"Connected to UFC 6 (%.6s)" : L"Connected to UFC 6", g_gameVer); conn[63] = 0;
+    wchar_t conn[160]; _snwprintf(conn, 160, g_gameVer[0] ? Tr(L"Connected to UFC 6 (%.6s)") : Tr(L"Connected to UFC 6"), g_gameVer); conn[159] = 0;
     const wchar_t *csub = g_s.game == G_CONNECTED ? conn
-                        : g_s.game == G_DENIED ? L"Run as administrator to attach"
-                        : L"Waiting for game process";
+                        : g_s.game == G_DENIED ? Tr(L"Run as administrator to attach")
+                        : Tr(L"Waiting for game process");
     Text(F_SMALL, g_s.game == G_CONNECTED ? OK : TXT2, x3 + S(18), y + S(66), cw - S(36), S(20), csub, 0);
-    Button(x3 + S(18), y + ch - S(42), cw - S(36), S(28), L"Manage cheats", 1, H_GOTO_CHEATS, 0);
+    Button(x3 + S(18), y + ch - S(42), cw - S(36), S(28), Tr(L"Manage cheats"), 1, H_GOTO_CHEATS, 0);
 
     y += ch + S(16);
 
@@ -727,29 +916,50 @@ static void PagePlay(int x, int y0, int w)
     wchar_t ptgFile[MAX_PATH];
     _snwprintf(ptgFile, MAX_PATH, L"%s\\ufc6_menu_layer.json", g_cfg.runDir); ptgFile[MAX_PATH - 1] = 0;
     if (g_demo || GetFileAttributesW(ptgFile) != INVALID_FILE_ATTRIBUTES) {
-        int oh = S(84), lg = S(56);
+        const wchar_t *about = g_lv[LO_ONLINE] ? Tr(L"Online mode is on: press F10 in game for lobbies. Overlay by thyaguster.")
+                             : Tr(L"Casual, Ranked and Championship lobbies. Turn on Online mode in Settings > Game. Overlay by thyaguster.");
+        const wchar_t *lab1 = Tr(L"Credits & source"), *lab2 = Tr(L"Online lobby");
+        int oh = S(84), lg = S(56), bw = Max(FitW(lab1, S(132), S(180)), FitW(lab2, S(132), S(180)));
+        int tx = x + S(16) + lg + S(14), tw = w - (tx - x) - 2 * bw - S(40);
+        if (Flex()) oh = Max(oh, S(52) + WrapH(F_SMALL, about, tw));
         Box(x, y, w, oh, S(10), SURF, LINE);
         if (Image *logo = PtgLogo())
             g_g->DrawImage(logo, (REAL)(x + S(16)), (REAL)(y + (oh - lg) / 2), (REAL)lg, (REAL)lg);
-        int tx = x + S(16) + lg + S(14), bw = S(132), tw = w - (tx - x) - 2 * bw - S(40);
-        Text(F_NAME, TXT, tx, y + S(14), tw, S(24), L"Parsectagon Online", 0);
-        Text(F_SMALL, TXT2, tx, y + S(40), tw, S(34),
-             g_lv[LO_ONLINE] ? L"Online mode is on: press F10 in game for lobbies. Overlay by thyaguster."
-                             : L"Casual, Ranked and Championship lobbies. Turn on Online mode in Settings > Game. Overlay by thyaguster.",
-             DT_WORDBREAK);
-        Button(x + w - S(16) - bw, y + (oh - S(32)) / 2, bw, S(32), L"Credits & source", 1, H_PTG_SOURCE, 0);
-        Button(x + w - S(24) - 2 * bw, y + (oh - S(32)) / 2, bw, S(32), L"Online lobby", 3, H_PTG_LOBBY, 0);
+        Text(F_NAME, TXT, tx, y + S(14), tw, S(24), Tr(L"Parsectagon Online"), 0);
+        Text(F_SMALL, TXT2, tx, y + S(40), tw, oh - S(50), about, DT_WORDBREAK);
+        Button(x + w - S(16) - bw, y + (oh - S(32)) / 2, bw, S(32), lab1, 1, H_PTG_SOURCE, 0);
+        Button(x + w - S(24) - 2 * bw, y + (oh - S(32)) / 2, bw, S(32), lab2, 3, H_PTG_LOBBY, 0);
         y += oh + S(16);
     }
 
     /* 5. Quick settings shortcuts row */
     int qh = S(54);
-    Box(x, y, w, qh, S(10), SURF, LINE);
-    Text(F_NAME, TXT, x + S(18), y, S(180), qh, L"Quick Settings", 0);
     int qx = x + S(160), qbw = S(102), qgap = S(8);
-    for (int t = 0; t < NLTABS && qx + qbw <= x + w - S(16); t++) {
-        Button(qx, y + S(12), qbw, S(30), LTAB_NAME[t], 1, H_GOTO_SET, t);
-        qx += qbw + qgap;
+    if (Flex()) {   /* each button as wide as its text, in as many rows as they need */
+        qx = Max(qx, x + S(34) + TextW(F_NAME, Tr(L"Quick Settings")));
+        int bx = qx, rows = 1;
+        for (int t = 0; t < NLTABS; t++) {
+            int bw = Max(S(78), TextW(F_SMALLB, Tr(LTAB_NAME[t])) + S(22));
+            if (bx > qx && bx + bw > x + w - S(16)) { bx = qx; rows++; }
+            bx += bw + qgap;
+        }
+        qh += (rows - 1) * S(38);
+        Box(x, y, w, qh, S(10), SURF, LINE);
+        Text(F_NAME, TXT, x + S(18), y, qx - x - S(24), qh, Tr(L"Quick Settings"), 0);
+        bx = qx; int by = y + S(12);
+        for (int t = 0; t < NLTABS; t++) {
+            int bw = Max(S(78), TextW(F_SMALLB, Tr(LTAB_NAME[t])) + S(22));
+            if (bx > qx && bx + bw > x + w - S(16)) { bx = qx; by += S(38); }
+            Button(bx, by, bw, S(30), Tr(LTAB_NAME[t]), 1, H_GOTO_SET, t);
+            bx += bw + qgap;
+        }
+    } else {
+        Box(x, y, w, qh, S(10), SURF, LINE);
+        Text(F_NAME, TXT, x + S(18), y, S(180), qh, Tr(L"Quick Settings"), 0);
+        for (int t = 0; t < NLTABS && qx + qbw <= x + w - S(16); t++) {
+            Button(qx, y + S(12), qbw, S(30), LTAB_NAME[t], 1, H_GOTO_SET, t);
+            qx += qbw + qgap;
+        }
     }
     y += qh + S(16);
 
@@ -783,101 +993,151 @@ static void DrawSettingRow(int optIdx, int x, int &y, int w)
     const LaunchOpt *o = &LOPTS[optIdx];
     int locked = 0;
     const wchar_t *lockNote = NULL;
-    if (optIdx == LO_WINSIZE && !g_lv[LO_WINDOW]) { locked = 1; lockNote = L"Active only in Windowed mode."; }
+    if (optIdx == LO_WINSIZE && !g_lv[LO_WINDOW]) { locked = 1; lockNote = Tr(L"Active only in Windowed mode."); }
     if (optIdx == LO_RES && g_lv[LO_PRO]) {
         locked = 1;
-        lockNote = LaunchBaseUpscale(g_lv) ? L"Set by Upscaler quality." : L"Set by DLSS quality (PS5 Pro).";
+        lockNote = LaunchBaseUpscale(g_lv) ? Tr(L"Set by Upscaler quality.") : Tr(L"Set by DLSS quality (PS5 Pro).");
     }
-    if (optIdx == LO_DLSS && !g_lv[LO_PRO]) { locked = 1; lockNote = g_lv[LO_BASEUP] ? L"Choose DLSS or FSR above first." : L"Turn on PS5 Pro above to choose upscaler quality."; }
-    if (optIdx == LO_FSRVER && g_lv[LO_PRO] != 2) { locked = 1; lockNote = g_lv[LO_BASEUP] ? L"Only for FSR." : L"Only for PS5 Pro + FSR."; }
-    if (optIdx == LO_FG && !g_lv[LO_PRO]) { locked = 1; lockNote = g_lv[LO_BASEUP] ? L"Choose DLSS or FSR above first." : L"Turn on PS5 Pro above to use frame generation."; }
-    if (optIdx == LO_LOWLAT && g_lv[LO_PRO] && g_lv[LO_FG] == 2) { locked = 1; lockNote = L"NVIDIA frame generation already uses Reflex."; }
-    if (optIdx == LO_BASEUP && !g_lv[LO_PRO]) { locked = 1; lockNote = L"Choose DLSS or FSR above first."; }
-    int nvfg = optIdx == LO_FG && g_lv[LO_FG] == 2 && !locked;
+    if (optIdx == LO_DLSS && !g_lv[LO_PRO]) { locked = 1; lockNote = g_lv[LO_BASEUP] ? Tr(L"Choose DLSS or FSR above first.") : Tr(L"Turn on PS5 Pro above to choose upscaler quality."); }
+    if (optIdx == LO_FSRVER && g_lv[LO_PRO] != 2) { locked = 1; lockNote = g_lv[LO_BASEUP] ? Tr(L"Only for FSR.") : Tr(L"Only for PS5 Pro + FSR."); }
+    if (optIdx == LO_FG && !g_lv[LO_PRO]) { locked = 1; lockNote = g_lv[LO_BASEUP] ? Tr(L"Choose DLSS or FSR above first.") : Tr(L"Turn on PS5 Pro above to use frame generation."); }
+    if (optIdx == LO_LOWLAT && g_lv[LO_PRO] && g_lv[LO_FG] == 2) { locked = 1; lockNote = Tr(L"NVIDIA frame generation already uses Reflex."); }
+    if (optIdx == LO_BASEUP && !g_lv[LO_PRO]) { locked = 1; lockNote = Tr(L"Choose DLSS or FSR above first."); }
+    const wchar_t *note = Tr(o->note);
+    if (optIdx == LO_BASEUP && g_lv[LO_BASEUP] && g_sess.upMode == LUP_KEPT)
+        note = Tr(L"Your last start kept PS5 Pro mode: that copy of the game does not take this.");
+    if (optIdx == LO_FG && LaunchBaseUpscale(g_lv)) note = Tr(L"Doubles shown frames (60 to 120). Needs DLSS or FSR and a 120 Hz+ screen.");
+    if (locked && lockNote) note = lockNote;
+    const wchar_t *name = Tr(o->name), *onOff[2] = { Tr(L"Off"), Tr(L"On") };
 
-    int h = S(o->kind == LK_COLOR ? 92 : nvfg ? 166 : 70);
+    /* What a picker offers, and how wide it is */
+    const wchar_t *items[11]; static wchar_t resLab[11][16];
+    int nitem = o->kind == LK_SEG ? o->nvals : 0, segw = 0;
+    for (int i = 0; i < nitem && i < 11; i++) {
+        if (optIdx == LO_RES) { LaunchResLabel(i, g_lv[LO_OUTPUT], resLab[i], 16); items[i] = resLab[i]; }   /* the 3D height of each step at the chosen output */
+        else items[i] = Tr(optIdx == LO_PRO ? LaunchUpscalerName(g_lv, i) : o->vals[i]);
+    }
+    if (nitem) segw = nitem > 9 ? S(50) : nitem > 5 ? S(56) : nitem == 5 ? S(64) : nitem == 4 ? S(72) : nitem == 3 ? S(82) : S(98);
+    int proW[3] = { S(64), S(126), S(112) };                             /* Off | PS5 Pro + DLSS | PS5 Pro + FSR */
+    const int onW = Flex() ? Max(S(38), Max(TextW(F_SMALLB, onOff[0]), TextW(F_SMALLB, onOff[1])) + S(4)) : S(38);
+
+    /* English: one line for the name and its badges, one for the help text, the control on the right.
+       A longer language: name, badges and help text take the lines they need beside the control, or above it when the
+       control leaves too little room. */
+    int nvfg = optIdx == LO_FG && g_lv[LO_FG] == 2 && !locked;
+    const int h0 = S(o->kind == LK_COLOR ? 92 : 70), tx = x + S(16), ty = y + S(12);
+    int h = h0, tw = w - S(340), cy0 = y, nameH = S(22), badgeRow = 0, noteH = S(20);
+    const wchar_t *bad1 = o->sure ? NULL : Tr(L"Experimental"), *bad2 = o->impact && o->impact[0] ? Tr(o->impact) : NULL;
+    if (Flex()) {
+        if (nitem) segw = SegW(items, nitem, segw, w - S(32));
+        if (optIdx == LO_PRO) for (int i = 0; i < 3; i++) proW[i] = Max(proW[i], TextW(F_SMALLB, items[i]) + S(16));
+        const int ctl = o->kind == LK_TOGGLE || o->kind == LK_TOGGLE_INV ? S(48) + onW : optIdx == LO_PRO ? proW[0] + proW[1] + proW[2] + S(4)
+                      : nitem ? nitem * segw + S(4) : o->kind == LK_SLIDER ? S(268) : o->kind == LK_LANG ? S(210) : o->kind == LK_GPU ? S(240)
+                      : 8 * S(22) + 7 * S(6) + S(10) + FitW(Tr(L"Custom..."), S(84), S(140));
+        const int stacked = w - S(32) - ctl - S(16) < S(220);
+        tw = stacked ? w - S(32) : w - S(32) - ctl - S(16);
+        nameH = Max(S(22), WrapH(F_NAME, name, tw) + S(3));
+        int nw = WrapW(F_NAME, name, tw), bw = (bad1 ? TextW(F_SMALLB, bad1) + S(20) : 0) + (bad2 ? TextW(F_SMALLB, bad2) + S(14) : 0);
+        badgeRow = bw && (nw + S(10) + bw > tw || nameH > S(24));
+        noteH = WrapH(F_BODY, note, tw);
+        const int text = S(12) + nameH + (badgeRow ? S(24) : 0) + S(3) + noteH + S(13);
+        h = stacked ? text + S(o->kind == LK_COLOR ? 62 : 42) : Max(h0, text);
+        cy0 = stacked ? y + text - S(20) : y + (h - h0) / 2;
+        if (stacked && o->kind == LK_COLOR) cy0 += S(4);
+    }
+    const int rowH = h;                                                  /* below it: what only NVIDIA frame generation has */
+    wchar_t miss[160], line[400], busy[96]; int unl = 0, nmiss = 0;
+    const wchar_t *unlText = NULL, *nvLab[3] = { NULL, NULL, NULL }; int nvW[3] = { S(170), S(170), S(170) };
+    if (nvfg) {
+        /* NVIDIA DLSS frame generation: NVIDIA's Streamline files go in the dlss folder (players get them
+           from NVIDIA); RTX 20/30 also need MFG Unlocker by dashdogy. Neither ships with this release. */
+        nmiss = LaunchNvFgStatus(&g_cfg, miss, 160, &unl);
+        if (nmiss == 6) lstrcpynW(line, Tr(L"NVIDIA's frame generation files are not in the dlss folder yet. Download gets them from NVIDIA (about 280 MB)."), 400);
+        else if (nmiss) _snwprintf(line, 400, Tr(L"Missing in the dlss folder: %s. Download gets them from NVIDIA (about 280 MB)."), miss);
+        else lstrcpynW(line, Tr(L"NVIDIA frame generation files found in the dlss folder."), 400);
+        line[399] = 0;
+        unlText = unl ? Tr(L"MFG Unlocker found: RTX 20/30 path on (experimental; turn on Hardware-accelerated GPU scheduling).")
+                      : Tr(L"RTX 40/50 need nothing more. RTX 20/30 (experimental): add MFGUnlocker.dll to the dlss folder.");
+        /* missing: the launcher fetches and unpacks NVIDIA's package itself; there: NVIDIA's page, as before */
+        nvLab[0] = nmiss && !g_demo ? (g_dlssBusy ? NvBusyText(busy, 96) : Tr(L"Download (NVIDIA)")) : Tr(L"Streamline (NVIDIA's page)");
+        nvLab[1] = Tr(L"Get MFG Unlocker"); nvLab[2] = Tr(L"Open dlss folder");
+        for (int i = 0; i < 3; i++) nvW[i] = FitW(nvLab[i], S(170), (w - S(52)) / 3);
+        h = rowH + (Flex() ? WrapH(F_SMALL, line, w - S(32)) + WrapH(F_SMALL, unlText, w - S(32)) + S(56) : S(96));
+    }
     int isRowToggle = (o->kind == LK_TOGGLE || o->kind == LK_TOGGLE_INV) && !locked;
     int over = isRowToggle && Over(H_LTOG, optIdx, 0);
     Box(x, y, w, h, S(8), over ? SURF2 : SURF, over ? LINE2 : LINE);
 
     /* Title + Experimental badge + Impact hint */
-    int tx = x + S(16), ty = y + S(12);
-    int nw = Text(F_NAME, locked ? TXT3 : TXT, tx, ty, w - S(340), S(22), o->name, 0);
-    int bx = tx + nw + S(10);
-    if (!o->sure) {
-        bx += BadgeL(bx, ty + S(2), L"Experimental", WARN) + S(6);
-    }
-    if (o->impact && o->impact[0]) {
+    int nw;
+    if (Flex()) { nw = WrapW(F_NAME, name, tw); Para(F_NAME, locked ? TXT3 : TXT, tx, ty + S(2), tw, name); }
+    else nw = Text(F_NAME, locked ? TXT3 : TXT, tx, ty, tw, S(22), name, 0);
+    int bx = badgeRow ? tx : tx + nw + S(10), by = badgeRow ? ty + nameH : ty;
+    if (bad1) bx += BadgeL(bx, by + S(2), bad1, WARN, tx + tw - bx) + S(6);
+    if (bad2) {
         unsigned ic = wcsstr(o->impact, L"Very High") ? ERRC : wcsstr(o->impact, L"High") ? WARN : INFO;
-        BadgeL(bx, ty + S(2), o->impact, ic);
+        BadgeL(bx, by + S(2), bad2, ic, tx + tw - bx);
     }
-    const wchar_t *note = o->note;
-    if (optIdx == LO_BASEUP && g_lv[LO_BASEUP] && g_sess.upMode == LUP_KEPT)
-        note = L"Your last start kept PS5 Pro mode: that copy of the game does not take this.";
-    if (optIdx == LO_FG && LaunchBaseUpscale(g_lv)) note = L"Doubles shown frames (60 to 120). Needs DLSS or FSR and a 120 Hz+ screen.";
-    Text(F_BODY, locked ? TXT3 : TXT2, tx, y + S(37), w - S(340), S(20), locked && lockNote ? lockNote : note, 0);
+    if (Flex()) Para(F_BODY, locked ? TXT3 : TXT2, tx, ty + nameH + (badgeRow ? S(24) : 0) + S(3), tw, note);
+    else Text(F_BODY, locked ? TXT3 : TXT2, tx, y + S(37), tw, S(20), note, 0);
 
     /* Right-side control */
     int xr = x + w - S(16);
     if (o->kind == LK_TOGGLE || o->kind == LK_TOGGLE_INV) {
         int dispOn = (o->kind == LK_TOGGLE_INV) ? !g_lv[optIdx] : g_lv[optIdx];
-        Toggle(xr - S(42), y + S(24), (float)dispOn, locked);
-        Text(F_SMALLB, dispOn ? OK : TXT3, xr - S(86), y + S(24), S(38), S(22), dispOn ? L"On" : L"Off", DT_RIGHT);
+        Toggle(xr - S(42), cy0 + S(24), (float)dispOn, locked);
+        Text(F_SMALLB, dispOn ? OK : TXT3, xr - S(48) - onW, cy0 + S(24), onW, S(22), onOff[dispOn ? 1 : 0], DT_RIGHT);
         if (!locked) AddHot(x, y, w, h, H_LTOG, optIdx, 0);
     } else if (optIdx == LO_PRO) {
         /* Special: Off | PS5 Pro + DLSS | PS5 Pro + FSR */
-        int sw1 = S(64), sw2 = S(126), sw3 = S(112), totalW = sw1 + sw2 + sw3 + S(4);
-        int sx0 = xr - totalW, sy = y + S(20), sh = S(30);
+        int totalW = proW[0] + proW[1] + proW[2] + S(4);
+        int sx0 = xr - totalW, sy = cy0 + S(20), sh = S(30);
+        Control own(sx0, sy, totalW, sh);
         Box(sx0, sy, totalW, sh, S(7), BG0, LINE);
-        const wchar_t *labs[3] = { LaunchUpscalerName(g_lv, 0), LaunchUpscalerName(g_lv, 1), LaunchUpscalerName(g_lv, 2) };
-        int ws[3] = { sw1, sw2, sw3 };
+        const int *ws = proW;
         int cx = sx0 + S(2);
         for (int i = 0; i < 3; i++) {
             int dis = 0;
             int sel = (!dis && g_lv[LO_PRO] == i);
             if (sel) FillRR((float)cx, (float)(sy + S(2)), (float)ws[i], (float)(sh - S(4)), (float)S(5), SURF3);
             else if (!dis && Over(H_LSEG, LO_PRO, i)) FillRR((float)cx, (float)(sy + S(2)), (float)ws[i], (float)(sh - S(4)), (float)S(5), SURF2);
-            Text(sel ? F_SMALLB : F_SMALL, dis ? TXT3 : (sel ? TXT : TXT2), cx, sy, ws[i], sh, labs[i], DT_CENTER);
+            Text(sel ? F_SMALLB : F_SMALL, dis ? TXT3 : (sel ? TXT : TXT2), cx, sy, ws[i], sh, items[i], DT_CENTER);
             if (!dis) AddHot(cx, sy, ws[i], sh, H_LSEG, LO_PRO, i);
             cx += ws[i];
         }
     } else if (o->kind == LK_SEG) {
-        int segw = o->nvals > 9 ? S(50) : o->nvals > 5 ? S(56) : o->nvals == 5 ? S(64) : o->nvals == 4 ? S(72) : o->nvals == 3 ? S(82) : S(98);
-        int cw = o->nvals * segw + S(4);
-        const wchar_t **items = (const wchar_t **)o->vals;
-        static wchar_t resLab[11][16]; static const wchar_t *resPtr[11];
-        if (optIdx == LO_RES) {   /* the 3D height of each step at the chosen output */
-            for (int i = 0; i < o->nvals && i < 11; i++) { LaunchResLabel(i, g_lv[LO_OUTPUT], resLab[i], 16); resPtr[i] = resLab[i]; }
-            items = resPtr;
-        }
-        Segmented(xr - cw, y + S(20), items, o->nvals, g_lv[optIdx], segw, H_LSEG, optIdx, locked);
+        int cw = nitem * segw + S(4);
+        Segmented(xr - cw, cy0 + S(20), items, nitem, g_lv[optIdx], segw, H_LSEG, optIdx, locked);
     } else if (o->kind == LK_SLIDER) {
         int val = g_lv[optIdx];
-        int sw = S(200), sx = xr - S(58) - sw, cy = y + S(35), th = S(5);
+        int sw = S(200), sx = xr - S(58) - sw, cy = cy0 + S(35), th = S(5);
+        Control own(sx - S(8), cy0 + S(24), sw + S(66), S(22));
         float frac = (float)(val - o->minVal) / (float)(o->maxVal - o->minVal);
         float fx = sx + sw * frac;
         FillRR((float)sx, cy - th / 2.f, (float)sw, (float)th, th / 2.f, SURF3);
         FillRR((float)sx, cy - th / 2.f, fx - sx, (float)th, th / 2.f, ACC);
         Dot(fx, (float)cy, (float)S(8), BG0);
         Dot(fx, (float)cy, (float)S(6), WHITE);
-        AddHot(sx - S(10), y + S(16), sw + S(20), S(38), H_LSLIDER, optIdx, sx);
+        AddHot(sx - S(10), cy0 + S(16), sw + S(20), S(38), H_LSLIDER, optIdx, sx);
         /* store width via a global when drawing (all sliders share S(200)) */
         wchar_t vb[16]; _snwprintf(vb, 16, L"%d%%", val);
-        Text(F_NUM, TXT, xr - S(50), y + S(22), S(50), S(26), vb, DT_RIGHT);
+        Text(F_NUM, TXT, xr - S(50), cy0 + S(22), S(50), S(26), vb, DT_RIGHT);
     } else if (o->kind == LK_LANG) {
-        int bw = S(210), bx0 = xr - bw, by0 = y + S(20);
+        int bw = S(210), bx0 = xr - bw, by0 = cy0 + S(20);
+        Control own(bx0, by0, bw, S(30));
         int overB = Over(H_LANG_MENU, 0, 0);
         Box(bx0, by0, bw, S(30), S(7), overB ? SURF3 : SURF2, overB ? LINE2 : LINE);
         int idx = g_lv[LO_LANG]; if (idx < 0 || idx > 29) idx = 18;
-        Text(F_SMALLB, TXT, bx0 + S(12), by0, bw - S(34), S(30), LLANG_NAME[idx], 0);
+        Text(F_SMALLB, TXT, bx0 + S(12), by0, bw - S(34), S(30), Tr(LLANG_NAME[idx]), 0);
         Text(F_ICON, TXT2, bx0 + bw - S(24), by0, S(18), S(30), L"\xE70D", DT_CENTER);
         AddHot(bx0, by0, bw, S(30), H_LANG_MENU, 0, 0);
     } else if (o->kind == LK_GPU) {
-        int bw = S(240), bx0 = xr - bw, by0 = y + S(20);
+        int bw = S(240), bx0 = xr - bw, by0 = cy0 + S(20);
+        Control own(bx0, by0, bw, S(30));
         int overB = Over(H_GPU_MENU, 0, 0);
         Box(bx0, by0, bw, S(30), S(7), overB ? SURF3 : SURF2, overB ? LINE2 : LINE);
         wchar_t gl[140];
-        if (g_lv[LO_GPU] == 0) wcscpy(gl, L"Auto (default)");
+        if (g_lv[LO_GPU] == 0) lstrcpynW(gl, Tr(L"Auto (default)"), 140);
         else if (g_lv[LO_GPU] - 1 < g_gpus.count) _snwprintf(gl, 140, L"%d: %s", g_lv[LO_GPU] - 1, g_gpus.names[g_lv[LO_GPU] - 1]);
         else _snwprintf(gl, 140, L"GPU %d", g_lv[LO_GPU] - 1);
         gl[139] = 0;
@@ -885,15 +1145,16 @@ static void DrawSettingRow(int optIdx, int x, int &y, int w)
         Text(F_ICON, TXT2, bx0 + bw - S(24), by0, S(18), S(30), L"\xE70D", DT_CENTER);
         AddHot(bx0, by0, bw, S(30), H_GPU_MENU, 0, 0);
     } else if (o->kind == LK_COLOR) {
-        int swSz = S(22), gap = S(6), customW = S(84);
+        int swSz = S(22), gap = S(6), customW = FitW(Tr(L"Custom..."), S(84), S(140));
         int totalW = 8 * swSz + 7 * gap + S(10) + customW;
-        int cx = xr - totalW, cy = y + S(52);
+        int cx = xr - totalW, cy = cy0 + S(52);
+        if (Flex() && w - S(32) - totalW - S(16) < S(220)) cx = x + w - S(16) - totalW;
         unsigned cur = (unsigned)g_lv[LO_CTRL_COLOR];
         int isSet = (cur & 0x01000000u) != 0;
-        wchar_t clab[32];
+        wchar_t clab[64];
         if (isSet) _snwprintf(clab, 32, L"#%06X", cur & 0xFFFFFFu);
-        else wcscpy(clab, L"Default");
-        Text(F_SMALLB, isSet ? TXT : TXT2, xr - S(120), y + S(16), S(120), S(20), clab, DT_RIGHT);
+        else lstrcpynW(clab, Tr(L"Default"), 64);
+        Text(F_SMALLB, isSet ? TXT : TXT2, xr - S(120), cy0 + S(16), S(120), S(20), clab, DT_RIGHT);
         for (int i = 0; i < 8; i++) {
             int sel = (i == 0 && !isSet) || (i > 0 && isSet && (cur & 0xFFFFFFu) == COLOR_SWATCHES[i]);
             unsigned col = i == 0 ? SURF2 : COLOR_SWATCHES[i];
@@ -902,28 +1163,44 @@ static void DrawSettingRow(int optIdx, int x, int &y, int w)
             AddHot(cx, cy, swSz, swSz, H_COLOR_SWATCH, i, 0);
             cx += swSz + gap;
         }
-        Button(cx + S(4), cy - S(3), customW, S(28), L"Custom...", 1, H_COLOR_PICK, 0);
+        Button(cx + S(4), cy - S(3), customW, S(28), Tr(L"Custom..."), 1, H_COLOR_PICK, 0);
     }
     if (nvfg) {
-        /* NVIDIA DLSS frame generation: NVIDIA's Streamline files go in the dlss folder (players get them
-           from NVIDIA); RTX 20/30 also need MFG Unlocker by dashdogy. Neither ships with this release. */
-        wchar_t miss[160], line[260], busy[32]; int unl = 0;
-        int nmiss = LaunchNvFgStatus(&g_cfg, miss, 160, &unl);
-        if (nmiss == 6) wcscpy(line, L"NVIDIA's frame generation files are not in the dlss folder yet. Download gets them from NVIDIA (about 280 MB).");
-        else if (nmiss) _snwprintf(line, 260, L"Missing in the dlss folder: %s. Download gets them from NVIDIA (about 280 MB).", miss);
-        else wcscpy(line, L"NVIDIA frame generation files found in the dlss folder.");
-        line[259] = 0;
-        Text(F_SMALL, nmiss ? WARN : OK, tx, y + S(64), w - S(32), S(20), line, 0);
-        Text(F_SMALL, unl ? OK : TXT2, tx, y + S(86), w - S(32), S(20),
-             unl ? L"MFG Unlocker found: RTX 20/30 path on (experimental; turn on Hardware-accelerated GPU scheduling)."
-                 : L"RTX 40/50 need nothing more. RTX 20/30 (experimental): add MFGUnlocker.dll to the dlss folder.", 0);
-        int bw = S(170), by = y + S(118);
-        /* missing: the launcher fetches and unpacks NVIDIA's package itself; there: NVIDIA's page, as before */
-        if (nmiss && !g_demo) Button(tx, by, bw, S(32), g_dlssBusy ? NvBusyText(busy, 32) : L"Download (NVIDIA)", 3, H_NVFG_GET, 0, 0, g_dlssBusy);
-        else Button(tx, by, bw, S(32), L"Streamline (NVIDIA's page)", 1, H_NVFG_SL, 0);
-        Button(tx + bw + S(10), by, bw, S(32), L"Get MFG Unlocker", 1, H_NVFG_UNLOCK, 0);
-        Button(tx + 2 * (bw + S(10)), by, bw, S(32), L"Open dlss folder", 1, H_NVFG_DIR, 0);
+        int by = y + rowH + S(48), l1 = 0;
+        if (Flex()) {
+            l1 = Para(F_SMALL, nmiss ? WARN : OK, tx, y + rowH - S(6), w - S(32), line) + S(4);
+            by = y + rowH + S(6) + l1 + Para(F_SMALL, unl ? OK : TXT2, tx, y + rowH - S(6) + l1, w - S(32), unlText);
+        } else {
+            Text(F_SMALL, nmiss ? WARN : OK, tx, y + S(64), w - S(32), S(20), line, 0);
+            Text(F_SMALL, unl ? OK : TXT2, tx, y + S(86), w - S(32), S(20), unlText, 0);
+        }
+        const int nx1 = tx + nvW[0] + S(10), nx2 = nx1 + nvW[1] + S(10);
+        if (nmiss && !g_demo) Button(tx, by, nvW[0], S(32), nvLab[0], 3, H_NVFG_GET, 0, 0, g_dlssBusy);
+        else Button(tx, by, nvW[0], S(32), nvLab[0], 1, H_NVFG_SL, 0);
+        Button(nx1, by, nvW[1], S(32), nvLab[1], 1, H_NVFG_UNLOCK, 0);
+        Button(nx2, by, nvW[2], S(32), nvLab[2], 1, H_NVFG_DIR, 0);
     }
+    y += h + S(8);
+}
+
+/* The launcher's own language: first row of the first tab, with a globe, so that a player who cannot read the present
+   one finds it. Not one of LOPTS: it is no setting of the game, "Restore defaults" leaves it alone and reports do not list it. */
+static void LangRow(int x, int &y, int w)
+{
+    const wchar_t *name = Tr(L"Launcher language"), *note = Tr(L"Only this window. The game's own language is on the Game tab.");
+    const int tw = w - S(300), noteH = Flex() ? WrapH(F_BODY, note, tw) : S(20), h = Flex() ? Max(S(70), S(12) + S(25) + noteH + S(13)) : S(70);
+    Box(x, y, w, h, S(8), SURF, LINE);
+    Text(F_ICON, ACC_HI, x + S(16), y + S(12), S(22), S(22), L"\xE774", 0);
+    int nw = Text(F_NAME, TXT, x + S(42), y + S(12), tw - S(26), S(22), name, 0);
+    if (Flex() && nw + S(96) < tw) Text(F_SMALL, TXT3, x + S(42) + nw + S(10), y + S(13), S(60), S(22), L"Language", 0);
+    if (Flex()) Para(F_BODY, TXT2, x + S(16), y + S(37), tw, note);
+    else Text(F_BODY, TXT2, x + S(16), y + S(37), tw, S(20), note, 0);
+    int bw = S(210), bx = x + w - S(16) - bw, by = y + (h - S(30)) / 2, over = Over(H_UILANG_MENU, 0, 0);
+    Control own(bx, by, bw, S(30));
+    Box(bx, by, bw, S(30), S(7), over ? SURF3 : SURF2, over ? LINE2 : LINE);
+    Text(F_SMALLB, TXT, bx + S(12), by, bw - S(34), S(30), UiLangName(UiLangGet()), 0);
+    Text(F_ICON, TXT2, bx + bw - S(24), by, S(18), S(30), L"\xE70D", DT_CENTER);
+    AddHot(bx, by, bw, S(30), H_UILANG_MENU, 0, 0);
     y += h + S(8);
 }
 
@@ -931,30 +1208,56 @@ static void PageSettings(int x, int y0, int w)
 {
     /* Sticky tab bar at top of viewport */
     int barH = S(46);
+    int tabPad = S(24), tabGap = S(4), rb2 = S(86), rb1 = S(106), tabRows = 1;
+    if (Flex()) {   /* a longer language: less air between the tabs, then the two buttons go to a line of their own */
+        int sum = 0;
+        rb2 = FitW(Tr(L"Restore all"), rb2, S(200)); rb1 = FitW(Tr(L"Restore tab"), rb1, S(200));
+        for (int t = 0; t < NLTABS; t++) sum += TextW(F_NAME, Tr(LTAB_NAME[t])) + tabGap;
+        sum += g_pstat.ok ? 0 : S(12);
+        if (sum + NLTABS * tabPad + rb1 + rb2 + S(12) > w) tabPad = S(14);
+        if (sum + NLTABS * tabPad + rb1 + rb2 + S(12) > w) { tabRows = 2; barH += S(36); tabPad = S(24); }
+        if (sum + NLTABS * tabPad > w) tabPad = S(10);
+        if (sum + NLTABS * tabPad > w) { tabPad = S(6); tabGap = S(1); }
+    }
     int ly = y0 + barH - g_scroll;
     int firstRow = g_nhot;
 
     /* ---- Tab-specific content ---- */
     if (g_setTab == LTAB_GRAPHICS) {
         /* Graphics Preset strip */
-        int ph = S(78);
-        Box(x, ly, w, ph, S(10), SURF, LINE);
-        Text(F_NAME, TXT, x + S(16), ly + S(12), S(220), S(22), L"Graphics preset", 0);
-        Text(F_BODY, TXT2, x + S(16), ly + S(38), w - S(600), S(20), L"Quality options in one click.", 0);
+        const wchar_t *pre[NLPRESETS], *about = Tr(L"Quality options in one click."), *autoLab = Tr(L"Auto for my PC...");
+        for (int i = 0; i < NLPRESETS; i++) pre[i] = Tr(LPRESET_NAME[i]);
+        int ph = S(78), ab = FitW(autoLab, S(148), S(220)), segw = SegW(pre, NLPRESETS, S(74), w - S(44) - ab), cw = NLPRESETS * segw + S(4), cy = ly + S(24);
+        if (Flex() && w - S(32) - cw - ab - S(28) < Max(TextW(F_NAME, Tr(L"Graphics preset")), S(160))) {   /* no room beside: below */
+            int ah = WrapH(F_BODY, about, w - S(32));
+            ph = S(94) + ah; cy = ly + S(50) + ah;
+            Box(x, ly, w, ph, S(10), SURF, LINE);
+            Text(F_NAME, TXT, x + S(16), ly + S(12), w - S(32), S(22), Tr(L"Graphics preset"), 0);
+            Para(F_BODY, TXT2, x + S(16), ly + S(38), w - S(32), about);
+        } else {
+            Box(x, ly, w, ph, S(10), SURF, LINE);
+            Text(F_NAME, TXT, x + S(16), ly + S(12), S(220), S(22), Tr(L"Graphics preset"), 0);
+            if (Flex()) Text(F_BODY, TXT2, x + S(16), ly + S(36), w - S(32) - cw - ab - S(28), S(36), about, DT_WORDBREAK);
+            else Text(F_BODY, TXT2, x + S(16), ly + S(38), w - S(600), S(20), about, 0);
+        }
         int curPre = LaunchDetectPreset(g_lv);
-        int segw = S(74), cw = NLPRESETS * segw + S(4);
-        Segmented(x + w - S(16) - cw, ly + S(24), LPRESET_NAME, NLPRESETS, curPre, segw, H_PRESET, 0);
-        Button(x + w - S(16) - cw - S(160), ly + S(24), S(148), S(32), L"Auto for my PC...", 1, H_AUTO, 0);
+        Segmented(x + w - S(16) - cw, cy, pre, NLPRESETS, curPre, segw, H_PRESET, 0);
+        Button(x + w - S(16) - cw - S(12) - ab, cy, ab, S(32), autoLab, 1, H_AUTO, 0);
         ly += ph + S(12);
     }
 
+    if (g_setTab == LTAB_DISPLAY) LangRow(x, ly, w);
+
     if (g_setTab == LTAB_GAME) {
         /* Player name text box card */
-        int nh = S(70);
+        const wchar_t *about = Tr(L"Local profile name passed to --user-name (1-16 bytes).");
+        int nh = Flex() ? Max(S(70), S(50) + WrapH(F_BODY, about, w - S(300))) : S(70);
         Box(x, ly, w, nh, S(8), SURF, g_editName ? ACC : LINE);
-        Text(F_NAME, TXT, x + S(16), ly + S(12), S(220), S(22), L"Player name", 0);
-        Text(F_BODY, TXT2, x + S(16), ly + S(37), w - S(300), S(20), L"Local profile name passed to --user-name (1-16 bytes).", 0);
-        int ibw = S(210), ibx = x + w - S(16) - ibw, iby = ly + S(20);
+        Text(F_NAME, TXT, x + S(16), ly + S(12), S(220), S(22), Tr(L"Player name"), 0);
+        if (Flex()) Para(F_BODY, TXT2, x + S(16), ly + S(37), w - S(300), about);
+        else Text(F_BODY, TXT2, x + S(16), ly + S(37), w - S(300), S(20), about, 0);
+        int ibw = S(210), ibx = x + w - S(16) - ibw, iby = ly + (nh - S(30)) / 2;
+        Control own(ibx, iby, ibw, S(30));
         Box(ibx, iby, ibw, S(30), S(7), BG0, g_editName ? ACC : (Over(H_NAME_BOX, 0, 0) ? LINE2 : LINE));
         wchar_t disp[40];
         if (g_editName) _snwprintf(disp, 40, L"%s|", g_nameBuf);
@@ -966,11 +1269,12 @@ static void PageSettings(int x, int y0, int w)
 
     if (g_setTab == LTAB_ADVANCED) {
         /* Section A: Installation Paths (always visible) */
-        Text(F_SECT, TXT3, x, ly, S(240), S(26), L"INSTALLATION PATHS", 0);
-        Button(x + w - S(156), ly - S(2), S(156), S(26), L"Auto-detect defaults", 1, H_DETECT_PATHS, 0);
+        Text(F_SECT, TXT3, x, ly, S(240), S(26), Tr(L"INSTALLATION PATHS"), 0);
+        int adw = FitW(Tr(L"Auto-detect defaults"), S(156), S(280));
+        Button(x + w - adw, ly - S(2), adw, S(26), Tr(L"Auto-detect defaults"), 1, H_DETECT_PATHS, 0);
         ly += S(32);
 
-        static const wchar_t *PLAB[4] = {
+        static const wchar_t *PLAB[4] = {   /*tr*/
             L"Emulator run folder", L"Game folder (UFC 6)", L"Upscaler folder (PS5 Pro)", L"Optimized shaders folder"
         };
         const wchar_t *pvals[4] = { g_cfg.runDir, g_cfg.gameDir, g_cfg.dlssDir, g_cfg.shaderDir };
@@ -982,33 +1286,35 @@ static void PageSettings(int x, int y0, int w)
             int st = g_pstat.itemOk[i];
             unsigned bc = st == 0 ? Mix(SURF, ERRC, .55f) : LINE;
             Box(x, ly, w, ph, S(8), SURF, bc);
-            int nw = Text(F_NAME, TXT, x + S(16), ly + S(12), S(260), S(22), PLAB[i], 0);
-            unsigned sc = st == 1 ? OK : st == 0 ? ERRC : TXT2;
-            BadgeL(x + S(16) + nw + S(10), ly + S(14), g_pstat.itemMsg[i], sc);
             /* No nvngx_dlss.dll: offer NVIDIA's own copy (github.com/NVIDIA/DLSS) into a dlss folder beside the launcher. */
             int dlBtn = i == LPATH_DLSS && st == 0 && g_lv[LO_PRO] == 1 && !g_demo;
             int zarBtn = i == LPATH_GAME;   /* the game as one packed .zar file instead of a folder (experimental) */
-            int dlW = zarBtn ? S(104) : S(150);
-            wchar_t busy[32];
-            Text(F_SMALL, TXT2, x + S(16), ly + S(38), w - S(136) - (dlBtn || zarBtn ? dlW + S(8) : 0), S(22), pvals[i][0] ? pvals[i] : L"(not set)", 0);
-            if (zarBtn) Button(x + w - S(108) - S(8) - dlW, ly + S(20), dlW, S(30), L".zar file...", 1, H_BROWSE_ZAR, 0);
+            wchar_t busy[96];
+            const wchar_t *lab = zarBtn ? Tr(L".zar file...") : g_dlssBusy ? NvBusyText(busy, 96) : Tr(L"Download (NVIDIA)");
+            int brw = FitW(Tr(L"Browse..."), S(92), S(150)), dlW = FitW(lab, zarBtn ? S(104) : S(150), S(200));
+            int room = w - S(44) - brw - (dlBtn || zarBtn ? dlW + S(8) : 0);
+            int nw = Text(F_NAME, TXT, x + S(16), ly + S(12), Flex() ? room : S(260), S(22), Tr(PLAB[i]), 0);
+            unsigned sc = st == 1 ? OK : st == 0 ? ERRC : TXT2;
+            if (nw + S(60) < room || !Flex()) BadgeL(x + S(16) + nw + S(10), ly + S(14), g_pstat.itemMsg[i], sc, room - nw - S(10));
+            Text(F_SMALL, TXT2, x + S(16), ly + S(38), room, S(22), pvals[i][0] ? pvals[i] : Tr(L"(not set)"), 0);
+            if (zarBtn) Button(x + w - S(16) - brw - S(8) - dlW, ly + S(20), dlW, S(30), lab, 1, H_BROWSE_ZAR, 0);
             if (dlBtn)
-                Button(x + w - S(108) - S(8) - dlW, ly + S(20), dlW, S(30), g_dlssBusy ? NvBusyText(busy, 32) : L"Download (NVIDIA)",
-                       3, H_DLSS_DOWNLOAD, 0, 0, g_dlssBusy);
-            Button(x + w - S(108), ly + S(20), S(92), S(30), L"Browse...", 1, H_BROWSE_PATH, i);
+                Button(x + w - S(16) - brw - S(8) - dlW, ly + S(20), dlW, S(30), lab, 3, H_DLSS_DOWNLOAD, 0, 0, g_dlssBusy);
+            Button(x + w - S(16) - brw, ly + S(20), brw, S(30), Tr(L"Browse..."), 1, H_BROWSE_PATH, i);
             ly += ph + S(8);
         }
         ly += S(10);
 
         /* Section B: Collapsible Engine & Diagnostics with warning banner */
-        int wh = S(62);
+        const wchar_t *warnText = Tr(L"Warning: changing engine or pipeline flags can affect stability or frame pacing."), *advLab = g_advOpen ? Tr(L"Collapse") : Tr(L"Expand");
+        int abw = FitW(advLab, S(96), S(180)), wtw = w - S(74) - abw, wh = Flex() ? Max(S(62), S(46) + WrapH(F_SMALL, warnText, wtw)) : S(62);
         int overAdv = Over(H_ADV_TOGGLE, 0, 0);
         Box(x, ly, w, wh, S(10), overAdv ? Mix(SURF2, WARN, .10f) : Mix(SURF, WARN, .08f), Mix(SURF, WARN, .50f));
         Text(F_ICON, WARN, x + S(16), ly, S(22), wh, L"\xE7BA", 0);
-        Text(F_NAME, TXT, x + S(44), ly + S(10), w - S(170), S(22), L"Engine & Diagnostics (Advanced)", 0);
-        Text(F_SMALL, TXT2, x + S(44), ly + S(34), w - S(170), S(20),
-             L"Warning: changing engine or pipeline flags can affect stability or frame pacing.", 0);
-        Button(x + w - S(112), ly + S(16), S(96), S(30), g_advOpen ? L"Collapse" : L"Expand", 1, H_ADV_TOGGLE, 0);
+        Text(F_NAME, TXT, x + S(44), ly + S(10), wtw, S(22), Tr(L"Engine & Diagnostics (Advanced)"), 0);
+        if (Flex()) Para(F_SMALL, TXT2, x + S(44), ly + S(35), wtw, warnText);
+        else Text(F_SMALL, TXT2, x + S(44), ly + S(34), wtw, S(20), warnText, 0);
+        Button(x + w - S(16) - abw, ly + (wh - S(30)) / 2, abw, S(30), advLab, 1, H_ADV_TOGGLE, 0);
         AddHot(x, ly, w, wh, H_ADV_TOGGLE, 0, 0);
         ly += wh + S(10);
 
@@ -1078,11 +1384,13 @@ static void PageSettings(int x, int y0, int w)
             for (int i = 0; i < NLOPTS; i++)
                 if (LOPTS[i].tab == LTAB_ADVANCED && i != LO_X20 && !LaunchOptHidden(i)) DrawSettingRow(i, x, ly, w);
             /* Open logs folder row */
-            int lh = S(62);
+            const wchar_t *logText = Tr(L"Open <runDir>\\_Logs in Explorer.");
+            int lbw = FitW(Tr(L"Open logs folder"), S(130), S(240)), lh = Flex() ? Max(S(62), S(46) + WrapH(F_BODY, logText, w - S(50) - lbw)) : S(62);
             Box(x, ly, w, lh, S(8), SURF, LINE);
-            Text(F_NAME, TXT, x + S(16), ly + S(10), S(240), S(22), L"Session & GPU logs", 0);
-            Text(F_BODY, TXT2, x + S(16), ly + S(34), w - S(180), S(20), L"Open <runDir>\\_Logs in Explorer.", 0);
-            Button(x + w - S(146), ly + S(16), S(130), S(30), L"Open logs folder", 1, H_LOGS, 0);
+            Text(F_NAME, TXT, x + S(16), ly + S(10), Flex() ? w - S(50) - lbw : S(240), S(22), Tr(L"Session & GPU logs"), 0);
+            if (Flex()) Para(F_BODY, TXT2, x + S(16), ly + S(34), w - S(50) - lbw, logText);
+            else Text(F_BODY, TXT2, x + S(16), ly + S(34), w - S(180), S(20), logText, 0);
+            Button(x + w - S(16) - lbw, ly + (lh - S(30)) / 2, lbw, S(30), Tr(L"Open logs folder"), 1, H_LOGS, 0);
             ly += lh + S(8);
         }
     } else {
@@ -1103,19 +1411,22 @@ static void PageSettings(int x, int y0, int w)
     int tx = x;
     for (int t = 0; t < NLTABS; t++) {
         int sel = (g_setTab == t), over = Over(H_STAB, t, 0);
-        int tw = TextW(F_NAME, LTAB_NAME[t]) + S(24) + (t == LTAB_ADVANCED && !g_pstat.ok ? S(12) : 0);
+        const wchar_t *name = Tr(LTAB_NAME[t]);
+        int tw = TextW(F_NAME, name) + tabPad + (t == LTAB_ADVANCED && !g_pstat.ok ? S(12) : 0);
+        if (Flex() && tx + tw > x + w) tw = Max(x + w - tx, S(20));
+        Control own(tx, y0 + S(2), tw, S(32));
         if (sel) FillRR((float)tx, (float)(y0 + S(2)), (float)tw, (float)S(32), (float)S(7), SURF2);
         else if (over) FillRR((float)tx, (float)(y0 + S(2)), (float)tw, (float)S(32), (float)S(7), SURF);
         if (sel) FillRR((float)(tx + S(8)), (float)(y0 + S(32)), (float)(tw - S(16)), (float)S(3), S(3) / 2.f, ACC);
-        Text(sel ? F_NAME : F_BODY, sel ? TXT : TXT2, tx, y0 + S(2), tw - (t == LTAB_ADVANCED && !g_pstat.ok ? S(10) : 0), S(32), LTAB_NAME[t], DT_CENTER);
+        Text(sel ? F_NAME : F_BODY, sel ? TXT : TXT2, tx, y0 + S(2), tw - (t == LTAB_ADVANCED && !g_pstat.ok ? S(10) : 0), S(32), name, DT_CENTER);
         if (t == LTAB_ADVANCED && !g_pstat.ok) Dot((float)(tx + tw - S(10)), (float)(y0 + S(18)), S(7) / 2.f, ERRC);
         AddHot(tx, y0 + S(2), tw, S(32), H_STAB, t, 0);
-        tx += tw + S(4);
+        tx += tw + tabGap;
     }
     /* Restore defaults buttons */
-    int rb2 = S(86), rb1 = S(106);
-    Button(x + w - rb2, y0 + S(3), rb2, S(30), L"Restore all", 2, H_RESTORE_ALL, 0);
-    Button(x + w - rb2 - rb1 - S(4), y0 + S(3), rb1, S(30), L"Restore tab", 1, H_RESTORE_TAB, g_setTab);
+    int rby = y0 + S(3) + (tabRows - 1) * S(36);
+    Button(x + w - rb2, rby, rb2, S(30), Tr(L"Restore all"), 2, H_RESTORE_ALL, 0);
+    Button(x + w - rb2 - rb1 - S(4), rby, rb1, S(30), Tr(L"Restore tab"), 1, H_RESTORE_TAB, g_setTab);
     Fill(x - S(12), y0 + barH - S(6), w + S(24), g_px, LINE);
 }
 
@@ -1125,13 +1436,13 @@ static const wchar_t *StateText(int c, unsigned *col, int *dot)
     int st = g_s.state[c], want = g_s.want[c];
     *dot = 1;
     switch (st) {
-    case ST_ON:      if (want) { *col = OK; return L"Active"; } break;
-    case ST_FOREIGN: *col = INFO; return L"On, set by another tool";
-    case ST_DIFF:    *col = TXT2; *dot = 0; return L"Not for this game version";
-    case ST_FAILED:  *col = WARN; return L"Could not write, retrying";
-    case ST_BUSY:    *col = WARN; return L"Applying";
-    case ST_WAIT:    if (want) { *col = WARN; return L"Game is starting"; } break;
-    case ST_NOGAME:  if (want) { *col = TXT2; *dot = 0; return L"Starts with the game"; } break;
+    case ST_ON:      if (want) { *col = OK; return Tr(L"Active"); } break;
+    case ST_FOREIGN: *col = INFO; return Tr(L"On, set by another tool");
+    case ST_DIFF:    *col = TXT2; *dot = 0; return Tr(L"Not for this game version");
+    case ST_FAILED:  *col = WARN; return Tr(L"Could not write, retrying");
+    case ST_BUSY:    *col = WARN; return Tr(L"Applying");
+    case ST_WAIT:    if (want) { *col = WARN; return Tr(L"Game is starting"); } break;
+    case ST_NOGAME:  if (want) { *col = TXT2; *dot = 0; return Tr(L"Starts with the game"); } break;
     }
     return NULL;
 }
@@ -1140,7 +1451,7 @@ static const wchar_t *StateText(int c, unsigned *col, int *dot)
 static LaunchControls g_ctl;
 static int g_ctlTab = 0;        /* 0 = keyboard and mouse, 1 = controller */
 static int g_capture = -1;      /* the control that waits for a key, -1 = none */
-static wchar_t g_ctlNote[200];  /* why the last key was not taken */
+static wchar_t g_ctlNote[400];  /* why the last key was not taken */
 
 static void CtlArrow(float cx, float cy, float r, int dir, unsigned c)   /* 0 up, 1 down, 2 left, 3 right */
 {
@@ -1186,31 +1497,42 @@ static void CtlGlyph(int ctl, int x, int y)
 
 static void CtlRow(int ctl, int x, int y, int w, int pad)
 {
-    int rh = S(44), cw = S(176), ch = S(30), kind = pad ? H_CTL_PAD : H_CTL_KEY;
+    int rh = S(44), cw = Flex() ? Max(S(120), Min(S(176), w - S(240))) : S(176), ch = S(30), kind = pad ? H_CTL_PAD : H_CTL_KEY;
     int over = Over(kind, ctl, 0), waiting = !pad && g_capture == ctl;
     if (over || waiting) FillRR((float)(x + S(8)), (float)(y + S(2)), (float)(w - S(16)), (float)(rh - S(4)), (float)S(8), SURF2);
     CtlGlyph(ctl, x + S(18), y + (rh - S(30)) / 2);
-    Text(F_BODY, TXT, x + S(76), y, w - cw - S(110), rh,
-         pad && !strcmp(LCTLS[ctl].id, "TouchPad") ? L"Touchpad click" : !pad && !strcmp(LCTLS[ctl].id, "TouchPad") ? L"Touchpad, left half" : LCTLS[ctl].label, 0);
+    const wchar_t *label = pad && !strcmp(LCTLS[ctl].id, "TouchPad") ? Tr(L"Touchpad click") : !pad && !strcmp(LCTLS[ctl].id, "TouchPad") ? Tr(L"Touchpad, left half") : Tr(LCTLS[ctl].label);
+    int labW = w - cw - S(110), labH = WrapH(F_BODY, label, labW);
+    if (Flex() && TextW(F_BODY, label) > labW && labH <= rh - S(4)) Text(F_BODY, TXT, x + S(76), y + (rh - labH) / 2, labW, labH + S(1), label, DT_WORDBREAK);   /* two lines */
+    else Text(F_BODY, TXT, x + S(76), y, labW, rh, label, 0);
 
-    wchar_t txt[40];
+    wchar_t txt[80];
     int changed;
     if (pad) {
         const LaunchPadIn *in = LaunchPadInput(g_ctl.pad[ctl]);
-        lstrcpynW(txt, in ? in->chip : L"Not set", 40);
+        lstrcpynW(txt, in ? Tr(in->chip) : Tr(L"Not set"), 80);
         changed = strcmp(g_ctl.pad[ctl], LCTLS[ctl].defPad) != 0;
     } else {
-        if (waiting) wcscpy(txt, L"Press a key...");
-        else LaunchKeyLabel(g_ctl.key[ctl], txt, 40);
+        if (waiting) lstrcpynW(txt, Tr(L"Press a key..."), 80);
+        else LaunchKeyLabel(g_ctl.key[ctl], txt, 80);
         changed = wcscmp(g_ctl.key[ctl], LCTLS[ctl].defKey) != 0;
     }
     int bx = x + w - cw - S(18), by = y + (rh - ch) / 2;
     unsigned fill = waiting ? Mix(SURF, ACC, .28f) : over ? SURF3 : BG0;
     unsigned edge = waiting ? ACC : changed ? Mix(SURF, ACC, .70f) : LINE2;
+    Control own(bx, by, cw, ch);
     Box(bx, by, cw, ch, S(7), fill, edge);
     Text(F_SMALLB, waiting ? WHITE : changed ? ACC_HI : TXT, bx + S(8), by, cw - S(16) - (pad ? S(14) : 0), ch, txt, DT_CENTER);
     if (pad) CtlArrow((float)(bx + cw - S(16)), by + ch / 2.f + S(1), (float)S(4), 1, over ? TXT : TXT3);   /* it opens a list */
     AddHot(x + S(8), y + S(2), w - S(16), rh - S(4), kind, ctl, 0);
+}
+
+/* A title in capitals, by the rules of the chosen language (Turkish makes i to \x130, which is not what Windows does in another country). */
+static void Upper(wchar_t *out, int n, const wchar_t *s)
+{
+    lstrcpynW(out, s, n);
+    if (UiLangGet() > UILANG_EN && LCMapStringEx(UiLangCode(UiLangGet()), LCMAP_UPPERCASE | LCMAP_LINGUISTIC_CASING, s, -1, out, n, NULL, NULL, 0) > 0) return;
+    CharUpperW(out);
 }
 
 /* One group as a card; returns its height. */
@@ -1220,7 +1542,7 @@ static int CtlCard(int group, int x, int y, int w, int pad)
     for (int i = 0; i < NLCTLS; i++) if (LCTLS[i].group == group && (!pad || LCTLS[i].defPad)) n++;
     int h = top + n * rh + S(10);
     Box(x, y, w, h, S(10), SURF, LINE);
-    wchar_t title[40]; lstrcpynW(title, LCGROUP_NAME[group], 40); CharUpperW(title);
+    wchar_t title[96]; Upper(title, 96, Tr(LCGROUP_NAME[group]));
     Text(F_SECT, TXT3, x + S(18), y + S(14), w - S(36), S(20), title, 0);
     int ry = y + top;
     for (int i = 0; i < NLCTLS; i++)
@@ -1231,29 +1553,34 @@ static int CtlCard(int group, int x, int y, int w, int pad)
 static void PageControls(int x, int y0, int w)
 {
     int y = y0 - g_scroll, pad = g_ctlTab == 1;
-    static const wchar_t *tabs[2] = { L"Keyboard and mouse", L"Controller" };
-    Segmented(x, y, tabs, 2, g_ctlTab, S(176), H_CTL_TAB, 0);
+    const wchar_t *tabs[2] = { Tr(L"Keyboard and mouse"), Tr(L"Controller") }, *resetLab = Tr(L"Reset to default");
+    const int tabW = SegW(tabs, 2, S(176), w * 6 / 10), rw = FitW(resetLab, S(150), S(240));
+    Segmented(x, y, tabs, 2, g_ctlTab, tabW, H_CTL_TAB, 0);
     int custom = pad ? LaunchPadCustom(&g_ctl) : (LaunchKeysCustom(&g_ctl) || g_ctl.mouseSpeed != 2);
-    Button(x + w - S(150), y, S(150), S(30), L"Reset to default", 1, H_CTL_RESET, g_ctlTab, 0, !custom);
+    Button(x + w - rw, y, rw, S(30), resetLab, 1, H_CTL_RESET, g_ctlTab, 0, !custom);
     {   /* which layout is in use, at a glance */
-        const wchar_t *t = custom ? L"Your own layout" : L"Default layout";
+        const wchar_t *t = custom ? Tr(L"Your own layout") : Tr(L"Default layout");
         unsigned cc = custom ? ACC_HI : TXT2;
-        int tw = TextW(F_SMALLB, t), pw = tw + S(34), px = x + w - S(150) - S(12) - pw;
+        int tw = TextW(F_SMALLB, t), pw = tw + S(34), px = x + w - rw - S(12) - pw;
+        if (Flex() && px < x + 2 * tabW + S(20)) { y += S(38); px = x; if (pw > w) { pw = w; tw = pw - S(34); } }   /* no room beside: a line of its own */
+        Control own(px, y + S(2), pw, S(26));
         Box(px, y + S(2), pw, S(26), S(13), Mix(BG1, cc, .10f), Mix(BG1, cc, .38f));
         Dot((float)(px + S(13)), (float)(y + S(15)), (float)S(4), cc);
         Text(F_SMALLB, cc, px + S(23), y + S(2), tw + S(4), S(26), t, 0);
     }
     y += S(44);
-    Text(F_BODY, TXT2, x, y, w, S(40),
-         pad ? L"Click a control and choose which button of your controller presses it. If another control already has that button, "
-               L"the two swap. The sticks stay as they are."
-             : L"Click a control, then press the key you want for it. A mouse button works too (for the left one, click the same "
-               L"row again). If another control already has that key, the two swap. Esc cancels.", DT_WORDBREAK);
-    y += S(48);
+    const wchar_t *how = pad ? Tr(L"Click a control and choose which button of your controller presses it. If another control already has that button, "
+               L"the two swap. The sticks stay as they are.")
+             : Tr(L"Click a control, then press the key you want for it. A mouse button works too (for the left one, click the same "
+               L"row again). If another control already has that key, the two swap. Esc cancels.");
+    if (Flex()) y += Para(F_BODY, TXT2, x, y, w, how) + S(14);
+    else { Text(F_BODY, TXT2, x, y, w, S(40), how, DT_WORDBREAK); y += S(48); }
     if (g_ctlNote[0]) {
-        Box(x, y, w, S(36), S(8), Mix(SURF, WARN, .12f), Mix(SURF, WARN, .50f));
-        Text(F_SMALL, TXT, x + S(16), y, w - S(32), S(36), g_ctlNote, 0);
-        y += S(46);
+        int nh = Flex() ? Max(S(36), WrapH(F_SMALL, g_ctlNote, w - S(32)) + S(18)) : S(36);
+        Box(x, y, w, nh, S(8), Mix(SURF, WARN, .12f), Mix(SURF, WARN, .50f));
+        if (Flex()) Para(F_SMALL, TXT, x + S(16), y + (nh - WrapH(F_SMALL, g_ctlNote, w - S(32))) / 2, w - S(32), g_ctlNote);
+        else Text(F_SMALL, TXT, x + S(16), y, w - S(32), S(36), g_ctlNote, 0);
+        y += nh + S(10);
     }
 
     int gap = S(14), cw = (w - gap) / 2, ly = y, ry = y;
@@ -1268,24 +1595,28 @@ static void PageControls(int x, int y0, int w)
     y = ly > ry ? ly : ry;
 
     if (pad) {
-        int h = S(118);
-        Box(x, y, w, h, S(10), SURF, LINE);
-        Text(F_SECT, TXT3, x + S(18), y + S(14), w - S(36), S(20), L"GOOD TO KNOW", 0);
-        Text(F_SMALL, TXT2, x + S(18), y + S(40), w - S(36), h - S(48),
-             L"\x2022  This works with every controller the game sees: Xbox, DualSense, DualShock, Switch Pro and others.\n"
+        const wchar_t *text = Tr(L"\x2022  This works with every controller the game sees: Xbox, DualSense, DualShock, Switch Pro and others.\n"
              L"\x2022  A trigger can press a normal button, and a normal button can pull a trigger all the way.\n"
              L"\x2022  On a controller without a touchpad, Back / View clicks the touchpad, unless you give Back another job here.\n"
-             L"\x2022  The keyboard keeps working next to a controller.", DT_WORDBREAK);
+             L"\x2022  The keyboard keeps working next to a controller.");
+        int h = Flex() ? Max(S(118), S(56) + WrapH(F_SMALL, text, w - S(36))) : S(118);
+        Box(x, y, w, h, S(10), SURF, LINE);
+        Text(F_SECT, TXT3, x + S(18), y + S(14), w - S(36), S(20), Tr(L"GOOD TO KNOW"), 0);
+        Text(F_SMALL, TXT2, x + S(18), y + S(40), w - S(36), h - S(48), text, DT_WORDBREAK);
         y += h + gap;
     } else {
-        int h = S(124);
+        const wchar_t *text = Tr(L"In the game, F7 lets the mouse move the right stick, and F7 again gives the mouse back. "
+             L"Esc, F1, F2, F3, F7, F9 and F11 belong to the engine and cannot be used above."), *speedLab = Tr(L"Mouse speed");
+        const wchar_t *speed[NLMOUSESPEED];
+        for (int i = 0; i < NLMOUSESPEED; i++) speed[i] = Tr(LMOUSESPEED_NAME[i]);
+        int th = Flex() ? Max(S(34), WrapH(F_SMALL, text, w - S(36))) : S(34), h = Flex() ? S(90) + th : S(124), sx = S(140);
+        if (Flex()) sx = Max(sx, TextW(F_BODY, speedLab) + S(34));
         Box(x, y, w, h, S(10), SURF, LINE);
-        Text(F_SECT, TXT3, x + S(18), y + S(14), w - S(36), S(20), L"MOUSE AS THE RIGHT STICK", 0);
-        Text(F_SMALL, TXT2, x + S(18), y + S(38), w - S(36), S(34),
-             L"In the game, F7 lets the mouse move the right stick, and F7 again gives the mouse back. "
-             L"Esc, F1, F2, F3, F7, F9 and F11 belong to the engine and cannot be used above.", DT_WORDBREAK);
-        Text(F_BODY, TXT, x + S(18), y + S(80), S(120), S(30), L"Mouse speed", 0);
-        Segmented(x + S(140), y + S(80), (const wchar_t **)LMOUSESPEED_NAME, NLMOUSESPEED, g_ctl.mouseSpeed, S(92), H_CTL_SPEED, 0);
+        Text(F_SECT, TXT3, x + S(18), y + S(14), w - S(36), S(20), Tr(L"MOUSE AS THE RIGHT STICK"), 0);
+        Text(F_SMALL, TXT2, x + S(18), y + S(38), w - S(36), th, text, DT_WORDBREAK);
+        const int sy = Flex() ? y + S(46) + th : y + S(80);
+        Text(F_BODY, TXT, x + S(18), sy, sx - S(20), S(30), speedLab, 0);
+        Segmented(x + sx, sy, speed, NLMOUSESPEED, g_ctl.mouseSpeed, SegW(speed, NLMOUSESPEED, S(92), w - sx - S(18)), H_CTL_SPEED, 0);
         y += h + gap;
     }
     g_contentH = y + g_scroll - y0;
@@ -1308,21 +1639,26 @@ static void CtlKeyDown(WPARAM vk, LPARAM lp)
     if (vk == VK_ESCAPE) { g_capture = -1; g_ctlNote[0] = 0; return; }
     int r = LaunchKeyName((unsigned)vk, (unsigned long)lp, name, 24);
     if (r == 1) CtlBind(name);
-    else wcscpy(g_ctlNote, r < 0 ? L"F1, F2, F3, F7, F9 and F11 belong to the engine. Press another key, or Esc to cancel."
-                                 : L"The game cannot use this key. Press another one, or Esc to cancel.");
+    else lstrcpynW(g_ctlNote, r < 0 ? Tr(L"F1, F2, F3, F7, F9 and F11 belong to the engine. Press another key, or Esc to cancel.")
+                                    : Tr(L"The game cannot use this key. Press another one, or Esc to cancel."), 400);
 }
 
+static HMENU MenuStart(void);
+static void MenuAdd(HMENU m, UINT flags, UINT id, const wchar_t *s, const wchar_t *face = NULL);
 /* The controller buttons as a list: the one in use is ticked, and each says which control has it now. */
 static void ShowPadMenu(HWND owner, int ctl)
 {
-    HMENU m = CreatePopupMenu();
+    HMENU m = MenuStart();
     for (int i = 0; i < NLPADIN; i++) {
-        wchar_t item[120]; const wchar_t *user = NULL;
+        wchar_t item[300]; const wchar_t *user = NULL;
         for (int k = 0; k < NLCTLS; k++) if (k != ctl && LCTLS[k].defPad && !strcmp(g_ctl.pad[k], LPADIN[i].id)) user = LCTLS[k].label;
-        if (user) _snwprintf(item, 120, L"%s\tnow: %s", LPADIN[i].label, user); else lstrcpynW(item, LPADIN[i].label, 120);
-        item[119] = 0;
+        if (user) {
+            wchar_t now[140]; _snwprintf(now, 140, Tr(L"now: %s"), Tr(user)); now[139] = 0;
+            _snwprintf(item, 300, L"%s\t%s", Tr(LPADIN[i].label), now);
+        } else lstrcpynW(item, Tr(LPADIN[i].label), 300);
+        item[299] = 0;
         if (i == 16) AppendMenuW(m, MF_SEPARATOR, 0, NULL);   /* below: buttons that have no job by default */
-        AppendMenuW(m, MF_STRING | (!strcmp(g_ctl.pad[ctl], LPADIN[i].id) ? MF_CHECKED : 0), 3000 + i, item);
+        MenuAdd(m, (!strcmp(g_ctl.pad[ctl], LPADIN[i].id) ? MF_CHECKED : 0), 3000 + i, item);
     }
     POINT pt; GetCursorPos(&pt);
     int cmd = TrackPopupMenu(m, TPM_RETURNCMD | TPM_RIGHTBUTTON, pt.x, pt.y, 0, owner, NULL);
@@ -1336,33 +1672,42 @@ static void PageCheats(int group, int x, int y0, int w)
     for (int c = 0; c < NCHEATS; c++) {
         const Cheat *ch = &CHEATS[c];
         if (ch->group != group) continue;
-        int h = S(ch->param ? 114 : 68), over = Over(H_TOGGLE, c, 0);
+        const wchar_t *name = Tr(ch->name), *note = Tr(ch->note);
+        unsigned col = TXT2; int dot = 0; const wchar_t *t = StateText(c, &col, &dot);
+        /* a longer language: the name ends before the state on the right, the help text wraps */
+        const int pillW = t ? Min(TextW(F_SMALLB, t) + S(28), w / 3) : 0, nameW = Flex() ? w - S(102) - pillW - (ch->sure ? S(30) : TextW(F_SMALLB, Tr(L"Experimental")) + S(28)) : w - S(300);
+        const int noteH = Flex() ? WrapH(F_BODY, note, w - S(100)) : S(20), top = Flex() ? Max(S(68), S(51) + noteH) : S(68);
+        int h = ch->param ? top + S(46) : top, over = Over(H_TOGGLE, c, 0);
         Box(x, y, w, h, S(8), over ? SURF2 : SURF, over ? LINE2 : LINE);
-        int nw = Text(F_NAME, TXT, x + S(16), y + S(12), w - S(300), S(22), ch->name, 0);
+        int nw = Text(F_NAME, TXT, x + S(16), y + S(12), nameW, S(22), name, 0);
         if (ch->sure) Text(F_ICON, OK, x + S(16) + nw + S(6), y + S(12), S(20), S(22), L"\xE73E", 0);
-        else BadgeL(x + S(16) + nw + S(10), y + S(14), L"Experimental", WARN);
-        Text(F_BODY, TXT2, x + S(16), y + S(36), w - S(100), S(20), ch->note, 0);
+        else BadgeL(x + S(16) + nw + S(10), y + S(14), Tr(L"Experimental"), WARN);
+        if (Flex()) Para(F_BODY, TXT2, x + S(16), y + S(36), w - S(100), note);
+        else Text(F_BODY, TXT2, x + S(16), y + S(36), w - S(100), S(20), note, 0);
         int tx = x + w - S(16) - S(42), ty = y + S(14);
         Toggle(tx, ty, g_tog[c], g_s.want[c] && g_s.state[c] != ST_ON && g_s.state[c] != ST_FOREIGN);
-        AddHot(x, y, w, S(68), H_TOGGLE, c, 0);
-        unsigned col; int dot; const wchar_t *t = StateText(c, &col, &dot);
-        if (t) Pill(tx - S(14), ty, t, col, dot);
+        AddHot(x, y, w, top, H_TOGGLE, c, 0);
+        if (t) Pill(tx - S(14), ty, t, col, dot, pillW);
         if (ch->param) {
-            Fill(x + S(16), y + S(68), w - S(32), g_px, LINE);
+            const int py = y + top;
+            Fill(x + S(16), py, w - S(32), g_px, LINE);
             if (ch->param == 1) {
-                int sx = x + S(96), sw = S(300), amount = g_dragMoney >= 0 ? g_dragMoney : g_s.money;
+                const wchar_t *lab = Tr(L"Amount");
+                int in = Flex() ? Max(S(96), TextW(F_SMALL, lab) + S(34)) : S(96);
+                int sx = x + in, sw = S(300), amount = g_dragMoney >= 0 ? g_dragMoney : g_s.money;
                 float v = (float)amount / MONEY_MAX;
-                Text(F_SMALL, TXT2, x + S(16), y + S(76), S(80), S(28), L"Amount", 0);
-                int cy = y + S(90), th = S(5); float fx = sx + sw * v;
+                Text(F_SMALL, TXT2, x + S(16), py + S(8), in - S(16), S(28), lab, 0);
+                int cy = py + S(22), th = S(5); float fx = sx + sw * v;
                 FillRR((float)sx, cy - th / 2.f, (float)sw, (float)th, th / 2.f, SURF3);
                 FillRR((float)sx, cy - th / 2.f, fx - sx, (float)th, th / 2.f, ACC);
                 Dot(fx, (float)cy, (float)S(8), BG0); Dot(fx, (float)cy, (float)S(6), WHITE);
-                AddHot(sx - S(10), y + S(74), sw + S(20), S(32), H_SLIDER, sx, sw);
-                wchar_t m[40]; Money(m, amount); Text(F_NAME, TXT, sx + sw + S(18), y + S(76), S(140), S(28), m, 0);
+                AddHot(sx - S(10), py + S(6), sw + S(20), S(32), H_SLIDER, sx, sw);
+                wchar_t m[40]; Money(m, amount); Text(F_NAME, TXT, sx + sw + S(18), py + S(8), S(140), S(28), m, 0);
             } else {
-                static const wchar_t *who[] = { L"Only you", L"Both fighters" };
-                Text(F_SMALL, TXT2, x + S(16), y + S(76), S(80), S(28), L"Who", 0);
-                Segmented(x + S(96), y + S(76), who, 2, g_s.both[c] ? 1 : 0, S(112), H_WHO, c);
+                const wchar_t *who[2] = { Tr(L"Only you"), Tr(L"Both fighters") }, *lab = Tr(L"Who");
+                int in = Flex() ? Max(S(96), TextW(F_SMALL, lab) + S(34)) : S(96);
+                Text(F_SMALL, TXT2, x + S(16), py + S(8), in - S(16), S(28), lab, 0);
+                Segmented(x + in, py + S(8), who, 2, g_s.both[c] ? 1 : 0, SegW(who, 2, S(112), w - in - S(16)), H_WHO, c);
             }
         }
         y += h + S(8);
@@ -1372,23 +1717,53 @@ static void PageCheats(int group, int x, int y0, int w)
 
 /* ---- MOVES PAGE */
 static int g_order[NMGROUPS][NMOVES], g_count[NMGROUPS];
+/* The name of a move as the page shows it. Most are made of a word, buttons, "(hold)" and a number ("Strike LT+X (hold) #1"):
+   the words are translated and put together again. In English this is the label, letter for letter (tested). */
+static void MoveName(const wchar_t *label, wchar_t *out, int n)
+{
+    static const struct { const wchar_t *start, *format; } PART[] = { /*tr: the second of each pair*/
+        { L"Strike RT input slot ", L"Strike RT input slot %s" }, { L"Submission RT input slot ", L"Submission RT input slot %s" },
+        { L"Strike ", L"Strike %s" }, { L"Takedown ", L"Takedown %s" }, { L"Clinch entry ", L"Clinch entry %s" } };
+    for (int i = 0; i < (int)(sizeof PART / sizeof PART[0]); i++) {
+        const int len = lstrlenW(PART[i].start);
+        if (wcsncmp(label, PART[i].start, len)) continue;
+        const wchar_t *p = label + len, *hold = wcsstr(p, L" (hold)"), *num = wcsstr(p, L" #"), *end = hold ? hold : num ? num : p + lstrlenW(p);
+        wchar_t part[24], word[96], held[128]; int k = 0;
+        for (; p < end && k < 23; p++) {
+            if (!(*p >= L'0' && *p <= L'9') && !wcschr(L"XYABLRT+", *p)) break;   /* words, not buttons */
+            part[k++] = *p;
+        }
+        part[k] = 0;
+        if (p != end || !k) continue;
+        _snwprintf(word, 96, Tr(PART[i].format), part); word[95] = 0;
+        if (hold) { _snwprintf(held, 128, Tr(L"%s (hold)"), word); held[127] = 0; }
+        _snwprintf(out, n, L"%s%s", hold ? held : word, num ? num : L""); out[n - 1] = 0;
+        return;
+    }
+    lstrcpynW(out, Tr(label), n);
+}
 static int ByName(const void *a, const void *b)
 {
     const Move *x = &MOVES[*(const int *)a], *y = &MOVES[*(const int *)b];
     if (x->sure != y->sure) return y->sure - x->sure;
-    int c = lstrcmpW(x->label, y->label);
+    wchar_t nx[160], ny[160]; MoveName(x->label, nx, 160); MoveName(y->label, ny, 160);
+    int c = lstrcmpW(nx, ny);
     return c ? c : *(const int *)a - *(const int *)b;
 }
-static void BuildOrder(void)
+static void BuildOrder(void)   /* by name, so again when the language changes */
 {
+    ZeroMemory(g_count, sizeof g_count);
     for (int i = 0; i < NMOVES; i++) if (MOVES[i].group >= 0) g_order[MOVES[i].group][g_count[MOVES[i].group]++] = i;
     for (int g = 0; g < NMGROUPS; g++) qsort(g_order[g], g_count[g], sizeof(int), ByName);
 }
 static void CenterNote(int x, int y, int w, const wchar_t *a, const wchar_t *b, const wchar_t *button)
 {
     Text(F_NAME, TXT, x, y, w, S(26), a, DT_CENTER);
-    if (b) Text(F_BODY, TXT2, x, y + S(28), w, S(22), b, DT_CENTER);
-    if (button) Button(x + w / 2 - S(64), y + S(66), S(128), S(34), button, 0, H_FIND, 0);
+    int more = 0;
+    if (b && Flex()) more = Max(Para(F_BODY, TXT2, x, y + S(31), w, b, DT_CENTER) - S(18), 0);
+    else if (b) Text(F_BODY, TXT2, x, y + S(28), w, S(22), b, DT_CENTER);
+    int bw = button ? FitW(button, S(128), S(260)) : 0;
+    if (button) Button(x + w / 2 - bw / 2, y + S(66) + more, bw, S(34), button, 0, H_FIND, 0);
 }
 static void PageMoves(int x, int y0, int w)
 {
@@ -1397,23 +1772,24 @@ static void PageMoves(int x, int y0, int w)
     if (g_s.moves != M_FOUND) {
         int cy = y0 + S(120);
         if (g_s.moves == M_SEARCHING) {
-            wchar_t b[120]; _snwprintf(b, 120, L"%d MB of the game's memory checked so far", g_s.searchedMB); b[119] = 0;
-            CenterNote(x, cy, w, L"Looking for your career in the game", b, NULL);
+            wchar_t b[200]; _snwprintf(b, 200, Tr(L"%d MB of the game's memory checked so far"), g_s.searchedMB); b[199] = 0;
+            CenterNote(x, cy, w, Tr(L"Looking for your career in the game"), b, NULL);
             int bw = S(280), bx = x + (w - bw) / 2, by = cy + S(70); float t = (GetTickCount() % 1400) / 1400.f;
             FillRR((float)bx, (float)by, (float)bw, (float)S(4), S(2) * 1.f, SURF3);
             FillRR(bx + (bw - S(70)) * t, (float)by, (float)S(70), (float)S(4), S(2) * 1.f, ACC);
-        } else if (g_s.game != G_CONNECTED) CenterNote(x, cy, w, L"UFC 6 is not running", L"Start the game and load your career. Then come back here.", NULL);
-        else if (g_s.moves == M_NOTFOUND) CenterNote(x, cy, w, L"No career found in the game", L"Load your career and stay in the career menus, then try again.", L"Find again");
-        else CenterNote(x, cy, w, L"Set the level of every move", L"Load your career in the game, then press Find.", L"Find");
+        } else if (g_s.game != G_CONNECTED) CenterNote(x, cy, w, Tr(L"UFC 6 is not running"), Tr(L"Start the game and load your career. Then come back here."), NULL);
+        else if (g_s.moves == M_NOTFOUND) CenterNote(x, cy, w, Tr(L"No career found in the game"), Tr(L"Load your career and stay in the career menus, then try again."), Tr(L"Find again"));
+        else CenterNote(x, cy, w, Tr(L"Set the level of every move"), Tr(L"Load your career in the game, then press Find."), Tr(L"Find"));
         return;
     }
     int top = S(52), ly = y0 + top - g_scroll, cols = 2, gap = S(16), cw = (w - gap) / cols, rh = S(30), firstRow = g_nhot;
     for (int g = 0; g < NMGROUPS; g++) {
-        wchar_t b[64];
-        int nw = Text(F_NAME, TXT, x, ly, S(200), S(34), MGROUP_NAME[g], 0);
-        _snwprintf(b, 64, L"%d moves", g_count[g]); Text(F_SMALL, TXT3, x + nw + S(10), ly + S(1), S(100), S(34), b, 0);
-        _snwprintf(b, 64, L"Set all %s to %d", MGROUP_NAME[g], g_lvlSel);
+        wchar_t b[200]; b[199] = 0;
+        int nw = Text(F_NAME, TXT, x, ly, S(200), S(34), Tr(MGROUP_NAME[g]), 0);
+        _snwprintf(b, 199, Tr(L"%d moves"), g_count[g]); Text(F_SMALL, TXT3, x + nw + S(10), ly + S(1), S(100), S(34), b, 0);
+        _snwprintf(b, 199, Tr(L"Set all %s to %d"), Tr(MGROUP_NAME[g]), g_lvlSel);
         int tw = TextW(F_SMALLB, b) + S(16);
+        if (Flex()) tw = Min(tw, w - nw - S(130));
         Text(F_SMALLB, Over(H_SETGROUP, g, 0) ? TXT : TXT2, x + w - tw, ly, tw, S(34), b, DT_RIGHT);
         AddHot(x + w - tw, ly, tw, S(34), H_SETGROUP, g, 0);
         ly += S(34);
@@ -1422,10 +1798,11 @@ static void PageMoves(int x, int y0, int w)
             int i = g_order[g][k], col = k / rows, row = k % rows, rx = x + col * (cw + gap), ry = ly + row * rh, level = g_s.level[i];
             if (ry + rh < y0 + top || ry > g_h) continue;
             if (row & 1) FillRR((float)rx - S(6), (float)ry, (float)cw + S(12), (float)rh, (float)S(4), SURF);
-            wchar_t name[96]; _snwprintf(name, 96, MOVES[i].sure ? L"%s" : L"%s ?", MOVES[i].label); name[95] = 0;
+            wchar_t label[160], name[170]; MoveName(MOVES[i].label, label, 160);
+            _snwprintf(name, 170, MOVES[i].sure ? L"%s" : L"%s ?", label); name[169] = 0;
             int pw = S(18), pg = S(4), px0 = rx + cw - S(34) - 5 * (pw + pg);
             int lw = Text(F_BODY, level ? TXT : TXT2, rx, ry, px0 - rx - S(8), rh, name, 0);
-            if (MOVES[i].sub[0] && rx + lw + S(8) < px0 - S(60)) Text(F_SMALL, TXT3, rx + lw + S(8), ry + S(1), px0 - rx - lw - S(16), rh, MOVES[i].sub, 0);
+            if (MOVES[i].sub[0] && rx + lw + S(8) < px0 - S(60)) Text(F_SMALL, TXT3, rx + lw + S(8), ry + S(1), px0 - rx - lw - S(16), rh, Tr(MOVES[i].sub), 0);
             for (int p = 1; p <= 5; p++) {
                 int px = px0 + (p - 1) * (pw + pg), on = p <= level, over = Over(H_PIP, i, p);
                 FillRR((float)px, ry + rh / 2.f - S(4), (float)pw, (float)S(8), (float)S(4), on ? (over ? ACC_HI : ACC) : over ? LINE2 : SURF2);
@@ -1441,11 +1818,14 @@ static void PageMoves(int x, int y0, int w)
         if (g_hot[i].r.bottom <= g_hot[i].r.top) g_hot[i].r.right = g_hot[i].r.left;
     }
     Fill(x - S(8), y0 - S(16), w + S(16), top + S(12), BG1);
-    Text(F_SMALL, TXT2, x, y, S(40), S(30), L"Level", 0);
-    Segmented(x + S(44), y, lv, 6, g_lvlSel, S(34), H_LEVEL, 0);
-    wchar_t sb[48]; _snwprintf(sb, 48, L"Set all moves to %d", g_lvlSel);
-    Button(x + S(268), y - S(1), S(150), S(32), sb, 1, H_SETALL, 0);
-    Button(x + w - S(84), y - S(1), S(84), S(32), L"Find again", 2, H_FIND, 0);
+    const wchar_t *levelLab = Tr(L"Level");
+    int in = Flex() ? Max(S(44), Min(TextW(F_SMALL, levelLab) + S(8), S(120))) : S(44);
+    Text(F_SMALL, TXT2, x, y, in - S(4), S(30), levelLab, 0);
+    Segmented(x + in, y, lv, 6, g_lvlSel, S(34), H_LEVEL, 0);
+    wchar_t sb[120]; _snwprintf(sb, 120, Tr(L"Set all moves to %d"), g_lvlSel); sb[119] = 0;
+    int fw = FitW(Tr(L"Find again"), S(84), S(160)), sw = FitW(sb, S(150), w - in - S(236) - fw);
+    Button(x + in + S(224), y - S(1), sw, S(32), sb, 1, H_SETALL, 0);
+    Button(x + w - fw, y - S(1), fw, S(32), Tr(L"Find again"), 2, H_FIND, 0);
     Fill(x - S(8), y0 + top - S(6), w + S(16), g_px, LINE);
 }
 
@@ -1465,7 +1845,7 @@ static void Chrome(int W, int H)
     /* Brand: the mark and the name */
     Mark(S(18), S(16), S(34));
     Text(F_PLAY, TXT, S(62), S(14), S(150), S(20), BRAND_SHORT, 0);
-    Text(F_SMALL, TXT3, S(62), S(34), S(150), S(16), BRAND_TAG, 0);
+    Text(F_SMALL, TXT3, S(62), S(34), S(150), S(16), Tr(BRAND_TAG), 0);
 
     static const wchar_t *ico[] = { L"\xE945", L"\xE77B", L"\xE7BF", L"\xE7FC", L"\xE8FD", L"\xE768", L"\xE713", L"\xE765" };
     int y = S(72);
@@ -1481,86 +1861,94 @@ static void Chrome(int W, int H)
         if (sel || over) FillRR((float)(S(10) + indent), (float)y, (float)(rail - S(20) - indent), (float)S(38), (float)S(7), sel ? SURF2 : SURF);
         if (sel) FillRR((float)(S(10) + indent), (float)(y + S(10)), (float)S(3), (float)S(18), S(3) / 2.f, ACC);
         Text(F_ICON, sel ? ACC_HI : TXT2, S(22) + indent, y, S(22), S(38), ico[i], 0);
-        Text(sel ? F_NAME : F_BODY, sel ? TXT : TXT2, S(50) + indent, y, S(112) - indent, S(38), label, 0);
+        Text(sel ? F_NAME : F_BODY, sel ? TXT : TXT2, S(50) + indent, y, (Flex() ? rail - S(50) - S(16) - (alertDot || (i < NGROUPS && CountOn(i)) ? S(30) : 0) : S(112)) - indent, S(38), label, 0);
         if (alertDot) Dot((float)(rail - S(24)), y + (float)S(19), (float)S(4), ERRC);
         badge(i < NGROUPS ? CountOn(i) : 0, y);
         AddHot(S(10) + indent, y, rail - S(20) - indent, S(38), H_NAV, i, 0);
         y += S(42);
     };
 
-    Text(F_SMALLB, TXT3, S(22), y - S(4), S(160), S(20), L"LAUNCHER", 0); y += S(22);
-    nav(PAGE_PLAY, L"Home");
-    nav(PAGE_SETTINGS, L"Settings", !g_pstat.ok);
-    nav(PAGE_CONTROLS, L"Controls");
+    Text(F_SMALLB, TXT3, S(22), y - S(4), S(160), S(20), Tr(L"LAUNCHER"), 0); y += S(22);
+    nav(PAGE_PLAY, Tr(L"Home"));
+    nav(PAGE_SETTINGS, Tr(L"Settings"), !g_pstat.ok);
+    nav(PAGE_CONTROLS, Tr(L"Controls"));
 
     /* Cheats: one folder row; its pages (Training, Career, Economy, Fight, Moves) show only when it is open */
     {
         int over = Over(H_CHEATS_FOLDER, 0, 0), inside = g_page < PAGE_PLAY;
+        int total = 0; for (int g = 0; g < NGROUPS; g++) total += CountOn(g);
         if (over) FillRR((float)S(10), (float)y, (float)(rail - S(20)), (float)S(38), (float)S(7), SURF);
         Text(F_ICON, inside ? ACC_HI : TXT2, S(22), y, S(22), S(38), g_cheatsOpen ? L"\xE838" : L"\xE8B7", 0);
-        Text(inside ? F_NAME : F_BODY, inside ? TXT : TXT2, S(50), y, S(90), S(38), L"Cheats", 0);
-        int total = 0; for (int g = 0; g < NGROUPS; g++) total += CountOn(g);
+        Text(inside ? F_NAME : F_BODY, inside ? TXT : TXT2, S(50), y, Flex() && (g_cheatsOpen || !total) ? S(126) : S(90), S(38), Tr(L"Cheats"), 0);
         if (!g_cheatsOpen) badge(total, y, S(22));
         Text(F_ICON, over ? TXT : TXT3, rail - S(42), y, S(20), S(38), g_cheatsOpen ? L"\xE96E" : L"\xE974", DT_CENTER);
         AddHot(S(10), y, rail - S(20), S(38), H_CHEATS_FOLDER, 0, 0);
         y += S(42);
         if (g_cheatsOpen)
-            for (int i = 0; i <= NGROUPS; i++) nav(i, i < NGROUPS ? CGROUP_NAME[i] : L"Moves", 0, S(14));
+            for (int i = 0; i <= NGROUPS; i++) nav(i, i < NGROUPS ? Tr(CGROUP_NAME[i]) : Tr(L"Moves"), 0, S(14));
     }
 
     if (g_updAvail) {
-        wchar_t ul[64];
-        _snwprintf(ul, 64, g_updBusy ? L"Updating..." : L"Update to %s", g_updTag); ul[63] = 0;
+        wchar_t ul[120];
+        _snwprintf(ul, 120, g_updBusy ? Tr(L"Updating...") : Tr(L"Update to %s"), g_updTag); ul[119] = 0;
         Button(S(14), H - S(112), rail - S(28), S(32), ul, 3, H_UPDATE, 0, 0, g_updBusy);
     }
-    Button(S(14), H - S(74), rail - S(28), S(32), L"Report a problem", 1, H_REPORT, 0);
-    Text(F_SMALL, TXT3, S(20), H - S(30), rail - S(40), S(20),
-         g_ro ? APP_VER L"  \x00B7  read-only" : g_demo ? APP_VER L"  \x00B7  demo data" : APP_VER, 0);
+    Button(S(14), H - S(74), rail - S(28), S(32), Tr(L"Report a problem"), 1, H_REPORT, 0);
+    wchar_t ver[120]; _snwprintf(ver, 120, g_ro || g_demo ? L"%s  \x00B7  %s" : L"%s", APP_VER, g_ro ? Tr(L"read-only") : Tr(L"demo data")); ver[119] = 0;
+    Text(F_SMALL, TXT3, S(20), H - S(30), rail - S(40), S(20), ver, 0);
 
     /* Top header title */
-    const wchar_t *ht = g_page == PAGE_PLAY ? L"Home" : g_page == PAGE_SETTINGS ? L"Settings" : g_page == PAGE_CONTROLS ? L"Controls"
-                      : g_page < NGROUPS ? CGROUP_NAME[g_page] : L"Moves";
-    Text(F_TITLE, TXT, rail + S(24), 0, S(300), head, ht, 0);
+    const wchar_t *ht = g_page == PAGE_PLAY ? Tr(L"Home") : g_page == PAGE_SETTINGS ? Tr(L"Settings") : g_page == PAGE_CONTROLS ? Tr(L"Controls")
+                      : g_page < NGROUPS ? Tr(CGROUP_NAME[g_page]) : Tr(L"Moves");
 
-    int bw = S(84);
-    if (g_page < PAGE_PLAY) Button(W - S(24) - bw, S(16), bw, S(32), L"All off", 1, H_ALLOFF, 0);
+    int bw = FitW(Tr(L"All off"), S(84), S(180));
+    if (g_page < PAGE_PLAY) Button(W - S(24) - bw, S(16), bw, S(32), Tr(L"All off"), 1, H_ALLOFF, 0);
     else bw = -S(12);
 
     const wchar_t *ct; unsigned cc;
-    wchar_t conn[64]; _snwprintf(conn, 64, g_gameVer[0] ? L"Connected  \x00B7  game %.6s" : L"Connected", g_gameVer); conn[63] = 0;
+    wchar_t conn[160]; _snwprintf(conn, 160, g_gameVer[0] ? Tr(L"Connected  \x00B7  game %.6s") : Tr(L"Connected"), g_gameVer); conn[159] = 0;
     switch (g_s.game) {
     case G_CONNECTED:     ct = conn; cc = OK; break;
-    case G_STARTING:      ct = L"Game is starting"; cc = WARN; break;
-    case G_DENIED:        ct = L"No access  \x00B7  run as administrator"; cc = WARN; break;
-    case G_OTHER_VERSION: ct = L"Another game version"; cc = WARN; break;
-    default:              ct = L"Game not running"; cc = TXT2;
+    case G_STARTING:      ct = Tr(L"Game is starting"); cc = WARN; break;
+    case G_DENIED:        ct = Tr(L"No access  \x00B7  run as administrator"); cc = WARN; break;
+    case G_OTHER_VERSION: ct = Tr(L"Another game version"); cc = WARN; break;
+    default:              ct = Tr(L"Game not running"); cc = TXT2;
     }
-    int px = W - S(24) - bw - S(12), ph = S(26), tw = TextW(F_SMALLB, ct), pw = tw + S(36);
+    int px = W - S(24) - bw - S(12), ph = S(26), tw = TextW(F_SMALLB, ct), pw = tw + S(36), titleW = S(300);
+    if (Flex()) {   /* the title takes what the state leaves, and the state no more than half */
+        tw = Min(tw, (px - rail) / 2); pw = tw + S(36);
+        titleW = px - pw - rail - S(40);
+    }
+    Text(F_TITLE, TXT, rail + S(24), 0, titleW, head, ht, 0);
+    Control *own = new Control(px - pw, S(19), pw, ph);
     Box(px - pw, S(19), pw, ph, ph / 2, Mix(BG0, cc, .10f), Mix(BG0, cc, .38f));
     Dot((float)(px - pw + S(14)), S(19) + ph / 2.f, (float)S(4), cc);
     Text(F_SMALLB, cc, px - pw + S(24), S(19), tw + S(4), ph, ct, 0);
+    delete own;
 
     /* Bottom status strip */
-    wchar_t st[180]; int on = 0; for (int c = 0; c < NCHEATS; c++) on += g_s.state[c] == ST_ON;
+    wchar_t st[480]; int on = 0; for (int c = 0; c < NCHEATS; c++) on += g_s.state[c] == ST_ON;
     if (g_page == PAGE_SETTINGS && Over(H_X20_TEST, 0, 0))
-        wcscpy(st, L"Test BLE runs x20_daemon --test-ble (buzzes the pad for 0.4 s, reads it over BLE, writes and restores its motor-strength setting; 30 s timeout). Pauses the daemon while testing.");
+        lstrcpynW(st, Tr(L"Test BLE runs x20_daemon --test-ble (buzzes the pad for 0.4 s, reads it over BLE, writes and restores its motor-strength setting; 30 s timeout). Pauses the daemon while testing."), 480);
     else if (g_page == PAGE_SETTINGS)
-        wcscpy(st, L"Changes are saved immediately and apply at the next launch. Experimental settings have not been verified in-game.");
+        lstrcpynW(st, Tr(L"Changes are saved immediately and apply at the next launch. Experimental settings have not been verified in-game."), 480);
     else if (g_page == PAGE_CONTROLS)
-        wcscpy(st, L"Changes are saved at once and apply at the next start of the game.");
+        lstrcpynW(st, Tr(L"Changes are saved at once and apply at the next start of the game."), 480);
     else if (g_page == PAGE_PLAY)
-        wcscpy(st, L"A/B-tested engine switches stay locked on. Cheats attach automatically once UFC 6 starts.");
+        lstrcpynW(st, Tr(L"A/B-tested engine switches stay locked on. Cheats attach automatically once UFC 6 starts."), 480);
     else if (g_page == PAGE_MOVES && g_s.moves == M_FOUND)
-        wcscpy(st, g_s.namesVerified
-            ? L"Buttons as the game names them: X Y A B = Square Triangle Cross Circle, LB RB = L1 R1, LT RT = L2 R2. A ? marks a guessed name."
-            : L"Move names could not be confirmed against this career: check a move's level in-game before trusting its name.");
-    else if (g_s.game == G_CONNECTED) _snwprintf(st, 180, L"UFC 6 is running. %d of %d cheats are active.", on, NCHEATS);
-    else if (g_s.game == G_NONE) wcscpy(st, L"Start UFC 6: enabled cheats apply automatically.");
-    else wcscpy(st, ct);
-    st[179] = 0;
+        lstrcpynW(st, g_s.namesVerified
+            ? Tr(L"Buttons as the game names them: X Y A B = Square Triangle Cross Circle, LB RB = L1 R1, LT RT = L2 R2. A ? marks a guessed name.")
+            : Tr(L"Move names could not be confirmed against this career: check a move's level in-game before trusting its name."), 480);
+    else if (g_s.game == G_CONNECTED) _snwprintf(st, 480, Tr(L"UFC 6 is running. %d of %d cheats are active."), on, NCHEATS);
+    else if (g_s.game == G_NONE) lstrcpynW(st, Tr(L"Start UFC 6: enabled cheats apply automatically."), 480);
+    else lstrcpynW(st, ct, 480);
+    st[479] = 0;
 
     Text(F_ICON, TXT2, rail + S(20), H - strip, S(20), strip, L"\xE946", 0);
-    Text(F_SMALL, TXT2, rail + S(44), H - strip, W - rail - S(60), strip, st, 0);
+    const int stw = W - rail - S(60), sth = WrapH(F_SMALL, st, stw);
+    if (Flex() && TextW(F_SMALL, st) > stw) Text(F_SMALL, TXT2, rail + S(44), H - strip + Max(S(1), (strip - sth) / 2), stw, strip - S(2), st, DT_WORDBREAK);   /* two lines fit */
+    else Text(F_SMALL, TXT2, rail + S(44), H - strip, stw, strip, st, 0);
 }
 
 static void Render(void)
@@ -1568,7 +1956,7 @@ static void Render(void)
     Graphics g(g_dc);
     g.SetSmoothingMode(SmoothingModeAntiAlias);
     g.SetPixelOffsetMode(PixelOffsetModeHalf);
-    g_g = &g; g_nhot = 0;
+    g_g = &g; g_nhot = 0; g_ntip = 0; g_tipUsed = 0;
 
     int W = g_w, H = g_h, x = S(RAIL) + S(24), y0 = S(HEAD) + S(20), w = W - x - S(24) - S(8);
     Fill(S(RAIL), 0, W - S(RAIL), H, BG1);
@@ -1587,6 +1975,10 @@ static void Render(void)
         if (g_hot[i].r.bottom <= g_hot[i].r.top) g_hot[i].r.right = g_hot[i].r.left;
     }
 
+    for (int i = 0; i < g_ntip; i++) {   /* a text that is scrolled out of the page shows nothing under the mouse */
+        g_tip[i].r.top = Max(g_tip[i].r.top, S(HEAD)); g_tip[i].r.bottom = Min(g_tip[i].r.bottom, H - S(STRIP));
+    }
+
     int maxS = g_contentH - g_viewH; if (maxS < 0) maxS = 0;
     if (g_scroll > maxS) g_scroll = maxS;
     if (maxS > 0) {
@@ -1600,16 +1992,69 @@ static void Render(void)
 
     if (g_toast[0] && (int)(g_toastUntil - GetTickCount()) > 0) {
         int tw = TextW(F_BODY, g_toast) + S(56), maxw = W - S(RAIL) - S(48); if (tw > maxw) tw = maxw;
-        int tx = W - S(24) - tw, ty = H - S(STRIP) - S(16) - S(44);
-        Box(tx, ty, tw, S(44), S(8), SURF2, LINE2);
-        Text(F_ICON, INFO, tx + S(14), ty, S(20), S(44), L"\xE946", 0);
-        Text(F_BODY, TXT, tx + S(40), ty, tw - S(48), S(44), g_toast, 0);
+        int th = Flex() ? Max(S(44), WrapH(F_BODY, g_toast, tw - S(56)) + S(26)) : S(44);
+        int tx = W - S(24) - tw, ty = H - S(STRIP) - S(16) - th;
+        Box(tx, ty, tw, th, S(8), SURF2, LINE2);
+        Text(F_ICON, INFO, tx + S(14), ty, S(20), th, L"\xE946", 0);
+        if (Flex()) Para(F_BODY, TXT, tx + S(40), ty + S(13), tw - S(56), g_toast);
+        else Text(F_BODY, TXT, tx + S(40), ty, tw - S(48), S(44), g_toast, 0);
+    }
+
+    /* the whole of a shortened text, while the mouse is over it */
+    int tip = TipAt(g_mx, g_my);
+    if (tip >= 0) {
+        const RECT r = g_tip[tip].r; const wchar_t *text = g_tip[tip].text;
+        int most = Min(S(460), W - S(40)), tw = Min(WrapW(F_BODY, text, most), most), th = WrapH(F_BODY, text, most);
+        int bw = tw + S(24), bh = th + S(18), bx = Max(S(8), Min((int)r.left, W - bw - S(8))), by = r.bottom + S(4);
+        if (by + bh > H - S(4)) by = Max(S(4), r.top - bh - S(4));
+        Box(bx, by, bw, bh, S(6), BG0, LINE2);
+        Text(F_BODY, TXT, bx + S(12), by + S(8), tw + S(1), th + S(2), text, DT_WORDBREAK);
     }
 
     g.Flush(FlushIntentionSync); GdiFlush(); g_g = NULL;
 }
 
 /* ---- native dialogs (folder picker, color picker, popup menus) */
+/* A popup menu's items. Windows draws them, in its menu font. Only where the letters need a font of their own (every item
+   of the language list, and all menus in a language that names a font) the launcher draws them itself: then no letter
+   depends on what Windows puts in for one that its menu font lacks. */
+struct MenuText { wchar_t text[300]; const wchar_t *face; };
+static MenuText g_menu[64]; static int g_nmenu;
+static HMENU MenuStart(void) { g_nmenu = 0; return CreatePopupMenu(); }
+static void MenuAdd(HMENU m, UINT flags, UINT id, const wchar_t *s, const wchar_t *face)
+{
+    if (!face) face = LangFace();
+    if (!face || g_nmenu >= (int)(sizeof g_menu / sizeof g_menu[0])) { AppendMenuW(m, MF_STRING | flags, id, s); return; }
+    MenuText &t = g_menu[g_nmenu++];
+    lstrcpynW(t.text, s, 300); t.face = face;
+    AppendMenuW(m, MF_OWNERDRAW | flags, id, (LPCWSTR)&t);
+}
+/* Size (when size is not NULL) or picture of an item; behind a tab stands a second text, at the right. */
+static void MenuItemDraw(HDC dc, const MenuText *t, const RECT *r, UINT state, SIZE *size)
+{
+    HFONT f = MkFont(12, 400, t->face); HGDIOBJ was = SelectObject(dc, f);
+    const wchar_t *tab = wcschr(t->text, L'\t'); const int n = tab ? (int)(tab - t->text) : lstrlenW(t->text);
+    if (size) {
+        SIZE a = { 0, 0 }, b = { 0, 0 };
+        GetTextExtentPoint32W(dc, t->text, n, &a); if (tab) GetTextExtentPoint32W(dc, tab + 1, lstrlenW(tab + 1), &b);
+        size->cx = a.cx + S(44) + (tab ? b.cx + S(24) : 0); size->cy = Max(a.cy + S(6), S(22));
+    } else {
+        const int on = (state & ODS_SELECTED) != 0; RECT c = *r;
+        FillRect(dc, r, GetSysColorBrush(on ? COLOR_HIGHLIGHT : COLOR_MENU));
+        SetBkMode(dc, TRANSPARENT); SetTextColor(dc, GetSysColor(on ? COLOR_HIGHLIGHTTEXT : COLOR_MENUTEXT));
+        if (state & ODS_CHECKED) {
+            HPEN pen = CreatePen(PS_SOLID, Max(S(2), 1), GetSysColor(on ? COLOR_HIGHLIGHTTEXT : COLOR_MENUTEXT)); HGDIOBJ old = SelectObject(dc, pen);
+            const int y = (r->top + r->bottom) / 2;
+            MoveToEx(dc, r->left + S(8), y, NULL); LineTo(dc, r->left + S(11), y + S(3)); LineTo(dc, r->left + S(17), y - S(4));
+            SelectObject(dc, old); DeleteObject(pen);
+        }
+        c.left += S(26); c.right -= S(14);
+        DrawTextW(dc, t->text, n, &c, DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX);
+        if (tab) DrawTextW(dc, tab + 1, -1, &c, DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_RIGHT);
+    }
+    SelectObject(dc, was); DeleteObject(f);
+}
+
 static int PickFolder(HWND owner, const wchar_t *title, wchar_t *out, int cap)
 {
     IFileOpenDialog *dlg = NULL;
@@ -1638,14 +2083,14 @@ static int PickFolder(HWND owner, const wchar_t *title, wchar_t *out, int cap)
 /* The game as one packed file: picks a .zar (see LaunchZarFile) */
 static int PickZarFile(HWND owner, wchar_t *out, int cap)
 {
-    static const COMDLG_FILTERSPEC TYPES[1] = { { L"Packed game (*.zar)", L"*.zar" } };
+    const COMDLG_FILTERSPEC TYPES[1] = { { Tr(L"Packed game (*.zar)"), L"*.zar" } };
     IFileOpenDialog *dlg = NULL;
     if (FAILED(CoCreateInstance(CLSID_FileOpenDialog, NULL, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&dlg)))) return 0;
     DWORD opts = 0;
     dlg->GetOptions(&opts);
     dlg->SetOptions(opts | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST | FOS_FILEMUSTEXIST);
     dlg->SetFileTypes(1, TYPES);
-    dlg->SetTitle(L"Select UFC 6 Game File (.zar)");
+    dlg->SetTitle(Tr(L"Select UFC 6 Game File (.zar)"));
     int ok = 0;
     if (SUCCEEDED(dlg->Show(owner))) {
         IShellItem *it = NULL;
@@ -1684,9 +2129,9 @@ static void PickCustomColor(HWND owner)
 
 static void ShowLangMenu(HWND owner)
 {
-    HMENU m = CreatePopupMenu();
+    HMENU m = MenuStart();
     for (int i = 0; i < 30; i++)
-        AppendMenuW(m, MF_STRING | (g_lv[LO_LANG] == i ? MF_CHECKED : 0), 1000 + i, LLANG_NAME[i]);
+        MenuAdd(m, (g_lv[LO_LANG] == i ? MF_CHECKED : 0), 1000 + i, Tr(LLANG_NAME[i]));
     POINT pt; GetCursorPos(&pt);
     int cmd = TrackPopupMenu(m, TPM_RETURNCMD | TPM_RIGHTBUTTON, pt.x, pt.y, 0, owner, NULL);
     DestroyMenu(m);
@@ -1696,13 +2141,29 @@ static void ShowLangMenu(HWND owner)
     }
 }
 
+static void LangChanged(void);
+static void ShowUiLangMenu(HWND owner)   /* the launcher's own language: each by its own name */
+{
+    HMENU m = MenuStart();
+    for (int i = 0; i < UiLangCount(); i++)
+        MenuAdd(m, (UiLangGet() == i ? MF_CHECKED : 0), 4000 + i, UiLangName(i), FaceOf(i) ? FaceOf(i) : L"Segoe UI");
+    POINT pt; GetCursorPos(&pt);
+    int cmd = TrackPopupMenu(m, TPM_RETURNCMD | TPM_RIGHTBUTTON, pt.x, pt.y, 0, owner, NULL);
+    DestroyMenu(m);
+    if (cmd >= 4000 && cmd < 4000 + UiLangCount()) {
+        UiLangSet(cmd - 4000);
+        if (!g_demo) LaunchSaveUiLang(cmd - 4000);
+        LangChanged();
+    }
+}
+
 static void ShowGpuMenu(HWND owner)
 {
-    HMENU m = CreatePopupMenu();
-    AppendMenuW(m, MF_STRING | (g_lv[LO_GPU] == 0 ? MF_CHECKED : 0), 2000, L"Auto (default)");
+    HMENU m = MenuStart();
+    MenuAdd(m, (g_lv[LO_GPU] == 0 ? MF_CHECKED : 0), 2000, Tr(L"Auto (default)"));
     for (int i = 0; i < g_gpus.count; i++) {
         wchar_t buf[160]; _snwprintf(buf, 160, L"%d: %s", i, g_gpus.names[i]); buf[159] = 0;
-        AppendMenuW(m, MF_STRING | (g_lv[LO_GPU] == i + 1 ? MF_CHECKED : 0), 2001 + i, buf);
+        MenuAdd(m, (g_lv[LO_GPU] == i + 1 ? MF_CHECKED : 0), 2001 + i, buf);
     }
     POINT pt; GetCursorPos(&pt);
     int cmd = TrackPopupMenu(m, TPM_RETURNCMD | TPM_RIGHTBUTTON, pt.x, pt.y, 0, owner, NULL);
@@ -1959,11 +2420,14 @@ static int RunWait(wchar_t *cmd)
     return (int)code;
 }
 
-static void WriteUtf8(FILE *f, const wchar_t *s)
+static void WriteUtf8(FILE *f, const wchar_t *s)   /* of any length: the script of an update names seven folders */
 {
-    char buf[2048];
-    int m = WideCharToMultiByte(CP_UTF8, 0, s, -1, buf, sizeof buf, NULL, NULL);
-    if (m > 1) fwrite(buf, 1, (size_t)m - 1, f);
+    int m = WideCharToMultiByte(CP_UTF8, 0, s, -1, NULL, 0, NULL, NULL);
+    char *buf = m > 1 ? (char *)malloc((size_t)m) : NULL;
+    if (!buf) return;
+    WideCharToMultiByte(CP_UTF8, 0, s, -1, buf, m, NULL, NULL);
+    fwrite(buf, 1, (size_t)m - 1, f);
+    free(buf);
 }
 
 /* Downloads, checks and unpacks the release, writes the apply script; WM_UPDATE_READY says whether it worked, else why:
@@ -2024,7 +2488,7 @@ static void StartUpdate(HWND w)
 {
     if (g_updBusy || !g_updAvail) return;
     if (GameRunning()) {
-        MessageBoxW(w, L"Close UFC 6 first, then click Update again.", APP_TITLE, MB_OK | MB_ICONINFORMATION);
+        Say(w, Tr(L"Close UFC 6 first, then click Update again."), APP_TITLE, MB_OK | MB_ICONINFORMATION);
         return;
     }
     g_updBusy = 1;
@@ -2056,6 +2520,17 @@ static void PlainNotes(wchar_t *s)
     *o = 0;
 }
 
+static void UpdateText(const wchar_t *tag, const wchar_t *mine, const wchar_t *notes, wchar_t *out, int n)
+{
+    _snwprintf(out, n,
+               Tr(L"A new version is available: %s (you have %s).\n\nWhat's new:\n%.1600s%s\n\n"
+               L"Update now? About 100 MB. The launcher closes, copies the new files over this folder and opens again. "
+               L"Your settings, saves, shader cache and DLSS file stay.\n\n"
+               L"Yes = update now     No = remind me next launch     Cancel = skip this version"),
+               tag, mine, notes, wcslen(notes) > 1600 ? L"\n..." : L"");
+    out[n - 1] = 0;
+}
+
 static void OfferUpdate(HWND w)
 {
     wchar_t skip[32] = { 0 }; DWORD sz = sizeof skip;
@@ -2063,15 +2538,10 @@ static void OfferUpdate(HWND w)
         !wcscmp(skip, g_updTag))
         return;
     PlainNotes(g_updNotes);
-    static wchar_t text[3072];
-    _snwprintf(text, 3072,
-               L"A new version is available: %s (you have %s).\n\nWhat's new:\n%.1600s%s\n\n"
-               L"Update now? About 100 MB. The launcher closes, copies the new files over this folder and opens again. "
-               L"Your settings, saves, shader cache and DLSS file stay.\n\n"
-               L"Yes = update now     No = remind me next launch     Cancel = skip this version",
-               g_updTag, g_myVer, g_updNotes, wcslen(g_updNotes) > 1600 ? L"\n..." : L"");
-    text[3071] = 0;
-    int r = MessageBoxW(w, text, APP_TITLE L" update", MB_YESNOCANCEL | MB_ICONINFORMATION);
+    static wchar_t text[4096], title[100];
+    UpdateText(g_updTag, g_myVer, g_updNotes, text, 4096);
+    _snwprintf(title, 100, Tr(L"%s update"), APP_TITLE); title[99] = 0;
+    int r = Say(w, text, title, MB_YESNOCANCEL | MB_ICONINFORMATION);
     if (r == IDYES) StartUpdate(w);
     else if (r == IDCANCEL)
         RegSetKeyValueW(HKEY_CURRENT_USER, L"Software\\UFC6-Cheats", L"update.skip", REG_SZ, g_updTag,
@@ -2216,6 +2686,23 @@ static void StartNvDownload(int what)   /* 1 = nvngx_dlss.dll, 2 = the Streamlin
     else g_dlssBusy = 0;
 }
 
+static void NvFilesText(int need, int atPlay, wchar_t *out, int n)
+{
+    if (need & LNV_STREAMLINE)
+        _snwprintf(out, n,
+                   Tr(L"NVIDIA frame generation needs NVIDIA's Streamline files, and they are not in the dlss folder yet.\n\n"
+                   L"Download them now? The launcher gets NVIDIA's package (about 280 MB) from NVIDIA's GitHub, checks it and "
+                   L"puts the files in the dlss folder beside the launcher. They are NVIDIA's software, under NVIDIA's license.\n\n"
+                   L"RTX 40 and 50 cards need nothing more. RTX 20 and 30 cards also need the MFG Unlocker (Settings > Graphics).%s"),
+                   atPlay ? Tr(L"\n\nYes = download now, then press PLAY again\nNo = start without frame generation") : L"");
+    else
+        _snwprintf(out, n,
+                   Tr(L"%s needs NVIDIA's DLSS file (nvngx_dlss.dll), and it is not in the dlss folder yet.\n\n"
+                   L"Download it now? The launcher gets it (about 60 MB) from NVIDIA's GitHub and puts it in the dlss folder "
+                   L"beside the launcher. It is NVIDIA's software, under NVIDIA's license."), Tr(LaunchUpscalerName(g_lv, 1)));
+    out[n - 1] = 0;
+}
+
 /* An option the player chose needs NVIDIA's files and the dlss folder lacks them: offers to fetch them, one question.
    ask: which of LNV_DLSS and LNV_STREAMLINE to ask about. atPlay: PLAY asks (frame generation only; without the DLSS
    file PLAY cannot be pressed), and No starts the game without frame generation, once asked per launcher run.
@@ -2228,25 +2715,13 @@ static int OfferNvFiles(int atPlay, int ask)
     const int need = LaunchNvNeed(g_lv, &g_cfg, &pc) & ask;
     if (!need) return 1;
     if (g_dlssBusy) {
-        if (atPlay) MessageBoxW(g_wnd, L"NVIDIA's files are still being downloaded. Press PLAY again when it is done.", APP_TITLE, MB_OK | MB_ICONINFORMATION);
+        if (atPlay) Say(g_wnd, Tr(L"NVIDIA's files are still being downloaded. Press PLAY again when it is done."), APP_TITLE, MB_OK | MB_ICONINFORMATION);
         return !atPlay;
     }
     if (atPlay && declined) return 1;
-    wchar_t text[900];
-    if (need & LNV_STREAMLINE)
-        _snwprintf(text, 900,
-                   L"NVIDIA frame generation needs NVIDIA's Streamline files, and they are not in the dlss folder yet.\n\n"
-                   L"Download them now? The launcher gets NVIDIA's package (about 280 MB) from NVIDIA's GitHub, checks it and "
-                   L"puts the files in the dlss folder beside the launcher. They are NVIDIA's software, under NVIDIA's license.\n\n"
-                   L"RTX 40 and 50 cards need nothing more. RTX 20 and 30 cards also need the MFG Unlocker (Settings > Graphics).%s",
-                   atPlay ? L"\n\nYes = download now, then press PLAY again\nNo = start without frame generation" : L"");
-    else
-        _snwprintf(text, 900,
-                   L"%s needs NVIDIA's DLSS file (nvngx_dlss.dll), and it is not in the dlss folder yet.\n\n"
-                   L"Download it now? The launcher gets it (about 60 MB) from NVIDIA's GitHub and puts it in the dlss folder "
-                   L"beside the launcher. It is NVIDIA's software, under NVIDIA's license.", LaunchUpscalerName(g_lv, 1));
-    text[899] = 0;
-    if (MessageBoxW(g_wnd, text, APP_TITLE, MB_YESNO | MB_ICONQUESTION) != IDYES) {
+    wchar_t text[2400];
+    NvFilesText(need, atPlay, text, 2400);
+    if (Say(g_wnd, text, APP_TITLE, MB_YESNO | MB_ICONQUESTION) != IDYES) {
         if (atPlay) declined = 1;
         return 1;
     }
@@ -2415,20 +2890,35 @@ static void GoPage(int p)
 
 /* PLAY on a PC below what the game needs: say so before the first start, once for this hardware. 0 = the player chose
    not to start. */
+static void WeakPcText(const LaunchPc *pc, wchar_t *msg, int n)
+{
+    wchar_t what[1000];
+    int weak = LaunchWeakPc(pc, what, 1000);
+    _snwprintf(msg, n, weak == 2
+                   ? Tr(L"This PC is too weak for UFC 6.\n\n%s\nExpect it to be unplayable: very low FPS, crashes, or it may not start at all. "
+                     L"That is the hardware, so there is nothing we can do about it.\n\nTry it anyway?")
+                   : Tr(L"This PC is below what UFC 6 needs.\n\n%s\nExpect low FPS, stutter and maybe crashes, even on the lowest settings. "
+                     L"\"Auto for my PC\" in Settings picks the best ones for it.\n\nStart the game?"),
+               what);
+    msg[n - 1] = 0;
+}
 static int WarnWeakPc(void)
 {
-    LaunchPc pc; wchar_t what[512], msg[1400];
+    LaunchPc pc; wchar_t what[1000], msg[2400];
     LaunchDetectPc(g_lv, &g_cfg, &pc);
-    int weak = LaunchWeakPc(&pc, what, 512);
-    if (!weak || !LaunchWeakPcNew(&pc)) return 1;
-    _snwprintf(msg, 1400, weak == 2
-                   ? L"This PC is too weak for UFC 6.\n\n%s\nExpect it to be unplayable: very low FPS, crashes, or it may not start at all. "
-                     L"That is the hardware, so there is nothing we can do about it.\n\nTry it anyway?"
-                   : L"This PC is below what UFC 6 needs.\n\n%s\nExpect low FPS, stutter and maybe crashes, even on the lowest settings. "
-                     L"\"Auto for my PC\" in Settings picks the best ones for it.\n\nStart the game?",
-               what);
-    msg[1399] = 0;
-    return MessageBoxW(g_wnd, msg, APP_TITLE, MB_YESNO | MB_ICONWARNING) == IDYES;
+    if (!LaunchWeakPc(&pc, what, 1000) || !LaunchWeakPcNew(&pc)) return 1;
+    WeakPcText(&pc, msg, 2400);
+    return Say(g_wnd, msg, APP_TITLE, MB_YESNO | MB_ICONWARNING) == IDYES;
+}
+
+static const wchar_t *AfterCrashText(wchar_t *out, int n)
+{
+    lstrcpynW(out, Tr(L"Your last game crashed.\n\n"
+                     L"Start this one as a crash report run? The game then writes extra details, so \"Report a problem\" "
+                     L"can show us exactly what went wrong.\n\n"
+                     L"This run only: about a third less FPS and Multi-thread rendering off. Your settings stay as they are.\n\n"
+                     L"Yes = crash report run\nNo = start normally"), n);
+    return out;
 }
 
 static void Click(const Hot &h, int x)
@@ -2441,8 +2931,8 @@ static void Click(const Hot &h, int x)
     case H_CTL_PAD:    ShowPadMenu(g_wnd, h.a); break;
     case H_CTL_SPEED:  g_ctl.mouseSpeed = h.b; CtlSave(); break;
     case H_CTL_RESET:
-        if (MessageBoxW(g_wnd, h.a ? L"Put the controller's buttons back to the default layout?"
-                                   : L"Put the keyboard and mouse back to the default layout?",
+        if (Say(g_wnd, h.a ? Tr(L"Put the controller's buttons back to the default layout?")
+                                   : Tr(L"Put the keyboard and mouse back to the default layout?"),
                         APP_TITLE, MB_YESNO | MB_ICONQUESTION) == IDYES) {
             LaunchControls d; LaunchControlsDefault(&d);
             if (h.a) memcpy(g_ctl.pad, d.pad, sizeof g_ctl.pad);
@@ -2493,7 +2983,7 @@ static void Click(const Hot &h, int x)
                 if (g_lv[LO_X20]) {
                     wchar_t xm[240] = L"";
                     if (X20Start(&g_cfg, xm, 240) != 0 && xm[0]) {
-                        lstrcpynW(g_toast, xm, 240); g_toastUntil = GetTickCount() + 5000; SetTimer(g_wnd, 3, 5100, NULL);
+                        lstrcpynW(g_toast, xm, TOASTMAX); g_toastUntil = GetTickCount() + 5000; SetTimer(g_wnd, 3, 5100, NULL);
                     }
                 } else {
                     X20Stop();
@@ -2518,6 +3008,7 @@ static void Click(const Hot &h, int x)
         break; }
     case H_LANG_MENU:  ShowLangMenu(g_wnd); break;
     case H_GPU_MENU:   ShowGpuMenu(g_wnd); break;
+    case H_UILANG_MENU: ShowUiLangMenu(g_wnd); break;
     case H_COLOR_SWATCH:
         g_lv[LO_CTRL_COLOR] = h.a == 0 ? 0 : (int)(0x01000000u | COLOR_SWATCHES[h.a]);
         if (!g_demo) LaunchSave(LO_CTRL_COLOR, g_lv[LO_CTRL_COLOR]);
@@ -2537,13 +3028,13 @@ static void Click(const Hot &h, int x)
         break;
     }
     case H_BROWSE_PATH: {
-        static const wchar_t *TITLES[NLPATHS] = {
+        static const wchar_t *TITLES[NLPATHS] = {   /*tr*/
             L"Select Emulator Run Folder", L"Select UFC 6 Game Folder",
             L"Select DLSS Folder", L"Select Optimized Shaders Folder",
             L"Select EasySMX X20 Suite Folder"
         };
         wchar_t picked[MAX_PATH];
-        if (PickFolder(g_wnd, TITLES[h.a], picked, MAX_PATH)) {
+        if (PickFolder(g_wnd, Tr(TITLES[h.a]), picked, MAX_PATH)) {
             wchar_t *dst[NLPATHS] = { g_cfg.runDir, g_cfg.gameDir, g_cfg.dlssDir, g_cfg.shaderDir, g_cfg.x20Dir };
             lstrcpynW(dst[h.a], picked, MAX_PATH);
             if (!g_demo) LaunchSavePath(h.a, picked);
@@ -2571,23 +3062,20 @@ static void Click(const Hot &h, int x)
     case H_NVFG_GET:   StartNvDownload(2); break;
     case H_UPDATE:     StartUpdate(g_wnd); break;
     case H_X20_LOG:    if (!g_demo) X20OpenLog(); break;
-    case H_PLAY:
+    case H_PLAY: {
         if (g_demo) break;
         if (!OfferNvFiles(1, LNV_STREAMLINE)) break;   /* NVIDIA frame generation without NVIDIA's files: fetch them first? */
         /* Never change how the game runs without telling the player: after a crash, ask (1.3.5 hotfix). */
-        if (LaunchAfterCrashPending() && MessageBoxW(g_wnd,
-                L"Your last game crashed.\n\n"
-                L"Start this one as a crash report run? The game then writes extra details, so \"Report a problem\" "
-                L"can show us exactly what went wrong.\n\n"
-                L"This run only: about a third less FPS and Multi-thread rendering off. Your settings stay as they are.\n\n"
-                L"Yes = crash report run\nNo = start normally",
+        wchar_t ask[1600];
+        if (LaunchAfterCrashPending() && Say(g_wnd,
+                AfterCrashText(ask, 1600),
                 APP_TITLE, MB_YESNO | MB_ICONQUESTION) == IDNO)
             LaunchSkipAfterCrash();
         if (!WarnWeakPc()) break;
-        g_launchErr = LaunchStart(g_lv, &g_cfg, g_launchMsg, 300) != 0; g_launchMsg[299] = 0;
+        g_launchErr = LaunchStart(g_lv, &g_cfg, g_launchMsg, LLAUNCHMSG) != 0; g_launchMsg[LLAUNCHMSG - 1] = 0;
         if (!g_launchErr) ReadSession();
         SetTimer(g_wnd, 5, 1000, NULL);
-        break;
+        break; }
     case H_LOGS:       LaunchOpenLogs(&g_cfg); break;
     case H_LASTLOG:    if (!g_demo) LaunchOpenLastLog(); break;
     case H_REPORT: {
@@ -2607,62 +3095,69 @@ static void Click(const Hot &h, int x)
 }
 
 /* "Auto for my PC": reads the PC, shows what it found and every change, applies only on Yes. */
-static void OptText(int i, const int *v, wchar_t *b, int n)
+static void OptText(int i, const int *v, wchar_t *b, int n)   /* in English: it is compared; Tr() where it is shown */
 {
+    static const wchar_t *const ONOFF[2] = { /*tr*/ L"Off", L"On" };
     const LaunchOpt *o = &LOPTS[i];
     if (i == LO_RES) LaunchResLabel(v[i], v[LO_OUTPUT], b, n);
     else if (i == LO_PRO) lstrcpynW(b, LaunchUpscalerName(v, v[i]), n);
     else if (o->kind == LK_SEG) lstrcpynW(b, o->vals[v[i]], n);
-    else if (o->kind == LK_TOGGLE_INV) lstrcpynW(b, v[i] ? L"Off" : L"On", n);
-    else lstrcpynW(b, v[i] ? L"On" : L"Off", n);
+    else if (o->kind == LK_TOGGLE_INV) lstrcpynW(b, ONOFF[!v[i]], n);
+    else lstrcpynW(b, ONOFF[v[i] != 0], n);
 }
-static void AutoForPc(void)
+static int AutoText(const LaunchPc *found, const int *a, wchar_t *msg, int n)   /* returns how many settings change */
 {
-    LaunchPc pc; LaunchDetectPc(g_lv, &g_cfg, &pc);
-    int a[NLOPTS]; memcpy(a, g_lv, sizeof a);
-    LaunchAutoSettings(&pc, a);
-    static wchar_t msg[4096];
-    int k = _snwprintf(msg, 4096, L"This PC:\n  %s, %d MB video memory%s\n  %d CPU threads, %d GB RAM, screen %dx%d\n\n",
-                       pc.gpu[0] ? pc.gpu : L"graphics card not found", pc.vramMb, pc.dlss ? L", DLSS" : L"",
+    const LaunchPc &pc = *found;
+    int k = _snwprintf(msg, n, Tr(L"This PC:\n  %s, %d MB video memory%s\n  %d CPU threads, %d GB RAM, screen %dx%d\n\n"),
+                       pc.gpu[0] ? pc.gpu : Tr(L"graphics card not found"), pc.vramMb, pc.dlss ? L", DLSS" : L"",
                        pc.threads, pc.ramGb, pc.monW, pc.monH);
     int changes = 0;
-    for (int i = 0; i < NLOPTS && k > 0 && k < 3800; i++) {
+    for (int i = 0; i < NLOPTS && k > 0 && k < n - 700; i++) {
         if (a[i] == g_lv[i] && !(i == LO_RES && a[LO_OUTPUT] != g_lv[LO_OUTPUT])) continue;
         if (i == LO_DLSS && !a[LO_PRO]) continue;
         if (i == LO_RES && a[LO_PRO]) continue;            /* DLSS sets the 3D size */
         if (i == LO_WINSIZE && !a[LO_WINDOW]) continue;
         wchar_t was[32], now[32]; OptText(i, g_lv, was, 32); OptText(i, a, now, 32);
         if (!wcscmp(was, now)) continue;
-        k += _snwprintf(msg + k, 4096 - k, L"  %s: %s  \x2192  %s\n", LOPTS[i].name, was, now);
+        k += _snwprintf(msg + k, n - k, L"  %s: %s  \x2192  %s\n", Tr(LOPTS[i].name), Tr(was), Tr(now));
         changes++;
     }
-    if (!changes) k += _snwprintf(msg + k, 4096 - k, L"Your settings already match this PC.\n");
-    else k += _snwprintf(msg + k, 4096 - k, L"\nApply these %d changes? Audio, controls, language and game options stay as they are.", changes);
-    msg[4095] = 0;
-    if (!changes) { MessageBoxW(g_wnd, msg, L"Auto for my PC", MB_OK | MB_ICONINFORMATION); return; }
-    if (MessageBoxW(g_wnd, msg, L"Auto for my PC", MB_YESNO | MB_ICONQUESTION) != IDYES) return;
+    if (!changes) k += _snwprintf(msg + k, n - k, Tr(L"Your settings already match this PC.\n"));
+    else k += _snwprintf(msg + k, n - k, Tr(L"\nApply these %d changes? Audio, controls, language and game options stay as they are."), changes);
+    msg[n - 1] = 0;
+    return changes;
+}
+static void AutoForPc(void)
+{
+    LaunchPc pc; LaunchDetectPc(g_lv, &g_cfg, &pc);
+    int a[NLOPTS]; memcpy(a, g_lv, sizeof a);
+    LaunchAutoSettings(&pc, a);
+    static wchar_t msg[8192];
+    const int changes = AutoText(&pc, a, msg, 8192);
+    if (!changes) { Say(g_wnd, msg, Tr(L"Auto for my PC"), MB_OK | MB_ICONINFORMATION); return; }
+    if (Say(g_wnd, msg, Tr(L"Auto for my PC"), MB_YESNO | MB_ICONQUESTION) != IDYES) return;
     for (int i = 0; i < NLOPTS; i++) if (a[i] != g_lv[i]) { g_lv[i] = a[i]; if (!g_demo) LaunchSave(i, a[i]); }
     RefreshPaths();
 }
 
 static void MakeReport(int ask)
 {
-    if (ask && MessageBoxW(g_wnd,
-            L"This saves a zip in the _Reports folder with:\n"
+    if (ask && Say(g_wnd,
+            Tr(L"This saves a zip in the _Reports folder with:\n"
             L"  - your PC: Windows version, CPU, RAM, graphics card and driver, screen\n"
             L"  - your launcher settings and folders\n"
             L"  - the log of your last game\n\n"
             L"Your Windows user name, PC name and player name are taken out.\n\n"
             L"Then the GitHub issue page opens in your browser: say what happened and drag the zip into it. "
-            L"(A free GitHub account is needed to post.)\n\nMake the report?",
-            L"Report a problem", MB_YESNO | MB_ICONINFORMATION) != IDYES) return;
-    static wchar_t extra[2048];
+            L"(A free GitHub account is needed to post.)\n\nMake the report?"),
+            Tr(L"Report a problem"), MB_YESNO | MB_ICONINFORMATION) != IDYES) return;
+    static wchar_t extra[2048];   /* goes into the report: English in every language, so no Tr() here */
     int k = _snwprintf(extra, 2048, L"Launcher: %s (%s)\r\nCheats on: ", APP_VER, APP_BUILD), any = 0;
     for (int c = 0; c < NCHEATS && k > 0 && k < 1900; c++)
         if (g_s.want[c]) k += _snwprintf(extra + k, 2048 - k, L"%s%s", any++ ? L", " : L"", CHEATS[c].name);
     if (k > 0 && k < 1990) _snwprintf(extra + k, 2048 - k, L"%s\r\n", any ? L"" : L"none");
     extra[2047] = 0;
-    g_launchErr = LaunchMakeReport(g_lv, &g_cfg, extra, ask, g_launchMsg, 300) != 0; g_launchMsg[299] = 0;
+    g_launchErr = LaunchMakeReport(g_lv, &g_cfg, extra, ask, g_launchMsg, LLAUNCHMSG) != 0; g_launchMsg[LLAUNCHMSG - 1] = 0;
     GoPage(PAGE_PLAY);
 }
 
@@ -2695,6 +3190,31 @@ static void ScriptStep(void)
     }
 }
 
+/* The game crashed while the launcher was open: what to tell the player. */
+static void CrashText(wchar_t *out, int n)
+{
+    wchar_t adv[LADVICE];
+    LaunchCrashAdvice(&g_sess, RiskNow(), adv, LADVICE);                 /* which setting to turn off next, or empty */
+    _snwprintf(out, n, Tr(L"UFC 6 crashed.\n\n%s%s%s%s"
+            L"Send us a report? The launcher collects everything we need by itself (your user name and PC name "
+            L"are taken out) and opens the GitHub page to post it. You can also send it to the Dynasty Team Discord "
+            L"server.\n\n"
+            L"Yes = Report a problem\nNo = not now (the button stays on the Home page)"),
+            g_sess.why, g_sess.why[0] ? L"\n\n" : L"", adv, adv[0] ? L"\n\n" : L"");
+    out[n - 1] = 0;
+}
+
+/* Another language: everything that was made ready in the old one is made again. The page itself is drawn from the English
+   texts each time, so it follows at once. A message that is already on the Home page stays as it is. */
+static void LangChanged(void)
+{
+    MakeFonts();
+    BuildOrder();
+    RefreshPaths();
+    if (!g_demo) ReadSession();
+    Refresh();
+}
+
 static LRESULT CALLBACK Proc(HWND w, UINT m, WPARAM wp, LPARAM lp)
 {
     switch (m) {
@@ -2715,6 +3235,17 @@ static LRESULT CALLBACK Proc(HWND w, UINT m, WPARAM wp, LPARAM lp)
         PAINTSTRUCT ps; HDC dc = BeginPaint(w, &ps);
         if (g_dc) { Render(); BitBlt(dc, 0, 0, g_w, g_h, g_dc, 0, 0, SRCCOPY); }
         EndPaint(w, &ps); return 0; }
+    case WM_MEASUREITEM: {
+        MEASUREITEMSTRUCT *mi = (MEASUREITEMSTRUCT *)lp; SIZE z = { 0, 0 };
+        if (wp || mi->CtlType != ODT_MENU || !mi->itemData) break;
+        HDC dc = GetDC(w); MenuItemDraw(dc, (const MenuText *)mi->itemData, NULL, 0, &z); ReleaseDC(w, dc);
+        mi->itemWidth = z.cx; mi->itemHeight = z.cy;
+        return TRUE; }
+    case WM_DRAWITEM: {
+        const DRAWITEMSTRUCT *di = (const DRAWITEMSTRUCT *)lp;
+        if (wp || di->CtlType != ODT_MENU || !di->itemData) break;
+        MenuItemDraw(di->hDC, (const MenuText *)di->itemData, &di->rcItem, di->itemState, NULL);
+        return TRUE; }
     case WM_CORE: Pull(); Refresh(); return 0;
     case WM_UPDATE_FOUND:
         g_updAvail = 1;
@@ -2734,13 +3265,13 @@ static LRESULT CALLBACK Proc(HWND w, UINT m, WPARAM wp, LPARAM lp)
             }
         }
         g_updBusy = 0;
-        MessageBoxW(w, lp == 2 ? L"The downloaded update is not the file that GitHub lists (its checksum is different), so it was "
+        Say(w, lp == 2 ? Tr(L"The downloaded update is not the file that GitHub lists (its checksum is different), so it was "
                                  L"deleted and nothing was changed. Try again later. If it happens again, please report it on "
-                                 L"github.com/Womack1127/KytyPS5-UFC6."
-                     : lp == 1 ? L"GitHub lists no checksum for this update, so the launcher cannot check it and changed nothing. You can "
-                                 L"get it from github.com/Womack1127/KytyPS5-UFC6/releases instead."
-                     : L"The update could not be downloaded or unpacked. You can get it from "
-                       L"github.com/Womack1127/KytyPS5-UFC6/releases instead.", APP_TITLE, MB_OK | MB_ICONWARNING);
+                                 L"github.com/Womack1127/KytyPS5-UFC6.")
+                     : lp == 1 ? Tr(L"GitHub lists no checksum for this update, so the launcher cannot check it and changed nothing. You can "
+                                 L"get it from github.com/Womack1127/KytyPS5-UFC6/releases instead.")
+                     : Tr(L"The update could not be downloaded or unpacked. You can get it from "
+                       L"github.com/Womack1127/KytyPS5-UFC6/releases instead."), APP_TITLE, MB_OK | MB_ICONWARNING);
         Refresh();
         return 0;
     case WM_NV_PROGRESS:
@@ -2753,24 +3284,24 @@ static LRESULT CALLBACK Proc(HWND w, UINT m, WPARAM wp, LPARAM lp)
             lstrcpynW(g_cfg.dlssDir, g_dlssTarget, MAX_PATH);
             LaunchSavePath(LPATH_DLSS, g_cfg.dlssDir);
             RefreshPaths();
-            lstrcpynW(g_toast, LOWORD(lp) == 2 ? L"NVIDIA's frame generation files are in the dlss folder. Ready to play."
-                                               : L"NVIDIA's DLSS file is in the dlss folder. Ready to play.", 240);
+            lstrcpynW(g_toast, LOWORD(lp) == 2 ? Tr(L"NVIDIA's frame generation files are in the dlss folder. Ready to play.")
+                                               : Tr(L"NVIDIA's DLSS file is in the dlss folder. Ready to play."), TOASTMAX);
             g_toastUntil = GetTickCount() + 5000; SetTimer(w, 3, 5100, NULL);
         } else if (LOWORD(lp) == 2) {
-            static const wchar_t *const WHY[6] = {
+            static const wchar_t *const WHY[6] = {   /*tr*/
                 L"", L"The download is not NVIDIA's package: it is damaged, or NVIDIA changed it.",
                 L"Windows could not unpack NVIDIA's package.", L"A file in NVIDIA's package is missing or not as expected.",
                 L"Could not write into the dlss folder beside the launcher. Put the launcher in a folder you can write to (not Program Files).",
                 L"Could not download NVIDIA's Streamline package. Check your internet connection." };
-            wchar_t text[700];
-            _snwprintf(text, 700, L"%s\n\nYou can try again, or get the package yourself from github.com/NVIDIA-RTX/Streamline/releases "
-                                  L"(version 2.14.16) and copy the sl.*.dll files and nvngx_dlssg.dll from its bin\\x64 folder into the dlss folder.",
-                       WHY[HIWORD(lp) <= 5 ? HIWORD(lp) : 5]);
-            text[699] = 0;
-            MessageBoxW(w, text, APP_TITLE, MB_OK | MB_ICONWARNING);
+            wchar_t text[1800];
+            _snwprintf(text, 1800, Tr(L"%s\n\nYou can try again, or get the package yourself from github.com/NVIDIA-RTX/Streamline/releases "
+                                  L"(version 2.14.16) and copy the sl.*.dll files and nvngx_dlssg.dll from its bin\\x64 folder into the dlss folder."),
+                       Tr(WHY[HIWORD(lp) <= 5 ? HIWORD(lp) : 5]));
+            text[1799] = 0;
+            Say(w, text, APP_TITLE, MB_OK | MB_ICONWARNING);
         } else {
-            MessageBoxW(w, L"Could not download nvngx_dlss.dll from NVIDIA.\n\nCheck your internet connection and try again, or get it from "
-                           L"github.com/NVIDIA/DLSS (lib\\Windows_x86_64\\rel) and choose its folder with Browse...",
+            Say(w, Tr(L"Could not download nvngx_dlss.dll from NVIDIA.\n\nCheck your internet connection and try again, or get it from "
+                           L"github.com/NVIDIA/DLSS (lib\\Windows_x86_64\\rel) and choose its folder with Browse..."),
                         APP_TITLE, MB_OK | MB_ICONWARNING);
         }
         Refresh();
@@ -2796,11 +3327,13 @@ static LRESULT CALLBACK Proc(HWND w, UINT m, WPARAM wp, LPARAM lp)
         }
         int over = -1;
         for (int i = g_nhot - 1; i >= 0; i--) if (PtInRect(&g_hot[i].r, p)) { over = i; break; }
-        if (over != g_over) { g_over = over; Refresh(); }
+        const int tip = TipAt(g_mx, g_my); g_mx = p.x; g_my = p.y;
+        if (over != g_over || tip != TipAt(g_mx, g_my)) { g_over = over; Refresh(); }
         TRACKMOUSEEVENT t = { sizeof t, TME_LEAVE, w, 0 }; TrackMouseEvent(&t);
         return 0; }
     case WM_MOUSELEAVE:
-        if (g_over >= 0 && !g_dragThumb && g_dragOpt < 0) { g_over = -1; Refresh(); }
+        if ((g_over >= 0 || TipAt(g_mx, g_my) >= 0) && !g_dragThumb && g_dragOpt < 0) { g_over = -1; g_mx = g_my = -1; Refresh(); }
+        g_mx = g_my = -1;
         return 0;
     case WM_RBUTTONDOWN: case WM_MBUTTONDOWN: case WM_XBUTTONDOWN:
         if (g_capture >= 0) {   /* Controls page: a mouse button for the control that waits */
@@ -2885,15 +3418,8 @@ static LRESULT CALLBACK Proc(HWND w, UINT m, WPARAM wp, LPARAM lp)
            of the emulator's busiest core, which slowed 4-5 frames every second (trace 2026-12-12). */
         else if (wp == 5) { if (!LaunchRunning()) { KillTimer(w, 5); ReadSession(); Refresh();
             /* The game crashed while the launcher was open: say so at once and offer the report (1.3.5 hotfix). */
-            wchar_t ask[1024], adv[280];
-            LaunchCrashAdvice(&g_sess, RiskNow(), adv, 280);             /* which setting to turn off next, or empty */
-            _snwprintf(ask, 1024, L"UFC 6 crashed.\n\n%s%s%s%s"
-                    L"Send us a report? The launcher collects everything we need by itself (your user name and PC name "
-                    L"are taken out) and opens the GitHub page to post it. You can also send it to the Dynasty Team Discord "
-                    L"server.\n\n"
-                    L"Yes = Report a problem\nNo = not now (the button stays on the Home page)",
-                    g_sess.why, g_sess.why[0] ? L"\n\n" : L"", adv, adv[0] ? L"\n\n" : L""); ask[1023] = 0;
-            if (g_sess.exitKnown && g_sess.exitCode && MessageBoxW(w, ask,
+            wchar_t ask[4096]; CrashText(ask, 4096);
+            if (g_sess.exitKnown && g_sess.exitCode && Say(w, ask,
                     APP_TITLE, MB_YESNO | MB_ICONWARNING | MB_SETFOREGROUND) == IDYES)
                 MakeReport(1);
         } }
@@ -2920,6 +3446,429 @@ static LRESULT CALLBACK Proc(HWND w, UINT m, WPARAM wp, LPARAM lp)
     return DefWindowProcW(w, m, wp, lp);
 }
 
+/* ---- every page without a window: --pages makes pictures of them, the self-test reads their texts
+   Made-up data as in --demo, plus the states a player meets: first start, a crash, missing files, an update ... */
+static void TourStart(void)
+{
+    ZeroMemory(&g_s, sizeof g_s); ZeroMemory(&g_sess, sizeof g_sess);
+    for (int i = 0; i < NLOPTS; i++) g_lv[i] = LOPTS[i].def;
+    g_demo = 1; g_ro = 0; g_scroll = 0; g_over = -1; g_advOpen = 0; g_cheatsOpen = 0; g_editName = 0; g_dlssBusy = 0; g_nvPct = -1; g_nvStep = 0; g_nvNeed = 0;
+    g_updAvail = g_updBusy = 0; g_launchMsg[0] = 0; g_launchErr = 0; g_gameNoInfo = 0; g_toast[0] = 0; g_ctlNote[0] = 0; g_ctlTab = 0; g_capture = -1;
+    LaunchControlsDefault(&g_ctl);
+    DemoData();
+}
+
+/* The settings and folders of a real start whose folders are not there: the texts come from the code a player's start uses. */
+static void TourFolders(int pro)
+{
+    g_lv[LO_PRO] = pro; g_s.game = G_NONE;
+    lstrcpynW(g_cfg.gameDir, L"", MAX_PATH);
+    LaunchValidatePaths(g_lv, &g_cfg, &g_pstat);
+}
+
+static void TourCrash(const char *log, unsigned ran, int code)
+{
+    g_s.game = G_NONE;
+    for (int c = 0; c < NCHEATS; c++) g_s.want[c] = 0;
+    g_sess.exitKnown = 1; g_sess.exitCode = code; g_sess.ran = LRISK_SAVED | ran;
+    if (log) g_sess.hint = LaunchCrashReason(log, g_sess.why, LWHY);
+}
+
+/* Makes state i ready and says its name, NULL = there is no such state. over: something may lie on the page. */
+static const char *TourPage(int i, int *over)
+{
+    static const char NVLOG[] = "--- Error ---\nCould not find suitable device:\nNVIDIA GeForce GTX 1060 6GB: meshShader is not supported\n";
+    TourStart(); *over = 0; g_page = PAGE_SETTINGS; g_setTab = LTAB_GRAPHICS;
+    switch (i) {
+    case 0:  g_page = PAGE_PLAY; return "home-demo";
+    case 1:  g_page = PAGE_PLAY; g_s.game = G_NONE; g_sess.upMode = LUP_KEPT; g_lv[LO_ONLINE] = 1; return "home-ready";
+    case 2:  g_page = PAGE_PLAY; TourFolders(0); g_pstat.itemOk[LPATH_RUN] = 1; g_sess.timestamp[0] = g_sess.logName[0] = g_sess.logFile[0] = 0;
+             lstrcpynW(g_pstat.summary, Tr(L"Choose your UFC 6 game folder (the one with eboot.bin) to play."), LPATHSUM); return "home-first-start";
+    case 3:  g_page = PAGE_PLAY; TourFolders(1); g_demo = 0; for (int k = 0; k < NLPATHS; k++) g_pstat.itemOk[k] = k != LPATH_DLSS; g_nvNeed = LNV_DLSS; return "home-dlss-missing";
+    case 4:  g_page = PAGE_PLAY; g_s.game = G_NONE; g_dlssBusy = 2; g_nvPct = 42; g_lv[LO_PRO] = 0; g_lv[LO_OUTPUT] = OUT_1440; return "home-download";
+    case 5:  g_page = PAGE_PLAY; TourFolders(2); return "home-files-missing";
+    case 6:  g_page = PAGE_PLAY; g_s.game = G_NONE; wcscpy(g_gameVer, L"01.004.000"); g_gameNoInfo = 1; g_lv[LO_BASEUP] = 1;
+             _snwprintf(g_launchMsg, LLAUNCHMSG, Tr(L"Started %s with %d patches%s. Log: _Logs\\%s_play.log%s"), L"kyty_emulator.exe", 61, Tr(L" and FSR (this graphics card cannot run DLSS)"),
+                        L"20261206_134200", Tr(L". Crash report run (this run only): slower, Multi-thread rendering off; your settings are unchanged"));
+             return "home-old-game";
+    case 7:  g_page = PAGE_PLAY; g_s.game = G_DENIED; g_gameNoInfo = 2; g_launchErr = 1; g_sess.upMode = LUP_BASE;
+             _snwprintf(g_launchMsg, LLAUNCHMSG, Tr(L"Only %.1f GB of memory is left for programs (RAM + paging file); the game needs about 14 GB. "
+                       L"Set a custom paging file of at least 16384 MB (Advanced system settings > Performance > Virtual memory; "
+                       L"System managed is often too small) and restart Windows, or click PLAY again to try anyway."), 9.5);
+             return "home-other-game";
+    case 8:  g_page = PAGE_PLAY; TourCrash("--- Error ---\nvkAllocateMemory returned vk::Result::eErrorOutOfDeviceMemory\n", LRISK_FG | LRISK_DLSS, 1); return "home-crash-memory";
+    case 9:  g_page = PAGE_PLAY; TourCrash("", LRISK_BASEUP, 0x40000015); g_lv[LO_BASEUP] = 1; return "home-crash-unknown";
+    case 10: g_page = PAGE_PLAY; TourCrash(NVLOG, 0, 3); return "home-crash-card";
+    case 11: g_page = PAGE_PLAY; TourCrash(NULL, 0, 0); g_sess.selfExit = 1; LaunchSelfExitText(1, g_sess.why, LWHY); return "home-closed-itself";
+    case 12: g_page = PAGE_PLAY; TourCrash("fork-draws: the second drawing thread does not come back (x)\n--- Error ---\nx\n", 0, 5); return "home-crash-stuck";
+    case 13: g_page = PAGE_PLAY; g_s.game = G_STARTING; g_updAvail = 1; wcscpy(g_updTag, L"v1.3.7-test12-AMD"); *over = 1; g_toastUntil = GetTickCount() + 60000;
+             lstrcpynW(g_toast, Tr(L"\"%s\" could not be written into the game. Trying again; if it stays, start this tool as administrator."), TOASTMAX); return "home-update-message";
+    case 14: g_setTab = LTAB_DISPLAY; return "settings-display";
+    case 15: g_setTab = LTAB_DISPLAY; g_lv[LO_PRO] = 0; g_lv[LO_WINDOW] = 1; g_lv[LO_OUTPUT] = OUT_2160; g_lv[LO_GPU] = 0; g_s.game = G_NONE; return "settings-display-window";
+    case 16: return "settings-graphics";
+    case 17: g_lv[LO_PRO] = 0; g_lv[LO_FG] = 0; g_s.game = G_OTHER_VERSION; return "settings-graphics-off";
+    case 18: g_lv[LO_PRO] = 2; g_lv[LO_FG] = 1; g_lv[LO_BASEUP] = 1; g_sess.upMode = LUP_KEPT; return "settings-graphics-fsr";
+    case 19: g_demo = 0; g_dlssBusy = 2; g_nvStep = 1; return "settings-graphics-download";
+    case 20: g_setTab = LTAB_AUDIO; return "settings-audio";
+    case 21: g_setTab = LTAB_CONTROLS; g_lv[LO_CTRL_COLOR] = 0; return "settings-controls";
+    case 22: g_setTab = LTAB_GAME; return "settings-game";
+    case 23: g_setTab = LTAB_ADVANCED; return "settings-advanced";
+    case 24: g_setTab = LTAB_ADVANCED; g_advOpen = 1; return "settings-advanced-open";
+    case 25: g_setTab = LTAB_ADVANCED; TourFolders(1); g_demo = 0; return "settings-advanced-missing";
+    case 26: g_setTab = LTAB_ADVANCED; TourFolders(0); g_cfg.dlssDir[0] = 0; LaunchValidatePaths(g_lv, &g_cfg, &g_pstat); return "settings-advanced-off";
+    case 27: g_page = PAGE_CONTROLS; return "controls-keyboard";
+    case 28: g_page = PAGE_CONTROLS; g_ctlTab = 1; LaunchPadAssign(&g_ctl, 0, "East"); LaunchPadAssign(&g_ctl, 4, "Paddle2"); LaunchPadAssign(&g_ctl, 5, "Misc"); return "controls-controller";
+    case 29: g_page = PAGE_CONTROLS; LaunchKeyAssign(&g_ctl, 0, L"Space"); LaunchKeyAssign(&g_ctl, 6, L"Mouse:Right"); LaunchKeyAssign(&g_ctl, 7, L"Keypad Enter"); LaunchKeyAssign(&g_ctl, 8, L"");
+             g_capture = 2; g_ctl.mouseSpeed = 3;
+             lstrcpynW(g_ctlNote, Tr(L"F1, F2, F3, F7, F9 and F11 belong to the engine. Press another key, or Esc to cancel."), 400); return "controls-keyboard-changed";
+    case 30: case 31: case 32: case 33: {
+             static const char *const NAME[4] = { "cheats-training", "cheats-career", "cheats-economy", "cheats-fight" };
+             g_page = i - 30; g_cheatsOpen = 1; return NAME[i - 30]; }
+    case 34: g_page = 1; g_cheatsOpen = 1; g_s.game = G_NONE; for (int c = 0; c < NCHEATS; c++) { g_s.state[c] = c & 1 ? ST_NOGAME : ST_WAIT; g_s.want[c] = 1; } return "cheats-waiting";
+    case 35: g_page = PAGE_MOVES; g_cheatsOpen = 1; return "moves";
+    case 36: g_page = PAGE_MOVES; g_cheatsOpen = 1; g_s.namesVerified = 0; g_s.moves = M_SEARCHING; g_s.searchedMB = 1234; return "moves-searching";
+    case 37: g_page = PAGE_MOVES; g_cheatsOpen = 1; g_s.moves = M_NOTFOUND; return "moves-not-found";
+    case 38: g_page = PAGE_MOVES; g_cheatsOpen = 1; g_s.moves = M_IDLE; return "moves-start";
+    case 39: g_page = PAGE_MOVES; g_cheatsOpen = 1; g_s.moves = M_IDLE; g_s.game = G_NONE; return "moves-no-game";
+    case 40: g_page = PAGE_MOVES; g_s.namesVerified = 0; return "moves-guessed";
+    case 41: g_ro = 1; g_setTab = LTAB_DISPLAY; return "settings-read-only";
+    }
+    TourStart();
+    return NULL;
+}
+
+/* Draws the page into the buffer, at this width and as high as all of it needs. */
+static void TourDraw(int width)
+{
+    MakeBuffer(width, S(760)); Render();
+    MakeBuffer(width, Max(S(760), g_contentH + S(HEAD) + S(20) + S(STRIP) + S(12)));
+    if (g_seen) { for (int i = 0; i < g_nseen; i++) free(g_seen[i].text); g_nseen = 0; g_owner = g_owners = 0; }
+    Render();
+}
+
+/* Data of the made-up PC, not texts of the launcher: they are the same in every language. */
+static const wchar_t *const TOUR_DATA[] = {
+    L"C:\\Users\\Demo\\kyty-ufc6\\run", L"E:\\Games\\UFC 6", L"E:\\Games\\UFC6-Kyty\\dlss", L"OctagonChamp", L"20261206_134200_play.log", L"20261206_134200",
+    L"NVIDIA GeForce RTX 3090", L"NVIDIA GeForce GTX 1060 6GB", L"meshShader is not supported", L"v1.3.7-test12-AMD", L"0x40000015", L"0x00000001", L"0x00000003", L"0x00000005",
+    L"kyty_emulator.exe", L"sl.interposer.dll", L"sl.common.dll", L"sl.dlss_g.dll", L"sl.reflex.dll", L"sl.pcl.dll", L"nvngx_dlssg.dll", L"Some notes", L"(test)", APP_VER };
+
+/* In the test language: whether a text has two English letters side by side that did not come through Tr(). Data and the
+   texts of lang\\kept.txt are taken out first. rest: what was found. */
+static int Unmarked(const wchar_t *text, wchar_t *rest, int n)
+{
+    static wchar_t b[8192];
+    lstrcpynW(b, text, 8192);
+    for (int kept = 0; kept < 2; kept++)
+        for (int i = 0; ; i++) {
+            const wchar_t *t = kept ? UiLangKept(i) : i < (int)(sizeof TOUR_DATA / sizeof TOUR_DATA[0]) ? TOUR_DATA[i] : NULL;
+            if (!t) break;
+            const int len = lstrlenW(t);
+            for (wchar_t *p = b; (p = wcsstr(p, t)) != NULL; p += len) {
+                /* whole words only: "On" must not hide in "Only" */
+                if ((p > b && iswalnum(p[-1]) && iswalnum(t[0])) || (iswalnum(p[len]) && iswalnum(t[len - 1]))) { p -= len - 1; continue; }
+                for (int k = 0; k < len; k++) p[k] = 1;
+            }
+        }
+    for (wchar_t *p = b; *p; p++)
+        if (((*p >= L'a' && *p <= L'z') || (*p >= L'A' && *p <= L'Z')) && ((p[1] >= L'a' && p[1] <= L'z') || (p[1] >= L'A' && p[1] <= L'Z'))) {
+            for (wchar_t *q = b; *q; q++) if (*q == 1) *q = L'~';
+            lstrcpynW(rest, b, n); return 1;
+        }
+    return 0;
+}
+
+/* What is wrong with the page that was just drawn, one line each into f (may be NULL). found[]: how many texts bypass Tr()
+   (test language only), lie on one another or outside, are cut without a sign, are shortened with "...". */
+enum { FOUND_ENGLISH, FOUND_OVERLAP, FOUND_CUT, FOUND_SHORT, NFOUND };
+static void TourLine(FILE *f, const char *page, const char *what, const wchar_t *a, const wchar_t *b)
+{
+    if (!f) return;
+    fprintf(f, "%s: %s: ", page, what); WriteUtf8(f, a);
+    if (b) { fputs("  |  ", f); WriteUtf8(f, b); }
+    fputs("\r\n", f);
+}
+static void TourCheck(const char *page, int width, int over, int found[NFOUND], FILE *f)
+{
+    wchar_t rest[300];
+    for (int i = 0; i < g_nseen; i++) {
+        const Seen &a = g_seen[i];
+        if (!a.text) {
+            if (!over && a.r.left >= S(RAIL) - S(60) && a.r.right > S(RAIL) && (a.r.left < S(RAIL) + S(20) || a.r.right > width - S(15))) {
+                found[FOUND_OVERLAP]++; TourLine(f, page, "a control reaches out of the page, before the text", i + 1 < g_nseen && g_seen[i + 1].text ? g_seen[i + 1].text : L"", NULL); }
+            continue;
+        }
+        int icon = a.text[0] >= 0xE000 && a.text[0] < 0xF900;            /* a picture of the icon font */
+        if (icon) continue;
+        if (UiLangGet() == UILANG_TEST && Unmarked(a.text, rest, 300)) { found[FOUND_ENGLISH]++; TourLine(f, page, "not translated", a.text, rest); }
+        if (a.cut == 2) { found[FOUND_CUT]++; TourLine(f, page, "cut without a sign", a.text, NULL); }
+        if (a.cut == 1) { found[FOUND_SHORT]++; TourLine(f, page, Flex() ? "shortened, all of it under the mouse" : "shortened", a.text, NULL); }
+        if (a.r.left < 0 || a.r.right > width || (!over && a.r.left >= S(RAIL) && (a.r.left < S(RAIL) + S(20) || a.r.right > width - S(15)))) { found[FOUND_OVERLAP]++; TourLine(f, page, "outside the page", a.text, NULL); }
+        for (int k = 0; k < g_nseen && !over; k++) {
+            const Seen &b = g_seen[k]; RECT r;
+            if (k == i || b.owner == a.owner || (b.text && k < i)) continue;   /* two texts once, a text and a control always */
+            if (IntersectRect(&r, &a.r, &b.r) && r.right - r.left > S(1) && r.bottom - r.top > S(3)) {
+                found[FOUND_OVERLAP]++; TourLine(f, page, b.text ? "on another text" : "under a control", a.text, b.text);
+            }
+        }
+    }
+}
+
+static int SavePng(const wchar_t *path)
+{
+    static const CLSID PNG = { 0x557CF406, 0x1A04, 0x11D3, { 0x9A, 0x73, 0x00, 0x00, 0xF8, 0x1E, 0xF3, 0x2E } };
+    Bitmap b(g_w, g_h, g_w * 4, PixelFormat32bppRGB, (BYTE *)g_bits);
+    return b.Save(path, &PNG, NULL) == Ok;
+}
+
+/* The message boxes that can be asked for without a game, a download or an update. */
+static FILE *g_tourFile; static int g_tourSaid, g_tourEnglish;
+static void TourSaid(const wchar_t *text, const wchar_t *title)
+{
+    wchar_t rest[300];
+    g_tourSaid++;
+    if (UiLangGet() == UILANG_TEST && (Unmarked(text, rest, 300) || (wcscmp(title, APP_TITLE) && Unmarked(title, rest, 300)))) { g_tourEnglish++; TourLine(g_tourFile, "message box", "not translated", text, rest); }
+    if (g_tourFile) { fputs("----\r\n[", g_tourFile); WriteUtf8(g_tourFile, title); fputs("]\r\n", g_tourFile); WriteUtf8(g_tourFile, text); fputs("\r\n", g_tourFile); }
+}
+static void TourMessages(void)
+{
+    wchar_t b[4096]; LaunchPc pc; LaunchSession s;
+    TourStart(); g_say = TourSaid; g_demo = 1;
+    Hot h; ZeroMemory(&h, sizeof h); h.kind = H_CTL_RESET;
+    for (h.a = 0; h.a < 2; h.a++) Click(h, 0);
+    g_demo = 0;
+    for (int k = 0; k < 3; k++) Proc(NULL, WM_UPDATE_READY, 0, k);
+    for (int k = 1; k < 6; k++) Proc(NULL, WM_DLSS_DONE, 0, MAKELPARAM(2, k));
+    Proc(NULL, WM_DLSS_DONE, 0, MAKELPARAM(1, 5));
+    g_demo = 1;
+    MakeReport(1);
+    AfterCrashText(b, 4096); TourSaid(b, APP_TITLE);
+    for (int k = 0; k < 4; k++) { NvFilesText(k & 1 ? LNV_STREAMLINE : LNV_DLSS, k > 1, b, 4096); TourSaid(b, APP_TITLE); }
+    UpdateText(L"v1.3.7-test12-AMD", APP_VER, L"Some notes", b, 4096); TourSaid(b, APP_TITLE);
+    ZeroMemory(&pc, sizeof pc); wcscpy(pc.gpu, L"NVIDIA GeForce GTX 1060 6GB"); pc.vramMb = 6144; pc.ramGb = 12; pc.threads = 6;
+    WeakPcText(&pc, b, 4096); TourSaid(b, APP_TITLE);
+    pc.gpu[0] = 0; WeakPcText(&pc, b, 4096); TourSaid(b, APP_TITLE);
+    wcscpy(pc.gpu, L"NVIDIA GeForce RTX 3090"); pc.vendor = 0x10DE; pc.vramMb = 24576; pc.dlss = 1; pc.ramGb = 64; pc.threads = 16; pc.monW = 2560; pc.monH = 1440;
+    int a[NLOPTS]; memcpy(a, g_lv, sizeof a); LaunchAutoSettings(&pc, a); AutoText(&pc, a, b, 4096); TourSaid(b, Tr(L"Auto for my PC"));
+    memcpy(g_lv, a, sizeof a); AutoText(&pc, a, b, 4096); TourSaid(b, Tr(L"Auto for my PC"));
+    TourCrash("--- Error ---\nvkQueueSubmit returned vk::Result::eErrorDeviceLost\n", LRISK_MT, 3); CrashText(b, 4096); TourSaid(b, APP_TITLE);
+    /* why a game closed and what to try next: every answer, one per line */
+    static const char *const LOG[] = {
+        "Could not find suitable device:", "Unable to find a compatible Vulkan Driver", "failed to create buffer in the PC's memory: ErrorOutOf", "failed to create buffer: ErrorOutOf",
+        "ErrorOutOfDeviceMemory", "ErrorDeviceLost", "Archive does not contain eboot.bin", "Failed to apply game cheat", "FG: starting AMD's", "Streamline: starting",
+        "DLSS: starting NVIDIA's DLSS", "FSR: starting AMD's FSR", "Upscaler without PS5 Pro mode: on\nDLSS: starting NVIDIA's DLSS", "Upscaler without PS5 Pro mode: on\nFSR: starting AMD's FSR",
+        "Upscaler without PS5 Pro mode: not found\nDLSS: starting NVIDIA's DLSS", "Upscaler without PS5 Pro mode: not found\nFSR: starting AMD's FSR",
+        "fork-draws: the x does not come back", "draw-packet: thread=second", "draw-packet: thread=gpu" };
+    int k = 0; b[0] = 0;
+    for (int i = 0; i < (int)(sizeof LOG / sizeof LOG[0]); i++) {
+        wchar_t why[LWHY]; LaunchCrashReason(LOG[i], why, LWHY);
+        k += lstrlenW(lstrcpynW(b + k, why, 4000 - k)); if (k < 4000) b[k++] = L'\n'; b[k] = 0;
+        if (k > 3000 || i + 1 == (int)(sizeof LOG / sizeof LOG[0])) { TourSaid(b, APP_TITLE); k = 0; b[0] = 0; }
+    }
+    ZeroMemory(&s, sizeof s); s.exitKnown = 1; s.exitCode = 1;
+    for (int i = -2; i < 24; i++) {
+        const unsigned bit = i < 10 ? i < 0 ? 0 : 1u << i : 1u << (i - 11);
+        wchar_t adv[LADVICE];
+        s.ran = LRISK_SAVED | bit; s.hint = i == -2 ? LHINT_VRAM : LHINT_LADDER;
+        LaunchCrashAdvice(&s, i < 10 ? s.ran | (i == -1 ? LRISK_CHEATS : 0) : i == 10 ? LRISK_GEAR : 0, adv, LADVICE);
+        k += lstrlenW(lstrcpynW(b + k, adv, 4000 - k)); if (k < 4000) b[k++] = L'\n'; b[k] = 0;
+        if (k > 3000 || i == 23) { TourSaid(b, APP_TITLE); k = 0; b[0] = 0; }
+    }
+    LaunchExitReason(0xC0000135ul, b, LWHY); TourSaid(b, APP_TITLE); LaunchSelfExitText(0, b, LWHY); TourSaid(b, APP_TITLE);
+    for (int c = 0; c < NCHEATS; c++) TourSaid(Tr(CHEATS[c].name), APP_TITLE);
+    for (int i = 0; i < NLPADIN; i++) TourSaid(Tr(LPADIN[i].label), APP_TITLE);
+    for (int i = 0; i < 30; i++) TourSaid(Tr(LLANG_NAME[i]), APP_TITLE);
+    g_say = NULL;
+    TourStart();
+}
+
+/* --pages <folder> [--lang <code>] [--width <n>] [--dpi <n>]: a PNG file of every page, and report.txt with what is cut,
+   shortened or on top of another text, and with the message boxes, and screen.txt with every
+   text that was drawn. Exit code: 0 = no text is cut, covered or (test
+   language) untranslated, 1 = see report.txt, 2 = could not write. */
+static int MakePages(const wchar_t *folder, int width)
+{
+    wchar_t path[MAX_PATH];
+    int found[NFOUND] = { 0 }, n = 0, over = 0, failed = 0;
+    CreateDirectoryW(folder, NULL);
+    _snwprintf(path, MAX_PATH, L"%s\\report.txt", folder); path[MAX_PATH - 1] = 0;
+    FILE *f = _wfopen(path, L"wb");
+    if (!f) return 2;
+    _snwprintf(path, MAX_PATH, L"%s\\screen.txt", folder); path[MAX_PATH - 1] = 0;
+    FILE *all = _wfopen(path, L"wb");
+    g_seen = (Seen *)calloc(MAXSEEN, sizeof *g_seen);
+    for (const char *name; (name = TourPage(n, &over)) != NULL; n++) {
+        TourDraw(width);
+        _snwprintf(path, MAX_PATH, L"%s\\%02d-%S.png", folder, n, name); path[MAX_PATH - 1] = 0;
+        failed |= !SavePng(path);
+        TourCheck(name, width, over, found, f);
+        for (int i = 0; all && i < g_nseen; i++) if (g_seen[i].text) { fprintf(all, "%s: ", name); WriteUtf8(all, g_seen[i].text); fputs("\r\n", all); }
+    }
+    if (all) fclose(all);
+    g_tourFile = f; TourMessages(); g_tourFile = NULL;
+    fprintf(f, "----\r\n%d pages %d wide: %d texts not translated%s, %d on top of another or outside, %d cut without a sign, %d shortened%s\r\n",
+            n, width, found[FOUND_ENGLISH] + g_tourEnglish, UiLangGet() == UILANG_TEST ? "" : " (only the test language knows)", found[FOUND_OVERLAP], found[FOUND_CUT], found[FOUND_SHORT], Flex() ? " (all of it under the mouse)" : " (as before there were languages)");
+    fclose(f);
+    return failed ? 2 : found[FOUND_ENGLISH] + g_tourEnglish + found[FOUND_OVERLAP] + found[FOUND_CUT] ? 1 : 0;
+}
+
+/* ---- the report is English in every language: the self-test writes real ones, as the button does, and compares them */
+static char *ReadAll(const wchar_t *path)
+{
+    FILE *f = _wfopen(path, L"rb"); char *b = f ? (char *)calloc(1, 1 << 18) : NULL;
+    if (b) fread(b, 1, (1 << 18) - 1, f);
+    if (f) fclose(f);
+    return b;
+}
+/* One report into dir: its report.txt without the time in the first line, and the address of the form. 0 = not written. */
+static int OneReport(const wchar_t *dir, char **report, char **address)
+{
+    wchar_t p[MAX_PATH], sub[MAX_PATH]; WIN32_FIND_DATAW fd;
+    TourStart(); lstrcpynW(g_cfg.runDir, dir, MAX_PATH);
+    MakeReport(0);
+    *report = *address = NULL;
+    _snwprintf(p, MAX_PATH, L"%s\\_Reports\\_issue_url.txt", dir); p[MAX_PATH - 1] = 0;
+    *address = ReadAll(p); DeleteFileW(p);
+    _snwprintf(p, MAX_PATH, L"%s\\_Reports\\UFC6-Report-*", dir); p[MAX_PATH - 1] = 0;
+    HANDLE h = FindFirstFileW(p, &fd);
+    if (h != INVALID_HANDLE_VALUE) {
+        FindClose(h);
+        _snwprintf(sub, MAX_PATH, L"%s\\_Reports\\%s", dir, fd.cFileName); sub[MAX_PATH - 1] = 0;
+        _snwprintf(p, MAX_PATH, L"%s\\report.txt", sub); p[MAX_PATH - 1] = 0;
+        *report = ReadAll(p); DeleteFileW(p);
+        _snwprintf(p, MAX_PATH, L"%s\\play.log", sub); p[MAX_PATH - 1] = 0; DeleteFileW(p);
+        RemoveDirectoryW(sub);
+    }
+    if (*report) for (char *c = *report; *c && *c != '\n'; c++) if (*c >= '0' && *c <= '9') *c = '0';
+    return *report && *address && strstr(*report, "SETTINGS") && strstr(*address, "&settings=") && strstr(*address, "&error=");
+}
+/* 9225 = a report or the address of the GitHub form is not letter for letter the English one (the line is in
+   %TEMP%\ufc6-lang-selftest.txt), 9226 = after a report the launcher stays English, 9227 = no report could be written. */
+static int ReportScreenTest(void)
+{
+    wchar_t tmp[MAX_PATH], dir[MAX_PATH], log[MAX_PATH], p[MAX_PATH];
+    char *en[2] = { NULL, NULL }, *now[2]; int bad = 0;
+    GetTempPathW(MAX_PATH, tmp); _snwprintf(dir, MAX_PATH, L"%s_ufc6-report-%lu", tmp, GetCurrentProcessId()); dir[MAX_PATH - 1] = 0;
+    CreateDirectoryW(dir, NULL);
+    _snwprintf(log, MAX_PATH, L"%s\\play.log", dir); log[MAX_PATH - 1] = 0;
+    FILE *f = _wfopen(log, L"wb");
+    if (f) { fputs("hitch: frame 900 took 90 ms: draws=4100 mostly: x\nGame cheat skipped: No crowd 1 (x)\n--- Error ---\nvkQueueSubmit returned vk::Result::eErrorDeviceLost\n", f); fclose(f); }
+    LaunchReportTest(log);
+    UiLangSet(UILANG_EN);
+    if (!OneReport(dir, &en[0], &en[1])) bad = 9227;
+    for (int l = 0; l < UiLangCount() && !bad; l++) {   /* the test language, then every real one */
+        UiLangSet(l ? l : UILANG_TEST);
+        if (!OneReport(dir, &now[0], &now[1])) bad = 9227;
+        for (int k = 0; k < 2 && !bad; k++) {
+            const char *a = en[k], *b = now[k]; int at = 0;
+            while (a[at] && a[at] == b[at]) at++;
+            if (a[at] == b[at]) continue;
+            bad = 9225;
+            while (at && a[at - 1] != '\n' && a[at - 1] != '&') at--;
+            _snwprintf(p, MAX_PATH, L"%sufc6-lang-selftest.txt", tmp); p[MAX_PATH - 1] = 0;
+            f = _wfopen(p, L"wb");
+            if (f) { fprintf(f, "%s, language %S\r\nEnglish: %.300s\r\nhere:    %.300s\r\n", k ? "address of the form" : "report.txt", UiLangCode(UiLangGet()), a + at, b + at); fclose(f); }
+        }
+        free(now[0]); free(now[1]);
+        if (!bad && !l && (!wcschr(Tr(L"Settings"), 0xAB) || !wcschr(g_launchMsg, 0xAB))) bad = 9226;
+    }
+    free(en[0]); free(en[1]);
+    LaunchReportTest(NULL);
+    DeleteFileW(log);
+    _snwprintf(p, MAX_PATH, L"%s\\_Reports", dir); p[MAX_PATH - 1] = 0; RemoveDirectoryW(p); RemoveDirectoryW(dir);
+    TourStart();
+    return bad;
+}
+
+/* The screen's part of the self-test. 0 = passed; 9220 = a text on screen or in a message box did not come through Tr()
+   (in the test language it is still plain English; %TEMP%\ufc6-lang-selftest.txt names it), 9221 = a language's letters
+   do not arrive on screen as they are in its file, 9222 = the name of a move is put together wrongly, 9223 = English is not
+   the English of the source, 9224 to 9227 = the report (ReportScreenTest), 9228 = WriteUtf8 loses
+   text, 9229 = "Auto for my PC" lists other changes than in English. */
+static int UiLangScreenTest(void)
+{
+    wchar_t path[MAX_PATH], name[160];
+    int found[NFOUND] = { 0 }, over = 0, bad = 0;
+    const int was = UiLangGet();
+    UiLangSet(UILANG_EN);
+    for (int i = 0; i < NMOVES; i++) { MoveName(MOVES[i].label, name, 160); if (wcscmp(name, MOVES[i].label)) return 9222; }
+    GdiplusStartupInput gi; ULONG_PTR tok;
+    if (GdiplusStartup(&tok, &gi, NULL) != Ok) return 0;                 /* nothing can be drawn on this machine */
+    g_seen = (Seen *)calloc(MAXSEEN, sizeof *g_seen);
+    BuildOrder(); MakeFonts();
+    /* English: what is drawn has no letter of another language and no mark */
+    for (int n = 0; !bad && TourPage(n, &over); n++) {
+        TourDraw(S(1120));
+        for (int i = 0; i < g_nseen; i++) for (const wchar_t *p = g_seen[i].text; p && *p; p++)
+            if (*p > 126 && !(*p >= 0xE000 && *p < 0xF900) && !wcschr(L"\x00B7\x2022\x2205", *p)) bad = 9223;
+    }
+    /* the test language: no plain English is left on any page or in any message box */
+    if (!bad) {
+        UiLangSet(UILANG_TEST); MakeFonts();
+        GetTempPathW(MAX_PATH - 32, path); wcscat(path, L"ufc6-lang-selftest.txt");
+        FILE *f = _wfopen(path, L"wb");
+        for (int n = 0; ; n++) {
+            const char *page = TourPage(n, &over);
+            if (!page) break;
+            TourDraw(S(1120)); TourCheck(page, S(1120), over, found, f);
+        }
+        g_tourEnglish = 0; g_tourFile = f; TourMessages(); g_tourFile = NULL;
+        if (f) fclose(f);
+#ifdef UFC6_PUBLIC   /* the developer build has rows of its own (X20, engine choice), in English on purpose */
+        if (found[FOUND_ENGLISH] || g_tourEnglish) bad = 9220; else
+#endif
+        DeleteFileW(path);
+    }
+    /* the texts that the report shares with the screen are English while it is written, whatever the screen shows */
+    if (!bad) {
+        wchar_t rest[300], b[1000]; LaunchPathStatus st; LaunchPc pc; ZeroMemory(&pc, sizeof pc); pc.ramGb = 8; pc.threads = 4;
+        TourStart(); UiLangReport(1);
+        LaunchFormatSummary(g_lv, b, LSUMMARY); if (wcschr(b, 0xAB) || !Unmarked(b, rest, 300)) bad = 9224;
+        LaunchValidatePaths(g_lv, &g_cfg, &st); if (wcschr(st.itemMsg[LPATH_RUN], 0xAB) || !st.itemMsg[LPATH_RUN][0]) bad = 9224;
+        LaunchWeakPc(&pc, b, 1000); if (wcschr(b, 0xAB) || !b[0]) bad = 9224;
+        UiLangReport(0);
+        LaunchWeakPc(&pc, b, 1000); if (!wcschr(b, 0xAB)) bad = 9224;
+    }
+    if (!bad) bad = ReportScreenTest();
+    /* a long text arrives whole in a file (Korean: three bytes a letter) */
+    if (!bad) {
+        static wchar_t big[5001]; for (int i = 0; i < 5000; i++) big[i] = 0xD55C;
+        GetTempPathW(MAX_PATH - 32, path); wcscat(path, L"ufc6-long-text.txt");
+        FILE *f = _wfopen(path, L"wb"); if (f) { WriteUtf8(f, big); if (ftell(f) != 15000) bad = 9228; fclose(f); DeleteFileW(path); }
+    }
+    /* "Auto for my PC" decides by the English values: a language where two choices have the same word still lists every change */
+    if (!bad) {
+        LaunchPc pc; ZeroMemory(&pc, sizeof pc); pc.vendor = 0x10DE; pc.dlss = 1; pc.ramGb = 32; pc.threads = 16; pc.monW = 2560; pc.monH = 1440;
+        static wchar_t msg[8192];
+        for (int mb = 4096; mb <= 24576 && !bad; mb += 4096) {
+            int want = 0; pc.vramMb = mb;
+            for (int l = 0; l < UiLangCount(); l++) {
+                UiLangSet(UILANG_EN); TourStart();
+                int a[NLOPTS]; memcpy(a, g_lv, sizeof a); LaunchAutoSettings(&pc, a);
+                UiLangSet(l);
+                const int n = AutoText(&pc, a, msg, 8192);
+                if (!l) want = n; else if (n != want) bad = 9229;
+            }
+        }
+    }
+    /* every language: "Settings" in the sidebar, letter by letter as the numbers lang.py wrote */
+    for (int l = 1; l < UiLangCount() && !bad; l++) {
+        const unsigned short *codes = UiLangSettings(l);
+        if (!codes) continue;                                            /* not translated yet */
+        UiLangSet(l); MakeFonts(); TourPage(0, &over); TourDraw(S(1120));
+        int seen = 0;
+        for (int i = 0; i < g_nseen && !seen; i++) if (g_seen[i].text) {
+            int k = 0; while (codes[k] && (unsigned)g_seen[i].text[k] == codes[k]) k++;
+            seen = !codes[k] && !g_seen[i].text[k];
+        }
+        if (!seen) bad = 9221;
+    }
+    for (int i = 0; i < g_nseen; i++) free(g_seen[i].text);
+    free(g_seen); g_seen = NULL;
+    UiLangSet(was);
+    GdiplusShutdown(tok);
+    return bad;
+}
+
 int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, LPWSTR cmd, int show)
 {
 #ifndef UFC6_NO_DLL_GUARD   /* the build's test also makes a launcher without it, to show what it changes */
@@ -2934,7 +3883,28 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, LPWSTR cmd, int show)
     }
 #endif
     if (cmd && wcsstr(cmd, L"--nvidia-fetch-test")) return NvFetchTest();
-    if (cmd && wcsstr(cmd, L"--selftest")) { int r = CoreSelfTest(); return r ? r : LaunchSelfTest(); }
+    if (cmd && wcsstr(cmd, L"--selftest")) { int r = CoreSelfTest(); if (!r) r = LaunchSelfTest(); if (!r) r = UiLangSelfTest(); return r ? r : UiLangScreenTest(); }
+    /* the launcher's language: --lang for this time only, else the chosen one, else the one of Windows */
+    int argn = 0, lang = UILANG_UNKNOWN, pagesW = 1120, pagesDpi = 96; const wchar_t *pages = NULL;
+    LPWSTR *args = CommandLineToArgvW(GetCommandLineW(), &argn);
+    for (int i = 1; args && i + 1 < argn; i++) {
+        if (!wcscmp(args[i], L"--lang")) lang = UiLangByCode(args[i + 1]);
+        else if (!wcscmp(args[i], L"--pages")) pages = args[i + 1];
+        else if (!wcscmp(args[i], L"--width")) pagesW = _wtoi(args[i + 1]);
+        else if (!wcscmp(args[i], L"--dpi")) pagesDpi = _wtoi(args[i + 1]);
+    }
+    if (pages) {
+        GdiplusStartupInput in; ULONG_PTR t;
+        if (GdiplusStartup(&t, &in, NULL) != Ok) return 2;
+        UiLangSet(lang == UILANG_UNKNOWN ? UILANG_EN : lang);
+        g_dpi = Max(72, Min(pagesDpi, 384)); MakeFonts(); BuildOrder();
+        const int r = MakePages(pages, S(Max(700, Min(pagesW, 4000))));
+        GdiplusShutdown(t);
+        return r;
+    }
+    if (args) LocalFree(args);
+    UiLangSet(lang == UILANG_UNKNOWN ? LaunchLoadUiLang() : lang);
+
     g_ro = cmd && wcsstr(cmd, L"--readonly");
     g_demo = cmd && wcsstr(cmd, L"--demo");
 

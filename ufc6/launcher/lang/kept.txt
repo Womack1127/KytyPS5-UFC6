@@ -1,0 +1,107 @@
+# KytyPS5-UFC6: https://github.com/Womack1127/KytyPS5-UFC6
+# Copyright (C) 2026 Womack1127. License: GPL-2.0, see LICENSE. This notice has to stay.
+#
+# Texts in the source that are not translated, each with its reason: "text  ==  reason" (two spaces on both sides of ==).
+# [screen]: a player sees them, and they are the same in every language. The self-test knows them from here.
+# [inside]: patterns (Python re, whole text; "Function: pattern" = only there) of texts that never reach the screen: file
+#           names, commands, the report. Whole functions of that kind are listed in lang.py (INSIDE_FUNC).
+
+[screen]
+UFC 6  ==  the game's name
+UFC 5  ==  a game's name
+WOMACK  ==  the launcher's name (brand.h)
+Womack Launcher  ==  the launcher's name (brand.h), title of the window and the message boxes
+KYTY PS5  ·  %.6s  ==  the engine's name and the game's version number
+KYTY PS5  ==  the engine's name
+PS5 Pro · %s %s · %s  ==  names, and values that are translated by themselves
+PS5 Pro  ==  the console's name, Sony writes it like this everywhere
+PS5 Pro + DLSS  ==  names; the player looks for the same words in the guides
+PS5 Pro + FSR  ==  names
+DLSS  ==  NVIDIA's name
+FSR  ==  AMD's name
+DLAA  ==  NVIDIA's name
+AMD FSR  ==  a name
+NVIDIA  ==  a name
+FSR 3  ==  a name
+, DLSS  ==  a name in a list
+Mailbox  ==  Vulkan's name of the present mode, as in guides and the game's command line
+Fifo  ==  Vulkan's name of the present mode
+Immediate  ==  Vulkan's name of the present mode
+60 FPS  ==  a number and FPS
+50 FPS  ==  a number and FPS
+40 FPS  ==  a number and FPS
+30 FPS  ==  a number and FPS
+GPU %d  ==  GPU is the same everywhere
+GPU  ==  the same everywhere
+Language  ==  always English beside the translated name of the setting: who picked a wrong language finds the way back
+LB  ==  printed on the controller, in the names of moves
+RB  ==  as LB
+LT  ==  as LB
+RT  ==  as LB
+LB  /  L1  ==  printed on the controller
+RB  /  R1  ==  printed on the controller
+LT  /  L2  ==  printed on the controller
+RT  /  R2  ==  printed on the controller
+LB / L1  ==  printed on the controller
+RB / R1  ==  printed on the controller
+LT / L2  ==  printed on the controller
+RT / R2  ==  printed on the controller
+OPT  ==  the picture of the Options button
+PAD  ==  the picture of the touchpad
+Enter  ==  printed on the keyboard
+Shift  ==  printed on the keyboard
+Ctrl  ==  printed on the keyboard
+Alt  ==  printed on the keyboard
+Tab  ==  printed on the keyboard (shown as the engine calls the key)
+Backspace  ==  printed on the keyboard (shown as the engine calls the key)
+Insert  ==  printed on the keyboard (shown as the engine calls the key)
+Delete  ==  printed on the keyboard (shown as the engine calls the key)
+End  ==  printed on the keyboard (shown as the engine calls the key)
+Caps Lock  ==  printed on the keyboard
+Page Up  ==  printed on the keyboard
+Page Down  ==  printed on the keyboard
+
+[inside]
+[\w.*-]+\.(exe|dll|json|zar|bin|png|jpg|txt)  ==  a file name
+https://.*  ==  an address
+(run|game|dlss|fsr|shaders)(\\.*)?  ==  folders of the self-test
+PagePlay: %s\\ufc6_menu_layer\.json  ==  a file name
+StartNvDownload: %s\\dlss  ==  a folder
+Proc: cmd\.exe /c "%s"  ==  a command
+MoveName: XYABLRT\+  ==  letters to look for
+CtlRow: Player  ==  a player name
+PageSettings: Player  ==  the player name the game gets when none is set
+PageSettings: (On|Off|Testing BLE\.\.\.|Running|Not found|Exited \(code %lu\)|Stopped|Open log|X20 suite folder|\(not set\)|Test BLE \(buzzes pad\)|Browse\.\.\.)  ==  the X20 helper's card, developer build only
+Chrome: Test BLE runs .*  ==  the X20 helper, developer build only
+TITLES: Select EasySMX X20 Suite Folder  ==  the X20 helper, developer build only
+LaunchValidatePaths: (Missing \.venv.*|Missing x20_daemon.*|Emulator path error.*|Game folder is missing.*|DLSS folder is missing.*|Optimized shaders folder is missing.*)  ==  developer build only
+LaunchStart: (nvidia-smi .*|%s\\%s_play\.log)  ==  a command, a file name
+ShowUiLangMenu: Segoe UI  ==  a font
+LoadHeroArt: sce_sys\\pic?.*  ==  a file of the game
+LoadHeroArt: sce_sys\\icon0\.png  ==  a file of the game
+UpdateCheckWorker: (releases\?per_page=10|releases/latest\?|%sUFC6-update-check\.json|-AMD|UFC6-Kyty-%s%s|%s\.zip)  ==  parts of an address and file names
+StartUpdateCheck: %s\\version\.txt  ==  a file name
+UpdateApplyWorker: (%sUFC6-update|cmd\.exe /c rd /s /q "%s"|%s\\%s\.zip|%s/releases/download/%s/%s\.zip|tar\.exe -xf "%s" -C "%s"|%s\\UFC6-Launcher\.exe|%sUFC6-update-apply\.cmd|@echo off.*)  ==  files, commands, an address
+NvFetch: (%s\\nvngx_dlss\.dll(\.part)?|%sUFC6-nvidia|%s\\files|%s\\streamline-sdk\.zip|cmd\.exe /c rd /s /q "%s")  ==  files, a command
+NvFetchTest: (%s\\nvngx_dlss\.dll|%sUFC6-nvidia-fetch-test|cmd\.exe /c rd /s /q "%s")  ==  files, a command
+MakeReport: (Launcher: %s \(%s\)\r\nCheats on: |none)  ==  goes into the report
+wWinMain: UFC6Cheats(View)?  ==  Windows' name for the kind of window
+Key: -test  ==  a place in the registry
+RegKeyName: -test  ==  a place in the registry
+LaunchNvUnpack: (tar\.exe -xf "%s" -C "%s"| bin/x64/%s|%s\\bin\\x64\\%s)  ==  files, a command
+LaunchDetectDefaultPaths: (C:\\Users\\Public|E:\\Games\\ufc 6 \(2\)|%s\\Games\\UFC 6|%s\\Desktop\\PORTHEON-5\.1\.1\\games\\UFC6\\novo\\dlss|%s\\kyty-ufc6\\(run|lab\\study5\\replace))  ==  folders
+(LaunchDetectDefaultPaths|LaunchSaveUserName|LaunchRestoreTabDefaults): (Player|Kyty)  ==  the player name the game gets when none is set
+(LaunchLoad|LaunchSave): launch\.%S  ==  a place in the registry
+BuildCommandLine: (Kyty|true|false|"%s" --game .*| --(gpu|controller-color|fullscreen|hdr|dualsense-fix|drain-stats)( .*)?)  ==  what the game is started with
+LaunchControlsSave: Semicolon  ==  how a key is saved
+LaunchKeyName: (Space|CapsLock|Left (Shift|Ctrl|Alt)|Up|Down|Left|Right|Home|PageUp|PageDown|Return|Keypad .*)  ==  the engine's name of a key; LaunchKeyLabel says what the page shows
+LaunchControlsArgs: (SpeakerVolume|VibrationIntensity|TriggerEffectIntensity)  ==  the engine's names
+IssueUrl: (&\w+=|%s/issues/new\?template=bug_report\.yml)  ==  parts of the address of the report form
+GameInfo: PPSA23566  ==  the game's number
+SettingsWithCheats:   ·  Cheats: %\.\*s%s  ==  goes into the report
+LaunchNewerRelease: UFC6-Kyty-%s%s\.zip  ==  a file name
+FindGame: UFC 6( (compat|novo|Parsec))?\.exe  ==  a file name
+LaunchMakeReport: (UFC6-Report-%s|_gpu\.csv|%s\.zip|/select,"%s"|"%s\\tar\.exe" .*)  ==  files, commands
+LaunchMakeReport: (Windows %s %s \(build %lu\)|%s \(%lu threads\)|%s, %\.0f GB, driver %s|unknown|Launcher|Game|Shaders|On|Off|Default|Auto)  ==  goes into the report
+LaunchMakeReport: (not found: no param\.json, and eboot\.bin is not a known UFC 6|in a \.zar file \(see the log for title and version\)| \(by eboot\.bin, no param\.json\)| \(left out: %S\))  ==  goes into the report
+LaunchMakeReport: (still running|closed normally \(exit code 0\)|closed with an error, exit code 0x%08lX|On \(not found in this game: PS5 Pro mode kept\))  ==  goes into the report

@@ -24,6 +24,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include "launch.h"
+#include "lang.h"
 #include "brand.h"
 #include <intrin.h>
 #include "../../src/common/ufc6Code.h"   /* UFC 6 by the code in its eboot.bin */
@@ -43,17 +44,17 @@ static int CpuHasAvx2(void)
 
 #pragma comment(lib, "dxgi.lib")
 
-const wchar_t *LTAB_NAME[NLTABS] = {
+const wchar_t *LTAB_NAME[NLTABS] = {   /*tr*/
     L"Display", L"Graphics", L"Audio", L"Controls", L"Game", L"Advanced"
 };
 
-const wchar_t *LPRESET_NAME[NLPRESETS] = {
+const wchar_t *LPRESET_NAME[NLPRESETS] = {   /*tr*/
     L"Low", L"Medium", L"High", L"Ultra", L"Custom"
 };
 
 /* Standard PS4/PS5 SceSystemParamLang table (0..29).
    1 (English US) verified in emulator_help.txt:36; 18 (English UK) used in original launch.c:216. */
-const wchar_t *LLANG_NAME[30] = {
+const wchar_t *LLANG_NAME[30] = {   /*tr*/
     L"Japanese (0)",            L"English - US (1)",       L"French (2)",
     L"Spanish - Spain (3)",     L"German (4)",             L"Italian (5)",
     L"Dutch (6)",               L"Portuguese - PT (7)",    L"Russian (8)",
@@ -72,7 +73,7 @@ static const struct { int w, h; } WIN_SIZES[4] = {
 
 static const wchar_t *PRESENT_NAMES[3] = { L"Mailbox", L"Fifo", L"Immediate" };
 
-const LaunchOpt LOPTS[NLOPTS] = {
+const LaunchOpt LOPTS[NLOPTS] = {   /*tr*/
     /* ---- Display ---- */
     { "window", L"Display mode",
       L"Borderless fullscreen matches your desktop; windowed uses the size below.",
@@ -585,6 +586,17 @@ void LaunchSavePath(int which, const wchar_t *path)
     RegWriteStr(PATH_REG_KEYS[which], clean);
 }
 
+/* The launcher's own language, "launch.ui_lang" = "ko" and so on (the console language "launch.lang" is the game's). Not
+   saved until the player chooses one: until then the launcher follows the language Windows is shown in. */
+int LaunchLoadUiLang(void)
+{
+    wchar_t code[16];
+    int lang = RegReadStr(L"launch.ui_lang", code, 16) ? UiLangByCode(code) : UILANG_UNKNOWN;
+    return lang >= 0 ? lang : UiLangOfWindows();   /* a language of a newer launcher: as if none was chosen */
+}
+
+void LaunchSaveUiLang(int lang) { if (lang >= 0) RegWriteStr(L"launch.ui_lang", UiLangCode(lang)); }
+
 void LaunchSaveUserName(const wchar_t *name)
 {
     if (!name || !name[0]) return;
@@ -665,7 +677,7 @@ int LaunchUpscalerMode(const char *log)
 
 const wchar_t *LaunchUpscalerName(const int *v, int value)
 {
-    static const wchar_t *const PLAIN[3] = { L"Off", L"DLSS", L"FSR" };
+    static const wchar_t *const PLAIN[3] = { /*tr*/ L"Off", L"DLSS", L"FSR" };
     return v[LO_BASEUP] ? PLAIN[value] : LOPTS[LO_PRO].vals[value];
 }
 
@@ -822,13 +834,13 @@ int LaunchWeakPc(const LaunchPc *pc, wchar_t *what, int n)
 #define WEAK(l, ...) do { if ((l) > level) level = (l); \
         if (k >= 0 && k < n - 1) { int w = _snwprintf(what + k, n - k - 1, __VA_ARGS__); k = w < 0 ? n - 1 : k + w; what[k] = 0; } } while (0)
     if (!pc->gpu[0] || pc->vramMb < 1024)
-        WEAK(2, L"  Graphics: %s. The game needs a real graphics card with 8 GB or more.\n", pc->gpu[0] ? pc->gpu : L"only built-in graphics found");
+        WEAK(2, Tr(L"  Graphics: %s. The game needs a real graphics card with 8 GB or more.\n"), pc->gpu[0] ? pc->gpu : Tr(L"only built-in graphics found"));
     else if (pc->vramMb < 7500)
-        WEAK(pc->vramMb < 5500 ? 2 : 1, L"  Graphics: %s with %d GB of video memory. 8 GB or more is recommended.\n", pc->gpu, (pc->vramMb + 512) / 1024);
+        WEAK(pc->vramMb < 5500 ? 2 : 1, Tr(L"  Graphics: %s with %d GB of video memory. 8 GB or more is recommended.\n"), pc->gpu, (pc->vramMb + 512) / 1024);
     if (pc->ramGb > 0 && pc->ramGb < 14)
-        WEAK(pc->ramGb < 10 ? 2 : 1, L"  Memory: %d GB of RAM. 16 GB or more is recommended.\n", pc->ramGb);
+        WEAK(pc->ramGb < 10 ? 2 : 1, Tr(L"  Memory: %d GB of RAM. 16 GB or more is recommended.\n"), pc->ramGb);
     if (pc->threads > 0 && pc->threads < 8)
-        WEAK(pc->threads < 6 ? 2 : 1, L"  Processor: %d threads. 8 or more is recommended.\n", pc->threads);
+        WEAK(pc->threads < 6 ? 2 : 1, Tr(L"  Processor: %d threads. 8 or more is recommended.\n"), pc->threads);
 #undef WEAK
     return level;
 }
@@ -866,43 +878,43 @@ void LaunchValidatePaths(const int *v, const LaunchConfig *cfg, LaunchPathStatus
     ZeroMemory(st, sizeof(*st));
     st->ok = 1;
     const wchar_t *exe = v[LO_ENGINE] ? L"kyty_emulator-merge.exe" : L"kyty_emulator.exe";
-    wchar_t probe[MAX_PATH], patchProbe[MAX_PATH], other[48] = L"";   /* other: the game that is not UFC 6 */
+    wchar_t probe[MAX_PATH], patchProbe[MAX_PATH], other[96] = L"";   /* other: the game that is not UFC 6 */
 
     /* 1. Run folder */
     JoinPath(probe, MAX_PATH, cfg->runDir, exe);
     JoinPath(patchProbe, MAX_PATH, cfg->runDir, L"portheon-patch.json");
     if (!DirExists(cfg->runDir)) {
         st->itemOk[LPATH_RUN] = 0;
-        _snwprintf(st->itemMsg[LPATH_RUN], 160, L"Folder not found");
+        _snwprintf(st->itemMsg[LPATH_RUN], LPATHMSG - 1, Tr(L"Folder not found"));
     } else if (!PathExists(probe)) {
         st->itemOk[LPATH_RUN] = 0;
-        _snwprintf(st->itemMsg[LPATH_RUN], 160, L"Missing %s", exe);
+        _snwprintf(st->itemMsg[LPATH_RUN], LPATHMSG - 1, Tr(L"Missing %s"), exe);
     } else if (!PathExists(patchProbe)) {
         st->itemOk[LPATH_RUN] = 0;
-        _snwprintf(st->itemMsg[LPATH_RUN], 160, L"Missing portheon-patch.json");
+        _snwprintf(st->itemMsg[LPATH_RUN], LPATHMSG - 1, Tr(L"Missing portheon-patch.json"));
     } else {
         st->itemOk[LPATH_RUN] = 1;
-        _snwprintf(st->itemMsg[LPATH_RUN], 160, L"Ready (%s)", exe);
+        _snwprintf(st->itemMsg[LPATH_RUN], LPATHMSG - 1, Tr(L"Ready (%s)"), exe);
     }
 
     /* 2. Game folder */
     JoinPath(probe, MAX_PATH, cfg->gameDir, L"eboot.bin");
     if (!cfg->gameDir[0]) {
         st->itemOk[LPATH_GAME] = 0;
-        _snwprintf(st->itemMsg[LPATH_GAME], 160, L"Not chosen yet");
+        _snwprintf(st->itemMsg[LPATH_GAME], LPATHMSG - 1, Tr(L"Not chosen yet"));
     } else if (LaunchZarFile(cfg->gameDir) == 1) {   /* one packed file: the engine reads it in place */
         st->itemOk[LPATH_GAME] = 1;
-        _snwprintf(st->itemMsg[LPATH_GAME], 160, L"Ready (.zar file, experimental)");
+        _snwprintf(st->itemMsg[LPATH_GAME], LPATHMSG - 1, Tr(L"Ready (.zar file, experimental)"));
     } else if (LaunchZarFile(cfg->gameDir) == -1) {
         st->itemOk[LPATH_GAME] = 0;
-        _snwprintf(st->itemMsg[LPATH_GAME], 160, PathExists(cfg->gameDir) ? L"Not a .zar game file" : L"Game file not found");
+        _snwprintf(st->itemMsg[LPATH_GAME], LPATHMSG - 1, PathExists(cfg->gameDir) ? Tr(L"Not a .zar game file") : Tr(L"Game file not found"));
     } else if (!DirExists(cfg->gameDir)) {
         st->itemOk[LPATH_GAME] = 0;
-        _snwprintf(st->itemMsg[LPATH_GAME], 160, L"Game folder not found");
+        _snwprintf(st->itemMsg[LPATH_GAME], LPATHMSG - 1, Tr(L"Game folder not found"));
 #ifdef UFC6_PUBLIC
     } else if (!PathExists(probe)) {   /* the engine needs the folder that holds eboot.bin */
         st->itemOk[LPATH_GAME] = 0;
-        _snwprintf(st->itemMsg[LPATH_GAME], 160, L"No eboot.bin in this folder");
+        _snwprintf(st->itemMsg[LPATH_GAME], LPATHMSG - 1, Tr(L"No eboot.bin in this folder"));
 #endif
     } else {
         wchar_t title[32], ver[32];
@@ -911,15 +923,15 @@ void LaunchValidatePaths(const int *v, const LaunchConfig *cfg, LaunchPathStatus
         JoinPath(probe, MAX_PATH, cfg->gameDir, L"eboot.bin");
         if (game == GAME_OTHER) {   /* #39, #40: a UFC 5 folder was "Ready", and the engine crashed */
             st->itemOk[LPATH_GAME] = 0;
-            if (!wcscmp(title, L"PPSA03541")) lstrcpynW(other, L"UFC 5", 48);
-            else _snwprintf(other, 48, L"another game (%s)", title);
-            _snwprintf(st->itemMsg[LPATH_GAME], 160, L"This is %s, not UFC 6", other);
+            if (!wcscmp(title, L"PPSA03541")) lstrcpynW(other, L"UFC 5", 96);
+            else _snwprintf(other, 95, Tr(L"another game (%s)"), title);
+            _snwprintf(st->itemMsg[LPATH_GAME], LPATHMSG - 1, Tr(L"This is %s, not UFC 6"), other);
         } else if (!PathExists(probe)) {
-            _snwprintf(st->itemMsg[LPATH_GAME], 160, L"Folder found");
+            _snwprintf(st->itemMsg[LPATH_GAME], LPATHMSG - 1, Tr(L"Folder found"));
         } else if (game == GAME_UNKNOWN) {   /* it still starts: a version that is not known yet */
-            _snwprintf(st->itemMsg[LPATH_GAME], 160, L"eboot.bin found, but it does not look like UFC 6");
+            _snwprintf(st->itemMsg[LPATH_GAME], LPATHMSG - 1, Tr(L"eboot.bin found, but it does not look like UFC 6"));
         } else {
-            _snwprintf(st->itemMsg[LPATH_GAME], 160, L"Ready (eboot.bin found)");
+            _snwprintf(st->itemMsg[LPATH_GAME], LPATHMSG - 1, Tr(L"Ready (eboot.bin found)"));
         }
     }
 
@@ -931,29 +943,29 @@ void LaunchValidatePaths(const int *v, const LaunchConfig *cfg, LaunchPathStatus
         wchar_t fsr[MAX_PATH]; LaunchFsrDir(cfg, fsr, MAX_PATH);
         JoinPath(probe, MAX_PATH, fsr, L"amd_fidelityfx_loader_vk.dll");
         st->itemOk[LPATH_DLSS] = PathExists(probe) ? 1 : 0;
-        _snwprintf(st->itemMsg[LPATH_DLSS], 160, PathExists(probe) ? L"Ready (AMD FSR)" : L"No AMD FSR files in the fsr folder");
+        _snwprintf(st->itemMsg[LPATH_DLSS], LPATHMSG - 1, PathExists(probe) ? Tr(L"Ready (AMD FSR)") : Tr(L"No AMD FSR files in the fsr folder"));
     } else if (!v[LO_PRO]) {
         st->itemOk[LPATH_DLSS] = dlssOk ? 1 : 2;
-        _snwprintf(st->itemMsg[LPATH_DLSS], 160, dlssOk ? L"Ready" : L"Not needed (PS5 Pro is Off)");
+        _snwprintf(st->itemMsg[LPATH_DLSS], LPATHMSG - 1, dlssOk ? Tr(L"Ready") : Tr(L"Not needed (PS5 Pro is Off)"));
     } else if (!dlssOk) {
         st->itemOk[LPATH_DLSS] = 0;
-        _snwprintf(st->itemMsg[LPATH_DLSS], 160, DirExists(cfg->dlssDir) ? L"No nvngx_dlss.dll in this folder"
-                                                  : LaunchBaseUpscale(v) ? L"Missing (required for DLSS)" : L"Missing (required for PS5 Pro + DLSS)");
+        _snwprintf(st->itemMsg[LPATH_DLSS], LPATHMSG - 1, DirExists(cfg->dlssDir) ? Tr(L"No nvngx_dlss.dll in this folder")
+                                                  : LaunchBaseUpscale(v) ? Tr(L"Missing (required for DLSS)") : Tr(L"Missing (required for PS5 Pro + DLSS)"));
     } else {
         st->itemOk[LPATH_DLSS] = 1;
-        _snwprintf(st->itemMsg[LPATH_DLSS], 160, L"Ready");
+        _snwprintf(st->itemMsg[LPATH_DLSS], LPATHMSG - 1, Tr(L"Ready"));
     }
 
     /* 4. Shader replacement folder (required only when Optimized shaders is On) */
     if (!v[LO_TUNED]) {
         st->itemOk[LPATH_SHADERS] = DirExists(cfg->shaderDir) ? 1 : 2;
-        _snwprintf(st->itemMsg[LPATH_SHADERS], 160, DirExists(cfg->shaderDir) ? L"Ready" : L"Not needed (Optimized shaders is Off)");
+        _snwprintf(st->itemMsg[LPATH_SHADERS], LPATHMSG - 1, DirExists(cfg->shaderDir) ? Tr(L"Ready") : Tr(L"Not needed (Optimized shaders is Off)"));
     } else if (!DirExists(cfg->shaderDir)) {
         st->itemOk[LPATH_SHADERS] = 0;
-        _snwprintf(st->itemMsg[LPATH_SHADERS], 160, L"Missing (required for Optimized shaders)");
+        _snwprintf(st->itemMsg[LPATH_SHADERS], LPATHMSG - 1, Tr(L"Missing (required for Optimized shaders)"));
     } else {
         st->itemOk[LPATH_SHADERS] = 1;
-        _snwprintf(st->itemMsg[LPATH_SHADERS], 160, L"Ready");
+        _snwprintf(st->itemMsg[LPATH_SHADERS], LPATHMSG - 1, Tr(L"Ready"));
     }
 
     /* 5. EasySMX X20 suite folder (optional; never blocks launching UFC 6) */
@@ -963,16 +975,16 @@ void LaunchValidatePaths(const int *v, const LaunchConfig *cfg, LaunchPathStatus
         JoinPath(pkgProbe, MAX_PATH, cfg->x20Dir, L"x20_daemon\\__main__.py");
         if (!DirExists(cfg->x20Dir)) {
             st->itemOk[LPATH_X20] = 0;
-            _snwprintf(st->itemMsg[LPATH_X20], 160, L"Folder not found");
+            _snwprintf(st->itemMsg[LPATH_X20], LPATHMSG - 1, Tr(L"Folder not found"));
         } else if (!PathExists(pyProbe)) {
             st->itemOk[LPATH_X20] = 0;
-            _snwprintf(st->itemMsg[LPATH_X20], 160, L"Missing .venv\\Scripts\\python.exe");
+            _snwprintf(st->itemMsg[LPATH_X20], LPATHMSG - 1, L"Missing .venv\\Scripts\\python.exe");
         } else if (!PathExists(pkgProbe)) {
             st->itemOk[LPATH_X20] = 0;
-            _snwprintf(st->itemMsg[LPATH_X20], 160, L"Missing x20_daemon\\__main__.py");
+            _snwprintf(st->itemMsg[LPATH_X20], LPATHMSG - 1, L"Missing x20_daemon\\__main__.py");
         } else {
             st->itemOk[LPATH_X20] = 1;
-            _snwprintf(st->itemMsg[LPATH_X20], 160, L"Ready");
+            _snwprintf(st->itemMsg[LPATH_X20], LPATHMSG - 1, Tr(L"Ready"));
         }
     }
 
@@ -982,32 +994,32 @@ void LaunchValidatePaths(const int *v, const LaunchConfig *cfg, LaunchPathStatus
         st->ok = 0;
 #ifdef UFC6_PUBLIC
         if (!st->itemOk[LPATH_RUN])
-            _snwprintf(st->summary, 260, L"Launcher files are incomplete (%s). Extract the whole zip again into one folder.", st->itemMsg[LPATH_RUN]);
+            _snwprintf(st->summary, LPATHSUM - 1, Tr(L"Launcher files are incomplete (%s). Extract the whole zip again into one folder."), st->itemMsg[LPATH_RUN]);
         else if (!st->itemOk[LPATH_GAME] && other[0])
-            _snwprintf(st->summary, 260, L"The folder you chose is %s. Choose your UFC 6 folder (the one with eboot.bin).", other);
+            _snwprintf(st->summary, LPATHSUM - 1, Tr(L"The folder you chose is %s. Choose your UFC 6 folder (the one with eboot.bin)."), other);
         else if (!st->itemOk[LPATH_GAME])
-            _snwprintf(st->summary, 260, LaunchZarFile(cfg->gameDir) == -1 ? L"That .zar file is missing or is not a game archive. Choose your UFC 6 folder or .zar file again."
-                                         : cfg->gameDir[0] ? L"That folder has no eboot.bin. Choose your UFC 6 folder (the one with eboot.bin)."
-                                                          : L"Choose your UFC 6 game folder (the one with eboot.bin) to play.");
+            _snwprintf(st->summary, LPATHSUM - 1, LaunchZarFile(cfg->gameDir) == -1 ? Tr(L"That .zar file is missing or is not a game archive. Choose your UFC 6 folder or .zar file again.")
+                                         : cfg->gameDir[0] ? Tr(L"That folder has no eboot.bin. Choose your UFC 6 folder (the one with eboot.bin).")
+                                                          : Tr(L"Choose your UFC 6 game folder (the one with eboot.bin) to play."));
         else if (!st->itemOk[LPATH_DLSS])
-            _snwprintf(st->summary, 260, LaunchBaseUpscale(v) ? (v[LO_PRO] == 2 ? L"FSR needs AMD's files in the fsr folder beside the launcher. Extract the zip again or turn Upscaling off."
-                                                                              : L"DLSS needs nvngx_dlss.dll in the dlss folder beside the launcher. Add it or turn Upscaling off.")
-                                         : v[LO_PRO] == 2 ? L"PS5 Pro + FSR needs AMD's FSR files in the fsr folder beside the launcher. Extract the zip again or turn off PS5 Pro."
-                                                        : L"PS5 Pro + DLSS needs nvngx_dlss.dll in the dlss folder beside the launcher. Add it or turn off PS5 Pro.");
+            _snwprintf(st->summary, LPATHSUM - 1, LaunchBaseUpscale(v) ? (v[LO_PRO] == 2 ? Tr(L"FSR needs AMD's files in the fsr folder beside the launcher. Extract the zip again or turn Upscaling off.")
+                                                                              : Tr(L"DLSS needs nvngx_dlss.dll in the dlss folder beside the launcher. Add it or turn Upscaling off."))
+                                         : v[LO_PRO] == 2 ? Tr(L"PS5 Pro + FSR needs AMD's FSR files in the fsr folder beside the launcher. Extract the zip again or turn off PS5 Pro.")
+                                                        : Tr(L"PS5 Pro + DLSS needs nvngx_dlss.dll in the dlss folder beside the launcher. Add it or turn off PS5 Pro."));
         else
-            _snwprintf(st->summary, 260, L"The shaders folder beside the launcher is missing. Extract the zip again or turn off Optimized shaders.");
+            _snwprintf(st->summary, LPATHSUM - 1, Tr(L"The shaders folder beside the launcher is missing. Extract the zip again or turn off Optimized shaders."));
 #else
         if (!st->itemOk[LPATH_RUN])
-            _snwprintf(st->summary, 260, L"Emulator path error: %s. Open Settings > Advanced to configure paths.", st->itemMsg[LPATH_RUN]);
+            _snwprintf(st->summary, LPATHSUM - 1, L"Emulator path error: %s. Open Settings > Advanced to configure paths.", st->itemMsg[LPATH_RUN]);
         else if (!st->itemOk[LPATH_GAME])
-            _snwprintf(st->summary, 260, L"Game folder is missing. Open Settings > Advanced to set the UFC 6 folder.");
+            _snwprintf(st->summary, LPATHSUM - 1, L"Game folder is missing. Open Settings > Advanced to set the UFC 6 folder.");
         else if (!st->itemOk[LPATH_DLSS])
-            _snwprintf(st->summary, 260, LaunchBaseUpscale(v) ? L"DLSS folder is missing. Fix path or turn Upscaling off."
+            _snwprintf(st->summary, LPATHSUM - 1, LaunchBaseUpscale(v) ? L"DLSS folder is missing. Fix path or turn Upscaling off."
                                                                    : L"DLSS folder is missing while PS5 Pro mode is enabled. Fix path or turn off PS5 Pro.");
         else
-            _snwprintf(st->summary, 260, L"Optimized shaders folder is missing. Fix path or turn off Optimized shaders.");
+            _snwprintf(st->summary, LPATHSUM - 1, L"Optimized shaders folder is missing. Fix path or turn off Optimized shaders.");
 #endif
-        st->summary[259] = 0;
+        st->summary[LPATHSUM - 1] = 0;
     }
 }
 
@@ -1239,7 +1251,7 @@ void LaunchFrameMs(int opt, double hz, wchar_t *out, int n)
 
 static const wchar_t *LaunchFpsLabel(int i)
 {
-    static const wchar_t *const L[5] = { L"60 FPS", L"Uncapped", L"50 FPS", L"40 FPS", L"30 FPS" };
+    static const wchar_t *const L[5] = { /*tr*/ L"60 FPS", L"Uncapped", L"50 FPS", L"40 FPS", L"30 FPS" };
     return L[i];
 }
 
@@ -1248,34 +1260,34 @@ void LaunchFormatSummary(const int *v, wchar_t *out, int n) { LaunchFormatSummar
 void LaunchFormatSummaryRan(const int *v, int mode, wchar_t *out, int n)
 {
     int pre = LaunchDetectPreset(v);
-    wchar_t look[96];
+    wchar_t look[LSUMMARY];
     if (LaunchBaseUpscale(v) && mode != LUP_KEPT)   /* before a start nobody knows whether the game takes it */
-        _snwprintf(look, 96, mode == LUP_BASE ? L"Base PS5 \x00B7 %s %s \x00B7 %s" : L"%s %s \x00B7 %s \x00B7 without PS5 Pro if possible",
-                   v[LO_PRO] == 2 ? L"FSR" : L"DLSS", LOPTS[LO_DLSS].vals[v[LO_DLSS]], LOPTS[LO_OUTPUT].vals[v[LO_OUTPUT]]);
+        _snwprintf(look, LSUMMARY, mode == LUP_BASE ? Tr(L"Base PS5 \x00B7 %s %s \x00B7 %s") : Tr(L"%s %s \x00B7 %s \x00B7 without PS5 Pro if possible"),
+                   v[LO_PRO] == 2 ? L"FSR" : L"DLSS", Tr(LOPTS[LO_DLSS].vals[v[LO_DLSS]]), LOPTS[LO_OUTPUT].vals[v[LO_OUTPUT]]);
     else if (v[LO_PRO])
-        _snwprintf(look, 96, L"PS5 Pro \x00B7 %s %s \x00B7 %s", v[LO_PRO] == 2 ? L"FSR" : L"DLSS",
-                   LOPTS[LO_DLSS].vals[v[LO_DLSS]], LOPTS[LO_OUTPUT].vals[v[LO_OUTPUT]]);
+        _snwprintf(look, LSUMMARY, L"PS5 Pro \x00B7 %s %s \x00B7 %s", v[LO_PRO] == 2 ? L"FSR" : L"DLSS",
+                   Tr(LOPTS[LO_DLSS].vals[v[LO_DLSS]]), LOPTS[LO_OUTPUT].vals[v[LO_OUTPUT]]);
     else
     {
         wchar_t r[16]; LaunchResLabel(v[LO_RES], v[LO_OUTPUT], r, 16);
-        if (v[LO_OUTPUT] == OUT_1080) _snwprintf(look, 64, L"%s", r);
-        else _snwprintf(look, 64, L"%s native \x00B7 %s 3D", LOPTS[LO_OUTPUT].vals[v[LO_OUTPUT]], r);
+        if (v[LO_OUTPUT] == OUT_1080) _snwprintf(look, LSUMMARY, L"%s", r);
+        else _snwprintf(look, LSUMMARY, Tr(L"%s native \x00B7 %s 3D"), LOPTS[LO_OUTPUT].vals[v[LO_OUTPUT]], r);
     }
-    look[95] = 0;
+    look[LSUMMARY - 1] = 0;
     _snwprintf(out, n, L"%s  \x00B7  %s  \x00B7  %s  \x00B7  %s",
-               LPRESET_NAME[pre], look,
-               LaunchFpsLabel(v[LO_FPS]),
-               LOPTS[LO_WINDOW].vals[v[LO_WINDOW]]);
+               Tr(LPRESET_NAME[pre]), look,
+               Tr(LaunchFpsLabel(v[LO_FPS])),
+               Tr(LOPTS[LO_WINDOW].vals[v[LO_WINDOW]]));
     out[n - 1] = 0;
 }
 
 /* ---------------------------------------------------------------- controls */
-const wchar_t *const LCGROUP_NAME[NLCGROUPS] = {
+const wchar_t *const LCGROUP_NAME[NLCGROUPS] = {   /*tr*/
     L"Face buttons", L"Shoulders and triggers", L"D-pad", L"Left stick", L"Right stick", L"Other"
 };
 /* The keys are the engine's own layout (hostInput.cpp, DefaultKeyboardInput): with nothing changed no --keymap is
    passed and that layout is used as it is. */
-const LaunchCtl LCTLS[NLCTLS] = {
+const LaunchCtl LCTLS[NLCTLS] = {   /*tr*/
     { "Cross",           L"Cross",                 LCG_FACE,     L"J",          "South" },
     { "Circle",          L"Circle",                LCG_FACE,     L"L",          "East" },
     { "Square",          L"Square",                LCG_FACE,     L"K",          "West" },
@@ -1303,7 +1315,7 @@ const LaunchCtl LCTLS[NLCTLS] = {
     { "TouchPadRight",   L"Touchpad, right half",  LCG_OTHER,    L"Tab",        NULL },
 };
 /* By their place on the pad, with the names both kinds of pad print on them. */
-const LaunchPadIn LPADIN[NLPADIN] = {
+const LaunchPadIn LPADIN[NLPADIN] = {   /*tr*/
     { "South",         L"A  /  Cross   (bottom button)",      L"A / Cross" },
     { "East",          L"B  /  Circle   (right button)",      L"B / Circle" },
     { "West",          L"X  /  Square   (left button)",       L"X / Square" },
@@ -1327,7 +1339,7 @@ const LaunchPadIn LPADIN[NLPADIN] = {
     { "Paddle4",       L"Paddle, lower left",                 L"Paddle lower left" },
     { "Misc",          L"Extra button (mic or capture)",      L"Extra button" },
 };
-const wchar_t *const LMOUSESPEED_NAME[NLMOUSESPEED] = { L"Slowest", L"Slow", L"Normal", L"Fast", L"Fastest" };
+const wchar_t *const LMOUSESPEED_NAME[NLMOUSESPEED] = { /*tr*/ L"Slowest", L"Slow", L"Normal", L"Fast", L"Fastest" };
 static const wchar_t *const MOUSE_SPEED_ARG[NLMOUSESPEED] = { L"0.5", L"0.75", L"1", L"1.5", L"2" };
 
 void LaunchControlsDefault(LaunchControls *c)
@@ -1460,16 +1472,17 @@ int LaunchKeyName(unsigned vk, unsigned long lparam, wchar_t *out, int cap)
 
 void LaunchKeyLabel(const wchar_t *key, wchar_t *out, int cap)
 {
-    static const wchar_t *const NICE[][2] = {
+    static const wchar_t *const NICE[][2] = {   /*tr: the second of each pair*/
         { L"", L"Not set" }, { L"Return", L"Enter" }, { L"Left Shift", L"Shift" }, { L"Left Ctrl", L"Ctrl" },
         { L"Left Alt", L"Alt" }, { L"Up", L"Arrow up" }, { L"Down", L"Arrow down" }, { L"Left", L"Arrow left" },
         { L"Right", L"Arrow right" }, { L"Mouse:Left", L"Left click" }, { L"Mouse:Right", L"Right click" },
         { L"Mouse:Middle", L"Middle click" }, { L"Mouse:X1", L"Mouse back" }, { L"Mouse:X2", L"Mouse forward" },
         { L"CapsLock", L"Caps Lock" }, { L"PageUp", L"Page Up" }, { L"PageDown", L"Page Down" },
+        { L"Space", L"Space" },
     };
     for (int i = 0; i < (int)(sizeof NICE / sizeof NICE[0]); i++)
-        if (!wcscmp(key, NICE[i][0])) { lstrcpynW(out, NICE[i][1], cap); return; }
-    if (!wcsncmp(key, L"Keypad ", 7)) _snwprintf(out, cap, L"Num %s", key + 7);
+        if (!wcscmp(key, NICE[i][0])) { lstrcpynW(out, Tr(NICE[i][1]), cap); return; }
+    if (!wcsncmp(key, L"Keypad ", 7)) _snwprintf(out, cap, Tr(L"Num %s"), key + 7);
     else lstrcpynW(out, key, cap);
     out[cap - 1] = 0;
 }
@@ -1624,35 +1637,45 @@ static int SessionAsked(const LaunchSession *s) { return s->upMode == LUP_KEPT ?
 
 void LaunchLastStartText(const LaunchSession *s, wchar_t *out, int n)
 {
-    lstrcpynW(out, s->upMode == LUP_KEPT ? L"Last start: PS5 Pro mode kept, this game's code was not recognised." :
-                   s->upMode != LUP_BASE ? L"" : s->ran & LRISK_FSR ? L"Last start: FSR on base PS5." : L"Last start: DLSS on base PS5.", n);
+    lstrcpynW(out, s->upMode == LUP_KEPT ? Tr(L"Last start: PS5 Pro mode kept, this game's code was not recognised.") :
+                   s->upMode != LUP_BASE ? L"" : s->ran & LRISK_FSR ? Tr(L"Last start: FSR on base PS5.") : Tr(L"Last start: DLSS on base PS5."), n);
 }
+
+/* The self-test writes real reports (ui.cpp, ReportScreenTest): about this made-up last game, and without the zip, because
+   no other program may run then. NULL = as always. */
+static const wchar_t *g_testLog;
+void LaunchReportTest(const wchar_t *log) { g_testLog = log; }
 
 void LaunchGetLastSession(LaunchSession *out)
 {
     ZeroMemory(out, sizeof(*out));
-    RegReadStr(L"launch.last_run", out->timestamp, 64);
-    RegReadStr(L"launch.last_log", out->logFile, MAX_PATH);
+    if (g_testLog) { lstrcpynW(out->timestamp, L"2026-12-30 10:00", 64); lstrcpynW(out->logFile, g_testLog, MAX_PATH); }
+    else {
+        RegReadStr(L"launch.last_run", out->timestamp, 64);
+        RegReadStr(L"launch.last_log", out->logFile, MAX_PATH);
+    }
     if (out->logFile[0]) {
         const wchar_t *sl = wcsrchr(out->logFile, L'\\');
         lstrcpynW(out->logName, sl ? sl + 1 : out->logFile, 96);
     }
     DWORD c;
-    if (g_game && !LaunchRunning() && GetExitCodeProcess(g_game, &c)) { out->exitCode = c; out->exitKnown = 1; }
+    if (g_testLog) { out->exitCode = 3; out->exitKnown = 1; }
+    else if (g_game && !LaunchRunning() && GetExitCodeProcess(g_game, &c)) { out->exitCode = c; out->exitKnown = 1; }
     else if (!LaunchRunning() && RegReadDword(L"launch.last_exit", &c) && c != STILL_ACTIVE) { out->exitCode = c; out->exitKnown = 1; }
-    if (RegReadDword(L"launch.last_risk", &c)) out->ran = c;
+    if (g_testLog) out->ran = LRISK_SAVED | LRISK_MT;
+    else if (RegReadDword(L"launch.last_risk", &c)) out->ran = c;
     ReadUpscalerMode(out);
     if (out->exitKnown && out->logFile[0]) {
         Buf end = { 0 };
         if (ReadTrimmed(out->logFile, &end, 0, 32768) && end.p) {
-            if (out->exitCode) out->hint = CrashReason(end.p, SessionAsked(out), out->why, 240);
+            if (out->exitCode) out->hint = CrashReason(end.p, SessionAsked(out), out->why, LWHY);
             /* The game's own main() came back: the game gave up by itself. The engine ends as it would after a quit. */
             out->selfExit = !out->why[0] && strstr(end.p, "return from main =") != NULL;
         }
         free(end.p);
     }
     if (out->exitKnown && !out->why[0]) {
-        LaunchExitReason(out->exitCode, out->why, 240);
+        LaunchExitReason(out->exitCode, out->why, LWHY);
         if (out->why[0]) out->hint = LHINT_SAID;
     }
 }
@@ -1674,17 +1697,17 @@ void LaunchSkipAfterCrash(void) { g_skipAfterCrash = 1; }
 
 int LaunchStart(const int *v, const LaunchConfig *cfg, wchar_t *msg, int n)
 {
-    if (LaunchRunning()) { _snwprintf(msg, n, L"The game is already running."); return 1; }
-    if (!g_dryStart && !CpuHasAvx2()) { _snwprintf(msg, n, L"This CPU does not support AVX2, which the emulator needs (Intel Haswell / AMD Ryzen or newer)."); return 3; }
+    if (LaunchRunning()) { _snwprintf(msg, n, Tr(L"The game is already running.")); return 1; }
+    if (!g_dryStart && !CpuHasAvx2()) { _snwprintf(msg, n, Tr(L"This CPU does not support AVX2, which the emulator needs (Intel Haswell / AMD Ryzen or newer).")); return 3; }
     {   /* the engine commits 13824 MB of guest memory up front: with less commit left it can only exit. Warn once per
            launcher run, then let PLAY through: a system-managed paging file may still grow enough (GM 2026-12-19). */
         static int warned;
         MEMORYSTATUSEX ms; ms.dwLength = sizeof ms;
         if (!warned && !g_dryStart && GlobalMemoryStatusEx(&ms) && ms.ullAvailPageFile < 14336ull << 20) {
             warned = 1;
-            _snwprintf(msg, n, L"Only %.1f GB of memory is left for programs (RAM + paging file); the game needs about 14 GB. "
+            _snwprintf(msg, n, Tr(L"Only %.1f GB of memory is left for programs (RAM + paging file); the game needs about 14 GB. "
                        L"Set a custom paging file of at least 16384 MB (Advanced system settings > Performance > Virtual memory; "
-                       L"System managed is often too small) and restart Windows, or click PLAY again to try anyway.", (double)ms.ullAvailPageFile / (1024.0 * 1024.0 * 1024.0));
+                       L"System managed is often too small) and restart Windows, or click PLAY again to try anyway."), (double)ms.ullAvailPageFile / (1024.0 * 1024.0 * 1024.0));
             return 6;
         }
     }
@@ -1710,9 +1733,9 @@ int LaunchStart(const int *v, const LaunchConfig *cfg, wchar_t *msg, int n)
     JoinPath(logsDir, MAX_PATH, cfg->runDir, L"_Logs");
 
     int nmods; char *patch = BuildPatch(tplPath, v, &nmods);
-    if (!patch) { _snwprintf(msg, n, L"Could not read the patch file %s", tplPath); return 4; }
+    if (!patch) { _snwprintf(msg, n, Tr(L"Could not read the patch file %s"), tplPath); return 4; }
     FILE *f = _wfopen(outPatch, L"wb");
-    if (!f) { free(patch); _snwprintf(msg, n, L"Could not write %s", outPatch); return 5; }
+    if (!f) { free(patch); _snwprintf(msg, n, Tr(L"Could not write %s"), outPatch); return 5; }
     fwrite(patch, 1, strlen(patch), f); fclose(f); free(patch);
 
     /* Exact A/B-measured engine switch set (preserved verbatim from Play-perf.cmd / launch.c) */
@@ -1869,7 +1892,7 @@ int LaunchStart(const int *v, const LaunchConfig *cfg, wchar_t *msg, int n)
     wchar_t log[MAX_PATH]; _snwprintf(log, MAX_PATH, L"%s\\%s_play.log", logsDir, stamp); log[MAX_PATH - 1] = 0;
     SECURITY_ATTRIBUTES sa = { sizeof sa, NULL, TRUE };
     HANDLE out = CreateFileW(log, GENERIC_WRITE, FILE_SHARE_READ, &sa, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
-    if (out == INVALID_HANDLE_VALUE) { _snwprintf(msg, n, L"Could not create the log %s", log); return 6; }
+    if (out == INVALID_HANDLE_VALUE) { _snwprintf(msg, n, Tr(L"Could not create the log %s"), log); return 6; }
 
     static wchar_t cmd[4096];
     BuildCommandLine(v, cfg, exePath, outPatch, GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN), cmd, 4096);
@@ -1882,7 +1905,7 @@ int LaunchStart(const int *v, const LaunchConfig *cfg, wchar_t *msg, int n)
     HANDLE game;
     BOOL ok = Spawn(cmd, cfg->runDir, out, CREATE_NO_WINDOW, &game);
     CloseHandle(out);
-    if (!ok) { _snwprintf(msg, n, L"Could not start %s (error %lu).", exe, GetLastError()); return 7; }
+    if (!ok) { _snwprintf(msg, n, Tr(L"Could not start %s (error %lu)."), exe, GetLastError()); return 7; }
     if (g_game) CloseHandle(g_game);
     g_game = game;
     lstrcpynW(g_gameRunDir, cfg->runDir, MAX_PATH);
@@ -1912,9 +1935,9 @@ int LaunchStart(const int *v, const LaunchConfig *cfg, wchar_t *msg, int n)
         } else if (job) CloseHandle(job);
     }
     CloseHandle(CreateThread(NULL, 0, Watch, NULL, 0, NULL));
-    _snwprintf(msg, n, L"Started %s with %d patches%s. Log: _Logs\\%s_play.log%s", exe, nmods,
-               useFsr ? L" and FSR (this graphics card cannot run DLSS)" : L"", stamp,
-               afterCrash ? L". Crash report run (this run only): slower, Multi-thread rendering off; your settings are unchanged" : L"");
+    _snwprintf(msg, n, Tr(L"Started %s with %d patches%s. Log: _Logs\\%s_play.log%s"), exe, nmods,
+               useFsr ? Tr(L" and FSR (this graphics card cannot run DLSS)") : L"", stamp,
+               afterCrash ? Tr(L". Crash report run (this run only): slower, Multi-thread rendering off; your settings are unchanged") : L"");
     return 0;
 }
 
@@ -2265,8 +2288,8 @@ void LaunchExitReason(unsigned long code, wchar_t *out, int cap)
 {
     out[0] = 0;
     if (code == 0xC0000135ul || code == 0xC0000139ul || code == 0xC000007Bul || code == 0xC0000142ul || code == 0xC000012Ful)
-        _snwprintf(out, cap, L"Windows could not load one of the game's files, so it never started. An antivirus may have removed or "
-                   L"blocked one (version.dll, winmm.dll). Extract the zip again into a new folder and allow that folder in your antivirus.");
+        _snwprintf(out, cap, Tr(L"Windows could not load one of the game's files, so it never started. An antivirus may have removed or "
+                   L"blocked one (version.dll, winmm.dll). Extract the zip again into a new folder and allow that folder in your antivirus."));
     out[cap - 1] = 0;
 }
 
@@ -2288,61 +2311,62 @@ static int CrashReason(const char *log, int up, wchar_t *out, int cap)
     out[0] = 0;
     for (const char *p = end - log > 16384 ? end - 16384 : log; (p = strstr(p, "draw-packet: ")) != NULL; p++) pkt = p;
     if (no) {                                                        /* one line per card: "name: what it lacks; what else" */
-        char lacks[96]; int n = 0;
+        char lacks[96]; wchar_t wide[96]; int n = 0;
         for (no = strchr(no, ':') + 1; *no && isspace((unsigned char)*no); no++) { }
         for (; *no && *no != ';' && *no != '\r' && *no != '\n' && n < 95; no++) lacks[n++] = *no;
         lacks[n] = 0;
-        _snwprintf(out, cap, L"This graphics card cannot run the game (%S). Update its driver first. If that does not help, "
-                   L"the game needs a newer card.", n ? lacks : "it lacks something the game needs");
+        _snwprintf(wide, 96, L"%S", lacks); wide[95] = 0;
+        _snwprintf(out, cap, Tr(L"This graphics card cannot run the game (%s). Update its driver first. If that does not help, "
+                   L"the game needs a newer card."), n ? wide : Tr(L"it lacks something the game needs"));
     } else if (strstr(from, "Could not load Vulkan") || strstr(from, "Unable to find a compatible Vulkan Driver") ||
                strstr(from, "but loader supports only") || strstr(from, "Could not query Vulkan loader")) {
-        _snwprintf(out, cap, L"Windows has no working Vulkan driver. Install the newest driver of your graphics card, then restart Windows.");
+        _snwprintf(out, cap, Tr(L"Windows has no working Vulkan driver. Install the newest driver of your graphics card, then restart Windows."));
     } else if (strstr(from, "failed to create buffer in the PC's memory: ErrorOutOf")) {   /* the driver says "device" for that, too */
-        _snwprintf(out, cap, L"The PC's memory was full. Close other programs and browsers, then start the game again.");
+        _snwprintf(out, cap, Tr(L"The PC's memory was full. Close other programs and browsers, then start the game again."));
     } else if (strstr(from, "failed to create buffer: ErrorOutOf")) {          /* the engine cannot tell which of the two */
-        _snwprintf(out, cap, L"The memory was full. Close other games and browsers, or choose a lower quality or resolution.");
+        _snwprintf(out, cap, Tr(L"The memory was full. Close other games and browsers, or choose a lower quality or resolution."));
         hint = LHINT_VRAM;
     } else if (strstr(from, "ErrorOutOfDeviceMemory") || strstr(from, "ErrorOutOfHostMemory")) {
-        _snwprintf(out, cap, L"The graphics card's memory was full. Choose a lower quality or resolution, and close other games and browsers.");
+        _snwprintf(out, cap, Tr(L"The graphics card's memory was full. Choose a lower quality or resolution, and close other games and browsers."));
         hint = LHINT_VRAM;
     } else if (strstr(from, "ErrorDeviceLost")) {
-        _snwprintf(out, cap, L"The graphics driver stopped answering. Update the driver and undo any overclock. If it keeps happening, please report it.");
+        _snwprintf(out, cap, Tr(L"The graphics driver stopped answering. Update the driver and undo any overclock. If it keeps happening, please report it."));
         hint = LHINT_DRIVER;
     } else if (strstr(log, "Archive does not contain eboot.bin")) {
-        _snwprintf(out, cap, L"This .zar file has no eboot.bin at its top. Pack the game's own folder (the one with eboot.bin), "
-                   L"not a folder around it, or choose the game folder instead.");
+        _snwprintf(out, cap, Tr(L"This .zar file has no eboot.bin at its top. Pack the game's own folder (the one with eboot.bin), "
+                   L"not a folder around it, or choose the game folder instead."));
     } else if (strstr(from, "Failed to apply game cheat") || strstr(from, "Failed to apply pending game cheat")) {
-        _snwprintf(out, cap, L"A cheat or patch does not fit your game version. Turn the cheats off and start again.");
+        _snwprintf(out, cap, Tr(L"A cheat or patch does not fit your game version. Turn the cheats off and start again."));
     } else if (((died = DiedStarting(log)) == DIED_DLSS || died == DIED_FSR) && up == ASKED_BASE) {
-        _snwprintf(out, cap, L"The game closed while %s started. Turn Upscaler without PS5 Pro mode off under Settings > Graphics. "
-                   L"If it closes again, choose %s under Upscaling. Please report it with the log.",
-                   died == DIED_DLSS ? L"NVIDIA's DLSS" : L"AMD's FSR", died == DIED_DLSS ? L"FSR or Off" : L"Off");
+        _snwprintf(out, cap, Tr(L"The game closed while %s started. Turn Upscaler without PS5 Pro mode off under Settings > Graphics. "
+                   L"If it closes again, choose %s under Upscaling. Please report it with the log."),
+                   died == DIED_DLSS ? Tr(L"NVIDIA's DLSS") : Tr(L"AMD's FSR"), died == DIED_DLSS ? Tr(L"FSR or Off") : Tr(L"Off"));
     } else if ((died == DIED_DLSS || died == DIED_FSR) && up == ASKED_KEPT) {   /* the picker's names while the option is on */
-        _snwprintf(out, cap, L"The game closed while %s started. Choose %s under Settings > Graphics > Upscaling. Please report it with the log.",
-                   died == DIED_DLSS ? L"NVIDIA's DLSS" : L"AMD's FSR", died == DIED_DLSS ? L"FSR or Off" : L"Off");
+        _snwprintf(out, cap, Tr(L"The game closed while %s started. Choose %s under Settings > Graphics > Upscaling. Please report it with the log."),
+                   died == DIED_DLSS ? Tr(L"NVIDIA's DLSS") : Tr(L"AMD's FSR"), died == DIED_DLSS ? Tr(L"FSR or Off") : Tr(L"Off"));
     } else if (died == DIED_DLSS) {
-        _snwprintf(out, cap, L"The game closed while NVIDIA's DLSS started. Choose PS5 Pro + FSR or Off under Settings > Graphics. "
-                   L"Please report it with the log.");
+        _snwprintf(out, cap, Tr(L"The game closed while NVIDIA's DLSS started. Choose PS5 Pro + FSR or Off under Settings > Graphics. "
+                   L"Please report it with the log."));
     } else if (died == DIED_FSR) {
-        _snwprintf(out, cap, L"The game closed while AMD's FSR started. Turn PS5 Pro mode off under Settings > Graphics. "
-                   L"Please report it with the log.");
+        _snwprintf(out, cap, Tr(L"The game closed while AMD's FSR started. Turn PS5 Pro mode off under Settings > Graphics. "
+                   L"Please report it with the log."));
     } else if (died == DIED_FG) {
-        _snwprintf(out, cap, L"The game closed while frame generation started. Turn Frame generation off under Settings > Graphics. "
-                   L"Please report it with the log.");
+        _snwprintf(out, cap, Tr(L"The game closed while frame generation started. Turn Frame generation off under Settings > Graphics. "
+                   L"Please report it with the log."));
     } else if (died == DIED_STREAMLINE) {
-        _snwprintf(out, cap, L"The game closed while NVIDIA's Streamline started. Turn Frame generation off under "
-                   L"Settings > Graphics (and take KYTY_REFLEX=1 out of launcher-env.txt if you added it). Please report it with the log.");
+        _snwprintf(out, cap, Tr(L"The game closed while NVIDIA's Streamline started. Turn Frame generation off under "
+                   L"Settings > Graphics (and take KYTY_REFLEX=1 out of launcher-env.txt if you added it). Please report it with the log."));
     } else if (strstr(log, "fork-draws: the ") && strstr(log, " does not come back")) {   /* in play or at the end */
-        _snwprintf(out, cap, L"Multi-thread rendering got stuck. Please report it with the log, and turn Multi-thread rendering off "
-                   L"under Settings until then.");
+        _snwprintf(out, cap, Tr(L"Multi-thread rendering got stuck. Please report it with the log, and turn Multi-thread rendering off "
+                   L"under Settings until then."));
     } else if (pkt) {   /* the engine's line in front of a draw command it then stops on (pm4Handlers.cpp) */
         const char *eol = strchr(pkt, '\n'), *second = strstr(pkt, "thread=second");
         if (second && (!eol || second < eol))
-            _snwprintf(out, cap, L"Multi-thread rendering read a draw command that the game had already replaced. Turn Multi-thread "
-                       L"rendering off under Settings > Graphics, and please report it with the log.");
+            _snwprintf(out, cap, Tr(L"Multi-thread rendering read a draw command that the game had already replaced. Turn Multi-thread "
+                       L"rendering off under Settings > Graphics, and please report it with the log."));
         else
-            _snwprintf(out, cap, L"The game used a draw command in a way this engine does not know yet. No setting changes that: "
-                       L"please report it with the log.");
+            _snwprintf(out, cap, Tr(L"The game used a draw command in a way this engine does not know yet. No setting changes that: "
+                       L"please report it with the log."));
     } else hint = LHINT_LADDER;
     out[cap - 1] = 0;
     return hint;
@@ -2369,7 +2393,7 @@ unsigned LaunchRiskBits(const int *v)
    Multi-thread rendering. The upscaler without PS5 Pro mode stands before all of them (only the gear cheat comes first):
    its only fight so far ended with the graphics card lost, and turning it off gives back PS5 Pro mode, which players have
    used all along. */
-static const struct { unsigned bit; const wchar_t *off, *isOff; } RISK_STEPS[] = {
+static const struct { unsigned bit; const wchar_t *off, *isOff; } RISK_STEPS[] = {   /*tr*/
     { LRISK_BASEUP,   L"turn Upscaler without PS5 Pro mode off (Settings > Graphics)",   L"Upscaler without PS5 Pro mode is off now" },
     { LRISK_MT,       L"turn Multi-thread rendering off (Settings > Graphics)",          L"Multi-thread rendering is off now" },
     { LRISK_FG,       L"turn Frame generation off (Settings > Graphics)",                L"Frame generation is off now" },
@@ -2391,9 +2415,9 @@ void LaunchCrashAdvice(const LaunchSession *s, unsigned now, wchar_t *out, int c
     /* a run an older launcher started: go by the settings as they are */
     unsigned ran = s->ran & LRISK_SAVED ? s->ran : now;
     if (s->hint == LHINT_VRAM) {
-        _snwprintf(out, cap, L"Settings that free memory: %sa lower Output resolution (Settings > Display)%s.",
-                   ran & LRISK_FG ? L"Frame generation off, " : L"",
-                   ran & (LRISK_DLSS | LRISK_FSR) ? L", an Upscaler quality further right" : L", a lower Render resolution");
+        _snwprintf(out, cap, Tr(L"Settings that free memory: %sa lower Output resolution (Settings > Display)%s."),
+                   ran & LRISK_FG ? Tr(L"Frame generation off, ") : L"",
+                   ran & (LRISK_DLSS | LRISK_FSR) ? Tr(L", an Upscaler quality further right") : Tr(L", a lower Render resolution"));
         out[cap - 1] = 0;
         return;
     }
@@ -2401,8 +2425,8 @@ void LaunchCrashAdvice(const LaunchSession *s, unsigned now, wchar_t *out, int c
        after fights and on loading screens for as long as this cheat was on, and not once in the hour after he turned it
        off. The launcher had named Multi-thread rendering. Turning a cheat off costs no FPS, so it is the cheapest try. */
     if (now & LRISK_GEAR) {
-        _snwprintf(out, cap, L"Try this: turn the cheat \"%s\" off (Cheats page), then play again. "
-                   L"If it still crashes, the launcher names the next thing to try.", LAUNCH_GEAR_CHEAT_NAME);
+        _snwprintf(out, cap, Tr(L"Try this: turn the cheat \"%s\" off (Cheats page), then play again. "
+                   L"If it still crashes, the launcher names the next thing to try."), Tr(LAUNCH_GEAR_CHEAT_NAME));
         out[cap - 1] = 0;
         return;
     }
@@ -2411,25 +2435,25 @@ void LaunchCrashAdvice(const LaunchSession *s, unsigned now, wchar_t *out, int c
     if (s->hint == LHINT_DRIVER && (ran & LRISK_FG) && !(ran & LRISK_BASEUP)) pick = RISK_STEP_FG;
     for (int i = 0; i < N_RISK_STEPS && pick < 0; i++) if (ran & RISK_STEPS[i].bit) pick = i;
     if (pick >= 0 && !(now & RISK_STEPS[pick].bit))
-        _snwprintf(out, cap, L"%s. Play again: if the crash is gone, that was the cause.", RISK_STEPS[pick].isOff);
+        _snwprintf(out, cap, Tr(L"%s. Play again: if the crash is gone, that was the cause."), Tr(RISK_STEPS[pick].isOff));
     else if (pick >= 0)
-        _snwprintf(out, cap, L"Try this: %s, then play again. If it still crashes, the launcher names the next thing to try.",
-                   RISK_STEPS[pick].bit == LRISK_DLSS && now & LRISK_BASEUP ? L"choose FSR in place of DLSS (Settings > Graphics)" : RISK_STEPS[pick].off);
+        _snwprintf(out, cap, Tr(L"Try this: %s, then play again. If it still crashes, the launcher names the next thing to try."),
+                   RISK_STEPS[pick].bit == LRISK_DLSS && now & LRISK_BASEUP ? Tr(L"choose FSR in place of DLSS (Settings > Graphics)") : Tr(RISK_STEPS[pick].off));
     else if (now & LRISK_CHEATS)
-        _snwprintf(out, cap, L"Try this: turn the cheats off, then play again.");
+        _snwprintf(out, cap, Tr(L"Try this: turn the cheats off, then play again."));
     else
-        _snwprintf(out, cap, L"None of the settings known to cause crashes was on, so there is nothing to turn off. The report is what helps here.");
+        _snwprintf(out, cap, Tr(L"None of the settings known to cause crashes was on, so there is nothing to turn off. The report is what helps here."));
     out[cap - 1] = 0;
 }
 
 void LaunchSelfExitText(int infoMissing, wchar_t *out, int cap)
 {
     if (infoMissing)
-        _snwprintf(out, cap, L"The game closed by itself. Its folder has no sce_sys\\param.json, so this copy of the game is probably "
-                   L"not complete. Choose the folder with the complete game under Settings > Advanced.");
+        _snwprintf(out, cap, Tr(L"The game closed by itself. Its folder has no sce_sys\\param.json, so this copy of the game is probably "
+                   L"not complete. Choose the folder with the complete game under Settings > Advanced."));
     else
-        _snwprintf(out, cap, L"The game closed by itself, and the engine saw no error. If you did not get to play, the game's files "
-                   L"may be incomplete. Please report it.");
+        _snwprintf(out, cap, Tr(L"The game closed by itself, and the engine saw no error. If you did not get to play, the game's files "
+                   L"may be incomplete. Please report it."));
     out[cap - 1] = 0;
 }
 
@@ -2677,7 +2701,8 @@ int LaunchMakeReport(const int *v, const LaunchConfig *cfg, const wchar_t *extra
     CreateDirectoryW(dir, NULL);
     _snwprintf(path, MAX_PATH, L"UFC6-Report-%s", stamp);
     JoinPath(rep, MAX_PATH, dir, path);
-    if (!CreateDirectoryW(rep, NULL)) { _snwprintf(msg, n, L"Could not create %s", rep); return 1; }
+    if (!CreateDirectoryW(rep, NULL)) { _snwprintf(msg, n, Tr(L"Could not create %s"), rep); return 1; }
+    UiLangReport(1);   /* from here to UiLangReport(0) every text is English, also from functions the screen uses, too */
 
     /* names that never leave the PC: Windows user (and its profile folder), PC name, player name */
     char names[4][128]; wchar_t w[MAX_PATH]; DWORD wn;
@@ -2840,7 +2865,7 @@ int LaunchMakeReport(const int *v, const LaunchConfig *cfg, const wchar_t *extra
     GetSystemDirectoryW(sys, MAX_PATH);
     _snwprintf(zip, MAX_PATH, L"%s.zip", rep); zip[MAX_PATH - 1] = 0;
     _snwprintf(cmd, 2048, L"\"%s\\tar.exe\" -a -c -f \"%s\" -C \"%s\" \"UFC6-Report-%s\"", sys, zip, dir, stamp); cmd[2047] = 0;
-    if (Spawn(cmd, dir, NULL, CREATE_NO_WINDOW, &proc)) {
+    if (!g_testLog && Spawn(cmd, dir, NULL, CREATE_NO_WINDOW, &proc)) {
         if (WaitForSingleObject(proc, 60000) == WAIT_OBJECT_0) GetExitCodeProcess(proc, &code);
         CloseHandle(proc);
     }
@@ -2865,8 +2890,9 @@ int LaunchMakeReport(const int *v, const LaunchConfig *cfg, const wchar_t *extra
         JoinPath(path, MAX_PATH, dir, L"_issue_url.txt"); WriteBuf(path, &u); free(u.p);
     }
 
-    if (zipped) _snwprintf(msg, n, L"Report saved: _Reports\\UFC6-Report-%s.zip (%d files). Describe the problem in the GitHub page that opened and drag the zip into it.", stamp, nf);
-    else _snwprintf(msg, n, L"Report saved in _Reports\\UFC6-Report-%s. Zip that folder and attach it to the GitHub page that opened.", stamp);
+    UiLangReport(0);   /* the report is written: the message is for the screen again */
+    if (zipped) _snwprintf(msg, n, Tr(L"Report saved: _Reports\\UFC6-Report-%s.zip (%d files). Describe the problem in the GitHub page that opened and drag the zip into it."), stamp, nf);
+    else _snwprintf(msg, n, Tr(L"Report saved in _Reports\\UFC6-Report-%s. Zip that folder and attach it to the GitHub page that opened."), stamp);
     msg[n - 1] = 0;
     return 0;
 }

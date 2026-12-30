@@ -59,6 +59,9 @@ The name, its short form and the two brand colors are set in `brand.h` (window, 
 | Advanced | Shader precompile | `shader_pre` | `--shader-precompile true\|false` | **Yes** | `[verified]` `emulator_help.txt:42` |
 | Advanced | Paths (4 folders) | `path_run`, `path_game`, `path_dlss`, `path_shaders` | `RUN_DIR`, `--game`, `KYTY_DLSS_DIR`, `KYTY_SHADER_REPLACE` | No | `[verified]` `launch.c:17-21,188,203` |
 
+## Languages
+English is in the source; `Tr()` (`lang.h`) gives the text in the chosen language, `lang/<code>.txt` has the translations, `lang/README.md` says how. The picker is the first row of the Display tab (`launch.ui_lang`; not saved = the language Windows is shown in) and works at once. In English the pages are drawn exactly as before; in another language rows, boxes and buttons grow with their texts (`Flex()`), and what cannot grow gets a smaller font, then "..." with the whole text under the mouse. Reports and logs are English always (`UiLangReport`). `--pages <folder> --lang <code>` makes a picture of every page without a window.
+
 ## 4. What Could Not Be Verified Here
 - **MSVC compilation & linking (`build.cmd`)**: This environment is Linux without MSVC `cl`, Windows SDK headers, or `table.inc` (generated from `eboot.bin`). Patch-displacement and mod-filtering logic was unit-tested under `gcc`, but full compilation, `--selftest` against the real `portheon-patch.json`, `shots.ps1` visual capture, and `e2e.ps1` against `fakegame.c` must be run on Windows.
 - **Runtime behavior on Windows 10/11**:

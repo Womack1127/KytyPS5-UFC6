@@ -138,11 +138,15 @@ enum {
     NLPATHS
 };
 
+/* Room for texts in every language: the longest English one and as much again (lang.py refuses a translation that is
+   longer than twice the English text and 40 characters). */
+enum { LPATHMSG = 320, LPATHSUM = 640, LWHY = 640, LADVICE = 720, LSUMMARY = 480, LLAUNCHMSG = 1200 };
+
 typedef struct {
     int ok;                          /* 1 if all required paths are valid and ready to launch */
     int itemOk[NLPATHS];             /* 1 = valid, 0 = missing/invalid, 2 = optional (feature off) */
-    wchar_t itemMsg[NLPATHS][160];   /* short per-path status message */
-    wchar_t summary[260];            /* single-line blocker message if !ok */
+    wchar_t itemMsg[NLPATHS][LPATHMSG];   /* short per-path status message */
+    wchar_t summary[LPATHSUM];       /* single-line blocker message if !ok */
 } LaunchPathStatus;
 
 typedef struct {
@@ -151,7 +155,7 @@ typedef struct {
     wchar_t logName[96];             /* short filename of last play log */
     int exitKnown;                   /* 1 = the last game has ended and exitCode is its exit code (0 = closed normally) */
     DWORD exitCode;
-    wchar_t why[240];                /* after a crash: the cause in plain words, or empty (LaunchCrashReason) */
+    wchar_t why[LWHY];               /* after a crash: the cause in plain words, or empty (LaunchCrashReason) */
     unsigned ran;                    /* LRISK_ bits: what that run really used. Without LRISK_SAVED: not known */
     int hint;                        /* LHINT_: which advice fits the crash (LaunchCrashAdvice) */
     int upMode;                      /* LUP_: whether that run had DLSS or FSR without PS5 Pro mode */
@@ -256,6 +260,8 @@ void LaunchFirstRun(int *v, const LaunchConfig *cfg);   /* public build: picks s
 void LaunchSave(int opt, int value);
 void LaunchSavePath(int which, const wchar_t *path);
 void LaunchSaveUserName(const wchar_t *name);
+int  LaunchLoadUiLang(void);         /* the launcher's language (lang.h): the chosen one, else the one of Windows */
+void LaunchSaveUiLang(int lang);
 void LaunchDetectDefaultPaths(LaunchConfig *cfg, int overwriteExisting);
 
 /* Defaults & graphics presets */
@@ -330,6 +336,7 @@ void LaunchOpenLastLog(void);
 /* Problem report: _Reports\UFC6-Report-<time>.zip with PC info, settings and the last game's log (user and PC
    names removed), then opens the GitHub issue form, prefilled. extra = more report lines (launcher version, cheats).
    open = 0 (script tests): opens nothing and writes the issue link to _Reports\_issue_url.txt. */
+void LaunchReportTest(const wchar_t *log);   /* self-test only: reports about this log, nothing else is started; NULL = off */
 void LaunchResLabel(int res, int out, wchar_t *buf, int n);   /* "1080p": the 3D height of a render step at an output */
 int  LaunchMakeReport(const int *v, const LaunchConfig *cfg, const wchar_t *extra, int open, wchar_t *msg, int n);
 void LaunchFormatSummary(const int *v, wchar_t *out, int n);

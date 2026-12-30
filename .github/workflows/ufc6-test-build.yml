@@ -46,6 +46,18 @@ jobs:
       - name: Setup Visual Studio environment
         uses: ilammy/msvc-dev-cmd@v1
 
+      # The launcher's languages (ufc6/launcher/lang): the committed tables are made from the text files, every translation
+      # has the placeholders of its English text, and all of it is plain ASCII, so the compiler needs no /utf-8.
+      # The second line only warns about texts that do not go through Tr(). GitHub runs these lines as a .cmd file and takes
+      # its exit code; the last line makes that 0 whatever the second one gave.
+      - name: Languages
+        shell: cmd
+        working-directory: ufc6/launcher
+        run: |
+          python -I lang\lang.py --verify || exit /b 1
+          python -I lang\lang.py --sources --warn
+          exit /b 0
+
       - name: Build
         shell: cmd
         working-directory: ufc6/launcher
@@ -119,6 +131,29 @@ jobs:
           name: UFC6-Launcher-test
           path: ufc6/launcher/UFC6-Launcher.exe
           if-no-files-found: error
+
+      # Every page in every language, drawn with the fonts of a real Windows: to look at, and report.txt in each folder says
+      # what is shortened or covered. "test" is the made-up test language. It never stops the build.
+      - name: Pictures of the pages
+        shell: pwsh
+        working-directory: ufc6/launcher
+        continue-on-error: true
+        run: |
+          New-Item -ItemType Directory -Force pages | Out-Null
+          foreach ($code in 'en', 'test', 'pt-BR', 'es', 'ru', 'ko', 'tr') {
+            $p = Start-Process .\UFC6-Launcher.exe -ArgumentList '--pages', "pages\$code", '--lang', $code -PassThru
+            if (-not $p.WaitForExit(120000)) { $p.Kill(); Write-Output "::warning::The pictures of $code did not finish"; continue }
+            $last = Get-Content "pages\$code\report.txt" -Encoding utf8 -Tail 1
+            Write-Output "${code}: $last"
+            "Launcher pages, ${code}: $last" | Out-File $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Append
+          }
+
+      - uses: actions/upload-artifact@v4
+        continue-on-error: true
+        with:
+          name: Launcher-pages
+          path: ufc6/launcher/pages
+          if-no-files-found: warn
 
   tests:
     name: Tests (${{ matrix.name }})
