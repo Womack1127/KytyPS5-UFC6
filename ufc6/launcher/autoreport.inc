@@ -49,6 +49,9 @@ static int AutoAnswer(void)
 int LaunchAutoReportAsk(void) { return LaunchAutoReportThere() && AutoAnswer() < 0; }
 int LaunchAutoReportOn(void)  { return LaunchAutoReportThere() && AutoAnswer() == 1; }
 
+/* A game starts with this log: its report is due when it has ended. Without such reports (a release) nothing is stored. */
+static void AutoReportDue(const wchar_t *log) { if (LaunchAutoReportThere()) RegWriteStr(L"launch.report_due", LaunchAutoReportOn() ? log : L""); }
+
 static void AutoInstall(wchar_t id[17], int make);
 void LaunchAutoReportSet(int on)
 {
@@ -69,7 +72,7 @@ static const char *const SW_MARK[] = { "", "<path>", "<link>", "<coded>", "<mail
    a name stands (SweepPlace) */
 typedef struct { wchar_t *t; int n; unsigned char kind, whole, split, weak; } SweepName;
 typedef struct { unsigned char *b; int n; } SweepBytes;                  /* a name as it lies in memory */
-typedef struct { SweepName *a; int n, cap; SweepBytes *h; int hn, hcap; } SweepNames;
+typedef struct { SweepName *a; int n, cap; SweepBytes *h; int hn, hcap; wchar_t *raw[16]; int rn; } SweepNames;   /* raw: the user, PC and player names as they are, for the check behind the sweep */
 
 static int SwAscii(wchar_t c) { return c < 128 && isalnum((int)c); }
 static int SwHex(wchar_t c) { return c < 128 && isxdigit((int)c); }
@@ -164,12 +167,16 @@ static void SweepAdd(SweepNames *s, const wchar_t *text, int kind)
     SweepAddOne(s, text, n, kind, 0);
     if (kind == SW_ENV) return;
     SweepAddBytes(s, text);
+    if (n > 0 && n < MAX_PATH && s->rn < (int)(sizeof s->raw / sizeof s->raw[0])) {
+        int k = 0; while (k < s->rn && wcscmp(s->raw[k], text)) k++;
+        if (k == s->rn && (s->raw[k] = _wcsdup(text)) != NULL) s->rn++;
+    }
     for (int i = 0, from = 0; i <= n; i++) if (i == n || !(SwWord(text[i]) || !SwFold(text[i]))) {
         if (i > from && i - from < n) SweepAddOne(s, text + from, i - from, kind, 1);
         from = i + 1;
     }
 }
-static void SweepFree(SweepNames *s) { for (int i = 0; i < s->n; i++) free(s->a[i].t); for (int i = 0; i < s->hn; i++) free(s->h[i].b); free(s->a); free(s->h); ZeroMemory(s, sizeof *s); }
+static void SweepFree(SweepNames *s) { for (int i = 0; i < s->n; i++) free(s->a[i].t); for (int i = 0; i < s->hn; i++) free(s->h[i].b); for (int i = 0; i < s->rn; i++) free(s->raw[i]); free(s->a); free(s->h); ZeroMemory(s, sizeof *s); }
 
 /* This PC's names, and what its environment variables hold (whole, and each part of a list with ";"). */
 static void SweepThisPc(SweepNames *s, const wchar_t *player)
@@ -829,16 +836,64 @@ static int AutoDecode(const char *body, const AutoForm *form, int i, Buf *out)
 /* The check behind the sweep, on what would really be sent: when anything is left that must not leave the PC, nothing is sent. First a
    look of its own for each kind of thing, then the sweep once more: it must not find anything to do.
    0 = clean, 1 = a path or percent code, 2 = a mail, IP or MAC address, 3 = a serial number, 4 = the body is broken, 5 = a register's
-   value, 6 = the sweep finds something: a name, a value of the environment, a number that reads as text ... */
-static int AutoShapes(const char *t, size_t n)
+   value, 7 = a piece of a name in a hex number, 6 = the sweep finds something: a name, a value of the environment, a number that reads as text ... */
+/* A piece of a name (3 bytes in a row, not two of them 0) in a number of 8 hex digits and more. On purpose nothing here is the sweep's: it
+   writes each piece as hex letters, in both directions, and looks for them in the number's text. */
+static int AutoHexName(const char *num, int n, const SweepNames *names)
+{
+    static const char HEX[] = "0123456789abcdef";
+    for (int k = 0; k < names->rn; k++) for (int form = 0; form < 6; form++) {
+        wchar_t w[MAX_PATH]; unsigned char b[MAX_PATH * 4]; int bytes = 0;
+        lstrcpynW(w, names->raw[k], MAX_PATH);
+        if (form >= 4) CharUpperBuffW(w, (DWORD)wcslen(w)); else if (form >= 2) CharLowerBuffW(w, (DWORD)wcslen(w));
+        if (form & 1) for (const wchar_t *p = w; *p; p++) { b[bytes++] = (unsigned char)(*p & 255); b[bytes++] = (unsigned char)(*p >> 8); }
+        else bytes = WideCharToMultiByte(CP_UTF8, 0, w, (int)wcslen(w), (char *)b, sizeof b, NULL, NULL);
+        for (int i = 0; i + 3 <= bytes; i++) {
+            char there[6], back[6];
+            if (!b[i] + !b[i + 1] + !b[i + 2] > 1) continue;
+            for (int x = 0; x < 3; x++) { there[2 * x] = back[4 - 2 * x] = HEX[b[i + x] >> 4]; there[2 * x + 1] = back[5 - 2 * x] = HEX[b[i + x] & 15]; }
+            for (int at = n & 1; at + 6 <= n; at += 2) {                 /* (a byte's two letters count from the end of the number) */
+                int a = 1, z = 1;
+                for (int x = 0; x < 6; x++) { const char c = (char)tolower((unsigned char)num[at + x]); a &= c == there[x]; z &= c == back[x]; }
+                if (a || z) return 1;
+            }
+        }
+    }
+    return 0;
+}
+/* How long an IPv6 address at t is, 0 = there is none: groups of up to four hex digits with ":" between them, three and more of these, or "::"
+   and a digit. Also what is left of one when some of its groups were taken for foreign words ("fe80::<...>:fe23:4567"). */
+static int AutoIp6(const char *t, size_t n)
+{
+    size_t k = 0; int colons = 0, twice = 0, hex = 0, digit = 0, marks = 0, big = 0;
+    while (k < n) {
+        int group = 0;
+        while (k < n && isxdigit((unsigned char)t[k])) { digit |= isdigit((unsigned char)t[k]) != 0; group++; k++; }
+        hex += group; big += group == 3 || group == 4;
+        if (group > 4) return 0;
+        if (!group && n - k >= 5 && !memcmp(t + k, "<...>", 5)) { marks++; k += 5; }
+        if (k >= n || t[k] != ':') break;
+        colons++; k++;
+        if (k < n && t[k] == ':') { twice = 1; colons++; k++; }
+    }
+    if (hex < 2 || (marks && (big < 2 || !digit))) return 0;
+    return colons >= 3 || (twice && digit) ? (int)k : 0;
+}
+static int AutoShapes(const char *t, size_t n, const SweepNames *names)
 {
 #define AT(x) ((x) < n ? (unsigned char)t[x] : 0)
     for (size_t k = 0; k < n; k++) {
         const int c = AT(k), before = k ? AT(k - 1) : 0; int parts = 0;
         if (c == '\\' || (c == ':' && AT(k + 1) == '/') || (c == '%' && isxdigit(AT(k + 1)) && isxdigit(AT(k + 2)))) return 1;
         if (c == '@' && before > ' ' && AT(k + 1) > ' ') return 2;
-        if (isalnum(before) || before == '.' || !isalnum(c)) continue;
         size_t e = k;
+        if (!isxdigit(before) && isxdigit(c)) {
+            while (isxdigit(AT(e))) e++;
+            if (e - k >= 8 && AutoHexName(t + k, (int)(e - k), names)) return 7;
+            e = k;
+        }
+        if (!isalnum(before) && before != ':' && AutoIp6(t + k, n - k)) return 2;
+        if (isalnum(before) || before == '.' || !isalnum(c)) continue;
         for (int v = 0, some = 0; isdigit(c) && parts < 5; e++) {
             if (isdigit(AT(e))) { v = v < 1000 ? v * 10 + AT(e) - '0' : v; some = 1; continue; }
             if (!some || v > 255) break;
@@ -870,7 +925,7 @@ static int AutoLeaks(const Buf *body, const AutoForm *form, const SweepNames *na
         Buf t = { 0 }, again = { 0 };
         if (!body->p || !AutoDecode(body->p, form, i, &t)) { free(t.p); return 4; }
         if (t.n) {
-            bad = AutoShapes(t.p, t.n);
+            bad = AutoShapes(t.p, t.n, names);
             const int gone = SweepOnce(&t, &again, names, AutoLog(i));
             if (!bad && gone < 0) bad = 4;
             if (!bad && (gone || again.n != t.n || memcmp(again.p, t.p, t.n))) bad = 6;
@@ -923,6 +978,9 @@ typedef struct {
 } AutoHttp;
 static int g_autoNever;                                                  /* 1 = this is the self-test: whatever goes wrong in it, nothing reaches the real form */
 static const AutoHttp *g_autoFake;                                       /* the self-test's own WinHTTP, which sends nothing */
+static HMODULE (WINAPI *g_autoLoad)(LPCWSTR, HANDLE, DWORD);              /* and its own LoadLibraryExW and clock; NULL = Windows' */
+static ULONGLONG (WINAPI *g_autoClock)(void);
+static ULONGLONG AutoClock(void) { return g_autoClock ? g_autoClock() : GetTickCount64(); }
 static const AutoHttp *AutoHttpGet(void)
 {
     static const char *const NAME[] = { "WinHttpOpen", "WinHttpSetTimeouts", "WinHttpConnect", "WinHttpOpenRequest", "WinHttpSetOption", "WinHttpSendRequest", "WinHttpWriteData",
@@ -930,9 +988,9 @@ static const AutoHttp *AutoHttpGet(void)
     static AutoHttp h; static int there;
     FARPROC p[sizeof NAME / sizeof NAME[0]];
     if (g_autoFake) return g_autoFake;
-    if (g_autoNever) return NULL;
+    if (g_autoNever && !g_autoLoad) return NULL;
     if (there) return &h;
-    const HMODULE dll = LoadLibraryExW(L"winhttp.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);      /* Windows' own, never one from the launcher's folder */
+    const HMODULE dll = (g_autoLoad ? g_autoLoad : LoadLibraryExW)(L"winhttp.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);      /* Windows' own, never one from the launcher's folder */
     if (!dll) return NULL;
     for (int i = 0; i < (int)(sizeof NAME / sizeof NAME[0]); i++) if (!(p[i] = GetProcAddress(dll, NAME[i]))) return NULL;
     memcpy(&h, p, sizeof h); there = 1;
@@ -949,7 +1007,7 @@ static int AutoCallRun(const wchar_t *host, INTERNET_PORT port, int secure, cons
     /* no cookies, no other address to go on to (a form that wants a sign-in answers with one: that is a failure), and Windows' own name and password for nobody */
     DWORD off = WINHTTP_DISABLE_COOKIES | WINHTTP_DISABLE_REDIRECTS | WINHTTP_DISABLE_AUTHENTICATION;
     DWORD reply = AUTOREPLY;                                             /* the wait for the answer's first lines has a limit of its own, 90 s if nobody sets it */
-    const ULONGLONG from = GetTickCount64();
+    const ULONGLONG from = AutoClock();
     if (!h) return 0;
     ses = h->Open(L"UFC6-Launcher", WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
     if (!ses) ses = h->Open(L"UFC6-Launcher", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
@@ -959,7 +1017,7 @@ static int AutoCallRun(const wchar_t *host, INTERNET_PORT port, int secure, cons
         h->SendRequest(req, TYPE, (DWORD)-1, WINHTTP_NO_REQUEST_DATA, 0, n, 0)) {
         for (ok = 1; ok && at < n; at += wrote) {
             wrote = 0;
-            ok = GetTickCount64() - from < AUTOTIME - AUTOSTEP - AUTOREPLY && h->WriteData(req, body->p + at, n - at < AUTOPIECE ? n - at : AUTOPIECE, &wrote) && wrote;
+            ok = AutoClock() - from < AUTOTIME - AUTOSTEP - AUTOREPLY && h->WriteData(req, body->p + at, n - at < AUTOPIECE ? n - at : AUTOPIECE, &wrote) && wrote;
         }
         if (ok) ok = h->ReceiveResponse(req, NULL) && h->QueryHeaders(req, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_HEADER_NAME_BY_INDEX, &code, &size, WINHTTP_NO_HEADER_INDEX);
     }
@@ -1044,12 +1102,15 @@ static int AutoSend(AutoJob *j)
     const int clean = !AutoLeaks(&body, g_autoForm, &names) && AutoCopy(&j->cfg, &body, g_autoForm);   /* the copy comes first: no copy, no report */
     SweepFree(&names);
     if (!LaunchAutoReportOn()) { free(body.p); return -1; }              /* switched off in the meantime */
-    if (bad) { if (wcslen(today.seen) + 16 < sizeof today.seen / sizeof *today.seen) wcscat(today.seen, key); today.bad++; } else today.fine++;
+    if (bad) today.bad++; else today.fine++;
     RegWriteDword(L"launch.report_day", today.day); RegWriteDword(L"launch.report_count", today.fine); RegWriteDword(L"launch.report_crashes", today.bad); RegWriteStr(L"launch.report_seen", today.seen);
     RegWriteStr(L"launch.report_time", now); RegWriteDword(L"launch.report_sent", 0);   /* until the answer is there (the launcher may be closed before) */
     if (clean) status = g_autoPost(&body, g_autoForm);
     free(body.p);
-    if (status == 200) { RegWriteDword(L"launch.report_sent", 1); RegWriteDword(L"launch.report_skipped", 0); }
+    if (status == 200) {
+        RegWriteDword(L"launch.report_sent", 1); RegWriteDword(L"launch.report_skipped", 0);
+        if (bad && wcslen(today.seen) + 16 < sizeof today.seen / sizeof *today.seen) RegWriteStr(L"launch.report_seen", wcscat(today.seen, key));      /* only now: a crash without network goes out the next time it happens */
+    }
     return status == 200;
 }
 

@@ -1573,6 +1573,7 @@ int LaunchCoreKeepCleanup(const wchar_t *runDir)
 }
 
 static wchar_t g_gameRunDir[MAX_PATH];
+static void AutoReportDue(const wchar_t *log);   /* autoreport.inc */
 static int g_playV[NLOPTS];   /* the settings the last game was started with, as the player had them (autoreport.inc) */
 
 static DWORD WINAPI Watch(void *arg)
@@ -1916,7 +1917,7 @@ int LaunchStart(const int *v, const LaunchConfig *cfg, wchar_t *msg, int n)
     RegWriteStr(L"launch.last_run", pretty);
     RegWriteStr(L"launch.last_log", log);
     memcpy(g_playV, asked, sizeof g_playV);
-    if (LaunchAutoReportThere()) RegWriteStr(L"launch.report_due", LaunchAutoReportOn() ? log : L"");   /* a report goes out when this game has ended (autoreport.inc) */
+    AutoReportDue(log);   /* a report goes out when this game has ended (autoreport.inc) */
     RegWriteDword(L"launch.last_exit", STILL_ACTIVE);
     RegWriteDword(L"launch.after_crash", (DWORD)afterCrash);
     {   /* what this run really uses (v is this start's: DLSS may have become FSR), for the advice after a crash */

@@ -218,6 +218,7 @@ static int AtSweep(void)
         { "file D:\\a b\\c d.png and E:\\x y\\z.dll+0x12 failed", "file <path> and <path>z.dll+0x12 failed" },
         { "file D:\\a b\\c d and E:\\x y\\z.dll+0x12 failed", "file <path> <path>z.dll+0x12 failed" },
         { "file C:\\my.bin folder\\Boris error 5", "file <path>" }, { "file C:\\Users\\Boris error 5", "file <path>" },
+        { "file C:\\x\\a.binary error 5", "file <path>" },                /* .bin in the middle of a word is no extension */
         { "file C:\\x\\a.txt copy.txt failed", "file <path> failed" },
         { "fill-write-exact: cs=72656c6cbcc34d00 d098d0b2d0b0d0bd bound", "fill-write-exact: cs=<id> <id> bound" }, { "fill-write-exact: cs=0442044304430435 0x4304420444043504 bound", "fill-write-exact: cs=<id> <id> bound" },      /* a stranger's name, from both ends */
         { "file C:\\x\\a.txt Boris failed", "file <path> <...> failed" },
@@ -234,6 +235,11 @@ static int AtSweep(void)
         { "driver v1.3.5.1 at 10.0.0.1:80", "driver v1.3.5.1 at <address>:80" },
         { "pad: gamepad 1 (Max's pad) is player 1", "pad: gamepad 1 (<...>) is player 1" } };
     for (int i = 0; i < (int)(sizeof WANT / sizeof WANT[0]); i++) if (!AtSwept(WANT[i][0], &none, 1, WANT[i][1])) return 9251;
+
+    if (!AtSwept("file C:\\x\\a.txt Borislav failed", &none, 0, "file <path>")) return 9251;      /* fields 1 to 3 have no word list for what stands behind a path */
+    static const struct { const char *t; int found; } IP6[] = { { "call fe80::1ff:fe23:4567:890a", 2 }, { "call fe80::<...>:fe23:4567:890a now", 2 }, { "call 2001:db8::1", 2 }, { "[2001:db8:85a3:0:0:8a2e:370:7334]:80", 2 }, { "call ::ffff:c000:280", 2 },
+        { "vk::Result a::b ab::<...>::Cache 12:30:45 x.cpp:12: 0x12:0x34 <...>:<...>::<...> gt: 1:2 std::dec", 0 } };
+    for (int i = 0; i < (int)(sizeof IP6 / sizeof IP6[0]); i++) if (AutoShapes(IP6[i].t, strlen(IP6[i].t), &none) != IP6[i].found) { if (g_atDump) printf("ip6 %s\n", IP6[i].t); return 9254; }
 
     for (int p = 0; p < (int)(sizeof AT_WHO / sizeof AT_WHO[0]); p++) {
         const AtWho *who = &AT_WHO[p]; SweepNames s = { 0 }; AutoJob *j = (AutoJob *)malloc(sizeof *j); AutoReport r; Buf log = { 0 }, body; int bad = 0;
@@ -282,7 +288,7 @@ static int AtSweep(void)
                 for (int i = 0; i < 8; i++) { const int c = at + (back ? 7 - i : i); sprintf(hex + 2 * i, "%02x", c < 0 ? 1 : c < n ? b[c] : 0); }      /* (a byte 1 in front: it does not read as text as a whole) */
                 sprintf(line, "fill-write-exact: cs=%s groups=16x1x1", hex); BufAdd(&x, line, strlen(line)); ZeroMemory(&q, sizeof q); BufAdd(&q.f[4], line, strlen(line)); AutoBody(&q, &AUTO_MADE, &body);
                 SweepText(&x, &s, 1);
-                if (!x.p || strstr(x.p, hex) || !AutoLeaks(&body, &AUTO_MADE, &s)) { bad = 9252; if (g_atDump) printf("hex %d %d %s\n", p, k, hex); }
+                if (!x.p || strstr(x.p, hex) || AutoShapes(line, strlen(line), &s) != 7 || AutoLeaks(&body, &AUTO_MADE, &s) != 7) { bad = 9252; if (g_atDump) printf("hex %d %d %s\n", p, k, hex); }
                 free(x.p); free(body.p); AutoFree(&q);
             }
         }
@@ -464,6 +470,10 @@ static int AtSending(const wchar_t *root, const wchar_t *logPath)
         j->s.exitCode = 1; NEED(AutoSend(j) == GOES[i]);
     }
     NEED(g_atPost.calls == 7);
+    /* without network: the try counts for the day, but the crash is not done with: it goes out the next time, once */
+    NEWDAY(); g_atPost.answer = 0; NEED(AutoSend(j) == 0); g_atPost.answer = 200; NEED(AutoSend(j) == 1 && AutoSend(j) == -1 && g_atPost.calls == 9);
+    NEWDAY(); g_atPost.answer = 0; for (int i = 0; i < 3; i++) NEED(AutoSend(j) == 0); NEED(AutoSend(j) == -1 && g_atPost.calls == 12); g_atPost.answer = 200; NEED(AutoSend(j) == -1 && g_atPost.calls == 12);
+    g_atPost.calls = 7; RegWriteDword(L"launch.report_skipped", 1);
     NEWDAY(); j->s.exitKnown = 0; NEED(AutoSend(j) == 1 && AtSkipped(1) && g_atPost.calls == 8);      /* nobody saw it end: the log says that it was an error */
     NEED(RegReadDword(L"launch.report_crashes", &d) && d == 1 && RegReadDword(L"launch.report_count", &d) && d == 0);
     NEWDAY();
@@ -480,6 +490,10 @@ static int AtSending(const wchar_t *root, const wchar_t *logPath)
     /* a yes counts for what was sent then */
     NEWDAY(); RegWriteDword(L"launch.report_format", AUTOFORMAT - 1); NEED(LaunchAutoReportAsk() && !LaunchAutoReportOn() && AutoSend(j) == -1);
     LaunchAutoReportSet(1); NEED(!LaunchAutoReportAsk() && LaunchAutoReportOn());
+    RegDeleteKeyValueW(HKEY_CURRENT_USER, Key(), L"launch.report_format"); NEED(LaunchAutoReportAsk() && !LaunchAutoReportOn() && AutoSend(j) == -1);      /* nobody knows for what the yes was */
+    LaunchAutoReportSet(1);
+    AutoReportDue(L"x"); NEED(RegReadStr(L"launch.report_due", w, MAX_PATH) && !wcscmp(w, L"x"));      /* a game starts: stored in a test version, never in a release */
+    RegDeleteKeyValueW(HKEY_CURRENT_USER, Key(), L"launch.report_due"); g_ownVer = L"v1.4"; AutoReportDue(L"x"); g_ownVer = L"v1.4-test1"; NEED(!RegReadStr(L"launch.report_due", w, MAX_PATH));
     RegWriteDword(L"launch.report_format", AUTOFORMAT + 1); NEED(!LaunchAutoReportAsk() && LaunchAutoReportOn());      /* an older launcher sends less */
     LaunchAutoReportSet(0); RegWriteDword(L"launch.report_format", AUTOFORMAT - 1); NEED(!LaunchAutoReportAsk() && !LaunchAutoReportOn());   /* a no stays a no */
     LaunchAutoReportSet(1);
@@ -589,6 +603,9 @@ static BOOL WINAPI AtWrite(HINTERNET h, LPCVOID p, DWORD n, LPDWORD wrote) { (vo
 static BOOL WINAPI AtReceive(HINTERNET h, LPVOID x) { (void)h; (void)x; return g_atHttp.fail != 3; }
 static BOOL WINAPI AtQuery(HINTERNET h, DWORD what, LPCWSTR name, LPVOID p, LPDWORD n, LPDWORD i) { (void)h; (void)name; (void)i; g_atHttp.bad |= what != (WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER) || *n != sizeof(DWORD); *(DWORD *)p = (DWORD)g_atHttp.answer; return TRUE; }
 static BOOL WINAPI AtClose(HINTERNET h) { g_atHttp.bad |= (int)(ULONG_PTR)h != 3 - g_atHttp.closed && !g_atHttp.fail; g_atHttp.closed++; return TRUE; }
+static int g_atLoads, g_atLoadBad; static ULONGLONG g_atTime;
+static HMODULE WINAPI AtLoad(LPCWSTR name, HANDLE h, DWORD flags) { g_atLoads++; g_atLoadBad |= wcscmp(name, L"winhttp.dll") || h || flags != LOAD_LIBRARY_SEARCH_SYSTEM32; return NULL; }
+static ULONGLONG WINAPI AtClock(void) { return g_atTime += 4000; }       /* each look at the clock is four seconds later */
 static int AtHttp(void)
 {
     static const AutoHttp FAKE = { AtOpen, AtLimits, AtConnect, AtRequest, AtOption, AtSend, AtWrite, AtReceive, AtQuery, AtClose };
@@ -602,6 +619,12 @@ static int AtHttp(void)
         if (k < 2 && (g_atHttp.body.n != b.n || memcmp(g_atHttp.body.p, b.p, b.n))) bad = 9262;
         free(g_atHttp.body.p);
     }
+    /* a slow line: the text does not go on for ever, and everything is closed */
+    ZeroMemory(&g_atHttp, sizeof g_atHttp); g_atHttp.answer = 200; g_autoFake = &FAKE; g_autoClock = AtClock;
+    if (AutoPost(&b, &AUTO_MADE) || !g_atHttp.body.n || g_atHttp.body.n >= b.n || g_atHttp.closed != 3) bad = bad ? bad : 9262;
+    g_autoFake = NULL; g_autoClock = NULL; free(g_atHttp.body.p);
+    /* Windows' own winhttp.dll, never one from another folder (nothing is loaded here) */
+    g_autoLoad = AtLoad; if (AutoPost(&b, &AUTO_MADE) || g_atLoads != 1 || g_atLoadBad) bad = bad ? bad : 9262; g_autoLoad = NULL;
     free(b.p);
     return bad;
 }
