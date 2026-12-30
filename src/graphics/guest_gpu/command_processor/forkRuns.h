@@ -4,6 +4,7 @@
 #ifndef GRAPHICS_GUEST_GPU_COMMAND_PROCESSOR_FORK_RUNS_H
 #define GRAPHICS_GUEST_GPU_COMMAND_PROCESSOR_FORK_RUNS_H
 
+#include "graphics/guest_gpu/command_processor/forkGains.h"
 #include "graphics/guest_gpu/pm4.h"
 
 #include <algorithm>
@@ -133,17 +134,7 @@ public:
 	// splits a run this way when nothing else speaks against it).
 	[[nodiscard]] static uint32_t Share(uint32_t draws, uint32_t min_draws, uint32_t percent, uint32_t max_workers,
 	                                    bool concurrent) noexcept {
-		if (draws < min_draws) {
-			return 0;
-		}
-		if (!concurrent) {
-			return draws;
-		}
-		const auto worker_draws = std::max<uint32_t>(draws * percent / 100u, 8u);
-		if (draws < worker_draws + 8u) {
-			return 0;
-		}
-		return worker_draws * (max_workers > 1 && draws >= worker_draws * 2u + 8u ? 2u : 1u);
+		return ForkGains::Today(draws, {.min_draws = min_draws, .percent = percent, .workers = max_workers, .concurrent = concurrent});
 	}
 
 	// What stands behind a run. Names: EndNames, in the log and in ufc6/lab/tools/forkread/forkread.py.
@@ -178,7 +169,7 @@ public:
 
 	// The kind of a packet that ends a run (Classify: Kind::End). UnknownPacket: the engine stops on all of them (no
 	// handler, a form the handler does not take, a broken length), so no log line should ever name it.
-	[[nodiscard]] static End EndOf(const uint32_t* packet, uint32_t remaining) noexcept {
+	[[nodiscard]] static constexpr End EndOf(const uint32_t* packet, uint32_t remaining) noexcept {
 		const auto header = packet[0];
 		if ((header >> 30u) != 3u || remaining < 2 || KYTY_PM4_LEN(header) > remaining) {
 			return End::UnknownPacket;
@@ -253,6 +244,65 @@ public:
 		}
 	}
 
+	// The same in the words of the "gt-fork: " line.
+	[[nodiscard]] static constexpr ForkGains::Ender EnderOf(End end) noexcept {
+		switch (end) {
+			case End::EventEop:
+			case End::EventEos:
+			case End::ReleaseMem: return ForkGains::Label;
+			case End::CsFlush:
+			case End::GsFlush:
+			case End::PsFlush:
+			case End::CbDbFlush:
+			case End::CbFlush:
+			case End::DbFlush:
+			case End::DbMetaFlush:
+			case End::CbMetaFlush:
+			case End::AcquireMem:
+			case End::PfpSync: return ForkGains::Flush;
+			case End::Dispatch:
+			case End::DispatchIndirect: return ForkGains::Compute;
+			case End::DrawAuto:
+			case End::DrawMultiInstanced:
+			case End::DrawIndirect:
+			case End::DrawIndexIndirect:
+			case End::DrawIndirectMulti:
+			case End::DrawIndexIndirectMulti: return ForkGains::OtherDraws;
+			case End::WaitReg:
+			case End::WaitReg64:
+			case End::WaitCe:
+			case End::WaitDe:
+			case End::CountCe:
+			case End::CountDe:
+			case End::Rewind: return ForkGains::Wait;
+			case End::WriteData:
+			case End::CopyData:
+			case End::DmaData:
+			case End::LodStats:
+			case End::WriteConstRam:
+			case End::DumpConstRam: return ForkGains::Write;
+			case End::IndirectBuffer:
+			case End::CondExec:
+			case End::EndOfBuffer: return ForkGains::NextBuffer;
+			case End::OcclusionQuery:
+			case End::SetBase:
+			case End::ClearState:
+			case End::ContextState:
+			case End::Reset:
+			case End::SetPredication:
+			case End::Predicated:
+			case End::UnknownMarker: return ForkGains::State;
+			case End::WaitFlip:
+			case End::Flip:
+			case End::FlipMarker:
+			case End::Pssr:
+			case End::EndOfSubmission:
+			case End::UnknownPacket:
+			case End::Count: break;
+		}
+		return ForkGains::Rest;
+	}
+
 	// ---- The counters. Only the GPU thread touches them, and it never looks ahead for them: a run is the draws done
 	// (its own and the workers' that stand) until this thread itself meets the packet that ends it.
 	static constexpr std::array<const char*, 6> BucketNames {"1", "2-7", "8-23", "24-31", "32-63", "64+"};
@@ -278,11 +328,20 @@ public:
 
 	// The GPU thread did a draw of a kind that runs are made of.
 	void Draw() noexcept { m_draws++; }
-	[[nodiscard]] bool Open() const noexcept { return m_draws != 0; }
-	[[nodiscard]] static bool HarmlessEvent(uint32_t body) noexcept { return ((HarmlessEvents >> (body & 0x3fu)) & 1u) != 0; }
+	// Whether such a packet has to be shown. (m_joining: only with Watch.)
+	[[nodiscard]] bool     Open() const noexcept { return (m_draws | m_joining) != 0; }
+	[[nodiscard]] uint32_t Done() const noexcept { return m_draws; } // The open run's draws.
+	// KYTY_GT_WHERE: the ends of runs are for the "gt-fork: " line, too, from now on.
+	void                     Watch(ForkGains* gains) noexcept { m_gains = gains; }
+	[[nodiscard]] ForkGains* Gains() const noexcept { return m_gains; }
+	[[nodiscard]] static constexpr bool HarmlessEvent(uint32_t body) noexcept { return ((HarmlessEvents >> (body & 0x3fu)) & 1u) != 0; }
 	// A run is open, and this thread meets a packet that can end it. (Never one that cannot: registers, index and
 	// instance state, plain NOPs, push and pop markers, the harmless events; see pm4Dispatch.cpp.)
 	void Next(const uint32_t* packet, uint32_t remaining) noexcept {
+		if (m_draws == 0) { // (Only with Watch.)
+			Passes(packet, remaining);
+			return;
+		}
 		// (Only these two have forms that end a run and forms that do not; and those of KYTY_FORK_MORE_PACKETS.)
 		const auto opcode = (packet[0] >> 8u) & 0xffu;
 		if ((opcode == Pm4::IT_NOP || opcode == Pm4::IT_EVENT_WRITE || s_more != 0) && Classify(packet, remaining).kind != Kind::End) {
@@ -294,6 +353,9 @@ public:
 	// The forker looked ahead, for itself, and found `draws` behind the draw just done; `share`: see Share. Draws
 	// that an earlier look at the run found already are not counted again.
 	void Looked(uint32_t draws, uint32_t share) noexcept {
+		if (m_gains != nullptr && m_first == 0) [[unlikely]] {
+			m_first = m_draws;
+		}
 		const auto from = std::max(m_draws, m_looked);
 		const auto to   = m_draws + draws;
 		if (share != 0) {
@@ -311,6 +373,10 @@ public:
 	void OtherDraw(uint32_t opcode) noexcept {
 		const std::array<uint32_t, 2> packet {0xc0000000u | (opcode << 8u), 0u};
 		m_counters.other[static_cast<size_t>(EndOf(packet.data(), 2))]++;
+		if (m_gains != nullptr) [[unlikely]] {
+			m_gains->OtherDraw();
+			m_joining = 1u;
+		}
 	}
 
 	[[nodiscard]] const Counters& Get() const noexcept { return m_counters; }
@@ -380,7 +446,51 @@ private:
 		return mask;
 	}();
 
+	// Watch: no run is open, but this packet can end what runs would be together. There are many of them (most compute steps are such), so for most
+	// packets its kind comes out of a table.
+	void Passes(const uint32_t* packet, uint32_t remaining) noexcept {
+		static constexpr auto Kinds = [] {
+			std::array<uint8_t, 256> kinds {};
+			for (uint32_t opcode = 0; opcode < kinds.size(); opcode++) {
+				const std::array<uint32_t, 2> form {0xc0000000u | (opcode << 8u), 0u};
+				kinds[opcode] = opcode == Pm4::IT_NOP ? Forms : static_cast<uint8_t>(EnderOf(EndOf(form.data(), 2)));
+			}
+			return kinds;
+		}();
+		static constexpr auto EventKinds = [] {
+			std::array<uint8_t, 64> kinds {};
+			for (uint32_t event = 0; event < kinds.size(); event++) {
+				const std::array<uint32_t, 2> form {0xc0000000u | (Pm4::IT_EVENT_WRITE << 8u), event};
+				kinds[event] = HarmlessEvent(event) ? Forms : static_cast<uint8_t>(EnderOf(EndOf(form.data(), 2)));
+			}
+			return kinds;
+		}();
+		const auto opcode = (packet[0] >> 8u) & 0xffu;
+		auto       kind   = opcode == Pm4::IT_EVENT_WRITE ? EventKinds[packet[1] & 0x3fu] : Kinds[opcode];
+		if (kind == Forms || s_more != 0 || (packet[0] & 1u) != 0) [[unlikely]] {
+			if (Classify(packet, remaining).kind != Kind::End) {
+				return;
+			}
+			kind = static_cast<uint8_t>(EnderOf(EndOf(packet, remaining)));
+		}
+		m_gains->Between(static_cast<ForkGains::Ender>(kind));
+		m_joining = m_gains->Joining() ? 1u : 0u;
+	}
+	static constexpr uint8_t Forms = 0xff; // Some forms end a run and some do not.
+
 	void Close(End end) noexcept {
+		if (m_gains != nullptr) [[unlikely]] {
+			if (m_draws != 0) {
+				m_gains->RunEnds(m_draws, m_first, EnderOf(end));
+			} else {
+				m_gains->Between(EnderOf(end));
+			}
+			m_joining = m_gains->Joining() ? 1u : 0u;
+			m_first   = 0;
+			if (m_draws == 0) {
+				return;
+			}
+		}
 		auto& bucket = m_counters.buckets[Bucket(m_draws)];
 		bucket.runs++;
 		bucket.draws += m_draws;
@@ -399,6 +509,10 @@ private:
 	uint32_t       m_looked = 0; // Its draws up to here are in m_could.
 	uint32_t       m_could  = 0;
 	bool           m_enough = false;
+	// Watch only:
+	uint32_t       m_joining = 0; // 1: no run may be open, but what comes now can join runs (ForkGains::Between).
+	uint32_t       m_first   = 0; // The open run's draws at the first look, 0: none yet.
+	ForkGains*     m_gains   = nullptr;
 	const uint32_t m_min_draws;
 	Counters       m_counters;
 };

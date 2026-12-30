@@ -95,7 +95,7 @@ public:
 			m_runs.BufferEnds(nested);
 		}
 	}
-	[[nodiscard]] bool RunOpen() const noexcept { return m_runs.Open(); }
+	[[nodiscard]] bool RunOpen() const noexcept { return m_runs.Done() != 0; }
 	void Tick();
 
 private:
@@ -125,6 +125,10 @@ private:
 	[[nodiscard]] uint32_t Finish(CommandProcessor& processor, uint32_t run_end, uint32_t& lane_end);
 	void Discard(Worker& worker); // GPU thread: drops what a worker did.
 	void NoteStop(const char* reason);
+	// KYTY_GT_WHERE, for the "gt-fork2: " line: a hand-over ends; a worker's times (`joined`: see ForkGains::Worked).
+	void CountDrop();
+	void CountKept(const char* reason);
+	void CountTimes(const Worker& worker, uint64_t joined);
 	void NoteSkip(const char* reason);
 	void Work(Worker& worker);
 	void RunJob(Worker& worker);
@@ -146,6 +150,7 @@ private:
 		uint32_t                  end   = 0;
 		uint64_t                  cx_writes = 0;
 		uint32_t                  skip_draws = 0; // The GPU thread's draws: only their registers are walked.
+		bool                      timed      = false; // KYTY_GT_WHERE: the worker notes its times.
 	};
 	// The open window (KYTY_FORK_DRAWS=3): GPU thread only.
 	struct Window {
@@ -156,6 +161,12 @@ private:
 		uint32_t                split    = 0;
 		uint32_t                run_end  = 0;
 		std::array<uint64_t, 5> stamps {};
+		// For the "gt-fork2: " line (only with KYTY_GT_WHERE, m_gains):
+		uint32_t given   = 0; // The workers' draws,
+		uint32_t draws   = 0; // and those of the whole stretch.
+		uint32_t from    = 0; // The run's draws (ForkRuns::Done) when it was handed over,
+		uint32_t noticed = 0; // and when it was thrown away (0: not before the join).
+		bool     early   = false; // A worker stopped in front of its part.
 	};
 	Window                m_window;
 	std::function<bool()> m_commands_pending;
@@ -181,6 +192,7 @@ private:
 		ForkWorkerGate::Outcome outcome = ForkWorkerGate::Outcome::Revoked; // Of the last wait; GPU thread.
 		bool                  away = false; // Left or lost: the worker still uses its lane. GPU thread.
 		std::thread           thread;
+		ForkGains::Times      times; // Of the last job, with KYTY_GT_WHERE. As the result above.
 	};
 	std::array<Worker, ForkLanes>     m_workers;
 	uint32_t                          m_count     = 1; // Workers in use.
@@ -211,6 +223,7 @@ private:
 	uint64_t   m_tick_frame = 0; // g_game_frames at the last Tick,
 	uint64_t   m_runs_frame = 0; // and at the start of the interval.
 	ForkRuns   m_runs;
+	ForkGains* m_gains = nullptr; // With KYTY_GT_WHERE, from the first frame's end on.
 };
 
 } // namespace Libs::Graphics

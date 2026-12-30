@@ -828,6 +828,7 @@ add_custom_command(OUTPUT "${fork_hooks_cut}"
 	DEPENDS "${KYTY_TESTS_DIR}/forkHooks/cut.cmake" "${KYTY_SOURCE_DIR}/graphics/guest_gpu/graphicsRun.cpp"
 		"${KYTY_SOURCE_DIR}/graphics/guest_gpu/command_processor/pm4Handlers.cpp"
 		"${KYTY_SOURCE_DIR}/graphics/guest_gpu/command_processor/pm4Dispatch.cpp"
+		"${KYTY_SOURCE_DIR}/graphics/guest_gpu/command_processor/drawSpeculator.cpp"
 	VERBATIM)
 add_executable(fork_hooks_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/ForkHooksTests.cpp" "${fork_hooks_cut}")
 target_include_directories(fork_hooks_tests BEFORE PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/fork_hooks"
@@ -1040,6 +1041,7 @@ if(BUILD_TESTING)
 	add_test(NAME lock_diet COMMAND $<TARGET_FILE:lock_diet_tests>)
 	add_test(NAME fork_draw_counts COMMAND $<TARGET_FILE:fork_draw_counts_tests>)
 	add_test(NAME fork_runs COMMAND $<TARGET_FILE:fork_runs_tests>)
+	add_test(NAME fork_runs_words COMMAND $<TARGET_FILE:fork_runs_tests> words "${KYTY_SOURCE_DIR}")
 	add_test(NAME hitch_line COMMAND $<TARGET_FILE:hitch_line_tests>)
 	add_test(NAME last_work COMMAND $<TARGET_FILE:last_work_tests>)
 	add_test(NAME fork_hooks COMMAND $<TARGET_FILE:fork_hooks_tests>)

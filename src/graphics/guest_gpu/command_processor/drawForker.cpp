@@ -31,6 +31,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <immintrin.h>
+#include <string>
 #include <utility>
 #include <vector>
 
@@ -88,6 +89,13 @@ bool TableCount() {
 	static const bool enabled = !EnvIs("KYTY_FORK_TABLE_CHECK", "0");
 	return enabled;
 }
+
+uint64_t Nanoseconds(std::chrono::steady_clock::time_point time) {
+	return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(time.time_since_epoch()).count());
+}
+
+// What a hand-over copies to each worker, and once back (MaybeFork, Finish), without the few single numbers.
+constexpr uint64_t RegisterBytes = sizeof(HW::Context) + sizeof(HW::UserConfig) + sizeof(HW::Shader);
 
 // For the tables kept in OldTables: which registers a packet writes.
 OldTables::Space SpaceOf(uint32_t opcode) {
@@ -202,23 +210,27 @@ void DrawForker::PrintStats() {
 	}
 	auto& s = m_stats;
 	if (s.forks != 0) {
-		std::printf("fork-draws: forks=%" PRIu64 " worker-draws=%" PRIu64 " gpu-thread-draws=%" PRIu64 " whole-runs=%" PRIu64
-		            " wait=%.1f ms stamps-moved=%" PRIu64 " dropped-forks=%" PRIu64 " dropped-draws=%" PRIu64 " fed=%" PRIu64 " left=%" PRIu64 " taken-back=%" PRIu64
-		            " forks2=%" PRIu64 " worker2-draws=%" PRIu64 " dropped2=%" PRIu64 " | stops:",
-		            s.forks, s.worker_draws, s.gpu_draws, s.full, static_cast<double>(s.wait_ns) / 1e6, s.stamps_moved,
-		            s.discards, s.discarded_draws, m_fed.load(std::memory_order_relaxed), m_left, m_revoked, s.forks2, s.worker2_draws, s.discards2);
-		for (const auto& [reason, count]: s.reasons) {
-			if (reason != nullptr) {
-				std::printf(" %s=%" PRIu64, reason, count);
+		char text[640];
+		std::snprintf(text, sizeof(text), "fork-draws: forks=%" PRIu64 " worker-draws=%" PRIu64 " gpu-thread-draws=%" PRIu64 " whole-runs=%" PRIu64
+		              " wait=%.1f ms stamps-moved=%" PRIu64 " dropped-forks=%" PRIu64 " dropped-draws=%" PRIu64 " fed=%" PRIu64 " left=%" PRIu64 " taken-back=%" PRIu64
+		              " forks2=%" PRIu64 " worker2-draws=%" PRIu64 " dropped2=%" PRIu64 " | stops:",
+		              s.forks, s.worker_draws, s.gpu_draws, s.full, static_cast<double>(s.wait_ns) / 1e6, s.stamps_moved,
+		              s.discards, s.discarded_draws, m_fed.load(std::memory_order_relaxed), m_left, m_revoked, s.forks2, s.worker2_draws, s.discards2);
+		std::string line = text;
+		const auto  add  = [&line](const auto& counts) {
+			for (const auto& [reason, count]: counts) {
+				if (reason != nullptr) {
+					line += std::string(" ") + reason + "=" + std::to_string(count);
+				}
 			}
-		}
-		std::printf(" | not forked (draws in such runs %" PRIu64 "):", s.skipped_draws);
-		for (const auto& [reason, count]: s.skips) {
-			if (reason != nullptr) {
-				std::printf(" %s=%" PRIu64, reason, count);
-			}
-		}
-		std::printf("\n");
+		};
+		add(s.reasons);
+		line += " | not forked (draws in such runs " + std::to_string(s.skipped_draws) + "):";
+		add(s.skips);
+		line += "\n";
+		// (Alone in the file's buffer, as the line below: the launcher copies it into its report.)
+		std::fflush(stdout);
+		std::fwrite(line.data(), 1, line.size(), stdout);
 	}
 	if (m_count_runs) {
 		const auto frames = g_game_frames.load(std::memory_order_relaxed);
@@ -246,6 +258,11 @@ void DrawForker::Tick() {
 	const auto frames = g_game_frames.load(std::memory_order_relaxed);
 	if (m_count_runs && frames != m_tick_frame) {
 		m_tick_frame = frames;
+		if (GtWhere::t_on && m_gains == nullptr && Enabled()) [[unlikely]] {
+			m_gains = &g_fork_gains;
+			m_gains->Start({.min_draws = MinDraws(), .percent = WorkerPercent(), .workers = m_count, .concurrent = Concurrent()});
+			m_runs.Watch(m_gains);
+		}
 		PrintStats();
 	}
 }
@@ -280,7 +297,7 @@ uint32_t DrawForker::MaybeFork(CommandProcessor& processor, std::span<const uint
 	if (run.draws < MinDraws() || processor.m_num_instances_address != 0 || !scheduler.ForkPossible() ||
 	    !scheduler.Current().IsRendering()) {
 		// (A short run counts once per draw it holds, as the others do.)
-		NoteSkip(run.draws < MinDraws() ? "short run" : !scheduler.Current().IsRendering() ? "no pass" : "other");
+		NoteSkip(run.draws < MinDraws() ? "short run" : !scheduler.Current().IsRendering() ? "no pass" : processor.m_num_instances_address != 0 ? "instances in memory" : "other");
 		m_stats.skipped_draws += run.draws;
 		return offset;
 	}
@@ -370,6 +387,17 @@ uint32_t DrawForker::MaybeFork(CommandProcessor& processor, std::span<const uint
 		m_renderer.GetMutex().Lock();
 	}
 	m_wait_start = std::chrono::steady_clock::now();
+	if (m_gains != nullptr) [[unlikely]] {
+		m_window.draws = run.draws;
+		m_window.given = run.draws - skip_draws;
+		m_window.from  = m_runs.Done();
+		m_gains->Handed(workers, m_window.given, RegisterBytes);
+		for (uint32_t i = 0; i < workers; i++) {
+			m_workers[i].job.timed   = true;
+			m_workers[i].times       = {};
+			m_workers[i].times.woken = Nanoseconds(m_wait_start);
+		}
+	}
 	for (uint32_t i = 0; i < workers; i++) {
 		m_workers[i].gate.Post();
 	}
@@ -497,6 +525,9 @@ void DrawForker::DropFork() {
 		}
 	}
 	m_stats.discards++;
+	if (m_gains != nullptr) [[unlikely]] {
+		CountDrop();
+	}
 	if (Hitch::g_on.load(std::memory_order_relaxed)) {
 		Hitch::g_ledger.ForkDrop();
 	}
@@ -512,6 +543,11 @@ void DrawForker::Quiesce(const char* why) {
 	}
 	if (window.dirty == nullptr) {
 		window.dirty = why;
+		if (m_gains != nullptr) [[unlikely]] {
+			window.noticed      = m_runs.Done();
+			t_fork_dropped_at   = t_fork_guard_hits; // (For TextureCache::FindImage, see there.)
+			t_fork_searched     = false;
+		}
 	}
 	g_fork_stop.store(true, std::memory_order_release);
 	// Never waits for a worker that is waiting itself: what that one waits for can need this thread,
@@ -588,8 +624,16 @@ uint32_t DrawForker::JoinWindow(CommandProcessor& processor, std::span<const uin
 		// cannot read, although this thread can). This thread is at the split: going on where the worker
 		// stopped would record its draws in between a second time. The registers here are its own.
 		window.dirty = first.stop_reason;
+		window.early = true;
 	}
 	auto& scheduler = m_renderer.GetCommandScheduler();
+	if (m_gains != nullptr) [[unlikely]] {
+		for (uint32_t i = 0; i < m_posted; i++) {
+			if (m_workers[i].outcome == ForkWorkerGate::Outcome::Finished) {
+				CountTimes(m_workers[i], Nanoseconds(wait_start));
+			}
+		}
+	}
 	if (window.dirty != nullptr) {
 		DropFork();
 		return offset;
@@ -611,6 +655,39 @@ void DrawForker::Discard(Worker& worker) {
 	lane.old_tables.Clear();  // It reads their tables itself, too.
 	lane.gt_tables.Clear();
 	m_stats.discarded_draws += worker.draws_done;
+	if (m_gains != nullptr) [[unlikely]] {
+		m_gains->Redone(worker.draws_done);
+	}
+}
+
+void DrawForker::CountTimes(const Worker& worker, uint64_t joined) {
+	m_gains->Worked(worker.times, joined);
+	if (const auto& own = m_workers[0]; m_window.dirty == nullptr && &worker == &own && worker.stop == worker.job.end && joined != 0) {
+		// The first worker's draws and this thread's stand in the same run. (A worker that stopped had a draw that was not finished.)
+		m_gains->Compare(worker.times.first != 0 ? worker.times.ended - worker.times.first : 0u, worker.draws_done, ForkGains::Less(joined, worker.times.woken), worker.job.skip_draws);
+	}
+}
+
+void DrawForker::CountDrop() {
+	using Outcome     = ForkWorkerGate::Outcome;
+	const auto& w     = m_window;
+	auto        cause = w.early ? ForkGains::Early : ForkGains::ReasonOf(w.dirty);
+	if (w.noticed != 0 && std::exchange(t_fork_searched, false) && cause == ForkGains::LookUp) {
+		cause = ForkGains::Search;
+	}
+	// The draws that were left: when it was known, inside a draw of this thread; and where the workers' part began, behind one more.
+	const auto done = w.noticed != 0 ? w.noticed - std::min(w.noticed, w.from) + 1u : 0u;
+	const auto part = w.given - std::min(w.given, 1u);
+	const bool left = std::strcmp(w.dirty, "left the run") == 0;
+	m_gains->Dropped(w.given, cause, left ? 0u : done != 0 ? w.draws - std::min(w.draws, done) : part, left ? 0u : part);
+	if (cause == ForkGains::NotStarted) {
+		const auto missing = [this](uint32_t i) { return i < m_posted && m_workers[i].outcome == Outcome::Revoked; };
+		m_gains->Missing(missing(0), missing(1), m_workers[0].outcome == Outcome::Finished ? m_workers[0].draws_done : 0u);
+	}
+}
+
+void DrawForker::CountKept(const char* reason) {
+	m_gains->Kept(m_window.given, m_joined, reason, RegisterBytes);
 }
 
 uint32_t DrawForker::Finish(CommandProcessor& processor, uint32_t run_end, uint32_t& lane_end) {
@@ -694,6 +771,9 @@ uint32_t DrawForker::Finish(CommandProcessor& processor, uint32_t run_end, uint3
 	processor.m_num_instances                = shadow.m_num_instances;
 	HW::g_context_register_writes++;
 
+	if (m_gains != nullptr) [[unlikely]] {
+		CountKept(m_stop_reason);
+	}
 	m_stats.full += m_stop == run_end ? 1u : 0u;
 	NoteStop(m_stop_reason != nullptr ? m_stop_reason : "end");
 	PrintStats();
@@ -788,6 +868,9 @@ void DrawForker::RunJob(Worker& worker) {
 	uint32_t offset     = job.begin;
 	uint32_t skip_draws = job.skip_draws;
 	bool     feeding    = false;
+	if (job.timed) [[unlikely]] {
+		worker.times.began = Nanoseconds(std::chrono::steady_clock::now());
+	}
 	while (offset < job.end) {
 		if (m_lane.bail != nullptr || g_fork_abandoned.load(std::memory_order_acquire)) [[unlikely]] {
 			// The GPU thread went on during a wait outside a draw, or gave this worker up: the packets may be
@@ -800,6 +883,13 @@ void DrawForker::RunJob(Worker& worker) {
 		const auto  header    = packet[0];
 		const auto  opcode    = (header >> 8u) & 0xffu;
 		const auto  kind      = Classify(packet, remaining);
+		if (job.timed && worker.times.first == 0) [[unlikely]] {
+			if (kind.kind == Kind::Draw && skip_draws == 0) {
+				worker.times.first = Nanoseconds(std::chrono::steady_clock::now());
+			} else {
+				worker.times.packets++;
+			}
+		}
 		if (kind.kind == Kind::End) {
 			m_stop_reason = skip_draws != 0 ? "packet before its part" : "packet";
 			break;
@@ -966,6 +1056,9 @@ void DrawForker::RunJob(Worker& worker) {
 	m_capture_end = capture.Mark();
 	capture.End();
 	m_lane_cx_writes = HW::g_context_register_writes + 1u;
+	if (job.timed) [[unlikely]] {
+		worker.times.ended = Nanoseconds(std::chrono::steady_clock::now());
+	}
 	t_fork          = nullptr;
 	t_fork_executor = nullptr;
 	t_image_lane    = 0;

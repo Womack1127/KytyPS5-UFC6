@@ -3639,6 +3639,7 @@ ImageId TextureCache::FindImage(ImageDesc& desc, bool exact_format, uint64_t* un
 				*unique_generation = range_generation;
 			}
 		} else {
+			ForkSearches(); // KYTY_GT_WHERE
 			lookup();
 			note_find(!result               ? 5
 			          : backing_matches > 1 ? 2

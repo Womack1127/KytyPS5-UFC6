@@ -14,6 +14,7 @@
 #include "graphics/guest_gpu/pm4.h"
 #include "graphics/host_gpu/renderer/cache/bufferCache.h"
 #include "graphics/host_gpu/renderer/debug.h"
+#include "graphics/host_gpu/renderer/gtWhere.h"
 #include "graphics/host_gpu/renderer/pipeline/pipelineCache.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
 #include "graphics/host_gpu/renderer/threadSampler.h"
@@ -422,6 +423,9 @@ void DrawSpeculator::Skip(uint64_t draws) {
 		return;
 	}
 	// Their slots are behind the GPU thread now: AcquireSlot takes them back.
+	if (GtWhere::t_on) [[unlikely]] {
+		m_skipped.Note(m_gpu_seq, draws);
+	}
 	m_gpu_seq += draws;
 	m_gpu_next.store(m_gpu_seq, std::memory_order_release);
 	Signal();
@@ -482,7 +486,10 @@ DrawSpeculator::Slot* DrawSpeculator::AcquireSlot(uint64_t seq, uint64_t epoch, 
 		// A speculation the GPU thread has passed or will never take.
 		if (state == Ready && (slot.epoch != epoch ||
 		                       slot.seq < m_gpu_next.load(std::memory_order_acquire))) {
-			slot.state.compare_exchange_strong(state, Free, std::memory_order_acq_rel);
+			const auto passed = slot.seq;
+			if (slot.state.compare_exchange_strong(state, Free, std::memory_order_acq_rel) && m_skipped.Has(passed)) [[unlikely]] {
+				g_fork_gains.PreparedTwice(); // KYTY_GT_WHERE
+			}
 			continue;
 		}
 		// The ring is a full lap ahead. Spin for the slot first: the GPU thread frees it within

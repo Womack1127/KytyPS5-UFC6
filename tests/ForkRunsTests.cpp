@@ -2,17 +2,29 @@
 // Copyright (C) 2026 Womack1127. License: GPL-2.0, see LICENSE. This notice has to stay.
 
 // The log's "fork-runs:" line (ForkRuns): every packet that ends a run and every one that does not, the arithmetic of the
-// counters, and the line's text. (The engine's calls of it are run by ForkHooksTests.cpp.)
-// With "sample" as the only argument it prints the lines of a made-up fight (the reader's test input).
+// counters, and the line's text. And the "gt-fork:" and "gt-fork2:" lines (ForkGains): what the draw workers would be given if ...,
+// against numbers worked out by hand and against a slow model. (The engine's calls of both are run by ForkHooksTests.cpp.)
+// With "sample" as the only argument it prints the lines of a made-up fight (forkread.py's test input), with "gains" two pairs of "gt-fork:" and
+// "gt-fork2:" lines of one (forkwhat.py's: ufc6/lab/tools/testdata/gt-fork.txt). With "words" and the engine's
+// source folder: whether every reason that the engine gives for stopping the workers has a name of its own in the "gt-fork2:" line.
 #include "graphics/guest_gpu/command_processor/forkRuns.h"
 
 #include <cstdlib>
+#include <filesystem>
+#include <fstream>
+#include <iterator>
+#include <memory>
+#include <numeric>
+#include <regex>
+#include <set>
 #include <cstring>
 #include <initializer_list>
 #include <random>
 #include <vector>
 
+using Libs::Graphics::ForkGains;
 using Libs::Graphics::ForkRuns;
+using Libs::Graphics::SkippedDraws;
 using End   = ForkRuns::End;
 using Words = std::vector<uint32_t>;
 namespace Pm4 = Libs::Graphics::Pm4;
@@ -462,6 +474,395 @@ void TestLine() {
 	Check(long_line.find("unknown-packet=18446744073709551615/18446744073709551615 | end\n") != std::string::npos, "big numbers");
 }
 
+// ---- "gt-fork:" and "gt-fork2:"
+
+constexpr ForkGains::Split Players {.min_draws = 24, .percent = 25, .workers = 2, .concurrent = true};
+using Chain = ForkGains::Chain;
+
+// What each end of a run is called there.
+const char* const EnderNamesOf[][2] = {
+    {"dispatch", "compute"}, {"dispatch-indirect", "compute"}, {"cs-flush", "flush"}, {"gs-flush", "flush"}, {"ps-flush", "flush"}, {"cbdb-flush", "flush"}, {"cb-flush", "flush"},
+    {"db-flush", "flush"}, {"db-meta-flush", "flush"}, {"cb-meta-flush", "flush"}, {"occlusion-query", "state"}, {"event-eop", "label"}, {"event-eos", "label"},
+    {"release-mem", "label"}, {"acquire-mem", "flush"}, {"draw-auto", "other-draws"}, {"draw-multi-instanced", "other-draws"}, {"draw-indirect", "other-draws"},
+    {"draw-index-indirect", "other-draws"}, {"draw-indirect-multi", "other-draws"}, {"draw-index-indirect-multi", "other-draws"}, {"set-base", "state"}, {"clear-state", "state"},
+    {"context-state", "state"}, {"reset", "state"}, {"write-data", "write"}, {"copy-data", "write"}, {"dma-data", "write"}, {"lod-stats", "write"}, {"write-const-ram", "write"},
+    {"dump-const-ram", "write"}, {"wait-reg", "wait"}, {"wait-reg-64", "wait"}, {"wait-ce", "wait"}, {"wait-de", "wait"}, {"count-ce", "wait"}, {"count-de", "wait"},
+    {"wait-flip", "rest"}, {"pfp-sync", "flush"}, {"rewind", "wait"}, {"indirect-buffer", "buffer"}, {"cond-exec", "buffer"}, {"set-predication", "state"}, {"predicated", "state"},
+    {"flip", "rest"}, {"flip-marker", "rest"}, {"unknown-marker", "state"}, {"pssr", "rest"}, {"end-of-submission", "rest"}, {"end-of-buffer", "buffer"}, {"unknown-packet", "rest"}};
+// The chains by name, and the ends that each lets pass.
+struct Lift {
+	const char*           name;
+	std::set<std::string> passes;
+};
+const std::vector<Lift> Lifts = [] {
+	std::vector<Lift> all;
+	for (const char* one: {"label", "flush", "compute", "other-draws", "wait", "write", "buffer", "state"}) {
+		all.push_back({one, {one}});
+	}
+	all.push_back({"sync", {"label", "flush", "wait", "write"}});
+	all.push_back({"sync-compute", {"label", "flush", "wait", "write", "compute"}});
+	all.push_back({"all", {"label", "flush", "compute", "other-draws", "wait", "write", "buffer", "state"}});
+	return all;
+}();
+
+uint64_t GainOf(const ForkGains& gains, size_t chain) { return gains.Read().n[ForkGains::At(ForkGains::Gain, static_cast<uint32_t>(chain))]; }
+uint64_t Count(const ForkGains& gains, ForkGains::Counter counter, uint32_t which = 0) { return gains.Read().n[ForkGains::At(counter, which)]; }
+
+std::unique_ptr<ForkGains> Counting() {
+	auto gains = std::make_unique<ForkGains>();
+	gains->Start(Players);
+	return gains;
+}
+
+// Two runs with each kind of packet between them, that would only be long enough together.
+void TestEnders() {
+	Same(std::size(EnderNamesOf), static_cast<size_t>(End::Count), "ends");
+	const auto play = [](uint32_t first, const Words& between, uint32_t second) {
+		auto     gains = Counting();
+		ForkRuns runs;
+		runs.Watch(gains.get());
+		Words w;
+		for (uint32_t i = 0; i < first; i++) {
+			PutDraw(w);
+		}
+		Append(w, between);
+		for (uint32_t i = 0; i < second; i++) {
+			PutDraw(w);
+		}
+		Play(runs, w);
+		Check(!runs.Open(), "something waits behind the end of a submission");
+		return gains;
+	};
+	for (const auto& ender: Enders) {
+		const auto        index = static_cast<size_t>(ender.end);
+		const std::string kind  = EnderNamesOf[index][1];
+		Check(std::strcmp(EnderNamesOf[index][0], ForkRuns::EndNames[index]) == 0, "the table's order", index);
+		Check(kind == ForkGains::EnderNames[ForkRuns::EnderOf(ender.end)], ForkRuns::EndNames[index]);
+		// (A draw of another kind is a draw of the run, too, when it ends nothing.)
+		const uint32_t more = kind == "other-draws" ? 1u : 0u;
+		for (const auto& [first, second]: {std::pair {10u, 14u - more}, {10u, 15u - more}, {24u, 1u}, {24u, 25u}, {25u, 24u}, {30u, 40u}, {1u, 1u}}) {
+			const auto     gains = play(first, ender.packet, second);
+			const uint32_t total = first + second + more;
+			const uint32_t small = (first <= 24u ? first : 0u) + (second <= 24u ? second : 0u) + more;
+			for (size_t i = 0; i < Lifts.size(); i++) {
+				// Chains that do not let it pass have the other draw alone in front of the second run, or not at all: "other-draws" is let pass by two only.
+				Same(GainOf(*gains, i), Lifts[i].passes.contains(kind) && total > 24u ? small : 0u, Lifts[i].name);
+			}
+			Same(Count(*gains, ForkGains::Ended, ForkRuns::EnderOf(ender.end)), kind == "rest" ? 2 : 1, "ends of this kind");
+			uint64_t ends = 0, single = 0;
+			for (uint32_t i = 0; i < ForkGains::Enders; i++) {
+				ends += Count(*gains, ForkGains::Ended, i);
+			}
+			Same(ends, 2, "ends");
+			for (const auto draws: {first, second}) {
+				single += draws > 1 && draws < 17 ? draws : 0u;
+			}
+			Same(Count(*gains, ForkGains::Short), single, "draws in runs of 2 to 16");
+		}
+	}
+	// Three runs, by hand: 10 draws, a label, 10, a flush, 10: together 30.
+	Words     label, flush, step, three;
+	const auto ten = [&three] {
+		for (uint32_t i = 0; i < 10; i++) {
+			PutDraw(three);
+		}
+	};
+	Put(label, 0xc0061060u);
+	Put(flush, Op(2, Pm4::IT_EVENT_WRITE), {0x716u});
+	Put(step, Op(5, Pm4::IT_DISPATCH_DIRECT));
+	ten();
+	Append(three, label);
+	ten();
+	Append(three, flush);
+	auto gains = play(0, three, 10);
+	Check(GainOf(*gains, ForkGains::Label) == 0 && GainOf(*gains, ForkGains::Flush) == 0, "20 draws each are too few");
+	Check(GainOf(*gains, Chain::Sync) == 30 && GainOf(*gains, Chain::SyncCompute) == 30 && GainOf(*gains, Chain::All) == 30, "30 together");
+	// A compute step between them where no run is open: 10, a label, a step, 20.
+	three.clear();
+	ten();
+	Append(three, label);
+	Append(three, step);
+	gains = play(0, three, 20);
+	Check(GainOf(*gains, ForkGains::Label) == 0 && GainOf(*gains, ForkGains::Compute) == 0 && GainOf(*gains, Chain::Sync) == 0, "one of the two still ends it");
+	Check(GainOf(*gains, Chain::SyncCompute) == 30 && GainOf(*gains, Chain::All) == 30, "with both gone");
+	Same(Count(*gains, ForkGains::Ended, ForkGains::Compute), 0, "a step behind a label ended no run");
+	// Nested buffers: 10 draws, a buffer with 10, 10 behind it.
+	gains = Counting();
+	ForkRuns runs;
+	runs.Watch(gains.get());
+	const auto draws = [&runs](uint32_t n) {
+		for (; n != 0; n--) {
+			runs.Draw();
+		}
+	};
+	Words call;
+	Put(call, Op(4, Pm4::IT_INDIRECT_BUFFER));
+	draws(10);
+	runs.Next(call.data(), 4);
+	draws(10);
+	runs.BufferEnds(true);
+	draws(10);
+	runs.BufferEnds(false);
+	Check(GainOf(*gains, ForkGains::NextBuffer) == 30 && GainOf(*gains, Chain::Sync) == 0 && GainOf(*gains, Chain::All) == 30, "through a buffer");
+	Same(Count(*gains, ForkGains::Ended, ForkGains::NextBuffer), 2, "a buffer begins and ends");
+}
+
+// Long streams of all kinds, against a model that keeps every run and joins them at the end. And: the "fork-runs:" line is the same with and without.
+void TestChainsAgainstModel() {
+	std::mt19937 random(11);
+	for (uint32_t round = 0; round < 300; round++) {
+		struct Piece {
+			uint32_t draws;
+			End      end;
+		};
+		std::vector<Piece> pieces;
+		const auto         kinds = 1u + random() % 6u;
+		std::array<size_t, 6> some {};
+		for (auto& one: some) {
+			one = random() % Enders.size();
+		}
+		auto     gains = Counting();
+		ForkRuns runs, plain;
+		runs.Watch(gains.get());
+		for (uint32_t i = 0; i < 200; i++) {
+			const auto& ender  = Enders[some[random() % kinds]];
+			const auto  length = static_cast<uint32_t>(random() % 3u == 0 ? 0u : random() % 8u == 0 ? 20u + random() % 12u : 1u + random() % 13u);
+			pieces.push_back({length, ender.end});
+			for (auto* const r: {&runs, &plain}) {
+				for (uint32_t k = 0; k < length; k++) {
+					r->Draw();
+				}
+				if (r->Open()) {
+					r->Next(ender.packet.data(), static_cast<uint32_t>(ender.packet.size()));
+				}
+				if (ender.end >= End::DrawAuto && ender.end <= End::DrawIndexIndirectMulti && (ender.packet[0] & 1u) == 0) {
+					r->OtherDraw((ender.packet[0] >> 8u) & 0xffu);
+				}
+			}
+		}
+		pieces.push_back({0, End::EndOfSubmission});
+		if (runs.Open()) {
+			runs.BufferEnds(false);
+		}
+		for (size_t i = 0; i < Lifts.size(); i++) {
+			uint64_t want = 0, all = 0, small = 0;
+			for (const auto& piece: pieces) {
+				const std::string kind = EnderNamesOf[static_cast<size_t>(piece.end)][1];
+				all += piece.draws;
+				small += piece.draws <= 24 ? piece.draws : 0;
+				if (Lifts[i].passes.contains(kind)) {
+					all += kind == "other-draws" ? 1 : 0;
+					small += kind == "other-draws" ? 1 : 0;
+					continue;
+				}
+				want += all > 24 ? small : 0;
+				all = small = 0;
+			}
+			Same(GainOf(*gains, i), want, Lifts[i].name);
+		}
+		const ForkRuns::Interval interval {.seconds = 5, .frames = 1, .thrown = 0, .skips = {}};
+		Check(ForkRuns::Line(runs.Get(), interval, 24) == ForkRuns::Line(plain.Get(), interval, 24), "the other line changed");
+	}
+}
+
+// Other shares and longer stretches: by hand at each limit, and each length against a model that hands out single draws.
+void TestWhatIf() {
+	const auto given = [](uint32_t rest, uint32_t cut, uint32_t workers) {
+		ForkGains::Counts c;
+		c.rests[rest] = 1;
+		return ForkGains::WhatIf(c, cut, [&](uint32_t draws) { return workers == 0 ? ForkGains::Today(draws, Players) : ForkGains::Even(draws, 24, workers); });
+	};
+	// rest: today's shares, a third, a quarter, a fifth kept, with stretches of 256; then the same with 512.
+	const uint32_t want[][9] = {{23, 0, 0, 0, 0, 0, 0, 0, 0},
+	                            {24, 16, 16, 16, 16, 16, 16, 16, 16}, // two parts of 8, and 8 for Thread_Gpu
+	                            {31, 16, 20, 16, 16, 16, 20, 16, 16}, // 10 + 10 + 11
+	                            {32, 16, 20, 24, 24, 16, 20, 24, 24}, // 8 + 8 + 8 + 8
+	                            {40, 20, 26, 30, 32, 20, 26, 30, 32}, // 10 of 40 twice; 13 twice; 10 three times; 8 four times
+	                            {255, 126, 170, 189, 204, 126, 170, 189, 204},
+	                            {256, 128, 170, 192, 204, 128, 170, 192, 204},
+	                            {257, 128, 170, 192, 204, 128, 170, 192, 204}, // (the one behind the stretch is Thread_Gpu's; 64, 85, 64 and 51 of 257)
+	                            {280, 128, 170, 192, 204, 140, 186, 210, 224}, // 23 are left behind it: too few
+	                            {281, 144, 186, 208, 220, 140, 186, 210, 224}, // 24 are left: 16 more
+	                            {512, 254, 340, 381, 408, 256, 340, 384, 408}, // 256, one, 255
+	                            {513, 256, 340, 384, 408, 256, 340, 384, 408},
+	                            {514, 256, 340, 384, 408, 256, 340, 384, 408},
+	                            {537, 256 + 0, 340, 384, 408, 256 + 16, 340 + 16, 384 + 16, 408 + 16}};
+	for (const auto& row: want) {
+		for (uint32_t i = 0; i < 8; i++) {
+			Same(given(row[0], i < 4 ? 256 : 512, i % 4 == 0 ? 0 : i % 4 + 1), row[i + 1], ("a rest of " + std::to_string(row[0]) + ", column " + std::to_string(i + 1)).c_str());
+		}
+	}
+	for (uint32_t rest = 1; rest < ForkGains::Rests; rest++) {
+		for (const uint32_t cut: {256u, 512u}) {
+			for (uint32_t workers = 0; workers < 5; workers += workers == 0 ? 2 : 1) {
+				uint32_t left = rest, sum = 0;
+				while (left >= 24) {
+					const auto            stretch = std::min(left, cut);
+					std::vector<uint32_t> parts(workers == 0 ? 2 : workers);
+					uint32_t              own = 0;
+					// Each worker's part, in full, while Thread_Gpu keeps 8 of what is left.
+					uint32_t each = workers == 0 ? stretch / 4 : stretch / (workers + 1);
+					each          = each < 8 ? 8 : each;
+					uint32_t free = stretch;
+					for (auto& part: parts) {
+						if (free >= each + 8) {
+							part = each;
+							free -= each;
+						}
+					}
+					own = free;
+					Check(own >= 8 && own + std::accumulate(parts.begin(), parts.end(), 0u) == stretch, "the model");
+					sum += stretch - own;
+					left -= stretch;
+					left -= left != 0 ? 1 : 0;
+				}
+				Same(given(rest, cut, workers), sum, "a rest against the model");
+			}
+		}
+	}
+	// Long ones, as if all had their mean length: 3000 and 5000 count as two of 4000.
+	auto gains = Counting();
+	for (const uint32_t draws: {3001u, 5001u}) {
+		gains->RunEnds(draws, 1, ForkGains::Rest);
+	}
+	const auto        half = [](uint32_t draws) { return draws < 24 ? 0u : draws / 2; };
+	Same(ForkGains::WhatIf(gains->Read(), 512, half), 2 * ForkGains::OfRest(4000, 512, half), "very long runs");
+	// Which rest a run has: behind its first look, and only when that is long enough.
+	gains = Counting();
+	ForkRuns runs;
+	runs.Watch(gains.get());
+	const auto run = [&runs](uint32_t length, std::initializer_list<uint32_t> looks) {
+		for (uint32_t i = 1; i <= length; i++) {
+			runs.Draw();
+			for (const auto look: looks) {
+				if (look == i) {
+					runs.Looked(length - i, 0);
+				}
+			}
+		}
+		runs.BufferEnds(false);
+	};
+	run(100, {});
+	run(100, {4, 50});
+	run(25, {1});
+	run(25, {2});
+	run(2049, {1});
+	run(2050, {1});
+	const auto c = gains->Read();
+	uint64_t   n = 0;
+	for (const auto count: c.rests) {
+		n += count;
+	}
+	Check(n == 4 && c.rests[96] == 1 && c.rests[24] == 1 && c.rests[2048] == 1 && c.rests[0] == 1 && c.n[ForkGains::LongRests] == 2049, "the rests of runs", n);
+}
+
+void TestHandOvers() {
+	auto gains = Counting();
+	auto& g    = *gains;
+	// Runs of 282 draws (281 behind the first look: 256, one, 24), 16, 17, 24, 25, 2 and 1.
+	g.RunEnds(282, 1, ForkGains::Rest);
+	for (const uint32_t draws: {16u, 17u, 24u, 25u, 2u, 1u}) {
+		g.RunEnds(draws, 0, ForkGains::Rest);
+	}
+	g.Handed(2, 50, 1000);
+	g.Kept(50, 50, nullptr, 1000);
+	g.Handed(2, 60, 1000);
+	g.Kept(60, 22, "image lookup", 1000); // A worker's: it had looked into the small memory.
+	g.Handed(2, 64, 1000);
+	g.Kept(64, 0, "target lookup", 1000);
+	g.Handed(1, 40, 1000);
+	g.Dropped(40, ForkGains::ReasonOf("image lookup"), 100, 39);
+	g.Handed(2, 50, 1000);
+	g.Dropped(50, ForkGains::NotStarted, 49, 49);
+	g.Missing(false, true, 25);
+	g.Redone(25);
+	g.Worked({.woken = 1'000'000, .began = 1'008'000, .first = 1'032'000, .ended = 1'532'000, .packets = 700}, 1'600'000);
+	g.Worked({.woken = 1'000'000, .began = 1'016'000, .first = 0, .ended = 1'020'000, .packets = 30}, 1'000'000);
+	g.Compare(500'000, 25, 900'000, 90);
+	g.PreparedTwice();
+	// (Times come as the middle of a bucket: 8 us are in the one from 7.168 to 8.192, 16 in that from 14.3 to 16.4, 32 in that from 28.7 to 32.8.)
+	ForkGains::Report report;
+	const auto        lines = report.Lines(g, {.seconds = 30.04, .frames = 100, .draws = 400'000});
+	const std::string want =
+	    "gt-fork: s=30.0 frames=100 draws=400000 workers=2 given=264 | now=144/140 third=186/186 quarter=208/210 fifth=220/224 | short=18/41 label=0/0 flush=0/0 compute=0/0 other-draws=0/0 wait=0/0 "
+	    "write=0/0 buffer=0/0 state=0/0 rest=7 | sync=0 sync-compute=0 all=0\n"
+	    "gt-fork2: handed=5/264 kept=3/72 | dropped=2/90 drop-not-started=1/50 drop-look-up=1/40 | again=74/42 redone=25 no-first=0 no-second=1 no-both=0 ready=25 | stopped=2/102 "
+	    "stop-look-up=1/64 stop-search=1/38 | began=7.7/15 first=31/31 cost-ns=20000/10000 | work-ms=1 replay-ms=0 ahead-ms=0 replayed=730 copyKiB=11 both-prepared=1\n";
+	if (lines != want) {
+		std::fprintf(stderr, "%s%s", lines.c_str(), want.c_str());
+	}
+	Check(lines == want, "the lines' text");
+	// Only what came since.
+	g.Handed(2, 7, 0);
+	const auto next = report.Lines(g, {.seconds = 1, .frames = 1, .draws = 1});
+	Check(next.find(" given=7 ") != std::string::npos && next.find("handed=1/7 kept=0/0 | dropped=0/0 | ") != std::string::npos && next.find("began=?/? first=?/? cost-ns=?/? ") != std::string::npos,
+	      "a second report");
+	Check(ForkGains::Report().Lines(*std::make_unique<ForkGains>(), {}).empty(), "no workers, no lines");
+	// The largest numbers stay below the launcher's longest line (2000).
+	ForkGains::Counts big;
+	big.n.fill(99'999'999'999u);
+	big.began.fill(1);
+	for (const auto& line: {ForkGains::Line(big, Players, {.seconds = 30, .frames = 99'999, .draws = 99'999'999}), ForkGains::SecondLine(big, Players)}) {
+		Check(line.size() < 2000, "a line's length", line.size(), 2000);
+	}
+	// Buckets: each time is in its own, four for a doubling.
+	uint32_t last = 0;
+	for (uint64_t ns = 0; ns < 100'000; ns++) {
+		const auto bucket = ForkGains::Bucket(ns);
+		Check((bucket == last || bucket == last + 1u) && ForkGains::BucketFrom(bucket) <= static_cast<double>(ns) && static_cast<double>(ns) < ForkGains::BucketFrom(bucket + 1u), "a bucket", ns, bucket);
+		last = bucket;
+	}
+	Check(ForkGains::Bucket(UINT64_MAX) == ForkGains::Buckets - 1u, "the last bucket");
+	// The memory of what was skipped: the last eight.
+	SkippedDraws skipped;
+	Check(!skipped.Has(0), "nothing was skipped");
+	for (uint64_t i = 0; i < 9; i++) {
+		skipped.Note(100 * i, 10);
+	}
+	Check(!skipped.Has(5) && !skipped.Has(99) && skipped.Has(100) && skipped.Has(109) && !skipped.Has(110) && skipped.Has(800) && skipped.Has(809) && !skipped.Has(810), "skipped draws");
+}
+
+// Every text that the engine hands to ForkNote, ForkGuard, ForkBail ... or notes as a worker's reason has its own name.
+int TestWords(const char* source) {
+	const std::regex call(R"re((?:Fork(?:Note|Guard|Bail|BailHard)\(|m_stop_reason = |->bail = |window\.dirty = |\*m_note = |m_window\.dirty = )([^;]*);)re");
+	const std::regex text(R"re("([^"]+)")re");
+	size_t           words = 0;
+	int              bad   = 0;
+	for (const auto& entry: std::filesystem::recursive_directory_iterator(std::filesystem::path(source) / "graphics")) {
+		const auto name = entry.path().filename().string();
+		if (!entry.is_regular_file() || (!name.ends_with(".cpp") && !name.ends_with(".h")) || name == "forkGains.h") {
+			continue;
+		}
+		std::ifstream     file(entry.path(), std::ios::binary);
+		const std::string all((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>());
+		if (all.find("Fork") == std::string::npos && all.find("m_note") == std::string::npos) {
+			continue;
+		}
+		for (std::sregex_iterator i(all.begin(), all.end(), call), end; i != end; ++i) {
+			const auto argument = (*i)[1].str();
+			for (std::sregex_iterator w(argument.begin(), argument.end(), text), none; w != none; ++w) {
+				words++;
+				if (ForkGains::ReasonOf((*w)[1].str().c_str()) == ForkGains::Other) {
+					std::fprintf(stderr, "ForkRunsTests: %s: \"%s\" has no name in ForkGains::ReasonOf\n", name.c_str(), (*w)[1].str().c_str());
+					bad = 1;
+				}
+			}
+		}
+	}
+	// The one place that tells a real search from a look-up that the small memory answers (its function is run by ForkHooksTests).
+	std::ifstream     cache(std::filesystem::path(source) / "graphics/host_gpu/renderer/cache/textureCache.cpp", std::ios::binary);
+	std::string       text_of((std::istreambuf_iterator<char>(cache)), std::istreambuf_iterator<char>());
+	std::erase(text_of, '\r');
+	const std::string place = "			result               = remembered->id;\n			if (unique_generation != nullptr) {\n				*unique_generation = range_generation;\n			}\n		} else {\n"
+	                          "			ForkSearches(); // KYTY_GT_WHERE\n			lookup();\n";
+	if (text_of.find(place) == std::string::npos || text_of.find("ForkSearches") != text_of.rfind("ForkSearches")) {
+		std::fprintf(stderr, "ForkRunsTests: TextureCache::FindImage does not call ForkSearches in front of its search\n");
+		bad = 1;
+	}
+	std::fprintf(stderr, "ForkRunsTests: %zu reasons\n", words);
+	return words >= 70 ? bad : 1;
+}
+
 // Three intervals of a made-up fight: 285 frames each, of the shape M1 and M3 describe (some 3,900 draws). In half of the runs
 // the first draw changes state, and the workers keep nine tenths of what each look gives them.
 void Sample() {
@@ -498,6 +899,70 @@ void Sample() {
 	}
 }
 
+// Two times 30 seconds of a made-up fight, with runs as a player's log of test version 6 has them (Ryzen 5 1600): 123 of a frame's 145 runs are single
+// draws; a fifth of the hand-overs is thrown away. The prices are made up.
+void SampleGains() {
+	std::mt19937      random(6);
+	auto              gains = Counting();
+	ForkRuns          runs;
+	ForkGains::Report report;
+	runs.Watch(gains.get());
+	const auto  label = Enders[13].packet, step = Enders[0].packet;
+	static constexpr const char* Touched[] = {"image lookup", "in-flight prune", "gpu command", "gpu command", "worker waits", "buffer create"};
+	static constexpr const char* Stops[]   = {"texel buffer", "texel buffer", "texel buffer", "program lookup"};
+	for (uint32_t half = 0; half < 2; half++) {
+		uint64_t draws = 0;
+		for (uint32_t frame = 0; frame < 1350; frame++) {
+			for (uint32_t i = 0; i < 145; i++) {
+				const auto kind   = random() % 145u;
+				const auto length = static_cast<uint32_t>(kind < 123 ? 1 : kind < 126 ? 2 + random() % 6 : kind < 131 ? 8 + random() % 18 : 32 + random() % 180);
+				draws += length;
+				for (uint32_t draw = 1; draw <= length; draw++) {
+					runs.Draw();
+					if (draw != 1) {
+						continue;
+					}
+					const auto share = ForkRuns::Share(length - 1u, 24, 25, 2, true);
+					runs.Looked(length - 1u, share);
+					if (share == 0) {
+						continue;
+					}
+					gains->Handed(2, share, 12212);
+					const auto     luck  = random() % 100u;
+					const uint64_t first = 25'000 + random() % 70'000, part = share / 2u;
+					ForkGains::Times t {.woken = 1'000'000, .began = 1'002'000 + random() % 40'000, .first = 1'000'000 + first, .ended = 1'000'000 + first + part * 6000, .packets = (length - share) * 9u};
+					if (luck < 13) { // The second worker is late, sometimes both are.
+						gains->Dropped(share, ForkGains::NotStarted, share - 1u, share - 1u);
+						gains->Missing(luck < 2, true, static_cast<uint32_t>(part));
+						gains->Redone(luck < 2 ? 0u : static_cast<uint32_t>(part));
+					} else if (luck < 20) {
+						const auto* const why  = Touched[random() % std::size(Touched)];
+						const auto        done = static_cast<uint32_t>(random() % (length - share));
+						gains->Dropped(share, ForkGains::ReasonOf(why), length - 2u - done, share - 1u);
+						gains->Redone(static_cast<uint32_t>(random() % share));
+					} else {
+						const bool whole = luck >= 26;
+						gains->Kept(share, whole ? share : static_cast<uint32_t>(random() % share), whole ? nullptr : Stops[random() % std::size(Stops)], 12212);
+						if (whole) {
+							gains->Compare(part * 6000, static_cast<uint32_t>(part), uint64_t {length - share} * 3400u, length - share);
+						}
+					}
+					gains->Worked(t, 1'000'000 + uint64_t {length - share} * 3400u);
+					if (random() % 4u == 0) {
+						gains->PreparedTwice();
+					}
+				}
+				runs.Next(label.data(), static_cast<uint32_t>(label.size()));
+				if (runs.Open() && random() % 3u == 0) {
+					runs.Next(step.data(), static_cast<uint32_t>(step.size()));
+				}
+			}
+			runs.BufferEnds(false);
+		}
+		std::fputs(report.Lines(*gains, {.seconds = 30.0, .frames = 1350, .draws = draws}).c_str(), stdout);
+	}
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -505,7 +970,18 @@ int main(int argc, char** argv) {
 		Sample();
 		return 0;
 	}
+	if (argc == 2 && std::strcmp(argv[1], "gains") == 0) {
+		SampleGains();
+		return 0;
+	}
+	if (argc == 3 && std::strcmp(argv[1], "words") == 0) {
+		return TestWords(argv[2]);
+	}
 	TestPackets();
+	TestEnders();
+	TestChainsAgainstModel();
+	TestWhatIf();
+	TestHandOvers();
 	TestLengths();
 	TestShare();
 	TestLooks();

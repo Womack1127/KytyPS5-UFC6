@@ -1,0 +1,245 @@
+#!/usr/bin/env python3
+# KytyPS5-UFC6: https://github.com/Womack1127/KytyPS5-UFC6
+# Copyright (C) 2026 Womack1127. License: GPL-2.0, see LICENSE. This notice has to stay.
+"""forkwhat.py - what would each change to the draw workers bring at most? Reads the "gt-fork:" and "gt-fork2:" lines (test version 7 and later) and the
+"fork-runs:" and "fork-draws:" lines (test version 6, too) out of logs or pasted reports.
+
+  python3 forkwhat.py <log or report> [<another PC's> ...] [--fight N]
+
+Each file is one PC; it can hold several reports. "-": standard input. Only 30 seconds with at least N draws a frame count (default 1500, as in the
+launcher's report). Lines are data: nothing in them is run, and a line that is not whole, or whose numbers contradict each other, is left out and counted.
+
+Every number is a CEILING, in draws for each frame and in percent of all draws: it cannot become more, and it will be less. Ceilings of different changes
+must not be added up: the same draw can be in several. "us" is what these draws cost the main graphics thread today, by the price of a draw in the same
+runs (cost-ns); a draw behind a clear or an upload costs more than that. What a field counts: forkGains.h.
+
+A log without the two lines gets "?" for what only they can tell. The few things that the older lines can tell are marked "older lines".
+"""
+
+import re
+import sys
+
+NUMBER = r"[0-9]+(?:\.[0-9]+)?"
+PAIR = re.compile(r"([A-Za-z][A-Za-z-]*)=(%s|\?)(?:/(%s|\?))?$" % (NUMBER, NUMBER))
+RUNS = re.compile(r"fork-runs: s=([0-9.]+) frames=(\d+) draws=(\d+) gpu-thread=(\d+) workers-kept=(\d+) thrown-away=(\d+) \|.*could-fork=(\d+) .*"
+                  r"ended-by\(runs/draws-in-short-runs\):([^|]*)\|")
+DRAWS = re.compile(r"fork-draws: forks=(\d+) worker-draws=(\d+) .*dropped-forks=(\d+) dropped-draws=(\d+) .*\| stops:([^|]*)\| not forked")
+FIRST = ("s", "frames", "draws", "workers", "given", "now", "third", "quarter", "fifth", "short", "label", "flush", "compute", "other-draws", "wait", "write", "buffer", "state",
+         "rest", "sync", "sync-compute", "all")
+SECOND = ("handed", "kept", "dropped", "again", "redone", "no-first", "no-second", "no-both", "ready", "stopped", "began", "first", "cost-ns", "work-ms", "replay-ms", "ahead-ms",
+          "replayed", "copyKiB", "both-prepared")
+# Reasons of a hand-over that was thrown away which are no doing of Thread_Gpu's own draws.
+NOT_TOUCHED = ("not-started", "waits", "early", "unguarded")
+
+
+def fields(line, start, names):
+    """The line's fields as {name: (a, b)}, or None: not whole, or something else in it."""
+    text = line[line.index(start) + len(start):].strip()
+    out = {}
+    for word in text.split():
+        if word == "|":
+            continue
+        m = PAIR.match(word)
+        if not m or m[1] in out:
+            return None
+        out[m[1]] = tuple(None if x in (None, "?") else float(x) for x in (m[2], m[3]))
+    order = [n for n in out if not n.startswith(("drop-", "stop-"))]
+    return out if order == list(names) and list(out)[-1] == names[-1] else None
+
+
+def contradiction(f):
+    """Numbers that cannot be true together. (Counters are read while they are written: one hand-over can be cut in two at each end.)"""
+    slack = 2 * 512
+    a = lambda n: f[n][0] or 0.0
+    b = lambda n: f[n][1] or 0.0
+    if abs(b("handed") - a("given")) > slack or abs(b("handed") - b("kept") - b("dropped") - b("stopped")) > slack:
+        return True
+    for whole, part in (("dropped", "drop-"), ("stopped", "stop-")):
+        for i in (0, 1):
+            if (f[whole][i] or 0.0) != sum(v[i] or 0.0 for n, v in f.items() if n.startswith(part)):
+                return True
+    return a("frames") <= 0 or any(b(n) > a("draws") for n in ("kept", "label", "sync", "all")) or a("now") > a("draws") or a("sync") > a("all") or a("sync-compute") > a("all")
+
+
+def read(text):
+    """One PC: {"fork": [whole pairs of lines], "runs": [...], "drops": [...], "broken": n}. fork_broken: those of the two new lines alone."""
+    pc = {"fork": [], "runs": [], "drops": [], "broken": 0, "fork_broken": 0}
+    first = None
+    for line in text.splitlines():
+        if "gt-fork: s=" in line:
+            pc["fork_broken"] += first is not None
+            first = fields(line, "gt-fork: ", FIRST)
+            pc["fork_broken"] += first is None
+        elif "gt-fork2: handed=" in line:
+            second = fields(line, "gt-fork2: ", SECOND)
+            if first is None or second is None:
+                pc["fork_broken"] += 1
+            else:
+                both = {**second, **first, "first-us": second["first"]}
+                if contradiction(both):
+                    pc["fork_broken"] += 1
+                else:
+                    pc["fork"].append(both)
+            first = None
+        elif "fork-runs: s=" in line:
+            m = RUNS.search(line)
+            if not m or int(m[2]) == 0:
+                pc["broken"] += not m
+                continue
+            pc["runs"].append({"frames": int(m[2]), "draws": int(m[3]), "kept": int(m[5]), "thrown": int(m[6]), "could": int(m[7]),
+                               "short": {n: int(d) for n, d in re.findall(r"([a-z0-9-]+)=\d+/(\d+)", m[8])}})
+        elif "fork-draws: forks=" in line:
+            m = DRAWS.search(line)
+            if not m:
+                pc["broken"] += 1
+                continue
+            pc["drops"].append({"forks": int(m[1]), "dropped": int(m[3]), "stops": {n.strip(): int(v) for n, v in re.findall(r"([a-z0-9][a-z0-9 -]*?)=(\d+)", m[5])}})
+    pc["fork_broken"] += first is not None
+    pc["broken"] += pc["fork_broken"]
+    return pc
+
+
+def add_up(lines):
+    """Several 30 seconds as one."""
+    total = {}
+    for f in lines:
+        for name, (a, b) in f.items():
+            old = total.get(name, (0.0, 0.0))
+            total[name] = (old[0] + (a or 0.0), old[1] + (b or 0.0))
+    for name in ("began", "first-us", "cost-ns"):  # No sums: the mean of the lines that have them.
+        for_a, for_b = ([f[name][i] for f in lines if f[name][i] is not None] for i in (0, 1))
+        total[name] = tuple(sum(v) / len(v) if v else None for v in (for_a, for_b))
+    total["workers"] = (max(f["workers"][0] for f in lines), None)
+    return total
+
+
+def ceilings(t):
+    """[(change, what, draws in all, note)] of added up lines. A draw count of None: no draws, the note says it all."""
+    a = lambda n: t.get(n, (0.0, 0.0))[0]
+    b = lambda n: t.get(n, (0.0, 0.0))[1]
+    more = lambda name, i: max(0.0, t[name][i] - t["now"][0])
+    drops = {n[5:]: v for n, v in t.items() if n.startswith("drop-")}
+    stops = {n[5:]: v for n, v in t.items() if n.startswith("stop-")}
+    named = lambda of: ", ".join(f"{n} {v[1] * share:.1f}% ({v[0]:.0f} times)" for n, v in sorted(of.items(), key=lambda x: -x[1][1])[:5]) or "it never happened"
+    touched = {n: v for n, v in drops.items() if n not in NOT_TOUCHED}
+    frames, share = a("frames"), 100.0 / a("draws") if a("draws") else 0.0
+    wall = a("s") * 1000.0 * t["workers"][0]
+    rows = [
+        ("1", "2 workers, the thread keeps a third", more("third", 0), "over what today's shares would give without a drop"),
+        ("1", "3 workers, it keeps a quarter", more("quarter", 0), ""),
+        ("1", "4 workers, it keeps a fifth", more("fifth", 0), ""),
+        ("1", "today's shares, 512 draws at a time", more("now", 1), ""),
+        ("1", "4 workers and 512 draws at a time", more("fifth", 1), ""),
+        ("2", "runs of 17 to 24 draws, too", b("short"), "come into reach; workers get a part of them"),
+        ("2", "runs of 2 to 16 draws, too", a("short"), "no two parts of 8 draws: needs another way to split"),
+        ("2", "runs go on over labels", b("label"), f"come into reach; labels ended {a('label'):.0f} runs"),
+        ("2", "runs go on over flushes", b("flush"), f"flushes ended {a('flush'):.0f} runs"),
+        ("2", "over labels, flushes, waits, writes", a("sync"), "all four at once"),
+        ("2", "over everything but a flip", a("all"), "the most that longer runs can ever bring"),
+        ("3", "workers never stop at a draw", b("stopped"), named(stops)),
+        ("3", "the thread disturbs no worker", sum(v[1] for v in touched.values()), named(touched)),
+        ("4", "runs go on over compute steps", b("compute"), f"steps ended {a('compute'):.0f} runs"),
+        ("4", "over steps, labels, flushes, ...", a("sync-compute"), f"with the four above; without steps it is {a('sync') * share:.1f}%"),
+        ("5", "draws that were done twice", a("redone"), "workers' time, not the thread's"),
+        ("5", "draws prepared twice", a("both-prepared"), "a helper's time, not the thread's"),
+        ("5", "reading packets for the registers", None, f"{a('replayed') / max(frames, 1.0):.0f} packets, {1000.0 * a('replay-ms') / max(frames, 1.0):.0f} us a frame over all workers; "
+                                                         f"{a('copyKiB') / max(frames, 1.0):.0f} KiB of registers copied"),
+        ("6", "hand over the rest again", a("again"), f"right away; at the start of the workers' part: {b('again') * share:.1f}% of all draws"),
+        ("6", "keep the half that is done", a("redone"), f"of them {a('ready') * share:.1f}% of all draws where only the second worker was late: these are surely right"),
+        ("6", "start the workers earlier", drops.get("not-started", (0.0, 0.0))[1],
+         f"{drops.get('not-started', (0.0, 0.0))[0]:.0f} hand-overs: first late {a('no-first'):.0f}, second {a('no-second'):.0f}, both {a('no-both'):.0f}"),
+    ]
+    busy = lambda n: 100.0 * a(n) / wall if wall else 0.0
+    notes = [f"hand-overs {a('handed'):.0f} ({a('handed') / max(frames, 1.0):.1f} a frame), thrown away {100.0 * a('dropped') / a('handed') if a('handed') else 0.0:.0f}%, "
+             f"cut short {100.0 * a('stopped') / a('handed') if a('handed') else 0.0:.0f}%",
+             f"draws given {a('given') * share:.1f}%, kept {b('kept') * share:.1f}%, today's shares without a drop {a('now') * share:.1f}%",
+             f"the workers' time: own draws {busy('work-ms'):.0f}%, reading ahead {busy('replay-ms'):.0f}%, done and waiting for the thread {busy('ahead-ms'):.0f}%, "
+             f"the rest without work"]
+    if t["first-us"][0] is not None:
+        notes.append(f"from the wake-up to the first own draw: half within {t['first-us'][0]:.0f} us, 90 of 100 within {t['first-us'][1]:.0f} us (to the start: {t['began'][0]:.0f} and {t['began'][1]:.0f})")
+    if None not in t["cost-ns"]:
+        notes.append(f"a draw costs {t['cost-ns'][0] / 1000.0:.1f} us on a worker, {t['cost-ns'][1] / 1000.0:.1f} us on the thread, in the same runs")
+    return rows, notes
+
+
+def older(pc, fight):
+    """What the lines of test version 6 can tell."""
+    runs = [r for r in pc["runs"] if r["draws"] / r["frames"] >= fight]
+    if not runs:
+        return []
+    draws, frames = sum(r["draws"] for r in runs), sum(r["frames"] for r in runs)
+    short = {}
+    for r in runs:
+        for n, d in r["short"].items():
+            short[n] = short.get(n, 0) + d
+    out = [f"older lines, {len(runs)} times 5 s: {draws / frames:.0f} draws a frame, workers kept {100.0 * sum(r['kept'] for r in runs) / draws:.1f}%, "
+           f"done and thrown away {100.0 * sum(r['thrown'] for r in runs) / draws:.1f}%",
+           f"older lines: today's shares without a drop would give {100.0 * sum(r['could'] for r in runs) / draws:.1f}% (could-fork)",
+           "older lines: draws in runs under 25, by what ended them: " + (", ".join(f"{n} {100.0 * d / draws:.1f}%" for n, d in sorted(short.items(), key=lambda x: -x[1]) if d) or "none")]
+    if pc["drops"]:
+        forks = sum(d["forks"] for d in pc["drops"])
+        out.append(f"older lines: {sum(d['dropped'] for d in pc['drops'])} of {forks} hand-overs were thrown away (in all fork-draws lines, menus, too)")
+    return out
+
+
+def report(names, pcs, fight):
+    lines, tables = [], []
+    for name, pc in zip(names, pcs):
+        fights = [f for f in pc["fork"] if f["draws"][0] / f["frames"][0] >= fight]
+        tables.append(add_up(fights) if fights else None)
+        lines.append(f"{name}: {len(fights)} times 30 s of fights" + (f", {pc['broken']} line(s) not whole" if pc["broken"] else ""))
+        if not fights:
+            lines.append("  no gt-fork: and gt-fork2: lines of a fight: the ceilings are not known (?). " +
+                         ("They come with test version 7." if not pc["fork"] else f"There are {len(pc['fork'])} with fewer than {fight:.0f} draws a frame."))
+        else:
+            _, notes = ceilings(tables[-1])
+            lines += ["  " + n for n in notes]
+        lines += ["  " + n for n in older(pc, fight)]
+    known = [t for t in tables if t]
+    if not known:
+        return "\n".join(lines) + "\n"
+    lines += ["", "Ceilings: draws a frame / percent of all draws / us of the main graphics thread a frame", ""]
+    shown = [n for n, t in zip(names, tables) if t] + (["all PCs"] if len(known) > 1 else [])
+    lines.append("%-3s%-38s" % ("", "") + "".join("%22s" % n[-20:] for n in shown))
+    each = [ceilings(t)[0] for t in known]
+    for i, (change, what, _, _) in enumerate(each[0]):
+        cells, sums = [], []
+        for t, rows in zip(known, each):
+            n = rows[i][2]
+            if n is None:
+                continue
+            cell = (n / t["frames"][0], 100.0 * n / t["draws"][0], None if t["cost-ns"][1] is None or change == "5" else n / t["frames"][0] * t["cost-ns"][1] / 1000.0)
+            sums.append(cell)
+            cells.append(cell)
+        if len(known) > 1 and cells:  # Each PC counts the same, however long it played.
+            us = [c[2] for c in sums if c[2] is not None]
+            cells.append((sum(c[0] for c in sums) / len(sums), sum(c[1] for c in sums) / len(sums), sum(us) / len(us) if us else None))
+        lines.append(("%-3s%-38s" % (change, what) + "".join("%22s" % f"{c[0]:.0f} / {c[1]:.1f}% / {'-' if c[2] is None else f'{c[2]:.0f}'}" for c in cells)).rstrip())
+        lines += [f"     {n}: {rows[i][3]}" if len(known) > 1 else f"     {rows[i][3]}" for n, rows in zip(shown, each) if rows[i][3]]
+    lines += ["", "1 = keep less of a run, more workers, longer pieces. 2 = shorter runs, runs across labels. 3 = workers may do what stops them. 4 = compute steps.",
+              "5 = no work twice. 6 = hand-overs that are thrown away. Do not add them up: the same draw can be in several."]
+    return "\n".join(lines) + "\n"
+
+
+def main(argv):
+    files, fight = [], 1500.0
+    args = iter(argv)
+    for a in args:
+        if a == "--fight":
+            fight = float(next(args))
+        elif a in ("-h", "--help"):
+            print(__doc__)
+            return 0
+        else:
+            files.append(a)
+    if not files:
+        print(__doc__)
+        return 2
+    pcs = [read(sys.stdin.read() if n == "-" else open(n, encoding="utf-8", errors="replace").read()) for n in files]
+    names = [re.split(r"[/\\]", n)[-1] if n != "-" else "input" for n in files]
+    sys.stdout.write(report(names, pcs, fight))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

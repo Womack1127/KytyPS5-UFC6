@@ -2054,10 +2054,14 @@ static const struct { const char *start, *name; int kind; const char *last; } ME
     { "launcher: card-memory", "card-memory count", MK_COUNT,  NULL },
     { "card-memory: now at ",  "card-memory",       MK_NEWEST, NULL },
     { "latency: n ",           "latency",           MK_NEWEST, NULL },
+    { "gt-fork2:",             "gt-fork2",          MK_WINDOW, "both-prepared" },   /* these two only with Multi-thread rendering */
+    { "gt-fork:",              "gt-fork",           MK_WINDOW, "all" },
     { "gt-stops:",             "gt-stops",          MK_WINDOW, "looked" },
     { "gt-draw:",              "gt-draw",           MK_WINDOW, NULL },
     { "windows-sched: ",       "windows-sched",     MK_NEWEST, NULL },
     { "fork-runs: s=",         "fork-runs",         MK_BEFORE, "| end" },
+    { "fork-draws: forks=",    "fork-draws",        MK_BEFORE, "" },
+    { "core reserve: ",        "core reserve",      MK_NEWEST, NULL },
     { "draw-template: ",       "draw-template",     MK_PERCENT, NULL },   /* only with the switches of tries.inc */
     { "descriptor-buffer: ",   "descriptor-buffer", MK_PERCENT, NULL },
 };
@@ -2069,7 +2073,8 @@ enum { NML = sizeof MEASURES / sizeof MEASURES[0] };
    those of MEASURES come every 30 seconds, see EnvGtWhere, and have a field of their own). */
 static int LogLineIdle(const char *l, int n)
 {
-    static const char *const DROP[] = { "Please send this report", "--- Build ---", "hitch-detail: ", "latency: ", "latency-order: ", "card-memory: " };
+    static const char *const DROP[] = { "Please send this report", "--- Build ---", "hitch-detail: ", "latency: ", "latency-order: ", "card-memory: ",
+        "fork-runs: s=", "fork-draws: forks=" };   /* (not "fork-draws: the second drawing thread does not come back") */
     int blank = 1;
     for (int i = 0; i < n && blank; i++) blank = isspace((unsigned char)l[i]) != 0;
     if (blank) return 1;
@@ -3872,7 +3877,7 @@ static int SelfTestHitches(int rounds)
     return 0;
 }
 
-/* 30 seconds of a test version's log, as the engine writes them (parts: 1 = gt-cache, 2 = gt-buffers, 4 = gt-stops, 8 = gt-draw). all: gt-buffers' first number */
+/* 30 seconds of a test version's log, as the engine writes them (parts: 1 = gt-cache, 2 = gt-buffers, 4 = gt-stops, 8 = gt-draw, 16 = gt-fork and gt-fork2). all: gt-buffers' first number */
 static int SelfTestWindow(char *out, int draws, int cpu, const char *all, int parts)
 {
     int k = sprintf(out, "gt-where: first=21.9 wait=18.8 cpu=%d | regs=8.1 tests=1.1 find=8.6 start=1.3 cache=38 record=9.4 events=13 fork=1.3 | idle=9.0 card=0.7 upload=2.6 join=4.6 cap=0.0 other=1.8 "
@@ -3882,6 +3887,11 @@ static int SelfTestWindow(char *out, int draws, int cpu, const char *all, int pa
     if (parts & 8) k += sprintf(out + k, "gt-draw: record=9.4 bind=6.1 cmds=3.3 | refused none=12 regs=130 | color missed=%d last8=120 stale=3.0\r\n", draws);
     if (parts & 4) k += sprintf(out + k, "gt-stops: stops=9.1 | regs=3751 stops=0.0 queue=0.0/108 card=0.0/24 | vertex=%d stops=0.0 queue=0.0/6.0 card=0.0/0.0 | shader=12k stops=9.1 queue=9.1/304 card=0.0/0.0 "
                                  "| writes=233 by-address=0.0 looked=0.26\r\n", draws);
+    if (parts & 16) k += sprintf(out + k, "gt-fork: s=30.0 frames=1620 draws=%d workers=2 given=981200 | now=1210400/1236800 third=1613800/1649000 quarter=1815600/1855100 fifth=1936600/1978800 | short=1402233/310876 "
+                                 "label=294612/338916 flush=88123/40210 compute=0/0 other-draws=150342/9120 wait=12/0 write=310/88 buffer=1866/240 state=0/0 rest=1866 | sync=402310 sync-compute=402310 all=431200\r\n"
+                                 "gt-fork2: handed=19236/981200 kept=15300/741100 | dropped=3711/190000 drop-not-started=2473/126700 drop-look-up=324/16500 drop-prune=360/18000 drop-submit=554/28800 | again=94000/83600 redone=91000 "
+                                 "no-first=310 no-second=1903 no-both=260 ready=47000 | stopped=1301/50100 stop-program=81/2100 stop-texel=1220/48000 | began=4.1/61 first=38/112 cost-ns=6120/3410 "
+                                 "| work-ms=4535 replay-ms=812 ahead-ms=390 replayed=28100400 copyKiB=640000 both-prepared=88000\r\n", draws * 1620);
     return k;
 }
 
@@ -3934,32 +3944,37 @@ static int SelfTestMeasure(int rounds)
         "| runs(count/draws): 1=44508/44508 64+=2516/303240 | ended-by(runs/draws-in-short-runs): release-mem=49102/56486 | end\r\n";
     static const char LAT[] = "latency: n %d, out 0, fg 227, draws 1860, all 49/57/119, pad 4.4/7.4/8.1, game 22/26/85, wait 0.0/0.0/0.0, card 22/26/86, show 0.6/1.0/7.6~\r\nlatency-order: n 222, sp 0/0/111/111 t111\r\n";
     static const char CARD[] = "card-memory: %s at %ds, 4916+ of 7321 MiB, limit 5909: cached buffers 659 textures 1340 engine copies 174 driver 480; PC 1220\r\n";
+    static const char DRAWS[] = "fork-draws: forks=%d worker-draws=127088 gpu-thread-draws=291787 whole-runs=2100 wait=41.3 ms stamps-moved=0 dropped-forks=610 dropped-draws=15551 fed=120000 left=0 taken-back=400 forks2=2900 "
+        "worker2-draws=60000 dropped2=210 | stops: end=2100 worker not started=410 image lookup=54 texel buffer=203 | not forked (draws in such runs 81234): short run=9000 image upload=12\r\n";
+    static const char CORE[] = "core reserve: 6 physical cores, 6 fast: gpu=1 spec=1 worker=0\r\n";
     static const char CRASH[] = "--- Error ---\r\nit failed\r\n";
     int k, n, all;
 
     /* a run with a menu, two fights, 30 seconds without a core (the heaviest of all), a menu */
-    k = sprintf(lg, "%s", HEAD); k += sprintf(lg + k, FORK, 1); k += sprintf(lg + k, LAT, 1);
-    k += SelfTestWindow(lg + k, 310, 89, "15.3", 15); k += sprintf(lg + k, FORK, 2); k += sprintf(lg + k, CARD, "now", 30); k += sprintf(lg + k, "hitch: frame 1 took 90 ms: draws=4100 x\r\n");
-    k += SelfTestWindow(lg + k, 1700, 89, "15.3", 15); k += sprintf(lg + k, FORK, 3); k += sprintf(lg + k, LAT, 2); k += sprintf(lg + k, CARD, "tight", 60);
-    k += SelfTestWindow(lg + k, 1890, 89, "15.3", 15); k += sprintf(lg + k, FORK, 4); k += sprintf(lg + k, CARD, "failed", 61); k += sprintf(lg + k, CARD, "tight", 90);
-    k += SelfTestWindow(lg + k, 4000, 50, "15.3", 15); k += sprintf(lg + k, CARD, "now", 120);
+    k = sprintf(lg, "%s%s", CORE, HEAD); k += sprintf(lg + k, FORK, 1); k += sprintf(lg + k, LAT, 1);
+    k += SelfTestWindow(lg + k, 310, 89, "15.3", 15); k += sprintf(lg + k, DRAWS, 2); k += sprintf(lg + k, FORK, 2); k += sprintf(lg + k, CARD, "now", 30); k += sprintf(lg + k, "hitch: frame 1 took 90 ms: draws=4100 x\r\n");
+    k += SelfTestWindow(lg + k, 1700, 89, "15.3", 31); k += sprintf(lg + k, DRAWS, 3); k += sprintf(lg + k, FORK, 3); k += sprintf(lg + k, LAT, 2); k += sprintf(lg + k, CARD, "tight", 60);
+    k += SelfTestWindow(lg + k, 1890, 89, "15.3", 31); k += sprintf(lg + k, DRAWS, 4); k += sprintf(lg + k, FORK, 4); k += sprintf(lg + k, CARD, "failed", 61); k += sprintf(lg + k, CARD, "tight", 90);
+    k += SelfTestWindow(lg + k, 4000, 50, "15.3", 31); k += sprintf(lg + k, CARD, "now", 120);
     k += SelfTestWindow(lg + k, 320, 89, "15.3", 15); k += sprintf(lg + k, LAT, 3); k += sprintf(lg + k, FORK, 5); sprintf(lg + k, "latency: n 4, out");
-    SelfTestWindow(text, 1890, 89, "15.3", 15);
+    SelfTestWindow(text, 1890, 89, "15.3", 31);
     n = SelfTestTake(want, text, "gt-where: "); n += SelfTestTake(want + n, text, "gt-cache: "); n += SelfTestTake(want + n, text, "gt-buffers: "); n += SelfTestTake(want + n, HEAD, "memroutes: ");
     n += sprintf(want + n, "launcher: card-memory lines in this run: 2 tight, 1 failed\n");
-    n += SelfTestTake(want + n, strstr(lg, "now at 120s") - 13, "card-memory: "); n += SelfTestTake(want + n, lg, "latency: n 3,"); n += SelfTestTake(want + n, text, "gt-stops: ");
+    n += SelfTestTake(want + n, strstr(lg, "now at 120s") - 13, "card-memory: "); n += SelfTestTake(want + n, lg, "latency: n 3,"); n += SelfTestTake(want + n, text, "gt-fork2: ");
+    n += SelfTestTake(want + n, text, "gt-fork: "); n += SelfTestTake(want + n, text, "gt-stops: ");
     n += SelfTestTake(want + n, text, "gt-draw: "); n += SelfTestTake(want + n, HEAD, "windows-sched: "); n += SelfTestTake(want + n, lg, "fork-runs: s=5.0 frames=3 ");
+    n += SelfTestTake(want + n, lg, "fork-draws: forks=3 "); n += SelfTestTake(want + n, CORE, "core reserve: ");
     want[n - 1] = 0;
     if (SelfTestFind(lg, &m) != NML - 2 || m.none) return 9240;           /* all kinds but the two of a speed-up in testing (tries_test.inc) */
     if (MeasureText(&m, NML, 1, text) != (int)strlen(want) || strcmp(text, want)) return 9240;
     IssueUrl(url, FIELDS, lg, 0, &m);                                     /* all of it is over LINKMEASURE: the last lines went */
     if ((n = SelfTestLink(url, L"&measure=", got, sizeof got)) < 0 || wcslen(url) > LINKMAX || UrlMeasure(got, NULL) + 9 > LINKMEASURE) return 9241;
-    *strstr(want, "\nlatency: n") = 0; strcat(want, "\nlauncher: no room here for latency, gt-stops, gt-draw, windows-sched, fork-runs (see report.txt)");
+    *strstr(want, "\nlatency: n") = 0; strcat(want, "\nlauncher: no room here for latency, gt-fork2, gt-fork, gt-stops, gt-draw, windows-sched, fork-runs, fork-draws, core reserve (see report.txt)");
     if (strcmp(got, want)) return 9241;
     if (SelfTestLink(url, L"&hitches=", got, sizeof got) < 0 || strcmp(got, "Long frames: 1 in play, 0 while loading\nhitch: frame 1 took 90 ms: draws=4100 x")) return 9241;
 
     /* no measuring lines: no field, and the link is the one from before there was one */
-    if (SelfTestFind("", &m) || SelfTestFind("Fork build x\r\ngt-where: on, a line every 30 seconds (KYTY_GT_WHERE)\r\nlatency-order: n 1\r\n latency: n 1\r\nfork-draws: forks=1\r\ngt-stops: stops=1\r\ncard-memory: x\r\n", &m)) return 9242;
+    if (SelfTestFind("", &m) || SelfTestFind("Fork build x\r\ngt-where: on, a line every 30 seconds (KYTY_GT_WHERE)\r\nlatency-order: n 1\r\n latency: n 1\r\nfork-draws: the second\r\ncore reserved: 1\r\ngt-fork2: handed=1/1 both-prepared=1\r\ngt-stops: stops=1\r\ncard-memory: x\r\n", &m)) return 9242;
     sprintf(lg, "a\r\nhitch: frame 7 took 90 ms: draws=4100 x\r\n%s", CRASH);
     IssueUrl(url, FIELDS, lg, 1, NULL);
     if (wcscmp(url, REPO_URL L"/issues/new?template=bug_report.yml&launcher=Launcher%3A%20v1.4-test1%20%28public%29&gpu=Card%2C%208%20GB&cpu=CPU&windows=Windows%2011&game=PPSA23566%2001.006.000&settings=High"
@@ -4004,9 +4019,14 @@ static int SelfTestMeasure(int rounds)
         if (!SelfTestFind(lg, &m) || m.l[MW_CACHE] || !m.none) return 9244;
         k = SelfTestWindow(lg, 1900, 89, "15.3", 3); k += sprintf(lg + k, "gt-new: a=1 b\r\n"); SelfTestWindow(text, 1900, 89, "15.3", 4);  /* a kind of line that a newer engine puts in between */
         strcpy(lg + k, strstr(text, "gt-stops")); if (!SelfTestFind(lg, &m) || m.none || !m.l[SelfTestRow("gt-stops")]) return 9244;
-        for (int parts = 0; parts < 16; parts++) {                        /* the log ends inside its only write */
+        for (int parts = 0; parts < 32; parts++) {                        /* the log ends inside its only write */
             SelfTestWindow(lg, 1900, 89, "15.3", parts);
-            if (!SelfTestFind(lg, &m) || m.none != ((parts & 3) != 3 && !(parts & 12))) return 9244;
+            if (!SelfTestFind(lg, &m) || m.none != ((parts & 3) != 3 && !(parts & 28))) return 9244;
+            if (!m.l[SelfTestRow("gt-fork")] != !(parts & 16) || !m.l[SelfTestRow("gt-fork2")] != !(parts & 16)) return 9244;   /* an engine without them is taken as it is */
+        }
+        for (int i = 0; i < 2; i++) {                                     /* one of the two cut short, or with something else in it: that one stays out, the rest counts */
+            k = SelfTestWindow(lg, 1900, 89, "15.3", 31); char *at = strstr(lg, i ? "both-prepared=" : "sync-compute=");
+            memcpy(at, "C:/Users/Name", 13); if (!SelfTestFind(lg, &m) || m.none || m.l[SelfTestRow("gt-fork")] != (i ? strstr(lg, "gt-fork: ") : NULL) || m.l[SelfTestRow("gt-fork2")] != (i ? NULL : strstr(lg, "gt-fork2: "))) return 9244;
         }
         k = SelfTestWindow(lg, 1900, 89, "15.3", 15); lg[k++] = 0; lg[k++] = '\n'; k += SelfTestWindow(lg + k, 2100, 89, "15.3", 15);                 /* a letter 0 does not end the search */
         if (!MeasureFind(lg, (size_t)k, &m) || !strstr(m.l[MW_WHERE], "draws=2100")) return 9244;
@@ -4119,14 +4139,15 @@ static int SelfTestMeasure(int rounds)
 
     /* made-up logs of pieces: whatever stands in them, only whole lines with these starts are copied */
     for (int r = 0; r < rounds; r++) {
-        static const char *const START[] = { "gt-where: first=", "gt-cache: ", "gt-buffers: ", "gt-stops: ", "gt-draw: ", "fork-runs: s=", "latency: n ", "card-memory: now at ", "windows-sched: ", "memroutes: v=" };
+        static const char *const START[] = { "gt-where: first=", "gt-cache: ", "gt-buffers: ", "gt-stops: ", "gt-draw: ", "fork-runs: s=", "latency: n ", "card-memory: now at ", "windows-sched: ", "memroutes: v=",
+            "gt-fork: ", "gt-fork2: ", "fork-draws: forks=", "core reserve: " };
         for (k = 0, n = SelfTestNext(12); n > 0; n--) {
             int kind = SelfTestNext(8);
-            if (kind < 3) k += SelfTestWindow(lg + k, SelfTestNext(4000), 40 + SelfTestNext(60), "15.3", SelfTestNext(16));
+            if (kind < 3) k += SelfTestWindow(lg + k, SelfTestNext(4000), 40 + SelfTestNext(60), "15.3", SelfTestNext(32));
             else if (kind == 3) k += sprintf(lg + k, FORK, n);
             else if (kind == 4) k += sprintf(lg + k, CARD, SelfTestNext(2) ? "now" : "tight", n);
-            else if (kind == 5) k += sprintf(lg + k, LAT, n);
-            else k += sprintf(lg + k, "%sC:\\Users\\Name%s", START[SelfTestNext(10)], SelfTestNext(2) ? "\n" : "");
+            else if (kind == 5) k += sprintf(lg + k, SelfTestNext(2) ? LAT : DRAWS, n);
+            else k += sprintf(lg + k, "%sC:\\Users\\Name%s", START[SelfTestNext(14)], SelfTestNext(2) ? "\n" : "");
             for (int cut = SelfTestNext(6) ? 0 : SelfTestNext(200); cut > 0 && k > 0; cut--) lg[--k] = 0;
         }
         lg[k] = 0;
@@ -4137,7 +4158,7 @@ static int SelfTestMeasure(int rounds)
         for (char *l = got, *nl; n > 0 && l; l = nl ? nl + 1 : NULL) {
             nl = strchr(l, '\n'); if (nl) *nl = 0;
             int known = !strncmp(l, "launcher: ", 10);
-            for (int i = 0; i < 10 && !known; i++) if (!strncmp(l, START[i], strlen(START[i]))) for (const char *p = lg; (p = strstr(p, l)) != NULL && !known; p++)
+            for (int i = 0; i < 14 && !known; i++) if (!strncmp(l, START[i], strlen(START[i]))) for (const char *p = lg; (p = strstr(p, l)) != NULL && !known; p++)
                 known = (p == lg || p[-1] == '\n') && (p[strlen(l)] == '\r' || p[strlen(l)] == '\n');
             if (!known) return 9248;
         }
@@ -4778,7 +4799,8 @@ int LaunchSelfTest(void)
             static const char GT[] = "gt-where: first=31.7 wait=4.2 cpu=93 | regs=5.5 tests=2.0 find=6.9 start=4.4 cache=41 record=5.1 events=2.6 fork=1.7 | idle=0.3 card=2.0 "
                 "upload=0.9 join=0.9 cap=0.0 other=0.1 | draws=3884 disp=820 fps=57 looks=2914\r\ngt-stops: stops=212 | regs=8901 stops=12 queue=12/340 card=3.0/77 | vertex=7600 "
                 "stops=3.1 queue=3.1/20 card=0.0/5.5 | shader=52000 stops=197 queue=190/2100 card=60/900 | writes=1640 by-address=1.2 looked=1.9\r\n"
-                "gt-draw: record=9.4 | color missed=12 last8=9.1\r\ngt-cache: cache=38.0 targets=4.1 rest=2.1 | buf=9412/8105 pso=1392/1240\r\ngt-buffers: all=15.3 range=0.4 | map=610 newKiB=120\r\n";
+                "gt-draw: record=9.4 | color missed=12 last8=9.1\r\ngt-cache: cache=38.0 targets=4.1 rest=2.1 | buf=9412/8105 pso=1392/1240\r\ngt-buffers: all=15.3 range=0.4 | map=610 newKiB=120\r\n"
+                "gt-fork: s=30.0 frames=1620 | all=0\r\ngt-fork2: handed=1/16 | both-prepared=0\r\nfork-draws: forks=1 worker-draws=16\r\nfork-runs: s=5.0 frames=2 | end\r\n";
             static const char FREEZE[] = "freeze: no new frame for 12 s (a long loading screen does that, too)\r\nthread-stacks: no new frame\r\n  Thread_Gpu: MasterSemaphore::Wait < "
                 "CommandScheduler::Finish\r\n  Thread_Present: vkQueuePresentKHR\r\n", CRASH[] = "--- Error ---\r\nvkQueueSubmit failed\r\nstack: 0x1 0x2\r\n";
             static char lg[8192]; char want[800], o[800];
