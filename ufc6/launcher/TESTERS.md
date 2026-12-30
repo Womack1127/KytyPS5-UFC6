@@ -1,18 +1,59 @@
 **This is an untested test version.** It passes our automatic checks, but nobody has played the game on this exact version yet. It may crash or run worse than v1.3.6. If you just want to play, stay on v1.3.6.
 
-Download the zip for your card: **UFC6-Kyty-v1.3.7-test6.zip** (NVIDIA) or **UFC6-Kyty-v1.3.7-test6-AMD.zip** (AMD).
+Download the zip for your card: **UFC6-Kyty-v1.3.7-test7.zip** (NVIDIA) or **UFC6-Kyty-v1.3.7-test7-AMD.zip** (AMD).
 
 **How to try it**
 1. Extract it into a new folder. Do not copy it over your normal one.
 2. Copy the `_SaveData` folder from your normal folder into the new one, so your real saves stay safe.
 3. Start `UFC6-Launcher.exe` and play a few fights. The first start builds the shaders again and can stutter.
 
-**From test 2, 3, 4 or 5:** the launcher offers this one when you start it. **From test 1:** please download it yourself.
+**From test 2 to test 6:** the launcher offers this one when you start it. **From test 1:** please download it yourself.
 
 **What this version is for**
-Most of what is new here measures things. The log now says where time, lag and graphics memory go, so that your report tells us what to fix. Nothing in this list was tried in the game, so **your log lines are the test.** "What to paste" below says which lines help.
+Three things. The launcher can send us a report by itself after a game (it asks you first). It speaks five more languages. And it measures more, so that we know which bigger change for more FPS is worth building. Nothing in "New since test 6" was tried in the game or on a real Windows PC, so **your reports are the test.**
 
-**New since test 5**
+**New since test 6**
+- **Reports that send themselves, if you say yes:** at its first start the launcher asks once whether it may send us a report after a game, and shows what is in it. With *Yes* it sends, at most five times a day: the parts of your PC, your launcher settings and cheats, the game version, how the game ended, the start and the end of the log, and the speed measurements. Before that it takes out your Windows user name, your PC's name, your player name and all folder paths, and in the log it keeps only words that the engine itself prints. The reports go to a Google form of this project. With *No* nothing is sent. Settings > Advanced has the switch, and a button that opens the last report that was sent, so you can read exactly what went out. **No Windows PC has sent a real report with this yet.** If that row says "could not be sent", please tell us. We cannot answer these reports, because they do not say who you are; for a problem you want an answer to, click **Report a problem** as before.
+- **Five more languages:** Portuguese (Brazil), Spanish, Russian, Korean and Turkish. The launcher starts in your Windows language if it is one of them; *Launcher language* is the first row under Settings > Display. The translations were made and cross-checked by AI. No native speaker has read them yet, so tell us the page and the text when something reads wrong or does not fit. Reports and logs stay English.
+- **Report a problem carries the measurements:** the GitHub form has a new field, *Measurements*, that the launcher fills in with the measuring lines of your last game. Most of "What to paste" is now one click.
+- **More measuring (test versions only):** next to `gt-where:` there are three new lines every 30 seconds, `gt-cache:`, `gt-buffers:` and `gt-draw:`, and one line at the start, `memroutes:`, that says what your graphics driver offers. They change no picture and cost about half a percent of the speed, by our estimate. See "What to paste", point 2.
+- **Graphics cards with 6 or 8 GB get memory back (test versions only):** when your card is short of room, the engine now frees what it only keeps for later, and tries once more when the card refuses a picture. The `card-memory:` lines say how much (`freed`). Nobody has run this on a real card. If textures look broken, or it stutters more than test 6, put `KYTY_CARD_GIVE_BACK=0` into `launcher-env.txt` and tell us. See "What to paste", point 4.
+
+**Known problems**
+- **Radeon RX 400 and RX 500 cards (RX 580 and the like) are not supported.** The picture only works at *Render* 720p, with thin dark lines across it in fights; at *Render* 1080p it is broken. We could not find the cause and have stopped working on these cards. FSR does not work on them either, so leave *Upscaling / PS5 Pro mode* off.
+- **Stretched shapes or hair spikes for a moment:** not fixed yet. See "What to paste", point 1.
+- **Cheat "Unlock all gear, emotes and taunts":** on one player's game 01.005 the game closed in menus, after fights and on loading screens while this cheat was on. With it off he had no crash. We don't know the cause yet. **If the game closes, turn this cheat off first.**
+- **AMD frame generation:** one player sees strong ghosting. If you see it, tell us where (fighters, crowd or HUD), your card and your screen's refresh rate.
+- **Radeon RX 5000 cards:** no confirmed fix yet. Please send a report with the log.
+- **Output resolution 720p, 900p and 4K** are untested.
+
+**What to paste**
+If you said *Yes* to the reports, or you click **Report a problem** after playing, most of these lines reach us without pasting. Pasting still helps where a point compares two runs. For each point: click **Open log** on the launcher's Home page after playing, search for the word in `this form`, and paste the lines into a [GitHub report](https://github.com/Womack1127/KytyPS5-UFC6/issues) with your graphics card, CPU and game version. To be sure the lines are from a fight, quit **in the middle of a round** (Esc, *Quit game*).
+
+1. **Stretched shapes or hair spikes.** Play with *Multi-thread rendering* on until you see one. Paste the **last three lines** that start with `old-bytes:` and the last line that starts with `compute chain:`. Then make a file `launcher-env.txt` next to `UFC6-Launcher.exe` with these three lines and play again:
+   ```
+   KYTY_FORK_TABLE_CHECK=1
+   KYTY_FORK_VERTEX_CHECK=1
+   KYTY_AHEAD_VERTEX_CHECK=1
+   ```
+   It can be a little slower. **Do the shapes still appear?** Paste the three `old-bytes:` lines of that run too, then delete the file. If the shapes are new for you since test 5 on an NVIDIA card, also try one run with only `KYTY_CHAIN_FLUSH_ORDER=0` in the file and tell us if they go away.
+2. **More FPS (every PC helps; an older PC with six cores and a very fast one help most).** Set the *Frame-rate cap* to *Off*, close other programs, and play at least three fights, 10 to 15 minutes in all, with about a minute in a menu between two fights. If your PC is fast, also choose the lowest resolution, so that the graphics card is not the limit. Then click **Report a problem** (the *Measurements* field has the lines), or let the report go by itself. If you can, play a second session with *Multi-thread rendering* off and send that one, too. To paste by hand: all lines that start with `gt-where:`, `gt-cache:`, `gt-buffers:`, `gt-draw:` and `gt-stops:`, in the order they have in the log, and the lines `memroutes:`, `portability:`, `core reserve:` and one `fork-draws:`.
+3. **Controller lag.** Play a minute of a fight. Paste the **last three pairs** of `latency:` and `latency-order:` lines. In a fight, `draws` in the first line is in the thousands; if it is far lower, the line is from a menu. Tell us what these are set to: *Frame-rate cap*, *Low latency*, *Faster controller reading*, *Faster screen copy*, *Frame generation*, *VSync / Present mode*. To compare two settings, do this once with each and change nothing else.
+   - The number estimates the time from the game's reading of the controller until the picture is handed to Windows. It can be about one frame too low or too high, so use it to compare two settings on your own PC, not as the game's true lag. The second line helps us find out how good it is, so please always send both.
+   - Not in the number: your controller's and your screen's own delay, pictures waiting in Windows' queue (*Fifo*), and what *Faster screen copy* gains. Please do not turn that option off because of the number.
+   - Do not compare a line that has `fg` in it (frame generation) with one without.
+   - `KYTY_LATENCY_OVERLAY=1` in `launcher-env.txt` also shows the estimate in the overlay. `KYTY_LATENCY=0` turns all of it off.
+4. **Graphics cards with 6 or 8 GB.** Play two or three fights. Paste the **last three lines** that start with `card-memory:`, with your settings for resolution, upscaling and frame generation. They say, in MiB, what we keep of the game's pictures and buffers (we only throw things out when room gets short, so this is more than the game needs) and what our engine adds. `tight` means the card is short of room, `freed` says how much unused memory of ours we gave back to your card, and a line with `rescued` says that a picture only found room after that. If the game closed because memory was full, click **Report a problem** right after it; the form then has such a line in it already.
+5. **Stutter.** Click **Report a problem** right after a fight that stuttered. The form says how many long frames there were and shows the three longest ones in play, with what they waited for. Loading screens are counted, but not shown.
+6. **Upscaler without PS5 Pro mode.** Play the same fight twice with the same settings, once with the option on and once off, *Frame generation* off. From both logs paste the line that starts with `Upscaler without PS5 Pro mode:` and the lines that start with `PSSR2:`, `DLSS` and `FSR`, with the FPS and *Render > output* from the overlay (F2). If it crashes, send **Report a problem** first, then try once more with *Optimized shaders* off.
+7. **Windows power saving.** Paste the one line that starts with `windows-sched:`. If you want to help more: play the same fight once as it is and once with `KYTY_WIN_POWER=0` in `launcher-env.txt`, best on a laptop on battery or with another window in front, and send the `latency:` lines of both.
+8. **G-Sync or FreeSync screen on an NVIDIA card.** With the screen's own refresh-rate display on: does the rate follow the game's FPS with *Mailbox*? And with *Fifo*? Which one looks smoother?
+
+**The report that helps most after a crash**
+1. Click **Report a problem** right after the crash. The form names what failed, and for a lost graphics card what the card was given.
+2. If you can spare another crash: press PLAY. The launcher asks *"Start this one as a crash report run?"* Choose **Yes**. That run is slower and has Multi-thread rendering off; your settings stay as they are. Make the crash happen again and report once more.
+
+**New since v1.3.6 (already in test 6)**
 - **Stretched shapes and hair spikes (not fixed yet, but now measured):** some players see huge triangles for a frame, or hair pulled into a long spike. We found two things that could cause it. One is closed on NVIDIA cards (the order of two steps of the frame). For the other, every log now counts how often it happens on your PC, and three switches try the fix. See "What to paste", point 1. **If you see these shapes, that paste is the most useful thing you can send.**
 - **A full graphics card says so:** when the card's memory is full, the game now ends with that reason, and the launcher tells you what to turn down. Before, it closed with "failed to create image" and nothing else.
 - **Graphics memory in the log:** every 30 seconds a `card-memory:` line says what is on your card and how much of it our engine adds. For 6 and 8 GB cards, see "What to paste", point 4.
@@ -26,42 +67,6 @@ Most of what is new here measures things. The log now says where time, lag and g
 - **The report names the right graphics card:** on PCs with two cards, the form listed the first one Windows has. On laptops that was the built-in chip.
 - **Draw count in the overlay:** with *Multi-thread rendering* on it was too high, because thrown-away draws were counted twice. It now reads lower. Nothing got slower.
 - **Where the main graphics thread's time goes (test versions only):** two lines every 30 seconds, `gt-where:` and `gt-stops:`. They decide whether a bigger change for more FPS is worth building. See "What to paste", point 2.
-
-**Known problems**
-- **Radeon RX 400 and RX 500 cards (RX 580 and the like): thin dark lines across the picture in fights.** Several players have this on test 5, and this version does not fix it. We do not know the cause yet and are testing with one of them (report #43). If you have such a card: does v1.3.6 show a clean picture for you? Please tell us. FSR does not work on these cards, so leave *Upscaling / PS5 Pro mode* off; with it on you get PS5 Pro mode without an upscaler, which is much slower.
-- **Stretched shapes for a moment:** see the first point of "New since test 5".
-- **Cheat "Unlock all gear, emotes and taunts":** on one player's game 01.005 the game closed in menus, after fights and on loading screens while this cheat was on. With it off he had no crash. We don't know the cause yet. **If the game closes, turn this cheat off first.**
-- **AMD frame generation:** one player sees strong ghosting. If you see it, tell us where (fighters, crowd or HUD), your card and your screen's refresh rate.
-- **Radeon RX 5000 cards:** no confirmed fix yet. Please send a report with the log.
-- **Output resolution 720p, 900p and 4K** are untested.
-
-**What to paste**
-For each point: click **Open log** on the launcher's Home page after playing, search for the word in `this form`, and paste the lines into a [GitHub report](https://github.com/Womack1127/KytyPS5-UFC6/issues) with your graphics card, CPU and game version. To be sure the lines are from a fight, quit **in the middle of a round** (Esc, *Quit game*).
-
-1. **Stretched shapes or hair spikes.** Play with *Multi-thread rendering* on until you see one. Paste the **last three lines** that start with `old-bytes:` and the last line that starts with `compute chain:`. Then make a file `launcher-env.txt` next to `UFC6-Launcher.exe` with these three lines and play again:
-   ```
-   KYTY_FORK_TABLE_CHECK=1
-   KYTY_FORK_VERTEX_CHECK=1
-   KYTY_AHEAD_VERTEX_CHECK=1
-   ```
-   It can be a little slower. **Do the shapes still appear?** Paste the three `old-bytes:` lines of that run too, then delete the file. If the shapes are new for you since test 5 on an NVIDIA card, also try one run with only `KYTY_CHAIN_FLUSH_ORDER=0` in the file and tell us if they go away.
-2. **More FPS (every PC helps, 6-core CPUs most).** Turn *Multi-thread rendering* on, set the *Frame-rate cap* to *Off*, close other programs, and play one whole fight of at least two minutes. Paste the last three lines of each: `gt-where:`, `gt-stops:`, `fork-draws: forks=`, `fork-runs:`, and the one line with `core reserve:`.
-3. **Controller lag.** Play a minute of a fight. Paste the **last three pairs** of `latency:` and `latency-order:` lines. In a fight, `draws` in the first line is in the thousands; if it is far lower, the line is from a menu. Tell us what these are set to: *Frame-rate cap*, *Low latency*, *Faster controller reading*, *Faster screen copy*, *Frame generation*, *VSync / Present mode*. To compare two settings, do this once with each and change nothing else.
-   - The number estimates the time from the game's reading of the controller until the picture is handed to Windows. It can be about one frame too low or too high, so use it to compare two settings on your own PC, not as the game's true lag. The second line helps us find out how good it is, so please always send both.
-   - Not in the number: your controller's and your screen's own delay, pictures waiting in Windows' queue (*Fifo*), and what *Faster screen copy* gains. Please do not turn that option off because of the number.
-   - Do not compare a line that has `fg` in it (frame generation) with one without.
-   - `KYTY_LATENCY_OVERLAY=1` in `launcher-env.txt` also shows the estimate in the overlay. `KYTY_LATENCY=0` turns all of it off.
-4. **Graphics cards with 6 or 8 GB.** Play two or three fights. Paste the **last three lines** that start with `card-memory:`, with your settings for resolution, upscaling and frame generation. They say, in MiB, what we keep of the game's pictures and buffers (we only throw things out when room gets short, so this is more than the game needs) and what our engine adds. `tight` means the card is short of room. If the game closed because memory was full, click **Report a problem** right after it; the form then has such a line in it already.
-5. **Stutter.** Click **Report a problem** right after a fight that stuttered. The form says how many long frames there were and shows the three longest ones in play, with what they waited for. Loading screens are counted, but not shown.
-6. **Upscaler without PS5 Pro mode.** Play the same fight twice with the same settings, once with the option on and once off, *Frame generation* off. From both logs paste the line that starts with `Upscaler without PS5 Pro mode:` and the lines that start with `PSSR2:`, `DLSS` and `FSR`, with the FPS and *Render > output* from the overlay (F2). If it crashes, send **Report a problem** first, then try once more with *Optimized shaders* off.
-7. **Windows power saving.** Paste the one line that starts with `windows-sched:`. If you want to help more: play the same fight once as it is and once with `KYTY_WIN_POWER=0` in `launcher-env.txt`, best on a laptop on battery or with another window in front, and send the `latency:` lines of both.
-8. **G-Sync or FreeSync screen on an NVIDIA card.** With the screen's own refresh-rate display on: does the rate follow the game's FPS with *Mailbox*? And with *Fifo*? Which one looks smoother?
-
-**The report that helps most after a crash**
-1. Click **Report a problem** right after the crash. The form names what failed, and for a lost graphics card what the card was given.
-2. If you can spare another crash: press PLAY. The launcher asks *"Start this one as a crash report run?"* Choose **Yes**. That run is slower and has Multi-thread rendering off; your settings stay as they are. Make the crash happen again and report once more.
-
-**New since v1.3.6 (already in test 5)**
 - **The game closed while starting with Low latency on:** *Low latency* started NVIDIA Reflex, and we found a fault in how the engine set Reflex up. Low latency now leaves Reflex out: it keeps the limit of 2 frames ahead, plus AMD Anti-Lag on AMD cards. To test Reflex with the corrected setup, put `KYTY_REFLEX=1` into `launcher-env.txt`. Nobody has tried that on an NVIDIA card yet.
 - **Radeon RX 580, one diagonal line:** the full picture is back in menus. Fights show thin lines, see Known problems.
 - **Multi-thread rendering:** crashes right after fights and on loading screens (test 1 to 3) are closed; freezes where two drawing threads waited for each other are closed; draws no longer run twice when a thread stops early; three locks per draw are gone from the main graphics thread. If something looks wrong that was fine in test 4, put `KYTY_LOCKED_HOT_PATH=1` into `launcher-env.txt` and tell us.
@@ -100,7 +105,8 @@ For each point: click **Open log** on the launcher's Home page after playing, se
 
 **How to report**
 1. Click **Report a problem** in the launcher right after it happens. It opens a report on GitHub (you need a free account) and makes a zip.
-2. The form fills in the end of the log by itself. Please also paste the lines from "What to paste" as text. Right now we can only read text and pictures, not attached zip or log files; you can still attach the zip for later.
+2. The form fills in the end of the log and the measurements by itself. Please also paste the lines from "What to paste" as text where a point asks for two runs. Right now we can only read text and pictures, not attached zip or log files; you can still attach the zip for later.
 3. Pictures and photos help: drag them into the report and wait until the upload has finished before you post.
+4. The reports that the launcher sends by itself help us see what happens on many PCs, but they have no name on them and we cannot ask back. For anything you want fixed, please also report it as above.
 
 Please report on [GitHub](https://github.com/Womack1127/KytyPS5-UFC6/issues), not only on Discord, so that nothing gets lost. To talk about it: [Dynasty Team Discord](https://discord.gg/dynasty-team-1471891718155669779).
