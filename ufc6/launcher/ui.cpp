@@ -3194,17 +3194,29 @@ static void AutoForPc(void)
     RefreshPaths();
 }
 
+/* The question in front of a report, for a launcher of this version. It comes before the log is read, so it has to be true for every log. */
+static void ReportAskText(const wchar_t *version, wchar_t *out, int cap)
+{
+    const int tester = LaunchVerTest(version) != NULL;
+    _snwprintf(out, cap, L"%s%s%s",
+        tester ? Tr(L"This is a test version: if your last game wrote speed measurements, they are in the report, too.") : L"", tester ? L"\n\n" : L"",
+        Tr(L"This saves a zip in the _Reports folder with:\n"
+        L"  - your PC: Windows version, CPU, RAM, graphics card and driver, screen\n"
+        L"  - your launcher settings and folders\n"
+        L"  - the log of your last game\n\n"
+        L"Your Windows user name, PC name and player name are taken out.\n\n"
+        L"Then the GitHub issue page opens in your browser: say what happened and drag the zip into it. "
+        L"(A free GitHub account is needed to post.)\n\nMake the report?"));
+    out[cap - 1] = 0;
+}
+
 static void MakeReport(int ask)
 {
-    if (ask && Say(g_wnd,
-            Tr(L"This saves a zip in the _Reports folder with:\n"
-            L"  - your PC: Windows version, CPU, RAM, graphics card and driver, screen\n"
-            L"  - your launcher settings and folders\n"
-            L"  - the log of your last game\n\n"
-            L"Your Windows user name, PC name and player name are taken out.\n\n"
-            L"Then the GitHub issue page opens in your browser: say what happened and drag the zip into it. "
-            L"(A free GitHub account is needed to post.)\n\nMake the report?"),
-            Tr(L"Report a problem"), MB_YESNO | MB_ICONINFORMATION) != IDYES) return;
+    if (ask) {
+        static wchar_t text[4096];
+        ReportAskText(BRAND_VERSION, text, 4096);
+        if (Say(g_wnd, text, Tr(L"Report a problem"), MB_YESNO | MB_ICONINFORMATION) != IDYES) return;
+    }
     static wchar_t extra[2048];   /* goes into the report: English in every language, so no Tr() here */
     int k = _snwprintf(extra, 2048, L"Launcher: %s (%s)\r\nCheats on: ", APP_VER, APP_BUILD), any = 0;
     for (int c = 0; c < NCHEATS && k > 0 && k < 1900; c++)
@@ -3784,6 +3796,7 @@ static int OneReport(const wchar_t *root, int n, char **report, char **address)
     _snwprintf(dir, MAX_PATH, L"%s%c", root, L'a' + n); dir[MAX_PATH - 1] = 0;
     CreateDirectoryW(dir, NULL);
     TourStart(); lstrcpynW(g_cfg.runDir, dir, MAX_PATH);
+    wcscpy(g_cfg.userName, L"Zqxvy");                                    /* no report may have it */
     MakeReport(0);
     *report = *address = NULL;
     _snwprintf(p, MAX_PATH, L"%s\\_Reports\\_issue_url.txt", dir); p[MAX_PATH - 1] = 0;
@@ -3807,37 +3820,63 @@ static int OneReport(const wchar_t *root, int n, char **report, char **address)
     return *report && *address && strstr(*report, "SETTINGS") && strstr(*address, "&settings=") && strstr(*address, "&error=");
 }
 /* 9225 = a report or the address of the GitHub form is not letter for letter the English one (the line is in
-   %TEMP%\ufc6-lang-selftest.txt), 9226 = after a report the launcher stays English, 9227 = no report could be written. */
+   %TEMP%\ufc6-lang-selftest.txt), 9226 = after a report the launcher stays English, 9227 = no report could be written. Three
+   rounds: a test version whose last game wrote measuring lines, a release and that game, a test version and a game without such
+   lines. 9218 = the first report has them not, or one of the others has them; 9219 = without them the reports of a release and
+   of a test version are not the same; 9217 = the player's name is in one; 9216 = the question in front of a report is wrong. */
 static int ReportScreenTest(void)
 {
     wchar_t tmp[MAX_PATH], root[MAX_PATH], log[MAX_PATH], p[MAX_PATH];
-    char *en[2] = { NULL, NULL }, *now[2]; int bad = 0;
+    static const char LINES[] = "memroutes: v=1 sparse=1/1 spq=1 spspace=1048576MiB\n"
+        "gt-where: first=21.9 wait=18.8 cpu=89 | regs=8.1 | idle=9.0 card=0.7 cap=0.0 other=1.8 | draws=1816 disp=322 fps=54 looks=2670\n"
+        "gt-cache: cache=38.0 buffers=15.3 | buf=9412/8105 pso=1392/1240\n"
+        "gt-buffers: all=15.3 range=0.4 miss=0.8 make=0.1 slow=3.4 written=2.0 vi=0.6 | map=610 dead=2.0 back=40 new=178 newKiB=120\nlatency: n 222, out 0, Zqxvy 1\n"
+        "windows-sched: power saving off: asked speed+timers, Windows said yes, now: speed+timers; priority: asked above normal, Windows said yes, now: above normal\nwindows-sched: Zqxvy\n";
+    static const char FIELD[] = "&measure=gt-where%3A%20first%3D21.9%20wait%3D18.8%20cpu%3D89%20%7C%20regs%3D8.1%20%7C%20idle%3D9.0%20card%3D0.7%20cap%3D0.0%20other%3D1.8%20%7C%20draws%3D1816%20disp%3D322%20fps%3D54%20looks%3D2670%0A"
+        "gt-cache%3A%20cache%3D38.0%20buffers%3D15.3%20%7C%20buf%3D9412%2F8105%20pso%3D1392%2F1240%0Agt-buffers%3A%20all%3D15.3%20", LEFT[] = "%0Alauncher%3A%20no%20room%20here%20for%20";
+    char *en[2] = { NULL, NULL }, *now[2], *kept[2] = { NULL, NULL }; int bad = 0;
     GetTempPathW(MAX_PATH, tmp); _snwprintf(root, MAX_PATH - 1, L"%s_ufc6-report-%lu-%lu-", tmp, GetCurrentProcessId(), GetTickCount()); root[MAX_PATH - 2] = 0;
     _snwprintf(p, MAX_PATH, L"%slog", root); p[MAX_PATH - 1] = 0; CreateDirectoryW(p, NULL);
     _snwprintf(log, MAX_PATH, L"%slog\\play.log", root); log[MAX_PATH - 1] = 0;
-    FILE *f = _wfopen(log, L"wb");
-    if (f) { fputs("hitch: frame 900 took 90 ms: draws=4100 mostly: x\nGame cheat skipped: No crowd 1 (x)\n--- Error ---\nvkQueueSubmit returned vk::Result::eErrorDeviceLost\n", f); fclose(f); }
-    LaunchReportTest(log);
-    UiLangSet(UILANG_EN);
-    if (!OneReport(root, 0, &en[0], &en[1])) bad = 9227;
-    for (int l = 0; l < UiLangCount() && !bad; l++) {   /* the test language, then every real one */
-        UiLangSet(l ? l : UILANG_TEST);
-        if (!OneReport(root, l + 1, &now[0], &now[1])) bad = 9227;
-        for (int k = 0; k < 2 && !bad; k++) {
-            const char *a = en[k], *b = now[k]; int at = 0;
-            while (a[at] && a[at] == b[at]) at++;
-            if (a[at] == b[at]) continue;
-            bad = 9225;
-            while (at && a[at - 1] != '\n' && a[at - 1] != '&') at--;
-            _snwprintf(p, MAX_PATH, L"%sufc6-lang-selftest.txt", tmp); p[MAX_PATH - 1] = 0;
-            f = _wfopen(p, L"wb");
-            if (f) { fprintf(f, "%s, language %S\r\nEnglish: %.300s\r\nhere:    %.300s\r\n", k ? "address of the form" : "report.txt", UiLangCode(UiLangGet()), a + at, b + at); fclose(f); }
+    FILE *f = NULL;
+    for (int round = 0; round < 3 && !bad; round++) {
+        f = _wfopen(log, L"wb");
+        if (f) { fprintf(f, "hitch: frame 900 took 90 ms: draws=4100 mostly: x\nGame cheat skipped: No crowd 1 (x)\n%s--- Error ---\nvkQueueSubmit returned vk::Result::eErrorDeviceLost\n", round == 2 ? "" : LINES); fclose(f); }
+        LaunchReportTest(log, round == 1 ? L"v1.4" : L"v1.4-test1");
+        UiLangSet(UILANG_EN);
+        if (!OneReport(root, 0, &en[0], &en[1])) bad = 9227;
+        else if (round == 0 ? !strstr(en[1], FIELD) || !strstr(en[1], LEFT) || !strstr(en[0], "latency: n 222, out 0, <player> 1\r\nwindows-sched: <player>\r\n") || !strstr(en[0], "\r\nMEASUREMENTS") || !strstr(en[0], "\r\ngt-where: first=21.9")
+                            : strstr(en[1], "&measure=") || strstr(en[0], "MEASUREMENTS") || strstr(en[0], "gt-where")) bad = 9218;
+        if (!bad && (strstr(en[0], "Zqxvy") || strstr(en[1], "Zqxvy"))) bad = 9217;
+        for (int l = 0; l < UiLangCount() && !bad && round < 2; l++) {   /* the test language, then every real one */
+            UiLangSet(l ? l : UILANG_TEST);
+            if (!OneReport(root, l + 1, &now[0], &now[1])) bad = 9227;
+            for (int k = 0; k < 2 && !bad; k++) {
+                const char *a = en[k], *b = now[k]; int at = 0;
+                while (a[at] && a[at] == b[at]) at++;
+                if (a[at] == b[at]) continue;
+                bad = 9225;
+                while (at && a[at - 1] != '\n' && a[at - 1] != '&') at--;
+                _snwprintf(p, MAX_PATH, L"%sufc6-lang-selftest.txt", tmp); p[MAX_PATH - 1] = 0;
+                f = _wfopen(p, L"wb");
+                if (f) { fprintf(f, "%s, language %S\r\nEnglish: %.300s\r\nhere:    %.300s\r\n", k ? "address of the form" : "report.txt", UiLangCode(UiLangGet()), a + at, b + at); fclose(f); }
+            }
+            free(now[0]); free(now[1]);
+            if (!bad && !l && (!wcschr(Tr(L"Settings"), 0xAB) || !wcschr(g_launchMsg, 0xAB))) bad = 9226;
         }
-        free(now[0]); free(now[1]);
-        if (!bad && !l && (!wcschr(Tr(L"Settings"), 0xAB) || !wcschr(g_launchMsg, 0xAB))) bad = 9226;
+        if (round == 1) { kept[0] = en[0]; kept[1] = en[1]; }
+        else {
+            if (round == 2 && !bad && strcmp(kept[0], en[0])) bad = 9219;
+            free(en[0]); free(en[1]);
+        }
+        en[0] = en[1] = NULL;
     }
-    free(en[0]); free(en[1]);
-    LaunchReportTest(NULL);
+    free(kept[0]); free(kept[1]);
+    {   static wchar_t ask[2][4096];                                      /* the question before it: in a release it is the text alone */
+        UiLangSet(UILANG_EN); ReportAskText(L"v1.4-test1", ask[0], 4096); ReportAskText(L"v1.4", ask[1], 4096);
+        if (!bad && (wcsncmp(ask[0], L"This is a test version: ", 24) || wcsncmp(ask[1], L"This saves a zip ", 17) || !wcsstr(ask[0], ask[1]))) bad = 9216;
+    }
+    LaunchReportTest(NULL, NULL);
     DeleteFileW(log);
     _snwprintf(p, MAX_PATH, L"%slog", root); p[MAX_PATH - 1] = 0; RemoveDirectoryW(p);
     TourStart();
@@ -3877,7 +3916,7 @@ static int KoreanLinesTest(void)
 /* The screen's part of the self-test. 0 = passed; 9220 = a text on screen or in a message box did not come through Tr()
    (in the test language it is still plain English; %TEMP%\ufc6-lang-selftest.txt names it), 9221 = a language's letters
    do not arrive on screen as they are in its file, 9222 = the name of a move is put together wrongly, 9223 = English is not
-   the English of the source, 9224 to 9227 = the report (ReportScreenTest), 9228 = WriteUtf8 loses
+   the English of the source, 9216 to 9219, 9224 to 9227 = the report (ReportScreenTest), 9228 = WriteUtf8 loses
    text, 9229 = "Auto for my PC" lists other changes than in English, 9230 = Korean
    lines end in the middle of a word. */
 static int UiLangScreenTest(void)

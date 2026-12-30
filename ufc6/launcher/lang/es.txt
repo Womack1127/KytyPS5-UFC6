@@ -1455,6 +1455,11 @@ en: Auto for my PC
 to: Auto para mi PC
 
 # at: Message box: Report a problem
+# note: Only in test versions, the first sentence of the box, an empty line behind it. The measurements are numbers from the log: how fast the game ran and what it waited for. The box comes before anybody looks whether there are any, so keep the "if"
+en: This is a test version: if your last game wrote speed measurements, they are in the report, too.
+to: Esta es una versión de prueba: si tu última partida guardó mediciones de velocidad, también van en el reporte.
+
+# at: Message box: Report a problem
 en: This saves a zip in the _Reports folder with:\n  - your PC: Windows version, CPU, RAM, graphics card and driver, screen\n  - your launcher settings and folders\n  - the log of your last game\n\nYour Windows user name, PC name and player name are taken out.\n\nThen the GitHub issue page opens in your browser: say what happened and drag the zip into it. (A free GitHub account is needed to post.)\n\nMake the report?
 to: Esto guarda un zip en la carpeta _Reports con:\n  - tu PC: versión de Windows, CPU, RAM, tarjeta gráfica y driver, pantalla\n  - los ajustes y las carpetas de tu launcher\n  - el registro de tu última partida\n\nSe quitan tu nombre de usuario de Windows, el nombre de tu PC y el nombre del jugador.\n\nLuego se abre en tu navegador la página de reportes de GitHub: cuenta qué pasó y arrastra el zip a ella. (Para publicar hace falta una cuenta gratuita de GitHub.)\n\n¿Crear el reporte?
 

@@ -1455,6 +1455,11 @@ en: Auto for my PC
 to: 내 PC에 맞게 자동 설정
 
 # at: Message box: Report a problem
+# note: Only in test versions, the first sentence of the box, an empty line behind it. The measurements are numbers from the log: how fast the game ran and what it waited for. The box comes before anybody looks whether there are any, so keep the "if"
+en: This is a test version: if your last game wrote speed measurements, they are in the report, too.
+to: 테스트 버전입니다. 마지막 플레이에서 속도 측정값이 기록되었다면 보고서에 함께 담깁니다.
+
+# at: Message box: Report a problem
 en: This saves a zip in the _Reports folder with:\n  - your PC: Windows version, CPU, RAM, graphics card and driver, screen\n  - your launcher settings and folders\n  - the log of your last game\n\nYour Windows user name, PC name and player name are taken out.\n\nThen the GitHub issue page opens in your browser: say what happened and drag the zip into it. (A free GitHub account is needed to post.)\n\nMake the report?
 to: _Reports 폴더에 다음 내용이 담긴 zip 파일을 저장합니다.\n  - PC 정보: Windows 버전, CPU, RAM, 그래픽 카드와 드라이버, 화면\n  - 런처 설정과 폴더\n  - 마지막 플레이의 로그\n\nWindows 사용자 이름, PC 이름, 플레이어 이름은 제거됩니다.\n\n그런 다음 브라우저에 GitHub 이슈 페이지가 열립니다. 무슨 일이 있었는지 쓰고 zip 파일을 끌어다 놓으세요. (등록하려면 무료 GitHub 계정이 필요합니다.)\n\n보고서를 만드시겠습니까?
 
