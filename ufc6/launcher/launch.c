@@ -2054,18 +2054,20 @@ static const struct { const char *start, *name; int kind; const char *last; } ME
     { "launcher: card-memory", "card-memory count", MK_COUNT,  NULL },
     { "card-memory: now at ",  "card-memory",       MK_NEWEST, NULL },
     { "latency: n ",           "latency",           MK_NEWEST, NULL },
-    { "gt-fork2:",             "gt-fork2",          MK_WINDOW, "both-prepared" },   /* these two only with Multi-thread rendering */
-    { "gt-fork:",              "gt-fork",           MK_WINDOW, "all" },
     { "gt-stops:",             "gt-stops",          MK_WINDOW, "looked" },
     { "gt-draw:",              "gt-draw",           MK_WINDOW, NULL },
     { "windows-sched: ",       "windows-sched",     MK_NEWEST, NULL },
     { "fork-runs: s=",         "fork-runs",         MK_BEFORE, "| end" },
-    { "fork-draws: forks=",    "fork-draws",        MK_BEFORE, "" },
-    { "core reserve: ",        "core reserve",      MK_NEWEST, NULL },
     { "draw-template: ",       "draw-template",     MK_PERCENT, NULL },   /* only with the switches of tries.inc */
     { "descriptor-buffer: ",   "descriptor-buffer", MK_PERCENT, NULL },
+    /* From here on (MW_EXTRA): for report.txt and the report that goes by itself. They are in the link when all others are, too; when they
+       are not, no word says so: that word took room from a line that was in the link before there were these rows. */
+    { "core reserve: ",        "core reserve",      MK_NEWEST, NULL },
+    { "fork-draws: forks=",    "fork-draws",        MK_BEFORE, "" },
+    { "gt-fork2:",             "gt-fork2",          MK_WINDOW, "both-prepared" },   /* these two only with Multi-thread rendering */
+    { "gt-fork:",              "gt-fork",           MK_WINDOW, "all" },
 };
-enum { NML = sizeof MEASURES / sizeof MEASURES[0] };
+enum { NML = sizeof MEASURES / sizeof MEASURES[0], MW_EXTRA = NML - 4 };
 
 /* A line of the play log that says nothing about why the game ended: empty, one of the two fixed lines, the counts
    behind a "hitch:" line (the long frames have a field of their own in the form, see LaunchWorstHitches), or one of the
@@ -2073,8 +2075,7 @@ enum { NML = sizeof MEASURES / sizeof MEASURES[0] };
    those of MEASURES come every 30 seconds, see EnvGtWhere, and have a field of their own). */
 static int LogLineIdle(const char *l, int n)
 {
-    static const char *const DROP[] = { "Please send this report", "--- Build ---", "hitch-detail: ", "latency: ", "latency-order: ", "card-memory: ",
-        "fork-runs: s=", "fork-draws: forks=" };   /* (not "fork-draws: the second drawing thread does not come back") */
+    static const char *const DROP[] = { "Please send this report", "--- Build ---", "hitch-detail: ", "latency: ", "latency-order: ", "card-memory: " };
     int blank = 1;
     for (int i = 0; i < n && blank; i++) blank = isspace((unsigned char)l[i]) != 0;
     if (blank) return 1;
@@ -2415,7 +2416,7 @@ static int MeasureRefused(const char *const l[NML], const int n[NML], const int 
     if (cpu >= 0 && cpu < 0.85 * (100 - w[1])) return MR_CORE;            /* the thread had no core for much of its work */
     return w[2] + w[3] + w[4] >= 20 ? MR_LIMIT : -1;                     /* something else was slower than this thread */
 }
-/* Finds the lines in a play log of `size` bytes. They point into the log and into m. Returns how many there are. */
+/* Finds the lines in a play log of `size` bytes. They point into the log and into m. Returns how many there are, without those from MW_EXTRA on. */
 static int MeasureFind(const char *log, size_t size, Measure *m)
 {
     const char *end = log + size, *fork[NML] = { NULL };
@@ -2480,7 +2481,7 @@ static int MeasureFind(const char *log, size_t size, Measure *m)
             m->l[i] = m->cards;
         }
     }
-    for (int i = 0; i < NML; i++) lines += m->l[i] != NULL;
+    for (int i = 0; i < MW_EXTRA; i++) lines += m->l[i] != NULL;         /* the extra rows alone are no reason for a field */
     return lines;
 }
 /* The text of the form: the first `most` kinds of line, and which ones are left out (names = 0: only how many). The launcher's
@@ -2497,7 +2498,7 @@ static int MeasureText(const Measure *m, int most, int names, char out[MTEXT])
         k += sprintf(out + k, "), these are the heaviest\n");
     }
     for (int i = 0; i < most; i++) if (m->l[i]) { memcpy(out + k, m->l[i], (size_t)m->n[i]); k += m->n[i]; out[k++] = '\n'; }
-    for (int i = most; i < NML; i++) if (m->l[i] && ++left && names) k += sprintf(out + k, "%s%s", left > 1 ? ", " : "launcher: no room here for ", MEASURES[i].name);
+    for (int i = most; i < MW_EXTRA; i++) if (m->l[i] && ++left && names) k += sprintf(out + k, "%s%s", left > 1 ? ", " : "launcher: no room here for ", MEASURES[i].name);
     if (left) k += names ? sprintf(out + k, " (see report.txt)") : sprintf(out + k, "launcher: %d more in report.txt", left);
     else if (k) k--;
     out[k] = 0;
@@ -3887,12 +3888,12 @@ static int SelfTestWindow(char *out, int draws, int cpu, const char *all, int pa
     if (parts & 8) k += sprintf(out + k, "gt-draw: record=9.4 bind=6.1 cmds=3.3 | refused none=12 regs=130 | color missed=%d last8=120 stale=3.0\r\n", draws);
     if (parts & 4) k += sprintf(out + k, "gt-stops: stops=9.1 | regs=3751 stops=0.0 queue=0.0/108 card=0.0/24 | vertex=%d stops=0.0 queue=0.0/6.0 card=0.0/0.0 | shader=12k stops=9.1 queue=9.1/304 card=0.0/0.0 "
                                  "| writes=233 by-address=0.0 looked=0.26\r\n", draws);
-    if (parts & 16) k += sprintf(out + k, "gt-fork: s=30.0 frames=1620 draws=%d workers=2 given=981200 | now=1210400/1236800 third=1613800/1649000 quarter=1815600/1855100 fifth=1936600/1978800 | short=1402233/310876 "
+    if (parts & 16) k += sprintf(out + k, "gt-fork: s=30.0 frames=1620 draws=%d workers=2 off=0 given=981200 | now=1210400/1236800 third=1613800/1649000 quarter=1815600/1855100 fifth=1936600/1978800 | short=1402233/310876 "
                                  "label=294612/338916 flush=88123/40210 compute=0/0 other-draws=150342/9120 wait=12/0 write=310/88 buffer=1866/240 state=0/0 rest=1866 | sync=402310 sync-compute=402310 all=431200\r\n"
                                  "gt-fork2: handed=19236/981200 kept=15300/741100 | dropped=3711/190000 drop-not-started=2473/126700 drop-look-up=324/16500 drop-prune=360/18000 drop-submit=14/800 drop-command=540/28000 "
-                                 "| runs-short=3100/900 late-short=700/14000 runs-middle=6200/1300 late-middle=880/42000 runs-long=9936/1511 late-long=893/70700 | again=94000/83600 again-times=3300/3100 redone=91000 "
+                                 "| runs-short=3100/900 late-short=700/14000 runs-middle=6200/1300 late-middle=880/42000 runs-long=9936/1511 late-long=893/70700 | again=94000/83600 again-times=3300/3100 again-held=12/240 redone=91000/88000 "
                                  "no-first=310 no-second=1903 no-both=260 ready=47000 | stopped=1301/50100 stop-program=81/2100 stop-texel=1000/40000 stop-texel-start=220/8000 "
-                                 "| began=4.1/61 began-second=9.0/88 first=38/112 first-second=71/160 cost-ns=6120/3410 | join-ms=2560/540 guard-ms=33 last=2900/9100 "
+                                 "| never-began=570/2163 began=4.1/61 began-second=9.0/88 first=38/112 first-second=71/160 cost-ns=6120/3410 | join-ms=2560/540 guard-ms=33 last=2900/9100 "
                                  "| work-ms=4535 replay-ms=512/804 ahead-ms=390 replayed=12100400/16000000 copyKiB=640000 both-prepared=88000\r\n", draws * 1620);
     return k;
 }
@@ -3962,21 +3963,20 @@ static int SelfTestMeasure(int rounds)
     SelfTestWindow(text, 1890, 89, "15.3", 31);
     n = SelfTestTake(want, text, "gt-where: "); n += SelfTestTake(want + n, text, "gt-cache: "); n += SelfTestTake(want + n, text, "gt-buffers: "); n += SelfTestTake(want + n, HEAD, "memroutes: ");
     n += sprintf(want + n, "launcher: card-memory lines in this run: 2 tight, 1 failed\n");
-    n += SelfTestTake(want + n, strstr(lg, "now at 120s") - 13, "card-memory: "); n += SelfTestTake(want + n, lg, "latency: n 3,"); n += SelfTestTake(want + n, text, "gt-fork2: ");
-    n += SelfTestTake(want + n, text, "gt-fork: "); n += SelfTestTake(want + n, text, "gt-stops: ");
+    n += SelfTestTake(want + n, strstr(lg, "now at 120s") - 13, "card-memory: "); n += SelfTestTake(want + n, lg, "latency: n 3,"); n += SelfTestTake(want + n, text, "gt-stops: ");
     n += SelfTestTake(want + n, text, "gt-draw: "); n += SelfTestTake(want + n, HEAD, "windows-sched: "); n += SelfTestTake(want + n, lg, "fork-runs: s=5.0 frames=3 ");
-    n += SelfTestTake(want + n, lg, "fork-draws: forks=3 "); n += SelfTestTake(want + n, CORE, "core reserve: ");
+    n += SelfTestTake(want + n, CORE, "core reserve: "); n += SelfTestTake(want + n, lg, "fork-draws: forks=3 "); n += SelfTestTake(want + n, text, "gt-fork2: "); n += SelfTestTake(want + n, text, "gt-fork: ");
     want[n - 1] = 0;
-    if (SelfTestFind(lg, &m) != NML - 2 || m.none) return 9240;           /* all kinds but the two of a speed-up in testing (tries_test.inc) */
+    if (SelfTestFind(lg, &m) != MW_EXTRA - 2 || m.none) return 9240;           /* all kinds but the two of a speed-up in testing (tries_test.inc) */
     if (MeasureText(&m, NML, 1, text) != (int)strlen(want) || strcmp(text, want)) return 9240;
     IssueUrl(url, FIELDS, lg, 0, &m);                                     /* all of it is over LINKMEASURE: the last lines went */
     if ((n = SelfTestLink(url, L"&measure=", got, sizeof got)) < 0 || wcslen(url) > LINKMAX || UrlMeasure(got, NULL) + 9 > LINKMEASURE) return 9241;
-    *strstr(want, "\nlatency: n") = 0; strcat(want, "\nlauncher: no room here for latency, gt-fork2, gt-fork, gt-stops, gt-draw, windows-sched, fork-runs, fork-draws, core reserve (see report.txt)");
+    *strstr(want, "\nlatency: n") = 0; strcat(want, "\nlauncher: no room here for latency, gt-stops, gt-draw, windows-sched, fork-runs (see report.txt)");
     if (strcmp(got, want)) return 9241;
     if (SelfTestLink(url, L"&hitches=", got, sizeof got) < 0 || strcmp(got, "Long frames: 1 in play, 0 while loading\nhitch: frame 1 took 90 ms: draws=4100 x")) return 9241;
 
     /* no measuring lines: no field, and the link is the one from before there was one */
-    if (SelfTestFind("", &m) || SelfTestFind("Fork build x\r\ngt-where: on, a line every 30 seconds (KYTY_GT_WHERE)\r\nlatency-order: n 1\r\n latency: n 1\r\nfork-draws: the second\r\ncore reserved: 1\r\ngt-fork2: handed=1/1 both-prepared=1\r\ngt-stops: stops=1\r\ncard-memory: x\r\n", &m)) return 9242;
+    if (SelfTestFind("", &m) || SelfTestFind("Fork build x\r\ngt-where: on, a line every 30 seconds (KYTY_GT_WHERE)\r\nlatency-order: n 1\r\n latency: n 1\r\nfork-draws: the second\r\ncore reserve: 1\r\ngt-fork2: handed=1/1 both-prepared=1\r\ngt-stops: stops=1\r\ncard-memory: x\r\n", &m)) return 9242;
     sprintf(lg, "a\r\nhitch: frame 7 took 90 ms: draws=4100 x\r\n%s", CRASH);
     IssueUrl(url, FIELDS, lg, 1, NULL);
     if (wcscmp(url, REPO_URL L"/issues/new?template=bug_report.yml&launcher=Launcher%3A%20v1.4-test1%20%28public%29&gpu=Card%2C%208%20GB&cpu=CPU&windows=Windows%2011&game=PPSA23566%2001.006.000&settings=High"
@@ -4802,7 +4802,7 @@ int LaunchSelfTest(void)
                 "upload=0.9 join=0.9 cap=0.0 other=0.1 | draws=3884 disp=820 fps=57 looks=2914\r\ngt-stops: stops=212 | regs=8901 stops=12 queue=12/340 card=3.0/77 | vertex=7600 "
                 "stops=3.1 queue=3.1/20 card=0.0/5.5 | shader=52000 stops=197 queue=190/2100 card=60/900 | writes=1640 by-address=1.2 looked=1.9\r\n"
                 "gt-draw: record=9.4 | color missed=12 last8=9.1\r\ngt-cache: cache=38.0 targets=4.1 rest=2.1 | buf=9412/8105 pso=1392/1240\r\ngt-buffers: all=15.3 range=0.4 | map=610 newKiB=120\r\n"
-                "gt-fork: s=30.0 frames=1620 | all=0\r\ngt-fork2: handed=1/16 | both-prepared=0\r\nfork-draws: forks=1 worker-draws=16\r\nfork-runs: s=5.0 frames=2 | end\r\n";
+                "gt-fork: s=30.0 frames=1620 | all=0\r\ngt-fork2: handed=1/16 | both-prepared=0\r\n";
             static const char FREEZE[] = "freeze: no new frame for 12 s (a long loading screen does that, too)\r\nthread-stacks: no new frame\r\n  Thread_Gpu: MasterSemaphore::Wait < "
                 "CommandScheduler::Finish\r\n  Thread_Present: vkQueuePresentKHR\r\n", CRASH[] = "--- Error ---\r\nvkQueueSubmit failed\r\nstack: 0x1 0x2\r\n";
             static char lg[8192]; char want[800], o[800];

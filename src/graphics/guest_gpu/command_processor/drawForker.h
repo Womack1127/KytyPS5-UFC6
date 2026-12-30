@@ -123,7 +123,7 @@ private:
 	static void QuiesceThunk(const char* why);
 	// After the worker is done and its draws stand: takes its commands and registers.
 	[[nodiscard]] uint32_t Finish(CommandProcessor& processor, uint32_t run_end, uint32_t& lane_end);
-	void Discard(Worker& worker); // GPU thread: drops what a worker did.
+	void Discard(Worker& worker, bool dropped); // GPU thread: drops what a worker did. `dropped`: with its whole fork.
 	void NoteStop(const char* reason);
 	// KYTY_GT_WHERE, for the "gt-fork2: " line: a hand-over ends; a worker's times (`joined`: see ForkGains::Worked).
 	void CountDrop();

@@ -21,21 +21,25 @@
 //   A "run": draws with nothing between them that stops a worker (forkRuns.h). Its "rest": the draws behind the first one that the forker
 //   looked at. A "hand-over": one time that the graphics thread (Thread_Gpu) gave draws to the workers. Each a/b is explained below.
 // gt-fork: how runs could be shared out
+//   workers=  those that are there at the end of the 30 seconds. off=1  one did not come back, in these 30 seconds or before: nothing is handed over any more, and what
+//             these lines say about it is of the time before.
 //   draws=    all draws, with those of the workers. given= of them, those that hand-overs gave to workers (thrown away ones, too).
 //   now= third= quarter= fifth=   WHAT IF: draws that the workers would be given if every rest of a run were shared out and no hand-over
-//             were thrown away. now: today's shares. third: Thread_Gpu keeps a third and 2 workers have a third each. quarter: 3 workers.
-//             fifth: 4 workers. a: at most 256 draws at a time (as today), b: at most 512. A worker gets 8 draws at least, Thread_Gpu keeps 8.
+//             were thrown away. now: today's shares. third: 2 workers, and Thread_Gpu keeps as much as each of them gets
+//             (KYTY_FORK_OWN_SHARE=equal). quarter: 3 workers. fifth: 4 workers. a: at most 256 draws at a time (as today), b: at most 512. No part has fewer
+//             than 8 draws. These are the draws that such a rule hands over, before any loss: no promise, and no limit for other rules.
 //   short=a/b draws in runs that are too short today: a: 2 to 16 draws (too few for two parts of 8), b: from 17 on. (Runs of one draw: fork-runs.)
 //   label= .. rest=   a: how often such a packet ended a run. b: WHAT IF it did not: draws of short runs that would then be in a run that is long
 //             enough. label: events with an address behind them and RELEASE_MEM. flush: cache flushes, ACQUIRE_MEM. compute: compute steps.
 //             other-draws: indirect draws and the like (b has these draws, too). wait: waits and counters. write: copies and writes by packets.
 //             buffer: another command buffer begins or ends. state: resets, predicates, markers. rest: flips and the end of a submission:
-//             nothing goes on behind them (b is not there).
+//             nothing goes on behind them (b is not there). (A long run that would grow, too, is not in b.)
 //   sync=     b for labels, flushes, waits and writes at once. sync-compute= with compute steps. all= with everything but "rest".
 // gt-fork2: what became of the hand-overs
 //   handed=a/b    hand-overs, and their draws. kept=a/b  those that stood, and the draws that workers did. b of handed= is b of kept=, dropped= and stopped=.
 //   dropped=a/b   hand-overs that were thrown away, and their draws. Thread_Gpu does all of these itself: no second hand-over follows in that
-//                 stretch today. drop-NAME=a/b: the same by the first reason:
+//                 stretch today. drop-NAME=a/b: the same by the first reason. (Only the first: the same draw may change
+//                 something else right behind it, which would have thrown the hand-over away as well. So a reason's number is a ceiling for its repair, not the gain.)
 //                 not-started: a worker had not begun when Thread_Gpu needed the result. waits: it stood in a wait (or never came back). early: it stopped in
 //                 front of its own part. unguarded: something had changed and nobody had said so, or the run was left. All others: Thread_Gpu
 //                 itself was about to change something that workers read:
@@ -46,15 +50,21 @@
 //   stopped=a/b   hand-overs that stood but were cut short, and the draws that the workers left. stop-NAME=a/b: by the reason of the worker, with the
 //                 same names. For a worker "search" is a picture that the small memory did not have. More: texel: a buffer with a picture on the same
 //                 memory. texel-start: a picture only begins there: Thread_Gpu would find nothing to do and go on, so the worker could, too. table: a table of registers or vertices that a worker cannot read. kind: a kind of draw that workers do not do. held: it was told to stop.
-//   runs-short=a/b runs-middle=a/b runs-long=a/b   hand-overs, and how many of them were thrown away, in runs of 25 to 63 draws, 64 to 127, and more (a run is counted in pieces of 256).
+//   runs-short=a/b runs-middle=a/b runs-long=a/b   hand-overs, and how many of them were thrown away, in runs of 25 to 63 draws, 64 to 127, and more. By the whole
+//                 run, from its first draw to its end, however many hand-overs it had; they are booked when it ends.
 //   late-short=a/b ...   the same runs, not-started only: hand-overs, and their draws.
 //   again=a/b     WHAT IF Thread_Gpu had handed over again: draws that the workers would have been given, with today's shares. a: right when the hand-over
 //                 was thrown away. b: at the point where the workers' part began.
 //   again-times=a/b   and so many second hand-overs that would be, each with a join (join-ms) of its own.
-//   redone=       draws that a worker had finished and that were thrown away: done twice.
+//                 Both only where a worker was free for it: it had finished, or its job was taken back. Not said: the forker looks again only behind a
+//                 draw that changed nothing the workers read, and the second hand-over can be thrown away like the first.
+//   again-held=a/b    thrown away while a worker still waited or was lost: no second hand-over is possible there. Hand-overs, and the draws it would have given.
+//   redone=a/b    draws that a worker had finished and that came to nothing: done twice. a: all, b: of hand-overs that were thrown away. The rest stood behind a draw
+//                 that the first worker left.
 //   no-first= no-second= no-both=   which worker had not started, of not-started. ready= b of no-second: draws the first one had finished by then.
+//   never-began=a/b   parts of the first and of the second worker that were taken back before it began, whatever the reason. They are in none of the times below.
 //   began=a/b first=a/b   microseconds from the wake-up to the first worker's start, and to its first draw: a: half of them were quicker, b: 90 of 100 were.
-//   began-second= first-second=   the second worker's. (Hand-overs whose worker never started are in none of these.)
+//   began-second= first-second=   the second worker's.
 //   cost-ns=a/b   for one draw, in hand-overs that ended well: a: on a worker, b: on Thread_Gpu, in the same runs. With all that the draw brings with it.
 //   join-ms=a/b   Thread_Gpu's wait for the workers where their part begins: a: for hand-overs that stood, b: for thrown away ones. guard-ms= its wait for them to stop,
 //                 inside a draw that changes something they read. last=a/b  hand-overs with a wait whose last worker was the first one (a) or the second (b).
@@ -95,13 +105,15 @@ public:
 		}
 		return worker_draws * (split.workers > 1 && draws >= worker_draws * 2u + MinPart ? 2u : 1u);
 	}
-	// The draws of a stretch that the workers get when all have the same number: `workers` of them, and Thread_Gpu.
+	// The draws of a stretch that the workers get when Thread_Gpu keeps as much as each of `workers` gets (KYTY_FORK_OWN_SHARE=equal). No part is
+	// smaller than MinPart, so a short stretch has fewer workers; what does not divide goes to them.
 	[[nodiscard]] static constexpr uint32_t Even(uint32_t draws, uint32_t min_draws, uint32_t workers) noexcept {
-		if (draws < min_draws || draws < 2u * MinPart) {
+		if (draws < min_draws) {
 			return 0;
 		}
-		const auto each = std::max(draws / (workers + 1u), MinPart);
-		return each * std::min(workers, (draws - MinPart) / each);
+		const auto parts = draws / std::clamp(min_draws / 3u, 1u, MinPart); // Thread_Gpu's and the workers'.
+		const auto used  = std::min(workers, parts - std::min(parts, 1u));
+		return used != 0 ? draws - draws / (used + 1u) : 0u;
 	}
 	// The same for a whole rest that is handed over in stretches of at most `cut` draws. Behind each stretch Thread_Gpu does one draw before it
 	// looks again. `part(draws)`: what the workers get of one stretch, 0: too short.
@@ -184,6 +196,14 @@ public:
 				Add(LongRests, rest);
 			}
 		}
+		if (m_run.hands != 0) {
+			const auto length = Length(draws);
+			Add(At(LengthHands, length), m_run.hands);
+			Add(At(LengthDrops, length), m_run.drops);
+			Add(At(LateCount, length), m_run.late);
+			Add(At(LateDraws, length), m_run.late_draws);
+			m_run = {};
+		}
 		Add(At(Ended, ender), 1u);
 		m_sum += (uint64_t {draws} << 32u) | (shorter ? draws : 0u);
 		m_joined = AllChains;
@@ -220,9 +240,8 @@ public:
 		}
 	}
 
-	// `stretch`: all draws behind the first one, with Thread_Gpu's own.
-	void Handed(uint32_t workers, uint32_t draws, uint32_t stretch, uint64_t copied) noexcept {
-		Add(At(LengthHands, Length(stretch)), 1u);
+	void Handed(uint32_t workers, uint32_t draws, uint64_t copied) noexcept {
+		m_run.hands++;
 		Add(Hands, 1u);
 		Add(HandedDraws, draws);
 		Add(Copied, copied * workers);
@@ -241,16 +260,22 @@ public:
 		}
 	}
 	// It is thrown away. `at_once`, `at_part`: the draws that were left when that was known, and where the workers' part began (see again=).
-	void Dropped(uint32_t draws, uint32_t stretch, Reason reason, uint32_t at_once, uint32_t at_part) noexcept {
-		Add(At(LengthDrops, Length(stretch)), 1u);
+	// `held`: a worker still waits for something or is lost, so the next hand-over cannot be made now.
+	void Dropped(uint32_t draws, Reason reason, uint32_t at_once, uint32_t at_part, bool held) noexcept {
+		m_run.drops++;
 		if (reason == NotStarted) {
-			Add(At(LateCount, Length(stretch)), 1u);
-			Add(At(LateDraws, Length(stretch)), draws);
+			m_run.late++;
+			m_run.late_draws += draws;
+		}
+		Add(At(DropCount, reason), 1u);
+		Add(At(DropDraws, reason), draws);
+		if (held) {
+			Add(HeldCount, 1u);
+			Add(HeldDraws, Today(at_part, m_split));
+			return;
 		}
 		Add(AgainTimesAtOnce, Today(at_once, m_split) != 0 ? 1u : 0u);
 		Add(AgainTimesAtPart, Today(at_part, m_split) != 0 ? 1u : 0u);
-		Add(At(DropCount, reason), 1u);
-		Add(At(DropDraws, reason), draws);
 		Add(AgainAtOnce, Today(at_once, m_split));
 		Add(AgainAtPart, Today(at_part, m_split));
 	}
@@ -259,7 +284,17 @@ public:
 		Add(first ? (second ? NoBoth : NoFirst) : NoSecond, 1u);
 		Add(Ready, first ? 0u : ready);
 	}
-	void Redone(uint32_t draws) noexcept { Add(RedoneDraws, draws); }
+	// `dropped`: with the whole hand-over. (Else it stood, and only what the second worker did behind a gap was worth nothing.)
+	void Redone(uint32_t draws, bool dropped) noexcept {
+		Add(RedoneDraws, draws);
+		Add(RedoneDropped, dropped ? draws : 0u);
+	}
+	// Its part was taken back before it began, for whatever reason.
+	void NeverBegan(uint32_t worker) noexcept { Add(At(Never, worker), 1u); }
+	// A worker did not come back: DrawForker hands nothing over any more in this run of the game.
+	void Lost() noexcept {
+		Bump(m_lost, 1u);
+	}
 
 	// What one worker did in one hand-over, in nanoseconds of the steady clock. Written by the worker, read when it has finished.
 	struct Times {
@@ -294,20 +329,21 @@ public:
 	// ---- The threads that prepare draws ahead. (A real atomic addition: there can be two.)
 	void PreparedTwice() noexcept { m_twice.fetch_add(1u, std::memory_order_relaxed); }
 
-	// Of a hand-over, by its run (the draw in front counts): 25 to 63 draws, 64 to 127, and more.
-	[[nodiscard]] static constexpr uint32_t Length(uint32_t stretch) noexcept { return stretch + 1u < 64u ? 0u : stretch + 1u < 128u ? 1u : 2u; }
+	// Of a run: up to 63 draws, 64 to 127, and more.
+	[[nodiscard]] static constexpr uint32_t Length(uint32_t draws) noexcept { return draws < 64u ? 0u : draws < 128u ? 1u : 2u; }
 	[[nodiscard]] static uint64_t Less(uint64_t a, uint64_t b) noexcept { return a > b ? a - b : 0u; }
 
 	// ---- The thread that prints: what was counted, as plain numbers.
 	static constexpr uint32_t Rests = 2049, Buckets = 252;
 	enum Chain : uint32_t { Sync = State + 1u, SyncCompute, All, Chains }; // (In front of these: one for each ender but Rest.)
 	enum Counter : uint32_t {
-		Short, Shorter, LongRests, Hands, HandedDraws, Keeps, KeptDraws, AgainAtOnce, AgainAtPart, RedoneDraws, NoFirst, NoSecond, NoBoth, Ready, WorkNs, AheadNs,
+		Short, Shorter, LongRests, Hands, HandedDraws, Keeps, KeptDraws, AgainAtOnce, AgainAtPart, RedoneDraws, RedoneDropped, HeldCount, HeldDraws, NoFirst, NoSecond, NoBoth, Ready, WorkNs, AheadNs,
 		AgainTimesAtOnce, AgainTimesAtPart, JoinKept, JoinDropped, GuardWait,
-		ReplayNs,                      // One for each worker, as the next two.
+		ReplayNs,                      // One for each worker, as the next three.
 		Replayed    = ReplayNs + 2,
 		LastWorker  = Replayed + 2,
-		LengthHands = LastWorker + 2,  // One for each Length, as the next three.
+		Never       = LastWorker + 2,
+		LengthHands = Never + 2,       // One for each Length, as the next three.
 		LengthDrops = LengthHands + 3,
 		LateCount   = LengthDrops + 3,
 		LateDraws   = LateCount + 3,
@@ -326,6 +362,7 @@ public:
 		std::array<uint64_t, Rests>    rests {}; // How many rests had so many draws. (Rests or more: in place 0, their draws in LongRests.)
 		std::array<std::array<uint64_t, Buckets>, 2> began {}, first {}; // For each worker.
 		uint64_t                       twice = 0;
+		uint64_t                       lost  = 0; // Since the start.
 	};
 	[[nodiscard]] Counts Read() const noexcept {
 		Counts     c;
@@ -341,6 +378,7 @@ public:
 			copy(m_first[worker], c.first[worker]);
 		}
 		c.twice = m_twice.load(std::memory_order_relaxed);
+		c.lost  = m_lost.load(std::memory_order_relaxed);
 		return c;
 	}
 	// WHAT IF every rest were handed over in stretches of at most `cut` draws, and the workers got part(draws) of each?
@@ -360,7 +398,7 @@ public:
 	[[nodiscard]] static std::string Line(const Counts& c, const Split& split, const Interval& interval) {
 		char head[64];
 		std::snprintf(head, sizeof(head), "gt-fork: s=%.1f frames=", interval.seconds);
-		std::string line = head + std::to_string(interval.frames) + " draws=" + std::to_string(interval.draws) + " workers=" + std::to_string(split.workers) +
+		std::string line = head + std::to_string(interval.frames) + " draws=" + std::to_string(interval.draws) + " workers=" + std::to_string(split.workers - std::min<uint64_t>(split.workers, c.lost)) + " off=" + (c.lost != 0 ? "1" : "0") +
 		                   " given=" + std::to_string(c.n[HandedDraws]) + " |";
 		const auto what_if = [&](const char* name, auto&& part) { line += name + Two(WhatIf(c, 256, part), WhatIf(c, 512, part)); };
 		what_if(" now=", [&](uint32_t draws) { return Today(draws, split); });
@@ -398,12 +436,13 @@ public:
 		for (uint32_t i = 0; i < Lengths.size(); i++) {
 			line += Name(" runs-", Lengths[i]) + Two(c.n[At(LengthHands, i)], c.n[At(LengthDrops, i)]) + Name(" late-", Lengths[i]) + Two(c.n[At(LateCount, i)], c.n[At(LateDraws, i)]);
 		}
-		line += " | again=" + Two(c.n[AgainAtOnce], c.n[AgainAtPart]) + " again-times=" + Two(c.n[AgainTimesAtOnce], c.n[AgainTimesAtPart]) + " redone=" + std::to_string(c.n[RedoneDraws]) + " no-first=" + std::to_string(c.n[NoFirst]) +
+		line += " | again=" + Two(c.n[AgainAtOnce], c.n[AgainAtPart]) + " again-times=" + Two(c.n[AgainTimesAtOnce], c.n[AgainTimesAtPart]) + " again-held=" + Two(c.n[HeldCount], c.n[HeldDraws]) +
+		        " redone=" + Two(c.n[RedoneDraws], c.n[RedoneDropped]) + " no-first=" + std::to_string(c.n[NoFirst]) +
 		        " no-second=" + std::to_string(c.n[NoSecond]) + " no-both=" + std::to_string(c.n[NoBoth]) + " ready=" + std::to_string(c.n[Ready]);
 		reasons(" | stopped=", " stop-", StopCount, StopDraws);
 		const auto per_draw = [&c](Counter ns, Counter draws) { return c.n[draws] != 0 ? std::to_string(c.n[ns] / c.n[draws]) : "?"; };
 		const auto ms       = [&c](uint32_t ns) { return std::to_string((c.n[ns] + 500'000u) / 1'000'000u); };
-		return line + " | began=" + Quantiles(c.began[0]) + " began-second=" + Quantiles(c.began[1]) + " first=" + Quantiles(c.first[0]) + " first-second=" + Quantiles(c.first[1]) + " cost-ns=" + per_draw(WorkerCost, WorkerCostDraws) + "/" + per_draw(OwnCost, OwnCostDraws) +
+		return line + " | never-began=" + Two(c.n[Never], c.n[At(Never, 1)]) + " began=" + Quantiles(c.began[0]) + " began-second=" + Quantiles(c.began[1]) + " first=" + Quantiles(c.first[0]) + " first-second=" + Quantiles(c.first[1]) + " cost-ns=" + per_draw(WorkerCost, WorkerCostDraws) + "/" + per_draw(OwnCost, OwnCostDraws) +
 		       " | join-ms=" + ms(JoinKept) + "/" + ms(JoinDropped) + " guard-ms=" + ms(GuardWait) + " last=" + Two(c.n[LastWorker], c.n[At(LastWorker, 1)]) + " | work-ms=" + ms(WorkNs) +
 		       " replay-ms=" + ms(ReplayNs) + "/" + ms(At(ReplayNs, 1)) + " ahead-ms=" + ms(AheadNs) + " replayed=" + Two(c.n[Replayed], c.n[At(Replayed, 1)]) +
 		       " copyKiB=" + std::to_string(c.n[Copied] / 1024u) + " both-prepared=" + std::to_string(c.twice) + "\n";
@@ -486,10 +525,15 @@ private:
 		return below(50) + "/" + below(90);
 	}
 
-	std::atomic<bool> m_on {false};
+	std::atomic<bool>     m_on {false};
+	std::atomic<uint64_t> m_lost {0}; // Workers that did not come back.
 	Split             m_split;
 	// The open chains (see Between). Thread_Gpu only.
 	uint32_t                     m_joined = 0;
+	// The hand-overs of the run that is open: its length is only known at its end.
+	struct {
+		uint32_t hands = 0, drops = 0, late = 0, late_draws = 0;
+	} m_run;
 	uint64_t                     m_sum    = 0;
 	std::array<uint64_t, Chains> m_from {};
 

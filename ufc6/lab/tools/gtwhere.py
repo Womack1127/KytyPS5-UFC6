@@ -165,7 +165,7 @@ def sum_up(pc, fight):
     stops = [s for s in pc["stops"] if s["looked"] and (s["draws"] is None or s["draws"] >= fight) and not (s["draws"] is None and s["vertex"] / 2 < fight)]
     runs = [r for r in pc["runs"] if r["draws"] / r["frames"] >= fight]
     looks, looked = (lambda w: w["looks"]), (lambda s: s["looked"])
-    forks = [f for f in pc["forks"] if f["draws"][0] / f["frames"][0] >= fight]
+    forks = [f for f in pc["forks"] if f["draws"][0] / f["frames"][0] >= fight and not f["off"][0]]  # (off: a worker did not come back.)
     out = {"cores": pc["cores"], "lines": len(where), "refused": len(fights) - len(where), "stop_lines": len(stops), "run_lines": len(runs), "broken": pc["broken"]}
     for name in ("first", "wait", "cpu", "fps", "draws", "disp") + WORK + WAITS:
         out[name] = mean(where, lambda w, n=name: w[n], looks)

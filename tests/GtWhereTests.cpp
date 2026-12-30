@@ -1733,7 +1733,7 @@ int TestOn(const char* self) {
 	// From here on there are draw workers, and two lines more.
 	g_fork_gains.Start({.min_draws = 24, .percent = 25, .workers = 2, .concurrent = true});
 	for (uint32_t i = 0; i < 100; i++) { // Frames, on and on.
-		g_fork_gains.Handed(2, 16, 30, 0);
+		g_fork_gains.Handed(2, 16, 0);
 		g_game_frames.fetch_add(1);
 		std::this_thread::sleep_for(std::chrono::milliseconds(5));
 	}
@@ -1771,7 +1771,7 @@ int TestOn(const char* self) {
 		if (i != 1) {
 			double             seconds = 0;
 			unsigned long long frames = 0, draws = 0, given = 0, hands = 0, hand_draws = 0;
-			Check(std::sscanf(all[i + 5u].c_str(), "gt-fork: s=%lf frames=%llu draws=%llu workers=2 given=%llu |", &seconds, &frames, &draws, &given) == 4 && seconds >= 0.1 && seconds < 60 &&
+			Check(std::sscanf(all[i + 5u].c_str(), "gt-fork: s=%lf frames=%llu draws=%llu workers=2 off=0 given=%llu |", &seconds, &frames, &draws, &given) == 4 && seconds >= 0.1 && seconds < 60 &&
 			          frames > 0 && frames <= 100 && draws == 0,
 			      "the sixth: " + all[i + 5u]);
 			Check(std::sscanf(all[i + 6u].c_str(), "gt-fork2: handed=%llu/%llu ", &hands, &hand_draws) == 2 && hand_draws == 16 * hands && given == hand_draws, "the seventh: " + all[i + 6u]);

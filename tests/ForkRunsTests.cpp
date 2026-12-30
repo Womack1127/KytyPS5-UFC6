@@ -665,7 +665,38 @@ void TestChainsAgainstModel() {
 	}
 }
 
-// Other shares and longer stretches: by hand at each limit, and each length against a model that hands out single draws.
+// What the workers get by the forker's own rule, KYTY_FORK_OWN_SHARE=equal (and without it): the arithmetic of ForkSplit::Split in unit f1-split's
+// forkSplit.h of 31 December, copied, with its shortest run of 24 draws. When that rule changes, this copy and ForkGains::Even have to.
+uint32_t EqualSplit(uint32_t draws, uint32_t most_workers) {
+	const uint32_t min_draws = 24, whole_part = 8;
+	if (draws < min_draws) {
+		return 0;
+	}
+	const auto part    = std::clamp(min_draws / 3u, 1u, whole_part);
+	const auto workers = std::min(most_workers, draws / part - std::min(draws / part, 1u));
+	const auto own     = draws / (workers + 1u);
+	if (workers == 0) {
+		return 0;
+	}
+	std::array<uint32_t, 5> at {};
+	for (uint32_t i = 0; i <= workers; i++) {
+		at[i] = own + (draws - own) * i / workers;
+	}
+	return at[workers] - at[0];
+}
+uint32_t OldSplit(uint32_t draws) {
+	const uint32_t min_draws = 24, worker_percent = 25, whole_part = 8;
+	if (draws < min_draws) {
+		return 0;
+	}
+	const auto each = std::max<uint32_t>(draws * worker_percent / 100u, whole_part);
+	if (draws < each + whole_part) {
+		return 0;
+	}
+	return each * (draws >= each * 2u + whole_part ? 2u : 1u);
+}
+
+// Other shares and longer stretches: by hand at each limit, and each length against the forker's own rule.
 void TestWhatIf() {
 	const auto given = [](uint32_t rest, uint32_t cut, uint32_t workers) {
 		ForkGains::Counts c;
@@ -674,19 +705,20 @@ void TestWhatIf() {
 	};
 	// rest: today's shares, a third, a quarter, a fifth kept, with stretches of 256; then the same with 512.
 	const uint32_t want[][9] = {{23, 0, 0, 0, 0, 0, 0, 0, 0},
-	                            {24, 16, 16, 16, 16, 16, 16, 16, 16}, // two parts of 8, and 8 for Thread_Gpu
-	                            {31, 16, 20, 16, 16, 16, 20, 16, 16}, // 10 + 10 + 11
-	                            {32, 16, 20, 24, 24, 16, 20, 24, 24}, // 8 + 8 + 8 + 8
-	                            {40, 20, 26, 30, 32, 20, 26, 30, 32}, // 10 of 40 twice; 13 twice; 10 three times; 8 four times
-	                            {255, 126, 170, 189, 204, 126, 170, 189, 204},
-	                            {256, 128, 170, 192, 204, 128, 170, 192, 204},
-	                            {257, 128, 170, 192, 204, 128, 170, 192, 204}, // (the one behind the stretch is Thread_Gpu's; 64, 85, 64 and 51 of 257)
-	                            {280, 128, 170, 192, 204, 140, 186, 210, 224}, // 23 are left behind it: too few
-	                            {281, 144, 186, 208, 220, 140, 186, 210, 224}, // 24 are left: 16 more
-	                            {512, 254, 340, 381, 408, 256, 340, 384, 408}, // 256, one, 255
-	                            {513, 256, 340, 384, 408, 256, 340, 384, 408},
-	                            {514, 256, 340, 384, 408, 256, 340, 384, 408},
-	                            {537, 256 + 0, 340, 384, 408, 256 + 16, 340 + 16, 384 + 16, 408 + 16}};
+	                            {24, 16, 16, 16, 16, 16, 16, 16, 16},          // three parts of 8 are the most
+	                            {31, 16, 21, 21, 21, 16, 21, 21, 21},          // still three: Thread_Gpu has 10, the others 10 and 11
+	                            {32, 16, 22, 24, 24, 16, 22, 24, 24},          // 10 of its own, 8, 8
+	                            {39, 18, 26, 30, 30, 18, 26, 30, 30},          // 13, 9, 9 (four parts are the most)
+	                            {40, 20, 27, 30, 32, 20, 27, 30, 32},          // 13, 10, 8
+	                            {255, 126, 170, 192, 204, 126, 170, 192, 204}, // 85, 63, 51
+	                            {256, 128, 171, 192, 205, 128, 171, 192, 205}, // 85, 64, 51
+	                            {257, 128, 171, 192, 205, 128, 172, 193, 206}, // (the one behind the stretch is Thread_Gpu's)
+	                            {280, 128, 171, 192, 205, 140, 187, 210, 224}, // 23 are left behind it: too few
+	                            {281, 144, 187, 208, 221, 140, 188, 211, 225}, // 24 are left: 16 more
+	                            {512, 254, 341, 384, 409, 256, 342, 384, 410}, // 256, one, 255
+	                            {513, 256, 342, 384, 410, 256, 342, 384, 410},
+	                            {514, 256, 342, 384, 410, 256, 342, 384, 410},
+	                            {537, 256, 342, 384, 410, 272, 358, 400, 426}};
 	for (const auto& row: want) {
 		for (uint32_t i = 0; i < 8; i++) {
 			Same(given(row[0], i < 4 ? 256 : 512, i % 4 == 0 ? 0 : i % 4 + 1), row[i + 1], ("a rest of " + std::to_string(row[0]) + ", column " + std::to_string(i + 1)).c_str());
@@ -697,22 +729,8 @@ void TestWhatIf() {
 			for (uint32_t workers = 0; workers < 5; workers += workers == 0 ? 2 : 1) {
 				uint32_t left = rest, sum = 0;
 				while (left >= 24) {
-					const auto            stretch = std::min(left, cut);
-					std::vector<uint32_t> parts(workers == 0 ? 2 : workers);
-					uint32_t              own = 0;
-					// Each worker's part, in full, while Thread_Gpu keeps 8 of what is left.
-					uint32_t each = workers == 0 ? stretch / 4 : stretch / (workers + 1);
-					each          = each < 8 ? 8 : each;
-					uint32_t free = stretch;
-					for (auto& part: parts) {
-						if (free >= each + 8) {
-							part = each;
-							free -= each;
-						}
-					}
-					own = free;
-					Check(own >= 8 && own + std::accumulate(parts.begin(), parts.end(), 0u) == stretch, "the model");
-					sum += stretch - own;
+					const auto stretch = std::min(left, cut);
+					sum += workers == 0 ? OldSplit(stretch) : EqualSplit(stretch, workers);
 					left -= stretch;
 					left -= left != 0 ? 1 : 0;
 				}
@@ -759,62 +777,104 @@ void TestWhatIf() {
 void TestHandOvers() {
 	auto gains = Counting();
 	auto& g    = *gains;
-	// Runs of 282 draws (281 behind the first look: 256, one, 24), 16, 17, 24, 25, 2 and 1.
+	// A run of 282 draws (281 behind the first look: 256, one, 24) with two hand-overs, the second one of 24 draws. It is one long run. Then 16, 17, 24, 25, 2 and 1.
+	g.Handed(2, 128, 1000);
+	g.Kept(128, 128, nullptr, 1000);
+	g.Handed(2, 16, 1000);
+	g.Dropped(16, ForkGains::NotStarted, 23, 15, false);
+	g.Missing(false, true, 8);
+	g.NeverBegan(1);
+	g.Redone(8, true);
 	g.RunEnds(282, 1, ForkGains::Rest);
 	for (const uint32_t draws: {16u, 17u, 24u, 25u, 2u, 1u}) {
 		g.RunEnds(draws, 0, ForkGains::Rest);
 	}
-	g.Handed(2, 50, 100, 1000);
-	g.Kept(50, 50, nullptr, 1000);
-	g.Handed(2, 60, 62, 1000);
-	g.Kept(60, 22, "image lookup", 1000); // A worker's: it had looked into the small memory.
-	g.Handed(2, 64, 63, 1000);
+	// A run of 63 draws, cut short by a worker that had looked into the small memory; one of 64, where nothing was done; one of 127, thrown away for a look-up.
+	g.Handed(2, 60, 1000);
+	g.Kept(60, 22, "image lookup", 1000);
+	g.Redone(9, false);
+	g.RunEnds(63, 0, ForkGains::Label);
+	g.Handed(2, 64, 1000);
 	g.Kept(64, 0, "target lookup", 1000);
-	g.Handed(1, 40, 126, 1000);
-	g.Dropped(40, 126, ForkGains::ReasonOf("image lookup"), 100, 39);
-	g.Handed(2, 50, 100, 1000);
-	g.Dropped(50, 100, ForkGains::NotStarted, 49, 49);
-	for (const uint32_t stretch: {24u, 62u, 127u}) { // 25, 63 and 128 draws. The last two leave too few for another hand-over.
-		g.Handed(2, 16, stretch, 0);
-		g.Dropped(16, stretch, stretch == 24u ? ForkGains::ReasonOf("gpu command") : ForkGains::NotStarted, 23, 15);
-	}
+	g.RunEnds(64, 0, ForkGains::Label);
+	g.Handed(1, 40, 1000);
+	g.Dropped(40, ForkGains::ReasonOf("image lookup"), 100, 39, false);
+	g.RunEnds(127, 0, ForkGains::Label);
+	// 128 draws: a worker waits, and stays away. 100: nobody had begun.
+	g.Handed(2, 50, 1000);
+	g.Dropped(50, ForkGains::ReasonOf("worker waits"), 90, 49, true);
+	g.RunEnds(128, 0, ForkGains::Label);
+	g.Handed(2, 50, 1000);
+	g.Dropped(50, ForkGains::NotStarted, 49, 49, false);
 	g.Missing(true, true, 7); // (The first one had not started: it has no draws ready.)
-	g.Missing(true, false, 7);
+	g.NeverBegan(0);
+	g.NeverBegan(1);
+	g.RunEnds(100, 0, ForkGains::Label);
 	g.Waited(3'000'000, true);
 	g.Waited(2'000'000, false);
 	g.WaitedAtGuard(4'000'000);
 	g.Last(0);
 	g.Last(1);
 	g.Last(1);
-	g.Missing(false, true, 25);
-	g.Redone(25);
-	g.Worked(0, {.woken = 1'000'000, .began = 1'008'000, .first = 1'032'000, .ended = 1'532'000, .packets = 700}, 1'600'000);
-	g.Worked(1, {.woken = 1'000'000, .began = 1'016'000, .first = 0, .ended = 3'020'000, .packets = 30}, 1'000'000);
+	// First worker: 12 ms until it began, 5 of reading, 7 of draws, done 11 ms before Thread_Gpu came. Second: 30 ms until it began, 9 of reading, no draw.
+	g.Worked(0, {.woken = 1'000'000, .began = 13'000'000, .first = 18'000'000, .ended = 25'000'000, .packets = 700}, 36'000'000);
+	g.Worked(1, {.woken = 1'000'000, .began = 31'000'000, .first = 0, .ended = 40'000'000, .packets = 30}, 36'000'000);
+	g.Worked(1, {.woken = 1'000'000, .began = 3'000'000, .first = 5'000'000, .ended = 8'000'000, .packets = 40}, 8'000'000); // 2 and 3 ms.
 	g.Compare(500'000, 25, 900'000, 90);
 	g.PreparedTwice();
-	// (Times come as the middle of a bucket: 8 us are in the one from 7.168 to 8.192, 16 in that from 14.3 to 16.4, 32 in that from 28.7 to 32.8.)
+	// (Times come as the middle of a bucket: 12 ms are in the one from 10.49 to 12.58, 30 in that from 29.36 to 33.55, 17 in that from 16.78 to 20.97, 2 in that from
+	// 1.835 to 2.097, 4 in that from 3.670 to 4.194.)
 	ForkGains::Report report;
-	const auto        lines = report.Lines(g, {.seconds = 30.04, .frames = 100, .draws = 400'000});
-	const std::string want =
-	    "gt-fork: s=30.0 frames=100 draws=400000 workers=2 given=312 | now=144/140 third=186/186 quarter=208/210 fifth=220/224 | short=18/41 label=0/0 flush=0/0 compute=0/0 other-draws=0/0 wait=0/0 "
-	    "write=0/0 buffer=0/0 state=0/0 rest=7 | sync=0 sync-compute=0 all=0\n"
-	    "gt-fork2: handed=8/312 kept=3/72 | dropped=5/138 drop-not-started=3/82 drop-look-up=1/40 drop-command=1/16 | runs-short=3/2 late-short=1/16 runs-middle=4/2 late-middle=1/50 runs-long=1/1 late-long=1/16 | again=74/42 again-times=2/2 redone=25 no-first=1 no-second=1 no-both=1 ready=25 | stopped=2/102 "
-	    "stop-look-up=1/64 stop-search=1/38 | began=7.7/7.7 began-second=15/15 first=31/31 first-second=?/? cost-ns=20000/10000 | join-ms=3/2 guard-ms=4 last=1/2 | work-ms=1 replay-ms=0/2 ahead-ms=0 replayed=700/30 copyKiB=11 both-prepared=1\n";
-	if (lines != want) {
-		std::fprintf(stderr, "%s%s", lines.c_str(), want.c_str());
+	const auto        same = [&](const ForkGains::Interval& interval, const std::string& want, const char* text) {
+        const auto lines = report.Lines(g, interval);
+        if (lines != want) {
+            std::fprintf(stderr, "%s%s", lines.c_str(), want.c_str());
+        }
+        Check(lines == want, text);
+	};
+	same({.seconds = 30.04, .frames = 100, .draws = 400'000},
+	     "gt-fork: s=30.0 frames=100 draws=400000 workers=2 off=0 given=408 | now=144/140 third=187/188 quarter=208/211 fifth=221/225 | short=18/41 label=5/0 flush=0/0 compute=0/0 "
+	     "other-draws=0/0 wait=0/0 write=0/0 buffer=0/0 state=0/0 rest=7 | sync=0 sync-compute=0 all=0\n"
+	     "gt-fork2: handed=7/408 kept=3/150 | dropped=4/156 drop-not-started=2/66 drop-waits=1/50 drop-look-up=1/40 | runs-short=1/0 late-short=0/0 runs-middle=3/2 late-middle=1/50 "
+	     "runs-long=3/2 late-long=1/16 | again=74/42 again-times=2/2 again-held=1/24 redone=17/8 no-first=0 no-second=1 no-both=1 ready=8 | stopped=2/102 stop-look-up=1/64 stop-search=1/38 "
+	     "| never-began=1/2 began=11534/11534 began-second=1966/31457 first=18874/18874 first-second=3932/3932 cost-ns=20000/10000 | join-ms=3/2 guard-ms=4 last=1/2 | work-ms=10 replay-ms=5/11 "
+	     "ahead-ms=11 replayed=700/70 copyKiB=15 both-prepared=1\n",
+	     "the lines' text");
+	// Only what came since: every field again, with other numbers. A worker has not come back meanwhile.
+	g.Lost();
+	g.Handed(1, 32, 2048);
+	g.Dropped(32, ForkGains::ReasonOf("gpu command"), 60, 31, false);
+	g.Redone(3, true);
+	g.Handed(2, 32, 2048);
+	g.Dropped(32, ForkGains::NotStarted, 31, 31, false);
+	g.Missing(true, false, 5);
+	g.NeverBegan(0);
+	g.RunEnds(66, 1, ForkGains::Flush); // A rest of 65: 16 + 16, or 44, 49, 52.
+	g.RunEnds(20, 1, ForkGains::Label);
+	g.RunEnds(20, 1, ForkGains::Rest);
+	g.Worked(0, {.woken = 1'000'000, .began = 5'000'000, .first = 13'000'000, .ended = 31'000'000, .packets = 11}, 33'000'000);
+	g.Worked(1, {.woken = 1'000'000, .began = 13'000'000, .first = 18'000'000, .ended = 22'000'000, .packets = 13}, 33'000'000);
+	g.Compare(70'000, 10, 30'000, 10);
+	g.Waited(6'000'000, true);
+	g.Waited(8'000'000, false);
+	g.WaitedAtGuard(9'000'000);
+	g.Last(0);
+	g.PreparedTwice();
+	g.PreparedTwice();
+	same({.seconds = 1, .frames = 1, .draws = 500},
+	     "gt-fork: s=1.0 frames=1 draws=500 workers=1 off=1 given=64 | now=32/32 third=44/44 quarter=49/49 fifth=52/52 | short=0/40 label=1/40 flush=1/20 compute=0/0 "
+	     "other-draws=0/0 wait=0/0 write=0/0 buffer=0/0 state=0/0 rest=1 | sync=40 sync-compute=40 all=40\n"
+	     "gt-fork2: handed=2/64 kept=0/0 | dropped=2/64 drop-not-started=1/32 drop-command=1/32 | runs-short=0/0 late-short=0/0 runs-middle=2/2 late-middle=1/32 "
+	     "runs-long=0/0 late-long=0/0 | again=46/32 again-times=2/2 again-held=0/0 redone=3/3 no-first=1 no-second=0 no-both=0 ready=0 | stopped=0/0 "
+	     "| never-began=1/0 began=3932/3932 began-second=11534/11534 first=11534/11534 first-second=18874/18874 cost-ns=7000/3000 | join-ms=6/8 guard-ms=9 last=1/0 | work-ms=22 replay-ms=8/5 "
+	     "ahead-ms=13 replayed=11/13 copyKiB=6 both-prepared=2\n",
+	     "a second report");
+	// Every counter of a third one is 0.
+	const auto third = report.Lines(g, {.seconds = 1, .frames = 1, .draws = 1});
+	for (const std::regex word(" ([a-z-]+)=([0-9/]+)"); const auto& m: std::ranges::subrange(std::sregex_iterator(third.begin(), third.end(), word), std::sregex_iterator())) {
+		const auto name = m[1].str();
+		Check(name == "s" || name == "frames" || name == "draws" || name == "workers" || name == "off" || m[2].str().find_first_not_of("0/") == std::string::npos, m[0].str().c_str());
 	}
-	Check(lines == want, "the lines' text");
-	// Ten times: five of 8 us, four of 16, one of 32. Half are done at 8, 90 of 100 at 16.
-	ForkGains::Counts ten;
-	ten.began[1][ForkGains::Bucket(8'000)]  = 5;
-	ten.began[1][ForkGains::Bucket(16'000)] = 4;
-	ten.began[1][ForkGains::Bucket(32'000)] = 1;
-	Check(ForkGains::SecondLine(ten, Players).find(" began=?/? began-second=7.7/15 first=?/? ") != std::string::npos, "half and 90 of 100");
-	// Only what came since.
-	g.Handed(2, 7, 30, 0);
-	const auto next = report.Lines(g, {.seconds = 1, .frames = 1, .draws = 1});
-	Check(next.find(" given=7 ") != std::string::npos && next.find("handed=1/7 kept=0/0 | dropped=0/0 | ") != std::string::npos && next.find("began=?/? began-second=?/? first=?/? first-second=?/? cost-ns=?/? ") != std::string::npos,
-	      "a second report");
 	Check(ForkGains::Report().Lines(*std::make_unique<ForkGains>(), {}).empty(), "no workers, no lines");
 	// Every reason there is, and eight digits for each number (30 seconds of 60 frames with 50,000 draws): below the launcher's longest line (2000).
 	ForkGains::Counts big;
@@ -841,6 +901,37 @@ void TestHandOvers() {
 		skipped.Note(100 * i, 10);
 	}
 	Check(!skipped.Has(5) && !skipped.Has(99) && skipped.Has(100) && skipped.Has(109) && !skipped.Has(110) && skipped.Has(800) && skipped.Has(809) && !skipped.Has(810), "skipped draws");
+}
+
+// What each of the engine's words is called: written down a second time, by what the place in the engine does.
+void TestReasons() {
+	const std::pair<const char*, std::vector<const char*>> Names[] = {
+	    {"not-started", {"worker not started"}},
+	    {"waits", {"worker waits", "worker lost"}},
+	    {"unguarded", {"unguarded change", "left the run"}},
+	    {"look-up", {"image lookup", "target lookup", "depth lookup", "storage lookup"}},
+	    {"view", {"texture view", "target view", "depth view"}},
+	    {"create", {"image create", "image gc", "image unmap", "buffer create", "buffer delete"}},
+	    {"upload", {"image upload", "image refresh", "image update", "buffer upload", "address sync", "stream full"}},
+	    {"clear", {"image clear", "image clear state", "meta clear", "meta touch", "stencil"}},
+	    {"write", {"gpu write", "image gpu write", "written buffer", "written range", "shader write", "label write"}},
+	    {"prune", {"in-flight prune"}},
+	    {"pass", {"new pass", "pass end", "image layout"}},
+	    {"program", {"new program", "pipeline create", "pipeline install", "program lookup", "program not ready", "stage inputs"}},
+	    {"submit", {"submit", "tick wait", "deferred operation", "readback"}},
+	    {"command", {"gpu command"}},
+	    {"texel", {"texel buffer"}},
+	    {"texel-start", {"texel start"}},
+	    {"table", {"register table", "register table before its part", "card-written table", "card-written table before its part", "card-written vertex table"}},
+	    {"kind", {"special draw", "mesh draw", "8-bit indices", "restart scan", "packet", "packet before its part"}},
+	    {"held", {"stopped", "stopped at a lock", "left behind", "given up"}},
+	    {"other", {"something else", ""}}};
+	for (const auto& [name, words]: Names) {
+		for (const auto* const word: words) {
+			Check(std::strcmp(ForkGains::ReasonNames[ForkGains::ReasonOf(word)], name) == 0, word);
+		}
+	}
+	Check(ForkGains::ReasonOf(nullptr) == ForkGains::Other, "no reason");
 }
 
 // Every text that the engine hands to ForkNote, ForkGuard, ForkBail ... or notes as a worker's reason has its own name.
@@ -948,28 +1039,38 @@ void SampleGains() {
 					if (share == 0) {
 						continue;
 					}
-					gains->Handed(2, share, length - 1u, 12212);
+					gains->Handed(2, share, 12212);
 					const auto     luck  = random() % 100u;
 					const uint64_t first = 25'000 + random() % 70'000, part = share / 2u;
 					ForkGains::Times t {.woken = 1'000'000, .began = 1'002'000 + random() % 40'000, .first = 1'000'000 + first, .ended = 1'000'000 + first + part * 6000, .packets = (length - share) * 9u};
 					if (luck < 13) { // The second worker is late, sometimes both are.
-						gains->Dropped(share, length - 1u, ForkGains::NotStarted, share - 1u, share - 1u);
+						gains->Dropped(share, ForkGains::NotStarted, share - 1u, share - 1u, false);
+						if (luck < 2) {
+							gains->NeverBegan(0);
+						}
+						gains->NeverBegan(1);
 						gains->Missing(luck < 2, true, static_cast<uint32_t>(part));
-						gains->Redone(luck < 2 ? 0u : static_cast<uint32_t>(part));
+						gains->Redone(luck < 2 ? 0u : static_cast<uint32_t>(part), true);
 					} else if (luck < 20) {
 						const auto* const why  = Touched[random() % std::size(Touched)];
 						const auto        done = static_cast<uint32_t>(random() % (length - share));
-						gains->Dropped(share, length - 1u, ForkGains::ReasonOf(why), length - 2u - done, share - 1u);
-						gains->Redone(static_cast<uint32_t>(random() % share));
+						gains->Dropped(share, ForkGains::ReasonOf(why), length - 2u - done, share - 1u, std::strcmp(why, "worker waits") == 0);
+						gains->Redone(static_cast<uint32_t>(random() % share), true);
 					} else {
 						const bool whole = luck >= 26;
-						gains->Kept(share, whole ? share : static_cast<uint32_t>(random() % share), whole ? nullptr : Stops[random() % std::size(Stops)], 12212);
+						const auto done  = whole ? share : static_cast<uint32_t>(random() % share);
+						if (done < part) {
+							gains->Redone(static_cast<uint32_t>(part), false);
+						}
+						gains->Kept(share, done, whole ? nullptr : Stops[random() % std::size(Stops)], 12212);
 						if (whole) {
 							gains->Compare(part * 6000, static_cast<uint32_t>(part), uint64_t {length - share} * 3400u, length - share);
 						}
 					}
 					const uint64_t joined = 1'000'000 + uint64_t {length - share} * 3400u;
-					gains->Worked(0, t, joined);
+					if (luck >= 2) {
+						gains->Worked(0, t, joined);
+					}
 					t.first += 20'000, t.ended += 20'000, t.packets += part * 9u;
 					if (luck >= 13) { // (Else it has not begun.)
 						gains->Worked(1, t, joined);
@@ -1011,6 +1112,7 @@ int main(int argc, char** argv) {
 	TestEnders();
 	TestChainsAgainstModel();
 	TestWhatIf();
+	TestReasons();
 	TestHandOvers();
 	TestLengths();
 	TestShare();

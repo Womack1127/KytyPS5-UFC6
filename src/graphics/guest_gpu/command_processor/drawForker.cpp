@@ -25,6 +25,7 @@
 #include "graphics/shader/recompiler/ir/ShaderIR.h"
 #include "kernel/memory.h"
 
+#include <algorithm>
 #include <chrono>
 #include <cinttypes>
 #include <cstdio>
@@ -391,7 +392,7 @@ uint32_t DrawForker::MaybeFork(CommandProcessor& processor, std::span<const uint
 		m_window.draws = run.draws;
 		m_window.given = run.draws - skip_draws;
 		m_window.from  = m_runs.Done();
-		m_gains->Handed(workers, m_window.given, run.draws, RegisterBytes);
+		m_gains->Handed(workers, m_window.given, RegisterBytes);
 		for (uint32_t i = 0; i < workers; i++) {
 			m_workers[i].job.timed   = true;
 			m_workers[i].times       = {};
@@ -469,6 +470,9 @@ bool DrawForker::WaitWorkers(ForkWorkerGate::Wait mode) {
 		g_fork_stop.store(true, std::memory_order_release);
 		if (worker.outcome == Outcome::Revoked) {
 			m_revoked++;
+			if (m_gains != nullptr) [[unlikely]] {
+				m_gains->NeverBegan(i);
+			}
 			continue;
 		}
 		worker.away = true;
@@ -502,7 +506,7 @@ bool DrawForker::ReclaimWorkers() {
 			continue;
 		}
 		worker.away = false;
-		Discard(worker);
+		Discard(worker, true);
 	}
 	return free;
 }
@@ -510,6 +514,9 @@ bool DrawForker::ReclaimWorkers() {
 void DrawForker::GiveUp(const Worker& worker) {
 	g_fork_abandoned.store(true, std::memory_order_release);
 	m_off                   = true;
+	if (m_gains != nullptr) [[unlikely]] {
+		m_gains->Lost();
+	}
 	const char* const where = worker.gate.Where();
 	std::printf("fork-draws: the second drawing thread does not come back (stopping for: %s; its last wait: %s). "
 	            "The game goes on without it: Multi-thread rendering is off until the next start.\n",
@@ -521,7 +528,7 @@ void DrawForker::GiveUp(const Worker& worker) {
 void DrawForker::DropFork() {
 	for (uint32_t i = 0; i < m_posted; i++) {
 		if (m_workers[i].outcome == ForkWorkerGate::Outcome::Finished) {
-			Discard(m_workers[i]);
+			Discard(m_workers[i], true);
 		}
 	}
 	m_stats.discards++;
@@ -656,7 +663,7 @@ uint32_t DrawForker::JoinWindow(CommandProcessor& processor, std::span<const uin
 	return resume;
 }
 
-void DrawForker::Discard(Worker& worker) {
+void DrawForker::Discard(Worker& worker, bool dropped) {
 	m_renderer.GetCommandScheduler().ForkCapture(worker.index).Rollback(worker.capture_begin);
 	auto& lane = worker.lane;
 	lane.touched_buffers.clear();
@@ -669,7 +676,7 @@ void DrawForker::Discard(Worker& worker) {
 	lane.gt_tables.Clear();
 	m_stats.discarded_draws += worker.draws_done;
 	if (m_gains != nullptr) [[unlikely]] {
-		m_gains->Redone(worker.draws_done);
+		m_gains->Redone(worker.draws_done, dropped);
 	}
 }
 
@@ -692,7 +699,8 @@ void DrawForker::CountDrop() {
 	const auto done = w.noticed != 0 ? w.noticed - std::min(w.noticed, w.from) + 1u : 0u;
 	const auto part = w.given - std::min(w.given, 1u);
 	const bool left = std::strcmp(w.dirty, "left the run") == 0;
-	m_gains->Dropped(w.given, w.draws, cause, left ? 0u : done != 0 ? w.draws - std::min(w.draws, done) : part, left ? 0u : part);
+	const bool held = std::any_of(m_workers.begin(), m_workers.begin() + m_count, [](const Worker& worker) { return worker.away; }); // (As ReclaimWorkers.)
+	m_gains->Dropped(w.given, cause, left ? 0u : done != 0 ? w.draws - std::min(w.draws, done) : part, left ? 0u : part, held);
 	if (cause == ForkGains::NotStarted) {
 		const auto missing = [this](uint32_t i) { return i < m_posted && m_workers[i].outcome == Outcome::Revoked; };
 		m_gains->Missing(missing(0), missing(1), m_workers[0].outcome == Outcome::Finished ? m_workers[0].draws_done : 0u);
@@ -721,7 +729,7 @@ uint32_t DrawForker::Finish(CommandProcessor& processor, uint32_t run_end, uint3
 		// are recorded already, and this thread goes on behind them.)
 		if (w > 0 && std::min(m_workers[w - 1u].stop, worker.stop) < m_workers[w - 1u].job.end) {
 			cut_reason = m_workers[w - 1u].stop < m_workers[w - 1u].job.end ? nullptr : worker.stop_reason;
-			Discard(worker);
+			Discard(worker, false);
 			m_stats.discards2++;
 			continue;
 		}
