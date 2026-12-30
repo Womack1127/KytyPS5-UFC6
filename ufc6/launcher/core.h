@@ -47,6 +47,7 @@ enum { G_NONE, G_STARTING, G_CONNECTED, G_DENIED, G_OTHER_VERSION };
 /* the search for the career's move data */
 enum { M_IDLE, M_SEARCHING, M_FOUND, M_NOTFOUND };
 
+#define TOASTMAX 480            /* room for longer languages (lang.h) */
 typedef struct {
     unsigned seq;                   /* goes up whenever anything below changes */
     int game;
@@ -54,7 +55,7 @@ typedef struct {
     int money, both[32];
     int moves, searchedMB, namesVerified;
     int level[NMOVES], xp[NMOVES];
-    wchar_t toast[240]; unsigned toastSeq;   /* the latest message for the user */
+    wchar_t toast[TOASTMAX]; unsigned toastSeq;   /* the latest message for the user */
 } Snap;
 
 void CoreStart(HWND notify, UINT msg, int readOnly);   /* starts the worker; it posts msg to notify when the snapshot changes */

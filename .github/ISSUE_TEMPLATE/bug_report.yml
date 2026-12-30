@@ -97,6 +97,15 @@ body:
       required: false
 
   - type: textarea
+    id: measure
+    attributes:
+      label: Measurements
+      description: Test versions fill this in with how fast your last game ran and what it waited for.
+      render: text
+    validations:
+      required: false
+
+  - type: textarea
     id: report
     attributes:
       label: Report zip

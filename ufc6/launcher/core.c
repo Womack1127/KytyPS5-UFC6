@@ -27,6 +27,7 @@
    Self-check: UFC6-Cheats.exe --selftest (exit code 0 = passed; else step*100 + cheat index). */
 #define _CRT_SECURE_NO_WARNINGS
 #include "core.h"
+#include "lang.h"
 #include "launch.h"   /* LAUNCH_GEAR_CHEAT_ID and _NAME, for the self-test */
 #include <tlhelp32.h>
 #include <psapi.h>
@@ -34,6 +35,7 @@
 #include <stdlib.h>
 #include <stdarg.h>
 #include <string.h>
+#include <wctype.h>
 
 typedef char assert_cheats_fit[NCHEATS <= 32 ? 1 : -1];
 #define GUEST_BASE 0x900000000ULL
@@ -533,8 +535,8 @@ static int g_scan; static unsigned long long g_cursor, g_scanned; static Hit g_h
 
 static void Toast(const wchar_t *fmt, ...)
 {
-    va_list a; wchar_t b[240];
-    va_start(a, fmt); _vsnwprintf(b, 240, fmt, a); va_end(a); b[239] = 0;
+    va_list a; wchar_t b[TOASTMAX];
+    va_start(a, fmt); _vsnwprintf(b, TOASTMAX, fmt, a); va_end(a); b[TOASTMAX - 1] = 0;
     EnterCriticalSection(&g_cs); wcscpy(g_snap.toast, b); g_snap.toastSeq++; g_snap.seq++; LeaveCriticalSection(&g_cs);
     if (g_notify) PostMessageW(g_notify, g_msg, 0, 0);
 }
@@ -572,13 +574,13 @@ static void ScanFinish(void)
     g_gn = PickBest(g_hits, n, g_gaddr, 4); g_gmiss = 0; g_scanEnd = GetTickCount();
     g_scan = g_gn ? M_FOUND : M_NOTFOUND;
     for (int i = 0; i < n && g_gn; i++) if (g_hits[i].at == g_gaddr[0]) g_vt = g_hits[i].vt;
-    if (g_gn) Toast(L"Found your career's move data.");
-    else Toast(L"No career found in the game. Load your career (be in the career menus), then press Find.");
+    if (g_gn) Toast(Tr(L"Found your career's move data."));
+    else Toast(Tr(L"No career found in the game. Load your career (be in the career menus), then press Find."));
 }
 static void ScanStart(void)
 {
     unsigned char b[16], want[16]; int n = Hex(GROWTH_CTOR_BYTES, want, 16);
-    if (!g_game) { Toast(L"UFC 6 is not running. Start it and load your career first."); return; }
+    if (!g_game) { Toast(Tr(L"UFC 6 is not running. Start it and load your career first.")); return; }
     if (g_scan == M_SEARCHING) return;
     g_vt = n > 0 && Rd(g_game, GUEST_BASE + GROWTH_CTOR_VA, b, n) && !memcmp(b, want, n) ? GUEST_BASE + GROWTH_VTABLE : 0;   /* another version: by shape */
     if (!g_buf) g_buf = (unsigned char *)VirtualAlloc(NULL, SLICE_PAGES * 4096, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
@@ -624,7 +626,7 @@ static void RefreshMoves(Snap *s)
     if (!g_gn) return;
     for (int k = 0; k < g_gn; k++) if (GrowthRead(g_game, g_gaddr[k], &x)) g_gaddr[kept++] = g_gaddr[k];
     if (!kept) {                                           /* one bad read is not the end: only several in a row are */
-        if (++g_gmiss >= 6) { g_gn = 0; g_scan = M_IDLE; Toast(L"The career's move data is gone (career or game closed). Load your career and press Find."); }
+        if (++g_gmiss >= 6) { g_gn = 0; g_scan = M_IDLE; Toast(Tr(L"The career's move data is gone (career or game closed). Load your career and press Find.")); }
         return;
     }
     g_gn = kept; g_gmiss = 0;
@@ -635,10 +637,10 @@ static void RefreshMoves(Snap *s)
 static void ApplyLevels(const unsigned char *take, int level)
 {
     static unsigned char g[GROWTH_SIZE]; int done = 0, wrote = 0;
-    if (g_ro) { Toast(L"Read-only mode: nothing is written."); return; }
-    if (!g_game || !g_gn) { Toast(L"Press Find first, with your career loaded in the game."); return; }
+    if (g_ro) { Toast(Tr(L"Read-only mode: nothing is written.")); return; }
+    if (!g_game || !g_gn) { Toast(Tr(L"Press Find first, with your career loaded in the game.")); return; }
     if (level < 0 || level > 5) return;
-    if (!Freeze(g_game, TRUE)) { Toast(L"The game could not be paused for the write. Nothing was changed."); return; }
+    if (!Freeze(g_game, TRUE)) { Toast(Tr(L"The game could not be paused for the write. Nothing was changed.")); return; }
     for (int k = 0; k < g_gn; k++) {
         int lv[NMOVES], n = 0; SIZE_T put = 0;
         if (!Rd(g_game, g_gaddr[k], g, GROWTH_SIZE) || !GrowthFieldsOk(g)) continue;
@@ -647,9 +649,9 @@ static void ApplyLevels(const unsigned char *take, int level)
         if (WriteProcessMemory(g_game, (LPVOID)(ULONG_PTR)(g_gaddr[k] + OFF_LEVEL), lv, sizeof lv, &put) && put == sizeof lv) { wrote++; if (n > done) done = n; }
     }
     Freeze(g_game, FALSE);
-    if (!wrote) Toast(L"The move data could not be written. Press Find and try again.");
-    else if (!done) Toast(L"Those moves already are level %d.", level);
-    else Toast(L"%d %s set to level %d. Save the career to keep it.", done, done == 1 ? L"move" : L"moves", level);
+    if (!wrote) Toast(Tr(L"The move data could not be written. Press Find and try again."));
+    else if (!done) Toast(Tr(L"Those moves already are level %d."), level);
+    else Toast(done == 1 ? Tr(L"%d move set to level %d. Save the career to keep it.") : Tr(L"%d moves set to level %d. Save the career to keep it."), done, level);
 }
 
 static void Tick(void)
@@ -693,7 +695,7 @@ static void Tick(void)
         default:
             st[c] = g_shown[c] = ST_FAILED; if (g_fail[c] < 5) g_fail[c]++;
             g_next_try[c] = now + (1000u << g_fail[c]);        /* 2 s, 4 s ... 32 s */
-            if (g_fail[c] == 1) Toast(L"\"%s\" could not be written into the game. Trying again; if it stays, start this tool as administrator.", CHEATS[c].name);
+            if (g_fail[c] == 1) Toast(Tr(L"\"%s\" could not be written into the game. Trying again; if it stays, start this tool as administrator."), Tr(CHEATS[c].name));
         }
     }
     if (g_game && diff && !wait && !g_located && ++g_diffTicks >= 2 && (int)(now - g_locNext) >= 0) {   /* the code is loaded and is not 01.006's */
@@ -701,7 +703,7 @@ static void Tick(void)
         for (int c = 0; c < NCHEATS; c++) need[c] = st[c] == ST_DIFF;
         n = Locate(g_game, GUEST_BASE, need, &sure);
         g_located = sure >= 8 || ++g_locTries >= 20; g_locNext = GetTickCount() + 2000;      /* else it is still loading */
-        if (n) { KeepSave(g_game); Toast(L"Your game is another version: %d more %s found in it and can be used.", n, n == 1 ? L"cheat was" : L"cheats were"); SetEvent(g_wake); }
+        if (n) { KeepSave(g_game); Toast(n == 1 ? Tr(L"Your game is another version: %d more cheat was found in it and can be used.") : Tr(L"Your game is another version: %d more cheats were found in it and can be used."), n); SetEvent(g_wake); }
     }
     if (g_game) game = wait == NCHEATS ? G_STARTING : diff == NCHEATS ? G_OTHER_VERSION : G_CONNECTED;
 
@@ -960,6 +962,8 @@ int CoreSelfTest(void)
     {   int r = MovedSelfTest(); if (r) return r; }
     return 0;
 }
+
+#include "lang/lang.inc"   /* Tr() and the languages (lang.h) */
 
 #ifdef CORE_TEST_MAIN
 int main(void) { return CoreSelfTest(); }
