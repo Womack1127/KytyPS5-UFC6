@@ -1132,8 +1132,8 @@ at: Title of the message box Auto for my PC
 en: Auto for my PC
 
 at: Message box: Report a problem
-note: Only in test versions, the first sentence of the box, an empty line behind it. "the form" = the page on GitHub that opens. The measurements are numbers from the log: how fast the game ran and what it waited for
-en: This is a test version: the form gets the speed measurements of your last game, too.
+note: Only in test versions, the first sentence of the box, an empty line behind it. The measurements are numbers from the log: how fast the game ran and what it waited for. The box comes before anybody looks whether there are any, so keep the "if"
+en: This is a test version: if your last game wrote speed measurements, they are in the report, too.
 
 at: Message box: Report a problem
 en: This saves a zip in the _Reports folder with:\n  - your PC: Windows version, CPU, RAM, graphics card and driver, screen\n  - your launcher settings and folders\n  - the log of your last game\n\nYour Windows user name, PC name and player name are taken out.\n\nThen the GitHub issue page opens in your browser: say what happened and drag the zip into it. (A free GitHub account is needed to post.)\n\nMake the report?

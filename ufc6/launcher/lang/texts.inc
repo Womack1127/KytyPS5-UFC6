@@ -570,7 +570,7 @@ static const wchar_t *const LANG_TEXTS[] = {   /* every translatable text, sorte
     L"This PC:\n  %s, %d MB video memory%s\n  %d CPU threads, %d GB RAM, screen %dx%d\n\n",
     L"This graphics card cannot run the game (%s). Update its driver first. If that does not help, the game needs a newer card.",
     L"This is %s, not UFC 6",
-    L"This is a test version: the form gets the speed measurements of your last game, too.",
+    L"This is a test version: if your last game wrote speed measurements, they are in the report, too.",
     L"This may not be UFC 6",
     L"This saves a zip in the _Reports folder with:\n  - your PC: Windows version, CPU, RAM, graphics card and driver, screen\n  - your launcher settings and folders\n  - the log of your last game\n\nYour Windows user name, PC name and player name are taken out.\n\nThen the GitHub issue page opens in your browser: say what happened and drag the zip into it. (A free GitHub account is needed to post.)\n\nMake the r" L"eport\?",
     L"Those moves already are level %d.",

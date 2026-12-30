@@ -25,8 +25,7 @@ memroutes: v=1 sparse=1/1 spq=1 spspace=1048576MiB
 launcher: card-memory lines in this run: 0 tight, 0 failed
 card-memory: now at 150s, 4916 of 7321 MiB, limit 5909: cached buffers 659 textures 1340 driver 480; PC 1220
 latency: n 222, out 0, fg 227, draws 1860, all 49/57/119, pad 4.4/7.4/8.1, game 22/26/85, wait 0.0/0.0/0.0, card 22/26/86, show 0.6/1.0/7.6~
-gt-stops: stops=9.1 | regs=3751 stops=0.0 queue=0.0/108 card=0.0/24 | vertex=1890 stops=0.0 queue=0.0/6.0 card=0.0/0.0 | shader=12k stops=9.1 queue=9.1/304 card=0.0/0.0 | writes=233 by-address=0.0 looked=0.26
-launcher: no room here for windows-sched, fork-runs (see report.txt)
+launcher: no room here for gt-stops, windows-sched, fork-runs (see report.txt)
 """
 
 
@@ -299,8 +298,12 @@ class Pasted(unittest.TestCase):
 
     def test_a_block_that_lost_lines(self):
         rows = BLOCK.splitlines(True)  # After a crash there is less room in the link.
-        p = g.read("".join(rows[:2]) + "launcher: no room here for gt-buffers, memroutes, latency, gt-stops, windows-sched, fork-runs (see report.txt)\n")
+        p = g.read("".join(rows[:2]) + "launcher: no room here for gt-buffers, memroutes, latency, gt-stops, gt-draw, windows-sched, fork-runs (see report.txt)\n")
         self.assertEqual((p["lines"], p["refused"]), ([], {"not whole": 1}))
+
+    def test_after_a_crash(self):
+        p = g.read("launcher: the measurements are in report.txt\n")
+        self.assertEqual((p["lines"], p["refused"]), ([], {}))
 
     def test_blocks_of_one_pc(self):
         ten = g.answers(g.join([g.read(BLOCK) for _ in range(10)]), 3.0, 1.0)

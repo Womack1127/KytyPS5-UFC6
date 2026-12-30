@@ -1455,8 +1455,8 @@ en: Auto for my PC
 to:
 
 # at: Message box: Report a problem
-# note: Only in test versions, the first sentence of the box, an empty line behind it. "the form" = the page on GitHub that opens. The measurements are numbers from the log: how fast the game ran and what it waited for
-en: This is a test version: the form gets the speed measurements of your last game, too.
+# note: Only in test versions, the first sentence of the box, an empty line behind it. The measurements are numbers from the log: how fast the game ran and what it waited for. The box comes before anybody looks whether there are any, so keep the "if"
+en: This is a test version: if your last game wrote speed measurements, they are in the report, too.
 to:
 
 # at: Message box: Report a problem

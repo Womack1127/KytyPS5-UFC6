@@ -108,7 +108,7 @@ PLACES = {
     'StartUpdate': 'Message box: update', 'OfferUpdate': 'Title of the message box: a new version is there', 'OfferNvFiles': "Message box: NVIDIA's files are still coming",
     'WeakPcText': 'Message box at PLAY: the PC is too weak', 'Click': 'Message box', 'AutoText': 'Message box: Auto for my PC', 'AutoForPc': 'Title of the message box Auto for my PC',
     'UpdateText': 'Message box: a new version is there', 'NvFilesText': "Message box: NVIDIA's files are missing", 'AfterCrashText': 'Message box at PLAY after a crash',
-    'MakeReport': 'Message box: Report a problem', 'Proc': 'Message box', 'CrashText': 'Message box after a crash',
+    'MakeReport': 'Message box: Report a problem', 'ReportAskText': 'Message box: Report a problem', 'Proc': 'Message box', 'CrashText': 'Message box after a crash',
     'ShowGpuMenu': 'Settings > Display > GPU adapter', 'LaunchWeakPc': 'Message box at PLAY, one line of the list of weak parts',
     'LaunchValidatePaths': 'Settings > Advanced (badge beside a folder) and Home page (red box)', 'LaunchFormatSummaryRan': 'Home page, the line under UFC 6',
     'LaunchFpsLabel': 'Home page, the line under UFC 6', 'LaunchUpscalerName': 'Settings > Graphics > Upscaling, when PS5 Pro mode is not used',
