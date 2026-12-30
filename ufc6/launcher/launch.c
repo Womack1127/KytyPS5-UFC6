@@ -1657,11 +1657,13 @@ static int EnvFileNext(FILE *ef, wchar_t wn[128], wchar_t wv[384])      /* 0 = n
 {
     char line[512];
     while (fgets(line, sizeof line, ef)) {
-        line[strcspn(line, "\r\n")] = 0;
-        char *eq = strchr(line, '=');
-        if (!eq || line[0] == '#') continue;
+        char *name = strncmp(line, "\xEF\xBB\xBF", 3) ? line : line + 3;     /* the mark that Notepad can put at the start of a file */
+        name += strspn(name, " \t");
+        name[strcspn(name, "\r\n")] = 0;
+        char *eq = strchr(name, '=');
+        if (!eq || name[0] == '#') continue;
         *eq = 0;
-        if (MultiByteToWideChar(CP_UTF8, 0, line, -1, wn, 128) && MultiByteToWideChar(CP_UTF8, 0, eq + 1, -1, wv, 384)) return 1;
+        if (MultiByteToWideChar(CP_UTF8, 0, name, -1, wn, 128) && MultiByteToWideChar(CP_UTF8, 0, eq + 1, -1, wv, 384)) return 1;
     }
     return 0;
 }
@@ -1747,6 +1749,19 @@ void LaunchGetLastSession(LaunchSession *out)
         LaunchExitReason(out->exitCode, out->why, LWHY);
         if (out->why[0]) out->hint = LHINT_SAID;
     }
+}
+
+/* A game has started: what the next look at it needs. TryStarted comes last, because it writes all of this to the disk: a PC that freezes in this
+   game must not find the end of the game before it. */
+static void StartStored(const wchar_t *when, const wchar_t *log, int afterCrash, unsigned ran, int tryArm)
+{
+    RegWriteStr(L"launch.last_run", when);
+    RegWriteStr(L"launch.last_log", log);
+    AutoReportDue(log);   /* a report goes out when this game has ended (autoreport.inc) */
+    RegWriteDword(L"launch.last_exit", STILL_ACTIVE);
+    RegWriteDword(L"launch.after_crash", (DWORD)afterCrash);
+    RegWriteDword(L"launch.last_risk", ran);
+    TryStarted(tryArm, log);
 }
 
 static int g_skipAfterCrash;
@@ -1983,18 +1998,12 @@ int LaunchStart(const int *v, const LaunchConfig *cfg, wchar_t *msg, int n)
     g_game = game;
     lstrcpynW(g_gameRunDir, cfg->runDir, MAX_PATH);
 
-    RegWriteStr(L"launch.last_run", pretty);
-    RegWriteStr(L"launch.last_log", log);
     memcpy(g_playV, asked, sizeof g_playV);
-    AutoReportDue(log);   /* a report goes out when this game has ended (autoreport.inc) */
-    TryStarted(tryArm, log);
-    RegWriteDword(L"launch.last_exit", STILL_ACTIVE);
-    RegWriteDword(L"launch.after_crash", (DWORD)afterCrash);
     {   /* what this run really uses (v is this start's: DLSS may have become FSR), for the advice after a crash */
         unsigned ran = LaunchRiskBits(v) | LRISK_SAVED;
         if (!mt) ran &= ~(unsigned)LRISK_MT;
         if (!lowlat) ran &= ~(unsigned)LRISK_LOWLAT;
-        RegWriteDword(L"launch.last_risk", ran);
+        StartStored(pretty, log, afterCrash, ran, tryArm);
     }
 
     if (v[LO_DIAG]) {

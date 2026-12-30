@@ -13,9 +13,15 @@ static const char TT_HEAPS[] = "descriptor-buffer: blocks=160246 reuse=83.1% wri
 static const char TT_OFF[] = "draw-template: KYTY_DRAW_TEMPLATE=1 requires KYTY_DESCRIPTOR_BUFFER=1; staying off";
 static const char TT_BYE[] = "Closed by the player\n";
 
-static struct { LaunchConfig c; wchar_t env[32768], envTxt[MAX_PATH], log[MAX_PATH], first[160]; int games, dump; LaunchSession s; } g_tt;
+static struct { LaunchConfig c; wchar_t env[32768], envTxt[MAX_PATH], log[MAX_PATH], first[160]; int games, dump, disk; LaunchSession s; } g_tt;
 static double g_ttRan;
 
+static void TtDisk(void)                                                 /* what a PC that freezes at this moment finds afterwards: this game, no end of an older one */
+{
+    wchar_t w[MAX_PATH]; TryGame g; DWORD e = 0, a = 0, r = 0;
+    RegReadDword(L"launch.last_exit", &e); RegReadDword(L"launch.after_crash", &a); RegReadDword(L"launch.last_risk", &r);
+    g_tt.disk += e == STILL_ACTIVE && a == 1 && r == 7 && RegReadStr(L"launch.last_log", w, MAX_PATH) && !wcscmp(w, g_tt.log) && TryGameRead(&g) && g.ended == TG_OPEN && !wcscmp(g.log, g_tt.log) ? 1 : 100;
+}
 static int TtArm(const wchar_t *env)                                     /* what the four switches of this environment are together, -1 = nothing that an arm has */
 {
     static const char *const HAS[NTRIES] = { "0000", "1100", "1111", "1110" };      /* written down here once more, not taken from TRIES */
@@ -41,7 +47,9 @@ static int TtGame(const char *log, DWORD code, double ran)
     _snwprintf(name, 40, L"play_%d.log", ++g_tt.games); JoinPath(g_tt.log, MAX_PATH, g_tt.c.runDir, name);
     BufAdd(&b, log, strlen(log)); WriteBuf(g_tt.log, &b); free(b.p);
     g_ttRan = ran;
-    RegWriteStr(L"launch.last_log", g_tt.log); AutoReportDue(g_tt.log); TryStarted(pick, g_tt.log); RegWriteDword(L"launch.last_exit", STILL_ACTIVE);
+    g_tt.disk = 0; StartStored(L"2026-12-30 10:00", g_tt.log, 1, 7, pick);  /* as LaunchStart does it */
+    if (g_tt.disk != (pick != TRY_NONE)) return -6;                      /* everything that the next look needs was there when it went to the disk, once */
+    RegWriteDword(L"launch.after_crash", 0);
     LaunchGetLastSession(&g_tt.s);
     if (g_tt.s.tryOff) return -3;                                        /* not before its end */
     if (code != STILL_ACTIVE) RegWriteDword(L"launch.last_exit", code);
@@ -53,31 +61,45 @@ static int TtGame(const char *log, DWORD code, double ran)
 static int TtFirst(const wchar_t *want) { if (wcscmp(g_tt.first, want)) { if (g_tt.dump) printf("%ls\n  not %ls\n", g_tt.first, want); return 0; } return 1; }
 
 /* Many games in a row. what: how each one ends; the letter behind it: the arm it must have had.
-   (a check game has 4 windows of 30 seconds in a fight if nothing else is said)
-   n normal, c crash with a code, f a fatal error in the log and code 0, s ended itself, u nobody saw it, but the log has a normal end, g nobody saw it and the log just stops,
-   F a check game that is fine, D one with a difference, M too few comparisons, T only 3 windows of a fight, W ten minutes in menus, Z no gt-where lines at all, A no line, O the engine stays off, L a difference only behind the last line, X nobody saw it and the log is gone
-   P normal, and the player says that the picture was wrong
+   n normal, c crash with a code, f a fatal error in the log and code 0, s ended itself, u nobody saw it, but the log has a normal end, g nobody saw it and the log just stops
+   P normal, and the player says that the picture was wrong, X nobody saw it and the log is gone
+   A check game has six times 30 seconds, two of them in menus, and 100,000 comparisons in the four of a fight:
+   F fine, D one difference, L one only behind the last line, M one comparison less (and many in the menus), T only 3 windows of a fight, W ten minutes in menus,
+   G all comparisons in menus, then a fight that adds none, Z no gt-where lines, A no draw-template line, N the same, but it never drew, O the engine stays off
    arms: b d c w (draw) m (manual) - (none) */
+static int TtLog(char *log, char w)
+{
+    static const int DRAWS[6] = { 1000, 310, 1416, 1890, 999, 1200 };
+    char line[1200], pair[60]; int k = sprintf(log, "Fork build x\ngt-where: on, a line every 30 seconds (KYTY_GT_WHERE)\n"), d = 0;
+    if (w != 'O') k += sprintf(log + k, "%s\n", TT_HEAPS); else k += sprintf(log + k, "%s\n", TT_OFF);
+    for (int x = 0; x < (w == 'W' ? 20 : 6); x++) {
+        const int menu = w == 'W' || DRAWS[x % 6] < 1000 || (w == 'T' && x == 5);
+        for (int e = 0; e < 2; e++) {                                    /* the first and the last line of these 30 seconds */
+            if (e) d += menu ? 4000000 : w == 'G' ? 0 : w == 'M' && x == 5 ? 24999 : w == 'T' ? 900000 : 25000; else d += 90000;      /* (90,000 across the border: nobody knows whose) */
+            sprintf(pair, "%d/%d", w == 'D' && x == 5 && e, d); sprintf(line, TT_LINE "\n", pair);
+            if (w != 'A' && w != 'N' && w != 'O') k += sprintf(log + k, "%s", line);
+        }
+        if (w != 'Z') k += sprintf(log + k, "gt-where: first=21.9 wait=18.8 cpu=89 | regs=8.1 | draws=%d disp=322 fps=54 looks=2670\n", w == 'N' ? 99 : menu ? 999 - x : DRAWS[x]);
+    }
+    if (w == 'L') k += sprintf(log + k, "draw-template verify-diff #1: bias: depth bias (tmpl=0x1 vs full=0x2)\n");
+    if (w == 'f') k += sprintf(log + k, "--- Error ---\nsomething failed\n");
+    if (w == 's') k += sprintf(log + k, "return from main = 0\n");
+    if (!strchr("cfg", w)) k += sprintf(log + k, "%s", TT_BYE);
+    return k;
+}
 static int TtRun(const char *what)
 {
-    static char log[8000]; char line[1200];
+    static char log[60000];
     for (int i = 0; what[i]; i += 3) {
-        const char w = what[i]; const char *pair = w == 'D' ? "3/250000" : w == 'M' ? "0/99999" : w == 'T' || w == 'L' ? "0/250000" : w == 'W' || w == 'Z' ? "0/90000000" : "0/100000"; int k = sprintf(log, "Fork build x\n"), arm;
-        if (w != 'O') k += sprintf(log + k, "%s\n", TT_HEAPS);
-        if (w == 'O') k += sprintf(log + k, "%s\n", TT_OFF); else if (w != 'A') { sprintf(line, TT_LINE "\n", "0/7"); k += sprintf(log + k, "%s", line); sprintf(line, TT_LINE "\n", pair); k += sprintf(log + k, "%s", line); }
-        for (int x = 0; x < (w == 'Z' ? 0 : w == 'W' ? 20 : 6); x++)     /* two of these six are menus */
-            k += sprintf(log + k, "gt-where: first=21.9 wait=18.8 cpu=89 | regs=8.1 | draws=%d disp=322 fps=54 looks=2670\n", w == 'W' ? 310 + x : x == 1 || x == 4 ? 999 : x == 5 && w == 'T' ? 400 : 1000 + 416 * x);
-        if (w == 'L') k += sprintf(log + k, "draw-template verify-diff #1: bias: depth bias (tmpl=0x1 vs full=0x2)\n");
-        if (w == 'f') k += sprintf(log + k, "--- Error ---\nsomething failed\n");
-        if (w == 's') k += sprintf(log + k, "return from main = 0\n");
-        if (!strchr("cfg", w)) sprintf(log + k, "%s", TT_BYE);
+        const char w = what[i]; int arm;
+        TtLog(log, w);
         if (w == 'X') {                                                  /* the log is taken away between the end and the look at it */
             wchar_t keep[MAX_PATH]; lstrcpynW(keep, g_tt.c.runDir, MAX_PATH);
             const int pick = TryPick(g_tt.envTxt, 0);
             TryStarted(pick, L"Z:\\no such folder\\x_play.log"); RegWriteStr(L"launch.last_log", L"Z:\\no such folder\\x_play.log"); RegWriteDword(L"launch.last_exit", STILL_ACTIVE);
             LaunchGetLastSession(&g_tt.s); LaunchTryEnded(&g_tt.s); arm = pick;
-        } else arm = TtGame(log, w == 'c' ? 0xC0000005u : strchr("ugX", w) ? STILL_ACTIVE : 0, w == 'W' || w == 'Z' ? 600 : 120);
-        if (w == 'P') { LaunchTryLooked(&g_tt.s); LaunchTryLooked(&g_tt.s); TrySummary(g_tt.log, g_tt.first); }
+        } else arm = TtGame(log, w == 'c' ? 0xC0000005u : strchr("ugX", w) ? STILL_ACTIVE : 0, w == 'W' ? 600 : 180);
+        if (w == 'P') { LaunchTryLooked(&g_tt.s, 1); LaunchTryLooked(&g_tt.s, 1); TrySummary(g_tt.log, g_tt.first); }
         if (arm < 0 || "bdcw-m"[arm] != what[i + 1]) { if (g_tt.dump) printf("%s\n  game %d (%c%c): arm %d\n", what, i / 3, w, what[i + 1], arm); return 0; }
         if (!what[i + 2]) break;
     }
@@ -92,16 +114,16 @@ static int TtStates(void)
         { "nb", L"try=base | try-n=1", 9271 }, { "nb nd nd", L"try=desc | try-n=2", 9271 },
         { "nb nd nd Fc nb nw nd nb nw nd nb", L"try=base | try-n=4", 9271 },
         { "nb nd nd Mc", L"try=check | try-n=1", 9272 }, { "nb nd nd Mc nb nd Tc nb nd Fc nb nw", L"try=draw | try-n=1", 9272 },      /* not enough: again, not in every game */
-        { "nb nd nd Wc nb nd Wc nb nd Zc nb nd Wc", L"try=check | try-n=4", 9272 }, { "nb nd nd Wc nb nd Fc nb nw", L"try=draw | try-n=1", 9272 },      /* menus never unlock it, however long and however much is compared */
+        { "nb nd nd Wc nb nd Wc nb nd Zc nb nd Wc", L"try=check | try-n=4", 9272 }, { "nb nd nd Wc nb nd Fc nb nw", L"try=draw | try-n=1", 9272 }, { "nb nd nd Gc nb nd Nc nb nd Gc", L"try=check | try-n=3", 9272 },      /* menus never unlock it, however long and however much is compared */
         { "nb nd nd Fc nb Pw nb nd nb nd", L"try=desc | try-n=4 | try-locked=draw:look", 9274 }, { "nb Pd nb nb", L"try=base | try-n=3 | try-locked=desc:look", 9274 }, { "nb nd nd Fc nb nw Pd nb nb", L"try=base | try-n=4 | try-locked=desc:look", 9274 },
-        { "nb nd nd Fc nb cw nb Pd nb", L"try=base | try-n=4 | try-locked=desc:look,draw:crash", 9274 }, { "Pb nd nd Pc nb nw", L"try=draw | try-n=1", 9274 },      /* not in a game without one, nor in a check game, whose picture is made the normal way */
+        { "nb nd nd Fc nb cw nb Pd nb", L"try=base | try-n=4 | try-locked=desc:look,draw:crash", 9274 }, { "Pb nd nd Pc nb nb", L"try=base | try-n=3 | try-locked=desc:look", 9274 },      /* not in a game without one; in a check game it was "desc" */
         { "nb nd nd Dc nb nd nb nd", L"try=desc | try-n=4 | try-locked=draw:diff", 9272 }, { "nb nd nd Lc nb nd", L"try=desc | try-n=3 | try-locked=draw:diff", 9272 },
         { "nb nd nd Ac nb nd", L"try=desc | try-n=3 | try-locked=check:absent", 9272 }, { "nb nd nd Oc nb nb", L"try=base | try-n=3 | try-locked=desc:absent", 9272 },
         { "cb cb nb cd nb nb nb", L"try=base | try-n=6 | try-locked=desc:crash", 9274 },                 /* a crash in a game without a try: the same again */
         { "nb nd cd nb nb", L"try=base | try-n=3 | try-locked=desc:crash", 9274 }, { "nb nd nd cc nb nd nb", L"try=base | try-n=3 | try-locked=check:crash", 9274 },
         { "nb nd nd Fc nb cw nb nd nb nd", L"try=desc | try-n=4 | try-locked=draw:crash", 9274 }, { "nb nd nd Fc nb nw cd nb nb", L"try=base | try-n=4 | try-locked=desc:crash", 9274 },
         { "nb nd nd Dc nb cd nb nb", L"try=base | try-n=4 | try-locked=desc:crash,draw:diff", 9274 },
-        { "nb fd nb nb", L"try=base | try-n=3 | try-locked=desc:crash", 9273 }, { "nb sd nb nb", L"try=base | try-n=3 | try-locked=desc:crash", 9273 }, { "nb gd nb", L"try=base | try-n=2 | try-locked=desc:crash", 9273 },
+        { "nb fd nb nb", L"try=base | try-n=3 | try-locked=desc:crash", 9273 }, { "nb sd nb nb", L"try=base | try-n=3 | try-locked=desc:unseen", 9273 }, { "nb gd nb", L"try=base | try-n=2 | try-locked=desc:unseen", 9273 }, { "nb nd nd Fc nb gw nb cd", L"try=desc | try-n=3 | try-locked=desc:crash,draw:unseen", 9273 },
         { "ub ud ud nc", L"try=check | try-n=1", 9273 }, { "gb gb sb fb nb", L"try=base | try-n=5", 9273 }, { "nb Xd nd nd", L"try=desc | try-n=3", 9273 } };
     for (int i = 0; i < (int)(sizeof RUNS / sizeof RUNS[0]); i++) { TtNew(); if (!TtRun(RUNS[i].games) || !TtFirst(RUNS[i].says)) return RUNS[i].code; }
 
@@ -114,13 +136,28 @@ static int TtStates(void)
         LaunchCrashAdvice(&g_tt.s, LRISK_MT, a, LADVICE); if (wcsstr(a, L"speed-up")) return 9274; }
 
     /* "The picture looked wrong": to be said only of the last game, and of one with another picture that ended normally */
-    {   static const struct { const char *games; int look; } LOOK[] = { { "nb", 0 }, { "nb nd", 1 }, { "nb ud", 1 }, { "nb Pd", 2 }, { "nb cd", 0 }, { "nb gd", 0 }, { "nb nd nd Fc", 0 }, { "nb nd nd Fc nb nw", 1 }, { "nb nd nd Fc nb Pw", 2 }, { "nb nd nd Fc nb nw nd nb", 0 } };
+    {   static const struct { const char *games; int look; } LOOK[] = { { "nb", 0 }, { "nb nd", 1 }, { "nb ud", 1 }, { "nb Pd", 2 }, { "nb cd", 0 }, { "nb gd", 0 }, { "nb nd nd Fc", 1 }, { "nb nd nd Pc", 2 }, { "nb nd nd Fc nb nw", 1 }, { "nb nd nd Fc nb Pw", 2 }, { "nb nd nd Fc nb nw nd nb", 0 } };
         for (int i = 0; i < (int)(sizeof LOOK / sizeof LOOK[0]); i++) {
             TtNew(); if (!TtRun(LOOK[i].games) || g_tt.s.tryLook != LOOK[i].look) return 9274;
             LaunchGetLastSession(&g_tt.s); if (g_tt.s.tryLook != LOOK[i].look) return 9274;                /* also when the launcher starts again */
-            RegWriteStr(L"launch.last_log", L"a game after it"); LaunchGetLastSession(&g_tt.s); LaunchTryLooked(&g_tt.s); if (g_tt.s.tryLook) return 9274; }
+            RegWriteStr(L"launch.last_log", L"a game after it"); LaunchGetLastSession(&g_tt.s); LaunchTryLooked(&g_tt.s, 1); LaunchTryLooked(&g_tt.s, 0); if (g_tt.s.tryLook) return 9274; }
         TtNew(); if (!TtRun("nb nd")) return 9274;
-        g_ownVer = L"v1.4-test2"; LaunchGetLastSession(&g_tt.s); LaunchTryLooked(&g_tt.s); if (g_tt.s.tryLook) return 9274; }      /* another version's game */
+        g_ownVer = L"v1.4-test2"; LaunchGetLastSession(&g_tt.s); LaunchTryLooked(&g_tt.s, 1); if (g_tt.s.tryLook) return 9274; }      /* another version's game */
+
+    /* and taken back: the state is what it was, letter by letter, as often as he likes; not after the next game */
+    static const char *const BACK[] = { "nb nd", "nb nd nd Fc", "nb nd nd Dc", "nb nd nd Fc nb nw", "nb nd nd Fc nb cw nb nd" };
+    for (int i = 0; i < 5; i++) {
+        wchar_t was[200], now[200];
+        TtNew(); if (!TtRun(BACK[i]) || !RegReadStr(L"launch.try_state", was, 200)) return 9274;
+        LaunchTryLooked(&g_tt.s, 0); if (g_tt.s.tryLook != 1) return 9274;
+        for (int k = 0; k < 2; k++) {
+            LaunchTryLooked(&g_tt.s, 1); if (g_tt.s.tryLook != 2 || !RegReadStr(L"launch.try_state", now, 200) || !wcscmp(was, now)) return 9274;
+            LaunchTryLooked(&g_tt.s, 0); if (g_tt.s.tryLook != 1 || !RegReadStr(L"launch.try_state", now, 200) || wcscmp(was, now)) return 9274;
+        }
+        LaunchTryLooked(&g_tt.s, 1); RegWriteStr(L"launch.try_undo", L"x"); LaunchTryLooked(&g_tt.s, 0); if (g_tt.s.tryLook != 2) return 9274;      /* nothing to go back to: the lock stays */
+        if (!TtRun("nb")) return 9274;
+        LaunchTryLooked(&g_tt.s, 0); if (g_tt.s.tryLook) return 9274;
+    }
 
     /* a next version starts from the beginning; the last game of the old one says nothing about it */
     TtNew(); if (!TtRun("nb nd nd Dc cb")) return 9271;
@@ -135,6 +172,8 @@ static int TtStates(void)
         L"v1.4-test1|2|1|1|0,0,0,0|1,1,1,1x", L"v1.4-test1|2|1|1|0,0,0,0|1,1,1,99999999999", L"v1.4-test|2|1|1|0,0,0,0|1,1,1,1", L"v1.4-test1|-1|1|1|0,0,0,0|1,1,1,1", L"v1.4-test10|2|1|1|0,0,0,0|1,1,1,1" };
     for (int i = 0; i < (int)(sizeof BROKEN / sizeof BROKEN[0]); i++) { TtNew(); RegWriteStr(L"launch.try_state", BROKEN[i]); if (!TtRun("nb nd")) return 9271; }
     TtNew(); RegWriteStr(L"launch.try_state", L"v1.4-test1|2|1|1|0,0,0,0|1,1,1,1"); if (!TtRun("nw nd")) return 9271;
+    TtNew(); RegWriteStr(L"launch.try_state", L"v1.4-test1|2|1|1|0,1,1,0|1,1,1,1"); if (!TtRun("nb nb")) return 9271;      /* contradictions: locked is what is built on something locked */
+    TtNew(); RegWriteStr(L"launch.try_state", L"v1.4-test1|0|3|0|0,1,0,0|1,1,1,1"); if (!TtRun("nb nb")) return 9271;
     TtNew(); RegWriteStr(L"launch.try_state", L"v1.4-test1|2|1|0|0,0,0,0|1,1,1,1"); if (!TtRun("nd nb")) return 9271;      /* "draw" never without a check that was fine */
     return 0;
 }
@@ -142,31 +181,38 @@ static int TtStates(void)
 /* The lines of a check game, by themselves. */
 static int TtChecks(void)
 {
-    static const struct { const char *end; int windows; const char *draws; int is; } CHECKS[] = {
-        { "0/100000", 4, "1000", TC_FINE }, { "0/99999", 40, "1500", TC_MORE }, { "0/100000", 3, "1500", TC_MORE }, { "0/100000", 4, "999", TC_MORE }, { "0/90000000", 20, "310", TC_MORE }, { "0/90000000", 0, "", TC_MORE }, { "0/90000000", 20, "?", TC_MORE },
-        { "1/100000", 4, "1500", TC_DIFF }, { "1/7", 0, "", TC_DIFF }, { "0/18000000000000000000", 4, "1500", TC_FINE },
-        { "0/100000 | diff: none | tables=3 MiB=178.4", 4, "1500", TC_FINE }, { "9/100000 | diff: bias=2 push=7 | tables=3 MiB=178.4", 4, "1500", TC_DIFF }, { "0/", 4, "1500", TC_MORE }, { "/100000", 4, "1500", TC_MORE }, { "0", 4, "1500", TC_MORE }, { "?/?", 4, "1500", TC_MORE } };
-#define TT_WHERE "gt-where: first=1 | draws=1500 looks=1\n"
-#define TT_FIGHT TT_WHERE TT_WHERE TT_WHERE TT_WHERE
+#define D(pair) "draw-template: hits=1/2 (5.0%) entries=1 verify-diff=" pair " | miss: stages=1\n"
+#define G(draws) "gt-where: first=1 | draws=" draws " disp=1500 looks=1\n"
+#define FIGHT3 "gt-where: on, a line every 30 seconds (KYTY_GT_WHERE)\n" D("0/0") D("0/7") D("0/25000") G("1000") D("0/25000") D("0/50000") G("1000") D("0/50000") D("0/75000") G("1000")
+#define IDLE4 D("0/900000") G("1500") D("0/900000") G("1500") D("0/900000") D("0/900000") G("1500") D("0/900000") G("1500")
+    static const struct { const char *log; double ran; int is; } CHECKS[] = {
+        { FIGHT3 D("0/75000") D("0/100000") G("1000"), 125, TC_FINE }, { FIGHT3 D("0/75000") D("0/99999") G("1500"), 9999, TC_MORE }, { FIGHT3 D("0/75000") D("0/9900000") G("999"), 600, TC_MORE }, { FIGHT3 D("0/75000") D("0/9900000"), 600, TC_MORE },
+        { FIGHT3 D("0/75000") D("0/100000") G("?"), 600, TC_MORE }, { FIGHT3 G("1500") D("0/75000") D("0/100000"), 600, TC_MORE }, { FIGHT3 D("0/75000") D("1/100000") G("1000"), 600, TC_DIFF }, { FIGHT3 D("0/75000") D("0/100000") G("1000") D("1/100001"), 600, TC_DIFF },
+        { FIGHT3 D("0/75000") D("0/18000000000000000000") G("1000"), 600, TC_FINE }, { FIGHT3 D("0/75000") D("0/100000") G("1000") "draw-template: new=1\n", 600, TC_MORE },
+        { FIGHT3 "draw-template: new=5 verify-diff=0/75000 hits=1/2\ndraw-template: verify-diff=0/100000 | diff: none | tables=3 MiB=178.4\n" G("1000"), 600, TC_FINE },
+        { FIGHT3 D("0/75000") D("0/100000") G("1000") "draw-template: a=1 verify-diff=2/2000", 600, TC_FINE },                          /* a line that is not finished */
+        { FIGHT3 D("0/75000") "[... 5 MB cut from the middle of this log ...]\n" D("0/9900000") G("1000"), 600, TC_MORE },             /* nobody knows what was in between */
+        { D("0/100000") G("310") D("0/100000") G("1500") D("0/100000") G("1500") D("0/100000") G("1500") D("0/100000") G("1500"), 600, TC_MORE },   /* all of them in menus */
+        { D("0/7") D("0/900000") G("310") IDLE4, 600, TC_MORE }, { D("0/7") G("310") IDLE4 D("0/1800000") G("310"), 600, TC_MORE },     /* also when a menu's come just before the fight, or behind it */
+        { D("0/") G("1500"), 600, TC_MORE }, { D("/100000"), 600, TC_MORE }, { D("0"), 600, TC_MORE }, { D("?/?"), 600, TC_MORE }, { D("1/7"), 5, TC_DIFF },
+        { "x\n" G("1500"), 120, TC_NOTHING }, { "x\n" G("100"), 120, TC_NOTHING }, { "descriptor-buffer: x verify-diff=0/200000\nx draw-template: verify-diff=0/2\n" G("1500"), 120, TC_ABSENT },
+        { "x\n" G("1500"), 119, TC_MORE }, { "x\n" G("1500"), -1, TC_MORE }, { "x\n" G("99"), 900, TC_MORE }, { "x\n" G("?"), 900, TC_MORE }, { "descriptor-buffer: x\n", 900, TC_MORE }, { "", 900, TC_MORE } };      /* it never drew: nobody knows */
     static char t[8000]; Buf b = { t, 0, 0 }; int k;
     for (int i = 0; i < (int)(sizeof CHECKS / sizeof CHECKS[0]); i++) {
-        k = sprintf(t, "gt-where: on, a line every 30 seconds (KYTY_GT_WHERE)\r\n" TT_LINE "\r\n", "0/9"); k += sprintf(t + k, TT_LINE "\r\nx\r\n", CHECKS[i].end);
-        for (int x = 0; x < CHECKS[i].windows; x++) k += sprintf(t + k, "gt-where: first=1 | draws=%s disp=1500 looks=1\r\n", CHECKS[i].draws);
-        b.n = (size_t)k;
-        if (TryCheck(&b, 600) != CHECKS[i].is) { if (g_tt.dump) printf("check %d\n", i); return 9272; }
+        b.n = (size_t)sprintf(t, "%s", CHECKS[i].log);
+        if (TryCheck(&b, CHECKS[i].ran) != CHECKS[i].is) { if (g_tt.dump) printf("check %d\n", i); return 9272; }
     }
+#undef D
+#undef G
+#undef FIGHT3
+#undef IDLE4
 #define TT(text) (b.n = (size_t)sprintf(t, "%s", text), &b)
-    k = sprintf(t, TT_FIGHT "draw-template: new=5 verify-diff=0/123456 hits=1/2\n"); b.n = (size_t)k; if (TryCheck(&b, 120) != TC_FINE) return 9272;            /* the names count, not the order */
-    k = sprintf(t, TT_FIGHT "draw-template: a=1 verify-diff=0/200000\ndraw-template: a=1 verify-diff=2/2000"); b.n = (size_t)k; if (TryCheck(&b, 120) != TC_FINE) return 9272;      /* a line that is not finished */
-    k = sprintf(t, "descriptor-buffer: x verify-diff=0/200000\nx draw-template: verify-diff=0/200000\n"); b.n = (size_t)k; if (TryCheck(&b, 120) != TC_ABSENT) return 9272;      /* not its line */
-    if (TryCheck(TT("x\n"), 119) != TC_MORE || TryCheck(TT("x\n"), 120) != TC_NOTHING || TryCheck(TT("descriptor-buffer: x\n"), 120) != TC_ABSENT) return 9272;
     k = sprintf(t, "%s\n", TT_OFF); b.n = (size_t)k; if (TryCheck(&b, 5) != TC_NOTHING) return 9272;
-    b.n = 0; if (TryCheck(&b, 5) != TC_MORE || TryCheck(&b, 500) != TC_NOTHING) return 9272;
-    b.p = NULL; if (TryCheck(&b, 5) != TC_MORE) return 9272;
+    b.p = NULL; b.n = 0; if (TryCheck(&b, 5) != TC_MORE || TryCheck(&b, 500) != TC_MORE) return 9272;
     b.p = t;
-    if (TryEnding(TT("Closed by the player\n"), 0, 0) != TE_NORMAL || TryEnding(TT("x\n"), 0, 0) != TE_BAD || TryEnding(TT("x\n"), 1, 0) != TE_NORMAL || TryEnding(TT(TT_BYE), 1, 1) != TE_BAD || TryEnding(NULL, 0, 0) != TE_UNKNOWN ||
-        TryEnding(NULL, 1, 0) != TE_NORMAL || TryEnding(NULL, 1, 3) != TE_BAD || TryEnding(TT("--- Fatal Error ---\nx\nClosed by the player\n"), 1, 0) != TE_BAD || TryEnding(TT("Last words (round 1): x\n"), 1, 0) != TE_BAD ||
-        TryEnding(TT("return from main = 0\nClosed by the player\n"), 1, 0) != TE_BAD || TryEnding(TT("say: Closed by the player\n"), 0, 0) != TE_BAD) return 9273;
+    if (TryEnding(TT("Closed by the player\n"), 0, 0) != TE_NORMAL || TryEnding(TT("x\n"), 0, 0) != TE_UNSEEN || TryEnding(TT("x\n"), 1, 0) != TE_NORMAL || TryEnding(TT(TT_BYE), 1, 1) != TE_CRASH || TryEnding(NULL, 0, 0) != TE_UNKNOWN ||
+        TryEnding(NULL, 1, 0) != TE_NORMAL || TryEnding(NULL, 1, 3) != TE_CRASH || TryEnding(TT("--- Fatal Error ---\nx\nClosed by the player\n"), 1, 0) != TE_CRASH || TryEnding(TT("Last words (round 1): x\n"), 0, 0) != TE_CRASH ||
+        TryEnding(TT("return from main = 0\nClosed by the player\n"), 1, 0) != TE_UNSEEN || TryEnding(TT("say: Closed by the player\n"), 0, 0) != TE_UNSEEN) return 9273;
 #undef TT
     return 0;
 }
@@ -175,6 +221,7 @@ static int TtChecks(void)
 static int TtNone(void)
 {
     static const char *const HAND[] = { "KYTY_DRAW_TEMPLATE=1\n", "KYTY_VERIFY_DRAW_TEMPLATE=0\n", "# x\nKYTY_WIN_POWER=1\r\nkyty_descriptor_buffer=1\r\n", "KYTY_DEBUG_DESCRIPTOR_BUFFER=\n" };
+    static const char *const MARKED[] = { "\xEF\xBB\xBFKYTY_DRAW_TEMPLATE=1\r\nKYTY_WIN_POWER=0\r\n", " KYTY_DRAW_TEMPLATE=1\n\tKYTY_WIN_POWER=0\n", "\xEF\xBB\xBF \t KYTY_DRAW_TEMPLATE=1\n  \t# KYTY_WIN_POWER=1\n KYTY_WIN_POWER=0\n" };
     static const char *const NOHAND[] = { "", "# KYTY_DRAW_TEMPLATE=1\n", "KYTY_WIN_POWER=0\nKYTY_DRAW_TEMPLATES=1\n", "KYTY_DRAW_TEMPLATE\n" };
     DWORD d; TryState t; wchar_t w[200], was[200];
 #define SAME() (RegReadStr(L"launch.try_state", w, 200) && !wcscmp(w, was))
@@ -193,9 +240,16 @@ static int TtNone(void)
         if (!EnvIs(g_tt.env, L"KYTY_DRAW_TEMPLATE", i == 0 ? L"1" : NULL) || !EnvIs(g_tt.env, L"KYTY_VERIFY_DRAW_TEMPLATE", i == 1 ? L"0" : NULL) || !EnvIs(g_tt.env, L"KYTY_DEBUG_DESCRIPTOR_BUFFER", NULL)) return 9270;      /* what the file says, and nothing beside it */
     }
     RegWriteDword(L"launch.last_exit", 0);
+    for (int i = 0; i < 3; i++) {                                        /* Notepad's mark, blanks and tabs: the line counts, for the game and for this */
+        PutText(g_tt.envTxt, MARKED[i]);
+        if (TtGame("x\n", 0, 500) != TRY_MANUAL || !SAME()) return 9270;
+        if (!EnvIs(g_tt.env, L"KYTY_DRAW_TEMPLATE", L"1") || !EnvIs(g_tt.env, L"KYTY_WIN_POWER", L"0") || !EnvIs(g_tt.env, L"KYTY_DESCRIPTOR_BUFFER", NULL)) return 9270;
+    }
     for (int i = 0; i < 4; i++) { PutText(g_tt.envTxt, NOHAND[i]); if (TtStart() != TRY_DESC) return 9270; }
     PutText(g_tt.envTxt, "");
     if (!TtRun("nd Fc nb nw")) return 9275;                              /* it goes on where it was */
+    if (!TtRun("cd")) return 9275;                                       /* a game without an arm: what is locked is said all the same */
+    LaunchTriesSet(0); if (!TtRun("n-") || !TtFirst(L"try=none | try-n=0 | try-locked=desc:crash")) return 9275;
 
     /* switched off in the middle: a game that has a try crashes after the player said no: it stays off all the same */
     for (int how = 0; how < 2; how++) {
@@ -212,7 +266,7 @@ static int TtNone(void)
         const int bad = g_tt.s.tryOff || t.lock[TRY_DESC] || TryPick(g_tt.envTxt, 0) != TRY_NONE || TtStart() != 0;
         CloseHandle(h); if (bad) return 9275;
         RegWriteStr(L"launch.last_log", L"another"); RegWriteDword(L"launch.last_exit", 0);              /* a game was started since: this one's end is in its own log */
-        LaunchGetLastSession(&g_tt.s); LaunchTryEnded(&g_tt.s); TryStateRead(&t); if (g_tt.s.tryOff || t.lock[TRY_DESC] != TL_CRASH) return 9275; }
+        LaunchGetLastSession(&g_tt.s); LaunchTryEnded(&g_tt.s); TryStateRead(&t); if (g_tt.s.tryOff || t.lock[TRY_DESC] != TL_UNSEEN) return 9275; }
 
     /* never asked, no form, a release: no switch is set, whatever stands there, and nothing is stored */
     for (int k = 0; k < 3; k++) {
@@ -247,6 +301,7 @@ static int TtReports(const wchar_t *run)
 
     /* every arm reaches us: on one day one report of each after a normal end, three in all, two of games without an arm */
     static const struct { const char *games; const wchar_t *state; const char *sent; } DAY[] = {
+        { "nw nd nb gw nb nd", L"2|1|1|0,0,0,0", "111100" }, { "gw nb gd nb", L"2|1|1|0,0,0,0", "1110" }, { "sw nb", L"2|1|1|0,0,0,0", "11" }, { "cb nb", L"2|0|1|0,0,0,0", "11" },      /* what locks its arm is a bad end here, too, however short it was */
         { "nb nw nd nb", L"2|0|1|0,0,0,0", "1110" }, { "nb nb nb", L"2|0|1|0,1,1,1", "100" }, { "nb nd nd Fc nb nw", L"0|0|0|0,0,0,0", "110100" }, { "n- n- n-", L"2|0|1|0,0,0,0", "110" }, { "n- n- nb nw", L"2|0|1|0,0,0,0", "1110" },
         { "nb nw n- n-", L"2|0|1|0,0,0,0", "1110" }, { "nb nw cd cb fb fb nb", L"2|0|1|0,0,0,0", "1110100" } };      /* the last one: the same crash goes once, two after a bad end */
     for (int i = 0; i < (int)(sizeof DAY / sizeof DAY[0]) && !bad; i++) {
@@ -256,7 +311,7 @@ static int TtReports(const wchar_t *run)
         for (int x = 0; DAY[i].sent[x] && !bad; x++) {
             const char one[3] = { DAY[i].games[3 * x], DAY[i].games[3 * x + 1], 0 }; const int was = g_atPost.calls;
             LaunchTriesSet(one[1] != '-'); if (!TtRun(one)) bad = 9277;
-            g_ttRan = 600; LaunchAutoReport(j->v, &g_tt.c, j->extra, &g_tt.s, NULL, 0);
+            g_ttRan = strchr("cfgs", one[0]) ? 5 : 600; LaunchAutoReport(j->v, &g_tt.c, j->extra, &g_tt.s, NULL, 0);
             for (int q = 0; q < 300 && (!RegReadStr(L"launch.report_due", w, 200) || w[0]); q++) Sleep(10);
             AcquireSRWLockExclusive(&g_autoLock); ReleaseSRWLockExclusive(&g_autoLock);
             const int out = g_atPost.calls - was;
@@ -322,14 +377,14 @@ static int SelfTestTries(const char *miniPatch)
     JoinPath(p, MAX_PATH, c->runDir, L"portheon-patch.json"); bad = !PutText(p, miniPatch);
     JoinPath(p, MAX_PATH, c->runDir, L"kyty_emulator.exe");   bad |= !PutText(p, "x");
     JoinPath(p, MAX_PATH, c->gameDir, L"eboot.bin");          bad |= !PutText(p, "x");
-    g_dryStart = 1; g_autoRan = &g_ttRan; g_skipAfterCrash = 0;
+    g_dryStart = 1; g_autoRan = &g_ttRan; g_tryDisk = TtDisk; g_skipAfterCrash = 0;
     bad = bad ? 9270 : TtChecks();
     if (!bad) bad = TtStates();
     if (!bad) bad = TtNone();
     if (!bad) bad = TtReports(c->runDir);
     if (g_tt.log[0]) DeleteFileW(g_tt.log);
     JoinPath(p, MAX_PATH, c->runDir, L"_Reports\\last-sent-report.txt"); DeleteFileW(p); JoinPath(p, MAX_PATH, c->runDir, L"_Reports"); RemoveDirectoryW(p);
-    g_dryStart = 0; g_autoRan = NULL; g_skipAfterCrash = 0; LaunchTriesAllow(0); LaunchAutoReportTest(0);
+    g_dryStart = 0; g_autoRan = NULL; g_tryDisk = NULL; g_skipAfterCrash = 0; LaunchTriesAllow(0); LaunchAutoReportTest(0);
     KytyEnv(after, 32768); KytyEnvBack(before, after);
     BaseUpscaleFolders(root, 0);
     return bad;

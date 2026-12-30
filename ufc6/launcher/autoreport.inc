@@ -56,6 +56,7 @@ static void AutoReportDue(const wchar_t *log) { if (LaunchAutoReportThere()) Reg
 static void AutoInstall(wchar_t id[17], int make);
 static void TrySummary(const wchar_t *log, wchar_t out[160]);            /* tries.inc */
 static int TrySlot(const wchar_t *log);
+static int TryBadEnd(const wchar_t *log);
 void LaunchAutoReportSet(int on)
 {
     wchar_t id[17], log[MAX_PATH];
@@ -734,7 +735,7 @@ typedef struct {
     double ran;                                                          /* seconds, below 0 = not known */
     DWORD skipped;                                                       /* games without a report since the last one that arrived */
     wchar_t tries[160];                                                  /* TrySummary (tries.inc) */
-    int slot;                                                            /* TrySlot: 0 = a game without a speed-up in testing */
+    int slot, off;                                                       /* TrySlot: 0 = a game without a speed-up in testing; TryBadEnd: that one is off now, because the game ended badly */
     int now;                                                             /* 1 = v is not of that start: another launcher started the game */
     HWND tell; UINT msg;
 } AutoJob;
@@ -1097,7 +1098,8 @@ static int AutoSend(AutoJob *j)
     if (!LaunchAutoReportOn()) return -1;
     AutoNow(now, &today.day); AutoTodayRead(&today);
     ReadTrimmed(j->s.logFile, &log, 2u << 20, 20u << 20);
-    const int bad = AutoFatal(&log, j->s.exitKnown ? j->s.exitCode : 0, key) || (j->s.exitKnown && j->s.exitCode);
+    const int seen = AutoFatal(&log, j->s.exitKnown ? j->s.exitCode : 0, key) || (j->s.exitKnown && j->s.exitCode), bad = seen || j->off;
+    if (!seen && j->off) key[0] = (wchar_t)(L'g' + j->slot);              /* nobody saw why: then only the same arm is the same again */
     const int left = bad ? today.bad >= AUTOBAD || wcsstr(today.seen, key) != NULL : AutoFull(&today, j->slot) || j->ran < AUTOMIN;
     if (!RegReadDword(L"launch.report_skipped", &j->skipped)) j->skipped = 0;
     if (RegReadStr(L"launch.report_due", due, MAX_PATH) && !wcscmp(due, j->s.logFile)) RegWriteStr(L"launch.report_due", L"");   /* one try */
@@ -1166,7 +1168,7 @@ void LaunchAutoReport(const int *v, const LaunchConfig *cfg, const wchar_t *extr
     memcpy(j->v, g_game ? g_playV : v, sizeof j->v); j->cfg = *cfg; j->s = *s;   /* the settings of that start, when this launcher made it; else those of now */
     j->now = !g_game;
     lstrcpynW(j->extra, extra, 2048); lstrcpynW(j->lang, UiLangCode(UiLangGet()), 16);
-    AutoInstall(j->id, 1); TrySummary(s->logFile, j->tries); j->slot = TrySlot(s->logFile);
+    AutoInstall(j->id, 1); TrySummary(s->logFile, j->tries); j->slot = TrySlot(s->logFile); j->off = TryBadEnd(s->logFile);
     j->ran = AutoRan(s); j->tell = tell; j->msg = msg;
     HANDLE th = CreateThread(NULL, 0, AutoWork, j, 0, NULL);
     if (th) CloseHandle(th); else free(j);
