@@ -183,7 +183,7 @@ at: Settings > Graphics, name of a setting
 en: Shadow quality
 
 at: Settings > Graphics > Shadow quality, help text
-en: Quarter renders shadow maps at 1/4 resolution across all presets for higher FPS.
+en: Quarter renders shadow maps at 1/4 resolution, whatever shadow level the game uses, for higher FPS.
 
 at: Settings > Graphics > Shadow quality, a choice (button; 2 share the row)
 note: Shadow quality: all of it
@@ -366,7 +366,7 @@ at: Settings > Advanced, name of a setting
 en: Diagnostics log
 
 at: Settings > Advanced > Diagnostics log, help text
-en: Log 30-second GPU drain stats and nvidia-smi clocks/temps to _Logs.
+en: Every 30 seconds, log how often the engine waited for the graphics card, plus nvidia-smi clocks/temps, to _Logs.
 
 at: Settings > Advanced, name of a setting
 en: Crash report mode
@@ -396,7 +396,7 @@ at: Settings > Graphics, name of a setting
 en: Upscaler without PS5 Pro mode
 
 at: Settings > Graphics > Upscaler without PS5 Pro mode, help text
-en: Only helps if your graphics card is the limit. No ray-traced shadows. Its test crashed.
+en: Only helps if your graphics card is the limit. No ray-traced shadows. In its one test, the game crashed.
 
 at: Demo only
 en: Ready (kyty_emulator.exe)
@@ -624,7 +624,7 @@ at: Settings, a row
 en: Set by Upscaler quality.
 
 at: Settings, a row
-en: Set by DLSS quality (PS5 Pro).
+en: Set by Upscaler quality (PS5 Pro).
 
 at: Settings, a row
 en: Choose DLSS or FSR above first.
@@ -782,7 +782,7 @@ at: Settings page
 en: Engine & Diagnostics (Advanced)
 
 at: Settings page
-en: Open <runDir>\\_Logs in Explorer.
+en: Open the _Logs folder next to the launcher in Explorer.
 
 at: Settings page
 en: Session & GPU logs

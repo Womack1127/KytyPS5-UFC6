@@ -233,7 +233,7 @@ en: Shadow quality
 to: Calidad de las sombras
 
 # at: Settings > Graphics > Shadow quality, help text
-en: Quarter renders shadow maps at 1/4 resolution across all presets for higher FPS.
+en: Quarter renders shadow maps at 1/4 resolution, whatever shadow level the game uses, for higher FPS.
 to: "Un cuarto" dibuja los mapas de sombras a 1/4 de la resolución en todos los niveles de sombras del juego, para tener más FPS.
 
 # at: Settings > Graphics > Shadow quality, a choice (button; 2 share the row)
@@ -472,7 +472,7 @@ en: Diagnostics log
 to: Registro de diagnóstico
 
 # at: Settings > Advanced > Diagnostics log, help text
-en: Log 30-second GPU drain stats and nvidia-smi clocks/temps to _Logs.
+en: Every 30 seconds, log how often the engine waited for the graphics card, plus nvidia-smi clocks/temps, to _Logs.
 to: Cada 30 segundos guarda en _Logs estadísticas de las esperas de la GPU; aparte, las frecuencias y temperaturas de nvidia-smi.
 
 # at: Settings > Advanced, name of a setting
@@ -512,7 +512,7 @@ en: Upscaler without PS5 Pro mode
 to: Reescalado sin modo PS5 Pro
 
 # at: Settings > Graphics > Upscaler without PS5 Pro mode, help text
-en: Only helps if your graphics card is the limit. No ray-traced shadows. Its test crashed.
+en: Only helps if your graphics card is the limit. No ray-traced shadows. In its one test, the game crashed.
 to: Solo ayuda si lo que limita es tu tarjeta gráfica. Sin sombras con trazado de rayos. En su única prueba, el juego se cerró por un error.
 
 # at: Demo only
@@ -803,7 +803,7 @@ en: Set by Upscaler quality.
 to: Depende de "Calidad del reescalado".
 
 # at: Settings, a row
-en: Set by DLSS quality (PS5 Pro).
+en: Set by Upscaler quality (PS5 Pro).
 to: Depende de "Calidad del reescalado" (PS5 Pro).
 
 # at: Settings, a row
@@ -1005,8 +1005,8 @@ en: Engine & Diagnostics (Advanced)
 to: Motor y diagnóstico (avanzado)
 
 # at: Settings page
-en: Open <runDir>\\_Logs in Explorer.
-to: Abre <runDir>\\_Logs en el Explorador de archivos.
+en: Open the _Logs folder next to the launcher in Explorer.
+to: Abre la carpeta _Logs, que está junto al launcher, en el Explorador de archivos.
 
 # at: Settings page
 en: Session & GPU logs

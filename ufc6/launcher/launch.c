@@ -127,7 +127,7 @@ const LaunchOpt LOPTS[NLOPTS] = {   /*tr*/
       L"The game reads the controller every 2 ms instead of every 8 ms, so a press reaches the game about 3 ms sooner on average (up to 6 ms). Not yet checked by hand for combo and repeat timing. Made for game version 01.006; on other versions it is used when its code is found there.",
       NULL, LTAB_CONTROLS, LK_TOGGLE, 0, 0, 0, 1, 1, 0, { 0 } },
     { "shadowq", L"Shadow quality",
-      L"Quarter renders shadow maps at 1/4 resolution across all presets for higher FPS.",
+      L"Quarter renders shadow maps at 1/4 resolution, whatever shadow level the game uses, for higher FPS.",
       L"Performance: High", LTAB_GRAPHICS, LK_SEG, 1, 1, 0, 0, 0, 2, { L"Full", L"Quarter" } },
     { "crowd", L"Crowd",
       L"Off saves the most FPS. Reduced: same people, a small saving.",
@@ -213,7 +213,7 @@ const LaunchOpt LOPTS[NLOPTS] = {   /*tr*/
       L"Show FPS and frame-time telemetry in a corner of the game (F2).",
       NULL, LTAB_ADVANCED, LK_TOGGLE, 1, 1, 0, 1, 1, 0, { 0 } },
     { "diag", L"Diagnostics log",
-      L"Log 30-second GPU drain stats and nvidia-smi clocks/temps to _Logs.",
+      L"Every 30 seconds, log how often the engine waited for the graphics card, plus nvidia-smi clocks/temps, to _Logs.",
       NULL, LTAB_ADVANCED, LK_TOGGLE, 1, 1, 0, 1, 1, 0, { 0 } },
     { "crash_report", L"Crash report mode",
       L"If the game crashes, the log names the exact GPU step. Costs about a third of the FPS in fights and turns Multi-thread rendering off for that run: turn it on only to send us a crash log.",
@@ -233,7 +233,7 @@ const LaunchOpt LOPTS[NLOPTS] = {   /*tr*/
 
     /* ---- Graphics, added later: new options go at the end ---- */
     { "baseup", L"Upscaler without PS5 Pro mode",
-      L"Only helps if your graphics card is the limit. No ray-traced shadows. Its test crashed.",
+      L"Only helps if your graphics card is the limit. No ray-traced shadows. In its one test, the game crashed.",
       NULL, LTAB_GRAPHICS, LK_TOGGLE, 0, 0, 0, 1, 1, 0, { 0 } }
 };
 

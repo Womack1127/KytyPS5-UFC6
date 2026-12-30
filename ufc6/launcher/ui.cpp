@@ -1050,7 +1050,7 @@ static void DrawSettingRow(int optIdx, int x, int &y, int w)
     if (optIdx == LO_WINSIZE && !g_lv[LO_WINDOW]) { locked = 1; lockNote = Tr(L"Active only in Windowed mode."); }
     if (optIdx == LO_RES && g_lv[LO_PRO]) {
         locked = 1;
-        lockNote = LaunchBaseUpscale(g_lv) ? Tr(L"Set by Upscaler quality.") : Tr(L"Set by DLSS quality (PS5 Pro).");
+        lockNote = LaunchBaseUpscale(g_lv) ? Tr(L"Set by Upscaler quality.") : Tr(L"Set by Upscaler quality (PS5 Pro).");
     }
     if (optIdx == LO_DLSS && !g_lv[LO_PRO]) { locked = 1; lockNote = g_lv[LO_BASEUP] ? Tr(L"Choose DLSS or FSR above first.") : Tr(L"Turn on PS5 Pro above to choose upscaler quality."); }
     if (optIdx == LO_FSRVER && g_lv[LO_PRO] != 2) { locked = 1; lockNote = g_lv[LO_BASEUP] ? Tr(L"Only for FSR.") : Tr(L"Only for PS5 Pro + FSR."); }
@@ -1438,7 +1438,7 @@ static void PageSettings(int x, int y0, int w)
             for (int i = 0; i < NLOPTS; i++)
                 if (LOPTS[i].tab == LTAB_ADVANCED && i != LO_X20 && !LaunchOptHidden(i)) DrawSettingRow(i, x, ly, w);
             /* Open logs folder row */
-            const wchar_t *logText = Tr(L"Open <runDir>\\_Logs in Explorer.");
+            const wchar_t *logText = Tr(L"Open the _Logs folder next to the launcher in Explorer.");
             int lbw = FitW(Tr(L"Open logs folder"), S(130), S(240)), lh = Flex() ? Max(S(62), S(46) + WrapH(F_BODY, logText, w - S(50) - lbw)) : S(62);
             Box(x, ly, w, lh, S(8), SURF, LINE);
             Text(F_NAME, TXT, x + S(16), ly + S(10), Flex() ? w - S(50) - lbw : S(240), S(22), Tr(L"Session & GPU logs"), 0);

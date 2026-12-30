@@ -233,7 +233,7 @@ en: Shadow quality
 to: Gölge kalitesi
 
 # at: Settings > Graphics > Shadow quality, help text
-en: Quarter renders shadow maps at 1/4 resolution across all presets for higher FPS.
+en: Quarter renders shadow maps at 1/4 resolution, whatever shadow level the game uses, for higher FPS.
 to: "Çeyrek", oyunun gölge seviyesi ne olursa olsun gölge haritalarını 1/4 çözünürlükte çizer; FPS artar.
 
 # at: Settings > Graphics > Shadow quality, a choice (button; 2 share the row)
@@ -472,7 +472,7 @@ en: Diagnostics log
 to: Tanılama günlüğü
 
 # at: Settings > Advanced > Diagnostics log, help text
-en: Log 30-second GPU drain stats and nvidia-smi clocks/temps to _Logs.
+en: Every 30 seconds, log how often the engine waited for the graphics card, plus nvidia-smi clocks/temps, to _Logs.
 to: _Logs klasörüne 30 saniyede bir GPU bekleme istatistiklerini, ayrıca nvidia-smi'den saat hızlarını ve sıcaklıkları yazar.
 
 # at: Settings > Advanced, name of a setting
@@ -512,7 +512,7 @@ en: Upscaler without PS5 Pro mode
 to: PS5 Pro modu olmadan ölçek yükseltme
 
 # at: Settings > Graphics > Upscaler without PS5 Pro mode, help text
-en: Only helps if your graphics card is the limit. No ray-traced shadows. Its test crashed.
+en: Only helps if your graphics card is the limit. No ray-traced shadows. In its one test, the game crashed.
 to: Yalnızca performansı ekran kartınız sınırlıyorsa işe yarar. Işın izlemeli gölgeler olmaz. Tek testinde oyun çöktü.
 
 # at: Demo only
@@ -803,7 +803,7 @@ en: Set by Upscaler quality.
 to: Bunu "Ölçek yükseltme kalitesi" belirliyor.
 
 # at: Settings, a row
-en: Set by DLSS quality (PS5 Pro).
+en: Set by Upscaler quality (PS5 Pro).
 to: Bunu "Ölçek yükseltme kalitesi" belirliyor (PS5 Pro).
 
 # at: Settings, a row
@@ -1005,7 +1005,7 @@ en: Engine & Diagnostics (Advanced)
 to: Emülatör ve tanılama (gelişmiş)
 
 # at: Settings page
-en: Open <runDir>\\_Logs in Explorer.
+en: Open the _Logs folder next to the launcher in Explorer.
 to: Launcher klasöründeki _Logs klasörünü Dosya Gezgini'nde açar.
 
 # at: Settings page

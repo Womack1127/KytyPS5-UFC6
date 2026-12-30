@@ -36,23 +36,23 @@ The columns are proposals; the translator of a language may choose a better word
 | Upscaler quality | Qualidade do upscaler | Calidad del reescalado | Качество масштабирования | 업스케일러 품질 | Ölçek yükseltme kalitesi |
 | Render resolution | Resolução de renderização | Resolución de renderizado | Разрешение рендеринга | 렌더링 해상도 | İşleme çözünürlüğü |
 | Output resolution | Resolução de saída | Resolución de salida | Разрешение вывода | 출력 해상도 | Çıkış çözünürlüğü |
-| Frame generation | Geração de quadros | Generación de fotogramas | Генерация кадров | 프레임 생성 | Kare üretimi |
+| Frame generation | Geração de quadros | Generación de fotogramas | Генерация кадров | 프레임 생성 | Kare oluşturma |
 | Multi-thread rendering | Renderização multi-thread | Renderizado multihilo | Многопоточный рендеринг | 멀티스레드 렌더링 | Çok iş parçacıklı işleme |
 | Optimized shaders | Shaders otimizados | Shaders optimizados | Оптимизированные шейдеры | 최적화된 셰이더 | Optimize edilmiş gölgelendiriciler |
-| Low latency | Baixa latência | Baja latencia | Низкая задержка | 낮은 지연 시간 | Düşük gecikme |
+| Low latency | Baixa latência | Baja latencia | Низкая задержка | 저지연 모드 | Düşük gecikme |
 | Frame-rate cap | Limite de FPS | Límite de FPS | Ограничение FPS | FPS 제한 | FPS sınırı |
 | Overlay | overlay | overlay | оверлей | 오버레이 | overlay |
 | Performance: High (badge) | Efeito no FPS: alto | Efecto en los FPS: alto | Влияние на FPS: высокое | FPS 영향: 높음 | FPS etkisi: yüksek |
 | Career (mode of the game) | Carreira | Carrera | Карьера | 커리어 | Kariyer |
 | Moves / Strikes | Golpes / Golpes em pé | Movimientos / Golpes | Приёмы / Удары | 기술 / 타격 | Hareketler / Vuruşlar |
 | Low / Medium / High / Ultra / Custom | Baixo / Médio / Alto / Ultra / Personalizado | Bajo / Medio / Alto / Ultra / Personalizado | Низкий / Средний / Высокий / Ультра / Свой | 낮음 / 보통 / 높음 / 울트라 / 사용자 지정 | Düşük / Orta / Yüksek / Ultra / Özel |
-| Preset | Predefinição | Ajuste predefinido | Пресет | 프리셋 | Ön ayar |
+| Preset | Predefinição | Perfil | Пресет | 프리셋 | Ön ayar |
 | Launcher language | Idioma do launcher | Idioma del launcher | Язык лаунчера | 런처 언어 | Launcher dili |
 | Console language | Idioma do console | Idioma de la consola | Язык консоли | 콘솔 언어 | Konsol dili |
 | Cheats | Trapaças | Trucos | Читы | 치트 | Hileler |
 | Crash (of the game) | o jogo fechou sozinho (not "travou": that is a freeze) | el juego se cerró | вылет | 비정상 종료 | çökme |
 | Crash report run | execução de diagnóstico | ejecución de diagnóstico | запуск с диагностикой | 오류 진단 실행 | tanılama çalıştırması |
-| Report a problem | Relatar um problema | Informar de un problema | Сообщить о проблеме | 문제 신고 | Sorun bildir |
+| Report a problem | Relatar um problema | Reportar un problema | Сообщить о проблеме | 문제 신고 | Sorun bildir |
 | Log | log | registro | журнал | 로그 | günlük |
 | Experimental | Experimental | Experimental | Эксперимент | 실험적 | Deneysel |
 | On / Off | Ligado / Desligado | Activado / Desactivado | Вкл. / Выкл. | 켬 / 끔 | Açık / Kapalı |

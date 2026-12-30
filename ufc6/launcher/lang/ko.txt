@@ -233,7 +233,7 @@ en: Shadow quality
 to: 그림자 품질
 
 # at: Settings > Graphics > Shadow quality, help text
-en: Quarter renders shadow maps at 1/4 resolution across all presets for higher FPS.
+en: Quarter renders shadow maps at 1/4 resolution, whatever shadow level the game uses, for higher FPS.
 to: 1/4로 두면 게임의 모든 그림자 단계에서 그림자 맵을 1/4 해상도로 렌더링해 FPS를 높입니다.
 
 # at: Settings > Graphics > Shadow quality, a choice (button; 2 share the row)
@@ -472,7 +472,7 @@ en: Diagnostics log
 to: 진단 로그
 
 # at: Settings > Advanced > Diagnostics log, help text
-en: Log 30-second GPU drain stats and nvidia-smi clocks/temps to _Logs.
+en: Every 30 seconds, log how often the engine waited for the graphics card, plus nvidia-smi clocks/temps, to _Logs.
 to: 30초마다 에뮬레이터가 GPU를 기다린 횟수를 _Logs에 기록하고, nvidia-smi의 클럭과 온도도 함께 남깁니다.
 
 # at: Settings > Advanced, name of a setting
@@ -512,7 +512,7 @@ en: Upscaler without PS5 Pro mode
 to: PS5 Pro 모드 없이 업스케일러 사용
 
 # at: Settings > Graphics > Upscaler without PS5 Pro mode, help text
-en: Only helps if your graphics card is the limit. No ray-traced shadows. Its test crashed.
+en: Only helps if your graphics card is the limit. No ray-traced shadows. In its one test, the game crashed.
 to: 그래픽 카드가 병목일 때만 도움이 됩니다. 레이 트레이싱 그림자는 나오지 않습니다. 단 한 번의 테스트에서 게임이 비정상 종료되었습니다.
 
 # at: Demo only
@@ -803,7 +803,7 @@ en: Set by Upscaler quality.
 to: '업스케일러 품질'을 따릅니다.
 
 # at: Settings, a row
-en: Set by DLSS quality (PS5 Pro).
+en: Set by Upscaler quality (PS5 Pro).
 to: PS5 Pro: '업스케일러 품질'을 따릅니다.
 
 # at: Settings, a row
@@ -1005,7 +1005,7 @@ en: Engine & Diagnostics (Advanced)
 to: 에뮬레이터 및 진단(고급)
 
 # at: Settings page
-en: Open <runDir>\\_Logs in Explorer.
+en: Open the _Logs folder next to the launcher in Explorer.
 to: 탐색기에서 런처 폴더 안의 _Logs 폴더를 엽니다.
 
 # at: Settings page

@@ -233,8 +233,8 @@ en: Shadow quality
 to: Qualidade das sombras
 
 # at: Settings > Graphics > Shadow quality, help text
-en: Quarter renders shadow maps at 1/4 resolution across all presets for higher FPS.
-to: Com 1/4, os mapas de sombra são desenhados com 1/4 da resolução em todas as predefinições, para mais FPS.
+en: Quarter renders shadow maps at 1/4 resolution, whatever shadow level the game uses, for higher FPS.
+to: Com 1/4, os mapas de sombra são desenhados com 1/4 da resolução, seja qual for o nível de sombras do jogo, para mais FPS.
 
 # at: Settings > Graphics > Shadow quality, a choice (button; 2 share the row)
 # note: Shadow quality: all of it
@@ -472,8 +472,8 @@ en: Diagnostics log
 to: Log de diagnóstico
 
 # at: Settings > Advanced > Diagnostics log, help text
-en: Log 30-second GPU drain stats and nvidia-smi clocks/temps to _Logs.
-to: Grava em _Logs estatísticas da GPU a cada 30 segundos e clocks/temperaturas do nvidia-smi.
+en: Every 30 seconds, log how often the engine waited for the graphics card, plus nvidia-smi clocks/temps, to _Logs.
+to: A cada 30 segundos, grava em _Logs quantas vezes o emulador esperou pela placa de vídeo, além dos clocks e temperaturas do nvidia-smi.
 
 # at: Settings > Advanced, name of a setting
 en: Crash report mode
@@ -512,7 +512,7 @@ en: Upscaler without PS5 Pro mode
 to: Upscaler sem o modo PS5 Pro
 
 # at: Settings > Graphics > Upscaler without PS5 Pro mode, help text
-en: Only helps if your graphics card is the limit. No ray-traced shadows. Its test crashed.
+en: Only helps if your graphics card is the limit. No ray-traced shadows. In its one test, the game crashed.
 to: Só ajuda se a sua placa de vídeo for o gargalo. Sem sombras com ray tracing. No teste, o jogo fechou sozinho.
 
 # at: Demo only
@@ -803,7 +803,7 @@ en: Set by Upscaler quality.
 to: Definida pela Qualidade do upscaler.
 
 # at: Settings, a row
-en: Set by DLSS quality (PS5 Pro).
+en: Set by Upscaler quality (PS5 Pro).
 to: Definida pela Qualidade do upscaler (PS5 Pro).
 
 # at: Settings, a row
@@ -1005,8 +1005,8 @@ en: Engine & Diagnostics (Advanced)
 to: Emulador e diagnóstico (avançado)
 
 # at: Settings page
-en: Open <runDir>\\_Logs in Explorer.
-to: Abre <runDir>\\_Logs no Explorador de Arquivos.
+en: Open the _Logs folder next to the launcher in Explorer.
+to: Abre a pasta _Logs, ao lado do launcher, no Explorador de Arquivos.
 
 # at: Settings page
 en: Session & GPU logs
