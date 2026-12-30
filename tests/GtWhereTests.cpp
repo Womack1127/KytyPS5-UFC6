@@ -310,6 +310,10 @@ struct PipelineLibraryCache {
 	std::map<std::string, Entry> m_libraries;
 	Found                        Find(const std::string& key);
 };
+struct Use { // Of a file: marks and scopes, and counts.
+	const char* file;
+	uint32_t    places, counts;
+};
 #include "gt_where_cut.inc"
 
 enum class ComputeOrigin { Replay, Prefetch, Sync };
@@ -358,11 +362,191 @@ struct PipelineCache {
 #include "gt_where_cut.inc"
 #undef GT_WHERE_FAST
 
+// How a draw finds its pipeline: the engine's lines of ExecutePreparedDraw, around tables that this test fills. What they say of it
+// (short_key) has to be what happened: no look-up. It is the second number of pso=.
+struct DrawPipelines {
+	struct Pipeline {
+		bool optimize_pending = false;
+	};
+	struct PipelineChainKey {
+		uint32_t                 size   = 0;
+		bool                     usable = true;
+		std::array<uint64_t, 64> words {};
+		bool                     operator==(const PipelineChainKey&) const = default;
+	};
+	struct PipelineChain {
+		Pipeline*        pipeline  = nullptr;
+		uint64_t         cx_writes = 0, cx_hash = 0;
+		PipelineChainKey key;
+	};
+	struct Memo {
+		Pipeline*        pipeline = nullptr;
+		PipelineChainKey chain_key;
+	};
+	struct Case {
+		uint64_t context = 0, key = 0; // The context registers, and all else a pipeline depends on.
+		bool     memo_taken = false, keyed = false;
+	};
+	bool                       lean = true, table = true, chains = true; // KYTY_DRAW_LEAN, KYTY_PIPELINE_CHAIN
+	uint32_t                   lookups = 0;
+	std::map<uint64_t, Pipeline> all;
+	PipelineChain              m_pipeline_chain;
+	std::vector<PipelineChain> m_pipeline_table;
+	static constexpr size_t    PipelineTableSize = 256;
+	Memo                       memo_entry;
+	struct {
+		bool keyed = false;
+	} m_draw_memo_draw;
+	struct {
+		uint64_t pipelines_taken = 0;
+	} g_draw_memo_stats;
+
+	// True: the engine's lines say that the short key found it.
+	bool Draw(const Case& draw) {
+		struct Id {
+			uint64_t id = 0;
+		};
+		struct {
+			struct {
+				std::array<Id, 3> vertex;
+				Id                pixel;
+			} programs;
+			bool     ps_active   = true;
+			uint32_t color_count = 2;
+			uint64_t key         = 0;
+			struct Vertex {
+				int buffers_num = 2, resources_num = 3;
+			} vertex;
+			const Vertex& VertexInfo(int) const { return vertex; }
+		} state;
+		state.key = draw.key;
+		struct {
+			uint64_t                 hash;
+			decltype(auto)           GetRegisters() const { return (*this); }
+			uint64_t                 ContentHash() const { return hash; }
+		} buffer {draw.context};
+		struct {
+			int GetPrimType() const { return 4; }
+		} ucfg;
+		struct Cold {
+			static void VerifyPipelineChainHit(Pipeline*, Pipeline*) {}
+			static void UpdateDrawMemoPipeline(Memo* memo, Pipeline* found, bool, const PipelineChainKey& key) { *memo = {found, key}; }
+		};
+		struct HitStats {
+			enum { PipelineCalls, PipelineHits };
+			static void Add(int) {}
+		};
+		const auto DrawLeanEnabled = [&] { return lean; };
+		const auto PipelineTableEnabled = [&] { return table; };
+		const auto PipelineChainEnabled = [&] { return chains; };
+		const auto VerifyPipelineChain = [] { return false; };
+		const auto VerifyDrawMemo = [] { return false; };
+		const auto ActiveCxWrites = [] { return uint64_t {0}; };
+		const auto ContextUnchanged = [](uint64_t, uint64_t then, uint64_t now) { return then == now; };
+		const int  topology = 0, feedback_aspects = 0;
+		const bool primitive_restart_enable = false, mesh_active = false, memo_taken = draw.memo_taken;
+		auto* const memo = memo_taken ? &memo_entry : nullptr;
+		// (As many words as ExecutePreparedDraw expects: 3 programs and 6 more, the pixel stage, 2 a color target, vertex buffers and attributes.)
+		const auto EmitPipelineChainKey = [](const auto& from, int, bool, int, int, bool, auto&& word) {
+			for (uint64_t i = 0; i < 3u + 6u + 1u + 4u + 5u; i++) {
+				if (!word(i == 7 ? from.key : i)) {
+					return false;
+				}
+			}
+			return true;
+		};
+		const auto BuildPipelineChainKey = [&](PipelineChainKey& key, const auto& from, int a, bool b, int c, int d, bool e) {
+			key.size = 0;
+			return EmitPipelineChainKey(from, a, b, c, d, e, [&](uint64_t word) {
+				key.words[key.size++] = word;
+				return true;
+			});
+		};
+		const auto lookup_pipeline = [&] {
+			lookups++;
+			return &all[draw.context * 1000u + draw.key];
+		};
+		using PipelineCache    = DrawPipelines;
+		m_draw_memo_draw.keyed = draw.keyed;
+#define GT_WHERE_SHORT_KEY
+#include "gt_where_cut.inc"
+#undef GT_WHERE_SHORT_KEY
+		Check(found_pipeline == &all[draw.context * 1000u + draw.key], "a draw got another pipeline than its own: this test's tables are wrong");
+		return short_key;
+	}
+};
+
 } // namespace Libs::Graphics
 
 namespace {
 
 using GtWhere::Kind;
+
+void TestShortKey() {
+	for (const bool lean: {true, false}) {
+		DrawPipelines pipelines {.lean = lean};
+		uint32_t      by_key = 0, draws = 0;
+		const auto    draw   = [&](const DrawPipelines::Case& one, bool want, const char* text) {
+            const auto before = pipelines.lookups;
+            const bool said   = pipelines.Draw(one);
+            Check((pipelines.lookups == before) == want, std::string("this test expects another way: ") + text);
+            Check(said == want, std::string("pso= says something else than what happened: ") + text, said, want);
+            by_key += said ? 1u : 0u;
+            draws++;
+		};
+		draw({1, 1}, false, "the first draw");
+		draw({1, 1}, true, "the same again");
+		draw({2, 1}, false, "other context registers");
+		draw({2, 1}, true, "the same again");
+		draw({2, 2}, false, "another key in the same context");
+		draw({2, 2}, true, "the same again");
+		draw({1, 1}, lean, "the first one again: only the table has it"); // (KYTY_DRAW_LEAN=2, as the launcher sets it.)
+		pipelines.all[2002].optimize_pending = true;
+		draw({2, 2}, false, "a pipeline that will be replaced");
+		draw({3, 1, true, true}, false, "a remembered draw without a pipeline yet");
+		draw({3, 1, true, true}, true, "a remembered draw");
+		pipelines.chains = false;
+		draw({1, 1}, false, "without the short key");
+		draw({3, 1, true, true}, true, "a remembered draw, without the short key");
+		Check(by_key >= 5 && by_key < draws, "one answer only", by_key, draws);
+	}
+}
+
+// Every file that stores a place or counts, and how often. A new one: add it to the way of a draw or a step (parts.h) or see that it gives
+// back what was there (a Scope, a Part), and that only the GPU thread gets there. Then write it down here.
+void TestUses() {
+	static constexpr Use Known[] = {
+		{"graphics/guest_gpu/command_processor/drawForker.cpp", 4, 0},
+		{"graphics/guest_gpu/command_processor/pm4Handlers.cpp", 1, 0},
+		{"graphics/guest_gpu/graphicsRun.cpp", 8, 0},
+		{"graphics/host_gpu/renderer/cache/bufferCache.cpp", 3, 0},
+		{"graphics/host_gpu/renderer/commandHooks.cpp", 2, 0},
+		{"graphics/host_gpu/renderer/debug.cpp", 1, 0},
+		{"graphics/host_gpu/renderer/drainStats.h", 1, 0},
+		{"graphics/host_gpu/renderer/image/imageView.cpp", 1, 0},
+		{"graphics/host_gpu/renderer/masterSemaphore.cpp", 1, 0},
+		{"graphics/host_gpu/renderer/pipeline/descriptors.cpp", 12, 4},
+		{"graphics/host_gpu/renderer/pipeline/pipelineCache.cpp", 22, 0},
+		{"graphics/host_gpu/renderer/pipeline/pipelineLibrary.cpp", 1, 0},
+		{"graphics/host_gpu/renderer/renderCompute.cpp", 8, 0},
+		{"graphics/host_gpu/renderer/renderContext.cpp", 1, 0},
+		{"graphics/host_gpu/renderer/renderDraw.cpp", 21, 5},
+		{"graphics/host_gpu/renderer/sync.cpp", 1, 0},
+		{"graphics/presentation/window/swapchain.cpp", 3, 0},
+	};
+	std::map<std::string, std::pair<uint32_t, uint32_t>> known;
+	for (const auto& use: Known) {
+		known[use.file] = {use.places, use.counts};
+	}
+	for (const auto& use: Uses) {
+		const auto it = known.find(use.file);
+		Check(it != known.end(), std::string(use.file) + " stores a place or counts, and is not known here (TestUses)", use.places + use.counts, 0);
+		Check(it->second.first == use.places, std::string(use.file) + " has more or fewer marks than are known here (TestUses)", use.places, it->second.first);
+		Check(it->second.second == use.counts, std::string(use.file) + " counts in more or fewer places than are known here (TestUses)", use.counts, it->second.second);
+		known.erase(it);
+	}
+	Check(known.empty(), known.empty() ? "" : known.begin()->first + " has no mark any more (TestUses)");
+}
 
 // --- The moments ---------------------------------------------------------------------------------------------------
 
@@ -513,11 +697,26 @@ void OneDraw(uint32_t i) {
 		Spend(GtWhere::LookUp, 13'000);
 		g_draw_phases.Mark(DrawPhaseTimer::VertexProgram);
 		Spend(GtWhere::Targets, 5'000);
-		(void)g_draw_phases.Mark(DrawPhaseTimer::Targets, GtWhere::Buffers);
+		Parts::TemplateFound();
 		Spend(GtWhere::Buffers, 5'000);
 		g_draw_phases.Mark(DrawPhaseTimer::GraphicsBindings);
 		Spend(GtWhere::Targets, 5'000);
 		g_draw_phases.MarkThrough(DrawPhaseTimer::RenderTargets, DrawPhaseTimer::Records);
+		Spend(GtWhere::Record, 10'000);
+	} else if (i % 17u == 9) { // KYTY_DRAW_MEMO: the stages' bindings are the remembered ones.
+		g_draw_phases.Mark(DrawPhaseTimer::Setup);
+		Spend(GtWhere::LookUp, 13'000);
+		g_draw_phases.Mark(DrawPhaseTimer::VertexProgram);
+		Spend(GtWhere::Targets, 5'000);
+		g_draw_phases.Mark(DrawPhaseTimer::Targets);
+		Spend(GtWhere::Textures, 5'000); // ReuseMemoImages
+		Parts::MemoImagesDone();
+		Spend(GtWhere::Buffers, 5'000); // ApplyMemoStage, then the vertex and index buffers.
+		g_draw_phases.Mark(DrawPhaseTimer::GraphicsBindings);
+		Spend(GtWhere::Targets, 5'000);
+		g_draw_phases.Mark(DrawPhaseTimer::RenderTargets);
+		Spend(GtWhere::Pipelines, 5'000);
+		g_draw_phases.Mark(DrawPhaseTimer::Records);
 		Spend(GtWhere::Record, 10'000);
 	} else {
 		Parts::DrawCase draw {.stages = {OneStage(ShaderType::Vertex, 4, 3, i % 4u == 0 ? 1u : 0u, false)}, .vertex = {i % 3u}, .state = {i % 5u, {i % 2u == 0}}};
@@ -675,27 +874,42 @@ void OneFrame() {
 	Spend(GtWhere::Events, 100'000);
 }
 
-// A draw worker runs the same functions on a thread of its own: it stores no place and counts nothing, though the switch is on.
-void TestWorker() {
-	GtWhere::Set(GtWhere::Workers);
+// A draw worker runs the same functions on a thread of its own: it stores no place and counts nothing, though the switch is on. The GPU
+// thread draws meanwhile, so it can be anywhere. (A Part does nothing outside the caches: only there a worker's would show.)
+void TestWorkerBeside(Kind gpu_thread) {
+	GtWhere::Set(gpu_thread);
 	std::array<uint64_t, GtWhere::Counters> before {};
 	for (size_t i = 0; i < before.size(); i++) {
 		before[i] = GtWhere::g_counts.n[i];
 	}
-	std::thread([] {
+	std::thread([gpu_thread] {
 		Parts::DrawCase draw {.stages = {{Parts::ShaderType::Pixel, 3, 5, true, 3}}, .vertex = {3}, .index = {&draw}, .state = {4, {true}}, .targets_kept = true, .pipeline_found = true,
 		                      .card_arguments = true, .new_view = true, .new_epoch = true};
 		Parts::Stage    step {Parts::ShaderType::Compute, 5, 2, true, 2};
-		const auto      work = [](Kind) { Check(GtWhere::Look() == GtWhere::Workers, "a worker says where the GPU thread is", GtWhere::Look(), GtWhere::Workers); };
+		const auto      work = [gpu_thread](Kind) { Check(GtWhere::Look() == gpu_thread, "a worker says where the GPU thread is", GtWhere::Look(), gpu_thread); };
 		g_draw_phases.Begin(true); // (DrawAuto begins on any thread.)
 		Parts::Draw(draw, work);
 		g_draw_phases.End(1);
 		Parts::Step(step, true, true, work, [] {});
+		{ // What the functions between the marks have: a wait, and the two that ask for the thread themselves.
+			const GtWhere::Scope wait(gpu_thread == GtWhere::Card ? GtWhere::Idle : GtWhere::Card);
+			work(GtWhere::Card);
+			const GtWhere::Part part(gpu_thread == GtWhere::Views ? GtWhere::Buffers : GtWhere::Views);
+			work(GtWhere::Views);
+			GtWhere::Mark(gpu_thread == GtWhere::Caches ? GtWhere::Record : GtWhere::Caches);
+			work(GtWhere::Caches);
+		}
+		work(GtWhere::Record);
 	}).join();
 	for (size_t i = 0; i < before.size(); i++) {
 		Check(GtWhere::g_counts.n[i] == before[i], "a worker counts");
 	}
-	Check(GtWhere::Look() == GtWhere::Workers, "a worker's place is left behind");
+	Check(GtWhere::Look() == gpu_thread, "a worker's place is left behind");
+}
+void TestWorker() {
+	for (uint32_t kind = 0; kind < GtWhere::Kinds; kind++) {
+		TestWorkerBeside(static_cast<Kind>(kind));
+	}
 }
 
 double TruePercent(uint32_t from, uint32_t to) {
@@ -1016,6 +1230,7 @@ int TestOn(const char* self) {
 	GtWhere::Set(GtWhere::Events);
 	OneFrame();
 	Check(g_truth[GtWhere::Record] != 0 && g_draw_phases.Active(), "no draw was timed");
+	TestWorker(); // (There a worker's draws have marks, for the phases. They are no places, and nothing is counted.)
 	return 0;
 }
 
@@ -1051,6 +1266,8 @@ int main(int argc, char** argv) {
 	TestPlanted(15'625'000, 13);
 	TestLine();
 	TestWorker();
+	TestShortKey();
+	TestUses();
 	TestMoments();
 	Cost("on");
 	std::fprintf(stderr, "GtWhereTests: ok\n");

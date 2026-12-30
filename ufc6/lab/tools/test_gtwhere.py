@@ -100,7 +100,7 @@ class Lines(unittest.TestCase):
         self.assertAlmostEqual(p["ns_pipeline"], 0.030 * 1e9 / 57 / (3392 + 820))
         text = g.report(["a"], [p])
         self.assertIn("  buffers                                  17.4%", text)
-        self.assertRegex(text, r"\n    from the small cache +8105\.0\n")
+        self.assertRegex(text, r"\n    by the short way +8105\.0\n")
         self.assertRegex(text, r"  for each buffer +243\.6 ns")
 
     def test_version_6(self):
@@ -109,7 +109,7 @@ class Lines(unittest.TestCase):
         self.assertEqual((p["lines"], p["split_lines"], p["broken"], p["cache"]), (3, 0, 0, 41.0))
         self.assertIsNone(p["buffers"])
         text = g.report(["a"], [p])
-        self.assertNotIn("small cache", text)
+        self.assertNotIn("short way", text)
         self.assertIn("caches                                     41.0%", text)
         both = g.report(["old", "new"], [p, one(where() + cache() + stops())])
         self.assertIn("  buffers                                      ?         17.4%", both)
@@ -127,6 +127,12 @@ class Lines(unittest.TestCase):
         self.assertEqual((p["split_lines"], p["broken"]), (2, 0))
         self.assertAlmostEqual(p["buffers"], (17.4 * 19960 + 16.4 * 10) / 19970)
         self.assertEqual(one(where() + cache(total="22.0", buffers="0.0", rest="0.7"))["broken"], 1)
+
+    def test_split_behind_a_cut_line(self):
+        """Its own gt-where line is not whole: it must not go to an older one that happens to fit, such as one of version 6."""
+        p = one(where() + stops() + where()[:80] + "\n" + cache() + stops() + where() + cache(buffers="16.4", rest="3.5"))
+        self.assertEqual((p["lines"], p["split_lines"], p["broken"]), (2, 1, 2))
+        self.assertAlmostEqual(p["buffers"], 16.4)
 
     def test_broken_split(self):
         for bad in (cache()[:-20] + "\n", cache(buffers="$(ls)"), cache(buffers="1.4"), cache() * 2, cache()[:60] + "\n" + cache()[60:]):

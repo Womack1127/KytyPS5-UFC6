@@ -66,12 +66,13 @@ def read(text):
     """One PC's lines: {"where": [...], "stops": [...], "runs": [...], "cores": n or None, "broken": lines that are not whole}."""
     pc = {"where": [], "stops": [], "runs": [], "cores": None, "broken": 0}
     last = None  # The gt-where line in front of a gt-stops line: the same 30 seconds.
+    lost = False  # The gt-where line in front is not whole: a gt-cache line behind it is of those 30 seconds, and of no others.
     for line in text.splitlines():
         m = CORES.search(line)
         if m:
             pc["cores"] = int(m[1])
         if "gt-where: first=" in line:
-            last = None
+            last, lost = None, True
             m = WHERE.search(line)
             work, waits = (pairs(m[4], WORK), pairs(m[5], WAITS)) if m else (None, None)
             if not m or not work or not waits:
@@ -80,12 +81,13 @@ def read(text):
             last = {"first": float(m[1]), "wait": float(m[2]), "cpu": number(m[3]), "draws": float(m[6]), "disp": float(m[7]), "fps": float(m[8]),
                     "looks": int(m[9]), **work, **waits}
             pc["where"].append(last)
+            lost = False
         elif "gt-cache: cache=" in line:
             m = CACHE.search(line)
             v = [float(x) for x in m.groups()] if m else []
             # Its gt-where line is the one in front of it. In a paste sorted by name: the first one without, in the same order.
             rows = ([last] if last else []) + pc["where"]
-            row = next((w for w in rows if "buf" not in w and same_cache(w, v[0])), None) if m else None
+            row = next((w for w in rows if "buf" not in w and same_cache(w, v[0])), None) if m and not lost else None
             if row is None or abs(sum(v[1:8]) - v[0]) > 0.45:
                 pc["broken"] += 1
                 continue
@@ -204,9 +206,9 @@ def verdict(table):
     return "none of the rules holds: no split for now."
 
 
-SPLIT = (("  color and depth targets", "targets", "%"), ("  textures", "textures", "%"), ("  samplers and new views", "views", "%"), ("  buffers", "buffers", "%"),
+SPLIT = (("  color and depth targets", "targets", "%"), ("  textures", "textures", "%"), ("  samplers (and new views)", "views", "%"), ("  buffers", "buffers", "%"),
          ("  pass for reads by address", "bda", "%"), ("  pipelines", "pipeline", "%"), ("  rest (compute steps)", "rest", "%"),
-         ("  buffers of shaders a frame", "buf", ""), ("    from the small cache", "buf_kept", ""), ("  vertex and index buffers", "vtx", ""), ("  textures a frame", "tex", ""),
+         ("  buffers of shaders a frame", "buf", ""), ("    by the short way", "buf_kept", ""), ("  vertex and index buffers", "vtx", ""), ("  textures a frame", "tex", ""),
          ("    in a set that stood", "tex_kept", ""), ("  targets set a frame", "rt", ""), ("    as the draw before", "rt_kept", ""), ("  draws' pipelines a frame", "pso", ""),
          ("    by the short key", "pso_kept", ""), ("  for each buffer", "ns_buffer", " ns"), ("  for each texture", "ns_texture", " ns"),
          ("  for each target", "ns_target", " ns"), ("  for each pipeline", "ns_pipeline", " ns"))

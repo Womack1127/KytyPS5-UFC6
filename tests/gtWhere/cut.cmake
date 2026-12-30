@@ -133,6 +133,8 @@ cut(part_buffers ${descriptors} "	if (g_draw_phases.Mark(DrawPhaseTimer::BufferV
 cut(part_vertex ${renderer}/renderDraw.cpp "	if (g_draw_phases.Mark(DrawPhaseTimer::GraphicsBindings, GtWhere::Targets))" "	vk::ImageAspectFlags feedback_aspects;")
 cut(part_targets ${renderer}/renderDraw.cpp "	if (g_draw_phases.Mark(DrawPhaseTimer::RenderTargets, GtWhere::Pipelines))" "	if (DrawResourcesEnabled())")
 cut(part_pipeline ${renderer}/renderDraw.cpp "	if (g_draw_phases.Mark(DrawPhaseTimer::Pipeline, " "	if (g_draw_phases.Active() && BindStatsEnabled())")
+cut(part_template ${renderer}/renderDraw.cpp "		(void)g_draw_phases.Mark(DrawPhaseTimer::Targets, " "		if (state.color_count == 0")
+cut(part_memo ${descriptors} "	(void)g_draw_phases.Mark(DrawPhaseTimer::StageTextures, " "	DrawMemoBufferCounts counts;")
 file(WRITE "${OUT}/gt_parts_cut.inc" "// Made by tests/gtWhere/cut.cmake from the engine's files.\n\
 static void StageBegins(const Program& program, const Prepared& prepared, int runtime = 0) {\n${part_stage}}\n\
 static void TexturesDone([[maybe_unused]] const Program& program, const Prepared& prepared) {\n${part_textures}}\n\
@@ -141,14 +143,14 @@ template <class Work>\nstatic void Images(const Program& program, bool group_kep
 static void BuffersDone(const Program& program, uint32_t tight_hits) {\n${part_buffers}}\n\
 static void VertexDone(const VertexBindings& vertex_bindings, const IndexBinding& index_binding) {\n${part_vertex}}\n\
 static void TargetsDone(const State& state, bool m_draw_chain_taken) {\n${part_targets}}\n\
-static void PipelineDone(bool gpu_args, bool mesh_active, bool short_key) {\n${part_pipeline}}\n")
+static void PipelineDone(bool gpu_args, bool mesh_active, bool short_key) {\n${part_pipeline}}\n\
+static void TemplateFound() {\n${part_template}}\nstatic void MemoImagesDone() {\n${part_memo}}\n")
 # (Each new place in renderDraw.cpp that asks for the switch has to come here, too.)
 times(asks ${renderer}/renderDraw.cpp "DrawTestsWatched()")
-times(asks_on ${renderer}/renderDraw.cpp "GtWhere::")
 file(WRITE "${OUT}/gt_draw_lines_cut.inc" "// Made by tests/gtWhere/cut.cmake from the engine's files.\n${phases}\n${asked}${ended}\n}\n#include \"../gtWhere/parts.h\"\n${watched}${noted}\
 static void DrawIndexTests(const HW::Shader& sh_ctx) {\n${indexed_tests}}\nstatic void DrawAutoTests(const HW::Shader& sh_ctx) {\n${automatic_tests}}\n\
 static void DrawMarks() {\n	using Parts::ShaderType;\n	const Parts::Program program;\n${program_marks}${binding_marks}${draw_marks}}\nstatic void ComputeMarks() {\n${compute_marks}}\n\
-constexpr int Marks = ${program_marks_count} + ${binding_marks_count} + ${draw_marks_count}, StepMarks = ${compute_marks_count}, Asks = ${asks}, AsksOn = ${asks_on};\n")
+constexpr int Marks = ${program_marks_count} + ${binding_marks_count} + ${draw_marks_count}, StepMarks = ${compute_marks_count}, Asks = ${asks};\n")
 file(WRITE "${OUT}/gt_stops_cut.inc" "// Made by tests/gtWhere/cut.cmake from the engine's files.\n#if defined(GT_STOPS_MEMORY)\n${clean}#elif defined(GT_STOPS_PLACES)\n\
 ${places}#elif defined(GT_STOPS_SHADER)\n${shader}#else\n${look}${own}${pairs}#endif\n")
 
@@ -164,6 +166,7 @@ cut(compute ${renderer}/pipeline/pipelineCache.cpp "	vk::Pipeline pipeline = nul
 	{
 		KYTY_PROFILER_BLOCK(\"PipelineCache::WaitForCompute\");" "	const auto waited = ")
 cut(fast ${renderer}/pipeline/pipelineCache.cpp "PipelineCache::Pipeline* PipelineCache::FastComputePipeline(uint64_t id) {" "void PipelineCache::RememberComputePipeline(")
+cut(short_key ${renderer}/renderDraw.cpp "	const bool               chain_on       = PipelineChainEnabled();" "	// KYTY_HTILE_LATE_CLEAR=1: a draw dropped here")
 cut(library ${renderer}/pipeline/pipelineLibrary.cpp "PipelineLibraryCache::Found PipelineLibraryCache::Find(" "bool PipelineLibraryCache::Ready(")
 cut(wanted ${renderer}/debug.cpp "uint8_t DrawPhaseTimer::Wanted() {" "// KYTY_DEBUG_FULL_BARRIERS_FILE=<path> turns them on")
 cut(finish ${renderer}/debug.cpp "void DrawPhaseTimer::End(uint64_t pixel_hash) {" "	Mark(Tail);")
@@ -194,7 +197,7 @@ in_order(indirect ${renderer}/renderCompute.cpp "bool RenderExecutor::DispatchIn
 	"GtWhere::Mark(GtWhere::Caches)" "m_dispatch_groups->Record(" "g_draw_phases.EndStep()" "CommitBindings(")
 # The parts of the caches' work.
 in_order(targets ${renderer}/renderDraw.cpp "bool RenderExecutor::PrepareDrawRenderState(" "RefreshShaders(buffer, draw" "ResolveRenderColorTarget(" "ResolveRenderDepthTarget("
-	"TakeDrawChain(" "resolve_targets(state)" "g_draw_phases.Mark(DrawPhaseTimer::Targets);")
+	"TakeDrawChain(" "m_draw_chain_taken = true;" "resolve_targets(state)" "g_draw_phases.Mark(DrawPhaseTimer::Targets);")
 in_order(stage ${descriptors} "void RenderExecutor::PrepareBindings(" "g_draw_phases.Marking()" "FindStagePlan(" "ImageGroupStandsOrRevalidates(" "ResolveTextureInto("
 	"g_draw_phases.Mark(DrawPhaseTimer::StageTextures, GtWhere::Views)" "NativeSampler(" "g_draw_phases.Mark(DrawPhaseTimer::StageSamplers, "
 	"PrepareBindlessHeaps(runtime, prepared)" "void RenderExecutor::FindBuffers(" "void RenderExecutor::RebindBuffers(" "NativeStorageBuffer("
@@ -216,10 +219,29 @@ in_order(presenter graphics/presentation/window/swapchain.cpp "LockGuard render_
 	"GtWhere::RenderLockTaken render_lock_taken;" "LockGuard render_lock(" "GtWhere::RenderLockTaken render_lock_taken;")
 in_order(leave graphics/guest_gpu/graphicsRun.cpp "static void GtLeavePacket(" "GtWhere::Set(GtWhere::Registers)" "g_draw_phases.StopPlacing()" "void CommandProcessor::ProcessPm4(")
 in_order(thread graphics/guest_gpu/graphicsRun.cpp "void GuestGpu::ThreadRun(" "GtWhere::Attach()" "GtWhere::Detach()" "for (;;)")
+# Every file of the engine that stores a place or counts, and how often its text does. A mark that nobody wrote down here would be at work
+# without a test: the tests above run only the lines they know. (What the switch itself is made of is left out: gtWhere and debug.h.)
+file(GLOB_RECURSE sources RELATIVE "${SOURCE}" "${SOURCE}/*.cpp" "${SOURCE}/*.h" "${SOURCE}/*.inc")
+list(SORT sources)
+set(uses "")
+foreach(source ${sources})
+	if(source MATCHES "renderer/(gtWhere\\.(h|cpp)|debug\\.h)$")
+		continue()
+	endif()
+	file(READ "${SOURCE}/${source}" all)
+	string(REGEX MATCHALL "GtWhere::(Mark|Set|Scope|Part|LockGuard|RenderLockTaken|On|t_on|g_place)[^A-Za-z_]|g_draw_phases\\.(Place|Mark|MarkThrough|Begin|End|BeginStep|EndStep|StopPlacing)\\(" places "${all}")
+	string(REGEX MATCHALL "GtWhere::(Add|g_counts)[^A-Za-z_]" counts "${all}")
+	list(LENGTH places places)
+	list(LENGTH counts counts)
+	if(NOT places EQUAL 0 OR NOT counts EQUAL 0)
+		string(APPEND uses "	{\"${source}\", ${places}, ${counts}},\n")
+	endif()
+endforeach()
 file(WRITE "${OUT}/gt_where_cut.inc" "// Made by tests/gtWhere/cut.cmake from the engine's files.\n#if defined(GT_WHERE_STREAM)\n${stream}${drain}#elif defined(GT_WHERE_JOIN)\n${join}\
-#elif defined(GT_WHERE_COMPUTE)\n${compute}#elif defined(GT_WHERE_FAST)\n${fast}#else\n${wanted}${finish}${semaphore}${cap}${flip}${library}\
+#elif defined(GT_WHERE_COMPUTE)\n${compute}#elif defined(GT_WHERE_FAST)\n${fast}#elif defined(GT_WHERE_SHORT_KEY)\n${short_key}#else\n${wanted}${finish}${semaphore}${cap}${flip}${library}\
 constexpr std::array<std::pair<const char*, bool>, 16> InOrder {{{\"DrawIndex\", ${indexed}}, {\"DrawAuto\", ${automatic}}, {\"RefreshShaders\", ${programs}},
 	{\"the program cache's lock\", ${locks}}, {\"DispatchDirect\", ${direct}}, {\"DispatchIndirect\", ${indirect}}, {\"the present thread's locks\", ${presenter}}, {\"ThreadRun\", ${thread}},
 	{\"PrepareDrawRenderState\", ${targets}}, {\"what draws and compute steps share\", ${stage}}, {\"ExecutePreparedDraw\", ${prepared}},
 	{\"PrepareBindlessHeaps\", ${bindless}}, {\"PrepareBda\", ${addresses}}, {\"FindView\", ${views}}, {\"compute pipelines\", ${builds}}, {\"the packet loop\", ${leave}}}};
+constexpr Use Uses[] = {\n${uses}};
 #endif\n")

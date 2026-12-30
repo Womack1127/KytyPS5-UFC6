@@ -1145,7 +1145,6 @@ void TestLine() {
 // lock and allocate nothing, and KYTY_DEBUG_DRAW_REPEAT's counter (a lock, hash sets) stays out.
 void TestDrawPath() {
 	Same(static_cast<uint64_t>(DrawLines::Asks), 3, "renderDraw.cpp asks DrawTestsWatched in another place, too: add it to gtWhere/cut.cmake");
-	Same(static_cast<uint64_t>(DrawLines::AsksOn), 20, "renderDraw.cpp uses GtWhere in another place, too: add it to gtWhere/cut.cmake (see parts.h), then count again");
 	Check(DrawLines::Marks > 20 && DrawLines::StepMarks == 7, "too few marks were cut out", DrawLines::Marks, 20);
 	for (uint32_t opcode = 0; opcode < 256; opcode++) {
 		Check((GtPlaces[opcode] == GtDraw) == IsDrawOpcode(opcode), "GtPlaces does not know a draw's packet, or takes another for one", opcode);

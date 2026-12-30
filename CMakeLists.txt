@@ -906,6 +906,7 @@ add_custom_command(OUTPUT ${gt_where_cut}
 		"${KYTY_SOURCE_DIR}/graphics/host_gpu/renderer/renderCompute.cpp" "${KYTY_SOURCE_DIR}/graphics/host_gpu/renderer/renderDraw.cpp"
 		"${KYTY_SOURCE_DIR}/graphics/host_gpu/renderer/pipeline/descriptors.cpp" "${KYTY_SOURCE_DIR}/graphics/host_gpu/renderer/renderContext.cpp"
 		"${KYTY_SOURCE_DIR}/graphics/host_gpu/renderer/image/imageView.cpp" "${KYTY_SOURCE_DIR}/graphics/host_gpu/renderer/sync.cpp"
+		"${KYTY_SOURCE_DIR}/graphics/host_gpu/renderer/cache/textureCache.cpp" "${KYTY_SOURCE_DIR}/graphics/guest_gpu/command_processor/drawForker.cpp"
 	VERBATIM)
 add_executable(gt_where_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/GtWhereTests.cpp" "${gt_where_dir}/gt_where_cut.inc" "${gt_where_dir}/gt_parts_cut.inc"
 	"${KYTY_SOURCE_DIR}/graphics/host_gpu/renderer/gtWhere.cpp")

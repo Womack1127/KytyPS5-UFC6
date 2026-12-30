@@ -29,15 +29,19 @@
 // The second line splits cache= of the first, in the same 30 seconds:
 //   cache=  the first line's number again, here always with a digit behind the point.
 //   targets= .. rest=   its parts (below), of all looks: they add up to cache=.
-//   Then what this thread did in each frame (compute steps too, unless it says "draws"; the draw workers' part is not in these numbers):
-//   buf=a/b   buffers that shaders name: a had to be made ready, b of them were taken from the small cache in front as they were (address
-//             looked up, and not written by the game since). The rest took the long way: b is 0 without KYTY_REBIND_TIGHT, which the launcher sets.
+//   Then what this thread did in each frame. The draw workers' draws are not in it, though draws= has them.
+//   buf=a/b   buffers that shaders name: a were made ready, b of them by the short way: address known, and not written by the game since.
+//             a - b is NO number of misses: it also has empty places (cheap) and all buffers that the shader writes (they may never take the
+//             short way). b is 0 without KYTY_REBIND_TIGHT, which the launcher sets.
 //   vtx=      vertex and index buffers bound for draws. (They have a small cache of their own; how often it served is not counted.)
-//   tex=a/b   textures that shaders name: a had to be made ready, b of them were in a set that still stood as a whole.
-//   rt=a/b    color and depth targets of draws: a were set, b of them with the look-ups of the draw before.
-//   pso=a/b   pipelines looked up for draws: a in all (one for each draw that got so far), b of them found by the short key in front.
-//             (Those of compute steps are not here: one for each step, disp= has them.)
-// A share is its percentage of 1,000,000 / fps microseconds: buffers=15.3 at 54 fps is 2.8 ms a frame; by buf= it is the cost of one.
+//   tex=a/b   textures that shaders name: a were made ready, b of them were in a set that still stood as a whole.
+//   buf= and tex= add up draws and compute steps. The steps share one record of their bindings, so a set of theirs stands only behind a step
+//   with the same program and textures: b of a is not how often it works for draws.
+//   rt=a/b    color and depth targets of draws: a were set, b of them with the look-ups of the draw before. (Draws without an index buffer are never in b.)
+//   pso=a/b   draws that got their pipeline: a in all, b of them by the short key in front of the look-up. (Not in a: a draw that is left out
+//             because its pipeline is still being built, and compute steps: one for each, disp= has them.)
+// A share is its percentage of 1,000,000 / fps microseconds: buffers=15.3 at 54 fps is 2.8 ms a frame. By buf= + vtx=
+// that is an average with all uploads in it, not the price of a usual look-up.
 //
 // A thread without a core stands still between two looks, so a line with much of that (cpu well under 100 - wait) is worth
 // little: ufc6/lab/tools/gtwhere.py refuses it.
@@ -54,13 +58,16 @@ enum Kind : uint8_t {
 	// (Views), and the pass for shaders that read by address (Addresses). A wait is a wait: it is in no part. (See Part, below.)
 	Targets,   // targets: color and depth targets: which ones, finding them, their clears, making them ready to be drawn to.
 	Textures,  // textures: finding textures, looking whether they changed, the uploads that this starts; bindless tables.
-	Views,     // views: samplers, and views of images that did not exist yet. (An existing view is found with its texture or target.)
+	Views,     // views: mostly the samplers. Besides: making a view of an image that did not exist yet, which should be rare in a fight. (An
+	           //   existing view is found with its texture or target.)
 	Buffers,   // buffers: finding buffers, looking whether they changed, the uploads that this starts, what a write of the card marks;
 	           //   vertex and index buffers; the tables and constants that are copied for each draw.
 	Addresses, // bda: bringing over all that changed, before the first shader of a submission that reads by address.
 	Pipelines, // pipeline: its key and its look-up, for draws and for compute steps. (Building one that another thread builds is a wait.)
 	Caches,    // rest: compute steps only: whether a step clears a picture, the metadata of depth targets, ending a render pass,
-	           //   thread counts that the card has to divide.
+	           //   thread counts that the card has to divide. And recording: steps that were postponed (KYTY_THREADCOUNT_BATCH) are recorded
+	           //   when a later one cannot wait with them, and that is here, not in record. (Any command that needs the command buffer records
+	           //   them too: then they are in the part that asked for it.)
 	Record,    // record: descriptors, state and the commands themselves.
 	Events,    // events: flushes, labels, WRITE_DATA, waits of the game, flips, clean-up, commands of other threads.
 	Fork,      // fork: handing draws to the draw workers and taking them back (not the wait for them).
