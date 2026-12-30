@@ -804,17 +804,17 @@ static void PagePlay(int x, int y0, int w)
     Text(F_HERO, WHITE, x + S(24), y + hh - S(112) - more, w - S(260), S(42), L"UFC 6", 0);
     Text(F_NAME, TXT, x + S(24), y + hh - S(64) - more, w - S(260), S(24), sum, 0);
 
-    /* After a normal game with a speed-up in testing: the player can say that its picture was wrong. In the banner's empty middle, between the
+    /* After a normal game with a speed-up in testing: the player can say that its picture was wrong, and take that back. In the banner's empty middle, between the
        tag and the title, so nothing else on the page is covered or moves. */
     if (g_sess.tryLook && !running && !elsewhere) {
-        const wchar_t *text = g_sess.tryLook == 1 ? Tr(L"Your last game ran with a speed-up that we are still testing.") :
-                              Tr(L"Something went wrong in your last game, and a speed-up that we are still testing was on in it. The speed-up is off on this PC now: play again before you change a setting."), *label = Tr(L"The picture looked wrong");
-        const int bw = g_sess.tryLook == 1 ? FitW(label, S(176), S(230)) : 0, most = w - S(48) - S(24) - (bw ? bw + S(12) : 0);
-        const int tw = Min(most, WrapW(F_SMALL, text, most) + S(12)), th = WrapH(F_SMALL, text, tw), h = Max(bw ? S(36) : 0, th + S(10));
-        const int ly = y + S(52), lw = tw + S(24) + (bw ? bw + S(8) : 0);
+        const wchar_t *text = g_sess.tryLook == 1 ? Tr(L"Your last game ran with a speed-up that we are still testing. Was the picture wrong?") :
+                              Tr(L"Something went wrong in your last game, and a speed-up that we are still testing was on in it. The speed-up is off on this PC now: play again before you change a setting."), *label = g_sess.tryLook == 1 ? Tr(L"Yes, switch it off") : Tr(L"Undo");
+        const int bw = FitW(label, g_sess.tryLook == 1 ? S(140) : S(80), S(220)), most = w - S(48) - S(24) - bw - S(12);
+        const int tw = Min(most, WrapW(F_SMALL, text, most) + S(12)), th = WrapH(F_SMALL, text, tw), h = Max(S(36), th + S(10));
+        const int ly = y + S(52), lw = tw + S(24) + bw + S(8);
         FillRR((float)(x + S(24)), (float)ly, (float)lw, (float)h, (float)S(8), BG0, 215);
-        Para(F_SMALL, TXT, x + S(36), ly + (h - th) / 2, tw, text);
-        if (bw) Button(x + S(24) + lw - S(4) - bw, ly + (h - S(28)) / 2, bw, S(28), label, 1, H_LOOK, 0, 0, g_ro);
+        Para(F_SMALL, TXT, x + S(36), ly + (h - th) / 2, tw, text, DT_NOCLIP);      /* (a letter can be painted a little wider than it is measured; there is air behind it) */
+        Button(x + S(24) + lw - S(4) - bw, ly + (h - S(28)) / 2, bw, S(28), label, 1, H_LOOK, g_sess.tryLook == 1, 0, g_ro);
     }
 
     /* Bottom-right big Play CTA */
@@ -1321,7 +1321,7 @@ static void TryRow(int x, int &y, int w)
 {
     const int there = LaunchAutoReportOn(), on = there && LaunchTriesOn();
     const wchar_t *name = Tr(L"Try speed-ups by itself");
-    const wchar_t *note = there ? Tr(L"In some games, this test version switches on a speed-up that we are still testing, and the report says which one. The first games with it can stutter or run slower. If such a game crashes, that speed-up stays off on this PC until the next version.")
+    const wchar_t *note = there ? Tr(L"In some games, this test version switches on a speed-up that we are still testing, and the report says which one. Games with it can stutter or run slower. If such a game ends badly, or you say that its picture was wrong, that speed-up stays off on this PC until the next version.")
                                 : Tr(L"Only while the launcher sends reports by itself: without them nobody sees what a speed-up does.");
     const int tw = w - S(32) - S(112), noteH = WrapH(F_BODY, note, tw), nameH = Flex() ? Max(S(22), WrapH(F_NAME, name, tw) + S(3)) : S(22);
     const int h = S(12) + nameH + S(3) + noteH + S(13), over = there && Over(H_TRIES, 0, 0), xr = x + w - S(16);
@@ -1349,7 +1349,7 @@ static const wchar_t *AskText(void)
               L"The reports go to a Google form that belongs to this project, and the project's developers read them. As with any website, Google's servers see the internet address of your PC. "
               L"We do not get it. Google also stores the time of each report.\n\n"
               L"If the launcher was closed when the game ended, the report goes out at the launcher's next start.\n\n"
-              L"In some games this test version also switches on a speed-up that is still being tested; the report says which one. "
+              L"In some games this test version also switches on a speed-up that is still being tested; the report says which one, in how many games so far, and whether it was switched off again and why. "
               L"You can switch that off on its own under Settings > Advanced.\n\n"
               L"You can switch this off at any time under Settings > Advanced. There you can also read the last report that was sent.");
 }
@@ -3226,7 +3226,7 @@ static void Click(const Hot &h, int x)
         if (LaunchAutoReportOn()) LaunchAutoReportSet(0); else { g_ask = 1; g_askKey = -1; }
         break;
     case H_TRIES:      if (!g_demo && !g_ro && LaunchAutoReportOn()) LaunchTriesSet(!LaunchTriesOn()); break;
-    case H_LOOK:       if (!g_demo && !g_ro) LaunchTryLooked(&g_sess); break;
+    case H_LOOK:       if (!g_demo && !g_ro) LaunchTryLooked(&g_sess, h.a); break;
     case H_AUTOREP_OPEN: if (!g_demo) LaunchAutoReportCopy(&g_cfg, 1); break;
     case H_COLOR_SWATCH:
         g_lv[LO_CTRL_COLOR] = h.a == 0 ? 0 : (int)(0x01000000u | COLOR_SWATCHES[h.a]);
@@ -3594,6 +3594,7 @@ static LRESULT CALLBACK Proc(HWND w, UINT m, WPARAM wp, LPARAM lp)
         }
         for (int i = g_nhot - 1; i >= 0; i--) if (PtInRect(&g_hot[i].r, p)) {
             Hot h = g_hot[i]; hit = 1;
+            if (h.kind == H_LOOK && m == WM_LBUTTONDBLCLK) break;        /* "Undo" can stand where "Yes" stood: a second click must not take the first one back */
             if (h.kind == H_THUMB) { g_dragThumb = 1; g_dragY0 = p.y; g_dragS0 = g_scroll; g_dragTrack = h.a; g_dragMax = h.b; SetCapture(w); }
             else { if (h.kind == H_SLIDER) { g_sliderX = h.a; g_sliderW = h.b; } Click(h, p.x); }
             break;
@@ -4070,7 +4071,7 @@ static int ReportScreenTest(void)
 }
 
 /* Speed-ups in testing: 9280 = the row in Settings is there when it must not be, does something else than it says, or can be pressed without the
-   reports; 9282 = "The picture looked wrong" is there when it must not be, moves or covers something of the page, or does not lock; 9281 = after a bad end a setting of the player's comes before the speed-up, or a launcher that only looks (--readonly, --demo, --script)
+   reports; 9282 = the question "Was the picture wrong?" is there when it must not be, moves or covers something of the page, or its button does something else than it says; 9281 = after a bad end a setting of the player's comes before the speed-up, or a launcher that only looks (--readonly, --demo, --script)
    decides something about it. */
 static int SeenAt(const wchar_t *what) { for (int i = 0; i < g_nseen; i++) if (g_seen[i].text && wcsstr(g_seen[i].text, what)) return i; return -1; }
 static int TryRowPress(void)                                             /* presses the row; returns how many there are */
@@ -4117,7 +4118,7 @@ static int TryScreenTest(void)
         for (int i = 0; i < g_nseen && n < 600; i++, n++) { was[n] = g_seen[i]; lstrcpynW(texts[n], g_seen[i].text ? g_seen[i].text : L"", 400); }
         const int high = g_contentH;
         TourPage(48 + with, &over); TourDraw(S(960));
-        bad = g_contentH != high || g_nseen != n + (with == 1 ? 3 : 1);      /* the line; the button and its text */
+        bad = g_contentH != high || g_nseen != n + 3;                        /* the line, the button and its text */
         for (int i = 0, k = 0; i < g_nseen && !bad; i++) {
             RECT r;
             if (k < n && EqualRect(&g_seen[i].r, &was[k].r) && !wcsncmp(g_seen[i].text ? g_seen[i].text : L"", texts[k], 399)) { k++; continue; }
@@ -4132,8 +4133,17 @@ static int TryScreenTest(void)
         g_demo = 0; TryEnded(); if (g_sess.tryLook != (k != 2)) return 9282;
         g_demo = 1; g_ro = k == 1; g_s.game = k == 3 ? G_CONNECTED : G_NONE; TourDraw(S(960)); g_demo = 0;
         int hot = -1; for (int i = 0; i < g_nhot; i++) if (g_hot[i].kind == H_LOOK) hot = i;
-        if ((hot >= 0) != (k == 0) || (SeenAt(L"The picture looked wrong") >= 0) != (k < 2)) return 9282;
-        if (hot >= 0) Proc(NULL, WM_LBUTTONDOWN, 0, MAKELPARAM((g_hot[hot].r.left + g_hot[hot].r.right) / 2, (g_hot[hot].r.top + g_hot[hot].r.bottom) / 2));
+        if ((hot >= 0) != (k == 0) || (SeenAt(L"Was the picture wrong?") >= 0) != (k < 2)) return 9282;
+        Proc(NULL, WM_KEYDOWN, VK_RETURN, 0); Proc(NULL, WM_KEYDOWN, VK_SPACE, 0); Proc(NULL, WM_CHAR, '\r', 0); Proc(NULL, WM_CHAR, ' ', 0);
+        if (g_sess.tryLook != (k != 2)) return 9282;                     /* no key presses it */
+        for (int press = 0; press < 3 && hot >= 0; press++) {            /* yes, undo, yes */
+            const LPARAM at = MAKELPARAM((g_hot[hot].r.left + g_hot[hot].r.right) / 2, (g_hot[hot].r.top + g_hot[hot].r.bottom) / 2);
+            Proc(NULL, WM_LBUTTONDBLCLK, 0, at); if (g_sess.tryLook != (press & 1) + 1) return 9282;      /* the second half of a double click does nothing */
+            Proc(NULL, WM_LBUTTONDOWN, 0, at); LaunchTryEnded(&g_sess); if (g_sess.tryLook != 2 - (press & 1)) return 9282;
+            g_demo = 1; TourDraw(S(960)); g_demo = 0;
+            hot = -1; for (int i = 0; i < g_nhot; i++) if (g_hot[i].kind == H_LOOK) hot = i;
+            if (hot < 0 || (SeenAt(L"Undo") >= 0) != !(press & 1) || (SeenAt(L"Yes, switch it off") >= 0) != (press & 1)) return 9282;
+        }
         g_ro = 0; LaunchTryEnded(&g_sess); if (g_sess.tryLook != (k == 0 ? 2 : k == 2 ? 0 : 1)) return 9282;      /* as it is stored */
         g_demo = 1;
     }

@@ -22,22 +22,27 @@ enum { TP_FIRST, TP_CHECK, TP_ROUND, NTRYPLANS };
 static const signed char TRY_PLAN[NTRYPLANS][5] = {
     { TRY_BASE, TRY_DESC, TRY_DESC, TRY_CHECK, -1 }, { TRY_BASE, TRY_DESC, TRY_CHECK, -1 }, { TRY_BASE, TRY_DRAW, TRY_DESC, -1 } };
 
-/* When a check game is enough to switch "draw" on: this many draws compared, and this many of the 30 seconds of the "gt-where:" lines with so many
-   draws a frame: a fight, menus have far fewer (and pass the first number in seconds). TRY_CHECK_SECONDS: after so long a missing line means that there is none. */
-enum { TRY_CHECK_DRAWS = 100000, TRY_FIGHT_WINDOWS = 4, TRY_FIGHT_DRAWS = 1000, TRY_CHECK_SECONDS = 120 };
+/* When a check game is enough to switch "draw" on: this many of the 30 seconds of the "gt-where:" lines with so many draws a frame: a fight, menus
+   have far fewer; and this many draws compared in them.
+   When a missing "draw-template:" line means that there is none: after so many seconds, with 30 of them that had so many draws a frame (the engine
+   looks at its clock once in 4,096 draws). */
+enum { TRY_CHECK_DRAWS = 100000, TRY_FIGHT_WINDOWS = 4, TRY_FIGHT_DRAWS = 1000, TRY_CHECK_SECONDS = 120, TRY_SOME_DRAWS = 100 };
 
-enum { TL_NO, TL_CRASH, TL_DIFF, TL_ABSENT, TL_LOOK, NTRYLOCKS };        /* why an arm is locked on this PC, for this version. look: the player said that the picture was wrong */
-static const wchar_t *const TRY_WHY[NTRYLOCKS] = { L"", L"crash", L"diff", L"absent", L"look" };
+/* why an arm is locked on this PC, for this version. crash: an exit code or a fatal error was seen; unseen: it ended badly without either;
+   look: the player said that the picture was wrong */
+enum { TL_NO, TL_CRASH, TL_DIFF, TL_ABSENT, TL_LOOK, TL_UNSEEN, NTRYLOCKS };
+static const wchar_t *const TRY_WHY[NTRYLOCKS] = { L"", L"crash", L"diff", L"absent", L"look", L"unseen" };
 typedef struct { int plan, at, fine, lock[NTRIES], n[NTRIES]; } TryState;   /* fine: a check game was; n: games of this arm */
 
 /* ---------------------------------------------------------------- the decisions: nothing here reads or stores anything */
 static int TryPlanLength(int plan) { int n = 0; while (TRY_PLAN[plan][n] >= 0) n++; return n; }
+static int TryLocked(const TryState *t, int arm) { while (arm >= 0 && !t->lock[arm]) arm = TRIES[arm].on; return arm >= 0; }      /* it, or one that it is built on */
 /* The arm of the next game; t->at then stands on it. */
 static int TryNext(TryState *t)
 {
     for (int i = TryPlanLength(t->plan); i > 0; i--) {
         const int arm = TRY_PLAN[t->plan][t->at];
-        if (!t->lock[arm] && (arm != TRY_DRAW || t->fine)) return arm;
+        if (!TryLocked(t, arm) && (arm != TRY_DRAW || t->fine)) return arm;
         t->at = (t->at + 1) % TryPlanLength(t->plan);
     }
     return TRY_BASE;
@@ -50,12 +55,12 @@ static void TryLock(TryState *t, int arm, int why)                       /* and 
     }
 }
 
-enum { TE_UNKNOWN, TE_NORMAL, TE_BAD };                                  /* how a game ended */
+enum { TE_UNKNOWN, TE_NORMAL, TE_CRASH, TE_UNSEEN };                     /* how a game ended; the last two: badly, see TL_ */
 enum { TC_MORE, TC_FINE, TC_DIFF, TC_ABSENT, TC_NOTHING };               /* what a check game found: too little to say, all the same, a difference, no line, not even descriptor buffers */
 /* A game of this arm has ended. Only a normal end goes on to the next place; "draw" needs a check game that was fine. */
 static void TryMove(TryState *t, int arm, int end, int check)
 {
-    if (end == TE_BAD && arm != TRY_BASE) TryLock(t, arm, TL_CRASH);
+    if (end >= TE_CRASH && arm != TRY_BASE) TryLock(t, arm, end == TE_CRASH ? TL_CRASH : TL_UNSEEN);
     else if (end != TE_NORMAL) return;                                   /* the same arm again */
     else if (arm == TRY_CHECK && check == TC_FINE) t->fine = 1;
     else if (arm == TRY_CHECK && check == TC_DIFF) TryLock(t, TRY_DRAW, TL_DIFF);
@@ -84,25 +89,34 @@ static int TryPair(const char *l, int n, double *c, double *d)
     }
     return 0;
 }
-/* What the log of a check game says. The counts in the line are those of the whole game, so the last line has them all. A difference that
-   comes behind that line has a line of its own ("draw-template verify-diff #1: ..."). ran: seconds, below 0 = not known. */
+/* What the log of a check game says. The counts in the line are those of the whole game, so the last line has all differences. One that
+   comes behind that line has a line of its own ("draw-template verify-diff #1: ..."). Of the comparisons only those of a fight count: a "gt-where:"
+   line stands at the end of its 30 seconds, so what counts is by how much d grew from the first to the last "draw-template:" line in front of it
+   and behind the one before it. (What it grew by across that border can be a menu's.) ran: seconds, below 0 = not known. */
 static int TryCheck(const Buf *log, double ran)
 {
-    const char *l = log->p, *end = l + log->n; int n, lines = 0, pair = 0, off = 0, diff = 0, buffers = 0, fight = 0; double c = 0, d = 0;
+    const char *l = log->p, *end = l + log->n; int n, lines = 0, pair = 0, off = 0, diff = 0, buffers = 0, fight = 0, drawn = 0, here = 0; double c = 0, d = 0, first = 0, fought = 0;
     while (log->n && end > l && end[-1] != '\n') end--;                  /* a last line without its line break is not finished */
     for (const char *next; log->n && l < end; l = next) {
         next = LogNextLine(l, end, &n);
         while (n && isspace((unsigned char)l[n - 1])) n--;
         buffers |= LogStarts(l, n, "descriptor-buffer: ");
-        fight += LogStarts(l, n, "gt-where: ") && MeasureValue(l, n, "draws") >= TRY_FIGHT_DRAWS;
+        if (LogStarts(l, n, "[... ")) here = 0;                          /* ReadTrimmed left the middle of the log out */
+        if (LogStarts(l, n, "gt-where: ")) {
+            const double draws = MeasureValue(l, n, "draws");
+            drawn |= draws >= TRY_SOME_DRAWS;
+            if (draws >= TRY_FIGHT_DRAWS) { fight++; if (here && d > first) fought += d - first; }
+            here = 0;
+        }
         diff |= LogStarts(l, n, "draw-template verify-diff #");
         if (!LogStarts(l, n, "draw-template: ")) continue;
         if (n > 12 && !memcmp(l + n - 11, "staying off", 11)) { off = 1; continue; }
         lines++; pair = TryPair(l, n, &c, &d);
+        if (pair && !here) { here = 1; first = d; }
     }
     if (diff || (pair && c > 0)) return TC_DIFF;
-    if (off || (!lines && ran >= TRY_CHECK_SECONDS)) return buffers ? TC_ABSENT : TC_NOTHING;
-    return pair && d >= TRY_CHECK_DRAWS && fight >= TRY_FIGHT_WINDOWS ? TC_FINE : TC_MORE;
+    if (off || (!lines && drawn && ran >= TRY_CHECK_SECONDS)) return buffers ? TC_ABSENT : TC_NOTHING;
+    return pair && fought >= TRY_CHECK_DRAWS && fight >= TRY_FIGHT_WINDOWS ? TC_FINE : TC_MORE;
 }
 static int TryLine(const Buf *log, const char *start)                    /* a line starts so */
 {
@@ -116,15 +130,16 @@ static int TryLine(const Buf *log, const char *start)                    /* a li
 static int TryEnding(const Buf *log, int known, DWORD code)
 {
     wchar_t key[17];
-    if (known && code) return TE_BAD;
-    if (log && (AutoFatal(log, 0, key) || TryLine(log, "return from main ="))) return TE_BAD;
+    if ((known && code) || (log && AutoFatal(log, 0, key))) return TE_CRASH;
+    if (log && TryLine(log, "return from main =")) return TE_UNSEEN;      /* no crash was seen */
     if (known) return TE_NORMAL;
-    return !log ? TE_UNKNOWN : TryLine(log, "Closed by the player") ? TE_NORMAL : TE_BAD;
+    return !log ? TE_UNKNOWN : TryLine(log, "Closed by the player") ? TE_NORMAL : TE_UNSEEN;
 }
 
 /* ---------------------------------------------------------------- what is stored: two texts beside the launcher's other values, and the setting
      launch.try_state   version|plan|at|fine|locks|games      (locks and games: one number for each arm)
-     launch.try_game    ended|arm|n|version|log               the last game that had an arm, or switches of the player's own; ended: TG_ */
+     launch.try_game    ended|arm|n|version|log               the last game that had an arm, or switches of the player's own; ended: TG_
+     launch.try_undo    the state before the player said that the picture was wrong */
 enum { TG_OPEN, TG_ENDED, TG_OFF, TG_FINE, TG_LOOK, NTRYENDS };          /* off: it ended so that its arm is locked now; fine: normally, in a game of this version; look: and then the player said that its picture was wrong */
 typedef struct { int ended, arm, n; wchar_t version[64], log[MAX_PATH]; } TryGame;
 
@@ -203,7 +218,7 @@ static int TrySettle(const LaunchSession *s)
         TryMove(&t, g.arm, end, g.arm != TRY_CHECK ? TC_MORE : there ? TryCheck(&log, AutoRanOf(own ? g_game : NULL, g.log)) : TC_MORE);
         TryStateWrite(&t);
         free(log.p);
-        if (end == TE_BAD && g.arm != TRY_BASE) g.ended = TG_OFF; else if (end == TE_NORMAL) g.ended = TG_FINE;
+        if (end >= TE_CRASH && g.arm != TRY_BASE) g.ended = TG_OFF; else if (end == TE_NORMAL) g.ended = TG_FINE;
     }
     if (g.ended == TG_OPEN) g.ended = TG_ENDED;
     TryGameWrite(&g);
@@ -215,17 +230,23 @@ static void TrySession(LaunchSession *s)
     TryGame g; s->tryOff = s->tryLook = 0;
     if (!LaunchAutoReportThere() || !TryGameRead(&g) || wcscmp(g.log, s->logFile) || wcscmp(g.version, g_ownVer)) return;
     s->tryOff = g.ended == TG_OFF;
-    s->tryLook = g.arm != TRY_DESC && g.arm != TRY_DRAW ? 0 : g.ended == TG_FINE ? 1 : g.ended == TG_LOOK ? 2 : 0;      /* (the picture of a check game is made the normal way) */
+    s->tryLook = g.arm == TRY_BASE || g.arm >= NTRIES ? 0 : g.ended == TG_FINE ? 1 : g.ended == TG_LOOK ? 2 : 0;
 }
 void LaunchTryEnded(LaunchSession *s) { TrySettle(s); TrySession(s); }
-/* The player says that the picture of this game was wrong: as after a crash, its arm is off from now on, and the next game is base. */
-void LaunchTryLooked(LaunchSession *s)
+/* The player says that the picture of this game was wrong: as after a crash, its arm is off from now on, and the next game is base. A check game
+   is drawn the normal way, so there it can only be "desc". wrong = 0: he takes it back, everything is as it was. */
+void LaunchTryLooked(LaunchSession *s, int wrong)
 {
-    TryGame g; TryState t;
+    TryGame g; TryState t; wchar_t was[200];
     TrySession(s);
-    if (s->tryLook != 1 || !TryGameRead(&g)) return;
-    TryStateRead(&t); TryLock(&t, g.arm, TL_LOOK); t.plan = TP_ROUND; t.at = 0; TryStateWrite(&t);
-    g.ended = TG_LOOK; TryGameWrite(&g);
+    if (s->tryLook != (wrong ? 1 : 2) || !TryGameRead(&g)) return;
+    if (wrong) {
+        if (!RegReadStr(L"launch.try_state", was, 200)) return;
+        RegWriteStr(L"launch.try_undo", was);
+        TryStateRead(&t); TryLock(&t, g.arm == TRY_CHECK ? TRY_DESC : g.arm, TL_LOOK); t.plan = TP_ROUND; t.at = 0;
+    } else if (!RegReadStr(L"launch.try_undo", was, 200) || !TryStateParse(was, g_ownVer, &t)) return;
+    TryStateWrite(&t);
+    g.ended = wrong ? TG_LOOK : TG_FINE; TryGameWrite(&g);
     TrySession(s);
 }
 
@@ -255,7 +276,14 @@ static int TryPick(const wchar_t *envFile, int crashRun)
 }
 /* All four are set or taken away: this process keeps what the game before had. launcher-env.txt comes after this. */
 static void TryEnv(int arm) { for (int i = 0; i < NTRYENV; i++) Env(TRY_ENV[i], arm < NTRIES && TRIES[arm].sets >> i & 1 ? L"1" : NULL); }
-static void TryStarted(int arm, const wchar_t *log)
+static void (*g_tryDisk)(void);                                          /* the self-test looks here at what is stored at this moment */
+static void TryToDisk(void)
+{
+    HKEY k;
+    if (g_tryDisk) { g_tryDisk(); return; }
+    if (!RegOpenKeyExW(HKEY_CURRENT_USER, Key(), 0, KEY_QUERY_VALUE, &k)) { RegFlushKey(k); RegCloseKey(k); }
+}
+static void TryStarted(int arm, const wchar_t *log)                      /* the last step of StartStored */
 {
     TryState t; TryGame g;
     if (arm == TRY_NONE) return;
@@ -263,8 +291,7 @@ static void TryStarted(int arm, const wchar_t *log)
     if (arm < NTRIES) { TryStateRead(&t); TryNext(&t); g.n = ++t.n[arm]; TryStateWrite(&t); }
     g.arm = arm; lstrcpynW(g.version, g_ownVer, 64); lstrcpynW(g.log, log, MAX_PATH);
     TryGameWrite(&g);
-    HKEY k;                                                              /* on the disk at once: a PC that freezes in this game must know it afterwards */
-    if (!RegOpenKeyExW(HKEY_CURRENT_USER, Key(), 0, KEY_QUERY_VALUE, &k)) { RegFlushKey(k); RegCloseKey(k); }
+    TryToDisk();                                                         /* at once: a PC that freezes in this game must know it afterwards */
 }
 
 /* ---------------------------------------------------------------- what the reports say */
@@ -280,6 +307,7 @@ static const wchar_t *TryName(int arm) { return arm < NTRIES ? TRIES[arm].name :
 static int TryOf(const wchar_t *log, int *n) { TryGame g; const int is = LaunchAutoReportThere() && TryGameRead(&g) && !wcscmp(g.log, log); *n = is ? g.n : 0; return is ? g.arm : TRY_NONE; }
 /* For the daily limits of the reports (AutoSend): 0 = a game without an arm, else its arm + 1. */
 static int TrySlot(const wchar_t *log) { int n; const int arm = TryOf(log, &n); return arm < NTRIES ? arm + 1 : 0; }
+static int TryBadEnd(const wchar_t *log) { TryGame g; return LaunchAutoReportThere() && TryGameRead(&g) && g.ended == TG_OFF && !wcscmp(g.log, log); }      /* and that this game locked its arm */
 /* For the report that goes by itself, about the game with this log: "try=desc | try-n=2 | try-locked=draw:diff" */
 static void TrySummary(const wchar_t *log, wchar_t out[160])
 {
