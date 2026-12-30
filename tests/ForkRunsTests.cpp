@@ -804,6 +804,12 @@ void TestHandOvers() {
 		std::fprintf(stderr, "%s%s", lines.c_str(), want.c_str());
 	}
 	Check(lines == want, "the lines' text");
+	// Ten times: five of 8 us, four of 16, one of 32. Half are done at 8, 90 of 100 at 16.
+	ForkGains::Counts ten;
+	ten.began[1][ForkGains::Bucket(8'000)]  = 5;
+	ten.began[1][ForkGains::Bucket(16'000)] = 4;
+	ten.began[1][ForkGains::Bucket(32'000)] = 1;
+	Check(ForkGains::SecondLine(ten, Players).find(" began=?/? began-second=7.7/15 first=?/? ") != std::string::npos, "half and 90 of 100");
 	// Only what came since.
 	g.Handed(2, 7, 30, 0);
 	const auto next = report.Lines(g, {.seconds = 1, .frames = 1, .draws = 1});
