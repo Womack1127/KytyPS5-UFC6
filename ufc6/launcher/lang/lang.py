@@ -211,7 +211,7 @@ INSIDE = set('''Env RegReadDword RegReadStr RegWriteDword RegWriteStr RegGetValu
 # Whole functions: only the tests, and what the developer build alone shows. Everything else is sorted text by text (kept.txt), so that a
 # message for the player is found in any function, also in one that otherwise has file names or report lines.
 INSIDE_FUNC = set('''LaunchSelfTest CoreSelfTest UiLangScreenTest AskScreenTest UiLangSelfTest KoreanLinesTest ReportScreenTest OneReport ReadAll Unmarked MakePages FakeTar SelfTestHitches SelfTestMeasure SelfTestFrames SelfTestWipe
-    BaseUpscaleStarts WinPowerStarts SelfTestWinPower SelfTestBaseUpscale DemoData
+    BaseUpscaleStarts NameScreenTest SelfTestName NamePassed WinPowerStarts SelfTestWinPower SelfTestBaseUpscale DemoData
     BleTestWorker StartBleTestDialog BuildX20CommandLine X20Start X20RunBleTest X20GetStatus'''.split())
 INSIDE_TABLE = set('g_type PATH_REG_KEYS SL_FILES PRESENT_NAMES ON SET EXTRA_LOG TOUR_DATA'.split())
 

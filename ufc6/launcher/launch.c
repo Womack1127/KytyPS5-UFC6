@@ -539,7 +539,8 @@ void LaunchLoad(int *v, LaunchConfig *cfg)
         RegReadStr(L"launch.path_dlss", cfg->dlssDir, MAX_PATH);
         RegReadStr(L"launch.path_shaders", cfg->shaderDir, MAX_PATH);
         RegReadStr(L"launch.path_x20", cfg->x20Dir, MAX_PATH);
-        RegReadStr(L"launch.user_name", cfg->userName, 32);
+        wchar_t name[512];                               /* one that an older launcher or a hand wrote can be too long, or hold half a letter */
+        if (RegReadStr(L"launch.user_name", name, 512)) LaunchNameCut(name, cfg->userName);
         LaunchDetectDefaultPaths(cfg, 0);
     }
 #ifdef UFC6_PUBLIC
@@ -599,17 +600,69 @@ int LaunchLoadUiLang(void)
 
 void LaunchSaveUiLang(int lang) { if (lang >= 0) RegWriteStr(L"launch.ui_lang", UiLangCode(lang)); }
 
+/* The letter at s: how many wchar_t it has (2 = a surrogate pair) and how many bytes in UTF-8. 0 bytes = it cannot be in a name: half a
+   pair (the engine cannot make UTF-8 of it), a quote (it would end the name on the command line) and control characters. */
+static int NameLetter(const wchar_t *s, int *bytes)
+{
+    const unsigned c = s[0];
+    if (c >= 0xD800 && c < 0xE000) {
+        const int pair = c < 0xDC00 && s[1] >= 0xDC00 && s[1] < 0xE000;
+        *bytes = pair ? 4 : 0;
+        return pair ? 2 : 1;
+    }
+    *bytes = c < 32 || c == 127 || c == L'"' ? 0 : c < 0x80 ? 1 : c < 0x800 ? 2 : 3;
+    return 1;
+}
+
+int LaunchNameBytes(const wchar_t *name)
+{
+    int all = 0, b;
+    while (*name) { name += NameLetter(name, &b); all += b; }
+    return all;
+}
+
+int LaunchNameCut(const wchar_t *name, wchar_t out[32])
+{
+    int all = 0, k = 0, b;
+    while (*name) {
+        const int n = NameLetter(name, &b);
+        if (all + b > LNAMEMAX) break;
+        for (int i = 0; b && i < n; i++) out[k++] = name[i];
+        all += b; name += n;
+    }
+    out[k] = 0;
+    return all;
+}
+
+int LaunchNameType(wchar_t name[32], wchar_t *half, wchar_t ch)
+{
+    wchar_t letter[3] = { ch, 0, 0 }; int b;
+    if (ch >= 0xD800 && ch < 0xDC00) { *half = ch; return 1; }           /* Windows sends the second half next */
+    if (*half && ch >= 0xDC00 && ch < 0xE000) { letter[0] = *half; letter[1] = ch; }
+    *half = 0;
+    NameLetter(letter, &b);
+    if (!b || LaunchNameBytes(name) + b > LNAMEMAX) return 0;
+    wcscat(name, letter);
+    return 1;
+}
+
+void LaunchNameBack(wchar_t name[32], wchar_t *half)
+{
+    int n = (int)wcslen(name), b;
+    *half = 0;
+    if (n) name[n > 1 && NameLetter(name + n - 2, &b) == 2 ? n - 2 : n - 1] = 0;
+}
+
+void LaunchNameCount(const wchar_t *name, wchar_t *out, int n)
+{
+    _snwprintf(out, n, L"%d/%d", LaunchNameBytes(name), LNAMEMAX); out[n - 1] = 0;
+}
+
 void LaunchSaveUserName(const wchar_t *name)
 {
     if (!name || !name[0]) return;
-    wchar_t clean[32]; int j = 0;
-    for (int i = 0; name[i] && j < 16; i++) {
-        if (name[i] == L'"' || name[i] == L'\r' || name[i] == L'\n') continue;
-        clean[j] = name[i]; clean[j + 1] = 0;
-        if (WideCharToMultiByte(CP_UTF8, 0, clean, -1, NULL, 0, NULL, NULL) - 1 > 16) { clean[j] = 0; break; }
-        j++;
-    }
-    clean[j] = 0;
+    wchar_t clean[32];
+    LaunchNameCut(name, clean);
 #ifdef UFC6_PUBLIC
     if (!clean[0]) wcscpy(clean, L"Player");
 #else
@@ -1182,7 +1235,9 @@ static void BuildCommandLine(const int *v, const LaunchConfig *cfg, const wchar_
 {
     int w = v[LO_WINDOW] ? WIN_SIZES[v[LO_WINSIZE]].w : screenW;
     int h = v[LO_WINDOW] ? WIN_SIZES[v[LO_WINSIZE]].h : screenH;
-    const wchar_t *uname = cfg->userName[0] ? cfg->userName : L"Kyty";
+    wchar_t uname[64];
+    lstrcpynW(uname, cfg->userName[0] ? cfg->userName : L"Kyty", 32);
+    for (int n = (int)wcslen(uname), k = n; k && uname[k - 1] == L'\\'; k--, n++) { uname[n] = L'\\'; uname[n + 1] = 0; }   /* \" would be a quote inside the name, and the switches behind it a part of it */
 
     wchar_t gpuArg[32] = L"";
     if (v[LO_GPU] > 0) _snwprintf(gpuArg, 32, L" --gpu %d", v[LO_GPU] - 1);
@@ -4336,6 +4391,94 @@ static int SelfTestBaseUpscale(const char *miniPatch)
 
 #include "autoreport_test.inc"   /* SelfTestAutoReport */
 
+/* The player's name, 9150 to 9157. The letters are numbers here: the source is plain ASCII. */
+#define CYR L"\x0416"                 /* a Cyrillic letter, 2 bytes */
+#define KOR L"\xD55C"                 /* a Korean one, 3 */
+#define BIGA L"\xD83E"                /* a sign outside the basic plane, 4 bytes: its two halves */
+#define BIGB L"\xDD4A"
+static int NameTyped(wchar_t name[32], const wchar_t *keys)   /* types keys as Windows sends them; how many were refused */
+{
+    wchar_t half = 0; int no = 0;
+    for (; *keys; keys++) no += !LaunchNameType(name, &half, *keys);
+    return no;
+}
+static int NameIs(const wchar_t *name, const wchar_t *want, const wchar_t *count)
+{
+    wchar_t c[16]; LaunchNameCount(name, c, 16);
+    return !wcscmp(name, want) && !wcscmp(c, count) && LaunchNameBytes(name) == WideCharToMultiByte(CP_UTF8, 0, name, -1, NULL, 0, NULL, NULL) - 1;
+}
+/* The name that the engine gets for this one: the command line as Windows splits it, 0 = the switch behind the name is lost. */
+static int NamePassed(const wchar_t *userName, wchar_t got[32])
+{
+    static wchar_t cmd[4096]; int v[NLOPTS], n = 0, ok = 0; LaunchConfig c; ZeroMemory(&c, sizeof c);
+    for (int i = 0; i < NLOPTS; i++) v[i] = LOPTS[i].def;
+    wcscpy(c.runDir, L"C:\\kyty\\run"); wcscpy(c.gameDir, L"E:\\Games\\UFC6"); lstrcpynW(c.userName, userName, 32);
+    BuildCommandLine(v, &c, L"C:\\kyty\\run\\kyty_emulator.exe", L"C:\\kyty\\run\\_launcher-patch.json", 2560, 1440, cmd, 4096);
+    LPWSTR *a = CommandLineToArgvW(cmd, &n);
+    for (int i = 0; a && i + 2 < n; i++) if (!wcscmp(a[i], L"--user-name")) { lstrcpynW(got, a[i + 1], 32); ok = !wcscmp(a[i + 2], L"--trophy-notifications"); }
+    if (a) LocalFree(a);
+    return ok;
+}
+static int SelfTestName(void)
+{
+    wchar_t s[32] = L"", t[32], half = 0;
+    if (NameTyped(s, L"ABCDEFGHIJKLMNOP") || !NameIs(s, L"ABCDEFGHIJKLMNOP", L"16/16") || NameTyped(s, L"Q") != 1 || !NameIs(s, L"ABCDEFGHIJKLMNOP", L"16/16")) return 9150;
+    s[0] = 0;
+    if (NameTyped(s, CYR CYR CYR CYR CYR CYR CYR) || !NameIs(s, CYR CYR CYR CYR CYR CYR CYR, L"14/16") || NameTyped(s, CYR) ||
+        !NameIs(s, CYR CYR CYR CYR CYR CYR CYR CYR, L"16/16") || NameTyped(s, CYR) != 1 || !NameIs(s, CYR CYR CYR CYR CYR CYR CYR CYR, L"16/16")) return 9151;
+    s[0] = 0;   /* Korean: five are 15 bytes, so there is room for one Latin letter and for nothing else */
+    if (NameTyped(s, KOR KOR KOR KOR KOR) || !NameIs(s, KOR KOR KOR KOR KOR, L"15/16") || NameTyped(s, KOR CYR BIGA BIGB) != 3 || !NameIs(s, KOR KOR KOR KOR KOR, L"15/16") ||
+        NameTyped(s, L"x") || !NameIs(s, KOR KOR KOR KOR KOR L"x", L"16/16") || NameTyped(s, L"y" KOR) != 2 || !NameIs(s, KOR KOR KOR KOR KOR L"x", L"16/16")) return 9152;
+    s[0] = 0;   /* two halves are one letter: at 12 bytes it fits, at 13 it does not, and no half of it stays */
+    if (NameTyped(s, L"ABCDEFGHIJKL" BIGA) || !NameIs(s, L"ABCDEFGHIJKL", L"12/16")) return 9153;
+    if (!LaunchNameType(s, &half, BIGA[0]) || !LaunchNameType(s, &half, BIGB[0]) || !NameIs(s, L"ABCDEFGHIJKL" BIGA BIGB, L"16/16")) return 9153;
+    LaunchNameBack(s, &half); if (!NameIs(s, L"ABCDEFGHIJKL", L"12/16")) return 9153;
+    if (NameTyped(s, L"M" BIGA BIGB) != 1 || !NameIs(s, L"ABCDEFGHIJKLM", L"13/16")) return 9153;
+    LaunchNameBack(s, &half); if (!NameIs(s, L"ABCDEFGHIJKL", L"12/16")) return 9153;
+    wcscpy(s, KOR CYR L"a"); LaunchNameBack(s, &half); LaunchNameBack(s, &half); if (!NameIs(s, KOR, L"3/16")) return 9153;
+    LaunchNameBack(s, &half); LaunchNameBack(s, &half); if (!NameIs(s, L"", L"0/16")) return 9153;
+    if (NameTyped(s, BIGB) != 1 || NameTyped(s, BIGA L"a") || NameTyped(s, L"\"") != 1 || !NameIs(s, L"a", L"1/16")) return 9153;   /* a half alone and a quote are none */
+    static const struct { const wchar_t *stored, *name, *count; } OLD[] = {
+        { L"ABCDE" KOR KOR KOR KOR KOR, L"ABCDE" KOR KOR KOR, L"14/16" },                          /* 20 bytes, the 16th is in the middle of a letter */
+        { L"AB" CYR CYR CYR CYR CYR CYR CYR CYR CYR, L"AB" CYR CYR CYR CYR CYR CYR CYR, L"16/16" }, /* 20 bytes, the 16th ends one */
+        { L"ABCDEFGHIJKLM" BIGA BIGB L"NOP", L"ABCDEFGHIJKLM", L"13/16" },                         /* 20 bytes, cut in front of a pair */
+        { L"ABCDEFGHIJKLM" BIGA, L"ABCDEFGHIJKLM", L"13/16" },                                     /* what older launchers kept of that sign */
+        { BIGB L"A\"B\x7F\tC", L"ABC", L"3/16" }, { L" A B ", L" A B ", L"5/16" }, { L"ABCDEFGHIJKLMNOPQRSTUVWXYZABCDEFGHIJKLMNOPQRSTUVWXYZ", L"ABCDEFGHIJKLMNOP", L"16/16" } };
+    for (int i = 0; i < (int)(sizeof OLD / sizeof OLD[0]); i++) if (LaunchNameCut(OLD[i].stored, t) != LaunchNameBytes(t) || !NameIs(t, OLD[i].name, OLD[i].count)) return 9154;
+    int bad = 0, v[NLOPTS]; static LaunchConfig c;
+    g_testKey = 1; RegDeleteKeyW(HKEY_CURRENT_USER, Key());              /* the same names in the registry (its own key), as the launcher starts */
+    for (int i = 0; i < (int)(sizeof OLD / sizeof OLD[0]) && !bad; i++) {
+        RegWriteStr(L"launch.user_name", OLD[i].stored); LaunchLoad(v, &c);
+        if (!NameIs(c.userName, OLD[i].name, OLD[i].count)) bad = 9155;
+        LaunchSaveUserName(OLD[i].stored);
+        if (!RegReadStr(L"launch.user_name", t, 32) || wcscmp(t, OLD[i].name)) bad = 9155;
+    }
+    RegWriteStr(L"launch.user_name", L""); LaunchLoad(v, &c); wcscpy(s, c.userName);   /* no name, or nothing that can be one: as ever */
+    RegWriteStr(L"launch.user_name", BIGA L"\""); LaunchLoad(v, &c);
+#ifdef UFC6_PUBLIC
+    if (!bad && (wcscmp(s, L"Player") || wcscmp(c.userName, L"Player"))) bad = 9155;
+#else
+    if (!bad && (wcscmp(s, L"Kyty") || wcscmp(c.userName, L"Kyty"))) bad = 9155;
+#endif
+    RegDeleteKeyW(HKEY_CURRENT_USER, Key()); g_testKey = 0;
+    if (bad) return bad;
+    static const wchar_t *const PASS[] = { L"ABCDEFGHIJKLMNOP", KOR KOR KOR KOR KOR L"x", BIGA BIGB BIGA BIGB BIGA BIGB BIGA BIGB, L" A B ", L"AB\\", L"A\\\\B\\\\\\", L"\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\" };
+    static const char *const REPL[1] = { "<player>" };
+    for (int i = 0; i < (int)(sizeof PASS / sizeof PASS[0]); i++) {
+        if (!NamePassed(PASS[i], t) || wcscmp(t, PASS[i])) return 9156;
+        /* both reports take out the name that was passed */
+        char names[1][128], u[64]; SweepNames sw = { 0 }; Buf b = { 0 }; int there = 0;
+        ToUtf8(t, u, 64); BufAdd(&b, "name: ", 6); BufAdd(&b, u, strlen(u)); BufAdd(&b, " x", 2);
+        ToUtf8(PASS[i], names[0], 128); Redact(&b, names, REPL, 1);
+        BufAdd(&b, "", 1);
+        SweepThisPc(&sw, PASS[i]); for (int k = 0; k < sw.rn; k++) there |= !wcscmp(sw.raw[k], t);
+        const int same = b.p && !strcmp(b.p, "name: <player> x") && there;
+        SweepFree(&sw); free(b.p);
+        if (!same) return 9157;
+    }
+    return 0;
+}
+
 int LaunchSelfTest(void)
 {
     g_autoNever = 1;   /* no report is sent from here on (autoreport.inc) */
@@ -4348,6 +4491,7 @@ int LaunchSelfTest(void)
     DispHex(RES_360, hex); if (strcmp(hex, "A3BA9807")) return 9022;   /* PORTHEON's 1/3 (SCALE_DISP_1005) */
     DispHex(RES_480, hex); if (strcmp(hex, "A7339C07")) return 9023;   /* PORTHEON's 0.444 */
     DispHex(RES_540, hex); if (strcmp(hex, "67BE9807")) return 9024;   /* PORTHEON's 0.5 */
+    {   const int bad = SelfTestName(); if (bad) return bad; }
 
     /* 2. Synthetic patch test: verifies independent film switches even without local portheon-patch.json */
     static const char MINI_PATCH[] =

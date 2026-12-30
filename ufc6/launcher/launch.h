@@ -126,7 +126,7 @@ typedef struct {
     wchar_t dlssDir[MAX_PATH];       /* KYTY_DLSS_DIR (needed when PS5 Pro mode is On) */
     wchar_t shaderDir[MAX_PATH];     /* KYTY_SHADER_REPLACE (needed when Optimized shaders is On) */
     wchar_t x20Dir[MAX_PATH];        /* EasySMX X20 suite root (contains .venv\Scripts\python.exe & x20_daemon\) */
-    wchar_t userName[32];            /* --user-name (1..16 UTF-8 bytes) */
+    wchar_t userName[32];            /* --user-name: always as LaunchNameCut leaves it (1..LNAMEMAX UTF-8 bytes) */
 } LaunchConfig;
 
 enum {
@@ -260,6 +260,17 @@ void LaunchFirstRun(int *v, const LaunchConfig *cfg);   /* public build: picks s
 void LaunchSave(int opt, int value);
 void LaunchSavePath(int which, const wchar_t *path);
 void LaunchSaveUserName(const wchar_t *name);
+
+/* The player's name. The game keeps it in LNAMEMAX bytes of UTF-8: a Latin letter without accent takes 1, one with an accent and a
+   Cyrillic one 2, a Korean one 3, a sign outside the basic plane (two wchar_t, a surrogate pair) 4. A name holds whole letters only.
+   Every name goes through here before it gets into LaunchConfig.userName; the game, the box in Settings and both reports read that. */
+enum { LNAMEMAX = 16 };
+int  LaunchNameBytes(const wchar_t *name);                        /* its size in UTF-8 */
+int  LaunchNameCut(const wchar_t *name, wchar_t out[32]);         /* the whole letters from its start that fit; without " and control characters. Its size */
+int  LaunchNameType(wchar_t name[32], wchar_t *half, wchar_t ch); /* one WM_CHAR: 1 = taken (or the first half of a pair, kept in half), 0 = refused, name is as it was */
+void LaunchNameBack(wchar_t name[32], wchar_t *half);             /* Backspace: without its last letter */
+void LaunchNameCount(const wchar_t *name, wchar_t *out, int n);   /* "15/16" */
+
 int  LaunchLoadUiLang(void);         /* the launcher's language (lang.h): the chosen one, else the one of Windows */
 void LaunchSaveUiLang(int lang);
 void LaunchDetectDefaultPaths(LaunchConfig *cfg, int overwriteExisting);

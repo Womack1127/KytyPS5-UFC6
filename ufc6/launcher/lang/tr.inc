@@ -313,7 +313,6 @@ static const LangText LANG_TEXT_tr[] = {
     { L"Lightbar color", L"I\x015F\x0131k \x00E7ubu\x011Fu rengi" },
     { L"Load your career and stay in the career menus, then try again.", L"Kariyerinizi y\x00FCkleyin ve kariyer men\x00FClerinde kal\x0131n, sonra yeniden deneyin." },
     { L"Load your career in the game, then press Find.", L"Oyunda kariyerinizi y\x00FCkleyin, sonra \"Bul\" d\x00FC\x011Fmesine bas\x0131n." },
-    { L"Local profile name passed to --user-name (1-16 bytes).", L"--user-name ile iletilen yerel profil ad\x0131 (1-16 bayt)." },
     { L"Logs folder", L"Klas\x00F6r\x00FC a\x00E7" },
     { L"Logs save to _Logs\\<time>_play.log", L"G\x00FCnl\x00FCk yeri: _Logs\\<zaman>_play.log" },
     { L"Longevity never wears", L"Kariyer \x00F6mr\x00FC (longevity) hi\x00E7 azalmaz" },

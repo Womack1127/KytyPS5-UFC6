@@ -313,7 +313,6 @@ static const LangText LANG_TEXT_es[] = {
     { L"Lightbar color", L"Color de la barra de luz" },
     { L"Load your career and stay in the career menus, then try again.", L"Carga tu carrera, qu\x00E9" L"date en los men\x00FAs de la carrera y vuelve a intentarlo." },
     { L"Load your career in the game, then press Find.", L"Carga tu carrera en el juego y luego presiona \"Buscar\"." },
-    { L"Local profile name passed to --user-name (1-16 bytes).", L"Nombre del perfil local que se pasa a --user-name (1-16 bytes)." },
     { L"Logs folder", L"Ver carpeta" },
     { L"Logs save to _Logs\\<time>_play.log", L"Los registros van a _Logs\\<hora>_play.log" },
     { L"Longevity never wears", L"La longevidad no se desgasta" },

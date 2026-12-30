@@ -313,7 +313,6 @@ static const LangText LANG_TEXT_ko[] = {
     { L"Lightbar color", L"\xB77C\xC774\xD2B8 \xBC14 \xC0C9\xC0C1" },
     { L"Load your career and stay in the career menus, then try again.", L"\xCEE4\xB9AC\xC5B4\xB97C \xBD88\xB7EC\xC628 \xB4A4 \xCEE4\xB9AC\xC5B4 \xBA54\xB274\xC5D0 \xBA38\xBB38 \xC0C1\xD0DC\xC5D0\xC11C \xB2E4\xC2DC \xC2DC\xB3C4\xD558\xC138\xC694." },
     { L"Load your career in the game, then press Find.", L"\xAC8C\xC784\xC5D0\xC11C \xCEE4\xB9AC\xC5B4\xB97C \xBD88\xB7EC\xC628 \xB2E4\xC74C '\xCC3E\xAE30'\xB97C \xB204\xB974\xC138\xC694." },
-    { L"Local profile name passed to --user-name (1-16 bytes).", L"--user-name\xC73C\xB85C \xC804\xB2EC\xB418\xB294 \xB85C\xCEEC \xD504\xB85C\xD544 \xC774\xB984\xC785\xB2C8\xB2E4(1~16\xBC14\xC774\xD2B8, \xD55C\xAE00 5\xC790\xAE4C\xC9C0)." },
     { L"Logs folder", L"\xB85C\xADF8 \xD3F4\xB354" },
     { L"Logs save to _Logs\\<time>_play.log", L"\xB85C\xADF8 \xC800\xC7A5 \xC704\xCE58: _Logs\\<\xC2DC\xAC04>_play.log" },
     { L"Longevity never wears", L"\xC120\xC218 \xC0DD\xBA85 \xAC10\xC18C \xC5C6\xC74C" },

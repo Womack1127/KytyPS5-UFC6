@@ -450,7 +450,8 @@ static LaunchGpuList g_gpus;
 static LaunchSession g_sess;
 static wchar_t g_launchMsg[LLAUNCHMSG]; static int g_launchErr = 0;
 static int g_editName = 0;
-static wchar_t g_nameBuf[32];
+static wchar_t g_nameBuf[32], g_nameHalf;   /* the name while it is typed; the first half of a sign that comes as two WM_CHAR */
+static int g_nameNo;                   /* the last letter did not fit: the counter is in the warning colour until the next key */
 static X20Status g_x20st;
 static int g_x20TestBusy = 0;
 static int g_dlssBusy = 0;             /* NVIDIA's files are being fetched: 1 = nvngx_dlss.dll, 2 = the Streamline package */
@@ -1373,13 +1374,17 @@ static void PageSettings(int x, int y0, int w)
 
     if (g_setTab == LTAB_GAME) {
         /* Player name text box card */
-        const wchar_t *about = Tr(L"Local profile name passed to --user-name (1-16 bytes).");
-        int nh = Flex() ? Max(S(70), S(50) + WrapH(F_BODY, about, w - S(300))) : S(70);
+        const wchar_t *about = Tr(L"Your name in the game, up to 16 letters. Letters with accents and Cyrillic letters count as 2, Korean letters as 3.");
+        int nh = Max(S(70), S(50) + WrapH(F_BODY, about, w - S(300)));
         Box(x, ly, w, nh, S(8), SURF, g_editName ? ACC : LINE);
         Text(F_NAME, TXT, x + S(16), ly + S(12), S(220), S(22), Tr(L"Player name"), 0);
-        if (Flex()) Para(F_BODY, TXT2, x + S(16), ly + S(37), w - S(300), about);
-        else Text(F_BODY, TXT2, x + S(16), ly + S(37), w - S(300), S(20), about, 0);
+        Para(F_BODY, TXT2, x + S(16), ly + S(37), w - S(300), about);
         int ibw = S(210), ibx = x + w - S(16) - ibw, iby = ly + (nh - S(30)) / 2;
+        const wchar_t *name = g_editName ? g_nameBuf : g_cfg.userName;
+        if (g_editName || LaunchNameBytes(name) >= LNAMEMAX) {           /* the free strip between the text and the box, where other rows have their On and Off */
+            wchar_t count[16]; LaunchNameCount(name, count, 16);
+            Text(F_SMALLB, g_editName && g_nameNo ? WARN : TXT2, ibx - S(58), iby, S(50), S(30), count, DT_RIGHT);
+        }
         Control own(ibx, iby, ibw, S(30));
         Box(ibx, iby, ibw, S(30), S(7), BG0, g_editName ? ACC : (Over(H_NAME_BOX, 0, 0) ? LINE2 : LINE));
         wchar_t disp[40];
@@ -3179,8 +3184,9 @@ static void Click(const Hot &h, int x)
         break;
     case H_COLOR_PICK: PickCustomColor(g_wnd); break;
     case H_NAME_BOX:
-        g_editName = 1;
-        lstrcpynW(g_nameBuf, g_cfg.userName, 32);
+        if (g_editName) break;                                           /* a second click keeps what was typed */
+        g_editName = 1; g_nameNo = 0; g_nameHalf = 0;
+        LaunchNameCut(g_cfg.userName, g_nameBuf);
         break;
     case H_BROWSE_ZAR: {
         wchar_t picked[MAX_PATH];
@@ -3558,14 +3564,10 @@ static LRESULT CALLBACK Proc(HWND w, UINT m, WPARAM wp, LPARAM lp)
     case WM_CHAR:
         if (g_editName) {
             wchar_t ch = (wchar_t)wp;
-            int len = lstrlenW(g_nameBuf);
             if (ch == L'\r') CommitUserName();
             else if (ch == 27) g_editName = 0;
-            else if (ch == L'\b') { if (len > 0) g_nameBuf[len - 1] = 0; }
-            else if (ch >= 32 && ch != L'"' && len < 16) {
-                g_nameBuf[len] = ch; g_nameBuf[len + 1] = 0;
-                if (WideCharToMultiByte(CP_UTF8, 0, g_nameBuf, -1, NULL, 0, NULL, NULL) - 1 > 16) g_nameBuf[len] = 0;
-            }
+            else if (ch == L'\b') { LaunchNameBack(g_nameBuf, &g_nameHalf); g_nameNo = 0; }
+            else if (ch >= 32 && ch != 127) g_nameNo = !LaunchNameType(g_nameBuf, &g_nameHalf, ch);   /* 127: Ctrl+Backspace */
             Refresh();
             return 0;
         }
@@ -3639,7 +3641,7 @@ static void TourStart(void)
     g_ask = 0; g_askKey = -1; g_askUpdate = 0;
     ZeroMemory(&g_s, sizeof g_s); ZeroMemory(&g_sess, sizeof g_sess);
     for (int i = 0; i < NLOPTS; i++) g_lv[i] = LOPTS[i].def;
-    g_demo = 1; g_ro = 0; g_scroll = 0; g_over = -1; g_advOpen = 0; g_cheatsOpen = 0; g_editName = 0; g_dlssBusy = 0; g_nvPct = -1; g_nvStep = 0; g_nvNeed = 0;
+    g_demo = 1; g_ro = 0; g_scroll = 0; g_over = -1; g_advOpen = 0; g_cheatsOpen = 0; g_editName = 0; g_nameNo = 0; g_dlssBusy = 0; g_nvPct = -1; g_nvStep = 0; g_nvNeed = 0;
     g_updAvail = g_updBusy = 0; g_launchMsg[0] = 0; g_launchErr = 0; g_gameNoInfo = 0; g_toast[0] = 0; g_ctlNote[0] = 0; g_ctlTab = 0; g_capture = -1;
     LaunchControlsDefault(&g_ctl);
     DemoData();
@@ -3722,6 +3724,7 @@ static const char *TourPage(int i, int *over)
     case 42: g_page = PAGE_PLAY; *over = 1; LaunchAutoReportTest(g_tourAuto = 3); g_ask = 1; return "home-question-reports";
     case 43: g_setTab = LTAB_ADVANCED; LaunchAutoReportTest(g_tourAuto = 1); return "settings-advanced-reports-on";
     case 44: g_setTab = LTAB_ADVANCED; LaunchAutoReportTest(g_tourAuto = 2); return "settings-advanced-reports-off";
+    case 45: g_setTab = LTAB_GAME; g_editName = 1; g_nameNo = 1; wcscpy(g_nameBuf, L"WWWWWWWWWWWWWWWW"); return "settings-game-name-full";   /* the widest name, and one letter more was typed */
     }
     TourStart();
     return NULL;
@@ -3738,7 +3741,7 @@ static void TourDraw(int width)
 
 /* Data of the made-up PC, not texts of the launcher: they are the same in every language. */
 static const wchar_t *const TOUR_DATA[] = {
-    L"C:\\Users\\Demo\\kyty-ufc6\\run", L"E:\\Games\\UFC 6", L"E:\\Games\\UFC6-Kyty\\dlss", L"OctagonChamp", L"20261206_134200_play.log", L"20261206_134200",
+    L"C:\\Users\\Demo\\kyty-ufc6\\run", L"E:\\Games\\UFC 6", L"E:\\Games\\UFC6-Kyty\\dlss", L"OctagonChamp", L"WWWWWWWWWWWWWWWW", L"20261206_134200_play.log", L"20261206_134200",
     L"NVIDIA GeForce RTX 3090", L"NVIDIA GeForce GTX 1060 6GB", L"meshShader is not supported", L"v1.3.7-test12-AMD", L"0x40000015", L"0x00000001", L"0x00000003", L"0x00000005",
     L"kyty_emulator.exe", L"sl.interposer.dll", L"sl.common.dll", L"sl.dlss_g.dll", L"sl.reflex.dll", L"sl.pcl.dll", L"nvngx_dlssg.dll", L"Some notes", L"(test)", APP_VER };
 
@@ -4095,12 +4098,73 @@ static int AskScreenTest(void)
     return bad;
 }
 
+/* The counter at the name box as it was just drawn: NULL = none, amber: in the warning colour. */
+static const Seen *NameCounter(const wchar_t *count, int *amber)
+{
+    long red = 0, blue = 0; const Seen *c = NULL;
+    for (int i = 0; i < g_nseen; i++) if (g_seen[i].text && !wcscmp(g_seen[i].text, count)) c = &g_seen[i];
+    if (!c) return NULL;
+    for (int y = Max(c->r.top, 0); y < Min(c->r.bottom, g_h); y++) for (int x = Max(c->r.left, 0); x < Min(c->r.right, g_w); x++) {
+        const unsigned p = ((const unsigned *)g_bits)[y * g_w + x]; red += p >> 16 & 255; blue += p & 255; }
+    *amber = red > blue;                                                 /* the card and all other text on it are bluer than red */
+    return c;
+}
+static int NameShows(const wchar_t *count, int warn)   /* the Game tab drawn anew shows this count, in this colour; NULL = no counter */
+{
+    int amber = 0;
+    TourDraw(S(1120));
+    if (count) return NameCounter(count, &amber) && amber == warn;
+    for (int i = 0; i < g_nseen; i++) if (g_seen[i].text && wcsstr(g_seen[i].text, L"/16")) return 0;
+    return 1;
+}
+static void NameKeys(const wchar_t *keys) { for (; *keys; keys++) Proc(NULL, WM_CHAR, *keys, 0); }
+static void NameClick(void)
+{
+    for (int i = 0; i < g_nhot; i++) if (g_hot[i].kind == H_NAME_BOX) { Proc(NULL, WM_LBUTTONDOWN, 0, MAKELPARAM((g_hot[i].r.left + g_hot[i].r.right) / 2, (g_hot[i].r.top + g_hot[i].r.bottom) / 2)); return; }
+}
+/* The name box with real keys: 9236 = the name that is typed, kept or stored is wrong, 9237 = the counter is missing, wrong, in the wrong colour or
+   there when it should not be, 9238 = in some language at the smallest window (100 % or 150 %) it is cut or on top of something. */
+static int NameScreenTest(void)
+{
+    static const wchar_t SIGN[] = L"\xD83E\xDD4A"; int over = 0, bad = 0;   /* outside the basic plane: two WM_CHAR, 4 bytes */
+    UiLangSet(UILANG_EN); MakeFonts(); TourPage(22, &over);
+    if (!NameShows(NULL, 0)) bad = 9237;
+    NameClick(); if (!g_editName || !NameShows(L"12/16", 0)) bad = 9237;
+    for (int i = 0; i < 13; i++) NameKeys(L"\b");
+    if (!NameShows(L"0/16", 0)) bad = 9237;
+    for (int i = 0; i < 4; i++) NameKeys(SIGN);
+    if (!NameShows(L"16/16", 0)) bad = 9237;
+    NameKeys(L"a"); if (!NameShows(L"16/16", 1)) bad = 9237;
+    NameKeys(L"\b"); if (lstrlenW(g_nameBuf) != 6) bad = 9236;
+    if (!NameShows(L"12/16", 0)) bad = 9237;
+    NameKeys(L"x\x7F"); if (!NameShows(L"13/16", 0)) bad = 9237;          /* Ctrl+Backspace is no letter, so nothing is refused */
+    NameKeys(SIGN); if (lstrlenW(g_nameBuf) != 7 || g_nameBuf[6] != L'x') bad = 9236;
+    if (!NameShows(L"13/16", 1)) bad = 9237;
+    NameClick(); if (lstrlenW(g_nameBuf) != 7) bad = 9236;               /* a second click into the box */
+    Proc(NULL, WM_KEYDOWN, VK_RETURN, 0); if (g_editName || lstrlenW(g_cfg.userName) != 7 || g_cfg.userName[6] != L'x') bad = 9236;
+    if (!NameShows(NULL, 0)) bad = 9237;
+    NameClick(); NameKeys(L"abc"); if (!NameShows(L"16/16", 0)) bad = 9237;
+    Proc(NULL, WM_KEYDOWN, VK_ESCAPE, 0); if (g_editName || lstrlenW(g_cfg.userName) != 7) bad = 9236;
+    NameClick(); for (int i = 0; i < 4; i++) NameKeys(L"\b");
+    Proc(NULL, WM_KEYDOWN, VK_RETURN, 0); if (lstrlenW(g_cfg.userName) != 7) bad = 9236;   /* an empty box keeps the name there was */
+    wcscpy(g_cfg.userName, L"ABCDEFGHIJKLMNOP"); if (!NameShows(L"16/16", 0)) bad = 9237;   /* a full one says so without a click, too */
+    const int dpi = g_dpi;
+    for (int l = -1; l < UiLangCount() && !bad; l++) for (int d = 96; d <= 144 && !bad; d += 48) {
+        UiLangSet(l < 0 ? UILANG_TEST : l); g_dpi = d; MakeFonts(); TourPage(45, &over); TourDraw(S(960));
+        int amber = 0; const Seen *c = NameCounter(L"16/16", &amber); RECT r;
+        if (!c || !amber || c->cut) { bad = 9238; break; }
+        for (int i = 0; i < g_nseen; i++) if (&g_seen[i] != c && IntersectRect(&r, &g_seen[i].r, &c->r)) bad = 9238;
+    }
+    g_dpi = dpi; UiLangSet(UILANG_EN); MakeFonts(); TourStart();
+    return bad;
+}
+
 /* The screen's part of the self-test. 0 = passed; 9220 = a text on screen or in a message box did not come through Tr()
    (in the test language it is still plain English; %TEMP%\ufc6-lang-selftest.txt names it), 9221 = a language's letters
    do not arrive on screen as they are in its file, 9222 = the name of a move is put together wrongly, 9223 = English is not
    the English of the source, 9216 to 9219, 9224 to 9227 = the report (ReportScreenTest), 9228 = WriteUtf8 loses
    text, 9229 = "Auto for my PC" lists other changes than in English, 9230 = Korean
-   lines end in the middle of a word, 9231 to 9234 = the question about reports (AskScreenTest). */
+   lines end in the middle of a word, 9231 to 9234 = the question about reports (AskScreenTest), 9236 to 9238 = the player's name (NameScreenTest). */
 static int UiLangScreenTest(void)
 {
     wchar_t path[MAX_PATH], name[160];
@@ -4147,6 +4211,7 @@ static int UiLangScreenTest(void)
     }
     if (!bad) bad = KoreanLinesTest();
     if (!bad) bad = AskScreenTest();
+    if (!bad) bad = NameScreenTest();
     if (!bad) bad = ReportScreenTest();
     /* a long text arrives whole in a file (Korean: three bytes a letter) */
     if (!bad) {
