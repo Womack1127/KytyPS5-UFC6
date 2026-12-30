@@ -58,6 +58,13 @@ jobs:
           python -I lang\lang.py --sources --warn
           exit /b 0
 
+      # The words that the log in a test version's own report may have (logwords.py): made from the engine's source, and out of date
+      # when the engine prints a new word. Then the report would say <...> for it. "python -I logwords.py" makes the list again.
+      - name: The engine's words for the reports
+        shell: cmd
+        working-directory: ufc6/launcher
+        run: python -I logwords.py --check || exit /b 1
+
       - name: Build
         shell: cmd
         working-directory: ufc6/launcher

@@ -262,6 +262,7 @@ to: Влияние на FPS: очень высокое
 
 # at: Settings > Graphics > Crowd, a choice (button; 3 share the row)
 # at: Settings, a row
+# at: Settings > Advanced, the row about reports (test versions)
 # at: Values in the "Auto for my PC" message
 # note: A switch is on. Stands beside the switch and in rows of choices: one word, up to about 11 letters
 en: On
@@ -910,6 +911,49 @@ to: Язык лаунчера
 # at: Settings > Display, first row
 en: Only this window. The game's own language is on the Game tab.
 to: Только это окно. Язык самой игры задается на вкладке «Игра».
+
+# at: Settings > Advanced, the row about reports (test versions)
+# at: Question of a test version (first start, or the row in Settings): may it send reports?
+# note: Name of a setting, and the headline of the question. "Reports" = short texts about how the game ran, sent to us, the makers
+# note: The launcher sends them, the player does nothing
+en: Send reports by itself
+to:
+
+# at: Settings > Advanced, the row about reports (test versions)
+# note: Button beside that setting: opens the copy of the last report that was sent. About 20 letters
+en: Open the last report
+to:
+
+# at: Settings > Advanced, the row about reports (test versions)
+# note: Help text of the setting "Send reports by itself". "Your names" = the Windows user name, the PC's name and the player name
+en: After a game, this test version can send us a report, at most five a day. It takes out your names and folder paths first. Switching it on shows what is sent, and asks you again.
+to:
+
+# at: Settings > Advanced, the row about reports (test versions)
+# note: Small line under that setting. %s = date and time, "2026-12-30 14:02"
+en: Last report: sent %s
+to:
+
+# at: Settings > Advanced, the row about reports (test versions)
+# note: Small line under that setting. %s = date and time, "2026-12-30 14:02"
+en: Last report: could not be sent (%s)
+to:
+
+# at: Question of a test version (first start, or the row in Settings): may it send reports? The whole text
+# note: The player decides by this text, so every sentence has to say exactly what the English says: nothing more, nothing less, no new promise
+# note: Keep the empty lines and the lines that start with "  - ". "Settings > Advanced" = the words of the sidebar and the tab in your language
+en: This is a test version. After a game it can send us a report by itself (at most five a day), so that we see what to fix. May it?\n\nWhat is sent, as text:\n  - the parts of your PC: CPU, graphics card and driver, memory, Windows version, screen\n  - the launcher's version, language and settings, and the cheats that are on\n  - the game's version, how long it ran and how it ended\n  - the start and the end of the game's log, and its speed measurements\n  - a random number, so that we can tell which reports come from the same launcher, and how many reports were left out\n\nBefore that, the launcher takes out your Windows user name, your PC's name, your player name and all folder paths. Nothing else from your PC is sent: no saves, no pictures, no other files.\n\nThe reports go to a Google form that belongs to this project, and the project's developers read them. As with any website, Google's servers see the internet address of your PC. We do not get it. Google also stores the time of each report.\n\nIf the launcher was closed when the game ended, the report goes out at the launcher's next start.\n\nYou can switch this off at any time under Settings > Advanced. There you can also read the last report that was sent.
+to:
+
+# at: Question of a test version (first start, or the row in Settings): may it send reports?
+# note: Button under that question. As plain as the other one: no praise, no "recommended"
+en: Yes, send reports
+to:
+
+# at: Question of a test version (first start, or the row in Settings): may it send reports?
+# note: Button beside "Yes, send reports": the launcher sends nothing
+en: No
+to:
 
 # at: Settings page
 # at: Settings page, button

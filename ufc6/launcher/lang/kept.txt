@@ -84,7 +84,7 @@ StartUpdateCheck: %s\\version\.txt  ==  a file name
 UpdateApplyWorker: (%sUFC6-update|cmd\.exe /c rd /s /q "%s"|%s\\%s\.zip|%s/releases/download/%s/%s\.zip|tar\.exe -xf "%s" -C "%s"|%s\\UFC6-Launcher\.exe|%sUFC6-update-apply\.cmd|@echo off.*)  ==  files, commands, an address
 NvFetch: (%s\\nvngx_dlss\.dll(\.part)?|%sUFC6-nvidia|%s\\files|%s\\streamline-sdk\.zip|cmd\.exe /c rd /s /q "%s")  ==  files, a command
 NvFetchTest: (%s\\nvngx_dlss\.dll|%sUFC6-nvidia-fetch-test|cmd\.exe /c rd /s /q "%s")  ==  files, a command
-MakeReport: (Launcher: %s \(%s\)\r\nCheats on: |none)  ==  goes into the report
+ReportExtra: (Launcher: %s \(%s\)\r\nCheats on: |none)  ==  goes into the report
 wWinMain: UFC6Cheats(View)?  ==  Windows' name for the kind of window
 Key: -test  ==  a place in the registry
 RegKeyName: -test  ==  a place in the registry
@@ -102,9 +102,10 @@ SettingsWithCheats:   ·  Cheats: %\.\*s%s  ==  goes into the report
 LaunchNewerRelease: UFC6-Kyty-%s%s\.zip  ==  a file name
 FindGame: UFC 6( (compat|novo|Parsec))?\.exe  ==  a file name
 LaunchMakeReport: (UFC6-Report-%s|_gpu\.csv|%s\.zip|/select,"%s"|"%s\\tar\.exe" .*)  ==  files, commands
-LaunchMakeReport: (Windows %s %s \(build %lu\)|%s \(%lu threads\)|%s, %\.0f GB, driver %s|unknown|Launcher|Game|Shaders|On|Off|Default|Auto)  ==  goes into the report
-LaunchMakeReport: (not found: no param\.json, and eboot\.bin is not a known UFC 6|in a \.zar file \(see the log for title and version\)| \(by eboot\.bin, no param\.json\)| \(left out: %S\))  ==  goes into the report
-LaunchMakeReport: (still running|closed normally \(exit code 0\)|closed with an error, exit code 0x%08lX|On \(not found in this game: PS5 Pro mode kept\))  ==  goes into the report
+(?:LaunchMakeReport|ReportPc|ReportGame|ReportSettings): (Windows %s %s \(build %lu\)|%s \(%lu threads\)|%s, %\.0f GB, driver %s|unknown|Launcher|Game|Shaders|On|Off|Default|Auto)  ==  goes into the report
+(?:LaunchMakeReport|ReportGame): (not found: no param\.json, and eboot\.bin is not a known UFC 6|in a \.zar file \(see the log for title and version\)| \(by eboot\.bin, no param\.json\)| \(left out: %S\))  ==  goes into the report
+(?:LaunchMakeReport|ReportSettings): (still running|closed normally \(exit code 0\)|closed with an error, exit code 0x%08lX|On \(not found in this game: PS5 Pro mode kept\))  ==  goes into the report
 v\d+(\.\d+)*(-test\d+)?  ==  the launcher's version
 (Key|RegKeyName): Software\\UFC6-(Cheats|Kyty-Launcher)  ==  a place in the registry
-MakeReport: (developer|public)  ==  goes into the report
+ReportExtra: (developer|public)  ==  goes into the report
+Key: -selftest  ==  the name of a settings key
