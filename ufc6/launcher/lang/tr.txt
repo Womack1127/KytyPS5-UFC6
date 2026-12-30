@@ -983,7 +983,7 @@ to: Grafik ön ayarı
 # at: Settings page
 # note: "places" = what the number at the box counts, like 15/16. Do not write "bytes"
 en: Your name in the game has 16 places. A to Z, digits and spaces take 1, most other letters 2, Korean, Japanese and Chinese letters 3, emoji 4.
-to:
+to: Oyundaki adınızın 16 yeri vardır. A'dan Z'ye harfler, rakamlar ve boşluklar 1, diğer harflerin çoğu (ç, ğ, ı, ö, ş, ü gibi) 2, Korece, Japonca ve Çince harfler 3, emojiler 4 yer tutar.
 
 # at: Settings page
 en: Player name

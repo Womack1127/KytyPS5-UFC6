@@ -983,7 +983,7 @@ to: Perfil gráfico
 # at: Settings page
 # note: "places" = what the number at the box counts, like 15/16. Do not write "bytes"
 en: Your name in the game has 16 places. A to Z, digits and spaces take 1, most other letters 2, Korean, Japanese and Chinese letters 3, emoji 4.
-to:
+to: Tu nombre en el juego tiene 16 posiciones. Las letras de la A a la Z, los dígitos y los espacios ocupan 1; la mayoría de las demás letras (como á o ñ), 2; las letras coreanas, japonesas y chinas, 3; los emojis, 4.
 
 # at: Settings page
 en: Player name

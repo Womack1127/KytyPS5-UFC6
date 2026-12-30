@@ -983,7 +983,7 @@ to: Пресет графики
 # at: Settings page
 # note: "places" = what the number at the box counts, like 15/16. Do not write "bytes"
 en: Your name in the game has 16 places. A to Z, digits and spaces take 1, most other letters 2, Korean, Japanese and Chinese letters 3, emoji 4.
-to:
+to: В имени в игре 16 позиций. Буквы от A до Z, цифры и пробелы занимают 1, большинство остальных букв (включая кириллицу) 2, корейские, японские и китайские знаки 3, эмодзи 4.
 
 # at: Settings page
 en: Player name

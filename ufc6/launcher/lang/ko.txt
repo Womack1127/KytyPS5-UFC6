@@ -983,7 +983,7 @@ to: 그래픽 프리셋
 # at: Settings page
 # note: "places" = what the number at the box counts, like 15/16. Do not write "bytes"
 en: Your name in the game has 16 places. A to Z, digits and spaces take 1, most other letters 2, Korean, Japanese and Chinese letters 3, emoji 4.
-to:
+to: 게임 속 이름에는 16칸이 있습니다. A~Z, 숫자, 공백은 1칸, 그 밖의 대부분의 글자는 2칸, 한글·일본어·중국어 글자는 3칸, 이모지는 4칸을 차지합니다.
 
 # at: Settings page
 en: Player name
