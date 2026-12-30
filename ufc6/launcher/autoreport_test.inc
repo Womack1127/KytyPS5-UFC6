@@ -6,8 +6,10 @@
    9250 the form's ids, the answer, the random number    9251 a real line of the engine does not come through as it is
    9252 something planted is in what would be sent       9253 the sweep does more when it runs again, or the check finds something behind it
    9254 the check behind the sweep misses something      9255 the sizes of the fields
-   9256 the body's letters                               9257 sending: consent, one try, twenty a day, the copy, a release, no form
-   9258 not the same in another language                 9259 --send-test                          9260 names that are ordinary words */
+   9256 the body's letters                               9257 sending: consent, one try, how many a day, the copy, a release, no form
+   9258 not the same in another language                 9259 --send-test                          9260 names that are ordinary words, and short ones
+   9261 the whole way with this PC's real names: something is in what reaches the sending step, or the check behind the sweep does not stop it
+   9262 the call to Google is not what it has to be: HTTPS, certificates checked, no redirect, time limits, handles closed */
 static const char *const AT_ENGINE[] = {      /* the engine's own lines, from real logs: not a letter of them may go */
     "core reserve: 6 physical cores, 6 fast: gpu=1 spec=1 worker=0",
     "Title profile PPSA23566: red zone protection, present when ready, compute chain, LDS wait barrier, labels without drains, content chains, native SRT reads, interrupt at CP, gpu-timestamp-scale 100",
@@ -38,6 +40,8 @@ static const char *const AT_ENGINE[] = {      /* the engine's own lines, from re
     "--- Error ---", "vkQueueSubmit returned vk::Result::eErrorDeviceLost", "vkAllocateMemory returned vk::Result::eErrorOutOfDeviceMemory",
     "stack: 0x140923f41 0x1409285c7 0x7ffb1a2b3c4d",
     "  #3  0x00007ffb1a2b3c4d nvoglv64.dll+0x12ab3f",
+    "rax=0000000000000001 rbx=ffffffffffffffea rcx=0000000000000246 rdx=000000000000ffff", "r8 =0000000000000000 r9 =ffffffffffffffff r10=0000000000000000 r11=0000000000000012",
+    "what(): vector subscript out of range", "what(): resource deadlock would occur: resource deadlock would occur", "what(): bad allocation", "what(): string too long", "what(): bad function call",
     "Closed by the player" };
 enum { ATENGINE = sizeof AT_ENGINE / sizeof AT_ENGINE[0] };
 
@@ -111,11 +115,11 @@ static const char *const AT_PLANTS[] = {
     "MsgDialog user message (button type 0): Welcome back, Borislav!", "Borislav has joined the lobby", "chat: borislav@example.com wrote hello", "mail=Boris.Lav+x@mail.example.co.uk;",
     "connect 203.0.113.77:3074", "peer 203.0.113.77", "lobby host=203.0.113.77 port=7777", "address fe80::1ff:fe23:4567:890a%12", "2001:db8:85a3::8a2e:370:7334 joined", "nic 00:9A:2B:3C:4D:5E up", "nic 00-9A-2B-3C-4D-5E", "nic 009A2B3C4D5E", "009a.2b3c.4d5e",
     "disk S6Z2NF0W512345X", "drive WD-WXA1A32E0K5F", "board 210789654321098", "Serial Number: 77123", "serial=77123", "machine id 77123", "device {9F3C2B1A-77AA-4bbb-8ccc-1234567890AB}", "id 9f3c2b1a77aa4bbb8ccc1234567890ab",
-    "account S-1-5-21-1004336348-1177238915-682003330-1001", " rax 0000000140923f40: 42 6f 72 69 73 6c 61 76 00 00 00 00 4d 61 72 69", "rax=766c617369726f42 rbx=0000000000000001", " 766c617369726f42 0000000000000001 0000000000000002 0000000000000003",
+    "account S-1-5-21-1004336348-1177238915-682003330-1001", " rax 0000000140923f40: 42 6f 72 69 73 6c 61 76 00 00 00 00 4d 61 72 69", "rax=766c617369726f42 rbx=0000000000000001", "rcx=6e686f6a5c737265 rdx=bdd0b0d0b2d098d0", "r8 =72656c6cbcc34d00 r9 =00000031236d694b", "rax=0000000000626f42", "fill-write-exact: cs=6e686f6a5c737265 groups=16x1x1", " 766c617369726f42 0000000000000001 0000000000000002 0000000000000003",
     "https://example.com/u/Borislav?token=qwertz", "see http://203.0.113.77/x", "KYTY_SECRET=hunterqq22", "token hunterqq22", "SL: loaded C:\\ProgramData\\NVIDIA\\Borislav\\sl.dll",
     "[Vulkan][Error] #1 loader: Borislav's layer", "cost map: Borislavs Karte.csv", "\x1b[91mBoris\x1b[0mlav went", "Boris\xE2\x80\x8Blav went" };
 static const wchar_t *const AT_GONE[] = { L"borislav", L"boris", L"example.co", L"203.0.113", L"fe80", L"2001:db8", L"9a:2b", L"9a-2b", L"9a2b3c", L"9a.2b", L"s6z2", L"wxa1", L"210789654321098", L"77123", L"9f3c2b1a", L"1004336348",
-    L"42 6f 72", L"766c6173", L"hunterqq", L"programdata", L"qwertz", L"karte", L"\\", L"://", L"@example", L"sperling" };
+    L"42 6f 72", L"766c6173", L"6e686f6a", L"bdd0b0d0", L"72656c6c", L"236d694b", L"626f42", L"hunterqq", L"programdata", L"qwertz", L"karte", L"\\", L"://", L"@example", L"sperling" };
 
 /* One line of a log that has `name` in it, in one of many ways. */
 static void AtLine(Buf *b, int how, const wchar_t *name)
@@ -161,11 +165,11 @@ static void AtJob(AutoJob *j, const wchar_t *run, const wchar_t *log, const wcha
     lstrcpynW(j->lang, L"en", 16); lstrcpynW(j->id, L"0123456789abcdef", 17); j->ran = 1234; j->s.exitKnown = 1; j->s.exitCode = 0xC0000005u;
 }
 /* The whole way: from a log to the body. */
-static void AtMake(AutoReport *r, const AutoJob *j, const Buf *log, const SweepNames *s, Buf *body)
+static void AtMake(AutoReport *r, const AutoJob *j, const Buf *log, const SweepNames *s, Buf *body, int crash)
 {
     ZeroMemory(r, sizeof *r); ZeroMemory(body, sizeof *body);
     AutoFill(r, j, log);
-    AutoSweep(r, s); AutoBody(r, &AUTO_MADE, body);
+    AutoSweep(r, s, crash); AutoBody(r, &AUTO_MADE, body);
 }
 static int AtSwept(const char *text, const SweepNames *s, int log, const char *want)   /* the sweep gives exactly this */
 {
@@ -200,11 +204,29 @@ static int AtSweep(void)
     }
     static const char *const PCS[] = { "CPU:      13th Gen Intel(R) Core(TM) i9-13900KF (32 threads)", "CPU:      AMD Ryzen 7 7800X3D 8-Core Processor (16 threads)", "CPU:      Intel(R) Xeon(R) CPU E5-2699 v4 @ 2.20GHz (44 threads)",
         "GPU 1:    NVIDIA GeForce RTX 5060 Ti, 8 GB, driver 581.80 (32.0.15.8180)", "GPU 2:    AMD Radeon RX 7900 XTX, 24 GB, driver 32.0.21025.1024", "Windows:  Windows 11 24H2 (build 26100)", "Screen:   2560x1440 @ 165 Hz",
-        "format=1 | launcher=v1.3.5.1-test12 | game=PPSA23566 01.006.000 | ran=1234 s | exit=0xC0000005 | install=0123456789abcdef | language=pt-BR", "  Lightbar color               #123456", "  Console language             English - UK (18)" };
+        "format=1 | launcher=v1.3.5.1-test12 | game=PPSA23566 01.006.000 | ran=1234 s | exit=0xC0000005 | install=0123456789abcdef | language=pt-BR | skipped=12", "  Lightbar color               #123456", "  Console language             English - UK (18)" };
     for (int i = 0; i < (int)(sizeof PCS / sizeof PCS[0]); i++) if (!AtSwept(PCS[i], &none, 0, PCS[i])) return 9251;
     /* what stays of a path, and the other marks */
     static const char *const WANT[][2] = {
-        { "pc module: 0x00007ffb1a2b3c4d = C:\\Windows\\System32\\DriverStore\\nv a\\nvoglv64.dll+0x12ab3f", "pc module: 0x00007ffb1a2b3c4d = <path>nvoglv64.dll+0x12ab3f" },
+        { "pc module: 0x00007ffb1a2b3c4d = C:\\Windows\\System32\\DriverStore\\nv a\\nvoglv64.dll+0x12ab3f", "pc module: <addr> = <path>nvoglv64.dll+0x12ab3f" },
+        { "pc module: 0x00007ff7a1b2c3d4 = D:\\Games\\UFC 6\\kyty_emulator.exe+0x345678", "pc module: <addr> = <path>kyty_emulator.exe+0x345678" },
+        { "stack module: 0x00007ff7a1b2c3d4 = D:\\Games\\UFC 6\\kyty_emulator.exe+0x1", "stack module: <addr> = <path>kyty_emulator.exe+0x1" },
+        { "rax=6e686f6a5c737265 rbx=0000000000010000 rcx=00007ff7a1b2c3d4 rdx=0001000000000000", "rax=<value> rbx=<addr> rcx=<addr> rdx=<value>" },
+        { "rsi=fffffffffffeffff rdi=ffffffffffff0000 rbp=0000000000000000 rsp=000000d8f5f3f8a0", "rsi=<value> rdi=ffffffffffff0000 rbp=0000000000000000 rsp=<addr>" },
+        { "LoadLibraryExW failed for C:\\Users\\Bob Q\\my games\\sl.interposer.dll (error 1114)", "LoadLibraryExW failed for <path>sl.interposer.dll (error 1114)" },
+        { "Can't open D:\\a b.c\\d e\\f g.bin: error 5", "Can't open <path>: error 5" },
+        { "file D:\\a b\\c d.png and E:\\x y\\z.dll+0x12 failed", "file <path> and <path>z.dll+0x12 failed" },
+        { "file D:\\a b\\c d and E:\\x y\\z.dll+0x12 failed", "file <path> <path>z.dll+0x12 failed" },
+        { "file C:\\my.bin folder\\Boris error 5", "file <path>" }, { "file C:\\Users\\Boris error 5", "file <path>" },
+        { "file C:\\x\\a.txt copy.txt failed", "file <path> failed" },
+        { "fill-write-exact: cs=72656c6cbcc34d00 d098d0b2d0b0d0bd bound", "fill-write-exact: cs=<id> <id> bound" }, { "fill-write-exact: cs=0442044304430435 0x4304420444043504 bound", "fill-write-exact: cs=<id> <id> bound" },      /* a stranger's name, from both ends */
+        { "file C:\\x\\a.txt Boris failed", "file <path> <...> failed" },
+        { "Error: condition (copy.srcSubresource.layerCount != copy.dstSubresource.layerCount) is true in D:\\a\\K U\\src\\swapchain.cpp:292", "Error: condition (copy.srcSubresource.layerCount != copy.dstSubresource.layerCount) is true in <path>swapchain.cpp:292" },
+        { "Boris Lav Qvist Zorb Mumu said it in D:\\a\\src\\swapchain.cpp:292", "<...> said it in <path>swapchain.cpp:292" },
+        { "Error: condition (serial == 77123) is true in src\\swapchain.cpp:292", "Error: condition (<...> == <id>) is true in <path>swapchain.cpp:292" },
+        { "player J o h n is ready", "player <...> is ready" }, { "player J.o.h.n is ready", "player <...> is ready" },
+        { "unknown option: Shadow", "unknown option: <...>" }, { "missing value for --Master", "missing value for <...>" }, { "invalid boolean for J: Al", "invalid boolean for <...>" },
+        { "fill-write-exact: cs=7265737568617368 0x0000004a6f686e bound", "fill-write-exact: cs=<id> <id> bound" }, { "saved 79267955 bytes, 33554432 more", "saved 79267955 bytes, 33554432 more" },
         { "in D:\\a\\KytyPS5-UFC6\\KytyPS5-UFC6\\src\\graphics\\x y\\vulkanCommon.cpp:182", "in <path>vulkanCommon.cpp:182" },
         { "Vulkan pipeline cache: saved 79267955 bytes to _PipelineCache\\PPSA23566.bin", "Vulkan pipeline cache: saved 79267955 bytes to <path>" },
         { "DLSS: on, model folder C:\\Games\\UFC 6\\dlss", "DLSS: on, model folder <path>" },
@@ -226,7 +248,7 @@ static int AtSweep(void)
         AtLine(&log, 10, who->user); log.n--; log.p[log.n] = 0;          /* a last line that is not finished */
         lstrcpynW(j->s.logName, who->user, 96);
         _snwprintf(j->extra, 2048, L"Launcher: v1.4-test1 (public)\r\nCheats on: Infinite stamina, %s, C:\\Users\\%s\\Sperling\r\n", who->player, who->user);
-        AtMake(&r, j, &log, &s, &body);
+        AtMake(&r, j, &log, &s, &body, 1);
         for (int k = 0; k < 7 && who->secret[k] && !bad; k++) if (AtBodyHas(&body, who->secret[k])) bad = 9252;
         for (int k = 0; k < (int)(sizeof AT_GONE / sizeof AT_GONE[0]) && !bad; k++) if (AtBodyHas(&body, AT_GONE[k])) bad = 9252;
         if (!bad && AutoLeaks(&body, &AUTO_MADE, &s)) bad = 9253;
@@ -235,15 +257,55 @@ static int AtSweep(void)
             if (!AtSame(&r.f[i], &s, i < 3 ? 0 : 1)) bad = 9253;
         }
         /* the check finds each kind of thing when the sweep did not run */
-        static const wchar_t *const RAW[] = { L"C:\\x", L"D:/x", L"\\\\s\\x", L"a@b.de", L"x%5Cy", L"ftp://x" };
-        for (int k = 0; k < 7 && !bad; k++) {
+        static const struct { const wchar_t *what; int found; } RAW[] = { { L"C:\\x", 1 }, { L"D:/x", 1 }, { L"\\\\s\\x", 1 }, { L"a@b.de", 2 }, { L"x%5Cy", 1 }, { L"ftp://x", 1 }, { L"203.0.113.77", 2 }, { L"00-9A-2B-3C-4D-5E", 2 },
+            { L"00:9a:2b:3c:4d:5e", 2 }, { L"S6Z2NF0W512345X", 3 }, { L"rax=6e686f6a5c737265", 5 }, { L"r9 =0000000000626f42", 5 }, { L"cs=6e686f6a5c737265", 6 }, { L"v32.0.15.8180 5.5.5 1.2.3.4.5 ran=123456 rax=ffffffffffffffea", 0 }, { NULL, 6 } };
+        for (int k = 0; k < (int)(sizeof RAW / sizeof RAW[0]) && !bad; k++) {
             AutoReport q; Buf qb = { 0 }; ZeroMemory(&q, sizeof q);
-            BufF(&q.f[k % NAUTO], L"line %s here", k < 6 ? RAW[k] : who->user); AutoBody(&q, &AUTO_MADE, &qb);
-            if (!AutoLeaks(&qb, &AUTO_MADE, &s)) bad = 9254;
+            BufF(&q.f[k % NAUTO], L"line %s now", RAW[k].what ? RAW[k].what : who->user); AutoBody(&q, &AUTO_MADE, &qb);
+            const int found = AutoLeaks(&qb, &AUTO_MADE, &s);
+            if (found != RAW[k].found) { bad = 9254; if (g_atDump) printf("check %d gives %d\n", k, found); }
             free(qb.p); AutoFree(&q);
         }
         AutoFree(&r); free(body.p); free(log.p); free(j); SweepFree(&s);
         if (bad) return bad;
+    }
+
+    /* a piece of a name as a number of 16 hex digits: as UTF-8 and with two bytes a letter, in both directions, from every place on */
+    for (int p = 0; p < (int)(sizeof AT_WHO / sizeof AT_WHO[0]); p++) {
+        SweepNames s = { 0 }; const wchar_t *const names[3] = { AT_WHO[p].user, AT_WHO[p].pc, AT_WHO[p].player }; int bad = 0;
+        AtNames(&s, &AT_WHO[p]);
+        for (int k = 0; k < 6 && !bad; k++) {
+            unsigned char b[200]; int n; const wchar_t *name = names[k % 3];
+            if (k < 3) n = WideCharToMultiByte(CP_UTF8, 0, name, -1, (char *)b, 200, NULL, NULL) - 1; else { n = (int)wcslen(name) * 2; memcpy(b, name, (size_t)n); }
+            for (int at = -4; at + 4 <= n && !bad; at += 1 + (k > 2)) for (int back = 0; back < 2 && !bad; back++) {
+                char hex[17], line[100]; Buf x = { 0 }, body = { 0 }; AutoReport q;
+                for (int i = 0; i < 8; i++) { const int c = at + (back ? 7 - i : i); sprintf(hex + 2 * i, "%02x", c < 0 ? 1 : c < n ? b[c] : 0); }      /* (a byte 1 in front: it does not read as text as a whole) */
+                sprintf(line, "fill-write-exact: cs=%s groups=16x1x1", hex); BufAdd(&x, line, strlen(line)); ZeroMemory(&q, sizeof q); BufAdd(&q.f[4], line, strlen(line)); AutoBody(&q, &AUTO_MADE, &body);
+                SweepText(&x, &s, 1);
+                if (!x.p || strstr(x.p, hex) || !AutoLeaks(&body, &AUTO_MADE, &s)) { bad = 9252; if (g_atDump) printf("hex %d %d %s\n", p, k, hex); }
+                free(x.p); free(body.p); AutoFree(&q);
+            }
+        }
+        SweepFree(&s);
+        if (bad) return bad;
+    }
+
+    {   /* names that are the engine's words, or one or two letters: out where a name stands, and nowhere else */
+        static const wchar_t *const SHORT[] = { L"Shadow", L"Master", L"J", L"Al" };
+        for (int i = 0; i < 4; i++) {
+            SweepNames s = { 0 }; Buf log = { 0 }; int bad = 0; char n[20], in[200]; sprintf(n, "%ls", SHORT[i]);
+            SweepAdd(&s, SHORT[i], SW_PLAYER);
+            BufAdd(&log, all.p, all.n); SweepText(&log, &s, 1); if (!log.p || log.n + 1 != all.n || memcmp(log.p, all.p, log.n)) bad = 9260;      /* a real log stays whole */
+            static const char *const SHOWN[][2] = { { "player %s is ready", "player <player> is ready" }, { "user name=\"%s\"", NULL }, { "Welcome, %s!", "Welcome, <player>!" }, { "%s has joined", "<player> has joined" }, { "it is %s's turn", "it is <player>'s turn" },
+                { "unknown option: --user-name %s", "unknown option: <...>" }, { "missing value for %s", "missing value for <...>" }, { "invalid user name: %s", NULL }, { "MsgDialog user message (button type 0): %s", NULL }, { "text keyboard: %s", NULL } };
+            for (int k = 0; k < (int)(sizeof SHOWN / sizeof SHOWN[0]) && !bad; k++) {
+                sprintf(in, SHOWN[k][0], n); if (SHOWN[k][1] && k < 5 && !AtSwept(in, &s, 0, SHOWN[k][1])) bad = 9260;
+                Buf x = { 0 }; BufAdd(&x, in, strlen(in)); SweepText(&x, &s, 1); if (x.p && strstr(x.p, k == 5 ? "--" : n)) bad = 9260;
+                if (bad && g_atDump) printf("name %s: %s -> %s\n", n, in, x.p ? x.p : ""); free(x.p);
+            }
+            free(log.p); SweepFree(&s);
+            if (bad) return bad;
+        }
     }
 
     {   /* names that are ordinary words, and very short ones: the log stays whole, what they stand in as names goes */
@@ -282,7 +344,7 @@ static int AtRandom(int rounds)
             }
         }
         for (int k = 0; k < NAUTO; k++) BufAdd(&r.f[k], log.p, log.n);   /* every field gets all of it */
-        AutoSweep(&r, &s); AutoBody(&r, &AUTO_MADE, &body);
+        AutoSweep(&r, &s, 1); AutoBody(&r, &AUTO_MADE, &body);
         for (int k = 0; k < 7 && who->secret[k] && !bad; k++) if (AtBodyHas(&body, who->secret[k])) bad = 9252;
         for (int k = 0; k < 3 && !bad; k++) if (AtBodyHas(&body, k == 0 ? L"sperling" : k == 1 ? L"\\" : L"203.0.113")) bad = 9252;
         for (int k = 3; k < NAUTO && !bad; k++) if (!r.f[k].p || AtHas(r.f[k].p, r.f[k].n, L"boris")) bad = 9252;      /* a stranger's name: in the log's fields */
@@ -301,7 +363,11 @@ static int AtSizes(const wchar_t *root)
     if (!j) return 9255;
     AtJob(j, root, L"", L"Player");
     for (int i = 0; i < 30000; i++) { sprintf(t, "core reserve: %d physical cores\n%s", i, i % 100 ? "" : "latency: n 5, out 0\n"); BufAdd(&log, t, strlen(t)); }
-    AtMake(&r, j, &log, &none, &body);
+    AtMake(&r, j, &log, &none, &body, 0);                                /* nothing went wrong: small */
+    for (int i = 0; i < NAUTO; i++) if (AtUnits(&r.f[i]) > (i < 3 ? AUTOMAX : i == 3 ? 12000 : 8000) || !r.f[i].n) bad = 9255;
+    if (AtUnits(&r.f[4]) < 7940 || AtUnits(&r.f[5]) < 7940 || strncmp(r.f[4].p, "core reserve: 0 physical cores\n", 31) || strcmp(r.f[5].p + r.f[5].n - 34, "core reserve: 29999 physical cores")) bad = 9255;
+    AutoFree(&r); free(body.p);
+    AtMake(&r, j, &log, &none, &body, 1);
     for (int i = 0; i < NAUTO; i++) if (AtUnits(&r.f[i]) > AUTOMAX || !r.f[i].n) bad = 9255;
     if (AtUnits(&r.f[4]) < AUTOMAX - 60 || AtUnits(&r.f[5]) < AUTOMAX - 60) bad = 9255;                                       /* full, in whole lines */
     if (strncmp(r.f[4].p, "core reserve: 0 physical cores\nlatency: n 5, out 0\ncore reserve: 1 ", 60) || strcmp(r.f[4].p + r.f[4].n - 6, " cores")) bad = 9255;
@@ -337,11 +403,11 @@ static int AtBody(void)
 }
 
 /* The stand-in for Google: looks at the player's copy at the moment of sending, and gives the answer it is told to. */
-static struct { int calls, answer, bad; LaunchConfig cfg; } g_atPost;
+static struct { int calls, answer, bad; LaunchConfig cfg; Buf last; } g_atPost;
 static int AtPost(const Buf *body, const AutoForm *form)
 {
     wchar_t path[MAX_PATH]; Buf copy = { 0 }; const char *p;
-    g_atPost.calls++;
+    g_atPost.calls++; free(g_atPost.last.p); ZeroMemory(&g_atPost.last, sizeof g_atPost.last); BufAdd(&g_atPost.last, body->p, body->n);
     AutoCopyPath(&g_atPost.cfg, 1, path);
     if (!ReadTrimmed(path, &copy, 4u << 20, 0) || !copy.p || strncmp(copy.p, AUTO_HEAD, sizeof AUTO_HEAD - 1)) { free(copy.p); g_atPost.bad = 1; return 0; }
     p = copy.p + sizeof AUTO_HEAD - 1;
@@ -355,36 +421,72 @@ static int AtPost(const Buf *body, const AutoForm *form)
     free(copy.p);
     return g_atPost.answer;
 }
+/* Whether field 1 of the last report says skipped=n. */
+static int AtSkipped(int n)
+{
+    Buf t = { 0 }; char want[30]; sprintf(want, " | skipped=%d", n);
+    const int same = g_atPost.last.p && AutoDecode(g_atPost.last.p, g_autoForm, 0, &t) && t.n > strlen(want) && !strcmp(t.p + t.n - strlen(want), want);
+    free(t.p);
+    return same;
+}
 static int AtSending(const wchar_t *root, const wchar_t *logPath)
 {
-    AutoJob *j = (AutoJob *)malloc(sizeof *j); wchar_t w[MAX_PATH], id[17], id2[17]; DWORD d; int bad = 0;
+    AutoJob *j = (AutoJob *)malloc(sizeof *j); wchar_t w[MAX_PATH], id[17], id2[17], fine[MAX_PATH]; DWORD d; int bad = 0; Buf t = { 0 };
     if (!j) return 9257;
     LaunchAutoReportTest(3); g_autoPost = AtPost; ZeroMemory(&g_atPost, sizeof g_atPost); g_atPost.answer = 200;
-    AtJob(j, root, logPath, L"Player"); g_atPost.cfg = j->cfg;
-#define NEED(x) do { if (!bad && !(x)) bad = 9257; } while (0)
+    JoinPath(fine, MAX_PATH, root, L"fine_play.log"); BufAdd(&t, AT_ENGINE[0], strlen(AT_ENGINE[0])); BufAdd(&t, "\n", 1); WriteBuf(fine, &t);
+    AtJob(j, root, fine, L"Player"); j->s.exitCode = 0; g_atPost.cfg = j->cfg;
+#define NEED(x) do { if (!bad && !(x)) { bad = 9257; if (g_atDump) printf("line %d: %s\n", __LINE__, #x); } } while (0)
+#define NEWDAY() RegWriteDword(L"launch.report_day", 20200101)
     NEED(AutoSend(j) == -1 && !g_atPost.calls);                          /* nobody was asked */
     LaunchAutoReportSet(0); NEED(AutoSend(j) == -1 && !g_atPost.calls);  /* no */
     LaunchAutoReport(j->v, &j->cfg, j->extra, &j->s, NULL, 0); NEED(!g_atPost.calls);
-    LaunchAutoReportSet(1); RegWriteStr(L"launch.report_due", logPath);
+    LaunchAutoReportSet(1); RegWriteStr(L"launch.report_due", fine);
     NEED(LaunchAutoReportState(w, 40) == -1);
-    NEED(AutoSend(j) == 1 && g_atPost.calls == 1 && LaunchAutoReportState(w, 40) == 1 && wcslen(w) == 16);
+    NEED(AutoSend(j) == 1 && g_atPost.calls == 1 && AtSkipped(0) && LaunchAutoReportState(w, 40) == 1 && wcslen(w) == 16);
     NEED(RegReadStr(L"launch.report_due", w, MAX_PATH) && !w[0]);        /* one try */
     NEED(LaunchAutoReportCopy(&j->cfg, 0));
     LaunchAutoReport(j->v, &j->cfg, j->extra, &j->s, NULL, 0); Sleep(50); NEED(g_atPost.calls == 1);      /* no game has ended since */
     g_atPost.answer = 302; NEED(AutoSend(j) == 0 && g_atPost.calls == 2 && LaunchAutoReportState(w, 40) == 0);   /* the form wants a sign-in */
     g_atPost.answer = 200;
-    RegWriteStr(L"launch.report_due", logPath);                          /* the way of a real game: on a thread of its own */
+    NEED(AutoSend(j) == -1 && g_atPost.calls == 2);                      /* two a day when nothing went wrong */
+    NEWDAY(); j->ran = 119; NEED(AutoSend(j) == -1); j->ran = -1; NEED(AutoSend(j) == -1 && g_atPost.calls == 2);      /* too short, or nobody knows */
+    j->ran = 120; NEED(AutoSend(j) == 1 && g_atPost.calls == 3 && AtSkipped(4));      /* the one that did not arrive, one too many, two short ones */
+    NEED(AutoSend(j) == 1 && AtSkipped(0));
+
+    /* after a crash or an error: three a day, each cause once, however short the game was */
+    j->ran = 5; j->s.exitCode = 0xC0000005u; NEED(AutoSend(j) == 1 && g_atPost.calls == 5);
+    NEED(AutoSend(j) == -1 && g_atPost.calls == 5);                      /* the same again */
+    static const char *const WHY[] = { "x\n--- Fatal Error ---\nread of 0x00007ffb1a2b3c4d failed\n", "x\n--- Fatal Error ---\nread of 0x00007ffb1a2b9999 failed\n", "x\nLast words (round 125): thread 5\n", "x\n--- Error ---\n\nother\n" };
+    static const int GOES[] = { 1, -1, 1, -1 };
+    for (int i = 0; i < 4; i++) {                                        /* the second is the first one with another address, the fourth is one too many */
+        t.n = 0; BufAdd(&t, WHY[i], strlen(WHY[i])); WriteBuf(fine, &t);
+        j->s.exitCode = 1; NEED(AutoSend(j) == GOES[i]);
+    }
+    NEED(g_atPost.calls == 7);
+    NEWDAY(); j->s.exitKnown = 0; NEED(AutoSend(j) == 1 && AtSkipped(1) && g_atPost.calls == 8);      /* nobody saw it end: the log says that it was an error */
+    NEED(RegReadDword(L"launch.report_crashes", &d) && d == 1 && RegReadDword(L"launch.report_count", &d) && d == 0);
+    NEWDAY();
+    lstrcpynW(j->cfg.runDir, L"C:\\no such folder\\here", MAX_PATH); NEED(AutoSend(j) == 0 && g_atPost.calls == 8);   /* no copy, no report */
+    lstrcpynW(j->cfg.runDir, root, MAX_PATH);
+
+    RegWriteStr(L"launch.report_due", logPath); lstrcpynW(j->s.logFile, logPath, MAX_PATH); NEWDAY();      /* the way of a real game: on a thread of its own */
     LaunchAutoReport(j->v, &j->cfg, j->extra, &j->s, NULL, 0);
     for (int i = 0; i < 300 && !bad && LaunchAutoReportState(w, 40) != 1; i++) Sleep(50);
-    NEED(g_atPost.calls == 3 && LaunchAutoReportState(w, 40) == 1);
-    for (int i = 3; i < AUTOPERDAY && !bad; i++) NEED(AutoSend(j) == 1);
-    NEED(AutoSend(j) == -1 && g_atPost.calls == AUTOPERDAY);             /* twenty a day */
-    RegWriteDword(L"launch.report_day", 20200101); NEED(AutoSend(j) == 1 && g_atPost.calls == AUTOPERDAY + 1 && RegReadDword(L"launch.report_count", &d) && d == 1);
-    lstrcpynW(j->cfg.runDir, L"C:\\no such folder\\here", MAX_PATH); NEED(AutoSend(j) == 0 && g_atPost.calls == AUTOPERDAY + 1);   /* no copy, no report */
-    lstrcpynW(j->cfg.runDir, root, MAX_PATH);
+    NEED(g_atPost.calls == 9 && LaunchAutoReportState(w, 40) == 1);
+    {   Buf s = { 0 }; NEED(AutoDecode(g_atPost.last.p, g_autoForm, 2, &s) && !strncmp(s.p, "settings as they are now; the launcher was restarted since that game\n", 69)); free(s.p); }   /* this launcher started no game */
+    AcquireSRWLockExclusive(&g_autoLock); ReleaseSRWLockExclusive(&g_autoLock);      /* that thread is done with the settings */
+
+    /* a yes counts for what was sent then */
+    NEWDAY(); RegWriteDword(L"launch.report_format", AUTOFORMAT - 1); NEED(LaunchAutoReportAsk() && !LaunchAutoReportOn() && AutoSend(j) == -1);
+    LaunchAutoReportSet(1); NEED(!LaunchAutoReportAsk() && LaunchAutoReportOn());
+    RegWriteDword(L"launch.report_format", AUTOFORMAT + 1); NEED(!LaunchAutoReportAsk() && LaunchAutoReportOn());      /* an older launcher sends less */
+    LaunchAutoReportSet(0); RegWriteDword(L"launch.report_format", AUTOFORMAT - 1); NEED(!LaunchAutoReportAsk() && !LaunchAutoReportOn());   /* a no stays a no */
+    LaunchAutoReportSet(1);
     g_ownVer = L"v1.4"; NEED(LaunchAutoReportThere() == 0 && LaunchAutoReportOn() == 0 && AutoSend(j) == -1);     /* a release, whatever is stored */
     g_ownVer = L"v1.4-test1"; g_autoForm = &AUTO_NONE; NEED(!LaunchAutoReportThere() && !LaunchAutoReportOn() && AutoSend(j) == -1);
-    NEED(g_atPost.calls == AUTOPERDAY + 1 && !g_atPost.bad);
+    NEED(g_atPost.calls == 9 && !g_atPost.bad);
+    free(t.p); DeleteFileW(fine);
 #undef NEED
 
     /* the answer and the random number */
@@ -403,7 +505,7 @@ static int AtSending(const wchar_t *root, const wchar_t *logPath)
                           LINK = { "https://docs.google.com/forms/d/e/1FAIpQLSc/viewform", { "1000001", "1000002", "1000003", "1000004", "1000005", "1000006" } };
     if (AutoFormState(&AUTO_FORM) < 0 || AutoFormState(&AUTO_NONE) || AutoFormState(&AUTO_MADE) != 1 || AutoFormState(&HALF) != -1 || AutoFormState(&TWICE) != -1 || AutoFormState(&WORD) != -1 || AutoFormState(&LINK) != -1) bad = bad ? bad : 9250;
 
-    {   Buf x = { 0 }; BufAdd(&x, "x", 1); if (AutoPost(&x, &AUTO_MADE)) bad = bad ? bad : 9257; free(x.p); }   /* the real way out is closed here */
+    {   Buf x = { 0 }; BufAdd(&x, "x", 1); if (AutoHttpGet() || AutoPost(&x, &AUTO_MADE)) bad = bad ? bad : 9257; free(x.p); }   /* the real way out is closed here */
 
     /* --send-test */
     LaunchAutoReportTest(5); g_autoPost = AtPostTest; g_atTest = 0; if (LaunchSendTest() != 2 || g_atTest) bad = bad ? bad : 9259;
@@ -415,6 +517,95 @@ static int AtSending(const wchar_t *root, const wchar_t *logPath)
     return bad;
 }
 
+/* The whole way as a player's launcher goes it: AutoSend with this PC's real names, and a look at what reaches the sending step. */
+static int AtMarks(const char *s)                                        /* up to the end of the line there are only marks for names */
+{
+    int any = 0;
+    while (*s && *s != '\n' && *s != ',') {
+        const char *const M[3] = { "<user>", "<pc>", "<player>" }; int k = 0;
+        while (k < 3 && strncmp(s, M[k], strlen(M[k]))) k++;
+        if (k < 3) { s += strlen(M[k]); any = 1; } else if (strchr("-_. ", *s)) s++; else return 0;
+    }
+    return any;
+}
+static int AtRealWay(const wchar_t *root)
+{
+    AutoJob *j = (AutoJob *)malloc(sizeof *j); wchar_t user[MAX_PATH] = L"", pc[MAX_PATH] = L"", path[MAX_PATH]; DWORD n = MAX_PATH; int bad = 0; Buf log = { 0 }, x = { 0 }, l = { 0 };
+    static const wchar_t PLAYER[] = L"Zorblatt Qx7";
+    if (!j) return 9261;
+    GetUserNameW(user, &n); n = MAX_PATH; GetComputerNameW(pc, &n);
+    LaunchAutoReportTest(3); LaunchAutoReportSet(1); g_autoPost = AtPost; ZeroMemory(&g_atPost, sizeof g_atPost); g_atPost.answer = 200;
+    JoinPath(path, MAX_PATH, root, L"20261230_110000_play.log"); AtJob(j, root, path, PLAYER); g_atPost.cfg = j->cfg;
+    lstrcpynW(j->s.logName, L"20261230_110000_play.log", 96);
+    BufF(&log, L"player %s, ready\nplayer %s, ready\nplayer %s, ready\n", user, pc, PLAYER);
+    BufF(&log, L"player Borislav Sperling is ready\nconnect 203.0.113.77:3074\nopen C:\\Users\\%s\\Sperling Games\\UFC 6\\run\n", user);
+    for (int i = 0; i < 1000; i++) BufF(&log, L"Borislav Sperlings Hund bellt laut im Garten und im Keller %d\n", i);   /* more than a field: they go before the text is cut, not behind */
+    BufF(&log, L"core reserve: 4711 physical cores\nrax=6e686f6a5c737265 rbx=0000000000000001\nfill-write-exact: cs=6e686f6a5c737265 groups=16x1x1\n");
+    AtLine(&log, 1, user); AtLine(&log, 9, PLAYER); AtLine(&log, 0, pc);
+    WriteBuf(path, &log);
+    _snwprintf(j->extra, 2048, L"Cheats on: x\r\nuser %s\r\npc %s\r\nplayer %s\r\nfile C:\\Users\\%s\\Sperling\r\n", user, pc, PLAYER, user);   /* a field without the word list: only the names themselves take them out */
+    if (AutoSend(j) != 1 || g_atPost.calls != 1 || g_atPost.bad) bad = 9261;
+    static const wchar_t *const NOT[] = { L"borislav", L"sperling", L"203.0.113", L"zorblatt", L"qx7", L"6e686f6a", L"play.log", L"20261230", L"\\", L"users" };
+    for (int k = 0; k < (int)(sizeof NOT / sizeof NOT[0]) && !bad; k++) if (AtBodyHas(&g_atPost.last, NOT[k])) bad = 9261;
+    if (!bad && AutoDecode(g_atPost.last.p, g_autoForm, 2, &x)) {
+        const char *u = strstr(x.p, "\nuser "), *p = strstr(x.p, "\npc "), *q = strstr(x.p, "\nplayer ");
+        if (!u || !p || !q || !AtMarks(u + 6) || !AtMarks(p + 4) || !AtMarks(q + 8)) bad = 9261;
+    } else bad = 9261;
+    if (!bad && AutoDecode(g_atPost.last.p, g_autoForm, 4, &l)) {
+        const char *p = strchr(l.p, '\n');                               /* the first line counts what was left out */
+        for (int k = 0; k < 3 && !bad; k++, p = p ? strchr(p + 1, '\n') : NULL) if (!p || strncmp(p + 1, "player ", 7) || !AtMarks(p + 8)) bad = 9261;
+        if (!strstr(l.p, "core reserve: 4711 physical cores") || !strstr(l.p, "rax=<value> rbx=0000000000000001") || !strstr(l.p, "cs=<id> groups")) bad = 9261;
+    } else bad = 9261;
+    if (bad && g_atDump) printf("%.*s\n%.1500s\n%.1500s\n", 200, g_atPost.last.p ? g_atPost.last.p : "", x.p ? x.p : "", l.p ? l.p : "");
+    free(x.p); free(l.p); ZeroMemory(&x, sizeof x); ZeroMemory(&l, sizeof l);
+    /* something behind the sweep: the check stops it, and it is not tried */
+    static const char *const PLANT[] = { " C:\\x", " player Zorblatt", " 203.0.113.77", " rax=6e686f6a5c737265" };
+    for (int k = 0; k < 4 && !bad; k++) {
+        RegWriteDword(L"launch.report_day", 20200101); g_autoPlant = PLANT[k];
+        if (AutoSend(j) != 0 || g_atPost.calls != 1) bad = 9261;
+    }
+    g_autoPlant = NULL;
+    free(log.p); free(g_atPost.last.p); ZeroMemory(&g_atPost, sizeof g_atPost); free(j); DeleteFileW(path);
+    return bad;
+}
+
+/* A WinHTTP that sends nothing and writes down what it is asked for. */
+static struct { int open, closed, bad, limits, options, secure, answer, fail; Buf body; wchar_t host[80], path[200]; DWORD total; } g_atHttp;
+static HINTERNET WINAPI AtOpen(LPCWSTR a, DWORD t, LPCWSTR p, LPCWSTR b, DWORD f) { (void)a; (void)p; (void)b; g_atHttp.bad |= f != 0 || t != WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY; g_atHttp.open++; return (HINTERNET)(ULONG_PTR)1; }
+static BOOL WINAPI AtLimits(HINTERNET h, int r, int c, int s, int v) { g_atHttp.bad |= h != (HINTERNET)(ULONG_PTR)1 || r <= 0 || c <= 0 || s <= 0 || v <= 0; g_atHttp.limits = r + c + s + v; return TRUE; }
+static HINTERNET WINAPI AtConnect(HINTERNET h, LPCWSTR host, INTERNET_PORT port, DWORD f) { (void)h; g_atHttp.bad |= f != 0 || port != 443; lstrcpynW(g_atHttp.host, host, 80); g_atHttp.open++; return (HINTERNET)(ULONG_PTR)2; }
+static HINTERNET WINAPI AtRequest(HINTERNET h, LPCWSTR verb, LPCWSTR path, LPCWSTR v, LPCWSTR r, LPCWSTR *t, DWORD f)
+{ (void)h; (void)v; (void)r; (void)t; g_atHttp.bad |= wcscmp(verb, L"POST") != 0; g_atHttp.secure = f == WINHTTP_FLAG_SECURE; lstrcpynW(g_atHttp.path, path, 200); g_atHttp.open++; return (HINTERNET)(ULONG_PTR)3; }
+static BOOL WINAPI AtOption(HINTERNET h, DWORD o, LPVOID p, DWORD n)
+{   /* two options only: no cookies, no other address, no Windows name; and how long to wait for the answer. Anything else, first of all WINHTTP_OPTION_SECURITY_FLAGS, is wrong */
+    const DWORD v = n == sizeof(DWORD) ? *(DWORD *)p : 0;
+    if (o == WINHTTP_OPTION_RECEIVE_RESPONSE_TIMEOUT) g_atHttp.bad |= !v || v > AUTOTIME / 2;
+    else g_atHttp.bad |= o != WINHTTP_OPTION_DISABLE_FEATURE || v != (WINHTTP_DISABLE_COOKIES | WINHTTP_DISABLE_REDIRECTS | WINHTTP_DISABLE_AUTHENTICATION);
+    g_atHttp.bad |= h != (HINTERNET)(ULONG_PTR)3; g_atHttp.options += o == WINHTTP_OPTION_DISABLE_FEATURE ? 1 : 10; return TRUE;
+}
+static BOOL WINAPI AtSend(HINTERNET h, LPCWSTR head, DWORD hn, LPVOID p, DWORD n, DWORD total, DWORD_PTR x)
+{ (void)h; (void)hn; (void)p; (void)x; g_atHttp.bad |= n != 0 || !wcsstr(head, L"application/x-www-form-urlencoded"); g_atHttp.total = total; return g_atHttp.fail != 1; }
+static BOOL WINAPI AtWrite(HINTERNET h, LPCVOID p, DWORD n, LPDWORD wrote) { (void)h; *wrote = n > 1 ? n - 1 : n; BufAdd(&g_atHttp.body, (const char *)p, *wrote); return g_atHttp.fail != 2; }
+static BOOL WINAPI AtReceive(HINTERNET h, LPVOID x) { (void)h; (void)x; return g_atHttp.fail != 3; }
+static BOOL WINAPI AtQuery(HINTERNET h, DWORD what, LPCWSTR name, LPVOID p, LPDWORD n, LPDWORD i) { (void)h; (void)name; (void)i; g_atHttp.bad |= what != (WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER) || *n != sizeof(DWORD); *(DWORD *)p = (DWORD)g_atHttp.answer; return TRUE; }
+static BOOL WINAPI AtClose(HINTERNET h) { g_atHttp.bad |= (int)(ULONG_PTR)h != 3 - g_atHttp.closed && !g_atHttp.fail; g_atHttp.closed++; return TRUE; }
+static int AtHttp(void)
+{
+    static const AutoHttp FAKE = { AtOpen, AtLimits, AtConnect, AtRequest, AtOption, AtSend, AtWrite, AtReceive, AtQuery, AtClose };
+    Buf b = { 0 }; int bad = 0;
+    for (int i = 0; i < 3000; i++) BufAdd(&b, "entry.1=a%20b", 13);
+    for (int k = 0; k < 5 && !bad; k++) {                                /* taken, refused, and no network at three places */
+        ZeroMemory(&g_atHttp, sizeof g_atHttp); g_atHttp.answer = k == 1 ? 302 : 200; g_atHttp.fail = k > 1 ? k - 1 : 0;
+        g_autoFake = &FAKE; const int got = AutoPost(&b, &AUTO_MADE); g_autoFake = NULL;
+        if (got != (k == 0 ? 200 : k == 1 ? 302 : 0) || g_atHttp.bad || !g_atHttp.secure || g_atHttp.options != 11 || g_atHttp.open != 3 || g_atHttp.closed != 3 || g_atHttp.limits <= 0 || g_atHttp.limits > AUTOTIME || g_atHttp.total != b.n ||
+            wcscmp(g_atHttp.host, L"docs.google.com") || wcscmp(g_atHttp.path, L"/forms/d/e/1FAIpQLSc-made-up_form-for-tests-0123456789/formResponse")) bad = 9262;
+        if (k < 2 && (g_atHttp.body.n != b.n || memcmp(g_atHttp.body.p, b.p, b.n))) bad = 9262;
+        free(g_atHttp.body.p);
+    }
+    free(b.p);
+    return bad;
+}
+
 static int AtLanguages(const wchar_t *root, const wchar_t *logPath)
 {
     AutoJob *j = (AutoJob *)malloc(sizeof *j); SweepNames s = { 0 }; Buf log = { 0 }, en = { 0 }, now; AutoReport r; int bad = 0; const int was = UiLangGet();
@@ -422,7 +613,7 @@ static int AtLanguages(const wchar_t *root, const wchar_t *logPath)
     LaunchAutoReportTest(3); AtJob(j, root, logPath, L"Player"); ReadTrimmed(logPath, &log, 4u << 20, 0);
     for (int l = -1; l <= UiLangCount() && !bad; l++) {                  /* English, the test language, then every real one */
         UiLangSet(l < 0 ? UILANG_EN : l == 0 ? UILANG_TEST : l < UiLangCount() ? l : UILANG_EN);
-        AtMake(&r, j, &log, &s, &now); AutoFree(&r);
+        AtMake(&r, j, &log, &s, &now, 1); AutoFree(&r);
         if (l < 0) en = now; else { if (!now.p || now.n != en.n || memcmp(now.p, en.p, en.n)) bad = 9258; free(now.p); }
         if (wcscmp(Tr(L"Settings"), L"Settings") == 0 && l == 0) bad = 9258;                /* and the screen has its language back */
     }
@@ -444,6 +635,8 @@ static int SelfTestAutoReport(void)
     free(t.p);
     if (!bad) bad = AtSizes(root);
     if (!bad) bad = AtSending(root, log);
+    if (!bad) bad = AtRealWay(root);
+    if (!bad) bad = AtHttp();
     if (!bad) bad = AtLanguages(root, log);
     LaunchAutoReportTest(0);
     DeleteFileW(log); JoinPath(p, MAX_PATH, root, L"_Reports\\last-sent-report.txt"); DeleteFileW(p); JoinPath(p, MAX_PATH, root, L"_Reports"); RemoveDirectoryW(p); RemoveDirectoryW(root);

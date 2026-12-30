@@ -479,7 +479,7 @@ enum {
     H_ASK, H_AUTOREP, H_AUTOREP_OPEN
 };
 static int g_cheatsOpen = 0;   /* the sidebar's Cheats folder starts closed */
-/* Test versions: the question whether reports may be sent after each game (LaunchAutoReport). 1 = it lies over the page and
+/* Test versions: the question whether reports may be sent after a game (LaunchAutoReport). 1 = it lies over the page and
    nothing else can be pressed. g_askKey: the button that Tab or an arrow key went to, -1 = none, so Enter alone answers nothing. */
 static int g_ask = 0, g_askKey = -1, g_askUpdate = 0;
 
@@ -1271,7 +1271,7 @@ static void AutoReportRow(int x, int &y, int w)
     wchar_t when[40], state[200] = L"";
     const int on = LaunchAutoReportOn(), sent = LaunchAutoReportState(when, 40), copy = LaunchAutoReportCopy(&g_cfg, 0);
     const wchar_t *name = Tr(L"Send reports by itself"), *open = Tr(L"Open the last report");
-    const wchar_t *note = Tr(L"After each game, this test version sends us a report. It takes out your names and folder paths first. If the launcher was closed when the game ended, the report goes out at its next start.");
+    const wchar_t *note = Tr(L"After a game, this test version can send us a report, at most five a day. It takes out your names and folder paths first. Switching it on shows what is sent, and asks you again.");
     if (sent == 1) _snwprintf(state, 200, Tr(L"Last report: sent %s"), when);
     else if (!sent) _snwprintf(state, 200, Tr(L"Last report: could not be sent (%s)"), when);
     state[199] = 0;
@@ -1291,16 +1291,18 @@ static void AutoReportRow(int x, int &y, int w)
 /* The question itself: a card over the dimmed page. */
 static const wchar_t *AskText(void)
 {
-    return Tr(L"This is a test version. After each game it can send us a report by itself, so that we see what to fix. May it?\n\n"
+    return Tr(L"This is a test version. After a game it can send us a report by itself (at most five a day), so that we see what to fix. May it?\n\n"
               L"What is sent, as text:\n"
               L"  - the parts of your PC: CPU, graphics card and driver, memory, Windows version, screen\n"
               L"  - the launcher's version, language and settings, and the cheats that are on\n"
               L"  - the game's version, how long it ran and how it ended\n"
               L"  - the start and the end of the game's log, and its speed measurements\n"
-              L"  - a random number, so that we can tell which reports come from the same launcher\n\n"
+              L"  - a random number, so that we can tell which reports come from the same launcher, and how many reports were left out\n\n"
               L"Before that, the launcher takes out your Windows user name, your PC's name, your player name and all folder paths. "
               L"Nothing else from your PC is sent: no saves, no pictures, no other files.\n\n"
-              L"The reports go to a Google form that belongs to this project. As with any website, Google's servers see the internet address of your PC. We do not get it.\n\n"
+              L"The reports go to a Google form that belongs to this project, and the project's developers read them. As with any website, Google's servers see the internet address of your PC. "
+              L"We do not get it. Google also stores the time of each report.\n\n"
+              L"If the launcher was closed when the game ended, the report goes out at the launcher's next start.\n\n"
               L"You can switch this off at any time under Settings > Advanced. There you can also read the last report that was sent.");
 }
 static int g_askH; static int AskHeight(void) { return g_askH; }
@@ -3070,6 +3072,12 @@ static void AutoReport(void)              /* the last game has ended: its report
     ReportExtra(extra);
     LaunchAutoReport(g_lv, &g_cfg, extra, &g_sess, g_wnd, WM_AUTO_REPORT);
 }
+static void AutoStart(int running)        /* the launcher starts: the question, or the report about a game that ended while the launcher was closed */
+{
+    if (g_demo || g_ro || g_scriptMode) return;
+    g_ask = LaunchAutoReportAsk();
+    if (!running) AutoReport();
+}
 
 static void Click(const Hot &h, int x)
 {
@@ -3160,7 +3168,10 @@ static void Click(const Hot &h, int x)
     case H_GPU_MENU:   ShowGpuMenu(g_wnd); break;
     case H_UILANG_MENU: ShowUiLangMenu(g_wnd); break;
     case H_ASK:        AskAnswer(h.a); break;
-    case H_AUTOREP:    if (!g_demo && !g_ro) LaunchAutoReportSet(!LaunchAutoReportOn()); break;
+    case H_AUTOREP:                                                      /* off at once; on only through the question, which says what is sent */
+        if (g_demo || g_ro) break;
+        if (LaunchAutoReportOn()) LaunchAutoReportSet(0); else { g_ask = 1; g_askKey = -1; }
+        break;
     case H_AUTOREP_OPEN: if (!g_demo) LaunchAutoReportCopy(&g_cfg, 1); break;
     case H_COLOR_SWATCH:
         g_lv[LO_CTRL_COLOR] = h.a == 0 ? 0 : (int)(0x01000000u | COLOR_SWATCHES[h.a]);
@@ -4027,7 +4038,7 @@ static int KoreanLinesTest(void)
 }
 
 /* The question about reports: 9231 = it does not come when it should, or does when it should not, 9232 = a key or a closed window
-   answers wrongly, 9233 = something else than its two buttons can be pressed, or they are not alike, 9234 = it is higher than the smallest window. */
+   answers wrongly, or the row in Settings switches it on without the question, 9235 = the start sends a report that it must not, or none, 9233 = something else than its two buttons can be pressed, or they are not alike, 9234 = it is higher than the smallest window. */
 static int AskScreenTest(void)
 {
     static const struct { UINT m; WPARAM key[3]; int answer; } HOW[] = {  /* answer: -1 = none yet, 0 = no, 1 = yes */
@@ -4057,6 +4068,22 @@ static int AskScreenTest(void)
         }
         const int now = LaunchAutoReportAsk() ? -1 : LaunchAutoReportOn();
         if (now != HOW[k].answer || g_ask != (now < 0) || g_page != PAGE_PLAY) bad = 9232;
+    }
+    for (int k = 0; k < 4 && !bad; k++) {                                /* the row in Settings: 0 and 1 were off, 2 and 3 on */
+        TourPage(k < 2 ? 44 : 43, &over); TourDraw(S(1120)); g_demo = 0;
+        for (int i = 0; i < g_nhot; i++) if (g_hot[i].kind == H_AUTOREP) { Proc(NULL, WM_LBUTTONDOWN, 0, MAKELPARAM(g_hot[i].r.left + S(20), (g_hot[i].r.top + g_hot[i].r.bottom) / 2)); break; }
+        if (LaunchAutoReportOn() || g_ask != (k < 2)) bad = 9232;        /* on -> off at once; off -> only the question */
+        if (g_ask) { if (!k) Proc(NULL, WM_KEYDOWN, VK_TAB, 0); Proc(NULL, WM_KEYDOWN, k ? VK_ESCAPE : VK_RETURN, 0); if (g_ask || LaunchAutoReportOn() != !k) bad = 9232; }
+        g_demo = 1;
+    }
+    for (int k = 0; k < 6 && !bad; k++) {                                /* a start of the launcher after a game: with the yes, --readonly, --demo, --script, never asked, and while the game runs */
+        TourPage(42, &over); LaunchAutoReportTest(g_tourAuto = k == 4 ? 7 : 6); g_ask = 0; lstrcpynW(g_sess.logFile, L"test", MAX_PATH);
+        const int was = LaunchAutoReportStarted(), script = g_scriptMode;
+        g_demo = k == 2; g_ro = k == 1; g_scriptMode = k == 3;
+        AutoStart(k == 5);
+        g_demo = 1; g_ro = 0; g_scriptMode = script;
+        if (LaunchAutoReportStarted() - was != (k == 0) || g_ask != (k == 4) || LaunchAutoReportOn() != (k != 4)) bad = 9235;
+        ZeroMemory(&g_sess, sizeof g_sess); g_ask = 0;
     }
     for (int l = -1; l < UiLangCount() && !bad; l++) {
         UiLangSet(l < 0 ? UILANG_TEST : l); MakeFonts(); TourPage(42, &over);
@@ -4269,12 +4296,11 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, LPWSTR cmd, int show)
 
         RefreshPaths();
         if (!g_ro && !g_scriptMode) StartUpdateCheck();
-        if (!g_ro && !g_scriptMode) g_ask = LaunchAutoReportAsk();
         SetTimer(g_wnd, 6, 1000, NULL);
         CoreStart(g_wnd, WM_CORE, g_ro);
         CoreGet(&g_s);
         for (int c = 0; c < NCHEATS; c++) g_tog[c] = (float)g_s.want[c];
-        if (!GameRunning()) AutoReport();   /* a game that ended while the launcher was closed */
+        AutoStart(GameRunning());
     }
 
     ShowWindow(g_wnd, show);

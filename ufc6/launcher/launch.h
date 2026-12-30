@@ -339,7 +339,7 @@ void LaunchOpenLastLog(void);
 void LaunchReportTest(const wchar_t *log, const wchar_t *version);   /* self-test only: reports about this log by a launcher of this version, nothing else is started; NULL = off */
 void LaunchResLabel(int res, int out, wchar_t *buf, int n);   /* "1080p": the 3D height of a render step at an output */
 int  LaunchMakeReport(const int *v, const LaunchConfig *cfg, const wchar_t *extra, int open, wchar_t *msg, int n);
-/* Reports that a test version sends by itself after each game, if the player said yes (autoreport.inc). Without the form's ids
+/* Reports that a test version sends by itself after a game, if the player said yes (autoreport.inc). Without the form's ids
    in brand.h, and in a release, there is no such thing: There = 0, no question, nothing sent. */
 int  LaunchAutoReportThere(void);
 int  LaunchAutoReportAsk(void);      /* 1 = there, and the player was not asked yet */
@@ -350,6 +350,7 @@ void LaunchAutoReportSet(int on);    /* the player's answer, or the row in Setti
 void LaunchAutoReport(const int *v, const LaunchConfig *cfg, const wchar_t *extra, const LaunchSession *s, HWND tell, UINT msg);
 int  LaunchAutoReportState(wchar_t *when, int n);            /* the last one: 1 = sent, 0 = could not be sent, -1 = there was none; when = "2026-12-30 14:02" */
 int  LaunchAutoReportCopy(const LaunchConfig *cfg, int open);   /* the copy of the last one: 0 = there is none; open = 1 shows it */
+int  LaunchAutoReportStarted(void);  /* how many LaunchAutoReport has started: for the self-test */
 int  LaunchSendTest(void);           /* --send-test: 0 = the form took a test report */
 void LaunchAutoReportTest(int what); /* self-test and pictures of the pages: as if a form was filled in, with settings of its own; sends nothing. 0 = back to normal */
 void LaunchFormatSummary(const int *v, wchar_t *out, int n);

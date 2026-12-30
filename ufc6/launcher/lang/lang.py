@@ -110,7 +110,7 @@ PLACES = {
     'UpdateText': 'Message box: a new version is there', 'NvFilesText': "Message box: NVIDIA's files are missing", 'AfterCrashText': 'Message box at PLAY after a crash',
     'MakeReport': 'Message box: Report a problem', 'ReportAskText': 'Message box: Report a problem', 'Proc': 'Message box', 'CrashText': 'Message box after a crash',
     'ShowGpuMenu': 'Settings > Display > GPU adapter', 'AutoReportRow': 'Settings > Advanced, the row about reports (test versions)',
-    'AskText': 'Question at the first start of a test version: may it send reports? The whole text', 'AskCard': 'Question at the first start of a test version: may it send reports?', 'LaunchWeakPc': 'Message box at PLAY, one line of the list of weak parts',
+    'AskText': 'Question of a test version (first start, or the row in Settings): may it send reports? The whole text', 'AskCard': 'Question of a test version (first start, or the row in Settings): may it send reports?', 'LaunchWeakPc': 'Message box at PLAY, one line of the list of weak parts',
     'LaunchValidatePaths': 'Settings > Advanced (badge beside a folder) and Home page (red box)', 'LaunchFormatSummaryRan': 'Home page, the line under UFC 6',
     'LaunchFpsLabel': 'Home page, the line under UFC 6', 'LaunchUpscalerName': 'Settings > Graphics > Upscaling, when PS5 Pro mode is not used',
     'LaunchKeyLabel': 'Controls page, name of a key', 'LaunchLastStartText': 'Home page, small line in the big picture', 'LaunchStart': 'Home page, message after PLAY',

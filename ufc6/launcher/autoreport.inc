@@ -6,14 +6,17 @@
      what is sent   AutoFill: six texts
      the sweep      AutoSweep: the last step, everything goes through it; what it takes out is written at SweepText
      the way out    AutoSend: the check behind the sweep (AutoLeaks), the copy for the player, then one try (AutoPost) */
-#include <winhttp.h>
-#pragma comment(lib, "winhttp.lib")
+#include <winhttp.h>         /* its types and numbers; the functions are taken from Windows by name when the first report goes out (AutoHttpGet) */
 #ifndef WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY
 #define WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY 4
 #endif
 #include "logwords.inc"      /* LOG_WORDS: the engine's own words (logwords.py) */
 
-enum { NAUTO = 6, AUTOFORMAT = 1, AUTOMAX = 30000, AUTOPERDAY = 20 };   /* AUTOMAX: characters in a field, counted as Windows and Google's sheets do (UTF-16) */
+enum { NAUTO = 6, AUTOFORMAT = 1, AUTOMAX = 30000, AUTOMIN = 120, AUTOFINE = 2, AUTOBAD = 3 };
+/* AUTOFORMAT: one more when a report sends more than before: every player is asked again then. AUTOMIN: seconds a game has to run for a report
+   when nothing went wrong, AUTOFINE: how many of these a day, AUTOBAD: how many a day after a crash or an error */
+static const int AUTO_MOST[2][NAUTO] = {                                 /* characters in a field, counted as Windows and Google's sheets do (UTF-16) */
+    { AUTOMAX, AUTOMAX, AUTOMAX, 12000, 8000, 8000 }, { AUTOMAX, AUTOMAX, AUTOMAX, AUTOMAX, AUTOMAX, AUTOMAX } };   /* [1]: after a crash or an error */
 static const char *const AUTO_TITLE[NAUTO] = { "Summary", "This PC", "Settings", "Measurements and longest frames", "Start of the game's log", "End of the game's log" };
 
 /* ---------------------------------------------------------------- whether there is such a thing, and what the player said */
@@ -36,7 +39,13 @@ static int AutoFormState(const AutoForm *f)
 }
 
 int LaunchAutoReportThere(void) { return LaunchVerTest(g_ownVer) != NULL && AutoFormState(g_autoForm) == 1; }
-static int AutoAnswer(void) { DWORD d; return RegReadDword(L"launch.auto_report", &d) && d <= 1 ? (int)d : -1; }   /* -1 = not asked yet */
+/* -1 = not asked yet. A yes counts for what was sent then: when a newer launcher sends more, it asks again, and sends nothing until then. */
+static int AutoAnswer(void)
+{
+    DWORD d, format;
+    if (!RegReadDword(L"launch.auto_report", &d) || d > 1) return -1;
+    return d && (!RegReadDword(L"launch.report_format", &format) || format < AUTOFORMAT) ? -1 : (int)d;
+}
 int LaunchAutoReportAsk(void) { return LaunchAutoReportThere() && AutoAnswer() < 0; }
 int LaunchAutoReportOn(void)  { return LaunchAutoReportThere() && AutoAnswer() == 1; }
 
@@ -45,7 +54,7 @@ void LaunchAutoReportSet(int on)
 {
     wchar_t id[17], log[MAX_PATH];
     if (!LaunchAutoReportThere()) return;
-    RegWriteDword(L"launch.auto_report", on != 0);
+    RegWriteDword(L"launch.report_format", AUTOFORMAT); RegWriteDword(L"launch.auto_report", on != 0); RegWriteDword(L"launch.report_skipped", 0);
     if (on) AutoInstall(id, 1); else RegWriteStr(L"launch.report_id", L"");      /* the number goes with the no; a later yes gets another one */
     if (!on || !LaunchRunning() || !RegReadStr(L"launch.last_log", log, MAX_PATH)) log[0] = 0;
     RegWriteStr(L"launch.report_due", log);                              /* a game that runs now is the first one, never one from before the yes */
@@ -53,11 +62,14 @@ void LaunchAutoReportSet(int on)
 
 /* ---------------------------------------------------------------- the sweep */
 /* What stands in place of what is taken out. */
-enum { SW_KEEP, SW_PATH, SW_LINK, SW_CODED, SW_MAIL, SW_ID, SW_ADDRESS, SW_ENV, SW_USER, SW_PC, SW_PLAYER, SW_WORD, SW_NOTHING, SW_LINE };
-static const char *const SW_MARK[] = { "", "<path>", "<link>", "<coded>", "<mail>", "<id>", "<address>", "<env>", "<user>", "<pc>", "<player>", "<...>", "", "" };
+enum { SW_KEEP, SW_PATH, SW_LINK, SW_CODED, SW_MAIL, SW_ID, SW_ADDRESS, SW_ENV, SW_USER, SW_PC, SW_PLAYER, SW_WORD, SW_ADDR, SW_VALUE, SW_NOTHING, SW_LINE };
+static const char *const SW_MARK[] = { "", "<path>", "<link>", "<coded>", "<mail>", "<id>", "<address>", "<env>", "<user>", "<pc>", "<player>", "<...>", "<addr>", "<value>", "", "" };
 
-typedef struct { wchar_t *t; int n; unsigned char kind, whole, digits, split; } SweepName;   /* t: folded. whole: only as a word of its own. split: has a space, - and the like */
-typedef struct { SweepName *a; int n, cap; } SweepNames;
+/* t: folded. whole: only as a word of its own. split: has a space, - and the like. weak: so short that it is taken for a name only where
+   a name stands (SweepPlace) */
+typedef struct { wchar_t *t; int n; unsigned char kind, whole, split, weak; } SweepName;
+typedef struct { unsigned char *b; int n; } SweepBytes;                  /* a name as it lies in memory */
+typedef struct { SweepName *a; int n, cap; SweepBytes *h; int hn, hcap; } SweepNames;
 
 static int SwAscii(wchar_t c) { return c < 128 && isalnum((int)c); }
 static int SwHex(wchar_t c) { return c < 128 && isxdigit((int)c); }
@@ -113,9 +125,10 @@ static void SweepAddOne(SweepNames *s, const wchar_t *text, int n, int kind, int
         ascii &= f < 128; digits &= SwDigit(f); split |= !SwWord(f); word |= SwWord(f);
         t[k++] = f;
     }
-    /* Too short to be told from the log's own letters and numbers: one letter, a number under five digits, a value of the
-       environment under four letters, a part of a name under three */
-    if (!word || (ascii && k < (kind == SW_ENV ? 4 : part ? 3 : 2)) || (digits && k < 5)) { free(t); return; }
+    /* Too short to be told from the log's own letters and numbers: a name of one or two letters or under five digits is one only where
+       names stand; a value of the environment under four letters and a part of a name under three are none */
+    const int weak = (ascii && k < 3) || (digits && k < 5);
+    if (!word || (kind == SW_ENV && ascii && k < 4) || (weak && (kind == SW_ENV || part))) { free(t); return; }
     for (int i = 0; i < s->n; i++) if (s->a[i].n == k && !memcmp(s->a[i].t, t, k * sizeof *t)) { free(t); return; }
     if (s->n == s->cap) {
         SweepName *a = (SweepName *)realloc(s->a, (s->cap * 2 + 32) * sizeof *a);
@@ -123,20 +136,40 @@ static void SweepAddOne(SweepNames *s, const wchar_t *text, int n, int kind, int
         s->a = a; s->cap = s->cap * 2 + 32;
     }
     SweepName *e = &s->a[s->n++];
-    e->t = t; e->n = k; e->kind = (unsigned char)kind; e->digits = (unsigned char)digits; e->split = (unsigned char)split;
+    e->t = t; e->n = k; e->kind = (unsigned char)kind; e->split = (unsigned char)split; e->weak = (unsigned char)weak;
     e->whole = (unsigned char)(digits || (ascii ? k < (kind == SW_ENV ? 6 : part ? 4 : 3) : k < 2));
+}
+/* How a name lies in memory: as UTF-8 and with two bytes a letter, as it is written, in small and in big letters. */
+static void SweepAddBytes(SweepNames *s, const wchar_t *text)
+{
+    wchar_t w[MAX_PATH];
+    for (int v = 0; v < 6; v++) {
+        lstrcpynW(w, text, MAX_PATH);
+        if (v / 2 == 1) CharLowerW(w); else if (v / 2 == 2) CharUpperW(w);
+        const int n = v & 1 ? (int)wcslen(w) * 2 : WideCharToMultiByte(CP_UTF8, 0, w, -1, NULL, 0, NULL, NULL) - 1;
+        unsigned char *b = n > 2 ? (unsigned char *)malloc((size_t)n + 1) : NULL;
+        if (!b) continue;
+        if (v & 1) memcpy(b, w, (size_t)n); else WideCharToMultiByte(CP_UTF8, 0, w, -1, (char *)b, n + 1, NULL, NULL);
+        if (s->hn == s->hcap) {
+            SweepBytes *h = (SweepBytes *)realloc(s->h, (s->hcap * 2 + 32) * sizeof *h);
+            if (!h) { free(b); return; }
+            s->h = h; s->hcap = s->hcap * 2 + 32;
+        }
+        s->h[s->hn].b = b; s->h[s->hn++].n = n;
+    }
 }
 static void SweepAdd(SweepNames *s, const wchar_t *text, int kind)
 {
     const int n = (int)wcslen(text);
     SweepAddOne(s, text, n, kind, 0);
     if (kind == SW_ENV) return;
+    SweepAddBytes(s, text);
     for (int i = 0, from = 0; i <= n; i++) if (i == n || !(SwWord(text[i]) || !SwFold(text[i]))) {
         if (i > from && i - from < n) SweepAddOne(s, text + from, i - from, kind, 1);
         from = i + 1;
     }
 }
-static void SweepFree(SweepNames *s) { for (int i = 0; i < s->n; i++) free(s->a[i].t); free(s->a); ZeroMemory(s, sizeof *s); }
+static void SweepFree(SweepNames *s) { for (int i = 0; i < s->n; i++) free(s->a[i].t); for (int i = 0; i < s->hn; i++) free(s->h[i].b); free(s->a); free(s->h); ZeroMemory(s, sizeof *s); }
 
 /* This PC's names, and what its environment variables hold (whole, and each part of a list with ";"). */
 static void SweepThisPc(SweepNames *s, const wchar_t *player)
@@ -184,6 +217,34 @@ static wchar_t *SweepWide(const Buf *b, int *len)
     return w;
 }
 
+/* Whether a name stands at a..e: behind "player", "user name:" and the like, or in front of "has joined". A name that is one of the
+   engine's own words ("Shadow"), or as short as "J" and "Al", is only taken out there: anywhere else it is the engine's word. */
+static int SweepPlace(const wchar_t *w, const wchar_t *f, int a, int e, int len)
+{
+    static const char *const FRONT[] = { "player", "user", "name", "username", "nick", "nickname", "host", "computer", "pc", "welcome", "hello", "hi", "dear" };
+    static const char *const BEHIND[] = { "'s ", " has ", " joined", " won ", " lost ", " connected", " disconnected", " wrote", " says", " said " };
+    int k = a, s;
+    while (k > 0 && a - k < 4 && f[k - 1] < 128 && strchr(" :=\"'([<,", (int)f[k - 1]) && f[k - 1]) k--;
+    for (s = k; s > 0 && SwAscii(w[s - 1]); s--) { }
+    if (k < a) for (int i = 0; i < (int)(sizeof FRONT / sizeof FRONT[0]); i++) if ((int)strlen(FRONT[i]) == k - s) {
+        int same = 1; for (int x = s; x < k; x++) same &= f[x] == (wchar_t)FRONT[i][x - s];
+        if (same) return 1;
+    }
+    for (int i = 0; i < (int)(sizeof BEHIND / sizeof BEHIND[0]); i++) {
+        int x = 0; while (BEHIND[i][x] && e + x < len && f[e + x] == (wchar_t)BEHIND[i][x]) x++;
+        if (!BEHIND[i][x]) return 1;
+    }
+    return 0;
+}
+static int SweepIsMark(const wchar_t *w, int a, int e, int len)         /* the word a..e stands in one of our own marks: "<player>" */
+{
+    if (!a || e >= len || w[a - 1] != L'<' || w[e] != L'>') return 0;
+    for (int k = 1; k < SW_NOTHING; k++) if ((int)strlen(SW_MARK[k]) == e - a + 2) {
+        int x = 0; while (x < e - a && w[a + x] == (wchar_t)SW_MARK[k][x + 1]) x++;
+        if (x == e - a) return 1;
+    }
+    return 0;
+}
 static void SweepFind(const wchar_t *w, const wchar_t *f, unsigned char *m, int len, const SweepName *s)
 {
     for (int i = 0; i < len; i++) {
@@ -195,8 +256,9 @@ static void SweepFind(const wchar_t *w, const wchar_t *f, unsigned char *m, int 
         int a = i, e = j;                                                /* the whole word that has it */
         if (SwWord(w[a])) while (a > 0 && (SwWord(w[a - 1]) || !f[a - 1])) a--;
         if (SwWord(w[e - 1]) || !f[e - 1]) while (e < len && (SwWord(w[e]) || !f[e])) e++;
-        if (s->whole && (a != i || e != j)) continue;
-        if (!s->split && (SwOwn(w + a, e - a) || ((a != i || e != j) && SwNumber(w + a, e - a)))) continue;
+        if ((s->whole && (a != i || e != j)) || SweepIsMark(w, a, e, len)) continue;
+        if (!s->split && (a != i || e != j) && SwNumber(w + a, e - a)) continue;
+        if ((s->weak || (!s->split && SwOwn(w + a, e - a))) && !SweepPlace(w, f, a, e, len)) continue;
         for (int x = a; x < e; x++) if (m[x] == SW_KEEP) m[x] = s->kind;
     }
 }
@@ -218,33 +280,51 @@ static int SwStarts(const wchar_t *w, int from, int to, const char *what)      /
 /* The end of a program's file name at `at` ("nvoglv64.dll", "lastWords.cpp") with what may stand behind it ("+0x12ab", ":402"), 0 = there is none. */
 static int SweepFileName(const wchar_t *w, const wchar_t *f, int at, int to)
 {
-    static const char *const ENDS[] = { ".dll", ".sys", ".cpp", ".h", ".inc" };
+    static const char *const ENDS[] = { ".dll", ".sys", ".cpp", ".h", ".inc", ".exe" };
     int e = at, dot = -1, good = 0;
     while (e < to && (SwAscii(w[e]) || SwOneOf(w[e], "._-"))) { if (w[e] == L'.') dot = e; e++; }
     if (dot <= at || e - at > 40 || (e < to && SwWord(w[e]))) return 0;
     for (int i = 0; i < (int)(sizeof ENDS / sizeof ENDS[0]); i++) good |= (int)strlen(ENDS[i]) == e - dot && SwIs(f, dot, e, ENDS[i]);
-    if (!good) return 0;
+    if (!good || (SwIs(f, dot, e, ".exe") && !SwIs(f, e, to, "+0x"))) return 0;      /* a program only with a place in it */
     int x = e;
     if (SwIs(f, e, to, "+0x")) { for (x = e + 3; x < to && SwHex(w[x]); x++) { } return x > e + 3 && x <= e + 19 ? x : e; }
     if (e < to && w[e] == L':') { for (x = e + 1; x < to && SwDigit(w[x]); x++) { } return x > e + 1 && x <= e + 7 ? x : e; }
     return e;
 }
-/* From here to the end of the line everything is a path (it may have spaces, so nobody can tell where it ends; only a path that began
-   behind a " ends at the next one). Of its last name a program's file is kept. Returns where the text goes on. */
-static int SweepPath(const wchar_t *w, const wchar_t *f, unsigned char *m, int from, int s, int to)
+/* Where the path that starts at s ends. It may have spaces: so it goes on to the last file extension of the line that has a space, a
+   bracket or the like behind it and no \\ or / any more, and without one to the end of the line, or to the next path that starts with a drive. */
+static int SweepPathEnd(const wchar_t *w, const wchar_t *f, int s, int to)
 {
-    int e = to, last = -1;
+    static const char *const EXT[] = { "dll", "exe", "sys", "bin", "json", "txt", "log", "png", "jpg", "bmp", "csv", "cfg", "ini", "toml", "xml", "zar", "pkg", "elf", "self", "prx", "sprx", "spv", "comp", "frag", "vert",
+                                       "cpp", "h", "inc", "cmd", "bat", "lua", "zip", "dat", "dmp", "pak", "map", "cas", "cat", "sb", "toc", "tmp", "old", "cache", "at9", "bk2", "sfo" };
+    int next = to, last = s, e = 0;
+    for (int i = s + 3; i + 2 < to && next == to; i++)
+        if (w[i - 1] == L' ' && ((w[i] < 128 && isalpha((int)w[i]) && w[i + 1] == L':' && (w[i + 2] == L'\\' || w[i + 2] == L'/')) || (w[i] == L'\\' && w[i + 1] == L'\\'))) next = i - 1;
+    for (int i = s; i < next; i++) if (w[i] == L'\\' || w[i] == L'/') last = i;
+    for (int i = last; i < next; i++) if (w[i] == L'.') for (int k = 0; k < (int)(sizeof EXT / sizeof EXT[0]); k++) {
+        const int x = i + 1 + (int)strlen(EXT[k]);
+        if (SwIs(f, i + 1, next, EXT[k]) && (x == next || SwOneOf(w[x], " ()[]{}<>,;:+!'\"=|") || (w[x] == L'.' && (x + 1 == next || w[x + 1] == L' ')))) e = x;
+    }
+    return e ? e : next;
+}
+/* Takes a path out. Of its last name a program's file is kept. log = 0: no word list looks at what stands behind it, so all of the line goes.
+   Returns where the text goes on. */
+static int SweepPath(const wchar_t *w, const wchar_t *f, unsigned char *m, int from, int s, int to, int log)
+{
+    int e = to, last = -1, end;
     if (s > from && w[s - 1] == L'"') for (e = s; e < to && w[e] != L'"'; e++) { }
+    else if (log) e = SweepPathEnd(w, f, s, to);
     SweepMark(m, s, e, SW_PATH);
     for (int i = s; i < e; i++) if (w[i] == L'\\' || w[i] == L'/') last = i;
-    const int end = last >= 0 ? SweepFileName(w, f, last + 1, e) : 0;
-    if (end) { SweepMark(m, last + 1, end, SW_KEEP); SweepMark(m, end, e, SW_NOTHING); }
+    end = last >= 0 ? SweepFileName(w, f, last + 1, to) : 0;
+    if (!end || end < e) { end = last >= 0 ? SweepFileName(w, f, last + 1, e) : 0; if (end) SweepMark(m, end, e, SW_NOTHING); }
+    if (end) { SweepMark(m, last + 1, end, SW_KEEP); return end > e ? end : e; }
     return e;
 }
 static int SwRun(const wchar_t *w, int i, int from) { while (i > from && w[i - 1] != L' ' && w[i - 1] != L'"') i--; return i; }   /* where the run of letters without a space begins */
 
 /* Paths, links and percent-coded text of one line. */
-static void SweepPaths(const wchar_t *w, const wchar_t *f, unsigned char *m, int from, int to)
+static void SweepPaths(const wchar_t *w, const wchar_t *f, unsigned char *m, int from, int to, int log)
 {
     static const char *const OWN[] = { "_pipelinecache", "_logs", "_shaders", "_savedata", "_reports", "src", "shaders", "dlss", "fsr", "sce_sys" };   /* folders beside the engine */
     static const char *const HOMES[] = { "users", "home", "documents", "desktop", "downloads", "appdata" };
@@ -259,7 +339,7 @@ static void SweepPaths(const wchar_t *w, const wchar_t *f, unsigned char *m, int
         if (c == L':' && i + 2 < to && w[i + 1] == L'/' && w[i + 2] == L'/') {
             int s = i, e = to;
             while (s > from && (SwAscii(w[s - 1]) || SwOneOf(w[s - 1], "+.-"))) s--;
-            if (!SwIs(f, s, to, "http")) { i = SweepPath(w, f, m, from, s, to); continue; }
+            if (!SwIs(f, s, to, "http")) { i = SweepPath(w, f, m, from, s, to, log); continue; }
             for (e = i; e < to && w[e] != L' ' && w[e] != L'"'; e++) { }
             SweepMark(m, s, e, SW_LINK); i = e; continue;
         }
@@ -283,25 +363,96 @@ static void SweepPaths(const wchar_t *w, const wchar_t *f, unsigned char *m, int
             if (i - n >= from && SwIs(f, i - n, to, HOMES[k]) && (i - n == from || !SwWord(w[i - n - 1]) || SwDigit(w[i - n - 1]))) s = SwRun(w, i, from);
         }
         if (s < 0) { i++; continue; }
-        const int e = SweepPath(w, f, m, from, s, to);
+        const int e = SweepPath(w, f, m, from, s, to, log);
         i = e > i ? e : i + 1;
     }
 }
 
-/* Bytes that are letters, as a number of the memory's content shows them (8 letters of a name in one register), also two bytes a letter. */
-static int SweepHexText(const wchar_t *w, int n)
+/* A number can be a piece of the memory's content: eight letters of a name in one register. v: its bytes, as the number is written. */
+static int SwScript(int u)                                               /* the script of a letter as a bit, 0 = one that no name has */
 {
-    int letters = 0, half = -1;
-    if (n & 1) { half = 0; }
-    for (int i = 0; i < n; i++) {
-        const int v = w[i] <= L'9' ? w[i] - L'0' : (w[i] | 32) - L'a' + 10;
-        if (half < 0) { half = v; continue; }
-        const int b = half * 16 + v; half = -1;
-        if (!b) continue;
-        if (b > 126 || !(isalnum(b) || strchr(" ._-@", b))) return 0;
-        letters++;
+    return u < 0x80 ? 1 : (u >= 0xC0 && u < 0x180) || (u >= 0x1E00 && u < 0x1F00) ? 2 : u >= 0x370 && u < 0x400 ? 4 : u >= 0x400 && u < 0x530 ? 8 : u >= 0x5D0 && u < 0x700 ? 16 :
+           u >= 0xE00 && u < 0xE80 ? 32 : (u >= 0x3040 && u < 0x3100) || (u >= 0x4E00 && u < 0xA000) ? 64 : u >= 0xAC00 && u < 0xD7A4 ? 128 : u >= 0x1F300 && u < 0x1FB00 ? 256 : 0;
+}
+static int SwOneScript(int s) { return !(s & (s - 1)); }                 /* a third of all numbers would be text if a name could mix them */
+static int SwUtf8(const unsigned char *v, int n, int back)               /* all of it is text: plain signs; or letters of one other script, also with plain letters and digits, and two of them and more with one cut at each end */
+{
+    unsigned char b[64]; int k = 0, cut = 0, scripts = 0, i = 0, other = 0, signs = 0;
+    for (int x = 0; x < n; x++) { const unsigned char c = v[back ? n - 1 - x : x]; if (c) b[k++] = c; }
+    while (i < 3 && i < k && (b[i] & 0xC0) == 0x80) { i++; cut = 1; }
+    while (i < k) {
+        const int more = b[i] >= 0x20 && b[i] < 0x7F ? 0 : b[i] >= 0xC2 && b[i] < 0xE0 ? 1 : b[i] >= 0xE0 && b[i] < 0xF0 ? 2 : b[i] >= 0xF0 && b[i] < 0xF5 ? 3 : -1;
+        int u = more < 0 ? 0 : more ? b[i] & (0x3F >> more) : b[i], x = 0;
+        if (more < 0) return 0;
+        for (i++; x < more && i < k; x++, i++) { if ((b[i] & 0xC0) != 0x80) return 0; u = u << 6 | (b[i] & 0x3F); }
+        if (x < more) { cut = 1; break; }
+        if (!SwScript(u)) return 0;
+        scripts |= SwScript(u); other += more > 0; signs |= u < 0x80 && !isalnum(u) && !strchr(" .-_'", u);
     }
-    return letters >= 4;
+    return scripts && SwOneScript(scripts & ~1) && !(cut && other < 2) && !(signs && other);
+}
+static int SwUtf16(const unsigned char *v, int n, int back)              /* two bytes a letter. Of two letters none may be a plain one beside another script, and Korean needs three; Chinese only as a name's bytes */
+{
+    int letters = 0, scripts = 0;
+    for (int i = -(n & 1); i < n; i += 2) {
+        const int a = i < 0 ? 0 : v[i], u = back ? a * 256 + v[i + 1] : v[i + 1] * 256 + a, s = SwScript(u);
+        if (!u) continue;
+        if (!s || (u >= 0x4E00 && u < 0xA000) || (s == 1 && !isalnum(u) && !strchr(" .-_'", u))) return 0;
+        letters++; scripts |= s;
+    }
+    if (letters > 2 || (scripts & 2)) scripts &= ~1;
+    return letters >= (scripts & (32 | 64 | 128) ? 3 : 2) && SwOneScript(scripts);
+}
+static int SwSmall(int c) { return c >= 'A' && c <= 'Z' ? c + 32 : c; }
+static int SwNameBytes(const unsigned char *v, int n, const SweepNames *names)      /* three bytes in a row of a name, in either direction */
+{
+    for (int k = 0; k < names->hn; k++) for (int i = 0; i + 2 < names->h[k].n; i++) {
+        const unsigned char *b = names->h[k].b + i;
+        if ((b[0] != 0) + (b[1] != 0) + (b[2] != 0) < 2) continue;
+        for (int x = 0; x + 2 < n; x++) {
+            if (SwSmall(v[x + 1]) != SwSmall(b[1])) continue;
+            if ((SwSmall(v[x]) == SwSmall(b[0]) && SwSmall(v[x + 2]) == SwSmall(b[2])) || (SwSmall(v[x]) == SwSmall(b[2]) && SwSmall(v[x + 2]) == SwSmall(b[0]))) return 1;
+        }
+    }
+    return 0;
+}
+/* A number of n hex digits (8 or more) that reads as text, or has a piece of a name. word: it is a word of its own; then one of digits
+   only is a count ("79267955 bytes"), and only a name's bytes speak against it. */
+static int SweepHexText(const wchar_t *w, int n, int word, const SweepNames *names)
+{
+    unsigned char v[64]; int k = 0, some = 0, digits = 1;
+    if (n < 8 || n > 126) return 0;
+    for (int i = n & 1 ? -1 : 0; i < n; i += 2) {
+        int b = 0;
+        for (int x = i; x < i + 2; x++) { if (x < 0) continue; digits &= SwDigit(w[x]) != 0; b = b * 16 + (w[x] <= L'9' ? w[x] - L'0' : (w[x] | 32) - L'a' + 10); }
+        v[k++] = (unsigned char)b; some += b != 0;
+    }
+    if (some < 2) return 0;
+    if (SwNameBytes(v, k, names)) return 1;
+    if (some < 3 || (word && digits && n < 16 && w[0] != L'0')) return 0;
+    return SwUtf8(v, k, 0) || SwUtf8(v, k, 1) || SwUtf16(v, k, 0) || SwUtf16(v, k, 1);
+}
+/* A register's value: only a small one is kept, or a small one below zero (an error's number). All others say no more than what kind
+   of number it was. The place in a program stands behind "pc module:", as "name.dll+0x12ab". */
+static void SweepRegisters(const wchar_t *w, const wchar_t *f, unsigned char *m, int from, int to)
+{
+    static const char *const REG[] = { "rax", "rbx", "rcx", "rdx", "rsi", "rdi", "rbp", "rsp", "rip", "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15", "pc module", "stack module" };
+    for (int i = from; i < to; i++) if (i == from || !SwWord(w[i - 1])) for (int k = 0; k < (int)(sizeof REG / sizeof REG[0]); k++) {
+        if (!SwIs(f, i, to, REG[k])) continue;
+        int x = i + (int)strlen(REG[k]), s, d, n;
+        if (x >= to || !SwOneOf(w[x], " =:")) continue;
+        while (x < to && w[x] == L' ') x++;
+        if (x < to && (w[x] == L'=' || w[x] == L':')) x++;
+        while (x < to && w[x] == L' ') x++;
+        s = x; if (SwIs(f, x, to, "0x")) x += 2;
+        while (x < to && w[x] == L'0') x++;
+        for (d = x; x < to && SwHex(w[x]); x++) { }
+        n = x - d;
+        if (n <= 4 || (x < to && SwWord(w[x]))) continue;
+        if (n == 16) { int high = 0; while (high < 12 && f[d + high] == L'f') high++; if (high == 12) continue; }
+        SweepMark(m, s, x, n <= 12 ? SW_ADDR : SW_VALUE);
+        i = x - 1; break;
+    }
 }
 static int SwHexRun(const wchar_t *w, int i, int to, int n)              /* exactly n hex digits, and no letter or digit behind them */
 {
@@ -309,12 +460,21 @@ static int SwHexRun(const wchar_t *w, int i, int to, int n)              /* exac
     return i + n >= to || !SwWord(w[i + n]);
 }
 /* Mail and network addresses, serial numbers and other numbers that belong to one PC, in one line. */
-static void SweepIds(const wchar_t *w, const wchar_t *f, unsigned char *m, int from, int to)
+static void SweepIds(const wchar_t *w, const wchar_t *f, unsigned char *m, int from, int to, const SweepNames *names, int source)
 {
     static const char *const TELLS[] = { "serial", "guid", "uuid", "hwid", "machineid", "machine id", "device id", "deviceid", "mac addr", "macaddr", "hostname", "host name", "computer name",
                                          "computername", "user name", "user-name", "username", "ip addr", "ssid", "imei", "s/n", "password", "e-mail", "email" };
     for (int i = from; i < to; i++) if (i == from || !SwWord(w[i - 1])) for (int k = 0; k < (int)(sizeof TELLS / sizeof TELLS[0]); k++)
-        if (SwIs(f, i, to, TELLS[k])) { SweepMark(m, from, to, SW_LINE); return; }
+        if (SwIs(f, i, to, TELLS[k])) {
+            if (!source) { SweepMark(m, from, to, SW_LINE); return; }
+            for (int x = i, e; x < source; x = e) {                      /* a condition in the engine's source ("serial != 77"): the words stay, the numbers go */
+                int num = 0;
+                for (e = x; e < source && SwWord(w[e]); e++) num |= SwDigit(w[e]);
+                if (num) for (int c = x; c < e; c++) if (!m[c]) m[c] = SW_ID;
+                if (e == x) e++;
+            }
+            k = (int)(sizeof TELLS / sizeof TELLS[0]); i = to;
+        }
     for (int i = from; i < to; i++) if ((w[i] == L'@' || w[i] == 0xFF20) && i > from && i + 1 < to && w[i - 1] != L' ' && w[i + 1] != L' ') {
         int s = i, e = i;
         while (s > from && w[s - 1] != L' ') s--;
@@ -365,8 +525,10 @@ static void SweepIds(const wchar_t *w, const wchar_t *f, unsigned char *m, int f
             SweepMark(m, i, e + 10, SW_ADDRESS); i = e + 9; continue; }
         const int lead = n > 2 && w[i] == L'0' && f[i + 1] == L'x' ? 2 : 0;
         if (lead) { hex = 1; for (int x = i + 2; x < e; x++) hex &= SwHex(w[x]) != 0; }
-        for (same = 1; same < n && w[i + same] == w[i]; same++) { }       /* 0000000000000000 is nobody's number */
-        if ((digits == n && n >= 13 && same < n) || (hex && !lead && digits < n && (n == 12 || n > 16)) || (hex && lead && n > 18) || (hex && n - lead >= 8 && SweepHexText(w + i + lead, n - lead))) {
+        for (same = 0; same < n && w[i + same] == L'0'; same++) { }       /* 0000000000000246 is a small number */
+        int text = 0;
+        for (int x = i + lead, z; x < e && !text; x = z + 1) { for (z = x; z < e && SwHex(w[z]); z++) { } text = SweepHexText(w + x, z - x, x == i && z == e, names); }
+        if ((digits == n && n - same >= 13) || (hex && !lead && digits < n && (n == 12 || n > 16) && n - same > 4) || (hex && lead && n > 18) || text) {
             SweepMark(m, i, e, SW_ID); i = e - 1; continue; }
         int x = i, count = 0, nums = 0;                                  /* S6Z2-NF0W512345: capitals and digits, ten or more */
         for (; x < to && !m[x] && ((w[x] >= L'A' && w[x] <= L'Z') || SwDigit(w[x]) || (w[x] == L'-' && x + 1 < to && SwAscii(w[x + 1]))); x++) { count += w[x] != L'-'; nums += SwDigit(w[x]) != 0; }
@@ -381,11 +543,12 @@ static int SweepWordGood(const wchar_t *w, int n)
     if (n == 1) return SwAscii(w[0]);
     if (SwNumber(w, n)) return n <= 18;
     if (SwOwn(w, n)) return 1;
+    for (int k = n; k > 0 && n - k < 3 && SwOneOf(w[k - 1], "uUlL"); k--) if (SwNumber(w, k - 1)) return k - 1 <= 18;      /* 16u, 0xffffffffull: in a condition of the source */
     int low = 1, digits = 0, parts = 0;
     for (int i = 0; i < n; i++) { if (!SwAscii(w[i])) return 0; low &= SwDigit(w[i]) || (w[i] >= L'a' && w[i] <= L'f'); digits += SwDigit(w[i]) != 0; }
     if (low && n >= 5 && n <= 16) {                                      /* an address or a shader's number, also ffffffff */
         for (parts = 1; parts < n && w[parts] == w[0]; parts++) { }
-        if (digits || parts == n) return 1;
+        if (digits || parts == n || n > 10) return 1;
         parts = 0;
     }
     for (int k = 2; k <= 4 && n - k >= 12; k++) if (n - k <= 16 && SwOwn(w, k)) {   /* "ps62cbcbdc72ceec7e" */
@@ -401,24 +564,41 @@ static int SweepWordGood(const wchar_t *w, int n)
     return 1;
 }
 /* Lines that carry a text from outside the engine whatever its words are: the game's message to the player, a layer's or NVIDIA's own
-   lines, an error's text. cut = what of it goes: NULL = the whole line, else all between the first and the last of these letters. */
+   lines, an error's text. cut = what of it goes: NULL = the whole line, "" = all behind the start, else all between the first and the last of these letters. */
 static const struct { const char *start, *cut; } SWEEP_OUTSIDE[] = {
     { "MsgDialog user message", NULL }, { "[Vulkan][", NULL }, { "DLSSG [SL INFO]", NULL }, { "ModLog: ", NULL },
     { "AudioDiag: ", "''" }, { "pad: gamepad ", "()" }, { "NpEntitlementAccessGetAddcontEntitlementInfo: ", "''" },
-    { "Input mapping ignored: ", "::" }, { "Controller mapping ignored", "::" }, { "text keyboard: ", NULL } };
+    { "Input mapping ignored: ", "::" }, { "Controller mapping ignored", "::" }, { "text keyboard: ", NULL },
+    { "unknown option: ", "::" }, { "missing value for ", "" }, { "invalid boolean for ", "" }, { "invalid user ", "::" }, { "invalid screen ", "::" }, { "invalid controller ", "::" }, { "invalid gpu", "::" },
+    { "invalid present mode", "::" }, { "invalid console language", "::" }, { "invalid printf direction", "::" }, { "invalid shader ", "::" } };   /* the last ones: the command line, which has the player's name */
 static const char NID_LINE[] = "Unresolved import stub called: ";       /* and a console function's coded name, 11 letters: the same on every PC */
+
+/* A line that ends with a place in the engine's source ("... in <path>swapchain.cpp:292") is the cause of a crash and never goes whole.
+   Returns where that place starts, 0 = it is another line. */
+static int SweepSource(const wchar_t *w, const wchar_t *f, const unsigned char *m, int from, int to)
+{
+    int s = to, colon = 0;
+    while (s > from && !m[s - 1] && (SwAscii(w[s - 1]) || SwOneOf(w[s - 1], "._-:"))) { s--; colon |= w[s] == L':'; }
+    return colon && s > from && SweepFileName(w, f, s, to) == to ? s : 0;
+}
 
 /* One line of a log: every word that is not the engine's own goes. Returns 0 when the line is not the engine's: more of its words went
    than stayed, or four and more than a fifth of them (somebody's sentence), or it is memory in hex. */
-static int SweepLogLine(const wchar_t *w, const wchar_t *f, unsigned char *m, int from, int to)
+static int SweepLogLine(const wchar_t *w, const wchar_t *f, unsigned char *m, int from, int to, int source)
 {
     int known = 0, unknown = 0, bytes = 0, last = -1, blank = 1, nid = -1;
+    for (int i = from, a = 0, n = 0; i < to; i++) {                      /* "J o h n": three letters and more, each on its own */
+        const int one = SwWord(w[i]) && !SwDigit(w[i]) && (i == from || !SwWord(w[i - 1])) && (i + 1 >= to || !SwWord(w[i + 1])) && !m[i];
+        if (one) { if (!n++) a = i; if (n >= 3) SweepMark(m, a, i + 1, SW_WORD); }
+        else if (!(n && SwOneOf(w[i], " ._-") && i + 1 < to && SwWord(w[i + 1]))) n = 0;
+    }
     for (int k = 0; k < (int)(sizeof SWEEP_OUTSIDE / sizeof SWEEP_OUTSIDE[0]); k++) if (SwStarts(w, from, to, SWEEP_OUTSIDE[k].start)) {
         const char *cut = SWEEP_OUTSIDE[k].cut; int a = from, e = to;
         if (!cut) return 0;
+        if (!cut[0]) { SweepMark(m, from + (int)strlen(SWEEP_OUTSIDE[k].start), to, SW_WORD); continue; }
         while (a < to && w[a] != (wchar_t)cut[0]) a++;
         while (e > a + 1 && w[e - 1] != (wchar_t)cut[1]) e--;
-        if (a < to && cut[0] == ':') e = to + 1;                         /* all of the rest */
+        if (a < to && cut[0] == ':') { e = to + 1; if (a + 1 < to && w[a + 1] == L' ') a++; }      /* all of the rest */
         if (e - 1 > a + 1) SweepMark(m, a + 1, e - 1, SW_WORD);
     }
     if (SwStarts(w, from, to, NID_LINE)) {
@@ -429,14 +609,14 @@ static int SweepLogLine(const wchar_t *w, const wchar_t *f, unsigned char *m, in
     for (int i = from; i < to; ) {
         blank &= w[i] == L' ';
         if (i == nid) { i += 11; continue; }
-        if (m[i]) { if (m[i] != SW_PATH && m[i] != SW_NOTHING && (i == from || m[i - 1] != m[i])) unknown++; last = -1; i++; continue; }
+        if (m[i]) { if (m[i] != SW_PATH && m[i] != SW_NOTHING && m[i] != SW_ADDR && m[i] != SW_VALUE && (i == from || m[i - 1] != m[i])) unknown++; last = -1; i++; continue; }
         if (!SwWord(w[i])) { if (w[i] > 126) m[i] = SW_WORD; i++; continue; }
         int e = i;
         const int file = SweepFileName(w, f, i, to);
         if (file) { for (e = i; e < file && !m[e]; e++) { } if (e == file) { known++; last = -1; i = file; continue; } }
         for (e = i; e < to && SwWord(w[e]) && !m[e]; e++) { }
         bytes = e - i == 2 && SwHex(w[i]) && SwHex(w[i + 1]) ? bytes + 1 : 0;
-        if (bytes >= 8) return 0;
+        if (bytes >= 8 && !source) return 0;
         if (SweepWordGood(w + i, e - i)) { known += SwOwn(w + i, e - i); last = -1; }
         else {
             unknown++;
@@ -445,55 +625,76 @@ static int SweepLogLine(const wchar_t *w, const wchar_t *f, unsigned char *m, in
         }
         i = e;
     }
-    return blank || (known && known >= unknown && (unknown < 4 || unknown * 5 <= known));
+    return source || blank || (known && known >= unknown && (unknown < 4 || unknown * 5 <= known));
 }
 
 /* THE SWEEP of one text (UTF-8), in place. log: 0 = a text that the launcher put together, 1 = a part of the game's log, the count of
    the lines left out goes in front, 2 = the same, behind. What may not leave the PC and what happens to it, in this order:
-     a path (C:\, C:/, \\server, \\?\, \Device, /home, a folder in front of a \, file://)  from there to the end of the line: <path>;
-                                             only the last name stays, and only of a program's file (.dll .sys .cpp .h .inc)
+     a path (C:\, C:/, \\server, \\?\, \Device, /home, a folder in front of a \, file://)  <path>, from there to the line's last file
+                                             extension, without one to its end; only the last name stays, and only of a program's file
      a link                                  <link>
      text in percent code (%20)              the whole run <coded>, with a coded \ / or : to the end of the line
      a line that speaks of a serial number, a user name, a MAC address and the like      the whole line goes
      mail, IP and MAC addresses              <mail>, <address>
-     GUIDs, account numbers, serial numbers, very long numbers, letters written as hex   <id>
+     the registers of a crash                <addr>, <value>; only small numbers stay
+     GUIDs, account numbers, serial numbers, very long numbers, hex numbers that read as text or have a piece of a name   <id>
      user, PC and player name, what environment variables hold      the whole word that has it, in any case, with or without accents:
-                                             <user> <pc> <player> <env>. The engine's own words stay (a player called "Cache")
+                                             <user> <pc> <player> <env>. The engine's own words and names of one or two letters
+                                             only where a name stands (SweepPlace)
      in a log: the text in lines that quote one from outside (SWEEP_OUTSIDE: the game's messages, names of sound devices and controllers)
      in a log: every word that is not in the engine's source code (LOG_WORDS)            <...>
-     in a log: a line with more such words than others, somebody's sentence, memory in hex   the whole line goes
+     in a log: single letters in a row ("J o h n")                               <...>
+     in a log: a line with more such words than others, somebody's sentence, memory in hex   the whole line goes, but never one that
+                                             ends with a place in the engine's source
    So after it no text has a \, and a log has only the engine's words, numbers and these marks. */
-static void SweepText(Buf *b, const SweepNames *names, int log)
+static int SweepOnce(const Buf *in, Buf *o, const SweepNames *names, int log)      /* the lines left out, -1 = no memory */
 {
-    int len = 0, gone = 0; wchar_t *w = SweepWide(b, &len);
+    int len = 0, gone = 0; wchar_t *w = SweepWide(in, &len);
     wchar_t *f = (wchar_t *)malloc(((size_t)len + 1) * sizeof *f); unsigned char *m = (unsigned char *)calloc(1, (size_t)len + 2);
-    Buf o = { 0 }; char u[8], note[80];
-    free(b->p); ZeroMemory(b, sizeof *b);                                /* without memory nothing is left, not the raw text */
-    if (!w || !f || !m) { free(w); free(f); free(m); return; }
+    char u[8];
+    if (!w || !f || !m) { free(w); free(f); free(m); return -1; }
     for (int i = 0; i < len; i++) f[i] = SwFold(w[i]);
     for (int from = 0, to; from < len; from = to + 1) {
         for (to = from; to < len && w[to] != L'\n'; to++) { }
-        SweepPaths(w, f, m, from, to);
-        SweepIds(w, f, m, from, to);
+        SweepPaths(w, f, m, from, to, log);
+        SweepRegisters(w, f, m, from, to);
+        SweepIds(w, f, m, from, to, names, log ? SweepSource(w, f, m, from, to) : 0);
     }
     for (int i = 0; i < names->n; i++) SweepFind(w, f, m, len, &names->a[i]);
     for (int from = 0, to; from < len; from = to + 1) {
         for (to = from; to < len && w[to] != L'\n'; to++) { }
-        if (m[from] == SW_LINE || (log && !SweepLogLine(w, f, m, from, to))) { SweepMark(m, from, to + (to < len), SW_LINE); gone++; }
+        if (m[from] == SW_LINE || (log && !SweepLogLine(w, f, m, from, to, SweepSource(w, f, m, from, to)))) { SweepMark(m, from, to + (to < len), SW_LINE); gone++; }
     }
-    sprintf(note, "launcher: %d lines left out, not the engine's own words\n", gone);
-    if (log == 1 && gone) BufAdd(&o, note, strlen(note));
     for (int i = 0; i < len; i++) {
-        if (m[i]) { if (w[i] == L'\n' && m[i] != SW_LINE) BufAdd(&o, "\n", 1); else if (!i || m[i] != m[i - 1]) BufAdd(&o, SW_MARK[m[i]], strlen(SW_MARK[m[i]])); continue; }
+        if (m[i]) { if (w[i] == L'\n' && m[i] != SW_LINE) BufAdd(o, "\n", 1); else if (!i || m[i] != m[i - 1]) BufAdd(o, SW_MARK[m[i]], strlen(SW_MARK[m[i]])); continue; }
         const int two = w[i] >= 0xD800 && w[i] <= 0xDBFF && i + 1 < len && w[i + 1] >= 0xDC00 && w[i + 1] <= 0xDFFF;
         const int k = !two && w[i] >= 0xD800 && w[i] <= 0xDFFF ? 0 : WideCharToMultiByte(CP_UTF8, 0, w + i, 1 + two, u, sizeof u, NULL, NULL);
-        if (k > 0) BufAdd(&o, u, (size_t)k); else BufAdd(&o, "?", 1);
+        if (k > 0) BufAdd(o, u, (size_t)k); else BufAdd(o, "?", 1);
         i += two;
     }
-    if (log == 2 && gone) { if (o.n && o.p[o.n - 1] != '\n') BufAdd(&o, "\n", 1); BufAdd(&o, note, strlen(note)); }
-    while (o.n && (o.p[o.n - 1] == '\n' || o.p[o.n - 1] == ' ')) o.p[--o.n] = 0;
+    while (o->n && (o->p[o->n - 1] == '\n' || o->p[o->n - 1] == ' ')) o->p[--o->n] = 0;
     free(w); free(f); free(m);
-    *b = o;
+    return gone;
+}
+/* Again and again until nothing changes any more: what was taken out can bring two pieces together. */
+static void SweepText(Buf *b, const SweepNames *names, int log)
+{
+    int gone = 0; char note[80]; Buf o = { 0 };
+    for (int k = 0; k < 6; k++) {
+        Buf next = { 0 }; const int n = SweepOnce(b, &next, names, log);
+        const int same = n >= 0 && next.n == b->n && (!next.n || !memcmp(next.p, b->p, next.n));
+        free(b->p); *b = next;                                           /* without memory nothing is left, not the raw text */
+        if (n < 0) { free(b->p); ZeroMemory(b, sizeof *b); return; }
+        gone += n;
+        if (same) break;
+    }
+    if (!gone || !log) return;
+    sprintf(note, "launcher: %d lines left out, not the engine's own words\n", gone);
+    if (log == 1) BufAdd(&o, note, strlen(note));
+    if (b->n) BufAdd(&o, b->p, b->n);
+    if (log == 2) { if (o.n) BufAdd(&o, "\n", 1); BufAdd(&o, note, strlen(note)); }
+    while (o.n && o.p[o.n - 1] == '\n') o.p[--o.n] = 0;
+    free(b->p); *b = o;
 }
 
 /* At most `most` characters (UTF-16), whole lines: its start, or its end. */
@@ -521,6 +722,8 @@ typedef struct {
     int v[NLOPTS]; LaunchConfig cfg; LaunchSession s;
     wchar_t extra[2048], lang[16], id[17];
     double ran;                                                          /* seconds, below 0 = not known */
+    DWORD skipped;                                                       /* games without a report since the last one that arrived */
+    int now;                                                             /* 1 = v is not of that start: another launcher started the game */
     HWND tell; UINT msg;
 } AutoJob;
 
@@ -556,12 +759,13 @@ static void AutoFill(AutoReport *r, const AutoJob *j, const Buf *log)
     ReportGame(&j->cfg, game);
     if (j->ran >= 0) { _snwprintf(ran, 32, L"%.0f s", j->ran); ran[31] = 0; }
     if (j->s.exitKnown) { _snwprintf(code, 32, L"0x%08lX", j->s.exitCode); code[31] = 0; }
-    BufF(&r->f[0], L"format=%d | launcher=%s | game=%s | ran=%s | exit=%s | install=%s | language=%s", AUTOFORMAT, g_ownVer, game, ran, code, j->id, j->lang);
+    BufF(&r->f[0], L"format=%d | launcher=%s | game=%s | ran=%s | exit=%s | install=%s | language=%s | skipped=%lu", AUTOFORMAT, g_ownVer, game, ran, code, j->id, j->lang, j->skipped);
 
     ReportPc(&r->f[1], j->v, &j->cfg, cpu, winv, gpu);
 
     LaunchFormatSummaryRan(j->v, j->s.upMode, sum, 220);
     const wchar_t *cheats = wcsstr(j->extra, L"Cheats on: ");
+    if (j->now) BufF(&r->f[2], L"settings as they are now; the launcher was restarted since that game\r\n");
     BufF(&r->f[2], L"Summary:  %s\r\n%s", sum, cheats ? cheats : L"");
     ReportSettings(&r->f[2], j->v, j->s.upMode);
     UiLangReport(0);
@@ -583,11 +787,12 @@ static void AutoFill(AutoReport *r, const AutoJob *j, const Buf *log)
 }
 
 /* The last step before the texts are sent. Nothing is added behind it. */
-static void AutoSweep(AutoReport *r, const SweepNames *names)
+static int AutoLog(int i) { return i < 3 ? 0 : i == 4 ? 1 : 2; }         /* SweepText's log for field i */
+static void AutoSweep(AutoReport *r, const SweepNames *names, int bad)
 {
     for (int i = 0; i < NAUTO; i++) {
-        SweepText(&r->f[i], names, i < 3 ? 0 : i == 4 ? 1 : 2);
-        AutoCap(&r->f[i], AUTOMAX, i == 5);
+        SweepText(&r->f[i], names, AutoLog(i));
+        AutoCap(&r->f[i], AUTO_MOST[bad != 0][i], i == 5);
     }
 }
 
@@ -621,24 +826,56 @@ static int AutoDecode(const char *body, const AutoForm *form, int i, Buf *out)
     return 1;
 }
 
-/* The check behind the sweep, on what would really be sent: when anything is left that must not leave the PC, nothing is sent.
-   0 = clean, 1 = a path or percent code, 2 = an address, 3 = a name or a value of the environment, 4 = the body is broken. */
+/* The check behind the sweep, on what would really be sent: when anything is left that must not leave the PC, nothing is sent. First a
+   look of its own for each kind of thing, then the sweep once more: it must not find anything to do.
+   0 = clean, 1 = a path or percent code, 2 = a mail, IP or MAC address, 3 = a serial number, 4 = the body is broken, 5 = a register's
+   value, 6 = the sweep finds something: a name, a value of the environment, a number that reads as text ... */
+static int AutoShapes(const char *t, size_t n)
+{
+#define AT(x) ((x) < n ? (unsigned char)t[x] : 0)
+    for (size_t k = 0; k < n; k++) {
+        const int c = AT(k), before = k ? AT(k - 1) : 0; int parts = 0;
+        if (c == '\\' || (c == ':' && AT(k + 1) == '/') || (c == '%' && isxdigit(AT(k + 1)) && isxdigit(AT(k + 2)))) return 1;
+        if (c == '@' && before > ' ' && AT(k + 1) > ' ') return 2;
+        if (isalnum(before) || before == '.' || !isalnum(c)) continue;
+        size_t e = k;
+        for (int v = 0, some = 0; isdigit(c) && parts < 5; e++) {
+            if (isdigit(AT(e))) { v = v < 1000 ? v * 10 + AT(e) - '0' : v; some = 1; continue; }
+            if (!some || v > 255) break;
+            parts++; v = some = 0;
+            if (AT(e) != '.' || !isdigit(AT(e + 1))) break;
+        }
+        if (parts == 4) return 2;
+        e = k; int pairs = 0, digits = 0, letters = 0;
+        while (isxdigit(AT(e)) && isxdigit(AT(e + 1)) && !isalnum(AT(e + 2))) { pairs++; if (AT(e + 2) != ':' && AT(e + 2) != '-') break; e += 3; }
+        if (pairs >= 6) return 2;
+        for (e = k; isdigit(AT(e)) || (AT(e) >= 'A' && AT(e) <= 'Z') || (AT(e) == '-' && isalnum(AT(e + 1))); e++) { digits += isdigit(AT(e)) != 0; letters += isalpha(AT(e)) != 0; }
+        if (digits >= 4 && letters >= 3 && digits + letters >= 10 && !isalnum(AT(e))) {
+            wchar_t w[64]; size_t x = 0; for (; x < e - k && x < 63; x++) w[x] = (wchar_t)AT(k + x);
+            if (!SwOwn(w, (int)x)) return 3;
+        }
+        if (c == 'r' && (isdigit(AT(k + 1)) || (AT(k + 1) && strchr("abcdsi", AT(k + 1)) && AT(k + 2) && strchr("xip", AT(k + 2)))) && !isalnum(AT(k + 3)) && (AT(k + 3) == '=' || AT(k + 4) == '=')) {      /* rax=0123... */
+            for (e = k + (AT(k + 3) == '=' ? 4 : 5); AT(e) == '0' || AT(e) == 'x'; e++) { }
+            size_t z = e; int high = 0; for (; isxdigit(AT(z)); z++) if (z < e + 12) high += AT(z) == 'f';
+            if (z - e > 4 && !(z - e == 16 && high == 12)) return 5;
+        }
+    }
+#undef AT
+    return 0;
+}
 static int AutoLeaks(const Buf *body, const AutoForm *form, const SweepNames *names)
 {
     int bad = 0;
     for (int i = 0; i < NAUTO && !bad; i++) {
-        Buf t = { 0 }; int len = 0;
+        Buf t = { 0 }, again = { 0 };
         if (!body->p || !AutoDecode(body->p, form, i, &t)) { free(t.p); return 4; }
-        wchar_t *w = SweepWide(&t, &len), *f = w ? (wchar_t *)malloc(((size_t)len + 1) * sizeof *f) : NULL; unsigned char *m = (unsigned char *)calloc(1, (size_t)len + 2);
-        if (!w || !f || !m) bad = 4;
-        for (int k = 0; !bad && k < len; k++) {
-            f[k] = SwFold(w[k]);
-            if (w[k] == L'\\' || (w[k] == L':' && w[k + 1] == L'/') || (w[k] == L'%' && SwHex(w[k + 1]) && SwHex(w[k + 2]))) bad = 1;
-            if (w[k] == L'@' && k && w[k - 1] > L' ' && w[k + 1] > L' ') bad = 2;
+        if (t.n) {
+            bad = AutoShapes(t.p, t.n);
+            const int gone = SweepOnce(&t, &again, names, AutoLog(i));
+            if (!bad && gone < 0) bad = 4;
+            if (!bad && (gone || again.n != t.n || memcmp(again.p, t.p, t.n))) bad = 6;
         }
-        for (int k = 0; !bad && k < names->n; k++) SweepFind(w, f, m, len, &names->a[k]);
-        for (int k = 0; !bad && k < len; k++) if (m[k]) bad = 3;
-        free(w); free(f); free(m); free(t.p);
+        free(t.p); free(again.p);
     }
     return bad;
 }
@@ -671,51 +908,69 @@ static int AutoCopy(const LaunchConfig *cfg, const Buf *body, const AutoForm *fo
     return ok;
 }
 
-/* One POST. The work is done by a thread of its own, because each of WinHTTP's steps has its own time limit and nothing limits all of
-   them together: after AUTOTIME the request is closed, which ends the step it is in, and it counts as failed. */
-enum { AUTOCONNECT = 10000, AUTOTIME = 20000 };
-typedef struct { wchar_t host[80], path[200]; INTERNET_PORT port; int secure; char *body; DWORD n; HINTERNET volatile h[3]; volatile LONG status, refs; } AutoCall;
-static void AutoCallEnd(AutoCall *c) { if (!InterlockedDecrement(&c->refs)) { free(c->body); free(c); } }
-static void AutoCallClose(AutoCall *c) { for (int i = 2; i >= 0; i--) { HINTERNET h = (HINTERNET)InterlockedExchangePointer((PVOID volatile *)&c->h[i], NULL); if (h) WinHttpCloseHandle(h); } }
-
-static DWORD WINAPI AutoCallWork(void *arg)
+/* WinHTTP, by name: a launcher that sends no report (a release) never loads it. Only on the thread that sends. */
+typedef struct {
+    HINTERNET (WINAPI *Open)(LPCWSTR, DWORD, LPCWSTR, LPCWSTR, DWORD);
+    BOOL (WINAPI *SetTimeouts)(HINTERNET, int, int, int, int);
+    HINTERNET (WINAPI *Connect)(HINTERNET, LPCWSTR, INTERNET_PORT, DWORD);
+    HINTERNET (WINAPI *OpenRequest)(HINTERNET, LPCWSTR, LPCWSTR, LPCWSTR, LPCWSTR, LPCWSTR *, DWORD);
+    BOOL (WINAPI *SetOption)(HINTERNET, DWORD, LPVOID, DWORD);
+    BOOL (WINAPI *SendRequest)(HINTERNET, LPCWSTR, DWORD, LPVOID, DWORD, DWORD, DWORD_PTR);
+    BOOL (WINAPI *WriteData)(HINTERNET, LPCVOID, DWORD, LPDWORD);
+    BOOL (WINAPI *ReceiveResponse)(HINTERNET, LPVOID);
+    BOOL (WINAPI *QueryHeaders)(HINTERNET, DWORD, LPCWSTR, LPVOID, LPDWORD, LPDWORD);
+    BOOL (WINAPI *Close)(HINTERNET);
+} AutoHttp;
+static int g_autoNever;                                                  /* 1 = this is the self-test: whatever goes wrong in it, nothing reaches the real form */
+static const AutoHttp *g_autoFake;                                       /* the self-test's own WinHTTP, which sends nothing */
+static const AutoHttp *AutoHttpGet(void)
 {
-    AutoCall *c = (AutoCall *)arg; HINTERNET ses, con, req; DWORD code = 0, size = sizeof code;
+    static const char *const NAME[] = { "WinHttpOpen", "WinHttpSetTimeouts", "WinHttpConnect", "WinHttpOpenRequest", "WinHttpSetOption", "WinHttpSendRequest", "WinHttpWriteData",
+                                        "WinHttpReceiveResponse", "WinHttpQueryHeaders", "WinHttpCloseHandle" };   /* in the order of AutoHttp */
+    static AutoHttp h; static int there;
+    FARPROC p[sizeof NAME / sizeof NAME[0]];
+    if (g_autoFake) return g_autoFake;
+    if (g_autoNever) return NULL;
+    if (there) return &h;
+    const HMODULE dll = LoadLibraryExW(L"winhttp.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);      /* Windows' own, never one from the launcher's folder */
+    if (!dll) return NULL;
+    for (int i = 0; i < (int)(sizeof NAME / sizeof NAME[0]); i++) if (!(p[i] = GetProcAddress(dll, NAME[i]))) return NULL;
+    memcpy(&h, p, sizeof h); there = 1;
+    return &h;
+}
+
+/* One POST, on the calling thread. Returns the answer's number: 200 = taken, 0 = none. No other thread ever closes its handles: every step
+   has a time limit of WinHTTP's own, and the text goes in pieces with a look at the clock, so it is over after about AUTOTIME. */
+enum { AUTORESOLVE = 5000, AUTOCONNECT = 10000, AUTOSTEP = 5000, AUTOREPLY = 10000, AUTOTIME = 30000, AUTOPIECE = 8192 };
+static int AutoCallRun(const wchar_t *host, INTERNET_PORT port, int secure, const wchar_t *path, const Buf *body)
+{
+    static const wchar_t TYPE[] = L"Content-Type: application/x-www-form-urlencoded; charset=utf-8";
+    const AutoHttp *h = AutoHttpGet(); HINTERNET ses, con = NULL, req = NULL; DWORD code = 0, size = sizeof code, wrote, at = 0; const DWORD n = (DWORD)body->n; int ok = 0;
     /* no cookies, no other address to go on to (a form that wants a sign-in answers with one: that is a failure), and Windows' own name and password for nobody */
     DWORD off = WINHTTP_DISABLE_COOKIES | WINHTTP_DISABLE_REDIRECTS | WINHTTP_DISABLE_AUTHENTICATION;
-    c->h[0] = ses = WinHttpOpen(L"UFC6-Launcher", WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
-    if (!ses) c->h[0] = ses = WinHttpOpen(L"UFC6-Launcher", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
-    if (ses && WinHttpSetTimeouts(ses, AUTOCONNECT, AUTOCONNECT, AUTOTIME, AUTOTIME) && (c->h[1] = con = WinHttpConnect(ses, c->host, c->port, 0)) != NULL &&
-        (c->h[2] = req = WinHttpOpenRequest(con, L"POST", c->path, NULL, WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, c->secure ? WINHTTP_FLAG_SECURE : 0)) != NULL &&
-        WinHttpSetOption(req, WINHTTP_OPTION_DISABLE_FEATURE, &off, sizeof off) &&
-        WinHttpSendRequest(req, L"Content-Type: application/x-www-form-urlencoded; charset=utf-8", (DWORD)-1, c->body, c->n, c->n, 0) && WinHttpReceiveResponse(req, NULL) &&
-        WinHttpQueryHeaders(req, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_HEADER_NAME_BY_INDEX, &code, &size, WINHTTP_NO_HEADER_INDEX))
-        InterlockedExchange(&c->status, (LONG)code);
-    AutoCallClose(c);
-    AutoCallEnd(c);
-    return 0;
+    DWORD reply = AUTOREPLY;                                             /* the wait for the answer's first lines has a limit of its own, 90 s if nobody sets it */
+    const ULONGLONG from = GetTickCount64();
+    if (!h) return 0;
+    ses = h->Open(L"UFC6-Launcher", WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
+    if (!ses) ses = h->Open(L"UFC6-Launcher", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
+    if (ses && h->SetTimeouts(ses, AUTORESOLVE, AUTOCONNECT, AUTOSTEP, AUTOREPLY)) con = h->Connect(ses, host, port, 0);
+    if (con) req = h->OpenRequest(con, L"POST", path, NULL, WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, secure ? WINHTTP_FLAG_SECURE : 0);
+    if (req && h->SetOption(req, WINHTTP_OPTION_DISABLE_FEATURE, &off, sizeof off) && h->SetOption(req, WINHTTP_OPTION_RECEIVE_RESPONSE_TIMEOUT, &reply, sizeof reply) &&
+        h->SendRequest(req, TYPE, (DWORD)-1, WINHTTP_NO_REQUEST_DATA, 0, n, 0)) {
+        for (ok = 1; ok && at < n; at += wrote) {
+            wrote = 0;
+            ok = GetTickCount64() - from < AUTOTIME - AUTOSTEP - AUTOREPLY && h->WriteData(req, body->p + at, n - at < AUTOPIECE ? n - at : AUTOPIECE, &wrote) && wrote;
+        }
+        if (ok) ok = h->ReceiveResponse(req, NULL) && h->QueryHeaders(req, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_HEADER_NAME_BY_INDEX, &code, &size, WINHTTP_NO_HEADER_INDEX);
+    }
+    if (req) h->Close(req);
+    if (con) h->Close(con);
+    if (ses) h->Close(ses);
+    return ok ? (int)code : 0;
 }
-static int AutoCallRun(const wchar_t *host, INTERNET_PORT port, int secure, const wchar_t *path, const Buf *body)   /* the answer's number, 200 = taken, 0 = none */
-{
-    AutoCall *c = (AutoCall *)calloc(1, sizeof *c); int status = 0;
-    if (!c) return 0;
-    lstrcpynW(c->host, host, 80); lstrcpynW(c->path, path, 200); c->port = port; c->secure = secure; c->n = (DWORD)body->n; c->refs = 2;
-    c->body = (char *)malloc(body->n + 1);
-    if (c->body) memcpy(c->body, body->p, body->n);
-    HANDLE th = c->body ? CreateThread(NULL, 0, AutoCallWork, c, 0, NULL) : NULL;
-    if (th) {
-        if (WaitForSingleObject(th, AUTOTIME) == WAIT_OBJECT_0) status = (int)c->status;
-        CloseHandle(th);
-    } else AutoCallEnd(c);
-    AutoCallClose(c);
-    AutoCallEnd(c);
-    return status;
-}
-static int g_autoNever;                                                  /* 1 = this is the self-test: whatever goes wrong in it, nothing reaches the real form */
 static int AutoPost(const Buf *body, const AutoForm *form)
 {
     wchar_t path[200];
-    if (g_autoNever) return 0;
     _snwprintf(path, 200, L"/forms/d/e/%S/formResponse", form->form); path[199] = 0;
     return AutoCallRun(L"docs.google.com", INTERNET_DEFAULT_HTTPS_PORT, 1, path, body);
 }
@@ -728,30 +983,73 @@ static void AutoNow(wchar_t out[32], DWORD *day)
     *day = t.wYear * 10000u + t.wMonth * 100u + t.wDay;
 }
 
-/* One report, from the log to the answer. 1 = sent, 0 = could not be sent, -1 = not tried (switched off, twenty today). */
-static int AutoSend(const AutoJob *j)
+/* The cause of a crash as the log has it: the line behind the last "--- Error ---" or "--- Fatal Error ---", or the engine's "Last words".
+   key: that line and the exit code as one number, without addresses (they are others each time). Returns 0 when there is none. */
+static int AutoFatal(const Buf *log, DWORD code, wchar_t key[17])
 {
-    AutoReport r; SweepNames names = { 0 }; Buf log = { 0 }, body = { 0 }; wchar_t now[32], due[MAX_PATH]; DWORD day, was = 0, count = 0; int status = 0;
-    AutoNow(now, &day);
-    if (!RegReadDword(L"launch.report_day", &was) || was != day || !RegReadDword(L"launch.report_count", &count)) count = 0;
-    if (!LaunchAutoReportOn() || count >= AUTOPERDAY) return -1;
-    ZeroMemory(&r, sizeof r);
+    const char *l = log->p, *end = l + log->n, *why = NULL; int n, whyN = 0, next = 0; ULONGLONG h = 14695981039346656037ull;
+#define HASH(c) (h = (h ^ (unsigned char)(c)) * 1099511628211ull)
+    for (const char *go; log->n && l < end; l = go) {
+        go = LogNextLine(l, end, &n);
+        while (n && isspace((unsigned char)l[n - 1])) n--;
+        if (LogStarts(l, n, "--- Error ---") || LogStarts(l, n, "--- Fatal Error ---")) { why = l; whyN = n; next = 1; }
+        else if (LogStarts(l, n, "Last words") || (next && n)) { why = l; whyN = n; next = 0; }
+    }
+    for (int i = 0; i < 4; i++) HASH(code >> (8 * i));
+    for (int i = 0, e; i < whyN; i = e) {
+        int digits = 0;
+        for (e = i; e < whyN && isalnum((unsigned char)why[e]); e++) digits += isdigit((unsigned char)why[e]) != 0;
+        if (e == i) { HASH(why[i]); e++; }
+        else if (digits && e - i > 6) HASH('#');
+        else for (int x = i; x < e; x++) HASH(why[x]);
+    }
+#undef HASH
+    _snwprintf(key, 17, L"%08lx%08lx", (unsigned long)(h >> 32), (unsigned long)(h & 0xFFFFFFFFu)); key[16] = 0;
+    return why != NULL;
+}
+
+static const char *g_autoPlant;                                          /* the self-test: something the sweep did not see, which the check behind it has to stop */
+
+/* What went out today. Tries count: a report without an answer may have arrived. */
+typedef struct { DWORD day, fine, bad; wchar_t seen[17 * AUTOBAD + 1]; } AutoToday;
+static void AutoTodayRead(AutoToday *t)
+{
+    DWORD was = 0;
+    if (!RegReadDword(L"launch.report_day", &was) || was != t->day) return;
+    RegReadDword(L"launch.report_count", &t->fine); RegReadDword(L"launch.report_crashes", &t->bad);
+    if (!RegReadStr(L"launch.report_seen", t->seen, 17 * AUTOBAD + 1)) t->seen[0] = 0;
+}
+
+/* One report, from the log to the answer. 1 = sent, 0 = could not be sent, -1 = not tried (switched off, or enough today). */
+static int AutoSend(AutoJob *j)
+{
+    AutoReport r; SweepNames names = { 0 }; Buf log = { 0 }, body = { 0 }; AutoToday today = { 0 }; wchar_t now[32], due[MAX_PATH], key[17]; int status = 0;
+    if (!LaunchAutoReportOn()) return -1;
+    AutoNow(now, &today.day); AutoTodayRead(&today);
     ReadTrimmed(j->s.logFile, &log, 2u << 20, 20u << 20);
+    const int bad = AutoFatal(&log, j->s.exitKnown ? j->s.exitCode : 0, key) || (j->s.exitKnown && j->s.exitCode);
+    const int left = bad ? today.bad >= AUTOBAD || wcsstr(today.seen, key) != NULL : today.fine >= AUTOFINE || j->ran < AUTOMIN;
+    if (!RegReadDword(L"launch.report_skipped", &j->skipped)) j->skipped = 0;
+    if (RegReadStr(L"launch.report_due", due, MAX_PATH) && !wcscmp(due, j->s.logFile)) RegWriteStr(L"launch.report_due", L"");   /* one try */
+    RegWriteDword(L"launch.report_skipped", j->skipped + 1);             /* until the answer is there */
+    if (left) { free(log.p); return -1; }
+    ZeroMemory(&r, sizeof r);
     AutoFill(&r, j, &log);
     free(log.p);
     SweepThisPc(&names, j->cfg.userName);
-    AutoSweep(&r, &names);
+    AutoSweep(&r, &names, bad);
+    if (g_autoPlant) BufAdd(&r.f[0], g_autoPlant, strlen(g_autoPlant));
     AutoBody(&r, g_autoForm, &body);
     AutoFree(&r);
     const int clean = !AutoLeaks(&body, g_autoForm, &names) && AutoCopy(&j->cfg, &body, g_autoForm);   /* the copy comes first: no copy, no report */
     SweepFree(&names);
     if (!LaunchAutoReportOn()) { free(body.p); return -1; }              /* switched off in the meantime */
-    if (RegReadStr(L"launch.report_due", due, MAX_PATH) && !wcscmp(due, j->s.logFile)) RegWriteStr(L"launch.report_due", L"");   /* one try */
-    RegWriteDword(L"launch.report_day", day); RegWriteDword(L"launch.report_count", count + 1);
+    if (bad) { if (wcslen(today.seen) + 16 < sizeof today.seen / sizeof *today.seen) wcscat(today.seen, key); today.bad++; } else today.fine++;
+    RegWriteDword(L"launch.report_day", today.day); RegWriteDword(L"launch.report_count", today.fine); RegWriteDword(L"launch.report_crashes", today.bad); RegWriteStr(L"launch.report_seen", today.seen);
     RegWriteStr(L"launch.report_time", now); RegWriteDword(L"launch.report_sent", 0);   /* until the answer is there (the launcher may be closed before) */
     if (clean) status = g_autoPost(&body, g_autoForm);
     free(body.p);
-    if (status == 200) RegWriteDword(L"launch.report_sent", 1);
+    if (status == 200) { RegWriteDword(L"launch.report_sent", 1); RegWriteDword(L"launch.report_skipped", 0); }
     return status == 200;
 }
 
@@ -779,13 +1077,18 @@ static double AutoRan(const LaunchSession *s)
     return y.QuadPart > x.QuadPart ? (double)(y.QuadPart - x.QuadPart) / 1e7 : -1;
 }
 
+static int g_autoStarted, g_autoDry;                                     /* the self-test counts what would go out, and dry = 1 leaves it at that */
+int LaunchAutoReportStarted(void) { return g_autoStarted; }
 void LaunchAutoReport(const int *v, const LaunchConfig *cfg, const wchar_t *extra, const LaunchSession *s, HWND tell, UINT msg)
 {
     wchar_t due[MAX_PATH];
     if (!LaunchAutoReportOn() || LaunchRunning() || !s->logFile[0] || !RegReadStr(L"launch.report_due", due, MAX_PATH) || wcscmp(due, s->logFile)) return;
+    g_autoStarted++;
+    if (g_autoDry) return;
     AutoJob *j = (AutoJob *)calloc(1, sizeof *j);
     if (!j) return;
-    memcpy(j->v, g_game ? g_playV : v, sizeof j->v); j->cfg = *cfg; j->s = *s;   /* the settings of that start, not what was changed since */
+    memcpy(j->v, g_game ? g_playV : v, sizeof j->v); j->cfg = *cfg; j->s = *s;   /* the settings of that start, when this launcher made it; else those of now */
+    j->now = !g_game;
     lstrcpynW(j->extra, extra, 2048); lstrcpynW(j->lang, UiLangCode(UiLangGet()), 16);
     AutoInstall(j->id, 1);
     j->ran = AutoRan(s); j->tell = tell; j->msg = msg;
@@ -824,7 +1127,7 @@ int LaunchSendTest(void)
         for (int k = 0; i > 2 && k < 700; k++) BufF(&r.f[i], L"latency: n %d, out 0, draws 1860 | upload=0%% \"a+b&c\" #\n", k);
         BufF(&r.f[i], L"TEST the last line\n");
     }
-    AutoSweep(&r, &none); AutoBody(&r, g_autoForm, &body); AutoFree(&r);
+    AutoSweep(&r, &none, 1); AutoBody(&r, g_autoForm, &body); AutoFree(&r);
     const int bad = AutoLeaks(&body, g_autoForm, &none);
     if (!bad) status = g_autoPost(&body, g_autoForm);
     free(body.p);
@@ -833,7 +1136,8 @@ int LaunchSendTest(void)
 
 /* For the tests of the screen and the pictures of the pages: a form with made-up ids, settings of its own in the registry, and nothing is
    ever sent. 0 = as always; 1 = the player said yes and the last report was sent; 2 = no, and the last one was not; 3 = not asked yet;
-   4 = as 3 in a release; 5 = as 3 without a form. */
+   4 = as 3 in a release; 5 = as 3 without a form; 6 = yes, and the game with the log "test" has ended: LaunchAutoReport is only counted;
+   7 = as 6, but it was never asked. */
 static const AutoForm AUTO_MADE = { "1FAIpQLSc-made-up_form-for-tests-0123456789", { "1000001", "1000002", "1000003", "1000004", "1000005", "1000006" } };
 static const AutoForm AUTO_NONE = { "", { "", "", "", "", "", "" } };
 static int AutoPostNothing(const Buf *body, const AutoForm *form) { (void)body; (void)form; return 0; }
@@ -842,6 +1146,8 @@ void LaunchAutoReportTest(int what)
     g_autoForm = !what ? &AUTO_FORM : what == 5 ? &AUTO_NONE : &AUTO_MADE; g_autoPost = what ? AutoPostNothing : AutoPost;
     g_ownVer = !what ? BRAND_VERSION : what == 4 ? L"v1.4" : L"v1.4-test1";
     g_testKey = 1; RegDeleteKeyW(HKEY_CURRENT_USER, Key()); g_testKey = what != 0;
+    g_autoDry = what >= 6; g_autoFake = NULL;
+    if (what >= 6) { if (what == 6) LaunchAutoReportSet(1); RegWriteStr(L"launch.report_due", L"test"); }
     if (what != 1 && what != 2) return;
     LaunchAutoReportSet(what == 1); RegWriteStr(L"launch.report_time", L"2026-12-06 14:02"); RegWriteDword(L"launch.report_sent", what == 1);
 }

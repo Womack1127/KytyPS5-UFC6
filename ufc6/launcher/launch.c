@@ -1916,7 +1916,7 @@ int LaunchStart(const int *v, const LaunchConfig *cfg, wchar_t *msg, int n)
     RegWriteStr(L"launch.last_run", pretty);
     RegWriteStr(L"launch.last_log", log);
     memcpy(g_playV, asked, sizeof g_playV);
-    RegWriteStr(L"launch.report_due", LaunchAutoReportOn() ? log : L"");   /* a report goes out when this game has ended (autoreport.inc) */
+    if (LaunchAutoReportThere()) RegWriteStr(L"launch.report_due", LaunchAutoReportOn() ? log : L"");   /* a report goes out when this game has ended (autoreport.inc) */
     RegWriteDword(L"launch.last_exit", STILL_ACTIVE);
     RegWriteDword(L"launch.after_crash", (DWORD)afterCrash);
     {   /* what this run really uses (v is this start's: DLSS may have become FSR), for the advice after a crash */

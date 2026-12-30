@@ -1,7 +1,7 @@
 # KytyPS5-UFC6: https://github.com/Womack1127/KytyPS5-UFC6
 # Copyright (C) 2026 Womack1127. License: GPL-2.0, see LICENSE. This notice has to stay.
 """The words that a log in a report sent by itself may have (autoreport.inc): every word that stands in a text of the engine's
-own source code, spelled as there, and the short lists below. Any other word in a log came from outside the engine (a device,
+own source code or in a condition that it prints as text (EXIT_IF and the like), spelled as there, and the short lists below. Any other word in a log came from outside the engine (a device,
 a folder, the game, another program) and is not sent.
 
   python3 -I logwords.py            writes logwords.inc. Run it when the engine prints something new, else the new words are
@@ -15,7 +15,7 @@ NOTICE = ('// KytyPS5-UFC6: https://github.com/Womack1127/KytyPS5-UFC6\n'
           '// Copyright (C) 2026 Womack1127. License: GPL-2.0, see LICENSE. This notice has to stay.\n')
 
 # What the engine prints and its own source does not have as a text: names from Vulkan's headers, makers and their products,
-# the game's own threads (the same on every PC).
+# the build's name, the game's own threads (the same on every PC).
 VULKAN = '''ErrorDeviceLost ErrorOutOfDeviceMemory ErrorOutOfHostMemory ErrorInitializationFailed ErrorMemoryMapFailed ErrorLayerNotPresent
     ErrorExtensionNotPresent ErrorFeatureNotPresent ErrorIncompatibleDriver ErrorTooManyObjects ErrorFormatNotSupported ErrorFragmentedPool
     ErrorUnknown ErrorOutOfPoolMemory ErrorInvalidExternalHandle ErrorFragmentation ErrorInvalidOpaqueCaptureAddress ErrorSurfaceLostKHR
@@ -33,7 +33,7 @@ VULKAN = '''ErrorDeviceLost ErrorOutOfDeviceMemory ErrorOutOfHostMemory ErrorIni
     R8G8B8A8Uint R8G8B8A8Unorm R8G8Snorm R8G8Uint R8G8Unorm R8Snorm R8Srgb R8Uint R8Unorm'''
 NAMES = '''NVIDIA GeForce RTX GTX Ti SUPER Super Laptop AMD Radeon RX XT XTX GRE Vega Navi Ryzen Threadripper EPYC Athlon Intel Core Ultra Xeon Pentium
     Celeron Arc Iris Xe UHD HD Graphics Microsoft Windows Pro proprietary compiler driver Mesa RADV NVK'''
-GAME = '''Func Job Job1 Job2 Job3 Job4 Job5 Job6 Job7 Job8 eboot
+GAME = '''Fork Womack1127 KytyPS5 UFC6 Func Job Job1 Job2 Job3 Job4 Job5 Job6 Job7 Job8 eboot
     Output native temporal upsample upscaler available quality mode DLSS'''             # and the patches that launch.c adds to the file below
 # The names in the measuring lines (MEASURES in launch.c) of the engine of test version 7. They are here so that a list that was not
 # made again never costs a measurement.
@@ -42,10 +42,39 @@ MEASURING = '''gt where cache buffers draw stops first wait cpu regs tests find 
     made gone newKiB bind cmds refused none slots images tick gc clear off color missed last8 stale memroutes sparse spq spspace memory freed since the
     pieces kept emptied retry ok so far looked queue vertex shader writes by address latency out fg pad game show windows sched power saving asked
     speed timers said yes now priority above normal Windows on line every seconds KYTY GT WHERE'''
+# The texts of C++ errors (what() of an exception), from Microsoft's library and the ones of the language: they stand in the last words of a crash.
+STL = """bad allocation bad cast bad typeid bad function call bad exception unknown exception bad array new length bad optional access bad variant access bad any cast
+    bad weak ptr bad expected access access violation no RTTI data
+    vector subscript out of range invalid vector subscript invalid vector bool too long deque list map set array string span view position iterator iterators
+    invalid string position string too long string subscript out of range invalid map set key invalid unordered_map unordered set hash bucket count
+    vector too long deque too long list too long map set too long unordered map invalid key array subscript front back called on empty cannot
+    increment decrement dereference seek value initialized end begin before after past incompatible transposed pointer range
+    resource deadlock would occur resource unavailable try again operation not permitted permission denied device or resource busy mutex destroyed while busy
+    condition variable wait failed thread join detach invalid argument no such process no such file or directory not enough memory no space left on device timed out
+    broken promise future already retrieved promise already satisfied no state iostream stream error generic system category file exists function not supported
+    ios_base failbit badbit eofbit set invalid stoi stol stoul stoull stof stod argument out of range regex_error regular expression
+    format error invalid format string argument not found missing specifier width precision presentation type mismatch unmatched brace
+    invalid bitset position bitset string character overflow underflow conversion error bad locale name bad conversion filesystem error cannot open read write rename remove create
+    std exception runtime_error logic_error length_error out_of_range invalid_argument domain_error range_error overflow_error bad_alloc bad_cast bad_function_call
+    bad_array_new_length bad_optional_access bad_variant_access bad_weak_ptr system_error future_error format_error filesystem_error what"""
 # the launcher's own: what stands in place of what was taken out, and the lines it writes into the log's fields
 LAUNCHER = '''user pc player path link mail id address env coded launcher lines line left out not the engine own words Long frames in play while loading
-    none so these are probably no seconds of this run count as evidence whole few draws core limit marks contradict each other heaviest here for more see
+    none so these are probably no seconds of this run count as evidence whole few draws core limit marks addr value contradict each other heaviest here for more see
     report txt room tight failed'''
+
+MACROS = r'EXIT_IF|EXIT_NOT_IMPLEMENTED|ASSERT\w*|KYTY_CFG_[SG]ET'                 # macros with "#x": what they are given is printed as it stands in the source
+
+def macros(s):
+    """what stands in the brackets of these macros"""
+    for m in re.finditer(r'\b(?:%s)\s*\(' % MACROS, s):
+        i, k, quote = m.end(), 1, ''
+        while i < len(s) and k:
+            c = s[i]
+            if quote: i += c == '\\'; quote = '' if c == quote else quote
+            elif c == '"' or (c == "'" and not s[i - 1].isalnum()): quote = c         # 1'000 is a number
+            else: k += (c == '(') - (c == ')')
+            i += 1
+        yield s[m.end():i - 1]
 
 def words(text):
     text = re.sub(r'\\(x[0-9A-Fa-f]{1,2}|.)', ' ', text)                              # \n, \t, colours
@@ -65,7 +94,8 @@ def collect():
             s = re.sub(r'\bLIB_(FUNC|OBJECT)\s*\(\s*"[^"]*"', ' ', s)                 # the console's coded names of functions
             for m in re.finditer(r'(?:"(?:[^"\\\n]|\\.)*"\s*(?:PRI\w+\s*)?)+', s):     # "%08" PRIx64 " x": one text
                 out |= words(''.join(re.findall(r'"((?:[^"\\\n]|\\.)*)"', re.sub(r'"\s*PRI(\w)\w*\s*(?="|$)', r'\1"', m.group(0)))))
-            for m in re.finditer(r'(?m)^\s*(?:X|OP|KYTY_\w+)\((\w+)', s): out |= words(m.group(1))   # lists of names made into texts by #
+            for t in macros(s): out |= {w for w in re.findall(r'(?<![A-Za-z0-9])[A-Za-z][A-Za-z0-9]*', t) if 1 < len(w) <= 60}
+            for m in re.finditer(r'(?m)^\s*(?:X|OP|KYTY_\w+|VALUE_OPCODE)\((\w+)', s): out |= words(m.group(1))   # lists of names made into texts by #
     with open(os.path.join(HERE, 'launch.c'), encoding='utf-8') as h: s = h.read()
     a = s.index('MEASURES[] = {'); out |= {w for t in re.findall(r'"([^"]*)"', s[a:s.index('};', a)]) for w in words(t)}
     a = s.index('LOPTS[NLOPTS] = {'); options = s[a:s.index('\n};', a)]
@@ -75,7 +105,7 @@ def collect():
     with open(os.path.join(HERE, 'table.inc'), encoding='utf-8') as h: options += h.read()
     out |= {w for t in re.findall(r'L"((?:[^"\\\n]|\\.)*)"', options) for w in words(t)}
     out -= {'April', 'August', 'June', 'May', 'Max', 'Page', 'Ray', 'Will', 'Mark', 'Art'}       # people are called so, too; the engine hardly needs them
-    for t in (VULKAN, NAMES, GAME, MEASURING, LAUNCHER): out |= set(t.split())
+    for t in (VULKAN, NAMES, GAME, MEASURING, STL, LAUNCHER): out |= set(re.findall(r'[A-Za-z][A-Za-z0-9]+', t))
     return sorted(out)                                                               # plain ASCII: as strcmp sorts
 
 def main(a):

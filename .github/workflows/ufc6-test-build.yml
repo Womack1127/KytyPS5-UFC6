@@ -58,12 +58,19 @@ jobs:
           python -I lang\lang.py --sources --warn
           exit /b 0
 
+      # The words that the log in a test version's own report may have (logwords.py): made from the engine's source, and out of date
+      # when the engine prints a new word. Then the report would say <...> for it. "python -I logwords.py" makes the list again.
+      - name: The engine's words for the reports
+        shell: cmd
+        working-directory: ufc6/launcher
+        run: python -I logwords.py --check || exit /b 1
+
       - name: Build
         shell: cmd
         working-directory: ufc6/launcher
         run: |
           rc /nologo app.rc || exit /b 1
-          cl /nologo /O2 /W3 /MT /DUNICODE /D_UNICODE /DUFC6_PUBLIC core.c launch.c ui.cpp app.res /Fe:UFC6-Launcher.exe /link /SUBSYSTEM:WINDOWS /MANIFEST:EMBED /DEPENDENTLOADFLAG:0x800 user32.lib gdi32.lib advapi32.lib shell32.lib ole32.lib comdlg32.lib dxgi.lib dwmapi.lib gdiplus.lib urlmon.lib winhttp.lib || exit /b 1
+          cl /nologo /O2 /W3 /MT /DUNICODE /D_UNICODE /DUFC6_PUBLIC core.c launch.c ui.cpp app.res /Fe:UFC6-Launcher.exe /link /SUBSYSTEM:WINDOWS /MANIFEST:EMBED /DEPENDENTLOADFLAG:0x800 user32.lib gdi32.lib advapi32.lib shell32.lib ole32.lib comdlg32.lib dxgi.lib dwmapi.lib gdiplus.lib urlmon.lib || exit /b 1
 
       - name: Self-test
         shell: pwsh
@@ -95,7 +102,7 @@ jobs:
         working-directory: ufc6/launcher
         run: |
           New-Item -ItemType Directory -Force plain | Out-Null
-          cmd /c "cl /nologo /O2 /W3 /MT /DUNICODE /D_UNICODE /DUFC6_PUBLIC /DUFC6_NO_DLL_GUARD core.c launch.c ui.cpp app.res /Foplain\ /Feplain\UFC6-Launcher.exe /link /SUBSYSTEM:WINDOWS /MANIFEST:EMBED user32.lib gdi32.lib advapi32.lib shell32.lib ole32.lib comdlg32.lib dxgi.lib dwmapi.lib gdiplus.lib urlmon.lib winhttp.lib"
+          cmd /c "cl /nologo /O2 /W3 /MT /DUNICODE /D_UNICODE /DUFC6_PUBLIC /DUFC6_NO_DLL_GUARD core.c launch.c ui.cpp app.res /Foplain\ /Feplain\UFC6-Launcher.exe /link /SUBSYSTEM:WINDOWS /MANIFEST:EMBED user32.lib gdi32.lib advapi32.lib shell32.lib ole32.lib comdlg32.lib dxgi.lib dwmapi.lib gdiplus.lib urlmon.lib"
           if ($LASTEXITCODE) { throw "The launcher without the guard did not build" }
           function Probe($exe, $names) {
             $dir = Join-Path $env:RUNNER_TEMP ("dllguard-" + [guid]::NewGuid().ToString('N'))
