@@ -13,7 +13,7 @@
 
 // KYTY_GT_WHERE=1: where the time of the GPU thread (Thread_Gpu) goes. That thread stores one byte, the kind of work it is
 // in, and another thread looks at the byte at random moments and counts: no clock, no lock and no call on the GPU thread. Every
-// 30 seconds with a frame in them the log gets a line that starts with "gt-where: ", and behind it one with "gt-cache: ". Without the
+// 30 seconds with a frame in them the log gets a line that starts with "gt-where: ", and behind it "gt-cache: ", "gt-buffers: " and "gt-draw: ". Without the
 // switch the byte is never written and no thread is started. (KYTY_GT_WHERE=2: the same, and "gt-stops:" looks at each table of each frame, see gtStops.h. Slower.)
 //
 // The line, for these 30 seconds; all shares in percent:
@@ -40,6 +40,26 @@
 //   rt=a/b    color and depth targets of draws: a were set, b of them with the look-ups of the draw before. (Draws without an index buffer are never in b.)
 //   pso=a/b   draws that got their pipeline: a in all, b of them by the short key in front of the look-up. (Not in a: a draw that is left out
 //             because its pipeline is still being built, and compute steps: one for each, disp= has them.)
+// The third line splits buffers= of the second. Numbers behind the bar: for each frame, what this thread did (draws and compute steps), one digit below 10.
+//   all=      buffers= again. What the six parts leave over: decoding, look-ups that hit, all copies, binding again what the game has written, shader data.
+//   range= .. vi=   its parts (below), of all looks. A "table" is the small one that answers most look-ups of a shader's buffer (16,384 places).
+//   map= dead= back= new=   shader buffers that the table did not have, by reason, each buffer once: map: the memory map has changed since it was put in.
+//             dead: its Buffer was dropped or merged. back: another buffer had pushed it out, and it would still be good. new: none of these: never seen, or too
+//             long ago. The four add up to the misses. (back= is a lower bound: see Lost.)
+//   void=     addresses that no memory is mapped at: they never get a place, so they miss each time. Not in the four.
+//   maps=     misses that saw another state of the memory map than the miss before: how often it changes, at least.
+//   slows=    binds behind slow=.   vis=   vertex and index ranges behind vi=.
+//   made=a/b  Buffers made: a inside make=, b by other work (events, textures, targets). gone= Buffers dropped, but not by one that make= has.
+//   newKiB=   the size of the Buffers made, without what the ones they took in had.
+// The fourth line: recording, and why the color and depth targets of a draw had to be found again.
+//   record=   the first line's number again. bind= + cmds= are record= (below), of all looks.
+//   refused   indexed draws of this thread that could not take the targets of the draw before as they were, for each frame, by the first reason
+//             that applied: none= there was no draw before whose targets can be taken. regs= context registers were changed since. slots= other color
+//             slots, slice or pixel outputs. images= a picture came or went. tick= the commands before were sent to the card. gc= the caches' clean-up
+//             ran. clear= a clear of a target waits. off= KYTY_DRAW_CHAIN is off. (Draws without an index buffer never ask. rt= b has those that could.)
+//   color     color targets whose slot's own memory, the last one it had, did not serve: missed= all. last8= of these: the same registers were among
+//             the last 8 of this slot and would still give the same picture: a memory of 8 would have had it. stale= they were among the last 8, but
+//             pictures came or went there since, so no memory helps. The rest was not there. (With packets that only clear or resolve.)
 // A share is its percentage of 1,000,000 / fps microseconds: buffers=15.3 at 54 fps is 2.8 ms a frame. By buf= + vtx=
 // that is an average with all uploads in it, not the price of a usual look-up.
 //
@@ -62,13 +82,23 @@ enum Kind : uint8_t {
 	           //   existing view is found with its texture or target.)
 	Buffers,   // buffers: finding buffers, looking whether they changed, the uploads that this starts, what a write of the card marks;
 	           //   vertex and index buffers; the tables and constants that are copied for each draw.
+	// Six ways inside Buffers, for the third line. In the second line they are buffers=. (See BufferPart, below.)
+	BufferRange,   // range: a shader's buffer that the table does not have: how far its range is mapped.
+	BufferMiss,    // miss: the same buffer: finding its Buffer, until the table has it.
+	BufferMake,    // make: a Buffer made, with the older ones it takes in and the card's table of addresses.
+	BufferSlow,    // slow: binding a buffer for reading whose place in the table is still empty. Without copies from the game's memory.
+	BufferWritten, // written: binding a buffer that the shader writes. Without copies.
+	BufferVertex,  // vi: vertex and index ranges that their own small table did not serve. Without copies.
 	Addresses, // bda: bringing over all that changed, before the first shader of a submission that reads by address.
 	Pipelines, // pipeline: its key and its look-up, for draws and for compute steps. (Building one that another thread builds is a wait.)
 	Caches,    // rest: compute steps only: whether a step clears a picture, the metadata of depth targets, ending a render pass,
 	           //   thread counts that the card has to divide. And recording: steps that were postponed (KYTY_THREADCOUNT_BATCH) are recorded
 	           //   when a later one cannot wait with them, and that is here, not in record. (Any command that needs the command buffer records
 	           //   them too: then they are in the part that asked for it.)
-	Record,    // record: descriptors, state and the commands themselves.
+	Record,    // record: descriptors, state and the commands themselves. Two parts, for the fourth line. This one, bind: up to the descriptors: does the
+	           //   draw read what an earlier one writes, its vertex and index bind, layouts with their barriers, descriptors, constants. For a compute
+	           //   step also the barriers in front of it, and recording steps that were postponed.
+	Commands,  //   cmds: behind that: state, the render pass, the draw or dispatch itself; sending the commands to the card.
 	Events,    // events: flushes, labels, WRITE_DATA, waits of the game, flips, clean-up, commands of other threads.
 	Fork,      // fork: handing draws to the draw workers and taking them back (not the wait for them).
 	// Waits:
@@ -82,7 +112,7 @@ enum Kind : uint8_t {
 	Lock,    //   for the render lock while the present thread has it, and for the program cache's lock.
 	Kinds
 };
-constexpr uint32_t FirstWait = Idle, FirstCache = Targets, BehindCache = Record;
+constexpr uint32_t FirstWait = Idle, FirstCache = Targets, BehindCache = Record, FirstBuffer = Buffers, BehindBuffer = Addresses;
 
 struct alignas(128) Place {
 	std::atomic<uint8_t> kind {Events};
@@ -94,8 +124,13 @@ inline constinit thread_local bool t_on = false;
 
 inline void Set(Kind kind) noexcept { g_place.kind.store(kind, std::memory_order_relaxed); }
 
-// What the GPU thread did, for the second line. Written by that thread alone, only where a place is stored as well.
-enum Counter : uint8_t { BufferBinds, BufferHits, VertexBinds, TextureBinds, TextureHits, TargetBinds, TargetHits, PipelineLooks, PipelineHits, Counters };
+// What the GPU thread did, for the lines behind the first. Written by that thread alone, only where a place is stored as well.
+enum Counter : uint8_t { BufferBinds, BufferHits, VertexBinds, TextureBinds, TextureHits, TargetBinds, TargetHits, PipelineLooks, PipelineHits,
+                         // For the third line. Only where a small table did not serve.
+                         MissMap, MissDead, MissBack, MissNew, MissVoid, MapsSeen, SlowBinds, VertexMisses, MadeInside, MadeOutside, Gone, NewKiB,
+                         // For the fourth, the same. (The first eight: in the order of TakeDrawChain's reasons 1 to 8.)
+                         RefusedNone, RefusedRegisters, RefusedSlots, RefusedImages, RefusedTick, RefusedCleanUp, RefusedClear, RefusedOff,
+                         TargetMisses, TargetsRecent, TargetsStale, Counters };
 struct alignas(128) Counts {
 	std::array<std::atomic<uint64_t>, Counters> n {};
 };
@@ -104,6 +139,95 @@ inline constinit Counts g_counts;
 inline void Add(Counter counter, uint64_t n) noexcept {
 	auto& count = g_counts.n[counter];
 	count.store(count.load(std::memory_order_relaxed) + n, std::memory_order_relaxed);
+}
+
+// What the table of shader buffers lost last, by address and size: so that a buffer that comes back is not taken for a new one. With the number
+// of the memory map that its entry was good for: where that is no longer the number, no table would have served it.
+// One place for each: a loss may overwrite an older one's, and such a buffer then counts as new. As many places as the table has,
+// twice: found here, a table of about three times the size would probably still have had it. (GPU thread only, behind a miss only.)
+class Lost final {
+public:
+	enum Why : uint32_t { Never, Pushed, Stale }; // Pushed: another buffer took its place, and it would still be good. Stale: the memory map has changed.
+	static constexpr size_t Places = 32768;
+	void Note(uint64_t address, uint64_t size, uint64_t map) noexcept {
+		const auto key         = Key(address, size);
+		m_places[PlaceOf(key)] = Mark(key, map);
+	}
+	// Once for each loss.
+	[[nodiscard]] Why Take(uint64_t address, uint64_t size, uint64_t map) noexcept {
+		const auto key   = Key(address, size);
+		auto&      place = m_places[PlaceOf(key)];
+		const auto other = place ^ Mark(key, map);
+		if ((other & ~MapBits) != 0) {
+			return Never;
+		}
+		place = 0;
+		return other == 0 ? Pushed : Stale;
+	}
+
+private:
+	static constexpr uint32_t MapBits = 0xfff, Taken = 0x80000000u;
+	static uint32_t Mark(uint64_t key, uint64_t map) noexcept { return (static_cast<uint32_t>(key >> 17u) & ~MapBits) | Taken | (static_cast<uint32_t>(map) & MapBits); }
+	// (One multiplication for each: this runs behind every miss. The upper bits are the well mixed ones.)
+	static uint64_t Key(uint64_t address, uint64_t size) noexcept { return (address ^ (size * 0x9e3779b97f4a7c15ull)) * 0xd6e8feb86659fd93ull; }
+	static size_t   PlaceOf(uint64_t key) noexcept { return static_cast<size_t>(key >> 49u); }
+	static_assert(Places == size_t {1} << (64u - 49u));
+	std::array<uint32_t, Places> m_places {};
+};
+inline constinit Lost g_lost;
+
+// The last color targets of one slot, by the registers they were made from: would a memory with 8 of them have served, where the one with
+// the last one did not? As such a memory would work: the one that was not used for longest makes room. (GPU thread only, behind a miss only.)
+template <class Registers>
+class LastTargets final {
+public:
+	static constexpr size_t Places = 8;
+	struct Target {
+		Registers registers {};
+		uint64_t  address = 0, size = 0;
+		uint64_t  generation = 0; // Of the pictures there, when it was found. 0: an empty place.
+		bool      overlap    = false;
+		uint64_t  used       = 0;
+	};
+	// `holds(target)`: the same registers would still find the same picture. Asked only for a target with these registers.
+	template <class Holds>
+	void Missed(const Registers& registers, Holds&& holds) const {
+		Add(TargetMisses, 1u);
+		for (const auto& target: m_targets) {
+			if (target.generation != 0 && target.registers == registers) {
+				Add(holds(target) ? TargetsRecent : TargetsStale, 1u);
+				return;
+			}
+		}
+	}
+	// What was found for them. (generation 0: a picture that cannot be found again by them alone is not kept.)
+	void Note(const Registers& registers, uint64_t address, uint64_t size, uint64_t generation, bool overlap) {
+		if (generation == 0) {
+			return;
+		}
+		auto* place = &m_targets[0];
+		for (auto& target: m_targets) {
+			if (target.generation != 0 && target.registers == registers) {
+				place = &target;
+				break;
+			}
+			place = target.used < place->used ? &target : place;
+		}
+		*place = {registers, address, size, generation, overlap, ++m_uses};
+	}
+
+private:
+	std::array<Target, Places> m_targets {};
+	uint64_t                   m_uses = 0;
+};
+
+// The number of the memory map, where a buffer was not in the table: how often it was another one than before.
+inline constinit uint64_t g_map_seen = 0; // (GPU thread only.)
+inline void               SeesMap(uint64_t generation) noexcept {
+	if (g_map_seen != generation) {
+		g_map_seen = generation;
+		Add(MapsSeen, 1u);
+	}
 }
 
 // Where nothing else is at hand that says whether to store.
@@ -159,6 +283,39 @@ public:
 
 private:
 	Kind m_before = Caches;
+	bool m_on;
+};
+
+// The same inside Buffers only: an upload that a texture or an event asks for stays theirs. (Kinds: nothing.)
+class BufferPart final {
+public:
+	explicit BufferPart(Kind kind) noexcept: m_on(kind != Kinds && t_on) { // (In this order: an empty slot has no test more.)
+		if (m_on) [[unlikely]] {
+			m_before = static_cast<Kind>(g_place.kind.load(std::memory_order_relaxed));
+			m_on     = m_before >= FirstBuffer && m_before < BehindBuffer;
+			if (m_on) {
+				Set(kind);
+			}
+		}
+	}
+	~BufferPart() {
+		if (m_on) [[unlikely]] {
+			Set(m_before);
+		}
+	}
+	BufferPart(const BufferPart&)            = delete;
+	BufferPart& operator=(const BufferPart&) = delete;
+	[[nodiscard]] bool On() const noexcept { return m_on; }
+	// The next piece of the same work. True: it counts, so what is known here may be counted (Add).
+	bool To(Kind kind) const noexcept {
+		if (m_on) [[unlikely]] {
+			Set(kind);
+		}
+		return m_on;
+	}
+
+private:
+	Kind m_before = Buffers;
 	bool m_on;
 };
 
@@ -276,21 +433,48 @@ struct Interval {
 		return line + " | draws=" + Number(static_cast<double>(draws) / frame, 0.0) + " disp=" + Number(static_cast<double>(dispatches) / frame, 0.0) +
 		       " fps=" + Number(fps) + " looks=" + std::to_string(Sum(0, Kinds)) + "\n";
 	}
-	// The second line. (A line of its own: with these 180 characters more the first would be too long to paste in one piece, and what
+	// The second line. (Lines of their own: with their characters the first would be too long to paste in one piece, and what
 	// reads it today goes on reading it.)
 	[[nodiscard]] std::string CacheLine() const {
-		static constexpr std::array<const char*, BehindCache - FirstCache> Names {" targets=", " textures=", " views=", " buffers=", " bda=", " pipeline=", " rest="};
-		const auto share = [this](uint32_t from, uint32_t to) { return Number(Percent(Sum(from, to), Sum(0, Kinds)), 1000.0); };
-		const auto each  = [this](Counter counter) { return Number(static_cast<double>(counts[counter]) / static_cast<double>(std::max<uint64_t>(frames, 1)), 0.0); };
-		std::string line = "gt-cache: cache=" + share(FirstCache, BehindCache);
-		for (uint32_t kind = FirstCache; kind < BehindCache; kind++) {
-			line += Names[kind - FirstCache] + share(kind, kind + 1u);
+		static constexpr std::array<const char*, 7> Names {" targets=", " textures=", " views=", " buffers=", " bda=", " pipeline=", " rest="};
+		static constexpr std::array<uint32_t, Names.size() + 1u> From {Targets, Textures, Views, Buffers, Addresses, Pipelines, Caches, BehindCache};
+		const auto  each = [this](Counter counter) { return Each(counter, 0.0); };
+		std::string line = "gt-cache: cache=" + Share(FirstCache, BehindCache);
+		for (size_t i = 0; i < Names.size(); i++) {
+			line += Names[i] + Share(From[i], From[i + 1u]);
 		}
 		return line + " | buf=" + each(BufferBinds) + "/" + each(BufferHits) + " vtx=" + each(VertexBinds) + " tex=" + each(TextureBinds) + "/" + each(TextureHits) +
 		       " rt=" + each(TargetBinds) + "/" + each(TargetHits) + " pso=" + each(PipelineLooks) + "/" + each(PipelineHits) + "\n";
 	}
+	// The third line.
+	[[nodiscard]] std::string BufferLine() const {
+		static constexpr std::array<const char*, 6> Names {" range=", " miss=", " make=", " slow=", " written=", " vi="};
+		const auto  each = [this](Counter counter) { return Each(counter, 9.95); };
+		std::string line = "gt-buffers: all=" + Share(FirstBuffer, BehindBuffer);
+		for (uint32_t i = 0; i < Names.size(); i++) {
+			line += Names[i] + Share(BufferRange + i, BufferRange + i + 1u);
+		}
+		return line + " | map=" + each(MissMap) + " dead=" + each(MissDead) + " back=" + each(MissBack) + " new=" + each(MissNew) + " void=" + each(MissVoid) +
+		       " maps=" + each(MapsSeen) + " slows=" + each(SlowBinds) + " vis=" + each(VertexMisses) + " made=" + each(MadeInside) + "/" + each(MadeOutside) +
+		       " gone=" + each(Gone) + " newKiB=" + each(NewKiB) + "\n";
+	}
+	// The fourth line.
+	[[nodiscard]] std::string DrawLine() const {
+		static constexpr std::array<const char*, RefusedOff - RefusedNone + 1u> Reasons {" none=", " regs=", " slots=", " images=", " tick=", " gc=", " clear=", " off="};
+		const auto  each = [this](Counter counter) { return Each(counter, 9.95); };
+		std::string line = "gt-draw: record=" + Share(Record, Events) + " bind=" + Share(Record, Commands) + " cmds=" + Share(Commands, Events) + " | refused";
+		for (uint32_t i = 0; i < Reasons.size(); i++) {
+			line += Reasons[i] + each(static_cast<Counter>(RefusedNone + i));
+		}
+		return line + " | color missed=" + each(TargetMisses) + " last8=" + each(TargetsRecent) + " stale=" + each(TargetsStale) + "\n";
+	}
 
 private:
+	// Of all looks, always with a digit behind the point, so that they can be added up. And a count for each frame.
+	[[nodiscard]] std::string Share(uint32_t from, uint32_t to) const { return Number(Percent(Sum(from, to), Sum(0, Kinds)), 1000.0); }
+	[[nodiscard]] std::string Each(Counter counter, double point_below) const {
+		return Number(static_cast<double>(counts[counter]) / static_cast<double>(std::max<uint64_t>(frames, 1)), point_below);
+	}
 	// One digit behind the point below `point_below`, none from there on.
 	static std::string Number(double value, double point_below = 9.95) {
 		char text[32];

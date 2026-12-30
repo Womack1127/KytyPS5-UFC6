@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # KytyPS5-UFC6: https://github.com/Womack1127/KytyPS5-UFC6
 # Copyright (C) 2026 Womack1127. License: GPL-2.0, see LICENSE. This notice has to stay.
-"""gtwhere.py - reads "gt-where:", "gt-cache:", "gt-stops:" and "fork-runs:" lines out of pasted logs and fills in the table that
+"""gtwhere.py - reads "gt-where:", "gt-cache:", "gt-buffers:", "gt-draw:", "gt-stops:" and "fork-runs:" lines out of pasted logs and fills in the table that
 decides whether the main graphics thread is split in two (study of 27 December: a second stage).
 
   python3 gtwhere.py <log or paste> [<another PC's> ...] [--fight N] [--cores 8,6]
@@ -25,6 +25,8 @@ that is still in the queue, or still on the card.
 "gt-cache:" (from test version 7 on) splits cache= of the gt-where line in front of it, see gtWhere.h. It has no rule. The table then also says
 what a look-up costs on average: a part's time in a frame by the number of things that it had to make ready. That is the thread's time with
 everything in it (uploads, new pictures), not the time of a usual one. Logs of test version 6 have no such lines: "?", or no rows at all.
+"gt-buffers:" splits its buffers= once more and says why look-ups of buffers miss (tools/gtdecide.py applies the study's rules to it). "gt-draw:" splits
+record= and says why the targets of a draw were looked up again. A log without them has "?" or no rows for them, too.
 """
 
 import re
@@ -39,6 +41,16 @@ PARTS = ("targets", "textures", "views", "buffers", "bda", "pipeline", "rest")
 COUNTS = ("buf", "buf_kept", "vtx", "tex", "tex_kept", "rt", "rt_kept", "pso", "pso_kept")
 CACHE = re.compile(r"gt-cache: cache=%s %s \| buf=%s/%s vtx=%s tex=%s/%s rt=%s/%s pso=%s/%s\s*$" % (
     (r"([0-9]+\.[0-9])", " ".join(p + r"=([0-9]+\.[0-9])" for p in PARTS)) + (r"([0-9]+)",) * 9))
+BUFFER_PARTS = ("range", "miss", "make", "slow", "written", "vi")
+BUFFER_COUNTS = ("map", "dead", "back", "new", "void", "maps", "slows", "vis")
+SHARE, COUNT = r"([0-9]+\.[0-9])", r"([0-9]+(?:\.[0-9])?)"
+BUFFERS = re.compile(r"gt-buffers: all=%s %s \| %s made=%s/%s gone=%s newKiB=%s\s*$" % (
+    (SHARE, " ".join(f"{p}={SHARE}" for p in BUFFER_PARTS), " ".join(f"{c}={COUNT}" for c in BUFFER_COUNTS)) + (COUNT,) * 4))
+BUFFER_FIELDS = tuple("b_" + n for n in BUFFER_PARTS + BUFFER_COUNTS + ("made", "made_elsewhere", "gone", "newKiB"))
+REFUSED = ("none", "regs", "slots", "images", "tick", "gc", "clear", "off")
+DRAW = re.compile(r"gt-draw: record=%s bind=%s cmds=%s \| refused %s \| color missed=%s last8=%s stale=%s\s*$" % (
+    (SHARE,) * 3 + (" ".join(f"{r}={COUNT}" for r in REFUSED),) + (COUNT,) * 3))
+DRAW_FIELDS = ("d_bind", "d_cmds") + tuple("d_" + r for r in REFUSED) + ("d_missed", "d_last8", "d_stale")
 RUNS = re.compile(r"fork-runs: s=([0-9.]+) frames=(\d+) draws=(\d+) gpu-thread=(\d+) workers-kept=(\d+) .*ended-by\(runs/draws-in-short-runs\):(.*?)(?: \||$)")
 CORES = re.compile(r"core reserve: (\d+) physical cores")
 WORK = ("regs", "tests", "find", "start", "cache", "record", "events", "fork")
@@ -57,9 +69,9 @@ def pairs(text, names):
     return {n: float(found[n]) for n in names} if all(n in found for n in names) else None
 
 
-def same_cache(where, cache):
-    """Whether a gt-cache line with this cache= can belong to that gt-where line, which rounds more."""
-    return abs(where["cache"] - cache) <= (0.05 if where["cache"] < 9.95 else 0.5) + 0.051
+def same(rounded, exact):
+    """Whether a share with one digit can be that share of the gt-where line, which rounds more."""
+    return abs(rounded - exact) <= (0.05 if rounded < 9.95 else 0.5) + 0.051
 
 
 def read(text):
@@ -87,11 +99,24 @@ def read(text):
             v = [float(x) for x in m.groups()] if m else []
             # Its gt-where line is the one in front of it. In a paste sorted by name: the first one without, in the same order.
             rows = ([last] if last else []) + pc["where"]
-            row = next((w for w in rows if "buf" not in w and same_cache(w, v[0])), None) if m and not lost else None
+            row = next((w for w in rows if "buf" not in w and same(w["cache"], v[0])), None) if m and not lost else None
             if row is None or abs(sum(v[1:8]) - v[0]) > 0.45:
                 pc["broken"] += 1
                 continue
             row.update(zip(PARTS + COUNTS, v[1:]))
+        elif "gt-buffers: all=" in line or "gt-draw: record=" in line:
+            # The same for the two behind it: all= is the gt-cache line's buffers=, record= is the gt-where line's.
+            buffers = "gt-buffers: all=" in line
+            fields = BUFFER_FIELDS if buffers else DRAW_FIELDS
+            m = (BUFFERS if buffers else DRAW).search(line)
+            v = [float(x) for x in m.groups()] if m else []
+            fits = (lambda w: "buf" in w and abs(w["buffers"] - v[0]) < 0.001) if buffers else (lambda w: same(w["record"], v[0]))
+            rows = ([last] if last else []) + pc["where"]
+            row = next((w for w in rows if fields[0] not in w and fits(w)), None) if m and not lost else None
+            if row is None or (sum(v[1:7]) - v[0] > 0.3501 if buffers else abs(v[1] + v[2] - v[0]) > 0.1501):
+                pc["broken"] += 1
+                continue
+            row.update(zip(fields, v[1:]))
         elif "gt-stops: stops=" in line:
             m = STOPS.search(line)
             if not m:
@@ -144,6 +169,12 @@ def sum_up(pc, fight):
     out["split_lines"] = len(split)
     for name in PARTS + COUNTS:
         out[name] = mean(split, lambda w, n=name: w[n], looks)
+    for key, fields in (("buffer_lines", BUFFER_FIELDS), ("draw_lines", DRAW_FIELDS)):
+        rows = [w for w in where if fields[0] in w]
+        out[key] = len(rows)
+        for name in fields:
+            out[name] = mean(rows, lambda w, n=name: w[n], looks)
+    out["b_rest"] = None if out["b_vi"] is None else mean([w for w in where if "b_vi" in w], lambda w: max(0.0, w["buffers"] - sum(w["b_" + p] for p in BUFFER_PARTS)), looks)
     # Nanoseconds of the thread for each thing: the part's time in all these frames, by their number.
     for name, part, things in (("ns_buffer", "buffers", ("buf", "vtx")), ("ns_texture", "textures", ("tex",)), ("ns_target", "targets", ("rt",)), ("ns_pipeline", "pipeline", ("pso", "disp"))):
         time = sum(w[part] / 100.0 * 1e9 * w["looks"] for w in split)
@@ -212,10 +243,20 @@ SPLIT = (("  color and depth targets", "targets", "%"), ("  textures", "textures
          ("    in a set that stood", "tex_kept", ""), ("  targets set a frame", "rt", ""), ("    as the draw before", "rt_kept", ""), ("  draws' pipelines a frame", "pso", ""),
          ("    by the short key", "pso_kept", ""), ("  for each buffer", "ns_buffer", " ns"), ("  for each texture", "ns_texture", " ns"),
          ("  for each target", "ns_target", " ns"), ("  for each pipeline", "ns_pipeline", " ns"))
+BUFFER_SPLIT = (("    how far a missed one is mapped", "b_range", "%"), ("    finding a missed one", "b_miss", "%"), ("    making Buffers", "b_make", "%"),
+                ("    binding behind a miss", "b_slow", "%"), ("    binding written ones", "b_written", "%"), ("    vertex and index misses", "b_vi", "%"),
+                ("    the rest (hits, copies)", "b_rest", "%"), ("    misses: memory map changed", "b_map", ""), ("    misses: Buffer gone", "b_dead", ""),
+                ("    misses: pushed out, back", "b_back", ""), ("    misses: new", "b_new", ""), ("    not mapped", "b_void", ""), ("    changes of the map seen", "b_maps", ""),
+                ("    slow binds", "b_slows", ""), ("    vertex and index misses", "b_vis", ""), ("    Buffers made by shaders", "b_made", ""),
+                ("    Buffers made by others", "b_made_elsewhere", ""), ("    Buffers dropped elsewhere", "b_gone", ""), ("    KiB of new Buffers", "b_newKiB", ""))
+DRAW_SPLIT = (("  up to the descriptors", "d_bind", "%"), ("  state and commands", "d_cmds", "%"), ("  targets again: none before", "d_none", ""), ("  targets again: registers", "d_regs", ""),
+              ("  targets again: other slots", "d_slots", ""), ("  targets again: pictures", "d_images", ""), ("  targets again: submission", "d_tick", ""),
+              ("  targets again: clean-up", "d_gc", ""), ("  targets again: clear waits", "d_clear", ""), ("  targets again: switched off", "d_off", ""),
+              ("  color targets missed", "d_missed", ""), ("    of them in the last 8", "d_last8", ""), ("    of them, picture changed", "d_stale", ""))
 ROWS = (("first= (a first stage could take)", "first", "%"), ("wait= (all waits)", "wait", "%"), ("  of it: waiting for uploads", "upload", "%"),
         ("  of it: the graphics card", "card", "%"), ("  of it: the draw workers", "join", "%"), ("  of it: the frame cap", "cap", "%"),
         ("packets and registers", "regs", "%"), ("tests in front of the look-up", "tests", "%"), ("program look-up", "find", "%"),
-        ("start (stays with the caches)", "start", "%"), ("caches", "cache", "%"), *SPLIT, ("recording", "record", "%"), ("events", "events", "%"),
+        ("start (stays with the caches)", "start", "%"), ("caches", "cache", "%"), *SPLIT, *BUFFER_SPLIT, ("recording", "record", "%"), *DRAW_SPLIT, ("events", "events", "%"),
         ("handing draws to workers", "fork", "%"), ("thread's CPU time", "cpu", "%"), ("work without a core (at least)", "off", "%"),
         ("tables read a frame", "tables", ""), ("stops a frame", "stops", ""), ("  at register tables", "stops_regs", ""),
         ("  at vertex tables", "stops_vertex", ""), ("  at shader tables", "stops_shader", ""), ("hits: bytes in the queue", "hits_queue", ""),
@@ -237,7 +278,7 @@ def report(names, pcs):
     lines = ["%-34s" % "" + "".join("%14s" % n[-13:] for n in names)]
     lines.append("%-34s" % "lines of fights (where/stops/runs)" + "".join("%14s" % f"{p['lines']}/{p['stop_lines']}/{p['run_lines']}" for p in pcs))
     for text, key, unit in ROWS:
-        if (text, key, unit) in SPLIT and not any(p["split_lines"] for p in pcs):
+        if any((text, key, unit) in rows and not any(p[lines_of] for p in pcs) for rows, lines_of in ((SPLIT, "split_lines"), (BUFFER_SPLIT, "buffer_lines"), (DRAW_SPLIT, "draw_lines"))):
             continue
         lines.append("%-34s" % text + "".join("%14s" % ("?" if p[key] is None else f"{p[key]:.1f}{unit}") for p in pcs))
     lines.append("")

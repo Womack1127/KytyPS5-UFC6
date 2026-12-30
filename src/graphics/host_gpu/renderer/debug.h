@@ -306,6 +306,7 @@ struct DrawPhaseTimer {
 			case GraphicsBindings: return GtWhere::Targets;
 			case RenderTargets: return GtWhere::Pipelines;
 			case Records: return GtWhere::Record;
+			case Commit: return GtWhere::Commands;
 			default: return GtWhere::Kinds;
 		}
 	}

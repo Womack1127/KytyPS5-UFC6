@@ -59,6 +59,13 @@ struct DrawCase {
 	bool               targets_kept = false, pipeline_found = false;
 	bool               card_arguments = false; // An indirect draw.
 	bool               new_view = false, new_epoch = false;
+	// Where the small tables and memories do not serve (misses.h): behind the look-up of targets, in FindBuffers, in RebindBuffers, at the vertex buffers.
+	std::function<void()> targets, find, bind, vertices;
+	static void           Run(const std::function<void()>& missed) {
+        if (missed) {
+            missed();
+        }
+	}
 };
 
 // `work(kind)`: the engine works here, and it has to count as this kind. From behind the tests of a draw to its commands.
@@ -73,6 +80,7 @@ void Draw(DrawCase& draw, Work&& work) {
 	g_draw_phases.Mark(DrawPhaseTimer::PixelProgram);
 	g_draw_phases.Mark(DrawPhaseTimer::VertexProgram);
 	work(GtWhere::Targets); // PrepareDrawRenderState
+	DrawCase::Run(draw.targets);
 	g_draw_phases.Mark(DrawPhaseTimer::Targets);
 	work(GtWhere::Textures); // StageRecord
 	for (auto& stage: draw.stages) { // PrepareBindings
@@ -85,6 +93,7 @@ void Draw(DrawCase& draw, Work&& work) {
 	}
 	g_draw_phases.Mark(DrawPhaseTimer::StageBindings);
 	work(GtWhere::Buffers); // PrepareGraphicsBindings: FindBuffers
+	DrawCase::Run(draw.find);
 	if (draw.new_epoch) { // RenderContext::PrepareBda
 		const Part place(GtWhere::Addresses);
 		work(GtWhere::Addresses);
@@ -109,7 +118,9 @@ void Draw(DrawCase& draw, Work&& work) {
 		BuffersDone(stage.program, stage.from_small_cache);
 		work(GtWhere::Buffers); // The tables and constants of this draw.
 	}
+	DrawCase::Run(draw.bind);
 	work(GtWhere::Buffers); // AcquireVertexBuffers, PrepareIndexBuffer
+	DrawCase::Run(draw.vertices);
 	VertexDone(draw.vertex, draw.index);
 	work(GtWhere::Targets); // AcquireRenderTargets
 	TargetsDone(draw.state, draw.targets_kept);
@@ -121,7 +132,7 @@ void Draw(DrawCase& draw, Work&& work) {
 	g_draw_phases.Mark(DrawPhaseTimer::Records);
 	work(GtWhere::Record);
 	g_draw_phases.Mark(DrawPhaseTimer::Commit);
-	work(GtWhere::Record);
+	work(GtWhere::Commands);
 	g_draw_phases.Mark(DrawPhaseTimer::Record);
 }
 
@@ -155,7 +166,9 @@ void Step(Stage& stage, bool indirect, bool new_epoch, Work&& work, Pipeline&& p
 		work(GtWhere::Caches); // The pass that divides thread counts.
 	}
 	g_draw_phases.EndStep();
-	work(GtWhere::Record);
+	work(GtWhere::Record); // Its descriptors.
+	GtWhere::Mark(GtWhere::Commands);
+	work(GtWhere::Commands);
 }
 
 } // namespace Parts

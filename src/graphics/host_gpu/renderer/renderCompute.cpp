@@ -2557,6 +2557,13 @@ struct AsyncSlice {
 	}
 };
 
+// Whether something is to be done in front of a compute step's own commands: KYTY_DEBUG_CLOUD32's barrier, and the thread's place for
+// KYTY_GT_WHERE. (One test for both.)
+static bool StepWatched() noexcept {
+	static const bool watched = Cloud32Debug().barrier || GtWhere::On();
+	return watched;
+}
+
 bool RenderExecutor::DispatchDirect(uint64_t submit_id, CommandBuffer& buffer,
                                     uint32_t thread_group_x, uint32_t thread_group_y,
                                     uint32_t thread_group_z, uint32_t mode, bool may_defer,
@@ -3207,11 +3214,14 @@ bool RenderExecutor::DispatchDirect(uint64_t submit_id, CommandBuffer& buffer,
 			buffer.MarkChainFenced();
 		}
 	}
-	if (DebugFullBarriers() ||
-	    (Cloud32Debug().barrier && program.shader_hash == Cloud32DebugConfig::TargetShader))
-	    [[unlikely]] {
-		m_context.GetCommandScheduler().EndRendering();
-		RecordFullBarrier(vk_buffer);
+	const bool full_barriers = DebugFullBarriers();
+	if (full_barriers || StepWatched()) [[unlikely]] {
+		if (full_barriers ||
+		    (Cloud32Debug().barrier && program.shader_hash == Cloud32DebugConfig::TargetShader)) {
+			m_context.GetCommandScheduler().EndRendering();
+			RecordFullBarrier(vk_buffer);
+		}
+		GtWhere::Mark(GtWhere::Commands);
 	}
 	GpuZones::Mark(vk_buffer,
 	               DrainStats::t_async_compute ? DrainStats::Zone::GameDispatchAsync
@@ -3733,11 +3743,14 @@ bool RenderExecutor::DispatchIndirect(uint64_t submit_id, CommandBuffer& buffer,
 			t_tc_args_visible_buf = nullptr;
 		}
 	}
-	if (DebugFullBarriers() ||
-	    (Cloud32Debug().barrier && program.shader_hash == Cloud32DebugConfig::TargetShader))
-	    [[unlikely]] {
-		m_context.GetCommandScheduler().EndRendering();
-		RecordFullBarrier(vk_buffer);
+	const bool full_barriers = DebugFullBarriers();
+	if (full_barriers || StepWatched()) [[unlikely]] {
+		if (full_barriers ||
+		    (Cloud32Debug().barrier && program.shader_hash == Cloud32DebugConfig::TargetShader)) {
+			m_context.GetCommandScheduler().EndRendering();
+			RecordFullBarrier(vk_buffer);
+		}
+		GtWhere::Mark(GtWhere::Commands);
 	}
 	GpuZones::Mark(vk_buffer,
 	               DrainStats::t_async_compute ? DrainStats::Zone::GameDispatchAsync

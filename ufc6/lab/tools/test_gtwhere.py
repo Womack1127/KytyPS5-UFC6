@@ -22,6 +22,16 @@ def cache(total="41.2", targets="5.0", textures="9.1", views="0.9", buffers="17.
             f"buf={buf} vtx=3120 tex=5210/4822 rt=2301/1650 pso={pso}\n")
 
 
+def buffers(all="17.4", rng="0.4", miss="0.8", make="0.1", slow="3.4", written="2.0", vi="0.6", reasons="map=610 dead=2.0 back=40 new=178 void=0.0"):
+    return (f"gt-buffers: all={all} range={rng} miss={miss} make={make} slow={slow} written={written} vi={vi} | {reasons} maps=1.2 slows=790 vis=75 made=0.3/0.1 "
+            "gone=0.2 newKiB=120\n")
+
+
+def draw(record="8.1", bind="5.1", cmds="3.0", regs="130"):
+    return (f"gt-draw: record={record} bind={bind} cmds={cmds} | refused none=12 regs={regs} slots=4.0 images=10 tick=8.0 gc=0.1 clear=2.0 off=0.0 | "
+            "color missed=166 last8=120 stale=3.0\n")
+
+
 def stops(n="212", r=12.0, s="197", hits="190/2100", vertex="7600", looked="1.9"):
     return (f"gt-stops: stops={n} | regs=8901 stops={r} queue=12/340 card=3.0/77 | vertex={vertex} stops=3.1 queue=3.1/20 card=0.0/5.5 | "
             f"shader=52k stops={s} queue={hits} card=60/900 | writes=1640 by-address=1.2 looked={looked}\n")
@@ -139,6 +149,48 @@ class Lines(unittest.TestCase):
             p = one(where() + bad + stops())
             self.assertEqual((p["lines"], p["stop_lines"], p["broken"]), (1, 1, 1), bad)
         self.assertEqual(one(cache())["broken"], 1)  # Without its gt-where line.
+
+    def test_buffers_and_draw(self):
+        """All five lines of test version 7."""
+        p = one("[12:00] " + where() + "[12:00] " + cache() + "[12:00] " + buffers() + "[12:00] " + draw() + stops())
+        self.assertEqual((p["lines"], p["split_lines"], p["buffer_lines"], p["draw_lines"], p["stop_lines"], p["broken"]), (1, 1, 1, 1, 1, 0))
+        self.assertEqual([p[n] for n in g.BUFFER_FIELDS], [0.4, 0.8, 0.1, 3.4, 2.0, 0.6, 610, 2, 40, 178, 0, 1.2, 790, 75, 0.3, 0.1, 0.2, 120])
+        self.assertEqual([p[n] for n in g.DRAW_FIELDS], [5.1, 3.0, 12, 130, 4, 10, 8, 0.1, 2, 0, 166, 120, 3])
+        self.assertAlmostEqual(p["b_rest"], 17.4 - 7.3)
+        self.assertAlmostEqual(p["stops"], 212.0)
+        text = g.report(["a"], [p])
+        self.assertRegex(text, r"\n    misses: pushed out, back +40\.0\n")
+        self.assertRegex(text, r"\n    of them in the last 8 +120\.0\n")
+        for _, key, _ in g.ROWS:
+            self.assertIn(key, p)
+
+    def test_older_logs(self):
+        """Test version 6, and the first form of version 7 with gt-cache only: no rows of the new lines, nothing broken."""
+        for text in (where() + stops(), where() + cache() + stops()):
+            p = one(text * 3)
+            self.assertEqual((p["lines"], p["buffer_lines"], p["draw_lines"], p["broken"]), (3, 0, 0, 0))
+            self.assertNotIn("pushed out", g.report(["a"], [p]))
+            self.assertNotIn("last 8", g.report(["a"], [p]))
+        both = g.report(["old", "new"], [one(where() + stops()), one(where() + cache() + buffers() + draw() + stops())])
+        self.assertRegex(both, r"\n  up to the descriptors +\? +5\.1%\n")
+
+    def test_new_lines_find_their_own(self):
+        """Weighted as the others, each with its own gt-where line; a paste sorted by name; one that belongs to none."""
+        a, b = where(looks=10000) + cache() + buffers() + draw(), where(looks=30000) + cache() + buffers(slow="5.4") + draw(regs="10")
+        p = one(a + b)
+        self.assertAlmostEqual(p["b_slow"], (3.4 + 3 * 5.4) / 4)
+        self.assertAlmostEqual(p["d_regs"], (130 + 3 * 10) / 4)
+        q = one("".join(sorted((a + stops() + b + stops()).splitlines(True), key=lambda l: ("gt-where", "gt-stops", "gt-cache", "gt-buffers", "gt-draw").index(l.split(":")[0]))))
+        self.assertAlmostEqual(q["b_slow"], p["b_slow"])
+        self.assertEqual(q["broken"], 0)
+        self.assertEqual(one(where() + cache() + buffers(all="12.0") + draw(record="3.0", bind="2.0", cmds="1.0"))["broken"], 2)
+        self.assertEqual(one(where()[:80] + "\n" + cache() + buffers() + draw() + where() + cache() + buffers() + draw())["broken"], 4)
+
+    def test_broken_new_lines(self):
+        for bad in (buffers()[:-20] + "\n", buffers(slow="$(ls)"), buffers(slow="33.4"), buffers() * 2, draw()[:-9] + "\n", draw(bind="6.1"), draw() * 2, draw(regs="-1")):
+            keep = (buffers() if "gt-draw" in bad else "")
+            p = one(where() + cache() + keep + bad + stops())
+            self.assertEqual((p["lines"], p["stop_lines"], p["broken"]), (1, 1, 1), bad)
 
     def test_empty(self):
         p = one("nothing here\n")

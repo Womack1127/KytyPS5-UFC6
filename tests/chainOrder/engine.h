@@ -417,6 +417,7 @@ inline auto& Cloud32Debug() { return g_cloud32; }
 struct Cloud32DebugConfig {
 	static constexpr uint64_t TargetShader = 0;
 };
+inline bool StepWatched() { return false; } // (KYTY_GT_WHERE is off here.)
 inline bool DispatchBindingsEnabled() { return false; }
 template <class... T>
 inline void LogDispatchBindings(T&&...) {}

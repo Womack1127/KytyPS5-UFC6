@@ -145,7 +145,7 @@ struct Lookout {
 			}
 			// Alone in the file's buffer, so that they go out as one write. None without a frame: a frozen game's last lines are
 			// what the launcher's problem form shows, and a loading screen says nothing about fights.
-			const auto text = interval.Line() + interval.CacheLine() + stops.Line(g_gt_stops);
+			const auto text = interval.Line() + interval.CacheLine() + interval.BufferLine() + interval.DrawLine() + stops.Line(g_gt_stops);
 			if (interval.frames != 0) {
 				std::fflush(stdout);
 				std::fwrite(text.data(), 1, text.size(), stdout);

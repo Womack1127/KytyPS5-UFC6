@@ -3382,9 +3382,13 @@ void RenderExecutor::FindBuffers(PreparedBindings& prepared) {
 		// A base in no mapped range is bound as a null buffer (reads zero) instead of ending the
 		// emulator: the title in Pro mode, an indirect dispatch at the first LBVH build read a V# at
 		// 0x12ffff9964 (2026-10-30, one run in several).
+		const GtWhere::BufferPart place(address != 0 && requested_size != 0 ? GtWhere::BufferRange : GtWhere::Kinds); // KYTY_GT_WHERE
 		const bool unmapped = address != 0 && requested_size != 0 &&
 		                      Libs::LibKernel::Memory::MappedRangeSize(address, requested_size) == 0;
 		if (unmapped) {
+			if (place.On()) [[unlikely]] {
+				GtWhere::Add(GtWhere::MissVoid, 1u);
+			}
 			static std::atomic<uint32_t> reports {0};
 			if (reports.fetch_add(1, std::memory_order_relaxed) < 8) {
 				std::printf("FindBuffers: buffer slot %u V# base 0x%012" PRIx64 " size 0x%" PRIx64
@@ -3397,6 +3401,24 @@ void RenderExecutor::FindBuffers(PreparedBindings& prepared) {
 			source = {};
 		} else {
 			const auto size = Libs::LibKernel::Memory::ClampRangeSize(address, requested_size);
+			if (place.To(GtWhere::BufferMiss) && cross_v2) [[unlikely]] {
+				// Why the table did not have it, before the new entry takes a place.
+				const auto& e0   = m_cross_buffer_cache_v2[v2_set * 2u];
+				const auto& e1   = m_cross_buffer_cache_v2[v2_set * 2u + 1u];
+				const auto  same = [&](const CrossBufferCacheEntry& e) { return e.id && e.address == address && e.requested_size == requested_size; };
+				const auto  now  = [&](const CrossBufferCacheEntry& e) { return e.id && e.map_generation == map_generation; };
+				if ((same(e0) && now(e0)) || (same(e1) && now(e1))) {
+					GtWhere::Add(GtWhere::MissDead, 1u);
+				} else if (same(e0) || same(e1)) {
+					GtWhere::Add(GtWhere::MissMap, 1u);
+				} else {
+					const auto why = GtWhere::g_lost.Take(address, requested_size, map_generation);
+					GtWhere::Add(why == GtWhere::Lost::Pushed  ? GtWhere::MissBack
+					             : why == GtWhere::Lost::Stale ? GtWhere::MissMap
+					                                           : GtWhere::MissNew, 1u);
+				}
+				GtWhere::SeesMap(map_generation);
+			}
 			NoteComputeBufferVsharp(cache, program, i, descriptor, address, size);
 			const auto id   = i < previous_count && source.id ? source.id : BufferId {};
 			source          = {address, size,
@@ -3417,6 +3439,9 @@ void RenderExecutor::FindBuffers(PreparedBindings& prepared) {
 				m_cross_v2_lru[v2_set] = static_cast<uint8_t>(victim ^ 1u);
 				const size_t idx     = base + victim;
 				auto&        entry   = m_cross_buffer_cache_v2[idx];
+				if (place.On() && entry.id && (entry.address != address || entry.requested_size != requested_size)) [[unlikely]] {
+					GtWhere::g_lost.Note(entry.address, entry.requested_size, entry.map_generation);
+				}
 				entry                = {};
 				entry.address        = address;
 				entry.requested_size = requested_size;
@@ -3475,6 +3500,21 @@ static bool CrossFmtRangeEnabled() noexcept {
 	}();
 	return enabled;
 }
+
+// KYTY_GT_WHERE, around the binding of a buffer that the quick test did not serve: the shader writes it, or its entry in the table is still
+// empty (that is why it was not served). Else, as where the game has written the bytes since, nothing.
+class SlowBindPlace final {
+public:
+	SlowBindPlace(bool written, bool empty_entry) noexcept
+	    : m_place(written ? GtWhere::BufferWritten : empty_entry ? GtWhere::BufferSlow : GtWhere::Kinds) {
+		if (m_place.On() && !written) [[unlikely]] {
+			GtWhere::Add(GtWhere::SlowBinds, 1u);
+		}
+	}
+
+private:
+	const GtWhere::BufferPart m_place;
+};
 
 void RenderExecutor::RebindBuffers(PreparedBindings& prepared) {
 	KYTY_PROFILER_FUNCTION();
@@ -3652,8 +3692,10 @@ void RenderExecutor::RebindBuffers(PreparedBindings& prepared) {
 			}
 			uint32_t          slow_offset  = 0;
 			vk::DeviceAddress slow_address = 0;
-			const auto        slow_info    = NativeStorageBuffer(m_context, source, runtime_resource,
-			                                                     slow_offset, &slow_address);
+			const auto        slow_info    = [&] {
+				const SlowBindPlace place(resource.written, centry != nullptr && !centry->rebind_valid);
+				return NativeStorageBuffer(m_context, source, runtime_resource, slow_offset, &slow_address);
+			}();
 			buf_set = cache.BufferSetGeneration();
 			if (cross_hit) {
 				if (slow_info.buffer != info.buffer || slow_info.offset != info.offset ||
@@ -3798,7 +3840,8 @@ void RenderExecutor::RebindBuffers(PreparedBindings& prepared) {
 		TextureCache::TrackWrite  track_write {};
 		TextureCache::TrackWrite* track =
 		    layout.track && resource.written ? &track_write : nullptr;
-		if (resource.descriptor_format == ShaderRecompiler::IR::GenericBufferFormat) {
+		if (const SlowBindPlace place(resource.written, centry != nullptr && !centry->rebind_valid);
+		    resource.descriptor_format == ShaderRecompiler::IR::GenericBufferFormat) {
 			// The element size the binding offset may follow is this dispatch's format.
 			auto runtime_resource              = resource;
 			runtime_resource.descriptor_format = RuntimeBufferFormat(snapshot, i);

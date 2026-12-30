@@ -48,6 +48,7 @@
 #include <fmt/format.h>
 #include <memory>
 #include <string>
+#include <utility>
 #include <vector>
 #include <vulkan/vk_platform.h>
 
@@ -505,6 +506,30 @@ static const char* LatestReadyExtension(vk::PhysicalDevice                      
 		}
 	}
 	return nullptr;
+}
+
+// What the card offers for buffers without memory behind every part of them, for the log: nothing is turned on. "sparse": such buffers, and with
+// parts left empty; "spq": whether the engine's own queue can put memory there; "spspace": how much address space they may take in all.
+static std::string MemRoutesLine(const GraphicContext& graphics) {
+	vk::PhysicalDeviceFeatures features {};
+	graphics.physical_device.getFeatures(&features);
+	uint32_t count = 0;
+	graphics.physical_device.getQueueFamilyProperties(&count, nullptr);
+	std::vector<vk::QueueFamilyProperties> families(count);
+	graphics.physical_device.getQueueFamilyProperties(&count, families.data());
+	const bool own_queue = graphics.queue_family < std::min<size_t>(count, families.size()) &&
+	                       static_cast<bool>(families[graphics.queue_family].queueFlags & vk::QueueFlagBits::eSparseBinding);
+	return fmt::format("memroutes: v=1 sparse={}/{} spq={} spspace={}MiB\n", features.sparseBinding == VK_TRUE ? 1 : 0,
+	                   features.sparseResidencyBuffer == VK_TRUE ? 1 : 0, own_queue ? 1 : 0,
+	                   uint64_t {graphics.physical_device_properties.limits.sparseAddressSpaceSize} >> 20u);
+}
+static void PrintMemRoutes(const GraphicContext& graphics) {
+	static bool printed = false;
+	if (std::exchange(printed, true)) {
+		return;
+	}
+	std::printf("%s", MemRoutesLine(graphics).c_str());
+	std::fflush(stdout);
 }
 
 static vk::Device VulkanCreateDevice(GraphicContext& graphics, vk::SurfaceKHR surface,
@@ -2058,7 +2083,7 @@ void WindowContext::CreateVulkan() {
 			    return graphic_ctx.physical_device.enumerateDeviceExtensionProperties(
 			        nullptr, count, values);
 		    });
-
+		PrintMemRoutes(graphic_ctx);
 		const size_t dlss_first = device_extensions.size();
 		Dlss::AppendExtensions(device_extensions, available_extensions, true);
 		dlss_device_extensions.assign(device_extensions.begin() + static_cast<ptrdiff_t>(dlss_first),

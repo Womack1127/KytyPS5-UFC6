@@ -399,7 +399,7 @@ void RenderExecutor::DrawIndex(uint64_t, CommandBuffer& buffer, const DrawIndexA
 		} else {
 			DrawLines::DrawMarks();
 		}
-		At(g_expect_places ? GtWhere::Record : GtWhere::Events, "a draw that is recorded is in another place");
+		At(g_expect_places ? GtWhere::Commands : GtWhere::Events, "a draw that is recorded is in another place");
 		DrawLines::g_draw_phases.End(1);
 		// (A worker that has not begun at the join is sent home, and with it what this test is about.)
 		while (t_fork_quiesce != nullptr && !g_running->m_window.quiesced && scheduler.begun.load(std::memory_order_acquire) < scheduler.posted) {
@@ -1145,7 +1145,7 @@ void TestLine() {
 // lock and allocate nothing, and KYTY_DEBUG_DRAW_REPEAT's counter (a lock, hash sets) stays out.
 void TestDrawPath() {
 	Same(static_cast<uint64_t>(DrawLines::Asks), 3, "renderDraw.cpp asks DrawTestsWatched in another place, too: add it to gtWhere/cut.cmake");
-	Check(DrawLines::Marks > 20 && DrawLines::StepMarks == 7, "too few marks were cut out", DrawLines::Marks, 20);
+	Check(DrawLines::Marks > 20 && DrawLines::StepMarks == 9, "too few marks were cut out", DrawLines::Marks, 20);
 	for (uint32_t opcode = 0; opcode < 256; opcode++) {
 		Check((GtPlaces[opcode] == GtDraw) == IsDrawOpcode(opcode), "GtPlaces does not know a draw's packet, or takes another for one", opcode);
 	}

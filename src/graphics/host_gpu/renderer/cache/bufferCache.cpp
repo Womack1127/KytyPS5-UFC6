@@ -498,6 +498,9 @@ void BufferCache::DeleteBuffer(BufferId id) {
 	if (IsBufferInvalid(id)) {
 		return;
 	}
+	if (GtWhere::t_on && GtWhere::g_place.kind.load(std::memory_order_relaxed) != GtWhere::BufferMake) [[unlikely]] { // (Else: make= has it.)
+		GtWhere::Add(GtWhere::Gone, 1u);
+	}
 	{
 		const auto& buffer = m_slot_buffers[id];
 		InvalidateUploadShadow(buffer.CpuAddress(), buffer.Size());
@@ -2130,6 +2133,7 @@ void BufferCache::JoinOverlap(BufferId new_id, BufferId overlap_id, bool accumul
 
 BufferId BufferCache::CreateBuffer(uint64_t vaddr, uint64_t size) {
 	ForkGuard("buffer create");
+	const GtWhere::BufferPart place(GtWhere::BufferMake); // KYTY_GT_WHERE
 	EXIT_IF(m_scheduler.Current().IsInvalid());
 	const auto end = Common::AlignUp(vaddr + size, CACHING_PAGESIZE);
 	vaddr = Common::AlignDown(vaddr, CACHING_PAGESIZE);
@@ -2149,6 +2153,14 @@ BufferId BufferCache::CreateBuffer(uint64_t vaddr, uint64_t size) {
 		return NULL_BUFFER_ID;
 	}
 	g_allocation_counters.game_buffers_created.fetch_add(1, std::memory_order_relaxed);
+	if (GtWhere::t_on) [[unlikely]] {
+		uint64_t fresh = overlap.end - overlap.begin; // What no buffer had before.
+		for (auto it = overlap.first; it != overlap.last; ++it) {
+			fresh -= std::min(fresh, m_slot_buffers[it->second].Size());
+		}
+		GtWhere::Add(place.On() ? GtWhere::MadeInside : GtWhere::MadeOutside, 1u);
+		GtWhere::Add(GtWhere::NewKiB, fresh / 1024u);
+	}
 
 	const auto id = m_slot_buffers.insert(
 	    m_graphics, m_scheduler, MemoryUsage::DeviceLocal, overlap.begin,
@@ -4391,6 +4403,7 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainBuffer(uint64_t vaddr, uint64_t 
 		}
 	}
 	if (allow_stream && m_memory_tracker.IsRegionOnlyCpuModified(vaddr, size)) {
+		const GtWhere::BufferPart place(GtWhere::Buffers); // KYTY_GT_WHERE: a copy is no part of the way to it.
 		const auto alignment = std::max<uint64_t>(
 		    m_graphics.physical_device_properties.limits.minUniformBufferOffsetAlignment, 1);
 		DrawPhaseTimer::ProbeScope probe(g_draw_phases, DrawPhaseTimer::StreamCopy);
@@ -4447,7 +4460,10 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainBuffer(uint64_t vaddr, uint64_t 
 		}
 	}
 	if (!cpu_clean && !(gpu_write_ready && gpu_mark_skip && !gpu_mark_verify)) {
-		(void)SynchronizeBuffer(buffer, vaddr, size, is_written, is_texel_buffer);
+		{
+			const GtWhere::BufferPart place(GtWhere::Buffers); // KYTY_GT_WHERE: the same.
+			(void)SynchronizeBuffer(buffer, vaddr, size, is_written, is_texel_buffer);
+		}
 		stats_scope.path = m_last_sync_uploaded ? ObtainStats::SyncUpload : ObtainStats::SyncNone;
 		if (gpu_write_ready && gpu_mark_verify && m_last_sync_uploaded) [[unlikely]] {
 			g_gpu_mark_skip_verify.ReportDiff(vaddr, size, "sync-uploaded", 0);

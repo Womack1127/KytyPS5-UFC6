@@ -1826,6 +1826,10 @@ static void AcquireVertexBuffers(CommandBuffer& buffer, const ShaderVertexInputI
 				}
 			}
 		}
+		const GtWhere::BufferPart place_of_miss(GtWhere::BufferVertex); // KYTY_GT_WHERE
+		if (place_of_miss.On()) [[unlikely]] {
+			GtWhere::Add(GtWhere::VertexMisses, 1u);
+		}
 		// PPSA20298
 		const auto size = Libs::LibKernel::Memory::ClampRangeSize(range.base_address, req);
 		range.acquired_end = range.base_address + size;
@@ -2194,11 +2198,15 @@ static void NoteChainOutcome(uint32_t reason) {
 
 bool RenderExecutor::TakeDrawChain(uint32_t slice_offset, uint32_t mrt_mask, uint64_t cx_hash,
                                    DrawRenderState& state) {
-	auto&      chain = m_draw_chain;
-	const bool stats = g_draw_phases.Active() && ChainStatsEnabled();
+	auto&      chain  = m_draw_chain;
 	const auto refuse = [&](uint32_t reason) {
-		if (stats) [[unlikely]] {
-			NoteChainOutcome(reason);
+		if (g_draw_phases.Marking()) [[unlikely]] {
+			if (g_draw_phases.Placing()) { // KYTY_GT_WHERE
+				GtWhere::Add(static_cast<GtWhere::Counter>(GtWhere::RefusedNone + reason - 1u), 1u);
+			}
+			if (g_draw_phases.Active() && ChainStatsEnabled()) {
+				NoteChainOutcome(reason);
+			}
 		}
 		return false;
 	};
@@ -2232,7 +2240,7 @@ bool RenderExecutor::TakeDrawChain(uint32_t slice_offset, uint32_t mrt_mask, uin
 	    !cache.IsColorClearCurrent(chain.depth.image_id, chain.depth.desc, chain.depth_base_layer)) {
 		return refuse(7);
 	}
-	if (stats) [[unlikely]] {
+	if (g_draw_phases.Active() && ChainStatsEnabled()) [[unlikely]] {
 		NoteChainOutcome(by_hash ? 9 : 0);
 	}
 	for (uint32_t i = 0; i < chain.color_count; i++) {
@@ -4450,6 +4458,10 @@ static PreparedIndexBuffer PrepareIndexBuffer(CommandBuffer&               buffe
 			prepared.buffer = entry.handle;
 			prepared.offset = entry.offset;
 		} else {
+			const GtWhere::BufferPart place(GtWhere::BufferVertex); // KYTY_GT_WHERE
+			if (place.On()) [[unlikely]] {
+				GtWhere::Add(GtWhere::VertexMisses, 1u);
+			}
 			const auto id                   = cache.FindBuffer(source.address, source.size);
 			const auto [buffer_ptr, offset] = cache.ObtainBuffer(source.address, source.size, false, false, id);
 			prepared.buffer                 = buffer_ptr->Handle();

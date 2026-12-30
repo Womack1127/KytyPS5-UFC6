@@ -3,7 +3,7 @@
 
 # cmake -DSOURCE=<src folder> -DOUT=<folder> -P cut.cmake
 # Cuts what gt_where_tests and gt_stops_tests run of the engine out of its own files, as they are in this build:
-# gt_stops_cut.inc, gt_where_cut.inc, gt_draw_lines_cut.inc and gt_parts_cut.inc in OUT. A part that is not where it was leaves an #error there: these tests stop, and
+# gt_stops_cut.inc, gt_where_cut.inc, gt_draw_lines_cut.inc, gt_parts_cut.inc and gt_misses_cut.inc in OUT. A part that is not where it was leaves an #error there: these tests stop, and
 # nothing else (they are no part of a normal build). In the parts for gt_where_tests what lets time pass (a pause, a yield, a
 # clock) is given to the test's clock.
 function(cut out file from to)
@@ -145,6 +145,37 @@ static void VertexDone(const VertexBindings& vertex_bindings, const IndexBinding
 static void TargetsDone(const State& state, bool m_draw_chain_taken) {\n${part_targets}}\n\
 static void PipelineDone(bool gpu_args, bool mesh_active, bool short_key) {\n${part_pipeline}}\n\
 static void TemplateFound() {\n${part_template}}\nstatic void MemoImagesDone() {\n${part_memo}}\n")
+# What the lines behind gt-cache count where a small table or memory did not serve: misses.h has what stands around these lines.
+set(buffers ${renderer}/cache/bufferCache.cpp)
+cut(miss_create ${buffers} "BufferId BufferCache::CreateBuffer(uint64_t vaddr, uint64_t size) {" "static uint64_t ReleaseUnboundTicks() {")
+cut(miss_drop ${buffers} "	ForkGuard(\"buffer delete\");" "	{
+		const auto& buffer = m_slot_buffers[id];")
+cut(miss_set ${descriptors} "static size_t CrossBufferCacheSlot(uint64_t address, uint64_t size) noexcept {" "struct CrossBufferCacheStats {")
+cut(miss_find ${descriptors} "		size_t v2_set = 0;
+		if (cross_v2 && address != 0 && requested_size != 0) {" "		if (keep) {
+			// After FindBuffer, which may have registered a buffer.")
+cut(miss_bind ${descriptors} "class SlowBindPlace final {" "void RenderExecutor::RebindBuffers(")
+cut(miss_vertex ${renderer}/renderDraw.cpp "		const GtWhere::BufferPart place_of_miss(GtWhere::BufferVertex);" "		// PPSA20298")
+cut(miss_index ${renderer}/renderDraw.cpp "			const GtWhere::BufferPart place(GtWhere::BufferVertex);" "			const auto id                   = cache.FindBuffer(source.address, source.size);")
+cut(chain_record ${renderer}/renderDraw.cpp "void RenderExecutor::RecordDrawChain(" "// The chain's targets for a draw after it:")
+cut(chain_take ${renderer}/renderDraw.cpp "bool RenderExecutor::TakeDrawChain(" "// KYTY_DRAW_MEMO=1: indexed draws repeat")
+cut(slot_keys ${renderer}/colorRenderTarget.cpp "// KYTY_GT_WHERE: what each slot's targets were made from" "// NOLINTNEXTLINE(readability-function-cognitive-complexity)")
+cut(slot_asks ${renderer}/colorRenderTarget.cpp "	const auto& hw = buffer.GetRegisters();" "	const auto samples = render_sample_count(")
+cut(slot_keeps ${renderer}/colorRenderTarget.cpp "	r.export_mapping = target_format.export_mapping;" "} // namespace Libs::Graphics")
+file(WRITE "${OUT}/gt_misses_cut.inc" "// Made by tests/gtWhere/cut.cmake from the engine's files.\n#if defined(GT_MISSES_STORE)\n${miss_create}\
+void BufferCache::DeleteBuffer(BufferId id) {\n${miss_drop}	m_buffers.erase(m_slot_buffers[id].address);\n	m_slot_buffers.all.erase(id.index);\n	set++;\n}\n\
+#elif defined(GT_MISSES_FIND)\n${miss_set}${miss_bind}size_t BufferTable::SetOf(uint64_t address, uint64_t size) { return CrossBufferCacheV2Set(address, size, CrossBufferCacheV2Sets - 1u); }\n\
+struct Stats {\n	uint64_t find_total = 0, find_hits = 0;\n};\nstatic Stats g_cross_buffer_cache_stats;\nstatic void ReportCrossBufferCacheDiff(const char*, uint64_t, uint64_t) {}\n\
+template <class... T>\nstatic void NoteComputeBufferVsharp(T&&...) {}\n\
+struct BufferSource {\n	uint64_t address = 0, size = 0;\n	BufferId id;\n	uint32_t cross_index = 0;\n	int descriptor = 0;\n};\n\
+void BufferTable::Find(uint64_t address, uint64_t requested_size) {\n	const bool cross_v2 = g_yes, cross = false, cross_verify = false, vsharp_repeat = false;\n\
+	const int program = 0, descriptor = 0, value = 0;\n	const size_t previous_count = 0;\n	auto buf_set = cache.BufferSetGeneration();\n	BufferSource source;\n\
+	for (uint32_t i = 0; i < 1; i++) {\n${miss_find}	}\n}\n\
+template <class F>\nstatic void VertexRangeMissed(F&& work) {\n${miss_vertex}	work();\n}\ntemplate <class F>\nstatic void IndexRangeMissed(F&& work) {\n${miss_index}	work();\n}\n\
+#elif defined(GT_MISSES_TARGETS)\n${chain_record}${chain_take}${slot_keys}\
+void RenderExecutor::ResolveRenderColorTarget(const Commands& buffer, RenderColorInfo& r, uint32_t render_target_slice_offset, uint32_t rt_slot, bool ignore_target_mask, bool exact_format) {\n${slot_asks}\
+	auto& texture_cache = m_context.GetTextureCache();\n	r.desc.info.data = {rt.base.addr, 64};\n	uint64_t generation = 0;\n	const uint32_t metadata_base_layer = 0;\n\
+	const struct {\n		int export_mapping = 0;\n	} target_format;\n	r.image_id = texture_cache.FindImage(r.desc, &generation);\n${slot_keeps}#endif\n")
 # (Each new place in renderDraw.cpp that asks for the switch has to come here, too.)
 times(asks ${renderer}/renderDraw.cpp "DrawTestsWatched()")
 file(WRITE "${OUT}/gt_draw_lines_cut.inc" "// Made by tests/gtWhere/cut.cmake from the engine's files.\n${phases}\n${asked}${ended}\n}\n#include \"../gtWhere/parts.h\"\n${watched}${noted}\
@@ -191,10 +222,12 @@ in_order(locks ${renderer}/pipeline/pipelineCache.cpp "PipelineCache::GetGraphic
 	"PipelineCache::GetComputeProgram(" "PrepareProgram(regs, sh, input_info)" "GtWhere::LockGuard lock(m_mutex)" "m_program_cache->Get(params")
 in_order(direct ${renderer}/renderCompute.cpp "bool RenderExecutor::DispatchDirect(" "LockGuard lock(" "GtWhere::Mark(GtWhere::LookUp)"
 	"GetComputeProgram(" "g_draw_phases.BeginStep()" "TryConsumeComputeMetaClear(" "GetComputePipeline(" "PrepareBindings(" "FindBuffers(" "PrepareBda()"
-	"RebindImages(" "RebindBuffers(" "g_draw_phases.EndStep()" "CommitBindings(" "vk_buffer.dispatch(")
+	"RebindImages(" "RebindBuffers(" "g_draw_phases.EndStep()" "CommitBindings(" "ShaderWriteHazardBarrier(vk_buffer" "StepWatched()"
+	"GtWhere::Mark(GtWhere::Commands)" "vk_buffer.bindPipeline(" "vk_buffer.dispatch(")
 in_order(indirect ${renderer}/renderCompute.cpp "bool RenderExecutor::DispatchIndirect(" "LockGuard lock " "GtWhere::Mark(GtWhere::LookUp)"
 	"GetComputeProgram(" "g_draw_phases.BeginStep()" "GetComputePipeline(" "PrepareBindings(" "FindBuffers(" "PrepareBda()" "RebindImages(" "RebindBuffers("
-	"GtWhere::Mark(GtWhere::Caches)" "m_dispatch_groups->Record(" "g_draw_phases.EndStep()" "CommitBindings(")
+	"GtWhere::Mark(GtWhere::Caches)" "m_dispatch_groups->Record(" "g_draw_phases.EndStep()" "g_deferred_tc_batch.items.emplace_back(" "return true;" "CommitBindings(" "ShaderWriteHazardBarrier(vk_buffer"
+	"StepWatched()" "GtWhere::Mark(GtWhere::Commands)" "vk_buffer.bindPipeline(" "vk_buffer.dispatchIndirect(")
 # The parts of the caches' work.
 in_order(targets ${renderer}/renderDraw.cpp "bool RenderExecutor::PrepareDrawRenderState(" "RefreshShaders(buffer, draw" "ResolveRenderColorTarget(" "ResolveRenderDepthTarget("
 	"TakeDrawChain(" "m_draw_chain_taken = true;" "resolve_targets(state)" "g_draw_phases.Mark(DrawPhaseTimer::Targets);")
@@ -208,7 +241,17 @@ in_order(prepared ${renderer}/renderDraw.cpp "void RenderExecutor::ExecutePrepar
 	"g_draw_phases.Mark(DrawPhaseTimer::StageBindings)" "PrepareGraphicsBindings(" "AcquireVertexBuffers(" "PrepareIndexBuffer("
 	"g_draw_phases.Mark(DrawPhaseTimer::GraphicsBindings, GtWhere::Targets)" "AcquireRenderTargets(" "g_draw_phases.Mark(DrawPhaseTimer::RenderTargets, GtWhere::Pipelines)"
 	"GetGraphicsPipeline(" "EmitPipelineChainKey(" "lookup_pipeline()" "g_draw_phases.Mark(DrawPhaseTimer::Pipeline, " "GetDrawRecordBuffer()"
-	"g_draw_phases.Mark(DrawPhaseTimer::Records)" "CommitBindings(")
+	"g_draw_phases.Mark(DrawPhaseTimer::Records)" "ReadsPendingWrites(" "CommitVertexBuffers(" "CommitBindings(" "CommitIndexBuffer("
+	"g_draw_phases.Mark(DrawPhaseTimer::Commit)" "SetGraphicsDynamicParams(" "buffer.BeginRendering(rendering)" "vk_buffer.bindPipeline(" "EmitDrawPrimitives(ucfg")
+# What the third line's parts stand around.
+in_order(copies ${buffers} "BufferCache::ObtainBuffer(uint64_t vaddr" "copy.stream == &ActiveStream()" "GtWhere::BufferPart place(GtWhere::Buffers)" "std::memcpy(mapped" "FindBuffer(vaddr, size)"
+	"GtWhere::BufferPart place(GtWhere::Buffers)" "SynchronizeBuffer(buffer, vaddr")
+in_order(binds ${descriptors} "void RenderExecutor::RebindBuffers(" "take_tight(resource, source, i)" "if (!cross_hit || cross_verify) {" "const SlowBindPlace place(resource.written, centry != nullptr && !centry->rebind_valid)"
+	"return NativeStorageBuffer(" "take_tight(resource, source, i)" "const SlowBindPlace place(resource.written, centry != nullptr && !centry->rebind_valid)" "NativeStorageBuffer(" "NativeStorageBuffer(" "buf_set = cache")
+in_order(vertices ${renderer}/renderDraw.cpp "if (hit) {" "merged_handles[i]   = entry.handle;" "continue;" "place_of_miss(GtWhere::BufferVertex)" "ClampRangeSize(" "cache.ObtainBuffer(" "PrepareIndexBuffer(CommandBuffer&"
+	"if (hit) {" "} else {" "GtWhere::BufferPart place(GtWhere::BufferVertex)" "cache.FindBuffer(source.address" "cache.ObtainBuffer(source.address")
+in_order(colors ${renderer}/colorRenderTarget.cpp "void RenderExecutor::ResolveRenderColorTarget(" "RefindImage(" "return;" "rt.base.addr == 0 || mask == 0" "return;" "g_draw_phases.Placing()" ".Missed(" "render_sample_count("
+	"texture_cache.FindImage(" "if (generation != 0) {" "g_draw_phases.Placing()" ".Note(")
 in_order(bindless ${descriptors} "void RenderExecutor::PrepareBindlessHeaps(" "!table.Enabled()" "return;" "GtWhere::Part place(GtWhere::Textures)" "PrepareBindlessSamplers(runtime")
 in_order(addresses ${renderer}/renderContext.cpp "void RenderContext::PrepareBda() {" "if (epoch == m_bda_synced_epoch" "return;" "GtWhere::Part place(GtWhere::Addresses)"
 	"SynchronizeBdaSelective(")
@@ -229,8 +272,8 @@ foreach(source ${sources})
 		continue()
 	endif()
 	file(READ "${SOURCE}/${source}" all)
-	string(REGEX MATCHALL "GtWhere::(Mark|Set|Scope|Part|LockGuard|RenderLockTaken|On|t_on|g_place)[^A-Za-z_]|g_draw_phases\\.(Place|Mark|MarkThrough|Begin|End|BeginStep|EndStep|StopPlacing)\\(" places "${all}")
-	string(REGEX MATCHALL "GtWhere::(Add|g_counts)[^A-Za-z_]" counts "${all}")
+	string(REGEX MATCHALL "GtWhere::(Mark|Set|Scope|Part|BufferPart|LockGuard|RenderLockTaken|On|t_on|g_place)[^A-Za-z_]|g_draw_phases\\.(Place|Mark|MarkThrough|Begin|End|BeginStep|EndStep|StopPlacing)\\(|[^A-Za-z_]place[a-z_]*\\.To\\(|SlowBindPlace place" places "${all}")
+	string(REGEX MATCHALL "GtWhere::(Add|SeesMap|g_counts)[^A-Za-z_]|g_lost\\.(Take|Note)|\\.(Missed|Note)\\({rt" counts "${all}")
 	list(LENGTH places places)
 	list(LENGTH counts counts)
 	if(NOT places EQUAL 0 OR NOT counts EQUAL 0)
@@ -239,9 +282,10 @@ foreach(source ${sources})
 endforeach()
 file(WRITE "${OUT}/gt_where_cut.inc" "// Made by tests/gtWhere/cut.cmake from the engine's files.\n#if defined(GT_WHERE_STREAM)\n${stream}${drain}#elif defined(GT_WHERE_JOIN)\n${join}\
 #elif defined(GT_WHERE_COMPUTE)\n${compute}#elif defined(GT_WHERE_FAST)\n${fast}#elif defined(GT_WHERE_SHORT_KEY)\n${short_key}#else\n${wanted}${finish}${semaphore}${cap}${flip}${library}\
-constexpr std::array<std::pair<const char*, bool>, 16> InOrder {{{\"DrawIndex\", ${indexed}}, {\"DrawAuto\", ${automatic}}, {\"RefreshShaders\", ${programs}},
+constexpr std::array<std::pair<const char*, bool>, 20> InOrder {{{\"DrawIndex\", ${indexed}}, {\"DrawAuto\", ${automatic}}, {\"RefreshShaders\", ${programs}},
 	{\"the program cache's lock\", ${locks}}, {\"DispatchDirect\", ${direct}}, {\"DispatchIndirect\", ${indirect}}, {\"the present thread's locks\", ${presenter}}, {\"ThreadRun\", ${thread}},
 	{\"PrepareDrawRenderState\", ${targets}}, {\"what draws and compute steps share\", ${stage}}, {\"ExecutePreparedDraw\", ${prepared}},
-	{\"PrepareBindlessHeaps\", ${bindless}}, {\"PrepareBda\", ${addresses}}, {\"FindView\", ${views}}, {\"compute pipelines\", ${builds}}, {\"the packet loop\", ${leave}}}};
+	{\"PrepareBindlessHeaps\", ${bindless}}, {\"PrepareBda\", ${addresses}}, {\"FindView\", ${views}}, {\"compute pipelines\", ${builds}}, {\"the packet loop\", ${leave}},
+	{\"ObtainBuffer\", ${copies}}, {\"RebindBuffers\", ${binds}}, {\"vertex and index ranges\", ${vertices}}, {\"ResolveRenderColorTarget\", ${colors}}}};
 constexpr Use Uses[] = {\n${uses}};
 #endif\n")
