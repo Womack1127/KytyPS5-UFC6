@@ -4071,7 +4071,7 @@ static int ReportScreenTest(void)
 }
 
 /* Speed-ups in testing: 9280 = the row in Settings is there when it must not be, does something else than it says, or can be pressed without the
-   reports; 9282 = the question "Was the picture wrong?" is there when it must not be, moves or covers something of the page, or its button does something else than it says; 9281 = after a bad end a setting of the player's comes before the speed-up, or a launcher that only looks (--readonly, --demo, --script)
+   reports; 9282 = the question "Was the picture wrong?" is there when it must not be, moves or covers something of the page, or its button does something else than it says, or another button loses the second of two quick clicks; 9281 = after a bad end a setting of the player's comes before the speed-up, or a launcher that only looks (--readonly, --demo, --script)
    decides something about it. */
 static int SeenAt(const wchar_t *what) { for (int i = 0; i < g_nseen; i++) if (g_seen[i].text && wcsstr(g_seen[i].text, what)) return i; return -1; }
 static int TryRowPress(void)                                             /* presses the row; returns how many there are */
@@ -4129,7 +4129,7 @@ static int TryScreenTest(void)
         if (bad) return 9282;
     }
     for (int k = 0; k < 4; k++) {                                        /* pressed after a normal game; --readonly; the game crashed; a game runs */
-        TourPage(49, &over); LaunchAutoReportTest(g_tourAuto = 6); lstrcpynW(g_sess.logFile, L"test", MAX_PATH); g_sess.exitKnown = 1; g_sess.exitCode = k == 2 ? 5 : 0; g_sess.tryLook = 0;
+        TourPage(49, &over); LaunchAutoReportTest(g_tourAuto = k == 2 ? 6 : 8); lstrcpynW(g_sess.logFile, L"test", MAX_PATH); g_sess.exitKnown = 1; g_sess.exitCode = k == 2 ? 5 : 0; g_sess.tryLook = 0;
         g_demo = 0; TryEnded(); if (g_sess.tryLook != (k != 2)) return 9282;
         g_demo = 1; g_ro = k == 1; g_s.game = k == 3 ? G_CONNECTED : G_NONE; TourDraw(S(960)); g_demo = 0;
         int hot = -1; for (int i = 0; i < g_nhot; i++) if (g_hot[i].kind == H_LOOK) hot = i;
@@ -4147,8 +4147,16 @@ static int TryScreenTest(void)
         g_ro = 0; LaunchTryEnded(&g_sess); if (g_sess.tryLook != (k == 0 ? 2 : k == 2 ? 0 : 1)) return 9282;      /* as it is stored */
         g_demo = 1;
     }
-    TourStart();
-    return 0;
+    /* only there: an ordinary button takes two quick clicks as two */
+    TourPage(23, &over); TourDraw(S(960));
+    for (int i = 0; i < g_nhot; i++) if (g_hot[i].kind == H_ADV_TOGGLE) {
+        const LPARAM at = MAKELPARAM((g_hot[i].r.left + g_hot[i].r.right) / 2, (g_hot[i].r.top + g_hot[i].r.bottom) / 2);
+        Proc(NULL, WM_LBUTTONDOWN, 0, at); if (!g_advOpen) return 9282;
+        Proc(NULL, WM_LBUTTONDBLCLK, 0, at); if (g_advOpen) return 9282;
+        TourStart();
+        return 0;
+    }
+    return 9282;
 }
 
 /* 9230: Korean lines end between words, a word that is too wide ends with "...", and what is measured is what is drawn. */

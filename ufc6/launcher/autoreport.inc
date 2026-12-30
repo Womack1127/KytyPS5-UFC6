@@ -1215,7 +1215,7 @@ int LaunchSendTest(void)
 /* For the tests of the screen and the pictures of the pages: a form with made-up ids, settings of its own in the registry, and nothing is
    ever sent. 0 = as always; 1 = the player said yes and the last report was sent; 2 = no, and the last one was not; 3 = not asked yet;
    4 = as 3 in a release; 5 = as 3 without a form; 6 = yes, and the game with the log "test" has ended: LaunchAutoReport is only counted;
-   7 = as 6, but it was never asked. */
+   7 = as 6, but it was never asked; 8 = as 6, and that its speed-up in testing did something is known already. */
 static const AutoForm AUTO_MADE = { "1FAIpQLSc-made-up_form-for-tests-0123456789", { "1000001", "1000002", "1000003", "1000004", "1000005", "1000006" } };
 static const AutoForm AUTO_NONE = { "", { "", "", "", "", "", "" } };
 static int AutoPostNothing(const Buf *body, const AutoForm *form) { (void)body; (void)form; return 0; }
@@ -1225,7 +1225,7 @@ void LaunchAutoReportTest(int what)
     g_ownVer = !what ? BRAND_VERSION : what == 4 ? L"v1.4" : L"v1.4-test1";
     g_testKey = 1; RegDeleteKeyW(HKEY_CURRENT_USER, Key()); g_testKey = what != 0;
     g_autoDry = what >= 6; g_autoFake = NULL;
-    if (what >= 6) { if (what == 6) LaunchAutoReportSet(1); RegWriteStr(L"launch.report_due", L"test"); RegWriteStr(L"launch.try_game", L"0|1|1|v1.4-test1|test"); }   /* and it had the arm "desc" (tries.inc) */
+    if (what >= 6) { if (what != 7) LaunchAutoReportSet(1); RegWriteStr(L"launch.report_due", L"test"); RegWriteStr(L"launch.try_game", what == 8 ? L"3|1|1|v1.4-test1|test" : L"0|1|1|v1.4-test1|test"); if (what == 8) RegWriteStr(L"launch.try_state", L"v1.4-test1|0|2|0|0,0,0,0|1,1,0,0"); }   /* and it had the arm "desc" (tries.inc) */
     if (what != 1 && what != 2) return;
     LaunchAutoReportSet(what == 1); RegWriteStr(L"launch.report_time", L"2026-12-06 14:02"); RegWriteDword(L"launch.report_sent", what == 1);
 }
