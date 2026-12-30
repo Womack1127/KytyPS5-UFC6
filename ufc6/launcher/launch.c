@@ -1642,9 +1642,10 @@ void LaunchLastStartText(const LaunchSession *s, wchar_t *out, int n)
 }
 
 /* The self-test writes real reports (ui.cpp, ReportScreenTest): about this made-up last game, and without the zip, because
-   no other program may run then. NULL = as always. */
+   no other program may run then. version: the launcher's version as the report sees it. NULL = as always. */
 static const wchar_t *g_testLog;
-void LaunchReportTest(const wchar_t *log) { g_testLog = log; }
+static const wchar_t *g_ownVer = BRAND_VERSION;   /* the self-test puts other names here */
+void LaunchReportTest(const wchar_t *log, const wchar_t *version) { g_testLog = log; g_ownVer = version ? version : BRAND_VERSION; }
 
 void LaunchGetLastSession(LaunchSession *out)
 {
@@ -1681,7 +1682,6 @@ void LaunchGetLastSession(LaunchSession *out)
 }
 
 static int g_skipAfterCrash;
-static const wchar_t *g_ownVer = BRAND_VERSION;   /* the self-test puts other names here */
 static int g_dryStart;   /* the self-test: LaunchStart writes the patch file, sets the environment and stops there */
 
 /* 1 when the next start would be a crash report run: the last engine exit was a crash and the run before it was not
@@ -1961,10 +1961,10 @@ void LaunchOpenLastLog(void)
 /* A line of the play log that says nothing about why the game ended: empty, one of the two fixed lines, the counts
    behind a "hitch:" line (the long frames have a field of their own in the form, see LaunchWorstHitches), or one of the
    lines that come every few seconds with a measurement (they would push out what stands before them, also behind a freeze:
-   "gt-where:" and "gt-stops:" come every 30 seconds, see EnvGtWhere). */
+   the "gt-" ones come every 30 seconds, see EnvGtWhere, and have a field of their own, see MeasureFind). */
 static int LogLineIdle(const char *l, int n)
 {
-    static const char *const DROP[] = { "Please send this report", "--- Build ---", "hitch-detail: ", "latency: ", "latency-order: ", "card-memory: ", "gt-where:", "gt-stops:" };
+    static const char *const DROP[] = { "Please send this report", "--- Build ---", "hitch-detail: ", "latency: ", "latency-order: ", "card-memory: ", "gt-where:", "gt-stops:", "gt-cache:", "gt-buffers:" };
     int blank = 1;
     for (int i = 0; i < n && blank; i++) blank = isspace((unsigned char)l[i]) != 0;
     if (blank) return 1;
@@ -2210,6 +2210,177 @@ static int LaunchWorstHitches(const char *log, char out[NHITCH][HITCHLINE + 1], 
         out[i][k] = 0;
     }
     return count;
+}
+
+/* ---- The measuring lines of a test version, for the issue form's field "Measurements" and the end of report.txt ----
+   Copied as the engine wrote them, in this order, the most important first. When the form has no room for all, the last one
+   goes first. The "gt-" lines are the heaviest 30 seconds of the run, one write of the engine (gtWhere.cpp). */
+enum { ML_WHERE, ML_CACHE, ML_BUFFERS, ML_ROUTES, ML_CARDS, ML_CARD, ML_LATENCY, ML_STOPS, ML_SCHED, ML_FORK, NML };
+enum { MR_WHOLE, MR_DRAWS, MR_CORE, MR_LIMIT, MR_MARKS, NMR };            /* why 30 seconds are no evidence */
+enum { MLINE = 2000 };                                                 /* a longer line is none of the engine's */
+typedef struct { const char *l[NML]; int n[NML]; int refused[NMR], none; char cards[64]; } Measure;   /* none: no 30 seconds count */
+
+static int MeasureNumber(const char *l, int n)   /* the length of "12", "9.4", "12k" or "?" at the start of l, 0: no number */
+{
+    int i = 0, d;
+    if (n && l[0] == '?') return 1;
+    while (i < n && isdigit((unsigned char)l[i])) i++;
+    if (!i) return 0;
+    if (i < n && l[i] == '.') {
+        for (d = ++i; i < n && isdigit((unsigned char)l[i]); i++) { }
+        if (i == d) return 0;
+    }
+    return i < n && l[i] == 'k' ? i + 1 : i;
+}
+/* Behind `start` there is nothing but "name=number", "name=number/number" and "|", and the last name is `last`: the whole
+   line is there, and nothing of another line stands in it. */
+static int MeasurePairs(const char *l, int n, const char *start, const char *last)
+{
+    int i = (int)strlen(start), name = 0, len = 0, d;
+    if (!LogStarts(l, n, start)) return 0;
+    for (; i < n; i++) {
+        if (l[i] == '|') i++;
+        else {
+            for (name = i; i < n && (isalpha((unsigned char)l[i]) || strchr("-<>", l[i])); i++) { }
+            len = i - name;
+            if (!len || i >= n || l[i] != '=') return 0;
+            if (!(d = MeasureNumber(l + i + 1, n - i - 1))) return 0;
+            i += 1 + d;
+            if (i < n && l[i] == '/') { if (!(d = MeasureNumber(l + i + 1, n - i - 1))) return 0; i += 1 + d; }
+        }
+        if (i < n && l[i] != ' ') return 0;
+    }
+    return len == (int)strlen(last) && !memcmp(l + name, last, (size_t)len);
+}
+/* The first number behind " name=", -1: there is none, or it is "?". */
+static double MeasureValue(const char *l, int n, const char *name)
+{
+    int k = (int)strlen(name);
+    for (int i = 0; i + k + 2 < n; i++) if (l[i] == ' ' && l[i + k + 1] == '=' && !memcmp(l + i + 1, name, (size_t)k)) {
+        double v = 0, digit = 1;
+        for (i += k + 2; i < n && isdigit((unsigned char)l[i]); i++) v = v * 10 + (l[i] - '0');
+        if (l[i - 1] == '=') return -1;
+        if (i < n && l[i] == '.') for (i++; i < n && isdigit((unsigned char)l[i]); i++) v += (l[i] - '0') * (digit /= 10);
+        return v;
+    }
+    return -1;
+}
+/* A line in words and numbers has only letters that such lines have: no \, no quotes, no "C:/" (< and >: "<user>", see Redact). What a player wrote behind
+   KYTY_WIN_POWER= in launcher-env.txt comes back in the "windows-sched:" line; such a line stays out. */
+static int MeasurePlain(const char *l, int n)
+{
+    for (int i = 0; i < n; i++) if (!isalnum((unsigned char)l[i]) && !strchr(" .,:;=|/()+-~?<>", l[i])) return 0;
+    for (int i = 0; i + 1 < n; i++) if (l[i] == ':' && l[i + 1] == '/') return 0;
+    return n <= MLINE;
+}
+/* Which 30 seconds count as evidence (ufc6/lab/tools/gtdecide.py, refusal() and contradiction(), has the same rules): -1, or
+   the first MR_ that speaks against them. A line that this run never has is not missed: older engines do not write it.
+   *marks: the two lines contradict each other, then the marks in the engine are wrong. */
+static int MeasureRefused(const char *const l[4], const int n[4], const int has[4], int *marks)
+{
+    static const char *const SHARES[6] = { "range", "miss", "make", "slow", "written", "vi" }, *const COUNTS[4] = { "map", "dead", "back", "new" };
+    static const char *const NEED[5] = { "draws", "wait", "idle", "card", "cap" };
+    double w[5], cpu = MeasureValue(l[0], n[0], "cpu"), all, sum = 0, misses = 0, miss = 0;
+    for (int i = 0; i < 5; i++) if ((w[i] = MeasureValue(l[0], n[0], NEED[i])) < 0) return MR_WHOLE;
+    if ((has[1] && !l[1]) || (has[2] && !l[2])) return MR_WHOLE;
+    if (l[2]) {
+        if ((all = MeasureValue(l[2], n[2], "all")) < 0) return MR_WHOLE;
+        for (int i = 0; i < 6; i++) { double v = MeasureValue(l[2], n[2], SHARES[i]); if (v < 0) return MR_WHOLE; sum += v; if (i == 1) miss = v; }
+        for (int i = 0; i < 4; i++) { double v = MeasureValue(l[2], n[2], COUNTS[i]); if (v < 0) return MR_WHOLE; misses += v; }
+        if (l[1]) {
+            double same = MeasureValue(l[1], n[1], "buffers");
+            if (same < 0) return MR_WHOLE;
+            if (all - same > 0.1001 || same - all > 0.1001) *marks = 1;
+        }
+        if (sum > all + 0.3501 || (misses == 0 && miss > 0.5)) *marks = 1;
+    }
+    if (w[0] < 1500) return MR_DRAWS;                                    /* a menu */
+    if (cpu >= 0 && cpu < 0.85 * (100 - w[1])) return MR_CORE;            /* the thread had no core for much of its work */
+    return w[2] + w[3] + w[4] >= 20 ? MR_LIMIT : -1;                     /* something else was slower than this thread */
+}
+/* Finds the lines in a play log. They point into the log and into m. Returns how many there are. */
+static int MeasureFind(const char *log, Measure *m)
+{
+    static const char *const GT[4] = { "gt-where: ", "gt-cache: ", "gt-buffers: ", "gt-stops: " }, *const LAST[4] = { "looks", "pso", "newKiB", "looked" };
+    static const int ML[4] = { ML_WHERE, ML_CACHE, ML_BUFFERS, ML_STOPS };
+    const char *end = log + strlen(log), *fork = NULL;
+    double heaviest[2] = { -1, -1 };                                     /* [1]: of those that count */
+    Measure best[2];
+    int has[4] = { 0 }, n, forkN = 0, tight = 0, failed = 0, marks = 0, lines = 0;
+    ZeroMemory(m, sizeof *m); ZeroMemory(best, sizeof best);
+    while (end > log && end[-1] != '\n') end--;                          /* a last line without its line break is not finished */
+    for (const char *l = log, *next; l < end; l = next) {
+        next = LogNextLine(l, end, &n);
+        if (*l == 'g') for (int i = 1; i < 4; i++) has[i] |= LogStarts(l, n, GT[i]);
+    }
+    for (const char *l = log, *next; l < end; l = next) {
+        int kind = -1;
+        next = LogNextLine(l, end, &n);
+        if (!strchr("gflcwm", *l ? *l : ' ')) continue;
+        while (n > 0 && isspace((unsigned char)l[n - 1])) n--;
+        if (LogStarts(l, n, "gt-where: first=")) {
+            const char *part[4] = { l }, *q = next, *after; int len[4] = { n }, k, why;
+            if (n > MLINE || !MeasurePairs(l, n, GT[0], LAST[0])) { m->refused[MR_WHOLE]++; continue; }
+            while (q < end) {                                            /* the lines that came in the same write */
+                after = LogNextLine(q, end, &k);
+                while (k > 0 && isspace((unsigned char)q[k - 1])) k--;
+                int i = 1;
+                while (i < 4 && !LogStarts(q, k, GT[i])) i++;
+                if (k && (i == 4 || part[i])) break;
+                if (k && k <= MLINE && MeasurePairs(q, k, GT[i], LAST[i])) { part[i] = q; len[i] = k; }
+                q = after;
+            }
+            why = MeasureRefused(part, len, has, &marks);
+            if (why >= 0) m->refused[why]++;
+            for (int b = 0; b < (why < 0 ? 2 : 1); b++) {
+                double draws = MeasureValue(l, n, "draws");
+                if (draws <= heaviest[b]) continue;
+                heaviest[b] = draws;
+                for (int i = 0; i < 4; i++) { best[b].l[ML[i]] = part[i]; best[b].n[ML[i]] = len[i]; }
+                best[b].l[ML_FORK] = fork; best[b].n[ML_FORK] = forkN;
+            }
+        }
+        else if (LogStarts(l, n, "fork-runs: s=")) { if (MeasurePlain(l, n) && n > 5 && !memcmp(l + n - 5, "| end", 5)) { fork = l; forkN = n; } }
+        else if (LogStarts(l, n, "latency: n ")) kind = ML_LATENCY;
+        else if (LogStarts(l, n, "card-memory: now at ")) kind = ML_CARD;
+        else if (LogStarts(l, n, "card-memory: tight ")) tight++;
+        else if (LogStarts(l, n, "card-memory: failed ")) failed++;
+        else if (LogStarts(l, n, "windows-sched: ")) kind = ML_SCHED;
+        else if (LogStarts(l, n, "memroutes: v=")) kind = ML_ROUTES;
+        if (kind >= 0 && MeasurePlain(l, n)) { m->l[kind] = l; m->n[kind] = n; }     /* the newest one */
+    }
+    m->refused[MR_MARKS] = marks;                                        /* wrong marks make the whole log worthless */
+    m->none = heaviest[0] >= 0 && (heaviest[1] < 0 || marks);
+    if (heaviest[0] >= 0) for (int i = 0; i < NML; i++) {
+        const Measure *b = &best[!m->none];
+        if (b->l[i]) { m->l[i] = b->l[i]; m->n[i] = b->n[i]; }
+    } else { m->l[ML_FORK] = fork; m->n[ML_FORK] = forkN; }
+    if (m->l[ML_CARD] || tight || failed) {
+        m->n[ML_CARDS] = sprintf(m->cards, "launcher: card-memory lines in this run: %d tight, %d failed", tight, failed);
+        m->l[ML_CARDS] = m->cards;
+    }
+    for (int i = 0; i < NML; i++) lines += m->l[i] != NULL;
+    return lines;
+}
+/* The text of the form: the first `most` kinds of line. The launcher's own lines start with "launcher: ". */
+enum { MTEXT = NML * (MLINE + 1) + 600 };
+static int MeasureText(const Measure *m, int most, char out[MTEXT])
+{
+    static const char *const NAME[NML] = { "gt-where", "gt-cache", "gt-buffers", "memroutes", "card-memory count", "card-memory", "latency", "gt-stops", "windows-sched", "fork-runs" };
+    static const char *const WHY[NMR] = { "not whole", "few draws", "no core", "not the limit", "" };
+    int k = 0, left = 0;
+    if (m->none && most > ML_WHERE) {
+        k = sprintf(out, "launcher: no 30 seconds of this run count as evidence (");
+        if (m->refused[MR_MARKS]) k += sprintf(out + k, "the marks contradict each other");
+        else for (int i = 0, any = 0; i < MR_MARKS; i++) if (m->refused[i]) k += sprintf(out + k, "%s%d %s", any++ ? ", " : "", m->refused[i], WHY[i]);
+        k += sprintf(out + k, "), these are the heaviest\n");
+    }
+    for (int i = 0; i < most; i++) if (m->l[i]) { memcpy(out + k, m->l[i], (size_t)m->n[i]); k += m->n[i]; out[k++] = '\n'; }
+    for (int i = most; i < NML; i++) if (m->l[i]) k += sprintf(out + k, "%s%s", left++ ? ", " : "launcher: no room here for ", NAME[i]);
+    if (left) k += sprintf(out + k, " (see report.txt)");
+    else if (k) k--;
+    out[k] = 0;
+    return k;
 }
 
 void LaunchLogSkipped(const char *log, char *out, int cap)
@@ -2570,20 +2741,40 @@ static int HitchText(char lines[NHITCH][HITCHLINE + 1], int n, const int counted
 
 /* Windows opens links up to about 2,080 characters; a longer one opens nothing. */
 enum { LINKMAX = 2040, LINKLOG = 790, NLINKFIELDS = 6 };
+/* The measuring lines of a test version: never more of the link than LINKMEASURE. After a crash LINKKEEP is kept free for them. */
+enum { LINKMEASURE = 1350, LINKKEEP = 760 };
+/* The measuring lines as the link has them; out can be NULL. Shorter than UrlText: a space is "+", as in the examples of GitHub's
+   page about such links, and what a link's value can have as it is stays as it is. Plain letters only (MeasurePlain). */
+static int UrlMeasure(const char *s, wchar_t *out)
+{
+    static const char HEX[] = "0123456789ABCDEF";
+    int k = 0;
+    for (; *s; s++) {
+        int c = (unsigned char)*s, whole = isalnum(c) || strchr("-._~=/:,()", c) || c == ' ';
+        if (out && whole) out[k] = c == ' ' ? L'+' : (wchar_t)c;
+        else if (out) { out[k] = L'%'; out[k + 1] = HEX[c >> 4]; out[k + 2] = HEX[c & 15]; }
+        k += whole ? 1 : 3;
+    }
+    if (out) out[k] = 0;
+    return k;
+}
 /* The link to the issue form with what we know filled in, at most LINKMAX characters. val: the values of LINK, in its order.
-   Everything whole, when it fits. Else the room is shared:
+   m: the measuring lines, NULL = none (every release). Everything whole, when it fits. Else the room is shared:
      1. the PC and the settings. When less than LINKLOG would be left, each is cut to its `most` (together 1,242 with the address);
      2. after a crash the end of the log. It is made for the room there is (LaunchLogEnding), so what failed is always in it,
-        whole, however long the rest is;
-     3. how many long frames there were, and the longest, as many whole lines as still fit. Without a crash all three do. */
-static void IssueUrl(wchar_t url[LINKMAX + 1], const wchar_t *const val[NLINKFIELDS], const char *log, int crashed)
+        whole, however long the rest is. With m it leaves room for the longest frame and LINKKEEP, but it never gets less than
+        LINKLOG for that (or what there is);
+     3. how many long frames there were, and the longest, as many whole lines as still fit. Without a crash all three do. After
+        a crash with m the second and the third leave LINKKEEP free;
+     4. m: whole lines, at most LINKMEASURE. */
+static void IssueUrl(wchar_t url[LINKMAX + 1], const wchar_t *const val[NLINKFIELDS], const char *log, int crashed, const Measure *m)
 {
     static const struct { const wchar_t *key; int most; } LINK[NLINKFIELDS] = {
         { L"&launcher=", 70 }, { L"&gpu=", 180 }, { L"&cpu=", 130 }, { L"&windows=", 90 }, { L"&game=", 250 }, { L"&settings=", 400 } };
-    static const wchar_t ERR[] = L"&error=", HITCHES[] = L"&hitches=";
-    static char text[800]; static wchar_t w[800];
+    static const wchar_t ERR[] = L"&error=", HITCHES[] = L"&hitches=", MEASURE[] = L"&measure=";
+    static char text[800], lines[MTEXT]; static wchar_t w[800];
     char hitch[NHITCH][HITCHLINE + 1]; int counted[2], n = LaunchWorstHitches(log, hitch, counted);
-    int k = _snwprintf(url, LINKMAX, L"%s/issues/new?template=bug_report.yml", REPO_URL), all = k, room;
+    int k = _snwprintf(url, LINKMAX, L"%s/issues/new?template=bug_report.yml", REPO_URL), all = k, room, keep = 0;
     for (int i = 0; i < NLINKFIELDS; i++) all += (int)wcslen(LINK[i].key) + UrlText(val[i], NULL, LINKMAX);
     int cut = all > LINKMAX - LINKLOG;
     if (cut) {                                                           /* less than the log may need: how much does it need? */
@@ -2600,6 +2791,16 @@ static void IssueUrl(wchar_t url[LINKMAX + 1], const wchar_t *const val[NLINKFIE
         k += UrlText(val[i], url + k, cut ? LINK[i].most : LINKMAX);
     }
     room = LINKMAX - k - (int)wcslen(ERR);
+    if (m && crashed) {
+        const int least = LINKLOG - (int)wcslen(ERR);
+        MeasureText(m, NML, lines);
+        keep = (int)wcslen(MEASURE) + UrlMeasure(lines, NULL);
+        if (keep > LINKKEEP) keep = LINKKEEP;
+        int log1 = room - keep;
+        if (HitchText(hitch, n > 1 ? 1 : n, counted, w, 800)) log1 -= (int)wcslen(HITCHES) + UrlText(w, NULL, INT_MAX);
+        if (log1 < least) log1 = least;
+        if (room > log1) room = log1;
+    }
     for (int cap = sizeof text; crashed && cap > 1; ) {
         LaunchLogEnding(log, text, cap);
         w[MultiByteToWideChar(CP_UTF8, 0, text, (int)strlen(text), w, 799)] = 0;     /* (half a character at the end would take the 0 with it) */
@@ -2610,8 +2811,17 @@ static void IssueUrl(wchar_t url[LINKMAX + 1], const wchar_t *const val[NLINKFIE
     }
     room = LINKMAX - k - (int)wcslen(HITCHES);
     for (; n >= 0 && HitchText(hitch, n, counted, w, 800); n--) {
-        if (UrlText(w, NULL, INT_MAX) > room) continue;
-        wcscpy(url + k, HITCHES); UrlText(w, url + k + wcslen(HITCHES), room);
+        if (UrlText(w, NULL, INT_MAX) > room - (n > 1 ? keep : 0)) continue;
+        wcscpy(url + k, HITCHES); k += (int)wcslen(HITCHES); k += UrlText(w, url + k, room);
+        break;
+    }
+    if (!m) return;
+    room = (LINKMAX - k < LINKMEASURE ? LINKMAX - k : LINKMEASURE) - (int)wcslen(MEASURE);
+    for (int most = NML; most >= 0; most--) {                            /* the last line goes first */
+        if (most && !m->l[most - 1]) continue;
+        MeasureText(m, most, lines);
+        if (UrlMeasure(lines, NULL) > room) continue;
+        wcscpy(url + k, MEASURE); UrlMeasure(lines, url + k + wcslen(MEASURE));
         break;
     }
 }
@@ -2836,8 +3046,8 @@ int LaunchMakeReport(const int *v, const LaunchConfig *cfg, const wchar_t *extra
     /* the files: report.txt, the last game's log and GPU log, the patch the game ran with */
     int nf = 1;
     Buf lg = { 0 }; wchar_t skipped[240] = L"";
+    static Measure measure; const Measure *m = NULL;
     Redact(&r, names, REPL, 4);
-    JoinPath(path, MAX_PATH, rep, L"report.txt"); WriteBuf(path, &r); free(r.p);
     if (s.logFile[0]) {
         if (ReadTrimmed(s.logFile, &lg, 2u << 20, 20u << 20)) {
             Redact(&lg, names, REPL, 4);
@@ -2845,6 +3055,7 @@ int LaunchMakeReport(const int *v, const LaunchConfig *cfg, const wchar_t *extra
             if (skip[0]) _snwprintf(skipped, 240, L" (left out: %S)", skip);
             skipped[239] = 0;
             JoinPath(path, MAX_PATH, rep, s.logName); WriteBuf(path, &lg); nf++;
+            if (LaunchVerTest(g_ownVer) && lg.p && MeasureFind(lg.p, &measure)) m = &measure;   /* only from here on: the names are out */
         }
         wchar_t csv[MAX_PATH]; lstrcpynW(csv, s.logFile, MAX_PATH);
         wchar_t *p = wcsstr(csv, L"_play.log");
@@ -2855,6 +3066,15 @@ int LaunchMakeReport(const int *v, const LaunchConfig *cfg, const wchar_t *extra
             free(g.p);
         }
     }
+    if (m) {
+        static char lines[MTEXT]; MeasureText(m, NML, lines);
+        BufF(&r, L"\r\nMEASUREMENTS (test versions: the heaviest 30 seconds of the last game, and the newest of the other lines)\r\n");
+        for (char *l = lines, *nl; l; l = nl ? nl + 1 : NULL) {
+            nl = strchr(l, '\n');
+            BufAdd(&r, l, nl ? (size_t)(nl - l) : strlen(l)); BufAdd(&r, "\r\n", 2);
+        }
+    }
+    JoinPath(path, MAX_PATH, rep, L"report.txt"); WriteBuf(path, &r); free(r.p);
     JoinPath(path, MAX_PATH, cfg->runDir, L"_launcher-patch.json");
     Buf pb = { 0 };
     if (ReadTrimmed(path, &pb, 8u << 20, 0)) { JoinPath(path, MAX_PATH, rep, L"_launcher-patch.json"); WriteBuf(path, &pb); nf++; }
@@ -2882,7 +3102,7 @@ int LaunchMakeReport(const int *v, const LaunchConfig *cfg, const wchar_t *extra
     wchar_t gameUrl[340]; _snwprintf(gameUrl, 340, L"%s%s", game, skipped); gameUrl[339] = 0;
     static wchar_t setUrl[420]; SettingsWithCheats(sum, extra, setUrl, 420);
     const wchar_t *const val[NLINKFIELDS] = { lv, gpu1, cpu, winv, gameUrl, setUrl };
-    IssueUrl(url, val, lg.p ? lg.p : "", s.exitKnown && s.exitCode);
+    IssueUrl(url, val, lg.p ? lg.p : "", s.exitKnown && s.exitCode, m);
     free(lg.p);
     if (open) ShellExecuteW(NULL, L"open", url, NULL, NULL, SW_SHOWNORMAL);
     else {
@@ -3317,19 +3537,21 @@ static int FakeTar(wchar_t *cmd)
 /* A field of the issue form's link, decoded to UTF-8 (the tests). Returns its length, -1: not in the link, -2: no such text can be sent. */
 static int SelfTestLink(const wchar_t *url, const wchar_t *key, char *out, int cap)
 {
-    const wchar_t *p = wcsstr(url, key); int k = 0; wchar_t wide[1200];
+    const wchar_t *p = wcsstr(url, key); int k = 0; wchar_t wide[2100];
+    const int plain = !wcscmp(key, L"&measure=");                        /* UrlMeasure's spelling */
     out[0] = 0;
     if (!p) return -1;
     for (p += wcslen(key); *p && *p != L'&'; p++) {
         int hi = 0, lo = 0;
         if (k + 1 >= cap || *p > 126) return -2;
+        if (plain && wcschr(L"+=/:,()", *p)) { out[k++] = *p == L'+' ? ' ' : (char)*p; continue; }
         if (*p != L'%') { if (!isalnum(*p) && !wcschr(L"-._~", *p)) return -2; out[k++] = (char)*p; continue; }
         if (!isxdigit(p[1]) || !isxdigit(p[2]) || p[1] > 126 || p[2] > 126) return -2;
         hi = isdigit(p[1]) ? p[1] - '0' : toupper(p[1]) - 'A' + 10; lo = isdigit(p[2]) ? p[2] - '0' : toupper(p[2]) - 'A' + 10;
         out[k++] = (char)(hi * 16 + lo); p += 2;
     }
     out[k] = 0;
-    return !k || MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, out, k, wide, 1200) > 0 ? k : -2;
+    return !k || MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, out, k, wide, 2100) > 0 ? k : -2;
 }
 
 static int SelfTestNext(int below)   /* the same numbers in every run */
@@ -3360,7 +3582,7 @@ static int SelfTestHitches(int rounds)
     /* no long frame, and lines that only look like one */
     if (LaunchWorstHitches("", h, count) || LaunchWorstHitches("Fork build x\nhitch-detail: frame 5 took 80 ms: x\n hitch: frame 5 took 80 ms: x\nhitch: frame  took 80 ms: x\nhitch: frame 5 took ms: x\n"
         "hitch: frame 5 took 80 s: x\nhitch: frame 5 took 80 ms\nhitch: frame 123456789012345678901 took 80 ms: x\nhitch: frame 5 took -8 ms: x\nhitch: fram", h, count)) return 9140;
-    IssueUrl(url, PLAIN, "nothing long here\n", 0);
+    IssueUrl(url, PLAIN, "nothing long here\n", 0, NULL);
     if (wcsstr(url, L"&hitches=") || wcsstr(url, L"&error=") || wcslen(url) > LINKMAX) return 9140;
     if (SelfTestLink(url, L"&settings=", got, sizeof got) < 0 || strcmp(got, "High  \xC2\xB7  PS5 Pro \xC2\xB7 DLSS Quality \xC2\xB7 1440p  \xC2\xB7  60 FPS  \xC2\xB7  Fullscreen")) return 9140;
     if (SelfTestLink(url, L"&gpu=", got, sizeof got) < 0 || strcmp(got, "NVIDIA GeForce RTX 3090, 24 GB, driver 566.36 (32.0.15.6636)")) return 9140;
@@ -3378,12 +3600,12 @@ static int SelfTestHitches(int rounds)
     for (int i = 0; i < 6; i++) k += sprintf(lg + k, "hitch: frame %d took %d ms: draws=%d no-work 900.0ms mostly: x\r\n", i, 9000 - i, i * 199 + 4);
     n = LaunchWorstHitches(lg, h, count);                                /* 999 draws are not enough */
     if (n != 3 || count[0] || count[1] != 6 || strncmp(h[0], "hitch: frame 0 took 9000 ms:", 28)) return 9141;
-    IssueUrl(url, PLAIN, lg, 0);
+    IssueUrl(url, PLAIN, lg, 0, NULL);
     if (SelfTestLink(url, L"&hitches=", got, sizeof got) < 0 || strncmp(got, "Long frames: 0 in play, 6 while loading (none in play, so these are probably loading)\nhitch: frame 0 took 9000 ms:", 114)) return 9141;
     k += sprintf(lg + k, "hitch: frame 60 took 60 ms: draws=1000 shader 40.0ms n=1 mostly: a\nhitch: frame 61 took 70 ms: draws=4100 b\nhitch: frame 62 took 7000 ms: draws=12 c\n");
     n = LaunchWorstHitches(lg, h, count);
     if (n != 2 || count[0] != 2 || count[1] != 7 || strcmp(h[0], "hitch: frame 61 took 70 ms: draws=4100 b") || strcmp(h[1], "hitch: frame 60 took 60 ms: draws=1000 shader 40.0ms n=1 mostly: a")) return 9141;
-    IssueUrl(url, PLAIN, lg, 0);
+    IssueUrl(url, PLAIN, lg, 0, NULL);
     if (SelfTestLink(url, L"&hitches=", got, sizeof got) < 0 || strncmp(got, "Long frames: 2 in play, 7 while loading\nhitch: frame 61 took 70 ms: draws=4100 b\nhitch: frame 60", 96)) return 9141;
     n = LaunchWorstHitches("hitch: frame 1 took 90 ms: full-drain n=2 21.9ms | frame draws=4100 (usual 3900) dispatches=1\nhitch: frame 2 took 95 ms: draws= x\n", h, count);   /* an older engine's line */
     if (n != 1 || count[0] != 1 || count[1] != 1 || strncmp(h[0], "hitch: frame 1 ", 15)) return 9141;
@@ -3401,16 +3623,16 @@ static int SelfTestHitches(int rounds)
 
     /* the link without a crash: all three, whole */
     k = sprintf(lg, "a\r\n%s\r\nhitch: frame 7 took 90 ms: draws=4100 shader 61.0ms n=2 mostly: building a shader\r\n%s", LONGEST, CRASH);
-    IssueUrl(url, PLAIN, lg, 0);
+    IssueUrl(url, PLAIN, lg, 0, NULL);
     sprintf(ending, "Long frames: 2 in play, 0 while loading\n%s\nhitch: frame 7 took 90 ms: draws=4100 shader 61.0ms n=2 mostly: building a shader", LONGCUT);
     if (SelfTestLink(url, L"&hitches=", got, sizeof got) < 0 || strcmp(got, ending) || wcsstr(url, L"&error=")) return 9143;
 
     /* a crash and long frames: the end of the log has its room first, and it is all there; what is left is for the frames */
-    IssueUrl(url, PLAIN, lg, 1);
+    IssueUrl(url, PLAIN, lg, 1, NULL);
     LaunchLogEnding(lg, ending, sizeof ending);
     if (SelfTestLink(url, L"&error=", got, sizeof got) < 0 || strcmp(got, ending) || !strstr(got, WHY) || !strstr(got, "gpu-last: newest") || wcslen(url) > LINKMAX) return 9144;
     k = sprintf(lg, "hitch: frame 7 took 90 ms: shader n=2 61.0ms mostly: building a shader\nhitch: frame 9 took 80 ms: x\n--- Error ---\nit failed\n");
-    IssueUrl(url, PLAIN, lg, 1);
+    IssueUrl(url, PLAIN, lg, 1, NULL);
     if (SelfTestLink(url, L"&hitches=", got, sizeof got) < 0 || strcmp(got, "Long frames: 0 in play, 2 while loading (none in play, so these are probably loading)\nhitch: frame 7 took 90 ms: shader n=2 61.0ms mostly: building a shader\nhitch: frame 9 took 80 ms: x")) return 9144;
     if (SelfTestLink(url, L"&error=", got, sizeof got) < 0 || !strstr(got, "--- Error ---\nit failed")) return 9144;
 
@@ -3418,7 +3640,7 @@ static int SelfTestHitches(int rounds)
     for (int pad = 0; pad < 40; pad++) {                                 /* less and less room: as many lines as fit, the longest frame first */
         k = sprintf(lg, "%s\n%s\n%s\n--- Error ---\nit failed\n", LONGEST, LONGEST, LONGEST);
         for (int i = 0; i < pad; i++) k += sprintf(lg + k, "a line of the report\n");
-        IssueUrl(url, PLAIN, lg, 1);
+        IssueUrl(url, PLAIN, lg, 1, NULL);
         int f = SelfTestLink(url, L"&hitches=", got, sizeof got), sent = f < 0 ? -1 : (f - 39) / (int)(sizeof LONGCUT);
         if (wcslen(url) > LINKMAX || (sent >= 0 && strncmp(got, "Long frames: 3 in play, 0 while loading", 39)) || (sent > 0 && strncmp(got + 40, LONGCUT, sizeof LONGCUT - 1))) return 9144;
         wchar_t line[HITCHLINE + 1]; line[MultiByteToWideChar(CP_UTF8, 0, LONGCUT, -1, line, HITCHLINE)] = 0;
@@ -3426,7 +3648,7 @@ static int SelfTestHitches(int rounds)
         if (sent >= 0) seen |= 1 << sent;
     }
     if (seen < 6 || !(seen & 2) || !(seen & 4)) return 9144;             /* one line and two lines were among them */
-    IssueUrl(url, PLAIN, "x\xE2\xE2", 1);                                  /* half a character at the end: nothing of the log before is left behind it */
+    IssueUrl(url, PLAIN, "x\xE2\xE2", 1, NULL);                                  /* half a character at the end: nothing of the log before is left behind it */
     n = SelfTestLink(url, L"&error=", got, sizeof got); if (n < 1 || n > 8 || got[0] != 'x') return 9144;
 
     /* the longest value of every field, in letters that take 1, 3, 6 and 9 characters in a link */
@@ -3437,7 +3659,7 @@ static int SelfTestHitches(int rounds)
         for (int i = 0; i < 3; i++) k += sprintf(lg + k, "%s\r\n", LONGEST);
         for (int i = 0; i < 100; i++) k += sprintf(lg + k, "ring line %d of the report\r\n", i);
         strcpy(lg + k, CRASH);
-        IssueUrl(url, full, lg, crashed);
+        IssueUrl(url, full, lg, crashed, NULL);
         if (wcslen(url) > LINKMAX) return 9145;
         if (crashed && (SelfTestLink(url, L"&error=", got, sizeof got) < 0 || !strstr(got, WHY))) return 9145;
         if (!crashed && (SelfTestLink(url, L"&hitches=", got, sizeof got) != 3 * (int)sizeof LONGCUT + 39 || strncmp(got + 40, LONGCUT, strlen(LONGCUT)))) return 9146;
@@ -3449,12 +3671,12 @@ static int SelfTestHitches(int rounds)
     for (int i = 0; i < NLINKFIELDS; i++) full[i] = PLAIN[i];
     for (n = 0; n < 419; n++) { big[4][n] = n < 339 ? L'g' : 0; big[5][n] = L'(';  }
     big[4][339] = 0; big[5][270] = 0; full[4] = big[4]; full[5] = big[5];
-    IssueUrl(url, full, "hitch: frame 1 took 90 ms: draws=4100 other 90.0ms mostly: x\n--- Error ---\nit failed\n", 1);
+    IssueUrl(url, full, "hitch: frame 1 took 90 ms: draws=4100 other 90.0ms mostly: x\n--- Error ---\nit failed\n", 1, NULL);
     if (SelfTestLink(url, L"&game=", got, sizeof got) != 339 || SelfTestLink(url, L"&settings=", got, sizeof got) != 270 || SelfTestLink(url, L"&error=", got, sizeof got) < 23 ||
         SelfTestLink(url, L"&hitches=", got, sizeof got) < 90 || wcslen(url) < LINKMAX - LINKLOG || wcslen(url) > LINKMAX) return 9146;
     k = 0; for (int i = 0; i < 100; i++) k += sprintf(lg + k, "ring line %d of the report\n", i);
     strcpy(lg + k, CRASH);
-    IssueUrl(url, full, lg, 1); LaunchLogEnding(lg, ending, sizeof ending);  /* the end of this log does not: the fields give way */
+    IssueUrl(url, full, lg, 1, NULL); LaunchLogEnding(lg, ending, sizeof ending);  /* the end of this log does not: the fields give way */
     if (SelfTestLink(url, L"&game=", got, sizeof got) >= 339 || SelfTestLink(url, L"&error=", got, sizeof got) < 600 || !strstr(got, WHY) || wcslen(url) > LINKMAX) return 9146;
 
     /* the counts behind a long frame's line are not what a crash report is about */
@@ -3503,7 +3725,7 @@ static int SelfTestHitches(int rounds)
             while (h[i][same] && (h[i][same] == l[same] || ((unsigned char)l[same] < ' ' && h[i][same] == ' '))) same++;
             if (len <= HITCHLINE ? same != len || h[i][same] : !strstr(h[i], " ...") || same < (int)(strstr(l, " ms:") + 4 - l)) return 9147;   /* whole, or its start */
         }
-        IssueUrl(url, r % 7 ? PLAIN : full, lg, crashed);
+        IssueUrl(url, r % 7 ? PLAIN : full, lg, crashed, NULL);
         if (wcslen(url) > LINKMAX) return 9149;
         LaunchLogEnding(lg, ending, sizeof ending);
         int e = SelfTestLink(url, L"&error=", got, sizeof got), f = SelfTestLink(url, L"&hitches=", got, sizeof got);
@@ -3516,6 +3738,159 @@ static int SelfTestHitches(int rounds)
         }
     }
 #undef NEXT
+    return 0;
+}
+
+/* 30 seconds of a test version's log, as the engine writes them (parts: 1 = gt-cache, 2 = gt-buffers, 4 = gt-stops). all: gt-buffers' first number */
+static int SelfTestWindow(char *out, int draws, int cpu, const char *all, int parts)
+{
+    int k = sprintf(out, "gt-where: first=21.9 wait=18.8 cpu=%d | regs=8.1 tests=1.1 find=8.6 start=1.3 cache=38 record=9.4 events=13 fork=1.3 | idle=9.0 card=0.7 upload=2.6 join=4.6 cap=0.0 other=1.8 "
+                         "| draws=%d disp=322 fps=54 looks=2670\r\n", cpu, draws);
+    if (parts & 1) k += sprintf(out + k, "gt-cache: cache=38.0 targets=4.1 textures=9.8 views=1.2 buffers=15.3 bda=2.4 pipeline=3.1 rest=2.1 | buf=9412/8105 vtx=3120 tex=5210/4822 rt=2301/1650 pso=%d/1240\r\n", draws);
+    if (parts & 2) k += sprintf(out + k, "gt-buffers: all=%s range=0.4 miss=0.8 make=0.1 slow=3.4 written=2.0 vi=0.6 | map=610 dead=2.0 back=40 new=178 void=0.0 maps=1.2 slows=790 vis=75 made=0.3/0.1 gone=0.2 newKiB=%d\r\n", all, draws);
+    if (parts & 4) k += sprintf(out + k, "gt-stops: stops=9.1 | regs=3751 stops=0.0 queue=0.0/108 card=0.0/24 | vertex=%d stops=0.0 queue=0.0/6.0 card=0.0/0.0 | shader=12k stops=9.1 queue=9.1/304 card=0.0/0.0 "
+                                 "| writes=233 by-address=0.0 looked=0.26\r\n", draws);
+    return k;
+}
+
+/* The measuring lines in the problem report (9240 to 9249). 0 = all fine. */
+static int SelfTestMeasure(int rounds)
+{
+    static char lg[60000], want[MTEXT], got[2100], other[2100], text[MTEXT]; static wchar_t url[LINKMAX + 2], plain[LINKMAX + 2], big[420]; static Measure m;
+    static const wchar_t *const FIELDS[NLINKFIELDS] = { L"Launcher: v1.4-test1 (public)", L"Card, 8 GB", L"CPU", L"Windows 11", L"PPSA23566 01.006.000", L"High" };
+    const wchar_t *full[NLINKFIELDS];
+    static const char HEAD[] = "Fork build x 1\r\nwindows-sched: power saving off: asked speed+timers, Windows said yes, now: speed+timers; priority: asked above normal, Windows said yes, now: above normal\r\n"
+        "memroutes: v=1 sparse=1/1 spq=1 spspace=1048576MiB\r\ngt-where: on, a line every 30 seconds (KYTY_GT_WHERE)\r\n";
+    static const char FORK[] = "fork-runs: s=5.0 frames=%d draws=418875 gpu-thread=291787 workers-kept=127088 thrown-away=5551 | min-run=25 long-enough=334961 long-missed=142 could-fork=161750 | not-forkable: draw-auto=25057 "
+        "| runs(count/draws): 1=44508/44508 64+=2516/303240 | ended-by(runs/draws-in-short-runs): release-mem=49102/56486 | end\r\n";
+    static const char LAT[] = "latency: n %d, out 0, fg 227, draws 1860, all 49/57/119, pad 4.4/7.4/8.1, game 22/26/85, wait 0.0/0.0/0.0, card 22/26/86, show 0.6/1.0/7.6~\r\nlatency-order: n 222, sp 0/0/111/111 t111\r\n";
+    static const char CARD[] = "card-memory: %s at %ds, 4916+ of 7321 MiB, limit 5909: cached buffers 659 textures 1340 engine copies 174 driver 480; PC 1220\r\n";
+    static const char CRASH[] = "--- Error ---\r\nit failed\r\n";
+    int k, n, line, all;
+
+    /* a run with a menu, two fights, 30 seconds without a core (the heaviest of all), a menu */
+    k = sprintf(lg, "%s", HEAD); k += sprintf(lg + k, FORK, 1); k += sprintf(lg + k, LAT, 1);
+    k += SelfTestWindow(lg + k, 310, 89, "15.3", 7); k += sprintf(lg + k, FORK, 2); k += sprintf(lg + k, CARD, "now", 30); k += sprintf(lg + k, "hitch: frame 1 took 90 ms: draws=4100 x\r\n");
+    k += SelfTestWindow(lg + k, 1700, 89, "15.3", 7); k += sprintf(lg + k, FORK, 3); k += sprintf(lg + k, LAT, 2); k += sprintf(lg + k, CARD, "tight", 60);
+    k += SelfTestWindow(lg + k, 1890, 89, "15.3", 7); k += sprintf(lg + k, FORK, 4); k += sprintf(lg + k, CARD, "failed", 61); k += sprintf(lg + k, CARD, "tight", 90);
+    k += SelfTestWindow(lg + k, 4000, 50, "15.3", 7); k += sprintf(lg + k, CARD, "now", 120);
+    k += SelfTestWindow(lg + k, 320, 89, "15.3", 7); k += sprintf(lg + k, LAT, 3); k += sprintf(lg + k, FORK, 5); sprintf(lg + k, "latency: n 4, out");
+    n = SelfTestWindow(want, 1890, 89, "15.3", 3);
+    n += sprintf(want + n, "memroutes: v=1 sparse=1/1 spq=1 spspace=1048576MiB\r\nlauncher: card-memory lines in this run: 2 tight, 1 failed\r\n");
+    n += sprintf(want + n, CARD, "now", 120); n += sprintf(want + n, LAT, 3); n = (int)(strstr(want, "latency-order") - want);
+    line = SelfTestWindow(text, 1890, 89, "15.3", 7); strcpy(want + n, strstr(text, "gt-stops")); n += (int)(text + line - strstr(text, "gt-stops"));
+    line = (int)(strstr(HEAD, "memroutes") - strstr(HEAD, "windows-sched")); memcpy(want + n, strstr(HEAD, "windows-sched"), (size_t)line); n += line;
+    n += sprintf(want + n, FORK, 3);
+    for (k = line = 0; k < n; k++) if (want[k] != '\r') want[line++] = want[k];
+    want[line - 1] = 0;
+    if (MeasureFind(lg, &m) != NML || m.none) return 9240;
+    if (MeasureText(&m, NML, text) != (int)strlen(want) || strcmp(text, want)) return 9240;
+    IssueUrl(url, FIELDS, lg, 0, &m);                                     /* all of it is over LINKMEASURE: the last lines went */
+    if ((n = SelfTestLink(url, L"&measure=", got, sizeof got)) < 0 || wcslen(url) > LINKMAX || UrlMeasure(got, NULL) + 9 > LINKMEASURE) return 9241;
+    *strstr(want, "\nwindows-sched") = 0; strcat(want, "\nlauncher: no room here for windows-sched, fork-runs (see report.txt)");
+    if (strcmp(got, want)) return 9241;
+    if (SelfTestLink(url, L"&hitches=", got, sizeof got) < 0 || strcmp(got, "Long frames: 1 in play, 0 while loading\nhitch: frame 1 took 90 ms: draws=4100 x")) return 9241;
+
+    /* no measuring lines: no field, and the link is the one from before there was one */
+    if (MeasureFind("", &m) || MeasureFind("Fork build x\r\ngt-where: on, a line every 30 seconds (KYTY_GT_WHERE)\r\nlatency-order: n 1\r\n latency: n 1\r\nfork-draws: forks=1\r\ngt-stops: stops=1\r\ncard-memory: x\r\n", &m)) return 9242;
+    sprintf(lg, "a\r\nhitch: frame 7 took 90 ms: draws=4100 x\r\n%s", CRASH);
+    IssueUrl(url, FIELDS, lg, 1, NULL);
+    if (wcscmp(url, REPO_URL L"/issues/new?template=bug_report.yml&launcher=Launcher%3A%20v1.4-test1%20%28public%29&gpu=Card%2C%208%20GB&cpu=CPU&windows=Windows%2011&game=PPSA23566%2001.006.000&settings=High"
+        L"&error=a%0Ahitch%3A%20frame%207%20took%2090%20ms%3A%20draws%3D4100%20x%0A---%20Error%20---%0Ait%20failed&hitches=Long%20frames%3A%201%20in%20play%2C%200%20while%20loading%0A"
+        L"hitch%3A%20frame%207%20took%2090%20ms%3A%20draws%3D4100%20x")) return 9242;
+
+    /* which 30 seconds count */
+    {   static const struct { int draws, cpu, parts, more; const char *all, *say; } ONE[] = {   /* more: parts of a menu in front */
+            { 1500, 89, 7, 7, "15.3", NULL }, { 1499, 89, 7, 7, "15.3", "2 few draws" }, { 1800, 69, 7, 7, "15.3", "1 few draws, 1 no core" }, { 1800, 70, 7, 7, "15.3", NULL },
+            { 1800, 89, 4, 4, "15.3", NULL }, { 1800, 89, 5, 7, "15.3", "1 not whole, 1 few draws" }, { 1800, 89, 6, 7, "15.3", "1 not whole, 1 few draws" }, { 1800, 89, 5, 5, "15.3", NULL },
+            { 1800, 89, 7, 7, "15.4", NULL }, { 1800, 89, 7, 7, "15.5", "the marks contradict each other" }, { 1800, 89, 7, 7, "5.0", "the marks contradict each other" } };
+        for (int i = 0; i < (int)(sizeof ONE / sizeof ONE[0]); i++) {
+            k = SelfTestWindow(lg, 200, 89, "15.3", ONE[i].more); SelfTestWindow(lg + k, ONE[i].draws, ONE[i].cpu, ONE[i].all, ONE[i].parts);
+            if (!MeasureFind(lg, &m) || m.none != (ONE[i].say != NULL)) return 9243;
+            MeasureText(&m, NML, text);
+            n = ONE[i].say ? sprintf(want, "launcher: no 30 seconds of this run count as evidence (%s), these are the heaviest\ngt-where: ", ONE[i].say) : sprintf(want, "gt-where: ");
+            if (strncmp(text, want, (size_t)n)) return 9243;
+            sprintf(want, "| draws=%d disp", ONE[i].draws); if (!strstr(text, want)) return 9243;
+        }
+        SelfTestWindow(lg, 1900, 89, "15.3", 7); memcpy(strstr(lg, "idle=9.0"), "idle=19.", 8);                                    /* 19. is no number: not a whole line */
+        if (MeasureFind(lg, &m) || m.refused[MR_WHOLE] != 1) return 9243;
+        SelfTestWindow(lg, 1900, 89, "15.3", 7); memcpy(strstr(lg, "cap=0.0"), "cap=9.9", 7);                                      /* 9.0 + 0.7 + 9.9: this thread is not the limit */
+        if (!MeasureFind(lg, &m) || m.none) return 9243;
+        memcpy(strstr(lg, "join=4.6 cap=9.9"), "join=4 cap=10.30", 16);
+        if (!MeasureFind(lg, &m) || !m.none || m.refused[MR_LIMIT] != 1) return 9243;
+    }
+
+    /* only whole lines of the engine: none with another line in it, with a path, or with what a player wrote */
+    {   static const char *const NO[] = { "latency: n 1, out 0 C:\\Users\\Name\\x\r\n", "latency: n 1, out \"x\"\r\n", "card-memory: now at 5s C:/Users/Name\r\n", "latency: n 1, out 0",
+            "windows-sched: power saving off: asked; KYTY_WIN_POWER=Name not understood, use 0 or 1\r\n", "memroutes: v=1 a_b\r\n", " memroutes: v=1\r\n", "fork-runs: s=5.0 frames=2\r\n", "latency: n 1, na\xC3\xAFve\r\n",
+            "gt-where: first=1 draws=1800 Name looks=1\r\n", "gt-where: first=1 draws=1800 looks=1latency: n 1\r\n", "gt-where: first=1 draws=1800 look\r\n", "gt-where: first=1 draws= looks=1\r\n", "gt-where: first=1  looks=1\r\n" };
+        for (int i = 0; i < (int)(sizeof NO / sizeof NO[0]); i++) if (MeasureFind(NO[i], &m)) return 9244;
+        k = SelfTestWindow(lg, 1900, 89, "15.3", 1); k += sprintf(lg + k, "Name\r\n"); SelfTestWindow(lg + k, 200, 89, "15.3", 7);   /* the menu's lines are not the fight's */
+        *strstr(lg + k, "gt-where") = 'x';
+        if (!MeasureFind(lg, &m) || !m.l[ML_CACHE] || m.l[ML_BUFFERS] || m.l[ML_STOPS]) return 9244;
+        k = SelfTestWindow(lg, 1900, 89, "15.3", 1); SelfTestWindow(lg + k, 200, 89, "15.3", 1);                                 /* 30 seconds whose first line is lost */
+        memmove(lg + k, strstr(lg + k, "gt-cache"), strlen(strstr(lg + k, "gt-cache")) + 1);
+        if (!MeasureFind(lg, &m) || m.l[ML_CACHE] != strstr(lg, "gt-cache")) return 9244;
+    }
+
+    /* less and less room: "Longest frames" is as it is without the field, the end of the log keeps what failed, whole lines, the last one goes first */
+    for (int crashed = 0; crashed < 2; crashed++) for (int pad = 0, seen = 0; pad < 420; pad++) {
+        for (n = 0; n < NLINKFIELDS; n++) full[n] = FIELDS[n];
+        for (n = 0; n < pad; n++) big[n] = L'('; big[n] = 0; full[5] = big;
+        k = sprintf(lg, "%s", HEAD);
+        for (int i = 0; i < 4; i++) k += sprintf(lg + k, "hitch: frame %d took 90 ms: draws=4100 shader 61.0ms n=2 no-work 11.0ms n=2 write-faults 9.0ms n=2 mostly: building a shader\r\n", i);
+        k += SelfTestWindow(lg + k, 1890, 89, "15.3", 7); k += sprintf(lg + k, LAT, 3); k += sprintf(lg + k, CARD, "now", 120);
+        for (int i = 0; i < 60; i++) k += sprintf(lg + k, "ring line %d of the report\r\n", i);
+        strcpy(lg + k, CRASH);
+        MeasureFind(lg, &m); IssueUrl(url, full, lg, crashed, &m); IssueUrl(plain, full, lg, crashed, NULL);
+        if (wcslen(url) > LINKMAX || wcsstr(plain, L"&measure=")) return 9245;
+        if (!crashed && wcsncmp(url, plain, wcslen(plain))) return 9245;
+        if (crashed) {
+            if (SelfTestLink(url, L"&error=", got, sizeof got) < 0 || !strstr(got, "--- Error ---\nit failed")) return 9246;
+            all = (int)(wcsstr(url, L"&error=") - url);                   /* never under LINKLOG, when there is that much (a line of the log takes up to 48) */
+            for (n = (int)(wcsstr(url, L"&error=") - url) + 1; url[n] && url[n] != L'&'; n++) { }
+            if (n - all < LINKLOG - 48 && LINKMAX - all > LINKLOG) return 9246;
+            if (LINKMAX - all > LINKLOG + 300 && (SelfTestLink(url, L"&hitches=", other, sizeof other) < 0 || !strstr(other, "\nhitch: frame 0 took 90 ms"))) return 9246;
+        }
+        n = SelfTestLink(url, L"&measure=", got, sizeof got);
+        if (n == -2) return 9247;
+        for (all = NML; all >= 0; all--) {                                /* the most that fits, and nothing else */
+            if (all && !m.l[all - 1]) continue;
+            MeasureText(&m, all, text);
+            if (n >= 0 && !strcmp(text, got)) break;
+            if ((int)wcslen(url) - (n >= 0 ? UrlMeasure(got, NULL) + 9 : 0) + UrlMeasure(text, NULL) + 9 <= LINKMAX && UrlMeasure(text, NULL) + 9 <= LINKMEASURE) return 9247;
+        }
+        if (n >= 0 && all < 0) return 9247;
+        if (n >= 0) seen |= 1 << all;
+        if (pad == 0 && (!m.l[ML_WHERE] || !(n > 0 && !strncmp(got, "gt-where: ", 10)))) return 9247;
+        if (pad == 419 && !(seen & (seen - 1))) return 9247;              /* there were several lengths */
+    }
+
+    /* made-up logs of pieces: whatever stands in them, only whole lines with these starts are copied */
+    for (int r = 0; r < rounds; r++) {
+        static const char *const START[] = { "gt-where: first=", "gt-cache: ", "gt-buffers: ", "gt-stops: ", "fork-runs: s=", "latency: n ", "card-memory: now at ", "windows-sched: ", "memroutes: v=" };
+        for (k = 0, n = SelfTestNext(12); n > 0; n--) {
+            int kind = SelfTestNext(8);
+            if (kind < 3) k += SelfTestWindow(lg + k, SelfTestNext(4000), 40 + SelfTestNext(60), "15.3", SelfTestNext(8));
+            else if (kind == 3) k += sprintf(lg + k, FORK, n);
+            else if (kind == 4) k += sprintf(lg + k, CARD, SelfTestNext(2) ? "now" : "tight", n);
+            else if (kind == 5) k += sprintf(lg + k, LAT, n);
+            else k += sprintf(lg + k, "%sC:\\Users\\Name%s", START[SelfTestNext(9)], SelfTestNext(2) ? "\n" : "");
+            for (int cut = SelfTestNext(6) ? 0 : SelfTestNext(200); cut > 0 && k > 0; cut--) lg[--k] = 0;
+        }
+        lg[k] = 0;
+        all = MeasureFind(lg, &m);
+        IssueUrl(url, FIELDS, lg, r & 1, all ? &m : NULL);
+        n = SelfTestLink(url, L"&measure=", got, sizeof got);
+        if (wcslen(url) > LINKMAX || n == -2 || (n >= 0) != (all > 0) || strstr(got, "Name")) return 9248;
+        for (char *l = got, *nl; n > 0 && l; l = nl ? nl + 1 : NULL) {
+            nl = strchr(l, '\n'); if (nl) *nl = 0;
+            int known = !strncmp(l, "launcher: ", 10);
+            for (int i = 0; i < 9 && !known; i++) if (!strncmp(l, START[i], strlen(START[i]))) for (const char *p = lg; (p = strstr(p, l)) != NULL && !known; p++)
+                known = (p == lg || p[-1] == '\n') && (p[strlen(l)] == '\r' || p[strlen(l)] == '\n');
+            if (!known) return 9248;
+        }
+    }
     return 0;
 }
 
@@ -3956,6 +4331,7 @@ int LaunchSelfTest(void)
             if (strcmp(o, "gpu-last: 1\ngpu-last: 2\ngpu-last: 3\n--- Error ---\nit failed\nin two lines in x.cpp:1\nstack: 0x1")) return 9126;
         }
         {   int bad = SelfTestHitches(2000); if (bad) return bad; }
+        {   int bad = SelfTestMeasure(2000); if (bad) return bad; }
         {   /* a card that is short of room: the form gets the newest split, however far above, and only when memory was the end of it */
             static char lg[16000], plain[8000], o[800], p[800]; wchar_t w[240]; int k, m = 0;
             static const char NOW[] = "card-memory: now at 30s, 5120 of 7168 MiB, limit 5760: cached buffers 512 textures 1800 targets 900 engine copies 676 table 780 driver 452; PC 640\r\n";
@@ -4042,7 +4418,8 @@ int LaunchSelfTest(void)
         {   /* the numbers of test versions stay out of the issue form: behind a freeze it holds the freeze and the stacks, as without them */
             static const char GT[] = "gt-where: first=31.7 wait=4.2 cpu=93 | regs=5.5 tests=2.0 find=6.9 start=4.4 cache=41 record=5.1 events=2.6 fork=1.7 | idle=0.3 card=2.0 "
                 "upload=0.9 join=0.9 cap=0.0 other=0.1 | draws=3884 disp=820 fps=57 looks=2914\r\ngt-stops: stops=212 | regs=8901 stops=12 queue=12/340 card=3.0/77 | vertex=7600 "
-                "stops=3.1 queue=3.1/20 card=0.0/5.5 | shader=52000 stops=197 queue=190/2100 card=60/900 | writes=1640 by-address=1.2 looked=1.9\r\n";
+                "stops=3.1 queue=3.1/20 card=0.0/5.5 | shader=52000 stops=197 queue=190/2100 card=60/900 | writes=1640 by-address=1.2 looked=1.9\r\n"
+                "gt-cache: cache=38.0 targets=4.1 rest=2.1 | buf=9412/8105 pso=1392/1240\r\ngt-buffers: all=15.3 range=0.4 | map=610 newKiB=120\r\n";
             static const char FREEZE[] = "freeze: no new frame for 12 s (a long loading screen does that, too)\r\nthread-stacks: no new frame\r\n  Thread_Gpu: MasterSemaphore::Wait < "
                 "CommandScheduler::Finish\r\n  Thread_Present: vkQueuePresentKHR\r\n", CRASH[] = "--- Error ---\r\nvkQueueSubmit failed\r\nstack: 0x1 0x2\r\n";
             static char lg[8192]; char want[800], o[800];

@@ -108,7 +108,7 @@ to:
 # at: Settings > Graphics > Upscaling / PS5 Pro mode, a choice (button; 3 share the row)
 # at: Settings > Graphics > Frame generation, a choice (button; 3 share the row)
 # at: Settings > Graphics > Crowd, a choice (button; 3 share the row)
-# note: A switch is off, or nothing of this list. Very short: 7 letters
+# note: A switch is off, or nothing of this list. Stands beside the switch and in rows of choices: one word, up to about 11 letters
 en: Off
 to: Desligado
 
@@ -263,7 +263,7 @@ to:
 # at: Settings > Graphics > Crowd, a choice (button; 3 share the row)
 # at: Settings, a row
 # at: Values in the "Auto for my PC" message
-# note: A switch is on. Very short: 6 letters
+# note: A switch is on. Stands beside the switch and in rows of choices: one word, up to about 11 letters
 en: On
 to: Ligado
 
@@ -1452,6 +1452,11 @@ to:
 
 # at: Title of the message box Auto for my PC
 en: Auto for my PC
+to:
+
+# at: Message box: Report a problem
+# note: Only in test versions, the first sentence of the box, an empty line behind it. "the form" = the page on GitHub that opens. The measurements are numbers from the log: how fast the game ran and what it waited for
+en: This is a test version: the form gets the speed measurements of your last game, too.
 to:
 
 # at: Message box: Report a problem
