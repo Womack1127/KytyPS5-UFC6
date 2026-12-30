@@ -108,7 +108,7 @@ to: Con 60 FPS, los fotogramas llegan a un ritmo constante. Si tu PC no puede ma
 # at: Settings > Graphics > Upscaling / PS5 Pro mode, a choice (button; 3 share the row)
 # at: Settings > Graphics > Frame generation, a choice (button; 3 share the row)
 # at: Settings > Graphics > Crowd, a choice (button; 3 share the row)
-# note: A switch is off, or nothing of this list. Very short: 7 letters
+# note: A switch is off, or nothing of this list. Stands beside the switch and in rows of choices: one word, up to about 11 letters
 en: Off
 to: Desactivado
 
@@ -263,7 +263,7 @@ to: Efecto en los FPS: muy alto
 # at: Settings > Graphics > Crowd, a choice (button; 3 share the row)
 # at: Settings, a row
 # at: Values in the "Auto for my PC" message
-# note: A switch is on. Very short: 6 letters
+# note: A switch is on. Stands beside the switch and in rows of choices: one word, up to about 11 letters
 en: On
 to: Activado
 
