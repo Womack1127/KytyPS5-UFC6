@@ -40,8 +40,9 @@ constexpr const char *CARD_MEMORY = "CardMemory";
 // What the program writes to its log while this exists.
 class LogCapture {
 public:
-  LogCapture()
-      : m_path(std::filesystem::temp_directory_path() /
+  // `prefix`: which lines Lines() gives.
+  explicit LogCapture(std::string prefix = "card-memory: ")
+      : m_prefix(std::move(prefix)), m_path(std::filesystem::temp_directory_path() /
                ("card-memory-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()) + ".log")) {
     std::fflush(stdout);
     m_old = KYTY_TEST_DUP(KYTY_TEST_FILENO(stdout));
@@ -62,14 +63,14 @@ public:
     }
     return lines;
   }
-  // The "card-memory: " lines so far.
+  // The lines so far that begin with the prefix.
   std::vector<std::string> Lines() const {
     std::vector<std::string> lines;
     if (m_file != nullptr) {
       std::fflush(stdout);
       std::ifstream in(m_path);
       for (std::string line; std::getline(in, line);) {
-        if (line.starts_with("card-memory: ")) {
+        if (line.starts_with(m_prefix)) {
           lines.push_back(line);
         }
       }
@@ -78,6 +79,7 @@ public:
   }
 
 private:
+  std::string m_prefix;
   std::filesystem::path m_path;
   int m_old = -1;
   std::FILE *m_file = nullptr;

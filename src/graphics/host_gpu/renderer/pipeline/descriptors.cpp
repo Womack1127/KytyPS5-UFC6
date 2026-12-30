@@ -6517,16 +6517,24 @@ void RenderExecutor::CommitTemplateDescriptorBuffer(
 			vk::DescriptorBufferInfo sdata_view {};
 			if (verify_reuse_uploads) {
 				const auto& full_sdata = verify_full_stages[s]->shader_data;
-				if ((shader_data_span.size() != full_sdata.size() ||
-				     std::memcmp(shader_data_span.data(), full_sdata.data(),
-				                 shader_data_span.size() * sizeof(uint32_t)) != 0) &&
-				    out_result != nullptr && !out_result->upload_content_diff) {
+				const auto  other_word = [&](size_t k) {
+					return ((shader_data_span[k] ^ full_sdata[k]) &
+					        ~out_result->ResolvedOffsetBits(s, layout.memory_offset_dword, k)) != 0;
+				};
+				const auto differs = [&] {
+					bool any = shader_data_span.size() != full_sdata.size();
+					for (size_t k = 0; !any && k < shader_data_span.size(); k++) {
+						any = other_word(k);
+					}
+					return any;
+				};
+				if (out_result != nullptr && !out_result->upload_content_diff && differs()) {
 					out_result->upload_content_diff = true;
 					uint64_t     a                  = shader_data_span.size();
 					uint64_t     b                  = full_sdata.size();
 					const size_t n                  = std::min(shader_data_span.size(), full_sdata.size());
 					for (size_t k = 0; k < n; k++) {
-						if (shader_data_span[k] != full_sdata[k]) {
+						if (other_word(k)) {
 							a = (uint64_t {k} << 32u) | shader_data_span[k];
 							b = (uint64_t {k} << 32u) | full_sdata[k];
 							break;
@@ -6556,23 +6564,23 @@ void RenderExecutor::CommitTemplateDescriptorBuffer(
 		for (uint32_t i = 0; i < tstage.image_count; i++) {
 			const auto& timg  = tstage.images[i];
 			auto&       image = tex_cache.GetImage(timg.bound_id);
+			vk::ImageLayout                      dst_layout = vk::ImageLayout::eGeneral;
+			std::optional<ImageSubresourceRange> dst_range  = timg.range;
+			if ((timg.flags & 0x01u) != 0 || image.info.data.Empty()) {
+				dst_layout = vk::ImageLayout::eGeneral;
+			} else if (image.Lane().force_general && !image.info.IsDepth()) {
+				dst_layout = vk::ImageLayout::eGeneral;
+				dst_range  = std::nullopt;
+			} else {
+				const bool general = sample_general && !image.info.IsDepth() &&
+				                     image.backing.state.layout == vk::ImageLayout::eGeneral &&
+				                     image.backing.subresource_states.empty() &&
+				                     !(sample_general_ab && AbFeatureOff());
+				dst_layout = general                ? vk::ImageLayout::eGeneral
+				             : image.info.IsDepth() ? vk::ImageLayout::eDepthStencilReadOnlyOptimal
+				                                    : vk::ImageLayout::eShaderReadOnlyOptimal;
+			}
 			if (emit_vulkan) {
-				vk::ImageLayout                      dst_layout = vk::ImageLayout::eGeneral;
-				std::optional<ImageSubresourceRange> dst_range  = timg.range;
-				if ((timg.flags & 0x01u) != 0 || image.info.data.Empty()) {
-					dst_layout = vk::ImageLayout::eGeneral;
-				} else if (image.Lane().force_general && !image.info.IsDepth()) {
-					dst_layout = vk::ImageLayout::eGeneral;
-					dst_range  = std::nullopt;
-				} else {
-					const bool general = sample_general && !image.info.IsDepth() &&
-					                     image.backing.state.layout == vk::ImageLayout::eGeneral &&
-					                     image.backing.subresource_states.empty() &&
-					                     !(sample_general_ab && AbFeatureOff());
-					dst_layout = general                ? vk::ImageLayout::eGeneral
-					             : image.info.IsDepth() ? vk::ImageLayout::eDepthStencilReadOnlyOptimal
-					                                    : vk::ImageLayout::eShaderReadOnlyOptimal;
-				}
 				if (image.NeedsTransit(dst_layout, vk::AccessFlagBits2::eShaderRead, dst_range)) {
 					scheduler.EndRendering();
 					image.Transit(dst_layout, vk::AccessFlagBits2::eShaderRead, dst_range,
@@ -6582,6 +6590,8 @@ void RenderExecutor::CommitTemplateDescriptorBuffer(
 			const auto cur_layout = image.backing.state.layout;
 			if (out_result != nullptr) {
 				out_result->image_layouts[s][i] = cur_layout;
+				out_result->image_asked[s][i]   = dst_layout; // (Check mode: the normal way has made the change.)
+				out_result->image_ranges[s][i]  = dst_range;
 			}
 			if (cur_layout != timg.layout && (timg.flags & 0x08u) != 0) {
 				const uint64_t img_key =
@@ -6620,6 +6630,7 @@ void RenderExecutor::CommitTemplateDescriptorBuffer(
 		out_result->set1_size       = payload.set1_size;
 		out_result->patched_buffers = patched_buffers;
 		out_result->patched_images  = patched_images;
+		out_result->push_data       = push_data;
 		if (payload.set0_size != 0) {
 			const uint8_t* src0 = set_dirty[0] ? set0_work.data() : payload.set0_bytes.data();
 			std::memcpy(out_result->set0_bytes.data(), src0, payload.set0_size);

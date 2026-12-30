@@ -27,6 +27,7 @@
 #include "graphics/host_gpu/renderer/threadSampler.h"
 #include "graphics/host_gpu/renderer/debug.h"
 #include "graphics/host_gpu/renderer/depthRenderTarget.h"
+#include "graphics/host_gpu/renderer/drawTemplateCounts.h"
 #include "graphics/host_gpu/handleRegistry.h"
 #include "graphics/host_gpu/renderer/gpuZones.h"
 #include "graphics/host_gpu/renderer/hotPathLocks.h"
@@ -3095,221 +3096,29 @@ static bool VerifyDrawTemplateEnabled() noexcept {
 	return enabled;
 }
 
-struct DrawTemplateStats {
-	enum Reason : uint32_t {
-		Hit = 0,
-		NotIndexed,
-		Stages,
-		Unsupported,
-		TooLarge,
-		NoEntry,
-		PipelineInvalid,
-		TargetsMeta,
-		TargetsDirty,
-		ImagesDirty,
-		FeedbackOrClear,
-		Count
-	};
-	static constexpr std::array<const char*, Count> Names {
-	    "hit",      "not-indexed", "stages",     "unsupported", "too-large", "no-entry",
-	    "pipeline", "rt-meta",     "rt-dirty",   "img-dirty",   "feedback"};
+// The counts of the "draw-template: " line: one set for each table, see drawTemplateCounts.h.
+namespace TemplateCounts = DrawTemplateCounts;
+static_assert(TemplateCounts::BufReasonCount == RenderExecutor::DrawTemplateBufStats::Count);
+static_assert(TemplateCounts::MetaReasonCount == static_cast<uint32_t>(TextureCache::TemplateMetaReason::Count));
+static_assert(TemplateCounts::KeyPartCount == RenderExecutor::DrawTemplateKeyParts);
 
-	std::array<uint64_t, Count> reasons {};
-	uint64_t                    hit_tsc          = 0;
-	uint64_t                    hit_timed        = 0;
-	uint64_t                    miss_tsc         = 0;
-	uint64_t                    miss_timed       = 0;
-	uint64_t                    patched_buffers  = 0;
-	uint64_t                    patched_images   = 0;
-	uint64_t                    buf_kept_clean   = 0;
-	uint64_t                    buf_same_fast    = 0;
-	uint64_t                    buf_full_resolve = 0;
-	std::array<uint64_t, RenderExecutor::DrawTemplateBufStats::Count> buf_resolve_reasons {};
-	uint64_t verify_checked  = 0;
-	uint64_t verify_diff     = 0;
-	uint32_t verify_logs     = 0;
-	uint64_t calls           = 0;
-	// Per-key-part attribution for no-entry misses (zero cost on hits).
-	static constexpr uint32_t KeyPartCount     = RenderExecutor::DrawTemplateKeyParts;
-	static constexpr size_t   KeyPartTableSize = 4096;
-	static constexpr std::array<const char*, KeyPartCount> KeyPartNames {
-	    "cx", "prog", "topo", "vtx", "img", "smp"};
-	struct PartSlot {
-		uint64_t hash       = 0;
-		uint32_t last_frame = 0;
-	};
-	std::array<std::array<PartSlot, KeyPartTableSize>, KeyPartCount> part_tables {};
-	std::array<uint64_t, KeyPartCount>                               new_part_miss {};
-	uint64_t                                                         new_combo_miss = 0;
-	static constexpr size_t MetaSubCount = static_cast<size_t>(TextureCache::TemplateMetaReason::Count);
-	static constexpr std::array<const char*, MetaSubCount> MetaSubNames {
-	    "ok",            "c-valid",       "c-desc",        "c-meta",
-	    "c-gpudirty",    "c-dcc",         "c-keys",        "d-dlgen",
-	    "d-gen",         "d-stale",       "d-stencil-reuse","d-stencil-gctick",
-	    "d-st-restored", "d-st-noid",     "d-st-nogen",    "d-st-missing",
-	    "d-st-unreg",    "d-st-depthid",  "d-st-rebind",   "d-st-data",
-	    "d-st-extent",   "d-st-cpudirty", "d-st-bufmod",   "d-st-track",
-	    "d-st-rangegen", "d-st-alone",    "d-pfill",       "d-memo",
-	    "d-clear"};
-	std::array<uint64_t, MetaSubCount>                               meta_sub_miss {};
-	void NoteNoEntryParts(const std::array<uint64_t, KeyPartCount>& parts, uint32_t cur_frame) {
-		bool any_new = false;
-		for (uint32_t p = 0; p < KeyPartCount; p++) {
-			auto& slot = part_tables[p][parts[p] & (KeyPartTableSize - 1u)];
-			const bool seen_prev =
-			    slot.hash == parts[p] && slot.last_frame != 0 && cur_frame > slot.last_frame &&
-			    (cur_frame - slot.last_frame) <= 4u;
-			if (!seen_prev) {
-				new_part_miss[p]++;
-				any_new = true;
-			}
-			slot.hash       = parts[p];
-			slot.last_frame = cur_frame;
-		}
-		if (!any_new) {
-			new_combo_miss++;
-		}
-	}
-	void StampPartsOnHit(const std::array<uint64_t, KeyPartCount>& parts, uint32_t cur_frame) {
-		// Keep part tables fresh only occasionally (on frame change per slot).
-		for (uint32_t p = 0; p < KeyPartCount; p++) {
-			auto& slot = part_tables[p][parts[p] & (KeyPartTableSize - 1u)];
-			if (slot.hash != parts[p] || slot.last_frame != cur_frame) {
-				slot.hash       = parts[p];
-				slot.last_frame = cur_frame;
-			}
-		}
-	}
-	uint64_t                    window_start_tsc = DrawPhaseTimer::Now();
-	uint64_t                    window_start_tick = 0;
-	uint64_t                    window_start_frame = 0;
-	bool                        window_init      = false;
-	std::chrono::steady_clock::time_point window_start = std::chrono::steady_clock::now();
+void RenderExecutor::DrawTemplateCountsCloser::operator()(TemplateCounts::Thread* counts) const noexcept {
+	TemplateCounts::TheBook().Close(counts);
+}
 
-	void NoteVerifyDiff(const char* what, uint64_t a, uint64_t b) {
-		verify_diff++;
-		if (verify_logs < 64u) {
-			verify_logs++;
-			std::printf("draw-template verify-diff #%u: %s (tmpl=0x%" PRIx64 " vs full=0x%" PRIx64 ")\n",
-			            verify_logs, what, a, b);
-			std::fflush(stdout);
-		}
+// KYTY_VERIFY_DRAW_TEMPLATE=1: the template (`a`) and the normal way (`b`) differ. True when it printed a line of its own.
+static bool NoteTemplateDiff(TemplateCounts::Thread& counts, TemplateCounts::Diff diff, const char* what, uint64_t a,
+                             uint64_t b) {
+	counts.AddAt(TemplateCounts::Diffs, diff);
+	const uint32_t number = TemplateCounts::TheBook().TakeDiffLine();
+	if (number == 0) {
+		return false;
 	}
-
-	void MaybePrint(uint64_t cur_tick, uint64_t cur_frame,
-	                const std::vector<RenderExecutor::DrawTemplateTag>& tags) {
-		if (!window_init) {
-			window_init        = true;
-			window_start       = std::chrono::steady_clock::now();
-			window_start_tsc   = DrawPhaseTimer::Now();
-			window_start_tick  = cur_tick;
-			window_start_frame = cur_frame;
-			return;
-		}
-		if ((++calls & 4095u) != 0) {
-			return;
-		}
-		const auto now = std::chrono::steady_clock::now();
-		const auto dt_us =
-		    std::chrono::duration_cast<std::chrono::microseconds>(now - window_start).count();
-		if (dt_us < 5'000'000) {
-			return;
-		}
-		size_t active_entries = 0;
-		for (const auto& t: tags) {
-			active_entries += t.valid ? 1u : 0u;
-		}
-		const uint64_t now_tsc = DrawPhaseTimer::Now();
-		const double   us_per_tsc =
-		    (now_tsc > window_start_tsc)
-		        ? static_cast<double>(dt_us) / static_cast<double>(now_tsc - window_start_tsc)
-		        : 0.0;
-		uint64_t total = 0;
-		for (const auto c: reasons) {
-			total += c;
-		}
-		const double hit_pct =
-		    total != 0 ? 100.0 * static_cast<double>(reasons[Hit]) / static_cast<double>(total) : 0.0;
-		const double us_hit =
-		    hit_timed != 0 ? static_cast<double>(hit_tsc) * us_per_tsc / static_cast<double>(hit_timed)
-		                   : 0.0;
-		const double us_miss =
-		    miss_timed != 0
-		        ? static_cast<double>(miss_tsc) * us_per_tsc / static_cast<double>(miss_timed)
-		        : 0.0;
-		const uint64_t dframes = cur_frame > window_start_frame ? (cur_frame - window_start_frame) : 0;
-		const double   submits_per_f =
-		    dframes != 0 ? static_cast<double>(cur_tick - window_start_tick) / static_cast<double>(dframes)
-		                 : 0.0;
-		const double avg_patch_buf =
-		    reasons[Hit] != 0
-		        ? static_cast<double>(patched_buffers) / static_cast<double>(reasons[Hit])
-		        : 0.0;
-		std::string line = fmt::format(
-		    "draw-template: hits={}/{} ({:.1f}%) entries={} us/hit={:.2f} us/miss={:.2f} "
-		    "submits/f={:.1f} patch-buf={:.2f} patch-img={} verify-diff={}/{} | miss:",
-		    reasons[Hit], total, hit_pct, active_entries, us_hit, us_miss, submits_per_f,
-		    avg_patch_buf, patched_images, verify_diff, verify_checked);
-		for (uint32_t i = 1; i < Count; i++) {
-			if (reasons[i] != 0) {
-				line += fmt::format(" {}={}", Names[i], reasons[i]);
-			}
-		}
-		if (buf_kept_clean != 0 || buf_same_fast != 0 || buf_full_resolve != 0) {
-			line += fmt::format(" | buf: kept={} same={} full={}", buf_kept_clean, buf_same_fast,
-			                    buf_full_resolve);
-			if (buf_full_resolve != 0) {
-				line += " (";
-				bool first_r = true;
-				for (uint32_t r = 0; r < RenderExecutor::DrawTemplateBufStats::Count; r++) {
-					if (buf_resolve_reasons[r] != 0) {
-						if (!first_r) {
-							line += ' ';
-						}
-						first_r = false;
-						line += fmt::format("{}={}",
-						                    RenderExecutor::DrawTemplateBufStats::ResolveNames[r],
-						                    buf_resolve_reasons[r]);
-					}
-				}
-				line += ')';
-			}
-		}
-		if (reasons[TargetsMeta] != 0) {
-			line += " | rt-meta:";
-			for (size_t m = 1; m < MetaSubCount; m++) {
-				if (meta_sub_miss[m] != 0) {
-					line += fmt::format(" {}={}", MetaSubNames[m], meta_sub_miss[m]);
-				}
-			}
-		}
-		if (reasons[NoEntry] != 0) {
-			const double inv_ne = 100.0 / static_cast<double>(reasons[NoEntry]);
-			line += " | new:";
-			for (uint32_t p = 0; p < KeyPartCount; p++) {
-				line += fmt::format(" {}={:.1f}%", KeyPartNames[p],
-				                    static_cast<double>(new_part_miss[p]) * inv_ne);
-			}
-			line += fmt::format(" combo={:.1f}%", static_cast<double>(new_combo_miss) * inv_ne);
-		}
-		line += "\n";
-		std::fputs(line.c_str(), stdout);
-		std::fflush(stdout);
-
-		reasons.fill(0);
-		meta_sub_miss.fill(0);
-		new_part_miss.fill(0);
-		new_combo_miss = 0;
-		hit_tsc = hit_timed = miss_tsc = miss_timed = patched_buffers = patched_images = 0;
-		buf_kept_clean = buf_same_fast = buf_full_resolve = 0;
-		buf_resolve_reasons.fill(0);
-		window_start       = now;
-		window_start_tsc   = now_tsc;
-		window_start_tick  = cur_tick;
-		window_start_frame = cur_frame;
-	}
-};
-static DrawTemplateStats g_draw_template_stats;
+	std::printf("draw-template verify-diff #%u: %s: %s (tmpl=0x%" PRIx64 " vs full=0x%" PRIx64 ")\n", number,
+	            TemplateCounts::DiffNames[diff], what, a, b);
+	std::fflush(stdout);
+	return true;
+}
 
 static RenderExecutor::DrawTemplateDynamicState ComputeDynamicStateSnapshot(
     const CommandBuffer& buffer, const ShaderVertexInputInfo& vs_input_info,
@@ -3469,8 +3278,259 @@ static void ApplyTemplateDynamicState(const CommandBuffer& buffer, vk::CommandBu
 #endif
 }
 
+static void AddTemplateBufStats(TemplateCounts::Thread& counts, const RenderExecutor::DrawTemplateBufStats& stats) {
+	counts.Add(TemplateCounts::BufKept, stats.kept_clean);
+	counts.Add(TemplateCounts::BufSame, stats.same_buf_fast);
+	counts.Add(TemplateCounts::BufFull, stats.full_resolve);
+	for (uint32_t r = 0; r < TemplateCounts::BufReasonCount; r++) {
+		counts.AddAt(TemplateCounts::BufReasons, r, stats.resolve_reasons[r]);
+	}
+}
+
+// --- KYTY_VERIFY_DRAW_TEMPLATE=1: what a hit would set or record, against what the normal way has just set or recorded for
+// the same draw. Not one of these runs without the switch.
+
+static bool SameFloats(const float* a, const float* b, size_t count) noexcept {
+	for (size_t i = 0; i < count; i++) { // (The bits: the same NaN is no difference.)
+		if (a[i] != b[i] && std::bit_cast<uint32_t>(a[i]) != std::bit_cast<uint32_t>(b[i])) {
+			return false;
+		}
+	}
+	return true;
+}
+static uint64_t FloatPair(float a, float b) noexcept {
+	return (uint64_t {std::bit_cast<uint32_t>(a)} << 32u) | std::bit_cast<uint32_t>(b);
+}
+
+// `stored`: what ApplyTemplateDynamicState would set. `recorded`: what SetGraphicsDynamicParams has left on the command buffer,
+// so nothing is worked out a second time here, and a mistake in ComputeDynamicStateSnapshot shows as well as an old value.
+// What is switched off is not compared: then neither way sets it.
+static void CompareTemplateDynamicState(TemplateCounts::Thread&                         counts,
+                                        const RenderExecutor::DrawTemplateDynamicState& stored,
+                                        const CommandBuffer::GraphicsState&             recorded) {
+	if (!stored.valid || !recorded.fixed_valid || recorded.viewport_count != 1u || recorded.scissor_count != 1u) {
+		NoteTemplateDiff(counts, TemplateCounts::DiffState, "dynamic state is not there",
+		                 stored.valid ? 1u : 0u, (uint64_t {recorded.viewport_count} << 32u) | recorded.scissor_count);
+		return;
+	}
+	const auto state = [&counts](bool same, const char* what, uint64_t a, uint64_t b) {
+		if (!same) {
+			NoteTemplateDiff(counts, TemplateCounts::DiffState, what, a, b);
+		}
+	};
+	const auto& va = stored.viewport;
+	const auto& vb = recorded.viewports[0];
+	const std::array viewport_a {va.x, va.y, va.width, va.height, va.minDepth, va.maxDepth};
+	const std::array viewport_b {vb.x, vb.y, vb.width, vb.height, vb.minDepth, vb.maxDepth};
+	state(SameFloats(viewport_a.data(), viewport_b.data(), viewport_a.size()), "viewport", FloatPair(va.width, va.height),
+	      FloatPair(vb.width, vb.height));
+	state(stored.scissor == recorded.scissors[0], "scissor",
+	      (uint64_t {stored.scissor.extent.width} << 32u) | stored.scissor.extent.height,
+	      (uint64_t {recorded.scissors[0].extent.width} << 32u) | recorded.scissors[0].extent.height);
+	state(SameFloats(&stored.line_width, &recorded.line_width, 1), "line width", FloatPair(0.0f, stored.line_width),
+	      FloatPair(0.0f, recorded.line_width));
+	state(SameFloats(stored.blend_constants.data(), recorded.blend_constants.data(), 4), "blend constants",
+	      FloatPair(stored.blend_constants[0], stored.blend_constants[3]),
+	      FloatPair(recorded.blend_constants[0], recorded.blend_constants[3]));
+	state(stored.depth_test == recorded.depth_test && stored.depth_write == recorded.depth_write &&
+	          stored.depth_compare == recorded.depth_compare,
+	      "depth test", (uint64_t {stored.depth_test} << 32u) | (uint64_t {stored.depth_write} << 16u) |
+	                        static_cast<uint32_t>(stored.depth_compare),
+	      (uint64_t {recorded.depth_test} << 32u) | (uint64_t {recorded.depth_write} << 16u) |
+	          static_cast<uint32_t>(recorded.depth_compare));
+	state(stored.depth_bias == recorded.depth_bias, "depth bias on", stored.depth_bias, recorded.depth_bias);
+	state(stored.stencil_test == recorded.stencil_test, "stencil test on", stored.stencil_test, recorded.stencil_test);
+
+	if (stored.depth_bias == VK_TRUE && recorded.depth_bias == VK_TRUE &&
+	    (!recorded.bias_valid || !SameFloats(stored.bias.data(), recorded.bias.data(), stored.bias.size()))) {
+		NoteTemplateDiff(counts, TemplateCounts::DiffBias, "depth bias", FloatPair(stored.bias[0], stored.bias[2]),
+		                 FloatPair(recorded.bias[0], recorded.bias[2]));
+	}
+	if (stored.stencil_test == VK_TRUE && recorded.stencil_test == VK_TRUE) {
+		for (size_t face = 0; face < stored.stencil.size(); face++) {
+			const auto& a = stored.stencil[face];
+			const auto& b = recorded.stencil[face];
+			if (!recorded.stencil_valid || a != b) {
+				const auto words = [](const vk::StencilOpState& s) {
+					return (uint64_t {static_cast<uint32_t>(s.failOp) & 0xfu} << 44u) |
+					       (uint64_t {static_cast<uint32_t>(s.passOp) & 0xfu} << 40u) |
+					       (uint64_t {static_cast<uint32_t>(s.depthFailOp) & 0xfu} << 36u) |
+					       (uint64_t {static_cast<uint32_t>(s.compareOp) & 0xfu} << 32u) |
+					       (uint64_t {s.compareMask & 0xffu} << 16u) | (uint64_t {s.writeMask & 0xffu} << 8u) |
+					       (s.reference & 0xffu);
+				};
+				NoteTemplateDiff(counts, TemplateCounts::DiffStencil, face == 0 ? "stencil front" : "stencil back",
+				                 words(a), words(b));
+			}
+		}
+	}
+#if !defined(__APPLE__)
+	const auto targets = std::min<uint32_t>(stored.color_write_count, RENDER_COLOR_ATTACHMENTS_MAX);
+	if (stored.color_write_count != recorded.color_write_count ||
+	    !std::equal(stored.color_write.begin(), stored.color_write.begin() + targets, recorded.color_write.begin())) {
+		const auto words = [](uint32_t count, const auto& write) {
+			uint64_t bits = uint64_t {count} << 32u;
+			for (size_t i = 0; i < write.size(); i++) {
+				bits |= write[i] != VK_FALSE ? uint64_t {1} << i : 0u;
+			}
+			return bits;
+		};
+		NoteTemplateDiff(counts, TemplateCounts::DiffMask, "color write",
+		                 words(stored.color_write_count, stored.color_write),
+		                 words(recorded.color_write_count, recorded.color_write));
+	}
+#endif
+}
+
+// The targets: what a hit gives to Image::Transit and BeginRendering, against what AcquireRenderTargets made for this draw.
+static void CompareTemplateTargets(TemplateCounts::Thread& counts, const RenderExecutor::DrawTemplatePayload& payload,
+                                   const DrawRenderState& state, const RenderState& rendering,
+                                   vk::ImageAspectFlags feedback_aspects, vk::AccessFlags2 depth_access) {
+	const auto differ = [&counts](bool different, const char* what, uint64_t a, uint64_t b) {
+		if (different) {
+			NoteTemplateDiff(counts, TemplateCounts::DiffTarget, what, a, b);
+		}
+	};
+	const auto range_of = [](const ImageViewInfo& view) {
+		return ImageSubresourceRange {view.base_level, view.level_count, view.base_layer, view.layer_count};
+	};
+	const auto& a = payload.render_state;
+	const auto& b = rendering;
+	differ(static_cast<bool>(feedback_aspects), "feedback loop", 0,
+	       static_cast<uint32_t>(static_cast<vk::ImageAspectFlags::MaskType>(feedback_aspects)));
+	differ(a.width != b.width || a.height != b.height, "rt-size", (uint64_t {a.width} << 32u) | a.height,
+	       (uint64_t {b.width} << 32u) | b.height);
+	differ(a.num_layers != b.num_layers || a.num_color_attachments != b.num_color_attachments, "rt-count",
+	       (uint64_t {a.num_layers} << 32u) | a.num_color_attachments,
+	       (uint64_t {b.num_layers} << 32u) | b.num_color_attachments);
+	for (uint32_t i = 0; i < RENDER_COLOR_ATTACHMENTS_MAX; i++) {
+		const auto& ca = a.color_attachments[i];
+		const auto& cb = b.color_attachments[i];
+		differ(ca.image_view != cb.image_view || ca.image_layout != cb.image_layout || ca.is_clear != cb.is_clear,
+		       "rt-color-attachment", static_cast<uint64_t>(ca.image_layout), static_cast<uint64_t>(cb.image_layout));
+	}
+	const auto& da = a.depth_stencil_attachment;
+	const auto& db = b.depth_stencil_attachment;
+	// (No template clears: a clear of the normal way shows in the flags, so its value does not have to be compared.)
+	differ(da.image_view != db.image_view || da.image_layout != db.image_layout || da.has_depth != db.has_depth ||
+	           da.depth_clear != db.depth_clear || da.has_stencil != db.has_stencil ||
+	           da.stencil_clear != db.stencil_clear,
+	       "rt-depth-attachment", static_cast<uint64_t>(da.image_layout), static_cast<uint64_t>(db.image_layout));
+
+	// The layout changes in front of the pass.
+	differ(payload.color_count != state.color_count, "color targets", payload.color_count, state.color_count);
+	for (uint32_t i = 0; i < std::min<uint32_t>(payload.color_count, state.color_count); i++) {
+		const auto& ta = payload.colors[i];
+		const auto& tb = state.color_info[i];
+		differ(ta.image_id != tb.image_id || ta.target_slot != tb.target_slot, "color target", ta.image_id.index,
+		       tb.image_id.index);
+		differ(ta.range != range_of(tb.desc.view_info), "color target range",
+		       (uint64_t {ta.range.base_level} << 32u) | ta.range.base_layer,
+		       (uint64_t {tb.desc.view_info.base_level} << 32u) | tb.desc.view_info.base_layer);
+		if (tb.target_slot < RENDER_COLOR_ATTACHMENTS_MAX) {
+			differ(ta.layout != b.color_attachments[tb.target_slot].image_layout, "color target layout",
+			       static_cast<uint64_t>(ta.layout),
+			       static_cast<uint64_t>(b.color_attachments[tb.target_slot].image_layout));
+		}
+	}
+	const bool has_depth = static_cast<bool>(state.depth_info.image_id);
+	differ((payload.has_depth != 0) != has_depth, "depth target there", payload.has_depth, has_depth ? 1u : 0u);
+	if (payload.has_depth != 0 && has_depth) {
+		differ(payload.depth_info.image_id != state.depth_info.image_id, "depth target",
+		       payload.depth_info.image_id.index, state.depth_info.image_id.index);
+		differ(range_of(payload.depth_info.desc.view_info) != range_of(state.depth_info.desc.view_info),
+		       "depth target range", payload.depth_info.desc.view_info.base_layer,
+		       state.depth_info.desc.view_info.base_layer);
+		differ(payload.depth_layout != db.image_layout || payload.depth_access != depth_access, "depth target layout",
+		       (static_cast<uint64_t>(static_cast<vk::AccessFlags2::MaskType>(payload.depth_access)) << 32u) |
+		           static_cast<uint32_t>(payload.depth_layout),
+		       (static_cast<uint64_t>(static_cast<vk::AccessFlags2::MaskType>(depth_access)) << 32u) |
+		           static_cast<uint32_t>(db.image_layout));
+	}
+}
+
+// Whether all of `range` (nothing: the whole image) is in `layout`.
+static bool ImageHasLayout(const Image& image, const std::optional<ImageSubresourceRange>& range, vk::ImageLayout layout) {
+	const auto& states = image.backing.subresource_states;
+	if (states.empty()) {
+		return image.backing.state.layout == layout;
+	}
+	const auto& all    = image.info.resources;
+	auto        inside = range.value_or(ImageSubresourceRange {0, all.levels, 0, all.layers});
+	if (image.info.IsVolume()) { // As Image::GetBarriers.
+		inside.base_layer  = 0;
+		inside.layer_count = 1;
+	}
+	for (uint32_t level = inside.base_level; level < inside.base_level + inside.level_count; level++) {
+		for (uint32_t layer = inside.base_layer; layer < inside.base_layer + inside.layer_count; layer++) {
+			const size_t index = size_t {level} * all.layers + layer;
+			if (index >= states.size() || states[index].layout != layout) {
+				return false;
+			}
+		}
+	}
+	return true;
+}
+
+// The pictures the shaders read: which, which part, and the layout that a hit would ask for (the normal way has made its
+// layout changes, so the picture is in the layout that the draw really used).
+static void CompareTemplateImages(TemplateCounts::Thread& counts, const RenderExecutor::DrawTemplatePayload& payload,
+                                  const RenderExecutor::DrawTemplateCommitResult& result,
+                                  std::span<PreparedBindings* const> stages, TextureCache& cache) {
+	const auto differ = [&counts](bool different, const char* what, uint64_t a, uint64_t b) {
+		if (different) {
+			NoteTemplateDiff(counts, TemplateCounts::DiffImage, what, a, b);
+		}
+	};
+	for (size_t s = 0; s < stages.size() && s < payload.stage_count; s++) {
+		const auto&  stored = payload.stages[s];
+		const auto&  images = stages[s]->images;
+		differ(stored.image_count != images.size(), "image count", stored.image_count, images.size());
+		const size_t count = std::min<size_t>(stored.image_count, images.size());
+		for (size_t i = 0; i < count; i++) {
+			const auto&                 a    = stored.images[i];
+			const auto&                 b    = images[i];
+			const auto&                 view = b.desc.view_info;
+			const ImageSubresourceRange range {view.base_level, view.level_count, view.base_layer, view.layer_count};
+			differ(a.bound_id != b.image_id || a.view != b.image_view, "image", a.bound_id.index, b.image_id.index);
+			differ(a.range != range, "image range", (uint64_t {a.range.base_level} << 32u) | a.range.base_layer,
+			       (uint64_t {range.base_level} << 32u) | range.base_layer);
+			differ(result.image_layouts[s][i] != b.layout, "image-layout",
+			       static_cast<uint64_t>(result.image_layouts[s][i]), static_cast<uint64_t>(b.layout));
+			differ(!ImageHasLayout(cache.GetImage(a.bound_id), result.image_ranges[s][i], result.image_asked[s][i]),
+			       "image layout asked for", static_cast<uint64_t>(result.image_asked[s][i]),
+			       static_cast<uint64_t>(b.layout));
+		}
+	}
+}
+
+// The push words of a hit against the ones CommitBindings has pushed: each stage's shader data at its place.
+static void CompareTemplatePushWords(TemplateCounts::Thread&                         counts,
+                                     const RenderExecutor::DrawTemplateCommitResult& result,
+                                     std::span<PreparedBindings* const>              stages) {
+	ShaderRecompiler::IR::PushData pushed {};
+	std::array<uint32_t, ShaderRecompiler::IR::PushData::DwordCount> ignored {};
+	for (size_t s = 0; s < stages.size() && s < RenderExecutor::DrawTemplateMaxStages; s++) {
+		const auto& layout = stages[s]->runtime->program->bindings;
+		if (!layout.UsesPushData()) {
+			continue;
+		}
+		std::ranges::copy(stages[s]->shader_data, pushed.dwords.begin() + layout.push_data_start_dword);
+		for (size_t k = 0; k < stages[s]->shader_data.size(); k++) {
+			ignored[layout.push_data_start_dword + k] = result.ResolvedOffsetBits(s, layout.memory_offset_dword, k);
+		}
+	}
+	for (size_t k = 0; k < pushed.dwords.size(); k++) {
+		if (((pushed.dwords[k] ^ result.push_data.dwords[k]) & ~ignored[k]) != 0) {
+			NoteTemplateDiff(counts, TemplateCounts::DiffPush, "push word",
+			                 (uint64_t {k} << 32u) | result.push_data.dwords[k], (uint64_t {k} << 32u) | pushed.dwords[k]);
+			return; // The first one names it.
+		}
+	}
+}
+
 static bool DrawTemplateStageEligible(const ShaderStageRuntime& runtime,
-                                      DrawTemplateStats::Reason& out_reason) {
+                                      TemplateCounts::Reason& out_reason) {
 	const auto& program  = *runtime.program;
 	const auto& snapshot = *runtime.resources;
 	if (program.info.uses_dma || program.has_address_writes || program.bindings.table ||
@@ -3479,25 +3539,25 @@ static bool DrawTemplateStageEligible(const ShaderStageRuntime& runtime,
 	    !snapshot.specialization_reads.empty() ||
 	    ShaderRecompiler::IR::FindBinding(program.bindings,
 	                                      ShaderRecompiler::IR::DescriptorBindingKind::Gds) != nullptr) {
-		out_reason = DrawTemplateStats::Unsupported;
+		out_reason = TemplateCounts::Unsupported;
 		return false;
 	}
 	if (program.info.images.size() > RenderExecutor::DrawTemplateMaxImages ||
 	    program.info.buffers.size() > RenderExecutor::DrawTemplateMaxBuffers) {
-		out_reason = DrawTemplateStats::TooLarge;
+		out_reason = TemplateCounts::TooLarge;
 		return false;
 	}
 	for (const auto& res: program.info.buffers) {
 		if (res.indirect_root != ShaderRecompiler::IR::BufferResource::NoIndirectBuffer ||
 		    !res.indirect_resources.empty() ||
 		    res.image_alias != ShaderRecompiler::IR::BufferResource::NoImageAlias) {
-			out_reason = DrawTemplateStats::Unsupported;
+			out_reason = TemplateCounts::Unsupported;
 			return false;
 		}
 	}
 	for (const auto& res: program.info.images) {
 		if (res.written || res.bindless || res.mip_mode == ShaderRecompiler::IR::ImageMipMode::Dynamic) {
-			out_reason = DrawTemplateStats::Unsupported;
+			out_reason = TemplateCounts::Unsupported;
 			return false;
 		}
 	}
@@ -3522,17 +3582,28 @@ bool RenderExecutor::DrawTemplateLookup(CommandBuffer& buffer, const DrawCallInf
 	}
 
 	m_draw_template_active.start_tsc = DrawPhaseTimer::Now();
-	auto& stats                      = g_draw_template_stats;
+	const auto now = [this] {
+		return TemplateCounts::Moment {.tick  = m_context.GetCommandScheduler().CurrentTick(),
+		                               .frame = g_draw_memo_frame,
+		                               .tsc   = m_draw_template_active.start_tsc};
+	};
 	if (m_draw_template_tags.empty()) [[unlikely]] {
 		m_draw_template_tags.resize(DrawTemplatePoolSize);
 		m_draw_template_payloads.resize(DrawTemplatePoolSize);
 		m_draw_template_sightings.resize(DrawTemplateSightingSize);
+		m_draw_template_counts.reset(TemplateCounts::TheBook().Open(
+		    m_draw_template_tags.capacity() * sizeof(DrawTemplateTag) +
+		        m_draw_template_payloads.capacity() * sizeof(DrawTemplatePayload) +
+		        m_draw_template_sightings.capacity() * sizeof(DrawTemplateSighting),
+		    now()));
 	}
-	stats.MaybePrint(m_context.GetCommandScheduler().CurrentTick(), g_draw_memo_frame,
-	                 m_draw_template_tags);
+	auto& counts = *m_draw_template_counts;
+	if (counts.LookAtClock()) [[unlikely]] {
+		TemplateCounts::TheBook().PrintIfDue(now());
+	}
 
-	const auto fail = [&](DrawTemplateStats::Reason r) -> bool {
-		stats.reasons[r]++;
+	const auto fail = [&](TemplateCounts::Reason r) -> bool {
+		counts.AddAt(TemplateCounts::Reasons, r);
 		return false;
 	};
 
@@ -3540,15 +3611,15 @@ bool RenderExecutor::DrawTemplateLookup(CommandBuffer& buffer, const DrawCallInf
 	    buffer.GetRegisters().GetRenderControl().copy_depth_to_color ||
 	    FlightRecorderEnabled() || !TargetReuseEnabled() ||
 	    DebugDepthOverride(state.ps_active ? state.PsInputInfo().stage.program->shader_hash : 0) != 0) {
-		return fail(DrawTemplateStats::NotIndexed);
+		return fail(TemplateCounts::NotIndexed);
 	}
 	const auto& vertex = state.VertexInfo(0);
 	if (state.programs.VertexStageCount() != 1 || vertex.stage.program->stage == ShaderType::Mesh) {
-		return fail(DrawTemplateStats::Stages);
+		return fail(TemplateCounts::Stages);
 	}
 	// No per-program eligibility cache: the snapshot it reads is refreshed per draw, and
 	// permutation vectors reallocate, so a freed program address can come back as another program.
-	DrawTemplateStats::Reason stage_reason = DrawTemplateStats::Unsupported;
+	TemplateCounts::Reason stage_reason = TemplateCounts::Unsupported;
 	if (!DrawTemplateStageEligible(vertex.stage, stage_reason)) {
 		return fail(stage_reason);
 	}
@@ -3581,7 +3652,7 @@ bool RenderExecutor::DrawTemplateLookup(CommandBuffer& buffer, const DrawCallInf
 	for (int a = 0; a < vertex.resources_num; a++) {
 		const int binding = vertex.resources_dst[a].buffer_index;
 		if (binding < 0 || binding >= vertex.buffers_num) {
-			return fail(DrawTemplateStats::Unsupported);
+			return fail(TemplateCounts::Unsupported);
 		}
 		const uint32_t off =
 		    static_cast<uint32_t>(vertex.resources[a].Base48() - vertex.buffers[binding].addr);
@@ -3646,7 +3717,7 @@ bool RenderExecutor::DrawTemplateLookup(CommandBuffer& buffer, const DrawCallInf
 	}
 	if (hit_slot == UINT32_MAX) {
 		m_draw_template_active.slot = evict;
-		stats.NoteNoEntryParts(parts, cur_frame);
+		counts.NoteNoEntryParts(parts, cur_frame);
 		// Two-frame sighting gate: only build a full template payload once a key has
 		// been seen in two different frames, keeping one-shot miss overhead < 0.05 us/draw.
 		auto& sight = m_draw_template_sightings[key[0] & (DrawTemplateSightingSize - 1u)];
@@ -3657,13 +3728,13 @@ bool RenderExecutor::DrawTemplateLookup(CommandBuffer& buffer, const DrawCallInf
 			sight.key_lo = key[0];
 			sight.frame  = cur_frame;
 		}
-		return fail(DrawTemplateStats::NoEntry);
+		return fail(TemplateCounts::NoEntry);
 	}
 
 	m_draw_template_active.slot = hit_slot;
 	auto& tag                   = m_draw_template_tags[hit_slot];
 	auto& payload               = m_draw_template_payloads[hit_slot];
-	const auto fail_existing    = [&](DrawTemplateStats::Reason r, bool allow_rerecord) -> bool {
+	const auto fail_existing    = [&](TemplateCounts::Reason r, bool allow_rerecord) -> bool {
 		// Only re-record on structural invalidations (pipeline/image/target view replaced),
 		// at most once per frame. Transient meta/clear misses leave the template intact so
 		// tail pays 0 ns and the very next draw in the pass hits immediately.
@@ -3679,7 +3750,7 @@ bool RenderExecutor::DrawTemplateLookup(CommandBuffer& buffer, const DrawCallInf
 	    payload.stages[0].program != vertex.stage.program ||
 	    (state.ps_active && (payload.stage_count < 2 ||
 	                         payload.stages[1].program != state.PsInputInfo().stage.program))) {
-		return fail_existing(DrawTemplateStats::PipelineInvalid, true);
+		return fail_existing(TemplateCounts::PipelineInvalid, true);
 	}
 
 	// 2. Per-target depth/HTile, render-target, and color-clear (DCC/CMASK) validation.
@@ -3693,20 +3764,20 @@ bool RenderExecutor::DrawTemplateLookup(CommandBuffer& buffer, const DrawCallInf
 	if (payload.has_depth) {
 		const auto& d = payload.depth_info;
 		if (d.depth_clear_enable || d.stencil_clear_enable) {
-			return fail_existing(DrawTemplateStats::TargetsDirty, true);
+			return fail_existing(TemplateCounts::TargetsDirty, true);
 		}
 		const auto* owner = cache.m_slot_images.try_get(d.image_id);
 		if (owner == nullptr || !owner->registered || owner->binding.needs_rebind ||
 		    owner->backing.samples != d.desc.info.samples ||
 		    (!same_iset && cache.ImageGeneration(d.image_id) != payload.depth_range_gen)) {
-			return fail_existing(DrawTemplateStats::TargetsDirty, true);
+			return fail_existing(TemplateCounts::TargetsDirty, true);
 		}
 		const auto mr = cache.IsDepthTargetTemplateCurrent(
 		    d.image_id, payload.depth_view_gen, payload.depth_htile_download_gen, d.desc);
 		if (mr != TextureCache::TemplateMetaReason::Ok) {
-			stats.meta_sub_miss[static_cast<size_t>(mr)]++;
+			counts.AddAt(TemplateCounts::MetaReasons, static_cast<uint32_t>(mr));
 			const bool re_rec = (mr == TextureCache::TemplateMetaReason::DepthDlGen);
-			return fail_existing(DrawTemplateStats::TargetsMeta, re_rec);
+			return fail_existing(TemplateCounts::TargetsMeta, re_rec);
 		}
 	}
 
@@ -3717,14 +3788,14 @@ bool RenderExecutor::DrawTemplateLookup(CommandBuffer& buffer, const DrawCallInf
 		    owner->depth_id || owner->backing.samples != c.samples ||
 		    (!same_iset && cache.ImageGeneration(c.image_id) != c.range_gen) ||
 		    !cache.IsRenderTargetCurrent(c.image_id, c.view_gen)) {
-			return fail_existing(DrawTemplateStats::TargetsDirty, true);
+			return fail_existing(TemplateCounts::TargetsDirty, true);
 		}
 		if (c.has_color_meta) {
 			const auto mr =
 			    cache.IsColorClearTemplateCurrent(c.image_id, c.desc, c.metadata_base_layer);
 			if (mr != TextureCache::TemplateMetaReason::Ok) {
-				stats.meta_sub_miss[static_cast<size_t>(mr)]++;
-				return fail_existing(DrawTemplateStats::TargetsMeta, false);
+				counts.AddAt(TemplateCounts::MetaReasons, static_cast<uint32_t>(mr));
+				return fail_existing(TemplateCounts::TargetsMeta, false);
 			}
 		}
 	}
@@ -3739,20 +3810,20 @@ bool RenderExecutor::DrawTemplateLookup(CommandBuffer& buffer, const DrawCallInf
 			}
 			const auto* found_owner = cache.m_slot_images.try_get(timg.found_id);
 			if (found_owner == nullptr || !found_owner->registered) {
-				return fail_existing(DrawTemplateStats::ImagesDirty, true);
+				return fail_existing(TemplateCounts::ImagesDirty, true);
 			}
 			const auto depth_id = found_owner->depth_id;
 			if ((depth_id ? depth_id : timg.found_id) != timg.bound_id) {
-				return fail_existing(DrawTemplateStats::ImagesDirty, true);
+				return fail_existing(TemplateCounts::ImagesDirty, true);
 			}
 			if (same_iset) [[likely]] {
 				if (!cache.IsTextureClean(timg.bound_id)) {
-					return fail_existing(DrawTemplateStats::ImagesDirty, true);
+					return fail_existing(TemplateCounts::ImagesDirty, true);
 				}
 			} else {
 				if (cache.ImageGeneration(timg.found_id) != timg.range_gen ||
 				    !cache.IsTextureCurrent(timg.bound_id, timg.view_gen)) {
-					return fail_existing(DrawTemplateStats::ImagesDirty, true);
+					return fail_existing(TemplateCounts::ImagesDirty, true);
 				}
 			}
 		}
@@ -3813,7 +3884,7 @@ bool RenderExecutor::DrawTemplateLookup(CommandBuffer& buffer, const DrawCallInf
 	}
 	if (target_sampled) {
 		ResetBindings();
-		return fail_existing(DrawTemplateStats::FeedbackOrClear, false);
+		return fail_existing(TemplateCounts::FeedbackOrClear, false);
 	}
 
 	// Replay mip-stats counter side effects.
@@ -3846,14 +3917,15 @@ bool RenderExecutor::DrawTemplateLookup(CommandBuffer& buffer, const DrawCallInf
 
 	tag.last_frame = cur_frame;
 	m_draw_template_active.hit                = true;
-	stats.reasons[DrawTemplateStats::Hit]++;
+	counts.AddAt(TemplateCounts::Reasons, TemplateCounts::Hit);
 	return true;
 }
 
 void RenderExecutor::VerifyTemplateBuffersPreSync(const DrawRenderState& state) {
 	// Runs BEFORE PrepareBindings / FindBuffers / RebindBuffers in verify mode so that any
 	// skipped CPU upload (SynchronizeBuffer) or image->buffer sync (SynchronizeBufferFromImage)
-	// is caught before the full path can perform the sync and hide it.
+	// is caught before the full path can perform the sync and hide it. And it notes which buffers a hit would look up
+	// anew now: the full path may bring their bytes to the card, and then they look kept when the check runs behind it.
 	const auto& payload   = m_draw_template_payloads[m_draw_template_active.slot];
 	auto&       buf_cache = m_context.GetBufferCache();
 	auto&       tex_cache = m_context.GetTextureCache();
@@ -3870,10 +3942,13 @@ void RenderExecutor::VerifyTemplateBuffersPreSync(const DrawRenderState& state) 
 		runtimes[1] = &state.PsInputInfo().stage;
 	}
 
+	m_draw_template_looked_up = {};
 	for (uint32_t s = 0; s < payload.stage_count; s++) {
 		const auto& snapshot = *runtimes[s]->resources;
 		const auto& tstage   = payload.stages[s];
 		for (uint32_t i = 0; i < tstage.buffer_count; i++) {
+			const auto looked_up = static_cast<uint16_t>(1u << i);
+			m_draw_template_looked_up[s] |= looked_up;
 			const auto& tbuf      = tstage.buffers[i];
 			const auto& value     = snapshot.buffers[i];
 			const bool  written   = (tbuf.flags & 0x01u) != 0;
@@ -3891,13 +3966,14 @@ void RenderExecutor::VerifyTemplateBuffersPreSync(const DrawRenderState& state) 
 			    (!formatted || tbuf.image_set == image_set) &&
 			    buf_cache.KeepReadBinding(tbuf.id, tbuf.address, tbuf.clamped_size)) {
 				if (buf_cache.IsRegionCpuModified(tbuf.address, tbuf.clamped_size)) {
-					g_draw_template_stats.NoteVerifyDiff("pre-sync-kept-cpu-dirty", tbuf.address,
+					NoteTemplateDiff(*m_draw_template_counts, TemplateCounts::DiffBuf, "pre-sync-kept-cpu-dirty", tbuf.address,
 					                                     tbuf.clamped_size);
 				}
 				if (formatted && tex_cache.HasImageStartingAt(tbuf.address, tbuf.clamped_size)) {
-					g_draw_template_stats.NoteVerifyDiff("pre-sync-kept-texel-img", tbuf.address,
+					NoteTemplateDiff(*m_draw_template_counts, TemplateCounts::DiffBuf, "pre-sync-kept-texel-img", tbuf.address,
 					                                     tbuf.clamped_size);
 				}
+				m_draw_template_looked_up[s] &= static_cast<uint16_t>(~looked_up);
 				continue;
 			}
 			if (!formatted && !vsharp_eq) {
@@ -3924,8 +4000,11 @@ void RenderExecutor::VerifyTemplateBuffersPreSync(const DrawRenderState& state) 
 					                                               fast_bda)) ||
 					     buf_cache.TryKeepReadAnyBuffer(address, requested_size, false, fast_id,
 					                                    fast_vk_buf, fast_offset, fast_bda));
+					if (fast_hit) {
+						m_draw_template_looked_up[s] &= static_cast<uint16_t>(~looked_up);
+					}
 					if (fast_hit && buf_cache.IsRegionCpuModified(address, requested_size)) {
-						g_draw_template_stats.NoteVerifyDiff("pre-sync-fast-cpu-dirty", address,
+						NoteTemplateDiff(*m_draw_template_counts, TemplateCounts::DiffBuf, "pre-sync-fast-cpu-dirty", address,
 						                                     requested_size);
 					}
 				}
@@ -4125,10 +4204,13 @@ void RenderExecutor::DrawTemplateRecord(CommandBuffer& buffer, const DrawRenderS
 	payload.write_stages     = write_stages;
 	payload.has_shader_write = write_stages ? 1u : 0u;
 
+	const bool had_entry = tag.valid != 0;
 	if (!BuildTemplateDescriptorBlocks(*pipeline, stages, payload)) {
 		tag.valid = 0;
+		m_draw_template_counts->Add(TemplateCounts::Entries, had_entry ? ~uint64_t {0} : 0u); // One less.
 		return;
 	}
+	m_draw_template_counts->Add(TemplateCounts::Entries, had_entry ? 0u : 1u);
 	tag.key_lo            = m_draw_template_active.key[0];
 	tag.key_hi            = m_draw_template_active.key[1];
 	tag.last_frame        = static_cast<uint32_t>(g_draw_memo_frame);
@@ -5971,14 +6053,10 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
 				    buffer, pipeline, payload,
 				    std::span<const ShaderStageRuntime* const> {runtimes.data(), payload.stage_count},
 				    true, nullptr, &buf_stats);
-				g_draw_template_stats.patched_buffers  += buf_stats.patched_buffers;
-				g_draw_template_stats.patched_images   += buf_stats.patched_images;
-				g_draw_template_stats.buf_kept_clean   += buf_stats.kept_clean;
-				g_draw_template_stats.buf_same_fast    += buf_stats.same_buf_fast;
-				g_draw_template_stats.buf_full_resolve += buf_stats.full_resolve;
-				for (uint32_t r = 0; r < DrawTemplateBufStats::Count; r++) {
-					g_draw_template_stats.buf_resolve_reasons[r] += buf_stats.resolve_reasons[r];
-				}
+				auto& counts = *self.m_draw_template_counts;
+				counts.Add(TemplateCounts::PatchedBuffers, buf_stats.patched_buffers);
+				counts.Add(TemplateCounts::PatchedImages, buf_stats.patched_images);
+				AddTemplateBufStats(counts, buf_stats);
 				CommitIndexBuffer(buffer, vk_buffer, index_binding);
 				if (state.ps_active && state.PsInputInfo().id_buffer_slot != UINT32_MAX) {
 					const uint32_t object_id = buffer.GetUserConfig().GetObjectId();
@@ -6033,8 +6111,9 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
 				self.m_context.GetBufferCache().OnCommandRecorded();
 			}
 			g_draw_phases.Mark(DrawPhaseTimer::Record);
-			g_draw_template_stats.hit_tsc += DrawPhaseTimer::Now() - self.m_draw_template_active.start_tsc;
-			g_draw_template_stats.hit_timed++;
+			auto& counts = *self.m_draw_template_counts;
+			counts.Add(TemplateCounts::HitTsc, DrawPhaseTimer::Now() - self.m_draw_template_active.start_tsc);
+			counts.Add(TemplateCounts::HitTimed);
 			self.m_draw_template_active = {};
 			return;
 		}
@@ -6209,69 +6288,33 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
 		    RenderExecutor& self, CommandBuffer& buffer, DrawRenderState& state,
 		    std::span<const ShaderVertexInputInfo> vertex_stages, const RenderState& rendering,
 		    vk::ImageAspectFlags feedback_aspects, std::span<PreparedBindings* const> stages,
-		    PipelineCache::Pipeline* found_pipeline) {
+		    PipelineCache::Pipeline* found_pipeline, vk::PipelineStageFlags shader_write_stages) {
 			auto& pipeline = *found_pipeline;
 			if (self.m_draw_template_active.hit && VerifyDrawTemplateEnabled()) [[unlikely]] {
 				auto& payload = self.m_draw_template_payloads[self.m_draw_template_active.slot];
-				auto& stats   = g_draw_template_stats;
-				stats.verify_checked++;
+				auto& counts  = *self.m_draw_template_counts;
+				counts.Add(TemplateCounts::Checked);
 				if (payload.pipeline == nullptr || payload.pipeline->pipeline != pipeline.pipeline ||
 				    payload.pipeline->pipeline_layout != pipeline.pipeline_layout) {
-					stats.NoteVerifyDiff(
-					    "pipeline",
+					NoteTemplateDiff(
+					    counts, TemplateCounts::DiffPipe, "pipeline",
 					    payload.pipeline ? reinterpret_cast<uint64_t>(static_cast<VkPipeline>(payload.pipeline->pipeline))
 					                     : 0ull,
 					    reinterpret_cast<uint64_t>(static_cast<VkPipeline>(pipeline.pipeline)));
 				}
-				// Compare render-target state.
-				const auto& rt_a = payload.render_state;
-				const auto& rt_b = rendering;
-				if (feedback_aspects || rt_a.width != rt_b.width || rt_a.height != rt_b.height ||
-				    rt_a.num_layers != rt_b.num_layers ||
-				    rt_a.num_color_attachments != rt_b.num_color_attachments) {
-					stats.NoteVerifyDiff("rt-state-header",
-					                     (uint64_t {rt_a.width} << 32u) | rt_a.height,
-					                     (uint64_t {rt_b.width} << 32u) | rt_b.height);
-				}
-				for (uint32_t i = 0; i < rt_b.num_color_attachments && i < RENDER_COLOR_ATTACHMENTS_MAX; i++) {
-					if (rt_a.color_attachments[i].image_view != rt_b.color_attachments[i].image_view ||
-					    rt_a.color_attachments[i].image_layout != rt_b.color_attachments[i].image_layout) {
-						stats.NoteVerifyDiff("rt-color-attachment",
-						                     static_cast<uint64_t>(rt_a.color_attachments[i].image_layout),
-						                     static_cast<uint64_t>(rt_b.color_attachments[i].image_layout));
-					}
-				}
-				if (state.depth_info.image_id) {
-					const auto& da = rt_a.depth_stencil_attachment;
-					const auto& db = rt_b.depth_stencil_attachment;
-					if (da.image_view != db.image_view || da.image_layout != db.image_layout ||
-					    da.has_depth != db.has_depth || da.depth_clear != db.depth_clear ||
-					    da.has_stencil != db.has_stencil || da.stencil_clear != db.stencil_clear) {
-						stats.NoteVerifyDiff("rt-depth-attachment", static_cast<uint64_t>(da.image_layout),
-						                     static_cast<uint64_t>(db.image_layout));
-					}
-				}
-				// Compare dynamic state.
-				const auto full_dyn =
-				    ComputeDynamicStateSnapshot(buffer, vertex_stages.back(), state.depth_info, rendering);
-				if (payload.dynamic_state.valid != full_dyn.valid ||
-				    (full_dyn.valid &&
-				     (payload.dynamic_state.viewport != full_dyn.viewport ||
-				      payload.dynamic_state.scissor != full_dyn.scissor ||
-				      payload.dynamic_state.blend_constants != full_dyn.blend_constants ||
-				      payload.dynamic_state.depth_test != full_dyn.depth_test ||
-				      payload.dynamic_state.depth_write != full_dyn.depth_write ||
-				      payload.dynamic_state.depth_compare != full_dyn.depth_compare ||
-				      payload.dynamic_state.depth_bias != full_dyn.depth_bias ||
-				      payload.dynamic_state.stencil_test != full_dyn.stencil_test ||
-				      payload.dynamic_state.color_write_count != full_dyn.color_write_count))) {
-					stats.NoteVerifyDiff("dynamic-state",
-					                     static_cast<uint64_t>(payload.dynamic_state.depth_test) |
-					                         (static_cast<uint64_t>(payload.dynamic_state.depth_write) << 1u) |
-					                         (static_cast<uint64_t>(payload.dynamic_state.stencil_test) << 2u),
-					                     static_cast<uint64_t>(full_dyn.depth_test) |
-					                         (static_cast<uint64_t>(full_dyn.depth_write) << 1u) |
-					                         (static_cast<uint64_t>(full_dyn.stencil_test) << 2u));
+				CompareTemplateTargets(counts, payload, state, rendering, feedback_aspects,
+				                       state.depth_info.image_id ? self.m_context.GetTextureCache()
+				                                                       .GetImage(state.depth_info.image_id)
+				                                                       .Lane()
+				                                                       .attachment_access
+				                                                 : vk::AccessFlags2 {});
+				CompareTemplateDynamicState(counts, payload.dynamic_state, buffer.GetGraphicsState());
+				// What the draw's memory writes make later work wait for (DeferShaderWriteBarrier).
+				if (const auto stored = payload.has_shader_write ? payload.write_stages : vk::PipelineStageFlags {};
+				    stored != shader_write_stages) {
+					NoteTemplateDiff(counts, TemplateCounts::DiffWrite, "write stages",
+					                 static_cast<vk::PipelineStageFlags::MaskType>(stored),
+					                 static_cast<vk::PipelineStageFlags::MaskType>(shader_write_stages));
 				}
 				// Compare descriptor bytes and image layouts against full path.
 				std::array<const ShaderStageRuntime*, DrawTemplateMaxStages> runtimes {};
@@ -6280,20 +6323,31 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
 					runtimes[1] = &state.PsInputInfo().stage;
 				}
 				DrawTemplateCommitResult tmpl_res {};
+				tmpl_res.looked_up = self.m_draw_template_looked_up;
 				DrawTemplateBufStats     verify_buf_stats {};
 				self.CommitTemplateDescriptorBuffer(
 				    buffer, pipeline, payload,
 				    std::span<const ShaderStageRuntime* const> {runtimes.data(), payload.stage_count},
 				    false, &tmpl_res, &verify_buf_stats, stages);
-				stats.buf_kept_clean   += verify_buf_stats.kept_clean;
-				stats.buf_same_fast    += verify_buf_stats.same_buf_fast;
-				stats.buf_full_resolve += verify_buf_stats.full_resolve;
-				for (uint32_t r = 0; r < DrawTemplateBufStats::Count; r++) {
-					stats.buf_resolve_reasons[r] += verify_buf_stats.resolve_reasons[r];
-				}
+				AddTemplateBufStats(counts, verify_buf_stats);
 				if (tmpl_res.upload_content_diff) {
-					stats.NoteVerifyDiff("upload-content", tmpl_res.upload_diff_tmpl,
-					                     tmpl_res.upload_diff_full);
+					NoteTemplateDiff(counts, TemplateCounts::DiffPush, "upload-content", tmpl_res.upload_diff_tmpl,
+					                 tmpl_res.upload_diff_full);
+				}
+				CompareTemplatePushWords(counts, tmpl_res, stages);
+				CompareTemplateImages(counts, payload, tmpl_res, stages, self.m_context.GetTextureCache());
+				// A set that nothing was patched in goes out under the stored hash: a block with that hash that is still
+				// in the ring is taken without a look at the bytes (DescriptorHeap::CommitDescriptorBlock).
+				if ((payload.set0_aligned != 0 &&
+				     payload.set0_hash != DescriptorHeap::HashDescriptorBlock(
+				                              pipeline.descriptor_set_layout,
+				                              std::span<const uint8_t> {payload.set0_bytes.data(), payload.set0_size})) ||
+				    (payload.set1_aligned != 0 &&
+				     payload.set1_hash != DescriptorHeap::HashDescriptorBlock(
+				                              pipeline.pixel_set_layout,
+				                              std::span<const uint8_t> {payload.set1_bytes.data(), payload.set1_size}))) {
+					NoteTemplateDiff(counts, TemplateCounts::DiffDesc, "descriptor hash", payload.set0_hash.first,
+					                 payload.set1_hash.first);
 				}
 				DrawTemplatePayload full_blocks {};
 				for (size_t s = 0; s < stages.size() && s < DrawTemplateMaxStages; s++) {
@@ -6301,7 +6355,7 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
 					full_blocks.stages[s].buffer_count = static_cast<uint8_t>(stages[s]->buffers.size());
 				}
 				if (self.BuildTemplateDescriptorBlocks(pipeline, stages, full_blocks)) {
-					// For path==4 (full-resolved) buffer slots, re-running ObtainBuffer after the full
+					// For path==4 (full-resolved) buffer slots, and those that were path==4 before the full path ran, re-running ObtainBuffer after the full
 					// path can return a different host VA for the exact same guest range (StreamCopy
 					// ring slot or BufferCache::JoinBuffers merging a buffer during a later slot).
 					// Verify path==4 slots on exact (address, clamped_size, info_range, buffer_offset),
@@ -6334,7 +6388,7 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
 							const auto& program  = *prepared->runtime->program;
 							for (uint32_t i = 0; i < ts.buffer_count && i < prepared->buffers.size(); i++) {
 								const auto& vb = tmpl_res.verify_buf[s][i];
-								if (vb.path != 4u) {
+								if (!tmpl_res.LookedUp(s, i)) {
 									continue;
 								}
 								const auto&    full_src  = prepared->buffer_sources[i];
@@ -6361,9 +6415,8 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
 								const bool range_eq =
 								    vb.address == full_src.address && vb.clamped_size == full_src.size && eff_eq;
 								if (!range_eq) {
-									stats.NoteVerifyDiff("resolved-buf-range", vb.info_range,
-									                     uint64_t {full_info.range});
-									if (stats.verify_logs <= 64u) {
+									if (NoteTemplateDiff(counts, TemplateCounts::DiffBuf, "resolved-buf-range",
+									                     vb.info_range, uint64_t {full_info.range})) {
 										std::printf("draw-template verify-range: stage=%zu buf=%u "
 										            "tmpl(addr=0x%" PRIx64 " clamped=%" PRIu64
 										            " range=%" PRIu64 " boff=%u) vs "
@@ -6409,10 +6462,9 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
 						for (uint32_t o = 0; o + 8u <= tmpl_res.set0_size && tmpl_res.set0_size == full_blocks.set0_size; o += 8u) {
 							nwords += std::memcmp(cmp_t0.data() + o, cmp_f0.data() + o, 8) != 0;
 						}
-						stats.NoteVerifyDiff("descriptor-bytes-set0",
-						                     (uint64_t {off} << 48u) ^ (uint64_t {nwords & 0xffu} << 40u) ^ wt, wf);
 						// Debug: which template buffer slot covers the first differing word, and its kept path.
-						if (stats.verify_logs < 64u) {
+						if (NoteTemplateDiff(counts, TemplateCounts::DiffDesc, "descriptor-bytes-set0",
+						                     (uint64_t {off} << 48u) ^ (uint64_t {nwords & 0xffu} << 40u) ^ wt, wf)) {
 							bool found = false;
 							for (uint32_t s = 0; s < payload.stage_count; s++) {
 								const auto& ts = payload.stages[s];
@@ -6440,18 +6492,19 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
 					if (tmpl_res.set1_size != full_blocks.set1_size ||
 					    (tmpl_res.set1_size != 0 &&
 					     std::memcmp(cmp_t1.data(), cmp_f1.data(), tmpl_res.set1_size) != 0)) {
-						stats.NoteVerifyDiff("descriptor-bytes-set1", tmpl_res.set1_size,
-						                     full_blocks.set1_size);
+						NoteTemplateDiff(counts, TemplateCounts::DiffDesc, "descriptor-bytes-set1", tmpl_res.set1_size,
+						                 full_blocks.set1_size);
 					}
-					for (size_t s = 0; s < stages.size() && s < DrawTemplateMaxStages; s++) {
-						for (uint32_t i = 0; i < stages[s]->images.size() && i < DrawTemplateMaxImages; i++) {
-							if (tmpl_res.image_layouts[s][i] != stages[s]->images[i].layout) {
-								stats.NoteVerifyDiff("image-layout",
-								                     static_cast<uint64_t>(tmpl_res.image_layouts[s][i]),
-								                     static_cast<uint64_t>(stages[s]->images[i].layout));
-							}
-						}
+					if (payload.set0_aligned != full_blocks.set0_aligned ||
+					    payload.set1_aligned != full_blocks.set1_aligned) {
+						NoteTemplateDiff(counts, TemplateCounts::DiffDesc, "descriptor size",
+						                 (uint64_t {payload.set0_aligned} << 32u) | payload.set1_aligned,
+						                 (uint64_t {full_blocks.set0_aligned} << 32u) | full_blocks.set1_aligned);
 					}
+				} else {
+					// The template has blocks for this very pipeline, the normal way's bindings do not fit any more.
+					NoteTemplateDiff(counts, TemplateCounts::DiffDesc, "descriptors cannot be compared", payload.set0_size,
+					                 payload.set1_size);
 				}
 			} else if (self.m_draw_template_active.eligible && !self.m_draw_template_active.hit) {
 				if (self.m_draw_template_active.should_record) {
@@ -6460,8 +6513,9 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
 					self.DrawTemplateRecord(buffer, state, rendering, feedback_aspects, stages, found_pipeline,
 					                   dyn_snap);
 				}
-				g_draw_template_stats.miss_tsc += DrawPhaseTimer::Now() - self.m_draw_template_active.start_tsc;
-				g_draw_template_stats.miss_timed++;
+				auto& counts = *self.m_draw_template_counts;
+				counts.Add(TemplateCounts::MissTsc, DrawPhaseTimer::Now() - self.m_draw_template_active.start_tsc);
+				counts.Add(TemplateCounts::MissTimed);
 			}
 			self.m_draw_template_active = {};
 		}
@@ -7162,7 +7216,7 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
 	// Step 2: KYTY_VERIFY_DRAW_TEMPLATE=1 comparison on hits, or record new template on miss.
 	if (m_draw_template_active.hit || m_draw_template_active.eligible) [[unlikely]] {
 		Cold::FinishDrawTemplate(*this, buffer, state, vertex_stages, rendering, feedback_aspects,
-		                         stages, found_pipeline);
+		                         stages, found_pipeline, shader_write_stages);
 	}
 	if (m_draw_memo_pending_valid && !memo_taken) {
 		DrawMemoRecord(stages, found_pipeline, chain_key);

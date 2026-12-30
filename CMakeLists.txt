@@ -935,6 +935,10 @@ target_link_libraries(memroutes_tests Vulkan::Headers fmt::fmt ${CMAKE_DL_LIBS})
 add_executable(card_memory_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/CardMemoryTests.cpp")
 target_include_directories(card_memory_tests PRIVATE ${inc_headers})
 target_link_libraries(card_memory_tests Threads::Threads)
+# The counts of the log's "draw-template: " line; its check mode, with real draws: shader_recompiler_compute_tests --draw-template-only.
+add_executable(draw_template_counts_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/DrawTemplateCountsTests.cpp")
+target_include_directories(draw_template_counts_tests PRIVATE ${inc_headers})
+target_link_libraries(draw_template_counts_tests Threads::Threads)
 
 add_executable(host_launcher_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/HostLauncherTests.cpp")
 target_link_libraries(host_launcher_tests common fmt::fmt)
@@ -1052,6 +1056,7 @@ if(BUILD_TESTING)
 	add_test(NAME fork_vertex_workers COMMAND $<TARGET_FILE:fork_vertex_tests> workers)
 	add_test(NAME fork_vertex_ahead COMMAND $<TARGET_FILE:fork_vertex_tests> ahead)
 	add_test(NAME card_memory COMMAND $<TARGET_FILE:card_memory_tests>)
+	add_test(NAME draw_template_counts COMMAND $<TARGET_FILE:draw_template_counts_tests>)
 	add_test(NAME gt_where COMMAND $<TARGET_FILE:gt_where_tests>)
 	add_test(NAME gt_where_off COMMAND $<TARGET_FILE:gt_where_tests> off)
 	add_test(NAME gt_where_on COMMAND $<TARGET_FILE:gt_where_tests> on)
@@ -1079,6 +1084,10 @@ if(BUILD_TESTING)
 	         COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --card-memory-only)
 	add_test(NAME card_give_back_gpu
 	         COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --card-give-back-only)
+	add_test(NAME draw_template_gpu
+	         COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --draw-template-only)
+	add_test(NAME draw_template_hit_gpu
+	         COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --draw-template-hit-only)
 	add_test(NAME shader_precompile_gpu
 	         COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --shader-precompile-only)
 	add_test(NAME shader_recompiler_helper_quad
@@ -1179,6 +1188,7 @@ if(BUILD_TESTING)
 		fork_tables_tests
 		fork_vertex_tests
 		card_memory_tests
+		draw_template_counts_tests
 		gt_where_tests
 		gt_stops_tests
 		memroutes_tests
