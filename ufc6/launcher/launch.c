@@ -2827,7 +2827,7 @@ static void IssueUrl(wchar_t url[LINKMAX + 1], const wchar_t *const val[NLINKFIE
     room = LINKMAX - k - (int)wcslen(HITCHES);
     while (n >= 0 && HitchText(hitch, n, counted, w, 800) && UrlText(w, NULL, INT_MAX) > room) n--;
     const int whole = m && m->l[MW_WHERE] && m->l[MW_CACHE] && m->l[MW_BUFFERS];
-    if (whole) {
+    if (whole && !m->none) {     /* only for a window that counts: a refused one is no reason to lose a long frame */
         int need, frames = n;
         MeasureText(m, MW_NEED, 0, lines); need = (int)wcslen(MEASURE) + UrlMeasure(lines, NULL);
         while (frames > 1 && HitchText(hitch, frames, counted, w, 800) && UrlText(w, NULL, INT_MAX) + need > room) frames--;
