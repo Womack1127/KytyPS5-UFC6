@@ -13,8 +13,8 @@
 
 // KYTY_GT_WHERE=1: where the time of the GPU thread (Thread_Gpu) goes. That thread stores one byte, the kind of work it is
 // in, and another thread looks at the byte at random moments and counts: no clock, no lock and no call on the GPU thread. Every
-// 30 seconds with a frame in them the log gets a line that starts with "gt-where: ". Without the switch the byte is never written and no thread is
-// started. (KYTY_GT_WHERE=2: the same, and "gt-stops:" looks at each table of each frame, see gtStops.h. Slower.)
+// 30 seconds with a frame in them the log gets a line that starts with "gt-where: ", and behind it one with "gt-cache: ". Without the
+// switch the byte is never written and no thread is started. (KYTY_GT_WHERE=2: the same, and "gt-stops:" looks at each table of each frame, see gtStops.h. Slower.)
 //
 // The line, for these 30 seconds; all shares in percent:
 //   first=  "what a first stage could take": regs + tests + find, of the looks that were not in a wait. That is the work that
@@ -26,6 +26,19 @@
 //   regs= .. fork=, idle= .. other=   each kind (below), of all looks.
 //   draws= disp=   for each frame: draws (with those of the draw workers) and compute steps. Tells fights from menus.
 //   looks=  how often the other thread looked.
+// The second line splits cache= of the first, in the same 30 seconds:
+//   cache=  the first line's number again, here always with a digit behind the point.
+//   targets= .. rest=   its parts (below), of all looks: they add up to cache=.
+//   Then what this thread did in each frame (compute steps too, unless it says "draws"; the draw workers' part is not in these numbers):
+//   buf=a/b   buffers that shaders name: a had to be made ready, b of them were taken from the small cache in front as they were (address
+//             looked up, and not written by the game since). The rest took the long way: b is 0 without KYTY_REBIND_TIGHT, which the launcher sets.
+//   vtx=      vertex and index buffers bound for draws. (They have a small cache of their own; how often it served is not counted.)
+//   tex=a/b   textures that shaders name: a had to be made ready, b of them were in a set that still stood as a whole.
+//   rt=a/b    color and depth targets of draws: a were set, b of them with the look-ups of the draw before.
+//   pso=a/b   pipelines looked up for draws: a in all (one for each draw that got so far), b of them found by the short key in front.
+//             (Those of compute steps are not here: one for each step, disp= has them.)
+// A share is its percentage of 1,000,000 / fps microseconds: buffers=15.3 at 54 fps is 2.8 ms a frame; by buf= it is the cost of one.
+//
 // A thread without a core stands still between two looks, so a line with much of that (cpu well under 100 - wait) is worth
 // little: ufc6/lab/tools/gtwhere.py refuses it.
 namespace Libs::Graphics::GtWhere {
@@ -36,7 +49,18 @@ enum Kind : uint8_t {
 	           //   the indices, for a restart value of the game's own).
 	LookUp,    // find: the programs of a draw or compute step, with the tables that name their resources.
 	Start,     // start: a draw or compute step up to its render lock, and what it asks the caches first (clears, copies, resolves).
-	Caches,    // cache: targets, textures, buffers, views, the pipeline.
+	// cache: from here to Record. Which part has the time is a matter of who asked: an upload that a texture's look-up starts is the
+	// texture's, one that a buffer starts is the buffer's. Two things are always their own part, whoever asked: a view that has to be made
+	// (Views), and the pass for shaders that read by address (Addresses). A wait is a wait: it is in no part. (See Part, below.)
+	Targets,   // targets: color and depth targets: which ones, finding them, their clears, making them ready to be drawn to.
+	Textures,  // textures: finding textures, looking whether they changed, the uploads that this starts; bindless tables.
+	Views,     // views: samplers, and views of images that did not exist yet. (An existing view is found with its texture or target.)
+	Buffers,   // buffers: finding buffers, looking whether they changed, the uploads that this starts, what a write of the card marks;
+	           //   vertex and index buffers; the tables and constants that are copied for each draw.
+	Addresses, // bda: bringing over all that changed, before the first shader of a submission that reads by address.
+	Pipelines, // pipeline: its key and its look-up, for draws and for compute steps. (Building one that another thread builds is a wait.)
+	Caches,    // rest: compute steps only: whether a step clears a picture, the metadata of depth targets, ending a render pass,
+	           //   thread counts that the card has to divide.
 	Record,    // record: descriptors, state and the commands themselves.
 	Events,    // events: flushes, labels, WRITE_DATA, waits of the game, flips, clean-up, commands of other threads.
 	Fork,      // fork: handing draws to the draw workers and taking them back (not the wait for them).
@@ -51,7 +75,7 @@ enum Kind : uint8_t {
 	Lock,    //   for the render lock while the present thread has it, and for the program cache's lock.
 	Kinds
 };
-constexpr uint32_t FirstWait = Idle;
+constexpr uint32_t FirstWait = Idle, FirstCache = Targets, BehindCache = Record;
 
 struct alignas(128) Place {
 	std::atomic<uint8_t> kind {Events};
@@ -62,6 +86,18 @@ inline Place g_place; // Alone on its cache line.
 inline constinit thread_local bool t_on = false;
 
 inline void Set(Kind kind) noexcept { g_place.kind.store(kind, std::memory_order_relaxed); }
+
+// What the GPU thread did, for the second line. Written by that thread alone, only where a place is stored as well.
+enum Counter : uint8_t { BufferBinds, BufferHits, VertexBinds, TextureBinds, TextureHits, TargetBinds, TargetHits, PipelineLooks, PipelineHits, Counters };
+struct alignas(128) Counts {
+	std::array<std::atomic<uint64_t>, Counters> n {};
+};
+inline constinit Counts g_counts;
+// (A load, an add and a store of their own: no lock on the memory. The looking thread only reads.)
+inline void Add(Counter counter, uint64_t n) noexcept {
+	auto& count = g_counts.n[counter];
+	count.store(count.load(std::memory_order_relaxed) + n, std::memory_order_relaxed);
+}
 
 // Where nothing else is at hand that says whether to store.
 inline void Mark(Kind kind) noexcept {
@@ -89,6 +125,33 @@ public:
 
 private:
 	Kind m_before = Events;
+	bool m_on;
+};
+
+// The same for a part of the caches' work that is rare and stands in the middle of another part. Only where the thread is in the caches
+// anyway: what the first line calls start, record or events stays that, whatever it asks the caches for. For ways that are seldom taken: it
+// asks for the thread where nothing else has.
+class Part final {
+public:
+	explicit Part(Kind kind) noexcept: m_on(t_on) {
+		if (m_on) [[unlikely]] {
+			m_before = static_cast<Kind>(g_place.kind.load(std::memory_order_relaxed));
+			m_on     = m_before >= FirstCache && m_before < BehindCache;
+			if (m_on) {
+				Set(kind);
+			}
+		}
+	}
+	~Part() {
+		if (m_on) [[unlikely]] {
+			Set(m_before);
+		}
+	}
+	Part(const Part&)            = delete;
+	Part& operator=(const Part&) = delete;
+
+private:
+	Kind m_before = Caches;
 	bool m_on;
 };
 
@@ -167,6 +230,7 @@ struct Interval {
 	uint64_t                    wall_ns = 0;
 	int64_t                     cpu_ns  = -1; // -1: this system does not say.
 	uint64_t                    draws = 0, dispatches = 0, frames = 0;
+	std::array<uint64_t, Counters> counts {};
 
 	void Count(Kind kind) noexcept { looks[kind]++; }
 	[[nodiscard]] uint64_t Sum(uint32_t from, uint32_t to) const noexcept {
@@ -186,19 +250,37 @@ struct Interval {
 	[[nodiscard]] double Wait() const noexcept { return Percent(Sum(FirstWait, Kinds), Sum(0, Kinds)); }
 
 	[[nodiscard]] std::string Line() const {
-		static constexpr std::array<const char*, Stream + 1u> Names {" | regs", " tests", " find", " start", " cache", " record", " events",
-		                                                              " fork", " | idle", " card", " upload", " join", " cap", " other"};
+		struct Field {
+			const char* name;
+			uint32_t    from, to;
+		};
+		static constexpr std::array<Field, 14> Fields {{{" | regs", Registers, Tests}, {" tests", Tests, LookUp}, {" find", LookUp, Start}, {" start", Start, FirstCache},
+		                                               {" cache", FirstCache, BehindCache}, {" record", Record, Events}, {" events", Events, Fork}, {" fork", Fork, Idle},
+		                                               {" | idle", Idle, Card}, {" card", Card, Uploads}, {" upload", Uploads, Workers}, {" join", Workers, Cap},
+		                                               {" cap", Cap, Stream}, {" other", Stream, Kinds}}};
 		std::string line = "gt-where: first=" + Number(First(), 99.95) + " wait=" + Number(Wait(), 99.95) +
 		                   " cpu=" + (cpu_ns >= 0 && wall_ns != 0 ? Number(100.0 * static_cast<double>(cpu_ns) / static_cast<double>(wall_ns)) : "?");
-		for (uint32_t kind = 0; kind < Names.size(); kind++) {
-			const auto n = kind == Stream ? Sum(Stream, Kinds) : looks[kind];
-			line += Names[kind];
-			line += "=" + Number(Percent(n, Sum(0, Kinds)));
+		for (const auto& field: Fields) {
+			line += field.name;
+			line += "=" + Number(Percent(Sum(field.from, field.to), Sum(0, Kinds)));
 		}
 		const auto frame = static_cast<double>(std::max<uint64_t>(frames, 1));
 		const auto fps   = wall_ns != 0 ? static_cast<double>(frames) * 1e9 / static_cast<double>(wall_ns) : 0.0;
 		return line + " | draws=" + Number(static_cast<double>(draws) / frame, 0.0) + " disp=" + Number(static_cast<double>(dispatches) / frame, 0.0) +
 		       " fps=" + Number(fps) + " looks=" + std::to_string(Sum(0, Kinds)) + "\n";
+	}
+	// The second line. (A line of its own: with these 180 characters more the first would be too long to paste in one piece, and what
+	// reads it today goes on reading it.)
+	[[nodiscard]] std::string CacheLine() const {
+		static constexpr std::array<const char*, BehindCache - FirstCache> Names {" targets=", " textures=", " views=", " buffers=", " bda=", " pipeline=", " rest="};
+		const auto share = [this](uint32_t from, uint32_t to) { return Number(Percent(Sum(from, to), Sum(0, Kinds)), 1000.0); };
+		const auto each  = [this](Counter counter) { return Number(static_cast<double>(counts[counter]) / static_cast<double>(std::max<uint64_t>(frames, 1)), 0.0); };
+		std::string line = "gt-cache: cache=" + share(FirstCache, BehindCache);
+		for (uint32_t kind = FirstCache; kind < BehindCache; kind++) {
+			line += Names[kind - FirstCache] + share(kind, kind + 1u);
+		}
+		return line + " | buf=" + each(BufferBinds) + "/" + each(BufferHits) + " vtx=" + each(VertexBinds) + " tex=" + each(TextureBinds) + "/" + each(TextureHits) +
+		       " rt=" + each(TargetBinds) + "/" + each(TargetHits) + " pso=" + each(PipelineLooks) + "/" + each(PipelineHits) + "\n";
 	}
 
 private:

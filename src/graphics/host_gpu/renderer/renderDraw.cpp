@@ -4322,7 +4322,7 @@ bool RenderExecutor::PrepareDrawRenderState(CommandBuffer& buffer, const DrawCal
 	const bool template_hit = DrawTemplateLookup(buffer, draw, render_target_slice_offset,
 	                                             mrt_mask, topology, primitive_restart, state);
 	if (template_hit && !VerifyDrawTemplateEnabled()) {
-		g_draw_phases.Mark(DrawPhaseTimer::Targets);
+		(void)g_draw_phases.Mark(DrawPhaseTimer::Targets, GtWhere::Buffers); // (Next: ExecuteDrawTemplateHit.)
 		if (state.color_count == 0 && !state.depth_info.image_id && !state.ps_active) {
 			return false;
 		}
@@ -5822,6 +5822,7 @@ bool RenderExecutor::CopyDepthToColor(CommandBuffer& buffer, const DrawCallInfo&
 	if (!buffer.GetRegisters().GetRenderControl().copy_depth_to_color) {
 		return false;
 	}
+	const GtWhere::Part place(GtWhere::Targets); // KYTY_GT_WHERE
 	auto& ucfg = buffer.GetUserConfig();
 	const auto& hw = buffer.GetRegisters();
 	auto& depth = state.depth_info;
@@ -6621,7 +6622,9 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
 			index_binding = PrepareIndexBuffer(buffer, index_source, m_vb_ib_cache);
 		}
 	}
-	g_draw_phases.Mark(DrawPhaseTimer::GraphicsBindings);
+	if (g_draw_phases.Mark(DrawPhaseTimer::GraphicsBindings, GtWhere::Targets)) [[unlikely]] {
+		GtWhere::Add(GtWhere::VertexBinds, vertex_bindings.count + (index_binding.buffer != nullptr ? 1u : 0u));
+	}
 	vk::ImageAspectFlags feedback_aspects;
 	RenderState          rendering;
 	if (!TakeChainRenderState(state, rendering)) {
@@ -6631,7 +6634,11 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
 	} else if (VerifyRtStateChain()) [[unlikely]] {
 		CheckChainRenderState(buffer, state, rendering, stages);
 	}
-	g_draw_phases.Mark(DrawPhaseTimer::RenderTargets);
+	if (g_draw_phases.Mark(DrawPhaseTimer::RenderTargets, GtWhere::Pipelines)) [[unlikely]] {
+		const uint64_t targets = state.color_count + (state.depth_info.image_id ? 1u : 0u);
+		GtWhere::Add(GtWhere::TargetBinds, targets);
+		GtWhere::Add(GtWhere::TargetHits, m_draw_chain_taken ? targets : 0u);
+	}
 	if (DrawResourcesEnabled()) [[unlikely]] {
 		NoteDrawResources(m_context.GetTextureCache(), stages,
 		                  std::span<const RenderColorInfo> {state.color_info, state.color_count},
@@ -6682,6 +6689,7 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
 	PipelineCache::Pipeline* found_pipeline = nullptr;
 	PipelineChainKey         chain_key;
 	bool                     memo_pipeline = false;
+	bool                     short_key     = false; // The pipeline was found without lookup_pipeline.
 	if (DrawLeanEnabled() && !m_draw_memo_draw.keyed) {
 		const uint64_t cx_hash = buffer.GetRegisters().ContentHash();
 		if (PipelineTableEnabled() && m_pipeline_table.empty()) [[unlikely]] {
@@ -6712,6 +6720,7 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
 			    [&](uint64_t word) noexcept -> bool { return chain.key.words[idx++] == word; });
 		}
 		HitStats::Add(HitStats::PipelineCalls);
+		short_key = chain_hit;
 		if (chain_hit) {
 			HitStats::Add(HitStats::PipelineHits);
 			found_pipeline = chain.pipeline;
@@ -6744,12 +6753,14 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
 		                memo->chain_key == chain_key;
 		if (memo_pipeline && !VerifyDrawMemo()) {
 			found_pipeline = memo->pipeline;
+			short_key      = true;
 			g_draw_memo_stats.pipelines_taken++;
 		} else if (chain_on && chain_key.usable && chain.pipeline != nullptr &&
 		           ContextUnchanged(chain.cx_writes, chain.cx_hash,
 		                            buffer.GetRegisters().ContentHash()) &&
 		           !chain.pipeline->optimize_pending && chain.key == chain_key) {
 			found_pipeline = chain.pipeline;
+			short_key      = true;
 			if (VerifyPipelineChain()) [[unlikely]] {
 				Cold::VerifyPipelineChainHit(found_pipeline, lookup_pipeline());
 			}
@@ -6780,7 +6791,11 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
 		return;
 	}
 	auto& pipeline = *found_pipeline;
-	g_draw_phases.Mark(DrawPhaseTimer::Pipeline);
+	// (What follows up to Records is only for mesh draws and draws with arguments of the card: records and arguments in buffers.)
+	if (g_draw_phases.Mark(DrawPhaseTimer::Pipeline, gpu_args || mesh_active ? GtWhere::Buffers : GtWhere::Kinds)) [[unlikely]] {
+		GtWhere::Add(GtWhere::PipelineLooks, 1u);
+		GtWhere::Add(GtWhere::PipelineHits, short_key ? 1u : 0u);
+	}
 	if (g_draw_phases.Active() && BindStatsEnabled()) [[unlikely]] {
 		NoteDepthOnly(state, &pipeline);
 	}

@@ -263,7 +263,19 @@ void At(GtWhere::Kind kind, const char* text) {
 	}
 }
 
-bool g_usual = false; // Marks of one way only, for a measurement.
+bool g_usual = false; // Marks of one way only, for a measurement: a draw and a compute step as Parts has them.
+DrawLines::Parts::DrawCase UsualDraw() {
+	using DrawLines::Parts::ShaderType;
+	return {.stages = {{ShaderType::Vertex, 4, 0, false, 3}, {ShaderType::Pixel, 3, 5, true, 3}}, .vertex = {3}, .index = {&g_usual}, .state = {4, {true}}, .targets_kept = true, .pipeline_found = true};
+}
+DrawLines::Parts::DrawCase g_usual_draw = UsualDraw();
+DrawLines::Parts::Stage    g_usual_step {DrawLines::Parts::ShaderType::Compute, 5, 2, false, 2};
+void                       UsualDrawMarks() {
+    DrawLines::Parts::Draw(g_usual_draw, [](GtWhere::Kind) { t_steps++; });
+}
+void UsualStepMarks() {
+	DrawLines::Parts::Step(g_usual_step, false, false, [](GtWhere::Kind) { t_steps++; }, [] { t_steps++; });
+}
 uint32_t Length(uint32_t header) { return KYTY_PM4_LEN(header) - 1u; }
 uint32_t SetSh(CommandProcessor& cp, uint32_t header, const uint32_t* b, uint32_t, uint32_t) {
 	for (uint32_t i = 1; i < Length(header); i++) {
@@ -278,7 +290,7 @@ uint32_t SetShTable(CommandProcessor& cp, uint32_t header, const uint32_t* b, ui
 }
 uint32_t Compute(CommandProcessor& cp, uint32_t header, const uint32_t* b, uint32_t, uint32_t) {
 	At(GtWhere::Start, "a compute step begins in another place");
-	(g_usual ? DrawLines::UsualStepMarks : DrawLines::ComputeMarks)();
+	(g_usual ? UsualStepMarks : DrawLines::ComputeMarks)();
 	auto&       buffers = cp.m_renderer.buffers;
 	const auto& op      = g_stream->ops[b[0]];
 	if (op.shader != 0 && t_speculated_draw == nullptr) {
@@ -383,7 +395,7 @@ void RenderExecutor::DrawIndex(uint64_t, CommandBuffer& buffer, const DrawIndexA
 		(args.index_count % 2u == 0 ? DrawLines::DrawIndexTests : DrawLines::DrawAutoTests)(*buffer.sh);
 		At(g_expect_places ? GtWhere::Tests : GtWhere::Events, "a draw behind the caches' tests is in another place");
 		if (g_usual) {
-			DrawLines::UsualDrawMarks(args.index_count % 4u < 2u);
+			UsualDrawMarks();
 		} else {
 			DrawLines::DrawMarks();
 		}
@@ -1133,8 +1145,8 @@ void TestLine() {
 // lock and allocate nothing, and KYTY_DEBUG_DRAW_REPEAT's counter (a lock, hash sets) stays out.
 void TestDrawPath() {
 	Same(static_cast<uint64_t>(DrawLines::Asks), 3, "renderDraw.cpp asks DrawTestsWatched in another place, too: add it to gtWhere/cut.cmake");
-	Same(static_cast<uint64_t>(DrawLines::AsksOn), 3, "renderDraw.cpp uses GtWhere in another place, too: add it to gtWhere/cut.cmake");
-	Check(DrawLines::Marks > 15 && DrawLines::StepMarks == 6, "too few marks were cut out", DrawLines::Marks, 15);
+	Same(static_cast<uint64_t>(DrawLines::AsksOn), 20, "renderDraw.cpp uses GtWhere in another place, too: add it to gtWhere/cut.cmake (see parts.h), then count again");
+	Check(DrawLines::Marks > 20 && DrawLines::StepMarks == 7, "too few marks were cut out", DrawLines::Marks, 20);
 	for (uint32_t opcode = 0; opcode < 256; opcode++) {
 		Check((GtPlaces[opcode] == GtDraw) == IsDrawOpcode(opcode), "GtPlaces does not know a draw's packet, or takes another for one", opcode);
 	}
@@ -1151,10 +1163,12 @@ void TestDrawPath() {
 		DrawLines::DrawIndexTests(sh);
 		DrawLines::DrawAutoTests(sh);
 		DrawLines::DrawMarks();
+		UsualDrawMarks();
 		DrawLines::g_draw_phases.End(1);
 		GtLeavePacket(none->buffers);
 		(void)GtEnterPacket(none->buffers, GtPlaces[Pm4::IT_DISPATCH_DIRECT], 0);
 		DrawLines::ComputeMarks();
+		UsualStepMarks();
 		GtLeavePacket(none->buffers);
 	}
 	g_gt_stops.NextFrame();

@@ -462,6 +462,7 @@ void RenderContext::PrepareBda() {
 		return;
 	}
 	ForkNote("address sync");
+	const GtWhere::Part place(GtWhere::Addresses); // KYTY_GT_WHERE
 	// An epoch started during the synchronization below leaves the next call synchronizing.
 	m_bda_synced_epoch = epoch;
 	RecordUpload(UploadSource::BdaSync, 0, 0);

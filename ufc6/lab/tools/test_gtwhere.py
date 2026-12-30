@@ -17,6 +17,11 @@ def where(first=26.0, wait=4.2, draws=3884, looks=19960, cpu="95", cap="0.0", up
             f"idle=0.5 card=2.8 upload={upload} join=0.9 cap={cap} other=0.1 | draws={draws} disp=820 fps=57 looks={looks}\n")
 
 
+def cache(total="41.2", targets="5.0", textures="9.1", views="0.9", buffers="17.4", bda="3.3", pipeline="3.0", rest="2.5", buf="9412/8105", pso="3392/3240"):
+    return (f"gt-cache: cache={total} targets={targets} textures={textures} views={views} buffers={buffers} bda={bda} pipeline={pipeline} rest={rest} | "
+            f"buf={buf} vtx=3120 tex=5210/4822 rt=2301/1650 pso={pso}\n")
+
+
 def stops(n="212", r=12.0, s="197", hits="190/2100", vertex="7600", looked="1.9"):
     return (f"gt-stops: stops={n} | regs=8901 stops={r} queue=12/340 card=3.0/77 | vertex={vertex} stops=3.1 queue=3.1/20 card=0.0/5.5 | "
             f"shader=52k stops={s} queue={hits} card=60/900 | writes=1640 by-address=1.2 looked={looked}\n")
@@ -82,6 +87,52 @@ class Lines(unittest.TestCase):
     def test_broken_lines(self):
         p = one(where()[:80] + "\n" + where() + stops()[:-20] + "\ngt-where: first=$(rm -rf /) wait=1 cpu=2\n")
         self.assertEqual((p["lines"], p["stop_lines"], p["broken"]), (1, 0, 3))
+
+    def test_split_of_cache(self):
+        """Lines of test version 7: the gt-cache line belongs to the gt-where line in front of it."""
+        p = one("[12:00] " + where() + "[12:00] " + cache() + stops())
+        self.assertEqual((p["lines"], p["split_lines"], p["stop_lines"], p["broken"]), (1, 1, 1, 0))
+        self.assertEqual([p[n] for n in g.PARTS], [5.0, 9.1, 0.9, 17.4, 3.3, 3.0, 2.5])
+        self.assertEqual([p[n] for n in g.COUNTS], [9412, 8105, 3120, 5210, 4822, 2301, 1650, 3392, 3240])
+        self.assertEqual(p["cache"], 41.0)
+        self.assertAlmostEqual(p["stops"], 212.0)  # The gt-stops line behind it still finds its fight.
+        self.assertAlmostEqual(p["ns_buffer"], 0.174 * 1e9 / 57 / (9412 + 3120))
+        self.assertAlmostEqual(p["ns_pipeline"], 0.030 * 1e9 / 57 / (3392 + 820))
+        text = g.report(["a"], [p])
+        self.assertIn("  buffers                                  17.4%", text)
+        self.assertRegex(text, r"\n    from the small cache +8105\.0\n")
+        self.assertRegex(text, r"  for each buffer +243\.6 ns")
+
+    def test_version_6(self):
+        """Without gt-cache lines nothing is new: no rows, nothing broken, the same numbers."""
+        p = one(CORES6 + (where() + stops()) * 3 + runs())
+        self.assertEqual((p["lines"], p["split_lines"], p["broken"], p["cache"]), (3, 0, 0, 41.0))
+        self.assertIsNone(p["buffers"])
+        text = g.report(["a"], [p])
+        self.assertNotIn("small cache", text)
+        self.assertIn("caches                                     41.0%", text)
+        both = g.report(["old", "new"], [p, one(where() + cache() + stops())])
+        self.assertIn("  buffers                                      ?         17.4%", both)
+
+    def test_split_weights_and_menus(self):
+        menu = where(draws=300) + cache(buffers="39.0", targets="0.0", textures="0.0", views="0.0", bda="0.0", pipeline="0.0", rest="2.2")
+        p = one(menu + where(looks=10000) + cache() + where(looks=30000) + cache(buffers="13.4", textures="13.1") + where())
+        self.assertEqual((p["lines"], p["split_lines"], p["broken"]), (3, 2, 0))
+        self.assertAlmostEqual(p["buffers"], 14.4)
+        self.assertEqual(one(where(cpu="33") + cache())["split_lines"], 0)  # Refused with its gt-where line.
+
+    def test_paste_sorted_by_name(self):
+        """Three lines of one name, then three of the other: they are paired in their order, if their cache= fits."""
+        p = one(where() + where(looks=10) + stops() + cache() + cache(buffers="16.4", rest="3.5"))
+        self.assertEqual((p["split_lines"], p["broken"]), (2, 0))
+        self.assertAlmostEqual(p["buffers"], (17.4 * 19960 + 16.4 * 10) / 19970)
+        self.assertEqual(one(where() + cache(total="22.0", buffers="0.0", rest="0.7"))["broken"], 1)
+
+    def test_broken_split(self):
+        for bad in (cache()[:-20] + "\n", cache(buffers="$(ls)"), cache(buffers="1.4"), cache() * 2, cache()[:60] + "\n" + cache()[60:]):
+            p = one(where() + bad + stops())
+            self.assertEqual((p["lines"], p["stop_lines"], p["broken"]), (1, 1, 1), bad)
+        self.assertEqual(one(cache())["broken"], 1)  # Without its gt-where line.
 
     def test_empty(self):
         p = one("nothing here\n")

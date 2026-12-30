@@ -7,6 +7,7 @@
 #include "common/assert.h"
 #include "graphics/host_gpu/graphicContext.h"
 #include "graphics/host_gpu/handleRegistry.h"
+#include "graphics/host_gpu/renderer/gtWhere.h"
 #include "graphics/host_gpu/renderer/image/image.h"
 
 namespace Libs::Graphics {
@@ -335,6 +336,7 @@ vk::ImageView Image::FindView(const ImageViewInfo& view_info, bool may_create) {
 	if (!may_create) {
 		return nullptr;
 	}
+	const GtWhere::Part place(GtWhere::Views); // KYTY_GT_WHERE
 
 	const bool format_compatible = normalized.format != vk::Format::eUndefined &&
 	                               ImageViewOps::FormatsCompatible(image.format, normalized.format);

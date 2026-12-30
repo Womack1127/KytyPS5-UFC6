@@ -1,15 +1,17 @@
 // KytyPS5-UFC6: https://github.com/Womack1127/KytyPS5-UFC6
 // Copyright (C) 2026 Womack1127. License: GPL-2.0, see LICENSE. This notice has to stay.
 
-// The log's "gt-where:" line (gtWhere.h): a thread that says what it does, and one that looks now and then.
+// The log's "gt-where:" and "gt-cache:" lines (gtWhere.h): a thread that says what it does, and one that looks now and then.
 //   gt_where_tests       Time is a number here, so nothing depends on the computer's load. The moments to look at are the
 //                        engine's (Moments). What says where the thread is are the engine's own marks and waits: DrawPhaseTimer,
 //                        WaitTimer, and the functions that wait, cut out of their files at build time (gtWhere/cut.cmake).
+//                        A draw's and a compute step's way through them: gtWhere/parts.h.
 //   gt_where_tests off   The same without KYTY_GT_WHERE: no byte is written, no thread is started.
 //   gt_where_tests on    KYTY_GT_WHERE=1 as in the engine: a real thread looks at this one, and the lines come out.
 #include "common/debugCounters.h"
 #include "common/latencyMeter.h"
 #include "common/switches.h"
+#include "common/threads.h"
 #include "graphics/host_gpu/renderer/debug.h"
 #include "graphics/host_gpu/renderer/drainStats.h"
 #include "graphics/host_gpu/renderer/gtStops.h"
@@ -179,6 +181,7 @@ namespace Libs::Graphics {
 
 static uint64_t g_hash = 0; // KYTY_DEBUG_DRAW_PHASES
 uint64_t        DrawPhaseTimer::Hash() { return g_hash; }
+#include "gtWhere/parts.h"
 
 namespace DrainStats {
 void     Record(Kind, Reason, uint32_t, uint64_t) noexcept {}
@@ -327,6 +330,34 @@ static vk::Pipeline ComputePipeline(TestFuture result) {
 	return pipeline;
 }
 
+// The look-up of a compute step's pipeline: the engine's function, around a table that takes its time.
+static bool     ComputeFastPathEnabled() { return true; }
+struct PipelineCache {
+	struct Pipeline {
+		uint32_t looked = 0;
+	};
+	struct Entry {
+		uint64_t  id       = 7;
+		Pipeline* pipeline = nullptr;
+	};
+	static constexpr size_t ComputePipelineFastSize = 512;
+	struct Table {
+		Entry  entry;
+		Entry& operator[](size_t) {
+			entry.pipeline->looked++;
+			Spend(GtWhere::Pipelines, 9'000);
+			return entry;
+		}
+	} m_compute_pipeline_fast;
+	std::map<uint64_t, std::unique_ptr<Pipeline>> m_compute_pipelines;
+	Common::Mutex m_mutex;
+	PipelineCache() { m_compute_pipeline_fast.entry.pipeline = (m_compute_pipelines[7] = std::make_unique<Pipeline>()).get(); }
+	Pipeline* FastComputePipeline(uint64_t id);
+};
+#define GT_WHERE_FAST
+#include "gt_where_cut.inc"
+#undef GT_WHERE_FAST
+
 } // namespace Libs::Graphics
 
 namespace {
@@ -439,7 +470,24 @@ AsyncUploads                               g_uploads;
 std::unique_ptr<CommandStream::Impl>       g_stream;
 PipelineLibraryCache                       g_library;
 
+// Behind a packet's handler: GtLeavePacket (graphicsRun.cpp).
+void LeavePacket() {
+	GtWhere::Mark(GtWhere::Registers);
+	g_draw_phases.StopPlacing();
+}
+
+std::array<uint64_t, GtWhere::Counters> g_counted {}; // What the second line has to count, by hand.
+
+Parts::Stage OneStage(Parts::ShaderType type, uint32_t buffers, uint32_t from_small_cache, uint32_t images, bool kept) {
+	g_counted[GtWhere::BufferBinds] += buffers;
+	g_counted[GtWhere::BufferHits] += from_small_cache;
+	g_counted[GtWhere::TextureBinds] += images;
+	g_counted[GtWhere::TextureHits] += kept ? images : 0u;
+	return {type, buffers, images, kept, from_small_cache};
+}
+
 void OneDraw(uint32_t i) {
+	using Parts::ShaderType;
 	Spend(GtWhere::Registers, 20'000);
 	g_draw_phases.Begin(i % 7u == 0);
 	Spend(GtWhere::Start, 11'000);
@@ -448,40 +496,94 @@ void OneDraw(uint32_t i) {
 		Spend(g_on ? GtWhere::Lock : GtWhere::Start, 70'000);
 	}
 	Spend(GtWhere::Start, 5'000);
+	{ // What is outside the caches stays that, also where it asks them for a view that is not there yet or for the pass by address.
+		const GtWhere::Part view(GtWhere::Views);
+		Spend(GtWhere::Start, 1'000);
+	}
 	if (i % 11u == 0) { // (Something else than a draw: it leaves without End.)
-		GtWhere::Mark(GtWhere::Registers);
+		LeavePacket();
+		g_draw_phases.Mark(DrawPhaseTimer::VertexProgram); // (A look-ahead behind it asks for programs.)
+		Spend(GtWhere::Registers, 1'000);
 		return;
 	}
 	GtWhere::Mark(GtWhere::Tests);
 	Spend(GtWhere::Tests, 9'000);
-	g_draw_phases.Mark(DrawPhaseTimer::Setup);
-	Spend(GtWhere::LookUp, 13'000);
-	g_draw_phases.Mark(DrawPhaseTimer::VertexParams);
-	g_draw_phases.Mark(DrawPhaseTimer::PixelParams);
-	g_draw_phases.Mark(DrawPhaseTimer::PixelProgram);
-	Spend(GtWhere::LookUp, 13'000);
-	g_draw_phases.Mark(DrawPhaseTimer::VertexProgram);
-	for (const auto phase: {DrawPhaseTimer::Targets, DrawPhaseTimer::StageTextures, DrawPhaseTimer::StageSamplers, DrawPhaseTimer::StageBindings,
-	                        DrawPhaseTimer::FindBuffers, DrawPhaseTimer::RebindImages, DrawPhaseTimer::BufferViews, DrawPhaseTimer::GraphicsBindings}) {
-		Spend(GtWhere::Caches, 8'000);
-		g_draw_phases.Mark(phase);
-	}
-	if (i % 2u == 0) {
-		g_draw_phases.Mark(DrawPhaseTimer::RenderTargets);
-		g_draw_phases.Mark(DrawPhaseTimer::Pipeline);
-		Spend(GtWhere::Caches, 8'000);
-		g_draw_phases.Mark(DrawPhaseTimer::Records);
-	} else {
+	if (i % 13u == 0) { // KYTY_DRAW_TEMPLATE: ExecuteDrawTemplateHit.
+		g_draw_phases.Mark(DrawPhaseTimer::Setup);
+		Spend(GtWhere::LookUp, 13'000);
+		g_draw_phases.Mark(DrawPhaseTimer::VertexProgram);
+		Spend(GtWhere::Targets, 5'000);
+		(void)g_draw_phases.Mark(DrawPhaseTimer::Targets, GtWhere::Buffers);
+		Spend(GtWhere::Buffers, 5'000);
+		g_draw_phases.Mark(DrawPhaseTimer::GraphicsBindings);
+		Spend(GtWhere::Targets, 5'000);
 		g_draw_phases.MarkThrough(DrawPhaseTimer::RenderTargets, DrawPhaseTimer::Records);
+		Spend(GtWhere::Record, 10'000);
+	} else {
+		Parts::DrawCase draw {.stages = {OneStage(ShaderType::Vertex, 4, 3, i % 4u == 0 ? 1u : 0u, false)}, .vertex = {i % 3u}, .state = {i % 5u, {i % 2u == 0}}};
+		if (i % 8u != 0) { // (Else: depth only.)
+			draw.stages.push_back(OneStage(ShaderType::Pixel, 3, 1, 5, i % 3u != 0));
+		}
+		draw.index.buffer   = i % 2u != 0 ? &draw : nullptr;
+		draw.targets_kept   = i % 3u == 1;
+		draw.pipeline_found = i % 6u != 0;
+		draw.card_arguments = i % 10u == 5;
+		draw.new_view       = i % 4u == 2;
+		draw.new_epoch      = i % 5u == 3;
+		g_counted[GtWhere::VertexBinds] += draw.vertex.count + i % 2u;
+		g_counted[GtWhere::TargetBinds] += draw.state.color_count + (draw.state.depth_info.image_id ? 1u : 0u);
+		g_counted[GtWhere::TargetHits] += draw.targets_kept ? draw.state.color_count + (draw.state.depth_info.image_id ? 1u : 0u) : 0u;
+		g_counted[GtWhere::PipelineLooks]++;
+		g_counted[GtWhere::PipelineHits] += draw.pipeline_found ? 1u : 0u;
+		uint32_t works = 0;
+		Parts::Draw(draw, [&](Kind kind) {
+			Spend(kind, kind == GtWhere::Addresses ? 40'000 : 4'000); // (Rare, and long.)
+			if (i == 17 && ++works == 12) { // A wait in the middle of the caches' work is a wait, and then it goes on where it was.
+				Wait(GtWhere::Uploads, 90'000, [] { g_uploads.pending = 0; });
+				g_uploads.pending = 1;
+				g_uploads.Join();
+				Spend(kind, 4'000);
+			}
+		});
 	}
-	Spend(GtWhere::Record, 10'000);
-	g_draw_phases.Mark(DrawPhaseTimer::Commit);
-	Spend(GtWhere::Record, 10'000);
-	g_draw_phases.Mark(DrawPhaseTimer::Record);
 	g_draw_phases.End(1);
 	g_draw_phases.Mark(DrawPhaseTimer::Setup); // (Behind End a mark is nobody's: a look-ahead asks for programs, too.)
 	Spend(GtWhere::Record, 1'000);
-	GtWhere::Mark(GtWhere::Registers); // As ProcessPm4 behind the handler.
+	LeavePacket();
+}
+
+PipelineCache g_pipelines;
+
+void OneStep(uint32_t i) { // RenderExecutor::DispatchDirect, DispatchIndirect
+	GtWhere::Mark(GtWhere::Start);
+	Spend(GtWhere::Start, 6'000);
+	if (i == 5) { // It cleared a picture and is not run.
+		GtWhere::Mark(GtWhere::LookUp);
+		Spend(GtWhere::LookUp, 12'000);
+		g_draw_phases.BeginStep();
+		Spend(GtWhere::Caches, 20'000);
+		LeavePacket();
+		g_draw_phases.Mark(DrawPhaseTimer::VertexProgram);
+		Spend(GtWhere::Registers, 1'000);
+		return;
+	}
+	auto stage = OneStage(Parts::ShaderType::Compute, 5, 2, i % 3u, i % 2u == 0);
+	Parts::Step(
+	    stage, i % 2u == 0, i % 4u == 1, [](Kind kind) { Spend(kind, 7'000); },
+	    [i] {
+		    Check(g_pipelines.FastComputePipeline(i == 4 ? 519u : 7u) == (i == 4 ? nullptr : g_pipelines.m_compute_pipelines.at(7).get()), "a compute step's pipeline");
+		    if (i == 3) {
+			    const GtWhere::Part place(GtWhere::Pipelines); // The rest of GetComputePipeline.
+			    Check(static_cast<bool>(ComputePipeline({})), "a pipeline");
+			    Spend(GtWhere::Pipelines, 5'000);
+			    g_library.m_libraries["a"] = {};
+			    Check(static_cast<bool>(g_library.Find("a").pipeline), "a part of a pipeline");
+			    Spend(GtWhere::Pipelines, 5'000);
+		    }
+	    });
+	g_draw_phases.Mark(DrawPhaseTimer::StageBindings); // (Behind EndStep a mark is nobody's.)
+	Spend(GtWhere::Record, 2'000);
+	LeavePacket();
 }
 
 void OneFrame() {
@@ -495,23 +597,8 @@ void OneFrame() {
 		for (uint32_t i = 0; i < 60; i++) {
 			OneDraw(i);
 		}
-		for (uint32_t i = 0; i < 12; i++) { // As RenderExecutor::DispatchDirect.
-			GtWhere::Mark(GtWhere::Start);
-			Spend(GtWhere::Start, 6'000);
-			GtWhere::Mark(GtWhere::LookUp);
-			Spend(GtWhere::LookUp, 12'000);
-			GtWhere::Mark(GtWhere::Caches);
-			Spend(GtWhere::Caches, 40'000);
-			if (i == 3) {
-				Check(static_cast<bool>(ComputePipeline({})), "a pipeline");
-				Spend(GtWhere::Caches, 5'000);
-				g_library.m_libraries["a"] = {};
-				Check(static_cast<bool>(g_library.Find("a").pipeline), "a part of a pipeline");
-				Spend(GtWhere::Caches, 5'000);
-			}
-			GtWhere::Mark(GtWhere::Record);
-			Spend(GtWhere::Record, 9'000);
-			GtWhere::Mark(GtWhere::Registers);
+		for (uint32_t i = 0; i < 12; i++) {
+			OneStep(i);
 		}
 		{ // DrawForker::MaybeFork, JoinWindow
 			const GtWhere::Scope fork(GtWhere::Fork);
@@ -588,6 +675,29 @@ void OneFrame() {
 	Spend(GtWhere::Events, 100'000);
 }
 
+// A draw worker runs the same functions on a thread of its own: it stores no place and counts nothing, though the switch is on.
+void TestWorker() {
+	GtWhere::Set(GtWhere::Workers);
+	std::array<uint64_t, GtWhere::Counters> before {};
+	for (size_t i = 0; i < before.size(); i++) {
+		before[i] = GtWhere::g_counts.n[i];
+	}
+	std::thread([] {
+		Parts::DrawCase draw {.stages = {{Parts::ShaderType::Pixel, 3, 5, true, 3}}, .vertex = {3}, .index = {&draw}, .state = {4, {true}}, .targets_kept = true, .pipeline_found = true,
+		                      .card_arguments = true, .new_view = true, .new_epoch = true};
+		Parts::Stage    step {Parts::ShaderType::Compute, 5, 2, true, 2};
+		const auto      work = [](Kind) { Check(GtWhere::Look() == GtWhere::Workers, "a worker says where the GPU thread is", GtWhere::Look(), GtWhere::Workers); };
+		g_draw_phases.Begin(true); // (DrawAuto begins on any thread.)
+		Parts::Draw(draw, work);
+		g_draw_phases.End(1);
+		Parts::Step(step, true, true, work, [] {});
+	}).join();
+	for (size_t i = 0; i < before.size(); i++) {
+		Check(GtWhere::g_counts.n[i] == before[i], "a worker counts");
+	}
+	Check(GtWhere::Look() == GtWhere::Workers, "a worker's place is left behind");
+}
+
 double TruePercent(uint32_t from, uint32_t to) {
 	uint64_t part = 0, all = 0;
 	for (uint32_t kind = 0; kind < GtWhere::Kinds; kind++) {
@@ -597,11 +707,45 @@ double TruePercent(uint32_t from, uint32_t to) {
 	return 100.0 * static_cast<double>(part) / static_cast<double>(all);
 }
 
+// name=number, of a line.
+std::map<std::string, double> Fields(const std::string& line) {
+	std::map<std::string, double> fields;
+	for (size_t at = line.find('='); at != std::string::npos; at = line.find('=', at + 1u)) {
+		const auto name = line.find_last_of(" ", at) + 1u;
+		Check(fields.emplace(line.substr(name, at - name), std::atof(line.c_str() + at + 1u)).second, "two fields of one name: " + line);
+	}
+	return fields;
+}
+
+// What a reader may add up: the first line's kinds are 100, the second line's parts are its cache=, and that is the first line's.
+void CheckSums(const GtWhere::Interval& interval) {
+	const auto first = Fields(interval.Line()), second = Fields(interval.CacheLine());
+	const auto rounded = [](double value) { return value < 9.95 ? 0.05 : 0.5; };
+	double     all = 0, off = 0.001;
+	for (const auto* name: {"regs", "tests", "find", "start", "cache", "record", "events", "fork", "idle", "card", "upload", "join", "cap", "other"}) {
+		all += first.at(name);
+		off += rounded(first.at(name));
+	}
+	Check(std::abs(all - 100.0) <= off, "the first line's kinds are not 100: " + interval.Line(), all, 100);
+	double parts = 0;
+	for (const auto* name: {"targets", "textures", "views", "buffers", "bda", "pipeline", "rest"}) {
+		parts += second.at(name);
+	}
+	Check(std::abs(parts - second.at("cache")) <= 8 * 0.05 + 0.001, "the parts are not cache=: " + interval.CacheLine(), parts, second.at("cache"));
+	Check(std::abs(first.at("cache") - second.at("cache")) <= rounded(first.at("cache")) + 0.051, "the two lines' cache= differ: " + interval.Line() + interval.CacheLine(),
+	      first.at("cache"), second.at("cache"));
+}
+
 void TestPlanted(uint64_t grid, uint64_t seed) {
 	g_truth         = {};
 	g_time.interval = {};
 	GtWhere::Set(GtWhere::Events);
 	const auto from = g_time.now;
+	g_counted       = {};
+	std::array<uint64_t, GtWhere::Counters> counted {};
+	for (size_t i = 0; i < counted.size(); i++) {
+		counted[i] = GtWhere::g_counts.n[i];
+	}
 	g_time.Start(grid, seed);
 	uint32_t frames = 0;
 	for (; g_time.now - from < 30'000'000'000; frames++) {
@@ -633,7 +777,21 @@ void TestPlanted(uint64_t grid, uint64_t seed) {
 	line.frames   = frames;
 	line.draws    = frames * 60u;
 	line.dispatches = frames * 12u;
-	std::fprintf(stderr, "  %s", line.Line().c_str());
+	for (size_t i = 0; i < counted.size(); i++) {
+		line.counts[i] = GtWhere::g_counts.n[i] - counted[i];
+		Check(line.counts[i] == g_counted[i] && g_counted[i] != 0, "counter " + std::to_string(i), static_cast<double>(line.counts[i]), static_cast<double>(g_counted[i]));
+	}
+	std::fprintf(stderr, "  %s  %s", line.Line().c_str(), line.CacheLine().c_str());
+	CheckSums(line);
+	// The parts as printed, against what really was.
+	const auto parts = Fields(line.CacheLine());
+	static constexpr std::array<const char*, 7> Names {"targets", "textures", "views", "buffers", "bda", "pipeline", "rest"};
+	for (uint32_t i = 0; i < Names.size(); i++) {
+		const auto want = TruePercent(GtWhere::Targets + i, GtWhere::Targets + i + 1u);
+		Check(std::abs(parts.at(Names[i]) - want) <= Points(want) + 0.05, std::string("the printed share of ") + Names[i], parts.at(Names[i]), want);
+	}
+	const auto cache = TruePercent(GtWhere::Targets, GtWhere::Record);
+	Check(std::abs(parts.at("cache") - cache) <= Points(cache) + 0.05, "the printed cache=", parts.at("cache"), cache);
 	Check(line.Line().find(" cpu=93 | regs=") != std::string::npos && line.Line().find(" draws=60 disp=12 ") != std::string::npos, "the line: " + line.Line());
 	Check(line.Line().starts_with("gt-where: first="), "the line's start");
 }
@@ -642,7 +800,7 @@ void TestPlanted(uint64_t grid, uint64_t seed) {
 
 void TestLine() {
 	using GtWhere::Interval;
-	size_t longest = 0;
+	size_t longest = 0, longest_cache = 0;
 	for (uint32_t many = 0; many <= GtWhere::Kinds; many++) { // Sums of 100 in many ways, the largest other numbers.
 		Interval i {.wall_ns = 30'000'000'000, .cpu_ns = 30'100'000'000, .draws = 99'999'000, .dispatches = 9'999'000, .frames = 1000};
 		for (uint32_t kind = 0; kind < GtWhere::Kinds; kind++) {
@@ -651,6 +809,11 @@ void TestLine() {
 		const auto line = i.Line();
 		longest         = std::max(longest, line.size() - 1u);
 		Check(line.size() - 1u <= 220u && line.back() == '\n', "a line of more than 220 characters: " + line, static_cast<double>(line.size()), 220);
+		i.counts.fill(99'999'000);
+		const auto cache = i.CacheLine();
+		longest_cache    = std::max(longest_cache, cache.size() - 1u);
+		Check(cache.size() - 1u <= 220u && cache.back() == '\n', "a line of more than 220 characters: " + cache, static_cast<double>(cache.size()), 220);
+		CheckSums(i);
 	}
 	Interval i {.wall_ns = 30'000'000'000, .draws = 0};
 	Check(i.Line().find(" cpu=? ") != std::string::npos && i.Line().find("first=0.0 wait=0.0") != std::string::npos, "an empty line: " + i.Line());
@@ -666,7 +829,65 @@ void TestLine() {
 	Check(i.Line() == "gt-where: first=30.0 wait=33.3 cpu=50 | regs=3.3 tests=6.7 find=10 start=13 cache=33 record=0.0 events=0.0 fork=0.0 | idle=0.0 "
 	                  "card=17 upload=0.0 join=0.0 cap=0.0 other=17 | draws=0 disp=0 fps=0.0 looks=300\n",
 	      "a line by hand: " + i.Line());
-	std::fprintf(stderr, "GtWhereTests: lines of at most %zu characters\n", longest);
+	Check(i.CacheLine() == "gt-cache: cache=33.3 targets=0.0 textures=0.0 views=0.0 buffers=0.0 bda=0.0 pipeline=0.0 rest=33.3 | buf=0/0 vtx=0 tex=0/0 rt=0/0 pso=0/0\n",
+	      "a second line by hand: " + i.CacheLine());
+	i.looks[GtWhere::Caches]    = 9;
+	i.looks[GtWhere::Targets]   = 6;
+	i.looks[GtWhere::Textures]  = 15;
+	i.looks[GtWhere::Views]     = 3;
+	i.looks[GtWhere::Buffers]   = 45;
+	i.looks[GtWhere::Addresses] = 12;
+	i.looks[GtWhere::Pipelines] = 10;
+	i.frames                    = 2;
+	i.counts                    = {18'824, 16'210, 6'240, 10'420, 9'644, 4'602, 3'300, 2'784, 2'480};
+	Check(i.CacheLine() == "gt-cache: cache=33.3 targets=2.0 textures=5.0 views=1.0 buffers=15.0 bda=4.0 pipeline=3.3 rest=3.0 | buf=9412/8105 vtx=3120 tex=5210/4822 "
+	                       "rt=2301/1650 pso=1392/1240\n",
+	      "a second line by hand: " + i.CacheLine());
+	Check(i.Line().find(" cache=33 ") != std::string::npos, "cache= is no longer the sum: " + i.Line());
+	CheckSums(i);
+	std::fprintf(stderr, "GtWhereTests: lines of at most %zu and %zu characters\n", longest, longest_cache);
+}
+
+// --- What it costs ---------------------------------------------------------------------------------------------------
+
+// The marks and counters of one draw and of one compute step, with nothing between them: as this program was started, off or on.
+void Cost(const char* how) {
+	using Clock = std::chrono::steady_clock;
+	static volatile uint32_t sink = 0;
+	Parts::DrawCase draw {.stages = {{Parts::ShaderType::Vertex, 4, 0, false, 3}, {Parts::ShaderType::Pixel, 3, 5, true, 3}},
+	                      .vertex = {3}, .index = {&draw}, .state = {4, {true}}, .targets_kept = true, .pipeline_found = true};
+	Parts::Stage    step {Parts::ShaderType::Compute, 5, 2, false, 2};
+	const auto      nothing = [](Kind) { std::atomic_signal_fence(std::memory_order_seq_cst); };
+	constexpr uint32_t Many = 100'000;
+	const auto         best = [](auto&& once) {
+        double least = 1e9;
+        for (uint32_t run = 0; run < 15; run++) {
+            const auto from = Clock::now();
+            for (uint32_t i = 0; i < Many; i++) {
+                once();
+            }
+            least = std::min(least, std::chrono::duration<double, std::nano>(Clock::now() - from).count() / Many);
+        }
+        return least;
+	};
+	const auto a_draw = best([&] {
+		g_draw_phases.Begin();
+		nothing(GtWhere::Start);
+		GtWhere::Mark(GtWhere::Tests);
+		nothing(GtWhere::Tests);
+		Parts::Draw(draw, nothing);
+		g_draw_phases.End(1);
+		LeavePacket();
+		sink = sink + 1u;
+	});
+	const auto a_step = best([&] {
+		GtWhere::Mark(GtWhere::Start);
+		Parts::Step(step, false, false, nothing, [] {});
+		LeavePacket();
+		sink = sink + 1u;
+	});
+	std::fprintf(stderr, "GtWhereTests: the marks alone, %s: %.1f ns a draw, %.1f ns a compute step\n", how, a_draw, a_step);
+	Check(a_draw < 5000 && a_step < 5000, "a draw's marks take microseconds", a_draw, a_step); // (No measurement: a call that waits or allocates would show.)
 }
 
 // --- Off, and on for real ------------------------------------------------------------------------------------------
@@ -702,6 +923,9 @@ void TestOff() {
 		OneFrame();
 	}
 	Check(GtWhere::g_place.kind == Untouched, "the byte was written");
+	for (const auto& n: GtWhere::g_counts.n) {
+		Check(n == 0, "something was counted", static_cast<double>(n), 0);
+	}
 	Check(!g_gt_stops.Logging(), "something is noted");
 	GtWhere::Detach();
 }
@@ -745,29 +969,34 @@ int TestOn(const char* self) {
 	GtWhere::Set(GtWhere::Registers);
 	Common::DebugCounters::Add(Common::DebugCounters::Counter::Draws, 5000);
 	Common::DebugCounters::Add(Common::DebugCounters::Counter::Dispatches, 1000);
+	GtWhere::Add(GtWhere::BufferBinds, 9000);
+	GtWhere::Add(GtWhere::BufferHits, 8000);
 	g_game_frames.fetch_add(1);
 	GtWhere::g_line_every_ns = 100'000'000;
-	until(3); // "on", and the first pair.
+	until(4); // "on", and the first three.
 	std::this_thread::sleep_for(std::chrono::milliseconds(500));
-	Check(lines().size() == 3, "a line for a time without a frame", static_cast<double>(lines().size()), 3);
+	Check(lines().size() == 4, "a line for a time without a frame", static_cast<double>(lines().size()), 4);
 	for (uint32_t i = 0; i < 100; i++) { // Frames, on and on.
 		g_game_frames.fetch_add(1);
 		std::this_thread::sleep_for(std::chrono::milliseconds(5));
 	}
-	until(7); // "on", then three pairs. (This thread sleeps meanwhile.)
+	until(10); // "on", then three times three. (This thread sleeps meanwhile.)
 	GtWhere::Detach();
 	const auto all = lines();
 	Check(all[0].starts_with("gt-where: on"), "the first line: " + all[0]);
-	for (size_t i = 1; i + 1u < all.size(); i += 2u) {
+	for (size_t i = 1; i + 2u < all.size(); i += 3u) {
 		Check(all[i].starts_with("gt-where: first=100 wait=0.0 cpu=") && all[i].find(" regs=100 ") != std::string::npos, "a line: " + all[i]);
-		Check(all[i + 1u].starts_with("gt-stops: stops="), "a line behind it: " + all[i + 1u]);
+		Check(all[i + 1u].starts_with("gt-cache: cache=0.0 targets=0.0 "), "a line behind it: " + all[i + 1u]);
+		Check(all[i + 2u].starts_with("gt-stops: stops="), "the last of the three: " + all[i + 2u]);
 #if defined(__linux__) || defined(_WIN32)
 		double cpu = -1;
 		Check(std::sscanf(all[i].c_str(), "gt-where: first=100 wait=0.0 cpu=%lf", &cpu) == 1 && cpu < 50.0, "a thread without a core looks busy: " + all[i], cpu, 0);
 #endif
 	}
 	Check(all[1].find(" draws=5000 disp=1000 ") != std::string::npos, "what a frame had: " + all[1]);
-	Check(all[3].find(" draws=0 disp=0 ") != std::string::npos, "the next line counts from the first: " + all[3]);
+	Check(all[2].find(" | buf=9000/8000 vtx=0 ") != std::string::npos, "what this thread counted: " + all[2]);
+	Check(all[4].find(" draws=0 disp=0 ") != std::string::npos, "the next line counts from the first: " + all[4]);
+	Check(all[5].find(" | buf=0/0 vtx=0 ") != std::string::npos, "the next second line counts from the first: " + all[5]);
 	std::fprintf(stderr, "GtWhereTests: %s", all[1].c_str());
 	// A few thousand stores while the other thread looks (for the thread checker), then the end.
 	GtWhere::Attach();
@@ -775,6 +1004,7 @@ int TestOn(const char* self) {
 		const GtWhere::Scope place(static_cast<Kind>(i % GtWhere::Kinds));
 		const GtWhere::RenderLockTaken taken;
 		g_gt_stops.HasLog((i & 1u) != 0);
+		GtWhere::Add(static_cast<GtWhere::Counter>(i % GtWhere::Counters), 1u);
 	}
 	GtWhere::Detach();
 	Check(!GtWhere::t_on && (threads == 0 || ThreadsBecome(threads)), "the thread did not end");
@@ -811,6 +1041,7 @@ int main(int argc, char** argv) {
 	g_stream = std::make_unique<CommandStream::Impl>();
 	if (mode == "off") {
 		TestOff();
+		Cost("off");
 		std::fprintf(stderr, "GtWhereTests: ok (off)\n");
 		return 0;
 	}
@@ -819,7 +1050,9 @@ int main(int argc, char** argv) {
 	TestPlanted(500'000, 12);
 	TestPlanted(15'625'000, 13);
 	TestLine();
+	TestWorker();
 	TestMoments();
+	Cost("on");
 	std::fprintf(stderr, "GtWhereTests: ok\n");
 	return 0;
 }

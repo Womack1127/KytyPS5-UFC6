@@ -101,13 +101,19 @@ struct Lookout {
 	struct Totals {
 		uint64_t ns, draws, dispatches, frames;
 		int64_t  cpu;
+
+		std::array<uint64_t, Counters> counts;
 	};
 	Totals from = Now();
 
 	[[nodiscard]] Totals Now() const {
 		using Common::DebugCounters::Counter;
 		using Common::DebugCounters::Get;
-		return {NowNs(), Get(Counter::Draws), Get(Counter::Dispatches), g_game_frames.load(std::memory_order_relaxed), cpu.Ns()};
+		Totals totals {NowNs(), Get(Counter::Draws), Get(Counter::Dispatches), g_game_frames.load(std::memory_order_relaxed), cpu.Ns(), {}};
+		for (size_t i = 0; i < totals.counts.size(); i++) {
+			totals.counts[i] = g_counts.n[i].load(std::memory_order_relaxed);
+		}
+		return totals;
 	}
 	// Below normal, like the threads that build pipelines: where all cores are busy the game goes first. It cannot get the GPU
 	// thread's core on a PC with 6 cores or more: ReserveCoreForCurrentThread (threadSampler.cpp) ran before Attach, and took
@@ -134,9 +140,12 @@ struct Lookout {
 			interval.draws      = to.draws - from.draws;
 			interval.dispatches = to.dispatches - from.dispatches;
 			interval.frames     = to.frames - from.frames;
+			for (size_t i = 0; i < to.counts.size(); i++) {
+				interval.counts[i] = to.counts[i] - from.counts[i];
+			}
 			// Alone in the file's buffer, so that they go out as one write. None without a frame: a frozen game's last lines are
 			// what the launcher's problem form shows, and a loading screen says nothing about fights.
-			const auto text = interval.Line() + stops.Line(g_gt_stops);
+			const auto text = interval.Line() + interval.CacheLine() + stops.Line(g_gt_stops);
 			if (interval.frames != 0) {
 				std::fflush(stdout);
 				std::fwrite(text.data(), 1, text.size(), stdout);

@@ -4515,19 +4515,25 @@ PipelineCache::Pipeline* PipelineCache::FastComputePipeline(uint64_t id) {
 	if (!ComputeFastPathEnabled()) {
 		return nullptr;
 	}
-	const auto& fast = m_compute_pipeline_fast[id & (ComputePipelineFastSize - 1u)];
-	if (fast.id != id || fast.pipeline == nullptr) {
-		return nullptr;
+	const auto find = [&]() -> Pipeline* {
+		const auto& fast = m_compute_pipeline_fast[id & (ComputePipelineFastSize - 1u)];
+		return fast.id == id ? fast.pipeline : nullptr;
+	};
+	// One test for both: the check of each hit (1), and the thread's place for KYTY_GT_WHERE (2).
+	static const uint32_t watched = (KYTY_GETENV("KYTY_VERIFY_COMPUTE_FAST_PATH") != nullptr ? 1u : 0u) | (GtWhere::On() ? 2u : 0u);
+	if (watched == 0) [[likely]] {
+		return find();
 	}
-	static const bool verify = KYTY_GETENV("KYTY_VERIFY_COMPUTE_FAST_PATH") != nullptr;
-	if (verify) [[unlikely]] {
+	const GtWhere::Part place(GtWhere::Pipelines);
+	auto* const         found = find();
+	if ((watched & 1u) != 0 && found != nullptr) {
 		Common::LockGuard lock(m_mutex);
 		const auto        iter = m_compute_pipelines.find(id);
-		if (iter == m_compute_pipelines.end() || iter->second.get() != fast.pipeline) {
+		if (iter == m_compute_pipelines.end() || iter->second.get() != found) {
 			EXIT("compute-fast-path verify: cached compute pipeline differs\n");
 		}
 	}
-	return fast.pipeline;
+	return found;
 }
 
 void PipelineCache::RememberComputePipeline(uint64_t id, Pipeline* pipeline) {
@@ -4542,6 +4548,7 @@ bool PipelineCache::ComputePipelineReady(const ShaderComputeInputInfo& input_inf
 	if (FastComputePipeline(compute_program.id) != nullptr) {
 		return true;
 	}
+	const GtWhere::Part place(GtWhere::Pipelines); // KYTY_GT_WHERE
 	GtWhere::LockGuard lock(m_mutex);
 	if (auto iter = m_compute_pipelines.find(compute_program.id); iter != m_compute_pipelines.end()) {
 		RememberComputePipeline(compute_program.id, iter->second.get());
@@ -4570,6 +4577,7 @@ PipelineCache::GetComputePipeline(const ShaderComputeInputInfo& input_info,
 	if (auto* fast = FastComputePipeline(compute_program.id)) {
 		return *fast;
 	}
+	const GtWhere::Part place_of_miss(GtWhere::Pipelines); // KYTY_GT_WHERE
 
 	const auto                            wait_start = std::chrono::steady_clock::now();
 	std::shared_future<vk::Pipeline>      result;

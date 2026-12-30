@@ -2647,7 +2647,7 @@ bool RenderExecutor::DispatchDirect(uint64_t submit_id, CommandBuffer& buffer,
 		return m_context.GetPipelineCache().GetComputeProgram(cs_regs, sh_regs, input_info,
 		                                                      ProgramWait::Wait, nullptr, &mode);
 	}();
-	GtWhere::Mark(GtWhere::Caches);
+	g_draw_phases.BeginStep();
 	if (!compute_program) {
 		// Temporary until RT is implemented.
 		return true;
@@ -3117,7 +3117,7 @@ bool RenderExecutor::DispatchDirect(uint64_t submit_id, CommandBuffer& buffer,
 		                  m_context.GetCommandScheduler().CurrentTick());
 	}
 
-	GtWhere::Mark(GtWhere::Record);
+	g_draw_phases.EndStep();
 	auto&      scheduler = m_context.GetCommandScheduler();
 	AsyncSlice async_slice;
 	async_slice.Begin(m_context, buffer, input_info.stage, bindings, pipeline, m_track_entries);
@@ -3348,7 +3348,7 @@ bool RenderExecutor::DispatchIndirect(uint64_t submit_id, CommandBuffer& buffer,
 		    cs_regs, buffer.GetRegisters().GetShaderRegisters(), input_info, ProgramWait::Wait,
 		    nullptr, thread_dimensions ? nullptr : &mode);
 	}();
-	GtWhere::Mark(GtWhere::Caches);
+	g_draw_phases.BeginStep();
 	if (!compute_program) {
 		// Temporary until RT is implemented.
 		return true;
@@ -3461,8 +3461,13 @@ bool RenderExecutor::DispatchIndirect(uint64_t submit_id, CommandBuffer& buffer,
 	Cloud32MaybeDisableTrack(m_context, program, bindings);
 	{
 		vk::DispatchIndirectCommand diag_args {};
-		if (Cloud32Debug().trace) [[unlikely]] {
-			(void)LibKernel::Memory::TryReadBacking(args_addr, &diag_args, sizeof(diag_args));
+		// (One test for both: KYTY_DEBUG_CLOUD32, and the thread's place for KYTY_GT_WHERE.)
+		static const bool watched = Cloud32Debug().trace || GtWhere::On();
+		if (watched) [[unlikely]] {
+			GtWhere::Mark(GtWhere::Caches);
+			if (Cloud32Debug().trace) {
+				(void)LibKernel::Memory::TryReadBacking(args_addr, &diag_args, sizeof(diag_args));
+			}
 		}
 		Cloud32TraceDispatch(m_context, thread_dimensions ? "indirect-td" : "indirect", program,
 		                     bindings, diag_args.x, diag_args.y, diag_args.z, args_addr, prep_tick,
@@ -3573,7 +3578,7 @@ bool RenderExecutor::DispatchIndirect(uint64_t submit_id, CommandBuffer& buffer,
 		                cs_regs.cs_regs.num_thread_y, cs_regs.cs_regs.num_thread_z);
 	}
 	auto& dispatch_buf = bda_capture.active ? m_context.GetCommandScheduler().Current() : buffer;
-	GtWhere::Mark(GtWhere::Record);
+	g_draw_phases.EndStep();
 	// KYTY_HAIR_QUEUE: the last job of the hair stage. (Thread counts need a pass of ours first.)
 	AsyncSlice async_slice;
 	if (HairQueueMode() != HairQueue::Off && !thread_dimensions && !bda_capture.active) [[unlikely]] {

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # KytyPS5-UFC6: https://github.com/Womack1127/KytyPS5-UFC6
 # Copyright (C) 2026 Womack1127. License: GPL-2.0, see LICENSE. This notice has to stay.
-"""gtwhere.py - reads "gt-where:", "gt-stops:" and "fork-runs:" lines out of pasted logs and fills in the table that
+"""gtwhere.py - reads "gt-where:", "gt-cache:", "gt-stops:" and "fork-runs:" lines out of pasted logs and fills in the table that
 decides whether the main graphics thread is split in two (study of 27 December: a second stage).
 
   python3 gtwhere.py <log or paste> [<another PC's> ...] [--fight N] [--cores 8,6]
@@ -21,6 +21,10 @@ The rules, as they were agreed on before there was a log. Answered only by a PC 
 wait for the bytes of a register, vertex or shader table (gtStops.h says how they are counted, and which reads and writes are not:
 so the number is no limit for all stops, up or down). "hits": tables read whose bytes, or only whose memory page, a write changes
 that is still in the queue, or still on the card.
+
+"gt-cache:" (from test version 7 on) splits cache= of the gt-where line in front of it, see gtWhere.h. It has no rule. The table then also says
+what a look-up costs on average: a part's time in a frame by the number of things that it had to make ready. That is the thread's time with
+everything in it (uploads, new pictures), not the time of a usual one. Logs of test version 6 have no such lines: "?", or no rows at all.
 """
 
 import re
@@ -31,6 +35,10 @@ WHERE = re.compile(r"gt-where: first=(\S+) wait=(\S+) cpu=(\S+) \| (.+?) \| (.+?
 THOUSANDS = r"([0-9]+(?:\.[0-9]+|k)?|\?)"
 TABLE = r"%s stops=%s queue=%s/%s card=%s/%s" % ((THOUSANDS,) * 6)
 STOPS = re.compile(r"gt-stops: stops=%s \| regs=%s \| vertex=%s \| shader=%s \| writes=%s by-address=%s looked=%s\s*$" % (THOUSANDS, TABLE, TABLE, TABLE, THOUSANDS, THOUSANDS, NUMBER))
+PARTS = ("targets", "textures", "views", "buffers", "bda", "pipeline", "rest")
+COUNTS = ("buf", "buf_kept", "vtx", "tex", "tex_kept", "rt", "rt_kept", "pso", "pso_kept")
+CACHE = re.compile(r"gt-cache: cache=%s %s \| buf=%s/%s vtx=%s tex=%s/%s rt=%s/%s pso=%s/%s\s*$" % (
+    (r"([0-9]+\.[0-9])", " ".join(p + r"=([0-9]+\.[0-9])" for p in PARTS)) + (r"([0-9]+)",) * 9))
 RUNS = re.compile(r"fork-runs: s=([0-9.]+) frames=(\d+) draws=(\d+) gpu-thread=(\d+) workers-kept=(\d+) .*ended-by\(runs/draws-in-short-runs\):(.*?)(?: \||$)")
 CORES = re.compile(r"core reserve: (\d+) physical cores")
 WORK = ("regs", "tests", "find", "start", "cache", "record", "events", "fork")
@@ -47,6 +55,11 @@ def number(text):
 def pairs(text, names):
     found = dict(re.findall(r"([a-z-]+)=([0-9.]+)", text))
     return {n: float(found[n]) for n in names} if all(n in found for n in names) else None
+
+
+def same_cache(where, cache):
+    """Whether a gt-cache line with this cache= can belong to that gt-where line, which rounds more."""
+    return abs(where["cache"] - cache) <= (0.05 if where["cache"] < 9.95 else 0.5) + 0.051
 
 
 def read(text):
@@ -67,6 +80,16 @@ def read(text):
             last = {"first": float(m[1]), "wait": float(m[2]), "cpu": number(m[3]), "draws": float(m[6]), "disp": float(m[7]), "fps": float(m[8]),
                     "looks": int(m[9]), **work, **waits}
             pc["where"].append(last)
+        elif "gt-cache: cache=" in line:
+            m = CACHE.search(line)
+            v = [float(x) for x in m.groups()] if m else []
+            # Its gt-where line is the one in front of it. In a paste sorted by name: the first one without, in the same order.
+            rows = ([last] if last else []) + pc["where"]
+            row = next((w for w in rows if "buf" not in w and same_cache(w, v[0])), None) if m else None
+            if row is None or abs(sum(v[1:8]) - v[0]) > 0.45:
+                pc["broken"] += 1
+                continue
+            row.update(zip(PARTS + COUNTS, v[1:]))
         elif "gt-stops: stops=" in line:
             m = STOPS.search(line)
             if not m:
@@ -114,6 +137,16 @@ def sum_up(pc, fight):
     out = {"cores": pc["cores"], "lines": len(where), "refused": len(fights) - len(where), "stop_lines": len(stops), "run_lines": len(runs), "broken": pc["broken"]}
     for name in ("first", "wait", "cpu", "fps", "draws", "disp") + WORK + WAITS:
         out[name] = mean(where, lambda w, n=name: w[n], looks)
+    # The split of cache=, from the lines that have one.
+    split = [w for w in where if "buf" in w]
+    out["split_lines"] = len(split)
+    for name in PARTS + COUNTS:
+        out[name] = mean(split, lambda w, n=name: w[n], looks)
+    # Nanoseconds of the thread for each thing: the part's time in all these frames, by their number.
+    for name, part, things in (("ns_buffer", "buffers", ("buf", "vtx")), ("ns_texture", "textures", ("tex",)), ("ns_target", "targets", ("rt",)), ("ns_pipeline", "pipeline", ("pso", "disp"))):
+        time = sum(w[part] / 100.0 * 1e9 * w["looks"] for w in split)
+        number_of = sum(sum(w[t] for t in things) * w["fps"] * w["looks"] for w in split)
+        out[name] = time / number_of if number_of else None
     # Time in which the thread had work and no core, or stood at a lock without a name.
     out["off"] = max(0.0, 100.0 - out["wait"] - out["cpu"]) if out["cpu"] is not None else None
     for name in ("stops", "by_address") + tuple("stops_" + k for k in KINDS):
@@ -171,10 +204,16 @@ def verdict(table):
     return "none of the rules holds: no split for now."
 
 
+SPLIT = (("  color and depth targets", "targets", "%"), ("  textures", "textures", "%"), ("  samplers and new views", "views", "%"), ("  buffers", "buffers", "%"),
+         ("  pass for reads by address", "bda", "%"), ("  pipelines", "pipeline", "%"), ("  rest (compute steps)", "rest", "%"),
+         ("  buffers of shaders a frame", "buf", ""), ("    from the small cache", "buf_kept", ""), ("  vertex and index buffers", "vtx", ""), ("  textures a frame", "tex", ""),
+         ("    in a set that stood", "tex_kept", ""), ("  targets set a frame", "rt", ""), ("    as the draw before", "rt_kept", ""), ("  draws' pipelines a frame", "pso", ""),
+         ("    by the short key", "pso_kept", ""), ("  for each buffer", "ns_buffer", " ns"), ("  for each texture", "ns_texture", " ns"),
+         ("  for each target", "ns_target", " ns"), ("  for each pipeline", "ns_pipeline", " ns"))
 ROWS = (("first= (a first stage could take)", "first", "%"), ("wait= (all waits)", "wait", "%"), ("  of it: waiting for uploads", "upload", "%"),
         ("  of it: the graphics card", "card", "%"), ("  of it: the draw workers", "join", "%"), ("  of it: the frame cap", "cap", "%"),
         ("packets and registers", "regs", "%"), ("tests in front of the look-up", "tests", "%"), ("program look-up", "find", "%"),
-        ("start (stays with the caches)", "start", "%"), ("caches", "cache", "%"), ("recording", "record", "%"), ("events", "events", "%"),
+        ("start (stays with the caches)", "start", "%"), ("caches", "cache", "%"), *SPLIT, ("recording", "record", "%"), ("events", "events", "%"),
         ("handing draws to workers", "fork", "%"), ("thread's CPU time", "cpu", "%"), ("work without a core (at least)", "off", "%"),
         ("tables read a frame", "tables", ""), ("stops a frame", "stops", ""), ("  at register tables", "stops_regs", ""),
         ("  at vertex tables", "stops_vertex", ""), ("  at shader tables", "stops_shader", ""), ("hits: bytes in the queue", "hits_queue", ""),
@@ -196,6 +235,8 @@ def report(names, pcs):
     lines = ["%-34s" % "" + "".join("%14s" % n[-13:] for n in names)]
     lines.append("%-34s" % "lines of fights (where/stops/runs)" + "".join("%14s" % f"{p['lines']}/{p['stop_lines']}/{p['run_lines']}" for p in pcs))
     for text, key, unit in ROWS:
+        if (text, key, unit) in SPLIT and not any(p["split_lines"] for p in pcs):
+            continue
         lines.append("%-34s" % text + "".join("%14s" % ("?" if p[key] is None else f"{p[key]:.1f}{unit}") for p in pcs))
     lines.append("")
     table = rules(pcs)

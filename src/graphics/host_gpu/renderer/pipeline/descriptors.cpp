@@ -2667,6 +2667,7 @@ void RenderExecutor::PrepareBindlessHeaps(const ShaderStageRuntime& runtime,
 	    !table.Enabled()) {
 		return;
 	}
+	const GtWhere::Part place(GtWhere::Textures); // KYTY_GT_WHERE
 	PrepareBindlessSamplers(runtime, prepared);
 	if (snapshot.bindless_heaps.empty()) {
 		return;
@@ -2776,8 +2777,13 @@ void RenderExecutor::PrepareBindings(const ShaderStageRuntime& runtime,
 	EXIT_IF(!runtime);
 	const auto& program  = *runtime.program;
 	const auto& snapshot = *runtime.resources;
-	if (g_draw_phases.Active()) [[unlikely]] {
-		NoteBindingRepeat(prepared, runtime);
+	if (g_draw_phases.Marking()) [[unlikely]] {
+		if (program.stage == ShaderType::Compute) {
+			g_draw_phases.Place(GtWhere::Textures); // (A draw is there already, see DrawPhaseTimer::PlaceBehind.)
+		}
+		if (g_draw_phases.Active()) {
+			NoteBindingRepeat(prepared, runtime);
+		}
 	}
 	prepared.runtime = &runtime;
 	prepared.gds = {nullptr, 0, VK_WHOLE_SIZE};
@@ -2863,7 +2869,10 @@ void RenderExecutor::PrepareBindings(const ShaderStageRuntime& runtime,
 		g_bind_stats.prepare_ticks[kind] += DrawPhaseTimer::Now() - stats_start;
 		g_bind_stats.prepare_count[kind]++;
 	}
-	g_draw_phases.Mark(DrawPhaseTimer::StageTextures);
+	if (g_draw_phases.Mark(DrawPhaseTimer::StageTextures, GtWhere::Views)) [[unlikely]] {
+		GtWhere::Add(GtWhere::TextureBinds, prepared.images.size());
+		GtWhere::Add(GtWhere::TextureHits, prepared.image_group_kept ? prepared.images.size() : 0u);
+	}
 	// KYTY_SAMPLER_GROUP=1 (toggle via KYTY_SAMPLER_GROUP_OFF_FILE):
 	// Cache immutable vk::Sampler handles per stage record when program + sampler S# match.
 	static const bool sampler_group_env = [] {
@@ -2948,7 +2957,8 @@ void RenderExecutor::PrepareBindings(const ShaderStageRuntime& runtime,
 		}
 	}
 	}
-	g_draw_phases.Mark(DrawPhaseTimer::StageSamplers);
+	// (Behind this function a compute step goes on with its buffers, a draw with its next stage. That has a mark behind its last one.)
+	(void)g_draw_phases.Mark(DrawPhaseTimer::StageSamplers, program.stage == ShaderType::Compute ? GtWhere::Buffers : GtWhere::Textures);
 	{
 		KYTY_PROFILER_BLOCK("PrepareBindings::Bindless");
 		PrepareBindlessHeaps(runtime, prepared);
@@ -3902,7 +3912,10 @@ void RenderExecutor::RebindBuffers(PreparedBindings& prepared) {
 		prepared.shader_data[layout.BufferFormatDword() + k] =
 		    ShaderRecompiler::IR::RuntimeBufferSlotWord(snapshot.buffers[index]);
 	}
-	g_draw_phases.Mark(DrawPhaseTimer::BufferViews);
+	if (g_draw_phases.Mark(DrawPhaseTimer::BufferViews, GtWhere::Kinds)) [[unlikely]] {
+		GtWhere::Add(GtWhere::BufferBinds, program.info.buffers.size());
+		GtWhere::Add(GtWhere::BufferHits, tight_hits);
+	}
 	KYTY_PROFILER_BLOCK("RebindBuffers::Uploads");
 	if (layout.table) {
 		// The header's first DWORD is the flattened SRT's size; at least one (zero) DWORD
@@ -4032,22 +4045,28 @@ void RenderExecutor::RebindImages(PreparedBindings& prepared) {
 		prepared.image_group.program = nullptr; // KYTY_EMPTY_STAGE_FAST: nothing to rebind; no group.
 		return;
 	}
-	// KYTY_DEBUG_BIND_STATS: this call's time, for kept groups and the rest.
-	struct StatsScope {
-		bool     on;
+	// KYTY_DEBUG_BIND_STATS: this call's time, for kept groups and the rest. KYTY_GT_WHERE: in here it is Textures, around it Buffers.
+	uint8_t marked = 0; // 1: something of the two; 2: the first.
+	if (g_draw_phases.Marking()) [[unlikely]] {
+		g_draw_phases.Place(GtWhere::Textures);
+		marked = g_draw_phases.Active() && BindStatsEnabled() && !program.info.images.empty() ? 3 : 1;
+	}
+	struct MarkScope {
+		uint8_t  marked;
 		size_t   kind;
 		uint64_t start;
-		~StatsScope() {
-			if (on) [[unlikely]] {
-				g_bind_stats.rebind_ticks[kind] += DrawPhaseTimer::Now() - start;
-				g_bind_stats.rebind_count[kind]++;
+		[[gnu::always_inline]] ~MarkScope() {
+			if (marked != 0) [[unlikely]] {
+				g_draw_phases.Place(GtWhere::Buffers);
+				if ((marked & 2u) != 0) {
+					g_bind_stats.rebind_ticks[kind] += DrawPhaseTimer::Now() - start;
+					g_bind_stats.rebind_count[kind]++;
+				}
 			}
 		}
 	};
-	const bool bind_stats =
-	    g_draw_phases.Active() && BindStatsEnabled() && !program.info.images.empty();
-	StatsScope stats_scope {bind_stats, group_kept ? 0u : 1u,
-	                        bind_stats ? DrawPhaseTimer::Now() : 0};
+	const bool bind_stats = (marked & 2u) != 0;
+	MarkScope  mark_scope {marked, group_kept ? 0u : 1u, bind_stats ? DrawPhaseTimer::Now() : 0};
 	const bool stands = group_kept && ImageGroupStandsOrRevalidates(texture_cache, prepared);
 	if (bind_stats && group_kept && !stands) [[unlikely]] {
 		g_bind_stats.kept_lost++;
@@ -4188,6 +4207,7 @@ void RenderExecutor::PrepareGraphicsBindings(std::span<PreparedBindings* const> 
 			if (old_image != nullptr) {
 				old_image->ResetLaneBinding();
 			}
+			const GtWhere::Part place(GtWhere::Targets); // KYTY_GT_WHERE
 			target.desc.view_info.base_level = target.guest_mip_level;
 			target.desc.view_info.base_layer = target.guest_array_layer;
 			target.image_id = cache.FindImage(target.desc);
@@ -4228,7 +4248,7 @@ RenderExecutor::DrawMemoBufferCounts RenderExecutor::ApplyMemoStage(DrawMemoStag
 	for (const auto& binding: prepared.images) {
 		BindImage(binding.image_id, false);
 	}
-	g_draw_phases.Mark(DrawPhaseTimer::StageTextures);
+	(void)g_draw_phases.Mark(DrawPhaseTimer::StageTextures, GtWhere::Buffers); // (The samplers are the recorded ones.)
 	DrawMemoBufferCounts counts;
 	auto&                cache = m_context.GetBufferCache();
 	prepared.buffers.assign(stage.buffers.begin(), stage.buffers.end());

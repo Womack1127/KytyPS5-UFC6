@@ -137,6 +137,10 @@ struct FileSwitch {
 	FileSwitch(const char*, const char*) {}
 	bool Exists() { return false; }
 };
+inline struct { // debug.h: the marks of KYTY_GT_WHERE around a compute step's work. (Off here, as gtWhere.h's.)
+	void BeginStep() {}
+	void EndStep() {}
+} g_draw_phases;
 inline bool ComputeChainEnabled() { // debug.cpp; KYTY_COMPUTE_CHAIN=0 as on an AMD card.
 	static const bool on = [] {
 		const char* text = KYTY_GETENV("KYTY_COMPUTE_CHAIN");

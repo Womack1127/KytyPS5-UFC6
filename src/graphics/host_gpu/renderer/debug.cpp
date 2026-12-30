@@ -654,12 +654,6 @@ uint64_t DrawPhaseTimer::Now() {
 	return __rdtsc();
 }
 
-uint64_t DrawPhaseTimer::NowBehind(GtWhere::Kind place) {
-	const auto& timer = g_draw_phases;
-	GtWhere::Mark(place);
-	return timer.active ? Now() : timer.last;
-}
-
 // KYTY_DEBUG_FULL_BARRIERS_FILE=<path> turns them on only while that file exists (checked twice a
 // second): a route that needs the normal frame rate to get somewhere creates it on arrival.
 bool DebugFullBarriers() noexcept {

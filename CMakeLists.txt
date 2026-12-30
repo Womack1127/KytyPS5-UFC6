@@ -893,7 +893,8 @@ add_custom_target(fork_vertex_workers_tests DEPENDS fork_vertex_tests)
 add_custom_target(fork_vertex_ahead_tests DEPENDS fork_vertex_tests)
 # KYTY_GT_WHERE: where the GPU thread's time goes, and its dry run. What marks the thread's places is cut out of the engine's files.
 set(gt_where_dir "${CMAKE_CURRENT_BINARY_DIR}/gt_where")
-set(gt_where_cut "${gt_where_dir}/gt_where_cut.inc" "${gt_where_dir}/gt_stops_cut.inc" "${gt_where_dir}/gt_draw_lines_cut.inc")
+set(gt_where_cut "${gt_where_dir}/gt_where_cut.inc" "${gt_where_dir}/gt_stops_cut.inc" "${gt_where_dir}/gt_draw_lines_cut.inc"
+	"${gt_where_dir}/gt_parts_cut.inc")
 add_custom_command(OUTPUT ${gt_where_cut}
 	COMMAND ${CMAKE_COMMAND} "-DSOURCE=${KYTY_SOURCE_DIR}" "-DOUT=${gt_where_dir}" -P "${KYTY_TESTS_DIR}/gtWhere/cut.cmake"
 	DEPENDS "${KYTY_TESTS_DIR}/gtWhere/cut.cmake" "${KYTY_SOURCE_DIR}/kernel/memory.cpp" "${KYTY_SOURCE_DIR}/graphics/guest_gpu/graphicsRun.cpp"
@@ -903,15 +904,17 @@ add_custom_command(OUTPUT ${gt_where_cut}
 		"${KYTY_SOURCE_DIR}/graphics/host_gpu/renderer/masterSemaphore.cpp"
 		"${KYTY_SOURCE_DIR}/graphics/host_gpu/renderer/pipeline/pipelineCache.cpp" "${KYTY_SOURCE_DIR}/graphics/host_gpu/renderer/pipeline/pipelineLibrary.cpp"
 		"${KYTY_SOURCE_DIR}/graphics/host_gpu/renderer/renderCompute.cpp" "${KYTY_SOURCE_DIR}/graphics/host_gpu/renderer/renderDraw.cpp"
-		"${KYTY_SOURCE_DIR}/graphics/host_gpu/renderer/sync.cpp"
+		"${KYTY_SOURCE_DIR}/graphics/host_gpu/renderer/pipeline/descriptors.cpp" "${KYTY_SOURCE_DIR}/graphics/host_gpu/renderer/renderContext.cpp"
+		"${KYTY_SOURCE_DIR}/graphics/host_gpu/renderer/image/imageView.cpp" "${KYTY_SOURCE_DIR}/graphics/host_gpu/renderer/sync.cpp"
 	VERBATIM)
-add_executable(gt_where_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/GtWhereTests.cpp" "${gt_where_dir}/gt_where_cut.inc"
+add_executable(gt_where_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/GtWhereTests.cpp" "${gt_where_dir}/gt_where_cut.inc" "${gt_where_dir}/gt_parts_cut.inc"
 	"${KYTY_SOURCE_DIR}/graphics/host_gpu/renderer/gtWhere.cpp")
 target_include_directories(gt_where_tests PRIVATE "${gt_where_dir}" ${inc_headers})
 target_link_libraries(gt_where_tests common Vulkan::Headers fmt::fmt Threads::Threads)
 add_custom_target(gt_where_off_tests DEPENDS gt_where_tests) # (The same program, other arguments.)
 add_custom_target(gt_where_on_tests DEPENDS gt_where_tests)
-add_executable(gt_stops_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/GtStopsTests.cpp" "${gt_where_dir}/gt_stops_cut.inc" "${gt_where_dir}/gt_draw_lines_cut.inc" "${fork_hooks_cut}" "${fork_tables_cut}")
+add_executable(gt_stops_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/GtStopsTests.cpp" "${gt_where_dir}/gt_stops_cut.inc" "${gt_where_dir}/gt_draw_lines_cut.inc"
+	"${gt_where_dir}/gt_parts_cut.inc" "${fork_hooks_cut}" "${fork_tables_cut}")
 target_include_directories(gt_stops_tests BEFORE PRIVATE "${gt_where_dir}" "${CMAKE_CURRENT_BINARY_DIR}/fork_hooks" "${CMAKE_CURRENT_BINARY_DIR}/fork_tables"
 	"${KYTY_TESTS_DIR}/forkTables" "${KYTY_TESTS_DIR}/forkHooks" "${KYTY_TESTS_DIR}/forkHooks/stubs" ${inc_headers})
 target_link_libraries(gt_stops_tests Threads::Threads)

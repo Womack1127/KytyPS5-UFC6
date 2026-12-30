@@ -141,6 +141,7 @@ struct DrawPhaseTimer {
 		ProbeScope(DrawPhaseTimer&, Phase) {}
 	};
 	void            Mark(Phase) {}
+	void            StopPlacing() {}
 	static uint64_t Hash() { return 0; }
 	static bool     Wanted() { return GtWhere::t_on; } // (Asked once, by the packet loop.)
 	static uint64_t Now() { return 0; }

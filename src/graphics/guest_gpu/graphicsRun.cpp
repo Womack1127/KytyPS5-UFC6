@@ -2798,6 +2798,7 @@ static uint8_t GtEnterPacket(const BufferCache& buffers, uint8_t place, uint32_t
 }
 static void GtLeavePacket(const BufferCache& buffers) {
 	GtWhere::Set(GtWhere::Registers);
+	g_draw_phases.StopPlacing();
 	if (t_gt_shader_reads != nullptr) [[unlikely]] {
 		GtLookBehindPacket(buffers);
 	}
