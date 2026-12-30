@@ -603,23 +603,23 @@ to: Todo listo para jugar, con las opciones del motor ajustadas y los parches ac
 # at: Home page
 # note: Small line in the banner of the Home page after a normal game, a question; the button behind it answers "Yes, switch it off"
 en: Your last game ran with a speed-up that we are still testing. Was the picture wrong?
-to:
+to: Tu última partida se ejecutó con una mejora de velocidad que todavía estamos probando. ¿La imagen se veía mal?
 
 # at: Home page
 # at: After a crash: what to try next
 # note: On the Home page and in the message after a crash, alone or beside the cause; also when the player said that the picture was wrong. So it must fit both: no "crash". The player did not switch the speed-up on himself: no blame. About 170 letters, two lines
 en: Something went wrong in your last game, and a speed-up that we are still testing was on in it. The speed-up is off on this PC now: play again before you change a setting.
-to:
+to: Algo salió mal en tu última partida, y en ella estaba activada una mejora de velocidad que todavía estamos probando. Ahora está desactivada en este PC: vuelve a jugar antes de cambiar algún ajuste.
 
 # at: Home page
 # note: Button behind the question "Was the picture wrong?", up to about 22 letters. "it" = the speed-up
 en: Yes, switch it off
-to:
+to: Sí, desactivarla
 
 # at: Home page
 # note: Button, up to about 12 letters: takes the click on "Yes, switch it off" back
 en: Undo
-to:
+to: Deshacer
 
 # at: Home page, big button
 # note: Big button: choose the folder of the game. About 14 letters
@@ -963,24 +963,24 @@ to: Último reporte: no se pudo enviar (%s)
 # at: Settings > Advanced, the row about speed-ups in testing (test versions)
 # note: Name of a setting. The launcher tries them, not the player: "by itself" as in "Send reports by itself"
 en: Try speed-ups by itself
-to:
+to: Probar mejoras de velocidad automáticamente
 
 # at: Settings > Advanced, the row about speed-ups in testing (test versions)
 # note: Help text of that setting. It must stay true: not in every game, still being tested, the report names it, a bad end or the player's word switches it off on this PC. "Version" = of this launcher and engine
 en: In some games, this test version switches on a speed-up that we are still testing, and the report says which one. Games with it can stutter or run slower. If such a game ends badly, or you say that its picture was wrong, that speed-up stays off on this PC until the next version.
-to:
+to: En algunas partidas, esta versión de prueba activa una mejora de velocidad que todavía estamos probando, y el reporte dice cuál. Las partidas con ella pueden dar tirones o ir más lentas. Si una de esas partidas termina mal, o dices que la imagen se veía mal, esa mejora queda desactivada en este PC hasta la próxima versión.
 
 # at: Settings > Advanced, the row about speed-ups in testing (test versions)
 # note: Help text of that setting in place of the other one, when "Send reports by itself" is off: why the switch is grey
 en: Only while the launcher sends reports by itself: without them nobody sees what a speed-up does.
-to:
+to: Solo mientras el launcher envía reportes automáticamente: sin ellos, nadie ve qué hace una mejora de velocidad.
 
 # at: Question of a test version (first start, or the row in Settings): may it send reports? The whole text
 # note: The player decides by this text, so every sentence has to say exactly what the English says: nothing more, nothing less, no new promise
 # note: Keep the empty lines and the lines that start with "  - ". "Settings > Advanced" = the words of the sidebar and the tab in your language
 # note: New since the last translation: the paragraph "In some games this test version also ...". The old translation stands at the end of your file
 en: This is a test version. After a game it can send us a report by itself (at most five a day), so that we see what to fix. May it?\n\nWhat is sent, as text:\n  - the parts of your PC: CPU, graphics card and driver, memory, Windows version, screen\n  - the launcher's version, language and settings, and the cheats that are on\n  - the game's version, how long it ran and how it ended\n  - the start and the end of the game's log, and its speed measurements\n  - a random number, so that we can tell which reports come from the same launcher, and how many reports were left out\n\nBefore that, the launcher takes out your Windows user name, your PC's name, your player name and all folder paths. Nothing else from your PC is sent: no saves, no pictures, no other files.\n\nThe reports go to a Google form that belongs to this project, and the project's developers read them. As with any website, Google's servers see the internet address of your PC. We do not get it. Google also stores the time of each report.\n\nIf the launcher was closed when the game ended, the report goes out at the launcher's next start.\n\nIn some games this test version also switches on a speed-up that is still being tested; the report says which one, in how many games so far, and whether it was switched off again and why. You can switch that off on its own under Settings > Advanced.\n\nYou can switch this off at any time under Settings > Advanced. There you can also read the last report that was sent.
-to:
+to: Esta es una versión de prueba. Después de una partida puede enviarnos un reporte automáticamente (como máximo cinco al día), para que veamos qué hay que arreglar. ¿Puede hacerlo?\n\nQué se envía, como texto:\n  - las piezas de tu PC: CPU, tarjeta gráfica y driver, memoria, versión de Windows, pantalla\n  - la versión, el idioma y los ajustes del launcher, y los trucos activados\n  - la versión del juego, cuánto tiempo estuvo abierto y cómo terminó\n  - el principio y el final del registro del juego, y sus mediciones de velocidad\n  - un número aleatorio, para saber qué reportes vienen del mismo launcher, y cuántos reportes no se enviaron\n\nAntes de eso, el launcher quita tu nombre de usuario de Windows, el nombre de tu PC, tu nombre de jugador y todas las rutas de carpetas. No se envía nada más de tu PC: ni partidas guardadas, ni imágenes, ni otros archivos.\n\nLos reportes van a un formulario de Google que pertenece a este proyecto, y los leen los desarrolladores del proyecto. Como con cualquier sitio web, los servidores de Google ven la dirección de internet de tu PC. Nosotros no la recibimos. Google también guarda la hora de cada reporte.\n\nSi el launcher estaba cerrado cuando terminó la partida, el reporte se envía la próxima vez que abras el launcher.\n\nEn algunas partidas, esta versión de prueba también activa una mejora de velocidad que todavía se está probando; el reporte dice cuál, en cuántas partidas hasta ahora y si se volvió a desactivar y por qué. Puedes desactivar esto por separado en Ajustes > Avanzado.\n\nPuedes desactivarlo cuando quieras en Ajustes > Avanzado. Ahí también puedes leer el último reporte enviado.
 
 # at: Question of a test version (first start, or the row in Settings): may it send reports?
 # note: Button under that question. As plain as the other one: no praise, no "recommended"

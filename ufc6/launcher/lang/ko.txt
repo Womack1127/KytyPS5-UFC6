@@ -603,23 +603,23 @@ to: 시작할 준비가 되었습니다. 조정된 에뮬레이터 옵션과 패
 # at: Home page
 # note: Small line in the banner of the Home page after a normal game, a question; the button behind it answers "Yes, switch it off"
 en: Your last game ran with a speed-up that we are still testing. Was the picture wrong?
-to:
+to: 마지막 게임은 아직 시험 중인 속도 개선 기능을 켠 채로 실행되었습니다. 화면이 이상했나요?
 
 # at: Home page
 # at: After a crash: what to try next
 # note: On the Home page and in the message after a crash, alone or beside the cause; also when the player said that the picture was wrong. So it must fit both: no "crash". The player did not switch the speed-up on himself: no blame. About 170 letters, two lines
 en: Something went wrong in your last game, and a speed-up that we are still testing was on in it. The speed-up is off on this PC now: play again before you change a setting.
-to:
+to: 마지막 게임에서 문제가 생겼고, 그 게임에는 아직 시험 중인 속도 개선 기능이 켜져 있었습니다. 이제 이 PC에서는 그 기능이 꺼졌습니다. 설정을 바꾸기 전에 다시 플레이해 보세요.
 
 # at: Home page
 # note: Button behind the question "Was the picture wrong?", up to about 22 letters. "it" = the speed-up
 en: Yes, switch it off
-to:
+to: 예, 끄기
 
 # at: Home page
 # note: Button, up to about 12 letters: takes the click on "Yes, switch it off" back
 en: Undo
-to:
+to: 실행 취소
 
 # at: Home page, big button
 # note: Big button: choose the folder of the game. About 14 letters
@@ -963,24 +963,24 @@ to: 마지막 보고서: 전송하지 못함 (%s)
 # at: Settings > Advanced, the row about speed-ups in testing (test versions)
 # note: Name of a setting. The launcher tries them, not the player: "by itself" as in "Send reports by itself"
 en: Try speed-ups by itself
-to:
+to: 속도 개선 기능 자동 시험
 
 # at: Settings > Advanced, the row about speed-ups in testing (test versions)
 # note: Help text of that setting. It must stay true: not in every game, still being tested, the report names it, a bad end or the player's word switches it off on this PC. "Version" = of this launcher and engine
 en: In some games, this test version switches on a speed-up that we are still testing, and the report says which one. Games with it can stutter or run slower. If such a game ends badly, or you say that its picture was wrong, that speed-up stays off on this PC until the next version.
-to:
+to: 일부 게임에서 이 테스트 버전은 아직 시험 중인 속도 개선 기능을 켜고, 보고서에 어떤 기능인지 담습니다. 이 기능이 켜진 게임은 끊기거나 더 느릴 수 있습니다. 그런 게임이 비정상적으로 끝나거나 화면이 이상했다고 알려 주시면, 그 기능은 다음 버전까지 이 PC에서 꺼진 상태로 유지됩니다.
 
 # at: Settings > Advanced, the row about speed-ups in testing (test versions)
 # note: Help text of that setting in place of the other one, when "Send reports by itself" is off: why the switch is grey
 en: Only while the launcher sends reports by itself: without them nobody sees what a speed-up does.
-to:
+to: 런처가 보고서를 자동으로 전송하는 동안에만 사용할 수 있습니다. 보고서가 없으면 속도 개선 기능의 효과를 아무도 확인할 수 없습니다.
 
 # at: Question of a test version (first start, or the row in Settings): may it send reports? The whole text
 # note: The player decides by this text, so every sentence has to say exactly what the English says: nothing more, nothing less, no new promise
 # note: Keep the empty lines and the lines that start with "  - ". "Settings > Advanced" = the words of the sidebar and the tab in your language
 # note: New since the last translation: the paragraph "In some games this test version also ...". The old translation stands at the end of your file
 en: This is a test version. After a game it can send us a report by itself (at most five a day), so that we see what to fix. May it?\n\nWhat is sent, as text:\n  - the parts of your PC: CPU, graphics card and driver, memory, Windows version, screen\n  - the launcher's version, language and settings, and the cheats that are on\n  - the game's version, how long it ran and how it ended\n  - the start and the end of the game's log, and its speed measurements\n  - a random number, so that we can tell which reports come from the same launcher, and how many reports were left out\n\nBefore that, the launcher takes out your Windows user name, your PC's name, your player name and all folder paths. Nothing else from your PC is sent: no saves, no pictures, no other files.\n\nThe reports go to a Google form that belongs to this project, and the project's developers read them. As with any website, Google's servers see the internet address of your PC. We do not get it. Google also stores the time of each report.\n\nIf the launcher was closed when the game ended, the report goes out at the launcher's next start.\n\nIn some games this test version also switches on a speed-up that is still being tested; the report says which one, in how many games so far, and whether it was switched off again and why. You can switch that off on its own under Settings > Advanced.\n\nYou can switch this off at any time under Settings > Advanced. There you can also read the last report that was sent.
-to:
+to: 테스트 버전입니다. 게임이 끝난 뒤 런처가 저희에게 보고서를 자동으로 보낼 수 있습니다(하루 최대 5건). 무엇을 고쳐야 하는지 확인하기 위한 것입니다. 보내도 될까요?\n\n텍스트로 전송되는 내용:\n  - PC 부품: CPU, 그래픽 카드와 드라이버, 메모리, Windows 버전, 화면\n  - 런처의 버전, 언어, 설정과 켜져 있는 치트\n  - 게임 버전, 실행된 시간, 종료된 방식\n  - 게임 로그의 처음과 끝 부분, 그리고 속도 측정값\n  - 같은 런처에서 온 보고서를 구분하기 위한 임의의 숫자, 그리고 보내지 않고 건너뛴 보고서 수\n\n보내기 전에 런처가 Windows 사용자 이름, PC 이름, 플레이어 이름과 모든 폴더 경로를 제거합니다. 그 밖에는 PC에서 아무것도 전송되지 않습니다. 세이브 파일도, 사진도, 다른 파일도 보내지 않습니다.\n\n보고서는 이 프로젝트 소유의 Google 설문지로 전송되며, 프로젝트 개발자들이 읽습니다. 다른 웹사이트와 마찬가지로 Google 서버는 PC의 인터넷 주소를 볼 수 있습니다. 저희는 그 주소를 받지 않습니다. Google은 각 보고서의 시간도 저장합니다.\n\n게임이 끝났을 때 런처가 닫혀 있었다면 보고서는 다음에 런처를 시작할 때 전송됩니다.\n\n일부 게임에서는 이 테스트 버전이 아직 시험 중인 속도 개선 기능도 켭니다. 보고서에는 어떤 기능인지, 지금까지 몇 게임에서 켜졌는지, 다시 꺼졌는지와 그 이유가 담깁니다. 이 기능은 설정 > 고급에서 따로 끌 수 있습니다.\n\n설정 > 고급에서 언제든지 끌 수 있습니다. 거기에서 마지막으로 전송된 보고서도 읽을 수 있습니다.
 
 # at: Question of a test version (first start, or the row in Settings): may it send reports?
 # note: Button under that question. As plain as the other one: no praise, no "recommended"
