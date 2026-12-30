@@ -2,7 +2,8 @@
 # KytyPS5-UFC6: https://github.com/Womack1127/KytyPS5-UFC6
 # Copyright (C) 2026 Womack1127. License: GPL-2.0, see LICENSE. This notice has to stay.
 """gtdecide.py - reads the measuring lines of test version 7 ("gt-where:", "gt-cache:", "gt-buffers:") out of players' logs and
-applies the decision rules of study part 3, study/s3-design/REPORT.md, ROUND 3 of 30 December 2026, sections B.2 to B.7.
+applies the decision rules of study part 3, study/s3-design/REPORT.md, ROUND 3 of 30 December 2026, sections B.2 to B.7,
+with one class more (both=: pushed out of our table AND the memory map changed).
 
   python3 -I gtdecide.py <log> [<log> ...]
   python3 -I gtdecide.py --compare <log before a repair> <log after it, same PC>
@@ -25,7 +26,7 @@ DRAWS, CPU, WAITS, LINES, STRETCHES, ELSEWHERE = 1500.0, 0.85, 20.0, 10, 3, 0.5 
 NUM = r"([0-9]+(?:\.[0-9]+)?)"
 WHERE = re.compile(r"gt-where: first=\S+ wait=%s cpu=(\S+) \| .+ \| idle=%s card=%s upload=\S+ join=\S+ cap=%s other=\S+ \| draws=%s disp=\S+ fps=%s looks=\d+\s*$" % ((NUM,) * 6))
 CACHE = re.compile(r"gt-cache: cache=\S+ targets=\S+ textures=\S+ views=\S+ buffers=%s bda=\S+ pipeline=\S+ rest=\S+ \| buf=\S+ vtx=\S+ tex=\S+ rt=\S+ pso=\S+\s*$" % NUM)
-SHARES, COUNTS = ("range", "miss", "make", "slow", "written", "vi"), ("map", "dead", "back", "new", "void", "maps", "slows", "vis")
+SHARES, COUNTS = ("range", "miss", "make", "slow", "written", "vi"), ("map", "dead", "back", "both", "new", "void", "maps", "slows", "vis")
 BUFFERS = re.compile("gt-buffers: all=" + NUM + "".join(" %s=%s" % (n, NUM) for n in SHARES) + r" \|" + "".join(" %s=%s" % (n, NUM) for n in COUNTS) +
                      r" made=%s/%s gone=%s newKiB=%s\s*$" % ((NUM,) * 4))
 # Two-sided 95 % of Student's t, for n - 1 = 1, 2, 3 ...
@@ -58,7 +59,7 @@ def spread(values):
 
 def names_of(line):
     """The names of B.3, for one line."""
-    lost = line["map"] + line["dead"] + line["back"]
+    lost = line["map"] + line["dead"] + line["back"] + line["both"]
     misses = lost + line["new"]
     ranged = line["range"] * misses / (misses + line["void"]) if misses + line["void"] > 0 else line["range"]
     pot = ranged + line["miss"] + line["slow"]
@@ -84,7 +85,7 @@ def contradiction(line):
         return "all= is not buffers="
     if sum(line[n] for n in SHARES) > line["all"] + 0.3501:
         return "the parts are more than all="
-    if line["map"] + line["dead"] + line["back"] + line["new"] == 0 and line["miss"] > 0.5:
+    if line["map"] + line["dead"] + line["back"] + line["both"] + line["new"] == 0 and line["miss"] > 0.5:
         return "time for misses, but no miss counted"
     return None
 
@@ -189,10 +190,19 @@ def vote(pcs, kind, name):
 
 
 def lost_class(pcs):
-    found = {n: sum(l[n] for p in pcs for l in p["lines"]) for n in ("map", "back", "dead")}
+    """The largest class of lost entries, and what repairs it. `both` needs two repairs together: neither alone keeps such an entry."""
+    lines = [l for p in pcs for l in p["lines"]]
+    found = {n: sum(l[n] for l in lines) for n in ("map", "back", "both", "dead")}
     best = max(found, key=found.get)
-    return best, {"map": "most of its misses come after a change of the memory map: keep entries whose own range did not change",
-                  "back": "most of its misses were pushed out by others: a larger table", "dead": "most of its misses are buffers that were merged or dropped: look at who does that"}[best]
+    text = {"map": "its largest class is still in the table, but the memory map changed: keep entries whose own range did not change",
+            "back": "its largest class was pushed out by others: a larger table",
+            "both": "its largest class was pushed out and the memory map changed as well: keep entries whose own range did not change AND a larger table, together; one alone does not help",
+            "dead": "its largest class are buffers that were merged or dropped: look at who does that"}[best]
+    # What the whole class can win at most, with the classes that the same repair keeps as well.
+    helped = ("map", "back", "both") if best == "both" else (best,)
+    misses = lambda l: l["map"] + l["dead"] + l["back"] + l["both"] + l["new"]
+    points = sum(l["pot"] * sum(l[n] for n in helped) / misses(l) for l in lines if misses(l)) / len(lines)
+    return best, text + f"; that wins {points:.2f} points at most"
 
 
 def decide(pcs, tried=()):
@@ -243,8 +253,8 @@ def show(name, pc):
            + ("; refused: " + ", ".join(f"{n} {why}" for why, n in sorted(pc["refused"].items())) if pc["refused"] else "")]
     if pc["lines"]:
         mean = lambda key: sum(l[key] for l in pc["lines"]) / len(pc["lines"])
-        out.append("  a frame: " + " ".join(f"{k}={mean(k):.0f}" for k in ("map", "dead", "back", "new", "void", "slows", "vis")) +
-                   f" made={mean('made_a'):.1f}/{mean('made_b'):.1f} gone={mean('gone'):.1f}; fps={mean('fps'):.0f}")
+        out.append("  a frame: " + " ".join(f"{k}={mean(k):.0f}" for k in ("map", "dead", "back", "both", "new", "void", "slows", "vis")) +
+                   f" made={mean('made_a'):.1f}/{mean('made_b'):.1f} gone={mean('gone'):.1f}; fps={mean('fps'):.0f}; changes of the memory map in 30 seconds: {mean('maps'):.0f}")
     for key, label in (("pot", "Pot"),) + NAMES + (("elsewhere", "made or dropped elsewhere"),):
         n = pc["numbers"][key]
         if n is not None:
@@ -253,7 +263,7 @@ def show(name, pc):
         out.append("  cannot answer: " + pc["why"])
     if pc.get("note"):
         out.append("  note: " + pc["note"])
-    if pc["lines"] and sum(l["slows"] for l in pc["lines"]) > 1.5 * sum(l["map"] + l["dead"] + l["back"] + l["new"] for l in pc["lines"]):
+    if pc["lines"] and sum(l["slows"] for l in pc["lines"]) > 1.5 * sum(l["map"] + l["dead"] + l["back"] + l["both"] + l["new"] for l in pc["lines"]):
         out.append("  note: many more slow binds than misses. Look at the marks before a repair is built.")
     return out
 

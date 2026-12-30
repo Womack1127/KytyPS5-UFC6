@@ -2304,7 +2304,7 @@ static int MeasurePlain(const char *l, int n)
    *marks: the two lines contradict each other, then the marks in the engine are wrong. */
 static int MeasureRefused(const char *const l[NML], const int n[NML], const int has[NML], int *marks)
 {
-    static const char *const SHARES[6] = { "range", "miss", "make", "slow", "written", "vi" }, *const COUNTS[4] = { "map", "dead", "back", "new" };
+    static const char *const SHARES[6] = { "range", "miss", "make", "slow", "written", "vi" }, *const COUNTS[5] = { "map", "dead", "back", "both", "new" };
     static const char *const NEED[5] = { "draws", "wait", "idle", "card", "cap" };
     double w[5], cpu = MeasureValue(l[MW_WHERE], n[MW_WHERE], "cpu"), all, sum = 0, misses = 0, miss = 0;
     for (int i = 0; i < 5; i++) if ((w[i] = MeasureValue(l[MW_WHERE], n[MW_WHERE], NEED[i])) < 0) return MR_WHOLE;
@@ -2312,7 +2312,7 @@ static int MeasureRefused(const char *const l[NML], const int n[NML], const int 
     if (l[MW_BUFFERS]) {
         if ((all = MeasureValue(l[MW_BUFFERS], n[MW_BUFFERS], "all")) < 0) return MR_WHOLE;
         for (int i = 0; i < 6; i++) { double v = MeasureValue(l[MW_BUFFERS], n[MW_BUFFERS], SHARES[i]); if (v < 0) return MR_WHOLE; sum += v; if (i == 1) miss = v; }
-        for (int i = 0; i < 4; i++) { double v = MeasureValue(l[MW_BUFFERS], n[MW_BUFFERS], COUNTS[i]); if (v < 0) return MR_WHOLE; misses += v; }
+        for (int i = 0; i < 5; i++) { double v = MeasureValue(l[MW_BUFFERS], n[MW_BUFFERS], COUNTS[i]); if (v < 0) return MR_WHOLE; misses += v; }
         if (l[MW_CACHE]) {
             double same = MeasureValue(l[MW_CACHE], n[MW_CACHE], "buffers");
             if (same < 0) return MR_WHOLE;
@@ -3767,7 +3767,7 @@ static int SelfTestWindow(char *out, int draws, int cpu, const char *all, int pa
     int k = sprintf(out, "gt-where: first=21.9 wait=18.8 cpu=%d | regs=8.1 tests=1.1 find=8.6 start=1.3 cache=38 record=9.4 events=13 fork=1.3 | idle=9.0 card=0.7 upload=2.6 join=4.6 cap=0.0 other=1.8 "
                          "| draws=%d disp=322 fps=54 looks=2670\r\n", cpu, draws);
     if (parts & 1) k += sprintf(out + k, "gt-cache: cache=38.0 targets=4.1 textures=9.8 views=1.2 buffers=15.3 bda=2.4 pipeline=3.1 rest=2.1 | buf=9412/8105 vtx=3120 tex=5210/4822 rt=2301/1650 pso=%d/1240\r\n", draws);
-    if (parts & 2) k += sprintf(out + k, "gt-buffers: all=%s range=0.4 miss=0.8 make=0.1 slow=3.4 written=2.0 vi=0.6 | map=610 dead=2.0 back=40 new=178 void=0.0 maps=1.2 slows=790 vis=75 made=0.3/0.1 gone=0.2 newKiB=%d\r\n", all, draws);
+    if (parts & 2) k += sprintf(out + k, "gt-buffers: all=%s range=0.4 miss=0.8 make=0.1 slow=3.4 written=2.0 vi=0.6 | map=610 dead=2.0 back=40 both=30 new=178 void=0.0 maps=36 slows=790 vis=75 made=0.3/0.1 gone=0.2 newKiB=%d\r\n", all, draws);
     if (parts & 8) k += sprintf(out + k, "gt-draw: record=9.4 bind=6.1 cmds=3.3 | refused none=12 regs=130 | color missed=%d last8=120 stale=3.0\r\n", draws);
     if (parts & 4) k += sprintf(out + k, "gt-stops: stops=9.1 | regs=3751 stops=0.0 queue=0.0/108 card=0.0/24 | vertex=%d stops=0.0 queue=0.0/6.0 card=0.0/0.0 | shader=12k stops=9.1 queue=9.1/304 card=0.0/0.0 "
                                  "| writes=233 by-address=0.0 looked=0.26\r\n", draws);

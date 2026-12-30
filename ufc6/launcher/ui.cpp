@@ -3830,7 +3830,7 @@ static int ReportScreenTest(void)
     static const char LINES[] = "memroutes: v=1 sparse=1/1 spq=1 spspace=1048576MiB\n"
         "gt-where: first=21.9 wait=18.8 cpu=89 | regs=8.1 | idle=9.0 card=0.7 cap=0.0 other=1.8 | draws=1816 disp=322 fps=54 looks=2670\n"
         "gt-cache: cache=38.0 buffers=15.3 | buf=9412/8105 pso=1392/1240\n"
-        "gt-buffers: all=15.3 range=0.4 miss=0.8 make=0.1 slow=3.4 written=2.0 vi=0.6 | map=610 dead=2.0 back=40 new=178 newKiB=120\nlatency: n 222, out 0, Zqxvy 1\n"
+        "gt-buffers: all=15.3 range=0.4 miss=0.8 make=0.1 slow=3.4 written=2.0 vi=0.6 | map=610 dead=2.0 back=40 both=30 new=178 newKiB=120\nlatency: n 222, out 0, Zqxvy 1\n"
         "windows-sched: power saving off: asked speed+timers, Windows said yes, now: speed+timers; priority: asked above normal, Windows said yes, now: above normal\nwindows-sched: Zqxvy\n";
     static const char FIELD[] = "&measure=gt-where%3A%20first%3D21.9%20wait%3D18.8%20cpu%3D89%20%7C%20regs%3D8.1%20%7C%20idle%3D9.0%20card%3D0.7%20cap%3D0.0%20other%3D1.8%20%7C%20draws%3D1816%20disp%3D322%20fps%3D54%20looks%3D2670%0A"
         "gt-cache%3A%20cache%3D38.0%20buffers%3D15.3%20%7C%20buf%3D9412%2F8105%20pso%3D1392%2F1240%0Agt-buffers%3A%20all%3D15.3%20", LEFT[] = "%0Alauncher%3A%20no%20room%20here%20for%20";

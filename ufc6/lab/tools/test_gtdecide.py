@@ -20,7 +20,7 @@ CARDS = iter(range(10**6))
 # The field "Measurements" of the issue form, as the launcher (launch.c, IssueUrl) fills it in for a made-up log: the heaviest 30 seconds of a run.
 BLOCK = """gt-where: first=21.9 wait=18.8 cpu=89 | regs=8.1 tests=1.1 find=8.6 start=1.3 cache=38 record=9.4 events=13 fork=1.3 | idle=9.0 card=0.7 upload=2.6 join=4.6 cap=0.0 other=1.8 | draws=1890 disp=322 fps=54 looks=2670
 gt-cache: cache=38.0 targets=4.1 textures=9.8 views=1.2 buffers=15.3 bda=2.4 pipeline=3.1 rest=2.1 | buf=9412/8105 vtx=3120 tex=5210/4822 rt=2301/1650 pso=1890/1240
-gt-buffers: all=15.3 range=0.4 miss=0.8 make=0.1 slow=3.4 written=2.0 vi=0.6 | map=610 dead=2.0 back=40 new=178 void=0.0 maps=1.2 slows=790 vis=75 made=0.3/0.1 gone=0.2 newKiB=1890
+gt-buffers: all=15.3 range=0.4 miss=0.8 make=0.1 slow=3.4 written=2.0 vi=0.6 | map=610 dead=2.0 back=40 both=30 new=178 void=0.0 maps=36 slows=790 vis=75 made=0.3/0.1 gone=0.2 newKiB=1890
 memroutes: v=1 sparse=1/1 spq=1 spspace=1048576MiB
 launcher: card-memory lines in this run: 0 tight, 0 failed
 card-memory: now at 150s, 4916 of 7321 MiB, limit 5909: cached buffers 659 textures 1340 driver 480; PC 1220
@@ -31,7 +31,7 @@ launcher: no room here for gt-stops, windows-sched, fork-runs (see report.txt)
 
 def write(rest=0.5, **v):
     """The three lines of one write (and "gt-stops:" behind them, as in a log)."""
-    d = dict(range=0.0, miss=0.0, make=0.0, slow=0.0, written=1.0, vi=0.0, map=0, dead=0, back=0, new=0, void=0, maps=1, slows=0, vis=0,
+    d = dict(range=0.0, miss=0.0, make=0.0, slow=0.0, written=1.0, vi=0.0, map=0, dead=0, back=0, both=0, new=0, void=0, maps=1, slows=0, vis=0,
              made_a=0.1, made_b=0.0, gone=0.0, kib=64, draws=1850, cpu="89", idle=9.0, card=0.7, cap=0.0, wait=18.8, all=None, buffers=None)
     d.update(v)
     total = sum(d[n] for n in g.SHARES) + rest
@@ -41,7 +41,7 @@ def write(rest=0.5, **v):
     return (f"gt-where: first=21.9 wait={n(d['wait'])} cpu={d['cpu']} | regs=8.1 tests=1.1 find=8.6 start=1.3 cache=38 record=9.4 events=13 fork=1.3 | idle={n(d['idle'])} "
             f"card={n(d['card'])} upload=2.6 join=4.6 cap={n(d['cap'])} other=1.8 | draws={d['draws']} disp=322 fps=54 looks=2670\n"
             f"gt-cache: cache=38.0 targets=5.0 textures=9.0 views=1.0 buffers={d['buffers']:.1f} bda=1.0 pipeline=2.0 rest=1.0 | buf=9412/8105 vtx=3120 tex=5210/4822 rt=2301/1650 pso=1392/1240\n"
-            f"gt-buffers: all={d['all']:.1f} " + " ".join(f"{s}={d[s]:.1f}" for s in g.SHARES) + " | " + " ".join(f"{s}={n(d[s])}" for s in g.COUNTS) +
+            f"gt-buffers: all={d['all']:.1f} " + " ".join(f"{s}={d[s]:.1f}" for s in g.SHARES) + " | " + " ".join((f"{s}={d[s]:.0f}" if s == "maps" else f"{s}={n(d[s])}") for s in g.COUNTS) +
             f" made={n(d['made_a'])}/{n(d['made_b'])} gone={n(d['gone'])} newKiB={n(d['kib'])}\n"
             "gt-stops: stops=9.1 | regs=3751 stops=0.0 queue=0.0/108 card=0.0/24 | vertex=395 stops=0.0 queue=0.0/6.0 card=0.0/0.0 | shader=12k stops=9.1 queue=9.1/304 card=0.0/0.0 | writes=233 by-address=0.0 looked=0.26\n")
 
@@ -108,6 +108,30 @@ class Outcomes(unittest.TestCase):
         pcs = all_kinds(range=0.3, miss=1.2, slow=3.0, new=150, back=600)
         self.assertEqual(acts(pcs)[0], g.REPAIR)
         self.assertIn("larger table", g.decide(pcs)[0][2])
+
+    def test_critic_of_unit_m2_pushed_out_and_the_map_changed(self):
+        """His model (1,000 of 1,700 buffers come back after 30 frames, the map changes every 30), 1,027 misses a frame: 16 % are still in the table, 67 %
+        were pushed out before the map changed. Without a class of its own map= read 84 %, and the tool named the repair that saves 11 %."""
+        shares = dict(range=0.3, miss=1.2, slow=3.0, maps=60)
+        small = g.decide(all_kinds(map=167, both=690, back=10, new=160, **shares))[0]
+        self.assertEqual(small[:2], ("B.5 Keep", g.REPAIR))
+        self.assertIn("together; one alone does not help", small[2])
+        self.assertIn("wins 3.80 points", small[2])  # 4.5 x (167 + 690 + 10) / 1,027
+        old = g.decide(all_kinds(map=857, back=10, new=160, **shares))[0]  # What the line without the class made of it.
+        self.assertIn("still in the table", old[2])
+        self.assertNotIn("together", old[2])
+
+    def test_the_class_names_its_repair(self):
+        for best, words, points in (("map", "own range did not change; that wins", "3.00"), ("back", "a larger table; that wins", "3.00"),
+                                    ("both", "together", "4.00"), ("dead", "merged or dropped", "3.00")):
+            pcs = all_kinds(miss=1.0, slow=4.0, **{**dict(map=100, back=100, both=100, dead=100, new=100), best: 600})
+            text = g.decide(pcs)[0][2]
+            self.assertIn(words, text, best)
+            self.assertIn(f"wins {points} points", text, best)  # Of 5 points, 600 (both: and 100 and 100) of 1,000 misses.
+            self.assertAlmostEqual(pcs[0]["numbers"]["keep"][0], 4.5)  # Each class is something that the table lost.
+
+    def test_all_misses_are_both(self):
+        self.assertIsNone(pc(log("1", miss=1.0, slow=2.0, both=800))["wrong"])  # Misses are counted: no contradiction.
 
     def test_short_way_next_when_the_list_was_repaired(self):
         pcs = all_kinds(range=0.3, miss=1.2, slow=3.0, new=150, back=600)
@@ -198,7 +222,7 @@ class Mixed(unittest.TestCase):
     def test_every_combination(self):
         """All answers of three PCs to all five names: there is always one action, and no careless one."""
         four = (g.YES, g.NO, g.UNCLEAR, g.NONE)
-        blank = dict(lines=[dict(map=1.0, back=0.0, dead=0.0, make=0.0, low=1.0)], machine=None)
+        blank = dict(lines=[dict(map=1.0, back=0.0, both=0.0, dead=0.0, new=0.0, pot=1.0, make=0.0, low=1.0)], machine=None)
         for high in itertools.product(four, repeat=3):
             for low in itertools.product(four, repeat=3):
                 for keep, short, vertex in itertools.product(four, repeat=3):
@@ -253,12 +277,12 @@ class Lines(unittest.TestCase):
         self.assertIsNone(pc(log("1", fights=3, each=4, **QUIET))["why"])
 
     def test_the_names(self):
-        n = g.names_of(dict(range=0.4, miss=0.8, make=0.1, slow=3.4, written=2.0, vi=0.6, map=610.0, dead=2.0, back=40.0, new=178.0, void=0.0, made_b=0.1, gone=0.2))
+        n = g.names_of(dict(range=0.4, miss=0.8, make=0.1, slow=3.4, written=2.0, vi=0.6, map=610.0, dead=2.0, back=40.0, both=0.0, new=178.0, void=0.0, made_b=0.1, gone=0.2))
         for name, want in dict(pot=4.6, keep=4.6 * 652 / 830, short=4.2, vertex=0.6, low=0.9, high=4.9, elsewhere=0.3).items():
             self.assertAlmostEqual(n[name], want, msg=name)
-        n = g.names_of(dict(range=1.0, miss=0.0, make=0.0, slow=0.0, vi=0.0, map=0.0, dead=0.0, back=0.0, new=50.0, void=150.0, made_b=0.0, gone=0.0))
+        n = g.names_of(dict(range=1.0, miss=0.0, make=0.0, slow=0.0, vi=0.0, map=0.0, dead=0.0, back=0.0, both=0.0, new=50.0, void=150.0, made_b=0.0, gone=0.0))
         self.assertAlmostEqual(n["pot"], 0.25)
-        n = g.names_of(dict(range=0.0, miss=0.1, make=0.0, slow=0.2, vi=0.0, map=0.0, dead=0.0, back=0.0, new=0.0, void=0.0, made_b=0.0, gone=0.0))
+        n = g.names_of(dict(range=0.0, miss=0.1, make=0.0, slow=0.2, vi=0.0, map=0.0, dead=0.0, back=0.0, both=0.0, new=0.0, void=0.0, made_b=0.0, gone=0.0))
         self.assertEqual(n["keep"], 0.0)
 
     def test_the_spread(self):
@@ -272,7 +296,7 @@ class Lines(unittest.TestCase):
         # Printed by check/proto/linetest.cpp, from the patch's BufferLine and the unit's CacheLine.
         rows = write().splitlines(True)
         text = rows[0] + ("gt-cache: cache=15.3 targets=0.0 textures=0.0 views=0.0 buffers=15.3 bda=0.0 pipeline=0.0 rest=0.0 | buf=0/0 vtx=0 tex=0/0 rt=0/0 pso=0/0\n"
-                          "gt-buffers: all=15.3 range=0.4 miss=0.8 make=0.1 slow=3.4 written=2.0 vi=0.6 | map=610 dead=2.0 back=40 new=178 void=0.0 maps=1.2 slows=790 vis=75 made=0.3/0.1 gone=0.2 newKiB=120\n")
+                          "gt-buffers: all=15.3 range=0.4 miss=0.8 make=0.1 slow=3.4 written=2.0 vi=0.6 | map=610 dead=2.0 back=40 both=30 new=178 void=0.0 maps=36 slows=790 vis=75 made=0.3/0.1 gone=0.2 newKiB=120\n")
         p = g.read(text.replace("\n", "\r\n"))
         self.assertEqual((len(p["lines"]), p["wrong"]), (1, None))
         self.assertAlmostEqual(p["lines"][0]["pot"], 4.6)
