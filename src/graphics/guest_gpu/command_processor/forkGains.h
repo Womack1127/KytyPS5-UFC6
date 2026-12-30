@@ -41,20 +41,27 @@
 //                 itself was about to change something that workers read:
 //                 look-up: looking for a picture, and the small memory had it. search: it did not, a real search. view: a picture's view. create: pictures and
 //                 buffers made or freed. upload, clear: of pictures and buffers. write: a write of the card marked. prune: dropping finished read-backs.
-//                 pass: a render pass, or a picture's layout. program: programs and pipelines. submit: sending the commands, waiting for the card, the commands
-//                 of other threads.
+//                 pass: a render pass, or a picture's layout. program: programs and pipelines. submit: sending the commands, waiting for the card, read-backs.
+//                 And one that is not Thread_Gpu's: command: another thread wants something done.
 //   stopped=a/b   hand-overs that stood but were cut short, and the draws that the workers left. stop-NAME=a/b: by the reason of the worker, with the
 //                 same names. For a worker "search" is a picture that the small memory did not have. More: texel: a buffer with a picture on the same
-//                 memory. table: a table of registers or vertices that a worker cannot read. kind: a kind of draw that workers do not do. held: it was told to stop.
+//                 memory. texel-start: a picture only begins there: Thread_Gpu would find nothing to do and go on, so the worker could, too. table: a table of registers or vertices that a worker cannot read. kind: a kind of draw that workers do not do. held: it was told to stop.
+//   runs-short=a/b runs-middle=a/b runs-long=a/b   hand-overs, and how many of them were thrown away, in runs of 25 to 63 draws, 64 to 127, and more (a run is counted in pieces of 256).
+//   late-short=a/b ...   the same runs, not-started only: hand-overs, and their draws.
 //   again=a/b     WHAT IF Thread_Gpu had handed over again: draws that the workers would have been given, with today's shares. a: right when the hand-over
 //                 was thrown away. b: at the point where the workers' part began.
+//   again-times=a/b   and so many second hand-overs that would be, each with a join (join-ms) of its own.
 //   redone=       draws that a worker had finished and that were thrown away: done twice.
 //   no-first= no-second= no-both=   which worker had not started, of not-started. ready= b of no-second: draws the first one had finished by then.
-//   began=a/b first=a/b   microseconds from the wake-up to the worker's start, and to its first draw: a: half of them were quicker, b: 90 of 100 were.
+//   began=a/b first=a/b   microseconds from the wake-up to the first worker's start, and to its first draw: a: half of them were quicker, b: 90 of 100 were.
+//   began-second= first-second=   the second worker's. (Hand-overs whose worker never started are in none of these.)
 //   cost-ns=a/b   for one draw, in hand-overs that ended well: a: on a worker, b: on Thread_Gpu, in the same runs. With all that the draw brings with it.
-//   work-ms= replay-ms= ahead-ms=   all workers together: their own draws; reading the packets in front of them; done, and Thread_Gpu not there yet.
+//   join-ms=a/b   Thread_Gpu's wait for the workers where their part begins: a: for hand-overs that stood, b: for thrown away ones. guard-ms= its wait for them to stop,
+//                 inside a draw that changes something they read. last=a/b  hand-overs with a wait whose last worker was the first one (a) or the second (b).
+//   work-ms= replay-ms=a/b ahead-ms=   both workers together: their own draws; reading the packets in front of them (a: the first worker, b: the second); done, and
+//                 Thread_Gpu not there yet.
 //                 The rest of s= times workers= they had nothing to do.
-//   replayed=     packets that workers read in front of their first draw, only for the registers. copyKiB= registers copied to workers and back.
+//   replayed=a/b  packets that the first and the second worker read in front of their first draw, only for the registers. copyKiB= registers copied to workers and back.
 //   both-prepared= draws that the main helper prepared, too, though a worker did them.
 //
 // Thread_Gpu writes all counters but `both-prepared` alone: a load, an add and a store, no lock on the memory; the thread that prints only reads.
@@ -114,10 +121,10 @@ public:
 
 	// Why a hand-over was thrown away or cut short.
 	enum Reason : uint8_t {
-		NotStarted, Waits, Early, Unguarded, LookUp, Search, View, Create, Upload, Clear, CardWrite, Prune, Pass, Program, Submit, Texel, Table, DrawKind, Held, Other, Reasons
+		NotStarted, Waits, Early, Unguarded, LookUp, Search, View, Create, Upload, Clear, CardWrite, Prune, Pass, Program, Submit, Command, Texel, TexelStart, Table, DrawKind, Held, Other, Reasons
 	};
 	static constexpr std::array<const char*, Reasons> ReasonNames {"not-started", "waits", "early", "unguarded", "look-up", "search", "view", "create", "upload", "clear",
-	                                                               "write", "prune", "pass", "program", "submit", "texel", "table", "kind", "held", "other"};
+	                                                               "write", "prune", "pass", "program", "submit", "command", "texel", "texel-start", "table", "kind", "held", "other"};
 	// From the words that the engine uses (ForkNote, ForkGuard, ForkBail, DrawForker). ForkRunsTests.cpp looks through the engine's files for words that are
 	// not here.
 	[[nodiscard]] static Reason ReasonOf(const char* why) noexcept {
@@ -136,8 +143,9 @@ public:
 		    {"label write", CardWrite}, {"in-flight prune", Prune},
 		    {"new pass", Pass}, {"pass end", Pass}, {"image layout", Pass},
 		    {"new program", Program}, {"pipeline create", Program}, {"pipeline install", Program}, {"program lookup", Program}, {"program not ready", Program}, {"stage inputs", Program},
-		    {"submit", Submit}, {"tick wait", Submit}, {"deferred operation", Submit}, {"gpu command", Submit}, {"readback", Submit},
-		    {"texel buffer", Texel},
+		    {"submit", Submit}, {"tick wait", Submit}, {"deferred operation", Submit}, {"readback", Submit},
+		    {"gpu command", Command},
+		    {"texel buffer", Texel}, {"texel start", TexelStart},
 		    {"register table", Table}, {"register table before its part", Table}, {"card-written table", Table}, {"card-written table before its part", Table},
 		    {"card-written vertex table", Table},
 		    {"special draw", DrawKind}, {"mesh draw", DrawKind}, {"8-bit indices", DrawKind}, {"restart scan", DrawKind}, {"packet", DrawKind}, {"packet before its part", DrawKind},
@@ -212,7 +220,9 @@ public:
 		}
 	}
 
-	void Handed(uint32_t workers, uint32_t draws, uint64_t copied) noexcept {
+	// `stretch`: all draws behind the first one, with Thread_Gpu's own.
+	void Handed(uint32_t workers, uint32_t draws, uint32_t stretch, uint64_t copied) noexcept {
+		Add(At(LengthHands, Length(stretch)), 1u);
 		Add(Hands, 1u);
 		Add(HandedDraws, draws);
 		Add(Copied, copied * workers);
@@ -231,7 +241,14 @@ public:
 		}
 	}
 	// It is thrown away. `at_once`, `at_part`: the draws that were left when that was known, and where the workers' part began (see again=).
-	void Dropped(uint32_t draws, Reason reason, uint32_t at_once, uint32_t at_part) noexcept {
+	void Dropped(uint32_t draws, uint32_t stretch, Reason reason, uint32_t at_once, uint32_t at_part) noexcept {
+		Add(At(LengthDrops, Length(stretch)), 1u);
+		if (reason == NotStarted) {
+			Add(At(LateCount, Length(stretch)), 1u);
+			Add(At(LateDraws, Length(stretch)), draws);
+		}
+		Add(AgainTimesAtOnce, Today(at_once, m_split) != 0 ? 1u : 0u);
+		Add(AgainTimesAtPart, Today(at_part, m_split) != 0 ? 1u : 0u);
 		Add(At(DropCount, reason), 1u);
 		Add(At(DropDraws, reason), draws);
 		Add(AgainAtOnce, Today(at_once, m_split));
@@ -250,18 +267,23 @@ public:
 		uint64_t began = 0, first = 0, ended = 0; // first: its first own draw, 0: it had none.
 		uint64_t packets = 0;                     // In front of that.
 	};
-	// `joined`: when Thread_Gpu came for the result, 0: not known.
-	void Worked(const Times& t, uint64_t joined) noexcept {
+	// `worker`: 0 or 1. `joined`: when Thread_Gpu came for the result, 0: not known.
+	void Worked(uint32_t worker, const Times& t, uint64_t joined) noexcept {
 		const auto own = t.first != 0 ? t.first : t.ended;
-		Bump(m_began[Bucket(Less(t.began, t.woken))], 1u);
+		Bump(m_began[worker][Bucket(Less(t.began, t.woken))], 1u);
 		if (t.first != 0) {
-			Bump(m_first[Bucket(Less(t.first, t.woken))], 1u);
+			Bump(m_first[worker][Bucket(Less(t.first, t.woken))], 1u);
 		}
-		Add(ReplayNs, Less(own, t.began));
+		Add(At(ReplayNs, worker), Less(own, t.began));
 		Add(WorkNs, Less(t.ended, own));
 		Add(AheadNs, Less(joined, t.ended));
-		Add(Replayed, t.packets);
+		Add(At(Replayed, worker), t.packets);
 	}
+	// Thread_Gpu waited so long for the workers where their part begins; and in a draw of its own, before it changed something they read.
+	void Waited(uint64_t ns, bool stands) noexcept { Add(stands ? JoinKept : JoinDropped, ns); }
+	void WaitedAtGuard(uint64_t ns) noexcept { Add(GuardWait, ns); }
+	// It had to wait, and this worker was the last.
+	void Last(uint32_t worker) noexcept { Add(At(LastWorker, worker), 1u); }
 	// A hand-over in which all went well: the workers' time for `worker_draws`, Thread_Gpu's for `own_draws` of the same run.
 	void Compare(uint64_t worker_ns, uint32_t worker_draws, uint64_t own_ns, uint32_t own_draws) noexcept {
 		Add(WorkerCost, worker_ns);
@@ -272,14 +294,24 @@ public:
 	// ---- The threads that prepare draws ahead. (A real atomic addition: there can be two.)
 	void PreparedTwice() noexcept { m_twice.fetch_add(1u, std::memory_order_relaxed); }
 
+	// Of a hand-over, by its run (the draw in front counts): 25 to 63 draws, 64 to 127, and more.
+	[[nodiscard]] static constexpr uint32_t Length(uint32_t stretch) noexcept { return stretch + 1u < 64u ? 0u : stretch + 1u < 128u ? 1u : 2u; }
 	[[nodiscard]] static uint64_t Less(uint64_t a, uint64_t b) noexcept { return a > b ? a - b : 0u; }
 
 	// ---- The thread that prints: what was counted, as plain numbers.
 	static constexpr uint32_t Rests = 2049, Buckets = 252;
 	enum Chain : uint32_t { Sync = State + 1u, SyncCompute, All, Chains }; // (In front of these: one for each ender but Rest.)
 	enum Counter : uint32_t {
-		Short, Shorter, LongRests, Hands, HandedDraws, Keeps, KeptDraws, AgainAtOnce, AgainAtPart, RedoneDraws, NoFirst, NoSecond, NoBoth, Ready, ReplayNs, WorkNs, AheadNs, Replayed,
-		WorkerCost, WorkerCostDraws, OwnCost, OwnCostDraws, Copied,
+		Short, Shorter, LongRests, Hands, HandedDraws, Keeps, KeptDraws, AgainAtOnce, AgainAtPart, RedoneDraws, NoFirst, NoSecond, NoBoth, Ready, WorkNs, AheadNs,
+		AgainTimesAtOnce, AgainTimesAtPart, JoinKept, JoinDropped, GuardWait,
+		ReplayNs,                      // One for each worker, as the next two.
+		Replayed    = ReplayNs + 2,
+		LastWorker  = Replayed + 2,
+		LengthHands = LastWorker + 2,  // One for each Length, as the next three.
+		LengthDrops = LengthHands + 3,
+		LateCount   = LengthDrops + 3,
+		LateDraws   = LateCount + 3,
+		WorkerCost  = LateDraws + 3, WorkerCostDraws, OwnCost, OwnCostDraws, Copied,
 		Ended, // One for each Ender.
 		Gain      = Ended + uint32_t {Enders}, // One for each Chain.
 		DropCount = Gain + uint32_t {Chains},  // One for each Reason, as those below.
@@ -292,7 +324,7 @@ public:
 	struct Counts {
 		std::array<uint64_t, Counters> n {};
 		std::array<uint64_t, Rests>    rests {}; // How many rests had so many draws. (Rests or more: in place 0, their draws in LongRests.)
-		std::array<uint64_t, Buckets>  began {}, first {};
+		std::array<std::array<uint64_t, Buckets>, 2> began {}, first {}; // For each worker.
 		uint64_t                       twice = 0;
 	};
 	[[nodiscard]] Counts Read() const noexcept {
@@ -304,8 +336,10 @@ public:
 		};
 		copy(m_n, c.n);
 		copy(m_rests, c.rests);
-		copy(m_began, c.began);
-		copy(m_first, c.first);
+		for (size_t worker = 0; worker < 2; worker++) {
+			copy(m_began[worker], c.began[worker]);
+			copy(m_first[worker], c.first[worker]);
+		}
 		c.twice = m_twice.load(std::memory_order_relaxed);
 		return c;
 	}
@@ -359,13 +393,19 @@ public:
 			}
 		};
 		reasons(" | dropped=", " drop-", DropCount, DropDraws);
-		line += " | again=" + Two(c.n[AgainAtOnce], c.n[AgainAtPart]) + " redone=" + std::to_string(c.n[RedoneDraws]) + " no-first=" + std::to_string(c.n[NoFirst]) +
+		static constexpr std::array<const char*, 3> Lengths {"short", "middle", "long"};
+		line += " |";
+		for (uint32_t i = 0; i < Lengths.size(); i++) {
+			line += Name(" runs-", Lengths[i]) + Two(c.n[At(LengthHands, i)], c.n[At(LengthDrops, i)]) + Name(" late-", Lengths[i]) + Two(c.n[At(LateCount, i)], c.n[At(LateDraws, i)]);
+		}
+		line += " | again=" + Two(c.n[AgainAtOnce], c.n[AgainAtPart]) + " again-times=" + Two(c.n[AgainTimesAtOnce], c.n[AgainTimesAtPart]) + " redone=" + std::to_string(c.n[RedoneDraws]) + " no-first=" + std::to_string(c.n[NoFirst]) +
 		        " no-second=" + std::to_string(c.n[NoSecond]) + " no-both=" + std::to_string(c.n[NoBoth]) + " ready=" + std::to_string(c.n[Ready]);
 		reasons(" | stopped=", " stop-", StopCount, StopDraws);
 		const auto per_draw = [&c](Counter ns, Counter draws) { return c.n[draws] != 0 ? std::to_string(c.n[ns] / c.n[draws]) : "?"; };
-		const auto ms       = [&c](Counter ns) { return std::to_string((c.n[ns] + 500'000u) / 1'000'000u); };
-		return line + " | began=" + Quantiles(c.began) + " first=" + Quantiles(c.first) + " cost-ns=" + per_draw(WorkerCost, WorkerCostDraws) + "/" + per_draw(OwnCost, OwnCostDraws) +
-		       " | work-ms=" + ms(WorkNs) + " replay-ms=" + ms(ReplayNs) + " ahead-ms=" + ms(AheadNs) + " replayed=" + std::to_string(c.n[Replayed]) +
+		const auto ms       = [&c](uint32_t ns) { return std::to_string((c.n[ns] + 500'000u) / 1'000'000u); };
+		return line + " | began=" + Quantiles(c.began[0]) + " began-second=" + Quantiles(c.began[1]) + " first=" + Quantiles(c.first[0]) + " first-second=" + Quantiles(c.first[1]) + " cost-ns=" + per_draw(WorkerCost, WorkerCostDraws) + "/" + per_draw(OwnCost, OwnCostDraws) +
+		       " | join-ms=" + ms(JoinKept) + "/" + ms(JoinDropped) + " guard-ms=" + ms(GuardWait) + " last=" + Two(c.n[LastWorker], c.n[At(LastWorker, 1)]) + " | work-ms=" + ms(WorkNs) +
+		       " replay-ms=" + ms(ReplayNs) + "/" + ms(At(ReplayNs, 1)) + " ahead-ms=" + ms(AheadNs) + " replayed=" + Two(c.n[Replayed], c.n[At(Replayed, 1)]) +
 		       " copyKiB=" + std::to_string(c.n[Copied] / 1024u) + " both-prepared=" + std::to_string(c.twice) + "\n";
 	}
 	class Report {
@@ -384,8 +424,10 @@ public:
 			};
 			less(since.n, m_last.n);
 			less(since.rests, m_last.rests);
-			less(since.began, m_last.began);
-			less(since.first, m_last.first);
+			for (size_t worker = 0; worker < 2; worker++) {
+				less(since.began[worker], m_last.began[worker]);
+				less(since.first[worker], m_last.first[worker]);
+			}
 			since.twice -= std::exchange(m_last.twice, since.twice);
 			return Line(since, gains.m_split, interval) + SecondLine(since, gains.m_split);
 		}
@@ -453,7 +495,7 @@ private:
 
 	alignas(128) std::array<std::atomic<uint64_t>, Counters> m_n {};
 	std::array<std::atomic<uint64_t>, Rests>                 m_rests {};
-	std::array<std::atomic<uint64_t>, Buckets>               m_began {}, m_first {};
+	std::array<std::array<std::atomic<uint64_t>, Buckets>, 2> m_began {}, m_first {};
 	alignas(128) std::atomic<uint64_t> m_twice {0}; // (Written by other threads.)
 };
 inline constinit ForkGains g_fork_gains;

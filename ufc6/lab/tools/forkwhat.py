@@ -26,10 +26,12 @@ RUNS = re.compile(r"fork-runs: s=([0-9.]+) frames=(\d+) draws=(\d+) gpu-thread=(
 DRAWS = re.compile(r"fork-draws: forks=(\d+) worker-draws=(\d+) .*dropped-forks=(\d+) dropped-draws=(\d+) .*\| stops:([^|]*)\| not forked")
 FIRST = ("s", "frames", "draws", "workers", "given", "now", "third", "quarter", "fifth", "short", "label", "flush", "compute", "other-draws", "wait", "write", "buffer", "state",
          "rest", "sync", "sync-compute", "all")
-SECOND = ("handed", "kept", "dropped", "again", "redone", "no-first", "no-second", "no-both", "ready", "stopped", "began", "first", "cost-ns", "work-ms", "replay-ms", "ahead-ms",
+LENGTHS = ("runs-short", "late-short", "runs-middle", "late-middle", "runs-long", "late-long")
+SECOND = ("handed", "kept", "dropped", *LENGTHS, "again", "again-times", "redone", "no-first", "no-second", "no-both", "ready", "stopped", "began", "began-second", "first", "first-second", "cost-ns", "join-ms", "guard-ms", "last",
+          "work-ms", "replay-ms", "ahead-ms",
           "replayed", "copyKiB", "both-prepared")
-# Reasons of a hand-over that was thrown away which are no doing of Thread_Gpu's own draws.
-NOT_TOUCHED = ("not-started", "waits", "early", "unguarded")
+# Reasons of a hand-over that was thrown away which are no doing of Thread_Gpu's own draws. (command: another thread wanted something done.)
+NOT_TOUCHED = ("not-started", "waits", "early", "unguarded", "command")
 
 
 def fields(line, start, names):
@@ -58,6 +60,8 @@ def contradiction(f):
         for i in (0, 1):
             if (f[whole][i] or 0.0) != sum(v[i] or 0.0 for n, v in f.items() if n.startswith(part)):
                 return True
+    if abs(sum(a(n) for n in LENGTHS[::2]) - a("handed")) > 4 or abs(sum(b(n) for n in LENGTHS[::2]) - a("dropped")) > 4:
+        return True
     return a("frames") <= 0 or any(b(n) > a("draws") for n in ("kept", "label", "sync", "all")) or a("now") > a("draws") or a("sync") > a("all") or a("sync-compute") > a("all")
 
 
@@ -106,7 +110,7 @@ def add_up(lines):
         for name, (a, b) in f.items():
             old = total.get(name, (0.0, 0.0))
             total[name] = (old[0] + (a or 0.0), old[1] + (b or 0.0))
-    for name in ("began", "first-us", "cost-ns"):  # No sums: the mean of the lines that have them.
+    for name in ("began", "began-second", "first-us", "first-second", "cost-ns"):  # No sums: the mean of the lines that have them.
         for_a, for_b = ([f[name][i] for f in lines if f[name][i] is not None] for i in (0, 1))
         total[name] = tuple(sum(v) / len(v) if v else None for v in (for_a, for_b))
     total["workers"] = (max(f["workers"][0] for f in lines), None)
@@ -118,6 +122,7 @@ def ceilings(t):
     a = lambda n: t.get(n, (0.0, 0.0))[0]
     b = lambda n: t.get(n, (0.0, 0.0))[1]
     more = lambda name, i: max(0.0, t[name][i] - t["now"][0])
+    both = lambda n: a(n) + b(n)
     drops = {n[5:]: v for n, v in t.items() if n.startswith("drop-")}
     stops = {n[5:]: v for n, v in t.items() if n.startswith("stop-")}
     named = lambda of: ", ".join(f"{n} {v[1] * share:.1f}% ({v[0]:.0f} times)" for n, v in sorted(of.items(), key=lambda x: -x[1][1])[:5]) or "it never happened"
@@ -138,26 +143,41 @@ def ceilings(t):
         ("2", "over everything but a flip", a("all"), "the most that longer runs can ever bring"),
         ("3", "workers never stop at a draw", b("stopped"), named(stops)),
         ("3", "the thread disturbs no worker", sum(v[1] for v in touched.values()), named(touched)),
+        ("3", "a worker goes on where a picture only begins", stops.get("texel-start", (0.0, 0.0))[1], "Thread_Gpu finds nothing to do there and goes on, too"),
+        ("3", "other threads' commands wait", drops.get("command", (0.0, 0.0))[1], f"{drops.get('command', (0.0, 0.0))[0]:.0f} hand-overs thrown away for them"),
         ("4", "runs go on over compute steps", b("compute"), f"steps ended {a('compute'):.0f} runs"),
         ("4", "over steps, labels, flushes, ...", a("sync-compute"), f"with the four above; without steps it is {a('sync') * share:.1f}%"),
         ("5", "draws that were done twice", a("redone"), "workers' time, not the thread's"),
         ("5", "draws prepared twice", a("both-prepared"), "a helper's time, not the thread's"),
-        ("5", "reading packets for the registers", None, f"{a('replayed') / max(frames, 1.0):.0f} packets, {1000.0 * a('replay-ms') / max(frames, 1.0):.0f} us a frame over all workers; "
+        ("5", "reading packets for the registers", None, f"{both('replayed') / max(frames, 1.0):.0f} packets, {1000.0 * both('replay-ms') / max(frames, 1.0):.0f} us a frame over all workers; "
                                                          f"{a('copyKiB') / max(frames, 1.0):.0f} KiB of registers copied"),
         ("6", "hand over the rest again", a("again"), f"right away; at the start of the workers' part: {b('again') * share:.1f}% of all draws"),
         ("6", "keep the half that is done", a("redone"), f"of them {a('ready') * share:.1f}% of all draws where only the second worker was late: these are surely right"),
         ("6", "start the workers earlier", drops.get("not-started", (0.0, 0.0))[1],
          f"{drops.get('not-started', (0.0, 0.0))[0]:.0f} hand-overs: first late {a('no-first'):.0f}, second {a('no-second'):.0f}, both {a('no-both'):.0f}"),
     ]
-    busy = lambda n: 100.0 * a(n) / wall if wall else 0.0
+    busy = lambda n: 100.0 * both(n) / wall if wall else 0.0
+    each = lambda ms, of: 1000.0 * ms / of if of else 0.0
     notes = [f"hand-overs {a('handed'):.0f} ({a('handed') / max(frames, 1.0):.1f} a frame), thrown away {100.0 * a('dropped') / a('handed') if a('handed') else 0.0:.0f}%, "
              f"cut short {100.0 * a('stopped') / a('handed') if a('handed') else 0.0:.0f}%",
              f"draws given {a('given') * share:.1f}%, kept {b('kept') * share:.1f}%, today's shares without a drop {a('now') * share:.1f}%",
              f"the workers' time: own draws {busy('work-ms'):.0f}%, reading ahead {busy('replay-ms'):.0f}%, done and waiting for the thread {busy('ahead-ms'):.0f}%, "
-             f"the rest without work"]
-    if t["first-us"][0] is not None:
-        notes.append(f"from the wake-up to the first own draw: half within {t['first-us'][0]:.0f} us, 90 of 100 within {t['first-us'][1]:.0f} us (to the start: {t['began'][0]:.0f} and {t['began'][1]:.0f})")
+             f"the rest without work",
+             "reading ahead, a hand-over: " + f"the first worker {each(a('replay-ms'), a('handed')):.0f} us, the second {each(b('replay-ms'), a('handed')):.0f} us, "
+             f"{both('replayed') / a('handed') if a('handed') else 0.0:.0f} packets (what a copy of the registers in the middle of a run could save)",
+             f"the thread waits {each(a('join-ms'), a('kept')):.0f} us at the join of a hand-over that stands and {each(b('join-ms'), a('dropped')):.0f} us at one that is thrown away, "
+             f"{1000.0 * (both('join-ms') + a('guard-ms')) / max(frames, 1.0):.0f} us a frame in all; the last was the first worker {a('last'):.0f} times, the second {b('last'):.0f} times",
+             "hand-overs thrown away, by the run's length: " + ", ".join(f"{text} {100.0 * b(n) / a(n) if a(n) else 0.0:.0f}% of {a(n):.0f}"
+                                                                       for text, n in (("25 to 63 draws", "runs-short"), ("64 to 127", "runs-middle"), ("more", "runs-long"))),
+             "the draws lost by them: " + (", ".join(f"{n} {100.0 * v[1] / b('dropped'):.0f}%" for n, v in sorted(drops.items(), key=lambda x: -x[1][1])) if b("dropped") else "none")]
+    for worker, first, began in (("first", "first-us", "began"), ("second", "first-second", "began-second")):
+        if t[first][0] is not None:
+            notes.append(f"the {worker} worker, from the wake-up to its first own draw: half within {t[first][0]:.0f} us, 90 of 100 within {t[first][1]:.0f} us "
+                         f"(to its start: {t[began][0]:.0f} and {t[began][1]:.0f})")
     if None not in t["cost-ns"]:
+        gain, cost = a("again") * t["cost-ns"][1] / 1000.0 / max(frames, 1.0), a("again-times") * each(a("join-ms"), a("kept")) / max(frames, 1.0)
+        notes.append(f"handing over the rest again: takes at most {gain:.0f} us a frame off the thread, and its {a('again-times') / max(frames, 1.0):.1f} joins a frame cost about {cost:.0f} us "
+                     f"at today's wait: {gain - cost:.0f} us left, before what the hand-overs themselves cost")
         notes.append(f"a draw costs {t['cost-ns'][0] / 1000.0:.1f} us on a worker, {t['cost-ns'][1] / 1000.0:.1f} us on the thread, in the same runs")
     return rows, notes
 

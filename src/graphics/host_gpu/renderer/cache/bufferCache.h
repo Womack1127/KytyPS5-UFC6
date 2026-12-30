@@ -126,7 +126,7 @@ public:
 	// ObtainBuffer on the read-only fork worker: the same binding without changing the cache; it
 	// leaves the draw (ForkGuard) where ObtainBuffer would create, upload or mark anything.
 	// Whether no image backs the texel range, as SynchronizeBufferFromImage finds it (reads only).
-	[[nodiscard]] bool ForkNoImageStable(uint64_t vaddr, uint64_t size);
+	[[nodiscard]] bool ForkNoImageStable(uint64_t vaddr, uint64_t size, bool& only_starts);
 	[[nodiscard]] std::pair<Buffer*, uint64_t> ObtainBufferForked(uint64_t vaddr, uint64_t size,
 	                                                              bool is_written, bool is_texel_buffer,
 	                                                              BufferId id);

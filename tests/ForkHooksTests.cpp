@@ -605,6 +605,13 @@ struct Player {
 		Same(Gained(G::RedoneDraws), stats.discarded_draws, "draws done twice");
 		Same(Gained(G::DropCount, G::Other), stats.discards, "hand-overs thrown away");
 		Same(Gained(G::Keeps) + Gained(G::DropCount, G::Other), stats.forks, "hand-overs that ended");
+		const auto lengths = [this](G::Counter first) { return Gained(first) + Gained(first, 1) + Gained(first, 2); };
+		Same(lengths(G::LengthHands), stats.forks, "hand-overs by length");
+		Same(lengths(G::LengthDrops), stats.discards, "hand-overs thrown away by length");
+		Same(lengths(G::LateCount), Gained(G::DropCount, static_cast<uint32_t>(G::NotStarted)), "not started by length");
+		Same(lengths(G::LateDraws), Gained(G::DropDraws, static_cast<uint32_t>(G::NotStarted)), "not started by length: draws");
+		Check(!DrawForker::Concurrent() || Gained(G::JoinKept) + Gained(G::JoinDropped) == stats.wait_ns, "the waits at the join", Gained(G::JoinKept) + Gained(G::JoinDropped), stats.wait_ns);
+		Check(Gained(G::LastWorker) + Gained(G::LastWorker, 1) <= Gained(G::Keeps), "the last worker");
 		Same(Gained(G::KeptDraws) + Gained(G::DropDraws, G::Other) + Gained(G::StopDraws, G::Other), Gained(G::HandedDraws), "where the handed draws are");
 		Same(Gained(G::DropCount, static_cast<uint32_t>(G::Other)) + Gained(G::StopCount, static_cast<uint32_t>(G::Other)), 0, "a reason without a name");
 		Same(Gained(G::NoFirst) + Gained(G::NoSecond) + Gained(G::NoBoth), Gained(G::DropCount, static_cast<uint32_t>(G::NotStarted)), "workers that had not started");
@@ -837,20 +844,38 @@ void TestGains() {
 		Same(player.Gained(G::WorkerCostDraws), 10, "the worker's draws with a price");
 		Same(player.Gained(G::OwnCostDraws), 23, "this thread's draws with a price"); // 43 - 20
 		Check(player.Gained(G::WorkerCost) != 0 && player.Gained(G::OwnCost) != 0 && player.Gained(G::WorkNs) >= player.Gained(G::WorkerCost), "prices");
-		uint64_t   began = 0, first = 0;
+		std::array<uint64_t, 2> began {}, first {};
 		const auto now = g_fork_gains.Read();
 		for (uint32_t i = 0; i < G::Buckets; i++) {
-			began += now.began[i] - player.before->began[i];
-			first += now.first[i] - player.before->first[i];
+			for (uint32_t worker = 0; worker < 2; worker++) {
+				began[worker] += now.began[worker][i] - player.before->began[worker][i];
+				first[worker] += now.first[worker][i] - player.before->first[worker][i];
+			}
 		}
-		Check(began == 4 && first == 4, "times from the wake-up", began, first);
+		Check(began[0] == 2 && began[1] == 2 && first[0] == 2 && first[1] == 2, "times from the wake-up", began[0], first[1]);
 		// Packets in front of the first own draw: this thread's 51 draws and the first worker's 24, then 23 and 10. One draw in five has INDEX_TYPE in front.
-		const auto packets = player.Gained(G::Replayed);
+		const auto packets = player.Gained(G::Replayed) + player.Gained(G::Replayed, 1);
+		Check(player.Gained(G::Replayed) >= 51 + 23 && player.Gained(G::Replayed) <= (51 + 23) * 6 / 5 + 2, "packets read by the first", player.Gained(G::Replayed));
 		Check(packets >= 51 + 75 + 23 + 33 && packets <= (51 + 75 + 23 + 33) * 6 / 5 + 4, "packets read for the registers", packets);
 		constexpr auto Bytes = sizeof(HW::Context) + sizeof(HW::UserConfig) + sizeof(HW::Shader);
 		Same(player.Gained(G::Copied), Bytes * 6, "copied to two workers and back, twice");
 		break;
 	}
+	// Who was last, where this thread had to wait: by the times that the two have left behind.
+	uint32_t waits = 0;
+	for (uint32_t i = 0; i < 200 && waits < 5; i++) {
+		const Stream s = Single(100, {}, dispatch);
+		Player       player(true);
+		start(player);
+		player.Play(s.w, s.truth);
+		player.Compare(g_gpu_draws);
+		const auto& workers = player.cp.m_forker->m_workers;
+		if (const uint64_t first = player.Gained(G::LastWorker), second = player.Gained(G::LastWorker, 1); first + second != 0) {
+			Check(first + second == 1 && (second != 0) == (workers[1].times.ended > workers[0].times.ended), "who was last", first, second);
+			waits++;
+		}
+	}
+	Check(waits != 0, "this thread never had to wait");
 	// A worker that has not started when this thread needs its draws: here one that is gone.
 	for (uint32_t gone = 1; gone < 4; gone++) {
 		const Stream s = Single(100, {}, dispatch);
@@ -873,6 +898,9 @@ void TestGains() {
 		Same(player.Gained(gone == 1 ? G::NoFirst : gone == 2 ? G::NoSecond : G::NoBoth), 1, "who had not started");
 		Same(player.Gained(G::Ready), gone == 2 ? 24 : 0, "draws that were ready");
 		Same(player.Gained(G::AgainAtOnce), 22, "again: known at the join only");
+		Same(player.Gained(G::AgainTimesAtOnce), 1, "one more hand-over");
+		Same(player.Gained(G::LateCount, 1), 1, "in a run of 100 draws");
+		Same(player.Gained(G::LateDraws, 1), 48, "in a run of 100 draws: the draws");
 		Same(player.Gained(G::AgainAtPart), 22, "again where the part began");
 	}
 	// A worker that stops in front of its part: TestUnreadableTable, here for its name.

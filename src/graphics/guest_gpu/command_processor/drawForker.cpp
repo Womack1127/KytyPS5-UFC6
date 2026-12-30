@@ -391,7 +391,7 @@ uint32_t DrawForker::MaybeFork(CommandProcessor& processor, std::span<const uint
 		m_window.draws = run.draws;
 		m_window.given = run.draws - skip_draws;
 		m_window.from  = m_runs.Done();
-		m_gains->Handed(workers, m_window.given, RegisterBytes);
+		m_gains->Handed(workers, m_window.given, run.draws, RegisterBytes);
 		for (uint32_t i = 0; i < workers; i++) {
 			m_workers[i].job.timed   = true;
 			m_workers[i].times       = {};
@@ -552,7 +552,13 @@ void DrawForker::Quiesce(const char* why) {
 	g_fork_stop.store(true, std::memory_order_release);
 	// Never waits for a worker that is waiting itself: what that one waits for can need this thread,
 	// or a lock this thread holds here. From here on no worker touches shared state in this window.
-	(void)WaitWorkers(ForkWorkerGate::Wait::Stop);
+	if (m_gains != nullptr) [[unlikely]] { // (Two clocks for a window that is thrown away.)
+		const auto start = std::chrono::steady_clock::now();
+		(void)WaitWorkers(ForkWorkerGate::Wait::Stop);
+		m_gains->WaitedAtGuard(Nanoseconds(std::chrono::steady_clock::now()) - Nanoseconds(start));
+	} else {
+		(void)WaitWorkers(ForkWorkerGate::Wait::Stop);
+	}
 	window.quiesced = true;
 }
 
@@ -633,6 +639,13 @@ uint32_t DrawForker::JoinWindow(CommandProcessor& processor, std::span<const uin
 				CountTimes(m_workers[i], Nanoseconds(wait_start));
 			}
 		}
+		m_gains->Waited(waited, window.dirty == nullptr);
+		if (window.dirty == nullptr) {
+			const auto last = m_posted > 1 && m_workers[1].times.ended > m_workers[0].times.ended ? 1u : 0u;
+			if (m_workers[last].times.ended > Nanoseconds(wait_start)) {
+				m_gains->Last(last);
+			}
+		}
 	}
 	if (window.dirty != nullptr) {
 		DropFork();
@@ -661,7 +674,7 @@ void DrawForker::Discard(Worker& worker) {
 }
 
 void DrawForker::CountTimes(const Worker& worker, uint64_t joined) {
-	m_gains->Worked(worker.times, joined);
+	m_gains->Worked(worker.index, worker.times, joined);
 	if (const auto& own = m_workers[0]; m_window.dirty == nullptr && &worker == &own && worker.stop == worker.job.end && joined != 0) {
 		// The first worker's draws and this thread's stand in the same run. (A worker that stopped had a draw that was not finished.)
 		m_gains->Compare(worker.times.first != 0 ? worker.times.ended - worker.times.first : 0u, worker.draws_done, ForkGains::Less(joined, worker.times.woken), worker.job.skip_draws);
@@ -679,7 +692,7 @@ void DrawForker::CountDrop() {
 	const auto done = w.noticed != 0 ? w.noticed - std::min(w.noticed, w.from) + 1u : 0u;
 	const auto part = w.given - std::min(w.given, 1u);
 	const bool left = std::strcmp(w.dirty, "left the run") == 0;
-	m_gains->Dropped(w.given, cause, left ? 0u : done != 0 ? w.draws - std::min(w.draws, done) : part, left ? 0u : part);
+	m_gains->Dropped(w.given, w.draws, cause, left ? 0u : done != 0 ? w.draws - std::min(w.draws, done) : part, left ? 0u : part);
 	if (cause == ForkGains::NotStarted) {
 		const auto missing = [this](uint32_t i) { return i < m_posted && m_workers[i].outcome == Outcome::Revoked; };
 		m_gains->Missing(missing(0), missing(1), m_workers[0].outcome == Outcome::Finished ? m_workers[0].draws_done : 0u);

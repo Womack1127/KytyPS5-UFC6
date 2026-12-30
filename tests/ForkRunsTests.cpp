@@ -764,44 +764,59 @@ void TestHandOvers() {
 	for (const uint32_t draws: {16u, 17u, 24u, 25u, 2u, 1u}) {
 		g.RunEnds(draws, 0, ForkGains::Rest);
 	}
-	g.Handed(2, 50, 1000);
+	g.Handed(2, 50, 100, 1000);
 	g.Kept(50, 50, nullptr, 1000);
-	g.Handed(2, 60, 1000);
+	g.Handed(2, 60, 62, 1000);
 	g.Kept(60, 22, "image lookup", 1000); // A worker's: it had looked into the small memory.
-	g.Handed(2, 64, 1000);
+	g.Handed(2, 64, 63, 1000);
 	g.Kept(64, 0, "target lookup", 1000);
-	g.Handed(1, 40, 1000);
-	g.Dropped(40, ForkGains::ReasonOf("image lookup"), 100, 39);
-	g.Handed(2, 50, 1000);
-	g.Dropped(50, ForkGains::NotStarted, 49, 49);
+	g.Handed(1, 40, 126, 1000);
+	g.Dropped(40, 126, ForkGains::ReasonOf("image lookup"), 100, 39);
+	g.Handed(2, 50, 100, 1000);
+	g.Dropped(50, 100, ForkGains::NotStarted, 49, 49);
+	for (const uint32_t stretch: {24u, 62u, 127u}) { // 25, 63 and 128 draws. The last two leave too few for another hand-over.
+		g.Handed(2, 16, stretch, 0);
+		g.Dropped(16, stretch, stretch == 24u ? ForkGains::ReasonOf("gpu command") : ForkGains::NotStarted, 23, 15);
+	}
+	g.Missing(true, true, 7); // (The first one had not started: it has no draws ready.)
+	g.Missing(true, false, 7);
+	g.Waited(3'000'000, true);
+	g.Waited(2'000'000, false);
+	g.WaitedAtGuard(4'000'000);
+	g.Last(0);
+	g.Last(1);
+	g.Last(1);
 	g.Missing(false, true, 25);
 	g.Redone(25);
-	g.Worked({.woken = 1'000'000, .began = 1'008'000, .first = 1'032'000, .ended = 1'532'000, .packets = 700}, 1'600'000);
-	g.Worked({.woken = 1'000'000, .began = 1'016'000, .first = 0, .ended = 1'020'000, .packets = 30}, 1'000'000);
+	g.Worked(0, {.woken = 1'000'000, .began = 1'008'000, .first = 1'032'000, .ended = 1'532'000, .packets = 700}, 1'600'000);
+	g.Worked(1, {.woken = 1'000'000, .began = 1'016'000, .first = 0, .ended = 3'020'000, .packets = 30}, 1'000'000);
 	g.Compare(500'000, 25, 900'000, 90);
 	g.PreparedTwice();
 	// (Times come as the middle of a bucket: 8 us are in the one from 7.168 to 8.192, 16 in that from 14.3 to 16.4, 32 in that from 28.7 to 32.8.)
 	ForkGains::Report report;
 	const auto        lines = report.Lines(g, {.seconds = 30.04, .frames = 100, .draws = 400'000});
 	const std::string want =
-	    "gt-fork: s=30.0 frames=100 draws=400000 workers=2 given=264 | now=144/140 third=186/186 quarter=208/210 fifth=220/224 | short=18/41 label=0/0 flush=0/0 compute=0/0 other-draws=0/0 wait=0/0 "
+	    "gt-fork: s=30.0 frames=100 draws=400000 workers=2 given=312 | now=144/140 third=186/186 quarter=208/210 fifth=220/224 | short=18/41 label=0/0 flush=0/0 compute=0/0 other-draws=0/0 wait=0/0 "
 	    "write=0/0 buffer=0/0 state=0/0 rest=7 | sync=0 sync-compute=0 all=0\n"
-	    "gt-fork2: handed=5/264 kept=3/72 | dropped=2/90 drop-not-started=1/50 drop-look-up=1/40 | again=74/42 redone=25 no-first=0 no-second=1 no-both=0 ready=25 | stopped=2/102 "
-	    "stop-look-up=1/64 stop-search=1/38 | began=7.7/15 first=31/31 cost-ns=20000/10000 | work-ms=1 replay-ms=0 ahead-ms=0 replayed=730 copyKiB=11 both-prepared=1\n";
+	    "gt-fork2: handed=8/312 kept=3/72 | dropped=5/138 drop-not-started=3/82 drop-look-up=1/40 drop-command=1/16 | runs-short=3/2 late-short=1/16 runs-middle=4/2 late-middle=1/50 runs-long=1/1 late-long=1/16 | again=74/42 again-times=2/2 redone=25 no-first=1 no-second=1 no-both=1 ready=25 | stopped=2/102 "
+	    "stop-look-up=1/64 stop-search=1/38 | began=7.7/7.7 began-second=15/15 first=31/31 first-second=?/? cost-ns=20000/10000 | join-ms=3/2 guard-ms=4 last=1/2 | work-ms=1 replay-ms=0/2 ahead-ms=0 replayed=700/30 copyKiB=11 both-prepared=1\n";
 	if (lines != want) {
 		std::fprintf(stderr, "%s%s", lines.c_str(), want.c_str());
 	}
 	Check(lines == want, "the lines' text");
 	// Only what came since.
-	g.Handed(2, 7, 0);
+	g.Handed(2, 7, 30, 0);
 	const auto next = report.Lines(g, {.seconds = 1, .frames = 1, .draws = 1});
-	Check(next.find(" given=7 ") != std::string::npos && next.find("handed=1/7 kept=0/0 | dropped=0/0 | ") != std::string::npos && next.find("began=?/? first=?/? cost-ns=?/? ") != std::string::npos,
+	Check(next.find(" given=7 ") != std::string::npos && next.find("handed=1/7 kept=0/0 | dropped=0/0 | ") != std::string::npos && next.find("began=?/? began-second=?/? first=?/? first-second=?/? cost-ns=?/? ") != std::string::npos,
 	      "a second report");
 	Check(ForkGains::Report().Lines(*std::make_unique<ForkGains>(), {}).empty(), "no workers, no lines");
-	// The largest numbers stay below the launcher's longest line (2000).
+	// Every reason there is, and eight digits for each number (30 seconds of 60 frames with 50,000 draws): below the launcher's longest line (2000).
 	ForkGains::Counts big;
-	big.n.fill(99'999'999'999u);
-	big.began.fill(1);
+	big.n.fill(99'999'999u);
+	for (uint32_t i = 0; i < ForkGains::Reasons; i++) { // (Some are never a worker's, some always.)
+		(i <= ForkGains::Unguarded ? big.n[ForkGains::At(ForkGains::StopCount, i)] : i >= ForkGains::Texel ? big.n[ForkGains::At(ForkGains::DropCount, i)] : big.n[0]) = 0;
+	}
+	big.began[0].fill(1);
 	for (const auto& line: {ForkGains::Line(big, Players, {.seconds = 30, .frames = 99'999, .draws = 99'999'999}), ForkGains::SecondLine(big, Players)}) {
 		Check(line.size() < 2000, "a line's length", line.size(), 2000);
 	}
@@ -908,8 +923,8 @@ void SampleGains() {
 	ForkGains::Report report;
 	runs.Watch(gains.get());
 	const auto  label = Enders[13].packet, step = Enders[0].packet;
-	static constexpr const char* Touched[] = {"image lookup", "in-flight prune", "gpu command", "gpu command", "worker waits", "buffer create"};
-	static constexpr const char* Stops[]   = {"texel buffer", "texel buffer", "texel buffer", "program lookup"};
+	static constexpr const char* Touched[] = {"image lookup", "in-flight prune", "gpu command", "gpu command", "worker waits", "buffer create", "gpu command"};
+	static constexpr const char* Stops[]   = {"texel buffer", "texel start", "texel buffer", "program lookup"};
 	for (uint32_t half = 0; half < 2; half++) {
 		uint64_t draws = 0;
 		for (uint32_t frame = 0; frame < 1350; frame++) {
@@ -927,18 +942,18 @@ void SampleGains() {
 					if (share == 0) {
 						continue;
 					}
-					gains->Handed(2, share, 12212);
+					gains->Handed(2, share, length - 1u, 12212);
 					const auto     luck  = random() % 100u;
 					const uint64_t first = 25'000 + random() % 70'000, part = share / 2u;
 					ForkGains::Times t {.woken = 1'000'000, .began = 1'002'000 + random() % 40'000, .first = 1'000'000 + first, .ended = 1'000'000 + first + part * 6000, .packets = (length - share) * 9u};
 					if (luck < 13) { // The second worker is late, sometimes both are.
-						gains->Dropped(share, ForkGains::NotStarted, share - 1u, share - 1u);
+						gains->Dropped(share, length - 1u, ForkGains::NotStarted, share - 1u, share - 1u);
 						gains->Missing(luck < 2, true, static_cast<uint32_t>(part));
 						gains->Redone(luck < 2 ? 0u : static_cast<uint32_t>(part));
 					} else if (luck < 20) {
 						const auto* const why  = Touched[random() % std::size(Touched)];
 						const auto        done = static_cast<uint32_t>(random() % (length - share));
-						gains->Dropped(share, ForkGains::ReasonOf(why), length - 2u - done, share - 1u);
+						gains->Dropped(share, length - 1u, ForkGains::ReasonOf(why), length - 2u - done, share - 1u);
 						gains->Redone(static_cast<uint32_t>(random() % share));
 					} else {
 						const bool whole = luck >= 26;
@@ -947,7 +962,16 @@ void SampleGains() {
 							gains->Compare(part * 6000, static_cast<uint32_t>(part), uint64_t {length - share} * 3400u, length - share);
 						}
 					}
-					gains->Worked(t, 1'000'000 + uint64_t {length - share} * 3400u);
+					const uint64_t joined = 1'000'000 + uint64_t {length - share} * 3400u;
+					gains->Worked(0, t, joined);
+					t.first += 20'000, t.ended += 20'000, t.packets += part * 9u;
+					if (luck >= 13) { // (Else it has not begun.)
+						gains->Worked(1, t, joined);
+						if (luck >= 20 && t.ended > joined) {
+							gains->Last(1);
+						}
+					}
+					gains->Waited(ForkGains::Less(t.ended, joined), luck >= 20);
 					if (random() % 4u == 0) {
 						gains->PreparedTwice();
 					}

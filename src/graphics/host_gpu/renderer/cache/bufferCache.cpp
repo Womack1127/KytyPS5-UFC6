@@ -3,6 +3,7 @@
 // License: this file's own (GPL-2.0, see LICENSE). This notice has to stay.
 // Also has code from PORTHEON by XAndromedaXR (GPL-2.0).
 
+#include "graphics/guest_gpu/command_processor/forkGains.h"
 #include "graphics/host_gpu/renderer/forkJoin.h"
 #include "graphics/host_gpu/renderer/hitStats.h"
 #include "graphics/host_gpu/renderer/passCensus.h"
@@ -4252,8 +4253,8 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainBufferForked(uint64_t vaddr, uin
 	if (is_written) {
 		ForkGuard("written buffer");
 	}
-	if (is_texel_buffer && !ForkNoImageStable(vaddr, size)) {
-		ForkGuard("texel buffer");
+	if (bool only_starts = false; is_texel_buffer && !ForkNoImageStable(vaddr, size, only_starts)) {
+		ForkGuard(only_starts && g_fork_gains.On() ? "texel start" : "texel buffer"); // (On: KYTY_GT_WHERE)
 	}
 	EXIT_IF(!(GuestRange {vaddr, size}.Valid()));
 	const bool cpu_clean    = m_memory_tracker.IsRegionCpuCleanHint(vaddr, size);

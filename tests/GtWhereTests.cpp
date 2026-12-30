@@ -1733,7 +1733,7 @@ int TestOn(const char* self) {
 	// From here on there are draw workers, and two lines more.
 	g_fork_gains.Start({.min_draws = 24, .percent = 25, .workers = 2, .concurrent = true});
 	for (uint32_t i = 0; i < 100; i++) { // Frames, on and on.
-		g_fork_gains.Handed(2, 16, 0);
+		g_fork_gains.Handed(2, 16, 30, 0);
 		g_game_frames.fetch_add(1);
 		std::this_thread::sleep_for(std::chrono::milliseconds(5));
 	}

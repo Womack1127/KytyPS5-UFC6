@@ -15,9 +15,11 @@ import gtwhere as g
 # 100 frames of 2,000 draws, with round numbers. Every expected value below is worked out by hand from these.
 FIRST = ("gt-fork: s=2.0 frames=100 draws=200000 workers=2 given=60000 | now=70000/72000 third=90000/93000 quarter=100000/103000 fifth=110000/114000 | short=4000/6000 "
          "label=500/8000 flush=40/2000 compute=7/1000 other-draws=3/30 wait=0/0 write=0/0 buffer=9/0 state=0/0 rest=100 | sync=12000 sync-compute=14000 all=16000")
-SECOND = ("gt-fork2: handed=1000/60000 kept=700/40000 | dropped=200/14000 drop-not-started=120/8000 drop-look-up=50/4000 drop-submit=30/2000 | again=5000/3000 redone=6000 "
-          "no-first=10 no-second=90 no-both=20 ready=2500 | stopped=100/6000 stop-texel=80/5000 stop-program=20/1000 | began=5.0/20 first=40/120 cost-ns=6000/4000 "
-          "| work-ms=1000 replay-ms=200 ahead-ms=100 replayed=300000 copyKiB=20000 both-prepared=1000")
+SECOND = ("gt-fork2: handed=1000/60000 kept=700/40000 | dropped=200/14000 drop-not-started=120/8000 drop-look-up=50/4000 drop-submit=10/500 drop-command=20/1500 "
+          "| runs-short=400/100 late-short=70/2000 runs-middle=300/60 late-middle=30/2500 runs-long=300/40 late-long=20/3500 | again=5000/3000 again-times=150/140 redone=6000 "
+          "no-first=10 no-second=90 no-both=20 ready=2500 | stopped=100/6000 stop-texel=50/3000 stop-texel-start=30/2000 stop-program=20/1000 "
+          "| began=5.0/20 began-second=6.0/30 first=40/120 first-second=70/150 cost-ns=6000/4000 | join-ms=70/40 guard-ms=5 last=100/300 "
+          "| work-ms=1000 replay-ms=80/120 ahead-ms=100 replayed=100000/200000 copyKiB=20000 both-prepared=1000")
 TWO = FIRST + "\n" + SECOND + "\n"
 REAL = (HERE / "testdata" / "gt-fork.txt").read_text(encoding="utf-8")  # fork_runs_tests gains
 
@@ -39,7 +41,7 @@ class Lines(unittest.TestCase):
 
     def test_not_whole(self):
         for bad in (FIRST[:200] + "\n" + SECOND, FIRST + "\n" + SECOND[:300], FIRST + "\n", SECOND + "\n", TWO.replace("sync=12000", "sync=12x"), TWO.replace(" label=500/8000", ""),
-                    TWO.replace("flush=40", "x\\y=1 flush=40"), TWO.replace("began=5.0/20", "began=5.0/20 began=5.0/20"), TWO.replace(" both-prepared=1000", "")):
+                    TWO.replace("flush=40", "x\\y=1 flush=40"), TWO.replace("began=5.0/20", "began=5.0/20 began=5.0/20"), TWO.replace(" again-times=150/140", ""), TWO.replace(" both-prepared=1000", "")):
             pc = f.read(bad)
             self.assertEqual(len(pc["fork"]), 0, bad)
             self.assertGreater(pc["broken"], 0, bad)
@@ -49,7 +51,7 @@ class Lines(unittest.TestCase):
         self.assertEqual((len(pc["fork"]), pc["broken"]), (1, 1))
 
     def test_contradictions(self):
-        for old, new in (("given=60000", "given=90000"), ("kept=700/40000", "kept=700/30000"), ("dropped=200/14000", "dropped=201/14000"), ("stop-texel=80/5000", "stop-texel=80/4999"),
+        for old, new in (("given=60000", "given=90000"), ("kept=700/40000", "kept=700/30000"), ("dropped=200/14000", "dropped=201/14000"), ("stop-texel=50/3000", "stop-texel=50/2999"), ("runs-long=300/40", "runs-long=300/90"), ("runs-long=300/40", "runs-long=200/40"),
                          ("draws=200000", "draws=39000"), ("all=16000", "all=11000"), ("frames=100", "frames=0")):
             pc = f.read(TWO.replace(old, new))
             self.assertEqual((len(pc["fork"]), pc["broken"]), (0, 1), new)
@@ -58,7 +60,7 @@ class Lines(unittest.TestCase):
         self.assertEqual(len(f.read(TWO.replace("kept=700/40000", "kept=699/39872"))["fork"]), 1)
 
     def test_no_price(self):
-        pc = f.read(TWO.replace("began=5.0/20 first=40/120 cost-ns=6000/4000", "began=?/? first=?/? cost-ns=?/?"))
+        pc = f.read(TWO.replace("began=5.0/20 began-second=6.0/30 first=40/120 first-second=70/150 cost-ns=6000/4000", "began=?/? began-second=?/? first=?/? first-second=?/? cost-ns=?/?"))
         text = f.report(["a"], [pc], 1500)
         self.assertIn(" / -", text)
         self.assertNotIn("a draw costs", text)
@@ -70,11 +72,12 @@ class Ceilings(unittest.TestCase):
         want = {"2 workers, the thread keeps a third": 20000, "3 workers, it keeps a quarter": 30000, "4 workers, it keeps a fifth": 40000, "today's shares, 512 draws at a time": 2000,
                 "4 workers and 512 draws at a time": 44000, "runs of 17 to 24 draws, too": 6000, "runs of 2 to 16 draws, too": 4000, "runs go on over labels": 8000,
                 "runs go on over flushes": 2000, "over labels, flushes, waits, writes": 12000, "over everything but a flip": 16000, "workers never stop at a draw": 6000,
-                "the thread disturbs no worker": 6000,  # look-up and submit, not not-started
+                "the thread disturbs no worker": 4500,  # look-up and submit, not not-started, not command
+                "a worker goes on where a picture only begins": 2000, "other threads' commands wait": 1500,
                 "runs go on over compute steps": 1000, "over steps, labels, flushes, ...": 14000, "draws that were done twice": 6000, "draws prepared twice": 1000,
                 "reading packets for the registers": None, "hand over the rest again": 5000, "keep the half that is done": 6000, "start the workers earlier": 8000}
         self.assertEqual({k: v[0] for k, v in r.items()}, want)
-        self.assertEqual(r["workers never stop at a draw"][1], "texel 2.5% (80 times), program 0.5% (20 times)")
+        self.assertEqual(r["workers never stop at a draw"][1], "texel 1.5% (50 times), texel-start 1.0% (30 times), program 0.5% (20 times)")
         self.assertIn("3000 packets, 2000 us a frame", r["reading packets for the registers"][1])
 
     def test_text(self):
@@ -82,6 +85,11 @@ class Ceilings(unittest.TestCase):
         for line in ("1  2 workers, the thread keeps a third        200 / 10.0% / 800", "6  hand over the rest again                      50 / 2.5% / 200",
                      "5  draws that were done twice                      60 / 3.0% / -", "of them 1.2% of all draws", "120 hand-overs: first late 10, second 90, both 20",
                      "hand-overs 1000 (10.0 a frame), thrown away 20%, cut short 10%", "own draws 25%, reading ahead 5%, done and waiting for the thread 2%",
+                     "the first worker 80 us, the second 120 us, 300 packets", "waits 100 us at the join of a hand-over that stands and 200 us at one that is thrown away, 1150 us a frame in all",
+                     "the first worker 100 times, the second 300 times", "25 to 63 draws 25% of 400, 64 to 127 20% of 300, more 13% of 300",
+                     "the draws lost by them: not-started 57%, look-up 29%, command 11%, submit 4%",
+                     "the second worker, from the wake-up to its first own draw: half within 70 us, 90 of 100 within 150 us (to its start: 6 and 30)",
+                     "takes at most 200 us a frame off the thread, and its 1.5 joins a frame cost about 150 us at today's wait: 50 us left",
                      "a draw costs 6.0 us on a worker, 4.0 us on the thread"):
             self.assertIn(" ".join(line.split()), " ".join(text.split()))
 

@@ -3889,9 +3889,11 @@ static int SelfTestWindow(char *out, int draws, int cpu, const char *all, int pa
                                  "| writes=233 by-address=0.0 looked=0.26\r\n", draws);
     if (parts & 16) k += sprintf(out + k, "gt-fork: s=30.0 frames=1620 draws=%d workers=2 given=981200 | now=1210400/1236800 third=1613800/1649000 quarter=1815600/1855100 fifth=1936600/1978800 | short=1402233/310876 "
                                  "label=294612/338916 flush=88123/40210 compute=0/0 other-draws=150342/9120 wait=12/0 write=310/88 buffer=1866/240 state=0/0 rest=1866 | sync=402310 sync-compute=402310 all=431200\r\n"
-                                 "gt-fork2: handed=19236/981200 kept=15300/741100 | dropped=3711/190000 drop-not-started=2473/126700 drop-look-up=324/16500 drop-prune=360/18000 drop-submit=554/28800 | again=94000/83600 redone=91000 "
-                                 "no-first=310 no-second=1903 no-both=260 ready=47000 | stopped=1301/50100 stop-program=81/2100 stop-texel=1220/48000 | began=4.1/61 first=38/112 cost-ns=6120/3410 "
-                                 "| work-ms=4535 replay-ms=812 ahead-ms=390 replayed=28100400 copyKiB=640000 both-prepared=88000\r\n", draws * 1620);
+                                 "gt-fork2: handed=19236/981200 kept=15300/741100 | dropped=3711/190000 drop-not-started=2473/126700 drop-look-up=324/16500 drop-prune=360/18000 drop-submit=14/800 drop-command=540/28000 "
+                                 "| runs-short=3100/900 late-short=700/14000 runs-middle=6200/1300 late-middle=880/42000 runs-long=9936/1511 late-long=893/70700 | again=94000/83600 again-times=3300/3100 redone=91000 "
+                                 "no-first=310 no-second=1903 no-both=260 ready=47000 | stopped=1301/50100 stop-program=81/2100 stop-texel=1000/40000 stop-texel-start=220/8000 "
+                                 "| began=4.1/61 began-second=9.0/88 first=38/112 first-second=71/160 cost-ns=6120/3410 | join-ms=2560/540 guard-ms=33 last=2900/9100 "
+                                 "| work-ms=4535 replay-ms=512/804 ahead-ms=390 replayed=12100400/16000000 copyKiB=640000 both-prepared=88000\r\n", draws * 1620);
     return k;
 }
 

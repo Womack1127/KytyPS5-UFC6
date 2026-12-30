@@ -44,7 +44,7 @@ MEASURING = '''gt where cache buffers draw stops first wait cpu regs tests find 
     speed timers said yes now priority above normal Windows on line every seconds KYTY GT WHERE
     fork fork2 frames workers given third quarter fifth short label flush compute buffer state sync handed kept dropped stopped not started waits early
     unguarded search view create upload prune pass program submit texel table kind held other again redone second ready began cost ns work ms replay
-    ahead replayed copyKiB prepared core reserve physical fast gpu spec worker'''
+    ahead replayed copyKiB prepared command runs middle long late times join guard last core reserve physical fast gpu spec worker'''
 # The texts of C++ errors (what() of an exception), from Microsoft's library and the ones of the language: they stand in the last words of a crash.
 STL = """bad allocation bad cast bad typeid bad function call bad exception unknown exception bad array new length bad optional access bad variant access bad any cast
     bad weak ptr bad expected access access violation no RTTI data
