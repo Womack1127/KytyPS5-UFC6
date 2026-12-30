@@ -477,7 +477,7 @@ enum {
     H_X20_TEST, H_X20_LOG, H_DLSS_DOWNLOAD, H_UPDATE, H_CHEATS_FOLDER, H_REPORT, H_AUTO, H_PTG_LOBBY, H_PTG_SOURCE,
     H_NVFG_SL, H_NVFG_UNLOCK, H_NVFG_DIR, H_NVFG_GET, H_BROWSE_ZAR,
     H_CTL_TAB, H_CTL_KEY, H_CTL_PAD, H_CTL_RESET, H_CTL_SPEED, H_UILANG_MENU,
-    H_ASK, H_AUTOREP, H_AUTOREP_OPEN
+    H_ASK, H_AUTOREP, H_AUTOREP_OPEN, H_TRIES, H_LOOK
 };
 static int g_cheatsOpen = 0;   /* the sidebar's Cheats folder starts closed */
 /* Test versions: the question whether reports may be sent after a game (LaunchAutoReport). 1 = it lies over the page and
@@ -751,6 +751,16 @@ static void ReadSession(void)
     if (g_sess.selfExit && !g_sess.why[0]) LaunchSelfExitText(LaunchGameInfoMissing(g_cfg.gameDir), g_sess.why, LWHY);
 }
 
+/* The two texts about a game that crashed: the cause, and what to do. A speed-up in testing was on: that comes first, before any setting of the
+   player's that the cause may name. */
+static void CrashTwo(wchar_t first[LWHY], wchar_t second[LADVICE])
+{
+    wchar_t adv[LADVICE];
+    LaunchCrashAdvice(&g_sess, RiskNow(), adv, LADVICE);
+    const int turn = g_sess.tryOff && g_sess.why[0];
+    lstrcpynW(first, turn ? adv : g_sess.why, LWHY); lstrcpynW(second, turn ? g_sess.why : adv, LADVICE);
+}
+
 static void PagePlay(int x, int y0, int w)
 {
     int y = y0 - g_scroll;
@@ -794,6 +804,19 @@ static void PagePlay(int x, int y0, int w)
         Text(F_BODY, subCol, x + S(24), y + hh - S(38), w - S(260), S(22), sub, 0);
     Text(F_HERO, WHITE, x + S(24), y + hh - S(112) - more, w - S(260), S(42), L"UFC 6", 0);
     Text(F_NAME, TXT, x + S(24), y + hh - S(64) - more, w - S(260), S(24), sum, 0);
+
+    /* After a normal game with a speed-up in testing: the player can say that its picture was wrong. In the banner's empty middle, between the
+       tag and the title, so nothing else on the page is covered or moves. */
+    if (g_sess.tryLook && !running && !elsewhere) {
+        const wchar_t *text = g_sess.tryLook == 1 ? Tr(L"Your last game ran with a speed-up that we are still testing.") :
+                              Tr(L"Something went wrong in your last game, and a speed-up that we are still testing was on in it. The speed-up is off on this PC now: play again before you change a setting."), *label = Tr(L"The picture looked wrong");
+        const int bw = g_sess.tryLook == 1 ? FitW(label, S(176), S(230)) : 0, most = w - S(48) - S(24) - (bw ? bw + S(12) : 0);
+        const int tw = Min(most, WrapW(F_SMALL, text, most) + S(12)), th = WrapH(F_SMALL, text, tw), h = Max(bw ? S(36) : 0, th + S(10));
+        const int ly = y + S(52), lw = tw + S(24) + (bw ? bw + S(8) : 0);
+        FillRR((float)(x + S(24)), (float)ly, (float)lw, (float)h, (float)S(8), BG0, 215);
+        Para(F_SMALL, TXT, x + S(36), ly + (h - th) / 2, tw, text);
+        if (bw) Button(x + S(24) + lw - S(4) - bw, ly + (h - S(28)) / 2, bw, S(28), label, 1, H_LOOK, 0, 0, g_ro);
+    }
 
     /* Bottom-right big Play CTA */
     int pbw = S(196), pbh = S(50), pbx = x + w - S(24) - pbw, pby = y + hh - S(24) - pbh;
@@ -887,37 +910,41 @@ static void PagePlay(int x, int y0, int w)
     }
 
     /* 3b. The last game ended with an error: offer the report */
-    if (!running && !elsewhere && g_sess.exitKnown && (g_sess.exitCode || g_sess.selfExit)) {
-        wchar_t cm[360], adv[LADVICE];
-        LaunchCrashAdvice(&g_sess, RiskNow(), adv, LADVICE);             /* which setting to turn off next, or empty */
-        int eh = (g_sess.why[0] ? S(72) : adv[0] ? S(36) : S(52)) + (adv[0] ? S(38) : 0);
+    if (!running && !elsewhere && (g_sess.tryOff || (g_sess.exitKnown && (g_sess.exitCode || g_sess.selfExit)))) {
+        wchar_t cm[360], advice[LADVICE], why[LWHY]; const wchar_t *adv = advice;
+        CrashTwo(why, advice);                                           /* the cause, and which setting to turn off next: either can be empty */
+        int eh = (why[0] ? S(72) : adv[0] ? S(36) : S(52)) + (adv[0] ? S(38) : 0);
         _snwprintf(cm, 360, Tr(L"Your last game crashed (code 0x%08lX). Please report it: on GitHub, or on the Dynasty Team Discord server."), g_sess.exitCode); cm[359] = 0;
         int bw = FitW(Tr(L"Report a problem"), S(136), S(220)), tw = w - bw - S(74);
-        const wchar_t *what = g_sess.why[0] ? g_sess.why : cm;
+        const wchar_t *what = why[0] ? why : cm;
+        if (!why[0] && !g_sess.exitKnown) { what = adv; adv = L""; }      /* nobody saw it end: there is no code to name */
+        const unsigned c1 = g_sess.tryOff && why[0] ? TXT : TXT2, c2 = g_sess.tryOff && why[0] ? TXT2 : TXT;      /* what to do is the brighter one */
         int wh = 0, ah = 0;
         if (Flex()) {   /* as high as its texts */
             wh = WrapH(F_SMALL, what, tw); ah = WrapH(F_SMALL, adv, tw);
-            eh = Max(S(52), S(20) + (g_sess.why[0] ? S(21) : 0) + wh + (adv[0] ? ah + S(6) : 0));
+            eh = Max(S(52), S(20) + (why[0] ? S(21) : 0) + wh + (adv[0] ? ah + S(6) : 0));
         }
         Box(x, y, w, eh, S(8), Mix(SURF, WARN, .12f), Mix(SURF, WARN, .50f));
         Text(F_ICON, WARN, x + S(16), y, S(22), eh, L"\xE7BA", 0);
         if (Flex()) {
             int ty = y + S(9);
-            if (g_sess.why[0]) { Text(F_NAME, TXT, x + S(44), ty - S(2), tw, S(20), Tr(L"Why your last game closed"), 0); ty += S(21); }
+            if (why[0]) { Text(F_NAME, TXT, x + S(44), ty - S(2), tw, S(20), Tr(L"Why your last game closed"), 0); ty += S(21); }
             else if (!adv[0]) ty = y + (eh - wh) / 2;
-            ty += Para(F_SMALL, TXT2, x + S(44), ty, tw, what) + S(6);
-            if (adv[0]) Para(F_SMALL, TXT, x + S(44), ty, tw, adv);
+            ty += Para(F_SMALL, c1, x + S(44), ty, tw, what) + S(6);
+            if (adv[0]) Para(F_SMALL, c2, x + S(44), ty, tw, adv);
         } else {
             int ay = y + S(30);
-            if (g_sess.why[0]) {                                         /* a cause we know: say what to do about it */
+            if (why[0]) {                                                /* a cause we know: say what to do about it */
                 Text(F_NAME, TXT, x + S(44), y + S(7), tw, S(20), Tr(L"Why your last game closed"), 0);
-                Text(F_SMALL, TXT2, x + S(44), y + S(28), tw, S(38), g_sess.why, DT_WORDBREAK);
+                Text(F_SMALL, c1, x + S(44), y + S(28), tw, S(38), why, DT_WORDBREAK);
                 ay = y + S(68);
             } else if (adv[0])
                 Text(F_SMALL, TXT2, x + S(44), y + S(8), tw, S(20), cm, 0);
+            else if (what != cm)
+                Para(F_SMALL, TXT, x + S(44), y + (eh - WrapH(F_SMALL, what, tw)) / 2, tw, what);
             else
                 Text(F_BODY, TXT, x + S(44), y, tw, eh, cm, 0);
-            if (adv[0]) Text(F_SMALL, TXT, x + S(44), ay, tw, S(38), adv, DT_WORDBREAK);
+            if (adv[0]) Text(F_SMALL, c2, x + S(44), ay, tw, S(38), adv, DT_WORDBREAK);
         }
         Button(x + w - S(14) - bw, y + (eh - S(32)) / 2, bw, S(32), Tr(L"Report a problem"), 3, H_REPORT, 0);
         y += eh + S(14);
@@ -1289,6 +1316,25 @@ static void AutoReportRow(int x, int &y, int w)
     y += h + S(8);
 }
 
+/* Under it: whether this version may switch a speed-up in testing on in some games (tries.inc). Without the reports nobody would learn from
+   it, so then it is off and grey. */
+static void TryRow(int x, int &y, int w)
+{
+    const int there = LaunchAutoReportOn(), on = there && LaunchTriesOn();
+    const wchar_t *name = Tr(L"Try speed-ups by itself");
+    const wchar_t *note = there ? Tr(L"In some games, this test version switches on a speed-up that we are still testing, and the report says which one. The first games with it can stutter or run slower. If such a game crashes, that speed-up stays off on this PC until the next version.")
+                                : Tr(L"Only while the launcher sends reports by itself: without them nobody sees what a speed-up does.");
+    const int tw = w - S(32) - S(112), noteH = WrapH(F_BODY, note, tw), nameH = Flex() ? Max(S(22), WrapH(F_NAME, name, tw) + S(3)) : S(22);
+    const int h = S(12) + nameH + S(3) + noteH + S(13), over = there && Over(H_TRIES, 0, 0), xr = x + w - S(16);
+    Box(x, y, w, h, S(8), over ? SURF2 : SURF, over ? LINE2 : LINE);
+    if (Flex()) Para(F_NAME, there ? TXT : TXT3, x + S(16), y + S(14), tw, name); else Text(F_NAME, there ? TXT : TXT3, x + S(16), y + S(12), tw, S(22), name, 0);
+    Para(F_BODY, there ? TXT2 : TXT3, x + S(16), y + S(15) + nameH, tw, note);
+    Toggle(xr - S(42), y + (h - S(22)) / 2, (float)on, !there);
+    Text(F_SMALLB, on ? OK : TXT3, xr - S(48) - S(38), y + (h - S(22)) / 2, S(38), S(22), on ? Tr(L"On") : Tr(L"Off"), DT_RIGHT);
+    if (there) AddHot(x, y, w, h, H_TRIES, 0, 0);
+    y += h + S(8);
+}
+
 /* The question itself: a card over the dimmed page. */
 static const wchar_t *AskText(void)
 {
@@ -1304,6 +1350,8 @@ static const wchar_t *AskText(void)
               L"The reports go to a Google form that belongs to this project, and the project's developers read them. As with any website, Google's servers see the internet address of your PC. "
               L"We do not get it. Google also stores the time of each report.\n\n"
               L"If the launcher was closed when the game ended, the report goes out at the launcher's next start.\n\n"
+              L"In some games this test version also switches on a speed-up that is still being tested; the report says which one, and whether it was switched off again and why. "
+              L"You can switch that off on its own under Settings > Advanced.\n\n"
               L"You can switch this off at any time under Settings > Advanced. There you can also read the last report that was sent.");
 }
 static int g_askH; static int AskHeight(void) { return g_askH; }
@@ -1431,7 +1479,7 @@ static void PageSettings(int x, int y0, int w)
             Button(x + w - S(16) - brw, ly + S(20), brw, S(30), Tr(L"Browse..."), 1, H_BROWSE_PATH, i);
             ly += ph + S(8);
         }
-        if (LaunchAutoReportThere()) AutoReportRow(x, ly, w);
+        if (LaunchAutoReportThere()) { AutoReportRow(x, ly, w); TryRow(x, ly, w); }
         ly += S(10);
 
         /* Section B: Collapsible Engine & Diagnostics with warning banner */
@@ -3077,9 +3125,14 @@ static void AutoReport(void)              /* the last game has ended: its report
     ReportExtra(extra);
     LaunchAutoReport(g_lv, &g_cfg, extra, &g_sess, g_wnd, WM_AUTO_REPORT);
 }
+static void TryEnded(void)                /* the last game has ended: what it says of a speed-up in testing; before its report and its page */
+{
+    if (!g_demo && !g_ro && !g_scriptMode) LaunchTryEnded(&g_sess);
+}
 static void AutoStart(int running)        /* the launcher starts: the question, or the report about a game that ended while the launcher was closed */
 {
     if (g_demo || g_ro || g_scriptMode) return;
+    TryEnded();
     g_ask = LaunchAutoReportAsk();
     if (!running) AutoReport();
 }
@@ -3177,6 +3230,8 @@ static void Click(const Hot &h, int x)
         if (g_demo || g_ro) break;
         if (LaunchAutoReportOn()) LaunchAutoReportSet(0); else { g_ask = 1; g_askKey = -1; }
         break;
+    case H_TRIES:      if (!g_demo && !g_ro && LaunchAutoReportOn()) LaunchTriesSet(!LaunchTriesOn()); break;
+    case H_LOOK:       if (!g_demo && !g_ro) LaunchTryLooked(&g_sess); break;
     case H_AUTOREP_OPEN: if (!g_demo) LaunchAutoReportCopy(&g_cfg, 1); break;
     case H_COLOR_SWATCH:
         g_lv[LO_CTRL_COLOR] = h.a == 0 ? 0 : (int)(0x01000000u | COLOR_SWATCHES[h.a]);
@@ -3242,6 +3297,7 @@ static void Click(const Hot &h, int x)
                 APP_TITLE, MB_YESNO | MB_ICONQUESTION) == IDNO)
             LaunchSkipAfterCrash();
         if (!WarnWeakPc()) break;
+        LaunchTriesAllow(!g_ro && !g_scriptMode);
         g_launchErr = LaunchStart(g_lv, &g_cfg, g_launchMsg, LLAUNCHMSG) != 0; g_launchMsg[LLAUNCHMSG - 1] = 0;
         if (!g_launchErr) ReadSession();
         SetTimer(g_wnd, 5, 1000, NULL);
@@ -3370,14 +3426,14 @@ static void ScriptStep(void)
 /* The game crashed while the launcher was open: what to tell the player. */
 static void CrashText(wchar_t *out, int n)
 {
-    wchar_t adv[LADVICE];
-    LaunchCrashAdvice(&g_sess, RiskNow(), adv, LADVICE);                 /* which setting to turn off next, or empty */
+    wchar_t why[LWHY], adv[LADVICE];
+    CrashTwo(why, adv);                                                  /* the cause, and which setting to turn off next: either can be empty */
     _snwprintf(out, n, Tr(L"UFC 6 crashed.\n\n%s%s%s%s"
             L"Send us a report? The launcher collects everything we need by itself (your user name and PC name "
             L"are taken out) and opens the GitHub page to post it. You can also send it to the Dynasty Team Discord "
             L"server.\n\n"
             L"Yes = Report a problem\nNo = not now (the button stays on the Home page)"),
-            g_sess.why, g_sess.why[0] ? L"\n\n" : L"", adv, adv[0] ? L"\n\n" : L"");
+            why, why[0] ? L"\n\n" : L"", adv, adv[0] ? L"\n\n" : L"");
     out[n - 1] = 0;
 }
 
@@ -3602,7 +3658,7 @@ static LRESULT CALLBACK Proc(HWND w, UINT m, WPARAM wp, LPARAM lp)
         else if (wp == 9) { KillTimer(w, 9); ScriptStep(); }
         /* No repaint while the game runs: a full one costs ~90 ms of CPU, and Windows likes to run it on the other half
            of the emulator's busiest core, which slowed 4-5 frames every second (trace 2026-12-12). */
-        else if (wp == 5) { if (!LaunchRunning()) { KillTimer(w, 5); ReadSession(); Refresh(); AutoReport();
+        else if (wp == 5) { if (!LaunchRunning()) { KillTimer(w, 5); ReadSession(); TryEnded(); Refresh(); AutoReport();
             /* The game crashed while the launcher was open: say so at once and offer the report (1.3.5 hotfix). */
             wchar_t ask[4096]; CrashText(ask, 4096);
             if (g_sess.exitKnown && g_sess.exitCode && Say(w, ask,
@@ -3725,6 +3781,12 @@ static const char *TourPage(int i, int *over)
     case 43: g_setTab = LTAB_ADVANCED; LaunchAutoReportTest(g_tourAuto = 1); return "settings-advanced-reports-on";
     case 44: g_setTab = LTAB_ADVANCED; LaunchAutoReportTest(g_tourAuto = 2); return "settings-advanced-reports-off";
     case 45: g_setTab = LTAB_GAME; g_editName = 1; g_nameNo = 1; wcscpy(g_nameBuf, L"WWWWWWWWWWWWWWWW"); return "settings-game-name-full";   /* the widest name, and one letter more was typed */
+    case 46: g_setTab = LTAB_ADVANCED; LaunchAutoReportTest(g_tourAuto = 1); LaunchTriesSet(0); return "settings-advanced-tries-off";
+    case 47: g_page = PAGE_PLAY; TourCrash("", LRISK_MT, 0xC0000005); g_sess.tryOff = 1; return "home-crash-try";
+    case 48: g_page = PAGE_PLAY; TourCrash("fork-draws: the second drawing thread does not come back (x)\n--- Error ---\nx\n", LRISK_MT, 5); g_sess.tryOff = 1; return "home-crash-try-cause";
+    case 49: g_page = PAGE_PLAY; g_s.game = G_NONE; g_sess.tryOff = 1; return "home-try-end-not-seen";
+    case 50: g_page = PAGE_PLAY; g_s.game = G_NONE; g_sess.upMode = LUP_KEPT; g_sess.tryLook = 1; return "home-try-picture";
+    case 51: g_page = PAGE_PLAY; g_s.game = G_NONE; g_sess.upMode = LUP_KEPT; g_sess.tryLook = 2; return "home-try-picture-wrong";
     }
     TourStart();
     return NULL;
@@ -4010,6 +4072,78 @@ static int ReportScreenTest(void)
     return bad;
 }
 
+/* Speed-ups in testing: 9280 = the row in Settings is there when it must not be, does something else than it says, or can be pressed without the
+   reports; 9282 = "The picture looked wrong" is there when it must not be, moves or covers something of the page, or does not lock; 9281 = after a bad end a setting of the player's comes before the speed-up, or a launcher that only looks (--readonly, --demo, --script)
+   decides something about it. */
+static int SeenAt(const wchar_t *what) { for (int i = 0; i < g_nseen; i++) if (g_seen[i].text && wcsstr(g_seen[i].text, what)) return i; return -1; }
+static int TryRowPress(void)                                             /* presses the row; returns how many there are */
+{
+    int rows = 0, at = 0;
+    TourDraw(S(1120));
+    for (int i = 0; i < g_nhot; i++) if (g_hot[i].kind == H_TRIES) { rows++; at = i; }
+    if (rows) Proc(NULL, WM_LBUTTONDOWN, 0, MAKELPARAM(g_hot[at].r.left + S(20), (g_hot[at].r.top + g_hot[at].r.bottom) / 2));
+    return rows;
+}
+static int TryScreenTest(void)
+{
+    static const wchar_t NAME[] = L"Try speed-ups by itself", WHY[] = L"Only while the launcher sends reports", TESTED[] = L"a speed-up that we are still testing was on";
+    static wchar_t text[4096]; int over = 0;
+    for (int what = 4; what <= 5; what++) { TourPage(23, &over); LaunchAutoReportTest(g_tourAuto = what); if (TryRowPress() || SeenAt(NAME) >= 0) return 9280; }      /* a release, and no form */
+    TourPage(43, &over); g_demo = 0;
+    if (!LaunchTriesOn() || TryRowPress() != 1 || LaunchTriesOn() || SeenAt(NAME) < SeenAt(L"Send reports by itself") || SeenAt(WHY) >= 0) return 9280;      /* on by default; under the reports; off */
+    if (TryRowPress() != 1 || !LaunchTriesOn() || !LaunchAutoReportOn() || g_ask) return 9280;          /* on again; the reports as they were, and no question */
+    g_ro = 1; if (TryRowPress() != 1 || !LaunchTriesOn()) return 9280; g_ro = 0;
+    LaunchTriesSet(0); LaunchAutoReportSet(0); LaunchAutoReportSet(1); if (LaunchTriesOn()) return 9280;      /* a no of its own stays one */
+    TourPage(44, &over); g_demo = 0; if (TryRowPress() || SeenAt(NAME) < 0 || SeenAt(WHY) < 0) return 9280;   /* no reports: grey, with the reason */
+
+    TourPage(47, &over); TourDraw(S(1120)); if (SeenAt(TESTED) < 0 || SeenAt(L"Multi-thread rendering off") >= 0 || SeenAt(L"Your last game crashed (code 0xC0000005)") < 0) return 9281;
+    TourPage(48, &over); TourDraw(S(1120)); if (SeenAt(TESTED) < 0 || SeenAt(L"Multi-thread rendering got stuck") < SeenAt(TESTED)) return 9281;
+    CrashText(text, 4096); { const wchar_t *a = wcsstr(text, TESTED), *b = wcsstr(text, L"Multi-thread"); if (!a || !b || b < a) return 9281; }
+    TourPage(49, &over); TourDraw(S(1120)); if (SeenAt(TESTED) < 0 || SeenAt(L"code 0x") >= 0) return 9281;
+    TourPage(12, &over); TourDraw(S(1120)); if (SeenAt(TESTED) >= 0) return 9281;
+
+    for (int k = 0; k < 5; k++) {                                        /* a start of the launcher after such a game crashed: with the yes, --readonly, --demo, --script, and while a game runs */
+        TourPage(42, &over); LaunchAutoReportTest(g_tourAuto = 6); g_ask = 0; lstrcpynW(g_sess.logFile, L"test", MAX_PATH); g_sess.exitKnown = 1; g_sess.exitCode = 5;
+        const int script = g_scriptMode;
+        g_demo = k == 2; g_ro = k == 1; g_scriptMode = k == 3;
+        AutoStart(k == 4); const int start = g_sess.tryOff; TryEnded();                                   /* (the second one: as when a game ends while the launcher is open) */
+        g_demo = 1; g_ro = 0; g_scriptMode = script;
+        if (start != (k == 0 || k == 4) || g_sess.tryOff != start) return 9281;
+    }
+
+    /* the line about the picture: the page has everything where it was, in English and in a longer language, and the line is on nothing */
+    static Seen was[600]; static wchar_t texts[600][400];
+    for (int l = 0; l < 2; l++) for (int with = 1; with < 3; with++) {
+        int n = 0, bad = 0;
+        UiLangSet(l ? UILANG_TEST : UILANG_EN); MakeFonts();
+        TourPage(49 + with, &over); g_sess.tryLook = 0; TourDraw(S(960));
+        for (int i = 0; i < g_nseen && n < 600; i++, n++) { was[n] = g_seen[i]; lstrcpynW(texts[n], g_seen[i].text ? g_seen[i].text : L"", 400); }
+        const int high = g_contentH;
+        TourPage(49 + with, &over); TourDraw(S(960));
+        bad = g_contentH != high || g_nseen != n + (with == 1 ? 3 : 1);      /* the line; the button and its text */
+        for (int i = 0, k = 0; i < g_nseen && !bad; i++) {
+            RECT r;
+            if (k < n && EqualRect(&g_seen[i].r, &was[k].r) && !wcsncmp(g_seen[i].text ? g_seen[i].text : L"", texts[k], 399)) { k++; continue; }
+            if (g_seen[i].cut) bad = 1;
+            for (int q = 0; q < n; q++) bad |= IntersectRect(&r, &g_seen[i].r, &was[q].r) != 0;
+        }
+        UiLangSet(UILANG_EN); MakeFonts();
+        if (bad) return 9282;
+    }
+    for (int k = 0; k < 4; k++) {                                        /* pressed after a normal game; --readonly; the game crashed; a game runs */
+        TourPage(50, &over); LaunchAutoReportTest(g_tourAuto = 6); lstrcpynW(g_sess.logFile, L"test", MAX_PATH); g_sess.exitKnown = 1; g_sess.exitCode = k == 2 ? 5 : 0; g_sess.tryLook = 0;
+        g_demo = 0; TryEnded(); if (g_sess.tryLook != (k != 2)) return 9282;
+        g_demo = 1; g_ro = k == 1; g_s.game = k == 3 ? G_CONNECTED : G_NONE; TourDraw(S(960)); g_demo = 0;
+        int hot = -1; for (int i = 0; i < g_nhot; i++) if (g_hot[i].kind == H_LOOK) hot = i;
+        if ((hot >= 0) != (k == 0) || (SeenAt(L"The picture looked wrong") >= 0) != (k < 2)) return 9282;
+        if (hot >= 0) Proc(NULL, WM_LBUTTONDOWN, 0, MAKELPARAM((g_hot[hot].r.left + g_hot[hot].r.right) / 2, (g_hot[hot].r.top + g_hot[hot].r.bottom) / 2));
+        g_ro = 0; LaunchTryEnded(&g_sess); if (g_sess.tryLook != (k == 0 ? 2 : k == 2 ? 0 : 1)) return 9282;      /* as it is stored */
+        g_demo = 1;
+    }
+    TourStart();
+    return 0;
+}
+
 /* 9230: Korean lines end between words, a word that is too wide ends with "...", and what is measured is what is drawn. */
 static int KoreanLinesTest(void)
 {
@@ -4171,7 +4305,8 @@ static int NameScreenTest(void)
    do not arrive on screen as they are in its file, 9222 = the name of a move is put together wrongly, 9223 = English is not
    the English of the source, 9216 to 9219, 9224 to 9227 = the report (ReportScreenTest), 9228 = WriteUtf8 loses
    text, 9229 = "Auto for my PC" lists other changes than in English, 9230 = Korean
-   lines end in the middle of a word, 9231 to 9234 = the question about reports (AskScreenTest), 9236 to 9238 = the player's name (NameScreenTest). */
+   lines end in the middle of a word, 9231 to 9234 = the question about reports (AskScreenTest), 9236 to 9238 = the player's name (NameScreenTest),
+   9280 to 9282 = the speed-ups in testing (TryScreenTest). */
 static int UiLangScreenTest(void)
 {
     wchar_t path[MAX_PATH], name[160];
@@ -4219,6 +4354,7 @@ static int UiLangScreenTest(void)
     if (!bad) bad = KoreanLinesTest();
     if (!bad) bad = AskScreenTest();
     if (!bad) bad = NameScreenTest();
+    if (!bad) bad = TryScreenTest();
     if (!bad) bad = ReportScreenTest();
     /* a long text arrives whole in a file (Korean: three bytes a letter) */
     if (!bad) {

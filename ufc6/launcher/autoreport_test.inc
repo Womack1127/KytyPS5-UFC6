@@ -460,19 +460,20 @@ static int AtSending(const wchar_t *root, const wchar_t *logPath)
     j->ran = 120; NEED(AutoSend(j) == 1 && g_atPost.calls == 3 && AtSkipped(4));      /* the one that did not arrive, one too many, two short ones */
     NEED(AutoSend(j) == 1 && AtSkipped(0));
 
-    /* after a crash or an error: three a day, each cause once, however short the game was */
+    /* after a crash or an error: two a day, each cause once, however short the game was */
     j->ran = 5; j->s.exitCode = 0xC0000005u; NEED(AutoSend(j) == 1 && g_atPost.calls == 5);
     NEED(AutoSend(j) == -1 && g_atPost.calls == 5);                      /* the same again */
     static const char *const WHY[] = { "x\n--- Fatal Error ---\nread of 0x00007ffb1a2b3c4d failed\n", "x\n--- Fatal Error ---\nread of 0x00007ffb1a2b9999 failed\n", "x\nLast words (round 125): thread 5\n", "x\n--- Error ---\n\nother\n" };
-    static const int GOES[] = { 1, -1, 1, -1 };
-    for (int i = 0; i < 4; i++) {                                        /* the second is the first one with another address, the fourth is one too many */
-        t.n = 0; BufAdd(&t, WHY[i], strlen(WHY[i])); WriteBuf(fine, &t);
+    static const int GOES[] = { 1, -1, -1, 1, 1 };
+    for (int i = 0; i < 5; i++) {                                        /* the second is the first one with another address, the third is one too many; it goes the next day */
+        if (i == 3) NEWDAY();
+        const char *const why = WHY[i < 3 ? i : i - 1]; t.n = 0; BufAdd(&t, why, strlen(why)); WriteBuf(fine, &t);
         j->s.exitCode = 1; NEED(AutoSend(j) == GOES[i]);
     }
-    NEED(g_atPost.calls == 7);
+    NEED(g_atPost.calls == 8); g_atPost.calls = 7;
     /* without network: the try counts for the day, but the crash is not done with: it goes out the next time, once */
     NEWDAY(); g_atPost.answer = 0; NEED(AutoSend(j) == 0); g_atPost.answer = 200; NEED(AutoSend(j) == 1 && AutoSend(j) == -1 && g_atPost.calls == 9);
-    NEWDAY(); g_atPost.answer = 0; for (int i = 0; i < 3; i++) NEED(AutoSend(j) == 0); NEED(AutoSend(j) == -1 && g_atPost.calls == 12); g_atPost.answer = 200; NEED(AutoSend(j) == -1 && g_atPost.calls == 12);
+    NEWDAY(); g_atPost.answer = 0; for (int i = 0; i < 2; i++) NEED(AutoSend(j) == 0); NEED(AutoSend(j) == -1 && g_atPost.calls == 11); g_atPost.answer = 200; NEED(AutoSend(j) == -1 && g_atPost.calls == 11);
     g_atPost.calls = 7; RegWriteDword(L"launch.report_skipped", 1);
     NEWDAY(); j->s.exitKnown = 0; NEED(AutoSend(j) == 1 && AtSkipped(1) && g_atPost.calls == 8);      /* nobody saw it end: the log says that it was an error */
     NEED(RegReadDword(L"launch.report_crashes", &d) && d == 1 && RegReadDword(L"launch.report_count", &d) && d == 0);

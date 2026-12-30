@@ -159,6 +159,8 @@ typedef struct {
     unsigned ran;                    /* LRISK_ bits: what that run really used. Without LRISK_SAVED: not known */
     int hint;                        /* LHINT_: which advice fits the crash (LaunchCrashAdvice) */
     int upMode;                      /* LUP_: whether that run had DLSS or FSR without PS5 Pro mode */
+    int tryOff;                      /* 1 = that game ran with a speed-up in testing, ended badly, and it is off on this PC now (tries.inc) */
+    int tryLook;                     /* 1 = it ran with one, ended normally, and the player can say that the picture was wrong; 2 = he did, and it is off now */
     int selfExit;                    /* 1 = the game's own code ended the game ("return from main"), no crash and no quit */
 } LaunchSession;
 
@@ -362,6 +364,12 @@ void LaunchAutoReport(const int *v, const LaunchConfig *cfg, const wchar_t *extr
 int  LaunchAutoReportState(wchar_t *when, int n);            /* the last one: 1 = sent, 0 = could not be sent, -1 = there was none; when = "2026-12-30 14:02" */
 int  LaunchAutoReportCopy(const LaunchConfig *cfg, int open);   /* the copy of the last one: 0 = there is none; open = 1 shows it */
 int  LaunchAutoReportStarted(void);  /* how many LaunchAutoReport has started: for the self-test */
+/* A test version switches a speed-up of the engine on in some games by itself, only while it may send reports; they say in which (tries.inc). */
+int  LaunchTriesOn(void);            /* the row in Settings: on until the player switches it off */
+void LaunchTriesSet(int on);
+void LaunchTriesAllow(int yes);      /* before LaunchStart: 0 = never in this start (as it is until somebody says 1) */
+void LaunchTryEnded(LaunchSession *s);   /* the last game has ended, or a launcher starts: what that game says of the speed-up is remembered; sets s->tryOff and s->tryLook */
+void LaunchTryLooked(LaunchSession *s);  /* tryLook was 1: the picture looked wrong, that speed-up is off from now on */
 int  LaunchSendTest(void);           /* --send-test: 0 = the form took a test report */
 void LaunchAutoReportTest(int what); /* self-test and pictures of the pages: as if a form was filled in, with settings of its own; sends nothing. 0 = back to normal */
 void LaunchFormatSummary(const int *v, wchar_t *out, int n);

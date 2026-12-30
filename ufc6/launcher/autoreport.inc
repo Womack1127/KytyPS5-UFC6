@@ -12,9 +12,10 @@
 #endif
 #include "logwords.inc"      /* LOG_WORDS: the engine's own words (logwords.py) */
 
-enum { NAUTO = 6, AUTOFORMAT = 1, AUTOMAX = 30000, AUTOMIN = 120, AUTOFINE = 2, AUTOBAD = 3 };
+enum { NAUTO = 6, AUTOFORMAT = 1, AUTOMAX = 30000, AUTOMIN = 120, AUTOFINE = 3, AUTOPLAIN = 2, AUTOBAD = 2 };
 /* AUTOFORMAT: one more when a report sends more than before: every player is asked again then. AUTOMIN: seconds a game has to run for a report
-   when nothing went wrong, AUTOFINE: how many of these a day, AUTOBAD: how many a day after a crash or an error */
+   when nothing went wrong, AUTOFINE: how many of these a day, but only one for each arm of tries.inc, and AUTOPLAIN for games without one,
+   AUTOBAD: how many a day after a crash or an error. Together they are the "at most five a day" that the player reads (ui.cpp) */
 static const int AUTO_MOST[2][NAUTO] = {                                 /* characters in a field, counted as Windows and Google's sheets do (UTF-16) */
     { AUTOMAX, AUTOMAX, AUTOMAX, 12000, 8000, 8000 }, { AUTOMAX, AUTOMAX, AUTOMAX, AUTOMAX, AUTOMAX, AUTOMAX } };   /* [1]: after a crash or an error */
 static const char *const AUTO_TITLE[NAUTO] = { "Summary", "This PC", "Settings", "Measurements and longest frames", "Start of the game's log", "End of the game's log" };
@@ -53,6 +54,8 @@ int LaunchAutoReportOn(void)  { return LaunchAutoReportThere() && AutoAnswer() =
 static void AutoReportDue(const wchar_t *log) { if (LaunchAutoReportThere()) RegWriteStr(L"launch.report_due", LaunchAutoReportOn() ? log : L""); }
 
 static void AutoInstall(wchar_t id[17], int make);
+static void TrySummary(const wchar_t *log, wchar_t out[160]);            /* tries.inc */
+static int TrySlot(const wchar_t *log);
 void LaunchAutoReportSet(int on)
 {
     wchar_t id[17], log[MAX_PATH];
@@ -730,6 +733,8 @@ typedef struct {
     wchar_t extra[2048], lang[16], id[17];
     double ran;                                                          /* seconds, below 0 = not known */
     DWORD skipped;                                                       /* games without a report since the last one that arrived */
+    wchar_t tries[160];                                                  /* TrySummary (tries.inc) */
+    int slot;                                                            /* TrySlot: 0 = a game without a speed-up in testing */
     int now;                                                             /* 1 = v is not of that start: another launcher started the game */
     HWND tell; UINT msg;
 } AutoJob;
@@ -766,7 +771,7 @@ static void AutoFill(AutoReport *r, const AutoJob *j, const Buf *log)
     ReportGame(&j->cfg, game);
     if (j->ran >= 0) { _snwprintf(ran, 32, L"%.0f s", j->ran); ran[31] = 0; }
     if (j->s.exitKnown) { _snwprintf(code, 32, L"0x%08lX", j->s.exitCode); code[31] = 0; }
-    BufF(&r->f[0], L"format=%d | launcher=%s | game=%s | ran=%s | exit=%s | install=%s | language=%s | skipped=%lu", AUTOFORMAT, g_ownVer, game, ran, code, j->id, j->lang, j->skipped);
+    BufF(&r->f[0], L"format=%d | launcher=%s | game=%s | ran=%s | exit=%s | install=%s | language=%s | %s | skipped=%lu", AUTOFORMAT, g_ownVer, game, ran, code, j->id, j->lang, j->tries[0] ? j->tries : L"try=none | try-n=0", j->skipped);
 
     ReportPc(&r->f[1], j->v, &j->cfg, cpu, winv, gpu);
 
@@ -1068,16 +1073,23 @@ static int AutoFatal(const Buf *log, DWORD code, wchar_t key[17])
 
 static const char *g_autoPlant;                                          /* the self-test: something the sweep did not see, which the check behind it has to stop */
 
-/* What went out today. Tries count: a report without an answer may have arrived. */
-typedef struct { DWORD day, fine, bad; wchar_t seen[17 * AUTOBAD + 1]; } AutoToday;
+/* What went out today. Tries count: a report without an answer may have arrived. arms: bit TrySlot = one about such a game was among the fine ones. */
+typedef struct { DWORD day, fine, bad, arms; wchar_t seen[17 * AUTOBAD + 1]; } AutoToday;
 static void AutoTodayRead(AutoToday *t)
 {
     DWORD was = 0;
     if (!RegReadDword(L"launch.report_day", &was) || was != t->day) return;
-    RegReadDword(L"launch.report_count", &t->fine); RegReadDword(L"launch.report_crashes", &t->bad);
+    RegReadDword(L"launch.report_count", &t->fine); RegReadDword(L"launch.report_crashes", &t->bad); RegReadDword(L"launch.report_arms", &t->arms);
     if (!RegReadStr(L"launch.report_seen", t->seen, 17 * AUTOBAD + 1)) t->seen[0] = 0;
 }
 
+/* Whether today has no room for one more after a normal end. */
+static int AutoFull(const AutoToday *t, int slot)
+{
+    DWORD plain = t->fine;
+    for (DWORD a = t->arms; a; a &= a - 1) if (plain) plain--;           /* what is left: those without an arm */
+    return t->fine >= AUTOFINE || (slot ? (t->arms >> slot & 1) != 0 : plain >= AUTOPLAIN);
+}
 /* One report, from the log to the answer. 1 = sent, 0 = could not be sent, -1 = not tried (switched off, or enough today). */
 static int AutoSend(AutoJob *j)
 {
@@ -1086,7 +1098,7 @@ static int AutoSend(AutoJob *j)
     AutoNow(now, &today.day); AutoTodayRead(&today);
     ReadTrimmed(j->s.logFile, &log, 2u << 20, 20u << 20);
     const int bad = AutoFatal(&log, j->s.exitKnown ? j->s.exitCode : 0, key) || (j->s.exitKnown && j->s.exitCode);
-    const int left = bad ? today.bad >= AUTOBAD || wcsstr(today.seen, key) != NULL : today.fine >= AUTOFINE || j->ran < AUTOMIN;
+    const int left = bad ? today.bad >= AUTOBAD || wcsstr(today.seen, key) != NULL : AutoFull(&today, j->slot) || j->ran < AUTOMIN;
     if (!RegReadDword(L"launch.report_skipped", &j->skipped)) j->skipped = 0;
     if (RegReadStr(L"launch.report_due", due, MAX_PATH) && !wcscmp(due, j->s.logFile)) RegWriteStr(L"launch.report_due", L"");   /* one try */
     RegWriteDword(L"launch.report_skipped", j->skipped + 1);             /* until the answer is there */
@@ -1102,8 +1114,8 @@ static int AutoSend(AutoJob *j)
     const int clean = !AutoLeaks(&body, g_autoForm, &names) && AutoCopy(&j->cfg, &body, g_autoForm);   /* the copy comes first: no copy, no report */
     SweepFree(&names);
     if (!LaunchAutoReportOn()) { free(body.p); return -1; }              /* switched off in the meantime */
-    if (bad) today.bad++; else today.fine++;
-    RegWriteDword(L"launch.report_day", today.day); RegWriteDword(L"launch.report_count", today.fine); RegWriteDword(L"launch.report_crashes", today.bad); RegWriteStr(L"launch.report_seen", today.seen);
+    if (bad) today.bad++; else { today.fine++; if (j->slot) today.arms |= 1u << j->slot; }
+    RegWriteDword(L"launch.report_day", today.day); RegWriteDword(L"launch.report_count", today.fine); RegWriteDword(L"launch.report_crashes", today.bad); RegWriteDword(L"launch.report_arms", today.arms); RegWriteStr(L"launch.report_seen", today.seen);
     RegWriteStr(L"launch.report_time", now); RegWriteDword(L"launch.report_sent", 0);   /* until the answer is there (the launcher may be closed before) */
     if (clean) status = g_autoPost(&body, g_autoForm);
     free(body.p);
@@ -1128,15 +1140,18 @@ static DWORD WINAPI AutoWork(void *arg)
 }
 
 /* The seconds a game ran: from its process, or, when it ended without the launcher, from the log's first and last writing. */
-static double AutoRan(const LaunchSession *s)
+static const double *g_autoRan;                                          /* the self-test: how long its made-up games ran */
+static double AutoRanOf(HANDLE game, const wchar_t *log)
 {
+    if (g_autoRan) return *g_autoRan;
     FILETIME a, e, k, u; WIN32_FILE_ATTRIBUTE_DATA fa; ULARGE_INTEGER x, y;
-    if (g_game && GetProcessTimes(g_game, &a, &e, &k, &u)) { }
-    else if (GetFileAttributesExW(s->logFile, GetFileExInfoStandard, &fa)) { a = fa.ftCreationTime; e = fa.ftLastWriteTime; }
+    if (game && GetProcessTimes(game, &a, &e, &k, &u)) { }
+    else if (GetFileAttributesExW(log, GetFileExInfoStandard, &fa)) { a = fa.ftCreationTime; e = fa.ftLastWriteTime; }
     else return -1;
     x.LowPart = a.dwLowDateTime; x.HighPart = a.dwHighDateTime; y.LowPart = e.dwLowDateTime; y.HighPart = e.dwHighDateTime;
     return y.QuadPart > x.QuadPart ? (double)(y.QuadPart - x.QuadPart) / 1e7 : -1;
 }
+static double AutoRan(const LaunchSession *s) { return AutoRanOf(g_game, s->logFile); }
 
 static int g_autoStarted, g_autoDry;                                     /* the self-test counts what would go out, and dry = 1 leaves it at that */
 int LaunchAutoReportStarted(void) { return g_autoStarted; }
@@ -1151,7 +1166,7 @@ void LaunchAutoReport(const int *v, const LaunchConfig *cfg, const wchar_t *extr
     memcpy(j->v, g_game ? g_playV : v, sizeof j->v); j->cfg = *cfg; j->s = *s;   /* the settings of that start, when this launcher made it; else those of now */
     j->now = !g_game;
     lstrcpynW(j->extra, extra, 2048); lstrcpynW(j->lang, UiLangCode(UiLangGet()), 16);
-    AutoInstall(j->id, 1);
+    AutoInstall(j->id, 1); TrySummary(s->logFile, j->tries); j->slot = TrySlot(s->logFile);
     j->ran = AutoRan(s); j->tell = tell; j->msg = msg;
     HANDLE th = CreateThread(NULL, 0, AutoWork, j, 0, NULL);
     if (th) CloseHandle(th); else free(j);
@@ -1208,7 +1223,7 @@ void LaunchAutoReportTest(int what)
     g_ownVer = !what ? BRAND_VERSION : what == 4 ? L"v1.4" : L"v1.4-test1";
     g_testKey = 1; RegDeleteKeyW(HKEY_CURRENT_USER, Key()); g_testKey = what != 0;
     g_autoDry = what >= 6; g_autoFake = NULL;
-    if (what >= 6) { if (what == 6) LaunchAutoReportSet(1); RegWriteStr(L"launch.report_due", L"test"); }
+    if (what >= 6) { if (what == 6) LaunchAutoReportSet(1); RegWriteStr(L"launch.report_due", L"test"); RegWriteStr(L"launch.try_game", L"0|1|1|v1.4-test1|test"); }   /* and it had the arm "desc" (tries.inc) */
     if (what != 1 && what != 2) return;
     LaunchAutoReportSet(what == 1); RegWriteStr(L"launch.report_time", L"2026-12-06 14:02"); RegWriteDword(L"launch.report_sent", what == 1);
 }

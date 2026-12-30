@@ -263,7 +263,7 @@ to: Efeito no FPS: muito alto
 # at: Settings > Graphics > Crowd, a choice (button; 3 share the row)
 # at: Settings, a row
 # at: Settings > Advanced, the row about reports (test versions)
-# at: Values in the "Auto for my PC" message
+# at: Settings > Advanced, the row about speed-ups in testing (test versions)
 # note: A switch is on. Stands beside the switch and in rows of choices: one word, up to about 11 letters
 en: On
 to: Ligado
@@ -599,6 +599,22 @@ to: Uma ou mais pastas necessárias precisam de atenção antes de iniciar.
 # at: Home page
 en: Ready to launch with tuned engine switches and active patches.
 to: Pronto para iniciar, com as opções do emulador ajustadas e os patches ativos.
+
+# at: Home page
+# note: Small line in the banner of the Home page after a normal game, left of the button "The picture looked wrong". Short: it has about half of the banner
+en: Your last game ran with a speed-up that we are still testing.
+to:
+
+# at: Home page
+# at: After a crash: what to try next
+# note: On the Home page and in the message after a crash, alone or beside the cause; also when the player said that the picture was wrong. So it must fit both: no "crash". The player did not switch the speed-up on himself: no blame. About 170 letters, two lines
+en: Something went wrong in your last game, and a speed-up that we are still testing was on in it. The speed-up is off on this PC now: play again before you change a setting.
+to:
+
+# at: Home page
+# note: Button behind that line, up to about 25 letters. The player says that things were drawn wrongly, not that he did not like it
+en: The picture looked wrong
+to:
 
 # at: Home page, big button
 # note: Big button: choose the folder of the game. About 14 letters
@@ -939,11 +955,24 @@ to: Último relatório: enviado em %s
 en: Last report: could not be sent (%s)
 to: Último relatório: não foi possível enviar (%s)
 
+# at: Settings > Advanced, the row about speed-ups in testing (test versions)
+# note: Name of a setting. The launcher tries them, not the player: "by itself" as in "Send reports by itself"
+en: Try speed-ups by itself
+to:
+
+# at: Settings > Advanced, the row about speed-ups in testing (test versions)
+# note: Help text of that setting. It must stay true: not in every game, still being tested, the report names it, a crash switches it off on this PC. "Version" = of this launcher and engine
+en: In some games, this test version switches on a speed-up that we are still testing, and the report says which one. The first games with it can stutter or run slower. If such a game crashes, that speed-up stays off on this PC until the next version.
+to:
+
+# at: Settings > Advanced, the row about speed-ups in testing (test versions)
+# note: Help text of that setting in place of the other one, when "Send reports by itself" is off: why the switch is grey
+en: Only while the launcher sends reports by itself: without them nobody sees what a speed-up does.
+to:
+
 # at: Question of a test version (first start, or the row in Settings): may it send reports? The whole text
-# note: The player decides by this text, so every sentence has to say exactly what the English says: nothing more, nothing less, no new promise
-# note: Keep the empty lines and the lines that start with "  - ". "Settings > Advanced" = the words of the sidebar and the tab in your language
-en: This is a test version. After a game it can send us a report by itself (at most five a day), so that we see what to fix. May it?\n\nWhat is sent, as text:\n  - the parts of your PC: CPU, graphics card and driver, memory, Windows version, screen\n  - the launcher's version, language and settings, and the cheats that are on\n  - the game's version, how long it ran and how it ended\n  - the start and the end of the game's log, and its speed measurements\n  - a random number, so that we can tell which reports come from the same launcher, and how many reports were left out\n\nBefore that, the launcher takes out your Windows user name, your PC's name, your player name and all folder paths. Nothing else from your PC is sent: no saves, no pictures, no other files.\n\nThe reports go to a Google form that belongs to this project, and the project's developers read them. As with any website, Google's servers see the internet address of your PC. We do not get it. Google also stores the time of each report.\n\nIf the launcher was closed when the game ended, the report goes out at the launcher's next start.\n\nYou can switch this off at any time under Settings > Advanced. There you can also read the last report that was sent.
-to: Esta é uma versão de teste. Depois de um jogo, ela pode nos enviar um relatório automaticamente (no máximo cinco por dia), para vermos o que corrigir. Ela pode?\n\nO que é enviado, como texto:\n  - as peças do seu PC: CPU, placa de vídeo e driver, memória, versão do Windows, tela\n  - a versão, o idioma e as configurações do launcher, e as trapaças ativadas\n  - a versão do jogo, por quanto tempo ele rodou e como terminou\n  - o começo e o fim do log do jogo, e as medições de velocidade dele\n  - um número aleatório, para sabermos quais relatórios vêm do mesmo launcher, e a quantidade de relatórios que não foram enviados\n\nAntes disso, o launcher remove seu nome de usuário do Windows, o nome do seu PC, seu nome de jogador e todos os caminhos de pastas. Nada mais do seu PC é enviado: nem jogos salvos, nem imagens, nem outros arquivos.\n\nOs relatórios vão para um formulário do Google que pertence a este projeto, e os desenvolvedores do projeto os leem. Como em qualquer site, os servidores do Google veem o endereço de internet do seu PC. Nós não o recebemos. O Google também guarda o horário de cada relatório.\n\nSe o launcher estava fechado quando o jogo terminou, o relatório é enviado na próxima vez que o launcher for aberto.\n\nVocê pode desativar isto quando quiser em Configurações > Avançado. Lá você também pode ler o último relatório enviado.
+en: This is a test version. After a game it can send us a report by itself (at most five a day), so that we see what to fix. May it?\n\nWhat is sent, as text:\n  - the parts of your PC: CPU, graphics card and driver, memory, Windows version, screen\n  - the launcher's version, language and settings, and the cheats that are on\n  - the game's version, how long it ran and how it ended\n  - the start and the end of the game's log, and its speed measurements\n  - a random number, so that we can tell which reports come from the same launcher, and how many reports were left out\n\nBefore that, the launcher takes out your Windows user name, your PC's name, your player name and all folder paths. Nothing else from your PC is sent: no saves, no pictures, no other files.\n\nThe reports go to a Google form that belongs to this project, and the project's developers read them. As with any website, Google's servers see the internet address of your PC. We do not get it. Google also stores the time of each report.\n\nIf the launcher was closed when the game ended, the report goes out at the launcher's next start.\n\nIn some games this test version also switches on a speed-up that is still being tested; the report says which one, and whether it was switched off again and why. You can switch that off on its own under Settings > Advanced.\n\nYou can switch this off at any time under Settings > Advanced. There you can also read the last report that was sent.
+to:
 
 # at: Question of a test version (first start, or the row in Settings): may it send reports?
 # note: Button under that question. As plain as the other one: no praise, no "recommended"
@@ -2951,3 +2980,5 @@ to: Finalização: Imanari
 #
 #   was en: Local profile name passed to --user-name (1-16 bytes).
 #   was to: Nome do perfil local, passado para --user-name (1-16 bytes).
+#   was en: This is a test version. After a game it can send us a report by itself (at most five a day), so that we see what to fix. May it?\n\nWhat is sent, as text:\n  - the parts of your PC: CPU, graphics card and driver, memory, Windows version, screen\n  - the launcher's version, language and settings, and the cheats that are on\n  - the game's version, how long it ran and how it ended\n  - the start and the end of the game's log, and its speed measurements\n  - a random number, so that we can tell which reports come from the same launcher, and how many reports were left out\n\nBefore that, the launcher takes out your Windows user name, your PC's name, your player name and all folder paths. Nothing else from your PC is sent: no saves, no pictures, no other files.\n\nThe reports go to a Google form that belongs to this project, and the project's developers read them. As with any website, Google's servers see the internet address of your PC. We do not get it. Google also stores the time of each report.\n\nIf the launcher was closed when the game ended, the report goes out at the launcher's next start.\n\nYou can switch this off at any time under Settings > Advanced. There you can also read the last report that was sent.
+#   was to: Esta é uma versão de teste. Depois de um jogo, ela pode nos enviar um relatório automaticamente (no máximo cinco por dia), para vermos o que corrigir. Ela pode?\n\nO que é enviado, como texto:\n  - as peças do seu PC: CPU, placa de vídeo e driver, memória, versão do Windows, tela\n  - a versão, o idioma e as configurações do launcher, e as trapaças ativadas\n  - a versão do jogo, por quanto tempo ele rodou e como terminou\n  - o começo e o fim do log do jogo, e as medições de velocidade dele\n  - um número aleatório, para sabermos quais relatórios vêm do mesmo launcher, e a quantidade de relatórios que não foram enviados\n\nAntes disso, o launcher remove seu nome de usuário do Windows, o nome do seu PC, seu nome de jogador e todos os caminhos de pastas. Nada mais do seu PC é enviado: nem jogos salvos, nem imagens, nem outros arquivos.\n\nOs relatórios vão para um formulário do Google que pertence a este projeto, e os desenvolvedores do projeto os leem. Como em qualquer site, os servidores do Google veem o endereço de internet do seu PC. Nós não o recebemos. O Google também guarda o horário de cada relatório.\n\nSe o launcher estava fechado quando o jogo terminou, o relatório é enviado na próxima vez que o launcher for aberto.\n\nVocê pode desativar isto quando quiser em Configurações > Avançado. Lá você também pode ler o último relatório enviado.
