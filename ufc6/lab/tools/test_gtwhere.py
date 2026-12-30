@@ -22,8 +22,8 @@ def cache(total="41.2", targets="5.0", textures="9.1", views="0.9", buffers="17.
             f"buf={buf} vtx=3120 tex=5210/4822 rt=2301/1650 pso={pso}\n")
 
 
-def buffers(all="17.4", rng="0.4", miss="0.8", make="0.1", slow="3.4", written="2.0", vi="0.6", reasons="map=610 dead=2.0 back=40 new=178 void=0.0"):
-    return (f"gt-buffers: all={all} range={rng} miss={miss} make={make} slow={slow} written={written} vi={vi} | {reasons} maps=1.2 slows=790 vis=75 made=0.3/0.1 "
+def buffers(all="17.4", rng="0.4", miss="0.8", make="0.1", slow="3.4", written="2.0", vi="0.6", reasons="map=610 dead=2.0 back=40 both=30 new=178 void=0.0"):
+    return (f"gt-buffers: all={all} range={rng} miss={miss} make={make} slow={slow} written={written} vi={vi} | {reasons} maps=36 slows=790 vis=75 made=0.3/0.1 "
             "gone=0.2 newKiB=120\n")
 
 
@@ -154,12 +154,14 @@ class Lines(unittest.TestCase):
         """All five lines of test version 7."""
         p = one("[12:00] " + where() + "[12:00] " + cache() + "[12:00] " + buffers() + "[12:00] " + draw() + stops())
         self.assertEqual((p["lines"], p["split_lines"], p["buffer_lines"], p["draw_lines"], p["stop_lines"], p["broken"]), (1, 1, 1, 1, 1, 0))
-        self.assertEqual([p[n] for n in g.BUFFER_FIELDS], [0.4, 0.8, 0.1, 3.4, 2.0, 0.6, 610, 2, 40, 178, 0, 1.2, 790, 75, 0.3, 0.1, 0.2, 120])
+        self.assertEqual([p[n] for n in g.BUFFER_FIELDS], [0.4, 0.8, 0.1, 3.4, 2.0, 0.6, 610, 2, 40, 30, 178, 0, 36, 790, 75, 0.3, 0.1, 0.2, 120])
         self.assertEqual([p[n] for n in g.DRAW_FIELDS], [5.1, 3.0, 12, 130, 4, 10, 8, 0.1, 2, 0, 166, 120, 3])
         self.assertAlmostEqual(p["b_rest"], 17.4 - 7.3)
         self.assertAlmostEqual(p["stops"], 212.0)
         text = g.report(["a"], [p])
         self.assertRegex(text, r"\n    misses: pushed out, back +40\.0\n")
+        self.assertRegex(text, r"\n    misses: both of these +30\.0\n")
+        self.assertRegex(text, r"\n    map changes seen, in 30 s +36\.0\n")
         self.assertRegex(text, r"\n    of them in the last 8 +120\.0\n")
         for _, key, _ in g.ROWS:
             self.assertIn(key, p)

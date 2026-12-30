@@ -465,7 +465,7 @@ private:
 [[nodiscard]] constexpr GtWhere::Kind WaitPlace(Kind kind) noexcept {
 	return kind == Kind::GpuThreadIdle || kind == Kind::BlockedPoll ? GtWhere::Idle
 	       : kind == Kind::Lookahead                                ? GtWhere::LookUp
-	       : kind == Kind::Submit                                   ? GtWhere::Commands
+	       : kind == Kind::Submit                                   ? GtWhere::Record
 	                                                                : GtWhere::Card;
 }
 

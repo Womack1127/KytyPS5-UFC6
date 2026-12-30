@@ -41,13 +41,17 @@
 //   pso=a/b   draws that got their pipeline: a in all, b of them by the short key in front of the look-up. (Not in a: a draw that is left out
 //             because its pipeline is still being built, and compute steps: one for each, disp= has them.)
 // The third line splits buffers= of the second. Numbers behind the bar: for each frame, what this thread did (draws and compute steps), one digit below 10.
-//   all=      buffers= again. What the six parts leave over: decoding, look-ups that hit, all copies, binding again what the game has written, shader data.
+//   all=      buffers= again. What the six parts leave over: decoding, look-ups that hit, all copies and the
+//             marking of pages (which card and game have written what), binding again what the game has written, shader data.
 //   range= .. vi=   its parts (below), of all looks. A "table" is the small one that answers most look-ups of a shader's buffer (16,384 places).
-//   map= dead= back= new=   shader buffers that the table did not have, by reason, each buffer once: map: the memory map has changed since it was put in.
-//             dead: its Buffer was dropped or merged. back: another buffer had pushed it out, and it would still be good. new: none of these: never seen, or too
-//             long ago. The four add up to the misses. (back= is a lower bound: see Lost.)
-//   void=     addresses that no memory is mapped at: they never get a place, so they miss each time. Not in the four.
-//   maps=     misses that saw another state of the memory map than the miss before: how often it changes, at least.
+//   map= dead= back= both= new=   shader buffers that the table did not have. Each miss is in one of them, by what would have kept its entry:
+//             map: it is still there, but the memory map has changed since: keeping entries over such a change would do. back: another buffer
+//             pushed it out, and the map has not changed since: a larger table would do. both: pushed out, and the map has changed: it would take
+//             both. dead: it is there and the map is the same, but its Buffer was dropped or merged. new: none of these: never seen, or too long ago.
+//             The five add up to the misses. back= and both= can be too low (a loss that was forgotten counts as new, see Lost) and too high: that
+//             the Buffer behind a pushed out entry was dropped meanwhile is not noticed. The same goes for map=, whose Buffer nobody asks for.
+//   void=     addresses that no memory is mapped at: they never get a place, so they miss each time. Not in the five.
+//   maps=     NOT for each frame: in these 30 seconds, how often a miss saw another state of the memory map than the miss before.
 //   slows=    binds behind slow=.   vis=   vertex and index ranges behind vi=.
 //   made=a/b  Buffers made: a inside make=, b by other work (events, textures, targets). gone= Buffers dropped, but not by one that make= has.
 //   newKiB=   the size of the Buffers made, without what the ones they took in had.
@@ -55,11 +59,12 @@
 //   record=   the first line's number again. bind= + cmds= are record= (below), of all looks.
 //   refused   indexed draws of this thread that could not take the targets of the draw before as they were, for each frame, by the first reason
 //             that applied: none= there was no draw before whose targets can be taken. regs= context registers were changed since. slots= other color
-//             slots, slice or pixel outputs. images= a picture came or went. tick= the commands before were sent to the card. gc= the caches' clean-up
-//             ran. clear= a clear of a target waits. off= KYTY_DRAW_CHAIN is off. (Draws without an index buffer never ask. rt= b has those that could.)
+//             slots, slice or pixel outputs. images= a picture came or went. tick= the commands before were sent to the card. gc= a new frame
+//             began (nearly always tick= was asked first and has it; what the caches' clean-up drops is in images=). clear= a clear of a target waits. off= KYTY_DRAW_CHAIN is off. (Draws without an index buffer never ask. rt= b has those that could.)
 //   color     color targets whose slot's own memory, the last one it had, did not serve: missed= all. last8= of these: the same registers were among
 //             the last 8 of this slot and would still give the same picture: a memory of 8 would have had it. stale= they were among the last 8, but
 //             pictures came or went there since, so no memory helps. The rest was not there. (With packets that only clear or resolve.)
+//             Depth targets are not in it, and most draws have only those: last8= alone does not say how large a memory for all targets has to be.
 // A share is its percentage of 1,000,000 / fps microseconds: buffers=15.3 at 54 fps is 2.8 ms a frame. By buf= + vtx=
 // that is an average with all uploads in it, not the price of a usual look-up.
 //
@@ -87,8 +92,10 @@ enum Kind : uint8_t {
 	BufferMiss,    // miss: the same buffer: finding its Buffer, until the table has it.
 	BufferMake,    // make: a Buffer made, with the older ones it takes in and the card's table of addresses.
 	BufferSlow,    // slow: binding a buffer for reading whose place in the table is still empty. Without copies from the game's memory.
-	BufferWritten, // written: binding a buffer that the shader writes. Without copies.
-	BufferVertex,  // vi: vertex and index ranges that their own small table did not serve. Without copies.
+	BufferWritten, // written: binding a buffer that the shader writes. Without copies, and without the marking of its pages as the card's, which
+	               //   takes a lock: both are in what the six parts leave over. So this is not the whole price of such a buffer.
+	BufferVertex,  // vi: vertex and index ranges that their own small table did not serve: not there, or there and the game has written them since
+	               //   (that is new data, not a table that is too small). Without copies.
 	Addresses, // bda: bringing over all that changed, before the first shader of a submission that reads by address.
 	Pipelines, // pipeline: its key and its look-up, for draws and for compute steps. (Building one that another thread builds is a wait.)
 	Caches,    // rest: compute steps only: whether a step clears a picture, the metadata of depth targets, ending a render pass,
@@ -98,7 +105,8 @@ enum Kind : uint8_t {
 	Record,    // record: descriptors, state and the commands themselves. Two parts, for the fourth line. This one, bind: up to the descriptors: does the
 	           //   draw read what an earlier one writes, its vertex and index bind, layouts with their barriers, descriptors, constants. For a compute
 	           //   step also the barriers in front of it, and recording steps that were postponed.
-	Commands,  //   cmds: behind that: state, the render pass, the draw or dispatch itself; sending the commands to the card.
+	Commands,  //   cmds: behind that: state, the render pass, the draw or dispatch itself. Not sending the commands to the card: that is in the part that
+	           //   asks for it, mostly events.
 	Events,    // events: flushes, labels, WRITE_DATA, waits of the game, flips, clean-up, commands of other threads.
 	Fork,      // fork: handing draws to the draw workers and taking them back (not the wait for them).
 	// Waits:
@@ -127,9 +135,9 @@ inline void Set(Kind kind) noexcept { g_place.kind.store(kind, std::memory_order
 // What the GPU thread did, for the lines behind the first. Written by that thread alone, only where a place is stored as well.
 enum Counter : uint8_t { BufferBinds, BufferHits, VertexBinds, TextureBinds, TextureHits, TargetBinds, TargetHits, PipelineLooks, PipelineHits,
                          // For the third line. Only where a small table did not serve.
-                         MissMap, MissDead, MissBack, MissNew, MissVoid, MapsSeen, SlowBinds, VertexMisses, MadeInside, MadeOutside, Gone, NewKiB,
+                         MissMap, MissDead, MissBack, MissBoth, MissNew, MissVoid, MapsSeen, SlowBinds, VertexMisses, MadeInside, MadeOutside, Gone, NewKiB,
                          // For the fourth, the same. (The first eight: in the order of TakeDrawChain's reasons 1 to 8.)
-                         RefusedNone, RefusedRegisters, RefusedSlots, RefusedImages, RefusedTick, RefusedCleanUp, RefusedClear, RefusedOff,
+                         RefusedNone, RefusedRegisters, RefusedSlots, RefusedImages, RefusedTick, RefusedFrame, RefusedClear, RefusedOff,
                          TargetMisses, TargetsRecent, TargetsStale, Counters };
 struct alignas(128) Counts {
 	std::array<std::atomic<uint64_t>, Counters> n {};
@@ -147,7 +155,7 @@ inline void Add(Counter counter, uint64_t n) noexcept {
 // twice: found here, a table of about three times the size would probably still have had it. (GPU thread only, behind a miss only.)
 class Lost final {
 public:
-	enum Why : uint32_t { Never, Pushed, Stale }; // Pushed: another buffer took its place, and it would still be good. Stale: the memory map has changed.
+	enum Why : uint32_t { Never, Pushed, Stale }; // Pushed: another buffer took its place. Stale: that, and the memory map has changed since it was put in.
 	static constexpr size_t Places = 32768;
 	void Note(uint64_t address, uint64_t size, uint64_t map) noexcept {
 		const auto key         = Key(address, size);
@@ -454,8 +462,8 @@ struct Interval {
 		for (uint32_t i = 0; i < Names.size(); i++) {
 			line += Names[i] + Share(BufferRange + i, BufferRange + i + 1u);
 		}
-		return line + " | map=" + each(MissMap) + " dead=" + each(MissDead) + " back=" + each(MissBack) + " new=" + each(MissNew) + " void=" + each(MissVoid) +
-		       " maps=" + each(MapsSeen) + " slows=" + each(SlowBinds) + " vis=" + each(VertexMisses) + " made=" + each(MadeInside) + "/" + each(MadeOutside) +
+		return line + " | map=" + each(MissMap) + " dead=" + each(MissDead) + " back=" + each(MissBack) + " both=" + each(MissBoth) + " new=" + each(MissNew) + " void=" + each(MissVoid) +
+		       " maps=" + std::to_string(counts[MapsSeen]) + " slows=" + each(SlowBinds) + " vis=" + each(VertexMisses) + " made=" + each(MadeInside) + "/" + each(MadeOutside) +
 		       " gone=" + each(Gone) + " newKiB=" + each(NewKiB) + "\n";
 	}
 	// The fourth line.

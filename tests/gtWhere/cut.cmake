@@ -261,6 +261,7 @@ in_order(builds ${renderer}/pipeline/pipelineCache.cpp "PipelineCache::ComputePi
 in_order(presenter graphics/presentation/window/swapchain.cpp "LockGuard render_lock(" "GtWhere::RenderLockTaken render_lock_taken;" "LockGuard render_lock("
 	"GtWhere::RenderLockTaken render_lock_taken;" "LockGuard render_lock(" "GtWhere::RenderLockTaken render_lock_taken;")
 in_order(leave graphics/guest_gpu/graphicsRun.cpp "static void GtLeavePacket(" "GtWhere::Set(GtWhere::Registers)" "g_draw_phases.StopPlacing()" "void CommandProcessor::ProcessPm4(")
+in_order(together ${renderer}/gtWhere.cpp "interval.Line() + interval.CacheLine() + interval.BufferLine() + interval.DrawLine() + stops.Line(" "std::fwrite(text.data(), 1, text.size(), stdout)")
 in_order(thread graphics/guest_gpu/graphicsRun.cpp "void GuestGpu::ThreadRun(" "GtWhere::Attach()" "GtWhere::Detach()" "for (;;)")
 # Every file of the engine that stores a place or counts, and how often its text does. A mark that nobody wrote down here would be at work
 # without a test: the tests above run only the lines they know. (What the switch itself is made of is left out: gtWhere and debug.h.)
@@ -282,10 +283,10 @@ foreach(source ${sources})
 endforeach()
 file(WRITE "${OUT}/gt_where_cut.inc" "// Made by tests/gtWhere/cut.cmake from the engine's files.\n#if defined(GT_WHERE_STREAM)\n${stream}${drain}#elif defined(GT_WHERE_JOIN)\n${join}\
 #elif defined(GT_WHERE_COMPUTE)\n${compute}#elif defined(GT_WHERE_FAST)\n${fast}#elif defined(GT_WHERE_SHORT_KEY)\n${short_key}#else\n${wanted}${finish}${semaphore}${cap}${flip}${library}\
-constexpr std::array<std::pair<const char*, bool>, 20> InOrder {{{\"DrawIndex\", ${indexed}}, {\"DrawAuto\", ${automatic}}, {\"RefreshShaders\", ${programs}},
+constexpr std::array<std::pair<const char*, bool>, 21> InOrder {{{\"DrawIndex\", ${indexed}}, {\"DrawAuto\", ${automatic}}, {\"RefreshShaders\", ${programs}},
 	{\"the program cache's lock\", ${locks}}, {\"DispatchDirect\", ${direct}}, {\"DispatchIndirect\", ${indirect}}, {\"the present thread's locks\", ${presenter}}, {\"ThreadRun\", ${thread}},
 	{\"PrepareDrawRenderState\", ${targets}}, {\"what draws and compute steps share\", ${stage}}, {\"ExecutePreparedDraw\", ${prepared}},
 	{\"PrepareBindlessHeaps\", ${bindless}}, {\"PrepareBda\", ${addresses}}, {\"FindView\", ${views}}, {\"compute pipelines\", ${builds}}, {\"the packet loop\", ${leave}},
-	{\"ObtainBuffer\", ${copies}}, {\"RebindBuffers\", ${binds}}, {\"vertex and index ranges\", ${vertices}}, {\"ResolveRenderColorTarget\", ${colors}}}};
+	{\"one write for a window\", ${together}}, {\"ObtainBuffer\", ${copies}}, {\"RebindBuffers\", ${binds}}, {\"vertex and index ranges\", ${vertices}}, {\"ResolveRenderColorTarget\", ${colors}}}};
 constexpr Use Uses[] = {\n${uses}};
 #endif\n")

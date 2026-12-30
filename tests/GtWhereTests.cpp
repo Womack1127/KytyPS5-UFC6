@@ -729,7 +729,8 @@ struct Missing {
 		for (const auto address: trio) {
 			table.Find(address, 256);
 		}
-		want(first ? MissNew : MissMap, 3);
+		want(first ? MissNew : MissMap, first ? 3 : 1); // (The first is in the table, for the map before.)
+		want(MissBoth, first ? 0 : 2);                  // (The other two were pushed out, too.)
 		table.Find(trio[2], 256); // (There.)
 		table.Find(trio[0], 256); // The third took its place.
 		want(MissBack, 1);
@@ -788,6 +789,8 @@ struct Missing {
 		draw(p, 3, false); // Pictures; one of the last 8, but not the same picture any more.
 		textures.state.tick++;
 		draw(p, 3, false);
+		textures.state.tick++;
+		draw(p, 3, false);
 		textures.state.gc_tick++;
 		draw(p, 3, false);
 		textures.clear_waits = true;
@@ -804,8 +807,8 @@ struct Missing {
 		want(RefusedRegisters, 3);
 		want(RefusedSlots, 1);
 		want(RefusedImages, 2);
-		want(RefusedTick, 1);
-		want(RefusedCleanUp, 1);
+		want(RefusedTick, 2);
+		want(RefusedFrame, 1);
 		want(RefusedClear, 1);
 		want(RefusedOff, 1);
 		want(TargetMisses, 5);
@@ -883,7 +886,9 @@ void TestBuffers() {
 	Check(got[MissBack] == 1 && got[MissNew] == 0, "pushed out by the one that came back");
 	table.map_generation = 7;
 	got = find(c, 256); // Pushed out in the state before: a larger table would not have served it either.
-	Check(got[MissMap] == 1 && got[MissBack] == 0, "pushed out, and then the map changed", static_cast<double>(got[MissMap]), 1);
+	Check(got[MissBoth] == 1 && got[MissMap] == 0 && got[MissBack] == 0, "pushed out, and then the map changed", static_cast<double>(got[MissBoth]), 1);
+	got = find(a, 256); // Its entry stayed in the table.
+	Check(got[MissMap] == 1 && got[MissBoth] == 0, "still there, and the map changed", static_cast<double>(got[MissMap]), 1);
 	// A Buffer that takes two older ones in, asked for by a shader and by something else.
 	for (const bool shader: {true, false}) {
 		const uint64_t base = shader ? 0x7800000000 : 0x7900000000;
@@ -901,6 +906,12 @@ void TestBuffers() {
 			Same(CountedBy(Events, [&] { (void)table.cache.CreateBuffer(base, 0x10000); }), {{MadeOutside, 1}, {Gone, 2}, {NewKiB, 32}}, "the same for an event");
 			Misses::t_work = &work;
 		}
+	}
+	{ // Asked for by something that is no buffer's: the search does the same, but stays that one's time and is not counted.
+		const std::function<void(Kind)> anywhere = [](Kind) { Check(Look() == Textures, "a search for a texture is taken for a shader's", Look(), Textures); };
+		Misses::t_work = &anywhere;
+		Same(CountedBy(Textures, [&] { table.Find(0x7a00000000, 256); }), {{MadeOutside, 1}, {NewKiB, 16}}, "a search outside the buffers' share");
+		Misses::t_work = &work;
 	}
 	Same(CountedBy(Buffers, [] { Misses::Bind(false, true); }), {{SlowBinds, 1}}, "a slow bind");
 	Same(CountedBy(Buffers, [] { Misses::Bind(true, false); Misses::Bind(true, true); Misses::Bind(false, false); }), {}, "binds that are not slow");
@@ -927,6 +938,67 @@ void TestBuffers() {
 		}
 		Check(Look() == here, "a part of buffers is not given back", Look(), kind);
 	}
+}
+
+// Measuring only looks: the table and the targets do the same with it as without, in a long sequence of all that can happen to them.
+void TestLooksOnly() {
+	struct Way {
+		Misses::BufferTable    table;
+		Misses::RenderExecutor executor;
+	};
+	const auto on = std::make_unique<Way>(), off = std::make_unique<Way>();
+	uint64_t   state = 99;
+	const auto random = [&state](uint64_t below) { return ((state = state * 6364136223846793005ull + 1442695040888963407ull) >> 33u) % below; };
+	std::vector<uint64_t> crowd; // Addresses for a few sets only: they push each other out.
+	for (uint64_t at = 0x40000000; crowd.size() < 60; at += 0x100) {
+		if (on->table.SetOf(at, 256) < 16) {
+			crowd.push_back(at);
+		}
+	}
+	uint32_t taken = 0, pushed = 0;
+	for (uint32_t i = 0; i < 40'000; i++) {
+		const auto address = crowd[random(crowd.size())];
+		const auto drop = random(400) == 0, map = random(300) == 0, picture = random(30) == 0, tick = random(20) == 0;
+		const auto target = random(12) * 0x1000 + 0x1000;
+		std::array<bool, 2> chain {};
+		for (const bool measuring: {true, false}) {
+			auto& way = measuring ? *on : *off;
+			GtWhere::t_on = measuring;
+			const auto run = [&] {
+				way.table.map_generation += map ? 1u : 0u;
+				if (drop && !way.table.cache.m_buffers.empty()) {
+					way.table.cache.DeleteBuffer(way.table.cache.m_buffers.begin()->second);
+				}
+				way.table.Find(address, 256);
+				auto& textures = way.executor.m_context.textures;
+				textures.state.tick += tick ? 1u : 0u;
+				if (picture) {
+					textures.PictureComes(target);
+				}
+				Misses::Commands registers;
+				registers.registers.targets[0].base.addr = target;
+				registers.registers.hash                 = target;
+				Misses::g_writes++;
+				chain[measuring ? 0 : 1] = way.executor.Draw(registers, 1);
+			};
+			const auto counted = CountedBy(GtWhere::Buffers, run);
+			Check(measuring || counted == Counted {}, "counted without the switch");
+			pushed += static_cast<uint32_t>(counted[GtWhere::MissBack]);
+		}
+		GtWhere::t_on = true;
+		taken += chain[0] ? 1u : 0u;
+		Check(chain[0] == chain[1], "measuring changes whether a draw keeps the targets of the one before");
+		Check(on->executor.m_context.textures.found == off->executor.m_context.textures.found, "measuring changes how often targets are looked up");
+		Check(on->table.cache.set == off->table.cache.set && on->table.cache.m_slot_buffers.next == off->table.cache.m_slot_buffers.next, "measuring changes which Buffers are made");
+		const auto set = on->table.SetOf(address, 256);
+		Check(on->table.m_cross_v2_lru[set] == off->table.m_cross_v2_lru[set], "measuring changes whose turn it is to make room");
+		for (const auto place: {set * 2u, set * 2u + 1u}) {
+			const auto &a = on->table.m_cross_buffer_cache_v2[place], &b = off->table.m_cross_buffer_cache_v2[place];
+			Check(a.address == b.address && a.requested_size == b.requested_size && a.clamped_size == b.clamped_size && a.id == b.id && a.map_generation == b.map_generation && a.buffer_set == b.buffer_set,
+			      "measuring changes the table of buffers");
+		}
+	}
+	Check(taken > 1000 && pushed > 1000, "this sequence is too tame", taken, pushed);
 }
 
 // Why a draw's targets are looked up again, on made-up sequences of targets.
@@ -1006,6 +1078,25 @@ void TestTargets() {
 			     test->executor.ResolveRenderColorTarget(here, info, 0, 0, true, false);
 		     }), {{TargetMisses, 1}}, "a packet that only clears");
 		Same(draw(here), {}, "the chain does not notice");
+	}
+	{ // Each reason alone, one behind the other: what changed is what is named.
+		const auto here = targets(1)[0];
+		(void)draw(here);
+		Same(draw(here), {}, "nothing changed");
+		textures.state.tick++;
+		Same(draw(here), {{RefusedTick, 1}}, "the commands before were sent");
+		textures.state.gc_tick++;
+		Same(draw(here), {{RefusedFrame, 1}}, "a new frame");
+		textures.state.tick++;
+		textures.state.gc_tick++;
+		Same(draw(here), {{RefusedTick, 1}}, "both: the submission is asked for first");
+		textures.clear_waits = true;
+		Same(draw(here), {{RefusedClear, 1}}, "a clear waits");
+		textures.clear_waits = false;
+		Misses::g_chain_on   = false;
+		Same(draw(here), {{RefusedOff, 1}}, "switched off");
+		Misses::g_chain_on = true;
+		Same(draw(here), {{RefusedNone, 1}}, "none before");
 	}
 	// The planted frame's sequence, alone.
 	Counted want {};
@@ -1166,10 +1257,6 @@ void OneFrame() {
 			g_missing->Elsewhere();
 			Misses::t_work = &g_miss_work;
 			Spend(GtWhere::Events, 10'000);
-		}
-		{
-			const DrainStats::WaitTimer send(DrainStats::Kind::Submit); // (A timer around work: the commands go to the card.)
-			Spend(GtWhere::Commands, 60'000);
 		}
 		// The waits that no timer stands around.
 		g_uploads.pending = 3;
@@ -1411,10 +1498,11 @@ void TestPlanted(uint64_t grid, uint64_t seed) {
 			Check(std::abs(fields.at(name) - want) <= (want < 9.95 ? 0.0501 : 0.501), std::string("the printed ") + name + "=", fields.at(name), want);
 		}
 	};
-	counts(buffers, {{"map", GtWhere::MissMap}, {"dead", GtWhere::MissDead}, {"back", GtWhere::MissBack}, {"new", GtWhere::MissNew}, {"void", GtWhere::MissVoid}, {"maps", GtWhere::MapsSeen},
+	counts(buffers, {{"map", GtWhere::MissMap}, {"dead", GtWhere::MissDead}, {"back", GtWhere::MissBack}, {"both", GtWhere::MissBoth}, {"new", GtWhere::MissNew}, {"void", GtWhere::MissVoid},
 	                 {"slows", GtWhere::SlowBinds}, {"vis", GtWhere::VertexMisses}, {"made", GtWhere::MadeInside}, {"gone", GtWhere::Gone}, {"newKiB", GtWhere::NewKiB}});
+	Check(buffers.at("maps") == static_cast<double>(g_counted[GtWhere::MapsSeen]), "the printed maps=", buffers.at("maps"), static_cast<double>(g_counted[GtWhere::MapsSeen]));
 	counts(draws, {{"none", GtWhere::RefusedNone}, {"regs", GtWhere::RefusedRegisters}, {"slots", GtWhere::RefusedSlots}, {"images", GtWhere::RefusedImages}, {"tick", GtWhere::RefusedTick},
-	               {"gc", GtWhere::RefusedCleanUp}, {"clear", GtWhere::RefusedClear}, {"off", GtWhere::RefusedOff}, {"missed", GtWhere::TargetMisses}, {"last8", GtWhere::TargetsRecent},
+	               {"gc", GtWhere::RefusedFrame}, {"clear", GtWhere::RefusedClear}, {"off", GtWhere::RefusedOff}, {"missed", GtWhere::TargetMisses}, {"last8", GtWhere::TargetsRecent},
 	               {"stale", GtWhere::TargetsStale}});
 	const auto cache = TruePercent(GtWhere::Targets, GtWhere::Record);
 	Check(std::abs(parts.at("cache") - cache) <= Points(cache) + 0.05, "the printed cache=", parts.at("cache"), cache);
@@ -1436,6 +1524,7 @@ void TestLine() {
 		longest         = std::max(longest, line.size() - 1u);
 		Check(line.size() - 1u <= 220u && line.back() == '\n', "a line of more than 220 characters: " + line, static_cast<double>(line.size()), 220);
 		i.counts.fill(99'999'000);
+		i.counts[GtWhere::MapsSeen] = 99'999; // (In all the 30 seconds.)
 		const auto cache = i.CacheLine();
 		longest_cache    = std::max(longest_cache, cache.size() - 1u);
 		Check(cache.size() - 1u <= 220u && cache.back() == '\n', "a line of more than 220 characters: " + cache, static_cast<double>(cache.size()), 220);
@@ -1488,9 +1577,9 @@ void TestLine() {
 	i.looks[GtWhere::Record]         = 61;
 	i.looks[GtWhere::Commands]       = 33;
 	i.frames                         = 10;
-	i.counts                         = {0, 0, 0, 0, 0, 0, 0, 0, 0, 6'100, 20, 400, 1'780, 3, 12, 7'900, 750, 4, 1, 2, 1'200,
+	i.counts                         = {0, 0, 0, 0, 0, 0, 0, 0, 0, 6'100, 20, 400, 30, 1'780, 3, 1, 7'900, 750, 4, 1, 2, 1'200,
 	                                    120, 1'300, 40, 101, 80, 1, 20, 0, 1'660, 1'200, 30};
-	Check(i.BufferLine() == "gt-buffers: all=15.3 range=0.4 miss=0.8 make=0.1 slow=3.4 written=2.0 vi=0.6 | map=610 dead=2.0 back=40 new=178 void=0.3 maps=1.2 slows=790 vis=75 "
+	Check(i.BufferLine() == "gt-buffers: all=15.3 range=0.4 miss=0.8 make=0.1 slow=3.4 written=2.0 vi=0.6 | map=610 dead=2.0 back=40 both=3.0 new=178 void=0.3 maps=1 slows=790 vis=75 "
 	                        "made=0.4/0.1 gone=0.2 newKiB=120\n",
 	      "a third line by hand: " + i.BufferLine());
 	Check(i.DrawLine() == "gt-draw: record=9.4 bind=6.1 cmds=3.3 | refused none=12 regs=130 slots=4.0 images=10 tick=8.0 gc=0.1 clear=2.0 off=0.0 | color missed=166 last8=120 stale=3.0\n",
@@ -1584,12 +1673,14 @@ void TestOff() {
 int TestOn(const char* self) {
 	const auto file = std::filesystem::path(self).concat(".lines.txt").string();
 	Check(std::freopen(file.c_str(), "w", stdout) != nullptr, "no file for the lines");
-	const auto lines = [&file] {
+	const auto lines = [&file](bool noise = false) { // (Without what another thread writes at the same time.)
 		std::vector<std::string> all;
 		if (FILE* f = std::fopen(file.c_str(), "r"); f != nullptr) {
 			char text[512];
 			while (std::fgets(text, sizeof(text), f) != nullptr) {
-				all.emplace_back(text);
+				if (noise || std::string_view(text) != "another thread writes, too\n") {
+					all.emplace_back(text);
+				}
 			}
 			std::fclose(f);
 		}
@@ -1629,13 +1720,37 @@ int TestOn(const char* self) {
 	until(6); // "on", and the first five.
 	std::this_thread::sleep_for(std::chrono::milliseconds(500));
 	Check(lines().size() == 6, "a line for a time without a frame", static_cast<double>(lines().size()), 6);
+	std::atomic<bool> quiet {false};
+	std::thread       other([&quiet] {
+        while (!quiet) {
+            static constexpr std::string_view text = "another thread writes, too\n"; // (One call: a printf of mingw's can be cut in two.)
+            std::fwrite(text.data(), 1, text.size(), stdout);
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+	});
 	for (uint32_t i = 0; i < 100; i++) { // Frames, on and on.
 		g_game_frames.fetch_add(1);
 		std::this_thread::sleep_for(std::chrono::milliseconds(5));
 	}
 	until(16); // "on", then three times five. (This thread sleeps meanwhile.)
+	quiet = true;
+	other.join();
 	GtWhere::Detach();
-	const auto all = lines();
+	std::fflush(stdout);
+	const auto all = lines(), mixed = lines(true);
+	// The lines of one window stand directly behind one another, in this order, whatever else is written: the launcher takes them together by it.
+	uint32_t windows = 0;
+	for (size_t i = 0; i < mixed.size(); i++) {
+		if (mixed[i].starts_with("gt-where: first=")) {
+			size_t k = i;
+			for (const char* start: {"gt-where: first=", "gt-cache: ", "gt-buffers: ", "gt-draw: ", "gt-stops: "}) {
+				Check(k < mixed.size() && mixed[k].starts_with(start), std::string("not directly behind the line before: ") + start);
+				k++;
+			}
+			windows++;
+		}
+	}
+	Check(windows >= 3 && mixed.size() > all.size() + 20u, "too few windows, or nobody else wrote", windows, static_cast<double>(mixed.size() - all.size()));
 	Check(all[0].starts_with("gt-where: on"), "the first line: " + all[0]);
 	for (size_t i = 1; i + 4u < all.size(); i += 5u) {
 		Check(all[i].starts_with("gt-where: first=100 wait=0.0 cpu=") && all[i].find(" regs=100 ") != std::string::npos, "a line: " + all[i]);
@@ -1710,6 +1825,7 @@ int main(int argc, char** argv) {
 	TestLine();
 	TestWorker();
 	TestBuffers();
+	TestLooksOnly();
 	TestTargets();
 	TestShortKey();
 	TestUses();

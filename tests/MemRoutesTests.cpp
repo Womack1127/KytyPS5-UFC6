@@ -113,6 +113,7 @@ void Test(const char* self) {
 	Check(f != nullptr && std::fread(text, 1, sizeof(text) - 1u, f) != 0, "no line"); // (It was flushed.)
 	std::fclose(f);
 	Check(std::string(text) == "memroutes: v=1 sparse=1/1 spq=1 spspace=2048MiB\n", std::string("written: ") + text);
+	Check(Lines == 3, "the line is made in another place of vulkanWindow.cpp, too"); // (The function, its text, and the one call.)
 	Check(InPlace && Mentioned == 2, "the line is asked for in another place of vulkanWindow.cpp (memRoutes/cut.cmake)");
 }
 } // namespace MadeUp

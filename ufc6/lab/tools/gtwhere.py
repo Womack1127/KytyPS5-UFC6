@@ -26,7 +26,7 @@ that is still in the queue, or still on the card.
 what a look-up costs on average: a part's time in a frame by the number of things that it had to make ready. That is the thread's time with
 everything in it (uploads, new pictures), not the time of a usual one. Logs of test version 6 have no such lines: "?", or no rows at all.
 "gt-buffers:" splits its buffers= once more and says why look-ups of buffers miss (tools/gtdecide.py applies the study's rules to it). "gt-draw:" splits
-record= and says why the targets of a draw were looked up again. A log without them has "?" or no rows for them, too.
+record= and says why the targets of a draw were looked up again. Counts are for each frame, only maps= is for the whole 30 seconds. A log without them has "?" or no rows for them, too.
 """
 
 import re
@@ -42,7 +42,7 @@ COUNTS = ("buf", "buf_kept", "vtx", "tex", "tex_kept", "rt", "rt_kept", "pso", "
 CACHE = re.compile(r"gt-cache: cache=%s %s \| buf=%s/%s vtx=%s tex=%s/%s rt=%s/%s pso=%s/%s\s*$" % (
     (r"([0-9]+\.[0-9])", " ".join(p + r"=([0-9]+\.[0-9])" for p in PARTS)) + (r"([0-9]+)",) * 9))
 BUFFER_PARTS = ("range", "miss", "make", "slow", "written", "vi")
-BUFFER_COUNTS = ("map", "dead", "back", "new", "void", "maps", "slows", "vis")
+BUFFER_COUNTS = ("map", "dead", "back", "both", "new", "void", "maps", "slows", "vis")
 SHARE, COUNT = r"([0-9]+\.[0-9])", r"([0-9]+(?:\.[0-9])?)"
 BUFFERS = re.compile(r"gt-buffers: all=%s %s \| %s made=%s/%s gone=%s newKiB=%s\s*$" % (
     (SHARE, " ".join(f"{p}={SHARE}" for p in BUFFER_PARTS), " ".join(f"{c}={COUNT}" for c in BUFFER_COUNTS)) + (COUNT,) * 4))
@@ -244,14 +244,15 @@ SPLIT = (("  color and depth targets", "targets", "%"), ("  textures", "textures
          ("    by the short key", "pso_kept", ""), ("  for each buffer", "ns_buffer", " ns"), ("  for each texture", "ns_texture", " ns"),
          ("  for each target", "ns_target", " ns"), ("  for each pipeline", "ns_pipeline", " ns"))
 BUFFER_SPLIT = (("    how far a missed one is mapped", "b_range", "%"), ("    finding a missed one", "b_miss", "%"), ("    making Buffers", "b_make", "%"),
-                ("    binding behind a miss", "b_slow", "%"), ("    binding written ones", "b_written", "%"), ("    vertex and index misses", "b_vi", "%"),
+                ("    binding behind a miss", "b_slow", "%"), ("    binding written ones", "b_written", "%"), ("    vertex, index: miss or new", "b_vi", "%"),
                 ("    the rest (hits, copies)", "b_rest", "%"), ("    misses: memory map changed", "b_map", ""), ("    misses: Buffer gone", "b_dead", ""),
-                ("    misses: pushed out, back", "b_back", ""), ("    misses: new", "b_new", ""), ("    not mapped", "b_void", ""), ("    changes of the map seen", "b_maps", ""),
-                ("    slow binds", "b_slows", ""), ("    vertex and index misses", "b_vis", ""), ("    Buffers made by shaders", "b_made", ""),
+                ("    misses: pushed out, back", "b_back", ""), ("    misses: both of these", "b_both", ""), ("    misses: new", "b_new", ""), ("    not mapped", "b_void", ""),
+                ("    map changes seen, in 30 s", "b_maps", ""),
+                ("    slow binds", "b_slows", ""), ("    vertex, index: miss or new", "b_vis", ""), ("    Buffers made by shaders", "b_made", ""),
                 ("    Buffers made by others", "b_made_elsewhere", ""), ("    Buffers dropped elsewhere", "b_gone", ""), ("    KiB of new Buffers", "b_newKiB", ""))
 DRAW_SPLIT = (("  up to the descriptors", "d_bind", "%"), ("  state and commands", "d_cmds", "%"), ("  targets again: none before", "d_none", ""), ("  targets again: registers", "d_regs", ""),
               ("  targets again: other slots", "d_slots", ""), ("  targets again: pictures", "d_images", ""), ("  targets again: submission", "d_tick", ""),
-              ("  targets again: clean-up", "d_gc", ""), ("  targets again: clear waits", "d_clear", ""), ("  targets again: switched off", "d_off", ""),
+              ("  targets again: new frame", "d_gc", ""), ("  targets again: clear waits", "d_clear", ""), ("  targets again: switched off", "d_off", ""),
               ("  color targets missed", "d_missed", ""), ("    of them in the last 8", "d_last8", ""), ("    of them, picture changed", "d_stale", ""))
 ROWS = (("first= (a first stage could take)", "first", "%"), ("wait= (all waits)", "wait", "%"), ("  of it: waiting for uploads", "upload", "%"),
         ("  of it: the graphics card", "card", "%"), ("  of it: the draw workers", "join", "%"), ("  of it: the frame cap", "cap", "%"),

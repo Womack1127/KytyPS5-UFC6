@@ -28,5 +28,7 @@ foreach(step "void WindowContext::CreateVulkan(" "VulkanFindPhysicalDevice(graph
 endforeach()
 string(REGEX MATCHALL "PrintMemRoutes\\(" calls "${all}")
 list(LENGTH calls calls)
-file(WRITE "${OUT}/mem_routes_cut.inc" "// Made by tests/memRoutes/cut.cmake from the engine's file.\n#if defined(MEM_ROUTES_PLACE)\nconstexpr bool InPlace = ${place};\nconstexpr int  Mentioned = ${calls};\n\
+string(REGEX MATCHALL "MemRoutesLine\\(|\"memroutes: " lines "${all}")
+list(LENGTH lines lines)
+file(WRITE "${OUT}/mem_routes_cut.inc" "// Made by tests/memRoutes/cut.cmake from the engine's file.\n#if defined(MEM_ROUTES_PLACE)\nconstexpr bool InPlace = ${place};\nconstexpr int  Mentioned = ${calls}, Lines = ${lines};\n\
 #else\n${text}#endif\n")

@@ -3414,7 +3414,7 @@ void RenderExecutor::FindBuffers(PreparedBindings& prepared) {
 				} else {
 					const auto why = GtWhere::g_lost.Take(address, requested_size, map_generation);
 					GtWhere::Add(why == GtWhere::Lost::Pushed  ? GtWhere::MissBack
-					             : why == GtWhere::Lost::Stale ? GtWhere::MissMap
+					             : why == GtWhere::Lost::Stale ? GtWhere::MissBoth
 					                                           : GtWhere::MissNew, 1u);
 				}
 				GtWhere::SeesMap(map_generation);
