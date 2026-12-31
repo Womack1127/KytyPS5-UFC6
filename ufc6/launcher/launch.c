@@ -1574,9 +1574,9 @@ int LaunchCoreKeepCleanup(const wchar_t *runDir)
 
 static wchar_t g_gameRunDir[MAX_PATH];
 static void AutoReportDue(const wchar_t *log);   /* autoreport.inc */
-static int TryPick(const wchar_t *envFile, int crashRun);   /* tries.inc: a speed-up in testing for this game, its switches, that it has started, and whether it ended the last game */
+static int TryPick(const wchar_t *envFile, int crashRun, int mt);   /* tries.inc: a speed-up in testing for this game, its switches, that it has started, and whether it ended the last game */
 static void TryEnv(int arm);
-static void TryStarted(int arm, const wchar_t *log);
+static void TryStarted(int arm, const wchar_t *log, int mt);
 static void TrySession(LaunchSession *s);
 static int g_playV[NLOPTS];   /* the settings the last game was started with, as the player had them (autoreport.inc) */
 
@@ -1706,10 +1706,11 @@ static void StartStored(const wchar_t *when, const wchar_t *log, int afterCrash,
     RegWriteDword(L"launch.last_exit", STILL_ACTIVE);
     RegWriteDword(L"launch.after_crash", (DWORD)afterCrash);
     RegWriteDword(L"launch.last_risk", ran);
-    TryStarted(tryArm, log);
+    TryStarted(tryArm, log, (ran & LRISK_MT) != 0);
 }
 
 static int g_skipAfterCrash;
+static int g_testCores;  /* the self-test: as if the CPU was big enough for Multi-thread rendering */
 static int g_dryStart;   /* the self-test: LaunchStart writes the patch file, sets the environment and stops there */
 
 /* 1 when the next start would be a crash report run: the last engine exit was a crash and the run before it was not
@@ -1885,7 +1886,7 @@ int LaunchStart(const int *v, const LaunchConfig *cfg, wchar_t *msg, int n)
     /* Crash report mode puts a GPU marker on every draw; the multi-thread worker's recording cannot hold it (the engine
        stops at commandHooks.cpp 'Capture() != nullptr'), so multi-thread is off for that run (1.3.5 hotfix). */
     const int checkpoints = v[LO_CRASHREP] || afterCrash;
-    const int mt = v[LO_MULTITHREAD] && !checkpoints && GetActiveProcessorCount(ALL_PROCESSOR_GROUPS) >= 8 && PhysicalCores() >= 6;
+    const int mt = v[LO_MULTITHREAD] && !checkpoints && (g_testCores || (GetActiveProcessorCount(ALL_PROCESSOR_GROUPS) >= 8 && PhysicalCores() >= 6));
     Env(L"KYTY_FORK_DRAWS", mt ? L"3" : NULL);
     Env(L"KYTY_FORK_FEED", mt ? L"1" : NULL);
     Env(L"KYTY_FSR_VERSION", v[LO_PRO] == 2 && v[LO_FSRVER] ? L"3" : NULL);
@@ -1911,7 +1912,7 @@ int LaunchStart(const int *v, const LaunchConfig *cfg, wchar_t *msg, int n)
        empty value = unset), applied after everything above. */
     wchar_t envFile[MAX_PATH];
     JoinPath(envFile, MAX_PATH, cfg->runDir, L"launcher-env.txt");
-    const int tryArm = TryPick(envFile, afterCrash);   /* test versions: a speed-up in testing, in some games (tries.inc); that file has the last word */
+    const int tryArm = TryPick(envFile, afterCrash, mt);   /* test versions: a speed-up in testing, in some games (tries.inc); that file has the last word */
     TryEnv(tryArm);
     EnvFile(envFile);
 
@@ -1997,8 +1998,9 @@ void LaunchOpenLastLog(void)
      MK_NEWEST  the newest line that starts like this
      MK_BEFORE  the newest one in front of the 30 seconds; `last` = how it ends
      MK_COUNT   the launcher's own line: how many card-memory lines said "tight" and "failed"
-     MK_PERCENT as MK_NEWEST, for a line that can have "76.4%" and the name of a switch in it */
-enum { MK_WINDOW, MK_NEWEST, MK_BEFORE, MK_COUNT, MK_PERCENT };
+     MK_PERCENT as MK_NEWEST, for a line that can have "76.4%" and the name of a switch in it
+     MK_THREE   as MK_PERCENT, but the last three of them, in the order of the log (each drawing thread writes its own): two rows MK_MORE behind it hold the others */
+enum { MK_WINDOW, MK_NEWEST, MK_BEFORE, MK_COUNT, MK_PERCENT, MK_THREE, MK_MORE };
 enum { MW_WHERE, MW_CACHE, MW_BUFFERS, MW_NEED };                         /* the first three rows */
 static const struct { const char *start, *name; int kind; const char *last; } MEASURES[] = {
     { "gt-where:",             "gt-where",          MK_WINDOW, "looks" },
@@ -2013,7 +2015,7 @@ static const struct { const char *start, *name; int kind; const char *last; } ME
     { "windows-sched: ",       "windows-sched",     MK_NEWEST, NULL },
     { "fork-runs: s=",         "fork-runs",         MK_BEFORE, "| end" },
     { "draw-template: ",       "draw-template",     MK_PERCENT, NULL },   /* only with the switches of tries.inc */
-    { "descriptor-buffer: ",   "descriptor-buffer", MK_PERCENT, NULL },
+    { "descriptor-buffer: ",   "descriptor-buffer", MK_THREE,   NULL }, { "descriptor-buffer: ", "descriptor-buffer", MK_MORE, NULL }, { "descriptor-buffer: ", "descriptor-buffer", MK_MORE, NULL },
 };
 enum { NML = sizeof MEASURES / sizeof MEASURES[0] };
 
@@ -2411,8 +2413,12 @@ static int MeasureFind(const char *log, size_t size, Measure *m)
         cards |= LogStarts(l, n, "card-memory: now at ") && MeasurePlain(l, n);
         for (int i = 0; i < NML; i++) {
             const int kind = MEASURES[i].kind, tail = kind == MK_BEFORE ? (int)strlen(MEASURES[i].last) : 0;
-            if ((kind != MK_NEWEST && kind != MK_BEFORE && kind != MK_PERCENT) || !LogStarts(l, n, MEASURES[i].start) || n < tail || !(kind == MK_PERCENT ? MeasurePercent(l, n) : MeasurePlain(l, n))) continue;
-            if (kind != MK_BEFORE) { m->l[i] = l; m->n[i] = n; }
+            if ((kind != MK_NEWEST && kind != MK_BEFORE && kind != MK_PERCENT && kind != MK_THREE) || !LogStarts(l, n, MEASURES[i].start) || n < tail || !(kind == MK_PERCENT || kind == MK_THREE ? MeasurePercent(l, n) : MeasurePlain(l, n))) continue;
+            if (kind == MK_THREE) {
+                for (int x = 0; x < 2; x++) { m->l[i + x] = m->l[i + x + 1]; m->n[i + x] = m->n[i + x + 1]; }
+                m->l[i + 2] = l; m->n[i + 2] = n;
+            }
+            else if (kind != MK_BEFORE) { m->l[i] = l; m->n[i] = n; }
             else if (!memcmp(l + n - tail, MEASURES[i].last, (size_t)tail)) { fork[i] = l; forkN[i] = n; }
         }
     }
@@ -3904,7 +3910,7 @@ static int SelfTestMeasure(int rounds)
     n += SelfTestTake(want + n, strstr(lg, "now at 120s") - 13, "card-memory: "); n += SelfTestTake(want + n, lg, "latency: n 3,"); n += SelfTestTake(want + n, text, "gt-stops: ");
     n += SelfTestTake(want + n, text, "gt-draw: "); n += SelfTestTake(want + n, HEAD, "windows-sched: "); n += SelfTestTake(want + n, lg, "fork-runs: s=5.0 frames=3 ");
     want[n - 1] = 0;
-    if (SelfTestFind(lg, &m) != NML - 2 || m.none) return 9240;           /* all kinds but the two of a speed-up in testing (tries_test.inc) */
+    if (SelfTestFind(lg, &m) != NML - 4 || m.none) return 9240;           /* all kinds but those of a speed-up in testing (tries_test.inc) */
     if (MeasureText(&m, NML, 1, text) != (int)strlen(want) || strcmp(text, want)) return 9240;
     IssueUrl(url, FIELDS, lg, 0, &m);                                     /* all of it is over LINKMEASURE: the last lines went */
     if ((n = SelfTestLink(url, L"&measure=", got, sizeof got)) < 0 || wcslen(url) > LINKMAX || UrlMeasure(got, NULL) + 9 > LINKMEASURE) return 9241;
