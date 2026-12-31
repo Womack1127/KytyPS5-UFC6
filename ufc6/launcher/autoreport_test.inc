@@ -36,6 +36,10 @@ static const char *const AT_ENGINE[] = {      /* the engine's own lines, from re
     "gt-stops: stops=9.1 | regs=3751 stops=0.0 queue=0.0/108 card=0.0/24 | vertex=395 stops=0.0 queue=0.0/6.0 card=0.0/0.0 | shader=12k stops=9.1 queue=9.1/304 card=0.0/0.0 | writes=233 by-address=0.0 looked=0.26",
     "gt-fork: s=30.0 frames=1620 draws=6292080 workers=2 off=0 given=981200 | now=1210400/1236800 third=1613800/1649000 quarter=1815600/1855100 fifth=1936600/1978800 | short=1402233/310876 label=294612/338916 flush=88123/40210 compute=0/0 other-draws=150342/9120 wait=12/0 write=310/88 buffer=1866/240 state=0/0 rest=1866 | sync=402310 sync-compute=402310 all=431200",
     "gt-fork2: handed=19236/981200 kept=15300/741100 | dropped=3711/190000 drop-not-started=2473/126700 drop-waits=1/50 drop-early=1/50 drop-unguarded=1/50 drop-look-up=324/16500 drop-search=9/400 drop-view=9/400 drop-create=9/400 drop-upload=9/400 drop-clear=9/400 drop-write=9/400 drop-prune=360/18000 drop-pass=9/400 drop-program=9/400 drop-submit=14/800 drop-command=540/28000 | runs-short=3100/900 late-short=700/14000 runs-middle=6200/1300 late-middle=880/42000 runs-long=9936/1511 late-long=893/70700 | again=94000/83600 again-times=3300/3100 again-held=12/240 redone=91000/88000 no-first=310 no-second=1903 no-both=260 ready=47000 | stopped=1301/50100 stop-texel=1220/48000 stop-texel-start=9/400 stop-table=9/400 stop-kind=9/400 stop-held=9/400 stop-other=9/400 | never-began=570/2163 began=4.1/61 began-second=9.0/88 first=38/112 first-second=71/160 cost-ns=6120/3410 | join-ms=2560/540 guard-ms=33 last=2900/9100 | work-ms=4535 replay-ms=512/804 ahead-ms=390 replayed=12100400/16000000 copyKiB=640000 both-prepared=88000",
+    "gt-frame: draws=1416/1416 steps=322/322 passes=79 indices=5447756 instanced=212/4120 indirect=5 vertex=688 index=541 pipes=203 targets=67 rings=24 lost=0 | shadow=14/16/604/1893402 depth=1/1/88/402310 scene=6/9/523/3120844 screen=41/44/71/231 flat=5/6/18/9120 ui=1/2/109/21840 none=1/1/3/9 | crowd=236/3980 crowd-shadow=118",
+    "gt-frame-passes: shadow 8192x8192:2048x2048=4/4/402/1402110 8192x8192:1024x1024=6/6/131/300291 8192x8192:512x512=3/5/60/180001 1024x1024=1/1/11/11000 | depth 2560x1440=1/1/88/402310 | scene 2560x1440x5=1/2/410/2710044 2560x1440x1=2/4/63/300800 512x512x1=2/2/40/90000 2560x1440x2=1/1/10/20000 | screen 1280x720x1=12/12/20/66 640x360x1=9/9/14/42 2560x1440x1=8/11/12/39 320x180x1=5/5/8/24 rest=6/17 | flat 1280x720x1=2/2/9/5000 2560x1440x1=1/2/7/4000 256x256x1=2/2/2/120 | ui 2560x1440x1=1/2/109/21840 | none 64x64=1/1/3/9",
+    "gt-frame-shaders: kinds=219 | shadow-52b4cf2ebf7c3706=118/2006 scene-52b4cf2ebf7c3706-9a6656c90bd5482a=92/1564 shadow-90a29b9fa5ff5180=88/88 ui-bc0dbc0e15637ebb-8e3b91d26ab4a829=81/81 scene-a95249f512c17b8e-d411fa644d35db41=64/64 scene-d94e5efaf89fc43c-5fa52f8b2b19b8f8=58/58 depth-9a50f8a8e9bb8bdb=52/52 shadow-5eba456bf92d5d98=49/49 scene-065e5751f75143a5-f61debc267b0bc8d=41/41 shadow-3b1939a9b4ddbe45=40/40 scene-cf642b0c3a4acdd7-f9fcc589f8d0a9f9=33/33 ui-4f03e7914c0f87f1-7f8499ff30499a90=28/28 scene-ebb4108e360ddfcf-c69e290d9f945ffa=25/25 depth-4d1278220ad2cf13=22/22 shadow-37349e455d52613c-2813c40d2affbb14=19/19 scene-94978278947bec54-0a2123e7cefa30c1=17/17 rest=203/589",
+    "gt-frame-steps: kinds=74 groups=650888 | 0df40019f205c72d=36/0/2304 4d732f64cb79abcc=24/0/24 4b9db165c2311566=24/0/24 1ffb0df9daee3645=18/18/0 2bcf48385971f1bb=16/0/16 a10ef43a9e751607=12/2/640 2cb95eb92e57561d=12/0/172800 80e1ed511b327f2f=10/0/144000 171fc118de91165c=9/9/0 672a325260ebfdc4=8/0/259200 09e7349f28ca442f=8/0/512 72d781f7169b32da=8/0/8 c0940e401d83c4a2=6/0/384 9548fa91200314bd=6/0/48 807d4b6ab0553854=6/0/6 edd3aae7ed5e15ff=5/0/5 034d16017fbce668=5/0/5 69b7bb71fcb447fc=4/0/256 135c396aff26c035=4/0/256 c0a09cfce14db069=4/0/57600 rest=54/97",
     "fork-draws: forks=3206 worker-draws=123516 gpu-thread-draws=290000 whole-runs=2100 wait=41.3 ms stamps-moved=0 dropped-forks=610 dropped-draws=15551 fed=120000 left=0 taken-back=400 forks2=2900 worker2-draws=60000 dropped2=210 | stops: end=2100 worker not started=410 image lookup=54 texel buffer=203 8-bit indices=1 | not forked (draws in such runs 81234): short run=9000 instances in memory=3 image upload=12",
     "memroutes: v=1 sparse=1/1 spq=1 spspace=1048576MiB",
     "windows-sched: power saving off: asked speed+timers, Windows said yes, now: speed+timers; priority: asked above normal, Windows said yes, now: above normal",
@@ -394,20 +398,31 @@ static int AtSizes(const wchar_t *root)
     if (strcmp(r.f[5].p + r.f[5].n - 34, "core reserve: 29999 physical cores")) bad = 9255;
     if (strncmp(r.f[5].p, "core reserve: ", 14) || strstr(r.f[5].p, "latency:")) bad = 9255;                               /* the periodic lines are not in the end */
     AutoFree(&r); free(body.p); free(log.p);
-    /* the draw workers' lines are whole in field 4, however long the lines in front of them are: two with 1,990 letters, and the longest of the two that there is */
-    for (int crash = 0; crash < 2 && !bad; crash++) {
-        static char lg[60000], pad[2000]; Buf l = { 0 }; const char *two[2] = { NULL, NULL }; int k = 0;
+    /* the draw workers' lines and those of one whole frame are whole in field 4, however long the lines in front of them are: two with 1,990 letters, and the longest of each that there is.
+       The two more windows of the workers are all there where the lines are as long as in a real game; where they are not, the lightest gives way */
+    for (int run = 0; run < 4 && !bad; run++) {
+        static char lg[60000], pad[2000]; Buf l = { 0 }; const char *two[2] = { NULL, NULL }, *four[4] = { NULL }; int k = 0;
+        static const char *const FRAME[4] = { "gt-frame: ", "gt-frame-passes: ", "gt-frame-shaders: ", "gt-frame-steps: " };
+        const int crash = run & 1, real = run >> 1;
         for (int i = 0; i < ATENGINE; i++) for (int w = 0; w < 2; w++) if (!strncmp(AT_ENGINE[i], w ? "gt-fork2: " : "gt-fork: ", w ? 10 : 9)) two[w] = AT_ENGINE[i];
-        if (!two[0] || !two[1]) { bad = 9255; break; }
-        for (int i = 0; i < 90; i++) strcpy(pad + 20 * i, " release-mem=491/564");
+        for (int i = 0; i < ATENGINE; i++) for (int w = 0; w < 4; w++) if (!strncmp(AT_ENGINE[i], FRAME[w], strlen(FRAME[w]))) four[w] = AT_ENGINE[i];
+        if (!two[0] || !two[1] || !four[0] || !four[1] || !four[2] || !four[3]) { bad = 9255; break; }
+        pad[0] = 0; for (int i = 0; i < (real ? 25 : 90); i++) strcpy(pad + 20 * i, " release-mem=491/564");
         k += sprintf(lg + k, "core reserve: 6 physical cores\nmemroutes: v=1 sparse=1/1 spq=1 spspace=1048576MiB\n");
         for (int w = 0; w < 3; w++) {                                    /* the second one is the heaviest fight */
             k += sprintf(lg + k, "fork-draws: forks=%d | stops:%s\nfork-runs: s=5.0 frames=%d%s | end\n", w, pad, w, pad);
-            k += SelfTestWindow(lg + k, w == 1 ? 3900 : w ? 1700 : 1600, 89, "15.3", 15); k += sprintf(lg + k, "%s\n%s\nlatency: n 5, out 0\n", two[0], two[1]);
+            k += SelfTestWindow(lg + k, w == 1 ? 3900 : w ? 1700 : 1600, 89, "15.3", 15); k += sprintf(lg + k, "%s\n%s\n", two[0], two[1]);
+            for (int x = 0; x < 4; x++) k += sprintf(lg + k, "%s\n", w == 1 ? four[x] : x ? "gt-frame-steps: kinds=1" : "gt-frame: draws=7/7");
+            k += sprintf(lg + k, "latency: n 5, out 0\n");
         }
         BufAdd(&l, lg, (size_t)k); AtMake(&r, j, &l, &none, &body, crash);
         if (!r.f[3].p || !strstr(r.f[3].p, two[0]) || !strstr(r.f[3].p, two[1]) || !strstr(r.f[3].p, "\nfork-draws: forks=1 |") || !strstr(r.f[3].p, "\nfork-runs: s=5.0 frames=1 ") ||
-            !strstr(r.f[3].p, "\ncore reserve: 6 ") || !AtInOrder(r.f[3].p, two) || !strstr(r.f[3].p, "| draws=3900 ") || AtUnits(&r.f[3]) > (crash ? AUTOMAX : 12000)) bad = 9255;
+            !strstr(r.f[3].p, "\ncore reserve: 6 ") || (real && !AtInOrder(r.f[3].p, two)) || strstr(r.f[3].p, "gt-frame: draws=7/7") || !strstr(r.f[3].p, "| draws=3900 ") || AtUnits(&r.f[3]) > (crash ? AUTOMAX : 12000)) bad = 9255;
+        for (int x = 0; x < 4 && !bad; x++) {                            /* whole lines, one behind the other, of the heaviest 30 seconds and of no other */
+            const char *at = strstr(r.f[3].p, four[x]);
+            if (!at || at[-1] != '\n' || (at[strlen(four[x])] != '\n' && at[strlen(four[x])]) || (x < 3 && strncmp(at + strlen(four[x]) + 1, four[x + 1], strlen(four[x + 1])))) bad = 9255;
+        }
+        if (bad && g_atDump) printf("run %d, field 4 has %d letters:\n%s\n", run, AtUnits(&r.f[3]), r.f[3].p);
         AutoFree(&r); free(body.p); free(l.p);
     }
     for (int k = 0; k < 4 && !bad; k++) {                                /* one line that is too long, of letters with 2, 3 and 4 bytes */
