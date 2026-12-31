@@ -28,7 +28,7 @@ static const signed char TRY_PLAN[NTRYPLANS][5] = {
    A check game is slower. After so many without a decision, and the last of them no short one, there will be none on this PC: no more of them.
    When a missing "draw-template:" line means that there is none: after so many seconds, with 30 of them that had so many draws a frame (the engine
    looks at its clock once in 4,096 draws). */
-enum { TRY_FIGHT_WINDOWS = 4, TRY_FIGHT_DRAWS = 1000, TRY_FIGHT_COMPARED = 25000, TRY_CHECK_GAMES = 5, TRY_CHECK_SECONDS = 120, TRY_SOME_DRAWS = 100 };
+enum { TRY_FIGHT_WINDOWS = 4, TRY_FIGHT_DRAWS = 1000, TRY_FIGHT_COMPARED = 25000, TRY_CHECK_GAMES = 5, TRY_CHECK_SECONDS = 120, TRY_SOME_DRAWS = 100, TRY_LOST_BAD = 2 };      /* the last one: TrySettle. Two, because the first round has two games of "desc" for one of "base" */
 
 /* why an arm is locked on this PC, for this version (the numbers are stored: a new one goes to the end). crash: a crash's exit code or a fatal error was
    seen; unseen: it ended badly without either; look: the player said that the picture was wrong; undecided: TRY_CHECK_GAMES */
@@ -36,7 +36,7 @@ enum { TL_NO, TL_CRASH, TL_DIFF, TL_ABSENT, TL_LOOK, TL_UNSEEN, TL_UNDECIDED, NT
 static const wchar_t *const TRY_WHY[NTRYLOCKS] = { L"", L"crash", L"diff", L"absent", L"look", L"unseen", L"undecided" };
 /* fine: a check game was; n: games of this arm. There are two of these, one for games with Multi-thread rendering and one for games without it: the
    engine draws in other ways then, so what a check game found is only true for its own setting. A bad end and a wrong picture count for both (TryStateRead). */
-typedef struct { int plan, at, fine, lock[NTRIES], n[NTRIES]; } TryState;
+typedef struct { int plan, at, fine, lock[NTRIES], n[NTRIES], bad[NTRIES]; } TryState;      /* bad: games of this arm that lost their draw workers and ended badly */
 
 /* ---------------------------------------------------------------- the decisions: nothing here reads or stores anything */
 static int TryPlanLength(int plan) { int n = 0; while (TRY_PLAN[plan][n] >= 0) n++; return n; }
@@ -64,7 +64,10 @@ enum { TC_MORE, TC_LONG, TC_FINE, TC_DIFF, TC_HEAPS, TC_ABSENT, TC_NOTHING };   
 /* A game of this arm has ended. Only a normal end goes on to the next place; "draw" needs a check game that was fine. */
 static void TryMove(TryState *t, int arm, int end, int check)
 {
-    if (end >= TE_CRASH && arm != TRY_BASE) TryLock(t, arm, end == TE_CRASH ? TL_CRASH : TL_UNSEEN);
+    if (end >= TE_CRASH && arm != TRY_BASE) {
+        TryLock(t, arm, end == TE_CRASH ? TL_CRASH : TL_UNSEEN);
+        if (check == TC_HEAPS) TryLock(t, TRY_DESC, TL_DIFF);            /* a difference is one however the game ended (one in the draws: "draw" is locked already) */
+    }
     else if (end != TE_NORMAL) return;                                   /* the same arm again */
     else if (arm == TRY_CHECK && check == TC_FINE) t->fine = 1;
     else if (arm == TRY_CHECK && check == TC_DIFF) TryLock(t, TRY_DRAW, TL_DIFF);
@@ -151,7 +154,7 @@ static int TryEnding(const Buf *log, int known, DWORD code)
 }
 
 /* ---------------------------------------------------------------- what is stored: two texts beside the launcher's other values, and the setting
-     launch.try_state   version|plan|at|fine|locks|games      (locks and games: one number for each arm) without Multi-thread rendering,
+     launch.try_state   version|plan|at|fine|locks|games|bad      (the last three: one number for each arm) without Multi-thread rendering,
      launch.try_state_mt   the same with it
      launch.try_game    ended|arm|n|mt|version|log              the last game that had an arm, or switches of the player's own; ended: TG_
      launch.try_undo    the state before the player said that the picture was wrong */
@@ -176,6 +179,8 @@ static int TryStateParse(const wchar_t *text, const wchar_t *version, TryState *
     bad = (t->plan = TryNumber(&text, NTRYPLANS - 1)) < 0; bad = bad || (t->at = TryNumber(&text, 9)) < 0 || t->at >= TryPlanLength(t->plan) || (t->fine = TryNumber(&text, 1)) < 0;
     for (int i = 0; i < NTRIES; i++) bad = bad || (t->lock[i] = TryNumber(&text, NTRYLOCKS - 1)) < 0;
     for (int i = 0; i < NTRIES; i++) bad = bad || (t->n[i] = TryNumber(&text, 1000000)) < 0;
+    const int more = !bad && *text;                                      /* a state from before there was the last group does not have it */
+    for (int i = 0; more && i < NTRIES; i++) bad = bad || (t->bad[i] = TryNumber(&text, 1000000)) < 0;
     if (bad || *text || t->lock[TRY_BASE]) { ZeroMemory(t, sizeof *t); return 0; }
     return 1;
 }
@@ -198,7 +203,7 @@ static void TryStateRead(TryState *t, int mt)
 static void TryStateWrite(const TryState *t, int mt)
 {
     wchar_t text[200];
-    _snwprintf(text, 200, L"%s|%d|%d|%d|%d,%d,%d,%d|%d,%d,%d,%d", g_ownVer, t->plan, t->at, t->fine, t->lock[0], t->lock[1], t->lock[2], t->lock[3], t->n[0], t->n[1], t->n[2], t->n[3]); text[199] = 0;
+    _snwprintf(text, 200, L"%s|%d|%d|%d|%d,%d,%d,%d|%d,%d,%d,%d|%d,%d,%d,%d", g_ownVer, t->plan, t->at, t->fine, t->lock[0], t->lock[1], t->lock[2], t->lock[3], t->n[0], t->n[1], t->n[2], t->n[3], t->bad[0], t->bad[1], t->bad[2], t->bad[3]); text[199] = 0;
     RegWriteStr(TryStateName(mt), text);
 }
 /* The next game is base, also when the player changes the setting before it. */
@@ -242,11 +247,13 @@ static int TrySettle(const LaunchSession *s)
     if (g.arm < NTRIES && !wcscmp(g.version, g_ownVer)) {                /* a game of another version says nothing about this one */
         const int there = ReadTrimmed(g.log, &log, 2u << 20, 20u << 20); int end = TryEnding(there ? &log : NULL, known, s->exitCode);
         TryStateRead(&t, g.mt);
-        /* A game that lost its draw workers says nothing for or against its arm, however it ended and whatever was found in it: no lock, no check that was fine, no question about the
-           picture. It only moves on to the next place, and a check game of this kind is not one of TRY_CHECK_GAMES. */
+        /* A game that lost its draw workers says little about its arm: no check that was fine, no question about the picture, and one bad end locks nothing. But a difference that was
+           found is one. A check game of this kind is one of TRY_CHECK_GAMES, or a PC that loses them every time would get slow games without end. And an arm is locked when TRY_LOST_BAD
+           more of its games than of those without a speed-up lost them and ended badly: it may be the arm that costs the workers. */
         const int lost = there && WorkersLost(log.p ? log.p : "", log.n);
-        if (lost) { end = TE_NORMAL; if (g.arm == TRY_CHECK && t.n[TRY_CHECK]) t.n[TRY_CHECK]--; }
-        const int check = !lost && g.arm == TRY_CHECK && there ? TryCheck(&log, AutoRanOf(own ? g_game : NULL, g.log)) : TC_MORE;
+        if (lost && end >= TE_CRASH && (++t.bad[g.arm] < t.bad[TRY_BASE] + TRY_LOST_BAD || g.arm == TRY_BASE)) end = TE_NORMAL;
+        int check = g.arm == TRY_CHECK && there ? TryCheck(&log, AutoRanOf(own ? g_game : NULL, g.log)) : TC_MORE;
+        if (lost && g.arm == TRY_CHECK && check != TC_DIFF && check != TC_HEAPS) check = TC_LONG;
         const int did = !lost && there && check != TC_ABSENT && check != TC_NOTHING && TryLine(&log, "descriptor-buffer: ");
         TryMove(&t, g.arm, end, check);
         TryStateWrite(&t, g.mt);

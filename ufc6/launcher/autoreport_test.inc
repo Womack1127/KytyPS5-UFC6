@@ -860,7 +860,17 @@ static int StPicks(void)
         free(f.p);
     }
     {   Buf f = { 0 }; AutoStucks s; k = sprintf(lg, "fork-draws: the second drawing thread does not come back"); for (int i = 0; i < 5000; i++) k += sprintf(lg + k, " word%d", i % 10); k += sprintf(lg + k, "\n");      /* a line that is none of the engine's */
-        AutoStuckFind(lg, (size_t)k, &s); AutoStuckAdd(&f, &s, 1); const int good = f.n > 300 && f.n <= STUCKLINE + 2; free(f.p); if (!good) return 9310; }
+        AutoStuckFind(lg, (size_t)k, &s); AutoStuckAdd(&f, &s, 1); const int good = f.n > 300 && f.n <= STUCKLINE + 2; free(f.p); if (!good) return 9310;
+        Buf o = { 0 }; memcpy(lg, "freeze: the game goes on ", 25); AutoStuckFind(lg, (size_t)k, &s); AutoStuckAdd(&o, &s, 0); const int cut = o.n > 300 && o.n <= STUCKLINE + 2 && o.p[o.n - 6] == ' '; free(o.p); if (!cut) return 9310; }
+    /* a freeze beside a loss that has no block has all the room of one, beside one that has a block STUCKSECOND */
+    for (int block = 0; block < 2; block++) {
+        Buf f = { 0 }; AutoStucks s;
+        k = sprintf(lg, "%s%s%s%s", ST_LOST, block ? ST_HEAD : "", ST_STOOD("12"), ST_FHEAD);
+        for (int t = 0; t < 12; t++) { k += sprintf(lg + k, "  UploadHelper%d:", t); for (int p = 0; p < 9; p++) k += sprintf(lg + k, "%s%s", p ? " < " : " ", "ntdll!NtWaitForSingleObject"); k += sprintf(lg + k, "\n"); }
+        AutoStuckFind(lg, (size_t)k, &s); AutoStuckAdd(&f, &s, 1);
+        const char *b = f.p ? strstr(f.p, ST_FHEAD) : NULL; const int n = b ? (int)strlen(b) : 0; free(f.p);
+        if (block ? n > STUCKSECOND + 1 || n < STUCKSECOND - 200 : n > STUCKBLOCK + 1 || n < STUCKBLOCK - 200) return 9310;
+    }
     return 0;
 }
 static int StSweep(void)
@@ -870,16 +880,25 @@ static int StSweep(void)
         "  Thread_Gpu:", "  Thread_Render: vulkan-1.dll+0x1234 < amdvlk64.dll+0x9abcdef < VCRUNTIME140.dll+0x12b0 < MSVCP140_ATOMIC_WAIT.dll+0x10 < XINPUT1_4.dll+0x1 < kyty_emulator.exe+0x92a084",
         "  Thread_ForkWorker: Libs::Graphics::DrawForker::GiveUp < Libs::Graphics::DrawForker::RunWorker::<lambda_1>::operator() < std::thread::_Invoke<std::tuple<unsigned int, class Foo *>, 0> < `anonymous namespace'::SerializeQueue < (anonymous namespace)::Drain",
         "  DrawSpeculator: std::pair<int, int>::operator= < Foo::operator bool < Foo::Bar(int) const < operator new < a::~a < vkQueueSubmit < DrvPresentBuffers ...",
-        "  UploadAssist: win32u!NtGdiDdDDISubmitCommand", "  Thread_Gpu: std::map<int, std::pair<int, Foo> >::find < v<int> const < f(int) const < std::vector<A, B<C> > const", "  UploadHelper: ucrtbase!thread_start < KERNEL32!BaseThreadInitThunk < ntdll!RtlUserThreadStart", "  GpuPriorityOps: MSVCP140!_Cnd_wait" };
+        "  UploadAssist: win32u!NtGdiDdDDISubmitCommand", "  Thread_Gpu: std::map<int, std::pair<int, Foo> >::find < v<int> const < f(int) const < std::vector<A, B<C> > const", "  UploadHelper: ucrtbase!thread_start < KERNEL32!BaseThreadInitThunk < ntdll!RtlUserThreadStart", "  GpuPriorityOps: MSVCP140!_Cnd_wait",
+        "  Thread_Gpu: ab_1-2.x.dll+0x4 < 3DVision64.dll!x < A_very_long_name_of_a_file_that_has.dll!x < Foo::operator!= < Foo::operator! < ntdll!NtWaitForSingleObject ..." };
     static const char *const WANT[][2] = {                               /* and what is this PC's, or none of the engine's */
         { "  Thread_Gpu: C:\\Program Files\\Bob's games\\UFC 6\\kyty_emulator.exe+0x92a084 < C:\\Windows\\System32\\DriverStore\\nv a\\nvoglv64.dll+0x12ab3f < ntdll!NtWaitForSingleObject",
           "  Thread_Gpu: <path>kyty_emulator.exe+0x92a084 < <path>nvoglv64.dll+0x12ab3f < ntdll!NtWaitForSingleObject" },
         { "  Thread_Gpu: ntdll.dll+0x9d4 < D:\\Bob Q\\x.y\\mine.dll!DoIt < E:/a b/kyty_emulator < \\\\server\\Bob\\z.dll+0x1 < main", "  Thread_Gpu: ntdll.dll+0x9d4 < <path>mine.dll!DoIt < <path> < <path>z.dll+0x1 < main" },
         { "  Thread_Gpu: Zoltan Qvistgaard < DESKTOP-4F2A9B1!Main < x::zoltanFoo < xXKillerqXx.dll+0x5 < main", "  Thread_Gpu: <user> < <id>!Main < x::<user> < <player>.dll+0x5 < main" },
         { "  Thread_Gpu: ntdll!a < Bob\\Q.dll+0x1 < x::y < main\\", "<path>" }, { "  Thread_Gpu: ntdll!a < Bob/Q < Kim\\Q.dll+0x1 < x::y", "<path>Q.dll+0x1 < x::y" },      /* a folder without its front: nobody knows where it begins */
-        { "  Thread_Gpu: Borislav said hello to me < main", "  Thread_Gpu: <...> said <...> to <...> < main" }, { "  Thread_Gpu: name: Borislav < main", "  Thread_Gpu: name: <...> < main" },
+        { "  Thread_Gpu: Borislav said hello to me < main", "  Thread_Gpu: <...> < main" }, { "  Thread_Gpu: name: Borislav < main", "  Thread_Gpu: <...> < main" },
+        /* a module's name is a file's on this PC: in the PC's own code page (what is no UTF-8 arrives as "?"), in UTF-8, with blanks, too long */
+        { "  Thread_Gpu: Jos\xE9M\xFCller.asi+0x1 < M\xFCllerOverlay!Main < M\xFCller.dll+0x2 < \xCE\xF1\xE8\xEF.dll+0x3 < Jos?!x < ?!x < a?+0x5 < ?+0x5", "  Thread_Gpu: <...>+0x1 < <...>!Main < <...>+0x2 < <...>+0x3 < <...>!x < ?!x < <...>+0x5 < ?+0x5" },
+        { "  Thread_Gpu: \xD0\x9E\xD1\x81\xD0\xB8\xD0\xBF.dll+0x1 < \xEA\xB9\x80\xEC\xB2\xA0\xEC\x88\x98!Main < \xE5\xB1\xB1\xE7\x94\xB0.dll!x < Osip\xC3\xA9.dll+0x2 < \xC5\x9E\x61kir!x < main", "  Thread_Gpu: <...>+0x1 < <...>!Main < <...>!x < <...>+0x2 < <...>!x < main" },
+        { "  Thread_Gpu: Two Words.dll+0x3 < Kovac's.dll!x < Osip Kovac Overlay!Main < a(b).dll+0x4 < main", "  Thread_Gpu: <...>+0x3 < <...>!x < <...>!Main < <...>+0x4 < main" },
+        { "  Thread_Gpu: A_very_long_name_of_a_file_that_has_1.dll!x < Osip?Kovac < \xCE\xF1\xE8\xEF < main", "  Thread_Gpu: <...>!x < <...> < <...> < main" },
+        { "  Thread_Gpu: Zoltan?.dll+0x1 < zoltanq_hook.dll!x < C:\\Zoltan\\Zoltan Q.dll+0x2 < main", "  Thread_Gpu: <user><...>+0x1 < <user>_hook.dll!x < <path>+0x2 < main" },
+        { "  Thread_Gpu: 1987Kovac12 < x!key=Kovac;b < 0171Kovac < x!1987Kovac < a.dll+0xKovac < a.dll+0x6c617369726f42 < main", "  Thread_Gpu: <...> < x!<...> < <...> < x!<...> < a.dll+<...> < a.dll+<id> < main" },      /* no names of functions */
+        { "main M\xFCller.dll+0x2 and Osip\xE9.dll", "main M?<...>.dll+0x2 and <...>?.dll" },      /* the same file in another line */
         { "  Thread_Gpu: serial 77123 < main", "" }, { "  Thread_Gpu: 01715551234567 < 203.0.113.77 < a@b.de < main", "  Thread_Gpu: <id> < <address> < <mail> < main" },
-        { "  Thread_Gpu: main, Borislav < x::y, Kovac < f() Zorb < v<int> Mumu < main", "  Thread_Gpu: main, <...> < x::y, <...> < f() <...> < v<int> <...> < main" },      /* a comma and a bracket outside of C++'s own */
+        { "  Thread_Gpu: main, Borislav < x::y, Kovac < f() Zorb < v<int> Mumu < main", "  Thread_Gpu: <...> < <...> < <...> < <...> < main" },      /* a comma and a bracket outside of C++'s own */
         { "  player: Kovac < Zorb < main", "  player: <...> < main" }, { "  Gpu: Kovac < Zorb < main < main", "  Gpu: <...> < main < main" },      /* no thread of the engine's */
         { "  Borislav: Kovac < Zorb < main", "" }, { "Thread_Gpu: Borislav < Zorb < main", "Thread_Gpu: <...> < main" }, { "  Gpu: Borislav Kovac < Zorb Mumu", "" },
         { "  Thread_Gpu: ntdll!Nt\xC3\x84hm < main", "  Thread_Gpu: ntdll!<...> < main" } };
@@ -896,6 +915,12 @@ static int StSweep(void)
         if (strcmp(b.p ? b.p : "", want)) { bad = 9311; if (g_atDump) printf("in:   %s\ngot:  %s\nwant: %s\n", WANT[i][0], b.p, want); }
         if (!bad && (!AtSame(&b, &s, 1) || AutoShapes(b.p, b.n, &s))) bad = 9311;
         free(b.p);
+    }
+    /* a file's name of 300 letters, a function's of 120 and one more */
+    for (int n = 119; n < 302 && !bad; n += n < 121 ? 1 : 179) for (int file = 0; file < 2 && !bad; file++) {
+        char in[700], want[700], x[310]; for (int i = 0; i < n; i++) x[i] = (char)('g' + i % 19); x[n] = 0;      /* (no hex letters: they are a number's) */
+        sprintf(in, file ? "  Thread_Gpu: %s.dll!x < main" : "  Thread_Gpu: ntdll!%s < main", x); if (file) strcpy(want, "  Thread_Gpu: <...>!x < main"); else sprintf(want, "  Thread_Gpu: ntdll!%s < main", n > 120 ? "<...>" : x);
+        if (!AtSwept(in, &none, 1, want)) bad = 9311;
     }
     SweepFree(&s);
     return bad;

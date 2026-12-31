@@ -5049,7 +5049,8 @@ int LaunchSelfTest(void)
             LaunchExitReason(0xC0000005ul, w, 240); if (w[0]) return 9102;                    /* a plain crash says nothing here */
             LaunchExitReason(1, w, 240); if (w[0]) return 9102;
             LaunchExitReason(0xCFFFFFFFul, w, 240); if (!wcsstr(w, L"stopped answering") || !wcsstr(w, L"more time") || wcslen(w) > 238) return 9316;      /* its window did not answer */
-            LaunchExitReason(0xCFFFFFFEul, w, 240); if (w[0]) return 9316;
+            static const unsigned long NOTHUNG[] = { 0xCFFFFFFEul, 0xD0000000ul, 0xFFFFFFFFul, 0x0FFFFFFFul };
+            for (int i = 0; i < 4; i++) { LaunchExitReason(NOTHUNG[i], w, 240); if (w[0]) return 9316; }
             {   static const struct { const char *log; const wchar_t *want; } DIED[] = {
                     { "DLSS: asking the video driver for the graphics device; 1.0 of 20.0 GB left\n", L"DLSS started" },
                     { "DLSS: asking the video driver for the graphics device\nDLSS: graphics device ready\nx\n", NULL },
