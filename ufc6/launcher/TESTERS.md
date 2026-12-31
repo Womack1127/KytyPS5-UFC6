@@ -1,21 +1,29 @@
 **This is an untested test version.** It passes our automatic checks, but nobody has played the game on this exact version yet. It may crash or run worse than v1.3.6. If you just want to play, stay on v1.3.6.
 
-Download the zip for your card: **UFC6-Kyty-v1.3.7-test8.zip** (NVIDIA) or **UFC6-Kyty-v1.3.7-test8-AMD.zip** (AMD).
+Download the zip for your card: **UFC6-Kyty-v1.3.7-test9.zip** (NVIDIA) or **UFC6-Kyty-v1.3.7-test9-AMD.zip** (AMD).
 
 **How to try it**
 1. Extract it into a new folder. Do not copy it over your normal one.
 2. Copy the `_SaveData` folder from your normal folder into the new one, so your real saves stay safe.
 3. Start `UFC6-Launcher.exe` and play a few fights. The first start builds the shaders again and can stutter.
 
-**From test 2 to test 7:** the launcher offers this one when you start it. **From test 1:** please download it yourself.
+**From test 2 to test 8:** the launcher offers this one when you start it. **From test 1:** please download it yourself.
 
 **What this version is for**
-**Test 8 is test 7 with one repair** (see "New since test 7"). If you are on test 7, please take it: the repair is for the speed-up that the launcher tries by itself.
+Test 7 and 8 sent us 24 reports from 10 PCs. Thank you: this version is built on what they showed. Fights ask for 4,000 to 6,000 draws a frame, the main graphics thread is the limit on every PC (also on a Ryzen 9 with an RTX 4090), and on four PCs the draw workers of Multi-thread rendering switched themselves off in the middle of a game. Test 9 does not make the game faster yet. It measures better, it is more careful with the speed-up it tries, and it tells us where the workers get stuck.
 
-You do not have to paste or measure anything. Say *Yes* when the launcher asks about reports at its first start, then just play: the launcher sends what we need after a game, and it tries a new speed-up by itself in some of your games. It also speaks five more languages. Nothing in "New since test 6" was tried in the game or on a real Windows PC, so **your games are the test.**
+You do not have to paste or measure anything. Say *Yes* when the launcher asks about reports, then just play. Nothing in "New since test 8" was tried in the game or on a real Windows PC, so **your games are the test.**
 
 **New since test 8**
 - **This test version starts the game only when it may send reports:** test versions are there to find faults before a release, and that only works when your reports reach us. So the launcher asks everybody once more, also if you answered in an earlier test version, and shows again what is in a report and what is taken out first. With *Yes*, everything works as before. Without it, the settings, the controls, the cheats pages, updates and **Report a problem** still work, but PLAY shows the question instead of starting the game. If you would rather not send reports, that is fine: please use the [release version](https://github.com/Womack1127/KytyPS5-UFC6/releases/latest). It never sends reports by itself and asks nothing about them. A report that cannot get through (no internet, a firewall) never keeps you from playing. What is sent, at most five a day, has not changed.
+- **A new name:** the launcher is called *Haymaker by Womack* now. The program's file name, your settings and your saves stay as they are.
+- **Reports say more:** one line for the whole game (FPS in fights: median, lowest, highest; the slowest 1% of frames in ms), frame times every 30 seconds, how busy the processor's threads were, and what one fight frame is made of (shadow maps, passes, crowd). If the game gives up on its draw workers or stops for 12 seconds, the report also carries the lines that say where the engine's drawing threads stood, with names of program files and functions (a file name with anything but plain letters is taken out). The question shows all of this.
+- **A no is kept more strictly:** in test 7 and 8, a report that Google's form found too large was sent again smaller, up to four times, without looking at your answer again. If you switched reports off in those seconds, the smaller ones still went. Now the answer is read again before every send.
+- **The speed-up that the launcher tries by itself, more careful:** (1) the part underneath it (descriptor buffers) is no longer tried on its own: it gave no FPS where it ran and ended the game on three PCs. (2) The comparison games found "differences" on two PCs. As far as we can tell they were a fault of the comparison and not of the speed-up; the comparison is repaired and those PCs are compared again. (3) Two normal games come before each comparison game, and at most ten comparison games are tried. (4) If a comparison or speed-up game ends badly on your PC, the speed-up stays off there, also in later versions, until we have repaired the cause. (5) A game that lost its draw workers counts neither for nor against the speed-up. (6) The engine counts whether every remembered draw was really drawn, and the launcher switches the speed-up off when that does not add up (that was the fault of test 7).
+- **"The game's window stopped answering":** when Windows or you close a game whose window no longer answers, the launcher says so instead of calling it an unknown crash. The first start after an update is slow, because the shaders are built again: give it time.
+- **A `mods` folder (for modders, off unless the folder is there):** files in a folder named `mods` beside the engine are used in place of the game's files of the same name; the game folder itself is only read, never written. Program code in `mods` is left out. Paths that climb out of their folder are refused. To switch it off: `KYTY_MODS=0` in launcher-env.txt.
+- **Two players:** only player 1's gamepad opens our menu, a gamepad that is pulled out is reported to the game, the one that comes back gets its player again, and Settings has a row *Player 1 plays with: Controller / Keyboard*.
+- **Not in this version:** changes to the draw workers themselves. We first want to see where they get stuck.
 
 **New since test 7 (already in test 8)**
 - **The drawing shortcut left out shadows (a fault of test 7, repaired):** in games in which the launcher had switched the shortcut fully on, repeated draws that only write depth were left out. That is mostly shadows, so such a game could look wrong, and it may have shown more FPS than is real, because it did less work. Now such draws are always drawn the normal way. The launcher starts its tries from the beginning in this version, so a shortcut that you switched off in test 7 is tried again. Please keep clicking *Yes, switch it off* when a game with it looks wrong.
