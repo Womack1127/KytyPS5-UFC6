@@ -839,6 +839,7 @@ void CheckDepthPasses(VulkanHarness &vulkan, bool check) {
       wrong += std::string(wrong.empty() ? "" : "; ") + what + ": " + std::to_string(differ) + " values differ, first: " + first;
     }
     Require(name, what, seen.color_hits >= 10, "the color pass has no templates");
+    Require(name, what, seen.hits == 0, std::to_string(seen.hits) + " draws into a depth target alone are hits: they have to go the normal way");
   }
   Require(name, "depth passes", wrong.empty(), wrong);
   const auto line = DrawTemplateCounts::TheBook().TakeLine({});

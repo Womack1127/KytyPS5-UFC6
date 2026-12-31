@@ -227,6 +227,7 @@ void CheckRandomGames(VulkanHarness &vulkan, bool check) {
               static_cast<unsigned long long>(hits), static_cast<unsigned long long>(depth_draws), static_cast<unsigned long long>(depth_hits),
               static_cast<unsigned long long>(looked), bad);
   Require(name, "games", bad == 0, std::to_string(bad) + " of " + std::to_string(count) + " games look different. " + first);
+  Require(name, "depth target alone", depth_hits == 0, std::to_string(depth_hits) + " draws into a depth target alone are hits: they have to go the normal way");
   Require(name, "hits", hits > count && depth_draws > 5 * uint64_t{count}, "too few to say anything");
   const auto line = DrawTemplateCounts::TheBook().TakeLine({});
   Require(name, "check mode", !check || (line.find(" verify-diff=0/") != std::string::npos && line.find(" verify-diff=0/0 ") == std::string::npos), line);
