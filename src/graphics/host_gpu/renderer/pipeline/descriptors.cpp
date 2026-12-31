@@ -6052,6 +6052,7 @@ void RenderExecutor::CommitTemplateDescriptorBuffer(
 	const bool cross_v2  = CrossBufferCacheV2Enabled();
 	const auto map_gen   = Libs::LibKernel::Memory::RangeMapGeneration() + 1u;
 	uint64_t   buf_set   = buf_cache.BufferSetGeneration();
+	const auto buf_set_before = buf_set;
 	const auto gc_tick   = buf_cache.GcTick() + 1u;
 	const auto image_set = tex_cache.m_image_set_generation.load(std::memory_order_acquire);
 	if (cross_v2 && m_cross_buffer_cache_v2.empty()) [[unlikely]] {
@@ -6613,6 +6614,13 @@ void RenderExecutor::CommitTemplateDescriptorBuffer(
 			std::ranges::copy(shader_data_span, push_data.dwords.begin() + layout.push_data_start_dword);
 			has_push_data = true;
 		}
+	}
+
+	// A look-up above can have joined a buffer that this draw writes, and that was looked up before it, into a new one: the
+	// write would go into the old one and be lost. Once more, with all buffers there. (The normal way finds them all first.)
+	if (emit_vulkan && payload.has_shader_write && buf_cache.BufferSetGeneration() != buf_set_before) [[unlikely]] {
+		CommitTemplateDescriptorBuffer(buffer, pipeline, payload, runtimes, emit_vulkan, out_result, out_stats, verify_full_stages);
+		return;
 	}
 
 	if (payload_set_rebaked[0] && payload.set0_aligned != 0) [[unlikely]] {

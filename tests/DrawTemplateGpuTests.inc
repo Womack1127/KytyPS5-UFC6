@@ -187,7 +187,7 @@ public:
   }
   // Which pixel shader: with a second buffer that it reads or writes; ManyWords: one that it reads, and so much user data
   // together with the vertex shader's that push words have no room for it.
-  enum class Second { None, Reads, Writes, ManyWords };
+  enum class Second { None, Reads, Writes, ManyWords, WritesFirst };
   void Pixel(Second second) {
     const auto many = static_cast<size_t>(second == Second::ManyWords);
     shaders.SetPsShaderBase(reinterpret_cast<uint64_t>(m_pixel[static_cast<size_t>(second)].data()));
@@ -264,6 +264,9 @@ private:
       AppendVMovLiteral(&code, 20, 0x3f000000u);
       AppendVMovLiteral(&code, 21, 0x3f000000u);
       AppendVMovU32(&code, 30, 0);
+      if (i == static_cast<size_t>(Second::WritesFirst)) { // The buffer that it writes is its first one.
+        code.insert(code.end(), {EncodeVop1(0x01, 2, 20), EncodeMubuf0(0x1c), EncodeMubuf1(2, 4, 30)});
+      }
       code.insert(code.end(), {EncodeMimg0(0x27, 1), EncodeMimg1(0, 20, 0, 2), EncodeMubuf0(0x0c), EncodeMubuf1(1, 3, 30),
                                EncodeVop1(0x01, 2, 20)});
       if (i == static_cast<size_t>(Second::Reads) || i == static_cast<size_t>(Second::ManyWords)) {
@@ -341,7 +344,7 @@ public:
 
 private:
   std::array<std::vector<u32>, 2> m_vertex;
-  std::array<std::vector<u32>, 4> m_pixel;
+  std::array<std::vector<u32>, 5> m_pixel;
   uint32_t m_writes = 0;
 };
 
@@ -931,6 +934,32 @@ void CheckDrawTemplateHit(VulkanHarness &vulkan) {
       draw(i > 1, "a shader that writes");
     }
     picture("a shader that writes", 119.0f, 3.0f);
+
+    // A hit that writes a buffer and then, for the next one, needs a new buffer that takes the first one in.
+    constexpr uint64_t joined = DrawTemplateScene::Base + 0xc0000, inside = joined + 0x10000;
+    scene.Pixel(DrawTemplateScene::Second::WritesFirst);
+    scene.Buffer(12, DrawTemplateScene::Constants, 4);
+    scene.Buffer(16, inside, 16);
+    for (uint32_t i = 0; i < 3; i++) {
+      scene.Frame();
+      scene.Word(20.0f + static_cast<float>(i));
+      draw(i == 2, "a shader that writes first");
+    }
+    scene.Buffer(12, joined, 0x8000);
+    scene.Word(30.0f);
+    const auto set = scene.context.GetBufferCache().BufferSetGeneration();
+    draw(true, "buffers joined in the middle of a hit");
+    Require(name, "joined buffers", scene.context.GetBufferCache().BufferSetGeneration() != set, "no buffer was joined");
+    picture("buffers joined in the middle of a hit", 0.0f, 30.0f);
+    scene.Pixel(DrawTemplateScene::Second::None); // Green is what that draw wrote.
+    scene.Buffer(12, inside, 4);
+    for (uint32_t i = 0; i < 3; i++) {
+      scene.Frame();
+      scene.Draw();
+    }
+    (void)book.TakeLine({});
+    picture("what was written into the joined buffer", 30.0f, 30.0f);
+    scene.Buffer(12, DrawTemplateScene::Large + 4, 0x3000);
 
     // A hit whose upload finds the ring full of this submission's own data: the engine submits in the middle of the draw and
     // goes on with a new command buffer.
