@@ -683,5 +683,167 @@ void CheckHitLayouts(VulkanHarness &vulkan) {
   std::printf("[gpu]     %-32s ok\n", name);
 }
 
+// The same few frames with templates and without one: passes into a depth target alone, as shadow maps and depth passes are, and
+// a color pass behind them that draws only where the depth is the one of such a pass. Every value of depth, stencil and color
+// has to be the same. (--draw-template-depth-only; with --draw-template-depth-check-only the check mode is on.)
+enum class DepthPass { PixelShaderNotUsed, NoPixelShader, AlphaTest };
+struct DepthPassResult {
+  std::vector<std::vector<u32>> frames; // of each: depth, stencil, color
+  uint32_t draws = 0, hits = 0;         // into the depth target alone
+  uint32_t color_hits = 0;
+};
+
+DepthPassResult PlayDepthPasses(VulkanHarness &vulkan, DepthPass kind, bool templates) {
+  constexpr const char *name = "DrawTemplateDepth";
+  using Scene = DrawTemplateScene;
+  using Access = DrawTemplateTestAccess;
+  DepthPassResult result;
+  auto graphics = std::make_unique<GraphicContext>();
+  vulkan.OwnContext(*graphics);
+  {
+    Scene scene(*graphics);
+    auto &registers = scene.registers;
+    auto &book = DrawTemplateCounts::TheBook();
+    // Alpha test: a pixel stays where its column (v2) is less than 16 times the sum of a picture, a buffer and the user word.
+    // It has no color.
+    static std::vector<u32> alpha;
+    if (alpha.empty()) {
+      AppendVMovLiteral(&alpha, 20, 0x3f000000u);
+      AppendVMovLiteral(&alpha, 21, 0x3f000000u);
+      AppendVMovU32(&alpha, 30, 0);
+      AppendVMovLiteral(&alpha, 7, 0x41800000u);
+      alpha.insert(alpha.end(), {EncodeMimg0(0x27, 1), EncodeMimg1(4, 20, 0, 2), EncodeMubuf0(0x0c), EncodeMubuf1(5, 3, 30),
+                                 EncodeVop2(0x03, 6, Vgpr(4), 5), EncodeVop2(0x03, 6, 20, 6), EncodeVop2(0x08, 6, Vgpr(7), 6),
+                                 EncodeVopc(0x14, Vgpr(6), 2), EncodeExp0(0x09, 0, true, false, true), EncodeExp1(0, 0, 0, 0)});
+      AppendEnd(&alpha);
+      ShaderMapUserData(reinterpret_cast<uint64_t>(alpha.data()),
+                        {.type = Prospero::ShaderBinaryType::kPs, .code_size_bytes = static_cast<uint32_t>(alpha.size() * sizeof(u32))});
+    }
+    constexpr auto add = static_cast<uint8_t>(Prospero::StencilOp::kAddWrap), zero = static_cast<uint8_t>(Prospero::StencilOp::kZero),
+                   keep = static_cast<uint8_t>(Prospero::StencilOp::kKeep);
+    registers.SetStencilMask({0, 0xff, 0xff, 1, 0, 0xff, 0xff, 1});
+    const auto offset = registers.GetPolyOffset();
+    const auto draw = [&](uint32_t key, bool color, vk::CompareOp compare, bool write, uint8_t stencil, uint64_t corners, float height, float word) {
+      HW::DepthControl control{};
+      control.z_enable = true;
+      control.z_write_enable = write;
+      control.zfunc = static_cast<uint8_t>(compare);
+      control.stencilfunc = control.stencilfunc_bf = static_cast<uint8_t>(vk::CompareOp::eAlways);
+      control.stencil_enable = control.backface_enable = true;
+      registers.SetDepthControl(control);
+      registers.SetStencilControl({stencil, stencil, stencil, stencil, stencil, stencil});
+      registers.SetRenderTargetMask(color ? 0xf00f : 0);
+      registers.SetShaderMask(color ? 0xf00f : 0);
+      const bool test = !color && kind == DepthPass::AlphaTest;
+      registers.SetDepthShaderControl({.shader_kill_enable = test});
+      registers.SetPsInputEna(test ? 0x102 : 2);
+      registers.SetPsInputAddr(test ? 0x102 : 2);
+      scene.Pixel(Scene::Second::None);
+      if (!color && kind != DepthPass::PixelShaderNotUsed) {
+        scene.shaders.SetPsShaderBase(kind == DepthPass::AlphaTest ? reinterpret_cast<uint64_t>(alpha.data()) : 0);
+      }
+      scene.Corners(corners);
+      scene.Height(height);
+      scene.Word(word);
+      scene.Key(50000 + key);
+      if (!templates) {
+        Access::Forget(scene.executor);
+      }
+      (void)book.TakeLine({});
+      scene.Draw();
+      const bool hit = book.TakeLine({}).find(" hits=1/1 ") != std::string::npos;
+      Require(name, "normal way", templates || !hit, "a hit without a template");
+      result.draws += color ? 0u : 1u;
+      (color ? result.color_hits : result.hits) += hit ? 1u : 0u;
+    };
+    const auto scissor = [&](int from, int to) { registers.SetViewportScissor(0, from, from, to, to, false); };
+    const auto viewport = [&](float scale, float at) { registers.SetViewportScaleOffset(0, scale, at, scale, at, 0.5f, 0.5f); };
+    constexpr uint64_t whole = Scene::Base + 0x34000;
+    constexpr uint32_t side = Scene::Extent;
+    scene.Buffer(12, Scene::Constants, 4); // 0.5
+    for (uint32_t frame = 0; frame < 8; frame++) {
+      scene.Frame();
+      const float moved = static_cast<float>(frame) / 64.0f; // what moves in a game: user data, no register
+      using Compare = vk::CompareOp;
+      for (const bool second : {false, true}) { // two maps, one behind the other
+        scene.DepthTarget(second);
+        const uint32_t map = second ? 10 : 0; // (Other registers, so another key.)
+        draw(map + 0, false, Compare::eAlways, true, zero, whole, 0.9f, 10); // all of it, as a clear is
+        draw(map + 1, false, Compare::eLess, true, add, Scene::SmallCorners, 0.5f + moved, -0.5f + moved);
+        scissor(6, 25);
+        draw(map + 2, false, Compare::eLess, true, add, whole, 0.4f - moved, -0.25f);
+        scissor(0, side);
+        viewport(8, 20);
+        auto pushed = offset;
+        pushed.front_offset = pushed.back_offset = 4096;
+        registers.SetPolyOffset(pushed);
+        draw(map + 3, false, Compare::eLess, true, add, whole, 0.3f + moved, 0.5f);
+        registers.SetPolyOffset(offset);
+        viewport(16, 16);
+        draw(map + 4, false, Compare::eLessOrEqual, false, add, whole, 0.45f, 0.1f); // the stencil alone
+      }
+      scene.DepthTarget(false);
+      draw(5, true, Compare::eAlways, false, keep, whole, 0, 0); // the color pass: blue 0, then only where the depth is that of draw 1
+      draw(6, true, Compare::eEqual, false, keep, Scene::SmallCorners, 0.5f + moved, static_cast<float>(frame + 1));
+      auto &seen = result.frames.emplace_back();
+      const auto targets = Access::Targets(scene.executor);
+      const auto add_plane = [&](ImageId id, bool stencil) {
+        const auto pixels = vulkan.ReadCachedTexel(name, scene.context, id, {}, {side, side, 1}, 0, 0, stencil);
+        seen.insert(seen.end(), pixels.begin(), pixels.end());
+      };
+      add_plane(targets[2], false);
+      add_plane(targets[2], true);
+      add_plane(targets[0], false);
+      const auto maps = TextureCacheTestAccess::FindImages(scene.context.GetTextureCache(), Scene::Base + 0x80000, 0x1000, false);
+      Require(name, "second map", maps.size() == 1, std::to_string(maps.size()) + " pictures");
+      add_plane(maps[0], false);
+      add_plane(maps[0], true);
+    }
+  }
+  EndTestContext(graphics);
+  return result;
+}
+
 } // namespace
+
+void CheckDepthPasses(VulkanHarness &vulkan, bool check) {
+  constexpr const char *name = "DrawTemplateDepth";
+  std::string wrong;
+  for (const auto &[kind, what] : {std::pair{DepthPass::PixelShaderNotUsed, "a pixel shader that is not used"}, std::pair{DepthPass::NoPixelShader, "no pixel shader"},
+                                   std::pair{DepthPass::AlphaTest, "a pixel shader with an alpha test"}}) {
+    const auto wanted = PlayDepthPasses(vulkan, kind, false);
+    const auto seen = PlayDepthPasses(vulkan, kind, true);
+    // The scene has to show each of its draws: depths and stencil counts of all of them.
+    std::set<u32> depths, stencils;
+    constexpr size_t plane = size_t{DrawTemplateScene::Extent} * DrawTemplateScene::Extent;
+    for (size_t i = 0; i < plane; i++) {
+      depths.insert(wanted.frames.back()[i]);
+    }
+    for (size_t i = plane; i < plane + plane / 4; i++) {
+      stencils.insert(wanted.frames.back()[i]);
+    }
+    Require(name, what, depths.size() >= 4 && stencils.size() >= 3, std::to_string(depths.size()) + " depths, " + std::to_string(stencils.size()) + " groups of stencil values");
+    size_t differ = 0;
+    std::string first;
+    for (size_t frame = 0; frame < wanted.frames.size(); frame++) {
+      Require(name, what, wanted.frames[frame].size() == seen.frames[frame].size(), "sizes");
+      for (size_t i = 0; i < wanted.frames[frame].size(); i++) {
+        if (wanted.frames[frame][i] != seen.frames[frame][i] && differ++ == 0) {
+          first = "frame " + std::to_string(frame) + ", value " + std::to_string(i);
+        }
+      }
+    }
+    std::printf("[gpu]     %-32s %s: %u draws, %u of them hits; %u hits in the color pass; %zu values differ%s%s\n", name, what, seen.draws, seen.hits, seen.color_hits,
+                differ, differ != 0 ? ", first: " : "", first.c_str());
+    if (differ != 0) {
+      wrong += std::string(wrong.empty() ? "" : "; ") + what + ": " + std::to_string(differ) + " values differ, first: " + first;
+    }
+    Require(name, what, seen.color_hits >= 10, "the color pass has no templates");
+  }
+  Require(name, "depth passes", wrong.empty(), wrong);
+  const auto line = DrawTemplateCounts::TheBook().TakeLine({});
+  Require(name, "check mode", !check || (line.find(" verify-diff=0/") != std::string::npos && line.find(" verify-diff=0/0 ") == std::string::npos), line);
+  std::printf("[gpu]     %-32s ok\n", name);
+}
+
 } // namespace Libs::Graphics

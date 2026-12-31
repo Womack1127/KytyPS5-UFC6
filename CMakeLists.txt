@@ -1100,6 +1100,12 @@ if(BUILD_TESTING)
 	         COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --descriptor-buffer-only)
 	add_test(NAME descriptor_buffer_check_gpu
 	         COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --descriptor-buffer-check-only)
+	# Draws into a depth target alone, and random games, with templates and without.
+	foreach(group depth depth-check random random-check)
+		string(REPLACE "-" "_" test_name "draw_template_${group}_gpu")
+		add_test(NAME ${test_name}
+		         COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --draw-template-${group}-only)
+	endforeach()
 	# Every descriptor set of the engine's own steps goes through engineSets.h.
 	add_test(NAME engine_sets
 	         COMMAND ${CMAKE_COMMAND} -DSRC=${CMAKE_CURRENT_SOURCE_DIR}/src -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/engineSets.cmake)
