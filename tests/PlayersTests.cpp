@@ -120,25 +120,59 @@ double GetTimeMs() {
 }
 } // namespace Loader::Timer
 
-// The overlay's part for gamepad presses, as it stands in systemOverlay.cpp, with a menu that only counts.
+// The overlay's part for gamepad presses, our menu's keys and the keyboard's presses, as they stand in the engine's files. The menu
+// here has the first, the last and the players' row; the first and the last only count.
 namespace Overlay {
 using namespace Libs;
 enum class DebugMenuKey { Up, Down, Left, Right, Enter, Close };
-bool g_input_active = false;
-bool g_menu         = false;
-int  g_enters       = 0;
-bool DebugMenuOpen() { return g_menu; }
-void ToggleDebugMenu() { g_menu = !g_menu; }
-void PressDebugMenuKey(DebugMenuKey key) {
-	g_enters += key == DebugMenuKey::Enter;
-	g_menu = g_menu && key != DebugMenuKey::Close;
+enum class MenuRow { Resume, Credits, Capture, FrameCapture, SwapPlayers, Quit };
+bool                  g_input_active = false;
+std::atomic<bool>     g_menu_open {false};
+std::atomic<int>      g_menu_row {0};
+std::atomic<uint64_t> g_revision {0};
+int                   g_quits = 0; // Presses of Enter on "Quit game".
+int                   g_notes = 0;
+bool DebugMenuOpen() { return g_menu_open; }
+void ToggleDebugMenu() {
+	g_menu_open = !g_menu_open;
+	g_menu_row  = 0;
 }
+void ShowPlayers() { g_notes++; }
+std::vector<MenuRow> MenuRows() {
+	std::vector<MenuRow> rows {MenuRow::Resume};
+#define PLAYERS_ROW
+#include "players_cut.inc"
+#undef PLAYERS_ROW
+	rows.push_back(MenuRow::Quit);
+	return rows;
+}
+void ChangeRow(MenuRow row, int delta) {
+	switch (row) {
+#define PLAYERS_SWAP
+#include "players_cut.inc"
+#undef PLAYERS_SWAP
+		case MenuRow::Quit: g_quits++; break;
+		default: break;
+	}
+}
+#define PLAYERS_KEYS
+#include "players_cut.inc"
+#undef PLAYERS_KEYS
 // true: the press was the menu's, the game does not get it.
 bool Take(const SDL_Event& event) {
+#define PLAYERS_PADS
 #include "players_cut.inc"
+#undef PLAYERS_PADS
 	return false;
 }
 } // namespace Overlay
+
+namespace Keyboard {
+using namespace Libs;
+#define PLAYERS_KEYBOARD
+#include "players_cut.inc"
+#undef PLAYERS_KEYBOARD
+} // namespace Keyboard
 
 namespace {
 using namespace Libs::Controller;
@@ -159,6 +193,7 @@ bool Press(int id, SDL_GamepadButton button) { // true: the game got it
 	event.type          = SDL_EVENT_GAMEPAD_BUTTON_DOWN;
 	event.gbutton.which = static_cast<SDL_JoystickID>(id);
 	event.gbutton.button = button;
+	NotePress(id);
 	if (Overlay::Take(event)) {
 		return false;
 	}
@@ -192,8 +227,9 @@ struct Game {
 	explicit Game(bool two) {
 		g_pads.clear();
 		g_now          = 1000;
-		Overlay::g_menu = false;
-		Overlay::g_enters = 0;
+		Overlay::g_menu_open = false;
+		Overlay::g_menu_row  = 0;
+		Overlay::g_quits = 0;
 		Initialize();
 		Check(PadInit() == OK && PadOpen(Config::GetPlayerUserId(0), 0, 0, nullptr) == 1, "player 1's port did not open");
 		Check((PadOpen(Config::GetPlayerUserId(1), 0, 0, nullptr) == 2) == two, "player 2's port: open with two players only");
@@ -223,38 +259,39 @@ void TestMenu(bool two, bool any) {
 	PlugIn(2, GUEST);
 	PlugIn(3, GUEST); // It waits: nobody plays with it.
 	MenuButtons(1);
-	Check(Overlay::g_menu, "player 1's LB+RB+Start did not open the menu");
-	Check(!Press(1, SDL_GAMEPAD_BUTTON_SOUTH) && Overlay::g_enters == 1, "player 1's Cross did not reach the menu, or the game got it");
+	Check(Overlay::g_menu_open, "player 1's LB+RB+Start did not open the menu");
+	Tap(1, SDL_GAMEPAD_BUTTON_DPAD_UP); // To "Quit game", the last row.
+	Check(!Press(1, SDL_GAMEPAD_BUTTON_SOUTH) && Overlay::g_quits == 1, "player 1's Cross did not reach the menu, or the game got it");
 	Release(1, SDL_GAMEPAD_BUTTON_SOUTH);
 	for (const int id: {2, 3}) {
-		Overlay::g_enters = 0;
+		Overlay::g_quits = 0;
 		Tap(id, SDL_GAMEPAD_BUTTON_SOUTH);
 		Tap(id, SDL_GAMEPAD_BUTTON_SOUTH); // Twice on "Quit game" quits.
-		Check(Overlay::g_enters == (guest ? 2 : 0), "another gamepad's Cross in player 1's menu");
+		Check(Overlay::g_quits == (guest ? 2 : 0), "another gamepad's Cross in player 1's menu");
 		Tap(id, SDL_GAMEPAD_BUTTON_EAST);
-		Check(Overlay::g_menu != guest, "another gamepad's Circle in player 1's menu");
-		Overlay::g_menu = true;
+		Check(Overlay::g_menu_open != guest, "another gamepad's Circle in player 1's menu");
+		Overlay::g_menu_open = true;
 	}
 	if (two && !any) {
 		Check(Press(2, SDL_GAMEPAD_BUTTON_SOUTH) && Read(2).buttons == PAD_BUTTON_CROSS, "with player 1's menu open the game lost player 2's press");
 		Release(2, SDL_GAMEPAD_BUTTON_SOUTH);
 	}
 	MenuButtons(1);
-	Check(!Overlay::g_menu, "player 1's LB+RB+Start did not close the menu");
+	Check(!Overlay::g_menu_open, "player 1's LB+RB+Start did not close the menu");
 	for (const int id: {2, 3}) {
-		Overlay::g_menu = false;
+		Overlay::g_menu_open = false;
 		MenuButtons(id);
-		Check(Overlay::g_menu == guest, "another gamepad's LB+RB+Start");
+		Check(Overlay::g_menu_open == guest, "another gamepad's LB+RB+Start");
 	}
-	Overlay::g_menu = false;
+	Overlay::g_menu_open = false;
 	if (two && !any) {
 		g_pads[2].held[SDL_GAMEPAD_BUTTON_LEFT_SHOULDER] = g_pads[2].held[SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER] = true;
 		Check(Press(2, SDL_GAMEPAD_BUTTON_START) && Read(2).buttons == PAD_BUTTON_OPTIONS, "player 2's Start did not reach the game");
 	}
-	Overlay::g_menu = false;
+	Overlay::g_menu_open = false;
 	Unplug(1); // Player 1's pad is gone: he has Esc. The guest does not become the menu's master.
 	MenuButtons(2);
-	Check(Overlay::g_menu == guest, "LB+RB+Start of the other gamepad with player 1's unplugged");
+	Check(Overlay::g_menu_open == guest, "LB+RB+Start of the other gamepad with player 1's unplugged");
 }
 
 // What the game sees of a player in all three calls that say it.
@@ -281,12 +318,14 @@ std::string NoteTitle() {
 }
 void Key(uint32_t button, bool down) {
 	g_now += 1;
-	SetButton(HOST_INPUT_CONTROLLER_ID, button, down);
+	Keyboard::SetButton(button, down);
 }
 
 // One player: the game never hears of a lost gamepad and no note comes, as ever.
 void TestOnePlayerLost() {
 	Game game(false);
+	Check(Overlay::MenuRows().size() == 2, "one player: a row about players in the menu");
+	SwapPlayers();
 	PlugIn(1, HOST);
 	(void)Press(1, SDL_GAMEPAD_BUTTON_SOUTH);
 	Unplug(1);
@@ -362,7 +401,7 @@ void TestBothLost(const Pad& first, const Pad& second, bool known, const char* w
 		Unplug(swapped ? 1 : 2);
 		Unplug(swapped ? 2 : 1);
 		Check(!See(1).connected && !See(2).connected, "both are gone");
-		Check(NoteTitle() == "Both controllers disconnected: Connect them again. The screen then says who is player 1 and who is player 2.", "the note for both");
+		Check(NoteTitle() == "Both controllers disconnected: Connect player 1's controller first. The screen then says who is who.", "the note for both");
 		const int one = swapped ? 12 : 11; // Player 1's gamepad comes back with this number.
 		const int two = swapped ? 11 : 12;
 		PlugIn(11, swapped ? second : first);
@@ -374,6 +413,160 @@ void TestBothLost(const Pad& first, const Pad& second, bool known, const char* w
 		(void)Press(two, SDL_GAMEPAD_BUTTON_EAST);
 		Check(See(right ? 1 : 2).buttons == PAD_BUTTON_CROSS && See(right ? 2 : 1).buttons == PAD_BUTTON_CIRCLE, what);
 	}
+}
+
+const char* HostSeat(int id) { // Where this gamepad plays.
+	(void)Press(id, SDL_GAMEPAD_BUTTON_SOUTH);
+	const bool one = (Read(1).buttons & PAD_BUTTON_CROSS) != 0;
+	const bool two = (Read(2).buttons & PAD_BUTTON_CROSS) != 0;
+	Release(id, SDL_GAMEPAD_BUTTON_SOUTH);
+	return one && two ? "both" : one ? "player 1" : two ? "player 2" : "nobody";
+}
+#define CheckSeat(id, seat) Check(std::string(HostSeat(id)) == (seat), "the gamepad is not where it should be")
+
+// The guest's gamepad was the first, so the host is player 2. His ways to player 1.
+void TestHostBack() {
+	const auto start = [] {
+		PlugIn(1, GUEST);
+		PlugIn(2, HOST);
+		CheckSeat(2, "player 2");
+	};
+	const auto host_is_1 = [](int host, int guest) {
+		CheckSeat(host, "player 1");
+		CheckSeat(guest, "player 2");
+		MenuButtons(guest);
+		Check(!Overlay::g_menu_open, "the guest still has the menu");
+		MenuButtons(host);
+		Check(Overlay::g_menu_open, "the host does not have the menu");
+	};
+	{ // Both away, one after the other, and his own back first (either order).
+		for (const bool host_first: {false, true}) {
+			Game game(true);
+			start();
+			Unplug(host_first ? 2 : 1);
+			g_now += 3'000;
+			Unplug(host_first ? 1 : 2);
+			PlugIn(3, HOST);
+			PlugIn(4, GUEST);
+			host_is_1(3, 4);
+		}
+	}
+	{ // Both at once, but not back for a while.
+		Game game(true);
+		start();
+		Unplug(1);
+		Unplug(2);
+		g_now += 60'000;
+		PlugIn(3, HOST);
+		PlugIn(4, GUEST);
+		host_is_1(3, 4);
+	}
+	{ // Both quickly: his gamepad is known and goes back to player 2. Out and in once more, with the other one away: player 1.
+		Game game(true);
+		start();
+		Unplug(1);
+		Unplug(2);
+		PlugIn(3, HOST);
+		CheckSeat(3, "player 2");
+		Unplug(3);
+		PlugIn(4, HOST);
+		PlugIn(5, GUEST);
+		host_is_1(4, 5);
+	}
+	{ // One gamepad out and in twice while the other one plays on: nothing changes.
+		Game game(true);
+		start();
+		for (int id = 3; id < 6; id++) {
+			Unplug(id == 3 ? 2 : id - 1);
+			g_now += 5'000;
+			PlugIn(id, HOST);
+			CheckSeat(id, "player 2");
+		}
+		CheckSeat(1, "player 1");
+	}
+}
+
+// The row in our menu, from the keyboard (the guest's gamepad has the menu here) and from player 1's gamepad.
+void TestSwap() {
+	using Overlay::DebugMenuKey;
+	const auto swap_by_key = [] {
+		Overlay::ToggleDebugMenu(); // Esc
+		Overlay::PressDebugMenuKey(DebugMenuKey::Down);
+		Overlay::PressDebugMenuKey(DebugMenuKey::Right); // Only Enter does it.
+		Check(Overlay::g_menu_open, "Right swapped the players");
+		Overlay::PressDebugMenuKey(DebugMenuKey::Enter);
+	};
+	{
+		Game game(true);
+		PlugIn(1, GUEST);
+		PlugIn(2, HOST);
+		(void)Press(1, SDL_GAMEPAD_BUTTON_EAST);
+		const PadVibrationParam rumble {200, 100};
+		Check(PadSetVibration(1, &rumble) == OK && g_pads[1].motors[0] != 0, "no rumble to begin with");
+		const int notes = Overlay::g_notes;
+		swap_by_key();
+		Check(!Overlay::g_menu_open && Overlay::g_notes == notes + 1 && Overlay::g_quits == 0, "the row did not close the menu, or showed nothing");
+		Check(NoteTitle() == "Players swapped: Player 1: DualSense. Player 2: Xbox 360 Controller.", "the note about the swap");
+		Check(See(1).buttons == 0 && See(2).buttons == 0 && g_pads[1].motors[0] == 0, "a held button or the rumble went to the other player");
+		Check(See(1).connected && See(1).count == 1 && See(2).connected && See(2).count == 1, "the game saw a controller go");
+		Release(1, SDL_GAMEPAD_BUTTON_EAST);
+		CheckSeat(2, "player 1");
+		CheckSeat(1, "player 2");
+		MenuButtons(1);
+		Check(!Overlay::g_menu_open, "the guest still has the menu");
+		// Unplugged now: each comes back to his new place.
+		Unplug(2);
+		Check(!See(1).connected, "player 1 after the swap: the game is not told");
+		PlugIn(3, HOST);
+		CheckSeat(3, "player 1");
+		// Back, from the gamepad.
+		MenuButtons(3);
+		Tap(3, SDL_GAMEPAD_BUTTON_DPAD_DOWN);
+		Tap(3, SDL_GAMEPAD_BUTTON_SOUTH);
+		CheckSeat(3, "player 2");
+		CheckSeat(1, "player 1");
+	}
+	{ // Only the guest has a gamepad: the host takes the keyboard, and back.
+		Game game(true);
+		PlugIn(1, GUEST);
+		swap_by_key();
+		Check(NoteTitle() == "Players swapped: Player 1: keyboard. Player 2: Xbox 360 Controller.", "the note with a keyboard");
+		CheckSeat(1, "player 2");
+		Check(See(1).connected, "the host at the keyboard is not there");
+		PlugIn(2, HOST);
+		CheckSeat(2, "player 1");
+		Unplug(2);
+		swap_by_key();
+		CheckSeat(1, "player 1");
+		Check(See(1).connected && !See(2).connected, "after a swap with one gamepad");
+	}
+	{ // None at all.
+		Game game(true);
+		swap_by_key();
+		Check(See(1).connected && !See(2).connected && NoteTitle().empty(), "a swap without gamepads");
+	}
+}
+
+// Player 1 plays with the keyboard, and a gamepad beside it falls asleep.
+void TestIdlePad() {
+	Game game(true);
+	PlugIn(1, HOST);
+	PlugIn(2, GUEST);
+	Key(PAD_BUTTON_CROSS, true);
+	g_now += 60'000;
+	Unplug(1);
+	Check(See(1).connected && See(1).count == 1, "player 1 plays with the keyboard and was reported gone");
+	Check(NoteTitle() == "Player 1: controller disconnected: The keyboard is still player 1's.", "the note for an idle gamepad");
+	PlugIn(3, HOST);
+	(void)Press(3, SDL_GAMEPAD_BUTTON_SOUTH);
+	g_now += 1;
+	Unplug(3);
+	Check(!See(1).connected, "his last press was the gamepad's: the game has to hear of it");
+	PlugIn(4, HOST);
+	g_now += 1;
+	Keyboard::SetStickAxis(Axis::LeftX, true, false);
+	Unplug(4);
+	Check(See(1).connected, "a stick key is a key, too");
 }
 
 // A third gamepad waits, does nothing, and takes the place of the first one that goes.
@@ -518,12 +711,13 @@ void TestThreads() {
 void TestKeyboardPlayer() {
 	Game game(true);
 	Check(See(1).connected && !See(2).connected, "player 1 is there with his keyboard alone");
+	Check(Overlay::MenuRows().size() == 2, "a row that swaps players, with player 1 fixed to the keyboard");
 	PlugIn(1, GUEST);
 	(void)Press(1, SDL_GAMEPAD_BUTTON_EAST);
 	Key(PAD_BUTTON_CROSS, true);
 	Check(See(1).buttons == PAD_BUTTON_CROSS && See(2).buttons == PAD_BUTTON_CIRCLE, "keyboard against controller");
 	MenuButtons(1);
-	Check(!Overlay::g_menu, "the guest opened the menu of a host at the keyboard");
+	Check(!Overlay::g_menu_open, "the guest opened the menu of a host at the keyboard");
 	PlugIn(2, HOST);
 	(void)Press(2, SDL_GAMEPAD_BUTTON_START);
 	Check(See(1).buttons == PAD_BUTTON_CROSS && (See(2).buttons & PAD_BUTTON_OPTIONS) == 0, "a waiting gamepad plays");
@@ -576,6 +770,9 @@ int main(int argc, char** argv) {
 		TestThreads();
 		TestLostThenKeyboard();
 		TestWaiting();
+		TestHostBack();
+		TestSwap();
+		TestIdlePad();
 		Pad host2   = HOST;
 		host2.serial = "bb-02";
 		TestBothLost(HOST, GUEST, true, "two kinds of controller: each is known by its kind");

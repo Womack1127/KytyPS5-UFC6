@@ -1001,6 +1001,15 @@ void ShowPlayerNote(std::string title, std::string text) {
 	g_player_notes.fetch_add(1, std::memory_order_acq_rel);
 }
 
+// Two players: a note on screen when a gamepad went or came back, and whose it is.
+void ShowPlayers() {
+	std::string title;
+	std::string text;
+	if (Controller::TakePlayerNote(&title, &text)) {
+		ShowPlayerNote(std::move(title), std::move(text));
+	}
+}
+
 void NotifyTrophyUnlocked(std::string_view name, int32_t grade,
                           std::span<const std::byte> icon_png) {
 	std::scoped_lock lock(g_trophy_notification_mutex);

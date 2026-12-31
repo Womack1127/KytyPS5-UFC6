@@ -93,14 +93,18 @@ int  GetActiveControllerId();
 bool ControlsMenu(int id);
 // Two players: what the screen should say after a gamepad came or went (window.cpp asks behind each). false: nothing.
 bool TakePlayerNote(std::string* title, std::string* text);
-// The window thread's, for the "pad-player" lines (KYTY_PAD_PLAYERS, two players): a gamepad's button went down; and once per
-// round of its loop, which writes the lines every 30 seconds.
+// Two players, neither fixed to the keyboard: player 1's and player 2's gamepads change places (our menu's row; window thread).
+bool CanSwapPlayers();
+void SwapPlayers();
+// The window thread's, two players: a key that plays, or the mouse as a stick; a gamepad's button. (Which one player 1 used last.)
+void NoteKey();
+void NotePress(int id);
+// Once per round of the window thread's loop: the "pad-player" lines every 30 seconds (KYTY_PAD_PLAYERS, two players).
 //   pad-player 1: ps5, reads 3750 (list 0), longest pause 17 ms, presses 212, lost 0, full 0, unplugs 0 | run: presses 1212, lost 0, unplugs 1
 //     The device: ps5, xbox360 ..., keyboard, none (never had one), lost (unplugged, and the game was told). reads: how often the
 //     game read this player's pad (about 3750 are one every 8 ms), and how many of them asked for the list of states. lost:
 //     presses that were over before the game read again. full: reads that found the list overrun. run: since the start.
 //   pad-player 2: the same | waiting 1, their presses 12   (gamepads that nobody plays with, and what is pressed on them)
-void NotePress(int id);
 void ReportPlayers();
 
 enum class Setting { SpeakerVolume, VibrationIntensity, TriggerEffectIntensity };

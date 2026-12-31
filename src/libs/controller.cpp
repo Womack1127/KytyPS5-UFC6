@@ -1687,6 +1687,8 @@ struct Seat {
 	int         pad  = -1;
 	bool        lost = false; // He had one, `last`, and it was unplugged.
 	PadIdentity last;
+	uint64_t    lost_at = 0;     // ms
+	bool        alone   = false; // It came back to him while the other player's was still away.
 };
 
 // For the "pad-player" lines.
@@ -1704,6 +1706,9 @@ struct Seats {
 	std::array<SeatCounts, 2> counts;
 	uint32_t                  waiting_presses = 0; // since the last line
 	uint64_t                  report_at       = 0; // ms, 0: no line yet
+
+	uint64_t key_at = 0; // ms, player 1's last key and the last button of his gamepad
+	uint64_t pad_at = 0;
 };
 Seats g_seats;
 
@@ -1736,12 +1741,29 @@ int ChooseSeat(const PadIdentity& pad) {
 	return best;
 }
 
+// Both gamepads are away: whether each goes back to its player. Only for what goes and comes by itself (a USB hub, Bluetooth, the
+// PC's sleep): both went together and are soon back. Else the players did it, and the first one back is player 1's: that is
+// how a host gets there whose guest's gamepad was the first.
+bool WentByAccident() {
+	constexpr uint64_t TOGETHER_MS = 2'000;
+	constexpr uint64_t SOON_MS     = 10'000;
+	const auto [first, second]     = std::minmax(g_seats.seat[0].lost_at, g_seats.seat[1].lost_at);
+	return second - first <= TOGETHER_MS && SDL_GetTicks() - second <= SOON_MS;
+}
+
+void ForgetPads() {
+	for (auto& seat: g_seats.seat) {
+		seat.last = {};
+	}
+}
+
 void Sit(int player, int id, PadIdentity identity) {
 	auto& seat = g_seats.seat[player];
 	seat       = {.pad = id, .last = std::move(identity)};
 	if (player == 0) {
 		g_controller->Connect(id);
 		g_controller->SetLost(false);
+		g_seats.pad_at = SDL_GetTicks();
 	} else {
 		g_p2_device.store(id, std::memory_order_relaxed);
 		g_controller2->Connect(id);
@@ -1762,6 +1784,9 @@ void ConnectPlayers(int id) {
 	    std::find(g_seats.waiting.begin(), g_seats.waiting.end(), id) != g_seats.waiting.end()) {
 		return;
 	}
+	if (g_seats.seat[0].lost && g_seats.seat[1].lost && !WentByAccident()) {
+		ForgetPads();
+	}
 	auto      identity = Identify(id);
 	const int player   = ChooseSeat(identity);
 	if (player < 0) {
@@ -1772,6 +1797,8 @@ void ConnectPlayers(int id) {
 	}
 	const bool back = g_seats.seat[player].lost;
 	Sit(player, id, std::move(identity));
+	g_seats.seat[player].alone     = back && g_seats.seat[1 - player].lost;
+	g_seats.seat[1 - player].alone = false;
 	if (back) {
 		const auto& other = g_seats.seat[1 - player];
 		auto        text  = g_seats.seat[player].last.name;
@@ -1794,6 +1821,10 @@ void DisconnectPlayers(int id) {
 	auto& seat = g_seats.seat[player];
 	seat.pad   = -1;
 	seat.lost  = true;
+	seat.lost_at = SDL_GetTicks();
+	if (std::exchange(seat.alone, false) && g_seats.seat[1 - player].lost) {
+		ForgetPads(); // Unplugged again with the other one still away: he wants the other place.
+	}
 	g_seats.counts[player].unplugs++;
 	if (player == 0) {
 		g_controller->Disconnect(id);
@@ -1812,17 +1843,70 @@ void DisconnectPlayers(int id) {
 		Note(title, "The next controller takes over: " + g_seats.seat[player].last.name);
 		return;
 	}
-	if (player == 0) {
+	// His last press was a key: he plays with the keyboard, and only a gamepad beside it fell asleep.
+	const bool at_keyboard = player == 0 && g_seats.key_at > g_seats.pad_at;
+	if (player == 0 && !at_keyboard) {
 		g_controller->SetLost(true);
 	}
 	if (g_seats.seat[1 - player].lost) {
-		Note("Both controllers disconnected", "Connect them again. The screen then says who is player 1 and who is player 2.");
+		Note("Both controllers disconnected", "Connect player 1's controller first. The screen then says who is who.");
+	} else if (at_keyboard) {
+		Note(title, "The keyboard is still player 1's.");
 	} else {
 		Note(title, player == 0 ? "Connect it again. Or press a key to go on with the keyboard." : "Connect it again to go on.");
 	}
 }
 
+std::string PadName(int player) {
+	const auto& seat = g_seats.seat[player];
+	return seat.pad < 0 ? player == 0 ? "keyboard" : "no controller" : seat.last.name.empty() ? "controller" : seat.last.name;
+}
+
 } // namespace
+
+bool CanSwapPlayers() {
+	return g_controller2 != nullptr && !Player1OnKeyboard();
+}
+
+void SwapPlayers() {
+	if (!CanSwapPlayers()) {
+		return;
+	}
+	const std::scoped_lock lock(g_seats.mutex);
+	std::swap(g_seats.seat[0], g_seats.seat[1]);
+	const int one = g_seats.seat[0].pad;
+	const int two = g_seats.seat[1].pad;
+	if (one < 0 && two < 0) {
+		return;
+	}
+	(void)DualSenseHaptics::SetVibration(two, 0, 0, 0);
+	for (const int id: {one, two}) {
+		if (auto* pad = id >= 0 ? SDL_GetGamepadFromID(static_cast<SDL_JoystickID>(id)) : nullptr; pad != nullptr) {
+			(void)SDL_RumbleGamepad(pad, 0, 0, 0); // The other player's.
+		}
+	}
+	// The new one comes before the old one goes, so that the game does not see a player without a controller in between.
+	if (one >= 0) {
+		g_controller->Connect(one);
+	}
+	if (two >= 0) {
+		g_controller2->Connect(two);
+	}
+	g_p2_device.store(two, std::memory_order_relaxed);
+	if (two >= 0) {
+		g_controller->Disconnect(two);
+	}
+	if (one >= 0) {
+		g_controller2->Disconnect(one);
+	}
+	g_controller->SetLost(false); // Without a gamepad he has the keyboard: somebody has just chosen that.
+	g_seats.pad_at        = SDL_GetTicks();
+	g_seats.seat[0].alone = g_seats.seat[1].alone = false;
+	const auto who = "Player 1: " + PadName(0) + ". Player 2: " + PadName(1) + ".";
+	std::printf("pad: players swapped: gamepad %d is player 1, gamepad %d is player 2\n", one, two);
+	std::fflush(stdout);
+	Note("Players swapped", who);
+}
 
 // The waiting gamepads are nobody's: player 1's release turns them off and closes them, too.
 static void ReleaseSeats() {
@@ -1837,6 +1921,7 @@ static void ReleaseSeats() {
 		g_seats.counts          = {};
 		g_seats.waiting_presses = 0;
 		g_seats.report_at       = 0;
+		g_seats.key_at = g_seats.pad_at = 0;
 	}
 }
 
@@ -1854,9 +1939,19 @@ static const char* PadKind(int id) {
 	}
 }
 
-void NotePress(int id) {
-	if (PlayersWatched()) {
+void NoteKey() {
+	if (g_controller2 != nullptr) {
 		const std::scoped_lock lock(g_seats.mutex);
+		g_seats.key_at = SDL_GetTicks();
+	}
+}
+
+void NotePress(int id) {
+	if (g_controller2 != nullptr) {
+		const std::scoped_lock lock(g_seats.mutex);
+		if (id == g_seats.seat[0].pad) {
+			g_seats.pad_at = SDL_GetTicks();
+		}
 		if (std::find(g_seats.waiting.begin(), g_seats.waiting.end(), id) != g_seats.waiting.end()) {
 			g_seats.waiting_presses++;
 		}
