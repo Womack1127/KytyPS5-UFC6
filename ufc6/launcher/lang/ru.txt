@@ -416,8 +416,8 @@ en: Two players
 to: Два игрока
 
 # at: Settings > Controls > Two players, help text
-en: Play on one PC: the second controller is player 2. Connect both first.
-to: Игра на одном ПК: второй геймпад управляет игроком 2. Сначала подключите оба.
+en: The second controller is player 2. To swap: Esc in the game, Swap players. Or: both controllers off, wait 15 seconds, player 1's on first. Connect both first.
+to: На одном ПК: второй геймпад управляет игроком 2. Поменять местами: Esc в игре, «Swap players». Или выключите оба геймпада, подождите 15 секунд и первым включите геймпад игрока 1. Сначала подключите оба.
 
 # at: Settings > Game, name of a setting
 # note: The language the game speaks, not the launcher's
@@ -457,8 +457,8 @@ en: Online mode (Parsectagon)
 to: Онлайн-режим (Parsectagon)
 
 # at: Settings > Game > Online mode (Parsectagon), help text
-en: Turns on the Parsectagon overlay: online lobbies and its in-game menu (F10). Off keeps its menu and hotkeys out of the game.
-to: Включает оверлей Parsectagon: онлайн-лобби и меню в игре (F10). Если выключить, его меню и горячих клавиш в игре не будет.
+en: Online lobbies (F10). Turns on Two players, too, for your guest's controller. Off keeps the overlay's menu and hotkeys out of the game.
+to: Онлайн-лобби и меню в игре (F10). Включает и «Два игрока»: это нужно для геймпада гостя. Если выключить, меню и горячих клавиш Parsectagon в игре не будет.
 
 # at: Settings > Advanced, name of a setting
 en: Performance overlay
@@ -515,6 +515,23 @@ to: Масштабирование без режима PS5 Pro
 # at: Settings > Graphics > Upscaler without PS5 Pro mode, help text
 en: Only helps if your graphics card is the limit. No ray-traced shadows. In its one test, the game crashed.
 to: Помогает, только если FPS упирается в видеокарту. Без теней с трассировкой лучей. В тесте игра вылетела.
+
+# at: Settings > Controls, name of a setting
+en: Player 1 plays with
+to: Чем играет игрок 1
+
+# at: Settings > Controls > Player 1 plays with, help text
+en: Keyboard: the first controller is player 2, so one controller is enough.
+to: Клавиатура: первый геймпад управляет игроком 2, так что хватит одного геймпада.
+
+# at: Settings > Controls > Player 1 plays with, a choice (button; 2 share the row)
+# at: Controls page
+en: Controller
+to: Геймпад
+
+# at: Settings > Controls > Player 1 plays with, a choice (button; 2 share the row)
+en: Keyboard
+to: Клавиатура
 
 # at: Demo only
 en: Ready (kyty_emulator.exe)
@@ -853,12 +870,28 @@ en: NVIDIA frame generation already uses Reflex.
 to: Генерация кадров NVIDIA уже использует Reflex.
 
 # at: Settings, a row
+en: Only for two players. Turn on Two players above first.
+to: Только для двух игроков. Сначала включите «Два игрока» выше.
+
+# at: Settings, a row
 en: Your last start kept PS5 Pro mode: that copy of the game does not take this.
 to: При прошлом запуске режим PS5 Pro остался включен: эта копия игры не поддерживает такую настройку.
 
 # at: Settings, a row
 en: Doubles shown frames (60 to 120). Needs DLSS or FSR and a 120 Hz+ screen.
 to: Удваивает кадры на экране (с 60 до 120). Нужны DLSS или FSR и экран от 120 Гц.
+
+# at: Settings, a row
+en: For Online mode: your guest is player 2. To swap: Esc in the game, Swap players. Or: both controllers off, wait 15 seconds, player 1's on first.
+to: Для онлайн-режима: гость играет за игрока 2. Поменять местами: Esc в игре, «Swap players». Или выключите оба геймпада, подождите 15 секунд и первым включите геймпад игрока 1.
+
+# at: Settings, a row
+en: Off: in Online mode your guest's controller does nothing.
+to: Выключено: в онлайн-режиме геймпад гостя не работает.
+
+# at: Settings, a row
+en: Player 1 has the keyboard. The first controller is player 2.
+to: Игрок 1 играет на клавиатуре. Первый геймпад управляет игроком 2.
 
 # at: Settings, a row
 # at: Cheats pages
@@ -1146,10 +1179,6 @@ to: Нажмите...
 # at: Controls page
 en: Keyboard and mouse
 to: Клавиатура и мышь
-
-# at: Controls page
-en: Controller
-to: Геймпад
 
 # at: Controls page
 # note: Button

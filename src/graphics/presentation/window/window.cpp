@@ -409,13 +409,19 @@ static void GameEventController([[maybe_unused]] const EventController& f) {
 		}
 		int id = SDL_GetJoystickID(SDL_GetGamepadJoystick(pad));
 		Controller::Connect(id);
+		ShowPlayers();
 	}
 
 	if (f.removed) {
 		if (auto* pad = SDL_GetGamepadFromID(f.id); pad != nullptr) {
 			Controller::Disconnect(f.id);
 			SDL_CloseGamepad(pad);
+			ShowPlayers();
 		}
+	}
+
+	if (f.down) {
+		Controller::NotePress(f.id);
 	}
 
 	const auto& pad_map = GetPadMap();
@@ -930,6 +936,8 @@ void WindowContext::Run() {
 		} else if (timer.IsPaused()) {
 			timer.Resume();
 		}
+
+		Controller::ReportPlayers();
 
 		// The title follows the presented frames (UpdateTitle, called by the swapchain).
 		const auto wait_ms = static_cast<int>(title_interval_ms);

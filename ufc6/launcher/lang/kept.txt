@@ -105,7 +105,7 @@ FindGame: UFC 6( (compat|novo|Parsec))?\.exe  ==  a file name
 LaunchMakeReport: (UFC6-Report-%s|_gpu\.csv|%s\.zip|/select,"%s"|"%s\\tar\.exe" .*)  ==  files, commands
 (?:LaunchMakeReport|ReportPc|ReportGame|ReportSettings): (Windows %s %s \(build %lu\)|%s \(%lu threads\)|%s, %\.0f GB, driver %s|unknown|Launcher|Game|Shaders|On|Off|Default|Auto)  ==  goes into the report
 (?:LaunchMakeReport|ReportGame): (not found: no param\.json, and eboot\.bin is not a known UFC 6|in a \.zar file \(see the log for title and version\)| \(by eboot\.bin, no param\.json\)| \(left out: %S\))  ==  goes into the report
-(?:LaunchMakeReport|ReportSettings): (still running|closed normally \(exit code 0\)|closed with an error, exit code 0x%08lX|On \(not found in this game: PS5 Pro mode kept\))  ==  goes into the report
+(?:LaunchMakeReport|ReportSettings): (still running|closed normally \(exit code 0\)|closed with an error, exit code 0x%08lX|On \(not found in this game: PS5 Pro mode kept\)|On \(by Online mode\)|Off \(turned off by hand with Online mode on\))  ==  goes into the report
 v\d+(\.\d+)*(-test\d+)?  ==  the launcher's version
 (Key|RegKeyName): Software\\UFC6-(Cheats|Kyty-Launcher)  ==  a place in the registry
 ReportExtra: (developer|public)  ==  goes into the report

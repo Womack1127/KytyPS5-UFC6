@@ -416,8 +416,8 @@ en: Two players
 to: Dois jogadores
 
 # at: Settings > Controls > Two players, help text
-en: Play on one PC: the second controller is player 2. Connect both first.
-to: Para jogar no mesmo PC: o segundo controle é o jogador 2. Conecte os dois antes.
+en: The second controller is player 2. To swap: Esc in the game, Swap players. Or: both controllers off, wait 15 seconds, player 1's on first. Connect both first.
+to: No mesmo PC: o segundo controle é o jogador 2. Para trocar: Esc no jogo, "Swap players". Ou: desligue os dois controles, espere 15 segundos e ligue primeiro o do jogador 1. Conecte os dois antes.
 
 # at: Settings > Game, name of a setting
 # note: The language the game speaks, not the launcher's
@@ -457,8 +457,8 @@ en: Online mode (Parsectagon)
 to: Modo online (Parsectagon)
 
 # at: Settings > Game > Online mode (Parsectagon), help text
-en: Turns on the Parsectagon overlay: online lobbies and its in-game menu (F10). Off keeps its menu and hotkeys out of the game.
-to: Liga o overlay do Parsectagon: lobbies online e o menu dele dentro do jogo (F10). Desligado, o menu e as teclas de atalho dele ficam fora do jogo.
+en: Online lobbies (F10). Turns on Two players, too, for your guest's controller. Off keeps the overlay's menu and hotkeys out of the game.
+to: Lobbies online e um menu dentro do jogo (F10). Também liga "Dois jogadores", para o controle do seu convidado. Desligado, o menu e as teclas de atalho dele ficam fora do jogo.
 
 # at: Settings > Advanced, name of a setting
 en: Performance overlay
@@ -515,6 +515,23 @@ to: Upscaler sem o modo PS5 Pro
 # at: Settings > Graphics > Upscaler without PS5 Pro mode, help text
 en: Only helps if your graphics card is the limit. No ray-traced shadows. In its one test, the game crashed.
 to: Só ajuda se a sua placa de vídeo for o gargalo. Sem sombras com ray tracing. No teste, o jogo fechou sozinho.
+
+# at: Settings > Controls, name of a setting
+en: Player 1 plays with
+to: O jogador 1 joga com
+
+# at: Settings > Controls > Player 1 plays with, help text
+en: Keyboard: the first controller is player 2, so one controller is enough.
+to: Teclado: o primeiro controle é o jogador 2, então um controle basta.
+
+# at: Settings > Controls > Player 1 plays with, a choice (button; 2 share the row)
+# at: Controls page
+en: Controller
+to: Controle
+
+# at: Settings > Controls > Player 1 plays with, a choice (button; 2 share the row)
+en: Keyboard
+to: Teclado
 
 # at: Demo only
 en: Ready (kyty_emulator.exe)
@@ -853,12 +870,28 @@ en: NVIDIA frame generation already uses Reflex.
 to: A geração de quadros da NVIDIA já usa o Reflex.
 
 # at: Settings, a row
+en: Only for two players. Turn on Two players above first.
+to: Só para dois jogadores. Ligue "Dois jogadores" acima primeiro.
+
+# at: Settings, a row
 en: Your last start kept PS5 Pro mode: that copy of the game does not take this.
 to: Da última vez, o modo PS5 Pro continuou ligado: essa cópia do jogo não aceita esta opção.
 
 # at: Settings, a row
 en: Doubles shown frames (60 to 120). Needs DLSS or FSR and a 120 Hz+ screen.
 to: Dobra os quadros exibidos (de 60 para 120). Precisa de DLSS ou FSR e de uma tela de 120 Hz ou mais.
+
+# at: Settings, a row
+en: For Online mode: your guest is player 2. To swap: Esc in the game, Swap players. Or: both controllers off, wait 15 seconds, player 1's on first.
+to: Para o modo online: seu convidado é o jogador 2. Para trocar: Esc no jogo, "Swap players". Ou: desligue os dois controles, espere 15 segundos e ligue primeiro o do jogador 1.
+
+# at: Settings, a row
+en: Off: in Online mode your guest's controller does nothing.
+to: Desligado: no modo online, o controle do seu convidado não faz nada.
+
+# at: Settings, a row
+en: Player 1 has the keyboard. The first controller is player 2.
+to: O jogador 1 fica com o teclado. O primeiro controle é o jogador 2.
 
 # at: Settings, a row
 # at: Cheats pages
@@ -1146,10 +1179,6 @@ to: Aperte uma tecla...
 # at: Controls page
 en: Keyboard and mouse
 to: Teclado e mouse
-
-# at: Controls page
-en: Controller
-to: Controle
 
 # at: Controls page
 # note: Button
