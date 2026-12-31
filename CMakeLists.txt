@@ -812,6 +812,9 @@ target_include_directories(fork_draw_counts_tests BEFORE PRIVATE "${KYTY_FORK_CO
 target_link_libraries(fork_draw_counts_tests Threads::Threads)
 add_executable(fork_runs_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/ForkRunsTests.cpp")
 target_include_directories(fork_runs_tests PRIVATE ${inc_headers})
+add_executable(frame_census_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/FrameCensusTests.cpp")
+target_include_directories(frame_census_tests PRIVATE ${inc_headers})
+target_link_libraries(frame_census_tests Threads::Threads)
 add_executable(hitch_line_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/HitchLineTests.cpp"
 	src/graphics/host_gpu/renderer/drainStats.cpp)
 target_include_directories(hitch_line_tests PRIVATE ${inc_headers})
@@ -1046,6 +1049,7 @@ if(BUILD_TESTING)
 	add_test(NAME lock_diet COMMAND $<TARGET_FILE:lock_diet_tests>)
 	add_test(NAME fork_draw_counts COMMAND $<TARGET_FILE:fork_draw_counts_tests>)
 	add_test(NAME fork_runs COMMAND $<TARGET_FILE:fork_runs_tests>)
+	add_test(NAME frame_census COMMAND $<TARGET_FILE:frame_census_tests>)
 	add_test(NAME fork_runs_words COMMAND $<TARGET_FILE:fork_runs_tests> words "${KYTY_SOURCE_DIR}")
 	add_test(NAME hitch_line COMMAND $<TARGET_FILE:hitch_line_tests>)
 	add_test(NAME last_work COMMAND $<TARGET_FILE:last_work_tests>)
@@ -1096,6 +1100,8 @@ if(BUILD_TESTING)
 	         COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --draw-template-fork-only)
 	add_test(NAME draw_template_fork_check_gpu
 	         COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --draw-template-fork-check-only)
+	add_test(NAME frame_census_gpu
+	         COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --frame-census-only)
 	add_test(NAME descriptor_buffer_gpu
 	         COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --descriptor-buffer-only)
 	add_test(NAME descriptor_buffer_check_gpu
@@ -1196,6 +1202,7 @@ if(BUILD_TESTING)
 		lock_diet_tests
 		fork_draw_counts_tests
 		fork_runs_tests
+		frame_census_tests
 		hitch_line_tests
 		last_work_tests
 		fork_hooks_tests

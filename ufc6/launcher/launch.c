@@ -2073,16 +2073,16 @@ static const struct { const char *start, *name; int kind; const char *last; } ME
     { "descriptor-buffer: ",   "descriptor-buffer", MK_THREE,   NULL }, { "descriptor-buffer: ", "descriptor-buffer", MK_MORE, NULL }, { "descriptor-buffer: ", "descriptor-buffer", MK_MORE, NULL },
     /* From here on (MW_EXTRA): for report.txt and the report that goes by itself. They are in the link when all others are, too; when they
        are not, no word says so: that word took room from a line that was in the link before there were these rows. */
-    { "core reserve: ",        "core reserve",      MK_NEWEST, NULL },
-    { "fork-draws: forks=",    "fork-draws",        MK_BEFORE, "" },
-    { "gt-fork:",              "gt-fork",           MK_WINDOW, "all" },           /* these two only with Multi-thread rendering, in this order (forkwhat.py) */
-    { "gt-fork2:",             "gt-fork2",          MK_WINDOW, "both-prepared" },
     { "gt-frame:",             "gt-frame",          MK_WINDOW, NULL },            /* what one whole frame of these 30 seconds was made of (engine frameCensus.h, framewhat.py) */
     { "gt-frame-passes:",      "gt-frame-passes",   MK_WINDOW, NULL },
     { "gt-frame-shaders:",     "gt-frame-shaders",  MK_WINDOW, NULL },
     { "gt-frame-steps:",       "gt-frame-steps",    MK_WINDOW, NULL },
+    { "core reserve: ",        "core reserve",      MK_NEWEST, NULL },
+    { "fork-draws: forks=",    "fork-draws",        MK_BEFORE, "" },
+    { "gt-fork:",              "gt-fork",           MK_WINDOW, "all" },           /* these two only with Multi-thread rendering, in this order (forkwhat.py) */
+    { "gt-fork2:",             "gt-fork2",          MK_WINDOW, "both-prepared" },
 };
-enum { NML = sizeof MEASURES / sizeof MEASURES[0], MW_EXTRA = NML - 8, MW_FORK = NML - 6, NMORE = 3 };
+enum { NML = sizeof MEASURES / sizeof MEASURES[0], MW_EXTRA = NML - 8, MW_FRAME = MW_EXTRA, MW_FORK = NML - 2, NMORE = 3 };
 
 /* A line of the play log that says nothing about why the game ended: empty, one of the two fixed lines, the counts
    behind a "hitch:" line (the long frames have a field of their own in the form, see LaunchWorstHitches), or one of the
@@ -2518,6 +2518,14 @@ static int MeasureFind(const char *log, size_t size, Measure *m)
 /* The text of the form: the first `most` kinds of line, and which ones are left out (names = 0: only how many). The launcher's
    own lines start with "launcher: ". */
 enum { MTEXT = NML * (MLINE + 1) + 600 };
+/* With all kinds of line, the four about one whole frame stand directly behind the first three: a report that goes by itself keeps the start of this text when
+   the form finds the report too large. x: the place in the text; gives the row. */
+static int MeasureRow(int x, int most)
+{
+    enum { FRAMES = MW_FORK - 2 - MW_FRAME };
+    if (most < NML || x < MW_NEED || x >= MW_FRAME + FRAMES) return x;
+    return x < MW_NEED + FRAMES ? MW_FRAME + x - MW_NEED : x - FRAMES;
+}
 static int MeasureText(const Measure *m, int most, int names, char out[MTEXT])
 {
     static const char *const WHY[NMR] = { "not whole", "few draws", "no core", "not the limit", "" };
@@ -2528,7 +2536,7 @@ static int MeasureText(const Measure *m, int most, int names, char out[MTEXT])
         else for (int i = 0, any = 0; i < MR_MARKS; i++) if (m->refused[i]) k += sprintf(out + k, "%s%d %s", any++ ? ", " : "", m->refused[i], WHY[i]);
         k += sprintf(out + k, "), these are the heaviest\n");
     }
-    for (int i = 0; i < most; i++) if (m->l[i]) { memcpy(out + k, m->l[i], (size_t)m->n[i]); k += m->n[i]; out[k++] = '\n'; }
+    for (int x = 0, i; x < most; x++) if (m->l[i = MeasureRow(x, most)]) { memcpy(out + k, m->l[i], (size_t)m->n[i]); k += m->n[i]; out[k++] = '\n'; }
     for (int i = most; i < MW_EXTRA; i++) if (m->l[i] && ++left && names) k += sprintf(out + k, "%s%s", left > 1 ? ", " : "launcher: no room here for ", MEASURES[i].name);
     if (left) k += names ? sprintf(out + k, " (see report.txt)") : sprintf(out + k, "launcher: %d more in report.txt", left);
     else if (k) k--;
@@ -3947,11 +3955,11 @@ static int SelfTestWindow(char *out, int draws, int cpu, const char *all, int pa
                                  "no-first=310 no-second=1903 no-both=260 ready=47000 | stopped=1301/50100 stop-program=81/2100 stop-texel=1000/40000 stop-texel-start=220/8000 "
                                  "| never-began=570/2163 began=4.1/61 began-second=9.0/88 first=38/112 first-second=71/160 cost-ns=6120/3410 | join-ms=2560/540 guard-ms=33 last=2900/9100 "
                                  "| work-ms=4535 replay-ms=512/804 ahead-ms=390 replayed=12100400/16000000 copyKiB=640000 both-prepared=88000\r\n", draws * 1620);
-    if (parts & 32) k += sprintf(out + k, "gt-frame: draws=%d/%d steps=322/322 passes=91 indices=5447756 instanced=212/4120 indirect=5 vertex=688 index=541 pipes=203 targets=67 rings=24 lost=0 | shadow=14/16/604/1893402 "
-                                 "depth=1/1/88/402310 scene=6/9/523/3120844 screen=41/44/71/231 flat=5/6/18/9120 ui=1/2/109/21840 none=1/1/3/9 | crowd=236/3980 crowd-shadow=118\r\n"
-                                 "gt-frame-passes: shadow 8192x8192:2048x2048=4/4/402/1402110 1024x1024=1/1/11/11000 | scene 2560x1440x5=1/2/410/2710044 rest=2/113\r\n"
-                                 "gt-frame-shaders: kinds=219 | shadow-52b4cf2ea6eaf652=118/1960 scene-600d0a1b2c3d4e5f-9e3779b97f4a7c15=%d/92 rest=217/1206\r\n"
-                                 "gt-frame-steps: kinds=74 groups=2210133 | 0df40019f205c72d=36/0/518400 a15a40b7ef87c0cd=18/18/0 rest=72/268\r\n", draws, draws, draws);
+    if (parts & 32) k += sprintf(out + k, "gt-frame: draws=%d/%d steps=322/322 passes=79 indices=5448k instanced=212/4120 vertex=688 pipes=203 targets=67 | shadow=14/16/604/1893k depth=1/1/88/402k scene=6/9/523/3121k "
+                                 "screen=41/44/71/231 flat=5/6/18/9120 ui=1/2/109/22k none=1/1/3/9 | crowd=236/3980/118\r\n"
+                                 "gt-frame-passes: shadow 8192x8192:2048x2048=4/4/402 1024x1024=1/1/11 | scene 2560x1440x5=1/2/410 rest=2/113\r\n"
+                                 "gt-frame-shaders: kinds=219 | shadow-52b4cf2=118/1960 scene-600d0a1-9e3779b=%d rest=217/1206\r\n"
+                                 "gt-frame-steps: kinds=74 groups=2210k | 0df4001=36/0/518k a15a40b=18/18/0 rest=72/268\r\n", draws, draws, draws);
     return k;
 }
 
@@ -4018,17 +4026,20 @@ static int SelfTestMeasure(int rounds)
     k += SelfTestWindow(lg + k, 4000, 50, "15.3", 63); k += sprintf(lg + k, CARD, "now", 120);
     k += SelfTestWindow(lg + k, 320, 89, "15.3", 15); k += sprintf(lg + k, LAT, 3); k += sprintf(lg + k, FORK, 5); sprintf(lg + k, "latency: n 4, out");
     SelfTestWindow(text, 1890, 89, "15.3", 63);
-    n = SelfTestTake(want, text, "gt-where: "); n += SelfTestTake(want + n, text, "gt-cache: "); n += SelfTestTake(want + n, text, "gt-buffers: "); n += SelfTestTake(want + n, HEAD, "memroutes: ");
+    n = SelfTestTake(want, text, "gt-where: "); n += SelfTestTake(want + n, text, "gt-cache: "); n += SelfTestTake(want + n, text, "gt-buffers: ");
+    const int frames = n;
+    n += SelfTestTake(want + n, text, "gt-frame: "); n += SelfTestTake(want + n, text, "gt-frame-passes: "); n += SelfTestTake(want + n, text, "gt-frame-shaders: "); n += SelfTestTake(want + n, text, "gt-frame-steps: ");
+    const int behind = n; n += SelfTestTake(want + n, HEAD, "memroutes: ");
     n += sprintf(want + n, "launcher: card-memory lines in this run: 2 tight, 1 failed\n");
     n += SelfTestTake(want + n, strstr(lg, "now at 120s") - 13, "card-memory: "); n += SelfTestTake(want + n, lg, "latency: n 3,"); n += SelfTestTake(want + n, text, "gt-stops: ");
     n += SelfTestTake(want + n, text, "gt-draw: "); n += SelfTestTake(want + n, HEAD, "windows-sched: "); n += SelfTestTake(want + n, lg, "fork-runs: s=5.0 frames=3 ");
     n += SelfTestTake(want + n, CORE, "core reserve: "); n += SelfTestTake(want + n, lg, "fork-draws: forks=3 "); n += SelfTestTake(want + n, text, "gt-fork: "); n += SelfTestTake(want + n, text, "gt-fork2: ");
-    n += SelfTestTake(want + n, text, "gt-frame: "); n += SelfTestTake(want + n, text, "gt-frame-passes: "); n += SelfTestTake(want + n, text, "gt-frame-shaders: "); n += SelfTestTake(want + n, text, "gt-frame-steps: ");
     want[n - 1] = 0;
     if (SelfTestFind(lg, &m) != MW_EXTRA - 4 || m.none) return 9240;           /* all kinds but those of a speed-up in testing (tries_test.inc) */
     if (MeasureText(&m, NML, 1, text) != (int)strlen(want) || strcmp(text, want)) return 9240;
     IssueUrl(url, FIELDS, lg, 0, &m);                                     /* all of it is over LINKMEASURE: the last lines went */
     if ((n = SelfTestLink(url, L"&measure=", got, sizeof got)) < 0 || wcslen(url) > LINKMAX || UrlMeasure(got, NULL) + 9 > LINKMEASURE) return 9241;
+    memmove(want + frames, want + behind, strlen(want + behind) + 1);     /* only a text with all kinds of line has these four in front */
     *strstr(want, "\nlatency: n") = 0; strcat(want, "\nlauncher: no room here for latency, gt-stops, gt-draw, windows-sched, fork-runs (see report.txt)");
     if (strcmp(got, want)) return 9241;
     if (SelfTestLink(url, L"&hitches=", got, sizeof got) < 0 || strcmp(got, "Long frames: 1 in play, 0 while loading\nhitch: frame 1 took 90 ms: draws=4100 x")) return 9241;
@@ -4912,7 +4923,7 @@ int LaunchSelfTest(void)
                 "stops=3.1 queue=3.1/20 card=0.0/5.5 | shader=52000 stops=197 queue=190/2100 card=60/900 | writes=1640 by-address=1.2 looked=1.9\r\n"
                 "gt-draw: record=9.4 | color missed=12 last8=9.1\r\ngt-cache: cache=38.0 targets=4.1 rest=2.1 | buf=9412/8105 pso=1392/1240\r\ngt-buffers: all=15.3 range=0.4 | map=610 newKiB=120\r\n"
                 "gt-fork: s=30.0 frames=1620 | all=0\r\ngt-fork2: handed=1/16 | both-prepared=0\r\n"
-                "gt-frame: draws=9/9 | crowd-shadow=0\r\ngt-frame-passes: shadow 64x64=1/1/9/27\r\ngt-frame-shaders: kinds=1 | rest=1/9\r\ngt-frame-steps: kinds=0\r\n";
+                "gt-frame: draws=9/9 | crowd=0/0/0\r\ngt-frame-passes: shadow 64x64=1/1/9/27\r\ngt-frame-shaders: kinds=1 | rest=1/9\r\ngt-frame-steps: kinds=0\r\n";
             static const char FREEZE[] = "freeze: no new frame for 12 s (a long loading screen does that, too)\r\nthread-stacks: no new frame\r\n  Thread_Gpu: MasterSemaphore::Wait < "
                 "CommandScheduler::Finish\r\n  Thread_Present: vkQueuePresentKHR\r\n", CRASH[] = "--- Error ---\r\nvkQueueSubmit failed\r\nstack: 0x1 0x2\r\n";
             static char lg[8192]; char want[800], o[800];

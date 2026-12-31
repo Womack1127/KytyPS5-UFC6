@@ -20,11 +20,11 @@ REAL = (HERE / "testdata" / "gt-frame.txt").read_text(encoding="utf-8")  # frame
 def make(draws, crowd=0, steps=10):
     """A frame with round numbers: half of it shadows (one atlas with two maps), the rest the picture."""
     half = draws // 2
-    return (f"gt-frame: draws={draws}/{draws} steps={steps}/{steps} passes=3 indices={draws * 30} instanced={crowd}/{crowd * 20} indirect=0 vertex=9 index=8 pipes=7 targets=6 rings=2 lost=0 | "
-            f"shadow=2/2/{half}/{half * 30} depth=0/0/0/0 scene=1/1/{draws - half}/{(draws - half) * 30} screen=0/0/0/0 flat=0/0/0/0 ui=0/0/0/0 none=0/0/0/0 | crowd={crowd}/{crowd * 20} crowd-shadow=0\n"
-            f"gt-frame-passes: shadow 8192x8192:2048x2048=2/2/{half}/{half * 30} | scene 1920x1080x5=1/1/{draws - half}/{(draws - half) * 30}\n"
-            f"gt-frame-shaders: kinds=9 | shadow-00000000000000aa={half}/{half} scene-00000000000000bb-00000000000000cc=100/100 rest=7/{draws - half - 100}\n"
-            f"gt-frame-steps: kinds=3 groups=50 | 0df40019f205c72d=6/0/50 00000000000000dd=3/3/0 rest=1/{steps - 9}\n")
+    return (f"gt-frame: draws={draws}/{draws} steps={steps}/{steps} passes=3 indices={draws * 3 // 100}k instanced={crowd}/{crowd * 20} vertex=9 pipes=7 targets=6 | "
+            f"shadow=2/2/{half}/{half * 3 // 100}k scene=1/1/{draws - half}/{half * 3 // 100}k | crowd={crowd}/{crowd * 20}/0\n"
+            f"gt-frame-passes: shadow 8192x8192:2048x2048=2/2/{half} | scene 1920x1080x5=1/1/{draws - half}\n"
+            f"gt-frame-shaders: kinds=9 | shadow-00000aa={half} scene-00000bb-00000cc=100/200 rest=7/{draws - half - 100}\n"
+            f"gt-frame-steps: kinds=3 groups=50 | 0df4001=6/0/50 00000dd=3/3/0 rest=1/{steps - 9}\n")
 
 
 class Lines(unittest.TestCase):
@@ -32,36 +32,27 @@ class Lines(unittest.TestCase):
         pc = f.read("x\n" + REAL + "y\n")
         self.assertEqual((len(pc["frames"]), pc["broken"]), (1, 0))
         one = pc["frames"][0]
-        self.assertEqual(one["head"]["shadow"], (3, 4, 9, 14100))
-        self.assertEqual(one["sizes"]["shadow", "8192x8192:2048x2048"], (2, 3, 8, 13800))
-        self.assertEqual(one["shaders"][0], ("shadow-a100000000000001", (6, 6)))
-        self.assertEqual((one["step-kinds"], one["groups"], one["steps"][1]), (2, 158, ("c200000000000002", (2, 1, 7))))
+        self.assertEqual(one["head"]["shadow"], (3, 4, 9, 14000))
+        self.assertEqual(one["sizes"]["shadow", "8192x8192:2048x2048"], (2, 3, 8))
+        self.assertEqual(one["shaders"][0], ("shadow-a100000", (6, 6)))
+        self.assertEqual(one["shaders"][3], ("shadow-52b4cf2", (2, 40)))
+        self.assertEqual((one["step-kinds"], one["groups"], one["steps"][1]), (2, 158, ("c200000", (2, 1, 7))))
 
     def test_nothing_in_the_frame(self):
-        empty = REAL.split("\n")[0]
-        for old in ("draws=26/26", "steps=5/5"):
-            empty = empty.replace(old, old.split("=")[0] + "=0/0")
-        for kind in f.KINDS:
-            at = empty.index(" " + kind + "=")
-            empty = empty[:at] + f" {kind}=0/0/0/0" + empty[empty.index(" ", at + 1):]
-        pc = f.read(empty + "\n")
+        pc = f.read("gt-frame: draws=0/0 steps=0/0 passes=0 indices=0 instanced=0/0 vertex=0 pipes=0 targets=0 | crowd=0/0/0\n")
         self.assertEqual((len(pc["frames"]), pc["broken"]), (1, 0))
         self.assertIn("0 draws in", "\n".join(f.report("x", pc, 0, 20)))
 
     def test_not_whole(self):
         lines = REAL.splitlines()
-        bad = ["\n".join(lines[:1] + lines[2:]), "\n".join(lines[:3]), "\n".join(lines[1:]), REAL.replace("steps=5/5", "steps=5/6"), REAL.replace("draws=26/26", "draws=26/27"), REAL.replace("lost=0", "lost=1"),
-               REAL.replace("rings=1", "rings=x"), REAL.replace("rings=1 ", ""), REAL.replace("| crowd", "x | crowd"), REAL.replace("screen 1280x720x1=2/2/2/6", "screen 1280x720x1=2/2/3/6"),
-               REAL.replace("kinds=10 |", "kinds=10 | C:/x"), REAL.replace("groups=158", "groups=1k"), REAL.replace("c200000000000002=2/1/7", "c200000000000002=1/1/7"), REAL.replace("=1/1 none-", "=1/1 other-"),
+        bad = ["\n".join(lines[:1] + lines[2:]), "\n".join(lines[:3]), "\n".join(lines[1:]), REAL.replace("steps=5/5", "steps=5/6"), REAL.replace("draws=26/26", "draws=26/27"),
+               REAL.replace("pipes=6", "pipes=x"), REAL.replace("pipes=6 ", ""), REAL.replace(" none=1/1/1/12", ""), REAL.replace("none=1/1/1/12", "none=1/1/1/12 none=1/1/1/12"), REAL.replace("| crowd", "x | crowd"), REAL.replace("screen 1280x720x1=2/2/2", "screen 1280x720x1=2/2/3"),
+               REAL.replace("kinds=10 |", "kinds=10 | C:/x"), REAL.replace("groups=158", "groups=1m"), REAL.replace("c200000=2/1/7", "c200000=1/1/7"), REAL.replace("=1 none-", "=1 other-"),
                REAL.replace("\ngt-frame-shaders", "\nanother line\ngt-frame-shaders")]
         for text in bad:
             pc = f.read(text)
             self.assertEqual(len(pc["frames"]), 0, text)
             self.assertGreater(pc["broken"], 0, text)
-
-    def test_a_number_that_the_report_took_out(self):
-        pc = f.read(REAL.replace("scene-a200000000000002-", "scene-<id>-"))
-        self.assertEqual((len(pc["frames"]), pc["broken"]), (1, 0))
 
     def test_as_players_paste(self):
         pc = f.read("\n".join("> `" + line + "`" for line in REAL.splitlines()))
@@ -80,12 +71,12 @@ class Table(unittest.TestCase):
         self.assertIn("1500 draws (1000 to 2000) in 3 passes, 10 compute steps", text)
         self.assertRegex(text, r"\n  shadow +750  50\.0% +2 +2 +50\.0%\n")
         self.assertRegex(text, r"\n  8192x8192:2048x2048 +750  50\.0% +2 +2\n")
-        self.assertRegex(text, r"\n  scene-00000000000000bb-00000000000000cc +100 +6\.7% +100\n  not named +650  43\.3%\n")
-        self.assertRegex(text, r"\n  0df40019f205c72d +6  60\.0% +50 +0  \(shadow filter\)\n  00000000000000dd +3  30\.0% +\? +3\n  not named +1  10\.0%\n")
+        self.assertRegex(text, r"\n  scene-00000bb-00000cc +100 +6\.7% +200\n  not named +650  43\.3%\n")
+        self.assertRegex(text, r"\n  0df4001 +6  60\.0% +50 +0  \(shadow filter\)\n  00000dd +3  30\.0% +\? +3\n  not named +1  10\.0%$")
         self.assertIn("crowd, by its known shaders: 150 draws (10.0%), 3000 people", text)
 
     def test_top(self):
-        self.assertRegex(self.text(make(1000), top=1), r"\n  shadow-00000000000000aa +500  50\.0% +500\n  not named +500  50\.0%\n")
+        self.assertRegex(self.text(make(1000), top=1), r"\n  shadow-00000aa +500  50\.0% +500\n  not named +500  50\.0%\n")
 
     def test_nothing(self):
         self.assertIn("They come with test version 8.", self.text("gt-where: first=1\n"))

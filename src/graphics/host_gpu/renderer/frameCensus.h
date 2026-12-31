@@ -22,26 +22,28 @@
 // begins behind one flip and ends with the next. It is one from the second half of the 30 seconds, and one that follows a frame with at least
 // 9 of 10 of the usual draws (after 25 seconds without such a frame: any). ufc6/lab/tools/framewhat.py makes a table of the lines.
 //
+// All four together are kept to about 1,200 letters: the launcher sends them with its report, which has little room. Shaders have the first 7 of the 16
+// digits of their number: enough to tell them apart, and the report's check for private things takes longer ones for text now and then.
 // gt-frame: the whole frame
 //   draws=a/b steps=a/b   draws and compute steps. a: written down here, b: what the engine's own counters say for the same frame ("draws=" and
-//             "disp=" of gt-where are their means). a and b differ: something is missing here, do not trust the rest.
+//             "disp=" of gt-where are their means). a and b differ: something is missing here (there is room for 8,192 of each), do not trust the rest.
 //   passes=   draws in a row to the same targets are one pass (see below). A compute step between them does not end it.
-//   indices=  indices (vertices, where a draw has no index buffer), times the copies.   instanced=a/b  draws with more than one copy, and their copies.
-//   indirect= draws whose numbers the card makes: their indices are what they could be at most.
-//   vertex= index=   different vertex buffers and index buffers, by address. pipes= different pipelines of draws. targets= different pictures (views) drawn to.
-//   rings=    compute steps from the game's asynchronous queues.   lost=  draws and steps that found no room here.
-//   shadow= .. none=   the kinds of draw, each maps/passes/draws/indices. The kind is a rule and no knowledge of the game:
+//   indices=  indices (vertices, where a draw has no index buffer), times the copies. From 10,000 on in thousands: 5448k. Of a draw whose numbers the card
+//             makes: what they could be at most.
+//   instanced=a/b  draws with more than one copy, and their copies.
+//   vertex=   different vertex buffers, by address. pipes= different pipelines of draws. targets= different pictures (views) drawn to.
+//   shadow= .. none=   the kinds of draw, each maps/passes/draws/indices; a kind without a draw is not there. The kind is a rule and no knowledge of the game:
 //     shadow  no color target, and the viewport or the depth target is a square.    depth   no color target, any other: a depth pass of the picture.
 //     screen  3 or 4 vertices, one copy: a full-screen step. (Or a single picture of the menu: that cannot be told apart.)
 //     scene   with a depth or stencil test.     flat, ui   without one: flat in front of the frame's last scene draw, ui behind it.
 //     none    no target at all.
 //     maps: different targets of that kind; without a color target each viewport in it is one of its own, so that the maps of an atlas count each.
-//   crowd=a/b   draws and copies with a vertex shader that is known as the crowd's (crowd.h). crowd-shadow= those of them that are kind shadow.
-// gt-frame-passes: the kinds again, by the targets' size, most draws first, each maps/passes/draws/indices.
+//   crowd=a/b/c   draws and copies with a vertex shader that is known as the crowd's (crowd.h). c: those of the draws that are kind shadow.
+// gt-frame-passes: the kinds again, by the targets' size, most draws first, each maps/passes/draws.
 //   8192x8192:1024x1024   a depth target, and the viewport in it where that is smaller.    1920x1080x5   five color targets.
 //   rest=a/b  sizes that had no room in the line, and their draws.
-// gt-frame-shaders: kinds= how many different pairs of shaders the draws had. Then the ones with the most draws, kind-vertex-pixel=draws/copies (no pixel shader:
-//   only the vertex shader's number). rest=a/b  pairs without room, and their draws.
+// gt-frame-shaders: kinds= how many different pairs of shaders the draws had. Then the ones with the most draws, kind-vertex-pixel=draws, or =draws/copies where
+//   these are more (no pixel shader: only the vertex shader's number). rest=a/b  pairs without room, and their draws.
 // gt-frame-steps: kinds= how many different compute shaders. groups= thread groups of all steps whose number the game says. Then the ones with the most steps,
 //   shader=steps/indirect/groups: indirect: steps whose groups the card counts, they are not in groups. rest=a/b as above.
 //
@@ -63,11 +65,11 @@ struct Draw {
 	uint32_t view_x = 0, view_y = 0, view_width = 0, view_height = 0; // The first viewport.
 	uint32_t names  = 0;                                           // Set by List: where its names begin.
 	uint8_t  colors = 0, buffers = 0;                              // How many names it has.
-	bool     tested = false, indirect = false;
+	bool     tested = false, indirect = false; // indirect: the card makes its numbers.
 };
 struct Step {
 	uint64_t shader = 0, groups = 0;
-	bool     indirect = false, ring = false;
+	bool     indirect = false;
 };
 
 // Draws in their order, each with its names: the views of its color targets, then the addresses of its vertex buffers.
@@ -244,10 +246,13 @@ inline Census g_census;
 // ---- The lines.
 enum Kind : uint32_t { Shadow, Depth, Scene, Screen, Flat, Ui, None, Kinds };
 inline constexpr std::array<const char*, Kinds> KindNames {"shadow", "depth", "scene", "screen", "flat", "ui", "none"};
-// How many sizes of each kind have a place in the second line, and how many shaders in the others: each line stays under 2,000 letters, the
-// most that the launcher takes (MLINE in launch.c), whatever the numbers are. (FrameCensusTests.cpp tries it.)
-inline constexpr std::array<uint32_t, Kinds> KindSizes {6, 3, 5, 4, 3, 2, 1};
-inline constexpr uint32_t                    TopShaders = 16, TopSteps = 20;
+// How many sizes of each kind have a place in the second line, and how many shaders in the others. (The launcher takes no line over 2,000 letters, MLINE in
+// launch.c; FrameCensusTests.cpp tries the longest numbers.)
+inline constexpr std::array<uint32_t, Kinds> KindSizes {5, 1, 3, 2, 1, 1, 0};
+inline constexpr uint32_t                    TopShaders = 12, TopSteps = 14;
+
+// As the lines have it: 9999, 10k.
+[[nodiscard]] inline std::string Short(uint64_t n) { return n < 10'000u ? std::to_string(n) : std::to_string(n / 1000u + (n % 1000u >= 500u ? 1u : 0u)) + "k"; }
 
 [[nodiscard]] inline Kind KindOf(const Draw& draw, bool behind_scene) noexcept {
 	if (draw.colors == 0) {
@@ -262,9 +267,7 @@ inline constexpr uint32_t                    TopShaders = 16, TopSteps = 20;
 struct Sum {
 	uint64_t maps = 0, passes = 0, draws = 0, indices = 0;
 
-	[[nodiscard]] std::string Text() const {
-		return std::to_string(maps) + "/" + std::to_string(passes) + "/" + std::to_string(draws) + "/" + std::to_string(indices);
-	}
+	[[nodiscard]] std::string Text() const { return std::to_string(maps) + "/" + std::to_string(passes) + "/" + std::to_string(draws); }
 };
 
 // `crowd(vertex shader)`: is it one of the crowd's? An empty frame has only the first line.
@@ -282,10 +285,10 @@ template <class IsCrowd>
 	std::array<Sum, Kinds>                                                     kinds {};
 	std::array<std::map<Size, Sum>, Kinds>                                     sizes;
 	std::map<std::tuple<uint32_t, uint64_t, uint64_t>, Pair>                    shaders;
-	std::unordered_set<uint64_t>                                               vertex, index, pipes, targets;
+	std::unordered_set<uint64_t>                                               vertex, pipes, targets;
 	std::map<std::pair<uint32_t, std::vector<uint64_t>>, bool>                 maps;
 	std::vector<uint64_t>                                                      target, before;
-	uint64_t passes = 0, indices = 0, instanced = 0, copies = 0, indirect = 0, crowd_draws = 0, crowd_copies = 0, crowd_shadow = 0;
+	uint64_t passes = 0, indices = 0, instanced = 0, copies = 0, crowd_draws = 0, crowd_copies = 0, crowd_shadow = 0;
 	uint32_t kind_before = Kinds;
 	for (size_t i = 0; i < draws.size(); i++) {
 		const auto& draw   = draws[i];
@@ -317,7 +320,6 @@ template <class IsCrowd>
 			instanced++;
 			copies += draw.instances;
 		}
-		indirect += draw.indirect ? 1u : 0u;
 		if (crowd(draw.vertex)) {
 			crowd_draws++;
 			crowd_copies += draw.instances;
@@ -333,17 +335,14 @@ template <class IsCrowd>
 		if (draw.depth != 0) {
 			targets.insert(draw.depth);
 		}
-		if (draw.index != 0) {
-			index.insert(draw.index);
-		}
 		before.swap(target);
 		kind_before = kind;
 	}
 	const auto number = [](uint64_t n) { return std::to_string(n); };
 	const auto hash   = [](uint64_t n) {
-		std::string text(16, '0');
-		for (size_t i = 16; i-- != 0; n >>= 4u) {
-			text[i] = "0123456789abcdef"[n & 15u];
+		std::string text;
+		for (uint32_t i = 0; i < 7; i++) { // The first digits.
+			text += "0123456789abcdef"[(n >> (60u - 4u * i)) & 15u];
 		}
 		return text;
 	};
@@ -363,7 +362,7 @@ template <class IsCrowd>
 		}
 		return from < order.size() ? " rest=" + number(order.size() - from) + "/" + number(n) : std::string {};
 	};
-	uint64_t rings = 0, groups = 0;
+	uint64_t groups = 0;
 	struct Steps {
 		uint64_t steps = 0, indirect = 0, groups = 0;
 	};
@@ -374,15 +373,16 @@ template <class IsCrowd>
 		of.indirect += step.indirect ? 1u : 0u;
 		of.groups += step.indirect ? 0u : step.groups;
 		groups += step.indirect ? 0u : step.groups;
-		rings += step.ring ? 1u : 0u;
 	}
 	std::string text = "gt-frame: draws=" + number(draws.size()) + "/" + number(frame.all_draws) + " steps=" + number(frame.steps.size()) + "/" + number(frame.all_steps) + " passes=" + number(passes) +
-	                   " indices=" + number(indices) + " instanced=" + number(instanced) + "/" + number(copies) + " indirect=" + number(indirect) + " vertex=" + number(vertex.size()) +
-	                   " index=" + number(index.size()) + " pipes=" + number(pipes.size()) + " targets=" + number(targets.size()) + " rings=" + number(rings) + " lost=" + number(frame.lost) + " |";
+	                   " indices=" + Short(indices) + " instanced=" + number(instanced) + "/" + number(copies) + " vertex=" + number(vertex.size()) + " pipes=" + number(pipes.size()) +
+	                   " targets=" + number(targets.size()) + " |";
 	for (uint32_t kind = 0; kind < Kinds; kind++) {
-		text += std::string(" ") + KindNames[kind] + "=" + kinds[kind].Text();
+		if (kinds[kind].draws != 0) {
+			text += std::string(" ") + KindNames[kind] + "=" + kinds[kind].Text() + "/" + Short(kinds[kind].indices);
+		}
 	}
-	text += " | crowd=" + number(crowd_draws) + "/" + number(crowd_copies) + " crowd-shadow=" + number(crowd_shadow) + "\n";
+	text += std::string(draws.empty() ? "" : " |") + " crowd=" + number(crowd_draws) + "/" + number(crowd_copies) + "/" + number(crowd_shadow) + "\n";
 	if (!draws.empty()) {
 		const auto weight = [](const auto& sum) { return sum.draws; };
 		text += "gt-frame-passes:";
@@ -405,17 +405,17 @@ template <class IsCrowd>
 		for (size_t i = 0; i < order.size() && i < TopShaders; i++) {
 			const auto& [key, pair]           = *order[i];
 			const auto& [kind, vertex, pixel] = key;
-			text += std::string(" ") + KindNames[kind] + "-" + hash(vertex) + (pixel != 0 ? "-" + hash(pixel) : "") + "=" + number(pair.draws) + "/" + number(pair.instances);
+			text += std::string(" ") + KindNames[kind] + "-" + hash(vertex) + (pixel != 0 ? "-" + hash(pixel) : "") + "=" + number(pair.draws) + (pair.instances != pair.draws ? "/" + number(pair.instances) : "");
 		}
 		text += rest(order, TopShaders, weight) + "\n";
 	}
 	if (!frame.steps.empty()) {
 		const auto weight = [](const Steps& of) { return of.steps; };
 		const auto order  = most(steps, weight);
-		text += "gt-frame-steps: kinds=" + number(order.size()) + " groups=" + number(groups) + " |";
+		text += "gt-frame-steps: kinds=" + number(order.size()) + " groups=" + Short(groups) + " |";
 		for (size_t i = 0; i < order.size() && i < TopSteps; i++) {
 			const auto& [shader, of] = *order[i];
-			text += " " + hash(shader) + "=" + number(of.steps) + "/" + number(of.indirect) + "/" + number(of.groups);
+			text += " " + hash(shader) + "=" + number(of.steps) + "/" + number(of.indirect) + "/" + Short(of.groups);
 		}
 		text += rest(order, TopSteps, weight) + "\n";
 	}

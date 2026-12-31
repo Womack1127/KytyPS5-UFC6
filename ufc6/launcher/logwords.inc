@@ -477,7 +477,7 @@ static const char *const LOG_WORDS[] = {
     "resource", "resources", "resp", "response", "rest", "restart", "restarts", "restored", "restriction", "result", "results", "resumed", "resummarize",
     "ret", "retained", "retains", "retick", "reticked", "retire", "retq", "retries", "retrieved", "retry", "retrying", "return", "returned", "reuse",
     "reused", "reuses", "revalidate", "reverb", "reverse", "revisits", "reward", "rewind", "rewrite", "rewrites", "rewritten", "rf", "rgba", "rgba8",
-    "ri", "rid", "right", "ring", "rings", "rip", "ritten", "rms", "ro", "robust", "robustBufferAccess", "robustBufferAccess2", "robustImageAccess",
+    "ri", "rid", "right", "ring", "rip", "ritten", "rms", "ro", "robust", "robustBufferAccess", "robustBufferAccess2", "robustImageAccess",
     "robustImageAccess2", "robustness", "role", "roll", "rollback", "room", "root", "roots", "roster", "round", "routed", "row", "rows", "rqueue", "rsi",
     "rsp", "rsrc1", "rsrc2", "rst", "rt", "rt0", "ru", "rule", "rules", "rumble", "run", "running", "runs", "runtime", "rw", "rwlock", "safe", "safely",
     "said", "same", "sample", "sampleRateShading", "sampled", "samplegeneral", "sampler", "samplerAnisotropy", "samplerMirrorClampToEdge", "samplers",

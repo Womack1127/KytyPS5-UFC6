@@ -3232,7 +3232,7 @@ bool RenderExecutor::DispatchDirect(uint64_t submit_id, CommandBuffer& buffer,
 	vk_buffer.dispatch(thread_group_x, thread_group_y, thread_group_z);
 	Common::DebugCounters::Add(Common::DebugCounters::Counter::Dispatches);
 	if (FrameCensus::Taking()) [[unlikely]] { // KYTY_GT_WHERE
-		FrameCensus::g_census.Now().Add({.shader = program.shader_hash, .groups = uint64_t {thread_group_x} * thread_group_y * thread_group_z, .ring = DrainStats::t_async_compute});
+		FrameCensus::g_census.Now().Add({.shader = program.shader_hash, .groups = uint64_t {thread_group_x} * thread_group_y * thread_group_z});
 	}
 
 	// The removed host fence also ordered read-only dispatches before later writers.
@@ -3651,7 +3651,7 @@ bool RenderExecutor::DispatchIndirect(uint64_t submit_id, CommandBuffer& buffer,
 			    vk_buf.dispatchIndirect(indirect_buf, groups_slot);
 			    Common::DebugCounters::Add(Common::DebugCounters::Counter::Dispatches);
 			    if (FrameCensus::Taking()) [[unlikely]] {
-				    FrameCensus::g_census.Now().Add({.shader = shader_hash, .indirect = true, .ring = is_async});
+				    FrameCensus::g_census.Now().Add({.shader = shader_hash, .indirect = true});
 			    }
 		    });
 		dispatch_buf.ContinueComputeChain();
@@ -3771,7 +3771,7 @@ bool RenderExecutor::DispatchIndirect(uint64_t submit_id, CommandBuffer& buffer,
 	}
 	Common::DebugCounters::Add(Common::DebugCounters::Counter::Dispatches);
 	if (FrameCensus::Taking()) [[unlikely]] {
-		FrameCensus::g_census.Now().Add({.shader = program.shader_hash, .indirect = true, .ring = DrainStats::t_async_compute});
+		FrameCensus::g_census.Now().Add({.shader = program.shader_hash, .indirect = true});
 	}
 	if (recording_async) {
 	} else if (chain) {

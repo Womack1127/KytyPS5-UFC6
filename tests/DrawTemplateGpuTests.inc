@@ -16,6 +16,7 @@
 #include "graphics/guest_gpu/command_processor/drawForker.h"
 #include "graphics/host_gpu/renderer/drawTemplateCounts.h"
 #include "graphics/host_gpu/renderer/forkJoin.h"
+#include "graphics/host_gpu/renderer/frameCensus.h"
 #include "graphics/host_gpu/renderer/lastWork.h"
 #include "graphics/host_gpu/renderer/pipeline/drawSpeculation.h"
 
@@ -1296,6 +1297,7 @@ struct ForkTestWorker {
     noted_from = noted_to = LastWork::Position();
     while (done < draws) {
       const auto mark = capture.Mark();
+      const auto counted = lane.draw_counts.Here();
       shaders.SetPsUserSgpr(20, std::bit_cast<u32>(word + static_cast<float>(done)), HW::UserSgprType::Unknown);
       draw.backing_writes = LibKernel::Memory::BackingWriteGeneration();
       draw.read_epoch = scene.context.CurrentBdaEpoch();
@@ -1315,6 +1317,7 @@ struct ForkTestWorker {
       t_speculated_draw = nullptr;
       if (lane.bail != nullptr) {
         capture.Rollback(mark);
+        lane.draw_counts.Rollback(counted);
         why = std::exchange(lane.bail, nullptr);
         break;
       }
@@ -1363,6 +1366,7 @@ void CheckDrawTemplateFork(VulkanHarness &vulkan) {
       workers[i].lane.index = i;
     }
     uint64_t asked = 0, kept = 0, hits = 0, worker_hits = 0, windows = 0;
+    uint64_t in_frame = 0, frames = 0; // Draws of workers in a frame that is taken apart (frameCensus.h), and such frames.
     std::map<std::string, uint32_t> quiesced;
     // What a part draws: a picture, a place in the constants, the user data of its first draw.
     struct Part {
@@ -1440,6 +1444,7 @@ void CheckDrawTemplateFork(VulkanHarness &vulkan) {
           DrawTemplateTestAccess::ForgetJob(context.GetForkExecutor(i));
           workers[i].lane.touched_buffers.clear();
           workers[i].lane.touched_images.clear();
+          workers[i].lane.draw_counts.Clear();
         }
         for (uint32_t i = 0; i < count; i++) {
           draw(theirs[i], their_draws);
@@ -1452,6 +1457,7 @@ void CheckDrawTemplateFork(VulkanHarness &vulkan) {
         if (i > 0 && workers[i - 1].done < workers[i - 1].draws) {
           scheduler.ForkCapture(i).Rollback(worker.from);
           DrawTemplateTestAccess::ForgetJob(context.GetForkExecutor(i));
+          worker.lane.draw_counts.Clear();
           continue;
         }
         last = i;
@@ -1461,6 +1467,12 @@ void CheckDrawTemplateFork(VulkanHarness &vulkan) {
         context.GetTextureCache().MarkImagesAccessed(worker.lane.touched_images);
         worker.lane.touched_buffers.clear();
         worker.lane.touched_images.clear();
+        Require(name, "counted", worker.lane.draw_counts.Draws() == worker.done, "a worker's draws by its own count");
+        if (FrameCensus::Taking()) { // CountKeptDraws
+          FrameCensus::g_census.Now().Append(worker.lane.draw_counts.Frame());
+          in_frame += worker.done;
+        }
+        worker.lane.draw_counts.Clear();
         kept += worker.done;
       }
       HW::g_context_register_writes++;
@@ -1493,8 +1505,16 @@ void CheckDrawTemplateFork(VulkanHarness &vulkan) {
     std::string line = book.TakeLine({});
     Require(name, "line", line.ends_with(" mt=-\n"), "no worker has asked yet: " + line);
     const uint32_t rounds = 60;
+    const auto flip = [] { FrameCensus::g_census.Flip(Common::DebugCounters::Get(Common::DebugCounters::Counter::Draws), 0); };
     for (uint32_t round = 0; round < rounds; round++) {
       scene.Frame();
+      const bool taken = round % 5u < 2; // With one worker and with two.
+      if (taken) {
+        Require(name, "frame", FrameCensus::g_census.Want(0), "the last one was not read");
+        FrameCensus::g_census.TakeAny();
+        in_frame = 0;
+        flip();
+      }
       draw(mine, 2); // opens the pass
       const uint32_t count = 1u + round % 2u;
       const auto last = window(count, mine, 12, theirs, 8);
@@ -1511,6 +1531,22 @@ void CheckDrawTemplateFork(VulkanHarness &vulkan) {
       if (round % 7u == 6) {
         scheduler.Finish();
       }
+      if (taken) {
+        flip();
+        Require(name, "frame", FrameCensus::g_census.Take([&](const FrameCensus::Frame &frame) {
+          const auto &all = frame.list.Draws();
+          Require(name, "frame", all.size() == frame.all_draws + in_frame && in_frame == 8u * count && frame.lost == 0,
+                  std::to_string(all.size()) + " draws in its list, " + std::to_string(frame.all_draws) + " of this thread and " + std::to_string(in_frame) + " of workers");
+          for (const auto &one : all) { // A worker's draw is what this thread's is: the scene has one pair of shaders and one set of targets.
+            Require(name, "frame", one.vertex == all[0].vertex && one.pixel == all[0].pixel && one.pipeline == all[0].pipeline && one.depth == all[0].depth && one.index == all[0].index &&
+                                       std::ranges::equal(frame.list.Colors(one), frame.list.Colors(all[0])) && one.colors == 2 && one.tested && one.indices == 3 && one.instances == 1 &&
+                                       one.width == Scene::Extent && one.height == Scene::Extent && one.view_x == 0 && one.view_y == 0 && one.view_width == Scene::Extent &&
+                                       one.view_height == Scene::Extent && one.vertex != 0 && one.pixel != 0 && one.pipeline != 0 && one.depth != 0,
+                    "draw " + std::to_string(&one - all.data()) + " of " + std::to_string(all.size()) + " is another one");
+          }
+          frames++;
+        }), "it did not end");
+      }
       line = book.TakeLine({});
       hits += LineNumber(line, "hits=");
       Require(name, "check mode", line.find(" verify-diff=0/") != std::string::npos, line); // (Off, or no difference.)
@@ -1526,6 +1562,7 @@ void CheckDrawTemplateFork(VulkanHarness &vulkan) {
                   std::to_string(workers[1].done) + (workers[1].why != nullptr ? workers[1].why : "") + ", worker 0: " +
                   std::to_string(workers[0].done) + (workers[0].why != nullptr ? workers[0].why : ""));
     }
+    Require(name, "frames", frames == rounds / 5u * 2u, std::to_string(frames) + " frames were taken apart");
     Require(name, "worker draws", kept >= rounds * 8u && hits >= rounds * 18u && worker_hits + rounds >= kept,
             "kept " + std::to_string(kept) + ", hits " + std::to_string(hits) + ", of workers " + std::to_string(worker_hits));
 

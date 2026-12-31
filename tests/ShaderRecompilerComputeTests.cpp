@@ -41846,6 +41846,7 @@ void CheckPm4CeCompletion(RenderContext &renderer) {
 #include "CardMemoryGpuTests.inc"
 #include "DrawTemplateGpuTests.inc"
 #include "DescriptorBufferGpuTests.inc"
+#include "FrameCensusGpuTests.inc"
 #include "ShaderPrecompileGpuTests.inc"
 #include "SrtMaterializationBenchmark.inc"
 
@@ -41929,7 +41930,9 @@ int main(int argc, char **argv) {
                     std::strcmp(argv[1], "--draw-template-fork-check-only") == 0 ||
                     std::strcmp(argv[1], "--fork-tail-only") == 0 || std::strcmp(argv[1], "--fork-tail-off-only") == 0 ||
                     std::strcmp(argv[1], "--descriptor-buffer-check-only") == 0 ||
+                    std::strcmp(argv[1], "--frame-census-only") == 0 ||
                     std::strcmp(argv[1], "--descriptor-buffer-only") == 0)) {
+    const bool census = std::strcmp(argv[1], "--frame-census-only") == 0;
     const bool fork_check = std::strcmp(argv[1], "--draw-template-fork-check-only") == 0;
     const bool check = std::strcmp(argv[1], "--draw-template-only") == 0 || fork_check;
     const bool fork = std::strcmp(argv[1], "--draw-template-fork-only") == 0 || fork_check;
@@ -41948,6 +41951,7 @@ int main(int argc, char **argv) {
              {"KYTY_DESCRIPTOR_BUFFER_MB", "2"}, {"KYTY_SAMPLE_GENERAL", check ? "0" : "1"}, // (On, the picture of this scene is sampled in General.)
              {"KYTY_GLOBAL_BARRIER_LITE", "1"},
              {"KYTY_COMPUTE_CHAIN", "1"}, {"KYTY_CHAIN_IMAGE_SKIP", "1"},
+             {"KYTY_THREADCOUNT_MERGE", census ? "1" : "0"}, {"KYTY_THREADCOUNT_BATCH", census ? "1" : "0"}, {"KYTY_LATER_ACCESS", census ? "1" : "0"}, // (Postponed steps.)
              {"KYTY_VB_IB_CACHE_V2", "1"}, {"KYTY_DYNAMIC_STATE_CHAIN", "1"}, {"KYTY_CROSS_BUFFER_CACHE", "1"},
              {"KYTY_CROSS_BUFFER_CACHE_V2", "1"}, {"KYTY_REFRESH_FAST", "1"}, {"KYTY_SAMPLER_GROUP", "1"},
              {"KYTY_STAGE_RECORD_FAST", "1"}, {"KYTY_DEPTH_STENCIL_REUSE", "1"}, {"KYTY_SAMPLE_DEPTH_CLEAN", "1"},
@@ -41970,6 +41974,8 @@ int main(int argc, char **argv) {
       CheckDescriptorBufferCheck(vulkan, path_check);
     } else if (tail) {
       CheckForkTail(vulkan, tail_off);
+    } else if (census) {
+      CheckFrameCensus(vulkan);
     } else if (fork) {
       CheckDrawTemplateFork(vulkan);
     } else {

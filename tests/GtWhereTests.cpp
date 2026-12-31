@@ -1726,7 +1726,7 @@ void TestFrames(Lines&& lines) {
 			unsigned long long draws = 0, counted = 0, steps = 0, counted_steps = 0;
 			Check(std::sscanf(all[i].c_str(), "gt-frame: draws=%llu/%llu steps=%llu/%llu passes=1 ", &draws, &counted, &steps, &counted_steps) == 4 && (draws == 10 || draws == 100) && counted == draws &&
 			          steps == 1 && counted_steps == 1, "not one whole frame: " + all[i]);
-			Check(i + 3u < all.size() && all[i + 1u] == "gt-frame-passes: shadow 64x64=1/1/" + std::to_string(draws) + "/" + std::to_string(draws * 3u) + "\n" && all[i + 2u].starts_with("gt-frame-shaders: kinds=1 | shadow-") &&
+			Check(i + 3u < all.size() && all[i + 1u] == "gt-frame-passes: shadow 64x64=1/1/" + std::to_string(draws) + "\n" && all[i + 2u].starts_with("gt-frame-shaders: kinds=1 | shadow-") &&
 			          all[i + 3u].starts_with("gt-frame-steps: kinds=1 groups=1 | "), "the lines behind it: " + all[i]);
 			Check(i + 4u == all.size() || all[i + 4u].starts_with("gt-where: first="), "something behind the last lines of the block: " + all[i]);
 			Check(all[i - 1u].starts_with("gt-fork2: ") || all[i - 1u].starts_with("gt-stops: "), "not behind the other lines: " + all[i - 1u]);

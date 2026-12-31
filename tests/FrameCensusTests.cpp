@@ -55,29 +55,29 @@ void MakeFight(Frame& frame) {
 	people.vertex = CrowdPeople, people.instances = 20, people.pipeline = 2;
 	draw(people, 2, {});
 	shadow.depth = 0x52, shadow.width = shadow.height = shadow.view_width = shadow.view_height = 1024;
-	shadow.pixel = 0xb1;
+	shadow.pixel = 0xb100000000000000ull;
 	draw(shadow, 1, {});
 	// The picture: a depth pass, then five color targets.
 	Draw scene {.vertex = 0xa200000000000002ull, .pipeline = 3, .depth = 0x60, .index = 0x90000, .indices = 600, .width = 2560, .height = 1440, .view_width = 2560, .view_height = 1440, .tested = true};
 	draw(scene, 4, {});
 	scene.pixel = 0xb200000000000002ull;
 	draw(scene, 5, {0x70, 0x71, 0x72, 0x73, 0x74}, 2);
-	people.width = 2560, people.height = 1440, people.view_width = 2560, people.view_height = 1440, people.depth = 0x60, people.pixel = 0xb3;
+	people.width = 2560, people.height = 1440, people.view_width = 2560, people.view_height = 1440, people.depth = 0x60, people.pixel = 0xb300000000000000ull;
 	draw(people, 1, {0x70, 0x71, 0x72, 0x73, 0x74});
 	// Full-screen steps, something flat in front of the last thing with a depth test, and the menu behind it.
-	const Draw screen {.vertex = 0xa3, .pixel = 0xb4, .pipeline = 4, .indices = 3, .width = 1280, .height = 720, .view_width = 1280, .view_height = 720};
+	const Draw screen {.vertex = 0xa300000000000000ull, .pixel = 0xb400000000000000ull, .pipeline = 4, .indices = 3, .width = 1280, .height = 720, .view_width = 1280, .view_height = 720};
 	draw(screen, 1, {0x80}, 0);
 	draw(screen, 1, {0x81}, 0);
-	Draw flat {.vertex = 0xa4, .pixel = 0xb5, .pipeline = 5, .indices = 6, .width = 2560, .height = 1440, .view_width = 2560, .view_height = 1440};
+	Draw flat {.vertex = 0xa400000000000000ull, .pixel = 0xb500000000000000ull, .pipeline = 5, .indices = 6, .width = 2560, .height = 1440, .view_width = 2560, .view_height = 1440};
 	draw(flat, 1, {0x70});
 	scene.indirect = true;
 	draw(scene, 1, {0x70}, 0);
 	flat.instances = 7;
 	draw(flat, 2, {0x90});
-	draw({.vertex = 0xa5, .pipeline = 6, .indices = 12, .width = 64, .height = 64}, 1, {}, 0); // Writes memory only.
+	draw({.vertex = 0xa500000000000000ull, .pipeline = 6, .indices = 12, .width = 64, .height = 64}, 1, {}, 0); // Writes memory only.
 	frame.Add({.shader = 0xc100000000000001ull, .groups = 100});
 	frame.Add({.shader = 0xc200000000000002ull, .indirect = true});
-	frame.Add({.shader = 0xc100000000000001ull, .groups = 50, .ring = true});
+	frame.Add({.shader = 0xc100000000000001ull, .groups = 50});
 	frame.Add({.shader = 0xc200000000000002ull, .groups = 7});
 	frame.Add({.shader = 0xc100000000000001ull, .groups = 1});
 	frame.all_draws = 26;
@@ -85,13 +85,13 @@ void MakeFight(Frame& frame) {
 }
 
 constexpr const char* Fight =
-    "gt-frame: draws=26/26 steps=5/5 passes=12 indices=26208 instanced=5/74 indirect=1 vertex=17 index=8 pipes=6 targets=11 rings=1 lost=0 | shadow=3/4/9/14100 depth=1/1/4/2400 "
-    "scene=2/2/7/9600 screen=2/2/2/6 flat=1/1/1/6 ui=1/1/2/84 none=1/1/1/12 | crowd=3/60 crowd-shadow=2\n"
-    "gt-frame-passes: shadow 8192x8192:2048x2048=2/3/8/13800 1024x1024=1/1/1/300 | depth 2560x1440=1/1/4/2400 | scene 2560x1440x5=1/1/6/9000 2560x1440x1=1/1/1/600 | screen 1280x720x1=2/2/2/6 | "
-    "flat 2560x1440x1=1/1/1/6 | ui 2560x1440x1=1/1/2/84 | none 64x64=1/1/1/12\n"
-    "gt-frame-shaders: kinds=10 | shadow-a100000000000001=6/6 scene-a200000000000002-b200000000000002=6/6 depth-a200000000000002=4/4 shadow-52b4cf2e00000001=2/40 screen-00000000000000a3-00000000000000b4=2/2 "
-    "ui-00000000000000a4-00000000000000b5=2/14 shadow-a100000000000001-00000000000000b1=1/1 scene-52b4cf2e00000001-00000000000000b3=1/20 flat-00000000000000a4-00000000000000b5=1/1 none-00000000000000a5=1/1\n"
-    "gt-frame-steps: kinds=2 groups=158 | c100000000000001=3/0/151 c200000000000002=2/1/7\n";
+    "gt-frame: draws=26/26 steps=5/5 passes=12 indices=26k instanced=5/74 vertex=17 pipes=6 targets=11 | shadow=3/4/9/14k depth=1/1/4/2400 scene=2/2/7/9600 screen=2/2/2/6 flat=1/1/1/6 ui=1/1/2/84 "
+    "none=1/1/1/12 | crowd=3/60/2\n"
+    "gt-frame-passes: shadow 8192x8192:2048x2048=2/3/8 1024x1024=1/1/1 | depth 2560x1440=1/1/4 | scene 2560x1440x5=1/1/6 2560x1440x1=1/1/1 | screen 1280x720x1=2/2/2 | flat 2560x1440x1=1/1/1 | "
+    "ui 2560x1440x1=1/1/2 | none rest=1/1\n"
+    "gt-frame-shaders: kinds=10 | shadow-a100000=6 scene-a200000-b200000=6 depth-a200000=4 shadow-52b4cf2=2/40 screen-a300000-b400000=2 ui-a400000-b500000=2/14 shadow-a100000-b100000=1 "
+    "scene-52b4cf2-b300000=1/20 flat-a400000-b500000=1 none-a500000=1\n"
+    "gt-frame-steps: kinds=2 groups=158 | c100000=3/0/151 c200000=2/1/7\n";
 
 std::vector<std::string> Split(const std::string& text) {
 	std::vector<std::string> lines;
@@ -133,6 +133,7 @@ void TestLines() {
 	Same(frame.lost, 0, "a small frame has room");
 	const auto text = Lines(frame, Crowd::IsCrowd);
 	Same(text, Fight, "the made-up frame");
+	Check(Short(9999) == "9999" && Short(10'000) == "10k" && Short(10'499) == "10k" && Short(10'500) == "11k" && Short(UINT64_MAX) == "18446744073709552k", "numbers in thousands");
 	// The kinds add up to the frame.
 	unsigned long long all = 0, draws[Kinds] = {}, maps = 0, passes = 0, indices = 0;
 	Check(std::sscanf(text.c_str(), "gt-frame: draws=%llu/", &all) == 1, "the first number");
@@ -145,12 +146,11 @@ void TestLines() {
 	Same(sum, all, "all kinds together");
 	// A frame without draws and steps, and one with steps only.
 	frame.Clear();
-	const std::string nothing = " passes=0 indices=0 instanced=0/0 indirect=0 vertex=0 index=0 pipes=0 targets=0 rings=0 lost=0 | shadow=0/0/0/0 depth=0/0/0/0 scene=0/0/0/0 screen=0/0/0/0 flat=0/0/0/0 "
-	                            "ui=0/0/0/0 none=0/0/0/0 | crowd=0/0 crowd-shadow=0\n";
+	const std::string nothing = " passes=0 indices=0 instanced=0/0 vertex=0 pipes=0 targets=0 | crowd=0/0/0\n";
 	Same(Lines(frame, Crowd::IsCrowd), "gt-frame: draws=0/0 steps=0/0" + nothing, "a frame with zero draws");
-	frame.Add({.shader = 5, .groups = 2});
+	frame.Add({.shader = 0x5ull << 60u, .groups = 2});
 	frame.all_steps = 3;
-	Same(Lines(frame, Crowd::IsCrowd), "gt-frame: draws=0/0 steps=1/3" + nothing + "gt-frame-steps: kinds=1 groups=2 | 0000000000000005=1/0/2\n", "a frame with steps only");
+	Same(Lines(frame, Crowd::IsCrowd), "gt-frame: draws=0/0 steps=1/3" + nothing + "gt-frame-steps: kinds=1 groups=2 | 5000000=1/0/2\n", "a frame with steps only");
 }
 
 // More sizes, shaders and steps than there are places, and the longest numbers there can be: the rest is counted, and no line is too long.
