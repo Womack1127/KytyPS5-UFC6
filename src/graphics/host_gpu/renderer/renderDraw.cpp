@@ -28,6 +28,7 @@
 #include "graphics/host_gpu/renderer/debug.h"
 #include "graphics/host_gpu/renderer/depthRenderTarget.h"
 #include "graphics/host_gpu/renderer/drawTemplateCounts.h"
+#include "graphics/host_gpu/renderer/frameCensus.h"
 #include "graphics/host_gpu/handleRegistry.h"
 #include "graphics/host_gpu/renderer/gpuZones.h"
 #include "graphics/host_gpu/renderer/hotPathLocks.h"
@@ -604,6 +605,15 @@ static void CountCardDraw(uint32_t instances) {
 	}
 	Common::DebugCounters::Add(Common::DebugCounters::Counter::Draws);
 	Common::DebugCounters::Add(Common::DebugCounters::Counter::DrawInstances, instances);
+}
+
+// The same draw, in the frame that KYTY_GT_WHERE takes apart (FrameCensus::Taking): directly behind CountCardDraw.
+static void NoteFrameDraw(const FrameCensus::Draw& draw, std::span<const uint64_t> colors, std::span<const uint64_t> buffers) {
+	if (ForkWorker()) [[unlikely]] {
+		t_fork->draw_counts.Frame().Add(draw, colors, buffers);
+		return;
+	}
+	FrameCensus::g_census.Now().Add(draw, colors, buffers);
 }
 
 static void DebugResolution(float width, float height, uint32_t target_width,
@@ -4837,6 +4847,50 @@ static uint32_t EmitDrawPrimitives(const HW::UserConfig& ucfg, vk::CommandBuffer
 	return 0;
 }
 
+// KYTY_GT_WHERE: a draw that was just recorded, for the frame that is taken apart. Everything is at hand: nothing is looked up.
+[[gnu::noinline]] static void TakeFrameDraw(CommandBuffer& buffer, const DrawCallInfo& draw, const DrawRenderState& state,
+                                             const RenderState& rendering, const RenderDepthInfo& depth,
+                                             vk::Pipeline pipeline, uint64_t index_address) {
+	using PassCensus::Detail::HandleBits;
+	const auto& vertex = state.VertexInfo(0);
+	const auto& known  = buffer.GetGraphicsState();
+	FrameCensus::Draw noted {.vertex    = vertex.stage.program->shader_hash,
+	                         .pixel     = state.ps_active ? state.PsInputInfo().stage.program->shader_hash : 0,
+	                         .pipeline  = HandleBits(pipeline),
+	                         .depth     = HandleBits(rendering.depth_stencil_attachment.image_view),
+	                         .index     = draw.IsIndexed() ? index_address : 0,
+	                         .indices   = draw.index_count,
+	                         .instances = draw.instance_count,
+	                         .width     = rendering.width,
+	                         .height    = rendering.height};
+	if (known.viewport_count != 0) {
+		// (Vulkan's height is below 0 where the picture is upside down: its y is the lower edge then.)
+		const auto& view = known.viewports[0];
+		const auto  whole = [](float value) { return static_cast<uint32_t>(std::clamp(std::lround(value), 0l, 65535l)); };
+		noted.view_x      = whole(std::min(view.x, view.x + view.width));
+		noted.view_y      = whole(std::min(view.y, view.y + view.height));
+		noted.view_width  = whole(std::fabs(view.width));
+		noted.view_height = whole(std::fabs(view.height));
+	}
+	noted.tested   = noted.depth != 0 && (depth.depth_test_enable || depth.depth_write_enable || depth.stencil_test_enable);
+	noted.indirect = draw.indirect_args != 0;
+	noted.clear    = noted.depth != 0 && rendering.depth_stencil_attachment.depth_clear;
+	std::array<uint64_t, RENDER_COLOR_ATTACHMENTS_MAX>   colors;
+	std::array<uint64_t, ShaderVertexInputInfo::RES_MAX> buffers;
+	uint32_t                                             color_count = 0, buffer_count = 0;
+	for (uint32_t i = 0; i < rendering.num_color_attachments && i < colors.size(); i++) {
+		if (const auto view = HandleBits(rendering.color_attachments[i].image_view); view != 0) {
+			colors[color_count++] = view;
+		}
+	}
+	for (int i = 0; i < vertex.buffers_num && i < ShaderVertexInputInfo::RES_MAX; i++) {
+		if (vertex.buffers[i].addr != 0) {
+			buffers[buffer_count++] = vertex.buffers[i].addr;
+		}
+	}
+	NoteFrameDraw(noted, {colors.data(), color_count}, {buffers.data(), buffer_count});
+}
+
 // KYTY_DEBUG_IMAGE_USERS=<guest address, hex> prints, every 5 s, each kind of draw that binds an
 // image over that address: the pixel and vertex shaders, how the image is bound (texture,
 // storage, color or depth target, with the stage and slot), and its format, size and view. It
@@ -6270,6 +6324,9 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
 					self.EndTemplateHit(true);
 				}
 				CountCardDraw(draw.instance_count);
+				if (FrameCensus::Taking()) [[unlikely]] {
+					TakeFrameDraw(buffer, draw, state, rendering, payload.depth_info, pipeline.pipeline, index_source.address);
+				}
 				if (payload.has_shader_write) {
 					buffer.DeferShaderWriteBarrier(payload.write_stages);
 					self.m_context.GetCommandScheduler().EndRendering();
@@ -7353,6 +7410,9 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
 		}
 	}
 	CountCardDraw(draw.instance_count);
+	if (FrameCensus::Taking()) [[unlikely]] {
+		TakeFrameDraw(buffer, draw, state, rendering, state.depth_info, pipeline.pipeline, index_source.address);
+	}
 
 	PassCensus::NoteDraw(rendering, m_context.GetBufferCache().BufferSetGeneration(),
 	                     m_context.GetPipelineCache().GraphicsPipelinesCreated());

@@ -24,6 +24,7 @@
 #include "graphics/host_gpu/renderer/cache/faultManager.h"
 #include "graphics/host_gpu/renderer/debug.h"
 #include "graphics/host_gpu/renderer/dispatchThreadGroups.h"
+#include "graphics/host_gpu/renderer/frameCensus.h"
 #include "graphics/host_gpu/renderer/gpuZones.h"
 #include "graphics/host_gpu/renderer/image/image.h"
 #include "graphics/host_gpu/renderer/image/imageInfo.h"
@@ -3230,6 +3231,9 @@ bool RenderExecutor::DispatchDirect(uint64_t submit_id, CommandBuffer& buffer,
 	vk_buffer.bindPipeline(vk::PipelineBindPoint::eCompute, pipeline.pipeline);
 	vk_buffer.dispatch(thread_group_x, thread_group_y, thread_group_z);
 	Common::DebugCounters::Add(Common::DebugCounters::Counter::Dispatches);
+	if (FrameCensus::Taking()) [[unlikely]] { // KYTY_GT_WHERE
+		FrameCensus::g_census.Now().Add({.shader = program.shader_hash, .groups = uint64_t {thread_group_x} * thread_group_y * thread_group_z});
+	}
 
 	// The removed host fence also ordered read-only dispatches before later writers.
 	// An async slice ends right after this dispatch with a semaphore signal (SubmitToQueues).
@@ -3646,6 +3650,9 @@ bool RenderExecutor::DispatchIndirect(uint64_t submit_id, CommandBuffer& buffer,
 			    vk_buf.bindPipeline(vk::PipelineBindPoint::eCompute, pipeline.pipeline);
 			    vk_buf.dispatchIndirect(indirect_buf, groups_slot);
 			    Common::DebugCounters::Add(Common::DebugCounters::Counter::Dispatches);
+			    if (FrameCensus::Taking()) [[unlikely]] {
+				    FrameCensus::g_census.Now().Add({.shader = shader_hash, .indirect = true});
+			    }
 		    });
 		dispatch_buf.ContinueComputeChain();
 		NoteChainWrites(dispatch_buf, input_info.stage);
@@ -3763,6 +3770,9 @@ bool RenderExecutor::DispatchIndirect(uint64_t submit_id, CommandBuffer& buffer,
 		vk_buffer.dispatchIndirect(args_buffer->Handle(), args_offset);
 	}
 	Common::DebugCounters::Add(Common::DebugCounters::Counter::Dispatches);
+	if (FrameCensus::Taking()) [[unlikely]] {
+		FrameCensus::g_census.Now().Add({.shader = program.shader_hash, .indirect = true});
+	}
 	if (recording_async) {
 	} else if (chain) {
 		buffer.ContinueComputeChain();

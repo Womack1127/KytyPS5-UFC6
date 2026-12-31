@@ -18,7 +18,7 @@ enum { NAUTO = 6, AUTOFORMAT = 2, AUTOMAX = 30000, AUTOMIN = 120, AUTOFINE = 3, 
    when nothing went wrong, AUTOFINE: how many of these a day, but only one for each arm of tries.inc, and AUTOPLAIN for games without one,
    AUTOBAD: how many a day after a crash or an error. Together they are the "at most five a day" that the player reads (ui.cpp) */
 static const int AUTO_MOST[2][NAUTO] = {                                 /* characters in a field, counted as Windows and Google's sheets do (UTF-16) */
-    { AUTOMAX, AUTOMAX, AUTOMAX, 12000, 8000, 8000 }, { AUTOMAX, AUTOMAX, AUTOMAX, AUTOMAX, AUTOMAX, AUTOMAX } };   /* [1]: after a crash or an error */
+    { AUTOMAX, AUTOMAX, AUTOMAX, 11000, 6000, 8000 }, { AUTOMAX, AUTOMAX, AUTOMAX, AUTOMAX, AUTOMAX, AUTOMAX } };   /* [1]: after a crash or an error */
 static const char *const AUTO_TITLE[NAUTO] = { "Summary", "This PC", "Settings", "Measurements and longest frames", "Start of the game's log", "End of the game's log" };
 
 /* ---------------------------------------------------------------- whether there is such a thing, and what the player said */

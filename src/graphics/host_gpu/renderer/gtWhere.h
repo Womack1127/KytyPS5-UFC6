@@ -14,7 +14,7 @@
 // KYTY_GT_WHERE=1: where the time of the GPU thread (Thread_Gpu) goes. That thread stores one byte, the kind of work it is
 // in, and another thread looks at the byte at random moments and counts: no clock, no lock and no call on the GPU thread. Every
 // 30 seconds with a frame in them the log gets a line that starts with "gt-where: ", and behind it "gt-cache: ", "gt-buffers: ", "gt-draw: ", "gt-stops: " (gtStops.h)
-// and, with Multi-thread rendering, "gt-fork: " and "gt-fork2: " (forkGains.h). Without the
+// and, with Multi-thread rendering, "gt-fork: " and "gt-fork2: " (forkGains.h); then "gt-time: " and "gt-threads: " (gtTime.h, gtThreads.h) and last the lines "gt-frame..." about one whole frame (frameCensus.h). Without the
 // switch the byte is never written and no thread is started. (KYTY_GT_WHERE=2: the same, and "gt-stops:" looks at each table of each frame, see gtStops.h. Slower.)
 //
 // The line, for these 30 seconds; all shares in percent:

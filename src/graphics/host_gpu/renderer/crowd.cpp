@@ -21,16 +21,7 @@ namespace Libs::Graphics::Crowd {
 
 namespace {
 
-// The first half of a hash is all that the notes have, and enough to tell.
-constexpr uint32_t PeopleA  = 0x52b4cf2eu;
-constexpr uint32_t PeopleB  = 0x7ea71c7bu; // the same code, built twice
-constexpr uint32_t Movement = 0x2ecbace3u; // reads where everybody was one frame ago, too
 constexpr uint32_t MotionPs = 0x0aabe032u; // writes motion vectors, for fighters as well
-
-constexpr bool IsCrowd(uint64_t vertex_hash) noexcept {
-	const auto start = static_cast<uint32_t>(vertex_hash >> 32u);
-	return start == PeopleA || start == PeopleB || start == Movement;
-}
 
 std::atomic<int> g_level {-1}; // -1: as KYTY_CROWD_REDUCED says
 

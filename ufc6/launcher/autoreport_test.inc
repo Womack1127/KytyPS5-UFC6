@@ -40,6 +40,15 @@ static const char *const AT_ENGINE[] = {      /* the engine's own lines, from re
     "gt-stops: stops=9.1 | regs=3751 stops=0.0 queue=0.0/108 card=0.0/24 | vertex=395 stops=0.0 queue=0.0/6.0 card=0.0/0.0 | shader=12k stops=9.1 queue=9.1/304 card=0.0/0.0 | writes=233 by-address=0.0 looked=0.26",
     "gt-fork: s=30.0 frames=1620 draws=6292080 workers=2 off=0 given=981200 | now=1210400/1236800 third=1613800/1649000 quarter=1815600/1855100 fifth=1936600/1978800 | short=1402233/310876 label=294612/338916 flush=88123/40210 compute=0/0 other-draws=150342/9120 wait=12/0 write=310/88 buffer=1866/240 state=0/0 rest=1866 | sync=402310 sync-compute=402310 all=431200",
     "gt-fork2: handed=19236/981200 kept=15300/741100 | dropped=3711/190000 drop-not-started=2473/126700 drop-waits=1/50 drop-early=1/50 drop-unguarded=1/50 drop-look-up=324/16500 drop-search=9/400 drop-view=9/400 drop-create=9/400 drop-upload=9/400 drop-clear=9/400 drop-write=9/400 drop-prune=360/18000 drop-pass=9/400 drop-program=9/400 drop-submit=14/800 drop-command=540/28000 | runs-short=3100/900 late-short=700/14000 runs-middle=6200/1300 late-middle=880/42000 runs-long=9936/1511 late-long=893/70700 | again=94000/83600 again-times=3300/3100 again-held=12/240 redone=91000/88000 no-first=310 no-second=1903 no-both=260 ready=47000 | stopped=1301/50100 stop-texel=1220/48000 stop-texel-start=9/400 stop-table=9/400 stop-kind=9/400 stop-held=9/400 stop-other=9/400 | never-began=570/2163 began=4.1/61 began-second=9.0/88 first=38/112 first-second=71/160 cost-ns=6120/3410 | join-ms=2560/540 guard-ms=33 last=2900/9100 | work-ms=4535 replay-ms=512/804 ahead-ms=390 replayed=12100400/16000000 copyKiB=640000 both-prepared=88000",
+    "launcher: whole game: 6 of 9 windows of 30 seconds are fights | FPS median 54, lowest 47, highest 60 | 1% low 33.2 ms median, 35.0 ms all fights | main graphics thread 89% | 1416 draws a frame",
+    "launcher: whole game: no fight in 3 windows of 30 seconds | FPS median 60, lowest 60, highest 60 | main graphics thread 31% | 520 draws a frame",
+    "gt-time: n=1620 fps=54.0 avg=18.5 p50=17.9 p95=24.1 p99=33.2 p99.9=48.0 max=61.4 shown=108 | fights=6 n=9720 fps=53.1 avg=18.8 p50=18.1 p95=25.0 p99=35.0 p99.9=52.3 max=92.0",
+    "gt-threads: threads=143 cores=5.2/12 speed=112 | gpu=89 game-482133=71 worker=44 worker2=41 ahead=33 Job1=28 Job2=27 submit=14 present=12 rest=63",
+    "gt-threads: threads=143 cores=5.2/12 | gpu=89 main=71 record=44 readback=41 upload=33 pipeline=28 shader=27 window=14 other-100000=12 unnamed=9 game=8 rest=63",
+    "gt-frame: draws=1416/1416 steps=322/322 passes=79 indices=5448k indirect=0 instanced=212/4120 vertex=688 pipes=203 targets=67 | shadow=14/16/604/1893k depth=1/1/88/402k scene=6/9/523/3121k screen=41/44/71/231 flat=5/6/18/9120 ui=1/2/109/22k none=1/1/3/9 | crowd=236/3980/118",
+    "gt-frame-passes: shadow 8192x8192:2048x2048=4/4/402 8192x8192:1024x1024=6/6/131 8192x8192:512x512=3/5/60 1024x1024=1/1/11 | depth 2560x1440=1/1/88 | scene 2560x1440x5=1/2/410 2560x1440x1=2/4/63 512x512x1=2/2/40 rest=1/10 | screen 1280x720x1=12/12/20 640x360x1=9/9/14 rest=8/37 | flat 1280x720x1=2/2/9 rest=2/9 | ui 2560x1440x1=1/2/109 | none rest=1/3",
+    "gt-frame-shaders: kinds=219 | shadow-52b4cf2=118/2006 scene-52b4cf2-9a6656c=92/1564 shadow-90a29b9=88 ui-bc0dbc0-8e3b91d=81 scene-a95249f-d411fa6=64 scene-d94e5ef-5fa52f8=58 depth-9a50f8a=52 shadow-5eba456=49 scene-065e575-f61debc=41 shadow-3b1939a=40 scene-cf642b0-f9fcc58=33 ui-4f03e79-7f8499f=28 rest=207/672",
+    "gt-frame-steps: kinds=74 groups=664k | 0df4001=36/0/2304 4d732f6=24/0/24 4b9db16=24/0/24 1ffb0df=18/18/0 2bcf483=16/0/16 a10ef43=12/2/640 2cb95eb=12/0/173k 80e1ed5=10/0/144k 171fc11=9/9/0 672a325=8/0/259k 09e7349=8/0/512 72d781f=8/0/8 c0940e4=6/0/384 9548fa9=6/0/48 rest=60/125",
     "fork-draws: forks=3206 worker-draws=123516 gpu-thread-draws=290000 whole-runs=2100 wait=41.3 ms stamps-moved=0 dropped-forks=610 dropped-draws=15551 fed=120000 left=0 taken-back=400 forks2=2900 worker2-draws=60000 dropped2=210 | stops: end=2100 worker not started=410 image lookup=54 texel buffer=203 8-bit indices=1 | not forked (draws in such runs 81234): short run=9000 instances in memory=3 image upload=12",
     "memroutes: v=1 sparse=1/1 spq=1 spspace=1048576MiB",
     "windows-sched: power saving off: asked speed+timers, Windows said yes, now: speed+timers; priority: asked above normal, Windows said yes, now: above normal",
@@ -406,8 +415,8 @@ static int AtSizes(const wchar_t *root)
     AtJob(j, root, L"", L"Player");
     for (int i = 0; i < 30000; i++) { sprintf(t, "core reserve: %d physical cores\n%s", i, i % 100 ? "" : "latency: n 5, out 0\n"); BufAdd(&log, t, strlen(t)); }
     AtMake(&r, j, &log, &none, &body, 0);                                /* nothing went wrong: small */
-    for (int i = 0; i < NAUTO; i++) if (AtUnits(&r.f[i]) > (i < 3 ? AUTOMAX : i == 3 ? 12000 : 8000) || !r.f[i].n) bad = 9255;
-    if (AtUnits(&r.f[4]) < 7940 || AtUnits(&r.f[5]) < 7940 || strncmp(r.f[4].p, "core reserve: 0 physical cores\n", 31) || strcmp(r.f[5].p + r.f[5].n - 34, "core reserve: 29999 physical cores")) bad = 9255;
+    for (int i = 0; i < NAUTO; i++) if (AtUnits(&r.f[i]) > AUTO_MOST[0][i] || !r.f[i].n) bad = 9255;
+    if (AtUnits(&r.f[4]) < AUTO_MOST[0][4] - 60 || AtUnits(&r.f[5]) < AUTO_MOST[0][5] - 60 || AUTO_MOST[0][3] != 11000 || AUTO_MOST[0][4] != 6000 || AUTO_MOST[0][5] != 8000 || strncmp(r.f[4].p, "core reserve: 0 physical cores\n", 31) || strcmp(r.f[5].p + r.f[5].n - 34, "core reserve: 29999 physical cores")) bad = 9255;
     AutoFree(&r); free(body.p);
     AtMake(&r, j, &log, &none, &body, 1);
     for (int i = 0; i < NAUTO; i++) if (AtUnits(&r.f[i]) > AUTOMAX || !r.f[i].n) bad = 9255;
@@ -416,20 +425,39 @@ static int AtSizes(const wchar_t *root)
     if (strcmp(r.f[5].p + r.f[5].n - 34, "core reserve: 29999 physical cores")) bad = 9255;
     if (strncmp(r.f[5].p, "core reserve: ", 14) || strstr(r.f[5].p, "latency:")) bad = 9255;                               /* the periodic lines are not in the end */
     AutoFree(&r); free(body.p); free(log.p);
-    /* the draw workers' lines are whole in field 4, however long the lines in front of them are: two with 1,990 letters, and the longest of the two that there is */
-    for (int crash = 0; crash < 2 && !bad; crash++) {
-        static char lg[60000], pad[2000]; Buf l = { 0 }; const char *two[2] = { NULL, NULL }; int k = 0;
+    /* the draw workers' lines and those of one whole frame are whole in field 4, however long the lines in front of them are: two with 1,990 letters, and the longest of each that there is.
+       The two more windows of the workers are all there where the lines are as long as in a real game; where they are not, the lightest gives way */
+    for (int run = 0; run < 4 && !bad; run++) {
+        static char lg[60000], pad[2000]; Buf l = { 0 }; const char *two[2] = { NULL, NULL }, *six[6] = { NULL }; int k = 0;
+        static const char *const FRAME[6] = { "gt-time: ", "gt-threads: ", "gt-frame: ", "gt-frame-passes: ", "gt-frame-shaders: ", "gt-frame-steps: " };
+        const int crash = run & 1, real = run >> 1;
         for (int i = 0; i < ATENGINE; i++) for (int w = 0; w < 2; w++) if (!strncmp(AT_ENGINE[i], w ? "gt-fork2: " : "gt-fork: ", w ? 10 : 9)) two[w] = AT_ENGINE[i];
-        if (!two[0] || !two[1]) { bad = 9255; break; }
-        for (int i = 0; i < 90; i++) strcpy(pad + 20 * i, " release-mem=491/564");
+        for (int i = 0; i < ATENGINE; i++) for (int w = 0; w < 6; w++) if (!six[w] && !strncmp(AT_ENGINE[i], FRAME[w], strlen(FRAME[w]))) six[w] = AT_ENGINE[i];
+        if (!two[0] || !two[1] || !six[0] || !six[1] || !six[2] || !six[3] || !six[4] || !six[5]) { bad = 9255; break; }
+        pad[0] = 0; for (int i = 0; i < (real ? 25 : 90); i++) strcpy(pad + 20 * i, " release-mem=491/564");
         k += sprintf(lg + k, "core reserve: 6 physical cores\nmemroutes: v=1 sparse=1/1 spq=1 spspace=1048576MiB\n");
         for (int w = 0; w < 3; w++) {                                    /* the second one is the heaviest fight */
             k += sprintf(lg + k, "fork-draws: forks=%d | stops:%s\nfork-runs: s=5.0 frames=%d%s | end\n", w, pad, w, pad);
-            k += SelfTestWindow(lg + k, w == 1 ? 3900 : w ? 1700 : 1600, 89, "15.3", 15); k += sprintf(lg + k, "%s\n%s\nlatency: n 5, out 0\n", two[0], two[1]);
+            k += SelfTestWindow(lg + k, w == 1 ? 3900 : w ? 1700 : 1600, 89, "15.3", 15); k += sprintf(lg + k, "%s\n%s\n", two[0], two[1]);
+            for (int x = 0; x < 6; x++) k += sprintf(lg + k, "%s\n", w == 1 ? six[x] : x == 0 ? "gt-time: n=7 fps=50.0 p99=30.0 | fights=1" : x == 2 ? "gt-frame: draws=7/7" : "gt-frame-steps: kinds=1");
+            k += sprintf(lg + k, "latency: n 5, out 0\n");
         }
         BufAdd(&l, lg, (size_t)k); AtMake(&r, j, &l, &none, &body, crash);
         if (!r.f[3].p || !strstr(r.f[3].p, two[0]) || !strstr(r.f[3].p, two[1]) || !strstr(r.f[3].p, "\nfork-draws: forks=1 |") || !strstr(r.f[3].p, "\nfork-runs: s=5.0 frames=1 ") ||
-            !strstr(r.f[3].p, "\ncore reserve: 6 ") || !AtInOrder(r.f[3].p, two) || !strstr(r.f[3].p, "| draws=3900 ") || AtUnits(&r.f[3]) > (crash ? AUTOMAX : 12000)) bad = 9255;
+            !strstr(r.f[3].p, "\ncore reserve: 6 ") || (real && !AtInOrder(r.f[3].p, two)) || strstr(r.f[3].p, "\ngt-frame: draws=7/7") || !strstr(r.f[3].p, "| draws=3900 ") || AtUnits(&r.f[3]) > (crash ? AUTOMAX : 12000)) bad = 9255;
+        if (!bad && strncmp(r.f[3].p, "launcher: whole game: 3 of 3 windows of 30 seconds are fights | FPS median 50, lowest 50, highest 54 | ", 97)) bad = 9255;
+        for (int x = 0; x < 6 && !bad; x++) {                            /* whole lines, one behind the other, of the heaviest 30 seconds and of no other */
+            const char *at = strstr(r.f[3].p, six[x]);
+            if (!at || at[-1] != '\n' || (at[strlen(six[x])] != '\n' && at[strlen(six[x])]) || (x != 1 && x < 5 && strncmp(at + strlen(six[x]) + 1, six[x + 1], strlen(six[x + 1])))) bad = 9255;
+        }
+        for (int least = 4000; least >= 1500 && !bad; least -= 2500) {   /* when the form takes only so much of the field: the speed and the limit are there, and with 4,000 the workers' two */
+            Buf cut = { 0 }; BufAdd(&cut, r.f[3].p, r.f[3].n); AutoCap(&cut, least, 0);
+            const char *const HAS[] = { "launcher: whole game: ", "\ngt-where: ", six[0], six[1], "\ngt-cache: ", "\ngt-buffers: ", two[0], two[1], "\nmemroutes: " };
+            for (int x = 0; x < (least == 4000 ? 9 : 6); x++) if (!strstr(cut.p, HAS[x])) bad = 9255;
+            if (g_atDump && real) { printf("field 4 has %d letters; cut at %d it has:", AtUnits(&r.f[3]), least); for (const char *c = cut.p; c; c = (c = strchr(c, '\n')) ? c + 1 : NULL) printf(" %.*s", (int)strcspn(c, ":\n"), c); printf("\n"); }
+            free(cut.p);
+        }
+        if (bad && g_atDump) printf("run %d, field 4 has %d letters:\n%s\n", run, AtUnits(&r.f[3]), r.f[3].p);
         AutoFree(&r); free(body.p); free(l.p);
     }
     for (int k = 0; k < 4 && !bad; k++) {                                /* one line that is too long, of letters with 2, 3 and 4 bytes */

@@ -21,6 +21,15 @@ namespace Libs::Graphics::Crowd {
 
 enum class Level { Full, Reduced, Half };
 
+// The crowd's vertex shaders. The first half of a hash is all that the notes have, and enough to tell.
+inline constexpr uint32_t PeopleA  = 0x52b4cf2eu;
+inline constexpr uint32_t PeopleB  = 0x7ea71c7bu; // the same code, built twice
+inline constexpr uint32_t Movement = 0x2ecbace3u; // reads where everybody was one frame ago, too
+[[nodiscard]] constexpr bool IsCrowd(uint64_t vertex_hash) noexcept {
+	const auto start = static_cast<uint32_t>(vertex_hash >> 32u);
+	return start == PeopleA || start == PeopleB || start == Movement;
+}
+
 [[nodiscard]] Level Get() noexcept;
 void                Set(Level level) noexcept;
 // A crowd draw was seen in this session: the crowd is on in the game.

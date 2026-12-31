@@ -7,6 +7,7 @@
 #include "graphics/host_gpu/renderer/renderContext.h"
 
 #include "common/assert.h"
+#include "common/debugCounters.h"
 #include "common/latencyMeter.h"
 #include "common/emulatorConfig.h"
 #include "common/logging/log.h"
@@ -18,6 +19,7 @@
 #include "graphics/guest_gpu/graphicsRun.h"
 #include "graphics/host_gpu/renderer/debug.h"
 #include "graphics/host_gpu/renderer/drainStats.h"
+#include "graphics/host_gpu/renderer/frameCensus.h"
 #include "graphics/host_gpu/renderer/threadSampler.h"
 #include "graphics/presentation/videoOut.h"
 #include "libs/errno.h"
@@ -637,6 +639,10 @@ void RenderContext::ReportMipStats(void* dst, uint32_t size, bool reset) {
 void RenderContext::TickFrame() {
 	m_flip_since_fault_scan = true;
 	g_game_frames.fetch_add(1, std::memory_order_relaxed);
+	if (FrameCensus::g_census.Busy()) [[unlikely]] {
+		FrameCensus::g_census.Flip(Common::DebugCounters::Get(Common::DebugCounters::Counter::Draws),
+		                           Common::DebugCounters::Get(Common::DebugCounters::Counter::Dispatches));
+	}
 	PassCensus::NoteFlip();
 	HitStats::Flip();
 	DebugUnmapTest();

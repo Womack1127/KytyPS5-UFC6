@@ -3,7 +3,8 @@
 
 // Multi-thread rendering: every draw the card gets counts once in "Draws" and "Instances" of the info display, in draws/f of the
 // 30-second report, and in the render size, whatever becomes of the workers' part of a run. A worker's draws that are
-// thrown away are done again by the graphics thread, and must not count twice.
+// thrown away are done again by the graphics thread, and must not count twice. The same for the list of a frame that KYTY_GT_WHERE takes apart
+// (frameCensus.h): each draw once, in the game's order.
 // It runs the real DrawForker (drawForker.cpp, included below), the real fork functions of graphicsRun.cpp and the real CountCardDraw
 // and HudCountDraw of renderDraw.cpp (forkCountsSources.cmake) with real worker threads; around them stands forkHooks/engine.h in place
 // of the renderer. How far each thread is when something happens is set by the draws themselves, which wait for each
@@ -11,6 +12,7 @@
 #include "engine.h"
 
 #include "common/debugCounters.h"
+#include "graphics/host_gpu/renderer/frameCensus.h"
 #include "graphics/host_gpu/renderer/hudDrawCounts.h"
 
 #include <cmath>
@@ -125,6 +127,10 @@ uint32_t Draw(CommandProcessor& cp, uint32_t header, const uint32_t* body, uint3
 	}
 	(worker ? scheduler.capture[t_fork->index].draws : scheduler.stream).push_back({.args = {.index_count = body[0]}});
 	CountCardDraw(instances);
+	if (FrameCensus::Taking()) {
+		const uint64_t names[] {body[0], uint64_t {body[0]} << 32u};
+		NoteFrameDraw({.vertex = body[0], .instances = instances}, {names, 1}, {names + 1, 1});
+	}
 	if (worker) {
 		if (action == GivesUp) {
 			ForkGuard("shader write");
@@ -191,6 +197,14 @@ Outcome Play(const std::string& part, const Stream& stream) {
 	g_part = part;
 	(void)g_hud_draws.Take();
 	(void)Hitch::g_ledger.Take();
+	// The whole stream is one frame, and every second one is taken apart.
+	static uint32_t played = 0;
+	const bool      taken  = ++played % 2 != 0;
+	if (taken) {
+		Check(FrameCensus::g_census.Want(0), "the last frame was not read");
+		FrameCensus::g_census.TakeAny();
+		FrameCensus::g_census.Flip(Common::DebugCounters::Get(Counter::Draws), 0);
+	}
 	const auto       draws     = Common::DebugCounters::Get(Counter::Draws);
 	const auto       instances = Common::DebugCounters::Get(Counter::DrawInstances);
 	auto             renderer  = std::make_unique<RenderContext>();
@@ -242,6 +256,23 @@ Outcome Play(const std::string& part, const Stream& stream) {
 	}
 	Same(Common::DebugCounters::Get(Counter::Draws) - draws, stream.draws, "\"Draws\" counts");
 	Same(Common::DebugCounters::Get(Counter::DrawInstances) - instances, stream.instances, "\"Instances\" counts");
+	if (taken) {
+		FrameCensus::g_census.Flip(Common::DebugCounters::Get(Counter::Draws), 0);
+	}
+	Same(FrameCensus::g_census.Take([&stream](const FrameCensus::Frame& frame) {
+		uint64_t copies = 0;
+		Same(frame.list.Draws().size(), stream.draws, "the frame's list");
+		Same(frame.all_draws, stream.draws, "the frame's draws by the counter");
+		Same(frame.lost, 0, "draws without room in the list");
+		for (uint32_t i = 0; i < stream.draws; i++) {
+			const auto& draw = frame.list.Draws()[i];
+			Same(draw.vertex, i, "a draw is not in its place in the frame's list");
+			Same(frame.list.Colors(draw)[0], i, "a draw has another one's target");
+			Same(frame.list.Buffers(draw)[0] >> 32u, i, "a draw has another one's buffer");
+			copies += draw.instances;
+		}
+		Same(copies, stream.instances, "copies in the frame's list");
+	}) ? 1 : 0, taken ? 1 : 0, "a frame that was asked for, and no other");
 	const auto hud = g_hud_draws.Take();
 	Same(hud.draws, stream.draws, "the info display's draws");
 	const auto top = std::max_element(stream.sizes.begin(), stream.sizes.end(),
@@ -348,12 +379,15 @@ int main() {
 	Hitch::g_on = true;
 	std::printf("ForkDrawCountsTests\n"); // (The forker prints its own lines below.)
 	AllStand();
-	AllThrownAway();
-	SomeThrownAway();
-	OneGivenUp(Cannot, "a worker leaves a draw before it counts");
-	OneGivenUp(GivesUp, "a worker leaves a draw after it counted");
-	OneLeft();
-	OneSlow();
+	for (uint32_t i = 0; i < 2; i++) { // (Once in a frame that is taken apart.)
+		AllThrownAway();
+		SomeThrownAway();
+		SomeThrownAway();
+		OneGivenUp(Cannot, "a worker leaves a draw before it counts");
+		OneGivenUp(GivesUp, "a worker leaves a draw after it counted");
+		OneLeft();
+		OneSlow();
+	}
 	for (uint32_t seed = 0; seed < 60; seed++) {
 		Anything(seed);
 	}
