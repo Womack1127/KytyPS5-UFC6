@@ -4528,7 +4528,8 @@ bool RenderExecutor::PrepareDrawRenderState(CommandBuffer& buffer, const DrawCal
 	                                             mrt_mask, topology, primitive_restart, state);
 	if (template_hit && !VerifyDrawTemplateEnabled()) {
 		(void)g_draw_phases.Mark(DrawPhaseTimer::Targets, GtWhere::Buffers); // (Next: ExecuteDrawTemplateHit.)
-		if (state.color_count == 0 && !state.depth_info.image_id && !state.ps_active) {
+		// (The depth target of a hit is in its payload only: state.depth_info is empty. Asked there, every draw into a shadow map was left out.)
+		if (state.color_count == 0 && m_draw_template_payloads[m_draw_template_active.slot].has_depth == 0 && !state.ps_active) {
 			return false;
 		}
 		return true;
