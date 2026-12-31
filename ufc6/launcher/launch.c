@@ -2359,7 +2359,7 @@ static int LaunchWorstHitches(const char *log, char out[NHITCH][HITCHLINE + 1], 
 
 /* ---- The measuring lines of a test version, for the issue form's field "Measurements" and the end of report.txt: MEASURES,
    copied as the engine wrote them. The "gt-" lines are the heaviest 30 seconds of the run. */
-enum { MR_WHOLE, MR_DRAWS, MR_CORE, MR_LIMIT, MR_MARKS, NMR };            /* why 30 seconds are no evidence */
+enum { MR_WHOLE, MR_DRAWS, MR_CORE, MR_LIMIT, MR_LOST, MR_MARKS, NMR };   /* why 30 seconds are no evidence */
 enum { MLINE = 2000 };                                                 /* a longer line is none of the engine's */
 typedef struct { const char *l[NML]; int n[NML]; int refused[NMR], none; char cards[96];
     struct { double draws; const char *l[3]; int n[3]; } heavy[2][NMORE]; } Measure;   /* heavy: see MeasureForks */   /* none: no 30 seconds count; cards: 74 with the largest numbers */
@@ -2424,7 +2424,7 @@ static int MeasurePercent(const char *l, int n)   /* the same, with "KYTY_DRAW_T
     for (int i = 0; i < n; i++) t[i] = l[i] == '_' || (l[i] == '%' && i && isdigit((unsigned char)l[i - 1]) && (i + 1 == n || l[i + 1] == ' ' || l[i + 1] == ')')) ? '.' : l[i];
     return MeasurePlain(t, n);
 }
-/* Which 30 seconds count as evidence (ufc6/lab/tools/gtdecide.py, refusal() and contradiction(), has the same rules): -1, or
+/* Which 30 seconds count as evidence (ufc6/lab/tools/gtdecide.py, refusal() and contradiction(), has the same rules but MR_LOST; forkwhat.py has that one): -1, or
    the first MR_ that speaks against them. A line that this run never has is not missed: older engines do not write it
    (has[]; MeasureFind sets it, too, when the log ends inside the write).
    *marks: the two lines contradict each other, then the marks in the engine are wrong. */
@@ -2447,6 +2447,7 @@ static int MeasureRefused(const char *const l[NML], const int n[NML], const int 
         if (sum > all + 0.3501 || (misses == 0 && miss > 0.5)) *marks = 1;
     }
     if (w[0] < 1500) return MR_DRAWS;                                    /* a menu */
+    if (l[MW_FORK] && MeasureValue(l[MW_FORK], n[MW_FORK], "off") > 0) return MR_LOST;      /* the draw workers were given up, in these 30 seconds or before: this is neither a game with them nor one without */
     if (cpu >= 0 && cpu < 0.85 * (100 - w[1])) return MR_CORE;            /* the thread had no core for much of its work */
     return w[2] + w[3] + w[4] >= 20 ? MR_LIMIT : -1;                     /* something else was slower than this thread */
 }
@@ -2536,7 +2537,7 @@ static int MeasureFind(const char *log, size_t size, Measure *m)
 enum { MTEXT = NML * (MLINE + 1) + 600 };
 static int MeasureText(const Measure *m, int most, int names, char out[MTEXT])
 {
-    static const char *const WHY[NMR] = { "not whole", "few draws", "no core", "not the limit", "" };
+    static const char *const WHY[NMR] = { "not whole", "few draws", "no core", "not the limit", "workers lost", "" };
     int k = 0, left = 0;
     if (m->none && most > MW_WHERE) {
         k = sprintf(out, "launcher: no 30 seconds of this run count as evidence (");
@@ -2569,6 +2570,20 @@ static int MeasureForks(const Measure *m, int room, char out[MFORKS])
     }
     out[k] = 0;
     return k;
+}
+
+/* The engine gave up on its draw workers in this game (drawForker.cpp, GiveUp): its line says so, or, when that one is not in the part of the log that was read,
+   a "gt-fork:" line behind it (off=1). */
+static const char LOST_LINE[] = "fork-draws: the second drawing thread does not come back";
+static int WorkersLost(const char *log, size_t size)
+{
+    const char *end = log + size; int n;
+    while (end > log && end[-1] != '\n') end--;                          /* a last line without its line break is not finished */
+    for (const char *l = log, *next; l < end; l = next) {
+        next = LogNextLine(l, end, &n);
+        if (LogStarts(l, n, LOST_LINE) || (LogStarts(l, n, "gt-fork: ") && MeasureValue(l, n, "off") > 0)) return 1;
+    }
+    return 0;
 }
 
 void LaunchLogSkipped(const char *log, char *out, int cap)
@@ -4072,6 +4087,18 @@ static int SelfTestMeasure(int rounds)
         if (!SelfTestFind(lg, &m) || m.none) return 9243;
         memcpy(strstr(lg, "join=4.6 cap=9.9"), "join=4 cap=10.30", 16);
         if (!SelfTestFind(lg, &m) || !m.none || m.refused[MR_LIMIT] != 1) return 9243;
+    }
+
+    /* 30 seconds in which the draw workers were given up are none that counts, one without them that is lighter does; and what says that they were */
+    {   k = SelfTestWindow(lg, 1900, 89, "15.3", 31); n = k; k += SelfTestWindow(lg + k, 2500, 89, "15.3", 31); memcpy(strstr(lg + n, "workers=2 off=0"), "workers=1 off=1", 15);
+        if (!SelfTestFind(lg, &m) || m.none || m.refused[MR_LOST] != 1 || !strstr(m.l[MW_WHERE], "draws=1900 ") || !m.l[SelfTestRow("gt-fork")] || m.l[SelfTestRow("gt-fork")] >= lg + n || m.heavy[1][0].l[0] != lg || m.heavy[1][1].l[0]) return 9313;
+        if (!SelfTestFind(lg + n, &m) || !m.none) return 9313;           /* no others: the heaviest there is, and why */
+        MeasureText(&m, NML, 1, text); if (strncmp(text, "launcher: no 30 seconds of this run count as evidence (1 workers lost), these are the heaviest\ngt-where: ", 105)) return 9313;
+        SelfTestWindow(lg + n, 1499, 89, "15.3", 31); memcpy(strstr(lg + n, "workers=2 off=0"), "workers=1 off=1", 15); if (!SelfTestFind(lg + n, &m) || m.refused[MR_LOST] || m.refused[MR_DRAWS] != 1) return 9313;      /* a menu is a menu */
+        static const struct { const char *log; int lost; } LOST[] = { { "", 0 }, { "x\n", 0 }, { "a\nfork-draws: the second drawing thread does not come back (stopping for: -; its last wait: none). x\r\nb\n", 1 }, { "fork-draws: the second drawing thread does not come back", 0 },
+            { "gt-fork: s=30.0 frames=1 draws=2 workers=1 off=1 given=0 | now=0/0\n", 1 }, { "gt-fork: s=30.0 frames=1 draws=2 workers=2 off=0 given=0 | now=0/0\n", 0 }, { "gt-fork: s=30.0 frames=1 draws=2 workers=1 off=1", 0 },
+            { "x fork-draws: the second drawing thread does not come back\nfork-draws: forks=1 off=1\ngt-fork2: off=1\n", 0 }, { "fork-draws: the worker does not come back (window open, stopping for: submit)\n", 0 } };      /* the last one: before 1.3.5's hotfix the game ended there */
+        for (int i = 0; i < (int)(sizeof LOST / sizeof LOST[0]); i++) if (WorkersLost(LOST[i].log, strlen(LOST[i].log)) != LOST[i].lost) return 9313;
     }
 
     /* only whole lines of the engine: none with another line in it, with a path, or with what a player wrote */

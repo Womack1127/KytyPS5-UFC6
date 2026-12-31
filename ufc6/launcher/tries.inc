@@ -240,10 +240,14 @@ static int TrySettle(const LaunchSession *s)
     const int own = !wcscmp(s->logFile, g.log), known = own && s->exitKnown;      /* own: no game was started since */
     if (LaunchRunning() || (!known && TryLogHeld(g.log))) return 0;
     if (g.arm < NTRIES && !wcscmp(g.version, g_ownVer)) {                /* a game of another version says nothing about this one */
-        const int there = ReadTrimmed(g.log, &log, 2u << 20, 20u << 20), end = TryEnding(there ? &log : NULL, known, s->exitCode);
+        const int there = ReadTrimmed(g.log, &log, 2u << 20, 20u << 20); int end = TryEnding(there ? &log : NULL, known, s->exitCode);
         TryStateRead(&t, g.mt);
-        const int check = g.arm == TRY_CHECK && there ? TryCheck(&log, AutoRanOf(own ? g_game : NULL, g.log)) : TC_MORE;
-        const int did = there && check != TC_ABSENT && check != TC_NOTHING && TryLine(&log, "descriptor-buffer: ");
+        /* A game that lost its draw workers says nothing for or against its arm, however it ended and whatever was found in it: no lock, no check that was fine, no question about the
+           picture. It only moves on to the next place, and a check game of this kind is not one of TRY_CHECK_GAMES. */
+        const int lost = there && WorkersLost(log.p ? log.p : "", log.n);
+        if (lost) { end = TE_NORMAL; if (g.arm == TRY_CHECK && t.n[TRY_CHECK]) t.n[TRY_CHECK]--; }
+        const int check = !lost && g.arm == TRY_CHECK && there ? TryCheck(&log, AutoRanOf(own ? g_game : NULL, g.log)) : TC_MORE;
+        const int did = !lost && there && check != TC_ABSENT && check != TC_NOTHING && TryLine(&log, "descriptor-buffer: ");
         TryMove(&t, g.arm, end, check);
         TryStateWrite(&t, g.mt);
         if (end >= TE_CRASH && g.arm != TRY_BASE) TryOtherBase(g.mt);
