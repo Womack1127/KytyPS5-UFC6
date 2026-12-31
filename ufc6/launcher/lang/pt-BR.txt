@@ -1010,8 +1010,8 @@ to: Testar melhorias de velocidade automaticamente
 
 # at: Settings > Advanced, the row about speed-ups in testing (test versions)
 # note: Help text of that setting. It must stay true: not in every game, still being tested, the report names it, a bad end or the player's word switches it off on this PC. "Version" = of this launcher and engine
-en: In some games, this test version switches on a speed-up that we are still testing, and the report says which one. Games with it can stutter or run slower. If the launcher takes it for the cause of a bad end, or you say that the picture was wrong, that speed-up stays off on this PC until the next version.
-to: Em alguns jogos, esta versão de teste liga uma melhoria de velocidade que ainda estamos testando, e o relatório diz qual. Jogos com ela podem dar travadas ou rodar mais devagar. Se o launcher considerar que ela fez um jogo terminar mal, ou se você disser que a imagem estava errada, essa melhoria fica desligada neste PC até a próxima versão.
+en: In some games, this test version switches on a speed-up that we are still testing, and the report says which one. Games with it can stutter or run slower. If the launcher takes it for the cause of a bad end, or you say that the picture was wrong, that speed-up stays off on this PC at least until the next version.
+to: Em alguns jogos, esta versão de teste liga uma melhoria de velocidade que ainda estamos testando, e o relatório diz qual. Jogos com ela podem dar travadas ou rodar mais devagar. Se o launcher considerar que ela fez um jogo terminar mal, ou se você disser que a imagem estava errada, essa melhoria fica desligada neste PC pelo menos até a próxima versão.
 
 # at: Settings > Advanced, the row about speed-ups in testing (test versions)
 # note: Help text of that setting in place of the other one, when "Send reports by itself" is off: why the switch is grey

@@ -1010,8 +1010,8 @@ to: 속도 개선 기능 자동 시험
 
 # at: Settings > Advanced, the row about speed-ups in testing (test versions)
 # note: Help text of that setting. It must stay true: not in every game, still being tested, the report names it, a bad end or the player's word switches it off on this PC. "Version" = of this launcher and engine
-en: In some games, this test version switches on a speed-up that we are still testing, and the report says which one. Games with it can stutter or run slower. If the launcher takes it for the cause of a bad end, or you say that the picture was wrong, that speed-up stays off on this PC until the next version.
-to: 일부 게임에서 이 테스트 버전은 아직 시험 중인 속도 개선 기능을 켜고, 보고서에 어떤 기능인지 담습니다. 이 기능이 켜진 게임은 끊기거나 더 느릴 수 있습니다. 런처가 이 기능을 비정상 종료의 원인으로 판단하거나 화면이 이상했다고 알려 주시면, 그 기능은 다음 버전까지 이 PC에서 꺼진 상태로 유지됩니다.
+en: In some games, this test version switches on a speed-up that we are still testing, and the report says which one. Games with it can stutter or run slower. If the launcher takes it for the cause of a bad end, or you say that the picture was wrong, that speed-up stays off on this PC at least until the next version.
+to: 일부 게임에서 이 테스트 버전은 아직 시험 중인 속도 개선 기능을 켜고, 보고서에 어떤 기능인지 담습니다. 이 기능이 켜진 게임은 끊기거나 더 느릴 수 있습니다. 런처가 이 기능을 비정상 종료의 원인으로 판단하거나 화면이 이상했다고 알려 주시면, 그 기능은 적어도 다음 버전까지 이 PC에서 꺼진 상태로 유지됩니다.
 
 # at: Settings > Advanced, the row about speed-ups in testing (test versions)
 # note: Help text of that setting in place of the other one, when "Send reports by itself" is off: why the switch is grey

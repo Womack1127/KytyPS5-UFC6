@@ -282,7 +282,7 @@ static const wchar_t *const LANG_TEXTS[] = {   /* every translatable text, sorte
     L"Hype jumps to 100 the next time anything changes it.",
     L"INSTALLATION PATHS",
     L"If the game crashes, the log names the exact GPU step. Costs about a third of the FPS in fights and turns Multi-thread rendering off for that run: turn it on only to send us a crash log.",
-    L"In some games, this test version switches on a speed-up that we are still testing, and the report says which one. Games with it can stutter or run slower. If the launcher takes it for the cause of a bad end, or you say that the picture was wrong, that speed-up stays off on this PC until the next version.",
+    L"In some games, this test version switches on a speed-up that we are still testing, and the report says which one. Games with it can stutter or run slower. If the launcher takes it for the cause of a bad end, or you say that the picture was wrong, that speed-up stays off on this PC at least until the next version.",
     L"In the game, F7 lets the mouse move the right stick, and F7 again gives the mouse back. Esc, F1, F2, F3, F7, F9 and F11 belong to the engine and cannot be used above.",
     L"Indonesian (29)",
     L"Infinite stamina",

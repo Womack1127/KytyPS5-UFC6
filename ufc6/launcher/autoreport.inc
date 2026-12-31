@@ -950,7 +950,8 @@ static void AutoStuckAdd(Buf *f, const AutoStucks *s, int front)
    crash, so that the sizes of the two kinds of report are the same thing to think about. m: MeasureFind has filled it, or found nothing. */
 static void AutoForks(Buf *f, const Measure *m, char *lines, int stuck)      /* stuck: the field has AutoStuckAdd's lines. They take the room of these windows, so that the report stays as large as it was */
 {
-    const int room = (stuck ? STUCKFIELD : AUTO_MOST[0][3]) - (int)f->n - 2;
+    enum { FORKFIELD = 9500 };                                           /* the extra windows end here, below the field's own limit: the fullest report (two players, a speed-up in testing, every kind of line) is then about 30,100 bytes on the way and not 31,800; of 21 real reports one loses a window by it */
+    const int room = (stuck ? STUCKFIELD : FORKFIELD) - (int)f->n - 2;
     if (!m || !lines || room <= 0 || !MeasureForks(m, room, lines)) return;
     BufAdd(f, "\n\n", 2); BufAdd(f, lines, strlen(lines));
 }

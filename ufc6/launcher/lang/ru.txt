@@ -1010,8 +1010,8 @@ to: Проверять ускорения автоматически
 
 # at: Settings > Advanced, the row about speed-ups in testing (test versions)
 # note: Help text of that setting. It must stay true: not in every game, still being tested, the report names it, a bad end or the player's word switches it off on this PC. "Version" = of this launcher and engine
-en: In some games, this test version switches on a speed-up that we are still testing, and the report says which one. Games with it can stutter or run slower. If the launcher takes it for the cause of a bad end, or you say that the picture was wrong, that speed-up stays off on this PC until the next version.
-to: В некоторых запусках игры эта тестовая версия включает ускорение, которое мы еще проверяем, и в отчете указано, какое именно. С ним игра может подтормаживать или работать медленнее. Если лаунчер сочтет его причиной плохого завершения игры или вы сообщите, что картинка была неправильной, это ускорение останется отключенным на этом ПК до следующей версии.
+en: In some games, this test version switches on a speed-up that we are still testing, and the report says which one. Games with it can stutter or run slower. If the launcher takes it for the cause of a bad end, or you say that the picture was wrong, that speed-up stays off on this PC at least until the next version.
+to: В некоторых запусках игры эта тестовая версия включает ускорение, которое мы еще проверяем, и в отчете указано, какое именно. С ним игра может подтормаживать или работать медленнее. Если лаунчер сочтет его причиной плохого завершения игры или вы сообщите, что картинка была неправильной, это ускорение останется отключенным на этом ПК как минимум до следующей версии.
 
 # at: Settings > Advanced, the row about speed-ups in testing (test versions)
 # note: Help text of that setting in place of the other one, when "Send reports by itself" is off: why the switch is grey

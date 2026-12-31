@@ -1336,7 +1336,7 @@ static void TryRow(int x, int &y, int w)
 {
     const int there = LaunchAutoReportOn(), on = there && LaunchTriesOn();
     const wchar_t *name = Tr(L"Try speed-ups by itself");
-    const wchar_t *note = there ? Tr(L"In some games, this test version switches on a speed-up that we are still testing, and the report says which one. Games with it can stutter or run slower. If the launcher takes it for the cause of a bad end, or you say that the picture was wrong, that speed-up stays off on this PC until the next version.")
+    const wchar_t *note = there ? Tr(L"In some games, this test version switches on a speed-up that we are still testing, and the report says which one. Games with it can stutter or run slower. If the launcher takes it for the cause of a bad end, or you say that the picture was wrong, that speed-up stays off on this PC at least until the next version.")
                                 : Tr(L"Only while the launcher sends reports by itself: without them nobody sees what a speed-up does.");
     const int onW = OnOffW(), tw = w - S(32) - S(74) - onW, noteH = WrapH(F_BODY, note, tw), nameH = Flex() ? Max(S(22), WrapH(F_NAME, name, tw) + S(3)) : S(22);
     const int h = S(12) + nameH + S(3) + noteH + S(13), over = there && Over(H_TRIES, 0, 0), xr = x + w - S(16);

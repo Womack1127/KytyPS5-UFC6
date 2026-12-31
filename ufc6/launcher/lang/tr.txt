@@ -1010,8 +1010,8 @@ to: Hızlandırmaları kendiliğinden dene
 
 # at: Settings > Advanced, the row about speed-ups in testing (test versions)
 # note: Help text of that setting. It must stay true: not in every game, still being tested, the report names it, a bad end or the player's word switches it off on this PC. "Version" = of this launcher and engine
-en: In some games, this test version switches on a speed-up that we are still testing, and the report says which one. Games with it can stutter or run slower. If the launcher takes it for the cause of a bad end, or you say that the picture was wrong, that speed-up stays off on this PC until the next version.
-to: Bazı oyunlarda bu test sürümü, hâlâ test ettiğimiz bir hızlandırmayı açar ve rapor hangisinin açıldığını belirtir. Bu hızlandırmanın açık olduğu oyunlar takılabilir veya daha yavaş çalışabilir. Launcher bir oyunun kötü bitmesinin nedeni olarak onu görürse ya da görüntünün bozuk olduğunu söylerseniz, o hızlandırma bir sonraki sürüme kadar bu bilgisayarda kapalı kalır.
+en: In some games, this test version switches on a speed-up that we are still testing, and the report says which one. Games with it can stutter or run slower. If the launcher takes it for the cause of a bad end, or you say that the picture was wrong, that speed-up stays off on this PC at least until the next version.
+to: Bazı oyunlarda bu test sürümü, hâlâ test ettiğimiz bir hızlandırmayı açar ve rapor hangisinin açıldığını belirtir. Bu hızlandırmanın açık olduğu oyunlar takılabilir veya daha yavaş çalışabilir. Launcher bir oyunun kötü bitmesinin nedeni olarak onu görürse ya da görüntünün bozuk olduğunu söylerseniz, o hızlandırma en az bir sonraki sürüme kadar bu bilgisayarda kapalı kalır.
 
 # at: Settings > Advanced, the row about speed-ups in testing (test versions)
 # note: Help text of that setting in place of the other one, when "Send reports by itself" is off: why the switch is grey
