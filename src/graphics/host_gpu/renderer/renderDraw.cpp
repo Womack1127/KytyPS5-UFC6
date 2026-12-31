@@ -3816,6 +3816,13 @@ bool RenderExecutor::DrawTemplateLookup(CommandBuffer& buffer, const DrawCallInf
 		return fail_existing(TemplateCounts::PipelineInvalid, true);
 	}
 
+	// A draw without a color target (a shadow map, a depth pass) goes the normal way. A live hit does not fill
+	// state.depth_info, and PrepareDrawRenderState left such a draw out when it had no pixel shader either. (No template is
+	// made of one, see DrawTemplateRecord, so nothing comes here.)
+	if (payload.color_count == 0) [[unlikely]] {
+		return fail_existing(TemplateCounts::Unsupported, false);
+	}
+
 	if (payload.has_shader_write && ForkReadOnly()) [[unlikely]] {
 		m_draw_template_active = {};
 		ForkGuard("written buffer"); // (As ObtainBufferForked would: the draw is Thread_Gpu's.)
@@ -4098,7 +4105,8 @@ void RenderExecutor::DrawTemplateRecord(CommandBuffer& buffer, const DrawRenderS
                                         std::span<PreparedBindings* const> stages,
                                         PipelineCache::Pipeline* pipeline,
                                         const DrawTemplateDynamicState& dyn_state) {
-	if (!m_draw_template_active.eligible || m_draw_template_active.hit || pipeline == nullptr ||
+	// (No color target: such a draw always goes the normal way, see DrawTemplateLookup.)
+	if (!m_draw_template_active.eligible || m_draw_template_active.hit || state.color_count == 0 || pipeline == nullptr ||
 	    pipeline->optimize_pending || pipeline->uses_bindless || feedback_aspects ||
 	    stages.size() > DrawTemplateMaxStages || !dyn_state.valid) {
 		return;

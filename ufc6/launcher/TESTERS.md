@@ -1,18 +1,23 @@
 **This is an untested test version.** It passes our automatic checks, but nobody has played the game on this exact version yet. It may crash or run worse than v1.3.6. If you just want to play, stay on v1.3.6.
 
-Download the zip for your card: **UFC6-Kyty-v1.3.7-test7.zip** (NVIDIA) or **UFC6-Kyty-v1.3.7-test7-AMD.zip** (AMD).
+Download the zip for your card: **UFC6-Kyty-v1.3.7-test8.zip** (NVIDIA) or **UFC6-Kyty-v1.3.7-test8-AMD.zip** (AMD).
 
 **How to try it**
 1. Extract it into a new folder. Do not copy it over your normal one.
 2. Copy the `_SaveData` folder from your normal folder into the new one, so your real saves stay safe.
 3. Start `UFC6-Launcher.exe` and play a few fights. The first start builds the shaders again and can stutter.
 
-**From test 2 to test 6:** the launcher offers this one when you start it. **From test 1:** please download it yourself.
+**From test 2 to test 7:** the launcher offers this one when you start it. **From test 1:** please download it yourself.
 
 **What this version is for**
+**Test 8 is test 7 with one repair** (see "New since test 7"). If you are on test 7, please take it: the repair is for the speed-up that the launcher tries by itself.
+
 You do not have to paste or measure anything. Say *Yes* when the launcher asks about reports at its first start, then just play: the launcher sends what we need after a game, and it tries a new speed-up by itself in some of your games. It also speaks five more languages. Nothing in "New since test 6" was tried in the game or on a real Windows PC, so **your games are the test.**
 
-**New since test 6**
+**New since test 7**
+- **The drawing shortcut left out shadows (a fault of test 7, repaired):** in games in which the launcher had switched the shortcut fully on, repeated draws that only write depth were left out. That is mostly shadows, so such a game could look wrong, and it may have shown more FPS than is real, because it did less work. Now such draws are always drawn the normal way. The launcher starts its tries from the beginning in this version, so a shortcut that you switched off in test 7 is tried again. Please keep clicking *Yes, switch it off* when a game with it looks wrong.
+
+**New since test 6 (already in test 7)**
 - **Reports that send themselves, if you say yes:** at its first start the launcher asks once whether it may send us a report after a game, and shows what is in it. With *Yes* it sends, at most five times a day: the parts of your PC, your launcher settings and cheats, the game version, how the game ended, the start and the end of the log, and the speed measurements. Before that it takes out your Windows user name, your PC's name, your player name and all folder paths, and in the log it keeps only words that the engine itself prints. The reports go to a Google form of this project. With *No* nothing is sent. Settings > Advanced has the switch, and a button that opens the last report that was sent, so you can read exactly what went out. **No Windows PC has sent a real report with this yet.** If that row says "could not be sent", please tell us. We cannot answer these reports, because they do not say who you are; for a problem you want an answer to, click **Report a problem** as before.
 - **A speed-up that the launcher tries by itself (only with reports on):** in some games the engine remembers finished draws and uses them again when the game draws the same thing the same way. That may give FPS, or nothing: nobody has measured it yet. The launcher changes between games. Some run as always. Some only compare the shortcut with the normal drawing; those run slower on purpose. Only after a clean comparison with fights in it does a game really draw with it, and every report says which kind of game it was. You may notice a few FPS more or less from one game to the next, and more stutter in the first minutes of a game. **If the picture was wrong** (shadows, blood, the crowd, the HUD, parts cut off), close the game and click *Yes, switch it off* when the Home page asks "Was the picture wrong?". After that click, or after a crash or freeze, the speed-up stays off on your PC until the next version. To switch all of it off: Settings > Advanced > *Try speed-ups by itself*.
 - **Multi-thread rendering, one repair:** at the end of a draw worker's part, the main graphics thread was not told what that part had written, so a later draw could read old data for a frame. We do not know whether this is the cause of the stretched shapes, but it is one real way they could happen. It is repaired for everybody. If something looks wrong that was fine in test 6, put `KYTY_FORK_TAIL_FIX=0` into `launcher-env.txt` and tell us whether that helps.

@@ -17,7 +17,7 @@
 
 /* The version of the public build: the sidebar, reports, the exe's details, and version.txt and the zip names of test
    builds. A tester version is "v<next release>-test<n>"; it counts as older than that release (LaunchVerNewer). */
-#define BRAND_VERSION       L"v1.3.7-test7"
+#define BRAND_VERSION       L"v1.3.7-test8"
 #define BRAND_VERSION_NUMS  1,3,7,0
 
 /* The Google form that gets the reports which test versions send by themselves, when the player says yes (autoreport.inc). All
