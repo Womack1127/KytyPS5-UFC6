@@ -4200,9 +4200,11 @@ TextureCache::IsColorClearTemplateCurrent(ImageId id, const ImageDesc& desc,
 				return TemplateMetaReason::ColorDcc;
 			}
 			// Still clean for this target: advance its cached generations so subsequent draws
-			// in this pass take the 1 ns fast path.
-			check.gpu_dirty_generation   = cur_gpu_dirty;
-			check.dcc_checked_generation = cur_dcc_gen;
+			// in this pass take the 1 ns fast path. (Not while a fork worker reads them.)
+			if (t_fork_quiesce == nullptr) {
+				check.gpu_dirty_generation   = cur_gpu_dirty;
+				check.dcc_checked_generation = cur_dcc_gen;
+			}
 		}
 		return TemplateMetaReason::Ok;
 	}
@@ -4213,7 +4215,9 @@ TextureCache::IsColorClearTemplateCurrent(ImageId id, const ImageDesc& desc,
 			if (m_buffer_cache.IsRegionGpuModified(range.address, range.size)) {
 				return TemplateMetaReason::ColorGpuDirty;
 			}
-			check.gpu_dirty_generation = cur_gpu_dirty;
+			if (t_fork_quiesce == nullptr) { // As above.
+				check.gpu_dirty_generation = cur_gpu_dirty;
+			}
 		}
 		if (!ColorClearKeysUnchanged(check.keys)) {
 			return TemplateMetaReason::ColorKeys;
@@ -4335,7 +4339,9 @@ TextureCache::IsDepthTargetTemplateCurrent(ImageId id, uint64_t generation,
 			if (!still_listed) {
 				return TemplateMetaReason::DepthStale;
 			}
-			image.htile_stale_gen = m_htile_stale_drop_gen;
+			if (t_fork_quiesce == nullptr) { // (Not while a fork worker reads it.)
+				image.htile_stale_gen = m_htile_stale_drop_gen;
+			}
 		}
 		if (image.last_stencil_gc_tick != m_gc_tick) {
 			return TemplateMetaReason::DepthStencilGcTick;

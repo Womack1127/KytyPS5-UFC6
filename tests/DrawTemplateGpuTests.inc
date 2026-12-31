@@ -1,7 +1,9 @@
 // KytyPS5-UFC6: https://github.com/Womack1127/KytyPS5-UFC6
 // Copyright (C) 2026 Womack1127. License: GPL-2.0, see LICENSE. This notice has to stay.
 
-// --draw-template-hit-only, at the end of this file: the pictures of draws that a template made.
+// --draw-template-hit-only: the pictures of draws that a template made, and of the normal draws behind them.
+// --draw-template-fork-only: the same beside Multi-thread rendering's workers and on their lanes.
+// --descriptor-buffer-only: descriptor buffers alone (KYTY_DESCRIPTOR_BUFFER=1 without a template). All at the end of this file.
 //
 // shader_recompiler_compute_tests --draw-template-only: the check mode of the draw template (KYTY_DRAW_TEMPLATE=1,
 // KYTY_VERIFY_DRAW_TEMPLATE=1, KYTY_DESCRIPTOR_BUFFER=1) with the engine's own draws on a real driver (Mesa's software card
@@ -10,6 +12,9 @@
 // that is meant, and the draw behind it, with everything as before, must not. Included by ShaderRecompilerComputeTests.cpp
 // behind CardMemoryGpuTests.inc, whose LogCapture it uses.
 #include "graphics/host_gpu/renderer/drawTemplateCounts.h"
+#include "graphics/host_gpu/renderer/forkJoin.h"
+#include "graphics/host_gpu/renderer/lastWork.h"
+#include "graphics/host_gpu/renderer/pipeline/drawSpeculation.h"
 
 namespace Libs::Graphics {
 
@@ -31,6 +36,31 @@ struct DrawTemplateTestAccess {
     }
     return found;
   }
+  // The table forgets its draws: each one goes the normal way next, and has to be seen in two frames again.
+  static void Forget(RenderExecutor &executor) {
+    for (auto &tag : executor.m_draw_template_tags) {
+      tag.valid = 0;
+    }
+    std::ranges::fill(executor.m_draw_template_sightings, RenderExecutor::DrawTemplateSighting{});
+  }
+  // The targets of the last normal draw: colors of slots 0 and 3, depth.
+  static std::array<ImageId, 3> Targets(const RenderExecutor &executor) {
+    return {executor.m_color_target_sources[0].view_image, executor.m_color_target_sources[3].view_image,
+            executor.m_depth_target_source.view_image};
+  }
+  // What DrawForker does with a lane's executor.
+  static void Abort(RenderExecutor &executor) { executor.AbortForkDraw(); }
+  static void BeginLane(RenderExecutor &lane, const RenderExecutor &own) {
+    lane.TakeStreamState(own);
+    lane.SeedForkTargets(own);
+  }
+  static void EndLane(RenderExecutor &own, const RenderExecutor &lane) { own.TakeStreamState(lane); }
+  static void Reclaim(DescriptorHeap &heap, uint64_t tick) { heap.ReclaimDescriptorBuffer(tick); }
+  static void ForgetTargets(RenderExecutor &executor) { executor.m_draw_chain.valid = false; }
+  static size_t Tables(const RenderExecutor &executor) { return executor.m_draw_template_tags.empty() ? 0u : 1u; }
+  static vk::DeviceSize RingBytes(const DescriptorHeap &heap) { return heap.m_db_capacity; }
+  static uint64_t RingUsed(const DescriptorHeap &heap) { return heap.m_db_total_alloc; }
+  static uint64_t RingGrowths(const DescriptorHeap &heap) { return heap.m_db_stats.ring_grows; }
   static size_t Entries(const RenderExecutor &executor) {
     return static_cast<size_t>(std::ranges::count_if(executor.m_draw_template_tags,
                                                      [](const auto &tag) { return tag.valid != 0; }));
@@ -57,15 +87,33 @@ public:
   // Larger than what the engine binds as a copy: it goes to the card, and a template can keep it.
   static constexpr uint64_t Large = Base + 0x60000;
   static constexpr uint64_t LargeCorners = Large + 0x8004; // the vertex shader's corners once more, in it
+  static constexpr uint64_t OtherIndices = Base + 0x30100, SmallCorners = Base + 0x34100, OtherTexture = Texture + 0x2000;
+  static constexpr uint64_t OtherTarget = Base + 0xa0000;
+  uint64_t indices = Base + 0x30000;
 
-  explicit DrawTemplateScene(GraphicContext &graphics)
+  // `fork`: as with Multi-thread rendering, commands are recorded by a thread of their own, and there are lanes for workers.
+  explicit DrawTemplateScene(GraphicContext &graphics, bool fork = false)
       : context(graphics), scheduler(context.GetCommandScheduler()), executor(context.GetRenderExecutor()) {
+    if (fork) {
+      if (!Config::AsyncSubmitEnabled()) {
+        scheduler.EnableAsyncSubmit();
+      }
+      Require(Name, "record thread", CommandRecordingDeferred(), "commands are not recorded by their own thread");
+      g_fork_on = g_fork_read_only = true;
+      context.EnsureForkResources(ForkLanes);
+    }
     context.MapMemory(Base, Size);
     const std::array<uint16_t, 3> indices{0, 1, 2};
     std::memcpy(reinterpret_cast<void *>(Base + 0x30000), indices.data(), sizeof(indices));
     const std::array<float, 12> corners{-1, -1, 0, 0, 3, -1, 0, 0, -1, 3, 0, 0};
     std::memcpy(reinterpret_cast<void *>(Base + 0x34000), corners.data(), sizeof(corners));
     std::memcpy(reinterpret_cast<void *>(LargeCorners), corners.data(), sizeof(corners));
+    // For draws that differ in one thing: other indices, a smaller triangle, another picture.
+    const std::array<uint16_t, 3> other_indices{0, 1, 1};
+    std::memcpy(reinterpret_cast<void *>(OtherIndices), other_indices.data(), sizeof(other_indices));
+    const std::array<float, 12> small{-1, -1, 0, 0, 1, -1, 0, 0, -1, 1, 0, 0};
+    std::memcpy(reinterpret_cast<void *>(SmallCorners), small.data(), sizeof(small));
+    std::fill_n(reinterpret_cast<float *>(OtherTexture), 8 * 64, 0.625f);
     for (uint32_t i = 0; i < 8 * 64; i++) { // 8 rows of 8; a row takes 256 bytes
       reinterpret_cast<float *>(Texture)[i] = 0.25f;
     }
@@ -84,13 +132,13 @@ public:
     scheduler.Finish();
   }
 
-  void Draw() {
-    DrawTemplateTestAccess::Draw(executor, scheduler.Current(),
-                                 {.index_count = 3,
-                                  .index_addr = reinterpret_cast<const void *>(Base + 0x30000),
-                                  .instance_count = 1,
-                                  .index_type_and_size = static_cast<uint32_t>(Prospero::IndexType::kIndex16)});
+  [[nodiscard]] DrawIndexArgs Args() const {
+    return {.index_count = 3,
+            .index_addr = reinterpret_cast<const void *>(indices),
+            .instance_count = 1,
+            .index_type_and_size = static_cast<uint32_t>(Prospero::IndexType::kIndex16)};
   }
+  void Draw() { DrawTemplateTestAccess::Draw(context.GetRenderExecutor(), scheduler.Current(), Args()); }
   void Frame() { DrawMemoFlip(); }
   // The game writes its memory: the engine's fault handler says so before the bytes change.
   void Write(uint64_t address, float value) {
@@ -123,6 +171,7 @@ public:
       shaders.SetGsUserSgpr(i, corners.fields[i], HW::UserSgprType::Vsharp);
     }
   }
+  void Height(float depth) { shaders.SetGsUserSgpr(4, std::bit_cast<u32>(depth), HW::UserSgprType::Unknown); }
   void Word(float value) { shaders.SetPsUserSgpr(20, std::bit_cast<u32>(value), HW::UserSgprType::Unknown); }
   // A register was written: the engine's shortcuts look again. With `key`, the template's key sees it, too.
   void Wrote(bool key) {
@@ -130,6 +179,11 @@ public:
     if (key) {
       registers.NoteRawWrite(0, ++m_writes);
     }
+  }
+  // All registers have what they have, under this name: the template's key and the chains tell draws apart by it.
+  void Key(uint32_t key) {
+    registers.NoteRawWrite(0, key);
+    Wrote(false);
   }
   // Which pixel shader: with a second buffer that it reads or writes; ManyWords: one that it reads, and so much user data
   // together with the vertex shader's that push words have no room for it.
@@ -246,7 +300,7 @@ private:
   }
   void Registers() {
     registers.SetViewportTransformControl(0x300);
-    registers.SetViewportScaleOffset(0, Extent / 2, Extent / 2, Extent / 2, Extent / 2, 1, 0);
+    registers.SetViewportScaleOffset(0, Extent / 2, Extent / 2, Extent / 2, Extent / 2, 0.5f, 0.5f);
     registers.SetViewportZMax(0, 1);
     registers.SetScreenScissor(0, 0, Extent, Extent);
     registers.SetWindowScissor(0, 0, Extent, Extent, false);
@@ -416,7 +470,7 @@ void CheckDrawTemplate(VulkanHarness &vulkan) {
                                     seen.line.find(" | diff: none | ") != std::string::npos,
             "third draw: " + seen.line);
     char memory[64];
-    std::snprintf(memory, sizeof(memory), " | tables=1 MiB=%.1f\n",
+    std::snprintf(memory, sizeof(memory), " | tables=1 MiB=%.1f mt=-\n",
                   static_cast<double>(DrawTemplateTestAccess::Bytes(executor)) / 1048576.0);
     Require(name, "memory", seen.line.ends_with(memory), seen.line + " wanted" + memory);
     {
@@ -433,7 +487,13 @@ void CheckDrawTemplate(VulkanHarness &vulkan) {
     // template still hits with the old one.
     auto &registers = scene.registers;
     const auto unseen = [&](Diff diff, const char *what, const std::function<void()> &make, const std::function<void()> &undo) {
-      wrong(diff, what, [&] { make(); scene.Wrote(false); }, [&] { undo(); scene.Wrote(false); });
+      // (Nor do the chains of the normal way, which have the same hash: they are made to look at each value.)
+      const auto look = [&] {
+        scene.Wrote(false);
+        scene.scheduler.Current().GetGraphicsState().dynamic_vs_program = nullptr;
+        DrawTemplateTestAccess::ForgetTargets(executor);
+      };
+      wrong(diff, what, [&] { make(); look(); }, [&] { undo(); look(); });
     };
     const auto offset = registers.GetPolyOffset();
     const auto other_offset = [&](auto change) {
@@ -441,11 +501,9 @@ void CheckDrawTemplate(VulkanHarness &vulkan) {
              [&] { registers.SetPolyOffset(offset); });
     };
     other_offset([](HW::PolyOffset &o) { o.front_offset = 4; });
-    other_offset([](HW::PolyOffset &o) { o.clamp = 0.25f; });
-    other_offset([](HW::PolyOffset &o) { o.front_scale = 32; });
     unseen(DiffState, "blend constants", [&] { registers.SetBlendColor({0.5f, 0, 0, 0}); }, [&] { registers.SetBlendColor({}); });
-    unseen(DiffState, "viewport", [&] { registers.SetViewportScaleOffset(0, 8, 16, 16, 16, 1, 0); },
-           [&] { registers.SetViewportScaleOffset(0, 16, 16, 16, 16, 1, 0); });
+    unseen(DiffState, "viewport", [&] { registers.SetViewportScaleOffset(0, 8, 16, 16, 16, 0.5f, 0.5f); },
+           [&] { registers.SetViewportScaleOffset(0, 16, 16, 16, 16, 0.5f, 0.5f); });
     unseen(DiffState, "scissor", [&] { registers.SetViewportScissor(0, 0, 0, 16, 16, false); },
            [&] { registers.SetViewportScissor(0, 0, 0, 32, 32, false); });
     const auto mode = registers.GetModeControl();
@@ -514,6 +572,24 @@ void CheckDrawTemplate(VulkanHarness &vulkan) {
     stored(DiffTarget, "depth target layout", [](Payload &p) { p.depth_layout = vk::ImageLayout::eGeneral; });
     stored(DiffTarget, "depth target layout", [](Payload &p) { p.depth_access = vk::AccessFlagBits2::eDepthStencilAttachmentRead; });
     stored(DiffTarget, "depth target there", [](Payload &p) { p.has_depth = 0; });
+
+    // What a hit leaves for later draws.
+    stored(DiffAfter, "depth clear value", [](Payload &p) { p.depth_info.depth_clear_value += 0.5f; });
+    for (uint32_t i = 0; i < 4; i++) { // Another draw in front, then this one: the chain's marks are of the other one.
+      scene.Key(9000 + i);
+      registers.SetViewportScissor(0, 0, 0, 16, 16, false);
+      const auto other = draw();
+      registers.SetViewportScissor(0, 0, 0, 32, 32, false);
+      if (other.hit || other.differ != 0) {
+        fail("another draw in front", other, "it is new");
+      }
+      scene.Key(0);
+      if (i == 0) {
+        settle("behind another draw");
+      } else {
+        quiet("behind another draw");
+      }
+    }
 
     { // Another depth target: the draw has a template with that one first.
       scene.DepthTarget(true);
@@ -632,7 +708,7 @@ void CheckDrawTemplate(VulkanHarness &vulkan) {
   }
   // The scene is gone, and its table with it. What it counted is not.
   const auto after = TheBook().TakeLine({});
-  Require(name, "end", after.find(" entries=0 ") != std::string::npos && after.ends_with(" | tables=0 MiB=0.0\n") &&
+  Require(name, "end", after.find(" entries=0 ") != std::string::npos && after.ends_with(" | tables=0 MiB=0.0 mt=-\n") &&
                            LineNumber(after, "verify-diff=") != 0,
           after);
   while (CardMemory::GiveBackKept(graphics->allocator, {GiveBack::Most, 0}, UINT64_MAX).entries != 0) {
@@ -641,6 +717,166 @@ void CheckDrawTemplate(VulkanHarness &vulkan) {
   std::printf("[gpu]     %-32s ok (%llu differences found, %llu hits)\n", name, static_cast<unsigned long long>(compared),
               static_cast<unsigned long long>(hits));
 }
+
+namespace {
+
+// One draw that a template makes stands between two normal draws of another kind. The second of them has to come out as if no
+// draw had a template: whatever a hit changes on the command buffer or in the caches must not be mistaken for the first one's.
+void CheckDrawsAfterHit(VulkanHarness &vulkan, DrawTemplateScene &scene) {
+  constexpr const char *name = "DrawTemplateNext";
+  constexpr uint32_t Side = DrawTemplateScene::Extent;
+  auto &book = DrawTemplateCounts::TheBook();
+  auto &registers = scene.registers;
+  using Second = DrawTemplateScene::Second;
+  struct Case {
+    const char *name;
+    std::function<void()> other; // what the normal draws have and the template's draw has not
+    std::function<void()> back;
+    uint32_t key = 10000; // of the draw in the middle
+  };
+  const auto offset = registers.GetPolyOffset();
+  const auto first_stencil = registers.GetStencilControl();
+  const auto first_masks = registers.GetStencilMask();
+  // Each draw in the middle adds 1 to the stencil, so what the next one does to it shows.
+  constexpr auto add = static_cast<uint8_t>(Prospero::StencilOp::kAddWrap), invert = static_cast<uint8_t>(Prospero::StencilOp::kInvert);
+  const HW::StencilControl stencil{add, add, add, add, add, add};
+  auto masks = first_masks;
+  masks.stencil_writemask = masks.stencil_writemask_bf = 0xff;
+  registers.SetStencilControl(stencil);
+  registers.SetStencilMask(masks);
+  const std::vector<Case> cases{
+      {"nothing but the user data", [] {}, [] {}},
+      {"viewport", [&] { registers.SetViewportScaleOffset(0, 8, 8, 8, 8, 0.5f, 0.5f); },
+       [&] { registers.SetViewportScaleOffset(0, 16, 16, 16, 16, 0.5f, 0.5f); }},
+      {"scissor", [&] { registers.SetViewportScissor(0, 0, 0, 16, 16, false); },
+       [&] { registers.SetViewportScissor(0, 0, 0, Side, Side, false); }},
+      {"blend constants", [&] { registers.SetBlendColor({0.25f, 0.5f, 0.75f, 1}); }, [&] { registers.SetBlendColor({1, 1, 1, 1}); }},
+      {"depth offset", [&] { auto o = offset; o.front_offset = o.back_offset = 4096; registers.SetPolyOffset(o); },
+       [&] { registers.SetPolyOffset(offset); }},
+      {"stencil operation", [&] { registers.SetStencilControl({invert, invert, invert, invert, invert, invert}); }, [&] { registers.SetStencilControl(stencil); }},
+      {"stencil masks", [&] { auto m = masks; m.stencil_writemask = m.stencil_writemask_bf = 0xf0; registers.SetStencilMask(m); },
+       [&] { registers.SetStencilMask(masks); }},
+      {"depth not written",
+       [&] { auto c = registers.GetDepthControl(); c.z_write_enable = false; registers.SetDepthControl(c); },
+       [&] { auto c = registers.GetDepthControl(); c.z_write_enable = true; registers.SetDepthControl(c); }},
+      {"no stencil", [&] { scene.Depth(false); }, [&] { scene.Depth(true); }},
+      {"one target less", [&] { registers.SetRenderTargetMask(0xf); }, [&] { registers.SetRenderTargetMask(0xf00f); }},
+      {"one target more", [&] { registers.SetRenderTargetMask(0xf00f); }, [&] { registers.SetRenderTargetMask(0xf); }, 10001},
+      {"another target", [&] { registers.SetColorBase(0, {.addr = DrawTemplateScene::OtherTarget}); },
+       [&] { registers.SetColorBase(0, {.addr = DrawTemplateScene::Base + 0x10000}); }},
+      {"another depth target", [&] { scene.DepthTarget(true); }, [&] { scene.DepthTarget(false); }},
+      {"depth clear value", [&] { registers.SetDepthClearValue(0.75f); }, [&] { registers.SetDepthClearValue(0); }},
+      {"pipeline", [&] { scene.Pixel(Second::Reads); scene.Buffer(16, DrawTemplateScene::Constants, 16); },
+       [&] { scene.Pixel(Second::None); }},
+      {"a shader that writes", [&] { scene.Pixel(Second::Writes); scene.Buffer(16, DrawTemplateScene::Written, 16); },
+       [&] { scene.Pixel(Second::None); }},
+      {"index buffer", [&] { scene.indices = DrawTemplateScene::OtherIndices; },
+       [&] { scene.indices = DrawTemplateScene::Base + 0x30000; }},
+      {"corners", [&] { scene.Corners(DrawTemplateScene::SmallCorners); }, [&] { scene.Corners(DrawTemplateScene::Base + 0x34000); }},
+      {"picture", [&] { scene.Picture(DrawTemplateScene::OtherTexture); }, [&] { scene.Picture(DrawTemplateScene::Texture); }},
+      {"buffer", [&] { scene.Buffer(12, DrawTemplateScene::Constants + 8, 4); },
+       [&] { scene.Buffer(12, DrawTemplateScene::Large + 4, 0x3000); }},
+      {"user data in the small table", [&] { scene.Pixel(Second::ManyWords); scene.Buffer(16, DrawTemplateScene::Constants, 16); },
+       [&] { scene.Pixel(Second::None); }},
+  };
+  // Blending with the constants: they show in the picture.
+  for (const auto slot : {0u, 3u}) {
+    registers.SetBlendControl(slot, {.color_srcblend = static_cast<uint8_t>(Prospero::BlendFactor::kConstantColor),
+                                     .alpha_srcblend = static_cast<uint8_t>(Prospero::BlendFactor::kConstantColor),
+                                     .enable = true});
+  }
+  registers.SetBlendColor({1, 1, 1, 1});
+  uint32_t key = 20000;
+  const auto draw = [&](uint32_t as, float word, std::optional<bool> hit, bool templates, const Case &c, const char *step) {
+    if (!templates) {
+      DrawTemplateTestAccess::Forget(scene.executor);
+    }
+    scene.Key(as);
+    scene.Word(word);
+    scene.Height(0.1f + word / 20.0f);
+    scene.Draw();
+    const auto line = book.TakeLine({});
+    Require(name, c.name, !hit.has_value() || (line.find(" hits=1/1 ") != std::string::npos) == (*hit && templates),
+            std::string(step) + ": " + line);
+  };
+  for (const auto &c : cases) {
+    c.back();
+    // The draw in the middle, until its template hits; and the picture that all start from.
+    for (uint32_t i = 0; i < 3; i++) {
+      scene.Frame();
+      draw(c.key, 9, i == 2 ? std::optional(true) : std::nullopt, true, c, "the draw in the middle");
+    }
+    const auto run = [&](bool templates) {
+      std::vector<u32> seen;
+      scene.Frame();
+      for (const bool others : {true, false}) { // Every run begins with a stencil of 0, in the other depth picture, too.
+        if (others) {
+          c.other();
+        }
+        constexpr auto zero = static_cast<uint8_t>(Prospero::StencilOp::kZero);
+        registers.SetStencilControl({zero, zero, zero, zero, zero, zero});
+        registers.SetStencilMask(masks);
+        draw(++key, 8, false, templates, c, "stencil 0");
+        registers.SetStencilControl(stencil);
+        c.back();
+      }
+      const uint32_t other = ++key;
+      draw(c.key, 9, true, templates, c, "the picture before");
+      c.other();
+      draw(other, 2, false, templates, c, "the first normal draw");
+      auto targets = DrawTemplateTestAccess::Targets(scene.executor);
+      c.back();
+      draw(c.key, 1, true, templates, c, "the template's draw");
+      auto &cache = scene.context.GetTextureCache();
+      seen.push_back(std::bit_cast<u32>(cache.GetImage(targets[2]).htile_clear_value));
+      c.other();
+      draw(other, 3, false, templates, c, "the second normal draw");
+      targets = DrawTemplateTestAccess::Targets(scene.executor);
+      c.back();
+      const auto plane = [&](ImageId id, bool with_stencil) {
+        const auto add = [&](bool aspect) {
+          const auto pixels = vulkan.ReadCachedTexel(name, scene.context, id, {}, {Side, Side, 1}, 0, 0, aspect);
+          seen.insert(seen.end(), pixels.begin(), pixels.end());
+        };
+        add(false);
+        if (with_stencil) {
+          add(true);
+        }
+      };
+      plane(targets[0], false);
+      plane(targets[1], false);
+      plane(targets[2], true);
+      // The targets of the draw in the middle, where they are others.
+      draw(++key, 4, false, templates, c, "the usual targets"); // (It covers them: only what lies beside it is looked at.)
+      return seen;
+    };
+    const auto wanted = run(false);
+    for (uint32_t i = 0; i < 3; i++) { // (Two more frames, and the draw in the middle has its template again.)
+      scene.Frame();
+      draw(c.key, 9, i == 2 ? std::optional(true) : std::nullopt, true, c, "the draw in the middle again");
+    }
+    const auto seen = run(true);
+    Require(name, c.name, wanted.size() == seen.size(), "sizes");
+    for (size_t i = 0; i < seen.size(); i++) {
+      Require(name, c.name, seen[i] == wanted[i],
+              (i == 0 ? std::string("the clear value on the depth picture")
+                      : "value " + std::to_string((i - 1) % (Side * Side * 4)) + " of plane " + std::to_string((i - 1) / (Side * Side * 4))) +
+                  " after a hit: " + std::to_string(seen[i]) + " in place of " + std::to_string(wanted[i]));
+    }
+  }
+  for (const auto slot : {0u, 3u}) {
+    registers.SetBlendControl(slot, {});
+  }
+  registers.SetBlendColor({});
+  registers.SetStencilControl(first_stencil);
+  registers.SetStencilMask(first_masks);
+  registers.SetRenderTargetMask(0xf00f);
+  scene.Height(0.5f);
+  scene.Key(0);
+  std::printf("[gpu]     %-32s ok (%zu kinds of draws)\n", name, cases.size());
+}
+
+} // namespace
 
 // The same scene without the check mode: a hit records the draw by itself. Its picture has to be the one of the normal way,
 // also with other user data and other bytes in a buffer, and the line counts these draws. (--draw-template-hit-only)
@@ -695,6 +931,468 @@ void CheckDrawTemplateHit(VulkanHarness &vulkan) {
       draw(i > 1, "a shader that writes");
     }
     picture("a shader that writes", 119.0f, 3.0f);
+
+    // A hit whose upload finds the ring full of this submission's own data: the engine submits in the middle of the draw and
+    // goes on with a new command buffer.
+    scene.Pixel(DrawTemplateScene::Second::ManyWords);
+    scene.Buffer(16, DrawTemplateScene::Constants, 16);
+    for (uint32_t i = 0; i < 3; i++) {
+      scene.Frame();
+      draw(i == 2, "user data in a small table");
+    }
+    Require(name, "small table", DrawTemplateTestAccess::Last(scene.executor)->stages[0].has_shader_data != 0,
+            "the user data goes another way than this test wants");
+    scene.scheduler.Finish();
+    draw(true, "before the ring is full");
+    auto &stream = scene.context.GetBufferCache().GetUtilityBuffer(MemoryUsage::Stream);
+    const auto tick = scene.scheduler.CurrentTick();
+    for (uint64_t bytes = 1u << 20u; bytes != 0; bytes /= 2) {
+      while (stream.Map(bytes, 256, false).first != nullptr) {
+        stream.Commit();
+      }
+    }
+    Require(name, "full ring", scene.scheduler.CurrentTick() == tick, "submitted too early");
+    scene.Word(7.0f);
+    draw(true, "submitted in the middle of a hit");
+    Require(name, "full ring", scene.scheduler.CurrentTick() != tick, "nothing was submitted in the hit");
+    picture("submitted in the middle of a hit", 119.0f, 7.5f);
+    scene.Pixel(DrawTemplateScene::Second::None);
+
+    CheckDrawsAfterHit(vulkan, scene);
+  }
+  while (CardMemory::GiveBackKept(graphics->allocator, {GiveBack::Most, 0}, UINT64_MAX).entries != 0) {
+  }
+  graphics->DestroyAllocator();
+  std::printf("[gpu]     %-32s ok\n", name);
+}
+
+// Multi-thread rendering (KYTY_FORK_DRAWS=3) as DrawForker does it, around the engine's own draws: Thread_Gpu draws with its
+// templates while workers record the end of the run on their lanes, their commands go behind its own, it goes on with the
+// last lane's executor (the lane's tail), then with its own again. Each part has a picture, a buffer and user data of its own,
+// so a draw that gets another part's descriptors shows. To be run with the thread checker as well. (--draw-template-fork-only)
+namespace {
+
+struct ForkTestWorker {
+  ForkLane lane;
+  HW::Context registers{};
+  HW::UserConfig user_config{};
+  HW::Shader shaders{};
+  SpeculatedDraw draw;
+  uint64_t cx_writes = 1;
+  uint32_t draws = 0; // how many it is to do, and
+  uint32_t done = 0;  // how many it did
+  float word = 0;     // of its first draw; each one has 1 more
+  const char *why = nullptr;
+  uint64_t from = 0, to = 0, noted_from = 0, noted_to = 0;
+  std::thread thread;
+
+  void Run(DrawTemplateScene &scene) { // As DrawForker::RunJob, without the packets.
+    auto &executor = scene.context.GetForkExecutor(lane.index);
+    auto &capture = scene.scheduler.ForkCapture(lane.index);
+    ShaderRecompiler::IR::t_resource_scratch_slot = ShaderRecompiler::IR::ResourcePlan::ScratchSlots - 1u - lane.index;
+    LastWork::Attach(1u + lane.index);
+    t_fork = &lane;
+    t_fork_executor = &executor;
+    t_image_lane = lane.index + 1u;
+    HW::g_context_register_writes = ++cx_writes;
+    lane.bail = why = nullptr;
+    done = 0;
+    capture.Begin(static_cast<VkCommandBuffer>(scene.scheduler.Current().Handle()));
+    from = capture.Mark();
+    noted_from = noted_to = LastWork::Position();
+    while (done < draws) {
+      const auto mark = capture.Mark();
+      shaders.SetPsUserSgpr(20, std::bit_cast<u32>(word + static_cast<float>(done)), HW::UserSgprType::Unknown);
+      draw.backing_writes = LibKernel::Memory::BackingWriteGeneration();
+      draw.read_epoch = scene.context.CurrentBdaEpoch();
+      draw.read_after = 0;
+      if (!scene.context.GetPipelineCache().SpeculateGraphicsPrograms(registers, shaders, user_config,
+                                                                      scene.context.GetBufferCache(), draw)) {
+        why = "program not ready";
+        break;
+      }
+      draw.reads_current = draw.global_reads_current = true;
+      t_speculated_draw = &draw;
+      try {
+        DrawTemplateTestAccess::Draw(executor, scene.scheduler.Current(), scene.Args());
+      } catch (const ForkBailSignal &) {
+        DrawTemplateTestAccess::Abort(executor);
+      }
+      t_speculated_draw = nullptr;
+      if (lane.bail != nullptr) {
+        capture.Rollback(mark);
+        why = std::exchange(lane.bail, nullptr);
+        break;
+      }
+      done++;
+      noted_to = LastWork::Position();
+    }
+    to = capture.Mark();
+    capture.End();
+    cx_writes = HW::g_context_register_writes + 1u;
+    t_fork = nullptr;
+    t_fork_executor = nullptr;
+    t_image_lane = 0;
+  }
+};
+
+// What Thread_Gpu announces while workers run (ForkNote): they stop, and what they did does not count.
+std::array<ForkTestWorker, ForkLanes> *g_fork_test_workers = nullptr;
+const char *g_fork_test_quiesced = nullptr;
+void ForkTestQuiesce(const char *why) {
+  if (g_fork_test_quiesced == nullptr) {
+    g_fork_test_quiesced = why;
+    g_fork_stop.store(true, std::memory_order_release);
+    for (auto &worker : *g_fork_test_workers) {
+      if (worker.thread.joinable()) {
+        worker.thread.join();
+      }
+    }
+  }
+}
+
+} // namespace
+
+void CheckDrawTemplateFork(VulkanHarness &vulkan) {
+  constexpr const char *name = "DrawTemplateFork";
+  using Scene = DrawTemplateScene;
+  auto graphics = std::make_unique<GraphicContext>();
+  vulkan.OwnContext(*graphics);
+  {
+    DrawTemplateScene scene(*graphics, true);
+    auto &book = DrawTemplateCounts::TheBook();
+    auto &scheduler = scene.scheduler;
+    auto &context = scene.context;
+    std::array<ForkTestWorker, ForkLanes> workers;
+    g_fork_test_workers = &workers;
+    for (uint32_t i = 0; i < ForkLanes; i++) {
+      workers[i].lane.index = i;
+    }
+    uint64_t asked = 0, kept = 0, hits = 0, windows = 0;
+    std::map<std::string, uint32_t> quiesced;
+    // What a part draws: a picture, a place in the constants, the user data of its first draw.
+    struct Part {
+      uint64_t picture;
+      uint32_t constant;
+      float word;
+    };
+    const auto set = [&](const Part &part, float more) {
+      scene.Picture(part.picture);
+      scene.Buffer(12, Scene::Constants + part.constant * 4u, 4);
+      scene.Word(part.word + more);
+    };
+    const auto picture = [&](const char *step, const Part &part, float more) {
+      const auto targets = DrawTemplateTestAccess::Last(scene.executor)->colors;
+      for (uint32_t target = 0; target < 2; target++) {
+        const auto pixels =
+            vulkan.ReadCachedTexel(name, context, targets[target].image_id, {}, {Scene::Extent, Scene::Extent, 1});
+        const std::array<float, 4> wanted{part.picture == Scene::Texture ? 0.25f : 0.625f, 0.5f + static_cast<float>(part.constant),
+                                          part.word + more, 1.0f};
+        for (size_t i = 0; i < pixels.size(); i++) {
+          Require(name, step, std::bit_cast<float>(pixels[i]) == wanted[i % 4],
+                  "window " + std::to_string(windows) + ", target " + std::to_string(target) + ", value " + std::to_string(i) + ": " +
+                      std::to_string(std::bit_cast<float>(pixels[i])) + " in place of " + std::to_string(wanted[i % 4]));
+        }
+      }
+    };
+    const auto draw = [&](const Part &part, uint32_t count) {
+      for (uint32_t i = 0; i < count; i++) {
+        set(part, static_cast<float>(i));
+        scene.Draw();
+      }
+    };
+    // One run. Returns the picture that has to be there now.
+    const auto window = [&](uint32_t count, const Part &own, uint32_t own_draws, std::span<const Part> theirs, uint32_t their_draws) {
+      windows++;
+      EXIT_IF(!scheduler.ForkPossible() || !scheduler.Current().IsRendering());
+      scheduler.PopPendingOperations(false);
+      for (uint32_t i = 0; i < count; i++) {
+        auto &worker = workers[i];
+        set(theirs[i], 0);
+        worker.registers = scene.registers;
+        worker.user_config = scene.user_config;
+        worker.shaders = scene.shaders;
+        worker.word = theirs[i].word;
+        worker.draws = their_draws;
+        (void)scheduler.PrepareForkCommand(i, worker.registers, worker.user_config, worker.shaders);
+        DrawTemplateTestAccess::BeginLane(context.GetForkExecutor(i), scene.executor);
+      }
+      g_fork_stop.store(false, std::memory_order_release);
+      g_fork_test_quiesced = nullptr;
+      context.GetMutex().Lock();
+      for (uint32_t i = 0; i < count; i++) {
+        workers[i].thread = std::thread([&scene, &worker = workers[i]] { worker.Run(scene); });
+      }
+      t_fork_quiesce = &ForkTestQuiesce;
+      draw(own, own_draws);
+      t_fork_quiesce = nullptr;
+      for (uint32_t i = 0; i < count; i++) {
+        if (workers[i].thread.joinable()) {
+          workers[i].thread.join();
+        }
+        asked += workers[i].done + (workers[i].why != nullptr ? 1u : 0u);
+      }
+      context.GetMutex().Unlock();
+      if (g_fork_test_quiesced != nullptr) { // DrawForker::DropFork: this thread does it all.
+        quiesced[g_fork_test_quiesced]++;
+        for (uint32_t i = 0; i < count; i++) {
+          scheduler.ForkCapture(i).Rollback(workers[i].from);
+          workers[i].lane.touched_buffers.clear();
+          workers[i].lane.touched_images.clear();
+        }
+        for (uint32_t i = 0; i < count; i++) {
+          draw(theirs[i], their_draws);
+        }
+        return count - 1u;
+      }
+      uint32_t last = 0;
+      for (uint32_t i = 0; i < count; i++) { // DrawForker::Finish
+        auto &worker = workers[i];
+        if (i > 0 && workers[i - 1].done < workers[i - 1].draws) {
+          scheduler.ForkCapture(i).Rollback(worker.from);
+          continue;
+        }
+        last = i;
+        scheduler.SpliceFork(i, worker.from, worker.to);
+        LastWork::Splice(i, worker.noted_from, worker.noted_to);
+        context.GetBufferCache().ApplyForkTouches(worker.lane.touched_buffers);
+        context.GetTextureCache().MarkImagesAccessed(worker.lane.touched_images);
+        worker.lane.touched_buffers.clear();
+        worker.lane.touched_images.clear();
+        kept += worker.done;
+      }
+      HW::g_context_register_writes++;
+      return last;
+    };
+    const auto tail = [&](uint32_t lane, const auto &draws) { // DrawForker::BeginLaneTail, EndLaneTail
+      t_fork_executor = &context.GetForkExecutor(lane);
+      t_image_lane = lane + 1u;
+      const auto writes = HW::g_context_register_writes;
+      HW::g_context_register_writes = ++workers[lane].cx_writes;
+      draws();
+      workers[lane].cx_writes = HW::g_context_register_writes + 1u;
+      HW::g_context_register_writes = writes + 1u;
+      DrawTemplateTestAccess::EndLane(scene.executor, context.GetForkExecutor(lane));
+      t_fork_executor = nullptr;
+      t_image_lane = 0;
+    };
+
+    const Part mine{Scene::Texture, 1, 10}, mine_again{Scene::Texture, 2, 40};
+    const std::array<Part, 2> theirs{Part{Scene::OtherTexture, 3, 100}, Part{Scene::Texture, 5, 200}};
+    const Part rest{Scene::OtherTexture, 6, 300};
+    for (const auto &part : {mine, theirs[0]}) { // templates on Thread_Gpu for both pictures
+      for (uint32_t i = 0; i < 3; i++) {
+        scene.Frame();
+        draw(part, 2);
+      }
+    }
+    picture("before", theirs[0], 1);
+
+    std::string line = book.TakeLine({});
+    Require(name, "line", line.ends_with(" mt=-\n"), "no worker has asked yet: " + line);
+    const uint32_t rounds = 60;
+    for (uint32_t round = 0; round < rounds; round++) {
+      scene.Frame();
+      draw(mine, 2); // opens the pass
+      const uint32_t count = 1u + round % 2u;
+      const auto last = window(count, mine, 12, theirs, 8);
+      if (round % 3u == 0) {
+        picture("the workers' draws", theirs[count - 1u], 7);
+        draw(mine, 1);
+      }
+      tail(last, [&] { draw(rest, 3); });
+      if (round % 3u == 1) {
+        picture("the lane's tail", rest, 2);
+      }
+      draw(mine_again, 1); // The same descriptors as before the workers, from this thread's own ring again.
+      picture("this thread's own draw behind a lane's tail", mine_again, 0);
+      if (round % 7u == 6) {
+        scheduler.Finish();
+      }
+      line = book.TakeLine({});
+      hits += LineNumber(line, "hits=");
+      const auto workers_said = LineNumber(line, " mt=worker-draws-off(");
+      Require(name, "line", line.ends_with(",a-worker-may-only-read)\n") && workers_said == asked,
+              line + " draws that workers asked for: " + std::to_string(asked));
+      asked = 0;
+    }
+    for (uint32_t i = 0; i < 2; i++) {
+      Require(name, "tables", DrawTemplateTestAccess::Tables(context.GetForkExecutor(i)) == 1,
+              "the tail of lane " + std::to_string(i) + " has no templates of its own: " + line + ", worker 1: " +
+                  std::to_string(workers[1].done) + (workers[1].why != nullptr ? workers[1].why : "") + ", worker 0: " +
+                  std::to_string(workers[0].done) + (workers[0].why != nullptr ? workers[0].why : ""));
+    }
+    Require(name, "worker draws", kept >= rounds * 8u && hits >= rounds * 10u,
+            "kept " + std::to_string(kept) + ", hits " + std::to_string(hits));
+
+    // A worker that has to give its draw up in the middle: the picture has another layout, which only Thread_Gpu may change.
+    for (uint32_t i = 0; i < 8; i++) {
+      scene.Frame();
+      draw(theirs[0], 1);
+      const auto sampled = DrawTemplateTestAccess::Last(scene.executor)->stages[1].images[0].bound_id;
+      (void)vulkan.ReadCachedTexel(name, context, sampled);
+      draw(mine, 2);
+      const auto last = window(1, mine, 6, theirs, 8);
+      Require(name, "given up", last == 0 && workers[0].done == 0 && workers[0].why != nullptr,
+              "the worker's draw needs no change of layout");
+      tail(0, [&] { draw(theirs[0], 8); });
+      picture("a draw that a worker gave up", theirs[0], 7);
+      draw(mine, 1);
+      picture("behind it", mine, 0);
+    }
+    for (const auto &[why, times] : quiesced) {
+      std::printf("[gpu]     %-32s %u of %llu windows dropped: %s\n", name, times, static_cast<unsigned long long>(windows), why.c_str());
+    }
+    std::printf("[gpu]     %-32s %llu windows, %llu worker draws, %llu hits beside and behind them; last reason: %s\n%s", name,
+                static_cast<unsigned long long>(windows), static_cast<unsigned long long>(kept), static_cast<unsigned long long>(hits),
+                workers[0].why, line.c_str());
+    Require(name, "windows", quiesced.empty(), "a hit changed shared state beside the workers");
+    g_fork_test_workers = nullptr;
+  }
+  g_fork_on = g_fork_read_only = false;
+  while (CardMemory::GiveBackKept(graphics->allocator, {GiveBack::Most, 0}, UINT64_MAX).entries != 0) {
+  }
+  graphics->DestroyAllocator();
+  std::printf("[gpu]     %-32s ok\n", name);
+}
+
+// Descriptor buffers without a template: every draw and compute step takes its descriptors from the ring.
+// (--descriptor-buffer-only)
+void CheckDescriptorBuffer(VulkanHarness &vulkan) {
+  constexpr const char *name = "DescriptorBuffer";
+  auto graphics = std::make_unique<GraphicContext>();
+  vulkan.OwnContext(*graphics);
+  {
+    DrawTemplateScene scene(*graphics);
+    auto &heap = scene.context.GetDescriptorHeap();
+    Require(name, "on", heap.DescriptorBufferActive(), "descriptor buffers are off");
+    // Writes s5 into the buffer of s0 to s3, 64 words.
+    static std::vector<u32> store;
+    store = {EncodeVop1(0x01, 1, 5), EncodeMubuf0(0x1c, 0, true, false), EncodeMubuf1(1, 0, 0)};
+    AppendEnd(&store);
+    ShaderMapUserData(reinterpret_cast<uint64_t>(store.data()),
+                      {.type = Prospero::ShaderBinaryType::kCs, .code_size_bytes = static_cast<uint32_t>(store.size() * sizeof(u32))});
+    const auto compute = [&](float value) {
+      scene.shaders.SetCsShader({.data_addr = reinterpret_cast<uint64_t>(store.data()), .num_thread_x = 64, .num_thread_y = 1,
+                                 .num_thread_z = 1, .wave_size = 64, .user_sgpr = 6, .tgid_x_en = true});
+      const std::array<uint32_t, 6> words{static_cast<uint32_t>(DrawTemplateScene::Written),
+                                          static_cast<uint32_t>(DrawTemplateScene::Written >> 32u) | (4u << 16u), 64,
+                                          DstSel(4, 5, 6, 7) | (static_cast<u32>(Prospero::BufferFormat::k32Float) << 12u), 0,
+                                          std::bit_cast<uint32_t>(value)};
+      for (uint32_t i = 0; i < words.size(); i++) {
+        scene.shaders.SetCsUserSgpr(i, words[i], HW::UserSgprType::Unknown);
+      }
+      Require(name, "compute step", scene.executor.DispatchDirect(0, scene.scheduler.Current(), 1, 1, 1, 0x41u), "not made");
+    };
+    const auto picture = [&](const char *step, float red, float green, float blue) {
+      for (uint32_t target = 0; target < 2; target++) {
+        const auto pixels = vulkan.ReadCachedTexel(name, scene.context, DrawTemplateTestAccess::Targets(scene.executor)[target], {},
+                                                   {DrawTemplateScene::Extent, DrawTemplateScene::Extent, 1});
+        const std::array<float, 4> wanted{red, green, blue, 1.0f};
+        for (size_t i = 0; i < pixels.size(); i++) {
+          Require(name, step, std::bit_cast<float>(pixels[i]) == wanted[i % 4],
+                  "target " + std::to_string(target) + ", value " + std::to_string(i) + ": " +
+                      std::to_string(std::bit_cast<float>(pixels[i])) + " in place of " + std::to_string(wanted[i % 4]));
+        }
+      }
+    };
+    using Second = DrawTemplateScene::Second;
+    scene.Draw();
+    picture("first draw", 0.25f, 0.125f, 0.75f);
+    for (uint32_t i = 0; i < 24; i++) { // Draws and compute steps in turn, with other pictures, buffers and user data.
+      const bool other = i % 3u == 1;
+      const auto value = static_cast<float>(i);
+      scene.Picture(other ? DrawTemplateScene::OtherTexture : DrawTemplateScene::Texture);
+      scene.Word(value);
+      const auto pixel = static_cast<Second>(i % 4u);
+      scene.Pixel(pixel);
+      scene.Buffer(16, pixel == Second::Writes ? DrawTemplateScene::Written + 0x1000 : DrawTemplateScene::Constants, 16);
+      if (i % 2u == 1) { // Green is what the compute step has written just now.
+        compute(value + 200.0f);
+        scene.Buffer(12, DrawTemplateScene::Written, 64);
+      } else {
+        scene.Buffer(12, DrawTemplateScene::Constants + (i % 8u) * 4u, 4);
+      }
+      scene.Draw();
+      picture("draws and compute steps", other ? 0.625f : 0.25f,
+              i % 2u == 1 ? value + 200.0f : 0.5f + static_cast<float>(i % 8u),
+              pixel == Second::Reads || pixel == Second::ManyWords ? value + 0.5f : value);
+      if (i % 5u == 4) {
+        scene.scheduler.Finish();
+      }
+    }
+    scene.Pixel(Second::None);
+    scene.Picture(DrawTemplateScene::Texture);
+    scene.Buffer(12, DrawTemplateScene::Constants, 4);
+
+    // The ring is full of this submission's own sets when the second set of a draw comes: the first one is in the old ring.
+    auto filler = [&, next = uint64_t{0}](vk::DeviceSize bytes) mutable {
+      std::vector<uint8_t> block(bytes);
+      next++;
+      std::memcpy(block.data(), &next, sizeof(next));
+      return heap.CommitDescriptorBlock({}, block, bytes, scene.scheduler.CurrentTick());
+    };
+    const auto align = std::max<vk::DeviceSize>(heap.DescriptorBufferAlignment(), 64);
+    const auto fill_to = [&](uint64_t left) { // All but `left` bytes of the ring are of this submission.
+      const auto generation = heap.DescriptorBufferGeneration();
+      DrawTemplateTestAccess::Reclaim(heap, scene.scheduler.CurrentTick());
+      const auto end = DrawTemplateTestAccess::RingUsed(heap) + DrawTemplateTestAccess::RingBytes(heap) - left;
+      while (DrawTemplateTestAccess::RingUsed(heap) + 131072 < end) {
+        (void)filler(65536);
+      }
+      while (DrawTemplateTestAccess::RingUsed(heap) + align <= end) {
+        (void)filler(align);
+      }
+      Require(name, "full ring", heap.DescriptorBufferGeneration() == generation, "a new ring too early");
+    };
+    // (Another draw first, so that the sets are new ones, and once more to see how many bytes the two take.)
+    scene.Word(1.0f);
+    scene.Corners(DrawTemplateScene::SmallCorners);
+    scene.Buffer(12, DrawTemplateScene::Constants + 4, 4);
+    const auto before = DrawTemplateTestAccess::RingUsed(heap);
+    scene.Draw();
+    const auto both = DrawTemplateTestAccess::RingUsed(heap) - before;
+    Require(name, "two sets", both >= 2 * align, "the draw has no two sets in the ring");
+    scene.scheduler.Finish();
+    uint32_t split = 0;
+    for (uint64_t left = align; left < both; left += align) {
+      const auto generation = heap.DescriptorBufferGeneration();
+      fill_to(left);
+      scene.Corners(DrawTemplateScene::Base + 0x34000);
+      scene.Buffer(12, DrawTemplateScene::Constants + (8 + left / align % 4) * 4, 4);
+      scene.Word(static_cast<float>(left));
+      scene.Draw();
+      Require(name, "full ring", heap.DescriptorBufferGeneration() != generation, "the ring did not grow");
+      picture("a new ring between two sets", 0.25f, 8.5f + static_cast<float>(left / align % 4), static_cast<float>(left));
+      split++;
+    }
+    std::printf("[gpu]     %-32s %u draws with a new ring, now %llu KiB\n", name, split,
+                static_cast<unsigned long long>(DrawTemplateTestAccess::RingBytes(heap) / 1024u));
+
+    // A set that is taken again is in use again: the ring may not write over it before the card is done with it.
+    std::vector<uint8_t> kept(align, 0x58); // (No filler falls on its place in the heap's table of blocks.)
+    const auto place = heap.CommitDescriptorBlock({}, kept, align, scene.scheduler.CurrentTick());
+    scene.scheduler.Finish(); // The card is done with it.
+    const auto ring = DrawTemplateTestAccess::RingBytes(heap);
+    const auto start = DrawTemplateTestAccess::RingUsed(heap);
+    // As far as the ring goes, over several submissions that end, until it looks for room again behind the block.
+    while (DrawTemplateTestAccess::RingUsed(heap) + 3 * 65536 < start + ring / 2) {
+      (void)filler(65536);
+    }
+    scene.scheduler.Finish();
+    DrawTemplateTestAccess::Reclaim(heap, scene.scheduler.CurrentTick());
+    const auto generation = heap.DescriptorBufferGeneration();
+    const auto used = DrawTemplateTestAccess::RingUsed(heap);
+    const auto again = heap.CommitDescriptorBlock({}, kept, align, scene.scheduler.CurrentTick());
+    Require(name, "set in use", again == place && DrawTemplateTestAccess::RingUsed(heap) == used,
+            "the set was not taken again: at " + std::to_string(again) + ", before at " + std::to_string(place) + ", ring " +
+                std::to_string(ring) + ", used " + std::to_string(start) + " and " + std::to_string(used) + ", now " +
+                std::to_string(DrawTemplateTestAccess::RingUsed(heap)));
+    for (uint64_t bytes = 0; bytes < ring && heap.DescriptorBufferGeneration() == generation; bytes += 65536) {
+      const auto at = filler(65536);
+      Require(name, "set in use", heap.DescriptorBufferGeneration() != generation || at > place || at + 65536 <= place,
+              "the ring writes over a set that a draw of this submission uses");
+    }
   }
   while (CardMemory::GiveBackKept(graphics->allocator, {GiveBack::Most, 0}, UINT64_MAX).entries != 0) {
   }

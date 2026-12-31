@@ -945,6 +945,7 @@ private:
 	std::vector<DrawTemplateSighting> m_draw_template_sightings;
 	DrawTemplateActive                m_draw_template_active;
 	std::array<uint16_t, DrawTemplateMaxStages> m_draw_template_looked_up {}; // Check mode: see DrawTemplateCommitResult.
+	std::unique_ptr<CommandBuffer::GraphicsState> m_draw_template_marks; // Check mode: the command buffer's at the look-up.
 	// The counts of this table: made with it, owned by DrawTemplateCounts::TheBook().
 	struct DrawTemplateCountsCloser {
 		void operator()(DrawTemplateCounts::Thread* counts) const noexcept;
