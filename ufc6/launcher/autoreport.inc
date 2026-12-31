@@ -54,7 +54,7 @@ int LaunchAutoReportOn(void)  { return LaunchAutoReportThere() && AutoAnswer() =
 static void AutoReportDue(const wchar_t *log) { if (LaunchAutoReportThere()) RegWriteStr(L"launch.report_due", LaunchAutoReportOn() ? log : L""); }
 
 static void AutoInstall(wchar_t id[17], int make);
-static void TrySummary(const wchar_t *log, wchar_t out[160]);            /* tries.inc */
+static void TrySummary(const LaunchSession *s, wchar_t out[160]);            /* tries.inc */
 static int TrySlot(const wchar_t *log);
 static int TryBadEnd(const wchar_t *log);
 void LaunchAutoReportSet(int on)
@@ -781,7 +781,7 @@ static void AutoFill(AutoReport *r, const AutoJob *j, const Buf *log)
     ReportGame(&j->cfg, game);
     if (j->ran >= 0) { _snwprintf(ran, 32, L"%.0f s", j->ran); ran[31] = 0; }
     if (j->s.exitKnown) { _snwprintf(code, 32, L"0x%08lX", j->s.exitCode); code[31] = 0; }
-    BufF(&r->f[0], L"format=%d | launcher=%s | game=%s | ran=%s | exit=%s | install=%s | language=%s | %s | skipped=%lu", AUTOFORMAT, g_ownVer, game, ran, code, j->id, j->lang, j->tries[0] ? j->tries : L"try=none | try-n=0", j->skipped);
+    BufF(&r->f[0], L"format=%d | launcher=%s | game=%s | ran=%s | exit=%s | install=%s | language=%s | %s | skipped=%lu", AUTOFORMAT, g_ownVer, game, ran, code, j->id, j->lang, j->tries[0] ? j->tries : L"try=none | try-n=0 | try-mt=?", j->skipped);
 
     ReportPc(&r->f[1], j->v, &j->cfg, cpu, winv, gpu);
 
@@ -1178,7 +1178,7 @@ void LaunchAutoReport(const int *v, const LaunchConfig *cfg, const wchar_t *extr
     memcpy(j->v, g_game ? g_playV : v, sizeof j->v); j->cfg = *cfg; j->s = *s;   /* the settings of that start, when this launcher made it; else those of now */
     j->now = !g_game;
     lstrcpynW(j->extra, extra, 2048); lstrcpynW(j->lang, UiLangCode(UiLangGet()), 16);
-    AutoInstall(j->id, 1); TrySummary(s->logFile, j->tries); j->slot = TrySlot(s->logFile); j->off = TryBadEnd(s->logFile);
+    AutoInstall(j->id, 1); TrySummary(s, j->tries); j->slot = TrySlot(s->logFile); j->off = TryBadEnd(s->logFile);
     j->ran = AutoRan(s); j->tell = tell; j->msg = msg;
     HANDLE th = CreateThread(NULL, 0, AutoWork, j, 0, NULL);
     if (th) CloseHandle(th); else free(j);
@@ -1235,7 +1235,7 @@ void LaunchAutoReportTest(int what)
     g_ownVer = !what ? BRAND_VERSION : what == 4 ? L"v1.4" : L"v1.4-test1";
     g_testKey = 1; RegDeleteKeyW(HKEY_CURRENT_USER, Key()); g_testKey = what != 0;
     g_autoDry = what >= 6; g_autoFake = NULL;
-    if (what >= 6) { if (what != 7) LaunchAutoReportSet(1); RegWriteStr(L"launch.report_due", L"test"); RegWriteStr(L"launch.try_game", what == 8 ? L"3|1|1|v1.4-test1|test" : L"0|1|1|v1.4-test1|test"); if (what == 8) RegWriteStr(L"launch.try_state", L"v1.4-test1|0|2|0|0,0,0,0|1,1,0,0"); }   /* and it had the arm "desc" (tries.inc) */
+    if (what >= 6) { if (what != 7) LaunchAutoReportSet(1); RegWriteStr(L"launch.report_due", L"test"); RegWriteStr(L"launch.try_game", what == 8 ? L"3|1|1|0|v1.4-test1|test" : L"0|1|1|0|v1.4-test1|test"); if (what == 8) RegWriteStr(L"launch.try_state", L"v1.4-test1|0|2|0|0,0,0,0|1,1,0,0"); }   /* and it had the arm "desc" (tries.inc) */
     if (what != 1 && what != 2) return;
     LaunchAutoReportSet(what == 1); RegWriteStr(L"launch.report_time", L"2026-12-06 14:02"); RegWriteDword(L"launch.report_sent", what == 1);
 }
