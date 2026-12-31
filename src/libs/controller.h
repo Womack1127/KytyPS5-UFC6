@@ -85,6 +85,9 @@ void SetTouchPad(int id, int finger, bool down, float x, float y);
 void SetSensor(int id, Sensor sensor, const float* data, uint64_t time_us);
 void ResetInputState();
 int  GetActiveControllerId();
+// Whether this gamepad opens our own menu (LB+RB+Start) and moves in it. Two players: only player 1's, so that a guest cannot
+// quit the host's game; what the others press goes to the game. KYTY_MENU_ANY_PAD=1: every gamepad, as with one player.
+bool ControlsMenu(int id);
 
 enum class Setting { SpeakerVolume, VibrationIntensity, TriggerEffectIntensity };
 

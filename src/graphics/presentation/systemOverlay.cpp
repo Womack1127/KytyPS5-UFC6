@@ -676,8 +676,9 @@ bool ProcessSystemOverlayInput(const SDL_Event& event) {
 	}
 	// LB+RB+Start (Start pressed while both shoulders are held) opens and closes the same menu
 	// from the pad. While it is open the d-pad moves, Cross changes and Circle closes; those
-	// presses do not reach the game (their releases do, which it ignores).
-	if (event.type == SDL_EVENT_GAMEPAD_BUTTON_DOWN && !g_input_active) {
+	// presses do not reach the game (their releases do, which it ignores). Two players: player 1's pad only.
+	if (event.type == SDL_EVENT_GAMEPAD_BUTTON_DOWN && !g_input_active &&
+	    Controller::ControlsMenu(static_cast<int>(event.gbutton.which))) {
 		const auto button = event.gbutton.button;
 		if (button == SDL_GAMEPAD_BUTTON_START) {
 			SDL_Gamepad* pad = SDL_GetGamepadFromID(event.gbutton.which);

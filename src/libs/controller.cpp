@@ -1639,6 +1639,14 @@ int GetActiveControllerId() {
 	return g_controller != nullptr ? g_controller->GetActiveControllerId() : -1;
 }
 
+bool ControlsMenu(int id) {
+	static const bool any = [] {
+		const char* text = KYTY_GETENV("KYTY_MENU_ANY_PAD");
+		return text != nullptr && text[0] != '\0' && std::strcmp(text, "0") != 0;
+	}();
+	return g_controller2 == nullptr || any || id == GetActiveControllerId();
+}
+
 bool SubmitAudioHaptics(const void* data, uint32_t frames, uint32_t channels, bool is_float,
                         uint32_t freq, const int* volume, float gain, const float* gains) {
 	return g_controller != nullptr &&
