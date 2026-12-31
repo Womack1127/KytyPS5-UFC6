@@ -19,6 +19,7 @@
 // Absent in an engine from before KYTY_CHAIN_FLUSH_ORDER: the test then shows what that one records.
 #if __has_include("graphics/host_gpu/renderer/chainOrder.h")
 #include "graphics/host_gpu/renderer/chainOrder.h"
+#include "graphics/host_gpu/renderer/frameCensus.h" // (The dispatch code asks whether a frame is being taken apart: never, here.)
 #include "graphics/host_gpu/renderer/gtWhere.h" // (Its marks are off here.)
 #define CHAIN_ORDER_KNOWN 1
 #else
