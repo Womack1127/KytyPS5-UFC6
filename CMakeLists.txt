@@ -1134,7 +1134,7 @@ if(BUILD_TESTING)
 	add_test(NAME descriptor_buffer_check_gpu
 	         COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --descriptor-buffer-check-only)
 	# Draws into a depth target alone, and random games, with templates and without.
-	foreach(group depth depth-check random random-check)
+	foreach(group depth depth-check random random-check writes-check writes-fork-check targets targets-check targets-fork targets-fork-check)
 		string(REPLACE "-" "_" test_name "draw_template_${group}_gpu")
 		add_test(NAME ${test_name}
 		         COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --draw-template-${group}-only)

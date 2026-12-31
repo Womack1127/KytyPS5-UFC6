@@ -133,7 +133,7 @@ cut(part_buffers ${descriptors} "	if (g_draw_phases.Mark(DrawPhaseTimer::BufferV
 cut(part_vertex ${renderer}/renderDraw.cpp "	if (g_draw_phases.Mark(DrawPhaseTimer::GraphicsBindings, GtWhere::Targets))" "	vk::ImageAspectFlags feedback_aspects;")
 cut(part_targets ${renderer}/renderDraw.cpp "	if (g_draw_phases.Mark(DrawPhaseTimer::RenderTargets, GtWhere::Pipelines))" "	if (DrawResourcesEnabled())")
 cut(part_pipeline ${renderer}/renderDraw.cpp "	if (g_draw_phases.Mark(DrawPhaseTimer::Pipeline, " "	if (g_draw_phases.Active() && BindStatsEnabled())")
-cut(part_template ${renderer}/renderDraw.cpp "		(void)g_draw_phases.Mark(DrawPhaseTimer::Targets, " "		if (state.color_count == 0")
+cut(part_template ${renderer}/renderDraw.cpp "		(void)g_draw_phases.Mark(DrawPhaseTimer::Targets, " "		return true;")
 cut(part_memo ${descriptors} "	(void)g_draw_phases.Mark(DrawPhaseTimer::StageTextures, " "	DrawMemoBufferCounts counts;")
 file(WRITE "${OUT}/gt_parts_cut.inc" "// Made by tests/gtWhere/cut.cmake from the engine's files.\n\
 static void StageBegins(const Program& program, const Prepared& prepared, int runtime = 0) {\n${part_stage}}\n\

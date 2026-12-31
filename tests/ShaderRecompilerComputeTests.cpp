@@ -41846,7 +41846,9 @@ void CheckPm4CeCompletion(RenderContext &renderer) {
 #include "CardMemoryGpuTests.inc"
 #include "DrawTemplateGpuTests.inc"
 #include "DescriptorBufferGpuTests.inc"
+#include "DrawTemplateWrites.inc"
 #include "DrawTemplateGames.inc"
+#include "DepthTargetGames.inc"
 #include "ShaderPrecompileGpuTests.inc"
 #include "SrtMaterializationBenchmark.inc"
 
@@ -41931,15 +41933,21 @@ int main(int argc, char **argv) {
                     std::strcmp(argv[1], "--fork-tail-only") == 0 || std::strcmp(argv[1], "--fork-tail-off-only") == 0 ||
                     std::strcmp(argv[1], "--descriptor-buffer-check-only") == 0 ||
                     std::strcmp(argv[1], "--draw-template-depth-only") == 0 || std::strcmp(argv[1], "--draw-template-depth-check-only") == 0 ||
+                    std::string_view(argv[1]).starts_with("--draw-template-targets-") ||
                     std::strcmp(argv[1], "--draw-template-random-only") == 0 || std::strcmp(argv[1], "--draw-template-random-check-only") == 0 ||
+                    std::strcmp(argv[1], "--draw-template-writes-check-only") == 0 || std::strcmp(argv[1], "--draw-template-writes-fork-check-only") == 0 ||
                     std::strcmp(argv[1], "--descriptor-buffer-only") == 0)) {
     const bool fork_check = std::strcmp(argv[1], "--draw-template-fork-check-only") == 0;
     const bool depth_check = std::strcmp(argv[1], "--draw-template-depth-check-only") == 0;
     const bool depth = std::strcmp(argv[1], "--draw-template-depth-only") == 0 || depth_check;
     const bool random_check = std::strcmp(argv[1], "--draw-template-random-check-only") == 0;
     const bool random = std::strcmp(argv[1], "--draw-template-random-only") == 0 || random_check;
-    const bool check = std::strcmp(argv[1], "--draw-template-only") == 0 || fork_check || depth_check || random_check;
-    const bool fork = std::strcmp(argv[1], "--draw-template-fork-only") == 0 || fork_check;
+    const bool writes_fork = std::strcmp(argv[1], "--draw-template-writes-fork-check-only") == 0;
+    const bool writes = std::strcmp(argv[1], "--draw-template-writes-check-only") == 0 || writes_fork;
+    const std::string_view group = argv[1];
+    const bool targets = group.starts_with("--draw-template-targets-"), targets_fork = targets && group.find("fork") != group.npos;
+    const bool check = std::strcmp(argv[1], "--draw-template-only") == 0 || writes || fork_check || depth_check || random_check || (targets && group.find("check") != group.npos);
+    const bool fork = std::strcmp(argv[1], "--draw-template-fork-only") == 0 || fork_check || targets_fork || writes_fork;
     const bool path_check = std::strcmp(argv[1], "--descriptor-buffer-check-only") == 0;
     const bool alone = std::strcmp(argv[1], "--descriptor-buffer-only") == 0 || path_check;
     const bool tail_off = std::strcmp(argv[1], "--fork-tail-off-only") == 0;
@@ -41977,8 +41985,12 @@ int main(int argc, char **argv) {
       CheckDescriptorBufferCheck(vulkan, path_check);
     } else if (depth) {
       CheckDepthPasses(vulkan, check);
+    } else if (targets) {
+      CheckDepthTargetGames(vulkan, fork, check, fork ? 20 : 40);
     } else if (random) {
       CheckRandomGames(vulkan, check);
+    } else if (writes) {
+      CheckGameWrites(vulkan, writes_fork);
     } else if (tail) {
       CheckForkTail(vulkan, tail_off);
     } else if (fork) {
@@ -41990,6 +42002,7 @@ int main(int argc, char **argv) {
         CheckHitLayouts(vulkan);
       }
     }
+    RequireHitsEnded(argv[1] + 2);
     return 0;
   }
   if (argc == 2 && std::strcmp(argv[1], "--performance-memory-only") == 0) {

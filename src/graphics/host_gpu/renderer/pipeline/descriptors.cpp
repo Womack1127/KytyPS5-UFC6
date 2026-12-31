@@ -1369,6 +1369,7 @@ void RenderExecutor::BindRenderTarget(ImageId id) {
 
 void RenderExecutor::AbortForkDraw() {
 	ResetBindings();
+	EndTemplateHit(false); // (Thread_Gpu makes this draw again.)
 	if (m_draw_template_changing) { // Its bytes may not fit its hash any more, or it is half written.
 		DropDrawTemplate(m_draw_template_active.slot);
 		m_draw_template_changing = false;
