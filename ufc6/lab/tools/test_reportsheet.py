@@ -46,6 +46,12 @@ class Rows(unittest.TestCase):
         for sheet in (json.dumps(rows), json.dumps(rows[1:]), text.getvalue(), "\ufeff" + text.getvalue()):
             self.assertEqual(r.load(sheet), ([REAL, row()], 0))
 
+    def test_as_the_connector_gives_it(self):
+        short = row()[:5]  # Empty cells at the end are not there.
+        self.assertEqual(r.load(json.dumps({"range": "'Form responses 1'!A8:G10", "majorDimension": "ROWS", "values": [REAL, short, ["a"]]})), ([REAL, short + ["", ""]], 1))
+        for nothing in ({}, {"values": 5}, {"range": "x"}):
+            self.assertRaises(ValueError, r.load, json.dumps(nothing))
+
     def test_no_reports(self):
         self.assertEqual(r.load(json.dumps([REAL, ["a", "b"], 5, ["1", "hello", "", "", "", "", ""], [], [{}] * 7])), ([REAL], 4))
         for bad in ("[1, 2", "{}[", '{"a": 1}'):
@@ -128,6 +134,22 @@ class Report(unittest.TestCase):
     def test_nobody_writes_into_our_window(self):
         self.assertNotIn("\x1b", self.text(row(arm="base\x1b[31m", code="0xC0000005", end="--- Error ---\n\x1b]0;x\x07\n")))
 
+    def test_a_slow_pc_after_a_restart(self):
+        heavy = ("launcher: no 30 seconds of this run count as evidence (2 few draws, 1 no core, 9 not the limit), these are the heaviest\n"
+                 "gt-where: first=20.0 wait=40.0 cpu=66 | regs=5.0 | idle=27 card=1.0 | draws=4700 disp=800 fps=24 looks=1000\ngt-fork: s=30.0 frames=700 draws=3290000 workers=%s | now=1/1 all=5\n\n"
+                 "Long frames: 210 in play, 12 while loading\nhitch: frame 5 took 900 ms: draws=4000 x\n\ngt-where: first=21.0 wait=40.0 cpu=57 | regs=5.0 | draws=4600 disp=700 fps=20 looks=900\n")
+        twice = PC.replace("AMD Radeon(TM) Graphics, 0.5 GB, driver 1.2", "NVIDIA GeForce RTX 5060, 8 GB, driver 566.36 (32.0.15.6636)")
+        one = row(version="v1.3.7-test7", code="unknown", end="x\n", measure=heavy % "1 off=1 given=0", pc=twice)
+        one[0], one[1], one[3] = "31/12/2026 09:56:27", one[1].replace("skipped=0", "skipped=3"), "settings as they are now; the launcher was restarted since that game\nSummary:  x"
+        text = self.text(one)
+        self.assertRegex(text, r"\n  31/12/2026 09:56:27  Ryzen 5 1600 \+ RTX 5060 8 GB  v1\.3\.7-test7  base  on, idle  600 s  not seen, launcher restarted  ~22 +- +2 x 30 s \(heaviest\), no evidence  4700 +66% +210\n")
+        self.assertIn("  3 more game(s) of these PCs sent no report", text)
+        self.assertIn("  launcher restarted: that row's settings", text)
+        text = self.text(row(version="v1.3.7-test7", measure=heavy.split("\n", 1)[1] % "2 off=0 given=1500000"))
+        self.assertRegex(text, r"  base  on  600 s  normal  ~22 +- +2 x 30 s \(heaviest\) +4700 ")
+        for no in ("no evidence", "restarted", "sent no report"):
+            self.assertNotIn(no, text)
+
     def test_locked(self):
         self.assertIn("switched off for good there: draw:diff\n", self.text(row(more=" | try-locked=draw:diff")))
 
@@ -135,7 +157,7 @@ class Report(unittest.TestCase):
         run = lambda *a, text="": subprocess.run([sys.executable, "-I", str(HERE / "reportsheet.py"), *a], input=text, capture_output=True, text=True)
         got = run("-", "--min", "1", text=json.dumps([REAL, row(measure=whole(54, 35.0))]))
         self.assertEqual((got.returncode, got.stderr), (0, ""))
-        self.assertRegex(got.stdout, r"v1\.3\.7-test8  base  on  600 s  normal +54 +35\.0 ms  6 x 30 s \(all\)\n")
+        self.assertRegex(got.stdout, r"v1\.3\.7-test8  base  on  600 s  normal +54 +35\.0 ms  6 x 30 s \(all\) *\n")
         self.assertEqual((run().returncode, run("-", text="[1").returncode), (2, 1))
 
 

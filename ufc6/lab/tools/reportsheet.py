@@ -5,12 +5,15 @@
 
   python3 reportsheet.py <rows.json or sheet.csv> ["-": standard input] [--min N]
 
-A row is seven texts: time, summary, PC, settings, measurements, start of the log, end of the log (JSON: a list of such lists; CSV: as the sheet saves it).
+A row is seven texts: time, summary, PC, settings, measurements, start of the log, end of the log (JSON: a list of such lists, or what the Google
+Sheets connector gives: {"range": ..., "values": [such lists]}; CSV: as the sheet saves it). Empty texts at a row's end may be missing.
 Output: one line for each game; for each PC (and launcher version, with and without Multi-thread rendering) the arms of the speed-ups in testing against "base"; and
 the games that ended badly, those with the same cause together. Rows are data that anybody can send: nothing in them is run or printed with control characters.
 
 FPS and 1% low are of the fights. From test version 8 on the launcher's line "whole game" has them for all fights ("all" in the list). Before that a report only has its
-heaviest 30 seconds: then they come from those and are marked "~", without a 1% low. Arms are compared by the median of their games. With fewer than N games of
+heaviest 30 seconds: then they come from those and are marked "~", without a 1% low, and are lower than the game's usual FPS. "no evidence": the launcher's own rules for its measurements
+(enough draws, a core of its own, the main graphics thread is the limit) did not hold in any 30 seconds. "long frames": the launcher's count of "hitch:" lines while playing. "draws" and "thread" (the main
+graphics thread, percent of a core) are of the heaviest 30 seconds. MT "on, idle": it was on, but the workers were given nothing in those 30 seconds. Arms are compared by the median of their games. With fewer than N games of
 each (default 3) that says nothing, and the table says so. When the best game without the speed-up is better than the worst one with it, it may be chance: said, too.
 
 Left out of all FPS: games with try=draw of launcher v1.3.7-test7. That engine left out draws into shadow maps in them, so they did less work.
@@ -39,13 +42,15 @@ def clean(text):
 def load(text):
     """(rows, how many were none)."""
     text = text.lstrip("\ufeff")
-    rows = json.loads(text) if text.lstrip().startswith("[") else list(csv.reader(io.StringIO(text)))
+    rows = json.loads(text) if text.lstrip().startswith(("[", "{")) else list(csv.reader(io.StringIO(text)))
+    if isinstance(rows, dict):
+        rows = rows.get("values")
     if not isinstance(rows, list):
         raise ValueError("not a list of rows")
     good, bad = [], 0
     for i, row in enumerate(rows):
-        if isinstance(row, list) and len(row) >= 7 and all(isinstance(x, (str, int, float, type(None))) for x in row[:7]):
-            row = [clean("" if x is None else x) for x in row[:7]]
+        if isinstance(row, list) and len(row) >= 2 and all(isinstance(x, (str, int, float, type(None))) for x in row[:7]):
+            row = [clean("" if x is None else x) for x in row[:7]] + [""] * (7 - len(row))
             if "format=" in row[1] or row[1].startswith("TEST"):
                 good.append(row)
                 continue
@@ -102,6 +107,15 @@ def speed(text):
     return (median(fights), None, len(fights), False) if fights else None
 
 
+def heaviest(text):
+    """What the report's own 30 seconds (its first gt-where, gt-fork and hitch lines) say: draws a frame, the thread's percent, long frames in play, were the workers idle, is it evidence?"""
+    m = re.search(r"(?m)^gt-where: first=.* cpu=" + NUMBER + r" \|.*\| draws=" + NUMBER + " ", text)
+    fork = re.search(r"(?m)^gt-fork: s=.* given=(\d+) ", text)
+    long = re.search(r"(?m)^Long frames: (\d+) in play", text)
+    return {"draws": f"{float(m[2]):.0f}" if m else "", "thread": f"{float(m[1]):.0f}%" if m else "", "long": long[1] if long else "", "idle": bool(fork) and fork[1] == "0",
+            "evidence": not re.search(r"(?m)^launcher: no 30 seconds of this run count as evidence", text)}
+
+
 def ending(exit_text, why, log_end):
     """(text, bad?)"""
     m = re.fullmatch(r"0x([0-9A-Fa-f]{1,8})", exit_text)
@@ -124,6 +138,11 @@ def game(row):
     g = {"time": row[0], "version": get("launcher"), "arm": get("try"), "mt": get("try-mt"), "ran": get("ran"), "pc": f"{short_cpu(cpu[1]) if cpu else '?'} + {short_card(row[2])}",
          "install": get("install"), "end": end, "bad": bad, "why": why, "exit": get("exit"), "resent": head.get("resent", "").strip(), "locked": head.get("try-locked", "").strip()}
     g["speed"] = speed(row[4])
+    g.update(heaviest(row[4]))
+    g["restarted"] = row[3].startswith("settings as they are now; the launcher was restarted")
+    g["skipped"] = int(head["skipped"]) if re.fullmatch(r"\d{1,6}", head.get("skipped", "")) else 0
+    if g["restarted"] and end == "not seen":
+        g["end"] = "not seen, launcher restarted"
     g["less"] = (g["version"], g["arm"]) in LESS_WORK
     return g
 
@@ -156,15 +175,22 @@ def report(rows, broken, least):
         return "\n".join(out) + "\n"
     names = names_of(games)
     key = lambda g: g["install"] if g["install"] != "?" else g["pc"]
-    lines = [["time", "PC", "launcher", "arm", "MT", "ran", "ended", "fight FPS", "1% low", "from"]]
+    lines = [["time", "PC", "launcher", "arm", "MT", "ran", "ended", "fight FPS", "1% low", "from", "draws", "thread", "long frames"]]
     notes = 0
     for g in games:
         fps = ["left out *", "", ""] if g["less"] else show(g["speed"]) if g["speed"] else ["no fight", "", ""]
+        if g["speed"] and not g["less"] and not g["evidence"]:
+            fps[2] += ", no evidence"
         notes += g["less"]
-        lines.append([g["time"], names[key(g)], g["version"], g["arm"], {"1": "on", "0": "off"}.get(g["mt"], "?"), g["ran"], g["end"] + (f" (sent again, {g['resent']} time(s) shorter)" if g["resent"] else "")] + fps)
+        lines.append([g["time"], names[key(g)], g["version"], g["arm"], {"1": "on, idle" if g["idle"] else "on", "0": "off"}.get(g["mt"], "?"), g["ran"], g["end"] + (f" (sent again, {g['resent']} time(s) shorter)" if g["resent"] else "")] + fps + [g["draws"], g["thread"], g["long"]])
     out += ["", "Games"] + table(lines)
     if notes:
         out.append(f"  * {notes} game(s) with try=draw of test 7: that engine left out draws into shadow maps in them, so their FPS are too good.")
+    skipped = sum(g["skipped"] for g in games)
+    if skipped:
+        out.append(f"  {skipped} more game(s) of these PCs sent no report (skipped=: the day's reports were used up, there was no network, or the form refused them).")
+    if any(g["restarted"] for g in games):
+        out.append("  launcher restarted: that row's settings are those of the time of sending, perhaps not the game's.")
     out += ["", "Speed-ups in testing, by PC (fights, median of the games)"]
     groups = defaultdict(lambda: defaultdict(list))
     for g in games:
