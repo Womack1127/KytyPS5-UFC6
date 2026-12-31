@@ -842,6 +842,7 @@ void TestHandOvers() {
 	     "the lines' text");
 	// Only what came since: every field again, with other numbers. A worker has not come back meanwhile.
 	g.Lost();
+	g.RunEnds(513, 1, ForkGains::Rest); // (512 behind the first look: 256, one, 255, or all at once.)
 	g.Handed(1, 32, 2048);
 	g.Dropped(32, ForkGains::ReasonOf("gpu command"), 60, 31, false);
 	g.Redone(3, true);
@@ -862,8 +863,8 @@ void TestHandOvers() {
 	g.PreparedTwice();
 	g.PreparedTwice();
 	same({.seconds = 1, .frames = 1, .draws = 500},
-	     "gt-fork: s=1.0 frames=1 draws=500 workers=1 off=1 given=64 | now=32/32 third=44/44 quarter=49/49 fifth=52/52 | short=0/40 label=1/40 flush=1/20 compute=0/0 "
-	     "other-draws=0/0 wait=0/0 write=0/0 buffer=0/0 state=0/0 rest=1 | sync=40 sync-compute=40 all=40\n"
+	     "gt-fork: s=1.0 frames=1 draws=500 workers=1 off=1 given=64 | now=286/288 third=385/386 quarter=433/433 fifth=461/462 | short=0/40 label=1/40 flush=1/20 compute=0/0 "
+	     "other-draws=0/0 wait=0/0 write=0/0 buffer=0/0 state=0/0 rest=2 | sync=40 sync-compute=40 all=40\n"
 	     "gt-fork2: handed=2/64 kept=0/0 | dropped=2/64 drop-not-started=1/32 drop-command=1/32 | runs-short=0/0 late-short=0/0 runs-middle=2/2 late-middle=1/32 "
 	     "runs-long=0/0 late-long=0/0 | again=46/32 again-times=2/2 again-held=0/0 redone=3/3 no-first=1 no-second=0 no-both=0 ready=0 | stopped=0/0 "
 	     "| never-began=1/0 began=3932/3932 began-second=11534/11534 first=11534/11534 first-second=18874/18874 cost-ns=7000/3000 | join-ms=6/8 guard-ms=9 last=1/0 | work-ms=22 replay-ms=8/5 "
