@@ -493,8 +493,8 @@ static int AtSending(const wchar_t *root, const wchar_t *logPath)
     AtJob(j, root, fine, L"Player"); j->s.exitCode = 0; g_atPost.cfg = j->cfg;
 #define NEED(x) do { if (!bad && !(x)) { bad = 9257; if (g_atDump) printf("line %d: %s\n", __LINE__, #x); } } while (0)
 #define NEWDAY() RegWriteDword(L"launch.report_day", 20200101)
-    NEED(AutoSend(j) == -1 && !g_atPost.calls);                          /* nobody was asked */
-    LaunchAutoReportSet(0); NEED(AutoSend(j) == -1 && !g_atPost.calls);  /* no */
+    NEED(AutoSend(j) == -1 && !g_atPost.calls && LaunchPlayNeedsYes());  /* nobody was asked */
+    LaunchAutoReportSet(0); NEED(AutoSend(j) == -1 && !g_atPost.calls && LaunchPlayNeedsYes());  /* no */
     LaunchAutoReport(j->v, &j->cfg, j->extra, &j->s, NULL, 0); NEED(!g_atPost.calls);
     LaunchAutoReportSet(1); RegWriteStr(L"launch.report_due", fine);
     NEED(LaunchAutoReportState(w, 40) == -1);
@@ -503,6 +503,7 @@ static int AtSending(const wchar_t *root, const wchar_t *logPath)
     NEED(LaunchAutoReportCopy(&j->cfg, 0));
     LaunchAutoReport(j->v, &j->cfg, j->extra, &j->s, NULL, 0); Sleep(50); NEED(g_atPost.calls == 1);      /* no game has ended since */
     g_atPost.answer = 302; NEED(AutoSend(j) == 0 && g_atPost.calls == 2 && LaunchAutoReportState(w, 40) == 0);   /* the form wants a sign-in */
+    NEED(!LaunchPlayNeedsYes());                                         /* PLAY asks for the yes, not for a report that arrived */
     g_atPost.answer = 200;
     NEED(AutoSend(j) == -1 && g_atPost.calls == 2);                      /* two a day when nothing went wrong */
     NEWDAY(); j->ran = 119; NEED(AutoSend(j) == -1); j->ran = -1; NEED(AutoSend(j) == -1 && g_atPost.calls == 2);      /* too short, or nobody knows */
@@ -523,6 +524,7 @@ static int AtSending(const wchar_t *root, const wchar_t *logPath)
     /* without network: the try counts for the day, but the crash is not done with: it goes out the next time, once */
     NEWDAY(); g_atPost.answer = 0; NEED(AutoSend(j) == 0); g_atPost.answer = 200; NEED(AutoSend(j) == 1 && AutoSend(j) == -1 && g_atPost.calls == 9);
     NEWDAY(); g_atPost.answer = 0; for (int i = 0; i < 2; i++) NEED(AutoSend(j) == 0); NEED(AutoSend(j) == -1 && g_atPost.calls == 11); g_atPost.answer = 200; NEED(AutoSend(j) == -1 && g_atPost.calls == 11);
+    NEED(!LaunchPlayNeedsYes());                                         /* nor does it care about the network, or that there were enough today */
     g_atPost.calls = 7; RegWriteDword(L"launch.report_skipped", 1);
     NEWDAY(); j->s.exitKnown = 0; NEED(AutoSend(j) == 1 && AtSkipped(1) && g_atPost.calls == 8);      /* nobody saw it end: the log says that it was an error */
     NEED(RegReadDword(L"launch.report_crashes", &d) && d == 1 && RegReadDword(L"launch.report_count", &d) && d == 0);
@@ -545,7 +547,17 @@ static int AtSending(const wchar_t *root, const wchar_t *logPath)
     AutoReportDue(L"x"); NEED(RegReadStr(L"launch.report_due", w, MAX_PATH) && !wcscmp(w, L"x"));      /* a game starts: stored in a test version, never in a release */
     RegDeleteKeyValueW(HKEY_CURRENT_USER, Key(), L"launch.report_due"); g_ownVer = L"v1.4"; AutoReportDue(L"x"); g_ownVer = L"v1.4-test1"; NEED(!RegReadStr(L"launch.report_due", w, MAX_PATH));
     RegWriteDword(L"launch.report_format", AUTOFORMAT + 1); NEED(!LaunchAutoReportAsk() && LaunchAutoReportOn());      /* an older launcher sends less */
-    LaunchAutoReportSet(0); RegWriteDword(L"launch.report_format", AUTOFORMAT - 1); NEED(!LaunchAutoReportAsk() && !LaunchAutoReportOn());   /* a no stays a no */
+    LaunchAutoReportSet(0); NEED(!LaunchAutoReportAsk() && !LaunchAutoReportOn() && LaunchPlayNeedsYes());      /* a no stays a no, */
+    RegWriteDword(L"launch.report_format", AUTOFORMAT + 1); NEED(!LaunchAutoReportAsk() && !LaunchAutoReportOn());
+    RegWriteDword(L"launch.report_format", AUTOFORMAT - 1); NEED(LaunchAutoReportAsk() && !LaunchAutoReportOn() && LaunchPlayNeedsYes() && AutoSend(j) == -1);      /* but it answered another question */
+    LaunchAutoReportSet(1); NEED(!LaunchPlayNeedsYes());
+    RegDeleteKeyW(HKEY_CURRENT_USER, Key()); NEED(!LaunchPlayNeedsYes() && !LaunchAutoReportOn() && LaunchAutoReportAsk() && AutoSend(j) == -1);      /* Windows kept nothing of the yes: he plays, nothing is sent, the next start asks */
+    LaunchAutoReportSet(0); RegDeleteKeyW(HKEY_CURRENT_USER, Key()); NEED(LaunchPlayNeedsYes());
+    for (int a = -1; a < 2; a++) for (int older = 0; older < 2; older++) {      /* a release and a build without the form ask for nothing, whatever is stored */
+        LaunchAutoReportStored(a, older); NEED(LaunchPlayNeedsYes() == !(a == 1 && !older));
+        g_ownVer = L"v1.4"; NEED(!LaunchPlayNeedsYes()); g_ownVer = L"v1.4-test1";
+        g_autoForm = &AUTO_NONE; NEED(!LaunchPlayNeedsYes()); g_autoForm = &AUTO_MADE;
+    }
     LaunchAutoReportSet(1);
     g_ownVer = L"v1.4"; NEED(LaunchAutoReportThere() == 0 && LaunchAutoReportOn() == 0 && AutoSend(j) == -1);     /* a release, whatever is stored */
     g_ownVer = L"v1.4-test1"; g_autoForm = &AUTO_NONE; NEED(!LaunchAutoReportThere() && !LaunchAutoReportOn() && AutoSend(j) == -1);
