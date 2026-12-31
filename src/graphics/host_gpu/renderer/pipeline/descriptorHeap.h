@@ -170,6 +170,8 @@ private:
 	std::vector<vk::DescriptorPool>                   m_pools;
 	std::unordered_map<vk::DescriptorSetLayout, Sets> m_sets;
 
+	friend struct DrawTemplateTestAccess;
+
 	// Descriptor buffer ring state (allocated only when descriptor_buffer_enabled).
 	vk::Buffer                 m_db_buffer         = nullptr;
 	VmaAllocation              m_db_allocation     = nullptr;
@@ -178,7 +180,7 @@ private:
 	vk::DeviceSize             m_db_capacity       = 0;
 	vk::DeviceSize             m_db_alignment      = 1;
 	bool                       m_db_coherent       = true;
-	uint64_t                   m_db_generation     = 0;
+	uint64_t                   m_db_generation     = 0; // No other ring of any heap has the same (CreateRingBuffer).
 	uint64_t                   m_db_total_alloc    = 0;
 	uint64_t                   m_db_safe_tail      = 0;
 	std::deque<TickSpan>       m_db_spans;

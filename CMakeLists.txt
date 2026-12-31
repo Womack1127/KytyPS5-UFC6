@@ -1090,6 +1090,12 @@ if(BUILD_TESTING)
 	         COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --draw-template-only)
 	add_test(NAME draw_template_hit_gpu
 	         COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --draw-template-hit-only)
+	add_test(NAME draw_template_fork_gpu
+	         COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --draw-template-fork-only)
+	add_test(NAME draw_template_fork_check_gpu
+	         COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --draw-template-fork-check-only)
+	add_test(NAME descriptor_buffer_gpu
+	         COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --descriptor-buffer-only)
 	add_test(NAME shader_precompile_gpu
 	         COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --shader-precompile-only)
 	add_test(NAME shader_recompiler_helper_quad

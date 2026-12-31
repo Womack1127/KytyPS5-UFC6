@@ -665,6 +665,7 @@ uint32_t DrawForker::JoinWindow(CommandProcessor& processor, std::span<const uin
 
 void DrawForker::Discard(Worker& worker, bool dropped) {
 	m_renderer.GetCommandScheduler().ForkCapture(worker.index).Rollback(worker.capture_begin);
+	m_renderer.GetForkExecutor(worker.index).ForgetForkTemplates();
 	auto& lane = worker.lane;
 	lane.touched_buffers.clear();
 	lane.touched_images.clear();
@@ -882,6 +883,7 @@ void DrawForker::RunJob(Worker& worker) {
 	m_lane.bail     = nullptr;
 	m_stop_reason   = nullptr;
 	m_draws_done    = 0;
+	t_fork_executor->BeginForkTemplates();
 	capture.Begin(static_cast<VkCommandBuffer>(scheduler.Current().Handle()));
 	m_capture_begin = capture.Mark();
 	worker.noted_begin = worker.noted_end = LastWork::Position();

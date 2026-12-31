@@ -310,6 +310,8 @@ struct RenderExecutor {
 	void           TakeStreamState(const RenderExecutor&) {}
 	void           SeedForkTargets(const RenderExecutor&) {}
 	void           AbortForkDraw() {}
+	void           BeginForkTemplates() {}
+	void           ForgetForkTemplates() {}
 	void           DrawIndex(uint64_t submit_id, CommandBuffer& buffer, const DrawIndexArgs& args);
 };
 struct Shared { // What draws read.

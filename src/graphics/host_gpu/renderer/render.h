@@ -416,6 +416,9 @@ private:
 	// KYTY_FORK_DRAWS: the read-only fork worker gave a draw up half-way (ForkBailSignal). Forgets
 	// what the draw may have left half-updated in this executor.
 	void AbortForkDraw();
+	// The lane's worker starts a job, with templates that stand; its draws are dropped, and so is what it learned in them.
+	void BeginForkTemplates() { m_draw_template_fork_slots.clear(); }
+	void ForgetForkTemplates();
 	// The target memos of the GPU thread's executor, for the fork lane's first draw (they carry
 	// their own generations; the draw chain does not move: it counts on its lane's register clock).
 	void SeedForkTargets(const RenderExecutor& other) {
@@ -945,11 +948,19 @@ private:
 	std::vector<DrawTemplateSighting> m_draw_template_sightings;
 	DrawTemplateActive                m_draw_template_active;
 	std::array<uint16_t, DrawTemplateMaxStages> m_draw_template_looked_up {}; // Check mode: see DrawTemplateCommitResult.
+	std::unique_ptr<CommandBuffer::GraphicsState> m_draw_template_marks; // Check mode: the command buffer's at the look-up.
 	// The counts of this table: made with it, owned by DrawTemplateCounts::TheBook().
 	struct DrawTemplateCountsCloser {
 		void operator()(DrawTemplateCounts::Thread* counts) const noexcept;
 	};
 	std::unique_ptr<DrawTemplateCounts::Thread, DrawTemplateCountsCloser> m_draw_template_counts;
+	// A fork worker can give a draw up at any guard or lock (ForkBailSignal), and Thread_Gpu can drop all that a worker did.
+	// So the entry that is being written is marked until its bytes, their hash and all the rest belong together again
+	// (AbortForkDraw), and the ones a worker wrote since its job began are kept in mind (ForgetForkTemplates).
+	bool                  m_draw_template_changing = false;
+	std::vector<uint32_t> m_draw_template_fork_slots;
+	void                  NoteDrawTemplateChange();
+	void                  DropDrawTemplate(uint32_t slot);
 
 	RenderContext&                        m_context;
 	DrawChain                             m_draw_chain;

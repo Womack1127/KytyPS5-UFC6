@@ -2283,7 +2283,8 @@ static bool VerifyDrawMemo() {
 	return enabled;
 }
 
-static uint64_t g_draw_memo_frame = 1;
+// (Written at a flip, read by every thread that draws.)
+static std::atomic<uint64_t> g_draw_memo_frame {1};
 
 struct DrawMemoStats {
 	enum Miss : uint32_t {
@@ -2322,7 +2323,7 @@ static DrawMemoStats g_draw_memo_stats;
 static void StructRepeatOnFlip() noexcept;
 
 void DrawMemoFlip() noexcept {
-	g_draw_memo_frame++;
+	g_draw_memo_frame.fetch_add(1, std::memory_order_relaxed);
 	StructRepeatOnFlip();
 }
 
@@ -2676,7 +2677,7 @@ void RenderExecutor::DrawMemoRecord(std::span<PreparedBindings* const> stages,
 	static uint64_t swept = 0;
 	if (g_draw_memo_frame >= swept + 64 || m_draw_memo.size() >= 32768) {
 		swept            = g_draw_memo_frame;
-		const auto frame = g_draw_memo_frame;
+		const uint64_t frame = g_draw_memo_frame;
 		std::erase_if(m_draw_memo, [&](const auto& item) { return item.second->frame + 16 < frame; });
 		if (m_draw_memo.size() >= 32768) {
 			stats.evicted += m_draw_memo.size();
@@ -3101,6 +3102,7 @@ namespace TemplateCounts = DrawTemplateCounts;
 static_assert(TemplateCounts::BufReasonCount == RenderExecutor::DrawTemplateBufStats::Count);
 static_assert(TemplateCounts::MetaReasonCount == static_cast<uint32_t>(TextureCache::TemplateMetaReason::Count));
 static_assert(TemplateCounts::KeyPartCount == RenderExecutor::DrawTemplateKeyParts);
+static_assert(TemplateCounts::WorkerLanes == ForkLanes);
 
 void RenderExecutor::DrawTemplateCountsCloser::operator()(TemplateCounts::Thread* counts) const noexcept {
 	TemplateCounts::TheBook().Close(counts);
@@ -3193,6 +3195,13 @@ static RenderExecutor::DrawTemplateDynamicState ComputeDynamicStateSnapshot(
 	return snap;
 }
 
+// KYTY_DYNAMIC_STATE_CHAIN: the marks (GraphicsState::dynamic_*) say which registers the state on the command buffer was made
+// from. A hit sets that state without SetGraphicsDynamicParams, so they are an earlier draw's: the next normal draw with that
+// one's registers would keep the hit's viewport, scissor and so on. Without a program it looks at each value again.
+static void LeaveDynamicStateMarks(CommandBuffer::GraphicsState& known) noexcept {
+	known.dynamic_vs_program = nullptr;
+}
+
 static void ApplyTemplateDynamicState(const CommandBuffer& buffer, vk::CommandBuffer vk_buffer,
                                       const RenderExecutor::DrawTemplateDynamicState& snap,
                                       const RenderState& rendering) {
@@ -3201,6 +3210,7 @@ static void ApplyTemplateDynamicState(const CommandBuffer& buffer, vk::CommandBu
 	if (!GraphicsStateFilterEnabled()) {
 		buffer.InvalidateGraphicsState();
 	}
+	LeaveDynamicStateMarks(known);
 	if (known.viewport_count != 1u || known.viewports[0] != snap.viewport) {
 		vk_buffer.setViewportWithCount(1u, &snap.viewport);
 		known.viewport_count = 1u;
@@ -3380,6 +3390,29 @@ static void CompareTemplateDynamicState(TemplateCounts::Thread&                 
 		                 words(recorded.color_write_count, recorded.color_write));
 	}
 #endif
+}
+
+// What a hit would have left for the next draws, against what the normal way has left. `before`: the command buffer's marks when
+// the look-up hit. What is compared above already is not counted here again.
+static void CompareWhatIsLeft(TemplateCounts::Thread& counts, const RenderExecutor::DrawTemplatePayload& payload,
+                              const DrawRenderState& state, const CommandBuffer::GraphicsState& before,
+                              const CommandBuffer::GraphicsState& recorded) {
+	auto left = before;
+	LeaveDynamicStateMarks(left);
+	const auto marks = [](const CommandBuffer::GraphicsState& s) {
+		return std::tie(s.dynamic_cx_hash, s.dynamic_vs_program, s.dynamic_width, s.dynamic_height, s.dynamic_color_count,
+		                s.dynamic_color_mask, s.dynamic_depth_format);
+	};
+	if (left.dynamic_vs_program != nullptr && marks(left) != marks(recorded)) { // (No program: the next draw looks itself.)
+		NoteTemplateDiff(counts, TemplateCounts::DiffAfter, "dynamic state chain", left.dynamic_cx_hash,
+		                 recorded.dynamic_cx_hash);
+	}
+	const float clear_a = payload.depth_info.depth_clear_value;
+	const float clear_b = state.depth_info.depth_clear_value;
+	if (payload.has_depth != 0 && state.depth_info.image_id && !SameFloats(&clear_a, &clear_b, 1)) {
+		NoteTemplateDiff(counts, TemplateCounts::DiffAfter, "depth clear value", FloatPair(0.0f, clear_a),
+		                 FloatPair(0.0f, clear_b));
+	}
 }
 
 // The targets: what a hit gives to Image::Transit and BeginRendering, against what AcquireRenderTargets made for this draw.
@@ -3597,6 +3630,9 @@ bool RenderExecutor::DrawTemplateLookup(CommandBuffer& buffer, const DrawCallInf
 		        m_draw_template_sightings.capacity() * sizeof(DrawTemplateSighting),
 		    now()));
 	}
+	if (ForkWorker()) [[unlikely]] {
+		TemplateCounts::TheBook().NoteWorkerDraw(t_fork->index);
+	}
 	auto& counts = *m_draw_template_counts;
 	if (counts.LookAtClock()) [[unlikely]] {
 		TemplateCounts::TheBook().PrintIfDue(now());
@@ -3751,6 +3787,11 @@ bool RenderExecutor::DrawTemplateLookup(CommandBuffer& buffer, const DrawCallInf
 	    (state.ps_active && (payload.stage_count < 2 ||
 	                         payload.stages[1].program != state.PsInputInfo().stage.program))) {
 		return fail_existing(TemplateCounts::PipelineInvalid, true);
+	}
+
+	if (payload.has_shader_write && ForkReadOnly()) [[unlikely]] {
+		m_draw_template_active = {};
+		ForkGuard("written buffer"); // (As ObtainBufferForked would: the draw is Thread_Gpu's.)
 	}
 
 	// 2. Per-target depth/HTile, render-target, and color-clear (DCC/CMASK) validation.
@@ -3913,8 +3954,18 @@ bool RenderExecutor::DrawTemplateLookup(CommandBuffer& buffer, const DrawCallInf
 			dst.desc        = src.desc;
 		}
 		state.depth_info = payload.has_depth ? payload.depth_info : RenderDepthInfo {};
+		if (VerifyDrawTemplateEnabled()) {
+			if (m_draw_template_marks == nullptr) {
+				m_draw_template_marks = std::make_unique<CommandBuffer::GraphicsState>();
+			}
+			*m_draw_template_marks = buffer.GetGraphicsState();
+		}
 	}
 
+	ForkCheckpoint();
+	if (ForkWorker()) [[unlikely]] {
+		TemplateCounts::TheBook().NoteWorkerHit(t_fork->index);
+	}
 	tag.last_frame = cur_frame;
 	m_draw_template_active.hit                = true;
 	counts.AddAt(TemplateCounts::Reasons, TemplateCounts::Hit);
@@ -4072,6 +4123,8 @@ void RenderExecutor::DrawTemplateRecord(CommandBuffer& buffer, const DrawRenderS
 	const uint32_t slot    = m_draw_template_active.slot;
 	auto&          tag     = m_draw_template_tags[slot];
 	auto&          payload = m_draw_template_payloads[slot];
+	ForkCheckpoint();
+	NoteDrawTemplateChange();
 	payload                = {};
 
 	payload.stage_count      = static_cast<uint8_t>(stages.size());
@@ -4208,14 +4261,39 @@ void RenderExecutor::DrawTemplateRecord(CommandBuffer& buffer, const DrawRenderS
 	if (!BuildTemplateDescriptorBlocks(*pipeline, stages, payload)) {
 		tag.valid = 0;
 		m_draw_template_counts->Add(TemplateCounts::Entries, had_entry ? ~uint64_t {0} : 0u); // One less.
+		m_draw_template_changing = false;
 		return;
 	}
+	ForkCheckpoint();
 	m_draw_template_counts->Add(TemplateCounts::Entries, had_entry ? 0u : 1u);
 	tag.key_lo            = m_draw_template_active.key[0];
 	tag.key_hi            = m_draw_template_active.key[1];
 	tag.last_frame        = static_cast<uint32_t>(g_draw_memo_frame);
 	tag.last_record_frame = tag.last_frame;
 	tag.valid             = 1u;
+	m_draw_template_changing = false;
+}
+
+void RenderExecutor::NoteDrawTemplateChange() {
+	m_draw_template_changing = true;
+	if (ForkWorker()) [[unlikely]] {
+		m_draw_template_fork_slots.push_back(m_draw_template_active.slot);
+	}
+}
+
+void RenderExecutor::DropDrawTemplate(uint32_t slot) {
+	auto& tag = m_draw_template_tags[slot];
+	if (tag.valid != 0) {
+		tag.valid = 0;
+		m_draw_template_counts->Add(TemplateCounts::Entries, ~uint64_t {0}); // One less.
+	}
+}
+
+void RenderExecutor::ForgetForkTemplates() {
+	for (const auto slot: m_draw_template_fork_slots) {
+		DropDrawTemplate(slot);
+	}
+	m_draw_template_fork_slots.clear();
 }
 
 static void StructRepeatOnFlip() noexcept {
@@ -6018,6 +6096,11 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
 				                                    dv.layer_count};
 				dimg.Lane().attachment_layout = payload.depth_layout;
 				dimg.Lane().attachment_access = payload.depth_access;
+				// As AcquireRenderTargets: another draw may have left its own value on the picture.
+				auto clear_value = std::atomic_ref(dimg.htile_clear_value);
+				if (clear_value.load(std::memory_order_relaxed) != payload.depth_info.depth_clear_value) {
+					clear_value.store(payload.depth_info.depth_clear_value, std::memory_order_relaxed);
+				}
 				if (dimg.NeedsTransit(payload.depth_layout, payload.depth_access, drange)) {
 					self.m_context.GetCommandScheduler().EndRendering();
 					dimg.Transit(payload.depth_layout, payload.depth_access, drange, buffer.Handle());
@@ -6038,11 +6121,9 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
 				RecordFullBarrier(buffer.Handle());
 			}
 
-			auto vk_buffer = buffer.Handle();
 			SetDrawDebugPhase(buffer, submit_id, draw, 0x100u);
 			{
 				KYTY_PROFILER_BLOCK("Draw::EmitAndRecord");
-				CommitVertexBuffers(buffer, vk_buffer, vertex_bindings);
 				std::array<const ShaderStageRuntime*, DrawTemplateMaxStages> runtimes {};
 				runtimes[0] = &state.VertexInfo(0).stage;
 				if (payload.stage_count > 1) {
@@ -6057,6 +6138,10 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
 				counts.Add(TemplateCounts::PatchedBuffers, buf_stats.patched_buffers);
 				counts.Add(TemplateCounts::PatchedImages, buf_stats.patched_images);
 				AddTemplateBufStats(counts, buf_stats);
+				// Not before: the shaders' buffers and uploads can fill the ring they go through, and then the engine submits
+				// and goes on with a new command buffer, that knows no state (as ExecutePreparedDraw says).
+				auto vk_buffer = buffer.Handle();
+				CommitVertexBuffers(buffer, vk_buffer, vertex_bindings);
 				CommitIndexBuffer(buffer, vk_buffer, index_binding);
 				if (state.ps_active && state.PsInputInfo().id_buffer_slot != UINT32_MAX) {
 					const uint32_t object_id = buffer.GetUserConfig().GetObjectId();
@@ -6309,6 +6394,7 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
 				                                                       .attachment_access
 				                                                 : vk::AccessFlags2 {});
 				CompareTemplateDynamicState(counts, payload.dynamic_state, buffer.GetGraphicsState());
+				CompareWhatIsLeft(counts, payload, state, *self.m_draw_template_marks, buffer.GetGraphicsState());
 				// What the draw's memory writes make later work wait for (DeferShaderWriteBarrier).
 				if (const auto stored = payload.has_shader_write ? payload.write_stages : vk::PipelineStageFlags {};
 				    stored != shader_write_stages) {

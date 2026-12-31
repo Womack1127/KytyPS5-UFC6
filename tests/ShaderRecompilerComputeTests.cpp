@@ -10492,10 +10492,10 @@ public:
   std::vector<u32> ReadCachedTexel(const char *name, RenderContext &context,
                                  ImageId id, vk::Offset3D offset = {},
                                  vk::Extent3D extent = {1, 1, 1}, uint32_t layer = 0,
-                                 uint32_t mip = 0) {
+                                 uint32_t mip = 0, bool stencil = false) {
     auto &scheduler = context.GetCommandScheduler();
     auto &image = context.GetTextureCache().GetImage(id);
-    const auto bytes = image.info.bytes_per_block * extent.width *
+    const auto bytes = (stencil ? 1u : image.info.bytes_per_block) * extent.width *
                        extent.height * extent.depth;
     auto probe = CreateHostBuffer(name, bytes,
                                  vk::BufferUsageFlagBits::eTransferDst, {});
@@ -10504,8 +10504,9 @@ public:
                   vk::AccessFlagBits2::eTransferRead, {},
                   scheduler.Current().Handle());
     vk::BufferImageCopy copy{};
-    copy.imageSubresource = {image.info.IsDepth() ? vk::ImageAspectFlagBits::eDepth
-                                                : vk::ImageAspectFlagBits::eColor, mip, layer, 1};
+    copy.imageSubresource = {stencil                ? vk::ImageAspectFlagBits::eStencil
+                             : image.info.IsDepth() ? vk::ImageAspectFlagBits::eDepth
+                                                    : vk::ImageAspectFlagBits::eColor, mip, layer, 1};
     copy.imageOffset = offset;
     copy.imageExtent = extent;
     scheduler.Current().Handle().copyImageToBuffer(
@@ -19101,6 +19102,16 @@ private:
       min_lod.pNext = &provoking_vertex;
     }
     min_lod.minLod = true;
+    if (g_descriptor_buffer_requested) {
+      // The list of features ends at color_write otherwise: the device does not get any of those behind it, and the software
+      // card works all the same. For the groups with descriptor buffers it is whole, so that the validation layer can judge them.
+      color_write.colorWriteEnable = true;
+      color_write.pNext = &clip_control;
+      clip_control.depthClipControl = true;
+      clip_control.pNext = &depth_clip;
+      feedback_layout.attachmentFeedbackLoopLayout = m_feedback_loop_supported;
+      feedback_dynamic.attachmentFeedbackLoopDynamicState = m_feedback_dynamic_supported;
+    }
     device_info.pNext = m_min_lod_supported ? &min_lod : min_lod.pNext;
     vk::PhysicalDeviceFeatures device_features{};
     device_features.shaderStorageImageWriteWithoutFormat = true;
@@ -19109,6 +19120,8 @@ private:
     device_features.robustBufferAccess = true;
     device_features.sampleRateShading = true;
     device_features.shaderInt64 = true;
+    device_features.independentBlend = g_descriptor_buffer_requested;
+    device_features.shaderClipDistance = g_descriptor_buffer_requested;
     device_features.shaderFloat64 = available_features.shaderFloat64;
     device_features.fillModeNonSolid = true;
     device_features.tessellationShader = true;
@@ -41896,12 +41909,22 @@ int main(int argc, char **argv) {
     return 0;
   }
   if (argc == 2 && (std::strcmp(argv[1], "--draw-template-only") == 0 ||
-                    std::strcmp(argv[1], "--draw-template-hit-only") == 0)) {
-    const bool check = std::strcmp(argv[1], "--draw-template-only") == 0;
+                    std::strcmp(argv[1], "--draw-template-hit-only") == 0 ||
+                    std::strcmp(argv[1], "--draw-template-fork-only") == 0 ||
+                    std::strcmp(argv[1], "--draw-template-fork-check-only") == 0 ||
+                    std::strcmp(argv[1], "--descriptor-buffer-only") == 0)) {
+    const bool fork_check = std::strcmp(argv[1], "--draw-template-fork-check-only") == 0;
+    const bool check = std::strcmp(argv[1], "--draw-template-only") == 0 || fork_check;
+    const bool fork = std::strcmp(argv[1], "--draw-template-fork-only") == 0 || fork_check;
+    const bool alone = std::strcmp(argv[1], "--descriptor-buffer-only") == 0;
     // With what the launcher sets for draws (launch.c), so that the normal way is the one that players have.
     // (Without the upload helper: its thread never ends, and a program that ends in the normal way would wait for it.)
     for (const auto &[name, value] : std::initializer_list<std::pair<const char *, const char *>>{
-             {"KYTY_DRAW_TEMPLATE", "1"}, {"KYTY_VERIFY_DRAW_TEMPLATE", check ? "1" : "0"}, {"KYTY_VB_IB_CACHE", "1"},
+             {"KYTY_DRAW_TEMPLATE", alone ? "0" : "1"}, {"KYTY_VERIFY_DRAW_TEMPLATE", check ? "1" : "0"},
+             {"KYTY_RECORD_THREAD", fork ? "1" : "0"}, {"KYTY_CHAIN_CONTENT_HASH", "1"}, {"KYTY_VB_IB_CACHE", "1"},
+             {"KYTY_DESCRIPTOR_BUFFER_MB", "2"}, {"KYTY_SAMPLE_GENERAL", check ? "0" : "1"}, // (On, the picture of this scene is sampled in General.)
+             {"KYTY_GLOBAL_BARRIER_LITE", "1"},
+             {"KYTY_COMPUTE_CHAIN", "1"}, {"KYTY_CHAIN_IMAGE_SKIP", "1"},
              {"KYTY_VB_IB_CACHE_V2", "1"}, {"KYTY_DYNAMIC_STATE_CHAIN", "1"}, {"KYTY_CROSS_BUFFER_CACHE", "1"},
              {"KYTY_CROSS_BUFFER_CACHE_V2", "1"}, {"KYTY_REFRESH_FAST", "1"}, {"KYTY_SAMPLER_GROUP", "1"},
              {"KYTY_STAGE_RECORD_FAST", "1"}, {"KYTY_DEPTH_STENCIL_REUSE", "1"}, {"KYTY_SAMPLE_DEPTH_CLEAN", "1"},
@@ -41917,7 +41940,13 @@ int main(int argc, char **argv) {
     }
     g_descriptor_buffer_requested = true;
     VulkanHarness vulkan;
-    check ? CheckDrawTemplate(vulkan) : CheckDrawTemplateHit(vulkan);
+    if (alone) {
+      CheckDescriptorBuffer(vulkan);
+    } else if (fork) {
+      CheckDrawTemplateFork(vulkan);
+    } else {
+      check ? CheckDrawTemplate(vulkan) : CheckDrawTemplateHit(vulkan);
+    }
     return 0;
   }
   if (argc == 2 && std::strcmp(argv[1], "--performance-memory-only") == 0) {

@@ -1368,6 +1368,11 @@ void RenderExecutor::BindRenderTarget(ImageId id) {
 
 void RenderExecutor::AbortForkDraw() {
 	ResetBindings();
+	if (m_draw_template_changing) { // Its bytes may not fit its hash any more, or it is half written.
+		DropDrawTemplate(m_draw_template_active.slot);
+		m_draw_template_changing = false;
+	}
+	m_draw_template_active = {};
 	m_draw_chain.valid  = false;
 	m_color_slot_filter = ~0u;
 	for (auto& source: m_color_target_sources) {
@@ -5640,16 +5645,22 @@ void RenderExecutor::CommitBindings(CommandBuffer&                     buffer,
 
 		std::array<vk::DeviceSize, 3> offsets {0, 0, 0};
 		std::array<uint32_t, 3>       indices {0, 0, 0};
-		if (pipeline.db_set0_layout.aligned_size != 0) {
-			offsets[0] = heap.CommitDescriptorBlock(pipeline.descriptor_set_layout, scratch_sets[0],
-			                                        pipeline.db_set0_layout.aligned_size,
-			                                        consume_tick);
-		}
-		if (pipeline.db_set1_layout.aligned_size != 0) {
-			offsets[1] = heap.CommitDescriptorBlock(pipeline.pixel_set_layout, scratch_sets[1],
-			                                        pipeline.db_set1_layout.aligned_size,
-			                                        consume_tick);
-		}
+		// The second set can find the ring full: then there is a new ring, and the first set has to go into that one, too. (Once
+		// more at most: a new ring has room for both.)
+		uint64_t ring_before = 0;
+		do {
+			ring_before = heap.DescriptorBufferGeneration();
+			if (pipeline.db_set0_layout.aligned_size != 0) {
+				offsets[0] = heap.CommitDescriptorBlock(pipeline.descriptor_set_layout, scratch_sets[0],
+				                                        pipeline.db_set0_layout.aligned_size,
+				                                        consume_tick);
+			}
+			if (pipeline.db_set1_layout.aligned_size != 0) {
+				offsets[1] = heap.CommitDescriptorBlock(pipeline.pixel_set_layout, scratch_sets[1],
+				                                        pipeline.db_set1_layout.aligned_size,
+				                                        consume_tick);
+			}
+		} while (ring_before != heap.DescriptorBufferGeneration());
 		uint32_t set_count = 0;
 		if (pipeline.uses_bindless) {
 			EXIT_IF(graphics.bindless_descriptor_buffer_address == 0);
@@ -6019,7 +6030,6 @@ void RenderExecutor::CommitTemplateDescriptorBuffer(
 	auto&       heap      = m_context.GetDescriptorHeap();
 	auto&       buf_cache = m_context.GetBufferCache();
 	auto&       tex_cache = m_context.GetTextureCache();
-	auto        vk_buffer = buffer.Handle();
 
 	// Lazy copy-on-write for set0/set1 descriptor blocks: unpatched sets skip both memcpy and
 	// XXH3_128bits_withSeed by passing payload.setN_bytes + precomputed payload.setN_hash.
@@ -6047,6 +6057,7 @@ void RenderExecutor::CommitTemplateDescriptorBuffer(
 	const bool cross_v2  = CrossBufferCacheV2Enabled();
 	const auto map_gen   = Libs::LibKernel::Memory::RangeMapGeneration() + 1u;
 	uint64_t   buf_set   = buf_cache.BufferSetGeneration();
+	const auto buf_set_before = buf_set;
 	const auto gc_tick   = buf_cache.GcTick() + 1u;
 	const auto image_set = tex_cache.m_image_set_generation.load(std::memory_order_acquire);
 	if (cross_v2 && m_cross_buffer_cache_v2.empty()) [[unlikely]] {
@@ -6192,6 +6203,7 @@ void RenderExecutor::CommitTemplateDescriptorBuffer(
 				const bool        mapped_ok =
 				    inside_recorded ||
 				    Libs::LibKernel::Memory::MappedRangeSize(address, requested_size) == requested_size;
+				ForkCheckpoint(); // Behind the memory map's lock.
 				const bool fast_hit =
 				    mapped_ok &&
 				    ((tbuf.id && buf_cache.TryKeepReadInBuffer(tbuf.id, address, requested_size, true,
@@ -6313,6 +6325,7 @@ void RenderExecutor::CommitTemplateDescriptorBuffer(
 					source = {};
 				} else {
 					const auto clamped = Libs::LibKernel::Memory::ClampRangeSize(address, requested_size);
+					ForkCheckpoint();
 					source             = {address, clamped, buf_cache.FindBuffer(address, clamped)};
 					buf_set            = buf_cache.BufferSetGeneration();
 					if (cross_v2 && source.id) {
@@ -6406,6 +6419,7 @@ void RenderExecutor::CommitTemplateDescriptorBuffer(
 			    (!formatted || resolved_formatted_stable);
 			bool rebake_bytes = false;
 			if (can_rebake_vsharp) {
+				NoteDrawTemplateChange(); // (Until the hashes are made anew, below.)
 				rebake_bytes = (info.buffer != tbuf.info.buffer || info.offset != tbuf.info.offset ||
 				                info.range != tbuf.info.range || buffer_offset != tbuf.buffer_offset);
 				tbuf.id            = source.id;
@@ -6584,7 +6598,7 @@ void RenderExecutor::CommitTemplateDescriptorBuffer(
 				if (image.NeedsTransit(dst_layout, vk::AccessFlagBits2::eShaderRead, dst_range)) {
 					scheduler.EndRendering();
 					image.Transit(dst_layout, vk::AccessFlagBits2::eShaderRead, dst_range,
-					              vk_buffer);
+					              buffer.Handle());
 				}
 			}
 			const auto cur_layout = image.backing.state.layout;
@@ -6620,6 +6634,15 @@ void RenderExecutor::CommitTemplateDescriptorBuffer(
 		    pipeline.pixel_set_layout,
 		    std::span<const uint8_t> {payload.set1_bytes.data(), payload.set1_size});
 	}
+	ForkCheckpoint();
+	m_draw_template_changing = false;
+
+	// A look-up above can have joined a buffer that this draw writes, and that was looked up before it, into a new one: the
+	// write would go into the old one and be lost. Once more, with all buffers there. (The normal way finds them all first.)
+	if (emit_vulkan && payload.has_shader_write && buf_cache.BufferSetGeneration() != buf_set_before) [[unlikely]] {
+		CommitTemplateDescriptorBuffer(buffer, pipeline, payload, runtimes, emit_vulkan, out_result, out_stats, verify_full_stages);
+		return;
+	}
 
 	if (out_stats != nullptr) {
 		out_stats->patched_buffers = patched_buffers;
@@ -6651,22 +6674,27 @@ void RenderExecutor::CommitTemplateDescriptorBuffer(
 	const bool                    verify_db    = DescriptorHeap::VerifyDescriptorBufferEnabled();
 	std::array<vk::DeviceSize, 3> offsets {0, 0, 0};
 	std::array<uint32_t, 3>       indices {0, 0, 0};
-	if (payload.set0_aligned != 0) {
-		const uint8_t* src0 = set_dirty[0] ? set0_work.data() : payload.set0_bytes.data();
-		offsets[0] = heap.CommitDescriptorBlock(
-		    pipeline.descriptor_set_layout, std::span<const uint8_t> {src0, payload.set0_size},
-		    payload.set0_aligned, consume_tick, set_dirty[0] ? nullptr : &payload.set0_hash);
-	}
-	if (payload.set1_aligned != 0) {
-		const uint8_t* src1 = set_dirty[1] ? set1_work.data() : payload.set1_bytes.data();
-		offsets[1] = heap.CommitDescriptorBlock(
-		    pipeline.pixel_set_layout, std::span<const uint8_t> {src1, payload.set1_size},
-		    payload.set1_aligned, consume_tick, set_dirty[1] ? nullptr : &payload.set1_hash);
-	}
+	uint64_t ring_before = 0;
+	do { // (Both in one ring, as in CommitBindings.)
+		ring_before = heap.DescriptorBufferGeneration();
+		if (payload.set0_aligned != 0) {
+			const uint8_t* src0 = set_dirty[0] ? set0_work.data() : payload.set0_bytes.data();
+			offsets[0] = heap.CommitDescriptorBlock(
+			    pipeline.descriptor_set_layout, std::span<const uint8_t> {src0, payload.set0_size},
+			    payload.set0_aligned, consume_tick, set_dirty[0] ? nullptr : &payload.set0_hash);
+		}
+		if (payload.set1_aligned != 0) {
+			const uint8_t* src1 = set_dirty[1] ? set1_work.data() : payload.set1_bytes.data();
+			offsets[1] = heap.CommitDescriptorBlock(
+			    pipeline.pixel_set_layout, std::span<const uint8_t> {src1, payload.set1_size},
+			    payload.set1_aligned, consume_tick, set_dirty[1] ? nullptr : &payload.set1_hash);
+		}
+	} while (ring_before != heap.DescriptorBufferGeneration());
 	const uint32_t set_count = payload.set1_aligned != 0   ? 2u
 	                           : payload.set0_aligned != 0 ? 1u
 	                                                       : 0u;
 
+	auto       vk_buffer     = buffer.Handle(); // (Not before: an upload above can have submitted the one before it.)
 	auto&      gs            = buffer.GetGraphicsState();
 	const auto raw_cmd       = static_cast<VkCommandBuffer>(vk_buffer);
 	const auto raw_lay       = static_cast<VkPipelineLayout>(pipeline.pipeline_layout);

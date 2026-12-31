@@ -12,6 +12,7 @@
 #include "graphics/host_gpu/renderer/masterSemaphore.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cinttypes>
 #include <cstdio>
 #include <cstdlib>
@@ -135,7 +136,7 @@ void DescriptorHeap::InitDescriptorBuffer() {
 	init_null(vk::DescriptorType::eStorageBuffer, m_sz_ssbo, m_null_ssbo);
 	init_null(vk::DescriptorType::eSampledImage, m_sz_sampled_image, m_null_sampled_image);
 	init_null(vk::DescriptorType::eStorageImage, m_sz_storage_image, m_null_storage_image);
-	init_null(vk::DescriptorType::eSampler, m_sz_sampler, m_null_sampler);
+	// (Vulkan has no descriptor for "no sampler": asking for one is not allowed. m_null_sampler stays zero, and no draw uses it.)
 
 	m_bda_cache.resize(BufferBdaCacheSize);
 	m_buf_desc_cache.resize(BufferDescCacheSize);
@@ -205,7 +206,10 @@ void DescriptorHeap::CreateRingBuffer(vk::DeviceSize capacity, uint64_t retire_t
 	vk::BufferDeviceAddressInfo addr_info {};
 	addr_info.buffer = m_db_buffer;
 	m_db_address     = m_graphics.device.getBufferAddress(&addr_info);
-	m_db_generation++;
+	// Each fork lane has a heap of its own, and draws of two heaps can follow each other in one command buffer (a lane's tail,
+	// then Thread_Gpu's own draws). That one's GraphicsState knows the bound ring by this number alone.
+	static std::atomic<uint64_t> rings {0};
+	m_db_generation  = rings.fetch_add(1, std::memory_order_relaxed) + 1u;
 	m_db_total_alloc = 0;
 	m_db_safe_tail   = 0;
 	m_db_spans.clear();
@@ -458,6 +462,9 @@ void DescriptorHeap::ReclaimDescriptorBuffer(uint64_t current_tick) {
 
 void DescriptorHeap::PinCursorForTick(uint64_t consume_tick, uint64_t cursor,
                                       uint64_t end_cursor) {
+	// A reused block can be older than what the last ReclaimDescriptorBuffer kept: from now on it is in use again, and the ring
+	// must not write over it before this tick is done.
+	m_db_safe_tail = std::min(m_db_safe_tail, cursor);
 	if (!m_db_spans.empty() && m_db_spans.back().tick == consume_tick) {
 		auto& back      = m_db_spans.back();
 		back.min_cursor = std::min(back.min_cursor, cursor);

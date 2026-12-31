@@ -4144,6 +4144,12 @@ TextureCache::IsColorClearTemplateCurrent(ImageId id, const ImageDesc& desc,
 	    desc.info.metadata.kind != ImageMetadataKind::Cmask) {
 		return TemplateMetaReason::Ok;
 	}
+	if (ForkReadOnly()) [[unlikely]] {
+		// A fork worker neither moves the check's generations on nor reads the lists behind them: what its normal way trusts.
+		const bool current = IsColorClearCurrent(id, desc, metadata_base_layer);
+		ForkCheckpoint();
+		return current ? TemplateMetaReason::Ok : TemplateMetaReason::ColorGpuDirty;
+	}
 	auto& image = m_slot_images[id];
 	auto& check = image.color_clear_check;
 	if (!check.valid) {
@@ -4201,9 +4207,11 @@ TextureCache::IsColorClearTemplateCurrent(ImageId id, const ImageDesc& desc,
 				return TemplateMetaReason::ColorDcc;
 			}
 			// Still clean for this target: advance its cached generations so subsequent draws
-			// in this pass take the 1 ns fast path.
-			check.gpu_dirty_generation   = cur_gpu_dirty;
-			check.dcc_checked_generation = cur_dcc_gen;
+			// in this pass take the 1 ns fast path. (Not while a fork worker reads them.)
+			if (t_fork_quiesce == nullptr) {
+				check.gpu_dirty_generation   = cur_gpu_dirty;
+				check.dcc_checked_generation = cur_dcc_gen;
+			}
 		}
 		return TemplateMetaReason::Ok;
 	}
@@ -4214,7 +4222,9 @@ TextureCache::IsColorClearTemplateCurrent(ImageId id, const ImageDesc& desc,
 			if (m_buffer_cache.IsRegionGpuModified(range.address, range.size)) {
 				return TemplateMetaReason::ColorGpuDirty;
 			}
-			check.gpu_dirty_generation = cur_gpu_dirty;
+			if (t_fork_quiesce == nullptr) { // As above.
+				check.gpu_dirty_generation = cur_gpu_dirty;
+			}
 		}
 		if (!ColorClearKeysUnchanged(check.keys)) {
 			return TemplateMetaReason::ColorKeys;
@@ -4320,7 +4330,10 @@ TextureCache::IsDepthTargetTemplateCurrent(ImageId id, uint64_t generation,
 		    image.htile_stale_gen != m_htile_stale_drop_gen) {
 			// Per-target fallback: m_htile_stale_drop_gen is global (bumped when any other
 			// surface is dropped/synced). Check whether THIS depth target is still listed in
-			// m_htile_stale (at most 32 entries) before rejecting.
+			// m_htile_stale (at most 32 entries) before rejecting. (A fork worker does not: the list is Thread_Gpu's.)
+			if (ForkReadOnly()) [[unlikely]] {
+				return TemplateMetaReason::DepthStale;
+			}
 			const uint64_t htile_addr = desc.info.metadata.range.address;
 			const uint64_t htile_size = desc.info.metadata.range.size;
 			bool           still_listed = false;
@@ -4336,7 +4349,9 @@ TextureCache::IsDepthTargetTemplateCurrent(ImageId id, uint64_t generation,
 			if (!still_listed) {
 				return TemplateMetaReason::DepthStale;
 			}
-			image.htile_stale_gen = m_htile_stale_drop_gen;
+			if (t_fork_quiesce == nullptr) { // (Not while a fork worker reads it.)
+				image.htile_stale_gen = m_htile_stale_drop_gen;
+			}
 		}
 		if (image.last_stencil_gc_tick != m_gc_tick) {
 			return TemplateMetaReason::DepthStencilGcTick;
@@ -4373,6 +4388,7 @@ TextureCache::IsDepthTargetTemplateCurrent(ImageId id, uint64_t generation,
 				}
 			}
 		}
+		ForkCheckpoint(); // Behind the lock.
 		auto&      memo     = m_htile_template_memo[ForkWorker() ? 1u + t_fork->index : 0u];
 		const auto surfaces = m_surface_meta_generation.load(std::memory_order_acquire);
 		const auto clears   = m_meta_clear_generation.load(std::memory_order_acquire);
@@ -4392,6 +4408,7 @@ TextureCache::IsDepthTargetTemplateCurrent(ImageId id, uint64_t generation,
 			        .valid_htile        = is_htile,
 			        .valid              = true};
 		}
+		ForkCheckpoint(); // Behind the lock.
 		if (!memo.valid_htile || memo.depth_address != owner->info.data.address ||
 		    memo.size != htile_size) {
 			return TemplateMetaReason::DepthMemo;

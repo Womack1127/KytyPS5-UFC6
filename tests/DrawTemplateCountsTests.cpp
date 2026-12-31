@@ -46,7 +46,7 @@ void TestLine() {
 	const auto both = [&](uint32_t field, uint64_t value) { window[field] = all[field] = value; };
 	Same(Line(window, all, 0.0, 0, 0, 1, 1048576),
 	     "draw-template: hits=0/0 (0.0%) entries=0 us/hit=0.00 us/miss=0.00 submits/f=0.0 patch-buf=0.00 patch-img=0 "
-	     "verify-diff=0/0 | miss: | tables=1 MiB=1.0\n", "an empty line");
+	     "verify-diff=0/0 | miss: | tables=1 MiB=1.0 mt=-\n", "an empty line");
 	both(Reasons + uint32_t {Hit}, 600);
 	both(Reasons + uint32_t {NoEntry}, 300);
 	both(Reasons + uint32_t {TargetsMeta}, 100);
@@ -65,14 +65,14 @@ void TestLine() {
 	                        "patch-buf=1.50 patch-img=5 verify-diff=0/0 | miss: no-entry=300 rt-meta=100";
 	const std::string new_parts = " | rt-meta: d-pfill=100 | new: cx=50.0% prog=0.0% topo=0.0% vtx=0.0% img=10.0% smp=0.0% "
 	                              "combo=1.0%";
-	Same(Line(window, all, 1.0 / 3000.0, 80, 10, 2, 124781824), old + new_parts + " | tables=2 MiB=119.0\n", "without the check mode");
+	Same(Line(window, all, 1.0 / 3000.0, 80, 10, 2, 124781824), old + new_parts + " | tables=2 MiB=119.0 mt=-\n", "without the check mode");
 	both(BufKept, 10);
 	both(BufSame, 20);
 	both(BufFull, 7);
 	both(BufReasons + 0u, 3);
 	both(BufReasons + 6u, 4);
 	const std::string buffers = " | buf: kept=10 same=20 full=7 (vsharp=3 cpu-dirty=4)";
-	Same(Line(window, all, 1.0 / 3000.0, 80, 10, 2, 124781824), old + buffers + new_parts + " | tables=2 MiB=119.0\n", "with buffers");
+	Same(Line(window, all, 1.0 / 3000.0, 80, 10, 2, 124781824), old + buffers + new_parts + " | tables=2 MiB=119.0 mt=-\n", "with buffers");
 
 	// A line that was made between two counts of one draw: the second one comes in the next line, without the first.
 	Sums late {};
@@ -80,7 +80,7 @@ void TestLine() {
 	late[MetaReasons + 26u] = 1;
 	Same(Line(late, late, 0.0, 0, 0, 1, 1048576),
 	     "draw-template: hits=0/0 (0.0%) entries=0 us/hit=0.00 us/miss=0.00 submits/f=0.0 patch-buf=0.00 patch-img=0 "
-	     "verify-diff=0/0 | miss: | buf: kept=0 same=0 full=0 (cpu-dirty=1) | rt-meta: d-pfill=1 | tables=1 MiB=1.0\n",
+	     "verify-diff=0/0 | miss: | buf: kept=0 same=0 full=0 (cpu-dirty=1) | rt-meta: d-pfill=1 | tables=1 MiB=1.0 mt=-\n",
 	     "a count that came late");
 
 	// The check mode: since the start, and the names add up to verify-diff.
@@ -95,13 +95,18 @@ void TestLine() {
 	}
 	text = Line(window, all, 1.0 / 3000.0, 80, 10, 2, 124781824);
 	Check(text.find(" | diff: pipe=1000 target=1001 state=1002 bias=1003 stencil=1004 mask=1005 push=1006 desc=1007 buf=1008 "
-	                "image=1009 write=1010 | tables=2 MiB=119.0\n") != std::string::npos, "each difference by its name");
+	                "image=1009 write=1010 after=1011 | tables=2 MiB=119.0 mt=-\n") != std::string::npos, "each difference by its name");
 	Check(Number(text, "verify-diff=") == sum, "verify-diff is the sum of the names");
+	// Multi-thread rendering: the workers' hits and draws in this window. Quiet windows after that say so, too.
+	Check(Line({}, {}, 0.0, 0, 0, 1, 1048576, {5, 12, 34}).ends_with(" | tables=1 MiB=1.0 mt=worker-hits:5/12\n"),
+	      "worker draws");
+	Check(Line({}, {}, 0.0, 0, 0, 1, 1048576, {0, 0, 34}).ends_with(" mt=worker-hits:0/0\n"),
+	      "no worker draw in this window");
 	// The longest line there can be is whole.
 	window.fill(UINT64_MAX / 64);
 	all.fill(UINT64_MAX / 64);
 	text = Line(window, all, 1.0, 1, 1, UINT32_MAX, UINT64_MAX);
-	Check(text.ends_with("\n") && text.find("d-clear=") != std::string::npos && text.find("write=") != std::string::npos &&
+	Check(text.ends_with("\n") && text.find("d-clear=") != std::string::npos && text.find("after=") != std::string::npos &&
 	          text.find("smp=100.0%") != std::string::npos, "a line of long numbers is cut off");
 }
 
@@ -242,6 +247,42 @@ void TestPrinting() {
 	std::fprintf(stderr, "printed %llu lines\n", static_cast<unsigned long long>(said.lines - 1));
 }
 
+// Two workers note their draws, each on its own lane, while the lines are made.
+void TestWorkers() {
+	Book              book;
+	uint64_t          hits = 0, asked = 0;
+	std::atomic<bool> stop {false};
+	const auto        take = [&] {
+		const auto line = book.TakeLine({});
+		const auto more = Number(line, "mt=worker-hits:");
+		hits += more;
+		asked += Number(line, "mt=worker-hits:" + std::to_string(more) + "/");
+	};
+	std::thread printer([&] {
+		while (!stop.load()) {
+			take();
+		}
+	});
+	std::vector<std::thread> workers;
+	for (uint32_t lane = 0; lane < WorkerLanes; lane++) {
+		workers.emplace_back([&book, lane] {
+			for (uint64_t i = 0; i < Draws; i++) {
+				book.NoteWorkerDraw(lane);
+				if (i % 4u != 0) {
+					book.NoteWorkerHit(lane);
+				}
+			}
+		});
+	}
+	for (auto& worker: workers) {
+		worker.join();
+	}
+	stop = true;
+	printer.join();
+	take();
+	Check(asked == WorkerLanes * Draws && hits == WorkerLanes * Draws / 4u * 3u, "worker draws in all lines");
+}
+
 void TestRest() {
 	// Nothing that a drawing thread writes shares a cache line with another thread's.
 	Check(alignof(Thread) >= 64 && sizeof(Thread) % 64 == 0, "a table's counts share a cache line");
@@ -277,6 +318,7 @@ void TestRest() {
 int main() {
 	TestLine();
 	TestThreads();
+	TestWorkers();
 	TestRest();
 	TestPrinting();
 	std::fprintf(stderr, "draw template counts: ok\n");

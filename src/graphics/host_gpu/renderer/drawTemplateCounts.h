@@ -19,8 +19,8 @@
 
 // The counts behind the log's "draw-template: " line (KYTY_DRAW_TEMPLATE=1, every 5 seconds).
 //
-// Every RenderExecutor has a template table of its own, and with Multi-thread rendering every drawing thread has an
-// executor of its own. So each table gets a Thread here, which only the thread that draws with it writes: a count is a
+// Every RenderExecutor has a template table of its own, and with Multi-thread rendering there are up to three of them
+// (Thread_Gpu's and one for each fork lane). So each table gets a Thread here, which only the thread that draws with it writes: a count is a
 // plain load, add and store in memory of that thread's own (no lock, no locked instruction, no cache line that another
 // thread writes). Whoever prints adds them all up and takes away what earlier lines have said. Nothing is ever set back,
 // so no count can get lost, and each one is in exactly one line.
@@ -61,10 +61,12 @@ enum Diff : uint32_t {
 	DiffBuf,     // the shaders' buffers: old bytes, or another range
 	DiffImage,   // the sampled pictures: which one, which part of it, layout
 	DiffWrite,   // which shader stages have written memory that later work has to wait for
+	DiffAfter,   // what the draw leaves for the next ones: the marks of the dynamic state chain, the depth's clear value
 	DiffCount
 };
 inline constexpr std::array<const char*, DiffCount> DiffNames {
-    "pipe", "target", "state", "bias", "stencil", "mask", "push", "desc", "buf", "image", "write"};
+    "pipe", "target", "state", "bias", "stencil", "mask", "push", "desc", "buf", "image", "write",
+    "after"};
 
 inline constexpr uint32_t                              BufReasonCount = 8; // RenderExecutor::DrawTemplateBufStats
 inline constexpr std::array<const char*, BufReasonCount> BufReasonNames {
@@ -166,9 +168,18 @@ struct Moment {
 	uint64_t tsc   = 0; // DrawPhaseTimer::Now(), the clock of HitTsc and MissTsc
 };
 
+// Multi-thread rendering: draws that a fork worker asked a template for, and how many got one. (They are in hits= as well.)
+inline constexpr uint32_t WorkerLanes = 2; // forkJoin.h: ForkLanes
+struct WorkerDraws {
+	uint64_t hits  = 0; // in this window
+	uint64_t asked = 0;
+	uint64_t all   = 0; // since the start
+};
+
 // The line. `window`: what is new since the last one; `all`: since the start; `us_per_tsc`: 0 = unknown.
 [[nodiscard]] inline std::string Line(const Sums& window, const Sums& all, double us_per_tsc, uint64_t ticks,
-                                      uint64_t frames, uint32_t tables, uint64_t table_bytes) {
+                                      uint64_t frames, uint32_t tables, uint64_t table_bytes,
+                                      const WorkerDraws& workers = {}) {
 	std::string line;
 	char        text[256];
 	const auto  add = [&line, &text](const char* format, auto... values) {
@@ -240,7 +251,13 @@ struct Moment {
 			line += " none";
 		}
 	}
-	add(" | tables=%u MiB=%.1f\n", tables, static_cast<double>(table_bytes) / (1024.0 * 1024.0));
+	add(" | tables=%u MiB=%.1f", tables, static_cast<double>(table_bytes) / (1024.0 * 1024.0));
+	// (Nothing is off because of Multi-thread rendering.)
+	if (workers.all == 0) {
+		line += " mt=-\n";
+	} else {
+		add(" mt=worker-hits:%" PRIu64 "/%" PRIu64 "\n", workers.hits, workers.asked);
+	}
 	return line;
 }
 
@@ -292,6 +309,10 @@ public:
 		std::scoped_lock lock {m_lock};
 		return Next(now, Clock());
 	}
+	// A fork worker asks for a template, and got one. Lane `lane` has one worker, which alone writes these counts.
+	void NoteWorkerDraw(uint32_t lane) noexcept { m_worker_draws[lane].asked.Add(); }
+	void NoteWorkerHit(uint32_t lane) noexcept { m_worker_draws[lane].hits.Add(); }
+
 	// Of the lines that name one difference each ("draw-template verify-diff #1: ..."), 64 may be printed: its number, 0: no more.
 	[[nodiscard]] uint32_t TakeDiffLine() noexcept {
 		const uint32_t number = m_diff_lines.fetch_add(1, std::memory_order_relaxed) + 1u;
@@ -329,14 +350,27 @@ private:
 		const auto tsc        = since(now.tsc, m_begin.tsc);
 		const auto us_per_tsc = tsc != 0 ? static_cast<double>(clock - m_begin_clock) / 1000.0 / static_cast<double>(tsc)
 		                                 : 0.0;
+		WorkerDraws workers;
+		for (const auto& lane: m_worker_draws) {
+			workers.hits += lane.hits.Get();
+			workers.all += lane.asked.Get();
+		}
 		auto line = Line(window, all, us_per_tsc, since(now.tick, m_begin.tick), since(now.frame, m_begin.frame),
-		                 static_cast<uint32_t>(m_threads.size()), bytes);
-		m_said = all;
+		                 static_cast<uint32_t>(m_threads.size()), bytes, {workers.hits - m_said_workers.hits, workers.all - m_said_workers.all, workers.all});
+		m_said         = all;
+		m_said_workers = workers;
 		Begin(now, clock);
 		return line;
 	}
 
+	struct alignas(64) LaneCount {
+		Count asked;
+		Count hits;
+	};
+
 	const int64_t                        m_window_ns;
+	std::array<LaneCount, WorkerLanes>   m_worker_draws {};
+	WorkerDraws                          m_said_workers;
 	std::mutex                           m_lock;
 	std::vector<std::unique_ptr<Thread>> m_threads;
 	Sums                                 m_gone {}; // of tables that are no more
