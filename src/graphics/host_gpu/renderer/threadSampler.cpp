@@ -1362,9 +1362,13 @@ void LogThreadStacks(const char* reason) {
 	for (const auto& thread: threads) {
 		text += "  " + thread.name + ":";
 		for (uint32_t i = 0; i < std::min<uint32_t>(thread.stack.count, 14u); i++) {
-			const auto symbol = Common::HostSymbol(thread.stack.frames[i]);
+			// Without a map or an export below the place, HostSymbol gives the module's name alone and
+			// leaves `start` as it was: that is every place in our own program on a player's PC. The
+			// name alone says nothing; the offset in the module says where.
+			uint64_t   start  = 0;
+			const auto symbol = Common::HostSymbol(thread.stack.frames[i], &start);
 			text += i == 0 ? " " : " < ";
-			text += symbol.empty() ? ModuleOffset(modules, thread.stack.frames[i]) : symbol;
+			text += symbol.empty() || start == 0 ? ModuleOffset(modules, thread.stack.frames[i]) : symbol;
 		}
 		text += "\n";
 	}

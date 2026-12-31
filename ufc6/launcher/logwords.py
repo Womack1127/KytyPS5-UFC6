@@ -49,6 +49,17 @@ MEASURING = '''gt where cache buffers draw stops first wait cpu regs tests find 
     time avg p50 p95 p99 shown fights threads cores speed gpu worker worker2 ahead submit present record readback upload pipeline shader main game other unnamed rest
     whole windows seconds are fight FPS median lowest highest low ms thread'''
 # The texts of C++ errors (what() of an exception), from Microsoft's library and the ones of the language: they stand in the last words of a crash.
+# Windows' own files whose names look like a serial number, and the functions of Windows in which a thread waits, starts or talks to the card ("thread-stacks:"):
+# the names of other functions stay, too (SweepPlaceGood), but not on a PC whose player is called User, Thread or Win.
+WINDOWS = '''VCRUNTIME140 MSVCP140 kernel32 KERNEL32 KERNELBASE kernelbase ntdll win32u user32 USER32 gdi32full ucrtbase
+    RtlUserThreadStart BaseThreadInitThunk NtUserGetMessage NtUserPeekMessage NtUserMsgWaitForMultipleObjectsEx NtUserWaitMessage NtUserDispatchMessage
+    NtWaitForSingleObject NtWaitForMultipleObjects NtWaitForAlertByThreadId NtWaitForKeyedEvent NtDelayExecution NtYieldExecution NtSignalAndWaitForSingleObject
+    WaitForSingleObject WaitForSingleObjectEx WaitForMultipleObjects WaitForMultipleObjectsEx SleepEx Sleep SwitchToThread WaitOnAddress RtlWaitOnAddress
+    SleepConditionVariableSRW SleepConditionVariableCS RtlSleepConditionVariableSRW RtlSleepConditionVariableCS RtlAcquireSRWLockExclusive RtlAcquireSRWLockShared
+    AcquireSRWLockExclusive AcquireSRWLockShared RtlEnterCriticalSection EnterCriticalSection RtlpWaitOnCriticalSection NtReadFile NtWriteFile NtAllocateVirtualMemory
+    NtFreeVirtualMemory NtProtectVirtualMemory NtGdiDdDDISubmitCommand NtGdiDdDDISubmitCommandToHwQueue NtGdiDdDDISubmitPresentToHwQueue NtGdiDdDDIPresent
+    NtGdiDdDDIWaitForSynchronizationObjectFromCpu NtGdiDdDDIWaitForSynchronizationObjectFromGpu NtGdiDdDDISignalSynchronizationObjectFromCpu
+    NtGdiDdDDICreateAllocation NtGdiDdDDIMakeResident NtGdiDdDDILock2 NtGdiDdDDIUnlock2 NtGdiDdDDIEscape NtGdiDdDDIWaitForVerticalBlankEvent'''
 STL = """bad allocation bad cast bad typeid bad function call bad exception unknown exception bad array new length bad optional access bad variant access bad any cast
     bad weak ptr bad expected access access violation no RTTI data
     vector subscript out of range invalid vector subscript invalid vector bool too long deque list map set array string span view position iterator iterators
@@ -66,7 +77,7 @@ STL = """bad allocation bad cast bad typeid bad function call bad exception unkn
 # the launcher's own: what stands in place of what was taken out, and the lines it writes into the log's fields
 LAUNCHER = '''user pc player path link mail id address env coded launcher lines line left out not the engine own words Long frames in play while loading
     none so these are probably no seconds of this run count as evidence whole few draws core limit marks addr value contradict each other heaviest here for more see
-    report txt room tight failed undrawn'''
+    report txt room tight failed mt lost workers threads undrawn'''
 
 MACROS = r'EXIT_IF|EXIT_NOT_IMPLEMENTED|ASSERT\w*|KYTY_CFG_[SG]ET'                 # macros with "#x": what they are given is printed as it stands in the source
 
@@ -111,7 +122,7 @@ def collect():
     with open(os.path.join(HERE, 'table.inc'), encoding='utf-8') as h: options += h.read()
     out |= {w for t in re.findall(r'L"((?:[^"\\\n]|\\.)*)"', options) for w in words(t)}
     out -= {'April', 'August', 'June', 'May', 'Max', 'Page', 'Ray', 'Will', 'Mark', 'Art'}       # people are called so, too; the engine hardly needs them
-    for t in (VULKAN, NAMES, GAME, MEASURING, STL, LAUNCHER): out |= set(re.findall(r'[A-Za-z][A-Za-z0-9]+', t))
+    for t in (VULKAN, NAMES, GAME, MEASURING, WINDOWS, STL, LAUNCHER): out |= set(re.findall(r'[A-Za-z][A-Za-z0-9]+', t))
     return sorted(out)                                                               # plain ASCII: as strcmp sorts
 
 def main(a):

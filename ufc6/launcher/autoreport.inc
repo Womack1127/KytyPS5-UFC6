@@ -315,15 +315,16 @@ static int SweepFileName(const wchar_t *w, const wchar_t *f, int at, int to)
     if (e < to && w[e] == L':') { for (x = e + 1; x < to && SwDigit(w[x]); x++) { } return x > e + 1 && x <= e + 7 ? x : e; }
     return e;
 }
-/* Where the path that starts at s ends. It may have spaces: so it goes on to the last file extension of the line that has a space, a
-   bracket or the like behind it and no \\ or / any more, and without one to the end of the line, or to the next path that starts with a drive. */
-static int SweepPathEnd(const wchar_t *w, const wchar_t *f, int s, int to)
+/* Where the path that starts at s and has a \\ or / at `at` ends. It may have spaces: so it goes on to the last file extension of the line that has a space, a
+   bracket or the like behind it and no \\ or / any more, and without one to the end of the line, or to the next path that starts with a drive, or to
+   the next place in a line of "thread-stacks:" (" < ": no name of a file has a "<"). */
+static int SweepPathEnd(const wchar_t *w, const wchar_t *f, int s, int at, int to)
 {
     static const char *const EXT[] = { "dll", "exe", "sys", "bin", "json", "txt", "log", "png", "jpg", "bmp", "csv", "cfg", "ini", "toml", "xml", "zar", "pkg", "elf", "self", "prx", "sprx", "spv", "comp", "frag", "vert",
                                        "cpp", "h", "inc", "cmd", "bat", "lua", "zip", "dat", "dmp", "pak", "map", "cas", "cat", "sb", "toc", "tmp", "old", "cache", "at9", "bk2", "sfo" };
     int next = to, last = s, e = 0;
     for (int i = s + 3; i + 2 < to && next == to; i++)
-        if (w[i - 1] == L' ' && ((w[i] < 128 && isalpha((int)w[i]) && w[i + 1] == L':' && (w[i + 2] == L'\\' || w[i + 2] == L'/')) || (w[i] == L'\\' && w[i + 1] == L'\\'))) next = i - 1;
+        if (w[i - 1] == L' ' && ((i > at && w[i] == L'<' && w[i + 1] == L' ') || (w[i] < 128 && isalpha((int)w[i]) && w[i + 1] == L':' && (w[i + 2] == L'\\' || w[i + 2] == L'/')) || (w[i] == L'\\' && w[i + 1] == L'\\'))) next = i - 1;
     for (int i = s; i < next; i++) if (w[i] == L'\\' || w[i] == L'/') last = i;
     for (int i = last; i < next; i++) if (w[i] == L'.') for (int k = 0; k < (int)(sizeof EXT / sizeof EXT[0]); k++) {
         const int x = i + 1 + (int)strlen(EXT[k]);
@@ -333,11 +334,11 @@ static int SweepPathEnd(const wchar_t *w, const wchar_t *f, int s, int to)
 }
 /* Takes a path out. Of its last name a program's file is kept. log = 0: no word list looks at what stands behind it, so all of the line goes.
    Returns where the text goes on. */
-static int SweepPath(const wchar_t *w, const wchar_t *f, unsigned char *m, int from, int s, int to, int log)
+static int SweepPath(const wchar_t *w, const wchar_t *f, unsigned char *m, int from, int s, int at, int to, int log)
 {
     int e = to, last = -1, end;
     if (s > from && w[s - 1] == L'"') for (e = s; e < to && w[e] != L'"'; e++) { }
-    else if (log) e = SweepPathEnd(w, f, s, to);
+    else if (log) e = SweepPathEnd(w, f, s, at, to);
     SweepMark(m, s, e, SW_PATH);
     for (int i = s; i < e; i++) if (w[i] == L'\\' || w[i] == L'/') last = i;
     end = last >= 0 ? SweepFileName(w, f, last + 1, to) : 0;
@@ -363,7 +364,7 @@ static void SweepPaths(const wchar_t *w, const wchar_t *f, unsigned char *m, int
         if (c == L':' && i + 2 < to && w[i + 1] == L'/' && w[i + 2] == L'/') {
             int s = i, e = to;
             while (s > from && (SwAscii(w[s - 1]) || SwOneOf(w[s - 1], "+.-"))) s--;
-            if (!SwIs(f, s, to, "http")) { i = SweepPath(w, f, m, from, s, to, log); continue; }
+            if (!SwIs(f, s, to, "http")) { i = SweepPath(w, f, m, from, s, i, to, log); continue; }
             for (e = i; e < to && w[e] != L' ' && w[e] != L'"'; e++) { }
             SweepMark(m, s, e, SW_LINK); i = e; continue;
         }
@@ -387,11 +388,13 @@ static void SweepPaths(const wchar_t *w, const wchar_t *f, unsigned char *m, int
             if (i - n >= from && SwIs(f, i - n, to, HOMES[k]) && (i - n == from || !SwWord(w[i - n - 1]) || SwDigit(w[i - n - 1]))) s = SwRun(w, i, from);
         }
         if (s < 0) { i++; continue; }
-        const int e = SweepPath(w, f, m, from, s, to, log);
+        const int e = SweepPath(w, f, m, from, s, i, to, log);
         i = e > i ? e : i + 1;
     }
 }
 
+static int SweepInPlace(const wchar_t *w, const unsigned char *m, int stack, int i, int to);      /* of a line of "thread-stacks:", below */
+static int SweepWordGood(const wchar_t *w, int n);
 /* A number can be a piece of the memory's content: eight letters of a name in one register. v: its bytes, as the number is written. */
 static int SwScript(int u)                                               /* the script of a letter as a bit, 0 = one that no name has */
 {
@@ -484,12 +487,12 @@ static int SwHexRun(const wchar_t *w, int i, int to, int n)              /* exac
     return i + n >= to || !SwWord(w[i + n]);
 }
 /* Mail and network addresses, serial numbers and other numbers that belong to one PC, in one line. */
-static void SweepIds(const wchar_t *w, const wchar_t *f, unsigned char *m, int from, int to, const SweepNames *names, int source)
+static void SweepIds(const wchar_t *w, const wchar_t *f, unsigned char *m, int from, int to, const SweepNames *names, int source, int stack)
 {
     static const char *const TELLS[] = { "serial", "guid", "uuid", "hwid", "machineid", "machine id", "device id", "deviceid", "mac addr", "macaddr", "hostname", "host name", "computer name",
                                          "computername", "user name", "user-name", "username", "ip addr", "ssid", "imei", "s/n", "password", "e-mail", "email" };
     for (int i = from; i < to; i++) if (i == from || !SwWord(w[i - 1])) for (int k = 0; k < (int)(sizeof TELLS / sizeof TELLS[0]); k++)
-        if (SwIs(f, i, to, TELLS[k])) {
+        if (SwIs(f, i, to, TELLS[k]) && !(stack && SweepInPlace(w, m, stack, i, to))) {      /* (a function can be called SerializeQueue) */
             if (!source) { SweepMark(m, from, to, SW_LINE); return; }
             for (int x = i, e; x < source; x = e) {                      /* a condition in the engine's source ("serial != 77"): the words stay, the numbers go */
                 int num = 0;
@@ -561,6 +564,83 @@ static void SweepIds(const wchar_t *w, const wchar_t *f, unsigned char *m, int f
     }
 }
 
+/* A thread's line of the block "thread-stacks:" (threadSampler.cpp, LogThreadStacks): "  Thread_Gpu: ntdll!NtWaitForSingleObject < nvoglv64.dll+0x12ab3f < ...". Returns where its
+   places start, 0 = another line. It is known by itself, without the block's first line: that one can be cut off. */
+static int SweepStack(const wchar_t *w, int from, int to)
+{
+    static const char *const NAMES[] = { "  Thread_", "  DrawSpeculator:", "  GpuPriorityOps:", "  GpuQueueSubmit:", "  UploadAssist:", "  UploadHelper:" };      /* KYTY_PROFILER_THREAD, as far as LogThreadStacks takes them */
+    int e = from + 2, k = 0;
+    while (k < (int)(sizeof NAMES / sizeof NAMES[0]) && !SwStarts(w, from, to, NAMES[k])) k++;
+    if (k == (int)(sizeof NAMES / sizeof NAMES[0])) return 0;
+    while (e < to && (SwAscii(w[e]) || w[e] == L'_')) e++;
+    return e + 2 < to && w[e] == L':' && w[e + 1] == L' ' ? e + 2 : 0;
+}
+static int SweepPlaceTo(const wchar_t *w, int at, int to)                /* where the place that starts at `at` ends: at " < ", or with the line */
+{
+    while (at < to && !(w[at] == L' ' && at + 2 < to && w[at + 1] == L'<' && w[at + 2] == L' ')) at++;
+    return at;
+}
+/* Where the module's name of such a place ends ("name!function", "name.dll+0x12"), a = it has none. */
+static int SweepModuleTo(const wchar_t *w, int a, int e)
+{
+    for (int i = a; i < e; i++) if ((w[i] == L'!' && !(i - a >= 8 && SwStarts(w, i - 8, i, "operator"))) || (w[i] == L'+' && (SwStarts(w, i, e, "+0x") || SwStarts(w, i, e, "+<")))) return i;      /* "+<id>": of an earlier round */
+    return a;
+}
+/* The module's name a..e is a file's on this PC. Windows gives it in the PC's own code page: a letter that is not a plain one arrives as "?", and then no list of names knows it any
+   more ("Jos?.dll"). So only plain letters, digits, dot, underscore and hyphen, at most 40 of them, beside the marks of what is taken out. "?" alone is the engine's word for no module. */
+static int SweepModuleGood(const wchar_t *w, const unsigned char *m, int a, int e)
+{
+    int n = 0;
+    if (e == a + 1 && w[a] == L'?') return 1;
+    for (int i = a; i < e; i++) {
+        int mark = m[i] ? 1 : 0;
+        if (!mark && w[i] == L'<') for (int k = 1; k < SW_NOTHING && !mark; k++) if (SwStarts(w, i, e, SW_MARK[k])) mark = (int)strlen(SW_MARK[k]);      /* one of an earlier round */
+        if (mark) { i += mark - 1; continue; }
+        if ((!SwAscii(w[i]) && !SwOneOf(w[i], "._-")) || ++n > 40) return 0;
+    }
+    return 1;
+}
+/* Whether a..e, a place or what stands behind its module's name, looks like one: a function ("DrawForker::GiveUp", "NtWaitForSingleObject", "std::pair<int, int>::swap"), a module's bare
+   name ("kyty_emulator"), "0x1234". Such names are the same on every PC that has the file, so they stay; what the sweep took out of them before (a folder, this PC's names) is gone already.
+   Words with a space between them are none, but for what C++ has. */
+static int SweepNameGood(const wchar_t *w, const unsigned char *m, int a, int e)
+{
+    static const char *const FRONT[] = { "unsigned", "signed", "class", "struct", "enum", "union", "const", "long", "short", "anonymous", "operator" };
+    int inside = 0;                                                      /* how many < and ( are open */
+    for (int i = a; i < e; ) {
+        const int s = i;
+        if (m[i]) { i++; continue; }
+        while (i < e && !m[i] && (SwAscii(w[i]) || w[i] == L'_')) i++;
+        if (i > s) {
+            int space = 0;
+            if (i - s > 120 || (SwDigit(w[s]) && !SweepWordGood(w + s, i - s))) return 0;
+            for (int k = 0; k < (int)(sizeof FRONT / sizeof FRONT[0]); k++) space |= (int)strlen(FRONT[k]) == i - s && SwStarts(w, s, i, FRONT[k]);
+            if (i - s == 8 && SwStarts(w, s, i, "operator")) while (i < e && !m[i] && SwOneOf(w[i], "=<>!+-*/%&|^~()[],")) i++;
+            if (i < e && w[i] == L' ' && !(i + 4 == e && SwStarts(w, i, e, " ..."))) { if (!space && !SwStarts(w, i, e, " const") && !SwStarts(w, i, e, " >") && !SwStarts(w, i, e, " *") && !SwStarts(w, i, e, " &")) return 0; i++; }
+        }
+        else if (w[i] == L':') { if (i + 1 >= e || w[i + 1] != L':') return 0; i += 2; }
+        else if (w[i] == L' ') {                                         /* " ...": AutoStuckLine cut the line behind this place */
+            if (i + 4 == e && SwStarts(w, i, e, " ...")) return 1;
+            if (i == a || !((w[i - 1] == L',' && inside > 0) || (SwOneOf(w[i - 1], ">)") && (SwStarts(w, i, e, " const") || SwStarts(w, i, e, " >"))))) return 0;
+            i++;
+        }
+        else if (SwOneOf(w[i], ".<>,~`'()*&[]-$")) { inside += SwOneOf(w[i], "<(") - SwOneOf(w[i], ">)"); i++; }
+        else return 0;
+    }
+    return 1;
+}
+static int SweepPlaceGood(const wchar_t *w, const unsigned char *m, int a, int e)
+{
+    const int k = SweepModuleTo(w, a, e);
+    return k == a ? SweepNameGood(w, m, a, e) : SweepModuleGood(w, m, a, k) && SweepNameGood(w, m, k + 1, e);
+}
+/* Whether the letter i of such a line (its places start at `stack`) stands in a good place. */
+static int SweepInPlace(const wchar_t *w, const unsigned char *m, int stack, int i, int to)
+{
+    for (int a = stack, e; a < to && a <= i; a = e + 3) { e = SweepPlaceTo(w, a, to); if (i < e) return SweepPlaceGood(w, m, a, e); }
+    return 0;
+}
+
 /* Whether a word of a log may be sent: a number, one of the engine's own words, or one of these with a number. */
 static int SweepWordGood(const wchar_t *w, int n)
 {
@@ -611,7 +691,7 @@ static int SweepSource(const wchar_t *w, const wchar_t *f, const unsigned char *
    than stayed, or four and more than a fifth of them (somebody's sentence), or it is memory in hex. */
 static int SweepLogLine(const wchar_t *w, const wchar_t *f, unsigned char *m, int from, int to, int source)
 {
-    int known = 0, unknown = 0, bytes = 0, last = -1, blank = 1, nid = -1;
+    int known = 0, unknown = 0, bytes = 0, last = -1, blank = 1, nid = -1, place = SweepStack(w, from, to), places = 0;
     for (int i = from, a = 0, n = 0; i < to; i++) {                      /* "J o h n": three letters and more, each on its own */
         const int one = SwWord(w[i]) && !SwDigit(w[i]) && (i == from || !SwWord(w[i - 1])) && (i + 1 >= to || !SwWord(w[i + 1])) && !m[i];
         if (one) { if (!n++) a = i; if (n >= 3) SweepMark(m, a, i + 1, SW_WORD); }
@@ -634,10 +714,17 @@ static int SweepLogLine(const wchar_t *w, const wchar_t *f, unsigned char *m, in
     for (int i = from; i < to; ) {
         blank &= w[i] == L' ';
         if (i == nid) { i += 11; continue; }
+        if (place && i >= place) {                                       /* a thread's line in "thread-stacks:": of each place the module's name and what stands behind it stay as they are, or go whole */
+            const int e = SweepPlaceTo(w, i, to), k = SweepModuleTo(w, i, e), module = k > i && SweepModuleGood(w, m, i, k), at = k > i ? k + 1 : i, name = at < e && SweepNameGood(w, m, at, e);
+            if (k > i && !module) for (int x = i; x < k; x++) if (!m[x]) m[x] = SW_WORD;
+            if (!name) for (int x = at; x < e; x++) if (!m[x]) m[x] = SW_WORD;
+            places += module || name; last = -1; place = e + 3; i = e;
+            continue;
+        }
         if (m[i]) { if (m[i] != SW_PATH && m[i] != SW_NOTHING && m[i] != SW_ADDR && m[i] != SW_VALUE && (i == from || m[i - 1] != m[i])) unknown++; last = -1; i++; continue; }
         if (!SwWord(w[i])) { if (w[i] > 126) m[i] = SW_WORD; i++; continue; }
         int e = i;
-        const int file = SweepFileName(w, f, i, to);
+        const int file = i > from && w[i - 1] == L'?' ? 0 : SweepFileName(w, f, i, to);      /* "M?ller.dll": a name with a letter that got lost (SweepModuleGood) */
         if (file) { for (e = i; e < file && !m[e]; e++) { } if (e == file) { known++; last = -1; i = file; continue; } }
         for (e = i; e < to && SwWord(w[e]) && !m[e]; e++) { }
         bytes = e - i == 2 && SwHex(w[i]) && SwHex(w[i + 1]) ? bytes + 1 : 0;
@@ -650,7 +737,7 @@ static int SweepLogLine(const wchar_t *w, const wchar_t *f, unsigned char *m, in
         }
         i = e;
     }
-    return source || blank || (known && known >= unknown && (unknown < 4 || unknown * 5 <= known));
+    return source || blank || places || (known && known >= unknown && (unknown < 4 || unknown * 5 <= known));
 }
 
 /* THE SWEEP of one text (UTF-8), in place. log: 0 = a text that the launcher put together, 1 = a part of the game's log, the count of
@@ -668,6 +755,7 @@ static int SweepLogLine(const wchar_t *w, const wchar_t *f, unsigned char *m, in
                                              only where a name stands (SweepPlace)
      in a log: the text in lines that quote one from outside (SWEEP_OUTSIDE: the game's messages, names of sound devices and controllers)
      in a log: every word that is not in the engine's source code (LOG_WORDS)            <...>
+                                             but the places in a thread's line of "thread-stacks:" stay (SweepPlaceGood)
      in a log: single letters in a row ("J o h n")                               <...>
      in a log: a line with more such words than others, somebody's sentence, memory in hex   the whole line goes, but never one that
                                              ends with a place in the engine's source
@@ -683,7 +771,7 @@ static int SweepOnce(const Buf *in, Buf *o, const SweepNames *names, int log)   
         for (to = from; to < len && w[to] != L'\n'; to++) { }
         SweepPaths(w, f, m, from, to, log);
         SweepRegisters(w, f, m, from, to);
-        SweepIds(w, f, m, from, to, names, log ? SweepSource(w, f, m, from, to) : 0);
+        SweepIds(w, f, m, from, to, names, log ? SweepSource(w, f, m, from, to) : 0, log ? SweepStack(w, from, to) : 0);
     }
     for (int i = 0; i < names->n; i++) SweepFind(w, f, m, len, &names->a[i]);
     for (int from = 0, to; from < len; from = to + 1) {
@@ -777,11 +865,92 @@ static void AutoInstall(wchar_t id[17], int make)
     }
 }
 
+/* What the engine says when it gives up on its draw workers, and when no new frame comes: one line, and behind it the block "thread-stacks:" with the places where its graphics
+   threads stand (drawForker.cpp, threadSampler.cpp). They stand in the middle of the log, which the fields 5 and 6 do not have. So field 4 gets them:
+     in front of everything    the first loss of the workers, then a freeze that the game did not come out of: also a report that Google's form made smaller has the start of the field
+     behind the long frames    a freeze that ended: a loading screen makes one, too
+   A block has at most STUCKBLOCK letters, a freeze's beside the workers' STUCKSECOND: the workers' own threads first (a freeze: Thread_Gpu first; the workers' block does not have it,
+   because Thread_Gpu writes that one itself), then the others as they come; each line ends behind a whole place. */
+typedef struct { const char *l, *block; int n, open; } AutoStuck;        /* the line, and the first line of its block, NULL = it has none (the engine writes four in a game). open: the block may still come */
+typedef struct { AutoStuck lost, freeze; const char *on, *end; int onN; } AutoStucks;      /* on: the newest "the game goes on"; end: behind the last finished line */
+enum { STUCKLINE = 400, STUCKBLOCK = 1500, STUCKSECOND = 750, STUCKWORKER = 700, STUCKOTHER = 400, STUCKTHREADS = 64, STUCKFIELD = 7000 };
+static int AutoTrim(const char *l, int n) { while (n && isspace((unsigned char)l[n - 1])) n--; return n; }
+static int AutoStuckShort(const char *l, int n) { if (n <= STUCKLINE) return n; for (n = STUCKLINE; n > 0 && l[n] != ' '; n--) { } return n ? n : STUCKLINE; }      /* (the engine's own are shorter) */
+static void AutoStuckFind(const char *log, size_t size, AutoStucks *s)
+{
+    static const char STOOD[] = "freeze: no new frame", ON[] = "freeze: the game goes on", *const BLOCK[2] = { "thread-stacks: the second drawing thread is stuck", "thread-stacks: no new frame" };
+    const char *end = log + size; int n; AutoStuck *const who[2] = { &s->lost, &s->freeze };
+    ZeroMemory(s, sizeof *s);
+    while (end > log && end[-1] != '\n') end--;                          /* a last line without its line break is not finished */
+    s->end = end;
+    for (const char *l = log, *next; l < end; l = next) {
+        next = LogNextLine(l, end, &n);
+        if (*l != 'f' && *l != 't' && *l != '[') continue;
+        n = AutoTrim(l, n);
+        if (LogStarts(l, n, LOST_LINE)) { s->lost.open = !s->lost.l; if (!s->lost.l) { s->lost.l = l; s->lost.n = n; } }      /* only the first; a block behind the second is that one's */
+        else if (LogStarts(l, n, STOOD)) { ZeroMemory(&s->freeze, sizeof s->freeze); s->freeze.l = l; s->freeze.n = n; s->freeze.open = 1; }
+        else if (LogStarts(l, n, ON)) { s->on = l; s->onN = AutoStuckShort(l, n); }
+        else if (LogStarts(l, n, "[... ")) s->lost.open = s->freeze.open = 0;      /* ReadTrimmed left the middle of the log out */
+        else for (int i = 0; i < 2; i++) if (who[i]->open && n == (int)strlen(BLOCK[i]) && LogStarts(l, n, BLOCK[i])) { who[i]->block = l; who[i]->open = 0; }
+    }
+}
+static int AutoStuckThread(const char *l, int n)                         /* a thread's line of such a block: "  Name: ...". Returns its rank, 0 = another line */
+{
+    static const char *const FIRST[] = { "  Thread_ForkWorker:", "  Thread_ForkWorker2:", "  Thread_Gpu:" }; enum { RANKS = 3 };
+    int e = 2;
+    if (n < 4 || l[0] != ' ' || l[1] != ' ') return 0;
+    while (e < n && (isalnum((unsigned char)l[e]) || l[e] == '_')) e++;
+    if (e == 2 || e >= n || l[e] != ':' || (e + 1 < n && l[e + 1] != ' ')) return 0;
+    for (int i = 0; i < RANKS; i++) if (LogStarts(l, n, FIRST[i])) return i + 1;
+    return RANKS + 1;
+}
+/* One line, at most `most` letters: all of it, or whole places and " ...". Returns how many letters it took, 0 = not even one place has room. */
+static int AutoStuckLine(Buf *f, const char *l, int n, int most)
+{
+    int k = n;
+    if (n + 1 > most) for (k = most - 5; k > 0 && memcmp(l + k, " < ", 3); k--) { }
+    if (k <= 0) return 0;
+    BufAdd(f, l, (size_t)k); if (k < n) { BufAdd(f, " ...", 4); k += 4; }
+    BufAdd(f, "\n", 1);
+    return k + 1;
+}
+static void AutoStuckText(Buf *f, const AutoStuck *s, const char *end, int freeze, int left)      /* left: the letters for the block */
+{
+    static const signed char ORDER[2][4] = { { 1, 2, 3, 4 }, { 3, 1, 2, 4 } };
+    const char *l = s->l, *line[STUCKTHREADS]; int len[STUCKTHREADS], rank[STUCKTHREADS], count = 0, gone = 0, n = AutoStuckShort(l, s->n); char t[80];
+    BufAdd(f, l, (size_t)n); BufAdd(f, "\n", 1);
+    if (!s->block) return;
+    l = LogNextLine(s->block, end, &n); n = AutoTrim(s->block, n);
+    BufAdd(f, s->block, (size_t)n); BufAdd(f, "\n", 1); left -= n + 1 + 45;      /* 45: the last line */
+    for (const char *next; l < end; l = next) {
+        next = LogNextLine(l, end, &n); n = AutoTrim(l, n); const int is = AutoStuckThread(l, n);
+        if (!is) break;
+        if (count == STUCKTHREADS) { gone++; continue; }                 /* (the engine has 12) */
+        line[count] = l; len[count] = n; rank[count++] = is;
+    }
+    for (int r = 0; r < 4; r++) for (int i = 0; i < count; i++) if (rank[i] == ORDER[freeze][r]) {
+        const int most = !freeze && r < 2 ? STUCKWORKER : STUCKOTHER, took = AutoStuckLine(f, line[i], len[i], most < left ? most : left);
+        left -= took; gone += !took;
+    }
+    if (gone) { sprintf(t, "launcher: no room here for %d more threads\n", gone); BufAdd(f, t, strlen(t)); }
+}
+/* front: what stands in front of the measuring lines, else what stands behind the long frames. */
+static void AutoStuckAdd(Buf *f, const AutoStucks *s, int front)
+{
+    const size_t was = f->n; const int over = s->on && (!s->freeze.l || s->on > s->freeze.l);
+    if (!front && over) BufAdd(f, "\n\n", 2);
+    if (front && s->lost.l) AutoStuckText(f, &s->lost, s->end, 0, STUCKBLOCK);
+    if (front && !over && s->on && s->freeze.l) { BufAdd(f, s->on, (size_t)s->onN); BufAdd(f, "\n", 1); }      /* of an earlier one: in the order of the log */
+    if (front == !over && s->freeze.l) AutoStuckText(f, &s->freeze, s->end, 1, s->lost.block ? STUCKSECOND : STUCKBLOCK);
+    if (!front && over) BufAdd(f, s->on, (size_t)s->onN);
+    if (front && f->n > was) BufAdd(f, "\n", 1);
+}
+
 /* Two more windows of the draw workers' lines (MeasureForks), last in field 4: they are the first that give way. The room is that of a game without a
    crash, so that the sizes of the two kinds of report are the same thing to think about. m: MeasureFind has filled it, or found nothing. */
-static void AutoForks(Buf *f, const Measure *m, char *lines)
+static void AutoForks(Buf *f, const Measure *m, char *lines, int stuck)      /* stuck: the field has AutoStuckAdd's lines. They take the room of these windows, so that the report stays as large as it was */
 {
-    const int room = AUTO_MOST[0][3] - (int)f->n - 2;
+    const int room = (stuck ? STUCKFIELD : AUTO_MOST[0][3]) - (int)f->n - 2;
     if (!m || !lines || room <= 0 || !MeasureForks(m, room, lines)) return;
     BufAdd(f, "\n\n", 2); BufAdd(f, lines, strlen(lines));
 }
@@ -795,7 +964,8 @@ static void AutoFill(AutoReport *r, const AutoJob *j, const Buf *log)
     ReportGame(&j->cfg, game);
     if (j->ran >= 0) { _snwprintf(ran, 32, L"%.0f s", j->ran); ran[31] = 0; }
     if (j->s.exitKnown) { _snwprintf(code, 32, L"0x%08lX", j->s.exitCode); code[31] = 0; }
-    BufF(&r->f[0], L"format=%d | launcher=%s | game=%s | ran=%s | exit=%s | install=%s | language=%s | %s | skipped=%lu", AUTOFORMAT, g_ownVer, game, ran, code, j->id, j->lang, j->tries[0] ? j->tries : L"try=none | try-n=0 | try-mt=?", j->skipped);
+    BufF(&r->f[0], L"format=%d | launcher=%s | game=%s | ran=%s | exit=%s | install=%s | language=%s | %s%s | skipped=%lu", AUTOFORMAT, g_ownVer, game, ran, code, j->id, j->lang, j->tries[0] ? j->tries : L"try=none | try-n=0 | try-mt=?",
+         WorkersLost(p, log->n) ? L" | mt-lost=1" : L"", j->skipped);    /* mt-lost: only then */
 
     ReportPc(&r->f[1], j->v, &j->cfg, cpu, winv, gpu);
 
@@ -807,12 +977,14 @@ static void AutoFill(AutoReport *r, const AutoJob *j, const Buf *log)
     UiLangReport(0);
 
     static const char NOLINES[] = "(no measuring lines in this log)";
-    Measure *m = (Measure *)malloc(sizeof *m); char *lines = (char *)malloc(MTEXT);
+    Measure *m = (Measure *)malloc(sizeof *m); char *lines = (char *)malloc(MTEXT); AutoStucks stuck;
+    AutoStuckFind(p, log->n, &stuck); AutoStuckAdd(&r->f[3], &stuck, 1);
     if (m && lines && MeasureFind(p, log->n, m)) BufAdd(&r->f[3], lines, (size_t)MeasureText(m, NML, 1, lines));
     else BufAdd(&r->f[3], NOLINES, sizeof NOLINES - 1);
     char hitch[NHITCH][HITCHLINE + 1]; int counted[2]; n = LaunchWorstHitches(p, hitch, counted);
     if (HitchText(hitch, n, counted, w, 800)) BufF(&r->f[3], L"\n\n%s", w);
-    AutoForks(&r->f[3], m, lines);
+    AutoStuckAdd(&r->f[3], &stuck, 0);
+    AutoForks(&r->f[3], m, lines, stuck.lost.l || stuck.freeze.l);
     free(m); free(lines);
 
     size_t k = log->n < 200000 ? log->n : 200000;                        /* more than enough for AUTOMAX letters; a line that is cut here goes */

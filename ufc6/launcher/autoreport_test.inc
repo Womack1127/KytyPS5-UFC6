@@ -9,6 +9,9 @@
    9256 the body's letters                               9257 sending: consent, one try, how many a day, the copy, a release, no form
    9258 not the same in another language                 9259 --send-test                          9260 names that are ordinary words, and short ones
    9261 the whole way with this PC's real names: something is in what reaches the sending step, or the check behind the sweep does not stop it
+   9310 the lines about lost draw workers and about a freeze are not in field 4 as they should be, or not where they survive a smaller report
+   9311 the sweep: a place in "thread-stacks:" does not come through, or something of this PC does
+   9312 the first field's "mt-lost=1"        9315 the size of such a report
    9292 a post after the player said no                  9293 an answer that was stored halfway reads as a yes
    9294 an answer that Windows did not store does not count in this run
    9262 the call to Google is not what it has to be: HTTPS, certificates checked, no redirect, time limits, handles closed */
@@ -58,6 +61,7 @@ static const char *const AT_ENGINE[] = {      /* the engine's own lines, from re
     "  #3  0x00007ffb1a2b3c4d nvoglv64.dll+0x12ab3f",
     "rax=0000000000000001 rbx=ffffffffffffffea rcx=0000000000000246 rdx=000000000000ffff", "r8 =0000000000000000 r9 =ffffffffffffffff r10=0000000000000000 r11=0000000000000012",
     "what(): vector subscript out of range", "what(): resource deadlock would occur: resource deadlock would occur", "what(): bad allocation", "what(): string too long", "what(): bad function call",
+    "  Thread_ForkWorker: win32u!NtUserGetMessage < kyty_emulator < nvoglv64.dll+0x12ab3f < ?+0x907ee52e9 < Libs::Graphics::DrawForker::GiveUp", "  UploadHelper: std::pair<int, int>::swap < ntdll!RtlUserThreadStart",
     "Closed by the player" };
 enum { ATENGINE = sizeof AT_ENGINE / sizeof AT_ENGINE[0] };
 
@@ -141,7 +145,7 @@ static const char *const AT_PLANTS[] = {
     "connect 203.0.113.77:3074", "peer 203.0.113.77", "lobby host=203.0.113.77 port=7777", "address fe80::1ff:fe23:4567:890a%12", "2001:db8:85a3::8a2e:370:7334 joined", "nic 00:9A:2B:3C:4D:5E up", "nic 00-9A-2B-3C-4D-5E", "nic 009A2B3C4D5E", "009a.2b3c.4d5e",
     "disk S6Z2NF0W512345X", "drive WD-WXA1A32E0K5F", "board 210789654321098", "Serial Number: 77123", "serial=77123", "machine id 77123", "device {9F3C2B1A-77AA-4bbb-8ccc-1234567890AB}", "id 9f3c2b1a77aa4bbb8ccc1234567890ab",
     "account S-1-5-21-1004336348-1177238915-682003330-1001", " rax 0000000140923f40: 42 6f 72 69 73 6c 61 76 00 00 00 00 4d 61 72 69", "rax=766c617369726f42 rbx=0000000000000001", "rcx=6e686f6a5c737265 rdx=bdd0b0d0b2d098d0", "r8 =72656c6cbcc34d00 r9 =00000031236d694b", "rax=0000000000626f42", "fill-write-exact: cs=6e686f6a5c737265 groups=16x1x1", " 766c617369726f42 0000000000000001 0000000000000002 0000000000000003",
-    "https://example.com/u/Borislav?token=qwertz", "see http://203.0.113.77/x", "KYTY_SECRET=hunterqq22", "token hunterqq22", "SL: loaded C:\\ProgramData\\NVIDIA\\Borislav\\sl.dll",
+    "https://example.com/u/Borislav?token=qwertz", "see http://203.0.113.77/x", "  Thread_Gpu: C:\\Games of Borislav\\Sperling\\a b.dll+0x12 < D:\\Borislav\\Sperling < main", "  Thread_Gpu: ntdll!a < player Borislav < Borislav Kovac < main < 203.0.113.77", "KYTY_SECRET=hunterqq22", "token hunterqq22", "SL: loaded C:\\ProgramData\\NVIDIA\\Borislav\\sl.dll",
     "[Vulkan][Error] #1 loader: Borislav's layer", "cost map: Borislavs Karte.csv", "\x1b[91mBoris\x1b[0mlav went", "Boris\xE2\x80\x8Blav went" };
 static const wchar_t *const AT_GONE[] = { L"borislav", L"boris", L"example.co", L"203.0.113", L"fe80", L"2001:db8", L"9a:2b", L"9a-2b", L"9a2b3c", L"9a.2b", L"s6z2", L"wxa1", L"210789654321098", L"77123", L"9f3c2b1a", L"1004336348",
     L"42 6f 72", L"766c6173", L"6e686f6a", L"bdd0b0d0", L"72656c6c", L"236d694b", L"626f42", L"hunterqq", L"programdata", L"qwertz", L"karte", L"\\", L"://", L"@example", L"sperling" };
@@ -791,11 +795,223 @@ static int AtLanguages(const wchar_t *root, const wchar_t *logPath)
     return bad;
 }
 
+/* The draw workers that did not come back, and a game that stood still. All of it is made up. */
+#define ST_LOST "fork-draws: the second drawing thread does not come back (stopping for: image lookup; its last wait: game memory (a page fault)). The game goes on without it: Multi-thread rendering is off until the next start.\n"
+#define ST_LOST2 "fork-draws: the second drawing thread does not come back (stopping for: -; its last wait: none). The game goes on without it: Multi-thread rendering is off until the next start.\n"
+#define ST_HEAD "thread-stacks: the second drawing thread is stuck\n"
+#define ST_STOOD(n) "freeze: no new frame for " n " s (a long loading screen does that, too)\n"
+#define ST_FHEAD "thread-stacks: no new frame\n"
+#define ST_ON(n) "freeze: the game goes on after about " n " s\n"
+#define ST_WIN "  Thread_Window: win32u!NtUserGetMessage < kyty_emulator < ntdll!RtlUserThreadStart\n"
+#define ST_GPU "  Thread_Gpu: ntdll!NtWaitForAlertByThreadId < KERNELBASE!SleepConditionVariableSRW < kyty_emulator < kyty_emulator\n"
+#define ST_FORK "  Thread_ForkWorker: ntdll!NtDelayExecution < nvoglv64.dll+0x12ab3f < kyty_emulator < ?+0x907ee52e9\n"
+#define ST_FORK2 "  Thread_ForkWorker2: ntdll!NtWaitForAlertByThreadId < kyty_emulator\n"
+#define ST_SUBMIT "  GpuQueueSubmit: ntdll!NtWaitForSingleObject\n"
+static int StLines(const char *is, const char *log, int all)             /* every line stands in the log, whole or up to a place in it, and (all) none of them more often than there */
+{
+    for (const char *l = is, *e; *l; l = e + 1) {
+        e = strchr(l, '\n'); if (!e) return 0;
+        int n = (int)(e - l), cut = 0, in = 0, twice = 0; char x[2100];
+        if (!n || !strncmp(l, "launcher: ", 10)) continue;
+        if (n > 2000) return 0;
+        if (n > 4 && !memcmp(e - 4, " ...", 4)) { cut = 1; n -= 4; }
+        memcpy(x, l, (size_t)n); strcpy(x + n, cut ? " < " : "");
+        for (const char *p = log; (p = strstr(p, x)) != NULL; p++) in += (p == log || p[-1] == '\n') && (cut || p[n] == '\n' || p[n] == '\r');
+        for (const char *p = is; (p = strstr(p, x)) != NULL; p++) twice += (p == is || p[-1] == '\n') && (cut || p[n] == '\n');
+        if (!in || (all && twice > in)) { if (g_atDump) printf("line %.*s: %d in the log, %d here\n", n, l, in, twice); return 0; }
+    }
+    return 1;
+}
+static int StIs(const char *log, size_t size, const char *front, const char *behind)
+{
+    Buf f = { 0 }; AutoStucks s; int bad = 0;
+    AutoStuckFind(log, size, &s);
+    AutoStuckAdd(&f, &s, 1); bad |= strcmp(f.p ? f.p : "", front) != 0;
+    if (bad && g_atDump) printf("front:\n%s\nwant:\n%s\n", f.p ? f.p : "", front);
+    f.n = 0; if (f.p) f.p[0] = 0;
+    AutoStuckAdd(&f, &s, 0); if (strcmp(f.p ? f.p : "", behind)) { bad = 1; if (g_atDump) printf("behind:\n%s\nwant:\n%s\n", f.p ? f.p : "", behind); }
+    free(f.p);
+    return !bad;
+}
+static int StPicks(void)
+{
+    static const struct { const char *log, *front, *behind; } PICK[] = {
+        { "", "", "" }, { "x\n", "", "" }, { ST_WIN ST_HEAD ST_WIN, "", "" },
+        { "a\n" ST_LOST "fork-draws: forks=1\n" ST_HEAD ST_WIN ST_GPU ST_SUBMIT ST_FORK ST_FORK2 "b\n" ST_GPU, ST_LOST ST_HEAD ST_FORK ST_FORK2 ST_GPU ST_WIN ST_SUBMIT "\n", "" },      /* the workers first */
+        { ST_LOST "b\n", ST_LOST "\n", "" },                             /* the engine has written its four blocks already */
+        { ST_LOST ST_HEAD, ST_LOST ST_HEAD "\n", "" }, { ST_LOST ST_HEAD "  Thread_Gpu:\n", ST_LOST ST_HEAD "  Thread_Gpu:\n\n", "" },      /* no threads; a thread without a place */
+        { ST_LOST ST_HEAD ST_FORK "  Thread_Gpu: ntdll!NtWaitFor", ST_LOST ST_HEAD ST_FORK "\n", "" }, { ST_LOST "thread-stacks: the second draw", ST_LOST "\n", "" }, { "fork-draws: the second drawing thread does not come back (stopp", "", "" },      /* the log ends there */
+        { ST_LOST ST_HEAD ST_FORK "  #3  0x1 a.dll\n" ST_GPU, ST_LOST ST_HEAD ST_FORK "\n", "" }, { ST_LOST ST_HEAD ST_FORK "  two words: x\n" ST_GPU, ST_LOST ST_HEAD ST_FORK "\n", "" },
+        { ST_LOST ST_HEAD ST_FORK ST_LOST2 ST_HEAD ST_FORK2, ST_LOST ST_HEAD ST_FORK "\n", "" }, { ST_LOST ST_LOST2 ST_HEAD ST_FORK2, ST_LOST "\n", "" },      /* only the first loss, and never the block of the second */
+        { ST_LOST "\n[... 5 MB cut from the middle of this log ...]\n" ST_HEAD ST_FORK2, ST_LOST "\n", "" },
+        { "thread-stacks: the second drawing thread is stuck again\n" ST_LOST "thread-stacks: something else\n" ST_FORK, ST_LOST "\n", "" },
+        { "fork-draws: the worker does not come back (window open, stopping for: submit)\n" ST_HEAD ST_FORK, "", "" },
+        { ST_STOOD("12") ST_FHEAD ST_WIN ST_FORK2 ST_GPU ST_FORK, ST_STOOD("12") ST_FHEAD ST_GPU ST_FORK ST_FORK2 ST_WIN "\n", "" },                                                             /* the game never went on */
+        { ST_STOOD("12") ST_FHEAD ST_WIN ST_ON("20") "x\n", "", "\n\n" ST_STOOD("12") ST_FHEAD ST_WIN "freeze: the game goes on after about 20 s" },          /* it did */
+        { ST_STOOD("12") ST_FHEAD ST_WIN ST_ON("20") ST_STOOD("14") ST_FHEAD ST_GPU, ST_ON("20") ST_STOOD("14") ST_FHEAD ST_GPU "\n", "" },                    /* the newest, in the order of the log */
+        { ST_STOOD("12") ST_FHEAD ST_WIN ST_ON("20") ST_STOOD("14") ST_ON("16"), "", "\n\n" ST_STOOD("14") "freeze: the game goes on after about 16 s" },      /* the fifth has no block: none of another one */
+        { "[... 5 MB cut from the middle of this log ...]\n" ST_ON("20"), "", "\n\nfreeze: the game goes on after about 20 s" },
+        { ST_LOST ST_STOOD("12") ST_HEAD ST_FORK ST_FHEAD ST_GPU ST_ON("20"), ST_LOST ST_HEAD ST_FORK "\n", "\n\n" ST_STOOD("12") ST_FHEAD ST_GPU "freeze: the game goes on after about 20 s" },      /* one into the other */
+        { ST_LOST ST_HEAD ST_FORK ST_STOOD("12") ST_FHEAD ST_GPU, ST_LOST ST_HEAD ST_FORK ST_STOOD("12") ST_FHEAD ST_GPU "\n", "" } };
+    static char lg[90000]; int k;
+    for (int i = 0; i < (int)(sizeof PICK / sizeof PICK[0]); i++) {
+        if (!StIs(PICK[i].log, strlen(PICK[i].log), PICK[i].front, PICK[i].behind)) { if (g_atDump) printf("pick %d\n", i); return 9310; }
+        k = 0; for (const char *p = PICK[i].log; *p; p++) { if (*p == '\n') lg[k++] = '\r'; lg[k++] = *p; }      /* the same with Windows' line ends */
+        if (!StIs(lg, (size_t)k, PICK[i].front, PICK[i].behind)) return 9310;
+    }
+    /* cut off at every letter: only whole lines of it, none twice */
+    static const char ALL[] = "x\n" ST_LOST "y\n" ST_HEAD ST_WIN ST_GPU ST_FORK ST_FORK2 ST_STOOD("12") ST_FHEAD ST_GPU ST_SUBMIT ST_ON("20") ST_STOOD("14") ST_FHEAD ST_FORK2 "z\n" ST_ON("16");
+    for (int size = 0; size <= (int)sizeof ALL - 1; size++) {
+        Buf f = { 0 }; AutoStucks s; char *cut = (char *)malloc((size_t)size + 1);      /* (as long as it is: a look behind it is one too many) */
+        if (!cut) return 9310;
+        memcpy(cut, ALL, (size_t)size); cut[size] = 0; AutoStuckFind(cut, (size_t)size, &s);
+        BufAdd(&f, "", 0); AutoStuckAdd(&f, &s, 1); AutoStuckAdd(&f, &s, 0); BufAdd(&f, "\n", 1);
+        const int good = StLines(f.p, cut, 1);
+        free(f.p); free(cut);
+        if (!good) return 9310;
+    }
+    /* long blocks: at most STUCKBLOCK letters behind the line, whole places, every thread is there or counted, and the workers have their places first */
+    for (int threads = 1; threads < 80; threads += 7) for (int size = 5; size < 700; size += size < 60 ? 11 : 160) if (threads * size < 5000) {
+        Buf f = { 0 }; AutoStucks s; int lines = 0, more = 0;
+        k = sprintf(lg, ST_LOST ST_HEAD);
+        for (int t = 0; t < threads; t++) {
+            k += sprintf(lg + k, t == threads - 1 ? "  Thread_ForkWorker:" : t == threads / 2 ? "  Thread_Gpu:" : "  UploadHelper%d:", t);
+            for (int p = 0; p < 14 && k < 80000; p++) { k += sprintf(lg + k, "%sf%d_%d_", p ? " < " : " ", t, p); for (int c = 0; c < size; c++) lg[k++] = (char)('a' + c % 26); }
+            k += sprintf(lg + k, "\n");
+        }
+        AutoStuckFind(lg, (size_t)k, &s); AutoStuckAdd(&f, &s, 1);
+        const char *b = f.p ? strstr(f.p, ST_HEAD) : NULL, *m = b ? strstr(b, "launcher: no room here for ") : NULL;
+        for (const char *p = b; p && (p = strstr(p, "\n  ")) != NULL; p++) lines++;
+        if (m) more = atoi(m + 27);
+        if (!b || strlen(b) > STUCKBLOCK + 1 || !StLines(f.p, lg, 1) || lines + more != threads || (threads < STUCKTHREADS && size < 600 && strncmp(b + sizeof ST_HEAD - 1, "  Thread_ForkWorker: f", 22)) ||
+            (threads > 1 && threads < STUCKTHREADS && size < 40 && !strstr(b, "\n  Thread_Gpu: f"))) { if (g_atDump) printf("%d threads of %d: %d lines, %d more, %d letters\n%s\n", threads, size, lines, more, b ? (int)strlen(b) : -1, f.p); free(f.p); return 9310; }
+        free(f.p);
+    }
+    {   Buf f = { 0 }; AutoStucks s; k = sprintf(lg, "fork-draws: the second drawing thread does not come back"); for (int i = 0; i < 5000; i++) k += sprintf(lg + k, " word%d", i % 10); k += sprintf(lg + k, "\n");      /* a line that is none of the engine's */
+        AutoStuckFind(lg, (size_t)k, &s); AutoStuckAdd(&f, &s, 1); const int good = f.n > 300 && f.n <= STUCKLINE + 2; free(f.p); if (!good) return 9310;
+        Buf o = { 0 }; memcpy(lg, "freeze: the game goes on ", 25); AutoStuckFind(lg, (size_t)k, &s); AutoStuckAdd(&o, &s, 0); const int cut = o.n > 300 && o.n <= STUCKLINE + 2 && o.p[o.n - 6] == ' '; free(o.p); if (!cut) return 9310; }
+    /* a freeze beside a loss that has no block has all the room of one, beside one that has a block STUCKSECOND */
+    for (int block = 0; block < 2; block++) {
+        Buf f = { 0 }; AutoStucks s;
+        k = sprintf(lg, "%s%s%s%s", ST_LOST, block ? ST_HEAD : "", ST_STOOD("12"), ST_FHEAD);
+        for (int t = 0; t < 12; t++) { k += sprintf(lg + k, "  UploadHelper%d:", t); for (int p = 0; p < 9; p++) k += sprintf(lg + k, "%s%s", p ? " < " : " ", "ntdll!NtWaitForSingleObject"); k += sprintf(lg + k, "\n"); }
+        AutoStuckFind(lg, (size_t)k, &s); AutoStuckAdd(&f, &s, 1);
+        const char *b = f.p ? strstr(f.p, ST_FHEAD) : NULL; const int n = b ? (int)strlen(b) : 0; free(f.p);
+        if (block ? n > STUCKSECOND + 1 || n < STUCKSECOND - 200 : n > STUCKBLOCK + 1 || n < STUCKBLOCK - 200) return 9310;
+    }
+    return 0;
+}
+static int StSweep(void)
+{
+    static const char *const SAME[] = {                                  /* every shape that the engine prints: not a letter goes */
+        ST_LOST, ST_LOST2, ST_HEAD, ST_FHEAD, ST_STOOD("12"), ST_ON("20"), ST_WIN, ST_GPU, ST_FORK, ST_FORK2, ST_SUBMIT, "launcher: no room here for 5 more threads",
+        "  Thread_Gpu:", "  Thread_Render: vulkan-1.dll+0x1234 < amdvlk64.dll+0x9abcdef < VCRUNTIME140.dll+0x12b0 < MSVCP140_ATOMIC_WAIT.dll+0x10 < XINPUT1_4.dll+0x1 < kyty_emulator.exe+0x92a084",
+        "  Thread_ForkWorker: Libs::Graphics::DrawForker::GiveUp < Libs::Graphics::DrawForker::RunWorker::<lambda_1>::operator() < std::thread::_Invoke<std::tuple<unsigned int, class Foo *>, 0> < `anonymous namespace'::SerializeQueue < (anonymous namespace)::Drain",
+        "  DrawSpeculator: std::pair<int, int>::operator= < Foo::operator bool < Foo::Bar(int) const < operator new < a::~a < vkQueueSubmit < DrvPresentBuffers ...",
+        "  UploadAssist: win32u!NtGdiDdDDISubmitCommand", "  Thread_Gpu: std::map<int, std::pair<int, Foo> >::find < v<int> const < f(int) const < std::vector<A, B<C> > const", "  UploadHelper: ucrtbase!thread_start < KERNEL32!BaseThreadInitThunk < ntdll!RtlUserThreadStart", "  GpuPriorityOps: MSVCP140!_Cnd_wait",
+        "  Thread_Gpu: ab_1-2.x.dll+0x4 < 3DVision64.dll!x < A_very_long_name_of_a_file_that_has.dll!x < Foo::operator!= < Foo::operator! < ntdll!NtWaitForSingleObject ..." };
+    static const char *const WANT[][2] = {                               /* and what is this PC's, or none of the engine's */
+        { "  Thread_Gpu: C:\\Program Files\\Bob's games\\UFC 6\\kyty_emulator.exe+0x92a084 < C:\\Windows\\System32\\DriverStore\\nv a\\nvoglv64.dll+0x12ab3f < ntdll!NtWaitForSingleObject",
+          "  Thread_Gpu: <path>kyty_emulator.exe+0x92a084 < <path>nvoglv64.dll+0x12ab3f < ntdll!NtWaitForSingleObject" },
+        { "  Thread_Gpu: ntdll.dll+0x9d4 < D:\\Bob Q\\x.y\\mine.dll!DoIt < E:/a b/kyty_emulator < \\\\server\\Bob\\z.dll+0x1 < main", "  Thread_Gpu: ntdll.dll+0x9d4 < <path>mine.dll!DoIt < <path> < <path>z.dll+0x1 < main" },
+        { "  Thread_Gpu: Zoltan Qvistgaard < DESKTOP-4F2A9B1!Main < x::zoltanFoo < xXKillerqXx.dll+0x5 < main", "  Thread_Gpu: <user> < <id>!Main < x::<user> < <player>.dll+0x5 < main" },
+        { "  Thread_Gpu: ntdll!a < Bob\\Q.dll+0x1 < x::y < main\\", "<path>" }, { "  Thread_Gpu: ntdll!a < Bob/Q < Kim\\Q.dll+0x1 < x::y", "<path>Q.dll+0x1 < x::y" },      /* a folder without its front: nobody knows where it begins */
+        { "  Thread_Gpu: Borislav said hello to me < main", "  Thread_Gpu: <...> < main" }, { "  Thread_Gpu: name: Borislav < main", "  Thread_Gpu: <...> < main" },
+        /* a module's name is a file's on this PC: in the PC's own code page (what is no UTF-8 arrives as "?"), in UTF-8, with blanks, too long */
+        { "  Thread_Gpu: Jos\xE9M\xFCller.asi+0x1 < M\xFCllerOverlay!Main < M\xFCller.dll+0x2 < \xCE\xF1\xE8\xEF.dll+0x3 < Jos?!x < ?!x < a?+0x5 < ?+0x5", "  Thread_Gpu: <...>+0x1 < <...>!Main < <...>+0x2 < <...>+0x3 < <...>!x < ?!x < <...>+0x5 < ?+0x5" },
+        { "  Thread_Gpu: \xD0\x9E\xD1\x81\xD0\xB8\xD0\xBF.dll+0x1 < \xEA\xB9\x80\xEC\xB2\xA0\xEC\x88\x98!Main < \xE5\xB1\xB1\xE7\x94\xB0.dll!x < Osip\xC3\xA9.dll+0x2 < \xC5\x9E\x61kir!x < main", "  Thread_Gpu: <...>+0x1 < <...>!Main < <...>!x < <...>+0x2 < <...>!x < main" },
+        { "  Thread_Gpu: Two Words.dll+0x3 < Kovac's.dll!x < Osip Kovac Overlay!Main < a(b).dll+0x4 < main", "  Thread_Gpu: <...>+0x3 < <...>!x < <...>!Main < <...>+0x4 < main" },
+        { "  Thread_Gpu: A_very_long_name_of_a_file_that_has_1.dll!x < Osip?Kovac < \xCE\xF1\xE8\xEF < main", "  Thread_Gpu: <...>!x < <...> < <...> < main" },
+        { "  Thread_Gpu: Zoltan?.dll+0x1 < zoltanq_hook.dll!x < C:\\Zoltan\\Zoltan Q.dll+0x2 < main", "  Thread_Gpu: <user><...>+0x1 < <user>_hook.dll!x < <path>+0x2 < main" },
+        { "  Thread_Gpu: 1987Kovac12 < x!key=Kovac;b < 0171Kovac < x!1987Kovac < a.dll+0xKovac < a.dll+0x6c617369726f42 < main", "  Thread_Gpu: <...> < x!<...> < <...> < x!<...> < a.dll+<...> < a.dll+<id> < main" },      /* no names of functions */
+        { "main M\xFCller.dll+0x2 and Osip\xE9.dll", "main M?<...>.dll+0x2 and <...>?.dll" },      /* the same file in another line */
+        { "  Thread_Gpu: serial 77123 < main", "" }, { "  Thread_Gpu: 01715551234567 < 203.0.113.77 < a@b.de < main", "  Thread_Gpu: <id> < <address> < <mail> < main" },
+        { "  Thread_Gpu: main, Borislav < x::y, Kovac < f() Zorb < v<int> Mumu < main", "  Thread_Gpu: <...> < <...> < <...> < <...> < main" },      /* a comma and a bracket outside of C++'s own */
+        { "  player: Kovac < Zorb < main", "  player: <...> < main" }, { "  Gpu: Kovac < Zorb < main < main", "  Gpu: <...> < main < main" },      /* no thread of the engine's */
+        { "  Borislav: Kovac < Zorb < main", "" }, { "Thread_Gpu: Borislav < Zorb < main", "Thread_Gpu: <...> < main" }, { "  Gpu: Borislav Kovac < Zorb Mumu", "" },
+        { "  Thread_Gpu: ntdll!Nt\xC3\x84hm < main", "  Thread_Gpu: ntdll!<...> < main" } };
+    SweepNames s = { 0 }, none = { 0 }; int bad = 0;
+    AtNames(&s, &AT_WHO[0]);
+    for (int i = 0; i < (int)(sizeof SAME / sizeof SAME[0]) && !bad; i++) for (int who = 0; who < 2 && !bad; who++) {
+        char t[600]; strcpy(t, SAME[i]); if (t[strlen(t) - 1] == '\n') t[strlen(t) - 1] = 0;
+        if (!AtSwept(t, who ? &s : &none, 1, t) || AutoShapes(t, strlen(t), who ? &s : &none)) bad = 9311;
+    }
+    for (int i = 0; i < (int)(sizeof WANT / sizeof WANT[0]) && !bad; i++) {
+        Buf b = { 0 }; BufF(&b, L"main 1\n"); BufAdd(&b, WANT[i][0], strlen(WANT[i][0]));
+        char want[600]; sprintf(want, "main 1%s%s%s", WANT[i][1][0] ? "\n" : "", WANT[i][1], WANT[i][1][0] ? "" : "\nlauncher: 1 lines left out, not the engine's own words");
+        SweepText(&b, &s, 2);
+        if (strcmp(b.p ? b.p : "", want)) { bad = 9311; if (g_atDump) printf("in:   %s\ngot:  %s\nwant: %s\n", WANT[i][0], b.p, want); }
+        if (!bad && (!AtSame(&b, &s, 1) || AutoShapes(b.p, b.n, &s))) bad = 9311;
+        free(b.p);
+    }
+    /* a file's name of 300 letters, a function's of 120 and one more */
+    for (int n = 119; n < 302 && !bad; n += n < 121 ? 1 : 179) for (int file = 0; file < 2 && !bad; file++) {
+        char in[700], want[700], x[310]; for (int i = 0; i < n; i++) x[i] = (char)('g' + i % 19); x[n] = 0;      /* (no hex letters: they are a number's) */
+        sprintf(in, file ? "  Thread_Gpu: %s.dll!x < main" : "  Thread_Gpu: ntdll!%s < main", x); if (file) strcpy(want, "  Thread_Gpu: <...>!x < main"); else sprintf(want, "  Thread_Gpu: ntdll!%s < main", n > 120 ? "<...>" : x);
+        if (!AtSwept(in, &none, 1, want)) bad = 9311;
+    }
+    SweepFree(&s);
+    return bad;
+}
+/* The whole way: a long game that lost its workers and stood still, with full blocks and full log fields. Then the two smaller sizes of AutoPostSmaller. */
+#define TT_HEAPS_LIKE "descriptor-buffer: blocks=160246 reuse=83.1% written=5.21MiB | cache(buf=99.1% img=99.9% smp=100.0%) getDesc=812 | offsets(emit=61234 skip=22.0%) grows=0 verify-diff=0/0"
+/* the engine's longest line of the draw template, as a check game has it */
+#define TT_DRAW_LIKE "draw-template: hits=61234/80123 (76.4%) entries=1812 us/hit=1.31 us/miss=4.02 submits/f=12.3 patch-buf=1.75 patch-img=12 verify-diff=0/80123 | miss: not-indexed=3 stages=812 unsupported=1 too-large=2 no-entry=1201 pipeline=4 rt-meta=5 rt-dirty=6 img-dirty=7 feedback=8 | " \
+    "buf: kept=120345 same=20456 full=9034 (vsharp=4000 written=2034 formatted=1 no-rebind=2 map-gen=3 buf-alive=4 cpu-dirty=3000 clamped0=5) | rt-meta: c-valid=1 c-desc=2 c-meta=3 c-gpudirty=4 c-dcc=5 c-keys=6 d-dlgen=7 d-gen=8 d-stale=9 | new: cx=60.1% prog=2.0% topo=0.0% vtx=1.2% img=30.4% smp=0.5% combo=5.0% | drawn=61230 given-up=4 of=61234 | tables=3 MiB=178.4 mt=-"
+static int StReport(const wchar_t *root)
+{
+    AutoJob *j = (AutoJob *)malloc(sizeof *j); SweepNames none = { 0 }; int bad = 0;
+    static const char *const FRAMES[] = { "ntdll!NtWaitForAlertByThreadId", "KERNELBASE!SleepConditionVariableSRW", "nvoglv64!vk_optimusGetInstanceProcAddr", "kyty_emulator.exe+0x92a084", "kyty_emulator.exe+0x9285c7", "nvoglv64.dll+0x12ab3f", "?+0x907ee52e9" };
+    static const char *const THREADS[] = { "Thread_Main", "Thread_Window", "Thread_Gpu", "Thread_Render", "GpuQueueSubmit", "GpuPriorityOps", "DrawSpeculator", "UploadAssist", "UploadHelper", "Thread_Present", "Thread_ForkWorker", "Thread_ForkWorker2" };
+    if (!j) return 9312;
+    AtJob(j, root, L"", L"Player"); j->s.exitCode = 0; lstrcpynW(j->tries, L"try=desc | try-n=2 | try-mt=1", 160);
+    static const char *const SIX[6] = { "gt-time: ", "gt-threads: ", "gt-frame: ", "gt-frame-passes: ", "gt-frame-shaders: ", "gt-frame-steps: " };
+    for (int full = 0; full < 2 && !bad; full++) for (int kind = 0; kind < 5 && !bad; kind++) {      /* full: every kind of line there is, also those of two players and of a game with the speed-up in testing */
+        /* 0 nothing of it, 1 the workers, 2 and a freeze that ended, 3 and one that did not, 4 the workers, but only the "gt-fork:" line says so */
+        AutoReport r; Buf log = { 0 }, body; static char lg[20000]; int k = 0; char t[100]; const char *line;
+        for (int i = 0; i < 400; i++) { sprintf(t, "core reserve: %d physical cores, 6 fast: gpu=1 spec=1 worker=0\n", i); BufAdd(&log, t, strlen(t)); }
+        for (int i = 0; i < NML; i++) if (MEASURES[i].kind != MK_WINDOW && (full || strncmp(MEASURES[i].start, "pad-", 4))) for (int e = 0; e < ATENGINE; e++) if (!strncmp(AT_ENGINE[e], MEASURES[i].start, strlen(MEASURES[i].start))) { BufAdd(&log, AT_ENGINE[e], strlen(AT_ENGINE[e])); BufAdd(&log, "\n", 1); }
+        for (int i = 0; i < 3 && full; i++) { sprintf(lg, "%s\n%s", TT_HEAPS_LIKE, i ? "" : TT_DRAW_LIKE "\n"); BufAdd(&log, lg, strlen(lg)); }
+        for (int w = 0; w < 3; w++) {
+            k = SelfTestWindow(lg, w == 1 ? 1890 : 1600 + w, 89, "15.3", 31); if (kind == 4 && w == 2) memcpy(strstr(lg, "workers=2 off=0"), "workers=1 off=1", 15);
+            for (int x = 0; x < 6; x++) { line = NULL; for (int e = 0; e < ATENGINE && !line; e++) if (!strncmp(AT_ENGINE[e], SIX[x], strlen(SIX[x]))) line = AT_ENGINE[e]; if (line) k += sprintf(lg + k, "%s\n", line); }      /* as long as in a real game */
+            k += sprintf(lg + k, "hitch: frame %d took 92 ms: draws=1846 other 91.0ms card-busy 17.5ms n=56 upload-wait 0.7ms n=2 no-work 0.1ms n=2 upload=5MiB mostly: drawing and other work\n", w);
+            BufAdd(&log, lg, (size_t)k);
+        }
+        for (int b = 0; b < 2; b++) if (b ? kind == 2 || kind == 3 : kind > 0 && kind < 4) {
+            const char *const head = b ? ST_STOOD("12") ST_FHEAD : ST_LOST ST_HEAD; BufAdd(&log, head, strlen(head));
+            for (int i = 0; i < 12; i++) { k = sprintf(lg, "  %s:", THREADS[i]); for (int p = 0; p < 14; p++) k += sprintf(lg + k, "%s%s", p ? " < " : " ", FRAMES[(i + p) % 7]); lg[k++] = '\n'; BufAdd(&log, lg, (size_t)k); }
+            if (b && kind == 2) BufAdd(&log, ST_ON("20"), sizeof ST_ON("20") - 1);
+        }
+        for (int i = 0; i < 400; i++) { sprintf(t, "core reserve: %d physical cores, 6 fast: gpu=1 spec=1 worker=0\n", i); BufAdd(&log, t, strlen(t)); }
+        AtMake(&r, j, &log, &none, &body, 0);
+        const char *const sum = r.f[0].p, *const m = r.f[3].p, *const lost = strstr(m, ST_LOST), *const stood = strstr(m, "freeze: no new frame"), *const where = strstr(m, "gt-where: ");
+        if (g_atDump) { printf("%s kind %d: %d bytes, fields", full ? "full" : "one player, no speed-up,", kind, (int)body.n); for (int i = 0; i < NAUTO; i++) printf(" %d", (int)r.f[i].n); printf("\n"); if (g_atDump > 1) printf("%s\n%s\n\n", sum, m); }
+        if (!strstr(sum, " | try-mt=1 | ") || !strstr(sum, kind ? " | try-mt=1 | mt-lost=1 | skipped=0" : " | try-mt=1 | skipped=0")) bad = 9312;
+        if (!where || (kind > 0 && kind < 4 ? lost != m : lost != NULL) || (kind == 2 || kind == 3 ? !stood : stood != NULL) || (kind == 2 && (stood < strstr(m, "\n\nLong frames") || !strstr(stood, "\nfreeze: the game goes on after about 20 s"))) || (kind == 3 && stood > where)) bad = bad ? bad : 9310;
+        if (kind && kind < 4 && (!strstr(m, ST_HEAD "  Thread_ForkWorker: ") || !strstr(m, "\nlauncher: no room here for ") || strstr(m, "<...>"))) bad = bad ? bad : 9310;
+        if (AutoLeaks(&body, &AUTO_MADE, &none)) bad = bad ? bad : 9311;
+        if (body.n > (full ? 32000 : 31000)) bad = bad ? bad : 9315;
+        if (kind > 1 && kind < 4 && strncmp(strstr(stood, "\n  "), "\n  Thread_Gpu: ", 15)) bad = bad ? bad : 9310;
+        /* smaller: the workers' line, the block's head and the first worker's places are always there */
+        for (int c = 0; c < 2 && kind && kind < 4 && !bad; c++) {
+            AutoCap(&r.f[3], c ? AUTOLEAST : AUTOMEASURE, 0); const char *e = strstr(m, ST_HEAD);
+            if (strncmp(m, ST_LOST, sizeof ST_LOST - 1) || !e || !strstr(e, "\n  Thread_ForkWorker: ") || !strstr(e, "\n  Thread_ForkWorker2: ") || (!c && (!strstr(m, "\ngt-where: ") || (kind == 3 && !strstr(m, "\nfreeze: no new frame"))))) bad = 9310;
+            if (g_atDump > 1) printf("--- cut to %d ---\n%s\n\n", c ? AUTOLEAST : AUTOMEASURE, m);
+        }
+        AutoFree(&r); free(body.p); free(log.p);
+    }
+    free(j);
+    return bad;
+}
+
 static int SelfTestAutoReport(void)
 {
     wchar_t tmp[MAX_PATH], root[MAX_PATH], log[MAX_PATH], p[MAX_PATH]; Buf t = { 0 }; int bad;
     g_autoNever = 1; bad = AtSweep();
     if (!bad) bad = AtRandom(150);
+    if (!bad) bad = StPicks();
+    if (!bad) bad = StSweep();
     if (!bad) bad = AtBody();
     if (bad) return bad;
     GetTempPathW(MAX_PATH, tmp); _snwprintf(root, MAX_PATH, L"%sufc6-autoreport-%lu-%lu", tmp, GetCurrentProcessId(), GetTickCount()); root[MAX_PATH - 1] = 0;
@@ -804,6 +1020,7 @@ static int SelfTestAutoReport(void)
     if (!WriteBuf(log, &t)) bad = 9257;
     free(t.p);
     if (!bad) bad = AtSizes(root);
+    if (!bad) bad = StReport(root);
     if (!bad) bad = AtSending(root, log);
     if (!bad) bad = AtRealWay(root);
     if (!bad) bad = AtHttp();

@@ -2370,7 +2370,7 @@ static int LaunchWorstHitches(const char *log, char out[NHITCH][HITCHLINE + 1], 
 
 /* ---- The measuring lines of a test version, for the issue form's field "Measurements" and the end of report.txt: MEASURES,
    copied as the engine wrote them. The "gt-" lines are the heaviest 30 seconds of the run. */
-enum { MR_WHOLE, MR_DRAWS, MR_CORE, MR_LIMIT, MR_MARKS, NMR };            /* why 30 seconds are no evidence */
+enum { MR_WHOLE, MR_DRAWS, MR_CORE, MR_LIMIT, MR_LOST, MR_MARKS, NMR };   /* why 30 seconds are no evidence */
 enum { MLINE = 2000 };                                                 /* a longer line is none of the engine's */
 typedef struct { const char *l[NML]; int n[NML]; int refused[NMR], none; char cards[96], game[300];                    /* game: see MeasureGame */
     struct { double draws; const char *l[3]; int n[3]; } heavy[2][NMORE]; } Measure;   /* heavy: see MeasureForks */   /* none: no 30 seconds count; cards: 74 with the largest numbers */
@@ -2435,7 +2435,7 @@ static int MeasurePercent(const char *l, int n)   /* the same, with "KYTY_DRAW_T
     for (int i = 0; i < n; i++) t[i] = l[i] == '_' || (l[i] == '%' && i && isdigit((unsigned char)l[i - 1]) && (i + 1 == n || l[i + 1] == ' ' || l[i + 1] == ')')) ? '.' : l[i];
     return MeasurePlain(t, n);
 }
-/* Which 30 seconds count as evidence (ufc6/lab/tools/gtdecide.py, refusal() and contradiction(), has the same rules): -1, or
+/* Which 30 seconds count as evidence (ufc6/lab/tools/gtdecide.py, refusal() and contradiction(), has the same rules but MR_LOST; forkwhat.py has that one): -1, or
    the first MR_ that speaks against them. A line that this run never has is not missed: older engines do not write it
    (has[]; MeasureFind sets it, too, when the log ends inside the write).
    *marks: the two lines contradict each other, then the marks in the engine are wrong. */
@@ -2458,6 +2458,7 @@ static int MeasureRefused(const char *const l[NML], const int n[NML], const int 
         if (sum > all + 0.3501 || (misses == 0 && miss > 0.5)) *marks = 1;
     }
     if (w[0] < 1500) return MR_DRAWS;                                    /* a menu */
+    if (l[MW_FORK] && MeasureValue(l[MW_FORK], n[MW_FORK], "off") > 0) return MR_LOST;      /* the draw workers were given up, in these 30 seconds or before: this is neither a game with them nor one without */
     if (cpu >= 0 && cpu < 0.85 * (100 - w[1])) return MR_CORE;            /* the thread had no core for much of its work */
     return w[2] + w[3] + w[4] >= 20 ? MR_LIMIT : -1;                     /* something else was slower than this thread */
 }
@@ -2597,7 +2598,7 @@ static int MeasureRow(int x, int most)
 }
 static int MeasureText(const Measure *m, int most, int names, char out[MTEXT])
 {
-    static const char *const WHY[NMR] = { "not whole", "few draws", "no core", "not the limit", "" };
+    static const char *const WHY[NMR] = { "not whole", "few draws", "no core", "not the limit", "workers lost", "" };
     int k = most == NML && m->game[0] ? sprintf(out, "%s\n", m->game) : 0, left = 0;
     if (m->none && most > MW_WHERE) {
         k += sprintf(out + k, "launcher: no 30 seconds of this run count as evidence (");
@@ -2630,6 +2631,20 @@ static int MeasureForks(const Measure *m, int room, char out[MFORKS])
     }
     out[k] = 0;
     return k;
+}
+
+/* The engine gave up on its draw workers in this game (drawForker.cpp, GiveUp): its line says so, or, when that one is not in the part of the log that was read,
+   a "gt-fork:" line behind it (off=1). */
+static const char LOST_LINE[] = "fork-draws: the second drawing thread does not come back";
+static int WorkersLost(const char *log, size_t size)
+{
+    const char *end = log + size; int n;
+    while (end > log && end[-1] != '\n') end--;                          /* a last line without its line break is not finished */
+    for (const char *l = log, *next; l < end; l = next) {
+        next = LogNextLine(l, end, &n);
+        if (LogStarts(l, n, LOST_LINE) || (LogStarts(l, n, "gt-fork: ") && MeasureValue(l, n, "off") > 0)) return 1;
+    }
+    return 0;
 }
 
 void LaunchLogSkipped(const char *log, char *out, int cap)
@@ -2703,13 +2718,17 @@ static int DiedStarting(const char *log)
 }
 
 /* Windows' codes for "a DLL of this program is missing, damaged, blocked or the wrong kind". The engine needs the files
-   beside it (the overlay's version.dll and winmm.dll among them), and antivirus programs are known to take such files. */
+   beside it (the overlay's version.dll and winmm.dll among them), and antivirus programs are known to take such files.
+   0xCFFFFFFF: Windows' code for a program that was closed because its window did not answer any more. Who closed it is not in the code. */
 void LaunchExitReason(unsigned long code, wchar_t *out, int cap)
 {
     out[0] = 0;
     if (code == 0xC0000135ul || code == 0xC0000139ul || code == 0xC000007Bul || code == 0xC0000142ul || code == 0xC000012Ful)
         _snwprintf(out, cap, Tr(L"Windows could not load one of the game's files, so it never started. An antivirus may have removed or "
                    L"blocked one (version.dll, winmm.dll). Extract the zip again into a new folder and allow that folder in your antivirus."));
+    else if (code == 0xCFFFFFFFul)
+        _snwprintf(out, cap, Tr(L"The game's window stopped answering, so it was closed. If this was the first start after an update, wait longer "
+                   L"next time: the shaders are rebuilt then."));
     out[cap - 1] = 0;
 }
 
@@ -4151,6 +4170,18 @@ static int SelfTestMeasure(int rounds)
         if (!SelfTestFind(lg, &m) || !m.none || m.refused[MR_LIMIT] != 1) return 9243;
     }
 
+    /* 30 seconds in which the draw workers were given up are none that counts, one without them that is lighter does; and what says that they were */
+    {   k = SelfTestWindow(lg, 1900, 89, "15.3", 31); n = k; k += SelfTestWindow(lg + k, 2500, 89, "15.3", 31); memcpy(strstr(lg + n, "workers=2 off=0"), "workers=1 off=1", 15);
+        if (!SelfTestFind(lg, &m) || m.none || m.refused[MR_LOST] != 1 || !strstr(m.l[MW_WHERE], "draws=1900 ") || !m.l[SelfTestRow("gt-fork")] || m.l[SelfTestRow("gt-fork")] >= lg + n || m.heavy[1][0].l[0] != lg || m.heavy[1][1].l[0]) return 9313;
+        if (!SelfTestFind(lg + n, &m) || !m.none) return 9313;           /* no others: the heaviest there is, and why */
+        MeasureText(&m, NML, 1, text); if (!strstr(text, "\nlauncher: no 30 seconds of this run count as evidence (1 workers lost), these are the heaviest\ngt-where: ")) return 9313;
+        SelfTestWindow(lg + n, 1499, 89, "15.3", 31); memcpy(strstr(lg + n, "workers=2 off=0"), "workers=1 off=1", 15); if (!SelfTestFind(lg + n, &m) || m.refused[MR_LOST] || m.refused[MR_DRAWS] != 1) return 9313;      /* a menu is a menu */
+        static const struct { const char *log; int lost; } LOST[] = { { "", 0 }, { "x\n", 0 }, { "a\nfork-draws: the second drawing thread does not come back (stopping for: -; its last wait: none). x\r\nb\n", 1 }, { "fork-draws: the second drawing thread does not come back", 0 },
+            { "gt-fork: s=30.0 frames=1 draws=2 workers=1 off=1 given=0 | now=0/0\n", 1 }, { "gt-fork: s=30.0 frames=1 draws=2 workers=2 off=0 given=0 | now=0/0\n", 0 }, { "gt-fork: s=30.0 frames=1 draws=2 workers=1 off=1", 0 },
+            { "x fork-draws: the second drawing thread does not come back\nfork-draws: forks=1 off=1\ngt-fork2: off=1\n", 0 }, { "fork-draws: the worker does not come back (window open, stopping for: submit)\n", 0 } };      /* the last one: before 1.3.5's hotfix the game ended there */
+        for (int i = 0; i < (int)(sizeof LOST / sizeof LOST[0]); i++) if (WorkersLost(LOST[i].log, strlen(LOST[i].log)) != LOST[i].lost) return 9313;
+    }
+
     /* the whole game: windows in any order, without the new lines (test 7), a window without a frame, and only menus */
     {   static const struct { int draws[6], parts[6]; const char *more, *want; } WHOLE[] = {
             { { 300, 1750, 1400, 350, 2100, 1050 }, { 63, 63, 63, 63, 63, 63 }, "", "launcher: whole game: 4 of 6 windows of 30 seconds are fights | FPS median 45, lowest 30, highest 60 | 1% low 26.2 ms median, 21.0 ms all fights | main graphics thread 89% | 1575 draws a frame" },
@@ -5109,6 +5140,9 @@ int LaunchSelfTest(void)
             LaunchExitReason(0xC0000139ul, w, 240); if (!wcsstr(w, L"never started")) return 9102;
             LaunchExitReason(0xC0000005ul, w, 240); if (w[0]) return 9102;                    /* a plain crash says nothing here */
             LaunchExitReason(1, w, 240); if (w[0]) return 9102;
+            LaunchExitReason(0xCFFFFFFFul, w, 240); if (!wcsstr(w, L"stopped answering") || !wcsstr(w, L"If this was the first start after an update, wait longer") || wcslen(w) > 238) return 9316;      /* its window did not answer */
+            static const unsigned long NOTHUNG[] = { 0xCFFFFFFEul, 0xD0000000ul, 0xFFFFFFFFul, 0x0FFFFFFFul };
+            for (int i = 0; i < 4; i++) { LaunchExitReason(NOTHUNG[i], w, 240); if (w[0]) return 9316; }
             {   static const struct { const char *log; const wchar_t *want; } DIED[] = {
                     { "DLSS: asking the video driver for the graphics device; 1.0 of 20.0 GB left\n", L"DLSS started" },
                     { "DLSS: asking the video driver for the graphics device\nDLSS: graphics device ready\nx\n", NULL },

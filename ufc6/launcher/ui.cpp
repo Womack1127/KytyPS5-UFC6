@@ -936,13 +936,13 @@ static void PagePlay(int x, int y0, int w)
             int ty = y + S(9);
             if (why[0]) { Text(F_NAME, TXT, x + S(44), ty - S(2), tw, S(20), Tr(L"Why your last game closed"), 0); ty += S(21); }
             else if (!adv[0]) ty = y + (eh - wh) / 2;
-            ty += Para(F_SMALL, c1, x + S(44), ty, tw, what) + S(6);
+            ty += Para(F_SMALL, c1, x + S(44), ty, tw, what, DT_NOCLIP) + S(6);
             if (adv[0]) Para(F_SMALL, c2, x + S(44), ty, tw, adv);
         } else {
             int ay = y + S(30);
             if (why[0]) {                                                /* a cause we know: say what to do about it */
                 Text(F_NAME, TXT, x + S(44), y + S(7), tw, S(20), Tr(L"Why your last game closed"), 0);
-                Text(F_SMALL, c1, x + S(44), y + S(28), tw, S(38), why, DT_WORDBREAK);
+                Text(F_SMALL, c1, x + S(44), y + S(28), tw, S(38), why, DT_WORDBREAK | DT_NOCLIP);      /* (a letter can be painted a little wider than it is measured: the button is further away) */
                 ay = y + S(68);
             } else if (adv[0])
                 Text(F_SMALL, TXT2, x + S(44), y + S(8), tw, S(20), cm, 0);
@@ -1336,7 +1336,7 @@ static void TryRow(int x, int &y, int w)
 {
     const int there = LaunchAutoReportOn(), on = there && LaunchTriesOn();
     const wchar_t *name = Tr(L"Try speed-ups by itself");
-    const wchar_t *note = there ? Tr(L"In some games, this test version switches on a speed-up that we are still testing, and the report says which one. Games with it can stutter or run slower. If such a game ends badly, or you say that its picture was wrong, that speed-up stays off on this PC until the next version.")
+    const wchar_t *note = there ? Tr(L"In some games, this test version switches on a speed-up that we are still testing, and the report says which one. Games with it can stutter or run slower. If the launcher takes it for the cause of a bad end, or you say that the picture was wrong, that speed-up stays off on this PC until the next version.")
                                 : Tr(L"Only while the launcher sends reports by itself: without them nobody sees what a speed-up does.");
     const int onW = OnOffW(), tw = w - S(32) - S(74) - onW, noteH = WrapH(F_BODY, note, tw), nameH = Flex() ? Max(S(22), WrapH(F_NAME, name, tw) + S(3)) : S(22);
     const int h = S(12) + nameH + S(3) + noteH + S(13), over = there && Over(H_TRIES, 0, 0), xr = x + w - S(16);
@@ -1360,7 +1360,8 @@ static const wchar_t *AskText(void)
               L"  - the parts of your PC: CPU, graphics card and driver, memory, Windows version, screen\n"
               L"  - the launcher's version, language and settings, and the cheats that are on\n"
               L"  - the game's version, how long it ran and how it ended\n"
-              L"  - the start and the end of the game's log, and its speed measurements\n"
+              L"  - the start and the end of the game's log, its speed measurements, and, if the game or a part of it got stuck, the lines that say where "
+              L"(with names of program files and functions)\n"
               L"  - a random number, so that we can tell which reports come from the same launcher, and how many reports were left out\n\n"
               L"Before that, the launcher takes out your Windows user name, your PC's name, your player name and all folder paths. "
               L"Nothing else from your PC is sent: no saves, no pictures, no other files.\n\n"
@@ -3843,6 +3844,7 @@ static const char *TourPage(int i, int *over)
     case 55: g_page = PAGE_PLAY; g_s.game = G_NONE; LaunchAutoReportTest(g_tourAuto = 2); return "home-reports-off";
     case 56: g_page = PAGE_PLAY; g_s.game = G_NONE; *over = 1; LaunchAutoReportTest(g_tourAuto = 2); g_ask = ASK_PLAY; return "home-play-reports-off";
     case 57: g_setTab = LTAB_ADVANCED; *over = 1; LaunchAutoReportTest(g_tourAuto = 2); g_ask = ASK_ROW; return "settings-question-reports";
+    case 58: g_page = PAGE_PLAY; TourCrash("", LRISK_MT, (int)0xCFFFFFFFu); LaunchExitReason(0xCFFFFFFFul, g_sess.why, LWHY); g_sess.hint = LHINT_SAID; return "home-window-no-answer";
     }
     TourStart();
     return NULL;
@@ -3984,7 +3986,7 @@ static void TourMessages(void)
         k += lstrlenW(lstrcpynW(b + k, adv, 4000 - k)); if (k < 4000) b[k++] = L'\n'; b[k] = 0;
         if (k > 3000 || i == 23) { TourSaid(b, APP_TITLE); k = 0; b[0] = 0; }
     }
-    LaunchExitReason(0xC0000135ul, b, LWHY); TourSaid(b, APP_TITLE); LaunchSelfExitText(0, b, LWHY); TourSaid(b, APP_TITLE);
+    LaunchExitReason(0xC0000135ul, b, LWHY); TourSaid(b, APP_TITLE); LaunchExitReason(0xCFFFFFFFul, b, LWHY); TourSaid(b, APP_TITLE); LaunchSelfExitText(0, b, LWHY); TourSaid(b, APP_TITLE);
     for (int c = 0; c < NCHEATS; c++) TourSaid(Tr(CHEATS[c].name), APP_TITLE);
     for (int i = 0; i < NLPADIN; i++) TourSaid(Tr(LPADIN[i].label), APP_TITLE);
     for (int i = 0; i < 30; i++) TourSaid(Tr(LLANG_NAME[i]), APP_TITLE);
