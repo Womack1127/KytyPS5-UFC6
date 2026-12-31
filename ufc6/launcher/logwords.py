@@ -63,7 +63,7 @@ STL = """bad allocation bad cast bad typeid bad function call bad exception unkn
 # the launcher's own: what stands in place of what was taken out, and the lines it writes into the log's fields
 LAUNCHER = '''user pc player path link mail id address env coded launcher lines line left out not the engine own words Long frames in play while loading
     none so these are probably no seconds of this run count as evidence whole few draws core limit marks addr value contradict each other heaviest here for more see
-    report txt room tight failed'''
+    report txt room tight failed undrawn'''
 
 MACROS = r'EXIT_IF|EXIT_NOT_IMPLEMENTED|ASSERT\w*|KYTY_CFG_[SG]ET'                 # macros with "#x": what they are given is printed as it stands in the source
 

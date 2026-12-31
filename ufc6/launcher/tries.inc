@@ -5,7 +5,7 @@
    (autoreport.inc) says in which. Included by launch.c. Only while the player lets it send reports, and only in a test version:
    in a release nothing of this happens and nothing is stored.
      which arm a game gets     TryPick, TryNext: the tables TRIES and TRY_PLAN
-     what a game says of it    TryEnding (how it ended), TryCheck (what the check mode found), TryMove: the only place where the state changes
+     what a game says of it    TryEnding (how it ended), TryCheck (what the check mode found), TryHits (whether each stored draw was drawn), TryMove: the only place where the state changes
      what the player and we read      TrySummary (the report's first field), TryReportLine (the report that a player makes), LaunchSession.tryOff (the page) */
 
 /* The engine's five switches, and the arms of the one try there is, "draw": the engine's draw template. */
@@ -28,12 +28,17 @@ static const signed char TRY_PLAN[NTRYPLANS][5] = {
    A check game is slower. After so many without a decision, and the last of them no short one, there will be none on this PC: no more of them.
    When a missing "draw-template:" line means that there is none: after so many seconds, with 30 of them that had so many draws a frame (the engine
    looks at its clock once in 4,096 draws). */
+/* A game counts as faulty when more stored draws than this were neither drawn nor given up. The engine's counts are exact when no draw is on its way
+   (its tests ask for that in every group). While it writes the line, each thread that draws may have one on its way: the main graphics thread and the two
+   helpers of Multi-thread rendering, so three, however long the game was: the counts are those of the whole game, and what was on its way is in the next line. */
+enum { TRY_HITS_OPEN = 3 };
 enum { TRY_FIGHT_WINDOWS = 4, TRY_FIGHT_DRAWS = 1000, TRY_FIGHT_COMPARED = 25000, TRY_CHECK_GAMES = 5, TRY_CHECK_SECONDS = 120, TRY_SOME_DRAWS = 100 };
 
 /* why an arm is locked on this PC, for this version (the numbers are stored: a new one goes to the end). crash: a crash's exit code or a fatal error was
-   seen; unseen: it ended badly without either; look: the player said that the picture was wrong; undecided: TRY_CHECK_GAMES */
-enum { TL_NO, TL_CRASH, TL_DIFF, TL_ABSENT, TL_LOOK, TL_UNSEEN, TL_UNDECIDED, NTRYLOCKS };
-static const wchar_t *const TRY_WHY[NTRYLOCKS] = { L"", L"crash", L"diff", L"absent", L"look", L"unseen", L"undecided" };
+   seen; unseen: it ended badly without either; look: the player said that the picture was wrong; undecided: TRY_CHECK_GAMES; undrawn: the engine
+   counted stored draws that were never drawn */
+enum { TL_NO, TL_CRASH, TL_DIFF, TL_ABSENT, TL_LOOK, TL_UNSEEN, TL_UNDECIDED, TL_UNDRAWN, NTRYLOCKS };
+static const wchar_t *const TRY_WHY[NTRYLOCKS] = { L"", L"crash", L"diff", L"absent", L"look", L"unseen", L"undecided", L"undrawn" };
 /* fine: a check game was; n: games of this arm. There are two of these, one for games with Multi-thread rendering and one for games without it: the
    engine draws in other ways then, so what a check game found is only true for its own setting. A bad end and a wrong picture count for both (TryStateRead). */
 typedef struct { int plan, at, fine, lock[NTRIES], n[NTRIES]; } TryState;
@@ -60,7 +65,7 @@ static void TryLock(TryState *t, int arm, int why)                       /* and 
 }
 
 enum { TE_UNKNOWN, TE_NORMAL, TE_CRASH, TE_UNSEEN };                     /* how a game ended; the last two: badly, see TL_ */
-enum { TC_MORE, TC_LONG, TC_FINE, TC_DIFF, TC_HEAPS, TC_ABSENT, TC_NOTHING };      /* what a check game found: too little to say, the same in TRY_CHECK_SECONDS or more, all the same, a difference, one in the descriptor buffers themselves, no line, not even descriptor buffers */
+enum { TC_MORE, TC_LONG, TC_FINE, TC_DIFF, TC_HEAPS, TC_ABSENT, TC_NOTHING, TC_UNDRAWN };      /* what a check game found: too little to say, the same in TRY_CHECK_SECONDS or more, all the same, a difference, one in the descriptor buffers themselves, no line, not even descriptor buffers; and of a "draw" game, too: stored draws that were never drawn */
 /* A game of this arm has ended. Only a normal end goes on to the next place; "draw" needs a check game that was fine. */
 static void TryMove(TryState *t, int arm, int end, int check)
 {
@@ -68,6 +73,7 @@ static void TryMove(TryState *t, int arm, int end, int check)
     else if (end != TE_NORMAL) return;                                   /* the same arm again */
     else if (arm == TRY_CHECK && check == TC_FINE) t->fine = 1;
     else if (arm == TRY_CHECK && check == TC_DIFF) TryLock(t, TRY_DRAW, TL_DIFF);
+    else if ((arm == TRY_CHECK || arm == TRY_DRAW) && check == TC_UNDRAWN) TryLock(t, TRY_DRAW, TL_UNDRAWN);
     else if (arm == TRY_CHECK && check == TC_HEAPS) TryLock(t, TRY_DESC, TL_DIFF);
     else if (arm == TRY_CHECK && check == TC_ABSENT) TryLock(t, TRY_CHECK, TL_ABSENT);
     else if (arm == TRY_CHECK && check == TC_NOTHING) TryLock(t, TRY_DESC, TL_ABSENT);
@@ -129,6 +135,40 @@ static int TryCheck(const Buf *log, double ran)
     if (diff) return TC_DIFF;
     if (off || (!lines && drawn && ran >= TRY_CHECK_SECONDS)) return buffers ? TC_ABSENT : TC_NOTHING;
     return pair && fight >= TRY_FIGHT_WINDOWS ? TC_FINE : ran >= TRY_CHECK_SECONDS ? TC_LONG : TC_MORE;
+}
+/* " | drawn=61230 given-up=4 of=61234 |" of a "draw-template:" line. Only when it is there whole, with what stands behind it: a line that was cut in the
+   middle of a number says nothing. */
+static int TryHitsOf(const char *l, int n, double *open)
+{
+    static const char *const NAME[3] = { " | drawn=", " given-up=", " of=" }; const int first = (int)strlen(NAME[0]);
+    for (int i = 0; i + first < n; i++) if (!memcmp(l + i, NAME[0], (size_t)first)) {
+        double v[3] = { 0, 0, 0 }; int x = i;
+        for (int p = 0; p < 3; p++) {
+            const int k = (int)strlen(NAME[p]); int from;
+            if (x + k > n || memcmp(l + x, NAME[p], (size_t)k)) return 0;
+            for (from = x += k; x < n && isdigit((unsigned char)l[x]); x++) v[p] = v[p] * 10 + (l[x] - '0');
+            if (x == from) return 0;
+        }
+        if (x + 2 > n || memcmp(l + x, " |", 2)) return 0;
+        *open = v[2] - v[0] - v[1];
+        return 1;
+    }
+    return 0;
+}
+/* Whether every stored draw that the engine took ("hits") was drawn, or given up on purpose. The check mode cannot see one that is left out: it draws the
+   normal way. An older engine does not count this: then nobody knows. */
+enum { TH_UNKNOWN, TH_FINE, TH_LEFT };
+static int TryHits(const Buf *log)
+{
+    const char *l = log->p, *end = l + log->n; int n, is = TH_UNKNOWN; double open;
+    while (log->n && end > l && end[-1] != '\n') end--;                  /* as in TryCheck */
+    for (const char *next; log->n && l < end; l = next) {
+        next = LogNextLine(l, end, &n);
+        if (!LogStarts(l, n, "draw-template: hits=") || !TryHitsOf(l, n, &open)) continue;
+        if (open > TRY_HITS_OPEN) return TH_LEFT;
+        is = TH_FINE;
+    }
+    return is;
 }
 static int TryLine(const Buf *log, const char *start)                    /* a line starts so */
 {
@@ -242,7 +282,8 @@ static int TrySettle(const LaunchSession *s)
     if (g.arm < NTRIES && !wcscmp(g.version, g_ownVer)) {                /* a game of another version says nothing about this one */
         const int there = ReadTrimmed(g.log, &log, 2u << 20, 20u << 20), end = TryEnding(there ? &log : NULL, known, s->exitCode);
         TryStateRead(&t, g.mt);
-        const int check = g.arm == TRY_CHECK && there ? TryCheck(&log, AutoRanOf(own ? g_game : NULL, g.log)) : TC_MORE;
+        int check = g.arm == TRY_CHECK && there ? TryCheck(&log, AutoRanOf(own ? g_game : NULL, g.log)) : TC_MORE;
+        if ((g.arm == TRY_CHECK || g.arm == TRY_DRAW) && there && check != TC_HEAPS && TryHits(&log) == TH_LEFT) check = TC_UNDRAWN;      /* (heaps: that locks more) */
         const int did = there && check != TC_ABSENT && check != TC_NOTHING && TryLine(&log, "descriptor-buffer: ");
         TryMove(&t, g.arm, end, check);
         TryStateWrite(&t, g.mt);

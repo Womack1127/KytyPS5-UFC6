@@ -68,6 +68,8 @@ static int TtFirst(const wchar_t *want) { if (wcscmp(g_tt.first, want)) { if (g_
    P normal, and the player says that the picture was wrong, X nobody saw it and the log is gone
    A check game has six times 30 seconds, two of them in menus, and 100,000 comparisons in the four of a fight:
    F fine, D one difference, L one only behind the last line, M one comparison less (and many in the menus), T only 3 windows of a fight, W ten minutes in menus,
+   and at the end of a game's log a line with what became of the stored draws: V all drawn, Y many given up, the rest drawn, B three on their way (one for each
+   thread), Q four that nobody drew, R the same in a check game that is fine but for that, J the same in a line that is cut in the middle of these counts, I in one that is not finished
    G all comparisons in menus, then a fight that adds none, S the same, but only 119 seconds, Z no gt-where lines, A no draw-template line, N the same, but it never drew, O the engine stays off
    arms: b d c w (draw) m (manual) - (none) */
 static int TtLog(char *log, char w)
@@ -85,10 +87,14 @@ static int TtLog(char *log, char w)
         if (w != 'Z') k += sprintf(log + k, "gt-where: first=21.9 wait=18.8 cpu=89 | regs=8.1 | draws=%d disp=322 fps=54 looks=2670\n", w == 'N' ? 99 : menu ? 999 - x : DRAWS[x]);
     }
     if (w == 'H') k += sprintf(log + k, "descriptor-buffer: blocks=1 reuse=2.0%% grows=0 verify-diff=2/900 | diff: hash=2\n");
+    {   static const char *const HITS = "VYBQRJI"; const char *is = strchr(HITS, w);
+        static const char *const SAYS[7] = { "drawn=61234 given-up=0 of=61234 | tables=3 MiB=178.4 mt=-\n", "drawn=41234 given-up=20000 of=61234 | tables=3 MiB=178.4 mt=-\n", "drawn=61200 given-up=31 of=61234 | tables=3 MiB=178.4 mt=-\n",
+            "drawn=61200 given-up=30 of=61234 | tables=3 MiB=178.4 mt=-\n", "drawn=61200 given-up=30 of=61234 | tables=3 MiB=178.4 mt=-\n", "drawn=6120 given-up=30 of=61234\n", "drawn=61200 given-up=30 of=61234 | tables=3 M" };
+        if (is) k += sprintf(log + k, "draw-template: hits=9/9 (100.0%%) entries=1 verify-diff=0/%d | miss: | %s", d, SAYS[is - HITS]); }
     if (w == 'L') k += sprintf(log + k, "draw-template verify-diff #1: bias: depth bias (tmpl=0x1 vs full=0x2)\n");
     if (w == 'f') k += sprintf(log + k, "--- Error ---\nsomething failed\n");
     if (w == 's') k += sprintf(log + k, "return from main = 0\n");
-    if (!strchr("cfgt", w)) k += sprintf(log + k, "%s", TT_BYE);
+    if (!strchr("cfgtI", w)) k += sprintf(log + k, "%s", TT_BYE);
     return k;
 }
 static int TtRun(const char *what)
@@ -125,6 +131,10 @@ static int TtStates(void)
         { "nb nd nd Fc nb Pw nb nd nb nd", L"try=desc | try-n=4 | try-mt=0 | try-locked=draw:look", 9274 }, { "nb Pd nb nb", L"try=base | try-n=3 | try-mt=0 | try-locked=desc:look", 9274 }, { "nb nd nd Fc nb nw Pd nb nb", L"try=base | try-n=4 | try-mt=0 | try-locked=desc:look", 9274 },
         { "nb nd nd Fc nb cw nb Pd nb", L"try=base | try-n=4 | try-mt=0 | try-locked=desc:look,draw:crash", 9274 }, { "Pb nd nd Pc nb nb", L"try=base | try-n=3 | try-mt=0 | try-locked=desc:look", 9274 },      /* not in a game without one; in a check game it was "desc" */
         { "nb nd nd Dc nb nd nb nd", L"try=desc | try-n=4 | try-mt=0 | try-locked=draw:diff", 9272 }, { "nb nd nd Lc nb nd", L"try=desc | try-n=3 | try-mt=0 | try-locked=draw:diff", 9272 },
+        /* what became of the stored draws: in a "draw" game, and in a check game */
+        { "nb nd nd Fc nb Vw nd nb Yw nd nb Bw nd nb Jw nd nb Iw nd nb nw nd nb", L"try=base | try-n=8 | try-mt=0", 9272 }, { "nb nd nd Fc nb Qw nb nd nb nd", L"try=desc | try-n=4 | try-mt=0 | try-locked=draw:undrawn", 9272 },
+        { "nb nd nd Rc nb nd nb nd", L"try=desc | try-n=4 | try-mt=0 | try-locked=draw:undrawn", 9272 }, { "nb Qd Qd Vc", L"try=check | try-n=1 | try-mt=0", 9272 },
+        { "nb nd nd Fc nb cw nb nd", L"try=desc | try-n=3 | try-mt=0 | try-locked=draw:crash", 9272 },
         { "nb nd nd Ac nb nd", L"try=desc | try-n=3 | try-mt=0 | try-locked=check:absent", 9272 }, { "nb nd nd Oc nb nb", L"try=base | try-n=3 | try-mt=0 | try-locked=desc:absent", 9272 },
         { "cb cb nb cd nb nb nb", L"try=base | try-n=6 | try-mt=0 | try-locked=desc:crash", 9274 },                 /* a crash in a game without a try: the same again */
         { "nb nd cd nb nb", L"try=base | try-n=3 | try-mt=0 | try-locked=desc:crash", 9274 }, { "nb nd nd cc nb nd nb", L"try=base | try-n=3 | try-mt=0 | try-locked=check:crash", 9274 },
@@ -247,6 +257,25 @@ static int TtChecks(void)
         b.n = (size_t)sprintf(t, "%s", CHECKS[i].log);
         if (TryCheck(&b, CHECKS[i].ran) != CHECKS[i].is) { if (g_tt.dump) printf("check %d\n", i); return 9272; }
     }
+    /* the counts of the stored draws, by themselves */
+#define E(ends) "draw-template: hits=1/2 (5.0%) entries=1 verify-diff=0/0 | miss: stages=1 | " ends
+#define TAIL " | tables=3 MiB=178.4 mt=-\n"
+    static const struct { const char *log; int is; } HITS[] = {
+        { E("drawn=61230 given-up=4 of=61234" TAIL), TH_FINE }, { E("drawn=61226 given-up=4 of=61234" TAIL), TH_LEFT }, { E("drawn=61227 given-up=4 of=61234" TAIL), TH_FINE }, { E("drawn=0 given-up=61234 of=61234" TAIL), TH_FINE },
+        { E("drawn=0 given-up=0 of=0" TAIL), TH_FINE }, { E("drawn=0 given-up=0 of=4" TAIL), TH_LEFT }, { E("drawn=61236 given-up=4 of=61234" TAIL), TH_FINE },                      /* more than hits: the line was made in between */
+        { D("0/0"), TH_UNKNOWN }, { E("tables=3 MiB=178.4 mt=-\n"), TH_UNKNOWN }, { "", TH_UNKNOWN }, { "gt-where: | drawn=1 given-up=1 of=900 |\n", TH_UNKNOWN },               /* an older engine's line, or none */
+        { E("drawn=6\n"), TH_UNKNOWN }, { E("drawn=61230\n"), TH_UNKNOWN }, { E("drawn=61230 given-\n"), TH_UNKNOWN }, { E("drawn=61230 given-up=\n"), TH_UNKNOWN }, { E("drawn=6 given-up=4 of=61234\n"), TH_UNKNOWN },   /* cut */
+        { E("drawn=61230 given-up=4 of=61234 |"), TH_UNKNOWN }, { E("drawn= given-up=4 of=61234" TAIL), TH_UNKNOWN }, { E("drawn=1 of=61234 given-up=4" TAIL), TH_UNKNOWN }, { E("drawn=x given-up=4 of=61234" TAIL), TH_UNKNOWN },
+        { E("drawn=5 given-up=0 of=5" TAIL) D("0/0") E("drawn=6\n"), TH_FINE }, { E("drawn=5 given-up=0 of=50" TAIL) E("drawn=100 given-up=0 of=100" TAIL), TH_LEFT },               /* what one line says, no other takes back */
+        { E("drawn=18000000000000000000 given-up=0 of=18000000000000000000" TAIL), TH_FINE } };
+    for (int i = 0; i < (int)(sizeof HITS / sizeof HITS[0]); i++) {
+        b.n = (size_t)sprintf(t, "%s", HITS[i].log);
+        if (TryHits(&b) != HITS[i].is) { if (g_tt.dump) printf("hits %d\n", i); return 9272; }
+    }
+    b.p = NULL; b.n = 0; if (TryHits(&b) != TH_UNKNOWN) return 9272;
+    b.p = t;
+#undef TAIL
+#undef E
 #undef D
 #undef G
 #undef FIGHT3
@@ -373,12 +402,12 @@ static int TtReports(const wchar_t *run)
         for (int i = 0; i < 3; i++) {
             k += SelfTestWindow(lg + k, i == 1 ? 1890 : 1600, 89, "15.3", 15);
             if (!with) continue;
-            sprintf(line, "0/%d | diff: none | tables=3", 1000 + i); k += sprintf(lg + k, TT_LINE "\r\n", line); k += sprintf(lg + k, "%s x=%d\r\n", TT_HEAPS, 2 * i); k += sprintf(lg + k, "%s x=%d\r\n%s", TT_HEAPS, 2 * i + 1, i == 2 ? "draw-template: hits=1/2 (5" : "");
+            sprintf(line, "0/%d | diff: none | drawn=61200 given-up=31 of=61234 | tables=3", 1000 + i); k += sprintf(lg + k, TT_LINE "\r\n", line); k += sprintf(lg + k, "%s x=%d\r\n", TT_HEAPS, 2 * i); k += sprintf(lg + k, "%s x=%d\r\n%s", TT_HEAPS, 2 * i + 1, i == 2 ? "draw-template: hits=1/2 (5" : "");
         }
         n = MeasureFind(lg, (size_t)k, &m); MeasureText(&m, NML, 1, with ? text : plain);
         if (n != (with ? 10 : 6) || m.none) bad = 9278;
     }
-    sprintf(line, "0/%d | diff: none | tables=3", 1002); k = sprintf(lg + 12000, TT_LINE "\n%s x=3\n%s x=4\n%s x=5", line, TT_HEAPS, TT_HEAPS, TT_HEAPS);   /* the last three, one behind the other */
+    sprintf(line, "0/%d | diff: none | drawn=61200 given-up=31 of=61234 | tables=3", 1002); k = sprintf(lg + 12000, TT_LINE "\n%s x=3\n%s x=4\n%s x=5", line, TT_HEAPS, TT_HEAPS, TT_HEAPS);   /* the last three, one behind the other */
     n = (int)strlen(plain); if (strncmp(text, plain, (size_t)n) || text[n] != '\n' || strcmp(text + n + 1, lg + 12000)) bad = 9278;
     k = sprintf(lg, "%s\n%s\r\n%s\r\n", TT_BYE, TT_OFF, TT_HEAPS); BufAdd(&log, lg, (size_t)k);      /* also what it says when it stays off */
     lstrcpynW(j->tries, L"try=check | try-n=1 | try-mt=0 | try-locked=desc:absent", 160);
