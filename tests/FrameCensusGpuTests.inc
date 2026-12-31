@@ -5,6 +5,7 @@
 // compute steps on a real driver (Mesa's software card will do), and its lines. Draws of the normal way and of a stored template, with and without
 // an index buffer; steps with groups from the packet, from memory, and with their size in threads (made at once and postponed). The draws
 // of workers are looked at in CheckDrawTemplateFork (DrawTemplateGpuTests.inc), whose scene this uses.
+#include "common/debugCounters.h"
 #include "graphics/host_gpu/renderer/crowd.h"
 #include "graphics/host_gpu/renderer/frameCensus.h"
 
@@ -18,10 +19,14 @@ void CheckFrameCensus(VulkanHarness &vulkan) {
   {
     Scene scene(*graphics);
     auto &scheduler = scene.scheduler;
+    // (The templates' key: the same registers have the same name in each frame.)
+    uint32_t place = 0, no_color = 0, tested = 1;
+    const auto key = [&] { scene.Key(0x10000000u | place | no_color << 16u | tested << 17u); };
     const auto viewport = [&](uint32_t x, uint32_t size) {
       const auto half = static_cast<float>(size) / 2;
       scene.registers.SetViewportScaleOffset(0, half, static_cast<float>(x) + half, -half, half, 0.5f, 0.5f);
-      scene.Wrote(true);
+      place = x << 8u | size;
+      key();
     };
     const auto draw = [&](uint32_t copies, uint32_t count) {
       auto args = scene.Args();
@@ -33,14 +38,16 @@ void CheckFrameCensus(VulkanHarness &vulkan) {
     const auto depth_only = [&](bool on) {
       scene.registers.SetRenderTargetMask(on ? 0 : 0xf00f);
       scene.registers.SetShaderMask(on ? 0 : 0xf00f);
-      scene.Wrote(true);
+      no_color = on ? 1 : 0;
+      key();
     };
     const auto test = [&](bool on) {
       HW::DepthControl control{};
       control.z_enable = control.z_write_enable = on;
       control.zfunc = static_cast<uint8_t>(vk::CompareOp::eAlways);
       scene.registers.SetDepthControl(control);
-      scene.Wrote(true);
+      tested = on ? 1 : 0;
+      key();
     };
     constexpr uint64_t arguments = Scene::Base + 0xb0000, threads = Scene::Base + 0xb1000;
     const std::array<uint32_t, 3> groups{2, 1, 1}, count{64, 1, 1};
@@ -51,7 +58,7 @@ void CheckFrameCensus(VulkanHarness &vulkan) {
       Require(name, "step from memory", scene.executor.DispatchIndirect(0, scheduler.Current(), address, 0x41u | mode, false, false), "not made");
     };
     const auto draw_auto = [&] {
-      scene.executor.DrawAuto(0, scheduler.Current(), {.vertex_count = 3, .instance_count = 1});
+      DrawTemplateTestAccess::DrawAuto(scene.executor, scheduler.Current(), {.vertex_count = 3, .instance_count = 1});
     };
     // The same frame, over and over: its first ones store templates, the last two are looked at. One of them is taken.
     const auto frame = [&] {
@@ -87,8 +94,8 @@ void CheckFrameCensus(VulkanHarness &vulkan) {
         taken++;
         text = FrameCensus::Lines(got, Crowd::IsCrowd);
         for (const auto &one : got.list.Draws()) {
-          Require(name, "a draw", one.vertex != 0 && one.pipeline != 0 && one.depth != 0 && one.width == Scene::Extent && one.height == Scene::Extent,
-                  "something is missing");
+          Require(name, "a draw", one.vertex != 0 && one.pipeline != 0 && (one.depth != 0) == one.tested && one.width == Scene::Extent && one.height == Scene::Extent,
+                  "something is missing: " + text);
           Require(name, "a pixel shader", (one.pixel != 0) == (one.colors != 0), "a depth pass with one, or a color pass without");
         }
       });
@@ -124,7 +131,7 @@ void CheckFrameCensus(VulkanHarness &vulkan) {
       }
     }
     const std::string wanted =
-        "gt-frame: draws=15/15 steps=4/4 passes=4 indices=117 instanced=10/32 vertex=0 pipes=";
+        "gt-frame: draws=15/15 steps=4/4 passes=5 indices=111 instanced=10/32 vertex=0 pipes=";
     Require(name, "first line", plain.starts_with(wanted), plain + "wanted: " + wanted);
     for (const char *part :
          {" targets=3 | shadow=2/3/6/27 scene=1/1/5/60 screen=1/1/2/6 ui=1/1/2/18 | crowd=0/0/0\n",

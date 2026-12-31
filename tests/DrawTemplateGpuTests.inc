@@ -12,6 +12,7 @@
 // that the template's key does not see. The next hit has to be counted in verify-diff= under the right name, by the check
 // that is meant, and the draw behind it, with everything as before, must not. Included by ShaderRecompilerComputeTests.cpp
 // behind CardMemoryGpuTests.inc, whose LogCapture it uses.
+#include "common/debugCounters.h"
 #include "graphics/guest_gpu/command_processor/commandProcessor.h"
 #include "graphics/guest_gpu/command_processor/drawForker.h"
 #include "graphics/host_gpu/renderer/drawTemplateCounts.h"
@@ -30,6 +31,9 @@ struct DrawTemplateTestAccess {
   using Payload = RenderExecutor::DrawTemplatePayload;
   static void Draw(RenderExecutor &executor, CommandBuffer &command, const DrawIndexArgs &args) {
     executor.DrawIndex(0, command, args);
+  }
+  static void DrawAuto(RenderExecutor &executor, CommandBuffer &command, const DrawAutoArgs &args) {
+    executor.DrawAuto(0, command, args);
   }
   // The one valid entry that was used last.
   static Payload *Last(RenderExecutor &executor) {
