@@ -3283,7 +3283,9 @@ int LaunchMakeReport(const int *v, const LaunchConfig *cfg, const wchar_t *extra
     wchar_t lv[64] = L""; if (extra) { const wchar_t *e = wcschr(extra, L'\r'); lstrcpynW(lv, extra, e && e - extra < 63 ? (int)(e - extra) + 1 : 64); }
     wchar_t gameUrl[340]; _snwprintf(gameUrl, 340, L"%s%s", game, skipped); gameUrl[339] = 0;
     static wchar_t setUrl[420]; SettingsWithCheats(sum, extra, setUrl, 420);
-    const wchar_t *const val[NLINKFIELDS] = { lv, gpu1, cpu, winv, gameUrl, setUrl };
+    /* (The self-test's address has the same card, CPU and Windows on every PC: how much room the log and the measurements get depends on their length.) */
+    const wchar_t *const val[NLINKFIELDS] = { lv, g_testLog ? L"" : gpu1, g_testLog ? L"Intel(R) Xeon(R) Processor @ 2.10GHz" : cpu,
+                                              g_testLog ? L"Windows 10  (build 19043)" : winv, gameUrl, setUrl };
     IssueUrl(url, val, lg.p ? lg.p : "", s.exitKnown && s.exitCode, m);
     free(lg.p);
     if (open) ShellExecuteW(NULL, L"open", url, NULL, NULL, SW_SHOWNORMAL);

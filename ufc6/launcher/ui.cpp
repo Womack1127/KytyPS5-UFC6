@@ -4024,6 +4024,8 @@ static int ReportScreenTest(void)
         "windows-sched: power saving off: asked speed+timers, Windows said yes, now: speed+timers; priority: asked above normal, Windows said yes, now: above normal\nwindows-sched: Zqxvy\n";
     static const char FIELD[] = "&measure=gt-where%3A%20first%3D21.9%20wait%3D18.8%20cpu%3D89%20%7C%20regs%3D8.1%20%7C%20idle%3D9.0%20card%3D0.7%20cap%3D0.0%20other%3D1.8%20%7C%20draws%3D1816%20disp%3D322%20fps%3D54%20looks%3D2670%0A"
         "gt-cache%3A%20cache%3D38.0%20buffers%3D15.3%20%7C%20buf%3D9412%2F8105%20pso%3D1392%2F1240%0Agt-buffers%3A%20all%3D15.3%20", LEFT[] = "%0Alauncher%3A%20no%20room%20here%20for%20";
+    /* On a PC where the other fields are longer the names of the lines that are left out do not fit, then only their number, then only this line. */
+    static const char FEWER[] = "%0Alauncher%3A%203%20more%20in%20report.txt", ELSEWHERE[] = "&measure=launcher%3A%20the%20measurements%20are%20in%20report.txt";
     char *en[2] = { NULL, NULL }, *now[2], *kept[2] = { NULL, NULL }; int bad = 0;
     GetTempPathW(MAX_PATH, tmp); _snwprintf(root, MAX_PATH - 1, L"%s_ufc6-report-%lu-%lu-", tmp, GetCurrentProcessId(), GetTickCount()); root[MAX_PATH - 2] = 0;
     _snwprintf(p, MAX_PATH, L"%slog", root); p[MAX_PATH - 1] = 0; CreateDirectoryW(p, NULL);
@@ -4035,7 +4037,7 @@ static int ReportScreenTest(void)
         LaunchReportTest(log, round == 1 ? L"v1.4" : L"v1.4-test1");
         UiLangSet(UILANG_EN);
         if (!OneReport(root, 0, &en[0], &en[1])) bad = 9227;
-        else if (round == 0 ? !strstr(en[1], FIELD) || !strstr(en[1], LEFT) || !strstr(en[0], "latency: n 222, out 0, <player> 1\r\nwindows-sched: <player>\r\n") || !strstr(en[0], "\r\nMEASUREMENTS") || !strstr(en[0], "\r\ngt-where: first=21.9")
+        else if (round == 0 ? !(strstr(en[1], FIELD) ? strstr(en[1], LEFT) || strstr(en[1], FEWER) : strstr(en[1], ELSEWHERE)) || !strstr(en[0], "latency: n 222, out 0, <player> 1\r\nwindows-sched: <player>\r\n") || !strstr(en[0], "\r\nMEASUREMENTS") || !strstr(en[0], "\r\ngt-where: first=21.9")
                             : strstr(en[1], "&measure=") || strstr(en[0], "MEASUREMENTS") || strstr(en[0], "gt-where")) bad = 9218;
         if (!bad && (strstr(en[0], "Zqxvy") || strstr(en[1], "Zqxvy"))) bad = 9217;
         for (int l = 0; l < UiLangCount() && !bad && round < 2; l++) {   /* the test language, then every real one */
