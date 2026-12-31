@@ -763,6 +763,15 @@ static void AutoInstall(wchar_t id[17], int make)
     }
 }
 
+/* Two more windows of the draw workers' lines (MeasureForks), last in field 4: they are the first that give way. The room is that of a game without a
+   crash, so that the sizes of the two kinds of report are the same thing to think about. m: MeasureFind has filled it, or found nothing. */
+static void AutoForks(Buf *f, const Measure *m, char *lines)
+{
+    const int room = AUTO_MOST[0][3] - (int)f->n - 2;
+    if (!m || !lines || room <= 0 || !MeasureForks(m, room, lines)) return;
+    BufAdd(f, "\n\n", 2); BufAdd(f, lines, strlen(lines));
+}
+
 /* What is sent. log: the play log, or a start and an end of it (ReadTrimmed). In English, whatever the launcher's language is. */
 static void AutoFill(AutoReport *r, const AutoJob *j, const Buf *log)
 {
@@ -787,9 +796,10 @@ static void AutoFill(AutoReport *r, const AutoJob *j, const Buf *log)
     Measure *m = (Measure *)malloc(sizeof *m); char *lines = (char *)malloc(MTEXT);
     if (m && lines && MeasureFind(p, log->n, m)) BufAdd(&r->f[3], lines, (size_t)MeasureText(m, NML, 1, lines));
     else BufAdd(&r->f[3], NOLINES, sizeof NOLINES - 1);
-    free(m); free(lines);
     char hitch[NHITCH][HITCHLINE + 1]; int counted[2]; n = LaunchWorstHitches(p, hitch, counted);
     if (HitchText(hitch, n, counted, w, 800)) BufF(&r->f[3], L"\n\n%s", w);
+    AutoForks(&r->f[3], m, lines);
+    free(m); free(lines);
 
     size_t k = log->n < 200000 ? log->n : 200000;                        /* more than enough for AUTOMAX letters; a line that is cut here goes */
     while (k < log->n && k > 0 && p[k - 1] != '\n') k--;

@@ -2073,10 +2073,10 @@ static const struct { const char *start, *name; int kind; const char *last; } ME
        are not, no word says so: that word took room from a line that was in the link before there were these rows. */
     { "core reserve: ",        "core reserve",      MK_NEWEST, NULL },
     { "fork-draws: forks=",    "fork-draws",        MK_BEFORE, "" },
-    { "gt-fork2:",             "gt-fork2",          MK_WINDOW, "both-prepared" },   /* these two only with Multi-thread rendering */
-    { "gt-fork:",              "gt-fork",           MK_WINDOW, "all" },
+    { "gt-fork:",              "gt-fork",           MK_WINDOW, "all" },           /* these two only with Multi-thread rendering, in this order (forkwhat.py) */
+    { "gt-fork2:",             "gt-fork2",          MK_WINDOW, "both-prepared" },
 };
-enum { NML = sizeof MEASURES / sizeof MEASURES[0], MW_EXTRA = NML - 4 };
+enum { NML = sizeof MEASURES / sizeof MEASURES[0], MW_EXTRA = NML - 4, MW_FORK = NML - 2, NMORE = 3 };
 
 /* A line of the play log that says nothing about why the game ended: empty, one of the two fixed lines, the counts
    behind a "hitch:" line (the long frames have a field of their own in the form, see LaunchWorstHitches), or one of the
@@ -2339,7 +2339,8 @@ static int LaunchWorstHitches(const char *log, char out[NHITCH][HITCHLINE + 1], 
    copied as the engine wrote them. The "gt-" lines are the heaviest 30 seconds of the run. */
 enum { MR_WHOLE, MR_DRAWS, MR_CORE, MR_LIMIT, MR_MARKS, NMR };            /* why 30 seconds are no evidence */
 enum { MLINE = 2000 };                                                 /* a longer line is none of the engine's */
-typedef struct { const char *l[NML]; int n[NML]; int refused[NMR], none; char cards[96]; } Measure;   /* none: no 30 seconds count; cards: 74 with the largest numbers */
+typedef struct { const char *l[NML]; int n[NML]; int refused[NMR], none; char cards[96];
+    struct { double draws; const char *l[3]; int n[3]; } heavy[2][NMORE]; } Measure;   /* heavy: see MeasureForks */   /* none: no 30 seconds count; cards: 74 with the largest numbers */
 
 static int MeasureNumber(const char *l, int n)   /* the length of "12", "9.4", "12k" or "?" at the start of l, 0: no number */
 {
@@ -2462,6 +2463,15 @@ static int MeasureFind(const char *log, size_t size, Measure *m)
             if (why >= 0) m->refused[why]++;
             for (int b = 0; b < (why < 0 ? 2 : 1); b++) {
                 double draws = MeasureValue(l, n, "draws");
+                if (part[MW_FORK] && part[MW_FORK + 1]) {                 /* the heaviest with these two lines, the first of equals in front */
+                    int at = NMORE;
+                    while (at > 0 && (!m->heavy[b][at - 1].l[0] || draws > m->heavy[b][at - 1].draws)) at--;
+                    if (at < NMORE) {
+                        memmove(&m->heavy[b][at + 1], &m->heavy[b][at], (size_t)(NMORE - 1 - at) * sizeof m->heavy[b][0]);
+                        m->heavy[b][at].draws = draws;
+                        for (int i = 0; i < 3; i++) { const int row = i ? MW_FORK + i - 1 : MW_WHERE; m->heavy[b][at].l[i] = part[row]; m->heavy[b][at].n[i] = len[row]; }
+                    }
+                }
                 if (draws <= heaviest[b]) continue;
                 heaviest[b] = draws;
                 for (int i = 0; i < NML; i++) if (MEASURES[i].kind == MK_WINDOW) { best[b].l[i] = part[i]; best[b].n[i] = len[i]; }
@@ -2512,6 +2522,25 @@ static int MeasureText(const Measure *m, int most, int names, char out[MTEXT])
     for (int i = most; i < MW_EXTRA; i++) if (m->l[i] && ++left && names) k += sprintf(out + k, "%s%s", left > 1 ? ", " : "launcher: no room here for ", MEASURES[i].name);
     if (left) k += names ? sprintf(out + k, " (see report.txt)") : sprintf(out + k, "launcher: %d more in report.txt", left);
     else if (k) k--;
+    out[k] = 0;
+    return k;
+}
+
+/* For the report that goes by itself: "gt-where:", "gt-fork:" and "gt-fork2:" of the heaviest 30 seconds that MeasureText does not have (it has the
+   heaviest one whole), so that a game shows three of them. The heaviest first, whole windows only, at most `room` bytes: the lightest gives way first. The
+   same choice as for the one: if there are 30 seconds that count, only those. */
+enum { MFORKS = NMORE * 3 * (MLINE + 1) + 1 };
+static int MeasureForks(const Measure *m, int room, char out[MFORKS])
+{
+    int k = 0;
+    for (int i = 0; i < NMORE; i++) {
+        int all = 0;
+        if (!m->heavy[!m->none][i].l[0]) break;
+        if (m->heavy[!m->none][i].l[0] == m->l[MW_WHERE]) continue;
+        for (int x = 0; x < 3; x++) all += m->heavy[!m->none][i].n[x] + 1;
+        if (k + all > room) break;
+        for (int x = 0; x < 3; x++) { memcpy(out + k, m->heavy[!m->none][i].l[x], (size_t)m->heavy[!m->none][i].n[x]); k += m->heavy[!m->none][i].n[x]; out[k++] = '\n'; }
+    }
     out[k] = 0;
     return k;
 }
@@ -3949,7 +3978,7 @@ static int SelfTestFrames(const wchar_t *url, const wchar_t *plain, const Measur
 /* The measuring lines in the problem report (9240 to 9249). 0 = all fine. */
 static int SelfTestMeasure(int rounds)
 {
-    static char lg[60000], want[MTEXT], got[2100], other[2100], text[MTEXT]; static wchar_t url[LINKMAX + 2], plain[LINKMAX + 2], big[420]; static Measure m;
+    static char lg[60000], want[MTEXT], got[6000], other[2100], text[MTEXT]; static wchar_t url[LINKMAX + 2], plain[LINKMAX + 2], big[420]; static Measure m;
     static const wchar_t *const FIELDS[NLINKFIELDS] = { L"Launcher: v1.4-test1 (public)", L"Card, 8 GB", L"CPU", L"Windows 11", L"PPSA23566 01.006.000", L"High" };
     const wchar_t *full[NLINKFIELDS];
     static const char HEAD[] = "Fork build x 1\r\nwindows-sched: power saving off: asked speed+timers, Windows said yes, now: speed+timers; priority: asked above normal, Windows said yes, now: above normal\r\n"
@@ -3976,7 +4005,7 @@ static int SelfTestMeasure(int rounds)
     n += sprintf(want + n, "launcher: card-memory lines in this run: 2 tight, 1 failed\n");
     n += SelfTestTake(want + n, strstr(lg, "now at 120s") - 13, "card-memory: "); n += SelfTestTake(want + n, lg, "latency: n 3,"); n += SelfTestTake(want + n, text, "gt-stops: ");
     n += SelfTestTake(want + n, text, "gt-draw: "); n += SelfTestTake(want + n, HEAD, "windows-sched: "); n += SelfTestTake(want + n, lg, "fork-runs: s=5.0 frames=3 ");
-    n += SelfTestTake(want + n, CORE, "core reserve: "); n += SelfTestTake(want + n, lg, "fork-draws: forks=3 "); n += SelfTestTake(want + n, text, "gt-fork2: "); n += SelfTestTake(want + n, text, "gt-fork: ");
+    n += SelfTestTake(want + n, CORE, "core reserve: "); n += SelfTestTake(want + n, lg, "fork-draws: forks=3 "); n += SelfTestTake(want + n, text, "gt-fork: "); n += SelfTestTake(want + n, text, "gt-fork2: ");
     want[n - 1] = 0;
     if (SelfTestFind(lg, &m) != MW_EXTRA - 2 || m.none) return 9240;           /* all kinds but the two of a speed-up in testing (tries_test.inc) */
     if (MeasureText(&m, NML, 1, text) != (int)strlen(want) || strcmp(text, want)) return 9240;
@@ -4049,6 +4078,34 @@ static int SelfTestMeasure(int rounds)
         if (!SelfTestFind("card-memory: rescued at 20s, 5990 of 7168 MiB, emptied 12 idle, 3 kept, retry ok: cached buffers 812; freed 1576\r\ncard-memory: tight at 1\r\n", &m) ||
             strcmp(m.cards, "launcher: card-memory lines in this run: 1 tight, 0 failed")) return 9244;
         memset(&m, 0x7F, sizeof m); if (snprintf(NULL, 0, "%s lines in this run: %d tight, %d failed", "launcher: card-memory", INT_MIN, INT_MIN) >= (int)sizeof m.cards) return 9244;
+    }
+
+    /* three heaviest windows of a game: the one that is whole, and two more */
+    {   static const struct { int draws[6], cpu[6], parts[6], want[4], none; } GAME[] = {
+            { { 1600, 2100, 1700, 310, 4000, 1890 }, { 89, 89, 89, 89, 50, 89 }, { 31, 31, 31, 31, 31, 31 }, { 1890, 1700 }, 0 },          /* neither the menu nor the one without a core */
+            { { 1890, 2100, 1700, 1600, 1890, 1500 }, { 89, 89, 89, 89, 89, 89 }, { 31, 31, 31, 31, 31, 31 }, { 1890, 1890 }, 0 },         /* two of the same weight are two */
+            { { 1600, 2100, 1700, 310, 2500, 1890 }, { 89, 89, 89, 89, 89, 89 }, { 31, 31, 31, 31, 15, 31 }, { 2100, 1890, 1700 }, 0 },    /* the whole one has no such lines */
+            { { 310, 2100, 330, 320, 340, 0 }, { 89, 89, 89, 89, 89, 0 }, { 31, 15, 31, 31, 31, 0 }, { 340, 330, 320 }, 0 },               /* a menu is none that counts: see below */
+            { { 310, 330, 320, 0, 0, 0 }, { 89, 89, 89, 0, 0, 0 }, { 31, 31, 31, 0, 0, 0 }, { 320, 310 }, 1 },                              /* nothing counts: the heaviest of all, as for the whole one */
+            { { 1890, 0, 0, 0, 0, 0 }, { 89, 0, 0, 0, 0, 0 }, { 31, 0, 0, 0, 0, 0 }, { 0 }, 0 } };
+        for (int g = 0; g < (int)(sizeof GAME / sizeof GAME[0]); g++) for (int room = 0; room < 3; room++) {
+            int size = 0, one = 0, windows = 0;
+            for (k = 0, n = 0; n < 6 && GAME[g].draws[n]; n++) { k += SelfTestWindow(lg + k, GAME[g].draws[n], GAME[g].cpu[n], "15.3", GAME[g].parts[n]); k += sprintf(lg + k, "x\r\n"); }
+            if (!SelfTestFind(lg, &m) || m.none != GAME[g].none) return 9244;
+            while (g != 3 && windows < 4 && GAME[g].want[windows]) windows++;
+            for (want[0] = 0, n = 0; n < windows; n++) {
+                char at[60]; sprintf(at, "| draws=%d disp", GAME[g].want[n]);
+                const int first = size; SelfTestWindow(got, GAME[g].want[n], 89, "15.3", 31);
+                if (!strstr(got, at)) return 9244;
+                size += SelfTestTake(want + size, got, "gt-where: "); size += SelfTestTake(want + size, got, "gt-fork: "); size += SelfTestTake(want + size, got, "gt-fork2: ");
+                if (!n) one = size - first;
+            }
+            /* all the room there is, one letter too little (the lightest goes), and one too little for a single one */
+            n = MeasureForks(&m, room == 0 ? size : room == 1 ? size - 1 : one - 1, text);
+            if (room == 1 && size) { char *cut = want; for (int w = 0, x = 0; x < 3 * (windows - 1); x++) { cut = strchr(cut, '\n') + 1; (void)w; } *cut = 0; }
+            if (room == 2) want[0] = 0;
+            if (n != (int)strlen(want) || strcmp(text, want)) return 9244;
+        }
     }
 
     /* less and less room, without a crash: the third and the second long frame give way to the three lines; whole lines, the last one goes first */

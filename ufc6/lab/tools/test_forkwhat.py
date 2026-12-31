@@ -10,6 +10,7 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 import forkwhat as f
+import gtdecide as d
 import gtwhere as g
 
 # 100 frames of 2,000 draws, with round numbers. Every expected value below is worked out by hand from these.
@@ -99,6 +100,19 @@ class Ceilings(unittest.TestCase):
         double = f.report(["a"], [f.read(TWO + TWO)], 1500)
         self.assertIn("200 / 10.0% / 800", double)
         self.assertIn("2 times 30 s", double)
+
+    def test_windows_of_one_report(self):  # Three windows of one game, as field 4 of a report has them: one PC, and each window by itself.
+        where = "gt-where: first=21.9 wait=18.8 cpu=89 | regs=8.1 tests=1.1 find=8.6 start=1.3 cache=38 record=9.4 events=13 fork=1.3 | idle=9.0 card=0.7 upload=2.6 join=4.6 cap=0.0 other=1.8 | draws=2000 disp=322 fps=50 looks=2670\n"
+        lighter = TWO.replace("draws=200000", "draws=160000").replace("s=2.0", "s=1.6")
+        report = where + TWO + "core reserve: 6 physical cores\n\nLong frames: 1 in play\n\n" + where + TWO + where + lighter
+        pc = f.read(report)
+        self.assertEqual((len(pc["fork"]), pc["broken"]), (3, 0))
+        text = f.report(["a"], [pc], 1500)
+        self.assertIn("a: 3 times 30 s of fights", text)
+        self.assertNotIn("all PCs", text)
+        self.assertIn("2000, 50: 20%, 7%, 45% / 50% / 55%; 2000, 50: 20%, 7%, 45% / 50% / 55%; 1600, 62: 25%, 9%, 56% / 62% / 69%", text)
+        self.assertEqual(g.sum_up(g.read(report), 1500)["lines"], 3)
+        self.assertEqual(d.read(report)["refused"], {})  # (gtdecide.py needs whole windows. It does not call these damaged.)
 
     def test_all_pcs(self):  # Each PC counts the same: 10% and 20% are 15%.
         other = TWO.replace("third=90000/93000", "third=110000/113000").replace("quarter=100000", "quarter=110000")
