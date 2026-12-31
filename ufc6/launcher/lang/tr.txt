@@ -1319,11 +1319,6 @@ en: Set all moves to %d
 to: Tümünü seviye %d yap
 
 # at: Frame of the window (sidebar, top, bottom line)
-# note: Small line under the name, about 28 letters
-en: Launcher for UFC 6
-to: UFC 6 için launcher
-
-# at: Frame of the window (sidebar, top, bottom line)
 # note: Small title over the menu
 en: LAUNCHER
 to: =
@@ -1445,7 +1440,7 @@ en: A new version is available: %s (you have %s).\n\nWhat's new:\n%.1600s%s\n\nU
 to: Yeni bir sürüm var: %s (sizdeki sürüm: %s).\n\nYenilikler:\n%.1600s%s\n\nŞimdi güncellensin mi? Yaklaşık 100 MB. Launcher kapanır, yeni dosyaları bu klasörün üzerine kopyalar ve yeniden açılır. Ayarlarınız, oyun kayıtlarınız, gölgelendirici önbelleğiniz ve DLSS dosyanız kalır.\n\nEvet = şimdi güncelle     Hayır = bir sonraki açılışta hatırlat     İptal = bu sürümü atla
 
 # at: Title of the message box: a new version is there
-# note: %s = Womack Launcher. Title of the box
+# note: %s = Haymaker by Womack. Title of the box
 en: %s update
 to: %s güncellemesi
 
@@ -2989,3 +2984,6 @@ to: Imanari
 #   was to: --user-name ile iletilen yerel profil adı (1-16 bayt).
 #   was en: This is a test version. After a game it can send us a report by itself (at most five a day), so that we see what to fix. May it?\n\nWhat is sent, as text:\n  - the parts of your PC: CPU, graphics card and driver, memory, Windows version, screen\n  - the launcher's version, language and settings, and the cheats that are on\n  - the game's version, how long it ran and how it ended\n  - the start and the end of the game's log, and its speed measurements\n  - a random number, so that we can tell which reports come from the same launcher, and how many reports were left out\n\nBefore that, the launcher takes out your Windows user name, your PC's name, your player name and all folder paths. Nothing else from your PC is sent: no saves, no pictures, no other files.\n\nThe reports go to a Google form that belongs to this project, and the project's developers read them. As with any website, Google's servers see the internet address of your PC. We do not get it. Google also stores the time of each report.\n\nIf the launcher was closed when the game ended, the report goes out at the launcher's next start.\n\nYou can switch this off at any time under Settings > Advanced. There you can also read the last report that was sent.
 #   was to: Bu bir test sürümüdür. Bir oyundan sonra, neyi düzeltmemiz gerektiğini görebilmemiz için bize kendiliğinden bir rapor gönderebilir (günde en fazla beş). Göndersin mi?\n\nMetin olarak gönderilenler:\n  - bilgisayarınızın parçaları: CPU, ekran kartı ve sürücüsü, bellek, Windows sürümü, ekran\n  - launcher'ın sürümü, dili ve ayarları ile açık olan hileler\n  - oyunun sürümü, ne kadar süre çalıştığı ve nasıl sona erdiği\n  - oyun günlüğünün başı ve sonu ile hız ölçümleri\n  - hangi raporların aynı launcher'dan geldiğini anlayabilmemiz için rastgele bir sayı ve kaç raporun gönderilmeden atlandığı\n\nBundan önce launcher, Windows kullanıcı adınızı, bilgisayar adınızı, oyuncu adınızı ve tüm klasör yollarını çıkarır. Bilgisayarınızdan başka hiçbir şey gönderilmez: kayıtlı oyunlar, resimler veya başka dosyalar gönderilmez.\n\nRaporlar bu projeye ait bir Google formuna gider ve onları projenin geliştiricileri okur. Her web sitesinde olduğu gibi, Google'ın sunucuları bilgisayarınızın internet adresini görür. Biz bu adresi almayız. Google ayrıca her raporun saatini kaydeder.\n\nOyun sona erdiğinde launcher kapalıysa rapor, launcher'ın bir sonraki açılışında gönderilir.\n\nBunu istediğiniz zaman Ayarlar > Gelişmiş bölümünden kapatabilirsiniz. Son gönderilen raporu da orada okuyabilirsiniz.
+#
+#   was en: Launcher for UFC 6
+#   was to: UFC 6 için launcher

@@ -953,7 +953,7 @@ static int AutoLeaks(const Buf *body, const AutoForm *form, const SweepNames *na
 }
 
 /* ---------------------------------------------------------------- sending */
-static const char AUTO_HEAD[] = "Womack Launcher: the last report that it sent, or tried to send, by itself. These six texts are all of it, letter by letter.\r\n";
+static const char AUTO_HEAD[] = "Haymaker by Womack: the last report that it sent, or tried to send, by itself. These six texts are all of it, letter by letter.\r\n";
 static void AutoCopyPath(const LaunchConfig *cfg, int file, wchar_t out[MAX_PATH])
 {
     wchar_t dir[MAX_PATH]; JoinPath(dir, MAX_PATH, cfg->runDir, L"_Reports");

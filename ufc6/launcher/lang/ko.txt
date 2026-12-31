@@ -1319,11 +1319,6 @@ en: Set all moves to %d
 to: 모든 기술을 %d레벨로
 
 # at: Frame of the window (sidebar, top, bottom line)
-# note: Small line under the name, about 28 letters
-en: Launcher for UFC 6
-to: UFC 6 런처
-
-# at: Frame of the window (sidebar, top, bottom line)
 # note: Small title over the menu
 en: LAUNCHER
 to: 런처
@@ -1445,7 +1440,7 @@ en: A new version is available: %s (you have %s).\n\nWhat's new:\n%.1600s%s\n\nU
 to: 새 버전이 있습니다: %s(현재 버전: %s).\n\n새로운 내용:\n%.1600s%s\n\n지금 업데이트하시겠습니까? 약 100MB입니다. 런처가 닫히고, 이 폴더에 새 파일을 덮어쓴 다음 다시 열립니다. 설정, 저장 데이터, 셰이더 캐시, DLSS 파일은 그대로 유지됩니다.\n\n예 = 지금 업데이트     아니요 = 다음 실행 때 다시 알림     취소 = 이 버전 건너뛰기
 
 # at: Title of the message box: a new version is there
-# note: %s = Womack Launcher. Title of the box
+# note: %s = Haymaker by Womack. Title of the box
 en: %s update
 to: %s 업데이트
 
@@ -2989,3 +2984,6 @@ to: 서브미션: 이마나리 롤
 #   was to: --user-name으로 전달되는 로컬 프로필 이름입니다(1~16바이트, 한글 5자까지).
 #   was en: This is a test version. After a game it can send us a report by itself (at most five a day), so that we see what to fix. May it?\n\nWhat is sent, as text:\n  - the parts of your PC: CPU, graphics card and driver, memory, Windows version, screen\n  - the launcher's version, language and settings, and the cheats that are on\n  - the game's version, how long it ran and how it ended\n  - the start and the end of the game's log, and its speed measurements\n  - a random number, so that we can tell which reports come from the same launcher, and how many reports were left out\n\nBefore that, the launcher takes out your Windows user name, your PC's name, your player name and all folder paths. Nothing else from your PC is sent: no saves, no pictures, no other files.\n\nThe reports go to a Google form that belongs to this project, and the project's developers read them. As with any website, Google's servers see the internet address of your PC. We do not get it. Google also stores the time of each report.\n\nIf the launcher was closed when the game ended, the report goes out at the launcher's next start.\n\nYou can switch this off at any time under Settings > Advanced. There you can also read the last report that was sent.
 #   was to: 테스트 버전입니다. 게임이 끝난 뒤 런처가 저희에게 보고서를 자동으로 보낼 수 있습니다(하루 최대 5건). 무엇을 고쳐야 하는지 확인하기 위한 것입니다. 보내도 될까요?\n\n텍스트로 전송되는 내용:\n  - PC 부품: CPU, 그래픽 카드와 드라이버, 메모리, Windows 버전, 화면\n  - 런처의 버전, 언어, 설정과 켜져 있는 치트\n  - 게임 버전, 실행된 시간, 종료된 방식\n  - 게임 로그의 처음과 끝 부분, 그리고 속도 측정값\n  - 같은 런처에서 온 보고서를 구분하기 위한 임의의 숫자, 그리고 보내지 않고 건너뛴 보고서 수\n\n보내기 전에 런처가 Windows 사용자 이름, PC 이름, 플레이어 이름과 모든 폴더 경로를 제거합니다. 그 밖에는 PC에서 아무것도 전송되지 않습니다. 세이브 파일도, 사진도, 다른 파일도 보내지 않습니다.\n\n보고서는 이 프로젝트 소유의 Google 설문지로 전송되며, 프로젝트 개발자들이 읽습니다. 다른 웹사이트와 마찬가지로 Google 서버는 PC의 인터넷 주소를 볼 수 있습니다. 저희는 그 주소를 받지 않습니다. Google은 각 보고서의 시간도 저장합니다.\n\n게임이 끝났을 때 런처가 닫혀 있었다면 보고서는 다음에 런처를 시작할 때 전송됩니다.\n\n설정 > 고급에서 언제든지 끌 수 있습니다. 거기에서 마지막으로 전송된 보고서도 읽을 수 있습니다.
+#
+#   was en: Launcher for UFC 6
+#   was to: UFC 6 런처

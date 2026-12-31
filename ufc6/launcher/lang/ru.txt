@@ -1319,11 +1319,6 @@ en: Set all moves to %d
 to: Всем приемам уровень %d
 
 # at: Frame of the window (sidebar, top, bottom line)
-# note: Small line under the name, about 28 letters
-en: Launcher for UFC 6
-to: Лаунчер для UFC 6
-
-# at: Frame of the window (sidebar, top, bottom line)
 # note: Small title over the menu
 en: LAUNCHER
 to: ЛАУНЧЕР
@@ -1445,7 +1440,7 @@ en: A new version is available: %s (you have %s).\n\nWhat's new:\n%.1600s%s\n\nU
 to: Вышла новая версия: %s (у вас %s).\n\nЧто нового:\n%.1600s%s\n\nОбновить сейчас? Около 100 МБ. Лаунчер закроется, скопирует новые файлы поверх этой папки и откроется снова. Ваши настройки, сохранения, кэш шейдеров и файл DLSS останутся.\n\nДа = обновить сейчас     Нет = напомнить при следующем запуске     Отмена = пропустить эту версию
 
 # at: Title of the message box: a new version is there
-# note: %s = Womack Launcher. Title of the box
+# note: %s = Haymaker by Womack. Title of the box
 en: %s update
 to: %s: обновление
 
@@ -2989,3 +2984,6 @@ to: Иманари
 #   was to: Имя локального профиля для --user-name (1–16 байт).
 #   was en: This is a test version. After a game it can send us a report by itself (at most five a day), so that we see what to fix. May it?\n\nWhat is sent, as text:\n  - the parts of your PC: CPU, graphics card and driver, memory, Windows version, screen\n  - the launcher's version, language and settings, and the cheats that are on\n  - the game's version, how long it ran and how it ended\n  - the start and the end of the game's log, and its speed measurements\n  - a random number, so that we can tell which reports come from the same launcher, and how many reports were left out\n\nBefore that, the launcher takes out your Windows user name, your PC's name, your player name and all folder paths. Nothing else from your PC is sent: no saves, no pictures, no other files.\n\nThe reports go to a Google form that belongs to this project, and the project's developers read them. As with any website, Google's servers see the internet address of your PC. We do not get it. Google also stores the time of each report.\n\nIf the launcher was closed when the game ended, the report goes out at the launcher's next start.\n\nYou can switch this off at any time under Settings > Advanced. There you can also read the last report that was sent.
 #   was to: Это тестовая версия. После игры она может сама отправить нам отчет (не больше пяти в день), чтобы мы видели, что нужно исправить. Можно?\n\nЧто отправляется, в виде текста:\n  - комплектующие вашего ПК: CPU, видеокарта и драйвер, память, версия Windows, экран\n  - версия, язык и настройки лаунчера, а также включенные читы\n  - версия игры, сколько она работала и как завершилась\n  - начало и конец журнала игры и ее замеры скорости\n  - случайное число, чтобы мы понимали, какие отчеты пришли от одного и того же лаунчера, и сколько отчетов было пропущено\n\nПеред этим лаунчер убирает имя пользователя Windows, имя вашего ПК, ваше имя игрока и все пути к папкам. Больше ничего с вашего ПК не отправляется: ни сохранения, ни изображения, ни другие файлы.\n\nОтчеты попадают в форму Google, которая принадлежит этому проекту, и их читают разработчики проекта. Как и у любого сайта, серверы Google видят интернет-адрес вашего ПК. Мы его не получаем. Google также сохраняет время каждого отчета.\n\nЕсли лаунчер был закрыт, когда игра завершилась, отчет будет отправлен при следующем запуске лаунчера.\n\nЭто можно отключить в любой момент: Настройки > Дополнительно. Там же можно прочитать последний отправленный отчет.
+#
+#   was en: Launcher for UFC 6
+#   was to: Лаунчер для UFC 6

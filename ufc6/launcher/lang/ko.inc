@@ -302,7 +302,6 @@ static const LangText LANG_TEXT_ko[] = {
     { L"Last start: FSR on base PS5.", L"\xC9C0\xB09C \xC2E4\xD589: \xC77C\xBC18 PS5 \xBAA8\xB4DC\xC5D0\xC11C FSR \xC0AC\xC6A9." },
     { L"Last start: PS5 Pro mode kept, this game's code was not recognised.", L"\xC9C0\xB09C \xC2E4\xD589: PS5 Pro \xBAA8\xB4DC \xC720\xC9C0\xB428. \xC774 \xAC8C\xC784\xC758 \xCF54\xB4DC\xB97C \xC778\xC2DD\xD558\xC9C0 \xBABB\xD588\xC2B5\xB2C8\xB2E4." },
     { L"Launcher files are incomplete (%s). Extract the whole zip again into one folder.", L"\xB7F0\xCC98 \xD30C\xC77C\xC774 \xC644\xC804\xD558\xC9C0 \xC54A\xC2B5\xB2C8\xB2E4(%s). zip \xD30C\xC77C \xC804\xCCB4\xC758 \xC555\xCD95\xC744 \xD55C \xD3F4\xB354\xC5D0 \xB2E4\xC2DC \xD478\xC138\xC694." },
-    { L"Launcher for UFC 6", L"UFC 6 \xB7F0\xCC98" },
     { L"Launcher language", L"\xB7F0\xCC98 \xC5B8\xC5B4" },
     { L"Left", L"\xC67C\xCABD" },
     { L"Left click", L"\xB9C8\xC6B0\xC2A4 \xC67C\xCABD" },

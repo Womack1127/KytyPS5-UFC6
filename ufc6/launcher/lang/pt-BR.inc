@@ -302,7 +302,6 @@ static const LangText LANG_TEXT_pt_BR[] = {
     { L"Last start: FSR on base PS5.", L"Da \x00FAltima vez: FSR no PS5 base." },
     { L"Last start: PS5 Pro mode kept, this game's code was not recognised.", L"Da \x00FAltima vez, o modo PS5 Pro foi mantido: o c\x00F3" L"digo deste jogo n\x00E3o foi reconhecido." },
     { L"Launcher files are incomplete (%s). Extract the whole zip again into one folder.", L"Os arquivos do launcher est\x00E3o incompletos (%s). Extraia o zip inteiro de novo em uma \x00FAnica pasta." },
-    { L"Launcher for UFC 6", L"Launcher para UFC 6" },
     { L"Launcher language", L"Idioma do launcher" },
     { L"Left", L"Esquerda" },
     { L"Left click", L"Clique esquerdo" },

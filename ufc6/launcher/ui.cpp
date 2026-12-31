@@ -2022,7 +2022,7 @@ static void Chrome(int W, int H)
     /* Brand: the mark and the name */
     Mark(S(18), S(16), S(34));
     Text(F_PLAY, TXT, S(62), S(14), S(150), S(20), BRAND_SHORT, 0);
-    Text(F_SMALL, TXT3, S(62), S(34), S(150), S(16), Tr(BRAND_TAG), 0);
+    Text(F_SMALL, TXT3, S(62), S(34), S(150), S(16), BRAND_TAG, 0);
 
     static const wchar_t *ico[] = { L"\xE945", L"\xE77B", L"\xE7BF", L"\xE7FC", L"\xE8FD", L"\xE768", L"\xE713", L"\xE765" };
     int y = S(72);

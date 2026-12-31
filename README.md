@@ -2,7 +2,7 @@
 
 A fork of [peepoxx/KytyPS5](https://github.com/peepoxx/KytyPS5), itself a modified
 [KytyPS5](https://github.com/KytyPS5/KytyPS5), tuned for **EA Sports UFC 6 (PPSA23566, v01.006.000)** on PC,
-with its own launcher, **Womack Launcher**. The goal is a steady 60 fps in fights in
+with its own launcher, **Haymaker by Womack**. The goal is a steady 60 fps in fights in
 PS5 Pro mode at native 1440p + DLAA, with crowd, ray tracing and full shadows, on NVIDIA, AMD and Intel GPUs.
 Most of the engine work is general and helps other games too.
 
@@ -70,7 +70,7 @@ each fight frame.
   zones, Tracy zones, texture cache mismatch logging, mod logging (`loader/modLog*`).
 - **Input and audio**: DualSense haptics and controller fixes.
 
-**Womack Launcher (`ufc6/launcher/`)**: native Win32 app; its name and colors are set in `brand.h`. Home with PLAY, graphics presets (Low to Ultra, PS5 Pro +
+**Haymaker by Womack (`ufc6/launcher/`)**: native Win32 app; its name and colors are set in `brand.h`. Home with PLAY, graphics presets (Low to Ultra, PS5 Pro +
 DLSS), display, audio, controller and game settings, last session and logs, and the cheats (training, career,
 economy, fight, moves). It starts the engine with the A/B-tested engine switches and writes the game patch from
 `portheon-patch.json` for the chosen settings. `build.cmd` builds the public `UFC6-Launcher.exe`;

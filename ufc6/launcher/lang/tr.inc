@@ -302,7 +302,6 @@ static const LangText LANG_TEXT_tr[] = {
     { L"Last start: FSR on base PS5.", L"Son ba\x015Flatma: standart PS5'te FSR." },
     { L"Last start: PS5 Pro mode kept, this game's code was not recognised.", L"Son ba\x015Flatma: PS5 Pro modu a\x00E7\x0131k kald\x0131, bu oyunun kodu tan\x0131nmad\x0131." },
     { L"Launcher files are incomplete (%s). Extract the whole zip again into one folder.", L"Launcher dosyalar\x0131 eksik (%s). Zip dosyas\x0131n\x0131n tamam\x0131n\x0131 yeniden tek bir klas\x00F6re \x00E7\x0131kar\x0131n." },
-    { L"Launcher for UFC 6", L"UFC 6 i\x00E7in launcher" },
     { L"Launcher language", L"Launcher dili" },
     { L"Left", L"Sol" },
     { L"Left click", L"Sol t\x0131k" },

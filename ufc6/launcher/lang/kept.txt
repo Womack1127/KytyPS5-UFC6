@@ -9,8 +9,9 @@
 [screen]
 UFC 6  ==  the game's name
 UFC 5  ==  a game's name
-WOMACK  ==  the launcher's name (brand.h)
-Womack Launcher  ==  the launcher's name (brand.h), title of the window and the message boxes
+HAYMAKER  ==  the launcher's name (brand.h)
+by Womack  ==  the second line of the launcher's name (brand.h): whose it is, the same in every language
+Haymaker by Womack  ==  the launcher's name (brand.h), title of the window and the message boxes
 KYTY PS5  ·  %.6s  ==  the engine's name and the game's version number
 KYTY PS5  ==  the engine's name
 PS5 Pro · %s %s · %s  ==  names, and values that are translated by themselves

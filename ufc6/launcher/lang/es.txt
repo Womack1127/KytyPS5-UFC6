@@ -1319,11 +1319,6 @@ en: Set all moves to %d
 to: Todo al nivel %d
 
 # at: Frame of the window (sidebar, top, bottom line)
-# note: Small line under the name, about 28 letters
-en: Launcher for UFC 6
-to: Launcher para UFC 6
-
-# at: Frame of the window (sidebar, top, bottom line)
 # note: Small title over the menu
 en: LAUNCHER
 to: =
@@ -1445,7 +1440,7 @@ en: A new version is available: %s (you have %s).\n\nWhat's new:\n%.1600s%s\n\nU
 to: Hay una nueva versión disponible: %s (tienes la %s).\n\nNovedades:\n%.1600s%s\n\n¿Actualizar ahora? Son unos 100 MB. El launcher se cierra, copia los archivos nuevos sobre esta carpeta y se vuelve a abrir. Se conservan tus ajustes, tus partidas guardadas, la caché de shaders y el archivo de DLSS.\n\nSí = actualizar ahora     No = recordármelo la próxima vez     Cancelar = omitir esta versión
 
 # at: Title of the message box: a new version is there
-# note: %s = Womack Launcher. Title of the box
+# note: %s = Haymaker by Womack. Title of the box
 en: %s update
 to: Actualización de %s
 
@@ -2989,3 +2984,6 @@ to: Sumisión: Imanari
 #   was to: Nombre del perfil local que se pasa a --user-name (1-16 bytes).
 #   was en: This is a test version. After a game it can send us a report by itself (at most five a day), so that we see what to fix. May it?\n\nWhat is sent, as text:\n  - the parts of your PC: CPU, graphics card and driver, memory, Windows version, screen\n  - the launcher's version, language and settings, and the cheats that are on\n  - the game's version, how long it ran and how it ended\n  - the start and the end of the game's log, and its speed measurements\n  - a random number, so that we can tell which reports come from the same launcher, and how many reports were left out\n\nBefore that, the launcher takes out your Windows user name, your PC's name, your player name and all folder paths. Nothing else from your PC is sent: no saves, no pictures, no other files.\n\nThe reports go to a Google form that belongs to this project, and the project's developers read them. As with any website, Google's servers see the internet address of your PC. We do not get it. Google also stores the time of each report.\n\nIf the launcher was closed when the game ended, the report goes out at the launcher's next start.\n\nYou can switch this off at any time under Settings > Advanced. There you can also read the last report that was sent.
 #   was to: Esta es una versión de prueba. Después de una partida puede enviarnos un reporte automáticamente (como máximo cinco al día), para que veamos qué hay que arreglar. ¿Puede hacerlo?\n\nQué se envía, como texto:\n  - las piezas de tu PC: CPU, tarjeta gráfica y driver, memoria, versión de Windows, pantalla\n  - la versión, el idioma y los ajustes del launcher, y los trucos activados\n  - la versión del juego, cuánto tiempo estuvo abierto y cómo terminó\n  - el principio y el final del registro del juego, y sus mediciones de velocidad\n  - un número aleatorio, para saber qué reportes vienen del mismo launcher, y cuántos reportes no se enviaron\n\nAntes de eso, el launcher quita tu nombre de usuario de Windows, el nombre de tu PC, tu nombre de jugador y todas las rutas de carpetas. No se envía nada más de tu PC: ni partidas guardadas, ni imágenes, ni otros archivos.\n\nLos reportes van a un formulario de Google que pertenece a este proyecto, y los leen los desarrolladores del proyecto. Como con cualquier sitio web, los servidores de Google ven la dirección de internet de tu PC. Nosotros no la recibimos. Google también guarda la hora de cada reporte.\n\nSi el launcher estaba cerrado cuando terminó la partida, el reporte se envía la próxima vez que abras el launcher.\n\nPuedes desactivarlo cuando quieras en Ajustes > Avanzado. Ahí también puedes leer el último reporte enviado.
+#
+#   was en: Launcher for UFC 6
+#   was to: Launcher para UFC 6
