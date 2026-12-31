@@ -202,7 +202,7 @@ const LaunchOpt LOPTS[NLOPTS] = {   /*tr*/
       L"Show trophy unlock toast banners and play their sound.",
       NULL, LTAB_GAME, LK_TOGGLE, 0, 0, 0, 1, 1, 0, { 0 } },
     { "online", L"Online mode (Parsectagon)",
-      L"Turns on the Parsectagon overlay: online lobbies and its in-game menu (F10). Off keeps its menu and hotkeys out of the game.",
+      L"Online lobbies and a menu in the game (F10). Also turns on Two players, for your guest's controller. Off keeps its menu and hotkeys out of the game.",
       NULL, LTAB_GAME, LK_TOGGLE, 0, 0, 0, 1, 1, 0, { 0 } },
 
     /* ---- Advanced ---- */
@@ -503,6 +503,7 @@ static int ClampOpt(int i, int val)
     const LaunchOpt *o = &LOPTS[i];
     if (o->kind == LK_COLOR) return val;
     if (o->kind == LK_SEG) return (val >= 0 && val < o->nvals) ? val : o->def;
+    if (i == LO_TWO_PLAYERS && val == LTWO_NEVER) return val;
     if (o->kind == LK_TOGGLE || o->kind == LK_TOGGLE_INV) return (val == 0 || val == 1) ? val : o->def;
     if (o->kind == LK_SLIDER || o->kind == LK_LANG || o->kind == LK_GPU)
         return (val >= o->minVal && val <= o->maxVal) ? val : o->def;
@@ -720,6 +721,17 @@ int LaunchUsableUpscaler(const LaunchPc *pc, int pro, int fsrThere)
 /* DLSS or FSR without PS5 Pro mode. The patch rows and everything else stay as they are with PS5 Pro mode: only
    KYTY_TRINITY_MODE says 0, so the game draws its base PS5 picture and the upscaler still gets it. */
 int LaunchBaseUpscale(const int *v) { return v[LO_PRO] && v[LO_BASEUP]; }
+
+int LaunchTwoPlayers(const int *v) { return v[LO_TWO_PLAYERS] == LTWO_ON || (v[LO_ONLINE] && v[LO_TWO_PLAYERS] != LTWO_NEVER); }
+
+int LaunchClickSwitch(int *v, int opt)
+{
+    if (opt == LO_TWO_PLAYERS) { v[opt] = !LaunchTwoPlayers(v) ? LTWO_ON : v[LO_ONLINE] ? LTWO_NEVER : LTWO_OFF; return -1; }
+    v[opt] = !v[opt];
+    if (opt != LO_ONLINE || v[LO_TWO_PLAYERS] != LTWO_NEVER) return -1;
+    v[LO_TWO_PLAYERS] = LTWO_OFF;   /* Online mode turned off or on: the next time it brings Two players again */
+    return LO_TWO_PLAYERS;
+}
 
 int LaunchUpscalerMode(const char *log)
 {
@@ -1825,7 +1837,7 @@ int LaunchStart(const int *v, const LaunchConfig *cfg, wchar_t *msg, int n)
     /* Exact A/B-measured engine switch set (preserved verbatim from Play-perf.cmd / launch.c) */
     Env(L"KYTY_TRINITY_MODE", v[LO_PRO] && !LaunchBaseUpscale(v) ? L"1" : L"0");   /* a tester: KYTY_TRINITY_MODE=0 in launcher-env.txt does the same */
     Env(L"KYTY_OVERLAY_NAME", BRAND_OVERLAY);
-    Env(L"KYTY_TWO_PLAYERS", v[LO_TWO_PLAYERS] ? L"1" : NULL);
+    Env(L"KYTY_TWO_PLAYERS", LaunchTwoPlayers(v) ? L"1" : NULL);
     Env(L"KYTY_PARSECTAGON", v[LO_ONLINE] ? L"1" : NULL);   /* the overlay stays off in the engine without it */
     Env(L"KYTY_DLSS_DIR", v[LO_PRO] == 1 ? cfg->dlssDir : NULL);
     wchar_t fsrDir[MAX_PATH]; LaunchFsrDir(cfg, fsrDir, MAX_PATH);
@@ -3149,6 +3161,7 @@ static void ReportSettings(Buf *r, const int *v, int upMode)
         case LK_GPU:        if (x) _snwprintf(val, 64, L"GPU %d", x); else lstrcpynW(val, L"Auto", 64); break;
         default:            _snwprintf(val, 64, L"%d", x); break;
         }
+        if (i == LO_TWO_PLAYERS) lstrcpynW(val, x == LTWO_ON ? L"On" : LaunchTwoPlayers(v) ? L"On (by Online mode)" : v[LO_ONLINE] ? L"Off (turned off by hand with Online mode on)" : L"Off", 64);
         if (i == LO_PRO && x >= 0 && x < o->nvals) lstrcpynW(val, LaunchUpscalerName(v, x), 64);
         if (i == LO_BASEUP && x && upMode == LUP_KEPT) lstrcpynW(val, L"On (not found in this game: PS5 Pro mode kept)", 64);
         val[63] = 0;
@@ -4465,6 +4478,65 @@ static int SelfTestWinPower(const char *miniPatch)
     return bad;
 }
 
+/* Real starts, up to the start itself: who gets KYTY_TWO_PLAYERS. Then the switches as a player clicks them (9410 to 9416). */
+static int TwoPlayersStarts(const wchar_t *root, const char *miniPatch)
+{
+    static const struct { int two, online; const char *file; const wchar_t *want; } STARTS[] = {
+        { LTWO_OFF, 0, "", NULL }, { LTWO_ON, 0, "", L"1" }, { LTWO_OFF, 1, "", L"1" }, { LTWO_ON, 1, "", L"1" }, { LTWO_NEVER, 1, "", NULL },
+        { LTWO_NEVER, 0, "", NULL }, { LTWO_OFF, 1, "KYTY_TWO_PLAYERS=\n", NULL }, { LTWO_OFF, 0, "KYTY_TWO_PLAYERS=1\n", L"1" } };
+    static wchar_t env[32768];
+    wchar_t p[MAX_PATH], envTxt[MAX_PATH], msg[300];
+    LaunchConfig c; ZeroMemory(&c, sizeof c);
+    JoinPath(c.runDir, MAX_PATH, root, L"run"); JoinPath(c.gameDir, MAX_PATH, root, L"game"); JoinPath(c.dlssDir, MAX_PATH, root, L"dlss");
+    JoinPath(c.shaderDir, MAX_PATH, root, L"shaders"); wcscpy(c.userName, L"Player");
+    JoinPath(envTxt, MAX_PATH, c.runDir, L"launcher-env.txt");
+    JoinPath(p, MAX_PATH, c.runDir, L"portheon-patch.json"); if (!PutText(p, miniPatch)) return 9410;
+    JoinPath(p, MAX_PATH, c.runDir, L"kyty_emulator.exe");   if (!PutText(p, "x")) return 9410;
+    JoinPath(p, MAX_PATH, c.gameDir, L"eboot.bin");          if (!PutText(p, "x")) return 9410;
+    int v[NLOPTS]; for (int i = 0; i < NLOPTS; i++) v[i] = LOPTS[i].def;
+    v[LO_PRO] = 0;
+    for (int i = 0; i < (int)(sizeof STARTS / sizeof STARTS[0]); i++) {
+        v[LO_TWO_PLAYERS] = STARTS[i].two; v[LO_ONLINE] = STARTS[i].online;
+        Env(L"KYTY_TWO_PLAYERS", STARTS[i].want ? NULL : L"1");   /* left from outside: does not count */
+        if (!PutText(envTxt, STARTS[i].file) || LaunchStart(v, &c, msg, 300)) return 9410;
+        KytyEnv(env, 32768);
+        if (!EnvIs(env, L"KYTY_TWO_PLAYERS", STARTS[i].want)) return 9411;
+    }
+    v[LO_TWO_PLAYERS] = v[LO_ONLINE] = 0;
+    if (LaunchClickSwitch(v, LO_ONLINE) != -1 || v[LO_TWO_PLAYERS] != LTWO_OFF || !LaunchTwoPlayers(v)) return 9412;       /* Online on: two players, and nothing else is stored */
+    if (LaunchClickSwitch(v, LO_ONLINE) != -1 || LaunchTwoPlayers(v)) return 9412;                                       /* off again: as before */
+    LaunchClickSwitch(v, LO_ONLINE); LaunchClickSwitch(v, LO_TWO_PLAYERS); if (LaunchTwoPlayers(v)) return 9413;           /* off by hand, Online on: off */
+    LaunchClickSwitch(v, LO_TWO_PLAYERS); if (!LaunchTwoPlayers(v)) return 9413;
+    LaunchClickSwitch(v, LO_ONLINE); if (!LaunchTwoPlayers(v)) return 9413;                                               /* on by hand: stays without Online */
+    LaunchClickSwitch(v, LO_TWO_PLAYERS); if (v[LO_TWO_PLAYERS] != LTWO_OFF) return 9414;
+    LaunchClickSwitch(v, LO_ONLINE); LaunchClickSwitch(v, LO_TWO_PLAYERS);
+    if (LaunchClickSwitch(v, LO_ONLINE) != LO_TWO_PLAYERS || v[LO_TWO_PLAYERS] != LTWO_OFF) return 9414;                   /* the "off by hand" ends with Online mode */
+    LaunchClickSwitch(v, LO_ONLINE); if (!LaunchTwoPlayers(v)) return 9414;
+    if (LaunchClickSwitch(v, LO_INTRO) != -1 || v[LO_INTRO] == LOPTS[LO_INTRO].def) return 9414;                           /* any other switch */
+    if (ClampOpt(LO_TWO_PLAYERS, LTWO_NEVER) != LTWO_NEVER || ClampOpt(LO_TWO_PLAYERS, 3) || ClampOpt(LO_ONLINE, 2)) return 9415;
+    {   static const struct { int two, online; const char *say; } SAYS[] = { { LTWO_OFF, 0, "Off\r\n" }, { LTWO_ON, 1, "On\r\n" }, { LTWO_OFF, 1, "On (by Online mode)\r\n" },
+            { LTWO_NEVER, 1, "Off (turned off by hand with Online mode on)\r\n" } };
+        for (int i = 0; i < 4; i++) {
+            Buf r = { 0 }; char line[120]; v[LO_TWO_PLAYERS] = SAYS[i].two; v[LO_ONLINE] = SAYS[i].online;
+            ReportSettings(&r, v, LUP_UNKNOWN); sprintf(line, "  %-28s %s", "Two players", SAYS[i].say);
+            const int ok = r.p && strstr(r.p, line); free(r.p); if (!ok) return 9416;
+        } }
+    return 0;
+}
+
+static int SelfTestTwoPlayers(const char *miniPatch)
+{
+    static wchar_t before[32768], after[32768];
+    wchar_t tmp[MAX_PATH], name[64], root[MAX_PATH]; int bad;
+    GetTempPathW(MAX_PATH, tmp); _snwprintf(name, 64, L"_ufc6-two-%lu", GetCurrentProcessId()); name[63] = 0;
+    JoinPath(root, MAX_PATH, tmp, name);
+    BaseUpscaleFolders(root, 1); KytyEnv(before, 32768);
+    g_dryStart = 1; bad = TwoPlayersStarts(root, miniPatch); g_dryStart = 0;
+    KytyEnv(after, 32768); KytyEnvBack(before, after);
+    BaseUpscaleFolders(root, 0);
+    return bad;
+}
+
 static int SelfTestBaseUpscale(const char *miniPatch)
 {
     const LaunchOpt *o = &LOPTS[LO_BASEUP];
@@ -5343,6 +5415,8 @@ int LaunchSelfTest(void)
         if (bu) return bu;
         const int wp = SelfTestWinPower(MINI_PATCH);
         if (wp) return wp;
+        const int tp = SelfTestTwoPlayers(MINI_PATCH);
+        if (tp) return tp;
         const int ar = SelfTestAutoReport();
         if (ar) return ar;
         const int tr = SelfTestTries(MINI_PATCH);

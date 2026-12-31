@@ -358,7 +358,7 @@ at: Settings > Game, name of a setting
 en: Online mode (Parsectagon)
 
 at: Settings > Game > Online mode (Parsectagon), help text
-en: Turns on the Parsectagon overlay: online lobbies and its in-game menu (F10). Off keeps its menu and hotkeys out of the game.
+en: Online lobbies and a menu in the game (F10). Also turns on Two players, for your guest's controller. Off keeps its menu and hotkeys out of the game.
 
 at: Settings > Advanced, name of a setting
 en: Performance overlay
@@ -670,6 +670,12 @@ en: Your last start kept PS5 Pro mode: that copy of the game does not take this.
 
 at: Settings, a row
 en: Doubles shown frames (60 to 120). Needs DLSS or FSR and a 120 Hz+ screen.
+
+at: Settings, a row
+en: Online mode needs this: your guest's controller is player 2.
+
+at: Settings, a row
+en: Off: in Online mode your guest's controller does nothing.
 
 at: Settings, a row
 at: Cheats pages

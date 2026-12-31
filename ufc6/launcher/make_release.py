@@ -141,7 +141,8 @@ Mailbox and tell us which one was better.
 
 PARSECTAGON ONLINE (overlay by thyaguster)
 The Parsectagon overlay is included: Casual, Ranked and Championship online lobbies, blood presets, rulesets
-and more. It is off until you turn on Settings > Game > Online mode (Parsectagon). Then press F10 in game.
+and more. It is off until you turn on Settings > Game > Online mode (Parsectagon). Then press F10 in game. Online mode
+also turns on Two players: your guest's controller is player 2. Turn your own controller on before your guest joins.
 Its fight speed key is F12 here, because F2 is our fps overlay. "Online lobby" on the launcher's Home page opens
 parsectagon.cc. Source and license (GPL-2.0): https://github.com/thyaguster/ufc6-parsectagon-overlay
 

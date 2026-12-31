@@ -199,6 +199,11 @@ int  LaunchUsableUpscaler(const LaunchPc *pc, int pro, int fsrThere);   /* the L
 /* 1 = the settings ask for DLSS or FSR without PS5 Pro mode. Whether a start really runs so, the engine decides: it looks
    for the game's own code first, and keeps PS5 Pro mode when that is not found (gamePatch.cpp, DecideUpscalerMode). */
 int  LaunchBaseUpscale(const int *v);
+/* Whether a start has two players. The option, or Online mode: the engine takes a guest's controller only as player 2's. Who turns Two
+   players off while Online mode is on means it: that is LO_TWO_PLAYERS = LTWO_NEVER, until Online mode is turned off. */
+enum { LTWO_OFF, LTWO_ON, LTWO_NEVER };
+int  LaunchTwoPlayers(const int *v);
+int  LaunchClickSwitch(int *v, int opt);                    /* one click on an On/Off option; returns the other option that it changed, too, or -1 */
 /* What the engine's log says it did about that. */
 enum { LUP_UNKNOWN, LUP_BASE, LUP_KEPT };
 int  LaunchUpscalerMode(const char *log);

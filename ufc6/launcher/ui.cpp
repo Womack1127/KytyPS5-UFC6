@@ -1095,6 +1095,8 @@ static void DrawSettingRow(int optIdx, int x, int &y, int w)
     if (optIdx == LO_BASEUP && g_lv[LO_BASEUP] && g_sess.upMode == LUP_KEPT)
         note = Tr(L"Your last start kept PS5 Pro mode: that copy of the game does not take this.");
     if (optIdx == LO_FG && LaunchBaseUpscale(g_lv)) note = Tr(L"Doubles shown frames (60 to 120). Needs DLSS or FSR and a 120 Hz+ screen.");
+    if (optIdx == LO_TWO_PLAYERS && g_lv[LO_ONLINE])
+        note = LaunchTwoPlayers(g_lv) ? Tr(L"Online mode needs this: your guest's controller is player 2.") : Tr(L"Off: in Online mode your guest's controller does nothing.");
     if (locked && lockNote) note = lockNote;
     const wchar_t *name = Tr(o->name), *onOff[2] = { Tr(L"Off"), Tr(L"On") };
 
@@ -1172,7 +1174,7 @@ static void DrawSettingRow(int optIdx, int x, int &y, int w)
     /* Right-side control */
     int xr = x + w - S(16);
     if (o->kind == LK_TOGGLE || o->kind == LK_TOGGLE_INV) {
-        int dispOn = (o->kind == LK_TOGGLE_INV) ? !g_lv[optIdx] : g_lv[optIdx];
+        int dispOn = optIdx == LO_TWO_PLAYERS ? LaunchTwoPlayers(g_lv) : (o->kind == LK_TOGGLE_INV) ? !g_lv[optIdx] : g_lv[optIdx];
         Toggle(xr - S(42), cy0 + S(24), (float)dispOn, locked);
         Text(F_SMALLB, dispOn ? OK : TXT3, xr - S(48) - onW, cy0 + S(24), onW, S(22), onOff[dispOn ? 1 : 0], DT_RIGHT);
         if (!locked) AddHot(x, y, w, h, H_LTOG, optIdx, 0);
@@ -3191,7 +3193,7 @@ static void Click(const Hot &h, int x)
     case H_PIP:        SetLevels(-1, h.a, g_s.level[h.a] == h.b ? h.b - 1 : h.b); break;
     case H_FIND:       if (!g_demo) CoreFind(); break;
     case H_LTOG:
-        g_lv[h.a] = !g_lv[h.a];
+        if (const int other = LaunchClickSwitch(g_lv, h.a); other >= 0 && !g_demo) LaunchSave(other, g_lv[other]);
         if (!g_demo) LaunchSave(h.a, g_lv[h.a]);
         if (h.a == LO_PRO || h.a == LO_TUNED) RefreshPaths();
         if (h.a == LO_X20) {

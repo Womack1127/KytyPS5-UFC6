@@ -457,8 +457,8 @@ en: Online mode (Parsectagon)
 to: Çevrimiçi mod (Parsectagon)
 
 # at: Settings > Game > Online mode (Parsectagon), help text
-en: Turns on the Parsectagon overlay: online lobbies and its in-game menu (F10). Off keeps its menu and hotkeys out of the game.
-to: Parsectagon overlay'ini açar: çevrimiçi lobiler ve oyun içi menüsü (F10). Kapalıyken menüsü ve kısayol tuşları oyunda yer almaz.
+en: Online lobbies and a menu in the game (F10). Also turns on Two players, for your guest's controller. Off keeps its menu and hotkeys out of the game.
+to: Çevrimiçi lobiler ve oyun içi menü (F10). Konuğunuzun oyun kolu için "İki oyuncu" ayarını da açar. Kapalıyken menüsü ve kısayol tuşları oyunda yer almaz.
 
 # at: Settings > Advanced, name of a setting
 en: Performance overlay
@@ -859,6 +859,14 @@ to: Son başlatmada PS5 Pro modu açık kaldı: oyunun o kopyası bu ayarı kabu
 # at: Settings, a row
 en: Doubles shown frames (60 to 120). Needs DLSS or FSR and a 120 Hz+ screen.
 to: Gösterilen kare sayısını ikiye katlar (60 yerine 120). DLSS veya FSR ve en az 120 Hz ekran gerekir.
+
+# at: Settings, a row
+en: Online mode needs this: your guest's controller is player 2.
+to: Çevrimiçi mod için gerekli: konuğunuzun oyun kolu 2. oyuncudur.
+
+# at: Settings, a row
+en: Off: in Online mode your guest's controller does nothing.
+to: Kapalı: çevrimiçi modda konuğunuzun oyun kolu hiçbir işe yaramaz.
 
 # at: Settings, a row
 # at: Cheats pages
@@ -2989,3 +2997,6 @@ to: Imanari
 #   was to: --user-name ile iletilen yerel profil adı (1-16 bayt).
 #   was en: This is a test version. After a game it can send us a report by itself (at most five a day), so that we see what to fix. May it?\n\nWhat is sent, as text:\n  - the parts of your PC: CPU, graphics card and driver, memory, Windows version, screen\n  - the launcher's version, language and settings, and the cheats that are on\n  - the game's version, how long it ran and how it ended\n  - the start and the end of the game's log, and its speed measurements\n  - a random number, so that we can tell which reports come from the same launcher, and how many reports were left out\n\nBefore that, the launcher takes out your Windows user name, your PC's name, your player name and all folder paths. Nothing else from your PC is sent: no saves, no pictures, no other files.\n\nThe reports go to a Google form that belongs to this project, and the project's developers read them. As with any website, Google's servers see the internet address of your PC. We do not get it. Google also stores the time of each report.\n\nIf the launcher was closed when the game ended, the report goes out at the launcher's next start.\n\nYou can switch this off at any time under Settings > Advanced. There you can also read the last report that was sent.
 #   was to: Bu bir test sürümüdür. Bir oyundan sonra, neyi düzeltmemiz gerektiğini görebilmemiz için bize kendiliğinden bir rapor gönderebilir (günde en fazla beş). Göndersin mi?\n\nMetin olarak gönderilenler:\n  - bilgisayarınızın parçaları: CPU, ekran kartı ve sürücüsü, bellek, Windows sürümü, ekran\n  - launcher'ın sürümü, dili ve ayarları ile açık olan hileler\n  - oyunun sürümü, ne kadar süre çalıştığı ve nasıl sona erdiği\n  - oyun günlüğünün başı ve sonu ile hız ölçümleri\n  - hangi raporların aynı launcher'dan geldiğini anlayabilmemiz için rastgele bir sayı ve kaç raporun gönderilmeden atlandığı\n\nBundan önce launcher, Windows kullanıcı adınızı, bilgisayar adınızı, oyuncu adınızı ve tüm klasör yollarını çıkarır. Bilgisayarınızdan başka hiçbir şey gönderilmez: kayıtlı oyunlar, resimler veya başka dosyalar gönderilmez.\n\nRaporlar bu projeye ait bir Google formuna gider ve onları projenin geliştiricileri okur. Her web sitesinde olduğu gibi, Google'ın sunucuları bilgisayarınızın internet adresini görür. Biz bu adresi almayız. Google ayrıca her raporun saatini kaydeder.\n\nOyun sona erdiğinde launcher kapalıysa rapor, launcher'ın bir sonraki açılışında gönderilir.\n\nBunu istediğiniz zaman Ayarlar > Gelişmiş bölümünden kapatabilirsiniz. Son gönderilen raporu da orada okuyabilirsiniz.
+#
+#   was en: Turns on the Parsectagon overlay: online lobbies and its in-game menu (F10). Off keeps its menu and hotkeys out of the game.
+#   was to: Parsectagon overlay'ini açar: çevrimiçi lobiler ve oyun içi menüsü (F10). Kapalıyken menüsü ve kısayol tuşları oyunda yer almaz.
