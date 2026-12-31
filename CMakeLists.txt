@@ -720,6 +720,7 @@ target_link_libraries(players_tests common fmt::fmt SDL3::SDL3-static)
 target_include_directories(players_tests PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/players" ${inc_headers})
 add_custom_target(players_one_tests DEPENDS players_tests) # (The same program, other arguments.)
 add_custom_target(players_any_tests DEPENDS players_tests)
+add_custom_target(players_untold_tests DEPENDS players_tests)
 
 add_executable(save_data_memory_tests EXCLUDE_FROM_ALL
 	"${KYTY_TESTS_DIR}/SaveDataMemoryTests.cpp"
@@ -1091,6 +1092,7 @@ if(BUILD_TESTING)
 	add_test(NAME players COMMAND $<TARGET_FILE:players_tests>)
 	add_test(NAME players_one COMMAND $<TARGET_FILE:players_tests> one)
 	add_test(NAME players_any COMMAND $<TARGET_FILE:players_tests> any)
+	add_test(NAME players_untold COMMAND $<TARGET_FILE:players_tests> untold)
 	add_test(NAME save_data_memory COMMAND $<TARGET_FILE:save_data_memory_tests>)
 	add_test(NAME png_enc COMMAND $<TARGET_FILE:png_enc_tests>)
 	add_test(NAME ces COMMAND $<TARGET_FILE:ces_tests>)

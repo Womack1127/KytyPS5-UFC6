@@ -29,6 +29,8 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <string>
+#include <utility>
 #include <vector>
 
 namespace Libs::Controller {
@@ -148,9 +150,9 @@ public:
 	// Re-sends the cached output after a setting changed (player 2 follows player 1's settings).
 	void  ApplySetting(Setting setting);
 	float GetSettingScale(Setting setting) const;
-	// Removes a connected gamepad that is not the active one from the list and returns its id,
-	// or -1 when there is none.
-	int  TakeSpare();
+	// Two players, player 1: his gamepad was unplugged, or he has one again. In between the game is told that he has no
+	// controller, as on a console, until he presses a key: then he plays on with the keyboard, which is always his.
+	void SetLost(bool lost);
 	void ReadState(ControllerState* state, bool* flag, int* count);
 	int  ReadStates(ControllerState* states, int states_num, bool* flag, int* count);
 
@@ -166,6 +168,8 @@ private:
 	void ApplyVibration(bool from_audio_haptics = false);
 	bool SendTriggerEffect(const PadTriggerEffectParam& param);
 	void UpdateTriggerEffectState();
+	// What the game is told; the caller holds m_mutex.
+	bool Present();
 
 	// The handle of this player's port and whether the arguments name it.
 	int  PortHandle() const { return PAD_HANDLE + m_player; }
@@ -201,13 +205,16 @@ private:
 	PadTriggerEffectStateInformation m_trigger_state {};
 	// Setting changes share the output lock; audio only needs an atomic scale snapshot.
 	std::array<std::atomic<uint32_t>, 3> m_setting_steps {};
+	// See SetLost. (New members go here, at the end: the Parsectagon overlay reads m_active_id at its place in this class.)
+	bool m_lost    = false;
+	int  m_returns = 0; // Added to m_connected_count, which does not see him go: the keyboard keeps player 1 connected.
 };
 
 static GameController* g_controller = nullptr;
 // Two players (Config::TwoPlayers; otherwise nullptr and -1 for good): player 2's pad and the
 // gamepad bound to it. The first gamepad to connect is player 1's, as with one player; the next
-// one is bound to player 2 and is never in player 1's device list. The window thread binds and
-// unbinds, and delivers the gamepad events that are routed by it.
+// one is bound to player 2 and is never in player 1's device list (see Seats). The window thread
+// binds and unbinds, and delivers the gamepad events that are routed by it.
 static GameController*  g_controller2 = nullptr;
 static std::atomic<int> g_p2_device {-1};
 
@@ -863,6 +870,8 @@ static int32_t TriggerEffectState(const PadTriggerEffectCommand& command, int va
 	}
 }
 
+static void ReleaseSeats();
+
 void Initialize() {
 	EXIT_IF(g_controller != nullptr);
 
@@ -888,6 +897,9 @@ void Shutdown() {
 }
 
 void EmergencyShutdown() {
+	if (g_controller2 != nullptr) {
+		ReleaseSeats();
+	}
 	if (g_controller != nullptr) {
 		g_controller->ReleaseHostPads();
 	}
@@ -895,18 +907,6 @@ void EmergencyShutdown() {
 		g_p2_device.store(-1, std::memory_order_relaxed);
 		g_controller2->ReleaseHostPads();
 	}
-}
-
-int GameController::TakeSpare() {
-	Common::LockGuard lock(m_mutex);
-	for (auto it = m_connected_ids.begin(); it != m_connected_ids.end(); ++it) {
-		if (*it >= 0 && *it != m_active_id) {
-			const int id = *it;
-			m_connected_ids.erase(it);
-			return id;
-		}
-	}
-	return -1;
 }
 
 void GameController::Connect(int id) {
@@ -1489,14 +1489,46 @@ bool GameController::SendTriggerEffect(const PadTriggerEffectParam& param) {
 	return true;
 }
 
+void GameController::SetLost(bool lost) {
+	// KYTY_PAD_LOST=0: the game is not told (as up to v1.3.7).
+	static const bool tell = [] {
+		const char* text = KYTY_GETENV("KYTY_PAD_LOST");
+		return text == nullptr || std::strcmp(text, "0") != 0;
+	}();
+	Common::LockGuard lock(m_mutex);
+	if (m_lost && !lost) {
+		m_returns++;
+	}
+	m_lost = lost && tell;
+}
+
+bool GameController::Present() {
+	if (m_lost) {
+		// CheckActive emptied the state when the gamepad went, so what is there now comes from the keyboard.
+		const auto used = [](const ControllerState& state) {
+			const auto* axes = state.axes;
+			return state.buttons != 0 || std::any_of(axes, axes + 4, [](int value) { return value != 128; });
+		};
+		bool key = used(m_state);
+		for (uint32_t i = 0; i < m_states_num && !key; i++) {
+			key = used(m_states[(m_first_state + i) % STATES_MAX]);
+		}
+		if (key) {
+			m_lost = false;
+			m_returns++;
+		}
+	}
+	return m_connected && !m_lost;
+}
+
 void GameController::GetConnectionInfo(bool* flag, int* count) {
 	EXIT_IF(flag == nullptr);
 	EXIT_IF(count == nullptr);
 
 	Common::LockGuard lock(m_mutex);
 
-	*flag  = m_connected;
-	*count = m_connected_count;
+	*flag  = Present();
+	*count = m_connected_count + m_returns;
 }
 
 void GameController::ReadState(ControllerState* state, bool* flag, int* count) {
@@ -1506,8 +1538,8 @@ void GameController::ReadState(ControllerState* state, bool* flag, int* count) {
 
 	Common::LockGuard lock(m_mutex);
 
-	*flag  = m_connected;
-	*count = m_connected_count;
+	*flag  = Present();
+	*count = m_connected_count + m_returns;
 	*state = m_state;
 }
 
@@ -1519,12 +1551,12 @@ int GameController::ReadStates(ControllerState* states, int states_num, bool* fl
 
 	Common::LockGuard lock(m_mutex);
 
-	*flag  = m_connected;
-	*count = m_connected_count;
+	*flag  = Present();
+	*count = m_connected_count + m_returns;
 
 	int ret_num = 0;
 
-	if (m_connected) {
+	if (*flag) {
 		if (m_states_num != 0) {
 			for (uint32_t i = 0; i < m_states_num; i++) {
 				if (ret_num >= states_num) {
@@ -1543,35 +1575,187 @@ int GameController::ReadStates(ControllerState* states, int states_num, bool* fl
 	return ret_num;
 }
 
-// Two players: says which gamepad a player got (the launcher's log keeps the engine's output).
-static void PrintPlayerPad(int id, int player) {
-	const char* name = SDL_GetGamepadNameForID(static_cast<SDL_JoystickID>(id));
-	std::printf("pad: gamepad %d (%s) is player %d\n", id, name != nullptr ? name : "?", player);
+// Two players: who has which gamepad. One that comes back after it was unplugged has a new number (SDL's instance id), so its
+// player is found by what else is known of it.
+namespace {
+
+struct PadIdentity {
+	std::string name, serial, path;
+	SDL_GUID    kind {}; // The maker, the product and the way it is connected.
+};
+
+enum class Alike { No, Kind, Same };
+
+Alike Compare(const PadIdentity& a, const PadIdentity& b) {
+	if (!a.serial.empty() && !b.serial.empty()) {
+		return a.serial == b.serial ? Alike::Same : Alike::No;
+	}
+	if (std::memcmp(&a.kind, &b.kind, sizeof(a.kind)) != 0) {
+		return Alike::No;
+	}
+	// The place it is plugged into. "XInput#0" is no place: Windows gives the lowest free number to whoever comes first.
+	return !a.path.empty() && a.path == b.path && !a.path.starts_with("XInput#") ? Alike::Same : Alike::Kind;
+}
+
+struct Seat {
+	int         pad  = -1;
+	bool        lost = false; // He had one, `last`, and it was unplugged.
+	PadIdentity last;
+};
+
+struct Seats {
+	std::recursive_mutex mutex; // The window thread's, and EmergencyShutdown's.
+	std::array<Seat, 2>  seat;
+	std::vector<int>     waiting; // Further gamepads, in the order they came.
+	std::string          note_title, note_text;
+};
+Seats g_seats;
+
+PadIdentity Identify(int id) {
+	const auto  joystick = static_cast<SDL_JoystickID>(id);
+	const auto  text     = [](const char* chars) { return std::string(chars != nullptr ? chars : ""); };
+	PadIdentity identity {.name = text(SDL_GetGamepadNameForID(joystick)), .kind = SDL_GetGamepadGUIDForID(joystick)};
+	if (auto* pad = SDL_GetGamepadFromID(joystick); pad != nullptr) {
+		identity.serial = text(SDL_GetGamepadSerial(pad));
+		identity.path   = text(SDL_GetGamepadPath(pad));
+	}
+	return identity;
+}
+
+// The player without a gamepad who gets this one: whose it was, else whose looked like it, else player 1 before player 2.
+// -1: both have one.
+int ChooseSeat(const PadIdentity& pad) {
+	int   best       = -1;
+	Alike best_alike = Alike::No;
+	for (int i = 0; i < 2; i++) {
+		const auto& seat = g_seats.seat[i];
+		if (seat.pad >= 0) {
+			continue;
+		}
+		if (const auto alike = seat.lost ? Compare(seat.last, pad) : Alike::No; best < 0 || alike > best_alike) {
+			best       = i;
+			best_alike = alike;
+		}
+	}
+	return best;
+}
+
+void Sit(int player, int id, PadIdentity identity) {
+	auto& seat = g_seats.seat[player];
+	seat       = {.pad = id, .last = std::move(identity)};
+	if (player == 0) {
+		g_controller->Connect(id);
+		g_controller->SetLost(false);
+	} else {
+		g_p2_device.store(id, std::memory_order_relaxed);
+		g_controller2->Connect(id);
+	}
+	// (The launcher's log keeps the engine's output.)
+	std::printf("pad: gamepad %d (%s) is player %d\n", id, seat.last.name.empty() ? "?" : seat.last.name.c_str(), player + 1);
 	std::fflush(stdout);
 }
 
-static void BindPlayer2(int id) {
-	g_p2_device.store(id, std::memory_order_relaxed);
-	g_controller2->Connect(id);
-	PrintPlayerPad(id, 2);
+void Note(std::string title, std::string text) {
+	g_seats.note_title = std::move(title);
+	g_seats.note_text  = std::move(text);
+}
+
+void ConnectPlayers(int id) {
+	const std::scoped_lock lock(g_seats.mutex);
+	if (id == g_seats.seat[0].pad || id == g_seats.seat[1].pad ||
+	    std::find(g_seats.waiting.begin(), g_seats.waiting.end(), id) != g_seats.waiting.end()) {
+		return;
+	}
+	auto      identity = Identify(id);
+	const int player   = ChooseSeat(identity);
+	if (player < 0) {
+		g_seats.waiting.push_back(id);
+		std::printf("pad: gamepad %d (%s) waits: both players have one\n", id, identity.name.empty() ? "?" : identity.name.c_str());
+		std::fflush(stdout);
+		return;
+	}
+	const bool back = g_seats.seat[player].lost;
+	Sit(player, id, std::move(identity));
+	if (back) {
+		const auto& other = g_seats.seat[1 - player];
+		auto        text  = g_seats.seat[player].last.name;
+		if (other.lost) {
+			text += player == 0 ? " (player 2 has no controller yet)" : " (player 1 has no controller yet)";
+		}
+		Note(player == 0 ? "Player 1: controller connected" : "Player 2: controller connected", std::move(text));
+	}
+}
+
+void DisconnectPlayers(int id) {
+	const std::scoped_lock lock(g_seats.mutex);
+	if (std::erase(g_seats.waiting, id) != 0) {
+		return;
+	}
+	const int player = id == g_seats.seat[0].pad ? 0 : id == g_seats.seat[1].pad ? 1 : -1;
+	if (player < 0) {
+		return;
+	}
+	auto& seat = g_seats.seat[player];
+	seat.pad   = -1;
+	seat.lost  = true;
+	if (player == 0) {
+		g_controller->Disconnect(id);
+	} else {
+		g_p2_device.store(-1, std::memory_order_relaxed);
+		g_controller2->Disconnect(id);
+	}
+	std::printf("pad: gamepad %d removed, player %d has no gamepad\n", id, player + 1);
+	std::fflush(stdout);
+	const char* const title = player == 0 ? "Player 1: controller disconnected" : "Player 2: controller disconnected";
+	if (!g_seats.waiting.empty()) {
+		// A further gamepad that was waiting takes over.
+		const int next = g_seats.waiting.front();
+		g_seats.waiting.erase(g_seats.waiting.begin());
+		Sit(player, next, Identify(next));
+		Note(title, "The next controller takes over: " + g_seats.seat[player].last.name);
+		return;
+	}
+	if (player == 0) {
+		g_controller->SetLost(true);
+	}
+	if (g_seats.seat[1 - player].lost) {
+		Note("Both controllers disconnected", "Connect them again. The screen then says who is player 1 and who is player 2.");
+	} else {
+		Note(title, player == 0 ? "Connect it again. Or press a key to go on with the keyboard." : "Connect it again to go on.");
+	}
+}
+
+} // namespace
+
+// The waiting gamepads are nobody's: player 1's release turns them off and closes them, too.
+static void ReleaseSeats() {
+	const std::unique_lock lock(g_seats.mutex, std::try_to_lock);
+	if (lock) {
+		for (const int id: g_seats.waiting) {
+			g_controller->Connect(id);
+		}
+		g_seats.waiting.clear();
+		g_seats.seat = {};
+		g_seats.note_title.clear();
+	}
+}
+
+bool TakePlayerNote(std::string* title, std::string* text) {
+	if (g_controller2 == nullptr) {
+		return false;
+	}
+	const std::scoped_lock lock(g_seats.mutex);
+	if (g_seats.note_title.empty()) {
+		return false;
+	}
+	*title = std::exchange(g_seats.note_title, {});
+	*text  = std::exchange(g_seats.note_text, {});
+	return true;
 }
 
 void Connect(int id) {
 	if (g_controller2 != nullptr && id >= 0) {
-		const int bound = g_p2_device.load(std::memory_order_relaxed);
-		if (id == bound) {
-			return;
-		}
-		// Player 1 keeps the first gamepad; the next one is player 2's.
-		if (bound < 0 && g_controller->GetActiveControllerId() >= 0 &&
-		    g_controller->GetActiveControllerId() != id) {
-			BindPlayer2(id);
-			return;
-		}
-		g_controller->Connect(id);
-		if (g_controller->GetActiveControllerId() == id) {
-			PrintPlayerPad(id, 1);
-		}
+		ConnectPlayers(id);
 		return;
 	}
 	g_controller->Connect(id);
@@ -1579,30 +1763,7 @@ void Connect(int id) {
 
 void Disconnect(int id) {
 	if (g_controller2 != nullptr && id >= 0) {
-		if (id == g_p2_device.load(std::memory_order_relaxed)) {
-			g_p2_device.store(-1, std::memory_order_relaxed);
-			g_controller2->Disconnect(id);
-			std::printf("pad: gamepad %d removed, player 2 has no gamepad\n", id);
-			std::fflush(stdout);
-			// A further gamepad that was waiting in player 1's list takes over.
-			if (const int spare = g_controller->TakeSpare(); spare >= 0) {
-				BindPlayer2(spare);
-			}
-			return;
-		}
-		const bool was_player1 = g_controller->GetActiveControllerId() == id;
-		g_controller->Disconnect(id);
-		if (was_player1) {
-			const int next = g_controller->GetActiveControllerId();
-			if (next >= 0) {
-				PrintPlayerPad(next, 1);
-			} else {
-				std::printf("pad: gamepad %d removed, player 1 has the keyboard only; the next "
-				            "gamepad to connect is player 1's\n",
-				            id);
-				std::fflush(stdout);
-			}
-		}
+		DisconnectPlayers(id);
 		return;
 	}
 	g_controller->Disconnect(id);

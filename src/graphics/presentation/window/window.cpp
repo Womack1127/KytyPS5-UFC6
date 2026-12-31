@@ -378,6 +378,15 @@ static void GameEventFinger([[maybe_unused]] const EventFinger& f) {
 #endif
 }
 
+// Two players: a note on screen when a gamepad went or came back, and whose it is.
+static void ShowPlayers() {
+	std::string title;
+	std::string text;
+	if (Controller::TakePlayerNote(&title, &text)) {
+		ShowPlayerNote(std::move(title), std::move(text));
+	}
+}
+
 static void GameEventController([[maybe_unused]] const EventController& f) {
 	// Only the button mapping changed (Steam, controller tools): SDL already applies it.
 	if (f.remapped) {
@@ -409,12 +418,14 @@ static void GameEventController([[maybe_unused]] const EventController& f) {
 		}
 		int id = SDL_GetJoystickID(SDL_GetGamepadJoystick(pad));
 		Controller::Connect(id);
+		ShowPlayers();
 	}
 
 	if (f.removed) {
 		if (auto* pad = SDL_GetGamepadFromID(f.id); pad != nullptr) {
 			Controller::Disconnect(f.id);
 			SDL_CloseGamepad(pad);
+			ShowPlayers();
 		}
 	}
 

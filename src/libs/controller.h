@@ -7,6 +7,9 @@
 
 #include "common/abi.h"
 #include "common/common.h"
+
+#include <string>
+
 namespace Libs::Controller {
 
 void Initialize();
@@ -88,6 +91,8 @@ int  GetActiveControllerId();
 // Whether this gamepad opens our own menu (LB+RB+Start) and moves in it. Two players: only player 1's, so that a guest cannot
 // quit the host's game; what the others press goes to the game. KYTY_MENU_ANY_PAD=1: every gamepad, as with one player.
 bool ControlsMenu(int id);
+// Two players: what the screen should say after a gamepad came or went (window.cpp asks behind each). false: nothing.
+bool TakePlayerNote(std::string* title, std::string* text);
 
 enum class Setting { SpeakerVolume, VibrationIntensity, TriggerEffectIntensity };
 

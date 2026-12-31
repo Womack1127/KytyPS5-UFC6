@@ -6,6 +6,7 @@
 //   players_tests                two players
 //   players_tests one            one player: everything as it was before there were two
 //   players_tests any            KYTY_MENU_ANY_PAD=1
+//   players_tests untold         KYTY_PAD_LOST=0
 #include <SDL3/SDL.h>
 #include <array>
 #include <cstdio>
@@ -252,6 +253,163 @@ void TestMenu(bool two, bool any) {
 	MenuButtons(2);
 	Check(Overlay::g_menu == guest, "LB+RB+Start of the other gamepad with player 1's unplugged");
 }
+
+// What the game sees of a player in all three calls that say it.
+struct Seen {
+	bool     connected;
+	int      count;
+	uint32_t buttons;
+};
+Seen See(int player) {
+	const PadData            now = Read(player);
+	PadControllerInformation info {};
+	PadData                  list[4] {};
+	Check(PadGetControllerInformation(player, &info) == OK, "no controller information");
+	Check(PadRead(player, list, 4) >= 1, "PadRead gave nothing");
+	Check(info.connected == now.connected && list[0].connected == now.connected, "the pad calls do not agree that there is a controller");
+	Check(info.connected_count == now.connected_count && list[0].connected_count == now.connected_count, "the pad calls do not agree how often it came");
+	Check(now.connected || (now.buttons == 0 && now.left_stick_x == 128 && now.right_stick_y == 128), "a controller that is gone presses something");
+	return {now.connected, now.connected_count, now.buttons};
+}
+std::string NoteTitle() {
+	std::string title;
+	std::string text;
+	return TakePlayerNote(&title, &text) ? title + ": " + text : "";
+}
+void Key(uint32_t button, bool down) {
+	g_now += 1;
+	SetButton(HOST_INPUT_CONTROLLER_ID, button, down);
+}
+
+// One player: the game never hears of a lost gamepad and no note comes, as ever.
+void TestOnePlayerLost() {
+	Game game(false);
+	PlugIn(1, HOST);
+	(void)Press(1, SDL_GAMEPAD_BUTTON_SOUTH);
+	Unplug(1);
+	Check(See(1).connected && See(1).count == 1 && See(1).buttons == 0, "one player: a lost gamepad changed what the game is told");
+	PlugIn(2, GUEST);
+	PlugIn(3, HOST);
+	(void)Press(2, SDL_GAMEPAD_BUTTON_EAST);
+	(void)Press(3, SDL_GAMEPAD_BUTTON_SOUTH);
+	Check(See(1).buttons == PAD_BUTTON_CIRCLE && See(1).count == 1, "one player: the first gamepad is not the one that plays");
+	Unplug(2);
+	(void)Press(3, SDL_GAMEPAD_BUTTON_EAST);
+	Check(See(1).buttons == PAD_BUTTON_CIRCLE, "one player: the next gamepad does not play on");
+	Check(NoteTitle().empty(), "one player: a note about players");
+}
+
+void TestLost(bool told) {
+	Game game(true);
+	PlugIn(1, HOST);
+	PlugIn(2, GUEST);
+	Check(NoteTitle().empty(), "a note at the start, when nothing is wrong");
+	(void)Press(1, SDL_GAMEPAD_BUTTON_SOUTH);
+	(void)Press(2, SDL_GAMEPAD_BUTTON_EAST);
+	Unplug(1);
+	Check(See(1).connected == !told, "player 1's gamepad is gone: what the game is told");
+	Check(See(1).buttons == 0, "player 1 still presses without a gamepad");
+	Check(See(2).connected && See(2).count == 1 && See(2).buttons == PAD_BUTTON_CIRCLE, "player 2 noticed that player 1's gamepad went");
+	Check(NoteTitle() == "Player 1: controller disconnected: Connect it again. Or press a key to go on with the keyboard.", "the note for player 1");
+	Check(NoteTitle().empty(), "the same note twice");
+	ResetInputState(); // Our menu does this; it is no key.
+	SetRightStick(HOST_INPUT_CONTROLLER_ID, 128, 128);
+	Check(See(1).connected == !told, "a stick in the middle counted as a player at the keyboard");
+	(void)Press(2, SDL_GAMEPAD_BUTTON_EAST); // (The menu let go of all buttons.)
+	PlugIn(7, HOST);
+	(void)Press(7, SDL_GAMEPAD_BUTTON_SOUTH);
+	Check(See(1).connected && See(1).buttons == PAD_BUTTON_CROSS && See(1).count == 2 - !told, "player 1's gamepad is back");
+	Check(NoteTitle() == "Player 1: controller connected: DualSense", "the note when it is back");
+	Check(See(2).count == 1 && See(2).buttons == PAD_BUTTON_CIRCLE, "player 2 noticed that player 1's gamepad came back");
+
+	Unplug(2);
+	Check(!See(2).connected && See(1).connected, "player 2's gamepad is gone");
+	Check(NoteTitle() == "Player 2: controller disconnected: Connect it again to go on.", "the note for player 2");
+	PlugIn(8, GUEST);
+	(void)Press(8, SDL_GAMEPAD_BUTTON_SOUTH);
+	Check(See(2).connected && See(2).count == 2 && See(2).buttons == PAD_BUTTON_CROSS, "player 2's gamepad is back");
+	Check(NoteTitle() == "Player 2: controller connected: Xbox 360 Controller", "the note when player 2's is back");
+}
+
+// Player 1's gamepad is gone and he takes the keyboard, with a key that is down for less than one read of the game.
+void TestLostThenKeyboard() {
+	Game game(true);
+	PlugIn(1, HOST);
+	PlugIn(2, GUEST);
+	Unplug(1);
+	Check(!See(1).connected, "player 1's gamepad is gone");
+	Key(PAD_BUTTON_CROSS, true);
+	Key(PAD_BUTTON_CROSS, false);
+	Check(See(1).connected && See(1).count == 2, "a key did not bring player 1 back");
+	Key(PAD_BUTTON_CIRCLE, true);
+	Check(See(1).buttons == PAD_BUTTON_CIRCLE, "player 1 does not play with the keyboard");
+	Key(PAD_BUTTON_CIRCLE, false);
+	Check(See(1).connected && See(1).count == 2, "player 1 went again without a reason");
+	PlugIn(5, HOST);
+	(void)Press(5, SDL_GAMEPAD_BUTTON_SOUTH);
+	Check(See(1).buttons == PAD_BUTTON_CROSS && See(1).count == 2 && See(2).buttons == 0, "his gamepad did not come back to player 1");
+}
+
+// Both are gone (a USB hub, the PC slept) and come back the other way round.
+void TestBothLost(const Pad& first, const Pad& second, bool known, const char* what) {
+	for (const bool swapped: {false, true}) {
+		Game game(true);
+		PlugIn(1, first);
+		PlugIn(2, second);
+		Unplug(swapped ? 1 : 2);
+		Unplug(swapped ? 2 : 1);
+		Check(!See(1).connected && !See(2).connected, "both are gone");
+		Check(NoteTitle() == "Both controllers disconnected: Connect them again. The screen then says who is player 1 and who is player 2.", "the note for both");
+		const int one = swapped ? 12 : 11; // Player 1's gamepad comes back with this number.
+		const int two = swapped ? 11 : 12;
+		PlugIn(11, swapped ? second : first);
+		const bool right = known || !swapped;
+		Check(See(swapped && known ? 2 : 1).connected && !See(swapped && known ? 1 : 2).connected, what);
+		Check(NoteTitle().find(right && swapped ? "(player 1 has no controller yet)" : "(player 2 has no controller yet)") != std::string::npos, "the note says who is missing");
+		PlugIn(12, swapped ? first : second);
+		(void)Press(one, SDL_GAMEPAD_BUTTON_SOUTH);
+		(void)Press(two, SDL_GAMEPAD_BUTTON_EAST);
+		Check(See(right ? 1 : 2).buttons == PAD_BUTTON_CROSS && See(right ? 2 : 1).buttons == PAD_BUTTON_CIRCLE, what);
+	}
+}
+
+// A third gamepad waits, does nothing, and takes the place of the first one that goes.
+void TestWaiting() {
+	Pad third   = GUEST;
+	third.name  = "Third";
+	third.serial = "cc-03";
+	for (const int leaves: {1, 2}) {
+		Game game(true);
+		PlugIn(1, HOST);
+		PlugIn(2, GUEST);
+		PlugIn(3, third);
+		Connect(3); // SDL says it twice.
+		(void)Press(3, SDL_GAMEPAD_BUTTON_SOUTH);
+		Check(See(1).buttons == 0 && See(2).buttons == 0, "a waiting gamepad plays");
+		Unplug(leaves);
+		Release(3, SDL_GAMEPAD_BUTTON_SOUTH);
+		(void)Press(3, SDL_GAMEPAD_BUTTON_EAST);
+		Check(See(leaves).connected && See(leaves).buttons == PAD_BUTTON_CIRCLE && See(3 - leaves).buttons == 0, "the waiting gamepad did not take over");
+		Check(NoteTitle().find("The next controller takes over: Third") != std::string::npos, "the note about the one that takes over");
+		PlugIn(4, leaves == 1 ? HOST : GUEST);
+		(void)Press(4, SDL_GAMEPAD_BUTTON_SOUTH);
+		Check(See(1).buttons + See(2).buttons == PAD_BUTTON_CIRCLE, "who plays now lost his place to the one that came back");
+		Unplug(4); // One that waited goes: nobody notices.
+		Check(See(1).connected && See(2).connected && NoteTitle().empty(), "a waiting gamepad went and somebody noticed");
+		Unplug(77); // One that nobody knows.
+		EmergencyShutdown();
+		for (const auto& [id, pad]: g_pads) {
+			Check(id == 77 || pad.closed, "a gamepad stayed open at the end");
+		}
+	}
+	Game game(true); // A new game knows nothing of the last one.
+	PlugIn(1, GUEST);
+	(void)Press(1, SDL_GAMEPAD_BUTTON_SOUTH);
+	Check(See(1).buttons == PAD_BUTTON_CROSS && !See(2).connected && NoteTitle().empty(), "the first gamepad of a new game is not player 1's");
+	Unplug(1);
+	PlugIn(2, HOST); // Player 2 never had one: the next gamepad is player 1's, whatever it is.
+	Check(See(1).connected && !See(2).connected, "player 1 took another gamepad and became player 2");
+}
 } // namespace
 
 int main(int argc, char** argv) {
@@ -261,9 +419,32 @@ int main(int argc, char** argv) {
 	if (what == "any") {
 		SetSwitch("KYTY_MENU_ANY_PAD", "1");
 	}
+	if (what == "untold") {
+		SetSwitch("KYTY_PAD_LOST", "0");
+	}
 	Config::Initialize();
 	TestPress(two);
 	TestMenu(two, what == "any");
+	if (!two) {
+		TestOnePlayerLost();
+	} else {
+		TestLost(what != "untold");
+	}
+	if (what.empty()) {
+		TestLostThenKeyboard();
+		TestWaiting();
+		Pad host2   = HOST;
+		host2.serial = "bb-02";
+		TestBothLost(HOST, GUEST, true, "two kinds of controller: each is known by its kind");
+		TestBothLost(HOST, host2, true, "two of a kind: each is known by its serial number");
+		Pad left = GUEST;
+		Pad right = GUEST;
+		left.path  = "hid-port-1";
+		right.path = "hid-port-2";
+		TestBothLost(left, right, true, "two of a kind without a number: each is known by where it is plugged in");
+		right.path = "XInput#1";
+		TestBothLost(GUEST, right, false, "two that nothing tells apart: the first one back is player 1");
+	}
 	Config::Shutdown();
 	std::printf("players_tests %s: fine\n", what.c_str());
 	return 0;

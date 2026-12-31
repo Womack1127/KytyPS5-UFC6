@@ -969,8 +969,19 @@ constexpr std::array<OffNotice, 3> OFF_NOTICES {{
 std::atomic<uint32_t> g_off_notices {0};
 std::atomic<uint32_t> g_off_shown {0}; // each once per session
 
+// See ShowPlayerNote. The numbers count the notes: one that is shown and not yet done keeps the overlay awake.
+constexpr float       PLAYER_NOTE_LIFETIME = 10.0f;
+std::mutex            g_player_note_mutex;
+std::string           g_player_note_title;
+std::string           g_player_note_text;
+std::atomic<uint32_t> g_player_notes {0};
+std::atomic<uint32_t> g_player_notes_done {0};
+
 bool NoticeActive() noexcept {
 	// (The line in the corner is drawn in every frame, so with it the overlay is.)
+	if (g_player_notes.load(std::memory_order_acquire) != g_player_notes_done.load(std::memory_order_acquire)) {
+		return true;
+	}
 	return g_off_notices.load(std::memory_order_acquire) != 0 || CreditNoticeActive() || IntroActive() ||
 	       CreditSign() != nullptr;
 }
@@ -981,6 +992,13 @@ void ShowOffNotice(SwitchedOff what) {
 	if ((g_off_shown.fetch_or(bit, std::memory_order_acq_rel) & bit) == 0) {
 		g_off_notices.fetch_or(bit, std::memory_order_acq_rel);
 	}
+}
+
+void ShowPlayerNote(std::string title, std::string text) {
+	const std::scoped_lock lock(g_player_note_mutex);
+	g_player_note_title = std::move(title);
+	g_player_note_text  = std::move(text);
+	g_player_notes.fetch_add(1, std::memory_order_acq_rel);
 }
 
 void NotifyTrophyUnlocked(std::string_view name, int32_t grade,
@@ -1627,9 +1645,35 @@ struct SystemOverlay::Impl {
 	uint32_t          off_notice = UINT32_MAX; // the one on screen
 	Clock::time_point off_since {};
 
-	// Low in the middle, away from the corners other overlays use.
+	// At the top: the other notices, low in the middle, can be on screen at the same time.
+	void DrawPlayerNote(vk::Extent2D frame_extent, Clock::time_point now) {
+		const uint32_t newest = g_player_notes.load(std::memory_order_acquire);
+		if (newest == g_player_notes_done.load(std::memory_order_acquire)) {
+			return;
+		}
+		if (newest != player_note) {
+			const std::scoped_lock lock(g_player_note_mutex);
+			player_note       = g_player_notes.load(std::memory_order_acquire);
+			player_note_since = now;
+			player_note_title = g_player_note_title;
+			player_note_text  = g_player_note_text;
+		}
+		const float age = std::chrono::duration<float>(now - player_note_since).count();
+		if (age >= PLAYER_NOTE_LIFETIME) {
+			g_player_notes_done.store(player_note, std::memory_order_release);
+			return;
+		}
+		DrawNotice(frame_extent, player_note_title, player_note_text, age, PLAYER_NOTE_LIFETIME, true);
+	}
+
+	uint32_t          player_note = 0; // the one on screen
+	Clock::time_point player_note_since {};
+	std::string       player_note_title;
+	std::string       player_note_text;
+
+	// Low in the middle (or at the top), away from the corners other overlays use.
 	void DrawNotice(vk::Extent2D frame_extent, const std::string& title, const std::string& text, float age,
-	                const float LIFETIME) {
+	                const float LIFETIME, bool at_top = false) {
 		const float scale = std::clamp(std::min(static_cast<float>(frame_extent.width) / 1920.0f,
 		                                        static_cast<float>(frame_extent.height) / 1080.0f),
 		                               0.65f, 2.0f);
@@ -1649,7 +1693,7 @@ struct SystemOverlay::Impl {
             return IM_COL32(r, g, b, static_cast<int>(static_cast<float>(a) * alpha));
 		};
 		const ImVec2 top_left {(static_cast<float>(frame_extent.width) - width) * 0.5f,
-		                       static_cast<float>(frame_extent.height) - height - 72.0f * scale};
+		                       at_top ? 72.0f * scale : static_cast<float>(frame_extent.height) - height - 72.0f * scale};
 		const ImVec2 bottom_right {top_left.x + width, top_left.y + height};
 		auto* const  draw = ImGui::GetForegroundDrawList();
 		auto* const  font = ImGui::GetFont();
@@ -2052,6 +2096,7 @@ struct SystemOverlay::Impl {
 		DrawIntroNotice(frame_extent, now);
 		DrawCreditNotice(frame_extent, now);
 		DrawOffNotice(frame_extent, now);
+		DrawPlayerNote(frame_extent, now);
 		DrawPortheonWatermark(frame_extent);
 		DrawTrophyNotification(frame_extent, now, performance_bottom);
 		ImGui::Render();
