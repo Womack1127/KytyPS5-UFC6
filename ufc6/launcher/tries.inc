@@ -211,16 +211,32 @@ static int TryNumber(const wchar_t **p, int most)
     if (**p) (*p)++;
     return v;
 }
-static int TryStateParse(const wchar_t *text, const wchar_t *version, TryState *t)      /* 0 = another version's, or no such text: everything from the start */
+static int TryStateText(const wchar_t *text, const wchar_t *version, TryState *t, int old)      /* 0 = another version's, or no such text: everything from the start */
 {
     const size_t k = wcslen(version); int bad;
     ZeroMemory(t, sizeof *t);
     if (wcsncmp(text, version, k) || text[k] != L'|') return 0;
     text += k + 1;
-    bad = (t->plan = TryNumber(&text, NTRYPLANS - 1)) < 0; bad = bad || (t->at = TryNumber(&text, 9)) < 0 || t->at >= TryPlanLength(t->plan) || (t->fine = TryNumber(&text, 1)) < 0;
+    bad = (t->plan = TryNumber(&text, NTRYPLANS - 1)) < 0; bad = bad || (t->at = TryNumber(&text, 9)) < 0 || (!old && t->at >= TryPlanLength(t->plan)) || (t->fine = TryNumber(&text, 1)) < 0;
     for (int i = 0; i < NTRIES; i++) bad = bad || (t->lock[i] = TryNumber(&text, NTRYLOCKS - 1)) < 0;
     for (int i = 0; i < NTRIES; i++) bad = bad || (t->n[i] = TryNumber(&text, 1000000)) < 0;
     if (bad || *text || t->lock[TRY_BASE]) { ZeroMemory(t, sizeof *t); return 0; }
+    return 1;
+}
+static int TryStateParse(const wchar_t *text, const wchar_t *version, TryState *t) { return TryStateText(text, version, t, 0); }
+/* What an older version's state says about this one: descriptor buffers crash on this PC. That was "desc", or a check game, which has them, too. Else every new
+   version would cost such a PC one more crash. Nothing else counts: "unseen" can be anything (such a PC played for more than an hour with them later), and what is
+   built on them changes from version to version. In that version the plans had other lengths (old).
+   When the descriptor buffers are repaired: TRY_CARRY 0 in that version, so that all PCs try them again, and 1 in the next. */
+enum { TRY_CARRY = 1 };
+static int TryStateCarry(const wchar_t *text, TryState *t)
+{
+    wchar_t version[64]; const wchar_t *e = wcschr(text, L'|'); TryState o;
+    ZeroMemory(t, sizeof *t);
+    if (!TRY_CARRY || !e || e == text || e - text > 63) return 0;
+    lstrcpynW(version, text, (int)(e - text) + 1);
+    if (!wcscmp(version, g_ownVer) || !TryStateText(text, version, &o, 1) || (o.lock[TRY_DESC] != TL_CRASH && o.lock[TRY_CHECK] != TL_CRASH)) return 0;
+    TryLock(t, TRY_DESC, TL_CRASH); t->plan = TP_ROUND;
     return 1;
 }
 static const wchar_t *TryStateName(int mt) { return mt ? L"launch.try_state_mt" : L"launch.try_state"; }
@@ -228,7 +244,7 @@ static int TryStateOwn(TryState *t, int mt)                              /* as i
 {
     wchar_t text[200];
     if (!RegReadStr(TryStateName(mt), text, 200)) text[0] = 0;
-    return TryStateParse(text, g_ownVer, t);
+    return TryStateParse(text, g_ownVer, t) || TryStateCarry(text, t);
 }
 /* What holds for a game with this Multi-thread setting: its own state, and of the other one what does not depend on the setting. */
 static void TryStateRead(TryState *t, int mt)

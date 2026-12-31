@@ -212,6 +212,26 @@ static int TtStates(void)
         g_ownVer = L"v1.4-test2"; LaunchGetLastSession(&g_tt.s); LaunchTryEnded(&g_tt.s); DeleteFileW(p);
         if (g_tt.s.tryOff || !TtRun("nb nb nc")) return 9271; }
 
+    /* but descriptor buffers that crashed stay off, whichever arm had them; nothing else of an older version counts */
+    static const struct { const wchar_t *state, *mt; const char *games; const wchar_t *says; } OLD[] = {
+#define FRESH "nb nb Fc nb nw", L"try=draw | try-n=1 | try-mt=0"
+#define OFF "nb nb nb nb", L"try=base | try-n=4 | try-mt=0 | try-locked=desc:crash"
+        { L"v1.3.7-test8|2|0|0|0,1,1,1|4,1,0,0", NULL, OFF }, { L"v1.3.7-test8|2|0|0|0,0,1,1|4,1,1,0", NULL, OFF }, { L"v1.3.7-test8|2|0|0|0,1,1,2|4,1,1,0", NULL, OFF }, { L"v1.3.7-test8|2|0|0|0,4,1,1|4,1,1,0", NULL, OFF },
+        { L"v1.3.7-test8|2|2|1|0,0,1,1|4,1,1,0", NULL, OFF }, { L"v1.3.7-test8|0|3|0|0,1,1,1|4,1,1,0", NULL, OFF },      /* places that its longer plans had */
+        { NULL, L"v1.3.7-test8|2|0|0|0,1,1,1|4,1,0,0", OFF }, { L"v1.3.7-test8|2|0|1|0,0,0,0|4,1,0,0", L"v1.3.7-test8|2|0|0|0,0,1,1|4,1,0,0", OFF }, { L"v1.4-test1|1|2|0|0,0,0,0|0,0,0,0", L"v1.3.7-test8|2|0|0|0,0,1,1|4,1,0,0", OFF },      /* a crash counts for both settings */
+        { L"v1.3.7-test8|2|0|0|0,5,5,5|4,1,0,0", NULL, FRESH }, { L"v1.3.7-test8|2|0|0|0,0,5,5|4,1,1,0", NULL, FRESH }, { L"v1.3.7-test8|2|0|0|0,0,0,2|4,1,1,0", NULL, FRESH }, { L"v1.3.7-test8|2|0|0|0,2,2,2|4,1,1,0", NULL, FRESH },
+        { L"v1.3.7-test8|2|0|1|0,0,0,1|4,1,1,1", NULL, FRESH }, { L"v1.3.7-test8|2|0|0|0,4,4,4|4,1,1,0", NULL, FRESH }, { L"v1.3.7-test8|2|0|0|0,0,6,6|4,1,5,0", NULL, FRESH }, { L"v1.3.7-test8|2|0|1|0,0,0,0|4,1,1,0", NULL, FRESH },
+        { L"v1.3.7-test8|2|0|0|0,1,1|4,1,0,0", NULL, FRESH }, { L"v1.3.7-test8|9|0|0|0,1,1,1|4,1,0,0", NULL, FRESH }, { L"v1.3.7-test8|2|0|0|0,1,1,1|4,1,0,0x", NULL, FRESH }, { L"v1.3.7-test8|2|0|0|0,1,1,99|4,1,0,0", NULL, FRESH },      /* damaged */
+        { L"v1.3.7-test8|2|0|0|1,1,1,1|4,1,0,0", NULL, FRESH }, { L"|2|0|0|0,1,1,1|4,1,0,0", NULL, FRESH }, { L"v1.3.7-test8", NULL, FRESH }, { L"v1.3.7-test8|2|0|0|0,1,1,1", NULL, FRESH }, { L"v1.4-test1|2|7|0|0,1,1,1|4,1,0,0", NULL, FRESH } };
+    for (int i = 0; i < (int)(sizeof OLD / sizeof OLD[0]); i++) {
+        TtNew(); if (OLD[i].state) RegWriteStr(L"launch.try_state", OLD[i].state); if (OLD[i].mt) RegWriteStr(L"launch.try_state_mt", OLD[i].mt);
+        if (!TtRun(OLD[i].games) || !TtFirst(OLD[i].says)) { if (g_tt.dump) printf("old %d\n", i); return 9274; }
+        if (wcsstr(OLD[i].says, L"locked")) for (int k = 0; k < 2; k++) {                                       /* and in the version after that one, with either setting */
+            g_ownVer = k ? L"v1.4-test3" : L"v1.4-test2"; g_tt.mt = k; if (!TtRun("nb nb nb") || !TtFirst(k ? L"try=base | try-n=3 | try-mt=1 | try-locked=desc:crash" : L"try=base | try-n=3 | try-mt=0 | try-locked=desc:crash")) return 9274; }
+    }
+#undef OFF
+#undef FRESH
+
     /* what is stored is broken: from the start, never an arm out of the blue */
     static const wchar_t *const BROKEN[] = { L"", L"v1.4-test1", L"v1.4-test1|", L"v1.4-test1|2|1|1|0,0,0,0|1,1,1", L"v1.4-test1|3|0|1|0,0,0,0|1,1,1,1", L"v1.4-test1|2|2|1|0,0,0,0|1,1,1,1", L"v1.4-test1|0|3|0|0,0,0,0|1,1,1,1", L"v1.4-test1|2|1|1|0,0,0,9|1,1,1,1", L"v1.4-test1|2|1|1|1,0,0,0|1,1,1,1",
         L"v1.4-test1|2|1|1|0,0,0,0|1,1,1,1x", L"v1.4-test1|2|1|1|0,0,0,0|1,1,1,99999999999", L"v1.4-test|2|1|1|0,0,0,0|1,1,1,1", L"v1.4-test1|-1|1|1|0,0,0,0|1,1,1,1", L"v1.4-test10|2|1|1|0,0,0,0|1,1,1,1" };
