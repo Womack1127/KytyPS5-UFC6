@@ -262,8 +262,8 @@ to: FPS 영향: 매우 높음
 
 # at: Settings > Graphics > Crowd, a choice (button; 3 share the row)
 # at: Settings, a row
+# at: OnOffW
 # at: Settings > Advanced, the row about reports (test versions)
-# at: Settings > Advanced, the row about speed-ups in testing (test versions)
 # note: A switch is on. Stands beside the switch and in rows of choices: one word, up to about 11 letters
 en: On
 to: 켬
@@ -612,6 +612,12 @@ to: 다운로드할 파일이 하나 남았습니다: NVIDIA DLSS 파일. 'DLSS 
 # at: Home page
 en: One or more required paths need attention before launching.
 to: 게임을 시작하기 전에 확인해야 할 필수 경로가 하나 이상 있습니다.
+
+# at: Home page
+# note: Orange line beside PLAY in a test version, when the player has not said yes to reports. "PLAY" = the word on the big button
+# note: About 65 letters is best, two short sentences
+en: Reports are off, so the game does not start. PLAY tells you why.
+to: 보고서가 꺼져 있어 게임이 시작되지 않습니다. 플레이를 누르면 이유가 나옵니다.
 
 # at: Home page
 en: Ready to launch with tuned engine switches and active patches.
@@ -967,7 +973,6 @@ en: Only this window. The game's own language is on the Game tab.
 to: 이 창에만 적용됩니다. 게임 언어는 '게임' 탭에서 정합니다.
 
 # at: Settings > Advanced, the row about reports (test versions)
-# at: Question of a test version (first start, or the row in Settings): may it send reports?
 # note: Name of a setting, and the headline of the question. "Reports" = short texts about how the game ran, sent to us, the makers
 # note: The launcher sends them, the player does nothing
 en: Send reports by itself
@@ -979,9 +984,14 @@ en: Open the last report
 to: 마지막 보고서 열기
 
 # at: Settings > Advanced, the row about reports (test versions)
-# note: Help text of the setting "Send reports by itself". "Your names" = the Windows user name, the PC's name and the player name
-en: After a game, this test version can send us a report, at most five a day. It takes out your names and folder paths first. Switching it on shows what is sent, and asks you again.
-to: 게임이 끝나면 이 테스트 버전이 저희에게 보고서를 보낼 수 있습니다(하루 최대 5건). 보내기 전에 사용자의 이름들과 폴더 경로를 제거합니다. 켤 때 무엇이 전송되는지 보여 주고 다시 묻습니다.
+# note: Help text of the setting "Send reports by itself" while it is on. "Your names" = the Windows user name, the PC's name and the player name
+en: After a game, this test version sends us a report, at most five a day. It takes out your names and folder paths first. If you switch this off, this test version does not start the game any more.
+to: 게임이 끝나면 이 테스트 버전이 저희에게 보고서를 보냅니다(하루 최대 5건). 보내기 전에 사용자의 이름들과 폴더 경로를 제거합니다. 이 설정을 끄면 이 테스트 버전은 더 이상 게임을 시작하지 않습니다.
+
+# at: Settings > Advanced, the row about reports (test versions)
+# note: Help text of the same setting while it is off. "Release version" = the normal version for everybody, not a test version
+en: Off: this test version does not start the game. Switching it on shows what is sent, and asks you again. The release version starts the game without reports.
+to: 꺼짐: 이 테스트 버전은 게임을 시작하지 않습니다. 켤 때 무엇이 전송되는지 보여 주고 다시 묻습니다. 정식 버전은 보고서 없이 게임을 시작합니다.
 
 # at: Settings > Advanced, the row about reports (test versions)
 # note: Small line under that setting. %s = date and time, "2026-12-30 14:02"
@@ -1008,22 +1018,51 @@ to: 일부 게임에서 이 테스트 버전은 아직 시험 중인 속도 개�
 en: Only while the launcher sends reports by itself: without them nobody sees what a speed-up does.
 to: 런처가 보고서를 자동으로 전송하는 동안에만 사용할 수 있습니다. 보고서가 없으면 속도 개선 기능의 효과를 아무도 확인할 수 없습니다.
 
-# at: Question of a test version (first start, or the row in Settings): may it send reports? The whole text
+# at: Question of a test version (first start, the row in Settings, or PLAY without a yes): may it send reports? The text
+# note: First lines of the question after PLAY, when the player has not said yes. Kind and plain: nobody did anything wrong
+en: The game was not started: this test version starts it only when it may send us a report after a game, at most five a day. Test versions are there to find faults before a release, and that only works when our testers' reports reach us.
+to: 게임을 시작하지 않았습니다. 이 테스트 버전은 게임이 끝난 뒤 저희에게 보고서를 보낼 수 있을 때만(하루 최대 5건) 게임을 시작합니다. 테스트 버전은 정식 출시 전에 문제를 찾기 위한 것이며, 테스터의 보고서가 저희에게 도착해야만 가능합니다.
+
+# at: Question of a test version (first start, the row in Settings, or PLAY without a yes): may it send reports? The text
+# note: First lines of the question at the first start. "May it?" = may it send us reports
+en: This is a test version. Test versions are there to find faults before a release, and that only works when our testers' reports reach us. So this one sends us a report by itself after a game, at most five a day. May it?
+to: 테스트 버전입니다. 테스트 버전은 정식 출시 전에 문제를 찾기 위한 것이며, 테스터의 보고서가 저희에게 도착해야만 가능합니다. 그래서 이 버전은 게임이 끝난 뒤 저희에게 보고서를 자동으로 보냅니다(하루 최대 5건). 보내도 될까요?
+
+# at: Question of a test version (first start, the row in Settings, or PLAY without a yes): may it send reports? The text
 # note: The player decides by this text, so every sentence has to say exactly what the English says: nothing more, nothing less, no new promise
 # note: Keep the empty lines and the lines that start with "  - ". "Settings > Advanced" = the words of the sidebar and the tab in your language
-# note: New since the last translation: the paragraph "In some games this test version also ...". The old translation stands at the end of your file
-en: This is a test version. After a game it can send us a report by itself (at most five a day), so that we see what to fix. May it?\n\nWhat is sent, as text:\n  - the parts of your PC: CPU, graphics card and driver, memory, Windows version, screen\n  - the launcher's version, language and settings, and the cheats that are on\n  - the game's version, how long it ran and how it ended\n  - the start and the end of the game's log, and its speed measurements\n  - a random number, so that we can tell which reports come from the same launcher, and how many reports were left out\n\nBefore that, the launcher takes out your Windows user name, your PC's name, your player name and all folder paths. Nothing else from your PC is sent: no saves, no pictures, no other files.\n\nThe reports go to a Google form that belongs to this project, and the project's developers read them. As with any website, Google's servers see the internet address of your PC. We do not get it. Google also stores the time of each report.\n\nIf the launcher was closed when the game ended, the report goes out at the launcher's next start.\n\nIn some games this test version also switches on a speed-up that is still being tested; the report says which one, in how many games so far, and whether it was switched off again and why. You can switch that off on its own under Settings > Advanced.\n\nYou can switch this off at any time under Settings > Advanced. There you can also read the last report that was sent.
-to: 테스트 버전입니다. 게임이 끝난 뒤 런처가 저희에게 보고서를 자동으로 보낼 수 있습니다(하루 최대 5건). 무엇을 고쳐야 하는지 확인하기 위한 것입니다. 보내도 될까요?\n\n텍스트로 전송되는 내용:\n  - PC 부품: CPU, 그래픽 카드와 드라이버, 메모리, Windows 버전, 화면\n  - 런처의 버전, 언어, 설정과 켜져 있는 치트\n  - 게임 버전, 실행된 시간, 종료된 방식\n  - 게임 로그의 처음과 끝 부분, 그리고 속도 측정값\n  - 같은 런처에서 온 보고서를 구분하기 위한 임의의 숫자, 그리고 보내지 않고 건너뛴 보고서 수\n\n보내기 전에 런처가 Windows 사용자 이름, PC 이름, 플레이어 이름과 모든 폴더 경로를 제거합니다. 그 밖에는 PC에서 아무것도 전송되지 않습니다. 세이브 파일도, 사진도, 다른 파일도 보내지 않습니다.\n\n보고서는 이 프로젝트 소유의 Google 설문지로 전송되며, 프로젝트 개발자들이 읽습니다. 다른 웹사이트와 마찬가지로 Google 서버는 PC의 인터넷 주소를 볼 수 있습니다. 저희는 그 주소를 받지 않습니다. Google은 각 보고서의 시간도 저장합니다.\n\n게임이 끝났을 때 런처가 닫혀 있었다면 보고서는 다음에 런처를 시작할 때 전송됩니다.\n\n일부 게임에서는 이 테스트 버전이 아직 시험 중인 속도 개선 기능도 켭니다. 보고서에는 어떤 기능인지, 지금까지 몇 게임에서 켜졌는지, 다시 꺼졌는지와 그 이유가 담깁니다. 이 기능은 설정 > 고급에서 따로 끌 수 있습니다.\n\n설정 > 고급에서 언제든지 끌 수 있습니다. 거기에서 마지막으로 전송된 보고서도 읽을 수 있습니다.
+en: What is sent, as text:\n  - the parts of your PC: CPU, graphics card and driver, memory, Windows version, screen\n  - the launcher's version, language and settings, and the cheats that are on\n  - the game's version, how long it ran and how it ended\n  - the start and the end of the game's log, and its speed measurements\n  - a random number, so that we can tell which reports come from the same launcher, and how many reports were left out\n\nBefore that, the launcher takes out your Windows user name, your PC's name, your player name and all folder paths. Nothing else from your PC is sent: no saves, no pictures, no other files.\n\nThe reports go to a Google form that belongs to this project, and the project's developers read them. As with any website, Google's servers see the internet address of your PC. We do not get it. Google also stores the time of each report.\n\nIf the launcher was closed when the game ended, the report goes out at the launcher's next start. If a report cannot get through, you can play all the same.\n\nIn some games this test version also switches on a speed-up that is still being tested; the report says which one, in how many games so far, and whether it was switched off again and why. You can switch that off on its own under Settings > Advanced.\n\nYou can change your answer at any time under Settings > Advanced. There you can also read the last report that was sent.\n\nIf you would rather not send reports, that is fine. Please use the release version instead: this test version does not start the game without them. The release version is at github.com/Womack1127/KytyPS5-UFC6/releases/latest
+to: 텍스트로 전송되는 내용:\n  - PC 부품: CPU, 그래픽 카드와 드라이버, 메모리, Windows 버전, 화면\n  - 런처의 버전, 언어, 설정과 켜져 있는 치트\n  - 게임 버전, 실행된 시간, 종료된 방식\n  - 게임 로그의 처음과 끝 부분, 그리고 속도 측정값\n  - 같은 런처에서 온 보고서를 구분하기 위한 임의의 숫자, 그리고 보내지 않고 건너뛴 보고서 수\n\n보내기 전에 런처가 Windows 사용자 이름, PC 이름, 플레이어 이름과 모든 폴더 경로를 제거합니다. 그 밖에는 PC에서 아무것도 전송되지 않습니다. 세이브 파일도, 사진도, 다른 파일도 보내지 않습니다.\n\n보고서는 이 프로젝트 소유의 Google 설문지로 전송되며, 프로젝트 개발자들이 읽습니다. 다른 웹사이트와 마찬가지로 Google 서버는 PC의 인터넷 주소를 볼 수 있습니다. 저희는 그 주소를 받지 않습니다. Google은 각 보고서의 시간도 저장합니다.\n\n게임이 끝났을 때 런처가 닫혀 있었다면 보고서는 다음에 런처를 시작할 때 전송됩니다. 보고서를 보내지 못하더라도 게임은 할 수 있습니다.\n\n일부 게임에서는 이 테스트 버전이 아직 시험 중인 속도 개선 기능도 켭니다. 보고서에는 어떤 기능인지, 지금까지 몇 게임에서 켜졌는지, 다시 꺼졌는지와 그 이유가 담깁니다. 이 기능은 설정 > 고급에서 따로 끌 수 있습니다.\n\n설정 > 고급에서 언제든지 답을 바꿀 수 있습니다. 거기에서 마지막으로 전송된 보고서도 읽을 수 있습니다.\n\n보고서를 보내고 싶지 않다면 괜찮습니다. 그때는 정식 버전을 사용해 주세요. 이 테스트 버전은 보고서 없이는 게임을 시작하지 않습니다. 정식 버전은 다음 주소에 있습니다: github.com/Womack1127/KytyPS5-UFC6/releases/latest
 
-# at: Question of a test version (first start, or the row in Settings): may it send reports?
-# note: Button under that question. As plain as the other one: no praise, no "recommended"
+# at: Question of a test version: may it send reports? A button under it
+# note: Button of the question after PLAY: this is the yes to reports, and the game starts at once. About 30 letters
+en: Turn reports on and play
+to: 보고서를 켜고 플레이
+
+# at: Question of a test version: may it send reports? A button under it
+# note: As plain as the other buttons: no praise, no "recommended"
 en: Yes, send reports
 to: 예, 보고서 전송
 
-# at: Question of a test version (first start, or the row in Settings): may it send reports?
-# note: Button beside "Yes, send reports": the launcher sends nothing
-en: No
-to: 아니요
+# at: Question of a test version: may it send reports? A button under it
+# note: Button beside "Yes, send reports": the launcher sends nothing, and the page with the release version opens in the browser. About 30 letters
+en: No, open the release page
+to: 아니요, 정식 버전 페이지 열기
+
+# at: Question of a test version: may it send reports? A button under it
+# note: Button of the question after PLAY and from Settings: opens that page in the browser, nothing else. About 26 letters
+en: Open the release page
+to: 정식 버전 페이지 열기
+
+# at: Question of a test version: may it send reports? A button under it
+# note: Button: closes the question, nothing changes
+en: Close
+to: 닫기
+
+# at: Question of a test version: may it send reports? The headline
+# note: Headline over the question
+en: This test version needs your reports
+to: 이 테스트 버전에는 여러분의 보고서가 필요합니다
 
 # at: Settings page
 # at: Settings page, button
@@ -3008,11 +3047,6 @@ en: Submission Imanari
 to: 서브미션: 이마나리 롤
 
 # ---- No longer in the launcher. Perhaps a text above is one of these, slightly changed. Delete them when done.
-#
-#   was en: Local profile name passed to --user-name (1-16 bytes).
-#   was to: --user-name으로 전달되는 로컬 프로필 이름입니다(1~16바이트, 한글 5자까지).
-#   was en: This is a test version. After a game it can send us a report by itself (at most five a day), so that we see what to fix. May it?\n\nWhat is sent, as text:\n  - the parts of your PC: CPU, graphics card and driver, memory, Windows version, screen\n  - the launcher's version, language and settings, and the cheats that are on\n  - the game's version, how long it ran and how it ended\n  - the start and the end of the game's log, and its speed measurements\n  - a random number, so that we can tell which reports come from the same launcher, and how many reports were left out\n\nBefore that, the launcher takes out your Windows user name, your PC's name, your player name and all folder paths. Nothing else from your PC is sent: no saves, no pictures, no other files.\n\nThe reports go to a Google form that belongs to this project, and the project's developers read them. As with any website, Google's servers see the internet address of your PC. We do not get it. Google also stores the time of each report.\n\nIf the launcher was closed when the game ended, the report goes out at the launcher's next start.\n\nYou can switch this off at any time under Settings > Advanced. There you can also read the last report that was sent.
-#   was to: 테스트 버전입니다. 게임이 끝난 뒤 런처가 저희에게 보고서를 자동으로 보낼 수 있습니다(하루 최대 5건). 무엇을 고쳐야 하는지 확인하기 위한 것입니다. 보내도 될까요?\n\n텍스트로 전송되는 내용:\n  - PC 부품: CPU, 그래픽 카드와 드라이버, 메모리, Windows 버전, 화면\n  - 런처의 버전, 언어, 설정과 켜져 있는 치트\n  - 게임 버전, 실행된 시간, 종료된 방식\n  - 게임 로그의 처음과 끝 부분, 그리고 속도 측정값\n  - 같은 런처에서 온 보고서를 구분하기 위한 임의의 숫자, 그리고 보내지 않고 건너뛴 보고서 수\n\n보내기 전에 런처가 Windows 사용자 이름, PC 이름, 플레이어 이름과 모든 폴더 경로를 제거합니다. 그 밖에는 PC에서 아무것도 전송되지 않습니다. 세이브 파일도, 사진도, 다른 파일도 보내지 않습니다.\n\n보고서는 이 프로젝트 소유의 Google 설문지로 전송되며, 프로젝트 개발자들이 읽습니다. 다른 웹사이트와 마찬가지로 Google 서버는 PC의 인터넷 주소를 볼 수 있습니다. 저희는 그 주소를 받지 않습니다. Google은 각 보고서의 시간도 저장합니다.\n\n게임이 끝났을 때 런처가 닫혀 있었다면 보고서는 다음에 런처를 시작할 때 전송됩니다.\n\n설정 > 고급에서 언제든지 끌 수 있습니다. 거기에서 마지막으로 전송된 보고서도 읽을 수 있습니다.
 #
 #   was en: Launcher for UFC 6
 #   was to: UFC 6 런처

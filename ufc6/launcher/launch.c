@@ -271,9 +271,13 @@ static int RegReadDword(const wchar_t *name, DWORD *out)
     return RegGetValueW(HKEY_CURRENT_USER, Key(), name, RRF_RT_REG_DWORD, NULL, out, &sz) == ERROR_SUCCESS;
 }
 
+static int g_regLeft = -1;   /* the self-test: how many more values are stored before Windows refuses; -1 = no such thing */
+static int RegRefuses(void) { return g_regLeft >= 0 && g_regLeft-- == 0 ? (g_regLeft = 0, 1) : 0; }
+
 static void RegWriteDword(const wchar_t *name, DWORD val)
 {
     HKEY k;
+    if (RegRefuses()) return;
     if (!RegCreateKeyExW(HKEY_CURRENT_USER, Key(), 0, NULL, 0, KEY_SET_VALUE, NULL, &k, NULL)) {
         RegSetValueExW(k, name, 0, REG_DWORD, (const BYTE *)&val, sizeof val);
         RegCloseKey(k);
@@ -293,6 +297,7 @@ static int RegReadStr(const wchar_t *name, wchar_t *buf, DWORD cap)
 static void RegWriteStr(const wchar_t *name, const wchar_t *val)
 {
     HKEY k;
+    if (RegRefuses()) return;
     if (!RegCreateKeyExW(HKEY_CURRENT_USER, Key(), 0, NULL, 0, KEY_SET_VALUE, NULL, &k, NULL)) {
         RegSetValueExW(k, name, 0, REG_SZ, (const BYTE *)val, (DWORD)((wcslen(val) + 1) * sizeof(wchar_t)));
         RegCloseKey(k);

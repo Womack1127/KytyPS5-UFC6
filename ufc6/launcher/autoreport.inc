@@ -12,8 +12,9 @@
 #endif
 #include "logwords.inc"      /* LOG_WORDS: the engine's own words (logwords.py) */
 
-enum { NAUTO = 6, AUTOFORMAT = 1, AUTOMAX = 30000, AUTOMIN = 120, AUTOFINE = 3, AUTOPLAIN = 2, AUTOBAD = 2 };
-/* AUTOFORMAT: one more when a report sends more than before: every player is asked again then. AUTOMIN: seconds a game has to run for a report
+enum { NAUTO = 6, AUTOFORMAT = 2, AUTOMAX = 30000, AUTOMIN = 120, AUTOFINE = 3, AUTOPLAIN = 2, AUTOBAD = 2 };
+/* AUTOFORMAT: one more when a report sends more than before, or when an answer means something else: every player is asked again then, and a test
+   version does not start the game until he said yes. 2: since then a no keeps PLAY shut (LaunchPlayNeedsYes); what is sent is the same as in 1. AUTOMIN: seconds a game has to run for a report
    when nothing went wrong, AUTOFINE: how many of these a day, but only one for each arm of tries.inc, and AUTOPLAIN for games without one,
    AUTOBAD: how many a day after a crash or an error. Together they are the "at most five a day" that the player reads (ui.cpp) */
 static const int AUTO_MOST[2][NAUTO] = {                                 /* characters in a field, counted as Windows and Google's sheets do (UTF-16) */
@@ -40,15 +41,24 @@ static int AutoFormState(const AutoForm *f)
 }
 
 int LaunchAutoReportThere(void) { return LaunchVerTest(g_ownVer) != NULL && AutoFormState(g_autoForm) == 1; }
-/* -1 = not asked yet. A yes counts for what was sent then: when a newer launcher sends more, it asks again, and sends nothing until then. */
+/* -1 = not asked yet. An answer counts for the question that was asked then: a launcher with a newer one asks again, and sends nothing until then. */
 static int AutoAnswer(void)
 {
     DWORD d, format;
     if (!RegReadDword(L"launch.auto_report", &d) || d > 1) return -1;
-    return d && (!RegReadDword(L"launch.report_format", &format) || format < AUTOFORMAT) ? -1 : (int)d;
+    return !RegReadDword(L"launch.report_format", &format) || format < AUTOFORMAT ? -1 : (int)d;
 }
 int LaunchAutoReportAsk(void) { return LaunchAutoReportThere() && AutoAnswer() < 0; }
-int LaunchAutoReportOn(void)  { return LaunchAutoReportThere() && AutoAnswer() == 1; }
+/* What he said in this run of the launcher: 1 = yes, -1 = no, 0 = nothing. It counts also when Windows could not store it: after a no nothing is sent
+   and PLAY waits, after a yes he plays (but nothing is sent on a yes that is not stored, and the next start asks again). Two threads look at it. */
+static volatile LONG g_autoRun;
+int LaunchAutoReportOn(void)  { return LaunchAutoReportThere() && g_autoRun >= 0 && AutoAnswer() == 1; }
+
+/* A test version starts the game only for a player who said yes to the reports. Only the yes counts, never whether a report arrived: no network,
+   a firewall or a form that refuses keep nobody from playing. Not a lock: the launcher's own rule, which its question explains; the engine knows
+   nothing of it, and a release or a build without the form has no such rule. */
+int LaunchPlayNeedsYes(void)  { return LaunchAutoReportThere() && (g_autoRun ? g_autoRun < 0 : AutoAnswer() != 1); }
+void LaunchAutoReportSay(int on) { if (LaunchAutoReportThere()) g_autoRun = on ? 1 : -1; }      /* for this run only, nothing is stored (--readonly) */
 
 /* A game starts with this log: its report is due when it has ended. Without such reports (a release) nothing is stored. */
 static void AutoReportDue(const wchar_t *log) { if (LaunchAutoReportThere()) RegWriteStr(L"launch.report_due", LaunchAutoReportOn() ? log : L""); }
@@ -61,7 +71,10 @@ void LaunchAutoReportSet(int on)
 {
     wchar_t id[17], log[MAX_PATH];
     if (!LaunchAutoReportThere()) return;
-    RegWriteDword(L"launch.report_format", AUTOFORMAT); RegWriteDword(L"launch.auto_report", on != 0); RegWriteDword(L"launch.report_skipped", 0);
+    LaunchAutoReportSay(on);
+    /* the no first, then to which question, and the yes last: a launcher that ends in between leaves a no or no answer, never a yes that nobody gave */
+    RegWriteDword(L"launch.auto_report", 0); RegWriteDword(L"launch.report_format", AUTOFORMAT); if (on) RegWriteDword(L"launch.auto_report", 1);
+    RegWriteDword(L"launch.report_skipped", 0);
     if (on) AutoInstall(id, 1); else RegWriteStr(L"launch.report_id", L"");      /* the number goes with the no; a later yes gets another one */
     if (!on || !LaunchRunning() || !RegReadStr(L"launch.last_log", log, MAX_PATH)) log[0] = 0;
     RegWriteStr(L"launch.report_due", log);                              /* a game that runs now is the first one, never one from before the yes */
@@ -1108,7 +1121,7 @@ static int AutoFull(const AutoToday *t, int slot)
    the log has nothing left to give; "This PC" and the settings only when they are longer than AUTOKEEP, which they are not. The first field
    says how often it was sent again. Nothing new is in the texts: text only goes. The second check runs again each time, and the copy that
    the player can read (cfg, NULL = there is none) is written again: it is always what was sent last.
-   Gives the last answer; 0 = the check or the copy said no. */
+   Gives the last answer; 0 = the check or the copy said no; -1 = the player said no in the meantime. */
 enum { AUTOAGAIN = 4, AUTOLEAST = 1500, AUTOMEASURE = 4000, AUTOKEEP = 8000 };
 static int AutoUnits(const Buf *b)                                       /* characters as AutoCap counts them (UTF-16) */
 {
@@ -1116,11 +1129,14 @@ static int AutoUnits(const Buf *b)                                       /* char
     for (size_t i = 0; i < b->n; i++) { const unsigned char c = (unsigned char)b->p[i]; k += (c & 0xC0) == 0x80 ? 0 : c >= 0xF0 ? 2 : 1; }
     return k;
 }
+/* Every post of a player's report goes through here, the first and each smaller one: his answer is read again right before it. (cfg = NULL: --send-test, nobody's report) */
+static int AutoPostAsked(const Buf *body, const LaunchConfig *cfg) { return cfg && !LaunchAutoReportOn() ? -1 : g_autoPost(body, g_autoForm); }
 static int AutoPostSmaller(AutoReport *r, Buf *body, const SweepNames *names, const LaunchConfig *cfg, int status)
 {
     for (int again = 1; status == 413 && again <= AUTOAGAIN; again++) {
         const int logs = AutoUnits(&r->f[4]) > AUTOLEAST || AutoUnits(&r->f[5]) > AUTOLEAST;
         int cut = 0;
+        if (cfg && !LaunchAutoReportOn()) return -1;                     /* before the copy, too: it stays what was sent last */
         for (int i = 1; i < NAUTO; i++) {
             const int was = AutoUnits(&r->f[i]), least = i < 3 ? AUTOKEEP : i == 3 && logs ? AUTOMEASURE : AUTOLEAST;
             if (was > least) { AutoCap(&r->f[i], was / 2 > least ? was / 2 : least, i == 5); cut = 1; }
@@ -1130,7 +1146,7 @@ static int AutoPostSmaller(AutoReport *r, Buf *body, const SweepNames *names, co
         free(body->p); ZeroMemory(body, sizeof *body);
         AutoBody(r, g_autoForm, body);
         if (AutoLeaks(body, g_autoForm, names) || (cfg && !AutoCopy(cfg, body, g_autoForm))) return 0;
-        status = g_autoPost(body, g_autoForm);
+        status = AutoPostAsked(body, cfg);
     }
     return status;
 }
@@ -1160,13 +1176,13 @@ static int AutoSend(AutoJob *j)
     if (bad) today.bad++; else { today.fine++; if (j->slot) today.arms |= 1u << j->slot; }
     RegWriteDword(L"launch.report_day", today.day); RegWriteDword(L"launch.report_count", today.fine); RegWriteDword(L"launch.report_crashes", today.bad); RegWriteDword(L"launch.report_arms", today.arms); RegWriteStr(L"launch.report_seen", today.seen);
     RegWriteStr(L"launch.report_time", now); RegWriteDword(L"launch.report_sent", 0);   /* until the answer is there (the launcher may be closed before) */
-    if (clean) status = AutoPostSmaller(&r, &body, &names, &j->cfg, g_autoPost(&body, g_autoForm));
+    if (clean) status = AutoPostSmaller(&r, &body, &names, &j->cfg, AutoPostAsked(&body, &j->cfg));
     AutoFree(&r); SweepFree(&names); free(body.p);
     if (status == 200) {
         RegWriteDword(L"launch.report_sent", 1); RegWriteDword(L"launch.report_skipped", 0);
         if (bad && wcslen(today.seen) + 16 < sizeof today.seen / sizeof *today.seen) RegWriteStr(L"launch.report_seen", wcscat(today.seen, key));      /* only now: a crash without network goes out the next time it happens */
     }
-    return status == 200;
+    return status == 200 ? 1 : status < 0 ? -1 : 0;
 }
 
 static SRWLOCK g_autoLock = SRWLOCK_INIT;
@@ -1249,7 +1265,7 @@ int LaunchSendTest(void)
     }
     AutoSweep(&r, &none, 1); AutoBody(&r, g_autoForm, &body);
     const int bad = AutoLeaks(&body, g_autoForm, &none);
-    if (!bad) status = AutoPostSmaller(&r, &body, &none, NULL, g_autoPost(&body, g_autoForm));   /* as a player's report: smaller when the form says "too large" */
+    if (!bad) status = AutoPostSmaller(&r, &body, &none, NULL, AutoPostAsked(&body, NULL));   /* as a player's report: smaller when the form says "too large" */
     AutoFree(&r); free(body.p);
     return bad ? 5 : status == 200 ? 0 : status ? status : 6;
 }
@@ -1260,13 +1276,20 @@ int LaunchSendTest(void)
    7 = as 6, but it was never asked; 8 = as 6, and that its speed-up in testing did something is known already. */
 static const AutoForm AUTO_MADE = { "1FAIpQLSc-made-up_form-for-tests-0123456789", { "1000001", "1000002", "1000003", "1000004", "1000005", "1000006" } };
 static const AutoForm AUTO_NONE = { "", { "", "", "", "", "", "" } };
+void LaunchAutoReportStored(int answer, int older)                       /* after LaunchAutoReportTest: as if this answer stood in the registry since a launcher whose question was so much older; -1 = none */
+{
+    RegDeleteKeyValueW(HKEY_CURRENT_USER, Key(), L"launch.auto_report"); RegDeleteKeyValueW(HKEY_CURRENT_USER, Key(), L"launch.report_format");
+    if (answer >= 0) { RegWriteDword(L"launch.auto_report", answer); RegWriteDword(L"launch.report_format", AUTOFORMAT - older); }
+    g_autoRun = 0;
+}
+void LaunchRegTest(int left) { g_regLeft = left; }                       /* so many more values are stored, then Windows refuses; -1 = it stores all */
 static int AutoPostNothing(const Buf *body, const AutoForm *form) { (void)body; (void)form; return 0; }
 void LaunchAutoReportTest(int what)
 {
     g_autoForm = !what ? &AUTO_FORM : what == 5 ? &AUTO_NONE : &AUTO_MADE; g_autoPost = what ? AutoPostNothing : AutoPost;
     g_ownVer = !what ? BRAND_VERSION : what == 4 ? L"v1.4" : L"v1.4-test1";
     g_testKey = 1; RegDeleteKeyW(HKEY_CURRENT_USER, Key()); g_testKey = what != 0;
-    g_autoDry = what >= 6; g_autoFake = NULL;
+    g_autoDry = what >= 6; g_autoFake = NULL; g_autoRun = 0; g_regLeft = -1;
     if (what >= 6) { if (what != 7) LaunchAutoReportSet(1); RegWriteStr(L"launch.report_due", L"test"); RegWriteStr(L"launch.try_game", what == 8 ? L"3|1|1|0|v1.4-test1|test" : L"0|1|1|0|v1.4-test1|test"); if (what == 8) RegWriteStr(L"launch.try_state", L"v1.4-test1|0|2|0|0,0,0,0|1,1,0,0"); }   /* and it had the arm "desc" (tries.inc) */
     if (what != 1 && what != 2) return;
     LaunchAutoReportSet(what == 1); RegWriteStr(L"launch.report_time", L"2026-12-06 14:02"); RegWriteDword(L"launch.report_sent", what == 1);

@@ -480,9 +480,14 @@ enum {
     H_ASK, H_AUTOREP, H_AUTOREP_OPEN, H_TRIES, H_LOOK
 };
 static int g_cheatsOpen = 0;   /* the sidebar's Cheats folder starts closed */
-/* Test versions: the question whether reports may be sent after a game (LaunchAutoReport). 1 = it lies over the page and
-   nothing else can be pressed. g_askKey: the button that Tab or an arrow key went to, -1 = none, so Enter alone answers nothing. */
+/* Test versions: the question whether reports may be sent after a game (LaunchAutoReport). Not 0 = it lies over the page and
+   nothing else can be pressed; the number says from where: the launcher's start, the row in Settings, or PLAY without a yes.
+   g_askKey: the button that Tab or an arrow key went to, -1 = none, so Enter alone answers nothing. */
+enum { ASK_START = 1, ASK_ROW, ASK_PLAY };
+enum { ANS_YES, ANS_NO, ANS_PAGE, ANS_CLOSE };   /* its buttons: NO also opens the release version's page; PAGE only that; CLOSE answers nothing */
 static int g_ask = 0, g_askKey = -1, g_askUpdate = 0;
+static int g_tourAuto;   /* LaunchAutoReportTest is on: the self-test and the pictures of the pages */
+static int PlayShut(void) { return (!g_demo || g_tourAuto) && LaunchPlayNeedsYes(); }      /* PLAY shows that question first; made-up pages look into no registry */
 
 struct Hot { RECT r; int kind, a, b; };
 static Hot g_hot[1600]; static int g_nhot = 0, g_over = -1;
@@ -792,9 +797,10 @@ static void PagePlay(int x, int y0, int w)
                        : g_dlssBusy ? Tr(L"Getting NVIDIA's DLSS file. PLAY comes back when it is done.")
                        : NvDlssOnlyMissing() ? Tr(L"One download is missing: NVIDIA's DLSS file. Press GET DLSS.")
                        : !g_pstat.ok ? Tr(L"One or more required paths need attention before launching.")
+                       : PlayShut() ? Tr(L"Reports are off, so the game does not start. PLAY tells you why.")
                        : last[0] ? last
                        : Tr(L"Ready to launch with tuned engine switches and active patches.");
-    unsigned subCol = (!g_pstat.ok || g_dlssBusy) && !running && !elsewhere ? WARN : TXT2;
+    unsigned subCol = (!g_pstat.ok || g_dlssBusy || PlayShut()) && !running && !elsewhere ? WARN : TXT2;
     int more = 0;   /* a longer language: the line below wraps, and what is above it moves up */
     if (Flex() && TextW(F_BODY, sub) > w - S(260)) {
         int sh = WrapH(F_BODY, sub, w - S(260));
@@ -1296,6 +1302,9 @@ static void LangRow(int x, int &y, int w)
     y += h + S(8);
 }
 
+/* Room for the word beside a switch: "Desactivado" is longer than "Off". */
+static int OnOffW(void) { return Flex() ? Max(S(38), Max(TextW(F_SMALLB, Tr(L"Off")), TextW(F_SMALLB, Tr(L"On"))) + S(4)) : S(38); }
+
 /* Test versions with a form (brand.h): whether reports are sent, how the last one went, and its copy. Not one of LOPTS: "Restore
    defaults" leaves it alone and reports do not list it. */
 static void AutoReportRow(int x, int &y, int w)
@@ -1303,20 +1312,21 @@ static void AutoReportRow(int x, int &y, int w)
     wchar_t when[40], state[200] = L"";
     const int on = LaunchAutoReportOn(), sent = LaunchAutoReportState(when, 40), copy = LaunchAutoReportCopy(&g_cfg, 0);
     const wchar_t *name = Tr(L"Send reports by itself"), *open = Tr(L"Open the last report");
-    const wchar_t *note = Tr(L"After a game, this test version can send us a report, at most five a day. It takes out your names and folder paths first. Switching it on shows what is sent, and asks you again.");
+    const wchar_t *note = on ? Tr(L"After a game, this test version sends us a report, at most five a day. It takes out your names and folder paths first. If you switch this off, this test version does not start the game any more.")
+                             : Tr(L"Off: this test version does not start the game. Switching it on shows what is sent, and asks you again. The release version starts the game without reports.");
     if (sent == 1) _snwprintf(state, 200, Tr(L"Last report: sent %s"), when);
     else if (!sent) _snwprintf(state, 200, Tr(L"Last report: could not be sent (%s)"), when);
     state[199] = 0;
-    const int bw = FitW(open, S(150), S(240)), tw = w - S(32) - bw - S(112), noteH = WrapH(F_BODY, note, tw), nameH = Flex() ? Max(S(22), WrapH(F_NAME, name, tw) + S(3)) : S(22);
+    const int onW = OnOffW(), bw = FitW(open, S(150), S(240)), tw = w - S(32) - bw - S(74) - onW, noteH = WrapH(F_BODY, note, tw), nameH = Flex() ? Max(S(22), WrapH(F_NAME, name, tw) + S(3)) : S(22);
     const int h = S(12) + nameH + S(3) + noteH + (state[0] ? S(24) : 0) + S(13), over = Over(H_AUTOREP, 0, 0), xr = x + w - S(16);
     Box(x, y, w, h, S(8), over ? SURF2 : SURF, over ? LINE2 : LINE);
     if (Flex()) Para(F_NAME, TXT, x + S(16), y + S(14), tw, name); else Text(F_NAME, TXT, x + S(16), y + S(12), tw, S(22), name, 0);
     Para(F_BODY, TXT2, x + S(16), y + S(15) + nameH, tw, note);
     if (state[0]) Text(F_SMALL, TXT3, x + S(16), y + S(19) + nameH + noteH, tw, S(20), state, 0);
     Toggle(xr - S(42), y + (h - S(22)) / 2, (float)on, 0);
-    Text(F_SMALLB, on ? OK : TXT3, xr - S(48) - S(38), y + (h - S(22)) / 2, S(38), S(22), on ? Tr(L"On") : Tr(L"Off"), DT_RIGHT);
+    Text(F_SMALLB, on ? OK : TXT3, xr - S(48) - onW, y + (h - S(22)) / 2, onW, S(22), on ? Tr(L"On") : Tr(L"Off"), DT_RIGHT);
     AddHot(x, y, w, h, H_AUTOREP, 0, 0);
-    Button(xr - S(96) - bw, y + (h - S(30)) / 2, bw, S(30), open, 1, H_AUTOREP_OPEN, 0, 0, !copy);
+    Button(xr - S(58) - onW - bw, y + (h - S(30)) / 2, bw, S(30), open, 1, H_AUTOREP_OPEN, 0, 0, !copy);
     y += h + S(8);
 }
 
@@ -1328,21 +1338,24 @@ static void TryRow(int x, int &y, int w)
     const wchar_t *name = Tr(L"Try speed-ups by itself");
     const wchar_t *note = there ? Tr(L"In some games, this test version switches on a speed-up that we are still testing, and the report says which one. Games with it can stutter or run slower. If such a game ends badly, or you say that its picture was wrong, that speed-up stays off on this PC until the next version.")
                                 : Tr(L"Only while the launcher sends reports by itself: without them nobody sees what a speed-up does.");
-    const int tw = w - S(32) - S(112), noteH = WrapH(F_BODY, note, tw), nameH = Flex() ? Max(S(22), WrapH(F_NAME, name, tw) + S(3)) : S(22);
+    const int onW = OnOffW(), tw = w - S(32) - S(74) - onW, noteH = WrapH(F_BODY, note, tw), nameH = Flex() ? Max(S(22), WrapH(F_NAME, name, tw) + S(3)) : S(22);
     const int h = S(12) + nameH + S(3) + noteH + S(13), over = there && Over(H_TRIES, 0, 0), xr = x + w - S(16);
     Box(x, y, w, h, S(8), over ? SURF2 : SURF, over ? LINE2 : LINE);
     if (Flex()) Para(F_NAME, there ? TXT : TXT3, x + S(16), y + S(14), tw, name); else Text(F_NAME, there ? TXT : TXT3, x + S(16), y + S(12), tw, S(22), name, 0);
     Para(F_BODY, there ? TXT2 : TXT3, x + S(16), y + S(15) + nameH, tw, note);
     Toggle(xr - S(42), y + (h - S(22)) / 2, (float)on, !there);
-    Text(F_SMALLB, on ? OK : TXT3, xr - S(48) - S(38), y + (h - S(22)) / 2, S(38), S(22), on ? Tr(L"On") : Tr(L"Off"), DT_RIGHT);
+    Text(F_SMALLB, on ? OK : TXT3, xr - S(48) - onW, y + (h - S(22)) / 2, onW, S(22), on ? Tr(L"On") : Tr(L"Off"), DT_RIGHT);
     if (there) AddHot(x, y, w, h, H_TRIES, 0, 0);
     y += h + S(8);
 }
 
-/* The question itself: a card over the dimmed page. */
+/* The question itself: a card over the dimmed page. The same explanation from everywhere; only its first lines say why it is there. */
 static const wchar_t *AskText(void)
 {
-    return Tr(L"This is a test version. After a game it can send us a report by itself (at most five a day), so that we see what to fix. May it?\n\n"
+    static wchar_t text[8192];
+    const wchar_t *why = g_ask == ASK_PLAY ? Tr(L"The game was not started: this test version starts it only when it may send us a report after a game, at most five a day. Test versions are there to find faults before a release, and that only works when our testers' reports reach us.")
+                                           : Tr(L"This is a test version. Test versions are there to find faults before a release, and that only works when our testers' reports reach us. So this one sends us a report by itself after a game, at most five a day. May it?");
+    const wchar_t *what = Tr(
               L"What is sent, as text:\n"
               L"  - the parts of your PC: CPU, graphics card and driver, memory, Windows version, screen\n"
               L"  - the launcher's version, language and settings, and the cheats that are on\n"
@@ -1353,29 +1366,45 @@ static const wchar_t *AskText(void)
               L"Nothing else from your PC is sent: no saves, no pictures, no other files.\n\n"
               L"The reports go to a Google form that belongs to this project, and the project's developers read them. As with any website, Google's servers see the internet address of your PC. "
               L"We do not get it. Google also stores the time of each report.\n\n"
-              L"If the launcher was closed when the game ended, the report goes out at the launcher's next start.\n\n"
+              L"If the launcher was closed when the game ended, the report goes out at the launcher's next start. If a report cannot get through, you can play all the same.\n\n"
               L"In some games this test version also switches on a speed-up that is still being tested; the report says which one, in how many games so far, and whether it was switched off again and why. "
               L"You can switch that off on its own under Settings > Advanced.\n\n"
-              L"You can switch this off at any time under Settings > Advanced. There you can also read the last report that was sent.");
+              L"You can change your answer at any time under Settings > Advanced. There you can also read the last report that was sent.\n\n"
+              L"If you would rather not send reports, that is fine. Please use the release version instead: this test version does not start the game without them. "
+              L"The release version is at github.com/Womack1127/KytyPS5-UFC6/releases/latest");
+    _snwprintf(text, 8192, L"%s\n\n%s", why, what); text[8191] = 0;
+    return text;
+}
+/* Its buttons, from left to right, and what they answer. */
+static int AskButtons(const wchar_t *label[3], int answer[3])
+{
+    answer[0] = ANS_YES; label[0] = g_ask == ASK_PLAY ? Tr(L"Turn reports on and play") : Tr(L"Yes, send reports");
+    if (g_ask == ASK_START) { answer[1] = ANS_NO; label[1] = Tr(L"No, open the release page"); return 2; }
+    answer[1] = ANS_PAGE; label[1] = Tr(L"Open the release page");
+    answer[2] = ANS_CLOSE; label[2] = Tr(L"Close");
+    return 3;
 }
 static int g_askH; static int AskHeight(void) { return g_askH; }
 static void AskCard(int W, int H)
 {
-    const wchar_t *head = Tr(L"Send reports by itself"), *text = AskText(), *label[2] = { Tr(L"Yes, send reports"), Tr(L"No") };
-    const int cw = Min(S(760), W - S(32)), tw = cw - S(56), bw = Max(S(200), Min(Max(TextW(F_SMALLB, label[0]), TextW(F_SMALLB, label[1])) + S(28), (tw - S(12)) / 2));
-    HFONT f = F_BODY;                                                    /* a long language in a low window: smaller letters, never a cut text */
-    int th = WrapH(f, text, tw);
-    for (int step = 1; step <= 3 && S(20) + S(34) + th + S(18) + S(36) + S(20) > H - S(16); step++) { HFONT less = Smaller(F_BODY, step); if (!less) break; f = less; th = WrapH(f, text, tw); }
+    const wchar_t *head = Tr(L"This test version needs your reports"), *text = AskText(), *label[3]; int answer[3];
+    const int nb = AskButtons(label, answer), most = H - S(16) - (S(20) + S(34) + S(18) + S(36) + S(20));
+    int cw = Min(S(760), W - S(32)), tw = cw - S(56), th = WrapH(F_BODY, text, tw), bw = S(nb == 2 ? 200 : 160);
+    if (th > most) { cw = Min(S(900), W - S(32)); tw = cw - S(56); th = WrapH(F_BODY, text, tw); }      /* a low window: wider first, */
+    HFONT f = F_BODY;                                                    /* then smaller letters, never a cut text */
+    for (int step = 1; step <= 3 && th > most; step++) { HFONT less = Smaller(F_BODY, step); if (!less) break; f = less; th = WrapH(f, text, tw); }
+    for (int i = 0; i < nb; i++) bw = Max(bw, TextW(F_SMALLB, label[i]) + S(28));
+    bw = Min(bw, (tw - (nb - 1) * S(12)) / nb);
     const int ch = S(20) + S(34) + th + S(18) + S(36) + S(20), x = (W - cw) / 2, y = Max(S(4), (H - ch) / 2), by = y + ch - S(56);
     Control own(x, y, cw, ch);
     FillRR(0, 0, (float)W, (float)H, 0, BG0, 205);
     Box(x, y, cw, ch, S(12), SURF, LINE2);
     Text(F_TITLE, TXT, x + S(28), y + S(18), tw, S(30), head, 0);
     Text(f, TXT, x + S(28), y + S(54), tw, th + S(1), text, DT_WORDBREAK);
-    for (int i = 0; i < 2; i++) {                                        /* the same look and size for both */
+    for (int i = 0; i < nb; i++) {                                       /* the same look and size for all */
         const int bx = x + S(28) + i * (bw + S(12));
         if (g_askKey == i) FillRR((float)(bx - S(3)), (float)(by - S(3)), (float)(bw + S(6)), (float)S(42), (float)S(9), ACC_HI);
-        Button(bx, by, bw, S(36), label[i], 1, H_ASK, i == 0);
+        Button(bx, by, bw, S(36), label[i], 1, H_ASK, answer[i]);
     }
     g_askH = ch;
 }
@@ -3105,13 +3134,20 @@ static const wchar_t *AfterCrashText(wchar_t *out, int n)
 }
 
 static void OfferUpdate(HWND w);
-static void AskAnswer(int yes)
+static void PlayGame(void);
+static const wchar_t RELEASE_PAGE[] = L"https://github.com/Womack1127/KytyPS5-UFC6/releases/latest";      /* GitHub shows the newest full release there, never a test version */
+static void BrowserOpen(const wchar_t *url) { ShellExecuteW(g_wnd, L"open", url, NULL, NULL, SW_SHOWNORMAL); }
+static void (*g_browser)(const wchar_t *url) = BrowserOpen;              /* the self-test puts its own here */
+static void AskAnswer(int answer)
 {
-    if (!g_ask) return;
+    const int from = g_ask, busy = g_updBusy;
+    if (!from) return;
     g_ask = 0; g_askKey = -1;
-    LaunchAutoReportSet(yes);
+    if (answer == ANS_YES || answer == ANS_NO) { if (g_ro) LaunchAutoReportSay(answer == ANS_YES); else LaunchAutoReportSet(answer == ANS_YES); }      /* --readonly stores nothing */
     Refresh();
+    if (answer == ANS_NO || answer == ANS_PAGE) g_browser(RELEASE_PAGE);
     if (g_askUpdate) { g_askUpdate = 0; OfferUpdate(g_wnd); }
+    if (answer == ANS_YES && from == ASK_PLAY && (busy || !g_updBusy)) PlayGame();      /* he had pressed PLAY; not when he just took the update instead. One that was on its way before stops PLAY no more than it does without the question */
 }
 /* What cheats are on, and the launcher's version: goes into reports, English in every language, so no Tr() here. */
 static void ReportExtra(wchar_t *extra)   /* 2048 */
@@ -3137,8 +3173,26 @@ static void AutoStart(int running)        /* the launcher starts: the question, 
 {
     if (g_demo || g_ro || g_scriptMode) return;
     TryEnded();
-    g_ask = LaunchAutoReportAsk();
+    g_ask = LaunchAutoReportAsk() ? ASK_START : 0;
     if (!running) AutoReport();
+}
+
+/* PLAY. The start itself is LaunchStart; the self-test puts its own there. */
+static int (*g_start)(const int *v, const LaunchConfig *cfg, wchar_t *msg, int n) = LaunchStart;
+static void PlayGame(void)
+{
+    if (!OfferNvFiles(1, LNV_STREAMLINE)) return;   /* NVIDIA frame generation without NVIDIA's files: fetch them first? */
+    /* Never change how the game runs without telling the player: after a crash, ask (1.3.5 hotfix). */
+    wchar_t ask[1600];
+    if (LaunchAfterCrashPending() && Say(g_wnd,
+            AfterCrashText(ask, 1600),
+            APP_TITLE, MB_YESNO | MB_ICONQUESTION) == IDNO)
+        LaunchSkipAfterCrash();
+    if (!WarnWeakPc()) return;
+    LaunchTriesAllow(!g_ro && !g_scriptMode);
+    g_launchErr = g_start(g_lv, &g_cfg, g_launchMsg, LLAUNCHMSG) != 0; g_launchMsg[LLAUNCHMSG - 1] = 0;
+    if (!g_launchErr) ReadSession();
+    SetTimer(g_wnd, 5, 1000, NULL);
 }
 
 static void Click(const Hot &h, int x)
@@ -3232,7 +3286,7 @@ static void Click(const Hot &h, int x)
     case H_ASK:        AskAnswer(h.a); break;
     case H_AUTOREP:                                                      /* off at once; on only through the question, which says what is sent */
         if (g_demo || g_ro) break;
-        if (LaunchAutoReportOn()) LaunchAutoReportSet(0); else { g_ask = 1; g_askKey = -1; }
+        if (LaunchAutoReportOn()) LaunchAutoReportSet(0); else { g_ask = ASK_ROW; g_askKey = -1; }
         break;
     case H_TRIES:      if (!g_demo && !g_ro && LaunchAutoReportOn()) LaunchTriesSet(!LaunchTriesOn()); break;
     case H_LOOK:       if (!g_demo && !g_ro) LaunchTryLooked(&g_sess, h.a); break;
@@ -3291,21 +3345,10 @@ static void Click(const Hot &h, int x)
     case H_NVFG_GET:   StartNvDownload(2); break;
     case H_UPDATE:     StartUpdate(g_wnd); break;
     case H_X20_LOG:    if (!g_demo) X20OpenLog(); break;
-    case H_PLAY: {
+    case H_PLAY:
         if (g_demo) break;
-        if (!OfferNvFiles(1, LNV_STREAMLINE)) break;   /* NVIDIA frame generation without NVIDIA's files: fetch them first? */
-        /* Never change how the game runs without telling the player: after a crash, ask (1.3.5 hotfix). */
-        wchar_t ask[1600];
-        if (LaunchAfterCrashPending() && Say(g_wnd,
-                AfterCrashText(ask, 1600),
-                APP_TITLE, MB_YESNO | MB_ICONQUESTION) == IDNO)
-            LaunchSkipAfterCrash();
-        if (!WarnWeakPc()) break;
-        LaunchTriesAllow(!g_ro && !g_scriptMode);
-        g_launchErr = LaunchStart(g_lv, &g_cfg, g_launchMsg, LLAUNCHMSG) != 0; g_launchMsg[LLAUNCHMSG - 1] = 0;
-        if (!g_launchErr) ReadSession();
-        SetTimer(g_wnd, 5, 1000, NULL);
-        break; }
+        if (PlayShut()) { g_ask = ASK_PLAY; g_askKey = -1; } else PlayGame();
+        break;
     case H_LOGS:       LaunchOpenLogs(&g_cfg); break;
     case H_LASTLOG:    if (!g_demo) LaunchOpenLastLog(); break;
     case H_REPORT: {
@@ -3515,7 +3558,7 @@ static LRESULT CALLBACK Proc(HWND w, UINT m, WPARAM wp, LPARAM lp)
         if (!LaunchRunning()) Refresh();                                 /* how it went stands in Settings; no repaint beside a game (WM_TIMER 5) */
         return 0;
     case WM_CLOSE:
-        g_askUpdate = 0; AskAnswer(0);                                   /* the window closed without an answer: no */
+        g_askUpdate = 0; AskAnswer(ANS_CLOSE);                           /* the window closed without an answer: the next start asks again */
         break;
     case WM_NV_PROGRESS:
         Refresh();
@@ -3605,6 +3648,7 @@ static LRESULT CALLBACK Proc(HWND w, UINT m, WPARAM wp, LPARAM lp)
         for (int i = g_nhot - 1; i >= 0; i--) if (PtInRect(&g_hot[i].r, p)) {
             Hot h = g_hot[i]; hit = 1;
             if (h.kind == H_LOOK && m == WM_LBUTTONDBLCLK) break;        /* "Undo" can stand where "Yes" stood: a second click must not take the first one back */
+            if (h.kind == H_ASK && m == WM_LBUTTONDBLCLK) break;         /* two quick clicks on the row in Settings or on PLAY: the second one must not be a yes that nobody has read */
             if (h.kind == H_THUMB) { g_dragThumb = 1; g_dragY0 = p.y; g_dragS0 = g_scroll; g_dragTrack = h.a; g_dragMax = h.b; SetCapture(w); }
             else { if (h.kind == H_SLIDER) { g_sliderX = h.a; g_sliderW = h.b; } Click(h, p.x); }
             break;
@@ -3634,10 +3678,12 @@ static LRESULT CALLBACK Proc(HWND w, UINT m, WPARAM wp, LPARAM lp)
         }
         break;
     case WM_KEYDOWN:
-        if (g_ask) {                                                     /* Esc = no. Enter and Space only press the button that Tab went to */
-            if (wp == VK_ESCAPE) AskAnswer(0);
-            else if (wp == VK_TAB || wp == VK_LEFT || wp == VK_RIGHT || wp == VK_UP || wp == VK_DOWN) { g_askKey = g_askKey < 0 ? (wp == VK_LEFT || wp == VK_UP || (wp == VK_TAB && GetKeyState(VK_SHIFT) < 0)) : !g_askKey; Refresh(); }
-            else if ((wp == VK_RETURN || wp == VK_SPACE) && g_askKey >= 0 && !(lp & (1 << 30))) AskAnswer(g_askKey == 0);
+        if (g_ask) {                                                     /* Esc answers nothing. Enter and Space only press the button that Tab went to */
+            const wchar_t *label[3]; int answer[3]; const int nb = AskButtons(label, answer);
+            const int back = wp == VK_LEFT || wp == VK_UP || (wp == VK_TAB && GetKeyState(VK_SHIFT) < 0);
+            if (wp == VK_ESCAPE) AskAnswer(ANS_CLOSE);
+            else if (back || wp == VK_TAB || wp == VK_RIGHT || wp == VK_DOWN) { g_askKey = g_askKey < 0 ? (back ? nb - 1 : 0) : (g_askKey + (back ? nb - 1 : 1)) % nb; Refresh(); }
+            else if ((wp == VK_RETURN || wp == VK_SPACE) && g_askKey >= 0 && !(lp & (1 << 30))) AskAnswer(answer[g_askKey]);
             return 0;
         }
         if (g_capture >= 0) { CtlKeyDown(wp, lp); Refresh(); return 0; }
@@ -3695,7 +3741,6 @@ static LRESULT CALLBACK Proc(HWND w, UINT m, WPARAM wp, LPARAM lp)
 
 /* ---- every page without a window: --pages makes pictures of them, the self-test reads their texts
    Made-up data as in --demo, plus the states a player meets: first start, a crash, missing files, an update ... */
-static int g_tourAuto;   /* LaunchAutoReportTest is on */
 static void TourStart(void)
 {
     if (g_tourAuto) LaunchAutoReportTest(g_tourAuto = 0);
@@ -3782,7 +3827,7 @@ static const char *TourPage(int i, int *over)
     case 39: g_page = PAGE_MOVES; g_cheatsOpen = 1; g_s.moves = M_IDLE; g_s.game = G_NONE; return "moves-no-game";
     case 40: g_page = PAGE_MOVES; g_s.namesVerified = 0; return "moves-guessed";
     case 41: g_ro = 1; g_setTab = LTAB_DISPLAY; return "settings-read-only";
-    case 42: g_page = PAGE_PLAY; *over = 1; LaunchAutoReportTest(g_tourAuto = 3); g_ask = 1; return "home-question-reports";
+    case 42: g_page = PAGE_PLAY; *over = 1; LaunchAutoReportTest(g_tourAuto = 3); g_ask = ASK_START; return "home-question-reports";
     case 43: g_setTab = LTAB_ADVANCED; LaunchAutoReportTest(g_tourAuto = 1); return "settings-advanced-reports-on";
     case 44: g_setTab = LTAB_ADVANCED; LaunchAutoReportTest(g_tourAuto = 2); return "settings-advanced-reports-off";
     case 45: g_setTab = LTAB_GAME; g_editName = 1; g_nameNo = 1; wcscpy(g_nameBuf, L"WWWWWWWWWWWWWWWW"); return "settings-game-name-full";   /* the widest name, and one letter more was typed */
@@ -3795,6 +3840,9 @@ static const char *TourPage(int i, int *over)
     case 52: g_setTab = LTAB_CONTROLS; g_lv[LO_ONLINE] = 1; g_lv[LO_TWO_PLAYERS] = LTWO_OFF; return "settings-controls-online";
     case 53: g_setTab = LTAB_CONTROLS; g_lv[LO_ONLINE] = 1; g_lv[LO_TWO_PLAYERS] = LTWO_NEVER; return "settings-controls-online-one-player";
     case 54: g_setTab = LTAB_CONTROLS; g_lv[LO_TWO_PLAYERS] = LTWO_ON; g_lv[LO_PLAYER1] = 1; return "settings-controls-keyboard-player";
+    case 55: g_page = PAGE_PLAY; g_s.game = G_NONE; LaunchAutoReportTest(g_tourAuto = 2); return "home-reports-off";
+    case 56: g_page = PAGE_PLAY; g_s.game = G_NONE; *over = 1; LaunchAutoReportTest(g_tourAuto = 2); g_ask = ASK_PLAY; return "home-play-reports-off";
+    case 57: g_setTab = LTAB_ADVANCED; *over = 1; LaunchAutoReportTest(g_tourAuto = 2); g_ask = ASK_ROW; return "settings-question-reports";
     }
     TourStart();
     return NULL;
@@ -4209,13 +4257,130 @@ static int KoreanLinesTest(void)
     return bad;
 }
 
+/* PLAY and the reports (9283): a test version starts the game only after a yes. g_start and g_browser are replaced: no game starts, no browser opens. */
+static int g_gateStarts, g_gatePages, g_gateBad;
+static int GateStart(const int *, const LaunchConfig *, wchar_t *msg, int) { g_gateStarts++; msg[0] = 0; return 0; }
+static void GatePage(const wchar_t *url) { g_gatePages++; g_gateBad |= wcscmp(url, L"https://github.com/Womack1127/KytyPS5-UFC6/releases/latest") != 0; }
+static int g_gateTakes;                                                  /* 1 = he takes the update that is offered */
+static void GateSay(const wchar_t *, const wchar_t *) { if (g_gateTakes) g_updBusy = 1; }      /* the answer is No */
+/* Draws the page as it is and clicks the one thing of this kind (a < 0: with any number); returns how many of it there are. */
+static int GateClick(int kind, int a, UINT m)
+{
+    int n = 0, at = 0;
+    const int demo = g_demo; g_demo = 1; TourDraw(S(1120)); g_demo = demo;
+    for (int i = 0; i < g_nhot; i++) if (g_hot[i].kind == kind && (a < 0 || g_hot[i].a == a)) { n++; at = i; }
+    if (n) { const RECT r = g_hot[at].r; Proc(NULL, m, 0, MAKELPARAM(r.left + S(20), (r.top + r.bottom) / 2)); }
+    return n;
+}
+/* A Home page that is ready to play, in the self-test's own registry key: what as in LaunchAutoReportTest, and this answer stored since this long. */
+static void GateHome(int what, int answer, int older)
+{
+    int over;
+    g_demo = 1; TourPage(1, &over); LaunchAutoReportTest(g_tourAuto = what); LaunchAutoReportStored(answer, older);
+    g_lv[LO_PRO] = 0; g_lv[LO_FG] = 0; g_demo = 0;
+    WarnWeakPc();                                                        /* this PC may be too weak: that box comes once, and not in the middle of this */
+    g_gateStarts = g_gatePages = 0;
+}
+static int GateRun(void)
+{
+    static const wchar_t HOME[] = L"Reports are off, so the game does not start", WHY[] = L"The game was not started";
+#define WANT(x) do { if (!(x)) { if (g_tourFile) fprintf(g_tourFile, "line %d: %s\r\n", __LINE__, #x); return 9283; } } while (0)
+    /* a release and a build without the form: PLAY plays, whatever is stored, and no page says a word about it */
+    for (int what = 4; what <= 5; what++) for (int a = -1; a < 3; a++) for (int older = 0; older < 2; older++) {
+        GateHome(what, a, older);
+        WANT(GateClick(H_PLAY, -1, WM_LBUTTONDOWN) == 1 && g_gateStarts == 1 && !g_ask && !g_gatePages && SeenAt(HOME) < 0);
+    }
+    /* a test version: only the yes to today's question plays */
+    for (int a = -1; a < 3; a++) for (int older = 0; older < 2; older++) {
+        const int yes = a == 1 && !older;
+        GateHome(3, a, older);
+        WANT(LaunchAutoReportAsk() == !((a == 0 || a == 1) && !older));  /* an answer to the older question is asked again, the no as well */
+        WANT(GateClick(H_PLAY, -1, WM_LBUTTONDOWN) == 1 && (SeenAt(HOME) >= 0) == !yes && g_gateStarts == yes && g_ask == (yes ? 0 : ASK_PLAY) && !g_gatePages);
+        if (yes) continue;
+        const int on = LaunchAutoReportAsk();
+        g_ask = 0; WANT(GateClick(H_PLAY, -1, WM_LBUTTONDBLCLK) == 1 && g_ask == ASK_PLAY && !g_gateStarts);      /* the second half of a double click on PLAY */
+        for (int from = ASK_START; from <= ASK_PLAY; from++) {           /* keys that are held down since before the question */
+            g_ask = from; g_askKey = -1; Proc(NULL, WM_KEYDOWN, VK_TAB, 0); WANT(g_askKey == 0);
+            Proc(NULL, WM_KEYDOWN, VK_RETURN, 1 << 30); Proc(NULL, WM_KEYDOWN, VK_SPACE, 1 << 30);
+            WANT(g_ask == from && !g_gateStarts && LaunchAutoReportAsk() == on && LaunchPlayNeedsYes());
+        }
+        for (int way = 0; way < 8; way++) {                              /* what does not play: Enter alone, the second half of a double click on the yes, Esc, Close, the page, Left and Enter (Close), Right twice and Enter (the page), the window closed */
+            static const WPARAM KEYS[8][3] = { { VK_RETURN }, { 0 }, { VK_ESCAPE }, { 0 }, { 0 }, { VK_LEFT, VK_RETURN }, { VK_RIGHT, VK_RIGHT, VK_RETURN }, { 0 } };
+            const int open = way < 2, page = way == 4 || way == 6;
+            g_ask = ASK_PLAY; g_askKey = -1; g_gatePages = 0;
+            for (int k = 0; k < 3 && KEYS[way][k]; k++) Proc(NULL, WM_KEYDOWN, KEYS[way][k], 0);
+            if (way == 1) WANT(GateClick(H_ASK, ANS_YES, WM_LBUTTONDBLCLK) == 1 && g_nhot == 3 && SeenAt(WHY) >= 0);
+            if (way == 3) WANT(GateClick(H_ASK, ANS_CLOSE, WM_LBUTTONDOWN) == 1);
+            if (way == 4) WANT(GateClick(H_ASK, ANS_PAGE, WM_LBUTTONDOWN) == 1);
+            if (way == 7) Proc(NULL, WM_CLOSE, 0, 0);
+            WANT((g_ask != 0) == open && g_gatePages == page && !g_gateBad && !g_gateStarts && LaunchAutoReportAsk() == on && !LaunchAutoReportOn() && LaunchPlayNeedsYes());
+        }
+        g_ask = 0; WANT(GateClick(H_PLAY, -1, WM_LBUTTONDOWN) == 1 && g_ask == ASK_PLAY && !g_gateStarts);      /* again */
+        if (older) { Proc(NULL, WM_KEYDOWN, VK_TAB, 0); Proc(NULL, WM_KEYDOWN, VK_SPACE, 0); } else WANT(GateClick(H_ASK, ANS_YES, WM_LBUTTONDOWN) == 1);
+        WANT(!g_ask && g_gateStarts == 1 && LaunchAutoReportOn() && !g_gatePages);      /* the yes there starts the game at once */
+        WANT(GateClick(H_PLAY, -1, WM_LBUTTONDOWN) == 1 && SeenAt(HOME) < 0 && g_gateStarts == 2 && !g_ask);
+    }
+    /* the start of the launcher: closed without an answer, no, yes */
+    for (int k = 0; k < 4; k++) {
+        GateHome(3, -1, 0); g_ask = LaunchAutoReportAsk() ? ASK_START : 0; WANT(g_ask);
+        if (k < 2) Proc(NULL, k ? WM_KEYDOWN : WM_CLOSE, k ? VK_ESCAPE : 0, 0); else WANT(GateClick(H_ASK, k == 2 ? ANS_NO : ANS_YES, WM_LBUTTONDOWN) == 1 && g_nhot == 2 && SeenAt(WHY) < 0);
+        WANT(!g_ask && !g_gateStarts && g_gatePages == (k == 2) && !g_gateBad && LaunchAutoReportAsk() == (k < 2) && LaunchAutoReportOn() == (k == 3));
+        WANT(GateClick(H_PLAY, -1, WM_LBUTTONDOWN) == 1 && g_gateStarts == (k == 3) && (g_ask == ASK_PLAY) == (k < 3));
+    }
+    /* the row in Settings: off says what it means and shuts PLAY; on goes through the question, plays nothing by itself, and opens PLAY again */
+    GateHome(1, 1, 0); g_page = PAGE_SETTINGS; g_setTab = LTAB_ADVANCED;
+    WANT(GateClick(H_AUTOREP, -1, WM_LBUTTONDOWN) == 1 && SeenAt(L"If you switch this off, this test version does not start the game") >= 0 && !LaunchAutoReportOn() && !g_ask);
+    WANT(GateClick(H_AUTOREP, -1, WM_LBUTTONDBLCLK) == 1 && SeenAt(L"Off: this test version does not start the game.") >= 0 && g_ask == ASK_ROW && !LaunchAutoReportOn());
+    g_ask = 0; g_page = PAGE_PLAY; WANT(GateClick(H_PLAY, -1, WM_LBUTTONDOWN) == 1 && g_ask == ASK_PLAY && !g_gateStarts);
+    for (int k = 0; k < 3; k++) {
+        static const int ANS[3] = { ANS_PAGE, ANS_CLOSE, ANS_YES };
+        g_ask = 0; g_gatePages = 0; g_page = PAGE_SETTINGS; WANT(GateClick(H_AUTOREP, -1, WM_LBUTTONDOWN) == 1 && g_ask == ASK_ROW);
+        WANT(GateClick(H_ASK, ANS[k], WM_LBUTTONDOWN) == 1 && g_nhot == 3 && SeenAt(WHY) < 0 && !g_ask && !g_gateStarts && g_gatePages == !k && LaunchAutoReportOn() == (k == 2) && g_page == PAGE_SETTINGS);
+    }
+    g_page = PAGE_PLAY; WANT(GateClick(H_PLAY, -1, WM_LBUTTONDOWN) == 1 && g_gateStarts == 1);
+    /* the last report could not be sent, and Windows kept nothing of the yes: he plays */
+    GateHome(2, 0, 0); LaunchAutoReportSet(1); wchar_t when[40]; WANT(LaunchAutoReportState(when, 40) == 0 && GateClick(H_PLAY, -1, WM_LBUTTONDOWN) == 1 && g_gateStarts == 1 && !g_ask);
+    /* an update was found while PLAY asked: it is offered, and the yes still plays; not when he takes the update */
+    for (int takes = 0; takes < 2; takes++) {
+        GateHome(2, 0, 0); GateClick(H_PLAY, -1, WM_LBUTTONDOWN); Proc(NULL, WM_UPDATE_FOUND, 0, 0); WANT(g_askUpdate); g_gateTakes = takes;
+        WANT(GateClick(H_ASK, ANS_YES, WM_LBUTTONDOWN) == 1 && !g_askUpdate && LaunchAutoReportOn() && g_gateStarts == !takes); g_updBusy = g_gateTakes = 0;
+    }
+    /* one that is on its way already: PLAY plays, and so does the yes */
+    GateHome(2, 0, 0); g_updBusy = 1; WANT(GateClick(H_PLAY, -1, WM_LBUTTONDOWN) == 1 && GateClick(H_ASK, ANS_YES, WM_LBUTTONDOWN) == 1 && LaunchAutoReportOn() && g_gateStarts == 1); g_updBusy = 0;
+    /* --readonly: the same rule, and the yes counts without being stored */
+    for (int a = -1; a < 1; a++) {
+        GateHome(3, a, 0); g_ro = 1; WANT(GateClick(H_PLAY, -1, WM_LBUTTONDOWN) == 1 && g_ask == ASK_PLAY && !g_gateStarts);
+        WANT(GateClick(H_ASK, ANS_YES, WM_LBUTTONDOWN) == 1 && g_gateStarts == 1 && LaunchAutoReportAsk() == (a < 0) && !LaunchAutoReportOn());
+        WANT(GateClick(H_PLAY, -1, WM_LBUTTONDOWN) == 1 && g_gateStarts == 2 && !g_ask); g_ro = 0;
+    }
+    /* Windows stores nothing: a yes in Settings over a stored no opens PLAY, reports switched off shut it */
+    for (int a = 0; a < 2; a++) {
+        GateHome(3, a, 0); g_page = PAGE_SETTINGS; g_setTab = LTAB_ADVANCED; LaunchRegTest(0);
+        WANT(GateClick(H_AUTOREP, -1, WM_LBUTTONDOWN) == 1 && (a || GateClick(H_ASK, ANS_YES, WM_LBUTTONDOWN) == 1) && !g_ask && !LaunchAutoReportOn());
+        g_page = PAGE_PLAY; WANT(GateClick(H_PLAY, -1, WM_LBUTTONDOWN) == 1 && g_gateStarts == !a && g_ask == (a ? ASK_PLAY : 0)); LaunchRegTest(-1);
+    }
+#undef WANT
+    return 0;
+}
+static int GateScreenTest(void)
+{
+    wchar_t path[MAX_PATH]; GetTempPathW(MAX_PATH - 32, path); wcscat(path, L"ufc6-play-selftest.txt");      /* says which check failed */
+    g_start = GateStart; g_browser = GatePage; g_say = GateSay; g_tourFile = _wfopen(path, L"wb"); g_gateBad = 0;
+    const int bad = GateRun();
+    if (g_tourFile) fclose(g_tourFile);
+    if (!bad) DeleteFileW(path);
+    g_tourFile = NULL; g_start = LaunchStart; g_browser = BrowserOpen; g_say = NULL; g_ro = g_updBusy = g_gateTakes = 0; LaunchTriesAllow(0);
+    TourStart();
+    return bad;
+}
+
 /* The question about reports: 9231 = it does not come when it should, or does when it should not, 9232 = a key or a closed window
    answers wrongly, or the row in Settings switches it on without the question, 9235 = the start sends a report that it must not, or none, 9233 = something else than its two buttons can be pressed, or they are not alike, 9234 = it is higher than the smallest window. */
 static int AskScreenTest(void)
 {
     static const struct { UINT m; WPARAM key[3]; int answer; } HOW[] = {  /* answer: -1 = none yet, 0 = no, 1 = yes */
-        { WM_KEYDOWN, { VK_RETURN, VK_SPACE, '2' }, -1 }, { WM_KEYDOWN, { VK_RETURN, VK_ESCAPE }, 0 }, { WM_CLOSE, { 1 }, 0 }, { WM_KEYDOWN, { VK_TAB, VK_RETURN }, 1 }, { WM_KEYDOWN, { VK_TAB, VK_TAB, VK_RETURN }, 0 },
-        { WM_KEYDOWN, { VK_LEFT, VK_ESCAPE }, 0 }, { WM_LBUTTONDOWN, { 1 }, 1 }, { WM_LBUTTONDOWN, { 2 }, 0 } };
+        { WM_KEYDOWN, { VK_RETURN, VK_SPACE, '2' }, -1 }, { WM_KEYDOWN, { VK_RETURN, VK_ESCAPE }, -1 }, { WM_CLOSE, { 1 }, -1 }, { WM_LBUTTONDBLCLK, { 1 }, -1 }, { WM_KEYDOWN, { VK_TAB, VK_RETURN }, 1 }, { WM_KEYDOWN, { VK_TAB, VK_TAB, VK_RETURN }, 0 },
+        { WM_KEYDOWN, { VK_LEFT, VK_ESCAPE }, -1 }, { WM_KEYDOWN, { VK_LEFT, VK_RETURN }, 0 }, { WM_LBUTTONDOWN, { 1 }, 1 }, { WM_LBUTTONDOWN, { 2 }, 0 } };
     int over = 0, bad = 0;
     for (int what = 4; what <= 5 && !bad; what++) {                      /* a release, and no form: neither the question nor the row */
         TourPage(23, &over); LaunchAutoReportTest(g_tourAuto = what);
@@ -4229,22 +4394,24 @@ static int AskScreenTest(void)
     for (int i = 0; i < g_nhot; i++) rows += g_hot[i].kind == H_AUTOREP;
     if (!bad && rows != 1) bad = 9231;
     for (int k = 0; k < (int)(sizeof HOW / sizeof HOW[0]) && !bad; k++) {
-        TourPage(42, &over); g_ask = LaunchAutoReportAsk();
+        TourPage(42, &over); g_ask = LaunchAutoReportAsk() ? ASK_START : 0; g_browser = GatePage;
+        const int stays = !k || HOW[k].m == WM_LBUTTONDBLCLK;            /* these leave the question where it is */
         if (!g_ask) return 9231;
         TourDraw(S(1120));
         if (g_nhot != 2 || g_hot[0].kind != H_ASK || g_hot[1].kind != H_ASK || g_hot[0].a == g_hot[1].a || g_hot[0].r.right - g_hot[0].r.left != g_hot[1].r.right - g_hot[1].r.left ||
             g_hot[0].r.bottom - g_hot[0].r.top != g_hot[1].r.bottom - g_hot[1].r.top) return 9233;
         for (int i = 0; i < 3 && HOW[k].key[i]; i++) {
             const RECT &r = g_hot[HOW[k].key[i] == 2].r;
-            Proc(NULL, HOW[k].m, HOW[k].m == WM_KEYDOWN ? HOW[k].key[i] : 0, HOW[k].m == WM_LBUTTONDOWN ? MAKELPARAM((r.left + r.right) / 2, (r.top + r.bottom) / 2) : 0);
+            Proc(NULL, HOW[k].m, HOW[k].m == WM_KEYDOWN ? HOW[k].key[i] : 0, HOW[k].m == WM_LBUTTONDOWN || HOW[k].m == WM_LBUTTONDBLCLK ? MAKELPARAM((r.left + r.right) / 2, (r.top + r.bottom) / 2) : 0);
         }
         const int now = LaunchAutoReportAsk() ? -1 : LaunchAutoReportOn();
-        if (now != HOW[k].answer || g_ask != (now < 0) || g_page != PAGE_PLAY) bad = 9232;
+        if (now != HOW[k].answer || (g_ask != 0) != stays || g_page != PAGE_PLAY) bad = 9232;
+        g_browser = BrowserOpen;
     }
     for (int k = 0; k < 4 && !bad; k++) {                                /* the row in Settings: 0 and 1 were off, 2 and 3 on */
         TourPage(k < 2 ? 44 : 43, &over); TourDraw(S(1120)); g_demo = 0;
         for (int i = 0; i < g_nhot; i++) if (g_hot[i].kind == H_AUTOREP) { Proc(NULL, WM_LBUTTONDOWN, 0, MAKELPARAM(g_hot[i].r.left + S(20), (g_hot[i].r.top + g_hot[i].r.bottom) / 2)); break; }
-        if (LaunchAutoReportOn() || g_ask != (k < 2)) bad = 9232;        /* on -> off at once; off -> only the question */
+        if (LaunchAutoReportOn() || g_ask != (k < 2 ? ASK_ROW : 0)) bad = 9232;      /* on -> off at once; off -> only the question */
         if (g_ask) { if (!k) Proc(NULL, WM_KEYDOWN, VK_TAB, 0); Proc(NULL, WM_KEYDOWN, k ? VK_ESCAPE : VK_RETURN, 0); if (g_ask || LaunchAutoReportOn() != !k) bad = 9232; }
         g_demo = 1;
     }
@@ -4254,13 +4421,21 @@ static int AskScreenTest(void)
         g_demo = k == 2; g_ro = k == 1; g_scriptMode = k == 3;
         AutoStart(k == 5);
         g_demo = 1; g_ro = 0; g_scriptMode = script;
-        if (LaunchAutoReportStarted() - was != (k == 0) || g_ask != (k == 4) || LaunchAutoReportOn() != (k != 4)) bad = 9235;
+        if (LaunchAutoReportStarted() - was != (k == 0) || g_ask != (k == 4 ? ASK_START : 0) || LaunchAutoReportOn() != (k != 4)) bad = 9235;
         ZeroMemory(&g_sess, sizeof g_sess); g_ask = 0;
     }
-    for (int l = -1; l < UiLangCount() && !bad; l++) {
-        UiLangSet(l < 0 ? UILANG_TEST : l); MakeFonts(); TourPage(42, &over);
+    for (int k = 0; k < 4 && !bad; k++) {                                /* never asked: --readonly, --demo and --script put no question up, where nobody may be to answer it */
+        TourPage(42, &over); g_ask = 0; const int script = g_scriptMode;
+        g_demo = k == 1; g_ro = k == 0; g_scriptMode = k == 2;
+        AutoStart(0); if (g_ask != (k == 3 ? ASK_START : 0)) bad = 9235;
+        g_demo = 1; g_ro = 0; g_scriptMode = script; g_ask = 0;
+    }
+    for (int l = -1; l < UiLangCount() && !bad; l++) for (int k = 0; k < 3; k++) {
+        static const int PAGE[3] = { 42, 56, 57 };
+        UiLangSet(l < 0 ? UILANG_TEST : l); MakeFonts(); TourPage(PAGE[k], &over);
         MakeBuffer(S(960), S(620)); Render();
-        if (AskHeight() > S(620) || g_nhot != 2 || g_hot[1].r.bottom > S(620)) bad = 9234;
+        if (AskHeight() > S(620) || g_nhot != (k ? 3 : 2) || g_hot[g_nhot - 1].r.bottom > S(620)) bad = 9234;
+        for (int i = 1; i < g_nhot; i++) if (g_hot[i].r.left < g_hot[i - 1].r.right || g_hot[i].r.right > S(960)) bad = 9234;
     }
     UiLangSet(UILANG_EN); MakeFonts();
     TourStart();
@@ -4383,7 +4558,7 @@ static int NameScreenTest(void)
    the English of the source, 9216 to 9219, 9224 to 9227 = the report (ReportScreenTest), 9228 = WriteUtf8 loses
    text, 9229 = "Auto for my PC" lists other changes than in English, 9230 = Korean
    lines end in the middle of a word, 9231 to 9234 = the question about reports (AskScreenTest), 9236 to 9238 = the player's name (NameScreenTest),
-   9280 to 9282 = the speed-ups in testing (TryScreenTest), 9419 = Two players and Online mode (TwoPlayersScreenTest). */
+   9283 = PLAY and the reports (GateScreenTest; %TEMP%\ufc6-play-selftest.txt names the check), 9280 to 9282 = the speed-ups in testing (TryScreenTest), 9419 = Two players and Online mode (TwoPlayersScreenTest). */
 static int UiLangScreenTest(void)
 {
     wchar_t path[MAX_PATH], name[160];
@@ -4430,6 +4605,7 @@ static int UiLangScreenTest(void)
     }
     if (!bad) bad = KoreanLinesTest();
     if (!bad) bad = AskScreenTest();
+    if (!bad) bad = GateScreenTest();
     if (!bad) bad = NameScreenTest();
     if (!bad) bad = TryScreenTest();
     if (!bad) bad = TwoPlayersScreenTest();

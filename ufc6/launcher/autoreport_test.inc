@@ -9,6 +9,8 @@
    9256 the body's letters                               9257 sending: consent, one try, how many a day, the copy, a release, no form
    9258 not the same in another language                 9259 --send-test                          9260 names that are ordinary words, and short ones
    9261 the whole way with this PC's real names: something is in what reaches the sending step, or the check behind the sweep does not stop it
+   9292 a post after the player said no                  9293 an answer that was stored halfway reads as a yes
+   9294 an answer that Windows did not store does not count in this run
    9262 the call to Google is not what it has to be: HTTPS, certificates checked, no redirect, time limits, handles closed */
 static const char *const AT_ENGINE[] = {      /* the engine's own lines, from real logs: not a letter of them may go */
     "core reserve: 6 physical cores, 6 fast: gpu=1 spec=1 worker=0",
@@ -52,10 +54,11 @@ enum { ATENGINE = sizeof AT_ENGINE / sizeof AT_ENGINE[0] };
 
 static int g_atDump;                          /* a test program outside sets it: what went wrong is written into files */
 /* The stand-in for a form that finds a report too large: 413 while the body has more than g_atLarge.most bytes, then `then` gets it (NULL: 200). */
-static struct { size_t most, last; int calls, refused; int (*then)(const Buf *body, const AutoForm *form); } g_atLarge;
+static struct { size_t most, last; int calls, refused, noAt; int (*then)(const Buf *body, const AutoForm *form); } g_atLarge;
 static int AtPostLarge(const Buf *body, const AutoForm *form)
 {
     g_atLarge.calls++; g_atLarge.last = body->n;
+    if (g_atLarge.calls == g_atLarge.noAt) LaunchAutoReportSet(0); else if (g_atLarge.calls == -g_atLarge.noAt) LaunchAutoReportStored(-1, 0);      /* while this one is on its way he says no; or the answer is gone */
     if (body->n > g_atLarge.most) { g_atLarge.refused++; return 413; }
     return g_atLarge.then ? g_atLarge.then(body, form) : 200;
 }
@@ -493,8 +496,8 @@ static int AtSending(const wchar_t *root, const wchar_t *logPath)
     AtJob(j, root, fine, L"Player"); j->s.exitCode = 0; g_atPost.cfg = j->cfg;
 #define NEED(x) do { if (!bad && !(x)) { bad = 9257; if (g_atDump) printf("line %d: %s\n", __LINE__, #x); } } while (0)
 #define NEWDAY() RegWriteDword(L"launch.report_day", 20200101)
-    NEED(AutoSend(j) == -1 && !g_atPost.calls);                          /* nobody was asked */
-    LaunchAutoReportSet(0); NEED(AutoSend(j) == -1 && !g_atPost.calls);  /* no */
+    NEED(AutoSend(j) == -1 && !g_atPost.calls && LaunchPlayNeedsYes());  /* nobody was asked */
+    LaunchAutoReportSet(0); NEED(AutoSend(j) == -1 && !g_atPost.calls && LaunchPlayNeedsYes());  /* no */
     LaunchAutoReport(j->v, &j->cfg, j->extra, &j->s, NULL, 0); NEED(!g_atPost.calls);
     LaunchAutoReportSet(1); RegWriteStr(L"launch.report_due", fine);
     NEED(LaunchAutoReportState(w, 40) == -1);
@@ -503,6 +506,7 @@ static int AtSending(const wchar_t *root, const wchar_t *logPath)
     NEED(LaunchAutoReportCopy(&j->cfg, 0));
     LaunchAutoReport(j->v, &j->cfg, j->extra, &j->s, NULL, 0); Sleep(50); NEED(g_atPost.calls == 1);      /* no game has ended since */
     g_atPost.answer = 302; NEED(AutoSend(j) == 0 && g_atPost.calls == 2 && LaunchAutoReportState(w, 40) == 0);   /* the form wants a sign-in */
+    NEED(!LaunchPlayNeedsYes());                                         /* PLAY asks for the yes, not for a report that arrived */
     g_atPost.answer = 200;
     NEED(AutoSend(j) == -1 && g_atPost.calls == 2);                      /* two a day when nothing went wrong */
     NEWDAY(); j->ran = 119; NEED(AutoSend(j) == -1); j->ran = -1; NEED(AutoSend(j) == -1 && g_atPost.calls == 2);      /* too short, or nobody knows */
@@ -523,6 +527,7 @@ static int AtSending(const wchar_t *root, const wchar_t *logPath)
     /* without network: the try counts for the day, but the crash is not done with: it goes out the next time, once */
     NEWDAY(); g_atPost.answer = 0; NEED(AutoSend(j) == 0); g_atPost.answer = 200; NEED(AutoSend(j) == 1 && AutoSend(j) == -1 && g_atPost.calls == 9);
     NEWDAY(); g_atPost.answer = 0; for (int i = 0; i < 2; i++) NEED(AutoSend(j) == 0); NEED(AutoSend(j) == -1 && g_atPost.calls == 11); g_atPost.answer = 200; NEED(AutoSend(j) == -1 && g_atPost.calls == 11);
+    NEED(!LaunchPlayNeedsYes());                                         /* nor does it care about the network, or that there were enough today */
     g_atPost.calls = 7; RegWriteDword(L"launch.report_skipped", 1);
     NEWDAY(); j->s.exitKnown = 0; NEED(AutoSend(j) == 1 && AtSkipped(1) && g_atPost.calls == 8);      /* nobody saw it end: the log says that it was an error */
     NEED(RegReadDword(L"launch.report_crashes", &d) && d == 1 && RegReadDword(L"launch.report_count", &d) && d == 0);
@@ -545,13 +550,40 @@ static int AtSending(const wchar_t *root, const wchar_t *logPath)
     AutoReportDue(L"x"); NEED(RegReadStr(L"launch.report_due", w, MAX_PATH) && !wcscmp(w, L"x"));      /* a game starts: stored in a test version, never in a release */
     RegDeleteKeyValueW(HKEY_CURRENT_USER, Key(), L"launch.report_due"); g_ownVer = L"v1.4"; AutoReportDue(L"x"); g_ownVer = L"v1.4-test1"; NEED(!RegReadStr(L"launch.report_due", w, MAX_PATH));
     RegWriteDword(L"launch.report_format", AUTOFORMAT + 1); NEED(!LaunchAutoReportAsk() && LaunchAutoReportOn());      /* an older launcher sends less */
-    LaunchAutoReportSet(0); RegWriteDword(L"launch.report_format", AUTOFORMAT - 1); NEED(!LaunchAutoReportAsk() && !LaunchAutoReportOn());   /* a no stays a no */
+    LaunchAutoReportSet(0); NEED(!LaunchAutoReportAsk() && !LaunchAutoReportOn() && LaunchPlayNeedsYes());      /* a no stays a no, */
+    RegWriteDword(L"launch.report_format", AUTOFORMAT + 1); NEED(!LaunchAutoReportAsk() && !LaunchAutoReportOn());
+    RegWriteDword(L"launch.report_format", AUTOFORMAT - 1); NEED(LaunchAutoReportAsk() && !LaunchAutoReportOn() && LaunchPlayNeedsYes() && AutoSend(j) == -1);      /* but it answered another question */
+    for (DWORD said = 0; said < 2; said++) { LaunchAutoReportStored(said, AUTOFORMAT - 1); NEED(LaunchAutoReportAsk() && LaunchPlayNeedsYes()); }      /* what v1.3.7-test7 and -test8 stored */
+    LaunchAutoReportSet(1); NEED(!LaunchPlayNeedsYes());
+    RegDeleteKeyW(HKEY_CURRENT_USER, Key()); NEED(!LaunchPlayNeedsYes() && !LaunchAutoReportOn() && LaunchAutoReportAsk() && AutoSend(j) == -1);      /* Windows kept nothing of the yes: he plays, nothing is sent, the next start asks */
+    LaunchAutoReportSet(0); RegDeleteKeyW(HKEY_CURRENT_USER, Key()); NEED(LaunchPlayNeedsYes());
+    for (int a = -1; a < 2; a++) for (int older = 0; older < 2; older++) {      /* a release and a build without the form ask for nothing, whatever is stored */
+        LaunchAutoReportStored(a, older); NEED(LaunchPlayNeedsYes() == !(a == 1 && !older));
+        g_ownVer = L"v1.4"; NEED(!LaunchPlayNeedsYes()); g_ownVer = L"v1.4-test1";
+        g_autoForm = &AUTO_NONE; NEED(!LaunchPlayNeedsYes()); g_autoForm = &AUTO_MADE;
+    }
     LaunchAutoReportSet(1);
     g_ownVer = L"v1.4"; NEED(LaunchAutoReportThere() == 0 && LaunchAutoReportOn() == 0 && AutoSend(j) == -1);     /* a release, whatever is stored */
     g_ownVer = L"v1.4-test1"; g_autoForm = &AUTO_NONE; NEED(!LaunchAutoReportThere() && !LaunchAutoReportOn() && AutoSend(j) == -1);
     NEED(g_atPost.calls == 9 && !g_atPost.bad);
     free(t.p); DeleteFileW(fine);
 #undef NEED
+
+    /* the launcher ends in the middle of storing an answer, after n values, whatever stood there before: only a yes that is stored whole is one at the next start */
+    LaunchAutoReportTest(3);
+    for (int on = 0; on < 2; on++) for (int a = -1; a < 2; a++) for (int older = -1; older < 3; older++) for (int left = 0; left < 7; left++) {
+        LaunchAutoReportStored(a, older < 2 ? older : 0); if (older == 2) RegDeleteKeyValueW(HKEY_CURRENT_USER, Key(), L"launch.report_format");      /* -1: of a newer launcher, 2: without its number */
+        const int before = LaunchAutoReportOn();
+        g_regLeft = left; LaunchAutoReportSet(on); g_regLeft = -1; g_autoRun = 0;
+        if (LaunchAutoReportOn() != (left ? on && left > 2 : before) && !bad) bad = 9293;
+    }
+    /* Windows stores nothing at all: in this run of the launcher the answer counts all the same */
+    LaunchAutoReportStored(1, 0); g_regLeft = 0; LaunchAutoReportSet(0); g_autoPost = AtPost; g_atPost.calls = 0;
+    if (!bad && (AutoAnswer() != 1 || LaunchAutoReportOn() || !LaunchPlayNeedsYes() || AutoSend(j) != -1 || g_atPost.calls)) bad = 9294;
+    LaunchAutoReportStored(0, 0); LaunchAutoReportSet(1); if (!bad && (AutoAnswer() != -1 || LaunchPlayNeedsYes() || LaunchAutoReportOn())) bad = 9294;
+    g_regLeft = -1; LaunchAutoReportStored(0, 0); g_regLeft = 0; LaunchAutoReportSet(1); if (!bad && (AutoAnswer() != 0 || LaunchPlayNeedsYes() || LaunchAutoReportOn())) bad = 9294;
+    LaunchAutoReportSet(0); if (!bad && !LaunchPlayNeedsYes()) bad = 9294;
+    g_regLeft = -1;
 
     /* the answer and the random number */
     LaunchAutoReportTest(3);
@@ -655,6 +687,13 @@ static int AtRealWay(const wchar_t *root)
             if (x.n < strlen(want) || strcmp(x.p + x.n - strlen(want), want) || !strstr(x.p, " | resent=1") || !e || strchr(e + sizeof END - 1, '\n') || strstr(l.p, "core reserve: 0 physical cores")) bad = 9290;
         } else if (!bad) bad = 9290;
         free(x.p); free(l.p); ZeroMemory(&x, sizeof x); ZeroMemory(&l, sizeof l);
+        /* he says no while a report is on its way that the form will find too large: no smaller one follows. And a no right before the first one */
+        for (int at = -2; at < 4 && !bad; at++) {
+            LaunchAutoReportSet(1); RegWriteDword(L"launch.report_day", 20200101); g_atLarge.calls = g_atLarge.refused = 0; g_atLarge.most = 10; g_atLarge.noAt = at;
+            const int got = AutoSend(j); if (at ? got != -1 || g_atLarge.calls != abs(at) : got != 0 || g_atLarge.calls < 4) bad = 9292;
+        }
+        g_atLarge.noAt = 0; g_atLarge.calls = 0; LaunchAutoReportSet(0); if (!bad && (AutoPostAsked(&log, &j->cfg) != -1 || g_atLarge.calls)) bad = 9292;
+        LaunchAutoReportSet(1); g_atLarge.most = whole * 2 / 5;
         RegWriteDword(L"launch.report_day", 20200101); g_atLarge.calls = g_atLarge.refused = 0; g_autoPlant = " player Zorblatt";
         if (!bad && (AutoSend(j) != 0 || g_atLarge.calls != 0)) bad = 9291;
         g_autoPlant = NULL; g_autoPost = AtPost;
