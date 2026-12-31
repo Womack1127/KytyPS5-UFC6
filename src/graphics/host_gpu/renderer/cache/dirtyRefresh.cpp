@@ -9,6 +9,7 @@
 #include "gpu_tiler_shaders/dirty_refresh1_spv.h"
 #include "gpu_tiler_shaders/dirty_refresh2_spv.h"
 #include "graphics/host_gpu/graphicContext.h"
+#include "graphics/host_gpu/renderer/engineSets.h"
 #include "graphics/host_gpu/renderer/gpuZones.h"
 #include "graphics/host_gpu/vulkanCommon.h"
 
@@ -203,7 +204,7 @@ void DirtyRefresh::RecordRefresh(vk::CommandBuffer command, vk::Buffer source,
 	};
 	const auto pipeline = m_pipelines[target.texel_words - 1];
 	command.bindPipeline(vk::PipelineBindPoint::eCompute, pipeline);
-	command.pushDescriptorSetKHR(vk::PipelineBindPoint::eCompute, m_pipeline_layout, 0, writes);
+	PushEngineSet(command, vk::PipelineBindPoint::eCompute, m_pipeline_layout, writes);
 	command.pushConstants(m_pipeline_layout, vk::ShaderStageFlagBits::eCompute, 0, sizeof(params),
 	                      &params);
 	command.dispatch((target.width + 7) / 8, (target.height + 7) / 8, 1);

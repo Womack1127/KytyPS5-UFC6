@@ -26,6 +26,7 @@
 #include "gpu_tiler_shaders/gpu_tiler_standard64_direct_spv.h"
 #include "gpu_tiler_shaders/gpu_tiler_color_transform_spv.h"
 #include "graphics/host_gpu/graphicContext.h"
+#include "graphics/host_gpu/renderer/engineSets.h"
 #include "graphics/host_gpu/renderer/cache/streamBuffer.h"
 #include "graphics/host_gpu/renderer/commandScheduler.h"
 #include "graphics/host_gpu/renderer/debug.h"
@@ -795,8 +796,7 @@ void TileManager::Record(vk::Buffer source, uint64_t source_offset,
 			                                           : vk::DescriptorType::eStorageBuffer;
 			writes[index].pBufferInfo     = &infos[index];
 		}
-		command.pushDescriptorSetKHR(vk::PipelineBindPoint::eCompute, m_pipeline_layout, 0,
-		                             static_cast<uint32_t>(writes.size()), writes.data());
+		PushEngineSet(command, vk::PipelineBindPoint::eCompute, m_pipeline_layout, writes);
 		command.bindPipeline(vk::PipelineBindPoint::eCompute, GetPipeline(dispatch.pipeline_slot));
 		command.dispatch((dispatch.push.width + 7u) / 8u, (dispatch.push.height + 7u) / 8u,
 		                 dispatch.push.depth);
@@ -975,8 +975,7 @@ bool TileManager::DetileToImage(Image& image, vk::Buffer tiled, uint64_t tiled_o
 	writes[1].pImageInfo     = &target_info;
 	writes[2].descriptorType = vk::DescriptorType::eUniformBuffer;
 	writes[2].pBufferInfo    = &params_info;
-	command.pushDescriptorSetKHR(vk::PipelineBindPoint::eCompute, m_direct_pipeline_layout, 0,
-	                             static_cast<uint32_t>(writes.size()), writes.data());
+	PushEngineSet(command, vk::PipelineBindPoint::eCompute, m_direct_pipeline_layout, writes);
 	command.bindPipeline(vk::PipelineBindPoint::eCompute, GetDirectPipeline(family_slot, element_index));
 	command.dispatch((dispatch.push.width + 7u) / 8u, (dispatch.push.height + 7u) / 8u, 1u);
 	// As Image::Upload leaves it.
@@ -1244,8 +1243,7 @@ void TileManager::ConvertD16(Result source, Result target, D16Direction directio
 				writes[index].descriptorType  = vk::DescriptorType::eStorageBuffer;
 				writes[index].pBufferInfo     = &infos[index];
 			}
-			command.pushDescriptorSetKHR(vk::PipelineBindPoint::eCompute, m_pipeline_layout, 0,
-			                             static_cast<uint32_t>(writes.size()), writes.data());
+			PushEngineSet(command, vk::PipelineBindPoint::eCompute, m_pipeline_layout, writes);
 			Push push {};
 			push.src_base    = source_binding.base;
 			push.dst_base    = target_binding.base;
@@ -1358,8 +1356,7 @@ void TileManager::TransformColor(Result input, Result output, ColorTransform tra
 		    vk::PipelineStageFlagBits::eComputeShader, {}, 0, nullptr, 2, barriers, 0, nullptr);
 	}
 	command.bindPipeline(vk::PipelineBindPoint::eCompute, m_color_transform);
-	command.pushDescriptorSetKHR(vk::PipelineBindPoint::eCompute, m_pipeline_layout, 0,
-	                             static_cast<uint32_t>(writes.size()), writes.data());
+	PushEngineSet(command, vk::PipelineBindPoint::eCompute, m_pipeline_layout, writes);
 	Push push {};
 	push.src_base        = input_binding.base;
 	push.dst_base        = output_binding.base;

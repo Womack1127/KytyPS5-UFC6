@@ -247,6 +247,7 @@ public:
 		uint32_t                                    db_cmp_set_count      = 0;
 		std::array<uint32_t, 3>                     db_cmp_indices {};
 		std::array<vk::DeviceSize, 3>               db_cmp_offsets {};
+		uint64_t                                    db_engine_sets        = 0; // t_engine_sets when the offsets were sent.
 	};
 	[[nodiscard]] GraphicsState& GetGraphicsState() const noexcept { return m_graphics_state; }
 	void InvalidateGraphicsState() const noexcept { m_graphics_state = {}; }
@@ -752,7 +753,6 @@ public: // the template types are used by file-local helpers in renderDraw.cpp
 		vk::DescriptorType db_type    = vk::DescriptorType::eStorageBuffer;
 	};
 	struct DrawTemplateStage {
-		const ShaderRecompiler::IR::CompiledShaderInfo* program = nullptr;
 		uint8_t                                         image_count       = 0;
 		uint8_t                                         buffer_count      = 0;
 		uint8_t                                         mip_counter_count = 0;
@@ -934,6 +934,12 @@ private:
 	                                                 std::span<PreparedBindings* const> stages,
 	                                                 DrawTemplatePayload&               payload);
 	void               VerifyTemplateBuffersPreSync(const DrawRenderState& state);
+	// A hit's targets in the layouts it draws with, and earlier shader writes made visible.
+	void               PrepareTemplateTargets(CommandBuffer& buffer, const DrawTemplatePayload& payload);
+	// KYTY_VERIFY_DESCRIPTOR_BUFFER=1: see descriptors.cpp.
+	void               VerifyDescriptorBufferSets(const PipelineCache::Pipeline& pipeline, vk::PipelineBindPoint point,
+	                                              size_t pixel_write_start, const std::array<vk::DeviceSize, 3>& offsets,
+	                                              bool sent, vk::CommandBuffer command);
 	void               CommitTemplateDescriptorBuffer(CommandBuffer&                         buffer,
 	                                                  const PipelineCache::Pipeline&         pipeline,
 	                                                  DrawTemplatePayload&                   payload,

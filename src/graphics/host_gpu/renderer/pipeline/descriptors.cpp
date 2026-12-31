@@ -2,6 +2,7 @@
 // Changes: Copyright (C) 2026 Womack1127, except where a comment or NOTICE.md names someone else.
 // License: this file's own (GPL-2.0, see LICENSE). This notice has to stay.
 
+#include "graphics/host_gpu/renderer/engineSets.h"
 #include "graphics/host_gpu/renderer/hitStats.h"
 #include "graphics/host_gpu/renderer/cache/faultManager.h"
 #include "graphics/host_gpu/renderer/pipeline/descriptors.h"
@@ -5099,6 +5100,9 @@ void EmitDescriptorBufferBindings(vk::CommandBuffer vk_buffer, vk::PipelineBindP
 	if (bind_buffer_count == 0 && !push_stages && (!emit_offsets || set_count == 0)) {
 		return;
 	}
+	if (bind_buffer_count != 0 && DescriptorHeap::VerifyDescriptorBufferEnabled()) [[unlikely]] {
+		DescriptorHeap::NoteRingBound(vk_buffer, buf_infos[0].address);
+	}
 	if (auto* payload = ReserveRecordedCall(static_cast<VkCommandBuffer>(vk_buffer),
 	                                        sizeof(RecordedDescriptorBufferBindings));
 	    payload != nullptr) {
@@ -5546,7 +5550,7 @@ void RenderExecutor::CommitBindings(CommandBuffer&                     buffer,
 				const uint32_t       count       = NativeDescriptorCount(binding);
 				const size_t         stride      = heap.DescriptorSize(type);
 				if (verify_db && (base_off == UINT64_MAX || base_off + count * stride > dst_buf.size())) [[unlikely]] {
-					heap.NoteVerifyDiff("layout-binding-bounds");
+					heap.NoteVerifyDiff(DescriptorHeap::DiffPlace, "layout-binding-bounds");
 				}
 				EXIT_IF(base_off == UINT64_MAX || base_off + count * stride > dst_buf.size());
 				uint8_t* dst = dst_buf.data() + base_off;
@@ -5702,6 +5706,12 @@ void RenderExecutor::CommitBindings(CommandBuffer&                     buffer,
 			gs.db_gfx_layout       = VK_NULL_HANDLE;
 			gs.db_cmp_layout       = VK_NULL_HANDLE;
 		}
+		// (A descriptor set of the engine's own ends what the offsets sent before say, engineSets.h.)
+		if (gs.db_engine_sets != t_engine_sets) {
+			gs.db_engine_sets = t_engine_sets;
+			gs.db_gfx_layout  = VK_NULL_HANDLE;
+			gs.db_cmp_layout  = VK_NULL_HANDLE;
+		}
 
 		bool emit_offsets = set_count != 0;
 		if (emit_offsets) {
@@ -5710,7 +5720,7 @@ void RenderExecutor::CommitBindings(CommandBuffer&                     buffer,
 			auto&      cached_count   = is_gfx ? gs.db_gfx_set_count : gs.db_cmp_set_count;
 			auto&      cached_indices = is_gfx ? gs.db_gfx_indices : gs.db_cmp_indices;
 			auto&      cached_offsets = is_gfx ? gs.db_gfx_offsets : gs.db_cmp_offsets;
-			const bool same = !need_bind_bufs && !verify_db && cached_layout == raw_lay &&
+			const bool same = !need_bind_bufs && cached_layout == raw_lay &&
 			                  cached_count == set_count &&
 			                  std::equal(indices.begin(), indices.begin() + set_count,
 			                             cached_indices.begin()) &&
@@ -5732,6 +5742,12 @@ void RenderExecutor::CommitBindings(CommandBuffer&                     buffer,
 		                             has_push_data ? push_stages : vk::ShaderStageFlags {},
 		                             push_data, bind_buf_count, buf_infos, emit_offsets, set_count,
 		                             indices, offsets);
+		if (verify_db) [[unlikely]] {
+			for (auto* prepared: prepared_bindings) {
+				append_writes(*prepared); // What the way without descriptor buffers would push for this very step.
+			}
+			VerifyDescriptorBufferSets(pipeline, pipeline_bind_point, pixel_write_start, offsets, emit_offsets, vk_buffer);
+		}
 		heap.MaybePrintDescriptorBufferStats();
 		return;
 	}
@@ -6018,6 +6034,61 @@ bool RenderExecutor::BuildTemplateDescriptorBlocks(const PipelineCache::Pipeline
 		    std::span<const uint8_t> {payload.set1_bytes.data(), payload.set1_size});
 	}
 	return true;
+}
+
+// KYTY_VERIFY_DESCRIPTOR_BUFFER=1: a game draw or compute step has its descriptors in the ring. Slot by slot, what is there now
+// is held against what the way without descriptor buffers would push for the same step (m_descriptor_writes, made by that
+// way's own code): which buffer and range, which picture, view and layout, which sampler. The driver makes a new descriptor of
+// each of those, past every cache of the heap. Nothing that is drawn changes.
+void RenderExecutor::VerifyDescriptorBufferSets(const PipelineCache::Pipeline& pipeline, vk::PipelineBindPoint point,
+                                                size_t pixel_write_start, const std::array<vk::DeviceSize, 3>& offsets,
+                                                bool sent, vk::CommandBuffer command) {
+	auto& heap = m_context.GetDescriptorHeap();
+	heap.NoteVerified();
+	if (!m_descriptor_writes.empty()) {
+		heap.CheckSetsInPlace(command, point == vk::PipelineBindPoint::eGraphics, sent);
+	}
+	const std::array<const PipelineCache::DescriptorBufferSetLayout*, 2> layouts {&pipeline.db_set0_layout,
+	                                                                              &pipeline.db_set1_layout};
+	thread_local std::vector<uint8_t> there;
+	size_t                            read_set = SIZE_MAX;
+	for (size_t w = 0; w < m_descriptor_writes.size(); w++) {
+		const auto&  write  = m_descriptor_writes[w];
+		const size_t set    = w >= pixel_write_start ? 1u : 0u;
+		const auto   stride = heap.DescriptorSize(write.descriptorType);
+		const auto   base   = layouts[set]->BindingOffset(write.dstBinding);
+		if (base == UINT64_MAX || base + stride * write.descriptorCount > layouts[set]->size) {
+			heap.NoteVerifyDiff(DescriptorHeap::DiffPlace, "a binding outside of its set", write.dstBinding, base);
+			continue;
+		}
+		if (read_set != set) {
+			read_set = set;
+			there.resize(layouts[set]->size);
+			heap.ReadRing(offsets[set], there);
+		}
+		for (uint32_t i = 0; i < write.descriptorCount; i++) {
+			std::array<uint8_t, 64> wanted {};
+			auto                    kind = DescriptorHeap::DiffBuffer;
+			uint64_t                name = 0;
+			if (write.pBufferInfo != nullptr) {
+				auto info = write.pBufferInfo[i];
+				if (info.range == VK_WHOLE_SIZE) { // (GDS alone, see CommitBindings.)
+					info.range = m_context.GetBufferCache().GetGdsBuffer()->Size() - info.offset;
+				}
+				name = info.offset;
+				heap.NewDescriptor(wanted.data(), write.descriptorType, &info, nullptr);
+			} else {
+				const auto& info = write.pImageInfo[i];
+				kind = write.descriptorType == vk::DescriptorType::eSampler ? DescriptorHeap::DiffSampler : DescriptorHeap::DiffPicture;
+				name = kind == DescriptorHeap::DiffSampler ? reinterpret_cast<uint64_t>(static_cast<VkSampler>(info.sampler))
+				                                           : reinterpret_cast<uint64_t>(static_cast<VkImageView>(info.imageView));
+				heap.NewDescriptor(wanted.data(), write.descriptorType, nullptr, &info);
+			}
+			if (std::memcmp(wanted.data(), there.data() + base + stride * i, stride) != 0) {
+				heap.NoteVerifyDiff(kind, "another descriptor", (uint64_t {set} << 40u) | (uint64_t {write.dstBinding} << 8u) | i, name);
+			}
+		}
+	}
 }
 
 void RenderExecutor::CommitTemplateDescriptorBuffer(
@@ -6568,6 +6639,19 @@ void RenderExecutor::CommitTemplateDescriptorBuffer(
 			patched_buffers++;
 		}
 
+		if (layout.UsesPushData()) {
+			std::ranges::copy(shader_data_span, push_data.dwords.begin() + layout.push_data_start_dword);
+			has_push_data = true;
+		}
+	}
+
+	// Only now the layouts, as the normal way has it (PrepareGraphicsBindings): a buffer over a picture, a target of this draw
+	// or one that it samples, makes the engine copy the picture first, and that changes its layout.
+	if (emit_vulkan) {
+		PrepareTemplateTargets(buffer, payload);
+	}
+	for (size_t s = 0; s < runtimes.size(); s++) {
+		auto& tstage = payload.stages[s];
 		// Keep Image::Transit side effects for every sampled texture and patch descriptor bytes
 		// if the resulting layout differs from the template's baked layout (critical on AMD!).
 		static const bool sample_general = [] {
@@ -6616,11 +6700,6 @@ void RenderExecutor::CommitTemplateDescriptorBuffer(
 				                         timg.db_type, img_key, timg.view, cur_layout);
 				patched_images++;
 			}
-		}
-
-		if (layout.UsesPushData()) {
-			std::ranges::copy(shader_data_span, push_data.dwords.begin() + layout.push_data_start_dword);
-			has_push_data = true;
 		}
 	}
 
@@ -6671,7 +6750,6 @@ void RenderExecutor::CommitTemplateDescriptorBuffer(
 		push_stages = pipeline.push_constant_stages;
 	}
 	const auto                    consume_tick = scheduler.CurrentTick();
-	const bool                    verify_db    = DescriptorHeap::VerifyDescriptorBufferEnabled();
 	std::array<vk::DeviceSize, 3> offsets {0, 0, 0};
 	std::array<uint32_t, 3>       indices {0, 0, 0};
 	uint64_t ring_before = 0;
@@ -6722,10 +6800,16 @@ void RenderExecutor::CommitTemplateDescriptorBuffer(
 		gs.db_gfx_layout       = VK_NULL_HANDLE;
 		gs.db_cmp_layout       = VK_NULL_HANDLE;
 	}
+	// (A descriptor set of the engine's own ends what the offsets sent before say, engineSets.h.)
+	if (gs.db_engine_sets != t_engine_sets) {
+		gs.db_engine_sets = t_engine_sets;
+		gs.db_gfx_layout  = VK_NULL_HANDLE;
+		gs.db_cmp_layout  = VK_NULL_HANDLE;
+	}
 
 	bool emit_offsets = set_count != 0;
 	if (emit_offsets) {
-		const bool same = !need_bind_bufs && !verify_db && gs.db_gfx_layout == raw_lay &&
+		const bool same = !need_bind_bufs && gs.db_gfx_layout == raw_lay &&
 		                  gs.db_gfx_set_count == set_count &&
 		                  std::equal(indices.begin(), indices.begin() + set_count,
 		                             gs.db_gfx_indices.begin()) &&
@@ -6748,6 +6832,9 @@ void RenderExecutor::CommitTemplateDescriptorBuffer(
 	                             has_push_data ? push_stages : vk::ShaderStageFlags {}, push_data,
 	                             bind_buf_count, buf_infos, emit_offsets, set_count, indices,
 	                             offsets);
+	if (set_count != 0 && DescriptorHeap::VerifyDescriptorBufferEnabled()) [[unlikely]] {
+		heap.CheckSetsInPlace(vk_buffer, true, emit_offsets); // (Its bytes are the template's check mode's to compare.)
+	}
 	heap.MaybePrintDescriptorBufferStats();
 }
 

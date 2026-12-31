@@ -3,6 +3,7 @@
 
 #include "graphics/host_gpu/renderer/uiKeep.h"
 
+#include "graphics/host_gpu/renderer/engineSets.h"
 #include "common/switches.h"
 #include "gpu_blit_shaders/gpu_blit_fs_triangle_spv.h"
 #include "graphics/host_gpu/graphicContext.h"
@@ -283,7 +284,7 @@ void Bind(vk::CommandBuffer command, vk::PipelineBindPoint point, vk::Pipeline p
 		writes[i].pImageInfo = &images[i];
 	}
 	command.bindPipeline(point, pipeline);
-	command.pushDescriptorSetKHR(point, g_layout, 0, storage != nullptr ? 5 : 4, writes.data());
+	PushEngineSet(command, point, g_layout, {storage != nullptr ? 5u : 4u, writes.data()});
 	command.pushConstants(g_layout, vk::ShaderStageFlagBits::eCompute | vk::ShaderStageFlagBits::eFragment, 0,
 	                      sizeof(g_constants), &g_constants);
 }

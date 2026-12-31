@@ -18,6 +18,7 @@
 #include "gpu_blit_shaders/gpu_video_out_overlay_spv.h"
 #include "graphics/host_gpu/graphicContext.h"
 #include "graphics/host_gpu/portability.h"
+#include "graphics/host_gpu/renderer/engineSets.h"
 #include "graphics/host_gpu/renderer/debug.h"
 #include <SDL3/SDL.h>
 
@@ -515,7 +516,7 @@ void PresentFilter::Record(vk::Device device, vk::CommandBuffer command, vk::Ima
 	write.descriptorCount = 1;
 	write.descriptorType  = vk::DescriptorType::eCombinedImageSampler;
 	write.pImageInfo      = &image;
-	command.pushDescriptorSetKHR(vk::PipelineBindPoint::eGraphics, m_layout, 0, 1, &write);
+	PushEngineSet(command, vk::PipelineBindPoint::eGraphics, m_layout, {1, &write});
 	const Constants constants {
 	    {static_cast<int32_t>(source.width), static_cast<int32_t>(source.height)},
 	    {static_cast<float>(source.width) / static_cast<float>(target.extent.width),
@@ -1297,7 +1298,7 @@ void Swapchain::DrawOverlay(vk::CommandBuffer command, const Presenter::Layer& l
 	write.descriptorCount = 1;
 	write.descriptorType  = vk::DescriptorType::eCombinedImageSampler;
 	write.pImageInfo      = &image;
-	command.pushDescriptorSetKHR(vk::PipelineBindPoint::eGraphics, m_overlay_layout, 0, 1, &write);
+	PushEngineSet(command, vk::PipelineBindPoint::eGraphics, m_overlay_layout, {1, &write});
 	const uint32_t flags = (layer.premultiplied_alpha ? 1u : 0u) |
 	                       (m_hdr_active ? 2u : 0u) | (frame.hdr ? 4u : 0u) |
 	                       (frame.image.format == vk::Format::eR16G16B16A16Sfloat ? 8u : 0u);

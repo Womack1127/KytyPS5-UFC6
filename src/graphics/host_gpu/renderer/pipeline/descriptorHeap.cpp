@@ -17,7 +17,13 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <mutex>
+#include <string>
+#include <utility>
 #include <xxhash.h>
+#if defined(__x86_64__) || defined(_M_X64)
+#include <immintrin.h>
+#endif
 
 namespace Libs::Graphics {
 namespace {
@@ -319,7 +325,7 @@ void DescriptorHeap::FillBufferDescriptor(uint8_t* dst, vk::DescriptorType type,
 			}
 			m_graphics.device.getDescriptorEXT(&get_info, desc_size, fresh.data());
 			if (std::memcmp(fresh.data(), entry.bytes.data(), desc_size) != 0) {
-				NoteVerifyDiff("buffer-desc-cache");
+				NoteVerifyDiff(DiffCache, "buffer-desc-cache");
 			}
 		}
 		return;
@@ -351,6 +357,11 @@ void DescriptorHeap::FillImageDescriptor(uint8_t* dst, vk::DescriptorType type,
 		FillNullDescriptor(dst, type);
 		return;
 	}
+	if (image_id_key == 0) { // (Nothing says which picture it is, and a view's handle can come back as another one.)
+		const vk::DescriptorImageInfo info {nullptr, view, layout};
+		NewDescriptor(dst, type, nullptr, &info);
+		return;
+	}
 	// Always include layout in the key: on AMD descriptorBufferImageLayoutIgnored == false,
 	// so image descriptor bytes depend on the VkImageLayout.
 	const uint64_t image_key = image_id_key;
@@ -379,7 +390,7 @@ void DescriptorHeap::FillImageDescriptor(uint8_t* dst, vk::DescriptorType type,
 			}
 			m_graphics.device.getDescriptorEXT(&get_info, desc_size, fresh.data());
 			if (std::memcmp(fresh.data(), entry.bytes.data(), desc_size) != 0) {
-				NoteVerifyDiff("image-desc-cache");
+				NoteVerifyDiff(DiffCache, "image-desc-cache");
 			}
 		}
 		return;
@@ -422,7 +433,7 @@ void DescriptorHeap::FillSamplerDescriptor(uint8_t* dst, vk::Sampler sampler) {
 			get_info.data.pSampler = &sampler;
 			m_graphics.device.getDescriptorEXT(&get_info, desc_size, fresh.data());
 			if (std::memcmp(fresh.data(), entry.bytes.data(), desc_size) != 0) {
-				NoteVerifyDiff("sampler-desc-cache");
+				NoteVerifyDiff(DiffCache, "sampler-desc-cache");
 			}
 		}
 		return;
@@ -510,7 +521,7 @@ vk::DeviceSize DescriptorHeap::CommitDescriptorBlock(
 		if (VerifyDescriptorBufferEnabled()) [[unlikely]] {
 			if (cent.verify_shadow.size() != bytes.size() ||
 			    std::memcmp(cent.verify_shadow.data(), bytes.data(), bytes.size()) != 0) {
-				NoteVerifyDiff("block-reuse-hash");
+				NoteVerifyDiff(DiffCache, "block-reuse-hash");
 			}
 		}
 		PinCursorForTick(consume_tick, cent.cursor, cent.cursor + aligned_size);
@@ -571,14 +582,158 @@ vk::DeviceSize DescriptorHeap::CommitDescriptorBlock(
 	return phys_offset;
 }
 
-void DescriptorHeap::NoteVerifyDiff(const char* kind) {
-	m_db_stats.verify_diff++;
-	if (m_db_stats.verify_diff <= 16) {
-		std::printf("descriptor-buffer verify-diff #%" PRIu64 ": %s\n", m_db_stats.verify_diff,
-		            kind);
+static constexpr std::array<const char*, DescriptorHeap::VerifyDiffCount> VerifyDiffNames {"buffer", "picture", "sampler", "place",
+                                                                                        "cache"};
+
+void DescriptorHeap::NoteVerifyDiff(VerifyDiff diff, const char* what, uint64_t a, uint64_t b) {
+	m_db_stats.diffs[diff]++;
+	static std::atomic<uint32_t> lines {0};
+	if (const auto number = lines.fetch_add(1, std::memory_order_relaxed) + 1u; number <= 64u) {
+		std::printf("descriptor-buffer verify-diff #%u: %s: %s (0x%" PRIx64 ", 0x%" PRIx64 ")\n", number, VerifyDiffNames[diff], what,
+		            a, b);
 		std::fflush(stdout);
 	}
 }
+
+void DescriptorHeap::NewDescriptor(uint8_t* dst, vk::DescriptorType type, const vk::DescriptorBufferInfo* buffer,
+                                   const vk::DescriptorImageInfo* image) {
+	vk::DescriptorGetInfoEXT     get {};
+	vk::DescriptorAddressInfoEXT address {};
+	get.type = type;
+	if (buffer != nullptr) {
+		if (buffer->buffer == nullptr || buffer->range == 0) {
+			FillNullDescriptor(dst, type);
+			return;
+		}
+		vk::BufferDeviceAddressInfo of {};
+		of.buffer       = buffer->buffer;
+		address.address = m_graphics.device.getBufferAddress(&of) + buffer->offset;
+		address.range   = buffer->range;
+		if (type == vk::DescriptorType::eUniformBuffer) {
+			get.data.pUniformBuffer = &address;
+		} else {
+			get.data.pStorageBuffer = &address;
+		}
+	} else if (type == vk::DescriptorType::eSampler) {
+		get.data.pSampler = &image->sampler;
+	} else if (image->imageView == nullptr) {
+		FillNullDescriptor(dst, type);
+		return;
+	} else if (type == vk::DescriptorType::eStorageImage) {
+		get.data.pStorageImage = image;
+	} else {
+		get.data.pSampledImage = image;
+	}
+	m_graphics.device.getDescriptorEXT(&get, DescriptorSize(type), dst);
+}
+
+#if defined(__x86_64__) || defined(_M_X64)
+// (The ring is in memory that a plain read goes through byte by byte; this instruction takes 64 at a time.)
+__attribute__((target("sse4.1"))) static void ReadUncached(uint8_t* dst, const uint8_t* src, size_t blocks) {
+	for (size_t i = 0; i < blocks; i++) {
+		_mm_storeu_si128(reinterpret_cast<__m128i*>(dst) + i,
+		                 _mm_stream_load_si128(const_cast<__m128i*>(reinterpret_cast<const __m128i*>(src)) + i));
+	}
+}
+#endif
+
+void DescriptorHeap::ReadRing(vk::DeviceSize offset, std::span<uint8_t> bytes) const {
+	const uint8_t* src  = m_db_mapped + offset;
+	size_t         done = 0;
+#if defined(__x86_64__) || defined(_M_X64)
+	if (reinterpret_cast<uintptr_t>(src) % 16u == 0) {
+		done = bytes.size() / 16u * 16u;
+		_mm_mfence(); // (What this thread has just written there goes out first.)
+		ReadUncached(bytes.data(), src, done / 16u);
+	}
+#endif
+	std::memcpy(bytes.data() + done, src + done, bytes.size() - done);
+}
+
+namespace {
+// Of the thread that records.
+struct SetsSeen {
+	uint64_t                    classic = 0; // Calls that pushed or bound a classic set.
+	std::array<uint64_t, 2>     sent {};     // `classic` when offsets were sent: compute, graphics.
+	std::array<VkCommandBuffer, 2> command {};
+	VkCommandBuffer             ring_command = VK_NULL_HANDLE;
+	vk::DeviceAddress           ring         = 0;
+};
+thread_local SetsSeen t_sets_seen;
+
+PFN_vkCmdPushDescriptorSetKHR g_push_set  = nullptr;
+PFN_vkCmdBindDescriptorSets   g_bind_sets = nullptr;
+VKAPI_ATTR void VKAPI_CALL    WatchPushSet(VkCommandBuffer command, VkPipelineBindPoint point, VkPipelineLayout layout, uint32_t set,
+                                           uint32_t count, const VkWriteDescriptorSet* writes) {
+	t_sets_seen.classic++;
+	g_push_set(command, point, layout, set, count, writes);
+}
+VKAPI_ATTR void VKAPI_CALL WatchBindSets(VkCommandBuffer command, VkPipelineBindPoint point, VkPipelineLayout layout, uint32_t first,
+                                         uint32_t count, const VkDescriptorSet* sets, uint32_t offsets, const uint32_t* offset) {
+	t_sets_seen.classic++;
+	g_bind_sets(command, point, layout, first, count, sets, offsets, offset);
+}
+} // namespace
+
+void DescriptorHeap::WatchClassicSets() {
+	if (!VerifyDescriptorBufferEnabled() || g_push_set != nullptr) {
+		return;
+	}
+	auto& calls = VULKAN_HPP_DEFAULT_DISPATCHER;
+	g_push_set  = std::exchange(calls.vkCmdPushDescriptorSetKHR, WatchPushSet);
+	g_bind_sets = std::exchange(calls.vkCmdBindDescriptorSets, WatchBindSets);
+}
+
+void DescriptorHeap::NoteRingBound(vk::CommandBuffer command, vk::DeviceAddress address) noexcept {
+	t_sets_seen.ring_command = static_cast<VkCommandBuffer>(command);
+	t_sets_seen.ring         = address;
+}
+
+void DescriptorHeap::CheckSetsInPlace(vk::CommandBuffer command, bool graphics, bool sent) {
+	auto&      seen = t_sets_seen;
+	const auto raw  = static_cast<VkCommandBuffer>(command);
+	const auto at   = graphics ? 1u : 0u;
+	if (seen.ring_command != raw || seen.ring != m_db_address) {
+		NoteVerifyDiff(DiffPlace, "another ring is bound", seen.ring, m_db_address);
+	}
+	if (sent) {
+		seen.sent[at]    = seen.classic;
+		seen.command[at] = raw;
+	} else if (seen.command[at] != raw || seen.sent[at] != seen.classic) {
+		NoteVerifyDiff(DiffPlace, graphics ? "a classic set was used since the last draw's were sent"
+		                                   : "a classic set was used since the last compute step's were sent",
+		               seen.sent[at], seen.classic);
+	}
+}
+
+namespace {
+// What all heaps (Thread_Gpu's and one for each fork lane) have said, since the start.
+struct AllHeaps {
+	std::mutex lock;
+	uint32_t   heaps = 0;
+	uint64_t   blocks = 0, reused = 0, grows = 0, verified = 0;
+	std::array<uint64_t, DescriptorHeap::VerifyDiffCount> diffs {};
+};
+AllHeaps& TheHeaps() {
+	static auto* const all = new AllHeaps; // (Never destroyed: a heap can end after it.)
+	return *all;
+}
+std::string VerifyText(uint64_t verified, const std::array<uint64_t, DescriptorHeap::VerifyDiffCount>& diffs) {
+	uint64_t    sum = 0;
+	std::string names;
+	for (size_t i = 0; i < diffs.size(); i++) {
+		sum += diffs[i];
+		if (diffs[i] != 0) {
+			names += std::string(" ") + VerifyDiffNames[i] + "=" + std::to_string(diffs[i]);
+		}
+	}
+	auto text = "verify-diff=" + std::to_string(sum) + "/" + std::to_string(verified);
+	if (verified != 0 || sum != 0) {
+		text += " | diff:" + (names.empty() ? std::string(" none") : names);
+	}
+	return text;
+}
+} // namespace
 
 void DescriptorHeap::MaybePrintDescriptorBufferStats(bool force) {
 	if (!DebugDescriptorBufferEnabled() && !VerifyDescriptorBufferEnabled()) {
@@ -595,21 +750,34 @@ void DescriptorHeap::MaybePrintDescriptorBufferStats(bool force) {
 	const uint64_t img_tot = m_db_stats.img_hits + m_db_stats.img_misses;
 	const uint64_t smp_tot = m_db_stats.smp_hits + m_db_stats.smp_misses;
 	const uint64_t bnd_tot = m_db_stats.offset_binds_emitted + m_db_stats.offset_binds_skipped;
+	auto&          all     = TheHeaps();
+	std::scoped_lock lock {all.lock}; // (One heap's two lines stay together.)
 	std::printf(
 	    "descriptor-buffer: blocks=%" PRIu64 " reuse=%.1f%% written=%.2fMiB | "
 	    "cache(buf=%.1f%% img=%.1f%% smp=%.1f%%) getDesc=%" PRIu64 " | "
-	    "offsets(emit=%" PRIu64 " skip=%.1f%%) grows=%" PRIu64 " verify-diff=%" PRIu64 "\n",
+	    "offsets(emit=%" PRIu64 " skip=%.1f%%) grows=%" PRIu64 " %s\n",
 	    m_db_stats.blocks_committed, pct(m_db_stats.blocks_reused, m_db_stats.blocks_committed),
 	    static_cast<double>(m_db_stats.bytes_written) / (1024.0 * 1024.0),
 	    pct(m_db_stats.buf_hits, buf_tot), pct(m_db_stats.img_hits, img_tot),
 	    pct(m_db_stats.smp_hits, smp_tot), m_db_stats.get_descriptor_calls,
 	    m_db_stats.offset_binds_emitted, pct(m_db_stats.offset_binds_skipped, bnd_tot),
-	    m_db_stats.ring_grows, m_db_stats.verify_diff);
+	    m_db_stats.ring_grows, VerifyText(m_db_stats.verified, m_db_stats.diffs).c_str());
+	all.heaps += m_db_said.counted ? 0u : 1u;
+	all.blocks += m_db_stats.blocks_committed;
+	all.reused += m_db_stats.blocks_reused;
+	all.grows += m_db_stats.ring_grows;
+	all.verified += m_db_stats.verified - m_db_said.verified;
+	for (size_t i = 0; i < all.diffs.size(); i++) {
+		all.diffs[i] += m_db_stats.diffs[i] - m_db_said.diffs[i];
+	}
+	m_db_said = {true, m_db_stats.verified, m_db_stats.diffs};
+	std::printf("descriptor-buffer: all heaps=%u blocks=%" PRIu64 " reuse=%.1f%% grows=%" PRIu64 " %s\n", all.heaps, all.blocks,
+	            pct(all.reused, all.blocks), all.grows, VerifyText(all.verified, all.diffs).c_str());
 	std::fflush(stdout);
-	const uint64_t keep_diff = m_db_stats.verify_diff;
-	m_db_stats               = {};
-	m_db_stats.verify_diff   = keep_diff;
-	m_db_stats.last_print    = now;
+	m_db_stats            = {};
+	m_db_stats.verified   = m_db_said.verified;
+	m_db_stats.diffs      = m_db_said.diffs;
+	m_db_stats.last_print = now;
 }
 
 vk::DescriptorSet DescriptorHeap::Commit(vk::DescriptorSetLayout layout) {

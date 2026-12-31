@@ -9,6 +9,7 @@
 #include "common/switches.h"
 #include "gpu_tiler_shaders/mesh_indirect_args_spv.h"
 #include "graphics/host_gpu/graphicContext.h"
+#include "graphics/host_gpu/renderer/engineSets.h"
 #include "graphics/host_gpu/renderer/gpuZones.h"
 #include "graphics/host_gpu/vulkanCommon.h"
 
@@ -66,7 +67,8 @@ void NoteMeshArgsBarrierNarrow() {
 	}
 }
 
-} // namespace
+} // namespace
+
 
 MeshIndirectArgs::MeshIndirectArgs(GraphicContext& graphics): m_graphics(graphics) {
 	const vk::DescriptorSetLayoutBinding bindings[] {
@@ -218,7 +220,7 @@ void MeshIndirectArgs::Record(vk::CommandBuffer command, const Buffer& arguments
 	    .plain                = params.plain ? 1u : 0u,
 	};
 	command.bindPipeline(vk::PipelineBindPoint::eCompute, m_pipeline);
-	command.pushDescriptorSetKHR(vk::PipelineBindPoint::eCompute, m_pipeline_layout, 0, writes);
+	PushEngineSet(command, vk::PipelineBindPoint::eCompute, m_pipeline_layout, writes);
 	command.pushConstants(m_pipeline_layout, vk::ShaderStageFlagBits::eCompute, 0,
 	                      sizeof(shader_params), &shader_params);
 	command.dispatch(1, 1, 1);

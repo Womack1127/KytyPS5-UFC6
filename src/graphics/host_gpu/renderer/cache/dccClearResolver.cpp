@@ -8,6 +8,7 @@
 #include "common/assert.h"
 #include "gpu_tiler_shaders/dcc_clear_check_spv.h"
 #include "graphics/host_gpu/graphicContext.h"
+#include "graphics/host_gpu/renderer/engineSets.h"
 #include "graphics/host_gpu/renderer/gpuZones.h"
 #include "graphics/host_gpu/vulkanCommon.h"
 
@@ -149,7 +150,7 @@ void DccClearResolver::Record(vk::CommandBuffer command, const Buffer& metadata,
 	    .consume     = consume ? 1u : 0u,
 	};
 	command.bindPipeline(vk::PipelineBindPoint::eCompute, m_pipeline);
-	command.pushDescriptorSetKHR(vk::PipelineBindPoint::eCompute, m_pipeline_layout, 0, writes);
+	PushEngineSet(command, vk::PipelineBindPoint::eCompute, m_pipeline_layout, writes);
 	command.pushConstants(m_pipeline_layout, vk::ShaderStageFlagBits::eCompute, 0, sizeof(params),
 	                      &params);
 	command.dispatch(slices, 1, 1);
