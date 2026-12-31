@@ -365,6 +365,7 @@ int  LaunchAutoReportAsk(void);      /* 1 = there, and the player was not asked 
 int  LaunchAutoReportOn(void);
 int  LaunchPlayNeedsYes(void);       /* 1 = PLAY has to wait: a test version starts the game only after a yes to the reports. 0 in a release and without the form */
 void LaunchAutoReportSet(int on);    /* the player's answer, or the row in Settings */
+void LaunchAutoReportSay(int on);    /* the same for this run of the launcher only: nothing is stored */
 /* For the last game s, when it was started with this on, has ended and has no report yet: sends one on a thread of its own and posts
    msg to tell when that is over. v: the settings now (those of the start are used when this launcher started the game); extra as in LaunchMakeReport. */
 void LaunchAutoReport(const int *v, const LaunchConfig *cfg, const wchar_t *extra, const LaunchSession *s, HWND tell, UINT msg);
@@ -380,6 +381,7 @@ void LaunchTryLooked(LaunchSession *s, int wrong);   /* tryLook was 1, wrong = 1
 int  LaunchSendTest(void);           /* --send-test: 0 = the form took a test report */
 void LaunchAutoReportTest(int what); /* self-test and pictures of the pages: as if a form was filled in, with settings of its own; sends nothing. 0 = back to normal */
 void LaunchAutoReportStored(int answer, int older);   /* self-test: the answer that is stored */
+void LaunchRegTest(int left);        /* self-test: Windows stores so many more values and then refuses; -1 = it stores all */
 void LaunchFormatSummary(const int *v, wchar_t *out, int n);
 int  LaunchSelfTest(void);
 int  LaunchOptHidden(int opt);       /* 1 = not shown in this build (public build: engine choice, X20) */

@@ -3140,14 +3140,14 @@ static void BrowserOpen(const wchar_t *url) { ShellExecuteW(g_wnd, L"open", url,
 static void (*g_browser)(const wchar_t *url) = BrowserOpen;              /* the self-test puts its own here */
 static void AskAnswer(int answer)
 {
-    const int from = g_ask;
+    const int from = g_ask, busy = g_updBusy;
     if (!from) return;
     g_ask = 0; g_askKey = -1;
-    if (answer == ANS_YES || answer == ANS_NO) LaunchAutoReportSet(answer == ANS_YES);
+    if (answer == ANS_YES || answer == ANS_NO) { if (g_ro) LaunchAutoReportSay(answer == ANS_YES); else LaunchAutoReportSet(answer == ANS_YES); }      /* --readonly stores nothing */
     Refresh();
     if (answer == ANS_NO || answer == ANS_PAGE) g_browser(RELEASE_PAGE);
     if (g_askUpdate) { g_askUpdate = 0; OfferUpdate(g_wnd); }
-    if (answer == ANS_YES && from == ASK_PLAY && !g_updBusy) PlayGame();      /* he had pressed PLAY; not into an update that he just took */
+    if (answer == ANS_YES && from == ASK_PLAY && (busy || !g_updBusy)) PlayGame();      /* he had pressed PLAY; not when he just took the update instead. One that was on its way before stops PLAY no more than it does without the question */
 }
 /* What cheats are on, and the launcher's version: goes into reports, English in every language, so no Tr() here. */
 static void ReportExtra(wchar_t *extra)   /* 2048 */
@@ -4261,7 +4261,8 @@ static int KoreanLinesTest(void)
 static int g_gateStarts, g_gatePages, g_gateBad;
 static int GateStart(const int *, const LaunchConfig *, wchar_t *msg, int) { g_gateStarts++; msg[0] = 0; return 0; }
 static void GatePage(const wchar_t *url) { g_gatePages++; g_gateBad |= wcscmp(url, L"https://github.com/Womack1127/KytyPS5-UFC6/releases/latest") != 0; }
-static void GateSay(const wchar_t *, const wchar_t *) { }                /* the answer is No */
+static int g_gateTakes;                                                  /* 1 = he takes the update that is offered */
+static void GateSay(const wchar_t *, const wchar_t *) { if (g_gateTakes) g_updBusy = 1; }      /* the answer is No */
 /* Draws the page as it is and clicks the one thing of this kind (a < 0: with any number); returns how many of it there are. */
 static int GateClick(int kind, int a, UINT m)
 {
@@ -4297,6 +4298,12 @@ static int GateRun(void)
         WANT(GateClick(H_PLAY, -1, WM_LBUTTONDOWN) == 1 && (SeenAt(HOME) >= 0) == !yes && g_gateStarts == yes && g_ask == (yes ? 0 : ASK_PLAY) && !g_gatePages);
         if (yes) continue;
         const int on = LaunchAutoReportAsk();
+        g_ask = 0; WANT(GateClick(H_PLAY, -1, WM_LBUTTONDBLCLK) == 1 && g_ask == ASK_PLAY && !g_gateStarts);      /* the second half of a double click on PLAY */
+        for (int from = ASK_START; from <= ASK_PLAY; from++) {           /* keys that are held down since before the question */
+            g_ask = from; g_askKey = -1; Proc(NULL, WM_KEYDOWN, VK_TAB, 0); WANT(g_askKey == 0);
+            Proc(NULL, WM_KEYDOWN, VK_RETURN, 1 << 30); Proc(NULL, WM_KEYDOWN, VK_SPACE, 1 << 30);
+            WANT(g_ask == from && !g_gateStarts && LaunchAutoReportAsk() == on && LaunchPlayNeedsYes());
+        }
         for (int way = 0; way < 8; way++) {                              /* what does not play: Enter alone, the second half of a double click on the yes, Esc, Close, the page, Left and Enter (Close), Right twice and Enter (the page), the window closed */
             static const WPARAM KEYS[8][3] = { { VK_RETURN }, { 0 }, { VK_ESCAPE }, { 0 }, { 0 }, { VK_LEFT, VK_RETURN }, { VK_RIGHT, VK_RIGHT, VK_RETURN }, { 0 } };
             const int open = way < 2, page = way == 4 || way == 6;
@@ -4333,10 +4340,24 @@ static int GateRun(void)
     g_page = PAGE_PLAY; WANT(GateClick(H_PLAY, -1, WM_LBUTTONDOWN) == 1 && g_gateStarts == 1);
     /* the last report could not be sent, and Windows kept nothing of the yes: he plays */
     GateHome(2, 0, 0); LaunchAutoReportSet(1); wchar_t when[40]; WANT(LaunchAutoReportState(when, 40) == 0 && GateClick(H_PLAY, -1, WM_LBUTTONDOWN) == 1 && g_gateStarts == 1 && !g_ask);
-    /* an update was found while PLAY asked: it is offered (the answer here is No), and the yes still plays; not when he took the update */
-    for (int busy = 0; busy < 2; busy++) {
-        GateHome(2, 0, 0); GateClick(H_PLAY, -1, WM_LBUTTONDOWN); Proc(NULL, WM_UPDATE_FOUND, 0, 0); WANT(g_askUpdate); g_updBusy = busy;
-        WANT(GateClick(H_ASK, ANS_YES, WM_LBUTTONDOWN) == 1 && !g_askUpdate && LaunchAutoReportOn() && g_gateStarts == !busy); g_updBusy = 0;
+    /* an update was found while PLAY asked: it is offered, and the yes still plays; not when he takes the update */
+    for (int takes = 0; takes < 2; takes++) {
+        GateHome(2, 0, 0); GateClick(H_PLAY, -1, WM_LBUTTONDOWN); Proc(NULL, WM_UPDATE_FOUND, 0, 0); WANT(g_askUpdate); g_gateTakes = takes;
+        WANT(GateClick(H_ASK, ANS_YES, WM_LBUTTONDOWN) == 1 && !g_askUpdate && LaunchAutoReportOn() && g_gateStarts == !takes); g_updBusy = g_gateTakes = 0;
+    }
+    /* one that is on its way already: PLAY plays, and so does the yes */
+    GateHome(2, 0, 0); g_updBusy = 1; WANT(GateClick(H_PLAY, -1, WM_LBUTTONDOWN) == 1 && GateClick(H_ASK, ANS_YES, WM_LBUTTONDOWN) == 1 && LaunchAutoReportOn() && g_gateStarts == 1); g_updBusy = 0;
+    /* --readonly: the same rule, and the yes counts without being stored */
+    for (int a = -1; a < 1; a++) {
+        GateHome(3, a, 0); g_ro = 1; WANT(GateClick(H_PLAY, -1, WM_LBUTTONDOWN) == 1 && g_ask == ASK_PLAY && !g_gateStarts);
+        WANT(GateClick(H_ASK, ANS_YES, WM_LBUTTONDOWN) == 1 && g_gateStarts == 1 && LaunchAutoReportAsk() == (a < 0) && !LaunchAutoReportOn());
+        WANT(GateClick(H_PLAY, -1, WM_LBUTTONDOWN) == 1 && g_gateStarts == 2 && !g_ask); g_ro = 0;
+    }
+    /* Windows stores nothing: a yes in Settings over a stored no opens PLAY, reports switched off shut it */
+    for (int a = 0; a < 2; a++) {
+        GateHome(3, a, 0); g_page = PAGE_SETTINGS; g_setTab = LTAB_ADVANCED; LaunchRegTest(0);
+        WANT(GateClick(H_AUTOREP, -1, WM_LBUTTONDOWN) == 1 && (a || GateClick(H_ASK, ANS_YES, WM_LBUTTONDOWN) == 1) && !g_ask && !LaunchAutoReportOn());
+        g_page = PAGE_PLAY; WANT(GateClick(H_PLAY, -1, WM_LBUTTONDOWN) == 1 && g_gateStarts == !a && g_ask == (a ? ASK_PLAY : 0)); LaunchRegTest(-1);
     }
 #undef WANT
     return 0;
@@ -4348,7 +4369,7 @@ static int GateScreenTest(void)
     const int bad = GateRun();
     if (g_tourFile) fclose(g_tourFile);
     if (!bad) DeleteFileW(path);
-    g_tourFile = NULL; g_start = LaunchStart; g_browser = BrowserOpen; g_say = NULL; LaunchTriesAllow(0);
+    g_tourFile = NULL; g_start = LaunchStart; g_browser = BrowserOpen; g_say = NULL; g_ro = g_updBusy = g_gateTakes = 0; LaunchTriesAllow(0);
     TourStart();
     return bad;
 }
@@ -4402,6 +4423,12 @@ static int AskScreenTest(void)
         g_demo = 1; g_ro = 0; g_scriptMode = script;
         if (LaunchAutoReportStarted() - was != (k == 0) || g_ask != (k == 4 ? ASK_START : 0) || LaunchAutoReportOn() != (k != 4)) bad = 9235;
         ZeroMemory(&g_sess, sizeof g_sess); g_ask = 0;
+    }
+    for (int k = 0; k < 4 && !bad; k++) {                                /* never asked: --readonly, --demo and --script put no question up, where nobody may be to answer it */
+        TourPage(42, &over); g_ask = 0; const int script = g_scriptMode;
+        g_demo = k == 1; g_ro = k == 0; g_scriptMode = k == 2;
+        AutoStart(0); if (g_ask != (k == 3 ? ASK_START : 0)) bad = 9235;
+        g_demo = 1; g_ro = 0; g_scriptMode = script; g_ask = 0;
     }
     for (int l = -1; l < UiLangCount() && !bad; l++) for (int k = 0; k < 3; k++) {
         static const int PAGE[3] = { 42, 56, 57 };
