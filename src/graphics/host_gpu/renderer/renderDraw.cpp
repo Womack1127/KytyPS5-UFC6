@@ -73,9 +73,11 @@
 #include <optional>
 #include <span>
 #include <string>
+#include <tuple>
 #include <type_traits>
 #include <unordered_map>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 
 namespace Libs::Graphics {
@@ -3102,6 +3104,9 @@ namespace TemplateCounts = DrawTemplateCounts;
 // Tests of the check mode, which alone looks at them: a hit that keeps a buffer although the game has written to it, and one
 // that writes down wrongly what it sets.
 bool g_draw_template_keeps_dirty = false;
+// The game writes its memory in the middle of a check: behind the hit's answer that it keeps this buffer, and (0, 0) between
+// these answers and the normal way.
+void (*g_draw_template_game_writes)(uint64_t address, uint64_t size) = nullptr;
 void (*g_draw_template_leaves_wrong)(CommandBuffer::GraphicsState& left, const CommandBuffer::GraphicsState& before) = nullptr;
 static_assert(TemplateCounts::BufReasonCount == RenderExecutor::DrawTemplateBufStats::Count);
 static_assert(TemplateCounts::MetaReasonCount == static_cast<uint32_t>(TextureCache::TemplateMetaReason::Count));
@@ -4025,6 +4030,20 @@ void RenderExecutor::VerifyTemplateBuffersPreSync(const DrawRenderState& state) 
 		runtimes[1] = &state.PsInputInfo().stage;
 	}
 
+	// Whether a hit keeps a buffer that the game had written to. The game goes on writing while this draw is looked at, on
+	// threads of its own, and a page that it writes to behind the hit's question makes no hit wrong: the normal way asks the
+	// same question (BufferCache::ObtainBuffer's cpu_clean) and binds the same bytes. So the pages have to be written to
+	// before the hit asks. (And after it: a page may also have gone to the card in between.)
+	const auto kept_dirty = [&](uint64_t address, uint64_t size, auto&& hit_keeps) {
+		const bool before = buf_cache.IsRegionCpuModified(address, size);
+		if (!hit_keeps()) {
+			return std::pair {false, false};
+		}
+		if (g_draw_template_game_writes) [[unlikely]] {
+			g_draw_template_game_writes(address, size);
+		}
+		return std::pair {true, before && buf_cache.IsRegionCpuModified(address, size)};
+	};
 	m_draw_template_looked_up = {};
 	for (uint32_t s = 0; s < payload.stage_count; s++) {
 		const auto& snapshot = *runtimes[s]->resources;
@@ -4042,13 +4061,18 @@ void RenderExecutor::VerifyTemplateBuffersPreSync(const DrawRenderState& state) 
 			const bool vsharp_eq =
 			    value.dword_count >= 4 &&
 			    std::memcmp(value.dwords.data(), tbuf.vsharp.data(), 4 * sizeof(uint32_t)) == 0;
+			bool kept = false, dirty = false;
 			if (vsharp_eq && (tbuf.flags & 0x08u) != 0 && tbuf.clamped_size != 0 &&
 			    tbuf.map_gen == map_gen && tbuf.id &&
 			    (tbuf.buffer_set == buf_set ||
 			     buf_cache.IsBufferAlive(tbuf.id, tbuf.address, tbuf.clamped_size)) &&
-			    (!formatted || tbuf.image_set == image_set) &&
-			    (buf_cache.KeepReadBinding(tbuf.id, tbuf.address, tbuf.clamped_size) || g_draw_template_keeps_dirty)) {
-				if (buf_cache.IsRegionCpuModified(tbuf.address, tbuf.clamped_size)) {
+			    (!formatted || tbuf.image_set == image_set)) {
+				std::tie(kept, dirty) = kept_dirty(tbuf.address, tbuf.clamped_size, [&] {
+					return buf_cache.KeepReadBinding(tbuf.id, tbuf.address, tbuf.clamped_size) || g_draw_template_keeps_dirty;
+				});
+			}
+			if (kept) {
+				if (dirty) {
 					NoteTemplateDiff(*m_draw_template_counts, TemplateCounts::DiffBuf, "pre-sync-kept-cpu-dirty", tbuf.address,
 					                                     tbuf.clamped_size);
 				}
@@ -4076,24 +4100,29 @@ void RenderExecutor::VerifyTemplateBuffersPreSync(const DrawRenderState& state) 
 					    inside_recorded ||
 					    Libs::LibKernel::Memory::MappedRangeSize(address, requested_size) ==
 					        requested_size;
-					const bool fast_hit =
-					    mapped_ok &&
-					    ((tbuf.id && buf_cache.TryKeepReadInBuffer(tbuf.id, address, requested_size,
-					                                               false, fast_vk_buf, fast_offset,
-					                                               fast_bda)) ||
-					     buf_cache.TryKeepReadAnyBuffer(address, requested_size, false, fast_id,
-					                                    fast_vk_buf, fast_offset, fast_bda) ||
-					     g_draw_template_keeps_dirty);
+					const auto fast = [&] {
+						return (tbuf.id && buf_cache.TryKeepReadInBuffer(tbuf.id, address, requested_size,
+						                                                 false, fast_vk_buf, fast_offset,
+						                                                 fast_bda)) ||
+						       buf_cache.TryKeepReadAnyBuffer(address, requested_size, false, fast_id,
+						                                      fast_vk_buf, fast_offset, fast_bda) ||
+						       g_draw_template_keeps_dirty;
+					};
+					const auto [fast_hit, fast_dirty] =
+					    mapped_ok ? kept_dirty(address, requested_size, fast) : std::pair {false, false};
 					if (fast_hit) {
 						m_draw_template_looked_up[s] &= static_cast<uint16_t>(~looked_up);
 					}
-					if (fast_hit && buf_cache.IsRegionCpuModified(address, requested_size)) {
+					if (fast_dirty) {
 						NoteTemplateDiff(*m_draw_template_counts, TemplateCounts::DiffBuf, "pre-sync-fast-cpu-dirty", address,
 						                                     requested_size);
 					}
 				}
 			}
 		}
+	}
+	if (g_draw_template_game_writes) [[unlikely]] {
+		g_draw_template_game_writes(0, 0);
 	}
 }
 
@@ -6448,6 +6477,18 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
 				}
 				DrawTemplateCommitResult tmpl_res {};
 				tmpl_res.looked_up = self.m_draw_template_looked_up;
+				// The game wrote to a buffer between the hit's question (VerifyTemplateBuffersPreSync) and the normal way's: that
+				// one bound a copy of the new bytes, elsewhere, and what it then brought to the card for another buffer of this
+				// draw makes the first one look kept again below. (That a hit keeps no written buffer was asked before.)
+				for (uint32_t s = 0; s < payload.stage_count && s < stages.size(); s++) {
+					for (uint32_t i = 0; i < payload.stages[s].buffer_count && i < stages[s]->buffers.size(); i++) {
+						const auto& bound = stages[s]->buffers[i];
+						if ((payload.stages[s].buffers[i].flags & 0x01u) == 0 && bound.buffer && bound.range != 0 &&
+						    !self.m_context.GetBufferCache().IsBufferHandle(stages[s]->buffer_sources[i].id, bound.buffer)) {
+							tmpl_res.looked_up[s] |= static_cast<uint16_t>(1u << i);
+						}
+					}
+				}
 				DrawTemplateBufStats     verify_buf_stats {};
 				self.CommitTemplateDescriptorBuffer(
 				    buffer, pipeline, payload,
