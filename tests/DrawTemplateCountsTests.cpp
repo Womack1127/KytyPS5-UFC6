@@ -100,6 +100,14 @@ void TestLine() {
 	Check(text.find(" | diff: pipe=1000 target=1001 state=1002 bias=1003 stencil=1004 mask=1005 push=1006 desc=1007 buf=1008 "
 	                "image=1009 write=1010 after=1011 | drawn=5590 given-up=9 of=5600 | tables=2 MiB=119.0 mt=-\n") != std::string::npos, "each difference by its name");
 	Check(Number(text, "verify-diff=") == sum, "verify-diff is the sum of the names");
+	// With what the first one of a kind was, without blanks.
+	DiffWhat first {};
+	first[DiffDesc]  = "descriptor-bytes-set0";
+	first[DiffAfter] = "marks of the dynamic state";
+	text = Line(window, all, 1.0 / 3000.0, 80, 10, 2, 124781824, {}, first);
+	Check(text.find(" push=1006 desc=1007(descriptor-bytes-set0) buf=1008 image=1009 write=1010 after=1011(marks-of-the-dynamic-state) | drawn=") != std::string::npos,
+	      "what the first difference of a kind was");
+	Check(Number(text, "verify-diff=") == sum, "verify-diff is the sum, with names behind it");
 	// Multi-thread rendering: the workers' hits and draws in this window. Quiet windows after that say so, too.
 	Check(Line({}, {}, 0.0, 0, 0, 1, 1048576, {5, 12, 34}).ends_with(" | tables=1 MiB=1.0 mt=worker-hits:5/12\n"),
 	      "worker draws");
@@ -310,6 +318,16 @@ void TestRest() {
 	Check(book.TakeDiffLine() == 0 && book.TakeDiffLine() == 0, "more than 128 lines");
 	// New parts of the key: seen in the last 4 frames, or not.
 	auto* const counts = book.Open(0, {});
+	// The first name of a kind stays, in every line, and each kind has its own.
+	const auto differ = [&](Diff diff, const char* what) {
+		book.NameDiff(diff, what);
+		counts->AddAt(Diffs, diff);
+	};
+	differ(DiffBuf, "pre-sync-kept-cpu-dirty");
+	differ(DiffBuf, "resolved-buf-range");
+	differ(DiffDesc, "descriptor hash");
+	Check(book.TakeLine({}).find(" | diff: desc=1(descriptor-hash) buf=2(pre-sync-kept-cpu-dirty) | ") != std::string::npos, "the first name of each kind");
+	Check(book.TakeLine({}).find(" | diff: desc=1(descriptor-hash) buf=2(pre-sync-kept-cpu-dirty) | ") != std::string::npos, "the names in the next line");
 	counts->NoteNoEntryParts({1, 2, 3, 4, 5, 6}, 10);
 	counts->NoteNoEntryParts({9, 2, 3, 4, 5, 6}, 11);
 	counts->NoteNoEntryParts({9, 2, 3, 4, 5, 6}, 15);

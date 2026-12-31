@@ -270,6 +270,7 @@ static int TtChecks(void)
         { H(" verify-diff=0/900 | diff: none") FIGHT3 D("0/75000") D("0/100000") G("1000"), 600, TC_FINE }, { H("") FIGHT3 D("0/75000") D("0/100000") G("1000"), 600, TC_FINE }, { H(" verify-diff=?") FIGHT3 D("0/75000") D("0/100000") G("1000"), 600, TC_FINE },
         { H(" verify-diff=2/900 | diff: hash=2") H(" verify-diff=0/900") FIGHT3 D("0/75000") D("0/100000") G("1000"), 600, TC_HEAPS }, { H(" verify-diff=1") D("4/7"), 5, TC_HEAPS }, { "descriptor-buffer verify-diff #1: x\n" D("0/7"), 5, TC_HEAPS },
 #undef H
+        { FIGHT3 "draw-template: hits=1/2 (5.0%) verify-diff=270/900000 | miss: | diff: desc=43(descriptor-bytes-set0) buf=227(pre-sync-kept-cpu-dirty) | drawn=1 given-up=0 of=1 | tables=3\n" G("1500"), 600, TC_DIFF },      /* with a name of each kind */
         { D("0/") G("1500"), 600, TC_LONG }, { D("/100000"), 600, TC_LONG }, { D("0"), 600, TC_LONG }, { D("?/?"), 600, TC_LONG }, { D("1/7"), 5, TC_DIFF },
         { "x\n" G("1500"), 120, TC_NOTHING }, { "x\n" G("100"), 120, TC_NOTHING }, { "descriptor-buffer: x verify-diff=0/200000\nx draw-template: verify-diff=0/2\n" G("1500"), 120, TC_ABSENT },
         { "x\n" G("1500"), 119, TC_MORE }, { "x\n" G("1500"), -1, TC_MORE }, { "x\n" G("99"), 900, TC_LONG }, { "x\n" G("?"), 900, TC_LONG }, { "descriptor-buffer: x\n", 900, TC_LONG }, { "", 900, TC_LONG } };      /* it never drew: nobody knows */
@@ -287,6 +288,7 @@ static int TtChecks(void)
         { D("0/0"), TH_UNKNOWN }, { E("tables=3 MiB=178.4 mt=-\n"), TH_UNKNOWN }, { "", TH_UNKNOWN }, { "gt-where: | drawn=1 given-up=1 of=900 |\n", TH_UNKNOWN },               /* an older engine's line, or none */
         { E("drawn=6\n"), TH_UNKNOWN }, { E("drawn=61230\n"), TH_UNKNOWN }, { E("drawn=61230 given-\n"), TH_UNKNOWN }, { E("drawn=61230 given-up=\n"), TH_UNKNOWN }, { E("drawn=6 given-up=4 of=61234\n"), TH_UNKNOWN },   /* cut */
         { E("drawn=61230 given-up=4 of=61234 |"), TH_UNKNOWN }, { E("drawn= given-up=4 of=61234" TAIL), TH_UNKNOWN }, { E("drawn=1 of=61234 given-up=4" TAIL), TH_UNKNOWN }, { E("drawn=x given-up=4 of=61234" TAIL), TH_UNKNOWN },
+        { E("diff: desc=43(descriptor-bytes-set0) buf=227(pre-sync-kept-cpu-dirty) | drawn=5 given-up=0 of=5" TAIL), TH_FINE }, { E("diff: buf=227(pre-sync-kept-cpu-dirty) | drawn=5 given-up=0 of=50" TAIL), TH_LEFT },
         { E("drawn=5 given-up=0 of=5" TAIL) D("0/0") E("drawn=6\n"), TH_FINE }, { E("drawn=5 given-up=0 of=50" TAIL) E("drawn=100 given-up=0 of=100" TAIL), TH_LEFT },               /* what one line says, no other takes back */
         { E("drawn=18000000000000000000 given-up=0 of=18000000000000000000" TAIL), TH_FINE } };
     for (int i = 0; i < (int)(sizeof HITS / sizeof HITS[0]); i++) {
@@ -380,6 +382,8 @@ static int TtNone(void)
 }
 
 /* What the reports have of it. */
+/* a name of each kind of difference, and the longest of its kind */
+#define NAMES "diff: pipe=1(pipeline) target=2(rt-depth-attachment) state=3(dynamic-state-is-not-there) bias=4(depth-bias) stencil=5(stencil-front) mask=6(color-write) push=7(upload-content) desc=43(descriptor-bytes-set0) buf=227(pre-sync-kept-cpu-dirty) image=8(image-layout-asked-for) write=9(write-stages) after=10(marks-of-the-dynamic-state)"
 static int TtReports(const wchar_t *run)
 {
     static char lg[24000], plain[MTEXT], text[MTEXT], line[1200]; static Measure m; AutoReport r; SweepNames none = { 0 }; Buf log = { 0 }, body = { 0 }; int k, n, bad = 0; char f0[600];
@@ -423,12 +427,12 @@ static int TtReports(const wchar_t *run)
         for (int i = 0; i < 3; i++) {
             k += SelfTestWindow(lg + k, i == 1 ? 1890 : 1600, 89, "15.3", 15);
             if (!with) continue;
-            sprintf(line, "0/%d | diff: none | drawn=61200 given-up=31 of=61234 | tables=3", 1000 + i); k += sprintf(lg + k, TT_LINE "\r\n", line); k += sprintf(lg + k, "%s x=%d\r\n", TT_HEAPS, 2 * i); k += sprintf(lg + k, "%s x=%d\r\n%s", TT_HEAPS, 2 * i + 1, i == 2 ? "draw-template: hits=1/2 (5" : "");
+            sprintf(line, "0/%d | " NAMES " | drawn=61200 given-up=31 of=61234 | tables=3", 1000 + i); k += sprintf(lg + k, TT_LINE "\r\n", line); k += sprintf(lg + k, "%s x=%d\r\n", TT_HEAPS, 2 * i); k += sprintf(lg + k, "%s x=%d\r\n%s", TT_HEAPS, 2 * i + 1, i == 2 ? "draw-template: hits=1/2 (5" : "");
         }
         n = MeasureFind(lg, (size_t)k, &m); MeasureText(&m, NML, 1, with ? text : plain);
         if (n != (with ? 10 : 6) || m.none) bad = 9278;
     }
-    sprintf(line, "0/%d | diff: none | drawn=61200 given-up=31 of=61234 | tables=3", 1002); k = sprintf(lg + 12000, TT_LINE "\n%s x=3\n%s x=4\n%s x=5", line, TT_HEAPS, TT_HEAPS, TT_HEAPS);   /* the last three, one behind the other */
+    sprintf(line, "0/%d | " NAMES " | drawn=61200 given-up=31 of=61234 | tables=3", 1002); k = sprintf(lg + 12000, TT_LINE "\n%s x=3\n%s x=4\n%s x=5", line, TT_HEAPS, TT_HEAPS, TT_HEAPS);   /* the last three, one behind the other */
     n = (int)strlen(plain); if (strncmp(text, plain, (size_t)n) || text[n] != '\n' || strcmp(text + n + 1, lg + 12000)) bad = 9278;
     k = sprintf(lg, "%s\n%s\r\n%s\r\n", TT_BYE, TT_OFF, TT_HEAPS); BufAdd(&log, lg, (size_t)k);      /* also what it says when it stays off */
     lstrcpynW(j->tries, L"try=check | try-n=1 | try-mt=0 | try-locked=desc:absent", 160);

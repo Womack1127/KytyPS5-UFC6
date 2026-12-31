@@ -893,7 +893,23 @@ void CheckDrawTemplate(VulkanHarness &vulkan) {
     Require(name, "entries", LineNumber(last, " entries=") == DrawTemplateTestAccess::Entries(executor), last);
     Require(name, "checked", LineNumber(last, "verify-diff=" + std::to_string(LineNumber(last, "verify-diff=")) + "/") == hits,
             last + " hits: " + std::to_string(hits));
-    (void)log.End();
+    // The line says of each kind what its first difference was, as the line of that one did.
+    std::map<std::string, std::string> firsts;
+    for (const auto &text : log.End()) {
+      const auto kind = text.find(": "), what = text.find(": ", kind + 2), end = text.find(" (tmpl=");
+      if (text.starts_with("draw-template verify-diff #") && what != text.npos && end != text.npos) {
+        auto name_of_it = text.substr(what + 2, end - what - 2);
+        std::ranges::replace(name_of_it, ' ', '-');
+        firsts.try_emplace(text.substr(kind + 2, what - kind - 2), name_of_it);
+      }
+    }
+    Require(name, "kinds", firsts.size() == DiffCount, std::to_string(firsts.size()) + " kinds of differences");
+    for (const auto &[kind, what] : firsts) {
+      const auto field = " " + kind + "=";
+      const auto part = last.substr(last.find(" | diff:"));
+      Require(name, "name of a difference", part.find(field + std::to_string(LineNumber(part, field)) + "(" + what + ")") != std::string::npos,
+              kind + ": " + what + " is not in " + last);
+    }
     std::printf("%s", last.c_str());
   }
   // The scene is gone, and its table with it. What it counted is not.

@@ -3120,6 +3120,7 @@ void RenderExecutor::DrawTemplateCountsCloser::operator()(TemplateCounts::Thread
 // KYTY_VERIFY_DRAW_TEMPLATE=1: the template (`a`) and the normal way (`b`) differ. True when it printed a line of its own.
 static bool NoteTemplateDiff(TemplateCounts::Thread& counts, TemplateCounts::Diff diff, const char* what, uint64_t a,
                              uint64_t b) {
+	TemplateCounts::TheBook().NameDiff(diff, what);
 	counts.AddAt(TemplateCounts::Diffs, diff);
 	const uint32_t number = TemplateCounts::TheBook().TakeDiffLine();
 	if (number == 0) {
