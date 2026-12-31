@@ -2671,8 +2671,8 @@ void LaunchExitReason(unsigned long code, wchar_t *out, int cap)
         _snwprintf(out, cap, Tr(L"Windows could not load one of the game's files, so it never started. An antivirus may have removed or "
                    L"blocked one (version.dll, winmm.dll). Extract the zip again into a new folder and allow that folder in your antivirus."));
     else if (code == 0xCFFFFFFFul)
-        _snwprintf(out, cap, Tr(L"The game's window stopped answering, so it was closed. The first start after an update can take longer, since the shaders are "
-                   L"rebuilt. Give it more time before you close it."));
+        _snwprintf(out, cap, Tr(L"The game's window stopped answering, so it was closed. If this was the first start after an update, wait longer "
+                   L"next time: the shaders are rebuilt then."));
     out[cap - 1] = 0;
 }
 
@@ -5048,7 +5048,7 @@ int LaunchSelfTest(void)
             LaunchExitReason(0xC0000139ul, w, 240); if (!wcsstr(w, L"never started")) return 9102;
             LaunchExitReason(0xC0000005ul, w, 240); if (w[0]) return 9102;                    /* a plain crash says nothing here */
             LaunchExitReason(1, w, 240); if (w[0]) return 9102;
-            LaunchExitReason(0xCFFFFFFFul, w, 240); if (!wcsstr(w, L"stopped answering") || !wcsstr(w, L"more time") || wcslen(w) > 238) return 9316;      /* its window did not answer */
+            LaunchExitReason(0xCFFFFFFFul, w, 240); if (!wcsstr(w, L"stopped answering") || !wcsstr(w, L"If this was the first start after an update, wait longer") || wcslen(w) > 238) return 9316;      /* its window did not answer */
             static const unsigned long NOTHUNG[] = { 0xCFFFFFFEul, 0xD0000000ul, 0xFFFFFFFFul, 0x0FFFFFFFul };
             for (int i = 0; i < 4; i++) { LaunchExitReason(NOTHUNG[i], w, 240); if (w[0]) return 9316; }
             {   static const struct { const char *log; const wchar_t *want; } DIED[] = {
