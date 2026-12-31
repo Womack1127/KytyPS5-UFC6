@@ -554,6 +554,7 @@ void TestClimb() {
 		Check(FileSystem::GetRealFilename("/download0/sub/../Mine2.bin") == f.data / "Mine2.bin", "letters stay as they are");
 		Check(GuestIsFolder("/download0/sub/..") && GuestIsFolder("/download0/sub/../") && GuestIsFolder("/download0/sub/../sub/"), "folders");
 		Check(ReadGuest("/download0/sub/../mine.bin/") == ReadGuest("/download0/mine.bin/"), "a '/' behind a file's name is kept");
+		Check(FileSystem::GetRealFilename("/download0/none/../sub/") == f.data / "sub/", "and one behind a folder's");
 		int fd = FileSystem::KernelOpen("/savedata0/x/../new.bin", WriteOnly | Creat, 0777);
 		Check(fd >= 3 && Close(fd) == OK && fs::exists(f.root / "save/new.bin") && !fs::exists(f.root / "save/x"), "a new file");
 		fd = FileSystem::KernelOpen("/savedata0/..a..b..", WriteOnly | Creat, 0777);
