@@ -2677,7 +2677,7 @@ void RenderExecutor::DrawMemoRecord(std::span<PreparedBindings* const> stages,
 	static uint64_t swept = 0;
 	if (g_draw_memo_frame >= swept + 64 || m_draw_memo.size() >= 32768) {
 		swept            = g_draw_memo_frame;
-		const auto frame = g_draw_memo_frame;
+		const uint64_t frame = g_draw_memo_frame;
 		std::erase_if(m_draw_memo, [&](const auto& item) { return item.second->frame + 16 < frame; });
 		if (m_draw_memo.size() >= 32768) {
 			stats.evicted += m_draw_memo.size();
