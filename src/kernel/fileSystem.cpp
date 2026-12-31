@@ -37,6 +37,7 @@
 #include <chrono>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <random>
 #include <system_error>
 #include <thread>
@@ -73,7 +74,11 @@ public:
 		std::shared_ptr<const ModsFolder>      mods;
 	};
 
-	MountPoints() { EXIT_NOT_IMPLEMENTED(!Common::Thread::IsMainThread()); }
+	MountPoints() {
+		EXIT_NOT_IMPLEMENTED(!Common::Thread::IsMainThread());
+		const char* climb = KYTY_GETENV("KYTY_PATH_CLIMB");
+		m_climb           = climb != nullptr && std::strcmp(climb, "1") == 0;
+	}
 	virtual ~MountPoints() = default;
 
 	KYTY_CLASS_NO_COPY(MountPoints);
@@ -87,12 +92,15 @@ public:
 	[[nodiscard]] std::filesystem::path ResolvePath(const std::string& mounted_name) {
 		return Resolve(mounted_name).path;
 	}
+	// KYTY_PATH_CLIMB=1: "/download0/../x" is what stands beside that folder on this PC, as it was before.
+	[[nodiscard]] bool ClimbAllowed() const { return m_climb; }
 	// Whether a place on this PC is in a folder that the game cannot change.
 	[[nodiscard]] bool IsFixed(const std::filesystem::path& path);
 
 private:
 	std::vector<MountPair> m_mount_pairs;
 	Common::Mutex          m_mutex;
+	bool                   m_climb = false;
 };
 
 struct File {
@@ -817,6 +825,50 @@ static bool HasWindowsForbiddenFilenameCharacter(const std::string& relative_pat
 }
 #endif
 
+// Takes the ".." out of a path below a mount point: "a/../b" is "b". Nothing when it goes up and out of the mount point,
+// where any file of the player could be read and overwritten. Without a ".." the path stays as it is, letter for letter.
+static std::optional<std::string> InsideMount(const std::string& name) {
+	if (name.find("..") == std::string::npos) {
+		return name;
+	}
+	std::vector<std::string> parts;
+	bool                     up = false;
+	for (auto& part: Common::Split(name, "/")) {
+		if (part == "..") {
+			if (parts.empty()) {
+				return std::nullopt;
+			}
+			parts.pop_back();
+			up = true;
+		} else if (part.find("..") != std::string::npos && part.find_first_not_of(". ") == std::string::npos) {
+			return std::nullopt; // ".. " and "...": Windows takes dots and spaces off the end of some names
+		} else if (part != ".") {
+			parts.push_back(std::move(part));
+		}
+	}
+	if (!up) {
+		return name;
+	}
+	std::string inside;
+	for (const auto& part: parts) {
+		inside += (inside.empty() ? "" : "/") + part;
+	}
+	return !inside.empty() && name.ends_with('/') ? inside + '/' : inside;
+}
+
+// Paths of the game that were refused because they leave their mount point.
+static std::atomic<uint32_t> g_refused_paths {0};
+
+static void NoteRefusedPath(const std::string& mounted_name) {
+	constexpr uint32_t Lines = 8;
+	const auto         count = g_refused_paths.fetch_add(1, std::memory_order_relaxed) + 1;
+	if (count <= Lines) {
+		std::printf("file-path: refused, it goes out of its folder: %s%s\n", LogName(mounted_name).c_str(),
+		            count == Lines ? " (more of these are only counted)" : "");
+		std::fflush(stdout);
+	}
+}
+
 ResolvedPath MountPoints::Resolve(const std::string& mounted_name, bool for_code) {
 	Common::LockGuard lock(m_mutex);
 
@@ -830,6 +882,16 @@ ResolvedPath MountPoints::Resolve(const std::string& mounted_name, bool for_code
 		auto rel_path = Common::RemoveFirst(Common::FixFilenameSlash(mounted_name), p.point.size());
 		while (rel_path.starts_with('/')) {
 			rel_path = Common::RemoveFirst(rel_path, 1);
+		}
+
+		if (!m_climb) {
+			auto       inside = InsideMount(rel_path);
+			const bool drive  = inside && Common::PathFromUtf8(*inside).has_root_path(); // "C:/x" would replace the folder
+			if (!inside || drive) {
+				NoteRefusedPath(mounted_name);
+				return {};
+			}
+			rel_path = std::move(*inside);
 		}
 
 		ResolvedPath resolved;
@@ -906,8 +968,8 @@ bool MountPoints::IsFixed(const std::filesystem::path& path) {
 static std::atomic<uint32_t> g_refused_writes {0};
 
 // For every call that would change something: whether the game may not. The game's own folder is read-only as on the
-// console, and so are the files of the mods folder. A path that climbs out of another mount point ("/download0/../..")
-// must not get there either. Only for calls of the game: the engine's own files are written without this.
+// console, and so are the files of the mods folder. With KYTY_PATH_CLIMB=1 a path can climb out of another mount point
+// ("/download0/../.."): it must not get there either. Only for calls of the game: the engine's own files are written without this.
 static bool IsRefused(const ResolvedPath& resolved) {
 	return resolved.fixed || (!resolved.path.empty() && !FolderKey(resolved.name) && g_mount_points->IsFixed(resolved.path));
 }
@@ -936,6 +998,7 @@ void Initialize() {
 	g_mount_points = new MountPoints;
 	g_files        = new FileDescriptors;
 	g_refused_writes.store(0, std::memory_order_relaxed);
+	g_refused_paths.store(0, std::memory_order_relaxed);
 }
 
 void EmergencyShutdown() {
@@ -970,6 +1033,10 @@ void MountGameFolder(const std::filesystem::path& folder) {
 		std::printf("game-folder: the game may change it (KYTY_GAME_READONLY=0)\n");
 	}
 
+	if (g_mount_points->ClimbAllowed()) {
+		std::printf("file-path: a path of the game may go out of its folder (KYTY_PATH_CLIMB=1)\n");
+	}
+
 	const char* const set  = KYTY_GETENV("KYTY_MODS_DIR");
 	const bool        own  = set != nullptr && set[0] != '\0';
 	const char* const code = KYTY_GETENV("KYTY_MODS_CODE");
@@ -1002,6 +1069,10 @@ void MountGameFolder(const std::filesystem::path& folder) {
 void PrintGameFolderSummary() {
 	const auto mods    = g_mount_points != nullptr ? g_mount_points->Resolve("/app0").mods : nullptr;
 	const auto refused = g_refused_writes.load(std::memory_order_relaxed);
+	if (const auto paths = g_refused_paths.load(std::memory_order_relaxed); paths != 0) {
+		std::printf("file-path: %u paths of the game were refused, they go out of their folder\n", paths);
+		std::fflush(stdout);
+	}
 	if (mods == nullptr && refused == 0) {
 		return;
 	}

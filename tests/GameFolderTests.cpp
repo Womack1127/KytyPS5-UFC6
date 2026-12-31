@@ -209,7 +209,7 @@ struct Fixture {
 	fs::path root, game, mods, data;
 	bool     default_place = false; // "mods" where the engine runs, no KYTY_MODS_DIR
 
-	explicit Fixture(const char* name) {
+	explicit Fixture(const char* name, const char* climb = "") {
 		g_case = name;
 		static int number = 0;
 		root = fs::canonical(fs::temp_directory_path()) /
@@ -227,6 +227,7 @@ struct Fixture {
 		fs::create_directories(data);
 		SetSwitch("KYTY_GAME_READONLY", "");
 		SetSwitch("KYTY_MODS", "");
+		SetSwitch("KYTY_PATH_CLIMB", climb);
 		SetSwitch("KYTY_MODS_CODE", "");
 		SetSwitch("KYTY_MODS_DIR", fs::exists(mods) ? Common::PathToString(mods) : "");
 		FileSystem::Initialize();
@@ -253,8 +254,9 @@ int Close(int fd) {
 	return fd >= 0 ? FileSystem::KernelClose(fd) : fd;
 }
 
-void TestReadOnly() {
-	Fixture    f("read-only");
+void ReadOnlyCase(bool climb) {
+	Fixture    f(climb ? "read-only, KYTY_PATH_CLIMB=1" : "read-only", climb ? "1" : "");
+	const int  climbed = climb ? KERNEL_ERROR_EROFS : KERNEL_ERROR_ENOENT; // a path out of its mount point is not even found
 	const auto before = Snapshot(f.game);
 	f.Mount();
 	WriteHost(f.data / "mine.bin", "mine");
@@ -285,12 +287,13 @@ void TestReadOnly() {
 		// Other spellings of the same places, also from the game's other folders.
 		for (const char* path: {"/app0//assets/a.bin", "/app0/./assets/a.bin", "\\app0\\assets\\a.bin", "/app0/assets/../assets/a.bin",
 		                        "/app0/../game/assets/a.bin", "/download0/../game/assets/a.bin"}) {
-			Check(FileSystem::KernelOpen(path, WriteOnly | Creat | Trunc, 0777) == KERNEL_ERROR_EROFS, Name("no write to", path));
-			Check(FileSystem::KernelUnlink(path) == KERNEL_ERROR_EROFS, Name("no unlink of", path));
+			const int want = Count(path, "../game") != 0 ? climbed : KERNEL_ERROR_EROFS;
+			Check(FileSystem::KernelOpen(path, WriteOnly | Creat | Trunc, 0777) == want, Name("no write to", path));
+			Check(FileSystem::KernelUnlink(path) == want, Name("no unlink of", path));
 		}
-		Check(FileSystem::KernelMkdir("/download0/../game/new", 0777) == KERNEL_ERROR_EROFS, "no mkdir from /download0");
-		Check(FileSystem::KernelRmdir("/download0/../game/empty") == KERNEL_ERROR_EROFS, "no rmdir from /download0");
-		Check(FileSystem::KernelRename("/download0/mine.bin", "/download0/../game/mine.bin") == KERNEL_ERROR_EROFS,
+		Check(FileSystem::KernelMkdir("/download0/../game/new", 0777) == climbed, "no mkdir from /download0");
+		Check(FileSystem::KernelRmdir("/download0/../game/empty") == climbed, "no rmdir from /download0");
+		Check(FileSystem::KernelRename("/download0/mine.bin", "/download0/../game/mine.bin") == climbed,
 		      "no rename from /download0");
 	});
 	Check(Snapshot(f.game) == before, "the game folder is as it was");
@@ -301,6 +304,11 @@ void TestReadOnly() {
 	Check(Count(log, "assets/a.bin") >= 1, "the log names the file");
 	Check(Count(log, Common::PathToGenericString(f.root)) == 0 && Count(log, Common::PathToString(f.root)) == 0,
 	      "the log has no folder of this PC");
+}
+
+void TestReadOnly() {
+	ReadOnlyCase(false);
+	ReadOnlyCase(true);
 }
 
 void TestReadOnlyStillReads() {
@@ -480,6 +488,91 @@ void TestLimits() {
 	Check(Sorted(List("/app0/assets")) == "a.bin b.bin deep/ new.bin", "one name in the folder: " + Sorted(List("/app0/assets")));
 }
 
+// A path that goes up and out of the place it is mounted at finds nothing, whatever the call.
+void TestClimb() {
+	Fixture f("paths out of their mount point");
+	WriteHost(f.root / "outside/save.txt", "somebody's own file");
+	WriteHost(f.data / "mine.bin", "mine");
+	WriteHost(f.data / "sub/deep.bin", "deep");
+	fs::create_directories(f.root / "save");
+	FileSystem::Mount(f.root / "save", "/savedata0");
+	f.Mount();
+	const auto        outside = Snapshot(f.root / "outside");
+	const std::string none    = "error " + std::to_string(KERNEL_ERROR_ENOENT);
+	uint32_t          ids[1] {};
+	uint64_t          sizes[1] {};
+	Loader::SymbolDatabase symbols;
+	Libs::LibKernelApr::InitLibKernel_1_Apr(&symbols);
+	const auto* apr = symbols.FindByNid("w5fcCG+t31g", Loader::SymbolType::Func);
+	using Resolve   = int(KYTY_SYSV_ABI*)(const char*, const char* const*, uint32_t, uint32_t*, uint64_t*, uint32_t*);
+
+	const auto log = Printed(f.root, [&] {
+		for (const std::string point: {"/app0", "/hostapp", "/download0", "/savedata0"}) {
+			for (const char* up: {"/../", "/./../", "//..//", "\\..\\", "/sub/../../", "/sub/deeper/../../../", "/../data/../"}) {
+				const auto file = point + up + "outside/save.txt", fresh = point + up + "outside/new.txt", dir = point + up + "outside";
+				Check(ReadGuest(file) == none, Name("no read of", file));
+				Check(GuestSize(file) == KERNEL_ERROR_ENOENT && FileSystem::KernelCheckReachability(file.c_str()) == KERNEL_ERROR_ENOENT &&
+				          FileSystem::GetRealFilename(file).empty() && FileSystem::GetRealCodeFilename(file).empty(),
+				      Name("it is not there:", file));
+				Check(FileSystem::KernelOpen(dir.c_str(), Directory, 0) == KERNEL_ERROR_ENOENT, Name("no listing of", dir));
+				for (const int flags: {WriteOnly, ReadWrite | Creat, WriteOnly | Creat | Trunc}) {
+					Check(FileSystem::KernelOpen(file.c_str(), flags, 0777) == KERNEL_ERROR_ENOENT &&
+					          FileSystem::KernelOpen(fresh.c_str(), flags, 0777) == KERNEL_ERROR_ENOENT,
+					      Name("no write to", file));
+				}
+				Check(FileSystem::KernelUnlink(file.c_str()) == KERNEL_ERROR_ENOENT && FileSystem::KernelRmdir(dir.c_str()) == KERNEL_ERROR_ENOENT &&
+				          FileSystem::KernelMkdir((dir + "/new").c_str(), 0777) == KERNEL_ERROR_ENOENT &&
+				          FileSystem::KernelRename("/download0/mine.bin", fresh.c_str()) == KERNEL_ERROR_ENOENT &&
+				          FileSystem::KernelRename(file.c_str(), "/download0/got.txt") == KERNEL_ERROR_ENOENT,
+				      Name("nothing is made, moved or removed at", dir));
+				const char* const paths[] = {file.c_str()};
+				uint32_t          index   = 0;
+				Check(reinterpret_cast<Resolve>(apr->vaddr)("", paths, 1, ids, sizes, &index) != OK, Name("no streaming of", file));
+			}
+			// Windows takes dots and spaces off the end of some names.
+			for (const char* up: {"/.. /", "/.../", "/.. ", "/sub/.. /.. /"}) {
+				Check(FileSystem::GetRealFilename(point + up).empty(), Name("not a name:", point + up));
+			}
+		}
+#ifdef _WIN32
+		const auto whole = Common::PathToGenericString(f.root / "outside/save.txt");
+		Check(ReadGuest("/download0/" + whole) == none && FileSystem::KernelOpen(("/download0/" + whole).c_str(), WriteOnly | Trunc, 0) < 0 &&
+		          FileSystem::GetRealFilename("/download0/" + whole).empty() && FileSystem::GetRealFilename("/download0/C:x").empty(),
+		      "a drive in the path");
+#endif
+	});
+	Check(Snapshot(f.root / "outside") == outside && ReadHost(f.data / "mine.bin") == "mine", "the files outside are as they were");
+	Check(Count(log, "file-path: ") == 8 && Count(log, "\n") == 8, "the first few are in the log:\n" + log);
+	Check(Count(Printed(f.root, [] { FileSystem::PrintGameFolderSummary(); }), "\n") == 1, "and all are counted at the end");
+
+	// Up and still inside is the same as without it, and so is a name that only has dots in it.
+	const auto quiet = Printed(f.root, [&] {
+		for (const char* path: {"/download0/sub/../mine.bin", "/download0/none/../mine.bin", "/download0/./sub/./../mine.bin",
+		                        "/download0/sub/deep.bin/../../mine.bin", "\\download0\\sub\\..\\mine.bin"}) {
+			Check(ReadGuest(path) == "mine", Name("inside:", path));
+		}
+		Check(FileSystem::GetRealFilename("/download0/sub/../Mine2.bin") == f.data / "Mine2.bin", "letters stay as they are");
+		Check(GuestIsFolder("/download0/sub/..") && GuestIsFolder("/download0/sub/../") && GuestIsFolder("/download0/sub/../sub/"), "folders");
+		Check(ReadGuest("/download0/sub/../mine.bin/") == ReadGuest("/download0/mine.bin/"), "a '/' behind a file's name is kept");
+		int fd = FileSystem::KernelOpen("/savedata0/x/../new.bin", WriteOnly | Creat, 0777);
+		Check(fd >= 3 && Close(fd) == OK && fs::exists(f.root / "save/new.bin") && !fs::exists(f.root / "save/x"), "a new file");
+		fd = FileSystem::KernelOpen("/savedata0/..a..b..", WriteOnly | Creat, 0777);
+		Check(fd >= 3 && Close(fd) == OK, "a name with dots");
+	});
+	Check(quiet.empty(), "none of it is in the log: " + quiet);
+}
+
+void TestClimbOn() {
+	Fixture f("KYTY_PATH_CLIMB=1", "1");
+	WriteHost(f.root / "outside/save.txt", "outside");
+	fs::create_directories(f.data / "sub");
+	Check(Count(f.Mount(), "KYTY_PATH_CLIMB=1") == 1, "the log says it");
+	Check(ReadGuest("/download0/../outside/save.txt") == "outside" && ReadGuest("/app0/../outside/save.txt") == "outside", "reads as before");
+	Check(FileSystem::GetRealFilename("/download0/sub/../x") == f.data / "sub/../x", "the path is not touched");
+	const int fd = FileSystem::KernelOpen("/download0/../outside/new.txt", WriteOnly | Creat, 0777);
+	Check(fd >= 3 && Close(fd) == OK && fs::exists(f.root / "outside/new.txt"), "writes as before");
+}
+
 // Only when asked for by name: how long the start takes with many files in one folder, and with many folders.
 void Timing() {
 	for (const int count: {1000, 10000, 30000}) {
@@ -564,8 +657,8 @@ void TestOverlay() {
 			          FileSystem::KernelRename("/app0/assets/new.bin", "/download0/x") == KERNEL_ERROR_EROFS &&
 			          FileSystem::KernelRename("/app0/assets/b.bin", "/app0/assets/a.bin") == KERNEL_ERROR_EROFS &&
 			          FileSystem::KernelRmdir("/app0/extra/more") == KERNEL_ERROR_EROFS &&
-			          FileSystem::KernelUnlink("/download0/../mods/assets/a.bin") == KERNEL_ERROR_EROFS &&
-			          FileSystem::KernelUnlink("/app0/../mods/assets/a.bin") == KERNEL_ERROR_EROFS,
+			          FileSystem::KernelUnlink("/download0/../mods/assets/a.bin") == KERNEL_ERROR_ENOENT &&
+			          FileSystem::KernelUnlink("/app0/../mods/assets/a.bin") == KERNEL_ERROR_ENOENT,
 			      "a mod's file is not moved or removed");
 		});
 	}
@@ -686,7 +779,8 @@ void TestNothingChanges() {
 	fs::create_directories(f.mods / "assets/deep");
 	Check(f.Mount().empty(), "with an empty mods folder the log is as before");
 	Check(Everything() == before, "with an empty mods folder everything is as before");
-	Check(Printed(f.root, [] { FileSystem::PrintGameFolderSummary(); }).empty(), "nothing at the end either");
+	const auto end = Printed(f.root, [] { FileSystem::PrintGameFolderSummary(); });
+	Check(Count(end, "game-folder") == 0 && Count(end, "mod") == 0, "nothing at the end either: " + end);
 	WriteHost(f.root / "file", "not a folder");
 	for (const auto& path: {f.root / "file", f.root / "nowhere"}) {
 		SetSwitch("KYTY_MODS_DIR", Common::PathToString(path));
@@ -790,7 +884,7 @@ void TestArchive() {
 		          FileSystem::KernelOpen("/app0/x", WriteOnly | Creat, 0) == KERNEL_ERROR_EROFS &&
 		          FileSystem::KernelUnlink("/app0/eboot.bin") == KERNEL_ERROR_EROFS &&
 		          FileSystem::KernelUnlink("/app0/assets/subdir/data.bin") == KERNEL_ERROR_EROFS &&
-		          FileSystem::KernelUnlink("/download0/../game.zar") == KERNEL_ERROR_EROFS,
+		          FileSystem::KernelUnlink("/download0/../game.zar") == KERNEL_ERROR_ENOENT,
 		      "nothing is changed");
 	});
 	Check(fs::exists(archive), "the .zar is still there");
@@ -949,7 +1043,8 @@ int main(int argc, char** argv) {
 	    {"read-only", TestReadOnly},    {"reading", TestReadOnlyStillReads}, {"own-writes", TestOwnWrites}, {"read-only-off", TestReadOnlyOff},
 	    {"no-mods", TestNothingChanges}, {"overlay", TestOverlay},           {"escapes", TestEscapes},      {"conflicts", TestConflicts},
 	    {"place", TestDefaultPlace},     {"log", TestLog},                   {"archive", TestArchive},      {"streaming", TestStreaming},
-	    {"threads", TestThreads},        {"code", TestCode},                 {"limits", TestLimits}};
+	    {"threads", TestThreads},        {"code", TestCode},                 {"limits", TestLimits},
+	    {"climb", TestClimb},            {"climb-on", TestClimbOn}};
 	if (argc == 2 && std::string_view(argv[1]) == "timing") {
 		Timing();
 		std::_Exit(0);

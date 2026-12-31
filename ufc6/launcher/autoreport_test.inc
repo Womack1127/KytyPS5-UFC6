@@ -241,6 +241,8 @@ static int AtSweep(void)
         { "mods: left out: assets/JohnSmith.dll: a link out of the mods folder is not followed", "mods: left out: <...>" },
         { "mods: left out: Dave.Petersen-photo.sys: program code is not used from a mod", "mods: left out: <...>" },
         { "game-folder: read-only for the game, refused to create 0171555123.bin", "game-folder: read-only for the game, refused to <...>" },
+        { "file-path: refused, it goes out of its folder: /download0/../JohnSmith.dll", "file-path: refused, it goes out of its folder: <...>" },
+        { "file-path: 12 paths of the game were refused, they go out of their folder", "file-path: 12 paths of the game were refused, they go out of their folder" },
         { "mods: 4 files from the mods folder: 2 in place of the game's own, 2 new to the game", "mods: 4 files from the mods folder: 2 in place of the game's own, 2 new to the game" },
         { "game-folder: the game used 2 of 26 mod files (looked for 3 times), 1 writes refused", "game-folder: the game used 2 of 26 mod files (looked for 3 times), 1 writes refused" },
         { "pad: gamepad 1 (Max's pad) is player 1", "pad: gamepad 1 (<...>) is player 1" } };
