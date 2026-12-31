@@ -54,6 +54,10 @@ class Lines(unittest.TestCase):
             self.assertEqual(len(pc["frames"]), 0, text)
             self.assertGreater(pc["broken"], 0, text)
 
+    def test_a_number_that_the_report_took_out(self):
+        pc = f.read(REAL.replace("scene-a200000-", "scene-<...>-"))
+        self.assertEqual((len(pc["frames"]), pc["broken"]), (1, 0))
+
     def test_as_players_paste(self):
         pc = f.read("\n".join("> `" + line + "`" for line in REAL.splitlines()))
         self.assertEqual((len(pc["frames"]), pc["broken"]), (1, 0))

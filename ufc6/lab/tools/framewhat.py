@@ -25,7 +25,7 @@ KINDS = ("shadow", "depth", "scene", "screen", "flat", "ui", "none")
 HEAD = ("draws", "steps", "passes", "indices", "instanced", "vertex", "pipes", "targets")
 TWO = ("draws", "steps", "instanced")
 SIZE = r"\d+x\d+(?:x\d)?(?::\d+x\d+)?"
-HASH = r"[0-9a-f]{7}"
+HASH = r"(?:[0-9a-f]{7}|<\.\.\.>)"  # <...>: the report took it for a word (1 of 900 numbers has no digit in it).
 NUMBER = r"(\d+k?)"  # 10k: rounded to thousands.
 # The first half of a shader's number: what the notes say it is.
 KNOWN = {k[:7]: v for k, v in {"52b4cf2e": "crowd", "7ea71c7b": "crowd", "2ecbace3": "crowd, with motion", "4786e2d1": "crowd", "806d8cdf": "crowd", "0aabe032": "motion vectors",
