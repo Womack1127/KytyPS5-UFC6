@@ -42,7 +42,7 @@ static std::wstring QuoteArgument(std::wstring_view argument) {
 int LoadExec(const char* path, const char* const argv[]) {
 	using namespace Libs::SystemService;
 	if (path == nullptr || !std::string_view(path).starts_with("/app0/") ||
-	    !Common::File::IsFileExisting(Libs::LibKernel::FileSystem::GetRealFilename(path))) {
+	    !Common::File::IsFileExisting(Libs::LibKernel::FileSystem::GetRealCodeFilename(path))) {
 		return SYSTEM_SERVICE_ERROR_PARAMETER;
 	}
 #if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS || defined(__linux__)

@@ -745,6 +745,17 @@ add_kyty_full_emulator_test(kernel_file_system_tests
 	"${KYTY_TESTS_DIR}/KernelFileSystemTests.cpp")
 target_link_libraries(kernel_file_system_tests ZArchive::zarchive)
 
+add_executable(game_folder_tests EXCLUDE_FROM_ALL
+	"${KYTY_TESTS_DIR}/GameFolderTests.cpp"
+	"${KYTY_SOURCE_DIR}/kernel/fileSystem.cpp"
+	"${KYTY_SOURCE_DIR}/kernel/modsFolder.cpp"
+	"${KYTY_SOURCE_DIR}/libs/libAmpr.cpp"
+	"${KYTY_SOURCE_DIR}/loader/symbolDatabase.cpp"
+	"${KYTY_SOURCE_DIR}/loader/timer.cpp"
+)
+target_link_libraries(game_folder_tests common fmt::fmt ZArchive::zarchive)
+target_include_directories(game_folder_tests PRIVATE ${inc_headers})
+
 add_executable(sync_on_address_tests EXCLUDE_FROM_ALL
 	"${KYTY_TESTS_DIR}/SyncOnAddressTests.cpp"
 	"${KYTY_SOURCE_DIR}/kernel/syncOnAddress.cpp"
@@ -1038,6 +1049,8 @@ if(BUILD_TESTING)
 	add_test(NAME resource_tracking COMMAND $<TARGET_FILE:resource_tracking_tests>)
 	add_test(NAME event_queue_lifetime COMMAND $<TARGET_FILE:event_queue_lifetime_tests>)
 	add_test(NAME kernel_file_system COMMAND $<TARGET_FILE:kernel_file_system_tests>)
+	add_test(NAME game_folder COMMAND $<TARGET_FILE:game_folder_tests>)
+	set_tests_properties(game_folder PROPERTIES ENVIRONMENT "KYTY_TEST_SOURCE=${KYTY_SOURCE_DIR}")
 	add_test(NAME sync_on_address COMMAND $<TARGET_FILE:sync_on_address_tests>)
 	add_test(NAME kernel_wait COMMAND $<TARGET_FILE:kernel_wait_tests>)
 	add_test(NAME game_patch COMMAND $<TARGET_FILE:game_patch_tests>)
@@ -1189,6 +1202,7 @@ if(BUILD_TESTING)
 		resource_tracking_tests
 		event_queue_lifetime_tests
 		kernel_file_system_tests
+		game_folder_tests
 		kernel_wait_tests
 		game_patch_tests
 		fork_worker_tests

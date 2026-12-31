@@ -624,7 +624,7 @@ void Run(const std::filesystem::path& dir, uint32_t max_frames, uint32_t warmup_
 					                               std::string("/app0/") + mod + ".prx",
 					                               std::string("/app0/sce_module/") + mod,
 					                               std::string("/app0/sce_module/") + mod + ".prx"}) {
-						const auto real = LibKernel::FileSystem::GetRealFilename(cand);
+						const auto real = LibKernel::FileSystem::GetRealCodeFilename(cand);
 						if (!real.empty() && Common::File::IsFileExisting(real)) {
 							std::printf("frame-replay: loading dynamic module %s\n", cand.c_str());
 							std::fflush(stdout);

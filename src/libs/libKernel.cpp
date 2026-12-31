@@ -1221,7 +1221,7 @@ static KYTY_SYSV_ABI KernelModule KernelLoadStartModule(const char* module_file_
 
 	auto* rt = Common::Singleton<Loader::RuntimeLinker>::Instance();
 
-	auto module_path = FileSystem::GetRealFilename(std::string(module_file_name));
+	auto module_path = FileSystem::GetRealCodeFilename(std::string(module_file_name));
 	if (!Common::File::IsFileExisting(module_path)) {
 		LOGF("\tmodule real path missing = %s\n", Common::PathToString(module_path).c_str());
 		if (res != nullptr) {

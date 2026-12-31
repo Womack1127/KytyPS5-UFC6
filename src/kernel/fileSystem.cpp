@@ -19,6 +19,7 @@
 #include "common/switches.h"
 #include "graphics/host_gpu/hostMemory.h"
 #include "kernel/memory.h"
+#include "kernel/modsFolder.h"
 #include "libs/errno.h"
 #include "libs/libs.h"
 #include "libs/network.h"
@@ -31,10 +32,12 @@
 #include <cstdlib>
 #include <string>
 #include <cstring>
+#include <exception>
 #include <filesystem>
 #include <chrono>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <random>
 #include <system_error>
 #include <thread>
@@ -52,27 +55,52 @@ enum class SpecialFile {
 	Random,
 };
 
+// What a guest path stands for on this PC.
+struct ResolvedPath {
+	std::filesystem::path             path;          // empty: no file system is mounted there
+	std::string                       name;          // below the mount point
+	bool                              fixed = false; // the game cannot change it
+	std::shared_ptr<const ModsFolder> mods;          // with "folder": one that the mods folder has, too
+	const ModsFolder::Folder*         folder = nullptr;
+};
+
 class MountPoints {
 public:
 	struct MountPair {
 		std::filesystem::path dir;
 		std::string           point;
 		std::shared_ptr<Common::ArchiveReader> archive;
+		bool                                   read_only = false;
+		std::shared_ptr<const ModsFolder>      mods;
 	};
 
-	MountPoints() { EXIT_NOT_IMPLEMENTED(!Common::Thread::IsMainThread()); }
+	MountPoints() {
+		EXIT_NOT_IMPLEMENTED(!Common::Thread::IsMainThread());
+		const char* climb = KYTY_GETENV("KYTY_PATH_CLIMB");
+		m_climb           = climb != nullptr && std::strcmp(climb, "1") == 0;
+	}
 	virtual ~MountPoints() = default;
 
 	KYTY_CLASS_NO_COPY(MountPoints);
 
-	void Mount(const std::filesystem::path& folder, const std::string& point);
+	void Mount(const std::filesystem::path& folder, const std::string& point, bool read_only = false);
 	void Umount(const std::string& folder_or_point);
+	void SetMods(const std::string& point, const std::shared_ptr<const ModsFolder>& mods);
 
-	[[nodiscard]] std::filesystem::path ResolvePath(const std::string& mounted_name);
+	// for_code: a file that is going to run. The mods folder has none of these unless KYTY_MODS_CODE=1.
+	[[nodiscard]] ResolvedPath Resolve(const std::string& mounted_name, bool for_code = false);
+	[[nodiscard]] std::filesystem::path ResolvePath(const std::string& mounted_name) {
+		return Resolve(mounted_name).path;
+	}
+	// KYTY_PATH_CLIMB=1: "/download0/../x" is what stands beside that folder on this PC, as it was before.
+	[[nodiscard]] bool ClimbAllowed() const { return m_climb; }
+	// Whether a place on this PC is in a folder that the game cannot change.
+	[[nodiscard]] bool IsFixed(const std::filesystem::path& path);
 
 private:
 	std::vector<MountPair> m_mount_pairs;
 	Common::Mutex          m_mutex;
+	bool                   m_climb = false;
 };
 
 struct File {
@@ -715,7 +743,7 @@ void FileDescriptors::CloseAll() {
 	}
 }
 
-void MountPoints::Mount(const std::filesystem::path& folder, const std::string& point) {
+void MountPoints::Mount(const std::filesystem::path& folder, const std::string& point, bool read_only) {
 	Common::LockGuard lock(m_mutex);
 
 	auto point_str  = Common::FixDirectorySlash(point);
@@ -726,6 +754,7 @@ void MountPoints::Mount(const std::filesystem::path& folder, const std::string& 
 	p.dir   = folder;
 	p.point = point_str;
 	p.archive = Common::OpenArchive(folder);
+	p.read_only = read_only;
 
 	m_mount_pairs.push_back(std::move(p));
 }
@@ -796,7 +825,51 @@ static bool HasWindowsForbiddenFilenameCharacter(const std::string& relative_pat
 }
 #endif
 
-std::filesystem::path MountPoints::ResolvePath(const std::string& mounted_name) {
+// Takes the ".." out of a path below a mount point: "a/../b" is "b". Nothing when it goes up and out of the mount point,
+// where any file of the player could be read and overwritten. Without a ".." the path stays as it is, letter for letter.
+static std::optional<std::string> InsideMount(const std::string& name) {
+	if (name.find("..") == std::string::npos) {
+		return name;
+	}
+	std::vector<std::string> parts;
+	bool                     up = false;
+	for (auto& part: Common::Split(name, "/")) {
+		if (part == "..") {
+			if (parts.empty()) {
+				return std::nullopt;
+			}
+			parts.pop_back();
+			up = true;
+		} else if (part.find("..") != std::string::npos && part.find_first_not_of(". ") == std::string::npos) {
+			return std::nullopt; // ".. " and "...": Windows takes dots and spaces off the end of some names
+		} else if (part != ".") {
+			parts.push_back(std::move(part));
+		}
+	}
+	if (!up) {
+		return name;
+	}
+	std::string inside;
+	for (const auto& part: parts) {
+		inside += (inside.empty() ? "" : "/") + part;
+	}
+	return !inside.empty() && name.ends_with('/') ? inside + '/' : inside;
+}
+
+// Paths of the game that were refused because they leave their mount point.
+static std::atomic<uint32_t> g_refused_paths {0};
+
+static void NoteRefusedPath(const std::string& mounted_name) {
+	constexpr uint32_t Lines = 8;
+	const auto         count = g_refused_paths.fetch_add(1, std::memory_order_relaxed) + 1;
+	if (count <= Lines) {
+		std::printf("file-path: refused, it goes out of its folder: %s%s\n", LogName(mounted_name).c_str(),
+		            count == Lines ? " (more of these are only counted)" : "");
+		std::fflush(stdout);
+	}
+}
+
+ResolvedPath MountPoints::Resolve(const std::string& mounted_name, bool for_code) {
 	Common::LockGuard lock(m_mutex);
 
 	// Match the entire guest path so a mount root works with or without a trailing slash.
@@ -811,28 +884,121 @@ std::filesystem::path MountPoints::ResolvePath(const std::string& mounted_name) 
 			rel_path = Common::RemoveFirst(rel_path, 1);
 		}
 
-		const auto native_rel_path = Common::PathFromUtf8(rel_path);
+		if (!m_climb) {
+			auto       inside = InsideMount(rel_path);
+			const bool drive  = inside && Common::PathFromUtf8(*inside).has_root_path(); // "C:/x" would replace the folder
+			if (!inside || drive) {
+				NoteRefusedPath(mounted_name);
+				return {};
+			}
+			rel_path = std::move(*inside);
+		}
+
+		ResolvedPath resolved;
+		resolved.fixed = p.read_only;
+		if (p.mods != nullptr && (!for_code || p.mods->CodeAllowed())) [[unlikely]] {
+			const auto found = p.mods->Find(rel_path);
+			if (found.file != nullptr || (found.folder != nullptr && !found.folder->in_game)) {
+				resolved.path   = found.file != nullptr ? found.file->path : found.folder->path;
+				resolved.fixed  = true;
+			}
+			if (found.folder != nullptr) {
+				resolved.mods   = p.mods;
+				resolved.folder = found.folder;
+			}
+		}
+		resolved.name = std::move(rel_path);
+		if (!resolved.path.empty()) {
+			return resolved;
+		}
+
+		const auto native_rel_path = Common::PathFromUtf8(resolved.name);
 		if (Common::IsArchivePath(p.dir)) {
-			return p.dir / native_rel_path;
+			resolved.path = p.dir / native_rel_path;
+			return resolved;
 		}
 
 #if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
-		if (HasWindowsForbiddenFilenameCharacter(rel_path)) {
+		if (HasWindowsForbiddenFilenameCharacter(resolved.name)) {
 			::printf("FileSystem: Windows-incompatible guest filename: %s\n", mounted_name.c_str());
 		}
-		return p.dir / native_rel_path;
+		resolved.path = p.dir / native_rel_path;
 #else
-		return ResolvePathIgnoringCase(p.dir / native_rel_path);
+		resolved.path = ResolvePathIgnoringCase(p.dir / native_rel_path);
 #endif
+		return resolved;
 	}
 
 	// Unmounted guest paths must not fall through to the host filesystem.
 	return {};
 }
 
+void MountPoints::SetMods(const std::string& point, const std::shared_ptr<const ModsFolder>& mods) {
+	Common::LockGuard lock(m_mutex);
+
+	for (auto& p: m_mount_pairs) {
+		if (p.point == Common::FixDirectorySlash(point)) {
+			p.mods = mods;
+		}
+	}
+}
+
+bool MountPoints::IsFixed(const std::filesystem::path& path) {
+	const auto real = [](const std::filesystem::path& p) {
+		std::error_code error;
+		auto            found = std::filesystem::weakly_canonical(p, error);
+		return error ? std::filesystem::absolute(p, error).lexically_normal() : found;
+	};
+	Common::LockGuard lock(m_mutex);
+
+	const auto place = real(path);
+	for (const auto& p: m_mount_pairs) {
+		if (p.read_only &&
+		    IsInFolder(place, real(Common::IsArchivePath(p.dir) ? Common::GetArchiveHostPath(p.dir) : p.dir))) {
+			return true;
+		}
+		if (p.mods != nullptr && IsInFolder(place, p.mods->Root())) {
+			return true;
+		}
+	}
+	return false;
+}
+
+// Game writes that were refused in this session.
+static std::atomic<uint32_t> g_refused_writes {0};
+
+// For every call that would change something: whether the game may not. The game's own folder is read-only as on the
+// console, and so are the files of the mods folder. With KYTY_PATH_CLIMB=1 a path can climb out of another mount point
+// ("/download0/../.."): it must not get there either. Only for calls of the game: the engine's own files are written without this.
+static bool IsRefused(const ResolvedPath& resolved) {
+	return resolved.fixed || (!resolved.path.empty() && !FolderKey(resolved.name) && g_mount_points->IsFixed(resolved.path));
+}
+
+static int RefuseWrite(const ResolvedPath& resolved, const char* what) {
+	constexpr uint32_t Lines = 8;
+	const auto         count = g_refused_writes.fetch_add(1, std::memory_order_relaxed) + 1;
+	if (count <= Lines) {
+		std::printf("game-folder: read-only for the game, refused to %s %s%s\n", what, LogName(resolved.name).c_str(),
+		            count == Lines ? " (more of these are only counted)" : "");
+		std::fflush(stdout);
+	}
+	return KERNEL_ERROR_EROFS;
+}
+
+static std::vector<Common::File::DirEntry> ListFolder(const ResolvedPath& resolved) {
+	if (resolved.folder == nullptr) {
+		return Common::File::GetDirEntries(resolved.path);
+	}
+	return resolved.mods->List(*resolved.folder, resolved.folder->in_game
+	                                                 ? Common::File::GetDirEntries(resolved.path)
+	                                                 : std::vector<Common::File::DirEntry> {{".", false}, {"..", false}});
+}
+
 void Initialize() {
 	g_mount_points = new MountPoints;
 	g_files        = new FileDescriptors;
+	g_refused_writes.store(0, std::memory_order_relaxed);
+	g_refused_paths.store(0, std::memory_order_relaxed);
 }
 
 void EmergencyShutdown() {
@@ -854,6 +1020,78 @@ void Mount(const std::filesystem::path& folder, const std::string& point) {
 	g_mount_points->Mount(folder, point);
 }
 
+// KYTY_GAME_READONLY=0: the game may change the files of its own folder, as it could before.
+// KYTY_MODS=0: no mods folder. KYTY_MODS_DIR=<folder>: where it is, else "mods" in the folder that the engine runs in,
+// where its other folders are. KYTY_MODS_CODE=1: also program code from there, which runs on this PC with the player's
+// rights; only for a switch that is set by hand.
+void MountGameFolder(const std::filesystem::path& folder) {
+	const auto off = [](const char* value) { return value != nullptr && std::strcmp(value, "0") == 0; };
+	const bool read_only = !off(KYTY_GETENV("KYTY_GAME_READONLY"));
+	g_mount_points->Mount(folder, "/app0", read_only);
+	g_mount_points->Mount(folder, "/hostapp", read_only);
+	if (!read_only) {
+		std::printf("game-folder: the game may change it (KYTY_GAME_READONLY=0)\n");
+	}
+
+	if (g_mount_points->ClimbAllowed()) {
+		std::printf("file-path: a path of the game may go out of its folder (KYTY_PATH_CLIMB=1)\n");
+	}
+
+	const char* const set  = KYTY_GETENV("KYTY_MODS_DIR");
+	const bool        own  = set != nullptr && set[0] != '\0';
+	const char* const code = KYTY_GETENV("KYTY_MODS_CODE");
+	try { // the text of the switch may be no path on this PC (Windows code pages)
+		const std::filesystem::path mods_folder(own ? set : "mods");
+		std::error_code             error;
+		const bool                  there = std::filesystem::is_directory(mods_folder, error);
+		if (off(KYTY_GETENV("KYTY_MODS"))) {
+			if (there) {
+				std::printf("mods: the mods folder is off (KYTY_MODS=0)\n");
+			}
+		} else if (!there && own) {
+			std::printf("mods: no mods are used: KYTY_MODS_DIR is not a folder on this PC\n");
+		} else if (there) {
+			if (const auto mods = ModsFolder::Load(
+			        mods_folder, Common::IsArchivePath(folder) ? Common::GetArchiveHostPath(folder) : folder,
+			        [](const std::string& name) { return g_mount_points->ResolvePath("/app0/" + name); },
+			        code != nullptr && std::strcmp(code, "1") == 0);
+			    mods != nullptr) {
+				g_mount_points->SetMods("/app0", mods);
+				g_mount_points->SetMods("/hostapp", mods);
+			}
+		}
+	} catch (const std::exception&) {
+		std::printf("mods: no mods are used: KYTY_MODS_DIR cannot be read as a folder\n");
+	}
+	std::fflush(stdout);
+}
+
+void PrintGameFolderSummary() {
+	const auto mods    = g_mount_points != nullptr ? g_mount_points->Resolve("/app0").mods : nullptr;
+	const auto refused = g_refused_writes.load(std::memory_order_relaxed);
+	if (const auto paths = g_refused_paths.load(std::memory_order_relaxed); paths != 0) {
+		std::printf("file-path: %u paths of the game were refused, they go out of their folder\n", paths);
+		std::fflush(stdout);
+	}
+	if (mods == nullptr && refused == 0) {
+		return;
+	}
+	uint64_t looks = 0;
+	size_t   used  = 0;
+	size_t   files = 0;
+	if (mods != nullptr) {
+		files = mods->Files().size();
+		for (const auto& file: mods->Files()) {
+			const auto count = file.looks.load(std::memory_order_relaxed);
+			looks += count;
+			used += count != 0 ? 1 : 0;
+		}
+	}
+	std::printf("game-folder: the game used %zu of %zu mod files (looked for %" PRIu64 " times), %u writes refused\n", used, files,
+	            looks, refused);
+	std::fflush(stdout);
+}
+
 void Umount(const std::string& folder_or_point) {
 
 	g_mount_points->Umount(folder_or_point);
@@ -862,6 +1100,11 @@ void Umount(const std::string& folder_or_point) {
 std::filesystem::path GetRealFilename(const std::string& mounted_file_name) {
 
 	return g_mount_points->ResolvePath(mounted_file_name);
+}
+
+std::filesystem::path GetRealCodeFilename(const std::string& mounted_file_name) {
+
+	return g_mount_points->Resolve(mounted_file_name, true).path;
 }
 
 // NOLINTNEXTLINE(readability-function-cognitive-complexity)
@@ -941,11 +1184,32 @@ int KYTY_SYSV_ABI KernelOpen(const char* path, int flags, uint16_t mode) {
 		return descriptor;
 	}
 
-	file->real_name = g_mount_points->ResolvePath(file->name);
+	const auto resolved = g_mount_points->Resolve(file->name);
+	file->real_name     = resolved.path;
 	if (file->real_name.empty()) {
 		log_open("missing (no mount point)");
 		g_files->DeleteDescriptor(descriptor);
 		return KERNEL_ERROR_ENOENT;
+	}
+	if (const bool writes = rw_mode != Common::File::Mode::Read || trunc; (writes || creat) && IsRefused(resolved)) {
+		// In the order of the console: what is wrong with the path comes before the read-only file system.
+		const auto there  = Common::File::GetInfo(file->real_name);
+		int        result = OK;
+		if (!there) {
+			result = creat ? RefuseWrite(resolved, "create") : KERNEL_ERROR_ENOENT;
+		} else if (!there->is_file) {
+			result = KERNEL_ERROR_EISDIR;
+		} else if (creat && excl) {
+			result = KERNEL_ERROR_EEXIST;
+		} else if (writes) {
+			result = RefuseWrite(resolved, "open for writing");
+		}
+		if (result != OK) {
+			log_open(result == KERNEL_ERROR_ENOENT ? "missing" : "refused");
+			g_files->DeleteDescriptor(descriptor);
+			return result;
+		}
+		creat = false; // it is there, and only read
 	}
 	if (Common::IsArchivePath(file->real_name) &&
 	    (rw_mode != Common::File::Mode::Read || trunc || creat)) {
@@ -979,7 +1243,7 @@ int KYTY_SYSV_ABI KernelOpen(const char* path, int flags, uint16_t mode) {
 		EXIT_NOT_IMPLEMENTED(!directory && rw_mode != Common::File::Mode::Read);
 		EXIT_NOT_IMPLEMENTED(!directory && (trunc || creat));
 
-		const auto entries = Common::File::GetDirEntries(file->real_name);
+		const auto entries = ListFolder(resolved);
 		file->dirents      = PackDirents(entries);
 		file->dents_offset = 0;
 		file->directory    = true;
@@ -1606,7 +1870,8 @@ int KYTY_SYSV_ABI KernelStat(const char* path, FileStat* sb) {
 
 	LOGF("\t KernelStat: %s\n", path);
 
-	auto real_file_name = g_mount_points->ResolvePath(path);
+	const auto  resolved       = g_mount_points->Resolve(path);
+	const auto& real_file_name = resolved.path;
 
 	const auto info = Common::File::GetInfo(real_file_name);
 	static const bool log_opens = KYTY_GETENV("KYTY_DEBUG_FILE_OPENS") != nullptr;
@@ -1629,7 +1894,7 @@ int KYTY_SYSV_ABI KernelStat(const char* path, FileStat* sb) {
 
 	if (is_dir) {
 		stat.st_size =
-		    static_cast<int64_t>(PackDirents(Common::File::GetDirEntries(real_file_name)).size());
+		    static_cast<int64_t>(PackDirents(ListFolder(resolved)).size());
 		stat.st_blksize = 512;
 		stat.st_blocks  = stat.st_size / 512;
 	} else {
@@ -1758,7 +2023,11 @@ int KYTY_SYSV_ABI KernelUnlink(const char* path) {
 		return KERNEL_ERROR_EINVAL;
 	}
 
-	auto real_file_name = g_mount_points->ResolvePath(path);
+	const auto  resolved       = g_mount_points->Resolve(path);
+	const auto& real_file_name = resolved.path;
+	if (IsRefused(resolved)) {
+		return RefuseWrite(resolved, "remove");
+	}
 	if (Common::IsArchivePath(real_file_name)) {
 		return KERNEL_ERROR_EROFS;
 	}
@@ -1797,8 +2066,16 @@ int KYTY_SYSV_ABI KernelRename(const char* from, const char* to) {
 
 	auto from_path = std::string(from);
 	auto to_path   = std::string(to);
-	auto real_from = g_mount_points->ResolvePath(from_path);
-	auto real_to   = g_mount_points->ResolvePath(to_path);
+	const auto  resolved_from = g_mount_points->Resolve(from_path);
+	const auto  resolved_to   = g_mount_points->Resolve(to_path);
+	const auto& real_from     = resolved_from.path;
+	const auto& real_to       = resolved_to.path;
+	if (IsRefused(resolved_from)) {
+		return RefuseWrite(resolved_from, "rename");
+	}
+	if (IsRefused(resolved_to)) {
+		return RefuseWrite(resolved_to, "rename a file to");
+	}
 	if (Common::IsArchivePath(real_from) || Common::IsArchivePath(real_to)) {
 		return KERNEL_ERROR_EROFS;
 	}
@@ -1884,9 +2161,13 @@ int KYTY_SYSV_ABI KernelMkdir(const char* path, uint16_t mode) {
 	     "\t mode = %04" PRIx16 "\n",
 	     path, mode);
 
-	auto real_name = g_mount_points->ResolvePath(std::string(path));
+	const auto  resolved  = g_mount_points->Resolve(std::string(path));
+	const auto& real_name = resolved.path;
 	if (real_name.empty()) {
 		return KERNEL_ERROR_ENOENT;
+	}
+	if (IsRefused(resolved)) {
+		return Common::File::GetInfo(real_name) ? KERNEL_ERROR_EEXIST : RefuseWrite(resolved, "make the folder");
 	}
 	if (Common::IsArchivePath(real_name)) {
 		return KERNEL_ERROR_EROFS;
@@ -1916,7 +2197,11 @@ int KYTY_SYSV_ABI KernelRmdir(const char* path) {
 
 	LOGF("\t path = %s\n", path);
 
-	auto real_name = g_mount_points->ResolvePath(std::string(path));
+	const auto  resolved  = g_mount_points->Resolve(std::string(path));
+	const auto& real_name = resolved.path;
+	if (IsRefused(resolved)) {
+		return RefuseWrite(resolved, "remove the folder");
+	}
 	if (Common::IsArchivePath(real_name)) {
 		return KERNEL_ERROR_EROFS;
 	}
