@@ -114,6 +114,10 @@ void ModsFolder::Read(const fs::path& folder, const std::string& name, const Gam
 	std::ranges::sort(names);
 	for (const auto& part: names) {
 		const auto below = (name.empty() ? "" : name + "/") + Common::PathToString(part);
+		if (!FolderKey(below)) {
+			LeaveOut(below, "a name with ':' is not used");
+			continue;
+		}
 		// Without links the real place is the one that it was found at.
 		auto       path   = folder / part;
 		const auto target = fs::canonical(path, error);
@@ -129,7 +133,7 @@ void ModsFolder::Read(const fs::path& folder, const std::string& name, const Gam
 				LeaveOut(below, "a link to a folder is not followed");
 			} else if (info && info->is_file) {
 				LeaveOut(below, "it is a folder, and the game has a file there");
-			} else if (const auto key = FolderKey(below); !key || m_file_keys.contains(*key)) {
+			} else if (m_file_keys.contains(*FolderKey(below))) {
 				LeaveOut(below, "the same name is there already in other letters");
 			} else {
 				Read(path, below, game_path);
@@ -153,7 +157,7 @@ void ModsFolder::Read(const fs::path& folder, const std::string& name, const Gam
 			continue;
 		}
 		const auto key = FolderKey(below);
-		if (!key || m_folders.contains(*key) || !m_file_keys.emplace(*key, m_files.size()).second) {
+		if (m_folders.contains(*key) || !m_file_keys.emplace(*key, m_files.size()).second) {
 			LeaveOut(below, "the same name is there already in other letters");
 			continue;
 		}

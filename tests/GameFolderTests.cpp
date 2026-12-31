@@ -499,6 +499,7 @@ void TestConflicts() {
 	const auto log = f.Mount();
 	Check(ReadGuest("/app0/assets/a.bin") == "game a" && GuestIsFolder("/app0/assets"), "the game's folder stays a folder");
 	Check(ReadGuest("/app0/eboot.bin") == "EBOOT", "the game's file stays a file");
+	Check(Sorted(List("/app0")) == "Mixed/ assets/ eboot.bin empty/ ok.bin", "nothing is listed twice: " + Sorted(List("/app0")));
 	Check(ReadGuest("/app0/eboot.bin/x.bin").starts_with("error"), "nothing is below a file");
 	Check(ReadGuest("/app0/ok.bin") == "ok", "the rest works");
 	Check(Count(log, "1 file ") == 1 && Count(log, "assets") == 1 && Count(log, "eboot.bin") == 1, "the log names both:\n" + log);
@@ -582,6 +583,14 @@ void TestLog() {
 	Check(Count(log, "26 files") == 1 && Count(log, "assets/") == 20 && Count(log, "assets/a.bin") == 1 && Count(log, "file28.bin") == 1 &&
 	          Count(log, "file29.bin") == 0 && Count(log, "6 more") == 1,
 	      "how many, the first 20, how many more:\n" + log);
+	// More names than one block of a folder has: stat, the open folder and what is read from it have one size.
+	const int            fd = FileSystem::KernelOpen("/app0/assets", Directory, 0);
+	FileSystem::FileStat stat {};
+	std::vector<char>    raw(4096);
+	Check(fd >= 3 && FileSystem::KernelFstat(fd, &stat) == OK && stat.st_size > 512 && stat.st_size == GuestSize("/app0/assets") &&
+	          FileSystem::KernelRead(fd, raw.data(), raw.size()) == stat.st_size && List("/app0/assets").size() == 28,
+	      "the size of a folder with many new files");
+	Close(fd);
 	const auto end = Printed(f.root, [&] {
 		ReadGuest("/app0/assets/a.bin");
 		ReadGuest("/app0/assets/a.bin");
