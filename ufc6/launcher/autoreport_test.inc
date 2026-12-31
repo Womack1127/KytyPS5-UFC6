@@ -428,10 +428,11 @@ static int AtSizes(const wchar_t *root)
             const char *at = strstr(r.f[3].p, six[x]);
             if (!at || at[-1] != '\n' || (at[strlen(six[x])] != '\n' && at[strlen(six[x])]) || (x != 1 && x < 5 && strncmp(at + strlen(six[x]) + 1, six[x + 1], strlen(six[x + 1])))) bad = 9255;
         }
-        if (!bad) {                                                      /* and they are still there when the form takes only 4,000 characters of the field */
-            Buf cut = { 0 }; BufAdd(&cut, r.f[3].p, r.f[3].n); AutoCap(&cut, 4000, 0);
-            for (int x = 0; x < 6; x++) if (!strstr(cut.p, six[x])) bad = 9255;
-            if (g_atDump && real) printf("field 4 has %d letters; at 4,000 it ends with: %s\n", AtUnits(&r.f[3]), cut.p + (cut.n > 80 ? cut.n - 80 : 0));
+        for (int least = 4000; least >= 1500 && !bad; least -= 2500) {   /* when the form takes only so much of the field: the speed and the limit are there, and with 4,000 the workers' two */
+            Buf cut = { 0 }; BufAdd(&cut, r.f[3].p, r.f[3].n); AutoCap(&cut, least, 0);
+            const char *const HAS[] = { "launcher: whole game: ", "\ngt-where: ", six[0], six[1], "\ngt-cache: ", "\ngt-buffers: ", two[0], two[1], "\nmemroutes: " };
+            for (int x = 0; x < (least == 4000 ? 9 : 6); x++) if (!strstr(cut.p, HAS[x])) bad = 9255;
+            if (g_atDump && real) { printf("field 4 has %d letters; cut at %d it has:", AtUnits(&r.f[3]), least); for (const char *c = cut.p; c; c = (c = strchr(c, '\n')) ? c + 1 : NULL) printf(" %.*s", (int)strcspn(c, ":\n"), c); printf("\n"); }
             free(cut.p);
         }
         if (bad && g_atDump) printf("run %d, field 4 has %d letters:\n%s\n", run, AtUnits(&r.f[3]), r.f[3].p);
