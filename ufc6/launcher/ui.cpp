@@ -4037,7 +4037,7 @@ static int ReportScreenTest(void)
         LaunchReportTest(log, round == 1 ? L"v1.4" : L"v1.4-test1");
         UiLangSet(UILANG_EN);
         if (!OneReport(root, 0, &en[0], &en[1])) bad = 9227;
-        else if (round == 0 ? !(strstr(en[1], FIELD) ? strstr(en[1], LEFT) || strstr(en[1], FEWER) : strstr(en[1], ELSEWHERE)) || !strstr(en[0], "latency: n 222, out 0, <player> 1\r\nwindows-sched: <player>\r\n") || !strstr(en[0], "\r\nMEASUREMENTS") || !strstr(en[0], "\r\ngt-where: first=21.9")
+        else if (round == 0 ? !(strstr(en[1], FIELD) ? strstr(en[1], LEFT) || strstr(en[1], FEWER) : strstr(en[1], ELSEWHERE) != NULL) || !strstr(en[0], "latency: n 222, out 0, <player> 1\r\nwindows-sched: <player>\r\n") || !strstr(en[0], "\r\nMEASUREMENTS") || !strstr(en[0], "\r\ngt-where: first=21.9")
                             : strstr(en[1], "&measure=") || strstr(en[0], "MEASUREMENTS") || strstr(en[0], "gt-where")) bad = 9218;
         if (!bad && (strstr(en[0], "Zqxvy") || strstr(en[1], "Zqxvy"))) bad = 9217;
         for (int l = 0; l < UiLangCount() && !bad && round < 2; l++) {   /* the test language, then every real one */
