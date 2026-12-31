@@ -16,6 +16,7 @@
 #include "kernel/eventQueue.h"
 #include "kernel/fileSystem.h"
 #include "kernel/memory.h"
+#include "kernel/modsFolder.h"
 #include "kernel/pthread.h"
 #include "libs/errno.h"
 #include "libs/network.h"
@@ -33,6 +34,7 @@
 #include <fstream>
 #include <functional>
 #include <map>
+#include <memory>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -205,6 +207,7 @@ std::string Sorted(std::vector<std::string> names) {
 // A new game folder, mods folder and folder for the game's own data for each case.
 struct Fixture {
 	fs::path root, game, mods, data;
+	bool     default_place = false; // "mods" where the engine runs, no KYTY_MODS_DIR
 
 	explicit Fixture(const char* name) {
 		g_case = name;
@@ -224,7 +227,8 @@ struct Fixture {
 		fs::create_directories(data);
 		SetSwitch("KYTY_GAME_READONLY", "");
 		SetSwitch("KYTY_MODS", "");
-		SetSwitch("KYTY_MODS_DIR", Common::PathToString(mods));
+		SetSwitch("KYTY_MODS_CODE", "");
+		SetSwitch("KYTY_MODS_DIR", fs::exists(mods) ? Common::PathToString(mods) : "");
 		FileSystem::Initialize();
 		FileSystem::Mount(data, "/download0");
 	}
@@ -234,6 +238,9 @@ struct Fixture {
 		fs::remove_all(root, error);
 	}
 	std::string Mount() {
+		if (const char* set = std::getenv("KYTY_MODS_DIR"); fs::exists(mods) && (set == nullptr || set[0] == '\0') && !default_place) {
+			SetSwitch("KYTY_MODS_DIR", Common::PathToString(mods));
+		}
 		return Printed(root, [&] { FileSystem::MountGameFolder(game); });
 	}
 };
@@ -366,6 +373,130 @@ void TestReadOnlyOff() {
 	Check(FileSystem::KernelUnlink("/app0/other/new.bin") == KERNEL_ERROR_EROFS, "KYTY_GAME_READONLY=1 is the default");
 }
 
+void AddMods(const Fixture& f);
+
+// Program code of a mod is not used: by its name, by its first bytes, and at the places that load code whatever the
+// mods folder has by then.
+void TestCode() {
+	Fixture f("program code");
+	WriteHost(f.game / "sce_module/libc.prx", "game libc");
+	WriteHost(f.mods / "eboot.bin", "mod code");
+	WriteHost(f.mods / "sce_module/LIBC.PRX", "mod code");
+	WriteHost(f.mods / "assets/x.sprx", "mod code");
+	WriteHost(f.mods / "assets/x.self", "mod code");
+	WriteHost(f.mods / "assets/x.elf", "mod code");
+	WriteHost(f.mods / "assets/plugin.bin", "\x7f""ELF code");
+	WriteHost(f.mods / "assets/ps4.dat", "\x4f\x15\x3d\x1d code");
+	WriteHost(f.mods / "assets/ps5.dat", "\x54\x14\xf5\xee code");
+	WriteHost(f.mods / "assets/a.bin", "ELF is only a word here");
+	WriteHost(f.mods / "assets/short.bin", "\x7f""EL");
+	WriteHost(f.mods / "my_eboot.bin.txt", "text");
+	auto log = f.Mount();
+	Check(Count(log, "3 files") == 1 && Count(log, "program code") == 8 && Count(log, "\n") == 12, "each is named, on one line:\n" + log);
+	for (const char* name: {"left out: eboot.bin", "LIBC.PRX", "x.sprx", "x.self", "x.elf", "plugin.bin", "ps4.dat", "ps5.dat"}) {
+		Check(Count(log, name) == 1, Name("the log names", name));
+	}
+	const auto none = "error " + std::to_string(KERNEL_ERROR_ENOENT);
+	Check(ReadGuest("/app0/eboot.bin") == "EBOOT" && ReadGuest("/app0/sce_module/libc.prx") == "game libc" &&
+	          ReadGuest("/app0/assets/plugin.bin") == none && ReadGuest("/app0/assets/ps5.dat") == none && ReadGuest("/app0/assets/x.elf") == none,
+	      "the game does not get them");
+	Check(ReadGuest("/app0/assets/a.bin") == "ELF is only a word here" && ReadGuest("/app0/assets/short.bin").size() == 3, "other files work");
+	Check(Sorted(List("/app0/assets")) == "a.bin b.bin deep/ short.bin", "nor are they listed: " + Sorted(List("/app0/assets")));
+
+	// Swapped after the start: reading it gives the new bytes, running it does not.
+	WriteHost(f.mods / "assets/a.bin", "\x7f""ELF swapped");
+	for (const std::string point: {"/app0", "/hostapp"}) {
+		Check(FileSystem::GetRealFilename(point + "/assets/a.bin") == f.mods / "assets/a.bin", "data comes from the mod");
+		Check(FileSystem::GetRealCodeFilename(point + "/assets/a.bin") == f.game / "assets/a.bin" &&
+		          FileSystem::GetRealCodeFilename(point + "/eboot.bin") == f.game / "eboot.bin" &&
+		          !fs::exists(FileSystem::GetRealCodeFilename(point + "/assets/short.bin")),
+		      "code comes from the game or not at all");
+	}
+
+	for (const char* no: {"0", "yes", "2", " 1"}) {
+		SetSwitch("KYTY_MODS_CODE", no);
+		f.Mount();
+		Check(FileSystem::GetRealCodeFilename("/app0/eboot.bin") == f.game / "eboot.bin", "only KYTY_MODS_CODE=1 allows it");
+	}
+	SetSwitch("KYTY_MODS_CODE", "1");
+	log = f.Mount();
+	Check(FileSystem::GetRealCodeFilename("/app0/eboot.bin") == f.mods / "eboot.bin" && ReadGuest("/app0/eboot.bin") == "mod code",
+	      "KYTY_MODS_CODE=1 allows it");
+	Check(Count(log, "KYTY_MODS_CODE=1") == 1 && Count(log, "program code") == 1 && Count(log, "9 files\n") == 1, "and one line says so:\n" + log);
+
+	SetSwitch("KYTY_MODS_CODE", "");
+	fs::remove_all(f.mods);
+	for (int i = 0; i < 23; i++) {
+		WriteHost(f.mods / ("p" + std::to_string(i) + ".prx"), "x");
+	}
+	log = f.Mount();
+	Check(Count(log, ".prx") == 20 && Count(log, "3 more") == 1, "the first 20 are named:\n" + log);
+	Check(FileSystem::GetRealFilename("/app0/eboot.bin") == f.game / "eboot.bin", "with nothing else in it the folder is not used");
+
+	// Every source file that loads a program asks for the game's own file.
+	const char* source = std::getenv("KYTY_TEST_SOURCE");
+	if (source == nullptr) {
+		std::printf("GameFolderTests: no KYTY_TEST_SOURCE, the engine's source is not looked at\n");
+		return;
+	}
+	int loaders = 0;
+	for (const auto& entry: fs::recursive_directory_iterator(source)) {
+		const auto name = Common::PathToGenericString(entry.path().filename());
+		if (entry.is_directory() || !name.ends_with(".cpp") || name == "fileSystem.cpp") {
+			continue;
+		}
+		const auto text = ReadHost(entry.path());
+		if (Count(text, "LoadProgram(") != 0 || name == "loadExec.cpp") {
+			loaders++;
+			Check(Count(text, "GetRealFilename(") == 0, Name("code is loaded with GetRealCodeFilename in", name));
+		}
+	}
+	Check(loaders == 5, "the places that load code: " + std::to_string(loaders));
+}
+
+void TestLimits() {
+	Fixture f("limits");
+	AddMods(f);
+	const auto load = [&](size_t limit) {
+		std::shared_ptr<const FileSystem::ModsFolder> mods;
+		const auto text = Printed(f.root, [&] {
+			mods = FileSystem::ModsFolder::Load(f.mods, f.game, [&](const std::string& name) { return f.game / name; }, false, limit);
+		});
+		return std::pair {mods, text};
+	};
+	const auto entries = Snapshot(f.mods).size(); // files and folders
+	Check(load(entries).first != nullptr, "as many entries as may be");
+	const auto [mods, text] = load(entries - 1);
+	Check(mods == nullptr && Count(text, "\n") == 1 && Count(text, "too many") == 1, "one more, and the folder is not used: " + text);
+
+	WriteHost(f.mods / "assets/A.BIN", "large letters");
+	const auto log = f.Mount();
+	if (ReadHost(f.mods / "assets/a.bin") == "large letters") {
+		std::printf("GameFolderTests: large and small letters are one name on this PC, that part is left out\n");
+		return;
+	}
+	Check(ReadGuest("/app0/assets/a.bin") == "large letters" && ReadGuest("/app0/assets/A.BIN") == "large letters", "the first of two such names");
+	Check(Count(log, "4 files") == 1 && Count(log, "left out: assets/a.bin") == 1, "the other is named:\n" + log);
+	Check(Sorted(List("/app0/assets")) == "a.bin b.bin deep/ new.bin", "one name in the folder: " + Sorted(List("/app0/assets")));
+}
+
+// Only when asked for by name: how long the start takes with many files in one folder, and with many folders.
+void Timing() {
+	for (const int count: {1000, 10000, 30000}) {
+		for (const bool folders: {false, true}) {
+			Fixture f("timing");
+			for (int i = 0; i < count; i++) {
+				WriteHost(f.mods / "assets" / (folders ? std::to_string(i) + "/x.dat" : std::to_string(i) + ".dat"), "x");
+			}
+			const auto start = std::chrono::steady_clock::now();
+			f.Mount();
+			const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - start).count();
+			std::printf("%d %s: %lld ms\n", count, folders ? "folders with one file" : "files in one folder", static_cast<long long>(ms));
+			std::fflush(stdout);
+		}
+	}
+}
+
 void AddMods(const Fixture& f) {
 	WriteHost(f.mods / "assets/a.bin", "the mod's a");
 	WriteHost(f.mods / "assets/new.bin", "the mod's new");
@@ -462,7 +593,18 @@ void TestEscapes() {
 	} else {
 		std::printf("GameFolderTests: no links on this PC, that part is left out\n");
 	}
+	WriteHost(f.root / "outside/hard.bin", "hard");
+	fs::create_hard_link(f.root / "outside/hard.bin", f.mods / "extra/hard.bin", error);
+	const bool hard = !error;
+#ifdef _WIN32
+	const auto quoted = [](const fs::path& path) { return "\"" + path.string() + "\""; };
+	Check(std::system(("mklink /J " + quoted(f.mods / "junction") + " " + quoted(f.root / "outside") + " >nul").c_str()) == 0, "make a junction");
+#endif
 	const auto log = f.Mount();
+	Check(hard && ReadGuest("/app0/extra/hard.bin") == "hard", "a hard link is a file like any other:\n" + log);
+#ifdef _WIN32
+	Check(ReadGuest("/app0/junction/secret.bin").starts_with("error") && Count(log, "left out: junction") == 1, "a junction is not followed:\n" + log);
+#endif
 	const auto none = "error " + std::to_string(KERNEL_ERROR_ENOENT);
 	if (links) {
 		Check(ReadGuest("/app0/assets/b.bin") == "game bb", "a link out of the mods folder is not followed");
@@ -546,9 +688,12 @@ void TestNothingChanges() {
 	Check(Everything() == before, "with an empty mods folder everything is as before");
 	Check(Printed(f.root, [] { FileSystem::PrintGameFolderSummary(); }).empty(), "nothing at the end either");
 	WriteHost(f.root / "file", "not a folder");
-	SetSwitch("KYTY_MODS_DIR", Common::PathToString(f.root / "file"));
-	f.Mount();
-	Check(Everything() == before, "a file is no mods folder");
+	for (const auto& path: {f.root / "file", f.root / "nowhere"}) {
+		SetSwitch("KYTY_MODS_DIR", Common::PathToString(path));
+		const auto text = f.Mount();
+		Check(Count(text, "\n") == 1 && Count(text, "KYTY_MODS_DIR") == 1 && Count(text, "nowhere") == 0, "a wrong KYTY_MODS_DIR is said: " + text);
+		Check(Everything() == before, "a wrong KYTY_MODS_DIR changes nothing");
+	}
 
 	AddMods(f);
 	SetSwitch("KYTY_MODS_DIR", Common::PathToString(f.mods));
@@ -564,7 +709,7 @@ void TestNothingChanges() {
 void TestDefaultPlace() {
 	Fixture f("the folder the engine runs in");
 	AddMods(f);
-	SetSwitch("KYTY_MODS_DIR", "");
+	f.default_place = true;
 	const auto here = fs::current_path();
 	fs::current_path(f.root);
 	f.Mount();
@@ -622,6 +767,20 @@ void TestArchive() {
 	f.game = Common::MakeArchivePath(archive);
 	const auto log = f.Mount();
 	Check(Count(log, "2 files") == 1, "the log: " + log);
+	Printed(f.root, [] {
+		// The same answers as for a game in a folder.
+		const int fd = FileSystem::KernelOpen("/app0/eboot.bin", ReadOnly | Creat, 0777);
+		Check(fd >= 3 && Close(fd) == OK, "a file that is there opens for reading with O_CREAT");
+		Check(FileSystem::KernelOpen("/app0/eboot.bin", WriteOnly | Creat | Excl, 0777) == KERNEL_ERROR_EEXIST, "it exists already");
+		Check(FileSystem::KernelOpen("/app0/none", WriteOnly, 0) == KERNEL_ERROR_ENOENT &&
+		          FileSystem::KernelOpen("/app0/none", ReadOnly | Trunc, 0) == KERNEL_ERROR_ENOENT,
+		      "a file that is not there is not found");
+		for (const int flags: {WriteOnly, ReadWrite, ReadOnly | Creat, ReadOnly | Trunc}) {
+			Check(FileSystem::KernelOpen("/app0/assets", flags, 0777) == KERNEL_ERROR_EISDIR, "a folder is not opened to write");
+		}
+		Check(FileSystem::KernelMkdir("/app0/assets", 0777) == KERNEL_ERROR_EEXIST && FileSystem::KernelMkdir("/app0/new", 0777) == KERNEL_ERROR_EROFS,
+		      "mkdir");
+	});
 	Check(ReadGuest("/app0/assets/subdir/data.bin") == "the mod's data" && ReadGuest("/app0/assets/subdir/more.bin") == "the mod's more",
 	      "the mod's files");
 	Check(ReadGuest("/app0/eboot.bin") == ArchiveTests::Eboot, "the .zar's files");
@@ -790,7 +949,11 @@ int main(int argc, char** argv) {
 	    {"read-only", TestReadOnly},    {"reading", TestReadOnlyStillReads}, {"own-writes", TestOwnWrites}, {"read-only-off", TestReadOnlyOff},
 	    {"no-mods", TestNothingChanges}, {"overlay", TestOverlay},           {"escapes", TestEscapes},      {"conflicts", TestConflicts},
 	    {"place", TestDefaultPlace},     {"log", TestLog},                   {"archive", TestArchive},      {"streaming", TestStreaming},
-	    {"threads", TestThreads}};
+	    {"threads", TestThreads},        {"code", TestCode},                 {"limits", TestLimits}};
+	if (argc == 2 && std::string_view(argv[1]) == "timing") {
+		Timing();
+		std::_Exit(0);
+	}
 	for (const auto& [name, run]: cases) {
 		if (argc < 2 || std::find(argv + 1, argv + argc, name) != argv + argc) {
 			run();

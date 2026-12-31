@@ -53,14 +53,17 @@ public:
 	using GamePath = std::function<std::filesystem::path(const std::string& relative)>;
 
 	// Reads the folder and writes into the log what it has. nullptr when there is nothing to lay over the game: no such
-	// folder, or no file in it. "game" is the game's folder (or its .zar) on this PC.
+	// folder, or no file in it. "game" is the game's folder (or its .zar) on this PC. Program code is left out unless
+	// it is allowed: it would run on this PC with all that the player may do. More entries than max_entries are not a
+	// mods folder but somebody's drive.
 	static std::shared_ptr<const ModsFolder> Load(const std::filesystem::path& folder, const std::filesystem::path& game,
-	                                              const GamePath& game_path);
+	                                              const GamePath& game_path, bool allow_code = false, size_t max_entries = 100000);
 
 	[[nodiscard]] Found Find(std::string_view relative) const;
 	// The game's entries of a folder, then those that only the mods folder has.
 	[[nodiscard]] std::vector<Common::File::DirEntry> List(const Folder& folder, std::vector<Common::File::DirEntry> game) const;
 
+	[[nodiscard]] bool                         CodeAllowed() const { return m_allow_code; }
 	[[nodiscard]] const std::filesystem::path& Root() const { return m_root; }
 	[[nodiscard]] const std::deque<File>&      Files() const { return m_files; }
 
@@ -74,7 +77,10 @@ private:
 	std::unordered_map<std::string, size_t> m_file_keys;
 	std::unordered_map<std::string, Folder> m_folders;
 	std::vector<std::string>                m_left_out;
-	size_t                                  m_seen = 0;
+	std::vector<std::string>                m_code; // program code, used or left out
+	bool                                    m_allow_code  = false;
+	size_t                                  m_max_entries = 0;
+	size_t                                  m_seen        = 0;
 };
 
 } // namespace Libs::LibKernel::FileSystem

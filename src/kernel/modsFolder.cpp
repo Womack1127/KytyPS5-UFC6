@@ -20,8 +20,7 @@ namespace {
 
 namespace fs = std::filesystem;
 
-constexpr size_t MAX_ENTRIES = 100000; // more is not a mods folder but somebody's drive
-constexpr size_t MAX_NAMES   = 20;
+constexpr size_t MAX_NAMES = 20;
 
 std::string SmallLetters(std::string_view text) {
 	std::string small(text);
@@ -33,11 +32,16 @@ std::string SmallLetters(std::string_view text) {
 	return small;
 }
 
-// The game's code runs on this PC as it is, so a mod with such a file is a program.
-bool IsGameCode(std::string_view name) {
-	const auto small = SmallLetters(name);
-	return std::ranges::any_of(std::initializer_list<std::string_view> {"eboot.bin", ".prx", ".sprx", ".self", ".elf"},
-	                           [&](std::string_view end) { return small.ends_with(end); });
+// The game's code runs on this PC as it is, so a mod with such a file is a program. By the name, and by the first bytes
+// that the loader takes (loader/elf.cpp): ELF, and the two kinds of SELF.
+bool IsCodeName(std::string_view name) {
+	const auto small = SmallLetters(name.substr(name.find_last_of('/') + 1));
+	return small == "eboot.bin" || std::ranges::any_of(std::initializer_list<std::string_view> {".prx", ".sprx", ".self", ".elf"},
+	                                                   [&](std::string_view end) { return small.ends_with(end); });
+}
+
+bool IsCodeStart(std::string_view start) {
+	return start == "\x7f""ELF" || start == "\x4f\x15\x3d\x1d" || start == "\x54\x14\xf5\xee";
 }
 
 const char* Plural(size_t count, const char* one, const char* more) {
@@ -104,7 +108,7 @@ void ModsFolder::Read(const fs::path& folder, const std::string& name, const Gam
 	std::error_code       error;
 	for (fs::directory_iterator entry(folder, error), end; !error && entry != end; entry.increment(error)) {
 		names.push_back(entry->path().filename());
-		if (++m_seen > MAX_ENTRIES) {
+		if (++m_seen > m_max_entries) {
 			throw std::runtime_error("it has too many files");
 		}
 	}
@@ -147,10 +151,21 @@ void ModsFolder::Read(const fs::path& folder, const std::string& name, const Gam
 			}
 			path = target;
 		}
-		const auto own = Common::File::GetInfo(path);
-		if (!fs::is_regular_file(status) || !own || !own->is_file) {
+		const auto   own = Common::File::GetInfo(path);
+		Common::File file_start;
+		if (!fs::is_regular_file(status) || !own || !own->is_file || !file_start.Open(path, Common::File::Mode::Read)) {
 			LeaveOut(below, "it cannot be read");
 			continue;
+		}
+		char     start[4] {};
+		uint32_t bytes = 0;
+		file_start.Read(start, sizeof(start), &bytes);
+		file_start.Close();
+		if (IsCodeName(below) || IsCodeName(Common::PathToGenericString(path)) || IsCodeStart({start, bytes})) {
+			m_code.push_back(LogName(below));
+			if (!m_allow_code) {
+				continue;
+			}
 		}
 		if (info && !info->is_file) {
 			LeaveOut(below, "it is a file, and the game has a folder there");
@@ -171,10 +186,8 @@ void ModsFolder::Read(const fs::path& folder, const std::string& name, const Gam
 			const auto slash  = up.rfind('/');
 			const auto parent = slash == std::string::npos ? std::string {} : up.substr(0, slash);
 			auto [at, added]  = m_folders.try_emplace(*FolderKey(parent));
-			auto& entries     = at->second.entries;
-			if (std::ranges::none_of(entries, [&](const auto& e) { return SmallLetters(e.name) == SmallLetters(entry.name); })) {
-				entries.push_back(entry);
-			}
+			// Never twice: the keys of files and folders are unique, and a folder goes up from here only when it is new.
+			at->second.entries.push_back(entry);
 			if (added) {
 				at->second.path    = m_root / Common::PathFromUtf8(parent);
 				const auto game    = Common::File::GetInfo(game_path(parent));
@@ -192,7 +205,6 @@ void ModsFolder::Read(const fs::path& folder, const std::string& name, const Gam
 
 void ModsFolder::Print() const {
 	const auto added = std::ranges::count_if(m_files, [](const File& f) { return f.is_new; });
-	const auto code  = std::ranges::count_if(m_files, [](const File& f) { return IsGameCode(f.name); });
 	if (!m_files.empty()) {
 		std::printf("mods: %zu %s from the mods folder: %zu in place of the game's own, %zu new to the game\n", m_files.size(),
 		            Plural(m_files.size(), "file", "files"), m_files.size() - static_cast<size_t>(added), static_cast<size_t>(added));
@@ -203,9 +215,16 @@ void ModsFolder::Print() const {
 			std::printf("mods:   and %zu more\n", m_files.size() - MAX_NAMES);
 		}
 	}
-	if (code != 0) {
-		std::printf("mods: %zu of them %s program code, which runs on this PC: use it only from somebody you trust\n",
-		            static_cast<size_t>(code), Plural(static_cast<size_t>(code), "is", "are"));
+	if (m_allow_code) {
+		std::printf("mods: program code from the mods folder is allowed and runs on this PC (KYTY_MODS_CODE=1): %zu %s\n", m_code.size(),
+		            Plural(m_code.size(), "file", "files"));
+	} else {
+		for (size_t i = 0; i < std::min(m_code.size(), MAX_NAMES); i++) {
+			std::printf("mods: left out: %s: program code is not used from a mod\n", m_code[i].c_str());
+		}
+		if (m_code.size() > MAX_NAMES) {
+			std::printf("mods: left out: %zu more with program code\n", m_code.size() - MAX_NAMES);
+		}
 	}
 	for (size_t i = 0; i < std::min(m_left_out.size(), MAX_NAMES); i++) {
 		std::printf("mods: left out: %s\n", m_left_out[i].c_str());
@@ -216,14 +235,17 @@ void ModsFolder::Print() const {
 	std::fflush(stdout);
 }
 
-std::shared_ptr<const ModsFolder> ModsFolder::Load(const fs::path& folder, const fs::path& game, const GamePath& game_path) {
+std::shared_ptr<const ModsFolder> ModsFolder::Load(const fs::path& folder, const fs::path& game, const GamePath& game_path,
+                                                   bool allow_code, size_t max_entries) {
 	try {
 		std::error_code error;
 		if (!fs::is_directory(folder, error)) {
 			return nullptr;
 		}
-		auto mods    = std::make_shared<ModsFolder>();
-		mods->m_root = fs::canonical(folder);
+		auto mods           = std::make_shared<ModsFolder>();
+		mods->m_root        = fs::canonical(folder);
+		mods->m_allow_code  = allow_code;
+		mods->m_max_entries = max_entries;
 		if (IsInFolder(fs::canonical(game), mods->m_root)) {
 			throw std::runtime_error("the game is in it");
 		}

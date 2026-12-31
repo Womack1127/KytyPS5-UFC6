@@ -32,6 +32,7 @@
 #include <cstdlib>
 #include <string>
 #include <cstring>
+#include <exception>
 #include <filesystem>
 #include <chrono>
 #include <memory>
@@ -81,7 +82,8 @@ public:
 	void Umount(const std::string& folder_or_point);
 	void SetMods(const std::string& point, const std::shared_ptr<const ModsFolder>& mods);
 
-	[[nodiscard]] ResolvedPath Resolve(const std::string& mounted_name);
+	// for_code: a file that is going to run. The mods folder has none of these unless KYTY_MODS_CODE=1.
+	[[nodiscard]] ResolvedPath Resolve(const std::string& mounted_name, bool for_code = false);
 	[[nodiscard]] std::filesystem::path ResolvePath(const std::string& mounted_name) {
 		return Resolve(mounted_name).path;
 	}
@@ -815,7 +817,7 @@ static bool HasWindowsForbiddenFilenameCharacter(const std::string& relative_pat
 }
 #endif
 
-ResolvedPath MountPoints::Resolve(const std::string& mounted_name) {
+ResolvedPath MountPoints::Resolve(const std::string& mounted_name, bool for_code) {
 	Common::LockGuard lock(m_mutex);
 
 	// Match the entire guest path so a mount root works with or without a trailing slash.
@@ -832,7 +834,7 @@ ResolvedPath MountPoints::Resolve(const std::string& mounted_name) {
 
 		ResolvedPath resolved;
 		resolved.fixed = p.read_only;
-		if (p.mods != nullptr) [[unlikely]] {
+		if (p.mods != nullptr && (!for_code || p.mods->CodeAllowed())) [[unlikely]] {
 			const auto found = p.mods->Find(rel_path);
 			if (found.file != nullptr || (found.folder != nullptr && !found.folder->in_game)) {
 				resolved.path   = found.file != nullptr ? found.file->path : found.folder->path;
@@ -957,7 +959,8 @@ void Mount(const std::filesystem::path& folder, const std::string& point) {
 
 // KYTY_GAME_READONLY=0: the game may change the files of its own folder, as it could before.
 // KYTY_MODS=0: no mods folder. KYTY_MODS_DIR=<folder>: where it is, else "mods" in the folder that the engine runs in,
-// where its other folders are.
+// where its other folders are. KYTY_MODS_CODE=1: also program code from there, which runs on this PC with the player's
+// rights; only for a switch that is set by hand.
 void MountGameFolder(const std::filesystem::path& folder) {
 	const auto off = [](const char* value) { return value != nullptr && std::strcmp(value, "0") == 0; };
 	const bool read_only = !off(KYTY_GETENV("KYTY_GAME_READONLY"));
@@ -967,19 +970,31 @@ void MountGameFolder(const std::filesystem::path& folder) {
 		std::printf("game-folder: the game may change it (KYTY_GAME_READONLY=0)\n");
 	}
 
-	const char*                 set = KYTY_GETENV("KYTY_MODS_DIR");
-	const std::filesystem::path mods_folder(set != nullptr && set[0] != '\0' ? set : "mods");
-	if (off(KYTY_GETENV("KYTY_MODS"))) {
-		std::error_code error;
-		if (std::filesystem::is_directory(mods_folder, error)) {
-			std::printf("mods: the mods folder is off (KYTY_MODS=0)\n");
+	const char* const set  = KYTY_GETENV("KYTY_MODS_DIR");
+	const bool        own  = set != nullptr && set[0] != '\0';
+	const char* const code = KYTY_GETENV("KYTY_MODS_CODE");
+	try { // the text of the switch may be no path on this PC (Windows code pages)
+		const std::filesystem::path mods_folder(own ? set : "mods");
+		std::error_code             error;
+		const bool                  there = std::filesystem::is_directory(mods_folder, error);
+		if (off(KYTY_GETENV("KYTY_MODS"))) {
+			if (there) {
+				std::printf("mods: the mods folder is off (KYTY_MODS=0)\n");
+			}
+		} else if (!there && own) {
+			std::printf("mods: no mods are used: KYTY_MODS_DIR is not a folder on this PC\n");
+		} else if (there) {
+			if (const auto mods = ModsFolder::Load(
+			        mods_folder, Common::IsArchivePath(folder) ? Common::GetArchiveHostPath(folder) : folder,
+			        [](const std::string& name) { return g_mount_points->ResolvePath("/app0/" + name); },
+			        code != nullptr && std::strcmp(code, "1") == 0);
+			    mods != nullptr) {
+				g_mount_points->SetMods("/app0", mods);
+				g_mount_points->SetMods("/hostapp", mods);
+			}
 		}
-	} else if (const auto mods = ModsFolder::Load(
-	               mods_folder, Common::IsArchivePath(folder) ? Common::GetArchiveHostPath(folder) : folder,
-	               [](const std::string& name) { return g_mount_points->ResolvePath("/app0/" + name); });
-	           mods != nullptr) {
-		g_mount_points->SetMods("/app0", mods);
-		g_mount_points->SetMods("/hostapp", mods);
+	} catch (const std::exception&) {
+		std::printf("mods: no mods are used: KYTY_MODS_DIR cannot be read as a folder\n");
 	}
 	std::fflush(stdout);
 }
@@ -1014,6 +1029,11 @@ void Umount(const std::string& folder_or_point) {
 std::filesystem::path GetRealFilename(const std::string& mounted_file_name) {
 
 	return g_mount_points->ResolvePath(mounted_file_name);
+}
+
+std::filesystem::path GetRealCodeFilename(const std::string& mounted_file_name) {
+
+	return g_mount_points->Resolve(mounted_file_name, true).path;
 }
 
 // NOLINTNEXTLINE(readability-function-cognitive-complexity)

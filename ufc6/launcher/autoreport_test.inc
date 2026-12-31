@@ -236,6 +236,13 @@ static int AtSweep(void)
         { "DLSS: on, model folder C:\\Games\\UFC 6\\dlss", "DLSS: on, model folder <path>" },
         { "open \"C:\\x y\\z.txt\" again", "open \"<path>\" again" },
         { "driver v1.3.5.1 at 10.0.0.1:80", "driver v1.3.5.1 at <address>:80" },
+        { "mods:   JohnSmith.dll (new)", "mods:   <...>" }, { "mods:   Dave.Petersen-photo.sys (new)", "mods:   <...>" }, { "mods:   0171555123.bin (new)", "mods:   <...>" },
+        { "mods:   Data/Win32/glove_red.bin", "mods:   <...>" }, { "mods:   Anna_Kowalska.h", "mods:   <...>" },
+        { "mods: left out: assets/JohnSmith.dll: a link out of the mods folder is not followed", "mods: left out: <...>" },
+        { "mods: left out: Dave.Petersen-photo.sys: program code is not used from a mod", "mods: left out: <...>" },
+        { "game-folder: read-only for the game, refused to create 0171555123.bin", "game-folder: read-only for the game, refused to <...>" },
+        { "mods: 4 files from the mods folder: 2 in place of the game's own, 2 new to the game", "mods: 4 files from the mods folder: 2 in place of the game's own, 2 new to the game" },
+        { "game-folder: the game used 2 of 26 mod files (looked for 3 times), 1 writes refused", "game-folder: the game used 2 of 26 mod files (looked for 3 times), 1 writes refused" },
         { "pad: gamepad 1 (Max's pad) is player 1", "pad: gamepad 1 (<...>) is player 1" } };
     for (int i = 0; i < (int)(sizeof WANT / sizeof WANT[0]); i++) if (!AtSwept(WANT[i][0], &none, 1, WANT[i][1])) return 9251;
 

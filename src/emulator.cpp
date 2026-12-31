@@ -174,7 +174,7 @@ static void LoadElf(const std::filesystem::path& elf, bool dbg_print_reloc = fal
 	auto* rt = Common::Singleton<Loader::RuntimeLinker>::Instance();
 
 	auto* program = rt->LoadProgram(
-	    Libs::LibKernel::FileSystem::GetRealFilename(Common::PathToGenericString(elf)));
+	    Libs::LibKernel::FileSystem::GetRealCodeFilename(Common::PathToGenericString(elf)));
 
 	if (dbg_print_reloc) {
 		program->dbg_print_reloc = true;
