@@ -884,6 +884,7 @@ void CheckDepthPasses(VulkanHarness &vulkan, bool check) {
     Require(name, what, seen.hits >= (htile ? 35 : 60), std::to_string(seen.hits) + " of the draws into a depth target alone are hits");
    }
   }
+  std::printf("[gpu]     %-32s %lld hits without an end\n", name, static_cast<long long>(HitsWithoutEnd(DrawTemplateCounts::TheBook().TakeLine({}))));
   Require(name, "depth passes", wrong.empty(), wrong);
   const auto line = DrawTemplateCounts::TheBook().TakeLine({});
   Require(name, "check mode", !check || (line.find(" verify-diff=0/") != std::string::npos && line.find(" verify-diff=0/0 ") == std::string::npos), line);

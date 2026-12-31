@@ -102,18 +102,23 @@ enum Field : uint32_t {
 	BufSame,
 	BufFull,
 	NewCombo,
+	// Of the hits: those whose draw command was really recorded, and those given up on purpose before it. Every hit is one of
+	// them, or it is a draw that is missing in the picture. (Behind Reasons: they are read after the hits, see Count.)
+	Drawn,
+	GivenUp,
 	Entries, // valid entries of the table now: the only one that can also fall
 	FieldCount
 };
 using Sums = std::array<uint64_t, FieldCount>;
 
-// One thread writes, any thread may read.
+// One thread writes, any thread may read. (Release and acquire: who sees a hit also sees that every hit before it was drawn or
+// given up. On x86 these are the same instructions as without.)
 class Count {
 public:
 	void Add(uint64_t more = 1u) noexcept {
-		m_value.store(m_value.load(std::memory_order_relaxed) + more, std::memory_order_relaxed);
+		m_value.store(m_value.load(std::memory_order_relaxed) + more, std::memory_order_release);
 	}
-	[[nodiscard]] uint64_t Get() const noexcept { return m_value.load(std::memory_order_relaxed); }
+	[[nodiscard]] uint64_t Get() const noexcept { return m_value.load(std::memory_order_acquire); }
 
 private:
 	static_assert(std::atomic<uint64_t>::is_always_lock_free);
@@ -251,6 +256,9 @@ struct WorkerDraws {
 			line += " none";
 		}
 	}
+	// Since the start, for the launcher (tries.inc): `of` hits are drawn or given up. A thread that is between its hit and its
+	// draw while the line is made is short of one: at most one for each table.
+	add(" | drawn=%" PRIu64 " given-up=%" PRIu64 " of=%" PRIu64, all[Drawn], all[GivenUp], all[Reasons + uint32_t {Hit}]);
 	add(" | tables=%u MiB=%.1f", tables, static_cast<double>(table_bytes) / (1024.0 * 1024.0));
 	// (Nothing is off because of Multi-thread rendering.)
 	if (workers.all == 0) {

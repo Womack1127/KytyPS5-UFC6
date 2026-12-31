@@ -4005,8 +4005,16 @@ bool RenderExecutor::DrawTemplateLookup(CommandBuffer& buffer, const DrawCallInf
 	}
 	tag.last_frame = cur_frame;
 	m_draw_template_active.hit                = true;
+	m_draw_template_active.undrawn            = true; // (Until EndTemplateHit.)
 	counts.AddAt(TemplateCounts::Reasons, TemplateCounts::Hit);
 	return true;
+}
+
+void RenderExecutor::EndTemplateHit(bool drawn) noexcept {
+	if (m_draw_template_active.undrawn) {
+		m_draw_template_active.undrawn = false;
+		m_draw_template_counts->Add(drawn ? TemplateCounts::Drawn : TemplateCounts::GivenUp);
+	}
 }
 
 void RenderExecutor::VerifyTemplateBuffersPreSync(const DrawRenderState& state) {
@@ -4788,8 +4796,9 @@ static void LogDrawStateIfNeeded(const CommandBuffer& buffer, const DrawCallInfo
 	                  draw.index_count, index_addr);
 }
 
-static void EmitDrawPrimitives(const HW::UserConfig& ucfg, vk::CommandBuffer vk_buffer,
-                               const DrawCallInfo& draw, const DrawEmitInfo& emit, uint64_t vertex_hash) {
+// Returns how many draw commands it has recorded.
+static uint32_t EmitDrawPrimitives(const HW::UserConfig& ucfg, vk::CommandBuffer vk_buffer,
+                                   const DrawCallInfo& draw, const DrawEmitInfo& emit, uint64_t vertex_hash) {
 	const uint32_t instances = Crowd::Instances(vertex_hash, draw.instance_count);
 	switch (ucfg.GetPrimType()) {
 		case Prospero::PrimitiveType::kPointList:
@@ -4809,7 +4818,7 @@ static void EmitDrawPrimitives(const HW::UserConfig& ucfg, vk::CommandBuffer vk_
 				vk_buffer.draw(draw.index_count, instances, emit.first_vertex,
 				               emit.first_instance);
 			}
-			break;
+			return 1;
 		case Prospero::PrimitiveType::kQuadListLegacy:
 			EXIT_NOT_IMPLEMENTED((draw.index_count & 0x3u) != 0);
 			for (uint32_t i = 0; i < draw.index_count; i += 4) {
@@ -4821,9 +4830,10 @@ static void EmitDrawPrimitives(const HW::UserConfig& ucfg, vk::CommandBuffer vk_
 					               emit.first_instance);
 				}
 			}
-			break;
+			return draw.index_count / 4u;
 		default: EXIT("unknown primitive type: %u\n", static_cast<uint32_t>(ucfg.GetPrimType()));
 	}
+	return 0;
 }
 
 // KYTY_DEBUG_IMAGE_USERS=<guest address, hex> prints, every 5 s, each kind of draw that binds an
@@ -6165,6 +6175,7 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
 		    const DrawIndexBufferSource& index_source, const HW::UserConfig& ucfg) {
 			auto& payload  = self.m_draw_template_payloads[self.m_draw_template_active.slot];
 			auto& pipeline = *payload.pipeline;
+			uint32_t recorded = 0; // draw commands
 
 			PreparedVertexBuffers vertex_bindings;
 			PreparedIndexBuffer   index_binding;
@@ -6253,7 +6264,10 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
 					vk_buffer.bindPipeline(vk::PipelineBindPoint::eGraphics, pipeline.pipeline);
 					recorded_state.pipeline = pipeline.pipeline;
 				}
-				EmitDrawPrimitives(ucfg, vk_buffer, draw, emit, state.VertexInfo(0).stage.program->shader_hash);
+				recorded = EmitDrawPrimitives(ucfg, vk_buffer, draw, emit, state.VertexInfo(0).stage.program->shader_hash);
+				if (recorded != 0) [[likely]] { // (What the call says, not that this line was reached.)
+					self.EndTemplateHit(true);
+				}
 				CountCardDraw(draw.instance_count);
 				if (payload.has_shader_write) {
 					buffer.DeferShaderWriteBarrier(payload.write_stages);
@@ -6762,6 +6776,7 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
 		                   g_render_debug_counters.image_barriers.load(std::memory_order_relaxed)};
 	}
 	const bool mesh_active = state.VertexInfo(0).stage.program->stage == ShaderType::Mesh;
+	uint32_t   recorded_draws = 0; // by EmitDrawPrimitives, for EndTemplateHit
 	const bool gpu_args    = draw.indirect_args != 0;
 	uint32_t   mesh_groups = 0;
 	if (mesh_active) {
@@ -7019,6 +7034,7 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
 	}
 	if (found_pipeline == nullptr) [[unlikely]] {
 		Cold::LogAsyncPipelineSkip(state);
+		EndTemplateHit(false); // (The check mode: the pipeline is not ready.)
 		return;
 	}
 	auto& pipeline = *found_pipeline;
@@ -7332,7 +7348,7 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
 			vk_buffer.drawIndexedIndirect(records.Handle(), gpu_output + MeshIndirectArgs::RecordOffset, 1,
 			                              sizeof(vk::DrawIndexedIndirectCommand));
 		} else {
-			EmitDrawPrimitives(ucfg, vk_buffer, draw, emit, state.VertexInfo(0).stage.program->shader_hash);
+			recorded_draws = EmitDrawPrimitives(ucfg, vk_buffer, draw, emit, state.VertexInfo(0).stage.program->shader_hash);
 		}
 	}
 	CountCardDraw(draw.instance_count);
@@ -7380,6 +7396,9 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
 	}
 	// Step 2: KYTY_VERIFY_DRAW_TEMPLATE=1 comparison on hits, or record new template on miss.
 	if (m_draw_template_active.hit || m_draw_template_active.eligible) [[unlikely]] {
+		if (recorded_draws != 0) { // (The check mode's hits: this way has drawn them.)
+			EndTemplateHit(true);
+		}
 		Cold::FinishDrawTemplate(*this, buffer, state, vertex_stages, rendering, feedback_aspects,
 		                         stages, found_pipeline, shader_write_stages);
 	}
@@ -7610,6 +7629,9 @@ void RenderExecutor::DrawIndex(uint64_t submit_id, CommandBuffer& buffer,
 		                           topology, primitive_restart);
 		m_color_slot_filter = ~0u;
 		if (!prepared || ForkBailed()) {
+			if (ForkBailed()) { // (Not when it is only not prepared: a hit that ends so is a draw that is missing.)
+				EndTemplateHit(false);
+			}
 			g_pm4_ops.outcome = Pm4OpTimer::NotPrepared;
 			ResetBindings();
 			return;

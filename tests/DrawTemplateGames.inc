@@ -220,7 +220,7 @@ void CheckRandomGames(VulkanHarness &vulkan, bool check) {
   };
   const uint32_t from = number("SEED", 1), count = number("SEEDS", 40), steps = number("STEPS", 120);
   uint64_t hits = 0, depth_draws = 0, depth_hits = 0, looked = 0;
-  uint32_t bad = 0;
+  uint32_t bad = 0, unended = 0;
   std::string first;
   for (uint32_t seed = from; seed < from + count; seed++) {
     const auto wanted = RandomGame::Play(vulkan, seed, steps, false);
@@ -232,16 +232,18 @@ void CheckRandomGames(VulkanHarness &vulkan, bool check) {
         at = i;
       }
     }
+    unended += HitsWithoutEnd(DrawTemplateCounts::TheBook().TakeLine({})) != 0;
     if (differ != 0 && bad++ == 0) {
       first = "game " + std::to_string(seed) + ": " + std::to_string(differ) + " of " + std::to_string(seen.seen.size()) + " values differ, first " + std::to_string(at) +
               "; its steps (d: into a depth target alone):" + seen.story;
     }
     hits += seen.hits, depth_draws += seen.depth_draws, depth_hits += seen.depth_hits, looked += seen.seen.size();
   }
-  std::printf("[gpu]     %-32s %u games, %llu hits, %llu draws into a depth target alone (%llu of them hits), %llu values compared, %u games differ\n", name, count,
+  std::printf("[gpu]     %-32s %u games, %llu hits, %llu draws into a depth target alone (%llu of them hits), %llu values compared, %lld hits without an end, %u games differ\n", name, count,
               static_cast<unsigned long long>(hits), static_cast<unsigned long long>(depth_draws), static_cast<unsigned long long>(depth_hits),
-              static_cast<unsigned long long>(looked), bad);
+              static_cast<unsigned long long>(looked), static_cast<long long>(HitsWithoutEnd(DrawTemplateCounts::TheBook().TakeLine({}))), bad);
   Require(name, "games", bad == 0, std::to_string(bad) + " of " + std::to_string(count) + " games look different. " + first);
+  Require(name, "hits", unended == 0, std::to_string(unended) + " games have a hit that was neither drawn nor given up");
   Require(name, "depth target alone", depth_hits > 2 * uint64_t{count}, std::to_string(depth_hits) + " draws into a depth target alone are hits");
   Require(name, "hits", hits > count && depth_draws > 5 * uint64_t{count}, "too few to say anything");
   const auto line = DrawTemplateCounts::TheBook().TakeLine({});

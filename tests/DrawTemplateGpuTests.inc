@@ -107,7 +107,7 @@ public:
   static constexpr const char *Name = "DrawTemplate";
   static constexpr uint32_t Extent = 32;
   static constexpr uint64_t Base = 0x0000000208000000ull;
-  static constexpr uint64_t Size = 0x100000;
+  static constexpr uint64_t Size = 0x400000; // (Behind the first 0x100000: DepthTargetGames.inc.)
   static constexpr uint64_t Constants = Base + 0x38000, Texture = Base + 0x40000, Written = Base + 0x50000;
   // Larger than what the engine binds as a copy: it goes to the card, and a template can keep it.
   static constexpr uint64_t Large = Base + 0x60000;
@@ -427,6 +427,17 @@ private:
   uint32_t m_writes = 0;
 };
 
+uint64_t LineNumber(const std::string &line, std::string_view name);
+// Since the program began: every hit of a template was drawn or given up on purpose. To be asked while no draw is on its way.
+int64_t HitsWithoutEnd(const std::string &line) {
+  return static_cast<int64_t>(LineNumber(line, " of=") - LineNumber(line, " drawn=") - LineNumber(line, " given-up="));
+}
+void RequireHitsEnded(const char *name) {
+  const auto line = DrawTemplateCounts::TheBook().TakeLine({});
+  Require(name, "hits",
+          line.find(" | drawn=") != std::string::npos && HitsWithoutEnd(line) == 0,
+          "a hit was neither drawn nor given up: " + line);
+}
 uint64_t LineNumber(const std::string &line, std::string_view name) {
   const auto at = line.find(name);
   return at == std::string::npos ? 0 : std::strtoull(line.c_str() + at + name.size(), nullptr, 10);

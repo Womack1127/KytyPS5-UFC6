@@ -46,8 +46,11 @@ void TestLine() {
 	const auto both = [&](uint32_t field, uint64_t value) { window[field] = all[field] = value; };
 	Same(Line(window, all, 0.0, 0, 0, 1, 1048576),
 	     "draw-template: hits=0/0 (0.0%) entries=0 us/hit=0.00 us/miss=0.00 submits/f=0.0 patch-buf=0.00 patch-img=0 "
-	     "verify-diff=0/0 | miss: | tables=1 MiB=1.0 mt=-\n", "an empty line");
+	     "verify-diff=0/0 | miss: | drawn=0 given-up=0 of=0 | tables=1 MiB=1.0 mt=-\n", "an empty line");
 	both(Reasons + uint32_t {Hit}, 600);
+	all[Reasons + uint32_t {Hit}] = 5600; // since the start
+	all[Drawn]                    = 5590;
+	all[GivenUp]                  = 9;
 	both(Reasons + uint32_t {NoEntry}, 300);
 	both(Reasons + uint32_t {TargetsMeta}, 100);
 	both(Entries, 77);
@@ -65,14 +68,14 @@ void TestLine() {
 	                        "patch-buf=1.50 patch-img=5 verify-diff=0/0 | miss: no-entry=300 rt-meta=100";
 	const std::string new_parts = " | rt-meta: d-pfill=100 | new: cx=50.0% prog=0.0% topo=0.0% vtx=0.0% img=10.0% smp=0.0% "
 	                              "combo=1.0%";
-	Same(Line(window, all, 1.0 / 3000.0, 80, 10, 2, 124781824), old + new_parts + " | tables=2 MiB=119.0 mt=-\n", "without the check mode");
+	Same(Line(window, all, 1.0 / 3000.0, 80, 10, 2, 124781824), old + new_parts + " | drawn=5590 given-up=9 of=5600 | tables=2 MiB=119.0 mt=-\n", "without the check mode");
 	both(BufKept, 10);
 	both(BufSame, 20);
 	both(BufFull, 7);
 	both(BufReasons + 0u, 3);
 	both(BufReasons + 6u, 4);
 	const std::string buffers = " | buf: kept=10 same=20 full=7 (vsharp=3 cpu-dirty=4)";
-	Same(Line(window, all, 1.0 / 3000.0, 80, 10, 2, 124781824), old + buffers + new_parts + " | tables=2 MiB=119.0 mt=-\n", "with buffers");
+	Same(Line(window, all, 1.0 / 3000.0, 80, 10, 2, 124781824), old + buffers + new_parts + " | drawn=5590 given-up=9 of=5600 | tables=2 MiB=119.0 mt=-\n", "with buffers");
 
 	// A line that was made between two counts of one draw: the second one comes in the next line, without the first.
 	Sums late {};
@@ -80,14 +83,14 @@ void TestLine() {
 	late[MetaReasons + 26u] = 1;
 	Same(Line(late, late, 0.0, 0, 0, 1, 1048576),
 	     "draw-template: hits=0/0 (0.0%) entries=0 us/hit=0.00 us/miss=0.00 submits/f=0.0 patch-buf=0.00 patch-img=0 "
-	     "verify-diff=0/0 | miss: | buf: kept=0 same=0 full=0 (cpu-dirty=1) | rt-meta: d-pfill=1 | tables=1 MiB=1.0 mt=-\n",
+	     "verify-diff=0/0 | miss: | buf: kept=0 same=0 full=0 (cpu-dirty=1) | rt-meta: d-pfill=1 | drawn=0 given-up=0 of=0 | tables=1 MiB=1.0 mt=-\n",
 	     "a count that came late");
 
 	// The check mode: since the start, and the names add up to verify-diff.
 	both(Checked, 600);
 	auto text = Line(window, all, 1.0 / 3000.0, 80, 10, 2, 124781824);
 	Check(text.find(" verify-diff=0/600 ") != std::string::npos, "checked, no difference");
-	Check(text.find(" combo=1.0% | diff: none | tables=2 ") != std::string::npos, "no difference has a word of its own");
+	Check(text.find(" combo=1.0% | diff: none | drawn=5590 given-up=9 of=5600 | tables=2 ") != std::string::npos, "no difference has a word of its own");
 	uint64_t sum = 0;
 	for (uint32_t i = 0; i < DiffCount; i++) {
 		all[Diffs + i] = 1000u + i; // (Not in the window: they are older than it.)
@@ -95,7 +98,7 @@ void TestLine() {
 	}
 	text = Line(window, all, 1.0 / 3000.0, 80, 10, 2, 124781824);
 	Check(text.find(" | diff: pipe=1000 target=1001 state=1002 bias=1003 stencil=1004 mask=1005 push=1006 desc=1007 buf=1008 "
-	                "image=1009 write=1010 after=1011 | tables=2 MiB=119.0 mt=-\n") != std::string::npos, "each difference by its name");
+	                "image=1009 write=1010 after=1011 | drawn=5590 given-up=9 of=5600 | tables=2 MiB=119.0 mt=-\n") != std::string::npos, "each difference by its name");
 	Check(Number(text, "verify-diff=") == sum, "verify-diff is the sum of the names");
 	// Multi-thread rendering: the workers' hits and draws in this window. Quiet windows after that say so, too.
 	Check(Line({}, {}, 0.0, 0, 0, 1, 1048576, {5, 12, 34}).ends_with(" | tables=1 MiB=1.0 mt=worker-hits:5/12\n"),
@@ -114,6 +117,8 @@ void TestLine() {
 struct Said {
 	uint64_t hits = 0, asked = 0, no_entry = 0, kept = 0, full = 0, patched = 0, clamped = 0;
 	uint64_t differ = 0, checked = 0, stencil = 0, lines = 0;
+	uint64_t of = 0, drawn = 0, given_up = 0; // since the start
+	int64_t  most_open = 0;                   // hits that a line had without their end, at most
 	void Take(const std::string& line) {
 		hits += Number(line, "hits=");
 		asked += Number(line, "/");
@@ -125,6 +130,8 @@ struct Said {
 		differ  = Number(line, "verify-diff="); // since the start
 		checked = Number(line, "verify-diff=" + std::to_string(differ) + "/");
 		stencil = Number(line, "stencil=");
+		of = Number(line, " of="), drawn = Number(line, " drawn="), given_up = Number(line, " given-up=");
+		most_open = std::max(most_open, static_cast<int64_t>(of - drawn - given_up));
 		lines++;
 	}
 };
@@ -144,6 +151,7 @@ void OneDraw(Thread& counts, uint64_t i) { // (As DrawTemplateLookup, ExecuteDra
 		if (i % 5u == 0) {
 			counts.AddAt(Diffs, DiffStencil);
 		}
+		counts.Add(i % 7u == 0 ? GivenUp : Drawn);
 	}
 }
 void Exact(const Said& said, uint64_t threads) {
@@ -159,6 +167,9 @@ void Exact(const Said& said, uint64_t threads) {
 	          said.patched == threads * hits * 2u, "buffers");
 	Check(said.checked == threads * hits && said.differ == threads * stencil && said.stencil == threads * stencil,
 	      "the check mode's counts");
+	// Every hit has its end, exactly. While the threads count, a line may be short of one for each of them, never of more.
+	Check(said.of == threads * hits && said.drawn + said.given_up == said.of && said.given_up != 0, "each hit is drawn or given up");
+	Check(said.most_open <= static_cast<int64_t>(threads), "more hits without an end than there are threads");
 }
 
 // Four tables count at once, a fifth thread takes lines all the time, and two tables end while the others go on.
