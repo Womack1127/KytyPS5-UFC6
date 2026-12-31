@@ -1718,7 +1718,7 @@ void TestFrames(Lines&& lines) {
 	Check(!FrameCensus::Taking() && !FrameCensus::g_census.Busy(), "a frame is still taken behind the end");
 	std::fflush(stdout);
 	const auto all     = lines();
-	uint32_t   windows = 0, frames = 0, timed = 0;
+	uint32_t   windows = 0, frames = 0, timed = 0, light = 0;
 	bool       here = false;
 	for (size_t i = before; i < all.size(); i++) {
 		if (all[i].starts_with("gt-time: n=") && !all[i].starts_with("gt-time: n=0 ")) {
@@ -1735,6 +1735,7 @@ void TestFrames(Lines&& lines) {
 			unsigned long long draws = 0, counted = 0, steps = 0, counted_steps = 0;
 			Check(std::sscanf(all[i].c_str(), "gt-frame: draws=%llu/%llu steps=%llu/%llu passes=1 ", &draws, &counted, &steps, &counted_steps) == 4 && (draws == 10 || draws == 100) && counted == draws &&
 			          steps == 1 && counted_steps == 1, "not one whole frame: " + all[i]);
+			light += draws == 10 ? 1u : 0u;
 			Check(i + 3u < all.size() && all[i + 1u] == "gt-frame-passes: shadow 64x64=1/1/" + std::to_string(draws) + "\n" && all[i + 2u].starts_with("gt-frame-shaders: kinds=1 | shadow-") &&
 			          all[i + 3u].starts_with("gt-frame-steps: kinds=1 groups=1 | "), "the lines behind it: " + all[i]);
 			Check(i + 4u == all.size() || all[i + 4u].starts_with("gt-where: first=") || all[i + 4u].starts_with("gt-thread-name: "), "something behind the last lines of the block: " + all[i]);
@@ -1743,6 +1744,8 @@ void TestFrames(Lines&& lines) {
 	}
 	// (A frame can be under way when the lines are written, or when all ends.)
 	Check(timed >= 3 && windows >= 8 && frames >= 8 && taken >= frames && taken <= 5u * (windows + 1u), "frames taken, and lines about them", taken, frames);
+	// (Any frame will do in the last sixth of the time, which can be all that a busy computer leaves.)
+	Check(light <= 2, "frames with less than 9 of 10 of the usual draws were taken", light, 0);
 #ifdef _WIN32
 	_putenv_s("KYTY_GT_FRAME", "0");
 #else
