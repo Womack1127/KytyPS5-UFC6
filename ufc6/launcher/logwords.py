@@ -35,7 +35,7 @@ NAMES = '''NVIDIA GeForce RTX GTX Ti SUPER Super Laptop AMD Radeon RX XT XTX GRE
     Celeron Arc Iris Xe UHD HD Graphics Microsoft Windows Pro proprietary compiler driver Mesa RADV NVK'''
 GAME = '''Fork Womack1127 KytyPS5 UFC6 Func Job Job1 Job2 Job3 Job4 Job5 Job6 Job7 Job8 eboot
     Output native temporal upsample upscaler available quality mode DLSS'''             # and the patches that launch.c adds to the file below
-# The names in the measuring lines (MEASURES in launch.c) of the engine of test version 7. They are here so that a list that was not
+# The names in the measuring lines (MEASURES in launch.c) of the engine of test versions 7 and 8. They are here so that a list that was not
 # made again never costs a measurement.
 MEASURING = '''gt where cache buffers draw stops first wait cpu regs tests find start record events fork idle card upload join cap other draws disp fps
     looks targets textures views bda pipeline rest buf vtx tex rt pso all range miss make slow written vi map dead back both new void maps slows vis
@@ -44,7 +44,10 @@ MEASURING = '''gt where cache buffers draw stops first wait cpu regs tests find 
     speed timers said yes now priority above normal Windows on line every seconds KYTY GT WHERE
     fork fork2 frames workers given third quarter fifth short label flush compute buffer state sync handed kept dropped stopped not started waits early
     unguarded search view create upload prune pass program submit texel table kind held other again redone second ready began cost ns work ms replay
-    ahead replayed copyKiB prepared command runs middle long late times join guard last off never held core reserve physical fast gpu spec worker'''
+    ahead replayed copyKiB prepared command runs middle long late times join guard last off never held core reserve physical fast gpu spec worker
+    frame passes shaders steps shadow depth scene screen flat ui none kinds groups crowd instanced pipes
+    time avg p50 p95 p99 shown fights threads cores speed gpu worker worker2 ahead submit present record readback upload pipeline shader main game other unnamed rest
+    whole windows seconds are fight FPS median lowest highest low ms thread'''
 # The texts of C++ errors (what() of an exception), from Microsoft's library and the ones of the language: they stand in the last words of a crash.
 # Windows' own files whose names look like a serial number, and the functions of Windows in which a thread waits, starts or talks to the card ("thread-stacks:"):
 # the names of other functions stay, too (SweepPlaceGood), but not on a PC whose player is called User, Thread or Win.

@@ -1,0 +1,4 @@
+gt-frame: draws=26/26 steps=5/5 passes=12 indices=26k indirect=1 instanced=5/74 vertex=17 pipes=6 targets=11 | shadow=3/4/9/14k depth=1/1/4/2400 scene=2/2/7/9001 screen=2/2/2/6 flat=1/1/1/6 ui=1/1/2/84 none=1/1/1/12 | crowd=3/60/2
+gt-frame-passes: shadow 8192x8192:2048x2048=2/3/8 1024x1024=1/1/1 | depth 2560x1440=1/1/4 | scene 2560x1440x5=1/1/6 2560x1440x1=1/1/1 | screen 1280x720x1=2/2/2 | flat 2560x1440x1=1/1/1 | ui 2560x1440x1=1/1/2 | none rest=1/1
+gt-frame-shaders: kinds=10 | shadow-a100000=6 scene-a200000-b200000=6 depth-a200000=4 shadow-52b4cf2=2/40 screen-a300000-b400000=2 ui-a400000-b500000=2/14 shadow-a100000-b100000=1 scene-52b4cf2-b300000=1/20 flat-a400000-b500000=1 none-a500000=1
+gt-frame-steps: kinds=2 groups=158 | c100000=3/0/151 c200000=2/1/7
