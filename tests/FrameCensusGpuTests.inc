@@ -20,8 +20,8 @@ void CheckFrameCensus(VulkanHarness &vulkan) {
     Scene scene(*graphics);
     auto &scheduler = scene.scheduler;
     // (The templates' key: the same registers have the same name in each frame.)
-    uint32_t place = 0, no_color = 0, tested = 1;
-    const auto key = [&] { scene.Key(0x10000000u | place | no_color << 16u | tested << 17u); };
+    uint32_t place = 0, no_color = 0, tested = 1, cleared = 0;
+    const auto key = [&] { scene.Key(0x10000000u | place | no_color << 16u | tested << 17u | cleared << 18u); };
     const auto viewport = [&](uint32_t x, uint32_t size) {
       const auto half = static_cast<float>(size) / 2;
       scene.registers.SetViewportScaleOffset(0, half, static_cast<float>(x) + half, -half, half, 0.5f, 0.5f);
@@ -49,6 +49,13 @@ void CheckFrameCensus(VulkanHarness &vulkan) {
       tested = on ? 1 : 0;
       key();
     };
+    const auto clear = [&](bool on) {
+      HW::RenderControl control{};
+      control.depth_clear_enable = on;
+      scene.registers.SetRenderControl(control);
+      cleared = on ? 1 : 0;
+      key();
+    };
     constexpr uint64_t arguments = Scene::Base + 0xb0000, threads = Scene::Base + 0xb1000;
     const std::array<uint32_t, 3> groups{2, 1, 1}, count{64, 1, 1};
     std::memcpy(reinterpret_cast<void *>(arguments), groups.data(), sizeof(groups));
@@ -70,7 +77,13 @@ void CheckFrameCensus(VulkanHarness &vulkan) {
       draw(1, 2);
       viewport(0, 16);
       draw(1, 1);
-      scene.Compute(1.0f);
+      scene.Compute(1.0f); // Behind it the second map goes on, and then that target is cleared and has another map.
+      viewport(16, 16);
+      draw(1, 1);
+      clear(true);
+      draw(1, 1);
+      clear(false);
+      draw(1, 1);
       viewport(0, Scene::Extent);
       depth_only(false);
       draw(4, 5); // Two color targets, and depth.
@@ -131,12 +144,12 @@ void CheckFrameCensus(VulkanHarness &vulkan) {
       }
     }
     const std::string wanted =
-        "gt-frame: draws=15/15 steps=4/4 passes=5 indices=111 indirect=0 instanced=10/32 vertex=0 pipes=";
+        "gt-frame: draws=18/18 steps=4/4 passes=7 indices=120 indirect=0 instanced=10/32 vertex=0 pipes=";
     Require(name, "first line", plain.starts_with(wanted), plain + "wanted: " + wanted);
     for (const char *part :
-         {" targets=3 | shadow=2/3/6/27 scene=1/1/5/60 screen=1/1/2/6 ui=1/1/2/18 | crowd=0/0/0\n",
-          "\ngt-frame-passes: shadow 32x32:16x16=2/3/6 | scene 32x32x2=1/1/5 | screen 32x32x2=1/1/2 | ui 32x32x2=1/1/2\n",
-          "\ngt-frame-shaders: kinds=4 | shadow-#=6/9 scene-#-#=5/20 screen-#-#=2 ui-#-#=2/6\n",
+         {" targets=3 | shadow=3/5/9/36 scene=1/1/5/60 screen=1/1/2/6 ui=1/1/2/18 | crowd=0/0/0\n",
+          "\ngt-frame-passes: shadow 32x32:16x16=3/5/9 | scene 32x32x2=1/1/5 | screen 32x32x2=1/1/2 | ui 32x32x2=1/1/2\n",
+          "\ngt-frame-shaders: kinds=4 | shadow-#=9/12 scene-#-#=5/20 screen-#-#=2 ui-#-#=2/6\n",
           "\ngt-frame-steps: kinds=1 groups=1 | #=4/3/1\n"}) {
       Require(name, "lines", plain.find(part) != std::string::npos, plain + "wanted: " + part);
     }

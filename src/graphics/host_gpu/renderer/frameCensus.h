@@ -27,7 +27,8 @@
 // gt-frame: the whole frame
 //   draws=a/b steps=a/b   draws and compute steps. a: written down here, b: what the engine's own counters say for the same frame ("draws=" and
 //             "disp=" of gt-where are their means). a and b differ: something is missing here (there is room for 8,192 of each), do not trust the rest.
-//   passes=   draws in a row to the same targets are one pass (see below). A compute step between them does not end it.
+//   passes=   draws in a row to the same targets are one pass. Without a color target (shadow, depth) a compute step between them ends it, and a draw that
+//             clears the target begins a new one: a game can use one target for its lights in turn, with a filter behind each.
 //   indices=  indices (vertices, where a draw has no index buffer), times the copies. From 10,000 on in thousands: 5448k.
 //   indirect= draws whose numbers the card makes (after its own culling, say). The engine does not know them: each counts as 1 index and 1 copy in indices=,
 //             instanced=, crowd= and the kinds, far too few. With many of them those numbers are a lower bound and no more.
@@ -38,7 +39,9 @@
 //     screen  3 or 4 vertices, one copy: a full-screen step. (Or a single picture of the menu: that cannot be told apart.)
 //     scene   with a depth or stencil test.     flat, ui   without one: flat in front of the frame's last scene draw, ui behind it.
 //     none    no target at all.
-//     maps: different targets of that kind; without a color target each viewport in it is one of its own, so that the maps of an atlas count each.
+//     maps: different targets of that kind; without a color target each viewport in it is one of its own, so that the maps of an atlas count each,
+//           and a draw that clears it begins another map. A LOWER BOUND: a target that is used again without the engine seeing it cleared counts once.
+//           The truth is between maps and passes, as long as no map is drawn in two goes.
 //   crowd=a/b/c   draws and copies with a vertex shader that is known as the crowd's (crowd.h). c: those of the draws that are kind shadow.
 // gt-frame-passes: the kinds again, by the targets' size, most draws first, each maps/passes/draws.
 //   8192x8192:1024x1024   a depth target, and the viewport in it where that is smaller.    1920x1080x5   five color targets.
@@ -65,8 +68,10 @@ struct Draw {
 	uint32_t width = 0, height = 0;                                // Of the targets.
 	uint32_t view_x = 0, view_y = 0, view_width = 0, view_height = 0; // The first viewport.
 	uint32_t names  = 0;                                           // Set by List: where its names begin.
+	uint32_t steps  = 0;                                           // Set by Frame: the compute steps in front of it.
 	uint8_t  colors = 0, buffers = 0;                              // How many names it has.
 	bool     tested = false, indirect = false; // indirect: the card makes its numbers, `indices` and `instances` are 1.
+	bool     clear  = false;                    // The depth target is cleared for it.
 };
 struct Step {
 	uint64_t shader = 0, groups = 0;
@@ -84,11 +89,12 @@ public:
 		m_names.insert(m_names.end(), buffers.begin(), buffers.end());
 		m_draws.push_back(draw);
 	}
-	void Append(const List& other) {
+	void Append(const List& other, uint32_t steps = 0) {
 		const auto from = static_cast<uint32_t>(m_names.size());
 		m_names.insert(m_names.end(), other.m_names.begin(), other.m_names.end());
 		for (auto draw: other.m_draws) {
 			draw.names += from;
+			draw.steps = steps;
 			m_draws.push_back(draw);
 		}
 	}
@@ -120,7 +126,7 @@ private:
 	std::vector<uint64_t> m_names;
 };
 
-// One frame. It never asks for memory while it is filled: what has no room is only counted.
+// One frame. It never asks for memory while it is filled: what has no room is only counted. (A worker's own list does, a few times in its first frame.)
 struct Frame {
 	static constexpr size_t MostDraws = 8192, MostNames = 65536, MostSteps = 8192;
 
@@ -139,17 +145,18 @@ struct Frame {
 		steps.clear();
 		lost = all_draws = all_steps = 0;
 	}
-	void Add(const Draw& draw, std::span<const uint64_t> colors, std::span<const uint64_t> buffers) {
+	void Add(Draw draw, std::span<const uint64_t> colors, std::span<const uint64_t> buffers) {
 		if (list.Fits(1, colors.size() + buffers.size())) [[likely]] {
+			draw.steps = static_cast<uint32_t>(steps.size());
 			list.Add(draw, colors, buffers);
 		} else {
 			lost++;
 		}
 	}
-	// The draws of a worker, now that they stand.
+	// The draws of a worker, now that they stand. (All workers' draws stand before a compute step is made.)
 	void Append(const List& draws) {
 		if (list.Fits(draws.Draws().size(), draws.Names())) [[likely]] {
-			list.Append(draws);
+			list.Append(draws, static_cast<uint32_t>(steps.size()));
 		} else {
 			lost += draws.Draws().size();
 		}
@@ -301,10 +308,12 @@ template <class IsCrowd>
 	std::array<std::map<Size, Sum>, Kinds>                                     sizes;
 	std::map<std::tuple<uint32_t, uint64_t, uint64_t>, Pair>                    shaders;
 	std::unordered_set<uint64_t>                                               vertex, pipes, targets;
-	std::map<std::pair<uint32_t, std::vector<uint64_t>>, bool>                 maps;
+	std::map<std::tuple<uint32_t, std::vector<uint64_t>, uint64_t>, bool>       maps;
 	std::vector<uint64_t>                                                      target, before;
 	uint64_t passes = 0, indices = 0, indirect = 0, instanced = 0, copies = 0, crowd_draws = 0, crowd_copies = 0, crowd_shadow = 0;
-	uint32_t kind_before = Kinds;
+	std::map<std::vector<uint64_t>, uint64_t> clears; // Of a target without colors, its viewport with it.
+	bool     clear_before = false;
+	uint32_t kind_before = Kinds, steps_before = 0;
 	for (size_t i = 0; i < draws.size(); i++) {
 		const auto& draw   = draws[i];
 		const auto  kind   = KindOf(draw, i >= behind);
@@ -320,9 +329,18 @@ template <class IsCrowd>
 			}
 		}
 		const auto all   = uint64_t {draw.indices} * draw.instances;
-		const bool pass  = target != before;
+		// (Clears in a row are one: a state that stays on, or a clear of its own for the target's stencil.)
+		const bool alone = draw.colors == 0 && draw.depth != 0;
+		const bool other = target != before || (alone && draw.steps != steps_before);
+		const bool clear = alone && draw.clear && (other || !clear_before);
+		const bool pass  = other || clear;
+		uint64_t   again = 0;
+		if (alone) {
+			auto& of = clears[target];
+			again    = of += clear ? 1u : 0u;
+		}
 		const bool begin = pass || kind != kind_before; // (Of this kind: full-screen steps and others can take turns in one pass.)
-		const bool map   = maps.try_emplace({kind, target}, true).second;
+		const bool map   = maps.try_emplace({kind, target, again}, true).second;
 		for (auto* sum: {&kinds[kind], &sizes[kind][size]}) {
 			sum->maps += map ? 1u : 0u;
 			sum->passes += begin ? 1u : 0u;
@@ -352,7 +370,9 @@ template <class IsCrowd>
 			targets.insert(draw.depth);
 		}
 		before.swap(target);
-		kind_before = kind;
+		kind_before  = kind;
+		steps_before = draw.steps;
+		clear_before = draw.clear;
 	}
 	const auto number = [](uint64_t n) { return std::to_string(n); };
 	const auto hash   = [](uint64_t n) {

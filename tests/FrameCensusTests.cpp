@@ -153,6 +153,50 @@ void TestLines() {
 	Same(Lines(frame, Crowd::IsCrowd), "gt-frame: draws=0/2 steps=1/3" + nothing + "gt-frame-steps: kinds=1 groups=2 | 5000000=1/0/2\n", "a frame with steps only");
 }
 
+// One target for four lights in turn, 50 draws each: what the numbers say of it, with and without a filter's step and a clear between them.
+void TestOneTargetInTurn() {
+	const auto shadow = [](bool step, bool clear, bool worker, uint32_t places) {
+		Frame frame;
+		frame.Room();
+		for (uint32_t light = 0; light < 4; light++) {
+			List list;
+			for (uint32_t i = 0; i < 50; i++) {
+				const Draw d {.vertex = 1, .depth = 1, .indices = 3, .width = 1024, .height = 1024, .view_x = light % places * 512, .view_width = 512, .view_height = 512, .clear = clear && i < 2};
+				if (worker) {
+					list.Add(d, {}, {});
+				} else {
+					frame.Add(d, {}, {});
+				}
+			}
+			frame.Append(list);
+			if (step) {
+				frame.Add({.shader = 2});
+			}
+		}
+		const auto text = Lines(frame, Crowd::IsCrowd);
+		const auto from = text.find("shadow=");
+		return text.substr(text.find(" passes=") + 1, 8) + " " + text.substr(from, text.find(' ', from) - from);
+	};
+	for (const bool worker: {false, true}) {
+		Same(shadow(false, false, worker, 1), "passes=1 shadow=1/1/200/600", "nothing between the lights");
+		Same(shadow(true, false, worker, 1), "passes=4 shadow=1/4/200/600", "a step between the lights");
+		Same(shadow(false, true, worker, 1), "passes=4 shadow=4/4/200/600", "a clear between the lights");
+		Same(shadow(true, true, worker, 1), "passes=4 shadow=4/4/200/600", "both");
+		Same(shadow(true, true, worker, 4), "passes=4 shadow=4/4/200/600", "each light has its place");
+		Same(shadow(true, true, worker, 2), "passes=4 shadow=4/4/200/600", "two places, used twice");
+		Same(shadow(false, false, worker, 2), "passes=4 shadow=2/4/200/600", "two places, used twice, and no clear seen");
+	}
+	// With a color target nothing changes: a step or a clear between the draws is no new pass.
+	Frame          frame;
+	const uint64_t color[] {7};
+	frame.Room();
+	for (uint32_t i = 0; i < 3; i++) {
+		frame.Add({.vertex = 1, .depth = 1, .indices = 9, .width = 64, .height = 64, .tested = true, .clear = true}, color, {});
+		frame.Add({.shader = 2});
+	}
+	Check(Lines(frame, Crowd::IsCrowd).find(" scene=1/1/3/27 ") != std::string::npos, "the picture's draws");
+}
+
 // A light's map that is no square counts as kind depth: the second line has room to show it next to the picture's own depth pass.
 void TestDepthSizes() {
 	Frame frame;
@@ -317,6 +361,9 @@ void TestWhich() {
 	is({140, 0}, {140, 0}, 140, 140, 2, "an empty flip for each frame");
 	is({140}, {30}, 30, 30, 9, "a menu behind the fight: any frame in the end, and few of them written down");
 	is({30}, {140}, 140, 140, 1, "a fight behind the menu");
+	std::vector<uint64_t> rare(300, 30);
+	rare[100] = 140; // Twice in the time that is left: 8 are written down behind each, and one in the end.
+	is({140}, rare, 30, 30, 17, "a heavy frame now and then");
 }
 
 // What a worker keeps back: as DrawForker uses it.
@@ -454,6 +501,7 @@ int main(int argc, char** argv) {
 	}
 	TestKinds();
 	TestLines();
+	TestOneTargetInTurn();
 	TestDepthSizes();
 	TestTooMany();
 	TestWhen();

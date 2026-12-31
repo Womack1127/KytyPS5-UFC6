@@ -4831,6 +4831,7 @@ static void EmitDrawPrimitives(const HW::UserConfig& ucfg, vk::CommandBuffer vk_
 	}
 	noted.tested   = noted.depth != 0 && (depth.depth_test_enable || depth.depth_write_enable || depth.stencil_test_enable);
 	noted.indirect = draw.indirect_args != 0;
+	noted.clear    = noted.depth != 0 && rendering.depth_stencil_attachment.depth_clear;
 	std::array<uint64_t, RENDER_COLOR_ATTACHMENTS_MAX>   colors;
 	std::array<uint64_t, ShaderVertexInputInfo::RES_MAX> buffers;
 	uint32_t                                             color_count = 0, buffer_count = 0;
