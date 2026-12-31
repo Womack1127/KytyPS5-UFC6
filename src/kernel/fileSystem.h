@@ -54,6 +54,10 @@ struct Lifecycle {
 
 void                  Mount(const std::filesystem::path& folder, const std::string& point);
 void                  Umount(const std::string& folder_or_point);
+// Mounts the game's own folder (or its .zar) as /app0 and /hostapp.
+void MountGameFolder(const std::filesystem::path& folder);
+// One line for the end of the log.
+void PrintGameFolderSummary();
 // Returns an empty path when the guest path has no mounted filesystem.
 std::filesystem::path GetRealFilename(const std::string& mounted_file_name);
 

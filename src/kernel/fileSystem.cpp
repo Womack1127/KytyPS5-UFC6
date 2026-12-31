@@ -854,6 +854,13 @@ void Mount(const std::filesystem::path& folder, const std::string& point) {
 	g_mount_points->Mount(folder, point);
 }
 
+void MountGameFolder(const std::filesystem::path& folder) {
+	Mount(folder, "/app0");
+	Mount(folder, "/hostapp");
+}
+
+void PrintGameFolderSummary() {}
+
 void Umount(const std::string& folder_or_point) {
 
 	g_mount_points->Umount(folder_or_point);

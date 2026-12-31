@@ -195,6 +195,7 @@ static void Execute(const std::filesystem::path& game_patch) {
 	    &patch_path);
 	Libs::Graphics::WindowRun();
 	Common::Closing::Begin();
+	Libs::LibKernel::FileSystem::PrintGameFolderSummary();
 	std::printf("Closed by the player\n");
 	std::fflush(stdout);
 	std::quick_exit(0);
@@ -222,8 +223,7 @@ void Run(const RunOptions& options) {
 			Log::WriteToConsoleAndLog(fmt::format("Title ID: {}\n", title_id));
 		}
 		if (!options.app0_dir.empty()) {
-			Libs::LibKernel::FileSystem::Mount(options.app0_dir, "/app0");
-			Libs::LibKernel::FileSystem::Mount(options.app0_dir, "/hostapp");
+			Libs::LibKernel::FileSystem::MountGameFolder(options.app0_dir);
 			MountSandboxDirs();
 			auto* rt = Common::Singleton<Loader::RuntimeLinker>::Instance();
 			Libs::InitAll(rt->Symbols());
@@ -261,8 +261,7 @@ void Run(const RunOptions& options) {
 	ok = at_quick_exit(Common::Subsystems::EmergencyShutdownActive);
 	EXIT_NOT_IMPLEMENTED(ok != 0);
 
-	Libs::LibKernel::FileSystem::Mount(options.app0_dir, "/app0");
-	Libs::LibKernel::FileSystem::Mount(options.app0_dir, "/hostapp");
+	Libs::LibKernel::FileSystem::MountGameFolder(options.app0_dir);
 
 	MountSandboxDirs();
 
