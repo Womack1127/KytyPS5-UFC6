@@ -18,10 +18,12 @@ static const struct { const wchar_t *name; int sets, on; } TRIES[NTRIES] = {
     { L"base", 0, -1 }, { L"desc", 1 | 2, TRY_BASE }, { L"check", 1 | 2 | 4 | 8 | 16, TRY_DESC }, { L"draw", 1 | 2 | 4, TRY_CHECK } };
 
 /* The order of the games, one row after the other, -1 = the row's end; what is locked is left out. TP_FIRST once; TP_CHECK round and round
-   while no check game has said yes or no; TP_ROUND from then on. */
+   while no check game has said yes or no; TP_ROUND from then on. "desc" is in none of them any more: the engine's descriptor buffers alone brought no
+   more frames a second, and in test 8 a game with them ended badly on three of six PCs. "check" and "draw" are built on them all the same: the engine
+   takes no stored draw without them. So "desc" still says what is switched on and what is locked with what. */
 enum { TP_FIRST, TP_CHECK, TP_ROUND, NTRYPLANS };
 static const signed char TRY_PLAN[NTRYPLANS][5] = {
-    { TRY_BASE, TRY_DESC, TRY_DESC, TRY_CHECK, -1 }, { TRY_BASE, TRY_DESC, TRY_CHECK, -1 }, { TRY_BASE, TRY_DRAW, TRY_DESC, -1 } };
+    { TRY_BASE, TRY_CHECK, -1 }, { TRY_BASE, TRY_CHECK, -1 }, { TRY_BASE, TRY_DRAW, -1 } };
 
 /* When a check game is enough to switch "draw" on: this many of the 30 seconds of the "gt-where:" lines with so many draws a frame: a fight, menus
    have far fewer; and with so many draws compared in each of them.
@@ -231,7 +233,7 @@ static void TryStateRead(TryState *t, int mt)
 {
     TryState o; int off = 0;
     TryStateOwn(&o, !mt);
-    if (!TryStateOwn(t, mt) && o.plan != TP_FIRST) t->plan = TP_CHECK;   /* a setting that was never used: base, desc and a check game of its own, without the long start */
+    if (!TryStateOwn(t, mt) && o.plan != TP_FIRST) t->plan = TP_CHECK;   /* a setting that was never used: base and a check game of its own */
     for (int i = 1; i < NTRIES; i++) if (o.lock[i] == TL_CRASH || o.lock[i] == TL_UNSEEN || o.lock[i] == TL_LOOK) { off = 1; if (!t->lock[i]) t->lock[i] = o.lock[i]; }
     if (off && t->plan != TP_ROUND) { t->plan = TP_ROUND; t->at = 0; }
 }
