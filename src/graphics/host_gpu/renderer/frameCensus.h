@@ -28,8 +28,9 @@
 //   draws=a/b steps=a/b   draws and compute steps. a: written down here, b: what the engine's own counters say for the same frame ("draws=" and
 //             "disp=" of gt-where are their means). a and b differ: something is missing here (there is room for 8,192 of each), do not trust the rest.
 //   passes=   draws in a row to the same targets are one pass (see below). A compute step between them does not end it.
-//   indices=  indices (vertices, where a draw has no index buffer), times the copies. From 10,000 on in thousands: 5448k. Of a draw whose numbers the card
-//             makes: what they could be at most.
+//   indices=  indices (vertices, where a draw has no index buffer), times the copies. From 10,000 on in thousands: 5448k.
+//   indirect= draws whose numbers the card makes (after its own culling, say). The engine does not know them: each counts as 1 index and 1 copy in indices=,
+//             instanced=, crowd= and the kinds, far too few. With many of them those numbers are a lower bound and no more.
 //   instanced=a/b  draws with more than one copy, and their copies.
 //   vertex=   different vertex buffers, by address. pipes= different pipelines of draws. targets= different pictures (views) drawn to.
 //   shadow= .. none=   the kinds of draw, each maps/passes/draws/indices; a kind without a draw is not there. The kind is a rule and no knowledge of the game:
@@ -65,7 +66,7 @@ struct Draw {
 	uint32_t view_x = 0, view_y = 0, view_width = 0, view_height = 0; // The first viewport.
 	uint32_t names  = 0;                                           // Set by List: where its names begin.
 	uint8_t  colors = 0, buffers = 0;                              // How many names it has.
-	bool     tested = false, indirect = false; // indirect: the card makes its numbers.
+	bool     tested = false, indirect = false; // indirect: the card makes its numbers, `indices` and `instances` are 1.
 };
 struct Step {
 	uint64_t shader = 0, groups = 0;
@@ -288,7 +289,7 @@ template <class IsCrowd>
 	std::unordered_set<uint64_t>                                               vertex, pipes, targets;
 	std::map<std::pair<uint32_t, std::vector<uint64_t>>, bool>                 maps;
 	std::vector<uint64_t>                                                      target, before;
-	uint64_t passes = 0, indices = 0, instanced = 0, copies = 0, crowd_draws = 0, crowd_copies = 0, crowd_shadow = 0;
+	uint64_t passes = 0, indices = 0, indirect = 0, instanced = 0, copies = 0, crowd_draws = 0, crowd_copies = 0, crowd_shadow = 0;
 	uint32_t kind_before = Kinds;
 	for (size_t i = 0; i < draws.size(); i++) {
 		const auto& draw   = draws[i];
@@ -316,6 +317,7 @@ template <class IsCrowd>
 		}
 		passes += pass ? 1u : 0u;
 		indices += all;
+		indirect += draw.indirect ? 1u : 0u;
 		if (draw.instances > 1u) {
 			instanced++;
 			copies += draw.instances;
@@ -375,7 +377,7 @@ template <class IsCrowd>
 		groups += step.indirect ? 0u : step.groups;
 	}
 	std::string text = "gt-frame: draws=" + number(draws.size()) + "/" + number(frame.all_draws) + " steps=" + number(frame.steps.size()) + "/" + number(frame.all_steps) + " passes=" + number(passes) +
-	                   " indices=" + Short(indices) + " instanced=" + number(instanced) + "/" + number(copies) + " vertex=" + number(vertex.size()) + " pipes=" + number(pipes.size()) +
+	                   " indices=" + Short(indices) + " indirect=" + number(indirect) + " instanced=" + number(instanced) + "/" + number(copies) + " vertex=" + number(vertex.size()) + " pipes=" + number(pipes.size()) +
 	                   " targets=" + number(targets.size()) + " |";
 	for (uint32_t kind = 0; kind < Kinds; kind++) {
 		if (kinds[kind].draws != 0) {

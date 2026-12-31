@@ -22,7 +22,7 @@ import re
 import sys
 
 KINDS = ("shadow", "depth", "scene", "screen", "flat", "ui", "none")
-HEAD = ("draws", "steps", "passes", "indices", "instanced", "vertex", "pipes", "targets")
+HEAD = ("draws", "steps", "passes", "indices", "indirect", "instanced", "vertex", "pipes", "targets")
 TWO = ("draws", "steps", "instanced")
 SIZE = r"\d+x\d+(?:x\d)?(?::\d+x\d+)?"
 HASH = r"(?:[0-9a-f]{7}|<\.\.\.>)"  # <...>: the report took it for a word (1 of 900 numbers has no digit in it).
@@ -194,6 +194,9 @@ def report(name, pc, fight, top):
     out.append(f"  {draws:.0f} draws{f' ({low} to {high})' if n > 1 else ''} in {of(lambda h: h['passes']):.0f} passes, {steps:.0f} compute steps, {of(lambda h: h['indices']) / 1e6:.2f} million indices")
     out.append(f"  different: {of(lambda h: h['pipes']):.0f} pipelines, {of(lambda h: h['targets']):.0f} targets, {of(lambda h: h['vertex']):.0f} vertex buffers; "
                f"{of(lambda h: h['instanced'][0]):.0f} draws have copies, {of(lambda h: h['instanced'][1]):.0f} in all")
+    card = of(lambda h: h["indirect"])
+    if card:
+        out.append(f"  {card:.0f} of these draws get their numbers from the card: each counts as 1 index and 1 copy here, so all numbers of indices, copies and people are too low")
     share = lambda x, whole: f"{100.0 * x / whole:.1f}%" if whole else "-"
     whole = of(lambda h: h["indices"])
     rows = [[k, f"{of(lambda h: h[k][2]):.0f}", share(of(lambda h: h[k][2]), draws), f"{of(lambda h: h[k][1]):.0f}", f"{of(lambda h: h[k][0]):.0f}", share(of(lambda h: h[k][3]), whole)] for k in KINDS]

@@ -3999,7 +3999,7 @@ static int SelfTestWindow(char *out, int draws, int cpu, const char *all, int pa
                                  "| work-ms=4535 replay-ms=512/804 ahead-ms=390 replayed=12100400/16000000 copyKiB=640000 both-prepared=88000\r\n", draws * 1620);
     if (parts & 32) k += sprintf(out + k, "gt-time: n=1620 fps=%.1f avg=18.5 p50=17.9 p95=24.1 p99=%.1f p99.9=48.0 max=61.4 shown=108 | fights=6 n=9720 fps=53.1 avg=18.8 p50=18.1 p95=25.0 p99=%.1f p99.9=52.3 max=92.0\r\n"
                                  "gt-threads: threads=143 cores=5.2/12 speed=112 | gpu=%d game-482133=71 worker=44 worker2=41 ahead=33 Job1=28 Job2=27 submit=14 present=12 rest=63\r\n", draws / 35.0, draws / 60.0, draws / 50.0, cpu);
-    if (parts & 32) k += sprintf(out + k, "gt-frame: draws=%d/%d steps=322/322 passes=79 indices=5448k instanced=212/4120 vertex=688 pipes=203 targets=67 | shadow=14/16/604/1893k depth=1/1/88/402k scene=6/9/523/3121k "
+    if (parts & 32) k += sprintf(out + k, "gt-frame: draws=%d/%d steps=322/322 passes=79 indices=5448k indirect=0 instanced=212/4120 vertex=688 pipes=203 targets=67 | shadow=14/16/604/1893k depth=1/1/88/402k scene=6/9/523/3121k "
                                  "screen=41/44/71/231 flat=5/6/18/9120 ui=1/2/109/22k none=1/1/3/9 | crowd=236/3980/118\r\n"
                                  "gt-frame-passes: shadow 8192x8192:2048x2048=4/4/402 1024x1024=1/1/11 | scene 2560x1440x5=1/2/410 rest=2/113\r\n"
                                  "gt-frame-shaders: kinds=219 | shadow-52b4cf2=118/1960 scene-600d0a1-9e3779b=%d rest=217/1206\r\n"

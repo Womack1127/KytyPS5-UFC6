@@ -131,7 +131,7 @@ void CheckFrameCensus(VulkanHarness &vulkan) {
       }
     }
     const std::string wanted =
-        "gt-frame: draws=15/15 steps=4/4 passes=5 indices=111 instanced=10/32 vertex=0 pipes=";
+        "gt-frame: draws=15/15 steps=4/4 passes=5 indices=111 indirect=0 instanced=10/32 vertex=0 pipes=";
     Require(name, "first line", plain.starts_with(wanted), plain + "wanted: " + wanted);
     for (const char *part :
          {" targets=3 | shadow=2/3/6/27 scene=1/1/5/60 screen=1/1/2/6 ui=1/1/2/18 | crowd=0/0/0\n",

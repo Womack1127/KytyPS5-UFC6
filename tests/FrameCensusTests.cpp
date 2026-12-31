@@ -70,7 +70,7 @@ void MakeFight(Frame& frame) {
 	draw(screen, 1, {0x81}, 0);
 	Draw flat {.vertex = 0xa400000000000000ull, .pixel = 0xb500000000000000ull, .pipeline = 5, .indices = 6, .width = 2560, .height = 1440, .view_width = 2560, .view_height = 1440};
 	draw(flat, 1, {0x70});
-	scene.indirect = true;
+	scene.indirect = true, scene.indices = scene.instances = 1; // (As the engine has it: placeholders.)
 	draw(scene, 1, {0x70}, 0);
 	flat.instances = 7;
 	draw(flat, 2, {0x90});
@@ -85,7 +85,7 @@ void MakeFight(Frame& frame) {
 }
 
 constexpr const char* Fight =
-    "gt-frame: draws=26/26 steps=5/5 passes=12 indices=26k instanced=5/74 vertex=17 pipes=6 targets=11 | shadow=3/4/9/14k depth=1/1/4/2400 scene=2/2/7/9600 screen=2/2/2/6 flat=1/1/1/6 ui=1/1/2/84 "
+    "gt-frame: draws=26/26 steps=5/5 passes=12 indices=26k indirect=1 instanced=5/74 vertex=17 pipes=6 targets=11 | shadow=3/4/9/14k depth=1/1/4/2400 scene=2/2/7/9001 screen=2/2/2/6 flat=1/1/1/6 ui=1/1/2/84 "
     "none=1/1/1/12 | crowd=3/60/2\n"
     "gt-frame-passes: shadow 8192x8192:2048x2048=2/3/8 1024x1024=1/1/1 | depth 2560x1440=1/1/4 | scene 2560x1440x5=1/1/6 2560x1440x1=1/1/1 | screen 1280x720x1=2/2/2 | flat 2560x1440x1=1/1/1 | "
     "ui 2560x1440x1=1/1/2 | none rest=1/1\n"
@@ -146,11 +146,11 @@ void TestLines() {
 	Same(sum, all, "all kinds together");
 	// A frame without draws and steps, and one with steps only.
 	frame.Clear();
-	const std::string nothing = " passes=0 indices=0 instanced=0/0 vertex=0 pipes=0 targets=0 | crowd=0/0/0\n";
+	const std::string nothing = " passes=0 indices=0 indirect=0 instanced=0/0 vertex=0 pipes=0 targets=0 | crowd=0/0/0\n";
 	Same(Lines(frame, Crowd::IsCrowd), "gt-frame: draws=0/0 steps=0/0" + nothing, "a frame with zero draws");
 	frame.Add({.shader = 0x5ull << 60u, .groups = 2});
-	frame.all_steps = 3;
-	Same(Lines(frame, Crowd::IsCrowd), "gt-frame: draws=0/0 steps=1/3" + nothing + "gt-frame-steps: kinds=1 groups=2 | 5000000=1/0/2\n", "a frame with steps only");
+	frame.all_steps = 3, frame.all_draws = 2;
+	Same(Lines(frame, Crowd::IsCrowd), "gt-frame: draws=0/2 steps=1/3" + nothing + "gt-frame-steps: kinds=1 groups=2 | 5000000=1/0/2\n", "a frame with steps only");
 }
 
 // More sizes, shaders and steps than there are places, and the longest numbers there can be: the rest is counted, and no line is too long.

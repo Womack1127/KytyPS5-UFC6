@@ -17,10 +17,10 @@ import gtwhere
 REAL = (HERE / "testdata" / "gt-frame.txt").read_text(encoding="utf-8")  # frame_census_tests sample
 
 
-def make(draws, crowd=0, steps=10):
+def make(draws, crowd=0, steps=10, card=0):
     """A frame with round numbers: half of it shadows (one atlas with two maps), the rest the picture."""
     half = draws // 2
-    return (f"gt-frame: draws={draws}/{draws} steps={steps}/{steps} passes=3 indices={draws * 3 // 100}k instanced={crowd}/{crowd * 20} vertex=9 pipes=7 targets=6 | "
+    return (f"gt-frame: draws={draws}/{draws} steps={steps}/{steps} passes=3 indices={draws * 3 // 100}k indirect={card} instanced={crowd}/{crowd * 20} vertex=9 pipes=7 targets=6 | "
             f"shadow=2/2/{half}/{half * 3 // 100}k scene=1/1/{draws - half}/{half * 3 // 100}k | crowd={crowd}/{crowd * 20}/0\n"
             f"gt-frame-passes: shadow 8192x8192:2048x2048=2/2/{half} | scene 1920x1080x5=1/1/{draws - half}\n"
             f"gt-frame-shaders: kinds=9 | shadow-00000aa={half} scene-00000bb-00000cc=100/200 rest=7/{draws - half - 100}\n"
@@ -39,7 +39,7 @@ class Lines(unittest.TestCase):
         self.assertEqual((one["step-kinds"], one["groups"], one["steps"][1]), (2, 158, ("c200000", (2, 1, 7))))
 
     def test_nothing_in_the_frame(self):
-        pc = f.read("gt-frame: draws=0/0 steps=0/0 passes=0 indices=0 instanced=0/0 vertex=0 pipes=0 targets=0 | crowd=0/0/0\n")
+        pc = f.read("gt-frame: draws=0/0 steps=0/0 passes=0 indices=0 indirect=0 instanced=0/0 vertex=0 pipes=0 targets=0 | crowd=0/0/0\n")
         self.assertEqual((len(pc["frames"]), pc["broken"]), (1, 0))
         self.assertIn("0 draws in", "\n".join(f.report("x", pc, 0, 20)))
 
@@ -78,6 +78,10 @@ class Table(unittest.TestCase):
         self.assertRegex(text, r"\n  scene-00000bb-00000cc +100 +6\.7% +200\n  not named +650  43\.3%\n")
         self.assertRegex(text, r"\n  0df4001 +6  60\.0% +50 +0  \(shadow filter\)\n  00000dd +3  30\.0% +\? +3\n  not named +1  10\.0%$")
         self.assertIn("crowd, by its known shaders: 150 draws (10.0%), 3000 people", text)
+
+    def test_draws_with_numbers_from_the_card(self):
+        self.assertIn("\n  300 of these draws get their numbers from the card: each counts as 1 index", self.text(make(1000, card=200), make(1000, card=400)))
+        self.assertNotIn("from the card:", self.text(make(1000)))
 
     def test_top(self):
         self.assertRegex(self.text(make(1000), top=1), r"\n  shadow-00000aa +500  50\.0% +500\n  not named +500  50\.0%\n")
