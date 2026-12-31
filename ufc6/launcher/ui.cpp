@@ -4009,6 +4009,18 @@ static int OneReport(const wchar_t *root, int n, char **report, char **address)
     }
     return *report && *address && strstr(*report, "SETTINGS") && strstr(*address, "&settings=") && strstr(*address, "&error=");
 }
+/* The measuring lines in the address after a crash. How many fit goes by how long this PC's names are (IssueUrl): the three and which
+   ones are left out, or only how many; else where they are; nothing only when that has no room either. */
+static int MeasuresInAddress(const char *url)
+{
+    static const char FIELD[] = "&measure=gt-where%3A%20first%3D21.9%20wait%3D18.8%20cpu%3D89%20%7C%20regs%3D8.1%20%7C%20idle%3D9.0%20card%3D0.7%20cap%3D0.0%20other%3D1.8%20%7C%20draws%3D1816%20disp%3D322%20fps%3D54%20looks%3D2670%0A"
+        "gt-cache%3A%20cache%3D38.0%20buffers%3D15.3%20%7C%20buf%3D9412%2F8105%20pso%3D1392%2F1240%0Agt-buffers%3A%20all%3D15.3%20";
+    static const char ELSEWHERE[] = "&measure=launcher%3A%20the%20measurements%20are%20in%20report.txt";
+    const char *at = strstr(url, "&measure=");
+    if (!at) return strlen(url) + strlen(ELSEWHERE) > 2040;
+    if (strncmp(at, FIELD, strlen(FIELD))) return !strcmp(at, ELSEWHERE);
+    return strstr(at, "%0Alauncher%3A%20no%20room%20here%20for%20") || strstr(at, "%0Alauncher%3A%203%20more%20in%20report.txt");
+}
 /* 9225 = a report or the address of the GitHub form is not letter for letter the English one (the line is in
    %TEMP%\ufc6-lang-selftest.txt), 9226 = after a report the launcher stays English, 9227 = no report could be written. Three
    rounds: a test version whose last game wrote measuring lines, a release and that game, a test version and a game without such
@@ -4022,10 +4034,6 @@ static int ReportScreenTest(void)
         "gt-cache: cache=38.0 buffers=15.3 | buf=9412/8105 pso=1392/1240\n"
         "gt-buffers: all=15.3 range=0.4 miss=0.8 make=0.1 slow=3.4 written=2.0 vi=0.6 | map=610 dead=2.0 back=40 both=30 new=178 newKiB=120\nlatency: n 222, out 0, Zqxvy 1\n"
         "windows-sched: power saving off: asked speed+timers, Windows said yes, now: speed+timers; priority: asked above normal, Windows said yes, now: above normal\nwindows-sched: Zqxvy\n";
-    static const char FIELD[] = "&measure=gt-where%3A%20first%3D21.9%20wait%3D18.8%20cpu%3D89%20%7C%20regs%3D8.1%20%7C%20idle%3D9.0%20card%3D0.7%20cap%3D0.0%20other%3D1.8%20%7C%20draws%3D1816%20disp%3D322%20fps%3D54%20looks%3D2670%0A"
-        "gt-cache%3A%20cache%3D38.0%20buffers%3D15.3%20%7C%20buf%3D9412%2F8105%20pso%3D1392%2F1240%0Agt-buffers%3A%20all%3D15.3%20", LEFT[] = "%0Alauncher%3A%20no%20room%20here%20for%20";
-    /* On a PC where the other fields are longer the names of the lines that are left out do not fit, then only their number, then only this line. */
-    static const char FEWER[] = "%0Alauncher%3A%203%20more%20in%20report.txt", ELSEWHERE[] = "&measure=launcher%3A%20the%20measurements%20are%20in%20report.txt";
     char *en[2] = { NULL, NULL }, *now[2], *kept[2] = { NULL, NULL }; int bad = 0;
     GetTempPathW(MAX_PATH, tmp); _snwprintf(root, MAX_PATH - 1, L"%s_ufc6-report-%lu-%lu-", tmp, GetCurrentProcessId(), GetTickCount()); root[MAX_PATH - 2] = 0;
     _snwprintf(p, MAX_PATH, L"%slog", root); p[MAX_PATH - 1] = 0; CreateDirectoryW(p, NULL);
@@ -4037,7 +4045,7 @@ static int ReportScreenTest(void)
         LaunchReportTest(log, round == 1 ? L"v1.4" : L"v1.4-test1");
         UiLangSet(UILANG_EN);
         if (!OneReport(root, 0, &en[0], &en[1])) bad = 9227;
-        else if (round == 0 ? !(strstr(en[1], FIELD) ? strstr(en[1], LEFT) || strstr(en[1], FEWER) : strstr(en[1], ELSEWHERE)) || !strstr(en[0], "latency: n 222, out 0, <player> 1\r\nwindows-sched: <player>\r\n") || !strstr(en[0], "\r\nMEASUREMENTS") || !strstr(en[0], "\r\ngt-where: first=21.9")
+        else if (round == 0 ? !MeasuresInAddress(en[1]) || !strstr(en[0], "latency: n 222, out 0, <player> 1\r\nwindows-sched: <player>\r\n") || !strstr(en[0], "\r\nMEASUREMENTS") || !strstr(en[0], "\r\ngt-where: first=21.9")
                             : strstr(en[1], "&measure=") || strstr(en[0], "MEASUREMENTS") || strstr(en[0], "gt-where")) bad = 9218;
         if (!bad && (strstr(en[0], "Zqxvy") || strstr(en[1], "Zqxvy"))) bad = 9217;
         for (int l = 0; l < UiLangCount() && !bad && round < 2; l++) {   /* the test language, then every real one */
