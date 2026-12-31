@@ -41831,6 +41831,7 @@ void CheckPm4CeCompletion(RenderContext &renderer) {
 #include "PerformanceMemoryTests.inc"
 #include "CardMemoryGpuTests.inc"
 #include "DrawTemplateGpuTests.inc"
+#include "DescriptorBufferGpuTests.inc"
 #include "ShaderPrecompileGpuTests.inc"
 #include "SrtMaterializationBenchmark.inc"
 
@@ -41912,15 +41913,19 @@ int main(int argc, char **argv) {
                     std::strcmp(argv[1], "--draw-template-hit-only") == 0 ||
                     std::strcmp(argv[1], "--draw-template-fork-only") == 0 ||
                     std::strcmp(argv[1], "--draw-template-fork-check-only") == 0 ||
+                    std::strcmp(argv[1], "--descriptor-buffer-check-only") == 0 ||
                     std::strcmp(argv[1], "--descriptor-buffer-only") == 0)) {
     const bool fork_check = std::strcmp(argv[1], "--draw-template-fork-check-only") == 0;
     const bool check = std::strcmp(argv[1], "--draw-template-only") == 0 || fork_check;
     const bool fork = std::strcmp(argv[1], "--draw-template-fork-only") == 0 || fork_check;
-    const bool alone = std::strcmp(argv[1], "--descriptor-buffer-only") == 0;
+    const bool path_check = std::strcmp(argv[1], "--descriptor-buffer-check-only") == 0;
+    const bool alone = std::strcmp(argv[1], "--descriptor-buffer-only") == 0 || path_check;
     // With what the launcher sets for draws (launch.c), so that the normal way is the one that players have.
     // (Without the upload helper: its thread never ends, and a program that ends in the normal way would wait for it.)
     for (const auto &[name, value] : std::initializer_list<std::pair<const char *, const char *>>{
              {"KYTY_DRAW_TEMPLATE", alone ? "0" : "1"}, {"KYTY_VERIFY_DRAW_TEMPLATE", check ? "1" : "0"},
+             {"KYTY_VERIFY_DESCRIPTOR_BUFFER", check || path_check ? "1" : "0"}, // (The launcher sets both for the check.)
+             {"KYTY_DETILE_DIRECT", path_check ? "1" : "0"}, // (Tiled pictures by the detiler's other step.)
              {"KYTY_RECORD_THREAD", fork ? "1" : "0"}, {"KYTY_CHAIN_CONTENT_HASH", "1"}, {"KYTY_VB_IB_CACHE", "1"},
              {"KYTY_DESCRIPTOR_BUFFER_MB", "2"}, {"KYTY_SAMPLE_GENERAL", check ? "0" : "1"}, // (On, the picture of this scene is sampled in General.)
              {"KYTY_GLOBAL_BARRIER_LITE", "1"},
@@ -41942,10 +41947,16 @@ int main(int argc, char **argv) {
     VulkanHarness vulkan;
     if (alone) {
       CheckDescriptorBuffer(vulkan);
+      CheckEngineSteps(vulkan, path_check);
+      CheckDescriptorBufferCheck(vulkan, path_check);
     } else if (fork) {
       CheckDrawTemplateFork(vulkan);
     } else {
       check ? CheckDrawTemplate(vulkan) : CheckDrawTemplateHit(vulkan);
+      if (!check) {
+        CheckHitPrograms(vulkan);
+        CheckHitLayouts(vulkan);
+      }
     }
     return 0;
   }

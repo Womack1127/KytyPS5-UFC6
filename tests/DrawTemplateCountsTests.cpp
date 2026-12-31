@@ -286,12 +286,12 @@ void TestWorkers() {
 void TestRest() {
 	// Nothing that a drawing thread writes shares a cache line with another thread's.
 	Check(alignof(Thread) >= 64 && sizeof(Thread) % 64 == 0, "a table's counts share a cache line");
-	// 64 lines that name a difference, then no more.
+	// 128 lines that name a difference, then no more.
 	Book book;
-	for (uint32_t i = 1; i <= 64; i++) {
+	for (uint32_t i = 1; i <= 128; i++) {
 		Check(book.TakeDiffLine() == i, "number of a line that names a difference");
 	}
-	Check(book.TakeDiffLine() == 0 && book.TakeDiffLine() == 0, "more than 64 lines");
+	Check(book.TakeDiffLine() == 0 && book.TakeDiffLine() == 0, "more than 128 lines");
 	// New parts of the key: seen in the last 4 frames, or not.
 	auto* const counts = book.Open(0, {});
 	counts->NoteNoEntryParts({1, 2, 3, 4, 5, 6}, 10);

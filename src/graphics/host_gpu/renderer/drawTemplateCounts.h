@@ -316,7 +316,7 @@ public:
 	// Of the lines that name one difference each ("draw-template verify-diff #1: ..."), 64 may be printed: its number, 0: no more.
 	[[nodiscard]] uint32_t TakeDiffLine() noexcept {
 		const uint32_t number = m_diff_lines.fetch_add(1, std::memory_order_relaxed) + 1u;
-		return number <= 64u ? number : 0u;
+		return number <= 128u ? number : 0u;
 	}
 
 private:
