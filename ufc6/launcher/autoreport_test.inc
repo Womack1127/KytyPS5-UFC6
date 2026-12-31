@@ -366,6 +366,17 @@ static int AtRandom(int rounds)
 }
 
 static int AtUnits(const Buf *b) { return b->n ? MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, b->p, (int)b->n, NULL, 0) : 0; }   /* 0 = also when a letter is cut in half */
+/* The window of 3,900 draws whole, and behind it two short ones, the heavier in front: each "gt-where:" with "gt-fork:" and "gt-fork2:" directly behind it. */
+static int AtInOrder(const char *p, const char *const two[2])
+{
+    static const char *const DRAWS[3] = { "| draws=3900 ", "| draws=1700 ", "| draws=1600 " };
+    for (int w = 0; w < 3; w++) {
+        p = strstr(p, DRAWS[w]); if (!p) return 0;
+        const char *l = strchr(p, '\n');
+        for (int x = 0; w && x < 2; x++) { if (!l || strncmp(l + 1, two[x], strlen(two[x]))) return 0; l = strchr(l + 1, '\n'); }
+    }
+    return !strstr(p + 1, "| draws=");
+}
 static int AtSizes(const wchar_t *root)
 {
     AutoJob *j = (AutoJob *)malloc(sizeof *j); AutoReport r; SweepNames none = { 0 }; Buf log = { 0 }, body; int bad = 0; char t[200];
@@ -390,13 +401,13 @@ static int AtSizes(const wchar_t *root)
         if (!two[0] || !two[1]) { bad = 9255; break; }
         for (int i = 0; i < 90; i++) strcpy(pad + 20 * i, " release-mem=491/564");
         k += sprintf(lg + k, "core reserve: 6 physical cores\nmemroutes: v=1 sparse=1/1 spq=1 spspace=1048576MiB\n");
-        for (int w = 0; w < 3; w++) {                                    /* the second one is the fight */
+        for (int w = 0; w < 3; w++) {                                    /* the second one is the heaviest fight */
             k += sprintf(lg + k, "fork-draws: forks=%d | stops:%s\nfork-runs: s=5.0 frames=%d%s | end\n", w, pad, w, pad);
-            k += SelfTestWindow(lg + k, w == 1 ? 3900 : 1600, 89, "15.3", 15); k += sprintf(lg + k, "%s\n%s\nlatency: n 5, out 0\n", two[0], two[1]);
+            k += SelfTestWindow(lg + k, w == 1 ? 3900 : w ? 1700 : 1600, 89, "15.3", 15); k += sprintf(lg + k, "%s\n%s\nlatency: n 5, out 0\n", two[0], two[1]);
         }
         BufAdd(&l, lg, (size_t)k); AtMake(&r, j, &l, &none, &body, crash);
         if (!r.f[3].p || !strstr(r.f[3].p, two[0]) || !strstr(r.f[3].p, two[1]) || !strstr(r.f[3].p, "\nfork-draws: forks=1 |") || !strstr(r.f[3].p, "\nfork-runs: s=5.0 frames=1 ") ||
-            !strstr(r.f[3].p, "\ncore reserve: 6 ") || !strstr(r.f[3].p, "| draws=3900 ") || AtUnits(&r.f[3]) > (crash ? AUTOMAX : 12000)) bad = 9255;
+            !strstr(r.f[3].p, "\ncore reserve: 6 ") || !AtInOrder(r.f[3].p, two) || !strstr(r.f[3].p, "| draws=3900 ") || AtUnits(&r.f[3]) > (crash ? AUTOMAX : 12000)) bad = 9255;
         AutoFree(&r); free(body.p); free(l.p);
     }
     for (int k = 0; k < 4 && !bad; k++) {                                /* one line that is too long, of letters with 2, 3 and 4 bytes */

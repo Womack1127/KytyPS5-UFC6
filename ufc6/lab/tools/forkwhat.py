@@ -6,7 +6,7 @@
 
   python3 forkwhat.py <log or report> [<another PC's> ...] [--fight N]
 
-Each file is one PC; it can hold several reports. "-": standard input. Only 30 seconds with at least N draws a frame count (default 1500, as in the
+Each file is one PC; it can hold several reports, and each report up to three windows of its game (the launcher sends the heaviest three). "-": standard input. Only 30 seconds with at least N draws a frame count (default 1500, as in the
 launcher's report). Lines are data: nothing in them is run, and a line that is not whole, or whose numbers contradict each other, is left out and counted.
 
 The numbers are draws for each frame and percent of all draws, and none of them is a gain. Two kinds:
@@ -231,6 +231,10 @@ def report(names, pcs, fight):
         else:
             _, notes = ceilings(tables[-1])
             lines += ["  " + n for n in notes]
+            if len(fights) > 1:
+                lines.append("  each of them (draws a frame, frames a second: draws kept, thrown away, handed over by 2 / 3 / 4 equal workers): " + "; ".join(
+                    f"{x['draws'][0] / x['frames'][0]:.0f}, {x['frames'][0] / x['s'][0] if x['s'][0] else 0.0:.0f}: " + ", ".join(f"{100.0 * v / x['draws'][0]:.0f}%" for v in (x["kept"][1], x["dropped"][1]))
+                    + ", " + " / ".join(f"{100.0 * x[n][0] / x['draws'][0]:.0f}%" for n in ("third", "quarter", "fifth")) for x in fights))
         lines += ["  " + n for n in older(pc, fight)]
     known = [t for t in tables if t]
     if not known:

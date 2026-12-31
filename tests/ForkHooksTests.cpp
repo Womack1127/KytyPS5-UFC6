@@ -195,7 +195,7 @@ uint64_t         g_gpu_draws = 0; // Draws the GPU thread itself did.
 bool             g_measure = false; // KYTY_GT_WHERE
 
 // What a draw does to the state all draws share. Its number is its index count, all else is in its index address.
-enum Action : uint32_t { Plain, FirstUse, Write, WorkerCannot, Waits, Actions, Finds = Actions, Searches, Slow, Stuck, Lost }; // (The last five: TestGains.)
+enum Action : uint32_t { Plain, FirstUse, Write, WorkerCannot, Waits, Actions, Finds = Actions, Searches, Slow, Stuck, Lost, StuckThenLost }; // (The last six: TestGains.)
 constexpr uint64_t Address(uint32_t action, uint32_t slot, uint32_t reason, uint32_t arg) {
 	return (uint64_t {arg} << 18u) | (uint64_t {reason} << 16u) | (uint64_t {slot} << 8u) | (uint64_t {action} << 4u);
 }
@@ -260,6 +260,13 @@ void RenderExecutor::DrawIndex(uint64_t submit_id, CommandBuffer& buffer, const 
 			break;
 		case Lost: // Longer than ForkWorkerGate::LostAfter, and nobody says that it waits.
 			if (worker) {
+				std::this_thread::sleep_for(ForkWorkerGate::LostAfter + std::chrono::milliseconds(1500));
+			}
+			break;
+		case StuckThenLost: // At a lock that the test holds, and behind it as Lost, without a look at whether Thread_Gpu went on.
+			if (worker) {
+				Common::LockContended("game lock", [] { g_game_lock.lock(); }, [] { g_game_lock.unlock(); });
+				g_game_lock.unlock();
 				std::this_thread::sleep_for(ForkWorkerGate::LostAfter + std::chrono::milliseconds(1500));
 			}
 			break;
@@ -976,11 +983,12 @@ void TestGains() {
 		Same(player.Gained(G::LengthHands, 1), 1, "a run of 80 draws, looked at behind the 21st");
 		player.Compare(g_gpu_draws);
 	}
-	// A worker that waits for a lock of the game's and is left behind. A second hand-over is not possible, and the next run has none.
-	{
+	// A worker that waits for a lock of the game's and is left behind, the first one (draw 55) or the second (80). A second hand-over is not possible, and the next
+	// run has none.
+	for (const uint32_t at: {55u, 80u}) {
 		Stream s;
 		for (uint32_t i = 1; i <= 100; i++) {
-			s.Draw(i == 55 ? Stuck : Plain, 1, 0, 1);
+			s.Draw(i == at ? Stuck : Plain, 1, 0, 1);
 		}
 		PutEnder(s, dispatch);
 		const Stream next = Single(100, {}, dispatch), other = Single(100, {}, dispatch);
@@ -1068,7 +1076,7 @@ void TestGains() {
 	}
 }
 
-// A worker that never comes back: from then on the lines say that nothing is handed over. (4.5 seconds.)
+// A worker that never comes back: from then on the lines say that nothing is handed over. (10 seconds.)
 void TestLost() {
 	ForkGains::Report report;
 	(void)report.Lines(g_fork_gains, {.seconds = 1, .frames = 1, .draws = 1});
@@ -1093,6 +1101,35 @@ void TestLost() {
 	}
 	std::this_thread::sleep_for(std::chrono::milliseconds(2500));
 	player.cp.m_forker.reset();
+	g_fork_abandoned = false;
+
+	// The same for a worker that was left behind in a wait, comes back, and is lost while it is reclaimed.
+	const auto lost = g_fork_gains.Read().lost;
+	Stream     t;
+	for (uint32_t i = 1; i <= 100; i++) {
+		t.Draw(i == 55 ? StuckThenLost : Plain, 1, 0, 1);
+	}
+	PutEnder(t, Enders[0]);
+	const Stream next = Single(100, {}, Enders[0]), other = Single(100, {}, Enders[0]);
+	Player       second(true);
+	second.context.scheduler.cmd.rendering = true;
+	second.cp.m_forker->m_guard_hits       = t_fork_guard_hits;
+	g_game_lock.lock();
+	second.Play(t.w, t.truth);
+	Check(second.cp.m_forker->m_workers[0].away && !second.cp.m_forker->m_off, "a worker waits");
+	Same(g_fork_gains.Read().lost, lost, "it waits, it is not lost");
+	g_game_lock.unlock();
+	for (uint32_t i = 0; i < 1000 && !second.cp.m_forker->m_off; i++) {
+		std::this_thread::sleep_for(std::chrono::milliseconds(5));
+		second.Play(i % 2 == 0 ? other.w : next.w, next.truth);
+	}
+	Check(second.cp.m_forker->m_off, "the worker was not lost");
+	Same(g_fork_gains.Read().lost, lost + 1u, "lost while it was reclaimed");
+	for (auto& worker: second.cp.m_forker->m_workers) {
+		worker.away = false;
+	}
+	std::this_thread::sleep_for(std::chrono::milliseconds(2500));
+	second.cp.m_forker.reset();
 	g_fork_abandoned = false;
 }
 

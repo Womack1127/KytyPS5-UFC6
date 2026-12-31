@@ -113,6 +113,9 @@ def read(text):
                 refuse("not whole")
             else:
                 where = dict(zip(("wait", "cpu", "idle", "card", "cap", "draws", "fps"), m.groups()))
+        elif "gt-fork: s=" in row and where is not None and cache is None:
+            where = None  # A report's further windows: only gt-where, gt-fork and gt-fork2 of each (forkwhat.py). Not a line that is damaged.
+            whole = True
         elif "gt-cache:" in row and where is not None:
             cache = CACHE.search(row)
         elif "gt-buffers:" in row and where is not None:
