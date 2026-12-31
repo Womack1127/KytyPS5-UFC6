@@ -1368,6 +1368,11 @@ void RenderExecutor::BindRenderTarget(ImageId id) {
 
 void RenderExecutor::AbortForkDraw() {
 	ResetBindings();
+	if (m_draw_template_changing) { // Its bytes may not fit its hash any more, or it is half written.
+		DropDrawTemplate(m_draw_template_active.slot);
+		m_draw_template_changing = false;
+	}
+	m_draw_template_active = {};
 	m_draw_chain.valid  = false;
 	m_color_slot_filter = ~0u;
 	for (auto& source: m_color_target_sources) {
@@ -6198,6 +6203,7 @@ void RenderExecutor::CommitTemplateDescriptorBuffer(
 				const bool        mapped_ok =
 				    inside_recorded ||
 				    Libs::LibKernel::Memory::MappedRangeSize(address, requested_size) == requested_size;
+				ForkCheckpoint(); // Behind the memory map's lock.
 				const bool fast_hit =
 				    mapped_ok &&
 				    ((tbuf.id && buf_cache.TryKeepReadInBuffer(tbuf.id, address, requested_size, true,
@@ -6319,6 +6325,7 @@ void RenderExecutor::CommitTemplateDescriptorBuffer(
 					source = {};
 				} else {
 					const auto clamped = Libs::LibKernel::Memory::ClampRangeSize(address, requested_size);
+					ForkCheckpoint();
 					source             = {address, clamped, buf_cache.FindBuffer(address, clamped)};
 					buf_set            = buf_cache.BufferSetGeneration();
 					if (cross_v2 && source.id) {
@@ -6412,6 +6419,7 @@ void RenderExecutor::CommitTemplateDescriptorBuffer(
 			    (!formatted || resolved_formatted_stable);
 			bool rebake_bytes = false;
 			if (can_rebake_vsharp) {
+				NoteDrawTemplateChange(); // (Until the hashes are made anew, below.)
 				rebake_bytes = (info.buffer != tbuf.info.buffer || info.offset != tbuf.info.offset ||
 				                info.range != tbuf.info.range || buffer_offset != tbuf.buffer_offset);
 				tbuf.id            = source.id;
@@ -6616,13 +6624,6 @@ void RenderExecutor::CommitTemplateDescriptorBuffer(
 		}
 	}
 
-	// A look-up above can have joined a buffer that this draw writes, and that was looked up before it, into a new one: the
-	// write would go into the old one and be lost. Once more, with all buffers there. (The normal way finds them all first.)
-	if (emit_vulkan && payload.has_shader_write && buf_cache.BufferSetGeneration() != buf_set_before) [[unlikely]] {
-		CommitTemplateDescriptorBuffer(buffer, pipeline, payload, runtimes, emit_vulkan, out_result, out_stats, verify_full_stages);
-		return;
-	}
-
 	if (payload_set_rebaked[0] && payload.set0_aligned != 0) [[unlikely]] {
 		payload.set0_hash = DescriptorHeap::HashDescriptorBlock(
 		    pipeline.descriptor_set_layout,
@@ -6632,6 +6633,15 @@ void RenderExecutor::CommitTemplateDescriptorBuffer(
 		payload.set1_hash = DescriptorHeap::HashDescriptorBlock(
 		    pipeline.pixel_set_layout,
 		    std::span<const uint8_t> {payload.set1_bytes.data(), payload.set1_size});
+	}
+	ForkCheckpoint();
+	m_draw_template_changing = false;
+
+	// A look-up above can have joined a buffer that this draw writes, and that was looked up before it, into a new one: the
+	// write would go into the old one and be lost. Once more, with all buffers there. (The normal way finds them all first.)
+	if (emit_vulkan && payload.has_shader_write && buf_cache.BufferSetGeneration() != buf_set_before) [[unlikely]] {
+		CommitTemplateDescriptorBuffer(buffer, pipeline, payload, runtimes, emit_vulkan, out_result, out_stats, verify_full_stages);
+		return;
 	}
 
 	if (out_stats != nullptr) {

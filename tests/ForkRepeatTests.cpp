@@ -132,6 +132,8 @@ struct RenderExecutor {
 	void     TakeStreamState(const RenderExecutor&) {}
 	void     SeedForkTargets(const RenderExecutor&) {}
 	void     AbortForkDraw() { chain = false; }
+	void     BeginForkTemplates() {}
+	void     ForgetForkTemplates() {}
 };
 inline thread_local uint32_t        t_image_lane    = 0;
 inline thread_local RenderExecutor* t_fork_executor = nullptr;

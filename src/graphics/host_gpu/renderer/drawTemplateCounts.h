@@ -168,11 +168,12 @@ struct Moment {
 	uint64_t tsc   = 0; // DrawPhaseTimer::Now(), the clock of HitTsc and MissTsc
 };
 
-// Multi-thread rendering: draws that a fork worker asked a template for. They get none (RenderExecutor::DrawTemplateLookup).
+// Multi-thread rendering: draws that a fork worker asked a template for, and how many got one. (They are in hits= as well.)
 inline constexpr uint32_t WorkerLanes = 2; // forkJoin.h: ForkLanes
 struct WorkerDraws {
-	uint64_t window = 0;
-	uint64_t all    = 0;
+	uint64_t hits  = 0; // in this window
+	uint64_t asked = 0;
+	uint64_t all   = 0; // since the start
 };
 
 // The line. `window`: what is new since the last one; `all`: since the start; `us_per_tsc`: 0 = unknown.
@@ -251,11 +252,11 @@ struct WorkerDraws {
 		}
 	}
 	add(" | tables=%u MiB=%.1f", tables, static_cast<double>(table_bytes) / (1024.0 * 1024.0));
-	// What is off because of Multi-thread rendering, how often in this window, and why.
+	// (Nothing is off because of Multi-thread rendering.)
 	if (workers.all == 0) {
 		line += " mt=-\n";
 	} else {
-		add(" mt=worker-draws-off(%" PRIu64 ",a-worker-may-only-read)\n", workers.window);
+		add(" mt=worker-hits:%" PRIu64 "/%" PRIu64 "\n", workers.hits, workers.asked);
 	}
 	return line;
 }
@@ -308,8 +309,9 @@ public:
 		std::scoped_lock lock {m_lock};
 		return Next(now, Clock());
 	}
-	// A fork worker's draw goes the normal way. Lane `lane` has one worker, which alone writes this count.
-	void NoteWorkerDraw(uint32_t lane) noexcept { m_worker_draws[lane].count.Add(); }
+	// A fork worker asks for a template, and got one. Lane `lane` has one worker, which alone writes these counts.
+	void NoteWorkerDraw(uint32_t lane) noexcept { m_worker_draws[lane].asked.Add(); }
+	void NoteWorkerHit(uint32_t lane) noexcept { m_worker_draws[lane].hits.Add(); }
 
 	// Of the lines that name one difference each ("draw-template verify-diff #1: ..."), 64 may be printed: its number, 0: no more.
 	[[nodiscard]] uint32_t TakeDiffLine() noexcept {
@@ -348,12 +350,13 @@ private:
 		const auto tsc        = since(now.tsc, m_begin.tsc);
 		const auto us_per_tsc = tsc != 0 ? static_cast<double>(clock - m_begin_clock) / 1000.0 / static_cast<double>(tsc)
 		                                 : 0.0;
-		uint64_t   workers    = 0;
+		WorkerDraws workers;
 		for (const auto& lane: m_worker_draws) {
-			workers += lane.count.Get();
+			workers.hits += lane.hits.Get();
+			workers.all += lane.asked.Get();
 		}
 		auto line = Line(window, all, us_per_tsc, since(now.tick, m_begin.tick), since(now.frame, m_begin.frame),
-		                 static_cast<uint32_t>(m_threads.size()), bytes, {workers - m_said_workers, workers});
+		                 static_cast<uint32_t>(m_threads.size()), bytes, {workers.hits - m_said_workers.hits, workers.all - m_said_workers.all, workers.all});
 		m_said         = all;
 		m_said_workers = workers;
 		Begin(now, clock);
@@ -361,12 +364,13 @@ private:
 	}
 
 	struct alignas(64) LaneCount {
-		Count count;
+		Count asked;
+		Count hits;
 	};
 
 	const int64_t                        m_window_ns;
 	std::array<LaneCount, WorkerLanes>   m_worker_draws {};
-	uint64_t                             m_said_workers = 0;
+	WorkerDraws                          m_said_workers;
 	std::mutex                           m_lock;
 	std::vector<std::unique_ptr<Thread>> m_threads;
 	Sums                                 m_gone {}; // of tables that are no more

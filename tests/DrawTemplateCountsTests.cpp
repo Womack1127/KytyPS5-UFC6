@@ -97,10 +97,10 @@ void TestLine() {
 	Check(text.find(" | diff: pipe=1000 target=1001 state=1002 bias=1003 stencil=1004 mask=1005 push=1006 desc=1007 buf=1008 "
 	                "image=1009 write=1010 after=1011 | tables=2 MiB=119.0 mt=-\n") != std::string::npos, "each difference by its name");
 	Check(Number(text, "verify-diff=") == sum, "verify-diff is the sum of the names");
-	// Multi-thread rendering: what is off, how often in this window, why. Quiet windows after that say so, too.
-	Check(Line({}, {}, 0.0, 0, 0, 1, 1048576, {12, 34}).ends_with(" | tables=1 MiB=1.0 mt=worker-draws-off(12,a-worker-may-only-read)\n"),
+	// Multi-thread rendering: the workers' hits and draws in this window. Quiet windows after that say so, too.
+	Check(Line({}, {}, 0.0, 0, 0, 1, 1048576, {5, 12, 34}).ends_with(" | tables=1 MiB=1.0 mt=worker-hits:5/12\n"),
 	      "worker draws");
-	Check(Line({}, {}, 0.0, 0, 0, 1, 1048576, {0, 34}).ends_with(" mt=worker-draws-off(0,a-worker-may-only-read)\n"),
+	Check(Line({}, {}, 0.0, 0, 0, 1, 1048576, {0, 0, 34}).ends_with(" mt=worker-hits:0/0\n"),
 	      "no worker draw in this window");
 	// The longest line there can be is whole.
 	window.fill(UINT64_MAX / 64);
@@ -250,18 +250,27 @@ void TestPrinting() {
 // Two workers note their draws, each on its own lane, while the lines are made.
 void TestWorkers() {
 	Book              book;
-	uint64_t          said = 0;
+	uint64_t          hits = 0, asked = 0;
 	std::atomic<bool> stop {false};
-	std::thread       printer([&] {
-        while (!stop.load()) {
-            said += Number(book.TakeLine({}), "mt=worker-draws-off(");
-        }
-    });
+	const auto        take = [&] {
+		const auto line = book.TakeLine({});
+		const auto more = Number(line, "mt=worker-hits:");
+		hits += more;
+		asked += Number(line, "mt=worker-hits:" + std::to_string(more) + "/");
+	};
+	std::thread printer([&] {
+		while (!stop.load()) {
+			take();
+		}
+	});
 	std::vector<std::thread> workers;
 	for (uint32_t lane = 0; lane < WorkerLanes; lane++) {
 		workers.emplace_back([&book, lane] {
 			for (uint64_t i = 0; i < Draws; i++) {
 				book.NoteWorkerDraw(lane);
+				if (i % 4u != 0) {
+					book.NoteWorkerHit(lane);
+				}
 			}
 		});
 	}
@@ -270,8 +279,8 @@ void TestWorkers() {
 	}
 	stop = true;
 	printer.join();
-	said += Number(book.TakeLine({}), "mt=worker-draws-off(");
-	Check(said == WorkerLanes * Draws, "worker draws in all lines");
+	take();
+	Check(asked == WorkerLanes * Draws && hits == WorkerLanes * Draws / 4u * 3u, "worker draws in all lines");
 }
 
 void TestRest() {

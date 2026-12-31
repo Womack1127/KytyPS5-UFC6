@@ -2283,7 +2283,8 @@ static bool VerifyDrawMemo() {
 	return enabled;
 }
 
-static uint64_t g_draw_memo_frame = 1;
+// (Written at a flip, read by every thread that draws.)
+static std::atomic<uint64_t> g_draw_memo_frame {1};
 
 struct DrawMemoStats {
 	enum Miss : uint32_t {
@@ -2322,7 +2323,7 @@ static DrawMemoStats g_draw_memo_stats;
 static void StructRepeatOnFlip() noexcept;
 
 void DrawMemoFlip() noexcept {
-	g_draw_memo_frame++;
+	g_draw_memo_frame.fetch_add(1, std::memory_order_relaxed);
 	StructRepeatOnFlip();
 }
 
@@ -3604,13 +3605,6 @@ bool RenderExecutor::DrawTemplateLookup(CommandBuffer& buffer, const DrawCallInf
 	if (!DrawTemplateSwitchEnabled()) {
 		return false;
 	}
-	// A fork worker may only read what the drawing threads share, and it can give a draw up at any lock (ForkBailSignal). A
-	// template hit writes (the image checks' marks, the entry's own bytes and their hash), so its draws go the normal way. The
-	// rest of a run that Thread_Gpu makes with the lane's executor (DrawForker::BeginLaneTail) has no worker beside it.
-	if (ForkWorker()) [[unlikely]] {
-		TemplateCounts::TheBook().NoteWorkerDraw(t_fork->index);
-		return false;
-	}
 	if (!m_context.GetGraphics().descriptor_buffer_enabled) {
 		static std::atomic_bool warned {false};
 		if (!warned.exchange(true, std::memory_order_relaxed)) {
@@ -3635,6 +3629,9 @@ bool RenderExecutor::DrawTemplateLookup(CommandBuffer& buffer, const DrawCallInf
 		        m_draw_template_payloads.capacity() * sizeof(DrawTemplatePayload) +
 		        m_draw_template_sightings.capacity() * sizeof(DrawTemplateSighting),
 		    now()));
+	}
+	if (ForkWorker()) [[unlikely]] {
+		TemplateCounts::TheBook().NoteWorkerDraw(t_fork->index);
 	}
 	auto& counts = *m_draw_template_counts;
 	if (counts.LookAtClock()) [[unlikely]] {
@@ -3790,6 +3787,11 @@ bool RenderExecutor::DrawTemplateLookup(CommandBuffer& buffer, const DrawCallInf
 	    (state.ps_active && (payload.stage_count < 2 ||
 	                         payload.stages[1].program != state.PsInputInfo().stage.program))) {
 		return fail_existing(TemplateCounts::PipelineInvalid, true);
+	}
+
+	if (payload.has_shader_write && ForkReadOnly()) [[unlikely]] {
+		m_draw_template_active = {};
+		ForkGuard("written buffer"); // (As ObtainBufferForked would: the draw is Thread_Gpu's.)
 	}
 
 	// 2. Per-target depth/HTile, render-target, and color-clear (DCC/CMASK) validation.
@@ -3960,6 +3962,10 @@ bool RenderExecutor::DrawTemplateLookup(CommandBuffer& buffer, const DrawCallInf
 		}
 	}
 
+	ForkCheckpoint();
+	if (ForkWorker()) [[unlikely]] {
+		TemplateCounts::TheBook().NoteWorkerHit(t_fork->index);
+	}
 	tag.last_frame = cur_frame;
 	m_draw_template_active.hit                = true;
 	counts.AddAt(TemplateCounts::Reasons, TemplateCounts::Hit);
@@ -4117,6 +4123,8 @@ void RenderExecutor::DrawTemplateRecord(CommandBuffer& buffer, const DrawRenderS
 	const uint32_t slot    = m_draw_template_active.slot;
 	auto&          tag     = m_draw_template_tags[slot];
 	auto&          payload = m_draw_template_payloads[slot];
+	ForkCheckpoint();
+	NoteDrawTemplateChange();
 	payload                = {};
 
 	payload.stage_count      = static_cast<uint8_t>(stages.size());
@@ -4253,14 +4261,39 @@ void RenderExecutor::DrawTemplateRecord(CommandBuffer& buffer, const DrawRenderS
 	if (!BuildTemplateDescriptorBlocks(*pipeline, stages, payload)) {
 		tag.valid = 0;
 		m_draw_template_counts->Add(TemplateCounts::Entries, had_entry ? ~uint64_t {0} : 0u); // One less.
+		m_draw_template_changing = false;
 		return;
 	}
+	ForkCheckpoint();
 	m_draw_template_counts->Add(TemplateCounts::Entries, had_entry ? 0u : 1u);
 	tag.key_lo            = m_draw_template_active.key[0];
 	tag.key_hi            = m_draw_template_active.key[1];
 	tag.last_frame        = static_cast<uint32_t>(g_draw_memo_frame);
 	tag.last_record_frame = tag.last_frame;
 	tag.valid             = 1u;
+	m_draw_template_changing = false;
+}
+
+void RenderExecutor::NoteDrawTemplateChange() {
+	m_draw_template_changing = true;
+	if (ForkWorker()) [[unlikely]] {
+		m_draw_template_fork_slots.push_back(m_draw_template_active.slot);
+	}
+}
+
+void RenderExecutor::DropDrawTemplate(uint32_t slot) {
+	auto& tag = m_draw_template_tags[slot];
+	if (tag.valid != 0) {
+		tag.valid = 0;
+		m_draw_template_counts->Add(TemplateCounts::Entries, ~uint64_t {0}); // One less.
+	}
+}
+
+void RenderExecutor::ForgetForkTemplates() {
+	for (const auto slot: m_draw_template_fork_slots) {
+		DropDrawTemplate(slot);
+	}
+	m_draw_template_fork_slots.clear();
 }
 
 static void StructRepeatOnFlip() noexcept {

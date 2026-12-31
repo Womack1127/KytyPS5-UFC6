@@ -49,6 +49,8 @@ struct DrawTemplateTestAccess {
             executor.m_depth_target_source.view_image};
   }
   // What DrawForker does with a lane's executor.
+  static void BeginJob(RenderExecutor &executor) { executor.BeginForkTemplates(); }
+  static void ForgetJob(RenderExecutor &executor) { executor.ForgetForkTemplates(); }
   static void Abort(RenderExecutor &executor) { executor.AbortForkDraw(); }
   static void BeginLane(RenderExecutor &lane, const RenderExecutor &own) {
     lane.TakeStreamState(own);
@@ -1026,6 +1028,7 @@ struct ForkTestWorker {
     HW::g_context_register_writes = ++cx_writes;
     lane.bail = why = nullptr;
     done = 0;
+    DrawTemplateTestAccess::BeginJob(executor);
     capture.Begin(static_cast<VkCommandBuffer>(scene.scheduler.Current().Handle()));
     from = capture.Mark();
     noted_from = noted_to = LastWork::Position();
@@ -1097,7 +1100,7 @@ void CheckDrawTemplateFork(VulkanHarness &vulkan) {
     for (uint32_t i = 0; i < ForkLanes; i++) {
       workers[i].lane.index = i;
     }
-    uint64_t asked = 0, kept = 0, hits = 0, windows = 0;
+    uint64_t asked = 0, kept = 0, hits = 0, worker_hits = 0, windows = 0;
     std::map<std::string, uint32_t> quiesced;
     // What a part draws: a picture, a place in the constants, the user data of its first draw.
     struct Part {
@@ -1105,24 +1108,30 @@ void CheckDrawTemplateFork(VulkanHarness &vulkan) {
       uint32_t constant;
       float word;
     };
+    std::function<void()> also; // set behind a part's own things
     const auto set = [&](const Part &part, float more) {
       scene.Picture(part.picture);
       scene.Buffer(12, Scene::Constants + part.constant * 4u, 4);
       scene.Word(part.word + more);
+      if (also) {
+        also();
+      }
     };
-    const auto picture = [&](const char *step, const Part &part, float more) {
+    const auto colors = [&](const char *step, float red, float green, float blue) {
       const auto targets = DrawTemplateTestAccess::Last(scene.executor)->colors;
       for (uint32_t target = 0; target < 2; target++) {
         const auto pixels =
             vulkan.ReadCachedTexel(name, context, targets[target].image_id, {}, {Scene::Extent, Scene::Extent, 1});
-        const std::array<float, 4> wanted{part.picture == Scene::Texture ? 0.25f : 0.625f, 0.5f + static_cast<float>(part.constant),
-                                          part.word + more, 1.0f};
+        const std::array<float, 4> wanted{red, green, blue, 1.0f};
         for (size_t i = 0; i < pixels.size(); i++) {
           Require(name, step, std::bit_cast<float>(pixels[i]) == wanted[i % 4],
                   "window " + std::to_string(windows) + ", target " + std::to_string(target) + ", value " + std::to_string(i) + ": " +
                       std::to_string(std::bit_cast<float>(pixels[i])) + " in place of " + std::to_string(wanted[i % 4]));
         }
       }
+    };
+    const auto picture = [&](const char *step, const Part &part, float more) {
+      colors(step, part.picture == Scene::Texture ? 0.25f : 0.625f, 0.5f + static_cast<float>(part.constant), part.word + more);
     };
     const auto draw = [&](const Part &part, uint32_t count) {
       for (uint32_t i = 0; i < count; i++) {
@@ -1166,6 +1175,7 @@ void CheckDrawTemplateFork(VulkanHarness &vulkan) {
         quiesced[g_fork_test_quiesced]++;
         for (uint32_t i = 0; i < count; i++) {
           scheduler.ForkCapture(i).Rollback(workers[i].from);
+          DrawTemplateTestAccess::ForgetJob(context.GetForkExecutor(i));
           workers[i].lane.touched_buffers.clear();
           workers[i].lane.touched_images.clear();
         }
@@ -1179,6 +1189,7 @@ void CheckDrawTemplateFork(VulkanHarness &vulkan) {
         auto &worker = workers[i];
         if (i > 0 && workers[i - 1].done < workers[i - 1].draws) {
           scheduler.ForkCapture(i).Rollback(worker.from);
+          DrawTemplateTestAccess::ForgetJob(context.GetForkExecutor(i));
           continue;
         }
         last = i;
@@ -1240,8 +1251,9 @@ void CheckDrawTemplateFork(VulkanHarness &vulkan) {
       }
       line = book.TakeLine({});
       hits += LineNumber(line, "hits=");
-      const auto workers_said = LineNumber(line, " mt=worker-draws-off(");
-      Require(name, "line", line.ends_with(",a-worker-may-only-read)\n") && workers_said == asked,
+      const auto got = LineNumber(line, " mt=worker-hits:");
+      worker_hits += got;
+      Require(name, "line", line.ends_with(" mt=worker-hits:" + std::to_string(got) + "/" + std::to_string(asked) + "\n"),
               line + " draws that workers asked for: " + std::to_string(asked));
       asked = 0;
     }
@@ -1251,8 +1263,8 @@ void CheckDrawTemplateFork(VulkanHarness &vulkan) {
                   std::to_string(workers[1].done) + (workers[1].why != nullptr ? workers[1].why : "") + ", worker 0: " +
                   std::to_string(workers[0].done) + (workers[0].why != nullptr ? workers[0].why : ""));
     }
-    Require(name, "worker draws", kept >= rounds * 8u && hits >= rounds * 10u,
-            "kept " + std::to_string(kept) + ", hits " + std::to_string(hits));
+    Require(name, "worker draws", kept >= rounds * 8u && hits >= rounds * 18u && worker_hits + rounds >= kept,
+            "kept " + std::to_string(kept) + ", hits " + std::to_string(hits) + ", of workers " + std::to_string(worker_hits));
 
     // A worker that has to give its draw up in the middle: the picture has another layout, which only Thread_Gpu may change.
     for (uint32_t i = 0; i < 8; i++) {
@@ -1269,12 +1281,57 @@ void CheckDrawTemplateFork(VulkanHarness &vulkan) {
       draw(mine, 1);
       picture("behind it", mine, 0);
     }
+    // A worker that gives its draw up when the template has the new place of one buffer already, but not yet the hash that goes
+    // with it: the second buffer has new bytes that only Thread_Gpu may bring to the card. The entry must not be used again:
+    // under the old hash the lane's ring still has the old set, with the buffer that is no more.
+    constexpr uint64_t first = Scene::Base + 0xd0000, second = Scene::Base + 0xe0000;
+    also = [&] {
+      scene.Pixel(Scene::Second::Reads);
+      scene.Buffer(12, first, 0x3000);
+      scene.Buffer(16, second, 0x3000);
+    };
+    scene.Write(first, 3.0f);
+    scene.Write(second, 5.0f);
+    for (uint32_t i = 0; i < 4; i++) {
+      scene.Frame();
+      draw(theirs[0], 2);
+      (void)window(1, theirs[0], 2, theirs, 8);
+    }
+    Require(name, "two buffers", workers[0].done == 8, "the worker does not get through: " + std::string(workers[0].why != nullptr ? workers[0].why : ""));
+    colors("two buffers", 0.625f, 3.0f, theirs[0].word + 7 + 5);
+    line = book.TakeLine({});
+    Require(name, "two buffers", LineNumber(line, " mt=worker-hits:") >= 16, "no template for the worker: " + line);
+    const auto both = std::exchange(also, [&] { // Thread_Gpu alone: a larger buffer takes the first one in, then the game writes.
+      scene.Pixel(Scene::Second::None);
+      scene.Buffer(12, first - 0x8000, 0x6000);
+    });
+    draw(mine, 1);
+    scene.Write(first, 77.0f);
+    draw(mine, 1);
+    also = both;
+    set(theirs[0], 0);
+    scene.Write(second, 6.0f);
+    also = nullptr;
+    scene.Pixel(Scene::Second::None);
+    scene.Frame();
+    draw(mine, 1); // opens the pass
+    also = both;
+    set(theirs[0], 0);
+    (void)window(1, mine, 0, theirs, 8);
+    Require(name, "given up between two buffers", workers[0].done == 0 && std::string_view(workers[0].why) == "buffer upload",
+            "done " + std::to_string(workers[0].done) + ": " + (workers[0].why != nullptr ? workers[0].why : "not given up"));
+    draw(theirs[0], 2); // Thread_Gpu makes it, and brings the bytes.
+    (void)window(1, theirs[0], 2, theirs, 8);
+    Require(name, "behind it", workers[0].done == 8, "the worker does not get through");
+    colors("the worker's draws behind it", 0.625f, 77.0f, theirs[0].word + 7 + 6);
+    also = nullptr;
+    scene.Pixel(Scene::Second::None);
     for (const auto &[why, times] : quiesced) {
       std::printf("[gpu]     %-32s %u of %llu windows dropped: %s\n", name, times, static_cast<unsigned long long>(windows), why.c_str());
     }
-    std::printf("[gpu]     %-32s %llu windows, %llu worker draws, %llu hits beside and behind them; last reason: %s\n%s", name,
+    std::printf("[gpu]     %-32s %llu windows, %llu worker draws, %llu hits, %llu of them by workers; last reason: %s\n%s", name,
                 static_cast<unsigned long long>(windows), static_cast<unsigned long long>(kept), static_cast<unsigned long long>(hits),
-                workers[0].why, line.c_str());
+                static_cast<unsigned long long>(worker_hits), workers[0].why != nullptr ? workers[0].why : "none", line.c_str());
     Require(name, "windows", quiesced.empty(), "a hit changed shared state beside the workers");
     g_fork_test_workers = nullptr;
   }
