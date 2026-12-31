@@ -290,7 +290,7 @@ jobs:
           MALLOC_PERTURB_: 165
           CHECKS: >-
             command-stream context-state scheduler suspend-point stream-buffer mapped-range bda-page-table
-            shader-data-storage push-constant-bank descriptor-heap host-image-allocation card-memory card-give-back draw-template draw-template-hit draw-template-fork descriptor-buffer image-view-cache
+            shader-data-storage push-constant-bank descriptor-heap host-image-allocation card-memory card-give-back draw-template draw-template-hit draw-template-fork draw-template-fork-check descriptor-buffer image-view-cache
             image-transition layered-image sampled-depth-resource storage-sampled rt1d dcc-clear depth-feedback
             depth-readback fmask pm4-wait pm4-draw-multi rewind draw-offset polygon-mode clip-control position-w
             tessellation present-downscale occlusion-dump reference-clock system-dialog fp32-compare med3-i16

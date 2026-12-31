@@ -41911,9 +41911,11 @@ int main(int argc, char **argv) {
   if (argc == 2 && (std::strcmp(argv[1], "--draw-template-only") == 0 ||
                     std::strcmp(argv[1], "--draw-template-hit-only") == 0 ||
                     std::strcmp(argv[1], "--draw-template-fork-only") == 0 ||
+                    std::strcmp(argv[1], "--draw-template-fork-check-only") == 0 ||
                     std::strcmp(argv[1], "--descriptor-buffer-only") == 0)) {
-    const bool check = std::strcmp(argv[1], "--draw-template-only") == 0;
-    const bool fork = std::strcmp(argv[1], "--draw-template-fork-only") == 0;
+    const bool fork_check = std::strcmp(argv[1], "--draw-template-fork-check-only") == 0;
+    const bool check = std::strcmp(argv[1], "--draw-template-only") == 0 || fork_check;
+    const bool fork = std::strcmp(argv[1], "--draw-template-fork-only") == 0 || fork_check;
     const bool alone = std::strcmp(argv[1], "--descriptor-buffer-only") == 0;
     // With what the launcher sets for draws (launch.c), so that the normal way is the one that players have.
     // (Without the upload helper: its thread never ends, and a program that ends in the normal way would wait for it.)

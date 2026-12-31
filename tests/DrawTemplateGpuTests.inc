@@ -2,7 +2,8 @@
 // Copyright (C) 2026 Womack1127. License: GPL-2.0, see LICENSE. This notice has to stay.
 
 // --draw-template-hit-only: the pictures of draws that a template made, and of the normal draws behind them.
-// --draw-template-fork-only: the same beside Multi-thread rendering's workers and on their lanes.
+// --draw-template-fork-only: the same with Multi-thread rendering's workers and on their lanes. --draw-template-fork-check-only:
+// with the check mode as well.
 // --descriptor-buffer-only: descriptor buffers alone (KYTY_DESCRIPTOR_BUFFER=1 without a template). All at the end of this file.
 //
 // shader_recompiler_compute_tests --draw-template-only: the check mode of the draw template (KYTY_DRAW_TEMPLATE=1,
@@ -1251,6 +1252,7 @@ void CheckDrawTemplateFork(VulkanHarness &vulkan) {
       }
       line = book.TakeLine({});
       hits += LineNumber(line, "hits=");
+      Require(name, "check mode", line.find(" verify-diff=0/") != std::string::npos, line); // (Off, or no difference.)
       const auto got = LineNumber(line, " mt=worker-hits:");
       worker_hits += got;
       Require(name, "line", line.ends_with(" mt=worker-hits:" + std::to_string(got) + "/" + std::to_string(asked) + "\n"),
@@ -1326,6 +1328,8 @@ void CheckDrawTemplateFork(VulkanHarness &vulkan) {
     colors("the worker's draws behind it", 0.625f, 77.0f, theirs[0].word + 7 + 6);
     also = nullptr;
     scene.Pixel(Scene::Second::None);
+    line = book.TakeLine({});
+    Require(name, "check mode", line.find(" verify-diff=0/") != std::string::npos, line);
     for (const auto &[why, times] : quiesced) {
       std::printf("[gpu]     %-32s %u of %llu windows dropped: %s\n", name, times, static_cast<unsigned long long>(windows), why.c_str());
     }
