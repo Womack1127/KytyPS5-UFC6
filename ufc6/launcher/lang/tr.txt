@@ -416,8 +416,8 @@ en: Two players
 to: İki oyuncu
 
 # at: Settings > Controls > Two players, help text
-en: Play on one PC: the second controller is player 2. Connect both first.
-to: Tek bilgisayarda oynayın: ikinci oyun kolu 2. oyuncudur. Önce iki oyun kolunu da bağlayın.
+en: The second controller is player 2. To swap: Esc in the game, Swap players. Connect both first.
+to: Tek bilgisayarda: ikinci oyun kolu 2. oyuncudur. Yer değiştirmek için oyunda Esc, "Swap players". Önce ikisini de bağlayın.
 
 # at: Settings > Game, name of a setting
 # note: The language the game speaks, not the launcher's
@@ -882,8 +882,8 @@ en: Doubles shown frames (60 to 120). Needs DLSS or FSR and a 120 Hz+ screen.
 to: Gösterilen kare sayısını ikiye katlar (60 yerine 120). DLSS veya FSR ve en az 120 Hz ekran gerekir.
 
 # at: Settings, a row
-en: Online mode needs this: your guest's controller is player 2.
-to: Çevrimiçi mod için gerekli: konuğunuzun oyun kolu 2. oyuncudur.
+en: For Online mode: your guest is player 2. To swap: Esc in the game, Swap players.
+to: Çevrimiçi mod için: konuğunuz 2. oyuncudur. Yer değiştirmek için oyunda Esc, "Swap players".
 
 # at: Settings, a row
 en: Off: in Online mode your guest's controller does nothing.

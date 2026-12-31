@@ -185,7 +185,7 @@ const LaunchOpt LOPTS[NLOPTS] = {   /*tr*/
       L"Override the DualSense lightbar color (--controller-color #RRGGBB).",
       NULL, LTAB_CONTROLS, LK_COLOR, 0, 0, 0, 0, 0, 0, { 0 } },
     { "two_players", L"Two players",
-      L"Play on one PC: the second controller is player 2. Connect both first.",
+      L"The second controller is player 2. To swap: Esc in the game, Swap players. Connect both first.",
       NULL, LTAB_CONTROLS, LK_TOGGLE, 0, 0, 0, 1, 1, 0, { 0 } },
 
     /* ---- Game ---- */

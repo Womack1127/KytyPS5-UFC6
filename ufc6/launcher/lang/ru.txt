@@ -416,8 +416,8 @@ en: Two players
 to: Два игрока
 
 # at: Settings > Controls > Two players, help text
-en: Play on one PC: the second controller is player 2. Connect both first.
-to: Игра на одном ПК: второй геймпад управляет игроком 2. Сначала подключите оба.
+en: The second controller is player 2. To swap: Esc in the game, Swap players. Connect both first.
+to: На одном ПК: второй геймпад управляет игроком 2. Поменять местами: Esc в игре, «Swap players». Сначала подключите оба.
 
 # at: Settings > Game, name of a setting
 # note: The language the game speaks, not the launcher's
@@ -882,8 +882,8 @@ en: Doubles shown frames (60 to 120). Needs DLSS or FSR and a 120 Hz+ screen.
 to: Удваивает кадры на экране (с 60 до 120). Нужны DLSS или FSR и экран от 120 Гц.
 
 # at: Settings, a row
-en: Online mode needs this: your guest's controller is player 2.
-to: Нужно для онлайн-режима: геймпад гостя управляет игроком 2.
+en: For Online mode: your guest is player 2. To swap: Esc in the game, Swap players.
+to: Для онлайн-режима: гость играет за игрока 2. Поменять местами: Esc в игре, «Swap players».
 
 # at: Settings, a row
 en: Off: in Online mode your guest's controller does nothing.

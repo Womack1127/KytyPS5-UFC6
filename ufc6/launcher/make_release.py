@@ -96,7 +96,9 @@ runtime is included in the "fsr" folder. Choose "PS5 Pro + FSR" in Settings > Gr
 TWO PLAYERS ON ONE PC (optional, experimental)
 Connect both controllers, then turn on Settings > Controls > Two players. The second controller is player 2.
 Keyboard against controller: set "Player 1 plays with" below it to Keyboard. If a controller goes off in a game, connect
-it again: it goes back to its player. Only player 1 can open the emulator's menu (Esc, or LB + RB + Start).
+it again: it goes back to its player. Only player 1's controller can open the emulator's menu (LB + RB + Start).
+The wrong one is player 1? Press Esc in the game and choose "Swap players 1 and 2". Or turn both controllers off, wait
+three seconds, and turn on the one for player 1 first.
 
 LOW LATENCY (optional, experimental)
 Settings > Graphics > Low latency limits how far the game runs ahead of the screen. With NVIDIA's Streamline
@@ -145,6 +147,7 @@ PARSECTAGON ONLINE (overlay by thyaguster)
 The Parsectagon overlay is included: Casual, Ranked and Championship online lobbies, blood presets, rulesets
 and more. It is off until you turn on Settings > Game > Online mode (Parsectagon). Then press F10 in game. Online mode
 also turns on Two players: your guest's controller is player 2. Turn your own controller on before your guest joins.
+If your guest became player 1 all the same: press Esc in the game and choose "Swap players 1 and 2".
 Its fight speed key is F12 here, because F2 is our fps overlay. "Online lobby" on the launcher's Home page opens
 parsectagon.cc. Source and license (GPL-2.0): https://github.com/thyaguster/ufc6-parsectagon-overlay
 

@@ -416,8 +416,8 @@ en: Two players
 to: Dois jogadores
 
 # at: Settings > Controls > Two players, help text
-en: Play on one PC: the second controller is player 2. Connect both first.
-to: Para jogar no mesmo PC: o segundo controle é o jogador 2. Conecte os dois antes.
+en: The second controller is player 2. To swap: Esc in the game, Swap players. Connect both first.
+to: No mesmo PC: o segundo controle é o jogador 2. Para trocar: Esc no jogo, "Swap players". Conecte os dois antes.
 
 # at: Settings > Game, name of a setting
 # note: The language the game speaks, not the launcher's
@@ -882,8 +882,8 @@ en: Doubles shown frames (60 to 120). Needs DLSS or FSR and a 120 Hz+ screen.
 to: Dobra os quadros exibidos (de 60 para 120). Precisa de DLSS ou FSR e de uma tela de 120 Hz ou mais.
 
 # at: Settings, a row
-en: Online mode needs this: your guest's controller is player 2.
-to: O modo online precisa disto: o controle do seu convidado é o jogador 2.
+en: For Online mode: your guest is player 2. To swap: Esc in the game, Swap players.
+to: Para o modo online: seu convidado é o jogador 2. Para trocar: Esc no jogo, "Swap players".
 
 # at: Settings, a row
 en: Off: in Online mode your guest's controller does nothing.
