@@ -28,6 +28,7 @@ static const signed char TRY_PLAN[NTRYPLANS][5] = {
 /* When a check game is enough to switch "draw" on: this many of the 30 seconds of the "gt-where:" lines with so many draws a frame: a fight, menus
    have far fewer; and with so many draws compared in each of them.
    A check game is slower. After so many without a decision, and the last of them no short one, there will be none on this PC: no more of them.
+   Twice as many end it however short they were.
    When a missing "draw-template:" line means that there is none: after so many seconds, with 30 of them that had so many draws a frame (the engine
    looks at its clock once in 4,096 draws). */
 /* A game counts as faulty when more stored draws than this were neither drawn nor given up. The engine's counts are exact when no draw is on its way
@@ -71,15 +72,16 @@ enum { TC_MORE, TC_LONG, TC_FINE, TC_DIFF, TC_HEAPS, TC_ABSENT, TC_NOTHING, TC_U
 /* A game of this arm has ended. Only a normal end goes on to the next place; "draw" needs a check game that was fine. */
 static void TryMove(TryState *t, int arm, int end, int check)
 {
+    const int many = arm == TRY_CHECK && t->n[TRY_CHECK] >= 2 * TRY_CHECK_GAMES;      /* also when each of them was short, or its log is gone */
     if (end >= TE_CRASH && arm != TRY_BASE) TryLock(t, arm, end == TE_CRASH ? TL_CRASH : TL_UNSEEN);
-    else if (end != TE_NORMAL) return;                                   /* the same arm again */
+    else if (end != TE_NORMAL && !(end == TE_UNKNOWN && many)) return;   /* the same arm again */
     else if (arm == TRY_CHECK && check == TC_FINE) t->fine = 1;
     else if (arm == TRY_CHECK && check == TC_DIFF) TryLock(t, TRY_DRAW, TL_DIFF);
     else if ((arm == TRY_CHECK || arm == TRY_DRAW) && check == TC_UNDRAWN) TryLock(t, TRY_DRAW, TL_UNDRAWN);
     else if (arm == TRY_CHECK && check == TC_HEAPS) TryLock(t, TRY_DESC, TL_DIFF);
     else if (arm == TRY_CHECK && check == TC_ABSENT) TryLock(t, TRY_CHECK, TL_ABSENT);
     else if (arm == TRY_CHECK && check == TC_NOTHING) TryLock(t, TRY_DESC, TL_ABSENT);
-    else if (arm == TRY_CHECK && check == TC_LONG && t->n[TRY_CHECK] >= TRY_CHECK_GAMES) TryLock(t, TRY_CHECK, TL_UNDECIDED);
+    else if (many || (arm == TRY_CHECK && check == TC_LONG && t->n[TRY_CHECK] >= TRY_CHECK_GAMES)) TryLock(t, TRY_CHECK, TL_UNDECIDED);
     else {
         if (++t->at >= TryPlanLength(t->plan)) { t->at = 0; if (t->plan == TP_FIRST) t->plan = TP_CHECK; }
         return;
