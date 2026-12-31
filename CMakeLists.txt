@@ -815,6 +815,9 @@ target_include_directories(fork_runs_tests PRIVATE ${inc_headers})
 add_executable(frame_census_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/FrameCensusTests.cpp")
 target_include_directories(frame_census_tests PRIVATE ${inc_headers})
 target_link_libraries(frame_census_tests Threads::Threads)
+add_executable(gt_time_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/GtTimeTests.cpp")
+target_include_directories(gt_time_tests PRIVATE ${inc_headers})
+target_link_libraries(gt_time_tests common Threads::Threads)
 add_executable(hitch_line_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/HitchLineTests.cpp"
 	src/graphics/host_gpu/renderer/drainStats.cpp)
 target_include_directories(hitch_line_tests PRIVATE ${inc_headers})
@@ -917,6 +920,10 @@ add_executable(gt_where_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/GtWhereTests.c
 	"${KYTY_SOURCE_DIR}/graphics/host_gpu/renderer/gtWhere.cpp")
 target_include_directories(gt_where_tests PRIVATE "${gt_where_dir}" ${inc_headers})
 target_link_libraries(gt_where_tests common Vulkan::Headers fmt::fmt Threads::Threads)
+if(WIN32) # (hostStats.cpp: the processor's speed.)
+	target_link_libraries(gt_where_tests pdh)
+	target_link_libraries(gt_time_tests pdh)
+endif()
 add_custom_target(gt_where_off_tests DEPENDS gt_where_tests) # (The same program, other arguments.)
 add_custom_target(gt_where_on_tests DEPENDS gt_where_tests)
 add_executable(gt_stops_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/GtStopsTests.cpp" "${gt_where_dir}/gt_stops_cut.inc" "${gt_where_dir}/gt_draw_lines_cut.inc"
@@ -1049,6 +1056,7 @@ if(BUILD_TESTING)
 	add_test(NAME lock_diet COMMAND $<TARGET_FILE:lock_diet_tests>)
 	add_test(NAME fork_draw_counts COMMAND $<TARGET_FILE:fork_draw_counts_tests>)
 	add_test(NAME fork_runs COMMAND $<TARGET_FILE:fork_runs_tests>)
+	add_test(NAME gt_time COMMAND $<TARGET_FILE:gt_time_tests>)
 	add_test(NAME frame_census COMMAND $<TARGET_FILE:frame_census_tests>)
 	add_test(NAME fork_runs_words COMMAND $<TARGET_FILE:fork_runs_tests> words "${KYTY_SOURCE_DIR}")
 	add_test(NAME hitch_line COMMAND $<TARGET_FILE:hitch_line_tests>)
@@ -1203,6 +1211,7 @@ if(BUILD_TESTING)
 		fork_draw_counts_tests
 		fork_runs_tests
 		frame_census_tests
+		gt_time_tests
 		hitch_line_tests
 		last_work_tests
 		fork_hooks_tests

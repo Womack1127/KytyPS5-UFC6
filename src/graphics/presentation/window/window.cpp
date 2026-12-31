@@ -25,6 +25,7 @@
 #include "graphics/host_gpu/graphicContext.h"
 #include "graphics/host_gpu/renderer/debug.h"
 #include "graphics/host_gpu/renderer/drainStats.h"
+#include "graphics/host_gpu/renderer/gtTime.h"
 #include "graphics/host_gpu/renderer/render.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
 #include "graphics/host_gpu/vulkanCommon.h"
@@ -1137,8 +1138,13 @@ void WindowContext::UpdateTitle(bool new_frame) {
 	if (new_frame) {
 		Common::HostException::SampleDebugMemory(frame_statistics.TotalFrames());
 	}
-	if (!frame_statistics.Record(Common::Timer::QueryPerformanceCounter(),
-	                             Common::Timer::QueryPerformanceFrequency(), new_frame)) {
+	const auto now       = Common::Timer::QueryPerformanceCounter();
+	const auto frequency = Common::Timer::QueryPerformanceFrequency();
+	if (new_frame && GtTime::g_on.load(std::memory_order_relaxed)) { // KYTY_GT_WHERE
+		GtTime::g_frames.Shown(now, frequency);
+		GtTime::g_generated.store(g_hud.fg_generated.load(std::memory_order_relaxed), std::memory_order_relaxed);
+	}
+	if (!frame_statistics.Record(now, frequency, new_frame)) {
 		return;
 	}
 	g_hud.game_fps_x10.store(static_cast<uint32_t>(frame_statistics.FrameRate() * 10.0 + 0.5),

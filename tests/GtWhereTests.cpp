@@ -16,6 +16,7 @@
 #include "graphics/host_gpu/renderer/debug.h"
 #include "graphics/host_gpu/renderer/drainStats.h"
 #include "graphics/host_gpu/renderer/frameCensus.h"
+#include "graphics/host_gpu/renderer/gtTime.h"
 #include "graphics/host_gpu/renderer/gtStops.h"
 #include "graphics/host_gpu/renderer/gtWhere.h"
 #include "graphics/host_gpu/renderer/threadSampler.h"
@@ -1679,7 +1680,8 @@ void TestOff() {
 template <class Lines>
 void TestFrames(Lines&& lines) {
 	using Common::DebugCounters::Counter;
-	const auto play = [&lines](std::string_view start, size_t more) { // Until so many more lines with this start are there. How many frames were taken?
+	uint64_t   shown = 0;
+	const auto play  = [&lines, &shown](std::string_view start, size_t more) { // Until so many more lines with this start are there. How many frames were taken?
 		const auto have = [&lines, start] { return static_cast<size_t>(std::ranges::count_if(lines(), [start](const std::string& line) { return line.starts_with(start); })); };
 		const auto goal = have() + more;
 		uint32_t   taken = 0;
@@ -1697,6 +1699,8 @@ void TestFrames(Lines&& lines) {
 				FrameCensus::g_census.Now().Add(FrameCensus::Step {.shader = frame, .groups = 1});
 			}
 			taken += FrameCensus::Taking() ? 1u : 0u;
+			Check(GtTime::g_on, "frames are not timed");
+			GtTime::g_frames.Shown(1000u + shown++, 100); // 10 ms by this clock.
 			g_game_frames.fetch_add(1);
 			if (FrameCensus::g_census.Busy()) {
 				FrameCensus::g_census.Flip(Common::DebugCounters::Get(Counter::Draws), Common::DebugCounters::Get(Counter::Dispatches));
@@ -1705,6 +1709,7 @@ void TestFrames(Lines&& lines) {
 		}
 		return taken;
 	};
+	Check(!GtTime::g_on, "frames are timed without a block");
 	const auto before = lines().size();
 	GtWhere::g_line_every_ns = 300'000'000;
 	GtWhere::Attach();
@@ -1713,9 +1718,13 @@ void TestFrames(Lines&& lines) {
 	Check(!FrameCensus::Taking() && !FrameCensus::g_census.Busy(), "a frame is still taken behind the end");
 	std::fflush(stdout);
 	const auto all     = lines();
-	uint32_t   windows = 0, frames = 0;
+	uint32_t   windows = 0, frames = 0, timed = 0;
 	bool       here = false;
 	for (size_t i = before; i < all.size(); i++) {
+		if (all[i].starts_with("gt-time: n=") && !all[i].starts_with("gt-time: n=0 ")) {
+			Check(all[i].find(" fps=100.0 avg=10.0 p50=10.0 p95=10.0 p99=10.0 max=10.0 | fights=0\n") != std::string::npos, "times: " + all[i]); // (100 draws are no fight.)
+			timed++;
+		}
 		if (all[i].starts_with("gt-where: first=")) {
 			windows++;
 			here = false;
@@ -1728,12 +1737,12 @@ void TestFrames(Lines&& lines) {
 			          steps == 1 && counted_steps == 1, "not one whole frame: " + all[i]);
 			Check(i + 3u < all.size() && all[i + 1u] == "gt-frame-passes: shadow 64x64=1/1/" + std::to_string(draws) + "\n" && all[i + 2u].starts_with("gt-frame-shaders: kinds=1 | shadow-") &&
 			          all[i + 3u].starts_with("gt-frame-steps: kinds=1 groups=1 | "), "the lines behind it: " + all[i]);
-			Check(i + 4u == all.size() || all[i + 4u].starts_with("gt-where: first="), "something behind the last lines of the block: " + all[i]);
-			Check(all[i - 1u].starts_with("gt-fork2: ") || all[i - 1u].starts_with("gt-stops: "), "not behind the other lines: " + all[i - 1u]);
+			Check(i + 4u == all.size() || all[i + 4u].starts_with("gt-where: first=") || all[i + 4u].starts_with("gt-thread-name: "), "something behind the last lines of the block: " + all[i]);
+			Check(all[i - 1u].starts_with("gt-threads: "), "not behind the other lines: " + all[i - 1u]);
 		}
 	}
 	// (A frame can be under way when the lines are written, or when all ends.)
-	Check(windows >= 3 && frames >= 3 && taken >= frames && taken <= frames + 1u, "frames taken, and lines about them", taken, frames);
+	Check(timed >= 3 && windows >= 3 && frames >= 3 && taken >= frames && taken <= frames + 1u, "frames taken, and lines about them", taken, frames);
 #ifdef _WIN32
 	_putenv_s("KYTY_GT_FRAME", "0");
 #else
@@ -1757,7 +1766,7 @@ int TestOn(const char* self) {
 		if (FILE* f = std::fopen(file.c_str(), "r"); f != nullptr) {
 			char text[4096];
 			while (std::fgets(text, sizeof(text), f) != nullptr) {
-				if (noise || std::string_view(text) != "another thread writes, too\n") {
+				if (noise || (std::string_view(text) != "another thread writes, too\n" && !std::string_view(text).starts_with("gt-thread-name: "))) {
 					all.emplace_back(text);
 				}
 			}
@@ -1796,9 +1805,9 @@ int TestOn(const char* self) {
 	GtWhere::Add(GtWhere::TargetMisses, 60);
 	g_game_frames.fetch_add(1);
 	GtWhere::g_line_every_ns = 100'000'000;
-	until(6); // "on", and the first five.
+	until(8); // "on", and the first seven.
 	std::this_thread::sleep_for(std::chrono::milliseconds(500));
-	Check(lines().size() == 6, "a line for a time without a frame", static_cast<double>(lines().size()), 6);
+	Check(lines().size() == 8, "a line for a time without a frame", static_cast<double>(lines().size()), 8);
 	std::atomic<bool> quiet {false};
 	std::thread       other([&quiet] {
         while (!quiet) {
@@ -1814,7 +1823,7 @@ int TestOn(const char* self) {
 		g_game_frames.fetch_add(1);
 		std::this_thread::sleep_for(std::chrono::milliseconds(5));
 	}
-	until(6 + 3 * 7); // "on", five, then three times seven. (This thread sleeps meanwhile.)
+	until(8 + 3 * 9); // "on", seven, then three times nine. (This thread sleeps meanwhile.)
 	quiet = true;
 	other.join();
 	GtWhere::Detach();
@@ -1825,7 +1834,7 @@ int TestOn(const char* self) {
 	for (size_t i = 0; i < mixed.size(); i++) {
 		if (mixed[i].starts_with("gt-where: first=")) {
 			size_t k = i;
-			for (const char* start: {"gt-where: first=", "gt-cache: ", "gt-buffers: ", "gt-draw: ", "gt-stops: ", "gt-fork: s=", "gt-fork2: handed="}) {
+			for (const char* start: {"gt-where: first=", "gt-cache: ", "gt-buffers: ", "gt-draw: ", "gt-stops: ", "gt-fork: s=", "gt-fork2: handed=", "gt-time: n=", "gt-threads: threads="}) {
 				if (windows == 0 && std::string_view(start).starts_with("gt-fork")) {
 					Check(k >= mixed.size() || !mixed[k].starts_with(start), "a line about workers that there are not");
 					continue;
@@ -1839,12 +1848,15 @@ int TestOn(const char* self) {
 	Check(windows >= 3 && mixed.size() > all.size() + 20u, "too few windows, or nobody else wrote", windows, static_cast<double>(mixed.size() - all.size()));
 	Check(all[0].starts_with("gt-where: on"), "the first line: " + all[0]);
 	uint64_t handed = 0;
-	for (size_t i = 1; i + (i == 1 ? 4u : 6u) < all.size(); i += i == 1 ? 5u : 7u) {
+	for (size_t i = 1; i + (i == 1 ? 6u : 8u) < all.size(); i += i == 1 ? 7u : 9u) {
 		Check(all[i].starts_with("gt-where: first=100 wait=0.0 cpu=") && all[i].find(" regs=100 ") != std::string::npos, "a line: " + all[i]);
 		Check(all[i + 1u].starts_with("gt-cache: cache=0.0 targets=0.0 "), "a line behind it: " + all[i + 1u]);
 		Check(all[i + 2u].starts_with("gt-buffers: all=0.0 range=0.0 "), "the third: " + all[i + 2u]);
 		Check(all[i + 3u].starts_with("gt-draw: record=0.0 bind=0.0 cmds=0.0 | refused none="), "the fourth: " + all[i + 3u]);
 		Check(all[i + 4u].starts_with("gt-stops: stops="), "the last of the five: " + all[i + 4u]);
+		const size_t time = i == 1 ? 5u : 7u;
+		Check(all[i + time] == (i == 1 ? "gt-time: n=0 | fights=0\n" : all[i + time]) && all[i + time].starts_with("gt-time: n=") && all[i + time + 1u].starts_with("gt-threads: threads=") &&
+		          all[i + time + 1u].find(" cores=") != std::string::npos, "the last two: " + all[i + time] + all[i + time + 1u]);
 		if (i != 1) {
 			double             seconds = 0;
 			unsigned long long frames = 0, draws = 0, given = 0, hands = 0, hand_draws = 0;
@@ -1863,9 +1875,9 @@ int TestOn(const char* self) {
 	Check(all[1].find(" draws=5000 disp=1000 ") != std::string::npos, "what a frame had: " + all[1]);
 	Check(all[2].find(" | buf=9000/8000 vtx=0 ") != std::string::npos, "what this thread counted: " + all[2]);
 	Check(all[3].find(" | map=70 dead=0.0 ") != std::string::npos && all[4].find(" | color missed=60 ") != std::string::npos, "what this thread counted: " + all[3] + all[4]);
-	Check(all[6].find(" draws=0 disp=0 ") != std::string::npos, "the next line counts from the first: " + all[6]);
-	Check(all[7].find(" | buf=0/0 vtx=0 ") != std::string::npos, "the next second line counts from the first: " + all[7]);
-	Check(all[8].find(" | map=0.0 ") != std::string::npos && all[9].find(" missed=0.0 ") != std::string::npos, "the next lines count from the first: " + all[8] + all[9]);
+	Check(all[8].find(" draws=0 disp=0 ") != std::string::npos, "the next line counts from the first: " + all[8]);
+	Check(all[9].find(" | buf=0/0 vtx=0 ") != std::string::npos, "the next second line counts from the first: " + all[9]);
+	Check(all[10].find(" | map=0.0 ") != std::string::npos && all[11].find(" missed=0.0 ") != std::string::npos, "the next lines count from the first: " + all[10] + all[11]);
 	std::fprintf(stderr, "GtWhereTests: %s", all[1].c_str());
 	// A few thousand stores while the other thread looks (for the thread checker), then the end.
 	GtWhere::Attach();

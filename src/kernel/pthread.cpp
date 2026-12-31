@@ -12,6 +12,7 @@
 #include "common/emulatorConfig.h"
 #include "common/fpEnv.h"
 #include "common/hostException.h"
+#include "common/hostStats.h"
 #include "common/lastWords.h"
 #include "common/logging/log.h"
 #include "common/profiler.h"
@@ -1079,6 +1080,7 @@ void PthreadInitSelfForMainThread() {
 	os_thread_id = GetHostThreadId();
 #endif
 	g_pthread_self->host_thread_id = os_thread_id;
+	Common::NoteGameThread(os_thread_id, true);
 	g_pthread_main                 = g_pthread_self;
 
 	LOGF("\tPthread main self: id = %d, os_thread_id = %" PRIu64 ", stack_addr = 0x%016" PRIx64
@@ -3299,6 +3301,7 @@ static void CleanupThread(void* arg) {
 	auto* rt = Common::Singleton<Loader::RuntimeLinker>::Instance();
 	rt->DeleteTlss(thread->unique_id);
 	Common::DebugCounters::Add(Common::DebugCounters::Counter::GuestThreadsExited);
+	Common::NoteGameThread(thread->host_thread_id, false);
 
 	std::lock_guard lock(thread->native_mutex);
 	thread->state = PthreadState::Exiting;
@@ -3328,6 +3331,7 @@ static void* RunThread(void* arg) {
 	os_thread_id = GetHostThreadId();
 #endif
 	thread->host_thread_id = os_thread_id;
+	Common::NoteGameThread(os_thread_id, true);
 	// With --profile the host thread carries the guest name (seen by profilers and debuggers).
 	Profiler::SetThreadName(thread->name.c_str());
 #if KYTY_PLATFORM == KYTY_PLATFORM_LINUX
