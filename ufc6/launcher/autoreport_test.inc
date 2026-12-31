@@ -550,6 +550,7 @@ static int AtSending(const wchar_t *root, const wchar_t *logPath)
     LaunchAutoReportSet(0); NEED(!LaunchAutoReportAsk() && !LaunchAutoReportOn() && LaunchPlayNeedsYes());      /* a no stays a no, */
     RegWriteDword(L"launch.report_format", AUTOFORMAT + 1); NEED(!LaunchAutoReportAsk() && !LaunchAutoReportOn());
     RegWriteDword(L"launch.report_format", AUTOFORMAT - 1); NEED(LaunchAutoReportAsk() && !LaunchAutoReportOn() && LaunchPlayNeedsYes() && AutoSend(j) == -1);      /* but it answered another question */
+    for (DWORD said = 0; said < 2; said++) { RegWriteDword(L"launch.auto_report", said); RegWriteDword(L"launch.report_format", 1); NEED(LaunchAutoReportAsk() && LaunchPlayNeedsYes()); }      /* what v1.3.7-test7 and -test8 stored */
     LaunchAutoReportSet(1); NEED(!LaunchPlayNeedsYes());
     RegDeleteKeyW(HKEY_CURRENT_USER, Key()); NEED(!LaunchPlayNeedsYes() && !LaunchAutoReportOn() && LaunchAutoReportAsk() && AutoSend(j) == -1);      /* Windows kept nothing of the yes: he plays, nothing is sent, the next start asks */
     LaunchAutoReportSet(0); RegDeleteKeyW(HKEY_CURRENT_USER, Key()); NEED(LaunchPlayNeedsYes());

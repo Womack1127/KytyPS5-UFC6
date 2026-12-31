@@ -14,7 +14,10 @@ Download the zip for your card: **UFC6-Kyty-v1.3.7-test8.zip** (NVIDIA) or **UFC
 
 You do not have to paste or measure anything. Say *Yes* when the launcher asks about reports at its first start, then just play: the launcher sends what we need after a game, and it tries a new speed-up by itself in some of your games. It also speaks five more languages. Nothing in "New since test 6" was tried in the game or on a real Windows PC, so **your games are the test.**
 
-**New since test 7**
+**New since test 8**
+- **This test version starts the game only when it may send reports:** test versions are there to find faults before a release, and that only works when your reports reach us. So the launcher asks everybody once more, also if you answered in an earlier test version, and shows again what is in a report and what is taken out first. With *Yes*, everything works as before. Without it, the settings, the controls, the cheats pages, updates and **Report a problem** still work, but PLAY shows the question instead of starting the game. If you would rather not send reports, that is fine: please use the [release version](https://github.com/Womack1127/KytyPS5-UFC6/releases/latest). It never sends reports by itself and starts without any question. A report that cannot get through (no internet, a firewall) never keeps you from playing. What is sent, at most five a day, has not changed.
+
+**New since test 7 (already in test 8)**
 - **The drawing shortcut left out shadows (a fault of test 7, repaired):** in games in which the launcher had switched the shortcut fully on, repeated draws that only write depth were left out. That is mostly shadows, so such a game could look wrong, and it may have shown more FPS than is real, because it did less work. Now such draws are always drawn the normal way. The launcher starts its tries from the beginning in this version, so a shortcut that you switched off in test 7 is tried again. Please keep clicking *Yes, switch it off* when a game with it looks wrong.
 
 **New since test 6 (already in test 7)**

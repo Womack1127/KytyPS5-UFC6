@@ -262,8 +262,8 @@ to: Efeito no FPS: muito alto
 
 # at: Settings > Graphics > Crowd, a choice (button; 3 share the row)
 # at: Settings, a row
+# at: OnOffW
 # at: Settings > Advanced, the row about reports (test versions)
-# at: Settings > Advanced, the row about speed-ups in testing (test versions)
 # note: A switch is on. Stands beside the switch and in rows of choices: one word, up to about 11 letters
 en: On
 to: Ligado
@@ -614,8 +614,10 @@ en: One or more required paths need attention before launching.
 to: Uma ou mais pastas necessárias precisam de atenção antes de iniciar.
 
 # at: Home page
-en: This test version starts the game only with reports on. Press PLAY to read why.
-to:
+# note: Orange line beside PLAY in a test version, when the player has not said yes to reports. "PLAY" = the word on the big button
+# note: About 65 letters is best, two short sentences
+en: Reports are off, so the game does not start. PLAY tells you why.
+to: Os relatórios estão desativados, por isso o jogo não inicia. JOGAR explica o motivo.
 
 # at: Home page
 en: Ready to launch with tuned engine switches and active patches.
@@ -982,12 +984,14 @@ en: Open the last report
 to: Abrir último relatório
 
 # at: Settings > Advanced, the row about reports (test versions)
+# note: Help text of the setting "Send reports by itself" while it is on. "Your names" = the Windows user name, the PC's name and the player name
 en: After a game, this test version sends us a report, at most five a day. It takes out your names and folder paths first. If you switch this off, this test version does not start the game any more.
-to:
+to: Depois de um jogo, esta versão de teste nos envia um relatório, no máximo cinco por dia. Antes, ela remove seus nomes e os caminhos das pastas. Se você desativar isto, esta versão de teste não inicia mais o jogo.
 
 # at: Settings > Advanced, the row about reports (test versions)
+# note: Help text of the same setting while it is off. "Release version" = the normal version for everybody, not a test version
 en: Off: this test version does not start the game. Switching it on shows what is sent, and asks you again. The release version starts the game without reports.
-to:
+to: Desligado: esta versão de teste não inicia o jogo. Ao ativar, ela mostra o que é enviado e pergunta de novo. A versão de lançamento inicia o jogo sem relatórios.
 
 # at: Settings > Advanced, the row about reports (test versions)
 # note: Small line under that setting. %s = date and time, "2026-12-30 14:02"
@@ -1014,42 +1018,51 @@ to: Em alguns jogos, esta versão de teste liga uma melhoria de velocidade que a
 en: Only while the launcher sends reports by itself: without them nobody sees what a speed-up does.
 to: Somente enquanto o launcher envia relatórios automaticamente: sem eles, ninguém vê o que uma melhoria de velocidade faz.
 
-# at: Question of a test version (first start, or the row in Settings): may it send reports? The whole text
+# at: Question of a test version (first start, the row in Settings, or PLAY without a yes): may it send reports? The text
+# note: First lines of the question after PLAY, when the player has not said yes. Kind and plain: nobody did anything wrong
 en: The game was not started: this test version starts it only when it may send us a report after a game, at most five a day. Test versions are there to find faults before a release, and that only works when our testers' reports reach us.
-to:
+to: O jogo não foi iniciado: esta versão de teste só o inicia quando pode nos enviar um relatório depois de um jogo, no máximo cinco por dia. As versões de teste existem para encontrar falhas antes de um lançamento, e isso só funciona quando os relatórios de quem testa chegam até nós.
 
-# at: Question of a test version (first start, or the row in Settings): may it send reports? The whole text
+# at: Question of a test version (first start, the row in Settings, or PLAY without a yes): may it send reports? The text
+# note: First lines of the question at the first start. "May it?" = may it send us reports
 en: This is a test version. Test versions are there to find faults before a release, and that only works when our testers' reports reach us. So this one sends us a report by itself after a game, at most five a day. May it?
-to:
+to: Esta é uma versão de teste. As versões de teste existem para encontrar falhas antes de um lançamento, e isso só funciona quando os relatórios de quem testa chegam até nós. Por isso, esta versão nos envia um relatório automaticamente depois de um jogo, no máximo cinco por dia. Ela pode?
 
-# at: Question of a test version (first start, or the row in Settings): may it send reports? The whole text
+# at: Question of a test version (first start, the row in Settings, or PLAY without a yes): may it send reports? The text
+# note: The player decides by this text, so every sentence has to say exactly what the English says: nothing more, nothing less, no new promise
+# note: Keep the empty lines and the lines that start with "  - ". "Settings > Advanced" = the words of the sidebar and the tab in your language
 en: What is sent, as text:\n  - the parts of your PC: CPU, graphics card and driver, memory, Windows version, screen\n  - the launcher's version, language and settings, and the cheats that are on\n  - the game's version, how long it ran and how it ended\n  - the start and the end of the game's log, and its speed measurements\n  - a random number, so that we can tell which reports come from the same launcher, and how many reports were left out\n\nBefore that, the launcher takes out your Windows user name, your PC's name, your player name and all folder paths. Nothing else from your PC is sent: no saves, no pictures, no other files.\n\nThe reports go to a Google form that belongs to this project, and the project's developers read them. As with any website, Google's servers see the internet address of your PC. We do not get it. Google also stores the time of each report.\n\nIf the launcher was closed when the game ended, the report goes out at the launcher's next start. If a report cannot get through, you can play all the same.\n\nIn some games this test version also switches on a speed-up that is still being tested; the report says which one, in how many games so far, and whether it was switched off again and why. You can switch that off on its own under Settings > Advanced.\n\nYou can change your answer at any time under Settings > Advanced. There you can also read the last report that was sent.\n\nIf you would rather not send reports, that is fine. Please use the release version instead: this test version does not start the game without them. The release version is at github.com/Womack1127/KytyPS5-UFC6/releases/latest
-to:
+to: O que é enviado, como texto:\n  - as peças do seu PC: CPU, placa de vídeo e driver, memória, versão do Windows, tela\n  - a versão, o idioma e as configurações do launcher, e as trapaças ativadas\n  - a versão do jogo, por quanto tempo ele rodou e como terminou\n  - o começo e o fim do log do jogo, e as medições de velocidade dele\n  - um número aleatório, para sabermos quais relatórios vêm do mesmo launcher, e a quantidade de relatórios que não foram enviados\n\nAntes disso, o launcher remove seu nome de usuário do Windows, o nome do seu PC, seu nome de jogador e todos os caminhos de pastas. Nada mais do seu PC é enviado: nem jogos salvos, nem imagens, nem outros arquivos.\n\nOs relatórios vão para um formulário do Google que pertence a este projeto, e os desenvolvedores do projeto os leem. Como em qualquer site, os servidores do Google veem o endereço de internet do seu PC. Nós não o recebemos. O Google também guarda o horário de cada relatório.\n\nSe o launcher estava fechado quando o jogo terminou, o relatório é enviado na próxima vez que o launcher for aberto. Se um relatório não puder ser enviado, você pode jogar mesmo assim.\n\nEm alguns jogos, esta versão de teste também liga uma melhoria de velocidade que ainda está sendo testada; o relatório diz qual, em quantos jogos até agora e se ela foi desligada de novo e por quê. Você pode desligar isso separadamente em Configurações > Avançado.\n\nVocê pode mudar sua resposta quando quiser em Configurações > Avançado. Lá você também pode ler o último relatório enviado.\n\nSe você prefere não enviar relatórios, tudo bem. Nesse caso, use a versão de lançamento: esta versão de teste não inicia o jogo sem eles. A versão de lançamento está em github.com/Womack1127/KytyPS5-UFC6/releases/latest
 
-# at: AskButtons
+# at: Question of a test version: may it send reports? A button under it
+# note: Button of the question after PLAY: this is the yes to reports, and the game starts at once. About 30 letters
 en: Turn reports on and play
-to:
+to: Ativar relatórios e jogar
 
-# at: AskButtons
-# note: Button under that question. As plain as the other one: no praise, no "recommended"
+# at: Question of a test version: may it send reports? A button under it
+# note: As plain as the other buttons: no praise, no "recommended"
 en: Yes, send reports
 to: Sim, enviar relatórios
 
-# at: AskButtons
+# at: Question of a test version: may it send reports? A button under it
+# note: Button beside "Yes, send reports": the launcher sends nothing, and the page with the release version opens in the browser. About 30 letters
 en: No, open the release page
-to:
+to: Não, abrir a página do lançamento
 
-# at: AskButtons
+# at: Question of a test version: may it send reports? A button under it
+# note: Button of the question after PLAY and from Settings: opens that page in the browser, nothing else. About 26 letters
 en: Open the release page
-to:
+to: Abrir a página do lançamento
 
-# at: AskButtons
+# at: Question of a test version: may it send reports? A button under it
+# note: Button: closes the question, nothing changes
 en: Close
-to:
+to: Fechar
 
-# at: Question of a test version (first start, or the row in Settings): may it send reports?
+# at: Question of a test version: may it send reports? The headline
+# note: Headline over the question
 en: This test version needs your reports
-to:
+to: Esta versão de teste precisa dos seus relatórios
 
 # at: Settings page
 # at: Settings page, button
@@ -3035,19 +3048,5 @@ to: Finalização: Imanari
 
 # ---- No longer in the launcher. Perhaps a text above is one of these, slightly changed. Delete them when done.
 #
-#   was en: Local profile name passed to --user-name (1-16 bytes).
-#   was to: Nome do perfil local, passado para --user-name (1-16 bytes).
-#   was en: This is a test version. After a game it can send us a report by itself (at most five a day), so that we see what to fix. May it?\n\nWhat is sent, as text:\n  - the parts of your PC: CPU, graphics card and driver, memory, Windows version, screen\n  - the launcher's version, language and settings, and the cheats that are on\n  - the game's version, how long it ran and how it ended\n  - the start and the end of the game's log, and its speed measurements\n  - a random number, so that we can tell which reports come from the same launcher, and how many reports were left out\n\nBefore that, the launcher takes out your Windows user name, your PC's name, your player name and all folder paths. Nothing else from your PC is sent: no saves, no pictures, no other files.\n\nThe reports go to a Google form that belongs to this project, and the project's developers read them. As with any website, Google's servers see the internet address of your PC. We do not get it. Google also stores the time of each report.\n\nIf the launcher was closed when the game ended, the report goes out at the launcher's next start.\n\nYou can switch this off at any time under Settings > Advanced. There you can also read the last report that was sent.
-#   was to: Esta é uma versão de teste. Depois de um jogo, ela pode nos enviar um relatório automaticamente (no máximo cinco por dia), para vermos o que corrigir. Ela pode?\n\nO que é enviado, como texto:\n  - as peças do seu PC: CPU, placa de vídeo e driver, memória, versão do Windows, tela\n  - a versão, o idioma e as configurações do launcher, e as trapaças ativadas\n  - a versão do jogo, por quanto tempo ele rodou e como terminou\n  - o começo e o fim do log do jogo, e as medições de velocidade dele\n  - um número aleatório, para sabermos quais relatórios vêm do mesmo launcher, e a quantidade de relatórios que não foram enviados\n\nAntes disso, o launcher remove seu nome de usuário do Windows, o nome do seu PC, seu nome de jogador e todos os caminhos de pastas. Nada mais do seu PC é enviado: nem jogos salvos, nem imagens, nem outros arquivos.\n\nOs relatórios vão para um formulário do Google que pertence a este projeto, e os desenvolvedores do projeto os leem. Como em qualquer site, os servidores do Google veem o endereço de internet do seu PC. Nós não o recebemos. O Google também guarda o horário de cada relatório.\n\nSe o launcher estava fechado quando o jogo terminou, o relatório é enviado na próxima vez que o launcher for aberto.\n\nVocê pode desativar isto quando quiser em Configurações > Avançado. Lá você também pode ler o último relatório enviado.
-#
 #   was en: Launcher for UFC 6
 #   was to: Launcher para UFC 6
-#
-#   was en: After a game, this test version can send us a report, at most five a day. It takes out your names and folder paths first. Switching it on shows what is sent, and asks you again.
-#   was to: Depois de um jogo, esta versão de teste pode nos enviar um relatório, no máximo cinco por dia. Antes, ela remove seus nomes e os caminhos das pastas. Ao ativar, ela mostra o que é enviado e pergunta de novo.
-#
-#   was en: This is a test version. After a game it can send us a report by itself (at most five a day), so that we see what to fix. May it?\n\nWhat is sent, as text:\n  - the parts of your PC: CPU, graphics card and driver, memory, Windows version, screen\n  - the launcher's version, language and settings, and the cheats that are on\n  - the game's version, how long it ran and how it ended\n  - the start and the end of the game's log, and its speed measurements\n  - a random number, so that we can tell which reports come from the same launcher, and how many reports were left out\n\nBefore that, the launcher takes out your Windows user name, your PC's name, your player name and all folder paths. Nothing else from your PC is sent: no saves, no pictures, no other files.\n\nThe reports go to a Google form that belongs to this project, and the project's developers read them. As with any website, Google's servers see the internet address of your PC. We do not get it. Google also stores the time of each report.\n\nIf the launcher was closed when the game ended, the report goes out at the launcher's next start.\n\nIn some games this test version also switches on a speed-up that is still being tested; the report says which one, in how many games so far, and whether it was switched off again and why. You can switch that off on its own under Settings > Advanced.\n\nYou can switch this off at any time under Settings > Advanced. There you can also read the last report that was sent.
-#   was to: Esta é uma versão de teste. Depois de um jogo, ela pode nos enviar um relatório automaticamente (no máximo cinco por dia), para vermos o que corrigir. Ela pode?\n\nO que é enviado, como texto:\n  - as peças do seu PC: CPU, placa de vídeo e driver, memória, versão do Windows, tela\n  - a versão, o idioma e as configurações do launcher, e as trapaças ativadas\n  - a versão do jogo, por quanto tempo ele rodou e como terminou\n  - o começo e o fim do log do jogo, e as medições de velocidade dele\n  - um número aleatório, para sabermos quais relatórios vêm do mesmo launcher, e a quantidade de relatórios que não foram enviados\n\nAntes disso, o launcher remove seu nome de usuário do Windows, o nome do seu PC, seu nome de jogador e todos os caminhos de pastas. Nada mais do seu PC é enviado: nem jogos salvos, nem imagens, nem outros arquivos.\n\nOs relatórios vão para um formulário do Google que pertence a este projeto, e os desenvolvedores do projeto os leem. Como em qualquer site, os servidores do Google veem o endereço de internet do seu PC. Nós não o recebemos. O Google também guarda o horário de cada relatório.\n\nSe o launcher estava fechado quando o jogo terminou, o relatório é enviado na próxima vez que o launcher for aberto.\n\nEm alguns jogos, esta versão de teste também liga uma melhoria de velocidade que ainda está sendo testada; o relatório diz qual, em quantos jogos até agora e se ela foi desligada de novo e por quê. Você pode desligar isso separadamente em Configurações > Avançado.\n\nVocê pode desativar isto quando quiser em Configurações > Avançado. Lá você também pode ler o último relatório enviado.
-#
-#   was en: No
-#   was to: Não

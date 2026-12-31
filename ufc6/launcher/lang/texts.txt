@@ -85,6 +85,7 @@ at: Settings > Graphics > Upscaling / PS5 Pro mode, a choice (button; 3 share th
 at: Settings > Graphics > Frame generation, a choice (button; 3 share the row)
 at: Settings > Graphics > Crowd, a choice (button; 3 share the row)
 at: Settings, a row
+at: OnOffW
 at: Settings > Advanced, the row about reports (test versions)
 at: Settings > Advanced, the row about speed-ups in testing (test versions)
 at: Values in the "Auto for my PC" message
@@ -208,6 +209,7 @@ en: Performance: Very High
 
 at: Settings > Graphics > Crowd, a choice (button; 3 share the row)
 at: Settings, a row
+at: OnOffW
 at: Settings > Advanced, the row about reports (test versions)
 at: Settings > Advanced, the row about speed-ups in testing (test versions)
 at: Values in the "Auto for my PC" message
@@ -478,7 +480,9 @@ at: Home page
 en: One or more required paths need attention before launching.
 
 at: Home page
-en: This test version starts the game only with reports on. Press PLAY to read why.
+note: Orange line beside PLAY in a test version, when the player has not said yes to reports. "PLAY" = the word on the big button
+note: About 65 letters is best, two short sentences
+en: Reports are off, so the game does not start. PLAY tells you why.
 
 at: Home page
 en: Ready to launch with tuned engine switches and active patches.
@@ -767,9 +771,11 @@ note: Button beside that setting: opens the copy of the last report that was sen
 en: Open the last report
 
 at: Settings > Advanced, the row about reports (test versions)
+note: Help text of the setting "Send reports by itself" while it is on. "Your names" = the Windows user name, the PC's name and the player name
 en: After a game, this test version sends us a report, at most five a day. It takes out your names and folder paths first. If you switch this off, this test version does not start the game any more.
 
 at: Settings > Advanced, the row about reports (test versions)
+note: Help text of the same setting while it is off. "Release version" = the normal version for everybody, not a test version
 en: Off: this test version does not start the game. Switching it on shows what is sent, and asks you again. The release version starts the game without reports.
 
 at: Settings > Advanced, the row about reports (test versions)
@@ -792,32 +798,41 @@ at: Settings > Advanced, the row about speed-ups in testing (test versions)
 note: Help text of that setting in place of the other one, when "Send reports by itself" is off: why the switch is grey
 en: Only while the launcher sends reports by itself: without them nobody sees what a speed-up does.
 
-at: Question of a test version (first start, or the row in Settings): may it send reports? The whole text
+at: Question of a test version (first start, the row in Settings, or PLAY without a yes): may it send reports? The text
+note: First lines of the question after PLAY, when the player has not said yes. Kind and plain: nobody did anything wrong
 en: The game was not started: this test version starts it only when it may send us a report after a game, at most five a day. Test versions are there to find faults before a release, and that only works when our testers' reports reach us.
 
-at: Question of a test version (first start, or the row in Settings): may it send reports? The whole text
+at: Question of a test version (first start, the row in Settings, or PLAY without a yes): may it send reports? The text
+note: First lines of the question at the first start. "May it?" = may it send us reports
 en: This is a test version. Test versions are there to find faults before a release, and that only works when our testers' reports reach us. So this one sends us a report by itself after a game, at most five a day. May it?
 
-at: Question of a test version (first start, or the row in Settings): may it send reports? The whole text
+at: Question of a test version (first start, the row in Settings, or PLAY without a yes): may it send reports? The text
+note: The player decides by this text, so every sentence has to say exactly what the English says: nothing more, nothing less, no new promise
+note: Keep the empty lines and the lines that start with "  - ". "Settings > Advanced" = the words of the sidebar and the tab in your language
 en: What is sent, as text:\n  - the parts of your PC: CPU, graphics card and driver, memory, Windows version, screen\n  - the launcher's version, language and settings, and the cheats that are on\n  - the game's version, how long it ran and how it ended\n  - the start and the end of the game's log, and its speed measurements\n  - a random number, so that we can tell which reports come from the same launcher, and how many reports were left out\n\nBefore that, the launcher takes out your Windows user name, your PC's name, your player name and all folder paths. Nothing else from your PC is sent: no saves, no pictures, no other files.\n\nThe reports go to a Google form that belongs to this project, and the project's developers read them. As with any website, Google's servers see the internet address of your PC. We do not get it. Google also stores the time of each report.\n\nIf the launcher was closed when the game ended, the report goes out at the launcher's next start. If a report cannot get through, you can play all the same.\n\nIn some games this test version also switches on a speed-up that is still being tested; the report says which one, in how many games so far, and whether it was switched off again and why. You can switch that off on its own under Settings > Advanced.\n\nYou can change your answer at any time under Settings > Advanced. There you can also read the last report that was sent.\n\nIf you would rather not send reports, that is fine. Please use the release version instead: this test version does not start the game without them. The release version is at github.com/Womack1127/KytyPS5-UFC6/releases/latest
 
-at: AskButtons
+at: Question of a test version: may it send reports? A button under it
+note: Button of the question after PLAY: this is the yes to reports, and the game starts at once. About 30 letters
 en: Turn reports on and play
 
-at: AskButtons
-note: Button under that question. As plain as the other one: no praise, no "recommended"
+at: Question of a test version: may it send reports? A button under it
+note: As plain as the other buttons: no praise, no "recommended"
 en: Yes, send reports
 
-at: AskButtons
+at: Question of a test version: may it send reports? A button under it
+note: Button beside "Yes, send reports": the launcher sends nothing, and the page with the release version opens in the browser. About 30 letters
 en: No, open the release page
 
-at: AskButtons
+at: Question of a test version: may it send reports? A button under it
+note: Button of the question after PLAY and from Settings: opens that page in the browser, nothing else. About 26 letters
 en: Open the release page
 
-at: AskButtons
+at: Question of a test version: may it send reports? A button under it
+note: Button: closes the question, nothing changes
 en: Close
 
-at: Question of a test version (first start, or the row in Settings): may it send reports?
+at: Question of a test version: may it send reports? The headline
+note: Headline over the question
 en: This test version needs your reports
 
 at: Settings page

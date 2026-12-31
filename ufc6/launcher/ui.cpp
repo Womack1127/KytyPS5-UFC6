@@ -797,7 +797,7 @@ static void PagePlay(int x, int y0, int w)
                        : g_dlssBusy ? Tr(L"Getting NVIDIA's DLSS file. PLAY comes back when it is done.")
                        : NvDlssOnlyMissing() ? Tr(L"One download is missing: NVIDIA's DLSS file. Press GET DLSS.")
                        : !g_pstat.ok ? Tr(L"One or more required paths need attention before launching.")
-                       : PlayShut() ? Tr(L"This test version starts the game only with reports on. Press PLAY to read why.")
+                       : PlayShut() ? Tr(L"Reports are off, so the game does not start. PLAY tells you why.")
                        : last[0] ? last
                        : Tr(L"Ready to launch with tuned engine switches and active patches.");
     unsigned subCol = (!g_pstat.ok || g_dlssBusy || PlayShut()) && !running && !elsewhere ? WARN : TXT2;
@@ -1302,6 +1302,9 @@ static void LangRow(int x, int &y, int w)
     y += h + S(8);
 }
 
+/* Room for the word beside a switch: "Desactivado" is longer than "Off". */
+static int OnOffW(void) { return Flex() ? Max(S(38), Max(TextW(F_SMALLB, Tr(L"Off")), TextW(F_SMALLB, Tr(L"On"))) + S(4)) : S(38); }
+
 /* Test versions with a form (brand.h): whether reports are sent, how the last one went, and its copy. Not one of LOPTS: "Restore
    defaults" leaves it alone and reports do not list it. */
 static void AutoReportRow(int x, int &y, int w)
@@ -1314,16 +1317,16 @@ static void AutoReportRow(int x, int &y, int w)
     if (sent == 1) _snwprintf(state, 200, Tr(L"Last report: sent %s"), when);
     else if (!sent) _snwprintf(state, 200, Tr(L"Last report: could not be sent (%s)"), when);
     state[199] = 0;
-    const int bw = FitW(open, S(150), S(240)), tw = w - S(32) - bw - S(112), noteH = WrapH(F_BODY, note, tw), nameH = Flex() ? Max(S(22), WrapH(F_NAME, name, tw) + S(3)) : S(22);
+    const int onW = OnOffW(), bw = FitW(open, S(150), S(240)), tw = w - S(32) - bw - S(74) - onW, noteH = WrapH(F_BODY, note, tw), nameH = Flex() ? Max(S(22), WrapH(F_NAME, name, tw) + S(3)) : S(22);
     const int h = S(12) + nameH + S(3) + noteH + (state[0] ? S(24) : 0) + S(13), over = Over(H_AUTOREP, 0, 0), xr = x + w - S(16);
     Box(x, y, w, h, S(8), over ? SURF2 : SURF, over ? LINE2 : LINE);
     if (Flex()) Para(F_NAME, TXT, x + S(16), y + S(14), tw, name); else Text(F_NAME, TXT, x + S(16), y + S(12), tw, S(22), name, 0);
     Para(F_BODY, TXT2, x + S(16), y + S(15) + nameH, tw, note);
     if (state[0]) Text(F_SMALL, TXT3, x + S(16), y + S(19) + nameH + noteH, tw, S(20), state, 0);
     Toggle(xr - S(42), y + (h - S(22)) / 2, (float)on, 0);
-    Text(F_SMALLB, on ? OK : TXT3, xr - S(48) - S(38), y + (h - S(22)) / 2, S(38), S(22), on ? Tr(L"On") : Tr(L"Off"), DT_RIGHT);
+    Text(F_SMALLB, on ? OK : TXT3, xr - S(48) - onW, y + (h - S(22)) / 2, onW, S(22), on ? Tr(L"On") : Tr(L"Off"), DT_RIGHT);
     AddHot(x, y, w, h, H_AUTOREP, 0, 0);
-    Button(xr - S(96) - bw, y + (h - S(30)) / 2, bw, S(30), open, 1, H_AUTOREP_OPEN, 0, 0, !copy);
+    Button(xr - S(58) - onW - bw, y + (h - S(30)) / 2, bw, S(30), open, 1, H_AUTOREP_OPEN, 0, 0, !copy);
     y += h + S(8);
 }
 
@@ -1335,13 +1338,13 @@ static void TryRow(int x, int &y, int w)
     const wchar_t *name = Tr(L"Try speed-ups by itself");
     const wchar_t *note = there ? Tr(L"In some games, this test version switches on a speed-up that we are still testing, and the report says which one. Games with it can stutter or run slower. If such a game ends badly, or you say that its picture was wrong, that speed-up stays off on this PC until the next version.")
                                 : Tr(L"Only while the launcher sends reports by itself: without them nobody sees what a speed-up does.");
-    const int tw = w - S(32) - S(112), noteH = WrapH(F_BODY, note, tw), nameH = Flex() ? Max(S(22), WrapH(F_NAME, name, tw) + S(3)) : S(22);
+    const int onW = OnOffW(), tw = w - S(32) - S(74) - onW, noteH = WrapH(F_BODY, note, tw), nameH = Flex() ? Max(S(22), WrapH(F_NAME, name, tw) + S(3)) : S(22);
     const int h = S(12) + nameH + S(3) + noteH + S(13), over = there && Over(H_TRIES, 0, 0), xr = x + w - S(16);
     Box(x, y, w, h, S(8), over ? SURF2 : SURF, over ? LINE2 : LINE);
     if (Flex()) Para(F_NAME, there ? TXT : TXT3, x + S(16), y + S(14), tw, name); else Text(F_NAME, there ? TXT : TXT3, x + S(16), y + S(12), tw, S(22), name, 0);
     Para(F_BODY, there ? TXT2 : TXT3, x + S(16), y + S(15) + nameH, tw, note);
     Toggle(xr - S(42), y + (h - S(22)) / 2, (float)on, !there);
-    Text(F_SMALLB, on ? OK : TXT3, xr - S(48) - S(38), y + (h - S(22)) / 2, S(38), S(22), on ? Tr(L"On") : Tr(L"Off"), DT_RIGHT);
+    Text(F_SMALLB, on ? OK : TXT3, xr - S(48) - onW, y + (h - S(22)) / 2, onW, S(22), on ? Tr(L"On") : Tr(L"Off"), DT_RIGHT);
     if (there) AddHot(x, y, w, h, H_TRIES, 0, 0);
     y += h + S(8);
 }
@@ -4279,7 +4282,7 @@ static void GateHome(int what, int answer, int older)
 }
 static int GateRun(void)
 {
-    static const wchar_t HOME[] = L"starts the game only with reports on", WHY[] = L"The game was not started";
+    static const wchar_t HOME[] = L"Reports are off, so the game does not start", WHY[] = L"The game was not started";
 #define WANT(x) do { if (!(x)) { if (g_tourFile) fprintf(g_tourFile, "line %d: %s\r\n", __LINE__, #x); return 9283; } } while (0)
     /* a release and a build without the form: PLAY plays, whatever is stored, and no page says a word about it */
     for (int what = 4; what <= 5; what++) for (int a = -1; a < 3; a++) for (int older = 0; older < 2; older++) {
