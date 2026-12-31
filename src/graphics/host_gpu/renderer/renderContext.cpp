@@ -46,6 +46,7 @@ RenderContext::RenderContext(GraphicContext& graphics)
 		// KYTY_ASYNC_QUEUE=1 (when the device has the queues for it, see VulkanCreateDevice).
 		m_command_scheduler.EnableAsyncQueue();
 	}
+	DescriptorHeap::WatchClassicSets();
 	m_texture_cache.on_bindless_unregister = [this](ImageId id) {
 		m_bindless_table.OnImageUnregistered(id);
 	};

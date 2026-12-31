@@ -2088,7 +2088,7 @@ enum { NML = sizeof MEASURES / sizeof MEASURES[0], MW_EXTRA = NML - 4, MW_FORK =
 static int LogLineIdle(const char *l, int n)
 {
     static const char *const DROP[] = { "Please send this report", "--- Build ---", "hitch-detail: ", "latency: ", "latency-order: ", "card-memory: ",
-        "draw-template: hits=", "descriptor-buffer: blocks=" };
+        "draw-template: hits=", "descriptor-buffer: blocks=", "descriptor-buffer: all heaps=" };
     int blank = 1;
     for (int i = 0; i < n && blank; i++) blank = isspace((unsigned char)l[i]) != 0;
     if (blank) return 1;
@@ -4744,13 +4744,14 @@ int LaunchSelfTest(void)
             LaunchLogEnding("Last words: x\nlatency: n 1\nlatency-order: n 1\ny\n", o, sizeof o); if (strcmp(o, "Last words: x\ny")) return 9160;
             LaunchLogEnding("latency-debug (5.0s\nhigh latency: x\n", o, sizeof o); if (strcmp(o, "latency-debug (5.0s\nhigh latency: x")) return 9160;   /* only these two, only at the start */
         }
-        {   /* a test of the draw template (launcher-env.txt): its two lines every 5 seconds take no room either, its other lines stay */
+        {   /* a test of the draw template (launcher-env.txt): its three lines every 5 seconds take no room either, its other lines stay */
             static const char DT[] = "draw-template: hits=61234/80123 (76.4%) entries=1812 us/hit=1.31 us/miss=4.02 submits/f=12.3 patch-buf=1.75 patch-img=12 verify-diff=3/61234 | miss: stages=812 no-entry=1201 | "
                                      "buf: kept=120345 same=20456 full=9034 (vsharp=4000 written=2034 cpu-dirty=3000) | new: cx=60.1% prog=2.0% topo=0.0% vtx=1.2% img=30.4% smp=0.5% combo=5.0% | "
                                      "diff: bias=2 push=1 | tables=3 MiB=178.4\r\n";
-            static const char DB[] = "descriptor-buffer: blocks=160246 reuse=83.1% written=5.21MiB | cache(buf=99.1% img=99.9% smp=100.0%) getDesc=812 | offsets(emit=61234 skip=22.0%) grows=0 verify-diff=0\r\n";
+            static const char DB[] = "descriptor-buffer: blocks=160246 reuse=83.1% written=5.21MiB | cache(buf=99.1% img=99.9% smp=100.0%) getDesc=812 | offsets(emit=61234 skip=22.0%) grows=0 verify-diff=0/61234 | diff: none\r\n"
+                                     "descriptor-buffer: all heaps=3 blocks=460246 reuse=83.1% grows=0 verify-diff=0/161234 | diff: none\r\n";
             static const char STAY[] = "draw-template: KYTY_DRAW_TEMPLATE=1 requires KYTY_DESCRIPTOR_BUFFER=1; staying off\r\n"
-                                       "draw-template verify-diff #1: bias: depth bias (tmpl=0x1 vs full=0x2)\r\ndescriptor-buffer verify-diff #1: block-reuse-hash\r\n";
+                                       "draw-template verify-diff #1: bias: depth bias (tmpl=0x1 vs full=0x2)\r\ndescriptor-buffer verify-diff #1: cache: block-reuse-hash (0x0, 0x0)\r\n";
             static char lg[16000], plain[8000], o[800], p[800];
             for (int fail = 0; fail < 2; fail++) {                       /* a silent end, and one that says what failed: before and behind it */
                 int k = sprintf(lg, "%s", STAY), m = sprintf(plain, "%s", STAY);

@@ -168,10 +168,12 @@ void TestThreads() {
 	Said               said;
 	std::atomic<bool>  stop {false};
 	std::latch         start {Threads + 1};
+	std::atomic<int>   taken {0};
 	std::thread        printer([&] {
         start.arrive_and_wait();
         while (!stop.load()) {
             said.Take(book.TakeLine({}));
+            taken++;
         }
     });
 	std::vector<std::thread> threads;
@@ -182,6 +184,9 @@ void TestThreads() {
 			counts->Add(Entries, 10);
 			for (uint64_t i = 0; i < Draws; i++) {
 				OneDraw(*counts, i);
+				while (i == Draws / 2 && taken.load() < 3) { // (On a busy computer the lines could all come before or behind.)
+					std::this_thread::yield();
+				}
 			}
 			counts->Add(Entries, ~uint64_t {0}); // one less
 			if (t < 2) {
@@ -286,12 +291,12 @@ void TestWorkers() {
 void TestRest() {
 	// Nothing that a drawing thread writes shares a cache line with another thread's.
 	Check(alignof(Thread) >= 64 && sizeof(Thread) % 64 == 0, "a table's counts share a cache line");
-	// 64 lines that name a difference, then no more.
+	// 128 lines that name a difference, then no more.
 	Book book;
-	for (uint32_t i = 1; i <= 64; i++) {
+	for (uint32_t i = 1; i <= 128; i++) {
 		Check(book.TakeDiffLine() == i, "number of a line that names a difference");
 	}
-	Check(book.TakeDiffLine() == 0 && book.TakeDiffLine() == 0, "more than 64 lines");
+	Check(book.TakeDiffLine() == 0 && book.TakeDiffLine() == 0, "more than 128 lines");
 	// New parts of the key: seen in the last 4 frames, or not.
 	auto* const counts = book.Open(0, {});
 	counts->NoteNoEntryParts({1, 2, 3, 4, 5, 6}, 10);

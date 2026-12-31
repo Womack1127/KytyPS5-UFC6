@@ -1098,6 +1098,11 @@ if(BUILD_TESTING)
 	         COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --draw-template-fork-check-only)
 	add_test(NAME descriptor_buffer_gpu
 	         COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --descriptor-buffer-only)
+	add_test(NAME descriptor_buffer_check_gpu
+	         COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --descriptor-buffer-check-only)
+	# Every descriptor set of the engine's own steps goes through engineSets.h.
+	add_test(NAME engine_sets
+	         COMMAND ${CMAKE_COMMAND} -DSRC=${CMAKE_CURRENT_SOURCE_DIR}/src -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/engineSets.cmake)
 	add_test(NAME shader_precompile_gpu
 	         COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --shader-precompile-only)
 	add_test(NAME shader_recompiler_helper_quad

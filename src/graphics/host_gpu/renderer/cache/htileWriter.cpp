@@ -8,6 +8,7 @@
 #include "common/assert.h"
 #include "gpu_tiler_shaders/htile_synth_spv.h"
 #include "graphics/host_gpu/graphicContext.h"
+#include "graphics/host_gpu/renderer/engineSets.h"
 #include "graphics/host_gpu/renderer/gpuZones.h"
 #include "graphics/host_gpu/vulkanCommon.h"
 
@@ -139,7 +140,7 @@ void HtileWriter::Record(vk::CommandBuffer command, vk::Buffer depth, uint64_t d
 	    .format       = static_cast<uint32_t>(surface.format),
 	};
 	command.bindPipeline(vk::PipelineBindPoint::eCompute, m_pipeline);
-	command.pushDescriptorSetKHR(vk::PipelineBindPoint::eCompute, m_pipeline_layout, 0, writes);
+	PushEngineSet(command, vk::PipelineBindPoint::eCompute, m_pipeline_layout, writes);
 	command.pushConstants(m_pipeline_layout, vk::ShaderStageFlagBits::eCompute, 0, sizeof(params),
 	                      &params);
 	command.dispatch((surface.width + 7) / 8, (surface.height + 7) / 8, surface.layers);

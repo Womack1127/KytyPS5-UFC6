@@ -1354,6 +1354,7 @@ bool g_hardware_buffer_bounds_requested = false;
 bool g_amd_host_requested = false;
 bool g_native_float16_requested = false;
 bool g_descriptor_buffer_requested = false; // As KYTY_DESCRIPTOR_BUFFER=1.
+bool g_mesh_shader_there = false; // The device has mesh shaders (asked for with descriptor buffers alone).
 
 // Payload calls (ReserveRecordedCall/CommitRecordedCall) run on the stream's consumer in order
 // with pushed work, with the routed buffer and their whole payload; other threads and buffers
@@ -19182,6 +19183,19 @@ private:
       device_extensions.push_back(VK_EXT_ROBUSTNESS_2_EXTENSION_NAME);
     }
     vk::PhysicalDeviceDescriptorBufferFeaturesEXT descriptor_buffer{};
+    vk::PhysicalDeviceMeshShaderFeaturesEXT mesh_shader{};
+    if (g_descriptor_buffer_requested && has_extension(VK_EXT_MESH_SHADER_EXTENSION_NAME)) {
+      vk::PhysicalDeviceFeatures2 features2{};
+      features2.pNext = &mesh_shader;
+      m_physical_device.getFeatures2(&features2);
+      if (g_mesh_shader_there = mesh_shader.meshShader == true; g_mesh_shader_there) {
+        mesh_shader = vk::PhysicalDeviceMeshShaderFeaturesEXT{};
+        mesh_shader.meshShader = true;
+        mesh_shader.pNext = const_cast<void *>(device_info.pNext);
+        device_info.pNext = &mesh_shader;
+        device_extensions.push_back(VK_EXT_MESH_SHADER_EXTENSION_NAME);
+      }
+    }
     if (g_descriptor_buffer_requested) {
       vk::PhysicalDeviceFeatures2 features2{};
       features2.pNext = &descriptor_buffer;
@@ -41831,6 +41845,7 @@ void CheckPm4CeCompletion(RenderContext &renderer) {
 #include "PerformanceMemoryTests.inc"
 #include "CardMemoryGpuTests.inc"
 #include "DrawTemplateGpuTests.inc"
+#include "DescriptorBufferGpuTests.inc"
 #include "ShaderPrecompileGpuTests.inc"
 #include "SrtMaterializationBenchmark.inc"
 
@@ -41913,11 +41928,13 @@ int main(int argc, char **argv) {
                     std::strcmp(argv[1], "--draw-template-fork-only") == 0 ||
                     std::strcmp(argv[1], "--draw-template-fork-check-only") == 0 ||
                     std::strcmp(argv[1], "--fork-tail-only") == 0 || std::strcmp(argv[1], "--fork-tail-off-only") == 0 ||
+                    std::strcmp(argv[1], "--descriptor-buffer-check-only") == 0 ||
                     std::strcmp(argv[1], "--descriptor-buffer-only") == 0)) {
     const bool fork_check = std::strcmp(argv[1], "--draw-template-fork-check-only") == 0;
     const bool check = std::strcmp(argv[1], "--draw-template-only") == 0 || fork_check;
     const bool fork = std::strcmp(argv[1], "--draw-template-fork-only") == 0 || fork_check;
-    const bool alone = std::strcmp(argv[1], "--descriptor-buffer-only") == 0;
+    const bool path_check = std::strcmp(argv[1], "--descriptor-buffer-check-only") == 0;
+    const bool alone = std::strcmp(argv[1], "--descriptor-buffer-only") == 0 || path_check;
     const bool tail_off = std::strcmp(argv[1], "--fork-tail-off-only") == 0;
     const bool tail = std::strcmp(argv[1], "--fork-tail-only") == 0 || tail_off;
     const bool tail_templates = std::getenv("KYTY_TEST_TAIL_TEMPLATES") != nullptr; // (By hand: with templates.)
@@ -41925,6 +41942,8 @@ int main(int argc, char **argv) {
     // (Without the upload helper: its thread never ends, and a program that ends in the normal way would wait for it.)
     for (const auto &[name, value] : std::initializer_list<std::pair<const char *, const char *>>{
              {"KYTY_DRAW_TEMPLATE", alone || (tail && !tail_templates) ? "0" : "1"}, {"KYTY_VERIFY_DRAW_TEMPLATE", check ? "1" : "0"},
+             {"KYTY_VERIFY_DESCRIPTOR_BUFFER", check || path_check ? "1" : "0"}, // (The launcher sets both for the check.)
+             {"KYTY_DETILE_DIRECT", path_check ? "1" : "0"}, // (Tiled pictures by the detiler's other step.)
              {"KYTY_RECORD_THREAD", fork || tail ? "1" : "0"}, {"KYTY_CHAIN_CONTENT_HASH", "1"}, {"KYTY_VB_IB_CACHE", "1"},
              {"KYTY_DESCRIPTOR_BUFFER_MB", "2"}, {"KYTY_SAMPLE_GENERAL", check ? "0" : "1"}, // (On, the picture of this scene is sampled in General.)
              {"KYTY_GLOBAL_BARRIER_LITE", "1"},
@@ -41947,12 +41966,18 @@ int main(int argc, char **argv) {
     VulkanHarness vulkan;
     if (alone) {
       CheckDescriptorBuffer(vulkan);
+      CheckEngineSteps(vulkan, path_check);
+      CheckDescriptorBufferCheck(vulkan, path_check);
     } else if (tail) {
       CheckForkTail(vulkan, tail_off);
     } else if (fork) {
       CheckDrawTemplateFork(vulkan);
     } else {
       check ? CheckDrawTemplate(vulkan) : CheckDrawTemplateHit(vulkan);
+      if (!check) {
+        CheckHitPrograms(vulkan);
+        CheckHitLayouts(vulkan);
+      }
     }
     return 0;
   }

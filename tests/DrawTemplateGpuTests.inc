@@ -21,6 +21,10 @@
 
 namespace Libs::Graphics {
 
+// Switches of the check mode for this test (renderDraw.cpp).
+extern bool g_draw_template_keeps_dirty;
+extern void (*g_draw_template_leaves_wrong)(CommandBuffer::GraphicsState &left, const CommandBuffer::GraphicsState &before);
+
 struct DrawTemplateTestAccess {
   using Payload = RenderExecutor::DrawTemplatePayload;
   static void Draw(RenderExecutor &executor, CommandBuffer &command, const DrawIndexArgs &args) {
@@ -68,10 +72,20 @@ struct DrawTemplateTestAccess {
   static void EndLane(RenderExecutor &own, const RenderExecutor &lane) { own.TakeStreamState(lane); }
   static void Reclaim(DescriptorHeap &heap, uint64_t tick) { heap.ReclaimDescriptorBuffer(tick); }
   static void ForgetTargets(RenderExecutor &executor) { executor.m_draw_chain.valid = false; }
+  static uint64_t ImageSet(const TextureCache &cache) { return cache.ImageSetGeneration(); }
   static size_t Tables(const RenderExecutor &executor) { return executor.m_draw_template_tags.empty() ? 0u : 1u; }
   static vk::DeviceSize RingBytes(const DescriptorHeap &heap) { return heap.m_db_capacity; }
   static uint64_t RingUsed(const DescriptorHeap &heap) { return heap.m_db_total_alloc; }
   static uint64_t RingGrowths(const DescriptorHeap &heap) { return heap.m_db_stats.ring_grows; }
+  // How often a draw or step told the card where its sets are, and how often it left that out.
+  static uint64_t Sent(const DescriptorHeap &heap) { return heap.m_db_stats.offset_binds_emitted; }
+  static uint64_t LeftOut(const DescriptorHeap &heap) { return heap.m_db_stats.offset_binds_skipped; }
+  // KYTY_VERIFY_DESCRIPTOR_BUFFER=1: draws and steps compared, and what differed.
+  static uint64_t Verified(const DescriptorHeap &heap) { return heap.m_db_stats.verified; }
+  static auto Differences(const DescriptorHeap &heap) { return heap.m_db_stats.diffs; }
+  static auto &BufferDescriptors(DescriptorHeap &heap) { return heap.m_buf_desc_cache; }
+  static auto &PictureDescriptors(DescriptorHeap &heap) { return heap.m_img_desc_cache; }
+  static auto &SamplerDescriptors(DescriptorHeap &heap) { return heap.m_smp_desc_cache; }
   static size_t Entries(const RenderExecutor &executor) {
     return static_cast<size_t>(std::ranges::count_if(executor.m_draw_template_tags,
                                                      [](const auto &tag) { return tag.valid != 0; }));
@@ -205,6 +219,47 @@ public:
     shaders.SetPsShaderResource2({.user_sgpr = static_cast<uint8_t>(many ? 32 : 21)});
     shaders.SetEsShaderBase(reinterpret_cast<uint64_t>(m_vertex[many].data()));
     shaders.SetGsShaderResource2({.user_sgpr = static_cast<uint8_t>(many ? 24 : 5)});
+  }
+  // A compute step that writes `value` into 64 words. Two such steps differ in a push word alone.
+  void ComputeRegisters(float value, uint64_t address = Written) {
+    static std::vector<u32> store;
+    if (store.empty()) { // Writes s5 into the buffer of s0 to s3.
+      store = {EncodeVop1(0x01, 1, 5), EncodeMubuf0(0x1c, 0, true, false), EncodeMubuf1(1, 0, 0)};
+      AppendEnd(&store);
+      ShaderMapUserData(reinterpret_cast<uint64_t>(store.data()),
+                        {.type = Prospero::ShaderBinaryType::kCs, .code_size_bytes = static_cast<uint32_t>(store.size() * sizeof(u32))});
+    }
+    shaders.SetCsShader({.data_addr = reinterpret_cast<uint64_t>(store.data()), .num_thread_x = 64, .num_thread_y = 1,
+                         .num_thread_z = 1, .wave_size = 64, .user_sgpr = 6, .tgid_x_en = true});
+    const std::array<uint32_t, 6> words{static_cast<uint32_t>(address), static_cast<uint32_t>(address >> 32u) | (4u << 16u), 64,
+                                        DstSel(4, 5, 6, 7) | (static_cast<u32>(Prospero::BufferFormat::k32Float) << 12u), 0,
+                                        std::bit_cast<uint32_t>(value)};
+    for (uint32_t i = 0; i < words.size(); i++) {
+      shaders.SetCsUserSgpr(i, words[i], HW::UserSgprType::Unknown);
+    }
+  }
+  void Compute(float value, uint64_t address = Written) {
+    ComputeRegisters(value, address);
+    Require(Name, "compute step", executor.DispatchDirect(0, scheduler.Current(), 1, 1, 1, 0x41u), "not made");
+  }
+  // Another picture: `side` + 1 texels wide and high, with this tile mode (0: linear); 32x32 of four floats is a target's.
+  void AnyPicture(uint64_t address, uint32_t tile_mode, uint32_t side = 7, bool of_target = false) {
+    const auto words = PictureWords(address, tile_mode, side, of_target);
+    for (u32 i = 0; i < 8; i++) {
+      shaders.SetPsUserSgpr(i, words[i], HW::UserSgprType::Unknown);
+    }
+  }
+  static std::array<u32, 8> PictureWords(uint64_t address, uint32_t tile_mode, uint32_t side, bool of_target) {
+    const auto format = of_target ? Prospero::BufferFormat::k32_32_32_32Float : Prospero::BufferFormat::k32Float;
+    return {static_cast<u32>(address >> 8u), (static_cast<u32>(format) << 20u) | ((side & 3u) << 30u), (side >> 2u) | (side << 14u),
+            DstSel(4, 4, 4, 4) | (tile_mode << 20u) | (static_cast<u32>(Prospero::ImageType::kColor2D) << 28u), 0, 0, 0, 0};
+  }
+  // One texel of the middle of the last normal draw's target.
+  std::array<float, 4> Middle(VulkanHarness &vulkan, uint32_t target = 0) {
+    const auto pixels = vulkan.ReadCachedTexel(Name, context, DrawTemplateTestAccess::Targets(executor)[target], {}, {Extent, Extent, 1});
+    std::array<float, 4> texel{};
+    std::memcpy(texel.data(), pixels.data() + 4u * (Extent / 2 * Extent + Extent / 2), sizeof(texel));
+    return texel;
   }
   // The depth target: the first one or a second.
   void DepthTarget(bool second) {
@@ -445,16 +500,20 @@ void CheckDrawTemplate(VulkanHarness &vulkan) {
         fail(step, seen, seen.hit ? "a difference where there is none" : "no hit");
       }
     };
-    // One wrong thing. `diff` alone has to rise, and the check called `what` has to be the one that saw it.
-    const auto wrong = [&](Diff diff, const char *what, const std::function<void()> &make, const std::function<void()> &undo) {
+    // One wrong thing. `diff` alone has to rise (or `also` with it), and the check called `what` has to be the one that saw it.
+    const auto wrong = [&](Diff diff, const char *what, const std::function<void()> &make, const std::function<void()> &undo,
+                           std::optional<Diff> also = {}) {
       make();
-      const auto seen = draw();
+      auto seen = draw();
       undo();
       if (!seen.hit) {
         fail(what, seen, "no hit");
       }
+      if (also) {
+        seen.names.erase(DiffNames[*also]);
+      }
       if (seen.differ == 0 || seen.names.size() != 1 || !seen.names.contains(DiffNames[diff]) ||
-          seen.names.at(DiffNames[diff]) != seen.differ) {
+          (!also && seen.names.at(DiffNames[diff]) != seen.differ)) {
         fail(what, seen, std::string("not counted under ") + DiffNames[diff] + " alone");
       }
       const auto text = std::string(": ") + DiffNames[diff] + ": " + what + " (";
@@ -465,11 +524,11 @@ void CheckDrawTemplate(VulkanHarness &vulkan) {
       quiet("as before"); // Nothing is left of it.
     };
     // The same, by a change in the template itself.
-    const auto stored = [&](Diff diff, const char *what, const std::function<void(Payload &)> &make) {
+    const auto stored = [&](Diff diff, const char *what, const std::function<void(Payload &)> &make, std::optional<Diff> also = {}) {
       auto *const payload = DrawTemplateTestAccess::Last(executor);
       Require(name, what, payload != nullptr, "no template");
       const auto kept = std::make_unique<Payload>(*payload);
-      wrong(diff, what, [&] { make(*payload); }, [&] { *payload = *kept; });
+      wrong(diff, what, [&] { make(*payload); }, [&] { *payload = *kept; }, also);
     };
 
     // --- One draw, the first time, the second (its template is made), the third (it hits).
@@ -566,6 +625,15 @@ void CheckDrawTemplate(VulkanHarness &vulkan) {
     stored(DiffImage, "image count", [](Payload &p) { p.stages[1].image_count = 0; });
 
     // --- The targets.
+    // Each part of these comparisons alone.
+    stored(DiffTarget, "rt-size", [](Payload &p) { p.render_state.height += 1; });
+    stored(DiffTarget, "rt-count", [](Payload &p) { p.render_state.num_color_attachments += 1; });
+    stored(DiffTarget, "rt-color-attachment", [](Payload &p) { p.render_state.color_attachments[3].image_layout = vk::ImageLayout::eGeneral; });
+    stored(DiffTarget, "rt-depth-attachment", [](Payload &p) { p.render_state.depth_stencil_attachment.image_view = p.colors[0].view; });
+    stored(DiffTarget, "rt-depth-attachment", [](Payload &p) { p.render_state.depth_stencil_attachment.image_layout = vk::ImageLayout::eGeneral; });
+    stored(DiffTarget, "rt-depth-attachment", [](Payload &p) { p.render_state.depth_stencil_attachment.has_depth = !p.render_state.depth_stencil_attachment.has_depth; });
+    stored(DiffTarget, "rt-depth-attachment", [](Payload &p) { p.render_state.depth_stencil_attachment.has_stencil = !p.render_state.depth_stencil_attachment.has_stencil; });
+    stored(DiffTarget, "rt-depth-attachment", [](Payload &p) { p.render_state.depth_stencil_attachment.stencil_clear = !p.render_state.depth_stencil_attachment.stencil_clear; });
     stored(DiffTarget, "rt-size", [](Payload &p) { p.render_state.width--; });
     stored(DiffTarget, "rt-count", [](Payload &p) { p.render_state.num_layers++; });
     stored(DiffTarget, "rt-color-attachment", [](Payload &p) { p.render_state.color_attachments[0].is_clear = true; });
@@ -692,9 +760,93 @@ void CheckDrawTemplate(VulkanHarness &vulkan) {
       }
       settle("two buffers at rest");
       stored(DiffPush, table ? "upload-content" : "push word", [](Payload &p) { p.stages[0].buffers[0].buffer_offset ^= 4u; });
+      if (!table) { // The vertex shader's set, its hash fitting the bytes.
+        stored(DiffDesc, "descriptor-bytes-set0", [](Payload &p) {
+          p.set0_bytes[p.stages[0].buffers[0].db_offset + 8u] ^= 0x40u;
+          p.set0_hash = DescriptorHeap::HashDescriptorBlock(p.pipeline->descriptor_set_layout, {p.set0_bytes.data(), p.set0_size});
+        });
+      }
       stored(DiffPush, "push word", [](Payload &p) { p.stages[1].buffers[0].buffer_offset ^= 4u; });
     }
     scene.Corners(DrawTemplateScene::Base + 0x34000);
+    // --- Buffers that a hit keeps, although the game has written to them (by a switch for tests: the engine's own question
+    // whether it may keep a buffer is answered with yes).
+    scene.Pixel(Second::None);
+    scene.Buffer(12, DrawTemplateScene::Large + 4, 0x3000);
+    settle("a buffer to keep");
+    const auto keep = [&](const char *what, uint64_t address, uint32_t records) {
+      wrong(DiffBuf, what,
+            [&] {
+              scene.Buffer(12, address, records);
+              scene.Write(address, 0.125f);
+              g_draw_template_keeps_dirty = true;
+            },
+            [&] {
+              g_draw_template_keeps_dirty = false;
+              scene.Buffer(12, DrawTemplateScene::Large + 4, 0x3000);
+            });
+    };
+    keep("pre-sync-kept-cpu-dirty", DrawTemplateScene::Large + 4, 0x3000); // the same descriptor
+    keep("pre-sync-fast-cpu-dirty", DrawTemplateScene::Large + 0x204, 0x2000); // another one, in the same buffer
+    // One that is looked up again (new bytes), but with another size than the template goes on with.
+    wrong(DiffBuf, "resolved-buf-range",
+          [&] {
+            scene.Write(DrawTemplateScene::Large + 4, 0.125f);
+            DrawTemplateTestAccess::Last(executor)->stages[1].buffers[0].info.range -= 16;
+          },
+          [&] { DrawTemplateTestAccess::Last(executor)->stages[1].buffers[0].info.range += 16; }, DiffDesc);
+    { // A typed buffer that a hit keeps although a picture has come to lie on it since.
+      static std::vector<u32> typed;
+      typed.clear();
+      AppendVMovLiteral(&typed, 20, 0x3f000000u);
+      AppendVMovLiteral(&typed, 21, 0x3f000000u);
+      AppendVMovU32(&typed, 30, 0);
+      typed.insert(typed.end(), {EncodeMimg0(0x27, 1), EncodeMimg1(0, 20, 0, 2), EncodeMubuf0(0x00), EncodeMubuf1(1, 3, 30), EncodeVop1(0x01, 2, 20)});
+      AppendVMovLiteral(&typed, 3, 0x3f800000u);
+      typed.insert(typed.end(), {EncodeExp0(0x00, 0xf, false), EncodeExp1(0, 1, 2, 3), EncodeExp0(0x03, 0xf), EncodeExp1(0, 1, 2, 3)});
+      AppendEnd(&typed);
+      ShaderMapUserData(reinterpret_cast<uint64_t>(typed.data()),
+                        {.type = Prospero::ShaderBinaryType::kPs, .code_size_bytes = static_cast<uint32_t>(typed.size() * sizeof(u32))});
+      constexpr uint64_t place = DrawTemplateScene::Base + 0xc0000;
+      scene.shaders.SetPsShaderBase(reinterpret_cast<uint64_t>(typed.data()));
+      scene.Buffer(12, place, 0x3000);
+      settle("a typed buffer");
+      Require(name, "a typed buffer", (DrawTemplateTestAccess::Last(executor)->stages[1].buffers[0].flags & 0x0au) == 0x0au, "the template does not keep it");
+      const auto kept = DrawTemplateTestAccess::Last(executor)->stages[1].buffers[0];
+      scene.Key(7); // Another draw brings the picture.
+      scene.Picture(place);
+      (void)draw();
+      scene.Picture(DrawTemplateScene::Texture);
+      scene.Key(0);
+      settle("a typed buffer on a picture");
+      stored(DiffBuf, "pre-sync-kept-texel-img",
+             [&](Payload &p) { // As it was without the picture, but for the number that says so.
+               p.stages[1].buffers[0] = kept;
+               p.stages[1].buffers[0].image_set = DrawTemplateTestAccess::ImageSet(scene.context.GetTextureCache());
+             });
+    }
+    scene.Pixel(Second::None);
+    scene.Buffer(12, DrawTemplateScene::Constants, 16);
+    // --- What a hit writes down for the draws behind it.
+    settle("behind another draw");
+    const auto leaves = [&](const char *what, void (*how)(CommandBuffer::GraphicsState &, const CommandBuffer::GraphicsState &)) {
+      wrong(DiffAfter, what,
+            [&] { // A normal draw with another viewport is in front.
+              registers.SetViewportScaleOffset(0, 8, 16, 16, 16, 0.5f, 0.5f);
+              scene.Key(8);
+              (void)draw();
+              registers.SetViewportScaleOffset(0, 16, 16, 16, 16, 0.5f, 0.5f);
+              scene.Key(0);
+              g_draw_template_leaves_wrong = how;
+            },
+            [&] { g_draw_template_leaves_wrong = nullptr; });
+    };
+    leaves("dynamic state chain", [](auto &left, const auto &before) { // The chain goes on as if the hit had not been there.
+      left.dynamic_vs_program = before.dynamic_vs_program;
+      left.dynamic_cx_hash = before.dynamic_cx_hash;
+    });
+    leaves("marks of the dynamic state", [](auto &left, const auto &before) { left.viewports = before.viewports; });
+    leaves("marks of the dynamic state", [](auto &left, const auto &) { left.color_write_count = 0; });
     // A shader that writes memory: a hit notes its stage, and the check wants it.
     scene.Pixel(Second::Writes);
     scene.Buffer(12, DrawTemplateScene::Constants, 16);
@@ -1465,24 +1617,6 @@ void CheckDescriptorBuffer(VulkanHarness &vulkan) {
     DrawTemplateScene scene(*graphics);
     auto &heap = scene.context.GetDescriptorHeap();
     Require(name, "on", heap.DescriptorBufferActive(), "descriptor buffers are off");
-    // Writes s5 into the buffer of s0 to s3, 64 words.
-    static std::vector<u32> store;
-    store = {EncodeVop1(0x01, 1, 5), EncodeMubuf0(0x1c, 0, true, false), EncodeMubuf1(1, 0, 0)};
-    AppendEnd(&store);
-    ShaderMapUserData(reinterpret_cast<uint64_t>(store.data()),
-                      {.type = Prospero::ShaderBinaryType::kCs, .code_size_bytes = static_cast<uint32_t>(store.size() * sizeof(u32))});
-    const auto compute = [&](float value) {
-      scene.shaders.SetCsShader({.data_addr = reinterpret_cast<uint64_t>(store.data()), .num_thread_x = 64, .num_thread_y = 1,
-                                 .num_thread_z = 1, .wave_size = 64, .user_sgpr = 6, .tgid_x_en = true});
-      const std::array<uint32_t, 6> words{static_cast<uint32_t>(DrawTemplateScene::Written),
-                                          static_cast<uint32_t>(DrawTemplateScene::Written >> 32u) | (4u << 16u), 64,
-                                          DstSel(4, 5, 6, 7) | (static_cast<u32>(Prospero::BufferFormat::k32Float) << 12u), 0,
-                                          std::bit_cast<uint32_t>(value)};
-      for (uint32_t i = 0; i < words.size(); i++) {
-        scene.shaders.SetCsUserSgpr(i, words[i], HW::UserSgprType::Unknown);
-      }
-      Require(name, "compute step", scene.executor.DispatchDirect(0, scene.scheduler.Current(), 1, 1, 1, 0x41u), "not made");
-    };
     const auto picture = [&](const char *step, float red, float green, float blue) {
       for (uint32_t target = 0; target < 2; target++) {
         const auto pixels = vulkan.ReadCachedTexel(name, scene.context, DrawTemplateTestAccess::Targets(scene.executor)[target], {},
@@ -1507,7 +1641,7 @@ void CheckDescriptorBuffer(VulkanHarness &vulkan) {
       scene.Pixel(pixel);
       scene.Buffer(16, pixel == Second::Writes ? DrawTemplateScene::Written + 0x1000 : DrawTemplateScene::Constants, 16);
       if (i % 2u == 1) { // Green is what the compute step has written just now.
-        compute(value + 200.0f);
+        scene.Compute(value + 200.0f);
         scene.Buffer(12, DrawTemplateScene::Written, 64);
       } else {
         scene.Buffer(12, DrawTemplateScene::Constants + (i % 8u) * 4u, 4);
