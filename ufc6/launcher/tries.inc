@@ -23,7 +23,7 @@ static const struct { const wchar_t *name; int sets, on; } TRIES[NTRIES] = {
    takes no stored draw without them. So "desc" still says what is switched on and what is locked with what. */
 enum { TP_FIRST, TP_CHECK, TP_ROUND, NTRYPLANS };
 static const signed char TRY_PLAN[NTRYPLANS][5] = {
-    { TRY_BASE, TRY_CHECK, -1 }, { TRY_BASE, TRY_CHECK, -1 }, { TRY_BASE, TRY_DRAW, -1 } };
+    { TRY_BASE, TRY_BASE, TRY_CHECK, -1 }, { TRY_BASE, TRY_BASE, TRY_CHECK, -1 }, { TRY_BASE, TRY_DRAW, -1 } };
 
 /* When a check game is enough to switch "draw" on: this many of the 30 seconds of the "gt-where:" lines with so many draws a frame: a fight, menus
    have far fewer; and with so many draws compared in each of them.
