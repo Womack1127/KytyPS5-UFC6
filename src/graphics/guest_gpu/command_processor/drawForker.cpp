@@ -14,6 +14,7 @@
 #include "graphics/host_gpu/renderer/cache/bufferCache.h"
 #include "graphics/host_gpu/renderer/cache/textureCache.h"
 #include "graphics/host_gpu/renderer/commandScheduler.h"
+#include "graphics/host_gpu/renderer/frameCensus.h"
 #include "graphics/host_gpu/renderer/gtWhere.h"
 #include "graphics/host_gpu/renderer/lastWork.h"
 #include "graphics/host_gpu/renderer/hitchLine.h"
@@ -74,6 +75,9 @@ void CountKeptDraws(ForkDrawCounts& counts) {
 	}
 	for (const auto& [size, draws]: counts.Sizes()) {
 		g_hud_draws.Count(size, draws);
+	}
+	if (FrameCensus::Taking()) [[unlikely]] {
+		FrameCensus::g_census.Now().Append(counts.Frame());
 	}
 	counts.Clear();
 }

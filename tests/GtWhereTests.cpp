@@ -1,7 +1,7 @@
 // KytyPS5-UFC6: https://github.com/Womack1127/KytyPS5-UFC6
 // Copyright (C) 2026 Womack1127. License: GPL-2.0, see LICENSE. This notice has to stay.
 
-// The log's "gt-where:", "gt-cache:", "gt-buffers:" and "gt-draw:" lines (gtWhere.h): a thread that says what it does, and one that looks now and then.
+// The log's "gt-where:", "gt-cache:", "gt-buffers:" and "gt-draw:" lines, and when the "gt-frame" lines come (gtWhere.h): a thread that says what it does, and one that looks now and then.
 //   gt_where_tests       Time is a number here, so nothing depends on the computer's load. The moments to look at are the
 //                        engine's (Moments). What says where the thread is are the engine's own marks and waits: DrawPhaseTimer,
 //                        WaitTimer, and the functions that wait, cut out of their files at build time (gtWhere/cut.cmake).
@@ -15,6 +15,7 @@
 #include "graphics/guest_gpu/command_processor/forkGains.h"
 #include "graphics/host_gpu/renderer/debug.h"
 #include "graphics/host_gpu/renderer/drainStats.h"
+#include "graphics/host_gpu/renderer/frameCensus.h"
 #include "graphics/host_gpu/renderer/gtStops.h"
 #include "graphics/host_gpu/renderer/gtWhere.h"
 #include "graphics/host_gpu/renderer/threadSampler.h"
@@ -1669,7 +1670,83 @@ void TestOff() {
 		Check(n == 0, "something was counted", static_cast<double>(n), 0);
 	}
 	Check(!g_gt_stops.Logging(), "something is noted");
+	Check(!FrameCensus::g_census.Busy() && !FrameCensus::Taking(), "a frame is taken");
 	GtWhere::Detach();
+}
+
+// One whole frame in each time between two lines, by the engine's own Attach (frameCensus.h): not more, not less, behind the other lines, and never
+// with KYTY_GT_FRAME=0. This thread does what RenderContext::TickFrame does at a flip, and what a draw and a step do.
+template <class Lines>
+void TestFrames(Lines&& lines) {
+	using Common::DebugCounters::Counter;
+	const auto play = [&lines](std::string_view start, size_t more) { // Until so many more lines with this start are there. How many frames were taken?
+		const auto have = [&lines, start] { return static_cast<size_t>(std::ranges::count_if(lines(), [start](const std::string& line) { return line.starts_with(start); })); };
+		const auto goal = have() + more;
+		uint32_t   taken = 0;
+		for (uint32_t frame = 0; frame % 16u != 0 || have() < goal; frame++) {
+			Check(frame < 60'000, "the lines do not come");
+			const uint32_t draws = frame % 4u == 1 ? 10 : 100;
+			for (uint32_t i = 0; i < draws; i++) {
+				Common::DebugCounters::Add(Counter::Draws);
+				if (FrameCensus::Taking()) {
+					FrameCensus::g_census.Now().Add({.vertex = frame, .pixel = frame % 4u, .depth = 1, .indices = 3, .width = 64, .height = 64}, {}, {});
+				}
+			}
+			Common::DebugCounters::Add(Counter::Dispatches);
+			if (FrameCensus::Taking()) {
+				FrameCensus::g_census.Now().Add(FrameCensus::Step {.shader = frame, .groups = 1});
+			}
+			taken += FrameCensus::Taking() ? 1u : 0u;
+			g_game_frames.fetch_add(1);
+			if (FrameCensus::g_census.Busy()) {
+				FrameCensus::g_census.Flip(Common::DebugCounters::Get(Counter::Draws), Common::DebugCounters::Get(Counter::Dispatches));
+			}
+			std::this_thread::sleep_for(std::chrono::milliseconds(1));
+		}
+		return taken;
+	};
+	const auto before = lines().size();
+	GtWhere::g_line_every_ns = 300'000'000;
+	GtWhere::Attach();
+	const auto taken = play("gt-frame: ", 3); // (On a busy computer the looking thread can miss a time.)
+	GtWhere::Detach();
+	Check(!FrameCensus::Taking() && !FrameCensus::g_census.Busy(), "a frame is still taken behind the end");
+	std::fflush(stdout);
+	const auto all     = lines();
+	uint32_t   windows = 0, frames = 0;
+	bool       here = false;
+	for (size_t i = before; i < all.size(); i++) {
+		if (all[i].starts_with("gt-where: first=")) {
+			windows++;
+			here = false;
+		} else if (all[i].starts_with("gt-frame: ")) {
+			Check(windows != 0 && !here, "two frames between two lines");
+			here = true;
+			frames++;
+			unsigned long long draws = 0, counted = 0, steps = 0, counted_steps = 0;
+			Check(std::sscanf(all[i].c_str(), "gt-frame: draws=%llu/%llu steps=%llu/%llu passes=1 ", &draws, &counted, &steps, &counted_steps) == 4 && (draws == 10 || draws == 100) && counted == draws &&
+			          steps == 1 && counted_steps == 1, "not one whole frame: " + all[i]);
+			Check(i + 3u < all.size() && all[i + 1u] == "gt-frame-passes: shadow 64x64=1/1/" + std::to_string(draws) + "/" + std::to_string(draws * 3u) + "\n" && all[i + 2u].starts_with("gt-frame-shaders: kinds=1 | shadow-") &&
+			          all[i + 3u].starts_with("gt-frame-steps: kinds=1 groups=1 | "), "the lines behind it: " + all[i]);
+			Check(i + 4u == all.size() || all[i + 4u].starts_with("gt-where: first="), "something behind the last lines of the block: " + all[i]);
+			Check(all[i - 1u].starts_with("gt-fork2: ") || all[i - 1u].starts_with("gt-stops: "), "not behind the other lines: " + all[i - 1u]);
+		}
+	}
+	// (A frame can be under way when the lines are written, or when all ends.)
+	Check(windows >= 3 && frames >= 3 && taken >= frames && taken <= frames + 1u, "frames taken, and lines about them", taken, frames);
+#ifdef _WIN32
+	_putenv_s("KYTY_GT_FRAME", "0");
+#else
+	setenv("KYTY_GT_FRAME", "0", 1);
+#endif
+	const auto off = lines().size();
+	GtWhere::Attach();
+	Check(play("gt-where: first=", 2) == 0, "KYTY_GT_FRAME=0 takes a frame");
+	GtWhere::Detach();
+	std::fflush(stdout);
+	const auto quiet = lines();
+	Check(std::none_of(quiet.begin() + static_cast<std::ptrdiff_t>(off), quiet.end(), [](const std::string& line) { return line.starts_with("gt-frame"); }), "KYTY_GT_FRAME=0 writes a line");
+	std::fprintf(stderr, "GtWhereTests: %u frames in %u times between two lines\n", frames, windows);
 }
 
 int TestOn(const char* self) {
@@ -1800,6 +1877,7 @@ int TestOn(const char* self) {
 	}
 	GtWhere::Detach();
 	Check(!GtWhere::t_on && (threads == 0 || ThreadsBecome(threads)), "the thread did not end");
+	TestFrames(lines);
 	// With phases timed as well (KYTY_DEBUG_DRAW_PHASES) the places are the same.
 	g_hash        = DrawPhaseTimer::AllDraws;
 	GtWhere::t_on = true;

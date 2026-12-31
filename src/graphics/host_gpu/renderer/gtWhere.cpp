@@ -8,10 +8,14 @@
 #include "common/switches.h"
 #include "common/threads.h"
 #include "graphics/guest_gpu/command_processor/forkGains.h"
+#include "graphics/host_gpu/renderer/crowd.h"
+#include "graphics/host_gpu/renderer/frameCensus.h"
 #include "graphics/host_gpu/renderer/gtStops.h"
 #include "graphics/host_gpu/renderer/threadSampler.h"
 
+#include <algorithm>
 #include <chrono>
+#include <string>
 #include <thread>
 #include <utility>
 #if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
@@ -35,6 +39,11 @@ static uint32_t Level() noexcept {
 }
 bool On() noexcept { return Level() != 0; }
 bool Exact() noexcept { return Level() == 2; }
+// KYTY_GT_FRAME=0: no frame is taken apart (frameCensus.h).
+static bool Frames() noexcept {
+	const char* text = KYTY_GETENV("KYTY_GT_FRAME");
+	return text == nullptr || text[0] != '0';
+}
 
 namespace {
 
@@ -131,10 +140,30 @@ struct Lookout {
 		Interval        interval;
 		GtStops::Report stops;
 		ForkGains::Report forks;
+		const bool        frames = Frames();
+		bool              asked  = false; // For a frame to take apart, in these 30 seconds.
 		while (!stop.load(std::memory_order_acquire)) {
 			moments.Round(clock, [&] { interval.Count(Look()); });
-			if (NowNs() - from.ns < g_line_every_ns.load(std::memory_order_relaxed)) {
+			const auto every  = g_line_every_ns.load(std::memory_order_relaxed);
+			const auto passed = NowNs() - from.ns;
+			if (frames && !asked && passed >= every / 2u) {
+				asked            = true;
+				const auto now   = Now();
+				const auto usual = (now.draws - from.draws) / std::max<uint64_t>(now.frames - from.frames, 1u);
+				(void)FrameCensus::g_census.Want(usual - usual / 10u);
+			}
+			if (asked && passed >= every / 6u * 5u) {
+				FrameCensus::g_census.TakeAny();
+			}
+			if (passed < every) {
 				continue;
+			}
+			// One that is under way now is in the next lines. (Nothing is asked for then.)
+			std::string frame;
+			if (frames) {
+				FrameCensus::g_census.Cancel();
+				FrameCensus::g_census.Take([&frame](const FrameCensus::Frame& taken) { frame = FrameCensus::Lines(taken, Crowd::IsCrowd); });
+				asked = false;
 			}
 			const auto to       = Now();
 			interval.wall_ns    = to.ns - from.ns;
@@ -148,7 +177,7 @@ struct Lookout {
 			// Alone in the file's buffer, so that they go out as one write. None without a frame: a frozen game's last lines are
 			// what the launcher's problem form shows, and a loading screen says nothing about fights.
 			const auto text = interval.Line() + interval.CacheLine() + interval.BufferLine() + interval.DrawLine() + stops.Line(g_gt_stops) +
-			                  forks.Lines(g_fork_gains, {.seconds = static_cast<double>(interval.wall_ns) / 1e9, .frames = interval.frames, .draws = interval.draws});
+			                  forks.Lines(g_fork_gains, {.seconds = static_cast<double>(interval.wall_ns) / 1e9, .frames = interval.frames, .draws = interval.draws}) + frame;
 			if (interval.frames != 0) {
 				std::fflush(stdout);
 				std::fwrite(text.data(), 1, text.size(), stdout);
@@ -184,6 +213,7 @@ void Detach() {
 	g_lookout->stop.store(true, std::memory_order_release);
 	g_lookout->thread.join();
 	delete std::exchange(g_lookout, nullptr);
+	FrameCensus::g_census.Reset();
 }
 
 } // namespace Libs::Graphics::GtWhere

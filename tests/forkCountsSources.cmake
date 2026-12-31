@@ -24,7 +24,7 @@ function(kyty_fork_counts_cut name file begin end)
 	file(WRITE "${KYTY_FORK_COUNTS_DIR}/${name}.inc" "${text}")
 endfunction()
 
-# HudCountDrawLocked, HudCountDraw, CountCardDraw
+# HudCountDrawLocked, HudCountDraw, CountCardDraw, NoteFrameDraw
 kyty_fork_counts_cut(card_draws host_gpu/renderer/renderDraw.cpp
 	"static void HudCountDrawLocked(" "static void DebugResolution(")
 # JoinForkWindow, EndForkLane, ForkLoopCheck, ForkLeave, ForkAfterDraw

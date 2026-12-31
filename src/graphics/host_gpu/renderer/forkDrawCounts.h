@@ -4,6 +4,8 @@
 #ifndef EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_FORKDRAWCOUNTS_H_
 #define EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_FORKDRAWCOUNTS_H_
 
+#include "graphics/host_gpu/renderer/frameCensus.h"
+
 #include <cstddef>
 #include <cstdint>
 #include <vector>
@@ -49,8 +51,14 @@ public:
 		if (!m_sizes.empty()) {
 			m_sizes.back().draws = mark.last_draws;
 		}
+		if (!m_frame.Empty()) [[unlikely]] {
+			m_frame.Cut(static_cast<size_t>(mark.draws)); // (One entry for each Draw.)
+		}
 	}
 	void Clear() noexcept { Rollback({}); }
+
+	// While FrameCensus::Taking(): what each of these draws was. Filled behind Draw, once for each.
+	[[nodiscard]] FrameCensus::List& Frame() noexcept { return m_frame; }
 
 	[[nodiscard]] uint64_t                 Draws() const noexcept { return m_draws; }
 	[[nodiscard]] uint64_t                 Instances() const noexcept { return m_instances; }
@@ -60,6 +68,7 @@ private:
 	uint64_t          m_draws     = 0;
 	uint64_t          m_instances = 0;
 	std::vector<Size> m_sizes; // In the draws' order; keeps its memory.
+	FrameCensus::List m_frame; // Empty but in a frame that is taken apart.
 };
 
 } // namespace Libs::Graphics
