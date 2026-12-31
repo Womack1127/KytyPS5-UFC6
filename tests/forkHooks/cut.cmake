@@ -46,4 +46,10 @@ cut(graphicsRun.cpp "static bool IsDrawOpcode(" "static bool VerifyPm4FastRegsEn
 cut(graphicsRun.cpp "void CommandProcessor::ProcessPm4(" "void CommandProcessor::RunPipelineLookahead(")
 cut(graphicsRun.cpp "uint32_t CommandProcessor::NumInstances()" "void CommandProcessor::SetNumInstances(")
 cut(graphicsRun.cpp "void CommandProcessor::DrawIndex(" "// Reading GPU-written arguments on the CPU")
-file(WRITE "${OUT}" "${text}")
+# The look-ahead's ring, for its count of draws that were prepared twice: as a class of the test's own.
+set(others "${text}")
+set(text "")
+cut(command_processor/drawSpeculator.cpp "DrawSpeculator::Slot* DrawSpeculator::AcquireSlot(" "bool DrawSpeculator::WaitForGpu(")
+cut(command_processor/drawSpeculator.cpp "void DrawSpeculator::Skip(" "bool DrawSpeculator::RestartDue(")
+string(REPLACE "DrawSpeculator::" "SpeculatorRing::" text "${text}")
+file(WRITE "${OUT}" "${others}\n#ifdef FORK_HOOKS_SPECULATOR_RING\n${text}\n#endif\n")

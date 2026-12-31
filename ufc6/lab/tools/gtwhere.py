@@ -27,10 +27,13 @@ what a look-up costs on average: a part's time in a frame by the number of thing
 everything in it (uploads, new pictures), not the time of a usual one. Logs of test version 6 have no such lines: "?", or no rows at all.
 "gt-buffers:" splits its buffers= once more and says why look-ups of buffers miss (tools/gtdecide.py applies the study's rules to it). "gt-draw:" splits
 record= and says why the targets of a draw were looked up again. Counts are for each frame, only maps= is for the whole 30 seconds. A log without them has "?" or no rows for them, too.
+"gt-fork:" and "gt-fork2:" (Multi-thread rendering only) say what became of the draws that were handed to the workers. forkwhat.py makes more of them.
 """
 
 import re
 import sys
+
+import forkwhat
 
 NUMBER = r"([0-9]+(?:\.[0-9]+)?|\?)"
 WHERE = re.compile(r"gt-where: first=(\S+) wait=(\S+) cpu=(\S+) \| (.+?) \| (.+?) \| draws=(\S+) disp=(\S+) fps=(\S+) looks=(\d+)\s*$")
@@ -76,7 +79,8 @@ def same(rounded, exact):
 
 def read(text):
     """One PC's lines: {"where": [...], "stops": [...], "runs": [...], "cores": n or None, "broken": lines that are not whole}."""
-    pc = {"where": [], "stops": [], "runs": [], "cores": None, "broken": 0}
+    forks = forkwhat.read(text)
+    pc = {"where": [], "stops": [], "runs": [], "cores": None, "forks": forks["fork"], "broken": forks["fork_broken"]}
     last = None  # The gt-where line in front of a gt-stops line: the same 30 seconds.
     lost = False  # The gt-where line in front is not whole: a gt-cache line behind it is of those 30 seconds, and of no others.
     for line in text.splitlines():
@@ -161,6 +165,7 @@ def sum_up(pc, fight):
     stops = [s for s in pc["stops"] if s["looked"] and (s["draws"] is None or s["draws"] >= fight) and not (s["draws"] is None and s["vertex"] / 2 < fight)]
     runs = [r for r in pc["runs"] if r["draws"] / r["frames"] >= fight]
     looks, looked = (lambda w: w["looks"]), (lambda s: s["looked"])
+    forks = [f for f in pc["forks"] if f["draws"][0] / f["frames"][0] >= fight and not f["off"][0]]  # (off: a worker did not come back.)
     out = {"cores": pc["cores"], "lines": len(where), "refused": len(fights) - len(where), "stop_lines": len(stops), "run_lines": len(runs), "broken": pc["broken"]}
     for name in ("first", "wait", "cpu", "fps", "draws", "disp") + WORK + WAITS:
         out[name] = mean(where, lambda w, n=name: w[n], looks)
@@ -187,6 +192,10 @@ def sum_up(pc, fight):
     for name, i in (("queue", 0), ("queue_page", 1), ("card", 2), ("card_page", 3)):
         out["hits_" + name] = mean(stops, lambda s, i=i: total(s["hits_" + k][i] for k in KINDS), looked)
     out["tables"] = mean(stops, lambda s: total(s[k] for k in KINDS), looked)
+    out["fork_lines"] = len(forks)
+    fork = forkwhat.add_up(forks) if forks else None
+    for name, field, i in (("f_now", "now", 0), ("f_given", "given", 0), ("f_kept", "kept", 1), ("f_dropped", "dropped", 1), ("f_stopped", "stopped", 1), ("f_redone", "redone", 0)):
+        out[name] = 100.0 * fork[field][i] / fork["draws"][0] if fork else None
     draws = sum(r["draws"] for r in runs)
     out["kept"] = 100.0 * sum(r["kept"] for r in runs) / draws if draws else None
     out["flush"] = 100.0 * sum(r["flush"] for r in runs) / draws if draws else None
@@ -254,11 +263,13 @@ DRAW_SPLIT = (("  up to the descriptors", "d_bind", "%"), ("  state and commands
               ("  targets again: other slots", "d_slots", ""), ("  targets again: pictures", "d_images", ""), ("  targets again: submission", "d_tick", ""),
               ("  targets again: new frame", "d_gc", ""), ("  targets again: clear waits", "d_clear", ""), ("  targets again: switched off", "d_off", ""),
               ("  color targets missed", "d_missed", ""), ("    of them in the last 8", "d_last8", ""), ("    of them, picture changed", "d_stale", ""))
+FORK_SPLIT = (("  today's shares would give", "f_now", "%"), ("  draws handed over", "f_given", "%"), ("    kept", "f_kept", "%"), ("    thrown away with the hand-over", "f_dropped", "%"),
+              ("    left by a worker", "f_stopped", "%"), ("  done by workers for nothing", "f_redone", "%"))
 ROWS = (("first= (a first stage could take)", "first", "%"), ("wait= (all waits)", "wait", "%"), ("  of it: waiting for uploads", "upload", "%"),
         ("  of it: the graphics card", "card", "%"), ("  of it: the draw workers", "join", "%"), ("  of it: the frame cap", "cap", "%"),
         ("packets and registers", "regs", "%"), ("tests in front of the look-up", "tests", "%"), ("program look-up", "find", "%"),
         ("start (stays with the caches)", "start", "%"), ("caches", "cache", "%"), *SPLIT, *BUFFER_SPLIT, ("recording", "record", "%"), *DRAW_SPLIT, ("events", "events", "%"),
-        ("handing draws to workers", "fork", "%"), ("thread's CPU time", "cpu", "%"), ("work without a core (at least)", "off", "%"),
+        ("handing draws to workers", "fork", "%"), *FORK_SPLIT, ("thread's CPU time", "cpu", "%"), ("work without a core (at least)", "off", "%"),
         ("tables read a frame", "tables", ""), ("stops a frame", "stops", ""), ("  at register tables", "stops_regs", ""),
         ("  at vertex tables", "stops_vertex", ""), ("  at shader tables", "stops_shader", ""), ("hits: bytes in the queue", "hits_queue", ""),
         ("hits: bytes on the card", "hits_card", ""), ("hits: page in the queue", "hits_queue_page", ""), ("hits: page on the card", "hits_card_page", ""),
@@ -279,7 +290,7 @@ def report(names, pcs):
     lines = ["%-34s" % "" + "".join("%14s" % n[-13:] for n in names)]
     lines.append("%-34s" % "lines of fights (where/stops/runs)" + "".join("%14s" % f"{p['lines']}/{p['stop_lines']}/{p['run_lines']}" for p in pcs))
     for text, key, unit in ROWS:
-        if any((text, key, unit) in rows and not any(p[lines_of] for p in pcs) for rows, lines_of in ((SPLIT, "split_lines"), (BUFFER_SPLIT, "buffer_lines"), (DRAW_SPLIT, "draw_lines"))):
+        if any((text, key, unit) in rows and not any(p[lines_of] for p in pcs) for rows, lines_of in ((SPLIT, "split_lines"), (BUFFER_SPLIT, "buffer_lines"), (DRAW_SPLIT, "draw_lines"), (FORK_SPLIT, "fork_lines"))):
             continue
         lines.append("%-34s" % text + "".join("%14s" % ("?" if p[key] is None else f"{p[key]:.1f}{unit}") for p in pcs))
     lines.append("")

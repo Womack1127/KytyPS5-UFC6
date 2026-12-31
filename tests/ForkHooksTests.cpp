@@ -7,6 +7,7 @@
 // run without the fork first: the same draws must come out, with the same arguments and registers, in the same order.
 // The counters behind the log's "fork-runs:" line are held against what the stream was made of, and the notes of the last
 // work (lastWork.h) against the draws that came out: each once, in the card's order, and none that a worker did for nothing.
+// All of it once more with KYTY_GT_WHERE on: then the "gt-fork:" and "gt-fork2:" lines count (forkGains.h), and nothing else may change.
 //   fork_hooks_tests [<KYTY_FORK_DRAWS value, default 3>] [<random streams, default 150>] [<KYTY_FORK_MORE_PACKETS value>]
 //   fork_hooks_tests bench <draws a run> <register packets a draw> <0: only the first draw changes state, 1: every one,
 //                          2: as 1, and each draw has a debug marker and an event the engine ignores in front>
@@ -137,6 +138,31 @@ constexpr auto CpOpReleaseMem = Pass;
 constexpr auto CpOpContextState = Pass;
 constexpr auto CpOpPssr = Pass;
 
+
+// What the engine's look-ahead keeps its prepared draws in (drawSpeculator.h), for its two functions below. (Everywhere else in this test stands engine.h's.)
+struct SpeculatorRing {
+	enum SlotState : uint32_t { Free, Writing, Ready, Taken };
+	struct Slot {
+		std::atomic<uint32_t> state {Free};
+		uint64_t              epoch = 0, seq = 0;
+	};
+	static constexpr uint32_t RingSize = 64;
+	Slot* AcquireSlot(uint64_t seq, uint64_t epoch, uint32_t worker);
+	void  Skip(uint64_t draws);
+	bool  Interrupted(uint64_t epoch) const { return epoch != m_epoch.load(); }
+	void  Signal() {
+        m_signal.fetch_add(1);
+        m_signal.notify_all();
+	}
+	std::array<Slot, RingSize>           m_ring;
+	uint64_t                             m_gpu_seq = 0;
+	std::atomic<uint64_t>                m_gpu_next {0}, m_epoch {0}, m_signal {0};
+	SkippedDraws                         m_skipped;
+	std::array<std::atomic<bool>, 3>     m_waiting {};
+	std::array<std::atomic<uint64_t>, 3> m_wake_at {};
+};
+bool AbFeatureOff() { return false; }
+#define FORK_HOOKS_SPECULATOR_RING
 #include "fork_hooks_cut.inc"
 constinit const std::array<cp_op_parser_func_t, 256>        g_cp_op_func        = MakeOpcodeDispatchTable();
 constinit const std::array<cp_op_parser_func_t, Pm4::R_NUM> g_cp_op_custom_func = MakeCustomOpcodeDispatchTable();
@@ -162,12 +188,14 @@ void Same(uint64_t got, uint64_t want, const char* text) { Check(got == want, te
 uint32_t         g_more = 0;    // KYTY_FORK_MORE_PACKETS: which more packets the runs of the streams hold.
 uint64_t         g_worker_multi = 0; // Draws with object ids that stand and that a worker recorded.
 bool             g_calm = true; // The GPU thread waits until the workers of a fork have started.
+uint32_t         g_gone = 0;    // Of these, so many never start (TestGains).
 std::mutex       g_game_lock;   // A lock another thread holds for long.
 GuestGpu         g_gpu;
 uint64_t         g_gpu_draws = 0; // Draws the GPU thread itself did.
+bool             g_measure = false; // KYTY_GT_WHERE
 
 // What a draw does to the state all draws share. Its number is its index count, all else is in its index address.
-enum Action : uint32_t { Plain, FirstUse, Write, WorkerCannot, Waits, Actions };
+enum Action : uint32_t { Plain, FirstUse, Write, WorkerCannot, Waits, Actions, Finds = Actions, Searches, Slow, Stuck, Lost }; // (The last five: TestGains.)
 constexpr uint64_t Address(uint32_t action, uint32_t slot, uint32_t reason, uint32_t arg) {
 	return (uint64_t {arg} << 18u) | (uint64_t {reason} << 16u) | (uint64_t {slot} << 8u) | (uint64_t {action} << 4u);
 }
@@ -185,11 +213,11 @@ uint32_t Hash(const T& regs) {
 
 // As the renderer's: who holds the lock, what only the GPU thread may do, where a worker gives a draw up.
 void RenderExecutor::DrawIndex(uint64_t submit_id, CommandBuffer& buffer, const DrawIndexArgs& args) {
-	static const char* const Reasons[] = {"image upload", "new view", "address sync", "written buffer"};
+	static const char* const Reasons[] = {"image upload", "texture view", "address sync", "written buffer"};
 	auto&                    r         = *context;
 	const bool               worker    = t_fork != nullptr;
 	if (!worker && g_calm && t_fork_quiesce != nullptr) {
-		while (r.scheduler.begun.load(std::memory_order_acquire) < r.scheduler.posted) {
+		while (r.scheduler.begun.load(std::memory_order_acquire) + g_gone < r.scheduler.posted) {
 			std::this_thread::yield();
 		}
 	}
@@ -228,6 +256,32 @@ void RenderExecutor::DrawIndex(uint64_t submit_id, CommandBuffer& buffer, const 
 				Common::LockContended("game lock", [] { g_game_lock.lock(); }, [] { g_game_lock.unlock(); });
 				g_game_lock.unlock();
 				ForkCheckpoint();
+			}
+			break;
+		case Lost: // Longer than ForkWorkerGate::LostAfter, and nobody says that it waits.
+			if (worker) {
+				std::this_thread::sleep_for(ForkWorkerGate::LostAfter + std::chrono::milliseconds(1500));
+			}
+			break;
+		case Stuck: // At a lock that the test holds.
+			if (worker) {
+				Common::LockContended("game lock", [] { g_game_lock.lock(); }, [] { g_game_lock.unlock(); });
+				g_game_lock.unlock();
+				ForkCheckpoint();
+			}
+			break;
+		case Slow:
+			if (worker) {
+				std::this_thread::sleep_for(std::chrono::milliseconds(5));
+			}
+			break;
+		case Finds:
+		case Searches: // As TextureCache::FindImage: the small memory has the picture, or not.
+			if (!worker) {
+				ForkGuard("image lookup");
+				if (((address >> 4u) & 15u) == Searches) {
+					ForkSearches();
+				}
 			}
 			break;
 		default: break;
@@ -488,8 +542,12 @@ struct Player {
 	Truth                                                        truth;
 	std::vector<std::pair<const uint32_t*, uint32_t>>            unused;
 	uint64_t                                                     numbered = 0;
+	std::unique_ptr<ForkGains::Counts>                           before; // The counters of the "gt-fork:" lines when this player began.
 
 	explicit Player(bool fork) {
+		GtWhere::t_on = g_measure && fork;
+		t_fork_dropped_at = 0;
+		before        = std::make_unique<ForkGains::Counts>(g_fork_gains.Read());
 		if (fork) {
 			cp.m_forker = std::make_unique<DrawForker>(context, 0);
 		}
@@ -534,10 +592,65 @@ struct Player {
 		Same(cp.m_speculator->next, numbered, "the numbering of the draws");
 		truth.Add(t);
 		if (cp.m_forker != nullptr) {
-			Check(!cp.m_forker->RunOpen(), "a run is open behind a submission");
+			Check(!cp.m_forker->RunOpen() && !cp.m_forker->m_runs.Open(), "a run is open behind a submission");
 		}
 	}
+	[[nodiscard]] uint64_t Gained(ForkGains::Counter counter, uint32_t which = 0) const {
+		const auto at = ForkGains::At(counter, which);
+		return g_fork_gains.Read().n[at] - before->n[at];
+	}
+	[[nodiscard]] uint64_t Gained(ForkGains::Counter first, ForkGains::Reason) const { // For all reasons.
+		uint64_t sum = 0;
+		for (uint32_t i = 0; i < ForkGains::Reasons; i++) {
+			sum += Gained(first, i);
+		}
+		return sum;
+	}
+	// The "gt-fork:" lines' counters against what the forker counts itself, and against the stream.
+	void CompareGains() {
+		const auto& stats = cp.m_forker->m_stats;
+		using G           = ForkGains;
+		if (!g_measure) {
+			const auto now = g_fork_gains.Read();
+			Check(now.n == before->n && now.rests == before->rests && now.began == before->began && now.first == before->first, "counts although KYTY_GT_WHERE is off");
+			Check(cp.m_forker->m_gains == nullptr && t_fork_dropped_at == 0, "KYTY_GT_WHERE is off");
+			return;
+		}
+		Check(cp.m_forker->m_gains != nullptr, "KYTY_GT_WHERE is on");
+		Same(Gained(G::Hands), stats.forks, "hand-overs");
+		Same(Gained(G::KeptDraws), stats.worker_draws, "kept draws");
+		Same(Gained(G::RedoneDraws), stats.discarded_draws, "draws done twice");
+		Same(Gained(G::DropCount, G::Other), stats.discards, "hand-overs thrown away");
+		Same(Gained(G::Keeps) + Gained(G::DropCount, G::Other), stats.forks, "hand-overs that ended");
+		const auto lengths = [this](G::Counter first) { return Gained(first) + Gained(first, 1) + Gained(first, 2); };
+		Same(lengths(G::LengthHands), stats.forks, "hand-overs by length");
+		Same(lengths(G::LengthDrops), stats.discards, "hand-overs thrown away by length");
+		Same(lengths(G::LateCount), Gained(G::DropCount, static_cast<uint32_t>(G::NotStarted)), "not started by length");
+		Same(lengths(G::LateDraws), Gained(G::DropDraws, static_cast<uint32_t>(G::NotStarted)), "not started by length: draws");
+		Check(!DrawForker::Concurrent() || Gained(G::JoinKept) + Gained(G::JoinDropped) == stats.wait_ns, "the waits at the join", Gained(G::JoinKept) + Gained(G::JoinDropped), stats.wait_ns);
+		Check(Gained(G::LastWorker) + Gained(G::LastWorker, 1) <= Gained(G::Keeps), "the last worker");
+		Same(Gained(G::KeptDraws) + Gained(G::DropDraws, G::Other) + Gained(G::StopDraws, G::Other), Gained(G::HandedDraws), "where the handed draws are");
+		Same(Gained(G::DropCount, static_cast<uint32_t>(G::Other)) + Gained(G::StopCount, static_cast<uint32_t>(G::Other)), 0, "a reason without a name");
+		Same(Gained(G::NoFirst) + Gained(G::NoSecond) + Gained(G::NoBoth), Gained(G::DropCount, static_cast<uint32_t>(G::NotStarted)), "workers that had not started");
+		Check(Gained(G::Ready) <= Gained(G::RedoneDropped) && Gained(G::RedoneDropped) <= Gained(G::RedoneDraws), "ready draws");
+		Check(stats.discards2 != 0 || Gained(G::RedoneDropped) == Gained(G::RedoneDraws), "draws done twice without a drop");
+		Same(Gained(G::Never) + Gained(G::Never, 1), cp.m_forker->m_revoked, "parts that never began");
+		Check(Gained(G::HeldCount) <= Gained(G::DropCount, G::Other), "drops with a worker that is held");
+		Check(Gained(G::HeldCount) + Gained(G::AgainTimesAtPart) <= Gained(G::DropCount, G::Other), "second hand-overs");
+		std::array<uint64_t, G::Enders> ends {};
+		uint64_t                        short_draws = 0;
+		for (size_t i = 0; i < ForkRuns::EndNames.size(); i++) {
+			const auto& end = truth.ends[ForkRuns::EndNames[i]];
+			ends[ForkRuns::EnderOf(static_cast<ForkRuns::End>(i))] += end.runs;
+			short_draws += end.draws;
+		}
+		for (uint32_t i = 0; i < G::Enders; i++) {
+			Same(Gained(G::Ended, i), ends[i], G::EnderNames[i]);
+		}
+		Same(Gained(G::Short) + Gained(G::Shorter) + truth.buckets[0].draws, short_draws, "draws in short runs");
+	}
 	void Compare(uint64_t gpu_draws) {
+		CompareGains();
 		const auto& c     = cp.m_forker->m_runs.Get();
 		uint64_t    draws = 0, runs = 0;
 		for (size_t i = 0; i < c.buckets.size(); i++) {
@@ -697,6 +810,326 @@ void TestSameAddress() {
 	}
 	PutEnder(streams[1], Enders[0]);
 	TestStreams(streams, {0, 1, 0, 1, 1}, true);
+}
+
+// "gt-fork:" and "gt-fork2:": single windows, with every number worked out by hand.
+void TestGains() {
+	using G              = ForkGains;
+	const auto& dispatch = Enders[0];
+	const auto  start    = [](Player& player) {
+        player.context.scheduler.cmd.rendering = true; // As TestOne: the look comes behind the first draw.
+        player.cp.m_forker->m_guard_hits       = t_fork_guard_hits;
+        g_gpu_draws                            = 0;
+	};
+	// 100 draws: 99 behind the first, each worker gets 24, this thread does 51 more. The ninth draw does something to what the workers read. (The
+	// twelfth, too: that changes nothing any more, whatever it is.)
+	const std::array<uint32_t, 3> changes[] = {{Write, Searches, G::Upload}, {Finds, Plain, G::LookUp}, {Finds, Searches, G::LookUp}, {Searches, Finds, G::Search}};
+	for (const auto& [action, later, reason]: changes) {
+		Stream s;
+		for (uint32_t i = 1; i <= 100; i++) {
+			s.Draw(i == 9 ? action : i == 12 ? later : Plain, 1, 0, 1);
+		}
+		PutEnder(s, dispatch);
+		Player player(true);
+		start(player);
+		player.Play(s.w, s.truth);
+		player.Compare(g_gpu_draws);
+		Same(player.Gained(G::HandedDraws), 48, "48 handed over");
+		Same(player.Gained(G::DropCount, reason), 1, G::ReasonNames[reason]);
+		Same(player.Gained(G::DropDraws, reason), 48, G::ReasonNames[reason]);
+		Same(player.Gained(G::AgainAtOnce), 44, "again at once: 91 are left behind the ninth, 22 for each");
+		Same(player.Gained(G::AgainAtPart), 22, "again where the part began: 47 behind its first draw, 11 for each");
+		const auto now = g_fork_gains.Read();
+		Same(now.rests[99] - player.before->rests[99], 1, "the run's rest");
+	}
+	// The 57th draw is one that no worker does: the first worker has done 4 of its 24 (53 to 56). This thread does it, and hands over the 43 behind it: 10 each.
+	for (uint32_t again = 0;; again++) {
+		Stream s;
+		for (uint32_t i = 1; i <= 100; i++) {
+			s.Draw(i == 57 ? WorkerCannot : Plain, 1, 0, 1);
+		}
+		PutEnder(s, dispatch);
+		Player player(true);
+		start(player);
+		player.Play(s.w, s.truth);
+		player.Compare(g_gpu_draws);
+		if (player.Gained(G::KeptDraws) != 24 && again < 20) { // (See TestOne.)
+			continue;
+		}
+		Same(player.Gained(G::Hands), 2, "two hand-overs");
+		Same(player.Gained(G::HandedDraws), 48 + 20, "draws of two hand-overs");
+		Same(player.Gained(G::KeptDraws), 4 + 20, "kept of two hand-overs");
+		Same(player.Gained(G::StopCount, static_cast<uint32_t>(G::DrawKind)), 1, "stopped at a kind of draw");
+		Same(player.Gained(G::StopDraws, static_cast<uint32_t>(G::DrawKind)), 44, "draws that were left");
+		// The second worker's 24 stand behind a draw that is missing: done for nothing, but nothing was thrown away. Both hand-overs are of a run of 100.
+		Same(player.Gained(G::RedoneDraws), 24, "done by the second worker for nothing");
+		Same(player.Gained(G::RedoneDropped), 0, "nothing thrown away");
+		Same(player.Gained(G::LengthHands, 1), 2, "two hand-overs in a run of 100");
+		Same(player.Gained(G::LengthHands), 0, "none in a short run");
+		// Clocks: two workers in each. The second one's 24 draws came to nothing, the first one's do not stand for the usual price: it stopped.
+		Same(player.Gained(G::WorkerCostDraws), 10, "the worker's draws with a price");
+		Same(player.Gained(G::OwnCostDraws), 23, "this thread's draws with a price"); // 43 - 20
+		Check(player.Gained(G::WorkerCost) != 0 && player.Gained(G::OwnCost) != 0 && player.Gained(G::WorkNs) >= player.Gained(G::WorkerCost), "prices");
+		std::array<uint64_t, 2> began {}, first {};
+		const auto now = g_fork_gains.Read();
+		for (uint32_t i = 0; i < G::Buckets; i++) {
+			for (uint32_t worker = 0; worker < 2; worker++) {
+				began[worker] += now.began[worker][i] - player.before->began[worker][i];
+				first[worker] += now.first[worker][i] - player.before->first[worker][i];
+			}
+		}
+		Check(began[0] == 2 && began[1] == 2 && first[0] == 2 && first[1] == 2, "times from the wake-up", began[0], first[1]);
+		// Packets in front of the first own draw: this thread's 51 draws and the first worker's 24, then 23 and 10. One draw in five has INDEX_TYPE in front.
+		const auto packets = player.Gained(G::Replayed) + player.Gained(G::Replayed, 1);
+		Check(player.Gained(G::Replayed) >= 51 + 23 && player.Gained(G::Replayed) <= (51 + 23) * 6 / 5 + 2, "packets read by the first", player.Gained(G::Replayed));
+		Check(packets >= 51 + 75 + 23 + 33 && packets <= (51 + 75 + 23 + 33) * 6 / 5 + 4, "packets read for the registers", packets);
+		constexpr auto Bytes = sizeof(HW::Context) + sizeof(HW::UserConfig) + sizeof(HW::Shader);
+		Same(player.Gained(G::Copied), Bytes * 6, "copied to two workers and back, twice");
+		break;
+	}
+	// Who was last, where this thread had to wait: the last draw of the first worker (76) or of the second (100) takes 5 ms.
+	for (uint32_t last = 0, again = 0; last < 2;) {
+		Stream s;
+		for (uint32_t i = 1; i <= 100; i++) {
+			s.Draw(i == (last == 0 ? 76 : 100) ? Slow : Plain, 1, 0, 1);
+		}
+		PutEnder(s, dispatch);
+		Player player(true);
+		start(player);
+		const auto     before = std::chrono::steady_clock::now();
+		player.Play(s.w, s.truth);
+		const uint64_t took = static_cast<uint64_t>(std::chrono::nanoseconds(std::chrono::steady_clock::now() - before).count());
+		player.Compare(g_gpu_draws);
+		if (player.Gained(G::LastWorker, last) != 1 && again++ < 20) { // (See TestOne.)
+			continue;
+		}
+		Same(player.Gained(G::LastWorker, last), 1, "who was last");
+		Same(player.Gained(G::LastWorker, 1 - last), 0, "who was not last");
+		Check(player.Gained(G::JoinKept) > 1'000'000, "the wait for it", player.Gained(G::JoinKept));
+		// The worker's 5 ms are in its work, and not in the price of this thread's own draws.
+		Check(player.Gained(G::WorkNs) >= 5'000'000, "the time of a slow draw is work", player.Gained(G::WorkNs));
+		Check(player.Gained(G::OwnCost) + player.Gained(G::JoinKept) <= took, "this thread's price has its wait in it", player.Gained(G::OwnCost), took);
+		last++;
+	}
+	// A worker that has not started when this thread needs its draws: here one that is gone.
+	for (uint32_t gone = 1; gone < 4; gone++) {
+		const Stream s = Single(100, {}, dispatch);
+		Player       player(true);
+		start(player);
+		for (uint32_t i = 0; i < 2; i++) {
+			if ((gone >> i & 1u) != 0) {
+				auto& worker = player.cp.m_forker->m_workers[i];
+				worker.gate.Quit();
+				worker.thread.join();
+				worker.gate.m_job = ForkWorkerGate::JobIdle;
+			}
+		}
+		g_gone = gone == 3 ? 2 : 1;
+		player.Play(s.w, s.truth);
+		g_gone = 0;
+		player.Compare(g_gpu_draws);
+		Same(player.Gained(G::DropCount, static_cast<uint32_t>(G::NotStarted)), 1, "not started");
+		Same(player.Gained(G::DropDraws, static_cast<uint32_t>(G::NotStarted)), 48, "not started: the draws of both");
+		Same(player.Gained(gone == 1 ? G::NoFirst : gone == 2 ? G::NoSecond : G::NoBoth), 1, "who had not started");
+		Same(player.Gained(G::Ready), gone == 2 ? 24 : 0, "draws that were ready");
+		Same(player.Gained(G::Never), gone & 1u, "the first one's parts that never began");
+		Same(player.Gained(G::Never, 1), gone >> 1u, "the second one's parts that never began");
+		Same(player.Gained(G::HeldCount), 0, "nobody is held");
+		Same(player.Gained(G::AgainAtOnce), 22, "again: known at the join only");
+		Same(player.Gained(G::AgainTimesAtOnce), 1, "one more hand-over");
+		Same(player.Gained(G::LateCount, 1), 1, "in a run of 100 draws");
+		Same(player.Gained(G::LateDraws, 1), 48, "in a run of 100 draws: the draws");
+		Same(player.Gained(G::AgainAtPart), 22, "again where the part began");
+	}
+	// A worker that stops in front of its part: TestUnreadableTable, here for its name.
+	{
+		Stream s;
+		for (uint32_t i = 1; i <= 60; i++) {
+			if (i == 10) {
+				const auto at = reinterpret_cast<uint64_t>(Table);
+				s.Put(KYTY_PM4(5, Pm4::IT_SET_SH_REG_INDIRECT, 0u), {static_cast<uint32_t>(at), static_cast<uint32_t>(at >> 32u), 0u, 1u});
+			}
+			s.Draw(Plain, 1, 0, 1);
+		}
+		PutEnder(s, dispatch);
+		Player player(true);
+		start(player);
+		LibKernel::Memory::g_readable = false;
+		player.Play(s.w, s.truth);
+		LibKernel::Memory::g_readable = true;
+		Same(player.Gained(G::DropCount, static_cast<uint32_t>(G::Early)), 1, "stopped in front of its part");
+		Same(player.Gained(G::DropDraws, static_cast<uint32_t>(G::Early)), 28, "14 of 59 for each");
+	}
+	// The length of a run is that of all of it, not what is left when it is handed over: 300 draws in two hand-overs, and 80 whose first 20 change something.
+	{
+		const Stream long_run = Single(300, {}, dispatch);
+		Stream       late;
+		for (uint32_t i = 1; i <= 80; i++) {
+			late.Draw(i <= 20 ? Write : Plain, 1, 0, 1);
+		}
+		PutEnder(late, dispatch);
+		Player player(true);
+		start(player);
+		player.Play(long_run.w, long_run.truth);
+		Same(player.Gained(G::LengthHands, 2), 2, "a run of 300 draws is long both times");
+		player.Play(late.w, late.truth);
+		Same(player.Gained(G::LengthHands, 1), 1, "a run of 80 draws, looked at behind the 21st");
+		player.Compare(g_gpu_draws);
+	}
+	// A worker that waits for a lock of the game's and is left behind. A second hand-over is not possible, and the next run has none.
+	{
+		Stream s;
+		for (uint32_t i = 1; i <= 100; i++) {
+			s.Draw(i == 55 ? Stuck : Plain, 1, 0, 1);
+		}
+		PutEnder(s, dispatch);
+		const Stream next = Single(100, {}, dispatch), other = Single(100, {}, dispatch);
+		Player       player(true);
+		start(player);
+		g_game_lock.lock();
+		player.Play(s.w, s.truth);
+		Same(player.Gained(G::DropDraws, static_cast<uint32_t>(G::Waits)), 48, "a worker waits");
+		Same(player.Gained(G::HeldCount), 1, "a worker is held");
+		Same(player.Gained(G::HeldDraws), 22, "what it could have given: 47 behind the first of its part, 11 for each");
+		Same(player.Gained(G::AgainTimesAtOnce) + player.Gained(G::AgainTimesAtPart) + player.Gained(G::AgainAtOnce) + player.Gained(G::AgainAtPart), 0, "no second hand-over");
+		player.Play(next.w, next.truth);
+		Same(player.Gained(G::Hands), 1, "nothing is handed over while a worker is held");
+		g_game_lock.unlock();
+		for (uint32_t i = 0; i < 1000 && player.Gained(G::Hands) < 2; i++) {
+			std::this_thread::sleep_for(std::chrono::milliseconds(5));
+			player.Play(i % 2 == 0 ? other.w : next.w, next.truth); // (The same packets at the same place are the run that was looked at last.)
+		}
+		Check(player.Gained(G::Hands) >= 2, "the worker does not come back");
+		player.Compare(g_gpu_draws);
+	}
+	// Chains through the engine's own table of handlers: 20 draws, a packet, a compute step, 20 draws. No run is open at the second of the two.
+	for (const auto& ender: Enders) {
+		if ((g_more & 2u) != 0 && std::strcmp(ender.name, "acquire-mem") == 0) {
+			continue;
+		}
+		Stream s;
+		for (uint32_t i = 0; i < 40; i++) {
+			if (i == 20) {
+				PutEnder(s, ender);
+				PutEnder(s, dispatch);
+			}
+			s.Draw(Plain, 1, 0, 1);
+		}
+		s.EndRun("end-of-submission");
+		Player player(true);
+		start(player);
+		player.Play(s.w, s.truth);
+		player.Compare(g_gpu_draws);
+		size_t end = 0;
+		while (std::strcmp(ForkRuns::EndNames[end], ender.name) != 0) {
+			end++;
+		}
+		const auto kind = ForkRuns::EnderOf(static_cast<ForkRuns::End>(end));
+		const bool sync = kind == G::Label || kind == G::Flush || kind == G::Wait || kind == G::Write;
+		for (uint32_t chain = 0; chain < G::Chains; chain++) {
+			const bool     passes = chain == G::All ? kind != G::Rest : chain == G::SyncCompute ? sync || kind == G::Compute : chain == G::Compute && kind == G::Compute;
+			const uint32_t draws  = kind == G::OtherDraws ? 41 : 40;
+			Same(player.Gained(G::Gain, chain), passes ? draws : 0, (std::string(ender.name) + " and a step, chain " + std::to_string(chain)).c_str());
+		}
+	}
+	// On or off, the workers are given the same draws.
+	std::vector<bool> by_worker[2];
+	for (uint32_t again = 0;; again++) {
+		std::mt19937        random(77);
+		std::vector<Stream> streams(6);
+		for (auto& s: streams) {
+			for (const uint32_t length: {40u, 300u, 3u, 90u, 700u}) {
+				PutRun(s, random, length, 60, true);
+				PutEnder(s, Enders[random() % 14u]); // (Up to RELEASE_MEM: ACQUIRE_MEM ends no run with KYTY_FORK_MORE_PACKETS=2.)
+			}
+		}
+		bool late = false; // A worker was held up for longer than the forker waits.
+		for (const bool on: {false, true}) {
+			g_measure = on;
+			Player player(true);
+			for (const auto& s: streams) {
+				player.Play(s.w, s.truth);
+			}
+			player.CompareGains();
+			for (const auto& [reason, count]: player.cp.m_forker->m_stats.reasons) {
+				late |= reason != nullptr && (std::strncmp(reason, "worker ", 7) == 0 || std::strncmp(reason, "stopped", 7) == 0 || std::strcmp(reason, "left behind") == 0);
+			}
+			by_worker[on].clear();
+			for (const auto& draw: player.context.scheduler.stream) {
+				by_worker[on].push_back(draw.worker);
+			}
+		}
+		if (by_worker[0] != by_worker[1] && late && again < 20) { // (See TestOne. Without such a reason both have to be the same at the first try.)
+			continue;
+		}
+		Check(by_worker[0] == by_worker[1], "with KYTY_GT_WHERE other draws are handed over", by_worker[1].size());
+		Check(std::ranges::count(by_worker[0], true) > 500, "hardly any draw was handed over", static_cast<uint64_t>(std::ranges::count(by_worker[0], true)));
+		break;
+	}
+}
+
+// A worker that never comes back: from then on the lines say that nothing is handed over. (4.5 seconds.)
+void TestLost() {
+	ForkGains::Report report;
+	(void)report.Lines(g_fork_gains, {.seconds = 1, .frames = 1, .draws = 1});
+	Stream s;
+	for (uint32_t i = 1; i <= 100; i++) {
+		s.Draw(i == 55 ? Lost : Plain, 1, 0, 1);
+	}
+	PutEnder(s, Enders[0]);
+	Player player(true);
+	player.context.scheduler.cmd.rendering = true;
+	player.cp.m_forker->m_guard_hits       = t_fork_guard_hits;
+	Check(report.Lines(g_fork_gains, {.seconds = 1, .frames = 1, .draws = 1}).find(" workers=2 off=0 ") != std::string::npos, "two workers");
+	player.Play(s.w, s.truth);
+	const auto lines = report.Lines(g_fork_gains, {.seconds = 1, .frames = 1, .draws = 100});
+	Check(lines.find(" workers=1 off=1 ") != std::string::npos && lines.find(" drop-waits=1/48 ") != std::string::npos && lines.find(" again-held=1/22 ") != std::string::npos, lines.c_str());
+	player.Play(s.w, s.truth);
+	Same(player.Gained(ForkGains::Hands), 1, "handed over behind a lost worker");
+	Check(report.Lines(g_fork_gains, {.seconds = 1, .frames = 1, .draws = 100}).find(" workers=1 off=1 ") != std::string::npos, "it stays off");
+	// (It is only slow. The forker would leave its thread to itself, and this test goes on.)
+	for (auto& worker: player.cp.m_forker->m_workers) {
+		worker.away = false;
+	}
+	std::this_thread::sleep_for(std::chrono::milliseconds(2500));
+	player.cp.m_forker.reset();
+	g_fork_abandoned = false;
+}
+
+// Draws that the look-ahead prepared although a worker did them: 40 are ready, this thread does 10 (which takes them), workers 20, this thread 10.
+void TestPreparedTwice() {
+	for (const bool on: {false, true}) {
+		GtWhere::t_on       = on;
+		auto       ring     = std::make_unique<SpeculatorRing>();
+		const auto before   = g_fork_gains.Read().twice;
+		const auto prepare  = [&ring](uint64_t seq) {
+            auto* const slot = ring->AcquireSlot(seq, 0, 0);
+            Check(slot != nullptr, "no slot");
+            slot->seq   = seq;
+            slot->epoch = 0;
+            slot->state = SpeculatorRing::Ready;
+		};
+		const auto take = [&ring](uint32_t draws) {
+			for (; draws != 0; draws--, ring->m_gpu_next = ++ring->m_gpu_seq) {
+				ring->m_ring[ring->m_gpu_seq % SpeculatorRing::RingSize].state = SpeculatorRing::Free;
+			}
+		};
+		for (uint64_t seq = 0; seq < 40; seq++) {
+			prepare(seq);
+		}
+		take(10);
+		ring->Skip(20);
+		take(9);
+		ring->Skip(0);
+		ring->m_gpu_next = ++ring->m_gpu_seq; // (Its slot stays: this thread did the draw itself, before it was ready.)
+		for (uint64_t seq = 40; seq < 104; seq++) {
+			ring->m_gpu_seq = std::max<uint64_t>(ring->m_gpu_seq, seq >= 64 ? seq - 63 : 0);
+			ring->m_gpu_next = ring->m_gpu_seq;
+			prepare(seq);
+		}
+		Same(g_fork_gains.Read().twice - before, on ? 20 : 0, "draws prepared by both");
+	}
+	GtWhere::t_on = false;
 }
 
 // Every end a buffer can have: the submission's, a called buffer's, and a buffer that goes on in another one.
@@ -886,6 +1319,21 @@ void TestRandom(uint32_t rounds, bool calm) {
 			}
 		});
 	}
+	// The thread that prints reads the counters while they are written. What its reports say adds up to what was counted.
+	std::vector<std::string> reports;
+	if (g_measure) {
+		others.emplace_back([&quit, &reports] {
+			ForkGains::Report report;
+			while (!g_fork_gains.On() && !quit) {
+				std::this_thread::yield();
+			}
+			for (bool last = false; !last;) {
+				last = quit; // (Once more behind the end.)
+				reports.push_back(report.Lines(g_fork_gains, {.seconds = 1, .frames = 1, .draws = 1}));
+				std::this_thread::sleep_for(std::chrono::milliseconds(5));
+			}
+		});
+	}
 	// (The rounds with sleeps take 2 s in all, and minutes where each sleep lasts 16 ms: there, as many as fit in one.)
 	const auto start = std::chrono::steady_clock::now();
 	for (uint32_t round = 0; round < rounds && (calm || std::chrono::steady_clock::now() - start < std::chrono::minutes(1)); round++) {
@@ -920,6 +1368,15 @@ void TestRandom(uint32_t rounds, bool calm) {
 	quit = true;
 	for (auto& thread: others) {
 		thread.join();
+	}
+	if (g_measure) {
+		uint64_t handed = 0;
+		for (const auto& report: reports) {
+			unsigned long long hands = 0, draws = 0;
+			Check(std::sscanf(report.c_str() + report.find("gt-fork2:"), "gt-fork2: handed=%llu/%llu ", &hands, &draws) == 2, report.c_str());
+			handed += draws;
+		}
+		Same(handed, g_fork_gains.Read().n[ForkGains::HandedDraws], "draws handed over, by the reports");
 	}
 	g_calm = true;
 }
@@ -1030,11 +1487,22 @@ int main(int argc, char** argv) {
 	TestBuffers();
 	TestInterval();
 	TestOff();
-	TestRandom(rounds, true);
-	if (std::strcmp(mode, "1") != 0) {
-		// (With 1 a worker writes what draws share, so one that is left behind in a wait has done so twice by the end.
-		// That mode is a step of the forker's making; nobody plays with it.)
-		TestRandom(rounds / 3u, false);
+	for (const bool measure: {false, true}) {
+		g_measure = measure;
+		if (measure && std::strcmp(mode, "3") == 0) {
+			TestFixed();
+			TestBuffers();
+			TestGains();
+			TestPreparedTwice();
+			TestLost();
+			g_measure = true;
+		}
+		TestRandom(rounds, true);
+		if (std::strcmp(mode, "1") != 0) {
+			// (With 1 a worker writes what draws share, so one that is left behind in a wait has done so twice by the end.
+			// That mode is a step of the forker's making; nobody plays with it.)
+			TestRandom(rounds / 3u, false);
+		}
 	}
 	Check(((g_more & 1u) != 0) == (g_worker_multi != 0), "draws with object ids done by workers", g_worker_multi);
 	Check(g_notes_compared > 1000 && g_notes_of_workers > 100, "hardly any note was compared", g_notes_of_workers);

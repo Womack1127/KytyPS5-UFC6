@@ -41,7 +41,10 @@ MEASURING = '''gt where cache buffers draw stops first wait cpu regs tests find 
     looks targets textures views bda pipeline rest buf vtx tex rt pso all range miss make slow written vi map dead back both new void maps slows vis
     made gone newKiB bind cmds refused none slots images tick gc clear off color missed last8 stale memroutes sparse spq spspace memory freed since the
     pieces kept emptied retry ok so far looked queue vertex shader writes by address latency out fg pad game show windows sched power saving asked
-    speed timers said yes now priority above normal Windows on line every seconds KYTY GT WHERE'''
+    speed timers said yes now priority above normal Windows on line every seconds KYTY GT WHERE
+    fork fork2 frames workers given third quarter fifth short label flush compute buffer state sync handed kept dropped stopped not started waits early
+    unguarded search view create upload prune pass program submit texel table kind held other again redone second ready began cost ns work ms replay
+    ahead replayed copyKiB prepared command runs middle long late times join guard last off never held core reserve physical fast gpu spec worker'''
 # The texts of C++ errors (what() of an exception), from Microsoft's library and the ones of the language: they stand in the last words of a crash.
 STL = """bad allocation bad cast bad typeid bad function call bad exception unknown exception bad array new length bad optional access bad variant access bad any cast
     bad weak ptr bad expected access access violation no RTTI data

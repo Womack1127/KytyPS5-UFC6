@@ -106,6 +106,17 @@ inline thread_local const char* t_fork_last_note  = nullptr;
 // The first guard passed since DrawForker::MaybeFork looked last (it resets this).
 inline thread_local const char* t_fork_first_note = nullptr;
 
+// KYTY_GT_WHERE: the guard at which a window was thrown away last (0: none), and whether the look-up behind that guard had to search.
+inline thread_local uint64_t t_fork_dropped_at = 0;
+inline thread_local bool     t_fork_searched   = false;
+// TextureCache::FindImage: the small memory of look-ups did not have it. Where the guard in front of that look-up has thrown a window away, it did so for
+// a real search ("search" in the log's "gt-fork2: " line) and not for a look-up that changes nothing ("look-up").
+inline void ForkSearches() noexcept {
+	if (t_fork_dropped_at != 0 && t_fork_dropped_at == t_fork_guard_hits) [[unlikely]] {
+		t_fork_searched = true;
+	}
+}
+
 // On the read-only worker, behind anything that can wait (a lock, a read of guest memory): leaves the
 // draw when the GPU thread went on meanwhile (ForkWorkerGate). Buffers and images looked up before
 // may be gone then.

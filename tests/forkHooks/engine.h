@@ -317,7 +317,8 @@ struct Shared { // What draws read.
 	uint64_t                 other = 0;
 };
 #ifndef FORK_HOOKS_OWN_MEMORY
-struct BufferCache {
+class BufferCache {
+public:
 	uint64_t BufferSetGeneration() const { return 0; }
 	uint64_t GpuDirtyGeneration() const { return 0; }
 	enum class NewestBytes { InMemory, OnHeldPage, OnTheCard };

@@ -3639,6 +3639,7 @@ ImageId TextureCache::FindImage(ImageDesc& desc, bool exact_format, uint64_t* un
 				*unique_generation = range_generation;
 			}
 		} else {
+			ForkSearches(); // KYTY_GT_WHERE
 			lookup();
 			note_find(!result               ? 5
 			          : backing_matches > 1 ? 2
@@ -5079,7 +5080,7 @@ static bool TexelWholeFirstEnabled() {
 	return enabled && !(ab && AbFeatureOff());
 }
 
-bool BufferCache::ForkNoImageStable(uint64_t vaddr, uint64_t size) {
+bool BufferCache::ForkNoImageStable(uint64_t vaddr, uint64_t size, bool& only_starts) {
 	auto& ranges = *m_no_image_ranges_fork[t_fork != nullptr ? t_fork->index : 0u];
 	auto& memo   = ranges[((vaddr >> 4u) ^ (vaddr >> 20u) ^ size) % ranges.size()];
 	const auto generation = m_texture_cache.RangeGeneration({vaddr, size});
@@ -5089,6 +5090,7 @@ bool BufferCache::ForkNoImageStable(uint64_t vaddr, uint64_t size) {
 	bool       starts_here = false;
 	const auto selected    = m_texture_cache.FindImageFromRange(vaddr, size, true, &starts_here);
 	if (selected || starts_here) {
+		only_starts = !selected; // (SynchronizeBufferFromImage does nothing then.)
 		return false;
 	}
 	memo = {vaddr, size, generation, 0};

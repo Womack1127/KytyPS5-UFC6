@@ -12,6 +12,7 @@
 #include "common/latencyMeter.h"
 #include "common/switches.h"
 #include "common/threads.h"
+#include "graphics/guest_gpu/command_processor/forkGains.h"
 #include "graphics/host_gpu/renderer/debug.h"
 #include "graphics/host_gpu/renderer/drainStats.h"
 #include "graphics/host_gpu/renderer/gtStops.h"
@@ -517,7 +518,8 @@ void TestShortKey() {
 // back what was there (a Scope, a Part), and that only the GPU thread gets there. Then write it down here.
 void TestUses() {
 	static constexpr Use Known[] = {
-		{"graphics/guest_gpu/command_processor/drawForker.cpp", 4, 0},
+		{"graphics/guest_gpu/command_processor/drawForker.cpp", 5, 0},
+		{"graphics/guest_gpu/command_processor/drawSpeculator.cpp", 1, 0},
 		{"graphics/guest_gpu/command_processor/pm4Handlers.cpp", 1, 0},
 		{"graphics/guest_gpu/graphicsRun.cpp", 8, 0},
 		{"graphics/host_gpu/renderer/cache/bufferCache.cpp", 9, 3},
@@ -1676,7 +1678,7 @@ int TestOn(const char* self) {
 	const auto lines = [&file](bool noise = false) { // (Without what another thread writes at the same time.)
 		std::vector<std::string> all;
 		if (FILE* f = std::fopen(file.c_str(), "r"); f != nullptr) {
-			char text[512];
+			char text[4096];
 			while (std::fgets(text, sizeof(text), f) != nullptr) {
 				if (noise || std::string_view(text) != "another thread writes, too\n") {
 					all.emplace_back(text);
@@ -1728,11 +1730,14 @@ int TestOn(const char* self) {
             std::this_thread::sleep_for(std::chrono::milliseconds(1));
         }
 	});
+	// From here on there are draw workers, and two lines more.
+	g_fork_gains.Start({.min_draws = 24, .percent = 25, .workers = 2, .concurrent = true});
 	for (uint32_t i = 0; i < 100; i++) { // Frames, on and on.
+		g_fork_gains.Handed(2, 16, 0);
 		g_game_frames.fetch_add(1);
 		std::this_thread::sleep_for(std::chrono::milliseconds(5));
 	}
-	until(16); // "on", then three times five. (This thread sleeps meanwhile.)
+	until(6 + 3 * 7); // "on", five, then three times seven. (This thread sleeps meanwhile.)
 	quiet = true;
 	other.join();
 	GtWhere::Detach();
@@ -1743,7 +1748,11 @@ int TestOn(const char* self) {
 	for (size_t i = 0; i < mixed.size(); i++) {
 		if (mixed[i].starts_with("gt-where: first=")) {
 			size_t k = i;
-			for (const char* start: {"gt-where: first=", "gt-cache: ", "gt-buffers: ", "gt-draw: ", "gt-stops: "}) {
+			for (const char* start: {"gt-where: first=", "gt-cache: ", "gt-buffers: ", "gt-draw: ", "gt-stops: ", "gt-fork: s=", "gt-fork2: handed="}) {
+				if (windows == 0 && std::string_view(start).starts_with("gt-fork")) {
+					Check(k >= mixed.size() || !mixed[k].starts_with(start), "a line about workers that there are not");
+					continue;
+				}
 				Check(k < mixed.size() && mixed[k].starts_with(start), std::string("not directly behind the line before: ") + start);
 				k++;
 			}
@@ -1752,17 +1761,28 @@ int TestOn(const char* self) {
 	}
 	Check(windows >= 3 && mixed.size() > all.size() + 20u, "too few windows, or nobody else wrote", windows, static_cast<double>(mixed.size() - all.size()));
 	Check(all[0].starts_with("gt-where: on"), "the first line: " + all[0]);
-	for (size_t i = 1; i + 4u < all.size(); i += 5u) {
+	uint64_t handed = 0;
+	for (size_t i = 1; i + (i == 1 ? 4u : 6u) < all.size(); i += i == 1 ? 5u : 7u) {
 		Check(all[i].starts_with("gt-where: first=100 wait=0.0 cpu=") && all[i].find(" regs=100 ") != std::string::npos, "a line: " + all[i]);
 		Check(all[i + 1u].starts_with("gt-cache: cache=0.0 targets=0.0 "), "a line behind it: " + all[i + 1u]);
 		Check(all[i + 2u].starts_with("gt-buffers: all=0.0 range=0.0 "), "the third: " + all[i + 2u]);
 		Check(all[i + 3u].starts_with("gt-draw: record=0.0 bind=0.0 cmds=0.0 | refused none="), "the fourth: " + all[i + 3u]);
 		Check(all[i + 4u].starts_with("gt-stops: stops="), "the last of the five: " + all[i + 4u]);
+		if (i != 1) {
+			double             seconds = 0;
+			unsigned long long frames = 0, draws = 0, given = 0, hands = 0, hand_draws = 0;
+			Check(std::sscanf(all[i + 5u].c_str(), "gt-fork: s=%lf frames=%llu draws=%llu workers=2 off=0 given=%llu |", &seconds, &frames, &draws, &given) == 4 && seconds >= 0.1 && seconds < 60 &&
+			          frames > 0 && frames <= 100 && draws == 0,
+			      "the sixth: " + all[i + 5u]);
+			Check(std::sscanf(all[i + 6u].c_str(), "gt-fork2: handed=%llu/%llu ", &hands, &hand_draws) == 2 && hand_draws == 16 * hands && given == hand_draws, "the seventh: " + all[i + 6u]);
+			handed += hands;
+		}
 #if defined(__linux__) || defined(_WIN32)
 		double cpu = -1;
 		Check(std::sscanf(all[i].c_str(), "gt-where: first=100 wait=0.0 cpu=%lf", &cpu) == 1 && cpu < 50.0, "a thread without a core looks busy: " + all[i], cpu, 0);
 #endif
 	}
+	Check(handed > 20 && handed <= 100, "hand-overs in the lines", static_cast<double>(handed), 100);
 	Check(all[1].find(" draws=5000 disp=1000 ") != std::string::npos, "what a frame had: " + all[1]);
 	Check(all[2].find(" | buf=9000/8000 vtx=0 ") != std::string::npos, "what this thread counted: " + all[2]);
 	Check(all[3].find(" | map=70 dead=0.0 ") != std::string::npos && all[4].find(" | color missed=60 ") != std::string::npos, "what this thread counted: " + all[3] + all[4]);

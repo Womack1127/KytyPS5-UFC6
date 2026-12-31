@@ -7,6 +7,7 @@
 #include "common/debugCounters.h"
 #include "common/switches.h"
 #include "common/threads.h"
+#include "graphics/guest_gpu/command_processor/forkGains.h"
 #include "graphics/host_gpu/renderer/gtStops.h"
 #include "graphics/host_gpu/renderer/threadSampler.h"
 
@@ -129,6 +130,7 @@ struct Lookout {
 		SystemClock     clock;
 		Interval        interval;
 		GtStops::Report stops;
+		ForkGains::Report forks;
 		while (!stop.load(std::memory_order_acquire)) {
 			moments.Round(clock, [&] { interval.Count(Look()); });
 			if (NowNs() - from.ns < g_line_every_ns.load(std::memory_order_relaxed)) {
@@ -145,7 +147,8 @@ struct Lookout {
 			}
 			// Alone in the file's buffer, so that they go out as one write. None without a frame: a frozen game's last lines are
 			// what the launcher's problem form shows, and a loading screen says nothing about fights.
-			const auto text = interval.Line() + interval.CacheLine() + interval.BufferLine() + interval.DrawLine() + stops.Line(g_gt_stops);
+			const auto text = interval.Line() + interval.CacheLine() + interval.BufferLine() + interval.DrawLine() + stops.Line(g_gt_stops) +
+			                  forks.Lines(g_fork_gains, {.seconds = static_cast<double>(interval.wall_ns) / 1e9, .frames = interval.frames, .draws = interval.draws});
 			if (interval.frames != 0) {
 				std::fflush(stdout);
 				std::fwrite(text.data(), 1, text.size(), stdout);
