@@ -192,7 +192,7 @@ void CheckEngineSteps(VulkanHarness &vulkan, bool checked) {
     uint32_t tested = 0;
     std::string wrong; // All kinds that go wrong are named.
     const auto want = [&](bool right, const std::string &what) {
-      if (!right && wrong.size() < 4000) {
+      if (!right && wrong.size() < 40000) {
         wrong += "\n  " + what;
       }
     };
