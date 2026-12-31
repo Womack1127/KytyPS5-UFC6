@@ -52,6 +52,8 @@ The columns are proposals; the translator of a language may choose a better word
 | Cheats | Trapaças | Trucos | Читы | 치트 | Hileler |
 | Crash (of the game) | o jogo fechou sozinho (not "travou": that is a freeze) | el juego se cerró | вылет | 비정상 종료 | çökme |
 | Crash report run | execução de diagnóstico | ejecución de diagnóstico | запуск с диагностикой | 오류 진단 실행 | tanılama çalıştırması |
+| Test version / release version | versão de teste / versão de lançamento | versión de prueba / versión de lanzamiento | тестовая версия / релизная версия | 테스트 버전 / 정식 버전 | test sürümü / yayın sürümü |
+| Report (sent by a test version) | relatório | reporte | отчет | 보고서 | rapor |
 | Report a problem | Relatar um problema | Reportar un problema | Сообщить о проблеме | 문제 신고 | Sorun bildir |
 | Log | log | registro | журнал | 로그 | günlük |
 | Experimental | Experimental | Experimental | Эксперимент | 실험적 | Deneysel |

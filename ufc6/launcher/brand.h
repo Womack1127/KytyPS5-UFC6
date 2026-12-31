@@ -21,7 +21,7 @@
 #define BRAND_VERSION_NUMS  1,3,7,0
 
 /* The Google form that gets the reports which test versions send by themselves, when the player says yes (autoreport.inc). All
-   seven empty = there is no such thing: no question, no row in Settings, nothing sent.
+   seven empty = there is no such thing: no question, no row in Settings, nothing sent, and PLAY waits for no answer.
    FORM: from the form's "Send" link, https://docs.google.com/forms/d/e/<this part>/viewform
    ENTRIES: the numbers of its six paragraph questions, in the order of autoreport.inc (AUTO_TITLE), digits only: in the form's
    menu "Get pre-filled link", each stands in the link as entry.<this part>=
