@@ -98,7 +98,7 @@ Connect both controllers, then turn on Settings > Controls > Two players. The se
 Keyboard against controller: set "Player 1 plays with" below it to Keyboard. If a controller goes off in a game, connect
 it again: it goes back to its player. Only player 1's controller can open the emulator's menu (LB + RB + Start).
 The wrong one is player 1? Press Esc in the game and choose "Swap players 1 and 2". Or turn both controllers off, wait
-three seconds, and turn on the one for player 1 first.
+15 seconds without pressing a key, and turn on the one for player 1 first.
 
 LOW LATENCY (optional, experimental)
 Settings > Graphics > Low latency limits how far the game runs ahead of the screen. With NVIDIA's Streamline

@@ -416,8 +416,8 @@ en: Two players
 to: Dois jogadores
 
 # at: Settings > Controls > Two players, help text
-en: The second controller is player 2. To swap: Esc in the game, Swap players. Connect both first.
-to: No mesmo PC: o segundo controle é o jogador 2. Para trocar: Esc no jogo, "Swap players". Conecte os dois antes.
+en: The second controller is player 2. To swap: Esc in the game, Swap players. Or: both controllers off, wait 15 seconds, player 1's on first. Connect both first.
+to: No mesmo PC: o segundo controle é o jogador 2. Para trocar: Esc no jogo, "Swap players". Ou: desligue os dois controles, espere 15 segundos e ligue primeiro o do jogador 1. Conecte os dois antes.
 
 # at: Settings > Game, name of a setting
 # note: The language the game speaks, not the launcher's
@@ -882,12 +882,16 @@ en: Doubles shown frames (60 to 120). Needs DLSS or FSR and a 120 Hz+ screen.
 to: Dobra os quadros exibidos (de 60 para 120). Precisa de DLSS ou FSR e de uma tela de 120 Hz ou mais.
 
 # at: Settings, a row
-en: For Online mode: your guest is player 2. To swap: Esc in the game, Swap players.
-to: Para o modo online: seu convidado é o jogador 2. Para trocar: Esc no jogo, "Swap players".
+en: For Online mode: your guest is player 2. To swap: Esc in the game, Swap players. Or: both controllers off, wait 15 seconds, player 1's on first.
+to: Para o modo online: seu convidado é o jogador 2. Para trocar: Esc no jogo, "Swap players". Ou: desligue os dois controles, espere 15 segundos e ligue primeiro o do jogador 1.
 
 # at: Settings, a row
 en: Off: in Online mode your guest's controller does nothing.
 to: Desligado: no modo online, o controle do seu convidado não faz nada.
+
+# at: Settings, a row
+en: Player 1 has the keyboard. The first controller is player 2.
+to: O jogador 1 fica com o teclado. O primeiro controle é o jogador 2.
 
 # at: Settings, a row
 # at: Cheats pages
@@ -3014,6 +3018,3 @@ to: Finalização: Imanari
 #   was to: Nome do perfil local, passado para --user-name (1-16 bytes).
 #   was en: This is a test version. After a game it can send us a report by itself (at most five a day), so that we see what to fix. May it?\n\nWhat is sent, as text:\n  - the parts of your PC: CPU, graphics card and driver, memory, Windows version, screen\n  - the launcher's version, language and settings, and the cheats that are on\n  - the game's version, how long it ran and how it ended\n  - the start and the end of the game's log, and its speed measurements\n  - a random number, so that we can tell which reports come from the same launcher, and how many reports were left out\n\nBefore that, the launcher takes out your Windows user name, your PC's name, your player name and all folder paths. Nothing else from your PC is sent: no saves, no pictures, no other files.\n\nThe reports go to a Google form that belongs to this project, and the project's developers read them. As with any website, Google's servers see the internet address of your PC. We do not get it. Google also stores the time of each report.\n\nIf the launcher was closed when the game ended, the report goes out at the launcher's next start.\n\nYou can switch this off at any time under Settings > Advanced. There you can also read the last report that was sent.
 #   was to: Esta é uma versão de teste. Depois de um jogo, ela pode nos enviar um relatório automaticamente (no máximo cinco por dia), para vermos o que corrigir. Ela pode?\n\nO que é enviado, como texto:\n  - as peças do seu PC: CPU, placa de vídeo e driver, memória, versão do Windows, tela\n  - a versão, o idioma e as configurações do launcher, e as trapaças ativadas\n  - a versão do jogo, por quanto tempo ele rodou e como terminou\n  - o começo e o fim do log do jogo, e as medições de velocidade dele\n  - um número aleatório, para sabermos quais relatórios vêm do mesmo launcher, e a quantidade de relatórios que não foram enviados\n\nAntes disso, o launcher remove seu nome de usuário do Windows, o nome do seu PC, seu nome de jogador e todos os caminhos de pastas. Nada mais do seu PC é enviado: nem jogos salvos, nem imagens, nem outros arquivos.\n\nOs relatórios vão para um formulário do Google que pertence a este projeto, e os desenvolvedores do projeto os leem. Como em qualquer site, os servidores do Google veem o endereço de internet do seu PC. Nós não o recebemos. O Google também guarda o horário de cada relatório.\n\nSe o launcher estava fechado quando o jogo terminou, o relatório é enviado na próxima vez que o launcher for aberto.\n\nVocê pode desativar isto quando quiser em Configurações > Avançado. Lá você também pode ler o último relatório enviado.
-#
-#   was en: Turns on the Parsectagon overlay: online lobbies and its in-game menu (F10). Off keeps its menu and hotkeys out of the game.
-#   was to: Liga o overlay do Parsectagon: lobbies online e o menu dele dentro do jogo (F10). Desligado, o menu e as teclas de atalho dele ficam fora do jogo.

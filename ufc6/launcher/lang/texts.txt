@@ -327,7 +327,7 @@ at: Settings > Controls, name of a setting
 en: Two players
 
 at: Settings > Controls > Two players, help text
-en: The second controller is player 2. To swap: Esc in the game, Swap players. Connect both first.
+en: The second controller is player 2. To swap: Esc in the game, Swap players. Or: both controllers off, wait 15 seconds, player 1's on first. Connect both first.
 
 at: Settings > Game, name of a setting
 note: The language the game speaks, not the launcher's
@@ -688,10 +688,13 @@ at: Settings, a row
 en: Doubles shown frames (60 to 120). Needs DLSS or FSR and a 120 Hz+ screen.
 
 at: Settings, a row
-en: For Online mode: your guest is player 2. To swap: Esc in the game, Swap players.
+en: For Online mode: your guest is player 2. To swap: Esc in the game, Swap players. Or: both controllers off, wait 15 seconds, player 1's on first.
 
 at: Settings, a row
 en: Off: in Online mode your guest's controller does nothing.
+
+at: Settings, a row
+en: Player 1 has the keyboard. The first controller is player 2.
 
 at: Settings, a row
 at: Cheats pages

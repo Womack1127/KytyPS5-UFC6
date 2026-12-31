@@ -1097,7 +1097,8 @@ static void DrawSettingRow(int optIdx, int x, int &y, int w)
         note = Tr(L"Your last start kept PS5 Pro mode: that copy of the game does not take this.");
     if (optIdx == LO_FG && LaunchBaseUpscale(g_lv)) note = Tr(L"Doubles shown frames (60 to 120). Needs DLSS or FSR and a 120 Hz+ screen.");
     if (optIdx == LO_TWO_PLAYERS && g_lv[LO_ONLINE])
-        note = LaunchTwoPlayers(g_lv) ? Tr(L"For Online mode: your guest is player 2. To swap: Esc in the game, Swap players.") : Tr(L"Off: in Online mode your guest's controller does nothing.");
+        note = LaunchTwoPlayers(g_lv) ? Tr(L"For Online mode: your guest is player 2. To swap: Esc in the game, Swap players. Or: both controllers off, wait 15 seconds, player 1's on first.") : Tr(L"Off: in Online mode your guest's controller does nothing.");
+    if (optIdx == LO_TWO_PLAYERS && g_lv[LO_PLAYER1] && LaunchTwoPlayers(g_lv)) note = Tr(L"Player 1 has the keyboard. The first controller is player 2.");   /* no row to swap in the game's menu then */
     if (locked && lockNote) note = lockNote;
     const wchar_t *name = Tr(o->name), *onOff[2] = { Tr(L"Off"), Tr(L"On") };
 
@@ -3791,8 +3792,9 @@ static const char *TourPage(int i, int *over)
     case 49: g_page = PAGE_PLAY; g_s.game = G_NONE; g_sess.tryOff = 1; return "home-try-end-not-seen";
     case 50: g_page = PAGE_PLAY; g_s.game = G_NONE; g_sess.upMode = LUP_KEPT; g_sess.tryLook = 1; return "home-try-picture";
     case 51: g_page = PAGE_PLAY; g_s.game = G_NONE; g_sess.upMode = LUP_KEPT; g_sess.tryLook = 2; return "home-try-picture-wrong";
-    case 52: g_setTab = LTAB_CONTROLS; g_lv[LO_ONLINE] = 1; g_lv[LO_TWO_PLAYERS] = LTWO_OFF; g_lv[LO_PLAYER1] = 1; return "settings-controls-online";
+    case 52: g_setTab = LTAB_CONTROLS; g_lv[LO_ONLINE] = 1; g_lv[LO_TWO_PLAYERS] = LTWO_OFF; return "settings-controls-online";
     case 53: g_setTab = LTAB_CONTROLS; g_lv[LO_ONLINE] = 1; g_lv[LO_TWO_PLAYERS] = LTWO_NEVER; return "settings-controls-online-one-player";
+    case 54: g_setTab = LTAB_CONTROLS; g_lv[LO_TWO_PLAYERS] = LTWO_ON; g_lv[LO_PLAYER1] = 1; return "settings-controls-keyboard-player";
     }
     TourStart();
     return NULL;
@@ -4302,11 +4304,16 @@ static int SwitchRow(int opt, int click)
 /* Two players and Online mode as a player sees and clicks them, and what is stored then (9419). */
 static int TwoPlayersScreenTest(void)
 {
-    static const wchar_t NEEDED[] = L"For Online mode:", OFF[] = L"Off: in Online mode";
+    static const wchar_t NEEDED[] = L"For Online mode:", OFF[] = L"Off: in Online mode", KEYS[] = L"Player 1 has the keyboard.", SWAP[] = L"Swap players";
     int over = 0, v[NLOPTS];
     LaunchConfig cfg;
     TourPage(21, &over); if (SwitchRow(LO_TWO_PLAYERS, 0) != 0 || SeenAt(NEEDED) >= 0 || SeenAt(OFF) >= 0) return 9419;        /* neither is on */
     TourPage(53, &over); if (SwitchRow(LO_TWO_PLAYERS, 0) != 0 || SeenAt(OFF) < 0) return 9419;                              /* stored as 2: Off */
+    for (int online = 0; online < 2; online++) {                                                                             /* player 1 fixed to the keyboard: the help does not name the row that is not there */
+        TourPage(54, &over); g_lv[LO_ONLINE] = online; g_lv[LO_TWO_PLAYERS] = online ? LTWO_OFF : LTWO_ON;
+        if (SwitchRow(LO_TWO_PLAYERS, 0) != 1 || SeenAt(KEYS) < 0 || SeenAt(SWAP) >= 0) return 9419;
+        g_lv[LO_PLAYER1] = 0; if (SwitchRow(LO_TWO_PLAYERS, 0) != 1 || SeenAt(KEYS) >= 0 || SeenAt(SWAP) < 0) return 9419;
+    }
     TourPage(52, &over); LaunchAutoReportTest(g_tourAuto = 4); g_demo = 0;                                                   /* from here on settings are stored, under the self-test's own key */
     if (SwitchRow(LO_TWO_PLAYERS, 1) != 1 || SeenAt(NEEDED) < 0) return 9419;                                                /* stored as 0, and On because of Online mode; clicked: */
     if (SwitchRow(LO_TWO_PLAYERS, 0) != 0 || SeenAt(OFF) < 0 || LaunchTwoPlayers(g_lv)) return 9419;

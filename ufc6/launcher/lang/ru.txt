@@ -416,8 +416,8 @@ en: Two players
 to: Два игрока
 
 # at: Settings > Controls > Two players, help text
-en: The second controller is player 2. To swap: Esc in the game, Swap players. Connect both first.
-to: На одном ПК: второй геймпад управляет игроком 2. Поменять местами: Esc в игре, «Swap players». Сначала подключите оба.
+en: The second controller is player 2. To swap: Esc in the game, Swap players. Or: both controllers off, wait 15 seconds, player 1's on first. Connect both first.
+to: На одном ПК: второй геймпад управляет игроком 2. Поменять местами: Esc в игре, «Swap players». Или выключите оба геймпада, подождите 15 секунд и первым включите геймпад игрока 1. Сначала подключите оба.
 
 # at: Settings > Game, name of a setting
 # note: The language the game speaks, not the launcher's
@@ -882,12 +882,16 @@ en: Doubles shown frames (60 to 120). Needs DLSS or FSR and a 120 Hz+ screen.
 to: Удваивает кадры на экране (с 60 до 120). Нужны DLSS или FSR и экран от 120 Гц.
 
 # at: Settings, a row
-en: For Online mode: your guest is player 2. To swap: Esc in the game, Swap players.
-to: Для онлайн-режима: гость играет за игрока 2. Поменять местами: Esc в игре, «Swap players».
+en: For Online mode: your guest is player 2. To swap: Esc in the game, Swap players. Or: both controllers off, wait 15 seconds, player 1's on first.
+to: Для онлайн-режима: гость играет за игрока 2. Поменять местами: Esc в игре, «Swap players». Или выключите оба геймпада, подождите 15 секунд и первым включите геймпад игрока 1.
 
 # at: Settings, a row
 en: Off: in Online mode your guest's controller does nothing.
 to: Выключено: в онлайн-режиме геймпад гостя не работает.
+
+# at: Settings, a row
+en: Player 1 has the keyboard. The first controller is player 2.
+to: Игрок 1 играет на клавиатуре. Первый геймпад управляет игроком 2.
 
 # at: Settings, a row
 # at: Cheats pages
@@ -3014,6 +3018,3 @@ to: Иманари
 #   was to: Имя локального профиля для --user-name (1–16 байт).
 #   was en: This is a test version. After a game it can send us a report by itself (at most five a day), so that we see what to fix. May it?\n\nWhat is sent, as text:\n  - the parts of your PC: CPU, graphics card and driver, memory, Windows version, screen\n  - the launcher's version, language and settings, and the cheats that are on\n  - the game's version, how long it ran and how it ended\n  - the start and the end of the game's log, and its speed measurements\n  - a random number, so that we can tell which reports come from the same launcher, and how many reports were left out\n\nBefore that, the launcher takes out your Windows user name, your PC's name, your player name and all folder paths. Nothing else from your PC is sent: no saves, no pictures, no other files.\n\nThe reports go to a Google form that belongs to this project, and the project's developers read them. As with any website, Google's servers see the internet address of your PC. We do not get it. Google also stores the time of each report.\n\nIf the launcher was closed when the game ended, the report goes out at the launcher's next start.\n\nYou can switch this off at any time under Settings > Advanced. There you can also read the last report that was sent.
 #   was to: Это тестовая версия. После игры она может сама отправить нам отчет (не больше пяти в день), чтобы мы видели, что нужно исправить. Можно?\n\nЧто отправляется, в виде текста:\n  - комплектующие вашего ПК: CPU, видеокарта и драйвер, память, версия Windows, экран\n  - версия, язык и настройки лаунчера, а также включенные читы\n  - версия игры, сколько она работала и как завершилась\n  - начало и конец журнала игры и ее замеры скорости\n  - случайное число, чтобы мы понимали, какие отчеты пришли от одного и того же лаунчера, и сколько отчетов было пропущено\n\nПеред этим лаунчер убирает имя пользователя Windows, имя вашего ПК, ваше имя игрока и все пути к папкам. Больше ничего с вашего ПК не отправляется: ни сохранения, ни изображения, ни другие файлы.\n\nОтчеты попадают в форму Google, которая принадлежит этому проекту, и их читают разработчики проекта. Как и у любого сайта, серверы Google видят интернет-адрес вашего ПК. Мы его не получаем. Google также сохраняет время каждого отчета.\n\nЕсли лаунчер был закрыт, когда игра завершилась, отчет будет отправлен при следующем запуске лаунчера.\n\nЭто можно отключить в любой момент: Настройки > Дополнительно. Там же можно прочитать последний отправленный отчет.
-#
-#   was en: Turns on the Parsectagon overlay: online lobbies and its in-game menu (F10). Off keeps its menu and hotkeys out of the game.
-#   was to: Включает оверлей Parsectagon: онлайн-лобби и меню в игре (F10). Если выключить, его меню и горячих клавиш в игре не будет.
