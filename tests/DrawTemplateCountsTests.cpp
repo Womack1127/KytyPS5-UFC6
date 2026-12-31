@@ -168,10 +168,12 @@ void TestThreads() {
 	Said               said;
 	std::atomic<bool>  stop {false};
 	std::latch         start {Threads + 1};
+	std::atomic<int>   taken {0};
 	std::thread        printer([&] {
         start.arrive_and_wait();
         while (!stop.load()) {
             said.Take(book.TakeLine({}));
+            taken++;
         }
     });
 	std::vector<std::thread> threads;
@@ -182,6 +184,9 @@ void TestThreads() {
 			counts->Add(Entries, 10);
 			for (uint64_t i = 0; i < Draws; i++) {
 				OneDraw(*counts, i);
+				while (i == Draws / 2 && taken.load() < 3) { // (On a busy computer the lines could all come before or behind.)
+					std::this_thread::yield();
+				}
 			}
 			counts->Add(Entries, ~uint64_t {0}); // one less
 			if (t < 2) {

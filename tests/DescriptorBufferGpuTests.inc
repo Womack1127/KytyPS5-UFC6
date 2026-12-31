@@ -158,7 +158,7 @@ void CheckEngineSteps(VulkanHarness &vulkan, bool checked) {
          }},
         {"search for missing pages", [&] { scene.context.GetBufferCache().ProcessFaultBuffer(); }},
         {"thread counts", [&] { groups.Record(command(), in, 0, out, 0, {64, 1, 1}, {}, 0, 65535, 0, false, true, true); }},
-        {"mesh arguments", [&] { mesh.Record(command(), in, 0, out, 0, {.index_limit = 10, .plain = true}); }},
+        {"mesh arguments", [&] { mesh.Record(command(), in, 0, out, 0, {.index_limit = 10, .plain = true}); }, g_mesh_shader_there},
         {"DCC clear", [&] { dcc.Record(command(), in, 0, 256, 1, 1, false); }, dcc.Available()},
         {"HTILE",
          [&] {
@@ -580,7 +580,9 @@ void CheckHitPrograms(VulkanHarness &vulkan) {
     }
     Require(name, "picture and buffer", numbers.size() == rounds && hits >= rounds, std::to_string(numbers.size()) + " pictures, " + std::to_string(hits) + " hits");
     std::printf("[gpu]     %-32s %u pictures and buffers one after the other, %zu handles of views, %u hits\n", name, rounds, views.size(), hits);
-    Require(name, "picture and buffer", views.size() < rounds, "the driver has not used a handle again: this test shows nothing");
+    if (views.size() == rounds) { // (The validation layer gives out names of its own, for one.)
+      std::printf("[gpu]     %-32s this driver has not used a handle again, so that part shows nothing here\n", name);
+    }
   }
   EndTestContext(graphics);
 }

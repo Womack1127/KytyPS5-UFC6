@@ -1354,6 +1354,7 @@ bool g_hardware_buffer_bounds_requested = false;
 bool g_amd_host_requested = false;
 bool g_native_float16_requested = false;
 bool g_descriptor_buffer_requested = false; // As KYTY_DESCRIPTOR_BUFFER=1.
+bool g_mesh_shader_there = false; // The device has mesh shaders (asked for with descriptor buffers alone).
 
 // Payload calls (ReserveRecordedCall/CommitRecordedCall) run on the stream's consumer in order
 // with pushed work, with the routed buffer and their whole payload; other threads and buffers
@@ -19182,6 +19183,19 @@ private:
       device_extensions.push_back(VK_EXT_ROBUSTNESS_2_EXTENSION_NAME);
     }
     vk::PhysicalDeviceDescriptorBufferFeaturesEXT descriptor_buffer{};
+    vk::PhysicalDeviceMeshShaderFeaturesEXT mesh_shader{};
+    if (g_descriptor_buffer_requested && has_extension(VK_EXT_MESH_SHADER_EXTENSION_NAME)) {
+      vk::PhysicalDeviceFeatures2 features2{};
+      features2.pNext = &mesh_shader;
+      m_physical_device.getFeatures2(&features2);
+      if (g_mesh_shader_there = mesh_shader.meshShader == true; g_mesh_shader_there) {
+        mesh_shader = vk::PhysicalDeviceMeshShaderFeaturesEXT{};
+        mesh_shader.meshShader = true;
+        mesh_shader.pNext = const_cast<void *>(device_info.pNext);
+        device_info.pNext = &mesh_shader;
+        device_extensions.push_back(VK_EXT_MESH_SHADER_EXTENSION_NAME);
+      }
+    }
     if (g_descriptor_buffer_requested) {
       vk::PhysicalDeviceFeatures2 features2{};
       features2.pNext = &descriptor_buffer;
