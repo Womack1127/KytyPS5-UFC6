@@ -3816,10 +3816,8 @@ bool RenderExecutor::DrawTemplateLookup(CommandBuffer& buffer, const DrawCallInf
 		return fail_existing(TemplateCounts::PipelineInvalid, true);
 	}
 
-	// A draw without a color target (a shadow map, a depth pass) goes the normal way. A live hit does not fill
-	// state.depth_info, and PrepareDrawRenderState left such a draw out when it had no pixel shader either. (No template is
-	// made of one, see DrawTemplateRecord, so nothing comes here.)
-	if (payload.color_count == 0) [[unlikely]] {
+	// A draw into no target at all goes the normal way. (No template is made of one, see DrawTemplateRecord.)
+	if (payload.color_count == 0 && payload.has_depth == 0) [[unlikely]] {
 		return fail_existing(TemplateCounts::Unsupported, false);
 	}
 
@@ -4105,8 +4103,9 @@ void RenderExecutor::DrawTemplateRecord(CommandBuffer& buffer, const DrawRenderS
                                         std::span<PreparedBindings* const> stages,
                                         PipelineCache::Pipeline* pipeline,
                                         const DrawTemplateDynamicState& dyn_state) {
-	// (No color target: such a draw always goes the normal way, see DrawTemplateLookup.)
-	if (!m_draw_template_active.eligible || m_draw_template_active.hit || state.color_count == 0 || pipeline == nullptr ||
+	// (No target at all: such a draw always goes the normal way, see DrawTemplateLookup.)
+	if (!m_draw_template_active.eligible || m_draw_template_active.hit ||
+	    (state.color_count == 0 && !state.depth_info.image_id) || pipeline == nullptr ||
 	    pipeline->optimize_pending || pipeline->uses_bindless || feedback_aspects ||
 	    stages.size() > DrawTemplateMaxStages || !dyn_state.valid) {
 		return;
@@ -4526,10 +4525,7 @@ bool RenderExecutor::PrepareDrawRenderState(CommandBuffer& buffer, const DrawCal
 	                                             mrt_mask, topology, primitive_restart, state);
 	if (template_hit && !VerifyDrawTemplateEnabled()) {
 		(void)g_draw_phases.Mark(DrawPhaseTimer::Targets, GtWhere::Buffers); // (Next: ExecuteDrawTemplateHit.)
-		if (state.color_count == 0 && !state.depth_info.image_id && !state.ps_active) {
-			return false;
-		}
-		return true;
+		return true; // (An entry has a target, so there is something to draw. A live hit does not fill state.depth_info.)
 	}
 	if (template_hit && VerifyDrawTemplateEnabled()) [[unlikely]] {
 		// Verifier mode: undo template bindings and let normal target resolution run.

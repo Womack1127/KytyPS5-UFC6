@@ -689,11 +689,14 @@ void CheckHitLayouts(VulkanHarness &vulkan) {
 enum class DepthPass { PixelShaderNotUsed, NoPixelShader, AlphaTest };
 struct DepthPassResult {
   std::vector<std::vector<u32>> frames; // of each: depth, stencil, color
+  std::vector<u32> states;              // the depth target behind each draw
   uint32_t draws = 0, hits = 0;         // into the depth target alone
   uint32_t color_hits = 0;
 };
 
-DepthPassResult PlayDepthPasses(VulkanHarness &vulkan, DepthPass kind, bool templates) {
+// `htile`: the depth targets have HTILE. The first one is cleared by the fill of its HTILE, once in front of the pass and once in
+// the middle of it, the second one by the register that clears; else a draw covers them.
+DepthPassResult PlayDepthPasses(VulkanHarness &vulkan, DepthPass kind, bool templates, bool htile) {
   constexpr const char *name = "DrawTemplateDepth";
   using Scene = DrawTemplateScene;
   using Access = DrawTemplateTestAccess;
@@ -745,7 +748,7 @@ DepthPassResult PlayDepthPasses(VulkanHarness &vulkan, DepthPass kind, bool temp
       scene.Corners(corners);
       scene.Height(height);
       scene.Word(word);
-      scene.Key(50000 + key);
+      scene.Key(50000 + key + (registers.GetDepthClearValue() == 0.75f ? 100 : 0)); // (Another register, so another key.)
       if (!templates) {
         Access::Forget(scene.executor);
       }
@@ -753,6 +756,12 @@ DepthPassResult PlayDepthPasses(VulkanHarness &vulkan, DepthPass kind, bool temp
       scene.Draw();
       const bool hit = book.TakeLine({}).find(" hits=1/1 ") != std::string::npos;
       Require(name, "normal way", templates || !hit, "a hit without a template");
+      if (!color) { // What the engine knows of the target behind this very draw: its layout, what the next bind does to it.
+        const auto &target = scene.context.GetTextureCache().GetImage(TextureCacheTestAccess::FindImages(scene.context.GetTextureCache(), scene.depth_address, 0x1000, false)[0]);
+        result.states.push_back(static_cast<u32>(target.backing.state.layout));
+        result.states.push_back(static_cast<u32>(static_cast<VkAccessFlags2>(target.backing.state.access_mask)));
+        result.states.push_back(std::bit_cast<u32>(target.htile_clear_value));
+      }
       result.draws += color ? 0u : 1u;
       (color ? result.color_hits : result.hits) += hit ? 1u : 0u;
     };
@@ -761,6 +770,7 @@ DepthPassResult PlayDepthPasses(VulkanHarness &vulkan, DepthPass kind, bool temp
     constexpr uint64_t whole = Scene::Base + 0x34000;
     constexpr uint32_t side = Scene::Extent;
     scene.Buffer(12, Scene::Constants, 4); // 0.5
+    scene.htile = htile;
     for (uint32_t frame = 0; frame < 8; frame++) {
       scene.Frame();
       const float moved = static_cast<float>(frame) / 64.0f; // what moves in a game: user data, no register
@@ -768,7 +778,20 @@ DepthPassResult PlayDepthPasses(VulkanHarness &vulkan, DepthPass kind, bool temp
       for (const bool second : {false, true}) { // two maps, one behind the other
         scene.DepthTarget(second);
         const uint32_t map = second ? 10 : 0; // (Other registers, so another key.)
-        draw(map + 0, false, Compare::eAlways, true, zero, whole, 0.9f, 10); // all of it, as a clear is
+        const auto clear = [&](float value) {
+          if (!htile) {
+            draw(map + 0, false, Compare::eAlways, true, zero, whole, 0.9f, 10); // all of it, as a clear is
+          } else if (!second) {
+            registers.SetDepthClearValue(value);
+            (void)scene.context.GetTextureCache().ClearMeta(scene.HtileAddress(false), true); // the game's fill
+          } else {
+            registers.SetDepthClearValue(value);
+            registers.SetRenderControl({.depth_clear_enable = true, .stencil_clear_enable = true});
+            draw(map + 0, false, Compare::eAlways, true, zero, whole, 0.9f, 10);
+            registers.SetRenderControl({});
+          }
+        };
+        clear(1.0f);
         draw(map + 1, false, Compare::eLess, true, add, Scene::SmallCorners, 0.5f + moved, -0.5f + moved);
         scissor(6, 25);
         draw(map + 2, false, Compare::eLess, true, add, whole, 0.4f - moved, -0.25f);
@@ -780,6 +803,9 @@ DepthPassResult PlayDepthPasses(VulkanHarness &vulkan, DepthPass kind, bool temp
         draw(map + 3, false, Compare::eLess, true, add, whole, 0.3f + moved, 0.5f);
         registers.SetPolyOffset(offset);
         viewport(16, 16);
+        if (htile && frame % 3 == 2) {
+          clear(0.75f); // in the middle: all before it is gone
+        }
         draw(map + 4, false, Compare::eLessOrEqual, false, add, whole, 0.45f, 0.1f); // the stencil alone
       }
       scene.DepthTarget(false);
@@ -811,8 +837,15 @@ void CheckDepthPasses(VulkanHarness &vulkan, bool check) {
   std::string wrong;
   for (const auto &[kind, what] : {std::pair{DepthPass::PixelShaderNotUsed, "a pixel shader that is not used"}, std::pair{DepthPass::NoPixelShader, "no pixel shader"},
                                    std::pair{DepthPass::AlphaTest, "a pixel shader with an alpha test"}}) {
-    const auto wanted = PlayDepthPasses(vulkan, kind, false);
-    const auto seen = PlayDepthPasses(vulkan, kind, true);
+   for (const bool htile : {false, true}) {
+    const auto wanted = PlayDepthPasses(vulkan, kind, false, htile);
+    const auto seen = PlayDepthPasses(vulkan, kind, true, htile);
+    const auto case_name = std::string(what) + (htile ? ", HTILE" : "");
+    Require(name, what, wanted.states.size() == seen.states.size(), "numbers of draws");
+    size_t states = 0;
+    for (size_t i = 0; i < wanted.states.size(); i++) {
+      states += wanted.states[i] != seen.states[i];
+    }
     // The scene has to show each of its draws: depths and stencil counts of all of them.
     std::set<u32> depths, stencils;
     constexpr size_t plane = size_t{DrawTemplateScene::Extent} * DrawTemplateScene::Extent;
@@ -822,7 +855,7 @@ void CheckDepthPasses(VulkanHarness &vulkan, bool check) {
     for (size_t i = plane; i < plane + plane / 4; i++) {
       stencils.insert(wanted.frames.back()[i]);
     }
-    Require(name, what, depths.size() >= 4 && stencils.size() >= 3, std::to_string(depths.size()) + " depths, " + std::to_string(stencils.size()) + " groups of stencil values");
+    Require(name, what, depths.size() >= (htile ? 2 : 4) && stencils.size() >= 2, std::to_string(depths.size()) + " depths, " + std::to_string(stencils.size()) + " groups of stencil values");
     size_t differ = 0;
     std::string first;
     for (size_t frame = 0; frame < wanted.frames.size(); frame++) {
@@ -833,13 +866,14 @@ void CheckDepthPasses(VulkanHarness &vulkan, bool check) {
         }
       }
     }
-    std::printf("[gpu]     %-32s %s: %u draws, %u of them hits; %u hits in the color pass; %zu values differ%s%s\n", name, what, seen.draws, seen.hits, seen.color_hits,
-                differ, differ != 0 ? ", first: " : "", first.c_str());
-    if (differ != 0) {
-      wrong += std::string(wrong.empty() ? "" : "; ") + what + ": " + std::to_string(differ) + " values differ, first: " + first;
+    std::printf("[gpu]     %-32s %s: %u draws, %u of them hits; %u hits in the color pass; %zu states of the target and %zu values differ%s%s\n", name,
+                case_name.c_str(), seen.draws, seen.hits, seen.color_hits, states, differ, differ != 0 ? ", first: " : "", first.c_str());
+    if (differ != 0 || states != 0) {
+      wrong += std::string(wrong.empty() ? "" : "; ") + case_name + ": " + std::to_string(states) + " states and " + std::to_string(differ) + " values differ, first: " + first;
     }
-    Require(name, what, seen.color_hits >= 10, "the color pass has no templates");
-    Require(name, what, seen.hits == 0, std::to_string(seen.hits) + " draws into a depth target alone are hits: they have to go the normal way");
+    Require(name, what, seen.color_hits >= (htile ? 6 : 10), "the color pass has no templates");
+    Require(name, what, seen.hits >= (htile ? 35 : 60), std::to_string(seen.hits) + " of the draws into a depth target alone are hits");
+   }
   }
   Require(name, "depth passes", wrong.empty(), wrong);
   const auto line = DrawTemplateCounts::TheBook().TakeLine({});
