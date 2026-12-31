@@ -19,8 +19,8 @@
 
 // With KYTY_GT_WHERE: what is a frame made of? Once in each 30 seconds of gtWhere.cpp the engine writes down every draw and every compute
 // step of one whole frame, and the thread that prints makes up to four lines of them, last in its block. KYTY_GT_FRAME=0: never. A frame
-// begins behind one flip and ends with the next. It is one from the second half of the 30 seconds, and one that follows a frame with at least
-// 9 of 10 of the usual draws (after 25 seconds without such a frame: any). ufc6/lab/tools/framewhat.py makes a table of the lines.
+// begins behind one flip and ends with the next. It is one from the second half of the 30 seconds, and one that has at least 9 of 10
+// of the usual draws itself (after 25 seconds without such a frame: any). Usual is the mean of the first half: where heavy and light frames take turns, it is a heavy one. ufc6/lab/tools/framewhat.py makes a table of the lines.
 //
 // All four together are kept to about 1,200 letters: the launcher sends them with its report, which has little room. Shaders have the first 7 of the 16
 // digits of their number: enough to tell them apart, and the report's check for private things takes longer ones for text now and then.
@@ -164,9 +164,13 @@ struct Frame {
 };
 
 // Whose turn it is. The thread that prints asks for a frame, the graphics thread takes the next one that will do, the other reads it.
+// How many draws a frame has is only known at its end. So one is begun behind a frame that would have done, and one that ends too light is dropped and the
+// next one written down instead, at most `Tries` in a row: behind them it waits for a frame that would do again.
 class Census {
 public:
-	// ---- The thread that prints. `least`: draws that the frame in front has to have had. False: a frame is still on its way, or not read yet.
+	static constexpr uint32_t Tries = 8;
+
+	// ---- The thread that prints. `least`: draws that the frame has to have. False: a frame is still on its way, or not read yet.
 	bool Want(uint64_t least) {
 		if (m_state.load(std::memory_order_acquire) != Idle) {
 			return false;
@@ -203,8 +207,17 @@ public:
         const auto state = m_state.load(std::memory_order_acquire);
         if (state == Taking) {
             g_taking.store(false, std::memory_order_relaxed);
-            m_frame.all_draws = draws - m_from;
-            m_frame.all_steps = steps - m_from_steps;
+            m_frame.all_draws = draws - std::exchange(m_from, draws);
+            m_frame.all_steps = steps - std::exchange(m_from_steps, steps);
+            if (m_frame.all_draws < m_least.load(std::memory_order_relaxed) && !m_any.load(std::memory_order_relaxed)) {
+                if (++m_dropped % Tries == 0) {
+                    m_state.store(Wanted, std::memory_order_release);
+                } else {
+                    m_frame.Clear();
+                    g_taking.store(true, std::memory_order_relaxed);
+                }
+                return;
+            }
             m_state.store(Taken, std::memory_order_release);
         } else if (state == Wanted) {
             const auto asked = m_asked.load(std::memory_order_relaxed);
@@ -217,6 +230,7 @@ public:
             auto wanted = Wanted;
             if (m_state.compare_exchange_strong(wanted, Taking, std::memory_order_acq_rel)) {
                 m_frame.Clear();
+                m_dropped = 0;
                 g_taking.store(true, std::memory_order_relaxed);
             }
         }
@@ -236,8 +250,8 @@ private:
 	std::atomic<bool>     m_any {false};
 	std::atomic<uint64_t> m_least {0};
 	std::atomic<uint32_t> m_asked {0}; // How often Want did.
-	// The graphics thread's: the last question that it knows, and the counters at the last flip.
-	uint32_t m_seen = 0;
+	// The graphics thread's: the last question that it knows, how many frames in a row were too light, and the counters at the last flip.
+	uint32_t m_seen = 0, m_dropped = 0;
 	uint64_t m_from = 0, m_from_steps = 0;
 	// Whose turn it is: the graphics thread's while Wanted and Taking, else the other's.
 	Frame m_frame;

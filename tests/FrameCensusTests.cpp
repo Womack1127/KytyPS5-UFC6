@@ -224,9 +224,12 @@ void TestWhen() {
 	census.Now().Add({.vertex = 7}, {}, {});
 	census.Cancel();
 	Check(Taking() && !take(), "a frame that has begun is finished");
-	census.Flip(7800, 45);
+	census.Flip(7698, 40);
+	Check(Taking() && !take() && census.Now().list.Empty(), "one that ends too light is dropped, and the next one taken");
+	census.Now().Add({.vertex = 8}, {}, {});
+	census.Flip(8699, 55);
 	Check(!Taking() && census.Busy() && !census.Want(1), "finished, and not read yet");
-	census.Flip(8800, 50);
+	census.Flip(9800, 60);
 	Check(!Taking(), "one frame, not two");
 	Check(census.Take([&](const Frame& frame) {
 		Same(frame.list.Draws().size(), 1, "its draws");
@@ -246,6 +249,63 @@ void TestWhen() {
 	Same(census.Now().list.Draws().size(), 0, "nothing of the last frame is left");
 	census.Reset();
 	Check(!Taking() && !census.Busy(), "the end");
+}
+
+// Which: frames of so many draws, over and over, 60 a second; asked in the middle of 30 seconds for 9 of 10 of the mean until then, any from 25 seconds on, as
+// gtWhere.cpp does it. The frames' draws that were taken, from 50 such times: the fewest and the most, and the most frames that were written down for one.
+struct Which {
+	uint64_t least = UINT64_MAX, most = 0, written = 0;
+};
+Which PlayFrames(const std::vector<uint64_t>& first, const std::vector<uint64_t>& then) {
+	constexpr uint32_t All = 1800;
+	Which              which;
+	for (uint32_t start = 0; start < 50; start++) {
+		Census     census;
+		uint64_t   total = 0, written = 0;
+		const auto draws = [&](uint32_t i) { return i < All / 2 + start ? first[i % first.size()] : then[i % then.size()]; };
+		bool       taken = false;
+		for (uint32_t i = 0; i < All + 10 && !taken; i++) {
+			if (i == All / 2 + start) {
+				Check(census.Want(total / i - total / i / 10), "asked");
+			}
+			if (i >= All / 6 * 5) {
+				census.TakeAny();
+			}
+			if (census.Busy()) {
+				census.Flip(total, i);
+			}
+			taken = census.Take([&](const Frame& frame) {
+				Same(frame.list.Draws().size(), frame.all_draws, "all draws of the frame, and none of one that was dropped");
+				Same(frame.all_steps, 1, "its steps");
+				which.least = std::min(which.least, frame.all_draws);
+				which.most  = std::max(which.most, frame.all_draws);
+			});
+			if (Taking()) {
+				written++;
+				for (uint64_t d = 0; d < draws(i); d++) {
+					census.Now().Add(Draw {.vertex = i}, {}, {});
+				}
+			}
+			total += draws(i);
+		}
+		Check(taken && !Taking(), "no frame at all");
+		which.written = std::max(which.written, written);
+		census.Reset();
+	}
+	return which;
+}
+void TestWhich() {
+	const auto is = [](const std::vector<uint64_t>& first, const std::vector<uint64_t>& then, uint64_t least, uint64_t most, uint64_t written, const char* text) {
+		const auto got = PlayFrames(first, then);
+		Check(got.least == least && got.most == most && got.written <= written,
+		      std::string(text) + ": " + std::to_string(got.least) + " to " + std::to_string(got.most) + ", " + std::to_string(got.written) + " written down for one");
+	};
+	is({140}, {140}, 140, 140, 1, "always the same");
+	is({160, 120}, {160, 120}, 160, 160, 2, "shadow maps in every second frame");
+	is({180, 120, 120}, {180, 120, 120}, 180, 180, 3, "in every third");
+	is({140, 0}, {140, 0}, 140, 140, 2, "an empty flip for each frame");
+	is({140}, {30}, 30, 30, 9, "a menu behind the fight: any frame in the end, and few of them written down");
+	is({30}, {140}, 140, 140, 1, "a fight behind the menu");
 }
 
 // What a worker keeps back: as DrawForker uses it.
@@ -385,6 +445,7 @@ int main(int argc, char** argv) {
 	TestLines();
 	TestTooMany();
 	TestWhen();
+	TestWhich();
 	TestWorker();
 	TestThreads();
 	Cost();

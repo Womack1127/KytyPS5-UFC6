@@ -1687,7 +1687,7 @@ void TestFrames(Lines&& lines) {
 		uint32_t   taken = 0;
 		for (uint32_t frame = 0; frame % 16u != 0 || have() < goal; frame++) {
 			Check(frame < 60'000, "the lines do not come");
-			const uint32_t draws = frame % 4u == 1 ? 10 : 100;
+			const uint32_t draws = frame % 4u == 1 ? 100 : 10; // (33 on average: three of four frames are too light to be taken.)
 			for (uint32_t i = 0; i < draws; i++) {
 				Common::DebugCounters::Add(Counter::Draws);
 				if (FrameCensus::Taking()) {
@@ -1713,7 +1713,7 @@ void TestFrames(Lines&& lines) {
 	const auto before = lines().size();
 	GtWhere::g_line_every_ns = 300'000'000;
 	GtWhere::Attach();
-	const auto taken = play("gt-frame: ", 3); // (On a busy computer the looking thread can miss a time.)
+	const auto taken = play("gt-frame: ", 8); // (On a busy computer the looking thread can miss a time.)
 	GtWhere::Detach();
 	Check(!FrameCensus::Taking() && !FrameCensus::g_census.Busy(), "a frame is still taken behind the end");
 	std::fflush(stdout);
@@ -1742,7 +1742,7 @@ void TestFrames(Lines&& lines) {
 		}
 	}
 	// (A frame can be under way when the lines are written, or when all ends.)
-	Check(timed >= 3 && windows >= 3 && frames >= 3 && taken >= frames && taken <= frames + 1u, "frames taken, and lines about them", taken, frames);
+	Check(timed >= 3 && windows >= 8 && frames >= 8 && taken >= frames && taken <= 5u * (windows + 1u), "frames taken, and lines about them", taken, frames);
 #ifdef _WIN32
 	_putenv_s("KYTY_GT_FRAME", "0");
 #else
