@@ -98,6 +98,7 @@ enum {
     LO_SHADER_PRE,
     LO_X20,
     LO_BASEUP,   /* Graphics tab: DLSS or FSR without PS5 Pro mode */
+    LO_PLAYER1,  /* Controls tab: with two players, 0 = controller, 1 = keyboard */
     NLOPTS
 };
 

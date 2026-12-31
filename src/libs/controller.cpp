@@ -254,6 +254,15 @@ static GameController* ForDevice(int id) {
 	           : g_controller;
 }
 
+// KYTY_PLAYER1_KEYBOARD=1, two players: player 1 plays with the keyboard alone, and the first gamepad is player 2's.
+static bool Player1OnKeyboard() {
+	static const bool wanted = [] {
+		const char* text = KYTY_GETENV("KYTY_PLAYER1_KEYBOARD");
+		return text != nullptr && text[0] != '\0' && std::strcmp(text, "0") != 0;
+	}();
+	return wanted;
+}
+
 // KYTY_PAD_PLAYERS=1 (the launcher sets it in test versions), two players: every 30 seconds a "pad-player 1:" and a
 // "pad-player 2:" line (ReportPlayers). Nothing is counted without both.
 static bool PlayersWatched() {
@@ -911,8 +920,10 @@ void Initialize() {
 	if (Config::TwoPlayers()) {
 		// Player 2's port reports no controller until a second gamepad connects.
 		g_controller2 = new GameController(1);
-		std::printf("pad: two players on: user %d is player 1 (keyboard and first gamepad), "
-		            "user %d is player 2 (second gamepad)\n",
+		std::printf(Player1OnKeyboard() ? "pad: two players on: user %d is player 1 (keyboard), "
+		                                  "user %d is player 2 (first gamepad)\n"
+		                                : "pad: two players on: user %d is player 1 (keyboard and first gamepad), "
+		                                  "user %d is player 2 (second gamepad)\n",
 		            Config::GetPlayerUserId(0), Config::GetPlayerUserId(1));
 		std::fflush(stdout);
 	}
@@ -1708,13 +1719,13 @@ PadIdentity Identify(int id) {
 }
 
 // The player without a gamepad who gets this one: whose it was, else whose looked like it, else player 1 before player 2.
-// -1: both have one.
+// -1: nobody needs one.
 int ChooseSeat(const PadIdentity& pad) {
 	int   best       = -1;
 	Alike best_alike = Alike::No;
 	for (int i = 0; i < 2; i++) {
 		const auto& seat = g_seats.seat[i];
-		if (seat.pad >= 0) {
+		if (seat.pad >= 0 || (i == 0 && Player1OnKeyboard())) {
 			continue;
 		}
 		if (const auto alike = seat.lost ? Compare(seat.last, pad) : Alike::No; best < 0 || alike > best_alike) {
@@ -1755,7 +1766,7 @@ void ConnectPlayers(int id) {
 	const int player   = ChooseSeat(identity);
 	if (player < 0) {
 		g_seats.waiting.push_back(id);
-		std::printf("pad: gamepad %d (%s) waits: both players have one\n", id, identity.name.empty() ? "?" : identity.name.c_str());
+		std::printf("pad: gamepad %d (%s) waits: nobody needs it\n", id, identity.name.empty() ? "?" : identity.name.c_str());
 		std::fflush(stdout);
 		return;
 	}

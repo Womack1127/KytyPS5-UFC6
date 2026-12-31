@@ -7,6 +7,7 @@
 //   players_tests one            one player: everything as it was before there were two
 //   players_tests any            KYTY_MENU_ANY_PAD=1
 //   players_tests untold         KYTY_PAD_LOST=0
+//   players_tests keyboard       KYTY_PLAYER1_KEYBOARD=1
 #include <SDL3/SDL.h>
 #include <array>
 #include <atomic>
@@ -512,6 +513,28 @@ void TestThreads() {
 		reader.join();
 	}
 }
+
+// Player 1 has the keyboard to himself: every gamepad is player 2's or waits.
+void TestKeyboardPlayer() {
+	Game game(true);
+	Check(See(1).connected && !See(2).connected, "player 1 is there with his keyboard alone");
+	PlugIn(1, GUEST);
+	(void)Press(1, SDL_GAMEPAD_BUTTON_EAST);
+	Key(PAD_BUTTON_CROSS, true);
+	Check(See(1).buttons == PAD_BUTTON_CROSS && See(2).buttons == PAD_BUTTON_CIRCLE, "keyboard against controller");
+	MenuButtons(1);
+	Check(!Overlay::g_menu, "the guest opened the menu of a host at the keyboard");
+	PlugIn(2, HOST);
+	(void)Press(2, SDL_GAMEPAD_BUTTON_START);
+	Check(See(1).buttons == PAD_BUTTON_CROSS && (See(2).buttons & PAD_BUTTON_OPTIONS) == 0, "a waiting gamepad plays");
+	Unplug(1);
+	Check(NoteTitle() == "Player 2: controller disconnected: The next controller takes over: DualSense", "the note when the waiting one takes over");
+	Unplug(2);
+	Check(See(1).connected && See(1).count == 1 && !See(2).connected, "player 1 lost something that he never had");
+	Check(NoteTitle() == "Player 2: controller disconnected: Connect it again to go on.", "the note for player 2");
+	PlugIn(5, HOST);
+	Check(See(2).connected && See(1).count == 1, "player 2's gamepad did not come back to him");
+}
 } // namespace
 
 int main(int argc, char** argv) {
@@ -526,6 +549,13 @@ int main(int argc, char** argv) {
 	}
 	SetSwitch("KYTY_PAD_PLAYERS", what == "any" ? "0" : "1");
 	Config::Initialize();
+	if (what == "keyboard") {
+		SetSwitch("KYTY_PLAYER1_KEYBOARD", "1");
+		TestKeyboardPlayer();
+		Config::Shutdown();
+		std::printf("players_tests keyboard: fine\n");
+		return 0;
+	}
 	TestPress(two);
 	TestMenu(two, what == "any");
 	if (!two) {

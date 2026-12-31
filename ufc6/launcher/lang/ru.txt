@@ -457,7 +457,7 @@ en: Online mode (Parsectagon)
 to: Онлайн-режим (Parsectagon)
 
 # at: Settings > Game > Online mode (Parsectagon), help text
-en: Online lobbies and a menu in the game (F10). Also turns on Two players, for your guest's controller. Off keeps its menu and hotkeys out of the game.
+en: Online lobbies (F10). Turns on Two players, too, for your guest's controller. Off keeps the overlay's menu and hotkeys out of the game.
 to: Онлайн-лобби и меню в игре (F10). Включает и «Два игрока»: это нужно для геймпада гостя. Если выключить, меню и горячих клавиш Parsectagon в игре не будет.
 
 # at: Settings > Advanced, name of a setting
@@ -515,6 +515,23 @@ to: Масштабирование без режима PS5 Pro
 # at: Settings > Graphics > Upscaler without PS5 Pro mode, help text
 en: Only helps if your graphics card is the limit. No ray-traced shadows. In its one test, the game crashed.
 to: Помогает, только если FPS упирается в видеокарту. Без теней с трассировкой лучей. В тесте игра вылетела.
+
+# at: Settings > Controls, name of a setting
+en: Player 1 plays with
+to: Чем играет игрок 1
+
+# at: Settings > Controls > Player 1 plays with, help text
+en: Keyboard: the first controller is player 2, so one controller is enough.
+to: Клавиатура: первый геймпад управляет игроком 2, так что хватит одного геймпада.
+
+# at: Settings > Controls > Player 1 plays with, a choice (button; 2 share the row)
+# at: Controls page
+en: Controller
+to: Геймпад
+
+# at: Settings > Controls > Player 1 plays with, a choice (button; 2 share the row)
+en: Keyboard
+to: Клавиатура
 
 # at: Demo only
 en: Ready (kyty_emulator.exe)
@@ -853,6 +870,10 @@ en: NVIDIA frame generation already uses Reflex.
 to: Генерация кадров NVIDIA уже использует Reflex.
 
 # at: Settings, a row
+en: Only for two players. Turn on Two players above first.
+to: Только для двух игроков. Сначала включите «Два игрока» выше.
+
+# at: Settings, a row
 en: Your last start kept PS5 Pro mode: that copy of the game does not take this.
 to: При прошлом запуске режим PS5 Pro остался включен: эта копия игры не поддерживает такую настройку.
 
@@ -1154,10 +1175,6 @@ to: Нажмите...
 # at: Controls page
 en: Keyboard and mouse
 to: Клавиатура и мышь
-
-# at: Controls page
-en: Controller
-to: Геймпад
 
 # at: Controls page
 # note: Button

@@ -202,7 +202,7 @@ const LaunchOpt LOPTS[NLOPTS] = {   /*tr*/
       L"Show trophy unlock toast banners and play their sound.",
       NULL, LTAB_GAME, LK_TOGGLE, 0, 0, 0, 1, 1, 0, { 0 } },
     { "online", L"Online mode (Parsectagon)",
-      L"Online lobbies and a menu in the game (F10). Also turns on Two players, for your guest's controller. Off keeps its menu and hotkeys out of the game.",
+      L"Online lobbies (F10). Turns on Two players, too, for your guest's controller. Off keeps the overlay's menu and hotkeys out of the game.",
       NULL, LTAB_GAME, LK_TOGGLE, 0, 0, 0, 1, 1, 0, { 0 } },
 
     /* ---- Advanced ---- */
@@ -234,7 +234,11 @@ const LaunchOpt LOPTS[NLOPTS] = {   /*tr*/
     /* ---- Graphics, added later: new options go at the end ---- */
     { "baseup", L"Upscaler without PS5 Pro mode",
       L"Only helps if your graphics card is the limit. No ray-traced shadows. In its one test, the game crashed.",
-      NULL, LTAB_GRAPHICS, LK_TOGGLE, 0, 0, 0, 1, 1, 0, { 0 } }
+      NULL, LTAB_GRAPHICS, LK_TOGGLE, 0, 0, 0, 1, 1, 0, { 0 } },
+    /* ---- Controls, under Two players ---- */
+    { "player1", L"Player 1 plays with",
+      L"Keyboard: the first controller is player 2, so one controller is enough.",
+      NULL, LTAB_CONTROLS, LK_SEG, 0, 0, 0, 0, 0, 2, { L"Controller", L"Keyboard" } }
 };
 
 /* ---------------------------------------------------------------- registry & paths */
@@ -1838,6 +1842,7 @@ int LaunchStart(const int *v, const LaunchConfig *cfg, wchar_t *msg, int n)
     Env(L"KYTY_TRINITY_MODE", v[LO_PRO] && !LaunchBaseUpscale(v) ? L"1" : L"0");   /* a tester: KYTY_TRINITY_MODE=0 in launcher-env.txt does the same */
     Env(L"KYTY_OVERLAY_NAME", BRAND_OVERLAY);
     Env(L"KYTY_TWO_PLAYERS", LaunchTwoPlayers(v) ? L"1" : NULL);
+    Env(L"KYTY_PLAYER1_KEYBOARD", LaunchTwoPlayers(v) && v[LO_PLAYER1] ? L"1" : NULL);
     Env(L"KYTY_PARSECTAGON", v[LO_ONLINE] ? L"1" : NULL);   /* the overlay stays off in the engine without it */
     Env(L"KYTY_DLSS_DIR", v[LO_PRO] == 1 ? cfg->dlssDir : NULL);
     wchar_t fsrDir[MAX_PATH]; LaunchFsrDir(cfg, fsrDir, MAX_PATH);
@@ -4508,6 +4513,11 @@ static int TwoPlayersStarts(const wchar_t *root, const char *miniPatch)
         if (!PutText(envTxt, STARTS[i].file) || LaunchStart(v, &c, msg, 300)) return 9410;
         KytyEnv(env, 32768);
         if (!EnvIs(env, L"KYTY_TWO_PLAYERS", STARTS[i].want)) return 9411;
+        if (!EnvIs(env, L"KYTY_PLAYER1_KEYBOARD", NULL)) return 9418;
+        v[LO_PLAYER1] = 1; Env(L"KYTY_PLAYER1_KEYBOARD", L"1"); const int up = LaunchTwoPlayers(v);   /* only where there are two players */
+        if (LaunchStart(v, &c, msg, 300)) return 9410;
+        KytyEnv(env, 32768); v[LO_PLAYER1] = 0;
+        if (!EnvIs(env, L"KYTY_PLAYER1_KEYBOARD", up ? L"1" : NULL)) return 9418;
     }
     v[LO_TWO_PLAYERS] = v[LO_ONLINE] = 0;
     if (LaunchClickSwitch(v, LO_ONLINE) != -1 || v[LO_TWO_PLAYERS] != LTWO_OFF || !LaunchTwoPlayers(v)) return 9412;       /* Online on: two players, and nothing else is stored */

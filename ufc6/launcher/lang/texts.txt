@@ -358,7 +358,7 @@ at: Settings > Game, name of a setting
 en: Online mode (Parsectagon)
 
 at: Settings > Game > Online mode (Parsectagon), help text
-en: Online lobbies and a menu in the game (F10). Also turns on Two players, for your guest's controller. Off keeps its menu and hotkeys out of the game.
+en: Online lobbies (F10). Turns on Two players, too, for your guest's controller. Off keeps the overlay's menu and hotkeys out of the game.
 
 at: Settings > Advanced, name of a setting
 en: Performance overlay
@@ -401,6 +401,19 @@ en: Upscaler without PS5 Pro mode
 
 at: Settings > Graphics > Upscaler without PS5 Pro mode, help text
 en: Only helps if your graphics card is the limit. No ray-traced shadows. In its one test, the game crashed.
+
+at: Settings > Controls, name of a setting
+en: Player 1 plays with
+
+at: Settings > Controls > Player 1 plays with, help text
+en: Keyboard: the first controller is player 2, so one controller is enough.
+
+at: Settings > Controls > Player 1 plays with, a choice (button; 2 share the row)
+at: Controls page
+en: Controller
+
+at: Settings > Controls > Player 1 plays with, a choice (button; 2 share the row)
+en: Keyboard
 
 at: Demo only
 en: Ready (kyty_emulator.exe)
@@ -666,6 +679,9 @@ at: Settings, a row
 en: NVIDIA frame generation already uses Reflex.
 
 at: Settings, a row
+en: Only for two players. Turn on Two players above first.
+
+at: Settings, a row
 en: Your last start kept PS5 Pro mode: that copy of the game does not take this.
 
 at: Settings, a row
@@ -903,9 +919,6 @@ en: Press a key...
 
 at: Controls page
 en: Keyboard and mouse
-
-at: Controls page
-en: Controller
 
 at: Controls page
 note: Button

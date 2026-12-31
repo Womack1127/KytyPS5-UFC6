@@ -457,7 +457,7 @@ en: Online mode (Parsectagon)
 to: Çevrimiçi mod (Parsectagon)
 
 # at: Settings > Game > Online mode (Parsectagon), help text
-en: Online lobbies and a menu in the game (F10). Also turns on Two players, for your guest's controller. Off keeps its menu and hotkeys out of the game.
+en: Online lobbies (F10). Turns on Two players, too, for your guest's controller. Off keeps the overlay's menu and hotkeys out of the game.
 to: Çevrimiçi lobiler ve oyun içi menü (F10). Konuğunuzun oyun kolu için "İki oyuncu" ayarını da açar. Kapalıyken menüsü ve kısayol tuşları oyunda yer almaz.
 
 # at: Settings > Advanced, name of a setting
@@ -515,6 +515,23 @@ to: PS5 Pro modu olmadan ölçek yükseltme
 # at: Settings > Graphics > Upscaler without PS5 Pro mode, help text
 en: Only helps if your graphics card is the limit. No ray-traced shadows. In its one test, the game crashed.
 to: Yalnızca performansı ekran kartınız sınırlıyorsa işe yarar. Işın izlemeli gölgeler olmaz. Tek testinde oyun çöktü.
+
+# at: Settings > Controls, name of a setting
+en: Player 1 plays with
+to: 1. oyuncu neyle oynuyor
+
+# at: Settings > Controls > Player 1 plays with, help text
+en: Keyboard: the first controller is player 2, so one controller is enough.
+to: Klavye: ilk oyun kolu 2. oyuncudur, bu yüzden tek oyun kolu yeter.
+
+# at: Settings > Controls > Player 1 plays with, a choice (button; 2 share the row)
+# at: Controls page
+en: Controller
+to: Oyun kolu
+
+# at: Settings > Controls > Player 1 plays with, a choice (button; 2 share the row)
+en: Keyboard
+to: Klavye
 
 # at: Demo only
 en: Ready (kyty_emulator.exe)
@@ -853,6 +870,10 @@ en: NVIDIA frame generation already uses Reflex.
 to: NVIDIA kare oluşturma zaten Reflex kullanıyor.
 
 # at: Settings, a row
+en: Only for two players. Turn on Two players above first.
+to: Yalnızca iki oyuncu için. Önce yukarıdaki "İki oyuncu" ayarını açın.
+
+# at: Settings, a row
 en: Your last start kept PS5 Pro mode: that copy of the game does not take this.
 to: Son başlatmada PS5 Pro modu açık kaldı: oyunun o kopyası bu ayarı kabul etmiyor.
 
@@ -1154,10 +1175,6 @@ to: Bir tuşa basın...
 # at: Controls page
 en: Keyboard and mouse
 to: Klavye ve fare
-
-# at: Controls page
-en: Controller
-to: Oyun kolu
 
 # at: Controls page
 # note: Button

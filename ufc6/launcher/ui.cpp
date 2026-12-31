@@ -1091,6 +1091,7 @@ static void DrawSettingRow(int optIdx, int x, int &y, int w)
     if (optIdx == LO_FG && !g_lv[LO_PRO]) { locked = 1; lockNote = g_lv[LO_BASEUP] ? Tr(L"Choose DLSS or FSR above first.") : Tr(L"Turn on PS5 Pro above to use frame generation."); }
     if (optIdx == LO_LOWLAT && g_lv[LO_PRO] && g_lv[LO_FG] == 2) { locked = 1; lockNote = Tr(L"NVIDIA frame generation already uses Reflex."); }
     if (optIdx == LO_BASEUP && !g_lv[LO_PRO]) { locked = 1; lockNote = Tr(L"Choose DLSS or FSR above first."); }
+    if (optIdx == LO_PLAYER1 && !LaunchTwoPlayers(g_lv)) { locked = 1; lockNote = Tr(L"Only for two players. Turn on Two players above first."); }
     const wchar_t *note = Tr(o->note);
     if (optIdx == LO_BASEUP && g_lv[LO_BASEUP] && g_sess.upMode == LUP_KEPT)
         note = Tr(L"Your last start kept PS5 Pro mode: that copy of the game does not take this.");
@@ -3790,6 +3791,8 @@ static const char *TourPage(int i, int *over)
     case 49: g_page = PAGE_PLAY; g_s.game = G_NONE; g_sess.tryOff = 1; return "home-try-end-not-seen";
     case 50: g_page = PAGE_PLAY; g_s.game = G_NONE; g_sess.upMode = LUP_KEPT; g_sess.tryLook = 1; return "home-try-picture";
     case 51: g_page = PAGE_PLAY; g_s.game = G_NONE; g_sess.upMode = LUP_KEPT; g_sess.tryLook = 2; return "home-try-picture-wrong";
+    case 52: g_setTab = LTAB_CONTROLS; g_lv[LO_ONLINE] = 1; g_lv[LO_TWO_PLAYERS] = LTWO_OFF; g_lv[LO_PLAYER1] = 1; return "settings-controls-online";
+    case 53: g_setTab = LTAB_CONTROLS; g_lv[LO_ONLINE] = 1; g_lv[LO_TWO_PLAYERS] = LTWO_NEVER; return "settings-controls-online-one-player";
     }
     TourStart();
     return NULL;
