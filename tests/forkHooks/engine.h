@@ -272,6 +272,8 @@ struct CommandScheduler {
 	std::vector<Recorded>        stream;
 	std::atomic<uint32_t>        begun {0}; // Workers of the open fork that started.
 	uint32_t                     posted = 0;
+	uint64_t                     written = 0;        // The number of the last write, whoever recorded it,
+	std::array<uint64_t, 2>      written_at_fork {}; // and as it was when a lane was given its part.
 	CommandScheduler() {
 		for (auto& c: capture) {
 			c.begun = &begun;
@@ -288,6 +290,7 @@ struct CommandScheduler {
 			begun.store(0, std::memory_order_relaxed);
 		}
 		posted++;
+		written_at_fork[lane] = written;
 		fork[lane]    = cmd;
 		fork[lane].cx = &cx;
 		fork[lane].uc = &uc;
@@ -307,7 +310,8 @@ struct CommandScheduler {
 class RenderContext;
 struct RenderExecutor {
 	RenderContext* context = nullptr;
-	void           TakeStreamState(const RenderExecutor&) {}
+	uint64_t       pending = 0; // What follows the stream (the real one's list of pending shader writes), as the number of the last write.
+	void           TakeStreamState(const RenderExecutor& other) { pending = other.pending; }
 	void           SeedForkTargets(const RenderExecutor&) {}
 	void           AbortForkDraw() {}
 	void           BeginForkTemplates() {}

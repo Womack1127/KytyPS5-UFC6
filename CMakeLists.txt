@@ -835,6 +835,7 @@ target_include_directories(fork_hooks_tests BEFORE PRIVATE "${CMAKE_CURRENT_BINA
 	"${KYTY_TESTS_DIR}/forkHooks" "${KYTY_TESTS_DIR}/forkHooks/stubs" ${inc_headers})
 target_link_libraries(fork_hooks_tests Threads::Threads)
 add_custom_target(fork_hooks_more_tests DEPENDS fork_hooks_tests) # (The same program, other arguments: see add_test.)
+add_custom_target(fork_hooks_tail_off_tests DEPENDS fork_hooks_tests)
 # Runs the engine's barrier code around compute dispatches, cut out of its files on each build as above.
 set(chain_order_dir "${CMAKE_CURRENT_BINARY_DIR}/chain_order")
 add_custom_command(OUTPUT "${chain_order_dir}/dispatch_direct.inc"
@@ -1050,6 +1051,7 @@ if(BUILD_TESTING)
 	add_test(NAME last_work COMMAND $<TARGET_FILE:last_work_tests>)
 	add_test(NAME fork_hooks COMMAND $<TARGET_FILE:fork_hooks_tests>)
 	add_test(NAME fork_hooks_more COMMAND $<TARGET_FILE:fork_hooks_tests> 3 100 3)
+	add_test(NAME fork_hooks_tail_off COMMAND $<TARGET_FILE:fork_hooks_tests> 3 30 0 tail-off)
 	add_test(NAME chain_order COMMAND $<TARGET_FILE:chain_order_tests>)
 	add_test(NAME fork_tables COMMAND $<TARGET_FILE:fork_tables_tests>)
 	add_test(NAME fork_tables_off COMMAND $<TARGET_FILE:fork_tables_tests> off)

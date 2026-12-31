@@ -219,6 +219,7 @@ private:
 	Stats m_stats;
 
 	// "fork-runs:". GPU thread only; behind m_stats, so no line of it is one a worker writes.
+	const bool m_tail_fix; // KYTY_FORK_TAIL_FIX (on; 0: off), see EndLaneTail.
 	const bool m_count_runs;
 	uint64_t   m_tick_frame = 0; // g_game_frames at the last Tick,
 	uint64_t   m_runs_frame = 0; // and at the start of the interval.

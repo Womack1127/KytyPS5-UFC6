@@ -464,6 +464,11 @@ void TestLine() {
 		std::fprintf(stderr, "%s%s", line.c_str(), want.c_str());
 	}
 	Check(line == want, "the line's text");
+	// KYTY_FORK_TAIL_FIX: named in front of the end, and only when it is off.
+	Check(ForkRuns::Line(runs.Get(), {.seconds = 5.04, .frames = 2, .thrown = 0, .skips = skips, .tail_fix = true}, 24) == want, "the line with the repair");
+	Check(ForkRuns::Line(runs.Get(), {.seconds = 5.04, .frames = 2, .thrown = 0, .skips = skips, .tail_fix = false}, 24) ==
+	          want.substr(0, want.size() - 4) + "tail-fix=0 | end\n",
+	      "the line without the repair");
 	// The largest numbers fit.
 	ForkRuns::Counters big;
 	big.long_draws = big.long_missed = big.could_fork = big.kept = UINT64_MAX;

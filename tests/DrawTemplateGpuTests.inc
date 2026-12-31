@@ -12,6 +12,8 @@
 // that the template's key does not see. The next hit has to be counted in verify-diff= under the right name, by the check
 // that is meant, and the draw behind it, with everything as before, must not. Included by ShaderRecompilerComputeTests.cpp
 // behind CardMemoryGpuTests.inc, whose LogCapture it uses.
+#include "graphics/guest_gpu/command_processor/commandProcessor.h"
+#include "graphics/guest_gpu/command_processor/drawForker.h"
 #include "graphics/host_gpu/renderer/drawTemplateCounts.h"
 #include "graphics/host_gpu/renderer/forkJoin.h"
 #include "graphics/host_gpu/renderer/lastWork.h"
@@ -56,6 +58,12 @@ struct DrawTemplateTestAccess {
   static void BeginLane(RenderExecutor &lane, const RenderExecutor &own) {
     lane.TakeStreamState(own);
     lane.SeedForkTargets(own);
+  }
+  // How many pending writes hold that address.
+  static size_t Pending(const RenderExecutor &executor, uint64_t address) {
+    return static_cast<size_t>(std::ranges::count_if(executor.m_pending_writes, [address](const auto &write) {
+      return write.begin <= address && address < write.end;
+    }));
   }
   static void EndLane(RenderExecutor &own, const RenderExecutor &lane) { own.TakeStreamState(lane); }
   static void Reclaim(DescriptorHeap &heap, uint64_t tick) { heap.ReclaimDescriptorBuffer(tick); }
@@ -996,6 +1004,107 @@ void CheckDrawTemplateHit(VulkanHarness &vulkan) {
   }
   graphics->DestroyAllocator();
   std::printf("[gpu]     %-32s ok\n", name);
+}
+
+// The engine's own DrawForker around the tail of a lane: the draw that a worker left writes memory, and a draw behind the tail reads
+// it in the same pass, as a buffer of its pixel shader or as corners. It has to find the barrier of the write in front of it.
+// (--fork-tail-only; with --fork-tail-off-only KYTY_FORK_TAIL_FIX=0, and the barrier is missing, as it was.)
+void CheckForkTail(VulkanHarness &vulkan, bool off) {
+  constexpr const char *name = "ForkTail";
+  using Scene = DrawTemplateScene;
+  using Access = DrawTemplateTestAccess;
+  auto graphics = std::make_unique<GraphicContext>();
+  vulkan.OwnContext(*graphics);
+  uint32_t barriers = 0, missing = 0;
+  {
+    DrawTemplateScene scene(*graphics, true);
+    CommandProcessor processor(scene.context, 0);
+    DrawForker forker(scene.context, 0);
+    auto &own = scene.executor;
+    auto &lane = scene.context.GetForkExecutor(0);
+    // The second corner of a triangle: the shader makes 3 of the 1, and it covers the whole target.
+    constexpr uint64_t Corners = Scene::Written + 0x1000, Corner = Corners + 16;
+    std::memcpy(reinterpret_cast<void *>(Corners), reinterpret_cast<const void *>(Scene::Base + 0x34000), 48);
+    *reinterpret_cast<float *>(Corner) = 1.0f;
+    const auto waits = [&] { return scene.scheduler.Current().HasPendingShaderWrites(); };
+    enum Who { Alone, Tail, TailWithoutReader };
+    for (uint32_t round = 0; round < 6; round++) {
+      for (const bool corners : {false, true}) {
+        for (const auto who : {Alone, Tail, TailWithoutReader}) {
+          const uint64_t address = corners ? Corner : Scene::Written;
+          const float value = corners ? 3.0f : static_cast<float>(10 + round);
+          scene.Frame();
+          scene.Corners(Scene::Base + 0x34000);
+          scene.Pixel(Scene::Second::None);
+          scene.Word(0.75f);
+          scene.Wrote(true);
+          scene.scheduler.EndRendering();
+          scene.Draw();
+          scene.Draw(); // opens the pass
+          Require(name, "pass", !waits() && scene.scheduler.Current().IsRendering(), "a write waits already");
+          const auto write = [&] {
+            scene.Pixel(Scene::Second::Writes);
+            scene.Buffer(16, address, 1);
+            scene.Word(value);
+            scene.Wrote(true);
+            scene.Draw();
+          };
+          if (who == Alone) {
+            write();
+          } else { // MaybeFork's hand-over, and the draw that the worker left, on its lane.
+            Access::BeginLane(lane, own);
+            forker.BeginLaneTail(processor);
+            Require(name, "lane", &scene.context.GetRenderExecutor() == &lane, "the tail does not run on the lane");
+            write();
+            Require(name, "lane", Access::Pending(lane, address) == 1, "the lane does not know what it wrote");
+            forker.EndLaneTail(processor);
+          }
+          Require(name, "own", &scene.context.GetRenderExecutor() == &own, "still on the lane");
+          Require(name, "write", waits() && scene.scheduler.Current().IsRendering(), "the write's barrier does not wait");
+          const bool known = Access::Pending(own, address) == 1;
+          Require(name, "list", known == (who == Alone || !off), known ? "the write is known" : "the write of the tail is lost");
+          // The next hand-over gives a worker what this thread knows.
+          auto &next = scene.context.GetForkExecutor(1);
+          Access::BeginLane(next, own);
+          Require(name, "next worker", (Access::Pending(next, address) == 1) == known, "a worker knows something else");
+          if (who == TailWithoutReader) {
+            scene.Pixel(Scene::Second::None);
+            scene.Wrote(true);
+            scene.Draw();
+            // (A template that stands ends the pass for any write that waits.)
+            Require(name, "no reader", waits() || KYTY_GETENV("KYTY_DRAW_TEMPLATE")[0] == '1', "a barrier for a draw that does not read");
+            continue;
+          }
+          scene.Pixel(corners ? Scene::Second::None : Scene::Second::Reads);
+          if (corners) {
+            scene.Corners(Corners);
+          } else {
+            scene.Buffer(16, address, 1);
+          }
+          scene.Word(0.75f);
+          scene.Wrote(true);
+          scene.Draw();
+          (waits() ? missing : barriers)++;
+          Require(name, "barrier", waits() == (off && who == Tail),
+                  std::string(waits() ? "no barrier" : "a barrier") + " between the write and the draw that reads it" +
+                      (corners ? " as corners" : " in its pixel shader") + (who == Tail ? ", behind a lane's tail" : ""));
+          if (!waits()) { // (Else the card may read too early.)
+            const auto targets = Access::Targets(own);
+            const auto pixels = vulkan.ReadCachedTexel(name, scene.context, targets[0], {}, {Scene::Extent, Scene::Extent, 1});
+            for (size_t i = 0; i < pixels.size(); i += 4) {
+              const float blue = corners ? 0.75f : 0.75f + value;
+              Require(name, "picture", std::bit_cast<float>(pixels[i + 2]) == blue,
+                      "pixel " + std::to_string(i / 4) + ": " + std::to_string(std::bit_cast<float>(pixels[i + 2])) + " in place of " + std::to_string(blue));
+            }
+          }
+        }
+      }
+    }
+  }
+  while (CardMemory::GiveBackKept(graphics->allocator, {GiveBack::Most, 0}, UINT64_MAX).entries != 0) {
+  }
+  graphics->DestroyAllocator();
+  std::printf("[gpu]     %-32s ok (%u barriers, %u missing)\n", off ? "ForkTailOff" : name, barriers, missing);
 }
 
 // Multi-thread rendering (KYTY_FORK_DRAWS=3) as DrawForker does it, around the engine's own draws: Thread_Gpu draws with its
