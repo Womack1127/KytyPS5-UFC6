@@ -367,7 +367,13 @@ static int TryPick(const wchar_t *envFile, int crashRun, int mt)
     return TryNext(&t);
 }
 /* All five are set or taken away: this process keeps what the game before had. launcher-env.txt comes after this. */
-static void TryEnv(int arm) { for (int i = 0; i < NTRYENV; i++) Env(TRY_ENV[i], arm < NTRIES && TRIES[arm].sets >> i & 1 ? L"1" : NULL); }
+static void TryEnv(int arm)
+{
+    for (int i = 0; i < NTRYENV; i++) Env(TRY_ENV[i], arm < NTRIES && TRIES[arm].sets >> i & 1 ? L"1" : NULL);
+    /* When the graphics device is lost in such a game, the log has the address and what was done there ("device-fault-address: "). The engine only asks the driver
+       after the loss. (Set or taken away for every game before this, see EXTRA_LOG.) */
+    if (arm == TRY_CHECK || arm == TRY_DRAW) Env(L"KYTY_DEBUG_DEVICE_FAULT_LITE", L"1");
+}
 static void (*g_tryDisk)(void);                                          /* the self-test looks here at what is stored at this moment */
 static void TryToDisk(void)
 {

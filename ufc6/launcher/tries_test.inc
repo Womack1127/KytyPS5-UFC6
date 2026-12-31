@@ -110,6 +110,7 @@ static int TtRun(const char *what)
             LaunchGetLastSession(&g_tt.s); LaunchTryEnded(&g_tt.s); arm = pick;
         } else arm = TtGame(log, w == 'c' ? 0xC0000005u : w == 't' ? 1 : strchr("ugX", w) ? STILL_ACTIVE : 0, w == 'W' ? 600 : w == 'S' ? 119 : 180);
         if (w == 'P') { LaunchTryLooked(&g_tt.s, 1); LaunchTryLooked(&g_tt.s, 1); TrySummary(&g_tt.s, g_tt.first); }
+        if (w != 'X' && arm >= 0 && !EnvIs(g_tt.env, L"KYTY_DEBUG_DEVICE_FAULT_LITE", arm == TRY_CHECK || arm == TRY_DRAW ? L"1" : NULL)) return 0;
         if (arm < 0 || "bdcw-m"[arm] != what[i + 1]) { if (g_tt.dump) printf("%s\n  game %d (%c%c): arm %d\n", what, i / 3, w, what[i + 1], arm); return 0; }
         if (!what[i + 2]) break;
     }
@@ -433,6 +434,16 @@ static int TtReports(const wchar_t *run)
     lstrcpynW(j->tries, L"try=check | try-n=1 | try-mt=0 | try-locked=desc:absent", 160);
     ZeroMemory(&r, sizeof r); AutoFill(&r, j, &log); AutoSweep(&r, &none, 1); AutoBody(&r, &AUTO_MADE, &body);
     if (AutoLeaks(&body, &AUTO_MADE, &none)) bad = 9278;
+    {   /* a lost graphics device: what the driver says of it is in the log's end */
+        static const char LOST[] = "gpu-last: newest: cs=db39121662e3ed4a x20\ndevice-fault-gds: [0x0]=0x59\ndevice-fault: result=0 addresses=2 vendors=1 description=x\n"
+            "device-fault-address: type=ReadInvalid address=0x0000000512340000 precision=0x1000\ndevice-fault-address: type=InstructionPointerFault address=0x00000002000be7a0 precision=0x20\n--- Error ---\nNot implemented (result != vk::Result::eSuccess) in masterSemaphore.cpp:422\n";
+        static const char *const TYPES[] = { "None", "ReadInvalid", "WriteInvalid", "ExecuteInvalid", "InstructionPointerUnknown", "InstructionPointerInvalid", "InstructionPointerFault" };
+        AutoReport q; Buf e = { 0 }; char end[2000]; BufAdd(&e, LOST, sizeof LOST - 1);
+        for (int i = 0; i < 7; i++) { sprintf(line, "device-fault-address: type=%s address=0x1234\n", TYPES[i]); BufAdd(&e, line, strlen(line)); }
+        LaunchLogEnding(LOST, end, sizeof end); if (!strstr(end, "device-fault-address: type=ReadInvalid address=0x0000000512340000 precision=0x1000\n") || !strstr(end, "device-fault: result=0")) bad = 9278;
+        ZeroMemory(&q, sizeof q); AutoFill(&q, j, &e); AutoSweep(&q, &none, 1);
+        if (!q.f[5].p || !strstr(q.f[5].p, "device-fault-address: type=ReadInvalid address=0x0000000512340000 precision=0x1000") || !strstr(q.f[5].p, "type=InstructionPointerFault address=0x00000002000be7a0 precision=0x20") || strchr(q.f[5].p, '<')) { bad = 9278; if (g_tt.dump) printf("%s", q.f[5].p); }
+        AutoFree(&q); free(e.p); }
     if (!r.f[3].p || !strstr(r.f[3].p, TT_OFF) || !strstr(r.f[3].p, TT_HEAPS)) bad = 9278;
     lstrcpynA(f0, r.f[0].p ? r.f[0].p : "", 600); if (!strstr(f0, " | try=check | try-n=1 | try-mt=0 | try-locked=desc:absent | skipped=0")) bad = 9277;
     AutoFree(&r); free(body.p); free(log.p); ZeroMemory(&body, sizeof body);

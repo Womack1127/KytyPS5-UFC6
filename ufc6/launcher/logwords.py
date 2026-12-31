@@ -24,7 +24,7 @@ VULKAN = '''ErrorDeviceLost ErrorOutOfDeviceMemory ErrorOutOfHostMemory ErrorIni
     eErrorDeviceLost eErrorOutOfDeviceMemory eErrorOutOfHostMemory eErrorInitializationFailed eErrorOutOfDateKHR eErrorSurfaceLostKHR eSuccess eTimeout
     Immediate Mailbox Fifo FifoRelaxed FifoLatestReady Graphics Compute Transfer SparseBinding Protected VideoDecodeKHR VideoEncodeKHR OpticalFlowNV
     TopOfPipe BottomOfPipe DrawIndirect VertexShader FragmentShader ComputeShader ColorAttachmentOutput EarlyFragmentTests LateFragmentTests AllCommands
-    Result vk
+    Result vk None ReadInvalid WriteInvalid ExecuteInvalid InstructionPointerUnknown InstructionPointerInvalid InstructionPointerFault
     A2B10G10R10UnormPack32 A2R10G10B10UnormPack32 B10G11R11UfloatPack32 E5B9G9R9UfloatPack32 B8G8R8A8Unorm B8G8R8A8Srgb Bc1RgbaSrgbBlock Bc1RgbaUnormBlock
     Bc2SrgbBlock Bc2UnormBlock Bc3SrgbBlock Bc3UnormBlock Bc4SnormBlock Bc4UnormBlock Bc5SnormBlock Bc5UnormBlock Bc6HSfloatBlock Bc6HUfloatBlock
     Bc7SrgbBlock Bc7UnormBlock D16Unorm D16UnormS8Uint D24UnormS8Uint D32Sfloat D32SfloatS8Uint S8Uint Undefined R4G4B4A4UnormPack16 R5G6B5UnormPack16
