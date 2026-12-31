@@ -101,6 +101,10 @@ class Neighbours(unittest.TestCase):
         import test_forkwhat
         import test_gtdecide
         fork, block = test_forkwhat.TWO, test_gtdecide.BLOCK.rstrip("\n") + "\n"
+        more = ("gt-thread-name: 482133 Sim\ngt-time: n=1620 fps=54.0 avg=18.5 p50=17.9 p95=24.1 p99=33.2 max=61.4 | fights=1 n=1620 fps=54.0 avg=18.5 p50=17.9 p95=24.1 p99=33.2 max=61.4\n"
+                "gt-threads: threads=143 cores=5.2/12 | gpu=89 game-482133=71 rest=63\n")
+        self.assertEqual(f.read(more + REAL + more), f.read(REAL))
+        self.assertEqual((forkwhat.read(fork + more + fork), gtdecide.read(block + more + block), gtwhere.read(block + more + block)), (forkwhat.read(fork + fork), gtdecide.read(block + block), gtwhere.read(block + block)))
         self.assertEqual(forkwhat.read(fork + REAL + fork), forkwhat.read(fork + fork))
         self.assertEqual(gtdecide.read(block + REAL + block), gtdecide.read(block + block))
         self.assertEqual(gtwhere.read(block + REAL + block), gtwhere.read(block + block))
