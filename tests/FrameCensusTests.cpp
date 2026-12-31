@@ -153,6 +153,17 @@ void TestLines() {
 	Same(Lines(frame, Crowd::IsCrowd), "gt-frame: draws=0/2 steps=1/3" + nothing + "gt-frame-steps: kinds=1 groups=2 | 5000000=1/0/2\n", "a frame with steps only");
 }
 
+// A light's map that is no square counts as kind depth: the second line has room to show it next to the picture's own depth pass.
+void TestDepthSizes() {
+	Frame frame;
+	frame.Room();
+	for (uint32_t i = 0; i < 10; i++) { // 4, 3, 2 and 1 draws.
+		const uint32_t size = i < 4 ? 0 : i < 7 ? 1 : i < 9 ? 2 : 3;
+		frame.Add({.vertex = 1, .depth = 1 + size, .indices = 3, .width = 4096u >> size, .height = 2048u >> size, .view_width = 4096u >> size, .view_height = 2048u >> size}, {}, {});
+	}
+	Same(Split(Lines(frame, Crowd::IsCrowd))[1], "gt-frame-passes: depth 4096x2048=1/1/4 2048x1024=1/1/3 1024x512=1/1/2 rest=1/1", "three sizes of kind depth");
+}
+
 // More sizes, shaders and steps than there are places, and the longest numbers there can be: the rest is counted, and no line is too long.
 void TestTooMany() {
 	Frame frame;
@@ -443,6 +454,7 @@ int main(int argc, char** argv) {
 	}
 	TestKinds();
 	TestLines();
+	TestDepthSizes();
 	TestTooMany();
 	TestWhen();
 	TestWhich();

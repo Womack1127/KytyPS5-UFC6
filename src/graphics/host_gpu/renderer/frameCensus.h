@@ -263,7 +263,7 @@ enum Kind : uint32_t { Shadow, Depth, Scene, Screen, Flat, Ui, None, Kinds };
 inline constexpr std::array<const char*, Kinds> KindNames {"shadow", "depth", "scene", "screen", "flat", "ui", "none"};
 // How many sizes of each kind have a place in the second line, and how many shaders in the others. (The launcher takes no line over 2,000 letters, MLINE in
 // launch.c; FrameCensusTests.cpp tries the longest numbers.)
-inline constexpr std::array<uint32_t, Kinds> KindSizes {5, 1, 3, 2, 1, 1, 0};
+inline constexpr std::array<uint32_t, Kinds> KindSizes {5, 3, 3, 2, 1, 1, 0};
 inline constexpr uint32_t                    TopShaders = 12, TopSteps = 14;
 
 // As the lines have it: 9999, 10k.
