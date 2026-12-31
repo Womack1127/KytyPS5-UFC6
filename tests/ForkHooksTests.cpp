@@ -191,6 +191,7 @@ bool             g_calm = true; // The GPU thread waits until the workers of a f
 uint32_t         g_gone = 0;    // Of these, so many never start (TestGains).
 std::mutex       g_game_lock;   // A lock another thread holds for long.
 GuestGpu         g_gpu;
+std::atomic<uint64_t> g_unknown_writes {0}; // Draws whose executor did not know the last write (DrawForker::EndLaneTail).
 uint64_t         g_gpu_draws = 0; // Draws the GPU thread itself did.
 bool             g_measure = false; // KYTY_GT_WHERE
 
@@ -229,6 +230,11 @@ void RenderExecutor::DrawIndex(uint64_t submit_id, CommandBuffer& buffer, const 
 	if (!g_calm && args.index_count % 17u == 0) {
 		std::this_thread::sleep_for(std::chrono::microseconds(worker ? args.index_count % 40u : args.index_count % 9u));
 	}
+	// Whoever draws has to know the shader writes in front of it that no barrier stands behind yet: else its own reading gets none.
+	auto& own = r.GetRenderExecutor();
+	if (g_fork_read_only && own.pending != (worker ? r.scheduler.written_at_fork[t_fork->index] : r.scheduler.written)) {
+		g_unknown_writes++;
+	}
 	const auto     address = reinterpret_cast<uint64_t>(args.index_addr);
 	// (In front of every place where a worker gives a draw up: the note is there then and the draw is not.)
 	LastWork::Add(LastWork::Draw, args.index_count, address);
@@ -245,6 +251,7 @@ void RenderExecutor::DrawIndex(uint64_t submit_id, CommandBuffer& buffer, const 
 		case Write:
 			ForkGuard(why);
 			r.shared.value[slot] += arg + 1u;
+			own.pending = ++r.scheduler.written;
 			break;
 		case WorkerCannot:
 			if (ForkBailHard("8-bit indices")) {
@@ -1321,6 +1328,43 @@ void TestMultiInstanced(uint32_t again = 20) {
 	Same(player.cp.m_forker->m_runs.Get().kept, 32, "kept");
 }
 
+// A run in which draws write. A worker leaves such a draw, and the GPU thread does it on that worker's lane (the lane's tail). Behind
+// the tail it draws with its own executor again, and hands out the rest: both have to know of the write.
+void TestTail(bool off, uint32_t again = 20) {
+	Stream s;
+	for (uint32_t i = 0; i < 200; i++) {
+		s.Draw(i == 120 || i == 180 ? Write : Plain, i % 64u, 3, i);
+	}
+	PutEnder(s, Enders[0]);
+	Player alone(false), player(true);
+	g_unknown_writes = 0;
+	for (auto* p: {&alone, &player}) {
+		p->context.scheduler.cmd.rendering = true;
+		if (p == &player) {
+			player.cp.m_forker->m_guard_hits = t_fork_guard_hits;
+		}
+		g_gpu_draws = 0;
+		p->Play(s.w, s.truth);
+		Same(p->context.scheduler.written, 2, "writes");
+	}
+	player.Compare(g_gpu_draws);
+	const auto &a = alone.context.scheduler.stream, &b = player.context.scheduler.stream;
+	Same(b.size(), a.size(), "draws of a run that writes");
+	for (size_t i = 0; i < a.size(); i++) {
+		Check(a[i] == b[i], "a draw differs from the GPU thread's", i);
+	}
+	if (player.cp.m_forker->m_stats.discards != 0 && again != 0) { // (A worker began too late: no tail. See TestOne.)
+		return TestTail(off, again - 1u);
+	}
+	Check(player.cp.m_forker->m_stats.forks >= 2, "the run is shared again behind a tail", player.cp.m_forker->m_stats.forks);
+	if (off) {
+		Check(g_unknown_writes.load() != 0 && player.context.executor.pending != 2, "KYTY_FORK_TAIL_FIX=0: the writes of a tail are lost");
+	} else {
+		Same(g_unknown_writes.load(), 0, "draws behind a lane's tail that do not know what it wrote");
+		Same(player.context.executor.pending, 2, "the GPU thread's executor behind a lane's tail");
+	}
+}
+
 void TestRandom(uint32_t rounds, bool calm) {
 	static constexpr uint32_t Lengths[] = {1, 2, 5, 7, 8, 23, 24, 25, 26, 31, 32, 40, 63, 64, 100, 256, 257, 258, 300, 513, 700};
 	g_calm = calm;
@@ -1507,7 +1551,23 @@ int main(int argc, char** argv) {
 	}
 	LastWork::g_on = true; // (As Start: without the report, which this test does not hold.)
 	LastWork::Attach(0);
+	// "3 <rounds> <more> tail-off": KYTY_FORK_TAIL_FIX=0, and what a tail has written is lost again.
+	const bool tail_off = argc > 4 && std::strcmp(argv[4], "tail-off") == 0;
+	set("KYTY_FORK_TAIL_FIX", tail_off ? "0" : "1");
 	const auto rounds = static_cast<uint32_t>(argc > 2 ? std::atoi(argv[2]) : 150);
+	// "3 <rounds> <more> split <percent> <workers>": the random streams alone, with another split. (By hand.)
+	const bool split = argc > 6 && std::strcmp(argv[4], "split") == 0;
+	if (split) {
+		set("KYTY_FORK_WORKER_PERCENT", argv[5]);
+		set("KYTY_FORK_WORKERS", argv[6]);
+		set("KYTY_FORK_MORE_PACKETS", argv[3]);
+		g_more = static_cast<uint32_t>(std::atoi(argv[3]));
+		TestRandom(rounds, true);
+		TestRandom(rounds, false);
+		Same(g_unknown_writes.load(), 0, "draws that did not know of a shader write in front of them");
+		std::printf("ForkHooksTests: percent=%s workers=%s: %llu draws of workers\n", argv[5], argv[6], static_cast<unsigned long long>(g_notes_of_workers));
+		return 0;
+	}
 	if (argc > 3) {
 		set("KYTY_FORK_MORE_PACKETS", argv[3]);
 		g_more = static_cast<uint32_t>(std::atoi(argv[3]));
@@ -1516,6 +1576,7 @@ int main(int argc, char** argv) {
 		}
 	}
 	if (std::strcmp(mode, "3") == 0) {
+		TestTail(tail_off);
 		TestFixed();
 		TestUnreadableTable();
 	}
@@ -1542,6 +1603,7 @@ int main(int argc, char** argv) {
 		}
 	}
 	Check(((g_more & 1u) != 0) == (g_worker_multi != 0), "draws with object ids done by workers", g_worker_multi);
+	Check((g_unknown_writes.load() != 0) == tail_off, "draws that did not know of a shader write in front of them", g_unknown_writes.load());
 	Check(g_notes_compared > 1000 && g_notes_of_workers > 100, "hardly any note was compared", g_notes_of_workers);
 	return 0;
 }

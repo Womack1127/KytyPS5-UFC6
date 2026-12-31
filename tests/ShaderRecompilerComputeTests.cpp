@@ -41912,16 +41912,20 @@ int main(int argc, char **argv) {
                     std::strcmp(argv[1], "--draw-template-hit-only") == 0 ||
                     std::strcmp(argv[1], "--draw-template-fork-only") == 0 ||
                     std::strcmp(argv[1], "--draw-template-fork-check-only") == 0 ||
+                    std::strcmp(argv[1], "--fork-tail-only") == 0 || std::strcmp(argv[1], "--fork-tail-off-only") == 0 ||
                     std::strcmp(argv[1], "--descriptor-buffer-only") == 0)) {
     const bool fork_check = std::strcmp(argv[1], "--draw-template-fork-check-only") == 0;
     const bool check = std::strcmp(argv[1], "--draw-template-only") == 0 || fork_check;
     const bool fork = std::strcmp(argv[1], "--draw-template-fork-only") == 0 || fork_check;
     const bool alone = std::strcmp(argv[1], "--descriptor-buffer-only") == 0;
+    const bool tail_off = std::strcmp(argv[1], "--fork-tail-off-only") == 0;
+    const bool tail = std::strcmp(argv[1], "--fork-tail-only") == 0 || tail_off;
+    const bool tail_templates = std::getenv("KYTY_TEST_TAIL_TEMPLATES") != nullptr; // (By hand: with templates.)
     // With what the launcher sets for draws (launch.c), so that the normal way is the one that players have.
     // (Without the upload helper: its thread never ends, and a program that ends in the normal way would wait for it.)
     for (const auto &[name, value] : std::initializer_list<std::pair<const char *, const char *>>{
-             {"KYTY_DRAW_TEMPLATE", alone ? "0" : "1"}, {"KYTY_VERIFY_DRAW_TEMPLATE", check ? "1" : "0"},
-             {"KYTY_RECORD_THREAD", fork ? "1" : "0"}, {"KYTY_CHAIN_CONTENT_HASH", "1"}, {"KYTY_VB_IB_CACHE", "1"},
+             {"KYTY_DRAW_TEMPLATE", alone || (tail && !tail_templates) ? "0" : "1"}, {"KYTY_VERIFY_DRAW_TEMPLATE", check ? "1" : "0"},
+             {"KYTY_RECORD_THREAD", fork || tail ? "1" : "0"}, {"KYTY_CHAIN_CONTENT_HASH", "1"}, {"KYTY_VB_IB_CACHE", "1"},
              {"KYTY_DESCRIPTOR_BUFFER_MB", "2"}, {"KYTY_SAMPLE_GENERAL", check ? "0" : "1"}, // (On, the picture of this scene is sampled in General.)
              {"KYTY_GLOBAL_BARRIER_LITE", "1"},
              {"KYTY_COMPUTE_CHAIN", "1"}, {"KYTY_CHAIN_IMAGE_SKIP", "1"},
@@ -41931,6 +41935,7 @@ int main(int argc, char **argv) {
              {"KYTY_DEPTH_EPOCH_EXACT", "1"}, {"KYTY_TRANSIT_INLINE", "1"}, {"KYTY_REBIND_TIGHT", "1"},
              {"KYTY_DRAW_LEAN", "2"}, {"KYTY_BIND_PLAN", "2"}, {"KYTY_GPU_MARK_SKIP", "2"}, {"KYTY_SET_RETICK", "1"},
              {"KYTY_EMPTY_STAGE_FAST", "1"}, {"KYTY_REVALIDATE_EPOCH", "1"}, {"KYTY_STENCIL_RECORD_FAST", "1"},
+             {"KYTY_FORK_DRAWS", tail ? "3" : "0"}, {"KYTY_FORK_WORKERS", "2"}, {"KYTY_FORK_TAIL_FIX", tail_off ? "0" : "1"},
              {"KYTY_ASYNC_UPLOADS", "0"}}) {
 #if defined(_WIN32)
       _putenv_s(name, value);
@@ -41942,6 +41947,8 @@ int main(int argc, char **argv) {
     VulkanHarness vulkan;
     if (alone) {
       CheckDescriptorBuffer(vulkan);
+    } else if (tail) {
+      CheckForkTail(vulkan, tail_off);
     } else if (fork) {
       CheckDrawTemplateFork(vulkan);
     } else {

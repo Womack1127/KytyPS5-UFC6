@@ -41,6 +41,9 @@ number = lambda name: int(re.search(rf" {name}=(\d+)", line).group(1))
 assert whole["draws"] == number("draws") == number("gpu-thread") + number("workers-kept")
 assert whole["ends"]["dispatch"] == tuple(int(x) for x in re.search(r" dispatch=(\d+)/(\d+)", line).groups())
 
+# With the word that KYTY_FORK_TAIL_FIX=0 puts in front of the end: the same numbers.
+assert only(line[:-len("| end")] + "| tail-fix=0 | end") == whole
+
 # Cut anywhere: never read as a whole line, never wrong numbers.
 for at in range(len("fork-runs: s="), len(line)):
     got = only(line[:at])

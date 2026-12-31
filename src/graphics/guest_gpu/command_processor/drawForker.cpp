@@ -147,7 +147,7 @@ uint32_t DrawForker::WorkerCount() {
 }
 
 DrawForker::DrawForker(RenderContext& renderer, int interrupt_event_id)
-    : m_renderer(renderer), m_interrupt_event_id(interrupt_event_id), m_count_runs(!EnvIs("KYTY_FORK_RUNS", "0")),
+    : m_renderer(renderer), m_interrupt_event_id(interrupt_event_id), m_tail_fix(!EnvIs("KYTY_FORK_TAIL_FIX", "0")), m_count_runs(!EnvIs("KYTY_FORK_RUNS", "0")),
       m_tick_frame(g_game_frames.load(std::memory_order_relaxed)), m_runs_frame(m_tick_frame), m_runs(MinDraws()) {
 	if (Enabled()) {
 		g_fork_on        = true;
@@ -241,7 +241,8 @@ void DrawForker::PrintStats() {
 		       .frames  = frames - m_runs_frame,
 		       .thrown  = s.discarded_draws,
 		       .skips   = s.forks == 0 ? std::span<const std::pair<const char*, uint64_t>>(s.skips)
-		                               : std::span<const std::pair<const char*, uint64_t>>()},
+		                               : std::span<const std::pair<const char*, uint64_t>>(),
+		       .tail_fix = m_tail_fix},
             MinDraws());
 		// Alone in the file's buffer, so that it goes out as one write (stderr shares the log and is not buffered).
 		std::fflush(stdout);
@@ -823,6 +824,12 @@ void DrawForker::EndLaneTail(CommandProcessor& processor) {
 	(void)processor;
 	m_workers[m_tail_lane].lane_cx_writes = HW::g_context_register_writes + 1u;
 	HW::g_context_register_writes         = m_saved_cx_writes + 1u;
+	// First of all this thread is off the lane: GetRenderExecutor is the lane's executor as long as t_fork_executor is set, and what
+	// the tail wrote (its pending shader writes) went from the lane to the lane. A draw behind it that reads such bytes in the same
+	// pass, here or on the next workers, got no barrier. KYTY_FORK_TAIL_FIX=0: as it was.
+	if (m_tail_fix) {
+		t_fork_executor = nullptr;
+	}
 	m_renderer.GetRenderExecutor().TakeStreamState(m_renderer.GetForkExecutor(m_tail_lane));
 	t_fork_executor = nullptr;
 	t_image_lane    = 0;

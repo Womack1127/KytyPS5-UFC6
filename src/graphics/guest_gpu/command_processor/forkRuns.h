@@ -388,6 +388,7 @@ public:
 		uint64_t thrown     = 0; // Draws done by workers and thrown away (the GPU thread did them again).
 		// Why looks at a run opened no fork; empty when the "fork-draws:" line in front has them.
 		std::span<const std::pair<const char*, uint64_t>> skips;
+		bool     tail_fix   = true; // KYTY_FORK_TAIL_FIX: named only when it is off.
 	};
 	// The log line, with its line end.
 	[[nodiscard]] static std::string Line(const Counters& c, const Interval& interval, uint32_t min_draws) {
@@ -432,7 +433,7 @@ public:
 				}
 			}
 		}
-		line += " | end\n";
+		line += interval.tail_fix ? " | end\n" : " | tail-fix=0 | end\n";
 		return line;
 	}
 
