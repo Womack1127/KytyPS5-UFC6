@@ -2073,6 +2073,8 @@ static const struct { const char *start, *name; int kind; const char *last; } ME
     { "descriptor-buffer: ",   "descriptor-buffer", MK_THREE,   NULL }, { "descriptor-buffer: ", "descriptor-buffer", MK_MORE, NULL }, { "descriptor-buffer: ", "descriptor-buffer", MK_MORE, NULL },
     /* From here on (MW_EXTRA): for report.txt and the report that goes by itself. They are in the link when all others are, too; when they
        are not, no word says so: that word took room from a line that was in the link before there were these rows. */
+    { "gt-time:",              "gt-time",           MK_WINDOW, NULL },            /* how long the frames took: here and in all fights of the game so far (engine gtTime.h) */
+    { "gt-threads:",           "gt-threads",        MK_WINDOW, NULL },            /* which threads used the processor (gtThreads.h) */
     { "gt-frame:",             "gt-frame",          MK_WINDOW, NULL },            /* what one whole frame of these 30 seconds was made of (engine frameCensus.h, framewhat.py) */
     { "gt-frame-passes:",      "gt-frame-passes",   MK_WINDOW, NULL },
     { "gt-frame-shaders:",     "gt-frame-shaders",  MK_WINDOW, NULL },
@@ -2082,7 +2084,7 @@ static const struct { const char *start, *name; int kind; const char *last; } ME
     { "gt-fork:",              "gt-fork",           MK_WINDOW, "all" },           /* these two only with Multi-thread rendering, in this order (forkwhat.py) */
     { "gt-fork2:",             "gt-fork2",          MK_WINDOW, "both-prepared" },
 };
-enum { NML = sizeof MEASURES / sizeof MEASURES[0], MW_EXTRA = NML - 8, MW_FRAME = MW_EXTRA, MW_FORK = NML - 2, NMORE = 3 };
+enum { NML = sizeof MEASURES / sizeof MEASURES[0], MW_EXTRA = NML - 10, MW_TIME = MW_EXTRA, MW_FRONT = 6, MW_FORK = NML - 2, NMORE = 3 };
 
 /* A line of the play log that says nothing about why the game ended: empty, one of the two fixed lines, the counts
    behind a "hitch:" line (the long frames have a field of their own in the form, see LaunchWorstHitches), or one of the
@@ -2345,7 +2347,7 @@ static int LaunchWorstHitches(const char *log, char out[NHITCH][HITCHLINE + 1], 
    copied as the engine wrote them. The "gt-" lines are the heaviest 30 seconds of the run. */
 enum { MR_WHOLE, MR_DRAWS, MR_CORE, MR_LIMIT, MR_MARKS, NMR };            /* why 30 seconds are no evidence */
 enum { MLINE = 2000 };                                                 /* a longer line is none of the engine's */
-typedef struct { const char *l[NML]; int n[NML]; int refused[NMR], none; char cards[96];
+typedef struct { const char *l[NML]; int n[NML]; int refused[NMR], none; char cards[96], game[300];                    /* game: see MeasureGame */
     struct { double draws; const char *l[3]; int n[3]; } heavy[2][NMORE]; } Measure;   /* heavy: see MeasureForks */   /* none: no 30 seconds count; cards: 74 with the largest numbers */
 
 static int MeasureNumber(const char *l, int n)   /* the length of "12", "9.4", "12k" or "?" at the start of l, 0: no number */
@@ -2434,12 +2436,38 @@ static int MeasureRefused(const char *const l[NML], const int n[NML], const int 
     if (cpu >= 0 && cpu < 0.85 * (100 - w[1])) return MR_CORE;            /* the thread had no core for much of its work */
     return w[2] + w[3] + w[4] >= 20 ? MR_LIMIT : -1;                     /* something else was slower than this thread */
 }
+/* The whole game in one line, from all its 30 seconds and not only the heaviest: b holds the numbers of each, the fights in front. */
+enum { MG_FPS, MG_LOW, MG_CPU, MG_DRAWS, NMG, MBLOCKS = 1000, MFIGHT = 1000 };        /* MFIGHT: draws a frame that make a fight, as TRY_FIGHT_DRAWS (tries.inc) and the engine's FightDraws (gtTime.h). MBLOCKS: more than 8 hours */
+typedef struct { double v[NMG][MBLOCKS]; } MeasureBlocks;
+static int MeasureOrder(const void *a, const void *b) { const double x = *(const double *)a, y = *(const double *)b; return x < y ? -1 : x > y; }
+static double MeasureMiddle(double *v, int n)                             /* sorts the known ones and gives the one in the middle, -1: none is known */
+{
+    int k = 0;
+    for (int i = 0; i < n; i++) if (v[i] >= 0) v[k++] = v[i];
+    qsort(v, (size_t)k, sizeof *v, MeasureOrder);
+    return !k ? -1 : k & 1 ? v[k / 2] : (v[k / 2 - 1] + v[k / 2]) / 2;
+}
+/* n: how many 30 seconds, fights: so many of them are fights. total: the 1% low of all fights, by the last "gt-time:" line, -1: not known. */
+static void MeasureGame(MeasureBlocks *b, int n, int fights, double total, char out[300])
+{
+    const int of = fights ? fights : n;
+    double low, cpu, draws, slow = -1, fast = -1; int k;
+    out[0] = 0;
+    if (!n) return;
+    for (int i = 0; i < of; i++) { const double f = b->v[MG_FPS][i]; if (f >= 0 && (slow < 0 || f < slow)) slow = f; if (f > fast) fast = f; }
+    k = fights ? sprintf(out, "launcher: whole game: %d of %d windows of 30 seconds are fights", fights, n) : sprintf(out, "launcher: whole game: no fight in %d windows of 30 seconds", n);
+    if (fast >= 0) k += sprintf(out + k, " | FPS median %.0f, lowest %.0f, highest %.0f", MeasureMiddle(b->v[MG_FPS], of), slow, fast);
+    if ((low = MeasureMiddle(b->v[MG_LOW], of)) >= 0) k += sprintf(out + k, " | 1%% low %.1f ms median", low);
+    if (fights && low >= 0 && total >= 0) k += sprintf(out + k, ", %.1f ms all fights", total);
+    if ((cpu = MeasureMiddle(b->v[MG_CPU], of)) >= 0) k += sprintf(out + k, " | main graphics thread %.0f%%", cpu);
+    if ((draws = MeasureMiddle(b->v[MG_DRAWS], of)) >= 0) sprintf(out + k, " | %.0f draws a frame", draws);
+}
 /* Finds the lines in a play log of `size` bytes. They point into the log and into m. Returns how many there are, without those from MW_EXTRA on. */
 static int MeasureFind(const char *log, size_t size, Measure *m)
 {
     const char *end = log + size, *fork[NML] = { NULL };
     double heaviest[2] = { -1, -1 };                                     /* [1]: of those that count */
-    Measure best[2];
+    Measure best[2]; MeasureBlocks *blocks = (MeasureBlocks *)malloc(sizeof *blocks); int windows = 0, fights = 0; double total = -1;
     int has[NML] = { 0 }, n, forkN[NML] = { 0 }, tight = 0, failed = 0, cards = 0, marks = 0, lines = 0;
     ZeroMemory(m, sizeof *m); ZeroMemory(best, sizeof best);
     while (end > log && end[-1] != '\n') end--;                          /* a last line without its line break is not finished */
@@ -2467,6 +2495,16 @@ static int MeasureFind(const char *log, size_t size, Measure *m)
             if (q >= end && !ended) need[MW_CACHE] = need[MW_BUFFERS] = 1;   /* the log ends here, perhaps in the middle of the write */
             why = MeasureRefused(part, len, need, &marks);
             if (why >= 0) m->refused[why]++;
+            if (blocks && windows < MBLOCKS) {
+                double v[NMG]; const char *const time = part[MW_TIME], *const bar = time ? (const char *)memchr(time, '|', (size_t)len[MW_TIME]) : NULL;
+                const int here = bar ? (int)(bar - time) : 0;                                                                 /* in front of the bar: these 30 seconds. Behind it: all fights so far */
+                v[MG_DRAWS] = MeasureValue(l, n, "draws"); v[MG_CPU] = MeasureValue(l, n, "cpu"); v[MG_LOW] = bar ? MeasureValue(time, here, "p99") : -1;
+                if (!bar || (v[MG_FPS] = MeasureValue(time, here, "fps")) < 0) v[MG_FPS] = MeasureValue(l, n, "fps");
+                if (bar) total = MeasureValue(bar, len[MW_TIME] - here, "p99");
+                const int fight = v[MG_DRAWS] >= MFIGHT, at = fight ? fights : windows;
+                for (int x = 0; x < NMG; x++) { if (fight) blocks->v[x][windows] = blocks->v[x][at]; blocks->v[x][at] = v[x]; }
+                windows++; fights += fight;
+            }
             for (int b = 0; b < (why < 0 ? 2 : 1); b++) {
                 double draws = MeasureValue(l, n, "draws");
                 if (part[MW_FORK] && part[MW_FORK + 1]) {                 /* the heaviest with these two lines, the first of equals in front */
@@ -2512,26 +2550,30 @@ static int MeasureFind(const char *log, size_t size, Measure *m)
             m->l[i] = m->cards;
         }
     }
+    if (blocks) MeasureGame(blocks, windows, fights, total, m->game);
+    free(blocks);
     for (int i = 0; i < MW_EXTRA; i++) lines += m->l[i] != NULL;         /* the extra rows alone are no reason for a field */
     return lines;
 }
 /* The text of the form: the first `most` kinds of line, and which ones are left out (names = 0: only how many). The launcher's
    own lines start with "launcher: ". */
 enum { MTEXT = NML * (MLINE + 1) + 600 };
-/* With all kinds of line, the four about one whole frame stand directly behind the first three: a report that goes by itself keeps the start of this text when
-   the form finds the report too large. x: the place in the text; gives the row. */
+/* With all kinds of line (report.txt, the report that goes by itself) the text begins with the whole game (MeasureGame), and MW_FRONT of the extra rows stand
+   in front of the others: how long frames took and which threads worked behind "gt-where:", the four about one whole frame behind the first three. A report
+   that goes by itself keeps the start of this text when the form finds the report too large. x: the place in the text; gives the row. */
 static int MeasureRow(int x, int most)
 {
-    enum { FRAMES = MW_FORK - 2 - MW_FRAME };
-    if (most < NML || x < MW_NEED || x >= MW_FRAME + FRAMES) return x;
-    return x < MW_NEED + FRAMES ? MW_FRAME + x - MW_NEED : x - FRAMES;
+    if (most < NML || x == MW_WHERE || x >= MW_TIME + MW_FRONT) return x;
+    if (x < 3) return MW_TIME + x - 1;                                   /* gt-time, gt-threads */
+    if (x < 5) return x - 2;                                             /* gt-cache, gt-buffers */
+    return x < MW_NEED + MW_FRONT ? MW_TIME + x - 3 : x - MW_FRONT;
 }
 static int MeasureText(const Measure *m, int most, int names, char out[MTEXT])
 {
     static const char *const WHY[NMR] = { "not whole", "few draws", "no core", "not the limit", "" };
-    int k = 0, left = 0;
+    int k = most == NML && m->game[0] ? sprintf(out, "%s\n", m->game) : 0, left = 0;
     if (m->none && most > MW_WHERE) {
-        k = sprintf(out, "launcher: no 30 seconds of this run count as evidence (");
+        k += sprintf(out + k, "launcher: no 30 seconds of this run count as evidence (");
         if (m->refused[MR_MARKS]) k += sprintf(out + k, "the marks contradict each other");
         else for (int i = 0, any = 0; i < MR_MARKS; i++) if (m->refused[i]) k += sprintf(out + k, "%s%d %s", any++ ? ", " : "", m->refused[i], WHY[i]);
         k += sprintf(out + k, "), these are the heaviest\n");
@@ -3938,7 +3980,7 @@ static int SelfTestHitches(int rounds)
     return 0;
 }
 
-/* 30 seconds of a test version's log, as the engine writes them (parts: 1 = gt-cache, 2 = gt-buffers, 4 = gt-stops, 8 = gt-draw, 16 = gt-fork and gt-fork2, 32 = the four gt-frame lines). all: gt-buffers' first number */
+/* 30 seconds of a test version's log, as the engine writes them (parts: 1 = gt-cache, 2 = gt-buffers, 4 = gt-stops, 8 = gt-draw, 16 = gt-fork and gt-fork2, 32 = gt-time, gt-threads and the four gt-frame lines). all: gt-buffers' first number */
 static int SelfTestWindow(char *out, int draws, int cpu, const char *all, int parts)
 {
     int k = sprintf(out, "gt-where: first=21.9 wait=18.8 cpu=%d | regs=8.1 tests=1.1 find=8.6 start=1.3 cache=38 record=9.4 events=13 fork=1.3 | idle=9.0 card=0.7 upload=2.6 join=4.6 cap=0.0 other=1.8 "
@@ -3955,6 +3997,8 @@ static int SelfTestWindow(char *out, int draws, int cpu, const char *all, int pa
                                  "no-first=310 no-second=1903 no-both=260 ready=47000 | stopped=1301/50100 stop-program=81/2100 stop-texel=1000/40000 stop-texel-start=220/8000 "
                                  "| never-began=570/2163 began=4.1/61 began-second=9.0/88 first=38/112 first-second=71/160 cost-ns=6120/3410 | join-ms=2560/540 guard-ms=33 last=2900/9100 "
                                  "| work-ms=4535 replay-ms=512/804 ahead-ms=390 replayed=12100400/16000000 copyKiB=640000 both-prepared=88000\r\n", draws * 1620);
+    if (parts & 32) k += sprintf(out + k, "gt-time: n=1620 fps=%.1f avg=18.5 p50=17.9 p95=24.1 p99=%.1f p99.9=48.0 max=61.4 shown=108 | fights=6 n=9720 fps=53.1 avg=18.8 p50=18.1 p95=25.0 p99=%.1f p99.9=52.3 max=92.0\r\n"
+                                 "gt-threads: threads=143 cores=5.2/12 speed=112 | gpu=%d game-482133=71 worker=44 worker2=41 ahead=33 Job1=28 Job2=27 submit=14 present=12 rest=63\r\n", draws / 35.0, draws / 60.0, draws / 50.0, cpu);
     if (parts & 32) k += sprintf(out + k, "gt-frame: draws=%d/%d steps=322/322 passes=79 indices=5448k instanced=212/4120 vertex=688 pipes=203 targets=67 | shadow=14/16/604/1893k depth=1/1/88/402k scene=6/9/523/3121k "
                                  "screen=41/44/71/231 flat=5/6/18/9120 ui=1/2/109/22k none=1/1/3/9 | crowd=236/3980/118\r\n"
                                  "gt-frame-passes: shadow 8192x8192:2048x2048=4/4/402 1024x1024=1/1/11 | scene 2560x1440x5=1/2/410 rest=2/113\r\n"
@@ -4026,7 +4070,10 @@ static int SelfTestMeasure(int rounds)
     k += SelfTestWindow(lg + k, 4000, 50, "15.3", 63); k += sprintf(lg + k, CARD, "now", 120);
     k += SelfTestWindow(lg + k, 320, 89, "15.3", 15); k += sprintf(lg + k, LAT, 3); k += sprintf(lg + k, FORK, 5); sprintf(lg + k, "latency: n 4, out");
     SelfTestWindow(text, 1890, 89, "15.3", 63);
-    n = SelfTestTake(want, text, "gt-where: "); n += SelfTestTake(want + n, text, "gt-cache: "); n += SelfTestTake(want + n, text, "gt-buffers: ");
+    n = sprintf(want, "launcher: whole game: 3 of 5 windows of 30 seconds are fights | FPS median 54, lowest 49, highest 114 | 1%% low 31.5 ms median, 80.0 ms all fights | main graphics thread 89%% | 1890 draws a frame\n");
+    const int start = n; n += SelfTestTake(want + n, text, "gt-where: ");
+    const int times = n; n += SelfTestTake(want + n, text, "gt-time: "); n += SelfTestTake(want + n, text, "gt-threads: ");
+    const int past = n; n += SelfTestTake(want + n, text, "gt-cache: "); n += SelfTestTake(want + n, text, "gt-buffers: ");
     const int frames = n;
     n += SelfTestTake(want + n, text, "gt-frame: "); n += SelfTestTake(want + n, text, "gt-frame-passes: "); n += SelfTestTake(want + n, text, "gt-frame-shaders: "); n += SelfTestTake(want + n, text, "gt-frame-steps: ");
     const int behind = n; n += SelfTestTake(want + n, HEAD, "memroutes: ");
@@ -4039,7 +4086,8 @@ static int SelfTestMeasure(int rounds)
     if (MeasureText(&m, NML, 1, text) != (int)strlen(want) || strcmp(text, want)) return 9240;
     IssueUrl(url, FIELDS, lg, 0, &m);                                     /* all of it is over LINKMEASURE: the last lines went */
     if ((n = SelfTestLink(url, L"&measure=", got, sizeof got)) < 0 || wcslen(url) > LINKMAX || UrlMeasure(got, NULL) + 9 > LINKMEASURE) return 9241;
-    memmove(want + frames, want + behind, strlen(want + behind) + 1);     /* only a text with all kinds of line has these four in front */
+    memmove(want + frames, want + behind, strlen(want + behind) + 1);     /* only a text with all kinds of line has these six and the whole game in front */
+    memmove(want + times, want + past, strlen(want + past) + 1); memmove(want, want + start, strlen(want + start) + 1);
     *strstr(want, "\nlatency: n") = 0; strcat(want, "\nlauncher: no room here for latency, gt-stops, gt-draw, windows-sched, fork-runs (see report.txt)");
     if (strcmp(got, want)) return 9241;
     if (SelfTestLink(url, L"&hitches=", got, sizeof got) < 0 || strcmp(got, "Long frames: 1 in play, 0 while loading\nhitch: frame 1 took 90 ms: draws=4100 x")) return 9241;
@@ -4062,7 +4110,8 @@ static int SelfTestMeasure(int rounds)
             if (!SelfTestFind(lg, &m) || m.none != (ONE[i].say != NULL)) return 9243;
             MeasureText(&m, NML, 1, text);
             n = ONE[i].say ? sprintf(want, "launcher: no 30 seconds of this run count as evidence (%s), these are the heaviest\ngt-where: ", ONE[i].say) : sprintf(want, "gt-where: ");
-            if (strncmp(text, want, (size_t)n)) return 9243;
+            const char *const behind1 = strchr(text, '\n') + 1;           /* the whole game stands in front */
+            if (strncmp(text, "launcher: whole game: ", 22) || !strstr(text, ONE[i].draws >= MFIGHT ? "1 of 2 windows of 30 seconds are fights | FPS median 54, lowest 54, highest 54 | main graphics thread " : "?") || strncmp(behind1, want, (size_t)n)) return 9243;
             sprintf(want, "| draws=%d disp", ONE[i].draws); if (!strstr(text, want)) return 9243;
         }
         SelfTestWindow(lg, 1900, 89, "15.3", 7); memcpy(strstr(lg, "idle=9.0"), "idle=19.", 8);                                    /* 19. is no number: not a whole line */
@@ -4071,6 +4120,23 @@ static int SelfTestMeasure(int rounds)
         if (!SelfTestFind(lg, &m) || m.none) return 9243;
         memcpy(strstr(lg, "join=4.6 cap=9.9"), "join=4 cap=10.30", 16);
         if (!SelfTestFind(lg, &m) || !m.none || m.refused[MR_LIMIT] != 1) return 9243;
+    }
+
+    /* the whole game: windows in any order, without the new lines (test 7), a window without a frame, and only menus */
+    {   static const struct { int draws[6], parts[6]; const char *more, *want; } WHOLE[] = {
+            { { 300, 1750, 1400, 350, 2100, 1050 }, { 63, 63, 63, 63, 63, 63 }, "", "launcher: whole game: 4 of 6 windows of 30 seconds are fights | FPS median 45, lowest 30, highest 60 | 1% low 26.2 ms median, 21.0 ms all fights | main graphics thread 89% | 1575 draws a frame" },
+            { { 1750, 999 }, { 15, 15 }, "", "launcher: whole game: 1 of 2 windows of 30 seconds are fights | FPS median 54, lowest 54, highest 54 | main graphics thread 89% | 1750 draws a frame" },
+            { { 350, 700 }, { 63, 63 }, "", "launcher: whole game: no fight in 2 windows of 30 seconds | FPS median 15, lowest 10, highest 20 | 1% low 8.8 ms median | main graphics thread 89% | 525 draws a frame" },
+            { { 1750 }, { 63 }, "gt-where: first=1 cpu=80 draws=1200 fps=50 looks=1\r\ngt-time: n=0 | fights=1 n=9 fps=99.0 p99=70.0 max=70.0\r\n",
+              "launcher: whole game: 2 of 2 windows of 30 seconds are fights | FPS median 50, lowest 50, highest 50 | 1% low 29.2 ms median, 70.0 ms all fights | main graphics thread 84% | 1475 draws a frame" } };
+        for (int i = 0; i < (int)(sizeof WHOLE / sizeof WHOLE[0]); i++) {
+            for (k = 0, n = 0; n < 6 && WHOLE[i].draws[n]; n++) k += SelfTestWindow(lg + k, WHOLE[i].draws[n], 89, "15.3", WHOLE[i].parts[n]);
+            strcpy(lg + k, WHOLE[i].more); SelfTestFind(lg, &m);
+            if (strcmp(m.game, WHOLE[i].want) || strlen(m.game) >= 290) return 9243;
+        }
+        for (k = 0, n = 0; n < MBLOCKS + 20; n++) k += sprintf(lg + k, "gt-where: first=1 draws=%d looks=1\r\n", n % 2 ? 1100 : 9);      /* more than there is room for */
+        SelfTestFind(lg, &m); if (strcmp(m.game, "launcher: whole game: 500 of 1000 windows of 30 seconds are fights | 1100 draws a frame")) return 9243;
+        if (SelfTestFind("gt-where: on\r\ngt-time: n=5 fps=9.0 | fights=0\r\n", &m) || m.game[0]) return 9243;
     }
 
     /* only whole lines of the engine: none with another line in it, with a path, or with what a player wrote */
@@ -4094,7 +4160,7 @@ static int SelfTestMeasure(int rounds)
             SelfTestWindow(lg, 1900, 89, "15.3", parts);
             if (!SelfTestFind(lg, &m) || m.none != ((parts & 3) != 3 && !(parts & 60))) return 9244;
             if (!m.l[SelfTestRow("gt-fork")] != !(parts & 16) || !m.l[SelfTestRow("gt-fork2")] != !(parts & 16)) return 9244;   /* an engine without them is taken as it is */
-            for (int i = 0; i < 4; i++) if (!m.l[SelfTestRow("gt-frame") + i] != !(parts & 32)) return 9244;
+            for (int i = 0; i < MW_FRONT; i++) if (!m.l[MW_TIME + i] != !(parts & 32)) return 9244;
         }
         for (int i = 0; i < 2; i++) {                                     /* one of the two cut short, or with something else in it: that one stays out, the rest counts */
             k = SelfTestWindow(lg, 1900, 89, "15.3", 31); char *at = strstr(lg, i ? "both-prepared=" : "sync-compute=");
@@ -4240,7 +4306,7 @@ static int SelfTestMeasure(int rounds)
     /* made-up logs of pieces: whatever stands in them, only whole lines with these starts are copied */
     for (int r = 0; r < rounds; r++) {
         static const char *const START[] = { "gt-where: first=", "gt-cache: ", "gt-buffers: ", "gt-stops: ", "gt-draw: ", "fork-runs: s=", "latency: n ", "card-memory: now at ", "windows-sched: ", "memroutes: v=",
-            "gt-fork: ", "gt-fork2: ", "fork-draws: forks=", "core reserve: ", "gt-frame: ", "gt-frame-passes: ", "gt-frame-shaders: ", "gt-frame-steps: " };
+            "gt-fork: ", "gt-fork2: ", "fork-draws: forks=", "core reserve: ", "gt-frame: ", "gt-frame-passes: ", "gt-frame-shaders: ", "gt-frame-steps: ", "gt-time: ", "gt-threads: " };
         enum { STARTS = sizeof START / sizeof START[0] };
         for (k = 0, n = SelfTestNext(12); n > 0; n--) {
             int kind = SelfTestNext(8);
@@ -4923,7 +4989,7 @@ int LaunchSelfTest(void)
                 "stops=3.1 queue=3.1/20 card=0.0/5.5 | shader=52000 stops=197 queue=190/2100 card=60/900 | writes=1640 by-address=1.2 looked=1.9\r\n"
                 "gt-draw: record=9.4 | color missed=12 last8=9.1\r\ngt-cache: cache=38.0 targets=4.1 rest=2.1 | buf=9412/8105 pso=1392/1240\r\ngt-buffers: all=15.3 range=0.4 | map=610 newKiB=120\r\n"
                 "gt-fork: s=30.0 frames=1620 | all=0\r\ngt-fork2: handed=1/16 | both-prepared=0\r\n"
-                "gt-frame: draws=9/9 | crowd=0/0/0\r\ngt-frame-passes: shadow 64x64=1/1/9/27\r\ngt-frame-shaders: kinds=1 | rest=1/9\r\ngt-frame-steps: kinds=0\r\n";
+                "gt-frame: draws=9/9 | crowd=0/0/0\r\ngt-frame-passes: shadow 64x64=1/1/9/27\r\ngt-frame-shaders: kinds=1 | rest=1/9\r\ngt-frame-steps: kinds=0\r\ngt-time: n=0 | fights=0\r\ngt-threads: threads=9 | rest=1\r\n";
             static const char FREEZE[] = "freeze: no new frame for 12 s (a long loading screen does that, too)\r\nthread-stacks: no new frame\r\n  Thread_Gpu: MasterSemaphore::Wait < "
                 "CommandScheduler::Finish\r\n  Thread_Present: vkQueuePresentKHR\r\n", CRASH[] = "--- Error ---\r\nvkQueueSubmit failed\r\nstack: 0x1 0x2\r\n";
             static char lg[8192]; char want[800], o[800];

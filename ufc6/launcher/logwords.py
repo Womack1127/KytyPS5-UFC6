@@ -45,7 +45,9 @@ MEASURING = '''gt where cache buffers draw stops first wait cpu regs tests find 
     fork fork2 frames workers given third quarter fifth short label flush compute buffer state sync handed kept dropped stopped not started waits early
     unguarded search view create upload prune pass program submit texel table kind held other again redone second ready began cost ns work ms replay
     ahead replayed copyKiB prepared command runs middle long late times join guard last off never held core reserve physical fast gpu spec worker
-    frame passes shaders steps shadow depth scene screen flat ui none kinds groups crowd instanced pipes'''
+    frame passes shaders steps shadow depth scene screen flat ui none kinds groups crowd instanced pipes
+    time avg p50 p95 p99 shown fights threads cores speed gpu worker worker2 ahead submit present record readback upload pipeline shader main game other unnamed rest
+    whole windows seconds are fight FPS median lowest highest low ms thread'''
 # The texts of C++ errors (what() of an exception), from Microsoft's library and the ones of the language: they stand in the last words of a crash.
 STL = """bad allocation bad cast bad typeid bad function call bad exception unknown exception bad array new length bad optional access bad variant access bad any cast
     bad weak ptr bad expected access access violation no RTTI data
