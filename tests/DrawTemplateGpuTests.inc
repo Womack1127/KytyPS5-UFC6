@@ -107,7 +107,7 @@ public:
   static constexpr const char *Name = "DrawTemplate";
   static constexpr uint32_t Extent = 32;
   static constexpr uint64_t Base = 0x0000000208000000ull;
-  static constexpr uint64_t Size = 0x100000;
+  static constexpr uint64_t Size = 0x400000; // (Behind the first 0x100000: DepthTargetGames.inc.)
   static constexpr uint64_t Constants = Base + 0x38000, Texture = Base + 0x40000, Written = Base + 0x50000;
   // Larger than what the engine binds as a copy: it goes to the card, and a template can keep it.
   static constexpr uint64_t Large = Base + 0x60000;
@@ -261,12 +261,25 @@ public:
     std::memcpy(texel.data(), pixels.data() + 4u * (Extent / 2 * Extent + Extent / 2), sizeof(texel));
     return texel;
   }
+  // Whether the depth targets have HTILE, and where the last one set and its HTILE are.
+  bool htile = false;
+  uint64_t depth_address = Base;
+  static uint64_t HtileAddress(bool second) { return Base + (second ? 0xb8000 : 0xb0000); }
   // The depth target: the first one or a second.
   void DepthTarget(bool second) {
     HW::DepthRenderTarget depth{};
     depth.z_info.format = Prospero::DepthFormat::kZ32F;
     depth.stencil_info.format = Prospero::StencilFormat::k8UInt;
     depth.stencil_info.htile_stencil_disabled = true;
+    if (htile) {
+      depth.z_info.htile_acceleration = true;
+      depth.z_info.texture_compatibility = Prospero::TextureCompatiblePlaneCompression::kEnable;
+      depth.z_info.z_compare_base = Prospero::ZCompareBase::kZMax;
+      depth.stencil_info.texture_compatibility = Prospero::TextureCompatibleStencil::kEnable;
+      depth.stencil_info.htile_stencil_disabled = false;
+      depth.htile_data_base_addr = HtileAddress(second);
+    }
+    depth_address = Base + (second ? 0x80000 : 0);
     depth.z_read_base_addr = depth.z_write_base_addr = Base + (second ? 0x80000 : 0);
     depth.stencil_read_base_addr = depth.stencil_write_base_addr = Base + (second ? 0x90000 : 0x20000);
     depth.size = {static_cast<uint16_t>(Extent - 1), static_cast<uint16_t>(Extent - 1), true};
@@ -414,6 +427,17 @@ private:
   uint32_t m_writes = 0;
 };
 
+uint64_t LineNumber(const std::string &line, std::string_view name);
+// Since the program began: every hit of a template was drawn or given up on purpose. To be asked while no draw is on its way.
+int64_t HitsWithoutEnd(const std::string &line) {
+  return static_cast<int64_t>(LineNumber(line, " of=") - LineNumber(line, " drawn=") - LineNumber(line, " given-up="));
+}
+void RequireHitsEnded(const char *name) {
+  const auto line = DrawTemplateCounts::TheBook().TakeLine({});
+  Require(name, "hits",
+          line.find(" | drawn=") != std::string::npos && HitsWithoutEnd(line) == 0,
+          "a hit was neither drawn nor given up: " + line);
+}
 uint64_t LineNumber(const std::string &line, std::string_view name) {
   const auto at = line.find(name);
   return at == std::string::npos ? 0 : std::strtoull(line.c_str() + at + name.size(), nullptr, 10);
@@ -869,7 +893,23 @@ void CheckDrawTemplate(VulkanHarness &vulkan) {
     Require(name, "entries", LineNumber(last, " entries=") == DrawTemplateTestAccess::Entries(executor), last);
     Require(name, "checked", LineNumber(last, "verify-diff=" + std::to_string(LineNumber(last, "verify-diff=")) + "/") == hits,
             last + " hits: " + std::to_string(hits));
-    (void)log.End();
+    // The line says of each kind what its first difference was, as the line of that one did.
+    std::map<std::string, std::string> firsts;
+    for (const auto &text : log.End()) {
+      const auto kind = text.find(": "), what = text.find(": ", kind + 2), end = text.find(" (tmpl=");
+      if (text.starts_with("draw-template verify-diff #") && what != text.npos && end != text.npos) {
+        auto name_of_it = text.substr(what + 2, end - what - 2);
+        std::ranges::replace(name_of_it, ' ', '-');
+        firsts.try_emplace(text.substr(kind + 2, what - kind - 2), name_of_it);
+      }
+    }
+    Require(name, "kinds", firsts.size() == DiffCount, std::to_string(firsts.size()) + " kinds of differences");
+    for (const auto &[kind, what] : firsts) {
+      const auto field = " " + kind + "=";
+      const auto part = last.substr(last.find(" | diff:"));
+      Require(name, "name of a difference", part.find(field + std::to_string(LineNumber(part, field)) + "(" + what + ")") != std::string::npos,
+              kind + ": " + what + " is not in " + last);
+    }
     std::printf("%s", last.c_str());
   }
   // The scene is gone, and its table with it. What it counted is not.
@@ -1528,6 +1568,87 @@ void CheckDrawTemplateFork(VulkanHarness &vulkan) {
     }
     Require(name, "worker draws", kept >= rounds * 8u && hits >= rounds * 18u && worker_hits + rounds >= kept,
             "kept " + std::to_string(kept) + ", hits " + std::to_string(hits) + ", of workers " + std::to_string(worker_hits));
+
+    // The same into a depth target alone, without a pixel shader, as Thread_Gpu and the workers draw shadow maps. Each draw adds 1
+    // to the stencil, so one that is left out shows; the depth is the last one's.
+    {
+      auto &registers = scene.registers;
+      const auto first_stencil = registers.GetStencilControl();
+      const auto first_masks = registers.GetStencilMask();
+      constexpr auto add = static_cast<uint8_t>(Prospero::StencilOp::kAddWrap), zero = static_cast<uint8_t>(Prospero::StencilOp::kZero);
+      registers.SetRenderTargetMask(0);
+      registers.SetShaderMask(0);
+      registers.SetModeControl({}); // no offset: the depth is the user word itself
+      registers.SetStencilMask({0, 0xff, 0xff, 1, 0, 0xff, 0xff, 1});
+      const auto heights = [&](float height) { scene.Height(height); };
+      uint32_t whole = 0, depth_kept = 0;
+      uint64_t depth_worker_hits = 0, depth_hits = 0;
+      asked = 0;
+      (void)book.TakeLine({});
+      for (uint32_t round = 0; round < 60; round++) {
+        scene.Frame();
+        registers.SetStencilControl({zero, zero, zero, zero, zero, zero});
+        scene.Key(700);
+        heights(0.9f);
+        draw(mine, 1);
+        registers.SetStencilControl({add, add, add, add, add, add});
+        scene.Key(701);
+        heights(0.8f);
+        draw(mine, 2); // opens the pass
+        const uint32_t count = 1u + round % 2u;
+        heights(0.25f + static_cast<float>(round) / 256.0f); // (All of this run have it: the vertex shader's user data.)
+        const auto last = window(count, mine, 12, theirs, 8);
+        bool all = true;
+        for (uint32_t i = 0; i < count; i++) {
+          all = all && workers[i].done == 8 && workers[i].why == nullptr;
+        }
+        const float at_end = round % 3u == 0 ? 0.25f + static_cast<float>(round) / 256.0f : 0.625f;
+        const uint32_t more = round % 3u == 0 ? 0 : 3;
+        tail(last, [&] {
+          heights(at_end);
+          draw(rest, more);
+        });
+        const auto line_now = book.TakeLine({});
+        depth_hits += LineNumber(line_now, "hits=");
+        depth_worker_hits += LineNumber(line_now, " mt=worker-hits:");
+        Require(name, "check mode", line_now.find(" verify-diff=0/") != std::string::npos, line_now);
+        if (!all) { // (A worker gave up: it is DrawForker that would make the rest again.)
+          continue;
+        }
+        whole++;
+        depth_kept += 8 * count;
+        const auto target = DrawTemplateTestAccess::Targets(scene.executor)[2];
+        const auto depths = vulkan.ReadCachedTexel(name, context, target, {}, {Scene::Extent, Scene::Extent, 1});
+        const auto stencils = vulkan.ReadCachedTexel(name, context, target, {}, {Scene::Extent, Scene::Extent, 1}, 0, 0, true);
+        const uint32_t draws = 2 + 12 + 8 * count + more;
+        for (const auto value : depths) {
+          Require(name, "depth target alone", std::bit_cast<float>(value) == 0.5f + 0.5f * at_end, // (the viewport)
+                 
+                  "round " + std::to_string(round) + ": depth " + std::to_string(std::bit_cast<float>(value)) + " in place of " + std::to_string(0.5f + 0.5f * at_end));
+        }
+        for (const auto value : stencils) {
+          Require(name, "depth target alone", value == draws * 0x01010101u,
+                  "round " + std::to_string(round) + ": " + std::to_string(value & 0xffu) + " of " + std::to_string(draws) + " draws are there");
+        }
+      }
+      Require(name, "depth target alone", whole >= 40 && depth_worker_hits >= depth_kept * 3 / 4 && depth_hits > 1000,
+              std::to_string(whole) + " rounds, " + std::to_string(depth_kept) + " worker draws, " + std::to_string(depth_worker_hits) + " hits of workers, " + std::to_string(depth_hits) + " hits");
+      std::printf("[gpu]     %-32s depth target alone: %u whole rounds, %u worker draws, %llu hits, %llu of them by workers\n", name, whole, depth_kept,
+                  static_cast<unsigned long long>(depth_hits), static_cast<unsigned long long>(depth_worker_hits));
+      registers.SetRenderTargetMask(0xf00f);
+      registers.SetShaderMask(0xf00f);
+      registers.SetModeControl({.poly_offset_front_enable = true, .poly_offset_back_enable = true});
+      registers.SetStencilControl(first_stencil);
+      registers.SetStencilMask(first_masks);
+      scene.Height(0.5f);
+      scene.Key(0);
+      for (uint32_t i = 0; i < 3; i++) { // (Another key than before, so new templates for what follows.)
+        scene.Frame();
+        draw(theirs[0], 2);
+        draw(mine, 2);
+      }
+      asked = 0;
+    }
 
     // A worker that has to give its draw up in the middle: the picture has another layout, which only Thread_Gpu may change.
     for (uint32_t i = 0; i < 8; i++) {

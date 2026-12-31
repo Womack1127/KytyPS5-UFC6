@@ -68,6 +68,9 @@ inline constexpr std::array<const char*, DiffCount> DiffNames {
     "pipe", "target", "state", "bias", "stencil", "mask", "push", "desc", "buf", "image", "write",
     "after"};
 
+// What the first difference of each kind was: texts that never go away. (nullptr: there was none.)
+using DiffWhat = std::array<const char*, DiffCount>;
+
 inline constexpr uint32_t                              BufReasonCount = 8; // RenderExecutor::DrawTemplateBufStats
 inline constexpr std::array<const char*, BufReasonCount> BufReasonNames {
     "vsharp", "written", "formatted", "no-rebind", "map-gen", "buf-alive", "cpu-dirty", "clamped0"};
@@ -102,18 +105,23 @@ enum Field : uint32_t {
 	BufSame,
 	BufFull,
 	NewCombo,
+	// Of the hits: those whose draw command was really recorded, and those given up on purpose before it. Every hit is one of
+	// them, or it is a draw that is missing in the picture. (Behind Reasons: they are read after the hits, see Count.)
+	Drawn,
+	GivenUp,
 	Entries, // valid entries of the table now: the only one that can also fall
 	FieldCount
 };
 using Sums = std::array<uint64_t, FieldCount>;
 
-// One thread writes, any thread may read.
+// One thread writes, any thread may read. (Release and acquire: who sees a hit also sees that every hit before it was drawn or
+// given up. On x86 these are the same instructions as without.)
 class Count {
 public:
 	void Add(uint64_t more = 1u) noexcept {
-		m_value.store(m_value.load(std::memory_order_relaxed) + more, std::memory_order_relaxed);
+		m_value.store(m_value.load(std::memory_order_relaxed) + more, std::memory_order_release);
 	}
-	[[nodiscard]] uint64_t Get() const noexcept { return m_value.load(std::memory_order_relaxed); }
+	[[nodiscard]] uint64_t Get() const noexcept { return m_value.load(std::memory_order_acquire); }
 
 private:
 	static_assert(std::atomic<uint64_t>::is_always_lock_free);
@@ -179,7 +187,7 @@ struct WorkerDraws {
 // The line. `window`: what is new since the last one; `all`: since the start; `us_per_tsc`: 0 = unknown.
 [[nodiscard]] inline std::string Line(const Sums& window, const Sums& all, double us_per_tsc, uint64_t ticks,
                                       uint64_t frames, uint32_t tables, uint64_t table_bytes,
-                                      const WorkerDraws& workers = {}) {
+                                      const WorkerDraws& workers = {}, const DiffWhat& first = {}) {
 	std::string line;
 	char        text[256];
 	const auto  add = [&line, &text](const char* format, auto... values) {
@@ -247,10 +255,24 @@ struct WorkerDraws {
 	// (New parts go behind the old ones: tools and people read those.)
 	if (all[Checked] != 0 || differ != 0) {
 		line += " | diff:"; // as verify-diff, since the start
-		if (!named(DiffNames, Diffs, all, 0)) {
+		if (differ == 0) {
 			line += " none";
 		}
+		for (uint32_t i = 0; i < DiffCount; i++) {
+			if (all[Diffs + i] == 0) {
+				continue;
+			}
+			add(" %s=%" PRIu64, DiffNames[i], all[Diffs + i]);
+			if (first[i] != nullptr) { // "buf=227(pre-sync-kept-cpu-dirty)": without blanks, they stand between the fields
+				std::string what = first[i];
+				std::replace(what.begin(), what.end(), ' ', '-');
+				add("(%s)", what.c_str());
+			}
+		}
 	}
+	// Since the start, for the launcher (tries.inc): `of` hits are drawn or given up. A thread that is between its hit and its
+	// draw while the line is made is short of one: at most one for each table.
+	add(" | drawn=%" PRIu64 " given-up=%" PRIu64 " of=%" PRIu64, all[Drawn], all[GivenUp], all[Reasons + uint32_t {Hit}]);
 	add(" | tables=%u MiB=%.1f", tables, static_cast<double>(table_bytes) / (1024.0 * 1024.0));
 	// (Nothing is off because of Multi-thread rendering.)
 	if (workers.all == 0) {
@@ -319,6 +341,12 @@ public:
 		return number <= 128u ? number : 0u;
 	}
 
+	// A difference of this kind, before it is counted. The first one's name stays in every line: a report has the last line only.
+	void NameDiff(Diff diff, const char* what) noexcept {
+		const char* none = nullptr;
+		(void)m_first_diffs[diff].compare_exchange_strong(none, what, std::memory_order_relaxed);
+	}
+
 private:
 	static int64_t Clock() noexcept {
 		return std::chrono::duration_cast<std::chrono::nanoseconds>(
@@ -355,8 +383,12 @@ private:
 			workers.hits += lane.hits.Get();
 			workers.all += lane.asked.Get();
 		}
+		DiffWhat first {};
+		for (uint32_t i = 0; i < DiffCount; i++) {
+			first[i] = m_first_diffs[i].load(std::memory_order_relaxed);
+		}
 		auto line = Line(window, all, us_per_tsc, since(now.tick, m_begin.tick), since(now.frame, m_begin.frame),
-		                 static_cast<uint32_t>(m_threads.size()), bytes, {workers.hits - m_said_workers.hits, workers.all - m_said_workers.all, workers.all});
+		                 static_cast<uint32_t>(m_threads.size()), bytes, {workers.hits - m_said_workers.hits, workers.all - m_said_workers.all, workers.all}, first);
 		m_said         = all;
 		m_said_workers = workers;
 		Begin(now, clock);
@@ -380,6 +412,7 @@ private:
 	bool                                 m_started     = false;
 	std::atomic<int64_t>                 m_due {INT64_MAX};
 	std::atomic<uint32_t>                m_diff_lines {0};
+	std::array<std::atomic<const char*>, DiffCount> m_first_diffs {};
 };
 
 // (Never destroyed: an executor may end after the program's other static objects.)

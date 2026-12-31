@@ -838,6 +838,7 @@ public: // the template types are used by file-local helpers in renderDraw.cpp
 		bool                 hit           = false;
 		bool                 eligible      = false;
 		bool                 should_record = false;
+		bool                 undrawn       = false; // A hit that is not drawn yet, nor given up.
 		uint32_t             slot          = 0;
 		std::array<uint64_t, 2> key {};
 		uint64_t             start_tsc     = 0;
@@ -966,6 +967,8 @@ private:
 	bool                  m_draw_template_changing = false;
 	std::vector<uint32_t> m_draw_template_fork_slots;
 	void                  NoteDrawTemplateChange();
+	// The hit of this draw is over: its command is recorded, or it is given up on purpose. Nothing else may end one.
+	void                  EndTemplateHit(bool drawn) noexcept;
 	void                  DropDrawTemplate(uint32_t slot);
 
 	RenderContext&                        m_context;

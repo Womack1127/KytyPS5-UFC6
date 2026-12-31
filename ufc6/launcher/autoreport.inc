@@ -1462,7 +1462,7 @@ void LaunchAutoReportTest(int what)
     g_ownVer = !what ? BRAND_VERSION : what == 4 ? L"v1.4" : L"v1.4-test1";
     g_testKey = 1; RegDeleteKeyW(HKEY_CURRENT_USER, Key()); g_testKey = what != 0;
     g_autoDry = what >= 6; g_autoFake = NULL; g_autoRun = 0; g_regLeft = -1;
-    if (what >= 6) { if (what != 7) LaunchAutoReportSet(1); RegWriteStr(L"launch.report_due", L"test"); RegWriteStr(L"launch.try_game", what == 8 ? L"3|1|1|0|v1.4-test1|test" : L"0|1|1|0|v1.4-test1|test"); if (what == 8) RegWriteStr(L"launch.try_state", L"v1.4-test1|0|2|0|0,0,0,0|1,1,0,0"); }   /* and it had the arm "desc" (tries.inc) */
+    if (what >= 6) { if (what != 7) LaunchAutoReportSet(1); RegWriteStr(L"launch.report_due", L"test"); RegWriteStr(L"launch.try_game", what == 8 ? L"3|2|1|0|v1.4-test1|test" : L"0|2|1|0|v1.4-test1|test"); if (what == 8) RegWriteStr(L"launch.try_state", L"v1.4-test1|1|0|0|0,0,0,0|1,0,1,0"); }   /* and it had the arm "check" (tries.inc) */
     if (what != 1 && what != 2) return;
     LaunchAutoReportSet(what == 1); RegWriteStr(L"launch.report_time", L"2026-12-06 14:02"); RegWriteDword(L"launch.report_sent", what == 1);
 }

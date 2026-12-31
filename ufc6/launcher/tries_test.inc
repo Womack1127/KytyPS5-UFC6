@@ -69,6 +69,8 @@ static int TtFirst(const wchar_t *want) { if (wcscmp(g_tt.first, want)) { if (g_
    P normal, and the player says that the picture was wrong, X nobody saw it and the log is gone
    A check game has six times 30 seconds, two of them in menus, and 100,000 comparisons in the four of a fight:
    F fine, D one difference, L one only behind the last line, M one comparison less (and many in the menus), T only 3 windows of a fight, W ten minutes in menus,
+   and at the end of a game's log a line with what became of the stored draws: V all drawn, Y many given up, the rest drawn, B three on their way (one for each
+   thread), Q four that nobody drew, R the same in a check game that is fine but for that, J the same in a line that is cut in the middle of these counts, I in one that is not finished
    G all comparisons in menus, then a fight that adds none, S the same, but only 119 seconds, Z no gt-where lines, A no draw-template line, N the same, but it never drew, O the engine stays off
    arms: b d c w (draw) m (manual) - (none) */
 static int TtLog(char *log, char w)
@@ -86,10 +88,14 @@ static int TtLog(char *log, char w)
         if (w != 'Z') k += sprintf(log + k, "gt-where: first=21.9 wait=18.8 cpu=89 | regs=8.1 | draws=%d disp=322 fps=54 looks=2670\n", w == 'N' ? 99 : menu ? 999 - x : DRAWS[x]);
     }
     if (w == 'H') k += sprintf(log + k, "descriptor-buffer: blocks=1 reuse=2.0%% grows=0 verify-diff=2/900 | diff: hash=2\n");
+    {   static const char *const HITS = "VYBQRJI"; const char *is = strchr(HITS, w);
+        static const char *const SAYS[7] = { "drawn=61234 given-up=0 of=61234 | tables=3 MiB=178.4 mt=-\n", "drawn=41234 given-up=20000 of=61234 | tables=3 MiB=178.4 mt=-\n", "drawn=61200 given-up=31 of=61234 | tables=3 MiB=178.4 mt=-\n",
+            "drawn=61200 given-up=30 of=61234 | tables=3 MiB=178.4 mt=-\n", "drawn=61200 given-up=30 of=61234 | tables=3 MiB=178.4 mt=-\n", "drawn=6120 given-up=30 of=61234\n", "drawn=61200 given-up=30 of=61234 | tables=3 M" };
+        if (is) k += sprintf(log + k, "draw-template: hits=9/9 (100.0%%) entries=1 verify-diff=0/%d | miss: | %s", d, SAYS[is - HITS]); }
     if (w == 'L') k += sprintf(log + k, "draw-template verify-diff #1: bias: depth bias (tmpl=0x1 vs full=0x2)\n");
     if (w == 'f') k += sprintf(log + k, "--- Error ---\nsomething failed\n");
     if (w == 's') k += sprintf(log + k, "return from main = 0\n");
-    if (!strchr("cfgt", w)) k += sprintf(log + k, "%s", TT_BYE);
+    if (!strchr("cfgtI", w)) k += sprintf(log + k, "%s", TT_BYE);
     return k;
 }
 static int TtRun(const char *what)
@@ -105,6 +111,7 @@ static int TtRun(const char *what)
             LaunchGetLastSession(&g_tt.s); LaunchTryEnded(&g_tt.s); arm = pick;
         } else arm = TtGame(log, w == 'c' ? 0xC0000005u : w == 't' ? 1 : strchr("ugX", w) ? STILL_ACTIVE : 0, w == 'W' ? 600 : w == 'S' ? 119 : 180);
         if (w == 'P') { LaunchTryLooked(&g_tt.s, 1); LaunchTryLooked(&g_tt.s, 1); TrySummary(&g_tt.s, g_tt.first); }
+        if (w != 'X' && arm >= 0 && !EnvIs(g_tt.env, L"KYTY_DEBUG_DEVICE_FAULT_LITE", arm == TRY_CHECK || arm == TRY_DRAW ? L"1" : NULL)) return 0;
         if (arm < 0 || "bdcw-m"[arm] != what[i + 1]) { if (g_tt.dump) printf("%s\n  game %d (%c%c): arm %d\n", what, i / 3, w, what[i + 1], arm); return 0; }
         if (!what[i + 2]) break;
     }
@@ -116,27 +123,30 @@ static void TtNew(void) { g_tt.mt = 0; LaunchAutoReportTest(3); LaunchAutoReport
 static int TtStates(void)
 {
     static const struct { const char *games; const wchar_t *says; int code; } RUNS[] = {
-        { "nb", L"try=base | try-n=1 | try-mt=0", 9271 }, { "nb nd nd", L"try=desc | try-n=2 | try-mt=0", 9271 },
-        { "nb nd nd Fc nb nw nd nb nw nd nb", L"try=base | try-n=4 | try-mt=0", 9271 },
-        { "nb nd nd Mc", L"try=check | try-n=1 | try-mt=0", 9272 }, { "nb nd nd Mc nb nd Tc nb nd Fc nb nw", L"try=draw | try-n=1 | try-mt=0", 9272 },      /* not enough: again, not in every game */
-        { "nb nd nd Wc nb nd Wc nb nd Zc nb nd Wc", L"try=check | try-n=4 | try-mt=0", 9272 }, { "nb nd nd Wc nb nd Fc nb nw", L"try=draw | try-n=1 | try-mt=0", 9272 }, { "nb nd nd Gc nb nd Nc nb nd Gc", L"try=check | try-n=3 | try-mt=0", 9272 },
-        { "nb nd nd Wc nb nd Wc nb nd Zc nb nd Gc nb nd Wc nb nd nb nd", L"try=desc | try-n=8 | try-mt=0 | try-locked=check:undecided", 9272 },      /* the fifth without a decision is the last */
-        { "nb nd nd Wc nb nd Wc nb nd Zc nb nd Gc nb nd Fc nb nw", L"try=draw | try-n=1 | try-mt=0", 9272 }, { "nb nd nd Wc nb nd Wc nb nd Zc nb nd Gc nb nd Dc nb nd nb", L"try=base | try-n=7 | try-mt=0 | try-locked=draw:diff", 9272 },
-        { "nb nd nd Sc nb nd Sc nb nd Sc nb nd Sc nb nd Sc nb nd Sc nb nd Gc nb nd nb", L"try=base | try-n=9 | try-mt=0 | try-locked=check:undecided", 9272 },      /* a short one never is */      /* menus never unlock it, however long and however much is compared */
-        { "nb nd nd Fc nb Pw nb nd nb nd", L"try=desc | try-n=4 | try-mt=0 | try-locked=draw:look", 9274 }, { "nb Pd nb nb", L"try=base | try-n=3 | try-mt=0 | try-locked=desc:look", 9274 }, { "nb nd nd Fc nb nw Pd nb nb", L"try=base | try-n=4 | try-mt=0 | try-locked=desc:look", 9274 },
-        { "nb nd nd Fc nb cw nb Pd nb", L"try=base | try-n=4 | try-mt=0 | try-locked=desc:look,draw:crash", 9274 }, { "Pb nd nd Pc nb nb", L"try=base | try-n=3 | try-mt=0 | try-locked=desc:look", 9274 },      /* not in a game without one; in a check game it was "desc" */
-        { "nb nd nd Dc nb nd nb nd", L"try=desc | try-n=4 | try-mt=0 | try-locked=draw:diff", 9272 }, { "nb nd nd Lc nb nd", L"try=desc | try-n=3 | try-mt=0 | try-locked=draw:diff", 9272 },
-        { "nb nd nd Ac nb nd", L"try=desc | try-n=3 | try-mt=0 | try-locked=check:absent", 9272 }, { "nb nd nd Oc nb nb", L"try=base | try-n=3 | try-mt=0 | try-locked=desc:absent", 9272 },
-        { "cb cb nb cd nb nb nb", L"try=base | try-n=6 | try-mt=0 | try-locked=desc:crash", 9274 },                 /* a crash in a game without a try: the same again */
-        { "nb nd cd nb nb", L"try=base | try-n=3 | try-mt=0 | try-locked=desc:crash", 9274 }, { "nb nd nd cc nb nd nb", L"try=base | try-n=3 | try-mt=0 | try-locked=check:crash", 9274 },
-        { "nb nd nd Fc nb cw nb nd nb nd", L"try=desc | try-n=4 | try-mt=0 | try-locked=draw:crash", 9274 }, { "nb nd nd Fc nb nw cd nb nb", L"try=base | try-n=4 | try-mt=0 | try-locked=desc:crash", 9274 },
-        { "nb nd nd Dc nb cd nb nb", L"try=base | try-n=4 | try-mt=0 | try-locked=desc:crash,draw:diff", 9274 },
-        { "nb fd nb nb", L"try=base | try-n=3 | try-mt=0 | try-locked=desc:crash", 9273 }, { "nb sd nb nb", L"try=base | try-n=3 | try-mt=0 | try-locked=desc:unseen", 9273 }, { "nb gd nb", L"try=base | try-n=2 | try-mt=0 | try-locked=desc:unseen", 9273 }, { "nb td nb", L"try=base | try-n=2 | try-mt=0 | try-locked=desc:unseen", 9273 }, { "nb nd nd Fc nb gw nb cd", L"try=desc | try-n=3 | try-mt=0 | try-locked=desc:crash,draw:unseen", 9273 },
-        { "ub ud ud nc", L"try=check | try-n=1 | try-mt=0", 9273 }, { "gb gb sb fb nb", L"try=base | try-n=5 | try-mt=0", 9273 }, { "nb Xd nd nd", L"try=desc | try-n=3 | try-mt=0", 9273 } };
+        { "nb", L"try=base | try-n=1 | try-mt=0", 9271 }, { "nb nb nc", L"try=check | try-n=1 | try-mt=0", 9271 },
+        { "nb nb Fc nb nw nb nw nb nw nb", L"try=base | try-n=6 | try-mt=0", 9271 },                                  /* never "desc" by itself */
+        { "nb nb Mc", L"try=check | try-n=1 | try-mt=0", 9272 }, { "nb nb Mc nb nb Tc nb nb Fc nb nw", L"try=draw | try-n=1 | try-mt=0", 9272 },      /* not enough: again, not in every game */
+        { "nb nb Wc nb nb Wc nb nb Zc nb nb Wc", L"try=check | try-n=4 | try-mt=0", 9272 }, { "nb nb Wc nb nb Fc nb nw", L"try=draw | try-n=1 | try-mt=0", 9272 }, { "nb nb Gc nb nb Nc nb nb Gc", L"try=check | try-n=3 | try-mt=0", 9272 },
+        { "nb nb Wc nb nb Wc nb nb Zc nb nb Gc nb nb Wc nb nb nb", L"try=base | try-n=13 | try-mt=0 | try-locked=check:undecided", 9272 },      /* the fifth without a decision is the last */
+        { "nb nb Wc nb nb Wc nb nb Zc nb nb Gc nb nb Fc nb nw", L"try=draw | try-n=1 | try-mt=0", 9272 }, { "nb nb Wc nb nb Wc nb nb Zc nb nb Gc nb nb Dc nb nb", L"try=base | try-n=12 | try-mt=0 | try-locked=draw:diff", 9272 },
+        { "nb nb Sc nb nb Sc nb nb Sc nb nb Sc nb nb Sc nb nb Sc nb nb Gc nb nb", L"try=base | try-n=16 | try-mt=0 | try-locked=check:undecided", 9272 },      /* a short one never is */
+        { "nb nb Sc nb nb Sc nb nb Sc nb nb Sc nb nb Sc nb nb Sc nb nb Sc nb nb Sc nb nb Sc nb nb Sc nb nb nb", L"try=base | try-n=23 | try-mt=0 | try-locked=check:undecided", 9272 },      /* but the tenth ends it */
+        { "nb nb Sc nb nb Sc nb nb Sc nb nb Sc nb nb Sc nb nb Sc nb nb Sc nb nb Sc nb nb Sc nb nb Fc nb nw", L"try=draw | try-n=1 | try-mt=0", 9272 }, { "nb nb Xc Xc Xc Xc Xc Xc Xc Xc Xc Xc nb nb", L"try=base | try-n=4 | try-mt=0 | try-locked=check:undecided", 9272 },      /* also when no log is left */      /* menus never unlock it, however long and however much is compared */
+        { "nb nb Fc nb Pw nb nb nb", L"try=base | try-n=6 | try-mt=0 | try-locked=draw:look", 9274 }, { "nb nb Pc nb nb", L"try=base | try-n=4 | try-mt=0 | try-locked=desc:look", 9274 }, { "nb nb Fc nb nw nb Pw nb nb", L"try=base | try-n=6 | try-mt=0 | try-locked=draw:look", 9274 },
+        { "Pb nb Pc nb nb", L"try=base | try-n=4 | try-mt=0 | try-locked=desc:look", 9274 },                          /* not in a game without one; in a check game it was "desc" */
+        { "nb nb Dc nb nb nb", L"try=base | try-n=5 | try-mt=0 | try-locked=draw:diff", 9272 }, { "nb nb Lc nb nb", L"try=base | try-n=4 | try-mt=0 | try-locked=draw:diff", 9272 },
+        /* what became of the stored draws: in a "draw" game, and in a check game; a line that says nothing is no fault */
+        { "nb nb Fc nb Vw nb Yw nb Bw nb Jw nb Iw nb nw nb", L"try=base | try-n=9 | try-mt=0", 9272 }, { "nb nb Fc nb Qw nb nb nb", L"try=base | try-n=6 | try-mt=0 | try-locked=draw:undrawn", 9272 },
+        { "nb nb Rc nb nb", L"try=base | try-n=4 | try-mt=0 | try-locked=draw:undrawn", 9272 }, { "Qb nb Vc nb Vw", L"try=draw | try-n=1 | try-mt=0", 9272 }, { "nb nb Jc nb nw", L"try=draw | try-n=1 | try-mt=0", 9272 },
+        { "nb nb Ac nb nb", L"try=base | try-n=4 | try-mt=0 | try-locked=check:absent", 9272 }, { "nb nb Oc nb nb", L"try=base | try-n=4 | try-mt=0 | try-locked=desc:absent", 9272 },
+        { "cb cb nb nb cc nb nb nb", L"try=base | try-n=7 | try-mt=0 | try-locked=check:crash", 9274 },               /* a crash in a game without a try: the same again */
+        { "nb nb cc nb nb", L"try=base | try-n=4 | try-mt=0 | try-locked=check:crash", 9274 }, { "nb nb Fc nb cw nb nb nb", L"try=base | try-n=6 | try-mt=0 | try-locked=draw:crash", 9274 }, { "nb nb Fc nb nw nb cw nb nb", L"try=base | try-n=6 | try-mt=0 | try-locked=draw:crash", 9274 },
+        { "nb nb fc nb nb", L"try=base | try-n=4 | try-mt=0 | try-locked=check:crash", 9273 }, { "nb nb sc nb nb", L"try=base | try-n=4 | try-mt=0 | try-locked=check:unseen", 9273 }, { "nb nb gc nb", L"try=base | try-n=3 | try-mt=0 | try-locked=check:unseen", 9273 }, { "nb nb tc nb", L"try=base | try-n=3 | try-mt=0 | try-locked=check:unseen", 9273 }, { "nb nb Fc nb gw nb nb", L"try=base | try-n=5 | try-mt=0 | try-locked=draw:unseen", 9273 },
+        { "ub nb uc ub uw ub", L"try=base | try-n=4 | try-mt=0", 9273 }, { "gb gb sb fb nb", L"try=base | try-n=5 | try-mt=0", 9273 }, { "nb nb Xc Fc nb Xw nw", L"try=draw | try-n=2 | try-mt=0", 9273 } };
     for (int i = 0; i < (int)(sizeof RUNS / sizeof RUNS[0]); i++) { TtNew(); if (!TtRun(RUNS[i].games) || !TtFirst(RUNS[i].says)) return RUNS[i].code; }
 
     /* the page after such a game, and only after it */
-    TtNew(); if (!TtRun("nb") || g_tt.s.tryOff || !TtRun("cd") || !g_tt.s.tryOff) return 9274;
+    TtNew(); if (!TtRun("nb") || g_tt.s.tryOff || !TtRun("nb cc") || !g_tt.s.tryOff) return 9274;
     {   wchar_t a[LADVICE]; LaunchCrashAdvice(&g_tt.s, LRISK_MT | LRISK_FG | LRISK_GEAR, a, LADVICE);
         if (!wcsstr(a, L"speed-up") || !wcsstr(a, L"is off on this PC now") || wcsstr(a, L"Multi-thread") || wcsstr(a, L"turn")) return 9274;
         LaunchGetLastSession(&g_tt.s); if (!g_tt.s.tryOff || g_tt.s.exitCode != 0xC0000005u) return 9274;      /* also when the launcher starts again */
@@ -145,16 +155,17 @@ static int TtStates(void)
 
     /* Multi-thread rendering on and off: "+" and "-" change the setting. What a check game found stays with its setting, a bad end and a wrong picture count for both */
     static const struct { const char *games; const wchar_t *says; int code; } MT[] = {
-        { "nb nd nd Fc nb nw + nb nd Wc nb nd Fc nb nw", L"try=draw | try-n=2 | try-mt=1", 9271 },                /* not carried over: a check game of its own first */
-        { "nb nd nd Fc nb + nb nd - nw nd", L"try=desc | try-n=4 | try-mt=0", 9271 }, { "+ nb nd nd Fc - nb + nb nw - nd Fc nb nw", L"try=draw | try-n=2 | try-mt=0", 9271 },      /* and kept */
-        { "nb + nb nd - nd nd + nd Fc nb nw - Fc", L"try=check | try-n=2 | try-mt=0", 9271 },                    /* both at their start */
-        { "nb nd nd Fc nb nw + nb nd Dc nb nd nb - nd nb nw", L"try=draw | try-n=2 | try-mt=0", 9271 },          /* a difference with it says nothing about games without it */
-        { "nb nd nd Fc nb nw + nb nd Dc nb", L"try=base | try-n=4 | try-mt=1 | try-locked=draw:diff", 9271 },
-        { "nb nd nd Fc nb cw + nb nd nb nd", L"try=desc | try-n=4 | try-mt=1 | try-locked=draw:crash", 9274 }, { "+ nb gd - nb nb", L"try=base | try-n=3 | try-mt=0 | try-locked=desc:unseen", 9274 },
-        { "nb nd nd Fc nb Pw + nb nd nb", L"try=base | try-n=4 | try-mt=1 | try-locked=draw:look", 9274 }, { "nb nd nd Fc nb + nb nd Fc nb cw - nb nd nb", L"try=base | try-n=6 | try-mt=0 | try-locked=draw:crash", 9274 },
-        { "nb nd nd Wc nb nd Wc nb nd Wc nb nd Wc + nb nd Wc nb nd Wc nb nd Wc nb nd Wc - nb nd Wc nb nd", L"try=desc | try-n=11 | try-mt=0 | try-locked=check:undecided", 9272 },      /* five for each */
-        { "nb nd nd Wc nb nd Wc nb nd Wc nb nd Wc nb nd Wc + nb nd Fc nb nw - nb nd nb", L"try=base | try-n=9 | try-mt=0 | try-locked=check:undecided", 9272 },
-        { "nb nd nd Hc nb nb + nb nd Fc nb nw", L"try=draw | try-n=1 | try-mt=1", 9272 }, { "nb nd nd Hc nb nb", L"try=base | try-n=3 | try-mt=0 | try-locked=desc:diff", 9272 } };
+        { "nb nb Fc nb nw + nb nb Wc nb nb Fc nb nw", L"try=draw | try-n=2 | try-mt=1", 9271 },                            /* not carried over: a check game of its own first */
+        { "nb nb Fc nb + nb nb Wc - nw nb", L"try=base | try-n=6 | try-mt=0", 9271 }, { "+ nb nb Fc - nb + nb nw - nb Fc nb nw", L"try=draw | try-n=2 | try-mt=0", 9271 },      /* and kept */
+        { "nb + nb - nb Wc nb + nb Fc nb nw - nb Fc", L"try=check | try-n=3 | try-mt=0", 9271 },                          /* both at their start */
+        { "nb nb Fc nb nw + nb nb Dc nb nb - nb nw", L"try=draw | try-n=2 | try-mt=0", 9271 },                         /* a difference with it says nothing about games without it */
+        { "nb nb Fc nb nw + nb nb Dc nb", L"try=base | try-n=6 | try-mt=1 | try-locked=draw:diff", 9271 }, { "nb nb Fc nb nw + nb nb Fc nb Qw nb nb - nb nw", L"try=draw | try-n=3 | try-mt=0", 9271 },
+        { "nb nb Fc nb cw + nb nb nb", L"try=base | try-n=6 | try-mt=1 | try-locked=draw:crash", 9274 }, { "+ nb nb gc - nb nb", L"try=base | try-n=4 | try-mt=0 | try-locked=check:unseen", 9274 },
+        { "nb nb Fc nb Pw + nb nb", L"try=base | try-n=5 | try-mt=1 | try-locked=draw:look", 9274 }, { "nb nb Fc nb + nb nb Fc nb cw - nb nb", L"try=base | try-n=8 | try-mt=0 | try-locked=draw:crash", 9274 },
+        { "nb nb Dc nb + nb nb Pc - nb nb", L"try=base | try-n=7 | try-mt=0 | try-locked=desc:look,draw:diff", 9274 },   /* its own reason beside the other setting's */
+        { "nb nb Wc nb nb Wc nb nb Wc nb nb Wc + nb nb Wc nb nb Wc nb nb Wc nb nb Wc - nb nb Wc nb nb", L"try=base | try-n=20 | try-mt=0 | try-locked=check:undecided", 9272 },      /* five for each */
+        { "nb nb Wc nb nb Wc nb nb Wc nb nb Wc nb nb Wc + nb nb Fc nb nw - nb nb", L"try=base | try-n=15 | try-mt=0 | try-locked=check:undecided", 9272 },
+        { "nb nb Hc nb nb + nb nb Fc nb nw", L"try=draw | try-n=1 | try-mt=1", 9272 }, { "nb nb Hc nb nb", L"try=base | try-n=4 | try-mt=0 | try-locked=desc:diff", 9272 } };
     for (int i = 0; i < (int)(sizeof MT / sizeof MT[0]); i++) {
         TtNew();
         for (const char *g = MT[i].games; *g; ) {
@@ -167,21 +178,21 @@ static int TtStates(void)
         if (!TtFirst(MT[i].says)) return MT[i].code;
     }
     TtNew(); if (!TtRun("nb")) return 9274;
-    g_tt.mt = 1; if (!TtRun("nb nd")) return 9274;                       /* taken back: for both */
+    g_tt.mt = 1; if (!TtRun("nb nb nc")) return 9274;                       /* taken back: for both */
     LaunchTryLooked(&g_tt.s, 1); { TryState t; TryStateRead(&t, 0); if (t.lock[TRY_DESC] != TL_LOOK) return 9274; LaunchTryLooked(&g_tt.s, 0); TryStateRead(&t, 0); if (t.lock[TRY_DESC]) return 9274; }
     LaunchTriesSet(0); if (!TtRun("n-") || !TtFirst(L"try=none | try-n=0 | try-mt=1")) return 9275;              /* also of a game without an arm */
 
     /* "The picture looked wrong": to be said only of the last game, and of one with another picture that ended normally */
-    {   static const struct { const char *games; int look; } LOOK[] = { { "nb", 0 }, { "nb nd", 1 }, { "nb ud", 1 }, { "nb Pd", 2 }, { "nb cd", 0 }, { "nb gd", 0 }, { "nb nd nd Fc", 1 }, { "nb nd nd Pc", 2 }, { "nb od", 0 }, { "nb nd nd Oc", 0 }, { "nb nd nd Ac", 0 }, { "nb nd nd Fc nb ow", 0 }, { "nb nd nd Fc nb nw", 1 }, { "nb nd nd Fc nb Pw", 2 }, { "nb nd nd Fc nb nw nd nb", 0 } };
+    {   static const struct { const char *games; int look; } LOOK[] = { { "nb", 0 }, { "nb nb nc", 1 }, { "nb nb uc", 1 }, { "nb nb Pc", 2 }, { "nb nb cc", 0 }, { "nb nb gc", 0 }, { "nb nb Fc", 1 }, { "nb nb oc", 0 }, { "nb nb Oc", 0 }, { "nb nb Ac", 0 }, { "nb nb Fc nb ow", 0 }, { "nb nb Fc nb nw", 1 }, { "nb nb Fc nb Pw", 2 }, { "nb nb Fc nb nw nb", 0 } };
         for (int i = 0; i < (int)(sizeof LOOK / sizeof LOOK[0]); i++) {
             TtNew(); if (!TtRun(LOOK[i].games) || g_tt.s.tryLook != LOOK[i].look) return 9274;
             LaunchGetLastSession(&g_tt.s); if (g_tt.s.tryLook != LOOK[i].look) return 9274;                /* also when the launcher starts again */
             RegWriteStr(L"launch.last_log", L"a game after it"); LaunchGetLastSession(&g_tt.s); LaunchTryLooked(&g_tt.s, 1); LaunchTryLooked(&g_tt.s, 0); if (g_tt.s.tryLook) return 9274; }
-        TtNew(); if (!TtRun("nb nd")) return 9274;
+        TtNew(); if (!TtRun("nb nb nc")) return 9274;
         g_ownVer = L"v1.4-test2"; LaunchGetLastSession(&g_tt.s); LaunchTryLooked(&g_tt.s, 1); if (g_tt.s.tryLook) return 9274; }      /* another version's game */
 
     /* and taken back: the state is what it was, letter by letter, as often as he likes; not after the next game */
-    static const char *const BACK[] = { "nb nd", "nb nd nd Fc", "nb nd nd Dc", "nb nd nd Fc nb nw", "nb nd nd Fc nb cw nb nd" };
+    static const char *const BACK[] = { "nb nb Mc", "nb nb Fc", "nb nb Dc", "nb nb Fc nb nw", "nb nb Fc nb nw nb nw" };
     for (int i = 0; i < 5; i++) {
         wchar_t was[200], now[200];
         TtNew(); if (!TtRun(BACK[i]) || !RegReadStr(L"launch.try_state", was, 200)) return 9274;
@@ -196,22 +207,42 @@ static int TtStates(void)
     }
 
     /* a next version starts from the beginning; the last game of the old one says nothing about it */
-    TtNew(); if (!TtRun("nb nd nd Dc cb")) return 9271;
-    g_ownVer = L"v1.4-test10"; if (!TtRun("nb nd") || !TtFirst(L"try=desc | try-n=1 | try-mt=0")) return 9271;
+    TtNew(); if (!TtRun("nb nb Dc cb")) return 9271;
+    g_ownVer = L"v1.4-test10"; if (!TtRun("nb nb nc") || !TtFirst(L"try=check | try-n=1 | try-mt=0")) return 9271;
     TtNew(); if (!TtRun("nb")) return 9271;
-    {   wchar_t p[MAX_PATH]; JoinPath(p, MAX_PATH, g_tt.c.runDir, L"old.log"); PutText(p, "x\n"); TryStarted(TRY_DESC, p, g_tt.mt); RegWriteStr(L"launch.last_log", p); RegWriteDword(L"launch.last_exit", 5);
+    {   wchar_t p[MAX_PATH]; JoinPath(p, MAX_PATH, g_tt.c.runDir, L"old.log"); PutText(p, "x\n"); TryStarted(TRY_CHECK, p, g_tt.mt); RegWriteStr(L"launch.last_log", p); RegWriteDword(L"launch.last_exit", 5);
         g_ownVer = L"v1.4-test2"; LaunchGetLastSession(&g_tt.s); LaunchTryEnded(&g_tt.s); DeleteFileW(p);
-        if (g_tt.s.tryOff || !TtRun("nb nd")) return 9271; }
+        if (g_tt.s.tryOff || !TtRun("nb nb nc")) return 9271; }
+
+    /* but descriptor buffers that crashed stay off, whichever arm had them; nothing else of an older version counts */
+    static const struct { const wchar_t *state, *mt; const char *games; const wchar_t *says; } OLD[] = {
+#define FRESH "nb nb Fc nb nw", L"try=draw | try-n=1 | try-mt=0"
+#define OFF "nb nb nb nb", L"try=base | try-n=4 | try-mt=0 | try-locked=desc:crash"
+        { L"v1.3.7-test8|2|0|0|0,1,1,1|4,1,0,0", NULL, OFF }, { L"v1.3.7-test8|2|0|0|0,0,1,1|4,1,1,0", NULL, OFF }, { L"v1.3.7-test8|2|0|0|0,1,1,2|4,1,1,0", NULL, OFF }, { L"v1.3.7-test9|2|0|0|0,0,1,1|4,0,2,0|0,0,2,0", NULL, OFF }, { L"v1.3.7-test9|1|0|0|0,0,0,0|4,0,2,0|0,0,1,0", NULL, FRESH }, { L"v1.3.7-test8|2|0|0|0,4,1,1|4,1,1,0", NULL, OFF },
+        { L"v1.3.7-test8|2|2|1|0,0,1,1|4,1,1,0", NULL, OFF }, { L"v1.3.7-test8|0|3|0|0,1,1,1|4,1,1,0", NULL, OFF },      /* places that its longer plans had */
+        { NULL, L"v1.3.7-test8|2|0|0|0,1,1,1|4,1,0,0", OFF }, { L"v1.3.7-test8|2|0|1|0,0,0,0|4,1,0,0", L"v1.3.7-test8|2|0|0|0,0,1,1|4,1,0,0", OFF }, { L"v1.4-test1|1|2|0|0,0,0,0|0,0,0,0", L"v1.3.7-test8|2|0|0|0,0,1,1|4,1,0,0", OFF },      /* a crash counts for both settings */
+        { L"v1.3.7-test8|2|0|0|0,5,5,5|4,1,0,0", NULL, FRESH }, { L"v1.3.7-test8|2|0|0|0,0,5,5|4,1,1,0", NULL, FRESH }, { L"v1.3.7-test8|2|0|0|0,0,0,2|4,1,1,0", NULL, FRESH }, { L"v1.3.7-test8|2|0|0|0,2,2,2|4,1,1,0", NULL, FRESH },
+        { L"v1.3.7-test8|2|0|1|0,0,0,1|4,1,1,1", NULL, FRESH }, { L"v1.3.7-test8|2|0|0|0,4,4,4|4,1,1,0", NULL, FRESH }, { L"v1.3.7-test8|2|0|0|0,0,6,6|4,1,5,0", NULL, FRESH }, { L"v1.3.7-test8|2|0|1|0,0,0,0|4,1,1,0", NULL, FRESH },
+        { L"v1.3.7-test8|2|0|0|0,1,1|4,1,0,0", NULL, FRESH }, { L"v1.3.7-test8|9|0|0|0,1,1,1|4,1,0,0", NULL, FRESH }, { L"v1.3.7-test8|2|0|0|0,1,1,1|4,1,0,0x", NULL, FRESH }, { L"v1.3.7-test8|2|0|0|0,1,1,99|4,1,0,0", NULL, FRESH },      /* damaged */
+        { L"v1.3.7-test8|2|0|0|1,1,1,1|4,1,0,0", NULL, FRESH }, { L"|2|0|0|0,1,1,1|4,1,0,0", NULL, FRESH }, { L"v1.3.7-test8", NULL, FRESH }, { L"v1.3.7-test8|2|0|0|0,1,1,1", NULL, FRESH }, { L"v1.4-test1|2|7|0|0,1,1,1|4,1,0,0", NULL, FRESH } };
+    for (int i = 0; i < (int)(sizeof OLD / sizeof OLD[0]); i++) {
+        TtNew(); if (OLD[i].state) RegWriteStr(L"launch.try_state", OLD[i].state); if (OLD[i].mt) RegWriteStr(L"launch.try_state_mt", OLD[i].mt);
+        if (!TtRun(OLD[i].games) || !TtFirst(OLD[i].says)) { if (g_tt.dump) printf("old %d\n", i); return 9274; }
+        if (wcsstr(OLD[i].says, L"locked")) for (int k = 0; k < 2; k++) {                                       /* and in the version after that one, with either setting */
+            g_ownVer = k ? L"v1.4-test3" : L"v1.4-test2"; g_tt.mt = k; if (!TtRun("nb nb nb") || !TtFirst(k ? L"try=base | try-n=3 | try-mt=1 | try-locked=desc:crash" : L"try=base | try-n=3 | try-mt=0 | try-locked=desc:crash")) return 9274; }
+    }
+#undef OFF
+#undef FRESH
 
     /* what is stored is broken: from the start, never an arm out of the blue */
-    static const wchar_t *const BROKEN[] = { L"", L"v1.4-test1", L"v1.4-test1|", L"v1.4-test1|2|1|1|0,0,0,0|1,1,1", L"v1.4-test1|3|0|1|0,0,0,0|1,1,1,1", L"v1.4-test1|2|3|1|0,0,0,0|1,1,1,1", L"v1.4-test1|2|1|1|0,0,0,9|1,1,1,1", L"v1.4-test1|2|1|1|1,0,0,0|1,1,1,1",
+    static const wchar_t *const BROKEN[] = { L"", L"v1.4-test1", L"v1.4-test1|", L"v1.4-test1|2|1|1|0,0,0,0|1,1,1", L"v1.4-test1|3|0|1|0,0,0,0|1,1,1,1", L"v1.4-test1|2|2|1|0,0,0,0|1,1,1,1", L"v1.4-test1|0|3|0|0,0,0,0|1,1,1,1", L"v1.4-test1|2|1|1|0,0,0,9|1,1,1,1", L"v1.4-test1|2|1|1|1,0,0,0|1,1,1,1",
         L"v1.4-test1|2|1|1|0,0,0,0|1,1,1,1x", L"v1.4-test1|2|1|1|0,0,0,0|1,1,1,1|1,1", L"v1.4-test1|2|1|1|0,0,0,0|1,1,1,1|1,1,1,x", L"v1.4-test1|2|1|1|0,0,0,0|1,1,1,1|1,1,1,1,1", L"v1.4-test1|2|1|1|0,0,0,0|1,1,1,99999999999", L"v1.4-test|2|1|1|0,0,0,0|1,1,1,1", L"v1.4-test1|-1|1|1|0,0,0,0|1,1,1,1", L"v1.4-test10|2|1|1|0,0,0,0|1,1,1,1" };
-    for (int i = 0; i < (int)(sizeof BROKEN / sizeof BROKEN[0]); i++) { TtNew(); RegWriteStr(L"launch.try_state", BROKEN[i]); if (!TtRun("nb nd")) return 9271; }
-    TtNew(); RegWriteStr(L"launch.try_state", L"v1.4-test1|2|1|1|0,0,0,0|1,1,1,1"); if (!TtRun("nw nd")) return 9271;
-    TtNew(); RegWriteStr(L"launch.try_state", L"v1.4-test1|2|1|1|0,0,0,0|1,1,1,1|0,1,0,3"); if (!TtRun("nw nd")) return 9271;
+    for (int i = 0; i < (int)(sizeof BROKEN / sizeof BROKEN[0]); i++) { TtNew(); RegWriteStr(L"launch.try_state", BROKEN[i]); if (!TtRun("nb nb nc")) return 9271; }
+    TtNew(); RegWriteStr(L"launch.try_state", L"v1.4-test1|2|1|1|0,0,0,0|1,1,1,1"); if (!TtRun("nw nb")) return 9271;
+    TtNew(); RegWriteStr(L"launch.try_state", L"v1.4-test1|2|1|1|0,0,0,0|1,1,1,1|0,1,0,3"); if (!TtRun("nw nb")) return 9271;
     TtNew(); RegWriteStr(L"launch.try_state", L"v1.4-test1|2|1|1|0,1,1,0|1,1,1,1"); if (!TtRun("nb nb")) return 9271;      /* contradictions: locked is what is built on something locked */
-    TtNew(); RegWriteStr(L"launch.try_state", L"v1.4-test1|0|3|0|0,1,0,0|1,1,1,1"); if (!TtRun("nb nb")) return 9271;
-    TtNew(); RegWriteStr(L"launch.try_state", L"v1.4-test1|2|1|0|0,0,0,0|1,1,1,1"); if (!TtRun("nd nb")) return 9271;      /* "draw" never without a check that was fine */
+    TtNew(); RegWriteStr(L"launch.try_state", L"v1.4-test1|0|1|0|0,1,0,0|1,1,1,1"); if (!TtRun("nb nb")) return 9271;
+    TtNew(); RegWriteStr(L"launch.try_state", L"v1.4-test1|2|1|0|0,0,0,0|1,1,1,1"); if (!TtRun("nb nb")) return 9271;      /* "draw" never without a check that was fine */
     return 0;
 }
 
@@ -241,6 +272,7 @@ static int TtChecks(void)
         { H(" verify-diff=0/900 | diff: none") FIGHT3 D("0/75000") D("0/100000") G("1000"), 600, TC_FINE }, { H("") FIGHT3 D("0/75000") D("0/100000") G("1000"), 600, TC_FINE }, { H(" verify-diff=?") FIGHT3 D("0/75000") D("0/100000") G("1000"), 600, TC_FINE },
         { H(" verify-diff=2/900 | diff: hash=2") H(" verify-diff=0/900") FIGHT3 D("0/75000") D("0/100000") G("1000"), 600, TC_HEAPS }, { H(" verify-diff=1") D("4/7"), 5, TC_HEAPS }, { "descriptor-buffer verify-diff #1: x\n" D("0/7"), 5, TC_HEAPS },
 #undef H
+        { FIGHT3 "draw-template: hits=1/2 (5.0%) verify-diff=270/900000 | miss: | diff: desc=43(descriptor-bytes-set0) buf=227(pre-sync-kept-cpu-dirty) | drawn=1 given-up=0 of=1 | tables=3\n" G("1500"), 600, TC_DIFF },      /* with a name of each kind */
         { D("0/") G("1500"), 600, TC_LONG }, { D("/100000"), 600, TC_LONG }, { D("0"), 600, TC_LONG }, { D("?/?"), 600, TC_LONG }, { D("1/7"), 5, TC_DIFF },
         { "x\n" G("1500"), 120, TC_NOTHING }, { "x\n" G("100"), 120, TC_NOTHING }, { "descriptor-buffer: x verify-diff=0/200000\nx draw-template: verify-diff=0/2\n" G("1500"), 120, TC_ABSENT },
         { "x\n" G("1500"), 119, TC_MORE }, { "x\n" G("1500"), -1, TC_MORE }, { "x\n" G("99"), 900, TC_LONG }, { "x\n" G("?"), 900, TC_LONG }, { "descriptor-buffer: x\n", 900, TC_LONG }, { "", 900, TC_LONG } };      /* it never drew: nobody knows */
@@ -249,6 +281,26 @@ static int TtChecks(void)
         b.n = (size_t)sprintf(t, "%s", CHECKS[i].log);
         if (TryCheck(&b, CHECKS[i].ran) != CHECKS[i].is) { if (g_tt.dump) printf("check %d\n", i); return 9272; }
     }
+    /* the counts of the stored draws, by themselves */
+#define E(ends) "draw-template: hits=1/2 (5.0%) entries=1 verify-diff=0/0 | miss: stages=1 | " ends
+#define TAIL " | tables=3 MiB=178.4 mt=-\n"
+    static const struct { const char *log; int is; } HITS[] = {
+        { E("drawn=61230 given-up=4 of=61234" TAIL), TH_FINE }, { E("drawn=61226 given-up=4 of=61234" TAIL), TH_LEFT }, { E("drawn=61227 given-up=4 of=61234" TAIL), TH_FINE }, { E("drawn=0 given-up=61234 of=61234" TAIL), TH_FINE },
+        { E("drawn=0 given-up=0 of=0" TAIL), TH_FINE }, { E("drawn=0 given-up=0 of=4" TAIL), TH_LEFT }, { E("drawn=61236 given-up=4 of=61234" TAIL), TH_FINE },                      /* more than hits: the line was made in between */
+        { D("0/0"), TH_UNKNOWN }, { E("tables=3 MiB=178.4 mt=-\n"), TH_UNKNOWN }, { "", TH_UNKNOWN }, { "gt-where: | drawn=1 given-up=1 of=900 |\n", TH_UNKNOWN },               /* an older engine's line, or none */
+        { E("drawn=6\n"), TH_UNKNOWN }, { E("drawn=61230\n"), TH_UNKNOWN }, { E("drawn=61230 given-\n"), TH_UNKNOWN }, { E("drawn=61230 given-up=\n"), TH_UNKNOWN }, { E("drawn=6 given-up=4 of=61234\n"), TH_UNKNOWN },   /* cut */
+        { E("drawn=61230 given-up=4 of=61234 |"), TH_UNKNOWN }, { E("drawn= given-up=4 of=61234" TAIL), TH_UNKNOWN }, { E("drawn=1 of=61234 given-up=4" TAIL), TH_UNKNOWN }, { E("drawn=x given-up=4 of=61234" TAIL), TH_UNKNOWN },
+        { E("diff: desc=43(descriptor-bytes-set0) buf=227(pre-sync-kept-cpu-dirty) | drawn=5 given-up=0 of=5" TAIL), TH_FINE }, { E("diff: buf=227(pre-sync-kept-cpu-dirty) | drawn=5 given-up=0 of=50" TAIL), TH_LEFT },
+        { E("drawn=5 given-up=0 of=5" TAIL) D("0/0") E("drawn=6\n"), TH_FINE }, { E("drawn=5 given-up=0 of=50" TAIL) E("drawn=100 given-up=0 of=100" TAIL), TH_LEFT },               /* what one line says, no other takes back */
+        { E("drawn=18000000000000000000 given-up=0 of=18000000000000000000" TAIL), TH_FINE } };
+    for (int i = 0; i < (int)(sizeof HITS / sizeof HITS[0]); i++) {
+        b.n = (size_t)sprintf(t, "%s", HITS[i].log);
+        if (TryHits(&b) != HITS[i].is) { if (g_tt.dump) printf("hits %d\n", i); return 9272; }
+    }
+    b.p = NULL; b.n = 0; if (TryHits(&b) != TH_UNKNOWN) return 9272;
+    b.p = t;
+#undef TAIL
+#undef E
 #undef D
 #undef G
 #undef FIGHT3
@@ -273,14 +325,14 @@ static int TtNone(void)
     static const char *const NOHAND[] = { "", "# KYTY_DRAW_TEMPLATE=1\n", "KYTY_WIN_POWER=0\nKYTY_DRAW_TEMPLATES=1\n", "KYTY_DRAW_TEMPLATE\n" };
     DWORD d; TryState t; wchar_t w[200], was[200];
 #define SAME() (RegReadStr(L"launch.try_state", w, 200) && !wcscmp(w, was))
-    TtNew(); if (!TtRun("nb nd") || !RegReadStr(L"launch.try_state", was, 200)) return 9271;
+    TtNew(); if (!TtRun("nb nb") || !RegReadStr(L"launch.try_state", was, 200)) return 9271;
     LaunchTriesSet(0); if (LaunchTriesOn() || !TtRun("n- c-") || !TtFirst(L"try=none | try-n=0 | try-mt=0") || g_tt.s.tryOff || !SAME()) return 9275;
     LaunchTriesSet(1); LaunchTriesAllow(0); if (!TtRun("n- c-") || !SAME()) return 9275;                 /* --readonly, --demo, --script */
     LaunchTriesAllow(1); LaunchAutoReportSet(0); if (!TtRun("n- c-") || !SAME()) return 9275;
     LaunchAutoReportSet(1);
     RegWriteDword(L"launch.last_exit", 5); RegWriteDword(L"launch.after_crash", 0); if (!LaunchAfterCrashPending() || TtStart() != 0 || TryPick(g_tt.envTxt, 1, 0) != TRY_NONE) return 9275;      /* the crash report run */
     if (!EnvIs(g_tt.env, L"KYTY_DEBUG_GPU_CHECKPOINTS", L"1")) return 9275;                              /* (it was one) */
-    LaunchSkipAfterCrash(); if (TtStart() != TRY_DESC || !SAME()) return 9275;                           /* and the same start without it */
+    LaunchSkipAfterCrash(); if (TtStart() != TRY_CHECK || !SAME()) return 9275;                           /* and the same start without it */
     RegWriteDword(L"launch.last_exit", 0);
     for (int i = 0; i < 4; i++) {
         PutText(g_tt.envTxt, HAND[i]);
@@ -293,28 +345,28 @@ static int TtNone(void)
         if (TtGame("x\n", 0, 500) != TRY_MANUAL || !SAME()) return 9270;
         if (!EnvIs(g_tt.env, L"KYTY_DRAW_TEMPLATE", L"1") || !EnvIs(g_tt.env, L"KYTY_WIN_POWER", L"0") || !EnvIs(g_tt.env, L"KYTY_DESCRIPTOR_BUFFER", NULL)) return 9270;
     }
-    for (int i = 0; i < 4; i++) { PutText(g_tt.envTxt, NOHAND[i]); if (TtStart() != TRY_DESC) return 9270; }
+    for (int i = 0; i < 4; i++) { PutText(g_tt.envTxt, NOHAND[i]); if (TtStart() != TRY_CHECK) return 9270; }
     PutText(g_tt.envTxt, "");
-    if (!TtRun("nd Fc nb nw")) return 9275;                              /* it goes on where it was */
-    if (!TtRun("cd")) return 9275;                                       /* a game without an arm: what is locked is said all the same */
-    LaunchTriesSet(0); if (!TtRun("n-") || !TtFirst(L"try=none | try-n=0 | try-mt=0 | try-locked=desc:crash")) return 9275;
+    if (!TtRun("Fc nb nw")) return 9275;                              /* it goes on where it was */
+    if (!TtRun("nb cw")) return 9275;                                       /* a game without an arm: what is locked is said all the same */
+    LaunchTriesSet(0); if (!TtRun("n-") || !TtFirst(L"try=none | try-n=0 | try-mt=0 | try-locked=draw:crash")) return 9275;
 
     /* switched off in the middle: a game that has a try crashes after the player said no: it stays off all the same */
     for (int how = 0; how < 2; how++) {
-        TtNew(); if (!TtRun("nb") || TtStart() != TRY_DESC) return 9275;
-        TryStarted(TRY_DESC, g_tt.log, g_tt.mt); RegWriteDword(L"launch.last_exit", STILL_ACTIVE); LaunchGetLastSession(&g_tt.s);
+        TtNew(); if (!TtRun("nb nb") || TtStart() != TRY_CHECK) return 9275;
+        TryStarted(TRY_CHECK, g_tt.log, g_tt.mt); RegWriteDword(L"launch.last_exit", STILL_ACTIVE); LaunchGetLastSession(&g_tt.s);
         if (how) LaunchTriesSet(0); else LaunchAutoReportSet(0);
         RegWriteDword(L"launch.last_exit", 321); LaunchGetLastSession(&g_tt.s); LaunchTryEnded(&g_tt.s); if (!g_tt.s.tryOff) return 9275;
-        LaunchAutoReportSet(1); LaunchTriesSet(1); TryStateRead(&t, 0); if (t.lock[TRY_DESC] != TL_CRASH || !TtRun("nb nb")) return 9275;
+        LaunchAutoReportSet(1); LaunchTriesSet(1); TryStateRead(&t, 0); if (t.lock[TRY_CHECK] != TL_CRASH || !TtRun("nb nb")) return 9275;
     }
     /* the launcher was closed and opened again while the game runs: nothing is decided, and a second start gets no try */
-    TtNew(); if (!TtRun("nb") || !PutText(g_tt.log, "x\n")) return 9275;
+    TtNew(); if (!TtRun("nb nb") || !PutText(g_tt.log, "x\n")) return 9275;
     {   HANDLE h = CreateFileW(g_tt.log, GENERIC_WRITE, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL); if (h == INVALID_HANDLE_VALUE) return 9275;
-        TryStarted(TRY_DESC, g_tt.log, g_tt.mt); RegWriteDword(L"launch.last_exit", STILL_ACTIVE); LaunchGetLastSession(&g_tt.s); LaunchTryEnded(&g_tt.s); TryStateRead(&t, 0);
-        const int bad = g_tt.s.tryOff || t.lock[TRY_DESC] || TryPick(g_tt.envTxt, 0, g_tt.mt) != TRY_NONE || TtStart() != 0;
+        TryStarted(TRY_CHECK, g_tt.log, g_tt.mt); RegWriteDword(L"launch.last_exit", STILL_ACTIVE); LaunchGetLastSession(&g_tt.s); LaunchTryEnded(&g_tt.s); TryStateRead(&t, 0);
+        const int bad = g_tt.s.tryOff || t.lock[TRY_CHECK] || TryPick(g_tt.envTxt, 0, g_tt.mt) != TRY_NONE || TtStart() != 0;
         CloseHandle(h); if (bad) return 9275;
         RegWriteStr(L"launch.last_log", L"another"); RegWriteDword(L"launch.last_exit", 0);              /* a game was started since: this one's end is in its own log */
-        LaunchGetLastSession(&g_tt.s); LaunchTryEnded(&g_tt.s); TryStateRead(&t, 0); if (g_tt.s.tryOff || t.lock[TRY_DESC] != TL_UNSEEN) return 9275; }
+        LaunchGetLastSession(&g_tt.s); LaunchTryEnded(&g_tt.s); TryStateRead(&t, 0); if (g_tt.s.tryOff || t.lock[TRY_CHECK] != TL_UNSEEN) return 9275; }
 
     /* never asked, no form, a release: no switch is set, whatever stands there, and nothing is stored */
     for (int k = 0; k < 3; k++) {
@@ -332,6 +384,8 @@ static int TtNone(void)
 }
 
 /* What the reports have of it. */
+/* a name of each kind of difference, and the longest of its kind */
+#define NAMES "diff: pipe=1(pipeline) target=2(rt-depth-attachment) state=3(dynamic-state-is-not-there) bias=4(depth-bias) stencil=5(stencil-front) mask=6(color-write) push=7(upload-content) desc=43(descriptor-bytes-set0) buf=227(pre-sync-kept-cpu-dirty) image=8(image-layout-asked-for) write=9(write-stages) after=10(marks-of-the-dynamic-state)"
 static int TtReports(const wchar_t *run)
 {
     static char lg[24000], plain[MTEXT], text[MTEXT], line[1200]; static Measure m; AutoReport r; SweepNames none = { 0 }; Buf log = { 0 }, body = { 0 }; int k, n, bad = 0; char f0[600];
@@ -339,19 +393,19 @@ static int TtReports(const wchar_t *run)
     /* field 1: through LaunchAutoReport, as it goes out */
     TtNew(); g_autoPost = AtPost; ZeroMemory(&g_atPost, sizeof g_atPost); g_atPost.answer = 200; g_atPost.cfg = g_tt.c;
     AtJob(j, run, L"", L"Player");
-    if (!TtRun("nb nd cd")) bad = 9277;
+    if (!TtRun("nb nb Mc nb nb cc")) bad = 9277;
     LaunchAutoReport(j->v, &g_tt.c, j->extra, &g_tt.s, NULL, 0);
     for (int i = 0; i < 300 && !bad && !g_atPost.calls; i++) Sleep(20);
     AcquireSRWLockExclusive(&g_autoLock); ReleaseSRWLockExclusive(&g_autoLock);
-    {   Buf t = { 0 }; if (!bad && (g_atPost.calls != 1 || !AutoDecode(g_atPost.last.p, g_autoForm, 0, &t) || !strstr(t.p, " | try=desc | try-n=2 | try-mt=0 | try-locked=desc:crash | skipped="))) bad = 9277; free(t.p); }
+    {   Buf t = { 0 }; if (!bad && (g_atPost.calls != 1 || !AutoDecode(g_atPost.last.p, g_autoForm, 0, &t) || !strstr(t.p, " | try=check | try-n=2 | try-mt=0 | try-locked=check:crash | skipped="))) bad = 9277; free(t.p); }
     free(g_atPost.last.p); ZeroMemory(&g_atPost, sizeof g_atPost);
     if (bad) { free(j); return bad; }
 
     /* every arm reaches us: on one day one report of each after a normal end, three in all, two of games without an arm */
     static const struct { const char *games; const wchar_t *state; const char *sent; } DAY[] = {
-        { "nw nd nb gw nb nd", L"2|1|1|0,0,0,0", "111100" }, { "gw nb gd nb", L"2|1|1|0,0,0,0", "1110" }, { "sw nb", L"2|1|1|0,0,0,0", "11" }, { "cb nb", L"2|0|1|0,0,0,0", "11" },      /* what locks its arm is a bad end here, too, however short it was */
-        { "nb nw nd nb", L"2|0|1|0,0,0,0", "1110" }, { "nb nb nb", L"2|0|1|0,1,1,1", "100" }, { "nb nd nd Fc nb nw", L"0|0|0|0,0,0,0", "110100" }, { "n- n- n-", L"2|0|1|0,0,0,0", "110" }, { "n- n- nb nw", L"2|0|1|0,0,0,0", "1110" },
-        { "nb nw n- n-", L"2|0|1|0,0,0,0", "1110" }, { "nb nw cd cb fb fb nb", L"2|0|1|0,0,0,0", "1110100" } };      /* the last one: the same crash goes once, two after a bad end */
+        { "nw nb gw nb nb", L"2|1|1|0,0,0,0", "11100" }, { "gw nb nb", L"2|1|1|0,0,0,0", "110" }, { "gc nb nb", L"1|2|0|0,0,0,0", "110" }, { "sw nb", L"2|1|1|0,0,0,0", "11" }, { "cb nb", L"2|0|1|0,0,0,0", "11" },      /* what locks its arm is a bad end here, too, however short it was */
+        { "nb nw nb nw", L"2|0|1|0,0,0,0", "1100" }, { "nb nb nb", L"2|0|1|0,1,1,1", "100" }, { "nb nb Fc nb nw nb nw", L"0|0|0|0,0,0,0", "1010100" }, { "n- n- n-", L"2|0|1|0,0,0,0", "110" }, { "n- n- nb nw", L"2|0|1|0,0,0,0", "1110" },
+        { "nb nw n- n-", L"2|0|1|0,0,0,0", "1110" }, { "nb nw nb cw cb fb fb nb", L"2|0|1|0,0,0,0", "11010100" } };      /* the last one: the same crash goes once, two after a bad end */
     for (int i = 0; i < (int)(sizeof DAY / sizeof DAY[0]) && !bad; i++) {
         wchar_t w[200];
         TtNew(); g_autoPost = AtPost; ZeroMemory(&g_atPost, sizeof g_atPost); g_atPost.answer = 200; g_atPost.cfg = g_tt.c;
@@ -375,17 +429,27 @@ static int TtReports(const wchar_t *run)
         for (int i = 0; i < 3; i++) {
             k += SelfTestWindow(lg + k, i == 1 ? 1890 : 1600, 89, "15.3", 15);
             if (!with) continue;
-            sprintf(line, "0/%d | diff: none | tables=3", 1000 + i); k += sprintf(lg + k, TT_LINE "\r\n", line); k += sprintf(lg + k, "%s x=%d\r\n", TT_HEAPS, 2 * i); k += sprintf(lg + k, "%s x=%d\r\n%s", TT_HEAPS, 2 * i + 1, i == 2 ? "draw-template: hits=1/2 (5" : "");
+            sprintf(line, "0/%d | " NAMES " | drawn=61200 given-up=31 of=61234 | tables=3", 1000 + i); k += sprintf(lg + k, TT_LINE "\r\n", line); k += sprintf(lg + k, "%s x=%d\r\n", TT_HEAPS, 2 * i); k += sprintf(lg + k, "%s x=%d\r\n%s", TT_HEAPS, 2 * i + 1, i == 2 ? "draw-template: hits=1/2 (5" : "");
         }
         n = MeasureFind(lg, (size_t)k, &m); MeasureText(&m, NML, 1, with ? text : plain);
         if (n != (with ? 10 : 6) || m.none) bad = 9278;
     }
-    sprintf(line, "0/%d | diff: none | tables=3", 1002); k = sprintf(lg + 12000, TT_LINE "\n%s x=3\n%s x=4\n%s x=5", line, TT_HEAPS, TT_HEAPS, TT_HEAPS);   /* the last three, one behind the other */
+    sprintf(line, "0/%d | " NAMES " | drawn=61200 given-up=31 of=61234 | tables=3", 1002); k = sprintf(lg + 12000, TT_LINE "\n%s x=3\n%s x=4\n%s x=5", line, TT_HEAPS, TT_HEAPS, TT_HEAPS);   /* the last three, one behind the other */
     n = (int)strlen(plain); if (strncmp(text, plain, (size_t)n) || text[n] != '\n' || strcmp(text + n + 1, lg + 12000)) bad = 9278;
     k = sprintf(lg, "%s\n%s\r\n%s\r\n", TT_BYE, TT_OFF, TT_HEAPS); BufAdd(&log, lg, (size_t)k);      /* also what it says when it stays off */
     lstrcpynW(j->tries, L"try=check | try-n=1 | try-mt=0 | try-locked=desc:absent", 160);
     ZeroMemory(&r, sizeof r); AutoFill(&r, j, &log); AutoSweep(&r, &none, 1); AutoBody(&r, &AUTO_MADE, &body);
     if (AutoLeaks(&body, &AUTO_MADE, &none)) bad = 9278;
+    {   /* a lost graphics device: what the driver says of it is in the log's end */
+        static const char LOST[] = "gpu-last: newest: cs=db39121662e3ed4a x20\ndevice-fault-gds: [0x0]=0x59\ndevice-fault: result=0 addresses=2 vendors=1 description=x\n"
+            "device-fault-address: type=ReadInvalid address=0x0000000512340000 precision=0x1000\ndevice-fault-address: type=InstructionPointerFault address=0x00000002000be7a0 precision=0x20\n--- Error ---\nNot implemented (result != vk::Result::eSuccess) in masterSemaphore.cpp:422\n";
+        static const char *const TYPES[] = { "None", "ReadInvalid", "WriteInvalid", "ExecuteInvalid", "InstructionPointerUnknown", "InstructionPointerInvalid", "InstructionPointerFault" };
+        AutoReport q; Buf e = { 0 }; char end[2000]; BufAdd(&e, LOST, sizeof LOST - 1);
+        for (int i = 0; i < 7; i++) { sprintf(line, "device-fault-address: type=%s address=0x1234\n", TYPES[i]); BufAdd(&e, line, strlen(line)); }
+        LaunchLogEnding(LOST, end, sizeof end); if (!strstr(end, "device-fault-address: type=ReadInvalid address=0x0000000512340000 precision=0x1000\n") || !strstr(end, "device-fault: result=0")) bad = 9278;
+        ZeroMemory(&q, sizeof q); AutoFill(&q, j, &e); AutoSweep(&q, &none, 1);
+        if (!q.f[5].p || !strstr(q.f[5].p, "device-fault-address: type=ReadInvalid address=0x0000000512340000 precision=0x1000") || !strstr(q.f[5].p, "type=InstructionPointerFault address=0x00000002000be7a0 precision=0x20") || strchr(q.f[5].p, '<')) { bad = 9278; if (g_tt.dump) printf("%s", q.f[5].p); }
+        AutoFree(&q); free(e.p); }
     if (!r.f[3].p || !strstr(r.f[3].p, TT_OFF) || !strstr(r.f[3].p, TT_HEAPS)) bad = 9278;
     lstrcpynA(f0, r.f[0].p ? r.f[0].p : "", 600); if (!strstr(f0, " | try=check | try-n=1 | try-mt=0 | try-locked=desc:absent | skipped=0")) bad = 9277;
     AutoFree(&r); free(body.p); free(log.p); ZeroMemory(&body, sizeof body);
@@ -398,7 +462,7 @@ static int TtReports(const wchar_t *run)
 
     /* the player's own report: one line, only when that game had an arm */
     static const struct { const char *games, *hand, *says; } REP[] = {
-        { "nb", "", "  Speed-up tried in that game  base (game 1 of this kind)\r\n" }, { "nb nd nd Dc", "", "  Speed-up tried in that game  check (game 1 of this kind), locked: draw:diff\r\n" },
+        { "nb", "", "  Speed-up tried in that game  base (game 1 of this kind)\r\n" }, { "nb nb Dc", "", "  Speed-up tried in that game  check (game 1 of this kind), locked: draw:diff\r\n" },
         { "nm", "KYTY_DRAW_TEMPLATE=1\n", "  Speed-up tried in that game  manual (launcher-env.txt)\r\n" }, { NULL, "", "" } };
     for (int i = 0; i < 4 && !bad; i++) for (int release = 0; release < 2; release++) {
         Buf t = { 0 };
@@ -430,17 +494,21 @@ static int TtNoAnswer(void)
 static int TtLost(void)
 {
     static const struct { const char *games; const wchar_t *says; int look; } LOST[] = {
-        { "nb nd!nd nc", L"try=check | try-n=1 | try-mt=1", 1 }, { "nb nd!", L"try=desc | try-n=1 | try-mt=1", 0 }, { "nb nd?", L"try=desc | try-n=1 | try-mt=1", 0 }, { "nb nd ", L"try=desc | try-n=1 | try-mt=1", 1 },      /* on to the next; and no question about the picture */
-        { "nb cd!nd nc", L"try=check | try-n=1 | try-mt=1", 1 }, { "nb cd?nd nc", L"try=check | try-n=1 | try-mt=1", 1 }, { "nb fd!nd", L"try=desc | try-n=2 | try-mt=1", 1 }, { "nb gd!nd", L"try=desc | try-n=2 | try-mt=1", 1 }, { "nb td!nd", L"try=desc | try-n=2 | try-mt=1", 1 },      /* one of them never is a lock */
-        { "cb!nd", L"try=desc | try-n=1 | try-mt=1", 1 }, { "nb nd nd Fc nb cw!nd nb nw", L"try=draw | try-n=2 | try-mt=1", 1 },
-        { "nb nd nd Fc!nb nd Fc nb nw", L"try=draw | try-n=1 | try-mt=1", 1 },      /* a check game that was fine without the workers says nothing about a game with them */
-        { "nb nd nd Dc!nb nd nb", L"try=base | try-n=3 | try-mt=1 | try-locked=draw:diff", 0 }, { "nb nd nd Hc!nb nb", L"try=base | try-n=3 | try-mt=1 | try-locked=desc:diff", 0 }, { "nb nd nd Hc?nb nb", L"try=base | try-n=3 | try-mt=1 | try-locked=desc:diff", 0 },      /* a difference that was found is one */
-        { "nb nd nd Ac!nb nd nc", L"try=check | try-n=2 | try-mt=1", 1 }, { "nb nd nd Oc?nb nd nc", L"try=check | try-n=2 | try-mt=1", 1 },
-        { "nb cd!cd!nb nb", L"try=base | try-n=3 | try-mt=1 | try-locked=desc:crash", 0 }, { "nb cd!nd!nc nb nw cd!nb nb", L"try=base | try-n=4 | try-mt=1 | try-locked=desc:crash", 0 }, { "nb nd nd Fc nb cw!nd nb gw!nb nd nb", L"try=base | try-n=5 | try-mt=1 | try-locked=draw:unseen", 0 },      /* two bad ends more than without a speed-up are a lock, */
-        { "nb nd nd Fc nb cw!nd nb nw!nd nb nw", L"try=draw | try-n=3 | try-mt=1", 1 }, { "nb nd!nd!Fc nb nw nd!nb nw nd", L"try=desc | try-n=4 | try-mt=1", 1 },      /* but losses alone are none, */
-        { "cb!cd!cd!nc", L"try=check | try-n=1 | try-mt=1", 1 }, { "cb!cd!cd!cc!cb!cd!cc!nb", L"try=base | try-n=3 | try-mt=1", 0 }, { "cb!cd!cd!Wc nb cd!nb nb", L"try=base | try-n=4 | try-mt=1 | try-locked=desc:crash", 0 },      /* nor bad ends that games without one have as often */
-        { "cb nb cd!nd nc", L"try=check | try-n=1 | try-mt=1", 1 }, { "nb nd cd nb nb", L"try=base | try-n=3 | try-mt=1 | try-locked=desc:crash", 0 },      /* a bad end with the workers there is what it was */
-        { "nb nd nd Wc!nb nd Wc!nb nd nc!nb nd Wc!nb nd Wc!nb nd nb nd", L"try=desc | try-n=8 | try-mt=1 | try-locked=check:undecided", 1 }, { "nb nd nd Wc!nb nd Wc!nb nd nc!nb nd Wc!nb nd Fc nb nw", L"try=draw | try-n=1 | try-mt=1", 1 } };      /* five without a decision, and it is over: no slow games without end */
+        { "nb nb nc!", L"try=check | try-n=1 | try-mt=1", 0 }, { "nb nb nc?", L"try=check | try-n=1 | try-mt=1", 0 }, { "nb nb nc ", L"try=check | try-n=1 | try-mt=1", 1 },      /* no question about the picture */
+        { "nb nb Fc!nb nb Fc nb nw", L"try=draw | try-n=1 | try-mt=1", 1 }, { "nb nb Ac!nb nb nc", L"try=check | try-n=2 | try-mt=1", 1 }, { "nb nb Oc?nb nb nc", L"try=check | try-n=2 | try-mt=1", 1 },      /* what a check game did not find, or found fine, without the workers says nothing about a game with them */
+        { "nb nb cc!nb nb nc", L"try=check | try-n=2 | try-mt=1", 1 }, { "nb nb cc?nb nb nc", L"try=check | try-n=2 | try-mt=1", 1 }, { "nb nb fc!nb nb nc", L"try=check | try-n=2 | try-mt=1", 1 }, { "nb nb gc!nb nb nc", L"try=check | try-n=2 | try-mt=1", 1 }, { "nb nb tc!nb nb nc", L"try=check | try-n=2 | try-mt=1", 1 },      /* one bad end never is a lock */
+        { "cb!nb nc", L"try=check | try-n=1 | try-mt=1", 1 }, { "nb nb Fc nb cw!nb nw", L"try=draw | try-n=2 | try-mt=1", 1 }, { "nb nb cc nb nb", L"try=base | try-n=4 | try-mt=1 | try-locked=check:crash", 0 },      /* (the last one: the workers are there) */
+        { "nb nb Dc!nb nb nb", L"try=base | try-n=5 | try-mt=1 | try-locked=draw:diff", 0 }, { "nb nb Hc!nb nb", L"try=base | try-n=4 | try-mt=1 | try-locked=desc:diff", 0 }, { "nb nb Hc?nb nb", L"try=base | try-n=4 | try-mt=1 | try-locked=desc:diff", 0 },      /* a fault that was found is one */
+        { "nb nb Rc!nb nb", L"try=base | try-n=4 | try-mt=1 | try-locked=draw:undrawn", 0 }, { "nb nb Fc nb Qw!nb nb", L"try=base | try-n=5 | try-mt=1 | try-locked=draw:undrawn", 0 }, { "nb nb Fc nb Bw!nb nw", L"try=draw | try-n=2 | try-mt=1", 1 },
+        { "nb nb cc!nb nb cc!nb nb", L"try=base | try-n=6 | try-mt=1 | try-locked=check:crash", 0 }, { "nb nb Fc nb cw!nb gw!nb nb", L"try=base | try-n=6 | try-mt=1 | try-locked=draw:unseen", 0 },      /* bad ends clearly more often than without a speed-up are a lock */
+        { "nb nb Fc nb cw!nb nw!nb nw", L"try=draw | try-n=3 | try-mt=1", 1 }, { "nb nb nc!nb nb Fc nb nw!nb nw!nb nw", L"try=draw | try-n=3 | try-mt=1", 1 },      /* losses alone are none */
+        { "nb nb nc!nb nb nc!nb nb cc!nb nb nc", L"try=check | try-n=4 | try-mt=1", 1 },
+        { "cb!cb!cc!cb!cb!cc!nb", L"try=base | try-n=5 | try-mt=1", 0 }, { "cb!cb!Fc cb!cw!cb!cw!cb!cw!nb", L"try=base | try-n=6 | try-mt=1", 0 },      /* nor bad ends that games without one have as often, */
+        { "cb!nb cc!cb!nb cc!cb!nb cc!nb", L"try=base | try-n=7 | try-mt=1", 0 }, { "cb!nb cc!cb!nb cc!cb!nb cc!cb!nb cc!nb", L"try=base | try-n=9 | try-mt=1 | try-locked=check:crash", 0 },      /* but always against every second time is one, though these are as many: there are two games without for each check game */
+        { "nb nb Wc!nb nb Wc!nb nb nc!nb nb Wc!nb nb Wc!nb nb nb", L"try=base | try-n=13 | try-mt=1 | try-locked=check:undecided", 0 }, { "nb nb Wc!nb nb Wc!nb nb nc!nb nb Wc!nb nb Fc nb nw", L"try=draw | try-n=1 | try-mt=1", 1 },      /* five without a decision, and it is over: */
+        { "nb nb Sc!nb nb Sc!nb nb Sc!nb nb Sc!nb nb Sc!nb nb nb", L"try=base | try-n=13 | try-mt=1 | try-locked=check:undecided", 0 }, { "nb nb Sc nb nb Sc nb nb Sc nb nb Sc nb nb Sc!nb nb nb", L"try=base | try-n=13 | try-mt=1 | try-locked=check:undecided", 0 },      /* also when they were short: the limit of ten is for games that kept the workers */
+        { "nb nb Sc!nb nb Sc nb nb Sc nb nb Sc nb nb Sc nb nb Sc nb nb Wc nb nb nb", L"try=base | try-n=17 | try-mt=1 | try-locked=check:undecided", 0 },
+        { "cb!cb!cc!cb!cb!cc!cb!cb!cc!cb!cb!cc!cb!cb!cc!cb!cb!cb!", L"try=base | try-n=13 | try-mt=1 | try-locked=check:undecided", 0 } };      /* a PC on which every game ends so */
     static char log[60000], line[1200];
     for (int i = 0; i < (int)(sizeof LOST / sizeof LOST[0]); i++) {
         TtNew(); g_tt.mt = 1;
@@ -449,20 +517,32 @@ static int TtLost(void)
             if (g[2] == '!') sprintf(line, "fork-draws: the second drawing thread does not come back (stopping for: submit; its last wait: none). The game goes on without it: Multi-thread rendering is off until the next start.\nthread-stacks: the second drawing thread is stuck\n  Thread_Gpu: a::b\n");
             else sprintf(line, "gt-fork: s=30.0 frames=1620 draws=100 workers=%d off=%d given=0 | now=0/0\n", g[2] != '?' ? 2 : 1, g[2] == '?');
             memmove(log + strlen(line) + 13, log + 13, (size_t)k - 12); memcpy(log + 13, line, strlen(line));      /* behind "Fork build x" */
-            const int arm = TtGame(log, w == 'c' ? 0xC0000005u : w == 't' ? 1 : w == 'g' ? STILL_ACTIVE : 0, w == 'W' ? 600 : 180);
+            const int arm = TtGame(log, w == 'c' ? 0xC0000005u : w == 't' ? 1 : w == 'g' ? STILL_ACTIVE : 0, w == 'W' ? 600 : w == 'S' ? 119 : 180);
             if (arm < 0 || "bdcw"[arm] != g[1] || (g[2] && g[2] != ' ' && g_tt.s.tryLook)) { if (g_tt.dump) printf("%s, at %s: arm %d\n", LOST[i].games, g, arm); return 9314; }
             if (!g[2]) break;
         }
         if (!TtFirst(LOST[i].says) || g_tt.s.tryLook != LOST[i].look) { if (g_tt.dump) printf("%s: look %d\n", LOST[i].games, g_tt.s.tryLook); return 9314; }
     }
-    /* a crash and a difference in one check game: both count, with and without the workers */
+    /* a crash and a difference in one check game: both count, with and without the workers; and the crash goes into the next version */
     for (int lost = 0; lost < 2; lost++) {
         TryState t; const int k = TtLog(log, 'H'); TtNew(); g_tt.mt = 1;
-        if (!TtRun("nb nd nd")) return 9314;
+        if (!TtRun("nb nb")) return 9314;
         if (lost) sprintf(log + k, "gt-fork: s=30.0 frames=1620 draws=100 workers=1 off=1 given=0 | now=0/0\n");
         if (TtGame(log, 0xC0000005u, 180) != TRY_CHECK) return 9314;
         TryStateRead(&t, 1); if (t.lock[TRY_DESC] != TL_DIFF || t.lock[TRY_CHECK] != (lost ? TL_DIFF : TL_CRASH) || t.bad[TRY_CHECK] != lost) return 9314;
         TryStateRead(&t, 0); if (t.lock[TRY_DESC] || t.lock[TRY_CHECK] != (lost ? TL_NO : TL_CRASH)) return 9314;      /* the crash counts for both settings */
+        g_ownVer = L"v1.4-test2"; TryStateRead(&t, 1); if (t.lock[TRY_DESC] != (lost ? TL_NO : TL_CRASH)) return 9314;
+    }
+    /* the same after two bad ends of games that lost the workers; one of them goes nowhere, and neither does what was counted */
+    for (int bad = 1; bad < 3; bad++) {
+        TryState t; TtNew(); g_tt.mt = 1;
+        for (int i = 0; i < bad; i++) {
+            if (!TtRun("nb nb")) return 9314;
+            sprintf(log + TtLog(log, 'c'), "gt-fork: s=30.0 frames=1620 draws=100 workers=1 off=1 given=0 | now=0/0\n");
+            if (TtGame(log, 0xC0000005u, 180) != TRY_CHECK || g_tt.s.tryOff != (i == 1)) return 9314;
+        }
+        TryStateRead(&t, 1); if (t.bad[TRY_CHECK] != bad || (t.lock[TRY_CHECK] == TL_CRASH) != (bad == 2)) return 9314;
+        g_ownVer = L"v1.4-test2"; TryStateRead(&t, 1); if (t.bad[TRY_CHECK] || (t.lock[TRY_DESC] == TL_CRASH) != (bad == 2)) return 9314;
     }
     return 0;
 }
