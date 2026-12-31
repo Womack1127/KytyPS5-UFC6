@@ -23,6 +23,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <bit>
 #include <chrono>
 #include <mutex>
 #include <cmath>
@@ -153,8 +154,21 @@ public:
 	// Two players, player 1: his gamepad was unplugged, or he has one again. In between the game is told that he has no
 	// controller, as on a console, until he presses a key: then he plays on with the keyboard, which is always his.
 	void SetLost(bool lost);
-	void ReadState(ControllerState* state, bool* flag, int* count);
+	// counted: false when it is the second half of a PadRead (see Watch).
+	void ReadState(ControllerState* state, bool* flag, int* count, bool counted = true);
 	int  ReadStates(ControllerState* states, int states_num, bool* flag, int* count);
+
+	// For the "pad-player" lines (PlayersWatched): what the game's reads saw of this player's presses.
+	struct Watch {
+		uint32_t state_reads = 0; // scePadReadState: the newest state only
+		uint32_t list_reads  = 0; // scePadRead: every state since the last read
+		uint64_t longest_ms  = 0; // from one read to the next
+		uint32_t presses     = 0;
+		uint32_t lost        = 0; // pressed and let go between two reads of the newest state: the game never saw them
+		uint32_t full        = 0; // reads that found the list full: what was before it is gone
+	};
+	// The numbers since the last call. *lost: the game is told that this player has no controller.
+	Watch TakeWatch(bool* lost);
 
 private:
 	static constexpr uint32_t STATES_MAX = 64;
@@ -170,6 +184,8 @@ private:
 	void UpdateTriggerEffectState();
 	// What the game is told; the caller holds m_mutex.
 	bool Present();
+	// Counts a read; the caller holds m_mutex.
+	void WatchRead(bool list);
 
 	// The handle of this player's port and whether the arguments name it.
 	int  PortHandle() const { return PAD_HANDLE + m_player; }
@@ -208,6 +224,10 @@ private:
 	// See SetLost. (New members go here, at the end: the Parsectagon overlay reads m_active_id at its place in this class.)
 	bool m_lost    = false;
 	int  m_returns = 0; // Added to m_connected_count, which does not see him go: the keyboard keeps player 1 connected.
+	Watch    m_watch;
+	uint64_t m_watch_read_ms = 0; // when the game read last
+	uint64_t m_watch_time    = 0; // of the newest state that was looked at, and its buttons
+	uint32_t m_watch_buttons = 0;
 };
 
 static GameController* g_controller = nullptr;
@@ -232,6 +252,16 @@ static GameController* ForDevice(int id) {
 	return g_controller2 != nullptr && id >= 0 && id == g_p2_device.load(std::memory_order_relaxed)
 	           ? g_controller2
 	           : g_controller;
+}
+
+// KYTY_PAD_PLAYERS=1 (the launcher sets it in test versions), two players: every 30 seconds a "pad-player 1:" and a
+// "pad-player 2:" line (ReportPlayers). Nothing is counted without both.
+static bool PlayersWatched() {
+	static const bool wanted = [] {
+		const char* text = KYTY_GETENV("KYTY_PAD_PLAYERS");
+		return text != nullptr && text[0] != '\0' && std::strcmp(text, "0") != 0;
+	}();
+	return wanted && g_controller2 != nullptr;
 }
 
 // KYTY_DEBUG_PAD_TRIGGERS=1 prints the trigger effects the game sets and the trigger values.
@@ -1521,6 +1551,45 @@ bool GameController::Present() {
 	return m_connected && !m_lost;
 }
 
+void GameController::WatchRead(bool list) {
+	const auto now = SDL_GetTicks();
+	if (m_watch_read_ms != 0) {
+		m_watch.longest_ms = std::max<uint64_t>(m_watch.longest_ms, now - m_watch_read_ms);
+	}
+	m_watch_read_ms = now;
+	(list ? m_watch.list_reads : m_watch.state_reads)++;
+	if (m_states_num == 0) {
+		m_watch_buttons = m_state.buttons; // (A gamepad came or went.)
+		return;
+	}
+	const auto at = [this](uint32_t i) -> const ControllerState& { return m_states[(m_first_state + i) % STATES_MAX]; };
+	uint32_t   from = m_states_num;
+	while (from > 0 && at(from - 1).time > m_watch_time) {
+		from--;
+	}
+	m_watch.full += from == 0 && m_states_num == STATES_MAX;
+	uint32_t pressed = 0;
+	for (uint32_t i = from; i < m_states_num; i++) {
+		const uint32_t down = at(i).buttons & ~m_watch_buttons;
+		m_watch.presses += static_cast<uint32_t>(std::popcount(down));
+		if (!list) {
+			m_watch.lost += static_cast<uint32_t>(std::popcount(down & pressed)); // (Twice since the last read.)
+		}
+		pressed |= down;
+		m_watch_buttons = at(i).buttons;
+	}
+	if (!list) {
+		m_watch.lost += static_cast<uint32_t>(std::popcount(pressed & ~m_state.buttons));
+	}
+	m_watch_time = at(m_states_num - 1).time;
+}
+
+GameController::Watch GameController::TakeWatch(bool* lost) {
+	Common::LockGuard lock(m_mutex);
+	*lost = m_lost;
+	return std::exchange(m_watch, {});
+}
+
 void GameController::GetConnectionInfo(bool* flag, int* count) {
 	EXIT_IF(flag == nullptr);
 	EXIT_IF(count == nullptr);
@@ -1531,13 +1600,16 @@ void GameController::GetConnectionInfo(bool* flag, int* count) {
 	*count = m_connected_count + m_returns;
 }
 
-void GameController::ReadState(ControllerState* state, bool* flag, int* count) {
+void GameController::ReadState(ControllerState* state, bool* flag, int* count, bool counted) {
 	EXIT_IF(flag == nullptr);
 	EXIT_IF(count == nullptr);
 	EXIT_IF(state == nullptr);
 
 	Common::LockGuard lock(m_mutex);
 
+	if (counted && PlayersWatched()) {
+		WatchRead(false);
+	}
 	*flag  = Present();
 	*count = m_connected_count + m_returns;
 	*state = m_state;
@@ -1551,6 +1623,9 @@ int GameController::ReadStates(ControllerState* states, int states_num, bool* fl
 
 	Common::LockGuard lock(m_mutex);
 
+	if (PlayersWatched()) {
+		WatchRead(true);
+	}
 	*flag  = Present();
 	*count = m_connected_count + m_returns;
 
@@ -1603,11 +1678,21 @@ struct Seat {
 	PadIdentity last;
 };
 
+// For the "pad-player" lines.
+struct SeatCounts {
+	uint32_t unplugs = 0; // since the last line
+	uint32_t run_presses = 0, run_lost = 0, run_unplugs = 0;
+};
+
 struct Seats {
 	std::recursive_mutex mutex; // The window thread's, and EmergencyShutdown's.
 	std::array<Seat, 2>  seat;
 	std::vector<int>     waiting; // Further gamepads, in the order they came.
 	std::string          note_title, note_text;
+
+	std::array<SeatCounts, 2> counts;
+	uint32_t                  waiting_presses = 0; // since the last line
+	uint64_t                  report_at       = 0; // ms, 0: no line yet
 };
 Seats g_seats;
 
@@ -1698,6 +1783,7 @@ void DisconnectPlayers(int id) {
 	auto& seat = g_seats.seat[player];
 	seat.pad   = -1;
 	seat.lost  = true;
+	g_seats.counts[player].unplugs++;
 	if (player == 0) {
 		g_controller->Disconnect(id);
 	} else {
@@ -1737,6 +1823,81 @@ static void ReleaseSeats() {
 		g_seats.waiting.clear();
 		g_seats.seat = {};
 		g_seats.note_title.clear();
+		g_seats.counts          = {};
+		g_seats.waiting_presses = 0;
+		g_seats.report_at       = 0;
+	}
+}
+
+static const char* PadKind(int id) {
+	auto* pad = SDL_GetGamepadFromID(static_cast<SDL_JoystickID>(id));
+	switch (pad != nullptr ? SDL_GetGamepadType(pad) : SDL_GAMEPAD_TYPE_UNKNOWN) {
+		case SDL_GAMEPAD_TYPE_STANDARD: return "standard";
+		case SDL_GAMEPAD_TYPE_XBOX360: return "xbox360";
+		case SDL_GAMEPAD_TYPE_XBOXONE: return "xboxone";
+		case SDL_GAMEPAD_TYPE_PS3: return "ps3";
+		case SDL_GAMEPAD_TYPE_PS4: return "ps4";
+		case SDL_GAMEPAD_TYPE_PS5: return "ps5";
+		case SDL_GAMEPAD_TYPE_NINTENDO_SWITCH_PRO: return "switch";
+		default: return "other";
+	}
+}
+
+void NotePress(int id) {
+	if (PlayersWatched()) {
+		const std::scoped_lock lock(g_seats.mutex);
+		if (std::find(g_seats.waiting.begin(), g_seats.waiting.end(), id) != g_seats.waiting.end()) {
+			g_seats.waiting_presses++;
+		}
+	}
+}
+
+// The two lines when it is time for them, else nothing.
+static std::string PlayerLines() {
+	constexpr uint64_t EVERY_MS = 30'000;
+	if (!PlayersWatched()) {
+		return {};
+	}
+	const std::scoped_lock lock(g_seats.mutex);
+	const uint64_t         now = SDL_GetTicks();
+	if (now < g_seats.report_at) {
+		return {};
+	}
+	const bool first  = g_seats.report_at == 0;
+	g_seats.report_at = now + EVERY_MS;
+	if (first) {
+		return {};
+	}
+	std::string text;
+	uint32_t    reads = 0;
+	for (int i = 0; i < 2; i++) {
+		const auto& seat = g_seats.seat[i];
+		auto&       all  = g_seats.counts[i];
+		bool        lost = false;
+		const auto  seen = (i == 0 ? g_controller : g_controller2)->TakeWatch(&lost);
+		reads += seen.state_reads + seen.list_reads;
+		all.run_presses += seen.presses;
+		all.run_lost += seen.lost;
+		all.run_unplugs += all.unplugs;
+		std::array<char, 400> line {};
+		// (Letters, digits and plain signs only: the launcher's report takes no others, see MeasurePlain there.)
+		(void)std::snprintf(line.data(), line.size(),
+		                    "pad-player %d: %s, reads %u (list %u), longest pause %llu ms, presses %u, lost %u, full %u, unplugs %u | "
+		                    "run: presses %u, lost %u, unplugs %u",
+		                    i + 1, seat.pad >= 0 ? PadKind(seat.pad) : lost || (seat.lost && i == 1) ? "lost" : i == 0 ? "keyboard" : "none",
+		                    seen.state_reads + seen.list_reads, seen.list_reads, static_cast<unsigned long long>(seen.longest_ms), seen.presses,
+		                    seen.lost, seen.full, std::exchange(all.unplugs, 0), all.run_presses, all.run_lost, all.run_unplugs);
+		text += line.data();
+		text += i == 0 ? "\n" : " | waiting " + std::to_string(g_seats.waiting.size()) + ", their presses " + std::to_string(std::exchange(g_seats.waiting_presses, 0)) + "\n";
+	}
+	// None while the game reads nothing (it loads, or hangs): its last lines are what a problem report shows.
+	return reads != 0 ? text : std::string();
+}
+
+void ReportPlayers() {
+	if (const auto text = PlayerLines(); !text.empty()) {
+		std::fwrite(text.data(), 1, text.size(), stdout);
+		std::fflush(stdout);
 	}
 }
 
@@ -2222,7 +2383,7 @@ int KYTY_SYSV_ABI PadRead(int handle, PadData* data, int num) {
 
 	if (!connected || ret_num == 0) {
 		if (connected) {
-			controller->ReadState(&states[0], &connected, &connected_count);
+			controller->ReadState(&states[0], &connected, &connected_count, false);
 		}
 		ret_num = 1;
 	}

@@ -1974,6 +1974,8 @@ int LaunchStart(const int *v, const LaunchConfig *cfg, wchar_t *msg, int n)
     /* Test versions only: a graphics card that is short of room gets back what the engine only keeps for later (src/graphics/host_gpu/giveBack.h).
        The log's "card-memory:" lines say how much ("freed"). KYTY_CARD_GIVE_BACK=0 in launcher-env.txt turns it off. */
     Env(L"KYTY_CARD_GIVE_BACK", LaunchVerTest(g_ownVer) ? L"1" : NULL);
+    /* Test versions only: with two players, a "pad-player" line for each every 30 seconds (src/libs/controller.h, ReportPlayers). */
+    Env(L"KYTY_PAD_PLAYERS", LaunchVerTest(g_ownVer) ? L"1" : NULL);
 
     /* Test hook for switch bisects: <runDir>\launcher-env.txt, one KYTY_NAME=value per line (# = comment,
        empty value = unset), applied after everything above. */
@@ -2085,12 +2087,13 @@ static const struct { const char *start, *name; int kind; const char *last; } ME
     { "descriptor-buffer: ",   "descriptor-buffer", MK_THREE,   NULL }, { "descriptor-buffer: ", "descriptor-buffer", MK_MORE, NULL }, { "descriptor-buffer: ", "descriptor-buffer", MK_MORE, NULL },
     /* From here on (MW_EXTRA): for report.txt and the report that goes by itself. They are in the link when all others are, too; when they
        are not, no word says so: that word took room from a line that was in the link before there were these rows. */
+    { "pad-player 1: ",        "pad-player 1",      MK_NEWEST, NULL }, { "pad-player 2: ", "pad-player 2", MK_NEWEST, NULL },   /* only games with two players have them */
     { "core reserve: ",        "core reserve",      MK_NEWEST, NULL },
     { "fork-draws: forks=",    "fork-draws",        MK_BEFORE, "" },
     { "gt-fork:",              "gt-fork",           MK_WINDOW, "all" },           /* these two only with Multi-thread rendering, in this order (forkwhat.py) */
     { "gt-fork2:",             "gt-fork2",          MK_WINDOW, "both-prepared" },
 };
-enum { NML = sizeof MEASURES / sizeof MEASURES[0], MW_EXTRA = NML - 4, MW_FORK = NML - 2, NMORE = 3 };
+enum { NML = sizeof MEASURES / sizeof MEASURES[0], MW_EXTRA = NML - 6, MW_FORK = NML - 2, NMORE = 3 };
 
 /* A line of the play log that says nothing about why the game ended: empty, one of the two fixed lines, the counts
    behind a "hitch:" line (the long frames have a field of their own in the form, see LaunchWorstHitches), or one of the
@@ -2099,7 +2102,7 @@ enum { NML = sizeof MEASURES / sizeof MEASURES[0], MW_EXTRA = NML - 4, MW_FORK =
    "descriptor-buffer: " have other lines, too, that come once and stay: only the ones with the counts go. */
 static int LogLineIdle(const char *l, int n)
 {
-    static const char *const DROP[] = { "Please send this report", "--- Build ---", "hitch-detail: ", "latency: ", "latency-order: ", "card-memory: ",
+    static const char *const DROP[] = { "Please send this report", "--- Build ---", "hitch-detail: ", "latency: ", "latency-order: ", "card-memory: ", "pad-player 1: ", "pad-player 2: ",
         "draw-template: hits=", "descriptor-buffer: blocks=", "descriptor-buffer: all heaps=" };
     int blank = 1;
     for (int i = 0; i < n && blank; i++) blank = isspace((unsigned char)l[i]) != 0;
@@ -4011,21 +4014,24 @@ static int SelfTestMeasure(int rounds)
     static const char DRAWS[] = "fork-draws: forks=%d worker-draws=127088 gpu-thread-draws=291787 whole-runs=2100 wait=41.3 ms stamps-moved=0 dropped-forks=610 dropped-draws=15551 fed=120000 left=0 taken-back=400 forks2=2900 "
         "worker2-draws=60000 dropped2=210 | stops: end=2100 worker not started=410 image lookup=54 texel buffer=203 | not forked (draws in such runs 81234): short run=9000 image upload=12\r\n";
     static const char CORE[] = "core reserve: 6 physical cores, 6 fast: gpu=1 spec=1 worker=0\r\n";
+    static const char PADS[] = "pad-player 1: ps5, reads 3750 (list 0), longest pause 17 ms, presses %d, lost 0, full 0, unplugs 0 | run: presses 1212, lost 0, unplugs 1\r\n"
+        "pad-player 2: xbox360, reads 3750 (list 0), longest pause 17 ms, presses %d, lost 0, full 0, unplugs 0 | run: presses 1212, lost 0, unplugs 1 | waiting 0, their presses 0\r\n";
     static const char CRASH[] = "--- Error ---\r\nit failed\r\n";
     int k, n, all;
 
     /* a run with a menu, two fights, 30 seconds without a core (the heaviest of all), a menu */
     k = sprintf(lg, "%s%s", CORE, HEAD); k += sprintf(lg + k, FORK, 1); k += sprintf(lg + k, LAT, 1);
     k += SelfTestWindow(lg + k, 310, 89, "15.3", 15); k += sprintf(lg + k, DRAWS, 2); k += sprintf(lg + k, FORK, 2); k += sprintf(lg + k, CARD, "now", 30); k += sprintf(lg + k, "hitch: frame 1 took 90 ms: draws=4100 x\r\n");
-    k += SelfTestWindow(lg + k, 1700, 89, "15.3", 31); k += sprintf(lg + k, DRAWS, 3); k += sprintf(lg + k, FORK, 3); k += sprintf(lg + k, LAT, 2); k += sprintf(lg + k, CARD, "tight", 60);
+    k += SelfTestWindow(lg + k, 1700, 89, "15.3", 31); k += sprintf(lg + k, DRAWS, 3); k += sprintf(lg + k, FORK, 3); k += sprintf(lg + k, PADS, 1, 2); k += sprintf(lg + k, LAT, 2); k += sprintf(lg + k, CARD, "tight", 60);
     k += SelfTestWindow(lg + k, 1890, 89, "15.3", 31); k += sprintf(lg + k, DRAWS, 4); k += sprintf(lg + k, FORK, 4); k += sprintf(lg + k, CARD, "failed", 61); k += sprintf(lg + k, CARD, "tight", 90);
     k += SelfTestWindow(lg + k, 4000, 50, "15.3", 31); k += sprintf(lg + k, CARD, "now", 120);
-    k += SelfTestWindow(lg + k, 320, 89, "15.3", 15); k += sprintf(lg + k, LAT, 3); k += sprintf(lg + k, FORK, 5); sprintf(lg + k, "latency: n 4, out");
+    k += SelfTestWindow(lg + k, 320, 89, "15.3", 15); k += sprintf(lg + k, PADS, 3, 4); k += sprintf(lg + k, LAT, 3); k += sprintf(lg + k, FORK, 5); sprintf(lg + k, "latency: n 4, out");
     SelfTestWindow(text, 1890, 89, "15.3", 31);
     n = SelfTestTake(want, text, "gt-where: "); n += SelfTestTake(want + n, text, "gt-cache: "); n += SelfTestTake(want + n, text, "gt-buffers: "); n += SelfTestTake(want + n, HEAD, "memroutes: ");
     n += sprintf(want + n, "launcher: card-memory lines in this run: 2 tight, 1 failed\n");
     n += SelfTestTake(want + n, strstr(lg, "now at 120s") - 13, "card-memory: "); n += SelfTestTake(want + n, lg, "latency: n 3,"); n += SelfTestTake(want + n, text, "gt-stops: ");
     n += SelfTestTake(want + n, text, "gt-draw: "); n += SelfTestTake(want + n, HEAD, "windows-sched: "); n += SelfTestTake(want + n, lg, "fork-runs: s=5.0 frames=3 ");
+    sprintf(got, PADS, 3, 4); n += SelfTestTake(want + n, got, "pad-player 1: "); n += SelfTestTake(want + n, got, "pad-player 2: ");   /* the newest */
     n += SelfTestTake(want + n, CORE, "core reserve: "); n += SelfTestTake(want + n, lg, "fork-draws: forks=3 "); n += SelfTestTake(want + n, text, "gt-fork: "); n += SelfTestTake(want + n, text, "gt-fork2: ");
     want[n - 1] = 0;
     if (SelfTestFind(lg, &m) != MW_EXTRA - 4 || m.none) return 9240;           /* all kinds but those of a speed-up in testing (tries_test.inc) */
@@ -4460,6 +4466,7 @@ static int WinPowerStarts(const wchar_t *root, const char *miniPatch)
         if (!EnvIs(env, L"KYTY_WIN_POWER", STARTS[i].power)) return STARTS[i].code;
         if (!EnvIs(env, L"KYTY_WIN_PRIORITY", NULL)) return 9175;                /* only by hand */
         if (!EnvIs(env, L"KYTY_CARD_GIVE_BACK", LaunchVerTest(STARTS[i].ver) ? L"1" : NULL)) return 9177;   /* test versions only */
+        if (!EnvIs(env, L"KYTY_PAD_PLAYERS", LaunchVerTest(STARTS[i].ver) ? L"1" : NULL)) return 9417;
     }
     return 0;
 }

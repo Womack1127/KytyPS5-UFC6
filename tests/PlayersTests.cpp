@@ -9,11 +9,13 @@
 //   players_tests untold         KYTY_PAD_LOST=0
 #include <SDL3/SDL.h>
 #include <array>
+#include <atomic>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <map>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -44,7 +46,7 @@ struct Pad {
 	bool                   closed = false;
 };
 std::map<int, Pad> g_pads;
-Uint64             g_now = 1000; // ms
+std::atomic<Uint64> g_now {1000}; // ms
 } // namespace
 
 namespace Fake {
@@ -410,6 +412,106 @@ void TestWaiting() {
 	PlugIn(2, HOST); // Player 2 never had one: the next gamepad is player 1's, whatever it is.
 	Check(See(1).connected && !See(2).connected, "player 1 took another gamepad and became player 2");
 }
+
+// The "pad-player" lines: made-up reads and presses against what the lines say.
+void TestLines() {
+	Game game(true);
+	Pad  third = GUEST;
+	PlugIn(1, HOST);
+	PlugIn(2, GUEST);
+	PlugIn(3, third);
+	Check(PlayerLines().empty(), "a line at the very start");
+	g_now += 29'000;
+	Check(PlayerLines().empty(), "a line before 30 seconds");
+	(void)Read(1); // So that the 30 seconds have one read in front of them.
+	g_now += 1'500;
+	const auto start = PlayerLines();
+	Check(start.find("pad-player 1: ps5, reads 1 (list 0), longest pause 0 ms, presses 0, lost 0, full 0, unplugs 0 | run: presses 0, lost 0, unplugs 0\n") == 0,
+	      start.c_str());
+
+	// Player 1, newest state only: one press that is seen, one that is over before the read, one button twice between two reads.
+	(void)Press(1, SDL_GAMEPAD_BUTTON_SOUTH);
+	(void)Read(1);
+	Release(1, SDL_GAMEPAD_BUTTON_SOUTH);
+	(void)Read(1);
+	Tap(1, SDL_GAMEPAD_BUTTON_EAST);
+	(void)Read(1);
+	Tap(1, SDL_GAMEPAD_BUTTON_EAST);
+	(void)Press(1, SDL_GAMEPAD_BUTTON_EAST);
+	(void)Read(1);
+	(void)Read(1);
+	// Player 2, the list: the same short presses are all in it.
+	PadData list[64];
+	Tap(2, SDL_GAMEPAD_BUTTON_EAST);
+	Tap(2, SDL_GAMEPAD_BUTTON_EAST);
+	Check(PadRead(2, list, 64) == 4, "the list does not have every state");
+	Check(PadRead(2, list, 64) == 1, "an empty list gives the newest state");
+	for (int i = 0; i < 40; i++) {
+		Tap(2, SDL_GAMEPAD_BUTTON_SOUTH); // 80 states: 64 have room, with 32 presses.
+	}
+	(void)PadRead(2, list, 64);
+	// The one that waits.
+	for (int i = 0; i < 3; i++) {
+		NotePress(3);
+		NotePress(1);
+	}
+	g_now += 200;
+	(void)Read(1);
+	const auto before = g_now.load();
+	Unplug(1);
+	Unplug(3); // (3 plays for player 1 now.)
+	Check(g_now == before, "the clock moved");
+	(void)Read(1);
+	g_now += 30'000;
+	const auto lines = PlayerLines();
+	Check(lines == "pad-player 1: lost, reads 7 (list 0), longest pause 1501 ms, presses 4, lost 2, full 0, unplugs 2 | run: presses 4, lost 2, unplugs 2\n"
+	               "pad-player 2: xbox360, reads 3 (list 3), longest pause 80 ms, presses 34, lost 0, full 1, unplugs 0 | run: presses 34, lost 0, unplugs 0"
+	               " | waiting 0, their presses 3\n",
+	      lines.c_str());
+	g_now += 30'000;
+	Check(PlayerLines().empty(), "a line while the game reads nothing");
+	Key(PAD_BUTTON_CROSS, true);
+	(void)Read(1);
+	(void)Read(2);
+	g_now += 30'000;
+	const auto last = PlayerLines();
+	Check(last.find("pad-player 1: keyboard, reads 1 (list 0)") == 0 && last.find("presses 1, lost 0, full 0, unplugs 0 | run: presses 5, lost 2, unplugs 2\n") != std::string::npos,
+	      last.c_str());
+}
+
+// The game reads on two threads while gamepads come and go on the window's: for the thread checks.
+void TestThreads() {
+	Game              game(true);
+	std::atomic<bool> stop {false};
+	std::vector<std::thread> readers;
+	for (const int player: {1, 2}) {
+		readers.emplace_back([&stop, player] {
+			while (!stop.load()) {
+				PadData list[4] {};
+				(void)Read(player);
+				(void)PadRead(player, list, 4);
+				(void)GetActiveControllerId();
+			}
+		});
+	}
+	for (int i = 0; i < 300; i++) {
+		const int id = 10 + 2 * i;
+		PlugIn(id, HOST);
+		PlugIn(id + 1, GUEST);
+		Tap(id, SDL_GAMEPAD_BUTTON_SOUTH);
+		Tap(id + 1, SDL_GAMEPAD_BUTTON_SOUTH);
+		Unplug(id + i % 2);
+		Key(PAD_BUTTON_CROSS, i % 3 == 0);
+		Unplug(id + 1 - i % 2);
+		g_now += 200;
+		(void)PlayerLines();
+		(void)NoteTitle();
+	}
+	stop = true;
+	for (auto& reader: readers) {
+		reader.join();
+	}
+}
 } // namespace
 
 int main(int argc, char** argv) {
@@ -422,6 +524,7 @@ int main(int argc, char** argv) {
 	if (what == "untold") {
 		SetSwitch("KYTY_PAD_LOST", "0");
 	}
+	SetSwitch("KYTY_PAD_PLAYERS", what == "any" ? "0" : "1");
 	Config::Initialize();
 	TestPress(two);
 	TestMenu(two, what == "any");
@@ -430,7 +533,17 @@ int main(int argc, char** argv) {
 	} else {
 		TestLost(what != "untold");
 	}
+	if (what == "one" || what == "any") { // One player, or the switch is off: no lines.
+		Game game(two);
+		for (int i = 0; i < 3; i++) {
+			(void)Read(1);
+			g_now += 31'000;
+			Check(PlayerLines().empty(), "a pad-player line that nobody asked for");
+		}
+	}
 	if (what.empty()) {
+		TestLines();
+		TestThreads();
 		TestLostThenKeyboard();
 		TestWaiting();
 		Pad host2   = HOST;

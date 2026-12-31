@@ -429,6 +429,10 @@ static void GameEventController([[maybe_unused]] const EventController& f) {
 		}
 	}
 
+	if (f.down) {
+		Controller::NotePress(f.id);
+	}
+
 	const auto& pad_map = GetPadMap();
 	// With a custom map, every button but a Back that has no entry goes through the map.
 	const bool mapped_button = pad_map.custom && f.button >= 0 &&
@@ -941,6 +945,8 @@ void WindowContext::Run() {
 		} else if (timer.IsPaused()) {
 			timer.Resume();
 		}
+
+		Controller::ReportPlayers();
 
 		// The title follows the presented frames (UpdateTitle, called by the swapchain).
 		const auto wait_ms = static_cast<int>(title_interval_ms);
