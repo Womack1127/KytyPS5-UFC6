@@ -3795,6 +3795,7 @@ static const char *TourPage(int i, int *over)
     case 52: g_setTab = LTAB_CONTROLS; g_lv[LO_ONLINE] = 1; g_lv[LO_TWO_PLAYERS] = LTWO_OFF; return "settings-controls-online";
     case 53: g_setTab = LTAB_CONTROLS; g_lv[LO_ONLINE] = 1; g_lv[LO_TWO_PLAYERS] = LTWO_NEVER; return "settings-controls-online-one-player";
     case 54: g_setTab = LTAB_CONTROLS; g_lv[LO_TWO_PLAYERS] = LTWO_ON; g_lv[LO_PLAYER1] = 1; return "settings-controls-keyboard-player";
+    case 55: g_page = PAGE_PLAY; TourCrash("", LRISK_MT, (int)0xCFFFFFFFu); LaunchExitReason(0xCFFFFFFFul, g_sess.why, LWHY); g_sess.hint = LHINT_SAID; return "home-window-no-answer";
     }
     TourStart();
     return NULL;
@@ -3936,7 +3937,7 @@ static void TourMessages(void)
         k += lstrlenW(lstrcpynW(b + k, adv, 4000 - k)); if (k < 4000) b[k++] = L'\n'; b[k] = 0;
         if (k > 3000 || i == 23) { TourSaid(b, APP_TITLE); k = 0; b[0] = 0; }
     }
-    LaunchExitReason(0xC0000135ul, b, LWHY); TourSaid(b, APP_TITLE); LaunchSelfExitText(0, b, LWHY); TourSaid(b, APP_TITLE);
+    LaunchExitReason(0xC0000135ul, b, LWHY); TourSaid(b, APP_TITLE); LaunchExitReason(0xCFFFFFFFul, b, LWHY); TourSaid(b, APP_TITLE); LaunchSelfExitText(0, b, LWHY); TourSaid(b, APP_TITLE);
     for (int c = 0; c < NCHEATS; c++) TourSaid(Tr(CHEATS[c].name), APP_TITLE);
     for (int i = 0; i < NLPADIN; i++) TourSaid(Tr(LPADIN[i].label), APP_TITLE);
     for (int i = 0; i < 30; i++) TourSaid(Tr(LLANG_NAME[i]), APP_TITLE);

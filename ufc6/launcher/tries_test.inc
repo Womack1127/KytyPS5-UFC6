@@ -411,6 +411,20 @@ static int TtReports(const wchar_t *run)
     return bad;
 }
 
+/* The page after a game whose window did not answer: that it was so, and no setting to turn off; what the log says goes before it. 9316 */
+static int TtNoAnswer(void)
+{
+    static const char *const LOG[3] = { "Fork build x\n", "Fork build x\nfork-draws: the second drawing thread does not come back (x)\n", "Fork build x\nreturn from main = 0\n" };
+    for (int i = 0; i < 3; i++) for (int release = 0; release < 2; release++) {
+        wchar_t a[LADVICE], want[LWHY];
+        TtNew(); if (TtGame(LOG[i], 0xCFFFFFFFu, 20) != TRY_BASE) return 9316;
+        if (release) { g_ownVer = L"v1.4"; LaunchGetLastSession(&g_tt.s); }
+        LaunchExitReason(0xCFFFFFFFul, want, LWHY); LaunchCrashAdvice(&g_tt.s, LRISK_MT | LRISK_FG | LRISK_GEAR, a, LADVICE);
+        if (!g_tt.s.exitKnown || g_tt.s.exitCode != 0xCFFFFFFFu || g_tt.s.hint != LHINT_SAID || a[0] || !g_tt.s.why[0] || (wcscmp(g_tt.s.why, want) != 0) != (i == 1) || (i == 1 && !wcsstr(g_tt.s.why, L"Multi-thread rendering got stuck"))) return 9316;
+    }
+    return 0;
+}
+
 /* Games that lost their draw workers: nothing for or against an arm, however they end. The letters are TtLog's; "!" behind the arm: this game lost them, "?": only the "gt-fork:" line says so. */
 static int TtLost(void)
 {
@@ -455,6 +469,7 @@ static int SelfTestTries(const char *miniPatch)
     bad = bad ? 9270 : TtChecks();
     if (!bad) bad = TtStates();
     if (!bad) bad = TtLost();
+    if (!bad) bad = TtNoAnswer();
     if (!bad) bad = TtNone();
     if (!bad) bad = TtReports(c->runDir);
     if (g_tt.log[0]) DeleteFileW(g_tt.log);

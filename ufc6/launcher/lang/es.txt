@@ -2263,6 +2263,10 @@ en: Windows could not load one of the game's files, so it never started. An anti
 to: Windows no pudo cargar uno de los archivos del juego, así que no llegó a iniciarse. Es posible que un antivirus haya eliminado o bloqueado alguno (version.dll, winmm.dll). Extrae otra vez el zip en una carpeta nueva y permite esa carpeta en tu antivirus.
 
 # at: After a crash: why the game closed
+en: The game's window stopped answering, so it was closed. The first start after an update can take longer, since the shaders are rebuilt. Give it more time before you close it.
+to: La ventana del juego dejó de responder, así que se cerró. El primer inicio después de una actualización puede tardar más, porque los shaders se crean de nuevo. Espera un poco más antes de cerrar el juego.
+
+# at: After a crash: why the game closed
 # note: %s = English text of the engine: the card and what it lacks
 en: This graphics card cannot run the game (%s). Update its driver first. If that does not help, the game needs a newer card.
 to: Esta tarjeta gráfica no puede ejecutar el juego (%s). Primero actualiza su driver. Si eso no ayuda, el juego necesita una tarjeta más nueva.

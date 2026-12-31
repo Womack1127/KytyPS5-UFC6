@@ -2657,13 +2657,17 @@ static int DiedStarting(const char *log)
 }
 
 /* Windows' codes for "a DLL of this program is missing, damaged, blocked or the wrong kind". The engine needs the files
-   beside it (the overlay's version.dll and winmm.dll among them), and antivirus programs are known to take such files. */
+   beside it (the overlay's version.dll and winmm.dll among them), and antivirus programs are known to take such files.
+   0xCFFFFFFF: Windows' code for a program that was closed because its window did not answer any more. Who closed it is not in the code. */
 void LaunchExitReason(unsigned long code, wchar_t *out, int cap)
 {
     out[0] = 0;
     if (code == 0xC0000135ul || code == 0xC0000139ul || code == 0xC000007Bul || code == 0xC0000142ul || code == 0xC000012Ful)
         _snwprintf(out, cap, Tr(L"Windows could not load one of the game's files, so it never started. An antivirus may have removed or "
                    L"blocked one (version.dll, winmm.dll). Extract the zip again into a new folder and allow that folder in your antivirus."));
+    else if (code == 0xCFFFFFFFul)
+        _snwprintf(out, cap, Tr(L"The game's window stopped answering, so it was closed. The first start after an update can take longer, since the shaders are "
+                   L"rebuilt. Give it more time before you close it."));
     out[cap - 1] = 0;
 }
 
@@ -5039,6 +5043,8 @@ int LaunchSelfTest(void)
             LaunchExitReason(0xC0000139ul, w, 240); if (!wcsstr(w, L"never started")) return 9102;
             LaunchExitReason(0xC0000005ul, w, 240); if (w[0]) return 9102;                    /* a plain crash says nothing here */
             LaunchExitReason(1, w, 240); if (w[0]) return 9102;
+            LaunchExitReason(0xCFFFFFFFul, w, 240); if (!wcsstr(w, L"stopped answering") || !wcsstr(w, L"more time") || wcslen(w) > 238) return 9316;      /* its window did not answer */
+            LaunchExitReason(0xCFFFFFFEul, w, 240); if (w[0]) return 9316;
             {   static const struct { const char *log; const wchar_t *want; } DIED[] = {
                     { "DLSS: asking the video driver for the graphics device; 1.0 of 20.0 GB left\n", L"DLSS started" },
                     { "DLSS: asking the video driver for the graphics device\nDLSS: graphics device ready\nx\n", NULL },

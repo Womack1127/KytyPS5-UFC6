@@ -2263,6 +2263,10 @@ en: Windows could not load one of the game's files, so it never started. An anti
 to: Windows не удалось загрузить один из файлов игры, поэтому она так и не запустилась. Возможно, какой-то из них удалил или заблокировал антивирус (version.dll, winmm.dll). Распакуйте zip-архив заново в новую папку и добавьте ее в исключения антивируса.
 
 # at: After a crash: why the game closed
+en: The game's window stopped answering, so it was closed. The first start after an update can take longer, since the shaders are rebuilt. Give it more time before you close it.
+to: Окно игры перестало отвечать, поэтому игра была закрыта. Первый запуск после обновления может идти дольше: шейдеры создаются заново. Подождите подольше, прежде чем закрывать игру.
+
+# at: After a crash: why the game closed
 # note: %s = English text of the engine: the card and what it lacks
 en: This graphics card cannot run the game (%s). Update its driver first. If that does not help, the game needs a newer card.
 to: Игра не может работать на этой видеокарте (%s). Сначала обновите ее драйвер. Если не поможет, игре нужна более новая видеокарта.

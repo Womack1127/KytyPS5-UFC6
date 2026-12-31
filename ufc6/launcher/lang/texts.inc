@@ -571,6 +571,7 @@ static const wchar_t *const LANG_TEXTS[] = {   /* every translatable text, sorte
     L"The game reads the controller every 2 ms instead of every 8 ms, so a press reaches the game about 3 ms sooner on average (up to 6 ms). Not yet checked by hand for combo and repeat timing. Made for game version 01.006; on other versions it is used when its code is found there.",
     L"The game should start without sce_sys\\param.json, too. If it crashes, copy the whole sce_sys folder from your game dump next to eboot.bin.",
     L"The game used a draw command in a way this engine does not know yet. No setting changes that: please report it with the log.",
+    L"The game's window stopped answering, so it was closed. The first start after an update can take longer, since the shaders are rebuilt. Give it more time before you close it.",
     L"The graphics card's memory was full. Choose a lower quality or resolution, and close other games and browsers.",
     L"The graphics driver stopped answering. Update the driver and undo any overclock. If it keeps happening, please report it.",
     L"The memory was full. Close other games and browsers, or choose a lower quality or resolution.",
