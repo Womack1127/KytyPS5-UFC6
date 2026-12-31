@@ -190,6 +190,12 @@ void CheckEngineSteps(VulkanHarness &vulkan, bool checked) {
     // What a step leaves out when it is like the one before it, it has to send again behind a step of the engine's own.
     float value = 1000;
     uint32_t tested = 0;
+    std::string wrong; // All kinds that go wrong are named.
+    const auto want = [&](bool right, const std::string &what) {
+      if (!right && wrong.size() < 4000) {
+        wrong += "\n  " + what;
+      }
+    };
     const auto differ = [&] { return Sum(Access::Differences(heap)); };
     for (const auto &step : steps) {
       if (!step.available) {
@@ -213,9 +219,9 @@ void CheckEngineSteps(VulkanHarness &vulkan, bool checked) {
         scene.Word(value);
         scene.Draw();
         auto seen = scene.Middle(vulkan);
-        Require(name, say.c_str(), seen[1] == value && seen[2] == value,
-                "the compute step behind it: " + std::to_string(seen[1]) + " in place of " + std::to_string(value));
-        Require(name, say.c_str(), compute_sent, "the compute step behind it does not say where its sets are");
+        want(seen[1] == value && seen[2] == value,
+             say + ": the compute step behind it wrote " + std::to_string(seen[1]) + " in place of " + std::to_string(value));
+        want(compute_sent, say + ": the compute step behind it does not say where its sets are");
         // The same with draws.
         scene.Buffer(12, Scene::Constants + 4 * (round + 1), 4);
         scene.Draw();
@@ -230,11 +236,12 @@ void CheckEngineSteps(VulkanHarness &vulkan, bool checked) {
         scene.Draw();
         const bool draw_sent = Access::Sent(heap) == sent + 1;
         seen = scene.Middle(vulkan);
-        Require(name, say.c_str(), seen == std::array<float, 4>{0.25f, 1.5f + static_cast<float>(round), value, 1.0f}, "the draw behind it has another picture");
-        Require(name, say.c_str(), draw_sent, "the draw behind it does not say where its sets are");
+        want(seen == std::array<float, 4>{0.25f, 1.5f + static_cast<float>(round), value, 1.0f}, say + ": the draw behind it has another picture");
+        want(draw_sent, say + ": the draw behind it does not say where its sets are");
       }
       tested++;
     }
+    Require(name, "steps of the engine", wrong.empty(), wrong);
     // Steps with their size in threads, from memory (the engine counts the groups before each): two and more in a row.
     constexpr uint64_t threads = Scene::Base + 0xb0000;
     const std::array<uint32_t, 3> count{64, 1, 1};

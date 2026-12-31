@@ -617,6 +617,15 @@ void CheckDrawTemplate(VulkanHarness &vulkan) {
     stored(DiffImage, "image count", [](Payload &p) { p.stages[1].image_count = 0; });
 
     // --- The targets.
+    // Each part of these comparisons alone.
+    stored(DiffTarget, "rt-size", [](Payload &p) { p.render_state.height += 1; });
+    stored(DiffTarget, "rt-count", [](Payload &p) { p.render_state.num_color_attachments += 1; });
+    stored(DiffTarget, "rt-color-attachment", [](Payload &p) { p.render_state.color_attachments[3].image_layout = vk::ImageLayout::eGeneral; });
+    stored(DiffTarget, "rt-depth-attachment", [](Payload &p) { p.render_state.depth_stencil_attachment.image_view = p.colors[0].view; });
+    stored(DiffTarget, "rt-depth-attachment", [](Payload &p) { p.render_state.depth_stencil_attachment.image_layout = vk::ImageLayout::eGeneral; });
+    stored(DiffTarget, "rt-depth-attachment", [](Payload &p) { p.render_state.depth_stencil_attachment.has_depth = !p.render_state.depth_stencil_attachment.has_depth; });
+    stored(DiffTarget, "rt-depth-attachment", [](Payload &p) { p.render_state.depth_stencil_attachment.has_stencil = !p.render_state.depth_stencil_attachment.has_stencil; });
+    stored(DiffTarget, "rt-depth-attachment", [](Payload &p) { p.render_state.depth_stencil_attachment.stencil_clear = !p.render_state.depth_stencil_attachment.stencil_clear; });
     stored(DiffTarget, "rt-size", [](Payload &p) { p.render_state.width--; });
     stored(DiffTarget, "rt-count", [](Payload &p) { p.render_state.num_layers++; });
     stored(DiffTarget, "rt-color-attachment", [](Payload &p) { p.render_state.color_attachments[0].is_clear = true; });
