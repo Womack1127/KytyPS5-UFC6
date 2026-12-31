@@ -49,6 +49,14 @@ static const char *const AT_ENGINE[] = {      /* the engine's own lines, from re
 enum { ATENGINE = sizeof AT_ENGINE / sizeof AT_ENGINE[0] };
 
 static int g_atDump;                          /* a test program outside sets it: what went wrong is written into files */
+/* The stand-in for a form that finds a report too large: 413 while the body has more than g_atLarge.most bytes, then `then` gets it (NULL: 200). */
+static struct { size_t most, last; int calls, refused; int (*then)(const Buf *body, const AutoForm *form); } g_atLarge;
+static int AtPostLarge(const Buf *body, const AutoForm *form)
+{
+    g_atLarge.calls++; g_atLarge.last = body->n;
+    if (body->n > g_atLarge.most) { g_atLarge.refused++; return 413; }
+    return g_atLarge.then ? g_atLarge.then(body, form) : 200;
+}
 /* The stand-in for --send-test: g_atTest = 7 answers 400, else it counts and takes it. */
 static int g_atTest;
 static int AtPostTest(const Buf *body, const AutoForm *form)
@@ -558,6 +566,11 @@ static int AtSending(const wchar_t *root, const wchar_t *logPath)
     LaunchAutoReportTest(3); g_autoPost = AtPostTest; g_autoForm = &HALF; if (LaunchSendTest() != 4 || g_atTest) bad = bad ? bad : 9259;
     g_autoForm = &AUTO_MADE; if (LaunchSendTest() != 0 || g_atTest != 1) bad = bad ? bad : 9259;
     g_atTest = 7; if (LaunchSendTest() != 400) bad = bad ? bad : 9259;
+    /* a form that takes 40,000 bytes: the test report is halved until it fits, twice here, and says so; one that takes nothing gets AUTOAGAIN + 1 tries */
+    ZeroMemory(&g_atLarge, sizeof g_atLarge); g_atLarge.most = 40000; g_autoPost = AtPostLarge;
+    if (LaunchSendTest() != 0 || g_atLarge.calls != 3 || g_atLarge.refused != 2 || g_atLarge.last > 40000 || g_atLarge.last < 15000) bad = bad ? bad : 9286;
+    ZeroMemory(&g_atLarge, sizeof g_atLarge); g_atLarge.most = 10;
+    if (LaunchSendTest() != 413 || g_atLarge.calls != AUTOAGAIN + 1) bad = bad ? bad : 9286;
     free(j);
     return bad;
 }
@@ -610,6 +623,31 @@ static int AtRealWay(const wchar_t *root)
         if (AutoSend(j) != 0 || g_atPost.calls != 1) bad = 9261;
     }
     g_autoPlant = NULL;
+    /* the form finds it too large: a smaller one is taken; the copy is what was sent last (AtPost looks), no name came back, the last field
+       kept its end and the first says how often; and a name behind the sweep still stops it on the way */
+    if (!bad) {
+        for (int i = 0; i < 900; i++) BufF(&log, L"core reserve: %d physical cores\n", i);
+        WriteBuf(path, &log);
+        RegWriteDword(L"launch.report_day", 20200101); free(g_atPost.last.p); ZeroMemory(&g_atPost, sizeof g_atPost); g_atPost.answer = 200; g_atPost.cfg = j->cfg;
+        ZeroMemory(&g_atLarge, sizeof g_atLarge); g_atLarge.then = AtPost; g_autoPost = AtPostLarge;
+        g_atLarge.most = 1u << 30; if (AutoSend(j) != 1 || g_atLarge.calls != 1) bad = 9287;
+        const size_t whole = g_atLarge.last; char want[40];
+        RegWriteDword(L"launch.report_day", 20200101); free(g_atPost.last.p); ZeroMemory(&g_atPost, sizeof g_atPost); g_atPost.answer = 200; g_atPost.cfg = j->cfg;
+        g_atLarge.calls = g_atLarge.refused = 0; g_atLarge.most = whole * 2 / 5;
+        if (!bad && (whole < 12000 || AutoSend(j) != 1 || g_atLarge.refused < 1 || g_atLarge.refused > AUTOAGAIN || g_atPost.calls != 1 || g_atPost.bad || g_atLarge.last > whole * 2 / 5)) bad = 9288;
+        for (int k = 0; k < (int)(sizeof NOT / sizeof NOT[0]) && !bad; k++) if (AtBodyHas(&g_atPost.last, NOT[k])) bad = 9289;
+        sprintf(want, " | resent=%d", g_atLarge.refused);
+        if (!bad && AutoDecode(g_atPost.last.p, g_autoForm, 0, &x) && AutoDecode(g_atPost.last.p, g_autoForm, 5, &l)) {
+            /* (behind the log's last line stands the sweep's own line about what it left out: it is the end, and it stays) */
+            static const char END[] = "core reserve: 899 physical cores\nlauncher: ";
+            const char *e = strstr(l.p, END);
+            if (x.n < strlen(want) || strcmp(x.p + x.n - strlen(want), want) || !strstr(x.p, " | resent=1") || !e || strchr(e + sizeof END - 1, '\n') || strstr(l.p, "core reserve: 0 physical cores")) bad = 9290;
+        } else if (!bad) bad = 9290;
+        free(x.p); free(l.p); ZeroMemory(&x, sizeof x); ZeroMemory(&l, sizeof l);
+        RegWriteDword(L"launch.report_day", 20200101); g_atLarge.calls = g_atLarge.refused = 0; g_autoPlant = " player Zorblatt";
+        if (!bad && (AutoSend(j) != 0 || g_atLarge.calls != 0)) bad = 9291;
+        g_autoPlant = NULL; g_autoPost = AtPost;
+    }
     free(log.p); free(g_atPost.last.p); ZeroMemory(&g_atPost, sizeof g_atPost); free(j); DeleteFileW(path);
     return bad;
 }

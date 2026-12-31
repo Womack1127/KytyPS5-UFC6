@@ -809,7 +809,7 @@ static void AutoFill(AutoReport *r, const AutoJob *j, const Buf *log)
     for (const char *next; l < end; l = next) { next = LogNextLine(l, end, &n); if (!LogLineIdle(l, n)) { BufAdd(&r->f[5], l, (size_t)n); BufAdd(&r->f[5], "\n", 1); } }
 }
 
-/* The last step before the texts are sent. Nothing is added behind it. */
+/* The last step before the texts are sent. Nothing is added behind it (but " | resent=N" in the first field, which AutoPostSmaller writes itself). */
 static int AutoLog(int i) { return i < 3 ? 0 : i == 4 ? 1 : 2; }         /* SweepText's log for field i */
 static void AutoSweep(AutoReport *r, const SweepNames *names, int bad)
 {
@@ -1101,6 +1101,38 @@ static int AutoFull(const AutoToday *t, int slot)
     for (DWORD a = t->arms; a; a &= a - 1) if (plain) plain--;           /* what is left: those without an arm */
     return t->fine >= AUTOFINE || (slot ? (t->arms >> slot & 1) != 0 : plain >= AUTOPLAIN);
 }
+/* Google's form answers 413 to a report that is too large, and the size that it takes is written down nowhere. Then the report goes again with
+   less of the log, at most AUTOAGAIN times: each time the start and the end of the log lose half, in whole lines (the start keeps its first
+   lines, the end its last ones), down to AUTOLEAST characters. The measurements lose half only while they are longer than AUTOMEASURE, or when
+   the log has nothing left to give; "This PC" and the settings only when they are longer than AUTOKEEP, which they are not. The first field
+   says how often it was sent again. Nothing new is in the texts: text only goes. The second check runs again each time, and the copy that
+   the player can read (cfg, NULL = there is none) is written again: it is always what was sent last.
+   Gives the last answer; 0 = the check or the copy said no. */
+enum { AUTOAGAIN = 4, AUTOLEAST = 1500, AUTOMEASURE = 4000, AUTOKEEP = 8000 };
+static int AutoUnits(const Buf *b)                                       /* characters as AutoCap counts them (UTF-16) */
+{
+    int k = 0;
+    for (size_t i = 0; i < b->n; i++) { const unsigned char c = (unsigned char)b->p[i]; k += (c & 0xC0) == 0x80 ? 0 : c >= 0xF0 ? 2 : 1; }
+    return k;
+}
+static int AutoPostSmaller(AutoReport *r, Buf *body, const SweepNames *names, const LaunchConfig *cfg, int status)
+{
+    for (int again = 1; status == 413 && again <= AUTOAGAIN; again++) {
+        const int logs = AutoUnits(&r->f[4]) > AUTOLEAST || AutoUnits(&r->f[5]) > AUTOLEAST;
+        int cut = 0;
+        for (int i = 1; i < NAUTO; i++) {
+            const int was = AutoUnits(&r->f[i]), least = i < 3 ? AUTOKEEP : i == 3 && logs ? AUTOMEASURE : AUTOLEAST;
+            if (was > least) { AutoCap(&r->f[i], was / 2 > least ? was / 2 : least, i == 5); cut = 1; }
+        }
+        if (!cut) break;                                                 /* nothing left to take away: the same report again would get the same answer */
+        BufF(&r->f[0], L" | resent=%d", again);
+        free(body->p); ZeroMemory(body, sizeof *body);
+        AutoBody(r, g_autoForm, body);
+        if (AutoLeaks(body, g_autoForm, names) || (cfg && !AutoCopy(cfg, body, g_autoForm))) return 0;
+        status = g_autoPost(body, g_autoForm);
+    }
+    return status;
+}
 /* One report, from the log to the answer. 1 = sent, 0 = could not be sent, -1 = not tried (switched off, or enough today). */
 static int AutoSend(AutoJob *j)
 {
@@ -1122,15 +1154,13 @@ static int AutoSend(AutoJob *j)
     AutoSweep(&r, &names, bad);
     if (g_autoPlant) BufAdd(&r.f[0], g_autoPlant, strlen(g_autoPlant));
     AutoBody(&r, g_autoForm, &body);
-    AutoFree(&r);
     const int clean = !AutoLeaks(&body, g_autoForm, &names) && AutoCopy(&j->cfg, &body, g_autoForm);   /* the copy comes first: no copy, no report */
-    SweepFree(&names);
-    if (!LaunchAutoReportOn()) { free(body.p); return -1; }              /* switched off in the meantime */
+    if (!LaunchAutoReportOn()) { AutoFree(&r); SweepFree(&names); free(body.p); return -1; }   /* switched off in the meantime */
     if (bad) today.bad++; else { today.fine++; if (j->slot) today.arms |= 1u << j->slot; }
     RegWriteDword(L"launch.report_day", today.day); RegWriteDword(L"launch.report_count", today.fine); RegWriteDword(L"launch.report_crashes", today.bad); RegWriteDword(L"launch.report_arms", today.arms); RegWriteStr(L"launch.report_seen", today.seen);
     RegWriteStr(L"launch.report_time", now); RegWriteDword(L"launch.report_sent", 0);   /* until the answer is there (the launcher may be closed before) */
-    if (clean) status = g_autoPost(&body, g_autoForm);
-    free(body.p);
+    if (clean) status = AutoPostSmaller(&r, &body, &names, &j->cfg, g_autoPost(&body, g_autoForm));
+    AutoFree(&r); SweepFree(&names); free(body.p);
     if (status == 200) {
         RegWriteDword(L"launch.report_sent", 1); RegWriteDword(L"launch.report_skipped", 0);
         if (bad && wcslen(today.seen) + 16 < sizeof today.seen / sizeof *today.seen) RegWriteStr(L"launch.report_seen", wcscat(today.seen, key));      /* only now: a crash without network goes out the next time it happens */
@@ -1199,7 +1229,8 @@ int LaunchAutoReportCopy(const LaunchConfig *cfg, int open)
     return 1;
 }
 
-/* --send-test: one report of made-up lines, as long as a real one can be, to the real form. Nothing in it is from this PC.
+/* --send-test: one report of made-up lines, as long as a real one can be, to the real form. Nothing in it is from this PC. When the form
+   finds that too large, the row that arrives says "resent=N" in its first field: how often the long fields had to be halved.
    0 = Google took it (HTTP 200), 2 = no ids in brand.h, 3 = this is a release, 4 = the ids are wrong, 5 = the made-up report did not
    pass the check, 6 = no answer in time, else the answer's number (400 = the form or a question's id is wrong, 401 or 302 = the form wants a sign-in). */
 int LaunchSendTest(void)
@@ -1215,10 +1246,10 @@ int LaunchSendTest(void)
         for (int k = 0; i > 2 && k < 700; k++) BufF(&r.f[i], L"latency: n %d, out 0, draws 1860 | upload=0%% \"a+b&c\" #\n", k);
         BufF(&r.f[i], L"TEST the last line\n");
     }
-    AutoSweep(&r, &none, 1); AutoBody(&r, g_autoForm, &body); AutoFree(&r);
+    AutoSweep(&r, &none, 1); AutoBody(&r, g_autoForm, &body);
     const int bad = AutoLeaks(&body, g_autoForm, &none);
-    if (!bad) status = g_autoPost(&body, g_autoForm);
-    free(body.p);
+    if (!bad) status = AutoPostSmaller(&r, &body, &none, NULL, g_autoPost(&body, g_autoForm));   /* as a player's report: smaller when the form says "too large" */
+    AutoFree(&r); free(body.p);
     return bad ? 5 : status == 200 ? 0 : status ? status : 6;
 }
 
