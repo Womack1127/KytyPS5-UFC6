@@ -45,14 +45,39 @@ class Lines(unittest.TestCase):
 
     def test_not_whole(self):
         lines = REAL.splitlines()
-        bad = ["\n".join(lines[:1] + lines[2:]), "\n".join(lines[:3]), "\n".join(lines[1:]), REAL.replace("steps=5/5", "steps=5/6"), REAL.replace("draws=26/26", "draws=26/27"),
+        bad = ["\n".join(lines[:1] + lines[2:]), "\n".join(lines[:2] + lines[3:]), "\n".join(lines[1:]), REAL.replace("steps=5/5", "steps=5/6"), REAL.replace("draws=26/26", "draws=26/27"),
                REAL.replace("pipes=6", "pipes=x"), REAL.replace("pipes=6 ", ""), REAL.replace(" none=1/1/1/12", ""), REAL.replace("none=1/1/1/12", "none=1/1/1/12 none=1/1/1/12"), REAL.replace("| crowd", "x | crowd"), REAL.replace("screen 1280x720x1=2/2/2", "screen 1280x720x1=2/2/3"),
-               REAL.replace("kinds=10 |", "kinds=10 | C:/x"), REAL.replace("groups=158", "groups=1m"), REAL.replace("c200000=2/1/7", "c200000=1/1/7"), REAL.replace("=1 none-", "=1 other-"),
-               REAL.replace("\ngt-frame-shaders", "\nanother line\ngt-frame-shaders")]
+               REAL.replace("kinds=10 |", "kinds=10 | C:/x"), REAL.replace("groups=158", "groups=1m"), REAL.replace("c200000=2/1/7", "c200000=1/1/7"), REAL.replace("=1 none-", "=1 other-")]
         for text in bad:
             pc = f.read(text)
             self.assertEqual(len(pc["frames"]), 0, text)
             self.assertGreater(pc["broken"], 0, text)
+
+    def test_the_end_is_cut_off(self):
+        lines = REAL.splitlines()
+        for have in (1, 2, 3):
+            pc = f.read("\n".join(lines[:have]))
+            self.assertEqual((len(pc["frames"]), pc["broken"], pc["frames"][0]["cut"], len(pc["frames"][0]["has"])), (1, 0, True, have - 1))
+            text = "\n".join(f.report("x", pc, 1, 20))
+            self.assertIn("1 of them without the last lines", text)
+            self.assertEqual([t in text for t in ("kind of draw", "shadow maps, by size", "shaders: kind-", "compute steps, by")], [True, have > 1, have > 2, False])
+        pc = f.read(REAL.replace("\ngt-frame-shaders", "\nanother line\ngt-frame-shaders"))  # What stands behind another line belongs to nobody.
+        self.assertEqual((len(pc["frames"]), pc["broken"]), (1, 2))
+        self.assertNotIn("without the last lines", "\n".join(f.report("x", f.read(REAL), 1, 20)))
+
+    def test_numbers_that_cannot_be(self):
+        for old, new, say in (("crowd=3/60/2", "crowd=36/60/2", "crowd="), ("crowd=3/60/2", "crowd=3/60/4", "crowd="), ("indirect=1 ", "indirect=100 ", "from the card"), ("instanced=5/", "instanced=55/", "with copies"),
+                              ("pipes=6 ", "pipes=66 ", "pipelines"), ("flat=1/1/1/6", "flat=2/1/1/6", "more maps"), ("shadow=3/4/9", "shadow=3/14/9", "more maps"), ("1024x1024=1/1/1 ", "1024x1024=1/2/1 ", "more maps"),
+                              ("passes=12 ", "passes=2 ", "passes="), ("passes=12 ", "passes=120 ", "passes="), ("2048x2048=2/3/8", "2048x2048=3/3/8", "the sizes"), ("kinds=10 ", "kinds=3 ", "kinds= of the shaders"),
+                              ("shadow-52b4cf2=2/40", "none-52b4cf2=2/40", "shaders of a kind"), ("kinds=2 ", "kinds=1 ", "kinds= of the steps"), ("=2/1/7", "=2/18/7", "counted by the card")):
+            text = REAL.replace(old, new)
+            self.assertNotEqual(text, REAL, old)
+            pc = f.read(text)
+            self.assertEqual((len(pc["frames"]), pc["broken"], len(pc["impossible"])), (0, 0, 1), new)
+            out = "\n".join(f.report("x", pc, 1, 20))
+            self.assertIn("left out, its numbers cannot be: ", out)
+            self.assertIn(say, out)
+            self.assertNotIn("%", out)
 
     def test_a_number_that_the_report_took_out(self):
         pc = f.read(REAL.replace("scene-a200000-", "scene-<...>-"))
@@ -62,7 +87,7 @@ class Lines(unittest.TestCase):
         pc = f.read("\n".join("> `" + line + "`" for line in REAL.splitlines()))
         self.assertEqual((len(pc["frames"]), pc["broken"]), (1, 0))
         pc = f.read(REAL.replace("\n", "\r\n") + REAL)
-        self.assertEqual((len(pc["frames"]), pc["broken"]), (2, 0))
+        self.assertEqual((len(pc["frames"]), pc["twice"], pc["broken"]), (1, 1, 0))  # (One frame: pasted twice, or a report and its log.)
 
 
 class Table(unittest.TestCase):
@@ -82,6 +107,16 @@ class Table(unittest.TestCase):
     def test_draws_with_numbers_from_the_card(self):
         self.assertIn("\n  300 of these draws get their numbers from the card: each counts as 1 index", self.text(make(1000, card=200), make(1000, card=400)))
         self.assertNotIn("from the card:", self.text(make(1000)))
+
+    def test_beside_the_mean_of_the_same_time(self):
+        self.assertIn("the frames of the same 30 seconds have 1100 draws on average; the ones looked at here have 1500", self.text("gt-where: first=1 | draws=900 disp=3\ngt-time: n=0\n", make(1000), "gt-where: first=1 | draws=1300 disp=3\n", make(2000)))
+        self.assertNotIn("same 30 seconds", self.text(make(1000)))
+
+    def test_cut_frames_are_no_zeros(self):
+        text = self.text(make(1000), "\n".join(make(2000).splitlines()[:2]) + "\n")
+        self.assertIn("1500 draws (1000 to 2000)", text)
+        self.assertRegex(text, r"\n  shadow-00000aa +500  50\.0% +500\n")
+        self.assertRegex(text, r"\n  0df4001 +6  60\.0% ")
 
     def test_top(self):
         self.assertRegex(self.text(make(1000), top=1), r"\n  shadow-00000aa +500  50\.0% +500\n  not named +500  50\.0%\n")

@@ -6,12 +6,14 @@
   python3 framewhat.py <log or report> [<another PC's> ...] [--fight N] [--top N]
 
 Each file is one PC. A log has one whole frame for each 30 seconds, a report the one of its heaviest 30 seconds. Only frames with at least N draws count
-(default 1000: no menu), and a PC's numbers are the mean of its frames. "-": standard input. Lines are data: nothing in them is run, and a line that
-is not whole, or whose numbers contradict each other, is left out and counted.
+(default 1000: no menu), and a PC's numbers are the mean of its frames. "-": standard input. Lines are data: nothing in them is run, and a frame with a line that
+is not whole, or whose numbers contradict each other, is left out and counted. A report that was too large for the form lost the end of its measurements:
+a frame whose last lines are missing counts with those that are there. The same frame twice (a report and its log) counts once.
 
 Kinds of draw are rules of the engine, not the game's names: shadow = no color target and square, depth = no color target, any other, screen = 3 or 4 vertices, scene =
 with a depth test, flat and ui = without one, in front of and behind the last scene draw, none = no target. "maps" are different targets (in an atlas:
-places in it), "passes" draws in a row to the same one. All fields: src/graphics/host_gpu/renderer/frameCensus.h.
+places in it; a target that is cleared and used again counts again, one that is used again without a clear does not: at least so many), "passes" draws in a row to the
+same one, for shadow and depth without a compute step between them. All fields: src/graphics/host_gpu/renderer/frameCensus.h.
 
 A line only has room for the largest sizes and shaders. What had none is "not named". A shader that is named in some frames only counts as 0 in the others, so its
 mean can be too low. Shaders have the first 7 of the 16 digits of their number (files of dumped shaders start with them). Names in brackets are what the lab's notes
@@ -103,26 +105,57 @@ def named(text, start, entry, numbers):
     return [value(x) for x in m.groups()[:-1]], rows, rest
 
 
+LINES = ("gt-frame", "gt-frame-passes", "gt-frame-shaders", "gt-frame-steps")
+
+
+def impossible(f):
+    """What cannot be in a frame, or None. The numbers are right or wrong one by one: a single damaged digit is only seen where another number knows better."""
+    h = f["head"]
+    draws, steps = h["draws"][0], h["steps"][0]
+    kinds = [h[k] for k in KINDS]
+    for what, wrong in (
+            ("crowd= has more draws than the frame, or than the shadow maps", h["crowd"][0] > draws or h["crowd"][2] > min(h["crowd"][0], h["shadow"][2])),
+            ("more draws with copies, or from the card, than draws", max(h["instanced"][0], h["indirect"]) > draws),
+            ("more pipelines than draws", h["pipes"] > draws),
+            ("more maps than passes, or more passes than draws", any(not m <= p <= d for m, p, d, _ in kinds) or any(not m <= p <= d for m, p, d in f["sizes"].values())),
+            ("passes= does not go with the passes of the kinds", not max(k[1] for k in kinds) <= h["passes"] <= sum(k[1] for k in kinds)),
+            ("the sizes of a kind have more maps or passes than the kind", any(sum(v[i] for (k, _), v in f["sizes"].items() if k == kind) > h[kind][i] for kind in KINDS for i in (0, 1))),
+            ("kinds= of the shaders is not how many there are", "shaders" in f["has"] and f["shader-kinds"] != len(f["shaders"]) + f["shader-rest"][0]),
+            ("shaders of a kind have more draws than the kind", any(sum(n[0] for s, n in f["shaders"] if s.startswith(k + "-")) > h[k][2] for k in KINDS)),
+            ("kinds= of the steps is not how many there are", "steps" in f["has"] and f["step-kinds"] != len(f["steps"]) + f["step-rest"][0]),
+            ("more steps counted by the card than steps", any(n[1] > n[0] for _, n in f["steps"]) or sum(n[0] for _, n in f["steps"]) > steps)):
+        if wrong:
+            return what
+    return None
+
+
 def frame(lines):
-    """One frame of its lines {name: text}, or None: a line is missing or broken, or the lines contradict each other."""
+    """One frame of its lines {name: text}, or None: a line is broken or missing in the middle, or the lines contradict each other. "has": which of the three behind the first."""
+    want = [n for n in LINES[1:] if n in lines]
     first = head(lines["gt-frame"])
     if first is None or first["draws"][0] != first["draws"][1] or first["steps"][0] != first["steps"][1] or sum(first[k][2] for k in KINDS) != first["draws"][0]:
         return None
-    out = {"head": first, "sizes": {}, "size-rest": {}, "shaders": [], "shader-kinds": 0, "shader-rest": (0, 0), "steps": [], "step-kinds": 0, "groups": 0, "step-rest": (0, 0)}
-    if first["draws"][0]:
-        sizes = passes(lines.get("gt-frame-passes", ""))
-        shaders = named(lines.get("gt-frame-shaders", ""), r"kinds=(\d+)", r"(?:%s)-%s(?:-%s)?" % ("|".join(KINDS), HASH, HASH), r"(\d+)(?:/(\d+))?")
-        if not sizes or not shaders:
+    whole = [n for n in LINES[1:] if first["steps" if n == "gt-frame-steps" else "draws"][0]]
+    if want != whole[:len(want)]:
+        return None  # (Cut off is only the end.)
+    out = {"has": [n[9:] for n in want], "cut": want != whole, "head": first, "sizes": {}, "size-rest": {}, "shaders": [], "shader-kinds": 0, "shader-rest": (0, 0), "steps": [], "step-kinds": 0, "groups": 0, "step-rest": (0, 0)}
+    if "passes" in out["has"]:
+        sizes = passes(lines["gt-frame-passes"])
+        if not sizes:
             return None
         out["sizes"], out["size-rest"] = sizes
-        (out["shader-kinds"],), out["shaders"], out["shader-rest"] = shaders
         for kind in KINDS:
             if sum(v[2] for (k, _), v in out["sizes"].items() if k == kind) + out["size-rest"].get(kind, (0, 0))[1] != first[kind][2]:
                 return None
+    if "shaders" in out["has"]:
+        shaders = named(lines["gt-frame-shaders"], r"kinds=(\d+)", r"(?:%s)-%s(?:-%s)?" % ("|".join(KINDS), HASH, HASH), r"(\d+)(?:/(\d+))?")
+        if not shaders:
+            return None
+        (out["shader-kinds"],), out["shaders"], out["shader-rest"] = shaders
         if sum(n[0] for _, n in out["shaders"]) + out["shader-rest"][1] != first["draws"][0]:
             return None
-    if first["steps"][0]:
-        steps = named(lines.get("gt-frame-steps", ""), r"kinds=(\d+) groups=(\d+k?)", HASH, r"(\d+)/(\d+)/" + NUMBER)
+    if "steps" in out["has"]:
+        steps = named(lines["gt-frame-steps"], r"kinds=(\d+) groups=(\d+k?)", HASH, r"(\d+)/(\d+)/" + NUMBER)
         if not steps:
             return None
         (out["step-kinds"], out["groups"]), out["steps"], out["step-rest"] = steps
@@ -132,21 +165,31 @@ def frame(lines):
 
 
 def read(text):
-    """One PC: {"frames": [...], "broken": n}. The lines of a frame stand directly behind each other."""
-    pc, now = {"frames": [], "broken": 0}, None
+    """One PC: {"frames": [...], "broken": n, "impossible": [what, ...], "twice": n}. The lines of a frame stand directly behind each other."""
+    pc, now, seen = {"frames": [], "broken": 0, "impossible": [], "twice": 0}, None, set()
+    block = None  # The draws of a frame of the same 30 seconds, on average: "gt-where:" stands in front.
 
     def done():
         if now is not None:
-            got = frame(now)
-            pc["broken"] += got is None
-            if got:
-                pc["frames"].append(got)
+            got, same = frame(now), tuple(now.items())
+            wrong = impossible(got) if got else None
+            if got is None:
+                pc["broken"] += 1
+            elif wrong:
+                pc["impossible"].append(wrong)
+            elif same in seen:
+                pc["twice"] += 1
+            else:
+                seen.add(same)
+                pc["frames"].append(got | {"block": block})
     for line in text.splitlines():
         m = re.search(r"(?:^|[\s>`])(gt-frame(?:-passes|-shaders|-steps)?): (.*?)\s*`?$", line)
         if not m:
             if line.strip():
                 done()
                 now = None
+                where = re.search(r"(?:^|[\s>`])gt-where: .*\bdraws=(\d+) ", line)
+                block = int(where[1]) if where else block
         elif m[1] == "gt-frame":
             done()
             now = {"gt-frame": m[2]}
@@ -184,10 +227,17 @@ def table(rows, first):
 def report(name, pc, fight, top):
     frames = [f for f in pc["frames"] if f["head"]["draws"][0] >= fight]
     out = [f"{name}: {len(frames)} frame(s) of a fight" + (f", {len(pc['frames']) - len(frames)} with fewer than {fight:.0f} draws" if len(pc["frames"]) > len(frames) else "") +
-           (f", {pc['broken']} not whole" if pc["broken"] else "")]
+           (f", {pc['broken']} not whole" if pc["broken"] else "") + (f", {pc['twice']} there twice" if pc["twice"] else "")]
+    out += [f"  left out, its numbers cannot be: {what}" for what in pc["impossible"]]
     if not frames:
         return out + ["  no gt-frame: lines of a fight. They come with test version 8." if not pc["frames"] else "  nothing to work with (--fight takes another limit)"]
     n = len(frames)
+    known = [f for f in frames if f["block"]]
+    if known:
+        out.append(f"  the frames of the same 30 seconds have {sum(f['block'] for f in known) / len(known):.0f} draws on average; the ones looked at here have {sum(f['head']['draws'][0] for f in known) / len(known):.0f}")
+    cut = sum(f["cut"] for f in frames)
+    if cut:
+        out.append(f"  {cut} of them without the last lines (the report was cut): the tables below have what is there")
     of = lambda pick: sum(pick(f["head"]) for f in frames) / n
     draws, steps = of(lambda h: h["draws"][0]), of(lambda h: h["steps"][0])
     low, high = min(f["head"]["draws"][0] for f in frames), max(f["head"]["draws"][0] for f in frames)
@@ -200,28 +250,33 @@ def report(name, pc, fight, top):
     share = lambda x, whole: f"{100.0 * x / whole:.1f}%" if whole else "-"
     whole = of(lambda h: h["indices"])
     rows = [[k, f"{of(lambda h: h[k][2]):.0f}", share(of(lambda h: h[k][2]), draws), f"{of(lambda h: h[k][1]):.0f}", f"{of(lambda h: h[k][0]):.0f}", share(of(lambda h: h[k][3]), whole)] for k in KINDS]
-    out += [""] + table([r for r in rows if r[1] != "0" or r[2] != "0.0%"], ["kind of draw", "draws", "share", "passes", "maps", "indices"])
+    out += [""] + table([r for r in rows if r[1] != "0" or r[2] != "0.0%"], ["kind of draw", "draws", "share", "passes", "maps (at least)", "indices"])
     crowd = of(lambda h: h["crowd"][0])
     out.append(f"  crowd, by its known shaders: {crowd:.0f} draws ({share(crowd, draws)}), {of(lambda h: h['crowd'][1]):.0f} people; {of(lambda h: h['crowd'][2]):.0f} of these draws are in shadow maps" if crowd else
                "  crowd: no draw has one of its known shaders (it is off, or an update has changed them)")
     for title, kinds in (("shadow maps, by size (target:map)", KINDS[:1]), ("other passes, by the targets' size (width x height x color targets)", KINDS[1:])):
-        sizes = mean(frames, lambda f: [((k, s), (v[2], v[0], v[1])) for (k, s), v in f["sizes"].items() if k in kinds], 3)
+        some = [f for f in frames if "passes" in f["has"]]
+        sizes = mean(some, lambda f: [((k, s), (v[2], v[0], v[1])) for (k, s), v in f["sizes"].items() if k in kinds], 3)
         if sizes:
             shown = sizes if len(kinds) == 1 else sizes[:top]
-            left = sum(f["size-rest"].get(k, (0, 0))[1] for f in frames for k in kinds) / n + sum(v[0] for _, v in sizes[len(shown):])
+            left = sum(f["size-rest"].get(k, (0, 0))[1] for f in some for k in kinds) / len(some) + sum(v[0] for _, v in sizes[len(shown):])
             out += [""] + table([[s if len(kinds) == 1 else f"{k} {s}", f"{v[0]:.0f}", share(v[0], draws), f"{v[1]:.0f}", f"{v[2]:.0f}"] for (k, s), v in shown] +
                                 ([["not named", f"{left:.0f}", share(left, draws), "", ""]] if left >= 0.5 else []), [title, "draws", "share", "maps", "passes"])
-    shaders = mean(frames, lambda f: f["shaders"], 2)
+    some = [f for f in frames if "shaders" in f["has"]]
+    shaders = mean(some, lambda f: f["shaders"], 2)
     if shaders:
+        draws = sum(f["head"]["draws"][0] for f in some) / len(some)
         left = draws - sum(v[0] for _, v in shaders[:top])
         out += [""] + table([[s, f"{v[0]:.0f}", share(v[0], draws), f"{v[1]:.0f}", note(s)] for s, v in shaders[:top]] + ([["not named", f"{left:.0f}", share(left, draws), "", ""]] if left >= 0.5 else []),
-                            [f"shaders: kind-vertex-pixel ({sum(f['shader-kinds'] for f in frames) / n:.0f} different)", "draws", "share", "copies"])
-    kinds = mean(frames, lambda f: f["steps"], 3)
+                            [f"shaders: kind-vertex-pixel ({sum(f['shader-kinds'] for f in some) / len(some):.0f} different)", "draws", "share", "copies"])
+    some = [f for f in frames if "steps" in f["has"] or not f["head"]["steps"][0]]
+    kinds = mean(some, lambda f: f["steps"], 3)
     if kinds:
+        steps = sum(f["head"]["steps"][0] for f in some) / len(some)
         left = steps - sum(v[0] for _, v in kinds[:top])
         out += [""] + table([[s, f"{v[0]:.0f}", share(v[0], steps), f"{v[2]:.0f}" if v[0] > v[1] else "?", f"{v[1]:.0f}", note(s)] for s, v in kinds[:top]] +
                             ([["not named", f"{left:.0f}", share(left, steps), "", "", ""]] if left >= 0.5 else []),
-                            [f"compute steps, by shader ({sum(f['step-kinds'] for f in frames) / n:.0f} different)", "steps", "share", "groups", "counted by the card"])
+                            [f"compute steps, by shader ({sum(f['step-kinds'] for f in some) / len(some):.0f} different)", "steps", "share", "groups", "counted by the card"])
     return out
 
 
