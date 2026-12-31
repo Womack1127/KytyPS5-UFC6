@@ -185,7 +185,7 @@ const LaunchOpt LOPTS[NLOPTS] = {   /*tr*/
       L"Override the DualSense lightbar color (--controller-color #RRGGBB).",
       NULL, LTAB_CONTROLS, LK_COLOR, 0, 0, 0, 0, 0, 0, { 0 } },
     { "two_players", L"Two players",
-      L"Play on one PC: the second controller is player 2. Connect both first.",
+      L"The second controller is player 2. To swap: Esc in the game, Swap players. Or: both controllers off, wait 15 seconds, player 1's on first. Connect both first.",
       NULL, LTAB_CONTROLS, LK_TOGGLE, 0, 0, 0, 1, 1, 0, { 0 } },
 
     /* ---- Game ---- */
@@ -202,7 +202,7 @@ const LaunchOpt LOPTS[NLOPTS] = {   /*tr*/
       L"Show trophy unlock toast banners and play their sound.",
       NULL, LTAB_GAME, LK_TOGGLE, 0, 0, 0, 1, 1, 0, { 0 } },
     { "online", L"Online mode (Parsectagon)",
-      L"Turns on the Parsectagon overlay: online lobbies and its in-game menu (F10). Off keeps its menu and hotkeys out of the game.",
+      L"Online lobbies (F10). Turns on Two players, too, for your guest's controller. Off keeps the overlay's menu and hotkeys out of the game.",
       NULL, LTAB_GAME, LK_TOGGLE, 0, 0, 0, 1, 1, 0, { 0 } },
 
     /* ---- Advanced ---- */
@@ -234,7 +234,11 @@ const LaunchOpt LOPTS[NLOPTS] = {   /*tr*/
     /* ---- Graphics, added later: new options go at the end ---- */
     { "baseup", L"Upscaler without PS5 Pro mode",
       L"Only helps if your graphics card is the limit. No ray-traced shadows. In its one test, the game crashed.",
-      NULL, LTAB_GRAPHICS, LK_TOGGLE, 0, 0, 0, 1, 1, 0, { 0 } }
+      NULL, LTAB_GRAPHICS, LK_TOGGLE, 0, 0, 0, 1, 1, 0, { 0 } },
+    /* ---- Controls, under Two players ---- */
+    { "player1", L"Player 1 plays with",
+      L"Keyboard: the first controller is player 2, so one controller is enough.",
+      NULL, LTAB_CONTROLS, LK_SEG, 0, 0, 0, 0, 0, 2, { L"Controller", L"Keyboard" } }
 };
 
 /* ---------------------------------------------------------------- registry & paths */
@@ -503,6 +507,7 @@ static int ClampOpt(int i, int val)
     const LaunchOpt *o = &LOPTS[i];
     if (o->kind == LK_COLOR) return val;
     if (o->kind == LK_SEG) return (val >= 0 && val < o->nvals) ? val : o->def;
+    if (i == LO_TWO_PLAYERS && val == LTWO_NEVER) return val;
     if (o->kind == LK_TOGGLE || o->kind == LK_TOGGLE_INV) return (val == 0 || val == 1) ? val : o->def;
     if (o->kind == LK_SLIDER || o->kind == LK_LANG || o->kind == LK_GPU)
         return (val >= o->minVal && val <= o->maxVal) ? val : o->def;
@@ -720,6 +725,17 @@ int LaunchUsableUpscaler(const LaunchPc *pc, int pro, int fsrThere)
 /* DLSS or FSR without PS5 Pro mode. The patch rows and everything else stay as they are with PS5 Pro mode: only
    KYTY_TRINITY_MODE says 0, so the game draws its base PS5 picture and the upscaler still gets it. */
 int LaunchBaseUpscale(const int *v) { return v[LO_PRO] && v[LO_BASEUP]; }
+
+int LaunchTwoPlayers(const int *v) { return v[LO_TWO_PLAYERS] == LTWO_ON || (v[LO_ONLINE] && v[LO_TWO_PLAYERS] != LTWO_NEVER); }
+
+int LaunchClickSwitch(int *v, int opt)
+{
+    if (opt == LO_TWO_PLAYERS) { v[opt] = !LaunchTwoPlayers(v) ? LTWO_ON : v[LO_ONLINE] ? LTWO_NEVER : LTWO_OFF; return -1; }
+    v[opt] = !v[opt];
+    if (opt != LO_ONLINE || v[LO_TWO_PLAYERS] != LTWO_NEVER) return -1;
+    v[LO_TWO_PLAYERS] = LTWO_OFF;   /* Online mode turned off or on: the next time it brings Two players again */
+    return LO_TWO_PLAYERS;
+}
 
 int LaunchUpscalerMode(const char *log)
 {
@@ -1825,7 +1841,8 @@ int LaunchStart(const int *v, const LaunchConfig *cfg, wchar_t *msg, int n)
     /* Exact A/B-measured engine switch set (preserved verbatim from Play-perf.cmd / launch.c) */
     Env(L"KYTY_TRINITY_MODE", v[LO_PRO] && !LaunchBaseUpscale(v) ? L"1" : L"0");   /* a tester: KYTY_TRINITY_MODE=0 in launcher-env.txt does the same */
     Env(L"KYTY_OVERLAY_NAME", BRAND_OVERLAY);
-    Env(L"KYTY_TWO_PLAYERS", v[LO_TWO_PLAYERS] ? L"1" : NULL);
+    Env(L"KYTY_TWO_PLAYERS", LaunchTwoPlayers(v) ? L"1" : NULL);
+    Env(L"KYTY_PLAYER1_KEYBOARD", LaunchTwoPlayers(v) && v[LO_PLAYER1] ? L"1" : NULL);
     Env(L"KYTY_PARSECTAGON", v[LO_ONLINE] ? L"1" : NULL);   /* the overlay stays off in the engine without it */
     Env(L"KYTY_DLSS_DIR", v[LO_PRO] == 1 ? cfg->dlssDir : NULL);
     wchar_t fsrDir[MAX_PATH]; LaunchFsrDir(cfg, fsrDir, MAX_PATH);
@@ -1962,6 +1979,8 @@ int LaunchStart(const int *v, const LaunchConfig *cfg, wchar_t *msg, int n)
     /* Test versions only: a graphics card that is short of room gets back what the engine only keeps for later (src/graphics/host_gpu/giveBack.h).
        The log's "card-memory:" lines say how much ("freed"). KYTY_CARD_GIVE_BACK=0 in launcher-env.txt turns it off. */
     Env(L"KYTY_CARD_GIVE_BACK", LaunchVerTest(g_ownVer) ? L"1" : NULL);
+    /* Test versions only: with two players, a "pad-player" line for each every 30 seconds (src/libs/controller.h, ReportPlayers). */
+    Env(L"KYTY_PAD_PLAYERS", LaunchVerTest(g_ownVer) ? L"1" : NULL);
 
     /* Test hook for switch bisects: <runDir>\launcher-env.txt, one KYTY_NAME=value per line (# = comment,
        empty value = unset), applied after everything above. */
@@ -2073,12 +2092,13 @@ static const struct { const char *start, *name; int kind; const char *last; } ME
     { "descriptor-buffer: ",   "descriptor-buffer", MK_THREE,   NULL }, { "descriptor-buffer: ", "descriptor-buffer", MK_MORE, NULL }, { "descriptor-buffer: ", "descriptor-buffer", MK_MORE, NULL },
     /* From here on (MW_EXTRA): for report.txt and the report that goes by itself. They are in the link when all others are, too; when they
        are not, no word says so: that word took room from a line that was in the link before there were these rows. */
+    { "pad-player 1: ",        "pad-player 1",      MK_NEWEST, NULL }, { "pad-player 2: ", "pad-player 2", MK_NEWEST, NULL },   /* only games with two players have them */
     { "core reserve: ",        "core reserve",      MK_NEWEST, NULL },
     { "fork-draws: forks=",    "fork-draws",        MK_BEFORE, "" },
     { "gt-fork:",              "gt-fork",           MK_WINDOW, "all" },           /* these two only with Multi-thread rendering, in this order (forkwhat.py) */
     { "gt-fork2:",             "gt-fork2",          MK_WINDOW, "both-prepared" },
 };
-enum { NML = sizeof MEASURES / sizeof MEASURES[0], MW_EXTRA = NML - 4, MW_FORK = NML - 2, NMORE = 3 };
+enum { NML = sizeof MEASURES / sizeof MEASURES[0], MW_EXTRA = NML - 6, MW_FORK = NML - 2, NMORE = 3 };
 
 /* A line of the play log that says nothing about why the game ended: empty, one of the two fixed lines, the counts
    behind a "hitch:" line (the long frames have a field of their own in the form, see LaunchWorstHitches), or one of the
@@ -2087,7 +2107,7 @@ enum { NML = sizeof MEASURES / sizeof MEASURES[0], MW_EXTRA = NML - 4, MW_FORK =
    "descriptor-buffer: " have other lines, too, that come once and stay: only the ones with the counts go. */
 static int LogLineIdle(const char *l, int n)
 {
-    static const char *const DROP[] = { "Please send this report", "--- Build ---", "hitch-detail: ", "latency: ", "latency-order: ", "card-memory: ",
+    static const char *const DROP[] = { "Please send this report", "--- Build ---", "hitch-detail: ", "latency: ", "latency-order: ", "card-memory: ", "pad-player 1: ", "pad-player 2: ",
         "draw-template: hits=", "descriptor-buffer: blocks=", "descriptor-buffer: all heaps=" };
     int blank = 1;
     for (int i = 0; i < n && blank; i++) blank = isspace((unsigned char)l[i]) != 0;
@@ -3149,6 +3169,7 @@ static void ReportSettings(Buf *r, const int *v, int upMode)
         case LK_GPU:        if (x) _snwprintf(val, 64, L"GPU %d", x); else lstrcpynW(val, L"Auto", 64); break;
         default:            _snwprintf(val, 64, L"%d", x); break;
         }
+        if (i == LO_TWO_PLAYERS) lstrcpynW(val, x == LTWO_ON ? L"On" : LaunchTwoPlayers(v) ? L"On (by Online mode)" : v[LO_ONLINE] ? L"Off (turned off by hand with Online mode on)" : L"Off", 64);
         if (i == LO_PRO && x >= 0 && x < o->nvals) lstrcpynW(val, LaunchUpscalerName(v, x), 64);
         if (i == LO_BASEUP && x && upMode == LUP_KEPT) lstrcpynW(val, L"On (not found in this game: PS5 Pro mode kept)", 64);
         val[63] = 0;
@@ -3996,21 +4017,24 @@ static int SelfTestMeasure(int rounds)
     static const char DRAWS[] = "fork-draws: forks=%d worker-draws=127088 gpu-thread-draws=291787 whole-runs=2100 wait=41.3 ms stamps-moved=0 dropped-forks=610 dropped-draws=15551 fed=120000 left=0 taken-back=400 forks2=2900 "
         "worker2-draws=60000 dropped2=210 | stops: end=2100 worker not started=410 image lookup=54 texel buffer=203 | not forked (draws in such runs 81234): short run=9000 image upload=12\r\n";
     static const char CORE[] = "core reserve: 6 physical cores, 6 fast: gpu=1 spec=1 worker=0\r\n";
+    static const char PADS[] = "pad-player 1: ps5, reads 3750 (list 0), longest pause 17 ms, presses %d, lost 0, full 0, unplugs 0 | run: presses 1212, lost 0, unplugs 1\r\n"
+        "pad-player 2: xbox360, reads 3750 (list 0), longest pause 17 ms, presses %d, lost 0, full 0, unplugs 0 | run: presses 1212, lost 0, unplugs 1 | waiting 0, their presses 0\r\n";
     static const char CRASH[] = "--- Error ---\r\nit failed\r\n";
     int k, n, all;
 
     /* a run with a menu, two fights, 30 seconds without a core (the heaviest of all), a menu */
     k = sprintf(lg, "%s%s", CORE, HEAD); k += sprintf(lg + k, FORK, 1); k += sprintf(lg + k, LAT, 1);
     k += SelfTestWindow(lg + k, 310, 89, "15.3", 15); k += sprintf(lg + k, DRAWS, 2); k += sprintf(lg + k, FORK, 2); k += sprintf(lg + k, CARD, "now", 30); k += sprintf(lg + k, "hitch: frame 1 took 90 ms: draws=4100 x\r\n");
-    k += SelfTestWindow(lg + k, 1700, 89, "15.3", 31); k += sprintf(lg + k, DRAWS, 3); k += sprintf(lg + k, FORK, 3); k += sprintf(lg + k, LAT, 2); k += sprintf(lg + k, CARD, "tight", 60);
+    k += SelfTestWindow(lg + k, 1700, 89, "15.3", 31); k += sprintf(lg + k, DRAWS, 3); k += sprintf(lg + k, FORK, 3); k += sprintf(lg + k, PADS, 1, 2); k += sprintf(lg + k, LAT, 2); k += sprintf(lg + k, CARD, "tight", 60);
     k += SelfTestWindow(lg + k, 1890, 89, "15.3", 31); k += sprintf(lg + k, DRAWS, 4); k += sprintf(lg + k, FORK, 4); k += sprintf(lg + k, CARD, "failed", 61); k += sprintf(lg + k, CARD, "tight", 90);
     k += SelfTestWindow(lg + k, 4000, 50, "15.3", 31); k += sprintf(lg + k, CARD, "now", 120);
-    k += SelfTestWindow(lg + k, 320, 89, "15.3", 15); k += sprintf(lg + k, LAT, 3); k += sprintf(lg + k, FORK, 5); sprintf(lg + k, "latency: n 4, out");
+    k += SelfTestWindow(lg + k, 320, 89, "15.3", 15); k += sprintf(lg + k, PADS, 3, 4); k += sprintf(lg + k, LAT, 3); k += sprintf(lg + k, FORK, 5); sprintf(lg + k, "latency: n 4, out");
     SelfTestWindow(text, 1890, 89, "15.3", 31);
     n = SelfTestTake(want, text, "gt-where: "); n += SelfTestTake(want + n, text, "gt-cache: "); n += SelfTestTake(want + n, text, "gt-buffers: "); n += SelfTestTake(want + n, HEAD, "memroutes: ");
     n += sprintf(want + n, "launcher: card-memory lines in this run: 2 tight, 1 failed\n");
     n += SelfTestTake(want + n, strstr(lg, "now at 120s") - 13, "card-memory: "); n += SelfTestTake(want + n, lg, "latency: n 3,"); n += SelfTestTake(want + n, text, "gt-stops: ");
     n += SelfTestTake(want + n, text, "gt-draw: "); n += SelfTestTake(want + n, HEAD, "windows-sched: "); n += SelfTestTake(want + n, lg, "fork-runs: s=5.0 frames=3 ");
+    sprintf(got, PADS, 3, 4); n += SelfTestTake(want + n, got, "pad-player 1: "); n += SelfTestTake(want + n, got, "pad-player 2: ");   /* the newest */
     n += SelfTestTake(want + n, CORE, "core reserve: "); n += SelfTestTake(want + n, lg, "fork-draws: forks=3 "); n += SelfTestTake(want + n, text, "gt-fork: "); n += SelfTestTake(want + n, text, "gt-fork2: ");
     want[n - 1] = 0;
     if (SelfTestFind(lg, &m) != MW_EXTRA - 4 || m.none) return 9240;           /* all kinds but those of a speed-up in testing (tries_test.inc) */
@@ -4445,6 +4469,7 @@ static int WinPowerStarts(const wchar_t *root, const char *miniPatch)
         if (!EnvIs(env, L"KYTY_WIN_POWER", STARTS[i].power)) return STARTS[i].code;
         if (!EnvIs(env, L"KYTY_WIN_PRIORITY", NULL)) return 9175;                /* only by hand */
         if (!EnvIs(env, L"KYTY_CARD_GIVE_BACK", LaunchVerTest(STARTS[i].ver) ? L"1" : NULL)) return 9177;   /* test versions only */
+        if (!EnvIs(env, L"KYTY_PAD_PLAYERS", LaunchVerTest(STARTS[i].ver) ? L"1" : NULL)) return 9417;
     }
     return 0;
 }
@@ -4458,6 +4483,70 @@ static int SelfTestWinPower(const char *miniPatch)
     JoinPath(root, MAX_PATH, tmp, name);
     BaseUpscaleFolders(root, 1); KytyEnv(before, 32768);
     g_dryStart = 1; bad = WinPowerStarts(root, miniPatch); g_dryStart = 0; g_ownVer = BRAND_VERSION;
+    KytyEnv(after, 32768); KytyEnvBack(before, after);
+    BaseUpscaleFolders(root, 0);
+    return bad;
+}
+
+/* Real starts, up to the start itself: who gets KYTY_TWO_PLAYERS. Then the switches as a player clicks them (9410 to 9416). */
+static int TwoPlayersStarts(const wchar_t *root, const char *miniPatch)
+{
+    static const struct { int two, online; const char *file; const wchar_t *want; } STARTS[] = {
+        { LTWO_OFF, 0, "", NULL }, { LTWO_ON, 0, "", L"1" }, { LTWO_OFF, 1, "", L"1" }, { LTWO_ON, 1, "", L"1" }, { LTWO_NEVER, 1, "", NULL },
+        { LTWO_NEVER, 0, "", NULL }, { LTWO_OFF, 1, "KYTY_TWO_PLAYERS=\n", NULL }, { LTWO_OFF, 0, "KYTY_TWO_PLAYERS=1\n", L"1" } };
+    static wchar_t env[32768];
+    wchar_t p[MAX_PATH], envTxt[MAX_PATH], msg[300];
+    LaunchConfig c; ZeroMemory(&c, sizeof c);
+    JoinPath(c.runDir, MAX_PATH, root, L"run"); JoinPath(c.gameDir, MAX_PATH, root, L"game"); JoinPath(c.dlssDir, MAX_PATH, root, L"dlss");
+    JoinPath(c.shaderDir, MAX_PATH, root, L"shaders"); wcscpy(c.userName, L"Player");
+    JoinPath(envTxt, MAX_PATH, c.runDir, L"launcher-env.txt");
+    JoinPath(p, MAX_PATH, c.runDir, L"portheon-patch.json"); if (!PutText(p, miniPatch)) return 9410;
+    JoinPath(p, MAX_PATH, c.runDir, L"kyty_emulator.exe");   if (!PutText(p, "x")) return 9410;
+    JoinPath(p, MAX_PATH, c.gameDir, L"eboot.bin");          if (!PutText(p, "x")) return 9410;
+    int v[NLOPTS]; for (int i = 0; i < NLOPTS; i++) v[i] = LOPTS[i].def;
+    v[LO_PRO] = 0;
+    for (int i = 0; i < (int)(sizeof STARTS / sizeof STARTS[0]); i++) {
+        v[LO_TWO_PLAYERS] = STARTS[i].two; v[LO_ONLINE] = STARTS[i].online;
+        Env(L"KYTY_TWO_PLAYERS", STARTS[i].want ? NULL : L"1");   /* left from outside: does not count */
+        if (!PutText(envTxt, STARTS[i].file) || LaunchStart(v, &c, msg, 300)) return 9410;
+        KytyEnv(env, 32768);
+        if (!EnvIs(env, L"KYTY_TWO_PLAYERS", STARTS[i].want)) return 9411;
+        if (!EnvIs(env, L"KYTY_PLAYER1_KEYBOARD", NULL)) return 9418;
+        v[LO_PLAYER1] = 1; Env(L"KYTY_PLAYER1_KEYBOARD", L"1"); const int up = LaunchTwoPlayers(v);   /* only where there are two players */
+        if (LaunchStart(v, &c, msg, 300)) return 9410;
+        KytyEnv(env, 32768); v[LO_PLAYER1] = 0;
+        if (!EnvIs(env, L"KYTY_PLAYER1_KEYBOARD", up ? L"1" : NULL)) return 9418;
+    }
+    v[LO_TWO_PLAYERS] = v[LO_ONLINE] = 0;
+    if (LaunchClickSwitch(v, LO_ONLINE) != -1 || v[LO_TWO_PLAYERS] != LTWO_OFF || !LaunchTwoPlayers(v)) return 9412;       /* Online on: two players, and nothing else is stored */
+    if (LaunchClickSwitch(v, LO_ONLINE) != -1 || LaunchTwoPlayers(v)) return 9412;                                       /* off again: as before */
+    LaunchClickSwitch(v, LO_ONLINE); LaunchClickSwitch(v, LO_TWO_PLAYERS); if (LaunchTwoPlayers(v)) return 9413;           /* off by hand, Online on: off */
+    LaunchClickSwitch(v, LO_TWO_PLAYERS); if (!LaunchTwoPlayers(v)) return 9413;
+    LaunchClickSwitch(v, LO_ONLINE); if (!LaunchTwoPlayers(v)) return 9413;                                               /* on by hand: stays without Online */
+    LaunchClickSwitch(v, LO_TWO_PLAYERS); if (v[LO_TWO_PLAYERS] != LTWO_OFF) return 9414;
+    LaunchClickSwitch(v, LO_ONLINE); LaunchClickSwitch(v, LO_TWO_PLAYERS);
+    if (LaunchClickSwitch(v, LO_ONLINE) != LO_TWO_PLAYERS || v[LO_TWO_PLAYERS] != LTWO_OFF) return 9414;                   /* the "off by hand" ends with Online mode */
+    LaunchClickSwitch(v, LO_ONLINE); if (!LaunchTwoPlayers(v)) return 9414;
+    if (LaunchClickSwitch(v, LO_INTRO) != -1 || v[LO_INTRO] == LOPTS[LO_INTRO].def) return 9414;                           /* any other switch */
+    if (ClampOpt(LO_TWO_PLAYERS, LTWO_NEVER) != LTWO_NEVER || ClampOpt(LO_TWO_PLAYERS, 3) || ClampOpt(LO_ONLINE, 2)) return 9415;
+    {   static const struct { int two, online; const char *say; } SAYS[] = { { LTWO_OFF, 0, "Off\r\n" }, { LTWO_ON, 1, "On\r\n" }, { LTWO_OFF, 1, "On (by Online mode)\r\n" },
+            { LTWO_NEVER, 1, "Off (turned off by hand with Online mode on)\r\n" } };
+        for (int i = 0; i < 4; i++) {
+            Buf r = { 0 }; char line[120]; v[LO_TWO_PLAYERS] = SAYS[i].two; v[LO_ONLINE] = SAYS[i].online;
+            ReportSettings(&r, v, LUP_UNKNOWN); sprintf(line, "  %-28s %s", "Two players", SAYS[i].say);
+            const int ok = r.p && strstr(r.p, line); free(r.p); if (!ok) return 9416;
+        } }
+    return 0;
+}
+
+static int SelfTestTwoPlayers(const char *miniPatch)
+{
+    static wchar_t before[32768], after[32768];
+    wchar_t tmp[MAX_PATH], name[64], root[MAX_PATH]; int bad;
+    GetTempPathW(MAX_PATH, tmp); _snwprintf(name, 64, L"_ufc6-two-%lu", GetCurrentProcessId()); name[63] = 0;
+    JoinPath(root, MAX_PATH, tmp, name);
+    BaseUpscaleFolders(root, 1); KytyEnv(before, 32768);
+    g_dryStart = 1; bad = TwoPlayersStarts(root, miniPatch); g_dryStart = 0;
     KytyEnv(after, 32768); KytyEnvBack(before, after);
     BaseUpscaleFolders(root, 0);
     return bad;
@@ -5341,6 +5430,8 @@ int LaunchSelfTest(void)
         if (bu) return bu;
         const int wp = SelfTestWinPower(MINI_PATCH);
         if (wp) return wp;
+        const int tp = SelfTestTwoPlayers(MINI_PATCH);
+        if (tp) return tp;
         const int ar = SelfTestAutoReport();
         if (ar) return ar;
         const int tr = SelfTestTries(MINI_PATCH);

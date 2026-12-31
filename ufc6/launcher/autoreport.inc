@@ -577,6 +577,7 @@ static int SweepWordGood(const wchar_t *w, int n)
 /* Lines that carry a text from outside the engine whatever its words are: the game's message to the player, a layer's or NVIDIA's own
    lines, an error's text. cut = what of it goes: NULL = the whole line, "" = all behind the start, else all between the first and the last of these letters. */
 static const struct { const char *start, *cut; } SWEEP_OUTSIDE[] = {
+    { "mods:   ", "" }, { "mods: left out: ", "" }, { "game-folder: read-only for the game, refused to ", "" }, { "file-path: refused, it goes out of its folder: ", "" },      /* the names of a mod's files, and of files the game wanted to change or to reach */
     { "MsgDialog user message", NULL }, { "[Vulkan][", NULL }, { "DLSSG [SL INFO]", NULL }, { "ModLog: ", NULL },
     { "AudioDiag: ", "''" }, { "pad: gamepad ", "()" }, { "NpEntitlementAccessGetAddcontEntitlementInfo: ", "''" },
     { "Input mapping ignored: ", "::" }, { "Controller mapping ignored", "::" }, { "text keyboard: ", NULL },
@@ -952,7 +953,7 @@ static int AutoLeaks(const Buf *body, const AutoForm *form, const SweepNames *na
 }
 
 /* ---------------------------------------------------------------- sending */
-static const char AUTO_HEAD[] = "Womack Launcher: the last report that it sent, or tried to send, by itself. These six texts are all of it, letter by letter.\r\n";
+static const char AUTO_HEAD[] = "Haymaker by Womack: the last report that it sent, or tried to send, by itself. These six texts are all of it, letter by letter.\r\n";
 static void AutoCopyPath(const LaunchConfig *cfg, int file, wchar_t out[MAX_PATH])
 {
     wchar_t dir[MAX_PATH]; JoinPath(dir, MAX_PATH, cfg->runDir, L"_Reports");

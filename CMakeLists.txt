@@ -709,6 +709,21 @@ add_executable(controller_settings_tests EXCLUDE_FROM_ALL
 target_link_libraries(controller_settings_tests common fmt::fmt SDL3::SDL3-static)
 target_include_directories(controller_settings_tests PRIVATE ${inc_headers})
 
+# Two players: controller.cpp with made-up gamepads, and the parts of the window code that serve our menu and the keyboard.
+set(players_cut "${CMAKE_CURRENT_BINARY_DIR}/players/players_cut.inc")
+add_custom_command(OUTPUT "${players_cut}"
+	COMMAND ${CMAKE_COMMAND} "-DSOURCE=${KYTY_SOURCE_DIR}" "-DOUT=${players_cut}" -P "${KYTY_TESTS_DIR}/players/cut.cmake"
+	DEPENDS "${KYTY_TESTS_DIR}/players/cut.cmake" "${KYTY_SOURCE_DIR}/graphics/presentation/systemOverlay.cpp"
+		"${KYTY_SOURCE_DIR}/graphics/presentation/performanceOverlay.cpp" "${KYTY_SOURCE_DIR}/graphics/presentation/window/hostInput.cpp"
+	VERBATIM)
+add_executable(players_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/PlayersTests.cpp" "${players_cut}")
+target_link_libraries(players_tests common fmt::fmt SDL3::SDL3-static)
+target_include_directories(players_tests PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/players" ${inc_headers})
+add_custom_target(players_one_tests DEPENDS players_tests) # (The same program, other arguments.)
+add_custom_target(players_any_tests DEPENDS players_tests)
+add_custom_target(players_untold_tests DEPENDS players_tests)
+add_custom_target(players_keyboard_tests DEPENDS players_tests)
+
 add_executable(save_data_memory_tests EXCLUDE_FROM_ALL
 	"${KYTY_TESTS_DIR}/SaveDataMemoryTests.cpp"
 )
@@ -744,6 +759,17 @@ target_include_directories(event_queue_lifetime_tests PRIVATE ${inc_headers})
 add_kyty_full_emulator_test(kernel_file_system_tests
 	"${KYTY_TESTS_DIR}/KernelFileSystemTests.cpp")
 target_link_libraries(kernel_file_system_tests ZArchive::zarchive)
+
+add_executable(game_folder_tests EXCLUDE_FROM_ALL
+	"${KYTY_TESTS_DIR}/GameFolderTests.cpp"
+	"${KYTY_SOURCE_DIR}/kernel/fileSystem.cpp"
+	"${KYTY_SOURCE_DIR}/kernel/modsFolder.cpp"
+	"${KYTY_SOURCE_DIR}/libs/libAmpr.cpp"
+	"${KYTY_SOURCE_DIR}/loader/symbolDatabase.cpp"
+	"${KYTY_SOURCE_DIR}/loader/timer.cpp"
+)
+target_link_libraries(game_folder_tests common fmt::fmt ZArchive::zarchive)
+target_include_directories(game_folder_tests PRIVATE ${inc_headers})
 
 add_executable(sync_on_address_tests EXCLUDE_FROM_ALL
 	"${KYTY_TESTS_DIR}/SyncOnAddressTests.cpp"
@@ -1038,6 +1064,8 @@ if(BUILD_TESTING)
 	add_test(NAME resource_tracking COMMAND $<TARGET_FILE:resource_tracking_tests>)
 	add_test(NAME event_queue_lifetime COMMAND $<TARGET_FILE:event_queue_lifetime_tests>)
 	add_test(NAME kernel_file_system COMMAND $<TARGET_FILE:kernel_file_system_tests>)
+	add_test(NAME game_folder COMMAND $<TARGET_FILE:game_folder_tests>)
+	set_tests_properties(game_folder PROPERTIES ENVIRONMENT "KYTY_TEST_SOURCE=${KYTY_SOURCE_DIR}")
 	add_test(NAME sync_on_address COMMAND $<TARGET_FILE:sync_on_address_tests>)
 	add_test(NAME kernel_wait COMMAND $<TARGET_FILE:kernel_wait_tests>)
 	add_test(NAME game_patch COMMAND $<TARGET_FILE:game_patch_tests>)
@@ -1076,6 +1104,11 @@ if(BUILD_TESTING)
 	add_test(NAME ngs2_sampler COMMAND $<TARGET_FILE:ngs2_sampler_tests>)
 	add_test(NAME pad_haptics COMMAND $<TARGET_FILE:pad_haptics_tests>)
 	add_test(NAME controller_settings COMMAND $<TARGET_FILE:controller_settings_tests>)
+	add_test(NAME players COMMAND $<TARGET_FILE:players_tests>)
+	add_test(NAME players_one COMMAND $<TARGET_FILE:players_tests> one)
+	add_test(NAME players_any COMMAND $<TARGET_FILE:players_tests> any)
+	add_test(NAME players_untold COMMAND $<TARGET_FILE:players_tests> untold)
+	add_test(NAME players_keyboard COMMAND $<TARGET_FILE:players_tests> keyboard)
 	add_test(NAME save_data_memory COMMAND $<TARGET_FILE:save_data_memory_tests>)
 	add_test(NAME png_enc COMMAND $<TARGET_FILE:png_enc_tests>)
 	add_test(NAME ces COMMAND $<TARGET_FILE:ces_tests>)
@@ -1195,6 +1228,7 @@ if(BUILD_TESTING)
 		resource_tracking_tests
 		event_queue_lifetime_tests
 		kernel_file_system_tests
+		game_folder_tests
 		kernel_wait_tests
 		game_patch_tests
 		fork_worker_tests
@@ -1225,6 +1259,7 @@ if(BUILD_TESTING)
 		ngs2_sampler_tests
 		pad_haptics_tests
 		controller_settings_tests
+		players_tests
 		save_data_memory_tests
 		png_enc_tests
 		ces_tests

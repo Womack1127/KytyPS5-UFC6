@@ -12,6 +12,7 @@
 #include <filesystem>
 #include <memory>
 #include <span>
+#include <string>
 #include <string_view>
 
 union SDL_Event;
@@ -47,6 +48,11 @@ void                     ShowIntro(bool asked = false);
 // Something the player chose did not start, or stopped: says so on screen for a moment, and what helps. Any thread.
 enum class SwitchedOff : uint32_t { Dlss, Fsr, FrameGeneration };
 void                     ShowOffNotice(SwitchedOff what);
+
+// Two players: a player's controller went or came back. On screen for some seconds; a newer note takes its place. Any thread.
+void                     ShowPlayerNote(std::string title, std::string text);
+// Shows what the controller code has to say about the players, if anything (Controller::TakePlayerNote).
+void                     ShowPlayers();
 
 class SystemOverlay final {
 public:

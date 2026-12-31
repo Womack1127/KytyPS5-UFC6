@@ -1,9 +1,9 @@
-# Womack Launcher — Design Note
+# Haymaker by Womack — Design Note
 
 The name, its short form and the two brand colors are set in `brand.h` (window, dialogs, exe details, in-game overlay, release README). `makeicon.py` draws `app.ico` from the same colors and the W in `ui.cpp`.
 
 ## 1. Screen & Tab Layout
-- **Sidebar (`220px` DPI-scaled):** Brand mark and name (`WOMACK · Launcher for UFC 6`), **Launcher** section (`Home`, `Settings` with red alert dot when a required path is missing), **Cheats** section (`Training`, `Career`, `Economy`, `Fight`, `Moves` with live active counts), and version/mode footer.
+- **Sidebar (`220px` DPI-scaled):** Brand mark and name (`HAYMAKER · by Womack`), **Launcher** section (`Home`, `Settings` with red alert dot when a required path is missing), **Cheats** section (`Training`, `Career`, `Economy`, `Fight`, `Moves` with live active counts), and version/mode footer.
 - **Home (`--demo 5`):**
   - Full-bleed **Hero Banner (`248px`)** loading `<gameDir>\sce_sys\pic1.png` -> `pic0.png` -> `icon0.png` (plus `.jpg` fallbacks) at runtime via GDI+ with a multi-stop dark scrim; falls back to a procedural dark obsidian + crimson octagon backdrop when art is absent. Never embeds game art.
   - Primary **PLAY** CTA button (`196x50px`) paired with the active preset summary line (e.g. `High · PS5 Pro · DLSS Quality · 1440p · 60 FPS · Fullscreen`), live running/connected status pill, and disabled state + inline error banner if a required path is invalid.

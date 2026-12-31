@@ -24,6 +24,7 @@
 #include "loader/gamePatch.h"
 #include <SDL3/SDL.h>
 #include "libs/agc.h"
+#include "libs/controller.h"
 
 #include <cstdlib>
 #include <algorithm>
@@ -1062,7 +1063,7 @@ void DrawMemoryAndIo(const Snapshot& shown) {
 namespace {
 
 // The menu's rows (Esc or F9, LB+RB+Start on the pad, or the mouse); a row shows only where it does something.
-enum class MenuRow { Resume, Credits, Resolution, DlssPreset, Crowd, Haze, Panel, TcBatch, ImageRefresh, Timestamp, Capture, FrameCapture, Quit };
+enum class MenuRow { Resume, Credits, Resolution, DlssPreset, Crowd, Haze, Panel, TcBatch, ImageRefresh, Timestamp, Capture, FrameCapture, SwapPlayers, Quit };
 
 std::atomic<bool>    g_menu_open {false};
 std::atomic<bool>    g_menu_all {false}; // F9: also the rows that are for tests only
@@ -1157,6 +1158,9 @@ std::vector<MenuRow> MenuRows() {
 	if (FrameCapture::IsConfigured()) {
 		rows.push_back(MenuRow::FrameCapture);
 	}
+	if (Controller::CanSwapPlayers()) {
+		rows.push_back(MenuRow::SwapPlayers);
+	}
 	rows.push_back(MenuRow::Quit);
 	return rows;
 }
@@ -1220,6 +1224,14 @@ void ChangeRow(MenuRow row, int delta) {
 			std::fflush(stdout);
 			break;
 		}
+		case MenuRow::SwapPlayers:
+			// The menu closes: the gamepad that opened it can be player 2's now.
+			if (delta == 0) {
+				Controller::SwapPlayers();
+				ShowPlayers();
+				g_menu_open.store(false, std::memory_order_release);
+			}
+			break;
 		case MenuRow::Quit:
 			// Enter twice within 3 s; the same quit as closing the window.
 			if (delta != 0) {
@@ -1405,6 +1417,10 @@ void DrawDebugMenu(vk::Extent2D extent) {
 						label = "DLSS preset";
 						value = DlssPresetName(Dlss::CurrentPreset());
 						break;
+					case MenuRow::SwapPlayers:
+						label = "Swap players 1 and 2";
+						value = "Enter";
+						break;
 					case MenuRow::Quit:
 						label = "Quit game";
 						value = NowMs() < g_quit_armed_until.load(std::memory_order_acquire) ? "Once more to quit" : "";
@@ -1529,7 +1545,8 @@ void PressDebugMenuKey(DebugMenuKey key) noexcept {
 		case DebugMenuKey::Enter:
 			ChangeRow(rows[row], rows[row] == MenuRow::Resume || rows[row] == MenuRow::Credits ||
 			                             rows[row] == MenuRow::Capture ||
-			                             rows[row] == MenuRow::FrameCapture || rows[row] == MenuRow::Quit
+			                             rows[row] == MenuRow::FrameCapture ||
+			                             rows[row] == MenuRow::SwapPlayers || rows[row] == MenuRow::Quit
 			                         ? 0
 			                         : 1);
 			break;

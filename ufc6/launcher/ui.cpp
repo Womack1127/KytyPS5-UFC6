@@ -1091,10 +1091,14 @@ static void DrawSettingRow(int optIdx, int x, int &y, int w)
     if (optIdx == LO_FG && !g_lv[LO_PRO]) { locked = 1; lockNote = g_lv[LO_BASEUP] ? Tr(L"Choose DLSS or FSR above first.") : Tr(L"Turn on PS5 Pro above to use frame generation."); }
     if (optIdx == LO_LOWLAT && g_lv[LO_PRO] && g_lv[LO_FG] == 2) { locked = 1; lockNote = Tr(L"NVIDIA frame generation already uses Reflex."); }
     if (optIdx == LO_BASEUP && !g_lv[LO_PRO]) { locked = 1; lockNote = Tr(L"Choose DLSS or FSR above first."); }
+    if (optIdx == LO_PLAYER1 && !LaunchTwoPlayers(g_lv)) { locked = 1; lockNote = Tr(L"Only for two players. Turn on Two players above first."); }
     const wchar_t *note = Tr(o->note);
     if (optIdx == LO_BASEUP && g_lv[LO_BASEUP] && g_sess.upMode == LUP_KEPT)
         note = Tr(L"Your last start kept PS5 Pro mode: that copy of the game does not take this.");
     if (optIdx == LO_FG && LaunchBaseUpscale(g_lv)) note = Tr(L"Doubles shown frames (60 to 120). Needs DLSS or FSR and a 120 Hz+ screen.");
+    if (optIdx == LO_TWO_PLAYERS && g_lv[LO_ONLINE])
+        note = LaunchTwoPlayers(g_lv) ? Tr(L"For Online mode: your guest is player 2. To swap: Esc in the game, Swap players. Or: both controllers off, wait 15 seconds, player 1's on first.") : Tr(L"Off: in Online mode your guest's controller does nothing.");
+    if (optIdx == LO_TWO_PLAYERS && g_lv[LO_PLAYER1] && LaunchTwoPlayers(g_lv)) note = Tr(L"Player 1 has the keyboard. The first controller is player 2.");   /* no row to swap in the game's menu then */
     if (locked && lockNote) note = lockNote;
     const wchar_t *name = Tr(o->name), *onOff[2] = { Tr(L"Off"), Tr(L"On") };
 
@@ -1172,7 +1176,7 @@ static void DrawSettingRow(int optIdx, int x, int &y, int w)
     /* Right-side control */
     int xr = x + w - S(16);
     if (o->kind == LK_TOGGLE || o->kind == LK_TOGGLE_INV) {
-        int dispOn = (o->kind == LK_TOGGLE_INV) ? !g_lv[optIdx] : g_lv[optIdx];
+        int dispOn = optIdx == LO_TWO_PLAYERS ? LaunchTwoPlayers(g_lv) : (o->kind == LK_TOGGLE_INV) ? !g_lv[optIdx] : g_lv[optIdx];
         Toggle(xr - S(42), cy0 + S(24), (float)dispOn, locked);
         Text(F_SMALLB, dispOn ? OK : TXT3, xr - S(48) - onW, cy0 + S(24), onW, S(22), onOff[dispOn ? 1 : 0], DT_RIGHT);
         if (!locked) AddHot(x, y, w, h, H_LTOG, optIdx, 0);
@@ -2022,7 +2026,7 @@ static void Chrome(int W, int H)
     /* Brand: the mark and the name */
     Mark(S(18), S(16), S(34));
     Text(F_PLAY, TXT, S(62), S(14), S(150), S(20), BRAND_SHORT, 0);
-    Text(F_SMALL, TXT3, S(62), S(34), S(150), S(16), Tr(BRAND_TAG), 0);
+    Text(F_SMALL, TXT3, S(62), S(34), S(150), S(16), BRAND_TAG, 0);
 
     static const wchar_t *ico[] = { L"\xE945", L"\xE77B", L"\xE7BF", L"\xE7FC", L"\xE8FD", L"\xE768", L"\xE713", L"\xE765" };
     int y = S(72);
@@ -3191,7 +3195,7 @@ static void Click(const Hot &h, int x)
     case H_PIP:        SetLevels(-1, h.a, g_s.level[h.a] == h.b ? h.b - 1 : h.b); break;
     case H_FIND:       if (!g_demo) CoreFind(); break;
     case H_LTOG:
-        g_lv[h.a] = !g_lv[h.a];
+        { const int other = LaunchClickSwitch(g_lv, h.a); if (other >= 0 && !g_demo) LaunchSave(other, g_lv[other]); }
         if (!g_demo) LaunchSave(h.a, g_lv[h.a]);
         if (h.a == LO_PRO || h.a == LO_TUNED) RefreshPaths();
         if (h.a == LO_X20) {
@@ -3788,6 +3792,9 @@ static const char *TourPage(int i, int *over)
     case 49: g_page = PAGE_PLAY; g_s.game = G_NONE; g_sess.tryOff = 1; return "home-try-end-not-seen";
     case 50: g_page = PAGE_PLAY; g_s.game = G_NONE; g_sess.upMode = LUP_KEPT; g_sess.tryLook = 1; return "home-try-picture";
     case 51: g_page = PAGE_PLAY; g_s.game = G_NONE; g_sess.upMode = LUP_KEPT; g_sess.tryLook = 2; return "home-try-picture-wrong";
+    case 52: g_setTab = LTAB_CONTROLS; g_lv[LO_ONLINE] = 1; g_lv[LO_TWO_PLAYERS] = LTWO_OFF; return "settings-controls-online";
+    case 53: g_setTab = LTAB_CONTROLS; g_lv[LO_ONLINE] = 1; g_lv[LO_TWO_PLAYERS] = LTWO_NEVER; return "settings-controls-online-one-player";
+    case 54: g_setTab = LTAB_CONTROLS; g_lv[LO_TWO_PLAYERS] = LTWO_ON; g_lv[LO_PLAYER1] = 1; return "settings-controls-keyboard-player";
     }
     TourStart();
     return NULL;
@@ -4286,6 +4293,48 @@ static void NameClick(void)
 }
 /* The name box with real keys: 9236 = the name that is typed, kept or stored is wrong, 9237 = the counter is missing, wrong, in the wrong colour or
    there when it should not be, 9238 = in some language at the smallest window (100 % or 150 %) it is cut or on top of something. */
+/* The row of an On/Off option as it is drawn: 1 = On, 0 = Off, -1 = it is not there or says neither. click: presses it then. */
+static int SwitchRow(int opt, int click)
+{
+    int at = -1, says = -1;
+    TourDraw(S(1120));
+    for (int i = 0; i < g_nhot; i++) if (g_hot[i].kind == H_LTOG && g_hot[i].a == opt) at = i;
+    if (at < 0) return -1;
+    const RECT row = g_hot[at].r;
+    for (int i = 0; i < g_nseen; i++) {
+        const int mid = (g_seen[i].r.top + g_seen[i].r.bottom) / 2;
+        if (!g_seen[i].text || mid < row.top || mid >= row.bottom) continue;
+        if (!wcscmp(g_seen[i].text, L"On")) says = says < 0 ? 1 : -1; else if (!wcscmp(g_seen[i].text, L"Off")) says = says < 0 ? 0 : -1;
+    }
+    if (click) Proc(NULL, WM_LBUTTONDOWN, 0, MAKELPARAM(row.left + S(20), (row.top + row.bottom) / 2));
+    return says;
+}
+/* Two players and Online mode as a player sees and clicks them, and what is stored then (9419). */
+static int TwoPlayersScreenTest(void)
+{
+    static const wchar_t NEEDED[] = L"For Online mode:", OFF[] = L"Off: in Online mode", KEYS[] = L"Player 1 has the keyboard.", SWAP[] = L"Swap players";
+    int over = 0, v[NLOPTS];
+    LaunchConfig cfg;
+    TourPage(21, &over); if (SwitchRow(LO_TWO_PLAYERS, 0) != 0 || SeenAt(NEEDED) >= 0 || SeenAt(OFF) >= 0) return 9419;        /* neither is on */
+    TourPage(53, &over); if (SwitchRow(LO_TWO_PLAYERS, 0) != 0 || SeenAt(OFF) < 0) return 9419;                              /* stored as 2: Off */
+    for (int online = 0; online < 2; online++) {                                                                             /* player 1 fixed to the keyboard: the help does not name the row that is not there */
+        TourPage(54, &over); g_lv[LO_ONLINE] = online; g_lv[LO_TWO_PLAYERS] = online ? LTWO_OFF : LTWO_ON;
+        if (SwitchRow(LO_TWO_PLAYERS, 0) != 1 || SeenAt(KEYS) < 0 || SeenAt(SWAP) >= 0) return 9419;
+        g_lv[LO_PLAYER1] = 0; if (SwitchRow(LO_TWO_PLAYERS, 0) != 1 || SeenAt(KEYS) >= 0 || SeenAt(SWAP) < 0) return 9419;
+    }
+    TourPage(52, &over); LaunchAutoReportTest(g_tourAuto = 4); g_demo = 0;                                                   /* from here on settings are stored, under the self-test's own key */
+    if (SwitchRow(LO_TWO_PLAYERS, 1) != 1 || SeenAt(NEEDED) < 0) return 9419;                                                /* stored as 0, and On because of Online mode; clicked: */
+    if (SwitchRow(LO_TWO_PLAYERS, 0) != 0 || SeenAt(OFF) < 0 || LaunchTwoPlayers(g_lv)) return 9419;
+    LaunchLoad(v, &cfg); if (v[LO_TWO_PLAYERS] != LTWO_NEVER) return 9419;
+    g_setTab = LTAB_GAME; if (SwitchRow(LO_ONLINE, 1) != 1) return 9419;                                                     /* Online mode off: ends the "off by hand", stored, too */
+    LaunchLoad(v, &cfg); if (v[LO_ONLINE] != 0 || v[LO_TWO_PLAYERS] != LTWO_OFF) return 9419;
+    if (SwitchRow(LO_ONLINE, 1) != 0) return 9419;
+    g_setTab = LTAB_CONTROLS; if (SwitchRow(LO_TWO_PLAYERS, 1) != 1 || SwitchRow(LO_TWO_PLAYERS, 1) != 0 || SwitchRow(LO_TWO_PLAYERS, 0) != 1) return 9419;   /* on again; off; on */
+    LaunchLoad(v, &cfg); if (v[LO_ONLINE] != 1 || v[LO_TWO_PLAYERS] != LTWO_ON) return 9419;
+    TourStart();
+    return 0;
+}
+
 static int NameScreenTest(void)
 {
     static const wchar_t SIGN[] = L"\xD83E\xDD4A"; int over = 0, bad = 0;   /* outside the basic plane: two WM_CHAR, 4 bytes */
@@ -4334,7 +4383,7 @@ static int NameScreenTest(void)
    the English of the source, 9216 to 9219, 9224 to 9227 = the report (ReportScreenTest), 9228 = WriteUtf8 loses
    text, 9229 = "Auto for my PC" lists other changes than in English, 9230 = Korean
    lines end in the middle of a word, 9231 to 9234 = the question about reports (AskScreenTest), 9236 to 9238 = the player's name (NameScreenTest),
-   9280 to 9282 = the speed-ups in testing (TryScreenTest). */
+   9280 to 9282 = the speed-ups in testing (TryScreenTest), 9419 = Two players and Online mode (TwoPlayersScreenTest). */
 static int UiLangScreenTest(void)
 {
     wchar_t path[MAX_PATH], name[160];
@@ -4383,6 +4432,7 @@ static int UiLangScreenTest(void)
     if (!bad) bad = AskScreenTest();
     if (!bad) bad = NameScreenTest();
     if (!bad) bad = TryScreenTest();
+    if (!bad) bad = TwoPlayersScreenTest();
     if (!bad) bad = ReportScreenTest();
     /* a long text arrives whole in a file (Korean: three bytes a letter) */
     if (!bad) {

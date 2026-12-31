@@ -29,6 +29,8 @@ static const char *const AT_ENGINE[] = {      /* the engine's own lines, from re
     "hitch: frame 8957 took 92 ms: draws=1846 other 91.0ms card-busy 17.5ms write-faults 1.2ms n=56 upload-wait 0.7ms n=2 no-work 0.1ms n=2 upload=5MiB fork-drops=2 mostly: drawing and other work",
     "card-memory: now at 150s, 4916 of 7321 MiB, limit 5909: cached buffers 659 textures 1340 targets 350 engine copies 174 table 780 idle 732 kept 6 screen 35 framegen 23 gaps 337 driver 480; PC 1220",
     "latency: n 222, out 0, fg 227, draws 1860, all 49/57/119, pad 4.4/7.4/8.1, game 22/26/85, wait 0.0/0.0/0.0, card 22/26/86, show 0.6/1.0/7.6~",
+    "pad-player 1: ps5, reads 3750 (list 0), longest pause 17 ms, presses 212, lost 0, full 0, unplugs 0 | run: presses 1212, lost 0, unplugs 1",
+    "pad-player 2: xbox360, reads 3750 (list 3750), longest pause 1501 ms, presses 212, lost 2, full 1, unplugs 3 | run: presses 1212, lost 2, unplugs 3 | waiting 1, their presses 12",
     "gt-where: first=21.9 wait=18.8 cpu=89 | regs=8.1 tests=1.1 find=8.6 start=1.3 cache=38 record=9.4 events=13 fork=1.3 | idle=9.0 card=0.7 upload=2.6 join=4.6 cap=0.0 other=1.8 | draws=1416 disp=322 fps=54 looks=2670",
     "gt-cache: cache=33.3 targets=2.0 textures=5.0 views=1.0 buffers=15.0 bda=4.0 pipeline=3.3 rest=3.0 | buf=9412/8105 vtx=3120 tex=5210/4822 rt=310/290 pso=1392/1240",
     "gt-buffers: all=15.3 range=0.4 miss=0.8 make=0.1 slow=3.4 written=2.0 vi=0.6 | map=610 dead=2.0 back=40 both=3.0 new=178 void=0.3 maps=1 slows=790 vis=75 made=12/3 gone=1.0 newKiB=120",
@@ -244,6 +246,15 @@ static int AtSweep(void)
         { "DLSS: on, model folder C:\\Games\\UFC 6\\dlss", "DLSS: on, model folder <path>" },
         { "open \"C:\\x y\\z.txt\" again", "open \"<path>\" again" },
         { "driver v1.3.5.1 at 10.0.0.1:80", "driver v1.3.5.1 at <address>:80" },
+        { "mods:   JohnSmith.dll (new)", "mods:   <...>" }, { "mods:   Dave.Petersen-photo.sys (new)", "mods:   <...>" }, { "mods:   0171555123.bin (new)", "mods:   <...>" },
+        { "mods:   Data/Win32/glove_red.bin", "mods:   <...>" }, { "mods:   Anna_Kowalska.h", "mods:   <...>" },
+        { "mods: left out: assets/JohnSmith.dll: a link out of the mods folder is not followed", "mods: left out: <...>" },
+        { "mods: left out: Dave.Petersen-photo.sys: program code is not used from a mod", "mods: left out: <...>" },
+        { "game-folder: read-only for the game, refused to create 0171555123.bin", "game-folder: read-only for the game, refused to <...>" },
+        { "file-path: refused, it goes out of its folder: /download0/../JohnSmith.dll", "file-path: refused, it goes out of its folder: <...>" },
+        { "file-path: 12 paths of the game were refused, they go out of their folder", "file-path: 12 paths of the game were refused, they go out of their folder" },
+        { "mods: 4 files from the mods folder: 2 in place of the game's own, 2 new to the game", "mods: 4 files from the mods folder: 2 in place of the game's own, 2 new to the game" },
+        { "game-folder: the game used 2 of 26 mod files (looked for 3 times), 1 writes refused", "game-folder: the game used 2 of 26 mod files (looked for 3 times), 1 writes refused" },
         { "pad: gamepad 1 (Max's pad) is player 1", "pad: gamepad 1 (<...>) is player 1" } };
     for (int i = 0; i < (int)(sizeof WANT / sizeof WANT[0]); i++) if (!AtSwept(WANT[i][0], &none, 1, WANT[i][1])) return 9251;
 

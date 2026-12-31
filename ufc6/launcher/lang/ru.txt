@@ -416,8 +416,8 @@ en: Two players
 to: Два игрока
 
 # at: Settings > Controls > Two players, help text
-en: Play on one PC: the second controller is player 2. Connect both first.
-to: Игра на одном ПК: второй геймпад управляет игроком 2. Сначала подключите оба.
+en: The second controller is player 2. To swap: Esc in the game, Swap players. Or: both controllers off, wait 15 seconds, player 1's on first. Connect both first.
+to: На одном ПК: второй геймпад управляет игроком 2. Поменять местами: Esc в игре, «Swap players». Или выключите оба геймпада, подождите 15 секунд и первым включите геймпад игрока 1. Сначала подключите оба.
 
 # at: Settings > Game, name of a setting
 # note: The language the game speaks, not the launcher's
@@ -457,8 +457,8 @@ en: Online mode (Parsectagon)
 to: Онлайн-режим (Parsectagon)
 
 # at: Settings > Game > Online mode (Parsectagon), help text
-en: Turns on the Parsectagon overlay: online lobbies and its in-game menu (F10). Off keeps its menu and hotkeys out of the game.
-to: Включает оверлей Parsectagon: онлайн-лобби и меню в игре (F10). Если выключить, его меню и горячих клавиш в игре не будет.
+en: Online lobbies (F10). Turns on Two players, too, for your guest's controller. Off keeps the overlay's menu and hotkeys out of the game.
+to: Онлайн-лобби и меню в игре (F10). Включает и «Два игрока»: это нужно для геймпада гостя. Если выключить, меню и горячих клавиш Parsectagon в игре не будет.
 
 # at: Settings > Advanced, name of a setting
 en: Performance overlay
@@ -515,6 +515,23 @@ to: Масштабирование без режима PS5 Pro
 # at: Settings > Graphics > Upscaler without PS5 Pro mode, help text
 en: Only helps if your graphics card is the limit. No ray-traced shadows. In its one test, the game crashed.
 to: Помогает, только если FPS упирается в видеокарту. Без теней с трассировкой лучей. В тесте игра вылетела.
+
+# at: Settings > Controls, name of a setting
+en: Player 1 plays with
+to: Чем играет игрок 1
+
+# at: Settings > Controls > Player 1 plays with, help text
+en: Keyboard: the first controller is player 2, so one controller is enough.
+to: Клавиатура: первый геймпад управляет игроком 2, так что хватит одного геймпада.
+
+# at: Settings > Controls > Player 1 plays with, a choice (button; 2 share the row)
+# at: Controls page
+en: Controller
+to: Геймпад
+
+# at: Settings > Controls > Player 1 plays with, a choice (button; 2 share the row)
+en: Keyboard
+to: Клавиатура
 
 # at: Demo only
 en: Ready (kyty_emulator.exe)
@@ -853,12 +870,28 @@ en: NVIDIA frame generation already uses Reflex.
 to: Генерация кадров NVIDIA уже использует Reflex.
 
 # at: Settings, a row
+en: Only for two players. Turn on Two players above first.
+to: Только для двух игроков. Сначала включите «Два игрока» выше.
+
+# at: Settings, a row
 en: Your last start kept PS5 Pro mode: that copy of the game does not take this.
 to: При прошлом запуске режим PS5 Pro остался включен: эта копия игры не поддерживает такую настройку.
 
 # at: Settings, a row
 en: Doubles shown frames (60 to 120). Needs DLSS or FSR and a 120 Hz+ screen.
 to: Удваивает кадры на экране (с 60 до 120). Нужны DLSS или FSR и экран от 120 Гц.
+
+# at: Settings, a row
+en: For Online mode: your guest is player 2. To swap: Esc in the game, Swap players. Or: both controllers off, wait 15 seconds, player 1's on first.
+to: Для онлайн-режима: гость играет за игрока 2. Поменять местами: Esc в игре, «Swap players». Или выключите оба геймпада, подождите 15 секунд и первым включите геймпад игрока 1.
+
+# at: Settings, a row
+en: Off: in Online mode your guest's controller does nothing.
+to: Выключено: в онлайн-режиме геймпад гостя не работает.
+
+# at: Settings, a row
+en: Player 1 has the keyboard. The first controller is player 2.
+to: Игрок 1 играет на клавиатуре. Первый геймпад управляет игроком 2.
 
 # at: Settings, a row
 # at: Cheats pages
@@ -1148,10 +1181,6 @@ en: Keyboard and mouse
 to: Клавиатура и мышь
 
 # at: Controls page
-en: Controller
-to: Геймпад
-
-# at: Controls page
 # note: Button
 en: Reset to default
 to: Сбросить раскладку
@@ -1319,11 +1348,6 @@ en: Set all moves to %d
 to: Всем приемам уровень %d
 
 # at: Frame of the window (sidebar, top, bottom line)
-# note: Small line under the name, about 28 letters
-en: Launcher for UFC 6
-to: Лаунчер для UFC 6
-
-# at: Frame of the window (sidebar, top, bottom line)
 # note: Small title over the menu
 en: LAUNCHER
 to: ЛАУНЧЕР
@@ -1445,7 +1469,7 @@ en: A new version is available: %s (you have %s).\n\nWhat's new:\n%.1600s%s\n\nU
 to: Вышла новая версия: %s (у вас %s).\n\nЧто нового:\n%.1600s%s\n\nОбновить сейчас? Около 100 МБ. Лаунчер закроется, скопирует новые файлы поверх этой папки и откроется снова. Ваши настройки, сохранения, кэш шейдеров и файл DLSS останутся.\n\nДа = обновить сейчас     Нет = напомнить при следующем запуске     Отмена = пропустить эту версию
 
 # at: Title of the message box: a new version is there
-# note: %s = Womack Launcher. Title of the box
+# note: %s = Haymaker by Womack. Title of the box
 en: %s update
 to: %s: обновление
 
@@ -2989,3 +3013,6 @@ to: Иманари
 #   was to: Имя локального профиля для --user-name (1–16 байт).
 #   was en: This is a test version. After a game it can send us a report by itself (at most five a day), so that we see what to fix. May it?\n\nWhat is sent, as text:\n  - the parts of your PC: CPU, graphics card and driver, memory, Windows version, screen\n  - the launcher's version, language and settings, and the cheats that are on\n  - the game's version, how long it ran and how it ended\n  - the start and the end of the game's log, and its speed measurements\n  - a random number, so that we can tell which reports come from the same launcher, and how many reports were left out\n\nBefore that, the launcher takes out your Windows user name, your PC's name, your player name and all folder paths. Nothing else from your PC is sent: no saves, no pictures, no other files.\n\nThe reports go to a Google form that belongs to this project, and the project's developers read them. As with any website, Google's servers see the internet address of your PC. We do not get it. Google also stores the time of each report.\n\nIf the launcher was closed when the game ended, the report goes out at the launcher's next start.\n\nYou can switch this off at any time under Settings > Advanced. There you can also read the last report that was sent.
 #   was to: Это тестовая версия. После игры она может сама отправить нам отчет (не больше пяти в день), чтобы мы видели, что нужно исправить. Можно?\n\nЧто отправляется, в виде текста:\n  - комплектующие вашего ПК: CPU, видеокарта и драйвер, память, версия Windows, экран\n  - версия, язык и настройки лаунчера, а также включенные читы\n  - версия игры, сколько она работала и как завершилась\n  - начало и конец журнала игры и ее замеры скорости\n  - случайное число, чтобы мы понимали, какие отчеты пришли от одного и того же лаунчера, и сколько отчетов было пропущено\n\nПеред этим лаунчер убирает имя пользователя Windows, имя вашего ПК, ваше имя игрока и все пути к папкам. Больше ничего с вашего ПК не отправляется: ни сохранения, ни изображения, ни другие файлы.\n\nОтчеты попадают в форму Google, которая принадлежит этому проекту, и их читают разработчики проекта. Как и у любого сайта, серверы Google видят интернет-адрес вашего ПК. Мы его не получаем. Google также сохраняет время каждого отчета.\n\nЕсли лаунчер был закрыт, когда игра завершилась, отчет будет отправлен при следующем запуске лаунчера.\n\nЭто можно отключить в любой момент: Настройки > Дополнительно. Там же можно прочитать последний отправленный отчет.
+#
+#   was en: Launcher for UFC 6
+#   was to: Лаунчер для UFC 6

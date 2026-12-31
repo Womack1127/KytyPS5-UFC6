@@ -327,7 +327,7 @@ at: Settings > Controls, name of a setting
 en: Two players
 
 at: Settings > Controls > Two players, help text
-en: Play on one PC: the second controller is player 2. Connect both first.
+en: The second controller is player 2. To swap: Esc in the game, Swap players. Or: both controllers off, wait 15 seconds, player 1's on first. Connect both first.
 
 at: Settings > Game, name of a setting
 note: The language the game speaks, not the launcher's
@@ -358,7 +358,7 @@ at: Settings > Game, name of a setting
 en: Online mode (Parsectagon)
 
 at: Settings > Game > Online mode (Parsectagon), help text
-en: Turns on the Parsectagon overlay: online lobbies and its in-game menu (F10). Off keeps its menu and hotkeys out of the game.
+en: Online lobbies (F10). Turns on Two players, too, for your guest's controller. Off keeps the overlay's menu and hotkeys out of the game.
 
 at: Settings > Advanced, name of a setting
 en: Performance overlay
@@ -401,6 +401,19 @@ en: Upscaler without PS5 Pro mode
 
 at: Settings > Graphics > Upscaler without PS5 Pro mode, help text
 en: Only helps if your graphics card is the limit. No ray-traced shadows. In its one test, the game crashed.
+
+at: Settings > Controls, name of a setting
+en: Player 1 plays with
+
+at: Settings > Controls > Player 1 plays with, help text
+en: Keyboard: the first controller is player 2, so one controller is enough.
+
+at: Settings > Controls > Player 1 plays with, a choice (button; 2 share the row)
+at: Controls page
+en: Controller
+
+at: Settings > Controls > Player 1 plays with, a choice (button; 2 share the row)
+en: Keyboard
 
 at: Demo only
 en: Ready (kyty_emulator.exe)
@@ -666,10 +679,22 @@ at: Settings, a row
 en: NVIDIA frame generation already uses Reflex.
 
 at: Settings, a row
+en: Only for two players. Turn on Two players above first.
+
+at: Settings, a row
 en: Your last start kept PS5 Pro mode: that copy of the game does not take this.
 
 at: Settings, a row
 en: Doubles shown frames (60 to 120). Needs DLSS or FSR and a 120 Hz+ screen.
+
+at: Settings, a row
+en: For Online mode: your guest is player 2. To swap: Esc in the game, Swap players. Or: both controllers off, wait 15 seconds, player 1's on first.
+
+at: Settings, a row
+en: Off: in Online mode your guest's controller does nothing.
+
+at: Settings, a row
+en: Player 1 has the keyboard. The first controller is player 2.
 
 at: Settings, a row
 at: Cheats pages
@@ -899,9 +924,6 @@ at: Controls page
 en: Keyboard and mouse
 
 at: Controls page
-en: Controller
-
-at: Controls page
 note: Button
 en: Reset to default
 
@@ -1032,10 +1054,6 @@ note: %d = the level 0 to 5. Button, about 20 letters
 en: Set all moves to %d
 
 at: Frame of the window (sidebar, top, bottom line)
-note: Small line under the name, about 28 letters
-en: Launcher for UFC 6
-
-at: Frame of the window (sidebar, top, bottom line)
 note: Small title over the menu
 en: LAUNCHER
 
@@ -1130,7 +1148,7 @@ note: The buttons of the box are Yes, No and Cancel in the language of Windows: 
 en: A new version is available: %s (you have %s).\n\nWhat's new:\n%.1600s%s\n\nUpdate now? About 100 MB. The launcher closes, copies the new files over this folder and opens again. Your settings, saves, shader cache and DLSS file stay.\n\nYes = update now     No = remind me next launch     Cancel = skip this version
 
 at: Title of the message box: a new version is there
-note: %s = Womack Launcher. Title of the box
+note: %s = Haymaker by Womack. Title of the box
 en: %s update
 
 at: Message box: NVIDIA's files are missing

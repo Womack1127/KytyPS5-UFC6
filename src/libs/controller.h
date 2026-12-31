@@ -7,6 +7,9 @@
 
 #include "common/abi.h"
 #include "common/common.h"
+
+#include <string>
+
 namespace Libs::Controller {
 
 void Initialize();
@@ -85,6 +88,24 @@ void SetTouchPad(int id, int finger, bool down, float x, float y);
 void SetSensor(int id, Sensor sensor, const float* data, uint64_t time_us);
 void ResetInputState();
 int  GetActiveControllerId();
+// Whether this gamepad opens our own menu (LB+RB+Start) and moves in it. Two players: only player 1's, so that a guest cannot
+// quit the host's game; what the others press goes to the game. KYTY_MENU_ANY_PAD=1: every gamepad, as with one player.
+bool ControlsMenu(int id);
+// Two players: what the screen should say after a gamepad came or went (window.cpp asks behind each). false: nothing.
+bool TakePlayerNote(std::string* title, std::string* text);
+// Two players, neither fixed to the keyboard: player 1's and player 2's gamepads change places (our menu's row; window thread).
+bool CanSwapPlayers();
+void SwapPlayers();
+// The window thread's, two players: a key that plays, or the mouse as a stick; a gamepad's button. (Which one player 1 used last.)
+void NoteKey();
+void NotePress(int id);
+// Once per round of the window thread's loop: the "pad-player" lines every 30 seconds (KYTY_PAD_PLAYERS, two players).
+//   pad-player 1: ps5, reads 3750 (list 0), longest pause 17 ms, presses 212, lost 0, full 0, unplugs 0 | run: presses 1212, lost 0, unplugs 1
+//     The device: ps5, xbox360 ..., keyboard, none (never had one), lost (unplugged, and the game was told). reads: how often the
+//     game read this player's pad (about 3750 are one every 8 ms), and how many of them asked for the list of states. lost:
+//     presses that were over before the game read again. full: reads that found the list overrun. run: since the start.
+//   pad-player 2: the same | waiting 1, their presses 12   (gamepads that nobody plays with, and what is pressed on them)
+void ReportPlayers();
 
 enum class Setting { SpeakerVolume, VibrationIntensity, TriggerEffectIntensity };
 
