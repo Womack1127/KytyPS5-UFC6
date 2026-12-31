@@ -1741,8 +1741,8 @@ int ChooseSeat(const PadIdentity& pad) {
 	return best;
 }
 
-// Both gamepads are away: whether each goes back to its player. Only for what goes and comes by itself (a USB hub, Bluetooth, the
-// PC's sleep): both went together and are soon back. Else the players did it, and the first one back is player 1's: that is
+// Both gamepads are away: whether each goes back to its player. Only for what goes and comes by itself (a USB hub, a
+// short break of Bluetooth): both went together and are soon back. Else the players did it, and the first one back is player 1's: that is
 // how a host gets there whose guest's gamepad was the first.
 bool WentByAccident() {
 	constexpr uint64_t TOGETHER_MS = 2'000;
@@ -1752,6 +1752,9 @@ bool WentByAccident() {
 }
 
 void ForgetPads() {
+	if (g_seats.key_at > g_seats.pad_at) {
+		return; // Player 1 is there, at the keyboard: whoever comes back keeps his place.
+	}
 	for (auto& seat: g_seats.seat) {
 		seat.last = {};
 	}
@@ -1873,12 +1876,12 @@ void SwapPlayers() {
 		return;
 	}
 	const std::scoped_lock lock(g_seats.mutex);
+	if (g_seats.seat[0].pad < 0 && g_seats.seat[1].pad < 0) {
+		return;
+	}
 	std::swap(g_seats.seat[0], g_seats.seat[1]);
 	const int one = g_seats.seat[0].pad;
 	const int two = g_seats.seat[1].pad;
-	if (one < 0 && two < 0) {
-		return;
-	}
 	(void)DualSenseHaptics::SetVibration(two, 0, 0, 0);
 	for (const int id: {one, two}) {
 		if (auto* pad = id >= 0 ? SDL_GetGamepadFromID(static_cast<SDL_JoystickID>(id)) : nullptr; pad != nullptr) {

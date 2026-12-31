@@ -484,6 +484,76 @@ void TestHostBack() {
 		}
 		CheckSeat(1, "player 1");
 	}
+	// The host is player 1 and plays with the keyboard; his gamepad is off. The guest's comes back: he stays player 2, without our menu.
+	const auto guest_is_2 = [](int guest) {
+		CheckSeat(guest, "player 2");
+		Check(!ControlsMenu(guest), "the guest got the menu of a host at the keyboard");
+		Check(See(1).connected && See(2).connected, "a player is missing");
+	};
+	const auto both_in = [] {
+		PlugIn(1, HOST);
+		PlugIn(2, GUEST);
+	};
+	const auto key = [] {
+		Key(PAD_BUTTON_SQUARE, true);
+		Key(PAD_BUTTON_SQUARE, false);
+		(void)Read(1);
+	};
+	{ // It fell asleep beside the keyboard, long ago.
+		Game game(true);
+		both_in();
+		key();
+		g_now += 600'000;
+		Unplug(1);
+		g_now += 600'000;
+		key();
+		Unplug(2);
+		g_now += 1'500;
+		PlugIn(3, GUEST);
+		guest_is_2(3);
+	}
+	{ // Its battery died in his hands, and he went on with the keys.
+		Game game(true);
+		both_in();
+		CheckSeat(1, "player 1");
+		Unplug(1);
+		g_now += 5'000;
+		key();
+		g_now += 60'000;
+		Unplug(2);
+		g_now += 1'500;
+		PlugIn(3, GUEST);
+		guest_is_2(3);
+	}
+	{ // The guest's goes and comes twice, quickly.
+		Game game(true);
+		both_in();
+		key();
+		g_now += 1'000;
+		Unplug(1);
+		g_now += 1'000;
+		Unplug(2);
+		g_now += 500;
+		PlugIn(3, GUEST);
+		g_now += 500;
+		Unplug(3);
+		g_now += 500;
+		PlugIn(4, GUEST);
+		guest_is_2(4);
+		PlugIn(5, HOST); // And his own comes back to him.
+		CheckSeat(5, "player 1");
+	}
+	{ // The README's words: both off, 15 seconds, player 1's on first.
+		Game game(true);
+		start();
+		Unplug(1);
+		g_now += 1'000;
+		Unplug(2);
+		g_now += 15'000;
+		PlugIn(3, HOST);
+		PlugIn(4, GUEST);
+		host_is_1(3, 4);
+	}
 }
 
 // The row in our menu, from the keyboard (the guest's gamepad has the menu here) and from player 1's gamepad.
@@ -544,6 +614,18 @@ void TestSwap() {
 		Game game(true);
 		swap_by_key();
 		Check(See(1).connected && !See(2).connected && NoteTitle().empty(), "a swap without gamepads");
+	}
+	{ // The only one is off: a swap does not move its place.
+		Game game(true);
+		PlugIn(1, HOST);
+		CheckSeat(1, "player 1");
+		Unplug(1);
+		(void)NoteTitle();
+		swap_by_key();
+		Check(NoteTitle().empty(), "a note about a swap that was none");
+		PlugIn(2, HOST);
+		CheckSeat(2, "player 1");
+		Check(See(1).connected && !See(2).connected, "a lone gamepad came back as player 2's");
 	}
 }
 
