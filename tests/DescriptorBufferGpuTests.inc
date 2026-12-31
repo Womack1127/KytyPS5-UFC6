@@ -811,6 +811,11 @@ DepthPassResult PlayDepthPasses(VulkanHarness &vulkan, DepthPass kind, bool temp
       scene.DepthTarget(false);
       draw(5, true, Compare::eAlways, false, keep, whole, 0, 0); // the color pass: blue 0, then only where the depth is that of draw 1
       draw(6, true, Compare::eEqual, false, keep, Scene::SmallCorners, 0.5f + moved, static_cast<float>(frame + 1));
+      scene.AnyPicture(Scene::Base + 0x80000, static_cast<uint32_t>(Prospero::TileMode::kDepth), side - 1);
+      scissor(24, side); // in a corner, red: the second map's depth, read in the frame that made it, as a shadow map is
+      draw(7, true, Compare::eAlways, false, keep, whole, 0, 0);
+      scissor(0, side);
+      scene.Picture(Scene::Texture);
       auto &seen = result.frames.emplace_back();
       const auto targets = Access::Targets(scene.executor);
       const auto add_plane = [&](ImageId id, bool stencil) {
@@ -822,6 +827,10 @@ DepthPassResult PlayDepthPasses(VulkanHarness &vulkan, DepthPass kind, bool temp
       add_plane(targets[0], false);
       const auto maps = TextureCacheTestAccess::FindImages(scene.context.GetTextureCache(), Scene::Base + 0x80000, 0x1000, false);
       Require(name, "second map", maps.size() == 1, std::to_string(maps.size()) + " pictures");
+      const auto map_depth = vulkan.ReadCachedTexel(name, scene.context, maps[0], {static_cast<int>(side / 2), static_cast<int>(side / 2), 0});
+      const auto red = seen[side * side + side * side / 4 + 4 * (28 * side + 28)];
+      Require(name, "second map", red == map_depth[0], "the color pass does not see it: " + std::to_string(std::bit_cast<float>(red)) + " in place of " +
+                                                          std::to_string(std::bit_cast<float>(map_depth[0])));
       add_plane(maps[0], false);
       add_plane(maps[0], true);
     }
