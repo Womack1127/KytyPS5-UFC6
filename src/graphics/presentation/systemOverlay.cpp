@@ -901,8 +901,11 @@ static const std::array<CreditNotice, 2>& CreditNotices() {
 	return notices;
 }
 
-// The always-on intro card: branding and credit, shown on every build (ShowIntro). Neutral on purpose, so it is fine
-// on this project's own build too; the pointed notices above stay PORTHEON-only.
+// The start-up announcement of GPL-2.0, section 2 c), on every build (ShowIntro): the copyright notice, no warranty, that
+// the program may be passed on under the same license, and how to read that license. The menu takes input while the
+// program runs, and the program shows this by itself each time it starts. Whoever passes on a changed version has to
+// keep an announcement with these four things on the screen at the start; the log or a menu row does not replace it.
+// (The wording and the look may change. NOTICE.md says the same.) The notices above stay PORTHEON-only.
 struct IntroCard {
 	float       lifetime;
 	std::string title;
@@ -910,12 +913,14 @@ struct IntroCard {
 };
 static const IntroCard& Intro() {
 	static const IntroCard card {
-	    .lifetime = 5.0f,
-	    .title    = "KytyPS5-UFC6 by Womack1127",
+	    .lifetime = 9.0f,
+	    .title    = "KytyPS5-UFC6 by Womack1127 and the Dynasty Team",
 	    .text     = std::string("Built on KytyPS5 by InoriRus, nmzik, peepoxx, the KytyPS5 team and others (NOTICE.txt). "
 	                            "Free and open source. Updates and reports: the Dynasty Team Discord, or "
 	                            "github.com/Womack1127/KytyPS5-UFC6") +
-	                CreditLicense};
+	                CreditLicense +
+	                " You may pass it on and change it under that license; its full text is in the LICENSE file that "
+	                "comes with this program."};
 	return card;
 }
 

@@ -38,7 +38,15 @@ The GPL lets you, also in a launcher or package of your own. It asks you to:
 
 1. keep the copyright notices in the files and this file,
 2. say that you changed something, and when,
-3. give everyone who gets your build its complete source code, under the same license.
+3. give everyone who gets your build its complete source code, under the same license,
+4. **keep the announcement at the start on the screen** (GPL-2.0, section 2 c). This program takes input while it runs and
+   shows an announcement each time it starts (`ShowIntro` in `src/graphics/presentation/systemOverlay.cpp`). A changed
+   version has to show one as well, at the start and where the player sees it, with: the copyright notice (Copyright (C)
+   2026 Womack1127 and the KytyPS5 contributors), that there is no warranty, that it may be passed on under the GPL-2.0,
+   and how to read the license. Its wording and look are yours to choose. We do not regard a line in a log file, or a menu
+   row the player has to open, as that announcement.
 
-Please also name KytyPS5-UFC6 by Womack1127 where your players see it: on the download page, in the app and in posts
-about the features that come from here. That is a request, not a license term.
+The copyright holders can act against copies that do not follow the license.
+
+Please also name KytyPS5-UFC6 by Womack1127 and the Dynasty Team where your players see it: on the download page, in the
+app and in posts about the features that come from here. This last part is a request; points 1 to 4 are the license.
