@@ -47,6 +47,3 @@ The GPL lets you, also in a launcher or package of your own. It asks you to:
    row the player has to open, as that announcement.
 
 The copyright holders can act against copies that do not follow the license.
-
-Please also name KytyPS5-UFC6 by Womack1127 and the Dynasty Team where your players see it: on the download page, in the
-app and in posts about the features that come from here. This last part is a request; points 1 to 4 are the license.
