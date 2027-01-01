@@ -1,4 +1,9 @@
+// Changed in 2026 for KytyPS5-UFC6: https://github.com/Womack1127/KytyPS5-UFC6
+// Changes: Copyright (C) 2026 Womack1127, except where a comment or NOTICE.md names someone else.
+// License: this file's own (GPL-2.0, see LICENSE). This notice has to stay.
+
 #include "graphics/host_gpu/renderer/drainStats.h"
+#include "graphics/host_gpu/renderer/hitchLine.h"
 #include "graphics/host_gpu/renderer/threadSampler.h"
 
 #include "common/debugCounters.h"
@@ -730,6 +735,7 @@ void Start(uint32_t interval_seconds) {
 		return;
 	}
 	g_enabled.store(true, std::memory_order_relaxed);
+	Hitch::g_on.store(true, std::memory_order_relaxed);
 	g_reporter = std::jthread(Run, interval_seconds);
 }
 
@@ -740,6 +746,7 @@ void Stop() {
 		g_reporter.join();
 	}
 	g_enabled.store(false, std::memory_order_relaxed);
+	Hitch::g_on.store(false, std::memory_order_relaxed);
 	StopCoreGuards();
 }
 
@@ -1069,7 +1076,65 @@ void FrameLogZones(uint64_t frame, const ZoneSample* samples, size_t count) noex
 	}
 }
 
-void Record(Kind kind, Reason reason, uint32_t pm4_op, uint64_t value) noexcept {
+namespace {
+
+// The part of the "hitch:" line that a time of the graphics thread belongs to; false: to none.
+bool PartOf(Kind kind, Reason reason, Hitch::Part& part) noexcept {
+	switch (kind) {
+		case Kind::ShaderCompile: part = Hitch::Part::Shader; return true;
+		case Kind::PipelineCreate: part = Hitch::Part::Pipeline; return true;
+		case Kind::Lookahead: part = Hitch::Part::Ahead; return true;
+		case Kind::BlockedPoll: part = Hitch::Part::Blocked; return true;
+		case Kind::GpuThreadIdle: part = Hitch::Part::Idle; return true;
+		case Kind::FullDrain:
+		case Kind::TickWait:
+		case Kind::PriorityWait:
+			part = reason == Reason::BufferGc || reason == Reason::TextureGc ? Hitch::Part::Collector : Hitch::Part::Card;
+			return true;
+		default: return false; // (Another thread submits, unless --async-submit is off.)
+	}
+}
+
+// A time that ended at `end_ns` (0: now), for the frame's "hitch:" line.
+void NoteHitchTime(Kind kind, Reason reason, uint64_t ns, uint64_t end_ns) noexcept {
+	auto&      ledger = Hitch::g_ledger;
+	const auto end    = [end_ns] { return end_ns != 0 ? end_ns : static_cast<uint64_t>(SteadyNs()); };
+	if (kind == Kind::GpuBusy) {
+		ledger.CardBusy(ns, end());
+		return;
+	}
+	if (!GuestGpu::IsGpuThread()) {
+		// (A page fault of the game is counted whole, with its waits: RecordFaultSite.)
+		if ((kind == Kind::FullDrain || kind == Kind::TickWait || kind == Kind::PriorityWait) &&
+		    reason == Reason::KernelInvalidate) {
+			ledger.OnGameThread(true, ns, end()); // The kernel wrote for the game, into memory the card still used.
+		} else if (kind == Kind::Submit && reason == Reason::PresentFrame) {
+			ledger.Present(ns);
+		}
+		return;
+	}
+	// (Every collection that waits drains once and then waits for the callbacks: that is one wait.)
+	if (Hitch::Part part {}; PartOf(kind, reason, part)) {
+		ledger.OnGraphicsThread(part, ns, end(), part != Hitch::Part::Collector || kind != Kind::PriorityWait);
+	}
+}
+
+// Only one thread publishes its waits. (KYTY_CMD_SPLIT, off by default, has two that count as the graphics thread.)
+std::atomic<bool> g_waits_claimed {false};
+struct WaitClaim {
+	bool mine = !g_waits_claimed.exchange(true);
+	~WaitClaim() {
+		if (mine) {
+			Hitch::g_ledger.Close(0);
+			g_waits_claimed.store(false);
+		}
+	}
+	WaitClaim() noexcept                   = default;
+	WaitClaim(const WaitClaim&)            = delete;
+	WaitClaim& operator=(const WaitClaim&) = delete;
+};
+
+inline void RecordHere(Kind kind, Reason reason, uint32_t pm4_op, uint64_t value, uint64_t end_ns) noexcept {
 	if (FrameLogEnabled()) [[unlikely]] {
 		t_frame_log_values[static_cast<size_t>(kind)] += value;
 		t_frame_log_counts[static_cast<size_t>(kind)]++;
@@ -1099,20 +1164,62 @@ void Record(Kind kind, Reason reason, uint32_t pm4_op, uint64_t value) noexcept 
 	auto& frame = g_frame_cells[static_cast<size_t>(kind)];
 	frame.count.fetch_add(1, std::memory_order_relaxed);
 	frame.value.fetch_add(value, std::memory_order_relaxed);
-	if ((kind == Kind::FullDrain || kind == Kind::TickWait || kind == Kind::PriorityWait || kind == Kind::BlockedPoll ||
-	     kind == Kind::Submit || kind == Kind::ShaderCompile || kind == Kind::PipelineCreate) &&
-	    value > g_frame_worst_ns.load(std::memory_order_relaxed)) {
-		g_frame_worst_ns.store(value, std::memory_order_relaxed);
-		g_frame_worst_tag.store((static_cast<uint64_t>(kind) << 48u) | (static_cast<uint64_t>(reason) << 32u) | pm4_op,
-		                        std::memory_order_relaxed);
+	if (IsTimeKind(kind)) {
+		NoteHitchTime(kind, reason, value, end_ns);
+		if ((kind == Kind::FullDrain || kind == Kind::TickWait || kind == Kind::PriorityWait ||
+		     kind == Kind::BlockedPoll || kind == Kind::Submit || kind == Kind::ShaderCompile ||
+		     kind == Kind::PipelineCreate) &&
+		    value > g_frame_worst_ns.load(std::memory_order_relaxed)) {
+			g_frame_worst_ns.store(value, std::memory_order_relaxed);
+			g_frame_worst_tag.store(
+			    (static_cast<uint64_t>(kind) << 48u) | (static_cast<uint64_t>(reason) << 32u) | pm4_op,
+			    std::memory_order_relaxed);
+		}
 	}
 }
 
-void RecordFaultSite(uint64_t pc, uint64_t address, bool write, uint64_t ns) noexcept {
+} // namespace
+
+uint64_t OpenWait(Kind kind, Reason reason, uint64_t start_ns) noexcept {
+	Hitch::Part part {};
+	if (!GuestGpu::IsGpuThread() || !PartOf(kind, reason, part)) {
+		return NoOpenWait;
+	}
+	thread_local const WaitClaim claim;
+	return claim.mine ? Hitch::g_ledger.Open(part, start_ns) : NoOpenWait;
+}
+
+void CloseWait(uint64_t outer) noexcept {
+	Hitch::g_ledger.Close(outer);
+}
+
+void NoteUploadWait(uint64_t start_ns) noexcept {
+	const auto end = static_cast<uint64_t>(SteadyNs());
+	if (end - start_ns >= 100'000) {
+		Hitch::g_ledger.OnGraphicsThread(Hitch::Part::Upload, end - start_ns, end);
+	}
+}
+
+void Record(Kind kind, Reason reason, uint32_t pm4_op, uint64_t value) noexcept {
+	RecordHere(kind, reason, pm4_op, value, 0);
+}
+
+void RecordUntil(Kind kind, Reason reason, uint32_t pm4_op, uint64_t value, uint64_t end_ns) noexcept {
+	RecordHere(kind, reason, pm4_op, value, end_ns);
+}
+
+void RecordFaultSite(uint64_t pc, uint64_t address, bool write, uint64_t ns, uint64_t end_ns) noexcept {
 	if (!Enabled()) {
 		return;
 	}
 	TraceQueue(write ? "fault-write" : "fault-read", address, ns);
+	if (GuestGpu::IsGpuThread()) {
+		if (write) {
+			Hitch::g_ledger.OnGraphicsThread(Hitch::Part::WriteFault, ns, end_ns);
+		}
+	} else if (LibKernel::PthreadSelfOrNull() != nullptr) { // (Not a drawing worker or another thread of ours.)
+		Hitch::g_ledger.OnGameThread(write, ns, end_ns);
+	}
 	const auto key = (pc & ~(uint64_t {1} << 63u)) | (write ? uint64_t {1} << 63u : 0);
 	GpuWrite   writer;
 	if (!write) {
@@ -1217,11 +1324,15 @@ uint64_t FrameCount() noexcept {
 namespace {
 
 // A new game frame took `ms`. Frames of 50 ms or more (a hitch of three or more refreshes) print
-// what was recorded during them; every frame then starts a new accumulation.
-void ReportHitch(int64_t ms) noexcept {
+// where their time went (hitchLine.h) and what was recorded during them; every frame then starts a
+// new accumulation.
+void ReportHitch(int64_t ms, uint64_t now_ns) noexcept {
 	constexpr int64_t HitchMs       = 50;
-	constexpr size_t  MaxHitchLines = 400;
+	constexpr size_t  MaxHitchLines = 4000; // Short lines, so that a slow start leaves room for the fights.
+	constexpr size_t  MaxDetails    = 400;
 	static size_t     printed       = 0;
+	static Hitch::PrintRule lines;
+	auto                    hitch = Hitch::g_ledger.Take(now_ns);
 	std::array<uint64_t, KindCount> counts {};
 	std::array<uint64_t, KindCount> values {};
 	for (size_t kind = 0; kind < KindCount; kind++) {
@@ -1248,11 +1359,21 @@ void ReportHitch(int64_t ms) noexcept {
 		const uint64_t v = delta[i == 2 ? 3 : i == 3 ? 4 : i];
 		typical[i]       = ms < 50 ? (typical[i] * 15 + v) / 16 : typical[i];
 	}
-	if (ms < HitchMs || printed >= MaxHitchLines) {
+	if (ms < HitchMs || !lines.Print(ms, MaxHitchLines)) {
 		return;
 	}
-	printed++;
-	std::string text = fmt::format("hitch: frame {} took {} ms:", g_frames.load(), ms);
+	hitch.number      = g_frames.load();
+	hitch.ms          = static_cast<uint64_t>(ms);
+	hitch.draws       = delta[0];
+	hitch.usual_draws = typical[0];
+	hitch.upload      = delta[3] + delta[4];
+	// The line for everybody, and behind it all counts of the frame for us (the problem report leaves that one out).
+	std::string text = Hitch::FormatLine(hitch).data();
+	if (printed++ >= MaxDetails) {
+		Log::WriteToConsoleAndLog(text + "\n");
+		return;
+	}
+	text += fmt::format("\nhitch-detail: frame {}:", hitch.number);
 	for (size_t kind = 0; kind < KindCount; kind++) {
 		if (counts[kind] == 0) {
 			continue;
@@ -1274,6 +1395,11 @@ void ReportHitch(int64_t ms) noexcept {
 		text += fmt::format(" worst={}/{}/{} {:.1f}ms", KindName(static_cast<Kind>(worst_tag >> 48u)),
 		                    ReasonName(static_cast<Reason>((worst_tag >> 32u) & 0xFFu)),
 		                    OpName(static_cast<uint32_t>(worst_tag & 0xFFFFFFFFu)), static_cast<double>(worst_ns) / 1e6);
+	}
+	if (hitch.write_n + hitch.read_n != 0) {
+		text += fmt::format(" game-faults write n={} {:.1f}ms read n={} {:.1f}ms", hitch.write_n,
+		                    static_cast<double>(hitch.write_ns) / 1e6, hitch.read_n,
+		                    static_cast<double>(hitch.read_ns) / 1e6);
 	}
 	text += fmt::format(" t={:.3f}\n", std::chrono::duration<double>(
 	                                      std::chrono::steady_clock::now().time_since_epoch())
@@ -1491,7 +1617,7 @@ void CountFrame(bool new_frame) noexcept {
 			const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(now - last).count();
 			g_frame_ms[static_cast<size_t>(std::clamp<int64_t>(ms, 0, FrameBuckets - 1))]
 			    .fetch_add(1, std::memory_order_relaxed);
-			ReportHitch(ms);
+			ReportHitch(ms, SteadyTime(now));
 			if (FrameLogEnabled()) [[unlikely]] {
 				FrameLogLine(fmt::format("fp {} {}\n", TimelineNow(),
 				                         std::chrono::duration_cast<std::chrono::microseconds>(now - last).count()));

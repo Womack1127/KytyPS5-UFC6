@@ -1,3 +1,6 @@
+# KytyPS5-UFC6: https://github.com/Womack1127/KytyPS5-UFC6
+# Copyright (C) 2026 Womack1127. License: GPL-2.0, see LICENSE. This notice has to stay.
+
 # make_native1440.py <in-patch.json> <out-patch.json> [eboot] [WxH, default 2560x1440]
 # UFC 6 01.006.000 native 1440p: the game's output (flip buffers, UI, final passes) at 2560x1440 instead
 # of 1920x1080, and the 3D at render scale 1.0 of that (no 1080p downsample + monitor upscale).

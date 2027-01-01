@@ -1,3 +1,7 @@
+// Changed in 2026 for KytyPS5-UFC6: https://github.com/Womack1127/KytyPS5-UFC6
+// Changes: Copyright (C) 2026 Womack1127, except where a comment or NOTICE.md names someone else.
+// License: this file's own (GPL-2.0, see LICENSE). This notice has to stay.
+
 #ifndef EMULATOR_INCLUDE_EMULATOR_KERNEL_PTHREAD_H_
 #define EMULATOR_INCLUDE_EMULATOR_KERNEL_PTHREAD_H_
 
@@ -114,6 +118,7 @@ uint64_t              PthreadGetHostThreadId(Pthread thread);
 void                  PthreadWakeForSignal(Pthread thread);
 void                  PthreadQueuePendingSignal(Pthread thread, int signum);
 bool                  PthreadHasPendingSignal(Pthread thread, int signum);
+bool                  PthreadHasAnyPendingSignal(Pthread thread);
 bool                  PthreadTakePendingSignal(Pthread thread, int signum);
 bool PthreadGetGuestStack(Pthread thread, uint64_t* stack_addr, uint64_t* stack_size);
 #if defined(KYTY_VIRTUAL_MEMORY_ALLOCATION_TESTS)

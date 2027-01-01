@@ -1,6 +1,11 @@
+// Changed in 2026 for KytyPS5-UFC6: https://github.com/Womack1127/KytyPS5-UFC6
+// Changes: Copyright (C) 2026 Womack1127, except where a comment or NOTICE.md names someone else.
+// License: this file's own (GPL-2.0, see LICENSE). This notice has to stay.
+
 #ifndef EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_DEBUG_H_
 #define EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_DEBUG_H_
 
+#include "graphics/host_gpu/renderer/gtWhere.h"
 #include "graphics/host_gpu/vulkanCommon.h"
 
 #include <array>
@@ -147,6 +152,8 @@ struct HudStats {
 	// per second times 10 while it generates frames, 0 while it does not.
 	std::atomic<uint32_t> fg_kind {0};
 	std::atomic<uint32_t> fg_shown_x10 {0};
+	// Generated pictures that were shown since the start, added to once a second.
+	std::atomic<uint32_t> fg_generated {0};
 };
 inline HudStats g_hud;
 
@@ -281,11 +288,36 @@ struct DrawPhaseTimer {
 		uint64_t        m_start;
 	};
 	static uint64_t Hash();
+	// What the marks of a draw are for: phases are timed (Hash), or KYTY_GT_WHERE is on, or both. 0: nothing.
+	static constexpr uint8_t Timed = 1, Placed = 2;
+	static uint8_t           Wanted();
 	// The time stamp counter the phases are measured in.
 	static uint64_t Now();
+	// KYTY_GT_WHERE: the kind of work behind a mark, for a draw (GtWhere::Kinds: the same as in front of it). In front of the first:
+	// Start and Tests; behind the draw: Registers (ProcessPm4). Where a mark needs another place it names it (Mark with a place).
+	[[gnu::always_inline]] static constexpr GtWhere::Kind PlaceBehind(Phase phase) {
+		switch (phase) {
+			case Setup: return GtWhere::LookUp;
+			case VertexProgram: return GtWhere::Targets;
+			case Targets:              // (The stage's record of bindings is found by its textures.)
+			case StageSamplers: return GtWhere::Textures; // Bindless tables, then the next stage's textures.
+			case StageTextures: return GtWhere::Views;
+			case StageBindings: return GtWhere::Buffers;      // Up to the vertex and index buffers. In between RebindImages: Textures.
+			case GraphicsBindings: return GtWhere::Targets;
+			case RenderTargets: return GtWhere::Pipelines;
+			case Records: return GtWhere::Record;
+			case Commit: return GtWhere::Commands;
+			default: return GtWhere::Kinds;
+		}
+	}
 	// auto_draw: a DRAW_INDEX_AUTO packet's draw, also accounted on its own line.
-	void            Begin(bool auto_draw = false) {
-		if (Hash() != 0) [[unlikely]] {
+	void Begin(bool auto_draw = false) {
+		if (const uint8_t wanted = Wanted(); wanted != 0) [[unlikely]] {
+			marks = GtWhere::t_on ? wanted : wanted & Timed; // (Draw workers begin draws, too.)
+			GtWhere::Mark(GtWhere::Start);
+			if ((wanted & Timed) == 0) {
+				return;
+			}
 			active    = true;
 			auto_kind = auto_draw;
 			depth_kind = false;
@@ -294,11 +326,48 @@ struct DrawPhaseTimer {
 			last = Now();
 		}
 	}
-	void Mark(Phase phase) {
-		if (active) [[unlikely]] {
-			const auto now = Now();
-			current[phase] += now - last;
-			last = now;
+	// (Always in place: a draw that nobody watches pays the one test, not a call.)
+	[[gnu::always_inline]] void Mark(Phase phase) {
+		// One test, whichever it is: marks that store no place keep out of the way of KYTY_GT_WHERE.
+		if (PlaceBehind(phase) == GtWhere::Kinds ? active : marks != 0) [[unlikely]] {
+			Place(PlaceBehind(phase));
+			Charge(phase);
+		}
+	}
+	// A mark with the same one test, whose place is not the one above (Kinds: stays what it is). True: places are stored, so what is known
+	// here may be counted (GtWhere::Add). (The compiler joins that question with the test: without marks nothing asks again.)
+	[[gnu::always_inline]] bool Mark(Phase phase, GtWhere::Kind place) {
+		if (marks != 0) [[unlikely]] {
+			Place(place);
+			Charge(phase);
+			return Placing();
+		}
+		return false;
+	}
+	// Mark(charged) and then marks up to `last_one`, with nothing in between: one test for all of them.
+	[[gnu::always_inline]] void MarkThrough(Phase charged, Phase last_one) { (void)Mark(charged, PlaceBehind(last_one)); }
+	// A compute step, from behind its program to its recording: what it shares with draws stores its places by the marks there. Each of the
+	// two is a GtWhere::Mark, with that one's test.
+	void BeginStep() {
+		if (GtWhere::t_on) [[unlikely]] {
+			marks |= Placed;
+			GtWhere::Set(GtWhere::Caches);
+		}
+	}
+	void EndStep() {
+		if (GtWhere::t_on) [[unlikely]] {
+			StopPlacing();
+			GtWhere::Set(GtWhere::Record);
+		}
+	}
+	// Behind a packet: a draw or compute step may have left without End.
+	void StopPlacing() noexcept { marks &= static_cast<uint8_t>(~Placed); }
+	// Whether anything is to be done at a mark, and whether that is (also) a place.
+	[[nodiscard]] bool Marking() const noexcept { return marks != 0; }
+	[[nodiscard]] bool Placing() const noexcept { return (marks & Placed) != 0; }
+	[[gnu::always_inline]] void Place(GtWhere::Kind place) const noexcept {
+		if (place != GtWhere::Kinds && Placing()) {
+			GtWhere::Set(place);
 		}
 	}
 	// Accounts the draw if its pixel shader is the one timed.
@@ -318,9 +387,17 @@ struct DrawPhaseTimer {
 	void SetDepthOnly() { depth_kind = active; }
 
 private:
+	[[gnu::always_inline]] void Charge(Phase phase) {
+		if (active) {
+			const auto now = Now();
+			current[phase] += now - last;
+			last = now;
+		}
+	}
 	bool                             active    = false;
 	bool                             auto_kind = false;
 	bool                             depth_kind = false;
+	uint8_t                          marks     = 0; // Wanted, between Begin and End. (Placed: only on the GPU thread, and in a compute step, too.)
 	uint64_t                         last      = 0;
 	std::array<uint64_t, Count>      current {};
 	std::array<uint64_t, ProbeCount> probes {};

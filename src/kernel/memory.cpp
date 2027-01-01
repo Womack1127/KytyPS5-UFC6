@@ -1,8 +1,13 @@
+// Changed in 2026 for KytyPS5-UFC6: https://github.com/Womack1127/KytyPS5-UFC6
+// Changes: Copyright (C) 2026 Womack1127, except where a comment or NOTICE.md names someone else.
+// License: this file's own (GPL-2.0, see LICENSE). This notice has to stay.
+
 #include "kernel/memory.h"
 
 #include "common/assert.h"
 #include "common/hostSymbols.h"
 #include "common/logging/log.h"
+#include "common/stallPoint.h"
 #include "common/stringUtils.h"
 #include "common/threads.h"
 #include "common/virtualMemory.h"
@@ -1084,6 +1089,14 @@ bool TryReadBacking(uint64_t vaddr, void* data, uint64_t size) {
 	       g_guest_address_space->TryReadBacking(vaddr, data, size);
 }
 
+bool TryReadUnbacked(uint64_t vaddr, void* data, uint64_t size) {
+	if (g_guest_address_space == nullptr || !g_guest_address_space->TryIsPrivate(vaddr, size)) {
+		return false;
+	}
+	std::memcpy(data, reinterpret_cast<const void*>(vaddr), size);
+	return true;
+}
+
 // Reads the backing only when no byte of the range is GPU-written (and not on another thread):
 // shader specialization reads never wait for a GPU readback.
 bool TryReadGpuCleanBacking(uint64_t vaddr, void* data, uint64_t size) {
@@ -1091,6 +1104,7 @@ bool TryReadGpuCleanBacking(uint64_t vaddr, void* data, uint64_t size) {
 		if (!Graphics::GuestGpu::IsGpuThread() ||
 		    GetGpuResources().GetBufferCache().HasGpuDirtyBytes(vaddr, size) ||
 		    GetGpuResources().GetTextureCache().IsRegionGpuModified(vaddr, size)) {
+			Graphics::NoteWaitedRead(vaddr, size); // KYTY_GT_WHERE: ReadGuestOnGpuThread waits for the card now.
 			return false;
 		}
 	}
@@ -1183,7 +1197,8 @@ void ReadGuestOnGpuThread(uint64_t vaddr, void* data, uint64_t size) {
 	// the walk stood still for that long (several times a frame in ASTRO BOT's Sky Garden, each
 	// time losing its lead, so that the GPU thread prepared one draw in ten itself) and the
 	// readback was forced early. The GPU thread repeats these reads before it adopts a prepared
-	// draw, so stale backing bytes only cost that draw's adoption.
+	// draw, so stale backing bytes only cost that draw's adoption. (Not always: see
+	// PipelineCache::VertexTableCheck, for which t_read_held_page is.)
 	// KYTY_SPEC_BACKING_READS=0 reads the guest address as before.
 	if (size != 0 && g_gpu_resources != nullptr && !Graphics::GuestGpu::IsGpuThread()) {
 		static const bool enabled = [] {
@@ -1194,6 +1209,7 @@ void ReadGuestOnGpuThread(uint64_t vaddr, void* data, uint64_t size) {
 		if (enabled &&
 		    (buffers.IsPageGpuDirtyHint(vaddr) || buffers.IsPageGpuDirtyHint(vaddr + size - 1)) &&
 		    TryReadBacking(vaddr, data, size)) {
+			t_read_held_page = true;
 			return;
 		}
 	}
@@ -1211,10 +1227,14 @@ void ReadGuestOnGpuThread(uint64_t vaddr, void* data, uint64_t size) {
 	    GetGpuResources().GetBufferCache().HasGpuDirtyBytes(vaddr, size) &&
 	    dirty_reads_left.fetch_sub(1, std::memory_order_relaxed) > 0) {
 		void*       frames[12] {};
-		const auto  count = dirty_reads_left_init > 0 ? CaptureStackBackTrace(0, 12, frames, nullptr) : 0;
+#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+		const int   count = dirty_reads_left_init > 0 ? CaptureStackBackTrace(0, 12, frames, nullptr) : 0;
+#else
+		const int   count = 0;
+#endif
 		std::string text  = fmt::format("dirty-gpu-read: 0x{:x}+0x{:x} shader={:016x} stage={}\n",
 		                                vaddr, size, t_debug_reading_shader, t_debug_reading_stage);
-		for (USHORT i = 0; i < count; i++) {
+		for (int i = 0; i < count; i++) {
 			text += fmt::format("  #{} {}\n", i,
 			                    Common::HostInlineChain(reinterpret_cast<uint64_t>(frames[i])));
 		}

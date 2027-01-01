@@ -1,7 +1,9 @@
-# UFC 6 Launcher (v10) — Design Note
+# Haymaker by Womack — Design Note
+
+The name, its short form and the two brand colors are set in `brand.h` (window, dialogs, exe details, in-game overlay, release README). `makeicon.py` draws `app.ico` from the same colors and the W in `ui.cpp`.
 
 ## 1. Screen & Tab Layout
-- **Sidebar (`220px` DPI-scaled):** Brand emblem (`UFC 6 · PC LAUNCHER`), **Launcher** section (`Home`, `Settings` with red alert dot when a required path is missing), **Cheats** section (`Training`, `Career`, `Economy`, `Fight`, `Moves` with live active counts), and version/mode footer.
+- **Sidebar (`220px` DPI-scaled):** Brand mark and name (`HAYMAKER · by Womack`), **Launcher** section (`Home`, `Settings` with red alert dot when a required path is missing), **Cheats** section (`Training`, `Career`, `Economy`, `Fight`, `Moves` with live active counts), and version/mode footer.
 - **Home (`--demo 5`):**
   - Full-bleed **Hero Banner (`248px`)** loading `<gameDir>\sce_sys\pic1.png` -> `pic0.png` -> `icon0.png` (plus `.jpg` fallbacks) at runtime via GDI+ with a multi-stop dark scrim; falls back to a procedural dark obsidian + crimson octagon backdrop when art is absent. Never embeds game art.
   - Primary **PLAY** CTA button (`196x50px`) paired with the active preset summary line (e.g. `High · PS5 Pro · DLSS Quality · 1440p · 60 FPS · Fullscreen`), live running/connected status pill, and disabled state + inline error banner if a required path is invalid.
@@ -9,11 +11,11 @@
 - **Settings (`--demo 6..12`):** Sticky 6-tab bar (**Display**, **Graphics**, **Audio**, **Controls**, **Game**, **Advanced**) with `Restore tab` and `Restore all` buttons.
   - **Graphics** leads with a **Low / Medium / High / Ultra / Custom** preset bar; editing any preset-controlled option automatically switches the badge to `Custom`. Includes a disabled `FSR 3 (coming)` segment beside `Off` and `PS5 Pro + DLSS`.
   - **Advanced** shows **Installation Paths** (`Emulator run folder`, `Game folder`, `DLSS folder`, `Optimized shaders folder`) with live validation badges, `Browse...` (`IFileOpenDialog`), and `Auto-detect defaults`. Below it, **Engine & Diagnostics** starts **collapsed by default** (`--demo 11` collapsed, `--demo 12` expanded) behind an amber warning banner.
-- **Cheats (`--demo 0..4`):** Restyled to match the new obsidian/crimson palette while leaving `core.c` / `core.h` and `--script` automation completely untouched.
+- **Cheats (`--demo 0..4`):** Same palette while leaving `core.c` / `core.h` and `--script` automation completely untouched.
 
 ## 2. Color & Typography
-- **Surfaces:** `#0B0D11` (chrome/sidebar), `#101318` (viewport), `#161A22` (cards), `#1F2530` (hover), `#28303E` (active segments), `#232936` / `#353E50` (borders).
-- **Accents & Status:** `#E5393F` / `#F25258` (UFC crimson primary CTA & active indicators), `#2ED573` (connected/valid), `#F5A623` (Experimental badge & warnings), `#FF4757` (missing path errors), `#58A6FF` (info / PORTHEON).
+- **Surfaces:** `#0A0E17` (chrome/sidebar), `#0F1420` (viewport), `#161D2C` (cards), `#1F283A` (hover), `#2A354B` (active segments), `#222C3F` / `#36445F` (borders).
+- **Accents & Status:** `#2F6FED` / `#5B93FF` (blue corner: primary buttons & active indicators), `#E8434B` (red corner: only in the mark, the PLAY button's slash and the hero), `#2ED573` (connected/valid), `#F5A623` (Experimental badge & warnings), `#FF4757` (missing path errors), `#58A6FF` (info / PORTHEON).
 - **Typography:** ClearType `Segoe UI` / `Segoe UI Semibold` across 9 DPI-scaled sizes (`32px` Hero, `20px` Title, `15px` Play CTA, `14px` Setting Name, `13px` Body, `12px` Section, `11px` Small/Badges) + `Segoe MDL2 Assets` icons.
 
 ## 3. Setting-to-Backend Mapping
@@ -54,14 +56,16 @@
 | Advanced | Performance overlay | `overlay` | `--perf-overlay true\|false` | No | `[verified]` `launch.c:217`, `emulator_help.txt:58` |
 | Advanced | Diagnostics log | `diag` | `--drain-stats 30` + `nvidia-smi` CSV job | No | `[verified]` `launch.c:220,229-241`, `emulator_help.txt:60` |
 | Advanced | Async pipelines | `async_pipe` | `--async-pipelines true\|false` | **Yes** | `[verified]` `launch.c:218`, `emulator_help.txt:68` |
-| Advanced | GPU frames ahead | `frames_ahead` | `--gpu-frames-ahead <0-3>` | **Yes** | `[verified]` `launch.c:218`, `emulator_help.txt:64` |
 | Advanced | Shader precompile | `shader_pre` | `--shader-precompile true\|false` | **Yes** | `[verified]` `emulator_help.txt:42` |
 | Advanced | Paths (4 folders) | `path_run`, `path_game`, `path_dlss`, `path_shaders` | `RUN_DIR`, `--game`, `KYTY_DLSS_DIR`, `KYTY_SHADER_REPLACE` | No | `[verified]` `launch.c:17-21,188,203` |
+
+## Languages
+English is in the source; `Tr()` (`lang.h`) gives the text in the chosen language, `lang/<code>.txt` has the translations, `lang/README.md` says how. The picker is the first row of the Display tab (`launch.ui_lang`; not saved = the language Windows is shown in) and works at once. In English the pages are drawn exactly as before; in another language rows, boxes and buttons grow with their texts (`Flex()`), and what cannot grow gets a smaller font, then "..." with the whole text under the mouse. Reports and logs are English always (`UiLangReport`). `--pages <folder> --lang <code>` makes a picture of every page without a window.
 
 ## 4. What Could Not Be Verified Here
 - **MSVC compilation & linking (`build.cmd`)**: This environment is Linux without MSVC `cl`, Windows SDK headers, or `table.inc` (generated from `eboot.bin`). Patch-displacement and mod-filtering logic was unit-tested under `gcc`, but full compilation, `--selftest` against the real `portheon-patch.json`, `shots.ps1` visual capture, and `e2e.ps1` against `fakegame.c` must be run on Windows.
 - **Runtime behavior on Windows 10/11**:
   - `sce_sys\pic1.png` / `pic0.png` / `icon0.png` hero art loading and aspect-fill crop against the real UFC 6 game folder.
   - DXGI adapter order vs. Kyty's Vulkan physical device index (`--gpu`) on multi-GPU systems (`[guess]` that single-GPU index 0 matches; `Auto` omits `--gpu`).
-  - Newly exposed Experimental flags (`--hdr`, `--present-mode Fifo|Immediate`, `--fxaa`, `--audio-*`, `--controller-*`, `--trophy-notifications true`, `--async-pipelines false`, `--gpu-frames-ahead 0|2|3`, `--shader-precompile false`) in UFC 6.
+  - Newly exposed Experimental flags (`--hdr`, `--present-mode Fifo|Immediate`, `--fxaa`, `--audio-*`, `--controller-*`, `--trophy-notifications true`, `--async-pipelines false`, `--shader-precompile false`) in UFC 6.
   - Non-1 / non-18 `--console-language` IDs (`[guess]` based on standard PS4/PS5 `SceSystemParamLang` numbering).

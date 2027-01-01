@@ -1,5 +1,8 @@
 #include "graphics/guest_gpu/command_processor/pm4Dispatch.h"
 
+#include "graphics/guest_gpu/command_processor/commandProcessor.h"
+#include "graphics/guest_gpu/command_processor/drawForker.h"
+
 namespace Libs::Graphics {
 
 hw_ctx_indirect_func_t g_hw_ctx_indirect_func[Pm4::CX_NUM] = {};
@@ -172,39 +175,61 @@ constexpr auto MakeUconfigDispatchTable() {
 	return g_hw_uc_func;
 }
 
+// The handlers of the packets that end a run of draws (ForkRuns::Classify: End), with a word to the forker in front for
+// the log's "fork-runs:" line. Here and not in the packet loop, so that the many packets that end none cost nothing.
+template <cp_op_parser_func_t Handler>
+uint32_t EndsRun(CommandProcessor& cp, uint32_t cmd_id, const uint32_t* buffer, uint32_t dw, uint32_t num_dw) {
+	if (auto* const forker = cp.GetForker(); forker != nullptr) {
+		forker->Meets(buffer - 1, dw);
+	}
+	return Handler(cp, cmd_id, buffer, dw, num_dw);
+}
+template <cp_op_parser_func_t Handler>
+uint32_t OtherDraw(CommandProcessor& cp, uint32_t cmd_id, const uint32_t* buffer, uint32_t dw, uint32_t num_dw) {
+	if (auto* const forker = cp.GetForker(); forker != nullptr) {
+		forker->MeetsOtherDraw(buffer - 1, dw);
+	}
+	return Handler(cp, cmd_id, buffer, dw, num_dw);
+}
+template <cp_op_parser_func_t Handler>
+uint32_t EventEndsRun(CommandProcessor& cp, uint32_t cmd_id, const uint32_t* buffer, uint32_t dw, uint32_t num_dw) {
+	return ForkRuns::HarmlessEvent(buffer[0]) ? Handler(cp, cmd_id, buffer, dw, num_dw)
+	                                          : EndsRun<Handler>(cp, cmd_id, buffer, dw, num_dw);
+}
+
 constexpr auto MakeOpcodeDispatchTable() {
 	std::array<cp_op_parser_func_t, 256> g_cp_op_func {};
 
 	g_cp_op_func[Pm4::IT_NOP]                       = CpOpNop;
-	g_cp_op_func[Pm4::IT_SET_BASE]                  = CpOpSetBase;
-	g_cp_op_func[Pm4::IT_CLEAR_STATE]               = CpOpClearState;
+	g_cp_op_func[Pm4::IT_SET_BASE]                  = EndsRun<CpOpSetBase>;
+	g_cp_op_func[Pm4::IT_CLEAR_STATE]               = EndsRun<CpOpClearState>;
 	g_cp_op_func[Pm4::IT_INDEX_BASE]                = CpOpIndexBase;
 	g_cp_op_func[Pm4::IT_INDEX_BUFFER_SIZE]         = CpOpIndexBufferSize;
-	g_cp_op_func[Pm4::IT_DISPATCH_DIRECT]           = CpOpDispatchDirect;
-	g_cp_op_func[Pm4::IT_DISPATCH_INDIRECT]         = CpOpDispatchIndirect;
-	g_cp_op_func[Pm4::IT_DRAW_INDIRECT]             = CpOpDrawIndirect;
-	g_cp_op_func[Pm4::IT_DRAW_INDEX_INDIRECT]       = CpOpDrawIndirect;
-	g_cp_op_func[Pm4::IT_DRAW_INDIRECT_MULTI]       = CpOpDrawIndirectMulti;
-	g_cp_op_func[Pm4::IT_DRAW_INDEX_INDIRECT_MULTI] = CpOpDrawIndirectMulti;
+	g_cp_op_func[Pm4::IT_DISPATCH_DIRECT]           = EndsRun<CpOpDispatchDirect>;
+	g_cp_op_func[Pm4::IT_DISPATCH_INDIRECT]         = EndsRun<CpOpDispatchIndirect>;
+	g_cp_op_func[Pm4::IT_DRAW_INDIRECT]             = OtherDraw<CpOpDrawIndirect>;
+	g_cp_op_func[Pm4::IT_DRAW_INDEX_INDIRECT]       = OtherDraw<CpOpDrawIndirect>;
+	g_cp_op_func[Pm4::IT_DRAW_INDIRECT_MULTI]       = OtherDraw<CpOpDrawIndirectMulti>;
+	g_cp_op_func[Pm4::IT_DRAW_INDEX_INDIRECT_MULTI] = OtherDraw<CpOpDrawIndirectMulti>;
 	g_cp_op_func[Pm4::IT_DRAW_INDEX_2]              = CpOpDrawIndex;
 	g_cp_op_func[Pm4::IT_DRAW_INDEX_OFFSET_2]       = CpOpDrawIndexOffset;
-	g_cp_op_func[Pm4::IT_DISPATCH_DRAW_PREAMBLE]    = CpOpDrawIndex;
-	g_cp_op_func[Pm4::IT_PFP_SYNC_ME]               = CpOpPfpSyncMe;
+	g_cp_op_func[Pm4::IT_DISPATCH_DRAW_PREAMBLE]    = OtherDraw<CpOpDrawIndex>;
+	g_cp_op_func[Pm4::IT_PFP_SYNC_ME]               = EndsRun<CpOpPfpSyncMe>;
 	g_cp_op_func[Pm4::IT_INDEX_TYPE]                = CpOpIndexType;
 	g_cp_op_func[Pm4::IT_NUM_INSTANCES]             = CpOpNumInstances;
-	g_cp_op_func[Pm4::IT_DRAW_INDEX_AUTO]           = CpOpDrawIndexAuto;
-	g_cp_op_func[Pm4::IT_COND_EXEC]                 = CpOpCondExec;
-	g_cp_op_func[Pm4::IT_SET_PREDICATION]           = CpOpSetPredication;
-	g_cp_op_func[Pm4::IT_WRITE_DATA]                = CpOpWriteData;
-	g_cp_op_func[Pm4::IT_WAIT_REG_MEM]              = CpOpWaitRegMem32;
-	g_cp_op_func[Pm4::IT_INDIRECT_BUFFER]           = CpOpIndirectBuffer;
-	g_cp_op_func[Pm4::IT_COPY_DATA]                 = CpOpCopyData;
-	g_cp_op_func[Pm4::IT_EVENT_WRITE]               = CpOpEventWrite;
-	g_cp_op_func[Pm4::IT_EVENT_WRITE_EOP]           = CpOpEventWriteEop;
-	g_cp_op_func[Pm4::IT_EVENT_WRITE_EOS]           = CpOpEventWriteEos;
-	g_cp_op_func[Pm4::IT_DMA_DATA]                  = CpOpDmaData;
-	g_cp_op_func[Pm4::IT_ACQUIRE_MEM]               = CpOpAcquireMem;
-	g_cp_op_func[Pm4::IT_REWIND]                    = CpOpRewind;
+	g_cp_op_func[Pm4::IT_DRAW_INDEX_AUTO]           = OtherDraw<CpOpDrawIndexAuto>;
+	g_cp_op_func[Pm4::IT_COND_EXEC]                 = EndsRun<CpOpCondExec>;
+	g_cp_op_func[Pm4::IT_SET_PREDICATION]           = EndsRun<CpOpSetPredication>;
+	g_cp_op_func[Pm4::IT_WRITE_DATA]                = EndsRun<CpOpWriteData>;
+	g_cp_op_func[Pm4::IT_WAIT_REG_MEM]              = EndsRun<CpOpWaitRegMem32>;
+	g_cp_op_func[Pm4::IT_INDIRECT_BUFFER]           = EndsRun<CpOpIndirectBuffer>;
+	g_cp_op_func[Pm4::IT_COPY_DATA]                 = EndsRun<CpOpCopyData>;
+	g_cp_op_func[Pm4::IT_EVENT_WRITE]               = EventEndsRun<CpOpEventWrite>;
+	g_cp_op_func[Pm4::IT_EVENT_WRITE_EOP]           = EndsRun<CpOpEventWriteEop>;
+	g_cp_op_func[Pm4::IT_EVENT_WRITE_EOS]           = EndsRun<CpOpEventWriteEos>;
+	g_cp_op_func[Pm4::IT_DMA_DATA]                  = EndsRun<CpOpDmaData>;
+	g_cp_op_func[Pm4::IT_ACQUIRE_MEM]               = EndsRun<CpOpAcquireMem>;
+	g_cp_op_func[Pm4::IT_REWIND]                    = EndsRun<CpOpRewind>;
 	g_cp_op_func[Pm4::IT_SET_CONTEXT_REG]           = CpOpSetContextReg;
 	g_cp_op_func[Pm4::IT_SET_SH_REG]                = CpOpSetShaderReg;
 	g_cp_op_func[Pm4::IT_SET_UCONFIG_REG]           = CpOpSetUconfigReg;
@@ -212,14 +237,14 @@ constexpr auto MakeOpcodeDispatchTable() {
 	g_cp_op_func[Pm4::IT_SET_CONTEXT_REG_INDIRECT]  = CpOpIndirectCxRegs;
 	g_cp_op_func[Pm4::IT_SET_SH_REG_INDIRECT]       = CpOpIndirectShRegs;
 	g_cp_op_func[Pm4::IT_SET_UCONFIG_REG_INDIRECT]  = CpOpIndirectUcRegs;
-	g_cp_op_func[Pm4::IT_WRITE_CONST_RAM]           = CpOpWriteConstRam;
-	g_cp_op_func[Pm4::IT_DUMP_CONST_RAM]            = CpOpDumpConstRam;
-	g_cp_op_func[Pm4::IT_INCREMENT_CE_COUNTER]      = CpOpIncrementCeCounter;
-	g_cp_op_func[Pm4::IT_INCREMENT_DE_COUNTER]      = CpOpIncrementDeCounter;
-	g_cp_op_func[Pm4::IT_WAIT_ON_CE_COUNTER]        = CpOpWaitOnCeCounter;
-	g_cp_op_func[Pm4::IT_WAIT_ON_DE_COUNTER_DIFF]   = CpOpWaitOnDeCounterDiff;
-	g_cp_op_func[Pm4::IT_GET_LOD_STATS]             = CpOpGetLodStats;
-	g_cp_op_func[Pm4::IT_WAIT_REG_MEM_64]           = CpOpWaitRegMem64;
+	g_cp_op_func[Pm4::IT_WRITE_CONST_RAM]           = EndsRun<CpOpWriteConstRam>;
+	g_cp_op_func[Pm4::IT_DUMP_CONST_RAM]            = EndsRun<CpOpDumpConstRam>;
+	g_cp_op_func[Pm4::IT_INCREMENT_CE_COUNTER]      = EndsRun<CpOpIncrementCeCounter>;
+	g_cp_op_func[Pm4::IT_INCREMENT_DE_COUNTER]      = EndsRun<CpOpIncrementDeCounter>;
+	g_cp_op_func[Pm4::IT_WAIT_ON_CE_COUNTER]        = EndsRun<CpOpWaitOnCeCounter>;
+	g_cp_op_func[Pm4::IT_WAIT_ON_DE_COUNTER_DIFF]   = EndsRun<CpOpWaitOnDeCounterDiff>;
+	g_cp_op_func[Pm4::IT_GET_LOD_STATS]             = EndsRun<CpOpGetLodStats>;
+	g_cp_op_func[Pm4::IT_WAIT_REG_MEM_64]           = EndsRun<CpOpWaitRegMem64>;
 
 	return g_cp_op_func;
 }
@@ -227,15 +252,15 @@ constexpr auto MakeOpcodeDispatchTable() {
 constexpr auto MakeCustomOpcodeDispatchTable() {
 	std::array<cp_op_parser_func_t, Pm4::R_NUM> g_cp_op_custom_func {};
 
-	g_cp_op_custom_func[Pm4::R_DISPATCH_RESET] = CpOpDispatchReset;
-	g_cp_op_custom_func[Pm4::R_WAIT_FLIP_DONE] = CpOpWaitFlipDone;
+	g_cp_op_custom_func[Pm4::R_DISPATCH_RESET] = EndsRun<CpOpDispatchReset>;
+	g_cp_op_custom_func[Pm4::R_WAIT_FLIP_DONE] = EndsRun<CpOpWaitFlipDone>;
 	g_cp_op_custom_func[Pm4::R_PUSH_MARKER]    = CpOpPushMarker;
 	g_cp_op_custom_func[Pm4::R_POP_MARKER]     = CpOpPopMarker;
 	g_cp_op_custom_func[Pm4::R_ACQUIRE_MEM]    = CpOpAcquireMem;
-	g_cp_op_custom_func[Pm4::R_FLIP]           = CpOpFlip;
-	g_cp_op_custom_func[Pm4::R_RELEASE_MEM]    = CpOpReleaseMem;
-	g_cp_op_custom_func[Pm4::R_CONTEXT_STATE]  = CpOpContextState;
-	g_cp_op_custom_func[Pm4::R_PSSR]           = CpOpPssr;
+	g_cp_op_custom_func[Pm4::R_FLIP]           = EndsRun<CpOpFlip>;
+	g_cp_op_custom_func[Pm4::R_RELEASE_MEM]    = EndsRun<CpOpReleaseMem>;
+	g_cp_op_custom_func[Pm4::R_CONTEXT_STATE]  = EndsRun<CpOpContextState>;
+	g_cp_op_custom_func[Pm4::R_PSSR]           = EndsRun<CpOpPssr>;
 
 	return g_cp_op_custom_func;
 }
@@ -251,6 +276,12 @@ constinit const std::array<hw_uc_parser_func_t, Pm4::UC_NUM> g_hw_uc_func =
 constinit const std::array<cp_op_parser_func_t, 256> g_cp_op_func = MakeOpcodeDispatchTable();
 constinit const std::array<cp_op_parser_func_t, Pm4::R_NUM> g_cp_op_custom_func =
     MakeCustomOpcodeDispatchTable();
+
+void MeetsRun(CommandProcessor& cp, const uint32_t* packet, uint32_t remaining) {
+	if (auto* const forker = cp.GetForker(); forker != nullptr) {
+		forker->Meets(packet, remaining);
+	}
+}
 
 void GraphicsInitJmpTables() {
 	GraphicsInitJmpTablesCxIndirect();

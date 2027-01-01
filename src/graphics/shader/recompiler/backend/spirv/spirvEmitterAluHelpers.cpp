@@ -1,3 +1,7 @@
+// Changed in 2026 for KytyPS5-UFC6: https://github.com/Womack1127/KytyPS5-UFC6
+// Changes: Copyright (C) 2026 Womack1127, except where a comment or NOTICE.md names someone else.
+// License: this file's own (GPL-2.0, see LICENSE). This notice has to stay.
+
 #include "graphics/shader/recompiler/backend/spirv/spirvEmitterInternal.h"
 
 namespace Libs::Graphics::ShaderRecompiler::Spirv::Emitter {
@@ -198,7 +202,7 @@ uint32_t EmitMinMaxF32Value(EmitterState& state, uint32_t lhs, uint32_t rhs, boo
 	const auto native = state.builder.AllocateId();
 	state.builder.AddFunction(spv::OpExtInst, TypeF32(state), native, GlslStd450(state),
 	                          max_value ? GLSLstd450NMax : GLSLstd450NMin, lhs, rhs);
-	if (state.relaxed_float) {
+	if (state.relaxed_float || state.amd_host) {
 		return native;
 	}
 	const auto lhs_bits  = EmitBitcastF32ToU32(state, lhs);

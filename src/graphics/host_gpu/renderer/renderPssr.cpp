@@ -1,3 +1,8 @@
+// Changed in 2026 for KytyPS5-UFC6: https://github.com/Womack1127/KytyPS5-UFC6
+// Changes: Copyright (C) 2026 Womack1127, except where a comment or NOTICE.md names someone else.
+// License: this file's own (GPL-2.0, see LICENSE). This notice has to stay.
+// Also has code from PORTHEON by XAndromedaXR (GPL-2.0).
+
 #include "common/logging/log.h"
 #include "graphics/guest_gpu/gpu_format.h"
 #include "common/switches.h"
@@ -19,6 +24,7 @@
 #include "graphics/host_gpu/renderer/pipeline/shaderResourceBarrier.h"
 #include "graphics/host_gpu/renderer/render.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
+#include "graphics/host_gpu/renderer/uiKeep.h"
 #include "graphics/presentation/performanceOverlay.h"
 #include "graphics/shader/shaderBindings.h"
 
@@ -373,8 +379,8 @@ void RenderExecutor::ProcessPssr(uint64_t /*submit_id*/, CommandBuffer& buffer,
 		std::fflush(stdout);
 	}
 
-	// AMD FSR 3.1 Frame Generation (KYTY_FRAMEGEN_DIR, frameGen.cpp): dispatches
-	// ffxDispatchDescFrameGenerationPrepare right after the PSSR2 upscale, regardless of whether
+	// AMD FSR 3.1 Frame Generation (KYTY_FRAMEGEN_DIR, frameGen.cpp): keeps a copy of the frame's depth
+	// and motion vectors (FrameGen::Capture) right after the PSSR2 upscale, regardless of whether
 	// DLSS, FSR, or the linear fallback produced the upscaled frame. Runs on the same render
 	// command buffer so depth and motion vectors are still valid and in-flight.
 	const auto dispatch_frame_gen = [&](bool extra_reset) {
@@ -430,7 +436,8 @@ void RenderExecutor::ProcessPssr(uint64_t /*submit_id*/, CommandBuffer& buffer,
 		const auto fg_image_of    = [&](const TextureBinding& binding, const PssrSlot& slot) {
 			auto&       image = cache.GetImage(binding.image_id);
 			const auto& view  = binding.desc.view_info;
-			whole             = whole && view.base_level == 0 && view.base_layer == 0;
+			whole = whole && view.base_level == 0 && view.base_layer == 0 && image.info.samples <= 1 &&
+			        image.info.extent.width >= slot.width && image.info.extent.height >= slot.height;
 			FrameGen::Image out {};
 			out.image   = static_cast<VkImage>(image.backing.image);
 			out.depth   = image.info.IsDepth();
@@ -449,6 +456,25 @@ void RenderExecutor::ProcessPssr(uint64_t /*submit_id*/, CommandBuffer& buffer,
 		}
 		buffer.EndRendering();
 		const auto command        = buffer.Handle();
+		const bool fg_reset       = (p[kReset] & 0xffu) != 0 || extra_reset;
+		if (amd_fg_on) {
+			for (const auto image_id: {depth_binding.image_id, motion_binding.image_id}) {
+				cache.GetImage(image_id).Transit(vk::ImageLayout::eTransferSrcOptimal,
+				                                 vk::AccessFlagBits2::eTransferRead, {}, command);
+			}
+			// Capture records straight into the VkCommandBuffer: flush deferred commands first.
+			DrainGpuThreadCommands();
+			(void)FrameGen::Capture(command, fg_frame, fg_inputs, fg_reset);
+			buffer.InvalidateGraphicsState();
+			return;
+		}
+		if (Dlssg::FrameGenActive() && UiKeep::Enabled()) {
+			// DLSS-G takes the depth and the motion vectors itself, below; UiKeep needs the latter as well.
+			cache.GetImage(motion_binding.image_id)
+			    .Transit(vk::ImageLayout::eTransferSrcOptimal, vk::AccessFlagBits2::eTransferRead, {}, command);
+			DrainGpuThreadCommands();
+			(void)FrameGen::Capture(command, fg_frame, {{}, fg_inputs.motion}, fg_reset);
+		}
 		const bool merge_barriers = UpscalerBarrierMergeOn();
 		std::array<UpscalerImageRef, 2> fg_refs {};
 		if (merge_barriers) {
@@ -488,10 +514,6 @@ void RenderExecutor::ProcessPssr(uint64_t /*submit_id*/, CommandBuffer& buffer,
 		}
 		// External runtimes record straight into the VkCommandBuffer: flush deferred commands first.
 		DrainGpuThreadCommands();
-		const bool fg_reset = (p[kReset] & 0xffu) != 0 || extra_reset;
-		if (amd_fg_on) {
-			(void)FrameGen::Prepare(command, fg_frame, fg_inputs, fg_reset);
-		}
 		if (dlssg_on) {
 			const auto dlssg_res_of = [&](const TextureBinding& binding, const FrameGen::Image& img) {
 				auto&            host_img = cache.GetImage(binding.image_id);
@@ -879,7 +901,9 @@ void RenderExecutor::ProcessPssr(uint64_t /*submit_id*/, CommandBuffer& buffer,
 				const auto image_of = [&](const TextureBinding& binding, const PssrSlot& slot) {
 					auto&       image = cache.GetImage(binding.image_id);
 					const auto& view  = binding.desc.view_info;
-					whole             = whole && view.base_level == 0 && view.base_layer == 0;
+					// (An image smaller than the request says would be read past its end.)
+					whole = whole && view.base_level == 0 && view.base_layer == 0 && image.info.samples <= 1 &&
+					        image.info.extent.width >= slot.width && image.info.extent.height >= slot.height;
 					Fsr::Image out {};
 					out.image   = static_cast<VkImage>(image.backing.image);
 					out.depth   = image.info.IsDepth();
@@ -910,7 +934,7 @@ void RenderExecutor::ProcessPssr(uint64_t /*submit_id*/, CommandBuffer& buffer,
 					            inputs.motion.width, inputs.motion.height,
 					            with_exposure ? name(exposure.format).c_str() : "none (FSR's own)",
 					            name(inputs.output.format).c_str(), inputs.output.width, inputs.output.height,
-					            whole ? "" : " (not mip 0 / layer 0: linear)");
+					            whole ? "" : " (not a whole image: linear)");
 					std::fflush(stdout);
 				}
 				if (!whole) {

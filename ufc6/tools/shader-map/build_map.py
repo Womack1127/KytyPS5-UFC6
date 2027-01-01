@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+# KytyPS5-UFC6: https://github.com/Womack1127/KytyPS5-UFC6
+# Copyright (C) 2026 Womack1127. License: GPL-2.0, see LICENSE. This notice has to stay.
+
 """Build a vendor-neutral, code-free shader_map.json from a Kyty v10 journal and game folder.
 
 Usage:

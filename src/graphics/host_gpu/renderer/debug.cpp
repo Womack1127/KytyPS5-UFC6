@@ -1,5 +1,10 @@
+// Changed in 2026 for KytyPS5-UFC6: https://github.com/Womack1127/KytyPS5-UFC6
+// Changes: Copyright (C) 2026 Womack1127, except where a comment or NOTICE.md names someone else.
+// License: this file's own (GPL-2.0, see LICENSE). This notice has to stay.
+
 #include "graphics/host_gpu/portability.h"
 #include "graphics/host_gpu/renderer/debug.h"
+#include "graphics/host_gpu/renderer/chainOrder.h"
 
 #include "common/assert.h"
 #include "common/common.h"
@@ -630,7 +635,7 @@ static void AaCheck(const HW::AaSampleControl& c, const HW::AaConfig& cf) {
 }
 
 uint64_t DrawPhaseTimer::Hash() {
-	static const uint64_t hash = [] {
+	static const uint64_t hash = []() -> uint64_t {
 		const char* text = KYTY_GETENV("KYTY_DEBUG_DRAW_PHASES");
 		if (text == nullptr) {
 			return uint64_t {0};
@@ -638,6 +643,11 @@ uint64_t DrawPhaseTimer::Hash() {
 		return std::strcmp(text, "all") == 0 ? AllDraws : std::strtoull(text, nullptr, 16);
 	}();
 	return hash;
+}
+
+uint8_t DrawPhaseTimer::Wanted() {
+	static const auto wanted = static_cast<uint8_t>((Hash() != 0 ? Timed : 0) | (GtWhere::On() ? Placed : 0));
+	return wanted;
 }
 
 uint64_t DrawPhaseTimer::Now() {
@@ -697,9 +707,11 @@ void NoteComputeChain(bool continued) noexcept {
 	if (total % 50000u == 0u) {
 		std::printf("compute chain: %" PRIu64 " of %" PRIu64
 		            " dispatches without barriers before them (%.1f%%), %" PRIu64
-		            " ended a rendering instance\n",
+		            " ended a rendering instance; order: %" PRIu64 " barriers added before a write (%s), %" PRIu64
+		            " thread-count chains fenced (%s)\n",
 		            chained, total, 100.0 * static_cast<double>(chained) / static_cast<double>(total),
-		            g_dispatch_pass_breaks);
+		            g_dispatch_pass_breaks, g_chain_order_counts.barriers_added, ChainFlushOrderOn() ? "on" : "off",
+		            g_chain_order_counts.thread_count_fence, ThreadCountFenceOn() ? "on" : "off");
 		std::fflush(stdout);
 	}
 }
@@ -1444,6 +1456,10 @@ static void PrintBindStats(double seconds, double to_us) {
 }
 
 void DrawPhaseTimer::End(uint64_t pixel_hash) {
+	if (marks == 0) {
+		return;
+	}
+	marks = 0;
 	if (!active) {
 		return;
 	}

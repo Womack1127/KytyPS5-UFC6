@@ -1,3 +1,8 @@
+// Mostly from PORTHEON by XAndromedaXR, November 2026 (GPL-2.0).
+// Changed in 2026 for KytyPS5-UFC6: https://github.com/Womack1127/KytyPS5-UFC6
+// Changes: Copyright (C) 2026 Womack1127, except where a comment or NOTICE.md names someone else.
+// License: this file's own (GPL-2.0, see LICENSE). This notice has to stay.
+
 #ifndef EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_DLSS_H_
 #define EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_DLSS_H_
 
@@ -97,6 +102,15 @@ struct Creation {
 
 // KYTY_DLSS_PROBE=1: a test device with DLSS's extension, made and destroyed at the named point.
 void Probe(const char* tag);
+
+// The driver can end the program while it makes the graphics device with what DLSS needs (report #41: the log
+// stopped there). Says in the log that this begins, with the memory that is left, and that it went well. The
+// launcher reads both lines.
+void NoteDeviceStart();
+void NoteDeviceReady();
+
+// The player chose DLSS, whether or not it can start.
+[[nodiscard]] bool Wanted();
 // Loads the driver's NGX library when KYTY_DLSS_DIR is set. Call before the instance.
 void Load();
 // Adds the instance or device extensions DLSS needs that `available` has.

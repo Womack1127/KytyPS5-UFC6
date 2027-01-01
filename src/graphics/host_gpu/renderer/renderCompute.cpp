@@ -1,3 +1,7 @@
+// Changed in 2026 for KytyPS5-UFC6: https://github.com/Womack1127/KytyPS5-UFC6
+// Changes: Copyright (C) 2026 Womack1127, except where a comment or NOTICE.md names someone else.
+// License: this file's own (GPL-2.0, see LICENSE). This notice has to stay.
+
 #include "common/assert.h"
 #include "common/common.h"
 #include "common/debugCounters.h"
@@ -15,10 +19,12 @@
 #include "graphics/guest_gpu/hardwareContext.h"
 #include "graphics/guest_gpu/pm4.h"
 #include "graphics/host_gpu/graphicContext.h"
+#include "graphics/host_gpu/renderer/chainOrder.h"
 #include "graphics/host_gpu/renderer/passCensus.h"
 #include "graphics/host_gpu/renderer/cache/faultManager.h"
 #include "graphics/host_gpu/renderer/debug.h"
 #include "graphics/host_gpu/renderer/dispatchThreadGroups.h"
+#include "graphics/host_gpu/renderer/frameCensus.h"
 #include "graphics/host_gpu/renderer/gpuZones.h"
 #include "graphics/host_gpu/renderer/image/image.h"
 #include "graphics/host_gpu/renderer/image/imageInfo.h"
@@ -2063,7 +2069,7 @@ static void ChainDeps(const CommandBuffer& buffer, const ShaderStageRuntime& run
 		// The in-run A/B is off: a flush deferred before the switch is recorded now, and the chain
 		// is not tracked (no deferral until the next one).
 		if (buffer.ChainDeferred()) {
-			(void)buffer.Handle();
+			buffer.FlushChain();
 		}
 		buffer.NoteChainAccesses({}, true);
 		return;
@@ -2160,7 +2166,7 @@ static void ChainDeps(const CommandBuffer& buffer, const ShaderStageRuntime& run
 	if (buffer.ChainDeferred() && (unplaced || buffer.ChainDepsConflict(ranges))) {
 		DrainStats::NoteBarrier(unplaced ? "compute-chain flush after deferral (unplaced)"
 		                                 : "compute-chain flush after deferral (overlap)");
-		(void)buffer.Handle();
+		buffer.FlushChain();
 	}
 	buffer.NoteChainAccesses(ranges, unplaced);
 }
@@ -2552,6 +2558,13 @@ struct AsyncSlice {
 	}
 };
 
+// Whether something is to be done in front of a compute step's own commands: KYTY_DEBUG_CLOUD32's barrier, and the thread's place for
+// KYTY_GT_WHERE. (One test for both.)
+static bool StepWatched() noexcept {
+	static const bool watched = Cloud32Debug().barrier || GtWhere::On();
+	return watched;
+}
+
 bool RenderExecutor::DispatchDirect(uint64_t submit_id, CommandBuffer& buffer,
                                     uint32_t thread_group_x, uint32_t thread_group_y,
                                     uint32_t thread_group_z, uint32_t mode, bool may_defer,
@@ -2583,6 +2596,7 @@ bool RenderExecutor::DispatchDirect(uint64_t submit_id, CommandBuffer& buffer,
 	}
 
 	Common::LockGuard lock(m_context.GetMutex());
+	GtWhere::Mark(GtWhere::LookUp); // KYTY_GT_WHERE. (Up to here: Start, see ProcessPm4.)
 	if (sh_ctx.GetCs().cs_regs.data_addr == 0) {
 		LOGF("GraphicsRenderDispatchDirect: temporary: ignoring dispatch with null CS shader, "
 		     "groups=%ux%ux%u mode=%u\n",
@@ -2641,6 +2655,7 @@ bool RenderExecutor::DispatchDirect(uint64_t submit_id, CommandBuffer& buffer,
 		return m_context.GetPipelineCache().GetComputeProgram(cs_regs, sh_regs, input_info,
 		                                                      ProgramWait::Wait, nullptr, &mode);
 	}();
+	g_draw_phases.BeginStep();
 	if (!compute_program) {
 		// Temporary until RT is implemented.
 		return true;
@@ -2933,6 +2948,7 @@ bool RenderExecutor::DispatchDirect(uint64_t submit_id, CommandBuffer& buffer,
 		DrainStats::SlowLookupTimer create_timer(DrainStats::Kind::PipelineCreate);
 		return m_context.GetPipelineCache().GetComputePipeline(input_info, compute_program);
 	}();
+	LastWork::FirstUse(pipeline.used, LastWork::Dispatch, input_info.stage.program->shader_hash);
 	static const bool compute_stage_records = [] {
 		const char* text = KYTY_GETENV("KYTY_COMPUTE_STAGE_RECORDS");
 		return text != nullptr && std::strcmp(text, "0") != 0;
@@ -3109,6 +3125,7 @@ bool RenderExecutor::DispatchDirect(uint64_t submit_id, CommandBuffer& buffer,
 		                  m_context.GetCommandScheduler().CurrentTick());
 	}
 
+	g_draw_phases.EndStep();
 	auto&      scheduler = m_context.GetCommandScheduler();
 	AsyncSlice async_slice;
 	async_slice.Begin(m_context, buffer, input_info.stage, bindings, pipeline, m_track_entries);
@@ -3178,19 +3195,34 @@ bool RenderExecutor::DispatchDirect(uint64_t submit_id, CommandBuffer& buffer,
 	// semaphores already order the work; graphics-stage barriers there are invalid
 	// (VUID-vkCmdPipelineBarrier-srcStageMask-04094 / dstStageMask-04095).
 	const bool recording_async = scheduler.RecordingAsync();
-	if (has_storage_writes && !continues_chain && !recording_async) {
+	// The barrier of a GDS binding (CommitBindings) also waits for all earlier graphics, copy and compute work.
+	if (bindings.gds.buffer != nullptr && !recording_async) {
+		buffer.NoteEarlierWorkOrdered();
+	}
+	// Inside a chain only when the game's order before it has no barrier yet (chainOrder.h).
+	const bool order_owed = continues_chain && buffer.GameOrderOwed() && ChainFlushOrderOn();
+	if (has_storage_writes && (!continues_chain || order_owed) && !recording_async) {
 		// A host fence used to serialize every dispatch. Preserve its read-before-write ordering
 		// while allowing the queue to execute asynchronously.
-		DrainStats::NoteBarrier("dispatch write-hazard", vk::PipelineStageFlagBits::eAllCommands,
+		DrainStats::NoteBarrier(order_owed ? "dispatch write-hazard in chain" : "dispatch write-hazard",
+		                        vk::PipelineStageFlagBits::eAllCommands,
 		                        vk::PipelineStageFlagBits::eComputeShader);
 		ShaderWriteHazardBarrier(vk_buffer, vk::PipelineStageFlagBits::eComputeShader);
-		buffer.MarkChainFenced();
+		buffer.NoteEarlierWorkOrdered();
+		if (order_owed) {
+			g_chain_order_counts.barriers_added++; // Later flushes of the chain are recorded as before.
+		} else {
+			buffer.MarkChainFenced();
+		}
 	}
-	if (DebugFullBarriers() ||
-	    (Cloud32Debug().barrier && program.shader_hash == Cloud32DebugConfig::TargetShader))
-	    [[unlikely]] {
-		m_context.GetCommandScheduler().EndRendering();
-		RecordFullBarrier(vk_buffer);
+	const bool full_barriers = DebugFullBarriers();
+	if (full_barriers || StepWatched()) [[unlikely]] {
+		if (full_barriers ||
+		    (Cloud32Debug().barrier && program.shader_hash == Cloud32DebugConfig::TargetShader)) {
+			m_context.GetCommandScheduler().EndRendering();
+			RecordFullBarrier(vk_buffer);
+		}
+		GtWhere::Mark(GtWhere::Commands);
 	}
 	GpuZones::Mark(vk_buffer,
 	               DrainStats::t_async_compute ? DrainStats::Zone::GameDispatchAsync
@@ -3199,6 +3231,9 @@ bool RenderExecutor::DispatchDirect(uint64_t submit_id, CommandBuffer& buffer,
 	vk_buffer.bindPipeline(vk::PipelineBindPoint::eCompute, pipeline.pipeline);
 	vk_buffer.dispatch(thread_group_x, thread_group_y, thread_group_z);
 	Common::DebugCounters::Add(Common::DebugCounters::Counter::Dispatches);
+	if (FrameCensus::Taking()) [[unlikely]] { // KYTY_GT_WHERE
+		FrameCensus::g_census.Now().Add({.shader = program.shader_hash, .groups = uint64_t {thread_group_x} * thread_group_y * thread_group_z});
+	}
 
 	// The removed host fence also ordered read-only dispatches before later writers.
 	// An async slice ends right after this dispatch with a semaphore signal (SubmitToQueues).
@@ -3240,6 +3275,36 @@ bool RenderExecutor::DispatchDirect(uint64_t submit_id, CommandBuffer& buffer,
 			m_context.GetTextureCache().DebugDumpListedNow(bound);
 		}
 	}
+	// KYTY_DEBUG_CS_PICTURES=<hash>[:<n>] (issue #43: a card on which the last compute step of the frame writes one
+	// diagonal line): at that compute shader's n-th dispatch (default 300, some seconds after it first runs) the
+	// images it had bound are saved once as PNG files in _Pictures: what went into the step and what came out.
+	// A player can attach them to a report like any picture; the log lists them (cs-pictures:).
+	struct CsPictures {
+		uint64_t hash = 0;
+		uint32_t nth  = 300;
+	};
+	static const CsPictures cs_pictures = [] {
+		CsPictures  result;
+		const char* text = KYTY_GETENV("KYTY_DEBUG_CS_PICTURES");
+		if (text != nullptr && *text != '\0') {
+			char* end   = nullptr;
+			result.hash = std::strtoull(text, &end, 16);
+			if (end != nullptr && *end == ':') {
+				result.nth = std::max<uint32_t>(static_cast<uint32_t>(std::strtoul(end + 1, nullptr, 10)), 1u);
+			}
+		}
+		return result;
+	}();
+	if (cs_pictures.hash != 0 && input_info.stage.program->shader_hash == cs_pictures.hash) [[unlikely]] {
+		static std::atomic<uint32_t> dispatches {0};
+		if (dispatches.fetch_add(1, std::memory_order_relaxed) + 1 == cs_pictures.nth) {
+			std::vector<ImageId> bound;
+			for (const auto& b: bindings.images) {
+				bound.push_back(b.image_id);
+			}
+			m_context.GetTextureCache().DebugSavePictures(bound, cs_pictures.hash);
+		}
+	}
 	ResetBindings();
 	return true;
 }
@@ -3262,6 +3327,7 @@ bool RenderExecutor::DispatchIndirect(uint64_t submit_id, CommandBuffer& buffer,
 		KYTY_PROFILER_BLOCK("DispatchIndirect::Lock");
 		return Common::LockGuard(m_context.GetMutex());
 	}();
+	GtWhere::Mark(GtWhere::LookUp);
 	// KYTY_SKIP_EMPTY_INDIRECT=1: arguments the CPU wrote (no GPU-written byte) that ask for no
 	// groups run nothing, so neither the program nor its bindings are prepared (upstream
 	// be5915c24). Off by default: it trusts the GPU-written tracking of the arguments, and the
@@ -3296,6 +3362,7 @@ bool RenderExecutor::DispatchIndirect(uint64_t submit_id, CommandBuffer& buffer,
 		    cs_regs, buffer.GetRegisters().GetShaderRegisters(), input_info, ProgramWait::Wait,
 		    nullptr, thread_dimensions ? nullptr : &mode);
 	}();
+	g_draw_phases.BeginStep();
 	if (!compute_program) {
 		// Temporary until RT is implemented.
 		return true;
@@ -3336,6 +3403,7 @@ bool RenderExecutor::DispatchIndirect(uint64_t submit_id, CommandBuffer& buffer,
 		DrainStats::SlowLookupTimer create_timer(DrainStats::Kind::PipelineCreate);
 		return m_context.GetPipelineCache().GetComputePipeline(input_info, compute_program);
 	}();
+	LastWork::FirstUse(pipeline.used, LastWork::Dispatch, input_info.stage.program->shader_hash);
 	static const bool compute_stage_records = [] {
 		const char* text = KYTY_GETENV("KYTY_COMPUTE_STAGE_RECORDS");
 		return text != nullptr && std::strcmp(text, "0") != 0;
@@ -3407,8 +3475,13 @@ bool RenderExecutor::DispatchIndirect(uint64_t submit_id, CommandBuffer& buffer,
 	Cloud32MaybeDisableTrack(m_context, program, bindings);
 	{
 		vk::DispatchIndirectCommand diag_args {};
-		if (Cloud32Debug().trace) [[unlikely]] {
-			(void)LibKernel::Memory::TryReadBacking(args_addr, &diag_args, sizeof(diag_args));
+		// (One test for both: KYTY_DEBUG_CLOUD32, and the thread's place for KYTY_GT_WHERE.)
+		static const bool watched = Cloud32Debug().trace || GtWhere::On();
+		if (watched) [[unlikely]] {
+			GtWhere::Mark(GtWhere::Caches);
+			if (Cloud32Debug().trace) {
+				(void)LibKernel::Memory::TryReadBacking(args_addr, &diag_args, sizeof(diag_args));
+			}
 		}
 		Cloud32TraceDispatch(m_context, thread_dimensions ? "indirect-td" : "indirect", program,
 		                     bindings, diag_args.x, diag_args.y, diag_args.z, args_addr, prep_tick,
@@ -3462,6 +3535,7 @@ bool RenderExecutor::DispatchIndirect(uint64_t submit_id, CommandBuffer& buffer,
 	const bool will_defer = can_defer && !capture_bda && ComputeChainEnabled() &&
 	                        bindings.shared_memory.buffer == nullptr;
 	const bool coalesce_tc = will_defer && ThreadCountBarrierCoalesceOn();
+	bool       tc_fences   = false; // Its first barrier waits for every stage before compute goes on.
 	if (thread_dimensions) {
 		// The pass also writes the thread counts into the uploaded shader data, as DispatchDirect
 		// fills the dispatch thread extent (shader data with an extent is never push data).
@@ -3491,6 +3565,11 @@ bool RenderExecutor::DispatchIndirect(uint64_t submit_id, CommandBuffer& buffer,
 		                          with_extent ? bindings.shader_data_buffer : vk::DescriptorBufferInfo {},
 		                          extent_dword, LdsGroups(input_info, bindings), program.shader_hash,
 		                          thread_count_merged, emit_before, emit_after);
+		// (KYTY_TC_BARRIER_NARROW leaves the render target stages out.)
+		if (emit_before && !TcBarrierNarrowOn()) {
+			buffer.NoteEarlierWorkOrdered();
+			tc_fences = thread_count_merged;
+		}
 		if (tc_in_chain_on && emit_before && thread_count_merged && chain_candidate) {
 			buffer.SetIndirectArgsVisible();
 			t_tc_args_visible_buf = &buffer;
@@ -3513,6 +3592,7 @@ bool RenderExecutor::DispatchIndirect(uint64_t submit_id, CommandBuffer& buffer,
 		                cs_regs.cs_regs.num_thread_y, cs_regs.cs_regs.num_thread_z);
 	}
 	auto& dispatch_buf = bda_capture.active ? m_context.GetCommandScheduler().Current() : buffer;
+	g_draw_phases.EndStep();
 	// KYTY_HAIR_QUEUE: the last job of the hair stage. (Thread counts need a pass of ours first.)
 	AsyncSlice async_slice;
 	if (HairQueueMode() != HairQueue::Off && !thread_dimensions && !bda_capture.active) [[unlikely]] {
@@ -3522,6 +3602,12 @@ bool RenderExecutor::DispatchIndirect(uint64_t submit_id, CommandBuffer& buffer,
 	const bool recording_async = m_context.GetCommandScheduler().RecordingAsync();
 	ChainDeps(dispatch_buf, input_info.stage, bindings, args_addr);
 	const bool chain = !bda_capture.active && ComputeChainEnabled() && bindings.shared_memory.buffer == nullptr;
+	// After ChainDeps, which forgets the mark when it starts a chain. Only a chain flush can have been recorded since
+	// that barrier.
+	if (tc_fences && chain && ThreadCountFenceOn() && !dispatch_buf.ChainFenced()) {
+		dispatch_buf.MarkChainFenced();
+		g_chain_order_counts.thread_count_fence++;
+	}
 	if (program.has_address_writes) {
 		m_context.GetBufferCache().NoteAddressWrites(program.shader_hash);
 	}
@@ -3564,6 +3650,9 @@ bool RenderExecutor::DispatchIndirect(uint64_t submit_id, CommandBuffer& buffer,
 			    vk_buf.bindPipeline(vk::PipelineBindPoint::eCompute, pipeline.pipeline);
 			    vk_buf.dispatchIndirect(indirect_buf, groups_slot);
 			    Common::DebugCounters::Add(Common::DebugCounters::Counter::Dispatches);
+			    if (FrameCensus::Taking()) [[unlikely]] {
+				    FrameCensus::g_census.Now().Add({.shader = shader_hash, .indirect = true});
+			    }
 		    });
 		dispatch_buf.ContinueComputeChain();
 		NoteChainWrites(dispatch_buf, input_info.stage);
@@ -3593,11 +3682,17 @@ bool RenderExecutor::DispatchIndirect(uint64_t submit_id, CommandBuffer& buffer,
 		    return image.written && image.resource_class ==
 		                                ShaderRecompiler::IR::ImageResourceClass::Storage;
 	    });
+	// The barrier of a GDS binding (CommitBindings) also waits for all earlier graphics, copy and compute work.
+	if (bindings.gds.buffer != nullptr && !recording_async) {
+		buffer.NoteEarlierWorkOrdered();
+	}
 	// In an async buffer the semaphores order the work, the arguments included (see DispatchDirect).
+	// (Inside a chain nothing is owed here: the arguments' or the thread-count pass's barrier waits for earlier work.)
 	if (has_storage_writes && !continues_chain && !thread_count_merged && !recording_async) {
 		DrainStats::NoteBarrier("dispatch write-hazard", vk::PipelineStageFlagBits::eAllCommands,
 		                        vk::PipelineStageFlagBits::eComputeShader);
 		ShaderWriteHazardBarrier(vk_buffer, vk::PipelineStageFlagBits::eComputeShader);
+		buffer.NoteEarlierWorkOrdered();
 		buffer.MarkChainFenced();
 	}
 	// The dispatch reads its group counts from the conversion pass's slot when the arguments are
@@ -3644,6 +3739,10 @@ bool RenderExecutor::DispatchIndirect(uint64_t submit_id, CommandBuffer& buffer,
 		                        vk::PipelineStageFlagBits::eDrawIndirect);
 		vk_buffer.pipelineBarrier(source_stages, vk::PipelineStageFlagBits::eDrawIndirect, {}, 1,
 		                          &barrier, 0, nullptr, 0, nullptr);
+		// A wait before the draw-indirect stage is one before the compute stage of later dispatches as well.
+		if (!narrow_args) {
+			buffer.NoteEarlierWorkOrdered();
+		}
 		// Only a chain keeps the mark: a dispatch outside it leaves no pending barrier, so the
 		// game's next flush point would not end the mark.
 		if (chain) {
@@ -3651,11 +3750,14 @@ bool RenderExecutor::DispatchIndirect(uint64_t submit_id, CommandBuffer& buffer,
 			t_tc_args_visible_buf = nullptr;
 		}
 	}
-	if (DebugFullBarriers() ||
-	    (Cloud32Debug().barrier && program.shader_hash == Cloud32DebugConfig::TargetShader))
-	    [[unlikely]] {
-		m_context.GetCommandScheduler().EndRendering();
-		RecordFullBarrier(vk_buffer);
+	const bool full_barriers = DebugFullBarriers();
+	if (full_barriers || StepWatched()) [[unlikely]] {
+		if (full_barriers ||
+		    (Cloud32Debug().barrier && program.shader_hash == Cloud32DebugConfig::TargetShader)) {
+			m_context.GetCommandScheduler().EndRendering();
+			RecordFullBarrier(vk_buffer);
+		}
+		GtWhere::Mark(GtWhere::Commands);
 	}
 	GpuZones::Mark(vk_buffer,
 	               DrainStats::t_async_compute ? DrainStats::Zone::GameDispatchAsync
@@ -3668,6 +3770,9 @@ bool RenderExecutor::DispatchIndirect(uint64_t submit_id, CommandBuffer& buffer,
 		vk_buffer.dispatchIndirect(args_buffer->Handle(), args_offset);
 	}
 	Common::DebugCounters::Add(Common::DebugCounters::Counter::Dispatches);
+	if (FrameCensus::Taking()) [[unlikely]] {
+		FrameCensus::g_census.Now().Add({.shader = program.shader_hash, .indirect = true});
+	}
 	if (recording_async) {
 	} else if (chain) {
 		buffer.ContinueComputeChain();

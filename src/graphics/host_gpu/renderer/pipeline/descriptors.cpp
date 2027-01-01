@@ -1,3 +1,8 @@
+// Changed in 2026 for KytyPS5-UFC6: https://github.com/Womack1127/KytyPS5-UFC6
+// Changes: Copyright (C) 2026 Womack1127, except where a comment or NOTICE.md names someone else.
+// License: this file's own (GPL-2.0, see LICENSE). This notice has to stay.
+
+#include "graphics/host_gpu/renderer/engineSets.h"
 #include "graphics/host_gpu/renderer/hitStats.h"
 #include "graphics/host_gpu/renderer/cache/faultManager.h"
 #include "graphics/host_gpu/renderer/pipeline/descriptors.h"
@@ -1364,6 +1369,12 @@ void RenderExecutor::BindRenderTarget(ImageId id) {
 
 void RenderExecutor::AbortForkDraw() {
 	ResetBindings();
+	EndTemplateHit(false); // (Thread_Gpu makes this draw again.)
+	if (m_draw_template_changing) { // Its bytes may not fit its hash any more, or it is half written.
+		DropDrawTemplate(m_draw_template_active.slot);
+		m_draw_template_changing = false;
+	}
+	m_draw_template_active = {};
 	m_draw_chain.valid  = false;
 	m_color_slot_filter = ~0u;
 	for (auto& source: m_color_target_sources) {
@@ -2663,6 +2674,7 @@ void RenderExecutor::PrepareBindlessHeaps(const ShaderStageRuntime& runtime,
 	    !table.Enabled()) {
 		return;
 	}
+	const GtWhere::Part place(GtWhere::Textures); // KYTY_GT_WHERE
 	PrepareBindlessSamplers(runtime, prepared);
 	if (snapshot.bindless_heaps.empty()) {
 		return;
@@ -2772,8 +2784,13 @@ void RenderExecutor::PrepareBindings(const ShaderStageRuntime& runtime,
 	EXIT_IF(!runtime);
 	const auto& program  = *runtime.program;
 	const auto& snapshot = *runtime.resources;
-	if (g_draw_phases.Active()) [[unlikely]] {
-		NoteBindingRepeat(prepared, runtime);
+	if (g_draw_phases.Marking()) [[unlikely]] {
+		if (program.stage == ShaderType::Compute) {
+			g_draw_phases.Place(GtWhere::Textures); // (A draw is there already, see DrawPhaseTimer::PlaceBehind.)
+		}
+		if (g_draw_phases.Active()) {
+			NoteBindingRepeat(prepared, runtime);
+		}
 	}
 	prepared.runtime = &runtime;
 	prepared.gds = {nullptr, 0, VK_WHOLE_SIZE};
@@ -2859,7 +2876,10 @@ void RenderExecutor::PrepareBindings(const ShaderStageRuntime& runtime,
 		g_bind_stats.prepare_ticks[kind] += DrawPhaseTimer::Now() - stats_start;
 		g_bind_stats.prepare_count[kind]++;
 	}
-	g_draw_phases.Mark(DrawPhaseTimer::StageTextures);
+	if (g_draw_phases.Mark(DrawPhaseTimer::StageTextures, GtWhere::Views)) [[unlikely]] {
+		GtWhere::Add(GtWhere::TextureBinds, prepared.images.size());
+		GtWhere::Add(GtWhere::TextureHits, prepared.image_group_kept ? prepared.images.size() : 0u);
+	}
 	// KYTY_SAMPLER_GROUP=1 (toggle via KYTY_SAMPLER_GROUP_OFF_FILE):
 	// Cache immutable vk::Sampler handles per stage record when program + sampler S# match.
 	static const bool sampler_group_env = [] {
@@ -2944,7 +2964,8 @@ void RenderExecutor::PrepareBindings(const ShaderStageRuntime& runtime,
 		}
 	}
 	}
-	g_draw_phases.Mark(DrawPhaseTimer::StageSamplers);
+	// (Behind this function a compute step goes on with its buffers, a draw with its next stage. That has a mark behind its last one.)
+	(void)g_draw_phases.Mark(DrawPhaseTimer::StageSamplers, program.stage == ShaderType::Compute ? GtWhere::Buffers : GtWhere::Textures);
 	{
 		KYTY_PROFILER_BLOCK("PrepareBindings::Bindless");
 		PrepareBindlessHeaps(runtime, prepared);
@@ -3368,9 +3389,13 @@ void RenderExecutor::FindBuffers(PreparedBindings& prepared) {
 		// A base in no mapped range is bound as a null buffer (reads zero) instead of ending the
 		// emulator: the title in Pro mode, an indirect dispatch at the first LBVH build read a V# at
 		// 0x12ffff9964 (2026-10-30, one run in several).
+		const GtWhere::BufferPart place(address != 0 && requested_size != 0 ? GtWhere::BufferRange : GtWhere::Kinds); // KYTY_GT_WHERE
 		const bool unmapped = address != 0 && requested_size != 0 &&
 		                      Libs::LibKernel::Memory::MappedRangeSize(address, requested_size) == 0;
 		if (unmapped) {
+			if (place.On()) [[unlikely]] {
+				GtWhere::Add(GtWhere::MissVoid, 1u);
+			}
 			static std::atomic<uint32_t> reports {0};
 			if (reports.fetch_add(1, std::memory_order_relaxed) < 8) {
 				std::printf("FindBuffers: buffer slot %u V# base 0x%012" PRIx64 " size 0x%" PRIx64
@@ -3383,6 +3408,24 @@ void RenderExecutor::FindBuffers(PreparedBindings& prepared) {
 			source = {};
 		} else {
 			const auto size = Libs::LibKernel::Memory::ClampRangeSize(address, requested_size);
+			if (place.To(GtWhere::BufferMiss) && cross_v2) [[unlikely]] {
+				// Why the table did not have it, before the new entry takes a place.
+				const auto& e0   = m_cross_buffer_cache_v2[v2_set * 2u];
+				const auto& e1   = m_cross_buffer_cache_v2[v2_set * 2u + 1u];
+				const auto  same = [&](const CrossBufferCacheEntry& e) { return e.id && e.address == address && e.requested_size == requested_size; };
+				const auto  now  = [&](const CrossBufferCacheEntry& e) { return e.id && e.map_generation == map_generation; };
+				if ((same(e0) && now(e0)) || (same(e1) && now(e1))) {
+					GtWhere::Add(GtWhere::MissDead, 1u);
+				} else if (same(e0) || same(e1)) {
+					GtWhere::Add(GtWhere::MissMap, 1u);
+				} else {
+					const auto why = GtWhere::g_lost.Take(address, requested_size, map_generation);
+					GtWhere::Add(why == GtWhere::Lost::Pushed  ? GtWhere::MissBack
+					             : why == GtWhere::Lost::Stale ? GtWhere::MissBoth
+					                                           : GtWhere::MissNew, 1u);
+				}
+				GtWhere::SeesMap(map_generation);
+			}
 			NoteComputeBufferVsharp(cache, program, i, descriptor, address, size);
 			const auto id   = i < previous_count && source.id ? source.id : BufferId {};
 			source          = {address, size,
@@ -3403,6 +3446,9 @@ void RenderExecutor::FindBuffers(PreparedBindings& prepared) {
 				m_cross_v2_lru[v2_set] = static_cast<uint8_t>(victim ^ 1u);
 				const size_t idx     = base + victim;
 				auto&        entry   = m_cross_buffer_cache_v2[idx];
+				if (place.On() && entry.id && (entry.address != address || entry.requested_size != requested_size)) [[unlikely]] {
+					GtWhere::g_lost.Note(entry.address, entry.requested_size, entry.map_generation);
+				}
 				entry                = {};
 				entry.address        = address;
 				entry.requested_size = requested_size;
@@ -3461,6 +3507,21 @@ static bool CrossFmtRangeEnabled() noexcept {
 	}();
 	return enabled;
 }
+
+// KYTY_GT_WHERE, around the binding of a buffer that the quick test did not serve: the shader writes it, or its entry in the table is still
+// empty (that is why it was not served). Else, as where the game has written the bytes since, nothing.
+class SlowBindPlace final {
+public:
+	SlowBindPlace(bool written, bool empty_entry) noexcept
+	    : m_place(written ? GtWhere::BufferWritten : empty_entry ? GtWhere::BufferSlow : GtWhere::Kinds) {
+		if (m_place.On() && !written) [[unlikely]] {
+			GtWhere::Add(GtWhere::SlowBinds, 1u);
+		}
+	}
+
+private:
+	const GtWhere::BufferPart m_place;
+};
 
 void RenderExecutor::RebindBuffers(PreparedBindings& prepared) {
 	KYTY_PROFILER_FUNCTION();
@@ -3638,8 +3699,10 @@ void RenderExecutor::RebindBuffers(PreparedBindings& prepared) {
 			}
 			uint32_t          slow_offset  = 0;
 			vk::DeviceAddress slow_address = 0;
-			const auto        slow_info    = NativeStorageBuffer(m_context, source, runtime_resource,
-			                                                     slow_offset, &slow_address);
+			const auto        slow_info    = [&] {
+				const SlowBindPlace place(resource.written, centry != nullptr && !centry->rebind_valid);
+				return NativeStorageBuffer(m_context, source, runtime_resource, slow_offset, &slow_address);
+			}();
 			buf_set = cache.BufferSetGeneration();
 			if (cross_hit) {
 				if (slow_info.buffer != info.buffer || slow_info.offset != info.offset ||
@@ -3784,7 +3847,8 @@ void RenderExecutor::RebindBuffers(PreparedBindings& prepared) {
 		TextureCache::TrackWrite  track_write {};
 		TextureCache::TrackWrite* track =
 		    layout.track && resource.written ? &track_write : nullptr;
-		if (resource.descriptor_format == ShaderRecompiler::IR::GenericBufferFormat) {
+		if (const SlowBindPlace place(resource.written, centry != nullptr && !centry->rebind_valid);
+		    resource.descriptor_format == ShaderRecompiler::IR::GenericBufferFormat) {
 			// The element size the binding offset may follow is this dispatch's format.
 			auto runtime_resource              = resource;
 			runtime_resource.descriptor_format = RuntimeBufferFormat(snapshot, i);
@@ -3898,7 +3962,10 @@ void RenderExecutor::RebindBuffers(PreparedBindings& prepared) {
 		prepared.shader_data[layout.BufferFormatDword() + k] =
 		    ShaderRecompiler::IR::RuntimeBufferSlotWord(snapshot.buffers[index]);
 	}
-	g_draw_phases.Mark(DrawPhaseTimer::BufferViews);
+	if (g_draw_phases.Mark(DrawPhaseTimer::BufferViews, GtWhere::Kinds)) [[unlikely]] {
+		GtWhere::Add(GtWhere::BufferBinds, program.info.buffers.size());
+		GtWhere::Add(GtWhere::BufferHits, tight_hits);
+	}
 	KYTY_PROFILER_BLOCK("RebindBuffers::Uploads");
 	if (layout.table) {
 		// The header's first DWORD is the flattened SRT's size; at least one (zero) DWORD
@@ -4028,22 +4095,28 @@ void RenderExecutor::RebindImages(PreparedBindings& prepared) {
 		prepared.image_group.program = nullptr; // KYTY_EMPTY_STAGE_FAST: nothing to rebind; no group.
 		return;
 	}
-	// KYTY_DEBUG_BIND_STATS: this call's time, for kept groups and the rest.
-	struct StatsScope {
-		bool     on;
+	// KYTY_DEBUG_BIND_STATS: this call's time, for kept groups and the rest. KYTY_GT_WHERE: in here it is Textures, around it Buffers.
+	uint8_t marked = 0; // 1: something of the two; 2: the first.
+	if (g_draw_phases.Marking()) [[unlikely]] {
+		g_draw_phases.Place(GtWhere::Textures);
+		marked = g_draw_phases.Active() && BindStatsEnabled() && !program.info.images.empty() ? 3 : 1;
+	}
+	struct MarkScope {
+		uint8_t  marked;
 		size_t   kind;
 		uint64_t start;
-		~StatsScope() {
-			if (on) [[unlikely]] {
-				g_bind_stats.rebind_ticks[kind] += DrawPhaseTimer::Now() - start;
-				g_bind_stats.rebind_count[kind]++;
+		[[gnu::always_inline]] ~MarkScope() {
+			if (marked != 0) [[unlikely]] {
+				g_draw_phases.Place(GtWhere::Buffers);
+				if ((marked & 2u) != 0) {
+					g_bind_stats.rebind_ticks[kind] += DrawPhaseTimer::Now() - start;
+					g_bind_stats.rebind_count[kind]++;
+				}
 			}
 		}
 	};
-	const bool bind_stats =
-	    g_draw_phases.Active() && BindStatsEnabled() && !program.info.images.empty();
-	StatsScope stats_scope {bind_stats, group_kept ? 0u : 1u,
-	                        bind_stats ? DrawPhaseTimer::Now() : 0};
+	const bool bind_stats = (marked & 2u) != 0;
+	MarkScope  mark_scope {marked, group_kept ? 0u : 1u, bind_stats ? DrawPhaseTimer::Now() : 0};
 	const bool stands = group_kept && ImageGroupStandsOrRevalidates(texture_cache, prepared);
 	if (bind_stats && group_kept && !stands) [[unlikely]] {
 		g_bind_stats.kept_lost++;
@@ -4184,6 +4257,7 @@ void RenderExecutor::PrepareGraphicsBindings(std::span<PreparedBindings* const> 
 			if (old_image != nullptr) {
 				old_image->ResetLaneBinding();
 			}
+			const GtWhere::Part place(GtWhere::Targets); // KYTY_GT_WHERE
 			target.desc.view_info.base_level = target.guest_mip_level;
 			target.desc.view_info.base_layer = target.guest_array_layer;
 			target.image_id = cache.FindImage(target.desc);
@@ -4224,7 +4298,7 @@ RenderExecutor::DrawMemoBufferCounts RenderExecutor::ApplyMemoStage(DrawMemoStag
 	for (const auto& binding: prepared.images) {
 		BindImage(binding.image_id, false);
 	}
-	g_draw_phases.Mark(DrawPhaseTimer::StageTextures);
+	(void)g_draw_phases.Mark(DrawPhaseTimer::StageTextures, GtWhere::Buffers); // (The samplers are the recorded ones.)
 	DrawMemoBufferCounts counts;
 	auto&                cache = m_context.GetBufferCache();
 	prepared.buffers.assign(stage.buffers.begin(), stage.buffers.end());
@@ -4933,7 +5007,9 @@ bool RecordPlannedBindings(vk::CommandBuffer buffer, vk::Device device,
 			const auto& plan  = *plans[s];
 			const auto& stage = *stages[s];
 			const auto  bytes = plan.writes.size() * sizeof(RecordedWrite);
-			std::memcpy(writes, plan.writes.data(), bytes);
+			if (bytes != 0) {
+				std::memcpy(writes, plan.writes.data(), bytes);
+			}
 			writes += bytes;
 			infos = fill_stage_infos(plan, stage, infos);
 		}
@@ -5024,6 +5100,9 @@ void EmitDescriptorBufferBindings(vk::CommandBuffer vk_buffer, vk::PipelineBindP
                                   const std::array<vk::DeviceSize, 3>& offsets) {
 	if (bind_buffer_count == 0 && !push_stages && (!emit_offsets || set_count == 0)) {
 		return;
+	}
+	if (bind_buffer_count != 0 && DescriptorHeap::VerifyDescriptorBufferEnabled()) [[unlikely]] {
+		DescriptorHeap::NoteRingBound(vk_buffer, buf_infos[0].address);
 	}
 	if (auto* payload = ReserveRecordedCall(static_cast<VkCommandBuffer>(vk_buffer),
 	                                        sizeof(RecordedDescriptorBufferBindings));
@@ -5472,7 +5551,7 @@ void RenderExecutor::CommitBindings(CommandBuffer&                     buffer,
 				const uint32_t       count       = NativeDescriptorCount(binding);
 				const size_t         stride      = heap.DescriptorSize(type);
 				if (verify_db && (base_off == UINT64_MAX || base_off + count * stride > dst_buf.size())) [[unlikely]] {
-					heap.NoteVerifyDiff("layout-binding-bounds");
+					heap.NoteVerifyDiff(DescriptorHeap::DiffPlace, "layout-binding-bounds");
 				}
 				EXIT_IF(base_off == UINT64_MAX || base_off + count * stride > dst_buf.size());
 				uint8_t* dst = dst_buf.data() + base_off;
@@ -5571,16 +5650,22 @@ void RenderExecutor::CommitBindings(CommandBuffer&                     buffer,
 
 		std::array<vk::DeviceSize, 3> offsets {0, 0, 0};
 		std::array<uint32_t, 3>       indices {0, 0, 0};
-		if (pipeline.db_set0_layout.aligned_size != 0) {
-			offsets[0] = heap.CommitDescriptorBlock(pipeline.descriptor_set_layout, scratch_sets[0],
-			                                        pipeline.db_set0_layout.aligned_size,
-			                                        consume_tick);
-		}
-		if (pipeline.db_set1_layout.aligned_size != 0) {
-			offsets[1] = heap.CommitDescriptorBlock(pipeline.pixel_set_layout, scratch_sets[1],
-			                                        pipeline.db_set1_layout.aligned_size,
-			                                        consume_tick);
-		}
+		// The second set can find the ring full: then there is a new ring, and the first set has to go into that one, too. (Once
+		// more at most: a new ring has room for both.)
+		uint64_t ring_before = 0;
+		do {
+			ring_before = heap.DescriptorBufferGeneration();
+			if (pipeline.db_set0_layout.aligned_size != 0) {
+				offsets[0] = heap.CommitDescriptorBlock(pipeline.descriptor_set_layout, scratch_sets[0],
+				                                        pipeline.db_set0_layout.aligned_size,
+				                                        consume_tick);
+			}
+			if (pipeline.db_set1_layout.aligned_size != 0) {
+				offsets[1] = heap.CommitDescriptorBlock(pipeline.pixel_set_layout, scratch_sets[1],
+				                                        pipeline.db_set1_layout.aligned_size,
+				                                        consume_tick);
+			}
+		} while (ring_before != heap.DescriptorBufferGeneration());
 		uint32_t set_count = 0;
 		if (pipeline.uses_bindless) {
 			EXIT_IF(graphics.bindless_descriptor_buffer_address == 0);
@@ -5622,6 +5707,12 @@ void RenderExecutor::CommitBindings(CommandBuffer&                     buffer,
 			gs.db_gfx_layout       = VK_NULL_HANDLE;
 			gs.db_cmp_layout       = VK_NULL_HANDLE;
 		}
+		// (A descriptor set of the engine's own ends what the offsets sent before say, engineSets.h.)
+		if (gs.db_engine_sets != t_engine_sets) {
+			gs.db_engine_sets = t_engine_sets;
+			gs.db_gfx_layout  = VK_NULL_HANDLE;
+			gs.db_cmp_layout  = VK_NULL_HANDLE;
+		}
 
 		bool emit_offsets = set_count != 0;
 		if (emit_offsets) {
@@ -5630,7 +5721,7 @@ void RenderExecutor::CommitBindings(CommandBuffer&                     buffer,
 			auto&      cached_count   = is_gfx ? gs.db_gfx_set_count : gs.db_cmp_set_count;
 			auto&      cached_indices = is_gfx ? gs.db_gfx_indices : gs.db_cmp_indices;
 			auto&      cached_offsets = is_gfx ? gs.db_gfx_offsets : gs.db_cmp_offsets;
-			const bool same = !need_bind_bufs && !verify_db && cached_layout == raw_lay &&
+			const bool same = !need_bind_bufs && cached_layout == raw_lay &&
 			                  cached_count == set_count &&
 			                  std::equal(indices.begin(), indices.begin() + set_count,
 			                             cached_indices.begin()) &&
@@ -5652,6 +5743,12 @@ void RenderExecutor::CommitBindings(CommandBuffer&                     buffer,
 		                             has_push_data ? push_stages : vk::ShaderStageFlags {},
 		                             push_data, bind_buf_count, buf_infos, emit_offsets, set_count,
 		                             indices, offsets);
+		if (verify_db) [[unlikely]] {
+			for (auto* prepared: prepared_bindings) {
+				append_writes(*prepared); // What the way without descriptor buffers would push for this very step.
+			}
+			VerifyDescriptorBufferSets(pipeline, pipeline_bind_point, pixel_write_start, offsets, emit_offsets, vk_buffer);
+		}
 		heap.MaybePrintDescriptorBufferStats();
 		return;
 	}
@@ -5940,6 +6037,61 @@ bool RenderExecutor::BuildTemplateDescriptorBlocks(const PipelineCache::Pipeline
 	return true;
 }
 
+// KYTY_VERIFY_DESCRIPTOR_BUFFER=1: a game draw or compute step has its descriptors in the ring. Slot by slot, what is there now
+// is held against what the way without descriptor buffers would push for the same step (m_descriptor_writes, made by that
+// way's own code): which buffer and range, which picture, view and layout, which sampler. The driver makes a new descriptor of
+// each of those, past every cache of the heap. Nothing that is drawn changes.
+void RenderExecutor::VerifyDescriptorBufferSets(const PipelineCache::Pipeline& pipeline, vk::PipelineBindPoint point,
+                                                size_t pixel_write_start, const std::array<vk::DeviceSize, 3>& offsets,
+                                                bool sent, vk::CommandBuffer command) {
+	auto& heap = m_context.GetDescriptorHeap();
+	heap.NoteVerified();
+	if (!m_descriptor_writes.empty()) {
+		heap.CheckSetsInPlace(command, point == vk::PipelineBindPoint::eGraphics, sent);
+	}
+	const std::array<const PipelineCache::DescriptorBufferSetLayout*, 2> layouts {&pipeline.db_set0_layout,
+	                                                                              &pipeline.db_set1_layout};
+	thread_local std::vector<uint8_t> there;
+	size_t                            read_set = SIZE_MAX;
+	for (size_t w = 0; w < m_descriptor_writes.size(); w++) {
+		const auto&  write  = m_descriptor_writes[w];
+		const size_t set    = w >= pixel_write_start ? 1u : 0u;
+		const auto   stride = heap.DescriptorSize(write.descriptorType);
+		const auto   base   = layouts[set]->BindingOffset(write.dstBinding);
+		if (base == UINT64_MAX || base + stride * write.descriptorCount > layouts[set]->size) {
+			heap.NoteVerifyDiff(DescriptorHeap::DiffPlace, "a binding outside of its set", write.dstBinding, base);
+			continue;
+		}
+		if (read_set != set) {
+			read_set = set;
+			there.resize(layouts[set]->size);
+			heap.ReadRing(offsets[set], there);
+		}
+		for (uint32_t i = 0; i < write.descriptorCount; i++) {
+			std::array<uint8_t, 64> wanted {};
+			auto                    kind = DescriptorHeap::DiffBuffer;
+			uint64_t                name = 0;
+			if (write.pBufferInfo != nullptr) {
+				auto info = write.pBufferInfo[i];
+				if (info.range == VK_WHOLE_SIZE) { // (GDS alone, see CommitBindings.)
+					info.range = m_context.GetBufferCache().GetGdsBuffer()->Size() - info.offset;
+				}
+				name = info.offset;
+				heap.NewDescriptor(wanted.data(), write.descriptorType, &info, nullptr);
+			} else {
+				const auto& info = write.pImageInfo[i];
+				kind = write.descriptorType == vk::DescriptorType::eSampler ? DescriptorHeap::DiffSampler : DescriptorHeap::DiffPicture;
+				name = kind == DescriptorHeap::DiffSampler ? reinterpret_cast<uint64_t>(static_cast<VkSampler>(info.sampler))
+				                                           : reinterpret_cast<uint64_t>(static_cast<VkImageView>(info.imageView));
+				heap.NewDescriptor(wanted.data(), write.descriptorType, nullptr, &info);
+			}
+			if (std::memcmp(wanted.data(), there.data() + base + stride * i, stride) != 0) {
+				heap.NoteVerifyDiff(kind, "another descriptor", (uint64_t {set} << 40u) | (uint64_t {write.dstBinding} << 8u) | i, name);
+			}
+		}
+	}
+}
+
 void RenderExecutor::CommitTemplateDescriptorBuffer(
     CommandBuffer& buffer, const PipelineCache::Pipeline& pipeline, DrawTemplatePayload& payload,
     std::span<const ShaderStageRuntime* const> runtimes, bool emit_vulkan,
@@ -5950,7 +6102,6 @@ void RenderExecutor::CommitTemplateDescriptorBuffer(
 	auto&       heap      = m_context.GetDescriptorHeap();
 	auto&       buf_cache = m_context.GetBufferCache();
 	auto&       tex_cache = m_context.GetTextureCache();
-	auto        vk_buffer = buffer.Handle();
 
 	// Lazy copy-on-write for set0/set1 descriptor blocks: unpatched sets skip both memcpy and
 	// XXH3_128bits_withSeed by passing payload.setN_bytes + precomputed payload.setN_hash.
@@ -5978,6 +6129,7 @@ void RenderExecutor::CommitTemplateDescriptorBuffer(
 	const bool cross_v2  = CrossBufferCacheV2Enabled();
 	const auto map_gen   = Libs::LibKernel::Memory::RangeMapGeneration() + 1u;
 	uint64_t   buf_set   = buf_cache.BufferSetGeneration();
+	const auto buf_set_before = buf_set;
 	const auto gc_tick   = buf_cache.GcTick() + 1u;
 	const auto image_set = tex_cache.m_image_set_generation.load(std::memory_order_acquire);
 	if (cross_v2 && m_cross_buffer_cache_v2.empty()) [[unlikely]] {
@@ -6123,6 +6275,7 @@ void RenderExecutor::CommitTemplateDescriptorBuffer(
 				const bool        mapped_ok =
 				    inside_recorded ||
 				    Libs::LibKernel::Memory::MappedRangeSize(address, requested_size) == requested_size;
+				ForkCheckpoint(); // Behind the memory map's lock.
 				const bool fast_hit =
 				    mapped_ok &&
 				    ((tbuf.id && buf_cache.TryKeepReadInBuffer(tbuf.id, address, requested_size, true,
@@ -6244,6 +6397,7 @@ void RenderExecutor::CommitTemplateDescriptorBuffer(
 					source = {};
 				} else {
 					const auto clamped = Libs::LibKernel::Memory::ClampRangeSize(address, requested_size);
+					ForkCheckpoint();
 					source             = {address, clamped, buf_cache.FindBuffer(address, clamped)};
 					buf_set            = buf_cache.BufferSetGeneration();
 					if (cross_v2 && source.id) {
@@ -6337,6 +6491,7 @@ void RenderExecutor::CommitTemplateDescriptorBuffer(
 			    (!formatted || resolved_formatted_stable);
 			bool rebake_bytes = false;
 			if (can_rebake_vsharp) {
+				NoteDrawTemplateChange(); // (Until the hashes are made anew, below.)
 				rebake_bytes = (info.buffer != tbuf.info.buffer || info.offset != tbuf.info.offset ||
 				                info.range != tbuf.info.range || buffer_offset != tbuf.buffer_offset);
 				tbuf.id            = source.id;
@@ -6448,16 +6603,24 @@ void RenderExecutor::CommitTemplateDescriptorBuffer(
 			vk::DescriptorBufferInfo sdata_view {};
 			if (verify_reuse_uploads) {
 				const auto& full_sdata = verify_full_stages[s]->shader_data;
-				if ((shader_data_span.size() != full_sdata.size() ||
-				     std::memcmp(shader_data_span.data(), full_sdata.data(),
-				                 shader_data_span.size() * sizeof(uint32_t)) != 0) &&
-				    out_result != nullptr && !out_result->upload_content_diff) {
+				const auto  other_word = [&](size_t k) {
+					return ((shader_data_span[k] ^ full_sdata[k]) &
+					        ~out_result->ResolvedOffsetBits(s, layout.memory_offset_dword, k)) != 0;
+				};
+				const auto differs = [&] {
+					bool any = shader_data_span.size() != full_sdata.size();
+					for (size_t k = 0; !any && k < shader_data_span.size(); k++) {
+						any = other_word(k);
+					}
+					return any;
+				};
+				if (out_result != nullptr && !out_result->upload_content_diff && differs()) {
 					out_result->upload_content_diff = true;
 					uint64_t     a                  = shader_data_span.size();
 					uint64_t     b                  = full_sdata.size();
 					const size_t n                  = std::min(shader_data_span.size(), full_sdata.size());
 					for (size_t k = 0; k < n; k++) {
-						if (shader_data_span[k] != full_sdata[k]) {
+						if (other_word(k)) {
 							a = (uint64_t {k} << 32u) | shader_data_span[k];
 							b = (uint64_t {k} << 32u) | full_sdata[k];
 							break;
@@ -6477,6 +6640,19 @@ void RenderExecutor::CommitTemplateDescriptorBuffer(
 			patched_buffers++;
 		}
 
+		if (layout.UsesPushData()) {
+			std::ranges::copy(shader_data_span, push_data.dwords.begin() + layout.push_data_start_dword);
+			has_push_data = true;
+		}
+	}
+
+	// Only now the layouts, as the normal way has it (PrepareGraphicsBindings): a buffer over a picture, a target of this draw
+	// or one that it samples, makes the engine copy the picture first, and that changes its layout.
+	if (emit_vulkan) {
+		PrepareTemplateTargets(buffer, payload);
+	}
+	for (size_t s = 0; s < runtimes.size(); s++) {
+		auto& tstage = payload.stages[s];
 		// Keep Image::Transit side effects for every sampled texture and patch descriptor bytes
 		// if the resulting layout differs from the template's baked layout (critical on AMD!).
 		static const bool sample_general = [] {
@@ -6487,32 +6663,34 @@ void RenderExecutor::CommitTemplateDescriptorBuffer(
 		for (uint32_t i = 0; i < tstage.image_count; i++) {
 			const auto& timg  = tstage.images[i];
 			auto&       image = tex_cache.GetImage(timg.bound_id);
+			vk::ImageLayout                      dst_layout = vk::ImageLayout::eGeneral;
+			std::optional<ImageSubresourceRange> dst_range  = timg.range;
+			if ((timg.flags & 0x01u) != 0 || image.info.data.Empty()) {
+				dst_layout = vk::ImageLayout::eGeneral;
+			} else if (image.Lane().force_general && !image.info.IsDepth()) {
+				dst_layout = vk::ImageLayout::eGeneral;
+				dst_range  = std::nullopt;
+			} else {
+				const bool general = sample_general && !image.info.IsDepth() &&
+				                     image.backing.state.layout == vk::ImageLayout::eGeneral &&
+				                     image.backing.subresource_states.empty() &&
+				                     !(sample_general_ab && AbFeatureOff());
+				dst_layout = general                ? vk::ImageLayout::eGeneral
+				             : image.info.IsDepth() ? vk::ImageLayout::eDepthStencilReadOnlyOptimal
+				                                    : vk::ImageLayout::eShaderReadOnlyOptimal;
+			}
 			if (emit_vulkan) {
-				vk::ImageLayout                      dst_layout = vk::ImageLayout::eGeneral;
-				std::optional<ImageSubresourceRange> dst_range  = timg.range;
-				if ((timg.flags & 0x01u) != 0 || image.info.data.Empty()) {
-					dst_layout = vk::ImageLayout::eGeneral;
-				} else if (image.Lane().force_general && !image.info.IsDepth()) {
-					dst_layout = vk::ImageLayout::eGeneral;
-					dst_range  = std::nullopt;
-				} else {
-					const bool general = sample_general && !image.info.IsDepth() &&
-					                     image.backing.state.layout == vk::ImageLayout::eGeneral &&
-					                     image.backing.subresource_states.empty() &&
-					                     !(sample_general_ab && AbFeatureOff());
-					dst_layout = general                ? vk::ImageLayout::eGeneral
-					             : image.info.IsDepth() ? vk::ImageLayout::eDepthStencilReadOnlyOptimal
-					                                    : vk::ImageLayout::eShaderReadOnlyOptimal;
-				}
 				if (image.NeedsTransit(dst_layout, vk::AccessFlagBits2::eShaderRead, dst_range)) {
 					scheduler.EndRendering();
 					image.Transit(dst_layout, vk::AccessFlagBits2::eShaderRead, dst_range,
-					              vk_buffer);
+					              buffer.Handle());
 				}
 			}
 			const auto cur_layout = image.backing.state.layout;
 			if (out_result != nullptr) {
 				out_result->image_layouts[s][i] = cur_layout;
+				out_result->image_asked[s][i]   = dst_layout; // (Check mode: the normal way has made the change.)
+				out_result->image_ranges[s][i]  = dst_range;
 			}
 			if (cur_layout != timg.layout && (timg.flags & 0x08u) != 0) {
 				const uint64_t img_key =
@@ -6523,11 +6701,6 @@ void RenderExecutor::CommitTemplateDescriptorBuffer(
 				                         timg.db_type, img_key, timg.view, cur_layout);
 				patched_images++;
 			}
-		}
-
-		if (layout.UsesPushData()) {
-			std::ranges::copy(shader_data_span, push_data.dwords.begin() + layout.push_data_start_dword);
-			has_push_data = true;
 		}
 	}
 
@@ -6541,6 +6714,15 @@ void RenderExecutor::CommitTemplateDescriptorBuffer(
 		    pipeline.pixel_set_layout,
 		    std::span<const uint8_t> {payload.set1_bytes.data(), payload.set1_size});
 	}
+	ForkCheckpoint();
+	m_draw_template_changing = false;
+
+	// A look-up above can have joined a buffer that this draw writes, and that was looked up before it, into a new one: the
+	// write would go into the old one and be lost. Once more, with all buffers there. (The normal way finds them all first.)
+	if (emit_vulkan && payload.has_shader_write && buf_cache.BufferSetGeneration() != buf_set_before) [[unlikely]] {
+		CommitTemplateDescriptorBuffer(buffer, pipeline, payload, runtimes, emit_vulkan, out_result, out_stats, verify_full_stages);
+		return;
+	}
 
 	if (out_stats != nullptr) {
 		out_stats->patched_buffers = patched_buffers;
@@ -6551,6 +6733,7 @@ void RenderExecutor::CommitTemplateDescriptorBuffer(
 		out_result->set1_size       = payload.set1_size;
 		out_result->patched_buffers = patched_buffers;
 		out_result->patched_images  = patched_images;
+		out_result->push_data       = push_data;
 		if (payload.set0_size != 0) {
 			const uint8_t* src0 = set_dirty[0] ? set0_work.data() : payload.set0_bytes.data();
 			std::memcpy(out_result->set0_bytes.data(), src0, payload.set0_size);
@@ -6568,25 +6751,29 @@ void RenderExecutor::CommitTemplateDescriptorBuffer(
 		push_stages = pipeline.push_constant_stages;
 	}
 	const auto                    consume_tick = scheduler.CurrentTick();
-	const bool                    verify_db    = DescriptorHeap::VerifyDescriptorBufferEnabled();
 	std::array<vk::DeviceSize, 3> offsets {0, 0, 0};
 	std::array<uint32_t, 3>       indices {0, 0, 0};
-	if (payload.set0_aligned != 0) {
-		const uint8_t* src0 = set_dirty[0] ? set0_work.data() : payload.set0_bytes.data();
-		offsets[0] = heap.CommitDescriptorBlock(
-		    pipeline.descriptor_set_layout, std::span<const uint8_t> {src0, payload.set0_size},
-		    payload.set0_aligned, consume_tick, set_dirty[0] ? nullptr : &payload.set0_hash);
-	}
-	if (payload.set1_aligned != 0) {
-		const uint8_t* src1 = set_dirty[1] ? set1_work.data() : payload.set1_bytes.data();
-		offsets[1] = heap.CommitDescriptorBlock(
-		    pipeline.pixel_set_layout, std::span<const uint8_t> {src1, payload.set1_size},
-		    payload.set1_aligned, consume_tick, set_dirty[1] ? nullptr : &payload.set1_hash);
-	}
+	uint64_t ring_before = 0;
+	do { // (Both in one ring, as in CommitBindings.)
+		ring_before = heap.DescriptorBufferGeneration();
+		if (payload.set0_aligned != 0) {
+			const uint8_t* src0 = set_dirty[0] ? set0_work.data() : payload.set0_bytes.data();
+			offsets[0] = heap.CommitDescriptorBlock(
+			    pipeline.descriptor_set_layout, std::span<const uint8_t> {src0, payload.set0_size},
+			    payload.set0_aligned, consume_tick, set_dirty[0] ? nullptr : &payload.set0_hash);
+		}
+		if (payload.set1_aligned != 0) {
+			const uint8_t* src1 = set_dirty[1] ? set1_work.data() : payload.set1_bytes.data();
+			offsets[1] = heap.CommitDescriptorBlock(
+			    pipeline.pixel_set_layout, std::span<const uint8_t> {src1, payload.set1_size},
+			    payload.set1_aligned, consume_tick, set_dirty[1] ? nullptr : &payload.set1_hash);
+		}
+	} while (ring_before != heap.DescriptorBufferGeneration());
 	const uint32_t set_count = payload.set1_aligned != 0   ? 2u
 	                           : payload.set0_aligned != 0 ? 1u
 	                                                       : 0u;
 
+	auto       vk_buffer     = buffer.Handle(); // (Not before: an upload above can have submitted the one before it.)
 	auto&      gs            = buffer.GetGraphicsState();
 	const auto raw_cmd       = static_cast<VkCommandBuffer>(vk_buffer);
 	const auto raw_lay       = static_cast<VkPipelineLayout>(pipeline.pipeline_layout);
@@ -6614,10 +6801,16 @@ void RenderExecutor::CommitTemplateDescriptorBuffer(
 		gs.db_gfx_layout       = VK_NULL_HANDLE;
 		gs.db_cmp_layout       = VK_NULL_HANDLE;
 	}
+	// (A descriptor set of the engine's own ends what the offsets sent before say, engineSets.h.)
+	if (gs.db_engine_sets != t_engine_sets) {
+		gs.db_engine_sets = t_engine_sets;
+		gs.db_gfx_layout  = VK_NULL_HANDLE;
+		gs.db_cmp_layout  = VK_NULL_HANDLE;
+	}
 
 	bool emit_offsets = set_count != 0;
 	if (emit_offsets) {
-		const bool same = !need_bind_bufs && !verify_db && gs.db_gfx_layout == raw_lay &&
+		const bool same = !need_bind_bufs && gs.db_gfx_layout == raw_lay &&
 		                  gs.db_gfx_set_count == set_count &&
 		                  std::equal(indices.begin(), indices.begin() + set_count,
 		                             gs.db_gfx_indices.begin()) &&
@@ -6640,6 +6833,9 @@ void RenderExecutor::CommitTemplateDescriptorBuffer(
 	                             has_push_data ? push_stages : vk::ShaderStageFlags {}, push_data,
 	                             bind_buf_count, buf_infos, emit_offsets, set_count, indices,
 	                             offsets);
+	if (set_count != 0 && DescriptorHeap::VerifyDescriptorBufferEnabled()) [[unlikely]] {
+		heap.CheckSetsInPlace(vk_buffer, true, emit_offsets); // (Its bytes are the template's check mode's to compare.)
+	}
 	heap.MaybePrintDescriptorBufferStats();
 }
 

@@ -36,7 +36,8 @@ public:
 	[[nodiscard]] bool           NeedsSystemOverlayRefresh() const noexcept;
 	[[nodiscard]] RenderContext& Renderer() const noexcept;
 	void                         Present(Frame& frame);
-	void                         Present(std::span<const Layer> layers);
+	// When the picture was handed to Windows (Common::Latency::NowNs), 0 = it was not, or KYTY_LATENCY=0.
+	uint64_t                     Present(std::span<const Layer> layers);
 	void                         ClearLayer(int bus);
 	void                         Discard(Frame& frame);
 

@@ -1,3 +1,8 @@
+# Changed in 2026 for KytyPS5-UFC6: https://github.com/Womack1127/KytyPS5-UFC6
+# Changes: Copyright (C) 2026 Womack1127, except where a comment or NOTICE.md names someone else.
+# License: this file's own (GPL-2.0, see LICENSE). This notice has to stay.
+# Also has code from PORTHEON by XAndromedaXR (GPL-2.0).
+
 cmake_minimum_required(VERSION 3.19...4.3)
 
 if(CMAKE_VERSION VERSION_GREATER_EQUAL 4.0)
@@ -437,6 +442,12 @@ add_gpu_blit_shader(gpu_video_out_overlay gpu_video_out_overlay.frag)
 add_gpu_blit_shader(gpu_imgui_hdr gpu_video_out_overlay.frag -DIMGUI_HDR=1)
 add_gpu_blit_shader(gpu_video_out_downscale gpu_video_out_downscale.frag)
 add_gpu_blit_shader(gpu_video_out_fxaa gpu_video_out_fxaa.frag)
+foreach(ui_keep_shader find.comp restore.comp layer.frag)
+	string(REGEX REPLACE "\\..*" "" ui_keep_name "ui_keep_${ui_keep_shader}")
+	add_gpu_blit_shader(${ui_keep_name} "ui_keep_${ui_keep_shader}")
+	add_custom_command(OUTPUT "${gpu_blit_generated_dir}/${ui_keep_name}_spv.h" APPEND
+	                   DEPENDS "${gpu_tiler_shader_dir}/ui_keep.inc")
+endforeach()
 list(APPEND kyty_emulator_src ${gpu_blit_shader_headers})
 
 list(APPEND kyty_emulator_src
@@ -447,6 +458,12 @@ list(REMOVE_DUPLICATES kyty_emulator_src)
 
 if (KYTY_CLANG_CL)
 	set_source_files_properties(${kyty_emulator_src} PROPERTIES COMPILE_FLAGS "-Wno-pragma-pack -Wno-deprecated-declarations -D_TIMESPEC_DEFINED")
+elseif(NOT MSVC AND CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+	# AMD's FidelityFX headers declare their exports with __declspec on every platform.
+	set_source_files_properties(
+		"${KYTY_SOURCE_DIR}/graphics/host_gpu/renderer/fsr.cpp"
+		"${KYTY_SOURCE_DIR}/graphics/host_gpu/renderer/frameGen.cpp"
+		PROPERTIES COMPILE_OPTIONS "-fdeclspec")
 endif()
 
 set(kyty_emulator_link_libraries common Vulkan::Headers spirv-tools-opt spirv-tools SDL3::SDL3-static imgui xxhash FFmpeg::ffmpeg fmt::fmt nlohmann_json::nlohmann_json LibAtrac9 kyty_git_version Zydis::Zydis xbyak::xbyak opus)
@@ -485,7 +502,7 @@ function(add_kyty_full_emulator_test target source)
 	target_link_libraries(${target} ${kyty_emulator_link_libraries})
 	target_include_directories(${target} PRIVATE ${inc_headers})
 	if (WIN32)
-		target_link_libraries(${target} iphlpapi)
+		target_link_libraries(${target} iphlpapi pdh)
 	endif()
 	if (KYTY_CLANG_CL)
 		target_link_libraries(${target} onecore)
@@ -513,6 +530,7 @@ add_executable(scalar_provenance_tests EXCLUDE_FROM_ALL
 	"${KYTY_SOURCE_DIR}/graphics/guest_gpu/gpu_format.cpp"
 	"${KYTY_SOURCE_DIR}/graphics/host_gpu/hostMemory.cpp"
 	"${KYTY_SOURCE_DIR}/graphics/shader/recompiler/ir/passes/ReadLaneElimination.cpp"
+	"${KYTY_SOURCE_DIR}/graphics/shader/recompiler/ir/passes/BindingLayout.cpp"
 	"${KYTY_SOURCE_DIR}/graphics/shader/recompiler/ir/passes/ResourceMaterialization.cpp"
 	"${KYTY_SOURCE_DIR}/graphics/shader/recompiler/ir/passes/SrtWalker.cpp"
 )
@@ -545,6 +563,36 @@ add_executable(avplayer_file_tests EXCLUDE_FROM_ALL
 target_link_libraries(avplayer_file_tests common FFmpeg::ffmpeg ZArchive::zarchive)
 target_include_directories(avplayer_file_tests PRIVATE ${inc_headers})
 
+add_executable(core_rank_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/CoreRankTests.cpp")
+target_include_directories(core_rank_tests PRIVATE ${inc_headers})
+
+add_executable(fault_guard_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/FaultGuardTests.cpp" src/common/faultGuard.cpp)
+target_include_directories(fault_guard_tests PRIVATE ${inc_headers})
+find_package(Threads)
+target_link_libraries(fault_guard_tests PRIVATE Threads::Threads)
+
+add_executable(windows_schedule_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/WindowsScheduleTests.cpp"
+	src/common/windowsSchedule.cpp src/common/switches.cpp)
+target_include_directories(windows_schedule_tests PRIVATE ${inc_headers})
+if(NOT WIN32)
+	target_include_directories(windows_schedule_tests PRIVATE "${KYTY_TESTS_DIR}/windowsSchedule/stubs")
+endif()
+
+add_executable(crowd_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/CrowdTests.cpp"
+	src/graphics/host_gpu/renderer/crowd.cpp src/common/switches.cpp)
+target_include_directories(crowd_tests PRIVATE ${inc_headers})
+
+add_executable(pad_map_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/PadMapTests.cpp")
+add_executable(key_names_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/KeyNamesTests.cpp")
+target_link_libraries(key_names_tests SDL3::SDL3-static)
+target_include_directories(pad_map_tests PRIVATE ${inc_headers})
+add_executable(coord_fix_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/CoordFixTests.cpp"
+	src/graphics/shader/recompiler/backend/spirv/spirvCoordFix.cpp)
+target_include_directories(coord_fix_tests PRIVATE ${inc_headers})
+add_executable(debug_pictures_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/DebugPicturesTests.cpp"
+	src/graphics/host_gpu/renderer/cache/debugPictures.cpp)
+target_include_directories(debug_pictures_tests PRIVATE ${inc_headers} ${KYTY_THIRD_PARTY_DIR}/stb)
+
 add_executable(bit_array_tests EXCLUDE_FROM_ALL
 	"${KYTY_TESTS_DIR}/BitArrayTests.cpp"
 )
@@ -555,6 +603,10 @@ add_executable(frame_statistics_tests EXCLUDE_FROM_ALL
 )
 target_include_directories(frame_statistics_tests PRIVATE ${inc_headers})
 
+add_executable(latency_meter_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/LatencyMeterTests.cpp")
+target_include_directories(latency_meter_tests PRIVATE ${inc_headers})
+add_custom_target(latency_meter_off_tests DEPENDS latency_meter_tests) # (The same program, another argument: see add_test.)
+
 add_executable(mesh_dispatch_tests EXCLUDE_FROM_ALL
 	"${KYTY_TESTS_DIR}/MeshDispatchTests.cpp"
 )
@@ -564,7 +616,7 @@ add_executable(shader_precompile_record_tests EXCLUDE_FROM_ALL
 	"${KYTY_TESTS_DIR}/ShaderPrecompileRecordTests.cpp"
 	"${KYTY_SOURCE_DIR}/graphics/host_gpu/renderer/pipeline/shaderPrecompile.cpp"
 )
-target_link_libraries(shader_precompile_record_tests PRIVATE fmt::fmt xxhash)
+target_link_libraries(shader_precompile_record_tests PRIVATE common fmt::fmt xxhash)
 target_include_directories(shader_precompile_record_tests PRIVATE ${inc_headers})
 
 add_executable(lru_cache_tests EXCLUDE_FROM_ALL
@@ -576,6 +628,7 @@ add_executable(ime_dialog_tests EXCLUDE_FROM_ALL
 	"${KYTY_TESTS_DIR}/ImeDialogTests.cpp"
 	"${KYTY_SOURCE_DIR}/libs/imeCommon.cpp"
 	"${KYTY_SOURCE_DIR}/libs/imeDialog.cpp"
+	"${KYTY_SOURCE_DIR}/common/switches.cpp"
 )
 target_include_directories(ime_dialog_tests PRIVATE ${inc_headers})
 
@@ -598,6 +651,7 @@ add_executable(resource_materialization_tests EXCLUDE_FROM_ALL
 	"${KYTY_TESTS_DIR}/ResourceMaterializationTests.cpp"
 	"${KYTY_SOURCE_DIR}/graphics/guest_gpu/gpu_format.cpp"
 	"${KYTY_SOURCE_DIR}/graphics/host_gpu/hostMemory.cpp"
+	"${KYTY_SOURCE_DIR}/graphics/shader/recompiler/ir/passes/BindingLayout.cpp"
 	"${KYTY_SOURCE_DIR}/graphics/shader/recompiler/ir/passes/ResourceMaterialization.cpp"
 	"${KYTY_SOURCE_DIR}/graphics/shader/recompiler/ir/passes/SrtWalker.cpp"
 )
@@ -611,6 +665,7 @@ add_executable(resource_tracking_tests EXCLUDE_FROM_ALL
 	"${KYTY_SOURCE_DIR}/graphics/shader/shaderPixelParameter.cpp"
 	"${KYTY_SOURCE_DIR}/graphics/shader/recompiler/ir/passes/SrtWalker.cpp"
 	"${KYTY_SOURCE_DIR}/graphics/shader/recompiler/ir/passes/ResourceTracking.cpp"
+	"${KYTY_SOURCE_DIR}/graphics/shader/recompiler/ir/passes/BindingLayout.cpp"
 	"${KYTY_SOURCE_DIR}/graphics/shader/recompiler/ir/passes/ResourceMaterialization.cpp"
 	"${KYTY_SOURCE_DIR}/graphics/shader/recompiler/ir/passes/ShaderInfoCollection.cpp"
 )
@@ -654,6 +709,21 @@ add_executable(controller_settings_tests EXCLUDE_FROM_ALL
 target_link_libraries(controller_settings_tests common fmt::fmt SDL3::SDL3-static)
 target_include_directories(controller_settings_tests PRIVATE ${inc_headers})
 
+# Two players: controller.cpp with made-up gamepads, and the parts of the window code that serve our menu and the keyboard.
+set(players_cut "${CMAKE_CURRENT_BINARY_DIR}/players/players_cut.inc")
+add_custom_command(OUTPUT "${players_cut}"
+	COMMAND ${CMAKE_COMMAND} "-DSOURCE=${KYTY_SOURCE_DIR}" "-DOUT=${players_cut}" -P "${KYTY_TESTS_DIR}/players/cut.cmake"
+	DEPENDS "${KYTY_TESTS_DIR}/players/cut.cmake" "${KYTY_SOURCE_DIR}/graphics/presentation/systemOverlay.cpp"
+		"${KYTY_SOURCE_DIR}/graphics/presentation/performanceOverlay.cpp" "${KYTY_SOURCE_DIR}/graphics/presentation/window/hostInput.cpp"
+	VERBATIM)
+add_executable(players_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/PlayersTests.cpp" "${players_cut}")
+target_link_libraries(players_tests common fmt::fmt SDL3::SDL3-static)
+target_include_directories(players_tests PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/players" ${inc_headers})
+add_custom_target(players_one_tests DEPENDS players_tests) # (The same program, other arguments.)
+add_custom_target(players_any_tests DEPENDS players_tests)
+add_custom_target(players_untold_tests DEPENDS players_tests)
+add_custom_target(players_keyboard_tests DEPENDS players_tests)
+
 add_executable(save_data_memory_tests EXCLUDE_FROM_ALL
 	"${KYTY_TESTS_DIR}/SaveDataMemoryTests.cpp"
 )
@@ -690,6 +760,18 @@ add_kyty_full_emulator_test(kernel_file_system_tests
 	"${KYTY_TESTS_DIR}/KernelFileSystemTests.cpp")
 target_link_libraries(kernel_file_system_tests ZArchive::zarchive)
 
+add_executable(game_folder_tests EXCLUDE_FROM_ALL
+	"${KYTY_TESTS_DIR}/GameFolderTests.cpp"
+	"${KYTY_SOURCE_DIR}/kernel/fileSystem.cpp"
+	"${KYTY_SOURCE_DIR}/kernel/modsFolder.cpp"
+	"${KYTY_SOURCE_DIR}/libs/libAmpr.cpp"
+	"${KYTY_SOURCE_DIR}/loader/symbolDatabase.cpp"
+	"${KYTY_SOURCE_DIR}/loader/timer.cpp"
+)
+# (libAmpr.cpp reaches vulkanCommon.h through its headers: the headers only, nothing of the card is used.)
+target_link_libraries(game_folder_tests common fmt::fmt ZArchive::zarchive Vulkan::Headers)
+target_include_directories(game_folder_tests PRIVATE ${inc_headers})
+
 add_executable(sync_on_address_tests EXCLUDE_FROM_ALL
 	"${KYTY_TESTS_DIR}/SyncOnAddressTests.cpp"
 	"${KYTY_SOURCE_DIR}/kernel/syncOnAddress.cpp"
@@ -699,6 +781,207 @@ if(WIN32)
 	target_link_libraries(sync_on_address_tests onecore)
 endif()
 target_include_directories(sync_on_address_tests PRIVATE ${inc_headers})
+
+add_executable(kernel_wait_tests EXCLUDE_FROM_ALL
+	"${KYTY_TESTS_DIR}/KernelWaitTests.cpp"
+	"${KYTY_SOURCE_DIR}/kernel/eventFlag.cpp"
+	"${KYTY_SOURCE_DIR}/kernel/semaphore.cpp"
+	"${KYTY_SOURCE_DIR}/loader/timer.cpp"
+)
+target_link_libraries(kernel_wait_tests common fmt::fmt)
+target_include_directories(kernel_wait_tests PRIVATE ${inc_headers})
+
+add_executable(game_patch_tests EXCLUDE_FROM_ALL
+	"${KYTY_TESTS_DIR}/GamePatchTests.cpp"
+	"${KYTY_SOURCE_DIR}/loader/elf.cpp"
+)
+target_link_libraries(game_patch_tests common fmt::fmt Zydis::Zydis nlohmann_json::nlohmann_json xbyak::xbyak)
+target_include_directories(game_patch_tests PRIVATE ${inc_headers})
+
+add_executable(fork_worker_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/ForkWorkerTests.cpp")
+target_link_libraries(fork_worker_tests common fmt::fmt)
+target_include_directories(fork_worker_tests PRIVATE ${inc_headers})
+
+# fork_repeat_tests compiles drawForker.cpp in, and the fork functions of graphicsRun.cpp as they are there.
+set(KYTY_GRAPHICS_RUN_CPP "${KYTY_SOURCE_DIR}/graphics/guest_gpu/graphicsRun.cpp")
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${KYTY_GRAPHICS_RUN_CPP}")
+file(READ "${KYTY_GRAPHICS_RUN_CPP}" kyty_fork_functions)
+string(FIND "${kyty_fork_functions}" "void CommandProcessor::JoinForkWindow(" kyty_fork_begin)
+string(FIND "${kyty_fork_functions}" "void CommandProcessor::RestartSpeculation(" kyty_fork_end)
+if(kyty_fork_begin EQUAL -1 OR NOT kyty_fork_end GREATER kyty_fork_begin)
+	# Only this test stops then (it is not part of a normal build); the engine still builds.
+	message(WARNING "fork_repeat_tests: the fork functions are not where they were in graphicsRun.cpp")
+	set(kyty_fork_functions "#error \"fork_repeat_tests: update the two function names in CMakeLists.txt\"\n")
+else()
+	math(EXPR kyty_fork_length "${kyty_fork_end} - ${kyty_fork_begin}")
+	string(SUBSTRING "${kyty_fork_functions}" ${kyty_fork_begin} ${kyty_fork_length} kyty_fork_functions)
+endif()
+file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/fork_repeat/fork_functions.inc" "${kyty_fork_functions}")
+add_executable(fork_repeat_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/ForkRepeatTests.cpp")
+target_link_libraries(fork_repeat_tests common fmt::fmt)
+target_include_directories(fork_repeat_tests PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/fork_repeat" ${inc_headers})
+
+# lock_diet_tests compiles the functions it tests as they are in the engine's files (see lockDietSources.cmake).
+set(KYTY_LOCK_DIET_DIR "${CMAKE_CURRENT_BINARY_DIR}/lock_diet")
+include("${KYTY_TESTS_DIR}/lockDietSources.cmake")
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${KYTY_LOCK_DIET_SOURCES})
+add_executable(lock_diet_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/LockDietTests.cpp")
+target_link_libraries(lock_diet_tests common fmt::fmt)
+target_include_directories(lock_diet_tests PRIVATE "${KYTY_LOCK_DIET_DIR}" ${inc_headers})
+# fork_draw_counts_tests does the same (see forkCountsSources.cmake) and also compiles drawForker.cpp in, with the stubs
+# of fork_hooks_tests around it.
+set(KYTY_FORK_COUNTS_DIR "${CMAKE_CURRENT_BINARY_DIR}/fork_counts")
+include("${KYTY_TESTS_DIR}/forkCountsSources.cmake")
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${KYTY_FORK_COUNTS_SOURCES})
+add_executable(fork_draw_counts_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/ForkDrawCountsTests.cpp")
+target_include_directories(fork_draw_counts_tests BEFORE PRIVATE "${KYTY_FORK_COUNTS_DIR}"
+	"${KYTY_TESTS_DIR}/forkHooks" "${KYTY_TESTS_DIR}/forkHooks/stubs" ${inc_headers})
+target_link_libraries(fork_draw_counts_tests Threads::Threads)
+add_executable(fork_runs_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/ForkRunsTests.cpp")
+target_include_directories(fork_runs_tests PRIVATE ${inc_headers})
+add_executable(frame_census_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/FrameCensusTests.cpp")
+target_include_directories(frame_census_tests PRIVATE ${inc_headers})
+target_link_libraries(frame_census_tests Threads::Threads)
+add_executable(gt_time_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/GtTimeTests.cpp")
+target_include_directories(gt_time_tests PRIVATE ${inc_headers})
+target_link_libraries(gt_time_tests common Threads::Threads)
+add_executable(hitch_line_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/HitchLineTests.cpp"
+	src/graphics/host_gpu/renderer/drainStats.cpp)
+target_include_directories(hitch_line_tests PRIVATE ${inc_headers})
+target_link_libraries(hitch_line_tests Vulkan::Headers fmt::fmt Threads::Threads)
+add_executable(last_work_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/LastWorkTests.cpp"
+	src/graphics/host_gpu/renderer/lastWork.cpp)
+target_include_directories(last_work_tests PRIVATE ${inc_headers})
+target_link_libraries(last_work_tests Threads::Threads)
+# Runs drawForker.cpp and functions cut out of the engine's files on each build, with stubs for the renderer around them.
+# (A function that is not found there leaves an #error in the cut file: only this test stops.)
+set(fork_hooks_cut "${CMAKE_CURRENT_BINARY_DIR}/fork_hooks/fork_hooks_cut.inc")
+add_custom_command(OUTPUT "${fork_hooks_cut}"
+	COMMAND ${CMAKE_COMMAND} "-DSOURCE=${KYTY_SOURCE_DIR}" "-DOUT=${fork_hooks_cut}" -P "${KYTY_TESTS_DIR}/forkHooks/cut.cmake"
+	DEPENDS "${KYTY_TESTS_DIR}/forkHooks/cut.cmake" "${KYTY_SOURCE_DIR}/graphics/guest_gpu/graphicsRun.cpp"
+		"${KYTY_SOURCE_DIR}/graphics/guest_gpu/command_processor/pm4Handlers.cpp"
+		"${KYTY_SOURCE_DIR}/graphics/guest_gpu/command_processor/pm4Dispatch.cpp"
+		"${KYTY_SOURCE_DIR}/graphics/guest_gpu/command_processor/drawSpeculator.cpp"
+	VERBATIM)
+add_executable(fork_hooks_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/ForkHooksTests.cpp" "${fork_hooks_cut}")
+target_include_directories(fork_hooks_tests BEFORE PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/fork_hooks"
+	"${KYTY_TESTS_DIR}/forkHooks" "${KYTY_TESTS_DIR}/forkHooks/stubs" ${inc_headers})
+target_link_libraries(fork_hooks_tests Threads::Threads)
+add_custom_target(fork_hooks_more_tests DEPENDS fork_hooks_tests) # (The same program, other arguments: see add_test.)
+add_custom_target(fork_hooks_tail_off_tests DEPENDS fork_hooks_tests)
+# Runs the engine's barrier code around compute dispatches, cut out of its files on each build as above.
+set(chain_order_dir "${CMAKE_CURRENT_BINARY_DIR}/chain_order")
+add_custom_command(OUTPUT "${chain_order_dir}/dispatch_direct.inc"
+	COMMAND ${CMAKE_COMMAND} "-DSOURCE=${KYTY_SOURCE_DIR}" "-DOUT=${chain_order_dir}" -P "${KYTY_TESTS_DIR}/chainOrder/cut.cmake"
+	DEPENDS "${KYTY_TESTS_DIR}/chainOrder/cut.cmake" "${KYTY_SOURCE_DIR}/graphics/guest_gpu/graphicsRun.cpp"
+		"${KYTY_SOURCE_DIR}/graphics/host_gpu/vulkanCommon.h" "${KYTY_SOURCE_DIR}/graphics/host_gpu/vulkanCommon.cpp"
+		"${KYTY_SOURCE_DIR}/graphics/host_gpu/renderer/render.h" "${KYTY_SOURCE_DIR}/graphics/host_gpu/renderer/context.cpp"
+		"${KYTY_SOURCE_DIR}/graphics/host_gpu/renderer/renderCompute.cpp"
+		"${KYTY_SOURCE_DIR}/graphics/host_gpu/renderer/dispatchThreadGroups.cpp"
+		"${KYTY_SOURCE_DIR}/graphics/host_gpu/renderer/pipeline/shaderResourceBarrier.cpp"
+		"${KYTY_SOURCE_DIR}/graphics/host_gpu/renderer/pipeline/descriptors.cpp"
+		"${KYTY_SOURCE_DIR}/graphics/host_gpu/renderer/image/image.cpp"
+	VERBATIM)
+add_executable(chain_order_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/ChainOrderTests.cpp" "${chain_order_dir}/dispatch_direct.inc")
+target_include_directories(chain_order_tests PRIVATE "${chain_order_dir}" ${inc_headers})
+target_link_libraries(chain_order_tests Vulkan::Headers fmt::fmt)
+if(UNIX AND NOT APPLE)
+	# The same code on a graphics card, watched by the Khronos validation layer. Not part of the tests: it needs the layer.
+	file(GLOB chain_order_shaders CONFIGURE_DEPENDS "${KYTY_TESTS_DIR}/chainOrder/shaders/*")
+	add_custom_command(OUTPUT "${chain_order_dir}/draw_vert.h"
+		COMMAND ${CMAKE_COMMAND} "-DOUT=${chain_order_dir}" -P "${KYTY_TESTS_DIR}/chainOrder/shaders.cmake"
+		DEPENDS "${KYTY_TESTS_DIR}/chainOrder/shaders.cmake" ${chain_order_shaders} "${chain_order_dir}/dispatch_direct.inc" VERBATIM)
+	add_executable(chain_order_vulkan EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/ChainOrderVulkan.cpp" "${chain_order_dir}/draw_vert.h")
+	target_include_directories(chain_order_vulkan PRIVATE "${chain_order_dir}" ${inc_headers})
+	target_link_libraries(chain_order_vulkan Vulkan::Headers fmt::fmt ${CMAKE_DL_LIBS})
+endif()
+# The same for the workers' register tables: drawForker.cpp and what it asks of BufferCache, around a model of guest memory.
+set(fork_tables_cut "${CMAKE_CURRENT_BINARY_DIR}/fork_tables/fork_tables_cut.inc")
+add_custom_command(OUTPUT "${fork_tables_cut}"
+	COMMAND ${CMAKE_COMMAND} "-DSOURCE=${KYTY_SOURCE_DIR}" "-DOUT=${fork_tables_cut}" -P "${KYTY_TESTS_DIR}/forkTables/cut.cmake"
+	DEPENDS "${KYTY_TESTS_DIR}/forkTables/cut.cmake" "${KYTY_SOURCE_DIR}/graphics/guest_gpu/graphicsRun.cpp"
+		"${KYTY_SOURCE_DIR}/graphics/host_gpu/renderer/cache/bufferCache.cpp"
+		"${KYTY_SOURCE_DIR}/graphics/host_gpu/renderer/cache/bufferCache.h"
+	VERBATIM)
+add_executable(fork_tables_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/ForkTablesTests.cpp" "${fork_tables_cut}")
+target_include_directories(fork_tables_tests BEFORE PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/fork_tables"
+	"${KYTY_TESTS_DIR}/forkTables" "${KYTY_TESTS_DIR}/forkHooks" "${KYTY_TESTS_DIR}/forkHooks/stubs" ${inc_headers})
+target_link_libraries(fork_tables_tests Threads::Threads)
+add_custom_target(fork_tables_off_tests DEPENDS fork_tables_tests) # (The same program, another argument: see add_test.)
+# The same for the vertex tables of the workers' draws.
+set(fork_vertex_cut "${CMAKE_CURRENT_BINARY_DIR}/fork_vertex/fork_vertex_cut.inc")
+add_custom_command(OUTPUT "${fork_vertex_cut}"
+	COMMAND ${CMAKE_COMMAND} "-DSOURCE=${KYTY_SOURCE_DIR}" "-DOUT=${fork_vertex_cut}" -P "${KYTY_TESTS_DIR}/forkVertex/cut.cmake"
+	DEPENDS "${KYTY_TESTS_DIR}/forkVertex/cut.cmake" "${KYTY_SOURCE_DIR}/kernel/memory.cpp" "${KYTY_SOURCE_DIR}/kernel/memory.h"
+		"${KYTY_SOURCE_DIR}/graphics/shader/shader.cpp" "${KYTY_SOURCE_DIR}/graphics/shader/shader.h"
+		"${KYTY_SOURCE_DIR}/graphics/guest_gpu/command_processor/drawSpeculator.cpp"
+		"${KYTY_SOURCE_DIR}/graphics/host_gpu/renderer/pipeline/drawSpeculation.h"
+		"${KYTY_SOURCE_DIR}/graphics/host_gpu/renderer/pipeline/pipelineCache.cpp"
+		"${KYTY_SOURCE_DIR}/graphics/host_gpu/renderer/pipeline/pipelineCache.h"
+	VERBATIM)
+add_executable(fork_vertex_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/ForkVertexTests.cpp" "${fork_vertex_cut}" "${fork_tables_cut}")
+target_include_directories(fork_vertex_tests BEFORE PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/fork_vertex" "${CMAKE_CURRENT_BINARY_DIR}/fork_tables"
+	"${KYTY_TESTS_DIR}/forkVertex" "${KYTY_TESTS_DIR}/forkTables" "${KYTY_TESTS_DIR}/forkHooks" "${KYTY_TESTS_DIR}/forkHooks/stubs" ${inc_headers})
+target_link_libraries(fork_vertex_tests Threads::Threads)
+add_custom_target(fork_vertex_off_tests DEPENDS fork_vertex_tests) # (The same program, other arguments.)
+add_custom_target(fork_vertex_workers_tests DEPENDS fork_vertex_tests)
+add_custom_target(fork_vertex_ahead_tests DEPENDS fork_vertex_tests)
+# KYTY_GT_WHERE: where the GPU thread's time goes, and its dry run. What marks the thread's places is cut out of the engine's files.
+set(gt_where_dir "${CMAKE_CURRENT_BINARY_DIR}/gt_where")
+set(gt_where_cut "${gt_where_dir}/gt_where_cut.inc" "${gt_where_dir}/gt_stops_cut.inc" "${gt_where_dir}/gt_draw_lines_cut.inc"
+	"${gt_where_dir}/gt_parts_cut.inc" "${gt_where_dir}/gt_misses_cut.inc")
+add_custom_command(OUTPUT ${gt_where_cut}
+	COMMAND ${CMAKE_COMMAND} "-DSOURCE=${KYTY_SOURCE_DIR}" "-DOUT=${gt_where_dir}" -P "${KYTY_TESTS_DIR}/gtWhere/cut.cmake"
+	DEPENDS "${KYTY_TESTS_DIR}/gtWhere/cut.cmake" "${KYTY_SOURCE_DIR}/kernel/memory.cpp" "${KYTY_SOURCE_DIR}/graphics/guest_gpu/graphicsRun.cpp"
+		"${KYTY_SOURCE_DIR}/graphics/guest_gpu/command_processor/pm4Handlers.cpp" "${KYTY_SOURCE_DIR}/graphics/presentation/window/swapchain.cpp"
+		"${KYTY_SOURCE_DIR}/graphics/host_gpu/renderer/cache/bufferCache.cpp" "${KYTY_SOURCE_DIR}/graphics/host_gpu/renderer/commandHooks.cpp"
+		"${KYTY_SOURCE_DIR}/graphics/host_gpu/renderer/debug.cpp" "${KYTY_SOURCE_DIR}/graphics/host_gpu/renderer/debug.h"
+		"${KYTY_SOURCE_DIR}/graphics/host_gpu/renderer/masterSemaphore.cpp" "${KYTY_SOURCE_DIR}/graphics/host_gpu/renderer/colorRenderTarget.cpp"
+		"${KYTY_SOURCE_DIR}/graphics/host_gpu/renderer/pipeline/pipelineCache.cpp" "${KYTY_SOURCE_DIR}/graphics/host_gpu/renderer/pipeline/pipelineLibrary.cpp"
+		"${KYTY_SOURCE_DIR}/graphics/host_gpu/renderer/renderCompute.cpp" "${KYTY_SOURCE_DIR}/graphics/host_gpu/renderer/renderDraw.cpp"
+		"${KYTY_SOURCE_DIR}/graphics/host_gpu/renderer/pipeline/descriptors.cpp" "${KYTY_SOURCE_DIR}/graphics/host_gpu/renderer/renderContext.cpp"
+		"${KYTY_SOURCE_DIR}/graphics/host_gpu/renderer/image/imageView.cpp" "${KYTY_SOURCE_DIR}/graphics/host_gpu/renderer/sync.cpp"
+		"${KYTY_SOURCE_DIR}/graphics/host_gpu/renderer/cache/textureCache.cpp" "${KYTY_SOURCE_DIR}/graphics/guest_gpu/command_processor/drawForker.cpp"
+	VERBATIM)
+add_executable(gt_where_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/GtWhereTests.cpp" "${gt_where_dir}/gt_where_cut.inc" "${gt_where_dir}/gt_parts_cut.inc" "${gt_where_dir}/gt_misses_cut.inc"
+	"${KYTY_SOURCE_DIR}/graphics/host_gpu/renderer/gtWhere.cpp")
+target_include_directories(gt_where_tests PRIVATE "${gt_where_dir}" ${inc_headers})
+target_link_libraries(gt_where_tests common Vulkan::Headers fmt::fmt Threads::Threads)
+if(WIN32) # (hostStats.cpp: the processor's speed.)
+	target_link_libraries(gt_where_tests pdh)
+	target_link_libraries(gt_time_tests pdh)
+endif()
+add_custom_target(gt_where_off_tests DEPENDS gt_where_tests) # (The same program, other arguments.)
+add_custom_target(gt_where_on_tests DEPENDS gt_where_tests)
+add_executable(gt_stops_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/GtStopsTests.cpp" "${gt_where_dir}/gt_stops_cut.inc" "${gt_where_dir}/gt_draw_lines_cut.inc"
+	"${gt_where_dir}/gt_parts_cut.inc" "${fork_hooks_cut}" "${fork_tables_cut}")
+target_include_directories(gt_stops_tests BEFORE PRIVATE "${gt_where_dir}" "${CMAKE_CURRENT_BINARY_DIR}/fork_hooks" "${CMAKE_CURRENT_BINARY_DIR}/fork_tables"
+	"${KYTY_TESTS_DIR}/forkTables" "${KYTY_TESTS_DIR}/forkHooks" "${KYTY_TESTS_DIR}/forkHooks/stubs" ${inc_headers})
+target_link_libraries(gt_stops_tests Threads::Threads)
+add_custom_target(gt_stops_off_tests DEPENDS gt_stops_tests)
+# The start line "memroutes: ". (memroutes_card asks this PC's graphics card; without one it has nothing to do.)
+set(mem_routes_dir "${CMAKE_CURRENT_BINARY_DIR}/mem_routes")
+add_custom_command(OUTPUT "${mem_routes_dir}/mem_routes_cut.inc"
+	COMMAND ${CMAKE_COMMAND} "-DSOURCE=${KYTY_SOURCE_DIR}" "-DOUT=${mem_routes_dir}" -P "${KYTY_TESTS_DIR}/memRoutes/cut.cmake"
+	DEPENDS "${KYTY_TESTS_DIR}/memRoutes/cut.cmake" "${KYTY_SOURCE_DIR}/graphics/presentation/window/vulkanWindow.cpp"
+	VERBATIM)
+add_executable(memroutes_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/MemRoutesTests.cpp" "${mem_routes_dir}/mem_routes_cut.inc")
+target_include_directories(memroutes_tests PRIVATE "${mem_routes_dir}")
+target_link_libraries(memroutes_tests Vulkan::Headers fmt::fmt ${CMAKE_DL_LIBS})
+
+# The log's "card-memory: " line and the rule of KYTY_CARD_GIVE_BACK; against a real allocator: shader_recompiler_compute_tests
+# --card-memory-only and --card-give-back-only.
+add_executable(card_memory_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/CardMemoryTests.cpp")
+target_include_directories(card_memory_tests PRIVATE ${inc_headers})
+target_link_libraries(card_memory_tests Threads::Threads)
+# The counts of the log's "draw-template: " line; its check mode, with real draws: shader_recompiler_compute_tests --draw-template-only.
+add_executable(draw_template_counts_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/DrawTemplateCountsTests.cpp")
+target_include_directories(draw_template_counts_tests PRIVATE ${inc_headers})
+target_link_libraries(draw_template_counts_tests Threads::Threads)
+
+add_executable(host_launcher_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/HostLauncherTests.cpp")
+target_link_libraries(host_launcher_tests common fmt::fmt)
+target_include_directories(host_launcher_tests PRIVATE ${inc_headers})
 
 add_executable(image_page_table_tests EXCLUDE_FROM_ALL
 	"${KYTY_TESTS_DIR}/ImagePageTableTests.cpp"
@@ -772,7 +1055,18 @@ if(BUILD_TESTING)
 	add_test(NAME trophy_system COMMAND $<TARGET_FILE:trophy_system_tests>)
 	add_test(NAME avplayer_file COMMAND $<TARGET_FILE:avplayer_file_tests>)
 	add_test(NAME bit_array COMMAND $<TARGET_FILE:bit_array_tests>)
+	add_test(NAME core_rank COMMAND $<TARGET_FILE:core_rank_tests>)
+	add_test(NAME fault_guard COMMAND $<TARGET_FILE:fault_guard_tests>)
+	add_test(NAME windows_schedule COMMAND $<TARGET_FILE:windows_schedule_tests>)
+	add_test(NAME crowd COMMAND $<TARGET_FILE:crowd_tests>)
+	add_test(NAME debug_pictures COMMAND $<TARGET_FILE:debug_pictures_tests>)
+	add_test(NAME pad_map COMMAND $<TARGET_FILE:pad_map_tests>)
+	add_test(NAME coord_fix COMMAND $<TARGET_FILE:coord_fix_tests>)
+	add_test(NAME key_names COMMAND $<TARGET_FILE:key_names_tests>)
 	add_test(NAME frame_statistics COMMAND $<TARGET_FILE:frame_statistics_tests>)
+	add_test(NAME latency_meter COMMAND $<TARGET_FILE:latency_meter_tests>)
+	add_test(NAME latency_meter_off COMMAND $<TARGET_FILE:latency_meter_tests> off)
+	set_tests_properties(latency_meter_off PROPERTIES ENVIRONMENT "KYTY_LATENCY=0")
 	add_test(NAME mesh_dispatch COMMAND $<TARGET_FILE:mesh_dispatch_tests>)
 	add_test(NAME shader_precompile_record COMMAND $<TARGET_FILE:shader_precompile_record_tests>)
 	add_test(NAME lru_cache COMMAND $<TARGET_FILE:lru_cache_tests>)
@@ -781,7 +1075,41 @@ if(BUILD_TESTING)
 	add_test(NAME resource_tracking COMMAND $<TARGET_FILE:resource_tracking_tests>)
 	add_test(NAME event_queue_lifetime COMMAND $<TARGET_FILE:event_queue_lifetime_tests>)
 	add_test(NAME kernel_file_system COMMAND $<TARGET_FILE:kernel_file_system_tests>)
+	add_test(NAME game_folder COMMAND $<TARGET_FILE:game_folder_tests>)
+	set_tests_properties(game_folder PROPERTIES ENVIRONMENT "KYTY_TEST_SOURCE=${KYTY_SOURCE_DIR}")
 	add_test(NAME sync_on_address COMMAND $<TARGET_FILE:sync_on_address_tests>)
+	add_test(NAME kernel_wait COMMAND $<TARGET_FILE:kernel_wait_tests>)
+	add_test(NAME game_patch COMMAND $<TARGET_FILE:game_patch_tests>)
+	add_test(NAME fork_worker COMMAND $<TARGET_FILE:fork_worker_tests>)
+	add_test(NAME fork_repeat COMMAND $<TARGET_FILE:fork_repeat_tests>)
+	add_test(NAME lock_diet COMMAND $<TARGET_FILE:lock_diet_tests>)
+	add_test(NAME fork_draw_counts COMMAND $<TARGET_FILE:fork_draw_counts_tests>)
+	add_test(NAME fork_runs COMMAND $<TARGET_FILE:fork_runs_tests>)
+	add_test(NAME gt_time COMMAND $<TARGET_FILE:gt_time_tests>)
+	add_test(NAME frame_census COMMAND $<TARGET_FILE:frame_census_tests>)
+	add_test(NAME fork_runs_words COMMAND $<TARGET_FILE:fork_runs_tests> words "${KYTY_SOURCE_DIR}")
+	add_test(NAME hitch_line COMMAND $<TARGET_FILE:hitch_line_tests>)
+	add_test(NAME last_work COMMAND $<TARGET_FILE:last_work_tests>)
+	add_test(NAME fork_hooks COMMAND $<TARGET_FILE:fork_hooks_tests>)
+	add_test(NAME fork_hooks_more COMMAND $<TARGET_FILE:fork_hooks_tests> 3 100 3)
+	add_test(NAME fork_hooks_tail_off COMMAND $<TARGET_FILE:fork_hooks_tests> 3 30 0 tail-off)
+	add_test(NAME chain_order COMMAND $<TARGET_FILE:chain_order_tests>)
+	add_test(NAME fork_tables COMMAND $<TARGET_FILE:fork_tables_tests>)
+	add_test(NAME fork_tables_off COMMAND $<TARGET_FILE:fork_tables_tests> off)
+	add_test(NAME fork_vertex COMMAND $<TARGET_FILE:fork_vertex_tests>)
+	add_test(NAME fork_vertex_off COMMAND $<TARGET_FILE:fork_vertex_tests> off)
+	add_test(NAME fork_vertex_workers COMMAND $<TARGET_FILE:fork_vertex_tests> workers)
+	add_test(NAME fork_vertex_ahead COMMAND $<TARGET_FILE:fork_vertex_tests> ahead)
+	add_test(NAME card_memory COMMAND $<TARGET_FILE:card_memory_tests>)
+	add_test(NAME draw_template_counts COMMAND $<TARGET_FILE:draw_template_counts_tests>)
+	add_test(NAME gt_where COMMAND $<TARGET_FILE:gt_where_tests>)
+	add_test(NAME gt_where_off COMMAND $<TARGET_FILE:gt_where_tests> off)
+	add_test(NAME gt_where_on COMMAND $<TARGET_FILE:gt_where_tests> on)
+	add_test(NAME gt_stops COMMAND $<TARGET_FILE:gt_stops_tests>)
+	add_test(NAME gt_stops_off COMMAND $<TARGET_FILE:gt_stops_tests> off)
+	add_test(NAME memroutes COMMAND $<TARGET_FILE:memroutes_tests>)
+	add_test(NAME memroutes_card COMMAND $<TARGET_FILE:memroutes_tests> card)
+	add_test(NAME host_launcher COMMAND $<TARGET_FILE:host_launcher_tests>)
 	add_test(NAME audio_out2_port COMMAND $<TARGET_FILE:audio_out2_port_tests>)
 	add_test(NAME audio_diag COMMAND $<TARGET_FILE:audio_diag_tests>)
 	add_test(NAME audio_mix COMMAND $<TARGET_FILE:audio_mix_tests>)
@@ -789,6 +1117,11 @@ if(BUILD_TESTING)
 	add_test(NAME ngs2_sampler COMMAND $<TARGET_FILE:ngs2_sampler_tests>)
 	add_test(NAME pad_haptics COMMAND $<TARGET_FILE:pad_haptics_tests>)
 	add_test(NAME controller_settings COMMAND $<TARGET_FILE:controller_settings_tests>)
+	add_test(NAME players COMMAND $<TARGET_FILE:players_tests>)
+	add_test(NAME players_one COMMAND $<TARGET_FILE:players_tests> one)
+	add_test(NAME players_any COMMAND $<TARGET_FILE:players_tests> any)
+	add_test(NAME players_untold COMMAND $<TARGET_FILE:players_tests> untold)
+	add_test(NAME players_keyboard COMMAND $<TARGET_FILE:players_tests> keyboard)
 	add_test(NAME save_data_memory COMMAND $<TARGET_FILE:save_data_memory_tests>)
 	add_test(NAME png_enc COMMAND $<TARGET_FILE:png_enc_tests>)
 	add_test(NAME ces COMMAND $<TARGET_FILE:ces_tests>)
@@ -797,6 +1130,33 @@ if(BUILD_TESTING)
 	add_test(NAME shader_recompiler_compute COMMAND $<TARGET_FILE:shader_recompiler_compute_tests>)
 	add_test(NAME performance_memory
 	         COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --performance-memory-only)
+	add_test(NAME card_memory_gpu
+	         COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --card-memory-only)
+	add_test(NAME card_give_back_gpu
+	         COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --card-give-back-only)
+	add_test(NAME draw_template_gpu
+	         COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --draw-template-only)
+	add_test(NAME draw_template_hit_gpu
+	         COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --draw-template-hit-only)
+	add_test(NAME draw_template_fork_gpu
+	         COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --draw-template-fork-only)
+	add_test(NAME draw_template_fork_check_gpu
+	         COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --draw-template-fork-check-only)
+	add_test(NAME frame_census_gpu
+	         COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --frame-census-only)
+	add_test(NAME descriptor_buffer_gpu
+	         COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --descriptor-buffer-only)
+	add_test(NAME descriptor_buffer_check_gpu
+	         COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --descriptor-buffer-check-only)
+	# Draws into a depth target alone, and random games, with templates and without.
+	foreach(group depth depth-check random random-check writes-check writes-fork-check targets targets-check targets-fork targets-fork-check)
+		string(REPLACE "-" "_" test_name "draw_template_${group}_gpu")
+		add_test(NAME ${test_name}
+		         COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --draw-template-${group}-only)
+	endforeach()
+	# Every descriptor set of the engine's own steps goes through engineSets.h.
+	add_test(NAME engine_sets
+	         COMMAND ${CMAKE_COMMAND} -DSRC=${CMAKE_CURRENT_SOURCE_DIR}/src -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/engineSets.cmake)
 	add_test(NAME shader_precompile_gpu
 	         COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --shader-precompile-only)
 	add_test(NAME shader_recompiler_helper_quad
@@ -865,7 +1225,16 @@ if(BUILD_TESTING)
 		trophy_system_tests
 		avplayer_file_tests
 		bit_array_tests
+		core_rank_tests
+		fault_guard_tests
+		windows_schedule_tests
+		crowd_tests
+		debug_pictures_tests
+		pad_map_tests
+		coord_fix_tests
+		key_names_tests
 		frame_statistics_tests
+		latency_meter_tests
 		mesh_dispatch_tests
 		shader_precompile_record_tests
 		lru_cache_tests
@@ -874,6 +1243,28 @@ if(BUILD_TESTING)
 		resource_tracking_tests
 		event_queue_lifetime_tests
 		kernel_file_system_tests
+		game_folder_tests
+		kernel_wait_tests
+		game_patch_tests
+		fork_worker_tests
+		fork_repeat_tests
+		lock_diet_tests
+		fork_draw_counts_tests
+		fork_runs_tests
+		frame_census_tests
+		gt_time_tests
+		hitch_line_tests
+		last_work_tests
+		fork_hooks_tests
+		chain_order_tests
+		fork_tables_tests
+		fork_vertex_tests
+		card_memory_tests
+		draw_template_counts_tests
+		gt_where_tests
+		gt_stops_tests
+		memroutes_tests
+		host_launcher_tests
 		sync_on_address_tests
 		shader_recompiler_compute_tests
 		virtual_memory_allocation_tests
@@ -885,6 +1276,7 @@ if(BUILD_TESTING)
 		ngs2_sampler_tests
 		pad_haptics_tests
 		controller_settings_tests
+		players_tests
 		save_data_memory_tests
 		png_enc_tests
 		ces_tests

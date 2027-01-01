@@ -1,3 +1,7 @@
+// Changed in 2026 for KytyPS5-UFC6: https://github.com/Womack1127/KytyPS5-UFC6
+// Changes: Copyright (C) 2026 Womack1127, except where a comment or NOTICE.md names someone else.
+// License: this file's own (GPL-2.0, see LICENSE). This notice has to stay.
+
 #ifndef EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_DESCRIPTORHEAP_H_
 #define EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_DESCRIPTORHEAP_H_
 
@@ -60,7 +64,28 @@ public:
 
 	void NoteOffsetBindSkipped() noexcept { m_db_stats.offset_binds_skipped++; }
 	void NoteOffsetBindEmitted() noexcept { m_db_stats.offset_binds_emitted++; }
-	void NoteVerifyDiff(const char* kind);
+	// --- KYTY_VERIFY_DESCRIPTOR_BUFFER=1 (RenderExecutor::VerifyDescriptorBufferSets) ---
+	enum VerifyDiff : uint32_t {
+		DiffBuffer,  // a buffer: which one, from where, how much
+		DiffPicture, // a picture's view or its layout
+		DiffSampler,
+		DiffPlace,   // the card was not told (again) where the sets are, or a binding lies outside of its set
+		DiffCache,   // the heap remembers another descriptor than the driver makes, or another set under the same hash
+		VerifyDiffCount
+	};
+	void NoteVerifyDiff(VerifyDiff diff, const char* what, uint64_t a = 0, uint64_t b = 0);
+	void NoteVerified() noexcept { m_db_stats.verified++; }
+	// The driver's own answer, past the caches here. No buffer or view: the null descriptor.
+	void NewDescriptor(uint8_t* dst, vk::DescriptorType type, const vk::DescriptorBufferInfo* buffer,
+	                   const vk::DescriptorImageInfo* image);
+	// What the ring has at `offset` (a set this heap placed).
+	void ReadRing(vk::DeviceSize offset, std::span<uint8_t> bytes) const;
+	// Behind a draw or step whose offsets were `sent` or not: whether the ring is the bound one, and whether nothing has pushed
+	// or bound a classic set since they were sent. Seen in Vulkan's own calls, not by what the engine says of itself.
+	void CheckSetsInPlace(vk::CommandBuffer command, bool graphics, bool sent);
+	static void NoteRingBound(vk::CommandBuffer command, vk::DeviceAddress address) noexcept;
+	// From now on classic sets are seen. Behind InstallCommandHooks; without the switch it does nothing.
+	static void WatchClassicSets();
 	void MaybePrintDescriptorBufferStats(bool force = false);
 
 	[[nodiscard]] static bool VerifyDescriptorBufferEnabled() noexcept;
@@ -150,7 +175,8 @@ private:
 		uint64_t ring_grows           = 0;
 		uint64_t offset_binds_emitted = 0;
 		uint64_t offset_binds_skipped = 0;
-		uint64_t verify_diff          = 0;
+		uint64_t verified             = 0; // Since the start, as the next one.
+		std::array<uint64_t, VerifyDiffCount> diffs {};
 		std::chrono::steady_clock::time_point last_print = std::chrono::steady_clock::now();
 	};
 
@@ -166,6 +192,8 @@ private:
 	std::vector<vk::DescriptorPool>                   m_pools;
 	std::unordered_map<vk::DescriptorSetLayout, Sets> m_sets;
 
+	friend struct DrawTemplateTestAccess;
+
 	// Descriptor buffer ring state (allocated only when descriptor_buffer_enabled).
 	vk::Buffer                 m_db_buffer         = nullptr;
 	VmaAllocation              m_db_allocation     = nullptr;
@@ -174,7 +202,7 @@ private:
 	vk::DeviceSize             m_db_capacity       = 0;
 	vk::DeviceSize             m_db_alignment      = 1;
 	bool                       m_db_coherent       = true;
-	uint64_t                   m_db_generation     = 0;
+	uint64_t                   m_db_generation     = 0; // No other ring of any heap has the same (CreateRingBuffer).
 	uint64_t                   m_db_total_alloc    = 0;
 	uint64_t                   m_db_safe_tail      = 0;
 	std::deque<TickSpan>       m_db_spans;
@@ -200,6 +228,12 @@ private:
 	std::vector<SamplerDescEntry> m_smp_desc_cache;
 	std::vector<BlockCacheEntry>  m_block_cache;
 	DbStats                       m_db_stats;
+	struct DbSaid { // What of the counts since the start is in AllHeaps.
+		bool                                  counted  = false;
+		uint64_t                              verified = 0;
+		std::array<uint64_t, VerifyDiffCount> diffs {};
+	};
+	DbSaid m_db_said;
 };
 
 } // namespace Libs::Graphics

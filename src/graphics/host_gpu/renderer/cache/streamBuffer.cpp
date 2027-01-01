@@ -1,9 +1,14 @@
+// Changed in 2026 for KytyPS5-UFC6: https://github.com/Womack1127/KytyPS5-UFC6
+// Changes: Copyright (C) 2026 Womack1127, except where a comment or NOTICE.md names someone else.
+// License: this file's own (GPL-2.0, see LICENSE). This notice has to stay.
+
 #include "graphics/host_gpu/renderer/passCensus.h"
 #include "graphics/host_gpu/renderer/cache/streamBuffer.h"
 
 #include "common/alignment.h"
 #include "common/assert.h"
 #include "common/profiler.h"
+#include "graphics/host_gpu/cardMemory.h"
 #include "graphics/host_gpu/graphicContext.h"
 #include "graphics/host_gpu/handleRegistry.h"
 
@@ -68,7 +73,8 @@ constexpr size_t WATCHES_RESERVE_CHUNK   = 0x1000;
 } // namespace
 
 Buffer::Buffer(GraphicContext& graphics, CommandScheduler& scheduler, MemoryUsage usage,
-               uint64_t cpu_address, vk::BufferUsageFlags flags, uint64_t size, bool host_cached)
+               uint64_t cpu_address, vk::BufferUsageFlags flags, uint64_t size, bool host_cached,
+               CardMemory::Group group)
     : m_graphics(&graphics), m_scheduler(&scheduler), m_usage(usage), m_cpu_address(cpu_address),
       m_size(size) {
 	KYTY_PROFILER_FUNCTION();
@@ -112,8 +118,8 @@ Buffer::Buffer(GraphicContext& graphics, CommandScheduler& scheduler, MemoryUsag
 	VmaAllocationInfo allocation_result {};
 	VkBuffer          native_buffer = VK_NULL_HANDLE;
 	const auto        create_start  = std::chrono::steady_clock::now();
-	const auto        result        = static_cast<vk::Result>(vmaCreateBuffer(
-	    graphics.allocator, static_cast<const VkBufferCreateInfo*>(buffer_info), &allocation_info,
+	const auto        result        = static_cast<vk::Result>(CardMemory::CreateBuffer(
+	    group, graphics.allocator, static_cast<const VkBufferCreateInfo*>(buffer_info), &allocation_info,
 	    &native_buffer, &m_allocation, &allocation_result));
 	g_allocation_counters.buffer_create_ns.fetch_add(
 	    static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
@@ -122,8 +128,16 @@ Buffer::Buffer(GraphicContext& graphics, CommandScheduler& scheduler, MemoryUsag
 	    std::memory_order_relaxed);
 	if (result != vk::Result::eSuccess) {
 		graphics.LogMemoryBudget();
+		CardMemory::Failed();
+		// The reason, as for images (image.cpp): the launcher reads "ErrorOutOfDeviceMemory" here. The driver and the
+		// allocator use that name for the PC's memory as well, so this says where the buffer was wanted. A ring that the
+		// CPU writes into the card's memory (Stream) can have failed for lack of either: then it does not say.
+		const char* where = usage == MemoryUsage::DeviceLocal                  ? " on the graphics card"
+		                    : usage == MemoryUsage::Stream && !host_cached ? ""
+		                                                                   : " in the PC's memory";
+		EXIT("failed to create buffer%s: %s, size=0x%" PRIx64 " usage=%d\n", where, vk::to_string(result).c_str(), size,
+		     static_cast<int>(usage));
 	}
-	EXIT_NOT_IMPLEMENTED(result != vk::Result::eSuccess);
 
 	m_buffer = native_buffer;
 	if (HandleRegistry::CheckEnabled()) {
@@ -168,7 +182,7 @@ Buffer::~Buffer() {
 	g_allocation_counters.buffers_destroyed.fetch_add(1, std::memory_order_relaxed);
 	if (m_buffer != nullptr) {
 		HandleRegistry::Unregister(reinterpret_cast<uint64_t>(static_cast<VkBuffer>(m_buffer)));
-		vmaDestroyBuffer(m_graphics->allocator, m_buffer, m_allocation);
+		CardMemory::DestroyBuffer(m_graphics->allocator, m_buffer, m_allocation);
 	}
 }
 
@@ -336,8 +350,9 @@ void Buffer::Fill(uint64_t offset, uint64_t size, uint32_t value, FillSite site)
 }
 
 StreamBuffer::StreamBuffer(GraphicContext& graphics, CommandScheduler& scheduler, MemoryUsage usage,
-                           uint64_t size, vk::BufferUsageFlags extra_flags, bool host_cached)
-    : Buffer(graphics, scheduler, usage, 0, AllFlags | extra_flags, size, host_cached),
+                           uint64_t size, vk::BufferUsageFlags extra_flags, bool host_cached,
+                           CardMemory::Group group)
+    : Buffer(graphics, scheduler, usage, 0, AllFlags | extra_flags, size, host_cached, group),
       m_current_watches(WATCHES_INITIAL_RESERVE), m_previous_watches(WATCHES_INITIAL_RESERVE) {}
 
 bool StreamBuffer::NormalizeReservation(bool coherent, uint64_t atom, uint64_t& size,

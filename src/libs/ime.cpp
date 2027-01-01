@@ -8,6 +8,7 @@
 #include <atomic>
 #include <cmath>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <deque>
 #include <mutex>
@@ -383,6 +384,8 @@ int KYTY_SYSV_ABI ImeOpen(const Param* param, const ExtendedParam* extended) {
 		g_open.store(true, std::memory_order_release);
 		g_revision.store(g_state.revision, std::memory_order_release);
 	}
+	std::printf("text keyboard: open in the game's own screen\n");
+	std::fflush(stdout);
 	NotifyVisibility(true, generation);
 	return OK;
 }

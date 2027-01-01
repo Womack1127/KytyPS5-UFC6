@@ -1,3 +1,8 @@
+// Changed in 2026 for KytyPS5-UFC6: https://github.com/Womack1127/KytyPS5-UFC6
+// Changes: Copyright (C) 2026 Womack1127, except where a comment or NOTICE.md names someone else.
+// License: this file's own (GPL-2.0, see LICENSE). This notice has to stay.
+// Also has code from PORTHEON by XAndromedaXR (GPL-2.0).
+
 #ifndef EMULATOR_SRC_GRAPHICS_PRESENTATION_PERFORMANCEOVERLAY_H_
 #define EMULATOR_SRC_GRAPHICS_PRESENTATION_PERFORMANCEOVERLAY_H_
 
@@ -36,18 +41,29 @@ void PerformanceOverlayRecordPssr(PssrUpscaler upscaler, UpscaleQuality quality,
                                   uint32_t render_height, uint32_t output_width,
                                   uint32_t output_height) noexcept;
 
+// The present mode the swapchain really got: it can differ from the one asked for (Mailbox becomes
+// FIFO latest ready or Fifo on AMD's driver, or when the driver does not offer it).
+void PerformanceOverlaySetPresentMode(vk::PresentModeKHR mode) noexcept;
+
 [[nodiscard]] bool PerformanceOverlayEnabled() noexcept;
 void               TogglePerformanceOverlay() noexcept;
 // Switches between the compact and the detailed panel, showing the panel if it was hidden.
 void TogglePerformanceOverlayDetails() noexcept;
 
-// F9 menu: exact image refresh, the panel, diagnostic captures.
+// The menu over the game (Esc, F9, LB+RB+Start on the pad, or its button with the mouse): back to the game, a few
+// settings, diagnostic captures, quit.
 // While it is open the keys go to it (systemOverlay.cpp): Up/Down choose a row, Left/Right change
 // it, Enter changes it or runs it, F9 or Esc close the menu.
 enum class DebugMenuKey { Up, Down, Left, Right, Enter, Close };
 [[nodiscard]] bool DebugMenuOpen() noexcept;
-void               ToggleDebugMenu() noexcept;
+void               ToggleDebugMenu(bool all = false) noexcept; // all: with the rows that are for tests only
 void               PressDebugMenuKey(DebugMenuKey key) noexcept;
+// The mouse moved to, or was clicked at, this place of the picture (0..1). True: it was meant for the menu.
+bool               MenuPointer(float x, float y, bool click) noexcept;
+// The menu's button is shown (while the mouse moves, and at the start), or the line that says that the game closes.
+[[nodiscard]] bool MenuButtonVisible() noexcept;
+// From now until the program ends (window.cpp).
+void               ShowClosing() noexcept;
 
 // Changes when the panel needs a repaint without a guest flip (toggled, or the guest stalled).
 [[nodiscard]] uint64_t PerformanceOverlayRevision() noexcept;

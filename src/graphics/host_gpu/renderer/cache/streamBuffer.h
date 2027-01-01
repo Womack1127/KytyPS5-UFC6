@@ -1,8 +1,13 @@
+// Changed in 2026 for KytyPS5-UFC6: https://github.com/Womack1127/KytyPS5-UFC6
+// Changes: Copyright (C) 2026 Womack1127, except where a comment or NOTICE.md names someone else.
+// License: this file's own (GPL-2.0, see LICENSE). This notice has to stay.
+
 #ifndef EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_STREAMBUFFER_H_
 #define EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_STREAMBUFFER_H_
 
 #include "common/abi.h"
 #include "common/common.h"
+#include "graphics/host_gpu/cardMemoryLine.h"
 #include "graphics/host_gpu/vulkanCommon.h"
 
 #include <cstdint>
@@ -48,7 +53,8 @@ inline constexpr vk::BufferUsageFlags AllFlags =
 class Buffer {
 public:
 	Buffer(GraphicContext& graphics, CommandScheduler& scheduler, MemoryUsage usage,
-	       uint64_t cpu_address, vk::BufferUsageFlags flags, uint64_t size, bool host_cached = false);
+	       uint64_t cpu_address, vk::BufferUsageFlags flags, uint64_t size, bool host_cached = false,
+	       CardMemory::Group group = CardMemory::Group::Copies);
 	~Buffer();
 	KYTY_CLASS_NO_COPY(Buffer);
 
@@ -122,7 +128,7 @@ class StreamBuffer final: public Buffer {
 public:
 	StreamBuffer(GraphicContext& graphics, CommandScheduler& scheduler, MemoryUsage usage,
 	             uint64_t size, vk::BufferUsageFlags extra_flags = {},
-	             bool host_cached = false);
+	             bool host_cached = false, CardMemory::Group group = CardMemory::Group::Copies);
 
 	[[nodiscard]] std::pair<uint8_t*, uint64_t> Map(uint64_t size, uint64_t alignment = 0,
 	                                                bool allow_wait = true);

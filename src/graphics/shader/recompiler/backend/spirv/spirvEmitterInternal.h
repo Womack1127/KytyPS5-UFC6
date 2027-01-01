@@ -1,3 +1,7 @@
+// Changed in 2026 for KytyPS5-UFC6: https://github.com/Womack1127/KytyPS5-UFC6
+// Changes: Copyright (C) 2026 Womack1127, except where a comment or NOTICE.md names someone else.
+// License: this file's own (GPL-2.0, see LICENSE). This notice has to stay.
+
 #ifndef EMULATOR_INCLUDE_EMULATOR_GRAPHICS_SHADER_RECOMPILER_SPIRVEMITTER_INTERNAL_H_
 #define EMULATOR_INCLUDE_EMULATOR_GRAPHICS_SHADER_RECOMPILER_SPIRVEMITTER_INTERNAL_H_
 
@@ -126,6 +130,7 @@ struct EmitterState {
 
 	const SpirvRequirements                          requirements;
 	bool                                             relaxed_float           = false;
+	bool                                             amd_host                = false; // See EmitOptions.
 	uint32_t                                         lane_count              = 1;
 	uint32_t                                         lane_half               = 0;
 	// lane_count == 2: values equal in both wave halves, emitted once in half 0.
@@ -367,6 +372,7 @@ struct ValueEmitContext {
 	uint32_t              HalfArg(const IR::Inst& inst, size_t index, uint32_t half);
 	uint32_t              Ballot(IR::Value predicate);
 	uint32_t              FirstLane(uint32_t ballot);
+	uint32_t              FirstActiveLane(uint32_t ballot); // Undefined when none is active.
 	uint32_t              Shuffle(const IR::Inst& inst, size_t index, uint32_t lane);
 	uint32_t              Result(const IR::Inst& inst);
 	uint32_t              Define(const IR::Inst& inst, uint32_t value);

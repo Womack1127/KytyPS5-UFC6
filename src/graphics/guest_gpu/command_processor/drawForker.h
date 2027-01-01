@@ -1,7 +1,12 @@
+// KytyPS5-UFC6: https://github.com/Womack1127/KytyPS5-UFC6
+// Copyright (C) 2026 Womack1127. License: GPL-2.0, see LICENSE. This notice has to stay.
+
 #ifndef GRAPHICS_GUEST_GPU_COMMAND_PROCESSOR_DRAW_FORKER_H
 #define GRAPHICS_GUEST_GPU_COMMAND_PROCESSOR_DRAW_FORKER_H
 
 #include "common/common.h"
+#include "graphics/guest_gpu/command_processor/forkRuns.h"
+#include "graphics/guest_gpu/command_processor/forkWorkerGate.h"
 #include "graphics/host_gpu/renderer/forkJoin.h"
 #include "graphics/host_gpu/renderer/pipeline/drawSpeculation.h"
 
@@ -58,37 +63,72 @@ public:
 	[[nodiscard]] uint32_t JoinWindow(CommandProcessor& processor, std::span<const uint32_t> commands,
 	                                  uint32_t offset, uint32_t& lane_end);
 	[[nodiscard]] bool WindowOpen() const noexcept { return m_window.open; }
-	// Runs the GPU thread's pending commands while it waits for the worker (a guest memory fault on
-	// the worker needs them); returns whether any ran.
-	void SetPump(std::function<bool()> pump) { m_pump = std::move(pump); }
+	// Whether commands of other threads wait for the GPU thread. At a join it then gives up a worker
+	// that waits (often for one of them) and gets to them between the next two packets.
+	void SetCommandsPending(std::function<bool()> pending) { m_commands_pending = std::move(pending); }
 	// GPU thread, around the lane's packets it runs itself.
 	void BeginLaneTail(CommandProcessor& processor);
 	void EndLaneTail(CommandProcessor& processor);
 
+	// The log's "fork-runs:" line (see ForkRuns): counters of the GPU thread's own, on by default, off with
+	// KYTY_FORK_RUNS=0. CountDraw stands behind each draw of a run. The other calls stand only where a packet can end
+	// a run: in the handler table (EndsRun, pm4Dispatch.cpp), so that packets which never do cost nothing.
+	void CountDraw() noexcept {
+		if (m_count_runs) {
+			m_runs.Draw();
+		}
+	}
+	// In front of a packet that ends a run, or can, and of a draw of a kind that runs are not made of.
+	void Meets(const uint32_t* packet, uint32_t remaining) noexcept {
+		if (m_runs.Open()) {
+			m_runs.Next(packet, remaining);
+		}
+	}
+	void MeetsOtherDraw(const uint32_t* packet, uint32_t remaining) noexcept {
+		Meets(packet, remaining);
+		if (const auto opcode = (packet[0] >> 8u) & 0xffu; m_count_runs && !ForkRuns::RunDraw(opcode)) {
+			m_runs.OtherDraw(opcode);
+		}
+	}
+	void BufferEnds(bool nested) noexcept {
+		if (m_runs.Open()) {
+			m_runs.BufferEnds(nested);
+		}
+	}
+	[[nodiscard]] bool RunOpen() const noexcept { return m_runs.Done() != 0; }
+	void Tick();
+
 private:
-	enum class Kind : uint8_t { End, Skip, Register, RegisterIndirect, State, Draw };
-	struct Packet {
-		Kind     kind = Kind::End;
-		uint32_t dw   = 0;
-	};
-	[[nodiscard]] static Packet Classify(const uint32_t* packet, uint32_t remaining) noexcept;
-	struct Run {
-		uint32_t end   = 0; // Offset of the first packet that is not part of the run.
-		uint32_t draws = 0;
-	};
-	[[nodiscard]] static Run Scan(std::span<const uint32_t> commands, uint32_t offset) noexcept;
+	using Kind   = ForkRuns::Kind;
+	using Packet = ForkRuns::Packet;
+	using Run    = ForkRuns::Run;
+	[[nodiscard]] static Packet Classify(const uint32_t* packet, uint32_t remaining) noexcept {
+		return ForkRuns::Classify(packet, remaining);
+	}
+	[[nodiscard]] static Run Scan(std::span<const uint32_t> commands, uint32_t offset) noexcept {
+		return ForkRuns::Scan(commands, offset);
+	}
 	[[nodiscard]] static bool Concurrent();
 	[[nodiscard]] std::array<uint64_t, 5> Stamps() const;
-	// `pump`: only between packets (the join). Inside a draw the GPU thread must not run its commands.
 	struct Worker;
-	void WaitWorker(Worker& worker, bool pump = true);
-	void WaitWorkers(bool pump = true);
+	// Until no worker of the open fork touches shared state (see ForkWorkerGate). True: all of them
+	// finished; false: the fork is dropped.
+	[[nodiscard]] bool WaitWorkers(ForkWorkerGate::Wait mode);
+	// GPU thread, between two draws: whether every worker can take a job again (one that was left
+	// waiting comes back here).
+	[[nodiscard]] bool ReclaimWorkers();
+	void GiveUp(const Worker& worker); // A lost one: no more forks, and a report.
+	void DropFork(); // The workers' draws do not stand: the GPU thread does them itself.
 	void Quiesce(const char* why);
 	static void QuiesceThunk(const char* why);
 	// After the worker is done and its draws stand: takes its commands and registers.
 	[[nodiscard]] uint32_t Finish(CommandProcessor& processor, uint32_t run_end, uint32_t& lane_end);
-	void Discard(Worker& worker); // GPU thread: drops what a worker did.
+	void Discard(Worker& worker, bool dropped); // GPU thread: drops what a worker did. `dropped`: with its whole fork.
 	void NoteStop(const char* reason);
+	// KYTY_GT_WHERE, for the "gt-fork2: " line: a hand-over ends; a worker's times (`joined`: see ForkGains::Worked).
+	void CountDrop();
+	void CountKept(const char* reason);
+	void CountTimes(const Worker& worker, uint64_t joined);
 	void NoteSkip(const char* reason);
 	void Work(Worker& worker);
 	void RunJob(Worker& worker);
@@ -110,6 +150,7 @@ private:
 		uint32_t                  end   = 0;
 		uint64_t                  cx_writes = 0;
 		uint32_t                  skip_draws = 0; // The GPU thread's draws: only their registers are walked.
+		bool                      timed      = false; // KYTY_GT_WHERE: the worker notes its times.
 	};
 	// The open window (KYTY_FORK_DRAWS=3): GPU thread only.
 	struct Window {
@@ -120,10 +161,15 @@ private:
 		uint32_t                split    = 0;
 		uint32_t                run_end  = 0;
 		std::array<uint64_t, 5> stamps {};
+		// For the "gt-fork2: " line (only with KYTY_GT_WHERE, m_gains):
+		uint32_t given   = 0; // The workers' draws,
+		uint32_t draws   = 0; // and those of the whole stretch.
+		uint32_t from    = 0; // The run's draws (ForkRuns::Done) when it was handed over,
+		uint32_t noticed = 0; // and when it was thrown away (0: not before the join).
+		bool     early   = false; // A worker stopped in front of its part.
 	};
 	Window                m_window;
-	std::function<bool()> m_pump;
-	enum State : uint32_t { Idle, Posted, Done, Quit };
+	std::function<bool()> m_commands_pending;
 	// A worker with its lane. With two, the first does the part of a run before the second's.
 	struct Worker {
 		uint32_t                          index = 0;
@@ -138,23 +184,28 @@ private:
 		uint32_t    draws_done    = 0;
 		uint64_t    capture_begin = 0;
 		uint64_t    capture_end   = 0;
+		uint64_t    noted_begin   = 0; // The same two in the lane's notes (LastWork).
+		uint64_t    noted_end     = 0;
 		const char* stop_reason   = nullptr;
 		uint64_t    lane_cx_writes = 1; // The lane's context-write clock (see BeginLaneTail).
-		std::atomic<uint32_t> state {Idle};
+		ForkWorkerGate        gate;
+		ForkWorkerGate::Outcome outcome = ForkWorkerGate::Outcome::Revoked; // Of the last wait; GPU thread.
+		bool                  away = false; // Left or lost: the worker still uses its lane. GPU thread.
 		std::thread           thread;
+		ForkGains::Times      times; // Of the last job, with KYTY_GT_WHERE. As the result above.
 	};
 	std::array<Worker, ForkLanes>     m_workers;
 	uint32_t                          m_count     = 1; // Workers in use.
 	uint32_t                          m_posted    = 0; // Workers the open fork posted a job to.
 	uint32_t                          m_tail_lane = 0; // The lane the GPU thread finishes a run on.
 	std::atomic<uint64_t>             m_fed {0}; // Worker draws that took a fed speculation.
-	uint64_t                          m_pumped = 0; // Waits at a join in which the GPU thread ran commands.
+	uint64_t                          m_left    = 0; // Workers left waiting, since the start.
+	uint64_t                          m_revoked = 0; // Jobs taken back before their worker started.
+	bool                              m_off     = false; // After a lost worker: no more forks.
 	uint32_t    m_joined      = 0; // Worker draws the last join kept, until TakeJoinedDraws.
 	uint64_t    m_saved_cx_writes = 0;
 	uint64_t    m_guard_hits      = 0;
 	std::chrono::steady_clock::time_point m_wait_start {};
-
-	std::atomic<bool>     m_quit {false};
 
 	struct Stats {
 		uint64_t forks2 = 0, worker2_draws = 0, discards2 = 0; // Forks with two workers, the second's draws and drops.
@@ -166,6 +217,14 @@ private:
 		std::chrono::steady_clock::time_point window = std::chrono::steady_clock::now();
 	};
 	Stats m_stats;
+
+	// "fork-runs:". GPU thread only; behind m_stats, so no line of it is one a worker writes.
+	const bool m_tail_fix; // KYTY_FORK_TAIL_FIX (on; 0: off), see EndLaneTail.
+	const bool m_count_runs;
+	uint64_t   m_tick_frame = 0; // g_game_frames at the last Tick,
+	uint64_t   m_runs_frame = 0; // and at the start of the interval.
+	ForkRuns   m_runs;
+	ForkGains* m_gains = nullptr; // With KYTY_GT_WHERE, from the first frame's end on.
 };
 
 } // namespace Libs::Graphics

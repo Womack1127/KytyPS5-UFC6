@@ -1,4 +1,6 @@
 @echo off
+rem KytyPS5-UFC6: https://github.com/Womack1127/KytyPS5-UFC6
+rem Copyright (C) 2026 Womack1127. License: GPL-2.0, see LICENSE. This notice has to stay.
 rem Our own build of the new engine, Pro mode and DLSS off, 720p patch file copied from PORTHEON.
 rem It uses its own COPY of the save in run\_SaveData: progress made here does not go back to PORTHEON.
 cd /d "%~dp0"

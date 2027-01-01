@@ -1,3 +1,7 @@
+// Changed in 2026 for KytyPS5-UFC6: https://github.com/Womack1127/KytyPS5-UFC6
+// Changes: Copyright (C) 2026 Womack1127, except where a comment or NOTICE.md names someone else.
+// License: this file's own (GPL-2.0, see LICENSE). This notice has to stay.
+
 #include "graphics/host_gpu/renderer/sync.h"
 
 #include "common/assert.h"
@@ -8,6 +12,7 @@
 #include "graphics/host_gpu/graphicContext.h"
 #include "graphics/host_gpu/renderer/cache/bufferCache.h"
 #include "graphics/host_gpu/renderer/drainStats.h"
+#include "graphics/host_gpu/renderer/gtWhere.h"
 #include "graphics/host_gpu/renderer/render.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
 #include "graphics/presentation/videoOut.h"
@@ -79,7 +84,7 @@ static void RecordEndOfPipeWrite(uint64_t submit_id, CommandBuffer& buffer, uint
                                  EndOfPipeWriteAction action, int interrupt_event_id = 0,
                                  uint32_t context_id = 0) {
 	EXIT_IF(destination == 0);
-	(void)buffer.Handle();
+	buffer.FlushChain();
 
 	const auto width      = static_cast<uint32_t>(size);
 	const auto value_low  = static_cast<uint32_t>(value);
@@ -103,7 +108,7 @@ void WriteAtEndOfPipe32(uint64_t submit_id, CommandBuffer& buffer, uint32_t* dst
 void WriteAtEndOfPipeGds32(uint64_t submit_id, CommandBuffer& buffer, uint32_t* dst_gpu_addr,
                            uint32_t dw_offset, uint32_t dw_num) {
 	EXIT_IF(dst_gpu_addr == nullptr);
-	(void)buffer.Handle();
+	buffer.FlushChain();
 	buffer.SetDebugInfo(static_cast<uint32_t>(CommandBufferDebugOp::EopWrite), submit_id,
 	                    dw_offset, dw_num, 0, 0, reinterpret_cast<uint64_t>(dst_gpu_addr));
 }
@@ -178,7 +183,10 @@ uint64_t PrepareVideoOutFlip(CommandBuffer& buffer, int handle, int index, int f
 		// timeline that is idle time of Thread_Gpu, not command-processor work (a vblank-capped
 		// frame otherwise looked fully CP-busy).
 		const uint64_t idle_begin = DrainStats::TimelineActive() ? DrainStats::TimelineNow() : 0;
-		video_out.WaitForSubmitSlot(handle);
+		{
+			const GtWhere::Scope place(GtWhere::Cap); // The screen is the limit.
+			video_out.WaitForSubmitSlot(handle);
+		}
 		if (idle_begin != 0) {
 			std::printf("tl idle %" PRIu64 " %" PRIu64 "\n", idle_begin, DrainStats::TimelineNow());
 		}
@@ -191,7 +199,7 @@ void WriteAtEndOfPipeWithInterruptWriteBackFlip32(uint64_t submit_id, CommandBuf
                                                   int64_t flip_arg, uint64_t request_id,
                                                   int event_id) {
 	EXIT_IF(dst_gpu_addr == nullptr);
-	(void)buffer.Handle();
+	buffer.FlushChain();
 	buffer.SetDebugInfo(static_cast<uint32_t>(CommandBufferDebugOp::EopWriteBackFlip), submit_id,
 	                    static_cast<uint32_t>(handle), static_cast<uint32_t>(index),
 	                    static_cast<uint32_t>(flip_mode), value, static_cast<uint64_t>(flip_arg));
@@ -209,7 +217,7 @@ void WriteAtEndOfPipeWithFlip32(uint64_t submit_id, CommandBuffer& buffer, uint3
                                 uint32_t value, int handle, int index, int flip_mode,
                                 int64_t flip_arg, uint64_t request_id) {
 	EXIT_IF(dst_gpu_addr == nullptr);
-	(void)buffer.Handle();
+	buffer.FlushChain();
 	buffer.SetDebugInfo(static_cast<uint32_t>(CommandBufferDebugOp::EopFlip), submit_id,
 	                    static_cast<uint32_t>(handle), static_cast<uint32_t>(index),
 	                    static_cast<uint32_t>(flip_mode), value, static_cast<uint64_t>(flip_arg));
@@ -223,7 +231,7 @@ void WriteAtEndOfPipeWithFlip32(uint64_t submit_id, CommandBuffer& buffer, uint3
 
 void WriteAtEndOfPipeOnlyFlip(uint64_t submit_id, CommandBuffer& buffer, int handle, int index,
                               int flip_mode, int64_t flip_arg, uint64_t request_id) {
-	(void)buffer.Handle();
+	buffer.FlushChain();
 	buffer.SetDebugInfo(static_cast<uint32_t>(CommandBufferDebugOp::EopOnlyFlip), submit_id,
 	                    static_cast<uint32_t>(handle), static_cast<uint32_t>(index),
 	                    static_cast<uint32_t>(flip_mode), 0, static_cast<uint64_t>(flip_arg));
@@ -258,7 +266,7 @@ static bool EopInterruptAtCp() {
 }
 
 void TriggerEopEventAtEndOfPipe(CommandBuffer& buffer, int event_id, uint32_t context_id) {
-	(void)buffer.Handle();
+	buffer.FlushChain();
 	auto& renderer  = buffer.GetContext();
 	auto& scheduler = renderer.GetCommandScheduler();
 	EXIT_IF(!scheduler.Active() || &buffer != &scheduler.Current());
@@ -288,6 +296,13 @@ static void InterruptEventTriggerFunc(LibKernel::EventQueue::KernelEqueueEvent* 
 	triggered_event.fflags++;
 	triggered_event.data = reinterpret_cast<intptr_t>(trigger_data);
 	if (event->triggered) {
+		// Repeats coalesce: a trigger with the newest undelivered data bumps its count, or a
+		// guest that waits less often than the GPU interrupts would queue without bound.
+		auto& newest = event->pending_events.empty() ? event->event : event->pending_events.back();
+		if (newest.data == triggered_event.data) {
+			newest.fflags++;
+			return;
+		}
 		event->pending_events.push_back(triggered_event);
 	} else {
 		event->event     = triggered_event;

@@ -1,0 +1,3057 @@
+# KytyPS5-UFC6: https://github.com/Womack1127/KytyPS5-UFC6
+# Copyright (C) 2026 Womack1127. License: GPL-2.0, see LICENSE. This notice has to stay.
+#
+# The launcher in: Русский. How to translate: README.md and GLOSSARY.md in this folder. Check: python3 -I lang.py ru.txt
+# "en:" is the English text and stays as it is. Write the translation behind "to:"; an empty one shows the English text,
+# "to: =" keeps the English on purpose. \n is a new line, \\ is one backslash. Spaces at the ends count: such a text is in quotes.
+# The lines "# at:" (where it appears) and "# note:" are filled in from texts.txt.
+
+language: ru
+name: Русский
+windows: 0x19
+font: 
+
+
+# at: Name of a settings tab
+# note: The screen
+en: Display
+to: Экран
+
+# at: Name of a settings tab
+en: Graphics
+to: Графика
+
+# at: Name of a settings tab
+en: Audio
+to: Звук
+
+# at: Name of a settings tab
+# at: Frame of the window (sidebar, top, bottom line)
+# note: Buttons and keys of the player, not "to control"
+en: Controls
+to: Управление
+
+# at: Name of a settings tab
+# note: The game itself, not a match
+en: Game
+to: Игра
+
+# at: Name of a settings tab
+en: Advanced
+to: Дополнительно
+
+# at: Settings > Display, name of a setting
+en: Display mode
+to: Режим экрана
+
+# at: Settings > Display > Display mode, help text
+en: Borderless fullscreen matches your desktop; windowed uses the size below.
+to: Полный экран: окно без рамки по размеру рабочего стола. В окне: размер задается ниже.
+
+# at: Settings > Display > Display mode, a choice (button; 2 share the row)
+en: Fullscreen
+to: Полный экран
+
+# at: Settings > Display > Display mode, a choice (button; 2 share the row)
+en: Windowed
+to: В окне
+
+# at: Settings > Display, name of a setting
+en: Window size
+to: Размер окна
+
+# at: Settings > Display > Window size, help text
+en: Window dimensions when running in Windowed mode.
+to: Размер окна игры, когда выбран режим «В окне».
+
+# at: Settings > Display, name of a setting
+en: Output resolution
+to: Разрешение вывода
+
+# at: Settings > Display > Output resolution, help text
+en: Picture and menu size; pick your monitor's. 720p, 900p, 4K untested.
+to: Размер картинки и меню; выберите как у монитора. 720p, 900p и 4K не проверены.
+
+# at: Settings > Display > Output resolution, badge
+# at: Settings > Advanced > Shader precompile, badge
+# note: Badge beside the name of a setting: how much this setting changes the FPS (its weight), up or down. NOT "the game runs fast".
+# note: Medium = it matters somewhat. Say it like "Effect on FPS: medium"
+en: Performance: Medium
+to: Влияние на FPS: среднее
+
+# at: Settings > Display, name of a setting
+en: Render resolution
+to: Разрешение рендеринга
+
+# at: Settings > Display > Render resolution, help text
+en: 3D detail; menus stay sharp. Lower is faster.
+to: Детализация 3D; меню остается четким. Чем ниже, тем быстрее.
+
+# at: Settings > Display > Render resolution, badge
+# at: Settings > Graphics > Upscaling / PS5 Pro mode, badge
+# at: Settings > Graphics > Upscaler quality, badge
+# at: Settings > Graphics > Multi-thread rendering, badge
+# note: Badge beside the name of a setting: how much this setting changes the FPS (its weight), up or down. NOT "the game runs fast".
+# note: High = it changes the FPS a lot, so it is one of the first to try. Say it like "Effect on FPS: high"
+en: Performance: High
+to: Влияние на FPS: высокое
+
+# at: Settings > Display, name of a setting
+en: Frame-rate cap
+to: Ограничение FPS
+
+# at: Settings > Display > Frame-rate cap, help text
+en: 60 FPS keeps frame pacing even. If your PC cannot hold 60, a cap it can hold feels smoother.
+to: 60 FPS: кадры идут ровно. Если ПК не держит 60, выберите ограничение, которое он держит: будет плавнее.
+
+# at: Settings > Display > Frame-rate cap, a choice (button; 5 share the row)
+# at: Settings > Graphics > Upscaling / PS5 Pro mode, a choice (button; 3 share the row)
+# at: Settings > Graphics > Frame generation, a choice (button; 3 share the row)
+# at: Settings > Graphics > Crowd, a choice (button; 3 share the row)
+# note: A switch is off, or nothing of this list. Stands beside the switch and in rows of choices: one word, up to about 11 letters
+en: Off
+to: Выкл.
+
+# at: Settings > Display, name of a setting
+en: VSync / Present mode
+to: VSync / режим вывода кадров
+
+# at: Settings > Display > VSync / Present mode, help text
+en: Mailbox: low lag, no tearing. Fifo: strict VSync. Immediate: can tear.
+to: Mailbox: малая задержка, без разрывов. Fifo: строгий VSync. Immediate: возможны разрывы.
+
+# at: Settings > Display, name of a setting
+en: HDR10 output
+to: Вывод HDR10
+
+# at: Settings > Display > HDR10 output, help text
+en: Enable HDR10 presentation when supported by your display and Windows.
+to: Включает вывод в HDR10, если его поддерживают экран и Windows.
+
+# at: Settings > Display, name of a setting
+en: GPU adapter
+to: Видеокарта (GPU)
+
+# at: Settings > Display > GPU adapter, help text
+en: Vulkan physical device index (--gpu). Auto lets Kyty choose the default adapter.
+to: Номер видеокарты в Vulkan (--gpu). «Авто»: видеокарту по умолчанию выбирает Kyty.
+
+# at: Settings > Graphics, name of a setting
+en: Upscaling / PS5 Pro mode
+to: Масштабирование / режим PS5 Pro
+
+# at: Settings > Graphics > Upscaling / PS5 Pro mode, help text
+en: Upscaler: DLSS for NVIDIA RTX, FSR for any card.
+to: Масштабирование: DLSS для NVIDIA RTX, FSR для любой видеокарты.
+
+# at: Settings > Graphics, name of a setting
+en: Upscaler quality
+to: Качество масштабирования
+
+# at: Settings > Graphics > Upscaler quality, help text
+en: Size drawn inside (DLAA = full size). FSR up to 1080p: use Quality or DLAA.
+to: Внутренний размер картинки (DLAA = полный). Для FSR до 1080p выбирайте «Качество» или DLAA.
+
+# at: Settings > Graphics > Upscaler quality, a choice (button; 5 share the row)
+# note: Upscaler quality: the best picture of the four
+en: Quality
+to: Качество
+
+# at: Settings > Graphics > Upscaler quality, a choice (button; 5 share the row)
+en: Balanced
+to: Баланс
+
+# at: Settings > Graphics > Upscaler quality, a choice (button; 5 share the row)
+en: Performance
+to: Производительность
+
+# at: Settings > Graphics > Upscaler quality, a choice (button; 5 share the row)
+# note: Short for ultra performance: the fastest, the worst picture
+en: Ultra Perf.
+to: Ультрапроизв.
+
+# at: Settings > Graphics, name of a setting
+en: FSR version
+to: Версия FSR
+
+# at: Settings > Graphics > FSR version, help text
+en: Auto picks the newest for your card. If FSR is slow, try FSR 3.
+to: «Авто» берет самую новую для вашей видеокарты. Если FSR работает медленно, попробуйте FSR 3.
+
+# at: Settings > Graphics > FSR version, a choice (button; 2 share the row)
+# note: The launcher or the driver decides
+en: Auto
+to: Авто
+
+# at: Settings > Graphics, name of a setting
+en: Frame generation
+to: Генерация кадров
+
+# at: Settings > Graphics > Frame generation, help text
+en: Doubles shown frames (60 to 120). Needs PS5 Pro mode and a 120 Hz+ screen.
+to: Удваивает кадры на экране (с 60 до 120). Нужны режим PS5 Pro и экран от 120 Гц.
+
+# at: Settings > Graphics > Frame generation, badge
+# note: Badge beside the name of a setting: how much this setting changes how smooth the picture looks. High = a lot. Say it like "Effect on smoothness: high"
+en: Smoothness: High
+to: Влияние на плавность: высокое
+
+# at: Settings > Graphics, name of a setting
+en: Low latency
+to: Низкая задержка
+
+# at: Settings > Graphics > Low latency, help text
+en: Less controller lag: the game runs at most 2 frames ahead, plus AMD Anti-Lag where the driver has it (new, please tell us how it feels). May cost a little FPS. NVIDIA Reflex is left out for now: with it the game closed while starting on a tester's PC.
+to: Меньше задержка ввода: игра готовит не больше 2 кадров вперед, плюс AMD Anti-Lag, если он есть в драйвере (это новинка: расскажите нам, пожалуйста, как ощущается). FPS может немного снизиться. NVIDIA Reflex пока не используется: с ним игра закрывалась при запуске на ПК одного из тестеров.
+
+# at: Settings > Graphics, name of a setting
+en: Faster screen copy
+to: Быстрое копирование на экран
+
+# at: Settings > Graphics > Faster screen copy, help text
+en: Each frame reaches the screen about 2.5 ms sooner (less controller lag). In our tests it cost 0 to 0.5 FPS. On AMD it may also lift a 30 FPS lock (untested). Does nothing with frame generation on.
+to: Каждый кадр попадает на экран примерно на 2,5 мс раньше (меньше задержка ввода). В наших тестах терялось от 0 до 0,5 FPS. На AMD может заодно снять ограничение в 30 FPS (не проверено). При включенной генерации кадров ничего не дает.
+
+# at: Settings > Graphics, name of a setting
+en: Multi-thread rendering
+to: Многопоточный рендеринг
+
+# at: Settings > Graphics > Multi-thread rendering, help text
+en: Two extra CPU threads prepare part of each frame's draws, so the GPU thread does less: more FPS and steadier frames in fights. Turn it off if the game crashes. Needs 6 or more CPU cores (8 or more threads); untested on AMD graphics cards.
+to: Два дополнительных потока CPU готовят часть отрисовки каждого кадра и разгружают поток GPU: в боях больше FPS и кадры идут ровнее. Выключите, если игра вылетает. Нужно от 6 ядер CPU (от 8 потоков); на видеокартах AMD не проверено.
+
+# at: Settings > Controls, name of a setting
+en: Faster controller reading
+to: Быстрый опрос геймпада
+
+# at: Settings > Controls > Faster controller reading, help text
+en: The game reads the controller every 2 ms instead of every 8 ms, so a press reaches the game about 3 ms sooner on average (up to 6 ms). Not yet checked by hand for combo and repeat timing. Made for game version 01.006; on other versions it is used when its code is found there.
+to: Игра опрашивает геймпад каждые 2 мс, а не каждые 8 мс, поэтому нажатие доходит до игры в среднем примерно на 3 мс раньше (максимум на 6 мс). Как это влияет на тайминг комбо и повторных нажатий, вручную еще не проверено. Сделано для версии игры 01.006; в других версиях работает, если там найден нужный код.
+
+# at: Settings > Graphics, name of a setting
+en: Shadow quality
+to: Качество теней
+
+# at: Settings > Graphics > Shadow quality, help text
+en: Quarter renders shadow maps at 1/4 resolution, whatever shadow level the game uses, for higher FPS.
+to: «1/4»: карты теней рисуются в 1/4 разрешения при любом качестве теней в самой игре, FPS выше.
+
+# at: Settings > Graphics > Shadow quality, a choice (button; 2 share the row)
+# note: Shadow quality: all of it
+en: Full
+to: Полное
+
+# at: Settings > Graphics > Shadow quality, a choice (button; 2 share the row)
+# note: Shadow quality: a quarter of it
+en: Quarter
+to: 1/4
+
+# at: Settings > Graphics, name of a setting
+en: Crowd
+to: Зрители
+
+# at: Settings > Graphics > Crowd, help text
+en: Off saves the most FPS. Reduced: same people, a small saving.
+to: «Выкл.» дает самый большой прирост FPS. «Упрощенные»: люди те же, прирост небольшой.
+
+# at: Settings > Graphics > Crowd, badge
+# note: Badge beside the name of a setting: how much this setting changes the FPS (its weight), up or down. NOT "the game runs fast".
+# note: Very High = it changes the FPS most of all (the crowd costs the most). Say it like "Effect on FPS: very high"
+en: Performance: Very High
+to: Влияние на FPS: очень высокое
+
+# at: Settings > Graphics > Crowd, a choice (button; 3 share the row)
+# at: Settings, a row
+# at: OnOffW
+# at: Settings > Advanced, the row about reports (test versions)
+# note: A switch is on. Stands beside the switch and in rows of choices: one word, up to about 11 letters
+en: On
+to: Вкл.
+
+# at: Settings > Graphics > Crowd, a choice (button; 3 share the row)
+# note: Crowd: fewer details, the same people
+en: Reduced
+to: Упрощенные
+
+# at: Settings > Graphics, name of a setting
+en: Depth of field
+to: Глубина резкости
+
+# at: Settings > Graphics > Depth of field, help text
+en: Background blur during fights, walkouts, and replays.
+to: Размытие фона в боях, при выходе бойцов и в повторах.
+
+# at: Settings > Graphics > Depth of field, badge
+# at: Settings > Graphics > Motion blur, badge
+# at: Settings > Graphics > FXAA (post), badge
+# note: Badge beside the name of a setting: how much this setting changes the FPS (its weight), up or down. NOT "the game runs fast".
+# note: Low = it hardly matters for the FPS. Say it like "Effect on FPS: low"
+en: Performance: Low
+to: Влияние на FPS: низкое
+
+# at: Settings > Graphics, name of a setting
+en: Motion blur
+to: Размытие в движении
+
+# at: Settings > Graphics > Motion blur, help text
+en: Per-object and camera motion blur during fast strikes.
+to: Размытие объектов и камеры при быстрых ударах.
+
+# at: Settings > Graphics, name of a setting
+en: Film grain
+to: Зернистость пленки
+
+# at: Settings > Graphics > Film grain, help text
+en: Broadcast film grain noise overlay.
+to: Шум пленки поверх картинки, как в телетрансляции.
+
+# at: Settings > Graphics, name of a setting
+# note: A setting of the picture: film-like colours
+en: Filmic pass
+to: Кинематографические цвета
+
+# at: Settings > Graphics > Filmic pass, help text
+en: Cinematic tone-mapping post-process pass.
+to: Постобработка: тональная коррекция (tone mapping), как в кино.
+
+# at: Settings > Graphics, name of a setting
+en: Vignette
+to: Виньетка
+
+# at: Settings > Graphics > Vignette, help text
+en: Darkened edges around the screen corners.
+to: Затемнение по краям, у углов экрана.
+
+# at: Settings > Graphics, name of a setting
+# note: Dirt on the camera lens, as on TV
+en: Lens dirt
+to: Грязь на объективе
+
+# at: Settings > Graphics > Lens dirt, help text
+en: Broadcast camera lens dirt and bloom smudges.
+to: Грязь и засветы на объективе, как у телекамеры.
+
+# at: Settings > Graphics, name of a setting
+en: FXAA (post)
+to: FXAA (постобработка)
+
+# at: Settings > Graphics > FXAA (post), help text
+en: Emulator-level post-process anti-aliasing on the presented frame.
+to: Сглаживание готового кадра силами эмулятора.
+
+# at: Settings > Graphics, name of a setting
+en: Optimized shaders
+to: Оптимизированные шейдеры
+
+# at: Settings > Graphics > Optimized shaders, help text
+en: Hand-tuned faster rewrites of heavy shadows, anti-aliasing, and cloth shaders.
+to: Переписанные вручную, более быстрые версии тяжелых шейдеров теней, сглаживания и ткани.
+
+# at: Settings > Audio, name of a setting
+en: Master volume
+to: Общая громкость
+
+# at: Settings > Audio > Master volume, help text
+en: Overall volume on the main PC output (0-200%).
+to: Громкость всего звука на основном выходе ПК (0–200%).
+
+# at: Settings > Audio, name of a setting
+en: Game sound
+to: Звук игры
+
+# at: Settings > Audio > Game sound, help text
+en: Main game effects and commentary volume (0-200%).
+to: Громкость основных эффектов игры и комментаторов (0–200%).
+
+# at: Settings > Audio, name of a setting
+en: Music (BGM)
+to: Музыка (BGM)
+
+# at: Settings > Audio > Music (BGM), help text
+en: Menu and walkout music volume on BGM ports (0-200%).
+to: Громкость музыки в меню и при выходе бойцов, порты BGM (0–200%).
+
+# at: Settings > Audio, name of a setting
+en: Controller speaker on PC
+to: Динамик геймпада на ПК
+
+# at: Settings > Audio > Controller speaker on PC, help text
+en: Controller-speaker audio routed to PC speakers when no DualSense handles it (0-200%).
+to: Звук динамика геймпада идет на колонки ПК, если его не воспроизводит DualSense (0–200%).
+
+# at: Settings > Controls, name of a setting
+en: DualSense features
+to: Функции DualSense
+
+# at: Settings > Controls > DualSense features, help text
+en: Enable native DualSense vibration, adaptive triggers, and controller speaker (--dualsense-fix).
+to: Включает родную вибрацию DualSense, адаптивные курки и динамик геймпада (--dualsense-fix).
+
+# at: Settings > Controls, name of a setting
+en: Vibration intensity
+to: Сила вибрации
+
+# at: Settings > Controls > Vibration intensity, help text
+en: DualSense rumble strength (0-100%).
+to: Сила вибрации DualSense (0–100%).
+
+# at: Settings > Controls, name of a setting
+en: Controller speaker volume
+to: Громкость динамика геймпада
+
+# at: Settings > Controls > Controller speaker volume, help text
+en: Built-in DualSense speaker volume (0-100%).
+to: Громкость встроенного динамика DualSense (0–100%).
+
+# at: Settings > Controls, name of a setting
+en: Lightbar color
+to: Цвет световой панели
+
+# at: Settings > Controls > Lightbar color, help text
+en: Override the DualSense lightbar color (--controller-color #RRGGBB).
+to: Заменяет цвет световой панели DualSense (--controller-color #RRGGBB).
+
+# at: Settings > Controls, name of a setting
+en: Two players
+to: Два игрока
+
+# at: Settings > Controls > Two players, help text
+en: The second controller is player 2. To swap: Esc in the game, Swap players. Or: both controllers off, wait 15 seconds, player 1's on first. Connect both first.
+to: На одном ПК: второй геймпад управляет игроком 2. Поменять местами: Esc в игре, «Swap players». Или выключите оба геймпада, подождите 15 секунд и первым включите геймпад игрока 1. Сначала подключите оба.
+
+# at: Settings > Game, name of a setting
+# note: The language the game speaks, not the launcher's
+en: Console language
+to: Язык консоли
+
+# at: Settings > Game > Console language, help text
+en: System language reported to the game (18 = English UK is our tested default).
+to: Язык системы, который видит игра. По умолчанию 18 (английский, UK): с ним мы проверяли.
+
+# at: Settings > Game, name of a setting
+en: Skip intro logos
+to: Пропускать заставки
+
+# at: Settings > Game > Skip intro logos, help text
+en: Shortens startup legal timers and intro movies.
+to: Сокращает показ юридических экранов и роликов при запуске.
+
+# at: Settings > Game, name of a setting
+en: Unlock all fighters and skins
+to: Открыть всех бойцов и скины
+
+# at: Settings > Game > Unlock all fighters and skins, help text
+en: Unlocks all roster fighters and cosmetic skins in-game.
+to: Открывает в игре всех бойцов ростера и косметические скины.
+
+# at: Settings > Game, name of a setting
+en: Trophy notifications
+to: Уведомления о трофеях
+
+# at: Settings > Game > Trophy notifications, help text
+en: Show trophy unlock toast banners and play their sound.
+to: Показывает баннер при получении трофея и воспроизводит его звук.
+
+# at: Settings > Game, name of a setting
+en: Online mode (Parsectagon)
+to: Онлайн-режим (Parsectagon)
+
+# at: Settings > Game > Online mode (Parsectagon), help text
+en: Online lobbies (F10). Turns on Two players, too, for your guest's controller. Off keeps the overlay's menu and hotkeys out of the game.
+to: Онлайн-лобби и меню в игре (F10). Включает и «Два игрока»: это нужно для геймпада гостя. Если выключить, меню и горячих клавиш Parsectagon в игре не будет.
+
+# at: Settings > Advanced, name of a setting
+en: Performance overlay
+to: Оверлей производительности
+
+# at: Settings > Advanced > Performance overlay, help text
+en: Show FPS and frame-time telemetry in a corner of the game (F2).
+to: Показывает FPS и время кадра в углу экрана игры (F2).
+
+# at: Settings > Advanced, name of a setting
+en: Diagnostics log
+to: Журнал диагностики
+
+# at: Settings > Advanced > Diagnostics log, help text
+en: Every 30 seconds, log how often the engine waited for the graphics card, plus nvidia-smi clocks/temps, to _Logs.
+to: Каждые 30 секунд пишет в _Logs статистику ожиданий GPU, а также частоты и температуры из nvidia-smi.
+
+# at: Settings > Advanced, name of a setting
+en: Crash report mode
+to: Режим диагностики вылетов
+
+# at: Settings > Advanced > Crash report mode, help text
+en: If the game crashes, the log names the exact GPU step. Costs about a third of the FPS in fights and turns Multi-thread rendering off for that run: turn it on only to send us a crash log.
+to: Если игра вылетит, в журнале будет назван точный шаг GPU. Отнимает около трети FPS в боях и выключает «Многопоточный рендеринг» на время этого запуска: включайте только для того, чтобы отправить нам журнал вылета.
+
+# at: Settings > Advanced, name of a setting
+en: Extra logs
+to: Подробный журнал
+
+# at: Settings > Advanced > Extra logs, help text
+en: Writes much more to the play log (frame pacing, each step of a frame, stuck GPU work, FSR and frame generation checks). Turn it on to send us a log of slow motion, flashing or stutter.
+to: Пишет в журнал игры намного больше (ровность кадров, каждый этап кадра, зависшие задачи GPU, проверки FSR и генерации кадров). Включите, чтобы отправить нам журнал, если игра замедляется, мерцает или идет рывками.
+
+# at: Settings > Advanced, name of a setting
+en: Async pipelines
+to: Асинхронные пайплайны
+
+# at: Settings > Advanced > Async pipelines, help text
+en: Skip draws whose pipeline is still compiling instead of stalling.
+to: Пропускает отрисовку того, чей пайплайн еще компилируется, вместо того чтобы останавливать игру.
+
+# at: Settings > Advanced, name of a setting
+en: Shader precompile
+to: Предкомпиляция шейдеров
+
+# at: Settings > Advanced > Shader precompile, help text
+en: Replay recorded shaders before drawing to reduce in-fight stutter.
+to: До первого кадра готовит шейдеры, записанные при прошлых запусках, чтобы в бою было меньше рывков.
+
+# at: Settings > Graphics, name of a setting
+en: Upscaler without PS5 Pro mode
+to: Масштабирование без режима PS5 Pro
+
+# at: Settings > Graphics > Upscaler without PS5 Pro mode, help text
+en: Only helps if your graphics card is the limit. No ray-traced shadows. In its one test, the game crashed.
+to: Помогает, только если FPS упирается в видеокарту. Без теней с трассировкой лучей. В тесте игра вылетела.
+
+# at: Settings > Controls, name of a setting
+en: Player 1 plays with
+to: Чем играет игрок 1
+
+# at: Settings > Controls > Player 1 plays with, help text
+en: Keyboard: the first controller is player 2, so one controller is enough.
+to: Клавиатура: первый геймпад управляет игроком 2, так что хватит одного геймпада.
+
+# at: Settings > Controls > Player 1 plays with, a choice (button; 2 share the row)
+# at: Controls page
+en: Controller
+to: Геймпад
+
+# at: Settings > Controls > Player 1 plays with, a choice (button; 2 share the row)
+en: Keyboard
+to: Клавиатура
+
+# at: Demo only
+en: Ready (kyty_emulator.exe)
+to: Готово (kyty_emulator.exe)
+
+# at: Demo only
+# at: Settings > Advanced (badge beside a folder) and Home page (red box)
+en: Ready (eboot.bin found)
+to: Готово (eboot.bin найден)
+
+# at: Demo only
+# at: Settings > Advanced (badge beside a folder) and Home page (red box)
+en: Ready (AMD FSR)
+to: Готово (AMD FSR)
+
+# at: Demo only
+# at: Settings > Advanced (badge beside a folder) and Home page (red box)
+en: Ready
+to: Готово
+
+# at: Demo only
+# at: Settings > Advanced (badge beside a folder) and Home page (red box)
+en: Not needed (PS5 Pro is Off)
+to: Не нужно (PS5 Pro выкл.)
+
+# at: Demo only
+# at: Settings > Advanced (badge beside a folder) and Home page (red box)
+en: Not needed (Optimized shaders is Off)
+to: Не нужно («Оптимизированные шейдеры» выкл.)
+
+# at: Button while NVIDIA files are fetched
+en: Unpacking...
+to: Распаковка...
+
+# at: Button while NVIDIA files are fetched
+# note: %ld = a number, 0 to 100; %% shows one % sign. Button, about 18 letters
+en: Downloading %ld%%
+to: Скачивание: %ld%%
+
+# at: Button while NVIDIA files are fetched
+en: Downloading...
+to: Скачивание...
+
+# at: Home page
+# note: The game is running. About 14 letters
+en: RUNNING
+to: ИГРА ИДЕТ
+
+# at: Home page
+# note: The game is running, but this launcher did not start it
+en: RUNNING (EXTERNAL)
+to: ИГРА ИДЕТ (НЕ ИЗ ЛАУНЧЕРА)
+
+# at: Home page
+en: Game launched from this launcher. Cheats apply automatically.
+to: Игра запущена из этого лаунчера. Читы включаются автоматически.
+
+# at: Home page
+en: Game detected in memory. Cheats are connected and live.
+to: Игра найдена в памяти. Читы подключены и работают.
+
+# at: Home page
+en: Choose your UFC 6 game folder once (the folder with eboot.bin), then press PLAY.
+to: Один раз выберите папку с UFC 6 (ту, где лежит eboot.bin), затем нажмите «ИГРАТЬ».
+
+# at: Home page
+en: Getting NVIDIA's frame generation files. PLAY comes back when it is done.
+to: Скачиваются файлы NVIDIA для генерации кадров. Кнопка «ИГРАТЬ» вернется, когда всё будет готово.
+
+# at: Home page
+en: Getting NVIDIA's DLSS file. PLAY comes back when it is done.
+to: Скачивается файл NVIDIA DLSS. Кнопка «ИГРАТЬ» вернется, когда всё будет готово.
+
+# at: Home page
+en: One download is missing: NVIDIA's DLSS file. Press GET DLSS.
+to: Осталось скачать один файл: NVIDIA DLSS. Нажмите «СКАЧАТЬ DLSS».
+
+# at: Home page
+en: One or more required paths need attention before launching.
+to: Перед запуском проверьте пути: с одной или несколькими нужными папками что-то не так.
+
+# at: Home page
+# note: Orange line beside PLAY in a test version, when the player has not said yes to reports. "PLAY" = the word on the big button
+# note: About 65 letters is best, two short sentences
+en: Reports are off, so the game does not start. PLAY tells you why.
+to: Отчеты отключены, поэтому игра не запускается. «ИГРАТЬ» объяснит почему.
+
+# at: Home page
+en: Ready to launch with tuned engine switches and active patches.
+to: Всё готово к запуску: настройки эмулятора подобраны, патчи включены.
+
+# at: Home page
+# note: Small line in the banner of the Home page after a normal game, a question; the button behind it answers "Yes, switch it off"
+en: Your last game ran with a speed-up that we are still testing. Was the picture wrong?
+to: Последний запуск игры шел с ускорением, которое мы еще проверяем. Картинка была неправильной?
+
+# at: Home page
+# at: After a crash: what to try next
+# note: On the Home page and in the message after a crash, alone or beside the cause; also when the player said that the picture was wrong. So it must fit both: no "crash". The player did not switch the speed-up on himself: no blame. About 170 letters, two lines
+en: Something went wrong in your last game, and a speed-up that we are still testing was on in it. The speed-up is off on this PC now: play again before you change a setting.
+to: В последнем запуске игры что-то пошло не так, а в нем было включено ускорение, которое мы еще проверяем. Теперь на этом ПК оно отключено: сыграйте еще раз, прежде чем менять настройки.
+
+# at: Home page
+# note: Button behind the question "Was the picture wrong?", up to about 22 letters. "it" = the speed-up
+en: Yes, switch it off
+to: Да, отключить
+
+# at: Home page
+# note: Button, up to about 12 letters: takes the click on "Yes, switch it off" back
+en: Undo
+to: Отменить
+
+# at: Home page, big button
+# note: Big button: choose the folder of the game. About 14 letters
+en: CHOOSE GAME
+to: ВЫБРАТЬ ИГРУ
+
+# at: Home page, big button
+# note: Big button: download NVIDIA's DLSS file. About 14 letters
+en: GET DLSS
+to: СКАЧАТЬ DLSS
+
+# at: Home page
+# at: Home page, big button
+# note: The biggest button: starts the game. About 14 letters
+en: PLAY
+to: ИГРАТЬ
+
+# at: Home page
+en: DLSS needs NVIDIA's file (about 60 MB). Download it, or turn Upscaling off.
+to: Для DLSS нужен файл NVIDIA (около 60 МБ). Скачайте его или выключите «Масштабирование».
+
+# at: Home page
+en: PS5 Pro + DLSS needs NVIDIA's DLSS file (about 60 MB). Download it, or turn off PS5 Pro.
+to: Для PS5 Pro + DLSS нужен файл NVIDIA DLSS (около 60 МБ). Скачайте его или выключите PS5 Pro.
+
+# at: Home page
+# at: Home page, button
+# note: Button
+en: Choose folder
+to: Выбрать папку
+
+# at: Home page
+# note: Button
+en: Download
+to: Скачать
+
+# at: Home page
+# note: Button
+en: Fix paths
+to: Исправить пути
+
+# at: Home page
+en: It should work as well as 01.006, and we are still testing that. If something is missing or it crashes, please click Report a problem.
+to: Она должна работать не хуже 01.006, но мы это еще проверяем. Если чего-то не хватает или игра вылетает, нажмите, пожалуйста, «Сообщить о проблеме».
+
+# at: Home page
+# note: %.6s = a version number like 01.004
+en: Your game is version %.6s
+to: Версия вашей игры: %.6s
+
+# at: Home page
+en: The game should start without sce_sys\\param.json, too. If it crashes, copy the whole sce_sys folder from your game dump next to eboot.bin.
+to: Игра должна запуститься и без sce_sys\\param.json. Если она вылетает, скопируйте всю папку sce_sys из вашего дампа игры туда, где лежит eboot.bin.
+
+# at: Home page
+en: The file sce_sys\\param.json is missing, and eboot.bin is not from a UFC 6 version we know. The game may crash at the start. Please check that this is your UFC 6 folder.
+to: Нет файла sce_sys\\param.json, а eboot.bin не от известной нам версии UFC 6. Игра может вылететь при запуске. Проверьте, пожалуйста, что это папка с UFC 6.
+
+# at: Home page
+en: One game file is missing
+to: Не хватает одного файла игры
+
+# at: Home page
+en: This may not be UFC 6
+to: Возможно, это не UFC 6
+
+# at: Home page
+# note: 0x%08lX = the error code, leave these characters exactly as they are
+en: Your last game crashed (code 0x%08lX). Please report it: on GitHub, or on the Dynasty Team Discord server.
+to: В прошлый раз игра вылетела (код 0x%08lX). Сообщите нам, пожалуйста: на GitHub или на сервере Dynasty Team в Discord.
+
+# at: Home page
+# at: Home page, button
+# at: Frame of the window (sidebar, top, bottom line), button
+# at: Message box: Report a problem
+en: Report a problem
+to: Сообщить о проблеме
+
+# at: Home page
+en: Why your last game closed
+to: Почему игра закрылась в прошлый раз
+
+# at: Home page
+# note: Title in capitals
+en: LAST SESSION
+to: ПОСЛЕДНИЙ СЕАНС
+
+# at: Home page
+en: No sessions yet
+to: Сеансов пока не было
+
+# at: Home page
+en: Logs save to _Logs\\<time>_play.log
+to: Журналы: _Logs\\<время>_play.log
+
+# at: Home page, button
+# note: Button, about 15 letters
+en: Open log
+to: Журнал
+
+# at: Home page, button
+# note: Button, about 15 letters
+en: Logs folder
+to: Папка
+
+# at: Home page, button
+# at: Settings page
+# at: Settings page, button
+# note: Button
+en: Open logs folder
+to: Открыть папку журналов
+
+# at: Home page
+# note: Title in capitals
+en: GRAPHICS PROFILE
+to: ПРОФИЛЬ ГРАФИКИ
+
+# at: Home page
+# note: %s = the name of the preset (Low, Medium, High, Ultra, Custom), translated
+en: %s Preset
+to: Пресет: %s
+
+# at: Home page
+# note: 1st %s = the value of Shadow quality (Full, Quarter), 2nd %s = the value of Crowd (On, Off, Reduced), both translated. Two short lines fit
+en: Shadows: %s  ·  Crowd: %s
+to: Качество теней: %s  ·  Зрители: %s
+
+# at: Home page, button
+# note: Button
+en: Graphics settings
+to: Настройки графики
+
+# at: Home page
+# note: Title in capitals
+en: CHEATS
+to: ЧИТЫ
+
+# at: Home page
+# note: cheats: the 1st number is on, the 2nd is how many there are
+en: %d of %d active
+to: Включено: %d из %d
+
+# at: Home page
+# note: %d = how many cheats are switched on and wait for the game. About 26 letters
+en: %d armed for launch
+to: Включатся с игрой: %d
+
+# at: Home page
+# note: %.6s = a version number like 01.006. About 34 letters
+en: Connected to UFC 6 (%.6s)
+to: Подключено к UFC 6 (%.6s)
+
+# at: Home page
+en: Connected to UFC 6
+to: Подключено к UFC 6
+
+# at: Home page
+# note: The launcher may not reach into the running game; started as administrator it may. "Attach" = connect to the game
+en: Run as administrator to attach
+to: Нужен запуск от администратора
+
+# at: Home page
+en: Waiting for game process
+to: Ожидание запуска игры
+
+# at: Home page, button
+# note: Button
+en: Manage cheats
+to: Настроить читы
+
+# at: Home page
+en: Online mode is on: press F10 in game for lobbies. Overlay by thyaguster.
+to: Онлайн-режим включен: нажмите в игре F10, чтобы открыть лобби. Автор оверлея: thyaguster.
+
+# at: Home page
+en: Casual, Ranked and Championship lobbies. Turn on Online mode in Settings > Game. Overlay by thyaguster.
+to: Обычные, рейтинговые и чемпионские лобби. Включите «Онлайн-режим» в разделе Настройки > Игра. Автор оверлея: thyaguster.
+
+# at: Home page
+# note: Button
+en: Credits & source
+to: Авторы и исходный код
+
+# at: Home page
+# note: Button
+en: Online lobby
+to: Онлайн-лобби
+
+# at: Home page
+en: Parsectagon Online
+to: =
+
+# at: Home page
+en: Quick Settings
+to: Быстрые настройки
+
+# at: Settings, a row
+en: Active only in Windowed mode.
+to: Действует только в режиме «В окне».
+
+# at: Settings, a row
+en: Set by Upscaler quality.
+to: Задается настройкой «Качество масштабирования».
+
+# at: Settings, a row
+en: Set by Upscaler quality (PS5 Pro).
+to: Задается настройкой «Качество масштабирования» (PS5 Pro).
+
+# at: Settings, a row
+en: Choose DLSS or FSR above first.
+to: Сначала выберите выше DLSS или FSR.
+
+# at: Settings, a row
+en: Turn on PS5 Pro above to choose upscaler quality.
+to: Чтобы выбрать качество масштабирования, включите выше PS5 Pro.
+
+# at: Settings, a row
+en: Only for FSR.
+to: Только для FSR.
+
+# at: Settings, a row
+en: Only for PS5 Pro + FSR.
+to: Только для PS5 Pro + FSR.
+
+# at: Settings, a row
+en: Turn on PS5 Pro above to use frame generation.
+to: Чтобы включить генерацию кадров, включите выше PS5 Pro.
+
+# at: Settings, a row
+en: NVIDIA frame generation already uses Reflex.
+to: Генерация кадров NVIDIA уже использует Reflex.
+
+# at: Settings, a row
+en: Only for two players. Turn on Two players above first.
+to: Только для двух игроков. Сначала включите «Два игрока» выше.
+
+# at: Settings, a row
+en: Your last start kept PS5 Pro mode: that copy of the game does not take this.
+to: При прошлом запуске режим PS5 Pro остался включен: эта копия игры не поддерживает такую настройку.
+
+# at: Settings, a row
+en: Doubles shown frames (60 to 120). Needs DLSS or FSR and a 120 Hz+ screen.
+to: Удваивает кадры на экране (с 60 до 120). Нужны DLSS или FSR и экран от 120 Гц.
+
+# at: Settings, a row
+en: For Online mode: your guest is player 2. To swap: Esc in the game, Swap players. Or: both controllers off, wait 15 seconds, player 1's on first.
+to: Для онлайн-режима: гость играет за игрока 2. Поменять местами: Esc в игре, «Swap players». Или выключите оба геймпада, подождите 15 секунд и первым включите геймпад игрока 1.
+
+# at: Settings, a row
+en: Off: in Online mode your guest's controller does nothing.
+to: Выключено: в онлайн-режиме геймпад гостя не работает.
+
+# at: Settings, a row
+en: Player 1 has the keyboard. The first controller is player 2.
+to: Игрок 1 играет на клавиатуре. Первый геймпад управляет игроком 2.
+
+# at: Settings, a row
+# at: Cheats pages
+# at: Cheats pages, badge
+# note: Badge: new, not tested enough
+en: Experimental
+to: Эксперимент
+
+# at: Settings, a row
+# at: Settings, a row, button
+# note: Button
+en: Custom...
+to: Другой...
+
+# at: Settings, a row
+en: NVIDIA's frame generation files are not in the dlss folder yet. Download gets them from NVIDIA (about 280 MB).
+to: В папке dlss еще нет файлов NVIDIA для генерации кадров. Кнопка «Скачать» загрузит их с GitHub NVIDIA (около 280 МБ).
+
+# at: Settings, a row
+# note: %s = file names
+en: Missing in the dlss folder: %s. Download gets them from NVIDIA (about 280 MB).
+to: В папке dlss не хватает: %s. Кнопка «Скачать» загрузит их с GitHub NVIDIA (около 280 МБ).
+
+# at: Settings, a row
+en: NVIDIA frame generation files found in the dlss folder.
+to: Файлы NVIDIA для генерации кадров есть в папке dlss.
+
+# at: Settings, a row
+en: MFG Unlocker found: RTX 20/30 path on (experimental; turn on Hardware-accelerated GPU scheduling).
+to: MFG Unlocker найден: режим для RTX 20/30 включен (эксперимент; включите в Windows «Планирование графического процессора с аппаратным ускорением»).
+
+# at: Settings, a row
+en: RTX 40/50 need nothing more. RTX 20/30 (experimental): add MFGUnlocker.dll to the dlss folder.
+to: Для RTX 40/50 больше ничего не нужно. Для RTX 20/30 (эксперимент) добавьте MFGUnlocker.dll в папку dlss.
+
+# at: Settings, a row
+# at: Settings page
+# note: Button
+en: Download (NVIDIA)
+to: Скачать (NVIDIA)
+
+# at: Settings, a row
+# note: Button: opens the web page of NVIDIA where the Streamline files are
+en: Streamline (NVIDIA's page)
+to: Streamline (сайт NVIDIA)
+
+# at: Settings, a row
+# note: Button
+en: Get MFG Unlocker
+to: Скачать MFG Unlocker
+
+# at: Settings, a row
+# note: Button
+en: Open dlss folder
+to: Открыть папку dlss
+
+# at: Settings, a row
+# at: Settings > Display > GPU adapter
+en: Auto (default)
+to: Авто (по умолчанию)
+
+# at: Settings, a row
+en: Default
+to: По умолчанию
+
+# at: Settings > Display, first row
+# note: The language of this window, not of the game
+en: Launcher language
+to: Язык лаунчера
+
+# at: Settings > Display, first row
+en: Only this window. The game's own language is on the Game tab.
+to: Только это окно. Язык самой игры задается на вкладке «Игра».
+
+# at: Settings > Advanced, the row about reports (test versions)
+# note: Name of a setting, and the headline of the question. "Reports" = short texts about how the game ran, sent to us, the makers
+# note: The launcher sends them, the player does nothing
+en: Send reports by itself
+to: Отправлять отчеты автоматически
+
+# at: Settings > Advanced, the row about reports (test versions)
+# note: Button beside that setting: opens the copy of the last report that was sent. About 20 letters
+en: Open the last report
+to: Открыть последний отчет
+
+# at: Settings > Advanced, the row about reports (test versions)
+# note: Help text of the setting "Send reports by itself" while it is on. "Your names" = the Windows user name, the PC's name and the player name
+en: After a game, this test version sends us a report, at most five a day. It takes out your names and folder paths first. If you switch this off, this test version does not start the game any more.
+to: После игры эта тестовая версия отправляет нам отчет, не больше пяти в день. Перед этим она убирает ваши имена и пути к папкам. Если это отключить, эта тестовая версия больше не будет запускать игру.
+
+# at: Settings > Advanced, the row about reports (test versions)
+# note: Help text of the same setting while it is off. "Release version" = the normal version for everybody, not a test version
+en: Off: this test version does not start the game. Switching it on shows what is sent, and asks you again. The release version starts the game without reports.
+to: Выключено: эта тестовая версия не запускает игру. При включении она покажет, что отправляется, и спросит еще раз. Релизная версия запускает игру без отчетов.
+
+# at: Settings > Advanced, the row about reports (test versions)
+# note: Small line under that setting. %s = date and time, "2026-12-30 14:02"
+en: Last report: sent %s
+to: Последний отчет: отправлен %s
+
+# at: Settings > Advanced, the row about reports (test versions)
+# note: Small line under that setting. %s = date and time, "2026-12-30 14:02"
+en: Last report: could not be sent (%s)
+to: Последний отчет: не удалось отправить (%s)
+
+# at: Settings > Advanced, the row about speed-ups in testing (test versions)
+# note: Name of a setting. The launcher tries them, not the player: "by itself" as in "Send reports by itself"
+en: Try speed-ups by itself
+to: Проверять ускорения автоматически
+
+# at: Settings > Advanced, the row about speed-ups in testing (test versions)
+# note: Help text of that setting. It must stay true: not in every game, still being tested, the report names it, a bad end or the player's word switches it off on this PC. "Version" = of this launcher and engine
+en: In some games, this test version switches on a speed-up that we are still testing, and the report says which one. Games with it can stutter or run slower. If the launcher takes it for the cause of a bad end, or you say that the picture was wrong, that speed-up stays off on this PC at least until the next version.
+to: В некоторых запусках игры эта тестовая версия включает ускорение, которое мы еще проверяем, и в отчете указано, какое именно. С ним игра может подтормаживать или работать медленнее. Если лаунчер сочтет его причиной плохого завершения игры или вы сообщите, что картинка была неправильной, это ускорение останется отключенным на этом ПК как минимум до следующей версии.
+
+# at: Settings > Advanced, the row about speed-ups in testing (test versions)
+# note: Help text of that setting in place of the other one, when "Send reports by itself" is off: why the switch is grey
+en: Only while the launcher sends reports by itself: without them nobody sees what a speed-up does.
+to: Только пока лаунчер отправляет отчеты автоматически: без них никто не увидит, что дает ускорение.
+
+# at: Question of a test version (first start, the row in Settings, or PLAY without a yes): may it send reports? The text
+# note: First lines of the question after PLAY, when the player has not said yes. Kind and plain: nobody did anything wrong
+en: The game was not started: this test version starts it only when it may send us a report after a game, at most five a day. Test versions are there to find faults before a release, and that only works when our testers' reports reach us.
+to: Игра не запущена: эта тестовая версия запускает ее, только если может отправить нам отчет после игры, не больше пяти в день. Тестовые версии нужны, чтобы находить ошибки до релиза, а это получается, только когда отчеты тестировщиков доходят до нас.
+
+# at: Question of a test version (first start, the row in Settings, or PLAY without a yes): may it send reports? The text
+# note: First lines of the question at the first start. "May it?" = may it send us reports
+en: This is a test version. Test versions are there to find faults before a release, and that only works when our testers' reports reach us. So this one sends us a report by itself after a game, at most five a day. May it?
+to: Это тестовая версия. Тестовые версии нужны, чтобы находить ошибки до релиза, а это получается, только когда отчеты тестировщиков доходят до нас. Поэтому после игры эта версия сама отправляет нам отчет, не больше пяти в день. Можно?
+
+# at: Question of a test version (first start, the row in Settings, or PLAY without a yes): may it send reports? The text
+# note: The player decides by this text, so every sentence has to say exactly what the English says: nothing more, nothing less, no new promise
+# note: Keep the empty lines and the lines that start with "  - ". "Settings > Advanced" = the words of the sidebar and the tab in your language
+en: What is sent, as text:\n  - the parts of your PC: CPU, graphics card and driver, memory, Windows version, screen\n  - the launcher's version, language and settings, and the cheats that are on\n  - the game's version, how long it ran and how it ended\n  - the start and the end of the game's log, its speed measurements, and, if the game or a part of it got stuck, the lines that say where (with names of program files and functions)\n  - a random number, so that we can tell which reports come from the same launcher, and how many reports were left out\n\nBefore that, the launcher takes out your Windows user name, your PC's name, your player name and all folder paths. Nothing else from your PC is sent: no saves, no pictures, no other files.\n\nThe reports go to a Google form that belongs to this project, and the project's developers read them. As with any website, Google's servers see the internet address of your PC. We do not get it. Google also stores the time of each report.\n\nIf the launcher was closed when the game ended, the report goes out at the launcher's next start. If a report cannot get through, you can play all the same.\n\nIn some games this test version also switches on a speed-up that is still being tested; the report says which one, in how many games so far, and whether it was switched off again and why. You can switch that off on its own under Settings > Advanced.\n\nYou can change your answer at any time under Settings > Advanced. There you can also read the last report that was sent.\n\nIf you would rather not send reports, that is fine. Please use the release version instead: this test version does not start the game without them. The release version is at github.com/Womack1127/KytyPS5-UFC6/releases/latest
+to: Что отправляется, в виде текста:\n  - комплектующие вашего ПК: CPU, видеокарта и драйвер, память, версия Windows, экран\n  - версия, язык и настройки лаунчера, а также включенные читы\n  - версия игры, сколько она работала и как завершилась\n  - начало и конец журнала игры, ее замеры скорости и, если игра или ее часть зависла, строки о том, где именно (с названиями файлов программ и функций)\n  - случайное число, чтобы мы понимали, какие отчеты пришли от одного и того же лаунчера, и сколько отчетов было пропущено\n\nПеред этим лаунчер убирает имя пользователя Windows, имя вашего ПК, ваше имя игрока и все пути к папкам. Больше ничего с вашего ПК не отправляется: ни сохранения, ни изображения, ни другие файлы.\n\nОтчеты попадают в форму Google, которая принадлежит этому проекту, и их читают разработчики проекта. Как и у любого сайта, серверы Google видят интернет-адрес вашего ПК. Мы его не получаем. Google также сохраняет время каждого отчета.\n\nЕсли лаунчер был закрыт, когда игра завершилась, отчет будет отправлен при следующем запуске лаунчера. Если отчет не удастся отправить, играть все равно можно.\n\nВ некоторых запусках игры эта тестовая версия также включает ускорение, которое еще проходит проверку; в отчете указано, какое именно, в скольких запусках оно уже было включено и отключалось ли оно снова и почему. Это можно отключить отдельно: Настройки > Дополнительно.\n\nСвой ответ можно изменить в любой момент: Настройки > Дополнительно. Там же можно прочитать последний отправленный отчет.\n\nЕсли вы не хотите отправлять отчеты, ничего страшного. Тогда используйте релизную версию: эта тестовая версия не запускает игру без них. Релизная версия находится здесь: github.com/Womack1127/KytyPS5-UFC6/releases/latest
+
+# at: Question of a test version: may it send reports? A button under it
+# note: Button of the question after PLAY: this is the yes to reports, and the game starts at once. About 30 letters
+en: Turn reports on and play
+to: Включить отчеты и играть
+
+# at: Question of a test version: may it send reports? A button under it
+# note: As plain as the other buttons: no praise, no "recommended"
+en: Yes, send reports
+to: Да, отправлять отчеты
+
+# at: Question of a test version: may it send reports? A button under it
+# note: Button beside "Yes, send reports": the launcher sends nothing, and the page with the release version opens in the browser. About 30 letters
+en: No, open the release page
+to: Нет, открыть страницу релиза
+
+# at: Question of a test version: may it send reports? A button under it
+# note: Button of the question after PLAY and from Settings: opens that page in the browser, nothing else. About 26 letters
+en: Open the release page
+to: Открыть страницу релиза
+
+# at: Question of a test version: may it send reports? A button under it
+# note: Button: closes the question, nothing changes
+en: Close
+to: Закрыть
+
+# at: Question of a test version: may it send reports? The headline
+# note: Headline over the question
+en: This test version needs your reports
+to: Этой тестовой версии нужны ваши отчеты
+
+# at: Settings page
+# at: Settings page, button
+# note: Button: puts all settings back to the defaults. About 16 letters
+en: Restore all
+to: Сбросить всё
+
+# at: Settings page
+# at: Settings page, button
+# note: Button: puts the settings of this tab back to the defaults. About 16 letters
+en: Restore tab
+to: Сбросить вкладку
+
+# at: Settings page
+en: Quality options in one click.
+to: Настройки качества в один клик.
+
+# at: Settings page
+# note: Button
+en: Auto for my PC...
+to: Подобрать для моего ПК...
+
+# at: Settings page
+en: Graphics preset
+to: Пресет графики
+
+# at: Settings page
+en: Your name in the game has 16 places. A to Z, digits and spaces take 1, most other letters 2, Korean, Japanese and Chinese letters 3, emoji 4.
+to: В имени в игре 16 позиций. Буквы от A до Z, цифры и пробелы занимают 1, большинство остальных букв (включая кириллицу) 2, корейские, японские и китайские знаки 3, эмодзи 4.
+
+# at: Settings page
+en: Player name
+to: Имя игрока
+
+# at: Settings page
+# note: Title in capitals: where the files are
+en: INSTALLATION PATHS
+to: ПУТИ К ПАПКАМ
+
+# at: Settings page
+# at: Settings page, button
+# note: Button
+en: Auto-detect defaults
+to: Найти автоматически
+
+# at: Settings > Advanced, name of a folder
+en: Emulator run folder
+to: Папка эмулятора (run)
+
+# at: Settings > Advanced, name of a folder
+en: Game folder (UFC 6)
+to: Папка игры (UFC 6)
+
+# at: Settings > Advanced, name of a folder
+en: Upscaler folder (PS5 Pro)
+to: Папка масштабирования (PS5 Pro)
+
+# at: Settings > Advanced, name of a folder
+en: Optimized shaders folder
+to: Папка оптимизированных шейдеров
+
+# at: Settings page
+# note: Button
+en: .zar file...
+to: Файл .zar...
+
+# at: Settings page
+# at: Settings page, button
+# note: Button
+en: Browse...
+to: Обзор...
+
+# at: Settings page
+en: (not set)
+to: (не задано)
+
+# at: Settings page
+en: Warning: changing engine or pipeline flags can affect stability or frame pacing.
+to: Внимание: изменение настроек эмулятора и пайплайнов может сказаться на стабильности и ровности кадров.
+
+# at: Settings page
+# note: Button
+en: Collapse
+to: Свернуть
+
+# at: Settings page
+# note: Button
+en: Expand
+to: Развернуть
+
+# at: Settings page
+en: Engine & Diagnostics (Advanced)
+to: Эмулятор и диагностика (дополнительно)
+
+# at: Settings page
+en: Open the _Logs folder next to the launcher in Explorer.
+to: Открыть в Проводнике папку _Logs рядом с лаунчером.
+
+# at: Settings page
+en: Session & GPU logs
+to: Журналы сеансов и GPU
+
+# at: Cheats pages, state of a cheat
+# note: The cheat is on in the game
+en: Active
+to: Работает
+
+# at: Cheats pages, state of a cheat
+en: On, set by another tool
+to: Включен другой программой
+
+# at: Cheats pages, state of a cheat
+en: Not for this game version
+to: Не для этой версии игры
+
+# at: Cheats pages, state of a cheat
+en: Could not write, retrying
+to: Ошибка записи, пробуем снова
+
+# at: Cheats pages, state of a cheat
+# note: The cheat is being switched on
+en: Applying
+to: Включается
+
+# at: Cheats pages, state of a cheat
+# at: Frame of the window (sidebar, top, bottom line)
+en: Game is starting
+to: Игра запускается
+
+# at: Cheats pages, state of a cheat
+# note: This cheat is switched on as soon as the game runs
+en: Starts with the game
+to: Включится вместе с игрой
+
+# at: Controls page, a row
+# at: Controls page, a button of the player's controller
+en: Touchpad click
+to: Тачпад (клик)
+
+# at: Controls page, a row
+en: Touchpad, left half
+to: Тачпад, левая половина
+
+# at: Controls page, a row
+# at: Controls page, name of a key
+en: Not set
+to: Не назначено
+
+# at: Controls page, a row
+en: Press a key...
+to: Нажмите...
+
+# at: Controls page
+en: Keyboard and mouse
+to: Клавиатура и мышь
+
+# at: Controls page
+# note: Button
+en: Reset to default
+to: Сбросить раскладку
+
+# at: Controls page
+en: Your own layout
+to: Ваша раскладка
+
+# at: Controls page
+en: Default layout
+to: Стандартная раскладка
+
+# at: Controls page
+en: Click a control and choose which button of your controller presses it. If another control already has that button, the two swap. The sticks stay as they are.
+to: Щелкните строку и выберите для нее кнопку вашего геймпада. Если эта кнопка уже назначена другой строке, они поменяются. Стики остаются как есть.
+
+# at: Controls page
+en: Click a control, then press the key you want for it. A mouse button works too (for the left one, click the same row again). If another control already has that key, the two swap. Esc cancels.
+to: Щелкните строку и нажмите нужную клавишу. Подойдет и кнопка мыши (для левой щелкните ту же строку еще раз). Если эта клавиша уже назначена другой строке, они поменяются. Esc: отмена.
+
+# at: Controls page
+en: •  This works with every controller the game sees: Xbox, DualSense, DualShock, Switch Pro and others.\n•  A trigger can press a normal button, and a normal button can pull a trigger all the way.\n•  On a controller without a touchpad, Back / View clicks the touchpad, unless you give Back another job here.\n•  The keyboard keeps working next to a controller.
+to: •  Это работает с любым геймпадом, который видит игра: Xbox, DualSense, DualShock, Switch Pro и другие.\n•  Курок может работать как обычная кнопка, а обычная кнопка может выжимать курок до упора.\n•  Если у геймпада нет тачпада, его нажимает кнопка Back / View, пока вы не назначите ей здесь что-то другое.\n•  Клавиатура продолжает работать вместе с геймпадом.
+
+# at: Controls page
+# note: Title in capitals
+en: GOOD TO KNOW
+to: ПОЛЕЗНО ЗНАТЬ
+
+# at: Controls page
+en: In the game, F7 lets the mouse move the right stick, and F7 again gives the mouse back. Esc, F1, F2, F3, F7, F9 and F11 belong to the engine and cannot be used above.
+to: В игре F7 передает мыши управление правым стиком, а повторное нажатие F7 освобождает мышь. Клавиши Esc, F1, F2, F3, F7, F9 и F11 заняты эмулятором, назначить их выше нельзя.
+
+# at: Controls page
+en: Mouse speed
+to: Скорость мыши
+
+# at: Controls page
+en: MOUSE AS THE RIGHT STICK
+to: МЫШЬ ВМЕСТО ПРАВОГО СТИКА
+
+# at: Controls page, message after a wrong key
+en: F1, F2, F3, F7, F9 and F11 belong to the engine. Press another key, or Esc to cancel.
+to: Клавиши F1, F2, F3, F7, F9 и F11 заняты эмулятором. Нажмите другую клавишу или Esc для отмены.
+
+# at: Controls page, message after a wrong key
+en: The game cannot use this key. Press another one, or Esc to cancel.
+to: Игра не может использовать эту клавишу. Нажмите другую или Esc для отмены.
+
+# at: Controls page, list of controller buttons
+# note: %s = the PS5 button that uses this controller button now. Small text on the right side of a menu
+en: now: %s
+to: сейчас: %s
+
+# at: Cheats pages
+en: Amount
+to: Сумма
+
+# at: Cheats pages
+en: Only you
+to: Только вам
+
+# at: Cheats pages
+en: Both fighters
+to: Обоим бойцам
+
+# at: Cheats pages
+# note: Whom the cheat helps
+en: Who
+to: Кому
+
+# at: Cheats > Moves page, name of a move
+# note: %s = a number. RT is printed on the controller. A strike whose name is not known
+en: Strike RT input slot %s
+to: Удар RT, слот %s
+
+# at: Cheats > Moves page, name of a move
+# note: %s = a number. RT is printed on the controller
+en: Submission RT input slot %s
+to: Сабмишен RT, слот %s
+
+# at: Cheats > Moves page, name of a move
+# note: %s = buttons, for example LT+X. A strike (punch or kick)
+en: Strike %s
+to: Удар %s
+
+# at: Cheats > Moves page, name of a move
+# note: %s = buttons, for example LT+Y+B
+en: Takedown %s
+to: Тейкдаун %s
+
+# at: Cheats > Moves page, name of a move
+# note: %s = buttons, for example X+A
+en: Clinch entry %s
+to: Вход в клинч %s
+
+# at: Cheats > Moves page, name of a move
+# note: %s = the name of a move; "hold" = the button is held down, not tapped
+en: %s (hold)
+to: %s (удерживать)
+
+# at: Cheats > Moves page
+# note: %d = a number of megabytes that goes up
+en: %d MB of the game's memory checked so far
+to: Проверено памяти игры: %d МБ
+
+# at: Cheats > Moves page, message on the page
+en: Looking for your career in the game
+to: Ищем вашу карьеру в игре
+
+# at: Cheats > Moves page, message on the page
+en: UFC 6 is not running
+to: UFC 6 не запущена
+
+# at: Cheats > Moves page, message on the page
+en: Start the game and load your career. Then come back here.
+to: Запустите игру и загрузите карьеру. Затем вернитесь сюда.
+
+# at: Cheats > Moves page, message on the page
+en: No career found in the game
+to: Карьера в игре не найдена
+
+# at: Cheats > Moves page, message on the page
+en: Load your career and stay in the career menus, then try again.
+to: Загрузите карьеру и оставайтесь в ее меню, затем попробуйте снова.
+
+# at: Cheats > Moves page, message on the page
+# at: Cheats > Moves page
+# at: Cheats > Moves page, button
+# note: Button
+en: Find again
+to: Найти снова
+
+# at: Cheats > Moves page, message on the page
+en: Set the level of every move
+to: Уровень для любого приема
+
+# at: Cheats > Moves page, message on the page
+en: Load your career in the game, then press Find.
+to: Загрузите карьеру в игре и нажмите «Найти».
+
+# at: Cheats > Moves page, message on the page
+# note: Button: looks for the career in the game's memory
+en: Find
+to: Найти
+
+# at: Cheats > Moves page
+# note: %d = how many moves this group has. Small text
+en: %d moves
+to: приемов: %d
+
+# at: Cheats > Moves page
+# note: %s = the name of the group (Strikes, Takedowns ...), %d = the level 0 to 5. Click to use
+en: Set all %s to %d
+to: %s: всем уровень %d
+
+# at: Cheats > Moves page
+# note: The level of a move, 0 to 5
+en: Level
+to: Уровень
+
+# at: Cheats > Moves page
+# note: %d = the level 0 to 5. Button, about 20 letters
+en: Set all moves to %d
+to: Всем приемам уровень %d
+
+# at: Frame of the window (sidebar, top, bottom line)
+# note: Small title over the menu
+en: LAUNCHER
+to: ЛАУНЧЕР
+
+# at: Frame of the window (sidebar, top, bottom line)
+# note: The first page
+en: Home
+to: Главная
+
+# at: Frame of the window (sidebar, top, bottom line)
+# at: ReportScreenTest
+en: Settings
+to: Настройки
+
+# at: Frame of the window (sidebar, top, bottom line)
+en: Cheats
+to: Читы
+
+# at: Frame of the window (sidebar, top, bottom line)
+# note: The moves a fighter knows
+en: Moves
+to: Приемы
+
+# at: Frame of the window (sidebar, top, bottom line)
+en: Updating...
+to: Обновление...
+
+# at: Frame of the window (sidebar, top, bottom line)
+# note: %s = a version like v1.3.8. Button, about 24 letters
+en: Update to %s
+to: Обновить до %s
+
+# at: Frame of the window (sidebar, top, bottom line)
+# note: For tests only
+en: read-only
+to: только чтение
+
+# at: Frame of the window (sidebar, top, bottom line)
+# note: For tests only
+en: demo data
+to: демоданные
+
+# at: Frame of the window (sidebar, top, bottom line)
+# at: Frame of the window (sidebar, top, bottom line), button
+# note: Button: switches every cheat off
+en: All off
+to: Выключить все
+
+# at: Frame of the window (sidebar, top, bottom line)
+# note: %.6s = the version of the game, like 01.006. Badge at the top right, keep it short
+en: Connected  ·  game %.6s
+to: Подключено  ·  игра %.6s
+
+# at: Frame of the window (sidebar, top, bottom line)
+en: Connected
+to: Подключено
+
+# at: Frame of the window (sidebar, top, bottom line)
+en: No access  ·  run as administrator
+to: Нет доступа  ·  запустите от имени администратора
+
+# at: Frame of the window (sidebar, top, bottom line)
+en: Another game version
+to: Другая версия игры
+
+# at: Frame of the window (sidebar, top, bottom line)
+en: Game not running
+to: Игра не запущена
+
+# at: Frame of the window (sidebar, top, bottom line)
+en: Test BLE runs x20_daemon --test-ble (buzzes the pad for 0.4 s, reads it over BLE, writes and restores its motor-strength setting; 30 s timeout). Pauses the daemon while testing.
+to: Тест BLE запускает x20_daemon --test-ble (геймпад вибрирует 0,4 с, данные читаются по BLE, его настройка силы моторов записывается и возвращается; тайм-аут 30 с). На время теста демон приостанавливается.
+
+# at: Frame of the window (sidebar, top, bottom line)
+en: Changes are saved immediately and apply at the next launch. Experimental settings have not been verified in-game.
+to: Изменения сохраняются сразу и действуют со следующего запуска. Экспериментальные настройки в игре не проверены.
+
+# at: Frame of the window (sidebar, top, bottom line)
+en: Changes are saved at once and apply at the next start of the game.
+to: Изменения сохраняются сразу и действуют со следующего запуска игры.
+
+# at: Frame of the window (sidebar, top, bottom line)
+en: A/B-tested engine switches stay locked on. Cheats attach automatically once UFC 6 starts.
+to: Настройки эмулятора, проверенные A/B-тестами, всегда включены. Читы подключатся сами, как только запустится UFC 6.
+
+# at: Frame of the window (sidebar, top, bottom line)
+en: Buttons as the game names them: X Y A B = Square Triangle Cross Circle, LB RB = L1 R1, LT RT = L2 R2. A ? marks a guessed name.
+to: Кнопки названы как в игре: X Y A B = квадрат, треугольник, крестик, кружок; LB RB = L1 R1, LT RT = L2 R2. Знак ? означает, что название предположительное.
+
+# at: Frame of the window (sidebar, top, bottom line)
+en: Move names could not be confirmed against this career: check a move's level in-game before trusting its name.
+to: Названия приемов не удалось сверить с этой карьерой: прежде чем верить названию, проверьте уровень приема в игре.
+
+# at: Frame of the window (sidebar, top, bottom line)
+# note: the 1st number is on, the 2nd is how many there are
+en: UFC 6 is running. %d of %d cheats are active.
+to: UFC 6 запущена. Читов включено: %d из %d.
+
+# at: Frame of the window (sidebar, top, bottom line)
+en: Start UFC 6: enabled cheats apply automatically.
+to: Запустите UFC 6: выбранные читы включатся автоматически.
+
+# at: Windows file window
+en: Packed game (*.zar)
+to: Упакованная игра (*.zar)
+
+# at: Windows file window
+en: Select UFC 6 Game File (.zar)
+to: Выберите файл игры UFC 6 (.zar)
+
+# at: Message box: update
+en: Close UFC 6 first, then click Update again.
+to: Сначала закройте UFC 6, затем снова нажмите «Обновить».
+
+# at: Message box: a new version is there
+# note: 1st %s = the new version, 2nd %s = the version the player has, %.1600s = what is new (always English), 3rd %s = "..." when that is cut
+# note: The buttons of the box are Yes, No and Cancel in the language of Windows: name them as Windows does in your language
+en: A new version is available: %s (you have %s).\n\nWhat's new:\n%.1600s%s\n\nUpdate now? About 100 MB. The launcher closes, copies the new files over this folder and opens again. Your settings, saves, shader cache and DLSS file stay.\n\nYes = update now     No = remind me next launch     Cancel = skip this version
+to: Вышла новая версия: %s (у вас %s).\n\nЧто нового:\n%.1600s%s\n\nОбновить сейчас? Около 100 МБ. Лаунчер закроется, скопирует новые файлы поверх этой папки и откроется снова. Ваши настройки, сохранения, кэш шейдеров и файл DLSS останутся.\n\nДа = обновить сейчас     Нет = напомнить при следующем запуске     Отмена = пропустить эту версию
+
+# at: Title of the message box: a new version is there
+# note: %s = Haymaker by Womack. Title of the box
+en: %s update
+to: %s: обновление
+
+# at: Message box: NVIDIA's files are missing
+# note: %s = nothing, or the next text (Yes = download now ...)
+en: NVIDIA frame generation needs NVIDIA's Streamline files, and they are not in the dlss folder yet.\n\nDownload them now? The launcher gets NVIDIA's package (about 280 MB) from NVIDIA's GitHub, checks it and puts the files in the dlss folder beside the launcher. They are NVIDIA's software, under NVIDIA's license.\n\nRTX 40 and 50 cards need nothing more. RTX 20 and 30 cards also need the MFG Unlocker (Settings > Graphics).%s
+to: Для генерации кадров NVIDIA нужны файлы NVIDIA Streamline, а в папке dlss их еще нет.\n\nСкачать их сейчас? Лаунчер загрузит пакет NVIDIA (около 280 МБ) с GitHub NVIDIA, проверит его и положит файлы в папку dlss рядом с лаунчером. Это программы NVIDIA, на них действует лицензия NVIDIA.\n\nДля карт RTX 40 и 50 больше ничего не нужно. Для карт RTX 20 и 30 нужен еще MFG Unlocker (Настройки > Графика).%s
+
+# at: Message box: NVIDIA's files are missing
+# note: The buttons Yes and No are in the language of Windows: name them as Windows does in your language
+en: \n\nYes = download now, then press PLAY again\nNo = start without frame generation
+to: \n\nДа = скачать сейчас, затем снова нажать «ИГРАТЬ»\nНет = запустить без генерации кадров
+
+# at: Message box: NVIDIA's files are missing
+# note: %s = "DLSS" or "PS5 Pro + DLSS"
+en: %s needs NVIDIA's DLSS file (nvngx_dlss.dll), and it is not in the dlss folder yet.\n\nDownload it now? The launcher gets it (about 60 MB) from NVIDIA's GitHub and puts it in the dlss folder beside the launcher. It is NVIDIA's software, under NVIDIA's license.
+to: Для %s нужен файл NVIDIA DLSS (nvngx_dlss.dll), а в папке dlss его еще нет.\n\nСкачать его сейчас? Лаунчер загрузит файл (около 60 МБ) с GitHub NVIDIA и положит его в папку dlss рядом с лаунчером. Это программа NVIDIA, на нее действует лицензия NVIDIA.
+
+# at: Message box: NVIDIA's files are still coming
+en: NVIDIA's files are still being downloaded. Press PLAY again when it is done.
+to: Файлы NVIDIA еще скачиваются. Когда загрузка закончится, снова нажмите «ИГРАТЬ».
+
+# at: Message box at PLAY: the PC is too weak
+# note: %s = a list, one line for each part that is too weak
+en: This PC is too weak for UFC 6.\n\n%s\nExpect it to be unplayable: very low FPS, crashes, or it may not start at all. That is the hardware, so there is nothing we can do about it.\n\nTry it anyway?
+to: Этот ПК слишком слаб для UFC 6.\n\n%s\nСкорее всего, играть будет невозможно: очень низкий FPS, вылеты, или игра вообще не запустится. Дело в железе, и мы ничего не можем с этим сделать.\n\nВсё равно попробовать?
+
+# at: Message box at PLAY: the PC is too weak
+# note: %s = a list, one line for each part that is too weak
+# note: "Auto for my PC" is the button in Settings > Graphics: the same words as there
+en: This PC is below what UFC 6 needs.\n\n%s\nExpect low FPS, stutter and maybe crashes, even on the lowest settings. "Auto for my PC" in Settings picks the best ones for it.\n\nStart the game?
+to: Этот ПК слабее, чем нужно для UFC 6.\n\n%s\nОжидайте низкий FPS, рывки и, возможно, вылеты даже на минимальных настройках. Кнопка «Подобрать для моего ПК» в настройках выберет лучшие для него.\n\nЗапустить игру?
+
+# at: Message box at PLAY after a crash
+# note: The buttons Yes and No are in the language of Windows: name them as Windows does in your language
+en: Your last game crashed.\n\nStart this one as a crash report run? The game then writes extra details, so "Report a problem" can show us exactly what went wrong.\n\nThis run only: about a third less FPS and Multi-thread rendering off. Your settings stay as they are.\n\nYes = crash report run\nNo = start normally
+to: В прошлый раз игра вылетела.\n\nЗапустить сейчас с диагностикой? Игра запишет больше подробностей, и «Сообщить о проблеме» покажет нам, что именно пошло не так.\n\nТолько на этот запуск: примерно на треть меньше FPS и выключен «Многопоточный рендеринг». Ваши настройки не изменятся.\n\nДа = запуск с диагностикой\nНет = обычный запуск
+
+# at: Message box
+en: Put the controller's buttons back to the default layout?
+to: Вернуть стандартную раскладку кнопок геймпада?
+
+# at: Message box
+en: Put the keyboard and mouse back to the default layout?
+to: Вернуть стандартную раскладку клавиатуры и мыши?
+
+# at: Title of a Windows folder window
+en: Select Emulator Run Folder
+to: Выберите папку эмулятора (run)
+
+# at: Title of a Windows folder window
+en: Select UFC 6 Game Folder
+to: Выберите папку с игрой UFC 6
+
+# at: Title of a Windows folder window
+en: Select DLSS Folder
+to: Выберите папку DLSS
+
+# at: Title of a Windows folder window
+en: Select Optimized Shaders Folder
+to: Выберите папку оптимизированных шейдеров
+
+# at: Title of a Windows folder window
+en: Select EasySMX X20 Suite Folder
+to: Выберите папку EasySMX X20 Suite
+
+# at: Message box: Auto for my PC
+# note: in this order: name of the graphics card, its memory in MB, ", DLSS" or nothing, number of CPU threads, memory of the PC in GB, width and height of the screen
+# note: Keep the line breaks and the two spaces in front of the lines
+en: This PC:\n  %s, %d MB video memory%s\n  %d CPU threads, %d GB RAM, screen %dx%d\n\n
+to: Этот ПК:\n  %s, видеопамять: %d МБ%s\n  потоков CPU: %d, RAM: %d ГБ, экран: %dx%d\n\n
+
+# at: Message box: Auto for my PC
+en: graphics card not found
+to: видеокарта не найдена
+
+# at: Message box: Auto for my PC
+en: Your settings already match this PC.\n
+to: Ваши настройки уже подходят этому ПК.\n
+
+# at: Message box: Auto for my PC
+# note: %d = how many settings would change
+en: \nApply these %d changes? Audio, controls, language and game options stay as they are.
+to: \nИзменится настроек: %d. Применить? Звук, управление, язык и параметры игры останутся как есть.
+
+# at: Title of the message box Auto for my PC
+en: Auto for my PC
+to: Подобрать для моего ПК
+
+# at: Message box: Report a problem
+# note: Only in test versions, the first sentence of the box, an empty line behind it. The measurements are numbers from the log: how fast the game ran and what it waited for. The box comes before anybody looks whether there are any, so keep the "if"
+en: This is a test version: if your last game wrote speed measurements, they are in the report, too.
+to: Это тестовая версия: если при последнем запуске игра записала замеры скорости, они тоже попадут в отчет.
+
+# at: Message box: Report a problem
+en: This saves a zip in the _Reports folder with:\n  - your PC: Windows version, CPU, RAM, graphics card and driver, screen\n  - your launcher settings and folders\n  - the log of your last game\n\nYour Windows user name, PC name and player name are taken out.\n\nThen the GitHub issue page opens in your browser: say what happened and drag the zip into it. (A free GitHub account is needed to post.)\n\nMake the report?
+to: В папке _Reports будет сохранен zip-архив. В нем:\n  - ваш ПК: версия Windows, CPU, RAM, видеокарта и драйвер, экран\n  - настройки и папки лаунчера\n  - журнал последнего запуска игры\n\nИмя пользователя Windows, имя ПК и имя игрока в отчет не попадут.\n\nЗатем в браузере откроется страница GitHub: опишите, что случилось, и перетащите туда архив. (Чтобы отправить, нужен бесплатный аккаунт GitHub.)\n\nСоздать отчет?
+
+# at: Message box after a crash
+# note: the four %s = why it closed and what to try, each with an empty line behind it, or nothing. Keep them together
+# note: The buttons Yes and No are in the language of Windows: name them as Windows does in your language
+en: UFC 6 crashed.\n\n%s%s%s%sSend us a report? The launcher collects everything we need by itself (your user name and PC name are taken out) and opens the GitHub page to post it. You can also send it to the Dynasty Team Discord server.\n\nYes = Report a problem\nNo = not now (the button stays on the Home page)
+to: UFC 6 вылетела.\n\n%s%s%s%sОтправить нам отчет? Лаунчер сам соберет всё, что нам нужно (без имени пользователя и имени ПК), и откроет страницу GitHub для отправки. Отчет можно отправить и на сервер Dynasty Team в Discord.\n\nДа = сообщить о проблеме\nНет = не сейчас (кнопка останется на странице «Главная»)
+
+# at: Message box
+en: The downloaded update is not the file that GitHub lists (its checksum is different), so it was deleted and nothing was changed. Try again later. If it happens again, please report it on github.com/Womack1127/KytyPS5-UFC6.
+to: Скачанное обновление не совпадает с файлом, который указан на GitHub (другая контрольная сумма), поэтому оно удалено и ничего не изменено. Попробуйте позже. Если это повторится, сообщите, пожалуйста, на github.com/Womack1127/KytyPS5-UFC6.
+
+# at: Message box
+en: GitHub lists no checksum for this update, so the launcher cannot check it and changed nothing. You can get it from github.com/Womack1127/KytyPS5-UFC6/releases instead.
+to: На GitHub нет контрольной суммы для этого обновления, поэтому лаунчер не может его проверить и ничего не изменил. Обновление можно скачать самостоятельно на github.com/Womack1127/KytyPS5-UFC6/releases.
+
+# at: Message box
+en: The update could not be downloaded or unpacked. You can get it from github.com/Womack1127/KytyPS5-UFC6/releases instead.
+to: Не удалось скачать или распаковать обновление. Его можно скачать самостоятельно на github.com/Womack1127/KytyPS5-UFC6/releases.
+
+# at: Message box
+en: NVIDIA's frame generation files are in the dlss folder. Ready to play.
+to: Файлы NVIDIA для генерации кадров в папке dlss. Можно играть.
+
+# at: Message box
+en: NVIDIA's DLSS file is in the dlss folder. Ready to play.
+to: Файл NVIDIA DLSS в папке dlss. Можно играть.
+
+# at: Message box: NVIDIA's files could not be fetched, the reason
+en: The download is not NVIDIA's package: it is damaged, or NVIDIA changed it.
+to: Скачан не пакет NVIDIA: файл поврежден, или NVIDIA изменила пакет.
+
+# at: Message box: NVIDIA's files could not be fetched, the reason
+en: Windows could not unpack NVIDIA's package.
+to: Windows не удалось распаковать пакет NVIDIA.
+
+# at: Message box: NVIDIA's files could not be fetched, the reason
+en: A file in NVIDIA's package is missing or not as expected.
+to: В пакете NVIDIA не хватает файла, или файл не такой, как ожидалось.
+
+# at: Message box: NVIDIA's files could not be fetched, the reason
+en: Could not write into the dlss folder beside the launcher. Put the launcher in a folder you can write to (not Program Files).
+to: Не удалось записать файлы в папку dlss рядом с лаунчером. Переместите лаунчер в папку, куда можно записывать (не Program Files).
+
+# at: Message box: NVIDIA's files could not be fetched, the reason
+en: Could not download NVIDIA's Streamline package. Check your internet connection.
+to: Не удалось скачать пакет NVIDIA Streamline. Проверьте подключение к интернету.
+
+# at: Message box
+# note: %s = why it did not work, a whole sentence
+en: %s\n\nYou can try again, or get the package yourself from github.com/NVIDIA-RTX/Streamline/releases (version 2.14.16) and copy the sl.*.dll files and nvngx_dlssg.dll from its bin\\x64 folder into the dlss folder.
+to: %s\n\nПопробуйте еще раз или скачайте пакет сами с github.com/NVIDIA-RTX/Streamline/releases (версия 2.14.16) и скопируйте файлы sl.*.dll и nvngx_dlssg.dll из его папки bin\\x64 в папку dlss.
+
+# at: Message box
+en: Could not download nvngx_dlss.dll from NVIDIA.\n\nCheck your internet connection and try again, or get it from github.com/NVIDIA/DLSS (lib\\Windows_x86_64\\rel) and choose its folder with Browse...
+to: Не удалось скачать nvngx_dlss.dll с GitHub NVIDIA.\n\nПроверьте подключение к интернету и попробуйте еще раз или скачайте файл с github.com/NVIDIA/DLSS (lib\\Windows_x86_64\\rel) и укажите его папку кнопкой «Обзор...».
+
+# at: Name of a graphics preset (button)
+# note: Preset: low quality, runs best
+en: Low
+to: Низкий
+
+# at: Name of a graphics preset (button)
+# note: Preset: medium quality
+en: Medium
+to: Средний
+
+# at: Name of a graphics preset (button)
+# note: Preset: high quality
+en: High
+to: Высокий
+
+# at: Name of a graphics preset (button)
+# note: Preset: the best quality
+en: Ultra
+to: Ультра
+
+# at: Name of a graphics preset (button)
+# note: Preset: the player's own mix
+en: Custom
+to: Свой
+
+# at: Settings > Game > Console language, a language of the game. Keep the number
+en: Japanese (0)
+to: Японский (0)
+
+# at: Settings > Game > Console language, a language of the game. Keep the number
+en: English - US (1)
+to: Английский — США (1)
+
+# at: Settings > Game > Console language, a language of the game. Keep the number
+en: French (2)
+to: Французский (2)
+
+# at: Settings > Game > Console language, a language of the game. Keep the number
+en: Spanish - Spain (3)
+to: Испанский — Испания (3)
+
+# at: Settings > Game > Console language, a language of the game. Keep the number
+en: German (4)
+to: Немецкий (4)
+
+# at: Settings > Game > Console language, a language of the game. Keep the number
+en: Italian (5)
+to: Итальянский (5)
+
+# at: Settings > Game > Console language, a language of the game. Keep the number
+en: Dutch (6)
+to: Нидерландский (6)
+
+# at: Settings > Game > Console language, a language of the game. Keep the number
+en: Portuguese - PT (7)
+to: Португальский — Португалия (7)
+
+# at: Settings > Game > Console language, a language of the game. Keep the number
+en: Russian (8)
+to: Русский (8)
+
+# at: Settings > Game > Console language, a language of the game. Keep the number
+en: Korean (9)
+to: Корейский (9)
+
+# at: Settings > Game > Console language, a language of the game. Keep the number
+en: Chinese - Trad (10)
+to: Китайский — традиц. (10)
+
+# at: Settings > Game > Console language, a language of the game. Keep the number
+en: Chinese - Simp (11)
+to: Китайский — упрощ. (11)
+
+# at: Settings > Game > Console language, a language of the game. Keep the number
+en: Finnish (12)
+to: Финский (12)
+
+# at: Settings > Game > Console language, a language of the game. Keep the number
+en: Swedish (13)
+to: Шведский (13)
+
+# at: Settings > Game > Console language, a language of the game. Keep the number
+en: Danish (14)
+to: Датский (14)
+
+# at: Settings > Game > Console language, a language of the game. Keep the number
+en: Norwegian (15)
+to: Норвежский (15)
+
+# at: Settings > Game > Console language, a language of the game. Keep the number
+en: Polish (16)
+to: Польский (16)
+
+# at: Settings > Game > Console language, a language of the game. Keep the number
+en: Portuguese - BR (17)
+to: Португальский — Бразилия (17)
+
+# at: Settings > Game > Console language, a language of the game. Keep the number
+en: English - UK (18)
+to: Английский — UK (18)
+
+# at: Settings > Game > Console language, a language of the game. Keep the number
+en: Turkish (19)
+to: Турецкий (19)
+
+# at: Settings > Game > Console language, a language of the game. Keep the number
+en: Spanish - LatAm (20)
+to: Испанский — Лат. Америка (20)
+
+# at: Settings > Game > Console language, a language of the game. Keep the number
+en: Arabic (21)
+to: Арабский (21)
+
+# at: Settings > Game > Console language, a language of the game. Keep the number
+en: French - Canada (22)
+to: Французский — Канада (22)
+
+# at: Settings > Game > Console language, a language of the game. Keep the number
+en: Czech (23)
+to: Чешский (23)
+
+# at: Settings > Game > Console language, a language of the game. Keep the number
+en: Hungarian (24)
+to: Венгерский (24)
+
+# at: Settings > Game > Console language, a language of the game. Keep the number
+en: Greek (25)
+to: Греческий (25)
+
+# at: Settings > Game > Console language, a language of the game. Keep the number
+en: Romanian (26)
+to: Румынский (26)
+
+# at: Settings > Game > Console language, a language of the game. Keep the number
+en: Thai (27)
+to: Тайский (27)
+
+# at: Settings > Game > Console language, a language of the game. Keep the number
+en: Vietnamese (28)
+to: Вьетнамский (28)
+
+# at: Settings > Game > Console language, a language of the game. Keep the number
+en: Indonesian (29)
+to: Индонезийский (29)
+
+# at: Message box at PLAY, one line of the list of weak parts
+# note: %s = the name of the graphics card, or the text "only built-in graphics found"
+en: "  Graphics: %s. The game needs a real graphics card with 8 GB or more.\n"
+to: "  Видеокарта: %s. Игре нужна дискретная видеокарта с 8 ГБ или больше.\n"
+
+# at: Message box at PLAY, one line of the list of weak parts
+en: only built-in graphics found
+to: найдена только встроенная графика
+
+# at: Message box at PLAY, one line of the list of weak parts
+# note: %s = the name of the graphics card, %d = its memory
+en: "  Graphics: %s with %d GB of video memory. 8 GB or more is recommended.\n"
+to: "  Видеокарта: %s, видеопамять: %d ГБ. Рекомендуется 8 ГБ или больше.\n"
+
+# at: Message box at PLAY, one line of the list of weak parts
+# note: %d = the memory of the PC
+en: "  Memory: %d GB of RAM. 16 GB or more is recommended.\n"
+to: "  Память: %d ГБ RAM. Рекомендуется 16 ГБ или больше.\n"
+
+# at: Message box at PLAY, one line of the list of weak parts
+# note: %d = the number of threads
+en: "  Processor: %d threads. 8 or more is recommended.\n"
+to: "  Процессор, потоков: %d. Рекомендуется 8 или больше.\n"
+
+# at: Settings > Advanced (badge beside a folder) and Home page (red box)
+en: Folder not found
+to: Папка не найдена
+
+# at: Settings > Advanced (badge beside a folder) and Home page (red box)
+# note: %s = a file name
+en: Missing %s
+to: Не хватает: %s
+
+# at: Settings > Advanced (badge beside a folder) and Home page (red box)
+en: Missing portheon-patch.json
+to: Не хватает: portheon-patch.json
+
+# at: Settings > Advanced (badge beside a folder) and Home page (red box)
+# note: %s = a file name
+en: Ready (%s)
+to: Готово (%s)
+
+# at: Settings > Advanced (badge beside a folder) and Home page (red box)
+en: Not chosen yet
+to: Еще не выбрано
+
+# at: Settings > Advanced (badge beside a folder) and Home page (red box)
+en: Ready (.zar file, experimental)
+to: Готово (файл .zar, эксперимент)
+
+# at: Settings > Advanced (badge beside a folder) and Home page (red box)
+en: Not a .zar game file
+to: Это не файл игры .zar
+
+# at: Settings > Advanced (badge beside a folder) and Home page (red box)
+en: Game file not found
+to: Файл игры не найден
+
+# at: Settings > Advanced (badge beside a folder) and Home page (red box)
+en: Game folder not found
+to: Папка игры не найдена
+
+# at: Settings > Advanced (badge beside a folder) and Home page (red box)
+en: No eboot.bin in this folder
+to: В этой папке нет eboot.bin
+
+# at: Settings > Advanced (badge beside a folder) and Home page (red box)
+# note: %s = the number of the game on the PlayStation Store. Used inside "This is %s, not UFC 6" and "The folder you chose is %s."
+en: another game (%s)
+to: другая игра (%s)
+
+# at: Settings > Advanced (badge beside a folder) and Home page (red box)
+# note: %s = "UFC 5" or "another game (...)"
+en: This is %s, not UFC 6
+to: Это %s, а не UFC 6
+
+# at: Settings > Advanced (badge beside a folder) and Home page (red box)
+en: Folder found
+to: Папка найдена
+
+# at: Settings > Advanced (badge beside a folder) and Home page (red box)
+en: eboot.bin found, but it does not look like UFC 6
+to: eboot.bin найден, но это не похоже на UFC 6
+
+# at: Settings > Advanced (badge beside a folder) and Home page (red box)
+en: No AMD FSR files in the fsr folder
+to: В папке fsr нет файлов AMD FSR
+
+# at: Settings > Advanced (badge beside a folder) and Home page (red box)
+en: No nvngx_dlss.dll in this folder
+to: В этой папке нет nvngx_dlss.dll
+
+# at: Settings > Advanced (badge beside a folder) and Home page (red box)
+en: Missing (required for DLSS)
+to: Не найдено (нужно для DLSS)
+
+# at: Settings > Advanced (badge beside a folder) and Home page (red box)
+en: Missing (required for PS5 Pro + DLSS)
+to: Не найдено (нужно для PS5 Pro + DLSS)
+
+# at: Settings > Advanced (badge beside a folder) and Home page (red box)
+en: Missing (required for Optimized shaders)
+to: Не найдено (требует настройка «Оптимизированные шейдеры»)
+
+# at: Settings > Advanced (badge beside a folder) and Home page (red box)
+# note: %s = what is missing, for example "Missing kyty_emulator.exe"
+en: Launcher files are incomplete (%s). Extract the whole zip again into one folder.
+to: Не все файлы лаунчера на месте (%s). Распакуйте весь zip-архив заново в одну папку.
+
+# at: Settings > Advanced (badge beside a folder) and Home page (red box)
+# note: %s = "UFC 5" or "another game (...)"
+en: The folder you chose is %s. Choose your UFC 6 folder (the one with eboot.bin).
+to: В выбранной папке находится %s. Выберите папку с UFC 6 (ту, где лежит eboot.bin).
+
+# at: Settings > Advanced (badge beside a folder) and Home page (red box)
+en: That .zar file is missing or is not a game archive. Choose your UFC 6 folder or .zar file again.
+to: Этого файла .zar нет, или это не архив с игрой. Выберите папку с UFC 6 или файл .zar заново.
+
+# at: Settings > Advanced (badge beside a folder) and Home page (red box)
+en: That folder has no eboot.bin. Choose your UFC 6 folder (the one with eboot.bin).
+to: В этой папке нет eboot.bin. Выберите папку с UFC 6 (ту, где лежит eboot.bin).
+
+# at: Settings > Advanced (badge beside a folder) and Home page (red box)
+en: Choose your UFC 6 game folder (the one with eboot.bin) to play.
+to: Чтобы играть, выберите папку с UFC 6 (ту, где лежит eboot.bin).
+
+# at: Settings > Advanced (badge beside a folder) and Home page (red box)
+en: FSR needs AMD's files in the fsr folder beside the launcher. Extract the zip again or turn Upscaling off.
+to: Для FSR нужны файлы AMD в папке fsr рядом с лаунчером. Распакуйте zip-архив заново или выключите «Масштабирование».
+
+# at: Settings > Advanced (badge beside a folder) and Home page (red box)
+en: DLSS needs nvngx_dlss.dll in the dlss folder beside the launcher. Add it or turn Upscaling off.
+to: Для DLSS нужен nvngx_dlss.dll в папке dlss рядом с лаунчером. Добавьте его или выключите «Масштабирование».
+
+# at: Settings > Advanced (badge beside a folder) and Home page (red box)
+en: PS5 Pro + FSR needs AMD's FSR files in the fsr folder beside the launcher. Extract the zip again or turn off PS5 Pro.
+to: Для PS5 Pro + FSR нужны файлы AMD FSR в папке fsr рядом с лаунчером. Распакуйте zip-архив заново или выключите PS5 Pro.
+
+# at: Settings > Advanced (badge beside a folder) and Home page (red box)
+en: PS5 Pro + DLSS needs nvngx_dlss.dll in the dlss folder beside the launcher. Add it or turn off PS5 Pro.
+to: Для PS5 Pro + DLSS нужен nvngx_dlss.dll в папке dlss рядом с лаунчером. Добавьте его или выключите PS5 Pro.
+
+# at: Settings > Advanced (badge beside a folder) and Home page (red box)
+en: The shaders folder beside the launcher is missing. Extract the zip again or turn off Optimized shaders.
+to: Рядом с лаунчером нет папки shaders. Распакуйте zip-архив заново или выключите «Оптимизированные шейдеры».
+
+# at: Home page, the line under UFC 6
+# note: No frame-rate cap
+en: Uncapped
+to: Без лимита FPS
+
+# at: Home page, the line under UFC 6
+# note: 1st %s = DLSS or FSR, 2nd %s = the Upscaler quality (translated), 3rd %s = 1080p and so on. Base PS5 = the picture of the normal PS5, not of the PS5 Pro
+en: Base PS5 · %s %s · %s
+to: Обычная PS5 · %s %s · %s
+
+# at: Home page, the line under UFC 6
+# note: 1st %s = DLSS or FSR, 2nd %s = the Upscaler quality (translated), 3rd %s = 1080p and so on
+en: %s %s · %s · without PS5 Pro if possible
+to: %s %s · %s · без PS5 Pro, если можно
+
+# at: Home page, the line under UFC 6
+# note: 1st %s = the size of the picture (1440p), 2nd %s = the size the 3D is drawn in
+en: %s native · %s 3D
+to: Вывод %s · 3D %s
+
+# at: Controls page, title of a group
+en: Face buttons
+to: Основные кнопки
+
+# at: Controls page, title of a group
+en: Shoulders and triggers
+to: Бамперы и курки
+
+# at: Controls page, title of a group
+en: D-pad
+to: Крестовина (D-pad)
+
+# at: Controls page, title of a group
+en: Left stick
+to: Левый стик
+
+# at: Controls page, title of a group
+en: Right stick
+to: Правый стик
+
+# at: Controls page, title of a group
+en: Other
+to: Прочее
+
+# at: Controls page, a button of the PS5 controller
+# note: The PS5 button
+en: Cross
+to: Крестик
+
+# at: Controls page, a button of the PS5 controller
+# note: The PS5 button
+en: Circle
+to: Кружок
+
+# at: Controls page, a button of the PS5 controller
+# note: The PS5 button
+en: Square
+to: Квадрат
+
+# at: Controls page, a button of the PS5 controller
+# note: The PS5 button
+en: Triangle
+to: Треугольник
+
+# at: Controls page, a button of the PS5 controller
+# note: A direction of a stick or of the D-pad
+en: Up
+to: Вверх
+
+# at: Controls page, a button of the PS5 controller
+# note: A direction
+en: Down
+to: Вниз
+
+# at: Controls page, a button of the PS5 controller
+# note: A direction
+en: Left
+to: Влево
+
+# at: Controls page, a button of the PS5 controller
+# note: A direction
+en: Right
+to: Вправо
+
+# at: Controls page, a button of the PS5 controller
+en: L3 (left stick click)
+to: L3 (клик левого стика)
+
+# at: Controls page, a button of the PS5 controller
+en: R3 (right stick click)
+to: R3 (клик правого стика)
+
+# at: Controls page, a button of the PS5 controller
+# note: The PS5 button, printed so on the controller
+en: Options
+to: =
+
+# at: Controls page, a button of the PS5 controller
+en: Touchpad
+to: Тачпад
+
+# at: Controls page, a button of the PS5 controller
+en: Touchpad, right half
+to: Тачпад, правая половина
+
+# at: Controls page, a button of the player's controller
+en: A  /  Cross   (bottom button)
+to: A  /  Крестик   (нижняя кнопка)
+
+# at: Controls page, a button of the player's controller
+en: A / Cross
+to: A / Крестик
+
+# at: Controls page, a button of the player's controller
+en: B  /  Circle   (right button)
+to: B  /  Кружок   (правая кнопка)
+
+# at: Controls page, a button of the player's controller
+en: B / Circle
+to: B / Кружок
+
+# at: Controls page, a button of the player's controller
+en: X  /  Square   (left button)
+to: X  /  Квадрат   (левая кнопка)
+
+# at: Controls page, a button of the player's controller
+en: X / Square
+to: X / Квадрат
+
+# at: Controls page, a button of the player's controller
+en: Y  /  Triangle   (top button)
+to: Y  /  Треугольник   (верхняя кнопка)
+
+# at: Controls page, a button of the player's controller
+en: Y / Triangle
+to: Y / Треугольник
+
+# at: Controls page, a button of the player's controller
+en: D-pad up
+to: D-pad вверх
+
+# at: Controls page, a button of the player's controller
+en: D-pad down
+to: D-pad вниз
+
+# at: Controls page, a button of the player's controller
+en: D-pad left
+to: D-pad влево
+
+# at: Controls page, a button of the player's controller
+en: D-pad right
+to: D-pad вправо
+
+# at: Controls page, a button of the player's controller
+en: Left stick click
+to: LS / L3 (стик)
+
+# at: Controls page, a button of the player's controller
+en: Right stick click
+to: RS / R3 (стик)
+
+# at: Controls page, a button of the player's controller
+en: Start  /  Menu  /  Options
+to: =
+
+# at: Controls page, a button of the player's controller
+en: Start / Options
+to: =
+
+# at: Controls page, a button of the player's controller
+en: Back  /  View  /  Create
+to: =
+
+# at: Controls page, a button of the player's controller
+en: Back / Create
+to: =
+
+# at: Controls page, a button of the player's controller
+en: Paddle, upper right
+to: Лепесток, верхний правый
+
+# at: Controls page, a button of the player's controller
+en: Paddle upper right
+to: Верх. правый лепесток
+
+# at: Controls page, a button of the player's controller
+en: Paddle, upper left
+to: Лепесток, верхний левый
+
+# at: Controls page, a button of the player's controller
+en: Paddle upper left
+to: Верх. левый лепесток
+
+# at: Controls page, a button of the player's controller
+en: Paddle, lower right
+to: Лепесток, нижний правый
+
+# at: Controls page, a button of the player's controller
+en: Paddle lower right
+to: Нижн. правый лепесток
+
+# at: Controls page, a button of the player's controller
+en: Paddle, lower left
+to: Лепесток, нижний левый
+
+# at: Controls page, a button of the player's controller
+en: Paddle lower left
+to: Нижн. левый лепесток
+
+# at: Controls page, a button of the player's controller
+en: Extra button (mic or capture)
+to: Доп. кнопка (микрофон или запись)
+
+# at: Controls page, a button of the player's controller
+en: Extra button
+to: Доп. кнопка
+
+# at: Controls page, mouse speed (button)
+en: Slowest
+to: Мин.
+
+# at: Controls page, mouse speed (button)
+en: Slow
+to: Низкая
+
+# at: Controls page, mouse speed (button)
+en: Normal
+to: Обычная
+
+# at: Controls page, mouse speed (button)
+en: Fast
+to: Высокая
+
+# at: Controls page, mouse speed (button)
+en: Fastest
+to: Макс.
+
+# at: Controls page, name of a key
+en: Arrow up
+to: Стрелка вверх
+
+# at: Controls page, name of a key
+en: Arrow down
+to: Стрелка вниз
+
+# at: Controls page, name of a key
+en: Arrow left
+to: Стрелка влево
+
+# at: Controls page, name of a key
+en: Arrow right
+to: Стрелка вправо
+
+# at: Controls page, name of a key
+en: Left click
+to: ЛКМ
+
+# at: Controls page, name of a key
+en: Right click
+to: ПКМ
+
+# at: Controls page, name of a key
+en: Middle click
+to: Колесико (нажатие)
+
+# at: Controls page, name of a key
+en: Mouse back
+to: Мышь: назад
+
+# at: Controls page, name of a key
+en: Mouse forward
+to: Мышь: вперед
+
+# at: Controls page, name of a key
+# note: The space bar
+en: Space
+to: Пробел
+
+# at: Controls page, name of a key
+# note: a key of the number pad, %s = 7, +, Enter and so on
+en: Num %s
+to: =
+
+# at: Home page, small line in the big picture
+en: Last start: PS5 Pro mode kept, this game's code was not recognised.
+to: Прошлый запуск: режим PS5 Pro остался включен, код этой игры не распознан.
+
+# at: Home page, small line in the big picture
+en: Last start: FSR on base PS5.
+to: Прошлый запуск: FSR в режиме обычной PS5.
+
+# at: Home page, small line in the big picture
+en: Last start: DLSS on base PS5.
+to: Прошлый запуск: DLSS в режиме обычной PS5.
+
+# at: Home page, message after PLAY
+en: The game is already running.
+to: Игра уже запущена.
+
+# at: Home page, message after PLAY
+en: This CPU does not support AVX2, which the emulator needs (Intel Haswell / AMD Ryzen or newer).
+to: Этот процессор не поддерживает AVX2, а эмулятору он нужен (Intel Haswell / AMD Ryzen или новее).
+
+# at: Home page, message after PLAY
+# note: %.1f = a number like 9.5
+# note: The names of the Windows settings are what Windows calls them in your language
+en: Only %.1f GB of memory is left for programs (RAM + paging file); the game needs about 14 GB. Set a custom paging file of at least 16384 MB (Advanced system settings > Performance > Virtual memory; System managed is often too small) and restart Windows, or click PLAY again to try anyway.
+to: Для программ осталось только %.1f ГБ памяти (RAM + файл подкачки), а игре нужно около 14 ГБ. Задайте свой размер файла подкачки, не меньше 16384 МБ (Дополнительные параметры системы > Быстродействие > Виртуальная память; «Размер по выбору системы» часто слишком мал), и перезагрузите Windows. Или нажмите «ИГРАТЬ» еще раз, чтобы всё равно попробовать.
+
+# at: Home page, message after PLAY
+# note: %s = a file
+en: Could not read the patch file %s
+to: Не удалось прочитать файл патчей %s
+
+# at: Home page, message after PLAY
+# note: %s = a file
+en: Could not write %s
+to: Не удалось записать %s
+
+# at: Home page, message after PLAY
+# note: %s = a file
+en: Could not create the log %s
+to: Не удалось создать журнал %s
+
+# at: Home page, message after PLAY
+# note: %s = a file, %lu = the error number of Windows
+en: Could not start %s (error %lu).
+to: Не удалось запустить %s (ошибка %lu).
+
+# at: Home page, message after PLAY
+# note: in this order: file name, number of patches, " and FSR ..." or nothing, the time as a number, ". Crash report run ..." or nothing
+en: Started %s with %d patches%s. Log: _Logs\\%s_play.log%s
+to: Запущено: %s, патчей: %d%s. Журнал: _Logs\\%s_play.log%s
+
+# at: Home page, message after PLAY
+# note: Goes into "Started %s with %d patches%s": begins with a space
+en: " and FSR (this graphics card cannot run DLSS)"
+to: " (с FSR: эта видеокарта не поддерживает DLSS)"
+
+# at: Home page, message after PLAY
+# note: Goes to the end of "Started %s with ...": begins with a full stop
+en: . Crash report run (this run only): slower, Multi-thread rendering off; your settings are unchanged
+to: . Запуск с диагностикой (только этот): медленнее, «Многопоточный рендеринг» выключен; ваши настройки не изменились
+
+# at: After a crash: why the game closed
+en: Windows could not load one of the game's files, so it never started. An antivirus may have removed or blocked one (version.dll, winmm.dll). Extract the zip again into a new folder and allow that folder in your antivirus.
+to: Windows не удалось загрузить один из файлов игры, поэтому она так и не запустилась. Возможно, какой-то из них удалил или заблокировал антивирус (version.dll, winmm.dll). Распакуйте zip-архив заново в новую папку и добавьте ее в исключения антивируса.
+
+# at: After a crash: why the game closed
+# note: The launcher does not know whether it was the first start after an update: the "if" has to stay
+en: The game's window stopped answering, so it was closed. If this was the first start after an update, wait longer next time: the shaders are rebuilt then.
+to: Окно игры перестало отвечать, поэтому игра была закрыта. Если это был первый запуск после обновления, в следующий раз подождите подольше: при таком запуске шейдеры создаются заново.
+
+# at: After a crash: why the game closed
+# note: %s = English text of the engine: the card and what it lacks
+en: This graphics card cannot run the game (%s). Update its driver first. If that does not help, the game needs a newer card.
+to: Игра не может работать на этой видеокарте (%s). Сначала обновите ее драйвер. Если не поможет, игре нужна более новая видеокарта.
+
+# at: After a crash: why the game closed
+# note: Goes into "This graphics card cannot run the game (%s)"
+en: it lacks something the game needs
+to: в ней нет того, что нужно игре
+
+# at: After a crash: why the game closed
+en: Windows has no working Vulkan driver. Install the newest driver of your graphics card, then restart Windows.
+to: В Windows нет рабочего драйвера Vulkan. Установите последний драйвер видеокарты и перезагрузите Windows.
+
+# at: After a crash: why the game closed
+en: The PC's memory was full. Close other programs and browsers, then start the game again.
+to: Закончилась память ПК. Закройте другие программы и браузеры, затем запустите игру снова.
+
+# at: After a crash: why the game closed
+en: The memory was full. Close other games and browsers, or choose a lower quality or resolution.
+to: Закончилась память. Закройте другие игры и браузеры или уменьшите качество или разрешение.
+
+# at: After a crash: why the game closed
+en: The graphics card's memory was full. Choose a lower quality or resolution, and close other games and browsers.
+to: Закончилась видеопамять. Уменьшите качество или разрешение и закройте другие игры и браузеры.
+
+# at: After a crash: why the game closed
+en: The graphics driver stopped answering. Update the driver and undo any overclock. If it keeps happening, please report it.
+to: Драйвер видеокарты перестал отвечать. Обновите драйвер и уберите разгон, если он есть. Если это повторяется, сообщите нам, пожалуйста.
+
+# at: After a crash: why the game closed
+en: This .zar file has no eboot.bin at its top. Pack the game's own folder (the one with eboot.bin), not a folder around it, or choose the game folder instead.
+to: В корне этого файла .zar нет eboot.bin. Упакуйте саму папку игры (ту, где лежит eboot.bin), а не папку, в которой она находится, или выберите папку игры вместо файла.
+
+# at: After a crash: why the game closed
+en: A cheat or patch does not fit your game version. Turn the cheats off and start again.
+to: Чит или патч не подходит к вашей версии игры. Выключите читы и запустите снова.
+
+# at: After a crash: why the game closed
+# note: 1st %s = "NVIDIA's DLSS" or "AMD's FSR", 2nd %s = "FSR or Off" or "Off" (choices of the setting Upscaling)
+en: The game closed while %s started. Turn Upscaler without PS5 Pro mode off under Settings > Graphics. If it closes again, choose %s under Upscaling. Please report it with the log.
+to: Игра закрылась при запуске %s. Выключите «Масштабирование без режима PS5 Pro» в разделе Настройки > Графика. Если игра снова закроется, выберите %s в пункте «Масштабирование». Сообщите нам об этом, пожалуйста, и приложите журнал.
+
+# at: After a crash: why the game closed
+# note: Goes into "The game closed while %s started"
+en: NVIDIA's DLSS
+to: NVIDIA DLSS
+
+# at: After a crash: why the game closed
+# note: Goes into "The game closed while %s started"
+en: AMD's FSR
+to: AMD FSR
+
+# at: After a crash: why the game closed
+# note: Goes into "choose %s under Upscaling": Off is the choice of that setting, the same word
+en: FSR or Off
+to: FSR или Выкл.
+
+# at: After a crash: why the game closed
+# note: 1st %s = "NVIDIA's DLSS" or "AMD's FSR", 2nd %s = "FSR or Off" or "Off" (choices of the setting Upscaling)
+en: The game closed while %s started. Choose %s under Settings > Graphics > Upscaling. Please report it with the log.
+to: Игра закрылась при запуске %s. Выберите %s в разделе Настройки > Графика > Масштабирование. Сообщите нам об этом, пожалуйста, и приложите журнал.
+
+# at: After a crash: why the game closed
+en: The game closed while NVIDIA's DLSS started. Choose PS5 Pro + FSR or Off under Settings > Graphics. Please report it with the log.
+to: Игра закрылась при запуске NVIDIA DLSS. Выберите PS5 Pro + FSR или «Выкл.» в разделе Настройки > Графика. Сообщите нам об этом, пожалуйста, и приложите журнал.
+
+# at: After a crash: why the game closed
+en: The game closed while AMD's FSR started. Turn PS5 Pro mode off under Settings > Graphics. Please report it with the log.
+to: Игра закрылась при запуске AMD FSR. Выключите режим PS5 Pro в разделе Настройки > Графика. Сообщите нам об этом, пожалуйста, и приложите журнал.
+
+# at: After a crash: why the game closed
+en: The game closed while frame generation started. Turn Frame generation off under Settings > Graphics. Please report it with the log.
+to: Игра закрылась при запуске генерации кадров. Выключите «Генерация кадров» в разделе Настройки > Графика. Сообщите нам об этом, пожалуйста, и приложите журнал.
+
+# at: After a crash: why the game closed
+en: The game closed while NVIDIA's Streamline started. Turn Frame generation off under Settings > Graphics (and take KYTY_REFLEX=1 out of launcher-env.txt if you added it). Please report it with the log.
+to: Игра закрылась при запуске NVIDIA Streamline. Выключите «Генерация кадров» в разделе Настройки > Графика (и уберите KYTY_REFLEX=1 из launcher-env.txt, если добавляли). Сообщите нам об этом, пожалуйста, и приложите журнал.
+
+# at: After a crash: why the game closed
+en: Multi-thread rendering got stuck. Please report it with the log, and turn Multi-thread rendering off under Settings until then.
+to: Многопоточный рендеринг завис. Сообщите нам об этом, пожалуйста, и приложите журнал, а пока выключите «Многопоточный рендеринг» в настройках.
+
+# at: After a crash: why the game closed
+en: Multi-thread rendering read a draw command that the game had already replaced. Turn Multi-thread rendering off under Settings > Graphics, and please report it with the log.
+to: Многопоточный рендеринг прочитал команду отрисовки, которую игра уже заменила. Выключите «Многопоточный рендеринг» в разделе Настройки > Графика, сообщите нам об этом, пожалуйста, и приложите журнал.
+
+# at: After a crash: why the game closed
+en: The game used a draw command in a way this engine does not know yet. No setting changes that: please report it with the log.
+to: Игра использовала команду отрисовки способом, который этот эмулятор еще не поддерживает. Настройками это не исправить: сообщите нам, пожалуйста, и приложите журнал.
+
+# at: After a crash: what to try next
+# note: Goes into "Try this: %s, then play again."
+en: turn Upscaler without PS5 Pro mode off (Settings > Graphics)
+to: выключите «Масштабирование без режима PS5 Pro» (Настройки > Графика)
+
+# at: After a crash: what to try next
+# note: Goes in front of ". Play again: if the crash is gone, that was the cause."
+en: Upscaler without PS5 Pro mode is off now
+to: «Масштабирование без режима PS5 Pro» теперь выключено
+
+# at: After a crash: what to try next
+# note: Goes into "Try this: %s, then play again."
+en: turn Multi-thread rendering off (Settings > Graphics)
+to: выключите «Многопоточный рендеринг» (Настройки > Графика)
+
+# at: After a crash: what to try next
+# note: Goes in front of ". Play again: if the crash is gone, that was the cause."
+en: Multi-thread rendering is off now
+to: «Многопоточный рендеринг» теперь выключен
+
+# at: After a crash: what to try next
+# note: Goes into "Try this: %s, then play again."
+en: turn Frame generation off (Settings > Graphics)
+to: выключите «Генерация кадров» (Настройки > Графика)
+
+# at: After a crash: what to try next
+# note: Goes in front of ". Play again: if the crash is gone, that was the cause."
+en: Frame generation is off now
+to: «Генерация кадров» теперь выключена
+
+# at: After a crash: what to try next
+# note: Goes into "Try this: %s, then play again."
+en: choose PS5 Pro + FSR in place of DLSS (Settings > Graphics)
+to: выберите PS5 Pro + FSR вместо DLSS (Настройки > Графика)
+
+# at: After a crash: what to try next
+# note: Goes in front of ". Play again: if the crash is gone, that was the cause."
+en: DLSS is off now
+to: DLSS теперь выключен
+
+# at: After a crash: what to try next
+# note: Goes into "Try this: %s, then play again."
+en: turn Upscaling / PS5 Pro mode off (Settings > Graphics)
+to: выключите «Масштабирование / режим PS5 Pro» (Настройки > Графика)
+
+# at: After a crash: what to try next
+# note: Goes in front of ". Play again: if the crash is gone, that was the cause."
+en: FSR is off now
+to: FSR теперь выключен
+
+# at: After a crash: what to try next
+# note: Goes into "Try this: %s, then play again."
+en: turn Low latency off (Settings > Graphics)
+to: выключите «Низкая задержка» (Настройки > Графика)
+
+# at: After a crash: what to try next
+# note: Goes in front of ". Play again: if the crash is gone, that was the cause."
+en: Low latency is off now
+to: «Низкая задержка» теперь выключена
+
+# at: After a crash: what to try next
+# note: Goes into "Try this: %s, then play again."
+en: turn Online mode (Parsectagon) off (Settings > Game)
+to: выключите «Онлайн-режим (Parsectagon)» (Настройки > Игра)
+
+# at: After a crash: what to try next
+# note: Goes in front of ". Play again: if the crash is gone, that was the cause."
+en: Online mode is off now
+to: «Онлайн-режим» теперь выключен
+
+# at: After a crash: what to try next
+# note: Goes into "Try this: %s, then play again."
+en: turn Faster screen copy off (Settings > Graphics)
+to: выключите «Быстрое копирование на экран» (Настройки > Графика)
+
+# at: After a crash: what to try next
+# note: Goes in front of ". Play again: if the crash is gone, that was the cause."
+en: Faster screen copy is off now
+to: «Быстрое копирование на экран» теперь выключено
+
+# at: After a crash: what to try next
+# note: Goes into "Try this: %s, then play again."
+en: turn Faster controller reading off (Settings > Controls)
+to: выключите «Быстрый опрос геймпада» (Настройки > Управление)
+
+# at: After a crash: what to try next
+# note: Goes in front of ". Play again: if the crash is gone, that was the cause."
+en: Faster controller reading is off now
+to: «Быстрый опрос геймпада» теперь выключен
+
+# at: After a crash: what to try next
+# note: Goes into "Try this: %s, then play again."
+en: turn HDR10 output off (Settings > Display)
+to: выключите «Вывод HDR10» (Настройки > Экран)
+
+# at: After a crash: what to try next
+# note: Goes in front of ". Play again: if the crash is gone, that was the cause."
+en: HDR10 output is off now
+to: «Вывод HDR10» теперь выключен
+
+# at: After a crash: what to try next
+# note: 1st %s = "Frame generation off, " or nothing, 2nd %s = ", an Upscaler quality further right" or ", a lower Render resolution": together a list
+en: Settings that free memory: %sa lower Output resolution (Settings > Display)%s.
+to: Освободить память можно так: %sуменьшите «Разрешение вывода» (Настройки > Экран)%s.
+
+# at: After a crash: what to try next
+# note: Goes into "Settings that free memory": ends with a comma and a space
+en: "Frame generation off, "
+to: "выключите «Генерация кадров», "
+
+# at: After a crash: what to try next
+# note: Goes to the end of "Settings that free memory". Further right = further right in the row of choices
+en: , an Upscaler quality further right
+to: , в настройке «Качество масштабирования» выберите вариант правее
+
+# at: After a crash: what to try next
+# note: Goes to the end of "Settings that free memory"
+en: , a lower Render resolution
+to: , а также «Разрешение рендеринга»
+
+# at: After a crash: what to try next
+# note: %s = the name of the cheat, translated
+en: Try this: turn the cheat "%s" off (Cheats page), then play again. If it still crashes, the launcher names the next thing to try.
+to: Попробуйте так: выключите чит «%s» (страница «Читы») и запустите игру снова. Если она опять вылетит, лаунчер подскажет, что попробовать дальше.
+
+# at: After a crash: what to try next
+# at: Cheats > Economy, name of a cheat
+en: Unlock all gear, emotes and taunts
+to: Открыть всю экипировку, эмоции и насмешки
+
+# at: After a crash: what to try next
+# note: %s = "... is off now", for example "Frame generation is off now"
+en: %s. Play again: if the crash is gone, that was the cause.
+to: %s. Запустите игру снова: если вылетов больше нет, причина была в этом.
+
+# at: After a crash: what to try next
+# note: %s = what to do, for example "turn Frame generation off (Settings > Graphics)"
+en: Try this: %s, then play again. If it still crashes, the launcher names the next thing to try.
+to: Попробуйте так: %s и запустите игру снова. Если она опять вылетит, лаунчер подскажет, что попробовать дальше.
+
+# at: After a crash: what to try next
+# note: Goes into "Try this: %s, then play again."
+en: choose FSR in place of DLSS (Settings > Graphics)
+to: выберите FSR вместо DLSS (Настройки > Графика)
+
+# at: After a crash: what to try next
+en: Try this: turn the cheats off, then play again.
+to: Попробуйте так: выключите читы и запустите игру снова.
+
+# at: After a crash: what to try next
+en: None of the settings known to cause crashes was on, so there is nothing to turn off. The report is what helps here.
+to: Ни одна из настроек, из-за которых игра, по нашим данным, вылетает, не была включена, поэтому выключать нечего. Здесь поможет отчет.
+
+# at: Home page: why the game closed
+en: The game closed by itself. Its folder has no sce_sys\\param.json, so this copy of the game is probably not complete. Choose the folder with the complete game under Settings > Advanced.
+to: Игра закрылась сама. В ее папке нет sce_sys\\param.json, поэтому эта копия игры, вероятно, неполная. Выберите папку с полной игрой в разделе Настройки > Дополнительно.
+
+# at: Home page: why the game closed
+en: The game closed by itself, and the engine saw no error. If you did not get to play, the game's files may be incomplete. Please report it.
+to: Игра закрылась сама, и эмулятор не заметил ошибки. Если поиграть так и не удалось, возможно, не хватает файлов игры. Сообщите нам об этом, пожалуйста.
+
+# at: Home page, message after Report a problem
+# note: %s = a folder
+en: Could not create %s
+to: Не удалось создать %s
+
+# at: Home page, message after Report a problem
+# note: %s = the time as a number, %d = how many files are in it
+en: Report saved: _Reports\\UFC6-Report-%s.zip (%d files). Describe the problem in the GitHub page that opened and drag the zip into it.
+to: Отчет сохранен: _Reports\\UFC6-Report-%s.zip (файлов: %d). Опишите проблему на открывшейся странице GitHub и перетащите туда архив.
+
+# at: Home page, message after Report a problem
+# note: %s = the time as a number
+en: Report saved in _Reports\\UFC6-Report-%s. Zip that folder and attach it to the GitHub page that opened.
+to: Отчет сохранен в _Reports\\UFC6-Report-%s. Упакуйте эту папку в zip и приложите к открывшейся странице GitHub.
+
+# at: Short message at the bottom right
+en: Found your career's move data.
+to: Данные приемов вашей карьеры найдены.
+
+# at: Short message at the bottom right
+en: No career found in the game. Load your career (be in the career menus), then press Find.
+to: Карьера в игре не найдена. Загрузите карьеру, оставайтесь в ее меню и нажмите «Найти».
+
+# at: Short message at the bottom right
+en: UFC 6 is not running. Start it and load your career first.
+to: UFC 6 не запущена. Сначала запустите ее и загрузите карьеру.
+
+# at: Short message at the bottom right
+en: The career's move data is gone (career or game closed). Load your career and press Find.
+to: Данные приемов пропали (карьера или игра закрыта). Загрузите карьеру и нажмите «Найти».
+
+# at: Short message at the bottom right
+en: Read-only mode: nothing is written.
+to: Режим только для чтения: ничего не записывается.
+
+# at: Short message at the bottom right
+en: Press Find first, with your career loaded in the game.
+to: Сначала загрузите карьеру в игре и нажмите «Найти».
+
+# at: Short message at the bottom right
+en: The game could not be paused for the write. Nothing was changed.
+to: Не удалось приостановить игру для записи. Ничего не изменено.
+
+# at: Short message at the bottom right
+en: The move data could not be written. Press Find and try again.
+to: Не удалось записать данные приемов. Нажмите «Найти» и попробуйте снова.
+
+# at: Short message at the bottom right
+# note: %d = the level 0 to 5
+en: Those moves already are level %d.
+to: У этих приемов уже уровень %d.
+
+# at: Short message at the bottom right
+# note: 1st %d = 1, 2nd %d = the level. Used only for one move
+en: %d move set to level %d. Save the career to keep it.
+to: Изменен %d прием, новый уровень: %d. Сохраните карьеру, чтобы он остался.
+
+# at: Short message at the bottom right
+# note: 1st %d = how many moves (any number but 1), 2nd %d = the level. Where the word depends on the number, write "Moves changed: %d. New level: %d."
+en: %d moves set to level %d. Save the career to keep it.
+to: Изменено приемов: %d. Новый уровень: %d. Сохраните карьеру, чтобы он остался.
+
+# at: Short message at the bottom right
+# note: %s = the name of a cheat, translated
+en: "%s" could not be written into the game. Trying again; if it stays, start this tool as administrator.
+to: Не удалось записать в игру: «%s». Пробуем снова; если не получится, запустите лаунчер от имени администратора.
+
+# at: Short message at the bottom right
+# note: %d = 1
+en: Your game is another version: %d more cheat was found in it and can be used.
+to: У вас другая версия игры: в ней найден еще %d чит, его можно использовать.
+
+# at: Short message at the bottom right
+# note: %d = any number but 1. Where the word depends on the number, write "Cheats also found: %d."
+en: Your game is another version: %d more cheats were found in it and can be used.
+to: У вас другая версия игры. В ней найдено еще читов: %d. Их можно использовать.
+
+# at: Sidebar and page title, a group of cheats
+# note: Training camp in the career
+en: Training
+to: Тренировки
+
+# at: Sidebar and page title, a group of cheats
+# note: The career mode of the game: the word the game uses
+en: Career
+to: Карьера
+
+# at: Sidebar and page title, a group of cheats
+# note: Money in the career
+en: Economy
+to: Экономика
+
+# at: Sidebar and page title, a group of cheats
+# note: A group of cheats: for the fight
+en: Fight
+to: Бой
+
+# at: Cheats > Training, name of a cheat
+# note: Career mode: the points for training that a week gives
+en: Infinite weekly points
+to: Бесконечные недельные очки
+
+# at: Cheats > Training > Infinite weekly points, help text
+en: Camp points are not used up, also for simulated training.
+to: Очки тренировочных сборов не тратятся, в том числе при симуляции тренировок.
+
+# at: Cheats > Training, name of a cheat
+en: Always peak fitness
+to: Физическая форма всегда на пике
+
+# at: Cheats > Training > Always peak fitness, help text
+en: Fitness goes to the top at the next week advance, training or sparring.
+to: Форма (Fitness) поднимется до максимума при переходе на следующую неделю, тренировке или спарринге.
+
+# at: Cheats > Training, name of a cheat
+en: Training always gets rating A
+to: За тренировку всегда оценка A
+
+# at: Cheats > Training > Training always gets rating A, help text
+en: Every played drill is stored as the best result, however it went.
+to: Любое сыгранное упражнение засчитывается с лучшим результатом, как бы оно ни прошло.
+
+# at: Cheats > Training, name of a cheat
+en: Sparring can always be simulated
+to: Спарринг всегда можно симулировать
+
+# at: Cheats > Training > Sparring can always be simulated, help text
+# note: "Simulate" is a button in the game: use the word the game has in your language
+en: Simulate is offered for every session and pays the grade A reward.
+to: Симуляция (Simulate) доступна для каждого спарринга и дает награду за оценку A.
+
+# at: Cheats > Training, name of a cheat
+en: Moves level up instantly
+to: Приемы сразу прокачиваются
+
+# at: Cheats > Training > Moves level up instantly, help text
+en: A move jumps to level 5 the first time you land it in training, sparring or a fight.
+to: Прием сразу получает уровень 5, когда вы впервые проведете его на тренировке, в спарринге или в бою.
+
+# at: Cheats > Career, name of a cheat
+en: Free attribute upgrades
+to: Бесплатное улучшение характеристик
+
+# at: Cheats > Career > Free attribute upgrades, help text
+en: Upgrading an attribute does not use evolution points.
+to: Улучшение характеристик не тратит очки развития.
+
+# at: Cheats > Career, name of a cheat
+en: Free skill purchases
+to: Бесплатная покупка навыков
+
+# at: Cheats > Career > Free skill purchases, help text
+en: Buying a skill does not use evolution points.
+to: Покупка навыков не тратит очки развития.
+
+# at: Cheats > Career, name of a cheat
+en: No injuries
+to: Без травм
+
+# at: Cheats > Career > No injuries, help text
+en: Fights, sparring, training and social media can no longer injure your fighter.
+to: Бои, спарринги, тренировки и соцсети больше не могут травмировать вашего бойца.
+
+# at: Cheats > Career, name of a cheat
+en: Longevity never wears
+to: Долголетие не снижается
+
+# at: Cheats > Career > Longevity never wears, help text
+en: Fights and injuries no longer take longevity away.
+to: Бои и травмы больше не отнимают долголетие (Longevity).
+
+# at: Cheats > Economy, name of a cheat
+en: Money held at an amount
+to: Постоянная сумма денег
+
+# at: Cheats > Economy > Money held at an amount, help text
+en: Buy or earn anything once: your cash becomes this amount and stays there.
+to: Один раз купите или заработайте что угодно: у вас станет ровно столько денег, сколько задано ниже, и сумма не будет меняться.
+
+# at: Cheats > Economy, name of a cheat
+en: Fight hype always 100
+to: Хайп боя всегда 100
+
+# at: Cheats > Economy > Fight hype always 100, help text
+en: Hype jumps to 100 the next time anything changes it.
+to: При следующем изменении хайп сразу станет 100.
+
+# at: Cheats > Economy, name of a cheat
+en: Fan gains x10
+to: Прирост фанатов x10
+
+# at: Cheats > Economy > Fan gains x10, help text
+en: Every gain of fans is ten times bigger. Losses stay as they are.
+to: Каждый прирост фанатов в десять раз больше. Потери остаются прежними.
+
+# at: Cheats > Economy, name of a cheat
+en: Training camp hype x5
+to: Хайп за сборы x5
+
+# at: Cheats > Economy > Training camp hype x5, help text
+en: Hype earned in a training camp counts five times.
+to: Хайп, заработанный на тренировочных сборах, умножается на пять.
+
+# at: Cheats > Fight, name of a cheat
+en: Infinite stamina
+to: Бесконечная выносливость
+
+# at: Cheats > Fight > Infinite stamina, help text
+en: Stamina does not drain in fights.
+to: Выносливость в боях не тратится.
+
+# at: Cheats > Fight, name of a cheat
+en: No damage
+to: Без урона
+
+# at: Cheats > Fight > No damage, help text
+en: Health does not drop in fights (no knockouts from strikes).
+to: Здоровье в боях не падает (нокаутов от ударов нет).
+
+# at: Cheats > Economy > Unlock all gear, emotes and taunts, help text
+en: Every lockable customization item, emote and taunt counts as owned.
+to: Все закрытые предметы кастомизации, эмоции и насмешки считаются вашими.
+
+# at: Cheats > Economy, name of a cheat
+en: Show embargoed fighters
+to: Показать еще не вышедших бойцов
+
+# at: Cheats > Economy > Show embargoed fighters, help text
+en: Fighters held back for later release appear in fighter select. Switch on before starting the game.
+to: Бойцы, чей выход отложен, появятся в выборе бойца. Включайте до запуска игры.
+
+# at: Cheats > Economy, name of a cheat
+en: PRIDE match types
+to: Типы боя PRIDE
+
+# at: Cheats > Economy > PRIDE match types, help text
+en: Adds PRIDE, Vale Tudo and Kickboxing to the match type setting.
+to: Добавляет PRIDE, вале-тудо и кикбоксинг в настройку типа боя.
+
+# at: Cheats > Moves page, a group of moves
+# note: Punches and kicks
+en: Strikes
+to: Удары
+
+# at: Cheats > Moves page, a group of moves
+en: Takedowns
+to: Тейкдауны
+
+# at: Cheats > Moves page, a group of moves
+en: Submissions
+to: Сабмишены
+
+# at: Cheats > Moves page, a group of moves
+# at: Cheats > Moves page, kind of a move (small, beside its name)
+en: Clinch
+to: Клинч
+
+# at: Cheats > Moves page, a group of moves
+# note: Fighting on the ground
+en: Ground
+to: Партер
+
+# at: Cheats > Moves page, a group of moves
+# note: Strikes in a row
+en: Combos
+to: Комбо
+
+# at: Cheats > Moves page, name of a move
+en: Clinch Grapple Core
+to: Клинч: основы борьбы
+
+# at: Cheats > Moves page, name of a move
+en: Combos Boxing
+to: Комбо: бокс
+
+# at: Cheats > Moves page, name of a move
+en: Combos Kickboxing
+to: Комбо: кикбоксинг
+
+# at: Cheats > Moves page, name of a move
+en: Combos Muaythai
+to: Комбо: муай-тай
+
+# at: Cheats > Moves page, name of a move
+en: Combos Traditional
+to: Комбо: трад. единоборства
+
+# at: Cheats > Moves page, name of a move
+en: Ground Bjj Get Ups
+to: Партер, БЖЖ: подъемы
+
+# at: Cheats > Moves page, kind of a move (small, beside its name)
+# note: Getting up from the ground
+en: Get-up
+to: Подъем
+
+# at: Cheats > Moves page, name of a move
+en: Ground Bjj Reversals
+to: Партер, БЖЖ: реверсалы
+
+# at: Cheats > Moves page, kind of a move (small, beside its name)
+en: Reversal
+to: Реверсал
+
+# at: Cheats > Moves page, name of a move
+en: Ground Bjj Sweeps
+to: Партер, БЖЖ: свипы
+
+# at: Cheats > Moves page, kind of a move (small, beside its name)
+# note: Turning the opponent over from below, a wrestling and jiu-jitsu word
+en: Sweep
+to: Свип
+
+# at: Cheats > Moves page, name of a move
+en: Ground Bjj Transitions
+to: Партер, БЖЖ: переходы
+
+# at: Cheats > Moves page, kind of a move (small, beside its name)
+en: Transition
+to: Переход
+
+# at: Cheats > Moves page, name of a move
+en: Ground Wrestling Get Ups
+to: Партер, борьба: подъемы
+
+# at: Cheats > Moves page, name of a move
+en: Ground Wrestling Reversals
+to: Партер, борьба: реверсалы
+
+# at: Cheats > Moves page, name of a move
+en: Ground Wrestling Sweeps
+to: Партер, борьба: свипы
+
+# at: Cheats > Moves page, name of a move
+en: Ground Wrestling Transitions
+to: Партер, борьба: переходы
+
+# at: Cheats > Moves page, name of a move
+en: Submission Armbar
+to: Рычаг локтя (армбар)
+
+# at: Cheats > Moves page, name of a move
+en: Submission Arm Triangle
+to: Треугольник руками
+
+# at: Cheats > Moves page, name of a move
+en: Submission DArce Choke
+to: Удушение Д'Арсе
+
+# at: Cheats > Moves page, name of a move
+en: Submission Guillotine
+to: Гильотина
+
+# at: Cheats > Moves page, name of a move
+en: Submission Heel Hook
+to: Скручивание пятки
+
+# at: Cheats > Moves page, name of a move
+en: Submission Kimura
+to: Кимура
+
+# at: Cheats > Moves page, name of a move
+en: Submission Rnc
+to: Удушение сзади (RNC)
+
+# at: Cheats > Moves page, name of a move
+en: Submission Triangle
+to: Треугольник ногами
+
+# at: Cheats > Moves page, name of a move
+en: Clinch Strikes Hook Head
+to: Клинч: хук в голову
+
+# at: Cheats > Moves page, kind of a move (small, beside its name)
+en: Clinch strike
+to: Удар в клинче
+
+# at: Cheats > Moves page, name of a move
+en: Clinch Strikes Hook Body
+to: Клинч: хук в корпус
+
+# at: Cheats > Moves page, name of a move
+en: Clinch Strikes Uppercut Body
+to: Клинч: апперкот в корпус
+
+# at: Cheats > Moves page, name of a move
+en: Clinch Strikes Elbow Head
+to: Клинч: локоть в голову
+
+# at: Cheats > Moves page, name of a move
+en: Clinch Strikes Knee Head
+to: Клинч: колено в голову
+
+# at: Cheats > Moves page, name of a move
+en: Clinch Strikes Knee Body
+to: Клинч: колено в корпус
+
+# at: Cheats > Moves page, name of a move
+en: Clinch Strikes Knee Legs
+to: Клинч: колено по ногам
+
+# at: Cheats > Moves page, name of a move
+en: Clinch Strikes Uppercut Head
+to: Клинч: апперкот в голову
+
+# at: Cheats > Moves page, name of a move
+en: Grapple Strikes Straight Head
+to: Партер: прямой в голову
+
+# at: Cheats > Moves page, kind of a move (small, beside its name)
+en: Ground strike
+to: Удар в партере
+
+# at: Cheats > Moves page, name of a move
+en: Grapple Strikes Straight Body
+to: Партер: прямой в корпус
+
+# at: Cheats > Moves page, name of a move
+en: Grapple Strikes Hook Head
+to: Партер: хук в голову
+
+# at: Cheats > Moves page, name of a move
+en: Grapple Strikes Hook Body
+to: Партер: хук в корпус
+
+# at: Cheats > Moves page, name of a move
+en: Grapple Strikes Elbow Head
+to: Партер: локоть в голову
+
+# at: Cheats > Moves page, name of a move
+en: Grapple Strikes Hammer Head
+to: Партер: молот в голову
+
+# at: Cheats > Moves page, name of a move
+en: Grapple Strikes Knee Body
+to: Партер: колено в корпус
+
+# at: Cheats > Moves page, name of a move
+en: Shoots Singleleg
+to: Проход в одну ногу
+
+# at: Cheats > Moves page, name of a move
+en: Shoots Doubleleg
+to: Проход в две ноги
+
+# at: Cheats > Moves page, name of a move
+en: Shoots Doublelegcage
+to: Проход в две ноги у сетки
+
+# at: Cheats > Moves page, name of a move
+en: Shoots Singlelegcage
+to: Проход в одну ногу у сетки
+
+# at: Cheats > Moves page, name of a move
+en: Shoots Backclinch
+to: Проход в клинч со спины
+
+# at: Cheats > Moves page, name of a move
+en: Shoots Spear
+to: Проход: спир
+
+# at: Cheats > Moves page, name of a move
+en: Shoots Shove
+to: Проход: толчок
+
+# at: Cheats > Moves page, name of a move
+en: Wrestling Greco Takedowns
+to: Греко-римская борьба: тейкдауны
+
+# at: Cheats > Moves page, name of a move
+en: Bjj Judo Takedowns
+to: БЖЖ, дзюдо: тейкдауны
+
+# at: Cheats > Moves page, name of a move
+en: Defensive
+to: Защита от тейкдаунов
+
+# at: Cheats > Moves page, name of a move
+en: Grapple Strikes Uppercut Head
+to: Партер: апперкот в голову
+
+# at: Cheats > Moves page, name of a move
+en: Grapple Strikes Front Kick
+to: Партер: фронт-кик
+
+# at: Cheats > Moves page, name of a move
+en: Submission Von Flue
+to: Удушение фон Флю
+
+# at: Cheats > Moves page, name of a move
+en: Submission Imanari
+to: Иманари
+
+# ---- No longer in the launcher. Perhaps a text above is one of these, slightly changed. Delete them when done.
+#
+#   was en: Launcher for UFC 6
+#   was to: Лаунчер для UFC 6

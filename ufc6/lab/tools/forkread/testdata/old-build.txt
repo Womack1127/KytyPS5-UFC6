@@ -1,0 +1,5 @@
+launcher: v1.3.6
+fork-draws: forks=6100 worker-draws=233140 gpu-thread-draws=922224 whole-runs=6010 wait=212.4 ms stamps-moved=0 dropped-forks=41 dropped-draws=4662 fed=232240 left=3 taken-back=1 forks2=5800 worker2-draws=116570 dropped2=12 | stops: end=5700 image upload=310 view does not exist yet=49 worker waits=41 | not forked (draws in such runs 410000): short run=95000 texture view=20110 no pass=310
+drain-stats: something
+fork-draws: forks=5900 worker-draws=88000 gpu-thread-draws=820000 whole-runs=5810 wait=212.4 ms stamps-moved=0 dropped-forks=41 dropped-draws=1500 fed=320240 left=5 taken-back=1 forks2=5600 worker2-draws=44000 dropped2=12 | stops: end=5600 image upload=200 register table before its part=6 packet before its part=2 | not forked (draws in such runs 400000): short run=91000
+fork-draws: forks=100 worker-draws=1500 gpu-thread-draws=30000 whole-runs=10 wait=212.4 ms stamps-moved=0 dropped-forks=41 dropped-draws=0 fed=1400 left=0 taken-back=0 forks2=20 worker2-draws=750 dropped2=12 | stops: end=100 | not forked (draws in such runs 10000): short run=900

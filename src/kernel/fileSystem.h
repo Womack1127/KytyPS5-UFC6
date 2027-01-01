@@ -54,8 +54,15 @@ struct Lifecycle {
 
 void                  Mount(const std::filesystem::path& folder, const std::string& point);
 void                  Umount(const std::string& folder_or_point);
+// Mounts the game's own folder (or its .zar) as /app0 and /hostapp.
+void MountGameFolder(const std::filesystem::path& folder);
+// One line for the end of the log.
+void PrintGameFolderSummary();
 // Returns an empty path when the guest path has no mounted filesystem.
 std::filesystem::path GetRealFilename(const std::string& mounted_file_name);
+// The same for a file whose code is going to run: every place that loads a program or a module asks here. The game's own
+// file, also when a mod has one of that name (unless KYTY_MODS_CODE=1).
+std::filesystem::path GetRealCodeFilename(const std::string& mounted_file_name);
 
 int KYTY_SYSV_ABI     KernelOpen(const char* path, int flags, uint16_t mode);
 int KYTY_SYSV_ABI     KernelClose(int d);

@@ -1,5 +1,9 @@
+// KytyPS5-UFC6: https://github.com/Womack1127/KytyPS5-UFC6
+// Copyright (C) 2026 Womack1127. License: GPL-2.0, see LICENSE. This notice has to stay.
+
 #include "graphics/host_gpu/renderer/dlssg.h"
 
+#include "common/faultGuard.h"
 #include "common/switches.h"
 #include "common/threads.h"
 #include "graphics/host_gpu/graphicContext.h"
@@ -105,6 +109,10 @@ bool                  g_log_enabled   = false;
 bool                  g_on_logged     = false;
 std::atomic<bool>     g_reflex_active {false};
 std::atomic<uint32_t> g_sleep_inflight {0};
+// Reflex without frame generation: a swapchain exists that has been given the Reflex mode (see ApplyReflexMode),
+// and no wait is running already. Only then does the game's thread wait in slReflexSleep.
+std::atomic<bool>     g_reflex_swapchain_ready {false};
+std::atomic<bool>     g_reflex_sleep_busy {false};
 Common::Mutex         g_reflex_api_mutex;
 
 GraphicContext* g_graphics = nullptr;
@@ -416,9 +424,27 @@ bool LowLatencyRequested() {
 	return on;
 }
 
+// KYTY_REFLEX=0: KYTY_LOW_LATENCY keeps its limit of frames ahead and leaves Reflex out (Streamline is not loaded).
+// The launcher sets it since v1.3.7-test5: with Reflex on, the game closed while starting on two RTX 4090 PCs (#50).
+static bool ReflexWanted() {
+	static const bool on = [] {
+		const char* text = KYTY_GETENV("KYTY_REFLEX");
+		return text == nullptr || !(text[0] == '0' && text[1] == '\0');
+	}();
+	return on;
+}
+
 bool Load() {
 	const bool want_dlssg       = Requested();
-	const bool want_reflex_only = !want_dlssg && LowLatencyRequested() && !AmdFrameGenEnvSet();
+	const bool want_reflex_only = !want_dlssg && LowLatencyRequested() && !AmdFrameGenEnvSet() && ReflexWanted();
+	if (!want_dlssg && LowLatencyRequested() && !ReflexWanted()) {
+		static bool said = false;
+		if (!said) {
+			said = true;
+			std::printf("Reflex: off (KYTY_REFLEX=0); low latency keeps its limit of frames ahead\n");
+			std::fflush(stdout);
+		}
+	}
 	if (!want_dlssg && !want_reflex_only) {
 		return false;
 	}
@@ -563,7 +589,14 @@ bool Load() {
 	pref.logLevel           = g_log_enabled ? sl::LogLevel::eVerbose : sl::LogLevel::eDefault;
 	pref.logMessageCallback = g_log_enabled ? &StreamlineLogCallback : nullptr;
 
-	const sl::Result init_res = g_slInit(pref, sl::kSDKVersion);
+	const sl::Result init_res = [&] {
+		// #41: four of Streamline's files failed to start, and Windows does not say why.
+		std::printf("Streamline: starting\n");
+		const Common::FaultGuard::Watch watch("Streamline start");
+		return g_slInit(pref, sl::kSDKVersion);
+	}();
+	std::printf("Streamline: %s\n", sl::getResultAsStr(init_res));
+	std::fflush(stdout);
 	if (init_res != sl::Result::eOk) {
 		if (verbose_fail) {
 			std::printf("%s: not loaded: slInit failed (%s)\n", want_dlssg ? "DLSSG" : "Reflex",
@@ -798,6 +831,25 @@ bool CheckAdapter(vk::PhysicalDevice physical_device) {
 	return false;
 }
 
+// Reflex Low Latency + Boost: this emulator is CPU-bound on Thread_Gpu (~25-28 ms/frame) while GPU work is ~10-16 ms,
+// so Boost keeps GPU clocks up across CPU-bound idle gaps and shortens GPU/DLSS-G tail latency. useMarkersToOptimize
+// stays false to avoid oscillation from async Thread_Gpu jitter; frameLimitUs=0 defers pacing to VideoOut /
+// KYTY_DEBUG_FRAME_LIMIT_MS.
+// On Vulkan the mode belongs to the swapchain (VK_NV_low_latency2): Streamline 2.14.16 hands it to the swapchain that
+// exists at the call and does nothing when there is none (sl.chi/vknvll2.cpp, setSleepMode). So it has to be given
+// again to every new swapchain; given only before the first one, as until v1.3.7-test4, it never reached the driver.
+static sl::Result ApplyReflexMode() {
+	if (g_slReflexSetOptions == nullptr) {
+		return sl::Result::eErrorMissingOrInvalidAPI;
+	}
+	Common::LockGuard api_lock(g_reflex_api_mutex);
+	sl::ReflexOptions reflex_opts {};
+	reflex_opts.mode                 = sl::ReflexMode::eLowLatencyWithBoost;
+	reflex_opts.frameLimitUs         = 0;
+	reflex_opts.useMarkersToOptimize = false;
+	return g_slReflexSetOptions(reflex_opts);
+}
+
 bool Init(GraphicContext& graphics, const QueuePlan& queues) {
 	if (!g_loaded || g_slSetVulkanInfo == nullptr || g_sl_vkGetDeviceProcAddr == nullptr) {
 		return false;
@@ -904,18 +956,7 @@ bool Init(GraphicContext& graphics, const QueuePlan& queues) {
 		return false;
 	}
 
-	// Enable Reflex Low Latency + Boost: this emulator is CPU-bound on Thread_Gpu (~25-28 ms/frame)
-	// while GPU work is ~10-16 ms, so Boost keeps GPU clocks up across CPU-bound idle gaps and
-	// shortens GPU/DLSS-G tail latency. useMarkersToOptimize stays false to avoid oscillation from
-	// async Thread_Gpu jitter; frameLimitUs=0 defers pacing to VideoOut / KYTY_DEBUG_FRAME_LIMIT_MS.
-	if (g_slReflexSetOptions != nullptr) {
-		Common::LockGuard api_lock(g_reflex_api_mutex);
-		sl::ReflexOptions reflex_opts {};
-		reflex_opts.mode                 = sl::ReflexMode::eLowLatencyWithBoost;
-		reflex_opts.frameLimitUs         = 0;
-		reflex_opts.useMarkersToOptimize = false;
-		(void)g_slReflexSetOptions(reflex_opts);
-	}
+	(void)ApplyReflexMode(); // (Streamline remembers that Reflex is wanted; the swapchain gets it in CreateSwapchain.)
 
 	g_active    = true;
 	g_on_logged = false;
@@ -969,6 +1010,16 @@ bool CreateSwapchain(const vk::SwapchainCreateInfoKHR& create_info, bool hdr_act
 		out_images[i] = vk::Image(raw_images[i]);
 	}
 
+	if (!g_dlssg_enabled) {
+		// The new swapchain has no Reflex mode yet (see ApplyReflexMode). The game's thread waits again after it.
+		const sl::Result mode = ApplyReflexMode();
+		if (g_log_enabled) {
+			std::printf("Reflex: mode given to the swapchain (%s)\n", sl::getResultAsStr(mode));
+			std::fflush(stdout);
+		}
+		g_reflex_swapchain_ready.store(mode == sl::Result::eOk, std::memory_order_release);
+	}
+
 	g_swapchain_w          = vk_ci.imageExtent.width;
 	g_swapchain_h          = vk_ci.imageExtent.height;
 	g_log_window_tp        = Clock::now();
@@ -991,6 +1042,15 @@ bool CreateSwapchain(const vk::SwapchainCreateInfoKHR& create_info, bool hdr_act
 }
 
 void DestroySwapchain(vk::SwapchainKHR swapchain) {
+	if (!g_dlssg_enabled) {
+		// A wait the game's thread has asked this swapchain for must be over before the swapchain goes: Streamline
+		// waits up to 500 ms for the driver's signal outside its own lock (sl.chi/vknvll2.cpp, sleep).
+		g_reflex_swapchain_ready.store(false, std::memory_order_release);
+		const auto deadline = Clock::now() + std::chrono::milliseconds(600);
+		while (g_sleep_inflight.load(std::memory_order_acquire) > 0 && Clock::now() < deadline) {
+			Common::Thread::SleepMicro(200);
+		}
+	}
 	if (swapchain != nullptr && g_sl_destroy_swapchain != nullptr && g_device != VK_NULL_HANDLE) {
 		g_sl_destroy_swapchain(g_device, static_cast<VkSwapchainKHR>(swapchain), nullptr);
 	}
@@ -1055,7 +1115,15 @@ void BeginNextGuestFrame() {
 		return;
 	}
 	if (g_slReflexSleep != nullptr) {
-		(void)g_slReflexSleep(*next_token);
+		if (g_dlssg_enabled) {
+			(void)g_slReflexSleep(*next_token);
+		} else if (g_reflex_swapchain_ready.load(std::memory_order_acquire) &&
+		           !g_reflex_sleep_busy.exchange(true, std::memory_order_acq_rel)) {
+			// One wait at a time (two threads can end a frame: the GPU's flip and the game's own), and none
+			// while the swapchain is being replaced.
+			(void)g_slReflexSleep(*next_token);
+			g_reflex_sleep_busy.store(false, std::memory_order_release);
+		}
 	}
 	if (g_slPCLSetMarker != nullptr && g_reflex_active.load(std::memory_order_acquire)) {
 		(void)g_slPCLSetMarker(sl::PCLMarker::eSimulationStart, *next_token);
@@ -1461,6 +1529,9 @@ vk::Result Present(vk::SwapchainKHR swapchain, uint32_t image_index, vk::Semapho
 			    static_cast<double>(state.estimatedVRAMUsageInBytes) / (1024.0 * 1024.0);
 			// Shown = real frames times what the last present actually showed (2 with one generated frame).
 			const uint32_t shown_per_real = state.numFramesActuallyPresented;
+			if (shown_per_real > 1u) {
+				g_hud.fg_generated.fetch_add(static_cast<uint32_t>(g_log_generated_frames), std::memory_order_relaxed);
+			}
 			g_hud.fg_shown_x10.store(enable_fg && shown_per_real > 1u
 			                             ? static_cast<uint32_t>(static_cast<double>(g_log_real_frames) * shown_per_real * 10.0 / sec)
 			                             : 0u,
@@ -1487,6 +1558,7 @@ vk::Result Present(vk::SwapchainKHR swapchain, uint32_t image_index, vk::Semapho
 
 void Shutdown() {
 	g_reflex_active.store(false, std::memory_order_release);
+	g_reflex_swapchain_ready.store(false, std::memory_order_release);
 	if (g_slReflexSetOptions != nullptr) {
 		Common::LockGuard api_lock(g_reflex_api_mutex);
 		sl::ReflexOptions off_opts {};

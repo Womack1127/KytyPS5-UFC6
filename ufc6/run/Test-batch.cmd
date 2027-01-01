@@ -1,4 +1,6 @@
 @echo off
+rem KytyPS5-UFC6: https://github.com/Womack1127/KytyPS5-UFC6
+rem Copyright (C) 2026 Womack1127. License: GPL-2.0, see LICENSE. This notice has to stay.
 rem Test-batch: runs the 12-07 test list one after another (each game is a normal Play-perf run).
 rem Before each test it shows what to do and what to watch; after it, type what you saw (saved to _Logs).
 rem Run from an ADMIN PowerShell (test 4 uses Nsight). S skips a test, Q stops the batch.

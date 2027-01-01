@@ -1,4 +1,6 @@
 @echo off
+rem KytyPS5-UFC6: https://github.com/Womack1127/KytyPS5-UFC6
+rem Copyright (C) 2026 Womack1127. License: GPL-2.0, see LICENSE. This notice has to stay.
 rem Builds kyty_emulator the way the UFC 6 work was built: Release, clang-cl, LTO, Ninja, no Qt launcher.
 rem Needs Visual Studio 2022 Build Tools, CMake, Ninja, LLVM (clang-cl, lld-link) and glslang. Set LLVM_DIR and
 rem GLSLANG_DIR if they are not on PATH. Output: build\kyty_emulator.exe (copy it into ufc6\run as

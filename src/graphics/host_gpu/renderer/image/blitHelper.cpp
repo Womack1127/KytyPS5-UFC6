@@ -1,3 +1,7 @@
+// Changed in 2026 for KytyPS5-UFC6: https://github.com/Womack1127/KytyPS5-UFC6
+// Changes: Copyright (C) 2026 Womack1127, except where a comment or NOTICE.md names someone else.
+// License: this file's own (GPL-2.0, see LICENSE). This notice has to stay.
+
 #include "graphics/host_gpu/renderer/image/blitHelper.h"
 
 #include "common/assert.h"
@@ -5,6 +9,7 @@
 #include "gpu_blit_shaders/gpu_blit_fs_triangle_spv.h"
 #include "gpu_blit_shaders/gpu_blit_scale_spv.h"
 #include "graphics/host_gpu/graphicContext.h"
+#include "graphics/host_gpu/renderer/engineSets.h"
 #include "graphics/host_gpu/renderer/commandScheduler.h"
 #include "graphics/host_gpu/renderer/gpuZones.h"
 #include "graphics/host_gpu/renderer/image/image.h"
@@ -232,8 +237,7 @@ void BlitHelper::ReinterpretColorAsMsDepth(Image& source, Image& destination) {
 	descriptor_write.descriptorCount = 1;
 	descriptor_write.descriptorType  = vk::DescriptorType::eSampledImage;
 	descriptor_write.pImageInfo      = &descriptor_image;
-	command.pushDescriptorSetKHR(vk::PipelineBindPoint::eGraphics, m_pipeline_layout, 0, 1,
-	                             &descriptor_write);
+	PushEngineSet(command, vk::PipelineBindPoint::eGraphics, m_pipeline_layout, {1, &descriptor_write});
 	command.bindPipeline(vk::PipelineBindPoint::eGraphics,
 	                     GetPipeline({destination_info.samples, destination_info.pixel_format}));
 
@@ -362,8 +366,7 @@ void BlitHelper::ScaleColor(vk::CommandBuffer command, Image& source, vk::ImageV
 	descriptor_write.descriptorCount = 1;
 	descriptor_write.descriptorType  = vk::DescriptorType::eCombinedImageSampler;
 	descriptor_write.pImageInfo      = &descriptor_image;
-	command.pushDescriptorSetKHR(vk::PipelineBindPoint::eGraphics, m_scale_pipeline_layout, 0, 1,
-	                             &descriptor_write);
+	PushEngineSet(command, vk::PipelineBindPoint::eGraphics, m_scale_pipeline_layout, {1, &descriptor_write});
 	command.bindPipeline(vk::PipelineBindPoint::eGraphics, GetScalePipeline(destination_format));
 	// Target pixel centre p maps to source texel position p * source / destination, as uv.
 	const std::array<float, 2> uv_scale {

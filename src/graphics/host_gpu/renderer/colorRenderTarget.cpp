@@ -53,6 +53,18 @@ bool RenderExecutor::TargetReuseEnabled() {
 	return enabled && !(ab && AbFeatureOff());
 }
 
+// KYTY_GT_WHERE: what each slot's targets were made from, the last 8 (see GtWhere::LastTargets). Used by the GPU thread only.
+struct ColorTargetRegisters {
+	HW::RenderTarget registers;
+	uint32_t         mask               = 0;
+	uint32_t         slice_offset       = 0;
+	bool             ignore_target_mask = false;
+	bool             exact_format       = false;
+
+	bool operator==(const ColorTargetRegisters&) const = default;
+};
+static std::array<GtWhere::LastTargets<ColorTargetRegisters>, RENDER_COLOR_ATTACHMENTS_MAX> g_last_color_targets;
+
 // NOLINTNEXTLINE(readability-function-cognitive-complexity)
 void RenderExecutor::ResolveRenderColorTarget(CommandBuffer& buffer, RenderColorInfo& r,
                                               uint32_t         render_target_slice_offset,
@@ -103,6 +115,12 @@ void RenderExecutor::ResolveRenderColorTarget(CommandBuffer& buffer, RenderColor
 		}
 
 		return;
+	}
+	if (g_draw_phases.Placing()) [[unlikely]] { // KYTY_GT_WHERE: before the look-up, which may bring a new image. The tests are those above.
+		g_last_color_targets[rt_slot].Missed({rt, mask, render_target_slice_offset, ignore_target_mask, exact_format}, [&](const auto& last) {
+			return (!last.overlap || TextureCache::OverlapTargetsEnabled()) &&
+			       last.generation == m_context.GetTextureCache().RangeGeneration({last.address, last.size});
+		});
 	}
 	const auto samples = render_sample_count(rt.attrib.num_fragments);
 	if (samples == 0 || rt.attrib.num_samples != rt.attrib.num_fragments) {
@@ -395,6 +413,10 @@ void RenderExecutor::ResolveRenderColorTarget(CommandBuffer& buffer, RenderColor
 		source.overlap             = texture_cache.LastFindOverlap();
 		source.metadata_base_layer = metadata_base_layer;
 		source.target              = r;
+		if (g_draw_phases.Placing()) [[unlikely]] { // KYTY_GT_WHERE
+			g_last_color_targets[rt_slot].Note({rt, mask, render_target_slice_offset, ignore_target_mask, exact_format},
+			                                   r.desc.info.data.address, r.desc.info.data.size, generation, source.overlap);
+		}
 	}
 }
 

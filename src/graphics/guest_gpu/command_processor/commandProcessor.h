@@ -1,3 +1,7 @@
+// Changed in 2026 for KytyPS5-UFC6: https://github.com/Womack1127/KytyPS5-UFC6
+// Changes: Copyright (C) 2026 Womack1127, except where a comment or NOTICE.md names someone else.
+// License: this file's own (GPL-2.0, see LICENSE). This notice has to stay.
+
 #ifndef GRAPHICS_GUEST_GPU_COMMAND_PROCESSOR_COMMAND_PROCESSOR_H
 #define GRAPHICS_GUEST_GPU_COMMAND_PROCESSOR_COMMAND_PROCESSOR_H
 
@@ -210,6 +214,8 @@ public:
 	[[nodiscard]] uint64_t GetSubmitId() const { return m_submit_id; }
 	void                   SetSubmitId(uint64_t submit_id) { m_submit_id = submit_id; }
 	[[nodiscard]] bool     IsAsyncComputeQueue() const { return m_interrupt_event_id >= 0x20; }
+	// Null for every processor but the graphics queue's own.
+	[[nodiscard]] DrawForker* GetForker() const noexcept { return m_forker.get(); }
 	// Process is about to run the constant engine's stream (no draws to speculate) or not.
 	void SetConstantStream(bool constant) { m_constant_stream = constant; }
 	void SetSplitWorker(CmdSplitWorker* worker) noexcept { m_split_worker = worker; }
@@ -217,6 +223,8 @@ public:
 	void DrainSplitBackend(const char* reason = "other");
 	void RebindSchedulerRegisters() { GetScheduler().Begin(m_ctx, m_ucfg, m_sh_ctx); }
 	[[nodiscard]] bool IsRangeGpuDirtyHint(uint64_t vaddr, uint64_t size) const noexcept;
+	// KYTY_GT_WHERE, GPU thread: a register table is about to be read (GtStops).
+	void LookForStop(uint64_t vaddr, uint64_t size) const;
 
 private:
 	friend class DrawSpeculator;

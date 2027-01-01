@@ -16,6 +16,7 @@
 
 namespace {
 std::string           g_test_title = "PPSA21564";
+bool                  g_test_from_code = false;
 std::filesystem::path g_mounted_directory;
 std::map<std::string, std::filesystem::path> g_test_mounts;
 } // namespace
@@ -24,6 +25,9 @@ namespace Loader {
 bool SystemContentParamSfoGetString(const char*, std::string* value) {
 	*value = g_test_title;
 	return true;
+}
+bool SystemContentFromCode() {
+	return g_test_from_code;
 }
 void SymbolDatabase::Add(const SymbolResolve&, uint64_t, const std::string&) {}
 namespace Timer {
@@ -577,6 +581,21 @@ void TestClassicSaveParams() {
 	CHECK(params[0].mtime == nested_mtime);
 }
 
+// The saves of a game that was not recognized without its param.json, now that it is.
+void SavesOfAGameWithoutParam() {
+	const auto root = fs::path(SAVE_DATA_DIR);
+	CHECK(fs::create_directories(root / "UNKNOWN" / "career"));
+	g_test_title     = "PPSA23566";
+	g_test_from_code = true;
+	CHECK(get_title_id() == "PPSA23566");
+	CHECK(fs::exists(root / "PPSA23566" / "career") && !fs::exists(root / "UNKNOWN"));
+	CHECK(fs::create_directories(root / "UNKNOWN" / "other"));
+	CHECK(get_title_id() == "PPSA23566");
+	CHECK(!fs::exists(root / "PPSA23566" / "other"));
+	fs::remove_all(root / "UNKNOWN");
+	fs::remove_all(root / "PPSA23566");
+}
+
 void RunChild(const fs::path& executable, const char* mode) {
 #ifdef _WIN32
 	CHECK(_spawnl(_P_WAIT, executable.string().c_str(), executable.string().c_str(), mode,
@@ -599,6 +618,8 @@ int main(int argc, char** argv) {
 	if (argc == 2) {
 		if (std::string_view(argv[1]) == "write") {
 			WriteRestartFixture();
+		} else if (std::string_view(argv[1]) == "moved") {
+			SavesOfAGameWithoutParam();
 		} else {
 			CHECK(std::string_view(argv[1]) == "read");
 			ReadRestartFixture();
@@ -613,6 +634,7 @@ int main(int argc, char** argv) {
 	fs::current_path(temp);
 	RunChild(executable, "write");
 	RunChild(executable, "read");
+	RunChild(executable, "moved");
 	TestValidationAndScatter();
 	TestIsolationAndSync();
 	TestFailedWritePreservesSave();

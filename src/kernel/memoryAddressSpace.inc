@@ -1,3 +1,7 @@
+// Changed in 2026 for KytyPS5-UFC6: https://github.com/Womack1127/KytyPS5-UFC6
+// Changes: Copyright (C) 2026 Womack1127, except where a comment or NOTICE.md names someone else.
+// License: this file's own (GPL-2.0, see LICENSE). This notice has to stay.
+
 // Internal memory address-space helpers included by memory.cpp.
 // Kept in the same translation unit because they depend on memory.cpp-local helpers.
 
@@ -214,7 +218,11 @@ public:
 			return true;
 		}
 
-		std::shared_lock lock(m_mutex);
+		std::shared_lock lock(m_mutex, std::try_to_lock);
+		if (!lock.owns_lock()) {
+			// A thread writing the backing or changing the mappings (see StallPoint).
+			Common::LockContended("the game memory lock", [&lock] { lock.lock(); }, [&lock] { lock.unlock(); });
+		}
 #if defined(KYTY_VIRTUAL_MEMORY_ALLOCATION_TESTS)
 		if (g_test_backing_read != nullptr) {
 			g_test_backing_read(vaddr, size);
@@ -842,6 +850,13 @@ public:
 			}
 		}
 		return m_backing->TryReadSparseBacking(vaddr, data, size);
+	}
+
+	// Whether the range is committed memory without a backing. False, too, while a thread changes the mappings: a
+	// view that is just being unmapped in part is in neither table then, and its guest address cannot be read.
+	[[nodiscard]] bool TryIsPrivate(uint64_t vaddr, uint64_t size) {
+		std::shared_lock lock(m_mutex, std::try_to_lock);
+		return lock.owns_lock() && ContainsMappedUnlocked(vaddr, size, MappingType::Private);
 	}
 
 	bool BackingContains(uint64_t vaddr, uint64_t size) { return m_backing->Contains(vaddr, size); }

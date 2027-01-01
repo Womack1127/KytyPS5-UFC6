@@ -1,10 +1,16 @@
+// Changed in 2026 for KytyPS5-UFC6: https://github.com/Womack1127/KytyPS5-UFC6
+// Changes: Copyright (C) 2026 Womack1127, except where a comment or NOTICE.md names someone else.
+// License: this file's own (GPL-2.0, see LICENSE). This notice has to stay.
+
 #include "common/switches.h"
 #include "graphics/shader/recompiler/backend/spirv/spirvEmitterInternal.h"
 #include "graphics/shader/recompiler/ShaderRecompiler.h"
 #include "graphics/shader/recompiler/ir/BindlessBindings.h"
 
 #include <algorithm>
+#include <atomic>
 #include <bit>
+#include <cstdio>
 #include <cstdlib>
 
 namespace Libs::Graphics::ShaderRecompiler::Spirv::Emitter {
@@ -915,6 +921,12 @@ void DefineModule(EmitterState& state) {
 	if (fragment_barycentric) {
 		state.builder.RequireCapability(spv::CapabilityFragmentBarycentricKHR);
 		state.builder.RequireExtension("SPV_KHR_fragment_shader_barycentric");
+		static std::atomic_flag warned = ATOMIC_FLAG_INIT;
+		if (!FragmentBarycentric() && !warned.test_and_set()) {
+			std::printf("WARNING: a pixel shader needs barycentrics, which this graphics card does not "
+			            "have\n");
+			std::fflush(stdout);
+		}
 	}
 	state.builder.RequireExtension("SPV_KHR_float_controls");
 	state.builder.AddMemoryModel(physical_addresses

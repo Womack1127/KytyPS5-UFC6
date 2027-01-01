@@ -1,3 +1,7 @@
+// Changed in 2026 for KytyPS5-UFC6: https://github.com/Womack1127/KytyPS5-UFC6
+// Changes: Copyright (C) 2026 Womack1127, except where a comment or NOTICE.md names someone else.
+// License: this file's own (GPL-2.0, see LICENSE). This notice has to stay.
+
 #include "libs/libs.h"
 
 #include "common/logging/log.h"
@@ -262,6 +266,10 @@ namespace LibRtc {
 LIB_DEFINE(InitRtc_1);
 } // namespace LibRtc
 
+namespace LibVoice {
+LIB_DEFINE(InitVoice_1);
+} // namespace LibVoice
+
 namespace LibGen5 {
 LIB_DEFINE(InitVideoOut_1);
 namespace VrrStatus {
@@ -343,6 +351,7 @@ void InitAll(Loader::SymbolDatabase* s) {
 	VideoDec2::InitVideoDec2_1(s);
 	LibGen5::InitVideoOut_1(s);
 	LibGen5::VrrStatus::InitVideoOutVrrStatus_1(s);
+	LibVoice::InitVoice_1(s);
 	InitWebBrowserDialog_1(s);
 }
 

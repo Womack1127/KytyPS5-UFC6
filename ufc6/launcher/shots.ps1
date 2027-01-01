@@ -1,3 +1,6 @@
+# KytyPS5-UFC6: https://github.com/Womack1127/KytyPS5-UFC6
+# Copyright (C) 2026 Womack1127. License: GPL-2.0, see LICENSE. This notice has to stay.
+
 # Captures the interface in demo mode (made-up data, no game needed): one PNG per page into .\shots
 # Pages: 5=Home, 6=Display, 7=Graphics, 8=Audio, 9=Controls, 10=Game, 11=Advanced(collapsed), 12=Advanced(expanded), 0..4=Cheats
 param([string[]]$Pages = @('5', '6', '7', '8', '9', '10', '11', '12', '0', '1', '2', '3', '4'), [string]$Mode = '--demo', [string]$Exe = 'UFC6-Launcher.exe')

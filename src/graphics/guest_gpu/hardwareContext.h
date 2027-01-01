@@ -1,3 +1,7 @@
+// Changed in 2026 for KytyPS5-UFC6: https://github.com/Womack1127/KytyPS5-UFC6
+// Changes: Copyright (C) 2026 Womack1127, except where a comment or NOTICE.md names someone else.
+// License: this file's own (GPL-2.0, see LICENSE). This notice has to stay.
+
 #ifndef EMULATOR_INCLUDE_EMULATOR_GRAPHICS_HARDWARECONTEXT_H_
 #define EMULATOR_INCLUDE_EMULATOR_GRAPHICS_HARDWARECONTEXT_H_
 
@@ -398,6 +402,7 @@ struct DepthShaderControl {
 	bool     shader_dual_export_enable   = false;
 	bool     shader_execute_on_noop      = false;
 	bool     alpha_to_mask_disable       = false;
+	bool     depth_before_shader         = false;
 };
 
 struct AaConfig {

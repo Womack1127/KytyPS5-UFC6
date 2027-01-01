@@ -1,3 +1,7 @@
+// Changed in 2026 for KytyPS5-UFC6: https://github.com/Womack1127/KytyPS5-UFC6
+// Changes: Copyright (C) 2026 Womack1127, except where a comment or NOTICE.md names someone else.
+// License: this file's own (GPL-2.0, see LICENSE). This notice has to stay.
+
 #include "graphics/host_gpu/renderer/dispatchThreadGroups.h"
 
 #include "common/alignment.h"
@@ -5,6 +9,7 @@
 #include "common/switches.h"
 #include "gpu_tiler_shaders/dispatch_thread_groups_spv.h"
 #include "graphics/host_gpu/graphicContext.h"
+#include "graphics/host_gpu/renderer/engineSets.h"
 #include "graphics/host_gpu/renderer/drainStats.h"
 #include "graphics/host_gpu/vulkanCommon.h"
 
@@ -229,7 +234,7 @@ void DispatchThreadGroups::Record(vk::CommandBuffer command, const Buffer& argum
 	    .shader_low   = static_cast<uint32_t>(shader_hash),
 	};
 	command.bindPipeline(vk::PipelineBindPoint::eCompute, m_pipeline);
-	command.pushDescriptorSetKHR(vk::PipelineBindPoint::eCompute, m_pipeline_layout, 0, writes);
+	PushEngineSet(command, vk::PipelineBindPoint::eCompute, m_pipeline_layout, writes);
 	command.pushConstants(m_pipeline_layout, vk::ShaderStageFlagBits::eCompute, 0,
 	                      sizeof(shader_params), &shader_params);
 	command.dispatch(1, 1, 1);

@@ -1,4 +1,6 @@
 @echo off
+rem KytyPS5-UFC6: https://github.com/Womack1127/KytyPS5-UFC6
+rem Copyright (C) 2026 Womack1127. License: GPL-2.0, see LICENSE. This notice has to stay.
 rem White-screen check: Verify-white.cmd <launches> [ranges|base|plus] [full|win] [sync]  (plus: 1080p+ 1944x1096, else native 1080p)
 rem Each launch: test engine windowed at native 1080p, 75 s on the main menu, a screenshot, the game closed.
 rem "ranges" sets KYTY_GPU_WRITE_RANGES=1. Results: _Logs\verify_<time>_<n>.png and a white score per shot

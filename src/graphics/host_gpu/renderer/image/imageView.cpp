@@ -1,8 +1,13 @@
+// Changed in 2026 for KytyPS5-UFC6: https://github.com/Womack1127/KytyPS5-UFC6
+// Changes: Copyright (C) 2026 Womack1127, except where a comment or NOTICE.md names someone else.
+// License: this file's own (GPL-2.0, see LICENSE). This notice has to stay.
+
 #include "graphics/host_gpu/renderer/image/imageView.h"
 
 #include "common/assert.h"
 #include "graphics/host_gpu/graphicContext.h"
 #include "graphics/host_gpu/handleRegistry.h"
+#include "graphics/host_gpu/renderer/gtWhere.h"
 #include "graphics/host_gpu/renderer/image/image.h"
 
 namespace Libs::Graphics {
@@ -331,6 +336,7 @@ vk::ImageView Image::FindView(const ImageViewInfo& view_info, bool may_create) {
 	if (!may_create) {
 		return nullptr;
 	}
+	const GtWhere::Part place(GtWhere::Views); // KYTY_GT_WHERE
 
 	const bool format_compatible = normalized.format != vk::Format::eUndefined &&
 	                               ImageViewOps::FormatsCompatible(image.format, normalized.format);

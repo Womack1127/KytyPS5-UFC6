@@ -1,3 +1,7 @@
+// Changed in 2026 for KytyPS5-UFC6: https://github.com/Womack1127/KytyPS5-UFC6
+// Changes: Copyright (C) 2026 Womack1127, except where a comment or NOTICE.md names someone else.
+// License: this file's own (GPL-2.0, see LICENSE). This notice has to stay.
+
 #include "graphics/host_gpu/renderer/forkJoin.h"
 #include "graphics/host_gpu/renderer/hitStats.h"
 #include "graphics/guest_gpu/graphicsRun.h"
@@ -7,6 +11,7 @@
 #include "common/emulatorConfig.h"
 #include "common/logging/log.h"
 #include "common/profiler.h"
+#include "common/stallPoint.h"
 #include "common/stringUtils.h"
 #include "common/threads.h"
 #include "common/switches.h"
@@ -21,6 +26,9 @@
 #include "graphics/host_gpu/renderer/debug.h"
 #include "graphics/host_gpu/renderer/dlssg.h"
 #include "graphics/host_gpu/renderer/drainStats.h"
+#include "graphics/host_gpu/renderer/gtStops.h"
+#include "graphics/host_gpu/renderer/gtWhere.h"
+#include "graphics/host_gpu/renderer/hitchLine.h"
 #include "graphics/host_gpu/renderer/pipeline/shaderResourceBarrier.h"
 #include "graphics/host_gpu/renderer/render.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
@@ -511,6 +519,10 @@ void CommandProcessor::DrainSplitBackend(const char* reason) {
 	}
 }
 
+void CommandProcessor::LookForStop(uint64_t vaddr, uint64_t size) const {
+	m_renderer.GetBufferCache().LookForStop(GtStops::Registers, vaddr, size, g_gt_stops.NextItem());
+}
+
 bool CommandProcessor::IsRangeGpuDirtyHint(uint64_t vaddr, uint64_t size) const noexcept {
 	if (size == 0) {
 		return false;
@@ -573,7 +585,12 @@ static std::atomic<uint64_t> g_timestamp_anchor {0};
 // Debugging aid: KYTY_DEBUG_FRAME_LIMIT_MS=<ms> makes each flip wait until <ms> have passed since
 // the previous one, as a slow render thread would, to see how the game's timing copes with low
 // frame rates. With KYTY_DEBUG_FRAME_LIMIT_FILE=<path> it applies only while that file exists.
-static void DebugFrameLimit() {
+// Work recorded for this frame goes to the GPU before the wait, so the GPU finishes it meanwhile
+// instead of starting on it afterwards. KYTY_FRAME_LIMIT_SUBMIT=0 waits first, as before (A/B runs).
+static void DebugFrameLimit(CommandScheduler& scheduler) {
+	if (Common::Latency::Enabled()) {
+		Common::Latency::g_cutter.ReachedFlip();
+	}
 	DebugFrameRepeatFlip();
 	DrawRepeatFlip();
 	DebugWatchTick();
@@ -604,6 +621,16 @@ static void DebugFrameLimit() {
 		// Sleep up to the last millisecond and spin the rest: a late wake-up would otherwise cost
 		// a few percent of the frame rate.
 		const auto target = last + step;
+		static const bool submit_first = [] {
+			const char* value = KYTY_GETENV("KYTY_FRAME_LIMIT_SUBMIT");
+			return value == nullptr || std::strcmp(value, "0") != 0;
+		}();
+		// Not worth an extra submission when the wait is short.
+		if (submit_first &&
+		    target - std::chrono::steady_clock::now() > std::chrono::milliseconds(1)) {
+			scheduler.Flush();
+		}
+		const GtWhere::Scope place(GtWhere::Cap);
 		std::this_thread::sleep_until(target - std::chrono::milliseconds(1));
 		while (std::chrono::steady_clock::now() < target) {
 			_mm_pause();
@@ -749,6 +776,7 @@ void GuestGpu::ProcessCommands() {
 		}
 		// Commands run between packets on behalf of other threads.
 		DrainStats::Pm4OpScope op(DrainStats::NoPm4Op);
+		const GtWhere::Scope   place(GtWhere::Events);
 		command();
 	}
 }
@@ -760,16 +788,10 @@ void GuestGpu::SendCommandSync(Common::UniqueFunction<void>&& command) {
 		return;
 	}
 	std::binary_semaphore done {0};
-	const uint32_t        fork_worker = ForkWorker() ? 1u << t_fork->index : 0u;
-	if (fork_worker != 0) [[unlikely]] {
-		g_fork_worker_blocked.fetch_or(fork_worker, std::memory_order_acq_rel);
-	}
-	SendCommand([operation = std::move(command), &done, fork_worker]() mutable {
+	// KYTY_FORK_DRAWS: the GPU thread must not wait for its fork worker meanwhile.
+	const Common::StallScope stall("a command of the GPU thread");
+	SendCommand([operation = std::move(command), &done]() mutable {
 		operation();
-		if (fork_worker != 0) [[unlikely]] {
-			// Cleared on the GPU thread: its next guard waits for the worker again.
-			g_fork_worker_blocked.fetch_and(~fork_worker, std::memory_order_acq_rel);
-		}
 		done.release();
 	});
 	done.acquire();
@@ -822,12 +844,27 @@ void GuestGpu::SubmitFlipPreparation(uint64_t request_id) {
 	Enqueue(std::move(submission));
 }
 
+// KYTY_SUSPEND_POINT_AHEAD=1 (nmzik, KytyPS5 cc817b6): the game goes on with its next frame once its commands were
+// handed to the graphics card, not once the card finished them. It can be a frame further ahead then: more frames
+// where the card is the limit, and more time between a button and the picture. Off, because of the latter.
+static bool SuspendPointAhead() {
+	static const bool ahead = [] {
+		const char* text = KYTY_GETENV("KYTY_SUSPEND_POINT_AHEAD");
+		return text != nullptr && text[0] == '1';
+	}();
+	return ahead;
+}
+
 void GuestGpu::SuspendPoint() {
 	EXIT_IF(IsGpuThread() || CommandScheduler::InDeferredOperation());
 	// Do not hold a queue lock while waiting: asynchronous work may be needed to
 	// finish the preceding graphics frame. The first point returns immediately.
 	DrainStats::TraceQueue("game-suspend");
+	const uint64_t from_ns = Common::Latency::Enabled() ? Common::Latency::NowNs() : 0;
 	m_suspend_point_ready->acquire();
+	if (from_ns != 0) {
+		Common::Latency::g_game.NoteWait(Common::Latency::Suspend, from_ns, Common::Latency::NowNs());
+	}
 	DrainStats::TraceQueue("game-resumed");
 	Submission submission;
 	submission.type = SubmissionType::SuspendPoint;
@@ -924,6 +961,7 @@ void CommandProcessor::EndForkLane() {
 		std::span<const uint32_t> commands;
 		uint32_t&                 offset_dw;
 	} cursor {commands, offset_dw};
+	m_forker->CountDraw();
 	if (!(m_fork_lane_end == nullptr || m_forker->WouldScan(cursor.commands, cursor.offset_dw))) {
 		return;
 	}
@@ -1478,6 +1516,9 @@ void CommandProcessor::WaitRegMem(uint32_t func, const T* addr, T ref, T mask, u
 // whose first bytes are `value`.
 static void QueueSyncWrite(const char* kind, const void* address, uint64_t size, uint64_t value) {
 	CommandScheduler::NoteGuestLabel(reinterpret_cast<uint64_t>(address), size, value);
+	if (GtWhere::t_on) [[unlikely]] {
+		g_gt_stops.OwnWrite(reinterpret_cast<uint64_t>(address), address != nullptr ? size : 0u);
+	}
 	if (FrameCapture::IsActive()) [[unlikely]] {
 		FrameCapture::NoteEopWrite(reinterpret_cast<uint64_t>(address), size, value);
 	}
@@ -1733,7 +1774,13 @@ void GuestGpu::Enqueue(Submission submission) {
 	if (DrainStats::QueueSyncEnabled()) [[unlikely]] {
 		submission.enqueue_ns = DrainStats::TimelineNow();
 	}
+	if (DrainStats::Enabled()) {
+		Hitch::t_sends_work = true; // The graphics thread can wait for this one ("hitch:" line).
+	}
 	submission.async_stamp = CommandScheduler::AsyncStamp();
+	if (submission.queue_id == 0 && Common::Latency::Enabled()) {
+		submission.latency = Common::Latency::g_game.Take();
+	}
 	Common::LockGuard lock(m_queue_mutex);
 	EXIT_IF(!m_accepting);
 	submission.sequence = m_next_sequence++;
@@ -1872,6 +1919,11 @@ void GuestGpu::ThreadRun(void* data) {
 	StartThreadSampler("gpu");
 	ReserveCoreForCurrentThread(KYTY_GETENV("KYTY_GPU_CORE"), "gpu");
 	StartThreadDumper();
+	StartFreezeReporter();
+	GtWhere::Attach(); // KYTY_GT_WHERE
+	struct GtWhereEnd {
+		~GtWhereEnd() { GtWhere::Detach(); }
+	} gt_where_end;
 
 	// KYTY_DEBUG_QUEUES=1: every 5 s, for each queue with work, the submissions completed and the
 	// blocked passes in the window, the submissions pending, and the packet the last blocked pass
@@ -2233,6 +2285,13 @@ bool GuestGpu::Process(Submission& submission) {
 		cp.SetSubmitId(++m_submit_id);
 		cp.ResetDeCe();
 		cp.SetFlip({});
+		if (submission.queue_id == 0 && Common::Latency::Enabled()) {
+			if (submission.type == SubmissionType::SuspendPoint) {
+				Common::Latency::g_cutter.SuspendPoint(submission.latency);
+			} else {
+				Common::Latency::g_cutter.Commands(submission.latency);
+			}
+		}
 		if (submission.type == SubmissionType::Graphics) {
 			m_renderer.GetCommandScheduler().JoinAsyncHandedOver(submission.async_stamp);
 		}
@@ -2383,10 +2442,15 @@ bool GuestGpu::Process(Submission& submission) {
 			break;
 		case SubmissionType::SuspendPoint:
 			cp.EmitGlobalBarrier();
-			m_renderer.GetCommandScheduler().DeferPriorityOperation(
-			    [ready = m_suspend_point_ready] { ready->release(); });
+			if (!SuspendPointAhead()) {
+				m_renderer.GetCommandScheduler().DeferPriorityOperation(
+				    [ready = m_suspend_point_ready] { ready->release(); });
+			}
 			cp.BufferFlush();
 			cp.Reset();
+			if (SuspendPointAhead()) {
+				m_suspend_point_ready->release();
+			}
 			break;
 	}
 
@@ -2481,7 +2545,10 @@ Pm4ProcessResult CommandProcessor::Process(Pm4Execution&             execution,
 		m_submission_created_start = created;
 	}
 
-	ProcessPm4(execution);
+	{
+		const GtWhere::Scope place(GtWhere::Registers); // (In between: Events.)
+		ProcessPm4(execution);
+	}
 	DrainStats::SetPm4Op(DrainStats::NoPm4Op);
 	if (execution.m_buffer_stack.empty()) {
 		m_last_submission_created = pipelines.GraphicsPipelinesCreated() +
@@ -2636,9 +2703,112 @@ KYTY_PM4_NOINLINE static void VerifyPm4FastRegsRun(CommandProcessor& cp, const u
 	}
 }
 
+// KYTY_GT_WHERE, around each packet's handler: this thread's place, and the dry run's items and vertex tables (GtStops).
+namespace {
+constinit VertexTableReads g_gt_vertex_reads {}; // Of a draw that nobody prepared ahead.
+constinit GtWaitedReads    g_gt_waited_reads {};
+constinit GtShaderReads    g_gt_shader_reads {};
+} // namespace
+
+// By opcode: where this thread is in the packet's handler. 0, for most packets: they are no items, and nothing changes.
+constexpr uint8_t GtDraw = 0x80; // (In Registers until DrawPhaseTimer::Begin.)
+constexpr uint8_t GtNop  = 0x40; // (Its custom code says what it is.)
+static_assert(GtWhere::Registers == 0 && GtWhere::Kinds <= GtNop);
+static constexpr auto GtPlaces = [] {
+	std::array<uint8_t, 256> places {};
+	places[Pm4::IT_DISPATCH_DIRECT] = places[Pm4::IT_DISPATCH_INDIRECT] = GtWhere::Start; // Its next places: RenderExecutor::DispatchDirect.
+	for (const auto opcode: {Pm4::IT_EVENT_WRITE, Pm4::IT_EVENT_WRITE_EOP, Pm4::IT_EVENT_WRITE_EOS, Pm4::IT_RELEASE_MEM, Pm4::IT_ACQUIRE_MEM,
+	                         Pm4::IT_WRITE_DATA, Pm4::IT_DMA_DATA, Pm4::IT_COPY_DATA, Pm4::IT_WAIT_REG_MEM, Pm4::IT_WAIT_REG_MEM_64,
+	                         Pm4::IT_PFP_SYNC_ME, Pm4::IT_REWIND, Pm4::IT_SET_PREDICATION, Pm4::IT_COND_EXEC, Pm4::IT_GET_LOD_STATS}) {
+		places[opcode] = GtWhere::Events;
+	}
+	for (const auto opcode: {Pm4::IT_DRAW_INDEX_2, Pm4::IT_DRAW_INDEX_OFFSET_2, Pm4::IT_DRAW_INDEX_AUTO, Pm4::IT_DRAW_INDIRECT,
+	                         Pm4::IT_DRAW_INDEX_INDIRECT, Pm4::IT_DRAW_INDIRECT_MULTI, Pm4::IT_DRAW_INDEX_INDIRECT_MULTI,
+	                         Pm4::IT_DISPATCH_DRAW_PREAMBLE}) {
+		places[opcode] = GtDraw; // (IsDrawOpcode.)
+	}
+	places[Pm4::IT_NOP] = GtNop;
+	return places;
+}();
+static uint8_t GtNopPlace(uint32_t custom) {
+	return custom == Pm4::R_ZERO || custom == Pm4::R_PUSH_MARKER || custom == Pm4::R_POP_MARKER || custom == Pm4::R_CONTEXT_STATE ? GtWhere::Registers : GtWhere::Events;
+}
+
+static void GtLookAtVertexTables(const BufferCache& buffers, const VertexTableReads& tables, const GtWaitedReads* waited) {
+	for (uint32_t i = 0; i < tables.count; i++) {
+		const auto address = tables.reads[i].address;
+		const auto bytes   = tables.reads[i].dwords * sizeof(uint32_t);
+		buffers.LookForStop(GtStops::Vertices, address, bytes, g_gt_stops.NextItem() - 1u, waited);
+	}
+}
+
+// An item begins that the dry run wants to know of. A draw's or compute step's shader tables: those that were read ahead, and
+// those that this thread reads itself (GtWatchShaderReads, pipelineCache.cpp).
+KYTY_PM4_NOINLINE static void GtNoteItem(const BufferCache& buffers, uint8_t place) {
+	g_gt_stops.Items(buffers.GetWriteLog());
+	if (!g_gt_stops.Looking() || (place != GtDraw && place != GtWhere::Start)) {
+		return;
+	}
+	const auto* draw          = t_speculated_draw;
+	g_gt_shader_reads.buffers = &buffers;
+	g_gt_shader_reads.count   = 0;
+	t_gt_shader_reads         = &g_gt_shader_reads;
+	for (uint32_t i = 0; draw != nullptr && i < draw->read_set.count; i++) {
+		if (const auto& read = draw->read_set.ranges[i]; g_gt_shader_reads.First(read.address, read.size)) {
+			buffers.LookForStop(GtStops::Shaders, read.address, read.size, g_gt_stops.NextItem() - 1u);
+		}
+	}
+	if (place == GtWhere::Start) {
+		return;
+	}
+	if (draw != nullptr && draw->prepared.valid && draw->prepared.vertex_tables.complete) {
+		GtLookAtVertexTables(buffers, draw->prepared.vertex_tables, nullptr);
+	} else {
+		g_gt_vertex_reads.count    = 0;
+		g_gt_vertex_reads.complete = true;
+		g_gt_waited_reads.count    = 0;
+		t_vertex_table_reads       = &g_gt_vertex_reads;
+		t_gt_waited_reads          = &g_gt_waited_reads;
+	}
+}
+
+KYTY_PM4_NOINLINE static void GtLookBehindPacket(const BufferCache& buffers) {
+	t_vertex_table_reads = nullptr;
+	t_gt_shader_reads    = nullptr;
+	if (std::exchange(t_gt_waited_reads, nullptr) != nullptr) {
+		GtLookAtVertexTables(buffers, g_gt_vertex_reads, &g_gt_waited_reads);
+	}
+}
+
+// (On the GPU thread, with the switch on, for a packet that GtPlaces has.) If this is not 0, GtLeavePacket has to follow.
+static uint8_t GtEnterPacket(const BufferCache& buffers, uint8_t place, uint32_t custom) {
+	if (place != GtDraw) {
+		if (place == GtNop) {
+			place = GtNopPlace(custom);
+			if (place == 0) {
+				return 0;
+			}
+		}
+		GtWhere::Set(static_cast<GtWhere::Kind>(place));
+	}
+	if (g_gt_stops.Due()) [[unlikely]] {
+		GtNoteItem(buffers, place);
+	}
+	return place;
+}
+static void GtLeavePacket(const BufferCache& buffers) {
+	GtWhere::Set(GtWhere::Registers);
+	g_draw_phases.StopPlacing();
+	if (t_gt_shader_reads != nullptr) [[unlikely]] {
+		GtLookBehindPacket(buffers);
+	}
+}
+
 void CommandProcessor::ProcessPm4(Pm4Execution& execution) {
 	// KYTY_DEBUG_DRAW_PHASES: the time in each handler and between them (see Pm4OpTimer).
 	static const bool timed          = DrawPhaseTimer::Hash() != 0;
+	// That, or KYTY_GT_WHERE: something is to be done around each handler.
+	static const bool watched        = DrawPhaseTimer::Wanted() != 0;
 	static const bool cpx            = DrainStats::CpSplitStatsEnabled();
 	const bool        fast_regs      = Pm4FastRegsEnabled();
 	const bool        verify_fast    = VerifyPm4FastRegsEnabled();
@@ -2663,13 +2833,10 @@ void CommandProcessor::ProcessPm4(Pm4Execution& execution) {
 		}
 	} fork_lane_scope {*this, execution};
 	if (m_forker != nullptr && gpu_state != nullptr) [[unlikely]] {
-		m_forker->SetPump([gpu_state] {
-			if (gpu_state->m_pending_commands.load(std::memory_order_acquire) == 0) {
-				return false;
-			}
-			gpu_state->ProcessCommands();
-			return true;
+		m_forker->SetCommandsPending([gpu_state] {
+			return gpu_state->m_pending_commands.load(std::memory_order_acquire) != 0;
 		});
+		m_forker->Tick();
 	}
 	while (!execution.m_buffer_stack.empty()) {
 		if (m_fork_busy) [[unlikely]] {
@@ -2677,17 +2844,20 @@ void CommandProcessor::ProcessPm4(Pm4Execution& execution) {
 			                             gpu_state->m_pending_commands.load(std::memory_order_acquire) != 0);
 		}
 		if (gpu_state != nullptr) {
-			if (use_fast_regs) {
-				if (gpu_state->m_pending_commands.load(std::memory_order_acquire) != 0) [[unlikely]] {
-					gpu_state->ProcessCommands();
+			if (gpu_state->m_pending_commands.load(std::memory_order_acquire) != 0) [[unlikely]] {
+				if (m_fork_window_end != nullptr) [[unlikely]] {
+					// (Again: it can have come since ForkLoopCheck looked.)
+					ForkNote("gpu command");
 				}
-			} else {
 				gpu_state->ProcessCommands();
 			}
 		}
 		auto& cursor = execution.m_buffer_stack.back();
 		EXIT_IF(cursor.offset_dw > cursor.commands.size());
 		if (cursor.offset_dw == cursor.commands.size()) {
+			if (m_forker != nullptr) {
+				m_forker->BufferEnds(execution.m_buffer_stack.size() > 1);
+			}
 			execution.m_buffer_stack.pop_back();
 			continue;
 		}
@@ -2805,6 +2975,9 @@ void CommandProcessor::ProcessPm4(Pm4Execution& execution) {
 				counts = {};
 			}
 		}
+		if ((packet_header & 1u) != 0 && m_forker != nullptr) [[unlikely]] {
+			m_forker->Meets(packet, remaining_dw); // (Skipped or not, it ends a run.)
+		}
 		if ((packet_header & 1u) != 0 && ShouldSkipPredicatedPackets()) {
 			auto packet_dw = KYTY_PM4_LEN(packet_header);
 			EXIT_NOT_IMPLEMENTED(packet_dw == 0 || packet_dw > remaining_dw);
@@ -2866,12 +3039,21 @@ void CommandProcessor::ProcessPm4(Pm4Execution& execution) {
 			t_speculated_draw = m_speculator->Take(packet);
 		}
 		uint64_t handler_start = 0;
-		if (timed) [[unlikely]] {
-			handler_start = DrawPhaseTimer::Now();
-			if (handler_end != 0) {
-				g_pm4_ops.between += handler_start - handler_end;
+		uint8_t  gt_place      = 0;
+		if (watched) [[unlikely]] {
+			if (GtWhere::t_on) {
+				gt_place = GtPlaces[opcode & 0xffu];
+				if (gt_place != 0) {
+					gt_place = GtEnterPacket(m_renderer.GetBufferCache(), gt_place, KYTY_PM4_R(packet_header));
+				}
 			}
-			g_pm4_ops.outcome = Pm4OpTimer::Drawn;
+			if (timed) {
+				handler_start = DrawPhaseTimer::Now();
+				if (handler_end != 0) {
+					g_pm4_ops.between += handler_start - handler_end;
+				}
+				g_pm4_ops.outcome = Pm4OpTimer::Drawn;
+			}
 		}
 		// KYTY_DEBUG_CP_SPLIT_STATS: per-frame handler classes for the CP split (tl cpx).
 		uint64_t          cpx_start = 0;
@@ -2890,20 +3072,25 @@ void CommandProcessor::ProcessPm4(Pm4Execution& execution) {
 			                            : DrainStats::g_cpx_other)
 			    .fetch_add(cpx_end - cpx_start, std::memory_order_relaxed);
 		}
-		if (timed) [[unlikely]] {
-			handler_end       = DrawPhaseTimer::Now();
-			const auto ticks = handler_end - handler_start;
-			g_pm4_ops.ticks[opcode] += ticks;
-			g_pm4_ops.counts[opcode]++;
-			if (opcode == Pm4::IT_NOP) {
-				const auto r = KYTY_PM4_R(packet_header) & 63u;
-				g_pm4_ops.nop_ticks[r] += ticks;
-				g_pm4_ops.nop_counts[r]++;
+		if (watched) [[unlikely]] {
+			if (gt_place != 0) {
+				GtLeavePacket(m_renderer.GetBufferCache());
 			}
-			if (IsDrawOpcode(opcode)) {
-				const auto kind = opcode == Pm4::IT_DRAW_INDEX_AUTO ? 1u : 0u;
-				g_pm4_ops.outcome_ticks[kind][g_pm4_ops.outcome] += ticks;
-				g_pm4_ops.outcome_counts[kind][g_pm4_ops.outcome]++;
+			if (timed) {
+				handler_end       = DrawPhaseTimer::Now();
+				const auto ticks = handler_end - handler_start;
+				g_pm4_ops.ticks[opcode] += ticks;
+				g_pm4_ops.counts[opcode]++;
+				if (opcode == Pm4::IT_NOP) {
+					const auto r = KYTY_PM4_R(packet_header) & 63u;
+					g_pm4_ops.nop_ticks[r] += ticks;
+					g_pm4_ops.nop_counts[r]++;
+				}
+				if (IsDrawOpcode(opcode)) {
+					const auto kind = opcode == Pm4::IT_DRAW_INDEX_AUTO ? 1u : 0u;
+					g_pm4_ops.outcome_ticks[kind][g_pm4_ops.outcome] += ticks;
+					g_pm4_ops.outcome_counts[kind][g_pm4_ops.outcome]++;
+				}
 			}
 		}
 		if (speculated) {
@@ -2924,7 +3111,7 @@ void CommandProcessor::ProcessPm4(Pm4Execution& execution) {
 		cursor.offset_dw += packet_dw;
 		execution.m_made_progress = true;
 		// KYTY_FORK_DRAWS: the run of draws that follows this one may go to the fork worker.
-		if (m_forker != nullptr && (opcode == Pm4::IT_DRAW_INDEX_2 || opcode == Pm4::IT_DRAW_INDEX_OFFSET_2) &&
+		if (m_forker != nullptr && ForkRuns::RunDraw(opcode) &&
 		    execution.m_next_buffer.empty()) [[unlikely]] {
 			ForkAfterDraw(cursor.commands, cursor.offset_dw, speculated);
 		}
@@ -4293,6 +4480,7 @@ static void ExecuteEmitGlobalBarrier(RenderContext& renderer, uint32_t source) {
 		// the game orders dispatches, so the chain's pending access barrier is recorded here (advisor
 		// review 2026-10-22; without it dispatches ran unordered across CS partial flushes).
 		auto& buffer = scheduler.Current();
+		buffer.NoteGameOrder();
 		if (scheduler.Active() && !buffer.IsInvalid() && buffer.ComputeChainPending()) {
 			// KYTY_CHAIN_DEPS: a CS partial flush between placed-buffer dispatches waits only if a
 			// later dispatch needs it (CommandBuffer::DeferGuestFlush, ChainDeps in renderCompute.cpp).
@@ -4300,7 +4488,7 @@ static void ExecuteEmitGlobalBarrier(RenderContext& renderer, uint32_t source) {
 				DrainStats::NoteBarrier("compute-chain flush deferred (skipped)");
 				return;
 			}
-			(void)buffer.Handle();
+			buffer.FlushChain();
 		}
 		return;
 	}
@@ -4337,8 +4525,9 @@ static void ExecuteBreakComputeChain(RenderContext& renderer) {
 	}
 	Common::LockGuard lock(renderer.GetMutex());
 	auto&             buffer = scheduler.Current();
+	buffer.NoteGameOrder();
 	if (!buffer.IsInvalid() && buffer.ComputeChainPending()) {
-		(void)buffer.Handle();
+		buffer.FlushChain();
 	}
 }
 
@@ -4474,7 +4663,7 @@ void CommandProcessor::TriggerEvent(uint32_t event_type, uint32_t event_index,
 
 void CommandProcessor::Flip() {
 	DrainSplitBackend();
-	DebugFrameLimit();
+	DebugFrameLimit(GetScheduler());
 	if (GraphicsRunDebugDumpEnabled()) {
 		LOGF("CommandProcessor::Flip()\n");
 	}
@@ -4495,7 +4684,7 @@ void CommandProcessor::Flip() {
 
 void CommandProcessor::Flip(void* dst_gpu_addr, uint32_t value) {
 	DrainSplitBackend();
-	DebugFrameLimit();
+	DebugFrameLimit(GetScheduler());
 	auto& command = CurrentBuffer();
 
 	if (GraphicsRunDebugDumpEnabled()) {
@@ -4520,7 +4709,7 @@ void CommandProcessor::Flip(void* dst_gpu_addr, uint32_t value) {
 void CommandProcessor::FlipWithInterrupt(uint32_t eop_event_type, uint32_t cache_action,
                                          void* dst_gpu_addr, uint32_t value) {
 	DrainSplitBackend();
-	DebugFrameLimit();
+	DebugFrameLimit(GetScheduler());
 	auto& command = CurrentBuffer();
 
 	if (GraphicsRunDebugDumpEnabled()) {

@@ -1,0 +1,7 @@
+#version 450
+// KytyPS5-UFC6: https://github.com/Womack1127/KytyPS5-UFC6
+// Copyright (C) 2026 Womack1127. License: GPL-2.0, see LICENSE. This notice has to stay.
+
+// writeonly: the layer (1.3.275) counts a buffer a shader may also read as a read, and then sees no write at all.
+layout(set = 0, binding = 0) writeonly buffer B { vec4 position[]; };
+void main() { for (int i = 0; i < 3; i++) position[i] = vec4(i); }

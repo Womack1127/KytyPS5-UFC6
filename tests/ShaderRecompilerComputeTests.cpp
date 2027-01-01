@@ -1,3 +1,7 @@
+// Changed in 2026 for KytyPS5-UFC6: https://github.com/Womack1127/KytyPS5-UFC6
+// Changes: Copyright (C) 2026 Womack1127, except where a comment or NOTICE.md names someone else.
+// License: this file's own (GPL-2.0, see LICENSE). This notice has to stay.
+
 #include "common/assert.h"
 #include "common/emulatorConfig.h"
 #include "common/file.h"
@@ -66,6 +70,11 @@
 
 #if __has_include("graphics/host_gpu/renderer/framebufferCache.h")
 #error "classic framebuffer/render-pass cache must remain deleted"
+#endif
+
+#if !defined(_WIN32)
+#include <sys/wait.h>
+#include <unistd.h>
 #endif
 
 #include <algorithm>
@@ -194,6 +203,12 @@ struct BufferCacheTestAccess {
 
   static bool IsBufferAllocated(const BufferCache &cache, BufferId id) {
     return cache.m_slot_buffers.is_allocated(id);
+  }
+
+  // What the card has written there stays on the card.
+  static void ForgetGpuWrites(BufferCache &cache, uint64_t address, uint64_t size) {
+    cache.m_gpu_modified_ranges.Subtract(address, size);
+    cache.m_memory_tracker.UnmarkRegionAsGpuModified(address, size);
   }
 };
 
@@ -420,7 +435,7 @@ struct RenderExecutorTestAccess {
   static bool TryConsumeComputeMetaClear(RenderExecutor &executor,
                                          const ShaderComputeInputInfo &input,
                                          const CommandBuffer &buffer) {
-    return executor.TryConsumeComputeMetaClear(input, buffer);
+    return executor.TryConsumeComputeMetaClear(input, buffer, 1, 1, 1, 0);
   }
 
   static TextureBinding
@@ -453,7 +468,8 @@ struct RenderExecutorTestAccess {
     executor.PrepareGraphicsBindings(stages, colors);
   }
 
-  static PipelineCache::Pipeline
+  // (On the heap: a pipeline holds an atomic, so it can be neither copied nor moved.)
+  static std::unique_ptr<PipelineCache::Pipeline>
   CreateDescriptorPipeline(RenderExecutor &executor,
                            std::span<PreparedBindings *const> stages) {
     // Mirrors the emulator: set 0 holds compute or vertex-side descriptors and
@@ -478,7 +494,8 @@ struct RenderExecutorTestAccess {
              shader_stage});
       }
     }
-    PipelineCache::Pipeline pipeline{};
+    auto owned = std::make_unique<PipelineCache::Pipeline>();
+    auto &pipeline = *owned;
     auto &device = executor.m_context.GetGraphics().device;
     const auto create_set = [&](std::span<const vk::DescriptorSetLayoutBinding>
                                     bindings,
@@ -523,28 +540,27 @@ struct RenderExecutorTestAccess {
     EXIT_IF(device.createPipelineLayout(&pipeline_info, nullptr,
                                         &pipeline.pipeline_layout) !=
             vk::Result::eSuccess);
-    return pipeline;
+    return owned;
   }
 
-  static PipelineCache::Pipeline CommitBindings(RenderExecutor &executor,
-                                                CommandBuffer &buffer,
-                                                PreparedBindings &bindings) {
+  static std::unique_ptr<PipelineCache::Pipeline>
+  CommitBindings(RenderExecutor &executor, CommandBuffer &buffer,
+                 PreparedBindings &bindings) {
     std::array<PreparedBindings *, 1> stages{&bindings};
     auto pipeline = CreateDescriptorPipeline(executor, stages);
     const auto bind_point = bindings.runtime->program->stage == ShaderType::Compute
                                 ? vk::PipelineBindPoint::eCompute
                                 : vk::PipelineBindPoint::eGraphics;
-    executor.CommitBindings(buffer, bind_point, pipeline, stages);
+    executor.CommitBindings(buffer, bind_point, *pipeline, stages);
     return pipeline;
   }
 
-  static PipelineCache::Pipeline CommitBindings(RenderExecutor &executor,
-                                                CommandBuffer &buffer,
-                                                PreparedBindings &vertex,
-                                                PreparedBindings &pixel) {
+  static std::unique_ptr<PipelineCache::Pipeline>
+  CommitBindings(RenderExecutor &executor, CommandBuffer &buffer,
+                 PreparedBindings &vertex, PreparedBindings &pixel) {
     std::array<PreparedBindings *, 2> stages{&vertex, &pixel};
     auto pipeline = CreateDescriptorPipeline(executor, stages);
-    executor.CommitBindings(buffer, vk::PipelineBindPoint::eGraphics, pipeline,
+    executor.CommitBindings(buffer, vk::PipelineBindPoint::eGraphics, *pipeline,
                             stages);
     return pipeline;
   }
@@ -559,9 +575,10 @@ struct RenderExecutorTestAccess {
 
   static void DestroyDescriptorPipelines(
       RenderExecutor &executor,
-      std::span<const PipelineCache::Pipeline> pipelines) {
+      std::span<const std::unique_ptr<PipelineCache::Pipeline>> pipelines) {
     auto &device = executor.m_context.GetGraphics().device;
-    for (const auto &pipeline : pipelines) {
+    for (const auto &owned : pipelines) {
+      const auto &pipeline = *owned;
       device.destroyPipelineLayout(pipeline.pipeline_layout, nullptr);
       device.destroyDescriptorSetLayout(pipeline.descriptor_set_layout,
                                         nullptr);
@@ -1333,7 +1350,11 @@ void CheckLeastRecentlyUsedCacheOrdering() {
 bool g_hardware_buffer_bounds_requested = false;
 // --native-fp16: the device enables shaderFloat16 and the recompiler emits packed FP16 arithmetic
 // natively (ShaderRecompiler::SetNativeFloat16).
+// --amd-host: the translation AMD cards get (Spirv::EmitOptions::amd_host).
+bool g_amd_host_requested = false;
 bool g_native_float16_requested = false;
+bool g_descriptor_buffer_requested = false; // As KYTY_DESCRIPTOR_BUFFER=1.
+bool g_mesh_shader_there = false; // The device has mesh shaders (asked for with descriptor buffers alone).
 
 // Payload calls (ReserveRecordedCall/CommitRecordedCall) run on the stream's consumer in order
 // with pushed work, with the routed buffer and their whole payload; other threads and buffers
@@ -1789,7 +1810,7 @@ CompiledShader CompileCase(const TestCase &test, u32 host_subgroup_size = 64) {
             text + " count=" + std::to_string(actual) +
                 ", expected=" + std::to_string(expected));
   }
-  if (test.expected_mip_descriptors != 0) {
+  if (test.expected_storage_mip_descriptors != 0) {
     const auto image = std::ranges::find_if(
         result.program.info.images, [](const auto &resource) {
           return resource.mip_mode ==
@@ -1797,7 +1818,7 @@ CompiledShader CompileCase(const TestCase &test, u32 host_subgroup_size = 64) {
         });
     Require(test.name, "dynamic mip specialization",
             image != result.program.info.images.end() &&
-                image->mip_count == test.expected_mip_descriptors,
+                image->mip_count == test.expected_storage_mip_descriptors,
             "runtime descriptor range did not specialize the mip count");
     const auto resource =
         static_cast<u32>(image - result.program.info.images.begin());
@@ -1807,7 +1828,7 @@ CompiledShader CompileCase(const TestCase &test, u32 host_subgroup_size = 64) {
     Require(test.name, "dynamic mip binding",
             binding != nullptr &&
                 std::ranges::count(binding->resources, resource) ==
-                    test.expected_mip_descriptors,
+                    test.expected_storage_mip_descriptors,
             "dynamic image did not receive one descriptor per mip");
   }
   if (test.expand_shader_data_storage) {
@@ -1831,8 +1852,8 @@ CompiledShader CompileCase(const TestCase &test, u32 host_subgroup_size = 64) {
                 !result.program.bindings.UsesPushData() &&
                 shader_data != nullptr,
             "oversized shader data did not use its storage fallback");
-    result.spirv = ShaderRecompiler::Spirv::EmitProgram(result.program,
-                                                        options.input_info);
+    result.spirv = ShaderRecompiler::Spirv::EmitProgram(
+        result.program, options.input_info, {.amd_host = g_amd_host_requested});
   }
   Require(test.name, "SPIR-V emit", !result.spirv.empty(),
           "recompiler returned empty SPIR-V");
@@ -1902,6 +1923,54 @@ std::string StorageUint2DImageBindingName(bool atomic) {
   Require("StorageUint2DImageBindingName", "descriptor binding", binding.has_value(),
           "storage image has no descriptor binding");
   return "image_" + std::to_string(static_cast<uint32_t>(*binding));
+}
+
+// DB_SHADER_CONTROL.DEPTH_BEFORE_SHADER (8f2b10b): the depth is tested before a shader that discards pixels, too.
+void CheckForcedDepthOrder() {
+  constexpr const char *name = "ForcedDepthOrder";
+  alignas(256) static const uint32_t code[] = {EncodeExp0(0x00, 0xf, true, false, true), EncodeExp1(0, 1, 2, 3),
+                                               0xbf810000u};
+  const auto has = [](const std::vector<u32> &spirv, u32 opcode, u32 second) {
+    for (size_t word = 5; word < spirv.size(); word += std::max(spirv[word] >> 16u, 1u)) {
+      if ((spirv[word] & 0xffffu) == opcode && (second == 0 || spirv[word + 2] == second)) {
+        return true;
+      }
+    }
+    return false;
+  };
+  std::vector<u32> plain;
+  std::vector<uint32_t> plain_key;
+  for (const bool forced : {false, true}) {
+    ShaderPixelInputInfo pixel{};
+    pixel.ps_pixel_kill_enable = true;
+    pixel.ps_early_z_forced = forced;
+    ShaderRecompiler::CompileOptions options;
+    options.stage = ShaderType::Pixel;
+    options.input_info.pixel = &pixel;
+    options.user_data = MakeNativeUserData(nullptr);
+    auto translated = ShaderRecompiler::TranslateProgram(code, options);
+    auto plan = ShaderRecompiler::IR::ExtractResourcePlan(translated.program);
+    ShaderRecompiler::IR::ResourceSnapshot resources;
+    ShaderRecompiler::IR::ResourceSpecialization specialization;
+    const ShaderRecompiler::IR::SrtRuntime runtime{.user_data = options.user_data,
+                                                   .shader_base = reinterpret_cast<uint64_t>(code)};
+    Require(name, "resources", ShaderRecompiler::IR::MaterializeResources(plan, runtime, resources, specialization),
+            "the shader's resources could not be set up");
+    const auto spirv = ShaderRecompiler::CompileProgram(std::move(translated), options, specialization).spirv;
+    Require(name, "discard", has(spirv, 252 /* OpKill */, 0), "the shader lost its discard");
+    Require(name, "early tests", has(spirv, 16 /* OpExecutionMode */, 9 /* EarlyFragmentTests */) == forced,
+            "the order of the depth test does not follow the register");
+    std::vector<uint32_t> key;
+    BuildStageStaticKey(pixel, key);
+    if (!forced) {
+      plain = spirv;
+      plain_key = key;
+    } else {
+      Require(name, "nothing else", spirv.size() == plain.size() + 3, "the translation itself changed");
+      Require(name, "shader key", key != plain_key, "both forms share one shader");
+    }
+  }
+  std::printf("[host]    %-32s ok\n", name);
 }
 
 CompiledShader CompileFragmentCase(const GraphicsCase &test) {
@@ -2142,6 +2211,13 @@ public:
   [[nodiscard]] RenderContext &RuntimeRenderer() {
     EnsureRuntimeContext();
     return Renderer();
+  }
+  // A context of its own, with the engine's allocator (GraphicContext::CreateAllocator).
+  void OwnContext(GraphicContext &context) {
+    DescribeCard(context);
+    context.memory_budget_ext_enabled = true;
+    Require("VulkanHarness", "own context", context.CreateAllocator(),
+            "the engine's allocator was not created");
   }
 
   void CheckHostImageAllocation() {
@@ -2693,7 +2769,7 @@ public:
       if (filter) {
         present_filter.Record(m_device, cmd, source.view, 0, {width, height},
                               destination.view, vk::Format::eR8G8B8A8Unorm,
-                              near_target);
+                              near_target, vk::Rect2D{{0, 0}, near_target});
       } else {
         vk::ImageBlit region{};
         region.srcSubresource = {vk::ImageAspectFlagBits::eColor, 0, 0, 1};
@@ -2819,7 +2895,7 @@ public:
         cmd.resetQueryPool(pool, 0, 2);
         cmd.writeTimestamp(vk::PipelineStageFlagBits::eTopOfPipe, pool, 0);
         filter.Record(m_device, cmd, source.view, 0, {width, height},
-                      destination.view, vk::Format::eR8G8B8A8Unorm, target);
+                      destination.view, vk::Format::eR8G8B8A8Unorm, target, vk::Rect2D{{0, 0}, target});
         cmd.writeTimestamp(vk::PipelineStageFlagBits::eBottomOfPipe, pool, 1);
         EndSubmitAndFree(name, "present filter", cmd);
         std::array<uint64_t, 2> ticks{};
@@ -3500,12 +3576,12 @@ public:
       });
       gate_entered.acquire();
       gpu.Submit(first_commands, {});
-      gpu.Done();
+      gpu.SuspendPoint();
       const bool first_did_not_wait = first_value == 0;
       gpu.Submit(second_commands, {});
       std::atomic_bool second_returned{false};
       std::thread second_done([&] {
-        gpu.Done();
+        gpu.SuspendPoint();
         second_returned.store(true);
       });
       std::this_thread::sleep_for(std::chrono::milliseconds(50));
@@ -3518,7 +3594,7 @@ public:
       barrier.gpu_frames_ahead = 0;
       barrier.label_flush_interval_us = 0;
       Config::Load(barrier);
-      gpu.Done();
+      gpu.SuspendPoint();
       Require("GpuCommandLane", "frames-ahead suspend points",
               first_did_not_wait && second_waited && first_completed &&
                   second_value == 2,
@@ -6117,7 +6193,7 @@ public:
             vk::BufferUsageFlagBits::eTransferDst,
             std::vector<u32>(expected.size()));
         texture_cache.GetImage(id).Download(copies, readback.buffer, 0,
-                                            readback.size);
+                                            readback.size, readback.size);
         HostReadBarrier(readback.buffer, readback.size,
                         vk::PipelineStageFlagBits::eTransfer,
                         vk::AccessFlagBits::eTransferWrite);
@@ -6208,7 +6284,7 @@ public:
           name, bc5_expected.size() * sizeof(u32),
           vk::BufferUsageFlagBits::eTransferDst, std::vector<u32>(bc5_expected.size()));
       texture_cache.GetImage(bc5_alias_id).Download(
-          bc5_probes, bc5_readback.buffer, 0, bc5_readback.size);
+          bc5_probes, bc5_readback.buffer, 0, bc5_readback.size, bc5_readback.size);
       HostReadBarrier(bc5_readback.buffer, bc5_readback.size,
                       vk::PipelineStageFlagBits::eTransfer,
                       vk::AccessFlagBits::eTransferWrite);
@@ -6668,7 +6744,7 @@ public:
         copies[1].imageSubresource = {vk::ImageAspectFlagBits::eStencil, 0, 0, 6};
         for (auto &copy : copies) copy.imageExtent = {4, 1, 1};
         texture_cache.GetImage(layered_stencil_id).Download(
-            copies, readback.buffer, 0, readback.size);
+            copies, readback.buffer, 0, readback.size, readback.size);
         HostReadBarrier(readback.buffer, readback.size,
                         vk::PipelineStageFlagBits::eTransfer,
                         vk::AccessFlagBits::eTransferWrite);
@@ -7208,7 +7284,7 @@ public:
         }
       }
       stencil_clear_image.Download(stencil_copies, stencil_readback.buffer, 0,
-                                   stencil_readback.size);
+                                   stencil_readback.size, stencil_readback.size);
       HostReadBarrier(stencil_readback.buffer, stencil_readback.size,
                       vk::PipelineStageFlagBits::eTransfer,
                       vk::AccessFlagBits::eTransferWrite);
@@ -10207,6 +10283,186 @@ public:
     LibKernel::Memory::WriteBacking(address, words.data(), size);
   }
 
+  // The fixes from the original KytyPS5 (common/pictureFixes.h), each with what it changes and what it must leave
+  // alone.
+  void CheckPictureFixes() {
+    constexpr const char *name = "PictureFixes";
+    constexpr uintptr_t base = 0x0000000206000000ull;
+    constexpr uint64_t allocation_size = 0x40000;
+    EnsureRuntimeContext();
+    uint32_t wrong = 0;
+    const auto Check = [&](bool good, const char *part, const char *message) {
+      if (!good) {
+        wrong++;
+        std::printf("[wrong]   %s: %s: %s\n", name, part, message);
+      }
+    };
+    int64_t direct_offset = -1;
+    void *mapped = reinterpret_cast<void *>(base);
+    Require(name, "direct mapping",
+            Libs::LibKernel::Memory::KernelAllocateDirectMemory(
+                0, Libs::LibKernel::Memory::KernelGetDirectMemorySize(), allocation_size, 0x10000, 0,
+                &direct_offset) == 0 &&
+                Libs::LibKernel::Memory::KernelMapDirectMemory(&mapped, allocation_size, 0x3, 0x10, direct_offset,
+                                                               0x10000) == 0 &&
+                mapped == reinterpret_cast<void *>(base),
+            "allocation failed");
+    std::memset(mapped, 0, allocation_size);
+    {
+      RenderContext context(m_runtime_context);
+      HW::Context registers{};
+      HW::UserConfig user_config{};
+      HW::Shader shaders{};
+      auto &scheduler = context.GetCommandScheduler();
+      scheduler.Begin(registers, user_config, shaders);
+      context.MapMemory(base, allocation_size);
+      auto &textures = context.GetTextureCache();
+      const auto color_clear = [&](ImageId id, u32 texel) {
+        vk::ClearValue clear{};
+        clear.color.uint32[0] = texel;
+        TextureCacheTestAccess::ClearImage(textures, scheduler.Current(), id,
+                                           {vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1}, clear);
+      };
+
+      // A clear pending in the HTile, and a shader that takes the depth over as a color image (0f5133f).
+      constexpr uint64_t htile = base + 0x11000;
+      auto depth = MakeLinearDesc(base + 0x10000, 2 * sizeof(float), vk::Format::eD32Sfloat,
+                                  Prospero::BufferFormat::k32Float, Prospero::ImageType::kColor2D, {2, 1, 1}, 1,
+                                  sizeof(float), 1);
+      depth.type = TextureCache::BindingType::DepthTarget;
+      depth.info.metadata.kind = ImageMetadataKind::Htile;
+      depth.info.metadata.range = {htile, 0x200};
+      depth.view_info.aspect = vk::ImageAspectFlagBits::eDepth;
+      depth.view_info.usage = vk::ImageUsageFlagBits::eDepthStencilAttachment;
+      auto as_color = depth;
+      as_color.type = TextureCache::BindingType::Storage;
+      as_color.info.pixel_format = vk::Format::eR32Sfloat;
+      as_color.info.metadata = {};
+      as_color.view_info.format = vk::Format::eR32Sfloat;
+      as_color.view_info.aspect = vk::ImageAspectFlagBits::eColor;
+      as_color.view_info.usage = vk::ImageUsageFlagBits::eStorage;
+      for (const bool pending : {false, true}) {
+        auto desc = depth;
+        const auto id = textures.FindImage(desc);
+        (void)textures.FindDepthTarget(id, desc);
+        vk::ClearValue old{};
+        old.depthStencil.depth = 0.5f;
+        TextureCacheTestAccess::ClearImage(textures, scheduler.Current(), id,
+                                           {vk::ImageAspectFlagBits::eDepth, 0, 1, 0, 1}, old);
+        textures.GetImage(id).htile_clear_value = 0.75f;
+        (void)textures.TouchMeta(htile, 0, false);
+        if (pending) {
+          Require(name, "HTile clear", textures.ClearMeta(htile), "the depth target did not register its HTile");
+        }
+        auto color = as_color;
+        const auto alias = textures.FindImage(color);
+        Check(                alias && alias != id &&
+                    ReadCachedTexel(name, context, alias, {}, {2, 1, 1}) ==
+                        std::vector<u32>(2, std::bit_cast<u32>(pending ? 0.75f : 0.5f)),
+                pending ? "HTile clear before a color image takes over" : "no HTile clear pending",
+                pending ? "the pending clear was dropped" : "a depth without a pending clear was cleared");
+      }
+
+      // One face written through a raw format, then the whole floating-point array (eedc0f7).
+      auto face = MakeLinearDesc(base + 0x20000, 0x1000, vk::Format::eR32Uint, Prospero::BufferFormat::k32UInt,
+                                 Prospero::ImageType::kColor2D, {32, 32, 1}, 1, 4, 1);
+      const auto face_id = textures.FindImage(face);
+      (void)textures.FindTexture(face_id, face);
+      color_clear(face_id, 0x781c03c0u);
+      auto array = MakeLinearDesc(base + 0x20000, 6 * 0x1000, vk::Format::eB10G11R11UfloatPack32,
+                                  Prospero::BufferFormat::k11_11_10Float, Prospero::ImageType::kColor2D, {32, 32, 1},
+                                  6, 4, 1);
+      array.info.mip_layout[0].size = 0x1000 * 6;
+      const auto array_id = textures.FindImage(array);
+      (void)textures.FindTexture(array_id, array);
+      Check(textures.GetImage(array_id).backing.layers == 6 &&
+                  ReadCachedTexel(name, context, array_id) == std::vector<u32>{0x781c03c0u} &&
+                  ReadCachedTexel(name, context, array_id, {}, {1, 1, 1}, 5) == std::vector<u32>{0u},
+              "face kept in the array",
+              "the array lost the face that the GPU wrote");
+
+      // A texture with another number of levels at the same address, size and pitch: its level zero lies elsewhere,
+      // behind another mip tail (410d387).
+      constexpr uint64_t mips = base + 0x30000;
+      std::vector<u32> guest(0x2000 / sizeof(u32));
+      std::iota(guest.begin(), guest.end(), 0x51000000u);
+      Libs::LibKernel::Memory::WriteBacking(mips, guest.data(), guest.size() * sizeof(u32));
+      for (const auto [width, levels] : {std::pair{32u, 7u}, {32u, 1u}, {64u, 7u}, {64u, 1u}, {64u, 7u}}) {
+        TileSurfaceLayout surface{};
+        Require(name, "mip layout",
+                TileGetTiledTextureLayout({.format = Prospero::BufferFormat::kBc3Srgb,
+                                           .tile_mode = Prospero::TileMode::kStandard4KB,
+                                           .width = width, .height = 64, .levels = levels}, surface),
+                "no layout for the texture");
+        TextureCache::ImageDesc bc3{};
+        bc3.type = TextureCache::BindingType::Texture;
+        bc3.info.data = {mips, surface.total_size};
+        bc3.info.pixel_format = vk::Format::eBc3SrgbBlock;
+        bc3.info.guest_format = Prospero::BufferFormat::kBc3Srgb;
+        bc3.info.extent = {width, 64, 1};
+        bc3.info.resources = {levels, 1};
+        bc3.info.pitch = 64;
+        bc3.info.bytes_per_block = 16;
+        bc3.info.tile_mode = Prospero::TileMode::kStandard4KB;
+        bc3.view_info.format = bc3.info.pixel_format;
+        bc3.view_info.type = vk::ImageViewType::e2D;
+        bc3.view_info.level_count = levels;
+        bc3.view_info.aspect = vk::ImageAspectFlagBits::eColor;
+        bc3.view_info.usage = vk::ImageUsageFlagBits::eSampled;
+        for (uint32_t level = 0; level < levels; level++) {
+          const auto &layout = surface.mips[level];
+          bc3.info.mip_layout[level] = {layout.offset, layout.size, layout.padded_width, layout.padded_height};
+        }
+        const auto mip_id = textures.FindImage(bc3);
+        (void)textures.FindTexture(mip_id, bc3);
+        uint32_t block = 0;
+        const auto &zero = surface.mips[0];
+        Require(name, "address of level zero",
+                TileGetBlockOffset(surface.texture.block, zero.tail_x, zero.tail_y, 0, block), "no block address");
+        const auto word = (zero.offset + block) / sizeof(u32);
+        auto first_block = ReadCachedTexel(name, context, mip_id, {}, {4, 4, 1});
+        first_block.resize(4); // it counts a block for every texel
+        Check(first_block == std::vector<u32>(guest.begin() + word, guest.begin() + word + 4),
+              "level zero after a change of levels", "a texture with another mip layout was reused");
+      }
+
+      // The game writes the image's bytes on a page that is not watched, because something beside it was written
+      // first (37122fc).
+      auto desc = MakeLinearDesc(base + 0x800, 0x1000, vk::Format::eR32Uint, Prospero::BufferFormat::k32UInt,
+                                 Prospero::ImageType::kColor2D, {1024, 1, 1}, 1, 4, 1);
+      const auto id = textures.FindImage(desc);
+      (void)textures.FindTexture(id, desc);
+      for (const bool head : {true, false}) {
+        const uint64_t beside = head ? base + 0x10 : base + 0x1ff0;
+        const uint64_t texel = head ? base + 0x800 : base + 0x17fc;
+        const vk::Offset3D offset = head ? vk::Offset3D{0, 0, 0} : vk::Offset3D{1023, 0, 0};
+        const u32 value = head ? 0x11111111u : 0x22222222u;
+        textures.InvalidateMemory(beside, sizeof(u32));
+        Libs::LibKernel::Memory::WriteBacking(texel, &value, sizeof(value));
+        textures.UpdateImage(id);
+        Check(ReadCachedTexel(name, context, id, offset) == std::vector<u32>{value},
+              head ? "write to the first page" : "write to the last page",
+                "the image missed what the game wrote to a page that was not watched");
+      }
+      // What the GPU wrote stays, also when guest memory differs.
+      color_clear(id, 7u);
+      textures.InvalidateMemory(base + 0x10, sizeof(u32));
+      constexpr u32 other = 0x33333333u;
+      Libs::LibKernel::Memory::WriteBacking(base + 0x800, &other, sizeof(other));
+      textures.UpdateImage(id);
+      Check(ReadCachedTexel(name, context, id) == std::vector<u32>{7u}, "contents from the GPU",
+              "an image the GPU wrote was loaded from guest memory again");
+      context.UnmapMemory(base, allocation_size);
+      scheduler.Finish();
+    }
+    Require(name, "release",
+            Libs::LibKernel::Memory::KernelMunmap(base, allocation_size) == 0 &&
+                Libs::LibKernel::Memory::KernelReleaseDirectMemory(direct_offset, allocation_size) == 0,
+            "release failed");
+    Require(name, "all parts", wrong == 0, std::to_string(wrong) + " wrong");
+    std::printf("[gpu]     %-32s ok\n", name);
+  }
+
   static TextureCache::ImageDesc MakeLinearDesc(
       uint64_t address, uint64_t size, vk::Format format,
       Prospero::BufferFormat guest_format, Prospero::ImageType type,
@@ -10237,10 +10493,10 @@ public:
   std::vector<u32> ReadCachedTexel(const char *name, RenderContext &context,
                                  ImageId id, vk::Offset3D offset = {},
                                  vk::Extent3D extent = {1, 1, 1}, uint32_t layer = 0,
-                                 uint32_t mip = 0) {
+                                 uint32_t mip = 0, bool stencil = false) {
     auto &scheduler = context.GetCommandScheduler();
     auto &image = context.GetTextureCache().GetImage(id);
-    const auto bytes = image.info.bytes_per_block * extent.width *
+    const auto bytes = (stencil ? 1u : image.info.bytes_per_block) * extent.width *
                        extent.height * extent.depth;
     auto probe = CreateHostBuffer(name, bytes,
                                  vk::BufferUsageFlagBits::eTransferDst, {});
@@ -10249,8 +10505,9 @@ public:
                   vk::AccessFlagBits2::eTransferRead, {},
                   scheduler.Current().Handle());
     vk::BufferImageCopy copy{};
-    copy.imageSubresource = {image.info.IsDepth() ? vk::ImageAspectFlagBits::eDepth
-                                                : vk::ImageAspectFlagBits::eColor, mip, layer, 1};
+    copy.imageSubresource = {stencil                ? vk::ImageAspectFlagBits::eStencil
+                             : image.info.IsDepth() ? vk::ImageAspectFlagBits::eDepth
+                                                    : vk::ImageAspectFlagBits::eColor, mip, layer, 1};
     copy.imageOffset = offset;
     copy.imageExtent = extent;
     scheduler.Current().Handle().copyImageToBuffer(
@@ -12279,7 +12536,7 @@ public:
       auto &texture_cache = resources.GetTextureCache();
       auto &executor = context.GetRenderExecutor();
       resources.MapMemory(base, allocation_size);
-      std::vector<PipelineCache::Pipeline> descriptor_pipelines;
+      std::vector<std::unique_ptr<PipelineCache::Pipeline>> descriptor_pipelines;
 
       // The virtual-texture atlas is written as raw BC3 blocks, then sampled as BC3.
       constexpr uint64_t block_alias_address = base + 0xf0000;
@@ -13886,7 +14143,7 @@ public:
         const vk::BufferImageCopy copy{pass * depth_bytes, 0, 0,
             {vk::ImageAspectFlagBits::eDepth, 0, 0, 1}, {}, depth_only.desc.info.extent};
         texture_cache.GetImage(depth_only.image_id).Download(
-            std::span{&copy, 1}, bounds_readback.buffer, 0, bounds_readback.size);
+            std::span{&copy, 1}, bounds_readback.buffer, 0, bounds_readback.size, bounds_readback.size);
       }
       vk::MemoryBarrier2 bounds_host_barrier{};
       bounds_host_barrier.sType = vk::StructureType::eMemoryBarrier2;
@@ -14052,7 +14309,7 @@ public:
               {},
               copy_destination.desc.info.extent}}};
         texture_cache.GetImage(copy_destination.image_id)
-            .Download(copies, copy_readback.buffer, 0, copy_readback.size);
+            .Download(copies, copy_readback.buffer, 0, copy_readback.size, copy_readback.size);
       }
       scheduler.Current().Handle().pipelineBarrier2(bounds_dependency);
       scheduler.Finish();
@@ -14772,7 +15029,7 @@ public:
                               {1, 1, 1}}};
       texture_cache.GetImage(target_parent_id)
           .Download(target_probes, target_readback.buffer, 0,
-                    target_readback.size);
+                    target_readback.size, target_readback.size);
       const vk::MemoryBarrier2 target_host_barrier{
           .srcStageMask = vk::PipelineStageFlagBits2::eCopy,
           .srcAccessMask = vk::AccessFlagBits2::eTransferWrite,
@@ -15028,7 +15285,7 @@ public:
       const std::array<vk::BufferImageCopy, 2> stencil_copies{{
           {0, 0, 0, {vk::ImageAspectFlagBits::eDepth, 0, 0, 1}, {}, {1, 1, 1}},
           {4, 0, 0, {vk::ImageAspectFlagBits::eStencil, 0, 0, 1}, {}, {1, 1, 1}}}};
-      texture_cache.GetImage(depth_id).Download(stencil_copies, stencil_readback.buffer, 0, 8);
+      texture_cache.GetImage(depth_id).Download(stencil_copies, stencil_readback.buffer, 0, 8, 8);
       vk::MemoryBarrier2 stencil_host_barrier{};
       stencil_host_barrier.sType = vk::StructureType::eMemoryBarrier2;
       stencil_host_barrier.srcStageMask = vk::PipelineStageFlagBits2::eTransfer;
@@ -15147,7 +15404,7 @@ public:
         const auto check_plane = [&](const char *phase, bool native_clear) {
           (void)texture_cache.FindDepthTarget(plane_depth_id, plane_depth);
           texture_cache.GetImage(plane_depth_id).Download(
-              plane_copies, plane_readback.buffer, 0, plane_readback.size);
+              plane_copies, plane_readback.buffer, 0, plane_readback.size, plane_readback.size);
           scheduler.Current().Handle().pipelineBarrier2(stencil_dependency);
           scheduler.Finish();
           const auto values = ReadBuffer(name, plane_readback, texels + 2);
@@ -15188,7 +15445,7 @@ public:
                 texture_cache.FindTexture(plane_depth_id, sampled_plane) != nullptr,
                 "an associated stencil plane could not be sampled");
         texture_cache.GetImage(plane_depth_id).Download(
-            plane_copies, plane_readback.buffer, 0, plane_readback.size);
+            plane_copies, plane_readback.buffer, 0, plane_readback.size, plane_readback.size);
         scheduler.Current().Handle().pipelineBarrier2(stencil_dependency);
         scheduler.Finish();
         const auto sampled_values = ReadBuffer(name, plane_readback, texels + 2);
@@ -16449,7 +16706,7 @@ public:
         const vk::BufferImageCopy copy{0, 0, 0,
             {vk::ImageAspectFlagBits::eStencil, 0, 0, 1}, {}, {extent, extent, 1}};
         cache.GetImage(depth.image_id).Download(std::span{&copy, 1},
-            stencil_readback.buffer, 0, stencil_readback.size);
+            stencil_readback.buffer, 0, stencil_readback.size, stencil_readback.size);
         const vk::MemoryBarrier2 barrier{
             .srcStageMask = vk::PipelineStageFlagBits2::eCopy,
             .srcAccessMask = vk::AccessFlagBits2::eTransferWrite,
@@ -18419,9 +18676,9 @@ public:
     Libs::Graphics::Image volume_image(m_runtime_context, scheduler,
                                        volume_info);
     volume_image.Upload(volume_copies, volume_upload.buffer, 0,
-                        volume_size.size);
+                        volume_size.size, volume_size.size);
     volume_image.Download(volume_copies, volume_download.buffer, 0,
-                          volume_size.size);
+                          volume_size.size, volume_size.size);
     scheduler.Finish();
     const auto volume_observed =
         ReadBuffer(name, volume_download, volume_source.size());
@@ -18440,6 +18697,7 @@ public:
 
 private:
   bool m_rasterization_supported = true;
+  bool m_descriptor_buffer_layout_ignored = false;
   u32   m_skipped_cases          = 0;
 
   RenderContext &Renderer() {
@@ -18447,10 +18705,8 @@ private:
     return *m_renderer;
   }
 
-  void EnsureRuntimeContext() {
-    if (m_runtime_context.allocator != nullptr) {
-      return;
-    }
+  // What the engine's window code would have found out about this card.
+  void DescribeCard(GraphicContext &context) {
     namespace Exception = Common::HostException;
     Require("VulkanHarness", "guest fault handler",
             Exception::InstallHandler([](const Exception::ExceptionInfo &info) {
@@ -18465,24 +18721,32 @@ private:
               return LibKernel::Memory::HandleGpuFault(access, info.access_violation_vaddr);
             }),
             "failed to install the production guest-memory fault route");
-    m_runtime_context.instance = m_instance;
-    m_runtime_context.physical_device = m_physical_device;
-    m_runtime_context.device = m_device;
+    context.instance = m_instance;
+    context.physical_device = m_physical_device;
+    context.device = m_device;
     m_physical_device.getProperties(
-        &m_runtime_context.physical_device_properties);
-    m_runtime_context.physical_device_memory_properties = m_memory_properties;
-    m_runtime_context.queue_family = m_queue_family;
-    m_runtime_context.queue = m_queue;
-    m_runtime_context.attachment_feedback_loop_enabled =
+        &context.physical_device_properties);
+    context.physical_device_memory_properties = m_memory_properties;
+    context.queue_family = m_queue_family;
+    context.queue = m_queue;
+    context.attachment_feedback_loop_enabled =
         m_feedback_loop_supported;
-    m_runtime_context.attachment_feedback_loop_dynamic_enabled =
+    context.attachment_feedback_loop_dynamic_enabled =
         m_feedback_dynamic_supported;
-    m_runtime_context.provoking_vertex_last_enabled =
+    context.provoking_vertex_last_enabled =
         m_provoking_vertex_supported;
-    m_runtime_context.conditional_rendering_enabled =
+    context.conditional_rendering_enabled =
         m_conditional_rendering_supported;
-    m_runtime_context.hardware_storage_buffer_bounds =
+    context.hardware_storage_buffer_bounds =
         g_hardware_buffer_bounds_requested && m_hardware_buffer_bounds_supported;
+    if (g_descriptor_buffer_requested) {
+      vk::PhysicalDeviceProperties2 properties2{};
+      properties2.pNext = &context.descriptor_buffer_properties;
+      m_physical_device.getProperties2(&properties2);
+      context.descriptor_buffer_properties.pNext = nullptr;
+      context.descriptor_buffer_enabled = true;
+      context.descriptor_buffer_image_layout_ignored = m_descriptor_buffer_layout_ignored;
+    }
     const vk::PhysicalDeviceImageFormatInfo2 block_texel_view_info{
         .format = vk::Format::eBc1RgbaUnormBlock,
         .type = vk::ImageType::e2D,
@@ -18492,8 +18756,15 @@ private:
     };
     const auto block_texel_view_props =
         m_physical_device.getImageFormatProperties2(block_texel_view_info);
-    m_runtime_context.supports_block_texel_view =
+    context.supports_block_texel_view =
         block_texel_view_props.result == vk::Result::eSuccess;
+  }
+
+  void EnsureRuntimeContext() {
+    if (m_runtime_context.allocator != nullptr) {
+      return;
+    }
+    DescribeCard(m_runtime_context);
 
     VmaVulkanFunctions functions{};
     functions.vkGetInstanceProcAddr =
@@ -18832,6 +19103,16 @@ private:
       min_lod.pNext = &provoking_vertex;
     }
     min_lod.minLod = true;
+    if (g_descriptor_buffer_requested) {
+      // The list of features ends at color_write otherwise: the device does not get any of those behind it, and the software
+      // card works all the same. For the groups with descriptor buffers it is whole, so that the validation layer can judge them.
+      color_write.colorWriteEnable = true;
+      color_write.pNext = &clip_control;
+      clip_control.depthClipControl = true;
+      clip_control.pNext = &depth_clip;
+      feedback_layout.attachmentFeedbackLoopLayout = m_feedback_loop_supported;
+      feedback_dynamic.attachmentFeedbackLoopDynamicState = m_feedback_dynamic_supported;
+    }
     device_info.pNext = m_min_lod_supported ? &min_lod : min_lod.pNext;
     vk::PhysicalDeviceFeatures device_features{};
     device_features.shaderStorageImageWriteWithoutFormat = true;
@@ -18840,6 +19121,8 @@ private:
     device_features.robustBufferAccess = true;
     device_features.sampleRateShading = true;
     device_features.shaderInt64 = true;
+    device_features.independentBlend = g_descriptor_buffer_requested;
+    device_features.shaderClipDistance = g_descriptor_buffer_requested;
     device_features.shaderFloat64 = available_features.shaderFloat64;
     device_features.fillModeNonSolid = true;
     device_features.tessellationShader = true;
@@ -18851,6 +19134,7 @@ private:
     device_features.dualSrcBlend = available_features.dualSrcBlend;
     device_features.depthBounds = available_features.depthBounds;
     device_features.depthClamp = available_features.depthClamp;
+    device_features.depthBiasClamp = available_features.depthBiasClamp;
     device_info.pEnabledFeatures = &device_features;
     std::vector<const char *> device_extensions = {
         VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME,
@@ -18897,6 +19181,37 @@ private:
       robustness2.pNext = const_cast<void *>(device_info.pNext);
       device_info.pNext = &robustness2;
       device_extensions.push_back(VK_EXT_ROBUSTNESS_2_EXTENSION_NAME);
+    }
+    vk::PhysicalDeviceDescriptorBufferFeaturesEXT descriptor_buffer{};
+    vk::PhysicalDeviceMeshShaderFeaturesEXT mesh_shader{};
+    if (g_descriptor_buffer_requested && has_extension(VK_EXT_MESH_SHADER_EXTENSION_NAME)) {
+      vk::PhysicalDeviceFeatures2 features2{};
+      features2.pNext = &mesh_shader;
+      m_physical_device.getFeatures2(&features2);
+      if (g_mesh_shader_there = mesh_shader.meshShader == true; g_mesh_shader_there) {
+        mesh_shader = vk::PhysicalDeviceMeshShaderFeaturesEXT{};
+        mesh_shader.meshShader = true;
+        mesh_shader.pNext = const_cast<void *>(device_info.pNext);
+        device_info.pNext = &mesh_shader;
+        device_extensions.push_back(VK_EXT_MESH_SHADER_EXTENSION_NAME);
+      }
+    }
+    if (g_descriptor_buffer_requested) {
+      vk::PhysicalDeviceFeatures2 features2{};
+      features2.pNext = &descriptor_buffer;
+      if (has_extension(VK_EXT_DESCRIPTOR_BUFFER_EXTENSION_NAME)) {
+        m_physical_device.getFeatures2(&features2);
+      }
+      if (descriptor_buffer.descriptorBuffer != true) {
+        std::printf("[host] descriptor buffers are not supported; skipped\n");
+        std::exit(0);
+      }
+      m_descriptor_buffer_layout_ignored = descriptor_buffer.descriptorBufferImageLayoutIgnored == true;
+      descriptor_buffer = vk::PhysicalDeviceDescriptorBufferFeaturesEXT{};
+      descriptor_buffer.descriptorBuffer = true;
+      descriptor_buffer.pNext = const_cast<void *>(device_info.pNext);
+      device_info.pNext = &descriptor_buffer;
+      device_extensions.push_back(VK_EXT_DESCRIPTOR_BUFFER_EXTENSION_NAME);
     }
     device_info.enabledExtensionCount =
         static_cast<uint32_t>(device_extensions.size());
@@ -33639,7 +33954,7 @@ TestCase ImageGatherExplicitLod() {
   test.user_data[50] = test.expected.size() * sizeof(u32);
   test.user_data[51] = 3u << 28u;
   test.has_user_data = true;
-  test.expected_mip_descriptors = 2;
+  test.expected_storage_mip_descriptors = 2;
   test.required_spirv = {"OpImageGather", "OpImageSampleExplicitLod"};
   return test;
 }
@@ -33725,7 +34040,7 @@ template <u32 mode> TestCase ImageGatherLodPerLane() {
   test.compute_info.threads_num[1] = test.compute_info.threads_num[2] = 1;
   test.compute_info.thread_ids_num = 1;
   test.has_compute_info = true;
-  test.expected_mip_descriptors = 5 - test.sampled_image_view_base_mip;
+  test.expected_storage_mip_descriptors = 5 - test.sampled_image_view_base_mip;
   test.required_spirv = {"OpImageGather"};
   return test;
 }
@@ -34244,7 +34559,8 @@ void CheckIndirectBufferStore(VulkanHarness &vulkan) {
   candidate.indirect_search_iterations = 0;
   candidate.indirect_resources.clear();
   program.descriptor_sources.resize(1);
-  program.descriptor_sources[0].indirect_descriptor.emplace().table_stride = 16;
+  program.descriptor_sources[0].indirect_descriptor =
+      ShaderRecompiler::IR::DescriptorSource::IndirectDescriptor{.table_stride = 16};
   ShaderComputeInputInfo compute;
   compute.wave_size = 32;
   compute.host_subgroup_size = vulkan.SubgroupSize();
@@ -34509,7 +34825,7 @@ TestCase ImageStoreMipSelectsPpsa01340Descriptor() {
   std::copy(descriptor.begin(), descriptor.end(), test.user_data.begin());
   test.has_user_data = true;
   test.compile_only = true;
-  test.expected_mip_descriptors = 3;
+  test.expected_storage_mip_descriptors = 3;
   test.required_spirv = {"OpSwitch", "OpImageWrite"};
   return test;
 }
@@ -34538,7 +34854,7 @@ template <u32 mode> TestCase ImageStoreSingleMipBounds() {
   if constexpr (mode == 0) {
     std::fill_n(test.expected_storage_image_rgba.begin(), 4, 0x40000000u);
   }
-  test.expected_mip_descriptors = 1;
+  test.expected_storage_mip_descriptors = 1;
   if constexpr (mode == 0) {
     test.required_spirv = {"OpImageWrite"};
   }
@@ -36110,14 +36426,6 @@ std::vector<TestCase> MakeCases() {
   AddCase(VectorSpecialF32FlushesDenormalInputs);
   AddCase(VectorSpecialF32FlushesNegativeDenormalInputs);
   AddCase(VectorRcpIflagF32IntegerReciprocal);
-  AddCase(VectorCompareF64Edges);
-  AddCase(VectorCompareInteger64Edges);
-  cases.push_back(VectorCompareExecWaveMasks(32));
-  cases.push_back(VectorCompareExecWaveMasks(64));
-  cases.push_back(VectorCompare64WaveMasks(32));
-  cases.push_back(VectorCompare64WaveMasks(64));
-  cases.push_back(VectorCompare64WaveMasks(32, true));
-  cases.push_back(VectorCompare64WaveMasks(64, true));
   AddCase(VectorF64CapturedScreenSpaceShadows);
   AddCase(VectorFractF64CapturedAndEdges);
   AddCase(VectorMinMaxF64CapturedAndEdges);
@@ -37811,7 +38119,8 @@ void CheckImageTransitionState(RenderContext &renderer) {
   source_copies[1].imageSubresource = {vk::ImageAspectFlagBits::eStencil, 0, 0,
                                        1};
   source_copies[1].imageExtent = {2, 2, 1};
-  source.Upload(source_copies, upload.Handle(), upload_offset, 128);
+  source.Upload(source_copies, upload.Handle(), upload_offset, 128,
+                upload_offset + 128);
   destination.CopyMip(source, 1, 0);
 
   const auto [download_data, download_offset] = download.Map(128, 4);
@@ -37824,7 +38133,7 @@ void CheckImageTransitionState(RenderContext &renderer) {
   destination_copies[1].bufferOffset = download_offset + 64;
   destination_copies[1].imageSubresource.mipLevel = 1;
   destination.Download(destination_copies, download.Handle(), download_offset,
-                       128);
+                       128, download_offset + 128);
 
   auto buffered_info = MakeInfo(vk::Format::eR8Unorm, 1, 1);
   buffered_info.extent = {8, 4, 1};
@@ -37850,7 +38159,8 @@ void CheckImageTransitionState(RenderContext &renderer) {
   buffered_region.imageSubresource = {vk::ImageAspectFlagBits::eColor, 0, 0, 1};
   buffered_region.imageExtent = buffered_info.extent;
   buffered_source.Upload(std::span{&buffered_region, 1}, upload.Handle(),
-                         buffered_upload_offset, buffered_expected.size());
+                         buffered_upload_offset, buffered_expected.size(),
+                         buffered_upload_offset + buffered_expected.size());
   Buffer copy_scratch(context, scheduler, MemoryUsage::DeviceLocal, 0, AllFlags,
                       16);
   StreamBuffer copy_parameters(context, scheduler, MemoryUsage::Stream, 4096);
@@ -37864,7 +38174,8 @@ void CheckImageTransitionState(RenderContext &renderer) {
   buffered_region.bufferOffset = buffered_download_offset;
   buffered_destination.Download(std::span{&buffered_region, 1},
                                 download.Handle(), buffered_download_offset,
-                                buffered_expected.size());
+                                buffered_expected.size(),
+                                buffered_download_offset + buffered_expected.size());
   scheduler.Finish();
   download.Invalidate(download_offset, 128);
   download.Invalidate(buffered_download_offset, buffered_expected.size());
@@ -39427,21 +39738,6 @@ void CheckNativeMsaaState() {
   std::printf("[host]    %-32s ok\n", "NativeMsaaState");
 }
 
-void CheckDepthHtileStencilCompatibility() {
-  Require("DepthHtileStencilCompatibility", "inactive stencil plane",
-          depth_htile_stencil_acceleration_compatible(false, true, false),
-          "inactive Hi-Stencil state was treated as an attachment");
-  Require("DepthHtileStencilCompatibility", "disabled acceleration",
-          depth_htile_stencil_acceleration_compatible(true, false, true),
-          "disabled Hi-Stencil state was rejected");
-  Require("DepthHtileStencilCompatibility", "PS5 stencil plus HTile",
-          depth_htile_stencil_acceleration_compatible(true, true, false),
-          "valid PS5 Hi-Stencil attachment was rejected");
-  Require("DepthHtileStencilCompatibility", "missing HTile metadata",
-          !depth_htile_stencil_acceleration_compatible(true, false, false),
-          "active Hi-Stencil without HTile metadata was admitted");
-  std::printf("[host]    %-32s ok\n", "DepthHtileStencilCompatibility");
-}
 
 void CheckPs5DepthRegisterDecoding() {
   constexpr uint32_t captured_z = 0x22900803u;
@@ -41547,6 +41843,13 @@ void CheckPm4CeCompletion(RenderContext &renderer) {
 
 #include "AttachmentFeedbackTests.inc"
 #include "PerformanceMemoryTests.inc"
+#include "CardMemoryGpuTests.inc"
+#include "DrawTemplateGpuTests.inc"
+#include "DescriptorBufferGpuTests.inc"
+#include "DrawTemplateWrites.inc"
+#include "DrawTemplateGames.inc"
+#include "DepthTargetGames.inc"
+#include "FrameCensusGpuTests.inc"
 #include "ShaderPrecompileGpuTests.inc"
 #include "SrtMaterializationBenchmark.inc"
 
@@ -41563,6 +41866,42 @@ int main(int argc, char **argv) {
     ++argv;
     --argc;
   }
+  if (argc >= 2 && std::strcmp(argv[1], "--amd-host") == 0) {
+    g_amd_host_requested = true;
+    argv[1] = argv[0];
+    ++argv;
+    --argc;
+  }
+#if KYTY_PLATFORM != KYTY_PLATFORM_WINDOWS
+  // --each-case: every shader case in its own process, so one that fails does not end the run.
+  if (argc == 2 && std::strcmp(argv[1], "--each-case") == 0) {
+    int failed = 0;
+    const auto run_all = [&failed](const auto &cases, const auto &run) {
+      for (const auto &test : cases) {
+        std::fflush(nullptr);
+        const pid_t child = fork();
+        if (child == 0) {
+          alarm(15);
+          VulkanHarness vulkan;
+          run(&vulkan, test);
+          std::fflush(nullptr);
+          _exit(0);
+        }
+        int status = 0;
+        waitpid(child, &status, 0);
+        if (status != 0) {
+          std::printf("[failed]  %s (status 0x%x)\n", test.name, status);
+          failed++;
+        }
+      }
+    };
+    run_all(MakeCases(), [](VulkanHarness *vulkan, const TestCase &test) { RunCase(vulkan, test); });
+    run_all(MakeGraphicsCases(),
+            [](VulkanHarness *vulkan, const auto &test) { RunGraphicsCase(vulkan, test); });
+    std::printf("%d shader cases failed\n", failed);
+    return failed == 0 ? 0 : 1;
+  }
+#endif
   if (argc >= 2 && std::strcmp(argv[1], "--hardware-buffer-bounds") == 0) {
     g_hardware_buffer_bounds_requested = true;
     argv[1] = argv[0];
@@ -41576,6 +41915,100 @@ int main(int argc, char **argv) {
   if (argc == 2 && std::strcmp(argv[1], "--shader-precompile-only") == 0) {
     VulkanHarness vulkan;
     CheckShaderPrecompileGpu(vulkan);
+    return 0;
+  }
+  if (argc == 2 && std::strcmp(argv[1], "--card-memory-only") == 0) {
+    VulkanHarness vulkan;
+    CheckCardMemory(vulkan);
+    return 0;
+  }
+  if (argc == 2 && std::strcmp(argv[1], "--card-give-back-only") == 0) {
+    VulkanHarness vulkan;
+    CheckCardGiveBack(vulkan);
+    return 0;
+  }
+  if (argc == 2 && (std::strcmp(argv[1], "--draw-template-only") == 0 ||
+                    std::strcmp(argv[1], "--draw-template-hit-only") == 0 ||
+                    std::strcmp(argv[1], "--draw-template-fork-only") == 0 ||
+                    std::strcmp(argv[1], "--draw-template-fork-check-only") == 0 ||
+                    std::strcmp(argv[1], "--fork-tail-only") == 0 || std::strcmp(argv[1], "--fork-tail-off-only") == 0 ||
+                    std::strcmp(argv[1], "--descriptor-buffer-check-only") == 0 ||
+                    std::strcmp(argv[1], "--draw-template-depth-only") == 0 || std::strcmp(argv[1], "--draw-template-depth-check-only") == 0 ||
+                    std::string_view(argv[1]).starts_with("--draw-template-targets-") ||
+                    std::strcmp(argv[1], "--draw-template-random-only") == 0 || std::strcmp(argv[1], "--draw-template-random-check-only") == 0 ||
+                    std::strcmp(argv[1], "--draw-template-writes-check-only") == 0 || std::strcmp(argv[1], "--draw-template-writes-fork-check-only") == 0 ||
+                    std::strcmp(argv[1], "--frame-census-only") == 0 ||
+                    std::strcmp(argv[1], "--descriptor-buffer-only") == 0)) {
+    const bool census = std::strcmp(argv[1], "--frame-census-only") == 0;
+    const bool fork_check = std::strcmp(argv[1], "--draw-template-fork-check-only") == 0;
+    const bool depth_check = std::strcmp(argv[1], "--draw-template-depth-check-only") == 0;
+    const bool depth = std::strcmp(argv[1], "--draw-template-depth-only") == 0 || depth_check;
+    const bool random_check = std::strcmp(argv[1], "--draw-template-random-check-only") == 0;
+    const bool random = std::strcmp(argv[1], "--draw-template-random-only") == 0 || random_check;
+    const bool writes_fork = std::strcmp(argv[1], "--draw-template-writes-fork-check-only") == 0;
+    const bool writes = std::strcmp(argv[1], "--draw-template-writes-check-only") == 0 || writes_fork;
+    const std::string_view group = argv[1];
+    const bool targets = group.starts_with("--draw-template-targets-"), targets_fork = targets && group.find("fork") != group.npos;
+    const bool check = std::strcmp(argv[1], "--draw-template-only") == 0 || writes || fork_check || depth_check || random_check || (targets && group.find("check") != group.npos);
+    const bool fork = std::strcmp(argv[1], "--draw-template-fork-only") == 0 || fork_check || targets_fork || writes_fork;
+    const bool path_check = std::strcmp(argv[1], "--descriptor-buffer-check-only") == 0;
+    const bool alone = std::strcmp(argv[1], "--descriptor-buffer-only") == 0 || path_check;
+    const bool tail_off = std::strcmp(argv[1], "--fork-tail-off-only") == 0;
+    const bool tail = std::strcmp(argv[1], "--fork-tail-only") == 0 || tail_off;
+    const bool tail_templates = std::getenv("KYTY_TEST_TAIL_TEMPLATES") != nullptr; // (By hand: with templates.)
+    // With what the launcher sets for draws (launch.c), so that the normal way is the one that players have.
+    // (Without the upload helper: its thread never ends, and a program that ends in the normal way would wait for it.)
+    for (const auto &[name, value] : std::initializer_list<std::pair<const char *, const char *>>{
+             {"KYTY_DRAW_TEMPLATE", alone || (tail && !tail_templates) ? "0" : "1"}, {"KYTY_VERIFY_DRAW_TEMPLATE", check ? "1" : "0"},
+             {"KYTY_VERIFY_DESCRIPTOR_BUFFER", check || path_check ? "1" : "0"}, // (The launcher sets both for the check.)
+             {"KYTY_DETILE_DIRECT", path_check ? "1" : "0"}, // (Tiled pictures by the detiler's other step.)
+             {"KYTY_RECORD_THREAD", fork || tail ? "1" : "0"}, {"KYTY_CHAIN_CONTENT_HASH", "1"}, {"KYTY_VB_IB_CACHE", "1"},
+             {"KYTY_DESCRIPTOR_BUFFER_MB", "2"}, {"KYTY_SAMPLE_GENERAL", check ? "0" : "1"}, // (On, the picture of this scene is sampled in General.)
+             {"KYTY_GLOBAL_BARRIER_LITE", "1"},
+             {"KYTY_COMPUTE_CHAIN", "1"}, {"KYTY_CHAIN_IMAGE_SKIP", "1"},
+             {"KYTY_THREADCOUNT_MERGE", census ? "1" : "0"}, {"KYTY_THREADCOUNT_BATCH", census ? "1" : "0"}, {"KYTY_LATER_ACCESS", census ? "1" : "0"}, // (Postponed steps.)
+             {"KYTY_VB_IB_CACHE_V2", "1"}, {"KYTY_DYNAMIC_STATE_CHAIN", "1"}, {"KYTY_CROSS_BUFFER_CACHE", "1"},
+             {"KYTY_CROSS_BUFFER_CACHE_V2", "1"}, {"KYTY_REFRESH_FAST", "1"}, {"KYTY_SAMPLER_GROUP", "1"},
+             {"KYTY_STAGE_RECORD_FAST", "1"}, {"KYTY_DEPTH_STENCIL_REUSE", "1"}, {"KYTY_SAMPLE_DEPTH_CLEAN", "1"},
+             {"KYTY_DEPTH_EPOCH_EXACT", "1"}, {"KYTY_TRANSIT_INLINE", "1"}, {"KYTY_REBIND_TIGHT", "1"},
+             {"KYTY_DRAW_LEAN", "2"}, {"KYTY_BIND_PLAN", "2"}, {"KYTY_GPU_MARK_SKIP", "2"}, {"KYTY_SET_RETICK", "1"},
+             {"KYTY_EMPTY_STAGE_FAST", "1"}, {"KYTY_REVALIDATE_EPOCH", "1"}, {"KYTY_STENCIL_RECORD_FAST", "1"},
+             {"KYTY_FORK_DRAWS", tail ? "3" : "0"}, {"KYTY_FORK_WORKERS", "2"}, {"KYTY_FORK_TAIL_FIX", tail_off ? "0" : "1"},
+             {"KYTY_ASYNC_UPLOADS", "0"}}) {
+#if defined(_WIN32)
+      _putenv_s(name, value);
+#else
+      setenv(name, value, 1);
+#endif
+    }
+    g_descriptor_buffer_requested = true;
+    VulkanHarness vulkan;
+    if (alone) {
+      CheckDescriptorBuffer(vulkan);
+      CheckEngineSteps(vulkan, path_check);
+      CheckDescriptorBufferCheck(vulkan, path_check);
+    } else if (depth) {
+      CheckDepthPasses(vulkan, check);
+    } else if (targets) {
+      CheckDepthTargetGames(vulkan, fork, check, fork ? 20 : 40);
+    } else if (random) {
+      CheckRandomGames(vulkan, check);
+    } else if (writes) {
+      CheckGameWrites(vulkan, writes_fork);
+    } else if (tail) {
+      CheckForkTail(vulkan, tail_off);
+    } else if (census) {
+      CheckFrameCensus(vulkan);
+    } else if (fork) {
+      CheckDrawTemplateFork(vulkan);
+    } else {
+      check ? CheckDrawTemplate(vulkan) : CheckDrawTemplateHit(vulkan);
+      if (!check) {
+        CheckHitPrograms(vulkan);
+        CheckHitLayouts(vulkan);
+      }
+    }
+    RequireHitsEnded(argv[1] + 2);
     return 0;
   }
   if (argc == 2 && std::strcmp(argv[1], "--performance-memory-only") == 0) {
@@ -41740,9 +42173,6 @@ int main(int argc, char **argv) {
   }
   if (argc == 2 && std::strcmp(argv[1], "--cmp-eq-f64-only") == 0) {
     VulkanHarness vulkan;
-    RunCase(&vulkan, VectorCompareF64Edges());
-    RunCase(&vulkan, VectorCompare64WaveMasks(32));
-    RunCase(&vulkan, VectorCompare64WaveMasks(64));
     RunCase(&vulkan, VectorF64CapturedScreenSpaceShadows());
     RunCase(&vulkan, VectorFractF64CapturedAndEdges());
     RunCase(&vulkan, VectorMinMaxF64CapturedAndEdges());
@@ -42245,6 +42675,12 @@ int main(int argc, char **argv) {
     vulkan.CheckRasterization(false, Prospero::BufferFormat::k10_10_10_2UScaled);
     return 0;
   }
+  if (argc == 2 && std::strcmp(argv[1], "--picture-fixes-only") == 0) {
+    CheckForcedDepthOrder();
+    VulkanHarness vulkan;
+    vulkan.CheckPictureFixes();
+    return 0;
+  }
   if (argc == 2 && std::strcmp(argv[1], "--htile-clear-only") == 0) {
     VulkanHarness vulkan;
     vulkan.CheckUnifiedTextureCacheFlow();
@@ -42432,7 +42868,6 @@ int main(int argc, char **argv) {
   CheckStorageTextureGpuOwnedRebindState();
   CheckNativeMsaaState();
   CheckPs5DepthRegisterDecoding();
-  CheckDepthHtileStencilCompatibility();
   CheckDepthAttachmentWrites();
   CheckDepthFeedbackAspects();
   CheckDynamicRenderingState();

@@ -1,3 +1,7 @@
+// Changed in 2026 for KytyPS5-UFC6: https://github.com/Womack1127/KytyPS5-UFC6
+// Changes: Copyright (C) 2026 Womack1127, except where a comment or NOTICE.md names someone else.
+// License: this file's own (GPL-2.0, see LICENSE). This notice has to stay.
+
 // Exercise production output scheduling with a deterministic clock and consuming SDL queues.
 #include "common/threads.h"
 #include "libs/dualSenseHaptics.h"
@@ -142,6 +146,15 @@ int GetActiveControllerId() {
 float GetSettingScale(Setting) {
 	return 1.0f;
 }
+bool PadTraceEnabled() {
+	return false;
+}
+void PadTraceAudioPortEvent(int, bool, uint32_t, uint32_t, int) {}
+void PadTraceAudioPortBlock(int, uint32_t, uint32_t, uint32_t, float, int) {}
+bool SubmitAudioHaptics(const void*, uint32_t, uint32_t, bool, uint32_t, const int*, float,
+                        const float*) {
+	return false;
+}
 
 namespace DualSenseHaptics {
 Stream* Open(uint32_t, bool) {
@@ -152,7 +165,8 @@ void     Close(Stream*) {}
 bool UsesBluetooth(const Stream* stream) {
 	return stream != nullptr && pad_bluetooth;
 }
-uint64_t Queue(Stream* stream, int, const void*, uint32_t, uint32_t, bool, const int*, float) {
+uint64_t Queue(Stream* stream, int, const void*, uint32_t, uint32_t, bool, const int*, float,
+               const float*) {
 	return stream != nullptr ? pad_queue_us : 0;
 }
 } // namespace DualSenseHaptics

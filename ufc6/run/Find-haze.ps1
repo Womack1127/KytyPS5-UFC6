@@ -1,3 +1,6 @@
+# KytyPS5-UFC6: https://github.com/Womack1127/KytyPS5-UFC6
+# Copyright (C) 2026 Womack1127. License: GPL-2.0, see LICENSE. This notice has to stay.
+
 # Find-haze (12-07): finds the pixel shaders that draw the arena smoke/haze. Run it in a second PowerShell
 # window while Find-haze.cmd's fight is on screen. Each step hides a group of shaders (the game re-reads
 # _skip_live.txt twice a second); look at the game, come back, answer y or n. Result: _Logs\haze_found.txt.

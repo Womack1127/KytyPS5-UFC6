@@ -2,6 +2,7 @@
 
 #include "common/assert.h"
 #include "common/common.h"
+#include "common/latencyMeter.h"
 #include "common/logging/log.h"
 #include "common/profiler.h"
 #include "common/stringUtils.h"
@@ -395,6 +396,25 @@ int KYTY_SYSV_ABI KernelDeleteEqueue(KernelEqueue eq) {
 	return OK;
 }
 
+// The game took the graphics queue's interrupt, or a flip or vblank event, from its queue (latencyMeter.h).
+static void NoteLatencyWait(const KernelEvent* events, int count, uint64_t from_ns) noexcept {
+	bool interrupt = false;
+	bool video     = false;
+	for (int i = 0; i < count; i++) {
+		interrupt |= events[i].filter == KERNEL_EVFILT_GRAPHICS && events[i].ident == 0;
+		video |= events[i].filter == KERNEL_EVFILT_VIDEO_OUT;
+	}
+	if (interrupt || video) {
+		const uint64_t to_ns = Common::Latency::NowNs();
+		if (interrupt) {
+			Common::Latency::g_game.NoteWait(Common::Latency::Interrupt, from_ns, to_ns);
+		}
+		if (video) {
+			Common::Latency::g_game.NoteWait(Common::Latency::Video, from_ns, to_ns);
+		}
+	}
+}
+
 int KYTY_SYSV_ABI KernelWaitEqueue(KernelEqueue eq, KernelEvent* ev, int num, int* out,
                                    const KernelUseconds* timo) {
 	KYTY_PROFILER_BLOCK("WaitEqueue");
@@ -422,6 +442,7 @@ int KYTY_SYSV_ABI KernelWaitEqueue(KernelEqueue eq, KernelEvent* ev, int num, in
 	     (timo == nullptr ? "inf" : fmt::format("{}", *timo).c_str()),
 	     Common::Thread::GetThreadIdUnique());
 
+	const uint64_t from_ns = Common::Latency::Enabled() ? Common::Latency::NowNs() : 0;
 	if (timo == nullptr) {
 		*out = owner->WaitForEvents(ev, num, 0);
 	}
@@ -440,6 +461,10 @@ int KYTY_SYSV_ABI KernelWaitEqueue(KernelEqueue eq, KernelEvent* ev, int num, in
 	if (*out == 0) {
 		LOGF("\tEqueue wait timedout: %s\n", owner->GetName().c_str());
 		return KERNEL_ERROR_ETIMEDOUT;
+	}
+
+	if (from_ns != 0) {
+		NoteLatencyWait(ev, *out, from_ns);
 	}
 
 	LOGF("\tEqueue wait received %u events: ident = 0x%016" PRIx64

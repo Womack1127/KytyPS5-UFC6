@@ -1,3 +1,7 @@
+// Changed in 2026 for KytyPS5-UFC6: https://github.com/Womack1127/KytyPS5-UFC6
+// Changes: Copyright (C) 2026 Womack1127, except where a comment or NOTICE.md names someone else.
+// License: this file's own (GPL-2.0, see LICENSE). This notice has to stay.
+
 #ifndef EMULATOR_INCLUDE_EMULATOR_GRAPHICS_PM4_H_
 #define EMULATOR_INCLUDE_EMULATOR_GRAPHICS_PM4_H_
 
@@ -440,6 +444,8 @@ constexpr uint32_t DB_SHADER_CONTROL_EXEC_ON_NOOP_SHIFT          = 10;
 constexpr uint32_t DB_SHADER_CONTROL_EXEC_ON_NOOP_MASK           = 0x1;
 constexpr uint32_t DB_SHADER_CONTROL_ALPHA_TO_MASK_DISABLE_SHIFT = 11;
 constexpr uint32_t DB_SHADER_CONTROL_ALPHA_TO_MASK_DISABLE_MASK  = 0x1;
+constexpr uint32_t DB_SHADER_CONTROL_DEPTH_BEFORE_SHADER_SHIFT   = 12;
+constexpr uint32_t DB_SHADER_CONTROL_DEPTH_BEFORE_SHADER_MASK    = 0x1;
 constexpr uint32_t DB_SHADER_CONTROL_CONSERVATIVE_Z_EXPORT_SHIFT = 13;
 constexpr uint32_t DB_SHADER_CONTROL_CONSERVATIVE_Z_EXPORT_MASK  = 0x3;
 

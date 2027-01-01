@@ -4,6 +4,7 @@
 #include "common/assert.h"
 #include "common/common.h"
 #include "graphics/host_gpu/graphicContext.h"
+#include "graphics/host_gpu/renderer/masterSemaphore.h"
 #include "graphics/host_gpu/vulkanCommon.h"
 
 #include <array>
@@ -25,7 +26,7 @@ class ReadbackQueue {
 public:
 	static constexpr size_t Buffers = 32;
 
-	explicit ReadbackQueue(GraphicContext& graphics): m_device(graphics.device),
+	explicit ReadbackQueue(GraphicContext& graphics): m_graphics(graphics), m_device(graphics.device),
 	                                                  m_queue(graphics.readback_queue) {
 		EXIT_IF(m_queue == nullptr);
 		vk::CommandPoolCreateInfo pool {};
@@ -98,7 +99,9 @@ public:
 		submit.pCommandBuffers      = &command;
 		submit.signalSemaphoreCount = 1;
 		submit.pSignalSemaphores    = &m_semaphore;
-		EXIT_NOT_IMPLEMENTED(m_queue.submit(1, &submit, nullptr) != vk::Result::eSuccess);
+		const auto submitted = m_queue.submit(1, &submit, nullptr);
+		ReportDeviceLoss(m_graphics, submitted);
+		EXIT_NOT_IMPLEMENTED(submitted != vk::Result::eSuccess);
 		return value;
 	}
 
@@ -110,7 +113,9 @@ public:
 		wait.semaphoreCount = 1;
 		wait.pSemaphores    = &m_semaphore;
 		wait.pValues        = &value;
-		EXIT_NOT_IMPLEMENTED(m_device.waitSemaphores(&wait, UINT64_MAX) != vk::Result::eSuccess);
+		const auto waited = m_device.waitSemaphores(&wait, UINT64_MAX);
+		ReportDeviceLoss(m_graphics, waited);
+		EXIT_NOT_IMPLEMENTED(waited != vk::Result::eSuccess);
 		uint64_t known = m_known.load(std::memory_order_relaxed);
 		while (known < value &&
 		       !m_known.compare_exchange_weak(known, value, std::memory_order_acq_rel)) {
@@ -118,6 +123,7 @@ public:
 	}
 
 private:
+	GraphicContext&                         m_graphics;
 	vk::Device                              m_device;
 	vk::Queue                               m_queue;
 	vk::CommandPool                         m_pool      = nullptr;

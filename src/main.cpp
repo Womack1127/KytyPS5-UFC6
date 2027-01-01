@@ -1,4 +1,10 @@
+// Changed in 2026 for KytyPS5-UFC6: https://github.com/Womack1127/KytyPS5-UFC6
+// Changes: Copyright (C) 2026 Womack1127, except where a comment or NOTICE.md names someone else.
+// License: this file's own (GPL-2.0, see LICENSE). This notice has to stay.
+// Also has code from PORTHEON by XAndromedaXR (GPL-2.0).
+
 #include "common/archive.h"
+#include "common/baseUpscaler.h"
 #include "common/common.h"
 #include "common/consoleColors.h"
 #include "common/dateTime.h"
@@ -10,15 +16,18 @@
 #include "common/threads.h"
 #include "common/virtualMemory.h"
 #include "common/switches.h"
+#include "common/windowsSchedule.h"
 
 namespace Libs::Graphics::Dlss {
 void Probe(const char* tag); // graphics/host_gpu/renderer/dlss.h (a test, KYTY_DLSS_PROBE=1)
 } // namespace Libs::Graphics::Dlss
 #include "emulator.h"
 #include "graphics/host_gpu/renderer/pipeline/shaderBench.h"
+#include "graphics/host_gpu/renderer/coreRank.h"
 #include "graphics/host_gpu/renderer/threadSampler.h"
 #include "kytyGitVersion.h"
 #include "loader/gamePatch.h"
+#include "loader/systemContent.h"
 
 #include <algorithm>
 #include <charconv>
@@ -132,8 +141,8 @@ static void PrintUsage() {
 	         "Default: true.\n");
 	::printf("  --gpu-mesh-indirect <true|false>     Build mesh-emulated indirect draws on the GPU. "
 	         "Default: true.\n");
-	::printf("  --gpu-frames-ahead <0-3>             Frames the game may build ahead of the GPU "
-	         "thread. 0 waits for idle. Default: 0.\n");
+	::printf("  --gpu-frames-ahead <0-3>             Has no effect. Accepted so that old command lines still "
+	         "start.\n");
 	::printf("  --label-flush-interval-us <us>       Minimum time between RELEASE_MEM submits. "
 	         "Default: 2000.\n");
 	::printf("  --gpu-timestamp-scale <25-1000>      Stretch GPU time the game measures, in "
@@ -169,6 +178,7 @@ static void PrintUsage() {
 	         "saves it. Default: false.\n");
 #endif
 	::printf("  --keymap <Control=Input>             DualSense mapping; may be repeated.\n");
+	::printf("  --padmap <Control=Button>            Controller button for a PS5 button; may be repeated.\n");
 	::printf("  --rd                                 Enable RenderDoc capture.\n");
 }
 
@@ -268,8 +278,8 @@ static bool ParseUserId(const std::string& value, int32_t& out) {
 static bool g_dualsense_fix         = false;
 static bool g_timestamp_scale_given = false;
 
-// The game's title ID: from sce_sys/param.json of a game folder, else the first PPSA/CUSA ID in
-// the game path.
+// The game's title ID: from sce_sys/param.json of a game folder, else UFC 6's if its eboot.bin is that
+// game's, else the first PPSA/CUSA ID in the game path.
 static std::string DetectTitleId(const RunOptions& options, const std::string& game_arg) {
 	if (!options.app0_dir.empty()) {
 		const auto json = options.app0_dir / "sce_sys" / "param.json";
@@ -292,6 +302,9 @@ static std::string DetectTitleId(const RunOptions& options, const std::string& g
 					return text.substr(open + 1, close - open - 1);
 				}
 			}
+		}
+		if (!Loader::SystemContentUfc6Version(options.app0_dir).empty()) {
+			return Loader::UFC6_TITLE_ID;
 		}
 	}
 	for (const char* prefix: {"PPSA", "CUSA"}) {
@@ -327,13 +340,17 @@ static void ApplyTitleProfile(RunOptions& options, const std::string& title_id) 
 		// Gran Turismo 7 (2026-10-23). Same as the title: a job-thread loop keeps its array pointer in the
 		// red zone ([rsp-0x28]); it read 0 after 11 rounds -> null read at 0x90168a7b8 in the World Map
 		// after ~160 s without protection.
+#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
 		options.config.red_zone_protection_enabled = true;
+#endif
 		KYTY_INTERNAL_PRINTF("Title profile %s: red zone protection\n", title_id.c_str());
 	}
 	if (title_id == "PPSA23566") {
 		// The title (2026-10-18). Job threads keep a pointer in the red zone that the emulator's fault
 		// handling overwrites: null write at 0x900e7170d after the first cutscene without protection.
+#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
 		options.config.red_zone_protection_enabled = true;
+#endif
 		// The timestamp scale stays at its configured value (100 by default).
 		// The interim 200 of 2026-10-18 kept the dynamic resolution on one step.
 		// A frame of ~29 ms waited for the second vblank (fixed 30 fps): show it when ready
@@ -405,19 +422,25 @@ static void ApplyTitleProfile(RunOptions& options, const std::string& title_id) 
 		// Two reserved physical cores leave too little on a CPU with fewer than 6 physical cores
 		// (i3-12100F: 2 of 4 left for the game threads, shader compiles and Windows), so the
 		// defaults are not set there. Values the user set himself still apply.
-		const uint32_t physical_cores = Libs::Graphics::PhysicalCoreCount();
-		if (physical_cores != 0 && physical_cores < 6) {
-			::printf("core reserve: %u physical cores, reserved cores off (needs 6+)\n", physical_cores);
-			::fflush(stdout);
-		} else {
+		// Efficiency cores do not count as much: on a 4+4 CPU (i5-12450H) three reserved cores left the
+		// game one fast core.
+		const auto host_cores = Libs::Graphics::CountHostCores();
+		const auto core_plan  = Libs::Graphics::PlanReservedCores(host_cores.all, host_cores.fast);
+		::printf("core reserve: %u physical cores, %u fast: gpu=%d spec=%d worker=%d\n", host_cores.all,
+		         host_cores.fast, core_plan.gpu ? 1 : 0, core_plan.speculator ? 1 : 0,
+		         core_plan.worker ? 1 : 0);
+		::fflush(stdout);
+		if (core_plan.gpu) {
 			KYTY_SET_DEFAULT_SWITCH("KYTY_GPU_CORE", "1");
-			KYTY_SET_DEFAULT_SWITCH("KYTY_SPEC_CORE", "2");
+			if (core_plan.speculator) {
+				KYTY_SET_DEFAULT_SWITCH("KYTY_SPEC_CORE", "2");
+			}
 			// The multi-thread draw worker (KYTY_FORK_DRAWS) gets a third core only where 5 stay for the game.
 			// 1.3.5 (6+ cores): a second draw worker (no core of its own, 25% of each run per worker). Live
 			// 2026-12-19, PGO, 8 cores, 4 rounds: 58.1 -> 59.0 fps, p95 19.3 -> 18.7 ms, 1% low 39.9 -> 41.1, mismatch 0.
 			KYTY_SET_DEFAULT_SWITCH("KYTY_FORK_WORKERS", "2");
 			KYTY_SET_DEFAULT_SWITCH("KYTY_FORK_WORKER_PERCENT", "25");
-			if (physical_cores >= 8) {
+			if (core_plan.worker) {
 				KYTY_SET_DEFAULT_SWITCH("KYTY_FORK_CORE", "3");
 			}
 		}
@@ -434,8 +457,13 @@ static void ApplyTitleProfile(RunOptions& options, const std::string& title_id) 
 		// with it, 3 of 4 without; the haze is the old race, independent of this switch).
 		// KYTY_EOP_IRQ_AT_CP=0 turns it off.
 		KYTY_SET_DEFAULT_SWITCH("KYTY_EOP_IRQ_AT_CP", "1");
+		// The game stands still while its text keyboard is open (imeDialog.cpp: the graphics card was lost just then).
+		KYTY_SET_DEFAULT_SWITCH("KYTY_KEYBOARD_PAUSES_GAME", "1");
 		// PS5 Pro is on by default in this fork (KYTY_TRINITY_MODE=0: base PS5), with the switches it is
 		// tested with. Everything here can be overridden from the environment.
+		if (Common::UpscalerWithoutPro()) {
+			Loader::GamePatch::DecideUpscalerMode(options.game_patch, options.app0_dir / options.elf.filename());
+		}
 		KYTY_SET_DEFAULT_SWITCH("KYTY_TRINITY_MODE", "1");
 		const char* trinity = KYTY_GETENV("KYTY_TRINITY_MODE");
 		if (trinity != nullptr && trinity[0] == '1') {
@@ -445,7 +473,7 @@ static void ApplyTitleProfile(RunOptions& options, const std::string& title_id) 
 			// the other call site.
 			KYTY_SET_DEFAULT_SWITCH("KYTY_PRO_SWAPPC_SKIP", "1");
 			KYTY_SET_DEFAULT_SWITCH("KYTY_PRO_SWAPPC_LINK", "1");
-			KYTY_SET_DEFAULT_SWITCH("KYTY_DEBUG_LOOP_GUARD", "1000000");
+			KYTY_SET_DEFAULT_SWITCH("KYTY_DEBUG_LOOP_GUARD", Common::PRO_LOOP_GUARD);
 			// GPU-driven ray-tracing chain: indirect sizes on the GPU, command-processor writes
 			// without waits, own loop limit for the shaders with data-bounded loops.
 			KYTY_SET_DEFAULT_SWITCH("KYTY_INDIRECT_THREADS_GPU", "1");
@@ -465,17 +493,7 @@ static void ApplyTitleProfile(RunOptions& options, const std::string& title_id) 
 			    "c393c7631d5779aa,7845ca4c02ae22ad,c86bedeacb4837be,04f19f80a909b1d5,15f2973b84e41c6a,"
 			    "17a4b810f2137f7d,fd114615c62d2f26,329f5331d8c2c733,d0f76103e045d1fd,a43eef93bbb8230a,"
 			    "1df15270c9e3607b,91fa31099c1e67f7");
-			KYTY_SET_DEFAULT_SWITCH("KYTY_DEBUG_LOOP_GUARD_TIGHT",
-			                        // PORTHEON 2026-11-12 (RTX 4060 8 GB, NVIDIA 621.14): at 65536 the main
-			                        // menu hung the GPU (Windows event Display 4101, device lost) in 9 of 9
-			                        // starts; cs e8c00dcb6eb206a2 was the one spinning. With it in the list
-			                        // 2048 rounds still left a 1.6 s GPU frame at the menu's load (1 of 3
-			                        // starts lost); 256 rounds: 5 of 5 starts, fight picture correct.
-			                        // Later the same day 2-3 of 7 starts still lost the device at the
-			                        // menu's load, the GPU checkpoint on cs 5f131363b01fe111 each time;
-			                        // with it in the list: 0 of 13 lost.
-			                        "256:17a4b810f2137f7d,d0f76103e045d1fd,a43eef93bbb8230a,"
-			                        "1df15270c9e3607b,91fa31099c1e67f7,e8c00dcb6eb206a2,5f131363b01fe111");
+			KYTY_SET_DEFAULT_SWITCH("KYTY_DEBUG_LOOP_GUARD_TIGHT", Common::PRO_LOOP_GUARD_TIGHT);
 			// GPU-result reads deferred while graphics is recorded, partial image reloads after GPU
 			// writes, barriers without indirect-argument reads, staging ring in device memory, chained
 			// indirect dispatches, labels joined with the upload helper.
@@ -489,6 +507,9 @@ static void ApplyTitleProfile(RunOptions& options, const std::string& title_id) 
 			KYTY_SET_DEFAULT_SWITCH("KYTY_HALF_UNIFORM", "1");
 			KYTY_SET_DEFAULT_SWITCH("KYTY_GPU_DIRTY_TRACK", "1");
 			KYTY_INTERNAL_PRINTF("Title profile %s: PS5 Pro switches\n", title_id.c_str());
+		}
+		if (Common::UpscalerWithoutPro()) {
+			Common::ProtectUpscalerWithoutPro();
 		}
 		KYTY_INTERNAL_PRINTF("Title profile %s: red zone protection, present when ready, compute chain, "
 		                     "LDS wait barrier, labels without drains, content chains, native SRT reads, "
@@ -893,10 +914,12 @@ static bool ParseArgs(int argc, char* argv[], RunOptions& options, bool& show_he
 				return false;
 			}
 		} else if (arg == "--red-zone-protection") {
+#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
 			if (!ParseBool(value, options.config.red_zone_protection_enabled)) {
 				::printf("invalid boolean for %s: %s\n", arg.c_str(), value.c_str());
 				return false;
 			}
+#endif
 		} else if (arg == "--record-thread") {
 			if (!ParseBool(value, options.config.record_thread_enabled)) {
 				::printf("invalid boolean for %s: %s\n", arg.c_str(), value.c_str());
@@ -972,6 +995,9 @@ static bool ParseArgs(int argc, char* argv[], RunOptions& options, bool& show_he
 				return false;
 			}
 			options.config.keymap.push_back(value);
+		} else if (arg == "--padmap") {
+			// A wrong name only costs that one entry (the window code says so in the log): never the start.
+			options.config.padmap.push_back(value);
 		} else {
 			::printf("unknown option: %s\n", arg.c_str());
 			return false;
@@ -1074,7 +1100,18 @@ static int Main(int argc, char* argv[]) {
 			game_arg = argv[i + 1];
 		}
 	}
-	ApplyTitleProfile(options, DetectTitleId(options, game_arg));
+	auto title_id = DetectTitleId(options, game_arg);
+	if (title_id.empty()) {
+		// A game folder without sce_sys/param.json (GitHub #13, #14, #36, #38) and with no title ID in its path:
+		// the game would run without its title profile. The cheat file names the game it is for.
+		title_id = Loader::GamePatch::TitleId(options.game_patch);
+		if (!title_id.empty()) {
+			::printf("The game folder has no readable sce_sys/param.json: using the settings for %s, the game the cheat "
+			         "file is for\n",
+			         title_id.c_str());
+		}
+	}
+	ApplyTitleProfile(options, title_id);
 	// An enabled cheat that names a timestamp scale (the title's fixed 1080p) wins over the
 	// title profile; the command line still wins over both.
 	if (const auto scale = Loader::GamePatch::TimestampScale(options.game_patch);
@@ -1083,6 +1120,9 @@ static int Main(int argc, char* argv[]) {
 		KYTY_INTERNAL_PRINTF("Cheat file sets gpu-timestamp-scale %u\n", scale);
 	}
 	std::fflush(stdout);
+	// What the engine asks of Windows' scheduler (KYTY_WIN_*). Before Run, so that a start that fails has the line, too.
+	const auto cores = Libs::Graphics::CountHostCores();
+	Common::WindowsSchedule::Begin(Libs::Graphics::PlanReservedCores(cores.all, cores.fast).gpu);
 
 	Libs::Graphics::Dlss::Probe("before Run");
 	Run(options);

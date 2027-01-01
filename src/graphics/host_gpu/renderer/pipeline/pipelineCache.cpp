@@ -1,3 +1,7 @@
+// Changed in 2026 for KytyPS5-UFC6: https://github.com/Womack1127/KytyPS5-UFC6
+// Changes: Copyright (C) 2026 Womack1127, except where a comment or NOTICE.md names someone else.
+// License: this file's own (GPL-2.0, see LICENSE). This notice has to stay.
+
 #include "graphics/host_gpu/renderer/forkJoin.h"
 #include "graphics/host_gpu/portability.h"
 #include "graphics/host_gpu/renderer/hitStats.h"
@@ -270,6 +274,30 @@ bool ReadShaderGuestBlockOnGpuThread(void*, uint64_t address, std::span<uint32_t
 	}
 	return Libs::LibKernel::Memory::TryReadGuestPlainOnGpuThread(address, values.data(),
 	                                                             values.size_bytes());
+}
+
+// KYTY_GT_WHERE, for a draw or compute step that is looked at (GtStops): the readers above, with a look at each table.
+void GtLookAtShaderRead(uint64_t address, uint64_t bytes) {
+	if (address >= NullGuestRegionEnd && GuestRangeMapped(address, bytes) && t_gt_shader_reads->First(address, bytes)) {
+		t_gt_shader_reads->buffers->LookForStop(GtStops::Shaders, address, bytes, g_gt_stops.NextItem() - 1u);
+	}
+}
+void GtWatchShaderReads(ShaderRecompiler::IR::SrtRuntime& runtime) {
+	runtime.read_memory = [](void* data, uint64_t address, std::span<uint32_t> values) {
+		GtLookAtShaderRead(address, values.size_bytes());
+		return ReadShaderGuestMemoryOnGpuThread(data, address, values);
+	};
+	runtime.read_specialization_memory = [](void* data, uint64_t address, std::span<uint32_t> values) {
+		GtLookAtShaderRead(address, values.size_bytes());
+		return ReadShaderGuestMemory(data, address, values);
+	};
+	runtime.read_memory_block = [](void* data, uint64_t address, std::span<uint32_t> values) {
+		const bool read = ReadShaderGuestBlockOnGpuThread(data, address, values);
+		if (read) { // (Else its words are read one by one. A plain copy waits for nothing and changes nothing.)
+			GtLookAtShaderRead(address, values.size_bytes());
+		}
+		return read;
+	};
 }
 
 // The draw speculation thread's reader context: BufferCache for GPU-dirty page hints, plus the
@@ -945,6 +973,7 @@ struct PipelineCache::ProgramCache {
 	// Null when the job was dropped (the worker threads stopped) or failed.
 	template <typename T>
 	[[nodiscard]] static std::optional<T> TakeResult(std::future<T>& future) {
+		const GtWhere::Scope place(GtWhere::Compile); // (Of no length when it is ready.)
 		try {
 			return future.get();
 		} catch (const std::exception&) {
@@ -1077,6 +1106,9 @@ struct PipelineCache::ProgramCache {
 		};
 		if constexpr (std::is_same_v<InputInfo, ShaderComputeInputInfo>) {
 			runtime.workgroup_counts = input_info.workgroup_counts;
+		}
+		if (t_gt_shader_reads != nullptr && wait != ProgramWait::Prefetch && !t_speculative_lookup) [[unlikely]] {
+			GtWatchShaderReads(runtime);
 		}
 		// Refreshes a known source and returns its permutation for the refreshed specialization,
 		// if it has one yet.
@@ -3206,7 +3238,7 @@ PipelineCache::GraphicsPrograms PipelineCache::GetGraphicsPrograms(
 	if (ForkBailHard("program lookup")) [[unlikely]] {
 		return {};
 	}
-	Common::LockGuard lock(m_mutex);
+	GtWhere::LockGuard lock(m_mutex);
 	uint32_t          push_data_cursor =
 	    mesh_active ? ShaderRecompiler::IR::PushData::MeshDrawDwordCount : 0;
 	GraphicsPrograms  result;
@@ -3381,6 +3413,9 @@ ShaderProgram PipelineCache::GetComputeProgram(const HW::ComputeShaderInfo& regs
 			    .read_memory_block          = ReadShaderGuestBlockOnGpuThread,
 			};
 			runtime.workgroup_counts = stage.workgroup_counts;
+			if (t_gt_shader_reads != nullptr) [[unlikely]] {
+				GtWatchShaderReads(runtime);
+			}
 			if (!ShaderRecompiler::IR::ReadsUnchanged(stage.reads, runtime)) {
 				stage.source = nullptr; // Changed: refresh below without comparing again.
 			}
@@ -3413,7 +3448,7 @@ ShaderProgram PipelineCache::GetComputeProgram(const HW::ComputeShaderInfo& regs
 					auto&      seen = m_seen_compute_sources[(key * 0x9e3779b97f4a7c15ull) >> 55u];
 					if (seen != key) {
 						HitStats::Add(HitStats::ComputeLocks);
-						Common::LockGuard lock(m_mutex);
+						GtWhere::LockGuard lock(m_mutex);
 						m_compute_sources.insert(key);
 						m_last_compute_source_key = key;
 						seen                      = key;
@@ -3508,7 +3543,7 @@ ShaderProgram PipelineCache::GetComputeProgram(const HW::ComputeShaderInfo& regs
 	const auto        params      = PrepareProgram(regs, sh, input_info);
 	input_info.lds_storage = input_info.lds_size_dwords * 4u >
 	    m_graphics.GetPhysicalDeviceProperties().limits.maxComputeSharedMemorySize;
-	Common::LockGuard lock(m_mutex);
+	GtWhere::LockGuard lock(m_mutex);
 	uint32_t          push_data_cursor = 0;
 	const auto program = m_program_cache->Get(params, input_info, push_data_cursor, wait, pending);
 	if (program) {
@@ -3892,6 +3927,114 @@ static bool PredictGraphicsDraw(
 	return true;
 }
 
+bool PipelineCache::VertexTableCheck() noexcept {
+	static const bool enabled = [] {
+		const char* text = KYTY_GETENV("KYTY_FORK_VERTEX_CHECK");
+		return text != nullptr && std::strcmp(text, "1") == 0;
+	}();
+	return enabled;
+}
+
+bool PipelineCache::OwnVertexTableCheck() noexcept {
+	static const bool enabled = [] {
+		const char* text = KYTY_GETENV("KYTY_AHEAD_VERTEX_CHECK");
+		return text != nullptr && std::strcmp(text, "1") == 0;
+	}();
+	return enabled;
+}
+
+bool PipelineCache::HasOldVertexTables(const SpeculatedDraw& draw) {
+	const auto& tables = draw.prepared.vertex_tables;
+	// Without a held page the read had everything.
+	if (tables.held_by == nullptr || !draw.prepared.valid) {
+		return false;
+	}
+	for (uint32_t i = 0; i < tables.count; i++) {
+		const auto& read = tables.reads[i];
+		if (tables.held_by->FindNewestBytesForked(read.address, read.dwords * sizeof(uint32_t)) ==
+		    BufferCache::NewestBytes::OnTheCard) {
+			return true;
+		}
+	}
+	// All of it is in guest memory now. It may have got there after the read.
+	return !VertexTablesReadAgain(tables);
+}
+
+// Whoever prepares a draw ahead read its vertex tables from a held page: whether the draw is to be asked about when it is
+// made. With a check on, always. Else for the counts alone, and then for 64 draws of a thread and frame: all others take the
+// same way as draws whose pages are not held, so that the GPU thread does no more for them than before.
+static bool AskAboutHeldTables(const BufferCache& buffers) {
+	// Scratch slots from 3 on belong to the fork workers and their look-ahead (DrawForker).
+	const bool worker = ShaderRecompiler::IR::t_resource_scratch_slot >= 3u;
+	if (worker ? PipelineCache::VertexTableCheck() : PipelineCache::OwnVertexTableCheck()) {
+		return true;
+	}
+	static const std::array<bool, 2> counted = [] {
+		const char* own    = KYTY_GETENV("KYTY_AHEAD_VERTEX_CHECK");
+		const char* forked = KYTY_GETENV("KYTY_FORK_VERTEX_CHECK");
+		return std::array {own == nullptr || std::strcmp(own, "0") != 0, forked == nullptr || std::strcmp(forked, "0") != 0};
+	}();
+	if (!counted[worker ? 1 : 0]) {
+		return false;
+	}
+	thread_local OldTables::Budget budget;
+	auto&                          old = buffers.GetOldTables();
+	if (budget.Next(old.Frame())) {
+		budget.Spend(OldTables::Budget::FrameNs / 64);
+		return true;
+	}
+	old.Count(worker ? OldTables::WorkerVertices : OldTables::AheadVertices, OldTables::NotLookedAt);
+	return false;
+}
+
+// A draw is made from vertex tables read ahead that may lack the card's bytes: for the log's "old-bytes:" line.
+static void NoteOldVertexTables(const SpeculatedDraw& draw) {
+	const auto& tables = draw.prepared.vertex_tables;
+	const auto  kind   = t_fork != nullptr ? OldTables::WorkerVertices : OldTables::AheadVertices;
+	if (draw.prepared.vertex_info.resources_num <= 0) {
+		return;
+	}
+	auto* const    lane = t_fork != nullptr ? &t_fork->old_tables : nullptr;
+	OldTables::Use use {.kind = kind, .count = tables.count, .words = tables.words.data(), .backing_writes = draw.backing_writes};
+	for (uint32_t i = 0; i < tables.count; i++) {
+		use.reads[i] = {tables.reads[i].address, tables.reads[i].dwords, tables.reads[i].first};
+	}
+	const auto newest = tables.held_by->LookAtTable(kind, lane, std::span(use.reads).first(use.count));
+	if (newest != BufferCache::NewestBytes::OnTheCard &&
+	    (LibKernel::Memory::BackingWriteGeneration() == draw.backing_writes || tables.held_by->SameInMemory(use, lane))) {
+		return; // No newer bytes on the card, and none that have got into guest memory since the read.
+	}
+	const auto used  = std::span(draw.prepared.vertex_info.resources_dst).first(static_cast<size_t>(draw.prepared.vertex_info.resources_num));
+	int        first = used[0].attr_id;
+	for (const auto& attribute: used) {
+		first = std::min(first, attribute.attr_id);
+	}
+	for (const auto& attribute: used) {
+		if (use.semantics_num < use.semantics.size()) {
+			use.semantics[use.semantics_num] = static_cast<uint8_t>(attribute.attr_id - first);
+		}
+		use.semantics_num++;
+	}
+	tables.held_by->KeepOldTable(use, lane);
+}
+
+// (Called by VertexTableReadsUnchanged for a draw that was read ahead from a held page.)
+bool HeldVertexTablesUnchanged(const VertexTableReads& tables) {
+	const auto* const draw  = t_speculated_draw;
+	const bool        check = t_fork != nullptr ? PipelineCache::VertexTableCheck() : PipelineCache::OwnVertexTableCheck();
+	if (!check && RefreshFastEnabled() && draw != nullptr && draw->global_reads_current) {
+		// As take_prepared does for every draw whose reads are current: they are not made again.
+		g_refresh_fast_stats.vt_skipped++;
+		NoteOldVertexTables(*draw);
+		return true;
+	}
+	const bool same = VertexTablesReadAgain(tables);
+	if (same && !check && t_fork != nullptr && draw != nullptr) {
+		NoteOldVertexTables(*draw); // (A worker reads the same old bytes again: held pages from the backing.)
+	}
+	return same;
+}
+
 bool PipelineCache::SpeculateGraphicsPrograms(const HW::Context& ctx, const HW::Shader& sh,
                                               const HW::UserConfig& user_config,
                                               const BufferCache& buffers, SpeculatedDraw& draw) {
@@ -3921,12 +4064,18 @@ bool PipelineCache::SpeculateGraphicsPrograms(const HW::Context& ctx, const HW::
 	prepared.vertex_tables.count    = 0;
 	prepared.vertex_tables.complete = true;
 	t_vertex_table_reads            = &prepared.vertex_tables;
+	LibKernel::Memory::t_read_held_page = false;
 	ShaderParams pixel_params;
 	const auto   vertex_params =
 	    PrepareGraphicsStages(m_graphics, sh.GetVs(), sh.GetPs(), ctx.GetShaderRegisters(), ctx,
 	                          user_config, export_mapping, ps_active, vertex_info, pixel_info,
 	                          pixel_params);
 	t_vertex_table_reads = nullptr;
+	prepared.vertex_tables.held_by = nullptr;
+	if (LibKernel::Memory::t_read_held_page && prepared.vertex_tables.complete && AskAboutHeldTables(buffers)) [[unlikely]] {
+		prepared.vertex_tables.held_by  = &buffers;
+		prepared.vertex_tables.complete = false; // Whoever takes the draw asks HeldVertexTablesUnchanged.
+	}
 	CaptureGraphicsStageRegisters(prepared.registers, sh.GetVs(), sh.GetPs(),
 	                              ctx.GetShaderRegisters(), ctx, user_config, export_mapping,
 	                              ps_active);
@@ -4366,19 +4515,25 @@ PipelineCache::Pipeline* PipelineCache::FastComputePipeline(uint64_t id) {
 	if (!ComputeFastPathEnabled()) {
 		return nullptr;
 	}
-	const auto& fast = m_compute_pipeline_fast[id & (ComputePipelineFastSize - 1u)];
-	if (fast.id != id || fast.pipeline == nullptr) {
-		return nullptr;
+	const auto find = [&]() -> Pipeline* {
+		const auto& fast = m_compute_pipeline_fast[id & (ComputePipelineFastSize - 1u)];
+		return fast.id == id ? fast.pipeline : nullptr;
+	};
+	// One test for both: the check of each hit (1), and the thread's place for KYTY_GT_WHERE (2).
+	static const uint32_t watched = (KYTY_GETENV("KYTY_VERIFY_COMPUTE_FAST_PATH") != nullptr ? 1u : 0u) | (GtWhere::On() ? 2u : 0u);
+	if (watched == 0) [[likely]] {
+		return find();
 	}
-	static const bool verify = KYTY_GETENV("KYTY_VERIFY_COMPUTE_FAST_PATH") != nullptr;
-	if (verify) [[unlikely]] {
+	const GtWhere::Part place(GtWhere::Pipelines);
+	auto* const         found = find();
+	if ((watched & 1u) != 0 && found != nullptr) {
 		Common::LockGuard lock(m_mutex);
 		const auto        iter = m_compute_pipelines.find(id);
-		if (iter == m_compute_pipelines.end() || iter->second.get() != fast.pipeline) {
+		if (iter == m_compute_pipelines.end() || iter->second.get() != found) {
 			EXIT("compute-fast-path verify: cached compute pipeline differs\n");
 		}
 	}
-	return fast.pipeline;
+	return found;
 }
 
 void PipelineCache::RememberComputePipeline(uint64_t id, Pipeline* pipeline) {
@@ -4393,7 +4548,8 @@ bool PipelineCache::ComputePipelineReady(const ShaderComputeInputInfo& input_inf
 	if (FastComputePipeline(compute_program.id) != nullptr) {
 		return true;
 	}
-	Common::LockGuard lock(m_mutex);
+	const GtWhere::Part place(GtWhere::Pipelines); // KYTY_GT_WHERE
+	GtWhere::LockGuard lock(m_mutex);
 	if (auto iter = m_compute_pipelines.find(compute_program.id); iter != m_compute_pipelines.end()) {
 		RememberComputePipeline(compute_program.id, iter->second.get());
 		return true;
@@ -4421,13 +4577,14 @@ PipelineCache::GetComputePipeline(const ShaderComputeInputInfo& input_info,
 	if (auto* fast = FastComputePipeline(compute_program.id)) {
 		return *fast;
 	}
+	const GtWhere::Part place_of_miss(GtWhere::Pipelines); // KYTY_GT_WHERE
 
 	const auto                            wait_start = std::chrono::steady_clock::now();
 	std::shared_future<vk::Pipeline>      result;
 	std::shared_ptr<std::atomic<int64_t>> compile_us;
 	ComputeOrigin                         origin_waited = ComputeOrigin::Sync;
 	{
-		Common::LockGuard lock(m_mutex);
+		GtWhere::LockGuard lock(m_mutex);
 		if (auto iter = m_compute_pipelines.find(compute_program.id);
 		    iter != m_compute_pipelines.end()) {
 			RememberComputePipeline(compute_program.id, iter->second.get());
@@ -4459,12 +4616,14 @@ PipelineCache::GetComputePipeline(const ShaderComputeInputInfo& input_info,
 			                 origin_waited == ComputeOrigin::Replay     ? "replay"
 			                 : origin_waited == ComputeOrigin::Prefetch ? "prefetch"
 			                                                            : "sync");
+			const GtWhere::Scope place(GtWhere::Compile);
+			result.wait();
 		}
 		pipeline = result.get();
 	}
 	const auto waited = std::chrono::steady_clock::now() - wait_start;
 
-	Common::LockGuard lock(m_mutex);
+	GtWhere::LockGuard lock(m_mutex);
 	auto              build  = m_compute_builds.find(compute_program.id);
 	EXIT_IF(build == m_compute_builds.end());
 	auto              cached = std::move(build->second.pipeline);

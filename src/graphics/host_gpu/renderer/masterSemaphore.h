@@ -22,6 +22,10 @@ public:
 	[[nodiscard]] uint64_t KnownGpuTick() const noexcept {
 		return m_gpu_tick.load(std::memory_order_acquire);
 	}
+	// The numbers themselves, for LastWork.
+	[[nodiscard]] const std::atomic<uint64_t>& CurrentTickCell() const noexcept { return m_current_tick; }
+	[[nodiscard]] const std::atomic<uint64_t>& BelievedGpuTickCell() const noexcept { return m_believed_tick; }
+	[[nodiscard]] const std::atomic<uint64_t>& RefusedGpuTickCell() const noexcept { return m_refused_tick; }
 	[[nodiscard]] bool     IsFree(uint64_t tick) const noexcept { return KnownGpuTick() >= tick; }
 	[[nodiscard]] uint64_t NextTick() noexcept {
 		return m_current_tick.fetch_add(1, std::memory_order_release);
@@ -38,8 +42,16 @@ private:
 	GraphicContext&       m_graphics;
 	vk::Semaphore         m_semaphore = nullptr;
 	std::atomic<uint64_t> m_gpu_tick {0};
+	// For the reports of a lost device: the newest finished tick the driver named that was handed out before, and the
+	// first answer that was not (0: none). m_gpu_tick takes every answer, as always: nobody may wait for ever.
+	std::atomic<uint64_t> m_believed_tick {0};
+	std::atomic<uint64_t> m_refused_tick {0};
 	std::atomic<uint64_t> m_current_tick {1};
 };
+
+// The same report where another call sees the loss first (vkQueuePresentKHR, the readback queue). Nothing for any
+// other result.
+void ReportDeviceLoss(GraphicContext& graphics, vk::Result result);
 
 } // namespace Libs::Graphics
 

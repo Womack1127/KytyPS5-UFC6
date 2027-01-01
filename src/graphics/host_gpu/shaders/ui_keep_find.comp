@@ -1,0 +1,59 @@
+// KytyPS5-UFC6: https://github.com/Womack1127/KytyPS5-UFC6
+// Copyright (C) 2026 Womack1127. License: GPL-2.0, see LICENSE. This notice has to stay.
+#version 450
+#extension GL_GOOGLE_include_directive : require
+
+// Finds the menus, the HUD and the text in the finished picture (uiKeep.h). They are drawn over the scene and
+// are not in its motion vectors, so they give themselves away: the motion vectors say that the pixel moved on,
+// and the picture shows that it stayed where it was.
+
+#include "ui_keep.inc"
+
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(binding = 4) uniform writeonly image2D new_mask;
+
+const ivec2 TAPS[5] = ivec2[5](ivec2(0, 0), ivec2(-1, 0), ivec2(1, 0), ivec2(0, -1), ivec2(0, 1));
+
+float Differ(vec3 a, vec3 b) {
+	const vec3 d = abs(a - b);
+	return max(d.r, max(d.g, d.b));
+}
+
+void main() {
+	const ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+	if (any(greaterThanEqual(p, ivec2(k.extent)))) {
+		return;
+	}
+	if (!InPicture(p) || (k.flags & FLAG_FIRST) != 0u) {
+		imageStore(new_mask, p, vec4(0.0));
+		return;
+	}
+	const vec2 motion = MotionAt(vec2(p));
+	const bool moving = (k.flags & FLAG_NO_STEP) == 0u && dot(motion, motion) > 0.75 * 0.75;
+	float stayed = 0.0; // how much the pixel changed where it is
+	float from   = 0.0; // and against where the motion vectors say it came from
+	float onward = 0.0; // and where the pixel that was here should have gone
+	for (int i = 0; i < 5; i++) {
+		const ivec2 q   = clamp(p + TAPS[i], k.origin, k.origin + ivec2(k.size) - 1);
+		const vec3  now = texelFetch(picture, q, 0).rgb;
+		const vec3  was = texelFetch(before, q, 0).rgb;
+		stayed += Differ(now, was);
+		if (moving) {
+			from   += Differ(now, Before(vec2(q) + motion));
+			onward += Differ(was, Picture(vec2(q) - motion));
+		}
+	}
+	stayed *= 0.2;
+	const float moved = max(from, onward) * 0.2;
+	const float old   = texelFetch(mask, p, 0).r;
+	float       value;
+	if (moving && moved > 10.0 / 255.0 && stayed < 0.4 * moved) {
+		value = min(old + 0.5, 1.0); // counts at once (KEEP): a letter over a passing arm
+	} else if (stayed < STILL) {
+		value = old - 1.0 / 255.0; // nothing moves behind it right now: remembered for a while
+	} else {
+		value = old * 0.6; // changed, as the digits of the clock do: kept for this one frame
+	}
+	imageStore(new_mask, p, vec4(max(value, 0.0)));
+}

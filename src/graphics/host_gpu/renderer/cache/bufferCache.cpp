@@ -1,7 +1,15 @@
+// Changed in 2026 for KytyPS5-UFC6: https://github.com/Womack1127/KytyPS5-UFC6
+// Changes: Copyright (C) 2026 Womack1127, except where a comment or NOTICE.md names someone else.
+// License: this file's own (GPL-2.0, see LICENSE). This notice has to stay.
+// Also has code from PORTHEON by XAndromedaXR (GPL-2.0).
+
+#include "graphics/guest_gpu/command_processor/forkGains.h"
 #include "graphics/host_gpu/renderer/forkJoin.h"
 #include "graphics/host_gpu/renderer/hitStats.h"
 #include "graphics/host_gpu/renderer/passCensus.h"
+#include "graphics/host_gpu/cardMemory.h"
 #include "graphics/host_gpu/renderer/cache/bufferCache.h"
+#include "graphics/host_gpu/renderer/cache/gcLimits.h"
 
 #include "common/alignment.h"
 #include "common/assert.h"
@@ -19,6 +27,8 @@
 #include "graphics/host_gpu/renderer/debug.h"
 #include "graphics/host_gpu/renderer/drainStats.h"
 #include "graphics/host_gpu/renderer/gpuZones.h"
+#include "graphics/host_gpu/renderer/gtWhere.h"
+#include "graphics/host_gpu/renderer/hotPathLocks.h"
 #include "graphics/host_gpu/renderer/render.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
 #include "graphics/host_gpu/vulkanCommon.h"
@@ -489,6 +499,9 @@ void BufferCache::DeleteBuffer(BufferId id) {
 	if (IsBufferInvalid(id)) {
 		return;
 	}
+	if (GtWhere::t_on && GtWhere::g_place.kind.load(std::memory_order_relaxed) != GtWhere::BufferMake) [[unlikely]] { // (Else: make= has it.)
+		GtWhere::Add(GtWhere::Gone, 1u);
+	}
 	{
 		const auto& buffer = m_slot_buffers[id];
 		InvalidateUploadShadow(buffer.CpuAddress(), buffer.Size());
@@ -660,6 +673,7 @@ bool BufferCache::DownloadBufferMemory(Buffer& buffer, uint64_t vaddr, uint64_t 
 	for (const auto& copy: copies) {
 		inflight.ranges.emplace_back(buffer_address + copy.srcOffset, copy.size);
 	}
+	NoteDownload(inflight, token);
 	m_scheduler.DeferPriorityOperation([this, token, pages = std::move(pages), download,
 	                                    owner = std::move(temporary), mapped, offset, total_size,
 	                                    buffer_address, copies = std::move(copies)] {
@@ -674,6 +688,7 @@ bool BufferCache::DownloadBufferMemory(Buffer& buffer, uint64_t vaddr, uint64_t 
 		for (const auto& [address, bytes]: pages) {
 			m_memory_tracker.FinalizeReadback(address, bytes, token);
 		}
+		TellOldTables(token, copies, buffer_address, mapped - offset);
 	});
 	return true;
 }
@@ -880,7 +895,7 @@ BufferCache::BufferCache(GraphicContext& graphics, CommandScheduler& scheduler,
     : m_graphics(graphics), m_scheduler(scheduler), m_fault_manager(graphics, scheduler, *this),
       m_gds_buffer(graphics, scheduler, MemoryUsage::Stream, 0, AllFlags, GdsBufferSize),
       m_bda_pagetable_buffer(graphics, scheduler, MemoryUsage::DeviceLocal, 0, AllFlags,
-                             BDA_PAGETABLE_SIZE),
+                             BDA_PAGETABLE_SIZE, false, CardMemory::Group::Table),
       m_bda_zero_page(graphics, scheduler, MemoryUsage::DeviceLocal, 0,
                       AllFlags | vk::BufferUsageFlagBits::eShaderDeviceAddress, CACHING_PAGESIZE),
       m_memory_tracker(page_manager),
@@ -971,6 +986,13 @@ BufferCache::BufferCache(GraphicContext& graphics, CommandScheduler& scheduler,
 	const auto critical  = std::min(budget - 2 * threshold / 10, budget - GiB / 2);
 	m_trigger_gc_memory  = static_cast<uint64_t>(std::max<int64_t>(expected, GiB));
 	m_critical_gc_memory = static_cast<uint64_t>(std::max<int64_t>(critical, 2 * GiB));
+	if (NewGcLimitsEnabled()) {
+		// The same total is compared with the texture cache's limits.
+		const auto limits    = CacheGcLimits(static_cast<uint64_t>(budget));
+		m_trigger_gc_memory  = std::max(m_trigger_gc_memory, limits.pressure);
+		m_critical_gc_memory = std::max(m_critical_gc_memory, limits.critical);
+	}
+	CardMemory::SetLimit(m_critical_gc_memory);
 }
 
 BufferCache::~BufferCache() {
@@ -1244,6 +1266,7 @@ void BufferCache::NoteGpuWrite(uint64_t vaddr, uint64_t size) {
 	constexpr size_t Limit = size_t {1} << 20u;
 	if (!m_gpu_writes_on || m_gpu_writes.size() - m_gpu_writes_head >= Limit) {
 		m_gpu_writes_on = true;
+		m_gpu_writes_gone += m_gpu_writes.size();
 		m_gpu_writes.clear();
 		m_gpu_writes_head = m_gpu_writes_stamped = 0;
 		m_gpu_writes_from = m_scheduler.CurrentTick();
@@ -1258,8 +1281,8 @@ void BufferCache::NoteAddressWrites(uint64_t shader_hash) {
 		return text == nullptr || text[0] != '0';
 	}();
 	if (enabled && GpuReadQueueEnabled() && m_readback_queue != nullptr) {
-		g_gpu_read_queue.address_writes++;
 		NoteGpuWrite(0, UINT64_MAX);
+		g_gpu_read_queue.address_writes++; // (Behind the guard in there: a fork worker leaves the draw before it counts.)
 		m_gpu_writes.back().shader = shader_hash;
 	}
 }
@@ -1532,6 +1555,7 @@ uint64_t BufferCache::InflightWriteTick(uint64_t begin, uint64_t end, uint64_t c
 		m_gpu_writes.erase(m_gpu_writes.begin(),
 		                   m_gpu_writes.begin() + static_cast<std::ptrdiff_t>(m_gpu_writes_head));
 		m_gpu_writes_stamped -= m_gpu_writes_head;
+		m_gpu_writes_gone += m_gpu_writes_head;
 		m_gpu_writes_head = 0;
 	}
 	uint64_t tick       = 0;
@@ -1690,6 +1714,7 @@ std::shared_ptr<BufferCache::QueuedReadback> BufferCache::QueueReadback(uint64_t
 	for (const auto& copy: request->copies) {
 		inflight.ranges.emplace_back(buffer_begin + copy.srcOffset, copy.size);
 	}
+	NoteDownload(inflight, request->token);
 	inflight.queued = request;
 	m_scheduler.DeferPriorityOperation([this, request] { PublishQueuedReadback(*request); });
 	return request;
@@ -1718,6 +1743,9 @@ void BufferCache::PublishQueuedReadback(QueuedReadback& request) {
 		m_memory_tracker.FinalizeReadback(address, bytes, request.token);
 	}
 	request.published = true;
+	if (!request.copies.empty()) {
+		TellOldTables(request.token, request.copies, request.buffer_address, request.download->Mapped().data());
+	}
 	request.download.reset();
 }
 
@@ -2106,6 +2134,7 @@ void BufferCache::JoinOverlap(BufferId new_id, BufferId overlap_id, bool accumul
 
 BufferId BufferCache::CreateBuffer(uint64_t vaddr, uint64_t size) {
 	ForkGuard("buffer create");
+	const GtWhere::BufferPart place(GtWhere::BufferMake); // KYTY_GT_WHERE
 	EXIT_IF(m_scheduler.Current().IsInvalid());
 	const auto end = Common::AlignUp(vaddr + size, CACHING_PAGESIZE);
 	vaddr = Common::AlignDown(vaddr, CACHING_PAGESIZE);
@@ -2125,10 +2154,19 @@ BufferId BufferCache::CreateBuffer(uint64_t vaddr, uint64_t size) {
 		return NULL_BUFFER_ID;
 	}
 	g_allocation_counters.game_buffers_created.fetch_add(1, std::memory_order_relaxed);
+	if (GtWhere::t_on) [[unlikely]] {
+		uint64_t fresh = overlap.end - overlap.begin; // What no buffer had before.
+		for (auto it = overlap.first; it != overlap.last; ++it) {
+			fresh -= std::min(fresh, m_slot_buffers[it->second].Size());
+		}
+		GtWhere::Add(place.On() ? GtWhere::MadeInside : GtWhere::MadeOutside, 1u);
+		GtWhere::Add(GtWhere::NewKiB, fresh / 1024u);
+	}
 
 	const auto id = m_slot_buffers.insert(
 	    m_graphics, m_scheduler, MemoryUsage::DeviceLocal, overlap.begin,
-	    AllFlags | vk::BufferUsageFlagBits::eShaderDeviceAddress, overlap.end - overlap.begin);
+	    AllFlags | vk::BufferUsageFlagBits::eShaderDeviceAddress, overlap.end - overlap.begin, false,
+	    CardMemory::Group::Buffers);
 	const auto& buffer = m_slot_buffers[id];
 	SetVulkanObjectNameF(m_graphics.device, buffer.Handle(),
 	                     "Kyty.GameBuffer[guest=0x{:016x} size=0x{:x}]", overlap.begin,
@@ -3605,8 +3643,30 @@ struct AsyncUploads {
 	// every 256 calls, which inside the spin loop slowed every join (run uh1).
 	static bool AssistJoin() { return JoinAssist() && !(JoinAssistAb() && AbFeatureOff()); }
 
+	// The graphics thread waits here for copies that are still under way ("upload-wait" in the "hitch:" line).
+	struct WaitNote {
+		uint64_t start = 0;
+		WaitNote() noexcept {
+			if (DrainStats::Enabled() && GuestGpu::IsGpuThread()) {
+				start = DrainStats::SteadyTime(std::chrono::steady_clock::now());
+			}
+		}
+		~WaitNote() {
+			if (start != 0) {
+				DrainStats::NoteUploadWait(start);
+			}
+		}
+		WaitNote(const WaitNote&)            = delete;
+		WaitNote& operator=(const WaitNote&) = delete;
+	};
+
 	void Join() noexcept {
 		const bool assist = AssistJoin();
+		if (pending.load(std::memory_order_acquire) == 0) {
+			return;
+		}
+		const WaitNote       note;
+		const GtWhere::Scope place(GtWhere::Uploads);
 		for (uint32_t i = 1; pending.load(std::memory_order_acquire) != 0; i++) {
 			if (assist) {
 				AssistIfOpen();
@@ -3620,6 +3680,11 @@ struct AsyncUploads {
 
 	void Join(uint64_t ticket) noexcept {
 		const bool assist = AssistJoin();
+		if (completed.load(std::memory_order_acquire) >= ticket) {
+			return;
+		}
+		const WaitNote       note;
+		const GtWhere::Scope place(GtWhere::Uploads);
 		for (uint32_t i = 1; completed.load(std::memory_order_acquire) < ticket; i++) {
 			if (assist) {
 				AssistIfOpen();
@@ -3715,6 +3780,7 @@ static void JoinAsyncUploadsFor(uint64_t vaddr, uint64_t size) noexcept {
 	uploads.Join(ticket);
 }
 
+#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
 // KYTY_DEBUG_HOST_IMPORT_TEST=1: once, tries to import 64 KiB of guest memory at `address` as the
 // memory of a storage buffer (VK_EXT_external_memory_host), both as a host allocation and as
 // mapped foreign memory, and prints what the driver answers: whether guest memory could back
@@ -3802,6 +3868,9 @@ static void DebugHostImportTest(GraphicContext& graphics, uint64_t address) {
 	}
 	}
 }
+#else
+static void DebugHostImportTest(GraphicContext& /*graphics*/, uint64_t /*address*/) {}
+#endif
 
 // KYTY_DEBUG_UPLOAD_AGE=1: upload bytes per 5 s by source (BDA pass or binding) and by the frames
 // since a draw or dispatch last bound the buffer (bindings touch before they upload: age 0). Large
@@ -3983,7 +4052,8 @@ void BufferCache::EnsureForkStream(uint32_t lanes) {
 		}
 		if (m_fork_stream[lane] == nullptr) {
 			m_fork_stream[lane] = std::make_unique<StreamBuffer>(m_graphics, m_scheduler, MemoryUsage::Stream, 32 * MiB,
-			                                                     StreamRingFlags(), StreamRingInHostMemory());
+			                                                     StreamRingFlags(), StreamRingInHostMemory(),
+			                                                     CardMemory::Group::Threads);
 		}
 	}
 }
@@ -4183,12 +4253,15 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainBufferForked(uint64_t vaddr, uin
 	if (is_written) {
 		ForkGuard("written buffer");
 	}
-	if (is_texel_buffer && !ForkNoImageStable(vaddr, size)) {
-		ForkGuard("texel buffer");
+	if (bool only_starts = false; is_texel_buffer && !ForkNoImageStable(vaddr, size, only_starts)) {
+		ForkGuard(only_starts && g_fork_gains.On() ? "texel start" : "texel buffer"); // (On: KYTY_GT_WHERE)
 	}
 	EXIT_IF(!(GuestRange {vaddr, size}.Valid()));
-	const bool cpu_clean = m_memory_tracker.IsRegionCpuCleanHint(vaddr, size);
-	if (!cpu_clean && size <= CACHING_PAGESIZE && m_memory_tracker.IsRegionOnlyCpuModified(vaddr, size)) {
+	const bool cpu_clean    = m_memory_tracker.IsRegionCpuCleanHint(vaddr, size);
+	const bool stream_copy  = !cpu_clean && size <= CACHING_PAGESIZE &&
+	                         m_memory_tracker.IsRegionOnlyCpuModified(vaddr, size);
+	ForkCheckpoint(); // Behind the tracker's lock.
+	if (stream_copy) {
 		// As ObtainBuffer's stream copy, without the reuse table. The pages are CPU-dirty only, so
 		// reading them does not fault.
 		const auto alignment = std::max<uint64_t>(
@@ -4199,6 +4272,7 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainBufferForked(uint64_t vaddr, uin
 			ForkGuard("stream full");
 		}
 		std::memcpy(mapped, reinterpret_cast<const void*>(vaddr), size);
+		ForkCheckpoint(); // Behind a read that faulted after all.
 		stream.Commit();
 		if (!IsBufferInvalid(id) && m_slot_buffers[id].IsInBounds(vaddr, size)) {
 			TouchBuffer(m_slot_buffers[id]);
@@ -4215,6 +4289,7 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainBufferForked(uint64_t vaddr, uin
 	if (!cpu_clean && m_memory_tracker.IsRegionCpuModified(vaddr, size)) {
 		ForkGuard("buffer upload");
 	}
+	ForkCheckpoint();
 	auto& buffer = m_slot_buffers[id];
 	TouchBuffer(buffer);
 	return {&buffer, buffer.Offset(vaddr)};
@@ -4329,6 +4404,7 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainBuffer(uint64_t vaddr, uint64_t 
 		}
 	}
 	if (allow_stream && m_memory_tracker.IsRegionOnlyCpuModified(vaddr, size)) {
+		const GtWhere::BufferPart place(GtWhere::Buffers); // KYTY_GT_WHERE: a copy is no part of the way to it.
 		const auto alignment = std::max<uint64_t>(
 		    m_graphics.physical_device_properties.limits.minUniformBufferOffsetAlignment, 1);
 		DrawPhaseTimer::ProbeScope probe(g_draw_phases, DrawPhaseTimer::StreamCopy);
@@ -4385,7 +4461,10 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainBuffer(uint64_t vaddr, uint64_t 
 		}
 	}
 	if (!cpu_clean && !(gpu_write_ready && gpu_mark_skip && !gpu_mark_verify)) {
-		(void)SynchronizeBuffer(buffer, vaddr, size, is_written, is_texel_buffer);
+		{
+			const GtWhere::BufferPart place(GtWhere::Buffers); // KYTY_GT_WHERE: the same.
+			(void)SynchronizeBuffer(buffer, vaddr, size, is_written, is_texel_buffer);
+		}
 		stats_scope.path = m_last_sync_uploaded ? ObtainStats::SyncUpload : ObtainStats::SyncNone;
 		if (gpu_write_ready && gpu_mark_verify && m_last_sync_uploaded) [[unlikely]] {
 			g_gpu_mark_skip_verify.ReportDiff(vaddr, size, "sync-uploaded", 0);
@@ -4419,10 +4498,12 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainBuffer(uint64_t vaddr, uint64_t 
 		if (!(gpu_write_ready && gpu_mark_skip && !gpu_mark_verify)) {
 			InvalidateUploadShadow(vaddr, size);
 		}
+		GpuRangeCacheEntry* range_slot = nullptr; // The range's own entry of m_gpu_range_cache.
 		if (gpu_mark_skip || gpu_mark_verify) {
 			auto& slot =
 			    m_gpu_range_cache[((vaddr >> 4u) ^ (vaddr >> 16u) ^ (size >> 4u) ^ size) %
 			                      GpuRangeCacheSlots];
+			range_slot = &slot;
 			const bool same_range = slot.vaddr == vaddr && slot.size == size;
 			const bool range_hit  = same_range && slot.sub_gen == m_gpu_ranges_subtract_gen;
 			const bool no_hot_hit = same_range && slot.no_hot_gen == m_hot_pages_gen;
@@ -4439,6 +4520,7 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainBuffer(uint64_t vaddr, uint64_t 
 				}
 				if (!same_range) {
 					slot.no_hot_gen = 0;
+					slot.dcc_seen   = 0;
 				}
 				slot.vaddr   = vaddr;
 				slot.size    = size;
@@ -4478,7 +4560,12 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainBuffer(uint64_t vaddr, uint64_t 
 		if (DrainStats::Enabled()) {
 			DrainStats::NoteQueueWrite(vaddr, size);
 			DrainStats::RecordGpuWrite(vaddr, size);
-			if (m_texture_cache.IsKnownDccMetadata(vaddr, size)) {
+			// Mostly the same ranges, and known DCC metadata rarely grows: ask the texture cache (its lock
+			// and a search) only when either is new.
+			const auto known_dcc = [&] { return m_texture_cache.IsKnownDccMetadata(vaddr, size); };
+			if (range_slot != nullptr && !LockedHotPath()
+			        ? AnswerFor(m_texture_cache.DccMetadataGeneration(), range_slot->dcc_seen, known_dcc)
+			        : known_dcc()) {
 				DrainStats::Record(DrainStats::Kind::DccMetaWrite, size);
 			}
 		}
@@ -4936,6 +5023,265 @@ bool BufferCache::InFlightIntersects(uint64_t vaddr, uint64_t size) {
 	return false;
 }
 
+// The written ranges and the downloads in flight change on the GPU thread only, which stops the worker first
+// (ForkNote in front of each change). Only the publication of a download runs beside the worker: it writes the
+// backing, then clears the page hint, then sets `published`, and here these are read before the backing is.
+BufferCache::NewestBytes BufferCache::FindNewestBytesForked(uint64_t vaddr, uint64_t size, OldTables::Budget* budget) const {
+	const auto spend = [budget](int32_t ns) {
+		if (budget != nullptr) {
+			budget->Spend(ns);
+		}
+	};
+	const auto last = (vaddr + size - 1u) / TRACKER_PAGE_SIZE;
+	bool       held = false;
+	for (auto page = vaddr / TRACKER_PAGE_SIZE; page <= last && !held; page++) {
+		held = IsPageGpuDirtyHint(page * TRACKER_PAGE_SIZE);
+	}
+	std::atomic_thread_fence(std::memory_order_acquire);
+	if (!held) {
+		spend(OldTables::Budget::HintNs);
+		return NewestBytes::InMemory;
+	}
+	// The game keeps its register tables beside compute output (see ReadIndirectPairs), so that whole pages say
+	// little: the bytes decide, as in HasGpuDirtyBytes. That one's memo is the GPU thread's; the worker remembers
+	// tables, which stay clean as long as no byte becomes GPU-dirty.
+	struct CleanTable {
+		uint64_t vaddr = 0, size = 0, generation = 0;
+	};
+	thread_local std::array<CleanTable, 256> clean {};
+	auto& slot = clean[(vaddr >> 2u) * 0x9e3779b97f4a7c15ull >> 56u];
+	if (slot.vaddr == vaddr && slot.size == size && slot.generation == m_gpu_dirty_generation) {
+		spend(OldTables::Budget::HeldNs);
+		return NewestBytes::OnHeldPage;
+	}
+	spend(OldTables::Budget::AskNs);
+	if (m_gpu_modified_ranges.Intersects(vaddr, size)) {
+		return NewestBytes::OnTheCard;
+	}
+	// (As InFlightIntersects, but the list stays as it is: the GPU thread asks this, too, while a worker reads it.)
+	size_t looked = 0;
+	for (const auto& download: m_inflight_downloads) {
+		if (budget != nullptr) { // (A count has no more time than this. A check has to know.)
+			looked += download.ranges.size() + 8u;
+			spend(static_cast<int32_t>(download.ranges.size() / 2u + 8u));
+			if (looked > OldTables::MaxRanges * 2u) {
+				budget->Fail();
+				return NewestBytes::InMemory;
+			}
+		}
+		if (!IsPublished(download) && std::any_of(download.ranges.begin(), download.ranges.end(), [&](const auto& range) {
+			    return range.first < vaddr + size && range.first + range.second > vaddr;
+		    })) {
+			return NewestBytes::OnTheCard;
+		}
+	}
+	slot = {vaddr, size, m_gpu_dirty_generation};
+	return NewestBytes::OnHeldPage;
+}
+
+BufferCache::NewestBytes BufferCache::LookAtTableNow(OldTables::Kind kind, OldTables::Lane* lane,
+                                                     std::span<const OldTables::Read> reads) const {
+	auto& budget = lane != nullptr ? lane->budgets[kind] : m_own_table_budget;
+	const auto count = [&](OldTables::Result result) {
+		if (lane != nullptr) {
+			lane->Count(kind, result);
+		} else {
+			m_old_tables.Count(kind, result);
+		}
+	};
+	if (lane != nullptr) {
+		lane->NewFrame(m_old_tables.Frame());
+	}
+	auto newest = NewestBytes::InMemory;
+	for (const auto& read: reads) {
+		newest = std::max(newest, FindNewestBytesForked(read.address, read.dwords * sizeof(uint32_t), &budget));
+	}
+	if (newest != NewestBytes::OnTheCard && budget.Failed()) {
+		count(OldTables::NotLookedAt);
+		return NewestBytes::InMemory;
+	}
+	count(OldTables::LookedAt);
+	return newest;
+}
+
+bool BufferCache::SameInMemory(const OldTables::Use& use, OldTables::Lane* lane) const {
+	auto& budget = lane != nullptr ? lane->budgets[use.kind] : m_own_table_budget;
+	budget.Spend(OldTables::Budget::CompareNs);
+	std::array<uint32_t, OldTables::MaxWords> words;
+	for (uint32_t i = 0; i < use.count; i++) {
+		const auto& read = use.reads[i];
+		if (read.dwords > words.size() || !LibKernel::Memory::TryReadBacking(read.address, words.data(), read.dwords * sizeof(uint32_t)) ||
+		    !std::equal(words.begin(), words.begin() + read.dwords, use.words + read.first)) {
+			return false;
+		}
+	}
+	return true;
+}
+
+void BufferCache::KeepOldTable(const OldTables::Use& use, OldTables::Lane* lane) const {
+	auto& old    = m_old_tables;
+	auto& budget = lane != nullptr ? lane->budgets[use.kind] : m_own_table_budget;
+	budget.Spend(OldTables::Budget::KeepNs);
+	std::unique_lock lock(old.mutex, std::defer_lock);
+	const auto       take = [&lock, lane] {
+		for (uint32_t i = 0; !lock.try_lock() && lane != nullptr && i < 16u; i++) { // (Two workers walk the same packets.)
+			std::this_thread::yield();
+		}
+	};
+	take();
+	const auto not_kept = [&] {
+		if (lane != nullptr) {
+			lane->Count(use.kind, OldTables::NotKept);
+		} else {
+			old.Count(use.kind, OldTables::NotKept);
+		}
+	};
+	OldTables::Slot* const slot = lock ? old.Take(use) : nullptr;
+	if (slot == nullptr) {
+		not_kept();
+		return;
+	}
+	// Which words are on the card, and which are on their way: the newest download that has them.
+	const auto from = [slot](uint64_t begin, uint64_t end, uint32_t token) {
+		slot->Words(begin, end, [&](uint32_t word, uint64_t) {
+			if (slot->from[word] == 0) {
+				slot->from[word] = token;
+			}
+		});
+	};
+	for (uint32_t i = 0; i < use.count; i++) {
+		m_gpu_modified_ranges.ForEachInRange(use.reads[i].address, use.reads[i].dwords * sizeof(uint32_t),
+		                                     [&](uint64_t begin, uint64_t end) { from(begin, end, OldTables::OnTheCard); });
+	}
+	size_t looked = 0;
+	for (auto download = m_inflight_downloads.rbegin(); download != m_inflight_downloads.rend(); ++download) {
+		looked += download->ranges.size() + 8u;
+		if (looked > OldTables::MaxRanges) { // No time to look for its words in all of these. (The slot is still free.)
+			budget.Spend(OldTables::MaxRanges);
+			not_kept();
+			return;
+		}
+		for (const auto& [address, size]: download->ranges) {
+			for (uint32_t i = 0; i < use.count; i++) {
+				if (address < use.reads[i].End() && use.reads[i].address < address + size) {
+					from(address, address + size, static_cast<uint32_t>(download->token));
+				}
+			}
+		}
+	}
+	budget.Spend(static_cast<int32_t>(looked));
+	// What has arrived is in memory by now, as is what never was on the card: compared below.
+	std::array<uint32_t, OldTables::MaxWords> token {};
+	uint32_t                                  missing = 0, here = 0, asked = 0;
+	bool                                      arrived = false;
+	for (uint32_t word = 0; word < slot->dwords; word++) {
+		token[word] = slot->from[word];
+		if (token[word] != 0 && token[word] != OldTables::OnTheCard && token[word] != asked) {
+			asked   = token[word];
+			arrived = old.HasArrived(asked);
+		}
+		if (token[word] == OldTables::OnTheCard || (token[word] != 0 && !arrived)) {
+			slot->on_card += token[word] == OldTables::OnTheCard ? 1u : 0u;
+			token[word]   = OldTables::OnTheCard; // (Not here.)
+			missing++;
+		} else {
+			slot->from[word] = 0;
+			here++;
+		}
+	}
+	slot->missing.store(missing, std::memory_order_relaxed);
+	slot->state.store(OldTables::Open, std::memory_order_release);
+	// Reading memory can wait for its lock, and whoever publishes a download must not wait for that.
+	lock.unlock();
+	bool differs = false;
+	if (here != 0) {
+		std::array<uint32_t, OldTables::MaxWords> now;
+		for (uint32_t i = 0; i < use.count; i++) {
+			const auto& read  = use.reads[i];
+			const auto  bytes = read.dwords * sizeof(uint32_t);
+			if (!LibKernel::Memory::TryReadBacking(read.address, now.data() + read.first, bytes)) {
+				slot->unsure = true;
+				continue;
+			}
+			const bool clean = m_memory_tracker.IsRegionCpuCleanHint(read.address, bytes);
+			for (uint32_t word = read.first; word < read.first + read.dwords; word++) {
+				if (token[word] == OldTables::OnTheCard || now[word] == use.words[word]) {
+					continue;
+				}
+				differs         = true;
+				slot->now[word] = now[word];
+				// The card's bytes, got here since the table was read? Else the game wrote it, or who knows.
+				if (!lock) {
+					take();
+				}
+				slot->unsure = slot->unsure || !clean || !lock ||
+				               !old.ArrivedSince(token[word], read.address + (word - read.first) * sizeof(uint32_t), use.backing_writes);
+			}
+		}
+		if (lock) {
+			lock.unlock();
+		}
+	}
+	if (missing == 0 && !differs) {
+		slot->state.store(OldTables::Free, std::memory_order_release); // It had the newest bytes.
+	} else if (lane != nullptr) {
+		lane->Keep(*slot);
+	} else {
+		old.Wait(*slot, m_gpu_writes_gone + m_gpu_writes.size());
+	}
+}
+
+void BufferCache::CommitOldTables(OldTables::Lane& lane, bool last) {
+	m_old_tables.Commit(lane, last, m_gpu_writes_gone + m_gpu_writes.size());
+}
+
+// The writes the card was given since the last look: one of them into a kept table makes later bytes come than its draw
+// should have had.
+bool BufferCache::FollowOldTables() {
+	static const bool stores_by_address = [] { // As NoteAddressWrites.
+		const char* text = KYTY_GETENV("KYTY_GPU_READ_QUEUE_ADDRESS");
+		return text == nullptr || text[0] != '0';
+	}();
+	if (m_readback_queue == nullptr || !GpuReadQueueEnabled() || !stores_by_address) {
+		m_old_tables.DoubtOnCard(); // Not all of the card's writes are noted.
+		return true;
+	}
+	return m_old_tables.FollowLog(m_gpu_writes_gone, m_gpu_writes_gone + m_gpu_writes.size(),
+	                              [this](uint64_t i) -> const GpuWrite& { return m_gpu_writes[i - m_gpu_writes_gone]; });
+}
+
+void BufferCache::NoteDownload(InFlightDownload& download, uint64_t token) {
+	download.token = token;
+	if (!m_old_tables.OnCardWaits()) {
+		return;
+	}
+	if (!FollowOldTables()) {
+		m_old_tables.ForgetOnCard();
+	}
+	m_old_tables.DownloadRecorded(token, download.ranges);
+}
+
+template <class Copies>
+void BufferCache::TellOldTables(uint64_t token, const Copies& copies, uint64_t source, const uint8_t* bytes) {
+	m_old_tables.Arrived(token, LibKernel::Memory::BackingWriteGeneration(), copies.size(), GuestGpu::IsGpuThread(), [&](size_t i) {
+		const auto& copy = copies[i];
+		return std::tuple<uint64_t, uint64_t, const uint8_t*> {source + copy.srcOffset, copy.size, bytes + copy.dstOffset};
+	});
+}
+
+// (`waited`: this table was read a moment ago. What that read had to wait for is in memory now.)
+void BufferCache::LookForStop(GtStops::Table table, uint64_t vaddr, uint64_t size, uint64_t item, const GtWaitedReads* waited) const {
+	static_assert(static_cast<uint32_t>(NewestBytes::OnTheCard) == static_cast<uint32_t>(GtStops::Card::OnTheCard) &&
+	              static_cast<uint32_t>(NewestBytes::OnHeldPage) == static_cast<uint32_t>(GtStops::Card::OnHeldPage));
+	g_gt_stops.Look(table, vaddr, size, item, GetWriteLog(), [&] {
+		// (What this draw itself has written since says nothing about what it found.)
+		const auto now = waited != nullptr && g_gt_stops.WrittenSince(vaddr, size, item, GetWriteLog())
+		                     ? GtStops::Card::InMemory
+		                     : static_cast<GtStops::Card>(FindNewestBytesForked(vaddr, size));
+		return waited != nullptr ? std::max(now, waited->Where(vaddr, size)) : now;
+	});
+}
+
 bool BufferCache::IsRegionCpuModified(uint64_t vaddr, uint64_t size) {
 	return m_memory_tracker.IsRegionCpuModified(vaddr, size);
 }
@@ -4943,6 +5289,14 @@ bool BufferCache::IsRegionCpuModified(uint64_t vaddr, uint64_t size) {
 void BufferCache::TickFrame() {
 	++m_gc_tick;
 	ProbePageTable();
+	if (m_old_tables.OnCardWaits()) {
+		(void)FollowOldTables();
+	}
+	m_old_tables.Tick();
+	if (GtWhere::t_on) [[unlikely]] {
+		g_gt_stops.HasLog(m_readback_queue != nullptr);
+		g_gt_stops.NextFrame();
+	}
 }
 
 void BufferCache::SetPageTableProbe(uint64_t entry, uint64_t expected) {
@@ -5030,6 +5384,8 @@ void BufferCache::RunGarbageCollector() {
 		return value != nullptr ? std::strtoull(value, nullptr, 10) : uint64_t {60};
 	}();
 	const bool over_trigger = m_total_used_memory >= m_trigger_gc_memory;
+	static bool was_critical = false;
+	CardMemory::NoteCollector(over_trigger && m_total_used_memory >= m_critical_gc_memory, was_critical);
 	if (!over_trigger && (idle_frames == 0 || tick <= idle_frames)) {
 		return;
 	}

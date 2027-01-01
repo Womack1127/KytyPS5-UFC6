@@ -1,3 +1,7 @@
+// Changed in 2026 for KytyPS5-UFC6: https://github.com/Womack1127/KytyPS5-UFC6
+// Changes: Copyright (C) 2026 Womack1127, except where a comment or NOTICE.md names someone else.
+// License: this file's own (GPL-2.0, see LICENSE). This notice has to stay.
+
 #include "graphics/host_gpu/renderer/masterSemaphore.h"
 
 #include "common/assert.h"
@@ -6,6 +10,8 @@
 #include "graphics/host_gpu/graphicContext.h"
 #include "graphics/host_gpu/handleRegistry.h"
 #include "graphics/host_gpu/renderer/gpuZones.h"
+#include "graphics/host_gpu/renderer/gtWhere.h"
+#include "graphics/host_gpu/renderer/lastWork.h"
 #include "graphics/host_gpu/renderer/render.h"
 
 #include <algorithm>
@@ -236,6 +242,8 @@ void ReportDeviceFault(GraphicContext& graphics, vk::Result result, uint64_t com
 	if (GpuZones::g_op_ring && result == vk::Result::eErrorDeviceLost) {
 		ReportOpRing(completed_tick);
 	}
+	// In every run, from the host's memory alone: before anything below asks the driver again.
+	LastWork::Report();
 	if (DrawResourcesEnabled()) {
 		ReportRecentDrawResources();
 	}
@@ -343,9 +351,19 @@ MasterSemaphore::~MasterSemaphore() {
 void MasterSemaphore::Refresh() {
 	uint64_t   counter = 0;
 	const auto result  = m_graphics.device.getSemaphoreCounterValue(m_semaphore, &counter);
-	ReportDeviceFault(m_graphics, result, m_gpu_tick.load(std::memory_order_acquire));
+	ReportDeviceFault(m_graphics, result, m_believed_tick.load(std::memory_order_acquire));
 	EXIT_NOT_IMPLEMENTED(result != vk::Result::eSuccess);
 
+	if (counter < CurrentTick()) {
+		auto believed = m_believed_tick.load(std::memory_order_relaxed);
+		while (believed < counter &&
+		       !m_believed_tick.compare_exchange_weak(believed, counter, std::memory_order_release,
+		                                              std::memory_order_relaxed)) {
+		}
+	} else {
+		uint64_t none = 0;
+		m_refused_tick.compare_exchange_strong(none, counter, std::memory_order_acq_rel);
+	}
 	auto known = m_gpu_tick.load(std::memory_order_acquire);
 	while (known < counter &&
 	       !m_gpu_tick.compare_exchange_weak(known, counter, std::memory_order_release,
@@ -353,8 +371,13 @@ void MasterSemaphore::Refresh() {
 	}
 }
 
+void ReportDeviceLoss(GraphicContext& graphics, vk::Result result) {
+	const auto* const known = LastWork::FinishedTick();
+	ReportDeviceFault(graphics, result, known != nullptr ? known->load(std::memory_order_acquire) : 0);
+}
+
 void MasterSemaphore::ReportFault(vk::Result result) {
-	ReportDeviceFault(m_graphics, result, m_gpu_tick.load(std::memory_order_acquire));
+	ReportDeviceFault(m_graphics, result, m_believed_tick.load(std::memory_order_acquire));
 }
 
 void MasterSemaphore::Wait(uint64_t tick) {
@@ -377,8 +400,9 @@ void MasterSemaphore::Wait(uint64_t tick) {
 		const char* value = KYTY_GETENV("KYTY_DEBUG_WAIT_TIMEOUT");
 		return value != nullptr ? std::strtoull(value, nullptr, 0) * 1000000ull : UINT64_MAX;
 	}();
-	const auto wait_begin = std::chrono::steady_clock::now();
-	auto       result     = m_graphics.device.waitSemaphores(&wait_info, timeout_ns);
+	const GtWhere::Scope place(GtWhere::Card);
+	const auto           wait_begin = std::chrono::steady_clock::now();
+	auto                 result     = m_graphics.device.waitSemaphores(&wait_info, timeout_ns);
 	if (result == vk::Result::eTimeout) {
 		uint64_t counter = 0;
 		(void)m_graphics.device.getSemaphoreCounterValue(m_semaphore, &counter);
@@ -394,7 +418,7 @@ void MasterSemaphore::Wait(uint64_t tick) {
 		std::fflush(stdout);
 		result = m_graphics.device.waitSemaphores(&wait_info, UINT64_MAX);
 	}
-	ReportDeviceFault(m_graphics, result, m_gpu_tick.load(std::memory_order_acquire));
+	ReportDeviceFault(m_graphics, result, m_believed_tick.load(std::memory_order_acquire));
 	EXIT_NOT_IMPLEMENTED(result != vk::Result::eSuccess);
 	Common::DebugCounters::Add(Common::DebugCounters::Counter::GpuWaits);
 	Common::DebugCounters::Add(

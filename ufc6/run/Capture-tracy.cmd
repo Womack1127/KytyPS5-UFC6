@@ -1,4 +1,6 @@
 @echo off
+rem KytyPS5-UFC6: https://github.com/Womack1127/KytyPS5-UFC6
+rem Copyright (C) 2026 Womack1127. License: GPL-2.0, see LICENSE. This notice has to stay.
 rem Capture-tracy (12-07): records 20 s from the running game's Tracy client into _Logs (needs Test-tracy.cmd).
 setlocal
 cd /d "%~dp0"

@@ -1,3 +1,8 @@
+// Changed in 2026 for KytyPS5-UFC6: https://github.com/Womack1127/KytyPS5-UFC6
+// Changes: Copyright (C) 2026 Womack1127, except where a comment or NOTICE.md names someone else.
+// License: this file's own (GPL-2.0, see LICENSE). This notice has to stay.
+// Also has code from PORTHEON by XAndromedaXR (GPL-2.0).
+
 #include "common/assert.h"
 #include "common/logging/log.h"
 #include "common/profiler.h"
@@ -9,6 +14,8 @@
 #include "graphics/guest_gpu/pssr.h"
 #include "graphics/host_gpu/graphicContext.h"
 #include "graphics/host_gpu/renderer/drainStats.h"
+#include "graphics/host_gpu/renderer/gtStops.h"
+#include "graphics/host_gpu/renderer/gtWhere.h"
 #include "graphics/host_gpu/renderer/render.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
 #include "graphics/presentation/videoOut.h"
@@ -1686,6 +1693,18 @@ KYTY_CP_OP_PARSER(CpOpDmaData) {
 	return 6;
 }
 
+// A draw packet that fails one of the checks below ends the game on that check. This line says first what was read
+// and on which thread: a wild value on the second drawing thread means the game had replaced the packet by then
+// (#50), one unknown bit on the GPU thread means a feature this engine lacks.
+static void NoteBadDrawPacket(uint32_t cmd_id, uint32_t flags, uint32_t known_flags, uint32_t count,
+                              uint32_t max_count) noexcept {
+	std::printf("draw-packet: cmd=0x%08" PRIx32 " flags=0x%08" PRIx32 " known=0x%02" PRIx32 " count=%" PRIu32
+	            " max=%" PRIu32 " thread=%s\n",
+	            cmd_id, flags, known_flags, count, max_count,
+	            ForkWorker() ? "second" : (GuestGpu::IsGpuThread() ? "gpu" : "other"));
+	std::fflush(stdout);
+}
+
 KYTY_CP_OP_PARSER(CpOpDrawIndex) {
 	KYTY_PROFILER_FUNCTION();
 	if (GuestGpu::IsGpuThread()) {
@@ -1702,6 +1721,9 @@ KYTY_CP_OP_PARSER(CpOpDrawIndex) {
 		uint32_t instance_count     = buffer[6];
 		uint32_t flags              = buffer[7];
 
+		if (instance_count > max_instance_count || (flags & ~0xa0u) != 0) [[unlikely]] {
+			NoteBadDrawPacket(cmd_id, flags, 0xa0u, instance_count, max_instance_count);
+		}
 		EXIT_NOT_IMPLEMENTED(instance_count > max_instance_count);
 		EXIT_NOT_IMPLEMENTED((flags & ~0xa0u) != 0);
 
@@ -1719,6 +1741,9 @@ KYTY_CP_OP_PARSER(CpOpDrawIndex) {
 		uint32_t index_count = buffer[3];
 		uint32_t flags       = buffer[4];
 
+		if (index_count > max_index_count || (flags & ~0x20u) != 0) [[unlikely]] {
+			NoteBadDrawPacket(cmd_id, flags, 0x20u, index_count, max_index_count);
+		}
 		EXIT_NOT_IMPLEMENTED(index_count > max_index_count);
 		EXIT_NOT_IMPLEMENTED((flags & ~0x20u) != 0);
 
@@ -1791,6 +1816,9 @@ KYTY_CP_OP_PARSER(CpOpDrawIndexOffset) {
 	uint32_t index_count    = buffer[2];
 	uint32_t flags          = buffer[3];
 
+	if (index_count > max_index_size || (flags & ~0x20u) != 0) [[unlikely]] {
+		NoteBadDrawPacket(cmd_id, flags, 0x20u, index_count, max_index_size);
+	}
 	EXIT_NOT_IMPLEMENTED(index_count > max_index_size);
 	EXIT_NOT_IMPLEMENTED((flags & ~0x20u) != 0);
 
@@ -1810,6 +1838,9 @@ KYTY_CP_OP_PARSER(CpOpDrawIndexAuto) {
 	uint32_t index_count = buffer[0];
 	uint32_t flags       = buffer[1];
 
+	if ((flags & ~0x22u) != 0) [[unlikely]] {
+		NoteBadDrawPacket(cmd_id, flags, 0x22u, index_count, index_count);
+	}
 	EXIT_NOT_IMPLEMENTED((flags & ~0x22u) != 0);
 
 	cp.DrawIndexAuto({.vertex_count = index_count});
@@ -2101,11 +2132,18 @@ static uint32_t* ReadIndirectPairs(CommandProcessor& cp, uint32_t* pairs, uint32
 	copy.resize(static_cast<size_t>(num_pairs) * 2);
 	// KYTY_DEBUG_INDIRECT_PAIRS=1: every pair list whose read takes over 1 ms (a fault that drained
 	// the GPU) with its address, length and first pairs (the title: one ~8 ms drain a frame at op 0x64).
-	static const bool debug = KYTY_GETENV("KYTY_DEBUG_INDIRECT_PAIRS") != nullptr;
-	const auto        begin = debug ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point {};
+	// 2: that. 1: KYTY_GT_WHERE only.
+	static const int watched = KYTY_GETENV("KYTY_DEBUG_INDIRECT_PAIRS") != nullptr ? 2 : GtWhere::On() ? 1 : 0;
+	std::chrono::steady_clock::time_point begin {};
+	if (watched != 0) [[unlikely]] {
+		if (t_gt_looking) { // KYTY_GT_WHERE: would a first stage have to stop at this table (GtStops)?
+			cp.LookForStop(reinterpret_cast<uint64_t>(pairs), static_cast<uint64_t>(num_pairs) * 2u * sizeof(uint32_t));
+		}
+		begin = watched == 2 ? std::chrono::steady_clock::now() : begin;
+	}
 	LibKernel::Memory::ReadGuestOnGpuThread(reinterpret_cast<uint64_t>(pairs), copy.data(),
 	                                        copy.size() * sizeof(uint32_t));
-	if (debug) {
+	if (watched == 2) {
 		const auto us = std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - begin).count();
 		static std::atomic<uint32_t> logs {0};
 		if (us > 1000 && logs.fetch_add(1, std::memory_order_relaxed) < 200) {
@@ -2401,6 +2439,7 @@ KYTY_CP_OP_PARSER(CpOpMarker) {
 		case 0x4: cp.SetUserDataMarker(HW::UserSgprType::Vsharp); break;
 		case 0xd: cp.SetUserDataMarker(HW::UserSgprType::Region); break;
 		case 0x777: {
+			MeetsRun(cp, buffer - 1, dw);
 			cp.Flip();
 			break;
 		}
@@ -2408,6 +2447,7 @@ KYTY_CP_OP_PARSER(CpOpMarker) {
 			auto* addr =
 			    reinterpret_cast<void*>(buffer[1] | (static_cast<uint64_t>(buffer[2]) << 32u));
 			uint32_t value = buffer[3];
+			MeetsRun(cp, buffer - 1, dw);
 			cp.Flip(addr, value);
 			break;
 		}
@@ -2417,6 +2457,7 @@ KYTY_CP_OP_PARSER(CpOpMarker) {
 			uint32_t value          = buffer[3];
 			uint32_t eop_event_type = buffer[4];
 			uint32_t cache_action   = buffer[5];
+			MeetsRun(cp, buffer - 1, dw);
 			cp.FlipWithInterrupt(eop_event_type, cache_action, addr, value);
 			break;
 		}
@@ -2424,6 +2465,7 @@ KYTY_CP_OP_PARSER(CpOpMarker) {
 			// PORTHEON 7.1: an unknown marker id is skipped, as real hardware skips a NOP's payload. It
 			// ended the session after up to an hour (ids 0x10, 0x11 and 0x1e8 in players' logs of
 			// 2026-11-10..14, on every card). Printed once per id.
+			MeetsRun(cp, buffer - 1, dw);
 			static std::array<std::atomic<uint64_t>, 64> seen {};
 			const uint64_t bit = uint64_t {1} << (id & 63u);
 			if ((seen[(id >> 6u) & 63u].fetch_or(bit, std::memory_order_relaxed) & bit) == 0) {
@@ -3526,6 +3568,8 @@ void GraphicsInitJmpTablesCxIndirect() {
 		    KYTY_PM4_GET(value, DB_SHADER_CONTROL, EXEC_ON_NOOP) != 0;
 		db_shader_control.alpha_to_mask_disable =
 		    KYTY_PM4_GET(value, DB_SHADER_CONTROL, ALPHA_TO_MASK_DISABLE) != 0;
+		db_shader_control.depth_before_shader =
+		    KYTY_PM4_GET(value, DB_SHADER_CONTROL, DEPTH_BEFORE_SHADER) != 0;
 		cp.GetCtx().SetDepthShaderControl(db_shader_control);
 	};
 

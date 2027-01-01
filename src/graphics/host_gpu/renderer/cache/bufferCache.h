@@ -1,3 +1,8 @@
+// Changed in 2026 for KytyPS5-UFC6: https://github.com/Womack1127/KytyPS5-UFC6
+// Changes: Copyright (C) 2026 Womack1127, except where a comment or NOTICE.md names someone else.
+// License: this file's own (GPL-2.0, see LICENSE). This notice has to stay.
+// Also has code from PORTHEON by XAndromedaXR (GPL-2.0).
+
 #ifndef EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_BUFFERCACHE_H_
 #define EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_BUFFERCACHE_H_
 
@@ -6,6 +11,8 @@
 #include "common/lruCache.h"
 #include "common/slotVector.h"
 #include "graphics/host_gpu/renderer/forkJoin.h"
+#include "graphics/host_gpu/renderer/gtStops.h"
+#include "graphics/host_gpu/renderer/oldTables.h"
 #include "graphics/host_gpu/memoryTracker.h"
 #include "graphics/host_gpu/rangeSet.h"
 #include "graphics/host_gpu/renderer/cache/faultManager.h"
@@ -119,7 +126,7 @@ public:
 	// ObtainBuffer on the read-only fork worker: the same binding without changing the cache; it
 	// leaves the draw (ForkGuard) where ObtainBuffer would create, upload or mark anything.
 	// Whether no image backs the texel range, as SynchronizeBufferFromImage finds it (reads only).
-	[[nodiscard]] bool ForkNoImageStable(uint64_t vaddr, uint64_t size);
+	[[nodiscard]] bool ForkNoImageStable(uint64_t vaddr, uint64_t size, bool& only_starts);
 	[[nodiscard]] std::pair<Buffer*, uint64_t> ObtainBufferForked(uint64_t vaddr, uint64_t size,
 	                                                              bool is_written, bool is_texel_buffer,
 	                                                              BufferId id);
@@ -274,6 +281,44 @@ public:
 	[[nodiscard]] bool IsPageGpuDirtyHint(uint64_t vaddr) const noexcept {
 		return m_memory_tracker.IsPageGpuDirtyHint(vaddr);
 	}
+	// Fork worker, while the GPU thread runs beside it, or the GPU thread: where the newest bytes of a small table are.
+	// Takes no lock and never faults. Ask before reading the table: bytes that arrive afterwards are then only a needless
+	// "no". (`budget`: pays for the question.)
+	enum class NewestBytes : uint8_t {
+		InMemory,    // In guest memory; no page of the range is held by the card.
+		OnHeldPage,  // In guest memory, but another part of a page is held: its guest address faults, the backing can be read.
+		OnTheCard,   // The card wrote bytes of the range that are not in guest memory yet.
+	};
+	[[nodiscard]] NewestBytes FindNewestBytesForked(uint64_t vaddr, uint64_t size, OldTables::Budget* budget = nullptr) const;
+	// The same for the counts of the log's "old-bytes:" line (see OldTables), as long as there is time for it in this frame
+	// (InMemory without asking when there is none). `lane`: the fork worker's; null: the GPU thread. A table that is OnTheCard, or
+	// that may have changed since it was read, goes to KeepOldTable once it is used: it is compared when its bytes arrive.
+	[[nodiscard]] NewestBytes LookAtTable(OldTables::Kind kind, OldTables::Lane* lane, std::span<const OldTables::Read> reads) const {
+		if (lane != nullptr ? lane->budgets[kind].Next(m_old_tables.Frame()) : m_own_table_budget.Next(m_old_tables.Frame())) {
+			return LookAtTableNow(kind, lane, reads);
+		}
+		if (lane == nullptr) { // (A lane's are counted when it is committed.)
+			m_old_tables.Count(kind, OldTables::NotLookedAt);
+		}
+		return NewestBytes::InMemory;
+	}
+	[[nodiscard]] NewestBytes LookAtTableNow(OldTables::Kind kind, OldTables::Lane* lane, std::span<const OldTables::Read> reads) const;
+	void                      KeepOldTable(const OldTables::Use& use, OldTables::Lane* lane) const;
+	// Whether guest memory has these words now.
+	[[nodiscard]] bool        SameInMemory(const OldTables::Use& use, OldTables::Lane* lane) const;
+	// GPU thread, at the join: a worker's draws stand (see OldTables::Commit).
+	void                     CommitOldTables(OldTables::Lane& lane, bool last);
+	[[nodiscard]] OldTables& GetOldTables() const noexcept { return m_old_tables; }
+	// GPU thread, KYTY_GT_WHERE (see GtStops): the card's writes so far, for it to look at; looks at a table that `item` reads
+	// or is about to read, and changes nothing.
+	struct WriteLog {
+		const BufferCache&     cache;
+		[[nodiscard]] uint64_t From() const noexcept { return cache.m_gpu_writes_gone; }
+		[[nodiscard]] uint64_t End() const noexcept { return cache.m_gpu_writes_gone + cache.m_gpu_writes.size(); }
+		[[nodiscard]] const auto& At(uint64_t i) const noexcept { return cache.m_gpu_writes[i - cache.m_gpu_writes_gone]; }
+	};
+	[[nodiscard]] WriteLog GetWriteLog() const noexcept { return {*this}; }
+	void                   LookForStop(GtStops::Table table, uint64_t vaddr, uint64_t size, uint64_t item, const GtWaitedReads* waited = nullptr) const;
 	// Changes whenever bytes become GPU-dirty or a download starts, which is also the only way a
 	// GPU-dirty range can become clean again (see m_clean_pages). GPU thread only.
 	[[nodiscard]] uint64_t GpuDirtyGeneration() const noexcept { return m_gpu_dirty_generation; }
@@ -464,6 +509,12 @@ private:
 	// Whether a recorded download of these bytes has not finished publishing.
 	[[nodiscard]] bool InFlightIntersects(uint64_t vaddr, uint64_t size);
 	void               PruneInFlight();
+	// For m_old_tables: a download is recorded, and one has arrived.
+	struct InFlightDownload;
+	[[nodiscard]] bool FollowOldTables();
+	void               NoteDownload(InFlightDownload& download, uint64_t token);
+	template <class Copies>
+	void TellOldTables(uint64_t token, const Copies& copies, uint64_t source, const uint8_t* bytes);
 	void               EnsureBdaZeroPage();
 	[[nodiscard]] bool SynchronizeBdaWord(size_t word, const RangeSet& mapped);
 	[[nodiscard]] bool SynchronizeBdaRegion(uint64_t region, const RangeSet& mapped);
@@ -595,8 +646,11 @@ private:
 	std::vector<uint64_t>                  m_eager_ready;   // Written by recorded commands.
 	// Downloaded byte ranges whose backing is not written yet, oldest first. They left
 	// m_gpu_modified_ranges when recorded; the other bytes of their pages are already valid.
+	mutable OldTables         m_old_tables;       // (Counts of what others did: a cache that is only read has them, too.)
+	mutable OldTables::Budget m_own_table_budget; // GPU thread.
 	struct InFlightDownload {
 		uint64_t                                   tick = 0;
+		uint64_t                                   token = 0;
 		std::vector<std::pair<uint64_t, uint64_t>> ranges;
 		// The readback queue's: published on its own, often long before `tick`.
 		std::shared_ptr<QueuedReadback> queued;
@@ -613,6 +667,7 @@ private:
 	std::vector<GpuWrite> m_gpu_writes;
 	size_t                m_gpu_writes_head    = 0;
 	size_t                m_gpu_writes_stamped = 0;
+	uint64_t              m_gpu_writes_gone    = 0; // Entries taken out in front, since the start.
 	bool                  m_gpu_writes_on      = false;
 	// InflightWriteTick's last answer came from a store by address, not from a known range.
 	bool                  m_inflight_by_address = false;
@@ -690,12 +745,14 @@ private:
 	std::array<DynamicReadSlot, 256> m_dynamic_read_slots {};
 	// KYTY_GPU_MARK_SKIP=1: direct-mapped cache of byte ranges already in m_gpu_modified_ranges
 	// (valid while m_gpu_ranges_subtract_gen is unchanged) and known not to overlap m_hot_pages
-	// (valid while m_hot_pages_gen is unchanged). Thread_Gpu only.
+	// (valid while m_hot_pages_gen is unchanged). Thread_Gpu only. dcc_seen: --drain-stats' last answer to
+	// "does the range hold known DCC metadata?" (AnswerFor with TextureCache::DccMetadataGeneration).
 	struct GpuRangeCacheEntry {
 		uint64_t vaddr      = 0;
 		uint64_t size       = 0;
 		uint64_t sub_gen    = 0;
 		uint64_t no_hot_gen = 0;
+		uint64_t dcc_seen   = 0;
 	};
 	static constexpr size_t                           GpuRangeCacheSlots = 1024;
 	std::array<GpuRangeCacheEntry, GpuRangeCacheSlots> m_gpu_range_cache {};

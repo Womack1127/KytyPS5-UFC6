@@ -1,1 +1,30 @@
+// KytyPS5-UFC6: https://github.com/Womack1127/KytyPS5-UFC6
+// Copyright (C) 2026 Womack1127. License: GPL-2.0, see LICENSE. This notice has to stay.
+
+#include <winver.h>
+#include "brand.h"
+
 1 ICON "app.ico"
+
+VS_VERSION_INFO VERSIONINFO
+FILEVERSION BRAND_VERSION_NUMS
+PRODUCTVERSION BRAND_VERSION_NUMS
+FILEOS VOS_NT_WINDOWS32
+FILETYPE VFT_APP
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "040904B0"
+        BEGIN
+            VALUE "FileDescription", BRAND_NAME
+            VALUE "ProductName", BRAND_NAME
+            VALUE "ProductVersion", BRAND_VERSION
+            VALUE "OriginalFilename", L"UFC6-Launcher.exe"
+            VALUE "LegalCopyright", L"Copyright (C) 2026 Womack1127. GPL-2.0, see LICENSE.txt"
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x0409, 1200
+    END
+END

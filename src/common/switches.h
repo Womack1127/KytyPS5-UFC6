@@ -38,6 +38,7 @@ constexpr bool IsDiagnostic(std::string_view name) {
 // set with SetDefault), or nullptr.
 const char* Get(uint64_t hash);
 void        SetDefault(uint64_t hash, const char* value);
+void        Force(uint64_t hash, const char* value);
 
 // A switch's list of hex hashes (pass KYTY_GETENV("KYTY_...")): hashes separated by commas, zeros
 // skipped; the list ends at the first text that is not a hash. "*" alone sets `all` (what it
@@ -78,6 +79,9 @@ struct HashList {
 	     : ::Common::Switches::Get(                                                                \
 	           std::integral_constant<uint64_t, ::Common::Switches::Hash(name)>::value))
 // (The second parameter must not be called "value": it would replace the "::value" member below.)
+#define KYTY_FORCE_SWITCH(name, text)                                                              \
+	::Common::Switches::Force(                                                                     \
+	    std::integral_constant<uint64_t, ::Common::Switches::Hash(name)>::value, (text))
 #define KYTY_SET_DEFAULT_SWITCH(name, text)                                                        \
 	::Common::Switches::SetDefault(                                                                \
 	    std::integral_constant<uint64_t, ::Common::Switches::Hash(name)>::value, (text))
@@ -85,7 +89,10 @@ struct HashList {
 #define KYTY_INTERNAL_PRINTF(...) ((void)::printf(__VA_ARGS__))
 #define KYTY_GETENV(name) (std::getenv(name))
 #define KYTY_SET_DEFAULT_SWITCH(name, value) ::Common::Switches::SetDefaultByName((name), (value))
+// Over a value that is set already. Only in main.cpp, before anything has read the switch.
+#define KYTY_FORCE_SWITCH(name, value) ::Common::Switches::ForceByName((name), (value))
 namespace Common::Switches {
+void ForceByName(const char* name, const char* value);
 // Sets the environment variable unless it is set already.
 void SetDefaultByName(const char* name, const char* value);
 } // namespace Common::Switches

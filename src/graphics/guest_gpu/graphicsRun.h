@@ -1,8 +1,13 @@
+// Changed in 2026 for KytyPS5-UFC6: https://github.com/Womack1127/KytyPS5-UFC6
+// Changes: Copyright (C) 2026 Womack1127, except where a comment or NOTICE.md names someone else.
+// License: this file's own (GPL-2.0, see LICENSE). This notice has to stay.
+
 #ifndef EMULATOR_INCLUDE_EMULATOR_GRAPHICS_GRAPHICSRUN_H_
 #define EMULATOR_INCLUDE_EMULATOR_GRAPHICS_GRAPHICSRUN_H_
 
 #include "common/abi.h"
 #include "common/common.h"
+#include "common/latencyMeter.h"
 #include "common/threads.h"
 #include "common/uniqueFunction.h"
 #include "graphics/guest_gpu/command_processor/commandProcessor.h"
@@ -94,6 +99,7 @@ private:
 		uint64_t                  flip_request_id   = 0;
 		uint64_t                  async_stamp       = 0; // KYTY_HAIR_QUEUE: CommandScheduler::AsyncStamp.
 		uint64_t                  enqueue_ns        = 0; // KYTY_DEBUG_QUEUE_SYNC: when the game submitted it.
+		Common::Latency::Stamp    latency; // Graphics queue: when the game submitted it, and its last controller read.
 		// KYTY_DEFER_DIRTY_READS: a dispatch waits for the download of this tick; the submission runs
 		// again once the tick is done (or, with every queue waiting, after waiting for it).
 		uint64_t                  read_tick         = 0;

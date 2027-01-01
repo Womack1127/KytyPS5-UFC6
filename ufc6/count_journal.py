@@ -1,3 +1,6 @@
+# KytyPS5-UFC6: https://github.com/Womack1127/KytyPS5-UFC6
+# Copyright (C) 2026 Womack1127. License: GPL-2.0, see LICENSE. This notice has to stay.
+
 """Counts the records in a shader journal. Run: python -I count_journal.py <file> <magic length>"""
 import struct, sys
 

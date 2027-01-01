@@ -1,3 +1,6 @@
+// KytyPS5-UFC6: https://github.com/Womack1127/KytyPS5-UFC6
+// Copyright (C) 2026 Womack1127. License: GPL-2.0, see LICENSE. This notice has to stay.
+
 #include "graphics/frameReplay.h"
 
 #include "common/file.h"
@@ -621,7 +624,7 @@ void Run(const std::filesystem::path& dir, uint32_t max_frames, uint32_t warmup_
 					                               std::string("/app0/") + mod + ".prx",
 					                               std::string("/app0/sce_module/") + mod,
 					                               std::string("/app0/sce_module/") + mod + ".prx"}) {
-						const auto real = LibKernel::FileSystem::GetRealFilename(cand);
+						const auto real = LibKernel::FileSystem::GetRealCodeFilename(cand);
 						if (!real.empty() && Common::File::IsFileExisting(real)) {
 							std::printf("frame-replay: loading dynamic module %s\n", cand.c_str());
 							std::fflush(stdout);

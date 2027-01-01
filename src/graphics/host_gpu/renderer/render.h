@@ -1,3 +1,7 @@
+// Changed in 2026 for KytyPS5-UFC6: https://github.com/Womack1127/KytyPS5-UFC6
+// Changes: Copyright (C) 2026 Womack1127, except where a comment or NOTICE.md names someone else.
+// License: this file's own (GPL-2.0, see LICENSE). This notice has to stay.
+
 #ifndef EMULATOR_INCLUDE_EMULATOR_GRAPHICS_GRAPHICSRENDER_H_
 #define EMULATOR_INCLUDE_EMULATOR_GRAPHICS_GRAPHICSRENDER_H_
 
@@ -50,6 +54,10 @@ struct DrawRenderState;
 class RenderContext;
 class CommandScheduler;
 struct RenderExecutorTestAccess;
+struct DrawTemplateTestAccess;
+namespace DrawTemplateCounts {
+struct Thread;
+}
 
 // KYTY_DEBUG_IMAGE_USERS=<guest address> (see renderDraw.cpp): whether it is set, and a draw's or
 // dispatch's bindings to count (pixel_hash 0 and no targets for a dispatch).
@@ -239,6 +247,7 @@ public:
 		uint32_t                                    db_cmp_set_count      = 0;
 		std::array<uint32_t, 3>                     db_cmp_indices {};
 		std::array<vk::DeviceSize, 3>               db_cmp_offsets {};
+		uint64_t                                    db_engine_sets        = 0; // t_engine_sets when the offsets were sent.
 	};
 	[[nodiscard]] GraphicsState& GetGraphicsState() const noexcept { return m_graphics_state; }
 	void InvalidateGraphicsState() const noexcept { m_graphics_state = {}; }
@@ -290,6 +299,16 @@ public:
 	[[nodiscard]] bool        ChainDepsConflict(std::span<const ChainRange> next) const noexcept;
 	void NoteChainAccesses(std::span<const ChainRange> next, bool unplaced) const;
 	void MarkChainFenced() const noexcept { m_dep_fenced = true; }
+	[[nodiscard]] bool ChainFenced() const noexcept { return m_dep_fenced; }
+	// Handle() for a caller that records nothing itself: only what the chain left pending is recorded.
+	void FlushChain() const;
+	// KYTY_CHAIN_FLUSH_ORDER (chainOrder.h): what is recorded through Handle() (draws, copies) may read memory that
+	// a later dispatch writes. The game asked for order between the two (NoteGameOrder: a flush, a wait, an
+	// end-of-pipe event) and no barrier from everything before it to compute has been recorded since
+	// (NoteEarlierWorkOrdered): the next writing dispatch owes it, also inside a chain.
+	void NoteGameOrder() const noexcept { m_order_owed = m_order_owed || m_work_unordered; }
+	void NoteEarlierWorkOrdered() const noexcept { m_work_unordered = m_order_owed = false; }
+	[[nodiscard]] bool GameOrderOwed() const noexcept { return m_order_owed; }
 	[[nodiscard]] GraphicContext&   GetGraphics() const noexcept { return m_graphics; }
 	[[nodiscard]] RenderContext&    GetContext() const noexcept { return m_context; }
 	[[nodiscard]] HW::Context&      GetRegisters() const noexcept { return *m_registers; }
@@ -337,6 +356,9 @@ private:
 	mutable bool m_dep_unplaced = false; // The chain accessed memory the host cannot place.
 	mutable bool m_dep_deferred = false; // A guest flush is deferred into the pending barrier.
 	mutable bool m_dep_fenced   = false; // The chain began with a write-hazard barrier.
+	// Not part of the chain and not reset with it or with the command buffer: draws of an earlier buffer count too.
+	mutable bool m_work_unordered = false; // Recorded through Handle() since the last barrier to compute.
+	mutable bool m_order_owed     = false; // The game's order after such work has no barrier yet.
 	mutable vk::PipelineStageFlags m_pending_shader_writes;
 	mutable GraphicsState          m_graphics_state;
 	HW::Context*        m_registers   = nullptr;
@@ -395,6 +417,9 @@ private:
 	// KYTY_FORK_DRAWS: the read-only fork worker gave a draw up half-way (ForkBailSignal). Forgets
 	// what the draw may have left half-updated in this executor.
 	void AbortForkDraw();
+	// The lane's worker starts a job, with templates that stand; its draws are dropped, and so is what it learned in them.
+	void BeginForkTemplates() { m_draw_template_fork_slots.clear(); }
+	void ForgetForkTemplates();
 	// The target memos of the GPU thread's executor, for the fork lane's first draw (they carry
 	// their own generations; the draw chain does not move: it counts on its lane's register clock).
 	void SeedForkTargets(const RenderExecutor& other) {
@@ -728,7 +753,6 @@ public: // the template types are used by file-local helpers in renderDraw.cpp
 		vk::DescriptorType db_type    = vk::DescriptorType::eStorageBuffer;
 	};
 	struct DrawTemplateStage {
-		const ShaderRecompiler::IR::CompiledShaderInfo* program = nullptr;
 		uint8_t                                         image_count       = 0;
 		uint8_t                                         buffer_count      = 0;
 		uint8_t                                         mip_counter_count = 0;
@@ -814,6 +838,7 @@ public: // the template types are used by file-local helpers in renderDraw.cpp
 		bool                 hit           = false;
 		bool                 eligible      = false;
 		bool                 should_record = false;
+		bool                 undrawn       = false; // A hit that is not drawn yet, nor given up.
 		uint32_t             slot          = 0;
 		std::array<uint64_t, 2> key {};
 		uint64_t             start_tsc     = 0;
@@ -834,9 +859,7 @@ public: // the template types are used by file-local helpers in renderDraw.cpp
 			Clamped0,
 			Count
 		};
-		static constexpr std::array<const char*, Count> ResolveNames {
-		    "vsharp", "written", "formatted", "no-rebind",
-		    "map-gen", "buf-alive", "cpu-dirty", "clamped0"};
+		// (Their names in the log: DrawTemplateCounts::BufReasonNames.)
 		uint32_t                    patched_buffers = 0;
 		uint32_t                    patched_images  = 0;
 		uint32_t                    kept_clean      = 0;
@@ -870,6 +893,31 @@ public: // the template types are used by file-local helpers in renderDraw.cpp
 		// (path 1 = kept clamped0, 2 = kept gen-equal, 3 = kept KeepReadBinding, 4 = resolved, 5 = same-buf-fast).
 		std::array<std::array<uint32_t, DrawTemplateMaxBuffers>, DrawTemplateMaxStages>              dbg_buf {};
 		std::array<std::array<DrawTemplateVerifyBuf, DrawTemplateMaxBuffers>, DrawTemplateMaxStages> verify_buf {};
+		// What a hit would ask Image::Transit for (no range: the whole image), and what it would push.
+		std::array<std::array<vk::ImageLayout, DrawTemplateMaxImages>, DrawTemplateMaxStages> image_asked {};
+		std::array<std::array<std::optional<ImageSubresourceRange>, DrawTemplateMaxImages>, DrawTemplateMaxStages>
+		                               image_ranges {};
+		ShaderRecompiler::IR::PushData push_data {};
+
+		// One bit for each buffer that a hit would have looked up anew when the normal way began (VerifyTemplateBuffersPreSync).
+		std::array<uint16_t, DrawTemplateMaxStages> looked_up {};
+
+		// Whether a hit looks this buffer up anew. The normal way may have bound a copy of the same bytes, elsewhere and with
+		// an offset of its own: FinishDrawTemplate compares what the shader reaches ("resolved-buf-range"), not where it is.
+		[[nodiscard]] bool LookedUp(size_t stage, size_t resource) const noexcept {
+			return verify_buf[stage][resource].path == 4u || ((looked_up[stage] >> resource) & 1u) != 0;
+		}
+		// The bits of a stage's shader data that are the offset of such a buffer.
+		[[nodiscard]] uint32_t ResolvedOffsetBits(size_t stage, uint32_t memory_offset_dword, size_t dword) const noexcept {
+			uint32_t bits = 0;
+			for (uint32_t i = 0; dword >= memory_offset_dword && i < 4u; i++) {
+				const size_t resource = (dword - memory_offset_dword) * 4u + i;
+				if (resource < DrawTemplateMaxBuffers && LookedUp(stage, resource)) {
+					bits |= 0xffu << (i * 8u);
+				}
+			}
+			return bits;
+		}
 	};
 
 private:
@@ -887,6 +935,12 @@ private:
 	                                                 std::span<PreparedBindings* const> stages,
 	                                                 DrawTemplatePayload&               payload);
 	void               VerifyTemplateBuffersPreSync(const DrawRenderState& state);
+	// A hit's targets in the layouts it draws with, and earlier shader writes made visible.
+	void               PrepareTemplateTargets(CommandBuffer& buffer, const DrawTemplatePayload& payload);
+	// KYTY_VERIFY_DESCRIPTOR_BUFFER=1: see descriptors.cpp.
+	void               VerifyDescriptorBufferSets(const PipelineCache::Pipeline& pipeline, vk::PipelineBindPoint point,
+	                                              size_t pixel_write_start, const std::array<vk::DeviceSize, 3>& offsets,
+	                                              bool sent, vk::CommandBuffer command);
 	void               CommitTemplateDescriptorBuffer(CommandBuffer&                         buffer,
 	                                                  const PipelineCache::Pipeline&         pipeline,
 	                                                  DrawTemplatePayload&                   payload,
@@ -900,6 +954,22 @@ private:
 	std::vector<DrawTemplatePayload>  m_draw_template_payloads;
 	std::vector<DrawTemplateSighting> m_draw_template_sightings;
 	DrawTemplateActive                m_draw_template_active;
+	std::array<uint16_t, DrawTemplateMaxStages> m_draw_template_looked_up {}; // Check mode: see DrawTemplateCommitResult.
+	std::unique_ptr<CommandBuffer::GraphicsState> m_draw_template_marks; // Check mode: the command buffer's at the look-up.
+	// The counts of this table: made with it, owned by DrawTemplateCounts::TheBook().
+	struct DrawTemplateCountsCloser {
+		void operator()(DrawTemplateCounts::Thread* counts) const noexcept;
+	};
+	std::unique_ptr<DrawTemplateCounts::Thread, DrawTemplateCountsCloser> m_draw_template_counts;
+	// A fork worker can give a draw up at any guard or lock (ForkBailSignal), and Thread_Gpu can drop all that a worker did.
+	// So the entry that is being written is marked until its bytes, their hash and all the rest belong together again
+	// (AbortForkDraw), and the ones a worker wrote since its job began are kept in mind (ForgetForkTemplates).
+	bool                  m_draw_template_changing = false;
+	std::vector<uint32_t> m_draw_template_fork_slots;
+	void                  NoteDrawTemplateChange();
+	// The hit of this draw is over: its command is recorded, or it is given up on purpose. Nothing else may end one.
+	void                  EndTemplateHit(bool drawn) noexcept;
+	void                  DropDrawTemplate(uint32_t slot);
 
 	RenderContext&                        m_context;
 	DrawChain                             m_draw_chain;
@@ -979,6 +1049,7 @@ private:
 
 	friend class CommandProcessor;
 	friend struct RenderExecutorTestAccess;
+	friend struct DrawTemplateTestAccess;
 };
 
 [[nodiscard]] bool ResolveComputeBufferFill(const ShaderComputeInputInfo& input, uint32_t group_x,

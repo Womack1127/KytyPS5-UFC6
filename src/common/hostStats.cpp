@@ -1,3 +1,7 @@
+// Changed in 2026 for KytyPS5-UFC6: https://github.com/Womack1127/KytyPS5-UFC6
+// Changes: Copyright (C) 2026 Womack1127, except where a comment or NOTICE.md names someone else.
+// License: this file's own (GPL-2.0, see LICENSE). This notice has to stay.
+
 #include "common/hostStats.h"
 #include "common/switches.h"
 
@@ -6,8 +10,10 @@
 #include <algorithm>
 #include <chrono>
 #include <cstring>
+#include <mutex>
 #include <thread>
 #include <unordered_map>
+#include <unordered_set>
 
 #if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
 #ifndef NOMINMAX
@@ -655,5 +661,76 @@ HostStats HostStatsSampler::Sample() {
 	m_impl->has_last = true;
 	return stats;
 }
+
+namespace {
+std::mutex                   g_game_threads_mutex;
+std::unordered_set<uint64_t> g_game_threads;
+} // namespace
+
+void NoteGameThread(uint64_t id, bool begins) {
+	std::scoped_lock lock(g_game_threads_mutex);
+	if (begins) {
+		g_game_threads.insert(id);
+	} else {
+		g_game_threads.erase(id);
+	}
+}
+
+ThreadTimes ReadThreadTimes() {
+	HostStats   unused;
+	Counters    now;
+	ThreadTimes times;
+	times.logical_cores = std::max(std::thread::hardware_concurrency(), 1u);
+	SampleThreads(unused, now);
+#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+	FILETIME creation {}, exit {}, kernel {}, user {};
+	if (GetProcessTimes(GetCurrentProcess(), &creation, &exit, &kernel, &user) != 0) {
+		times.process_ns = (FileTimeTo100Ns(kernel) + FileTimeTo100Ns(user)) * 100u;
+	}
+#else
+	SampleRusage(now);
+	times.process_ns = now.process_cpu_ns.value_or(0);
+#endif
+	std::scoped_lock lock(g_game_threads_mutex);
+	for (const auto& [id, cpu_ns]: now.thread_cpu_ns) {
+		const auto name = now.thread_names.find(id);
+		times.threads.push_back({id, name != now.thread_names.end() ? name->second : std::string {}, cpu_ns, g_game_threads.contains(id)});
+	}
+	return times;
+}
+
+#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+CpuSpeed::CpuSpeed() {
+	PDH_HQUERY   query   = nullptr;
+	PDH_HCOUNTER counter = nullptr;
+	if (PdhOpenQueryW(nullptr, 0, &query) != ERROR_SUCCESS) {
+		return;
+	}
+	if (PdhAddEnglishCounterW(query, L"\\Processor Information(_Total)\\% Processor Performance", 0, &counter) != ERROR_SUCCESS || PdhCollectQueryData(query) != ERROR_SUCCESS) {
+		PdhCloseQuery(query);
+		return;
+	}
+	m_query   = query;
+	m_counter = counter;
+}
+CpuSpeed::~CpuSpeed() {
+	if (m_query != nullptr) {
+		PdhCloseQuery(static_cast<PDH_HQUERY>(m_query));
+	}
+}
+double CpuSpeed::Percent() {
+	PDH_FMT_COUNTERVALUE value {};
+	if (m_query == nullptr || PdhCollectQueryData(static_cast<PDH_HQUERY>(m_query)) != ERROR_SUCCESS ||
+	    PdhGetFormattedCounterValue(static_cast<PDH_HCOUNTER>(m_counter), PDH_FMT_DOUBLE | PDH_FMT_NOCAP100, nullptr, &value) != ERROR_SUCCESS ||
+	    (value.CStatus != PDH_CSTATUS_VALID_DATA && value.CStatus != PDH_CSTATUS_NEW_DATA)) {
+		return 0;
+	}
+	return value.doubleValue;
+}
+#else
+CpuSpeed::CpuSpeed()   = default;
+CpuSpeed::~CpuSpeed()  = default;
+double CpuSpeed::Percent() { return 0; }
+#endif
 
 } // namespace Common

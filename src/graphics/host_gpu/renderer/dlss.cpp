@@ -1,6 +1,12 @@
+// Mostly from PORTHEON by XAndromedaXR, November 2026 (GPL-2.0).
+// Changed in 2026 for KytyPS5-UFC6: https://github.com/Womack1127/KytyPS5-UFC6
+// Changes: Copyright (C) 2026 Womack1127, except where a comment or NOTICE.md names someone else.
+// License: this file's own (GPL-2.0, see LICENSE). This notice has to stay.
+
 #include "graphics/host_gpu/renderer/dlss.h"
 
 #include "common/assert.h"
+#include "common/faultGuard.h"
 #include "common/switches.h"
 #include "graphics/host_gpu/graphicContext.h"
 
@@ -138,6 +144,39 @@ bool Bind(Function& function, const char* name) {
 }
 
 } // namespace
+
+bool Wanted() {
+	const char* folder = KYTY_GETENV("KYTY_DLSS_DIR");
+	return folder != nullptr && folder[0] != 0;
+}
+
+void NoteDeviceStart() {
+	if (!Wanted()) {
+		return;
+	}
+	std::printf("DLSS: asking the video driver for the graphics device");
+#ifdef _WIN32
+	MEMORYSTATUSEX memory {};
+	memory.dwLength = sizeof(memory);
+	if (GlobalMemoryStatusEx(&memory) != 0) {
+		constexpr double GB = 1024.0 * 1024.0 * 1024.0;
+		std::printf("; %.1f of %.1f GB left for programs (RAM and paging file), %.1f of %.1f GB RAM free",
+		            static_cast<double>(memory.ullAvailPageFile) / GB,
+		            static_cast<double>(memory.ullTotalPageFile) / GB,
+		            static_cast<double>(memory.ullAvailPhys) / GB,
+		            static_cast<double>(memory.ullTotalPhys) / GB);
+	}
+#endif
+	std::printf("\n");
+	std::fflush(stdout);
+}
+
+void NoteDeviceReady() {
+	if (Wanted()) {
+		std::printf("DLSS: graphics device ready\n");
+		std::fflush(stdout);
+	}
+}
 
 // KYTY_DLSS_PROBE=1 (a test): a bare instance and device with VK_NVX_binary_import, made and
 // destroyed at the point named by tag. Tells at which step of the start the driver begins to
@@ -521,12 +560,35 @@ void Init(const GraphicContext& graphics, PFN_vkGetInstanceProcAddr get_instance
 	// KYTY_DLSS_LOG=1: NGX's own verbose log files (nvngx*.log) in the model folder (a test).
 	static const FeatureCommonInfo info {paths, 1, nullptr, nullptr,
 	                                     KYTY_GETENV("KYTY_DLSS_LOG") != nullptr ? 2 : 0, 0};
-	if (const auto result = g_api.init(
-	        PROJECT_ID, ENGINE_CUSTOM, "1.0", paths[0], static_cast<VkInstance>(graphics.instance),
-	        static_cast<VkPhysicalDevice>(graphics.physical_device),
-	        static_cast<VkDevice>(graphics.device), get_instance_proc_addr, get_device_proc_addr,
-	        SDK_VERSION, &info);
-	    !Succeeded(result)) {
+	// NVIDIA's code can crash here (report #41): the game then goes on without DLSS. What it leaves behind is not
+	// touched again, not even to unload it.
+	std::printf("DLSS: starting NVIDIA's DLSS\n");
+	const Common::FaultGuard::Watch watch("DLSS start");
+	Common::FaultGuard::Fault       fault;
+	const auto                      crashed = [&](const char* step) {
+		std::printf("WARNING: DLSS: NVIDIA's DLSS crashed at its start (%s): %s; DLSS is off this session\n", step,
+		            fault.Text().c_str());
+		std::fflush(stdout);
+		Common::FaultGuard::EndIfStuck();
+		g_module       = nullptr;
+		g_device       = nullptr;
+		g_capabilities = nullptr;
+		g_parameters   = nullptr;
+	};
+	Result result {};
+	if (!Common::FaultGuard::Run(
+	        [&] {
+		        result = g_api.init(PROJECT_ID, ENGINE_CUSTOM, "1.0", paths[0],
+		                            static_cast<VkInstance>(graphics.instance),
+		                            static_cast<VkPhysicalDevice>(graphics.physical_device),
+		                            static_cast<VkDevice>(graphics.device), get_instance_proc_addr,
+		                            get_device_proc_addr, SDK_VERSION, &info);
+	        },
+	        fault)) {
+		crashed("init");
+		return;
+	}
+	if (!Succeeded(result)) {
 		Warn("NGX did not start", static_cast<uint32_t>(result));
 		CloseCore();
 		return;
@@ -534,8 +596,17 @@ void Init(const GraphicContext& graphics, PFN_vkGetInstanceProcAddr get_instance
 	g_device      = static_cast<VkDevice>(graphics.device);
 	int available = 0;
 	int status    = 0;
-	if (!Succeeded(g_api.capabilities(&g_capabilities)) || g_capabilities == nullptr ||
-	    !Succeeded(g_capabilities->Get("SuperSampling.Available", &available)) || available == 0) {
+	bool answered = false;
+	if (!Common::FaultGuard::Run(
+	        [&] {
+		        answered = Succeeded(g_api.capabilities(&g_capabilities)) && g_capabilities != nullptr &&
+		                   Succeeded(g_capabilities->Get("SuperSampling.Available", &available));
+	        },
+	        fault)) {
+		crashed("capabilities");
+		return;
+	}
+	if (!answered || available == 0) {
 		if (g_capabilities != nullptr) {
 			(void)g_capabilities->Get("SuperSampling.FeatureInitResult", &status);
 		}
@@ -607,9 +678,23 @@ Feature* CreateFeature(vk::CommandBuffer command, const Creation& creation) {
 		parameters.Set(hint, preset);
 	}
 	Feature* feature = nullptr;
-	if (const auto result = g_api.create(g_device, static_cast<VkCommandBuffer>(command),
-	                                     SUPER_SAMPLING, g_parameters, &feature);
-	    !Succeeded(result)) {
+	std::printf("DLSS: creating %ux%u to %ux%u\n", creation.max_width, creation.max_height, creation.output_width,
+	            creation.output_height);
+	std::fflush(stdout);
+	Result                    result {};
+	Common::FaultGuard::Fault fault;
+	if (!Common::FaultGuard::Run(
+	        [&] {
+		        result = g_api.create(g_device, static_cast<VkCommandBuffer>(command), SUPER_SAMPLING, g_parameters,
+		                              &feature);
+	        },
+	        fault)) {
+		std::printf("WARNING: DLSS: NVIDIA's DLSS crashed while it was created: %s\n", fault.Text().c_str());
+		std::fflush(stdout);
+		Common::FaultGuard::EndIfStuck();
+		return nullptr;
+	}
+	if (!Succeeded(result)) {
 		std::printf("WARNING: DLSS: creating a %ux%u to %ux%u feature failed (0x%08x)\n",
 		            creation.max_width, creation.max_height, creation.output_width,
 		            creation.output_height, static_cast<uint32_t>(result));

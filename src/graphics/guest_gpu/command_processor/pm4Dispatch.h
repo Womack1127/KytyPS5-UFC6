@@ -1,3 +1,7 @@
+// Changed in 2026 for KytyPS5-UFC6: https://github.com/Womack1127/KytyPS5-UFC6
+// Changes: Copyright (C) 2026 Womack1127, except where a comment or NOTICE.md names someone else.
+// License: this file's own (GPL-2.0, see LICENSE). This notice has to stay.
+
 #ifndef GRAPHICS_GUEST_GPU_COMMAND_PROCESSOR_PM4_DISPATCH_H
 #define GRAPHICS_GUEST_GPU_COMMAND_PROCESSOR_PM4_DISPATCH_H
 
@@ -35,6 +39,9 @@ extern const std::array<cp_op_parser_func_t, Pm4::R_NUM>   g_cp_op_custom_func;
 // Whether the SET_*_REG_INDIRECT handler for `opcode` would take every (register, value) pair
 // in `pairs` without exiting (the draw speculation walk replays them on a copy).
 bool IndirectRegistersKnown(uint32_t opcode, std::span<const uint32_t> pairs);
+
+// In front of a packet that ends a run of draws (see EndsRun in pm4Dispatch.cpp).
+void MeetsRun(CommandProcessor& cp, const uint32_t* packet, uint32_t remaining);
 
 void GraphicsInitJmpTables();
 void GraphicsInitJmpTablesCxIndirect();

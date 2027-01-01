@@ -11,6 +11,7 @@
 #include <array>
 #include <cmath>
 #include <cstddef>
+#include <cstdio>
 #include <cstdlib>
 #include <string>
 #include <string_view>
@@ -156,7 +157,10 @@ public:
 			}
 			if (binding.control == INVALID_CONTROL || reserved ||
 			    (binding.key == SDLK_UNKNOWN && binding.mouse_button == 0)) {
-				EXIT("Invalid input mapping: %s\n", value.c_str());
+				// A name this build does not know (the launcher's Controls page writes these) costs that one entry,
+				// never the start of the game.
+				std::printf("Input mapping ignored: %s\n", value.c_str());
+				continue;
 			}
 			Add(binding);
 		}
@@ -203,6 +207,9 @@ const InputMap& GetInputMap() {
 }
 
 void SetButton(uint32_t button, bool down) {
+	if (button != 0 && down) {
+		Controller::NoteKey();
+	}
 	if (button == Controller::PAD_BUTTON_L2) {
 		Controller::SetAxis(Controller::HOST_INPUT_CONTROLLER_ID, Controller::Axis::TriggerLeft,
 		                    down ? 255 : 0);
@@ -253,6 +260,9 @@ void SetStickAxis(Controller::Axis axis, bool negative, bool positive) {
 		value = 0;
 	} else if (positive && !negative) {
 		value = 255;
+	}
+	if (value != 128) {
+		Controller::NoteKey();
 	}
 	Controller::SetAxis(Controller::HOST_INPUT_CONTROLLER_ID, axis, value);
 }
@@ -351,6 +361,7 @@ void MouseToJoystick(float delta_x, float delta_y) {
 	const auto map_axis = [scale](float delta) {
 		return std::clamp(128 + static_cast<int>(std::lround(delta * scale)), 0, 255);
 	};
+	Controller::NoteKey();
 	Controller::SetRightStick(Controller::HOST_INPUT_CONTROLLER_ID, map_axis(delta_x),
 	                          map_axis(delta_y));
 }

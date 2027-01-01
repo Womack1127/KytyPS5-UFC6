@@ -1,4 +1,6 @@
 @echo off
+rem KytyPS5-UFC6: https://github.com/Womack1127/KytyPS5-UFC6
+rem Copyright (C) 2026 Womack1127. License: GPL-2.0, see LICENSE. This notice has to stay.
 rem Frame-pass capture of the main menu: Diag-passes.cmd 1080|900 [full|win] [speed]
 rem Starts the test engine windowed, waits 75 s on the menu, records 2 frames of passes, closes the game.
 setlocal

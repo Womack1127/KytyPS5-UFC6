@@ -1,4 +1,6 @@
 @echo off
+rem KytyPS5-UFC6: https://github.com/Womack1127/KytyPS5-UFC6
+rem Copyright (C) 2026 Womack1127. License: GPL-2.0, see LICENSE. This notice has to stay.
 rem Test-batch-bisect2 (12-07): tcbatch ALWAYS ON (like the failed Daily check), no A/B switching. Does the freeze come back, and with which new shader?
 rem Test 1 repeats the failed Daily check. Tests 2 and 3 have one new shader each.
 rem S skips a test, Q stops the batch. No Nsight, so a normal PowerShell is fine.

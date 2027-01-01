@@ -1,9 +1,14 @@
+// Changed in 2026 for KytyPS5-UFC6: https://github.com/Womack1127/KytyPS5-UFC6
+// Changes: Copyright (C) 2026 Womack1127, except where a comment or NOTICE.md names someone else.
+// License: this file's own (GPL-2.0, see LICENSE). This notice has to stay.
+
 #include "graphics/host_gpu/vulkanCommon.h"
 
 #include "common/assert.h"
 #include "common/switches.h"
 #include "graphics/guest_gpu/gpu_defs.h"
 #include "graphics/host_gpu/aftermath.h"
+#include "graphics/host_gpu/cardMemory.h"
 #include "graphics/host_gpu/portability.h"
 
 #include <array>
@@ -171,6 +176,9 @@ vk::Format VulkanFormat(Prospero::BufferFormat guest_format) {
 
 void RequireVulkanSuccess(vk::Result result, const char* operation) {
 	if (result != vk::Result::eSuccess) {
+		if (result == vk::Result::eErrorOutOfDeviceMemory || result == vk::Result::eErrorOutOfHostMemory) {
+			CardMemory::Failed();
+		}
 		EXIT("%s failed: %s (%d)\n", operation, vk::to_string(result).c_str(),
 		     static_cast<int>(result));
 	}

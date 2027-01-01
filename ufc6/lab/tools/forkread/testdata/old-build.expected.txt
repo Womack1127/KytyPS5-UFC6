@@ -1,0 +1,10 @@
+
+fork-draws lines: 3
+  Draws done by the extra threads: about 15.4 % (some draws of the graphics thread are missing in
+  these lines, so the true share is lower). What ends the runs is not in them: that needs a build with fork-runs lines.
+  Shared out 12100 times, 123 of them for nothing; 6162 draws thrown away (done again, already counted).
+  From the first of them to the last: 88000 draws had their resources prepared ahead (fed), 2 times a thread was
+  left waiting, 0 jobs were taken back. (These three count since the game started: the steps between lines.)
+  Why they stopped early: image upload 510, view does not exist yet 49, worker waits 41, register table before its part 6, packet before its part 2
+    register table before its part: register values a thread could not read, in the graphics thread's part; shared out for nothing
+    packet before its part: a packet a thread did not know, in the graphics thread's part; shared out for nothing

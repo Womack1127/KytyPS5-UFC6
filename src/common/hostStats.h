@@ -81,6 +81,38 @@ private:
 	std::unique_ptr<Impl> m_impl;
 };
 
+// Only the threads: the processor time of each since it began. May block for some milliseconds.
+struct ThreadTimes {
+	struct One {
+		uint64_t    id = 0;
+		std::string name; // Empty: none.
+		uint64_t    cpu_ns = 0;
+		bool        game   = false; // NoteGameThread.
+	};
+	std::vector<One> threads;
+	uint64_t         process_ns    = 0; // With threads that have ended.
+	uint32_t         logical_cores = 0;
+};
+[[nodiscard]] ThreadTimes ReadThreadTimes();
+// A thread that the game made begins or ends: its number in the operating system.
+void NoteGameThread(uint64_t id, bool begins);
+
+// How fast the processor runs, in percent of the speed it is sold with, over 100 while it goes faster (Windows' "% Processor Performance").
+class CpuSpeed final {
+public:
+	CpuSpeed();
+	~CpuSpeed();
+	CpuSpeed(const CpuSpeed&)            = delete;
+	CpuSpeed& operator=(const CpuSpeed&) = delete;
+
+	// The mean since the last call (or since this was made). 0: not known (and always on other systems).
+	[[nodiscard]] double Percent();
+
+private:
+	void* m_query   = nullptr;
+	void* m_counter = nullptr;
+};
+
 } // namespace Common
 
 #endif /* KYTY_COMMON_HOST_STATS_H_ */

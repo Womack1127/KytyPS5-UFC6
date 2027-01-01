@@ -1,3 +1,6 @@
+# KytyPS5-UFC6: https://github.com/Womack1127/KytyPS5-UFC6
+# Copyright (C) 2026 Womack1127. License: GPL-2.0, see LICENSE. This notice has to stay.
+
 # Compares the A/B feature on vs off in one Play-perf A/B log (the "ab frame <ns> <state>" lines).
 # Usage: .\ab-summary.ps1 [log]   (default: the newest _Logs\*_ab-*.log)
 # Frames in the first second of each phase are left out (the switch settles). "Pairs" compares

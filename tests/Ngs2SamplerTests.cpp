@@ -1,3 +1,7 @@
+// Changed in 2026 for KytyPS5-UFC6: https://github.com/Womack1127/KytyPS5-UFC6
+// Changes: Copyright (C) 2026 Womack1127, except where a comment or NOTICE.md names someone else.
+// License: this file's own (GPL-2.0, see LICENSE). This notice has to stay.
+
 // Exercise sampler controls and rendering without a host audio device.
 #include "libs/ngs2.cpp"
 
@@ -26,6 +30,8 @@ struct Fixture {
 		system.option.sample_rate = 48000;
 		rack.ngs                  = &system;
 		rack.type                 = type;
+		rack.option.sampler.max_waveform_blocks        = 32;
+		rack.option.custom_sampler.max_waveform_blocks = 32;
 		voice.rack                = &rack;
 		struct Setup {
 			Ngs2VoiceParamHeader header {40, 0, 0x10000000};
@@ -166,6 +172,7 @@ void TestAtrac9Vibration() {
 	}
 }
 
+// Decoded samples are counted when a block is decoded, so frames put in by hand are not in the count.
 void TestAtrac9ResampleAcrossFrames() {
 	const auto make_voice = [] {
 		auto f = std::make_unique<Fixture>(24000);
@@ -185,7 +192,7 @@ void TestAtrac9ResampleAcrossFrames() {
 	whole->Render(8);
 	const std::vector<float> expected {0.0f, 0.25f, 0.5f, 0.75f,
 	                                   1.0f, 1.25f, 1.5f, 1.5f};
-	Check(whole->voice.samples == expected && whole->voice.decoded_samples == 4 &&
+	Check(whole->voice.samples == expected &&
 	          whole->voice.state == Ngs2VoicePlayState::Empty,
 	      "24 kHz ATRAC9 interpolation or source progress failed at frame boundary");
 	auto split = make_voice();
@@ -194,7 +201,7 @@ void TestAtrac9ResampleAcrossFrames() {
 	split->Render(5);
 	std::vector<float> joined = first;
 	joined.insert(joined.end(), split->voice.samples.begin(), split->voice.samples.end());
-	Check(joined == expected && split->voice.decoded_samples == 4,
+	Check(joined == expected,
 	      "ATRAC9 resampling changed across render grains");
 	auto pitched = make_voice();
 	struct Pitch {
@@ -205,8 +212,7 @@ void TestAtrac9ResampleAcrossFrames() {
 	Check(Ngs2VoiceControl(reinterpret_cast<uintptr_t>(&pitched->voice), &pitch.header) == OK,
 	      "ATRAC9 pitch control failed");
 	pitched->Render(4);
-	Check(pitched->voice.samples == std::vector<float> {0.0f, 0.5f, 1.0f, 1.5f} &&
-	          pitched->voice.decoded_samples == 4,
+	Check(pitched->voice.samples == std::vector<float> {0.0f, 0.5f, 1.0f, 1.5f},
 	      "ATRAC9 pitch did not use source-rate phase advancement");
 }
 
@@ -219,20 +225,17 @@ void TestAtrac9ResampleAfterStarvation() {
 	f.voice.decoded_frame[1] = 0.5f;
 	f.voice.frame_samples    = 2;
 	f.Render(4);
-	Check(f.voice.samples == std::vector<float> {0.0f, 0.25f, 0.5f, 0.5f} &&
-	          f.voice.decoded_samples == 2,
+	Check(f.voice.samples == std::vector<float> {0.0f, 0.25f, 0.5f, 0.5f},
 	      "ATRAC9 resampling lost the final sample before starvation");
 	f.Render(2);
-	Check(!f.voice.has_samples && f.voice.state == Ngs2VoicePlayState::Playing &&
-	          f.voice.decoded_samples == 2,
+	Check(!f.voice.has_samples && f.voice.state == Ngs2VoicePlayState::Playing,
 	      "starved ATRAC9 stream consumed source samples");
 	f.voice.next_decoded_frame.resize(f.voice.decoded_frame.size());
 	f.voice.next_decoded_frame[0] = 1.0f;
 	f.voice.next_decoded_frame[1] = 1.5f;
 	f.voice.next_frame_samples    = 2;
 	f.Render(4);
-	Check(f.voice.samples == std::vector<float> {1.0f, 1.25f, 1.5f, 1.5f} &&
-	          f.voice.decoded_samples == 4,
+	Check(f.voice.samples == std::vector<float> {1.0f, 1.25f, 1.5f, 1.5f},
 	      "ATRAC9 refill lost source-rate phase");
 }
 

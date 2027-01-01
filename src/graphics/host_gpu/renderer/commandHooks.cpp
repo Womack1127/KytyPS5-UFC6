@@ -1,7 +1,12 @@
+// Changed in 2026 for KytyPS5-UFC6: https://github.com/Womack1127/KytyPS5-UFC6
+// Changes: Copyright (C) 2026 Womack1127, except where a comment or NOTICE.md names someone else.
+// License: this file's own (GPL-2.0, see LICENSE). This notice has to stay.
+
 #include "graphics/host_gpu/renderer/commandHooks.h"
 
 #include "common/assert.h"
 #include "graphics/host_gpu/renderer/forkJoin.h"
+#include "graphics/host_gpu/renderer/gtWhere.h"
 #include "common/emulatorConfig.h"
 #include "common/profiler.h"
 #include "common/switches.h"
@@ -444,8 +449,13 @@ struct CommandStream::Impl {
 			if (sleeping.load(std::memory_order_seq_cst)) {
 				Signal();
 			}
-			std::this_thread::yield();
+			YieldWhileFull();
 		}
+	}
+	// (Apart from the loop, so that a call that finds room is the same as without KYTY_GT_WHERE.)
+	[[gnu::noinline]] static void YieldWhileFull() {
+		const GtWhere::Scope place(GtWhere::Stream);
+		std::this_thread::yield();
 	}
 	void Publish(uint8_t* start, size_t bytes) {
 		bytes = (bytes + Align - 1) & ~(Align - 1);
@@ -594,6 +604,7 @@ void CommandStream::Impl::Drain() {
 	if (t_consuming == this || read.load(std::memory_order_acquire) >= target) {
 		return;
 	}
+	const GtWhere::Scope place(GtWhere::Stream);
 	drains.fetch_add(1, std::memory_order_relaxed);
 	WakeIfSleeping();
 	// The consumer takes a while to wake: waking it again on every spin would cost a kernel
@@ -1614,7 +1625,11 @@ struct FallbackHook<Tag, R(VKAPI_PTR*)(VkCommandBuffer, A...)> {
 		// A capturing thread must not record what the capture cannot hold.
 		EXIT_IF(Capture() != nullptr);
 		if (g_async_observer != nullptr) [[unlikely]] {
+#ifdef _MSC_VER
 			t_async_command = __FUNCSIG__;
+#else
+			t_async_command = __PRETTY_FUNCTION__;
+#endif
 		}
 		Observe(buffer, AsyncUse::Unknown);
 		if (auto* stream = StreamFor(buffer); stream != nullptr) {

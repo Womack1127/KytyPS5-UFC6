@@ -1,3 +1,7 @@
+// Changed in 2026 for KytyPS5-UFC6: https://github.com/Womack1127/KytyPS5-UFC6
+// Changes: Copyright (C) 2026 Womack1127, except where a comment or NOTICE.md names someone else.
+// License: this file's own (GPL-2.0, see LICENSE). This notice has to stay.
+
 #include "graphics/host_gpu/renderer/forkJoin.h"
 #include "graphics/host_gpu/renderer/passCensus.h"
 #include "graphics/host_gpu/renderer/commandScheduler.h"
@@ -15,6 +19,8 @@
 #include "graphics/host_gpu/renderer/debug.h"
 #include "graphics/host_gpu/renderer/drainStats.h"
 #include "graphics/host_gpu/renderer/gpuZones.h"
+#include "graphics/host_gpu/renderer/hotPathLocks.h"
+#include "graphics/host_gpu/renderer/lastWork.h"
 #include "graphics/host_gpu/vulkanCommon.h"
 
 #include <algorithm>
@@ -142,6 +148,7 @@ CommandScheduler::CommandScheduler(RenderContext& context, GraphicContext& graph
 
 CommandScheduler::~CommandScheduler() {
 	Shutdown();
+	LastWork::Stop(m_master.CurrentTickCell());
 	if (m_cost_map && !m_cost_map_flushed) {
 		FlushCostMapCsv();
 	}
@@ -339,6 +346,10 @@ void CommandScheduler::PopPendingOperations(bool wait_for_priority) {
 		}
 	}
 	for (;;) {
+		// Mostly nothing is queued or its tick still runs: no lock for that answer.
+		if (!LockedHotPath() && !m_master.IsFree(m_pending_operations.FrontTick())) {
+			return;
+		}
 		PendingOperation operation;
 		{
 			std::lock_guard lock(m_operation_mutex);
@@ -571,6 +582,7 @@ CommandBuffer& CommandScheduler::BeginCommand() {
 	}
 	if (m_async_submit) {
 		MarkCommandHookThread();
+		LastWork::Attach(0);
 	}
 	if (m_stream != nullptr) {
 		// Its Begin and every command the GPU thread records into it go through the stream.
@@ -1165,7 +1177,10 @@ void CommandScheduler::ReadTimestamps(uint32_t slot, uint64_t frame) {
 	const auto     from    = std::max(start, m_gpu_last_end);
 	const uint64_t busy_ns = end > from ? to_ns(end - from) : 0;
 	if (busy_ns != 0) {
-		DrainStats::Record(DrainStats::Kind::GpuBusy, cause_reason, cause_op, busy_ns);
+		// (When it ended, so that the "hitch:" line does not charge an earlier frame's work to this one. 0: now.)
+		const auto on_cpu = static_cast<int64_t>(to_ns(end)) - (m_gpu_cpu_offset != INT64_MAX ? m_gpu_cpu_offset : 0);
+		DrainStats::RecordUntil(DrainStats::Kind::GpuBusy, cause_reason, cause_op, busy_ns,
+		                        m_gpu_cpu_offset != INT64_MAX && on_cpu > 0 ? static_cast<uint64_t>(on_cpu) : 0u);
 		g_gpu_busy_ns.fetch_add(busy_ns, std::memory_order_relaxed);
 	}
 	m_gpu_last_end = std::max(m_gpu_last_end, end);
@@ -1407,12 +1422,18 @@ void CommandScheduler::QueueSubmit(SubmitJob& job) {
 		m_master.ReportFault(result);
 	}
 	EXIT_NOT_IMPLEMENTED(result != vk::Result::eSuccess);
+	if (m_async_submit && !job.part) {
+		LastWork::Submitted(job.tick);
+	}
 }
 
 void CommandScheduler::EnableAsyncSubmit() {
 	// Switching needs no other submitter running; the owner enables it during construction.
 	EXIT_IF(m_async_submit);
 	m_async_submit  = true;
+	// What the card was given last, for the report of a lost device. (Only the render scheduler submits
+	// asynchronously; the presenter's ticks are others.)
+	LastWork::Start(m_master.CurrentTickCell(), m_master.BelievedGpuTickCell(), &m_master.RefusedGpuTickCell());
 	InstallCommandHooks();
 	if (CommandRecordingDeferred()) {
 		m_stream = std::make_unique<CommandStream>();

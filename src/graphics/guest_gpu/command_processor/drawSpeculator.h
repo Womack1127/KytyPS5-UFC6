@@ -1,7 +1,12 @@
+// Changed in 2026 for KytyPS5-UFC6: https://github.com/Womack1127/KytyPS5-UFC6
+// Changes: Copyright (C) 2026 Womack1127, except where a comment or NOTICE.md names someone else.
+// License: this file's own (GPL-2.0, see LICENSE). This notice has to stay.
+
 #ifndef GRAPHICS_GUEST_GPU_COMMAND_PROCESSOR_DRAW_SPECULATOR_H
 #define GRAPHICS_GUEST_GPU_COMMAND_PROCESSOR_DRAW_SPECULATOR_H
 
 #include "common/common.h"
+#include "graphics/guest_gpu/command_processor/forkGains.h"
 #include "graphics/host_gpu/renderer/pipeline/drawSpeculation.h"
 
 #include <array>
@@ -114,6 +119,7 @@ private:
 	uint64_t                   m_last_buffer_write_seq = 0;
 	uint64_t                   m_last_image_write_seq  = 0;
 	std::atomic<uint64_t>      m_gpu_next {0};
+	SkippedDraws               m_skipped; // KYTY_GT_WHERE
 	std::atomic<uint64_t>      m_epoch {0};
 	// The worker's walk ended before this draw (NotStopped while walking or idle at the end).
 	std::atomic<uint64_t>      m_stopped_seq {NotStopped};

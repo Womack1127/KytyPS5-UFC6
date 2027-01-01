@@ -1,7 +1,12 @@
+// Changed in 2026 for KytyPS5-UFC6: https://github.com/Womack1127/KytyPS5-UFC6
+// Changes: Copyright (C) 2026 Womack1127, except where a comment or NOTICE.md names someone else.
+// License: this file's own (GPL-2.0, see LICENSE). This notice has to stay.
+
 #ifndef EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_GPUZONES_H_
 #define EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_GPUZONES_H_
 
 #include "graphics/host_gpu/renderer/drainStats.h"
+#include "graphics/host_gpu/renderer/lastWork.h"
 #include "graphics/host_gpu/vulkanCommon.h"
 
 #include <array>
@@ -102,6 +107,13 @@ inline std::mutex                                g_binding_mutex;
 inline const std::atomic<uint64_t>*              g_binding_tick = nullptr;
 inline bool                                      g_binding_report = false;
 
+static_assert(LastWork::Unmarked == static_cast<uint8_t>(DrainStats::Zone::Unmarked) &&
+              LastWork::Draw == static_cast<uint8_t>(DrainStats::Zone::GameDraw) &&
+              LastWork::DrawPredicated == static_cast<uint8_t>(DrainStats::Zone::GameDrawPredicated) &&
+              LastWork::Dispatch == static_cast<uint8_t>(DrainStats::Zone::GameDispatch) &&
+              LastWork::DispatchAsync == static_cast<uint8_t>(DrainStats::Zone::GameDispatchAsync) &&
+              LastWork::Kinds == static_cast<uint8_t>(DrainStats::Zone::Count));
+
 // `pixels` is a draw's render area; per-pixel costs stay comparable when the game's dynamic
 // resolution changes between runs.
 inline void Mark(vk::CommandBuffer buffer, DrainStats::Zone zone, uint64_t key = 0,
@@ -110,6 +122,10 @@ inline void Mark(vk::CommandBuffer buffer, DrainStats::Zone zone, uint64_t key =
 	    zone == DrainStats::Zone::GameDispatch || zone == DrainStats::Zone::GameDispatchAsync) {
 		DrainStats::NoteBufferShader(key, zone == DrainStats::Zone::GameDispatch ||
 		                                      zone == DrainStats::Zone::GameDispatchAsync);
+	}
+	// (The draws note themselves: they come here only while a marker is set, see LastWork::Add in renderDraw.cpp.)
+	if (zone != DrainStats::Zone::GameDraw && zone != DrainStats::Zone::GameDrawPredicated) {
+		LastWork::Add(static_cast<uint8_t>(zone), key);
 	}
 	if (g_marker != nullptr) [[unlikely]] {
 		g_marker(g_context, buffer, zone, key != 0 ? key : t_key, pixels);

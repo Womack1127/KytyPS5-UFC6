@@ -1,6 +1,13 @@
+// Changed in 2026 for KytyPS5-UFC6: https://github.com/Womack1127/KytyPS5-UFC6
+// Changes: Copyright (C) 2026 Womack1127, except where a comment or NOTICE.md names someone else.
+// License: this file's own (GPL-2.0, see LICENSE). This notice has to stay.
+
 #include "common/assert.h"
 
+#include "common/closing.h"
+
 #include "common/logging/log.h"
+#include "common/reportTo.h"
 #include "common/subsystems.h"
 #include "kytyGitVersion.h"
 
@@ -40,11 +47,12 @@ static std::string CaptureStack() {
 
 static std::string BuildFatalReport(const char* title, std::string_view text, const char* file,
                                     int line) {
-	return fmt::format("--- Build ---\n{}\n{}\n{} in {}:{}\n{}", KYTY_BUILD_LABEL, title, text, file,
-	                   line, CaptureStack());
+	return fmt::format("--- Build ---\n{}\n{}\n{} in {}:{}\n{}{}", KYTY_BUILD_LABEL, title, text, file,
+	                   line, CaptureStack(), ReportTo);
 }
 
 static int DbgReport(const char* title, std::string_view text, const char* file, int line) {
+	Closing::StopThread();
 	Log::WriteFatal(BuildFatalReport(title, text, file, line));
 	Subsystems::EmergencyShutdownActive();
 	return 1;
@@ -60,24 +68,28 @@ int DbgNotImplementedHandler(const char* expr, const char* file, int line) {
 }
 
 int DbgExitHandler(const char* file, int line, std::string_view text) {
+	Closing::StopThread();
 	Log::WriteFatal(BuildFatalReport("--- Error ---", text, file, line));
 	return 1;
 }
 
 int DbgExitHandler(const char* file, int line, fmt::text_style style, std::string_view text) {
+	Closing::StopThread();
 	Log::WriteFatal(style, BuildFatalReport("--- Error ---", text, file, line));
 	return 1;
 }
 
 #if defined(KYTY_SHARE_BUILD) && KYTY_SHARE_BUILD
 int DbgExitSiteHandler(uint32_t code) {
-	Log::WriteFatal(fmt::format("--- Build ---\n{}\n--- Fatal Error ---\nError {:08x}\n{}",
-	                            KYTY_BUILD_LABEL, code, CaptureStack()));
+	Closing::StopThread();
+	Log::WriteFatal(fmt::format("--- Build ---\n{}\n--- Fatal Error ---\nError {:08x}\n{}{}",
+	                            KYTY_BUILD_LABEL, code, CaptureStack(), ReportTo));
 	return 1;
 }
 #endif
 
 void DbgExit(int status) {
+	Closing::StopThread();
 	Subsystems::EmergencyShutdownActive();
 	std::fflush(nullptr);
 	std::_Exit(status);

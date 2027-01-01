@@ -1,3 +1,6 @@
+// KytyPS5-UFC6: https://github.com/Womack1127/KytyPS5-UFC6
+// Copyright (C) 2026 Womack1127. License: GPL-2.0, see LICENSE. This notice has to stay.
+
 #ifndef EMULATOR_INCLUDE_EMULATOR_GRAPHICS_PORTABILITY_H_
 #define EMULATOR_INCLUDE_EMULATOR_GRAPHICS_PORTABILITY_H_
 
@@ -67,6 +70,10 @@ void Init(const GraphicContext&                            graphics,
 
 // Returns true on AMD's own Windows driver (not RADV/Mesa).
 [[nodiscard]] bool IsAmdProprietary() noexcept;
+
+// Returns true on AMD's own driver when shader groups are fixed at 64 (min = max = 64): the Radeon cards from before
+// the RX 5000 series, such as the RX 580. Newer Radeon cards report 32 to 64.
+[[nodiscard]] bool IsAmdFixedWave64() noexcept;
 
 // Parses an optional sidecar manifest (<stem>.meta) and checks whether the replacement shader
 // is safe to run on the active GPU. Sets `reason` on rejection.

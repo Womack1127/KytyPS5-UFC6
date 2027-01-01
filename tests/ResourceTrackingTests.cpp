@@ -1,3 +1,7 @@
+// Changed in 2026 for KytyPS5-UFC6: https://github.com/Womack1127/KytyPS5-UFC6
+// Changes: Copyright (C) 2026 Womack1127, except where a comment or NOTICE.md names someone else.
+// License: this file's own (GPL-2.0, see LICENSE). This notice has to stay.
+
 #include "graphics/guest_gpu/gpu_defs.h"
 #include "graphics/shader/recompiler/ir/ShaderIR.h"
 #include "graphics/shader/recompiler/ir/passes/BindingLayout.h"
@@ -3698,6 +3702,20 @@ int DbgNotImplementedHandler(const char *expression, const char *file,
 
 void DbgExit(int) { throw std::runtime_error("typed IR assertion failed"); }
 } // namespace Common
+
+namespace Libs::Graphics::ShaderRecompiler {
+
+// These switches live in ShaderRecompiler.cpp; the values are its defaults.
+bool FloatStoreClampEnabled() { return true; }
+bool UniformBuffersEnabled() { return false; }
+
+} // namespace Libs::Graphics::ShaderRecompiler
+
+namespace Log {
+
+void WriteToConsoleAndLog(std::string_view text) { std::cerr << text; }
+
+} // namespace Log
 
 // Keep this focused standalone target self-contained by amalgamating its small
 // typed-IR implementation set.

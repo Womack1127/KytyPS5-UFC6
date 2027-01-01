@@ -1,3 +1,7 @@
+// Changed in 2026 for KytyPS5-UFC6: https://github.com/Womack1127/KytyPS5-UFC6
+// Changes: Copyright (C) 2026 Womack1127, except where a comment or NOTICE.md names someone else.
+// License: this file's own (GPL-2.0, see LICENSE). This notice has to stay.
+
 //     operation,                  result,    arguments...
 VALUE_OPCODE(Phi, Opaque)
 VALUE_OPCODE(Identity, Opaque, Opaque)

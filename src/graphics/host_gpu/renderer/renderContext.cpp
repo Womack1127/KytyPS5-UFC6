@@ -1,17 +1,26 @@
+// Changed in 2026 for KytyPS5-UFC6: https://github.com/Womack1127/KytyPS5-UFC6
+// Changes: Copyright (C) 2026 Womack1127, except where a comment or NOTICE.md names someone else.
+// License: this file's own (GPL-2.0, see LICENSE). This notice has to stay.
+
 #include "graphics/host_gpu/renderer/hitStats.h"
 #include "graphics/host_gpu/renderer/passCensus.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
 
 #include "common/assert.h"
+#include "common/debugCounters.h"
+#include "common/latencyMeter.h"
 #include "common/emulatorConfig.h"
 #include "common/logging/log.h"
 #include "common/profiler.h"
+#include "common/stallPoint.h"
 #include "common/switches.h"
 #include "graphics/frameCapture.h"
 #include "graphics/frameReplay.h"
 #include "graphics/guest_gpu/graphicsRun.h"
 #include "graphics/host_gpu/renderer/debug.h"
 #include "graphics/host_gpu/renderer/drainStats.h"
+#include "graphics/host_gpu/renderer/frameCensus.h"
+#include "graphics/host_gpu/renderer/threadSampler.h"
 #include "graphics/presentation/videoOut.h"
 #include "libs/errno.h"
 
@@ -39,6 +48,7 @@ RenderContext::RenderContext(GraphicContext& graphics)
 		// KYTY_ASYNC_QUEUE=1 (when the device has the queues for it, see VulkanCreateDevice).
 		m_command_scheduler.EnableAsyncQueue();
 	}
+	DescriptorHeap::WatchClassicSets();
 	m_texture_cache.on_bindless_unregister = [this](ImageId id) {
 		m_bindless_table.OnImageUnregistered(id);
 	};
@@ -84,7 +94,14 @@ VideoOut::VideoOutDriver& RenderContext::GetVideoOut() const {
 	return *m_video_out;
 }
 
+// The context whose m_mapped_ranges_mutex the thread holds (PrepareBda). A fault on the way asks
+// IsMapped again, and taking a shared lock twice waits forever once a writer waits in between.
+static thread_local const RenderContext* t_reads_mapped_ranges = nullptr;
+
 bool RenderContext::HandleFault(PageFaultAccess access, uint64_t fault_vaddr) noexcept {
+	// KYTY_FORK_DRAWS: a fault can need the GPU thread, the GPU, and callbacks behind both, so the
+	// GPU thread must not wait for its fork worker while that one is in here.
+	const Common::StallScope stall("game memory (a page fault)");
 	// The host reports the faulting byte, not the instruction's access width. Both caches
 	// resolve its page; guessing a width can cross the end of a valid guest mapping.
 	constexpr uint64_t fault_size = 1;
@@ -109,11 +126,13 @@ bool RenderContext::HandleFault(PageFaultAccess access, uint64_t fault_vaddr) no
 		std::chrono::steady_clock::time_point start;
 		~SiteTimer() {
 			if (enabled) {
-				const auto elapsed = std::chrono::steady_clock::now() - start;
+				const auto end     = std::chrono::steady_clock::now();
+				const auto elapsed = end - start;
 				DrainStats::RecordFaultSite(
 				    DrainStats::t_fault_pc, address, write,
 				    static_cast<uint64_t>(
-				        std::chrono::duration_cast<std::chrono::nanoseconds>(elapsed).count()));
+				        std::chrono::duration_cast<std::chrono::nanoseconds>(elapsed).count()),
+				    DrainStats::SteadyTime(end));
 			}
 		}
 	} site_timer {DrainStats::Enabled(), access == PageFaultAccess::Write, fault_vaddr,
@@ -160,6 +179,9 @@ bool RenderContext::InvalidateMemory(uint64_t vaddr, uint64_t size) {
 bool RenderContext::IsMapped(uint64_t vaddr, uint64_t size) const noexcept {
 	if (!GuestRange {vaddr, size}.Valid()) {
 		return false;
+	}
+	if (t_reads_mapped_ranges == this) [[unlikely]] {
+		return m_mapped_ranges.Contains(vaddr, size);
 	}
 	std::shared_lock lock(m_mapped_ranges_mutex);
 	return m_mapped_ranges.Contains(vaddr, size);
@@ -443,6 +465,7 @@ void RenderContext::PrepareBda() {
 		return;
 	}
 	ForkNote("address sync");
+	const GtWhere::Part place(GtWhere::Addresses); // KYTY_GT_WHERE
 	// An epoch started during the synchronization below leaves the next call synchronizing.
 	m_bda_synced_epoch = epoch;
 	RecordUpload(UploadSource::BdaSync, 0, 0);
@@ -450,6 +473,10 @@ void RenderContext::PrepareBda() {
 	const bool stats = BufferCache::BdaStatsEnabled() || DrainStats::Enabled();
 	const auto start = stats ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point {};
 	std::shared_lock lock(m_mapped_ranges_mutex);
+	struct ReaderScope {
+		explicit ReaderScope(const RenderContext* context) { t_reads_mapped_ranges = context; }
+		~ReaderScope() { t_reads_mapped_ranges = nullptr; }
+	} const reader(this);
 	const auto       mode = Config::GetBdaSyncMode();
 	if (mode == Config::BdaSyncMode::Legacy ||
 	    !m_buffer_cache.SynchronizeBdaSelective(m_mapped_ranges)) {
@@ -611,6 +638,11 @@ void RenderContext::ReportMipStats(void* dst, uint32_t size, bool reset) {
 
 void RenderContext::TickFrame() {
 	m_flip_since_fault_scan = true;
+	g_game_frames.fetch_add(1, std::memory_order_relaxed);
+	if (FrameCensus::g_census.Busy()) [[unlikely]] {
+		FrameCensus::g_census.Flip(Common::DebugCounters::Get(Common::DebugCounters::Counter::Draws),
+		                           Common::DebugCounters::Get(Common::DebugCounters::Counter::Dispatches));
+	}
 	PassCensus::NoteFlip();
 	HitStats::Flip();
 	DebugUnmapTest();
@@ -678,6 +710,9 @@ void RenderContext::DeleteInterruptEq(LibKernel::EventQueue::KernelEqueue eq, in
 
 void RenderContext::TriggerInterrupt(int event_id, uint32_t context_id) {
 	KYTY_PROFILER_BLOCK("TriggerInterrupt");
+	if (event_id == 0 && Common::Latency::Enabled()) { // The graphics queue's.
+		Common::Latency::g_game.NoteInterrupt(Common::Latency::NowNs());
+	}
 	std::vector<InterruptEqRegistration> registrations;
 	{
 		Common::LockGuard lock(m_interrupt_mutex);

@@ -1,3 +1,7 @@
+// Changed in 2026 for KytyPS5-UFC6: https://github.com/Womack1127/KytyPS5-UFC6
+// Changes: Copyright (C) 2026 Womack1127, except where a comment or NOTICE.md names someone else.
+// License: this file's own (GPL-2.0, see LICENSE). This notice has to stay.
+
 #ifndef EMULATOR_INCLUDE_EMULATOR_KERNEL_MEMORY_H_
 #define EMULATOR_INCLUDE_EMULATOR_KERNEL_MEMORY_H_
 
@@ -138,8 +142,14 @@ bool                   TryWriteBacking(uint64_t vaddr, const void* data, uint64_
 // How many TryWriteBacking calls have finished (acquire): unchanged = no host write since.
 uint64_t               BackingWriteGeneration() noexcept;
 bool                   TryReadBacking(uint64_t vaddr, void* data, uint64_t size);
+// Reads committed memory that has no backing (the game's program and its data, stacks) at its guest address. False,
+// and nothing read, for all other memory, and when the mappings are just being changed. Never waits for a lock.
+bool                   TryReadUnbacked(uint64_t vaddr, void* data, uint64_t size);
 // Debug: the guest addresses mapping the same direct memory as [vaddr, +size) ("phys=... va=...").
 std::string            DebugDescribeAliases(uint64_t vaddr, uint64_t size);
+// Set by ReadGuestOnGpuThread on every thread but the GPU's: a read came from the backing because the card holds a page
+// of it, so that bytes the card wrote may be missing. The caller clears it.
+inline thread_local bool t_read_held_page = false;
 bool                   TryReadGpuCleanBacking(uint64_t vaddr, void* data, uint64_t size);
 // GPU thread: some byte of [vaddr, vaddr + size) was written by GPU work into a buffer, so the
 // GPU holds it and a host read would wait for the GPU.

@@ -1,3 +1,7 @@
+// Changed in 2026 for KytyPS5-UFC6: https://github.com/Womack1127/KytyPS5-UFC6
+// Changes: Copyright (C) 2026 Womack1127, except where a comment or NOTICE.md names someone else.
+// License: this file's own (GPL-2.0, see LICENSE). This notice has to stay.
+
 #ifndef EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_TEXTURECACHE_H_
 #define EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_TEXTURECACHE_H_
 
@@ -275,6 +279,10 @@ public:
 	[[nodiscard]] bool IsHtileMeta(uint64_t address);
 	// Drain statistics only: native DCC metadata ranges seen by image lookups.
 	[[nodiscard]] bool IsKnownDccMetadata(uint64_t address, uint64_t size);
+	// IsKnownDccMetadata's answers hold until this changes (never 0).
+	[[nodiscard]] uint64_t DccMetadataGeneration() const noexcept {
+		return m_dcc_metadata_generation.load(std::memory_order_acquire);
+	}
 	// A GPU write was recorded to guest memory. DCC slices checked on the GPU before it must be
 	// checked again.
 	void OnBufferGpuWrite(uint64_t address, uint64_t size);
@@ -333,6 +341,8 @@ public:
 	// KYTY_DEBUG_DUMP_AT_CS=<hash>: the listed images right after that compute shader's dispatch, in the
 	// frames the film dumps (images the game keeps in memory it reuses within the frame).
 	void DebugDumpListedNow(std::span<const ImageId> bound = {});
+	// KYTY_DEBUG_CS_PICTURES: saves the images a compute dispatch had bound as PNG files in _Pictures.
+	void DebugSavePictures(std::span<const ImageId> bound, uint64_t shader_hash);
 	// On a device fault: the last images created and freed (guest range, extent, format, the
 	// VkImage handle and its memory block), to see whether a dispatch or a bindless slot still
 	// pointed at an image that was retired or recreated.
@@ -397,6 +407,8 @@ private:
 	void                      TrackImage(ImageId id);
 	void                      TrackImageHead(ImageId id);
 	void                      TrackImageTail(ImageId id);
+	// Marks the image as rewritten by the game if its bytes on a page that was not watched changed.
+	void                      RefreshRewrittenEdges(Image& image);
 	void                      UntrackImage(ImageId id);
 	void                      UntrackImageHead(ImageId id);
 	void                      UntrackImageTail(ImageId id);
@@ -410,7 +422,7 @@ private:
 	[[nodiscard]] ImageIds      FindImagesInRegion(uint64_t address, uint64_t size,
 	                                               bool page_overlap) const;
 	[[nodiscard]] OverlapResult ResolveOverlap(const ImageInfo& requested, BindingType binding,
-	                                           ImageId cached, ImageId merged);
+	                                           ImageId cached, ImageId merged, bool exact_format);
 	[[nodiscard]] ImageId       ResolveDepthOverlap(const ImageInfo& requested, BindingType binding,
 	                                                ImageId cached);
 	[[nodiscard]] ImageId       ExpandImage(const ImageInfo& info, ImageId source);
@@ -519,6 +531,8 @@ private:
 	void               RetireStencilBuffer(std::unique_ptr<Buffer> buffer);
 	[[nodiscard]] bool RestoreStencil(Image& image, bool stencil_aspect);
 	[[nodiscard]] bool CollectGarbage(bool pressure_only);
+	// KYTY_CARD_GIVE_BACK, the first step of a cleanup: see giveBack.h.
+	void GiveBackUnused(std::unique_lock<TrackingSpinLock>& lock);
 
 	GraphicContext&                                   m_graphics;
 	CommandScheduler&                                 m_scheduler;
@@ -574,7 +588,7 @@ private:
 		bool     found              = false;
 		bool     valid              = false;
 	} m_meta_clear_memo, m_meta_clear_memo_fork[ForkLanes]; // The second: the fork workers'.
-	// Per-HTile-address template validation memo (Thread_Gpu only). Refreshes under m_lock
+	// Per-HTile-address template validation memo (one for each thread that draws). Refreshes under m_lock
 	// only when global surface/clear generations moved since the last check for this address.
 	struct {
 		uint64_t address            = 0;
@@ -586,11 +600,12 @@ private:
 		uint32_t stencil_clear_mask = 0;
 		bool     valid_htile        = false;
 		bool     valid              = false;
-	} m_htile_template_memo;
+	} m_htile_template_memo[1 + ForkLanes]; // The first: the GPU thread's; then the fork workers'.
 	// Bumped when m_surface_metas gains or loses an entry (see ColorClearUnchanged and
 	// IsDepthTargetCurrent).
 	std::atomic<uint64_t>                             m_surface_meta_generation {0};
 	RangeSet                                          m_dcc_metadata_seen;
+	std::atomic<uint64_t>                             m_dcc_metadata_generation {1}; // Changed under m_lock.
 	struct DccCheckedSlice {
 		uint64_t size      = 0;
 		uint32_t code_mask = 0;
@@ -641,6 +656,7 @@ private:
 	uint64_t         m_critical_gc_memory     = 3ull * 1024 * 1024 * 1024;
 	uint64_t         m_gc_tick                = 0;
 	uint64_t                                          m_last_pressure_gc_tick  = UINT64_MAX;
+	uint64_t                                          m_last_give_back_frame   = UINT64_MAX; // g_game_frames
 	mutable uint32_t m_image_query_epoch      = 0;
 	bool             m_readback_linear_images = false;
 

@@ -1,3 +1,7 @@
+// Changed in 2026 for KytyPS5-UFC6: https://github.com/Womack1127/KytyPS5-UFC6
+// Changes: Copyright (C) 2026 Womack1127, except where a comment or NOTICE.md names someone else.
+// License: this file's own (GPL-2.0, see LICENSE). This notice has to stay.
+
 #include "graphics/shader/recompiler/ir/ShaderIR.h"
 #include "graphics/shader/recompiler/ir/passes/ConstantPropagation.h"
 #include "graphics/shader/recompiler/ir/passes/DeadCodeElimination.h"
@@ -551,8 +555,9 @@ void TestConstantBufferBounds() {
   };
   for (const auto &test : {Case{12u, 0u, true, 0xa5a5a5a5u},
                            Case{3u, 1u, true, 0x12345678u},
-                           Case{0xfffffffcu, 4u, false, 0u},
-                           Case{16u, 0u, false, 0u}}) {
+                           // A read past the end gives zero, as on the console.
+                           Case{0xfffffffcu, 4u, true, 0u},
+                           Case{16u, 0u, true, 0u}}) {
     Fixture fixture;
     const auto memory = fixture.AddMemory(ResourceKind::ScalarBuffer, test.immediate);
     const auto buffer =
@@ -986,6 +991,20 @@ int main() {
     return 1;
   }
 }
+
+namespace Libs::Graphics::ShaderRecompiler {
+
+// These switches live in ShaderRecompiler.cpp; the values are its defaults.
+bool FloatStoreClampEnabled() { return true; }
+bool UniformBuffersEnabled() { return false; }
+
+} // namespace Libs::Graphics::ShaderRecompiler
+
+namespace Log {
+
+void WriteToConsoleAndLog(std::string_view text) { std::cerr << text; }
+
+} // namespace Log
 
 // Keep this focused standalone target self-contained by amalgamating its small
 // typed-IR implementation set.

@@ -1,9 +1,14 @@
+// Changed in 2026 for KytyPS5-UFC6: https://github.com/Womack1127/KytyPS5-UFC6
+// Changes: Copyright (C) 2026 Womack1127, except where a comment or NOTICE.md names someone else.
+// License: this file's own (GPL-2.0, see LICENSE). This notice has to stay.
+
 #include "graphics/host_gpu/renderer/pipeline/pipelineLibrary.h"
 
 #include "common/assert.h"
 #include "common/logging/log.h"
 #include "common/profiler.h"
 #include "graphics/host_gpu/graphicContext.h"
+#include "graphics/host_gpu/renderer/gtWhere.h"
 
 #include <algorithm>
 #include <chrono>
@@ -76,6 +81,7 @@ PipelineLibraryCache::Found PipelineLibraryCache::Find(const std::string& key) {
 	auto& entry = iter->second;
 	if (entry.pending.valid()) {
 		KYTY_PROFILER_BLOCK("PipelineLibraryCache::WaitForPrefetch");
+		const GtWhere::Scope place(GtWhere::Compile);
 		entry.pipeline = entry.pending.get();
 		entry.pending  = {};
 		if (entry.pipeline == nullptr) {

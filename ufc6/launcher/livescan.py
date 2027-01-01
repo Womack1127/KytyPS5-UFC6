@@ -1,3 +1,6 @@
+# KytyPS5-UFC6: https://github.com/Womack1127/KytyPS5-UFC6
+# Copyright (C) 2026 Womack1127. License: GPL-2.0, see LICENSE. This notice has to stay.
+
 # Read-only look into the running game ("UFC 6.exe"): finds objects by their vtable pointer.
 # Opens the process with PROCESS_VM_READ | PROCESS_QUERY_INFORMATION only: nothing is written.
 # Usage: python -I livescan.py <vtable va hex>

@@ -1,3 +1,7 @@
+// Changed in 2026 for KytyPS5-UFC6: https://github.com/Womack1127/KytyPS5-UFC6
+// Changes: Copyright (C) 2026 Womack1127, except where a comment or NOTICE.md names someone else.
+// License: this file's own (GPL-2.0, see LICENSE). This notice has to stay.
+
 #ifndef KYTY_GRAPHICS_SHADER_PRECOMPILE_H_
 #define KYTY_GRAPHICS_SHADER_PRECOMPILE_H_
 
@@ -70,6 +74,9 @@ struct MapRebuildStats {
 
 // Deterministic 128-bit hex digest matching tools/shader-map/build_map.py:blob_digest128.
 [[nodiscard]] std::string Digest128Hex(std::span<const uint8_t> data);
+
+// The journal version a shader_map.json has to name (its "journal_version").
+[[nodiscard]] uint32_t JournalFormatVersion();
 
 // Rebuilds v10 PermutationRecords from a code-free shader_map.json and the user's own game
 // files under `game_root`, verifying every 128-bit blob digest before use.
