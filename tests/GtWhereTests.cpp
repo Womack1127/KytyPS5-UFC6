@@ -1722,7 +1722,12 @@ void TestFrames(Lines&& lines) {
 	bool       here = false;
 	for (size_t i = before; i < all.size(); i++) {
 		if (all[i].starts_with("gt-time: n=") && !all[i].starts_with("gt-time: n=0 ")) {
-			Check(all[i].find(" fps=100.0 avg=10.0 p50=10.0 p95=10.0 p99=10.0 max=10.0 | fights=0\n") != std::string::npos, "times: " + all[i]); // (100 draws are no fight.)
+			// (100 draws are no fight. The frame times are the test's own numbers and exact; fps= is frames by the clock between two
+			//  lines, and under the thread checker on a busy machine it came out as 99.7 once, on GitHub: a little below 100 is right, too.)
+			const auto fps_at = all[i].find(" fps=");
+			const auto fps    = fps_at == std::string::npos ? 0.0 : std::strtod(all[i].c_str() + fps_at + 5, nullptr);
+			Check(fps > 90.0 && fps < 100.5 && all[i].find(" avg=10.0 p50=10.0 p95=10.0 p99=10.0 max=10.0 | fights=0\n") != std::string::npos,
+			      "times: " + all[i]);
 			timed++;
 		}
 		if (all[i].starts_with("gt-where: first=")) {
