@@ -768,7 +768,8 @@ add_executable(game_folder_tests EXCLUDE_FROM_ALL
 	"${KYTY_SOURCE_DIR}/loader/symbolDatabase.cpp"
 	"${KYTY_SOURCE_DIR}/loader/timer.cpp"
 )
-target_link_libraries(game_folder_tests common fmt::fmt ZArchive::zarchive)
+# (libAmpr.cpp reaches vulkanCommon.h through its headers: the headers only, nothing of the card is used.)
+target_link_libraries(game_folder_tests common fmt::fmt ZArchive::zarchive Vulkan::Headers)
 target_include_directories(game_folder_tests PRIVATE ${inc_headers})
 
 add_executable(sync_on_address_tests EXCLUDE_FROM_ALL
