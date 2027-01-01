@@ -920,7 +920,7 @@ ResolvedPath MountPoints::Resolve(const std::string& mounted_name, bool for_code
 
 #if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
 		if (HasWindowsForbiddenFilenameCharacter(resolved.name)) {
-			::printf("FileSystem: Windows-incompatible guest filename: %s\n", mounted_name.c_str());
+			::printf("FileSystem: Windows-incompatible guest filename: %s\n", LogName(mounted_name).c_str());
 		}
 		resolved.path = p.dir / native_rel_path;
 #else
